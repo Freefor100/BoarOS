@@ -252,6 +252,11 @@ void boaros_lwip_set_hooks(const struct boaros_lwip_hooks *hooks)
 { protocol_hooks = hooks ? *hooks : (struct boaros_lwip_hooks){0}; }
 void boaros_lwip_tcp_output(struct tcp_pcb *pcb)
 {
+    /* A local established flow with no pending data, ACK or retry has
+     * no work for the output hook after input or a timer callback. */
+    if (pcb->boaros_loopback && pcb->state == ESTABLISHED && !pcb->unsent &&
+        !(pcb->flags & (TF_ACK_NOW | TF_NAGLEMEMERR)) && !pcb->boaros_cork_pending &&
+        !pcb->boaros_nic_retry) return;
     if (protocol_hooks.tcp_output) protocol_hooks.tcp_output(pcb);
     else (void)tcp_output(pcb);
 }
@@ -304,6 +309,10 @@ void boaros_lwip_tcp_pcb_release(void *allocation)
 #endif
 }
 
+unsigned boaros_lwip_tcp_body_limit(struct tcp_pcb *pcb, uint32_t bytes)
+{
+    return protocol_hooks.tcp_body_limit ? protocol_hooks.tcp_body_limit(pcb, bytes) : 0;
+}
 void *boaros_lwip_tcp_storage_allocate(struct tcp_pcb *pcb, uint32_t bytes, void **context)
 {
     return protocol_hooks.tcp_storage_allocate ?
@@ -312,7 +321,6 @@ void *boaros_lwip_tcp_storage_allocate(struct tcp_pcb *pcb, uint32_t bytes, void
 void boaros_lwip_tcp_storage_release(void *context, void *allocation)
 {
     protocol_hooks.tcp_storage_release(context, allocation);
-    boaros_lwip_capacity_available(-1);
 }
 void boaros_lwip_tcp_info_retire(struct tcp_pcb *pcb)
 { if(protocol_hooks.tcp_info_retire)protocol_hooks.tcp_info_retire(pcb); }

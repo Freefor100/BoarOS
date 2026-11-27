@@ -128,7 +128,7 @@ static int tcp_vector_prefix(struct tcp_pcb *sender, struct tcp_pcb *receiver, s
     struct tcp_seg *tail=sender->unsent;
     const u16_t tail_length=tail->p->tot_len;
     mem_size_t seed_charge=STATS_GET(mem.used);
-    struct pbuf *sample=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,512,NULL,0);
+    struct pbuf *sample=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,512,NULL,0,0);
     if(!sample) return 48;
     mem_size_t segment_charge=STATS_GET(mem.used)-seed_charge;
     pbuf_free(sample);
@@ -184,12 +184,20 @@ static int tcp_vector_prefix(struct tcp_pcb *sender, struct tcp_pcb *receiver, s
     return 0;
 }
 
-static unsigned progress_allocations;
+static unsigned progress_allocations, allow_bulk_storage, fail_next_storage;
+
+static unsigned test_body_limit(struct tcp_pcb *pcb, uint32_t bytes)
+{
+    (void)pcb;
+    (void)bytes;
+    return allow_bulk_storage ? BOAROS_LWIP_LOOPBACK_BODY_SLOTS : 0;
+}
 
 static void *allocate_progress(struct tcp_pcb *pcb, uint32_t bytes, void **context)
 {
     (void)pcb;
     (void)context;
+    if (fail_next_storage) { fail_next_storage=0; return NULL; }
     void *result = malloc(bytes);
     if (result) progress_allocations++;
     return result;
@@ -241,7 +249,7 @@ static int tcp_dedicated_body_lifetime(struct tcp_pcb *sender)
     static unsigned char bytes[BOAROS_LWIP_LOOPBACK_MSS];
     const mem_size_t baseline = STATS_GET(mem.used);
     for (unsigned i = 0; i < sizeof(bytes); ++i) bytes[i] = (unsigned char)(i * 7U + 3U);
-    struct pbuf *body = boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT, sizeof(bytes), sender, 0);
+    struct pbuf *body = boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT, sizeof(bytes), sender, 0, sizeof(bytes));
     if (!body || STATS_GET(mem.used) != baseline) return 151;
     if (pbuf_take(body, bytes, sizeof(bytes)) != ERR_OK) return 152;
     struct pbuf *view = pbuf_clone_shared(PBUF_RAW, body, 0);
@@ -354,10 +362,44 @@ static int tcp_copy_heap_reserve(struct tcp_pcb *sender, struct tcp_pcb *receive
     pbuf_free(ack);
 
     const struct boaros_lwip_hooks hooks = {
+        .tcp_body_limit = test_body_limit,
         .tcp_storage_allocate = allocate_progress, .tcp_storage_release = free_progress,
     };
     struct pbuf *held = NULL;
     boaros_lwip_set_hooks(&hooks);
+#if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+    /* Exhaust the ordinary source and occupy the per-flow progress slot.
+     * Retain a receive view past its sender's last storage reference. */
+    struct pbuf *bodies[BOAROS_LWIP_LOOPBACK_BODY_SLOTS];
+    struct pbuf *one=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,sizeof(bytes),sender,0,sizeof(bytes));
+    if (!one || sender->boaros_progress_buffer!=one) return 165;
+    allow_bulk_storage=1;
+    u32_t lastack=sender->lastack, buffered=sender->snd_lbb;
+    tcpwnd_size_t window=sender->snd_wnd, congestion=sender->cwnd;
+    sender->lastack=sender->snd_lbb=UINT32_MAX-1024;
+    sender->snd_wnd=sender->cwnd=sizeof(bytes);
+    if (boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,sizeof(bytes),sender,0,2*sizeof(bytes))) return 171;
+    fail_next_storage=1;
+    if (boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,sizeof(bytes),sender,0,sizeof(bytes)) ||
+        fail_next_storage) return 172;
+    for (unsigned i=0; i<LWIP_ARRAYSIZE(bodies); ++i) {
+        bodies[i]=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,sizeof(bytes),sender,0,sizeof(bytes));
+        if (!bodies[i] || sender->boaros_progress_buffer!=one) return 164;
+    }
+    if (boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,sizeof(bytes),sender,0,sizeof(bytes))) return 166;
+    pbuf_free(one);
+    struct pbuf *bulk_view=pbuf_clone_shared(PBUF_RAW,bodies[0],0);
+    if (!bulk_view || bulk_view->boaros_tcp_progress || !bulk_view->next ||
+        bulk_view->next->payload!=bodies[0]->payload) return 167;
+    pbuf_free(bodies[0]);
+    if (progress_allocations!=LWIP_ARRAYSIZE(bodies)) return 168;
+    pbuf_free(bulk_view);
+    for (unsigned i=1; i<LWIP_ARRAYSIZE(bodies); ++i) pbuf_free(bodies[i]);
+    sender->lastack=lastack; sender->snd_lbb=buffered;
+    sender->snd_wnd=window; sender->cwnd=congestion;
+    allow_bulk_storage=0;
+    if (progress_allocations || sender->boaros_progress_buffer) return 169;
+#endif
     tcp_arg(receiver, &held);
     tcp_recv(receiver, hold_received);
     if (tcp_write(sender, bytes, sizeof(bytes), TCP_WRITE_FLAG_COPY) != ERR_OK ||
@@ -400,7 +442,7 @@ static int tcp_copy_heap_reserve(struct tcp_pcb *sender, struct tcp_pcb *receive
     struct tcp_pcb *closing = tcp_new();
     if (!closing) return 72;
     closing->boaros_loopback = 1;
-    struct pbuf *packet = boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT, sizeof(bytes), closing, 0);
+    struct pbuf *packet = boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT, sizeof(bytes), closing, 0, sizeof(bytes));
     if (!packet || !closing->boaros_progress_buffer ||
         pbuf_take(packet, bytes, sizeof(bytes)) != ERR_OK) return 73;
     struct pbuf *view = pbuf_clone_shared(PBUF_RAW, packet, 0);
@@ -574,8 +616,46 @@ static int tcp_fin_window_case(const ip_addr_t *address)
     return tcp_close(listener) == ERR_OK ? 0 : 82;
 }
 
+static unsigned output_calls;
+static void count_tcp_output(struct tcp_pcb *pcb)
+{
+    (void)pcb;
+    ++output_calls;
+}
+
+static int loopback_output_events(void)
+{
+    struct tcp_pcb pcb = {.state=ESTABLISHED, .boaros_loopback=1};
+    struct boaros_lwip_hooks hooks = {.tcp_output=count_tcp_output};
+    boaros_lwip_set_hooks(&hooks);
+    boaros_lwip_tcp_output(&pcb);
+    if (output_calls) return 173;
+    pcb.flags=TF_ACK_NOW;
+    boaros_lwip_tcp_output(&pcb);
+    pcb.flags=TF_NAGLEMEMERR;
+    boaros_lwip_tcp_output(&pcb);
+    pcb.flags=0;
+    pcb.boaros_cork_pending=1;
+    boaros_lwip_tcp_output(&pcb);
+    pcb.boaros_cork_pending=0;
+    pcb.boaros_nic_retry=1;
+    boaros_lwip_tcp_output(&pcb);
+    pcb.boaros_nic_retry=0;
+    pcb.state=TIME_WAIT;
+    boaros_lwip_tcp_output(&pcb);
+    boaros_lwip_set_hooks(NULL);
+    return output_calls==5 ? 0 : 174;
+}
+
 int main(void)
 {
+    ip6_addr_t addr6;
+    char text6[48];
+    if (!ip6addr_aton("1:2:3:4:5:6:7:0", &addr6) ||
+        !ip6addr_ntoa_r(&addr6, text6, sizeof(text6)) || strcmp(text6, "1:2:3:4:5:6:7:0") ||
+        !ip6addr_aton("1:2:3:4:5:6::", &addr6) ||
+        !ip6addr_ntoa_r(&addr6, text6, sizeof(text6)) || strcmp(text6, "1:2:3:4:5:6::"))
+        return 170;
     ip_addr_t loopback;
     struct udp_pcb *listener;
     struct udp_pcb *sender;
@@ -593,6 +673,8 @@ int main(void)
     unsigned int held_count = 0;
 
     lwip_init();
+    int events = loopback_output_events();
+    if (events) return events;
     int body_reuse = tcp_body_cache_reuse();
     if (body_reuse) return body_reuse;
     shared_payload_cases();

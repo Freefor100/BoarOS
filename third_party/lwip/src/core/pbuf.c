@@ -217,6 +217,8 @@ pbuf_init_alloced_pbuf(struct pbuf *p, void *payload, u16_t tot_len, u16_t len, 
 #define PBUF_ALLOC_SRC_TCP_STORAGE PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
 #define PBUF_ALLOC_SRC_TCP_LOOPBACK (PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN + 1U)
+#define PBUF_ALLOC_SRC_TCP_BULK (PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN + 2U)
+static unsigned loopback_bulk_live;
 #endif
 
 struct pbuf_tcp_storage {
@@ -259,14 +261,16 @@ pbuf_free_tcp_storage(struct pbuf *p)
     __atomic_store_n(storage->slot, NULL, __ATOMIC_RELAXED);
   SYS_ARCH_UNPROTECT(level);
   boaros_lwip_tcp_storage_release(storage->context, storage);
+  boaros_lwip_capacity_available(-1);
 }
 #endif
 
 static inline struct pbuf *
-pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb, int pair)
+pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb, int pair, u16_t end)
 {
   const u16_t offset = (u16_t)layer;
   const mem_size_t payload_len = (mem_size_t)(LWIP_MEM_ALIGN_SIZE(offset) + LWIP_MEM_ALIGN_SIZE(length));
+  LWIP_UNUSED_ARG(end);
   u8_t prefix = 0;
   void *allocation;
   struct pbuf *p;
@@ -312,6 +316,35 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
       }
     }
   }
+#if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+  /* Across a local stream the receiver can hold the original payload after
+   * ACK. Charge the overflow until its last RX or retransmit reference ends. */
+  if (!allocation && tcp_data && pcb && pcb->boaros_loopback &&
+      pcb->state == ESTABLISHED && layer == PBUF_TRANSPORT &&
+      length == BOAROS_LWIP_LOOPBACK_MSS && end &&
+      TCP_SEQ_LEQ(pcb->snd_lbb + end, pcb->lastack + LWIP_MIN(pcb->cwnd, pcb->snd_wnd))) {
+    unsigned limit = boaros_lwip_tcp_body_limit(pcb, alloc_len + SIZEOF_TCP_STORAGE);
+    SYS_ARCH_DECL_PROTECT(level);
+    SYS_ARCH_PROTECT(level);
+    int reserved = loopback_bulk_live < limit;
+    if (reserved) loopback_bulk_live++;
+    SYS_ARCH_UNPROTECT(level);
+    if (reserved) {
+      void *context = NULL;
+      storage = boaros_lwip_tcp_storage_allocate(pcb, alloc_len + SIZEOF_TCP_STORAGE, &context);
+      if (storage) {
+        storage->slot = NULL;
+        storage->context = context;
+        allocation = (u8_t *)storage + SIZEOF_TCP_STORAGE;
+        type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_BULK);
+      } else {
+        SYS_ARCH_PROTECT(level);
+        loopback_bulk_live--;
+        SYS_ARCH_UNPROTECT(level);
+      }
+    }
+  }
+#endif
 #else
   LWIP_UNUSED_ARG(tcp_data);
   LWIP_UNUSED_ARG(pcb);
@@ -326,7 +359,7 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
                          length, length, type, 0);
   p->allocation_prefix = prefix;
 #if BOAROS_LWIP_TCP_WRITEV
-  if (storage) __atomic_store_n(storage->slot, p, __ATOMIC_RELAXED);
+  if (storage && storage->slot) __atomic_store_n(storage->slot, p, __ATOMIC_RELAXED);
 #endif
   LWIP_ASSERT("pbuf_alloc: pbuf->payload properly aligned",
               ((mem_ptr_t)p->payload % MEM_ALIGNMENT) == 0);
@@ -335,9 +368,9 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
 
 #if BOAROS_LWIP_TCP_WRITEV
 struct pbuf *
-boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, struct tcp_pcb *pcb, int pair)
+boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, struct tcp_pcb *pcb, int pair, u16_t end)
 {
-  return pbuf_alloc_ram(layer, length, 1, pcb, pair);
+  return pbuf_alloc_ram(layer, length, 1, pcb, pair, end);
 }
 #endif
 
@@ -424,7 +457,7 @@ pbuf_alloc(pbuf_layer layer, u16_t length, pbuf_type type)
       break;
     }
     case PBUF_RAM:
-      p = pbuf_alloc_ram(layer, length, 0, NULL, 0);
+      p = pbuf_alloc_ram(layer, length, 0, NULL, 0, 0);
       break;
     default:
       LWIP_ASSERT("pbuf_alloc: erroneous type", 0);
@@ -849,6 +882,15 @@ pbuf_deallocate(struct pbuf *p)
       mem_free((u8_t *)p - p->allocation_prefix);
 #if BOAROS_LWIP_TCP_WRITEV
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+    } else if (alloc_src == PBUF_ALLOC_SRC_TCP_BULK) {
+      struct pbuf_tcp_storage *storage = pbuf_tcp_storage(p);
+      SYS_ARCH_DECL_PROTECT(level);
+      boaros_lwip_tcp_storage_release(storage->context, storage);
+      SYS_ARCH_PROTECT(level);
+      LWIP_ASSERT("live loopback bulk body", loopback_bulk_live);
+      loopback_bulk_live--;
+      SYS_ARCH_UNPROTECT(level);
+      boaros_lwip_capacity_available(-1);
     } else if (alloc_src == PBUF_ALLOC_SRC_TCP_LOOPBACK) {
       memp_free(MEMP_TCP_LOOPBACK_BODY, (u8_t *)p - p->allocation_prefix);
 #endif
@@ -1572,7 +1614,7 @@ pbuf_clone_shared(pbuf_layer layer, struct pbuf *p, u16_t private_length)
 #if BOAROS_LWIP_TCP_WRITEV
          && alloc_src != PBUF_ALLOC_SRC_TCP_STORAGE
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
-         && alloc_src != PBUF_ALLOC_SRC_TCP_LOOPBACK
+         && alloc_src != PBUF_ALLOC_SRC_TCP_LOOPBACK && alloc_src != PBUF_ALLOC_SRC_TCP_BULK
 #endif
 #endif
         ) ||
