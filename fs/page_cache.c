@@ -3772,7 +3772,10 @@ static int copy_cached_source(struct kernel_page_cache *cache,struct kernel_vfs_
         struct kernel_page_cache_entry *entry=NULL,*candidate=NULL;
         int whole=!start && count==BOAROS_PAGE_SIZE;
         enum kernel_page_cache_status status;
+        bool copied_direct;
+        size_t skew = 0;
 PrepareTarget:
+        copied_direct = false;
         if (whole && offset==old_size) {
             /* 新的完整 EOF 页不需要旧内容。先填私有页，发布时再查
              * 索引和容量，避免每页为同一个未命中先取得一次缓存锁。 */
@@ -3786,7 +3789,18 @@ PrepareTarget:
             return status==KERNEL_PAGE_CACHE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
         }
         struct kernel_page_cache_write_borrow writer={0};
-        if (!kernel_vfs_write_source_prepare(source,count,&view)) {
+#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+        if (candidate && whole && offset == old_size) {
+            uint64_t user;
+            if (cached_user_batch(source, offset, count, &user) &&
+                kernel_mm_copy_ready_to_private_page(source->mm, user, candidate->data)) {
+                copied_direct = true;
+                skew = user & BOAROS_PAGE_MASK;
+                view.size = count;
+            }
+        }
+#endif
+        if (!copied_direct && !kernel_vfs_write_source_prepare(source,count,&view)) {
             if (candidate) (void)abandon_entry(cache,candidate,KERNEL_PAGE_CACHE_STATUS_OK);
             kernel_page_cache_resize_finish(&resize,old_size);
             if (entry) {
@@ -3836,7 +3850,10 @@ PrepareTarget:
             /* 私有页尚无读取者；先填入，再一次发布ready和dirty。
              * 竞胜页或写资格关闭时，原来源游标仍可重试。 */
             copied_source=*source;
-            kernel_vfs_write_source_copy_view(&copied_source,candidate->data+start,&view);
+            if (copied_direct) {
+                kernel_vfs_write_source_advance(&copied_source, count);
+                copied_source.chunks += !!skew;
+            } else kernel_vfs_write_source_copy_view(&copied_source,candidate->data+start,&view);
         }
         kernel_vfs_node_lock(node,&io,1);
         int admitted=0,published=0;
@@ -3846,7 +3863,7 @@ PrepareTarget:
             struct kernel_page_cache_entry *current = last && candidate->page_index <= last->page_index ?
                 index_find(node, candidate->page_index) : NULL;
             if (current) {
-                if (entry_load_status(current) == KERNEL_PAGE_CACHE_STATUS_OK) {
+                if (!copied_direct && entry_load_status(current) == KERNEL_PAGE_CACHE_STATUS_OK) {
                     entry=current;entry_borrow(entry);address=entry->physical_address;
                     admitted=resize.entry==entry || writer_begin(entry,&writer);
                 }
@@ -3861,6 +3878,13 @@ PrepareTarget:
         if (candidate) (void)abandon_entry(cache,candidate,KERNEL_PAGE_CACHE_STATUS_OK);
         if (!admitted) {
             kernel_lock_release(&io);
+            if (copied_direct) {
+                /* Another loader published the target. Retry against that
+                 * page with the ordinary source and destination borrows. */
+                candidate = NULL;
+                whole = 0;
+                goto PrepareTarget;
+            }
             kernel_vfs_write_source_finish(source,&view);
             kernel_page_cache_resize_finish(&resize,old_size);
             if (entry) {
