@@ -1749,8 +1749,9 @@ static enum kernel_files_status unix_write_request(struct kernel_files *files, s
     return KERNEL_FILES_STATUS_OK;
 }
 
-/* The existing task scratch holds page references, not another payload copy. */
-enum { TCP_USER_PINS_INLINE=4, TCP_USER_SHORT_WRITE=256,
+/* The task scratch holds the page loans and fragments for one send. An
+ * unaligned 16 KiB payload can straddle five 4 KiB pages. */
+enum { TCP_USER_PINS_INLINE=BOAROS_PAGE_SIZE == 4096U ? 5 : 4, TCP_USER_SHORT_WRITE=256,
 #if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
        TCP_USER_PINS_MAX=9 /* Unaligned 32 KiB send window. */
 #else
