@@ -3388,6 +3388,10 @@ static void retire_received(struct kernel_socket *socket)
     }
 }
 
+#if !defined(BOAROS_ARCH_LOONGARCH)
+static void service_loopback(struct kernel_socket_service_result *, unsigned);
+#endif
+
 /* The serial TCP path can return credit and receive buffers before the
  * reader gives up its OFD pin. A contended owner keeps the queued path. */
 static __attribute__((noinline)) int try_retire_received(struct kernel_socket *socket, int need_input)
@@ -3399,6 +3403,13 @@ static __attribute__((noinline)) int try_retire_received(struct kernel_socket *s
         return 0;
     }
     retire_received(socket);
+#if !defined(BOAROS_ARCH_LOONGARCH)
+    if (scope.outer && socket->tcp_loopback && loopback_notification_deferred) {
+        /* Finish the window update this scope put on the empty queue. */
+        struct kernel_socket_service_result result={0};
+        service_loopback(&result,4);
+    }
+#endif
     if (need_input && scope.outer && network_receive_inline)
         (void)network_receive_inline(network_context);
     kernel_socket_protocol_leave(&scope);
@@ -5737,12 +5748,16 @@ int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
     if (!error && size) {
         if (size > available) size = available;
         if (!size) {
-            /* A full send budget on a shard can mean only unacknowledged
-             * bytes. Its real output is covered by the committing request,
-             * pending work, or the NIC/pool retry queues. A deferred prefix
-             * still needs a push before its writer waits for credit. */
             int require_output = request->progressed & SOCKET_WRITE_DEFERRED;
-            if (!request->socket->tx_budget
+            int full = !request->socket->tx_budget;
+#if !defined(BOAROS_ARCH_LOONGARCH)
+            /* A plain loopback write with no accepted prefix can wait for
+             * the ACK or retry that already owns its outstanding data. */
+            if (request->socket->tcp_loopback && !request->progressed &&
+                !request->socket->cork && !(flags & KERNEL_SOCKET_MSG_MORE))
+                full = 0;
+#endif
+            if (full
 #if BOAROS_USER_SMP
                 && !tcp_socket_cpu(request->socket)
 #endif

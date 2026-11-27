@@ -78,6 +78,40 @@ static void options(int fd)
     CHECK(close(only)==0);
     pass("per-call-append-sync");
 }
+static void append_ready_source(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *input = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *output = malloc(page);
+    CHECK(input != MAP_FAILED && output);
+    for (size_t i = 0; i < 2 * page; i++)
+        input[i] = (unsigned char)(i * 19u + i / 23u);
+
+    const char *path = "/vectors-append-ready";
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600);
+    CHECK(fd >= 0);
+    const size_t skew[] = {0, 7, 63, 127};
+    for (size_t i = 0; i < sizeof(skew) / sizeof(skew[0]); i++)
+        CHECK(write(fd, input + skew[i], page) == (ssize_t)page);
+    CHECK(!mprotect(input + page, page, PROT_NONE));
+    CHECK(write(fd, input + page - 33, page) == 33);
+    errno = 0;
+    CHECK(write(fd, input + page, page) == -1 && errno == EFAULT);
+    CHECK(!mprotect(input + page, page, PROT_READ));
+    CHECK(!fsync(fd));
+    CHECK(!posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED));
+    for (size_t i = 0; i < sizeof(skew) / sizeof(skew[0]); i++) {
+        CHECK(pread(fd, output, page, (off_t)(i * page)) == (ssize_t)page);
+        CHECK(!memcmp(output, input + skew[i], page));
+    }
+    CHECK(pread(fd, output, page, (off_t)(4 * page)) == 33);
+    CHECK(!memcmp(output, input + page - 33, 33));
+    CHECK(!close(fd) && !unlink(path) && !munmap(input, 2 * page));
+    free(output);
+    puts("APPEND READY SOURCE PASS full, skewed, short and invalid");
+}
+
 static void vectors_faults(int fd)
 {
     struct iovec *iov=calloc(1025,sizeof(*iov));CHECK(iov);
@@ -292,6 +326,7 @@ int main(void)
 {
     setvbuf(stdout,NULL,_IONBF,0);
     int fd=open("/vectors-v2.data",O_RDWR|O_CREAT|O_TRUNC,0600);CHECK(fd>=0);
+    append_ready_source();
     local_user_copy(fd);positions(fd);options(fd);vectors_faults(fd);signals_and_seals(fd);concurrent_append(fd);
     CHECK(!fsync(fd) && !close(fd) && !unlink("/vectors-v2.data"));
     printf("VECTORS2 PASS cases=%u\n",cases);return 0;

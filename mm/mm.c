@@ -3134,6 +3134,49 @@ unsigned kernel_mm_copy_cache_to_ready_user_pages(const struct kernel_mm *mm, ui
 #endif
 
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
+bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t address,
+    void *destination)
+{
+    struct kernel_mm_record *record;
+    if (kernel_user_range_check(address, BOAROS_PAGE_SIZE) ||
+        mm->state != KERNEL_MM_LIVE || resolve_record(mm, &record))
+        return false;
+
+    size_t skew = address & BOAROS_PAGE_MASK;
+    unsigned count = 1 + !!skew;
+    uint64_t physical[2];
+    void *source[2];
+    unsigned ready = 0;
+
+    /* On one CPU, keeping the task running keeps the verified mappings
+     * live. The destination has no readers and cannot alias user memory. */
+    kernel_preempt_disable();
+    {
+        KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
+        if (pin_admission_closed(record) != 1 && !record->pending_retirement) {
+            unsigned mapped = riscv_sv39_user_accessible_pages(&record->space,
+                address - skew, count, KERNEL_MM_READ, physical);
+            for (; ready < mapped; ready++) {
+                if (record->has_secret_mappings && kernel_secretmem_page_protected(physical[ready]))
+                    break;
+                if (physical_page_map_owned(mm->allocator, physical[ready], &source[ready]))
+                    break;
+            }
+        }
+    }
+    if (ready == count) {
+        COST_SCOPE(copy, UACCESS_COPY_TICKS);
+        size_t first = BOAROS_PAGE_SIZE - skew;
+        memcpy(destination, (const unsigned char *)source[0] + skew, first);
+        if (skew) memcpy((unsigned char *)destination + first, source[1], skew);
+        COST_ADD(UACCESS_COPY_BYTES, BOAROS_PAGE_SIZE);
+        COST_ADD(COPY_FROM_USER, BOAROS_PAGE_SIZE);
+        COST_IO_ADD(3, BOAROS_PAGE_SIZE);
+    }
+    kernel_preempt_enable();
+    return ready == count;
+}
+
 unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first,
     const void *const *source, unsigned count)
 {
