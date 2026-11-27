@@ -304,8 +304,8 @@ static int loopback_window_update(const struct tcp_pcb *connected)
 {
     const struct boaros_lwip_hooks hooks = {.tcp_output = record_window_update};
     boaros_lwip_set_hooks(&hooks);
-    const u32_t old_window[] = {32768, 16384, 0, 32768};
-    for (unsigned i = 0; i < 4; ++i) {
+    const u32_t old_window[] = {32768, 16384, 0, 32768, 8192, 16383};
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(old_window); ++i) {
         struct tcp_pcb pcb = *connected;
         pcb.rcv_nxt = UINT32_MAX - 8192U;
         pcb.rcv_wnd = pcb.rcv_ann_wnd = old_window[i];
@@ -313,7 +313,7 @@ static int loopback_window_update(const struct tcp_pcb *connected)
         pcb.flags = i == 3 ? TF_ACK_DELAY : 0;
         window_updates = 0;
         tcp_recved(&pcb, 16384);
-        if (pcb.rcv_ann_wnd != old_window[i] + 16384 || window_updates != (i != 0))
+        if (pcb.rcv_ann_wnd != old_window[i] + 16384 || window_updates != (i >= 2))
             return 161;
     }
     boaros_lwip_set_hooks(NULL);
