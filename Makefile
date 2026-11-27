@@ -293,6 +293,12 @@ LWEXT4_SOURCES := \
 	third_party/lwext4/src/ext4_truncate.c
 
 LWIP_CPPFLAGS := -Inet/lwip_port/include -Ithird_party/lwip/src/include
+ifneq ($(LOOPBACK_TCP_MSS),)
+ifeq ($(filter $(LOOPBACK_TCP_MSS),8192 16384),)
+$(error LOOPBACK_TCP_MSS must be 8192 or 16384 bytes)
+endif
+LWIP_CPPFLAGS += -DBOAROS_LWIP_LOOPBACK_MSS=$(LOOPBACK_TCP_MSS)
+endif
 LWIP_SOURCES := \
 	third_party/lwip/src/core/def.c \
 	third_party/lwip/src/core/inet_chksum.c \
@@ -1398,16 +1404,17 @@ prune-build:
 -include $(DEPS)
 
 .PHONY: test-allocator-release-host
-build/host/lwip-port: tests/host/lwip_port_test.c tests/host/lwip_shared_payload.h tests/host/lwip_receive_policy.h \
+HOST_LWIP_PORT := build/host/lwip-port$(if $(LOOPBACK_TCP_MSS),-$(LOOPBACK_TCP_MSS))
+$(HOST_LWIP_PORT): tests/host/lwip_port_test.c tests/host/lwip_shared_payload.h tests/host/lwip_receive_policy.h \
+		net/lwip_port/include/lwipopts.h \
 		net/lwip_port/port.c $(filter third_party/lwip/%,$(LWIP_SOURCES))
 	@mkdir -p $(dir $@)
-	cc -std=c11 -Wall -Wextra -Werror -Inet/lwip_port/include \
-		-Ithird_party/lwip/src/include -idirafter include \
+	cc -std=c11 -Wall -Wextra -Werror $(LWIP_CPPFLAGS) -idirafter include \
 		tests/host/lwip_port_test.c net/lwip_port/port.c \
 		$(filter third_party/lwip/%,$(LWIP_SOURCES)) -o $@
 
 .PHONY: test-lwip-host
-test-lwip-host: build/host/lwip-port
+test-lwip-host: $(HOST_LWIP_PORT)
 	$<
 	python3 -B tests/host/network_owner.py --case all
 
