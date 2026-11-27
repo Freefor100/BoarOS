@@ -74,6 +74,9 @@ struct kernel_vfs_size_limit;
 int kernel_vfs_check_write_limit(struct kernel_vfs_size_limit *, uint64_t, size_t *);
 struct kernel_memory_object;
 struct kernel_memory_object *kernel_vfs_file_memory(const struct kernel_vfs_file *file);
+/* An independent live owner excludes final inode disposal during the batch. */
+void kernel_vfs_node_release_pinned_refs(struct kernel_vfs_node *node,unsigned count);
+
 struct kernel_page_cache;
 struct kernel_page_cache_entry;
 struct kernel_page_cache_tree {

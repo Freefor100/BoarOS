@@ -336,6 +336,7 @@ void kernel_page_cache_truncate(struct kernel_page_cache *cache,
 /* Inode write owner excludes writeback capture; caller first drains dirty
  * bytes in every intersecting page and closes its mmap publication epoch. */
 /* Hint eviction: only clean, unmapped, unborrowed pages in this inode. */
+/* The caller retains its file or inode throughout range eviction. */
 void kernel_page_cache_dontneed(struct kernel_page_cache *, struct kernel_vfs_node *,
     uint64_t first, uint64_t last);
 void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,

@@ -6834,6 +6834,11 @@ static void release_node_pin(struct kernel_vfs_node **owner)
     if (*owner && kernel_vfs_node_release(owner)) __builtin_trap();
 }
 
+void kernel_vfs_node_release_pinned_refs(struct kernel_vfs_node *node,unsigned count)
+{
+    if (__atomic_fetch_sub(&node->references,count,__ATOMIC_ACQ_REL)<=count) __builtin_trap();
+}
+
 int kernel_vfs_node_release(struct kernel_vfs_node **owner)
 {
     struct kernel_vfs_node *node;

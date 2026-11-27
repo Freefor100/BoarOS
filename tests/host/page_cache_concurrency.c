@@ -3785,6 +3785,20 @@ static void *close_during_timestamp(void *unused)
     __atomic_store_n(&timestamp_owner.close_done,1,__ATOMIC_RELEASE);
     return NULL;
 }
+struct clean_advice {
+    struct kernel_page_cache *cache;
+    struct kernel_vfs_node *node;
+    uint64_t last;
+};
+
+static void *remote_clean_advice(void *arg)
+{
+    struct clean_advice *work=arg;
+    cache_test_attach(1);
+    kernel_page_cache_dontneed(work->cache,work->node,0,work->last);
+    return NULL;
+}
+
 static void indexed_reclaim(struct kernel_page_cache *cache,const char *path)
 {
     image_fd=open(path,O_RDWR);assert(image_fd>=0);
@@ -3853,6 +3867,32 @@ static void indexed_reclaim(struct kernel_page_cache *cache,const char *path)
     assert(!kernel_vfs_create(&mount,"/reclaim-window",0600,&file));
     kernel_page_cache_range_statistics(cache,kernel_vfs_file_node(&file),0,1024,&stats);
     assert(!stats.cached && !stats.evicted);
+    node=kernel_vfs_file_node(&file);
+    assert(!kernel_vfs_ftruncate(&file,40U*BOAROS_PAGE_SIZE));
+    /* Two batches straddle a borrowed page and a dirty page. Every clean
+     * owner in range can be returned before the remote adviser finishes. */
+    for (unsigned i=0;i<40;i++) {
+        assert(!kernel_page_cache_get(cache,&file,i,&held[i],&valid));
+        if (i!=16) assert(!physical_page_release(cache->allocator,held[i]));
+    }
+    unsigned char value=0x75;
+    size_t written=0;
+    assert(!kernel_vfs_pwrite(&file,23U*BOAROS_PAGE_SIZE,&value,1,&written) && written==1);
+    uint32_t refs=node->references;
+    struct clean_advice work={cache,node,35};
+    pthread_t adviser;
+    assert(!pthread_create(&adviser,NULL,remote_clean_advice,&work));
+    assert(!pthread_join(adviser,NULL));
+    kernel_page_cache_range_statistics(cache,node,0,39,&stats);
+    assert(stats.cached==6 && stats.dirty==1 && node->references==refs-34);
+    assert(!physical_page_release(cache->allocator,held[16]));
+    uint64_t error=0;
+    assert(!kernel_vfs_sync(&file,0,&error));
+    kernel_page_cache_dontneed(cache,node,0,39);
+    kernel_page_cache_range_statistics(cache,node,0,39,&stats);
+    assert(!stats.cached && !stats.dirty);
+    unsigned char check=0;
+    assert(!kernel_vfs_pread(&file,23U*BOAROS_PAGE_SIZE,&check,1,&written,NULL) && written==1 && check==value);
     assert(!kernel_vfs_unlink(&mount,"/reclaim-window") && !kernel_vfs_close(&file));
     assert(!kernel_vfs_unmount(&mount) && !kernel_page_cache_destroy(cache) && !close(image_fd));
     puts("PASS indexed range/reclaim:128 pinned predecessors, later clean victim, removed/touched scan position and all owners returned");
