@@ -357,6 +357,8 @@ struct boaros_lwip_tcp_context {
   u8_t *input_flags;
 #if BOAROS_USER_SMP
   struct netif **input_ack_batch;
+#else
+  struct tcp_pcb *input_cache[128];
 #endif
 };
 
@@ -480,14 +482,35 @@ extern struct tcp_pcb ** const tcp_pcb_lists[NUM_TCP_PCB_LISTS];
 
 #endif /* LWIP_DEBUG */
 
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && !BOAROS_USER_SMP
+#ifdef BOAROS_LWIP_TCP_CONTEXT
+#define tcp_serial_input_cache (boaros_lwip_tcp_context_current()->input_cache)
+#else
+extern struct tcp_pcb *tcp_serial_input_cache[128];
+#endif
+static inline struct tcp_pcb **tcp_input_cache_slot(struct tcp_pcb **cache,
+    u16_t local, u16_t remote)
+{
+  /* The roles reverse on the other half of a loopback connection. */
+  u32_t key = (u32_t)local * 0x9e3779b1U + (u32_t)remote * 0x85ebca77U;
+  return &cache[key >> 25];
+}
+#define TCP_INPUT_CACHE_INVALIDATE(cache, pcb) \
+  (*tcp_input_cache_slot((cache), (pcb)->local_port, (pcb)->remote_port) = NULL)
+#else
+#define TCP_INPUT_CACHE_INVALIDATE(cache, pcb) ((void)0)
+#endif
+
 #define TCP_REG_ACTIVE(npcb)                       \
   do {                                             \
+    TCP_INPUT_CACHE_INVALIDATE(tcp_serial_input_cache, npcb); \
     TCP_REG(&tcp_active_pcbs, npcb);               \
     tcp_active_pcbs_changed = 1;                   \
   } while (0)
 
 #define TCP_RMV_ACTIVE(npcb)                       \
   do {                                             \
+    TCP_INPUT_CACHE_INVALIDATE(tcp_serial_input_cache, npcb); \
     TCP_RMV(&tcp_active_pcbs, npcb);               \
     tcp_active_pcbs_changed = 1;                   \
   } while (0)

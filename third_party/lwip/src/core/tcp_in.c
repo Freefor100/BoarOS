@@ -189,6 +189,15 @@ static int tcp_prepare_input(struct tcp_input_state *rx,struct pbuf *p,u8_t hdrl
   return 1;
 }
 
+static int
+tcp_tuple_matches(const struct tcp_pcb *pcb, const struct tcp_input_state *rx,
+                  u16_t remote, u16_t local, u8_t input_index)
+{
+  return pcb->remote_port == remote && pcb->local_port == local &&
+         (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == input_index) &&
+         ip_addr_eq(&pcb->remote_ip, rx->src) && ip_addr_eq(&pcb->local_ip, rx->dst);
+}
+
 static struct tcp_pcb *
 tcp_input_active(const struct tcp_input_state *rx, int move)
 {
@@ -196,12 +205,21 @@ tcp_input_active(const struct tcp_input_state *rx, int move)
   u16_t local_port = lwip_ntohs(rx->tcphdr->dest);
   u8_t input_index = netif_get_index(rx->inp);
 
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && !BOAROS_USER_SMP
+  struct tcp_pcb **slot = tcp_input_cache_slot(tcp_serial_input_cache,
+                                               local_port, remote_port);
+  if (*slot && tcp_tuple_matches(*slot, rx, remote_port, local_port, input_index)) {
+    TCP_STATS_INC(tcp.cachehit);
+    return *slot;
+  }
+#endif
   for (struct tcp_pcb **link = &tcp_active_pcbs; *link != NULL; link = &(*link)->next) {
     struct tcp_pcb *pcb = *link;
     LWIP_ASSERT("tcp_input: active PCB state", pcb->state != CLOSED && pcb->state != LISTEN && pcb->state != TIME_WAIT);
-    if (pcb->remote_port != remote_port || pcb->local_port != local_port ||
-        (pcb->netif_idx != NETIF_NO_INDEX && pcb->netif_idx != input_index) ||
-        !ip_addr_eq(&pcb->remote_ip, rx->src) || !ip_addr_eq(&pcb->local_ip, rx->dst)) continue;
+    if (!tcp_tuple_matches(pcb, rx, remote_port, local_port, input_index)) continue;
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && !BOAROS_USER_SMP
+    *slot = pcb;
+#endif
     if (move) {
       if (link != &tcp_active_pcbs) {
         *link = pcb->next;
