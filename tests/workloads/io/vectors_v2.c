@@ -218,6 +218,15 @@ static void local_user_copy(int fd)
     }
     CHECK(!mprotect(output+page,page,PROT_NONE));
     CHECK(pread(fd,output,size,0)==(ssize_t)page && !memcmp(input,output,page));
+    /* Shift the file source relative to each destination and fault at
+     * different word stores of the same bounded user-copy buffer. */
+    for (unsigned prefix = 1; prefix <= 64; ++prefix) {
+        unsigned char *dest = output + page - prefix;
+        size_t from = 1 + (prefix % 7);
+        memset(dest - 1, 0xa5, prefix + 1);
+        CHECK(pread(fd,dest,128,from) == (ssize_t)prefix);
+        CHECK(dest[-1] == 0xa5 && !memcmp(dest,input+from,prefix));
+    }
     CHECK(!mprotect(output,page,PROT_READ));
     errno=0;CHECK(pread(fd,output,32,0)==-1 && errno==EFAULT);
     CHECK(!mprotect(output,2*page,PROT_READ|PROT_WRITE));

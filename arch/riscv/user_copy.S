@@ -139,6 +139,8 @@ riscv_uaccess_fixups_start:
     addi a6,a6,8
     addi a5,a5,1
     bne a5,a3,.Lshift_prefix\@
+    addi t6,a4,24
+    bgeu a2,t6,.Lshift_batch\@
 .Lshift_words\@:
     ld a5,0(a3)
     sll t0,a5,t4
@@ -168,6 +170,44 @@ riscv_uaccess_fixups_start:
     li t6,SUM
     csrc sstatus,t6
     ret
+    .if \to_user
+    /* The last aligned kernel load must fit inside the supplied source.
+     * t2 carries the bytes preceding a3. All four user stores are aligned;
+     * their fixups report the completed prefix independently. */
+    .p2align 7
+.Lshift_batch\@:
+    ld a5,0(a3)
+    ld a6,8(a3)
+    ld a7,16(a3)
+    ld t1,24(a3)
+    sll t0,a5,t4
+    or t2,t2,t0
+    srl t0,a5,t3
+    sll a5,a6,t4
+    or a5,a5,t0
+    srl t0,a6,t3
+    sll a6,a7,t4
+    or a6,a6,t0
+    srl t0,a7,t3
+    sll a7,t1,t4
+    or a7,a7,t0
+.Lwrite_shift0\@:
+    sd t2,0(a0)
+.Lwrite_shift8\@:
+    sd a5,8(a0)
+.Lwrite_shift16\@:
+    sd a6,16(a0)
+.Lwrite_shift24\@:
+    sd a7,24(a0)
+    srl t2,t1,t3
+    addi a0,a0,32
+    addi a1,a1,32
+    addi a2,a2,-32
+    addi a3,a3,32
+    bgeu a2,t6,.Lshift_batch\@
+    bgeu a2,a4,.Lshift_words\@
+    j .Lbytes\@
+    .endif
 .Lfail24\@:
     addi a2,a2,-24
     j .Lfail\@
@@ -191,6 +231,10 @@ riscv_uaccess_fixups_start:
     recover .Lwrite_word\@,.Lfail\@
     recover .Lwrite_dst_align\@,.Lfail\@
     recover .Lwrite_shift_word\@,.Lfail\@
+    recover .Lwrite_shift0\@,.Lfail\@
+    recover .Lwrite_shift8\@,.Lfail8\@
+    recover .Lwrite_shift16\@,.Lfail16\@
+    recover .Lwrite_shift24\@,.Lfail24\@
     recover .Lwrite_byte\@,.Lfail\@
     .else
     recover .Lread_align\@,.Lfail\@
