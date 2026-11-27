@@ -36,11 +36,46 @@ static uint64_t allocate(void)
     return physical;
 }
 #define HUGE (UINT64_C(1)<<21)
+static void exclusive_cow_neighbors(void)
+{
+    const uint64_t available = physical_page_available(&pages);
+    struct arch_mmu_user_space space = {0};
+    struct kernel_mm_leaf_preparation tables = KERNEL_MM_LEAF_PREPARATION_INIT;
+    const uint64_t base = 0x400000, page_size = BOAROS_PAGE_SIZE;
+    uint64_t frames[8], *slot;
+    struct kernel_mm_leaf leaf;
+    unsigned missing;
+    assert(!arch_mmu_user_space_init(&space, &pages, &kernel));
+    assert(!arch_mmu_user_leaf_missing(&space, base, &missing));
+    for (unsigned i = 0; i < 2; ++i)
+        if (missing & (1U << i)) tables.tables[i] = allocate();
+    for (unsigned i = 0; i < 8; ++i) {
+        frames[i] = allocate();
+        assert(!arch_mmu_user_map_prepared_page(&space, base + i * page_size,
+            frames[i], ARCH_MMU_READ | ARCH_MMU_WRITE,
+            KERNEL_MM_LEAF_COW | (i == 6 ? KERNEL_MM_LEAF_FILE : 0), &tables));
+    }
+    assert(!physical_page_acquire(&pages, frames[3]));
+    assert(!arch_mmu_user_protect_owned_page(&space, base + 4 * page_size, 0));
+    assert(!arch_mmu_user_leaf_probe_slot(&space, base + 2 * page_size, &leaf, &missing, &slot));
+    assert(!arch_mmu_user_cow_upgrade(&space, slot, leaf.cookie, ARCH_MMU_READ | ARCH_MMU_WRITE));
+    assert(riscv_sv39_user_cow_reuse_neighbors(&space, slot, base + 2 * page_size,
+        base + page_size, base + 7 * page_size) == 2);
+    for (unsigned i = 0; i < 8; ++i) {
+        assert(!arch_mmu_user_leaf_snapshot(&space, base + i * page_size, &leaf));
+        assert(leaf.physical_address == frames[i]);
+        assert(!!(leaf.permissions & ARCH_MMU_WRITE) == (i == 1 || i == 2 || i == 5));
+    }
+    assert(!physical_page_release(&pages, frames[3]));
+    assert(!arch_mmu_user_space_destroy(&space));
+    assert(physical_page_available(&pages) == available);
+}
 int main(void)
 {
  mm_test_attach(0);struct boot_memory_layout layout={0};layout.usable_count=1;layout.usable[0].size=sizeof(pool);
  assert(!physical_page_allocator_init(&pages,&layout)&&!physical_page_allocator_bind_access(&pages,access)&&!physical_page_allocator_finalize(&pages));
  kernel=(struct arch_mmu_page_table){.allocator=&pages,.root_address=allocate(),.table_pages=1,.state=ARCH_MMU_STATE_ACTIVE};
+ exclusive_cow_neighbors();
  uint64_t baseline=physical_page_available(&pages);struct arch_mmu_user_space space={0};
  assert(!arch_mmu_user_space_init(&space,&pages,&kernel));
  uint64_t va=0x300000,data=allocate();unsigned missing;
