@@ -3392,6 +3392,43 @@ static void serial_loopback_receive_credit(void)
     CHECK(kernel_socket_finish_read(&request,0)==4 && retired_payloads==2);
     kernel_socket_destroy(socket);
     CHECK(!heap_live);
+
+    struct kernel_socket *listener=NULL,*writer=NULL,*reader=NULL;
+    connected_pair(&listener,&writer,&reader);
+    CHECK(!kernel_socket_set_option(writer,KERNEL_SOCKET_NODELAY,1));
+    static char segment[BOAROS_LWIP_LOOPBACK_MSS];
+    const unsigned segments=BOAROS_LWIP_LOOPBACK_WINDOW/sizeof(segment);
+    for (unsigned i=0;i<segments;i++) {
+        CHECK(write_buffer(writer,segment,sizeof(segment),0)==sizeof(segment));
+        kernel_socket_protocol_enter(&scope);
+        tcp_ack_now(reader->tcp);
+        CHECK(tcp_output(reader->tcp)==ERR_OK);
+        kernel_socket_protocol_leave(&scope);
+        tcp_more_service();
+    }
+    CHECK(!writer->tcp->snd_wnd && reader->rx_bytes==BOAROS_LWIP_LOOPBACK_WINDOW);
+    for (unsigned i=0;i<segments;i++)
+        CHECK(write_buffer(writer,segment,sizeof(segment),0)==sizeof(segment));
+    CHECK(!ready_work.head && !writer->tx_budget && writer->tcp->unsent);
+    CHECK(write_buffer(writer,segment,1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
+    CHECK(!ready_work.head && !loopback_pending);
+
+    /* Returning a full-window prefix can deliver its update and the first
+     * resumed data within the read's protocol scope. */
+    pin=(void *)reader;
+    uint32_t before_send=writer->tcp->snd_nxt;
+    CHECK(kernel_socket_reserve_read(reader,NULL,&request,&pin,2U*sizeof(segment),0,NULL)==2U*sizeof(segment));
+    CHECK(kernel_socket_finish_read(&request,0)==2U*sizeof(segment));
+    CHECK(writer->tcp->snd_nxt-before_send==2U*sizeof(segment));
+    tcp_more_service();
+    CHECK(!loopback_pending && reader->rx_bytes==BOAROS_LWIP_LOOPBACK_WINDOW);
+
+    kernel_socket_destroy(writer);
+    kernel_socket_destroy(reader);
+    kernel_socket_destroy(listener);
+    tcp_more_service();
+    kernel_socket_network_purge_orphans();
+    CHECK(!heap_live);
     puts("PASS serial TCP loopback returns read credit and buffers without queuing work");
 }
 
