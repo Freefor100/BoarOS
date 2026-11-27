@@ -31,6 +31,33 @@ static void pair(int fds[2])
     fds[0]=socket(AF_INET,SOCK_STREAM,0); CHECK(fds[0]>=0 && connect(fds[0],(void *)&address,len)==0);
     fds[1]=accept(listener,0,0); CHECK(fds[1]>=0 && close(listener)==0);
 }
+static void unaligned_send_window(size_t page)
+{
+    const size_t length = 16384;
+    const size_t extent = ((length + page - 1) / page + 1) * page;
+    unsigned char *data = mmap(NULL, extent, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *received = malloc(length);
+    CHECK(data != MAP_FAILED && received);
+    for (size_t i = 0; i < extent; ++i) data[i] = (unsigned char)(i ^ (i >> 8));
+    int fds[2];
+    pair(fds);
+    struct iovec v = {data + 127, length};
+    CHECK(writev(fds[0], &v, 1) == (ssize_t)length);
+    CHECK(recv(fds[1], received, length, MSG_WAITALL) == (ssize_t)length);
+    CHECK(!memcmp(received, data + 127, length));
+    CHECK(mprotect(data + extent - page, page, PROT_NONE) == 0);
+    ssize_t n = writev(fds[0], &v, 1);
+    CHECK((n == -1 && errno == EFAULT) || (n > 0 && (size_t)n <= extent - page - 127));
+    if (n > 0) {
+        CHECK(recv(fds[1], received, (size_t)n, MSG_WAITALL) == n);
+        CHECK(!memcmp(received, data + 127, (size_t)n));
+    }
+    CHECK(recv(fds[1], received, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(close(fds[0]) == 0 && close(fds[1]) == 0 && munmap(data, extent) == 0);
+    free(received);
+}
+
 static void result(const char *name, ssize_t value) { printf("ADMISSION %s=%ld errno=%d pipes=%d\n",name,(long)value,value<0?errno:0,pipes); }
 static void failure(const char *name, ssize_t value, int error) { result(name,value); CHECK(value==-1 && errno==error); }
 static void wait_blocked(pid_t child)
@@ -71,6 +98,7 @@ int main(void)
     CHECK(close(init)==0);
     if (getpid()==1) { CHECK(mkdir("/proc",0755)==0 || errno==EEXIST); CHECK(mount("proc","/proc","proc",0,0)==0 || errno==EBUSY); }
     long page=sysconf(_SC_PAGESIZE); CHECK(page>=4096);
+    unaligned_send_window((size_t)page);
     char *map=mmap(0,(size_t)page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); CHECK(map!=MAP_FAILED);
     memset(map,'a',(size_t)page); CHECK(mprotect(map+page,(size_t)page,PROT_NONE)==0);
     void *outside=(void *)(uintptr_t)UINTPTR_MAX;
