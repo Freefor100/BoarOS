@@ -187,6 +187,9 @@ union tcp_listen_pcbs_t tcp_listen_pcbs;
 /** List of all TCP PCBs that are in a state in which
  * they accept or send data. */
 struct tcp_pcb *tcp_active_pcbs;
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && !BOAROS_USER_SMP
+struct tcp_pcb *tcp_serial_input_cache[128];
+#endif
 /** List of all TCP PCBs in TIME-WAIT state */
 struct tcp_pcb *tcp_tw_pcbs;
 
@@ -311,6 +314,8 @@ boaros_lwip_tcp_context_move_active(struct boaros_lwip_tcp_context *from,
   struct tcp_pcb **link = &from->active;
   while (*link && *link != pcb) link = &(*link)->next;
   LWIP_ASSERT("migrating PCB is absent from its owner", *link == pcb);
+  TCP_INPUT_CACHE_INVALIDATE(from->input_cache, pcb);
+  TCP_INPUT_CACHE_INVALIDATE(to->input_cache, pcb);
   *link = pcb->next;
   from->active_changed = 1;
   if (pcb->boaros_cork_pending) {
@@ -1284,6 +1289,12 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
   if (pcb->boaros_loopback) {
     update_threshold = LWIP_MIN(tcp_rcv_wnd_limit(pcb) / 4, pcb->mss * 4U);
+    /* With credit still available, piggyback a small increase on the next
+     * ACK. Keep the normal threshold for pending ACKs and window reopening. */
+    if (!(pcb->flags & (TF_ACK_DELAY | TF_ACK_NOW)) &&
+        wnd_inflation < ((u32_t)pcb->rcv_ann_wnd + 1U) / 2U) {
+      return;
+    }
   }
   update_threshold = LWIP_MAX(1U, LWIP_MIN(update_threshold, tcp_rcv_wnd_limit(pcb) / 4));
 #endif
@@ -1705,6 +1716,7 @@ tcp_slowtmr_start:
       void *err_arg;
       enum tcp_state last_state;
       tcp_pcb_purge(pcb);
+      TCP_INPUT_CACHE_INVALIDATE(tcp_serial_input_cache, pcb);
       /* Remove PCB from tcp_active_pcbs list. */
       if (prev != NULL) {
         LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
@@ -2573,6 +2585,8 @@ tcp_pcb_remove(struct tcp_pcb **pcblist, struct tcp_pcb *pcb)
    * paths which unlink directly, without clearing the local port first. */
   if (pcb->state != LISTEN && pcb->boaros_owner) boaros_lwip_tcp_pcb_forget(pcb);
 #endif
+  if (pcblist == &tcp_active_pcbs)
+    TCP_INPUT_CACHE_INVALIDATE(tcp_serial_input_cache, pcb);
   TCP_RMV(pcblist, pcb);
 
   tcp_pcb_purge(pcb);

@@ -1942,6 +1942,32 @@ enum riscv_sv39_status riscv_sv39_user_cow_upgrade(struct riscv_sv39_user_space 
     s->cow_in_place++;
     return RISCV_SV39_STATUS_OK;
 }
+unsigned riscv_sv39_user_cow_reuse_neighbors(struct riscv_sv39_user_space *space,
+    uint64_t *slot, uint64_t address, uint64_t vma_start, uint64_t vma_end)
+{
+    /* Aligned groups do not cross a leaf table. The fault handler has
+     * already restored the faulting entry and holds the same MM writer. */
+    const uint64_t span = 8U * (uint64_t)BOAROS_PAGE_SIZE;
+    uint64_t first = address & ~(span - 1U);
+    uint64_t end = first + span;
+    if (first < vma_start) first = vma_start;
+    if (end > vma_end) end = vma_end;
+    uint64_t *entry = slot - ((address - first) >> BOAROS_PAGE_SHIFT);
+    unsigned upgraded = 0;
+    for (uint64_t at = first; at < end; at += BOAROS_PAGE_SIZE, ++entry) {
+        uint64_t old = *entry;
+        if (!present_cow_entry(old) || (old & (RISCV_SV39_PTE_FILE | RISCV_SV39_PTE_EXECUTE))) continue;
+        uint32_t refs;
+        if (physical_page_reference_count(space->allocator, entry_address(old), &refs))
+            __builtin_trap();
+        if (refs != 1) continue;
+        if (!space->cow_pages) __builtin_trap();
+        store_cow_leaf(space, entry, old, entry_address(old), RISCV_SV39_READ | RISCV_SV39_WRITE, 1);
+        ++space->cow_in_place;
+        ++upgraded;
+    }
+    return upgraded;
+}
 enum riscv_sv39_status riscv_sv39_user_cow_replace_prepared(struct riscv_sv39_user_space *s,
     uint64_t *slot, uint64_t cookie, uint64_t replacement, uint32_t permissions,
     struct kernel_mm_retirement *batch)

@@ -286,6 +286,32 @@ static int tcp_data_heap_recovery(int trim)
     return 0;
 }
 
+static unsigned window_updates;
+static void record_window_update(struct tcp_pcb *pcb)
+{
+    if (!(pcb->flags & TF_ACK_NOW)) __builtin_trap();
+    ++window_updates;
+}
+static int loopback_window_update(const struct tcp_pcb *connected)
+{
+    const struct boaros_lwip_hooks hooks = {.tcp_output = record_window_update};
+    boaros_lwip_set_hooks(&hooks);
+    const u32_t old_window[] = {32768, 16384, 0, 32768};
+    for (unsigned i = 0; i < 4; ++i) {
+        struct tcp_pcb pcb = *connected;
+        pcb.rcv_nxt = UINT32_MAX - 8192U;
+        pcb.rcv_wnd = pcb.rcv_ann_wnd = old_window[i];
+        pcb.rcv_ann_right_edge = pcb.rcv_nxt + old_window[i];
+        pcb.flags = i == 3 ? TF_ACK_DELAY : 0;
+        window_updates = 0;
+        tcp_recved(&pcb, 16384);
+        if (pcb.rcv_ann_wnd != old_window[i] + 16384 || window_updates != (i != 0))
+            return 161;
+    }
+    boaros_lwip_set_hooks(NULL);
+    return 0;
+}
+
 static int tcp_copy_heap_reserve(struct tcp_pcb *sender, struct tcp_pcb *receiver)
 {
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
@@ -517,6 +543,10 @@ static int tcp_fin_window_case(const ip_addr_t *address)
         test.receiver->rcv_nxt != start + sizeof(data) + 1 ||
         sender->state != FIN_WAIT_2) return 81;
 
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && !BOAROS_USER_SMP
+    if (*tcp_input_cache_slot(tcp_serial_input_cache, sender->local_port, sender->remote_port) != sender)
+        return 163;
+#endif
     /* A write-only shutdown leaves the application able to receive.
      * Closing its descriptor later starts a fresh FIN-WAIT-2 interval. */
     for (unsigned tick = 0; tick <= 2 * TCP_MSL / TCP_SLOW_INTERVAL; tick++)
@@ -534,6 +564,12 @@ static int tcp_fin_window_case(const ip_addr_t *address)
     if (!active || active->state != LAST_ACK) return 85;
     netif_poll_all();
     if (tcp_tw_pcbs != sender || sender->tmr != tcp_ticks) return 84;
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && !BOAROS_USER_SMP
+    /* A TIME_WAIT tuple is no longer an established-input candidate,
+     * even while its closed endpoint and local port still exist. */
+    for (unsigned i=0; i<LWIP_ARRAYSIZE(tcp_serial_input_cache); i++)
+        if (tcp_serial_input_cache[i] == sender) return 162;
+#endif
     tcp_abort(sender);
     return tcp_close(listener) == ERR_OK ? 0 : 82;
 }
@@ -663,6 +699,8 @@ int main(void)
         tcp_accepted->snd_wnd != BOAROS_LWIP_LOOPBACK_WINDOW) {
         return 44;
     }
+    int window_result=loopback_window_update(tcp_client);
+    if (window_result) return window_result;
     int vector_result=tcp_vector_prefix(tcp_client,tcp_accepted,loop);
     if(vector_result) return vector_result;
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS

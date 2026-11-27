@@ -330,6 +330,10 @@ enum riscv_sv39_status riscv_sv39_user_cow_commit_order(struct riscv_sv39_user_s
  * reference observed by physical_page_cow_borrow under that writer. */
 enum riscv_sv39_status riscv_sv39_user_cow_upgrade(struct riscv_sv39_user_space *,
     uint64_t *slot, uint64_t cookie, uint32_t permissions);
+/* Single CPU, MM metadata writer held. The supplied base-page slot belongs
+ * to the same writable private anonymous VMA throughout the operation. */
+unsigned riscv_sv39_user_cow_reuse_neighbors(struct riscv_sv39_user_space *,
+    uint64_t *slot, uint64_t address, uint64_t vma_start, uint64_t vma_end);
 /* The caller stabilizes the slot and owns the newly allocated base page.
  * Success transfers that reference to the table and retires the old one. */
 enum riscv_sv39_status riscv_sv39_user_cow_replace_prepared(

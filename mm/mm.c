@@ -8359,6 +8359,19 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 if (arch_mmu_user_cow_upgrade(&record->space,cow_slot,cookie,
                     backend_permissions_from_mm(vma->permissions)) != ARCH_MMU_STATUS_OK)
                     __builtin_trap();
+#if BOAROS_MAX_CPUS == 1 && !defined(BOAROS_ARCH_LOONGARCH)
+                /* A private page that outlived its fork sibling can regain
+                 * write access in place. Do not bypass write tracking on
+                 * lazy-free pages or faults serviced by a userspace manager. */
+                if (vma->kind == KERNEL_VMA_KIND_ANONYMOUS &&
+                    vma->fault_policy == KERNEL_VMA_FAULT_DEMAND_ZERO &&
+                    vma->permissions == (KERNEL_MM_READ | KERNEL_MM_WRITE) &&
+                    !(vma->flags & ~(KERNEL_VMA_ANON_HISTORY | KERNEL_VMA_THP_DENY)) &&
+                    !record->lazy_pages && !force && !operation->shared &&
+                    operation->fault_origin == KERNEL_USERFAULT_TRAP)
+                    riscv_sv39_user_cow_reuse_neighbors(&record->space, cow_slot, address,
+                        vma->start, vma->end);
+#endif
                 struct mm_lazy_page *lazy=lazy_find(record,address);
                 if (lazy) lazy_retire(record,lazy);
                 pin_private_fault(operation,vma,old,access);
