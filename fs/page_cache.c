@@ -1322,16 +1322,21 @@ static void retire_index_entry(struct kernel_page_cache_entry *entry)
     cache_page_remove(&entry->node->cache_pages,entry);
 }
 
-static void remove_retired_entry(struct kernel_page_cache *cache,
+static void unpublish_retired_entry(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry *entry)
 {
     struct kernel_page_cache_record *record=cache->record;
     lru_remove(record,entry);
-    entry->cleanup_next=record->cleanup_entries;
-    record->cleanup_entries=entry;
     dirty_clear(entry);
     record->statistics.current_pages--;
     record->statistics.evictions++;
+}
+
+static void remove_retired_entry(struct kernel_page_cache *cache,struct kernel_page_cache_entry *entry)
+{
+    unpublish_retired_entry(cache,entry);
+    entry->cleanup_next=cache->record->cleanup_entries;
+    cache->record->cleanup_entries=entry;
 }
 
 static void remove_entry(struct kernel_page_cache *cache,
@@ -5750,6 +5755,17 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
     (void)drain_entries(cache,&released);
 }
 
+/* Both cache metadata and the inode index protect admission here. After
+ * unlink, new lookups cannot claim the page or its control block. */
+static int clean_page_exclusive(struct kernel_page_cache *cache,
+    struct kernel_page_cache_entry *entry)
+{
+    uint32_t refs;
+    return !entry->dirty_end && !entry_loading(entry) && !entry->writeback && !entry_users(entry) &&
+        !entry->aliases && !__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE) &&
+        !physical_page_reference_count(cache->allocator,entry->physical_address,&refs) && refs==1;
+}
+
 static int retire_clean_page(struct kernel_page_cache *cache,struct kernel_page_cache_entry *entry,int second_chance)
 {
     {
@@ -5759,11 +5775,7 @@ static int retire_clean_page(struct kernel_page_cache *cache,struct kernel_page_
 #else
         (void)second_chance;
 #endif
-        uint32_t references;
-        if (entry->dirty_end || entry_loading(entry) || entry->writeback || entry_users(entry) ||
-            entry->aliases || __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE) ||
-            physical_page_reference_count(cache->allocator,entry->physical_address,&references) || references!=1)
-            return 0;
+        if (!clean_page_exclusive(cache,entry)) return 0;
         entry_borrow(entry);
         retire_index_entry(entry);
     }
@@ -5793,20 +5805,36 @@ void kernel_page_cache_dontneed(struct kernel_page_cache *cache,struct kernel_vf
     if (!cache_live(cache) || !node || first>last) return;
     uint64_t cursor=first,released=0;
     for (;;) {
-        struct kernel_page_cache_entry *retired=NULL;
-        unsigned scanned=0;int done;
+        void *headers[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        uint64_t pages[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        unsigned scanned=0, count=0;
+        int done;
         {
             CACHE_SCOPE(guard,cache);
+            CACHE_INDEX_SCOPE(index,node);
             struct kernel_page_cache_entry *entry=index_at_or_after(node,cursor);
-            while (entry && entry->page_index<=last && scanned++<64) {
+            while (entry && entry->page_index<=last && scanned++<PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
                 struct kernel_page_cache_entry *next=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
                 cursor=entry->page_index+1;
-                if (retire_clean_page(cache,entry,0)) {entry->reclaim_next=retired;retired=entry;}
+                if (clean_page_exclusive(cache,entry)) {
+                    if (entry->page_references_owned!=1) __builtin_trap();
+                    retire_index_entry(entry);
+                    unpublish_retired_entry(cache,entry);
+                    pages[count]=entry->physical_address;
+                    headers[count++]=entry;
+                }
                 entry=next;
             }
             done=!entry || entry->page_index>last;
         }
-        released+=release_reclaimed_pages(cache,retired);
+        if (count) {
+            /* All controls are private after unlink. The open file keeps the
+             * inode alive while these page-cache references are returned. */
+            physical_page_release_batch(cache->allocator,pages,count);
+            kernel_vfs_node_release_pinned_refs(node,count);
+            kernel_heap_release_small_batch(cache->heap,headers,count);
+            released+=count;
+        }
         if (done) break;
     }
     { CACHE_SCOPE(guard,cache);

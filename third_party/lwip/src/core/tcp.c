@@ -1289,10 +1289,12 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
   if (pcb->boaros_loopback) {
     update_threshold = LWIP_MIN(tcp_rcv_wnd_limit(pcb) / 4, pcb->mss * 4U);
-    /* With credit still available, piggyback a small increase on the next
-     * ACK. Keep the normal threshold for pending ACKs and window reopening. */
+    /* Two full segments can reach the peer's next delayed ACK boundary.
+     * Piggyback the update while that much advertised credit remains. */
+    u32_t promised = TCP_SEQ_GT(pcb->rcv_ann_right_edge,pcb->rcv_nxt) ?
+        pcb->rcv_ann_right_edge - pcb->rcv_nxt : 0;
     if (!(pcb->flags & (TF_ACK_DELAY | TF_ACK_NOW)) &&
-        wnd_inflation < ((u32_t)pcb->rcv_ann_wnd + 1U) / 2U) {
+        (promised >= 2U * pcb->mss || wnd_inflation < ((u32_t)pcb->rcv_ann_wnd + 1U) / 2U)) {
       return;
     }
   }
