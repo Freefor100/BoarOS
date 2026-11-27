@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define PHYSICAL_PAGE_MAX_ORDER 31U
-#define PHYSICAL_PAGE_FAULT_BATCH 8U
+#define PHYSICAL_PAGE_BASE_BATCH 8U
 
 enum physical_page_status {
     PHYSICAL_PAGE_STATUS_OK = 0,
@@ -85,8 +85,8 @@ struct physical_page_allocator {
     /* Unpublished order-zero backing. Each nonzero slot owns one reference. */
     uint64_t pipe_spares[2];
 #if BOAROS_MAX_CPUS == 1
-    uint64_t fault_spares[PHYSICAL_PAGE_FAULT_BATCH];
-    unsigned fault_spare_count;
+    uint64_t base_spares[PHYSICAL_PAGE_BASE_BATCH];
+    unsigned base_spare_count;
 #endif
     uint64_t metadata_address;
     uint64_t metadata_pages;
@@ -196,10 +196,10 @@ void physical_page_pipe_drain(struct physical_page_allocator *);
 unsigned physical_page_allocate_batch(struct physical_page_allocator *,
     uint64_t *addresses, unsigned count);
 
-/* Try to supply one base page without running reclaim or waiting. The
- * single-core allocator can refill a bounded reserve in one buddy operation. */
-int physical_page_try_fault(struct physical_page_allocator *, uint64_t *address);
-void physical_page_drain_faults(struct physical_page_allocator *);
+/* Borrow one base page for demand paging or full-page append. An empty
+ * reserve can refill with one buddy operation on a single CPU. No reclaim. */
+int physical_page_try_base(struct physical_page_allocator *, uint64_t *address);
+void physical_page_drain_base_spares(struct physical_page_allocator *);
 void physical_page_release_batch(struct physical_page_allocator *allocator,
     const uint64_t *addresses, unsigned count);
 

@@ -356,8 +356,8 @@ enum physical_page_status physical_page_allocator_init(
     result.recycled_head = PHYSICAL_PAGE_NONE;
     result.pipe_spares[0] = result.pipe_spares[1] = 0;
 #if BOAROS_MAX_CPUS == 1
-    result.fault_spare_count = 0;
-    for (index = 0; index < PHYSICAL_PAGE_FAULT_BATCH; index++) result.fault_spares[index] = 0;
+    result.base_spare_count = 0;
+    for (index = 0; index < PHYSICAL_PAGE_BASE_BATCH; index++) result.base_spares[index] = 0;
 #endif
     result.metadata_address = PHYSICAL_PAGE_NONE;
     result.metadata_pages = 0U;
@@ -1264,7 +1264,7 @@ physical_page_allocator_finalize(struct physical_page_allocator *allocator)
 
 static unsigned reclaim_pipe_spares_locked(struct physical_page_allocator *,struct page_work *);
 #if BOAROS_MAX_CPUS == 1
-static unsigned drain_fault_spares_locked(struct physical_page_allocator *, struct page_work *);
+static unsigned drain_base_spares_locked(struct physical_page_allocator *, struct page_work *);
 #endif
 
 static uint32_t find_free_order(struct physical_page_allocator *a,uint32_t order,struct page_work *work)
@@ -1285,7 +1285,7 @@ static enum physical_page_status allocate_order_locked(struct physical_page_allo
         if (!drain_reserves) return PHYSICAL_PAGE_STATUS_EMPTY;
         unsigned reclaimed = reclaim_pipe_spares_locked(a, work);
 #if BOAROS_MAX_CPUS == 1
-        if (a->fault_spare_count) reclaimed += drain_fault_spares_locked(a, work);
+        if (a->base_spare_count) reclaimed += drain_base_spares_locked(a, work);
 #endif
         if (!reclaimed) return PHYSICAL_PAGE_STATUS_EMPTY;
         found=find_free_order(a,order,work);
@@ -1498,7 +1498,7 @@ unsigned physical_page_allocate_batch(struct physical_page_allocator *a,
     return completed;
 }
 
-int physical_page_try_fault(struct physical_page_allocator *a, uint64_t *address)
+int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 {
 #if BOAROS_MAX_CPUS == 1
     if (!address || !allocator_initialized(a) || !physical_page_allocator_is_finalized(a)) __builtin_trap();
@@ -1508,18 +1508,18 @@ int physical_page_try_fault(struct physical_page_allocator *a, uint64_t *address
     int supplied = 0;
     {
         PAGE_METADATA_SCOPE(work, a);
-        if (!a->fault_spare_count) {
+        if (!a->base_spare_count) {
             unsigned count = a->available_pages > a->total_pages / 128 + 64 ?
-                PHYSICAL_PAGE_FAULT_BATCH : 1;
+                PHYSICAL_PAGE_BASE_BATCH : 1;
             if (count > 1)
-                a->fault_spare_count = allocate_base_batch_locked(a, a->fault_spares, count, &work, 0);
-            if (!a->fault_spare_count)
-                a->fault_spare_count = allocate_base_batch_locked(a, a->fault_spares, 1, &work, 1);
+                a->base_spare_count = allocate_base_batch_locked(a, a->base_spares, count, &work, 0);
+            if (!a->base_spare_count)
+                a->base_spare_count = allocate_base_batch_locked(a, a->base_spares, 1, &work, 1);
             available = a->available_pages;
             capture_allocation_hooks(a, &hooks, 0);
         }
-        if (a->fault_spare_count) {
-            *address = a->fault_spares[--a->fault_spare_count];
+        if (a->base_spare_count) {
+            *address = a->base_spares[--a->base_spare_count];
             supplied = 1;
         }
     }
@@ -1790,20 +1790,20 @@ static inline __attribute__((always_inline)) void physical_page_release_buddy(
 }
 
 #if BOAROS_MAX_CPUS == 1
-static unsigned drain_fault_spares_locked(struct physical_page_allocator *a, struct page_work *work)
+static unsigned drain_base_spares_locked(struct physical_page_allocator *a, struct page_work *work)
 {
-    unsigned count = a->fault_spare_count;
-    while (a->fault_spare_count)
-        physical_page_release_buddy(a, a->fault_spares[--a->fault_spare_count], 0, 1, work);
+    unsigned count = a->base_spare_count;
+    while (a->base_spare_count)
+        physical_page_release_buddy(a, a->base_spares[--a->base_spare_count], 0, 1, work);
     return count;
 }
 #endif
 
-void physical_page_drain_faults(struct physical_page_allocator *a)
+void physical_page_drain_base_spares(struct physical_page_allocator *a)
 {
 #if BOAROS_MAX_CPUS == 1
     PAGE_METADATA_SCOPE(work, a);
-    drain_fault_spares_locked(a, &work);
+    drain_base_spares_locked(a, &work);
 #else
     (void)a;
 #endif

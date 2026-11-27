@@ -7010,7 +7010,7 @@ static enum kernel_mm_status try_allocate_fault_page(struct physical_page_alloca
     uint64_t *address, void **pointer)
 {
     COST_SCOPE(allocate_cost, MM_PAGE_ALLOC_TICKS);
-    if (!physical_page_try_fault(allocator, address)) return KERNEL_MM_STATUS_NO_MEMORY;
+    if (!physical_page_try_base(allocator, address)) return KERNEL_MM_STATUS_NO_MEMORY;
     return map_private_page(allocator, address, pointer);
 }
 
