@@ -4131,7 +4131,8 @@ static int path_release(struct kernel_vfs_path **owner, bool keep_location, bool
         *path->previous=path->next;
         if (path->next) path->next->previous=path->previous;
         struct kernel_vfs_instance *instance = mount->private_data;
-        if (!instance->idle_path && !instance->quiescing && instance->ops->owns_dentry_names &&
+        if (!entry->detached && !instance->idle_path && !instance->quiescing &&
+            instance->ops->owns_dentry_names &&
             (path->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG) {
             /* Subsequent opens may already be using this storage while
              * the current caller returns its original references. */
