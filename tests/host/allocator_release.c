@@ -590,27 +590,27 @@ static void test_fault_reserve(void)
 {
     setup();
     uint64_t initial = physical_page_available(&allocator), pages[256];
-    assert(physical_page_try_fault(&allocator, &pages[0]));
-    assert(physical_page_available(&allocator) == initial - PHYSICAL_PAGE_FAULT_BATCH);
-    assert(physical_page_try_fault(&allocator, &pages[1]) && pages[0] != pages[1]);
-    assert(physical_page_available(&allocator) == initial - PHYSICAL_PAGE_FAULT_BATCH);
+    assert(physical_page_try_base(&allocator, &pages[0]));
+    assert(physical_page_available(&allocator) == initial - PHYSICAL_PAGE_BASE_BATCH);
+    assert(physical_page_try_base(&allocator, &pages[1]) && pages[0] != pages[1]);
+    assert(physical_page_available(&allocator) == initial - PHYSICAL_PAGE_BASE_BATCH);
     unsigned count = 2;
     while (count < initial && !physical_page_allocate(&allocator, &pages[count])) count++;
     assert(count == initial); /* Exhaustion of the buddy lists releases the spare owners. */
     uint64_t kept = UINT64_C(0x7184);
-    assert(!physical_page_try_fault(&allocator, &kept) && kept == UINT64_C(0x7184));
+    assert(!physical_page_try_base(&allocator, &kept) && kept == UINT64_C(0x7184));
     while (count) assert(!physical_page_release(&allocator, pages[--count]));
 
     uint64_t page;
     uint32_t references;
-    assert(physical_page_try_fault(&allocator, &page));
+    assert(physical_page_try_base(&allocator, &page));
     const uint64_t pair[] = {page, page};
     physical_page_acquire_batch(&allocator, pair, 2);
     physical_page_release_batch(&allocator, pair, 2);
     assert(!physical_page_reference_count(&allocator, page, &references) && references == 1);
     assert(!physical_page_acquire(&allocator, page));
     physical_page_release_batch(&allocator, pair, 2);
-    physical_page_drain_faults(&allocator);
+    physical_page_drain_base_spares(&allocator);
     assert(physical_page_available(&allocator) == initial && !physical_page_allocator_audit(&allocator));
 }
 

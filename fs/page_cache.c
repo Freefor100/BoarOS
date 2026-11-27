@@ -2251,19 +2251,26 @@ static enum kernel_page_cache_status allocate_entry_header(struct kernel_page_ca
     entry->cache=cache;entry->node=node;entry->page_index=index;*output=entry;
     return KERNEL_PAGE_CACHE_STATUS_OK;
 }
+enum cache_page_fill { CACHE_PAGE_FILL_CONTENT, CACHE_PAGE_FILL_ZERO, CACHE_PAGE_FILL_APPEND };
+
 static enum kernel_page_cache_status allocate_entry(struct kernel_page_cache *cache,
-    struct kernel_vfs_node *node,uint64_t index,int clear,
+    struct kernel_vfs_node *node,uint64_t index,enum cache_page_fill fill,
     struct kernel_page_cache_entry **output)
 {
     struct kernel_page_cache_entry *entry;
     enum kernel_page_cache_status status=allocate_entry_header(cache,node,index,&entry);
     if (status) return status;
-    if (physical_page_allocate(cache->allocator,&entry->physical_address))
+    int supplied=0;
+#if BOAROS_MAX_CPUS == 1
+    if (fill==CACHE_PAGE_FILL_APPEND)
+        supplied=physical_page_try_base(cache->allocator,&entry->physical_address);
+#endif
+    if (!supplied && physical_page_allocate(cache->allocator,&entry->physical_address))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_NO_MEMORY);
     entry->page_references_owned=1;
     if (physical_page_map_owned(cache->allocator,entry->physical_address,(void **)&entry->data))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_STATE);
-    if (clear) memset(entry->data,0,BOAROS_PAGE_SIZE);
+    if (fill==CACHE_PAGE_FILL_ZERO) memset(entry->data,0,BOAROS_PAGE_SIZE);
     *output=entry;
     return KERNEL_PAGE_CACHE_STATUS_OK;
 }
@@ -2496,7 +2503,7 @@ static void readahead_load(struct kernel_page_cache *cache, struct readahead_job
         { CACHE_SCOPE(lookup, cache); found=index_find(plan->node,index)!=NULL; }
         if (found) continue;
         struct kernel_page_cache_entry *entry=NULL;
-        if (allocate_entry(cache, plan->node, index, 0, &entry)) break;
+        if (allocate_entry(cache, plan->node, index, CACHE_PAGE_FILL_CONTENT, &entry)) break;
         entries[candidates] = entry;
         spans[candidates++] = (struct file_read_span){index << BOAROS_PAGE_SHIFT, entry->data, BOAROS_PAGE_SIZE, 0, 0};
     }
@@ -3296,7 +3303,7 @@ static enum kernel_page_cache_status prepare_write_entry(struct kernel_page_cach
         if (status && !missing) return status;
     }
     if (missing && (whole || (index<<BOAROS_PAGE_SHIFT)>=kernel_vfs_node_size(node))) {
-        return allocate_entry(cache,node,index,!whole,candidate);
+        return allocate_entry(cache,node,index,whole ? CACHE_PAGE_FILL_CONTENT : CACHE_PAGE_FILL_ZERO,candidate);
     }
     struct kernel_page_cache_read_page page={0};
     enum kernel_page_cache_status status=kernel_page_cache_get_batch(cache,file,index,&page,1, 0);
@@ -3769,7 +3776,7 @@ PrepareTarget:
         if (whole && offset==old_size) {
             /* 新的完整 EOF 页不需要旧内容。先填私有页，发布时再查
              * 索引和容量，避免每页为同一个未命中先取得一次缓存锁。 */
-            status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,0,&candidate);
+            status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,CACHE_PAGE_FILL_APPEND,&candidate);
         } else
             status=prepare_write_entry(cache,file,offset>>BOAROS_PAGE_SHIFT,
                 whole,&entry,&candidate,&address);

@@ -192,7 +192,7 @@ static int release_root(void)
     error = kernel_nvme_bus_stop();
     if (error) return error;
     if (kernel_hstate_shutdown(root.heap.page_allocator)) return -KERNEL_EBUSY;
-    physical_page_drain_faults(root.heap.page_allocator);
+    physical_page_drain_base_spares(root.heap.page_allocator);
     struct kernel_heap_statistics stats; kernel_heap_get_statistics(&root.heap,&stats);
     uint64_t available=physical_page_available(root.heap.page_allocator);
     if(stats.live_allocations || stats.current_pages || available!=root.baseline || pci_host_claimed(la_virt_pci_host())) {

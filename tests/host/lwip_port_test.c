@@ -305,6 +305,7 @@ static int loopback_window_update(const struct tcp_pcb *connected)
     const struct boaros_lwip_hooks hooks = {.tcp_output = record_window_update};
     boaros_lwip_set_hooks(&hooks);
     const u32_t old_window[] = {32768, 16384, 0, 32768, 8192, 16383};
+    const unsigned first_update = BOAROS_LWIP_LOOPBACK_MSS == 16384U ? 1 : 2;
     for (unsigned i = 0; i < LWIP_ARRAYSIZE(old_window); ++i) {
         struct tcp_pcb pcb = *connected;
         pcb.rcv_nxt = UINT32_MAX - 8192U;
@@ -313,7 +314,7 @@ static int loopback_window_update(const struct tcp_pcb *connected)
         pcb.flags = i == 3 ? TF_ACK_DELAY : 0;
         window_updates = 0;
         tcp_recved(&pcb, 16384);
-        if (pcb.rcv_ann_wnd != old_window[i] + 16384 || window_updates != (i >= 2))
+        if (pcb.rcv_ann_wnd != old_window[i] + 16384 || window_updates != (i >= first_update))
             return 161;
     }
     boaros_lwip_set_hooks(NULL);
@@ -329,7 +330,7 @@ static int tcp_copy_heap_reserve(struct tcp_pcb *sender, struct tcp_pcb *receive
         if (!held_pool[i]) return 156;
     }
 #endif
-    static unsigned char bytes[8192];
+    static unsigned char bytes[BOAROS_LWIP_LOOPBACK_MSS];
     const mem_size_t baseline=STATS_GET(mem.used),reserve=BOAROS_TCP_PROGRESS_RESERVE;
     const u32_t sequence=sender->snd_lbb;
     const tcpwnd_size_t room=sender->snd_buf;
@@ -344,7 +345,7 @@ static int tcp_copy_heap_reserve(struct tcp_pcb *sender, struct tcp_pcb *receive
     mem_free(probe);
     if (baseline || charge<=reserve || !header) return 62;
     /* A near-fit hole would consume 8 bytes beyond the reserved budget.
-     * The remaining tail is smaller than the 8 KiB COPY pbuf. */
+     * The remaining tail is smaller than one full COPY pbuf. */
     void *hole=mem_malloc(charge+MEM_ALIGNMENT-header);
     void *fence=mem_malloc(32);
     if (!hole || !fence) return 62;
@@ -774,13 +775,29 @@ int main(void)
     if (tcp_connected != 1U || tcp_accepted == 0) {
         return 13;
     }
-    if (tcp_mss(tcp_client) != 8192 || tcp_mss(tcp_accepted) != 8192 ||
+    if (tcp_mss(tcp_client) != BOAROS_LWIP_LOOPBACK_MSS ||
+        tcp_mss(tcp_accepted) != BOAROS_LWIP_LOOPBACK_MSS ||
         tcp_sndbuf(tcp_client) != BOAROS_LWIP_LOOPBACK_WINDOW ||
         tcp_sndbuf(tcp_accepted) != BOAROS_LWIP_LOOPBACK_WINDOW ||
         tcp_client->snd_wnd != BOAROS_LWIP_LOOPBACK_WINDOW ||
         tcp_accepted->snd_wnd != BOAROS_LWIP_LOOPBACK_WINDOW) {
         return 44;
     }
+    /* Send one negotiated full-size segment and verify payload and credit. */
+    static unsigned char full_segment[BOAROS_LWIP_LOOPBACK_MSS];
+    for (unsigned i=0; i<sizeof(full_segment); ++i) full_segment[i]=(unsigned char)i;
+    if (tcp_write(tcp_client, full_segment, sizeof(full_segment), TCP_WRITE_FLAG_COPY) != ERR_OK ||
+        !tcp_client->unsent || tcp_client->unsent->next ||
+        tcp_client->unsent->len != sizeof(full_segment)) return 175;
+    tcp_recv(tcp_accepted, receive_bulk);
+    if (tcp_output(tcp_client) != ERR_OK) return 176;
+    netif_poll_all();
+    tcp_ack_now(tcp_accepted);
+    if (tcp_output(tcp_accepted) != ERR_OK) return 176;
+    netif_poll_all();
+    if (bulk_received != sizeof(full_segment) || tcp_client->unacked ||
+        tcp_sndbuf(tcp_client) != BOAROS_LWIP_LOOPBACK_WINDOW) return 177;
+    bulk_received=0;
     int window_result=loopback_window_update(tcp_client);
     if (window_result) return window_result;
     int vector_result=tcp_vector_prefix(tcp_client,tcp_accepted,loop);
