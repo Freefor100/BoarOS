@@ -404,15 +404,15 @@ tcp_create_segment(const struct tcp_pcb *pcb, struct pbuf *p, u8_t hdrflags, u32
 #if BOAROS_LWIP_TCP_WRITEV
 /* Only new COPY data is admitted against the heap reserve; control and a
  * split needed to transmit already-accepted data use ordinary allocation. */
-#define TCP_PBUF_ALLOC_COPY(layer, len, pcb, pair) boaros_lwip_pbuf_alloc_tcp_data((layer), (len), (pcb), (pair))
+#define TCP_PBUF_ALLOC_COPY(layer, len, pcb, pair, end) boaros_lwip_pbuf_alloc_tcp_data((layer), (len), (pcb), (pair), (end))
 #else
-#define TCP_PBUF_ALLOC_COPY(layer, len, pcb, pair) pbuf_alloc((layer), (len), PBUF_RAM)
+#define TCP_PBUF_ALLOC_COPY(layer, len, pcb, pair, end) pbuf_alloc((layer), (len), PBUF_RAM)
 #endif
 #if TCP_OVERSIZE
 static struct pbuf *
 tcp_pbuf_prealloc(pbuf_layer layer, u16_t length, u16_t max_length,
                   u16_t *oversize, struct tcp_pcb *pcb, u8_t apiflags,
-                  u8_t first_seg, int pair)
+                  u8_t first_seg, int pair, u16_t end)
 {
   struct pbuf *p;
   u16_t alloc = length;
@@ -449,7 +449,8 @@ tcp_pbuf_prealloc(pbuf_layer layer, u16_t length, u16_t max_length,
   }
 #endif /* LWIP_NETIF_TX_SINGLE_PBUF */
   LWIP_UNUSED_ARG(pair);
-  p = TCP_PBUF_ALLOC_COPY(layer, alloc, pcb, pair);
+  LWIP_UNUSED_ARG(end);
+  p = TCP_PBUF_ALLOC_COPY(layer, alloc, pcb, pair, length == alloc ? end : 0);
   if (p == NULL) {
     return NULL;
   }
@@ -460,7 +461,7 @@ tcp_pbuf_prealloc(pbuf_layer layer, u16_t length, u16_t max_length,
   return p;
 }
 #else /* TCP_OVERSIZE */
-#define tcp_pbuf_prealloc(layer, length, mx, os, pcb, api, fst, pair) TCP_PBUF_ALLOC_COPY(layer, length, pcb, pair)
+#define tcp_pbuf_prealloc(layer, length, mx, os, pcb, api, fst, pair, end) TCP_PBUF_ALLOC_COPY(layer, length, pcb, pair, end)
 #endif /* TCP_OVERSIZE */
 
 #if TCP_CHECKSUM_ON_COPY
@@ -563,19 +564,19 @@ tcp_write_cursor_copy(struct tcp_write_cursor *input, void *dst, u16_t len
 static struct tcp_seg *
 tcp_copy_segment(struct tcp_pcb *pcb, u16_t length, u16_t maximum,
                  u16_t *oversize, u8_t optlen, u8_t optflags, u8_t apiflags,
-                 u8_t first, struct tcp_write_cursor *vector, const void *source, int pair)
+                 u8_t first, struct tcp_write_cursor *vector, const void *source, int pair, u16_t end)
 {
 #if !TCP_OVERSIZE
   LWIP_UNUSED_ARG(pcb); LWIP_UNUSED_ARG(maximum); LWIP_UNUSED_ARG(oversize);
   LWIP_UNUSED_ARG(apiflags); LWIP_UNUSED_ARG(first);
 #endif
-  LWIP_UNUSED_ARG(pair);
+  LWIP_UNUSED_ARG(pair); LWIP_UNUSED_ARG(end);
 #if BOAROS_COST_DIAGNOSTICS
   struct kernel_cost_tag allocation = kernel_cost_capture();
   uint64_t started = allocation.epoch ? kernel_cost_clock() : 0;
 #endif
   struct pbuf *p = tcp_pbuf_prealloc(PBUF_TRANSPORT, length + optlen, maximum,
-                                  oversize, pcb, apiflags, first, pair);
+                                  oversize, pcb, apiflags, first, pair, optlen ? 0 : end);
   if (!p) {
 #if BOAROS_COST_DIAGNOSTICS
     if (allocation.epoch)
@@ -856,7 +857,7 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
        * a segment. A header will never be prepended. */
       if (apiflags & TCP_WRITE_FLAG_COPY) {
         /* Data is copied */
-        if ((concat_p = tcp_pbuf_prealloc(PBUF_RAW, seglen, space, &oversize, pcb, apiflags, 1, 0)) == NULL) {
+        if ((concat_p = tcp_pbuf_prealloc(PBUF_RAW, seglen, space, &oversize, pcb, apiflags, 1, 0, 0)) == NULL) {
           LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SERIOUS,
                       ("tcp_write : could not allocate memory for pbuf copy size %"U16_F"\n",
                        seglen));
@@ -945,7 +946,7 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
                              NULL,
 #endif
                              optlen, optflags, apiflags, queue == NULL, vector,
-                             vector ? NULL : (const u8_t *)arg + pos, pair);
+                             vector ? NULL : (const u8_t *)arg + pos, pair, (u16_t)(pos + seglen));
       if (!seg) goto memerr;
       tcp_segment_header(seg, pcb, 0, pcb->snd_lbb + pos, optlen);
     } else {
@@ -1191,7 +1192,7 @@ boaros_lwip_tcp_preparev(const struct kernel_socket_write_segment *segments,
     u16_t take = LWIP_MIN(mss, len);
     u16_t unused = 0;
     struct tcp_seg *seg = tcp_copy_segment(NULL, take, take, &unused, 0, 0,
-        TCP_WRITE_FLAG_COPY, 0, &input, NULL, 0);
+        TCP_WRITE_FLAG_COPY, 0, &input, NULL, 0, 0);
     if (!seg) return ERR_MEM;
     *owner = seg;
     owner = &seg->next;

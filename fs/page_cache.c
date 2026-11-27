@@ -241,6 +241,33 @@ static int dirty_compare(struct kernel_page_cache_entry *a,struct kernel_page_ca
 RB_GENERATE_INTERNAL(kernel_page_cache_dirty_tree,kernel_page_cache_entry,dirty_link,dirty_compare,static inline)
 RB_GENERATE_INTERNAL(kernel_page_cache_tree,kernel_page_cache_entry,page_link,dirty_compare,static inline)
 
+/* An append starts at the known maximum. Internal rotations keep that
+ * maximum unchanged. Removing it captures the predecessor before unlink. */
+#define CACHE_INDEX_METHODS(prefix, tree_type, link) \
+static inline struct kernel_page_cache_entry *prefix##_insert(struct tree_type *tree, \
+    struct kernel_page_cache_entry *entry) \
+{ \
+    struct kernel_page_cache_entry *last = tree->last; \
+    if (last && entry->page_index > last->page_index) { \
+        RB_SET(entry, last, link); \
+        RB_RIGHT(last, link) = entry; \
+        tree_type##_RB_INSERT_COLOR(tree, entry); \
+    } else { \
+        struct kernel_page_cache_entry *existing = RB_INSERT(tree_type, tree, entry); \
+        if (existing || last) return existing; \
+    } \
+    tree->last = entry; \
+    return NULL; \
+} \
+static inline void prefix##_remove(struct tree_type *tree, struct kernel_page_cache_entry *entry) \
+{ \
+    if (tree->last == entry) tree->last = RB_PREV(tree_type, tree, entry); \
+    RB_REMOVE(tree_type, tree, entry); \
+}
+CACHE_INDEX_METHODS(cache_page, kernel_page_cache_tree, page_link)
+CACHE_INDEX_METHODS(cache_dirty, kernel_page_cache_dirty_tree, dirty_link)
+#undef CACHE_INDEX_METHODS
+
 /* Writers hold cache metadata and take the inode index only to publish or
  * retire. Readers take the inode index alone, then borrow the page before
  * releasing it. Never take cache metadata or do I/O under the index lock. */
@@ -1166,7 +1193,7 @@ static inline bool dirty_mark_entry(struct kernel_page_cache_entry *entry,
             if (r->dirty_tail) r->dirty_tail->queue_next=dirty; else r->dirty_head=dirty;
             r->dirty_tail=dirty;
         }
-        if (RB_INSERT(kernel_page_cache_dirty_tree,&dirty->tree,entry)) __builtin_trap();
+        if (cache_dirty_insert(&dirty->tree,entry)) __builtin_trap();
         entry->dirty_indexed=1;dirty->count++;r->dirty_pages++;
         entry->dirty_begin=begin;
     } else if (begin<entry->dirty_begin) entry->dirty_begin=begin;
@@ -1193,7 +1220,7 @@ static void dirty_clear(struct kernel_page_cache_entry *entry)
     struct kernel_page_cache_record *r=entry->cache->record;
     struct kernel_page_cache_dirty *dirty=kernel_vfs_node_dirty_pages(entry->node);
     if (!dirty->count || !r->dirty_pages) __builtin_trap();
-    if (RB_REMOVE(kernel_page_cache_dirty_tree,&dirty->tree,entry)!=entry) __builtin_trap();
+    cache_dirty_remove(&dirty->tree,entry);
     entry->dirty_indexed=0;dirty->count--;r->dirty_pages--;
 #if BOAROS_PAGE_CACHE_DIRTY_AGE
     if (!r->dirty_pages) {
@@ -1292,7 +1319,7 @@ static size_t dirty_batch(struct kernel_page_cache_record *r,struct kernel_page_
 static void retire_index_entry(struct kernel_page_cache_entry *entry)
 {
     entry_retire(entry);
-    RB_REMOVE(kernel_page_cache_tree,&entry->node->cache_pages,entry);
+    cache_page_remove(&entry->node->cache_pages,entry);
 }
 
 static void remove_retired_entry(struct kernel_page_cache *cache,
@@ -2258,7 +2285,7 @@ static void publish_entry(struct kernel_page_cache *cache,struct kernel_page_cac
     prepare_entry_publication(entry,status);
     {
         CACHE_INDEX_SCOPE(index,entry->node);
-        if (RB_INSERT(kernel_page_cache_tree,&entry->node->cache_pages,entry)) __builtin_trap();
+        if (cache_page_insert(&entry->node->cache_pages,entry)) __builtin_trap();
     }
     account_entry_publication(cache,entry);
 }
@@ -2817,7 +2844,7 @@ static void commit_read_batch(void *argument)
             size_t end=ready-i>READ_INDEX_BATCH ? i+READ_INDEX_BATCH : ready;
             CACHE_INDEX_SCOPE(index,node);
             for (;i<end;i++)
-                if (RB_INSERT(kernel_page_cache_tree,&node->cache_pages,loads[i])) __builtin_trap();
+                if (cache_page_insert(&node->cache_pages,loads[i])) __builtin_trap();
         }
         for (size_t i=0;i<ready;i++) account_entry_publication(cache,loads[i]);
     }
@@ -3527,12 +3554,14 @@ static __attribute__((noinline)) size_t copy_cached_append_batch(
                     if (!node->cache_index_closed)
 #endif
                     {
-                        struct kernel_page_cache_entry *next = index_at_or_after(node, first);
+                        struct kernel_page_cache_entry *last = node->cache_pages.last;
+                        struct kernel_page_cache_entry *next = last && last->page_index >= first ?
+                            index_at_or_after(node, first) : NULL;
                         for (; published < complete; published++) {
                             if (next && next->page_index == first + published) break;
                             struct kernel_page_cache_entry *entry = entries[published];
                             prepare_entry_publication(entry, KERNEL_PAGE_CACHE_STATUS_OK);
-                            if (RB_INSERT(kernel_page_cache_tree, &node->cache_pages, entry))
+                            if (cache_page_insert(&node->cache_pages, entry))
                                 __builtin_trap();
                         }
                     }
@@ -3801,7 +3830,9 @@ PrepareTarget:
         int admitted=0,published=0;
         if (candidate) {
             CACHE_SCOPE(guard,cache);
-            struct kernel_page_cache_entry *current=index_find(node,offset>>BOAROS_PAGE_SHIFT);
+            struct kernel_page_cache_entry *last = node->cache_pages.last;
+            struct kernel_page_cache_entry *current = last && candidate->page_index <= last->page_index ?
+                index_find(node, candidate->page_index) : NULL;
             if (current) {
                 if (entry_load_status(current) == KERNEL_PAGE_CACHE_STATUS_OK) {
                     entry=current;entry_borrow(entry);address=entry->physical_address;
@@ -4828,7 +4859,7 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
         CACHE_SCOPE(guard,cache);
         struct kernel_page_cache_entry *entry=dirty_at_or_after(node,cursor);
         if (!entry || entry->page_index>last) return 0;
-        struct kernel_page_cache_entry *tail=RB_MAX(kernel_page_cache_dirty_tree,&kernel_vfs_node_dirty_pages(node)->tree);
+        struct kernel_page_cache_entry *tail=kernel_vfs_node_dirty_pages(node)->tree.last;
         if (last>tail->page_index) last=tail->page_index;
         struct kernel_page_cache_entry *next=RB_NEXT(kernel_page_cache_dirty_tree,&kernel_vfs_node_dirty_pages(node)->tree,entry);
         multiple=next && next->page_index<=last;
@@ -5081,7 +5112,7 @@ static bool range_needs_submit(struct kernel_page_cache_record *record,
     if (record->range_count == RANGE_WRITEBACK_SLOTS) return false;
 
     struct kernel_page_cache_entry *tail =
-        RB_MAX(kernel_page_cache_dirty_tree, &kernel_vfs_node_dirty_pages(node)->tree);
+        kernel_vfs_node_dirty_pages(node)->tree.last;
     if (last > tail->page_index) last = tail->page_index;
     /* Reuse a queued owner only while its remaining range covers the dirty
      * pages. New dirt behind the worker's published cursor needs a new hint. */
@@ -5130,7 +5161,7 @@ static int submit_range(struct kernel_page_cache *cache, struct kernel_vfs_node 
                 if (kernel_vfs_node_acquire(node))
                     __builtin_trap();
                 struct kernel_page_cache_entry *tail =
-                    RB_MAX(kernel_page_cache_dirty_tree, &kernel_vfs_node_dirty_pages(node)->tree);
+                    kernel_vfs_node_dirty_pages(node)->tree.last;
                 if (last > tail->page_index)
                     last = tail->page_index;
                 struct writeback_workspace *work = record->writeback_workspace;

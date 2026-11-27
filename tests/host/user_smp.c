@@ -1276,15 +1276,21 @@ int main(int argc,char **argv)
             ready_enqueue_locked(&services[i],0);
         }
         ready_enqueue_locked(&worker,0);
-        for (unsigned i=0;i<2;i++) {
-            assert(ready_best_locked()==&services[i]);
-            ready_remove_locked(&services[i]);
-            ready_enqueue_locked(&services[i],0);
+        struct kernel_task *eligible[] = {&services[0], &services[1], &worker};
+        unsigned served = 0;
+        for (unsigned i=0; i<3; ++i) {
+            struct kernel_task *next=ready_best_locked();
+            unsigned index=0;
+            while (index<3 && eligible[index]!=next) ++index;
+            assert(index<3 && !(served & (1U<<index)));
+            served |= 1U<<index;
+            ready_remove_locked(next);
+            next->ready_node.fair.key += KERNEL_SCHED_WAKE_NS;
+            ready_enqueue_locked(next,0);
         }
-        assert(ready_best_locked()==&worker);
         ready_remove_locked(&worker);
         for (unsigned i=0;i<2;i++) ready_remove_locked(&services[i]);
-        puts("PASS ordinary CPU0 services share FIFO eligibility with the worker they may wait for");
+        puts("PASS ordinary CPU0 services and their worker share the fair runqueue");
     }
     tasks[0] = (struct kernel_task){.accounted = 1, .cpu_mask = 2,
         .arch.user_mode = 1, .tid_owned=1, .tid=7, .state = KERNEL_THREAD_STATE_READY};

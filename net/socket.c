@@ -452,6 +452,23 @@ static struct kernel_socket *tcp_filter_socket(const struct tcp_pcb *pcb)
     return NULL;
 }
 
+static unsigned tcp_body_limit(struct tcp_pcb *pcb, uint32_t bytes)
+{
+    struct kernel_socket *socket=pcb->errf==tcp_failed ? pcb->callback_arg : NULL;
+    if (!socket) return 0;
+    const struct physical_page_allocator *pages=socket->heap->page_allocator;
+    uint64_t total=physical_page_total(pages);
+    /* A full body is a large heap allocation rounded to a buddy order.
+     * Leave the physical low watermark to reclaim and protocol control. */
+    unsigned order=0;
+    while (((uint64_t)BOAROS_PAGE_SIZE << order) < bytes) ++order;
+    uint64_t frame_pages=UINT64_C(1)<<order;
+    if (physical_page_available(pages) <= total/50U + frame_pages) return 0;
+    uint64_t slots=(total/256U)>>order;
+    uint64_t heap_slots=((uint64_t)MEM_SIZE>>BOAROS_PAGE_SHIFT)>>order;
+    return (unsigned)(slots<heap_slots?slots:heap_slots);
+}
+
 static void *tcp_storage_allocate(struct tcp_pcb *pcb, uint32_t size, void **context)
 {
     struct kernel_socket *socket=pcb->errf==tcp_failed ? pcb->callback_arg : NULL;
@@ -7357,6 +7374,7 @@ void kernel_socket_network_initialize(void)
     if (!socket_initialized) {
         const struct boaros_lwip_hooks hooks = {
             .tcp_output = socket_tcp_output, .work = protocol_work_ready, .capacity = protocol_capacity,
+            .tcp_body_limit = tcp_body_limit,
             .tcp_storage_allocate = tcp_storage_allocate, .tcp_storage_release = tcp_storage_release,
             .timewait_free = protocol_timewait_free, .tcp_info_retire = socket_tcp_info_retire,
             .udp_ingress_filter = socket_udp_ingress_filter, .tcp_ingress_filter = socket_tcp_ingress_filter,

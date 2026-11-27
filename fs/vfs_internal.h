@@ -77,10 +77,10 @@ struct kernel_memory_object *kernel_vfs_file_memory(const struct kernel_vfs_file
 struct kernel_page_cache;
 struct kernel_page_cache_entry;
 struct kernel_page_cache_tree {
-    struct kernel_page_cache_entry *rbh_root;
+    struct kernel_page_cache_entry *rbh_root, *last;
 };
 struct kernel_page_cache_dirty_tree {
-    struct kernel_page_cache_entry *rbh_root;
+    struct kernel_page_cache_entry *rbh_root, *last;
 };
 struct kernel_page_cache_dirty {
     struct kernel_page_cache_dirty_tree tree;

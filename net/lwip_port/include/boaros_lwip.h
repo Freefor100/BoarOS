@@ -37,6 +37,7 @@ struct boaros_lwip_hooks {
     void (*work)(void);
     void (*loopback_publish)(struct netif *);
     void (*capacity)(int);
+    unsigned (*tcp_body_limit)(struct tcp_pcb *, uint32_t bytes);
     void *(*tcp_storage_allocate)(struct tcp_pcb *, uint32_t bytes, void **context);
     void (*tcp_storage_release)(void *context, void *allocation);
     void (*timewait_free)(struct tcp_pcb *);
@@ -72,6 +73,7 @@ struct kernel_heap;
 void boaros_lwip_tcp_pcb_bind_heap(struct kernel_heap *);
 void *boaros_lwip_tcp_pcb_allocate(size_t);
 void boaros_lwip_tcp_pcb_release(void *);
+unsigned boaros_lwip_tcp_body_limit(struct tcp_pcb *, uint32_t bytes);
 void *boaros_lwip_tcp_storage_allocate(struct tcp_pcb *, uint32_t bytes, void **context);
 void boaros_lwip_tcp_storage_release(void *context, void *allocation);
 void boaros_lwip_tcp_timewait_free(struct tcp_pcb *pcb);

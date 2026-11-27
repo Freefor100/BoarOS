@@ -3798,14 +3798,17 @@ static void indexed_reclaim(struct kernel_page_cache *cache,const char *path)
     (void)kernel_page_cache_reclaim(cache,UINT64_MAX);
     uint64_t held[129];size_t valid;
     for (unsigned i=0;i<129;i++) assert(!kernel_page_cache_get(cache,&file,i,&held[i],&valid));
+    struct kernel_vfs_node *node = kernel_vfs_file_node(&file);
+    struct kernel_page_cache_entry *last = node->cache_pages.last;
+    assert(last);
     assert(!physical_page_release(cache->allocator,held[128]));
     assert(kernel_page_cache_reclaim(cache,1)==1);
+    assert(node->cache_pages.last && node->cache_pages.last != last);
     uint64_t address;
     assert(kernel_page_cache_lookup(cache,&file,128,&address,&valid)==KERNEL_PAGE_CACHE_STATUS_NOT_FOUND);
     assert(!physical_page_release(cache->allocator,held[100]));
     assert(kernel_page_cache_reclaim(cache,1)==1);
     assert(kernel_page_cache_lookup(cache,&file,100,&address,&valid)==KERNEL_PAGE_CACHE_STATUS_NOT_FOUND);
-    struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
     struct kernel_page_cache_range_statistics stats;
     kernel_page_cache_range_statistics(cache,node,0,128,&stats);
     assert(stats.cached==127 && !stats.dirty && !stats.writeback &&
