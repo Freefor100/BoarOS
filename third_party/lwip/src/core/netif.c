@@ -1212,17 +1212,27 @@ loopback_clone(struct netif *netif, struct pbuf *p)
 {
 #if LWIP_HAVE_LOOPIF && LWIP_TCP
   if (netif == &loop_netif && p->tot_len >= 40) {
-    unsigned version = pbuf_get_at(p, 0) >> 4;
+    u8_t prefix[10];
+    const u8_t *network = p->payload;
+    if (p->len < sizeof(prefix)) {
+      if (pbuf_copy_partial(p, prefix, sizeof(prefix), 0) != sizeof(prefix))
+        return pbuf_clone(PBUF_LINK, PBUF_RAM, p);
+      network = prefix;
+    }
+    unsigned version = network[0] >> 4;
     unsigned ip_length = 0;
-    if (version == 4 && pbuf_get_at(p, 9) == IP_PROTO_TCP &&
-        !(pbuf_get_at(p, 6) & 0x3f) && !pbuf_get_at(p, 7)) {
-      ip_length = (pbuf_get_at(p, 0) & 0xf) * 4;
+    if (version == 4 && network[9] == IP_PROTO_TCP &&
+        !(network[6] & 0x3f) && !network[7]) {
+      ip_length = (network[0] & 0xf) * 4;
       if (ip_length < 20) ip_length = 0;
-    } else if (version == 6 && pbuf_get_at(p, 6) == IP6_NEXTH_TCP) {
+    } else if (version == 6 && network[6] == IP6_NEXTH_TCP) {
       ip_length = 40;
     }
     if (ip_length && ip_length + 20 <= p->tot_len) {
-      unsigned tcp_length = (pbuf_get_at(p, (u16_t)(ip_length + 12)) >> 4) * 4;
+      u16_t data_offset = (u16_t)(ip_length + 12);
+      u8_t tcp_offset = data_offset < p->len ? ((const u8_t *)p->payload)[data_offset] :
+          pbuf_get_at(p, data_offset);
+      unsigned tcp_length = (tcp_offset >> 4) * 4;
       if (tcp_length >= 20 && ip_length + tcp_length <= p->tot_len)
         return pbuf_clone_shared(PBUF_LINK, p, (u16_t)(ip_length + tcp_length));
     }

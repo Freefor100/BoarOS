@@ -2757,6 +2757,31 @@ static void tcp_loopback_train_contract(void)
     kernel_socket_copy_read(&request, 0, user, mss);
     CHECK(!memcmp(user, body + mss, mss) && kernel_socket_finish_read(&request, 0) == mss);
 
+    const u16_t header_splits[]={8, IP_HLEN+5};
+    for (unsigned i=0;i<LWIP_ARRAYSIZE(header_splits);i++) {
+        tcp_more_service();
+        kernel_socket_protocol_enter(&scope);
+        struct netif *loop=loopback_netif();
+        CHECK(!loop->loop_first);
+        tcp_nagle_disable(client->tcp);
+        CHECK(tcp_write(client->tcp,"ok",2,TCP_WRITE_FLAG_COPY)==ERR_OK);
+        CHECK(tcp_output(client->tcp)==ERR_OK && loop->loop_first);
+        struct pbuf *frame=loop->loop_first;
+        CHECK(frame->tot_len==IP_HLEN+TCP_HLEN+2 && frame->next==loop->loop_last);
+        struct pbuf *first=pbuf_alloc(PBUF_RAW,header_splits[i],PBUF_RAM);
+        struct pbuf *rest=pbuf_alloc(PBUF_RAW,frame->tot_len-header_splits[i],PBUF_RAM);
+        CHECK(first && rest);
+        pbuf_cat(first,rest);
+        CHECK(pbuf_copy(first,frame)==ERR_OK);
+        loop->loop_first=loop->loop_last=NULL;
+        pbuf_free(frame);
+        CHECK(netif_loop_output(loop,first)==ERR_OK && loop->loop_first->len==IP_HLEN+TCP_HLEN);
+        pbuf_free(first);
+        netif_poll_all();
+        kernel_socket_protocol_leave(&scope);
+        tcp_more_read(server,"ok",2);
+    }
+
     /* Two payload views in the first wire frame cannot become independent
      * fault boundaries inside a coalesced receive. Keep both frames separate. */
     kernel_socket_protocol_enter(&scope);
@@ -3321,6 +3346,24 @@ static void loopback_work(void)
         CHECK(service.packets == 1 && observation.received == 5 && !service.runnable);
         CHECK(observation.wakes == before_wakes);
 
+        struct kernel_socket *socket = NULL;
+        CHECK(!kernel_socket_create(&test_heap, ipv6 ? KERNEL_SOCKET_AF_INET6 : KERNEL_SOCKET_AF_INET,
+            SOCKET_DGRAM, 0, &socket));
+        kernel_socket_protocol_enter(&irq);
+        socket_schedule(socket, SOCKET_WORK_OUTPUT);
+        CHECK(work_pending_snapshot());
+        service = kernel_socket_service_owned(&irq, (struct kernel_socket_service_budget){1, 0, 0});
+        kernel_socket_protocol_leave(&irq);
+        CHECK(service.sockets == 1 && !service.runnable && observation.wakes == before_wakes);
+
+        kernel_socket_protocol_enter(&irq);
+        socket_schedule(socket, SOCKET_WORK_OUTPUT);
+        kernel_socket_protocol_leave(&irq);
+        CHECK(work_pending_snapshot() && observation.wakes == before_wakes + 1);
+        service = kernel_socket_service_pending((struct kernel_socket_service_budget){1, 0, 0});
+        CHECK(service.sockets == 1 && !service.runnable);
+        kernel_socket_destroy(socket);
+
         udp_remove(observation.sender); udp_remove(receiver);
         kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
         CHECK(clock_ns == frozen && lwip_stats.mem.used == initial_memory);
@@ -3846,16 +3889,22 @@ static void pool_release_owner(void)
     socket_pool_wait(sender);
     generation=pool_generation;
     protocol_capacity(-1);
-    CHECK(wakes==1 && pool_generation==generation+1);
+    CHECK(!wakes && pool_generation==generation+1);
     before=state_acquires;
     protocol_capacity(-1);
-    CHECK(wakes==1 && pool_generation==generation+2 && state_acquires==before);
-    CHECK(service_capacity(0));
-    socket_pool_wait(sender);
-    unsigned published=wakes;
-    protocol_capacity(-1);
-    CHECK(wakes==published+1 && service_capacity(0));
+    CHECK(!wakes && pool_generation==generation+2 && state_acquires==before);
+    CHECK(service_capacity(1));
+    CHECK(!kernel_socket_work_pending());
     kernel_socket_protocol_leave(&scope);
+    CHECK(!wakes);
+
+    kernel_socket_protocol_enter(&scope);
+    socket_pool_wait(sender);
+    protocol_capacity(-1);
+    CHECK(!wakes && kernel_socket_work_pending());
+    kernel_socket_protocol_leave(&scope);
+    CHECK(wakes==1);
+    CHECK(kernel_socket_service_pending((struct kernel_socket_service_budget){1, 0, 0}).sockets==1);
     CHECK(!kernel_wait_node_remove_sync(&observer));
     kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
     kernel_socket_destroy(sender);
