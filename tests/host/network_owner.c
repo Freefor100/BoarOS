@@ -3543,6 +3543,52 @@ static unsigned serial_receive_inline(void *context)
     return 1;
 }
 
+static void serial_loopback_window_storage(void)
+{
+    struct kernel_socket *listener=NULL, *sender=NULL, *receiver=NULL;
+    connected_pair(&listener, &sender, &receiver);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct tcp_pcb blocked=*sender->tcp, ready=*sender->tcp;
+    const u16_t segment=BOAROS_LWIP_LOOPBACK_MSS;
+    blocked.lastack=blocked.snd_lbb=UINT32_MAX-1024U;
+    blocked.snd_wnd=0;
+    blocked.cwnd=segment;
+    ready.lastack=ready.snd_lbb=blocked.lastack;
+    ready.snd_wnd=ready.cwnd=segment;
+    void *pool[BOAROS_LWIP_LOOPBACK_BODY_SLOTS-1];
+    for (unsigned i=0;i<LWIP_ARRAYSIZE(pool);i++) {
+        pool[i]=memp_malloc(MEMP_TCP_LOOPBACK_BODY);
+        CHECK(pool[i]);
+    }
+    unsigned before=heap_live;
+    struct pbuf *waiting=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,segment,&blocked,0,segment);
+    CHECK(waiting && MEMP_STATS_GET(used,MEMP_TCP_LOOPBACK_BODY)==LWIP_ARRAYSIZE(pool));
+    struct pbuf *sending=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,segment,&ready,0,segment);
+    CHECK(sending && MEMP_STATS_GET(used,MEMP_TCP_LOOPBACK_BODY)==BOAROS_LWIP_LOOPBACK_BODY_SLOTS);
+    pbuf_free(waiting);
+    pbuf_free(sending);
+
+    /* Exhaust the ordinary heap and force the connection's private
+     * allocation to fail. The last fixed buffer can still stage data. */
+    void *filler=mem_malloc(MEM_SIZE-segment/2);
+    CHECK(filler);
+    heap_fail_after=1;
+    waiting=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,segment,&blocked,0,segment);
+    CHECK(waiting && !heap_fail_after && !blocked.boaros_progress_buffer && heap_live==before);
+    CHECK(MEMP_STATS_GET(used,MEMP_TCP_LOOPBACK_BODY)==BOAROS_LWIP_LOOPBACK_BODY_SLOTS);
+    pbuf_free(waiting);
+    mem_free(filler);
+    for (unsigned i=0;i<LWIP_ARRAYSIZE(pool);i++) memp_free(MEMP_TCP_LOOPBACK_BODY,pool[i]);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(sender);
+    kernel_socket_destroy(receiver);
+    kernel_socket_destroy(listener);
+    tcp_more_service();
+    kernel_socket_network_purge_orphans();
+    puts("PASS loopback storage admits sending bodies to fixed buffers first and preserves the staging fallback");
+}
+
 static void serial_loopback_receive_credit(void)
 {
     kernel_socket_network_initialize();
@@ -6962,6 +7008,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-loopback-checksum")) tcp_loopback_checksum();
     else if (!strcmp(argv[1], "tcp-nonblocking-connect")) tcp_nonblocking_connect();
     else if (!strcmp(argv[1], "serial-loopback-credit")) serial_loopback_receive_credit();
+    else if (!strcmp(argv[1], "serial-loopback-window-storage")) serial_loopback_window_storage();
     else if (!strcmp(argv[1], "serial-tcp-credit")) serial_tcp_receive_credit();
     else if (!strcmp(argv[1], "tcp-ack-batch")) tcp_ack_receive_batch();
     else if (!strcmp(argv[1], "tcp-loopback-ack-batch")) tcp_loopback_ack_receive_batch();

@@ -522,11 +522,28 @@ static int tcp_loopback_control_lifetime(struct tcp_pcb *sender, struct netif *l
 {
     if (loop->loop_first) return 90;
     mem_size_t baseline = STATS_GET(mem.used);
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+    if (tcp_send_empty_ack(sender) != ERR_OK || !loop->loop_first ||
+        STATS_GET(mem.used) != baseline || MEMP_STATS_GET(used, MEMP_TCP_LOOPBACK_ACK) != 1)
+        return 91;
+    netif_poll_all();
+    if (MEMP_STATS_GET(used, MEMP_TCP_LOOPBACK_ACK) || STATS_GET(mem.used) != baseline) return 93;
+
+    void *ack_slots[BOAROS_LWIP_LOOPBACK_ACK_SLOTS];
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(ack_slots); i++) {
+        ack_slots[i] = memp_malloc(MEMP_TCP_LOOPBACK_ACK);
+        if (!ack_slots[i]) return 91;
+    }
+#endif
     mem_size_t historical_peak = STATS_GET(mem.max);
     lwip_stats.mem.max = baseline;
     if (tcp_send_empty_ack(sender) != ERR_OK || !loop->loop_first) return 91;
     if (STATS_GET(mem.used) <= baseline || STATS_GET(mem.max) != STATS_GET(mem.used)) return 92;
     netif_poll_all();
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(ack_slots); i++)
+        memp_free(MEMP_TCP_LOOPBACK_ACK, ack_slots[i]);
+#endif
     if (STATS_GET(mem.max) < historical_peak) lwip_stats.mem.max = historical_peak;
     return STATS_GET(mem.used) != baseline ? 93 : 0;
 }
