@@ -330,14 +330,18 @@ static inline uint32_t mm_active_cpus(const struct kernel_mm_record *record)
 static inline uint32_t mm_sync_targets(const struct kernel_mm_record *record, int include_borrowed)
 {
 #if BOAROS_MAX_CPUS > 1
-    /* Retiring translations includes kernel-only roots; pure instruction
-     * publication is caught by their generation check on user re-entry.
-     * PTE/代次先于目标采样可见；与加入者的SC置位形成两种交接：采到它
-     * 就等待远端确认，没采到则其置位后的本地全量失效覆盖这些写入。 */
+    /* Retiring translations includes kernel-only roots and harts with
+     * dormant ASIDs. Instruction publication uses the active set and its
+     * independent generation. A joining hart publishes before loading the
+     * generation, so either this snapshot or its entry fence covers an edit. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uint32_t active=__atomic_load_n(&record->active_cpus,__ATOMIC_SEQ_CST);
     uint32_t borrowed=include_borrowed ? __atomic_load_n(&record->borrowed_cpus,__ATOMIC_SEQ_CST) : 0;
-    return active | (include_borrowed ? borrowed : 0);
+    uint32_t targets = active | borrowed;
+#if defined(__riscv)
+    if (include_borrowed) targets |= riscv_sv39_asid_resident_harts(&record->space);
+#endif
+    return targets;
 #else
     return record->active_cpus | (include_borrowed ? record->borrowed_cpus : 0);
 #endif
@@ -2468,9 +2472,9 @@ static uint32_t note_fault_change_locked(struct kernel_mm_record *record,
     if (!replacement) {
         if (batch->count) __builtin_trap();
         /* A new translation cannot leave a stale permission or physical page.
-         * Invalid walk-cache entries on other harts may fault once; that fault
-         * flushes locally after finding the published PTE. Joining CPUs flush
-         * the whole root, so no invalidation generation needs to advance. */
+         * A cached invalid entry may fault once, including after re-entry with
+         * an existing ASID. The fault retries after finding the published PTE
+         * and fencing the local hart. */
         if (!instructions) return 0;
         mm_generation_advance(&record->instruction_generation);
         return mm_sync_targets(record,0);
@@ -5785,6 +5789,9 @@ static void release_borrowed_root(struct kernel_cpu *cpu)
 #endif
     if (!(__atomic_fetch_and(&record->borrowed_cpus,~(1U<<logical),__ATOMIC_SEQ_CST) & (1U<<logical)))
         __builtin_trap();
+#if defined(__riscv)
+    riscv_sv39_release_borrowed_asid(&record->space, cpu->borrowed_mm_identity, logical);
+#endif
     cpu->borrowed_mm_allocator=NULL;cpu->borrowed_mm_root=0;
     cpu->borrowed_mm_record=NULL;cpu->borrowed_mm_record_page=0;
     cpu->borrowed_mm_context=cpu->borrowed_mm_identity=0;
@@ -5822,6 +5829,10 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
         if (arch_mmu_user_space_context(&record->space, &context) != ARCH_MMU_STATUS_OK) {
             status = KERNEL_MM_STATUS_ADDRESS_SPACE; goto out;
         }
+#if defined(__riscv)
+        unsigned tagged = riscv_sv39_asid_count[logical];
+        if (joining && tagged) riscv_sv39_note_asid_residency(&record->space, logical);
+#endif
 #if BOAROS_MAX_CPUS > 1
         if (joining && (__atomic_fetch_or(&record->active_cpus, 1U << logical,
             __ATOMIC_SEQ_CST) & (1U << logical))) __builtin_trap();
@@ -5836,22 +5847,30 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
             record->active_cpus |= 1U << logical;
         }
 #endif
-        int changed = arch_mmu_current_context() != context;
-        if (arch_mmu_switch_context(context) != ARCH_MMU_STATUS_OK) __builtin_trap();
-        /* A root switch already flushed translations. Record only captured
-         * generations; a concurrent newer publication needs its own sync. */
-        int resumed=0;
+#if defined(__riscv)
+        if (tagged) riscv_sv39_switch_user_context(context, record->futex_id, generation, logical);
+        else
+#endif
+        {
+            int changed = arch_mmu_current_context() != context;
+            if (arch_mmu_switch_context(context) != ARCH_MMU_STATUS_OK) __builtin_trap();
+            /* In untagged mode, a root switch already fenced translations. */
+            int resumed=0;
 #if !defined(BOAROS_ARCH_LOONGARCH) || BOAROS_MAX_CPUS == 1
-        /* LoongArch advances the translation generation for new mappings
-         * as well as changes to existing ones. */
-        resumed=cpu->borrowed_mm_allocator && cpu->borrowed_mm_context==context &&
-            cpu->borrowed_mm_identity==record->futex_id &&
-            cpu->borrowed_mm_generation==generation;
+            /* LoongArch advances the translation generation for new mappings
+             * as well as changes to existing ones. */
+            resumed=cpu->borrowed_mm_allocator && cpu->borrowed_mm_context==context &&
+                cpu->borrowed_mm_identity==record->futex_id &&
+                cpu->borrowed_mm_generation==generation;
 #if !defined(BOAROS_ARCH_LOONGARCH)
-        resumed=resumed && !arch_mmu_new_translation_needs_sync();
+            resumed=resumed && !arch_mmu_new_translation_needs_sync();
 #endif
 #endif
-        if (!changed && !resumed && (joining || cpu->active_mm_generation != generation)) arch_mmu_flush_all();
+            int flush = !changed && !resumed &&
+                (joining || cpu->active_mm_generation != generation);
+            if (flush) arch_mmu_flush_all();
+            if (changed || flush) COST_ADD(MM_ACTIVATE_TLB_FULL_FLUSHES, 1);
+        }
         if (record->instruction_seen[logical] != instructions) {
             COST_ADD(MM_ACTIVATE_INSTRUCTION_FLUSHES, 1);
             arch_mmu_sync_instructions();
@@ -5886,7 +5905,11 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
     }
 #endif
     else {
+#if defined(__riscv)
+        if (riscv_sv39_switch_kernel_context(kernel_context, logical) != ARCH_MMU_STATUS_OK) {
+#else
         if (arch_mmu_switch_context(kernel_context) != ARCH_MMU_STATUS_OK) {
+#endif
             status = KERNEL_MM_STATUS_ADDRESS_SPACE; goto out;
         }
         cpu->active_mm_record = 0;
@@ -5895,7 +5918,8 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
     }
     if (previous && previous != record) {
 #if BOAROS_MAX_CPUS > 1
-        /* 旧root已停止使用并全量失效；先前采到本CPU的修改者仍须等其确认。 */
+        /* The old root is either unloaded or held by the kernel borrower.
+         * Tagged residency remains visible to page-table retirement. */
         if (!(__atomic_fetch_and(&previous->active_cpus, ~(1U << logical),
             __ATOMIC_SEQ_CST) & (1U << logical))) __builtin_trap();
 #else

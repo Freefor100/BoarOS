@@ -63,7 +63,7 @@ enum kernel_mm_cleanup_stage {
 
 /* 句柄拥有MM记录引用，lookup返回映射快照而不取得物理页pin。
  * 所有映射编辑共用gate，PTE/resident/许可由MM raw写资格发布；驻留pin共享短读资格。
- * 活动CPU失效确认后才回收，实际后端I/O留在CPU0。句柄不能被其他执行者并发move/release。
+ * 掌握待退休地址转换的处理器核确认失效后才回收，实际后端I/O留在CPU0。句柄不能被其他执行者并发move/release。
  * MM引用只保证记录存活，lookup快照不能代替访问片段的实际页引用。 */
 struct kernel_mm {
     struct physical_page_allocator *allocator;

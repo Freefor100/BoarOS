@@ -4,7 +4,8 @@
 #include <arch/riscv/mmu_context.h>
 #include <kernel/page.h>
 
-static uint32_t remote_targets(uint32_t targets, int kernel, const char *stage)
+static uint32_t remote_targets(uint32_t targets, int kernel, int translations,
+    const char *stage)
 {
     struct kernel_cpu *local = kernel_cpu_current();
     if (!kernel) {
@@ -17,8 +18,11 @@ static uint32_t remote_targets(uint32_t targets, int kernel, const char *stage)
         struct kernel_cpu *cpu = riscv_smp_cpu(i);
         if (!cpu) break;
         if (cpu == local) continue;
-        if (!kernel_cpu_online(cpu)) {
-            if (kernel) continue;
+        unsigned state = __atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE);
+        if (state != KERNEL_CPU_ONLINE) {
+            /* A stopping hart fences every translation before QUIESCING.
+             * Its sticky ASID history may remain in an MM after that point. */
+            if (kernel || (translations && state >= KERNEL_CPU_QUIESCING)) continue;
             riscv_smp_fail(stage, -1);
         }
         remote |= 1U << i;
@@ -60,10 +64,13 @@ static void sync_remote(uint32_t targets, uint64_t address, uint64_t size,
 
 void riscv_smp_sync_kernel(uint64_t address, uint64_t size)
 {
+    uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *local = kernel_cpu_current();
     if (local->raw_locks) __builtin_trap();
+    uint32_t remote = remote_targets(0, 1, 1, 0);
     riscv_mmu_flush_kernel_range(address, size);
-    sync_remote(remote_targets(0, 1, 0), address, size, 1, 0, "RFENCE", 0);
+    arch_interrupt_restore(irq);
+    sync_remote(remote, address, size, 1, 0, "RFENCE", 0);
 }
 
 void riscv_smp_sync_instructions(uint32_t targets)
@@ -71,7 +78,7 @@ void riscv_smp_sync_instructions(uint32_t targets)
     struct kernel_cpu *local = kernel_cpu_current();
     if (local->raw_locks || !local->preempt_depth ||
         (targets & ~((1U << BOAROS_MAX_CPUS)-1U))) __builtin_trap();
-    uint32_t remote = remote_targets(targets, 0, "ICACHE-inactive-target");
+    uint32_t remote = remote_targets(targets, 0, 0, "ICACHE-inactive-target");
     riscv_mmu_instruction_publish_barrier();
     riscv_mmu_sync_instructions();
     sync_remote(remote, 0, 0, 0, 1, 0, "ICACHE-FENCE.I");
@@ -80,15 +87,19 @@ void riscv_smp_sync_instructions(uint32_t targets)
 void riscv_smp_sync_user(uint32_t targets, uint64_t address, uint64_t size,
     int instructions)
 {
+    /* The hart excluded from the remote mask must perform the local fence.
+     * Restore interrupts before issuing firmware requests. */
+    uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *local = kernel_cpu_current();
     if (local->raw_locks || (targets & ~((1U << BOAROS_MAX_CPUS) - 1U))) __builtin_trap();
-    uint32_t remote = remote_targets(targets, 0, "MM-inactive-target");
+    uint32_t remote = remote_targets(targets, 0, 1, "MM-inactive-target");
     if (size == BOAROS_PAGE_SIZE) riscv_mmu_flush_address(address);
     else riscv_mmu_flush_all();
     if (instructions) {
         riscv_mmu_instruction_publish_barrier();
         riscv_mmu_sync_instructions();
     }
+    arch_interrupt_restore(irq);
     sync_remote(remote, address, size, 1, instructions, "MM-RFENCE", "MM-FENCE.I");
 }
 #endif

@@ -11,6 +11,7 @@ static struct kernel_cpu model[8];
 static struct kernel_cpu *cpus[8];
 static unsigned cpu_count;
 static _Thread_local struct kernel_cpu *current;
+_Thread_local uintptr_t sync_test_irq = 1;
 static _Thread_local jmp_buf failure;
 static const char *failed_stage;
 static long failed_error;
@@ -31,7 +32,7 @@ void mm_test_fence(uint64_t address, int instructions)
 {
     assert(!current->raw_locks);
     if (instructions) instruction_syncs++;
-    else { flushes++; flushed_address = address; }
+    else { assert(!sync_test_irq); flushes++; flushed_address = address; }
 }
 void riscv_smp_fail(const char *stage, long error)
 { failed_stage = stage; failed_error = error; longjmp(failure, 1); }
@@ -44,6 +45,7 @@ static long request(uint64_t mask, uint64_t base, uint64_t address,
     uint64_t size, int instructions)
 {
     assert(mask && base != UINT64_MAX);
+    assert(sync_test_irq);
     pthread_mutex_lock(&lock);
     assert(request_count < sizeof(requests) / sizeof(requests[0]));
     requests[request_count++] = (struct request){mask, base, address, size, instructions};
@@ -88,6 +90,7 @@ static void setup(const uint64_t *harts, unsigned count)
         model[i].preempt_depth = 1;
     }
     current = cpus[0];
+    sync_test_irq = 1;
     request_count = fail_request = flushes = instruction_syncs = 0;
     hold = entered = acknowledged = observed = returned = 0;
     failed_stage = NULL; failed_mask = failed_base = 0;
@@ -117,7 +120,7 @@ static void same_window(void)
     model[3].state = KERNEL_CPU_STOPPED;
     riscv_smp_sync_kernel(0x8000, 8192);
     assert(request_count == 1 && requests[0].mask == 0xf6 && !requests[0].instructions);
-    assert(flushes == 1 && !instruction_syncs);
+    assert(flushes == 2 && flushed_address == 0x9000 && !instruction_syncs);
     current=cpus[1];request_count=flushes=0;
     riscv_smp_sync_kernel(0,UINT64_MAX);
     assert(request_count==1 && requests[0].mask==0xf5 && !requests[0].instructions && flushes==1);
@@ -193,6 +196,9 @@ static void errors(void)
     assert(failed_stage && !strcmp(failed_stage, "ICACHE-FENCE.I") && failed_error == -4);
     assert(failed_mask == 0xa && !failed_base && request_count == 1 && !flushes);
     setup(harts, 4); model[2].state = KERNEL_CPU_STOPPED;
+    riscv_smp_sync_user(7, 0x4000, 4096, 0);
+    assert(request_count == 1 && requests[0].mask == 2 && flushes == 1);
+    setup(harts, 4); model[2].state = KERNEL_CPU_PREPARED;
     if (!setjmp(failure)) {
         riscv_smp_sync_user(7, 0x4000, 4096, 0);
         assert(!"inactive target returned success");

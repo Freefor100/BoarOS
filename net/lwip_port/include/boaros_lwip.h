@@ -22,6 +22,7 @@ enum {
     BOAROS_LOOPBACK_QUEUED,
     BOAROS_LOOPBACK_TRANSFER_INLINE,
     BOAROS_LOOPBACK_INLINE,
+    BOAROS_LOOPBACK_ACK_BATCHED,
 };
 void boaros_lwip_udp_loopback_input(struct netif *, struct pbuf *);
 struct udp_pcb *boaros_lwip_udp4_local_target(struct netif *, const struct ip_addr *,

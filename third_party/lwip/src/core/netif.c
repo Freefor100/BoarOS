@@ -1170,6 +1170,27 @@ netif_set_link_callback(struct netif *netif, netif_status_callback_fn link_callb
 #endif /* LWIP_NETIF_LINK_CALLBACK */
 
 #if ENABLE_LOOPBACK
+#if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING
+/* A detached prefix still precedes a synchronous UDP loopback transmission. */
+static int loopback_claimed_acks;
+
+static int
+loopback_plain_ack(const struct pbuf *p)
+{
+  if (p->boaros_loopback_transfer != BOAROS_LOOPBACK_QUEUED ||
+      p->len != IP_HLEN + TCP_HLEN || p->tot_len != IP_HLEN + TCP_HLEN) {
+    return 0;
+  }
+  const struct ip_hdr *ip = p->payload;
+  if (IPH_V(ip) != 4 || IPH_HL_BYTES(ip) != IP_HLEN ||
+      (IPH_OFFSET(ip) & PP_HTONS(IP_MF | IP_OFFMASK)) || IPH_PROTO(ip) != IP_PROTO_TCP) {
+    return 0;
+  }
+  const struct tcp_hdr *tcp = (const void *)((const u8_t *)ip + IP_HLEN);
+  return tcp->_hdrlen_rsvd_flags == PP_HTONS((5U << 12) | TCP_ACK);
+}
+#endif
+
 /**
  * @ingroup netif
  * Send an IP packet to be received on the same netif (loopif-like).
@@ -1272,7 +1293,7 @@ netif_loop_output(struct netif *netif, struct pbuf *p)
                pbuf_match_type(p, PBUF_RAM) && !(p->flags & PBUF_FLAG_IS_CUSTOM)));
   /* The IP owner serializes this test with lo queue publication. Do not
    * bypass older packets, and leave input to the caller after output ends. */
-  if (adopt && inline_input && netif->loop_first == NULL) {
+  if (adopt && inline_input && netif->loop_first == NULL && !loopback_claimed_acks) {
     p->flags = 0;
     p->boaros_loopback_transfer = BOAROS_LOOPBACK_INLINE;
     loopback_emitted(netif, p);
@@ -1430,12 +1451,43 @@ netif_poll_budget(struct netif *netif, unsigned budget)
   /* Get a packet from the list. With SYS_LIGHTWEIGHT_PROT=1, this is protected */
   SYS_ARCH_PROTECT(lev);
 #if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING
-  int batch_eligible = budget > 1 && netif == &loop_netif &&
-                       !boaros_lwip_parallel_enabled();
+  int batch_eligible = budget > 1 && netif == &loop_netif && !boaros_lwip_parallel_enabled();
   int batching = 0;
 #endif
   while (handled < budget && netif->loop_first != NULL) {
     struct pbuf *in, *in_end;
+#if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING
+    in = netif->loop_first;
+    if (!LWIP_LOOPBACK_MAX_PBUFS && batch_eligible && budget - handled > 1 && in != netif->loop_last &&
+        loopback_plain_ack(in) && loopback_plain_ack(in->next) && boaros_lwip_raw_input_idle()) {
+      /* Claim just the ACK prefix already present in the FIFO. Input may
+       * append newly unlocked data behind any packets still on the queue. */
+      struct pbuf *last = in->next;
+      unsigned count = 2;
+      unsigned limit = LWIP_MIN(budget - handled, 8U);
+      while (count < limit && last != netif->loop_last && loopback_plain_ack(last->next)) {
+        last = last->next;
+        count++;
+      }
+      netif->loop_first = last->next;
+      if (netif->loop_first == NULL) netif->loop_last = NULL;
+      last->next = NULL;
+      SYS_ARCH_UNPROTECT(lev);
+      loopback_claimed_acks = 1;
+      if (batching) boaros_lwip_tcp_ack_batch_flush();
+      do {
+        struct pbuf *next = in->next;
+        loopback_claimed_acks = next != NULL;
+        in->next = NULL;
+        in->boaros_loopback_transfer = BOAROS_LOOPBACK_ACK_BATCHED;
+        loopback_input(netif, in);
+        in = next;
+      } while (in != NULL);
+      handled += count;
+      SYS_ARCH_PROTECT(lev);
+      continue;
+    }
+#endif
 #if LWIP_LOOPBACK_MAX_PBUFS
     u8_t clen = 1;
 #endif /* LWIP_LOOPBACK_MAX_PBUFS */

@@ -1,5 +1,6 @@
 #include <kernel/cost.h>
 #include <kernel/irq.h>
+#include <arch/riscv/hwprobe.h>
 #include <arch/riscv/smp.h>
 #include <arch/riscv/sv39.h>
 #include <arch/riscv/mmu_context.h>
@@ -38,8 +39,8 @@ unsigned riscv_mmu_cboz64;
 #define RISCV_SV39_PHYSICAL_MAX (RISCV_SV39_PHYSICAL_LIMIT - UINT64_C(1))
 #define RISCV_SV39_SATP_MODE (UINT64_C(8) << 60U)
 #define RISCV_SV39_SATP_MODE_MASK (UINT64_C(0xf) << 60U)
-#define RISCV_SV39_SATP_ASID_MASK (UINT64_C(0xffff) << 44U)
 #define RISCV_SV39_SATP_PPN_MASK ((UINT64_C(1) << 44U) - UINT64_C(1))
+#define RISCV_SV39_ASID_CLOSING (UINT32_C(1) << 31U)
 
 static void resident_peak(struct riscv_sv39_user_space *space)
 {
@@ -358,6 +359,108 @@ enum riscv_sv39_status riscv_sv39_switch_satp(uint64_t satp)
     return RISCV_SV39_STATUS_OK;
 }
 
+#if defined(__riscv)
+#define RISCV_SV39_ASID_SLOTS 256U
+
+struct riscv_sv39_asid_slot {
+    uint64_t identity;
+    uint64_t generation;
+};
+
+unsigned riscv_sv39_asid_count[BOAROS_MAX_CPUS];
+/* Each row is accessed only by its hart, with interrupts disabled. */
+static struct riscv_sv39_asid_slot asid_slots[BOAROS_MAX_CPUS][RISCV_SV39_ASID_SLOTS]
+    __attribute__((aligned(64)));
+
+void riscv_sv39_asid_init(unsigned logical)
+{
+    uint64_t current = riscv_mmu_context_read();
+    if (logical >= BOAROS_MAX_CPUS ||
+        (current & (RISCV_SV39_SATP_MODE_MASK | RISCV_SV39_SATP_ASID_MASK)) !=
+            RISCV_SV39_SATP_MODE)
+        __builtin_trap();
+    const struct riscv_hwprobe_cpu_info *cpu = riscv_hwprobe_get_cpu_info(logical);
+    /* SiFive CIP-1200 requires an unscoped SFENCE.VMA on affected cores. */
+    if (cpu->ids_valid && cpu->ids[0] == 0x489 &&
+        (cpu->ids[1] == UINT64_C(0x8000000000000007) || cpu->ids[1] == 1) &&
+        (cpu->ids[2] & 0xffffffU) <= 0x200630U && cpu->ids[2] != 0x1200626U)
+        return;
+    riscv_mmu_context_write(current | RISCV_SV39_SATP_ASID_MASK);
+    unsigned limit = (riscv_mmu_context_read() & RISCV_SV39_SATP_ASID_MASK) >>
+        RISCV_SV39_SATP_ASID_SHIFT;
+    riscv_mmu_context_write(current);
+    riscv_mmu_flush_all();
+    if (!limit) return;
+    /* Keep tag 0 for the kernel. Use a power of two of the remaining tags
+     * so the stable MM identity selects its slot without a divide. */
+    unsigned count = (limit >> 1U) + 1U;
+    riscv_sv39_asid_count[logical] =
+        count < RISCV_SV39_ASID_SLOTS ? count : RISCV_SV39_ASID_SLOTS;
+}
+
+static unsigned asid_index(uint64_t identity, unsigned count)
+{ return (identity - 1U) & (count - 1U); }
+
+void riscv_sv39_switch_user_context(uint64_t root, uint64_t identity,
+    uint64_t generation, unsigned logical)
+{
+    unsigned index = asid_index(identity, riscv_sv39_asid_count[logical]);
+    unsigned asid = index + 1U;
+    struct riscv_sv39_asid_slot *slot = &asid_slots[logical][index];
+    uint64_t satp = root | ((uint64_t)asid << RISCV_SV39_SATP_ASID_SHIFT);
+    if (satp != riscv_mmu_context_read()) {
+        riscv_mmu_context_write(satp);
+        COST_ADD(MM_ACTIVATE_TLB_TAGGED_SWITCHES, 1);
+    }
+    if (slot->identity != identity || slot->generation != generation) {
+        /* Order first use as well as reuse. Only this tag can observe the
+         * old root or the previous translation generation. */
+        riscv_mmu_flush_asid(asid);
+        slot->identity = identity;
+        slot->generation = generation;
+        COST_ADD(MM_ACTIVATE_TLB_ASID_FLUSHES, 1);
+    }
+}
+
+enum riscv_sv39_status riscv_sv39_switch_kernel_context(uint64_t root,
+    unsigned logical)
+{
+    uint64_t previous = riscv_mmu_context_read();
+    if (!riscv_sv39_asid_count[logical] ||
+        (root & (RISCV_SV39_SATP_MODE_MASK | RISCV_SV39_SATP_ASID_MASK)) !=
+            RISCV_SV39_SATP_MODE) {
+        enum riscv_sv39_status status = riscv_sv39_switch_satp(root);
+        if (!status && previous != root) COST_ADD(MM_ACTIVATE_TLB_FULL_FLUSHES, 1);
+        return status;
+    }
+    if (previous == root) return RISCV_SV39_STATUS_OK;
+    riscv_mmu_context_write(root);
+    riscv_mmu_flush_asid(0);
+    COST_ADD(MM_ACTIVATE_TLB_ASID_FLUSHES, 1);
+    if (riscv_mmu_context_read() != root) {
+        write_satp(previous);
+        return RISCV_SV39_STATUS_INVALID;
+    }
+    return RISCV_SV39_STATUS_OK;
+}
+
+void riscv_sv39_note_asid_residency(struct riscv_sv39_user_space *space, unsigned logical)
+{
+    uint32_t bit = UINT32_C(1) << logical;
+    if (!(__atomic_load_n(&space->asid_residency, __ATOMIC_RELAXED) & bit))
+        __atomic_fetch_or(&space->asid_residency, bit, __ATOMIC_SEQ_CST);
+}
+
+void riscv_sv39_release_borrowed_asid(const struct riscv_sv39_user_space *space,
+    uint64_t identity, unsigned logical)
+{
+    unsigned count = riscv_sv39_asid_count[logical];
+    if (count && (__atomic_load_n(&space->asid_residency, __ATOMIC_SEQ_CST) &
+        RISCV_SV39_ASID_CLOSING))
+        riscv_mmu_flush_asid(asid_index(identity, count) + 1U);
+}
+#endif
+
 enum riscv_sv39_status riscv_sv39_activate(
     struct riscv_sv39_page_table *table)
 {
@@ -562,6 +665,16 @@ static void kernel_window_sync(uint64_t address, uint64_t size)
     riscv_smp_sync_kernel(address, size);
 #else
     riscv_mmu_flush_kernel_range(address, size);
+#endif
+}
+
+static void sync_tagged_roots(uint32_t harts)
+{
+#if BOAROS_MAX_CPUS > 1
+    riscv_smp_sync_user(harts, 0, UINT64_MAX, 0);
+#else
+    (void)harts;
+    riscv_mmu_flush_all();
 #endif
 }
 
@@ -2694,7 +2807,7 @@ enum riscv_sv39_status riscv_sv39_user_space_populate(
             RISCV_SV39_STATUS_OK) {
         return RISCV_SV39_STATUS_INVALID;
     }
-    if (riscv_sv39_current_satp() == user_satp) {
+    if (riscv_sv39_current_context() == user_satp) {
         return RISCV_SV39_STATUS_STATE;
     }
 
@@ -3087,6 +3200,7 @@ enum riscv_sv39_status riscv_sv39_user_space_move(
     source->table_pages = 0U;
     source->leaf_pages = 0U;
     source->protected_pages = 0U;
+    source->asid_residency = 0U;
     source->cow_pages = 0U;
     source->cow_copies = 0U;
     source->cow_in_place = 0U;
@@ -3233,6 +3347,13 @@ enum riscv_sv39_status riscv_sv39_user_space_destroy(
     }
     root = space->root_entries;
 
+    /* A departing root borrower either sees CLOSING after its switch and
+     * fences its old tag, or switches before our final remote fence. This
+     * also covers holders that outlive release of the MM's own root pin. */
+    uint32_t asid_harts = riscv_sv39_asid_resident_harts(space);
+    if (asid_harts)
+        __atomic_fetch_or(&space->asid_residency, RISCV_SV39_ASID_CLOSING,
+            __ATOMIC_SEQ_CST);
     uint32_t references;
     if (physical_page_reference_count(space->allocator,space->root_address,&references))
         __builtin_trap();
@@ -3245,9 +3366,12 @@ enum riscv_sv39_status riscv_sv39_user_space_destroy(
             __atomic_store_n(&root[index],0,__ATOMIC_RELEASE);
             index = next_table_entry(root, index + 1, limit);
         }
-        /* Root-only borrowers can still have speculative user walks. Detach
-         * their parent entries and finish every RFENCE before freeing children. */
-        if (count && references>1) kernel_window_sync(0,UINT64_MAX);
+        /* A root-only borrower can start another speculative walk while
+         * holding the root. Detach each batch before fencing its parents.
+         * Absent borrowers, a single fence drains all earlier tagged walks. */
+        if (references > 1) kernel_window_sync(0, UINT64_MAX);
+        else if (asid_harts) sync_tagged_roots(asid_harts);
+        asid_harts = 0;
         for (unsigned i=0;i<count;i++) {
             status=destroy_level1(space,&detached[i]);
             if (status) return status;
@@ -3257,6 +3381,11 @@ enum riscv_sv39_status riscv_sv39_user_space_destroy(
         space->cow_pages != 0U ||
         space->table_pages != 1U) {
         return RISCV_SV39_STATUS_STATE;
+    }
+    if (asid_harts) {
+        /* Even an empty root can have been used for a speculative walk of
+         * the common kernel mappings. Fence before releasing the root. */
+        sync_tagged_roots(asid_harts);
     }
     (void)physical_page_release(space->allocator,
                               space->root_address);
