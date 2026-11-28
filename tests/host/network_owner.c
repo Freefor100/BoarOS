@@ -1498,6 +1498,7 @@ static void tcp_nonblocking_connect(void)
     CHECK(!kernel_socket_accept(listener, &server, NULL));
     kernel_socket_destroy(server);
     kernel_socket_destroy(client);
+    (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8, 8, 0});
     client = server = NULL;
 
     CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &client));
@@ -1506,6 +1507,10 @@ static void tcp_nonblocking_connect(void)
     CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EINPROGRESS);
     CHECK(kernel_socket_connection_result(client) == -KERNEL_EINPROGRESS);
     CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EALREADY);
+    CHECK(netif_poll_budget(loopback_netif(), 2) == 2);
+    CHECK(!kernel_socket_connection_result(client));
+    CHECK(kernel_socket_poll(client, NULL) & KERNEL_POLLOUT);
+    CHECK(client->tx_budget && !client->work_flags);
     kernel_socket_protocol_leave(&scope);
     (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8, 8, 0});
     CHECK(!kernel_socket_connection_result(client));
@@ -3786,7 +3791,7 @@ static void tcp_readiness_direction(void)
     socket_pool_wait(server);
     pbuf_free(returned);
     CHECK(service_capacity());
-    CHECK(server->work_links[socket_ready_queue(server)->slot].queued);
+    CHECK(!server->work_flags && !server->work_links[socket_ready_queue(server)->slot].queued);
     kernel_socket_protocol_leave(&scope);
     CHECK(reads==1 && writes==2);
 
@@ -3826,24 +3831,28 @@ static void tcp_quota_notifications(void)
     /* All protocol capacity is still held by a caller, rather than by TCP.
      * A competing admission cannot make progress by running the worker. */
     CHECK(!work_pending_snapshot());
-    unsigned notifications=0;
-    struct kernel_wait_node observer={0};
+    unsigned notifications=0, reads=0;
+    struct kernel_wait_node observer={0}, reader={0};
     kernel_wait_node_init_callback(&observer,tcp_quota_wakeup,&notifications);
+    kernel_wait_node_init_callback(&reader,tcp_quota_wakeup,&reads);
+    reader.readiness_mask=KERNEL_POLLIN;
     kernel_wait_queue_add(&client->wait,&observer);
+    kernel_wait_queue_add(&client->wait,&reader);
     kernel_socket_stream_cancel(&first);
-    CHECK(notifications==1 && (kernel_socket_poll(client,NULL)&KERNEL_POLLOUT));
+    CHECK(notifications==1 && !reads && (kernel_socket_poll(client,NULL)&KERNEL_POLLOUT));
     CHECK(kernel_socket_stream_reserve(&second,capacity,0)==(int)capacity);
     notifications=0;
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     /* Only one byte is prepared: the unused reservation becomes genuinely
      * admissible again, and must notify competing writers exactly once. */
     CHECK(kernel_socket_stream_commit(&second,"q",1,KERNEL_SOCKET_IO_MORE)==1);
-    CHECK(notifications==1);
+    CHECK(notifications==1 && !reads);
     notifications=0;
     kernel_socket_stream_finish(&first);kernel_socket_stream_finish(&second);
     CHECK(!notifications);
     kernel_socket_protocol_leave(&scope);
-    CHECK(kernel_wait_node_remove_sync(&observer)==KERNEL_SCHEDULER_STATUS_OK);
+    CHECK(kernel_wait_node_remove_sync(&observer)==KERNEL_SCHEDULER_STATUS_OK &&
+          kernel_wait_node_remove_sync(&reader)==KERNEL_SCHEDULER_STATUS_OK);
     for(unsigned i=0;i<8;i++)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
     CHECK(server->rx_bytes==1 && !client->tx_reserved && !client->active_writes);
     kernel_socket_protocol_enter(&scope);
