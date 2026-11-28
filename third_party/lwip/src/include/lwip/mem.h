@@ -75,6 +75,9 @@ void *mem_malloc(mem_size_t size);
 #if BOAROS_LWIP_TCP_WRITEV
 /* New TCP COPY data must leave memory for protocol progress. */
 void *boaros_lwip_mem_malloc_tcp_data(mem_size_t size);
+#if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+int boaros_lwip_mem_tcp_data_may_fit(mem_size_t size);
+#endif
 #endif
 void *mem_calloc(mem_size_t count, mem_size_t size);
 void  mem_free(void *mem);
