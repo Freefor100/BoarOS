@@ -1,27 +1,38 @@
-# 第三方开源组件与许可说明
+# 第三方来源与许可
 
-BoarOS 内核本身采用 **GNU General Public License v2.0 only（GPL-2.0-only）** 开源协议（见 [LICENSE](../LICENSE)）。随仓库引入或辅助构建的第三方开源组件均完整保留上游版权与许可声明，绝不混用未标明来源的代码。
+BoarOS 内核采用 GNU 通用公共许可证第 2 版（GNU General Public License version 2，GPL-2.0-only）。随仓库分发的组件保留各自的上游许可。 [BoarOS 许可证](../LICENSE)
 
----
+## 随仓库分发的组件
 
-## 一、集成于仓库的第三方组件
+| 组件 | 用途 | 上游来源与许可 |
+| --- | --- | --- |
+| lwIP 2.2.1 | 提供网络协议状态机。BoarOS 在接入层管理套接字、等待和连接归属。 | [lwIP](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2_1_RELEASE) · [BSD-3-Clause](../third_party/lwip/COPYING) |
+| lwext4 | 解析 ext4 磁盘元数据，提供区段查询和分配。BoarOS 在其上实现页缓存、日志与写回。 | [lwext4](https://github.com/gkostka/lwext4) · [许可证](../third_party/lwext4/LICENSE) |
+| BLAKE2s | 用于混合内核随机源。 | [Linux 内核实现](https://github.com/torvalds/linux/blob/master/lib/crypto/blake2s.c) · [本地源码及许可声明](../kernel/blake2s.c) |
+| pahole 1.28、elfutils 0.192 | 供宿主离线构建。pahole 从内核调试信息生成伯克利包过滤器类型格式（BPF Type Format，BTF）。 | [dwarves](https://fedorapeople.org/~acme/dwarves/) · [elfutils](https://sourceware.org/elfutils/) · 许可见 `third_party/sources/` 内的原始归档 |
 
-| 组件名称 | 上游版本与来源 | 在 BoarOS 中的角色与本地工作边界 | 开源许可 |
-| :--- | :--- | :--- | :--- |
-| **lwIP** | [`STABLE-2_2_1_RELEASE`](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2_1_RELEASE) | 提供基础 TCP/IP 协议状态机。BoarOS 实现了 Linux 套接字层、阻塞等待、按连接分配处理器核、路由快照和链路层共享内存接收环，并在 IPv4 分片重组及 `TIME_WAIT` 回收路径中补充对象所有权管理。详见 [多核网络协议栈](modules/kernel-network.md)。 | [BSD-3-Clause](../third_party/lwip/COPYING) |
-| **lwext4** | [上游提交 `58bcf89`](https://github.com/gkostka/lwext4/tree/58bcf89a121b72d4fb66334f1693d3b30e4cb9c5) | 提供 ext4 磁盘元数据与区段格式解析基础。BoarOS 在其上构建了完整 VFS 层、统一页缓存、延迟分配与元数据空间预留、JBD2 多核日志调度、有序直接 I/O、多核目录级并行锁与块组位置缓存（详见 [VFS 与 ext4](modules/vfs-ext4.md)）。 | [上游许可证](../third_party/lwext4/LICENSE) |
-| **BLAKE2s** | [Linux 内核通用实现](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/lib/crypto/blake2s.c) | 用作内核随机源的密码学混种压缩函数，仅以独立单文件集成。 | GPL-2.0 或 MIT（见 [kernel/blake2s.c](../kernel/blake2s.c)） |
-| **pahole 1.28 & elfutils 0.192** | [dwarves](https://fedorapeople.org/~acme/dwarves/) · [elfutils](https://sourceware.org/elfutils/) | 作为宿主机离线构建工具保存于 `third_party/sources/`，用于将 BoarOS 内核 ELF 的 DWARF 调试信息转换为真实 BTF 类型信息，不链接进内核本体。 | 见 `third_party/sources/` 原始归档内许可文件 |
+## 用户态程序
 
----
+BusyBox 用于创建交互式根盘。其余表中程序作为独立的客体应用运行，用于验证兼容性和测量实际负载。
 
-## 二、用户态根盘与辅助验证工具
+| 程序 | 在 BoarOS 中的用途 | 上游来源 |
+| --- | --- | --- |
+| BusyBox | 提供交互式命令解释器和基础命令。根盘使用 Alpine Linux v3.23 的静态包。 | [BusyBox](https://busybox.net/) · [Alpine 软件包](https://dl-cdn.alpinelinux.org/alpine/v3.23/main/) · GPL-2.0-only |
+| Git | 检查工作树状态，覆盖目录遍历和文件属性查询。 | [Git](https://git-scm.com/) |
+| SQLite | 运行事务与检查点，验证数据库持久化。 | [SQLite](https://sqlite.org/) |
+| DuckDB | 测量冷、热列扫描和使用临时文件的排序。 | [DuckDB](https://duckdb.org/) |
+| RocksDB | 测量随机读、持续写入与后台文件归并。 | [RocksDB](https://rocksdb.org/) |
+| PostgreSQL | 运行建库、事务、检查点、排序和重启校验。 | [PostgreSQL](https://www.postgresql.org/) |
+| NGINX | 运行回环反向代理，验证大响应和慢客户端并存时的进展。 | [NGINX](https://nginx.org/en/) |
+| strace 7.3 | 验证 `ptrace` 系统调用跟踪。由 [构建脚本](../tools/build-strace.py) 生成客体程序。 | [strace](https://github.com/strace/strace/releases/tag/v7.3) · LGPL-2.1-or-later |
 
-下列组件不进入内核源码树，仅用于制作交互式根盘或在验证环境中作为独立用户态工具运行：
+## 开发参考
 
-| 工具名称 | 来源与版本 | 用途 | 许可 |
-| :--- | :--- | :--- | :--- |
-| **BusyBox 静态包** | [Alpine Linux v3.23](https://dl-cdn.alpinelinux.org/alpine/v3.23/main/) | 制作本地交互式 ext4 根盘（`make shell-*`），提供串口登录与基础 Shell 命令。 | GPL-2.0-only |
-| **strace 7.3** | [strace 官方发布](https://github.com/strace/strace/releases/tag/v7.3) | 由 [tools/build-strace.py](../tools/build-strace.py) 构建，用于在双架构上验证 `ptrace` 系统调用跟踪接口。 | LGPL-2.1-or-later |
+| 来源 | 用途 |
+| --- | --- |
+| [Linux 内核源码](https://github.com/torvalds/linux) · [Linux 内核文档](https://docs.kernel.org/) | 核对系统调用语义与内核机制，构建用于同程序差分验证的参考内核。 |
+| [QEMU](https://gitlab.com/qemu-project/qemu) · [OpenSBI](https://github.com/riscv-software-src/opensbi) | 查模拟设备及 RISC-V 固件的引导与处理器核交接。 |
+| [RISC-V 架构手册](https://docs.riscv.org/reference/isa/) · [LoongArch 架构手册](https://github.com/loongson/LoongArch-Documentation) · [VisionFive 2 板级文档](https://doc-en.rvspace.org/) | 核对指令、页表、异常和板级设备。 |
+| [比赛规则](https://gitlab.eduxiji.net/csc1/csc-os/os2026) · [公开测例](https://github.com/oscomp/testsuits-for-oskernel) · [评测框架](https://github.com/oscomp/autotest-for-oskernel) | 查阅评测规则、测试程序及判分。 |
 
-开发与差分验证所参考的外部标准规范与上游源码清单（均按提交哈希固定，不复制到内核源树中），详见 [references/README.md](../references/README.md) 与 [references/sources.tsv](../references/sources.tsv)。
+自动化构建读取 [外部输入清单](../references/sources.tsv)。

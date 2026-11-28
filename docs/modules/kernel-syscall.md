@@ -66,9 +66,10 @@ flowchart LR
 
 ### 2.3 跨核内存屏障（`membarrier(283)`）
 
-在无锁数据结构（如 RCU 读侧）中，写者极少执行，但读者每次读取都插入昂贵的硬件全内存屏障代价过高。`membarrier(283)`（`kernel/syscall/membarrier.c`）允许写者显式向其他正在运行相关线程的处理器核发送核间中断（`KERNEL_IPI_MEMBARRIER`），迫使远端核执行串行化内存屏障，从而让高频读侧只需廉价的编译器屏障即可保证跨核内存可见性。
-- 支持命令：`GLOBAL`、`GLOBAL_EXPEDITED`、`REGISTER_GLOBAL_EXPEDITED`、`PRIVATE_EXPEDITED`（按活动地址空间筛选目标核）、`REGISTER_PRIVATE_EXPEDITED` 与 `GET_REGISTRATIONS`。
-- 多核下通过每核邮箱 `mailboxes[BOAROS_MAX_CPUS]` 发起 `rendezvous()` 同步握手，并在等待期间持续响应其他核发来的屏障请求，防止双核同时调用 `membarrier` 形成互等死锁。
+`membarrier(283)` 让调用者请求其他处理器核执行完整内存屏障。私有模式按当前地址空间的活动核选取目标，由 `rendezvous()` 通过每核邮箱发布请求。调用核等待所有目标核确认本次请求，也处理其他核同时发来的屏障请求。 [私有模式的调用条件与验证](../verification.md#跨核内存屏障)
+
+- `MEMBARRIER_CMD_QUERY` 返回支持的命令位图。全局模式支持 `GLOBAL`、`GLOBAL_EXPEDITED` 和 `REGISTER_GLOBAL_EXPEDITED`。私有模式支持 `PRIVATE_EXPEDITED`、`REGISTER_PRIVATE_EXPEDITED`、`PRIVATE_EXPEDITED_RSEQ` 和 `REGISTER_PRIVATE_EXPEDITED_RSEQ`。`GET_REGISTRATIONS` 返回当前地址空间的登记位图。
+- 两种私有加速命令都要求先完成对应登记。缺少登记返回 `EPERM`。只有 `MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ` 接受 `MEMBARRIER_CMD_FLAG_CPU`，由第三个参数选择目标核。`MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` 及其登记命令当前返回 `EINVAL`。
 
 ### 2.4 可重启序列（`rseq(293)`）
 
