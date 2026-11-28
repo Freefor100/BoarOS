@@ -1102,6 +1102,18 @@ boaros_lwip_mem_malloc_tcp_data(mem_size_t size)
 {
   return mem_malloc_admitted(size, BOAROS_TCP_PROGRESS_RESERVE);
 }
+
+#if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+int
+boaros_lwip_mem_tcp_data_may_fit(mem_size_t size)
+{
+  /* The single protocol owner is also the only heap user in serial mode. */
+  const mem_size_t charge = LWIP_MAX(LWIP_MEM_ALIGN_SIZE(size), MIN_SIZE_ALIGNED) +
+      MEM_SANITY_OVERHEAD + SIZEOF_STRUCT_MEM;
+  return STATS_GET(mem.used) <= MEM_SIZE_ALIGNED - BOAROS_TCP_PROGRESS_RESERVE - charge &&
+      (tcp_idle_body || tcp_free_extent_upper >= charge);
+}
+#endif
 #endif
 
 #endif /* MEM_USE_POOLS */

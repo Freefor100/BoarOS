@@ -293,6 +293,13 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
   if (tcp_data && pcb && pcb->boaros_loopback && layer == PBUF_TRANSPORT &&
       length == BOAROS_LWIP_LOOPBACK_MSS) {
+    /* A full pool, live private storage and a closed overflow window leave
+     * only the protocol heap. Its failed-fit bound includes coalesced frees. */
+    if (!boaros_lwip_parallel_enabled() && !pair && pcb->boaros_progress_buffer &&
+        MEMP_STATS_GET(used, MEMP_TCP_LOOPBACK_BODY) == BOAROS_LWIP_LOOPBACK_BODY_SLOTS &&
+        (!end || pcb->state != ESTABLISHED ||
+         !TCP_SEQ_LEQ(pcb->snd_lbb + end, pcb->lastack + LWIP_MIN(pcb->cwnd, pcb->snd_wnd))) &&
+        !boaros_lwip_mem_tcp_data_may_fit(alloc_len)) return NULL;
     allocation = memp_malloc(MEMP_TCP_LOOPBACK_BODY);
     if (allocation) type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_LOOPBACK);
   }
