@@ -26,6 +26,7 @@
 #include <kernel/scheduler.h>
 #include <kernel/signal.h>
 #include <kernel/task.h>
+#include <kernel/task_state.h>
 #include <kernel/sync.h>
 #include <kernel/time.h>
 #include <kernel/uaccess.h>
@@ -2823,16 +2824,15 @@ static int udp_receive_fits_locked(const struct kernel_socket *socket, uint32_t 
     return charge<=socket->rx_limit && socket->rx_bytes<=socket->rx_limit-charge;
 }
 
-static int udp_queue_received(struct kernel_socket *socket, struct pbuf *payload,
+enum udp_delivery { UDP_NEEDS_HEADERS, UDP_CONSUMED, UDP_RECEIVER_BACKLOG };
+
+static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct pbuf *payload,
     const ip_addr_t *peer, u16_t port, int loopback, int headerless)
 {
     uint32_t charge = payload->tot_len ? payload->tot_len : 1U;
-    int serial_local=headerless && !boaros_lwip_parallel_enabled();
     if (udp_receive_capacity()) {
         SOCKET_ENDPOINT(state,socket);
-        /* Once a serial receiver is backlogged, keep the ordinary path
-         * instead of accelerating the sender into an already busy queue. */
-        if (headerless && (socket->filter || (serial_local && socket->packets_head))) return 0;
+        if (headerless && socket->filter) return UDP_NEEDS_HEADERS;
         if (udp_receive_fits_locked(socket,charge)) {
             struct socket_packet *packet=socket->udp_spares;
             if (packet) {
@@ -2843,13 +2843,13 @@ static int udp_queue_received(struct kernel_socket *socket, struct pbuf *payload
                 packet=udp_packet_allocate(socket);
                 if (!packet) {
                     kernel_socket_pbuf_free(payload);
-                    return 1;
+                    return UDP_CONSUMED;
                 }
                 socket_state_acquire_lock(&state,socket_endpoint_lock(socket));
-                if (headerless && (socket->filter || (serial_local && socket->packets_head))) {
+                if (headerless && socket->filter) {
                     socket_state_release(&state);
                     kernel_heap_release(socket->heap,packet);
-                    return 0;
+                    return UDP_NEEDS_HEADERS;
                 }
                 if (!udp_receive_fits_locked(socket,charge)) {
                     socket_state_release(&state);
@@ -2861,14 +2861,20 @@ static int udp_queue_received(struct kernel_socket *socket, struct pbuf *payload
                 .payload=payload, .loopback=loopback,
             };
             address_export(socket,peer,port,&packet->address);
+            int backlog = 0;
+            if (headerless && socket->rx_bytes) {
+                uint32_t high_water = socket->rx_limit - socket->rx_limit / 4U;
+                backlog = socket->rx_bytes < high_water &&
+                    charge >= high_water - socket->rx_bytes;
+            }
             packet_publish_locked(socket,packet,charge);
-            return 1;
+            return backlog ? UDP_RECEIVER_BACKLOG : UDP_CONSUMED;
         }
     }
 drop:
     UDP_STATS_INC(udp.memerr);
     kernel_socket_pbuf_free(payload);
-    return 1;
+    return UDP_CONSUMED;
 }
 
 static void udp_received(void *context, struct udp_pcb *pcb,
@@ -4765,7 +4771,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
     }
     if (socket->domain == KERNEL_SOCKET_DOMAIN_INET) {
         int needs_reap=!socket->receive_credit && !socket->retired_head;
-        int local_udp=retired && socket->udp && retired->loopback;
+        int has_udp_return=retired && socket->udp;
 #if BOAROS_USER_SMP
         uint32_t old_credit = socket->receive_credit;
 #endif
@@ -4793,12 +4799,12 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         }
 #endif
         if (needs_reap && (socket->receive_credit || socket->retired_head)) {
-            if ((local_udp || kernel_socket_is_tcp(socket)) && !boaros_lwip_parallel_enabled() &&
+            if ((has_udp_return || kernel_socket_is_tcp(socket)) && !boaros_lwip_parallel_enabled() &&
                 !socket->receive_retry && !network_is_stopping() &&
                 !kernel_io_context_inline()->locks) {
                 /* Splice still holds its pipe write lease here. Leave the
                  * credit and NIC work to the existing protocol owner. */
-                int need_input = !local_udp && !socket->tcp_loopback && !socket->packets_head && !socket->peer_closed &&
+                int need_input = !has_udp_return && !socket->tcp_loopback && !socket->packets_head && !socket->peer_closed &&
                     !socket->read_closed && !socket->pending_error;
                 socket_state_release(&scope);
                 int done = try_retire_received(socket, need_input);
@@ -4899,7 +4905,10 @@ void kernel_socket_abort_read(struct kernel_socket_read_request *request)
         __builtin_trap();
 }
 
-enum { SOCKET_WRITE_ACCEPTED=1U, SOCKET_WRITE_DEFERRED=2U, SOCKET_WRITE_LOOPBACK_INLINE=4U };
+enum {
+    SOCKET_WRITE_ACCEPTED=1U, SOCKET_WRITE_DEFERRED=2U,
+    SOCKET_WRITE_LOOPBACK_INLINE=4U, SOCKET_WRITE_RECEIVER_BACKLOG=8U,
+};
 enum socket_protocol_operation { SOCKET_PROTOCOL_STREAM, SOCKET_PROTOCOL_DATAGRAM_PREPARE,
     SOCKET_PROTOCOL_DATAGRAM_SEND, SOCKET_PROTOCOL_DATAGRAM_CANCEL,
     SOCKET_PROTOCOL_DISPOSE, SOCKET_PROTOCOL_FLUSH };
@@ -5589,6 +5598,19 @@ int kernel_socket_packet_write(struct kernel_socket_write_request *request,
     *request->pin_owner=request->pin;request->pin=NULL;request->socket=NULL;
     return result;
 out:
+    if ((request->progressed & SOCKET_WRITE_RECEIVER_BACKLOG) && !kernel_buffer &&
+        !kernel_cpu_current()->preempt_depth && !kernel_io_context_inline()->locks) {
+        /* Give a local reader a chance at the high-water transition. A
+         * continuously full queue does not cause further scheduling calls.
+         * The active write still owns its file reference during the handoff. */
+        uintptr_t irq = arch_interrupt_save();
+        const struct kernel_task *task = kernel_cpu_current()->current;
+        uint32_t priority = (uint32_t)__atomic_load_n(&task->scheduling.execution_priority,
+            __ATOMIC_RELAXED);
+        if (!priority && kernel_scheduler_yield_current() != KERNEL_SCHEDULER_STATUS_OK)
+            __builtin_trap();
+        arch_interrupt_restore(irq);
+    }
     clear_write_request(request);
     *request->pin_owner=request->pin;request->pin=NULL;request->socket=NULL;
     return result;
@@ -6080,7 +6102,7 @@ static void udp4_remember_path(struct kernel_socket *socket, struct netif *inter
 }
 #endif
 
-static int datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payload,
+static enum udp_delivery datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payload,
     struct netif *route, const ip_addr_t *source, const ip_addr_t *destination, uint16_t port)
 {
     if (route!=netif_get_loopif() || route->loop_first || route->mtu || !sender->local_port ||
@@ -6089,15 +6111,16 @@ static int datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payloa
         !ip4_addr_isloopback(ip_2_ip4(source)) || !ip4_addr_isloopback(ip_2_ip4(destination)) ||
         !IP_ADDR_PCB_VERSION_MATCH(sender,source) || ip_addr_isbroadcast(destination,route) ||
         (sender->flags&UDP_FLAGS_UDPLITE) || packet_taps_active() || !boaros_lwip_raw_input_idle())
-        return 0;
+        return UDP_NEEDS_HEADERS;
     struct udp_pcb *target=boaros_lwip_udp4_local_target(route,source,destination,sender->local_port,port);
     /* Preserve ordinary IP delivery when a packet needs headers for a
      * filter or tap, or when a missing recipient can generate ICMP. */
     if (!target || target->recv!=udp_received || (target->flags&UDP_FLAGS_UDPLITE) ||
-        socket_filter_attached(target->recv_arg)) return 0;
+        socket_filter_attached(target->recv_arg)) return UDP_NEEDS_HEADERS;
     uint16_t bytes=payload->tot_len+UDP_HLEN+IP_HLEN;
     payload->if_idx=netif_get_index(route);
-    if (!udp_queue_received(target->recv_arg,payload,source,sender->local_port,1,1)) return 0;
+    enum udp_delivery delivery = udp_queue_received(target->recv_arg,payload,source,sender->local_port,1,1);
+    if (delivery == UDP_NEEDS_HEADERS) return delivery;
     UDP_STATS_INC(udp.xmit);
     UDP_STATS_INC(udp.recv);
     IP_STATS_INC(ip.xmit);
@@ -6114,7 +6137,7 @@ static int datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payloa
     MIB2_STATS_NETIF_INC(route,ifinucastpkts);
     MIB2_STATS_NETIF_INC(route,ifoutucastpkts);
     (void)bytes;
-    return 1;
+    return delivery;
 }
 
 static int datagram_send_owned(struct kernel_socket_write_request *request, int caller_only)
@@ -6156,11 +6179,15 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
         length+48U>nd6_get_destination_mtu(ip_2_ip6(&remote),route)) failure=-KERNEL_EMSGSIZE;
 
     int more=!!(request->flags&KERNEL_SOCKET_MSG_MORE);
-    if (!failure && !more && !pending && socket->udp && protocol_depth==1 && !payload->next &&
-        datagram_loopback_deliver(socket->udp,payload,route,source,&remote,port)) {
-        request->protocol_payload=NULL;
-        if (!loopback_pending) request->progressed|=SOCKET_WRITE_LOOPBACK_INLINE;
-        return (int)request->payload_size;
+    if (!failure && !more && !pending && socket->udp && protocol_depth==1 && !payload->next) {
+        enum udp_delivery delivery = datagram_loopback_deliver(socket->udp,payload,route,source,&remote,port);
+        if (delivery != UDP_NEEDS_HEADERS) {
+            request->protocol_payload=NULL;
+            if (!loopback_pending) request->progressed|=SOCKET_WRITE_LOOPBACK_INLINE;
+            if (delivery == UDP_RECEIVER_BACKLOG && !request->queued && !boaros_lwip_parallel_enabled())
+                request->progressed |= SOCKET_WRITE_RECEIVER_BACKLOG;
+            return (int)request->payload_size;
+        }
     }
     if (!failure && socket->udp && (pending || more)) {
         if (!socket->udp->local_port)
