@@ -37,6 +37,11 @@ enum kernel_uaccess_status kernel_copy_from_user(
     size_t size,
     size_t *bytes_copied);
 
+/* Copy from an active local address space without resolving faults. Returns
+ * the copied prefix, or zero if native access is unavailable. */
+size_t kernel_copy_from_user_nofault(struct kernel_mm *, void *,
+    uint64_t user_source, size_t size);
+
 /* write/COW解析完成后，对实际pin的对齐32位字执行原生原子比较交换。
  * pin负责页存活；futex键、比较与等待登记的同步由futex桶操作负责。 */
 enum kernel_uaccess_status kernel_user_cmpxchg_u32(

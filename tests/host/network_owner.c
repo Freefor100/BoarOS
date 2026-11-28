@@ -527,6 +527,12 @@ int arch_dma_image_address(uint64_t address, uint64_t size, uint64_t *physical)
 { (void)size; *physical = address; return dma_eligible; }
 unsigned virtio_net_loan_count(const struct virtio_net_device *device)
 { return device->loaned; }
+void virtio_net_release(struct virtio_net_device *device, unsigned buffer)
+{
+    CHECK(!kernel_cpu_current()->raw_locks && device->loaned == 2U-buffer);
+    CHECK(buffer<2 && !!caller_owns_protocol()==(buffer==1));
+    --device->loaned;
+}
 int virtio_net_send_segments(struct virtio_net_device *device,
     const struct virtio_net_tx_segment *segments, unsigned count, void *owner, int more)
 {
@@ -1396,6 +1402,27 @@ static void udp_receive_queue(void)
     CHECK(peer.port==23004 && !length);
     CHECK(!kernel_socket_finish_read(&request,0) && !socket->rx_bytes);
     CHECK(assists==2);
+
+    CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_RCVBUF,16384));
+    struct virtio_net_device device={.loaned=2};
+    struct network_rx loans[2];
+    unsigned char body[2]={'x','y'};
+    kernel_socket_protocol_enter(&scope);
+    for (unsigned i=0;i<2;i++) {
+        loans[i]=(struct network_rx){.custom.custom_free_function=rx_free,
+            .device=&device,.buffer=i};
+        payload=pbuf_alloced_custom(PBUF_RAW,1,PBUF_REF,&loans[i].custom,body+i,1);
+        CHECK(payload);
+        udp_received(socket,socket->udp,payload,&source,23005);
+    }
+    kernel_socket_protocol_leave(&scope);
+    CHECK(socket->rx_bytes==2);
+    for (unsigned i=0;i<2;i++) {
+        CHECK(kernel_socket_reserve_read(socket,NULL,&request,&pin,1,0,NULL)==1);
+        kernel_socket_copy_read(&request,0,&first,1);
+        CHECK(first==body[i] && kernel_socket_finish_read(&request,0)==1);
+        CHECK(device.loaned==1U-i && assists==2U+i);
+    }
     kernel_socket_destroy(socket);
     kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
     CHECK(!heap_live && !STATS_GET(mem.used));

@@ -75,6 +75,15 @@ static void rx_free(struct pbuf *p)
     struct network_rx *r = (void *)p;
     virtio_net_release(r->device, r->buffer);
 }
+int kernel_network_virtio_rx_owned(const struct pbuf *p)
+{
+    /* This final reference releases only the driver's RX buffer. Neither
+     * lwIP pool state nor a shared chain participates in its disposal. */
+    return !p->next && (p->flags & PBUF_FLAG_IS_CUSTOM) &&
+        ((const struct pbuf_custom *)p)->custom_free_function == rx_free &&
+        __atomic_load_n(&p->ref,__ATOMIC_ACQUIRE)==1 &&
+        __atomic_load_n(&p->storage_refs,__ATOMIC_ACQUIRE)==1;
+}
 static int copy_pbuf(const void *context, void *destination, uint32_t length)
 { return pbuf_copy_partial(context, destination, (u16_t)length, 0) == length; }
 static int copy_frame(const void *context, void *destination, uint32_t length)

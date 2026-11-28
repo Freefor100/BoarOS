@@ -205,7 +205,7 @@ static int copy_address_out(struct kernel_mm *mm, uint64_t user_address,
                             uint64_t user_length,
                             const struct kernel_socket_address *address)
 {
-    union linux_sockaddr_storage local = {0};
+    union linux_sockaddr_storage local;
     size_t size;
     if (address->family == 0) {
         size = 0;
@@ -217,11 +217,13 @@ static int copy_address_out(struct kernel_mm *mm, uint64_t user_address,
             __builtin_memcpy(local.bytes + sizeof(uint16_t),
                              address->unix_path, address->unix_length);
     } else if (address->family == LINUX_AF_NETLINK) {
+        __builtin_memset(local.bytes,0,12);
         local.v4.family=LINUX_AF_NETLINK;
         __builtin_memcpy(local.bytes+4,&address->scope,4);
         __builtin_memcpy(local.bytes+8,address->bytes,4);
         size=12;
     } else if (address->family == LINUX_AF_PACKET) {
+        __builtin_memset(local.bytes,0,sizeof(local.bytes));
         uint16_t protocol=network_port(address->port);
         local.v4.family=LINUX_AF_PACKET;
         __builtin_memcpy(local.bytes+2,&protocol,2);
@@ -232,14 +234,13 @@ static int copy_address_out(struct kernel_mm *mm, uint64_t user_address,
         __builtin_memcpy(local.bytes+12,address->link_address,8);
         size=address->link_size;
     } else if (address->family == LINUX_AF_INET6) {
-        local.v6.family = LINUX_AF_INET6;
-        local.v6.port = network_port(address->port);
-        local.v6.scope = address->scope;
+        local.v6 = (struct linux_sockaddr_in6){.family=LINUX_AF_INET6,
+            .port=network_port(address->port),.scope=address->scope};
         __builtin_memcpy(local.v6.address, address->bytes, 16);
         size = sizeof(local.v6);
     } else {
-        local.v4.family = LINUX_AF_INET;
-        local.v4.port = network_port(address->port);
+        local.v4 = (struct linux_sockaddr_in){.family=LINUX_AF_INET,
+            .port=network_port(address->port)};
         __builtin_memcpy(&local.v4.address, address->bytes, 4);
         size = sizeof(local.v4);
     }

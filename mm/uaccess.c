@@ -136,6 +136,25 @@ static enum kernel_uaccess_status local_string(struct kernel_mm *mm,char *buffer
 }
 #endif
 
+size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
+    uint64_t user_source, size_t size)
+{
+#if ARCH_UACCESS_NATIVE
+    if (local_user_mm(mm) && !kernel_user_range_check(user_source,size)) {
+        struct arch_uaccess_result result =
+            arch_copy_from_user(destination,(const void *)(uintptr_t)user_source,size);
+        if (result.remaining>size) __builtin_trap();
+        size_t copied=size-result.remaining;
+        COST_ADD(COPY_FROM_USER,copied);
+        COST_IO_ADD(3,copied);
+        return copied;
+    }
+#else
+    (void)mm;(void)destination;(void)user_source;(void)size;
+#endif
+    return 0;
+}
+
 enum kernel_uaccess_status kernel_uaccess_pin_user_page(
     struct kernel_mm *mm,uint64_t address,uint32_t access,struct kernel_mm_user_pin *pin)
 { return pin_user_prefix(mm,address,0,access,pin,NULL); }
