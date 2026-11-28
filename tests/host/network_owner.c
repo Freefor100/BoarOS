@@ -1481,6 +1481,52 @@ static void connected_pair(struct kernel_socket **listener, struct kernel_socket
     CHECK((*client)->connected && kernel_socket_accept(*listener, server, NULL) == 0);
 }
 
+static void tcp_nonblocking_connect(void)
+{
+    kernel_socket_network_initialize();
+    struct kernel_socket_address address = {.family = KERNEL_SOCKET_AF_INET, .bytes = {127, 0, 0, 1}};
+    struct kernel_socket *listener = NULL, *client = NULL, *server = NULL;
+    CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &listener));
+    CHECK(!kernel_socket_bind(listener, &address) && !kernel_socket_listen(listener, 4));
+    CHECK(!kernel_socket_getname(listener, &address));
+
+    CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &client));
+    int result = kernel_socket_connect(client, &address, 1);
+    CHECK(!kernel_socket_connection_result(client));
+    CHECK(result == 0);
+    CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EISCONN);
+    CHECK(!kernel_socket_accept(listener, &server, NULL));
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(client);
+    client = server = NULL;
+
+    CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &client));
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EINPROGRESS);
+    CHECK(kernel_socket_connection_result(client) == -KERNEL_EINPROGRESS);
+    CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EALREADY);
+    kernel_socket_protocol_leave(&scope);
+    (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8, 8, 0});
+    CHECK(!kernel_socket_connection_result(client));
+    CHECK(!kernel_socket_accept(listener, &server, NULL));
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(client);
+    kernel_socket_destroy(listener);
+
+    client = NULL;
+    CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &client));
+    CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EINPROGRESS);
+    CHECK(kernel_socket_poll(client, NULL) & KERNEL_POLLERR);
+    int error;
+    CHECK(!kernel_socket_get_option(client, KERNEL_SOCKET_ERROR, &error) && error == KERNEL_ECONNREFUSED);
+    CHECK(!kernel_socket_get_option(client, KERNEL_SOCKET_ERROR, &error) && error == 0);
+    kernel_socket_destroy(client);
+    kernel_socket_network_purge_orphans();
+    CHECK(!heap_live);
+    puts("PASS nonblocking TCP connect: synchronous success, pending handshake, and SO_ERROR refusal");
+}
+
 static unsigned inline_receive_calls, inline_receive_target, inline_receive_count;
 static unsigned inline_receive_credit(void *context)
 {
@@ -6851,6 +6897,7 @@ int main(int argc, char **argv)
         tcp_passive_capacity_retry(1);
     }
     else if (!strcmp(argv[1], "tcp-loopback-checksum")) tcp_loopback_checksum();
+    else if (!strcmp(argv[1], "tcp-nonblocking-connect")) tcp_nonblocking_connect();
     else if (!strcmp(argv[1], "serial-loopback-credit")) serial_loopback_receive_credit();
     else if (!strcmp(argv[1], "serial-tcp-credit")) serial_tcp_receive_credit();
     else if (!strcmp(argv[1], "tcp-ack-batch")) tcp_ack_receive_batch();

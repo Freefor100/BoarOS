@@ -54,8 +54,10 @@ static void addresses(void)
         int client=socket(mapped?AF_INET:AF_INET6, SOCK_STREAM|SOCK_NONBLOCK, 0); CHECK(client>=0);
         struct sockaddr_in v4={.sin_family=AF_INET, .sin_port=address.sin6_port, .sin_addr={htonl(INADDR_LOOPBACK)}};
         address.sin6_addr=in6addr_loopback;
-        CHECK(connect(client, mapped?(void *)&v4:(void *)&address, mapped?sizeof(v4):sizeof(address))==-1 && errno==EINPROGRESS);
-        struct pollfd ready={.fd=client, .events=POLLOUT}; CHECK(poll(&ready, 1, 2000)==1 && (ready.revents&POLLOUT));
+        int connected=connect(client, mapped?(void *)&v4:(void *)&address, mapped?sizeof(v4):sizeof(address));
+        CHECK(connected==0 || (connected==-1 && errno==EINPROGRESS));
+        struct pollfd ready={.fd=client, .events=POLLOUT};
+        if (connected==-1) CHECK(poll(&ready, 1, 2000)==1 && (ready.revents&POLLOUT));
         length=sizeof(peer); int accepted=accept(listener, (void *)&peer, &length); CHECK(accepted>=0);
         CHECK(length==sizeof(peer) && peer.sin6_family==AF_INET6);
         CHECK(mapped?IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr):IN6_IS_ADDR_LOOPBACK(&peer.sin6_addr));
