@@ -1496,6 +1496,7 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
           rseg = pcb->unsent;
           LWIP_ASSERT("no segment to free", rseg != NULL);
           pcb->unsent = rseg->next;
+          if (!pcb->unsent) pcb->unsent_tail = NULL;
         } else {
           pcb->unacked = rseg->next;
         }
@@ -1920,11 +1921,12 @@ tcp_receive(struct tcp_input_state *rx, struct tcp_pcb *pcb)
 
       pcb->polltmr = 0;
 
-#if TCP_OVERSIZE
       if (pcb->unsent == NULL) {
+        pcb->unsent_tail = NULL;
+#if TCP_OVERSIZE
         pcb->unsent_oversize = 0;
-      }
 #endif /* TCP_OVERSIZE */
+      }
 
 #if LWIP_IPV6 && LWIP_ND6_TCP_REACHABILITY_HINTS
       if (IP_IS_V6(rx->dst)) {

@@ -2962,7 +2962,7 @@ static void tcp_loopback_ack_receive_batch(void)
         CHECK(tcp_write(pcb, payload, bytes, TCP_WRITE_FLAG_COPY) == ERR_OK);
         CHECK(tcp_output(pcb) == ERR_OK);
     }
-    CHECK(pcb->snd_nxt == start + 6U*bytes && !pcb->unsent && pcb->unacked);
+    CHECK(pcb->snd_nxt == start + 6U*bytes && !pcb->unsent && !pcb->unsent_tail && pcb->unacked);
     CHECK(netif_poll_budget(loop, 3) == 3);
     CHECK(pcb->lastack == start + 2U*bytes && pcb->dupacks == 1 &&
           loopback_ack_observation.calls == 2);
