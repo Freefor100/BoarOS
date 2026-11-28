@@ -592,12 +592,20 @@ static unsigned receive_inline(void *context)
         unsigned received = igb_receive_inline(first, KERNEL_NETWORK_RECEIVE_BATCH);
         return received + igb_receive_inline(second, KERNEL_NETWORK_RECEIVE_BATCH - received);
     }
+    /* This is a hint for optional input work. The actual consumer rechecks
+     * both indexes under device protection. A racing arrival still wakes
+     * the worker or remains visible in its next progress check. */
+    struct virtio_net_device *d = n->device;
+    if (!__atomic_load_n(&d->ready_count, __ATOMIC_RELAXED) &&
+        (!__atomic_load_n(&d->polling, __ATOMIC_RELAXED) ||
+         d->split[0].used->index == __atomic_load_n(&d->split[0].last_used, __ATOMIC_RELAXED)))
+        return 0;
     struct virtio_net_frame frames[KERNEL_NETWORK_RECEIVE_BATCH];
     unsigned count = 0;
     int serial = !boaros_lwip_parallel_enabled();
     int batching = 0;
     while (count < KERNEL_NETWORK_RECEIVE_BATCH) {
-        unsigned ready = virtio_net_receive_batch(n->device, frames,
+        unsigned ready = virtio_net_receive_batch(d, frames,
             KERNEL_NETWORK_RECEIVE_BATCH - count);
         if (!ready) break;
         if (serial && !batching && frames[0].more_ready) {

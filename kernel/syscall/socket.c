@@ -883,8 +883,7 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
     if(!header->name)header->name_length=0;
     if(header->name_length<0) {*result=-KERNEL_EINVAL;return KERNEL_FILES_STATUS_OK;}
     if(header->name_length>LINUX_SOCKADDR_STORAGE_SIZE)header->name_length=LINUX_SOCKADDR_STORAGE_SIZE;
-    phase->import.name=(union linux_sockaddr_storage){0};
-    struct kernel_socket_address address={0};
+    struct kernel_socket_address address;
     const struct kernel_socket_address *destination=NULL;
     if(header->name && header->name_length) {
         *result=copy_address_snapshot(mm,header->name,(uint32_t)header->name_length,&phase->import.name);
@@ -899,10 +898,17 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
         *result=kernel_socket_control_copy(call,mm,header->control,header->control_length);
         if(*result)return KERNEL_FILES_STATUS_OK;
     }
-    *result=kernel_socket_prepare_send(socket);if(*result)return KERNEL_FILES_STATUS_OK;
-    *result=kernel_socket_control_parse(call,header->control_length);if(*result)return KERNEL_FILES_STATUS_OK;
+    if (seqpacket) {
+        *result=kernel_socket_prepare_send(socket);
+        if (*result) return KERNEL_FILES_STATUS_OK;
+    }
+    if (header->control_length) {
+        *result=kernel_socket_control_parse(call,header->control_length);
+        if (*result) return KERNEL_FILES_STATUS_OK;
+    }
     if(*flags&~allowed) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
     if(header->name && header->name_length && !seqpacket) {
+        address=(struct kernel_socket_address){0};
         *result=parse_address(&phase->import.name,header->name_length,unix_socket,&address);
         if(*result)return KERNEL_FILES_STATUS_OK;
         destination=&address;
@@ -919,7 +925,9 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_send_message_
     struct kernel_socket_call *call,struct kernel_mm *mm,uint64_t user_header,
     uint32_t flags,int batch,uint64_t *requested,int64_t *result)
 {
-    struct kernel_uaccess_iov_snapshot snapshot={0};
+    struct kernel_uaccess_iov_snapshot snapshot;
+    snapshot.allocation=NULL;
+    snapshot.total=0;
     union socket_packet_phase phase;
     call->iov_snapshot=&snapshot;
     flags&=~UINT32_C(0x80000000);
