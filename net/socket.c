@@ -2944,8 +2944,9 @@ static err_t tcp_connected(void *context, struct tcp_pcb *pcb, err_t error)
 {
     struct kernel_socket *socket = context;
     (void)pcb;
-    socket_schedule(socket, SOCKET_WORK_OUTPUT | SOCKET_WORK_REAP |
-                    (error==ERR_OK?SOCKET_WORK_PROMOTE:0));
+    if (boaros_lwip_parallel_enabled())
+        socket_schedule(socket, SOCKET_WORK_OUTPUT | SOCKET_WORK_REAP |
+                        (error==ERR_OK?SOCKET_WORK_PROMOTE:0));
     SOCKET_ENDPOINT(irq,socket);
     socket->connecting = 0U;
     socket->connected = error == ERR_OK;
@@ -5791,7 +5792,7 @@ void kernel_socket_stream_cancel(struct kernel_socket_write_request *request)
     uint32_t previous=tcp_admission_capacity_locked(request->socket);
     request->socket->tx_reserved -= request->reserved; request->reserved = 0;
     if (tcp_admission_capacity_locked(request->socket)>previous)
-        socket_state_notify(irq.owner,&request->socket->wait);
+        socket_state_notify_event(irq.owner,&request->socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
     socket_state_release(&irq);
 }
 void kernel_socket_stream_finish(struct kernel_socket_write_request *request)
@@ -5942,7 +5943,8 @@ static void stream_commit_owned(struct kernel_socket_write_request **requests, u
         }
         /* COPY 消耗与预约归还共同决定额度变化，只有净增加才唤醒额度等待者。 */
         if(available>previous) {
-            socket_state_notify(endpoint.owner,&socket->wait);socket_async(socket,KERNEL_ASYNC_POLL_OUT);
+            socket_state_notify_event(endpoint.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+            socket_async(socket,KERNEL_ASYNC_POLL_OUT);
         }
     }
     if(requests[0]->queued) {
@@ -7609,7 +7611,8 @@ static unsigned service_ready_socket(unsigned budget,struct socket_work_queue *q
         uint32_t previous=tcp_admission_capacity_locked(socket);
         tcp_publish_capacity_locked(socket);
         if(tcp_admission_capacity_locked(socket)>previous) {
-            socket_state_notify(state.owner,&socket->wait);socket_async(socket,KERNEL_ASYNC_POLL_OUT);
+            socket_state_notify_event(state.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+            socket_async(socket,KERNEL_ASYNC_POLL_OUT);
         }
     }
     if (request) {
@@ -7870,8 +7873,14 @@ static int service_capacity(void)
         int serial_pool = queue == &pool_wait && !boaros_lwip_parallel_enabled();
         int writer_blocked = serial_pool && socket->write_blocked;
         if (queue == &pool_wait) write_retry_disarm(socket);
-        socket_schedule_locked(socket, SOCKET_WORK_REAP |
-            (queue == &receive_wait ? SOCKET_WORK_RECEIVE : SOCKET_WORK_OUTPUT),state.owner);
+        unsigned work = SOCKET_WORK_REAP |
+            (queue == &receive_wait ? SOCKET_WORK_RECEIVE : SOCKET_WORK_OUTPUT);
+        if (writer_blocked && socket->tcp_loopback && socket->tcp &&
+            socket->tcp->state == ESTABLISHED) {
+            if (!socket->retired_head && !socket->receive_credit) work &= ~SOCKET_WORK_REAP;
+            if (!socket->tcp->unsent && !(socket->tcp->flags & TF_ACK_NOW)) work &= ~SOCKET_WORK_OUTPUT;
+        }
+        if (work) socket_schedule_locked(socket,work,state.owner);
         socket_state_release(&state);
         if (serial_pool) {
             /* An output retry needs to run even when it cannot return send
