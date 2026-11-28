@@ -1170,8 +1170,11 @@ static void protocol_capacity(int pool)
         return;
     }
 #endif
-    pool_generation++;
-    if (pool_wait.head) { SOCKET_STATE(state);socket_work_ready_locked(state.owner); }
+    /* In serial mode the protocol owner also owns pool_wait. Publish each
+     * return, and wake the worker only when the head first becomes eligible. */
+    uint64_t previous = pool_generation++;
+    struct kernel_socket *waiting = pool_wait.head;
+    if (waiting && waiting->work_links[pool_wait.slot].epoch == previous) socket_work_ready();
 }
 static struct kernel_socket_service_result socket_service_owned(
     struct kernel_socket_protocol_scope *scope, struct kernel_socket_service_budget budget,
@@ -4217,16 +4220,23 @@ int kernel_socket_accept(struct kernel_socket *socket,
         wake_socket(socket);socket_state_release(&state);kernel_heap_release(socket->heap,entry);return 0;
     }
     kernel_socket_protocol_enter(&old_status);
-    service_inline(&old_status);
     if (network_is_stopping()) {
         kernel_socket_protocol_leave(&old_status);return -KERNEL_EIO;
     }
     if (!socket->listening) { kernel_socket_protocol_leave(&old_status); return -KERNEL_EINVAL; }
+    int assisted=0;
     for (;;) {
         SOCKET_ENDPOINT(state,socket);
         entry=socket->pending_head;
         if (!entry) {
             socket_state_release(&state);
+            /* Accept a completed handshake before doing unrelated work.
+             * With no queued child, the caller can still advance input once. */
+            if (!assisted) {
+                assisted=1;
+                service_inline(&old_status);
+                continue;
+            }
             kernel_socket_protocol_leave(&old_status);return -KERNEL_EAGAIN;
         }
         socket->pending_head=entry->next;

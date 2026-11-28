@@ -1495,10 +1495,20 @@ static void tcp_nonblocking_connect(void)
     CHECK(!kernel_socket_connection_result(client));
     CHECK(result == 0);
     CHECK(kernel_socket_connect(client, &address, 1) == -KERNEL_EISCONN);
+    struct kernel_socket *other_listener=NULL, *other_sender=NULL, *other_receiver=NULL;
+    connected_pair(&other_listener,&other_sender,&other_receiver);
+    CHECK(write_buffer(other_sender,"x",1,KERNEL_SOCKET_MSG_MORE)==1);
+    socket_schedule(other_sender,SOCKET_WORK_OUTPUT | SOCKET_WORK_PUSH);
+    CHECK(other_sender->work_links[ready_work.slot].queued);
     CHECK(!kernel_socket_accept(listener, &server, NULL));
+    CHECK(other_sender->work_links[ready_work.slot].queued);
+    kernel_socket_destroy(other_sender);
+    kernel_socket_destroy(other_receiver);
+    kernel_socket_destroy(other_listener);
     kernel_socket_destroy(server);
     kernel_socket_destroy(client);
-    (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8, 8, 0});
+    for (unsigned i=0;i<4;i++)
+        (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8, 8, 0});
     client = server = NULL;
 
     CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &client));
@@ -3744,6 +3754,9 @@ static void endpoint_ownership(void)
 
 
 
+static void tcp_quota_wakeup(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
+{ (void)event; CHECK(reason==KERNEL_WAIT_WOKEN);(*(unsigned *)node->context)++; }
+
 static void pool_release_owner(void)
 {
     kernel_socket_network_initialize();
@@ -3753,11 +3766,38 @@ static void pool_release_owner(void)
     pbuf_free(payload);
     CHECK(state_acquires==before && pool_generation>generation);
     kernel_socket_protocol_leave(&scope);
-    puts("PASS protocol pool release: actual pbuf ownership returned and capacity generation published without endpoint contention");
-}
 
-static void tcp_quota_wakeup(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
-{ (void)event; CHECK(reason==KERNEL_WAIT_WOKEN);(*(unsigned *)node->context)++; }
+    struct kernel_socket *listener=NULL,*sender=NULL,*receiver=NULL;
+    connected_pair(&listener,&sender,&receiver);
+    unsigned wakes=0;
+    struct kernel_wait_queue work;
+    struct kernel_wait_node observer={0};
+    kernel_wait_queue_init(&work);
+    kernel_wait_node_init_callback(&observer,tcp_quota_wakeup,&wakes);
+    kernel_wait_queue_add(&work,&observer);
+    kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+    kernel_socket_protocol_enter(&scope);
+    socket_pool_wait(sender);
+    generation=pool_generation;
+    protocol_capacity(-1);
+    CHECK(wakes==1 && pool_generation==generation+1);
+    before=state_acquires;
+    protocol_capacity(-1);
+    CHECK(wakes==1 && pool_generation==generation+2 && state_acquires==before);
+    CHECK(service_capacity());
+    socket_pool_wait(sender);
+    unsigned published=wakes;
+    protocol_capacity(-1);
+    CHECK(wakes==published+1 && service_capacity());
+    kernel_socket_protocol_leave(&scope);
+    CHECK(!kernel_wait_node_remove_sync(&observer));
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    kernel_socket_destroy(sender);
+    kernel_socket_destroy(receiver);
+    kernel_socket_destroy(listener);
+    kernel_socket_network_purge_orphans();
+    puts("PASS protocol pool release advances capacity and only notifies a newly serviceable queue");
+}
 
 static void tcp_readiness_direction(void)
 {
