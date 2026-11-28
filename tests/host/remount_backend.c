@@ -6,7 +6,7 @@
 #include <ext4_journal.h>
 #include <ext4_journal_memory.h>
 #include <stdlib.h>
-static unsigned fail_flush,fail_worker;
+static unsigned fail_flush,fail_worker,flushes;
 static void *retained_domain;
 void __real_jbd_memory_set_account(struct jbd_memory *,const struct jbd_memory_account *);
 void __wrap_jbd_memory_set_account(struct jbd_memory *memory,const struct jbd_memory_account *account)
@@ -18,7 +18,80 @@ enum kernel_scheduler_status __wrap_kernel_thread_create_joinable(void (*entry)(
     return __real_kernel_thread_create_joinable(entry,context,owner);
 }
 static enum kernel_block_status remount_flush(void *context)
-{ return fail_flush ? KERNEL_BLOCK_STATUS_IO : flush_image(context); }
+{
+    __atomic_fetch_add(&flushes,1,__ATOMIC_RELAXED);
+    return fail_flush ? KERNEL_BLOCK_STATUS_IO : flush_image(context);
+}
+
+static void synchronous_remount(struct kernel_heap *heap, struct physical_page_allocator *pages,
+    struct kernel_vfs_mount *mount, struct kernel_vfs_path *root)
+{
+    struct lwext4_mount_adapter *adapter=mount->private_data;
+    struct arch_mmu_page_table kernel={0};
+    struct arch_mmu_user_space user={0};
+    assert(!riscv_sv39_page_table_init(&kernel,pages));
+    kernel.state=ARCH_MMU_STATE_ACTIVE;
+    assert(!arch_mmu_user_space_init(&user,pages,&kernel) && !kernel_mm_create(&mm,&user) &&
+        !kernel_mm_vma_enable(&mm,heap) && !kernel_mm_brk_initialize(&mm,0x10000,0x20000) &&
+        !kernel_mm_context(&mm,&context));
+    mm_test_context=context;
+    uint64_t address;
+    size_t copied;
+    assert(!kernel_mm_mmap_anonymous(&mm,0x100000,BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE,
+        KERNEL_MM_MAP_FIXED_NOREPLACE,&address));
+    assert(!kernel_copy_to_user(&mm,address,"stable",6,&copied) && copied==6);
+    struct kernel_open_file_description *file=NULL;
+    struct kernel_files local={0};
+    int error;
+    assert(!kernel_files_create(&local,heap) &&
+        !kernel_open_file_create_mode(heap,mount,"/mount-sync",0600,&file,&error) && !error);
+    file->open_flags=2;
+    assert(!kernel_vfs_file_acquire_write(&file->file));
+    struct kernel_open_file_description *slot=file;
+    assert(!kernel_files_install_new_owned_at(&local,0,0,&slot));
+
+    struct kernel_vfs_statfs statfs;
+    assert(!kernel_vfs_remount(root,VFS_MS_SYNC_FLAGS,NULL));
+    assert(!kernel_vfs_mount_statfs(mount,&statfs) && (statfs.flags&VFS_MS_SYNCHRONOUS));
+    assert(kernel_vfs_super_sync_flags(&adapter->instance)==VFS_MS_SYNCHRONOUS);
+    assert(!kernel_vfs_remount(root,4096,NULL));
+    assert(!kernel_vfs_mount_statfs(mount,&statfs) && (statfs.flags&VFS_MS_SYNCHRONOUS));
+
+    unsigned before=__atomic_load_n(&flushes,__ATOMIC_RELAXED);
+    int64_t result;
+    assert(!kernel_files_pwrite(&local,&mm,0,address,6,0,&result) && result==6 && file->open_flags==2);
+    assert(__atomic_load_n(&flushes,__ATOMIC_RELAXED)>before);
+    struct ext4_fs *fs=adapter->device.fs;
+    struct ext4_inode_ref ref;
+    ext4_fsblk_t block;
+    assert(!ext4_fs_get_inode_ref_read(fs,kernel_vfs_file_node(&file->file)->inode,&ref));
+    assert(!ext4_fs_get_inode_dblk_idx(&ref,0,&block,false) && block);
+    assert(!ext4_fs_put_inode_ref(&ref));
+    char bytes[6];
+    assert(pread(image,bytes,sizeof(bytes),block*fs->bdev->lg_bsize)==sizeof(bytes) &&
+        !memcmp(bytes,"stable",sizeof(bytes)));
+
+    /* The second flag is set at creation. Exercise the same initial state on
+     * the low-level backend fixture, whose mount helper takes only read_only. */
+    __atomic_store_n(&adapter->instance.sync_flags,VFS_MS_DIRSYNC,__ATOMIC_RELAXED);
+    assert(!kernel_vfs_remount(root,0,NULL));
+    assert(kernel_vfs_super_sync_flags(&adapter->instance)==VFS_MS_DIRSYNC);
+    assert(!kernel_vfs_mount_statfs(mount,&statfs) && !(statfs.flags&VFS_MS_SYNCHRONOUS));
+    assert(!kernel_copy_to_user(&mm,address,"cached",6,&copied) && copied==6);
+    assert(!kernel_files_pwrite(&local,&mm,0,address,6,0,&result) && result==6);
+    before=__atomic_load_n(&flushes,__ATOMIC_RELAXED);
+    assert(!kernel_vfs_mkdir(mount,"/dirsync",0700));
+    assert(__atomic_load_n(&flushes,__ATOMIC_RELAXED)>before);
+    assert(pread(image,bytes,sizeof(bytes),block*fs->bdev->lg_bsize)==sizeof(bytes) &&
+        !memcmp(bytes,"stable",sizeof(bytes)));
+    assert(!kernel_vfs_rename_at(root,root,root,"/dirsync","/dirsync-renamed",0));
+    assert(!kernel_vfs_rmdir(mount,"/dirsync-renamed"));
+    assert(!kernel_files_release(&local) && !kernel_vfs_unlink(mount,"/mount-sync"));
+    __atomic_store_n(&adapter->instance.sync_flags,0,__ATOMIC_RELAXED);
+    mm_test_context=0;
+    assert(!kernel_mm_release(&mm) && !physical_page_release(pages,kernel.root_address));
+    puts("PASS ext4 sync remount on an existing descriptor and dirsync metadata with dirty file data");
+}
 int main(int argc,char **argv)
 {
     assert(argc==2||argc==3);setvbuf(stdout,NULL,_IONBF,0);mm_test_attach(0);mm_test_activate_task();
@@ -64,6 +137,7 @@ int main(int argc,char **argv)
     }
     assert(!kernel_vfs_remount(root,0,NULL) && !adapter->instance.read_only && !adapter->device.fs->read_only);
     assert(adapter->journal_started && adapter->instance.writeback.domain);
+    if (argc==2) synchronous_remount(&heap,&pages,&mount,root);
     struct kernel_vfs_file writer={0},reader={0};size_t done;char bytes[8]={0};
     assert(!kernel_vfs_create_at(root,root,"/remount-stable",0600,&writer,0));
     assert(!kernel_vfs_file_acquire_write(&writer));

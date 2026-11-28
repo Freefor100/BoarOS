@@ -779,6 +779,17 @@ static int sync_filesystem(struct kernel_vfs_mount *view)
     uint64_t observed=0;
     return m->upper ? kernel_vfs_sync_mount(m->upper->file.mount,&observed) : 0;
 }
+static int sync_metadata(struct kernel_vfs_mount *view)
+{
+    struct overlay_mount *m = volume(view->private_data);
+    if (!m->upper) return 0;
+    struct kernel_vfs_mount *upper = m->upper->file.mount;
+    struct kernel_vfs_instance *instance = upper->private_data;
+    if (!instance->ops->sync_metadata) return 0;
+    KERNEL_LOCK_SCOPE(configuration);
+    kernel_vfs_mutation_lock(upper,&configuration);
+    return instance->ops->sync_metadata(upper);
+}
 static int remount(struct kernel_vfs_mount *view,int read_only)
 {
     struct overlay_mount *m=volume(view->private_data);
@@ -836,6 +847,7 @@ static const struct kernel_vfs_backend overlay_ops={
     .create_with_handle=create_with_handle,
     .release_unlinked=release_unlinked,.rename=rename_inode,
     .read_directory=read_directory,.sync_filesystem=sync_filesystem,.remount=remount,.unmount=unmount,
+    .sync_metadata=sync_metadata,
 };
 
 /* The mount topology mutex excludes directory attachment changes. The VFS

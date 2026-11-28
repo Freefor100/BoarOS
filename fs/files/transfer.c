@@ -180,6 +180,7 @@ static int64_t regular_file_copy(struct kernel_mm *mm,
     struct kernel_vfs_size_limit *limit, int sync_each)
 {
     unsigned flags=kernel_open_file_flags(output),input_flags=kernel_open_file_flags(input);
+    if (kernel_vfs_file_mount_synchronous(&output->file)) flags|=KERNEL_FILES_O_SYNC;
     int synchronous=!!(flags&KERNEL_FILES_O_DSYNC);
     int datasync=(flags&KERNEL_FILES_O_SYNC)!=KERNEL_FILES_O_SYNC;
     const struct kernel_vfs_file *target=source==&input->file ? &output->file :
@@ -935,6 +936,8 @@ static int64_t pipe_into_file(struct kernel_open_file_description *input,
     uint64_t total=0,start=*position;
     struct kernel_vfs_size_limit limit={.maximum=kernel_task_current_fsize_limit()};
     uint32_t status_flags=kernel_open_file_flags(file);
+    if (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_mount_synchronous(&file->file))
+        status_flags|=KERNEL_FILES_O_SYNC;
     uint32_t socket_flags=(flags&SPLICE_MORE)?KERNEL_SOCKET_MSG_MORE:0;
     if(status_flags&KERNEL_FILES_O_NONBLOCK)socket_flags|=KERNEL_SOCKET_MSG_DONTWAIT;
     uint64_t deadline=0;

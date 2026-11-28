@@ -120,6 +120,7 @@ flowchart TD
 - **大批发送锁外组装（`kernel_socket_stream_preparev`）**：对已迁入归属核的 TCP 连接，当单批发送量处于 `[2 × MSS, 64 KiB]` 区间时，调用核在分片锁外直接按当前 MSS 将用户数据组装为最终协议缓冲区与报文段，归还用户页后再尝试获取归属核互斥锁一次性发布（锁繁忙则入队交由归属核按序接纳）。
 - **完整 `MSG_WAITALL` 与批量消息**：TCP 接收支持 `MSG_WAITALL`（分批交付当前可读前缀并立即归还窗口，共享同一次 `SO_RCVTIMEO` 绝对期限等待剩余数据，且支持 `MSG_PEEK | MSG_WAITALL` 推进观察偏移）；支持 `sendmmsg(269)`（上限 1,024 项）与 `recvmmsg(243)`（含 `MSG_WAITFORONE`）。
 - **查询可读字节**：IPv4 和 IPv6 的 TCP 套接字通过 `ioctl(FIONREAD)` 返回已进入接收队列、尚未消费的字节数。内核在端点锁下读取现有计数，释放端点锁后复制结果。监听套接字返回 `EINVAL`。
+- **IPv4 接收与发送控制消息**。用户数据报协议套接字和原始 IPv4 套接字可开启 `IP_PKTINFO`，通过 `recvmsg()` 或 `recvmmsg()` 取得每条报文的输入接口索引、可用于回复的本地地址与首部目的地址。开启 `IP_RECVTTL` 后，接收调用用 `IP_TTL` 控制消息返回该报文的生存时间（Time to Live，TTL）。发送方可在 `sendmsg()` 的 `IP_PKTINFO` 中为当前报文指定出接口与本地源地址。发送端在协议保护下校验选择并构造报文，接收端在入队时保存控制消息所需的报文数据。
 
 ### 3.3 四项关键数据路径加速机制
 
@@ -188,6 +189,7 @@ flowchart TD
 
 - **协议所有权、重组与 `netlink`（宿主）**：`make test-lwip-host`、`make test-lwip-reassembly-host`、`python3 -B tests/host/network_owner.py --sanitize`、`sh tests/host/tcp-waitall.sh`、`sh tests/host/netlink-notify.sh`。
 - **双架构客机与外部网络验证**：`tests/userland/network-external.py`、`tests/userland/ipv6-external.py`、`tests/userland/ipv6-multicast.py`、`tests/userland/rtnetlink.py`、`tests/userland/tcp-waitall.py`、`tests/userland/tcp-cork.py`、`tests/userland/tcp-keepalive.py`、`tests/userland/tcp-info.py`、`tests/workloads/network/packet_ring.c`。
+- **IPv4 控制消息对照**。静态编译 `tests/userland/ipv4-ancillary.c` 后，将程序作为 `tests/diff-abi/harness.py --program` 的输入，并用 `--case-manifest tests/userland/ipv4-ancillary-cases.txt` 固定比较顺序。BoarOS 与固定 Linux 运行同一程序，比较回环报文的源地址、控制消息内容与截断行为。
 - **固定工作量吞吐与延迟对照**：`python3 -B tests/cost/network-budget-experiment.py --help`。
 
 </details>

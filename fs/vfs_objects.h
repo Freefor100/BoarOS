@@ -45,6 +45,7 @@ struct kernel_vfs_instance {
     int writeback_error;
     uint8_t read_only;
     uint8_t quiescing;
+    uint8_t sync_flags; /* Superblock flags, shared by every mount view. */
     struct kernel_raw_lock error_lock;
     struct kernel_vfs_dentry *root_name;
     struct kernel_vfs_dentry *dentry_cache_first, *dentry_cache_last;
@@ -282,6 +283,8 @@ struct kernel_vfs_backend {
     /* Synchronizes the instance owned by the view. NULL denotes a backend
      * without persistent writeback. */
     int (*sync_filesystem)(struct kernel_vfs_mount *mount);
+    /* Wait for metadata already published by a mutation, without draining file data. */
+    int (*sync_metadata)(struct kernel_vfs_mount *mount);
     /* Brackets foreground writeback and durability with reconfiguration held. */
     void (*sync_drain)(struct kernel_vfs_instance *instance, bool entering);
     int (*flush)(struct kernel_vfs_instance *instance);
@@ -407,6 +410,10 @@ static inline void kernel_vfs_mutation_lock(struct kernel_vfs_mount *mount,
     struct kernel_vfs_instance *instance=mount->private_data;
     if (!kernel_lock_held(&instance->reconfiguration,0))
         kernel_rwlock_read(&instance->reconfiguration,guard);
+}
+static inline uint8_t kernel_vfs_super_sync_flags(const struct kernel_vfs_instance *instance)
+{
+    return __atomic_load_n(&instance->sync_flags, __ATOMIC_RELAXED);
 }
 int kernel_vfs_inode_times_allowed(struct kernel_vfs_node *, const struct kernel_vfs_timespec [2]);
 void kernel_vfs_creation_identity(uint32_t parent_mode, uint32_t parent_gid,

@@ -52,6 +52,7 @@
 #include "lwip/timeouts.h"
 #include "lwip/udp.h"
 #include "lwip/raw.h"
+#include "lwip/prot/ip4.h"
 #include "lwip/prot/udp.h"
 
 #include <stddef.h>
@@ -85,14 +86,17 @@ struct socket_packet {
     struct socket_packet *next;
     struct pbuf *payload;
     uint32_t length;
+    uint32_t ipv4_destination;
     struct kernel_socket_address address;
     uint32_t consumed;
-    uint8_t loopback;
+    uint8_t loopback, ipv4_present, ipv4_ifindex, ipv4_ttl;
     struct kernel_socket *unix_sender;
     uint32_t send_charge;
+    uint32_t ipv4_local;
     struct kernel_socket_control *control;
     unsigned char data[];
 };
+_Static_assert(sizeof(struct socket_packet)==80,"IPv4 ancillary metadata fits packet alignment gaps");
 
 struct socket_pending {
     struct socket_pending *next;
@@ -104,6 +108,8 @@ struct socket_udp_pending {
     ip_addr_t remote;
     uint32_t bytes, charge;
     uint16_t port;
+    uint8_t has_pktinfo;
+    struct kernel_socket_ipv4_pktinfo pktinfo;
 };
 
 struct socket_packet_options {
@@ -191,7 +197,7 @@ struct kernel_socket {
     uint32_t retired_info_ms;
     uint8_t nodelay, cork;
     uint8_t broadcast, ipv4_ttl, multicast_ttl, oobinline;
-    uint8_t ipv4_multicast_loop, ipv4_multicast_all;
+    uint8_t ipv4_multicast_loop, ipv4_multicast_all, ipv4_control;
     struct socket_ipv4_member *ipv4_members;
     uint8_t ipv6_multicast_index, ipv6_multicast_hops, ipv6_multicast_loop, ipv6_multicast_all;
     struct socket_ipv6_member *ipv6_members;
@@ -2002,15 +2008,34 @@ static struct netif *ipv4_multicast_route(const ip4_addr_t *group)
     return selected;
 }
 
+static int ipv4_source_status(const ip4_addr_t *source)
+{
+    if (ip4_addr_ismulticast(source) || source->addr==PP_HTONL(0xffffffffU)) return -KERNEL_EINVAL;
+    for (struct netif *n=netif_list;n;n=n->next)
+        if (netif_ip4_addr(n)->addr==source->addr ||
+            (ip4_addr_isloopback(source) && ip4_addr_isloopback(netif_ip4_addr(n)))) return 0;
+    return -KERNEL_ENETUNREACH;
+}
+
 /* Called with the shared IP/protocol qualification. Explicit interface choice
  * and broadcast permission apply equally to connected UDP and raw sends. */
 static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
-                         struct netif **selected,const ip_addr_t **source)
+                         struct netif **selected,const ip_addr_t **source,
+                         const ip_addr_t *source_override,uint32_t output_index)
 {
     struct ip_pcb *pcb=socket_ip_pcb(socket);
     struct netif *interface=NULL;
+    const ip_addr_t *local=source_override?source_override:&pcb->local_ip;
+    int source_checked=source_override && !ip_addr_isany(source_override);
+    if (source_checked) {
+        int error=ipv4_source_status(ip_2_ip4(source_override));
+        if (error) return error;
+    }
     int multicast=IP_IS_V4(remote) && ip_addr_ismulticast(remote);
-    if(pcb->netif_idx)interface=netif_get_by_index(pcb->netif_idx);
+    if(output_index) {
+        if(output_index>UINT8_MAX || !(interface=netif_get_by_index((uint8_t)output_index)))
+            return -KERNEL_ENODEV;
+    } else if(pcb->netif_idx)interface=netif_get_by_index(pcb->netif_idx);
     else if(multicast && socket->multicast_index)
         interface=netif_get_by_index(socket->multicast_index);
     else if(multicast) interface=ipv4_multicast_route(ip_2_ip4(remote));
@@ -2021,11 +2046,10 @@ static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
             if(n->hwaddr_len && netif_is_up(n) && netif_is_link_up(n) &&
                !ip4_addr_isany_val(*netif_ip4_addr(n)) &&
                (!interface || netif_get_index(n)<netif_get_index(interface)))interface=n;
-    } else interface=ip_route(&pcb->local_ip,remote);
+    } else interface=ip_route(local,remote);
     if(!interface || !netif_is_up(interface) || !netif_is_link_up(interface))return -KERNEL_ENETUNREACH;
     if(IP_IS_V4(remote) && ip_addr_isbroadcast(remote,interface) && !socket->broadcast)
         return -KERNEL_EACCES;
-    const ip_addr_t *local=&pcb->local_ip;
     if(ip_addr_isany(local) || ip_addr_ismulticast(local)) {
         if(multicast && !ip_addr_isany(&socket->multicast_source))local=&socket->multicast_source;
         else local=ip_netif_get_local_ip(interface,remote);
@@ -2050,16 +2074,12 @@ static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
     }
     if(IP_IS_V6(remote) && ip6_addr_islinklocal(ip_2_ip6(remote)) &&
         (!IP_IS_V6(local) || ip6_addr_isloopback(ip_2_ip6(local))))return -KERNEL_ENETUNREACH;
-    if(IP_IS_V4(local) && !ip_addr_isany(local)) {
-        if(ip_addr_ismulticast(local) || ip_2_ip4(local)->addr==PP_HTONL(0xffffffffU))return -KERNEL_EINVAL;
+    if(!source_checked && IP_IS_V4(local) && !ip_addr_isany(local)) {
         /* An indexed IP_MULTICAST_IF may retain any requested address, but
          * ordinary send still requires a current local source. Lookup may
          * find another interface; Linux permits that, including 127/8 aliases. */
-        int found=0;
-        for(struct netif *n=netif_list;n;n=n->next)
-            if(netif_ip4_addr(n)->addr==ip_2_ip4(local)->addr ||
-               (ip4_addr_isloopback(ip_2_ip4(local)) && ip4_addr_isloopback(netif_ip4_addr(n)))) {found=1;break;}
-        if(!found)return -KERNEL_ENETUNREACH;
+        int error=ipv4_source_status(ip_2_ip4(local));
+        if (error) return error;
     }
     *selected=interface;*source=local;return 0;
 }
@@ -2828,9 +2848,26 @@ static int udp_receive_fits_locked(const struct kernel_socket *socket, uint32_t 
 
 enum udp_delivery { UDP_NEEDS_HEADERS, UDP_CONSUMED, UDP_RECEIVER_BACKLOG };
 
-static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct pbuf *payload,
-    const ip_addr_t *peer, u16_t port, int loopback, int headerless)
+/* The caller owns the unpublished record and holds the endpoint lock. IP's
+ * current header and input netif are borrowed only while posting the record. */
+static void packet_set_ipv4(struct kernel_socket *socket, struct socket_packet *packet,
+    struct netif *input, const ip4_addr_t *destination, uint8_t ttl)
 {
+    packet->ipv4_present=1;
+    packet->ipv4_destination=ip4_addr_get_u32(destination);
+    packet->ipv4_ttl=ttl;
+    if (socket->ipv4_control & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO) {
+        packet->ipv4_ifindex=netif_get_index(input);
+        packet->ipv4_local=ip4_addr_ismulticast(destination) || ip4_addr_isbroadcast(destination,input) ?
+            ip4_addr_get_u32(netif_ip4_addr(input)) : packet->ipv4_destination;
+    }
+}
+
+static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct pbuf *payload,
+    const ip_addr_t *peer, u16_t port, struct netif *input,
+    const ip4_addr_t *headerless_destination, uint8_t headerless_ttl)
+{
+    int headerless=headerless_destination!=NULL;
     uint32_t charge = payload->tot_len ? payload->tot_len : 1U;
     if (udp_receive_capacity()) {
         SOCKET_ENDPOINT(state,socket);
@@ -2860,9 +2897,12 @@ static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct
                 }
             }
             *packet=(struct socket_packet){
-                .payload=payload, .loopback=loopback,
+                .payload=payload, .loopback=headerless || (input && input==netif_get_loopif()),
             };
             address_export(socket,peer,port,&packet->address);
+            if (headerless) packet_set_ipv4(socket,packet,input,headerless_destination,headerless_ttl);
+            else if (input && !ip_current_is_v6() && ip4_current_header())
+                packet_set_ipv4(socket,packet,input,ip4_current_dest_addr(),IPH_TTL(ip4_current_header()));
             int backlog = 0;
             if (headerless && socket->rx_bytes) {
                 uint32_t high_water = socket->rx_limit - socket->rx_limit / 4U;
@@ -2889,7 +2929,7 @@ static void udp_received(void *context, struct udp_pcb *pcb,
 {
     (void)pcb;
     struct netif *input=ip_current_input_netif();
-    (void)udp_queue_received(context,payload,peer,port,input && input==netif_get_loopif(),0);
+    (void)udp_queue_received(context,payload,peer,port,input,NULL,0);
 }
 
 /* UDP multicast keeps one immutable pbuf including its UDP header. Each
@@ -2928,6 +2968,7 @@ static int socket_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struc
     address_export(socket,ip_current_src_addr(),port,&packet->address);
     {SOCKET_ENDPOINT(state,socket);
       if(charge<=socket->rx_limit && socket->rx_bytes<=socket->rx_limit-charge) {
+        if (!ipv6) packet_set_ipv4(socket,packet,input,ip4_current_dest_addr(),IPH_TTL(ip4_current_header()));
         packet_publish_locked(socket,packet,charge);return 1;
       }}
     kernel_socket_pbuf_free(p);
@@ -2976,6 +3017,7 @@ static u8_t raw_received(void *context,struct raw_pcb *pcb,struct pbuf *input,
     { SOCKET_ENDPOINT(state,socket);
       if(!socket->destroying && !socket->read_closed && charge<=socket->rx_limit &&
          socket->rx_bytes<=socket->rx_limit-charge) {
+          packet_set_ipv4(socket,packet,interface,ip4_current_dest_addr(),IPH_TTL(ip4_current_header()));
           packet_publish_locked(socket,packet,charge);return 0;
       } }
     kernel_socket_pbuf_free(copy);kernel_heap_release(socket->heap,packet);
@@ -3167,6 +3209,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
       socket_filter_inherit_locked(child,listener);
       child->receive_timeout_ns=listener->receive_timeout_ns;
       child->send_timeout_ns=listener->send_timeout_ns;
+      child->ipv4_control=listener->ipv4_control;
       child->oobinline=listener->oobinline; }
     child->listener = listener; child->pending_ready = 1;
     child->heap = listener->heap;
@@ -4193,7 +4236,7 @@ int kernel_socket_connect(struct kernel_socket *socket,
         }
         int result=address_import(socket,address,&remote,SOCKET_ADDRESS_CONNECT);
         struct netif *route=NULL;const ip_addr_t *source=NULL;
-        if(!result)result=socket_ip_route(socket,&remote,&route,&source);
+        if(!result)result=socket_ip_route(socket,&remote,&route,&source,NULL,0);
         if(result) {kernel_socket_protocol_leave(&old_status);return result;}
         error=raw_connect(socket->raw,&remote);
         if(!error) {
@@ -4222,7 +4265,7 @@ int kernel_socket_connect(struct kernel_socket *socket,
             int result = address_import(socket, address, &remote, SOCKET_ADDRESS_CONNECT);
             if (result != 0) { kernel_socket_protocol_leave(&old_status); return result; }
             struct netif *route=NULL;const ip_addr_t *source=NULL;
-            result=socket_ip_route(socket,&remote,&route,&source);
+            result=socket_ip_route(socket,&remote,&route,&source,NULL,0);
             if(result) {kernel_socket_protocol_leave(&old_status);return result;}
             error = udp_connect(socket->udp, &remote, address->port);
             if (error == ERR_OK) {
@@ -4244,7 +4287,7 @@ int kernel_socket_connect(struct kernel_socket *socket,
     if (result != 0) { int failure = (result); kernel_socket_protocol_leave(&old_status); return failure; }
     if (IP_IS_V6(&remote)) {
         struct netif *route=NULL;const ip_addr_t *source=NULL;
-        result=socket_ip_route(socket,&remote,&route,&source);
+        result=socket_ip_route(socket,&remote,&route,&source,NULL,0);
         if (result) {kernel_socket_protocol_leave(&old_status);return result;}
     }
     socket->tcp->ttl=IP_IS_V4(&remote)?socket->ipv4_ttl:64;
@@ -4569,6 +4612,14 @@ retry:
     request->message=message;
     if(message && socket->domain==KERNEL_SOCKET_DOMAIN_UNIX)
         message->receive_state=KERNEL_SOCKET_RECEIVE_RECORD;
+    if (message && socket->ipv4_control && packet->ipv4_present) {
+        message->ipv4_flags=socket->ipv4_control;
+        message->ipv4=(struct kernel_socket_ipv4_pktinfo){
+            .ifindex=packet->ipv4_ifindex, .local=packet->ipv4_local,
+            .destination=packet->ipv4_destination,
+        };
+        message->ipv4_ttl=packet->ipv4_ttl;
+    }
     request->socket = socket;
     request->task = task;
     request->packet = packet;
@@ -5383,6 +5434,8 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
                 request->destination=&request->inet_destination;
             }
             request->payload_size=count;request->flags=flags;
+            if (message && (message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO))
+                request->ipv4_pktinfo=&message->ipv4;
         } else if (socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK || socket->domain==KERNEL_SOCKET_DOMAIN_PACKET) {
             socket_write_begin_locked(request,pin_owner,socket);
             request->payload_size=count;request->flags=flags;
@@ -6144,6 +6197,10 @@ static int udp_pending_append(struct kernel_socket_write_request *request,
         if (status!=KERNEL_HEAP_STATUS_OK) __builtin_trap();
         pending->remote=*remote;
         pending->port=port;
+        if (request->ipv4_pktinfo && IP_IS_V4(remote)) {
+            pending->pktinfo=*request->ipv4_pktinfo;
+            pending->has_pktinfo=1;
+        }
         pending->head=part;
         __atomic_store_n(&socket->udp_pending,pending,__ATOMIC_RELAXED);
     } else if (!part->len) {
@@ -6186,7 +6243,8 @@ static void udp4_remember_path(struct kernel_socket *socket, struct netif *inter
 #endif
 
 static enum udp_delivery datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payload,
-    struct netif *route, const ip_addr_t *source, const ip_addr_t *destination, uint16_t port)
+    struct netif *route, const ip_addr_t *source, const ip_addr_t *destination, uint16_t port,
+    uint8_t ttl)
 {
     if (route!=netif_get_loopif() || route->loop_first || route->mtu || !sender->local_port ||
         !IP_IS_V4(source) || !IP_IS_V4(destination) ||
@@ -6202,7 +6260,8 @@ static enum udp_delivery datagram_loopback_deliver(struct udp_pcb *sender, struc
         socket_filter_attached(target->recv_arg)) return UDP_NEEDS_HEADERS;
     uint16_t bytes=payload->tot_len+UDP_HLEN+IP_HLEN;
     payload->if_idx=netif_get_index(route);
-    enum udp_delivery delivery = udp_queue_received(target->recv_arg,payload,source,sender->local_port,1,1);
+    enum udp_delivery delivery = udp_queue_received(target->recv_arg,payload,source,sender->local_port,
+        route,ip_2_ip4(destination),ttl);
     if (delivery == UDP_NEEDS_HEADERS) return delivery;
     UDP_STATS_INC(udp.xmit);
     UDP_STATS_INC(udp.recv);
@@ -6252,7 +6311,13 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
     }
     struct netif *route=NULL;
     const ip_addr_t *source=NULL;
-    if (!failure) failure=socket_ip_route(socket,&remote,&route,&source);
+    const struct kernel_socket_ipv4_pktinfo *pktinfo=request->ipv4_pktinfo;
+    if (pending) pktinfo=pending->has_pktinfo?&pending->pktinfo:NULL;
+    if (!IP_IS_V4(&remote)) pktinfo=NULL;
+    ip_addr_t specific_source;
+    if (pktinfo) ip_addr_set_ip4_u32_val(specific_source,pktinfo->local);
+    if (!failure) failure=socket_ip_route(socket,&remote,&route,&source,
+        pktinfo?&specific_source:NULL,pktinfo?(uint32_t)pktinfo->ifindex:0);
     if (caller_only && (failure || !IP_IS_V4(&remote) || ip_addr_ismulticast(&remote) ||
         ip_addr_isbroadcast(&remote, route) ||
         (route != netif_get_loopif() && (route->output != etharp_output || !route->boaros_link_submit))))
@@ -6263,7 +6328,8 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
 
     int more=!!(request->flags&KERNEL_SOCKET_MSG_MORE);
     if (!failure && !more && !pending && socket->udp && protocol_depth==1 && !payload->next) {
-        enum udp_delivery delivery = datagram_loopback_deliver(socket->udp,payload,route,source,&remote,port);
+        enum udp_delivery delivery = datagram_loopback_deliver(socket->udp,payload,route,source,&remote,
+            port,socket->ipv4_ttl);
         if (delivery != UDP_NEEDS_HEADERS) {
             request->protocol_payload=NULL;
             if (!loopback_pending) request->progressed|=SOCKET_WRITE_LOOPBACK_INLINE;
@@ -6308,7 +6374,7 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
         failure=lwip_error(socket->raw?raw_sendto_if_src(socket->raw,payload,&remote,route,source):
             udp_sendto_if_src(socket->udp,payload,&remote,port,route,source));
 #if BOAROS_USER_SMP
-        if (!failure && !more && !pending && udp4_output_socket(socket) &&
+        if (!failure && !pktinfo && !more && !pending && udp4_output_socket(socket) &&
             route->boaros_link_submit && boaros_lwip_parallel_enabled())
             udp4_remember_path(socket,route,source,&remote,port);
 #endif
@@ -6350,6 +6416,7 @@ static int execute_protocol_request(struct kernel_socket_write_request *request)
 #if BOAROS_USER_SMP
 static int udp4_try_resolved(struct kernel_socket_write_request *request)
 {
+    if (request->ipv4_pktinfo) return DATAGRAM_REQUIRES_WORKER;
     struct kernel_socket *socket=request->socket;
     struct boaros_udp4_path route;
     {
@@ -6709,6 +6776,15 @@ int kernel_socket_shutdown(struct kernel_socket *socket,int how)
 int kernel_socket_set_option(struct kernel_socket *socket,
                              enum kernel_socket_option option, int value)
 {
+    if (option==KERNEL_SOCKET_IPV4_PKTINFO || option==KERNEL_SOCKET_IPV4_RECVTTL) {
+        if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) return -KERNEL_ENOPROTOOPT;
+        SOCKET_ENDPOINT(state,socket);
+        uint8_t flag=option==KERNEL_SOCKET_IPV4_PKTINFO ?
+            KERNEL_SOCKET_IPV4_CONTROL_PKTINFO : KERNEL_SOCKET_IPV4_CONTROL_TTL;
+        if (value) socket->ipv4_control|=flag;
+        else socket->ipv4_control&=(uint8_t)~flag;
+        return 0;
+    }
     if (option==KERNEL_SOCKET_KEEPIDLE || option==KERNEL_SOCKET_KEEPINTVL ||
         option==KERNEL_SOCKET_KEEPCNT) {
         if (!kernel_socket_is_tcp(socket)) return -KERNEL_ENOPROTOOPT;
@@ -7003,6 +7079,12 @@ int kernel_socket_get_option(struct kernel_socket *socket,
     case KERNEL_SOCKET_IPV4_TTL:
         if(socket->domain!=KERNEL_SOCKET_DOMAIN_INET)result=-KERNEL_ENOPROTOOPT;
         else *value=socket->ipv4_ttl;
+        break;
+    case KERNEL_SOCKET_IPV4_PKTINFO:
+    case KERNEL_SOCKET_IPV4_RECVTTL:
+        if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) result=-KERNEL_ENOPROTOOPT;
+        else *value=!!(socket->ipv4_control & (option==KERNEL_SOCKET_IPV4_PKTINFO ?
+            KERNEL_SOCKET_IPV4_CONTROL_PKTINFO : KERNEL_SOCKET_IPV4_CONTROL_TTL));
         break;
     case KERNEL_SOCKET_IPV6_MULTICAST_HOPS:
     case KERNEL_SOCKET_IPV6_MULTICAST_LOOP:

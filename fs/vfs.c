@@ -577,6 +577,16 @@ static int set_file_times(struct kernel_vfs_file *,struct kernel_vfs_path *,
     const struct kernel_vfs_timespec [2]);
 static int set_file_mode(struct kernel_vfs_file *,struct kernel_vfs_path *,uint32_t);
 static int set_file_owner(struct kernel_vfs_file *,struct kernel_vfs_path *,uint32_t,uint32_t);
+static int sync_changed_metadata(struct kernel_vfs_mount *mount, uint64_t mask)
+{
+    struct kernel_vfs_instance *instance = mount->private_data;
+    if (!(kernel_vfs_super_sync_flags(instance) & mask) || !instance->ops->sync_metadata)
+        return 0;
+    VFS_MUTATION_SCOPE(configuration,mount);
+    if (instance->quiescing) return -KERNEL_EIO;
+    if (instance->read_only) return 0;
+    return instance->ops->sync_metadata(mount);
+}
 static int file_xattr(struct kernel_vfs_file *file,struct kernel_vfs_path *path, enum kernel_xattr_operation op,
     const char *name, void *value, size_t size, uint32_t flags)
 {
@@ -651,7 +661,12 @@ static int file_xattr(struct kernel_vfs_file *file,struct kernel_vfs_path *path,
         return result;
     }
     int result=instance->ops->xattr(node,op,name,value,size,flags);
-    if (!result && write) notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+    if (!result && write) {
+        notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+        kernel_lock_scope_release(&inode);
+        kernel_lock_scope_release(&namespace_guard);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 int kernel_vfs_file_xattr(struct kernel_vfs_file *file,enum kernel_xattr_operation op,
@@ -759,6 +774,14 @@ static void path_walk_release(struct vfs_path_walk *walk)
     walk->service.entered=0;
     walk->mount=NULL;
     walk->directory=NULL;
+}
+static int sync_directory_change(struct vfs_path_walk *walk, struct kernel_vfs_mount *mount)
+{
+    if (!(kernel_vfs_super_sync_flags(mount->private_data) & VFS_MS_SYNC_FLAGS)) return 0;
+    /* The name is visible. Keep the reconfiguration owner, but release the
+     * directory lock before waiting for the backend's durable target. */
+    kernel_lock_scope_release(&walk->guard);
+    return sync_changed_metadata(mount,VFS_MS_SYNC_FLAGS);
 }
 static int namespace_is_parallel(const struct kernel_vfs_instance *instance)
 { return __atomic_load_n(&instance->namespace_parallel,__ATOMIC_ACQUIRE); }
@@ -4566,6 +4589,7 @@ int kernel_vfs_open_at(struct kernel_vfs_path *start,
                     do { name[--pos]=(char)('0'+inode%10);inode/=10; } while (inode);
                     name[--pos]='#';
                     result=attach_unnamed_path_at(file,name+pos,resolved->dentry);
+                    if (!result) result=sync_directory_change(&walk,resolved->file.mount);
                     if (result && kernel_vfs_close(file)) __builtin_trap();
                     if (!result && opened) opened->created=1;
                 }
@@ -4581,6 +4605,10 @@ int kernel_vfs_open_at(struct kernel_vfs_path *start,
                 result=create_at_parent(&resolved,missing,
                     KERNEL_VFS_S_IFREG|(request->mode&07777U),file,NULL,request->umask,
                     walk.missing_observed);
+                if (!result) {
+                    result=sync_directory_change(&walk,resolved->file.mount);
+                    if (result && kernel_vfs_close(file)) __builtin_trap();
+                }
                 if (!result && opened) opened->created=1;
             }
         }
@@ -5405,7 +5433,10 @@ int kernel_vfs_path_truncate(struct kernel_vfs_path *path, uint64_t size,
     int result=kernel_vfs_lease_open(&file,1,0);
     if (!result) result=ftruncate_borrowing(&file,size,NULL,limit);
     lease_drop_access(&file,file.private_data);
-    if (!result) notify_file_at(&file,path,VFS_NOTIFY_MODIFY);
+    if (!result) {
+        notify_file_at(&file,path,VFS_NOTIFY_MODIFY);
+        result=sync_changed_metadata(file.mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 
@@ -5528,7 +5559,10 @@ int kernel_vfs_fallocate_borrowing(struct kernel_vfs_file *file,unsigned mode,
     struct kernel_vfs_size_limit *limit)
 {
     int result=fallocate_borrowing(file,mode,offset,length,borrowed,limit);
-    if (!result) kernel_vfs_notify_file(file,VFS_NOTIFY_MODIFY);
+    if (!result) {
+        kernel_vfs_notify_file(file,VFS_NOTIFY_MODIFY);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 
@@ -5715,7 +5749,10 @@ int kernel_vfs_ftruncate_borrowing(struct kernel_vfs_file *file,uint64_t size,
     const struct kernel_lock_guard *borrowed,struct kernel_vfs_size_limit *limit)
 {
     int result=ftruncate_borrowing(file,size,borrowed,limit);
-    if (!result) kernel_vfs_notify_file(file,VFS_NOTIFY_MODIFY);
+    if (!result) {
+        kernel_vfs_notify_file(file,VFS_NOTIFY_MODIFY);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 
@@ -5998,6 +6035,7 @@ int kernel_vfs_mknod_at(struct kernel_vfs_path *start,
             if (!result) notify_child(path,name,VFS_NOTIFY_CREATE,NULL,NULL);
         }
     }
+    if (!result) result=sync_directory_change(&walk,path->file.mount);
     (void)kernel_vfs_path_release(&path);
     return result;
 }
@@ -6036,6 +6074,10 @@ int kernel_vfs_socket_bind_at(struct kernel_vfs_path *start,
         if (!name[0]) result=-KERNEL_EEXIST;
         else result=create_at_parent(&parent,name,KERNEL_VFS_S_IFSOCK|(mode&07777U),NULL,owner,
             umask,UINT32_MAX);
+    }
+    if (!result) {
+        result=sync_directory_change(&walk,parent->file.mount);
+        if (result && kernel_vfs_path_release(owner)) __builtin_trap();
     }
     if (parent && kernel_vfs_path_release(&parent)) __builtin_trap();
     return result;
@@ -6079,6 +6121,7 @@ int kernel_vfs_mkdir_at(struct kernel_vfs_path *start,
         result=vfs_mkdir_raw(path->file.mount,kernel_vfs_path_inode(path),name,mode,umask);
         if (!result) notify_child(path,name,VFS_NOTIFY_CREATE|VFS_NOTIFY_ISDIR,NULL,NULL);
     }
+    if (!result) result=sync_directory_change(&walk,path->file.mount);
     (void)kernel_vfs_path_release(&path);
     return result;
 }
@@ -6208,6 +6251,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
 Finish:
     kernel_lock_scope_release(&inode_guard);
     namespace_guards_release(&directories);
+    if (!result) result=sync_directory_change(&walk,parent->file.mount);
     if (path) (void)kernel_vfs_path_release(&path);
     (void)kernel_vfs_path_release(&parent);
     return result;
@@ -6274,6 +6318,7 @@ int kernel_vfs_link_at(struct kernel_vfs_path *source,
         notify_child(parent,name,VFS_NOTIFY_CREATE,&source->file,NULL);
     }
     kernel_lock_scope_release(&inode_guard);
+    if (!result) result=sync_directory_change(&walk,parent->file.mount);
     (void)kernel_vfs_path_release(&parent);
     return result;
 }
@@ -6301,6 +6346,7 @@ int kernel_vfs_symlink_at(struct kernel_vfs_path *start,
         result=instance->ops->symlink(instance,kernel_vfs_path_inode(path),target,name);
         if (!result) notify_child(path,name,VFS_NOTIFY_CREATE,NULL,NULL);
     }
+    if (!result) result=sync_directory_change(&walk,path->file.mount);
     (void)kernel_vfs_path_release(&path);
     return result;
 }
@@ -6616,6 +6662,7 @@ Finish:
     }
     namespace_guards_release(&directories);
     kernel_lock_scope_release(&topology_guard);
+    if (!result && renamed.changed) result=sync_directory_change(&walk,source_parent->file.mount);
     if (source_parent && walk.mount!=source_parent->file.mount) path_walk_release(&walk);
     if (new_name) release_path(source->heap, new_name);
     if (exchange_name) release_path(target->heap,exchange_name);
@@ -7052,6 +7099,7 @@ observe:
 int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uint64_t mask,const char *options)
 {
     if (!kernel_vfs_path_is_mount_root(root)) return -KERNEL_EINVAL;
+    if (mask != UINT64_MAX && (mask & VFS_MS_DIRSYNC)) return -KERNEL_EINVAL;
     struct kernel_vfs_mount *mount=root->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
     bool abort = options && *options;
@@ -7094,6 +7142,11 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
     {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         instance->read_only=read_only;
+        if (mask & VFS_MS_SYNCHRONOUS) {
+            uint8_t sync = (kernel_vfs_super_sync_flags(instance) & VFS_MS_DIRSYNC) |
+                (flags & VFS_MS_SYNCHRONOUS);
+            __atomic_store_n(&instance->sync_flags, sync, __ATOMIC_RELAXED);
+        }
         /* fsconfig changes the instance; legacy remount also changes this
          * mount view. A view's explicit RDONLY must survive a later fsconfig rw. */
         if(mask==UINT64_MAX){
@@ -7403,6 +7456,12 @@ const struct kernel_vfs_file *kernel_vfs_data_file(const struct kernel_vfs_file 
     return node->instance->ops->data_file(node);
 }
 
+int kernel_vfs_file_mount_synchronous(const struct kernel_vfs_file *file)
+{
+    return file->mount && file->mount->private_data &&
+        (kernel_vfs_super_sync_flags(file->mount->private_data) & VFS_MS_SYNCHRONOUS);
+}
+
 struct kernel_vfs_path *kernel_vfs_backing_path(const struct kernel_vfs_file *file)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
@@ -7485,6 +7544,7 @@ int kernel_vfs_mount_statfs(struct kernel_vfs_mount *mount,
         if (mount->nosuid) stat->flags |= 2U;
         if (mount->nodev) stat->flags |= 4U;
         if (mount->noexec) stat->flags |= 8U;
+        stat->flags |= kernel_vfs_super_sync_flags(instance) & VFS_MS_SYNCHRONOUS;
         if (mount->nosymfollow) stat->flags |= VFS_ST_NOSYMFOLLOW;
         uint8_t policy=mount->atime_policy;
         stat->flags&=~UINT64_C(7168);
@@ -7514,7 +7574,11 @@ static int set_file_times(struct kernel_vfs_file *file,struct kernel_vfs_path *p
     if (instance->quiescing) return -KERNEL_EIO;
     if (kernel_vfs_mount_is_readonly(file->mount)) return -KERNEL_EROFS;
     int result=instance->ops->set_times(file,times);
-    if (!result) notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+    if (!result) {
+        notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+        kernel_lock_scope_release(&namespace_guard);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 
@@ -7567,7 +7631,12 @@ int kernel_vfs_file_attributes(struct kernel_vfs_file *file,int set,uint32_t *fl
     }
     if (!result) result=ops->set_flags(node,*flags&KERNEL_VFS_INODE_ATTRIBUTES);
     if (flush) kernel_file_mapping_open(node);
-    if (!result) notify_file_at(file,file->path,VFS_NOTIFY_ATTRIB);
+    if (!result) {
+        notify_file_at(file,file->path,VFS_NOTIFY_ATTRIB);
+        kernel_lock_scope_release(&io);
+        kernel_lock_scope_release(&directory);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 
@@ -7586,7 +7655,11 @@ static int set_file_mode(struct kernel_vfs_file *file,struct kernel_vfs_path *pa
     if (kernel_vfs_mount_is_readonly(file->mount)) return -KERNEL_EROFS;
     if (kernel_vfs_node_attributes(file->private_data)&KERNEL_VFS_INODE_PROTECTED) return -KERNEL_EPERM;
     int result=instance->ops->set_mode(file, mode);
-    if (!result) notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+    if (!result) {
+        notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+        kernel_lock_scope_release(&namespace_guard);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 
@@ -7611,7 +7684,11 @@ static int set_file_owner(struct kernel_vfs_file *file,struct kernel_vfs_path *p
     if (!instance->ops->set_owner) return -KERNEL_ENOTSUP;
     if (kernel_vfs_node_attributes(file->private_data)&KERNEL_VFS_INODE_PROTECTED) return -KERNEL_EPERM;
     int result=instance->ops->set_owner(file, uid, gid);
-    if (!result) notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+    if (!result) {
+        notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
+        kernel_lock_scope_release(&namespace_guard);
+        result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
+    }
     return result;
 }
 

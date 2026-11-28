@@ -1,6 +1,7 @@
 #include "mount_context.h"
 #include "cgroup_internal.h"
 #include "vfs_internal.h"
+#include "vfs_objects.h"
 #include "open_file_internal.h"
 #include "char_device_internal.h"
 #include <kernel/credentials.h>
@@ -68,6 +69,12 @@ static void mount_creation_flags(struct kernel_vfs_mount *mount, uint64_t flags)
     mount->nosymfollow = !!(flags & VFS_MS_NOSYMFOLLOW);
     mount->silent = !!(flags & 32768U);
     mount->atime_policy = kernel_vfs_atime_policy(flags, 0, 0);
+}
+
+static void mount_creation_super_flags(struct kernel_vfs_mount *mount, uint64_t flags)
+{
+    struct kernel_vfs_instance *instance = mount->private_data;
+    __atomic_store_n(&instance->sync_flags, flags & VFS_MS_SYNC_FLAGS, __ATOMIC_RELAXED);
 }
 
 static int overlay_layer_index(const char *key,size_t length)
@@ -153,6 +160,7 @@ static int mount_overlay(const struct kernel_fs_context *fs,const struct kernel_
     } else error=kernel_overlay_mount(fs->heap,p->flags,creator,p->overlay_layers,&mount);
     if (error) return error;
     mount_creation_flags(mount,p->flags);
+    mount_creation_super_flags(mount,p->flags);
     error=kernel_vfs_mount_set_source(mount,p->source);
     if (!error) error=kernel_vfs_detach_created_mount(mount,fs->heap,kernel_fs_context_namespace_id(fs),owner);
     if (error && kernel_vfs_unmount(mount)) __builtin_trap();
@@ -236,6 +244,7 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
 
     if(error)return error;
     mount_creation_flags(mount, p->flags);
+    mount_creation_super_flags(mount, p->flags);
     if (!disk) error=kernel_vfs_mount_set_source(mount,p->source);
     if (!error) error=kernel_vfs_detach_created_mount(mount,fs->heap,kernel_fs_context_namespace_id(fs),owner);
     if(error) {
@@ -299,6 +308,13 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
     struct kernel_mount_parameters *p=&ctx->parameters;
     if(!strcmp(key,"ro") || !strcmp(key,"rw")) {
         p->mask|=1U;p->flags=(p->flags&~UINT64_C(1))|(!strcmp(key,"ro")?1U:0U);return 0;
+    }
+    if (!strcmp(key,"sync") || !strcmp(key,"async") || !strcmp(key,"dirsync")) {
+        if (command != 0) return -KERNEL_EINVAL;
+        uint64_t bit = !strcmp(key,"dirsync") ? VFS_MS_DIRSYNC : VFS_MS_SYNCHRONOUS;
+        p->mask |= bit;
+        p->flags = (p->flags & ~bit) | (!strcmp(key,"async") ? 0 : bit);
+        return 0;
     }
     if(!strcmp(key,"source")) {
         if(command!=1 || ctx->source_set)return -KERNEL_EINVAL;

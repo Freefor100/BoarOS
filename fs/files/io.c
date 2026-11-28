@@ -2057,6 +2057,8 @@ static enum kernel_files_status write_request(
     }
     struct write_options options={.flags=kernel_open_file_flags(description),
         .no_signal=!!(rwf&KERNEL_RWF_NOSIGNAL)};
+    if (kind==KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_mount_synchronous(&description->file))
+        options.flags|=KERNEL_FILES_O_SYNC;
     if (rwf&KERNEL_RWF_NOAPPEND) options.flags&=~KERNEL_FILES_O_APPEND;
     else if (rwf&KERNEL_RWF_APPEND) options.flags|=KERNEL_FILES_O_APPEND;
     if (rwf&KERNEL_RWF_SYNC) options.flags|=KERNEL_FILES_O_SYNC;
@@ -2511,6 +2513,12 @@ int64_t kernel_files_aio_direct_run(struct kernel_open_file_description *file,
         kernel_vfs_file_write_lock(&file->file,&operation);
         error=kernel_vfs_aio_direct_write(&file->file,direct->offset,direct->staging,
             direct->size,&done,&operation);
+        kernel_lock_scope_release(&operation);
+        if (done && kernel_vfs_file_mount_synchronous(&file->file)) {
+            int synced=kernel_vfs_sync_range_borrowing(&file->file,direct->offset,
+                direct->offset+done,0,&file->observed_writeback_error,NULL);
+            if (synced) return synced;
+        }
     } else {
         kernel_vfs_file_accessed(&file->file,kernel_open_file_flags(file));
         void *data=direct->staging?direct->staging:direct->spans[0].address;
@@ -3030,6 +3038,7 @@ int64_t kernel_files_uring_fixed_rw(struct kernel_files *files,
     if (offset < -1) return -KERNEL_EINVAL;
     KERNEL_SERVICE_SCOPE_IF(service, kernel_open_file_io_requires_cpu0(file));
     uint32_t status = kernel_open_file_flags(file);
+    if (writing && kernel_vfs_file_mount_synchronous(&file->file)) status |= KERNEL_FILES_O_SYNC;
     if (flags & KERNEL_RWF_SYNC) status |= KERNEL_FILES_O_SYNC;
     else if (flags & KERNEL_RWF_DSYNC) status |= KERNEL_FILES_O_DSYNC;
     KERNEL_LOCK_SCOPE(guard);

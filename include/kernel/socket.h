@@ -9,6 +9,7 @@
 
 struct kernel_socket_message;
 struct kernel_socket_control;
+struct kernel_socket_ipv4_pktinfo;
 struct kernel_uaccess_iovec;
 struct kernel_uaccess_iov_cursor;
 struct kernel_socket_address;
@@ -100,6 +101,7 @@ struct kernel_socket_write_request {
     struct kernel_open_file_description **pin_owner;
     struct kernel_socket_write_request *active_next, **active_previous;
     const struct kernel_socket_address *destination;
+    const struct kernel_socket_ipv4_pktinfo *ipv4_pktinfo;
     struct kernel_socket_address inet_destination;
     uint64_t payload_size;
     uint8_t operation, queued;
@@ -283,6 +285,7 @@ enum kernel_socket_option {
     KERNEL_SOCKET_BROADCAST, KERNEL_SOCKET_IPV4_TTL, KERNEL_SOCKET_MULTICAST_TTL,
     KERNEL_SOCKET_IPV6_MULTICAST_HOPS, KERNEL_SOCKET_IPV6_MULTICAST_LOOP, KERNEL_SOCKET_IPV6_MULTICAST_ALL,
     KERNEL_SOCKET_SNDBUFFORCE, KERNEL_SOCKET_IPV4_MULTICAST_LOOP, KERNEL_SOCKET_IPV4_MULTICAST_ALL,
+    KERNEL_SOCKET_IPV4_PKTINFO, KERNEL_SOCKET_IPV4_RECVTTL,
 };
 /* Linux TCP_INFO ABI through snd_wnd (232 bytes). */
 struct kernel_socket_tcp_info {

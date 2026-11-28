@@ -22,7 +22,7 @@ struct kernel_scheduler scheduler = {.initialized=KERNEL_SCHEDULER_INITIALIZED};
 static unsigned char pool[32 * 1024 * 1024] __attribute__((aligned(16384)));
 static void *access_page(uint64_t p) { return (void *)(uintptr_t)p; }
 static int page_address(const void *p, uint64_t *out) { *out = (uintptr_t)p; return 1; }
-static int fd, write_fail; static unsigned reads,writes,watch_remote_read,remote_reads;
+static int fd, write_fail; static unsigned reads,writes,flushes,watch_remote_read,remote_reads;
 static size_t largest_read, largest_write;
 static enum kernel_block_status rd(void *ctx, uint64_t at, void *p, size_t n)
 {
@@ -41,7 +41,7 @@ static enum kernel_block_status wr(void *ctx, uint64_t at, const void *p, size_t
     return !write_fail && pwrite(fd, p, n, at) == (ssize_t)n ? 0 : KERNEL_BLOCK_STATUS_IO;
 }
 static enum kernel_block_status fl(void *ctx)
-{ (void)ctx; return fsync(fd) ? KERNEL_BLOCK_STATUS_IO : 0; }
+{ (void)ctx; flushes++; return fsync(fd) ? KERNEL_BLOCK_STATUS_IO : 0; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t target, uint64_t *deadline)
 {
     *deadline = target;
@@ -313,6 +313,15 @@ int main(int argc, char **argv)
         return 0;
     }
     struct kernel_vfs_path *root=0; assert(!kernel_vfs_path_root(&mount, &heap, &root));
+    unsigned before=flushes;
+    assert(!kernel_vfs_remount(root,VFS_MS_SYNCHRONOUS,NULL));
+    assert(!kernel_vfs_mkdir(&mount,"/sync-dir",0700) && flushes>before);
+    before=flushes;
+    assert(!kernel_vfs_rename_at(root,root,root,"/sync-dir","/sync-renamed",0) && flushes>before);
+    before=flushes;
+    assert(!kernel_vfs_rmdir(&mount,"/sync-renamed") && flushes>before);
+    assert(!kernel_vfs_remount(root,0,NULL));
+    puts("PASS FAT synchronous directory creation, rename and removal reach the device flush");
     contiguous_transfers(&mount);
     assert(!kernel_vfs_mkdir(&mount, "/目录", 0777));
     assert(kernel_vfs_open(&mount,"/STALE.TXT",&same)==-KERNEL_ENOENT);

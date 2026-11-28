@@ -5972,6 +5972,18 @@ static void ipv4_options(void)
     kernel_socket_destroy(raw);
     CHECK(!kernel_socket_set_bound_device(socket,"lo"));
     CHECK(kernel_socket_set_multicast_interface(socket,netif_get_index(&interface),local.addr)==-KERNEL_EINVAL);
+    /* Per-message selection must reach Ethernet even though the socket's
+     * default output interface is loopback. Check the emitted IP source. */
+    struct kernel_socket_message info={
+        .ipv4_flags=KERNEL_SOCKET_IPV4_CONTROL_PKTINFO,
+        .ipv4={.ifindex=netif_get_index(&interface),.local=local.addr},
+    };
+    struct kernel_socket_write_request request;
+    route_frame_size=0;
+    CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(bytes),0,&broadcast,1,&info));
+    CHECK(kernel_socket_packet_write(&request,NULL,NULL,bytes,NULL,&info)==sizeof(bytes));
+    CHECK(route_frame_size>=42 && !memcmp(route_frame+26,&local.addr,4));
+    CHECK(socket->udp->netif_idx==netif_get_index(netif_get_loopif()));
     CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_BROADCAST,0));
     broadcast.bytes[0]=127;broadcast.bytes[1]=broadcast.bytes[2]=broadcast.bytes[3]=255;
     CHECK(kernel_socket_write_datagram(&pin,(void *)socket,&iov,1,sizeof(bytes),0,&broadcast,NULL)==-KERNEL_EACCES);

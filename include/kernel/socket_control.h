@@ -29,11 +29,21 @@ enum kernel_socket_receive_state {
     KERNEL_SOCKET_RECEIVE_STREAM_FAULT,
     KERNEL_SOCKET_RECEIVE_EOF,
 };
+enum kernel_socket_ipv4_control {
+    KERNEL_SOCKET_IPV4_CONTROL_PKTINFO = 1U,
+    KERNEL_SOCKET_IPV4_CONTROL_TTL = 2U,
+};
+struct kernel_socket_ipv4_pktinfo {
+    int32_t ifindex;
+    uint32_t local, destination; /* network byte order */
+};
 struct kernel_socket_message {
     struct kernel_socket_control *control;
     struct kernel_socket_control *credentials; /* send snapshot retained across stream fragments */
     uint32_t flags;
     enum kernel_socket_receive_state receive_state;
+    struct kernel_socket_ipv4_pktinfo ipv4;
+    uint8_t ipv4_flags, ipv4_ttl;
 };
 int kernel_socket_control_allocate(struct kernel_heap *, uint32_t capacity,
     struct kernel_socket_control **owner);

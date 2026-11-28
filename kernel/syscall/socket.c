@@ -395,6 +395,7 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
     uint32_t address = 0;
     size_t copied = 0;
     enum kernel_socket_option option = name == 2 ? KERNEL_SOCKET_IPV4_TTL :
+        name == 8 ? KERNEL_SOCKET_IPV4_PKTINFO : name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL :
         name == 34 ? KERNEL_SOCKET_IPV4_MULTICAST_LOOP :
         name == 49 ? KERNEL_SOCKET_IPV4_MULTICAST_ALL : KERNEL_SOCKET_MULTICAST_TTL;
     if (name == 35 || name == 36 || name == 42 || name == 45) {
@@ -447,7 +448,7 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
                     KERNEL_UACCESS_STATUS_OK || copied != sizeof(byte)) return -KERNEL_EFAULT;
             value = byte;
         }
-        if (!length) return -KERNEL_EINVAL;
+        if (!length && name != 8 && name != 12) return -KERNEL_EINVAL;
         return kernel_socket_set_option(socket, option, value);
     }
     int result = name == 32 ? kernel_socket_get_multicast_interface(socket, &address) :
@@ -621,7 +622,7 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     }
     if (level == LINUX_SOL_SOCKET && name == 25)
         return device_sockopt(socket, mm, request, get, length);
-    if (level == 0 && (name == 2 || (name >= 32 && name <= 36) ||
+    if (level == 0 && (name == 2 || name == 8 || name == 12 || (name >= 32 && name <= 36) ||
             name == 42 || name == 45 || name == 49))
         return ipv4_sockopt(socket, mm, request, get, length);
     if(level==LINUX_SOL_SOCKET && (name==26 || name==27 || name==44 || name==50)) {
@@ -895,7 +896,9 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
     enum kernel_files_status status=kernel_uaccess_iov_import(snapshot,files->heap,mm,header->iov,header->iov_count,result);
     if(status || *result)return status;
     if(header->control_length) {
-        if(!unix_socket) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
+        if(!unix_socket && kernel_socket_family(socket)!=LINUX_AF_INET) {
+            *result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;
+        }
         *result=kernel_socket_control_copy(call,mm,header->control,header->control_length);
         if(*result)return KERNEL_FILES_STATUS_OK;
     }
@@ -904,7 +907,8 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
         if (*result) return KERNEL_FILES_STATUS_OK;
     }
     if (header->control_length) {
-        *result=kernel_socket_control_parse(call,header->control_length);
+        *result=unix_socket ? kernel_socket_control_parse(call,header->control_length) :
+            kernel_socket_control_parse_ipv4(call,header->control_length);
         if (*result) return KERNEL_FILES_STATUS_OK;
     }
     if(*flags&~allowed) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
@@ -1047,6 +1051,11 @@ static enum kernel_syscall_status socket_message_pinned(
         if (kernel_socket_get_option(socket,KERNEL_SOCKET_PASSCRED,&passcred)) __builtin_trap();
         uint32_t output_flags=(uint32_t)header.flags;
         kernel_socket_control_export(call,mm,header.control,header.control_length,flags,passcred,&control_used,&output_flags);
+        header.flags=(int32_t)output_flags;
+    } else if (call->message.ipv4_flags) {
+        uint32_t output_flags=(uint32_t)header.flags;
+        kernel_socket_control_export_ipv4(&call->message,mm,header.control,header.control_length,
+            &control_used,&output_flags);
         header.flags=(int32_t)output_flags;
     }
     if (*result<0) goto out;

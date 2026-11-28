@@ -356,10 +356,10 @@ def pi_output(raw):
     lines=[line for line in raw.replace('\r','').splitlines() if line.startswith('PI ')]
     return lines==[*(f'PI CASE {name} PASS' for name in ('raw-owner-and-trylock','raw-clock-errors','contention-donation-revoke','timeout-and-noninterruptible-restart','shared-fork-handoff','libc-robust-recovery','queued-owner-exit','priority-inversion-scheduling','chain-donation-cycle','mixed-normal-pi-waiters','shared-alias-owner-fault','fixup-fault-retains-live-owner','killed-waiter-withdraws-donation','repriority-order-fork-base','caller-cpu-affinity')),'PI END 15']
 
-REMOUNT_CASES=('attributes-readonly-busy-ofd-and-restored-write','shared-mapping-close-fork-and-final-owner','unlinked-read-owner-and-unmount','root-dirty-sync-readonly-and-readwrite')
+REMOUNT_CASES=('attributes-readonly-busy-ofd-and-restored-write','shared-mapping-close-fork-and-final-owner','unlinked-read-owner-and-unmount','synchronous-superblock-flags-and-live-bind-views','root-dirty-sync-readonly-and-readwrite')
 def remount_output(raw):
     lines=[line for line in raw.replace('\r','').splitlines() if line.startswith('REMOUNT ')]
-    return lines==[*(f'REMOUNT CASE {name} PASS' for name in REMOUNT_CASES),'REMOUNT END 4']
+    return lines==[*(f'REMOUNT CASE {name} PASS' for name in REMOUNT_CASES),f'REMOUNT END {len(REMOUNT_CASES)}']
 
 BIND_CASES=('expiry-marker-activity-busy-and-view-isolation',
     'directory-file-bind-and-unlinked-owner','alias-rename-held-dirfd-cwd-and-parent',

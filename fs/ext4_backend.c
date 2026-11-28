@@ -2278,6 +2278,7 @@ static int ext4_backend_set_times(struct kernel_vfs_file *file,
             notify = time_update_locked(owner, fields, values, false);
         }
         time_notify(adapter, notify);
+        if (kernel_vfs_file_mount_synchronous(file)) return lwext4_error(writeback_times(node,true));
         return 0;
     }
     return lwext4_error(ext4_file_set_times(lwext4_node_file(node), fields, values));
@@ -2336,8 +2337,12 @@ static int ext4_backend_set_mode(struct kernel_vfs_file *file, uint32_t mode)
     if (result) return lwext4_error(result);
     uint64_t epoch;
     bool no_acl = can_defer_attribute_times(owner, adapter) && ext4_access_acl_absent(owner, &epoch);
-    if (no_acl && (mode & 07777U) == (node->mode & 07777U))
-        return defer_ctime(owner);
+    if (no_acl && (mode & 07777U) == (node->mode & 07777U)) {
+        result=defer_ctime(owner);
+        if (!result && kernel_vfs_file_mount_synchronous(file))
+            result=lwext4_error(writeback_times(node,true));
+        return result;
+    }
     void *acl=NULL;size_t acl_size=0;
     result=no_acl ? -KERNEL_ENODATA : ext4_acl_read(node,KERNEL_ACL_ACCESS,&acl,&acl_size);
     if (result==-KERNEL_ENODATA)
@@ -2378,8 +2383,12 @@ static int ext4_backend_set_owner(struct kernel_vfs_file *file, uint32_t uid, ui
     if (result) return lwext4_error(result);
     uint32_t mode=kernel_vfs_chown_mode(node->mode,node->gid,gid==UINT32_MAX?node->gid:gid);
     if ((uid == UINT32_MAX || uid == node->uid) && (gid == UINT32_MAX || gid == node->gid) &&
-        mode == node->mode && owner->capability_absent && can_defer_attribute_times(owner, adapter))
-        return defer_ctime(owner);
+        mode == node->mode && owner->capability_absent && can_defer_attribute_times(owner, adapter)) {
+        result=defer_ctime(owner);
+        if (!result && kernel_vfs_file_mount_synchronous(file))
+            result=lwext4_error(writeback_times(node,true));
+        return result;
+    }
     result = lwext4_error(ext4_file_set_owner(lwext4_node_file(node), uid, gid, mode));
     if (!result) {
         file->mode = node->mode = mode;
@@ -3990,19 +3999,22 @@ static void ext4_backend_sync_drain(struct kernel_vfs_instance *instance, bool e
     if (resume) journal_request_flags(adapter,EXT4_JOURNAL_WORK_CHECKPOINT);
 }
 
-static int ext4_backend_sync_filesystem(struct kernel_vfs_mount *mount)
+static int ext4_backend_sync_metadata(struct kernel_vfs_mount *mount)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(mount->private_data);
-    int result = writeback_mount_times(adapter, true, false);
-    /* Timestamp failures have already been published on the affected inode. */
-    if (result != EOK) return lwext4_error(result);
-    result = ext4_filesystem_sync_metadata(adapter->mount_point);
+    int result = ext4_filesystem_sync_metadata(adapter->mount_point);
     if (result == EOK && !adapter->device.fs->jbd_journal) result = block_flush(&adapter->device);
     uint64_t epoch = kernel_block_writeback_epoch(adapter->block);
     if (result == EOK && epoch && kernel_block_flush_through(adapter->block, epoch))
         result = EIO;
     if (result != EOK) kernel_vfs_record_mount_writeback_error(mount, lwext4_error(result));
     return lwext4_error(result);
+}
+static int ext4_backend_sync_filesystem(struct kernel_vfs_mount *mount)
+{
+    int result = writeback_mount_times(lwext4_instance(mount->private_data), true, false);
+    /* Timestamp failures have already been published on the affected inode. */
+    return result == EOK ? ext4_backend_sync_metadata(mount) : lwext4_error(result);
 }
 static int ext4_backend_symlink(struct kernel_vfs_instance *instance,
     uint64_t parent_inode, const char *target, const char *name)
@@ -4120,6 +4132,7 @@ static void initialize_backend(void)
     ops->complete_data_batch = ext4_backend_complete_data_batch;
     ops->sync_prepare = ext4_backend_sync_prepare;
     ops->sync_filesystem = ext4_backend_sync_filesystem;
+    ops->sync_metadata = ext4_backend_sync_metadata;
     ops->sync_drain = ext4_backend_sync_drain;
     ops->flush = ext4_backend_flush;
     ops->symlink = ext4_backend_symlink;

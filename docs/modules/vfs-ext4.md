@@ -53,6 +53,9 @@ flowchart LR
 - **路径与文件解耦**：同一文件系统实例可通过绑定挂载暴露出多个独立的 `kernel_vfs_mount` 视图（各自拥有独立的 `read_only`、`noexec`、`nodev`、`nosuid` 与 `atime` 策略）；同一 `inode` 可对应多个硬链接 `dentry`；文件被改名或删除后，已打开的 `OFD` 仍通过持有 `dentry` 和 `inode` 引用继续访问原文件本体。
 - **挂载命名空间与现代挂载 API**：进程可通过 `clone`/`unshare(CLONE_NEWNS)` 复制整棵挂载视图树（失败时按叶到根迭代回滚，不消耗递归栈），通过 `setns` 加入目标挂载命名空间；同时支持 Linux 新一代基于文件描述符的挂载接口：`fsopen(430)`、`fsconfig(431)`、`fsmount(432)`、`fspick(433)`、`open_tree(428)`、`move_mount(429)`、`mount_setattr(442)` 以及 `pivot_root(41)`。旧 `mount(40)` 与新接口共用 `fs/mount_context.c` 的同一套实例创建与重配置实现。
 
+- `MS_SYNCHRONOUS`（`sync`）和 `MS_DIRSYNC`（`dirsync`）保存在文件系统实例中，由同一实例的所有绑定视图和已打开描述符共享。普通重新挂载可切换 `sync`，`dirsync` 保留创建时的设置。绑定重新挂载只更新视图属性。`statfs` 通过 `ST_SYNCHRONOUS` 报告 `sync`，`statmount` 和 `/proc/<pid>/mountinfo` 的超级块字段报告两项标志。
+- 在启用 `sync` 的磁盘文件系统上，普通文件写入复用同步写路径，写入者在返回前等待已接收范围的数据及其元数据持久化。启用任一标志后，创建、删除和重命名等目录项变更在发布后等待元数据持久化。ext4 等待本次修改所到达的日志提交序号和设备刷新，文件分配表（File Allocation Table，FAT）文件系统在元数据操作完成后刷新设备。`dirsync` 保留普通文件数据的异步写回方式。
+
 - **结构化挂载查询**：`statmount(457)` 查询挂载及文件系统属性，`listmount(458)` 按唯一挂载编号分页列举可见的挂载子树。两者接受当前命名空间或挂载命名空间文件描述符。`statmount` 还可以通过带路径的文件描述符查询实际挂载，延迟卸载后的旧描述符仍能取得原挂载属性，响应省略挂载点和命名空间编号。挂载树只在树根记录命名空间归属，查询沿父连接定位归属，树根退休时撤下关联。
 - `statmount`、`listmount`、`statx(STATX_MNT_ID_UNIQUE)` 和 `name_to_handle_at(AT_HANDLE_MNT_ID_UNIQUE)` 共用唯一挂载编号。`/proc/<pid>/mountinfo` 继续输出传统编号。查询在挂载拓扑锁内捕获连接、路径和传播属性，在锁外完成排序、文件系统查询和用户复制。支持掩码列出实际返回的字段。其他命名空间的数字编号查询返回 `EOPNOTSUPP`，持有其文件描述符即可查询。
 

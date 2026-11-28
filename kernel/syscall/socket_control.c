@@ -15,9 +15,12 @@
 
 #include <string.h>
 
+#define SOL_IP 0
 #define SOL_SOCKET 1
 #define SCM_RIGHTS 1
 #define SCM_CREDENTIALS 2
+#define IP_TTL 2
+#define IP_PKTINFO 8
 #define MSG_CTRUNC 8U
 #define MSG_CMSG_CLOEXEC 0x40000000U
 /* Fixed Linux initial net namespace optmem_max. Large ancillary imports have
@@ -27,6 +30,7 @@ struct control_header { uint64_t length; int32_t level, type; };
 struct control_credentials { int32_t pid; uint32_t uid, gid; };
 _Static_assert(sizeof(struct control_header)==16,"native cmsghdr");
 _Static_assert(sizeof(struct control_credentials)==12,"native ucred");
+_Static_assert(sizeof(struct kernel_socket_ipv4_pktinfo)==12,"native in_pktinfo");
 
 int kernel_socket_call_begin(struct kernel_socket_call *call, struct kernel_files *files,
     struct kernel_open_file_description **owner)
@@ -196,11 +200,65 @@ int kernel_socket_control_parse_tcp(struct kernel_socket_call *call, uint64_t le
     return 0;
 }
 
+int kernel_socket_control_parse_ipv4(struct kernel_socket_call *call, uint64_t length)
+{
+    for (uint64_t offset=0; length-offset>=sizeof(struct control_header);) {
+        struct control_header header;
+        const unsigned char *data=(const unsigned char *)call->import+offset;
+        memcpy(&header,data,sizeof(header));
+        if (header.length<sizeof(header) || header.length>length-offset) return -KERNEL_EINVAL;
+        if (header.level==SOL_IP) {
+            struct kernel_socket_ipv4_pktinfo info;
+            if (header.type!=IP_PKTINFO || header.length!=sizeof(header)+sizeof(info))
+                return -KERNEL_EINVAL;
+            memcpy(&info,data+sizeof(header),sizeof(info));
+            if (info.ifindex) call->message.ipv4.ifindex=info.ifindex;
+            call->message.ipv4.local=info.local;
+            call->message.ipv4_flags=KERNEL_SOCKET_IPV4_CONTROL_PKTINFO;
+        } else if (header.level==SOL_SOCKET &&
+                   header.type!=SCM_RIGHTS && header.type!=SCM_CREDENTIALS) return -KERNEL_EINVAL;
+        uint64_t step=(header.length+7U)&~UINT64_C(7);
+        if (step>length-offset) break;
+        offset+=step;
+    }
+    kernel_heap_release(call->heap,call->import);
+    call->import=NULL;
+    return 0;
+}
+
 static int copy_output(struct kernel_mm *mm,uint64_t address,const void *data,size_t length)
 {
     size_t copied=0;
     return kernel_copy_to_user(mm,address,data,length,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=length;
 }
+
+/* Match put_cmsg's partial final header/data and native alignment. */
+static uint64_t ipv4_control_put(struct kernel_mm *mm, uint64_t address, uint64_t capacity,
+    int type, const void *payload, size_t size, uint32_t *flags)
+{
+    if (!address || capacity<sizeof(struct control_header)+size) *flags|=MSG_CTRUNC;
+    if (!address || capacity<sizeof(struct control_header)) return 0;
+    uint64_t length=sizeof(struct control_header)+size;
+    if (length>capacity) length=capacity;
+    struct control_header header={length,SOL_IP,type};
+    if (copy_output(mm,address,&header,sizeof(header)) ||
+        (length>sizeof(header) && copy_output(mm,address+sizeof(header),payload,length-sizeof(header))))
+        return 0;
+    uint64_t space=(length+7U)&~UINT64_C(7);
+    return space>capacity?capacity:space;
+}
+
+void kernel_socket_control_export_ipv4(const struct kernel_socket_message *message,
+    struct kernel_mm *mm, uint64_t address, uint64_t capacity, uint64_t *used, uint32_t *flags)
+{
+    if (message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO)
+        *used=ipv4_control_put(mm,address,capacity,IP_PKTINFO,&message->ipv4,sizeof(message->ipv4),flags);
+    if (message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_TTL) {
+        int32_t ttl=message->ipv4_ttl;
+        *used+=ipv4_control_put(mm,address+*used,capacity-*used,IP_TTL,&ttl,sizeof(ttl),flags);
+    }
+}
+
 void kernel_socket_control_export(struct kernel_socket_call *call,struct kernel_mm *mm,
     uint64_t address,uint64_t capacity,uint32_t flags,int passcred,uint64_t *used,uint32_t *output_flags)
 {
