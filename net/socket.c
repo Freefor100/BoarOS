@@ -2864,8 +2864,12 @@ static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct
             int backlog = 0;
             if (headerless && socket->rx_bytes) {
                 uint32_t high_water = socket->rx_limit - socket->rx_limit / 4U;
+                uint32_t left = socket->rx_limit - socket->rx_bytes - charge;
                 backlog = socket->rx_bytes < high_water &&
                     charge >= high_water - socket->rx_bytes;
+                /* If the first handoff did not reach the reader, this
+                 * datagram may be the last one of its size that fits. */
+                backlog |= left < charge;
             }
             packet_publish_locked(socket,packet,charge);
             return backlog ? UDP_RECEIVER_BACKLOG : UDP_CONSUMED;
@@ -3414,11 +3418,21 @@ static void retire_received(struct kernel_socket *socket)
 {
     KERNEL_IRQ_LOCK_SCOPE(irq,socket_endpoint_lock(socket));
     struct socket_packet *packets = socket->retired_head;
+    struct pbuf *udp_payload = NULL;
     uint32_t credit = socket->receive_credit;
     socket->retired_head = socket->retired_tail = 0;
     socket->receive_credit = 0;
+    if (packets && !packets->next && socket->udp && !socket->destroying &&
+        socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH) {
+        udp_payload = packets->payload;
+        udp_recycle_locked(socket, packets);
+        packets = NULL;
+    }
     kernel_irq_lock_release(&irq);
-    release_inet_packets(socket, packets);
+    if (udp_payload) {
+        pbuf_free(udp_payload);
+        receive_capacity();
+    } else release_inet_packets(socket, packets);
     if (socket->tcp && !socket->listening) while (credit) {
         u16_t part = credit > UINT16_MAX ? UINT16_MAX : (u16_t)credit;
         tcp_recved(socket->tcp, part); credit -= part;
@@ -4772,6 +4786,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
     if (socket->domain == KERNEL_SOCKET_DOMAIN_INET) {
         int needs_reap=!socket->receive_credit && !socket->retired_head;
         int has_udp_return=retired && socket->udp;
+        int udp_loopback=has_udp_return && retired->loopback;
 #if BOAROS_USER_SMP
         uint32_t old_credit = socket->receive_credit;
 #endif
@@ -4804,7 +4819,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
                 !kernel_io_context_inline()->locks) {
                 /* Splice still holds its pipe write lease here. Leave the
                  * credit and NIC work to the existing protocol owner. */
-                int need_input = !has_udp_return && !socket->tcp_loopback && !socket->packets_head && !socket->peer_closed &&
+                int need_input = !udp_loopback && !socket->tcp_loopback && !socket->packets_head && !socket->peer_closed &&
                     !socket->read_closed && !socket->pending_error;
                 socket_state_release(&scope);
                 int done = try_retire_received(socket, need_input);

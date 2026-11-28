@@ -1333,9 +1333,20 @@ static void udp_loopback_payload(void)
     }
 }
 
+static unsigned udp_receive_assist(void *context)
+{
+    CHECK(protocol_depth==1 && caller_owns_protocol());
+    (*(unsigned *)context)++;
+    return 0;
+}
+
 static void udp_receive_queue(void)
 {
     kernel_socket_network_initialize();
+    unsigned assists=0;
+    struct kernel_wait_queue work;
+    kernel_wait_queue_init(&work);
+    kernel_socket_network_hooks(NULL,&work,NULL,udp_receive_assist,&assists);
     struct kernel_socket *socket=NULL;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&socket));
     int size;
@@ -1360,6 +1371,7 @@ static void udp_receive_queue(void)
     borrowed->boaros_udp_rx_borrowed=1;
     CHECK(!socket_udp_ingress_filter(socket->udp,borrowed,NULL,0,NULL,0,UDP_HLEN));
     pbuf_free(borrowed);
+    kernel_socket_protocol_leave(&scope);
     struct kernel_open_file_description *pin=(void *)socket;
     struct kernel_socket_read_request request={0};
     CHECK(kernel_socket_reserve_read(socket,NULL,&request,&pin,1,0,NULL)==1);
@@ -1370,19 +1382,22 @@ static void udp_receive_queue(void)
     char first;
     kernel_socket_copy_read(&request,0,&first,1);
     CHECK(first=='a' && kernel_socket_finish_read(&request,0)==1 && !socket->rx_bytes);
-    CHECK(!socket->retired_head);
+    CHECK(!socket->retired_head && socket->udp_spare_count==1 && assists==1);
 
     unsigned allocated=heap_allocations;
+    kernel_socket_protocol_enter(&scope);
     struct pbuf *payload=pbuf_alloc(PBUF_RAW,0,PBUF_RAM);
     CHECK(payload);
     udp_received(socket,socket->udp,payload,&source,23004);
+    kernel_socket_protocol_leave(&scope);
     CHECK(heap_allocations==allocated && socket->rx_bytes==1);
     CHECK(kernel_socket_reserve_read(socket,NULL,&request,&pin,0,0,NULL)==0 && request.socket==socket);
     kernel_socket_read_info(&request,&peer,&length);
     CHECK(peer.port==23004 && !length);
     CHECK(!kernel_socket_finish_read(&request,0) && !socket->rx_bytes);
+    CHECK(assists==2);
     kernel_socket_destroy(socket);
-    kernel_socket_protocol_leave(&scope);
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
     CHECK(!heap_live && !STATS_GET(mem.used));
 }
 
@@ -1404,8 +1419,8 @@ static void udp_final_payload(void)
     CHECK(owner==(void *)socket && lwip_stats.mem.used==memory && !socket->tx_reserved);
     user_remaining=SIZE_MAX;
     kernel_socket_destroy(socket);
-    udp_receive_queue();
     udp_bind_ownership();
+    udp_receive_queue();
     udp_loopback_payload();
     puts("PASS UDP final payload and bind: gather, fault rollback, dual-stack ports and IPv4/IPv6 loopback ownership");
 }
