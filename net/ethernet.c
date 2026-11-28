@@ -570,7 +570,7 @@ static void input_frame_owned(struct kernel_network *n, const struct virtio_net_
         struct network_rx *rx = &n->rx[frame->buffer];
         rx->device = n->device; rx->buffer = frame->buffer; rx->custom.custom_free_function = rx_free;
         p = pbuf_alloced_custom(PBUF_RAW, (u16_t)frame->size, PBUF_REF, &rx->custom,
-                               frame->data, 2048 - 16);
+                               frame->data, (u16_t)frame->size);
         if (!p) __builtin_trap();
         p->boaros_udp_rx_borrowed=borrowed;
     } else {
