@@ -1024,15 +1024,26 @@ ip4_output_if_opt(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
  * Same as ip_output_if() but 'src' address is not replaced by netif address
  * when it is 'any'.
  */
+static err_t ip4_output_if_src_internal(struct pbuf *, const ip4_addr_t *, const ip4_addr_t *,
+    u8_t, u8_t, u8_t, struct netif *,
+#if IP_OPTIONS_SEND
+    void *, u16_t,
+#endif
+    u16_t *);
+
 err_t
 ip4_output_if_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
                   u8_t ttl, u8_t tos,
                   u8_t proto, struct netif *netif)
 {
+  return ip4_output_if_src_internal(p, src, dest, ttl, tos, proto, netif,
 #if IP_OPTIONS_SEND
-  return ip4_output_if_opt_src(p, src, dest, ttl, tos, proto, netif, NULL, 0);
+      NULL, 0,
+#endif
+      NULL);
 }
 
+#if IP_OPTIONS_SEND
 /**
  * Same as ip_output_if_opt() but 'src' address is not replaced by netif address
  * when it is 'any'.
@@ -1042,7 +1053,32 @@ ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *d
                       u8_t ttl, u8_t tos, u8_t proto, struct netif *netif, void *ip_options,
                       u16_t optlen)
 {
+  return ip4_output_if_src_internal(p, src, dest, ttl, tos, proto, netif, ip_options, optlen, NULL);
+}
 #endif /* IP_OPTIONS_SEND */
+
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+/* The ID is captured before netif output can move or transfer the pbuf. */
+int
+boaros_lwip_ip4_udp_output(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+                          u8_t ttl, u8_t tos, struct netif *netif, u16_t *id)
+{
+  return ip4_output_if_src_internal(p, src, dest, ttl, tos, IP_PROTO_UDP, netif,
+#if IP_OPTIONS_SEND
+      NULL, 0,
+#endif
+      id);
+}
+#endif
+
+static err_t
+ip4_output_if_src_internal(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+                          u8_t ttl, u8_t tos, u8_t proto, struct netif *netif,
+#if IP_OPTIONS_SEND
+                          void *ip_options, u16_t optlen,
+#endif
+                          u16_t *id)
+{
   struct ip_hdr *iphdr;
   ip4_addr_t dest_addr;
   u32_t option_checksum = 0;
@@ -1115,6 +1151,7 @@ ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *d
     dest = &dest_addr;
   }
 
+  if (id != NULL) *id = IPH_ID(iphdr);
   IP_STATS_INC(ip.xmit);
 
   LWIP_DEBUGF(IP_DEBUG, ("ip4_output_if: %c%c%"U16_F"\n", netif->name[0], netif->name[1], (u16_t)netif->num));

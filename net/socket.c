@@ -48,10 +48,12 @@
 #include "lwip/sys.h"
 #include "lwip/stats.h"
 #include "lwip/tcp.h"
+#include "lwip/priv/boaros_reuseport.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/timeouts.h"
 #include "lwip/udp.h"
 #include "lwip/raw.h"
+#include "lwip/prot/icmp.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/prot/udp.h"
 
@@ -76,6 +78,9 @@
 #define UDP_INLINE_COPY_LIMIT 2048U
 #define UDP_RETIRE_BATCH 4U
 #define UDP_RECEIVE_LIMIT (96U * 1024U)
+#define UDP_ERROR_RECORD_LIMIT 64U
+#define UDP_ERROR_HISTORY 32U
+#define UDP_ERROR_HISTORY_MS 30000U
 #define RAW_MAX_PAYLOAD 65515U
 #define SOCKET_WRITE_BATCH 4U
 #define SOCKET_WRITE_RETRY_MS 250U
@@ -111,6 +116,16 @@ struct socket_udp_pending {
     uint16_t port;
     uint8_t has_pktinfo;
     struct kernel_socket_ipv4_pktinfo pktinfo;
+};
+
+struct socket_udp_errors {
+    struct kernel_socket_ipv4_error *head, *tail;
+    uint32_t bytes;
+    unsigned count, next_sent;
+    struct {
+        struct boaros_lwip_udp4_wire wire;
+        uint32_t time;
+    } sent[UDP_ERROR_HISTORY];
 };
 
 struct socket_packet_options {
@@ -179,6 +194,7 @@ struct kernel_socket {
     uint8_t pending_ready, destroying;
     struct udp_pcb *udp;
     struct socket_udp_pending *udp_pending;
+    struct socket_udp_errors *udp_errors;
     struct raw_pcb *raw;
     struct tcp_pcb *tcp;
     struct kernel_socket *peer;
@@ -191,8 +207,8 @@ struct kernel_socket {
     uint64_t unix_memory;
     struct socket_packet *unix_stream_spares[2];
     int pending_error;
-    uint8_t reuseaddr;
-    uint8_t keepalive;
+    uint8_t reuseaddr, reuseport;
+    uint8_t keepalive, udp_icmp_error; /* Positive errno, independent of generic endpoint errors. */
     uint32_t keep_idle, keep_intvl, keep_cnt;
     struct kernel_socket_tcp_info retired_info;
     uint32_t retired_info_ms;
@@ -537,7 +553,7 @@ static int udp_has_pending(const struct kernel_socket *socket)
 { return __atomic_load_n(&socket->udp_pending,__ATOMIC_RELAXED)!=NULL; }
 static int socket_prepare_send_locked(struct kernel_socket *socket)
 {
-    if(!kernel_socket_is_seqpacket(socket))return 0;
+    if (!kernel_socket_is_seqpacket(socket)) return 0;
     int result=socket->pending_error;
     if(result)socket->pending_error=0;
     else if(!socket->connected)result=-KERNEL_ENOTCONN;
@@ -2084,6 +2100,235 @@ static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
     }
     *selected=interface;*source=local;return 0;
 }
+
+/* Output history is qualified by the protocol owner, while the endpoint lock
+ * protects queue publication, pending error, and transfer to a syscall. */
+static void socket_udp4_sent(struct udp_pcb *pcb,const struct boaros_lwip_udp4_wire *wire)
+{
+    if (pcb->recv!=udp_received) return;
+    struct kernel_socket *socket=pcb->recv_arg;
+    struct socket_udp_errors *errors=socket->udp_errors;
+    if (!errors) return;
+    unsigned slot=errors->next_sent++ % UDP_ERROR_HISTORY;
+    errors->sent[slot].wire=*wire;
+    errors->sent[slot].time=sys_now();
+}
+
+static int socket_udp4_error_match(struct udp_pcb *pcb,const struct boaros_lwip_udp4_wire *wire)
+{
+    if (pcb->recv!=udp_received) return 0;
+    struct kernel_socket *socket=pcb->recv_arg;
+    const struct socket_udp_errors *errors=socket->udp_errors;
+    if (!errors) return 0;
+    uint32_t now=sys_now();
+    for (unsigned i=0;i<UDP_ERROR_HISTORY;i++) {
+        const struct boaros_lwip_udp4_wire *sent=&errors->sent[i].wire;
+        if (sent->id==wire->id && sent->source_port==wire->source_port &&
+            sent->destination_port==wire->destination_port && sent->source==wire->source &&
+            sent->destination==wire->destination && sent->length==wire->length &&
+            sent->checksum==wire->checksum && now-errors->sent[i].time<=UDP_ERROR_HISTORY_MS)
+            return 1;
+    }
+    return 0;
+}
+
+static void socket_udp_error_publish(struct kernel_socket *socket,
+    const struct kernel_socket_ipv4_error *value, const struct pbuf *quote, uint16_t offset)
+{
+    struct socket_udp_errors *errors=socket->udp_errors;
+    int icmp=value->extended.origin==KERNEL_SOCKET_IPV4_ERROR_ICMP;
+    struct kernel_socket_ipv4_error *record=NULL;
+    size_t charge=sizeof(*record)+value->length;
+    if (errors) {
+        enum kernel_heap_status status=kernel_heap_allocate_nosleep(socket->heap,charge,(void **)&record);
+        if (status!=KERNEL_HEAP_STATUS_OK && status!=KERNEL_HEAP_STATUS_EMPTY) __builtin_trap();
+        if (record) {
+            *record=*value;
+            record->heap=socket->heap;
+            if (record->length && pbuf_copy_partial(quote,record->payload,record->length,offset)!=record->length)
+                __builtin_trap();
+        }
+    }
+    {
+        SOCKET_ENDPOINT(state,socket);
+        if (record && errors->count<UDP_ERROR_RECORD_LIMIT && charge<socket->rx_limit &&
+            errors->bytes<socket->rx_limit-charge) {
+            if (errors->tail) errors->tail->next=record;
+            else errors->head=record;
+            errors->tail=record;
+            errors->bytes+=(uint32_t)charge;
+            errors->count++;
+            record=NULL;
+        }
+        if (icmp) socket->udp_icmp_error=(uint8_t)value->extended.error;
+        if (icmp || (errors && errors->head)) {
+            wake_socket(socket);
+            socket_async(socket,KERNEL_ASYNC_POLL_ERR);
+        }
+    }
+    if (record) kernel_heap_release(record->heap,record);
+}
+
+static void socket_udp_error_purge(struct socket_udp_errors *errors,struct kernel_heap *heap)
+{
+    if (!errors) return;
+    while (errors->head) {
+        struct kernel_socket_ipv4_error *record=errors->head;
+        errors->head=record->next;
+        kernel_heap_release(record->heap,record);
+    }
+    kernel_heap_release(heap,errors);
+}
+
+int kernel_socket_ipv4_error_dequeue(struct kernel_socket *socket,struct kernel_socket_message *message)
+{
+    SOCKET_ENDPOINT(state,socket);
+    struct socket_udp_errors *errors=socket->udp_errors;
+    if (!errors || !errors->head) return -KERNEL_EAGAIN;
+    struct kernel_socket_ipv4_error *record=errors->head;
+    struct kernel_socket_ipv4_error *next=record->next;
+    errors->head=next;
+    if (!next) errors->tail=NULL;
+    errors->bytes-=(uint32_t)(sizeof(*record)+record->length);
+    errors->count--;
+    record->next=NULL;
+    if (record->extended.origin==KERNEL_SOCKET_IPV4_ERROR_ICMP)
+        record->control_flags=socket->ipv4_control;
+    if (next && next->extended.origin==KERNEL_SOCKET_IPV4_ERROR_ICMP)
+        socket->udp_icmp_error=(uint8_t)next->extended.error;
+    else if (record->extended.origin==KERNEL_SOCKET_IPV4_ERROR_ICMP)
+        socket->udp_icmp_error=0;
+    if (next) {
+        wake_socket(socket);
+        socket_async(socket,KERNEL_ASYNC_POLL_ERR);
+    }
+    message->ipv4_error=record;
+    return 0;
+}
+
+static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
+{
+    static const struct { int error; uint8_t hard; } unreachable[] = {
+        {KERNEL_ENETUNREACH,0}, {KERNEL_EHOSTUNREACH,0}, {KERNEL_ENOPROTOOPT,1},
+        {KERNEL_ECONNREFUSED,1}, {KERNEL_EMSGSIZE,1}, {KERNEL_EOPNOTSUPP,0},
+        {KERNEL_ENETUNREACH,1}, {KERNEL_EHOSTDOWN,1}, {KERNEL_ENONET,1},
+        {KERNEL_ENETUNREACH,1}, {KERNEL_EHOSTUNREACH,1}, {KERNEL_ENETUNREACH,0},
+        {KERNEL_EHOSTUNREACH,0}, {KERNEL_EHOSTUNREACH,1}, {KERNEL_EHOSTUNREACH,1},
+        {KERNEL_EHOSTUNREACH,1},
+    };
+    struct icmp_hdr icmp;
+    struct ip_hdr inner;
+    struct udp_hdr udp;
+    if (pbuf_copy_partial(p,&icmp,sizeof(icmp),0)!=sizeof(icmp) ||
+        pbuf_copy_partial(p,&inner,sizeof(inner),sizeof(icmp))!=sizeof(inner)) return;
+    unsigned hlen=IPH_HL_BYTES(&inner);
+    unsigned inner_len=lwip_ntohs(IPH_LEN(&inner));
+    if (IPH_V(&inner)!=4 || hlen<IP_HLEN || IPH_PROTO(&inner)!=IP_PROTO_UDP ||
+        (lwip_ntohs(IPH_OFFSET(&inner)) & IP_OFFMASK) || inner_len<hlen+sizeof(udp) ||
+        pbuf_copy_partial(p,&udp,sizeof(udp),(uint16_t)(sizeof(icmp)+hlen))!=sizeof(udp)) return;
+    unsigned udp_len=lwip_ntohs(udp.len);
+    uint32_t local=ip4_addr_get_u32(ip4_current_dest_addr());
+    ip4_addr_t destination={ip4_addr_get_u32(&inner.dest)};
+    if (udp_len<sizeof(udp) || !udp.src || !udp.dest || inner.src.addr!=local ||
+        ip4_addr_ismulticast(&destination) || ip4_addr_isbroadcast(&destination,input)) return;
+
+    int error,hard=0;
+    uint32_t info=0;
+    if (type==ICMP_DUR) {
+        if (icmp.code>=sizeof(unreachable)/sizeof(unreachable[0])) return;
+        error=unreachable[icmp.code].error;
+        hard=unreachable[icmp.code].hard;
+        if (icmp.code==4) info=lwip_ntohl(icmp.data)&UINT32_C(0xffff);
+    } else if (type==ICMP_PP) {
+        error=KERNEL_EPROTO;
+        hard=1;
+        info=lwip_ntohl(icmp.data)>>24;
+    } else {
+        if (icmp.code!=0) return;
+        error=KERNEL_EHOSTUNREACH;
+    }
+
+    const struct boaros_lwip_udp4_wire wire={.source=inner.src.addr,.destination=destination.addr,
+        .source_port=udp.src,.destination_port=udp.dest,.id=IPH_ID(&inner),
+        .length=udp.len,.checksum=udp.chksum};
+    struct udp_pcb *pcb=boaros_lwip_udp4_error_target(input,&wire,hard);
+    if (!pcb || pcb->recv!=udp_received) return;
+    struct kernel_socket *socket=pcb->recv_arg;
+    if (socket->family!=KERNEL_SOCKET_AF_INET) return;
+    unsigned offset=sizeof(icmp)+hlen+sizeof(udp);
+    unsigned length=p->tot_len-offset;
+    if (length>inner_len-hlen-sizeof(udp)) length=inner_len-hlen-sizeof(udp);
+    if (length>udp_len-sizeof(udp)) length=udp_len-sizeof(udp);
+    const struct kernel_socket_ipv4_error record={
+        .extended={.error=(uint32_t)error,.origin=KERNEL_SOCKET_IPV4_ERROR_ICMP,
+            .type=type,.code=icmp.code,.info=info},
+        .pktinfo={.ifindex=netif_get_index(input),.destination=local},
+        .destination=destination.addr,.offender=ip4_addr_get_u32(ip4_current_src_addr()),
+        .port=lwip_ntohs(udp.dest),.length=(uint16_t)length,.ttl=IPH_TTL(ip4_current_header()),
+    };
+    socket_udp_error_publish(socket,&record,p,(uint16_t)offset);
+}
+
+static void socket_udp_local_mtu(struct kernel_socket *socket,const ip_addr_t *remote,uint32_t mtu)
+{
+    const struct kernel_socket_ipv4_error record={
+        .extended={.error=KERNEL_EMSGSIZE,.origin=KERNEL_SOCKET_IPV4_ERROR_LOCAL,.info=mtu},
+        .destination=ip4_addr_get_u32(ip_2_ip4(remote)),.port=socket->udp->remote_port,
+    };
+    socket_udp_error_publish(socket,&record,NULL,0);
+}
+
+/* Route and wire length validation precede asynchronous errors, which are
+ * delivered before the caller imports payload. Valid error-free datagrams
+ * reach route selection once, in the ordinary output path. */
+static __attribute__((noinline)) int socket_udp_send_error(struct kernel_socket *socket,uint64_t length,
+    const struct kernel_socket_address *destination,const struct kernel_socket_message *message)
+{
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    int result=0;
+    struct socket_udp_pending *pending=socket->udp_pending;
+    const ip_addr_t *remote=&socket->udp->remote_ip;
+    unsigned port=socket->udp->remote_port;
+    const struct kernel_socket_ipv4_pktinfo *pktinfo=message &&
+        (message->ipv4_flags&KERNEL_SOCKET_IPV4_CONTROL_PKTINFO)?&message->ipv4:NULL;
+    ip_addr_t requested,requested_source;
+    if (pending) {
+        remote=&pending->remote;
+        port=pending->port;
+        pktinfo=pending->has_pktinfo?&pending->pktinfo:NULL;
+        length+=pending->bytes;
+    } else if (destination) {
+        if (destination->family!=KERNEL_SOCKET_AF_INET) {
+            result=-KERNEL_EAFNOSUPPORT;
+            goto out;
+        }
+        uint32_t address;
+        __builtin_memcpy(&address,destination->bytes,sizeof(address));
+        ip_addr_set_ip4_u32_val(requested,address);
+        remote=&requested;
+        port=destination->port;
+    }
+    if (!port) { result=destination?-KERNEL_EINVAL:-KERNEL_EDESTADDRREQ; goto out; }
+    struct netif *route;
+    const ip_addr_t *source;
+    if (pktinfo) ip_addr_set_ip4_u32_val(requested_source,pktinfo->local);
+    result=socket_ip_route(socket,remote,&route,&source,pktinfo?&requested_source:NULL,
+        pktinfo?(uint32_t)pktinfo->ifindex:0);
+    if (result) goto out;
+    if (length>UDP_MAX_PAYLOAD) {
+        if (socket->udp_errors) socket_udp_local_mtu(socket,remote,route->mtu?route->mtu:UINT16_MAX);
+        if (pending) udp_pending_discard(socket);
+        result=-KERNEL_EMSGSIZE;
+    } else {
+        SOCKET_ENDPOINT(state,socket);
+        result=-socket->udp_icmp_error;
+        socket->udp_icmp_error=0;
+    }
+out:
+    kernel_socket_protocol_leave(&scope);
+    return result;
+}
 static uint16_t local_port(const struct kernel_socket *socket)
 {
     if (socket->udp != 0) return socket->udp->local_port;
@@ -2505,8 +2750,9 @@ static int tcp_route_conflict(const struct tcp_pcb *pcb,const ip_addr_t *local,
                     ip_addr_cmp(&p->remote_ip,remote)) return 1;
             } else if (address_overlap(local,&p->local_ip) &&
                        !(ip_get_option(pcb,SOF_REUSEADDR) &&
-                         ((__atomic_load_n(&p->so_options,__ATOMIC_RELAXED)&SOF_REUSEADDR) ||
-                          tcp_get_state(p)==TIME_WAIT))) return 1;
+                         (ip_get_option(p,SOF_REUSEADDR) || tcp_get_state(p)==TIME_WAIT)) &&
+                       !boaros_reuseport_tcp_bind((const struct ip_pcb *)pcb,
+                           (const struct ip_pcb *)p, tcp_get_state(p)==TIME_WAIT)) return 1;
         }
     return 0;
 }
@@ -2563,8 +2809,7 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
 static int port_conflict(struct kernel_socket *socket, const ip_addr_t *ip,
                          uint16_t port, int listening)
 {
-    /* udp_bind already checks this port against all UDP PCBs, including
-     * wildcard address families and both sockets' SO_REUSEADDR flags. */
+    /* udp_bind checks the destination port bucket, including dual-stack binds. */
     if (port == 0 || socket->type==SOCKET_DGRAM) return 0;
     /* lwIP 的 TCP bind 不检查 ANY 与纯 IPv6 的交集；补齐 Linux 双栈资格。 */
     COST_ADD(NETWORK_GLOBAL_SCANS, 1);
@@ -2576,8 +2821,9 @@ static int port_conflict(struct kernel_socket *socket, const ip_addr_t *ip,
             (socket->bound_device && other->bound_device && socket->bound_device!=other->bound_device) ||
             local_port(other) != port || local_ip(other) == 0 ||
             !address_overlap(ip, local_ip(other))) continue;
-        if (listening ? other->listening :
-            !(socket->reuseaddr && other->reuseaddr && !other->listening))
+        if (listening ? !other->listening :
+            (socket->reuseaddr && other->reuseaddr && !other->listening)) continue;
+        if (!boaros_reuseport_share(socket_ip_pcb(socket), socket_ip_pcb(other)))
             return -KERNEL_EADDRINUSE;
     }
     return 0;
@@ -2942,17 +3188,19 @@ static int socket_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struc
     if(pcb->recv!=udp_received)return 0;
     struct kernel_socket *socket=pcb->recv_arg;
     int ipv6=ip_current_is_v6();
+    int broadcast=!ipv6 && !ip4_addr_ismulticast(ip4_current_dest_addr());
     int member;
     if(ipv6) {
         member=socket->ipv6_multicast_all;
         for(struct socket_ipv6_member *m=socket->ipv6_members;!member && m;m=m->next)
             if(m->active && m->index==netif_get_index(input) &&
                 ip6_addr_zoneless_eq(&m->group,ip6_current_dest_addr()))member=1;
-    } else member=ipv4_multicast_accept(socket,input,ip4_current_dest_addr());
+    } else member=broadcast || ipv4_multicast_accept(socket,input,ip4_current_dest_addr());
     if(!member)return 1;
     struct socket_filter_packet view={p,network,network_length};
     struct kernel_bpf_packet filter={.object=&view,.length=p->tot_len,.protocol=ipv6?0x86dd:0x0800,
-        .ifindex=netif_get_index(input),.ingress_ifindex=netif_get_index(input),.packet_type=2,
+        .ifindex=netif_get_index(input),.ingress_ifindex=netif_get_index(input),
+        .packet_type=broadcast ? PACKET_BROADCAST : PACKET_MULTICAST,
         .hardware_type=input->hwaddr_len?1:772,.payload_offset=8,
         .network_offset=network_length?-(int32_t)network_length:INT32_MIN,
         .link_offset=INT32_MIN,.read=socket_filter_read};
@@ -3220,6 +3468,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->rx_limit = listener->rx_limit;
     child->tx_limit = listener->tx_limit;
     child->reuseaddr = listener->reuseaddr;
+    child->reuseport = !!ip_get_option(pcb, SOF_REUSEPORT);
     child->keepalive = listener->keepalive;
     child->keep_idle = listener->keep_idle;
     child->keep_intvl = listener->keep_intvl;
@@ -3387,6 +3636,9 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         kernel_heap_release(heap, socket);
         return -KERNEL_ENOMEM;
     }
+    struct ip_pcb *pcb = socket_ip_pcb(socket);
+    pcb->boaros_reuseport_uid = kernel_credentials_current()->fsuid;
+    pcb->boaros_reuseport_v6 = family == KERNEL_SOCKET_AF_INET6;
     inet_register(socket);
     kernel_socket_protocol_leave(&old_status);
     *owner = socket;
@@ -3460,6 +3712,26 @@ static void release_inet_packets(struct kernel_socket *socket, struct socket_pac
     receive_capacity();
 }
 
+static __attribute__((noinline)) void retire_udp_batch(struct kernel_socket *socket,
+    struct socket_packet *packets, kernel_irq_lock_guard *guard)
+{
+    struct pbuf *payloads[UDP_RETIRE_BATCH];
+    unsigned count = 0;
+    /* Reuse each descriptor only after saving the payload reference. */
+    do {
+        struct socket_packet *packet = packets;
+        packets = packet->next;
+        payloads[count++] = packet->payload;
+        udp_recycle_locked(socket, packet);
+    } while (packets && count < UDP_RETIRE_BATCH &&
+             socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH);
+    kernel_irq_lock_release(guard);
+    for (unsigned i = 0; i < count; i++)
+        if (payloads[i]) pbuf_free(payloads[i]);
+    if (packets) release_inet_packets(socket, packets);
+    else receive_capacity();
+}
+
 static void retire_received(struct kernel_socket *socket)
 {
     KERNEL_IRQ_LOCK_SCOPE(irq,socket_endpoint_lock(socket));
@@ -3469,8 +3741,12 @@ static void retire_received(struct kernel_socket *socket)
     socket->retired_head = socket->retired_tail = 0;
     socket->udp_retire_pending = 0;
     socket->receive_credit = 0;
-    if (packets && !packets->next && socket->udp && !socket->destroying &&
+    if (packets && socket->udp && !socket->destroying &&
         socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH) {
+        if (packets->next) {
+            retire_udp_batch(socket, packets, &irq);
+            return;
+        }
         udp_payload = packets->payload;
         udp_recycle_locked(socket, packets);
         packets = NULL;
@@ -3892,6 +4168,7 @@ void kernel_socket_destroy(struct kernel_socket *socket)
         kernel_heap_release(socket->heap, entry);
     }
     if (socket->udp != 0) {
+        socket_udp_error_purge(socket->udp_errors,socket->heap);
         while (socket->udp_spares) {
             struct socket_packet *packet=socket->udp_spares;
             socket->udp_spares=packet->next;
@@ -4254,6 +4531,7 @@ int kernel_socket_connect(struct kernel_socket *socket,
 #endif
         if (address->family == 0) {
             udp_disconnect(socket->udp);
+            socket->udp->netif_idx=socket->bound_device;
             { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->connected=0; }
             if (socket->explicit_bind) ip_addr_copy(socket->udp->local_ip, socket->udp_bind_ip);
             else {
@@ -4298,7 +4576,7 @@ int kernel_socket_connect(struct kernel_socket *socket,
     if (error == ERR_OK) service_inline(&old_status);
     int status = socket->error ? socket->error : socket->connected ? 0 : -KERNEL_EINPROGRESS;
     kernel_socket_protocol_leave(&old_status);
-    if (error != ERR_OK) return lwip_error(error);
+    if (error != ERR_OK) return error == ERR_USE ? -KERNEL_EADDRNOTAVAIL : lwip_error(error);
     return nonblocking && status ? -KERNEL_EINPROGRESS : status;
 }
 
@@ -4484,6 +4762,7 @@ static int socket_receive_empty(const struct kernel_socket *socket, int nonblock
     if (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX && socket_connection_oriented(socket) &&
         !socket->connected) return socket->type==SOCKET_SEQPACKET?-KERNEL_ENOTCONN:-KERNEL_EINVAL;
     if (socket->pending_error) return socket->pending_error;
+    if (socket->udp_icmp_error) return -socket->udp_icmp_error;
     if (socket->domain == KERNEL_SOCKET_DOMAIN_INET && network_is_stopping()) return -KERNEL_EIO;
     if (kernel_socket_preserves_messages(socket) && !socket_connection_oriented(socket) &&
         socket->read_closed && nonblocking)
@@ -4561,6 +4840,11 @@ retry:
     if(socket->domain==KERNEL_SOCKET_DOMAIN_INET && network_is_stopping())return -KERNEL_EIO;
     if (socket->listening) {
         return socket->domain==KERNEL_SOCKET_DOMAIN_UNIX && socket->type==SOCKET_STREAM?-KERNEL_EINVAL:-KERNEL_ENOTCONN;
+    }
+    if (socket->udp_icmp_error) {
+        int result=-socket->udp_icmp_error;
+        socket->udp_icmp_error=0;
+        return result;
     }
     if (socket->read_request != 0) {
         if(message && socket->domain==KERNEL_SOCKET_DOMAIN_UNIX && socket->type==SOCKET_STREAM && socket->connected)
@@ -5432,11 +5716,22 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
             int missing_destination=socket->domain==KERNEL_SOCKET_DOMAIN_INET && !destination &&
                 !socket->connected && !udp_has_pending(socket);
             if(kernel_source && missing_destination && count<=UINT16_MAX)return -KERNEL_EDESTADDRREQ;
+            if (count>UDP_MAX_PAYLOAD && count<=UINT16_MAX && !missing_destination &&
+                (socket->udp_errors || socket->udp_icmp_error)) {
+                socket_state_release(&preflight);
+                return socket_udp_send_error(socket,count,destination,message);
+            }
             if(count>(socket->domain==KERNEL_SOCKET_DOMAIN_INET?
                 (socket->type==SOCKET_RAW?RAW_MAX_PAYLOAD:UDP_MAX_PAYLOAD):socket->tx_limit-32U) ||
                 count>socket->tx_limit)return -KERNEL_EMSGSIZE;
             if(socket->write_closed)return -KERNEL_EPIPE;
             if(missing_destination)return -KERNEL_EDESTADDRREQ;
+            if (socket->udp_icmp_error) {
+                socket_state_release(&preflight);
+                int error=socket_udp_send_error(socket,count,destination,message);
+                if (error) return error;
+                socket_state_acquire_lock(&preflight,socket_endpoint_lock(socket));
+            }
         }
         if(socket->domain==KERNEL_SOCKET_DOMAIN_INET) {
             /* The caller may reuse its import storage for this request. */
@@ -6337,6 +6632,8 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
         (route != netif_get_loopif() && (route->output != etharp_output || !route->boaros_link_submit))))
         return DATAGRAM_REQUIRES_WORKER;
     uint32_t length=request->payload_size+(pending?pending->bytes:0);
+    if (!failure && pending && IP_IS_V4(&remote) && length>UDP_MAX_PAYLOAD && socket->udp_errors)
+        socket_udp_local_mtu(socket,&remote,route->mtu?route->mtu:UINT16_MAX);
     if (!failure && IP_IS_V6(&remote) && route->mtu &&
         length+48U>nd6_get_destination_mtu(ip_2_ip6(&remote),route)) failure=-KERNEL_EMSGSIZE;
 
@@ -6437,6 +6734,7 @@ static int udp4_try_resolved(struct kernel_socket_write_request *request)
         KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
         const struct boaros_udp4_path *stored=&socket->udp->boaros_path4;
         if (!stored->ip.generation || !network_work_queue || network_stopping ||
+            __atomic_load_n(&socket->udp->boaros_recverr,__ATOMIC_RELAXED) ||
             request->payload_size+UDP_HLEN+IP_HLEN>stored->ip.mtu || udp_has_pending(socket) ||
             stored->ip.generation!=boaros_lwip_ipv4_path_generation())
             return DATAGRAM_REQUIRES_WORKER;
@@ -6787,8 +7085,49 @@ int kernel_socket_shutdown(struct kernel_socket *socket,int how)
     service_inline(&protocol);kernel_socket_protocol_leave(&protocol);return result;
 }
 
-int kernel_socket_set_option(struct kernel_socket *socket,
-                             enum kernel_socket_option option, int value)
+static __attribute__((noinline)) int socket_set_ipv4_recverr(struct kernel_socket *socket, int value)
+{
+    if (!kernel_socket_is_udp(socket) || socket->family!=KERNEL_SOCKET_AF_INET) return -KERNEL_ENOPROTOOPT;
+    struct kernel_socket_protocol_scope protocol;
+    kernel_socket_protocol_enter(&protocol);
+    struct socket_udp_errors *errors=socket->udp_errors;
+    int result=0;
+    if (value && !errors) {
+        enum kernel_heap_status status=kernel_heap_allocate_zeroed(socket->heap,1,sizeof(*errors),(void **)&errors);
+        if (status==KERNEL_HEAP_STATUS_EMPTY) result=-KERNEL_ENOMEM;
+        else if (status!=KERNEL_HEAP_STATUS_OK) __builtin_trap();
+    }
+    if (!result) {
+        KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
+        socket->udp_errors=value?errors:NULL;
+        __atomic_store_n(&socket->udp->boaros_recverr,value!=0,__ATOMIC_RELAXED);
+    }
+    if (!value) socket_udp_error_purge(errors,socket->heap);
+    kernel_socket_protocol_leave(&protocol);
+    return result;
+}
+
+static __attribute__((noinline)) int socket_set_reuseport(struct kernel_socket *socket, int value)
+{
+    struct kernel_socket_protocol_scope protocol;
+    int inet=socket->domain==KERNEL_SOCKET_DOMAIN_INET;
+    if (!inet && value) return -KERNEL_EOPNOTSUPP;
+    if (inet) socket_protocol_enter(&protocol,socket);
+    {
+        KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
+        socket->reuseport=value!=0;
+    }
+    struct ip_pcb *pcb=socket_ip_pcb(socket);
+    if (pcb) {
+        if (value) ip_set_option(pcb,SOF_REUSEPORT|SOF_SHARED_BIND);
+        else ip_reset_option(pcb,SOF_REUSEPORT);
+    }
+    if (inet) kernel_socket_protocol_leave(&protocol);
+    return 0;
+}
+
+static __attribute__((noinline)) int socket_set_option_common(struct kernel_socket *socket,
+    enum kernel_socket_option option, int value)
 {
     if (option==KERNEL_SOCKET_IPV4_PKTINFO || option==KERNEL_SOCKET_IPV4_RECVTTL) {
         if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) return -KERNEL_ENOPROTOOPT;
@@ -6876,7 +7215,10 @@ int kernel_socket_set_option(struct kernel_socket *socket,
         { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
           if (option == KERNEL_SOCKET_REUSEADDR) socket->reuseaddr = value != 0;
           else socket->keepalive = value != 0; }
-        if (pcb != 0) { if (value) ip_set_option(pcb, flag); else ip_reset_option(pcb, flag); }
+        if (pcb != 0) {
+            if (value) ip_set_option(pcb, flag | (flag == SOF_REUSEADDR ? SOF_SHARED_BIND : 0));
+            else ip_reset_option(pcb, flag);
+        }
         break;
     }
     case KERNEL_SOCKET_BROADCAST:
@@ -6964,6 +7306,14 @@ int kernel_socket_set_option(struct kernel_socket *socket,
     }
     if(socket->domain==KERNEL_SOCKET_DOMAIN_INET)kernel_socket_protocol_leave(&saved);
     return result;
+}
+
+int kernel_socket_set_option(struct kernel_socket *socket,
+    enum kernel_socket_option option, int value)
+{
+    if (option==KERNEL_SOCKET_IPV4_RECVERR) return socket_set_ipv4_recverr(socket,value);
+    if (option==KERNEL_SOCKET_REUSEPORT) return socket_set_reuseport(socket,value);
+    return socket_set_option_common(socket,option,value);
 }
 
 /* Called only while the PCB's protocol owner is held. Queue-derived statistics
@@ -7088,6 +7438,7 @@ int kernel_socket_get_option(struct kernel_socket *socket,
     int result=0;
     switch (option) {
     case KERNEL_SOCKET_REUSEADDR: *value = socket->reuseaddr; break;
+    case KERNEL_SOCKET_REUSEPORT: *value = socket->reuseport; break;
     case KERNEL_SOCKET_KEEPALIVE: *value = socket->keepalive; break;
     case KERNEL_SOCKET_BROADCAST: *value=socket->broadcast;break;
     case KERNEL_SOCKET_IPV4_TTL:
@@ -7099,6 +7450,10 @@ int kernel_socket_get_option(struct kernel_socket *socket,
         if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) result=-KERNEL_ENOPROTOOPT;
         else *value=!!(socket->ipv4_control & (option==KERNEL_SOCKET_IPV4_PKTINFO ?
             KERNEL_SOCKET_IPV4_CONTROL_PKTINFO : KERNEL_SOCKET_IPV4_CONTROL_TTL));
+        break;
+    case KERNEL_SOCKET_IPV4_RECVERR:
+        if (!kernel_socket_is_udp(socket) || socket->family!=KERNEL_SOCKET_AF_INET) result=-KERNEL_ENOPROTOOPT;
+        else *value=socket->udp_errors!=NULL;
         break;
     case KERNEL_SOCKET_IPV6_MULTICAST_HOPS:
     case KERNEL_SOCKET_IPV6_MULTICAST_LOOP:
@@ -7123,7 +7478,13 @@ int kernel_socket_get_option(struct kernel_socket *socket,
     case KERNEL_SOCKET_OOBINLINE: *value = socket->oobinline; break;
     case KERNEL_SOCKET_ACCEPTCONN: *value = socket->listening; break;
     case KERNEL_SOCKET_ERROR: {
-        *value = -socket->pending_error; socket->pending_error = 0;
+        if (socket->pending_error) {
+            *value=-socket->pending_error;
+            socket->pending_error=0;
+        } else {
+            *value=socket->udp_icmp_error;
+            socket->udp_icmp_error=0;
+        }
         break;
     }
     case KERNEL_SOCKET_CORK:
@@ -7499,7 +7860,9 @@ static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
     } else if (socket_receive_empty(socket, 0) == -KERNEL_ENOTCONN) {
         events |= KERNEL_POLLHUP | KERNEL_POLLOUT | KERNEL_POLLWRNORM;
     }
-    if (socket->pending_error || network_is_stopping()) events |= KERNEL_POLLERR;
+    if (socket->pending_error || socket->udp_icmp_error ||
+        (socket->udp_errors && socket->udp_errors->head) || network_is_stopping())
+        events |= KERNEL_POLLERR;
 #if BOAROS_COST_DIAGNOSTICS
     (*polling)--;
 #endif
@@ -7654,6 +8017,7 @@ void kernel_socket_network_initialize(void)
             .timewait_free = protocol_timewait_free, .tcp_info_retire = socket_tcp_info_retire,
             .udp_ingress_filter = socket_udp_ingress_filter, .tcp_ingress_filter = socket_tcp_ingress_filter,
             .udp_multicast_receive=socket_udp_multicast_receive,.netif_removed=socket_netif_removed,
+            .udp4_sent=socket_udp4_sent,.udp4_error_match=socket_udp4_error_match,.icmp4_error=socket_icmp4_error,
 #if BOAROS_USER_SMP
             .tcp_context = tcp_context, .tcp_dispatch = tcp_dispatch,
             .pcb_forget = tcp_pcb_forget, .pcb_timewait = tcp_pcb_timewait,

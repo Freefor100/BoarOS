@@ -21,6 +21,7 @@
 #define SCM_CREDENTIALS 2
 #define IP_TTL 2
 #define IP_PKTINFO 8
+#define IP_RECVERR 11
 #define MSG_CTRUNC 8U
 #define MSG_CMSG_CLOEXEC 0x40000000U
 /* Fixed Linux initial net namespace optmem_max. Large ancillary imports have
@@ -31,6 +32,7 @@ struct control_credentials { int32_t pid; uint32_t uid, gid; };
 _Static_assert(sizeof(struct control_header)==16,"native cmsghdr");
 _Static_assert(sizeof(struct control_credentials)==12,"native ucred");
 _Static_assert(sizeof(struct kernel_socket_ipv4_pktinfo)==12,"native in_pktinfo");
+_Static_assert(sizeof(struct kernel_socket_extended_error)==16,"native sock_extended_err");
 
 int kernel_socket_call_begin(struct kernel_socket_call *call, struct kernel_files *files,
     struct kernel_open_file_description **owner)
@@ -48,6 +50,8 @@ void kernel_socket_call_message_end(struct kernel_socket_call *call)
     }
     if (call->message.control) kernel_socket_control_release(&call->message.control);
     if (call->message.credentials) kernel_socket_control_release(&call->message.credentials);
+    if (call->message.ipv4_error)
+        kernel_heap_release(call->message.ipv4_error->heap,call->message.ipv4_error);
     if (call->import) { kernel_heap_release(call->heap,call->import); call->import=0; }
     if (call->iov_snapshot) {
         kernel_uaccess_iov_cleanup(call->iov_snapshot,call->heap);
@@ -251,11 +255,28 @@ static uint64_t ipv4_control_put(struct kernel_mm *mm, uint64_t address, uint64_
 void kernel_socket_control_export_ipv4(const struct kernel_socket_message *message,
     struct kernel_mm *mm, uint64_t address, uint64_t capacity, uint64_t *used, uint32_t *flags)
 {
-    if (message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO)
-        *used=ipv4_control_put(mm,address,capacity,IP_PKTINFO,&message->ipv4,sizeof(message->ipv4),flags);
-    if (message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_TTL) {
-        int32_t ttl=message->ipv4_ttl;
+    const struct kernel_socket_ipv4_error *error=message->ipv4_error;
+    const struct kernel_socket_ipv4_pktinfo *info=error?&error->pktinfo:&message->ipv4;
+    unsigned options=error?error->control_flags:message->ipv4_flags;
+    if (options & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO)
+        *used=ipv4_control_put(mm,address,capacity,IP_PKTINFO,info,sizeof(*info),flags);
+    if (options & KERNEL_SOCKET_IPV4_CONTROL_TTL) {
+        int32_t ttl=error?error->ttl:message->ipv4_ttl;
         *used+=ipv4_control_put(mm,address+*used,capacity-*used,IP_TTL,&ttl,sizeof(ttl),flags);
+    }
+    if (error) {
+        struct {
+            struct kernel_socket_extended_error extended;
+            uint16_t family, port;
+            uint32_t address;
+            unsigned char zero[8];
+        } record={.extended=error->extended};
+        _Static_assert(sizeof(record)==32,"native IPv4 extended error and offender");
+        if (error->extended.origin==KERNEL_SOCKET_IPV4_ERROR_ICMP) {
+            record.family=KERNEL_SOCKET_AF_INET;
+            record.address=error->offender;
+        }
+        *used+=ipv4_control_put(mm,address+*used,capacity-*used,IP_RECVERR,&record,sizeof(record),flags);
     }
 }
 

@@ -350,6 +350,12 @@ int boaros_lwip_tcp_conflict(const struct tcp_pcb *pcb, const struct ip_addr *lo
 
 void boaros_lwip_netif_removed(struct netif *n)
 {if(protocol_hooks.netif_removed)protocol_hooks.netif_removed(n);}
+void boaros_lwip_udp4_sent(struct udp_pcb *pcb,const struct boaros_lwip_udp4_wire *wire)
+{ if (protocol_hooks.udp4_sent) protocol_hooks.udp4_sent(pcb,wire); }
+int boaros_lwip_udp4_error_match(struct udp_pcb *pcb,const struct boaros_lwip_udp4_wire *wire)
+{ return protocol_hooks.udp4_error_match && protocol_hooks.udp4_error_match(pcb,wire); }
+void boaros_lwip_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
+{ if (protocol_hooks.icmp4_error) protocol_hooks.icmp4_error(p,input,type); }
 int boaros_lwip_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struct netif *n,const void *header,uint16_t length,uint16_t port)
 {return protocol_hooks.udp_multicast_receive?protocol_hooks.udp_multicast_receive(pcb,p,n,header,length,port):0;}
 int boaros_lwip_udp_ingress_filter(struct udp_pcb *pcb,struct pbuf *p,struct netif *input,

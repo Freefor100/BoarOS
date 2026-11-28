@@ -62,6 +62,7 @@
 #include "lwip/stats.h"
 #include "lwip/snmp.h"
 #include "lwip/dhcp.h"
+#include "lwip/priv/boaros_reuseport.h"
 
 #include <string.h>
 
@@ -118,6 +119,7 @@ boaros_lwip_udp_release_port(struct udp_pcb *pcb)
   LWIP_ASSERT_CORE_LOCKED();
   udp_port_unlink(pcb);
   mib2_udp_unbind(pcb);
+  pcb->boaros_reuseport_group_id = 0;
   pcb->local_port = 0;
 }
 
@@ -181,41 +183,18 @@ udp_input_local_match(struct udp_pcb *pcb, struct netif *inp, const ip_addr_t *d
     return 0;
   }
 
-  /* Dual-stack: PCBs listening to any IP type also listen to any IP address */
-  if (IP_IS_ANY_TYPE_VAL(pcb->local_ip)) {
 #if LWIP_IPV4 && IP_SOF_BROADCAST_RECV
-    if ((broadcast != 0) && !ip_get_option(pcb, SOF_BROADCAST)) {
-      return 0;
-    }
+  if (broadcast && !ip_get_option(pcb, SOF_BROADCAST)) {
+    return 0;
+  }
 #endif /* LWIP_IPV4 && IP_SOF_BROADCAST_RECV */
+  /* Dual-stack wildcard PCBs accept both families. */
+  if (IP_IS_ANY_TYPE_VAL(pcb->local_ip)) {
     return 1;
   }
 
-  /* Only need to check PCB if incoming IP version matches PCB IP version */
-  if (IP_ADDR_PCB_VERSION_MATCH_EXACT(pcb, dst)) {
-#if LWIP_IPV4
-    /* Special case: IPv4 broadcast: all or broadcasts in my subnet
-     * Note: broadcast variable can only be 1 if it is an IPv4 broadcast */
-    if (broadcast != 0) {
-#if IP_SOF_BROADCAST_RECV
-      if (ip_get_option(pcb, SOF_BROADCAST))
-#endif /* IP_SOF_BROADCAST_RECV */
-      {
-        if (ip4_addr_isany(ip_2_ip4(&pcb->local_ip)) ||
-            ((ip_2_ip4(dst)->addr == IPADDR_BROADCAST)) ||
-            ip4_addr_net_eq(ip_2_ip4(&pcb->local_ip), ip_2_ip4(dst), netif_ip4_netmask(inp))) {
-          return 1;
-        }
-      }
-    } else
-#endif /* LWIP_IPV4 */
-      /* Handle IPv4 and IPv6: all or exact match */
-      if (ip_addr_isany(&pcb->local_ip) || ip_addr_eq(&pcb->local_ip, dst)) {
-        return 1;
-      }
-  }
-
-  return 0;
+  return IP_ADDR_PCB_VERSION_MATCH_EXACT(pcb, dst) &&
+         (ip_addr_isany(&pcb->local_ip) || ip_addr_eq(&pcb->local_ip, dst));
 }
 
 static int
@@ -262,6 +241,11 @@ udp_input_local_destination(struct netif *inp, int ipv6)
   }
 #endif /* LWIP_IPV6 */
 #if LWIP_IPV4
+#if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF
+  if (inp == netif_get_loopif() && ip4_addr_isloopback(ip4_current_dest_addr())) {
+    return 1;
+  }
+#endif
   return ip4_addr_eq(netif_ip4_addr(inp), ip4_current_dest_addr());
 #else
   return 0;
@@ -269,8 +253,8 @@ udp_input_local_destination(struct netif *inp, int ipv6)
 }
 
 static int
-udp_input_multicast(struct pbuf *p, struct netif *inp, struct udp_pcb *target,
-                    u16_t src, u16_t dest, u8_t broadcast, int ipv6)
+udp_input_fanout(struct pbuf *p, struct netif *inp, struct udp_pcb *target,
+                 u16_t src, u16_t dest, u8_t broadcast, int ipv6)
 {
   /* IPv6 validates even with no recipient. IPv4 validates on the first
    * eligible recipient unless the destination is the interface address. */
@@ -314,7 +298,7 @@ udp_input_multicast(struct pbuf *p, struct netif *inp, struct udp_pcb *target,
 
 static struct udp_pcb *
 udp_unicast_target(struct netif *inp, struct udp_pcb **bucket, const ip_addr_t *src_ip,
-                  const ip_addr_t *dst_ip, u16_t src, u16_t dest, u8_t broadcast)
+                  const ip_addr_t *dst_ip, u16_t src, u16_t dest)
 {
   struct udp_pcb *uncon_pcb = NULL;
   struct udp_pcb *pcb;
@@ -332,25 +316,19 @@ udp_unicast_target(struct netif *inp, struct udp_pcb **bucket, const ip_addr_t *
 
     /* compare PCB local addr+port to UDP destination addr+port */
     if ((pcb->local_port == dest) &&
-        (udp_input_local_match(pcb, inp, dst_ip, broadcast) != 0)) {
+        (udp_input_local_match(pcb, inp, dst_ip, 0) != 0)) {
       if ((pcb->flags & UDP_FLAGS_CONNECTED) == 0) {
         if (uncon_pcb == NULL) {
           /* the first unconnected matching PCB */
           uncon_pcb = pcb;
-#if LWIP_IPV4
-        } else if (broadcast && ip_2_ip4(dst_ip)->addr == IPADDR_BROADCAST) {
-          /* global broadcast address (only valid for IPv4; match was checked before) */
-          if (!IP_IS_V4_VAL(uncon_pcb->local_ip) || !ip4_addr_eq(ip_2_ip4(&uncon_pcb->local_ip), netif_ip4_addr(inp))) {
-            /* uncon_pcb does not match the input netif, check this pcb */
-            if (IP_IS_V4_VAL(pcb->local_ip) && ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp))) {
-              /* better match */
-              uncon_pcb = pcb;
-            }
-          }
-#endif /* LWIP_IPV4 */
         }
 #if SO_REUSE
-        else if (!ip_addr_isany(&pcb->local_ip)) {
+        else if (pcb->boaros_reuseport_group_id || uncon_pcb->boaros_reuseport_group_id) {
+          if (boaros_reuseport_specificity((const struct ip_pcb *)pcb) >
+              boaros_reuseport_specificity((const struct ip_pcb *)uncon_pcb)) {
+            uncon_pcb = pcb;
+          }
+        } else if (!ip_addr_isany(&pcb->local_ip)) {
           /* prefer specific IPs over catch-all */
           uncon_pcb = pcb;
         }
@@ -358,7 +336,7 @@ udp_unicast_target(struct netif *inp, struct udp_pcb **bucket, const ip_addr_t *
       }
 
       /* compare PCB remote addr+port to UDP source addr+port */
-      if ((pcb->remote_port == src) &&
+      if ((pcb->flags & UDP_FLAGS_CONNECTED) && (pcb->remote_port == src) &&
           (ip_addr_isany_val(pcb->remote_ip) ||
            ip_addr_eq(&pcb->remote_ip, src_ip))) {
         /* the first fully matching PCB */
@@ -373,7 +351,23 @@ udp_unicast_target(struct netif *inp, struct udp_pcb **bucket, const ip_addr_t *
     }
 
   }
-  return pcb ? pcb : uncon_pcb;
+  if (pcb || !uncon_pcb || !ip_get_option(uncon_pcb, SOF_REUSEPORT) ||
+      !uncon_pcb->boaros_reuseport_group_id) {
+    return pcb ? pcb : uncon_pcb;
+  }
+
+  /* The fast local path and ordinary IP input select from the same group.
+   * Connected sockets are eligible only for their matching peer above. */
+  const struct ip_pcb *group = (const struct ip_pcb *)uncon_pcb;
+  u32_t flow = boaros_reuseport_flow(src_ip, src, dst_ip, dest);
+  for (struct udp_pcb *member = *bucket; member; member = member->next) {
+    if (member != uncon_pcb && member->local_port == dest && !(member->flags & UDP_FLAGS_CONNECTED) &&
+        boaros_reuseport_group(group, (const struct ip_pcb *)member) &&
+        boaros_reuseport_prefer(flow, member, uncon_pcb)) {
+      uncon_pcb = member;
+    }
+  }
+  return uncon_pcb;
 }
 
 struct udp_pcb *
@@ -381,8 +375,60 @@ boaros_lwip_udp4_local_target(struct netif *inp, const ip_addr_t *src_ip,
                             const ip_addr_t *dst_ip, u16_t src, u16_t dst)
 {
   LWIP_ASSERT_CORE_LOCKED();
-  return udp_unicast_target(inp, udp_port_bucket(dst), src_ip, dst_ip, src, dst, 0);
+  return udp_unicast_target(inp, udp_port_bucket(dst), src_ip, dst_ip, src, dst);
 }
+
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+struct udp_pcb *
+boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_wire *wire, int hard)
+{
+  LWIP_ASSERT_CORE_LOCKED();
+  ip_addr_t local, remote;
+  ip_addr_set_ip4_u32_val(local, wire->source);
+  ip_addr_set_ip4_u32_val(remote, wire->destination);
+  u16_t port = lwip_ntohs(wire->source_port);
+  u16_t peer_port = lwip_ntohs(wire->destination_port);
+  struct udp_pcb *observed = NULL, *best = NULL;
+  unsigned best_score = 0;
+  int tied = 0;
+  for (struct udp_pcb *pcb = *udp_port_bucket(port); pcb != NULL; pcb = pcb->next) {
+    if (pcb->local_port != port || (pcb->netif_idx && pcb->netif_idx != netif_get_index(inp)) ||
+        (pcb->flags & UDP_FLAGS_UDPLITE)) {
+      continue;
+    }
+    /* The selected IP_PKTINFO source and a sendto peer may differ from the
+     * PCB's established local/remote addresses. The wire identity wins. */
+    if (pcb->boaros_recverr && boaros_lwip_udp4_error_match(pcb, wire)) {
+      /* A wrapped IP identification can leave two indistinguishable sends. */
+      if (observed != NULL) return NULL;
+      observed = pcb;
+      continue;
+    }
+    if (!udp_input_local_match(pcb, inp, &local, 0)) {
+      continue;
+    }
+    int connected = !!(pcb->flags & UDP_FLAGS_CONNECTED);
+    if (connected && (pcb->remote_port != peer_port || !ip_addr_eq(&pcb->remote_ip, &remote))) {
+      continue;
+    }
+    unsigned score = 1U + 2U * connected + !ip_addr_isany_val(pcb->local_ip) + !!pcb->netif_idx;
+    if (score > best_score) {
+      best = pcb;
+      best_score = score;
+      tied = 0;
+    } else if (score == best_score) {
+      tied = 1;
+    }
+  }
+  if (observed != NULL) return observed;
+  /* Reverse lookup covers unique bindings (including errors arriving just
+   * after IP_RECVERR was enabled). Shared bindings need positive evidence. */
+  if (best && !tied && (best->boaros_recverr || (hard && (best->flags & UDP_FLAGS_CONNECTED)))) {
+    return best;
+  }
+  return NULL;
+}
+#endif
 
 /**
  * Process an incoming UDP datagram.
@@ -449,9 +495,8 @@ udp_input(struct pbuf *p, struct netif *inp)
 
   int ipv6 = ip_current_is_v6();
   struct udp_pcb **bucket = udp_port_bucket(dest);
-  if (ip_addr_ismulticast(ip_current_dest_addr())) {
-    /* Fan-out walks the entire bucket; it does not need a unicast winner. */
-    if (!udp_input_multicast(p, inp, *bucket, src, dest, broadcast, ipv6)) {
+  if (broadcast || ip_addr_ismulticast(ip_current_dest_addr())) {
+    if (!udp_input_fanout(p, inp, *bucket, src, dest, broadcast, ipv6)) {
       goto chkerr;
     }
     pbuf_free(p);
@@ -459,7 +504,7 @@ udp_input(struct pbuf *p, struct netif *inp)
   }
 
   pcb = udp_unicast_target(inp, bucket, ip_current_src_addr(), ip_current_dest_addr(),
-                           src, dest, broadcast);
+                           src, dest);
 
   /* Check checksum if this is a match or if it was directed at us. */
   if (pcb != NULL || udp_input_local_destination(inp, ipv6)) {
@@ -482,29 +527,6 @@ udp_input(struct pbuf *p, struct netif *inp)
 
     if (pcb != NULL) {
       MIB2_STATS_INC(mib2.udpindatagrams);
-#if SO_REUSE && SO_REUSE_RXTOALL
-      if (ip_get_option(pcb, SOF_REUSEADDR) && broadcast) {
-        /* pass broadcast packets to all matching pcbs
-           if SOF_REUSEADDR is set on the first match */
-        struct udp_pcb *mpcb;
-        for (mpcb = *bucket; mpcb != NULL; mpcb = mpcb->next) {
-          if (mpcb != pcb) {
-            /* compare PCB local addr+port to UDP destination addr+port */
-            if ((mpcb->local_port == dest) &&
-                (udp_input_local_match(mpcb, inp, ip_current_dest_addr(), broadcast) != 0)) {
-              /* pass a copy of the packet to all local matches */
-              if (mpcb->recv != NULL) {
-                struct pbuf *q;
-                q = pbuf_clone(PBUF_RAW, PBUF_POOL, p);
-                if (q != NULL) {
-                  mpcb->recv(mpcb->recv_arg, mpcb, q, ip_current_src_addr(), src);
-                }
-              }
-            }
-          }
-        }
-      }
-#endif /* SO_REUSE && SO_REUSE_RXTOALL */
       /* callback */
       if (pcb->recv != NULL) {
         if (p->boaros_udp_rx_borrowed) {
@@ -1046,7 +1068,24 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
   LWIP_DEBUGF(UDP_DEBUG, ("udp_send: ip_output_if (,,,,0x%02"X16_F",)\n", (u16_t)ip_proto));
   /* output to IP */
   NETIF_SET_HINTS(netif, &(pcb->netif_hints));
-  err = ip_output_if_src(q, src_ip, dst_ip, ttl, pcb->tos, ip_proto, netif);
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+  if (pcb->boaros_recverr && ip_proto == IP_PROTO_UDP && IP_IS_V4(dst_ip)) {
+    struct boaros_lwip_udp4_wire wire = {
+      .source = ip4_addr_get_u32(ip_2_ip4(src_ip)),
+      .destination = ip4_addr_get_u32(ip_2_ip4(dst_ip)),
+      .source_port = udphdr->src, .destination_port = udphdr->dest,
+      .length = udphdr->len, .checksum = udphdr->chksum,
+    };
+    err = (err_t)boaros_lwip_ip4_udp_output(q, ip_2_ip4(src_ip), ip_2_ip4(dst_ip), ttl,
+                                           pcb->tos, netif, &wire.id);
+    if (err == ERR_OK) {
+      boaros_lwip_udp4_sent(pcb, &wire);
+    }
+  } else
+#endif
+  {
+    err = ip_output_if_src(q, src_ip, dst_ip, ttl, pcb->tos, ip_proto, netif);
+  }
   NETIF_RESET_HINTS(netif);
 
   /* @todo: must this be increased even if error occurred? */
@@ -1132,12 +1171,10 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
   } else {
     for (ipcb = *udp_port_bucket(port); ipcb != NULL; ipcb = ipcb->next) {
       if (pcb != ipcb && (!pcb->netif_idx || !ipcb->netif_idx || pcb->netif_idx==ipcb->netif_idx)) {
-        /* By default, we don't allow to bind to a port that any other udp
-           PCB is already bound to, unless *all* PCBs with that port have the
-           REUSEADDR flag set. */
+        /* Each overlapping bind must allow address reuse or same-owner port sharing. */
 #if SO_REUSE
-        if (!ip_get_option(pcb, SOF_REUSEADDR) ||
-            !ip_get_option(ipcb, SOF_REUSEADDR))
+        if ((!ip_get_option(pcb, SOF_REUSEADDR) || !ip_get_option(ipcb, SOF_REUSEADDR)) &&
+            !boaros_reuseport_share((const struct ip_pcb *)pcb, (const struct ip_pcb *)ipcb))
 #endif /* SO_REUSE */
         {
           /* port matches that of PCB in list and REUSEADDR not set -> reject */
@@ -1159,12 +1196,26 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
     }
   }
 
+  if (pcb->boaros_reuseport_group_id && !ip_addr_eq(&pcb->local_ip, ipaddr)) {
+    pcb->boaros_reuseport_group_id = 0;
+  }
   ip_addr_set_ipaddr(&pcb->local_ip, ipaddr);
 
   /* Preserve same-port precedence when only the local address changes. */
   if (pcb->local_port != port || pcb->previous == NULL) {
     udp_port_unlink(pcb);
     pcb->local_port = port;
+    pcb->boaros_reuseport_group_id = 0;
+    if (ip_get_option(pcb, SOF_REUSEPORT)) {
+      struct udp_pcb *peer = *udp_port_bucket(port);
+      for (; peer; peer = peer->next) {
+        if (peer->local_port == port && ip_get_option(peer, SOF_REUSEPORT) &&
+            boaros_reuseport_same_key((const struct ip_pcb *)pcb, (const struct ip_pcb *)peer)) {
+          break;
+        }
+      }
+      boaros_reuseport_attach((struct ip_pcb *)pcb, (struct ip_pcb *)peer);
+    }
     udp_port_insert(pcb);
   }
   mib2_udp_bind(pcb);

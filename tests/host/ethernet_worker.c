@@ -11,6 +11,33 @@ static unsigned expired, errors, worker_mode, service_calls, protocol_attempts, 
 static unsigned local_tx_attempts;
 static struct pbuf *completed_tx;
 static unsigned rx_refill;
+
+/* This fixture supplies a VirtIO device. Reaching an Intel device operation
+ * means the worker selected the wrong driver. */
+int kernel_igb_rx_link_up(const struct kernel_igb_rx *) { abort(); }
+struct kernel_wait_queue *kernel_igb_progress(struct kernel_igb_rx *) { abort(); }
+int kernel_igb_irq_available(const struct kernel_igb_rx *) { abort(); }
+int kernel_igb_pending(struct kernel_igb_rx *, int) { abort(); }
+int kernel_igb_zc_pending(struct kernel_igb_rx *) { abort(); }
+unsigned kernel_igb_zc_space(struct kernel_igb_rx *) { abort(); }
+unsigned kernel_igb_rx_post(struct kernel_igb_rx *, const struct kernel_igb_rx_buffer *, unsigned) { abort(); }
+unsigned kernel_igb_zc_post(struct kernel_igb_rx *, const struct kernel_igb_rx_buffer *, unsigned) { abort(); }
+unsigned kernel_igb_rx_reap(struct kernel_igb_rx *, struct kernel_igb_rx_packet *, unsigned) { abort(); }
+unsigned kernel_igb_zc_reap(struct kernel_igb_rx *, struct kernel_igb_rx_packet *, unsigned) { abort(); }
+int kernel_igb_rx_stop(struct kernel_igb_rx *) { abort(); }
+int kernel_igb_tx_copy(struct kernel_igb_rx *, unsigned,
+    int (*)(const void *, void *, uint32_t), const void *, int) { abort(); }
+enum physical_page_status physical_page_release_order(struct physical_page_allocator *,
+    uint64_t, uint32_t) { abort(); }
+void pbuf_cat(struct pbuf *, struct pbuf *) { abort(); }
+err_t pbuf_take_at(struct pbuf *, const void *, u16_t, u16_t) { abort(); }
+u16_t pbuf_copy_partial(const struct pbuf *p, void *data, u16_t len, u16_t offset)
+{
+    if (p->next || (unsigned)offset + len > p->len) abort();
+    memcpy(data, (const char *)p->payload + offset, len);
+    return len;
+}
+
 uint64_t riscv_time_read(void) { return 1000; }
 uint64_t virtio_net_watchdog_deadline(struct virtio_net_device *d)
 { return riscv_time_read() + 5 * d->frequency; }
@@ -34,15 +61,23 @@ int virtio_net_service(struct virtio_net_device *d)
     return 0;
 }
 int virtio_net_poll_service(struct virtio_net_device *d) { return virtio_net_service(d); }
+static struct virtio_net_frame *rx_frames;
 unsigned virtio_net_receive_batch(struct virtio_net_device *d,
     struct virtio_net_frame *frames, unsigned capacity)
-{ (void)d; (void)frames; (void)capacity; return 0; }
+{
+    if (!rx_frames || !d->ready_count) return 0;
+    if (capacity < d->ready_count) abort();
+    unsigned count = d->ready_count;
+    memcpy(frames, rx_frames, count * sizeof(*frames));
+    d->ready_count = 0;
+    return count;
+}
 unsigned virtio_net_loan_count(const struct virtio_net_device *d) { return d->loaned; }
-static unsigned protocol_held, ack_batch_active;
+static unsigned protocol_held, ack_batch_active, ack_begins, ack_flushes;
 void boaros_lwip_tcp_ack_batch_begin(void)
-{ if (!protocol_held || ack_batch_active) abort(); ack_batch_active = 1; }
+{ if (!protocol_held || ack_batch_active) abort(); ack_batch_active = 1; ack_begins++; }
 void boaros_lwip_tcp_ack_batch_flush(void)
-{ if (!ack_batch_active) abort(); }
+{ if (!ack_batch_active) abort(); ack_flushes++; }
 void boaros_lwip_tcp_ack_batch_end(void)
 { boaros_lwip_tcp_ack_batch_flush(); ack_batch_active = 0; }
 void netif_set_link_down(struct netif *n) { n->flags &= (u8_t)~NETIF_FLAG_LINK_UP; }
@@ -184,7 +219,49 @@ void virtio_net_release(struct virtio_net_device *d, unsigned b)
 { released++; if (lent[b]) { lent[b] = 0; d->loaned--; } }
 static err_t receive_input(struct pbuf *p, struct netif *n)
 { (void)n; received = p; return input_result; }
+static unsigned batch_inputs;
+static unsigned flush_at_input[3];
+static err_t batch_input(struct pbuf *p, struct netif *n)
+{
+    (void)n;
+    if (batch_inputs == 3) abort();
+    flush_at_input[batch_inputs++] = ack_flushes;
+    pbuf_free(p);
+    return ERR_OK;
+}
 int boaros_lwip_raw_input_idle(void) { return 1; }
+
+static int receive_batch_contract(void)
+{
+    struct virtio_net_device device = {0};
+    struct kernel_network owner = {.device = &device};
+    unsigned char udp[64] = {[0]=1, [12]=8, [14]=0x45, [23]=17};
+    unsigned char ack[64] = {[0]=1, [12]=8, [14]=0x45, [23]=6, [46]=0x50, [47]=0x10};
+    struct virtio_net_frame frames[3] = {
+        {.data=udp, .size=sizeof(udp), .buffer=0, .more_ready=1},
+        {.data=udp, .size=sizeof(udp), .buffer=1, .more_ready=1},
+        {.data=udp, .size=sizeof(udp), .buffer=2},
+    };
+    owner.interface.input = batch_input;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    rx_frames = frames;
+    ack_begins = ack_flushes = batch_inputs = 0;
+    device.ready_count = 3;
+    if (receive_inline(&owner) != 3 || batch_inputs != 3 ||
+        ack_begins || ack_flushes || device.loaned) return 1;
+    frames[1].data = ack;
+    batch_inputs = 0;
+    device.ready_count = 3;
+    if (receive_inline(&owner) != 3 || batch_inputs != 3 || ack_begins != 1 ||
+        flush_at_input[0] || flush_at_input[1] || flush_at_input[2] != 1 ||
+        ack_batch_active || device.loaned) return 1;
+    rx_frames = NULL;
+    kernel_socket_protocol_leave(&scope);
+    puts("PASS RX batch: UDP-only input omits TCP state, mixed input flushes before UDP");
+    return 0;
+}
+
 static int receive_contract(void)
 {
     struct virtio_net_device device = {0};
@@ -367,7 +444,7 @@ int main(void)
     worker_mode = 0;
     wait_contract(); current_work_contract(); stop_contract();
     caller_tx_reclaims_completed_slot();
-    return receive_contract();
+    return receive_contract() || receive_batch_contract();
 }
 
 static struct kernel_wait_queue *wait_queue;

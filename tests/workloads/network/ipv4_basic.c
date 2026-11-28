@@ -185,6 +185,47 @@ static void external_raw(int control)
     }
     CHECK(!close(fd));puts("IPV4 CASE raw-wire-fragmentation PASS");complete("raw-wire",control);
 }
+static void external_udp_error(int control)
+{
+    int fd=datagram(18096),one=1;
+    CHECK(!setsockopt(fd,SOL_SOCKET,SO_BINDTODEVICE,"eth0",5));
+    CHECK(!setsockopt(fd,SOL_IP,IP_RECVERR,&one,sizeof(one)));
+    CHECK(!setsockopt(fd,SOL_IP,IP_PKTINFO,&one,sizeof(one)));
+    struct sockaddr_in remote=address(HOST,18097),original;
+    ready("udp-error",control);
+    static const char probe[]="udp-closed-port";
+    CHECK(sendto(fd,probe,sizeof(probe)-1,0,(void *)&remote,sizeof(remote))==(ssize_t)(sizeof(probe)-1));
+    struct pollfd watch={.fd=fd};
+    CHECK(poll(&watch,1,8000)==1 && watch.revents==POLLERR);
+    char data[sizeof(probe)];
+    struct iovec iov={data,sizeof(data)};
+    union { struct cmsghdr alignment; unsigned char bytes[128]; } ancillary;
+    struct msghdr message={.msg_name=&original,.msg_namelen=sizeof(original),.msg_iov=&iov,.msg_iovlen=1,
+        .msg_control=ancillary.bytes,.msg_controllen=sizeof(ancillary.bytes)};
+    CHECK(recvmsg(fd,&message,MSG_ERRQUEUE)==sizeof(probe)-1 && !memcmp(data,probe,sizeof(probe)-1));
+    CHECK(message.msg_flags==MSG_ERRQUEUE && message.msg_namelen==sizeof(original) &&
+        original.sin_family==AF_INET && original.sin_port==remote.sin_port &&
+        original.sin_addr.s_addr==remote.sin_addr.s_addr);
+    struct cmsghdr *header=CMSG_FIRSTHDR(&message);
+    CHECK(header && header->cmsg_level==SOL_IP && header->cmsg_type==IP_PKTINFO &&
+        header->cmsg_len==CMSG_LEN(sizeof(struct in_pktinfo)));
+    struct in_pktinfo info;
+    memcpy(&info,CMSG_DATA(header),sizeof(info));
+    CHECK(info.ipi_ifindex>0 && info.ipi_addr.s_addr==inet_addr(GUEST));
+    header=CMSG_NXTHDR(&message,header);
+    struct {
+        uint32_t error;
+        uint8_t origin,type,code,pad;
+        uint32_t info,data;
+        struct sockaddr_in offender;
+    } error;
+    CHECK(header && header->cmsg_level==SOL_IP && header->cmsg_type==IP_RECVERR &&
+        header->cmsg_len==CMSG_LEN(sizeof(error)));
+    memcpy(&error,CMSG_DATA(header),sizeof(error));
+    CHECK(error.error==ECONNREFUSED && error.origin==2 && error.type==3 && error.code==3 &&
+        error.offender.sin_family==AF_INET && error.offender.sin_addr.s_addr==remote.sin_addr.s_addr);
+    CHECK(!close(fd));puts("IPV4 CASE udp-wire-error-queue PASS");complete("udp-error",control);
+}
 static int device_bound_socket(int type,const char *device,unsigned port)
 {
     int fd=socket(AF_INET,type,0);CHECK(fd>=0);timeout(fd);
@@ -247,6 +288,7 @@ int main(void)
     configure(external);select_caller_cpu();local_messages();
     if(external) {
         int control=datagram(CONTROL_PORT);host_echo(control);external_udp(control);bound_ports(control);external_raw(control);
+        external_udp_error(control);
         char *plain[]={NULL},*ttl[]={"-t","37",NULL},*device[]={"-I","eth0",NULL},*source[]={"-I",GUEST,NULL};
         busybox_ping("ping-default",control,plain);busybox_ping("ping-ttl",control,ttl);
         busybox_ping("ping-device",control,device);busybox_ping("ping-source",control,source);

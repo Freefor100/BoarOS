@@ -98,6 +98,9 @@ struct udp_pcb {
   struct udp_pcb *next, **previous;
 
   u8_t flags;
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+  u8_t boaros_recverr;
+#endif
   /** ports are in host byte order */
   u16_t local_port, remote_port;
 

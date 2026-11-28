@@ -63,7 +63,11 @@
 #endif /* LWIP_ICMP_ECHO_CHECK_INPUT_PBUF_LEN */
 
 /* The maximum amount of data from the original packet to return in a dest-unreachable */
-#define ICMP_DEST_UNREACH_DATASIZE 8
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+#define ICMP_QUOTE_LIMIT (576U - IP_HLEN - sizeof(struct icmp_hdr))
+#else
+#define ICMP_QUOTE_LIMIT (IP_HLEN + 8U)
+#endif
 
 static void icmp_send_response(struct pbuf *p, u8_t type, u8_t code);
 
@@ -255,6 +259,29 @@ icmp_input(struct pbuf *p, struct netif *inp)
         }
       }
       break;
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+    case ICMP_DUR:
+    case ICMP_TE:
+    case ICMP_PP:
+      if (type == ICMP_DUR) {
+        MIB2_STATS_INC(mib2.icmpindestunreachs);
+      } else if (type == ICMP_TE) {
+        MIB2_STATS_INC(mib2.icmpintimeexcds);
+      } else {
+        MIB2_STATS_INC(mib2.icmpinparmprobs);
+      }
+#if CHECKSUM_CHECK_ICMP
+      IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_ICMP) {
+        if (inet_chksum_pbuf(p) != 0) {
+          ICMP_STATS_INC(icmp.chkerr);
+          ICMP_STATS_INC(icmp.drop);
+          break;
+        }
+      }
+#endif
+      boaros_lwip_icmp4_error(p, inp, type);
+      break;
+#endif
     default:
       if (type == ICMP_DUR) {
         MIB2_STATS_INC(mib2.icmpindestunreachs);
@@ -350,8 +377,8 @@ icmp_send_response(struct pbuf *p, u8_t type, u8_t code)
   /* increase number of messages attempted to send */
   MIB2_STATS_INC(mib2.icmpoutmsgs);
 
-  /* Keep IP header + up to 8 bytes */
-  response_pkt_len = IP_HLEN + ICMP_DEST_UNREACH_DATASIZE;
+  /* Preserve the original IP and transport headers and the payload that fits. */
+  response_pkt_len = ICMP_QUOTE_LIMIT;
   if (p->tot_len < response_pkt_len) {
     response_pkt_len = p->tot_len;
   }
@@ -400,7 +427,17 @@ icmp_send_response(struct pbuf *p, u8_t type, u8_t code)
     }
 #endif
     ICMP_STATS_INC(icmp.xmit);
+#ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
+    ip4_addr_t reply_source;
+    ip4_addr_copy(reply_source, iphdr->dest);
+    const ip4_addr_t *source = netif_ip4_addr(netif);
+    if (ip4_addr_isloopback(source) && ip4_addr_isloopback(&reply_source)) {
+      source = &reply_source;
+    }
+    ip4_output_if(q, source, &iphdr_src, ICMP_TTL, 0, IP_PROTO_ICMP, netif);
+#else
     ip4_output_if(q, NULL, &iphdr_src, ICMP_TTL, 0, IP_PROTO_ICMP, netif);
+#endif
   }
   pbuf_free(q);
 }
