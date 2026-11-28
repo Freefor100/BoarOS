@@ -89,11 +89,11 @@ struct kernel_sched_node *kernel_sched_next(struct kernel_sched_runqueue *q,stru
     return fair_node(kernel_avl_next(q->fair_root,&node->fair));
 }
 void kernel_sched_fair_place(struct kernel_sched_runqueue *q,struct kernel_sched_node *node,
-    const struct kernel_sched_runqueue *previous)
+    const struct kernel_sched_runqueue *previous,uint64_t credit)
 {
     if(node->queued)__builtin_trap();
     __int128 value=previous?(__int128)node->fair.key-previous->min_vruntime+q->min_vruntime:q->min_vruntime;
-    uint64_t floor=q->min_vruntime>KERNEL_SCHED_FAIR_NS?q->min_vruntime-KERNEL_SCHED_FAIR_NS:0;
+    uint64_t floor=q->min_vruntime>credit?q->min_vruntime-credit:0;
     if(value<floor)value=floor;
     if(value>UINT64_MAX)__builtin_trap();
     node->fair.key=(uint64_t)value;

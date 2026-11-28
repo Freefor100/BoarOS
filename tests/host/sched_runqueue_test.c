@@ -58,9 +58,9 @@ int main(void)
     kernel_sched_fair_advance(&q,0);assert(q.min_vruntime==100);
     kernel_sched_dequeue(&q,&b);kernel_sched_dequeue(&q,&a);kernel_sched_dequeue(&q,&c);
     struct kernel_sched_runqueue destination={.min_vruntime=500};
-    b.fair.key=125;kernel_sched_fair_place(&destination,&b,&q);assert(b.fair.key==525);
+    b.fair.key=125;kernel_sched_fair_place(&destination,&b,&q,KERNEL_SCHED_FAIR_NS);assert(b.fair.key==525);
     destination.min_vruntime=20000000;b.fair.key=0;
-    kernel_sched_fair_place(&destination,&b,&destination);assert(b.fair.key==10000000);
+    kernel_sched_fair_place(&destination,&b,&destination,KERNEL_SCHED_FAIR_NS);assert(b.fair.key==10000000);
     struct kernel_sched_node fair[2]={0};struct kernel_sched_policy policies[2]={{0},{.nice=5}};
     uint64_t executed[2]={0};q=(struct kernel_sched_runqueue){0};
     for(unsigned i=0;i<2;i++)kernel_sched_enqueue(&q,&fair[i],&policies[i],0,0);
