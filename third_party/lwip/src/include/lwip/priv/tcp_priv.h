@@ -80,6 +80,7 @@ struct tcp_pcb * tcp_alloc   (u8_t prio);
 void             tcp_free    (struct tcp_pcb *pcb);
 void             tcp_abandon (struct tcp_pcb *pcb, int reset);
 err_t            tcp_send_empty_ack(struct tcp_pcb *pcb);
+int              boaros_lwip_tcp_pool_output_pending(const struct tcp_pcb *pcb);
 err_t            tcp_rexmit  (struct tcp_pcb *pcb);
 err_t            tcp_rexmit_rto_prepare(struct tcp_pcb *pcb);
 void             tcp_rexmit_rto_commit(struct tcp_pcb *pcb);

@@ -643,6 +643,7 @@ static unsigned pool_has_waiters, receive_has_waiters;
 #endif
 static unsigned loopback_pending, nic_blocked, protocol_depth, service_cursor, capacity_cursor;
 static unsigned loopback_notification_deferred;
+static unsigned receive_pool_inline;
 #if BOAROS_COST_DIAGNOSTICS
 static unsigned polling_snapshot[BOAROS_MAX_CPUS];
 static inline unsigned *socket_poll_depth(void)
@@ -1174,11 +1175,14 @@ static void protocol_capacity(int pool)
      * return, and wake the worker only when the head first becomes eligible. */
     uint64_t previous = pool_generation++;
     struct kernel_socket *waiting = pool_wait.head;
-    if (waiting && waiting->work_links[pool_wait.slot].epoch == previous) socket_work_ready();
+    if (waiting && waiting->work_links[pool_wait.slot].epoch == previous && !receive_pool_inline)
+        socket_work_ready();
 }
 static struct kernel_socket_service_result socket_service_owned(
     struct kernel_socket_protocol_scope *scope, struct kernel_socket_service_budget budget,
     int report_pending);
+static int capacity_ready(const struct socket_work_queue *queue, uint64_t generation);
+static int service_capacity(int pool_only);
 
 static void service_inline(struct kernel_socket_protocol_scope *scope)
 {
@@ -3406,6 +3410,13 @@ static __attribute__((noinline)) int try_retire_received(struct kernel_socket *s
         kernel_socket_protocol_leave(&scope);
         return 0;
     }
+    uint64_t generation = 0;
+    int assist_pool = 0;
+    if (scope.outer && socket->tcp_loopback && pool_wait.head) {
+        generation = pool_generation;
+        assist_pool = pool_wait.head->work_links[pool_wait.slot].epoch == generation;
+    }
+    if (assist_pool) receive_pool_inline = 1;
     retire_received(socket);
 #if !defined(BOAROS_ARCH_LOONGARCH)
     if (scope.outer && socket->tcp_loopback && loopback_notification_deferred) {
@@ -3414,6 +3425,14 @@ static __attribute__((noinline)) int try_retire_received(struct kernel_socket *s
         service_loopback(&result,4);
     }
 #endif
+    if (assist_pool) {
+        /* The reader returned the real buffers. Publish at most one writer
+         * here and let the worker handle any remaining eligible entries. */
+        if (generation != pool_generation) (void)service_capacity(1);
+        receive_pool_inline = 0;
+        if (generation != pool_generation && capacity_ready(&pool_wait,pool_generation))
+            socket_work_ready();
+    }
     if (need_input && scope.outer && network_receive_inline)
         (void)network_receive_inline(network_context);
     kernel_socket_protocol_leave(&scope);
@@ -7863,18 +7882,19 @@ void kernel_socket_stop_tcp_owners(void)
     }
 }
 #endif
-static int service_capacity(void)
+static int service_capacity(int pool_only)
 {
     SOCKET_STATE(state);
-    if (orphan_nic_ready & 1U) {
+    if (!pool_only && (orphan_nic_ready & 1U)) {
         socket_state_release(&state);
         return service_orphan_nic(0);
     }
     struct socket_work_queue *queues[] = {&pool_wait, &nic_wait, &receive_wait};
     uint64_t generations[] = {__atomic_load_n(&pool_generation,__ATOMIC_RELAXED),nic_generation,receive_generation};
-    for (unsigned i = 0; i < 3; i++) {
-        unsigned index = capacity_cursor;
-        capacity_cursor = (capacity_cursor + 1) % 3;
+    unsigned limit = pool_only ? 1U : 3U;
+    for (unsigned i = 0; i < limit; i++) {
+        unsigned index = pool_only ? 0 : capacity_cursor;
+        if (!pool_only) capacity_cursor = (capacity_cursor + 1) % 3;
         struct socket_work_queue *queue = queues[index];
         if (!capacity_ready(queue, generations[index])) continue;
         struct kernel_socket *socket = queue->head;
@@ -7885,22 +7905,30 @@ static int service_capacity(void)
         if (queue == &pool_wait) write_retry_disarm(socket);
         unsigned work = SOCKET_WORK_REAP |
             (queue == &receive_wait ? SOCKET_WORK_RECEIVE : SOCKET_WORK_OUTPUT);
-        if (writer_blocked && socket->tcp_loopback && socket->tcp &&
+        if (serial_pool && socket->tcp_loopback && socket->tcp &&
             socket->tcp->state == ESTABLISHED) {
             if (!socket->retired_head && !socket->receive_credit) work &= ~SOCKET_WORK_REAP;
-            if (!socket->tcp->unsent && !(socket->tcp->flags & TF_ACK_NOW)) work &= ~SOCKET_WORK_OUTPUT;
+            if (!boaros_lwip_tcp_pool_output_pending(socket->tcp)) work &= ~SOCKET_WORK_OUTPUT;
         }
         if (work) socket_schedule_locked(socket,work,state.owner);
+#if BOAROS_MAX_CPUS != 1 || BOAROS_LOCK_DEBUG || BOAROS_COST_DIAGNOSTICS
         socket_state_release(&state);
+#endif
         if (serial_pool) {
             /* An output retry needs to run even when it cannot return send
              * credit. Only the writer's own retry can make it writable here. */
             if (writer_blocked) {
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+                /* UP socket state and endpoints already share IRQ exclusion. */
+                struct socket_state_guard *notifications=state.owner;
+#else
                 SOCKET_ENDPOINT(endpoint,socket);
+                struct socket_state_guard *notifications=endpoint.owner;
+#endif
                 uint32_t previous=tcp_admission_capacity_locked(socket);
                 tcp_publish_capacity_locked(socket);
                 if (tcp_admission_capacity_locked(socket)>previous) {
-                    socket_state_notify_event(endpoint.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+                    socket_state_notify_event(notifications,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
                     socket_async(socket,KERNEL_ASYNC_POLL_OUT);
                 }
             }
@@ -7994,7 +8022,7 @@ static struct kernel_socket_service_result socket_service_owned(
             service_cursor = (service_cursor + 1) % 3;
             if (which == 0) advanced=service_ready_socket(budget.sockets-result.sockets,&ready_work,
                                                         scope);
-            else advanced=which == 1 ? service_capacity() : service_retry_deadline();
+            else advanced=which == 1 ? service_capacity(0) : service_retry_deadline();
             if (advanced) break;
         }
         if (!advanced) break;

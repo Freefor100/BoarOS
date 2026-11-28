@@ -1697,6 +1697,19 @@ tcp_output_window_end(const struct tcp_pcb *pcb, const struct tcp_seg *seg)
          ((pcb->flags & TF_FIN) && (TCPH_FLAGS(seg->tcphdr) & TCP_FIN));
 }
 
+int
+boaros_lwip_tcp_pool_output_pending(const struct tcp_pcb *pcb)
+{
+  if (pcb->flags & TF_ACK_NOW) return 1;
+  if (!pcb->unsent) return 0;
+  /* IPv6 may resize the head for a changed path MTU. FIN and the
+   * memory-error flag can require output work even if data cannot leave. */
+  if (!IP_IS_V4(&pcb->remote_ip) || (pcb->flags & (TF_FIN | TF_NAGLEMEMERR))) return 1;
+  u32_t wnd = LWIP_MIN(pcb->snd_wnd, pcb->cwnd);
+  return tcp_output_window_end(pcb, pcb->unsent) <= wnd ||
+      (wnd == pcb->snd_wnd && !pcb->unacked && !pcb->persist_backoff);
+}
+
 static inline err_t
 tcp_prepare_output_head(struct tcp_pcb *pcb, struct netif *netif, u32_t wnd)
 {
