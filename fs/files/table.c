@@ -710,6 +710,21 @@ int kernel_files_fd_matches(struct kernel_files *files, int64_t fd,
     return lookup_locked(files, fd)==description;
 }
 
+void kernel_files_pin_poll(struct kernel_files *files, struct poll_active *active, uint32_t count)
+{
+    enum { FD_BATCH = 8 };
+    if (!kernel_files_is_live(files)) return;
+    for (uint32_t first = 0; first < count; first += FD_BATCH) {
+        uint32_t end = first + FD_BATCH < count ? first + FD_BATCH : count;
+        KERNEL_FILES_SCOPE(guard, files);
+        for (uint32_t i = first; i < end; ++i) {
+            struct kernel_open_file_description *file = lookup_locked(files, active[i].pfd->fd);
+            if (file && kernel_open_file_acquire(file) == KERNEL_OPEN_FILE_STATUS_OK)
+                active[i].file = file;
+        }
+    }
+}
+
 int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint64_t *readfds,
     const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
     struct kernel_open_file_description **small_snapshot)

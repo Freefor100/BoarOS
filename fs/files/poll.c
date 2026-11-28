@@ -21,12 +21,6 @@
 #include <stdint.h>
 #include <string.h>
 
-struct kernel_pollfd {
-    int32_t fd;
-    int16_t events;
-    int16_t revents;
-};
-
 _Static_assert(sizeof(struct kernel_pollfd) == 8U,
                "Linux pollfd ABI size must remain 8 bytes");
 
@@ -173,28 +167,28 @@ enum poll_query { POLL_QUERY_ALL, POLL_QUERY_WAIT, POLL_QUERY_EPOLL };
 
 /* token存活时epoll只提供候选提示，真实刷新可能释放最后一个后端owner。
  * 其他FD已观察到的事件保留，不能因随后刷新epoll而覆盖整份结果。 */
-static int poll_snapshot(struct kernel_pollfd *pfds,
-    struct kernel_open_file_description **pinned, uint32_t nfds,
+static int poll_snapshot(struct poll_active *active, uint32_t count,
     enum poll_query query, int *epoll_pending)
 {
     int ready = 0;
-    for (uint32_t i = 0; i < nfds; i++) {
+    for (uint32_t i = 0; i < count; i++) {
+        struct kernel_pollfd *pfd = active[i].pfd;
+        struct kernel_open_file_description *file = active[i].file;
         uint32_t events = 0;
-        if (pfds[i].fd >= 0) {
-            if (!pinned[i]) events = KERNEL_POLLNVAL;
+        if (!file) events = KERNEL_POLLNVAL;
+        else {
+            int epoll = kernel_open_file_kind(file) == KERNEL_OPEN_FILE_KIND_EPOLL;
+            if (query == POLL_QUERY_WAIT && epoll) {
+                if ((pfd->events & (KERNEL_POLLIN | KERNEL_POLLRDNORM)) && kernel_epoll_wait_pending(file, 0))
+                    *epoll_pending = 1;
+            } else if (query == POLL_QUERY_EPOLL && !epoll) events = (uint16_t)pfd->revents;
             else {
-                int epoll = kernel_open_file_kind(pinned[i]) == KERNEL_OPEN_FILE_KIND_EPOLL;
-                if (query == POLL_QUERY_WAIT && epoll) {
-                    if ((pfds[i].events & (KERNEL_POLLIN | KERNEL_POLLRDNORM)) && kernel_epoll_wait_pending(pinned[i], 0))
-                        *epoll_pending = 1;
-                } else if (query == POLL_QUERY_EPOLL && !epoll) events = (uint16_t)pfds[i].revents;
-                else {
-                    events = kernel_open_file_poll(pinned[i], (uint32_t)(uint16_t)pfds[i].events, NULL)
-                        & ((uint32_t)(uint16_t)pfds[i].events | KERNEL_POLLERR | KERNEL_POLLHUP | KERNEL_POLLNVAL);
-                }
+                uint32_t interest = (uint16_t)pfd->events;
+                events = kernel_open_file_poll(file, interest, NULL)
+                    & (interest | KERNEL_POLLERR | KERNEL_POLLHUP | KERNEL_POLLNVAL);
             }
         }
-        pfds[i].revents = (int16_t)events;
+        pfd->revents = (int16_t)events;
         ready += events != 0U;
     }
     return ready;
@@ -247,59 +241,67 @@ static int core_poll_run(
     struct kernel_open_file_description **snapshot)
 {
     KERNEL_SERVICE_SCOPE_IF(service, 0);
-    struct kernel_open_file_description *stack_pinned[KERNEL_POLL_STACK_CAPACITY];
+    struct poll_active stack_active[KERNEL_POLL_STACK_CAPACITY];
     struct kernel_wait_node stack_nodes[KERNEL_POLL_STACK_CAPACITY];
-
-    struct kernel_open_file_description **pinned = snapshot?snapshot:stack_pinned;
+    struct poll_active *active = stack_active;
     struct kernel_wait_node *nodes = stack_nodes;
-    void *heap_block = 0;
+    void *heap_active = NULL, *heap_nodes = NULL;
     int ready_count = 0;
     int error = 0;
 
     if (nfds > KERNEL_POLL_STACK_CAPACITY) {
-        size_t alloc_size =
-            nfds * (sizeof(*pinned) + (immediate ? 0U : sizeof(*nodes)));
-        enum kernel_heap_status h_status =
-            kernel_heap_allocate(files->heap, alloc_size, &heap_block);
-        if (h_status != KERNEL_HEAP_STATUS_OK) {
-            poll_restore_sigmask(task, saved_mask, mask_modified, 0);
-            return -KERNEL_ENOMEM;
+        uint32_t needed = 0;
+        for (uint32_t i = 0; i < nfds; i++) needed += pfds[i].fd >= 0;
+        if (needed > KERNEL_POLL_STACK_CAPACITY) {
+            if (kernel_heap_allocate(files->heap, needed * sizeof(*active), &heap_active) != KERNEL_HEAP_STATUS_OK) {
+                poll_restore_sigmask(task, saved_mask, mask_modified, 0);
+                return -KERNEL_ENOMEM;
+            }
+            active = heap_active;
         }
-        pinned = (struct kernel_open_file_description **)heap_block;
-        nodes = (struct kernel_wait_node *)((uintptr_t)pinned +
-                                            nfds * sizeof(*pinned));
     }
 
-    /* ppoll still takes its own slot references. Small select calls can
-     * supply the references obtained during descriptor validation. */
-    for (uint32_t i = 0; !snapshot && i < nfds; i++) {
-        pinned[i] = 0;
-        if (pfds[i].fd < 0) continue;
-        int64_t pin_result = 0;
-        if (kernel_files_pin(files, pfds[i].fd, &pinned[i], &pin_result) !=
-                KERNEL_FILES_STATUS_OK || pin_result || !pinned[i]) {
-            pinned[i] = 0;
+    /* Keep the original pollfd positions for copy-out. Only nonnegative
+     * descriptors enter the readiness and wait passes. */
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < nfds; i++) {
+        if (pfds[i].fd < 0) {
+            pfds[i].revents = 0;
             continue;
         }
+        struct poll_active *entry = &active[count++];
+        *entry = (struct poll_active){.pfd = &pfds[i]};
+        if (snapshot) {
+            entry->file = snapshot[i];
+            snapshot[i] = NULL;
+        }
     }
-    if (nfds == 1 && pinned[0] && kernel_open_file_kind(pinned[0]) == KERNEL_OPEN_FILE_KIND_SOCKET) {
-        int result = poll_run_socket(kernel_open_file_socket(pinned[0]), task,
-            pfds, target_monotonic_ns, immediate);
+    if (!snapshot && count) kernel_files_pin_poll(files, active, count);
+    if (count == 1 && active[0].file && kernel_open_file_kind(active[0].file) == KERNEL_OPEN_FILE_KIND_SOCKET) {
+        int result = poll_run_socket(kernel_open_file_socket(active[0].file), task,
+            active[0].pfd, target_monotonic_ns, immediate);
         if (result < 0) error = result;
         else ready_count = result;
         goto finish;
     }
 #if BOAROS_USER_SMP
     /* 先持有真实FD快照，再选择设备执行位置；prepared token期间不迁移。 */
-    for (uint32_t i=0;i<nfds;i++) if (pinned[i] && kernel_open_file_poll_requires_cpu0(pinned[i])) {
+    for (uint32_t i = 0; i < count; i++) if (active[i].file && kernel_open_file_poll_requires_cpu0(active[i].file)) {
         kernel_service_scope_begin(&service);
         break;
     }
 #endif
-    ready_count = poll_snapshot(pfds, pinned, nfds, POLL_QUERY_ALL, 0);
+    ready_count = poll_snapshot(active, count, POLL_QUERY_ALL, 0);
     if (!ready_count && !immediate) {
-        for (uint32_t i=0;i<nfds;i++)
-            if (pinned[i]) kernel_wait_node_init(&nodes[i],task);
+        if (count > KERNEL_POLL_STACK_CAPACITY) {
+            if (kernel_heap_allocate(files->heap, count * sizeof(*nodes), &heap_nodes) != KERNEL_HEAP_STATUS_OK) {
+                error = -KERNEL_ENOMEM;
+                goto finish;
+            }
+            nodes = heap_nodes;
+        }
+        for (uint32_t i = 0; i < count; i++)
+            if (active[i].file) kernel_wait_node_init(&nodes[i], task);
     }
 
     uint64_t effective = 0;
@@ -318,50 +320,46 @@ static int core_poll_run(
             arch_interrupt_restore(saved_intr);
             break;
         }
-        for (uint32_t i = 0; i < nfds; i++) {
-            if (!pinned[i]) continue;
+        for (uint32_t i = 0; i < count; i++) {
+            struct kernel_open_file_description *file = active[i].file;
+            if (!file) continue;
             struct kernel_wait_queue *queue = 0;
-            enum kernel_open_file_kind kind = kernel_open_file_kind(pinned[i]);
+            uint32_t events = (uint16_t)active[i].pfd->events;
+            enum kernel_open_file_kind kind = kernel_open_file_kind(file);
             if (kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
-                queue=kernel_socket_wait_queue(kernel_open_file_socket(pinned[i]));
-                nodes[i].readiness_mask = (uint16_t)pfds[i].events | KERNEL_POLLERR | KERNEL_POLLHUP;
+                queue=kernel_socket_wait_queue(kernel_open_file_socket(file));
+                nodes[i].readiness_mask = events | KERNEL_POLLERR | KERNEL_POLLHUP;
             } else if (kind == KERNEL_OPEN_FILE_KIND_EPOLL)
-                (void)kernel_epoll_wait_pending(pinned[i], &queue);
-            else (void)kernel_open_file_poll(pinned[i], (uint32_t)(uint16_t)pfds[i].events, &queue);
+                (void)kernel_epoll_wait_pending(file, &queue);
+            else (void)kernel_open_file_poll(file, events, &queue);
             if (kind == KERNEL_OPEN_FILE_KIND_SIGNALFD)
-                nodes[i].event_mask=kernel_signal_fd_mask(pinned[i]);
+                nodes[i].event_mask=kernel_signal_fd_mask(file);
             if (queue && kernel_wait_node_bind(queue, &nodes[i], &token) != KERNEL_SCHEDULER_STATUS_OK) {
                 error = -KERNEL_EIO;
                 break;
             }
         }
         int epoll_pending = 0;
-        if (!error) ready_count = poll_snapshot(pfds, pinned, nfds, POLL_QUERY_WAIT, &epoll_pending);
+        if (!error) ready_count = poll_snapshot(active, count, POLL_QUERY_WAIT, &epoll_pending);
         if (!ready_count && !epoll_pending && !error && kernel_wait_park(&token, &reason) != KERNEL_SCHEDULER_STATUS_OK)
             error = -KERNEL_EIO;
         if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
         arch_interrupt_restore(saved_intr);
         if (!error && epoll_pending)
-            ready_count = poll_snapshot(pfds, pinned, nfds, POLL_QUERY_EPOLL, 0);
+            ready_count = poll_snapshot(active, count, POLL_QUERY_EPOLL, 0);
         if (error || ready_count) break;
         if (reason == KERNEL_WAIT_SIGNALLED) { error = -KERNEL_EINTR; break; }
-        if (!epoll_pending) ready_count = poll_snapshot(pfds, pinned, nfds, POLL_QUERY_ALL, 0);
+        if (!epoll_pending) ready_count = poll_snapshot(active, count, POLL_QUERY_ALL, 0);
         if (reason == KERNEL_WAIT_TIMEOUT) break;
     }
 
 finish:
     poll_restore_sigmask(task, saved_mask, mask_modified, error == -KERNEL_EINTR);
 
-    /* Release all pinned OFDs */
-    for (uint32_t i = 0; i < nfds; i++) {
-        if (pinned[i] != 0) {
-            (void)kernel_open_file_release(&pinned[i]);
-        }
-    }
-
-    if (heap_block != 0) {
-        kernel_heap_release(files->heap, heap_block);
-    }
+    for (uint32_t i = 0; i < count; i++)
+        if (active[i].file) (void)kernel_open_file_release(&active[i].file);
+    if (heap_nodes) kernel_heap_release(files->heap, heap_nodes);
+    if (heap_active) kernel_heap_release(files->heap, heap_active);
 
     return error != 0 ? error : ready_count;
 }
