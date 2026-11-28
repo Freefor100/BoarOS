@@ -1134,6 +1134,7 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   lpcb->so_options = pcb->so_options;
   lpcb->boaros_reuseport_uid = pcb->boaros_reuseport_uid;
   lpcb->boaros_reuseport_v6 = pcb->boaros_reuseport_v6;
+  lpcb->boaros_ipv4_mtu_discover = pcb->boaros_ipv4_mtu_discover;
   lpcb->boaros_reuseport_group_id = 0;
   lpcb->netif_idx = pcb->netif_idx;
   lpcb->ttl = pcb->ttl;

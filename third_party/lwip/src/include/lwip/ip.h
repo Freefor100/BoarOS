@@ -87,6 +87,7 @@ extern "C" {
   u8_t ttl;                                \
   u32_t boaros_reuseport_uid;               \
   u8_t boaros_reuseport_v6;                 \
+  u8_t boaros_ipv4_mtu_discover;            \
   uint64_t boaros_reuseport_group_id        \
   /* link layer address resolution hint */ \
   IP_PCB_NETIFHINT

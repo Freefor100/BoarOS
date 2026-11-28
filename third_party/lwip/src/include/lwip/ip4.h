@@ -78,17 +78,39 @@ err_t ip4_output_if(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *des
        u8_t ttl, u8_t tos, u8_t proto, struct netif *netif);
 err_t ip4_output_if_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
        u8_t ttl, u8_t tos, u8_t proto, struct netif *netif);
+
+/* Use Linux's option values. Pbufs carry mode + 1 for socket output. */
+enum boaros_ipv4_pmtudisc {
+  BOAROS_IPV4_PMTUDISC_DONT = 0,
+  BOAROS_IPV4_PMTUDISC_WANT,
+  BOAROS_IPV4_PMTUDISC_DO,
+  BOAROS_IPV4_PMTUDISC_PROBE,
+  BOAROS_IPV4_PMTUDISC_INTERFACE,
+  BOAROS_IPV4_PMTUDISC_OMIT
+};
+u16_t boaros_ipv4_cached_mtu(struct netif *, const ip4_addr_t *, int *);
+void boaros_ipv4_pmtu_update(struct netif *, const ip4_addr_t *, u16_t);
+void boaros_ipv4_pmtu_clear(struct netif *);
+static inline u16_t
+boaros_ipv4_socket_mtu(struct netif *netif, const ip4_addr_t *dest, u8_t mode, int *locked)
+{
+  if (netif->boaros_ipv4_pmtu_count && mode < BOAROS_IPV4_PMTUDISC_PROBE)
+    return boaros_ipv4_cached_mtu(netif, dest, locked);
+  return netif->mtu;
+}
 #if BOAROS_USER_SMP
+#define BOAROS_IPV4_PATH_CHECKSUM 0x01U
+#define BOAROS_IPV4_PATH_DF 0x02U
 struct boaros_ipv4_path {
   struct netif *interface;
   uint64_t generation;
   ip4_addr_t source, destination;
   struct eth_addr link_source, link_destination;
   u16_t mtu;
-  u8_t bound_if, checksum;
+  u8_t bound_if, tx_flags;
 };
 void boaros_ipv4_path_resolve(struct boaros_ipv4_path *, struct netif *,
-                              const ip4_addr_t *, const ip4_addr_t *, u8_t);
+                              const ip4_addr_t *, const ip4_addr_t *, u8_t, u8_t, u8_t);
 err_t boaros_ipv4_output_resolved(const struct boaros_ipv4_path *, struct pbuf *, u8_t proto, u8_t ttl, u8_t tos, int more);
 #endif
 #if LWIP_NETIF_USE_HINTS

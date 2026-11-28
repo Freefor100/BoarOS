@@ -137,7 +137,7 @@
 
 /* Forward declarations.*/
 static err_t tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb,
-                                struct netif *netif, struct netif **batch);
+                                struct netif *netif, u16_t ipv4_mtu, struct netif **batch);
 static err_t tcp_output_control_segment_netif(const struct tcp_pcb *pcb, struct pbuf *p,
                                               const ip_addr_t *src, const ip_addr_t *dst,
                                               struct netif *netif, int use_resolved_path);
@@ -169,10 +169,11 @@ tcp_path4_current(const struct tcp_pcb *pcb)
 #endif
 
 static struct netif *
-tcp_output_route(struct tcp_pcb *pcb, int choose_source)
+tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
 {
 #if BOAROS_USER_SMP
   if (tcp_path4_current(pcb)) {
+    if (ipv4_mtu) *ipv4_mtu = pcb->boaros_path4.mtu;
     return pcb->boaros_path4.interface;
   }
 #endif
@@ -181,6 +182,9 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source)
   if (!netif) {
     return NULL;
   }
+  if (ipv4_mtu && IP_IS_V4(&pcb->remote_ip))
+    *ipv4_mtu = boaros_ipv4_socket_mtu(netif, ip_2_ip4(&pcb->remote_ip),
+                                      BOAROS_IPV4_PMTUDISC_WANT, NULL);
   if (choose_source && ip_addr_isany(&pcb->local_ip)) {
     const ip_addr_t *source = ip_netif_get_local_ip(netif, &pcb->remote_ip);
     if (!source) {
@@ -202,7 +206,8 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source)
       };
     } else {
       boaros_ipv4_path_resolve(&pcb->boaros_path4, netif, ip_2_ip4(&pcb->local_ip),
-                              ip_2_ip4(&pcb->remote_ip), pcb->netif_idx);
+                               ip_2_ip4(&pcb->remote_ip), pcb->netif_idx, pcb->boaros_ipv4_mtu_discover,
+                               IP_PROTO_TCP);
     }
   }
 #endif
@@ -212,7 +217,7 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source)
 /* Both data and control segments are checksummed before reaching this point. */
 static err_t
 tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
-              const ip_addr_t *src, const ip_addr_t *dst, u16_t *path_mtu,
+              const ip_addr_t *src, const ip_addr_t *dst, u16_t ipv4_mtu, u16_t *path_mtu,
               struct netif **batch)
 {
 #if BOAROS_USER_SMP
@@ -266,6 +271,7 @@ tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
   if (split) netif->boaros_link_defer = &defer;
   if (pcb) {
     NETIF_SET_HINTS(netif, LWIP_CONST_CAST(struct netif_hint*, &(pcb->netif_hints)));
+    p->boaros_ipv4_tx_mode = pcb->boaros_ipv4_mtu_discover + 1;
   }
   err_t result = ip_output_if(p, src, dst, pcb ? pcb->ttl : TCP_TTL,
                               pcb ? pcb->tos : 0, IP_PROTO_TCP, netif);
@@ -275,7 +281,7 @@ tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
   /* Route and neighbor state are already protected during IP output. */
   u16_t mtu = 0;
   if (path_mtu && result == ERR_OK)
-    mtu = IP_IS_V6(dst) ? nd6_get_destination_mtu(ip_2_ip6(dst), netif) : netif->mtu;
+    mtu = IP_IS_V6(dst) ? nd6_get_destination_mtu(ip_2_ip6(dst), netif) : ipv4_mtu;
 #endif
   if (result == ERR_OK && defer.submit) {
 #if BOAROS_USER_SMP
@@ -290,6 +296,7 @@ tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
     if (path_mtu) *path_mtu = mtu;
   }
 #else
+  LWIP_UNUSED_ARG(ipv4_mtu);
   LWIP_UNUSED_ARG(path_mtu);
 #endif
   return result;
@@ -1661,15 +1668,22 @@ tcp_build_wnd_scale_option(u32_t *opts)
 }
 #endif
 
-/* Re-evaluate IPv6 PMTU for queued and retransmitted data. A router's
+/* Re-evaluate PMTU for queued and retransmitted data. A router's
  * changed MTU must not strand segments made before the advertisement. */
 static int tcp_output_segment_busy(const struct tcp_seg *seg);
 static err_t
-tcp_ipv6_resize_head(struct tcp_pcb *pcb, struct netif *netif)
+tcp_resize_head(struct tcp_pcb *pcb, struct netif *netif, u16_t ipv4_mtu)
 {
   struct tcp_seg *head = pcb->unsent;
-  if (head && head->len && IP_IS_V6(&pcb->remote_ip)) {
-    u16_t mss = tcp_eff_send_mss_netif(pcb->mss,netif,&pcb->remote_ip);
+  if (head && head->len) {
+    u16_t mss;
+    if (IP_IS_V6(&pcb->remote_ip)) {
+      mss = tcp_eff_send_mss_netif(pcb->mss, netif, &pcb->remote_ip);
+    } else {
+      if (!ipv4_mtu || ipv4_mtu >= pcb->mss + IP_HLEN + TCP_HLEN) return ERR_OK;
+      if (ipv4_mtu <= IP_HLEN + TCP_HLEN) return ERR_RTE;
+      mss = ipv4_mtu - IP_HLEN - TCP_HLEN;
+    }
     u16_t options = LWIP_TCP_OPT_LENGTH_SEGMENT(head->flags,pcb);
     if (mss <= options) return ERR_RTE;
     mss -= options;
@@ -1704,9 +1718,9 @@ boaros_lwip_tcp_pool_output_pending(const struct tcp_pcb *pcb)
 }
 
 static inline err_t
-tcp_prepare_output_head(struct tcp_pcb *pcb, struct netif *netif, u32_t wnd)
+tcp_prepare_output_head(struct tcp_pcb *pcb, struct netif *netif, u16_t ipv4_mtu, u32_t wnd)
 {
-  err_t err = tcp_ipv6_resize_head(pcb, netif);
+  err_t err = tcp_resize_head(pcb, netif, ipv4_mtu);
   if (err != ERR_OK || !(pcb->flags & TF_FIN)) return err;
   struct tcp_seg *head = pcb->unsent;
   /* The peer can consume the whole tail now, then open its window for FIN. */
@@ -1782,12 +1796,13 @@ tcp_output(struct tcp_pcb *pcb)
                  lwip_ntohl(seg->tcphdr->seqno), pcb->lastack));
   }
 
-  netif = tcp_output_route(pcb, 1);
+  u16_t ipv4_mtu = 0;
+  netif = tcp_output_route(pcb, 1, &ipv4_mtu);
   if (netif == NULL) {
     return ERR_RTE;
   }
 
-  err = tcp_prepare_output_head(pcb, netif, wnd);
+  err = tcp_prepare_output_head(pcb, netif, ipv4_mtu, wnd);
   if (err != ERR_OK) return err;
   seg = pcb->unsent;
 
@@ -1855,7 +1870,7 @@ tcp_output(struct tcp_pcb *pcb)
       TCPH_SET_FLAG(seg->tcphdr, TCP_ACK);
     }
 
-    err = tcp_output_segment(seg, pcb, netif, &batch);
+    err = tcp_output_segment(seg, pcb, netif, ipv4_mtu, &batch);
     if (err != ERR_OK) {
       /* segment could not be sent, for whatever reason */
       tcp_set_flags(pcb, TF_NAGLEMEMERR);
@@ -1925,7 +1940,7 @@ tcp_output(struct tcp_pcb *pcb)
     } else {
       tcp_seg_free(seg);
     }
-    err = tcp_prepare_output_head(pcb, netif, wnd);
+    err = tcp_prepare_output_head(pcb, netif, ipv4_mtu, wnd);
     if (err != ERR_OK) return err;
     seg = pcb->unsent;
   }
@@ -1980,7 +1995,7 @@ tcp_output_segment_busy(const struct tcp_seg *seg)
  */
 static err_t
 tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif,
-                   struct netif **batch)
+                   u16_t ipv4_mtu, struct netif **batch)
 {
   err_t err;
   u16_t len;
@@ -2157,7 +2172,7 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
   } else
 #endif
   {
-    err = tcp_ip_output(pcb, seg->p, netif, &pcb->local_ip, &pcb->remote_ip, path_mtu, batch);
+    err = tcp_ip_output(pcb, seg->p, netif, &pcb->local_ip, &pcb->remote_ip, ipv4_mtu, path_mtu, batch);
   }
 
 #if TCP_CHECKSUM_ON_COPY
@@ -2549,7 +2564,7 @@ tcp_output_control_segment_netif(const struct tcp_pcb *pcb, struct pbuf *p,
       *ack_batch = NULL;
     }
 #endif
-    err = tcp_ip_output(pcb, p, netif, src, dst, NULL, NULL);
+    err = tcp_ip_output(pcb, p, netif, src, dst, 0, NULL, NULL);
   }
 
 #if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING
@@ -2716,7 +2731,7 @@ tcp_send_empty_ack(struct tcp_pcb *pcb)
   LWIP_DEBUGF(TCP_OUTPUT_DEBUG,
               ("tcp_output: sending ACK for %"U32_F"\n", pcb->rcv_nxt));
 #if BOAROS_USER_SMP
-  struct netif *netif = tcp_output_route(pcb, 0);
+  struct netif *netif = tcp_output_route(pcb, 0, NULL);
   if (netif) {
     err = tcp_output_control_segment_netif(pcb, p, &pcb->local_ip, &pcb->remote_ip, netif, 1);
   } else {

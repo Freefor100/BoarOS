@@ -104,7 +104,7 @@ enum kernel_files_status kernel_files_ioctl(
                 *linux_result=-KERNEL_EFAULT;
         }
     } else if (description->kind==KERNEL_OPEN_FILE_KIND_SOCKET && command==UINT32_C(0x541b)) {
-        int32_t bytes=kernel_socket_tcp_readable_bytes(kernel_open_file_socket(description));
+        int32_t bytes=kernel_socket_readable_bytes(kernel_open_file_socket(description));
         if (bytes<0) *linux_result=bytes;
         else {
             size_t copied=0;

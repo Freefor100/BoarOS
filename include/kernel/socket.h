@@ -120,6 +120,7 @@ int kernel_socket_preserves_messages(const struct kernel_socket *socket);
 int kernel_socket_is_stream(const struct kernel_socket *socket);
 int kernel_socket_is_seqpacket(const struct kernel_socket *socket);
 int kernel_socket_is_udp(const struct kernel_socket *socket);
+int kernel_socket_is_ipv4_raw(const struct kernel_socket *socket);
 /* Linux SEQPACKET checks pending error/connection before SCM interpretation. */
 int kernel_socket_prepare_send(struct kernel_socket *socket);
 #if BOAROS_USER_SMP
@@ -150,7 +151,7 @@ int kernel_socket_write_unix(struct kernel_open_file_description **pin_owner,
     uint64_t count, uint32_t flags, int *user_fault, struct kernel_socket_message *message);
 void kernel_socket_abort_write(struct kernel_socket_write_request *request);
 int kernel_socket_is_tcp(const struct kernel_socket *socket);
-int kernel_socket_tcp_readable_bytes(struct kernel_socket *socket);
+int kernel_socket_readable_bytes(struct kernel_socket *socket);
 int kernel_socket_tcp_receive_control(struct kernel_socket *, uint32_t flags);
 void kernel_socket_stream_begin(struct kernel_socket_write_request *request,
     struct kernel_open_file_description **pin_owner);
@@ -284,7 +285,9 @@ enum kernel_socket_option {
     KERNEL_SOCKET_KEEPIDLE, KERNEL_SOCKET_KEEPINTVL, KERNEL_SOCKET_KEEPCNT,
     KERNEL_SOCKET_BROADCAST, KERNEL_SOCKET_IPV4_TTL, KERNEL_SOCKET_MULTICAST_TTL,
     KERNEL_SOCKET_IPV6_MULTICAST_HOPS, KERNEL_SOCKET_IPV6_MULTICAST_LOOP, KERNEL_SOCKET_IPV6_MULTICAST_ALL,
-    KERNEL_SOCKET_SNDBUFFORCE, KERNEL_SOCKET_IPV4_MULTICAST_LOOP, KERNEL_SOCKET_IPV4_MULTICAST_ALL,
+    KERNEL_SOCKET_SNDBUFFORCE, KERNEL_SOCKET_RCVBUFFORCE,
+    KERNEL_SOCKET_IPV4_HDRINCL, KERNEL_SOCKET_IPV4_MTU_DISCOVER, KERNEL_SOCKET_IPV4_MTU,
+    KERNEL_SOCKET_IPV4_MULTICAST_LOOP, KERNEL_SOCKET_IPV4_MULTICAST_ALL,
     KERNEL_SOCKET_IPV4_PKTINFO, KERNEL_SOCKET_IPV4_RECVTTL, KERNEL_SOCKET_IPV4_RECVERR,
 };
 /* Linux TCP_INFO ABI through snd_wnd (232 bytes). */

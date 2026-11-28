@@ -206,6 +206,7 @@ pbuf_init_alloced_pbuf(struct pbuf *p, void *payload, u16_t tot_len, u16_t len, 
   p->type_internal = (u8_t)type;
   p->flags = flags;
   p->ref = 1;
+  p->boaros_ipv4_tx_mode = 0;
   p->storage_refs = 1;
   p->if_idx = NETIF_NO_INDEX;
   p->allocation_prefix = 0;

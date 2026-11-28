@@ -351,6 +351,7 @@ netif_add(struct netif *netif,
 #endif /* LWIP_IPV6 */
   NETIF_SET_CHECKSUM_CTRL(netif, NETIF_CHECKSUM_ENABLE_ALL);
   netif->mtu = 0;
+  netif->boaros_ipv4_pmtu_count = 0;
   netif->flags = 0;
   netif->boaros_link_defer = NULL;
   netif->boaros_link_submit = NULL;
@@ -518,6 +519,7 @@ netif_do_set_ipaddr(struct netif *netif, const ip4_addr_t *ipaddr, ip_addr_t *ol
     mib2_remove_ip4(netif);
     mib2_remove_route_ip4(0, netif);
     /* set new IP address to netif */
+    boaros_ipv4_pmtu_clear(netif);
 #if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
 #endif
@@ -594,6 +596,7 @@ netif_do_set_netmask(struct netif *netif, const ip4_addr_t *netmask, ip_addr_t *
 #endif
     mib2_remove_route_ip4(0, netif);
     /* set new netmask to netif */
+    boaros_ipv4_pmtu_clear(netif);
 #if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
 #endif
@@ -653,6 +656,7 @@ netif_do_set_gw(struct netif *netif, const ip4_addr_t *gw, ip_addr_t *old_gw)
 {
   /* address is actually being changed? */
   if (ip4_addr_eq(gw, netif_ip4_gw(netif)) == 0) {
+    boaros_ipv4_pmtu_clear(netif);
 #if LWIP_NETIF_EXT_STATUS_CALLBACK
     LWIP_ASSERT("invalid pointer", old_gw != NULL);
     ip_addr_copy(*old_gw, *netif_ip_gw4(netif));
@@ -823,6 +827,7 @@ netif_remove(struct netif *netif)
   netif_invoke_ext_callback(netif, LWIP_NSC_NETIF_REMOVED, NULL);
 
 #if LWIP_IPV4
+  boaros_ipv4_pmtu_clear(netif);
   if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
     netif_do_ip_addr_changed(netif_ip_addr4(netif), NULL);
   }
@@ -1012,6 +1017,9 @@ netif_set_down(struct netif *netif)
   LWIP_ERROR("netif_set_down: invalid netif", netif != NULL, return);
 
   if (netif->flags & NETIF_FLAG_UP) {
+#if LWIP_IPV4
+    boaros_ipv4_pmtu_clear(netif);
+#endif
 #if LWIP_NETIF_EXT_STATUS_CALLBACK
     {
       netif_ext_callback_args_t args;
@@ -1125,6 +1133,9 @@ netif_set_link_down(struct netif *netif)
   LWIP_ERROR("netif_set_link_down: invalid netif", netif != NULL, return);
 
   if (netif->flags & NETIF_FLAG_LINK_UP) {
+#if LWIP_IPV4
+    boaros_ipv4_pmtu_clear(netif);
+#endif
 #if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
 #endif

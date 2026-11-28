@@ -804,6 +804,12 @@ ipfrag_free_pbuf_custom(struct pbuf *p)
 err_t
 ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest)
 {
+  return boaros_ip4_frag(p, netif, dest, netif->mtu, 0);
+}
+
+err_t
+boaros_ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest, u16_t mtu, int loopback)
+{
   struct pbuf *rambuf;
 #if !LWIP_NETIF_TX_SINGLE_PBUF
   struct pbuf *newpbuf;
@@ -812,7 +818,7 @@ ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest)
 #endif
   struct ip_hdr *original_iphdr;
   struct ip_hdr *iphdr;
-  const u16_t nfb = (u16_t)((netif->mtu - IP_HLEN) / 8);
+  const u16_t nfb = (u16_t)((mtu - IP_HLEN) / 8);
   u16_t left, fragsize;
   u16_t ofo;
   int last;
@@ -838,7 +844,8 @@ ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest)
 
   while (left) {
     /* Fill this fragment */
-    fragsize = LWIP_MIN(left, (u16_t)(nfb * 8));
+    last = left <= mtu - IP_HLEN;
+    fragsize = last ? left : (u16_t)(nfb * 8);
 
 #if LWIP_NETIF_TX_SINGLE_PBUF
     rambuf = pbuf_alloc(PBUF_IP, fragsize, PBUF_RAM);
@@ -914,8 +921,6 @@ ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest)
 #endif /* LWIP_NETIF_TX_SINGLE_PBUF */
 
     /* Correct header */
-    last = (left <= netif->mtu - IP_HLEN);
-
     /* Set new offset and MF flag */
     tmp = (IP_OFFMASK & (ofo));
     if (!last || mf_set) {
@@ -934,7 +939,14 @@ ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest)
     /* No need for separate header pbuf - we allowed room for it in rambuf
      * when allocated.
      */
-    netif->output(netif, rambuf, dest);
+    err_t error;
+#if ENABLE_LOOPBACK
+    if (loopback) error = netif_loop_output(netif, rambuf);
+    else
+#else
+    LWIP_UNUSED_ARG(loopback);
+#endif
+    error = netif->output(netif, rambuf, dest);
     IPFRAG_STATS_INC(ip_frag.xmit);
 
     /* Unfortunately we can't reuse rambuf - the hardware may still be
@@ -945,6 +957,10 @@ ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest)
      */
 
     pbuf_free(rambuf);
+    if (error != ERR_OK) {
+      MIB2_STATS_INC(mib2.ipfragfails);
+      return error;
+    }
     left = (u16_t)(left - fragsize);
     ofo = (u16_t)(ofo + nfb);
   }

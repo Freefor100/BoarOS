@@ -95,6 +95,8 @@ struct pbuf_custom_ref {
 #endif /* !LWIP_NETIF_TX_SINGLE_PBUF */
 
 err_t ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest);
+err_t boaros_ip4_frag(struct pbuf *p, struct netif *netif, const ip4_addr_t *dest,
+                      u16_t mtu, int loopback);
 #endif /* IP_FRAG */
 
 #ifdef __cplusplus

@@ -480,6 +480,7 @@ raw_sendto_if_src(struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
       /* chain header q in front of given pbuf p */
       pbuf_chain(q, p);
     }
+    q->boaros_ipv4_tx_mode = p->boaros_ipv4_tx_mode;
     /* { first pbuf q points to header pbuf } */
     LWIP_DEBUGF(RAW_DEBUG, ("raw_sendto: added header pbuf %p before given pbuf %p\n", (void *)q, (void *)p));
   } else {

@@ -62,6 +62,107 @@ static void loopback_up(void)
     CHECK(!close(fd));
 }
 
+static void udp_fionread(int family)
+{
+    int receiver = socket(family, SOCK_DGRAM, 0);
+    int sender = socket(family, SOCK_DGRAM, 0);
+    CHECK(receiver >= 0 && sender >= 0);
+    union {
+        struct sockaddr generic;
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } address = {0};
+    socklen_t size;
+    if (family == AF_INET) {
+        address.v4.sin_family = AF_INET;
+        address.v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        size = sizeof(address.v4);
+    } else {
+        address.v6.sin6_family = AF_INET6;
+        address.v6.sin6_addr = in6addr_loopback;
+        size = sizeof(address.v6);
+    }
+    CHECK(!bind(receiver, &address.generic, size));
+    CHECK(!getsockname(receiver, &address.generic, &size));
+    CHECK(!connect(sender, &address.generic, size));
+
+    int length = -1;
+    CHECK(!ioctl(receiver, FIONREAD, &length) && length == 0);
+    CHECK(send(sender, "one", 3, 0) == 3);
+    CHECK(send(sender, "", 0, 0) == 0);
+    CHECK(send(sender, "second", 6, 0) == 6);
+    struct pollfd ready = {.fd = receiver, .events = POLLIN};
+    CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    ERROR(ioctl(receiver, FIONREAD, bad), EFAULT);
+    CHECK(!ioctl(receiver, FIONREAD, &length) && length == 3);
+    char data[8];
+    CHECK(recv(receiver, data, 1, MSG_PEEK) == 1 && data[0] == 'o');
+    CHECK(!ioctl(receiver, FIONREAD, &length) && length == 3);
+    CHECK(recv(receiver, data, sizeof(data), 0) == 3 && !memcmp(data, "one", 3));
+    CHECK(!ioctl(receiver, FIONREAD, &length) && length == 0);
+    CHECK(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    CHECK(recv(receiver, data, sizeof(data), 0) == 0);
+    CHECK(!ioctl(receiver, FIONREAD, &length) && length == 6);
+    CHECK(recv(receiver, data, sizeof(data), 0) == 6 && !memcmp(data, "second", 6));
+    CHECK(!ioctl(receiver, FIONREAD, &length) && length == 0);
+    CHECK(!close(sender) && !close(receiver));
+}
+
+static void receive_buffer_force(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(fd >= 0);
+    int value = 1 << 20;
+    CHECK(!opt_set(fd, SOL_SOCKET, SO_RCVBUFFORCE, &value, sizeof(value)));
+    CHECK(integer(fd, SOL_SOCKET, SO_RCVBUF) == value * 2);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t address_size = sizeof(address);
+    CHECK(!bind(fd, (struct sockaddr *)&address, address_size));
+    CHECK(!getsockname(fd, (struct sockaddr *)&address, &address_size));
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender >= 0 && !connect(sender, (struct sockaddr *)&address, address_size));
+    /* Before the first read, queue more payload than the ordinary BoarOS limit. */
+    static unsigned char payload[9000];
+    for (unsigned i = 0; i < 12; ++i) {
+        payload[0] = i;
+        CHECK(send(sender, payload, sizeof(payload), 0) == sizeof(payload));
+    }
+    for (unsigned i = 0; i < 12; ++i) {
+        CHECK(recv(fd, payload, sizeof(payload), MSG_DONTWAIT) == sizeof(payload));
+        CHECK(payload[0] == i);
+    }
+    CHECK(!close(sender));
+    socklen_t size = sizeof(value);
+    ERROR(opt_get(fd, SOL_SOCKET, SO_RCVBUFFORCE, &value, &size), ENOPROTOOPT);
+    value = INT_MAX;
+    CHECK(!opt_set(fd, SOL_SOCKET, SO_RCVBUFFORCE, &value, sizeof(value)));
+    CHECK(integer(fd, SOL_SOCKET, SO_RCVBUF) == INT_MAX - 1);
+    value = 1;
+    CHECK(!opt_set(fd, SOL_SOCKET, SO_RCVBUF, &value, sizeof(value)));
+    int minimum = integer(fd, SOL_SOCKET, SO_RCVBUF);
+    value = -1;
+    CHECK(!opt_set(fd, SOL_SOCKET, SO_RCVBUFFORCE, &value, sizeof(value)));
+    CHECK(integer(fd, SOL_SOCKET, SO_RCVBUF) == minimum);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        struct { uint32_t version; int32_t pid; } header = {.version = 0x20080522U};
+        struct { uint32_t effective, permitted, inheritable; } data[2];
+        CHECK(!syscall(SYS_capget, &header, data));
+        data[0].effective &= ~(1U << 12); /* CAP_NET_ADMIN */
+        CHECK(!syscall(SYS_capset, &header, data));
+        ERROR(opt_set(fd, SOL_SOCKET, SO_RCVBUFFORCE, &value, 3), EINVAL);
+        ERROR(opt_set(fd, SOL_SOCKET, SO_RCVBUFFORCE, bad, sizeof(value)), EFAULT);
+        ERROR(opt_set(fd, SOL_SOCKET, SO_RCVBUFFORCE, &value, sizeof(value)), EPERM);
+        CHECK(integer(fd, SOL_SOCKET, SO_RCVBUF) == minimum);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!close(fd));
+}
+
 static void scalar_options(void)
 {
     for (unsigned kind = 0; kind < 3; kind++) {
@@ -337,10 +438,13 @@ static void tcp_message_options(void)
     size = sizeof(address);
     CHECK(!bind(listener, (struct sockaddr *)&address, size) && !listen(listener, 1));
     CHECK(!getsockname(listener, (struct sockaddr *)&address, &size));
+    int receive_buffer = 1 << 20;
+    CHECK(!opt_set(listener, SOL_SOCKET, SO_RCVBUFFORCE, &receive_buffer, sizeof(receive_buffer)));
     int sender = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(sender >= 0 && !connect(sender, (struct sockaddr *)&address, size));
     int receiver = accept(listener, NULL, NULL);
     CHECK(receiver >= 0 && integer(receiver, SOL_SOCKET, SO_OOBINLINE) == 1);
+    CHECK(integer(receiver, SOL_SOCKET, SO_RCVBUF) == receive_buffer * 2);
 
     char byte = 'x';
     struct iovec data = {&byte, 1};
@@ -563,6 +667,11 @@ int main(void)
 {
     page_size = (size_t)sysconf(_SC_PAGESIZE); CHECK(page_size >= 4096);
     loopback_up();
+    udp_fionread(AF_INET);
+    udp_fionread(AF_INET6);
+    puts("IPV4 ABI PASS udp-fionread");
+    receive_buffer_force();
+    puts("IPV4 ABI PASS receive-buffer-force");
     scalar_options();
     tcp_message_options();
     udp_error_queue();
