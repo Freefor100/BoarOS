@@ -514,6 +514,8 @@ void kernel_wait_backend_quiesce(void)
     while(notify_queue.borrows)CHECK(!pthread_cond_wait(&remote_changed,&remote_gate));
     CHECK(!pthread_mutex_unlock(&remote_gate));
 }
+enum kernel_scheduler_status kernel_scheduler_yield_current(void)
+{ abort(); }
 uint64_t kernel_time_monotonic_ns(void) { return clock_ns; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t time, uint64_t *out)
 { *out = time; return KERNEL_TIME_STATUS_OK; }
@@ -1284,12 +1286,37 @@ static void udp_loopback_payload(void)
         CHECK(pbuf_copy_partial(inline_payload,data,sizeof(data),0)==sizeof(data) && !memcmp(data,"now",3));
         CHECK(!loop->loop_first && wakes==wakes_after_reads && (kernel_socket_poll(receiver,NULL)&KERNEL_POLLIN));
         if (ip_headroom) for (unsigned i=0;i<28;i++) CHECK(ip_headroom[i]==0xa5);
+        if (!ipv6) {
+            uint32_t receive_limit=receiver->rx_limit;
+            receiver->rx_limit=8;
+            CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(data),0,&address,1,NULL));
+            struct pbuf *queued_payload=request.protocol_payload;
+            CHECK(!pbuf_add_header(queued_payload,28));
+            unsigned char *queued_headroom=queued_payload->payload;
+            memset(queued_headroom,0xa5,28);
+            CHECK(!pbuf_remove_header(queued_payload,28));
+            CHECK(kernel_socket_packet_write(&request,NULL,NULL,"new",NULL,NULL)==sizeof(data));
+            CHECK(receiver->packets_head->payload==inline_payload &&
+                receiver->packets_tail->payload==queued_payload && !loop->loop_first);
+            for (unsigned i=0;i<28;i++) CHECK(queued_headroom[i]==0xa5);
+            CHECK(request.progressed & SOCKET_WRITE_RECEIVER_BACKLOG);
+            CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(data),0,&address,1,NULL));
+            CHECK(kernel_socket_packet_write(&request,NULL,NULL,"drop",NULL,NULL)==sizeof(data));
+            CHECK(receiver->packets_tail->payload==queued_payload &&
+                !(request.progressed & SOCKET_WRITE_RECEIVER_BACKLOG));
+            receiver->rx_limit=receive_limit;
+        }
         struct kernel_open_file_description *read_pin=(void *)receiver;
         struct kernel_socket_read_request read={0};
         CHECK(kernel_socket_reserve_read(receiver,NULL,&read,&read_pin,sizeof(data),0,NULL)==sizeof(data));
         kernel_socket_copy_read(&read,0,data,sizeof(data));
         CHECK(kernel_socket_finish_read(&read,0)==sizeof(data) && !memcmp(data,"now",3));
         CHECK(!receiver->retired_head && wakes==wakes_after_reads);
+        if (!ipv6) {
+            CHECK(kernel_socket_reserve_read(receiver,NULL,&read,&read_pin,sizeof(data),0,NULL)==sizeof(data));
+            kernel_socket_copy_read(&read,0,data,sizeof(data));
+            CHECK(kernel_socket_finish_read(&read,0)==sizeof(data) && !memcmp(data,"new",3));
+        }
 
         CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(data),0,&address,1,NULL));
         CHECK(kernel_socket_packet_write(&request,NULL,NULL,"end",NULL,NULL)==sizeof(data));
@@ -1343,7 +1370,7 @@ static void udp_receive_queue(void)
     char first;
     kernel_socket_copy_read(&request,0,&first,1);
     CHECK(first=='a' && kernel_socket_finish_read(&request,0)==1 && !socket->rx_bytes);
-    retire_received(socket);
+    CHECK(!socket->retired_head);
 
     unsigned allocated=heap_allocations;
     struct pbuf *payload=pbuf_alloc(PBUF_RAW,0,PBUF_RAM);
