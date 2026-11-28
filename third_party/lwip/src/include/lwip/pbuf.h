@@ -297,6 +297,9 @@ struct pbuf *boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, str
 void boaros_lwip_pbuf_retire_tcp_storage(struct tcp_pcb *);
 #endif
 struct pbuf *pbuf_alloc_reference(void *payload, u16_t length, pbuf_type type);
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+struct pbuf *boaros_lwip_pbuf_alloc_loopback_ack(void);
+#endif
 #if LWIP_SUPPORT_CUSTOM_PBUF
 struct pbuf *pbuf_alloced_custom(pbuf_layer l, u16_t length, pbuf_type type,
                                  struct pbuf_custom *p, void *payload_mem,

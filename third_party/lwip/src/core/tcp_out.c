@@ -2369,12 +2369,11 @@ tcp_rexmit_fast(struct tcp_pcb *pcb)
 static struct pbuf *
 tcp_output_alloc_header_common(u32_t ackno, u16_t optlen, u16_t datalen,
                         u32_t seqno_be /* already in network byte order */,
-                        u16_t src_port, u16_t dst_port, u8_t flags, u16_t wnd)
+                        u16_t src_port, u16_t dst_port, u8_t flags, u16_t wnd, struct pbuf *p)
 {
   struct tcp_hdr *tcphdr;
-  struct pbuf *p;
 
-  p = pbuf_alloc(PBUF_IP, TCP_HLEN + optlen + datalen, PBUF_RAM);
+  if (p == NULL) p = pbuf_alloc(PBUF_IP, TCP_HLEN + optlen + datalen, PBUF_RAM);
   if (p != NULL) {
     LWIP_ASSERT("check that first pbuf can hold struct tcp_hdr",
                 (p->len >= TCP_HLEN + optlen));
@@ -2399,19 +2398,18 @@ tcp_output_alloc_header_common(u32_t ackno, u16_t optlen, u16_t datalen,
  * @param optlen length of header-options
  * @param datalen length of tcp data to reserve in pbuf
  * @param seqno_be seqno in network byte order (big-endian)
+ * @param p optional buffer reserved for the complete TCP header
  * @return pbuf with p->payload being the tcp_hdr
  */
 static struct pbuf *
 tcp_output_alloc_header(struct tcp_pcb *pcb, u16_t optlen, u16_t datalen,
-                        u32_t seqno_be /* already in network byte order */)
+                        u32_t seqno_be /* already in network byte order */, struct pbuf *p)
 {
-  struct pbuf *p;
-
   LWIP_ASSERT("tcp_output_alloc_header: invalid pcb", pcb != NULL);
 
   p = tcp_output_alloc_header_common(pcb->rcv_nxt, optlen, datalen,
     seqno_be, pcb->local_port, pcb->remote_port, TCP_ACK,
-    TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd)));
+    TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd)), p);
   if (p != NULL) {
     /* If we're sending a packet, update the announced right window edge */
     pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_ann_wnd;
@@ -2577,7 +2575,7 @@ tcp_rst_common(const struct tcp_pcb *pcb, u32_t seqno, u32_t ackno,
 #endif
 
   p = tcp_output_alloc_header_common(ackno, optlen, 0, lwip_htonl(seqno), local_port,
-    remote_port, TCP_RST | TCP_ACK, wnd);
+    remote_port, TCP_RST | TCP_ACK, wnd, NULL);
   if (p == NULL) {
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_rst: could not allocate memory for pbuf\n"));
     return NULL;
@@ -2686,7 +2684,15 @@ tcp_send_empty_ack(struct tcp_pcb *pcb)
   }
 #endif
 
-  p = tcp_output_alloc_header(pcb, optlen, 0, lwip_htonl(pcb->snd_nxt));
+  p = NULL;
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+  if (pcb->boaros_loopback && pcb->state == ESTABLISHED && !optlen &&
+      IP_IS_V4(&pcb->remote_ip) && !boaros_lwip_parallel_enabled() &&
+      (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == netif_get_index(netif_get_loopif()))) {
+    p = boaros_lwip_pbuf_alloc_loopback_ack();
+  }
+#endif
+  p = tcp_output_alloc_header(pcb, optlen, 0, lwip_htonl(pcb->snd_nxt), p);
   if (p == NULL) {
     /* let tcp_fasttmr retry sending this ACK */
     tcp_set_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
@@ -2747,7 +2753,7 @@ tcp_keepalive(struct tcp_pcb *pcb)
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_keepalive: tcp_ticks %"U32_F"   pcb->tmr %"U32_F" pcb->keep_cnt_sent %"U16_F"\n",
                           tcp_ticks, pcb->tmr, (u16_t)pcb->keep_cnt_sent));
 
-  p = tcp_output_alloc_header(pcb, optlen, 0, lwip_htonl(pcb->snd_nxt - 1));
+  p = tcp_output_alloc_header(pcb, optlen, 0, lwip_htonl(pcb->snd_nxt - 1), NULL);
   if (p == NULL) {
     LWIP_DEBUGF(TCP_DEBUG,
                 ("tcp_keepalive: could not allocate memory for pbuf\n"));
@@ -2811,7 +2817,7 @@ tcp_zero_window_probe(struct tcp_pcb *pcb)
   /* we want to send one seqno: either FIN or data (no options) */
   len = is_fin ? 0 : 1;
 
-  p = tcp_output_alloc_header(pcb, optlen, len, seg->tcphdr->seqno);
+  p = tcp_output_alloc_header(pcb, optlen, len, seg->tcphdr->seqno, NULL);
   if (p == NULL) {
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_zero_window_probe: no memory for pbuf\n"));
     return ERR_MEM;
