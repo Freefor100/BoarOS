@@ -96,6 +96,8 @@ void riscv_smp_test_disk_config(struct kernel_heap *backend_heap,struct kernel_b
 { disk_backend_heap=backend_heap; disk_backend=block; }
 #endif
 static uint64_t old_pages[3], before_retire, background_count, background_begin;
+static uint64_t dormant_pages[5];
+static unsigned dormant_teardown;
 static struct {
     uint64_t pc, cause, address, return_pc, return_sp, old_kernel_sp, old_user_sp;
     unsigned armed, caught;
@@ -205,6 +207,21 @@ void __wrap_riscv_trap_dispatch(struct riscv_trap_frame *frame)
 long __real_sbi_remote_sfence(uint64_t, uint64_t, uint64_t, uint64_t);
 long __wrap_sbi_remote_sfence(uint64_t mask, uint64_t base, uint64_t address, uint64_t size)
 {
+    if (!kernel_cpu_current()->logical_id && dormant_teardown == 1 &&
+        !address && size == UINT64_MAX) {
+        uint64_t hart = riscv_smp_cpu(1)->hardware_id;
+        require(hart - base < 64U && (mask & (UINT64_C(1) << (hart - base))),
+            "mm-ASID-dormant-hart-target");
+        for (unsigned i = 0; i < 5; i++) {
+            uint32_t refs;
+            require(!physical_page_reference_count(&arena, dormant_pages[i], &refs) &&
+                refs == 1, "mm-ASID-dormant-owner-before-RFENCE");
+        }
+        uint64_t *root;
+        require(!physical_page_resolve(&arena, dormant_pages[0], (void **)&root) &&
+            !root[DATA >> 30], "mm-ASID-dormant-table-detached-before-RFENCE");
+        dormant_teardown = 2;
+    }
     if (fence_armed && (kernel_task_current() == actors[0].task
 #if BOAROS_MM_SHARED_TEST
         || (shared_stage && kernel_task_current() == shared_remover.task)
@@ -891,7 +908,21 @@ static void prepare_mm(void)
         kernel_mm_create(&parent, &space) == KERNEL_MM_STATUS_OK &&
         kernel_mm_vma_enable(&parent, &heap) == KERNEL_MM_STATUS_OK &&
         kernel_mm_brk_initialize(&parent, 0x10000, 0x80000000) == KERNEL_MM_STATUS_OK, "mm-private-record");
+    uint64_t parent_context;
+    uintptr_t irq = arch_interrupt_save();
+    unsigned asid_count = riscv_sv39_asid_count[0];
+    riscv_sv39_asid_count[0] = 0; /* Exercise the zero-ASID switch on this CPU. */
+    require(!kernel_mm_context(&parent, &parent_context) &&
+        !kernel_mm_activate(&parent, kernel_context) && riscv_sv39_current_satp() == parent_context &&
+        !kernel_mm_activate(NULL, kernel_context) && riscv_sv39_current_satp() == kernel_context,
+        "mm-Sv39-ASID-zero-fallback");
+    riscv_sv39_asid_count[0] = asid_count;
+    arch_interrupt_restore(irq);
     require(kernel_mm_activate(&parent, kernel_context) == KERNEL_MM_STATUS_OK, "mm-initial-activate");
+    require(!!(riscv_sv39_current_satp() & RISCV_SV39_SATP_ASID_MASK) == !!asid_count,
+        "mm-Sv39-ASID-selection");
+    if (asid_count)
+        virt_uart_puts("BoarOS: MM SMP hardware ASID selected\n");
     uint64_t address;
     require(kernel_mm_mmap_anonymous(&parent, DATA, BOAROS_PAGE_SIZE, KERNEL_MM_READ | KERNEL_MM_WRITE,
         KERNEL_MM_MAP_FIXED
@@ -936,10 +967,175 @@ static void prepare_mm(void)
     arch_interrupt_restore(construction_irq);
 #endif
 }
+static void asid_case_create(struct kernel_mm *mm,
+    const struct riscv_sv39_page_table *template, uint64_t value)
+{
+    struct riscv_sv39_user_space space = {0};
+    require(!riscv_sv39_user_space_init(&space, &arena, template) &&
+        !kernel_mm_create(mm, &space), "mm-ASID-case-root");
+    if (!value) return;
+    uint64_t address;
+    size_t copied;
+    require(!kernel_mm_vma_enable(mm, &heap) &&
+        !kernel_mm_brk_initialize(mm, 0x10000, 0x80000000) &&
+        !kernel_mm_mmap_anonymous(mm, DATA, BOAROS_PAGE_SIZE,
+            KERNEL_MM_READ | KERNEL_MM_WRITE, KERNEL_MM_MAP_FIXED, &address),
+        "mm-ASID-case-vma");
+    uintptr_t irq = arch_interrupt_save();
+    require(!kernel_mm_activate(mm, scheduler.kernel_context) &&
+        !kernel_copy_to_user(mm, DATA, &value, sizeof(value), &copied) &&
+        copied == sizeof(value), "mm-ASID-case-initial-data");
+    require(!kernel_mm_activate(NULL, scheduler.kernel_context), "mm-ASID-case-initial-root-left");
+    arch_interrupt_restore(irq);
+}
+
+struct asid_visit {
+    struct kernel_mm *first, *second;
+    uint64_t kernel_context;
+    uint64_t tag;
+    unsigned readonly;
+};
+
+struct asid_borrow_visit {
+    const struct kernel_mm *mm;
+    uint64_t kernel_context;
+    unsigned borrowed, release;
+};
+
+static void asid_case_borrow(void *argument)
+{
+    struct asid_borrow_visit *visit = argument;
+    uintptr_t irq = arch_interrupt_save();
+    require(!kernel_mm_activate(visit->mm, visit->kernel_context) &&
+        mm_smp_load(DATA) == 2 &&
+        !kernel_mm_activate_for_task(NULL, visit->kernel_context),
+        "mm-ASID-kernel-borrow-publication");
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    require(!cpu->active_mm_record && cpu->borrowed_mm_allocator == &arena,
+        "mm-ASID-borrow-only-root-and-record");
+    __atomic_store_n(&visit->borrowed, 1U, __ATOMIC_RELEASE);
+    uint64_t end = riscv_time_read() + UINT64_C(50000000);
+    while (!__atomic_load_n(&visit->release, __ATOMIC_ACQUIRE))
+        require((int64_t)(riscv_time_read() - end) < 0, "mm-ASID-borrow-release");
+    require(!kernel_mm_activate(NULL, visit->kernel_context) && !cpu->borrowed_mm_allocator,
+        "mm-ASID-borrowed-root-left");
+    arch_interrupt_restore(irq);
+}
+
+static void asid_case_visit(void *argument)
+{
+    struct asid_visit *visit = argument;
+    uintptr_t irq = arch_interrupt_save();
+    require(!kernel_mm_activate(visit->first, visit->kernel_context) &&
+        mm_smp_load(DATA) == 1, "mm-ASID-refill-first-root");
+    uint64_t tag = riscv_sv39_current_satp() & RISCV_SV39_SATP_ASID_MASK;
+    require(tag && (!visit->tag || tag == visit->tag), "mm-ASID-reentry-tag");
+    visit->tag = tag;
+    if (!visit->readonly) {
+        require(!kernel_mm_activate(visit->second, visit->kernel_context) &&
+            (riscv_sv39_current_satp() & RISCV_SV39_SATP_ASID_MASK) == tag &&
+            mm_smp_load(DATA) == 2, "mm-ASID-recycled-tag-second-root");
+        require(!kernel_mm_activate(visit->first, visit->kernel_context) &&
+            mm_smp_load(DATA) == 1, "mm-ASID-recycled-tag-first-root");
+    } else {
+        unsigned cpu = kernel_cpu_current()->logical_id;
+        probes[cpu].pc = (uintptr_t)mm_smp_store_pc;
+        probes[cpu].cause = RISCV_SCAUSE_STORE_PAGE_FAULT;
+        probes[cpu].address = DATA;
+        probes[cpu].caught = 0;
+        probes[cpu].armed = 1;
+        mm_smp_store(DATA, 3);
+        require(probes[cpu].caught, "mm-ASID-dormant-write-revoked");
+        probes[cpu].armed = 0;
+    }
+    require(!kernel_mm_activate(NULL, visit->kernel_context) &&
+        riscv_sv39_current_satp() == visit->kernel_context, "mm-ASID-dormant-root-left");
+    arch_interrupt_restore(irq);
+}
+
+static void asid_case(void *unused)
+{
+    (void)unused;
+    unsigned target = cpu_count - 1U;
+    unsigned asids = riscv_sv39_asid_count[target];
+    if (!asids) return;
+    uint64_t baseline_pages = physical_page_available(&arena);
+    struct riscv_sv39_page_table template = {
+        .allocator = &arena, .root_address = template_page, .state = RISCV_SV39_STATE_ACTIVE,
+    };
+    struct kernel_mm first = {0}, second = {0};
+    asid_case_create(&first, &template, 1);
+    for (unsigned i = 1; i < asids; i++) {
+        struct kernel_mm empty = {0};
+        asid_case_create(&empty, &template, 0);
+        require(!kernel_mm_release(&empty), "mm-ASID-unused-identity-return");
+    }
+    asid_case_create(&second, &template, 2);
+    struct asid_visit visit = {.first = &first, .second = &second,
+        .kernel_context = scheduler.kernel_context};
+    struct kernel_thread_join join = {0};
+    require(!kernel_thread_create_joinable_mask(asid_case_visit, &visit, &join, 1U << target),
+        "mm-ASID-visit-create");
+    kernel_thread_join(&join);
+    struct kernel_mm_concurrency_state state;
+    kernel_mm_get_concurrency_state(&first, &state);
+    require(!state.active_cpus, "mm-ASID-dormant-state");
+    uint64_t fences = kernel_cpu_current()->rfence_requests;
+    require(!kernel_mm_mprotect(&first, DATA, BOAROS_PAGE_SIZE, KERNEL_MM_READ) &&
+        kernel_cpu_current()->rfence_requests == fences + target,
+        "mm-ASID-dormant-permission-RFENCE");
+    visit.readonly = 1;
+    require(!kernel_thread_create_joinable_mask(asid_case_visit, &visit, &join, 1U << target),
+        "mm-ASID-reenter-create");
+    kernel_thread_join(&join);
+
+    uint64_t context, *entries;
+    struct kernel_mm_mapping mapping;
+    require(!kernel_mm_context(&first, &context) && !kernel_mm_lookup(&first, DATA, &mapping),
+        "mm-ASID-dormant-mapping");
+    dormant_pages[0] = (context & ((UINT64_C(1) << 44U) - 1U)) << 12;
+    require(!physical_page_resolve(&arena, dormant_pages[0], (void **)&entries),
+        "mm-ASID-dormant-root");
+    dormant_pages[1] = (entries[DATA >> 30] >> 10) << 12;
+    require(!physical_page_resolve(&arena, dormant_pages[1], (void **)&entries),
+        "mm-ASID-dormant-middle-table");
+    dormant_pages[2] = (entries[(DATA >> 21) & 511] >> 10) << 12;
+    dormant_pages[3] = mapping.physical_address;
+    dormant_pages[4] = first.record_page_address;
+    dormant_teardown = target;
+    require(!kernel_mm_release(&first) && (!target || dormant_teardown == 2),
+        "mm-ASID-dormant-final-target");
+    dormant_teardown = 0;
+    if (target) {
+        require(!kernel_mm_context(&second, &context), "mm-ASID-borrow-root-context");
+        uint64_t root = (context & ((UINT64_C(1) << 44U) - 1U)) << 12;
+        uint64_t record = second.record_page_address;
+        struct asid_borrow_visit borrow = {.mm = &second, .kernel_context = visit.kernel_context};
+        require(!kernel_thread_create_joinable_mask(asid_case_borrow, &borrow, &join, 1U << target),
+            "mm-ASID-borrow-create");
+        wait_flag(&borrow.borrowed, "mm-ASID-borrow-await");
+        require(!kernel_mm_release(&second), "mm-ASID-borrow-remote-MM-destroy");
+        uint32_t root_refs, record_refs;
+        require(!physical_page_reference_count(&arena, root, &root_refs) && root_refs == 1 &&
+            !physical_page_reference_count(&arena, record, &record_refs) && record_refs == 1,
+            "mm-ASID-borrow-two-pins-survive-destroy");
+        __atomic_store_n(&borrow.release, 1U, __ATOMIC_RELEASE);
+        kernel_thread_join(&join);
+    } else require(!kernel_mm_release(&second), "mm-ASID-second-release");
+    require(physical_page_available(&arena) == baseline_pages, "mm-ASID-dormant-owners-return");
+    virt_uart_puts("BoarOS: MM SMP ASID slot reuse, dormant permissions and retirement passed\n");
+}
+
 static void execute(void *unused)
 {
     (void)unused;
     if (root_mode) return;
+    if (!BOAROS_SMP_NEGATIVE) {
+        struct kernel_thread_join join = {0};
+        require(!kernel_thread_create_joinable_worker(asid_case, NULL, &join, 0),
+            "mm-ASID-CPU0-controller-create");
+        kernel_thread_join(&join);
+    }
 #if BOAROS_MM_DISK_TEST
     uint64_t work_start=riscv_time_read(),work_end;
 #endif

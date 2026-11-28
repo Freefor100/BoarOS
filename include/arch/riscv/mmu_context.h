@@ -9,6 +9,12 @@ static inline void riscv_mmu_context_write(uint64_t value)
 { __asm__ volatile("csrw satp, %0" :: "r"(value) : "memory"); }
 static inline void riscv_mmu_flush_all(void)
 { __asm__ volatile("sfence.vma zero, zero" ::: "memory"); }
+static inline void riscv_mmu_flush_asid(unsigned asid)
+{
+    /* A register containing zero selects ASID 0. The x0 operand would
+     * select all address spaces and include global translations. */
+    __asm__ volatile("sfence.vma zero, %0" : "+r"(asid) :: "memory");
+}
 static inline void riscv_mmu_flush_address(uint64_t address)
 { __asm__ volatile("sfence.vma %0, zero" :: "r"(address) : "memory"); }
 static inline void riscv_mmu_flush_kernel_range(uint64_t address, uint64_t size)

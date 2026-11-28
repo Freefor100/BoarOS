@@ -2632,17 +2632,8 @@ static void tcp_receive_train_contract(int multicores)
     puts("PASS TCP receive train: wire accounting, original copy-fault boundary, bad checksum and per-frame filter");
 }
 
-static void queue_loopback_train_frame(const struct tcp_pcb *pcb, uint32_t seq,
-    const unsigned char *data, u16_t bytes, int split_view)
+static void queue_loopback_tcp_frame(const struct tcp_pcb *pcb, struct pbuf *frame)
 {
-    struct pbuf *frame = tcp_train_test_packet(pcb, seq, data, bytes, 0);
-    if (split_view) {
-        pbuf_realloc(frame, TCP_HLEN + bytes - 1);
-        struct pbuf *last = pbuf_alloc(PBUF_RAW, 1, PBUF_RAM);
-        CHECK(last);
-        *(unsigned char *)last->payload = data[bytes - 1];
-        pbuf_cat(frame, last);
-    }
     CHECK(!pbuf_add_header(frame, IP_HLEN));
     struct ip_hdr *network = frame->payload;
     IPH_VHL_SET(network, 4, 5);
@@ -2654,6 +2645,20 @@ static void queue_loopback_train_frame(const struct tcp_pcb *pcb, uint32_t seq,
     IPH_CHKSUM_SET(network, inet_chksum(network, IP_HLEN));
     CHECK(netif_loop_output(loopback_netif(), frame) == ERR_OK);
     pbuf_free(frame);
+}
+
+static void queue_loopback_train_frame(const struct tcp_pcb *pcb, uint32_t seq,
+    const unsigned char *data, u16_t bytes, int split_view)
+{
+    struct pbuf *frame = tcp_train_test_packet(pcb, seq, data, bytes, 0);
+    if (split_view) {
+        pbuf_realloc(frame, TCP_HLEN + bytes - 1);
+        struct pbuf *last = pbuf_alloc(PBUF_RAW, 1, PBUF_RAM);
+        CHECK(last);
+        *(unsigned char *)last->payload = data[bytes - 1];
+        pbuf_cat(frame, last);
+    }
+    queue_loopback_tcp_frame(pcb, frame);
 }
 
 static void tcp_loopback_train_contract(void)
@@ -2784,6 +2789,119 @@ static void tcp_ack_receive_batch(void)
     kernel_socket_destroy(listener);
     CHECK(!heap_live);
     puts("PASS TCP ACK receive batch retains per-ACK congestion accounting");
+}
+
+static struct {
+    unsigned calls;
+    struct { u16_t credit; tcpwnd_size_t window; uint32_t received; } events[7];
+} loopback_ack_observation;
+
+static err_t observe_loopback_ack(void *context, struct tcp_pcb *pcb, u16_t credit)
+{
+    struct kernel_socket *socket = context;
+    unsigned i = loopback_ack_observation.calls++;
+    CHECK(i < LWIP_ARRAYSIZE(loopback_ack_observation.events));
+    loopback_ack_observation.events[i].credit = credit;
+    loopback_ack_observation.events[i].window = pcb->snd_wnd;
+    loopback_ack_observation.events[i].received = socket->rx_bytes;
+    return tcp_data_sent(socket, pcb, credit);
+}
+
+static void queue_loopback_ack(const struct tcp_pcb *pcb, u32_t seq, u32_t ack,
+                               u16_t wnd, const char *body, u16_t length)
+{
+    struct pbuf *frame = tcp_train_test_packet(pcb, seq, body, length, 0);
+    struct tcp_hdr *tcp = frame->payload;
+    tcp->ackno = lwip_htonl(ack);
+    tcp->wnd = lwip_htons(wnd);
+    tcp->chksum = 0;
+    tcp->chksum = ip_chksum_pseudo(frame, IP_PROTO_TCP, frame->tot_len,
+                                  &pcb->remote_ip, &pcb->local_ip);
+    queue_loopback_tcp_frame(pcb, frame);
+}
+
+static void queue_loopback_control_ack(struct tcp_pcb *peer, u32_t seq, u32_t ack,
+                                       tcpwnd_size_t window)
+{
+    u32_t saved_snd_nxt = peer->snd_nxt, saved_rcv_nxt = peer->rcv_nxt;
+    u32_t saved_right_edge = peer->rcv_ann_right_edge;
+    tcpwnd_size_t saved_window = peer->rcv_ann_wnd;
+    peer->snd_nxt = seq;
+    peer->rcv_nxt = ack;
+    peer->rcv_ann_wnd = window;
+    CHECK(tcp_send_empty_ack(peer) == ERR_OK);
+    CHECK(loopback_netif()->loop_last->boaros_loopback_transfer == BOAROS_LOOPBACK_QUEUED);
+    peer->snd_nxt = saved_snd_nxt;
+    peer->rcv_nxt = saved_rcv_nxt;
+    peer->rcv_ann_right_edge = saved_right_edge;
+    peer->rcv_ann_wnd = saved_window;
+}
+
+static void tcp_loopback_ack_receive_batch(void)
+{
+    struct kernel_socket *listener = NULL, *client = NULL, *server = NULL;
+    connected_pair(&listener, &client, &server);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *loop = loopback_netif();
+    struct tcp_pcb *pcb = client->tcp;
+    tcpwnd_size_t window = pcb->snd_wnd;
+    u16_t wire_window = TCPWND16(window);
+#if LWIP_WND_SCALE
+    wire_window = TCPWND16(window >> pcb->snd_scale);
+#endif
+    u16_t bytes = 256;
+    u16_t initial_credit = tcp_sndbuf(pcb);
+    u32_t start = pcb->lastack, seq = pcb->rcv_nxt;
+    u32_t segments = pcb->boaros_segs_in;
+    CHECK(!loop->loop_first && wire_window && window >= 6U*bytes);
+    pcb->cwnd = 6U*bytes;
+    tcp_nagle_disable(pcb);
+    tcp_sent(pcb, observe_loopback_ack);
+
+    /* Queue input first so this budget handles only the fixture's inbound
+     * frames. tcp_output below puts six real segments on the unacked list. */
+    queue_loopback_control_ack(server->tcp, seq, start + bytes, window);
+    queue_loopback_control_ack(server->tcp, seq, start + 2U*bytes, window);
+    queue_loopback_control_ack(server->tcp, seq, start + 2U*bytes, window);
+    queue_loopback_control_ack(server->tcp, seq, start + 3U*bytes, 0);
+    queue_loopback_control_ack(server->tcp, seq, start + 4U*bytes, window);
+    queue_loopback_control_ack(server->tcp, seq, start + 5U*bytes, window);
+    queue_loopback_ack(pcb, seq, start + 4U*bytes, wire_window, "x", 1);
+    queue_loopback_control_ack(server->tcp, seq + 1, start + 6U*bytes, window);
+    unsigned char payload[256] = {0};
+    for (unsigned i = 0; i < 6; i++) {
+        CHECK(tcp_write(pcb, payload, bytes, TCP_WRITE_FLAG_COPY) == ERR_OK);
+        CHECK(tcp_output(pcb) == ERR_OK);
+    }
+    CHECK(pcb->snd_nxt == start + 6U*bytes && !pcb->unsent && pcb->unacked);
+    CHECK(netif_poll_budget(loop, 3) == 3);
+    CHECK(pcb->lastack == start + 2U*bytes && pcb->dupacks == 1 &&
+          loopback_ack_observation.calls == 2);
+    CHECK(netif_poll_budget(loop, 5) == 5);
+    CHECK(loopback_ack_observation.calls == 6);
+    for (unsigned i = 0; i < 6; i++) {
+        CHECK(loopback_ack_observation.events[i].credit == bytes);
+    }
+    CHECK(loopback_ack_observation.events[0].window == window &&
+          loopback_ack_observation.events[1].window == window);
+    CHECK(loopback_ack_observation.events[2].window == 0);
+    CHECK(loopback_ack_observation.events[3].window == window &&
+          !loopback_ack_observation.events[4].received &&
+          loopback_ack_observation.events[5].received == 1);
+    CHECK(pcb->lastack == start + 6U*bytes && !pcb->unacked &&
+          tcp_sndbuf(pcb) == initial_credit && pcb->boaros_segs_in == segments + 8);
+    CHECK(client->rx_bytes == 1 && pbuf_get_at(client->packets_head->payload, 0) == 'x');
+
+    tcp_abandon(client->tcp, 0);
+    tcp_abandon(server->tcp, 0);
+    netif_poll_all();
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(client);
+    kernel_socket_destroy(listener);
+    CHECK(!heap_live);
+    puts("PASS loopback TCP ACK receive batch returns credit in window and data order");
 }
 
 static struct tcp_pcb *close_to_timewait(struct kernel_socket *client, struct kernel_socket *server)
@@ -6736,6 +6854,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "serial-loopback-credit")) serial_loopback_receive_credit();
     else if (!strcmp(argv[1], "serial-tcp-credit")) serial_tcp_receive_credit();
     else if (!strcmp(argv[1], "tcp-ack-batch")) tcp_ack_receive_batch();
+    else if (!strcmp(argv[1], "tcp-loopback-ack-batch")) tcp_loopback_ack_receive_batch();
     else if (!strcmp(argv[1], "tcp-serial-train")) tcp_receive_train_contract(0);
     else if (!strcmp(argv[1], "tcp-loopback-train")) tcp_loopback_train_contract();
 #if BOAROS_USER_SMP

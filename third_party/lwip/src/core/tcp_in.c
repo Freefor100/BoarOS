@@ -110,6 +110,49 @@ static void tcp_timewait_input(struct tcp_input_state *rx, struct tcp_pcb *pcb);
 
 static int tcp_input_delayed_close(struct tcp_input_state *rx, struct tcp_pcb *pcb);
 
+static int
+tcp_input_notify_sent(struct tcp_input_state *rx, struct tcp_pcb *pcb)
+{
+  if (rx->recv_acked > 0) {
+    err_t err;
+#if LWIP_WND_SCALE
+    /* The ACK count can exceed the width of a single sent callback. */
+    u32_t acked = rx->recv_acked;
+    while (acked > 0) {
+      u16_t credit = (u16_t)LWIP_MIN(acked, 0xffffu);
+      acked -= credit;
+      TCP_EVENT_SENT(pcb, credit, err);
+      if (err == ERR_ABRT) return 0;
+    }
+#else
+    TCP_EVENT_SENT(pcb, rx->recv_acked, err);
+    if (err == ERR_ABRT) return 0;
+#endif
+    rx->recv_acked = 0;
+  }
+  return 1;
+}
+
+static void
+tcp_input_try_output(struct tcp_pcb *pcb)
+{
+#ifdef LWIP_HOOK_TCP_OUTPUT_PENDING
+  LWIP_HOOK_TCP_OUTPUT_PENDING(pcb);
+#else
+  tcp_output(pcb);
+#endif
+}
+
+static void
+tcp_input_activity(struct tcp_pcb *pcb)
+{
+  if ((pcb->flags & TF_RXCLOSED) == 0) {
+    pcb->tmr = tcp_ticks;
+  }
+  pcb->keep_cnt_sent = 0;
+  pcb->persist_probe = 0;
+}
+
 #if LWIP_TCP_SACK_OUT
 static void tcp_add_sack(struct tcp_pcb *pcb, u32_t left, u32_t right);
 static void tcp_remove_sacks_lt(struct tcp_pcb *pcb, u32_t seq);
@@ -598,26 +641,7 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
         /* If the application has registered a "sent" function to be
            called when new send buffer space is available, we call it
            now. */
-        if (rx->recv_acked > 0) {
-          u16_t acked16;
-#if LWIP_WND_SCALE
-          /* recv_acked is u32_t but the sent callback only takes a u16_t,
-             so we might have to call it multiple times. */
-          u32_t acked = rx->recv_acked;
-          while (acked > 0) {
-            acked16 = (u16_t)LWIP_MIN(acked, 0xffffu);
-            acked -= acked16;
-#else
-          {
-            acked16 = rx->recv_acked;
-#endif
-            TCP_EVENT_SENT(pcb, (u16_t)acked16, err);
-            if (err == ERR_ABRT) {
-              goto aborted;
-            }
-          }
-          rx->recv_acked = 0;
-        }
+        if (!tcp_input_notify_sent(rx, pcb)) goto aborted;
         if (tcp_input_delayed_close(rx, pcb)) {
           goto aborted;
         }
@@ -696,12 +720,7 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
         if (tcp_input_delayed_close(rx, pcb)) {
           goto aborted;
         }
-        /* Try to send something out. */
-#ifdef LWIP_HOOK_TCP_OUTPUT_PENDING
-        LWIP_HOOK_TCP_OUTPUT_PENDING(pcb);
-#else
-        tcp_output(pcb);
-#endif
+        tcp_input_try_output(pcb);
 #if TCP_INPUT_DEBUG
 #if TCP_DEBUG
         tcp_debug_print_state(pcb->state);
@@ -1046,6 +1065,73 @@ tcp_serial_data_offer(struct pbuf *p,struct netif *inp,const ip_addr_t *src,
 #endif
 }
 
+#if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING && \
+    !defined(LWIP_HOOK_TCP_INPACKET_PCB)
+/* IP already accepted this local packet. The loopback queue adopted it from
+ * the TCP control builder, so no payload or TCP receive options are pending. */
+static int __attribute__((noinline))
+tcp_input_loopback_ack(struct pbuf *p, struct netif *inp,
+                       const ip_addr_t *src, const ip_addr_t *dst)
+{
+  const struct tcp_hdr *header = p->payload;
+  if (p->len != TCP_HLEN || p->ref != 1 || p->next ||
+      header->_hdrlen_rsvd_flags != lwip_htons((5U << 12) | TCP_ACK) ||
+      inp != netif_get_loopif() || ip_current_netif() != inp ||
+      !IP_IS_V4(src) || !IP_IS_V4(dst) ||
+      !ip4_addr_isloopback(ip_2_ip4(src)) || !ip4_addr_isloopback(ip_2_ip4(dst)) ||
+      boaros_lwip_parallel_enabled() || !boaros_lwip_raw_input_idle()) {
+    return 0;
+  }
+#if CHECKSUM_CHECK_TCP
+  IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_TCP) {
+    return 0;
+  }
+#endif
+
+  struct tcp_input_state rx;
+  rx.inp = inp;
+  rx.src = src;
+  rx.dst = dst;
+  rx.tcphdr = p->payload;
+  struct tcp_pcb *pcb = tcp_input_active(&rx, 1);
+  if (!pcb || pcb->state != ESTABLISHED || pcb->refused_data ||
+      !boaros_lwip_tcp_socket_unfiltered(pcb)) {
+    return 0;
+  }
+  rx.seqno = lwip_ntohl(header->seqno);
+  rx.ackno = lwip_ntohl(header->ackno);
+  if (rx.seqno != pcb->rcv_nxt || !TCP_SEQ_BETWEEN(rx.ackno, pcb->lastack, pcb->snd_nxt)) {
+    return 0;
+  }
+
+  rx.tcphdr->wnd = lwip_ntohs(header->wnd);
+  rx.ack_count = 0;
+  rx.data_count = 0;
+  rx.tcplen = 0;
+  rx.flags = TCP_ACK;
+  rx.recv_acked = 0;
+  rx.recv_flags = 0;
+  TCP_STATS_INC(tcp.recv);
+  MIB2_STATS_INC(mib2.tcpinsegs);
+#ifdef BOAROS_LWIP_TCP_INFO
+  pcb->boaros_segs_in++;
+#endif
+  LWIP_ASSERT_CORE_LOCKED();
+  LWIP_ASSERT("TCP input must not recurse into its own owner", !tcp_input_pcb);
+  tcp_input_pcb = pcb;
+  tcp_input_flags = &rx.recv_flags;
+  tcp_input_activity(pcb);
+  tcp_receive(&rx, pcb);
+  int live = tcp_input_notify_sent(&rx, pcb) && !tcp_input_delayed_close(&rx, pcb);
+  tcp_input_pcb = NULL;
+  tcp_input_flags = NULL;
+  if (live) tcp_input_try_output(pcb);
+  pbuf_free(p);
+  LWIP_ASSERT("tcp_input: tcp_pcbs_sane()", tcp_pcbs_sane());
+  return 1;
+}
+#endif
+
 void
 tcp_input(struct pbuf *p, struct netif *inp)
 {
@@ -1064,6 +1150,13 @@ tcp_input(struct pbuf *p, struct netif *inp)
     }
     boaros_lwip_tcp_ack_batch_flush();
   }
+#if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING && \
+    !defined(LWIP_HOOK_TCP_INPACKET_PCB)
+  if (p->boaros_loopback_transfer == BOAROS_LOOPBACK_ACK_BATCHED && p->tot_len == TCP_HLEN &&
+      network_length == IP_HLEN && tcp_input_loopback_ack(p, inp, src, dst)) {
+    return;
+  }
+#endif
   tcp_input_on(p, inp, ip_current_netif(), src, dst, NULL, network, network_length, NULL, 0, NULL, 0, 0, 0);
 }
 
@@ -1351,12 +1444,7 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
     return ERR_OK;
   }
 
-  if ((pcb->flags & TF_RXCLOSED) == 0) {
-    /* Update the PCB (in)activity timer unless rx is closed (see tcp_shutdown) */
-    pcb->tmr = tcp_ticks;
-  }
-  pcb->keep_cnt_sent = 0;
-  pcb->persist_probe = 0;
+  tcp_input_activity(pcb);
 
   tcp_parseopt(rx, pcb);
 

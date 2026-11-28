@@ -924,6 +924,7 @@ static void kernel_main_high(void)
     if (sv39_status != RISCV_SV39_STATUS_OK) {
         shutdown_for_sv39_error(sv39_status);
     }
+    riscv_sv39_asid_init(0);
     virt_uart_use_kernel_mapping();
 
     page_status = physical_page_allocator_bind_access(

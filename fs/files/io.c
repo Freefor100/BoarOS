@@ -1808,11 +1808,10 @@ static int tcp_write_user_batch(struct kernel_mm *mm,
         }
         const void *data=(const unsigned char *)batch->pins[index].page+(address&BOAROS_PAGE_MASK);
         struct kernel_socket_write_segment *last=segments?&batch->segments[segments-1]:NULL;
-        uintptr_t page_address=(uintptr_t)batch->pins[index].page;
-        /* Adjacent iovecs in one pinned page share a protocol fragment too. */
-        if (last && (uintptr_t)last->data>=page_address &&
-            (uintptr_t)last->data-page_address<BOAROS_PAGE_SIZE &&
-            (const unsigned char *)last->data+last->size==data) last->size+=(uint32_t)length;
+        /* Source pages stay pinned through COPY. Contiguous kernel addresses
+         * can share a fragment across page boundaries. */
+        if (last && (uintptr_t)last->data+last->size==(uintptr_t)data)
+            last->size+=(uint32_t)length;
         else {
             if (segments==limit) break;
             batch->segments[segments++]=(struct kernel_socket_write_segment){data,(uint32_t)length};

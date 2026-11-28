@@ -9,6 +9,7 @@
 #include <kernel/mm_retire.h>
 #include <kernel/mm_prepare.h>
 #include <kernel/mm_leaf.h>
+#include <kernel/cpu_config.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -16,6 +17,8 @@
 #define RISCV_SV39_PAGE_SIZE_4K UINT64_C(0x1000)
 #define RISCV_SV39_PAGE_SIZE_2M UINT64_C(0x200000)
 #define RISCV_SV39_USER_LIMIT (UINT64_C(1) << 38U)
+#define RISCV_SV39_SATP_ASID_SHIFT 44U
+#define RISCV_SV39_SATP_ASID_MASK (UINT64_C(0xffff) << RISCV_SV39_SATP_ASID_SHIFT)
 /* Boot publishes the intersection for the harts that will execute userspace. */
 extern unsigned riscv_mmu_svvptc;
 extern unsigned riscv_mmu_cboz64;
@@ -66,6 +69,7 @@ struct riscv_sv39_user_space {
     uint32_t table_pages;
     uint32_t leaf_pages;
     uint32_t protected_pages;
+    uint32_t asid_residency; /* Live fields: hart history and teardown publication. */
     uint64_t peak_resident_pages;
     uint32_t cow_pages;
     uint64_t cow_copies;
@@ -75,6 +79,13 @@ struct riscv_sv39_user_space {
     uint64_t protect_global_flushes;
     enum riscv_sv39_user_space_state state;
 };
+
+static inline uint32_t riscv_sv39_asid_resident_harts(
+    const struct riscv_sv39_user_space *space)
+{
+    return __atomic_load_n(&space->asid_residency, __ATOMIC_SEQ_CST) &
+        ((UINT32_C(1) << BOAROS_MAX_CPUS) - 1U);
+}
 
 struct riscv_sv39_mapping {
     uint64_t physical_address;
@@ -140,8 +151,26 @@ enum riscv_sv39_status riscv_sv39_kernel_window_unmap(
 
 uint64_t riscv_sv39_current_satp(void);
 
+/* Root identity used by the scheduler and MM; hardware tag belongs to a hart. */
+static inline uint64_t riscv_sv39_current_context(void)
+{ return riscv_sv39_current_satp() & ~RISCV_SV39_SATP_ASID_MASK; }
+
 /* Only Bare or Sv39 with ASID 0 is accepted. */
 enum riscv_sv39_status riscv_sv39_switch_satp(uint64_t satp);
+
+#if defined(__riscv)
+/* Probe once on each hart with its kernel root installed, before scheduling. */
+void riscv_sv39_asid_init(unsigned logical);
+extern unsigned riscv_sv39_asid_count[BOAROS_MAX_CPUS];
+/* Caller pins next's MM and keeps interrupts disabled through the switch. */
+void riscv_sv39_switch_user_context(uint64_t root, uint64_t identity,
+    uint64_t generation, unsigned logical);
+enum riscv_sv39_status riscv_sv39_switch_kernel_context(uint64_t root,
+    unsigned logical);
+void riscv_sv39_note_asid_residency(struct riscv_sv39_user_space *, unsigned logical);
+void riscv_sv39_release_borrowed_asid(const struct riscv_sv39_user_space *,
+    uint64_t identity, unsigned logical);
+#endif
 
 /* The user-space object and kernel table must use the same allocator. */
 enum riscv_sv39_status riscv_sv39_user_space_init(

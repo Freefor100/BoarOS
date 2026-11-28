@@ -21,7 +21,7 @@
 #define arch_mmu_secret_page_supported riscv_sv39_secret_page_supported
 #define arch_mmu_secret_page_protect riscv_sv39_secret_page_protect
 #define arch_mmu_secret_page_restore riscv_sv39_secret_page_restore
-#define arch_mmu_current_context riscv_sv39_current_satp
+#define arch_mmu_current_context riscv_sv39_current_context
 #define arch_mmu_mapping riscv_sv39_mapping
 #define arch_mmu_status riscv_sv39_status
 #define arch_mmu_user_discard_owned_page riscv_sv39_user_discard_owned_page

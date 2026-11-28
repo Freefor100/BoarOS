@@ -237,6 +237,7 @@ void riscv_smp_secondary_high(void)
     kernel_cpu_secondary_attach(cpu, (uintptr_t)state->stack,
                                (uintptr_t)state->stack + sizeof(state->stack));
     riscv_hwprobe_initialize(cpu->logical_id, hart_features[cpu->logical_id], common_features, timebase);
+    riscv_sv39_asid_init(cpu->logical_id);
     riscv_hwprobe_measure_scalar(cpu->logical_id, hwprobe_allocator, timebase);
     if (!riscv_vector_check_hart()) riscv_smp_fail("incompatible-vector-VLEN", -1);
     uintptr_t mask = 0x6000U, clean = 0x4000U;
@@ -258,6 +259,7 @@ void riscv_smp_secondary_high(void)
             if (cpu->borrowed_mm_allocator &&
                 kernel_mm_activate(NULL,cpu->borrowed_mm_kernel_context))
                 riscv_smp_fail("stop-root-owner",-1);
+            riscv_mmu_flush_all();
             __atomic_store_n(&cpu->state, KERNEL_CPU_QUIESCING, __ATOMIC_RELEASE);
             asm volatile("csrw sie, zero" ::: "memory");
             (void)riscv_timer_stop();

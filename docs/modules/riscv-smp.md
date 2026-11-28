@@ -44,7 +44,7 @@ sequenceDiagram
 - **单页热点排布与缓存行隔离**：静态控制对象 `boot_cpu`、`kernel_wait_domain` 与调度器控制结构按序排布在静态 BSS 首页，不同核的本地状态与共享锁按 **64 字节缓存行边界**隔离，既减少伪共享（False Sharing），又让高频陷入与返回路径只需触达单张静态控制页。
 - **每核定时器与全局时钟分工**：每个处理器核独立编程自己的本地硬件定时器，维护本核的 `SCHED_RR` 时间片与实时预算到期；CPU0 额外负责推进全局系统滴答（tick）、粗粒度时钟与全局等待期限树——任意从核登记了更早的等待期限时，通过 `RISCV_IPI_DEADLINE` 通知 CPU0 提前重装定时器。
 - **事件位合并的核间中断（IPI）**：跨核通知不直接重复陷入固件，而是先通过原子位或写入目标核的 `cpu->events` 事件字（包含 `SCHEDULE`、`DEADLINE`、`HANDSHAKE`、`STOP`、`DROP_ROOT` 与 `MEMBARRIER`），在最外层原始锁释放后再调用 `sbi_send_ipi()` 合并投递，接收核先清除 `SSIP` 再用原子交换（`exchange`）一次性消费全部事件。
-- **跨核地址转换与指令同步（`arch/riscv/smp_sync.c`）**：`sync_remote()` 以 64-hart 对齐窗口分批调用 `sbi_remote_sfence`（刷远程 TLB）和 `sbi_remote_fence_i`（刷远程指令缓存）。内核栈映射修改同步全部在线远端核；用户地址空间映射撤权或退页仅同步当前活跃使用该地址空间的目标核，确认完成后才归还退役物理页与页表。
+- `arch/riscv/smp_sync.c` 中的 `sync_remote()` 以 64 个处理器硬件线程对齐的窗口分批调用 `sbi_remote_sfence` 和 `sbi_remote_fence_i`，分别同步远端地址转换和指令缓存。内核栈映射修改同步全部在线远端核。用户地址空间映射撤权或退页同步活动核、借用根表的核，以及曾装入该地址空间标识符（Address Space Identifier，ASID）的在线核。发起方收到完成确认后才归还退役物理页与页表。[RISC-V Sv39 分页模块](riscv-sv39.md)
 
 ---
 
