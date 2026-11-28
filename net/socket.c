@@ -7546,6 +7546,11 @@ static unsigned service_ready_socket(unsigned budget,struct socket_work_queue *q
 #endif
     unsigned flags = socket->work_flags; socket->work_flags = 0;
     work_remove_locked(queue, socket);
+    int reap = flags & SOCKET_WORK_REAP;
+    /* On one CPU the queue protection already covers the receive state.
+     * A reader that returns credit later will publish its own work. */
+    if (reap && !boaros_lwip_parallel_enabled() && socket->tcp_loopback)
+        reap = socket->retired_head || socket->receive_credit;
     int stopping=network_stopping;
     while(count<budget && count<SOCKET_WRITE_BATCH && socket->writes_head) {
         struct kernel_socket_write_request *request=socket->writes_head;
@@ -7577,7 +7582,7 @@ static unsigned service_ready_socket(unsigned budget,struct socket_work_queue *q
         tcp_abort(socket->tcp);
     }
 #endif
-    if (flags & SOCKET_WORK_REAP) retire_received(socket);
+    if (reap) retire_received(socket);
     if ((flags & SOCKET_WORK_LISTENER) && socket->listening) purge_dead_pending(socket);
     if ((flags & SOCKET_WORK_RECEIVE) && socket->receive_retry && socket->tcp && socket->tcp->refused_data)
         (void)tcp_process_refused_data(socket->tcp);
@@ -7862,11 +7867,29 @@ static int service_capacity(void)
         struct kernel_socket *socket = queue->head;
         work_remove_locked(queue, socket);
         if (queue == &nic_wait) COST_ADD(TCP_NIC_RETRY, 1);
+        int serial_pool = queue == &pool_wait && !boaros_lwip_parallel_enabled();
+        int writer_blocked = serial_pool && socket->write_blocked;
         if (queue == &pool_wait) write_retry_disarm(socket);
-        socket_schedule(socket, SOCKET_WORK_REAP |
-            (queue == &receive_wait ? SOCKET_WORK_RECEIVE : SOCKET_WORK_OUTPUT));
+        socket_schedule_locked(socket, SOCKET_WORK_REAP |
+            (queue == &receive_wait ? SOCKET_WORK_RECEIVE : SOCKET_WORK_OUTPUT),state.owner);
         socket_state_release(&state);
-        if (queue == &pool_wait) { SOCKET_ENDPOINT(endpoint,socket);wake_socket(socket);socket_async(socket,KERNEL_ASYNC_POLL_OUT); }
+        if (serial_pool) {
+            /* An output retry needs to run even when it cannot return send
+             * credit. Only the writer's own retry can make it writable here. */
+            if (writer_blocked) {
+                SOCKET_ENDPOINT(endpoint,socket);
+                uint32_t previous=tcp_admission_capacity_locked(socket);
+                tcp_publish_capacity_locked(socket);
+                if (tcp_admission_capacity_locked(socket)>previous) {
+                    socket_state_notify_event(endpoint.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+                    socket_async(socket,KERNEL_ASYNC_POLL_OUT);
+                }
+            }
+        } else if (queue == &pool_wait) {
+            SOCKET_ENDPOINT(endpoint,socket);
+            wake_socket(socket);
+            socket_async(socket,KERNEL_ASYNC_POLL_OUT);
+        }
         return 1;
     }
     return 0;

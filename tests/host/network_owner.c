@@ -3599,14 +3599,42 @@ static void tcp_readiness_direction(void)
     CHECK(tcp_data_sent(server,server->tcp,1)==ERR_OK);
     kernel_socket_protocol_leave(&scope);
     CHECK(reads==1 && writes==1);
+
+    kernel_socket_protocol_enter(&scope);
+    struct pbuf *returned=pbuf_alloc(PBUF_RAW,64,PBUF_RAM);
+    CHECK(returned);
+    tcp_set_flags(server->tcp, TF_ACK_NOW);
+    socket_pool_wait(server); /* tcp_output needs a retry, but no writer is blocked. */
+    pbuf_free(returned);
+    CHECK(service_capacity());
+    CHECK(server->work_flags&SOCKET_WORK_OUTPUT);
+    CHECK(reads==1 && writes==1);
+    tcp_clear_flags(server->tcp, TF_ACK_NOW);
+    {
+        SOCKET_STATE(state);
+        work_remove_locked(socket_ready_queue(server),server);
+        server->work_flags=0;
+    }
+    returned=pbuf_alloc(PBUF_RAW,64,PBUF_RAM);
+    CHECK(returned);
+    write_retry_arm(server);
+    { SOCKET_ENDPOINT(state,server);tcp_publish_capacity_locked(server); }
+    socket_pool_wait(server);
+    pbuf_free(returned);
+    CHECK(service_capacity());
+    CHECK(server->work_links[socket_ready_queue(server)->slot].queued);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(reads==1 && writes==2);
+
     struct kernel_open_file_description *pin=(void *)server;
     struct kernel_socket_read_request read={0};
     for (unsigned i=0;i<2;i++) {
         CHECK(kernel_socket_reserve_read(server,NULL,&read,&pin,1,0,NULL)==1);
         CHECK(kernel_socket_finish_read(&read,0)==1);
-        CHECK(server->rx_bytes==1-i && reads==2 && writes==1);
+        CHECK(server->rx_bytes==1-i && reads==2 && writes==2);
     }
     CHECK(!kernel_wait_node_remove_sync(&reader) && !kernel_wait_node_remove_sync(&writer));
+    CHECK(write_buffer(server,"s",1,0)==1);
     kernel_socket_protocol_enter(&scope);
     if (client->tcp) tcp_abort(client->tcp);
     if (server->tcp) tcp_abort(server->tcp);
