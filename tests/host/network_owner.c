@@ -1284,6 +1284,22 @@ static void udp_loopback_payload(void)
         CHECK(pbuf_copy_partial(inline_payload,data,sizeof(data),0)==sizeof(data) && !memcmp(data,"now",3));
         CHECK(!loop->loop_first && wakes==wakes_after_reads && (kernel_socket_poll(receiver,NULL)&KERNEL_POLLIN));
         if (ip_headroom) for (unsigned i=0;i<28;i++) CHECK(ip_headroom[i]==0xa5);
+        struct kernel_open_file_description *read_pin=(void *)receiver;
+        struct kernel_socket_read_request read={0};
+        CHECK(kernel_socket_reserve_read(receiver,NULL,&read,&read_pin,sizeof(data),0,NULL)==sizeof(data));
+        kernel_socket_copy_read(&read,0,data,sizeof(data));
+        CHECK(kernel_socket_finish_read(&read,0)==sizeof(data) && !memcmp(data,"now",3));
+        CHECK(!receiver->retired_head && wakes==wakes_after_reads);
+
+        CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(data),0,&address,1,NULL));
+        CHECK(kernel_socket_packet_write(&request,NULL,NULL,"end",NULL,NULL)==sizeof(data));
+        CHECK(kernel_socket_reserve_read(receiver,NULL,&read,&read_pin,sizeof(data),0,NULL)==sizeof(data));
+        CHECK(!pthread_mutex_lock(&model_mutex));
+        CHECK(kernel_socket_finish_read(&read,0)==sizeof(data) && receiver->retired_head);
+        CHECK(!pthread_mutex_unlock(&model_mutex));
+        CHECK(wakes==wakes_after_reads+1);
+        (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
+        CHECK(!receiver->retired_head);
         kernel_socket_destroy(sender);kernel_socket_destroy(receiver);
         kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
         CHECK(STATS_GET(mem.used)==memory && !heap_live);

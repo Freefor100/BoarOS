@@ -2876,7 +2876,7 @@ static void udp_received(void *context, struct udp_pcb *pcb,
                          u16_t port)
 {
     (void)pcb;
-    struct netif *input=boaros_lwip_parallel_enabled()?ip_current_input_netif():NULL;
+    struct netif *input=ip_current_input_netif();
     (void)udp_queue_received(context,payload,peer,port,input && input==netif_get_loopif(),0);
 }
 
@@ -3423,7 +3423,7 @@ static void retire_received(struct kernel_socket *socket)
 static void service_loopback(struct kernel_socket_service_result *, unsigned);
 #endif
 
-/* The serial TCP path can return credit and receive buffers before the
+/* A serial reader can return credit and receive buffers before the
  * reader gives up its OFD pin. A contended owner keeps the queued path. */
 static __attribute__((noinline)) int try_retire_received(struct kernel_socket *socket, int need_input)
 {
@@ -4765,6 +4765,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
     }
     if (socket->domain == KERNEL_SOCKET_DOMAIN_INET) {
         int needs_reap=!socket->receive_credit && !socket->retired_head;
+        int local_udp=retired && socket->udp && retired->loopback;
 #if BOAROS_USER_SMP
         uint32_t old_credit = socket->receive_credit;
 #endif
@@ -4792,12 +4793,12 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         }
 #endif
         if (needs_reap && (socket->receive_credit || socket->retired_head)) {
-            if (kernel_socket_is_tcp(socket) && !boaros_lwip_parallel_enabled() &&
+            if ((local_udp || kernel_socket_is_tcp(socket)) && !boaros_lwip_parallel_enabled() &&
                 !socket->receive_retry && !network_is_stopping() &&
                 !kernel_io_context_inline()->locks) {
                 /* Splice still holds its pipe write lease here. Leave the
                  * credit and NIC work to the existing protocol owner. */
-                int need_input = !socket->tcp_loopback && !socket->packets_head && !socket->peer_closed &&
+                int need_input = !local_udp && !socket->tcp_loopback && !socket->packets_head && !socket->peer_closed &&
                     !socket->read_closed && !socket->pending_error;
                 socket_state_release(&scope);
                 int done = try_retire_received(socket, need_input);
@@ -6096,8 +6097,7 @@ static int datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payloa
         socket_filter_attached(target->recv_arg)) return 0;
     uint16_t bytes=payload->tot_len+UDP_HLEN+IP_HLEN;
     payload->if_idx=netif_get_index(route);
-    if (!udp_queue_received(target->recv_arg,payload,source,sender->local_port,
-                            boaros_lwip_parallel_enabled(),1)) return 0;
+    if (!udp_queue_received(target->recv_arg,payload,source,sender->local_port,1,1)) return 0;
     UDP_STATS_INC(udp.xmit);
     UDP_STATS_INC(udp.recv);
     IP_STATS_INC(ip.xmit);
