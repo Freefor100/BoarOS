@@ -149,6 +149,24 @@ static void nop_and_overflow(void)
     puts("IO_URING PASS mapped queues, wraparound, overflow and epoll");
 }
 
+static void completion_reservation_prefix(void)
+{
+    struct ring r=setup(4);
+    for (unsigned i=0;i<6;i++) {
+        const struct io_uring_sqe nop={.opcode=IORING_OP_NOP,.fd=-1,.user_data=i};
+        push(&r,&nop);
+        if (i==3 || i==5) CHECK(enter(&r,i==3?4:2,0,0)==(i==3?4:2));
+    }
+    const struct io_uring_sqe bad={.opcode=255,.fd=-1,.user_data=6};
+    const struct io_uring_sqe next={.opcode=IORING_OP_NOP,.fd=-1,.user_data=7};
+    push(&r,&bad);
+    push(&r,&next);
+    CHECK(enter(&r,2,0,0)==1 && *r.cq_tail==7);
+    CHECK(enter(&r,1,0,0)==1 && *r.cq_tail==8);
+    for (unsigned i=0;i<8;i++) expect(&r,i,i==6?-EINVAL:0);
+    destroy(&r);
+}
+
 static void regular_io(void)
 {
     int fd = open("uring-data", O_CREAT | O_TRUNC | O_RDWR, 0600);
@@ -650,6 +668,7 @@ int main(void)
     CHECK(syscall(SYS_io_uring_setup, 0, &p) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_io_uring_setup, 1, NULL) == -1 && errno == EFAULT);
     nop_and_overflow();
+    completion_reservation_prefix();
     regular_io();
     registrations();
     pending_requests();

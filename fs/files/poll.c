@@ -648,7 +648,7 @@ enum kernel_files_status kernel_files_pselect6(
     int regular_ready;
     struct kernel_open_file_description *small_snapshot[KERNEL_POLL_STACK_CAPACITY]={0};
     ret=kernel_files_scan_select(files,(unsigned)nfds,in_rfds,in_wfds,in_efds,
-        &count,&regular_ready,words==1?small_snapshot:NULL);
+        &count,&regular_ready,small_snapshot);
     if (ret) goto cleanup;
     if (regular_ready>0 || (immediate && regular_ready==0)) {
         memcpy(out_rfds,in_rfds,bytes);
@@ -669,22 +669,24 @@ enum kernel_files_status kernel_files_pselect6(
         pfds = (struct kernel_pollfd *)heap_pfds;
     }
 
+    struct select_fd_iterator iterator = {
+        .readfds = in_rfds, .writefds = in_wfds, .exceptfds = in_efds,
+        .words = (unsigned)words
+    };
     uint32_t idx = 0U;
-    for (int32_t fd = 0; fd < nfds; fd++) {
+    for (int fd = select_next_fd(&iterator); fd >= 0; fd = select_next_fd(&iterator)) {
         uint32_t widx = (uint32_t)fd / 64U;
         uint64_t bit = UINT64_C(1) << ((uint32_t)fd % 64U);
         int r = (in_rfds[widx] & bit) != 0U;
         int w = (in_wfds[widx] & bit) != 0U;
         int e = (in_efds[widx] & bit) != 0U;
-        if (r || w || e) {
-            pfds[idx].fd = fd;
-            pfds[idx].events =
+        pfds[idx++] = (struct kernel_pollfd){
+            .fd = fd,
+            .events =
                 (int16_t)((r ? (KERNEL_POLLIN | KERNEL_POLLRDNORM) : 0) |
                           (w ? (KERNEL_POLLOUT | KERNEL_POLLWRNORM) : 0) |
-                          (e ? KERNEL_POLLPRI : 0));
-            pfds[idx].revents = 0;
-            idx++;
-        }
+                          (e ? KERNEL_POLLPRI : 0))
+        };
     }
 
     ret = core_poll_run(files,

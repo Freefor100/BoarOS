@@ -19,6 +19,7 @@
 #include <kernel/wait_internal.h>
 
 enum { AIO_PREAD, AIO_PWRITE, AIO_FSYNC, AIO_FDSYNC, AIO_POLL=5, AIO_PREADV=7, AIO_PWRITEV };
+enum { AIO_POLL_BUCKETS=16 };
 struct aio_iocb {
     uint64_t data;
     uint32_t key, rw_flags;
@@ -35,6 +36,7 @@ _Static_assert(sizeof(struct aio_iocb)==64 && sizeof(struct aio_ring)==32 && siz
 
 struct aio_request {
     struct aio_request *next, **previous, *ready_next;
+    struct aio_request *cancel_next, **cancel_previous;
     struct kernel_aio_context *ctx;
     struct kernel_open_file_description *file, *eventfd;
     const struct kernel_credentials *credentials;
@@ -46,7 +48,8 @@ struct aio_request {
 };
 struct aio_page { uint64_t physical; void *bytes; };
 struct kernel_aio_context {
-    struct kernel_aio_context *next;
+    struct kernel_aio_context *next, **previous, *indexed_next;
+    struct kernel_aio_registry *registry;
     struct kernel_heap *heap;
     struct kernel_memory_object *object;
     uint64_t address, bytes;
@@ -56,23 +59,24 @@ struct kernel_aio_context {
     struct kernel_thread_join worker;
     struct kernel_wait_queue completed, work, released;
     struct aio_request *active, *ready, **ready_tail;
+    struct aio_request *cancellable[AIO_POLL_BUCKETS];
     struct aio_page page[];
 };
 
-/* The registry serializes only context publication, lookup and quota changes.
- * A syscall holds a context reference until all inline operations have ended. */
-static struct kernel_raw_lock registry={.rank=KERNEL_RAW_RANK_OBJECT,.initialized=KERNEL_RAW_INITIALIZED};
+/* Context publication and references use the owning MM's registry lock.
+ * Only the system-wide quota uses this lock. */
+static struct kernel_raw_lock quota_lock={.rank=KERNEL_RAW_RANK_OBJECT,.initialized=KERNEL_RAW_INITIALIZED};
 static uint64_t total_events, max_events=65536;
 static uint32_t next_id;
 
 uint64_t kernel_aio_quota(int maximum)
 {
-    KERNEL_RAW_SCOPE(guard,&registry);
+    KERNEL_RAW_SCOPE(guard,&quota_lock);
     return maximum?max_events:total_events;
 }
 void kernel_aio_set_max(uint64_t value)
 {
-    KERNEL_RAW_SCOPE(guard,&registry);
+    KERNEL_RAW_SCOPE(guard,&quota_lock);
     max_events=value;
 }
 static int copy_in(struct kernel_mm *mm,void *dst,uint64_t user,size_t length)
@@ -99,12 +103,17 @@ static struct kernel_aio_context *lookup(struct kernel_mm *mm,uint64_t address,i
 {
     uint32_t id;
     if (copy_in(mm,&id,address,sizeof(id))) return NULL;
-    KERNEL_RAW_SCOPE(guard,&registry);
-    for (struct kernel_aio_context **slot=kernel_mm_aio_contexts(mm); *slot; slot=&(*slot)->next) {
+    struct kernel_aio_registry *registry=kernel_mm_aio_registry(mm);
+    KERNEL_RAW_SCOPE(guard,&registry->lock);
+    struct kernel_aio_context **slot=&registry->by_id[id%KERNEL_AIO_CONTEXT_BUCKETS];
+    for (; *slot; slot=&(*slot)->indexed_next) {
         struct kernel_aio_context *ctx=*slot;
         if (ctx->address!=address || ctx->id!=id) continue;
-        if (remove) *slot=ctx->next;
-        else ctx->refs++;
+        if (remove) {
+            *slot=ctx->indexed_next;
+            *ctx->previous=ctx->next;
+            if (ctx->next) ctx->next->previous=ctx->previous;
+        } else ctx->refs++;
         return ctx;
     }
     return NULL;
@@ -112,8 +121,11 @@ static struct kernel_aio_context *lookup(struct kernel_mm *mm,uint64_t address,i
 int kernel_aio_ring_move(struct kernel_mm *mm,struct kernel_memory_object *object,
     uint64_t old_address,uint64_t address)
 {
-    KERNEL_RAW_SCOPE(guard,&registry);
-    for (struct kernel_aio_context *ctx=*kernel_mm_aio_contexts(mm);ctx;ctx=ctx->next) {
+    struct kernel_aio_registry *registry=kernel_mm_aio_registry(mm);
+    KERNEL_RAW_SCOPE(guard,&registry->lock);
+    /* A move is keyed by the actual backing object. The user-writable ring
+     * ID can be damaged, and the ID index does not depend on its address. */
+    for (struct kernel_aio_context *ctx=registry->head;ctx;ctx=ctx->next) {
         if (ctx->object==object && ctx->address==old_address) {
             ctx->address=address;
             return 0;
@@ -128,7 +140,7 @@ static void put_context(struct kernel_aio_context *ctx)
     struct kernel_wait_cursor cursor={0};
     int notify;
     {
-        KERNEL_RAW_SCOPE(guard,&registry);
+        KERNEL_RAW_SCOPE(guard,&ctx->registry->lock);
         if (!ctx->refs) __builtin_trap();
         notify=!--ctx->refs && kernel_wait_cursor_prepare(&ctx->released,&cursor);
     }
@@ -185,6 +197,20 @@ static void enqueue_locked(struct aio_request *r)
     *r->ctx->ready_tail=r;
     r->ctx->ready_tail=&r->ready_next;
 }
+
+static struct aio_request **cancel_bucket(struct kernel_aio_context *ctx,uint64_t address)
+{
+    return &ctx->cancellable[((address>>3)^(address>>6))%AIO_POLL_BUCKETS];
+}
+
+static void cancel_unlink_locked(struct aio_request *r)
+{
+    if (!r->cancel_previous) return;
+    *r->cancel_previous=r->cancel_next;
+    if (r->cancel_next) r->cancel_next->cancel_previous=r->cancel_previous;
+    r->cancel_previous=NULL;
+}
+
 static void poll_wake(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
 {
     struct aio_request *r=node->context;
@@ -194,6 +220,7 @@ static void poll_wake(struct kernel_wait_node *node,uint32_t reason,uint64_t eve
         if (reason==KERNEL_WAIT_POLL_FREE) {
             kernel_wait_queue_remove(node);
             r->cancelled=1;
+            cancel_unlink_locked(r);
         }
         enqueue_locked(r);
     }
@@ -251,7 +278,10 @@ static void run_work(struct aio_request *r)
         /* POLLFREE may retire the source as soon as it detaches. Serialize
          * queue-pointer inspection with that callback, then drain its borrow
          * outside the context lock. */
-        if (poll) kernel_wait_queue_remove(&r->watch);
+        if (poll) {
+            kernel_wait_queue_remove(&r->watch);
+            cancel_unlink_locked(r);
+        }
         *r->previous=r->next;
         if (r->next) r->next->previous=r->previous;
         r->previous=NULL;
@@ -313,7 +343,7 @@ static int setup(struct kernel_mm *mm,struct kernel_heap *heap,unsigned requeste
     if (copy_in(mm,&initial,output,sizeof(initial))) return -KERNEL_EFAULT;
     if (initial || !requested || requested>0x400000U) return -KERNEL_EINVAL;
     {
-        KERNEL_RAW_SCOPE(guard,&registry);
+        KERNEL_RAW_SCOPE(guard,&quota_lock);
         if (total_events>max_events || requested>max_events-total_events) return -KERNEL_EAGAIN;
         total_events+=requested;
     }
@@ -346,15 +376,21 @@ static int setup(struct kernel_mm *mm,struct kernel_heap *heap,unsigned requeste
     error=copy_out(mm,output,&ctx->address,sizeof(ctx->address));
     if (error) goto fail;
     {
-        KERNEL_RAW_SCOPE(guard,&registry);
-        struct kernel_aio_context **head=kernel_mm_aio_contexts(mm);
-        ctx->next=*head;
-        *head=ctx;
+        struct kernel_aio_registry *registry=kernel_mm_aio_registry(mm);
+        KERNEL_RAW_SCOPE(guard,&registry->lock);
+        ctx->registry=registry;
+        ctx->next=registry->head;
+        ctx->previous=&registry->head;
+        if (ctx->next) ctx->next->previous=&ctx->next;
+        registry->head=ctx;
+        struct kernel_aio_context **bucket=&registry->by_id[ctx->id%KERNEL_AIO_CONTEXT_BUCKETS];
+        ctx->indexed_next=*bucket;
+        *bucket=ctx;
     }
     return 0;
 fail:
     if (ctx) release_ring(mm,ctx,1);
-    {KERNEL_RAW_SCOPE(guard,&registry);total_events-=requested;}
+    {KERNEL_RAW_SCOPE(guard,&quota_lock);total_events-=requested;}
     return error;
 }
 static void destroy(struct kernel_mm *mm,struct kernel_aio_context *ctx,int unmap)
@@ -367,7 +403,7 @@ static void destroy(struct kernel_mm *mm,struct kernel_aio_context *ctx,int unma
         enum kernel_wait_wake_reason reason;
         if (kernel_wait_prepare(&ctx->released,0,0,&token)) __builtin_trap();
         unsigned refs;
-        {KERNEL_RAW_SCOPE(guard,&registry);refs=ctx->refs;}
+        {KERNEL_RAW_SCOPE(guard,&ctx->registry->lock);refs=ctx->refs;}
         if (refs && kernel_wait_park(&token,&reason)) __builtin_trap();
         if (kernel_wait_finish(&token)) __builtin_trap();
         if (!refs) break;
@@ -388,17 +424,20 @@ static void destroy(struct kernel_mm *mm,struct kernel_aio_context *ctx,int unma
         kernel_thread_join(&ctx->worker);
     }
     if (ctx->reserved || ctx->active) __builtin_trap();
-    {KERNEL_RAW_SCOPE(guard,&registry);total_events-=ctx->charged;}
+    {KERNEL_RAW_SCOPE(guard,&quota_lock);total_events-=ctx->charged;}
     release_ring(mm,ctx,unmap);
 }
 void kernel_aio_exit(struct kernel_mm *mm)
 {
     /* Last scheduler-owned MM user; no more lookups or context creation. */
-    struct kernel_aio_context **head=kernel_mm_aio_contexts(mm);
-    while (*head) {
-        struct kernel_aio_context *ctx=*head;
-        *head=ctx->next;
+    struct kernel_aio_registry *registry=kernel_mm_aio_registry(mm);
+    struct kernel_aio_context *ctx=registry->head;
+    registry->head=NULL;
+    for (unsigned i=0;i<KERNEL_AIO_CONTEXT_BUCKETS;i++) registry->by_id[i]=NULL;
+    while (ctx) {
+        struct kernel_aio_context *next=ctx->next;
         destroy(mm,ctx,0);
+        ctx=next;
     }
 }
 static int pin_file(struct kernel_files *files,unsigned fd,struct kernel_open_file_description **out)
@@ -463,6 +502,13 @@ static int submit_deferred(struct kernel_aio_context *ctx,struct aio_iocb *cb,
         r->next=ctx->active;
         if (r->next) r->next->previous=&r->next;
         ctx->active=r; r->previous=&ctx->active;
+        if (poll && !r->cancelled) {
+            struct aio_request **bucket=cancel_bucket(ctx,r->event.object);
+            r->cancel_next=*bucket;
+            if (r->cancel_next) r->cancel_next->cancel_previous=&r->cancel_next;
+            *bucket=r;
+            r->cancel_previous=bucket;
+        }
         /* First worker check closes the query/registration interval. */
         enqueue_locked(r);
     }
@@ -536,10 +582,11 @@ static int cancel(struct kernel_aio_context *ctx,uint64_t user)
 {
     {
         KERNEL_RAW_SCOPE(guard,&ctx->lock);
-        struct aio_request *r=ctx->active;
-        while (r && (r->opcode!=AIO_POLL || r->event.object!=user || r->cancelled)) r=r->next;
+        struct aio_request *r=*cancel_bucket(ctx,user);
+        while (r && r->event.object!=user) r=r->cancel_next;
         if (!r) return -KERNEL_EINVAL;
         r->cancelled=1;
+        cancel_unlink_locked(r);
         enqueue_locked(r);
     }
     wake(&ctx->work);
@@ -616,7 +663,7 @@ enum kernel_syscall_status syscall_handle_native_aio(struct kernel_task *caller,
 {
     struct kernel_files *files;
     struct kernel_mm *mm;
-    if (kernel_task_mm_borrow_mutable(caller,&mm) || kernel_task_files_borrow(caller,&files))
+    if (kernel_task_file_io_borrow(caller,&files,&mm))
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     const uint64_t *a=request->arguments;
     unsigned nr=request->number;

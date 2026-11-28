@@ -25,6 +25,7 @@ kernel_pid_t kernel_task_identity_user_number(const struct kernel_pid *p)
 static struct kernel_heap heap;
 static unsigned allocations;
 static _Thread_local int fail_at = -1;
+static unsigned empty_namespace_allocations;
 static _Thread_local unsigned allocation_calls;
 static struct kernel_credentials cred = {.euid = 10, .egid = 20};
 static uint64_t time_ns = 1000000000;
@@ -249,7 +250,7 @@ static void remove_exit_race(void)
     assert(!sem_namespace_table(kernel_ipc_initial(),0)->sets && !sem_namespace_table(kernel_ipc_initial(),0)->members);
     barrier(&proceed);
     assert(!pthread_join(t, 0));
-    assert(allocations==1 && !task[1].sem_undo);
+    assert(allocations == empty_namespace_allocations && !task[1].sem_undo);
     puts("PASS RMID wins after last undo owner borrows entry and set");
 }
 static void basic(void)
@@ -278,7 +279,7 @@ static void basic(void)
     rm(a);
     assert(ctl(a, 0, KERNEL_SEM_GETVAL, 0) == -KERNEL_EINVAL);
     rm(b);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS atomic duplicate rollback, range, permission, info and PID owners");
 }
 static void undo_share(void)
@@ -304,10 +305,10 @@ static void undo_share(void)
     assert(!op(id, &x, 1));
     unsigned baseline = allocations;
     rm(id);
-    assert(allocations == 2 && baseline > allocations);
+    assert(allocations == empty_namespace_allocations + 1 && baseline > allocations);
     assert(task[0].sem_undo && !task[0].sem_undo->entries);
     kernel_sem_exit(&task[0]);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS empty clone undo sharing, SETVAL clears, RMID releases entry storage");
 }
 static void waits(void)
@@ -329,7 +330,7 @@ static void waits(void)
     rm(id);
     end_wait(t, -KERNEL_EIDRM);
     kernel_sem_exit(&task[1]);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     id = make(1);
     vec[0] = (struct kernel_sembuf){0, -1, 0};
     wake_on_park = KERNEL_WAIT_SIGNALLED;
@@ -338,7 +339,7 @@ static void waits(void)
     assert(op(id, vec, 1) == -KERNEL_EAGAIN);
     wake_on_park = -1;
     rm(id);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts(
         "PASS real prepare/park/finish completion, first blocking count, RMID, signal and timeout");
 }
@@ -359,13 +360,13 @@ static void oom(void)
         kernel_sem_exit(&task[0]);
         assert(allocations == before);
         rm(id);
-        assert(allocations==1);
+        assert(allocations == empty_namespace_allocations);
     }
     fail_at = 0;
     allocation_calls = 0;
     assert(kernel_sem_clone(&task[0], &task[1], 1) == -KERNEL_ENOMEM);
     fail_at = -1;
-    assert(!task[0].sem_undo && !task[1].sem_undo && allocations==1);
+    assert(!task[0].sem_undo && !task[1].sem_undo && allocations == empty_namespace_allocations);
     puts("PASS request/group/entry ENOMEM releases all owners");
 }
 static void forced_exit(void)
@@ -388,7 +389,7 @@ static void forced_exit(void)
     assert(val(id, 0) == 0 && ctl(id, 0, KERNEL_SEM_GETPID, 0) == pid[1].number);
     kernel_sem_exit(&task[1]);
     rm(id);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS forced syscall-stack abandonment releases request and uses exiting TGID");
 }
 static void limits_and_reuse(void)
@@ -412,7 +413,7 @@ static void limits_and_reuse(void)
     for (int i = 0; i < info.semmni; i++)
         rm(ids[i]);
     free(ids);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS published 32000-set quota, namespace counters and ID slot reuse");
 }
 static void undo_boundaries_and_thread_pid(void)
@@ -451,7 +452,7 @@ static void undo_boundaries_and_thread_pid(void)
     task[1].group_leader = &task[1];
     task[1].identities[KERNEL_PID_TGID].identity = &pid[1];
     rm(id);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS signed undo boundary, exit clamping and nonleader TGID ownership");
 }
 static void *import_abandoner(void *unused)
@@ -492,7 +493,7 @@ static void import_order(void)
     kernel_sem_abort(&task[1]);
     assert(!task[1].sem_request && allocations == before);
     rm(id);
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS timeout/count/vector/ID validation order and unbound import owner cleanup");
 }
 static void proc_rows(void)
@@ -508,7 +509,7 @@ static void proc_rows(void)
     rm(first);
     assert(row.sem_nsems == 3);
     cursor = 0; assert(!kernel_sem_proc_next(kernel_ipc_initial(),&cursor, &id, &row));
-    assert(allocations==1);
+    assert(allocations == empty_namespace_allocations);
     puts("PASS proc semaphore rows use real metadata, skip removed slots and retain no owners");
 }
 static void namespace_isolation(void)
@@ -523,9 +524,13 @@ static void namespace_isolation(void)
     assert(!kernel_sem_proc_next(left,&cursor,&id,&row)&&allocations==empty);
     struct kernel_seminfo info;assert(!ctl(0,0,KERNEL_SEM_INFO,(uintptr_t)&info));
     assert(!info.semusz&&!info.semaem&&allocations==empty);
-    allocation_calls=0;fail_at=0;
-    assert(kernel_sem_get(cpu.current,123,1,KERNEL_IPC_CREAT|0600)==-KERNEL_ENOMEM);
-    fail_at=-1;assert(!kernel_ipc_namespace_state(left)->sem&&allocations==empty);
+    for (int fail = 0; fail < 2; fail++) {
+        allocation_calls = 0;
+        fail_at = fail;
+        assert(kernel_sem_get(cpu.current,123,1,KERNEL_IPC_CREAT|0600)==-KERNEL_ENOMEM);
+        fail_at = -1;
+        assert(!kernel_ipc_namespace_state(left)->sem && allocations == empty);
+    }
     int first=(int)kernel_sem_get(cpu.current,123,1,KERNEL_IPC_CREAT|0600);
     assert(first>=0&&!ctl(first,0,KERNEL_SEM_SETVAL,7));
     struct sem_set *held=set_lookup(first,0);assert(held);
@@ -581,6 +586,7 @@ int main(int argc,char **argv)
     kernel_wait_domain_init();
     assert(!kernel_sem_init(&heap));
     assert(sem_namespace_table(kernel_ipc_initial(),1));
+    empty_namespace_allocations = allocations;
     for (unsigned i = 0; i < 4; i++) {
         kernel_raw_lock_init(&task[i].files_access,KERNEL_RAW_RANK_TASK_FILES);
         pid[i].number = (int)i + 10;
@@ -606,7 +612,8 @@ int main(int argc,char **argv)
     pid_views();
     for (unsigned i = 0; i < 4; i++)
         assert(pid[i].references == 1);
-    assert(!sem_namespace_table(kernel_ipc_initial(),0)->sets && !sem_namespace_table(kernel_ipc_initial(),0)->members && allocations==1);
+    assert(!sem_namespace_table(kernel_ipc_initial(),0)->sets && !sem_namespace_table(kernel_ipc_initial(),0)->members &&
+        allocations == empty_namespace_allocations);
     initial_shutdown();
     puts("SEM CORE HOST PASS");
     return 0;

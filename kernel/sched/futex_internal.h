@@ -22,7 +22,8 @@ enum futex_entry_kind { FUTEX_ENTRY_WAIT, FUTEX_ENTRY_VECTOR, FUTEX_ENTRY_REQUEU
 struct kernel_futex_entry {
     struct kernel_wait_node node;
     struct kernel_futex_key key;
-    uint32_t bitset, kind, index, woken, priority;
+    uint32_t bitset, kind, woken, priority;
+    struct kernel_futex_request *vector;
     struct kernel_futex_pi_request *pi;
     uint64_t address;
     uint32_t expected, operation;
@@ -32,7 +33,7 @@ struct kernel_futex_request {
     struct kernel_futex_entry *entries;
     struct kernel_heap *heap;
     struct kernel_wait_token token;
-    unsigned count;
+    unsigned count, notified;
 };
 static inline struct kernel_futex_entry *futex_entry(struct kernel_wait_node *node)
 { return (struct kernel_futex_entry *)node; }

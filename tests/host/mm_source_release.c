@@ -46,6 +46,7 @@ static unsigned last_releases, pause_callback, callback_entered, callback_resume
 static void (*truncate_mapping)(void *, struct kernel_vfs_node *, uint64_t);
 static unsigned fail_close;
 static unsigned fail_page, mincore_pause, mincore_entered, mincore_resume;
+static _Thread_local unsigned mincore_permissions;
 static unsigned self_pin_prepare, self_pin_prepared, self_pin_hold, self_pin_writer_held, self_pin_returned;
 static unsigned elf_pin_prepare, elf_releases;
 static uint64_t self_pin_address;
@@ -103,6 +104,7 @@ enum physical_page_status __wrap_physical_page_allocate(struct physical_page_all
 int __real_kernel_vfs_file_mincore_allowed(const struct kernel_vfs_file *);
 int __wrap_kernel_vfs_file_mincore_allowed(const struct kernel_vfs_file *file)
 {
+    mincore_permissions++;
     if (__atomic_exchange_n(&mincore_pause,0,__ATOMIC_ACQ_REL)) {
         outside_gate(); publish(&mincore_entered); await(&mincore_resume);
     }
@@ -168,17 +170,37 @@ void riscv_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int ins
 {
     (void)address; (void)size; (void)instructions; assert(!targets && !kernel_cpu_current()->raw_locks);
 }
-static struct kernel_open_file_description *map_file(const char *path,uint64_t address)
+static struct kernel_open_file_description *map_file_pages(const char *path,uint64_t address,unsigned count)
 {
     struct kernel_open_file_description *file=NULL,*source;
     int error; uint64_t mapped;
+    uint64_t length=(uint64_t)count*BOAROS_PAGE_SIZE;
     assert(!kernel_open_file_create_mode(&heap,mount,path,0600,&file,&error) && !error);
-    file->open_flags=2; assert(!kernel_vfs_ftruncate(&file->file,BOAROS_PAGE_SIZE));
+    file->open_flags=2; assert(!kernel_vfs_ftruncate(&file->file,length));
     source=file; assert(!kernel_open_file_acquire(source));
-    assert(!kernel_mm_mmap_file_private(&mm,&source,address,BOAROS_PAGE_SIZE,0,
+    assert(!kernel_mm_mmap_file_private(&mm,&source,address,length,0,
         KERNEL_MM_READ|KERNEL_MM_WRITE,KERNEL_MM_MAP_FIXED|KERNEL_MM_MAP_SHARED,&mapped));
     assert(!source && mapped==address);
     return file;
+}
+static struct kernel_open_file_description *map_file(const char *path,uint64_t address)
+{ return map_file_pages(path,address,1); }
+
+static void mincore_file_prefix(void)
+{
+    const uint64_t base=0xb0000;
+    struct kernel_open_file_description *file=map_file_pages("/mincore-prefix",base,3);
+    unsigned char resident[4]={2,2,2,2}, byte=3;
+    unsigned completed;
+    size_t written;
+    assert(!kernel_mm_resolve_user_fault(&mm,base,KERNEL_MM_READ));
+    assert(!kernel_vfs_pwrite(&file->file,BOAROS_PAGE_SIZE,&byte,1,&written) && written==1);
+    mincore_permissions=0;
+    assert(kernel_mm_mincore(&mm,base,4,resident,&completed)==-KERNEL_ENOMEM && completed==3);
+    assert(resident[0]==1 && resident[1]==1 && resident[2]==0 && resident[3]==2);
+    assert(mincore_permissions==1 && "contiguous file pages share one permission check");
+    assert(!kernel_mm_munmap(&mm,base,3*BOAROS_PAGE_SIZE) && !kernel_open_file_release(&file));
+    puts("MM mincore file range amortizes permission checks and preserves the resident prefix on a hole");
 }
 static void close_caller(struct kernel_open_file_description **file)
 { watched=*file; assert(!kernel_open_file_release(file) && !*file && watched->references==1); }
@@ -413,6 +435,7 @@ int main(void)
     assert(!kernel_mm_munmap(&mm,0x90000,BOAROS_PAGE_SIZE) && !kernel_open_file_release(&normal));
     puts("MM ordinary file faults and mincore skip unchanged VMA scans; OOM preserves source and retired close retries still progress");
     mincore_unmap();
+    mincore_file_prefix();
     self_pin_source_retirement();
 
     pause_callback=1;

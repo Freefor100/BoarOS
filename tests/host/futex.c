@@ -77,6 +77,20 @@ void __wrap_kernel_wait_backend_notify(struct kernel_task *task, uint32_t reason
 }
 
 static unsigned vector_pause,vector_paused,vector_resume,vector_fail_alloc;
+static unsigned vector_pause_after_park;
+enum kernel_scheduler_status __real_kernel_wait_park(const struct kernel_wait_token *,
+    enum kernel_wait_wake_reason *);
+enum kernel_scheduler_status __wrap_kernel_wait_park(const struct kernel_wait_token *token,
+    enum kernel_wait_wake_reason *reason)
+{
+    enum kernel_scheduler_status status = __real_kernel_wait_park(token, reason);
+    if (kernel_cpu_current()->hardware_id == 1 &&
+        __atomic_exchange_n(&vector_pause_after_park, 0, __ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&vector_paused, 1, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&vector_resume, __ATOMIC_ACQUIRE)) sched_yield();
+    }
+    return status;
+}
 void __real_kernel_mm_unpin_user_page(struct kernel_mm_user_pin *);
 void __wrap_kernel_mm_unpin_user_page(struct kernel_mm_user_pin *pin)
 {
@@ -171,6 +185,10 @@ int kernel_vfs_node_acquire(struct kernel_vfs_node *node)
 int kernel_vfs_node_release(struct kernel_vfs_node **node)
 { (void)node; abort(); }
 uint64_t kernel_time_monotonic_ns(void) { return 1; }
+uint64_t kernel_task_timerslack_get(const struct kernel_task *task)
+{ (void)task; return 0; }
+uint64_t kernel_time_slack_deadline(enum kernel_time_domain domain, uint64_t deadline, uint64_t slack)
+{ (void)domain; assert(!slack); return deadline; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t ns, uint64_t *ticks)
 { *ticks = ns; return ns ? KERNEL_TIME_STATUS_OK : KERNEL_TIME_STATUS_DEADLINE_PASSED; }
 static uint64_t realtime_offset;
@@ -728,12 +746,24 @@ static void waitv_cases(void)
     assert(call(source,1|128,1,0,0,0)==1);
     __atomic_store_n(&vector_resume,1,__ATOMIC_RELEASE);
     assert(!pthread_join(worker,0)&&race.result==0);
+    items[1].value=7;
+    vector_set(items,2);
+    race=(struct vector_actor){.count=2,.result=-99};
+    vector_pause_after_park=1;
+    vector_paused=vector_resume=0;
+    unsigned before=mm_test_parked(1);
+    assert(!pthread_create(&worker,0,vector_waiter,&race));queued(1,before);
+    assert(call(target,1|128,1,0,0,0)==1);
+    while(!__atomic_load_n(&vector_paused,__ATOMIC_ACQUIRE))sched_yield();
+    assert(call(source,1|128,1,0,0,0)==1);
+    __atomic_store_n(&vector_resume,1,__ATOMIC_RELEASE);
+    assert(!pthread_join(worker,0)&&race.result==0);
     vector_fail_alloc=1;
     assert(vector_call(vector_address,2,0,0,1)==-KERNEL_ENOMEM && !kernel_task_current()->futex_request);
     uint64_t fresh;
     assert(!kernel_mm_mmap_anonymous(&mm,0x180000,BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE,KERNEL_MM_MAP_FIXED,&fresh));
     items[1]=(struct vector_user){.value=0,.address=fresh,.flags=130};vector_set(items,2);
-    race=(struct vector_actor){.count=2,.result=-99};unsigned before=mm_test_parked(1);
+    race=(struct vector_actor){.count=2,.result=-99};before=mm_test_parked(1);
     assert(!pthread_create(&worker,0,vector_waiter,&race));queued(1,before);
     assert(call(fresh,1|128,1,0,0,0)==1);
     assert(!pthread_join(worker,0)&&race.result==1);

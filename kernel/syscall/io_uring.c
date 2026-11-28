@@ -193,7 +193,7 @@ struct kernel_io_uring_call {
     struct kernel_io_uring *preparing_ring;
     struct kernel_io_uring_zcrx *preparing_zcrx;
     struct kernel_files_fd_reservation *preparing_fd;
-    unsigned first, submitted;
+    unsigned first, submitted, staged_completions;
     bool allocated;
     const struct kernel_credentials *saved_credentials;
     bool overridden;
@@ -1016,17 +1016,31 @@ static int validate_sqe(const struct kernel_io_uring *ring, const struct uring_s
 
 /* Reserve either a slot in the mapped CQ or an overflow record before
  * consuming a submission. The backing file can block with no ring lock held. */
-static int completion_reserve(struct kernel_io_uring *ring, struct uring_overflow **spare, bool deferred)
+static int completion_reserve_overflow(struct kernel_io_uring *ring, struct uring_overflow **spare)
 {
-    if (!deferred) {
-        KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
-        if (!ring->overflow && cq_ready(ring) + ring->cq_reserved < ring->cq_entries) {
-            ring->cq_reserved++;
-            return 0;
-        }
-    }
     return kernel_heap_allocate(ring->heap, sizeof(**spare), (void **)spare) ?
         -KERNEL_EAGAIN : 0;
+}
+
+static void completion_stage(struct kernel_io_uring *ring, struct kernel_io_uring_call *call,
+    unsigned remaining)
+{
+    KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+    unsigned used=cq_ready(ring)+ring->cq_reserved;
+    if (ring->overflow || used>=ring->cq_entries) return;
+    unsigned count=ring->cq_entries-used;
+    if (count>remaining) count=remaining;
+    if (count>16) count=16;
+    ring->cq_reserved+=count;
+    call->staged_completions=count;
+}
+
+static void completion_unstage(struct kernel_io_uring *ring, struct kernel_io_uring_call *call)
+{
+    if (!call->staged_completions) return;
+    KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+    ring->cq_reserved-=call->staged_completions;
+    call->staged_completions=0;
 }
 static void complete_sqe(struct kernel_io_uring *ring, const struct uring_completion *cqe,
     struct uring_overflow *spare, bool from_worker)
@@ -1195,7 +1209,7 @@ static void run_zcrx(struct uring_pending *request)
     if (canceled) result = -KERNEL_ECANCELED;
     else if (!(kernel_open_file_poll(request->file, request->events, NULL) & request->events))
         result = -KERNEL_EAGAIN;
-    else if (completion_reserve(ring, &spare, true)) result = -KERNEL_ENOMEM;
+    else if (completion_reserve_overflow(ring, &spare)) result = -KERNEL_ENOMEM;
     else {
         unsigned count = request->zcrx_bounded ? request->zcrx_remaining : UINT32_MAX;
         result = count ? kernel_socket_zcrx_receive(&request->file, ring->zcrx, count,
@@ -1654,6 +1668,7 @@ int kernel_io_uring_abort(struct kernel_task *task)
     call->preparing_file = NULL;
     call->preparing_ring = NULL;
     struct kernel_io_uring *ring = from_file(call->file);
+    completion_unstage(ring, call);
     if (call->overridden) {
         task->credentials_override = call->saved_credentials;
         call->overridden = false;
@@ -1781,8 +1796,14 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             entry->credentials = NULL;
             entry->buffers = NULL;
             memcpy(&entry->sqe, slot, sizeof(entry->sqe));
-            resource_error = completion_reserve(ring, &entry->spare, is_deferred(entry->sqe.opcode) ||
-                entry->sqe.opcode == URING_OP_LINK_TIMEOUT);
+            bool deferred=is_deferred(entry->sqe.opcode) || entry->sqe.opcode==URING_OP_LINK_TIMEOUT;
+            if (deferred)
+                completion_unstage(ring, call);
+            else if (!call->staged_completions)
+                completion_stage(ring, call, pending-submitted);
+            if (!deferred && call->staged_completions)
+                call->staged_completions--;
+            else resource_error=completion_reserve_overflow(ring, &entry->spare);
             if (resource_error) break;
             entry->extension = NULL;
             if (wide && entry->sqe.opcode == URING_OP_URING_CMD) {
@@ -1823,6 +1844,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
                 break;
             }
         }
+        completion_unstage(ring, call);
         __atomic_store_n(&ring->shared->sq_head, ring->sq_head, __ATOMIC_RELEASE);
     }
     int events = fast != 0, cancel_next = 0;

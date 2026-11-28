@@ -25,6 +25,7 @@ kernel_pid_t kernel_task_identity_user_number(const struct kernel_pid *p)
 static struct kernel_heap heap;
 static unsigned allocations;
 static _Thread_local int fail_at = -1;
+static unsigned empty_namespace_allocations;
 static _Thread_local unsigned allocation_calls;
 static struct kernel_credentials cred = {.euid = 10, .egid = 20};
 static uint64_t time_ns = 1000000000;
@@ -346,7 +347,8 @@ static void limit(int q, uint64_t n)
 }
 static void clean(void)
 {
-    assert(!msg_namespace_table(kernel_ipc_initial(),0)->queues && !msg_namespace_table(kernel_ipc_initial(),0)->messages && !msg_namespace_table(kernel_ipc_initial(),0)->bytes && allocations==1);
+    assert(!msg_namespace_table(kernel_ipc_initial(),0)->queues && !msg_namespace_table(kernel_ipc_initial(),0)->messages &&
+        !msg_namespace_table(kernel_ipc_initial(),0)->bytes && allocations == empty_namespace_allocations);
     for (unsigned i = 0; i < 4; i++)
         assert(!task[i].msg_request && !task[i].wait.borrows && pid[i].references == 1);
 }
@@ -955,6 +957,17 @@ static void quota(void)
     struct kernel_msginfo i;
     assert(ctl(0, KERNEL_MSG_INFO, &i) == KERNEL_MSGMNI - 1 && i.msgpool == KERNEL_MSGMNI &&
            !i.msgmap && !i.msgtql);
+    unsigned start = (uint32_t)ids[0] & 32767U;
+    unsigned first = (KERNEL_MSGMNI - start) % KERNEL_MSGMNI;
+    unsigned second = (KERNEL_MSGMNI / 2U + KERNEL_MSGMNI - start) % KERNEL_MSGMNI;
+    int old_first = ids[first], old_second = ids[second];
+    rm(old_first);
+    rm(old_second);
+    msg_namespace_table(kernel_ipc_initial(), 0)->next_slot = 1;
+    ids[second] = make();
+    ids[first] = make();
+    assert(ids[second] != old_second && ((uint32_t)ids[second] & 32767U) == KERNEL_MSGMNI / 2U);
+    assert(ids[first] != old_first && ((uint32_t)ids[first] & 32767U) == 0);
     for (unsigned n = 0; n < KERNEL_MSGMNI; n++)
         rm(ids[n]);
     free(ids);
@@ -992,9 +1005,13 @@ static void namespace_isolation(void)
     assert(!kernel_msg_proc_next(left,NULL,&cursor,&id,&row)&&allocations==empty);
     struct kernel_msginfo info;assert(!ctl(0,KERNEL_MSG_INFO,&info));
     assert(!info.msgpool&&!info.msgmap&&!info.msgtql&&allocations==empty);
-    allocation_calls=0;fail_at=0;
-    assert(kernel_msg_get(cpu.current,123,KERNEL_IPC_CREAT|0600)==-KERNEL_ENOMEM);
-    fail_at=-1;assert(!kernel_ipc_namespace_state(left)->msg&&allocations==empty);
+    for (int fail = 0; fail < 2; fail++) {
+        allocation_calls = 0;
+        fail_at = fail;
+        assert(kernel_msg_get(cpu.current,123,KERNEL_IPC_CREAT|0600)==-KERNEL_ENOMEM);
+        fail_at = -1;
+        assert(!kernel_ipc_namespace_state(left)->msg && allocations == empty);
+    }
     int first=(int)kernel_msg_get(cpu.current,123,KERNEL_IPC_CREAT|0600);
     struct packet packet={.type=1,.data="left"};assert(first>=0&&!send(first,&packet,5,0));
     struct msg_queue *held=queue_lookup(first,0);assert(held);
@@ -1040,6 +1057,7 @@ int main(void)
     kernel_wait_domain_init();
     assert(!kernel_msg_init(&heap));
     assert(msg_namespace_table(kernel_ipc_initial(),1));
+    empty_namespace_allocations = allocations;
     for (unsigned i = 0; i < 4; i++) {
         pid[i].number = (int)i + 10;
         pid[i].references = 1;

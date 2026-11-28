@@ -146,7 +146,8 @@ flowchart LR
 `kernel/sched/futex*.c` 实现标准 Linux `futex` 及其扩展语义，为 `glibc` / `musl` 的 `pthread_mutex`、`pthread_cond` 与 `pthread_rwlock` 提供底层支撑：
 
 - **两级散列结构**：全局维护 **256 个桶**（`futex_buckets[256]`，每桶持有一把 `Rank 26` 互斥锁保护比较-入队原子性）与 **1,024 条底层等待队列**（`FUTEX_WAIT_QUEUES`）；短链唤醒（登记数 ≤ 16）直接批量摘取令牌在锁外通知，避免构造游标开销。
-- **多地址复合等待（`futex_waitv`）**：支持单次系统调用同时监视最多 **128 个**独立的 32 位 Futex 地址（适用于多线程游戏引擎与事件循环），任一地址被唤醒立即返回最小就绪下标。
+- **多地址复合等待（`futex_waitv`）**。单次调用登记最多 **128 个** 32 位 Futex 地址。唤醒者发布请求级标记，各项继续保存自己的已消费状态。登记期间只检查请求标记，待在途通知和队列节点清理后，按原序选择最小已消费下标。
+- **多目标进程等待**。阻塞式全体子进程或进程组等待先登记通知，再扫描当前可报告状态。扫描后的新事件由等待令牌接收。指定单个进程标识时沿直接身份查找路径。
 - **优先级继承（Priority Inheritance，PI）**：实现 `FUTEX_LOCK_PI` / `UNLOCK_PI` / `TRYLOCK_PI` / `LOCK_PI2` 及 `WAIT_REQUEUE_PI` / `CMP_REQUEUE_PI`。当高优先级线程阻塞在低优先级线程持有的 PI 锁上时，`kernel_futex_pi_recalculate_locked()` 沿锁依赖链（最大深度 1,024，成环立即返回 `EDEADLK`）向上传递最高有效优先级，防止优先级反转；多核下 PI 队首等待者在持锁者活跃运行于远核时同样支持最长 `50 µs` 短自旋。
 - **健壮互斥锁（Robust List）退出清理**：线程退出时，`kernel_futex_release_robust()` 自动遍历用户态登记的健壮锁链表（上限 2,048 项），为尚未释放的普通锁写入 `FUTEX_OWNER_DIED` 标志并唤醒等待者，为 PI 锁安全移交所有权，防止持锁线程意外崩溃导致其他线程永久死锁。
 

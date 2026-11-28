@@ -74,6 +74,7 @@
 #define PACKET_OUTGOING 4U
 #define UDP_MAX_PAYLOAD 65507U
 #define UDP_INLINE_COPY_LIMIT 2048U
+#define UDP_RETIRE_BATCH 4U
 #define UDP_RECEIVE_LIMIT (96U * 1024U)
 #define RAW_MAX_PAYLOAD 65515U
 #define SOCKET_WRITE_BATCH 4U
@@ -205,7 +206,7 @@ struct kernel_socket {
     ip_addr_t multicast_source;
     uint32_t rx_bytes;
     uint32_t rx_limit;
-    uint8_t udp_spare_count;
+    uint8_t udp_spare_count, udp_retire_pending;
     int error;
     uint8_t type;
     uint8_t domain;
@@ -3466,6 +3467,7 @@ static void retire_received(struct kernel_socket *socket)
     struct pbuf *udp_payload = NULL;
     uint32_t credit = socket->receive_credit;
     socket->retired_head = socket->retired_tail = 0;
+    socket->udp_retire_pending = 0;
     socket->receive_credit = 0;
     if (packets && !packets->next && socket->udp && !socket->destroying &&
         socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH) {
@@ -4584,7 +4586,8 @@ retry:
         return 0;
     }
     if (capacity > (uint32_t)__INT_MAX__) capacity = __INT_MAX__;
-    uint32_t available = kernel_socket_preserves_messages(socket) ? packet_available(packet) : socket->rx_bytes;
+    int datagram = kernel_socket_preserves_messages(socket);
+    uint32_t available = datagram ? packet_available(packet) : socket->rx_bytes;
     if (continuing_peek) available -= request->peek_offset;
     struct socket_packet *control_packet=packet;
     uint32_t control_offset=0;
@@ -4625,7 +4628,7 @@ retry:
     request->packet = packet;
     request->bytes = length;
     request->completed_bytes = 0;
-    request->datagram = kernel_socket_preserves_messages(socket);
+    request->datagram = datagram;
     request->pin = *pin_owner;
     request->pin_owner = pin_owner;
     *pin_owner = 0;
@@ -4854,6 +4857,17 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
             if (socket->retired_tail) socket->retired_tail->next = retired;
             else socket->retired_head = retired;
             socket->retired_tail = tail;
+            /* Small loopback payloads stay charged to the protocol heap
+             * until the reader returns a bounded prefix under one scope. */
+            if (!parallel && udp_loopback &&
+                !retired->payload->next && retired->payload->tot_len <= UDP_INLINE_COPY_LIMIT &&
+                socket->packets_head && (needs_reap || socket->udp_retire_pending) &&
+                ++socket->udp_retire_pending < UDP_RETIRE_BATCH) {
+                needs_reap=0;
+            } else if (socket->udp_retire_pending) {
+                socket->udp_retire_pending=0;
+                needs_reap=1;
+            }
             retired = 0;
         }
         /* Only consumption owns work here. tcp_recved sends its own window

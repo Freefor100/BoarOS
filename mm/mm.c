@@ -158,7 +158,7 @@ struct kernel_mm_record {
     uint32_t users;
     uint32_t record_references; /* MM owner and weak pagemap/userfaultfd handles. */
     struct kernel_userfault_ctx *userfaults; /* MM operations writer updates the list. */
-    struct kernel_aio_context *aio_contexts;
+    struct kernel_aio_registry aio;
     uint32_t aio_destinations, aio_fork_waiters;
     uint32_t coredump_filter; /* MM-owned: CLONE_VM shares; fork/exec copy */
     uint32_t core_remote; /* high bit: dump owner, low bits: remote writers */
@@ -671,6 +671,7 @@ enum kernel_mm_status kernel_mm_create(
     record->references = 1U;
     record->record_references = 1U;
     record->coredump_filter = 0x33U;
+    kernel_raw_lock_init(&record->aio.lock, KERNEL_RAW_RANK_OBJECT);
     kernel_raw_rwlock_init(&record->metadata, KERNEL_RAW_RANK_MM);
     kernel_rwlock_init(&record->operations, 25, (uintptr_t)record);
     kernel_rwlock_init(&record->vma_lock, 31, (uintptr_t)record);
@@ -1878,6 +1879,7 @@ static enum kernel_mm_status mm_fork_impl(
         __atomic_load_n(&source_record->has_secret_mappings, __ATOMIC_ACQUIRE);
     destination_record->membarrier_registrations =
         __atomic_load_n(&source_record->membarrier_registrations, __ATOMIC_ACQUIRE);
+    kernel_raw_lock_init(&destination_record->aio.lock, KERNEL_RAW_RANK_OBJECT);
     kernel_raw_rwlock_init(&destination_record->metadata, KERNEL_RAW_RANK_MM);
     kernel_rwlock_init(&destination_record->operations, 25, (uintptr_t)destination_record);
     kernel_rwlock_init(&destination_record->vma_lock, 31, (uintptr_t)destination_record);
@@ -6618,9 +6620,9 @@ int kernel_mm_msync(struct kernel_mm *mm, uint64_t address,
     return sync_mapped_ranges(mm,address,length,flags,&operation);
 }
 
-struct kernel_aio_context **kernel_mm_aio_contexts(struct kernel_mm *mm)
+struct kernel_aio_registry *kernel_mm_aio_registry(struct kernel_mm *mm)
 {
-    return &mm->record->aio_contexts;
+    return &mm->record->aio;
 }
 
 int kernel_mm_aio_map(struct kernel_mm *mm, uint64_t length, uint64_t *address,
@@ -10723,18 +10725,83 @@ int kernel_mm_munlockall(struct kernel_mm *mm)
     return 0;
 }
 
+static void mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
+    unsigned count, unsigned char *present)
+{
+    uint64_t end = start + (uint64_t)count * BOAROS_PAGE_SIZE;
+    uint64_t cursor = start;
+    memset(present, 0, count);
+    KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
+    while (cursor < end) {
+        uint64_t first = cursor, found;
+        enum arch_mmu_status status = arch_mmu_user_next_owned(&record->space,
+            &cursor, end, &found);
+        if (status == ARCH_MMU_STATUS_NOT_MAPPED) break;
+        if (status != ARCH_MMU_STATUS_OK) __builtin_trap();
+        /* A huge leaf can start before the range and end after it. */
+        if (found < first) found = first;
+        uint64_t last = cursor < end ? cursor : end;
+        memset(present + ((found - start) >> BOAROS_PAGE_SHIFT), 1,
+            (last - found) >> BOAROS_PAGE_SHIFT);
+    }
+}
+
+static void mincore_backing_pages(struct kernel_mm *mm,
+    struct kernel_open_file_description *file, struct kernel_memory_object *object,
+    uint64_t offset, unsigned count, unsigned char *present)
+{
+    const struct kernel_vfs_file *vfs_file = file ? kernel_open_file_vfs_borrow(file) : NULL;
+    if (!object) object = kernel_vfs_file_memory(vfs_file);
+    struct kernel_page_cache *cache = object ? NULL : kernel_open_file_page_cache(file);
+    uint64_t index = offset >> BOAROS_PAGE_SHIFT;
+    for (unsigned i = 0; i < count; i++, index++) {
+        if (present[i]) continue;
+        if (object) {
+            uint64_t physical;
+            enum kernel_memory_object_status status = kernel_memory_object_find_page(object,
+                index, &physical);
+            if (!status) {
+                present[i] = 1;
+                if (physical_page_release(mm->allocator, physical)) __builtin_trap();
+            } else if (status != KERNEL_MEMORY_OBJECT_NOT_FOUND) __builtin_trap();
+        } else {
+            present[i] = kernel_page_cache_resident(cache, vfs_file, index);
+        }
+    }
+}
+
+static void mincore_huge_pages(struct kernel_hugetlb_map *map, uint64_t offset,
+    unsigned count, unsigned char *present)
+{
+    for (unsigned i = 0; i < count;) {
+        if (present[i]) {
+            i++;
+            offset += BOAROS_PAGE_SIZE;
+            continue;
+        }
+        unsigned pages = (ARCH_MMU_HUGE_SIZE - offset % ARCH_MMU_HUGE_SIZE) >> BOAROS_PAGE_SHIFT;
+        if (pages > count - i) pages = count - i;
+        if (kernel_hugetlb_map_resident(map, offset / ARCH_MMU_HUGE_SIZE))
+            memset(present + i, 1, pages);
+        i += pages;
+        offset += (uint64_t)pages * BOAROS_PAGE_SIZE;
+    }
+}
+
 int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
     unsigned char *output, unsigned *completed)
 {
+    unsigned char present[16];
     *completed = 0;
-    if (!count || count > 16 || (address & BOAROS_PAGE_MASK)) return -KERNEL_EINVAL;
+    if (!count || count > sizeof(present) || (address & BOAROS_PAGE_MASK)) return -KERNEL_EINVAL;
     struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0};
     if (mm_operation_begin(mm, &operation)) return -KERNEL_EAGAIN;
-    struct kernel_mm_record *record = operation.record;
     for (unsigned i = 0; i < count;) {
+        struct kernel_mm_record *record = operation.record;
         struct kernel_vma vma;
         if (kernel_vma_set_lookup(record->vmas, address, &vma)) return -KERNEL_ENOMEM;
-        uint64_t generation = kernel_vma_set_generation(record->vmas);
+        uint64_t pages = (vma.end - address) >> BOAROS_PAGE_SHIFT;
+        unsigned batch = pages < count - i ? (unsigned)pages : count - i;
         uint64_t offset = vma.backing_offset + address - vma.start;
         struct kernel_open_file_description *file = 0;
         struct kernel_memory_object *object = 0;
@@ -10753,11 +10820,17 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
             file = kernel_elf64_source_file(source);
             for (uint32_t j = 0; j < kernel_elf64_source_run_count(source); j++) {
                 const struct kernel_elf64_source_run *run = kernel_elf64_source_run_at(source, j);
-                if (offset >= run->start && offset < run->end) {
-                    if (run->kind == KERNEL_ELF64_SOURCE_RUN_FILE) offset = run->file_offset + offset - run->start;
-                    else file = 0;
+                if (offset < run->start) {
+                    pages = (run->start - offset) >> BOAROS_PAGE_SHIFT;
+                    if (batch > pages) batch = (unsigned)pages;
                     break;
                 }
+                if (offset >= run->end) continue;
+                pages = (run->end - offset) >> BOAROS_PAGE_SHIFT;
+                if (batch > pages) batch = (unsigned)pages;
+                if (run->kind == KERNEL_ELF64_SOURCE_RUN_FILE) offset = run->file_offset + offset - run->start;
+                else file = 0;
+                break;
             }
             if (file) {
                 struct kernel_mm_elf_source *owner = vma.backing_owner;
@@ -10766,49 +10839,33 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
             }
         } else if (vma.kind == KERNEL_VMA_KIND_ANON_SHARED || vma.kind == KERNEL_VMA_KIND_SYSV_SHM)
             object = vma.backing;
-        int present;
-        {
-            uint64_t cursor = address, found;
-            KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
-            enum arch_mmu_status status = arch_mmu_user_next_owned(&record->space, &cursor,
-                address + BOAROS_PAGE_SIZE, &found);
-            if (status != ARCH_MMU_STATUS_OK && status != ARCH_MMU_STATUS_NOT_MAPPED) __builtin_trap();
-            present = status == ARCH_MMU_STATUS_OK;
-        }
-        if (!present && !file && vma.kind==KERNEL_VMA_KIND_HUGETLB_SHARED)
-            present=kernel_hugetlb_map_resident(vma.backing,
-                (vma.backing_offset+address-vma.start)/ARCH_MMU_HUGE_SIZE);
+        mincore_owned_pages(record, address, batch, present);
+        if (vma.kind == KERNEL_VMA_KIND_HUGETLB_SHARED && !file)
+            mincore_huge_pages(vma.backing, offset, batch, present);
         if (file || object) {
+            uint64_t generation = kernel_vma_set_generation(record->vmas);
             if (borrow && (*borrow == UINT32_MAX || ++*borrow == 0)) __builtin_trap();
             if (object && kernel_memory_object_acquire(object)) __builtin_trap();
             /* inode mutation can invalidate this MM: retain the actual source,
              * end the MM gate before taking inode/cache/object qualifications. */
             mm_operation_end(&operation);
-            if (file && !kernel_vfs_file_mincore_allowed(kernel_open_file_vfs_borrow(file))) present = 1;
-            else if (!present && vma.role == KERNEL_VMA_ROLE_HUGETLB_FILE)
-                present=kernel_hugetlb_map_resident(kernel_vfs_node_hugetlb(kernel_open_file_node(file)),
-                    offset/ARCH_MMU_HUGE_SIZE);
-            else if (!present) {
-                struct kernel_memory_object *backing = object ? object : kernel_vfs_file_memory(kernel_open_file_vfs_borrow(file));
-                if (backing) {
-                    uint64_t physical;
-                    enum kernel_memory_object_status status = kernel_memory_object_find_page(backing, offset >> BOAROS_PAGE_SHIFT, &physical);
-                    if (!status) {
-                        present = 1;
-                        if (physical_page_release(mm->allocator, physical)) __builtin_trap();
-                    } else if (status != KERNEL_MEMORY_OBJECT_NOT_FOUND) __builtin_trap();
-                } else present = kernel_page_cache_resident(kernel_open_file_page_cache(file),
-                    kernel_open_file_vfs_borrow(file), offset >> BOAROS_PAGE_SHIFT);
-            }
+            if (file && !kernel_vfs_file_mincore_allowed(kernel_open_file_vfs_borrow(file)))
+                memset(present, 1, batch);
+            else if (vma.role == KERNEL_VMA_ROLE_HUGETLB_FILE)
+                mincore_huge_pages(kernel_vfs_node_hugetlb(kernel_open_file_node(file)),
+                    offset, batch, present);
+            else
+                mincore_backing_pages(mm, file, object, offset, batch, present);
             if (object) kernel_memory_object_release(&object);
             if (borrow && !__atomic_fetch_sub(borrow, 1, __ATOMIC_RELEASE)) __builtin_trap();
             if (mm_operation_begin(mm, &operation)) return -KERNEL_EAGAIN;
-            int changed = generation != kernel_vma_set_generation(record->vmas);
-            if (changed) continue;
+            if (record != operation.record ||
+                generation != kernel_vma_set_generation(operation.record->vmas)) continue;
         }
-        output[i] = (unsigned char)present;
-        *completed = ++i;
-        address += BOAROS_PAGE_SIZE;
+        memcpy(output + i, present, batch);
+        i += batch;
+        *completed = i;
+        address += (uint64_t)batch * BOAROS_PAGE_SIZE;
     }
     return 0;
 }

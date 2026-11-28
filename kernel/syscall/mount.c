@@ -580,16 +580,8 @@ static int import_mount_query(struct kernel_mm *mm,uint64_t address,bool by_fd,
     if (kernel_user_range_check(address,size)) return -KERNEL_EFAULT;
 
     /* The Linux structure import validates future bytes before known fields. */
-    for (size_t offset=sizeof(*request);offset<size;) {
-        unsigned char bytes[64];
-        size_t count=size-offset;
-        if (count>sizeof(bytes)) count=sizeof(bytes);
-        size_t page_left=BOAROS_PAGE_SIZE-((address+offset)&BOAROS_PAGE_MASK);
-        if (count>page_left) count=page_left;
-        if (kernel_copy_from_user(mm,bytes,address+offset,count,&copied)) return -KERNEL_EFAULT;
-        for (size_t i=0;i<count;i++) if (bytes[i]) return -KERNEL_E2BIG;
-        offset+=count;
-    }
+    int tail_error=kernel_user_check_zero_tail(mm,address,sizeof(*request),size);
+    if (tail_error) return tail_error;
     *request=(struct native_mount_query){0};
     size_t count=size<sizeof(*request)?size:sizeof(*request);
     if (kernel_copy_from_user(mm,request,address,count,&copied)) return -KERNEL_EFAULT;
@@ -827,8 +819,22 @@ static int statmount_query(struct kernel_task *caller,struct kernel_mm *mm,const
     return result;
 }
 
+/* The root is the retained candidate that sorts last in the requested order. */
+static void sift_mount_ids(uint64_t *ids,size_t count,size_t root,bool reverse)
+{
+    uint64_t id=ids[root];
+    for (size_t child=2*root+1;child<count;child=2*root+1) {
+        if (child+1<count && (reverse?ids[child+1]<ids[child]:ids[child+1]>ids[child]))
+            child++;
+        if (reverse?id<=ids[child]:id>=ids[child]) break;
+        ids[root]=ids[child];
+        root=child;
+    }
+    ids[root]=id;
+}
+
 static int collect_mount_ids(const struct kernel_fs_context *fs,const struct native_mount_query *request,
-    struct kernel_mount_namespace *ns,uint64_t *ids,size_t capacity,size_t *count,bool reverse,bool empty)
+    struct kernel_mount_namespace *ns,uint64_t *ids,size_t capacity,size_t limit,size_t *count,bool reverse)
 {
     struct kernel_fs_mounts current __attribute__((cleanup(kernel_fs_mounts_release)))={0};
     struct kernel_vfs_path *foreign __attribute__((cleanup(kernel_files_path_guard_release)))=NULL;
@@ -849,15 +855,30 @@ static int collect_mount_ids(const struct kernel_fs_context *fs,const struct nat
         origin=NULL;
     } else if (!kernel_vfs_mount_contains(top,root)) return 0;
 
-    if (empty) return 0;
+    if (!limit) return 0;
     uint64_t cursor=request->param;
     if (!reverse && cursor==UINT64_MAX) cursor=0;
+    bool heap_ready=false;
     for (struct kernel_vfs_mount *m=base;m;m=kernel_vfs_mount_next(m,base)) {
         uint64_t id=kernel_vfs_unique_mount_id(m->id);
         if (id==request->id || (cursor && (reverse?id>=cursor:id<=cursor))) continue;
         if (origin && !kernel_vfs_mount_reachable(m,origin)) continue;
-        if (*count<capacity) ids[*count]=id;
-        (*count)++;
+        if (*count<capacity) {
+            ids[(*count)++]=id;
+        } else if (capacity<limit) {
+            /* Only size the retry until its storage can hold a full result. */
+            if (++*count==limit) break;
+        } else {
+            if (!heap_ready) {
+                for (size_t root=capacity/2;root;root--)
+                    sift_mount_ids(ids,capacity,root-1,reverse);
+                heap_ready=true;
+            }
+            if (reverse?id>ids[0]:id<ids[0]) {
+                ids[0]=id;
+                sift_mount_ids(ids,capacity,0,reverse);
+            }
+        }
     }
     return 0;
 }
@@ -886,35 +907,30 @@ static long listmount_query(struct kernel_task *caller,struct kernel_mm *mm,cons
     result=resolve_mount_query_fd(caller,&request,false,&pin,&ns,&unused);
     if (result) return result;
 
-    uint64_t *ids=NULL;
-    size_t capacity=0,count=0;
+    uint64_t inline_ids[16],*ids=inline_ids;
+    size_t capacity=limit<16?limit:16,count=0;
     for (;;) {
-        result=collect_mount_ids(fs,&request,ns,ids,capacity,&count,flags&LISTMOUNT_REVERSE,!limit);
+        result=collect_mount_ids(fs,&request,ns,ids,capacity,limit,&count,flags&LISTMOUNT_REVERSE);
         if (result || count<=capacity) break;
-        if (ids) kernel_heap_release(fs->heap,ids);
-        ids=NULL;
-        if (count>SIZE_MAX/sizeof(*ids) ||
-            kernel_heap_allocate(fs->heap,count*sizeof(*ids),(void **)&ids)) return -KERNEL_ENOMEM;
+        if (ids!=inline_ids) kernel_heap_release(fs->heap,ids);
+        if (kernel_heap_allocate(fs->heap,count*sizeof(*ids),(void **)&ids)) return -KERNEL_ENOMEM;
         capacity=count;
     }
     if (!result && count) {
         qsort(ids,count,sizeof(*ids),compare_mount_ids);
-        size_t output_count=count<limit?count:limit;
-        uint64_t *source=ids;
         if (flags&LISTMOUNT_REVERSE) {
-            source=ids+count-output_count;
-            for (size_t i=0;i<output_count/2;i++) {
-                size_t tail=output_count-1-i;
-                uint64_t value=source[i];
-                source[i]=source[tail];
-                source[tail]=value;
+            for (size_t i=0;i<count/2;i++) {
+                size_t tail=count-1-i;
+                uint64_t value=ids[i];
+                ids[i]=ids[tail];
+                ids[tail]=value;
             }
         }
         size_t copied;
-        result=kernel_copy_to_user(mm,args[1],source,output_count*sizeof(*ids),&copied) ?
-            -KERNEL_EFAULT : (int)output_count;
+        result=kernel_copy_to_user(mm,args[1],ids,count*sizeof(*ids),&copied) ?
+            -KERNEL_EFAULT : (int)count;
     }
-    if (ids) kernel_heap_release(fs->heap,ids);
+    if (ids!=inline_ids) kernel_heap_release(fs->heap,ids);
     return result;
 }
 

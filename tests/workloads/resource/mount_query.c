@@ -103,6 +103,34 @@ static void verify_chroot(uint64_t outside, uint64_t inside)
     CHECK(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0);
 }
 
+static void verify_pagination(void)
+{
+    const char base[]="/tmp/mount-query/page";
+    enum { MOUNTS=24 };
+    char path[sizeof(base)+4];
+    uint64_t expected[MOUNTS], ids[MOUNTS];
+    CHECK(!mkdir(base,0755) && !mount("page-tmpfs",base,"tmpfs",0,NULL));
+    struct request request={.size=24,.id=path_id(base,UNIQUE_STATX)};
+    for (unsigned i=0;i<MOUNTS;i++) {
+        snprintf(path,sizeof(path),"%s/%02u",base,i);
+        CHECK(!mkdir(path,0755) && !mount(path,path,NULL,MS_BIND,NULL));
+        expected[i]=path_id(path,UNIQUE_STATX);
+        if (i) CHECK(expected[i-1]<expected[i]);
+    }
+    CHECK(list(&request,ids,6,0)==6 && !memcmp(ids,expected,6*sizeof(*ids)));
+    request.param=ids[5];
+    CHECK(list(&request,ids,6,0)==6 && !memcmp(ids,expected+6,6*sizeof(*ids)));
+    request.param=0;
+    CHECK(list(&request,ids,20,REVERSE)==20);
+    for (unsigned i=0;i<20;i++) CHECK(ids[i]==expected[MOUNTS-1-i]);
+    request.param=ids[19];
+    CHECK(list(&request,ids,20,REVERSE)==4);
+    for (unsigned i=0;i<4;i++) CHECK(ids[i]==expected[3-i]);
+    request.param=0;
+    CHECK(list(&request,ids,MOUNTS,0)==MOUNTS && !memcmp(ids,expected,sizeof(ids)));
+    CHECK(!umount2(base,MNT_DETACH) && !rmdir(base));
+}
+
 int main(void)
 {
     CHECK(!unshare(CLONE_NEWNS) && !mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL));
@@ -176,6 +204,7 @@ int main(void)
     req.param=0;
     ERROR(list(&req,ids,1000001U,0),EOVERFLOW);
     ERROR(list(&req,(void *)1,1,0),EFAULT);
+    verify_pagination();
 
     int tree=syscall(428,AT_FDCWD,bind_point,O_CLOEXEC);
     CHECK(tree>=0 && by_file(tree).id==b.id && !close(tree));

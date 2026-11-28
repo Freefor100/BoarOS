@@ -42,6 +42,11 @@ enum kernel_uaccess_status kernel_copy_from_user(
 size_t kernel_copy_from_user_nofault(struct kernel_mm *, void *,
     uint64_t user_source, size_t size);
 
+/* Check structure bytes after the known prefix. Return E2BIG for a nonzero
+ * byte and EFAULT for inaccessible memory. Check each page before the next. */
+int kernel_user_check_zero_tail(struct kernel_mm *, uint64_t address,
+    size_t known, size_t size);
+
 /* write/COW解析完成后，对实际pin的对齐32位字执行原生原子比较交换。
  * pin负责页存活；futex键、比较与等待登记的同步由futex桶操作负责。 */
 enum kernel_uaccess_status kernel_user_cmpxchg_u32(

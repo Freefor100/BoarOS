@@ -478,15 +478,8 @@ static enum kernel_syscall_status import_clone3(struct kernel_task *caller,
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     size_t length = size < sizeof(*args) ? (size_t)size : sizeof(*args);
-    for (uint64_t offset=sizeof(*args); offset<size;) {
-        unsigned char tail[64];
-        size_t count = size-offset < sizeof(tail) ? (size_t)(size-offset) : sizeof(tail);
-        if (address > UINT64_MAX-offset || kernel_copy_from_user(mm,tail,address+offset,count,&copied) != KERNEL_UACCESS_STATUS_OK || copied != count) {
-            decoded->value=-KERNEL_EFAULT; return KERNEL_SYSCALL_STATUS_OK;
-        }
-        for(size_t i=0;i<count;i++) if(tail[i]) { decoded->value=-KERNEL_E2BIG; return KERNEL_SYSCALL_STATUS_OK; }
-        offset+=count;
-    }
+    int tail_error=kernel_user_check_zero_tail(mm,address,sizeof(*args),size);
+    if (tail_error) { decoded->value=tail_error;return KERNEL_SYSCALL_STATUS_OK; }
     if (kernel_copy_from_user(mm, args, address, length, &copied) != KERNEL_UACCESS_STATUS_OK || copied != length) {
         decoded->value = -KERNEL_EFAULT; return KERNEL_SYSCALL_STATUS_OK;
     }
