@@ -151,6 +151,33 @@ static void names_peek_trunc(void)
     CHECK(receive_many(receiver,m,1,0,0)==1 && m[0].length==2 && source.sin_family==AF_INET && source.sin_port && m[0].header.msg_namelen==sizeof(source));
     CHECK(!close(sender) && !close(receiver));passed("peek-trunc-name-input-output");
 }
+static void udp_payload_fault(void)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    CHECK(page>=4096);
+    unsigned char *region=mmap(NULL,page*2,PROT_READ|PROT_WRITE,
+        MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(region!=MAP_FAILED);
+    unsigned char *payload=region+page-736;
+    memset(payload,0x53,736);
+    int tx=socket(AF_INET,SOCK_DGRAM,0),rx=socket(AF_INET,SOCK_DGRAM,0);
+    CHECK(tx>=0 && rx>=0);
+    struct sockaddr_in address={.sin_family=AF_INET,.sin_addr={htonl(INADDR_LOOPBACK)}};
+    socklen_t length=sizeof(address);
+    CHECK(!bind(rx,(void *)&address,length) && !getsockname(rx,(void *)&address,&length));
+    unsigned char received[1472];
+    CHECK(!mprotect(region+page,page,PROT_NONE));
+    CHECK(sendto(tx,payload,sizeof(received),0,(void *)&address,length)==-1 && errno==EFAULT);
+    CHECK(recv(rx,received,sizeof(received),MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    CHECK(!mprotect(region+page,page,PROT_READ|PROT_WRITE));
+    /* The second page has no resident payload until the send faults it in. */
+    CHECK(sendto(tx,payload,sizeof(received),0,(void *)&address,length)==sizeof(received));
+    CHECK(recv(rx,received,sizeof(received),0)==sizeof(received));
+    CHECK(!memcmp(received,payload,736));
+    for (size_t i=736;i<sizeof(received);i++) CHECK(!received[i]);
+    CHECK(!munmap(region,page*2) && !close(rx) && !close(tx));
+    passed("udp-cross-page-copy-fault-and-retry");
+}
 static void prefix_and_lazy_faults(void)
 {
     int p[2];CHECK(!socketpair(AF_UNIX,SOCK_DGRAM,0,p));char data[2]={0};struct iovec iov[2];struct message m[2];
@@ -374,6 +401,6 @@ int main(int argc,char **argv)
     raw_clock_errno();
     malformed_later_entry();closed_descriptor_prefix();
     if(argc==2 && !strcmp(argv[1],"prefix")) { printf("MMSG PASS cases=%u\n",cases);return 0; }
-    validation();families();names_peek_trunc();prefix_and_lazy_faults();timeout_points();control_batch();output_faults();vector_limits();control_output_faults();pinned_descriptor();signal_prefix();
+    validation();families();names_peek_trunc();udp_payload_fault();prefix_and_lazy_faults();timeout_points();control_batch();output_faults();vector_limits();control_output_faults();pinned_descriptor();signal_prefix();
     printf("MMSG PASS cases=%u\n",cases);return 0;
 }

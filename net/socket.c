@@ -16,6 +16,7 @@
 
 #include <arch/context.h>
 #include <arch/timer.h>
+#include <arch/uaccess.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/fs_context.h>
@@ -71,6 +72,7 @@
 #define PACKET_OTHERHOST 3U
 #define PACKET_OUTGOING 4U
 #define UDP_MAX_PAYLOAD 65507U
+#define UDP_INLINE_COPY_LIMIT 2048U
 #define UDP_RECEIVE_LIMIT (96U * 1024U)
 #define RAW_MAX_PAYLOAD 65515U
 #define SOCKET_WRITE_BATCH 4U
@@ -4792,8 +4794,12 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
 #endif
         if (socket->receive_credit > UINT32_MAX - bytes) __builtin_trap();
         if (!peek && !request->datagram) socket->receive_credit += bytes;
-        if (retired && (!boaros_lwip_parallel_enabled() ||
-            (request->datagram && !retired->loopback && !socket->packets_head))) {
+        int parallel = boaros_lwip_parallel_enabled();
+        int empty_external_queue = request->datagram && !socket->packets_head &&
+            retired && !retired->loopback;
+        if (retired && (empty_external_queue ||
+            (!parallel && !(has_udp_return && !udp_loopback &&
+                kernel_network_virtio_rx_owned(retired->payload))))) {
             if (socket->retired_tail) socket->retired_tail->next = retired;
             else socket->retired_head = retired;
             socket->retired_tail = tail;
@@ -4814,7 +4820,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         }
 #endif
         if (needs_reap && (socket->receive_credit || socket->retired_head)) {
-            if ((has_udp_return || kernel_socket_is_tcp(socket)) && !boaros_lwip_parallel_enabled() &&
+            if ((has_udp_return || kernel_socket_is_tcp(socket)) && !parallel &&
                 !socket->receive_retry && !network_is_stopping() &&
                 !kernel_io_context_inline()->locks) {
                 /* Splice still holds its pipe write lease here. Leave the
@@ -4928,6 +4934,7 @@ enum socket_protocol_operation { SOCKET_PROTOCOL_STREAM, SOCKET_PROTOCOL_DATAGRA
     SOCKET_PROTOCOL_DATAGRAM_SEND, SOCKET_PROTOCOL_DATAGRAM_CANCEL,
     SOCKET_PROTOCOL_DISPOSE, SOCKET_PROTOCOL_FLUSH };
 static int protocol_request(struct kernel_socket_write_request *,enum socket_protocol_operation);
+static int datagram_send_owned(struct kernel_socket_write_request *, int caller_only);
 
 static void socket_link_active_write(struct kernel_socket_write_request *request)
 {
@@ -5286,6 +5293,17 @@ static int datagram_prepare_payload(struct kernel_socket_write_request *request)
     return request->protocol_payload?0:-KERNEL_ENOMEM;
 }
 
+static int prepare_inet_payload(struct kernel_socket_write_request *request)
+{
+    int result = boaros_lwip_parallel_enabled()
+        ? (network_is_stopping() ? -KERNEL_EIO : datagram_prepare_payload(request))
+        : protocol_request(request, SOCKET_PROTOCOL_DATAGRAM_PREPARE);
+    if (result == -KERNEL_ENOMEM && kernel_socket_is_udp(request->socket) &&
+        udp_has_pending(request->socket))
+        (void)protocol_request(request, SOCKET_PROTOCOL_DATAGRAM_CANCEL);
+    return result;
+}
+
 /* Admission consumes borrowed UNIX names before a payload copy can fault.
  * Only the request, final payload and INET address remain live afterwards. */
 int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
@@ -5409,15 +5427,14 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
     result=-KERNEL_ENOMEM;
     struct socket_packet *packet = 0;
     if (request->socket->domain == KERNEL_SOCKET_DOMAIN_INET) {
-        if (boaros_lwip_parallel_enabled()) {
-            result=network_is_stopping()?
-                -KERNEL_EIO:datagram_prepare_payload(request);
-        } else result=protocol_request(request,SOCKET_PROTOCOL_DATAGRAM_PREPARE);
-        if(result) {
-            if (result==-KERNEL_ENOMEM && kernel_socket_is_udp(socket) && udp_has_pending(socket))
-                (void)protocol_request(request,SOCKET_PROTOCOL_DATAGRAM_CANCEL);
-            goto out;
-        }
+#if ARCH_UACCESS_NATIVE
+        if (!kernel_source && count && count <= UDP_INLINE_COPY_LIMIT &&
+            kernel_socket_is_udp(socket) && !(flags & KERNEL_SOCKET_MSG_MORE) &&
+            !boaros_lwip_parallel_enabled() && !udp_has_pending(socket))
+            return 0;
+#endif
+        result=prepare_inet_payload(request);
+        if(result)goto out;
     } else {
         size_t size=sizeof(*packet)+(size_t)count+link_header;
         packet = request->packet;
@@ -5569,6 +5586,42 @@ Out:
     return result;
 }
 
+#if ARCH_UACCESS_NATIVE
+static __attribute__((noinline)) int try_datagram_inline(
+    struct kernel_socket_write_request *request, struct kernel_mm *mm,
+    struct kernel_uaccess_iov_cursor *cursor, size_t *copied, int *result)
+{
+    size_t count = (size_t)request->payload_size;
+    if (!cursor || cursor->count != 1 || cursor->index || cursor->offset ||
+        cursor->iov[0].length < count)
+        return 0;
+
+    struct kernel_socket_protocol_scope protocol;
+    if (!protocol_enter(&protocol, 1, 1))
+        return 0;
+    int complete = 0;
+    if (protocol.outer && !udp_has_pending(request->socket)) {
+        *result = network_is_stopping() ? -KERNEL_EIO : datagram_prepare_payload(request);
+        complete = 1;
+        if (!*result) {
+            struct pbuf *payload = request->protocol_payload;
+            *copied = kernel_copy_from_user_nofault(mm, payload->payload,
+                cursor->iov[0].base, count);
+            cursor->offset = *copied;
+            complete = *copied == count;
+            if (complete) {
+                *result = datagram_send_owned(request, 0);
+                if (*result >= 0 && !(request->progressed &
+                        (SOCKET_WRITE_DEFERRED | SOCKET_WRITE_LOOPBACK_INLINE)))
+                    service_inline(&protocol);
+            }
+        }
+    }
+    kernel_socket_protocol_leave(&protocol);
+    return complete;
+}
+#endif
+
 int kernel_socket_packet_write(struct kernel_socket_write_request *request,
     struct kernel_mm *mm,struct kernel_uaccess_iov_cursor *cursor,
     const void *kernel_buffer,int *user_fault,struct kernel_socket_message *message)
@@ -5578,17 +5631,32 @@ int kernel_socket_packet_write(struct kernel_socket_write_request *request,
     struct kernel_socket_control **control=message?&message->control:&request->automatic_control;
     struct socket_packet *packet=request->packet;
     uint64_t count=request->payload_size;
-    void *data=request->socket->domain==KERNEL_SOCKET_DOMAIN_INET
+    int inet=request->socket->domain==KERNEL_SOCKET_DOMAIN_INET;
+    size_t prefix=0;
+    int result=0;
+#if ARCH_UACCESS_NATIVE
+    if (inet && !request->protocol_payload) {
+        if (!kernel_buffer && try_datagram_inline(request,mm,cursor,&prefix,&result))
+            goto out;
+        /* A hardware copy fault leaves an unpublished prefix in the request.
+         * Resolve the fault through ordinary user copy after leaving the protocol. */
+        if (!request->protocol_payload) {
+            result=prepare_inet_payload(request);
+            if (result) goto out;
+        }
+    }
+#endif
+    void *data=inet
         ?((struct pbuf *)request->protocol_payload)->payload:packet->data;
     if (request->socket->domain==KERNEL_SOCKET_DOMAIN_PACKET && request->socket->type==SOCKET_DGRAM)
         data=packet->data+PACKET_ETH_HEADER;
-    int result=0;
     if (kernel_buffer) {
         if (count) __builtin_memcpy(data, kernel_buffer, (size_t)count);
     } else {
         size_t copied = 0;
         enum kernel_uaccess_status access = kernel_copy_from_user_iov(mm, cursor,
-            data, (size_t)count, &copied);
+            (unsigned char *)data+prefix, (size_t)count-prefix, &copied);
+        copied+=prefix;
         if (access == KERNEL_UACCESS_STATUS_FAULT) {
             if (user_fault) *user_fault=1;
             if (request->socket->type != SOCKET_STREAM || !copied) {
@@ -5599,7 +5667,7 @@ int kernel_socket_packet_write(struct kernel_socket_write_request *request,
             count=copied; packet->length=(uint32_t)copied;
         } else if (access != KERNEL_UACCESS_STATUS_OK || copied != count) __builtin_trap();
     }
-    if(request->socket->domain==KERNEL_SOCKET_DOMAIN_INET) {
+    if(inet) {
         result=protocol_request(request,SOCKET_PROTOCOL_DATAGRAM_SEND);goto out;
     }
     if(request->socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK) {
