@@ -119,6 +119,7 @@
 #include "lwip/ip6.h"
 #include "lwip/ip6_addr.h"
 #include "lwip/nd6.h"
+#include "lwip/priv/boaros_reuseport.h"
 
 #include <string.h>
 
@@ -954,8 +955,10 @@ tcp_bind(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
           /* Omit checking for the same port if both pcbs have REUSEADDR set.
              For SO_REUSEADDR, the duplicate-check for a 5-tuple is done in
              tcp_connect. */
-          if (!ip_get_option(pcb, SOF_REUSEADDR) ||
-              !ip_get_option(cpcb, SOF_REUSEADDR))
+          if ((!ip_get_option(pcb, SOF_REUSEADDR) ||
+               !ip_get_option(cpcb, SOF_REUSEADDR)) &&
+              !boaros_reuseport_tcp_bind((const struct ip_pcb *)pcb,
+                  (const struct ip_pcb *)cpcb, tcp_get_state(cpcb) == TIME_WAIT))
 #endif /* SO_REUSE */
           {
             /* @todo: check accept_any_ip_version */
@@ -1106,7 +1109,8 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
     for (lpcb = tcp_listen_pcbs.listen_pcbs; lpcb != NULL; lpcb = lpcb->next) {
       if ((lpcb->local_port == pcb->local_port) &&
           (!pcb->netif_idx || !lpcb->netif_idx || pcb->netif_idx==lpcb->netif_idx) &&
-          ip_addr_eq(&lpcb->local_ip, &pcb->local_ip)) {
+          ip_addr_eq(&lpcb->local_ip, &pcb->local_ip) &&
+          !boaros_reuseport_share((const struct ip_pcb *)pcb, (const struct ip_pcb *)lpcb)) {
         /* this address/port is already used */
         lpcb = NULL;
         res = ERR_USE;
@@ -1128,6 +1132,9 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   tcp_set_state(lpcb, LISTEN);
   lpcb->prio = pcb->prio;
   lpcb->so_options = pcb->so_options;
+  lpcb->boaros_reuseport_uid = pcb->boaros_reuseport_uid;
+  lpcb->boaros_reuseport_v6 = pcb->boaros_reuseport_v6;
+  lpcb->boaros_reuseport_group_id = 0;
   lpcb->netif_idx = pcb->netif_idx;
   lpcb->ttl = pcb->ttl;
   lpcb->tos = pcb->tos;
@@ -1138,6 +1145,16 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   IP_SET_TYPE_VAL(lpcb->remote_ip, pcb->local_ip.type);
 #endif /* LWIP_IPV4 && LWIP_IPV6 */
   ip_addr_copy(lpcb->local_ip, pcb->local_ip);
+  if (ip_get_option(lpcb, SOF_REUSEPORT)) {
+    struct tcp_pcb_listen *peer = tcp_listen_pcbs.listen_pcbs;
+    for (; peer; peer = peer->next) {
+      if (peer->local_port == lpcb->local_port && ip_get_option(peer, SOF_REUSEPORT) &&
+          boaros_reuseport_same_key((const struct ip_pcb *)lpcb, (const struct ip_pcb *)peer)) {
+        break;
+      }
+    }
+    boaros_reuseport_attach((struct ip_pcb *)lpcb, (struct ip_pcb *)peer);
+  }
   if (pcb->local_port != 0) {
     TCP_RMV(&tcp_bound_pcbs, pcb);
   }
@@ -1398,14 +1415,15 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
   LWIP_ERROR("tcp_connect: can only connect from state CLOSED", pcb->state == CLOSED, return ERR_ISCONN);
 
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_connect to port %"U16_F"\n", port));
-  ip_addr_set(&pcb->remote_ip, ipaddr);
-  pcb->remote_port = port;
+  ip_addr_t remote_ip;
+  ip_addr_set(&remote_ip, ipaddr);
+  const ip_addr_t *local_ip = &pcb->local_ip;
 
   if (pcb->netif_idx != NETIF_NO_INDEX) {
     netif = netif_get_by_index(pcb->netif_idx);
   } else {
     /* check if we have a route to the remote host */
-    netif = ip_route(&pcb->local_ip, &pcb->remote_ip);
+    netif = ip_route(local_ip, &remote_ip);
   }
   if (netif == NULL) {
     /* Don't even try to send a SYN packet if we have no route since that will fail. */
@@ -1413,20 +1431,19 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
   }
 
   /* check if local IP has been assigned to pcb, if not, get one */
-  if (ip_addr_isany(&pcb->local_ip)) {
-    const ip_addr_t *local_ip = ip_netif_get_local_ip(netif, ipaddr);
+  if (ip_addr_isany(local_ip)) {
+    local_ip = ip_netif_get_local_ip(netif, &remote_ip);
     if (local_ip == NULL) {
       return ERR_RTE;
     }
-    ip_addr_copy(pcb->local_ip, *local_ip);
   }
 
 #if LWIP_IPV6 && LWIP_IPV6_SCOPES
   /* If the given IP address should have a zone but doesn't, assign one now.
    * Given that we already have the target netif, this is easy and cheap. */
-  if (IP_IS_V6(&pcb->remote_ip) &&
-      ip6_addr_lacks_zone(ip_2_ip6(&pcb->remote_ip), IP6_UNICAST)) {
-    ip6_addr_assign_zone(ip_2_ip6(&pcb->remote_ip), IP6_UNICAST, netif);
+  if (IP_IS_V6(&remote_ip) &&
+      ip6_addr_lacks_zone(ip_2_ip6(&remote_ip), IP6_UNICAST)) {
+    ip6_addr_assign_zone(ip_2_ip6(&remote_ip), IP6_UNICAST, netif);
   }
 #endif /* LWIP_IPV6 && LWIP_IPV6_SCOPES */
 
@@ -1436,34 +1453,33 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
     if (pcb->local_port == 0) {
       return ERR_BUF;
     }
-  } else {
 #if SO_REUSE
-    if (ip_get_option(pcb, SOF_REUSEADDR)) {
+  } else if (ip_get_option(pcb, SOF_REUSEADDR | SOF_REUSEPORT | SOF_SHARED_BIND)) {
+    /* A bound socket can change its option after sharing the port. Check
+       the established tuple even when the option is now disabled. */
 #ifdef BOAROS_LWIP_TCP_CONTEXT
-      if (boaros_lwip_parallel_enabled() &&
-          boaros_lwip_tcp_conflict(pcb, &pcb->local_ip, pcb->local_port, ipaddr, port)) return ERR_USE;
+    if (boaros_lwip_parallel_enabled() &&
+        boaros_lwip_tcp_conflict(pcb, local_ip, pcb->local_port, &remote_ip, port)) return ERR_USE;
 #endif
-      /* Since SOF_REUSEADDR allows reusing a local address, we have to make sure
-         now that the 5-tuple is unique. */
-      struct tcp_pcb *cpcb;
-      int i;
-      /* Don't check listen- and bound-PCBs, check active- and TIME-WAIT PCBs. */
-      for (i = 2; i < NUM_TCP_PCB_LISTS; i++) {
-        for (cpcb = *tcp_pcb_lists[i]; cpcb != NULL; cpcb = cpcb->next) {
-          if ((cpcb->local_port == pcb->local_port) &&
-              (!pcb->netif_idx || !cpcb->netif_idx || pcb->netif_idx==cpcb->netif_idx) &&
-              (cpcb->remote_port == port) &&
-              ip_addr_eq(&cpcb->local_ip, &pcb->local_ip) &&
-              ip_addr_eq(&cpcb->remote_ip, ipaddr)) {
-            /* linux returns EISCONN here, but ERR_USE should be OK for us */
-            return ERR_USE;
-          }
+    /* Listen and bound PCBs have no established tuple. */
+    for (int i = 2; i < NUM_TCP_PCB_LISTS; i++) {
+      for (struct tcp_pcb *cpcb = *tcp_pcb_lists[i]; cpcb != NULL; cpcb = cpcb->next) {
+        if (cpcb->local_port == pcb->local_port &&
+            (!pcb->netif_idx || !cpcb->netif_idx || pcb->netif_idx == cpcb->netif_idx) &&
+            cpcb->remote_port == port && ip_addr_eq(&cpcb->local_ip, local_ip) &&
+            ip_addr_eq(&cpcb->remote_ip, &remote_ip)) {
+          return ERR_USE;
         }
       }
     }
 #endif /* SO_REUSE */
   }
 
+  if (local_ip != &pcb->local_ip) {
+    ip_addr_copy(pcb->local_ip, *local_ip);
+  }
+  ip_addr_copy(pcb->remote_ip, remote_ip);
+  pcb->remote_port = port;
   iss = tcp_next_iss(pcb);
   pcb->rcv_nxt = 0;
   pcb->snd_nxt = iss;

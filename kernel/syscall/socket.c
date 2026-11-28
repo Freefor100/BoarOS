@@ -46,6 +46,7 @@
 #define LINUX_SOL_SOCKET 1
 #define LINUX_SOL_PACKET 263
 #define LINUX_SO_OOBINLINE 10
+#define LINUX_SO_REUSEPORT 15
 #define LINUX_SO_PEERCRED 17
 #define LINUX_SO_RCVTIMEO 20
 #define LINUX_SO_SNDTIMEO 21
@@ -274,6 +275,7 @@ static int socket_option(int level, int name, enum kernel_socket_option *option)
         case 8: *option = KERNEL_SOCKET_RCVBUF; return 0;
         case 9: *option = KERNEL_SOCKET_KEEPALIVE; return 0;
         case LINUX_SO_OOBINLINE: *option = KERNEL_SOCKET_OOBINLINE; return 0;
+        case LINUX_SO_REUSEPORT: *option = KERNEL_SOCKET_REUSEPORT; return 0;
         case 16: *option = KERNEL_SOCKET_PASSCRED; return 0;
         case 30: *option = KERNEL_SOCKET_ACCEPTCONN; return 0;
         case 32: *option = KERNEL_SOCKET_SNDBUFFORCE; return 0;
@@ -397,7 +399,8 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
     uint32_t address = 0;
     size_t copied = 0;
     enum kernel_socket_option option = name == 2 ? KERNEL_SOCKET_IPV4_TTL :
-        name == 8 ? KERNEL_SOCKET_IPV4_PKTINFO : name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL :
+        name == 8 ? KERNEL_SOCKET_IPV4_PKTINFO : name == 11 ? KERNEL_SOCKET_IPV4_RECVERR :
+        name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL :
         name == 34 ? KERNEL_SOCKET_IPV4_MULTICAST_LOOP :
         name == 49 ? KERNEL_SOCKET_IPV4_MULTICAST_ALL : KERNEL_SOCKET_MULTICAST_TTL;
     if (name == 35 || name == 36 || name == 42 || name == 45) {
@@ -450,7 +453,7 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
                     KERNEL_UACCESS_STATUS_OK || copied != sizeof(byte)) return -KERNEL_EFAULT;
             value = byte;
         }
-        if (!length && name != 8 && name != 12) return -KERNEL_EINVAL;
+        if (!length && name != 8 && name != 11 && name != 12) return -KERNEL_EINVAL;
         return kernel_socket_set_option(socket, option, value);
     }
     int result = name == 32 ? kernel_socket_get_multicast_interface(socket, &address) :
@@ -624,7 +627,7 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     }
     if (level == LINUX_SOL_SOCKET && name == 25)
         return device_sockopt(socket, mm, request, get, length);
-    if (level == 0 && (name == 2 || name == 8 || name == 12 || (name >= 32 && name <= 36) ||
+    if (level == 0 && (name == 2 || name == 8 || name == 11 || name == 12 || (name >= 32 && name <= 36) ||
             name == 42 || name == 45 || name == 49))
         return ipv4_sockopt(socket, mm, request, get, length);
     if(level==LINUX_SOL_SOCKET && (name==26 || name==27 || name==44 || name==50)) {
@@ -958,6 +961,28 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_send_message_
     return status==KERNEL_FILES_STATUS_OK?KERNEL_SYSCALL_STATUS_OK:KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
 }
 
+static __attribute__((noinline)) int socket_receive_ipv4_error(struct kernel_socket *socket,
+    struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, unsigned count, uint64_t capacity,
+    struct kernel_socket_message *message, struct kernel_socket_address *address, uint32_t *length)
+{
+    int result=kernel_socket_ipv4_error_dequeue(socket,message);
+    if (result) return result;
+    const struct kernel_socket_ipv4_error *error=message->ipv4_error;
+    *length=error->length;
+    if (address) {
+        *address=(struct kernel_socket_address){.family=KERNEL_SOCKET_AF_INET,.port=error->port};
+        __builtin_memcpy(address->bytes,&error->destination,sizeof(error->destination));
+    }
+    size_t wanted=error->length<capacity?error->length:(size_t)capacity;
+    if (wanted) {
+        struct kernel_uaccess_iov_cursor cursor={iov,count,0,0};
+        size_t copied=0;
+        if (kernel_copy_to_user_iov(mm,&cursor,error->payload,wanted,&copied)!=KERNEL_UACCESS_STATUS_OK ||
+            copied!=wanted) return -KERNEL_EFAULT;
+    }
+    return (int)wanted;
+}
+
 static enum kernel_syscall_status socket_message_pinned(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description **file, uint64_t user_header,
@@ -973,6 +998,8 @@ static enum kernel_syscall_status socket_message_pinned(
     struct kernel_socket *socket=kernel_open_file_socket(*file);
     int unix_socket=kernel_socket_is_unix(socket);
     int seqpacket=kernel_socket_is_seqpacket(socket);
+    int error_queue=!writing && (flags&KERNEL_SOCKET_MSG_ERRQUEUE) &&
+        kernel_socket_is_udp(socket) && kernel_socket_family(socket)==LINUX_AF_INET;
     uint32_t allowed=KERNEL_SOCKET_MSG_DONTWAIT | (writing?KERNEL_SOCKET_MSG_NOSIGNAL:
         KERNEL_SOCKET_MSG_TRUNC|UINT32_C(0x40000000)|KERNEL_SOCKET_MSG_PEEK);
     if (writing && batch) allowed|=KERNEL_SOCKET_MSG_EOR;
@@ -1019,7 +1046,7 @@ static enum kernel_syscall_status socket_message_pinned(
             if (*result) goto out;
         }
     }
-    if (flags&~allowed) {
+    if ((flags&~allowed) && !error_queue) {
         if (!writing) {
             if ((flags & (KERNEL_SOCKET_MSG_OOB | KERNEL_SOCKET_MSG_ERRQUEUE)) &&
                 kernel_socket_is_tcp(socket)) {
@@ -1038,15 +1065,18 @@ static enum kernel_syscall_status socket_message_pinned(
     uint64_t count=snapshot.total;
     if (requested) *requested=count;
     uint32_t message_size=0;
-    status=kernel_files_socket_iov_io(files,mm,file,snapshot.view,snapshot.count,count,
-        flags|KERNEL_SOCKET_IO_MESSAGE,writing,!writing && header.name?&address:0,
-        &message_size,result,&call->message);
+    if (error_queue) *result=socket_receive_ipv4_error(socket,mm,snapshot.view,snapshot.count,count,
+        &call->message,header.name?&address:NULL,&message_size);
+    else status=kernel_files_socket_iov_io(files,mm,file,snapshot.view,snapshot.count,count,
+            flags|KERNEL_SOCKET_IO_MESSAGE,writing,!writing && header.name?&address:0,
+            &message_size,result,&call->message);
     if (status || writing) goto out;
     if (*result==-KERNEL_EINTR || *result==-KERNEL_ERESTARTSYS) goto out;
     if (*result<0 && call->message.receive_state!=KERNEL_SOCKET_RECEIVE_STREAM_EMPTY &&
         call->message.receive_state!=KERNEL_SOCKET_RECEIVE_STREAM_FAULT) goto out;
-    header.flags=(flags&UINT32_C(0x40000000)) | (message_size>count?KERNEL_SOCKET_MSG_TRUNC:0);
-    if ((flags&KERNEL_SOCKET_MSG_TRUNC) && kernel_socket_preserves_messages(socket)) *result=message_size;
+    header.flags=(flags&UINT32_C(0x40000000)) | (message_size>count?KERNEL_SOCKET_MSG_TRUNC:0) |
+        (error_queue?KERNEL_SOCKET_MSG_ERRQUEUE:0);
+    if (!error_queue && (flags&KERNEL_SOCKET_MSG_TRUNC) && kernel_socket_preserves_messages(socket)) *result=message_size;
     uint64_t control_used=0;
     if (unix_socket) {
         int passcred=0;
@@ -1054,7 +1084,7 @@ static enum kernel_syscall_status socket_message_pinned(
         uint32_t output_flags=(uint32_t)header.flags;
         kernel_socket_control_export(call,mm,header.control,header.control_length,flags,passcred,&control_used,&output_flags);
         header.flags=(int32_t)output_flags;
-    } else if (call->message.ipv4_flags) {
+    } else if (call->message.ipv4_flags || error_queue) {
         uint32_t output_flags=(uint32_t)header.flags;
         kernel_socket_control_export_ipv4(&call->message,mm,header.control,header.control_length,
             &control_used,&output_flags);
@@ -1242,6 +1272,19 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
     uint32_t flags = (uint32_t)request->arguments[3];
     if (force_nonblock) flags |= KERNEL_SOCKET_MSG_DONTWAIT;
     data_call.message.flags = flags;
+    if ((flags&KERNEL_SOCKET_MSG_ERRQUEUE) && kernel_socket_is_udp(socket) &&
+        kernel_socket_family(socket)==LINUX_AF_INET) {
+        const struct kernel_uaccess_iovec iov={request->arguments[1],range_size};
+        uint32_t length=0;
+        result=socket_receive_ipv4_error(socket,mm,&iov,1,range_size,&data_call.message,
+            user_address?&peer_address:NULL,&length);
+        if (result>=0 && user_address) {
+            int error=copy_address_out(mm,user_address,request->arguments[5],&peer_address);
+            if (error) result=error;
+        }
+        *output=result;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
     uint32_t extra = flags & ~(KERNEL_SOCKET_MSG_DONTWAIT | KERNEL_SOCKET_MSG_TRUNC | KERNEL_SOCKET_MSG_PEEK);
     if ((extra & (KERNEL_SOCKET_MSG_WAITALL | KERNEL_SOCKET_MSG_NOSIGNAL)) && kernel_socket_is_netlink(socket))
         extra &= ~(KERNEL_SOCKET_MSG_WAITALL | KERNEL_SOCKET_MSG_NOSIGNAL);

@@ -5,6 +5,8 @@
 #include <limits.h>
 #include <net/if.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,14 @@
 #define ERROR(call, expected) do { errno = 0; CHECK((call) == -1 && errno == (expected)); } while (0)
 static const void *const bad = (void *)(uintptr_t)-1;
 static size_t page_size;
+
+/* Linux IPv4 error-queue wire layout, also used with the musl-only sysroot. */
+struct sock_extended_err {
+    uint32_t ee_errno;
+    uint8_t ee_origin, ee_type, ee_code, ee_pad;
+    uint32_t ee_info, ee_data;
+};
+enum { SO_EE_ORIGIN_LOCAL = 1, SO_EE_ORIGIN_ICMP = 2 };
 
 static int opt_set(int fd, int level, int option, const void *value, socklen_t size)
 { return (int)syscall(SYS_setsockopt, fd, level, option, value, size); }
@@ -364,12 +374,198 @@ static void tcp_message_options(void)
     puts("IPV4 ABI PASS tcp-message-options");
 }
 
+static void udp_send_to_closed_port(int fd, const struct sockaddr_in *address)
+{
+    struct pollfd watch = {.fd = fd};
+    CHECK(sendto(fd, "quote", 5, 0, (const struct sockaddr *)address, sizeof(*address)) == 5);
+    CHECK(poll(&watch, 1, 1000) == 1 && watch.revents == POLLERR);
+}
+
+static void udp_error_queue_overflow(int fd, const struct sockaddr_in *destination)
+{
+    int capacity = 4096;
+    CHECK(!opt_set(fd, SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity)));
+    for (unsigned int i = 0; i < 128; i++) {
+        CHECK(sendto(fd, &i, sizeof(i), 0, (const struct sockaddr *)destination,
+            sizeof(*destination)) == sizeof(i));
+        int error = 0;
+        for (unsigned int retry = 0; retry < 4096 && !error; retry++) {
+            error = integer(fd, SOL_SOCKET, SO_ERROR);
+            if (!error) sched_yield();
+        }
+        CHECK(error == ECONNREFUSED);
+    }
+    unsigned int data, count = 0;
+    struct iovec iov = {&data, sizeof(data)};
+    struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
+    ssize_t result;
+    int pending = 0;
+    while ((result = recvmsg(fd, &message, MSG_ERRQUEUE)) >= 0) {
+        if (count) CHECK(pending == ECONNREFUSED);
+        CHECK(result == sizeof(data) && data == count++ &&
+            message.msg_flags == (MSG_ERRQUEUE | MSG_CTRUNC));
+        pending = integer(fd, SOL_SOCKET, SO_ERROR);
+    }
+    CHECK(result == -1 && errno == EAGAIN && count > 1 && count < 128 && !pending);
+    CHECK(integer(fd, SOL_SOCKET, SO_ERROR) == 0);
+}
+
+struct udp_error_toggle {
+    pthread_barrier_t start;
+    int fd;
+};
+
+static void *toggle_udp_error_queue(void *arg)
+{
+    struct udp_error_toggle *context = arg;
+    int enabled = 1;
+    CHECK(!opt_set(context->fd, SOL_IP, IP_RECVERR, &enabled, sizeof(enabled)));
+    int started = pthread_barrier_wait(&context->start);
+    CHECK(started == 0 || started == PTHREAD_BARRIER_SERIAL_THREAD);
+    for (unsigned int i = 0; i < 128; i++) {
+        char data[5];
+        struct iovec iov = {data, sizeof(data)};
+        struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t size = recvmsg(context->fd, &message, MSG_ERRQUEUE);
+        CHECK((size == sizeof(data) && !memcmp(data, "quote", sizeof(data))) ||
+            (size == -1 && errno == EAGAIN));
+        CHECK(!opt_set(context->fd, SOL_IP, IP_RECVERR, NULL, 0));
+        int error = integer(context->fd, SOL_SOCKET, SO_ERROR);
+        CHECK(!error || error == ECONNREFUSED);
+        CHECK(!opt_set(context->fd, SOL_IP, IP_RECVERR, &enabled, sizeof(enabled)));
+    }
+    return NULL;
+}
+
+static void udp_error_queue_race(int fd, const struct sockaddr_in *destination)
+{
+    struct udp_error_toggle context = {.fd = fd};
+    pthread_t worker;
+    CHECK(!pthread_barrier_init(&context.start, NULL, 2));
+    CHECK(!pthread_create(&worker, NULL, toggle_udp_error_queue, &context));
+    int started = pthread_barrier_wait(&context.start);
+    CHECK(started == 0 || started == PTHREAD_BARRIER_SERIAL_THREAD);
+    for (unsigned int i = 0; i < 128; i++) {
+        ssize_t sent = sendto(fd, "quote", 5, 0, (const struct sockaddr *)destination, sizeof(*destination));
+        CHECK(sent == 5 || (sent == -1 && errno == ECONNREFUSED));
+    }
+    CHECK(!pthread_join(worker, NULL) && !pthread_barrier_destroy(&context.start));
+    CHECK(!opt_set(fd, SOL_IP, IP_RECVERR, NULL, 0));
+    struct msghdr empty = {0};
+    ERROR(recvmsg(fd, &empty, MSG_ERRQUEUE), EAGAIN);
+    int error = integer(fd, SOL_SOCKET, SO_ERROR);
+    CHECK(!error || error == ECONNREFUSED);
+}
+
+static void udp_error_queue(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int reservation = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(fd >= 0 && reservation >= 0);
+    struct sockaddr_in destination = {.sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(0x7f000002)};
+    socklen_t size = sizeof(destination);
+    CHECK(!bind(reservation, (struct sockaddr *)&destination, size));
+    CHECK(!getsockname(reservation, (struct sockaddr *)&destination, &size));
+    CHECK(!close(reservation));
+
+    struct sockaddr_in original;
+    char data[5];
+    struct iovec iov[] = {{data, 1}, {data + 1, 2}};
+    union {
+        struct cmsghdr alignment;
+        unsigned char bytes[128];
+    } control;
+    struct msghdr message = {.msg_iov = iov, .msg_iovlen = 2};
+    CHECK(integer(fd, SOL_IP, IP_RECVERR) == 0);
+    ERROR(recvmsg(fd, &message, MSG_ERRQUEUE), EAGAIN);
+    unsigned char enabled = 1;
+    CHECK(!opt_set(fd, SOL_IP, IP_RECVERR, &enabled, sizeof(enabled)));
+    CHECK(integer(fd, SOL_IP, IP_RECVERR) == 1);
+    udp_send_to_closed_port(fd, &destination);
+    CHECK(integer(fd, SOL_SOCKET, SO_ERROR) == ECONNREFUSED);
+    CHECK(integer(fd, SOL_SOCKET, SO_ERROR) == 0);
+    struct pollfd watch = {.fd = fd};
+    CHECK(poll(&watch, 1, 0) == 1 && watch.revents == POLLERR);
+
+    message.msg_name = &original;
+    message.msg_namelen = sizeof(original);
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof(control.bytes);
+    CHECK(recvmsg(fd, &message, MSG_ERRQUEUE | MSG_PEEK | MSG_TRUNC) == 3);
+    CHECK(!memcmp(data, "quo", 3) && message.msg_flags == (MSG_ERRQUEUE | MSG_TRUNC));
+    CHECK(message.msg_namelen == sizeof(original) && original.sin_family == AF_INET &&
+        original.sin_port == destination.sin_port && original.sin_addr.s_addr == destination.sin_addr.s_addr);
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    CHECK(header && header->cmsg_level == SOL_IP && header->cmsg_type == IP_RECVERR &&
+        header->cmsg_len == CMSG_LEN(sizeof(struct sock_extended_err) + sizeof(struct sockaddr_in)) &&
+        !CMSG_NXTHDR(&message, header));
+    const struct sock_extended_err *error = (const void *)CMSG_DATA(header);
+    const struct sockaddr_in *offender = (const void *)(error + 1);
+    CHECK(error->ee_errno == ECONNREFUSED && error->ee_origin == SO_EE_ORIGIN_ICMP &&
+        error->ee_type == 3 && error->ee_code == 3 && !error->ee_info && !error->ee_data);
+    CHECK(offender->sin_family == AF_INET && !offender->sin_port &&
+        offender->sin_addr.s_addr == destination.sin_addr.s_addr);
+    ERROR(recvmsg(fd, &message, MSG_ERRQUEUE), EAGAIN);
+
+    udp_send_to_closed_port(fd, &destination);
+    iov[0].iov_base = (void *)1;
+    ERROR(recvmsg(fd, &message, MSG_ERRQUEUE), EFAULT);
+    iov[0].iov_base = data;
+    ERROR(recvmsg(fd, &message, MSG_ERRQUEUE), EAGAIN);
+    CHECK(integer(fd, SOL_SOCKET, SO_ERROR) == 0);
+
+    udp_send_to_closed_port(fd, &destination);
+    size = sizeof(original);
+    CHECK(recvfrom(fd, data, sizeof(data), MSG_ERRQUEUE, (struct sockaddr *)&original, &size) == 5);
+    CHECK(size == sizeof(original) && original.sin_port == destination.sin_port && !memcmp(data, "quote", 5));
+
+    static char oversized[65536];
+    udp_send_to_closed_port(fd, &destination);
+    struct sockaddr_in invalid = destination;
+    invalid.sin_port = 0;
+    ERROR(sendto(fd, data, 1, 0, (struct sockaddr *)&invalid, sizeof(invalid)), EINVAL);
+    ERROR(send(fd, data, 1, 0), EDESTADDRREQ);
+    ERROR(sendto(fd, oversized, 65508, 0, (struct sockaddr *)&destination, sizeof(destination)), EMSGSIZE);
+    ERROR(sendto(fd, oversized, sizeof(oversized), 0, (struct sockaddr *)&destination, sizeof(destination)), EMSGSIZE);
+    ERROR(sendto(fd, (void *)1, 1, 0, (struct sockaddr *)&destination, sizeof(destination)), ECONNREFUSED);
+    size = sizeof(original);
+    CHECK(recvfrom(fd, data, sizeof(data), MSG_ERRQUEUE, (struct sockaddr *)&original, &size) == 5);
+    message.msg_controllen = sizeof(control.bytes);
+    CHECK(recvmsg(fd, &message, MSG_ERRQUEUE) == 0 && message.msg_flags == MSG_ERRQUEUE);
+    header = CMSG_FIRSTHDR(&message);
+    CHECK(header && header->cmsg_level == SOL_IP && header->cmsg_type == IP_RECVERR);
+    error = (const void *)CMSG_DATA(header);
+    offender = (const void *)(error + 1);
+    CHECK(error->ee_errno == EMSGSIZE && error->ee_origin == SO_EE_ORIGIN_LOCAL &&
+        !error->ee_type && !error->ee_code && error->ee_info == 65535 && !error->ee_data);
+    CHECK(original.sin_family == AF_INET && !original.sin_port && original.sin_addr.s_addr == destination.sin_addr.s_addr &&
+        offender->sin_family == AF_UNSPEC);
+    CHECK(integer(fd, SOL_SOCKET, SO_ERROR) == 0);
+
+    udp_send_to_closed_port(fd, &destination);
+    CHECK(!opt_set(fd, SOL_IP, IP_RECVERR, NULL, 0));
+    CHECK(integer(fd, SOL_IP, IP_RECVERR) == 0);
+    ERROR(recvmsg(fd, &message, MSG_ERRQUEUE), EAGAIN);
+    CHECK(integer(fd, SOL_SOCKET, SO_ERROR) == ECONNREFUSED);
+    CHECK(!opt_set(fd, SOL_IP, IP_RECVERR, &enabled, sizeof(enabled)));
+    udp_error_queue_overflow(fd, &destination);
+    udp_error_queue_race(fd, &destination);
+    CHECK(!connect(fd, (struct sockaddr *)&destination, sizeof(destination)));
+    udp_send_to_closed_port(fd, &destination);
+    ERROR(recv(fd, data, sizeof(data), MSG_DONTWAIT), ECONNREFUSED);
+    ERROR(recvmsg(fd, &message, MSG_ERRQUEUE), EAGAIN);
+    CHECK(!close(fd));
+    puts("IPV4 ABI PASS udp-error-queue");
+}
+
 int main(void)
 {
     page_size = (size_t)sysconf(_SC_PAGESIZE); CHECK(page_size >= 4096);
     loopback_up();
     scalar_options();
     tcp_message_options();
+    udp_error_queue();
     device_options();
     multicast_interface();
     raw_boundaries();

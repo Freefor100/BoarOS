@@ -84,7 +84,10 @@ extern "C" {
   /* Type Of Service */                    \
   u8_t tos;                                \
   /* Time To Live */                       \
-  u8_t ttl                                 \
+  u8_t ttl;                                \
+  u32_t boaros_reuseport_uid;               \
+  u8_t boaros_reuseport_v6;                 \
+  uint64_t boaros_reuseport_group_id        \
   /* link layer address resolution hint */ \
   IP_PCB_NETIFHINT
 
@@ -109,10 +112,12 @@ struct ip_pcb {
  */
 #define SOF_REUSEADDR     0x04U  /* allow local address reuse */
 #define SOF_KEEPALIVE     0x08U  /* keep connections alive */
+#define SOF_REUSEPORT     0x10U  /* permit same-owner local port sharing */
 #define SOF_BROADCAST     0x20U  /* permit to send and to receive broadcast messages (see IP_SOF_BROADCAST option) */
+#define SOF_SHARED_BIND  0x40U  /* an explicit TCP bind may have been shared */
 
 /* These flags are inherited (e.g. from a listen-pcb to a connection-pcb): */
-#define SOF_INHERITED   (SOF_REUSEADDR|SOF_KEEPALIVE)
+#define SOF_INHERITED   (SOF_REUSEADDR|SOF_REUSEPORT|SOF_KEEPALIVE)
 
 /** Global variables of this module, kept in a struct for efficient access using base+index. */
 struct ip_globals

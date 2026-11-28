@@ -612,30 +612,37 @@ static unsigned receive_inline(void *context)
     struct virtio_net_frame frames[KERNEL_NETWORK_RECEIVE_BATCH];
     unsigned count = 0;
     int serial = !boaros_lwip_parallel_enabled();
+    int batch_ready = 0;
     int batching = 0;
     while (count < KERNEL_NETWORK_RECEIVE_BATCH) {
         unsigned ready = virtio_net_receive_batch(d, frames,
             KERNEL_NETWORK_RECEIVE_BATCH - count);
         if (!ready) break;
-        if (serial && !batching && frames[0].more_ready) {
-            boaros_lwip_tcp_ack_batch_begin();
-            batching = 1;
-        }
+        batch_ready |= serial && frames[0].more_ready;
         for (unsigned i = 0; i < ready; i++) {
             const struct virtio_net_frame *frame = &frames[i];
             const unsigned char *data = frame->data;
-            /* Finish pending TCP work before any other link/network traffic.
-             * TCP checks the tuple, original headers and sequence on admission. */
-            if (batching && (frame->size < 54 || data[12] != 8 || data[13] || data[14] != 0x45 ||
+            /* A burst of IPv4 UDP does not need TCP batch state. Keep the
+             * original admission and ordering rules from the first other frame. */
+            if (batch_ready && !batching &&
+                !(frame->size >= 34 && data[23] == 17 && data[12] == 8 && !data[13])) {
+                boaros_lwip_tcp_ack_batch_begin();
+                batching = 1;
+            }
+            /* TCP validates each receipt on admission. Finish any pending batch
+             * before delivering a frame outside the ACK train. */
+            if (batching && (frame->size < 54 || data[23] != 6 ||
+                             data[12] != 8 || data[13] || data[14] != 0x45 ||
                              (data[20] & 0x3f) || data[21] ||
-                             data[23] != 6 || data[46] != 0x50 || (data[47] & ~8U)!=0x10))
+                             data[46] != 0x50 || (data[47] & ~8U)!=0x10))
                 boaros_lwip_tcp_ack_batch_flush();
             input_frame_owned(n, frame);
         }
         count += ready;
-        if (batching && !frames[ready-1].more_ready) {
-            boaros_lwip_tcp_ack_batch_end();
+        if (!frames[ready-1].more_ready) {
+            if (batching) boaros_lwip_tcp_ack_batch_end();
             batching = 0;
+            batch_ready = 0;
         }
     }
     if (batching) boaros_lwip_tcp_ack_batch_end();

@@ -60,6 +60,7 @@ SOURCES['process_control']='resource/process_control.c'
 SOURCES['file_flags']='resource/file_flags.c'
 SOURCES['file_ioctl']='resource/fd_events.c'
 SOURCES['ipv4_abi']='network/ipv4_abi.c'
+SOURCES['reuseport']='network/reuseport.c'
 SOURCES['perf_cpu_clock']='resource/perf_cpu_clock.c'
 SOURCES['fanotify']='fs/fanotify.c'
 SOURCES['overlay']='fs/overlay.c'
@@ -169,6 +170,7 @@ def accepted(raw,arch,cpus,target,selected=None):
            'vectors_v2':[*(f'VECTORS2 CASE {name} PASS' for name in (
                'positions-libc-native-width','per-call-append-sync','vectors-errors-prefix',
                'signal-targets-seals','caller-cpus-atomic-append','local-copy-fault-prefix-cow-string')),'VECTORS2 PASS cases=6']}
+    known['ipv4_abi'].append('IPV4 ABI PASS udp-error-queue')
     known['fanotify']=['FANOTIFY PASS fd-delivery faults scopes fid namespace privacy']
     known['perf_cpu_clock']=['PERF CPU CLOCK PASS']
     known['overlay']=['OVERLAY PASS scope copy-up whiteouts remount detach']
@@ -177,6 +179,13 @@ def accepted(raw,arch,cpus,target,selected=None):
     known['ext3']=['EXT3 PASS']
     known['huge_files']=['HUGE FILES PASS']
     known['cache_nowait']=['CACHE NOWAIT PASS']
+    known['reuseport']=[*(f'reuseport {protocol} IPv{version} PASS'
+                          for protocol in ('TCP', 'UDP') for version in (4, 6)),
+                        'reuseport dual-stack precedence PASS',
+                        'reuseport TCP active and listening roles PASS',
+                        'reuseport UDP broadcast fan-out PASS',
+                        'reuseport live group option toggles PASS',
+                        'reuseport socket owner UID PASS', 'reuseport PASS']
     known['proc_system_stats']=['PROC SYSTEM STATS PASS']
     known['rseq']=['RSEQ PASS complete']
     if cpus>1:

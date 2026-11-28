@@ -6,6 +6,7 @@ uint32_t boaros_lwip_centiseconds(void);
 int boaros_lwip_ip6_mld_valid_header(void);
 struct boaros_lwip_tcp_context;
 struct ip_addr;
+struct ip4_addr;
 struct ip6_addr;
 struct netif;
 int boaros_lwip_ip6_prefix_bits(const struct ip6_addr *,const struct ip6_addr *);
@@ -15,6 +16,16 @@ struct kernel_lock_guard;
 struct pbuf;
 struct tcp_pcb;
 struct udp_pcb;
+struct boaros_lwip_udp4_wire {
+    uint32_t source, destination;
+    uint16_t source_port, destination_port, id, length, checksum;
+};
+int boaros_lwip_ip4_udp_output(struct pbuf *, const struct ip4_addr *, const struct ip4_addr *,
+    uint8_t, uint8_t, struct netif *, uint16_t *);
+void boaros_lwip_udp4_sent(struct udp_pcb *, const struct boaros_lwip_udp4_wire *);
+int boaros_lwip_udp4_error_match(struct udp_pcb *, const struct boaros_lwip_udp4_wire *);
+struct udp_pcb *boaros_lwip_udp4_error_target(struct netif *, const struct boaros_lwip_udp4_wire *, int);
+void boaros_lwip_icmp4_error(struct pbuf *, struct netif *, uint8_t);
 /* Socket sends offer a private pbuf. Loopback output either adopts it into
  * its queue or leaves it for the same protocol owner to deliver after send. */
 enum {
@@ -31,6 +42,9 @@ int boaros_lwip_raw_input_idle(void);
 struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *);
 struct boaros_lwip_hooks {
     void (*netif_removed)(struct netif *);
+    void (*udp4_sent)(struct udp_pcb *, const struct boaros_lwip_udp4_wire *);
+    int (*udp4_error_match)(struct udp_pcb *, const struct boaros_lwip_udp4_wire *);
+    void (*icmp4_error)(struct pbuf *, struct netif *, uint8_t);
     int (*udp_multicast_receive)(struct udp_pcb *,struct pbuf *,struct netif *,const void *,uint16_t,uint16_t);
     int (*udp_ingress_filter)(struct udp_pcb *,struct pbuf *,struct netif *,int,const void *,uint16_t,uint16_t);
     int (*tcp_ingress_filter)(struct tcp_pcb *,struct pbuf *,struct netif *,int,const void *,uint16_t,uint16_t);

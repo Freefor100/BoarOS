@@ -73,6 +73,8 @@
 #include LWIP_HOOK_FILENAME
 #endif
 
+#include "lwip/priv/boaros_reuseport.h"
+
 /** Initial CWND calculation as defined RFC 2581 */
 #define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)LWIP_MIN((4U * (mss)), LWIP_MAX((2U * (mss)), 4380U)))
 
@@ -310,6 +312,58 @@ tcp_input_owned_active(struct tcp_pcb **bucket, const struct tcp_input_state *rx
 }
 #endif
 
+static struct tcp_pcb_listen *
+tcp_input_listener(const struct tcp_input_state *rx)
+{
+  struct tcp_pcb_listen **head = &tcp_listen_pcbs.listen_pcbs;
+  struct tcp_pcb_listen **selected = NULL;
+  unsigned best = 0;
+  u16_t port = lwip_ntohs(rx->tcphdr->dest);
+  for (struct tcp_pcb_listen **link = head; *link; link = &(*link)->next) {
+    struct tcp_pcb_listen *pcb = *link;
+    if (pcb->local_port != port || (pcb->netif_idx && pcb->netif_idx != netif_get_index(rx->inp))) {
+      continue;
+    }
+    if (!IP_IS_ANY_TYPE_VAL(pcb->local_ip) &&
+        (!IP_ADDR_PCB_VERSION_MATCH_EXACT(pcb, rx->dst) ||
+         (!ip_addr_isany(&pcb->local_ip) && !ip_addr_eq(&pcb->local_ip, rx->dst)))) {
+      continue;
+    }
+    unsigned score = boaros_reuseport_specificity((const struct ip_pcb *)pcb);
+    if (!selected || score > best) {
+      selected = link;
+      best = score;
+      /* An exact non-sharing bind already excludes overlapping listeners. */
+      if (!ip_addr_isany(&pcb->local_ip) && !ip_get_option(pcb, SOF_REUSEPORT)) {
+        break;
+      }
+    }
+  }
+  if (!selected) {
+    return NULL;
+  }
+
+  struct tcp_pcb_listen *pcb = *selected;
+  if (ip_get_option(pcb, SOF_REUSEPORT) && pcb->boaros_reuseport_group_id) {
+    const struct ip_pcb *group = (const struct ip_pcb *)pcb;
+    u32_t flow = boaros_reuseport_flow(rx->src, lwip_ntohs(rx->tcphdr->src), rx->dst, port);
+    for (struct tcp_pcb_listen *member = *head; member; member = member->next) {
+      if (member != pcb && member->local_port == port &&
+          boaros_reuseport_group(group, (const struct ip_pcb *)member) &&
+          boaros_reuseport_prefer(flow, member, pcb)) {
+        pcb = member;
+      }
+    }
+  } else if (selected != head) {
+    *selected = pcb->next;
+    pcb->next = *head;
+    *head = pcb;
+  } else {
+    TCP_STATS_INC(tcp.cachehit);
+  }
+  return pcb;
+}
+
 /**
  * The initial input processing of TCP. It verifies the TCP header, demultiplexes
  * the segment between the PCBs and passes it on to tcp_process(), which implements
@@ -335,12 +389,7 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
   rx->data_count = data_count;
   rx->data_window_seq = data_window_seq;
   rx->data_mss = data_mss;
-  struct tcp_pcb *pcb, *prev;
-  struct tcp_pcb_listen *lpcb;
-#if SO_REUSE
-  struct tcp_pcb *lpcb_prev = NULL;
-  struct tcp_pcb_listen *lpcb_any = NULL;
-#endif /* SO_REUSE */
+  struct tcp_pcb *pcb;
   u8_t hdrlen_bytes;
   err_t err;
 
@@ -428,7 +477,6 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
 
   /* Demultiplex an incoming segment. First, we check if it is destined
      for an active connection. */
-  prev = NULL;
   if (qualified) {
     pcb = qualified;
 #if BOAROS_USER_SMP
@@ -477,65 +525,8 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
      * can use the ordinary IP path; do not reset from the old owner. */
     if (owner_bucket) goto dropped;
 
-    /* Finally, if we still did not get a match, we check all PCBs that
-       are LISTENing for incoming connections. */
-    prev = NULL;
-    for (lpcb = tcp_listen_pcbs.listen_pcbs; lpcb != NULL; lpcb = lpcb->next) {
-      /* check if PCB is bound to specific netif */
-      if ((lpcb->netif_idx != NETIF_NO_INDEX) &&
-          (lpcb->netif_idx != netif_get_index(rx->inp))) {
-        prev = (struct tcp_pcb *)lpcb;
-        continue;
-      }
-
-      if (lpcb->local_port == lwip_ntohs(rx->tcphdr->dest)) {
-        if (IP_IS_ANY_TYPE_VAL(lpcb->local_ip)) {
-          /* found an ANY TYPE (IPv4/IPv6) match */
-#if SO_REUSE
-          lpcb_any = lpcb;
-          lpcb_prev = prev;
-#else /* SO_REUSE */
-          break;
-#endif /* SO_REUSE */
-        } else if (IP_ADDR_PCB_VERSION_MATCH_EXACT(lpcb, rx->dst)) {
-          if (ip_addr_eq(&lpcb->local_ip, rx->dst)) {
-            /* found an exact match */
-            break;
-          } else if (ip_addr_isany(&lpcb->local_ip)) {
-            /* found an ANY-match */
-#if SO_REUSE
-            lpcb_any = lpcb;
-            lpcb_prev = prev;
-#else /* SO_REUSE */
-            break;
-#endif /* SO_REUSE */
-          }
-        }
-      }
-      prev = (struct tcp_pcb *)lpcb;
-    }
-#if SO_REUSE
-    /* first try specific local IP */
-    if (lpcb == NULL) {
-      /* only pass to ANY if no specific local IP has been found */
-      lpcb = lpcb_any;
-      prev = lpcb_prev;
-    }
-#endif /* SO_REUSE */
+    struct tcp_pcb_listen *lpcb = tcp_input_listener(rx);
     if (lpcb != NULL) {
-      /* Move this PCB to the front of the list so that subsequent
-         lookups will be faster (we exploit locality in TCP segment
-         arrivals). */
-      if (prev != NULL) {
-        ((struct tcp_pcb_listen *)prev)->next = lpcb->next;
-        /* our successor is the remainder of the listening list */
-        lpcb->next = tcp_listen_pcbs.listen_pcbs;
-        /* put this listening pcb at the head of the listening list */
-        tcp_listen_pcbs.listen_pcbs = lpcb;
-      } else {
-        TCP_STATS_INC(tcp.cachehit);
-      }
-
       LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for LISTENing connection.\n"));
       if (!boaros_lwip_tcp_ingress_filter((struct tcp_pcb *)lpcb,p,inp,IP_IS_V6(dst),network,network_length,hdrlen_bytes) ||
           !tcp_prepare_input(rx,p,hdrlen_bytes)) goto dropped;
@@ -1281,6 +1272,8 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
 #endif /* LWIP_VLAN_PCP */
     /* inherit socket options */
     npcb->so_options = pcb->so_options & SOF_INHERITED;
+    npcb->boaros_reuseport_uid = pcb->boaros_reuseport_uid;
+    npcb->boaros_reuseport_v6 = pcb->boaros_reuseport_v6;
     npcb->netif_idx = pcb->netif_idx;
     /* Register the new PCB so that we can begin receiving segments
        for it. */

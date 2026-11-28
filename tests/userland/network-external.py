@@ -187,7 +187,9 @@ def ipv4_checksum(data):
 def ipv4_host_phase(phase, control):
     """The guest waits for G with all endpoints installed; completion is UDP."""
     receiver = echo = None
-    wire = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+    # Local transmission is mirrored only to ETH_P_ALL packet taps.
+    protocol = 0x0003 if phase == 'udp-error' else 0x0800
+    wire = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(protocol))
     wire.bind(('boar-tap', 0)); wire.setblocking(False)
     rows = []
     if phase == 'udp-out':
@@ -249,11 +251,14 @@ def ipv4_host_phase(phase, control):
                         continue
                     packet = frame[14:]
                     header = (packet[0] & 15) * 4
-                    if header < 20 or len(packet) < header or packet[12:16] != socket.inet_aton(GUEST):
+                    if header < 20 or len(packet) < header:
+                        continue
+                    source = socket.inet_ntoa(packet[12:16])
+                    if source != GUEST and not (phase == 'udp-error' and source == HOST):
                         continue
                     flags_offset = struct.unpack_from('!H', packet, 6)[0]
                     rows.append({'ttl': packet[8], 'protocol': packet[9],
-                        'source': socket.inet_ntoa(packet[12:16]), 'destination': socket.inet_ntoa(packet[16:20]),
+                        'source': source, 'destination': socket.inet_ntoa(packet[16:20]),
                         'id': struct.unpack_from('!H', packet, 4)[0], 'fragment_offset': (flags_offset & 8191) * 8,
                         'more_fragments': bool(flags_offset & 8192), 'bytes': struct.unpack_from('!H', packet, 2)[0],
                         'payload': packet[header:struct.unpack_from('!H', packet, 2)[0]].hex()})
@@ -271,6 +276,26 @@ def ipv4_host_phase(phase, control):
             packets = [r for r in rows if r['protocol'] == 17 and bytes.fromhex(r['payload'])[8:] == b'guest-broadcast']
             if not packets or any(r['ttl'] != 37 or r['destination'] != '10.77.0.255' for r in packets):
                 raise RuntimeError('broadcast wire TTL/destination not verified')
+        if phase == 'udp-error':
+            probe = b'udp-closed-port'
+            udp = [r for r in rows if r['protocol'] == 17 and r['source'] == GUEST and
+                   r['destination'] == HOST and bytes.fromhex(r['payload'])[8:] == probe]
+            if len(udp) != 1 or bytes.fromhex(udp[0]['payload'])[:4] != struct.pack('!HH', 18096, 18097):
+                raise RuntimeError('UDP error probe wire tuple missing')
+            replies = []
+            for row in rows:
+                if row['protocol'] != 1 or row['source'] != HOST or row['destination'] != GUEST:
+                    continue
+                body = bytes.fromhex(row['payload'])
+                if len(body) < 36 or body[:2] != b'\x03\x03' or ipv4_checksum(body):
+                    continue
+                quote = body[8:]
+                if (quote[9] == 17 and quote[12:20] == socket.inet_aton(GUEST) + socket.inet_aton(HOST)
+                        and struct.unpack_from('!H', quote, 4)[0] == udp[0]['id']
+                        and quote[(quote[0] & 15) * 4:] == bytes.fromhex(udp[0]['payload'])):
+                    replies.append(row)
+            if len(replies) != 1:
+                raise RuntimeError('host ICMP error did not quote the exact UDP datagram')
         if phase == 'raw-wire':
             requests = [r for r in rows if r['protocol'] == 1 and r['fragment_offset'] == 0 and bytes.fromhex(r['payload'])[:2] == b'\x08\0']
             for sequence in (4, 5):
@@ -414,7 +439,7 @@ def run_one(work, kernel, image, transport, reference, workload, tap_fd, arch, m
             if workload == 'ipv4_basic':
                 control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 control.bind((HOST, 18090))
-                for phase in ('host-echo', 'udp-out', 'udp-in', 'bound-ports', 'raw-wire',
+                for phase in ('host-echo', 'udp-out', 'udp-in', 'bound-ports', 'raw-wire', 'udp-error',
                               'ping-default', 'ping-ttl', 'ping-device', 'ping-source'):
                     ready = events.get(timeout=30)
                     if ready != phase:
@@ -457,7 +482,8 @@ def run_one(work, kernel, image, transport, reference, workload, tap_fd, arch, m
                 if actors != [('1' if cpus>1 else '0',str(cpus))]:
                     raise RuntimeError('IPv4 actual caller CPU not verified: ' + repr(actors))
                 names = ('raw-two-receivers-peek-trunc', 'raw-large-loopback', 'broadcast-permission-receive',
-                         'host-echo-observed-and-replied', 'udp-wire-broadcast', 'bound-device-shared-port-isolation', 'raw-wire-fragmentation', 'busybox-ping')
+                         'host-echo-observed-and-replied', 'udp-wire-broadcast', 'bound-device-shared-port-isolation',
+                         'raw-wire-fragmentation', 'udp-wire-error-queue', 'busybox-ping')
                 actual = [line for line in text.replace('\r', '').splitlines() if line.startswith('IPV4 CASE ')]
                 if actual != ['IPV4 CASE ' + name + ' PASS' for name in names] or 'IPV4 FAIL' in text:
                     raise RuntimeError('IPv4 guest cases incomplete or reordered')
