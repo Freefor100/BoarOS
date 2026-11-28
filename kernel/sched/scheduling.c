@@ -66,9 +66,9 @@ static int ready_wait_short_queue(const struct kernel_sched_runqueue *queue)
     return queue->count<KERNEL_SCHED_FAIR_NS/KERNEL_SCHED_WAKE_NS;
 }
 
-static int ready_wait_user(const struct kernel_task *task)
+static int ready_wait_fair(const struct kernel_task *task)
 {
-    if (!task || !task->arch.user_mode || task->scheduling.priority) return 0;
+    if (!task || task->idle || task->scheduling.priority) return 0;
 #if BOAROS_USER_SMP
     if (task->user_service) return 0;
 #endif
@@ -85,7 +85,7 @@ static uint32_t fair_run_minimum(const struct kernel_sched_policy *policy)
  * The same runqueue lock protects it and the virtual-runtime tree. */
 static void ready_wait_append(struct kernel_sched_runqueue *queue,struct kernel_task *task)
 {
-    if (!ready_wait_user(task)) return;
+    if (!ready_wait_fair(task)) return;
     int nice=task->scheduling.nice;
     struct kernel_task **first=&queue->ready_wait_first[nice-KERNEL_SCHED_NICE_MIN];
     struct kernel_task *head=*first;
@@ -145,7 +145,7 @@ static uint64_t ready_wait_delay(struct kernel_cpu *cpu,const struct kernel_task
 
 static int ready_wait_preempts(struct kernel_cpu *cpu,const struct kernel_task *oldest)
 {
-    return oldest && ready_wait_user(cpu->current) &&
+    return oldest && ready_wait_fair(cpu->current) &&
         cpu->current->scheduling.nice==oldest->scheduling.nice &&
         !ready_wait_delay(cpu,oldest);
 }
@@ -170,10 +170,10 @@ static int fair_preempts(const struct kernel_task *task,const struct kernel_task
     if(current->scheduling.policy==KERNEL_SCHED_IDLE && task->scheduling.policy!=KERNEL_SCHED_IDLE)return 1;
     if(task->scheduling.policy!=KERNEL_SCHED_OTHER || current->ready_node.fair.key<=task->ready_node.fair.key ||
         current->ready_node.fair.key-task->ready_node.fair.key<=KERNEL_SCHED_WAKE_NS)return 0;
-    /* 同档用户任务先取得一小段连续执行时间。短队列的就绪等待
+    /* 同档普通任务先取得一小段连续执行时间。短队列的就绪等待
      * 期限仍会推进另一方，阻塞与实际时间片耗尽照常交接。 */
     if (ready_wait_short_queue(queue) && task->scheduling.nice==current->scheduling.nice &&
-        ready_wait_user(task) && ready_wait_user(current))
+        ready_wait_fair(task) && ready_wait_fair(current))
         return current->scheduling.fair_slice_used>=fair_run_minimum(&current->scheduling);
     return 1;
 }
@@ -996,7 +996,7 @@ static void ready_enqueue_at_locked(struct kernel_task *task, int flags
         fair_preempts(task,target->current,queue);
     /* A first waiter can bring an unarmed or later timer forward. */
     if (!task->ready_node.priority && task->ready_wait_next==task && ready_wait_short_queue(queue) &&
-        ready_wait_user(target->current) &&
+        ready_wait_fair(target->current) &&
         task->scheduling.nice==target->current->scheduling.nice) preempt=1;
 #if BOAROS_USER_SMP
     preempt |= is_rt_service(task) && !is_rt_service(target->current);
@@ -1161,7 +1161,7 @@ static uint64_t scheduler_deadline_with_wait_locked(struct kernel_cpu *cpu,uint6
         uint64_t fair=used>=slice?1:slice-used;
         if (waiting==READY_WAIT_DELAY_UNKNOWN) {
             waiting=0;
-            if (ready_wait_short_queue(cpu_queue(cpu)) && ready_wait_user(cpu->current) &&
+            if (ready_wait_short_queue(cpu_queue(cpu)) && ready_wait_fair(cpu->current) &&
                 cpu_queue(cpu)->ready_wait_first[cpu->current->scheduling.nice-KERNEL_SCHED_NICE_MIN]) {
                 struct kernel_sched_node *first=kernel_sched_pick(cpu_queue(cpu),0);
                 struct kernel_task *oldest=ready_wait_head(cpu,first?first->owner:0);
@@ -1401,7 +1401,7 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
         (void)kernel_cpu_consume_schedule(cpu);
         rotate |= cpu->rotate_other;
         cpu->rotate_other=0;
-        int age_candidate=oldest && ready_wait_user(current) &&
+        int age_candidate=oldest && ready_wait_fair(current) &&
             current->scheduling.nice==oldest->scheduling.nice;
         uint64_t waiting=age_candidate?ready_wait_delay(cpu,oldest):0;
         int age_due=age_candidate && !waiting;

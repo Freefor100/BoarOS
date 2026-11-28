@@ -1028,9 +1028,16 @@ static void fair_wake_policy(void)
     tasks[1].scheduling.policy=KERNEL_SCHED_BATCH;cpus[0].need_resched=0;
     ready_enqueue_locked(&tasks[1],0);assert(!cpus[0].need_resched);ready_remove_locked(&tasks[1]);
     tasks[1].scheduling.policy=KERNEL_SCHED_OTHER;
+    tasks[0].scheduling.nice=1;
     ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched);ready_remove_locked(&tasks[1]);
     cpus[0].need_resched=0;tasks[0].ready_node.fair.key=500000;
     ready_enqueue_locked(&tasks[1],0);assert(!cpus[0].need_resched);ready_remove_locked(&tasks[1]);
+    /* An empty same-weight bucket requests a timer recheck even when the
+     * virtual-runtime gap is below the immediate preemption threshold. */
+    tasks[0].scheduling.nice=0;
+    ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched);
+    assert(cpus[0].runqueue.ready_wait_first[-KERNEL_SCHED_NICE_MIN]==&tasks[1]);
+    ready_remove_locked(&tasks[1]);cpus[0].need_resched=0;
     tasks[0].scheduling.policy=KERNEL_SCHED_IDLE;tasks[1].scheduling.policy=KERNEL_SCHED_BATCH;
     ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched);ready_remove_locked(&tasks[1]);
     puts("fair wake: OTHER granularity, BATCH restraint and IDLE response passed");

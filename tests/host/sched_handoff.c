@@ -257,11 +257,12 @@ static void ready_wait_case(int nice, int policy, unsigned queued, int should_pr
     if (should_preempt) assert(selected == &peer);
 }
 
-static void fair_peer_wake_case(int nice, unsigned competitors, uint32_t slice)
+static void fair_peer_wake_case(int nice, unsigned competitors, uint32_t slice, int kernel_peer)
 {
     setup(KERNEL_SCHED_OTHER,0,0);
     kernel_sched_dequeue(&scheduler.runqueue,&peer.ready_node);
-    running.arch.user_mode=peer.arch.user_mode=1;
+    running.arch.user_mode=1;
+    peer.arch.user_mode=!kernel_peer;
     running.ready_node.fair.key=2*KERNEL_SCHED_WAKE_NS;
     running.scheduling.fair_slice_ns=slice;
     peer.accounted=1;
@@ -388,10 +389,11 @@ int main(int argc,char **argv)
     ready_wait_case(5,KERNEL_SCHED_OTHER,0,0);
     ready_wait_case(0,KERNEL_SCHED_BATCH,0,0);
     puts("ready wait: short same-nice queues preempt earlier; crowded queues and BATCH keep ordinary timeslices");
-    fair_peer_wake_case(0,0,0);
-    fair_peer_wake_case(0,0,100000);
-    fair_peer_wake_case(-1,0,0);
-    fair_peer_wake_case(0,9,0);
+    fair_peer_wake_case(0,0,0,0);
+    fair_peer_wake_case(0,0,100000,0);
+    fair_peer_wake_case(-1,0,0,0);
+    fair_peer_wake_case(0,9,0,0);
+    fair_peer_wake_case(0,0,0,1);
     puts("wake preemption: short equal-weight execution, sub-ms slice, higher weight and a crowded queue");
     setup(KERNEL_SCHED_OTHER,0,0);
     running.scheduling.fair_slice_ns=100000;running.scheduling.fair_slice_used=5000000;
