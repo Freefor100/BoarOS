@@ -46,8 +46,8 @@ void kernel_socket_call_message_end(struct kernel_socket_call *call)
         kernel_files_cancel_reservation(&reservation);
         call->fd_reserved=0;
     }
-    kernel_socket_control_release(&call->message.control);
-    kernel_socket_control_release(&call->message.credentials);
+    if (call->message.control) kernel_socket_control_release(&call->message.control);
+    if (call->message.credentials) kernel_socket_control_release(&call->message.credentials);
     if (call->import) { kernel_heap_release(call->heap,call->import); call->import=0; }
     if (call->iov_snapshot) {
         kernel_uaccess_iov_cleanup(call->iov_snapshot,call->heap);

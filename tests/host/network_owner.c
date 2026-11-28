@@ -1317,11 +1317,14 @@ static void udp_loopback_payload(void)
         CHECK(kernel_socket_reserve_read(receiver,NULL,&read,&read_pin,sizeof(data),0,NULL)==sizeof(data));
         kernel_socket_copy_read(&read,0,data,sizeof(data));
         CHECK(kernel_socket_finish_read(&read,0)==sizeof(data) && !memcmp(data,"now",3));
-        CHECK(!receiver->retired_head && wakes==wakes_after_reads);
+        CHECK((!ipv6 && receiver->udp_retire_pending==1 && receiver->retired_head) ||
+            (ipv6 && !receiver->retired_head));
+        CHECK(wakes==wakes_after_reads);
         if (!ipv6) {
             CHECK(kernel_socket_reserve_read(receiver,NULL,&read,&read_pin,sizeof(data),0,NULL)==sizeof(data));
             kernel_socket_copy_read(&read,0,data,sizeof(data));
             CHECK(kernel_socket_finish_read(&read,0)==sizeof(data) && !memcmp(data,"new",3));
+            CHECK(!receiver->retired_head && !receiver->udp_retire_pending);
         }
 
         CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(data),0,&address,1,NULL));
