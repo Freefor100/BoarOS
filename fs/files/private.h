@@ -108,6 +108,18 @@ int kernel_files_fd_matches(struct kernel_files *, int64_t,
 enum kernel_files_status kernel_files_pin_epoll_control(struct kernel_files *, int64_t, int64_t,
     struct kernel_open_file_description **, struct kernel_open_file_description **, int64_t *);
 #define KERNEL_POLL_STACK_CAPACITY 4U
+struct kernel_pollfd {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+};
+
+struct poll_active {
+    struct kernel_pollfd *pfd;
+    struct kernel_open_file_description *file;
+};
+
+void kernel_files_pin_poll(struct kernel_files *, struct poll_active *, uint32_t count);
 int kernel_files_scan_select(struct kernel_files *,unsigned nfds,const uint64_t *readfds,
     const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
     struct kernel_open_file_description **small_snapshot);

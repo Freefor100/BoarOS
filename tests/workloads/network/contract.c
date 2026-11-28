@@ -351,6 +351,34 @@ static void unix_half_close(void)
     puts("NETWORK PASS unix-half-close: queued data, shared direction and poll/select/epoll");
 }
 
+static void sparse_poll(void)
+{
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    struct pollfd descriptors[129];
+    for (unsigned i = 0; i < 129; ++i)
+        descriptors[i] = (struct pollfd){.fd = -1, .events = POLLIN, .revents = -1};
+    descriptors[128].fd = pair[1];
+    descriptors[17].fd = INT_MAX;
+    CHECK(poll(descriptors, 129, 0) == 1 && descriptors[17].revents == POLLNVAL);
+    CHECK(descriptors[128].revents == 0 && descriptors[0].revents == 0);
+    descriptors[17].fd = -1;
+    CHECK(poll(descriptors, 129, 1) == 0 && descriptors[17].revents == 0);
+
+    for (unsigned i = 0; i < 9; ++i)
+        descriptors[9 + i * 11].fd = pair[1];
+    CHECK(poll(descriptors, 129, 1) == 0);
+    CHECK(send(pair[0], "x", 1, 0) == 1);
+    CHECK(poll(descriptors, 129, 0) == 10 && descriptors[128].revents == POLLIN);
+    for (unsigned i = 0; i < 9; ++i) CHECK(descriptors[9 + i * 11].revents == POLLIN);
+    for (unsigned i = 0; i < 129; ++i) {
+        if (descriptors[i].fd < 0) CHECK(descriptors[i].revents == 0);
+        CHECK(descriptors[i].events == POLLIN);
+    }
+    CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    puts("NETWORK PASS sparse poll: ignored slots, invalid descriptors, timeout and duplicate interests");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -360,6 +388,7 @@ int main(void)
     data_and_shutdown();
     options();
     reset_and_accept_rollback();
+    sparse_poll();
     puts("NETWORK PASS contract");
     return 0;
 }
