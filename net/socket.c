@@ -4183,10 +4183,10 @@ int kernel_socket_connect(struct kernel_socket *socket,
     error = tcp_connect(socket->tcp, &remote, address->port, tcp_connected);
     if(error==ERR_OK) {KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->connecting=1;}
     if (error == ERR_OK) service_inline(&old_status);
-    int connected = socket->error ? socket->error : socket->connected ? 0 : -KERNEL_EINPROGRESS;
+    int status = socket->error ? socket->error : socket->connected ? 0 : -KERNEL_EINPROGRESS;
     kernel_socket_protocol_leave(&old_status);
     if (error != ERR_OK) return lwip_error(error);
-    return nonblocking ? -KERNEL_EINPROGRESS : connected;
+    return nonblocking && status ? -KERNEL_EINPROGRESS : status;
 }
 
 int kernel_socket_connection_result(struct kernel_socket *socket)
