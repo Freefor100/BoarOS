@@ -65,4 +65,26 @@ static void root(void)
     remount("/",MS_NOSUID|MS_NODEV);CHECK(!umount("/"));flags("/",7);
     remount("/",0);flags("/",0);pass("root-dirty-sync-readonly-and-readwrite");
 }
-int main(int argc,char **argv){setvbuf(stdout,0,_IONBF,0);ordinary();if(argc==1||strcmp(argv[1],"--no-root"))root();printf("REMOUNT END %u\n",cases);return 0;}
+static void synchronous_views(void)
+{
+    directory("rm");
+    CHECK(!mount("tmpfs","rm","tmpfs",MS_SYNCHRONOUS|MS_DIRSYNC,0));
+    directory("rm/alias");
+    int fd=open("rm/data",O_CREAT|O_RDWR,0600);
+    CHECK(fd>=0 && !(fcntl(fd,F_GETFL)&O_SYNC));
+    CHECK(!mount("rm","rm/alias",NULL,MS_BIND,NULL));
+    struct statfs st;
+    CHECK(!fstatfs(fd,&st) && (st.f_flags&MS_SYNCHRONOUS));
+    CHECK(!statfs("rm/alias",&st) && (st.f_flags&MS_SYNCHRONOUS));
+    CHECK(!mount(NULL,"rm/alias",NULL,MS_REMOUNT|MS_BIND,NULL));
+    CHECK(!statfs("rm/alias",&st) && (st.f_flags&MS_SYNCHRONOUS));
+    remount("rm",0);
+    CHECK(!fstatfs(fd,&st) && !(st.f_flags&MS_SYNCHRONOUS));
+    CHECK(!statfs("rm/alias",&st) && !(st.f_flags&MS_SYNCHRONOUS));
+    remount("rm",MS_SYNCHRONOUS);
+    CHECK(!fstatfs(fd,&st) && (st.f_flags&MS_SYNCHRONOUS));
+    CHECK(!statfs("rm/alias",&st) && (st.f_flags&MS_SYNCHRONOUS));
+    CHECK(write(fd,"ok",2)==2 && !close(fd) && !umount("rm/alias") && !umount("rm") && !rmdir("rm"));
+    pass("synchronous-superblock-flags-and-live-bind-views");
+}
+int main(int argc,char **argv){setvbuf(stdout,0,_IONBF,0);ordinary();synchronous_views();if(argc==1||strcmp(argv[1],"--no-root"))root();printf("REMOUNT END %u\n",cases);return 0;}

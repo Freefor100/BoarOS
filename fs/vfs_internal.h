@@ -48,12 +48,16 @@ int kernel_vfs_exchange_layer_entries(struct kernel_vfs_path *,struct kernel_vfs
 #include <stdint.h>
 
 #define VFS_PATH_CLOSING (UINT32_C(1)<<31U)
+#define VFS_MS_SYNCHRONOUS UINT64_C(16)
+#define VFS_MS_DIRSYNC UINT64_C(128)
+#define VFS_MS_SYNC_FLAGS (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)
 #define VFS_MS_NOSYMFOLLOW UINT64_C(0x100)
 #define VFS_MOUNT_ATTR_NOSYMFOLLOW UINT64_C(0x200000)
 #define VFS_ST_NOSYMFOLLOW UINT64_C(0x2000)
 #define VFS_ATIME_NONE 1U
 #define VFS_ATIME_STRICT 2U
 #define VFS_ATIME_NODIR 4U
+int kernel_vfs_file_mount_synchronous(const struct kernel_vfs_file *);
 static inline uint8_t kernel_vfs_atime_policy(uint64_t flags,uint8_t previous,int remount)
 {
     if (remount && !(flags & (UINT64_C(1024)|2048|2097152|16777216))) return previous;

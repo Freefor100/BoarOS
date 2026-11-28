@@ -1220,6 +1220,13 @@ static int flush(struct kernel_vfs_instance *instance)
 }
 static int sync_filesystem(struct kernel_vfs_mount *mount)
 { return flush(mount->private_data); }
+static int sync_metadata(struct kernel_vfs_mount *mount)
+{
+    struct fat_mount *m = fm(mount->private_data);
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_mutex_lock(&m->metadata, &guard);
+    return flush_locked(m);
+}
 static void sync_prepare(struct kernel_vfs_node *node, int data_only, struct kernel_vfs_sync_request *request)
 {
     (void)data_only;
@@ -1343,6 +1350,7 @@ static const struct kernel_vfs_backend fat_ops = {
     .writeback_allowed = writeback_allowed, .stat = stat_inode, .statfs = statfs,
     .accessed = accessed, .modified = modified, .set_times = set_times, .set_mode = set_mode, .set_owner = set_owner,
     .flush = flush, .sync_prepare = sync_prepare, .sync_filesystem = sync_filesystem,
+    .sync_metadata = sync_metadata,
     .prepare_unmount = prepare_unmount, .remount = remount, .unmount = unmount,
 };
 

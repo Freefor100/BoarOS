@@ -114,7 +114,7 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
               fs_paths.root, target, 1, &covered);
     if (result) goto Finish;
     if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN)) {result=-KERNEL_EPERM;goto Finish;}
-    if(flags & ~(LINUX_MS_RDONLY|LINUX_MS_NOSUID|LINUX_MS_NODEV|LINUX_MS_NOEXEC|VFS_MS_NOSYMFOLLOW|LINUX_MS_SILENT|LINUX_MS_REMOUNT|LINUX_MS_BIND|LINUX_MS_MOVE|LINUX_MS_REC|UINT64_C(1966080)|UINT64_C(1024)|2048U|2097152U|16777216U)) {result=-KERNEL_ENOTSUP;goto Finish;}
+    if(flags & ~(LINUX_MS_RDONLY|LINUX_MS_NOSUID|LINUX_MS_NODEV|LINUX_MS_NOEXEC|VFS_MS_SYNC_FLAGS|VFS_MS_NOSYMFOLLOW|LINUX_MS_SILENT|LINUX_MS_REMOUNT|LINUX_MS_BIND|LINUX_MS_MOVE|LINUX_MS_REC|UINT64_C(1966080)|UINT64_C(1024)|2048U|2097152U|16777216U)) {result=-KERNEL_ENOTSUP;goto Finish;}
     if (!(flags & (LINUX_MS_BIND | LINUX_MS_MOVE | LINUX_MS_REMOUNT)) && !strcmp(type, "devtmpfs")) {
         result = kernel_loop_initialize(fs->heap);
         if (result) goto Finish;
@@ -210,7 +210,8 @@ static __attribute__((noinline)) int unmount_filesystem(struct kernel_mm *mm,
     }
     if (!flags && mount==kernel_vfs_path_mount(fs_paths.root)) {
         uint64_t flags=1U|(mount->nosuid?2U:0U)|(mount->nodev?4U:0U)|
-            (mount->noexec?8U:0U)|(mount->nosymfollow?VFS_MS_NOSYMFOLLOW:0U)|(mount->silent?32768U:0U);
+            (mount->noexec?8U:0U)|(mount->nosymfollow?VFS_MS_NOSYMFOLLOW:0U)|(mount->silent?32768U:0U) |
+            kernel_vfs_super_sync_flags(mount->private_data);
         result=kernel_vfs_remount(root,flags,NULL);
         goto Finish;
     }
@@ -701,7 +702,7 @@ static void statmount_fill_basic(struct native_statmount *header,const struct ke
         uint64_t device=instance->device_id;
         header->device_major=(uint32_t)(((device>>8)&0xfff)|((device>>32)&0xfffff000));
         header->device_minor=(uint32_t)((device&0xff)|((device>>12)&0xffffff00));
-        header->sb_flags=instance->read_only?1U:0U;
+        header->sb_flags=(instance->read_only?1U:0U) | kernel_vfs_super_sync_flags(instance);
     }
     if (mask&STATMOUNT_MNT_BASIC) {
         const struct kernel_vfs_mount *parent=mount->parent?mount->parent:mount;

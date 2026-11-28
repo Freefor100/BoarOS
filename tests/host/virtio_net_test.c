@@ -1019,6 +1019,8 @@ static void test_poll_reenable(unsigned version)
     assert(!d.split[0].available->flags && !d.split[1].available->flags);
     struct virtio_net_frame frame;
     assert(virtio_net_receive(&d, &frame) && frame.size == 4 && !memcmp(frame.data, "poll", 4));
+    /* A plain IPv4 UDP header occupies 42 bytes of an Ethernet frame. */
+    assert(!(((uintptr_t)frame.data+42U)&7U));
     virtio_net_release(&d, frame.buffer);
     stop(&d);
     printf("PASS: VirtIO-net v%u re-arms interrupts and harvests completions from the poll turn\n",version);

@@ -22,12 +22,18 @@ static unsigned stride(const struct virtio_net_device *d)
 static unsigned used_offset(const struct virtio_net_device *d)
 { return d->version == 1 ? BOAROS_PAGE_SIZE : 584; }
 static unsigned header(const struct virtio_net_device *d) { return d->version == 1 ? 10 : 12; }
-static unsigned padding(const struct virtio_net_device *d) { return 16 - header(d); }
+/* Untagged Ethernet (14), IPv4 without options (20) and UDP (8)
+ * put the payload at byte 64. The IP header is also word-aligned. */
+enum { RX_FRAME_OFFSET = 64 - (14 + 20 + 8) };
+static unsigned rx_padding(const struct virtio_net_device *d) { return RX_FRAME_OFFSET - header(d); }
+static unsigned tx_padding(const struct virtio_net_device *d) { return 16 - header(d); }
+static unsigned rx_capacity(const struct virtio_net_device *d)
+{ return VIRTIO_NET_BUFFER_SIZE - rx_padding(d); }
 static void *queue(struct virtio_net_device *d, unsigned q) { return (char *)d->queues + q * stride(d); }
 static void *rx_data(struct virtio_net_device *d, unsigned b)
-{ return (char *)d->rx_memory + b * VIRTIO_NET_BUFFER_SIZE + padding(d); }
+{ return (char *)d->rx_memory + b * VIRTIO_NET_BUFFER_SIZE + rx_padding(d); }
 static void *tx_data(struct virtio_net_device *d, unsigned b)
-{ return (char *)d->tx_memory + b * VIRTIO_NET_BUFFER_SIZE + padding(d); }
+{ return (char *)d->tx_memory + b * VIRTIO_NET_BUFFER_SIZE + tx_padding(d); }
 static void wake(struct virtio_net_device *d)
 {
     /* Wait traversal stays on this CPU; the device state lock has already been returned. */
@@ -56,7 +62,7 @@ static void stage(struct virtio_net_device *d, unsigned q, unsigned id, unsigned
 {
     void *token = q ? (void *)&d->tx_state[b] : (void *)&d->rx_state[b];
     if (virtio_split_stage(&d->split[q], &d->transport, id, token,
-        q ? 0 : header(d), q ? 2048 : 2048 - padding(d)) != VIRTIO_OK) __builtin_trap();
+        q ? 0 : header(d), q ? VIRTIO_NET_BUFFER_SIZE : rx_capacity(d)) != VIRTIO_OK) __builtin_trap();
 }
 static int rx_refill_pending(const struct virtio_net_device *d)
 { return !d->failed && !d->stopping && d->configured && d->rx_count && d->rx_posted != UINT32_MAX; }
@@ -70,7 +76,8 @@ static void refill_rx(struct virtio_net_device *d)
         if (d->rx_state[b] != RX_FREE) __builtin_trap();
         d->rx_state[b] = RX_POSTED; d->rx_map[id] = (uint16_t)b;
         struct virtio_descriptor *desc = queue(d, 0);
-        desc[id] = (struct virtio_descriptor){ d->rx_phys + b * 2048 + padding(d), 2048 - padding(d), 2, 0 };
+        desc[id] = (struct virtio_descriptor){d->rx_phys + b * VIRTIO_NET_BUFFER_SIZE +
+            rx_padding(d), rx_capacity(d), 2, 0};
         d->rx_posted |= UINT32_C(1) << id;
         stage(d, 0, id, b); submitted++;
     }
@@ -116,7 +123,7 @@ static void flush_tx(struct virtio_net_device *d)
         } else {
             /* TX长度保存在独立buffer记录，不能从上次同head的描述符继承。 */
             uint16_t length; memcpy(&length, (char *)d->tx_memory + b * 2048, sizeof(length));
-            desc[id] = (struct virtio_descriptor){ d->tx_phys + b * 2048 + padding(d), length, 0, 0 };
+            desc[id] = (struct virtio_descriptor){ d->tx_phys + b * 2048 + tx_padding(d), length, 0, 0 };
         }
         d->tx_time[b] = arch_time_read();
 #if BOAROS_COST_DIAGNOSTICS
@@ -664,7 +671,7 @@ int virtio_net_send_segments(struct virtio_net_device *d,
             struct virtio_descriptor *table = (void *)((char *)d->tx_memory +
                 b * VIRTIO_NET_BUFFER_SIZE + VIRTIO_NET_TX_TABLE_OFFSET);
             table[0] = (struct virtio_descriptor){ d->tx_phys + b * VIRTIO_NET_BUFFER_SIZE +
-                padding(d), h, 1U, 1U };
+                tx_padding(d), h, 1U, 1U };
             for (unsigned i = 0; i < count; i++) {
                 table[1 + i] = (struct virtio_descriptor){ segments[i].physical_address,
                     segments[i].length, i + 1U < count ? 1U : 0U, (uint16_t)(i + 2U) };

@@ -21,7 +21,7 @@ BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/n
 | **RX / TX 队列深度** | 各 **`VIRTIO_NET_QUEUE_SIZE = 32`** 个描述符 |
 | **RX / TX 数据缓冲池** | 各预分配 **`VIRTIO_NET_BUFFERS = 64`** 个槽位，每槽 **`2048 B`**（各占 `128 KiB` 连续物理内存，合 `256 KiB`） |
 | **队列控制页开销** | RISC-V Legacy：`16 KiB`（DMA 总计 `272 KiB`）<br/>RISC-V Modern：`8 KiB`（DMA 总计 `264 KiB`）<br/>LoongArch Modern：`16 KiB`（单 16 KiB 页，DMA 总计 `272 KiB`） |
-| **帧头与槽内对齐** | Legacy 网卡头 `10 B`、Modern 网卡头 `12 B`；槽内前置填充 `16 - header` 字节，使**以太网帧起点统一对齐在槽偏移 16 字节处** |
+| **帧头与槽内对齐** | Legacy 网卡头 `10 B`、Modern 网卡头 `12 B`。发送帧从槽偏移 `16 B` 开始。接收帧从 `22 B` 开始，普通以太网 IPv4 数据报的 IP 首部位于 `36 B`，用户数据报协议（User Datagram Protocol，UDP）的载荷位于 `64 B`。设备描述符的可写长度扣除相应前置填充，交给协议栈的缓冲视图以实际完成长度为界。 |
 
 ---
 

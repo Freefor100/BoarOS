@@ -1726,7 +1726,7 @@ struct proc_mount_entry {
     const char *source;
     const char *bpf_type;
     uint64_t id,parent,device,shared,master,dominating;
-    uint8_t unbindable,super_read_only;
+    uint8_t unbindable,super_read_only,super_sync_flags;
     uint8_t is_proc, is_tmpfs, is_devpts;
     uint8_t read_only,nosuid,nodev,noexec,nosymfollow,atime_policy;
 };
@@ -1798,6 +1798,7 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
             e->nosuid=it->nosuid;e->nodev=it->nodev;e->noexec=it->noexec;e->atime_policy=it->atime_policy;
             e->nosymfollow=it->nosymfollow;
             e->read_only=kernel_vfs_mount_is_readonly(it);e->super_read_only=instance->read_only;
+            e->super_sync_flags=kernel_vfs_super_sync_flags(instance);
             e->id=it->id;e->parent=it->parent?it->parent->id:it->id;e->device=instance->device_id;
             e->shared=it->propagation_group;e->master=it->master?it->master->propagation_group:0;
             e->unbindable=it->unbindable;
@@ -1848,7 +1849,10 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
             used+=append_escaped(data+used,filesystem_root);data[used++]=' ';
             used+=append_escaped(data+used,mountpoint);
         }
+        const char *sync=entries[i].super_sync_flags&VFS_MS_SYNCHRONOUS ? ",sync" : "";
+        const char *dirsync=entries[i].super_sync_flags&VFS_MS_DIRSYNC ? ",dirsync" : "";
         const char *options[]={entries[i].read_only?" ro":" rw",
+            information?"":sync,information?"":dirsync,
             entries[i].nosuid?",nosuid":"",entries[i].nodev?",nodev":"",
             entries[i].noexec?",noexec":"",entries[i].nosymfollow?",nosymfollow":"",
             entries[i].atime_policy&VFS_ATIME_NONE?",noatime":
@@ -1868,8 +1872,10 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
             memcpy(data+used," - ",3);used+=3;
             size_t n=strlen(kind);memcpy(data+used,kind,n);used+=n;data[used++]=' ';
             used+=append_escaped(data+used,source);
-            const char *super=entries[i].super_read_only?" ro\n":" rw\n";
-            n=strlen(super);memcpy(data+used,super,n);used+=n;
+            const char *super[]={entries[i].super_read_only?" ro":" rw",sync,dirsync,"\n"};
+            for (size_t j=0;j<sizeof(super)/sizeof(super[0]);j++) {
+                n=strlen(super[j]);memcpy(data+used,super[j],n);used+=n;
+            }
             continue;
         }
         size_t suffix_length=0;
