@@ -13,7 +13,7 @@
 | **RISC-V 64** | `riscv64-unknown-elf-gcc` 或 `riscv64-elf-gcc` | `qemu-system-riscv64` | GNU C11 · 独立运行环境（freestanding） |
 | **LoongArch 64** | `loongarch64-unknown-linux-gnu-gcc` | `qemu-system-loongarch64` | GNU C11 · 独立运行环境 · LP64S |
 
-> **提示**：测试与对比验证所使用的固定上游源码版本及校验哈希统一记录在 [references/sources.tsv](../references/sources.tsv)。
+构建工具、参考实现和验证程序的上游来源见 [第三方来源与许可](third-party.md)。
 
 ### 内核类型信息工具（`pahole`）的离线构建
 

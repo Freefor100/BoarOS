@@ -39,7 +39,7 @@ make prune-build     # 清理可重建的构建产物与临时实验目录（保
 - **文档定位**：
   - 顶层文档（`README.md`、`docs/design.md`、`docs/performance.md`、`docs/verification.md`）清晰阐述整体架构、优化逻辑与验证闭环。
   - 子系统文档（`docs/modules/`）按“定位 → 核心对象与流程 → 并发与优化 → 接口契约与验证入口”组织，用通用操作系统概念解释 Linux 专属接口，避免写成按时间堆砌的流水账。
-  - 外部第三方代码引入前须同步更新 [第三方组件与许可](docs/third-party.md)，参考源码清单统一维护在 `references/sources.tsv`。
+  - 引入第三方代码时，在 [第三方来源与许可](docs/third-party.md) 记录来源、用途和许可。构建脚本使用的输入维护在 `references/sources.tsv`。
 
 ---
 

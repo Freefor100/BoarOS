@@ -49,7 +49,7 @@
 
 ### 2.3 一次性启动熵注入协议（`tests/oscomp/seed.c`）
 
-官方初赛 QEMU 启动命令不含 VirtIO 随机数设备，若无外部可信熵，早期用户程序（如静态 glibc `malloc` 初始化阶段调用 `getrandom`）会陷入阻塞或返回 `EAGAIN`。为此，BoarOS 实现了一套严格遵循**“先持久擦除磁盘副本、后注入内核可信熵”**的一次性种子传递协议：
+初赛虚拟机配置缺少 VirtIO 随机数设备。宿主制盘时从 `getrandom()` 取得 64 字节一次性种子。引导程序读取种子、清除临时盘上的副本并完成同步，再通过 `/dev/random` 的特权接口提交。应用的 `getrandom()` 由内核检查可信熵是否就绪。 [内核随机数与可信熵](../learning/random-source.md)
 
 ```mermaid
 flowchart LR

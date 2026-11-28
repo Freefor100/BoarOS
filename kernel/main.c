@@ -11,6 +11,7 @@
 #include <arch/riscv/timer.h>
 #include <arch/riscv/virt_rtc.h>
 #include <arch/riscv/virt_uart.h>
+#include <kernel/boot_logo.h>
 #include <kernel/boot_memory.h>
 #include <kernel/cpu.h>
 #include <kernel/dtb.h>
@@ -900,6 +901,7 @@ void kernel_main(unsigned long hart_id, const void *dtb)
 static void kernel_main_high(void)
 {
     kernel_cpu_boot_rebind();
+    virt_uart_puts(boaros_boot_logo);
     riscv_vector_boot(boot_features);
 #if BOAROS_MAX_CPUS > 1
     riscv_hwprobe_initialize(0, boot_cpus.hart_features[0], boot_features, boot_info.timebase_frequency);

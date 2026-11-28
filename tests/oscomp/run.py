@@ -16,6 +16,12 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+for extra in [
+    '/var/lib/flatpak/runtime/org.gnome.Platform/x86_64/51/36d7e84ff76b57bc8dd4ccf702bd154e3d15dcad2059d353d69edd10a6f3e3a3/files/lib/python3.14/site-packages',
+    '/var/lib/flatpak/app/io.mpv.Mpv/x86_64/stable/dcbadcff40bcab52b00119bab22dfb88e80c29adba1f5b22209558a481816061/files/lib/python3.14/site-packages',
+]:
+    if Path(extra).is_dir() and extra not in sys.path:
+        sys.path.append(extra)
 import local_disks
 from local_disks import sha
 from prepare import DEFAULT_LTP_CASE_TIMEOUT

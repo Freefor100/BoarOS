@@ -1,4 +1,5 @@
 #include <platform/loongarch_virt.h>
+#include <kernel/boot_logo.h>
 #include <kernel/physical_page.h>
 #include <kernel/page.h>
 #include <arch/mmu.h>
@@ -24,6 +25,7 @@ void la_kernel_main(uint64_t systab)
     uint64_t cpu_id;
     __asm__ volatile("csrrd %0, 0x20" : "=r"(cpu_id));
     kernel_cpu_boot_initialize(cpu_id & 0x7ffU);
+    la_virt_puts(boaros_boot_logo);
     la_virt_puts("BoarOS: LA64 QEMU virt, 16 KiB pages\n");
     la_trap_initialize();
     struct boot_memory_layout layout;
