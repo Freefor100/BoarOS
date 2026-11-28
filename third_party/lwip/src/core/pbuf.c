@@ -1627,6 +1627,44 @@ pbuf_storage_view_free(struct pbuf *p)
   if (!storage_refs) pbuf_deallocate(storage);
   if (!group_refs) pbuf_deallocate(group);
 }
+
+/* Only copied, owned RAM has the lifetime and immutability contract. */
+static int
+pbuf_storage_shareable(const struct pbuf *source, u8_t alloc_src)
+{
+  return !(source->flags & PBUF_FLAG_IS_CUSTOM) &&
+      (alloc_src == PBUF_TYPE_ALLOC_SRC_MASK_STD_HEAP
+#if BOAROS_LWIP_TCP_WRITEV
+       || alloc_src == PBUF_ALLOC_SRC_TCP_STORAGE
+#if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+       || alloc_src == PBUF_ALLOC_SRC_TCP_LOOPBACK || alloc_src == PBUF_ALLOC_SRC_TCP_BULK
+#endif
+#endif
+      );
+}
+
+static int
+pbuf_storage_view_init(struct pbuf_storage_view *view, struct pbuf *group,
+                       struct pbuf *source, u16_t skip, u16_t total, u16_t length)
+{
+  SYS_ARCH_DECL_PROTECT(level);
+  SYS_ARCH_PROTECT(level);
+  LWIP_ASSERT("shared source remains owned", source->ref && source->storage_refs);
+  if (source->storage_refs == 0xffff) {
+    SYS_ARCH_UNPROTECT(level);
+    return 0;
+  }
+  __atomic_store_n(&source->storage_refs, (u16_t)(source->storage_refs + 1), __ATOMIC_RELEASE);
+  SYS_ARCH_UNPROTECT(level);
+  view->custom.custom_free_function = pbuf_storage_view_free;
+  pbuf_init_alloced_pbuf(&view->custom.pbuf, (u8_t *)source->payload + skip,
+                        total, length, PBUF_ROM, PBUF_FLAG_IS_CUSTOM);
+  view->storage = source;
+  view->group = group;
+  /* RX may drop its header before the view, which still owns the allocation. */
+  group->storage_refs++;
+  return 1;
+}
 #endif
 
 struct pbuf *
@@ -1642,35 +1680,35 @@ pbuf_clone_shared(pbuf_layer layer, struct pbuf *p, u16_t private_length)
 #endif
   size_t payload_offset, views_offset, allocation;
   if (!p || private_length > p->tot_len) return NULL;
-  /* Only copied, owned RAM has the lifetime and immutability contract. A ROM,
-   * custom DMA or caller REF buffer must still be copied before asynchronous RX. */
-  skip = private_length;
-  remaining = (u16_t)(p->tot_len - private_length);
-  for (source = p; source; source = source->next) {
-    u8_t alloc_src = pbuf_get_allocsrc(source);
-    if ((alloc_src != PBUF_TYPE_ALLOC_SRC_MASK_STD_HEAP
+  const int single = p->len == p->tot_len;
+  const u16_t payload_length = (u16_t)(p->tot_len - private_length);
+  if (single) {
+    u8_t alloc_src = pbuf_get_allocsrc(p);
+    if (!pbuf_storage_shareable(p, alloc_src)) return pbuf_clone(layer, PBUF_RAM, p);
 #if BOAROS_LWIP_TCP_WRITEV
-         && alloc_src != PBUF_ALLOC_SRC_TCP_STORAGE
-#if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
-         && alloc_src != PBUF_ALLOC_SRC_TCP_LOOPBACK && alloc_src != PBUF_ALLOC_SRC_TCP_BULK
+    progress = alloc_src == PBUF_ALLOC_SRC_TCP_STORAGE;
 #endif
-#endif
-        ) ||
-        (source->flags & PBUF_FLAG_IS_CUSTOM))
-      return pbuf_clone(layer, PBUF_RAM, p);
+    count = payload_length != 0;
+  } else {
+    skip = private_length;
+    remaining = payload_length;
+    for (source = p; source; source = source->next) {
+      u8_t alloc_src = pbuf_get_allocsrc(source);
+      if (!pbuf_storage_shareable(source, alloc_src)) return pbuf_clone(layer, PBUF_RAM, p);
 #if BOAROS_LWIP_TCP_WRITEV
-    progress |= alloc_src == PBUF_ALLOC_SRC_TCP_STORAGE;
+      progress |= alloc_src == PBUF_ALLOC_SRC_TCP_STORAGE;
 #endif
-    if (skip >= source->len) skip = (u16_t)(skip - source->len);
-    else if (remaining) {
-      remaining = (u16_t)(remaining - LWIP_MIN(remaining, (u16_t)(source->len - skip)));
-      count++;
-      skip = 0;
+      if (skip >= source->len) skip = (u16_t)(skip - source->len);
+      else if (remaining) {
+        remaining = (u16_t)(remaining - LWIP_MIN(remaining, (u16_t)(source->len - skip)));
+        count++;
+        skip = 0;
+      }
+      if (source->tot_len == source->len) break;
     }
-    if (source->tot_len == source->len) break;
+    LWIP_ASSERT("complete source chain", !remaining);
+    if (count >= 0xffff) return NULL;
   }
-  LWIP_ASSERT("complete source chain", !remaining);
-  if (count >= 0xffff) return NULL;
   payload_offset = SIZEOF_STRUCT_PBUF + LWIP_MEM_ALIGN_SIZE((u16_t)layer);
   views_offset = payload_offset + LWIP_MEM_ALIGN_SIZE(private_length);
   allocation = views_offset + count * sizeof(*views);
@@ -1683,39 +1721,27 @@ pbuf_clone_shared(pbuf_layer layer, struct pbuf *p, u16_t private_length)
   head->boaros_tcp_progress = progress;
 #endif
   views = (struct pbuf_storage_view *)((u8_t *)head + views_offset);
-  if (pbuf_copy_partial(p, head->payload, private_length, 0) != private_length) {
-    pbuf_free(head);
-    return NULL;
+  if (single) {
+    if (private_length) MEMCPY(head->payload, p->payload, private_length);
+    if (payload_length) {
+      if (!pbuf_storage_view_init(views, head, p, private_length, payload_length, payload_length))
+        goto failed;
+      head->next = &views->custom.pbuf;
+    }
+    return head;
   }
+  if (pbuf_copy_partial(p, head->payload, private_length, 0) != private_length) goto failed;
   tail = head;
   skip = private_length;
-  remaining = (u16_t)(p->tot_len - private_length);
+  remaining = payload_length;
   for (source = p; remaining && source; source = source->next) {
-    struct pbuf_storage_view *view;
-    u16_t length;
-    SYS_ARCH_DECL_PROTECT(level);
     if (skip >= source->len) {
       skip = (u16_t)(skip - source->len);
       continue;
     }
-    length = LWIP_MIN(remaining, (u16_t)(source->len - skip));
-    view = &views[index++];
-    view->custom.custom_free_function = pbuf_storage_view_free;
-    pbuf_init_alloced_pbuf(&view->custom.pbuf, (u8_t *)source->payload + skip,
-                          remaining, length, PBUF_ROM, PBUF_FLAG_IS_CUSTOM);
-    SYS_ARCH_PROTECT(level);
-    LWIP_ASSERT("shared source remains owned", source->ref && source->storage_refs);
-    if (source->storage_refs == 0xffff) {
-      SYS_ARCH_UNPROTECT(level);
-      goto failed;
-    }
-    __atomic_store_n(&source->storage_refs, (u16_t)(source->storage_refs + 1), __ATOMIC_RELEASE);
-    SYS_ARCH_UNPROTECT(level);
-    view->storage = source;
-    view->group = head;
-    /* RX may drop the header before any payload descriptor. Each embedded
-     * descriptor keeps this allocation alive independently of the header ref. */
-    head->storage_refs++;
+    u16_t length = LWIP_MIN(remaining, (u16_t)(source->len - skip));
+    struct pbuf_storage_view *view = &views[index++];
+    if (!pbuf_storage_view_init(view, head, source, skip, remaining, length)) goto failed;
     tail->next = &view->custom.pbuf;
     tail = tail->next;
     remaining = (u16_t)(remaining - length);

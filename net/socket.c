@@ -643,6 +643,7 @@ static unsigned pool_has_waiters, receive_has_waiters;
 #endif
 static unsigned loopback_pending, nic_blocked, protocol_depth, service_cursor, capacity_cursor;
 static unsigned loopback_notification_deferred;
+static unsigned socket_work_notification_deferred;
 static unsigned receive_pool_inline;
 #if BOAROS_COST_DIAGNOSTICS
 static unsigned polling_snapshot[BOAROS_MAX_CPUS];
@@ -660,6 +661,7 @@ static struct kernel_io_context *protocol_owner;
 static struct kernel_mutex protocol_mutex;
 static unsigned protocol_mutex_initialized;
 static struct kernel_io_context *protocol_current_owner(void);
+static int capacity_ready(const struct socket_work_queue *queue, uint64_t generation);
 
 #if BOAROS_USER_SMP
 /* TCP packets enter this ring after IP has checked and removed its header.
@@ -814,6 +816,14 @@ static void socket_work_ready(void)
     socket_work_ready_locked(state.owner);
 }
 
+static __attribute__((noinline)) int take_deferred_socket_work(void)
+{
+    SOCKET_STATE(state);
+    socket_work_notification_deferred = 0;
+    return ready_work.head || capacity_ready(&pool_wait, pool_generation) ||
+        write_retry_head;
+}
+
 static int protocol_enter(struct kernel_socket_protocol_scope *scope, int try_only, int local_only)
 {
 #if BOAROS_USER_SMP
@@ -877,8 +887,10 @@ void kernel_socket_protocol_leave(struct kernel_socket_protocol_scope *scope)
     struct kernel_io_context *owner=protocol_current_owner();
     if (protocol_depth != 1 || owner != kernel_io_context_current() ||
         !owner->allocation_depth) __builtin_trap();
-    int publish_loopback = loopback_notification_deferred && loopback_pending;
+    int publish_work = loopback_notification_deferred && loopback_pending;
     loopback_notification_deferred = 0;
+    if (socket_work_notification_deferred)
+        publish_work |= take_deferred_socket_work();
     protocol_depth = 0;
     owner->allocation_depth--;
     __atomic_store_n(&protocol_owner, 0, __ATOMIC_RELAXED);
@@ -887,7 +899,7 @@ void kernel_socket_protocol_leave(struct kernel_socket_protocol_scope *scope)
     /* 先归还协议owner，再允许恢复用户CPU资格；不能带mutex等待迁移。 */
     kernel_service_scope_end(&scope->service);
 #endif
-    if (publish_loopback) socket_work_ready();
+    if (publish_work) socket_work_ready();
     arch_interrupt_restore(scope->interrupts);
 }
 void kernel_socket_pbuf_free(struct pbuf *payload)
@@ -968,6 +980,17 @@ static void socket_work_ready_locked(struct socket_state_guard *state)
         (void)kernel_wait_cursor_prepare(network_work_queue,&state->work);
     }
 }
+
+static int socket_defer_worker(void)
+{
+    struct kernel_io_context *owner = protocol_current_owner();
+    if (!owner || owner != kernel_io_context_current() || boaros_lwip_parallel_enabled())
+        return 0;
+    /* The current owner can service this work before giving up the protocol. */
+    socket_work_notification_deferred = 1;
+    return 1;
+}
+
 static int caller_owns_protocol(void)
 {
 #if BOAROS_USER_SMP
@@ -1074,7 +1097,7 @@ static void socket_schedule_locked(struct kernel_socket *socket,unsigned flags,
             return;
         }
 #endif
-        socket_work_ready_locked(notifications);
+        if (!socket_defer_worker()) socket_work_ready_locked(notifications);
     }
 }
 static void socket_schedule(struct kernel_socket *socket, unsigned flags)
@@ -1175,13 +1198,13 @@ static void protocol_capacity(int pool)
      * return, and wake the worker only when the head first becomes eligible. */
     uint64_t previous = pool_generation++;
     struct kernel_socket *waiting = pool_wait.head;
-    if (waiting && waiting->work_links[pool_wait.slot].epoch == previous && !receive_pool_inline)
+    if (waiting && waiting->work_links[pool_wait.slot].epoch == previous && !receive_pool_inline &&
+        !socket_defer_worker())
         socket_work_ready();
 }
 static struct kernel_socket_service_result socket_service_owned(
     struct kernel_socket_protocol_scope *scope, struct kernel_socket_service_budget budget,
     int report_pending);
-static int capacity_ready(const struct socket_work_queue *queue, uint64_t generation);
 static int service_capacity(int pool_only);
 
 static void service_inline(struct kernel_socket_protocol_scope *scope)
@@ -3431,7 +3454,7 @@ static __attribute__((noinline)) int try_retire_received(struct kernel_socket *s
         if (generation != pool_generation) (void)service_capacity(1);
         receive_pool_inline = 0;
         if (generation != pool_generation && capacity_ready(&pool_wait,pool_generation))
-            socket_work_ready();
+            socket_work_notification_deferred = 1;
     }
     if (need_input && scope.outer && network_receive_inline)
         (void)network_receive_inline(network_context);
