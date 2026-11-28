@@ -1,9 +1,14 @@
-/* Existing real socket/lwIP/allocator fixture; test only keepalive behavior. */
+/* Real socket, protocol and allocator fixture for TCP state queries. */
 #define main unused_file_io_main
 #define __wrap_kernel_time_monotonic_ns base_time_monotonic_ns
 #include "file_io_concurrency.c"
 #undef main
 #undef __wrap_kernel_time_monotonic_ns
+struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *packet)
+{
+    (void)packet;
+    abort(); /* The fixture has no network device receive buffers. */
+}
 static uint64_t keepalive_now;
 uint64_t __wrap_kernel_time_monotonic_ns(void) { return keepalive_now; }
 static void slow_tick(void)
@@ -26,6 +31,12 @@ static err_t blackhole_output(struct netif *netif,struct pbuf *packet,const ip4_
 }
 static err_t blackhole_init(struct netif *netif)
 { netif->output=blackhole_output;netif->mtu=1500;netif->flags=NETIF_FLAG_UP|NETIF_FLAG_LINK_UP;return ERR_OK; }
+static void check_unsent_tail(const struct tcp_pcb *pcb)
+{
+    const struct tcp_seg *tail = NULL;
+    for (const struct tcp_seg *p = pcb->unsent; p; p = p->next) tail = p;
+    assert(tail == pcb->unsent_tail);
+}
 static void info_case(struct kernel_socket *client,struct kernel_socket *server)
 {
     struct kernel_socket_tcp_info before,after;
@@ -53,6 +64,7 @@ static void info_case(struct kernel_socket *client,struct kernel_socket *server)
     char bytes[64];memset(bytes,42,sizeof(bytes));
     assert(tcp_write(pcb,bytes,sizeof(bytes),TCP_WRITE_FLAG_COPY)==ERR_OK);
     wire_fail=1;assert(tcp_output(pcb)==ERR_MEM && !wire_packets);
+    check_unsent_tail(pcb);
     kernel_socket_protocol_leave(&scope);
     assert(!kernel_socket_tcp_info(client,&after));
     assert(after.bytes_sent==before.bytes_sent && !after.total_retrans && after.notsent_bytes==64);
@@ -65,10 +77,12 @@ static void info_case(struct kernel_socket *client,struct kernel_socket *server)
     kernel_socket_protocol_enter(&scope);
     pcb->persist_backoff=0;
     assert(tcp_output(pcb)==ERR_OK && wire_packets==3);
+    check_unsent_tail(pcb);
     kernel_socket_protocol_leave(&scope);
     assert(!kernel_socket_tcp_info(client,&after) && after.unacked==1 && !after.lost && after.retrans==1);
     kernel_socket_protocol_enter(&scope);
     assert(tcp_rexmit(pcb)==ERR_OK);
+    check_unsent_tail(pcb);
     kernel_socket_protocol_leave(&scope);
     assert(!kernel_socket_tcp_info(client,&after) && after.unacked==1 && after.lost==1 && !after.retrans);
     kernel_socket_protocol_enter(&scope);
@@ -77,13 +91,16 @@ static void info_case(struct kernel_socket *client,struct kernel_socket *server)
     assert(!kernel_socket_tcp_info(client,&after) && after.unacked==1 && after.lost==1 && after.retrans==1);
     kernel_socket_protocol_enter(&scope);
     assert(tcp_rexmit_rto_prepare(pcb)==ERR_OK); /* loss of the retransmission */
+    check_unsent_tail(pcb);
     assert(tcp_split_unsent_seg(pcb,32)==ERR_OK);
+    check_unsent_tail(pcb);
     assert(tcp_write(pcb,bytes,16,TCP_WRITE_FLAG_COPY)==ERR_OK); /* append fresh data behind retransmission prefix */
     /* Split the appended fresh suffix from the retransmitted tail. The raw
      * split API works on the head; temporarily exclude its preceding segment. */
     struct tcp_seg *head=pcb->unsent;pcb->unsent=head->next;
     assert(tcp_split_unsent_seg(pcb,32)==ERR_OK);
     head->next=pcb->unsent;pcb->unsent=head;
+    check_unsent_tail(pcb);
     assert(head->next->next && !head->next->next->boaros_sent_bytes &&
         !(head->next->next->flags&(TF_SEG_SENT|TF_SEG_RETRANSMITTED|TF_SEG_LOST)));
     wire_fail=1;assert(tcp_output(pcb)==ERR_MEM && wire_packets==4);
@@ -92,10 +109,14 @@ static void info_case(struct kernel_socket *client,struct kernel_socket *server)
     kernel_socket_protocol_enter(&scope);wire_fail=0;
     pcb->local_ip=local;pcb->remote_ip=remote;pcb->netif_idx=index;
     assert(tcp_output(pcb)==ERR_OK);netif_remove(&blackhole);
+    check_unsent_tail(pcb);
     kernel_socket_protocol_leave(&scope);
     assert(!kernel_socket_tcp_info(client,&after) && after.unacked==3 && after.lost==2 && after.retrans==2 && !after.notsent_bytes);
     service();
     kernel_socket_protocol_enter(&scope);tcp_ack_now(peer);assert(tcp_output(peer)==ERR_OK);kernel_socket_protocol_leave(&scope);service();
+    kernel_socket_protocol_enter(&scope);
+    check_unsent_tail(pcb);
+    kernel_socket_protocol_leave(&scope);
     assert(!kernel_socket_tcp_info(client,&after) && after.total_retrans==5 && !after.unacked && !after.lost && !after.retrans && after.bytes_acked-before.bytes_acked==80 && after.bytes_retrans==130);
     assert(!kernel_socket_tcp_info(server,&after) && after.bytes_received==80 && after.rcv_mss==32);
     puts("PASS TCPINFO actual failed/successful output probes split append retransmission ACK bytes queues migration");
