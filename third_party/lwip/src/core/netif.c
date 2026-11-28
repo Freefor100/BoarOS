@@ -1290,7 +1290,8 @@ netif_loop_output(struct netif *netif, struct pbuf *p)
               (inline_input || p->boaros_loopback_transfer == BOAROS_LOOPBACK_TRANSFER);
   LWIP_ASSERT("private loopback packet", !adopt ||
               (!p->next && p->ref == 1 && p->storage_refs == 1 &&
-               pbuf_match_type(p, PBUF_RAM) && !(p->flags & PBUF_FLAG_IS_CUSTOM)));
+               (p->type_internal & PBUF_TYPE_FLAG_STRUCT_DATA_CONTIGUOUS) &&
+               !(p->flags & PBUF_FLAG_IS_CUSTOM)));
   /* The IP owner serializes this test with lo queue publication. Do not
    * bypass older packets, and leave input to the caller after output ends. */
   if (adopt && inline_input && netif->loop_first == NULL && !loopback_claimed_acks) {

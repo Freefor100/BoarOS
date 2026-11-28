@@ -2912,12 +2912,14 @@ static void tcp_loopback_ack_receive_batch(void)
 
     /* Queue input first so this budget handles only the fixture's inbound
      * frames. tcp_output below puts six real segments on the unacked list. */
+    mem_size_t control_heap = STATS_GET(mem.used);
     queue_loopback_control_ack(server->tcp, seq, start + bytes, window);
     queue_loopback_control_ack(server->tcp, seq, start + 2U*bytes, window);
     queue_loopback_control_ack(server->tcp, seq, start + 2U*bytes, window);
     queue_loopback_control_ack(server->tcp, seq, start + 3U*bytes, 0);
     queue_loopback_control_ack(server->tcp, seq, start + 4U*bytes, window);
     queue_loopback_control_ack(server->tcp, seq, start + 5U*bytes, window);
+    CHECK(STATS_GET(mem.used) == control_heap);
     queue_loopback_ack(pcb, seq, start + 4U*bytes, wire_window, "x", 1);
     queue_loopback_control_ack(server->tcp, seq + 1, start + 6U*bytes, window);
     unsigned char payload[256] = {0};
@@ -2944,9 +2946,21 @@ static void tcp_loopback_ack_receive_batch(void)
           tcp_sndbuf(pcb) == initial_credit && pcb->boaros_segs_in == segments + 8);
     CHECK(client->rx_bytes == 1 && pbuf_get_at(client->packets_head->payload, 0) == 'x');
 
+    struct pbuf *borrowed[BOAROS_LWIP_LOOPBACK_ACK_SLOTS];
+    unsigned free_slots = BOAROS_LWIP_LOOPBACK_ACK_SLOTS - MEMP_STATS_GET(used, MEMP_TCP_LOOPBACK_ACK);
+    for (unsigned i = 0; i < free_slots; ++i) {
+        borrowed[i] = boaros_lwip_pbuf_alloc_loopback_ack();
+        CHECK(borrowed[i]);
+    }
+    control_heap = STATS_GET(mem.used);
+    queue_loopback_control_ack(server->tcp, seq, start + 6U*bytes, window);
+    CHECK(STATS_GET(mem.used) > control_heap);
+    for (unsigned i = 0; i < free_slots; ++i) pbuf_free(borrowed[i]);
+
     tcp_abandon(client->tcp, 0);
     tcp_abandon(server->tcp, 0);
     netif_poll_all();
+    CHECK(!MEMP_STATS_GET(used, MEMP_TCP_LOOPBACK_ACK));
     kernel_socket_protocol_leave(&scope);
     kernel_socket_destroy(server);
     kernel_socket_destroy(client);

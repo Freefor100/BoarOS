@@ -213,6 +213,21 @@ pbuf_init_alloced_pbuf(struct pbuf *p, void *payload, u16_t tot_len, u16_t len, 
   LWIP_PBUF_CUSTOM_DATA_INIT(p);
 }
 
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+#define PBUF_ALLOC_SRC_TCP_LOOPBACK_ACK (PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN + 3U)
+
+struct pbuf *
+boaros_lwip_pbuf_alloc_loopback_ack(void)
+{
+  struct pbuf *p = memp_malloc(MEMP_TCP_LOOPBACK_ACK);
+  if (p != NULL) {
+    pbuf_init_alloced_pbuf(p, LWIP_MEM_ALIGN((u8_t *)p + SIZEOF_STRUCT_PBUF + PBUF_IP),
+                          TCP_HLEN, TCP_HLEN, (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_LOOPBACK_ACK), 0);
+  }
+  return p;
+}
+#endif
+
 #if BOAROS_LWIP_TCP_WRITEV
 #define PBUF_ALLOC_SRC_TCP_STORAGE PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
@@ -887,6 +902,10 @@ pbuf_deallocate(struct pbuf *p)
       memp_free(MEMP_PBUF, p);
     } else if (alloc_src == PBUF_TYPE_ALLOC_SRC_MASK_STD_HEAP) {
       mem_free((u8_t *)p - p->allocation_prefix);
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+    } else if (alloc_src == PBUF_ALLOC_SRC_TCP_LOOPBACK_ACK) {
+      memp_free(MEMP_TCP_LOOPBACK_ACK, p);
+#endif
 #if BOAROS_LWIP_TCP_WRITEV
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
     } else if (alloc_src == PBUF_ALLOC_SRC_TCP_BULK) {
