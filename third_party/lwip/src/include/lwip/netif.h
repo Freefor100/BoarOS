@@ -359,6 +359,8 @@ struct netif {
 #endif /* LWIP_CHECKSUM_CTRL_PER_NETIF*/
   /** maximum transfer unit (in bytes) */
   u16_t mtu;
+  /* Destination exceptions exist only on interfaces that learned a PMTU. */
+  u8_t boaros_ipv4_pmtu_count;
 #if LWIP_IPV6 && LWIP_ND6_ALLOW_RA_UPDATES
   /** maximum transfer unit (in bytes), updated by RA */
   u16_t mtu6;

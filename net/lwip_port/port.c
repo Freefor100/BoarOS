@@ -151,10 +151,12 @@ uint32_t boaros_lwip_centiseconds(void)
     return (uint32_t)(kernel_time_monotonic_ns() / UINT64_C(10000000));
 }
 
-u32_t sys_now(void)
+uint64_t boaros_lwip_monotonic_ms(void)
 {
-    return (u32_t)(kernel_time_monotonic_ns() / UINT64_C(1000000));
+    return kernel_time_monotonic_ns() / UINT64_C(1000000);
 }
+
+u32_t sys_now(void) { return (u32_t)boaros_lwip_monotonic_ms(); }
 
 typedef uint16_t checksum_halfword __attribute__((__may_alias__));
 typedef uint32_t checksum_word __attribute__((__may_alias__));

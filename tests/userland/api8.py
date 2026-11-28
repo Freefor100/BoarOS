@@ -60,6 +60,8 @@ SOURCES['process_control']='resource/process_control.c'
 SOURCES['file_flags']='resource/file_flags.c'
 SOURCES['file_ioctl']='resource/fd_events.c'
 SOURCES['ipv4_abi']='network/ipv4_abi.c'
+SOURCES['ipv4_hdrincl']='network/ipv4_hdrincl.c'
+SOURCES['ipv4_mtu']='network/ipv4_mtu.c'
 SOURCES['reuseport']='network/reuseport.c'
 SOURCES['perf_cpu_clock']='resource/perf_cpu_clock.c'
 SOURCES['fanotify']='fs/fanotify.c'
@@ -171,6 +173,9 @@ def accepted(raw,arch,cpus,target,selected=None):
                'positions-libc-native-width','per-call-append-sync','vectors-errors-prefix',
                'signal-targets-seals','caller-cpus-atomic-append','local-copy-fault-prefix-cow-string')),'VECTORS2 PASS cases=6']}
     known['ipv4_abi'].append('IPV4 ABI PASS udp-error-queue')
+    known['ipv4_abi'] += ['IPV4 ABI PASS udp-fionread', 'IPV4 ABI PASS receive-buffer-force']
+    known['ipv4_hdrincl']=['ipv4_hdrincl PASS']
+    known['ipv4_mtu']=['ipv4 mtu: passed']
     known['fanotify']=['FANOTIFY PASS fd-delivery faults scopes fid namespace privacy']
     known['perf_cpu_clock']=['PERF CPU CLOCK PASS']
     known['overlay']=['OVERLAY PASS scope copy-up whiteouts remount detach']

@@ -380,7 +380,8 @@ boaros_lwip_udp4_local_target(struct netif *inp, const ip_addr_t *src_ip,
 
 #ifdef BOAROS_LWIP_UDP_ERROR_QUEUE
 struct udp_pcb *
-boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_wire *wire, int hard)
+boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_wire *wire,
+                             int hard, int pmtu, u8_t *output_ifindex)
 {
   LWIP_ASSERT_CORE_LOCKED();
   ip_addr_t local, remote;
@@ -392,19 +393,21 @@ boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_w
   unsigned best_score = 0;
   int tied = 0;
   for (struct udp_pcb *pcb = *udp_port_bucket(port); pcb != NULL; pcb = pcb->next) {
-    if (pcb->local_port != port || (pcb->netif_idx && pcb->netif_idx != netif_get_index(inp)) ||
-        (pcb->flags & UDP_FLAGS_UDPLITE)) {
+    if (pcb->local_port != port || (pcb->flags & UDP_FLAGS_UDPLITE)) {
       continue;
     }
     /* The selected IP_PKTINFO source and a sendto peer may differ from the
      * PCB's established local/remote addresses. The wire identity wins. */
-    if (pcb->boaros_recverr && boaros_lwip_udp4_error_match(pcb, wire)) {
+    int output = pcb->boaros_recverr ? boaros_lwip_udp4_error_match(pcb, wire) : 0;
+    if (output) {
       /* A wrapped IP identification can leave two indistinguishable sends. */
       if (observed != NULL) return NULL;
       observed = pcb;
+      *output_ifindex = (u8_t)output;
       continue;
     }
-    if (!udp_input_local_match(pcb, inp, &local, 0)) {
+    if ((pcb->netif_idx && pcb->netif_idx != netif_get_index(inp)) ||
+        !udp_input_local_match(pcb, inp, &local, 0)) {
       continue;
     }
     int connected = !!(pcb->flags & UDP_FLAGS_CONNECTED);
@@ -423,7 +426,8 @@ boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_w
   if (observed != NULL) return observed;
   /* Reverse lookup covers unique bindings (including errors arriving just
    * after IP_RECVERR was enabled). Shared bindings need positive evidence. */
-  if (best && !tied && (best->boaros_recverr || (hard && (best->flags & UDP_FLAGS_CONNECTED)))) {
+  if (best && !tied && (pmtu || best->boaros_recverr ||
+      (hard && (best->flags & UDP_FLAGS_CONNECTED)))) {
     return best;
   }
   return NULL;
@@ -890,7 +894,6 @@ boaros_udp4_output_resolved(const struct boaros_udp4_path *path, struct pbuf *p,
       , 0, 0
 #endif
       );
-  p->flags |= PBUF_FLAG_IP4_LOCAL_DF;
   err_t result = boaros_ipv4_output_resolved(&path->ip, p, IP_PROTO_UDP, path->ttl, path->tos, more);
   MIB2_STATS_INC(mib2.udpoutdatagrams);
   UDP_STATS_INC(udp.xmit);
@@ -974,6 +977,7 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
       /* chain header q in front of given pbuf p (only if p contains data) */
       pbuf_chain(q, p);
     }
+    q->boaros_ipv4_tx_mode = p->boaros_ipv4_tx_mode;
     /* first pbuf q points to header pbuf */
     LWIP_DEBUGF(UDP_DEBUG,
                 ("udp_send: added header pbuf %p before given pbuf %p\n", (void *)q, (void *)p));
@@ -1074,7 +1078,7 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
       .source = ip4_addr_get_u32(ip_2_ip4(src_ip)),
       .destination = ip4_addr_get_u32(ip_2_ip4(dst_ip)),
       .source_port = udphdr->src, .destination_port = udphdr->dest,
-      .length = udphdr->len, .checksum = udphdr->chksum,
+      .length = udphdr->len, .checksum = udphdr->chksum, .output_ifindex = netif_get_index(netif),
     };
     err = (err_t)boaros_lwip_ip4_udp_output(q, ip_2_ip4(src_ip), ip_2_ip4(dst_ip), ttl,
                                            pcb->tos, netif, &wire.id);

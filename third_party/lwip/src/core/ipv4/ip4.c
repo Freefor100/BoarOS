@@ -115,6 +115,90 @@ static u32_t ip_id;
 static u16_t ip_id;
 #endif
 
+#define IP4_PMTU_LIFETIME 600000U
+#define IP4_PMTU_MINIMUM 552U
+static struct {
+  struct netif *interface;
+  ip4_addr_t destination;
+  uint64_t expires;
+  u16_t mtu;
+  u8_t locked;
+} ip4_pmtu[32];
+
+u16_t
+boaros_ipv4_cached_mtu(struct netif *netif, const ip4_addr_t *destination, int *locked)
+{
+  uint64_t now = boaros_lwip_monotonic_ms();
+  for (unsigned i = 0; i < LWIP_ARRAYSIZE(ip4_pmtu); ++i) {
+    if (ip4_pmtu[i].interface != netif) continue;
+    if (ip4_pmtu[i].expires <= now) {
+      ip4_pmtu[i].interface = NULL;
+      netif->boaros_ipv4_pmtu_count--;
+      continue;
+    }
+    if (ip4_addr_eq(&ip4_pmtu[i].destination, destination)) {
+      if (locked) *locked = ip4_pmtu[i].locked;
+      return ip4_pmtu[i].mtu;
+    }
+  }
+  return netif->mtu;
+}
+
+void
+boaros_ipv4_pmtu_clear(struct netif *netif)
+{
+  if (!netif->boaros_ipv4_pmtu_count) return;
+  for (unsigned i = 0; i < LWIP_ARRAYSIZE(ip4_pmtu); ++i)
+    if (ip4_pmtu[i].interface == netif) ip4_pmtu[i].interface = NULL;
+  netif->boaros_ipv4_pmtu_count = 0;
+}
+
+void
+boaros_ipv4_pmtu_update(struct netif *netif, const ip4_addr_t *destination, u16_t advertised)
+{
+  if (!netif->mtu) return;
+  int locked = 0;
+  u16_t old_mtu = boaros_ipv4_socket_mtu(netif, destination, BOAROS_IPV4_PMTUDISC_WANT, &locked);
+  if (locked || advertised > old_mtu) return;
+  int lock = advertised < IP4_PMTU_MINIMUM;
+  u16_t mtu = lock ? LWIP_MIN(old_mtu, IP4_PMTU_MINIMUM) : advertised;
+  if (mtu == netif->mtu && !lock) return;
+  uint64_t now = boaros_lwip_monotonic_ms();
+  unsigned slot = 0;
+  uint64_t oldest = UINT64_MAX;
+  for (unsigned i = 0; i < LWIP_ARRAYSIZE(ip4_pmtu); ++i) {
+    if (ip4_pmtu[i].interface == netif && ip4_addr_eq(&ip4_pmtu[i].destination, destination)) {
+      slot = i;
+      break;
+    }
+    uint64_t expires = ip4_pmtu[i].interface ? ip4_pmtu[i].expires : 0;
+    if (expires < oldest) {
+      oldest = expires;
+      slot = i;
+    }
+  }
+  if (ip4_pmtu[slot].interface) ip4_pmtu[slot].interface->boaros_ipv4_pmtu_count--;
+  netif->boaros_ipv4_pmtu_count++;
+  ip4_pmtu[slot].interface = netif;
+  ip4_pmtu[slot].destination = *destination;
+  ip4_pmtu[slot].mtu = mtu;
+  ip4_pmtu[slot].expires = now + IP4_PMTU_LIFETIME;
+  ip4_pmtu[slot].locked = (u8_t)lock;
+#if BOAROS_USER_SMP
+  /* The resolved sender owns a snapshot. Re-qualify it after a lower MTU. */
+  if (mtu != old_mtu || lock) boaros_lwip_ipv4_path_changed();
+#endif
+}
+
+static int
+ip4_socket_df(u8_t mode, u8_t proto)
+{
+  /* TCP uses connected IP output, where only WANT and DO request DF.
+   * Datagram output also sets it in PROBE mode. */
+  return mode == BOAROS_IPV4_PMTUDISC_WANT || mode == BOAROS_IPV4_PMTUDISC_DO ||
+         (mode == BOAROS_IPV4_PMTUDISC_PROBE && proto != IP_PROTO_TCP);
+}
+
 static u16_t
 ip4_next_id(void)
 {
@@ -125,6 +209,55 @@ ip4_next_id(void)
 #endif
   return (u16_t)ip_id++;
 }
+
+#if BOAROS_LWIP_LINUX_LOOPBACK
+/* The socket supplies the routed next hop separately from the wire header.
+ * Its caller has already checked the device MTU and owns this writable pbuf. */
+int
+boaros_lwip_ip4_raw_header_output(struct pbuf *p, const ip4_addr_t *src,
+                               const ip4_addr_t *destination, struct netif *netif,
+                               int multicast_loop)
+{
+  LWIP_ASSERT_CORE_LOCKED();
+  LWIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p);
+  LWIP_ASSERT("complete base header", p->len >= IP_HLEN);
+  struct ip_hdr *header = p->payload;
+  u16_t header_length = IPH_HL_BYTES(header);
+  if (header_length < IP_HLEN || header_length > p->len) {
+    return ERR_VAL;
+  }
+  if (header->src.addr == 0) {
+    ip4_addr_copy(header->src, *src);
+  }
+  if (IPH_ID(header) == 0 && (lwip_ntohs(IPH_OFFSET(header)) & IP_DF) == 0) {
+    u16_t id = ip4_next_id();
+    if (id == 0) {
+      id = ip4_next_id();
+    }
+    IPH_ID_SET(header, lwip_htons(id));
+  }
+  IPH_LEN_SET(header, lwip_htons(p->tot_len));
+  IPH_CHKSUM_SET(header, 0);
+  IPH_CHKSUM_SET(header, inet_chksum(header, header_length));
+
+  MIB2_STATS_INC(mib2.ipoutrequests);
+  IP_STATS_INC(ip.xmit);
+  if (netif == netif_get_loopif() || ip4_addr_eq(destination, netif_ip4_addr(netif))) {
+    return netif_loop_output(netif, p);
+  }
+  if (ip4_addr_ismulticast(destination)) {
+    if (multicast_loop) {
+      netif_loop_output(netif, p);
+    }
+    if (IPH_TTL(header) == 0) {
+      return ERR_OK;
+    }
+  } else if (ip4_addr_isbroadcast(destination, netif)) {
+    netif_loop_output(netif, p);
+  }
+  return netif->output(netif, p, destination);
+}
+#endif
 
 #if LWIP_MULTICAST_TX_OPTIONS
 /** The default netif used for multicast */
@@ -821,8 +954,8 @@ ip4_input(struct pbuf *p, struct netif *inp)
 
 static err_t
 ip4_prepend_header(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
-                   u8_t ttl, u8_t tos, u8_t proto, u16_t mtu, u16_t ip_hlen,
-                   int checksum, u32_t chk_sum)
+                   u8_t ttl, u8_t tos, u8_t proto, u16_t ip_hlen,
+                   int checksum, u16_t offset, u32_t chk_sum)
 {
   struct ip_hdr *iphdr;
 #if !CHECKSUM_GEN_IP_INLINE
@@ -865,8 +998,7 @@ ip4_prepend_header(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest
 #if CHECKSUM_GEN_IP_INLINE
   chk_sum += iphdr->_len;
 #endif /* CHECKSUM_GEN_IP_INLINE */
-  IPH_OFFSET_SET(iphdr, ((p->flags & PBUF_FLAG_IP4_LOCAL_DF) &&
-                       (!mtu || p->tot_len <= mtu)) ? PP_HTONS(IP_DF) : 0);
+  IPH_OFFSET_SET(iphdr, offset);
   IPH_ID_SET(iphdr, lwip_htons(ip4_next_id()));
 #if CHECKSUM_GEN_IP_INLINE
   chk_sum += iphdr->_id;
@@ -909,7 +1041,7 @@ ip4_prepend_header(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest
  * IP output; the interface remains live until its TCP owners have drained. */
 void
 boaros_ipv4_path_resolve(struct boaros_ipv4_path *path, struct netif *netif,
-                         const ip4_addr_t *src, const ip4_addr_t *dst, u8_t bound_if)
+                         const ip4_addr_t *src, const ip4_addr_t *dst, u8_t bound_if, u8_t mode, u8_t proto)
 {
   path->generation = 0;
 #if LWIP_ARP && !ETHARP_SUPPORT_VLAN && !LWIP_IPV4_SRC_ROUTING && !defined(LWIP_HOOK_IP4_ROUTE)
@@ -922,16 +1054,22 @@ boaros_ipv4_path_resolve(struct boaros_ipv4_path *path, struct netif *netif,
       !boaros_etharp_fresh_neighbor(netif, dst, &path->link_destination)) {
     return;
   }
+  /* A learned exception expires independently of ARP. Keep that destination
+   * in the serialized path until expiry, so cached headers cannot outlive it. */
+  int locked = 0;
+  u8_t mtu_mode = proto == IP_PROTO_TCP ? BOAROS_IPV4_PMTUDISC_WANT : mode;
+  if (boaros_ipv4_socket_mtu(netif, dst, mtu_mode, &locked) != netif->mtu || locked)
+    return;
   memcpy(&path->link_source, netif->hwaddr, ETH_HWADDR_LEN);
   path->interface = netif;
   path->source = *src;
   path->destination = *dst;
   path->bound_if = bound_if;
   path->mtu = netif->mtu;
-  path->checksum = 0;
+  path->tx_flags = ip4_socket_df(mode, proto) ? BOAROS_IPV4_PATH_DF : 0;
 #if CHECKSUM_GEN_IP
   IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_IP) {
-    path->checksum = 1;
+    path->tx_flags |= BOAROS_IPV4_PATH_CHECKSUM;
   }
 #endif
   path->generation = boaros_lwip_ipv4_path_generation();
@@ -940,6 +1078,8 @@ boaros_ipv4_path_resolve(struct boaros_ipv4_path *path, struct netif *netif,
   LWIP_UNUSED_ARG(src);
   LWIP_UNUSED_ARG(dst);
   LWIP_UNUSED_ARG(bound_if);
+  LWIP_UNUSED_ARG(mode);
+  LWIP_UNUSED_ARG(proto);
 #endif
 }
 
@@ -950,7 +1090,8 @@ boaros_ipv4_output_resolved(const struct boaros_ipv4_path *path, struct pbuf *p,
   LWIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p);
   MIB2_STATS_INC(mib2.ipoutrequests);
   err_t error = ip4_prepend_header(p, &path->source, &path->destination, ttl, tos, proto,
-                                    path->mtu, IP_HLEN, path->checksum, 0);
+      IP_HLEN, path->tx_flags & BOAROS_IPV4_PATH_CHECKSUM,
+      path->tx_flags & BOAROS_IPV4_PATH_DF ? PP_HTONS(IP_DF) : 0, 0);
   if (error != ERR_OK) {
     return error;
   }
@@ -1082,6 +1223,7 @@ ip4_output_if_src_internal(struct pbuf *p, const ip4_addr_t *src, const ip4_addr
   struct ip_hdr *iphdr;
   ip4_addr_t dest_addr;
   u32_t option_checksum = 0;
+  u16_t mtu = netif->mtu;
 
   LWIP_ASSERT_CORE_LOCKED();
   LWIP_IP_CHECK_PBUF_REF_COUNT_FOR_TX(p);
@@ -1132,8 +1274,21 @@ ip4_output_if_src_internal(struct pbuf *p, const ip4_addr_t *src, const ip4_addr
       checksum = 1;
     }
 #endif
-    err_t error = ip4_prepend_header(p, src, dest, ttl, tos, proto, netif->mtu,
-                                    ip_hlen, checksum, option_checksum);
+    u16_t offset = 0;
+    if (p->boaros_ipv4_tx_mode) {
+      u8_t mode = p->boaros_ipv4_tx_mode - 1;
+      int locked = 0;
+      mtu = boaros_ipv4_socket_mtu(netif, dest, mode, &locked);
+      int oversized = mtu && (u32_t)p->tot_len + IP_HLEN > mtu;
+      if (mode >= BOAROS_IPV4_PMTUDISC_DO && mode <= BOAROS_IPV4_PMTUDISC_INTERFACE &&
+          oversized)
+        return ERR_MSGSIZE;
+      if (!oversized && ip4_socket_df(mode, proto) &&
+          (mode != BOAROS_IPV4_PMTUDISC_WANT || !locked))
+        offset = PP_HTONS(IP_DF);
+    }
+    err_t error = ip4_prepend_header(p, src, dest, ttl, tos, proto,
+                                    ip_hlen, checksum, offset, option_checksum);
     if (error != ERR_OK) {
       return error;
     }
@@ -1169,6 +1324,10 @@ ip4_output_if_src_internal(struct pbuf *p, const ip4_addr_t *src, const ip4_addr
      ) {
     /* Packet to self, enqueue it for loopback */
     LWIP_DEBUGF(IP_DEBUG, ("netif_loop_output()\n"));
+#if IP_FRAG
+    if (p->boaros_ipv4_tx_mode && mtu && p->tot_len > mtu)
+      return boaros_ip4_frag(p, netif, dest, mtu, 1);
+#endif
     return netif_loop_output(netif, p);
   }
 #if LWIP_MULTICAST_TX_OPTIONS
@@ -1185,8 +1344,9 @@ ip4_output_if_src_internal(struct pbuf *p, const ip4_addr_t *src, const ip4_addr
 #endif
 #if IP_FRAG
   /* don't fragment if interface has mtu set to 0 [loopif] */
-  if (netif->mtu && (p->tot_len > netif->mtu)) {
-    return ip4_frag(p, netif, dest);
+  if (mtu && p->tot_len > mtu) {
+    if (dest == &dest_addr && (IPH_OFFSET(iphdr) & PP_HTONS(IP_DF))) return ERR_MSGSIZE;
+    return boaros_ip4_frag(p, netif, dest, mtu, 0);
   }
 #endif /* IP_FRAG */
 

@@ -38,7 +38,7 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 | `connect(203)` | TCP 主动握手及异步完成，本地域连接，UDP 对端选择和 `AF_UNSPEC` 解除关联。 |
 | `getsockname(204)`、`getpeername(205)` | 返回当前本地或已建立的对端地址，按调用方空间截断并返回完整长度。 |
 | `sendto(206)`、`recvfrom(207)` | 流和数据报的普通收发、非阻塞与超时。`MSG_DONTWAIT`、`MSG_NOSIGNAL`、读取窥视及数据报截断按操作适用。`MSG_MORE` 可暂缓 TCP 输出或拼接 UDP 报文。 |
-| `setsockopt(208)`、`getsockopt(209)` | 通用选项包括缓冲额度、超时、广播、`SO_REUSEADDR`、`SO_REUSEPORT`、错误、类型、设备绑定与过滤。TCP 覆盖 `TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`、保活参数和 `TCP_INFO`。IPv4 覆盖组播、`IP_TTL`、`IP_PKTINFO`、`IP_RECVTTL` 和 UDP 的 `IP_RECVERR`。IPv6 覆盖双栈控制和组播。链路层覆盖接收环选项。 |
+| `setsockopt(208)`、`getsockopt(209)` | 通用选项包括缓冲额度、超时、广播、`SO_REUSEADDR`、`SO_REUSEPORT`、错误、类型、设备绑定与过滤。`SO_SNDBUFFORCE` 和 `SO_RCVBUFFORCE` 允许有 `CAP_NET_ADMIN` 的调用者越过普通缓冲上限。TCP 覆盖 `TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`、保活参数和 `TCP_INFO`。IPv4 覆盖组播、`IP_TTL`、`IP_PKTINFO`、`IP_RECVTTL`、`IP_MTU_DISCOVER`、`IP_MTU`、UDP 的 `IP_RECVERR` 以及原始套接字的 `IP_HDRINCL`。IPv6 覆盖双栈控制和组播。链路层覆盖接收环选项。 |
 | `shutdown(210)` | 互联网和本地域套接字的读、写、读写关闭。`AF_PACKET`、`AF_NETLINK` 返回 `EOPNOTSUPP`。 |
 | `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 支持 `MSG_WAITALL` 及其与 `MSG_PEEK` 的组合。 |
 | `recvmmsg(243)`、`sendmmsg(269)` | 整批共用打开文件描述引用，逐条导入、处理与回写长度。接收支持 `MSG_WAITFORONE` 和超时回写。发送每批最多提交 1024 条。 |
@@ -52,6 +52,16 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 `SO_REUSEPORT` 允许 IPv4 和 IPv6 的 TCP、UDP 套接字共享本地绑定。参与者先启用选项，再执行 `bind()`。相互冲突的活动套接字必须属于同一用户，内核以创建套接字时的文件系统用户身份判断。同组单播流量以源和目的地址及端口选择一个成员。UDP 已关联的对端优先匹配，TCP 已建立的连接保留自己的协议控制块，只有新连接选择监听成员。组成员身份随绑定或监听发布，关闭选项修改当前选项值，套接字关闭时才摘除成员。UDP 广播仍分别交付给符合地址、接口和对端约束的接收者。
 
 IPv4 UDP 设置 `IP_RECVERR` 后，套接字按需建立发送错误队列。队列受接收缓冲额度限制，最多保留 64 条记录。收到互联网控制消息协议（ICMP）错误时，内核用原包引用中的地址、端口及近期发送记录识别对应套接字。超过报文大小上限而在本地拒绝的发送也可登记错误。`recvmsg(MSG_ERRQUEUE)` 取出一条记录，返回错误报文所引用的原始正文、原目的地址，以及 `IP_RECVERR` 辅助数据中的 `sock_extended_err` 和报错方地址。正文空间不足时设置 `MSG_TRUNC`，辅助数据空间不足时设置 `MSG_CTRUNC`。错误队列为空时返回 `EAGAIN`。异步错误状态可用 `SO_ERROR` 读取并清除，已排队的记录由错误队列接收、关闭选项或最后一次关闭处理。
+
+`SO_RCVBUFFORCE` 与 `SO_RCVBUF` 共用接收额度的实际更新过程。内核将特权请求裁剪到可安全乘二的范围，再应用接收缓冲下限，应用通过 `getsockopt(SO_RCVBUF)` 读取生效额度。UDP 用它限制接收队列的接纳，TCP 同步更新接收策略，保留已经通告给对端的窗口。这个设置调整接纳上限，缓冲区仍随报文按需取得。
+
+### IPv4 原始首部与路径最大传输单元
+
+IPv4 原始套接字设置 `IP_HDRINCL` 后，发送缓冲从 IPv4 首部开始。内核按目的地址选路，检查首部长度及出接口的最大传输单元（Maximum Transmission Unit，MTU），填入为零的源地址，按分片规则补充报文标识，并重算总长度和首部校验和。其余首部字段和上层报文由应用提供。自带首部的报文超过出接口 MTU 时返回 `EMSGSIZE`。原始套接字的创建仍只支持 `IPPROTO_ICMP`。
+
+`IP_MTU_DISCOVER` 设置路径最大传输单元发现（Path Maximum Transmission Unit Discovery，PMTUD）策略。默认的 `WANT` 使用路径上限，按路径状态决定是否设置禁止分片位（Don't Fragment，DF），并允许必要的本地分片。`DONT` 允许分片，`DO` 禁止分片并按路径上限判断。`PROBE` 使用出接口上限，UDP 和内核生成首部的原始 IPv4 输出会设置 DF，TCP 沿自身的发送与分段规则处理。`INTERFACE` 和 `OMIT` 都避开已学习的路径上限，前者限制报文大小，后者允许本地分片。
+
+`getsockopt(IP_MTU)` 返回已关联对端的当前路径上限，未建立对应路径时返回 `ENOTCONN`。该选项只用于查询。内核在收到有效的 ICMP「需要分片」反馈后，按接口和目的地址记录更低的上限。记录按单调时钟到期，接口重新配置或移除时清除。出接口没有任何路径记录时直接使用接口上限。
 
 ---
 
@@ -147,7 +157,7 @@ flowchart TD
 - **待发段追加**。连接的协议控制块保存按序号排列的待发队列首尾。普通发送、调用核组装后的批量提交以及连接结束报文直接使用队尾。拆段、重传回排、确认清空队列和连接回收由原协议执行者在修改链表时同步维护队尾。分配或发送失败时，实际接纳的前缀和待重试的段继续沿原序号顺序处理。
 - **大批发送锁外组装（`kernel_socket_stream_preparev`）**：对已迁入归属核的 TCP 连接，当单批发送量处于 `[2 × MSS, 64 KiB]` 区间时，调用核在分片锁外直接按当前 MSS 将用户数据组装为最终协议缓冲区与报文段，归还用户页后再尝试获取归属核互斥锁一次性发布（锁繁忙则入队交由归属核按序接纳）。
 - **完整 `MSG_WAITALL` 与批量消息**：TCP 接收支持 `MSG_WAITALL`（分批交付当前可读前缀并立即归还窗口，共享同一次 `SO_RCVTIMEO` 绝对期限等待剩余数据，且支持 `MSG_PEEK | MSG_WAITALL` 推进观察偏移）；支持 `sendmmsg(269)`（上限 1,024 项）与 `recvmmsg(243)`（含 `MSG_WAITFORONE`）。
-- **查询可读字节**：IPv4 和 IPv6 的 TCP 套接字通过 `ioctl(FIONREAD)` 返回已进入接收队列、尚未消费的字节数。内核在端点锁下读取现有计数，释放端点锁后复制结果。监听套接字返回 `EINVAL`。
+- **查询可读字节**。IPv4 和 IPv6 的 TCP 套接字通过 `ioctl(FIONREAD)` 返回接收队列中尚未消费的字节总数，监听套接字返回 `EINVAL`。UDP 返回下一条普通数据报的正文长度，零长度数据报和空队列都返回零，应用可结合 `poll()` 区分。内核在端点保护内读取已有计数或队首，用户复制在保护外完成，查询不消费报文。
 - **IPv4 接收与发送控制消息**。用户数据报协议套接字和原始 IPv4 套接字可开启 `IP_PKTINFO`，通过 `recvmsg()` 或 `recvmmsg()` 取得每条报文的输入接口索引、可用于回复的本地地址与首部目的地址。开启 `IP_RECVTTL` 后，接收调用用 `IP_TTL` 控制消息返回该报文的生存时间（Time to Live，TTL）。发送方可在 `sendmsg()` 的 `IP_PKTINFO` 中为当前报文指定出接口与本地源地址。发送端在协议保护下校验选择并构造报文，接收端在入队时保存控制消息所需的报文数据。
 
 ### 3.3 四项关键数据路径加速机制

@@ -158,32 +158,54 @@ static int copy_address_snapshot(struct kernel_mm *mm, uint64_t user,
     return 0;
 }
 
+static int raw_send_address(const union linux_sockaddr_storage *snapshot, int32_t length,
+    uint64_t count, uint32_t extra, struct kernel_socket_address *address)
+{
+    /* The generic syscall has copied the declared name. IPv4 raw output
+     * checks packet length and OOB before interpreting that name. */
+    if (count > UINT16_MAX) return -KERNEL_EMSGSIZE;
+    if (extra & ~KERNEL_SOCKET_MSG_MORE) return -KERNEL_EOPNOTSUPP;
+    if (!length) return 0;
+    if ((size_t)length < sizeof(snapshot->v4)) return -KERNEL_EINVAL;
+    if (snapshot->v4.family && snapshot->v4.family != LINUX_AF_INET)
+        return -KERNEL_EAFNOSUPPORT;
+    *address = (struct kernel_socket_address){.family=LINUX_AF_INET};
+    __builtin_memcpy(address->bytes, &snapshot->v4.address, 4);
+    return 0;
+}
+
 static int parse_address(const union linux_sockaddr_storage *snapshot,
-    int32_t length, int unix_socket, struct kernel_socket_address *address)
+    int32_t length, int unix_socket, struct kernel_socket_address *address,
+    struct kernel_socket *sending_socket, uint64_t count)
 {
     uint16_t family;
-    if (length < (int32_t)sizeof(family)) return -KERNEL_EINVAL;
+    if (length < (int32_t)sizeof(family)) goto exceptional;
     __builtin_memcpy(&family, snapshot->bytes, sizeof(family));
     *address = (struct kernel_socket_address){.family = family};
     if (family == LINUX_AF_UNIX) {
-        if (length > LINUX_SOCKADDR_UN_SIZE) return -KERNEL_EINVAL;
+        if (length > LINUX_SOCKADDR_UN_SIZE) goto exceptional;
+        if (length < (int32_t)sizeof(snapshot->v4) && !unix_socket &&
+            kernel_socket_is_ipv4_raw(sending_socket))
+            return raw_send_address(snapshot, length, count, 0, address);
         address->unix_length = (uint16_t)(length - sizeof(family));
         address->unix_path = snapshot->bytes + sizeof(family);
     } else if (family == LINUX_AF_INET) {
-        if ((size_t)length < sizeof(snapshot->v4)) return -KERNEL_EINVAL;
+        if ((size_t)length < sizeof(snapshot->v4)) goto exceptional;
         __builtin_memcpy(address->bytes, &snapshot->v4.address, 4);
         address->port = network_port(snapshot->v4.port);
     } else if (family == LINUX_AF_INET6) {
-        if (length < 24) return -KERNEL_EINVAL;
+        if (length < 24) goto exceptional;
         __builtin_memcpy(address->bytes, snapshot->v6.address, 16);
         address->scope = snapshot->v6.scope;
         address->port = network_port(snapshot->v6.port);
     } else if (family == LINUX_AF_NETLINK) {
-        if(length<12)return -KERNEL_EINVAL;
+        if (length < 12) goto exceptional;
+        if (length < (int32_t)sizeof(snapshot->v4) && kernel_socket_is_ipv4_raw(sending_socket))
+            return raw_send_address(snapshot, length, count, 0, address);
         __builtin_memcpy(&address->scope,snapshot->bytes+4,4);
         __builtin_memcpy(address->bytes,snapshot->bytes+8,4);
     } else if (family == LINUX_AF_PACKET) {
-        if (length < 20) return -KERNEL_EINVAL;
+        if (length < 20) goto exceptional;
         uint16_t protocol;
         __builtin_memcpy(&protocol,snapshot->bytes+2,2);
         address->port=network_port(protocol);
@@ -191,8 +213,17 @@ static int parse_address(const union linux_sockaddr_storage *snapshot,
         address->link_length=snapshot->bytes[11];
         address->link_size=(uint8_t)length;
         __builtin_memcpy(address->link_address,snapshot->bytes+12,8);
-    } else if (family != 0 && !unix_socket) return -KERNEL_EAFNOSUPPORT;
+    } else {
+        if (kernel_socket_is_ipv4_raw(sending_socket))
+            return raw_send_address(snapshot, length, count, 0, address);
+        if (family != 0 && !unix_socket) return -KERNEL_EAFNOSUPPORT;
+    }
     return 0;
+
+exceptional:
+    if (kernel_socket_is_ipv4_raw(sending_socket))
+        return raw_send_address(snapshot, length, count, 0, address);
+    return -KERNEL_EINVAL;
 }
 
 static int copy_address_in(struct kernel_mm *mm, uint64_t user,
@@ -201,7 +232,7 @@ static int copy_address_in(struct kernel_mm *mm, uint64_t user,
 {
     int result = copy_address_snapshot(mm, user, raw_length, snapshot);
     return result ? result : parse_address(snapshot, (int32_t)raw_length,
-                                           unix_socket, address);
+                                           unix_socket, address, NULL, 0);
 }
 
 static int copy_address_out(struct kernel_mm *mm, uint64_t user_address,
@@ -279,6 +310,7 @@ static int socket_option(int level, int name, enum kernel_socket_option *option)
         case 16: *option = KERNEL_SOCKET_PASSCRED; return 0;
         case 30: *option = KERNEL_SOCKET_ACCEPTCONN; return 0;
         case 32: *option = KERNEL_SOCKET_SNDBUFFORCE; return 0;
+        case 33: *option = KERNEL_SOCKET_RCVBUFFORCE; return 0;
         }
     } else if (level == LINUX_IPPROTO_TCP) {
         if (name == 1) { *option = KERNEL_SOCKET_NODELAY; return 0; }
@@ -399,8 +431,9 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
     uint32_t address = 0;
     size_t copied = 0;
     enum kernel_socket_option option = name == 2 ? KERNEL_SOCKET_IPV4_TTL :
-        name == 8 ? KERNEL_SOCKET_IPV4_PKTINFO : name == 11 ? KERNEL_SOCKET_IPV4_RECVERR :
-        name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL :
+        name == 3 ? KERNEL_SOCKET_IPV4_HDRINCL : name == 8 ? KERNEL_SOCKET_IPV4_PKTINFO :
+        name == 10 ? KERNEL_SOCKET_IPV4_MTU_DISCOVER : name == 11 ? KERNEL_SOCKET_IPV4_RECVERR :
+        name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL : name == 14 ? KERNEL_SOCKET_IPV4_MTU :
         name == 34 ? KERNEL_SOCKET_IPV4_MULTICAST_LOOP :
         name == 49 ? KERNEL_SOCKET_IPV4_MULTICAST_ALL : KERNEL_SOCKET_MULTICAST_TTL;
     if (name == 35 || name == 36 || name == 42 || name == 45) {
@@ -434,6 +467,7 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
             membership.index,name==36 || name==45);
     }
     if (!get) {
+        if (name == 14) return -KERNEL_ENOPROTOOPT;
         if (name == 32) { /* IP_MULTICAST_IF */
             struct { uint32_t group, address; int32_t index; } selection = {0};
             if (length < 4) return -KERNEL_EINVAL;
@@ -453,7 +487,8 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
                     KERNEL_UACCESS_STATUS_OK || copied != sizeof(byte)) return -KERNEL_EFAULT;
             value = byte;
         }
-        if (!length && name != 8 && name != 11 && name != 12) return -KERNEL_EINVAL;
+        if (!length && name != 3 && name != 8 && name != 10 && name != 11 && name != 12)
+            return -KERNEL_EINVAL;
         return kernel_socket_set_option(socket, option, value);
     }
     int result = name == 32 ? kernel_socket_get_multicast_interface(socket, &address) :
@@ -627,8 +662,8 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     }
     if (level == LINUX_SOL_SOCKET && name == 25)
         return device_sockopt(socket, mm, request, get, length);
-    if (level == 0 && (name == 2 || name == 8 || name == 11 || name == 12 || (name >= 32 && name <= 36) ||
-            name == 42 || name == 45 || name == 49))
+    if (level == 0 && (name == 2 || name == 3 || name == 8 || (name >= 10 && name <= 12) ||
+            name == 14 || (name >= 32 && name <= 36) || name == 42 || name == 45 || name == 49))
         return ipv4_sockopt(socket, mm, request, get, length);
     if(level==LINUX_SOL_SOCKET && (name==26 || name==27 || name==44 || name==50)) {
         /* Classic-program import/export holds separate heap/program owners
@@ -886,7 +921,9 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
     *result=-KERNEL_EFAULT;
     if(kernel_copy_from_user(mm,header,user_header,sizeof(*header),&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=sizeof(*header))return KERNEL_FILES_STATUS_OK;
     if(batch)*flags|=(uint32_t)header->flags&KERNEL_SOCKET_MSG_EOR;
-    if((*flags&~allowed) && !seqpacket) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
+    uint32_t extra=*flags&~allowed;
+    int raw=extra && !seqpacket && kernel_socket_is_ipv4_raw(socket);
+    if (extra && !seqpacket && !raw) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
     if(!header->name)header->name_length=0;
     if(header->name_length<0) {*result=-KERNEL_EINVAL;return KERNEL_FILES_STATUS_OK;}
     if(header->name_length>LINUX_SOCKADDR_STORAGE_SIZE)header->name_length=LINUX_SOCKADDR_STORAGE_SIZE;
@@ -906,6 +943,12 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
         }
         *result=kernel_socket_control_copy(call,mm,header->control,header->control_length);
         if(*result)return KERNEL_FILES_STATUS_OK;
+        if (!raw && !unix_socket) raw=kernel_socket_is_ipv4_raw(socket);
+    }
+    if (raw) {
+        *result=raw_send_address(&phase->import.name,header->name_length,snapshot->total,extra,&address);
+        if (*result) return KERNEL_FILES_STATUS_OK;
+        if (header->name_length) destination=&address;
     }
     if (seqpacket) {
         *result=kernel_socket_prepare_send(socket);
@@ -916,10 +959,11 @@ static __attribute__((noinline)) enum kernel_files_status socket_prepare_message
             kernel_socket_control_parse_ipv4(call,header->control_length);
         if (*result) return KERNEL_FILES_STATUS_OK;
     }
-    if(*flags&~allowed) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
-    if(header->name && header->name_length && !seqpacket) {
+    if (extra && !raw) {*result=-KERNEL_EOPNOTSUPP;return KERNEL_FILES_STATUS_OK;}
+    if (!raw && header->name_length && !seqpacket) {
         address=(struct kernel_socket_address){0};
-        *result=parse_address(&phase->import.name,header->name_length,unix_socket,&address);
+        *result=parse_address(&phase->import.name,header->name_length,unix_socket,
+            &address,socket,snapshot->total);
         if(*result)return KERNEL_FILES_STATUS_OK;
         destination=&address;
     }
@@ -1059,7 +1103,7 @@ static enum kernel_syscall_status socket_message_pinned(
         *result=-KERNEL_EOPNOTSUPP;goto out;
     }
     if (writing && header.name && header.name_length && !seqpacket) {
-        *result=parse_address(&name_snapshot,header.name_length,unix_socket,&address);
+        *result=parse_address(&name_snapshot,header.name_length,unix_socket,&address,NULL,0);
         if (*result) goto out;
     }
     uint64_t count=snapshot.total;
@@ -1391,19 +1435,26 @@ static enum kernel_syscall_status socket_control_or_send_owned(
         else if ((extra & KERNEL_SOCKET_MSG_MORE) &&
             (kernel_socket_is_tcp(socket) || kernel_socket_is_udp(socket)))
             extra &= ~KERNEL_SOCKET_MSG_MORE;
-        if (extra && !seqpacket) { result = -KERNEL_EOPNOTSUPP; break; }
+        int raw = extra && !seqpacket && kernel_socket_is_ipv4_raw(socket);
+        if (extra && !seqpacket && !raw) { result = -KERNEL_EOPNOTSUPP; break; }
         const struct kernel_socket_address *destination = 0;
+        int32_t address_length = 0;
         if (request->arguments[4] != 0) {
-            if (seqpacket) {
-                result=copy_address_snapshot(mm,request->arguments[4],request->arguments[5],&snapshot);
-            } else {
-                result = copy_address_in(mm, request->arguments[4], request->arguments[5],
-                                         &snapshot, kernel_socket_is_unix(socket), &address);
-                destination = &address;
-            }
+            address_length = (int32_t)request->arguments[5];
+            result=copy_address_snapshot(mm,request->arguments[4],request->arguments[5],&snapshot);
             if (result != 0) break;
+            if (!seqpacket && !raw) {
+                result=parse_address(&snapshot,address_length,kernel_socket_is_unix(socket),
+                    &address,socket,range_size);
+                if (result) break;
+                if (address_length) destination=&address;
+            }
         }
-        if (extra) {
+        if (raw) {
+            result=raw_send_address(&snapshot,address_length,range_size,extra,&address);
+            if (result) break;
+            if (address_length) destination=&address;
+        } else if (extra) {
             result=kernel_socket_prepare_send(socket);
             if (!result) result=-KERNEL_EOPNOTSUPP;
             break;

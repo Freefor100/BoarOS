@@ -181,9 +181,6 @@ typedef enum {
 #define PBUF_FLAG_LLMCAST   0x10U
 /** indicates this pbuf includes a TCP FIN flag */
 #define PBUF_FLAG_TCP_FIN   0x20U
-/** Default IPv4 WANT policy: advertise DF when this local packet fits the
- * outgoing MTU; larger local packets may still be fragmented. */
-#define PBUF_FLAG_IP4_LOCAL_DF 0x40U
 #if BOAROS_USER_SMP
 /** Ethernet ingress had another completed frame waiting when this was picked up. */
 #define PBUF_FLAG_BOAROS_RX_BACKLOG 0x80U
@@ -223,6 +220,9 @@ struct pbuf {
    * the stack itself, or pbuf->next pointers from a chain.
    */
   LWIP_PBUF_REF_T ref;
+
+  /** IPv4 socket transmit policy (zero for packets with preformed or internal headers). */
+  u8_t boaros_ipv4_tx_mode;
 
   /** Allocation owner plus immutable payload views; independent of TCP ref. */
   u16_t storage_refs;
