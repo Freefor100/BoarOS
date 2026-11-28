@@ -103,6 +103,13 @@ static void receive_policy_cases(void)
     unsigned count = 0;
     while (count < sizeof(held) / sizeof(held[0]) && (held[count] = mem_malloc(64))) count++;
     assert(count && count < sizeof(held) / sizeof(held[0]));
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+    void *ack_slots[BOAROS_LWIP_LOOPBACK_ACK_SLOTS];
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(ack_slots); i++) {
+        ack_slots[i] = memp_malloc(MEMP_TCP_LOOPBACK_ACK);
+        assert(ack_slots[i]);
+    }
+#endif
     tcp_set_receive_limit(receiver, 4096);
     assert(receiver->flags & TF_ACK_DELAY);
     tcp_fasttmr();
@@ -110,6 +117,10 @@ static void receive_policy_cases(void)
     tcp_fasttmr();
     assert(receiver->flags & TF_ACK_DELAY);
     while (count) mem_free(held[--count]);
+#if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(ack_slots); i++)
+        memp_free(MEMP_TCP_LOOPBACK_ACK, ack_slots[i]);
+#endif
     tcp_fasttmr();
     netif_poll_all();
     assert(sender->snd_wnd == 4096 && !(receiver->flags & (TF_ACK_DELAY | TF_ACK_NOW)));

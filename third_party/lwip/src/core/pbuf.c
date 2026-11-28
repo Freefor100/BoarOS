@@ -306,17 +306,23 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
 #if BOAROS_LWIP_TCP_WRITEV
   allocation = NULL;
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+  int staged_body = 0;
   if (tcp_data && pcb && pcb->boaros_loopback && layer == PBUF_TRANSPORT &&
       length == BOAROS_LWIP_LOOPBACK_MSS) {
+    int serial = !boaros_lwip_parallel_enabled();
+    staged_body = serial && end && pcb->state == ESTABLISHED &&
+        !TCP_SEQ_LEQ(pcb->snd_lbb + end, pcb->lastack + pcb->snd_wnd);
     /* A full pool, live private storage and a closed overflow window leave
      * only the protocol heap. Its failed-fit bound includes coalesced frees. */
-    if (!boaros_lwip_parallel_enabled() && !pair && pcb->boaros_progress_buffer &&
+    if (serial && !pair && pcb->boaros_progress_buffer &&
         MEMP_STATS_GET(used, MEMP_TCP_LOOPBACK_BODY) == BOAROS_LWIP_LOOPBACK_BODY_SLOTS &&
-        (!end || pcb->state != ESTABLISHED ||
+        (staged_body || !end || pcb->state != ESTABLISHED ||
          !TCP_SEQ_LEQ(pcb->snd_lbb + end, pcb->lastack + LWIP_MIN(pcb->cwnd, pcb->snd_wnd))) &&
         !boaros_lwip_mem_tcp_data_may_fit(alloc_len)) return NULL;
-    allocation = memp_malloc(MEMP_TCP_LOOPBACK_BODY);
-    if (allocation) type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_LOOPBACK);
+    if (!staged_body) {
+      allocation = memp_malloc(MEMP_TCP_LOOPBACK_BODY);
+      if (allocation) type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_LOOPBACK);
+    }
   }
 #endif
   if (!allocation)
@@ -339,6 +345,12 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
     }
   }
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
+  if (!allocation && staged_body) {
+    /* Data still waiting for the peer's window uses the fixed pool only as
+     * a fallback. Its remaining buffers can serve immediately sendable data. */
+    allocation = memp_malloc(MEMP_TCP_LOOPBACK_BODY);
+    if (allocation) type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_LOOPBACK);
+  }
   /* Across a local stream the receiver can hold the original payload after
    * ACK. Charge the overflow until its last RX or retransmit reference ends. */
   if (!allocation && tcp_data && pcb && pcb->boaros_loopback &&
