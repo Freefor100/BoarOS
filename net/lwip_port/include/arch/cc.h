@@ -7,7 +7,17 @@
 typedef uintptr_t sys_prot_t;
 #endif
 #define BYTE_ORDER LITTLE_ENDIAN
-#if defined(__loongarch__)
+#if defined(__riscv)
+/* Baseline RV64 has no byte-reversal instruction. The shift-and-mask
+ * expression also lets constant fields fold without a compiler helper. */
+static inline uint32_t boaros_lwip_swap32(uint32_t field)
+{
+    return ((field & 0xffUL) << 24) | ((field & 0xff00UL) << 8) |
+           ((field & 0xff0000UL) >> 8) | ((field & 0xff000000UL) >> 24);
+}
+#define lwip_htons(x) __builtin_bswap16((uint16_t)(x))
+#define lwip_htonl(x) boaros_lwip_swap32((uint32_t)(x))
+#elif defined(__loongarch__)
 /* Convert network-order fields with native byte-reversal instructions. */
 #define lwip_htons(x) __builtin_bswap16((uint16_t)(x))
 #define lwip_htonl(x) __builtin_bswap32((uint32_t)(x))
