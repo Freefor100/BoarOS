@@ -3652,15 +3652,35 @@ static void serial_loopback_receive_credit(void)
     CHECK(write_buffer(writer,segment,1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
     CHECK(!ready_work.head && !loopback_pending);
 
+    kernel_socket_protocol_enter(&scope);
+    write_retry_arm(writer);
+    socket_pool_wait(writer);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(pool_wait.head==writer);
     /* Returning a full-window prefix can deliver its update and the first
-     * resumed data within the read's protocol scope. */
+     * resumed data and service a buffer waiter within the read's scope. */
     pin=(void *)reader;
     uint32_t before_send=writer->tcp->snd_nxt;
     CHECK(kernel_socket_reserve_read(reader,NULL,&request,&pin,2U*sizeof(segment),0,NULL)==2U*sizeof(segment));
     CHECK(kernel_socket_finish_read(&request,0)==2U*sizeof(segment));
     CHECK(writer->tcp->snd_nxt-before_send==2U*sizeof(segment));
+    CHECK(!pool_wait.head && !writer->write_blocked);
     tcp_more_service();
     CHECK(!loopback_pending && reader->rx_bytes==BOAROS_LWIP_LOOPBACK_WINDOW);
+
+    kernel_socket_protocol_enter(&scope);
+    struct pbuf *returned=pbuf_alloc(PBUF_RAW,64,PBUF_RAM);
+    CHECK(returned);
+    socket_pool_wait(writer);
+    pbuf_free(returned);
+    CHECK(capacity_ready(&pool_wait,pool_generation));
+    kernel_socket_protocol_leave(&scope);
+    CHECK(kernel_socket_reserve_read(reader,NULL,&request,&pin,sizeof(segment),0,NULL)==sizeof(segment));
+    CHECK(kernel_socket_finish_read(&request,0)==sizeof(segment));
+    kernel_socket_protocol_enter(&scope);
+    CHECK(pool_wait.head==writer && capacity_ready(&pool_wait,pool_generation));
+    CHECK(service_capacity(0));
+    kernel_socket_protocol_leave(&scope);
 
     kernel_socket_destroy(writer);
     kernel_socket_destroy(reader);
@@ -3830,11 +3850,11 @@ static void pool_release_owner(void)
     before=state_acquires;
     protocol_capacity(-1);
     CHECK(wakes==1 && pool_generation==generation+2 && state_acquires==before);
-    CHECK(service_capacity());
+    CHECK(service_capacity(0));
     socket_pool_wait(sender);
     unsigned published=wakes;
     protocol_capacity(-1);
-    CHECK(wakes==published+1 && service_capacity());
+    CHECK(wakes==published+1 && service_capacity(0));
     kernel_socket_protocol_leave(&scope);
     CHECK(!kernel_wait_node_remove_sync(&observer));
     kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
@@ -3875,7 +3895,7 @@ static void tcp_readiness_direction(void)
     tcp_set_flags(server->tcp, TF_ACK_NOW);
     socket_pool_wait(server); /* tcp_output needs a retry, but no writer is blocked. */
     pbuf_free(returned);
-    CHECK(service_capacity());
+    CHECK(service_capacity(0));
     CHECK(server->work_flags&SOCKET_WORK_OUTPUT);
     CHECK(reads==1 && writes==1);
     tcp_clear_flags(server->tcp, TF_ACK_NOW);
@@ -3890,7 +3910,7 @@ static void tcp_readiness_direction(void)
     { SOCKET_ENDPOINT(state,server);tcp_publish_capacity_locked(server); }
     socket_pool_wait(server);
     pbuf_free(returned);
-    CHECK(service_capacity());
+    CHECK(service_capacity(0));
     CHECK(!server->work_flags && !server->work_links[socket_ready_queue(server)->slot].queued);
     kernel_socket_protocol_leave(&scope);
     CHECK(reads==1 && writes==2);
@@ -3903,7 +3923,31 @@ static void tcp_readiness_direction(void)
         CHECK(server->rx_bytes==1-i && reads==2 && writes==2);
     }
     CHECK(!kernel_wait_node_remove_sync(&reader) && !kernel_wait_node_remove_sync(&writer));
-    CHECK(write_buffer(server,"s",1,0)==1);
+    kernel_socket_protocol_enter(&scope);
+    struct tcp_pcb *pcb=server->tcp;
+    tcpwnd_size_t window=pcb->snd_wnd;
+    pcb->snd_wnd=0;
+    CHECK(tcp_write(pcb,"s",1,TCP_WRITE_FLAG_COPY)==ERR_OK);
+    CHECK(tcp_output(pcb)==ERR_OK && pcb->unsent && pcb->persist_backoff);
+    returned=pbuf_alloc(PBUF_RAW,64,PBUF_RAM);
+    CHECK(returned);
+    socket_pool_wait(server);
+    pbuf_free(returned);
+    CHECK(service_capacity(0) && !server->work_flags);
+    CHECK(pcb->unsent && pcb->persist_backoff);
+
+    pcb->persist_backoff=0;
+    returned=pbuf_alloc(PBUF_RAW,64,PBUF_RAM);
+    CHECK(returned);
+    socket_pool_wait(server);
+    pbuf_free(returned);
+    CHECK(service_capacity(0) && (server->work_flags&SOCKET_WORK_OUTPUT));
+    CHECK(service_ready_socket(1,&ready_work,&scope)==1 && pcb->persist_backoff);
+    pcb->snd_wnd=window;
+    CHECK(tcp_output(pcb)==ERR_OK && !pcb->unsent);
+    kernel_socket_protocol_leave(&scope);
+    tcp_more_service();
+    tcp_more_read(client,"s",1);
     kernel_socket_protocol_enter(&scope);
     if (client->tcp) tcp_abort(client->tcp);
     if (server->tcp) tcp_abort(server->tcp);
