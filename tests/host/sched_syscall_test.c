@@ -11,11 +11,15 @@ _Thread_local uintptr_t sync_test_irq = 1;
 static struct kernel_cpu cpu;
 static struct kernel_io_context io;
 static struct kernel_task task;
+static struct kernel_pid_registry pid_registry;
 struct kernel_raw_lock kernel_wait_domain;
 void *sync_test_cpu(void) { return &cpu; }
 void *sync_test_current_task(void) { return &task; }
-struct kernel_task *process_find_identity(int32_t pid, enum kernel_pid_role kind)
-{ assert(kind == KERNEL_PID_TID); return pid == 1 ? &task : 0; }
+struct kernel_pid_registry *process_pid_active(const struct kernel_task *caller)
+{ assert(caller == &task); return &pid_registry; }
+struct kernel_task *process_find_identity_in(kernel_pid_t pid, enum kernel_pid_role kind,
+    struct kernel_pid_registry *registry)
+{ assert(kind == KERNEL_PID_TID && registry == &pid_registry); return pid == 1 ? &task : 0; }
 static struct kernel_sched_policy state;
 static uintptr_t output_limit;
 int __wrap_kernel_task_sched_get(struct kernel_task *caller,int32_t pid,struct kernel_sched_policy *out)

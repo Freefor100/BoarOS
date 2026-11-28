@@ -55,6 +55,6 @@ struct kernel_sched_node *kernel_sched_fair_pick_cpu(const struct kernel_sched_r
 struct kernel_sched_node *kernel_sched_last(struct kernel_sched_runqueue *);
 struct kernel_sched_node *kernel_sched_next(struct kernel_sched_runqueue *,struct kernel_sched_node *);
 void kernel_sched_fair_place(struct kernel_sched_runqueue *,struct kernel_sched_node *,
-    const struct kernel_sched_runqueue *previous);
+    const struct kernel_sched_runqueue *previous,uint64_t credit);
 void kernel_sched_fair_advance(struct kernel_sched_runqueue *,const struct kernel_sched_node *running);
 #endif

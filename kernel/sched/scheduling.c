@@ -151,15 +151,33 @@ static int ready_wait_preempts(struct kernel_cpu *cpu,const struct kernel_task *
 }
 
 static struct kernel_task *ready_wait_pick(struct kernel_cpu *cpu,struct kernel_task *normal,
-    struct kernel_task *oldest)
+    struct kernel_task *oldest,int parked)
 {
-    return oldest && oldest->ready_wait_deadline<=cpu->rt_bandwidth.last_account_ns?oldest:normal;
+    if (!oldest || oldest==normal) return normal;
+    uint64_t now=cpu->rt_bandwidth.last_account_ns;
+    if (oldest->ready_wait_deadline<=now) return oldest;
+    /* A park is already handing execution away. Break a near tie by ready
+     * order once the older peer has waited at least that service difference. */
+    if (parked && ready_wait_fair(normal)) {
+        uint64_t gap=oldest->ready_node.fair.key-normal->ready_node.fair.key;
+        if (gap<=KERNEL_SCHED_WAKE_NS &&
+            oldest->ready_wait_deadline-now<=READY_WAIT_NS-gap) return oldest;
+    }
+    return normal;
 }
 
 static void fair_place(struct kernel_task *task,struct kernel_cpu *cpu)
 {
     struct kernel_sched_runqueue *queue=cpu_queue(cpu);
-    kernel_sched_fair_place(queue,&task->ready_node,task->fair_queue);
+    uint64_t credit=KERNEL_SCHED_FAIR_NS;
+    if (task->fair_sleep_floor) {
+        uint64_t floor=task->fair_sleep_floor-1;
+        uint64_t key=task->ready_node.fair.key;
+        uint64_t saved=floor>key?floor-key:0;
+        if (saved<credit) credit=saved;
+        task->fair_sleep_floor=0;
+    }
+    kernel_sched_fair_place(queue,&task->ready_node,task->fair_queue,credit);
     task->fair_queue=queue;
 }
 static int fair_preempts(const struct kernel_task *task,const struct kernel_task *current,
@@ -558,7 +576,13 @@ static void account_cpu(struct kernel_cpu *cpu, uint64_t now)
         scheduler_fair_account(task,scheduler_cpu_execution_ns(cpu,task));
         unsigned state=task->state;
         int runnable=state==KERNEL_THREAD_STATE_RUNNING || state==KERNEL_THREAD_STATE_READY;
-        kernel_sched_fair_advance(cpu_queue(cpu),
+        struct kernel_sched_runqueue *queue=cpu_queue(cpu);
+        /* Removing a sleeper can advance the virtual clock immediately.
+         * Carry only the credit it already had while participating. */
+        if (state==KERNEL_THREAD_STATE_BLOCKED && !task->scheduling.priority &&
+            !task->fair_sleep_floor)
+            task->fair_sleep_floor=queue->min_vruntime+1;
+        kernel_sched_fair_advance(queue,
             runnable && !task->scheduling.priority?&task->ready_node:0);
         kernel_sched_policy_charge(&task->scheduling,delta);
     }
@@ -1102,7 +1126,8 @@ struct kernel_task *scheduler_select_next_locked(struct kernel_cpu *cpu,
         scheduler_user_reservation_release_locked(previous);
 #endif
     struct kernel_task *next=ready_allowed?ready_best_locked():0;
-    return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next)));
+    return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next),
+        previous->state==KERNEL_THREAD_STATE_BLOCKED));
 }
 
 /* External deadlines remain actionable even while a CPU cannot switch its
@@ -1390,11 +1415,13 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     account_cpu(cpu,kernel_time_raw_ns());
     struct kernel_task *normal=head?head->owner:0;
     struct kernel_task *oldest=ready_wait_head(cpu,normal);
-    struct kernel_task *next=ready_wait_pick(cpu,normal,oldest);
+    struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,
+        blocked && current->state==KERNEL_THREAD_STATE_BLOCKED);
     if (blocked) {
         /* 唤醒在选择后继前到达时，当前栈仍归自己，无需切走再取回。 */
         if (current->wait.ready_pending && current->state==KERNEL_THREAD_STATE_READY) {
             current->wait.ready_pending=0;
+            current->fair_sleep_floor=0;
             __atomic_store_n(&current->state,KERNEL_THREAD_STATE_RUNNING,__ATOMIC_RELAXED);
         } else *selected=claim_next_locked(cpu,current,next);
     } else {
@@ -1566,7 +1593,7 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
         if (!disallowed) current->wait.ready_flags |= SCHED_READY_LOCAL;
 #endif
     } else cpu->idle_context_saved = 1U;
-    selected = claim_next_locked(cpu,current,ready_wait_pick(cpu,next,oldest));
+    selected = claim_next_locked(cpu,current,ready_wait_pick(cpu,next,oldest,0));
     deadline = scheduler_deadline_locked(cpu);
     }
     if (!selected) __builtin_trap();

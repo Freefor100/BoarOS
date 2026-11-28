@@ -288,6 +288,65 @@ static void fair_peer_wake_case(int nice, unsigned competitors, uint32_t slice, 
     assert(switches==1 && selected==&peer);
 }
 
+static void fair_sleep_credit_case(uint64_t credit)
+{
+    setup(KERNEL_SCHED_OTHER, 0, 0);
+    struct kernel_sched_runqueue *queue = &scheduler.runqueue;
+    kernel_sched_dequeue(queue, &peer.ready_node);
+    queue->min_vruntime = 2 * KERNEL_SCHED_FAIR_NS;
+    running.ready_node.fair.key = queue->min_vruntime - credit;
+    running.fair_queue = queue;
+    running.accounted = 1;
+    peer.fair_queue = queue;
+    peer.ready_node.fair.key = queue->min_vruntime + KERNEL_SCHED_FAIR_NS / 2;
+    kernel_sched_enqueue(queue, &peer.ready_node, &peer, 0, 0);
+
+    running.state = KERNEL_THREAD_STATE_BLOCKED;
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        scheduler_account_runtime_locked();
+        assert(scheduler_select_next_locked(&cpu, &running, 1) == &peer);
+    }
+    kernel_scheduler_switch_finish();
+    assert(queue->min_vruntime == peer.ready_node.fair.key);
+    now += 2 * KERNEL_SCHED_FAIR_NS;
+    peer.usage.user_ns += 2 * KERNEL_SCHED_FAIR_NS;
+    scheduler_account_runtime();
+    assert(queue->min_vruntime == peer.ready_node.fair.key);
+
+    running.state = KERNEL_THREAD_STATE_READY;
+    ready_append(&running);
+    assert(running.ready_node.fair.key == queue->min_vruntime - credit);
+    assert(running.ready_node.queued && !running.wait.on_cpu);
+}
+
+static void fair_park_order_case(int nice, int policy, uint64_t gap, uint64_t waited,
+    int choose_oldest)
+{
+    setup(KERNEL_SCHED_OTHER, 0, 0);
+    struct kernel_sched_runqueue *queue = &scheduler.runqueue;
+    kernel_sched_dequeue(queue, &peer.ready_node);
+    peer.accounted = 1;
+    peer.fair_queue = queue;
+    peer.ready_node.fair.key = gap;
+    ready_append(&peer);
+    now += waited;
+
+    static struct kernel_task new_peer;
+    new_peer = (struct kernel_task){.state=KERNEL_THREAD_STATE_READY,
+        .scheduling={.policy=policy, .nice=nice}, .fair_queue=queue, .accounted=1};
+    ready_append(&new_peer);
+    assert(kernel_sched_pick(queue, 1)->owner == &new_peer);
+    running.state = KERNEL_THREAD_STATE_BLOCKED;
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        scheduler_account_runtime_locked();
+        assert(scheduler_select_next_locked(&cpu, &running, 1) ==
+            (choose_oldest ? &peer : &new_peer));
+    }
+    kernel_scheduler_switch_finish();
+}
+
 static void deferred_slice_case(void)
 {
     for (unsigned rr=0;rr<2;rr++) {
@@ -394,6 +453,13 @@ int main(int argc,char **argv)
     fair_peer_wake_case(-1,0,0,0);
     fair_peer_wake_case(0,9,0,0);
     fair_peer_wake_case(0,0,0,1);
+    fair_sleep_credit_case(0);
+    fair_sleep_credit_case(KERNEL_SCHED_WAKE_NS / 2);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 2, 1);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 4, 0);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS + 1, KERNEL_SCHED_WAKE_NS + 1, 0);
+    fair_park_order_case(5, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS, 0);
+    fair_park_order_case(0, KERNEL_SCHED_BATCH, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS, 0);
     puts("wake preemption: short equal-weight execution, sub-ms slice, higher weight and a crowded queue");
     setup(KERNEL_SCHED_OTHER,0,0);
     running.scheduling.fair_slice_ns=100000;running.scheduling.fair_slice_used=5000000;
