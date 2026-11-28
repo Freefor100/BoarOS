@@ -10,6 +10,7 @@
 #include <kernel/time.h>
 #include <kernel/uaccess.h>
 #include <kernel/wait_internal.h>
+#include "ipc_slots.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -58,9 +59,11 @@ struct kernel_sem_table {
     uint32_t references;
     struct kernel_raw_lock lock;
     struct kernel_avl_node *slots, *keys;
+    struct ipc_slot_bitmap *slot_bitmap;
     uint32_t sets, members, next_slot;
     uint16_t sequence[KERNEL_SEMMNI];
 };
+_Static_assert(KERNEL_SEMMNI == IPC_SLOT_LIMIT, "semaphore set slot range");
 static struct kernel_heap *sem_heap;
 
 static void *sem_allocate(size_t size)
@@ -72,6 +75,12 @@ static void *sem_allocate(size_t size)
     return p;
 }
 static void sem_free(void *p) { if (p) kernel_heap_release(sem_heap, p); }
+static void sem_table_put(struct kernel_sem_table *table)
+{
+    if (__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL)) return;
+    sem_free(table->slot_bitmap);
+    sem_free(table);
+}
 static struct kernel_sem_table *sem_namespace_table(struct kernel_namespace *base,int create)
 {
     struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(base);
@@ -80,15 +89,16 @@ static struct kernel_sem_table *sem_namespace_table(struct kernel_namespace *bas
     struct kernel_sem_table *candidate=sem_allocate(sizeof(*candidate));
     if(!candidate)return 0;
     candidate->references=1;
+    /* Keep the bitmap separate so the sequence table fits in 64 KiB. */
+    candidate->slot_bitmap=sem_allocate(sizeof(*candidate->slot_bitmap));
+    if(!candidate->slot_bitmap) { sem_table_put(candidate); return 0; }
     kernel_raw_lock_init(&candidate->lock,25);
     {KERNEL_RAW_SCOPE(g,&ns->lock);
      if(!ns->sem)__atomic_store_n(&ns->sem,candidate,__ATOMIC_RELEASE);
      table=ns->sem;}
-    if(table!=candidate)sem_free(candidate);
+    if(table!=candidate)sem_table_put(candidate);
     return table;
 }
-static void sem_table_put(struct kernel_sem_table *table)
-{if(!__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL))sem_free(table);}
 static int64_t sem_now(void) { return (int64_t)(kernel_time_realtime_ns() / UINT64_C(1000000000)); }
 static struct sem_set *slot_set(struct kernel_avl_node *n)
 { return n ? (struct sem_set *)((char *)n - offsetof(struct sem_set, slot_node)) : 0; }
@@ -209,9 +219,7 @@ int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int
                      (uint32_t)nsems > KERNEL_SEMMNS - table->members) result = -KERNEL_ENOSPC;
             else if (!candidate) result = INT64_MIN;
             else {
-                uint32_t slot = table->next_slot;
-                while (index_find(table->slots, slot)) slot = (slot + 1) % KERNEL_SEMMNI;
-                table->next_slot = (slot + 1) % KERNEL_SEMMNI;
+                uint32_t slot = ipc_slot_reserve(table->slot_bitmap, &table->next_slot);
                 candidate->slot_node.key = slot;
                 candidate->key_node.key = (uint32_t)key;
                 candidate->permission.seq = table->sequence[slot];
@@ -587,6 +595,7 @@ static int set_remove(struct sem_set *set, const struct kernel_credentials *cred
         table->sets--;
         table->members -= set->nsems;
         table->sequence[set->slot_node.key]++;
+        ipc_slot_release(table->slot_bitmap, (uint32_t)set->slot_node.key);
     }
     struct kernel_sem_request *wake = 0;
     struct sem_undo_entry *retired = 0;

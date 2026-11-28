@@ -1,5 +1,6 @@
 #ifndef BOAROS_KERNEL_AIO_H
 #define BOAROS_KERNEL_AIO_H
+#include <kernel/raw_lock.h>
 #include <stdint.h>
 struct kernel_mm;
 struct kernel_memory_object;
@@ -8,9 +9,15 @@ struct kernel_open_file_description;
 struct kernel_aio_context;
 struct kernel_aio_direct;
 struct kernel_mm_record;
+#define KERNEL_AIO_CONTEXT_BUCKETS 16U
+struct kernel_aio_registry {
+    struct kernel_raw_lock lock;
+    struct kernel_aio_context *head;
+    struct kernel_aio_context *by_id[KERNEL_AIO_CONTEXT_BUCKETS];
+};
 int kernel_mm_aio_destination_begin(struct kernel_mm *);
 void kernel_mm_aio_destination_end(struct kernel_mm_record *);
-struct kernel_aio_context **kernel_mm_aio_contexts(struct kernel_mm *);
+struct kernel_aio_registry *kernel_mm_aio_registry(struct kernel_mm *);
 int kernel_mm_aio_map(struct kernel_mm *, uint64_t bytes, uint64_t *address,
     struct kernel_memory_object **);
 void kernel_mm_aio_unmap(struct kernel_mm *, uint64_t address, uint64_t bytes,

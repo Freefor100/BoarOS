@@ -101,6 +101,37 @@ static void orphan_classification(void)
 }
 
 static struct kernel_task parent, children[65], adoptive;
+static struct kernel_task *stop_on_prepare;
+static unsigned wait_prepares, wait_parks, wait_finishes;
+
+enum kernel_scheduler_status validate_current(void)
+{ return KERNEL_SCHEDULER_STATUS_OK; }
+
+enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *queue, uint64_t deadline,
+    int interruptible, struct kernel_wait_token *token)
+{
+    assert(queue == &parent.child_exit_queue && !deadline && interruptible);
+    *token = (struct kernel_wait_token){&parent, ++wait_prepares};
+    if (stop_on_prepare) stop_on_prepare->group_stopped = 1;
+    return KERNEL_SCHEDULER_STATUS_OK;
+}
+
+enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *token,
+    enum kernel_wait_wake_reason *reason)
+{
+    assert(token->task == &parent && token->generation == wait_prepares);
+    wait_parks++;
+    *reason = KERNEL_WAIT_SIGNALLED;
+    return KERNEL_SCHEDULER_STATUS_OK;
+}
+
+enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *token)
+{
+    assert(token->task == &parent && token->generation == wait_prepares);
+    wait_finishes++;
+    *token = (struct kernel_wait_token){0};
+    return KERNEL_SCHEDULER_STATUS_OK;
+}
 
 static void setup(void)
 {
@@ -109,7 +140,7 @@ static void setup(void)
     for (unsigned i = 0; i < 65; i++) child_append_locked(&parent, &children[i]);
 }
 
-static void exact_child_selection(void)
+static void setup_wait_children(void)
 {
     setup();
     parent.group_leader = &parent;
@@ -122,7 +153,13 @@ static void exact_child_selection(void)
         children[i].tid=i+2;
         children[i].exit_signal=17;
         children[i].state=KERNEL_THREAD_STATE_BLOCKED;
+        children[i].group_leader=&children[i];
     }
+}
+
+static void exact_child_selection(void)
+{
+    setup_wait_children();
     struct kernel_task *last=&children[64], *selected;
     struct kernel_pid identity={.registry=&scheduler.identities,.references=1};
     uint32_t event;
@@ -150,6 +187,40 @@ static void exact_child_selection(void)
     assert(!selected && !event && !matching);
     kernel_pid_detach(&last->identities[KERNEL_PID_TID]);
     puts("PASS exact wait: one domain acquisition, event claims, creator filter and adoption");
+}
+
+static void blocking_child_selection(void)
+{
+    setup_wait_children();
+    struct kernel_task *last = &children[64], *selected;
+    struct kernel_pid group = {0};
+    last->identities[KERNEL_PID_PGID].identity = &group;
+    int64_t result;
+    uint32_t event;
+
+    child_domain_acquires = 0;
+    assert(!wait_for_child(&parent, LINUX_P_ALL, NULL, LINUX_WEXITED,
+        &selected, &event, &result));
+    assert(!selected && !event && result == -KERNEL_ERESTARTSYS);
+    assert(wait_prepares == 1 && wait_parks == 1 && wait_finishes == 1);
+    assert(child_domain_acquires == 5);
+
+    stop_on_prepare = last;
+    child_domain_acquires = 0;
+    assert(!wait_for_child(&parent, LINUX_P_PGID, &group, LINUX_WSTOPPED,
+        &selected, &event, &result));
+    assert(selected == last && event == 2 && !result && last->reaping);
+    assert(wait_prepares == 2 && wait_parks == 1 && wait_finishes == 2);
+    assert(child_domain_acquires == 5);
+    last->reaping = 0;
+    scheduler_task_put(last);
+    stop_on_prepare = NULL;
+
+    assert(!wait_for_child(&parent, LINUX_P_ALL, NULL, LINUX_WNOHANG | LINUX_WEXITED,
+        &selected, &event, &result));
+    assert(!selected && !event && !result);
+    assert(wait_prepares == 2 && wait_parks == 1 && wait_finishes == 2);
+    puts("PASS blocking wide waits scan once after registration and observe a concurrent stop");
 }
 
 static void broken_edit(unsigned which)
@@ -307,6 +378,7 @@ int main(void)
     reaper_selection();
     wait_view_selection();
     exact_child_selection();
+    blocking_child_selection();
     setup();
     child_remove_locked(&parent, &children[32]);
     assert(children[31].next_sibling == &children[33] && children[33].previous_sibling == &children[31]);

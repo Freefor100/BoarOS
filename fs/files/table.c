@@ -200,6 +200,22 @@ static uint32_t find_empty_locked(const struct kernel_files_record *record,
     return fd < upper ? fd : upper;
 }
 
+/* The caller clips upper to the capacity protected by metadata_lock. */
+static uint32_t find_occupied_locked(const struct kernel_files_record *record,
+    uint32_t minimum, uint32_t upper)
+{
+    if (minimum >= upper) return upper;
+    uint32_t word = minimum / 64U;
+    uint64_t occupied = record->occupied[word] >> (minimum % 64U);
+    while (!occupied) {
+        minimum = ++word * 64U;
+        if (minimum >= upper) return upper;
+        occupied = record->occupied[word];
+    }
+    uint32_t fd = minimum + ((occupied & 1U) ? 0U : kernel_first_set_u64(occupied));
+    return fd < upper ? fd : upper;
+}
+
 static void occupy_fd_locked(struct kernel_files_record *record, uint32_t fd)
 {
     record->occupied[fd / 64U] |= UINT64_C(1) << (fd % 64U);
@@ -349,7 +365,6 @@ static enum kernel_files_status fork_files_range(
     struct kernel_files *destination, const struct kernel_files *source,
     int exclude, uint32_t first, uint32_t last)
 {
-    uint32_t index;
     enum kernel_files_status status;
 
     if (destination == 0 || source == 0 || destination == source) {
@@ -378,31 +393,28 @@ Retry:
         *destination=(struct kernel_files){0};
         goto Retry;
     }
-    for (index = 0U;
-         index < source->record->statistics.capacity;
-         index++) {
-        struct kernel_open_file_description *description =
-            exclude && index >= first && index <= last ? 0 :
-            source->record->slots[index].description;
-
-        if (description != 0) {
-            if (kernel_open_file_acquire(description) !=
-                KERNEL_OPEN_FILE_STATUS_OK) {
-                status = KERNEL_FILES_STATUS_STATE;
-                break;
-            }
-            destination->record->statistics.current_open_fds++;
-            if ((source->record->slots[index].flags &
-                 KERNEL_FILES_FD_CLOEXEC) != 0U) {
-                destination->record->statistics.close_on_exec_fds++;
-            }
+    for (uint32_t cursor = 0; cursor < capacity;) {
+        uint32_t fd = find_occupied_locked(source->record, cursor, capacity);
+        if (fd == capacity) break;
+        cursor = fd + 1U;
+        if (exclude && fd >= first && fd <= last) {
+            cursor = last >= capacity - 1U ? capacity : last + 1U;
+            continue;
         }
-        if (description) {
-            destination->record->slots[index] = source->record->slots[index];
-            destination->record->occupied[index / 64U] |= UINT64_C(1) << (index % 64U);
+        const struct kernel_file_slot *slot = &source->record->slots[fd];
+        /* In-flight reservations belong exclusively to the source table. */
+        if (!slot->description) continue;
+        if (kernel_open_file_acquire(slot->description) != KERNEL_OPEN_FILE_STATUS_OK) {
+            status = KERNEL_FILES_STATUS_STATE;
+            break;
         }
+        destination->record->slots[fd] = *slot;
+        destination->record->occupied[fd / 64U] |= UINT64_C(1) << (fd % 64U);
+        destination->record->statistics.current_open_fds++;
+        if (slot->flags & KERNEL_FILES_FD_CLOEXEC)
+            destination->record->statistics.close_on_exec_fds++;
     }
-    if (index == source->record->statistics.capacity) {
+    if (status == KERNEL_FILES_STATUS_OK) {
         destination->record->next_fd = find_empty_locked(destination->record, 0, capacity);
         destination->record->statistics.peak_open_fds =
             destination->record->statistics.current_open_fds;
@@ -729,41 +741,43 @@ int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint
     const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
     struct kernel_open_file_description **small_snapshot)
 {
-    unsigned descriptors=0, ready_bits=0;
-    int regular_only=1;
+    enum { SELECT_BATCH = 64 };
+    unsigned descriptors = 0, ready_bits = 0;
+    int regular_only = 1;
     struct kernel_open_file_description *candidates[KERNEL_POLL_STACK_CAPACITY];
-    if (small_snapshot) small_snapshot[0]=NULL;
-    for (unsigned first=0;first<nfds;first+=64) {
-        unsigned word=first/64;
-        uint64_t pending=readfds[word]|writefds[word]|exceptfds[word];
-        if (!pending) continue;
-        /* A word bounds the lock hold. Only copy readiness that is immutable
-         * for this live slot. Stateful targets still need their own references. */
-        KERNEL_FILES_SCOPE(guard,files);
-        while (pending) {
-            unsigned bit=kernel_first_set_u64(pending);
-            uint64_t mask=UINT64_C(1)<<bit;
-            struct kernel_open_file_description *file=lookup_locked(files,first+bit);
+    struct select_fd_iterator iterator = {
+        .readfds = readfds, .writefds = writefds, .exceptfds = exceptfds,
+        .words = KERNEL_FILES_BITMAP_WORDS(nfds)
+    };
+    if (small_snapshot) small_snapshot[0] = NULL;
+    int fd = select_next_fd(&iterator);
+    while (fd >= 0) {
+        KERNEL_FILES_SCOPE(guard, files);
+        for (unsigned visited = 0; visited < SELECT_BATCH && fd >= 0; visited++) {
+            struct kernel_open_file_description *file = lookup_locked(files, fd);
             if (!file) return -KERNEL_EBADF;
-            if (file->kind!=KERNEL_OPEN_FILE_KIND_REGULAR || file->device) regular_only=0;
-            if (small_snapshot && descriptors<KERNEL_POLL_STACK_CAPACITY)
-                candidates[descriptors]=file;
+            if (file->kind != KERNEL_OPEN_FILE_KIND_REGULAR || file->device)
+                regular_only = 0;
+            if (small_snapshot && descriptors < KERNEL_POLL_STACK_CAPACITY)
+                candidates[descriptors] = file;
             descriptors++;
-            ready_bits+=!!(readfds[word]&mask)+!!(writefds[word]&mask);
-            pending&=pending-1;
+            unsigned word = (unsigned)fd / 64U;
+            uint64_t mask = UINT64_C(1) << ((unsigned)fd % 64U);
+            ready_bits += !!(readfds[word] & mask) + !!(writefds[word] & mask);
+            fd = select_next_fd(&iterator);
         }
-        /* The small snapshot fits one bitmap word. Stateful descriptors
-         * can be retained here without looking up the same slots again. */
-        if (small_snapshot && !regular_only && descriptors<=KERNEL_POLL_STACK_CAPACITY) {
-            for (unsigned i=0;i<descriptors;i++) {
-                if (kernel_open_file_acquire(candidates[i])!=KERNEL_OPEN_FILE_STATUS_OK)
+        /* Every small-set candidate was validated under this same guard,
+         * even if the selected descriptors occupy different bitmap words. */
+        if (fd < 0 && small_snapshot && !regular_only && descriptors <= KERNEL_POLL_STACK_CAPACITY) {
+            for (unsigned i = 0; i < descriptors; i++) {
+                if (kernel_open_file_acquire(candidates[i]) != KERNEL_OPEN_FILE_STATUS_OK)
                     __builtin_trap();
-                small_snapshot[i]=candidates[i];
+                small_snapshot[i] = candidates[i];
             }
         }
     }
-    *count=descriptors;
-    *ready=regular_only ? (int)ready_bits : -1;
+    *count = descriptors;
+    *ready = regular_only ? (int)ready_bits : -1;
     return 0;
 }
 
@@ -1382,64 +1396,66 @@ enum kernel_files_status kernel_files_uring_close(
     return close_fd(files, fd, 0, linux_result);
 }
 
-/* 一段最多16槽；取得的OFD owner覆盖锁外释放。 */
-static enum kernel_files_status detach_batch(struct kernel_files *files, uint32_t *cursor,
-    int cloexec, struct kernel_task *closing)
+enum fd_range_operation { FD_RANGE_CLOSE, FD_RANGE_CLOSE_ON_EXEC, FD_RANGE_SET_CLOEXEC };
+
+/* Bound slot visits per acquisition. The detached descriptions belong to
+ * the batch until their close callbacks and reference releases finish. */
+static enum kernel_files_status change_fd_range(struct kernel_files *files,
+    uint32_t first, uint32_t last, enum fd_range_operation operation,
+    struct kernel_task *closing)
 {
-    struct kernel_open_file_description *batch[16]; unsigned count=0;
-    {
-        KERNEL_FILES_SCOPE(guard, files);
-        uint32_t end=*cursor+16;
-        if (end>files->record->statistics.capacity) end=files->record->statistics.capacity;
-        for (; *cursor<end; (*cursor)++) {
-            struct kernel_file_slot *slot=&files->record->slots[*cursor];
-            if (slot->description && (!cloexec || (slot->flags & KERNEL_FILES_FD_CLOEXEC)))
-                batch[count++]=detach_fd_locked(files, *cursor);
+    enum { FD_BATCH = 16 };
+    uint32_t cursor = first;
+    for (;;) {
+        struct kernel_open_file_description *batch[FD_BATCH];
+        unsigned count = 0;
+        {
+            KERNEL_FILES_SCOPE(guard, files);
+            struct kernel_files_record *record = files->record;
+            uint32_t upper = record->statistics.capacity;
+            if (last < upper) upper = last + 1U;
+            if (cursor >= upper ||
+                (operation == FD_RANGE_CLOSE_ON_EXEC && !record->statistics.close_on_exec_fds))
+                break;
+            for (unsigned visited = 0; visited < FD_BATCH; visited++) {
+                uint32_t fd = find_occupied_locked(record, cursor, upper);
+                cursor = fd;
+                if (fd == upper) break;
+                cursor++;
+                struct kernel_file_slot *slot = &record->slots[fd];
+                if (operation == FD_RANGE_SET_CLOEXEC) {
+                    /* A reservation keeps the mark if installation succeeds. */
+                    if (!(slot->flags & KERNEL_FILES_FD_CLOEXEC)) {
+                        slot->flags |= KERNEL_FILES_FD_CLOEXEC;
+                        if (slot->description) files->record->statistics.close_on_exec_fds++;
+                    }
+                } else if (slot->description &&
+                    (operation == FD_RANGE_CLOSE || (slot->flags & KERNEL_FILES_FD_CLOEXEC))) {
+                    batch[count++] = detach_fd_locked(files, fd);
+                }
+            }
+        }
+        for (unsigned i = 0; i < count; i++) {
+            enum kernel_files_status status = release_detached(files, batch[i], 0, closing);
+            if (status != KERNEL_FILES_STATUS_OK) return status;
         }
     }
-    for (unsigned i=0; i<count; i++) if (release_detached(files, batch[i], 0, closing)) __builtin_trap();
     return KERNEL_FILES_STATUS_OK;
 }
+
 enum kernel_files_status kernel_files_close_range(struct kernel_files *files,
     uint32_t first, uint32_t last, int cloexec, struct kernel_task *closing)
 {
-    uint32_t cursor=first;
-    for (;;) {
-        struct kernel_open_file_description *batch[16]; unsigned count=0;
-        {
-            KERNEL_FILES_SCOPE(guard, files);
-            uint32_t capacity=files->record->statistics.capacity;
-            if (cursor>=capacity || cursor>last) break;
-            uint32_t end=capacity-1;
-            if (end>last) end=last;
-            if (end-cursor>=16) end=cursor+15;
-            for (;cursor<=end;cursor++) {
-                struct kernel_file_slot *slot=&files->record->slots[cursor];
-                if (cloexec) {
-                    if ((slot->description || (slot->flags & KERNEL_FILES_FD_RESERVED)) &&
-                        !(slot->flags & KERNEL_FILES_FD_CLOEXEC)) {
-                        slot->flags|=KERNEL_FILES_FD_CLOEXEC;
-                        if (slot->description) files->record->statistics.close_on_exec_fds++;
-                    }
-                } else if (slot->description) batch[count++]=detach_fd_locked(files,cursor);
-            }
-        }
-        for (unsigned i=0;i<count;i++) {
-            enum kernel_files_status status=release_detached(files,batch[i],0,closing);
-            if (status!=KERNEL_FILES_STATUS_OK) return status;
-        }
-    }
-    return KERNEL_FILES_STATUS_OK;
+    return change_fd_range(files, first, last,
+        cloexec ? FD_RANGE_SET_CLOEXEC : FD_RANGE_CLOSE, closing);
 }
 
 enum kernel_files_status kernel_files_close_on_exec(struct kernel_files *files)
 {
     if (!kernel_files_is_live(files)) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     kernel_assert_service_context();
-    uint32_t capacity;
-    { KERNEL_FILES_SCOPE(guard, files); capacity=files->record->statistics.capacity; }
-    uint32_t cursor=0;
-    while (cursor<capacity) detach_batch(files, &cursor, 1, kernel_task_current());
+    if (change_fd_range(files, 0, UINT32_MAX, FD_RANGE_CLOSE_ON_EXEC, kernel_task_current()))
+        __builtin_trap();
     return kernel_files_drain_file_cleanup(files);
 }
 
@@ -1472,7 +1488,6 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
     if (!files) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     if ((files->state!=KERNEL_FILES_LIVE && files->state!=KERNEL_FILES_CLEANUP) ||
         !files->heap || !files->record) return KERNEL_FILES_STATUS_STATE;
-    uint32_t capacity;
     {
         KERNEL_FILES_SCOPE(guard, files);
         struct kernel_files_record *record=files->record;
@@ -1485,10 +1500,9 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
             record->retired=1;
             files->state=KERNEL_FILES_CLEANUP;
         } else if (record->references || !record->retired) __builtin_trap();
-        capacity=record->statistics.capacity;
     }
-    uint32_t cursor=0;
-    while (cursor<capacity) detach_batch(files, &cursor, 0, closing);
+    if (change_fd_range(files, 0, UINT32_MAX, FD_RANGE_CLOSE, closing))
+        __builtin_trap();
     enum kernel_files_status status=kernel_files_drain_file_cleanup(files);
     if (status) return status;
     kernel_heap_release(files->heap, files->record->slots);

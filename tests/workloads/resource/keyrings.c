@@ -165,6 +165,12 @@ int main(int argc, char **argv)
     EXPECT(KC(UNLINK, revoked, b, 0, 0) == 0);
     ERR(KC(READ, revoked, bytes, sizeof(bytes), 0), ENOKEY);
 
+    long setattr_only = ADD("user", "revoke-setattr", sample, sizeof(sample), b);
+    EXPECT(setattr_only > 0 && KC(SETPERM, setattr_only, 0x00200000, 0, 0) == 0);
+    EXPECT(KC(REVOKE, setattr_only, 0, 0, 0) == 0);
+    ERR(KC(READ, setattr_only, bytes, sizeof(bytes), 0), EKEYREVOKED);
+    EXPECT(KC(UNLINK, setattr_only, b, 0, 0) == 0);
+
     long hidden = ADD("user", "hide", sample, sizeof(sample), b);
     EXPECT(hidden > 0 && KC(SETPERM, hidden, 0, 0, 0) == 0);
     ERR(KC(UPDATE, hidden, replacement, sizeof(replacement), 0), EACCES);

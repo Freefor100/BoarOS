@@ -1,6 +1,7 @@
 #ifndef BOAROS_FS_FILES_PRIVATE_H
 #define BOAROS_FS_FILES_PRIVATE_H
 
+#include <kernel/bitops.h>
 #include <kernel/files.h>
 #include <kernel/rlimit.h>
 #include <kernel/raw_lock.h>
@@ -118,6 +119,29 @@ struct poll_active {
     struct kernel_pollfd *pfd;
     struct kernel_open_file_description *file;
 };
+
+struct select_fd_iterator {
+    const uint64_t *readfds;
+    const uint64_t *writefds;
+    const uint64_t *exceptfds;
+    unsigned words;
+    unsigned next_word;
+    uint64_t pending;
+};
+
+/* The caller masks the final partial word before iteration. */
+static inline int select_next_fd(struct select_fd_iterator *iterator)
+{
+    while (!iterator->pending && iterator->next_word < iterator->words) {
+        unsigned word = iterator->next_word++;
+        iterator->pending = iterator->readfds[word] | iterator->writefds[word] |
+                            iterator->exceptfds[word];
+    }
+    if (!iterator->pending) return -1;
+    unsigned bit = kernel_first_set_u64(iterator->pending);
+    iterator->pending &= iterator->pending - 1U;
+    return (int)((iterator->next_word - 1U) * 64U + bit);
+}
 
 void kernel_files_pin_poll(struct kernel_files *, struct poll_active *, uint32_t count);
 int kernel_files_scan_select(struct kernel_files *,unsigned nfds,const uint64_t *readfds,

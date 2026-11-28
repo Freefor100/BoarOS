@@ -12,39 +12,42 @@
 _Static_assert(sizeof(struct kernel_sched_attr)==56,"native sched_attr size");
 _Static_assert(offsetof(struct kernel_sched_attr,util_min)==48,"sched_attr version 0 size");
 
-static int sched_copy(struct kernel_task *caller, uint64_t address,
+static int sched_copy_mm(struct kernel_mm *mm, uint64_t address,
                       void *buffer, size_t size, int to_user)
 {
-    struct kernel_mm *mm;
     size_t copied=0;
-    if (kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK)
-        return -KERNEL_EFAULT;
     enum kernel_uaccess_status status = to_user
         ? kernel_copy_to_user(mm,address,buffer,size,&copied)
         : kernel_copy_from_user(mm,buffer,address,size,&copied);
     return status==KERNEL_UACCESS_STATUS_OK && copied==size ? 0 : -KERNEL_EFAULT;
 }
 
+static int sched_copy(struct kernel_task *caller, uint64_t address,
+                      void *buffer, size_t size, int to_user)
+{
+    struct kernel_mm *mm;
+    if (kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK)
+        return -KERNEL_EFAULT;
+    return sched_copy_mm(mm,address,buffer,size,to_user);
+}
+
 static int sched_import_attr(struct kernel_task *caller,uint64_t address,struct kernel_sched_attr *attr)
 {
+    struct kernel_mm *mm;
+    if (kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK)
+        return -KERNEL_EFAULT;
     uint32_t size;
-    int error=sched_copy(caller,address,&size,sizeof(size),0);
+    int error=sched_copy_mm(mm,address,&size,sizeof(size),0);
     if(error)return error;
     if(!size)size=48;
     if(size<48 || size>BOAROS_PAGE_SIZE)goto wrong_size;
     if(address>UINT64_MAX-size)return -KERNEL_EFAULT;
     /* Check future fields before importing the known prefix, as Linux does. */
-    for(size_t offset=sizeof(*attr);offset<size;) {
-        unsigned char bytes[64];size_t count=size-offset;
-        size_t page_left=BOAROS_PAGE_SIZE-((address+offset)&(BOAROS_PAGE_SIZE-1));
-        if(count>sizeof(bytes))count=sizeof(bytes);
-        if(count>page_left)count=page_left;
-        error=sched_copy(caller,address+offset,bytes,count,0);if(error)return error;
-        for(size_t i=0;i<count;i++)if(bytes[i])goto wrong_size;
-        offset+=count;
-    }
+    error=kernel_user_check_zero_tail(mm,address,sizeof(*attr),size);
+    if (error==-KERNEL_E2BIG) goto wrong_size;
+    if (error) return error;
     *attr=(struct kernel_sched_attr){0};
-    error=sched_copy(caller,address,attr,size<sizeof(*attr)?size:sizeof(*attr),0);
+    error=sched_copy_mm(mm,address,attr,size<sizeof(*attr)?size:sizeof(*attr),0);
     if(error)return error;
     if((attr->flags&0x60U) && size<56)return -KERNEL_EINVAL;
     if(attr->nice < -20)attr->nice=-20;
@@ -52,7 +55,7 @@ static int sched_import_attr(struct kernel_task *caller,uint64_t address,struct 
     return 0;
 wrong_size:
     size=sizeof(*attr);
-    (void)sched_copy(caller,address,&size,sizeof(size),1);
+    (void)sched_copy_mm(mm,address,&size,sizeof(size),1);
     return -KERNEL_E2BIG;
 }
 
@@ -141,13 +144,16 @@ enum kernel_syscall_status syscall_handle_sched(
             };
             /* Linux先清扩展尾部；尾部fault时不写已知字段。任务快照已释放身份锁。 */
             const uint64_t zeros[8]={0};
+            struct kernel_mm *mm;
+            if (kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK)
+                result=-KERNEL_EFAULT;
             for (size_t offset=sizeof(attr); offset<size && !result;) {
                 size_t count=size-offset;
                 if (count>sizeof(zeros)) count=sizeof(zeros);
-                result=sched_copy(caller,address+offset,(void *)zeros,count,1);
+                result=sched_copy_mm(mm,address+offset,(void *)zeros,count,1);
                 offset+=count;
             }
-            if (!result) result=sched_copy(caller,address,&attr,attr.size,1);
+            if (!result) result=sched_copy_mm(mm,address,&attr,attr.size,1);
         }
     } else if (nr==120 || nr==121 || nr==127) {
         if (nr==121 && !request->arguments[1]) result=-KERNEL_EINVAL;

@@ -44,7 +44,7 @@ int64_t kernel_futex_waitv(struct kernel_task *task,uint64_t address,unsigned co
         /* NUMA/MPOL是已知扩展，当前只提供32位PRIVATE/shared等待。 */
         if(item.flags&12) {result=-KERNEL_EOPNOTSUPP;goto out;}
         request.entries[i]=(struct kernel_futex_entry){.node={.task=task},.kind=FUTEX_ENTRY_VECTOR,
-            .index=i,.address=item.address,.expected=(uint32_t)item.value,
+            .vector=&request,.address=item.address,.expected=(uint32_t)item.value,
             .operation=item.flags&FUTEX_PRIVATE,.bitset=FUTEX_BITSET_MATCH_ANY};
     }
     for(;;) {
@@ -82,14 +82,14 @@ int64_t kernel_futex_waitv(struct kernel_task *task,uint64_t address,unsigned co
                 futex_bind_entry_locked(queue,entry,&request.token);
             }
             kernel_lock_release(&guard);kernel_mm_unpin_user_page(&pin);
-            if(result || consumed(&request)>=0)break;
+            if(result || __atomic_load_n(&request.notified,__ATOMIC_ACQUIRE))break;
         }
         enum kernel_wait_wake_reason reason=KERNEL_WAIT_WOKEN;
-        if(!result && retry==count && consumed(&request)<0 && !*status)
+        if(!result && retry==count && !__atomic_load_n(&request.notified,__ATOMIC_ACQUIRE) && !*status)
             *status=kernel_wait_park(&request.token,&reason);
         /* finish会等待在途游标；此后再读取获胜项，包含清理期间真实发生的wake。 */
         if(kernel_wait_finish(&request.token))__builtin_trap();
-        int winner=consumed(&request);
+        int winner=__atomic_load_n(&request.notified,__ATOMIC_ACQUIRE) ? consumed(&request) : -1;
         if(winner>=0) {result=winner;goto out;}
         if(result || *status)goto out;
         if(retry<count) {

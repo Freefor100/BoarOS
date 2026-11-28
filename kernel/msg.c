@@ -9,6 +9,7 @@
 #include <kernel/time.h>
 #include <kernel/uaccess.h>
 #include <kernel/wait_internal.h>
+#include "ipc_slots.h"
 #include "../mm/uaccess_internal.h"
 #include <stddef.h>
 #include <string.h>
@@ -85,10 +86,12 @@ struct kernel_msg_table {
     uint32_t references;
     struct kernel_raw_lock lock;
     struct kernel_avl_node *slots, *keys;
+    struct ipc_slot_bitmap *slot_bitmap;
     uint32_t queues, next_slot;
     uint64_t bytes, messages;
     uint16_t sequence[KERNEL_MSGMNI];
 };
+_Static_assert(KERNEL_MSGMNI == IPC_SLOT_LIMIT, "message queue slot range");
 static struct kernel_heap *msg_heap;
 static void *msg_allocate(size_t size)
 {
@@ -113,6 +116,12 @@ static void msg_type_blocks_release(struct msg_type_block *block)
         block = older;
     }
 }
+static void msg_table_put(struct kernel_msg_table *table)
+{
+    if (__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL)) return;
+    msg_free(table->slot_bitmap);
+    msg_free(table);
+}
 static struct kernel_msg_table *msg_namespace_table(struct kernel_namespace *base,int create)
 {
     struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(base);
@@ -121,15 +130,16 @@ static struct kernel_msg_table *msg_namespace_table(struct kernel_namespace *bas
     struct kernel_msg_table *candidate=msg_allocate(sizeof(*candidate));
     if(!candidate)return 0;
     candidate->references=1;
+    /* Keep the bitmap separate so the sequence table fits in 64 KiB. */
+    candidate->slot_bitmap=msg_allocate(sizeof(*candidate->slot_bitmap));
+    if(!candidate->slot_bitmap) { msg_table_put(candidate); return 0; }
     kernel_raw_lock_init(&candidate->lock,25);
     {KERNEL_RAW_SCOPE(g,&ns->lock);
      if(!ns->msg)__atomic_store_n(&ns->msg,candidate,__ATOMIC_RELEASE);
      table=ns->msg;}
-    if(table!=candidate)msg_free(candidate);
+    if(table!=candidate)msg_table_put(candidate);
     return table;
 }
-static void msg_table_put(struct kernel_msg_table *table)
-{if(!__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL))msg_free(table);}
 static int64_t msg_now(void)
 {
     return (int64_t)(kernel_time_realtime_ns() / UINT64_C(1000000000));
@@ -301,10 +311,7 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
             else if (!candidate)
                 result = INT64_MIN;
             else {
-                uint32_t slot = table->next_slot;
-                while (index_find(table->slots, slot))
-                    slot = (slot + 1) % KERNEL_MSGMNI;
-                table->next_slot = (slot + 1) % KERNEL_MSGMNI;
+                uint32_t slot = ipc_slot_reserve(table->slot_bitmap, &table->next_slot);
                 candidate->slot_node.key = slot;
                 candidate->key_node.key = (uint32_t)key;
                 candidate->permission.seq = table->sequence[slot];
@@ -835,6 +842,7 @@ static int queue_remove(struct msg_queue *q, const struct kernel_credentials *c)
             table->keys = kernel_avl_remove_node(table->keys, &q->key_node);
         table->queues--;
         table->sequence[q->slot_node.key]++;
+        ipc_slot_release(table->slot_bitmap, (uint32_t)q->slot_node.key);
         while (q->send_head)
             request_complete(q->send_head, -KERNEL_EIDRM);
         while (q->recv_head)

@@ -289,7 +289,7 @@ static void key_put(struct kernel_key *key)
 }
 
 static int new_key(struct kernel_heap *heap, uint32_t owner, uint32_t group, uint32_t charged_uid,
-    enum key_type type, const char *description, uint32_t perm, unsigned flags, int overrun,
+    enum key_type type, const char *description, uint64_t hash, uint32_t perm, unsigned flags, int overrun,
     void **payload, size_t payload_bytes, struct kernel_key **result)
 {
     if (next_serial >= INT32_MAX) return -KERNEL_ENOSPC;
@@ -306,7 +306,7 @@ static int new_key(struct kernel_heap *heap, uint32_t owner, uint32_t group, uin
         return error;
     }
     key->serial = (struct kernel_avl_node){ .key=++next_serial, .height=1 };
-    key->name = (struct kernel_avl_node){ .key=name_hash(type, description), .height=1 };
+    key->name = (struct kernel_avl_node){ .key=hash, .height=1 };
     key->account = account;
     key->heap = heap;
     key->uid = owner;
@@ -336,7 +336,7 @@ static int new_ring(struct key_call *call, const char *description, uint32_t per
     int overrun, struct kernel_key **ring)
 {
     return new_key(call->heap, call->cred->uid, call->cred->gid, call->cred->uid,
-        KEY_RING, description, perm, 0, overrun, NULL, 0, ring);
+        KEY_RING, description, name_hash(KEY_RING, description), perm, 0, overrun, NULL, 0, ring);
 }
 
 void kernel_keys_credentials_get(struct kernel_credentials *cred)
@@ -435,8 +435,8 @@ static struct key_link *find_link(const struct kernel_key *ring, enum key_type t
     return NULL;
 }
 
-static int permitted(const struct kernel_key *key, const struct kernel_credentials *cred,
-    unsigned need, int possessed)
+static unsigned effective_rights(const struct kernel_key *key,
+    const struct kernel_credentials *cred, int possessed)
 {
     uint32_t perm = key->perm;
     unsigned access = perm;
@@ -444,8 +444,12 @@ static int permitted(const struct kernel_key *key, const struct kernel_credentia
     else if (key->gid != UINT32_MAX && (perm & (KEY_ALL << 8)) &&
         kernel_credentials_in_group(cred, key->gid)) access = perm >> 8;
     if (possessed) access |= perm >> 24;
-    return (access & need) == need;
+    return access & KEY_ALL;
 }
+
+static int permitted(const struct kernel_key *key, const struct kernel_credentials *cred,
+    unsigned need, int possessed)
+{ return (effective_rights(key, cred, possessed) & need) == need; }
 
 struct key_walk {
     const struct key_call *call;
@@ -515,9 +519,8 @@ static int walk_ring(struct key_walk *walk, struct kernel_key *ring, unsigned de
     return 0;
 }
 
-static int link_locked(struct kernel_key *ring, struct kernel_key *key)
+static int publish_link_locked(struct kernel_key *ring, struct kernel_key *key, struct key_link *link)
 {
-    struct key_link *link = find_link(ring, key->type, key->description, key->name.key);
     if (link && link->key == key) return 0;
     if (key->type == KEY_RING) {
         struct key_walk walk = { .target=ring, .topology=1, .generation=++walk_generation,
@@ -563,6 +566,12 @@ static int link_locked(struct kernel_key *ring, struct kernel_key *key)
     return 0;
 }
 
+static int link_locked(struct kernel_key *ring, struct kernel_key *key)
+{
+    return publish_link_locked(ring, key,
+        find_link(ring, key->type, key->description, key->name.key));
+}
+
 static char *append_number(char *p, uint32_t number)
 {
     char digits[10];
@@ -588,9 +597,9 @@ static int uid_rings(struct key_call *call, struct key_uid **out)
         unsigned perm = (KEY_ALL & ~KEY_SETATTR) << 24 | KEY_ALL << 16;
         struct kernel_key *user = NULL, *session = NULL;
         error = new_key(call->heap, call->cred->uid, UINT32_MAX, call->cred->uid,
-            KEY_RING, user_name, perm, KEY_UID_RING, 0, NULL, 0, &user);
+            KEY_RING, user_name, name_hash(KEY_RING, user_name), perm, KEY_UID_RING, 0, NULL, 0, &user);
         if (!error) error = new_key(call->heap, call->cred->uid, UINT32_MAX, call->cred->uid,
-            KEY_RING, session_name, perm, KEY_UID_RING, 0, NULL, 0, &session);
+            KEY_RING, session_name, name_hash(KEY_RING, session_name), perm, KEY_UID_RING, 0, NULL, 0, &session);
         if (!error) error = link_locked(session, user);
         if (!error) {
             account->user = user;
@@ -713,8 +722,7 @@ static int special_ring(struct key_call *call, int32_t id, unsigned flags, struc
 
 struct key_ref { struct kernel_key *key; int possessed; };
 
-static int lookup(struct key_call *call, int32_t id, unsigned flags, unsigned access,
-    struct key_ref *out)
+static int lookup_key(struct key_call *call, int32_t id, unsigned flags, struct key_ref *out)
 {
     struct kernel_key *key = NULL;
     int possessed = 1;
@@ -731,9 +739,20 @@ static int lookup(struct key_call *call, int32_t id, unsigned flags, unsigned ac
         int error = key_status(key, call->now);
         if (error) return error;
         if (key->negative && !(flags & LOOKUP_NEGATIVE)) return key->negative;
-        if (!permitted(key, call->cred, access, possessed)) return -KERNEL_EACCES;
     }
     *out = (struct key_ref){ .key=key, .possessed=possessed };
+    return 0;
+}
+
+static int lookup(struct key_call *call, int32_t id, unsigned flags, unsigned access,
+    struct key_ref *out)
+{
+    struct key_ref ref;
+    int error = lookup_key(call, id, flags, &ref);
+    if (error) return error;
+    if (!(flags & LOOKUP_UNLINK) && !permitted(ref.key, call->cred, access, ref.possessed))
+        return -KERNEL_EACCES;
+    *out=ref;
     return 0;
 }
 
@@ -847,10 +866,10 @@ static int64_t add_locked(struct key_call *call, enum key_type type, const char 
     }
     struct kernel_key *key;
     error = new_key(call->heap, call->cred->fsuid, call->cred->fsgid, call->cred->uid,
-        type, description, new_permissions(type), 0, 0, payload, bytes, &key);
+        type, description, hash, new_permissions(type), 0, 0, payload, bytes, &key);
     if (error) return error;
     int64_t serial = (int64_t)key->serial.key;
-    error = link_locked(ref.key, key);
+    error = publish_link_locked(ref.key, key, existing);
     key_put_locked(key);
     return error ? (int64_t)error : serial;
 }
@@ -911,7 +930,7 @@ static int64_t request_locked(struct key_call *call, enum key_type type, const c
      * real key, visible in its ring and updatable by an authorized publisher. */
     struct kernel_key *key;
     error = new_key(call->heap, call->cred->fsuid, call->cred->fsgid, call->cred->uid,
-        type, description, new_permissions(type), 0, 0, NULL, 0, &key);
+        type, description, walk.hash, new_permissions(type), 0, 0, NULL, 0, &key);
     if (error) return error;
     key->negative = -KERNEL_ENOKEY;
     set_expiry(key, call->now + KEY_NEGATIVE_SECONDS);
@@ -1112,9 +1131,10 @@ static int64_t control_locked(struct key_call *call, const uint64_t *arg,
         error = lookup(call, id, LOOKUP_NEGATIVE, KEY_WRITE, &ref);
         return error ? error : update_locked(ref.key, payload, arg[3]);
     case KEYCTL_REVOKE:
-        error = lookup(call, id, 0, KEY_WRITE, &ref);
-        if (error == -KERNEL_EACCES) error = lookup(call, id, 0, KEY_SETATTR, &ref);
+        error = lookup_key(call, id, 0, &ref);
         if (error) return error;
+        if (!(effective_rights(ref.key, call->cred, ref.possessed) & (KEY_WRITE | KEY_SETATTR)))
+            return -KERNEL_EACCES;
         revoke_locked(ref.key, call->now);
         return 0;
     case KEYCTL_CHOWN:

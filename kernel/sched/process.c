@@ -1599,16 +1599,26 @@ static enum kernel_scheduler_status wait_for_child(struct kernel_task *parent,
 {
     enum kernel_scheduler_status status = validate_current();
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
+    int blocking = !(options & LINUX_WNOHANG);
+    int wide = which == LINUX_P_ALL || which == LINUX_P_PGID;
     for (;;) {
         struct kernel_wait_token token = {0};
         int matching;
+        /* A wide lookup can visit every child. Register first so one lookup
+         * sees prior events and the wait token covers later notifications. */
+        if (blocking && wide) {
+            struct kernel_task *leader = parent->group_leader;
+            if (!leader) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+            status = kernel_wait_prepare(&leader->child_exit_queue, 0, 1, &token);
+            if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
+        }
         status = select_wait_child(parent, which, target, options, child, event, &matching);
-        if (status == KERNEL_SCHEDULER_STATUS_OK && !*child && matching && !(options & LINUX_WNOHANG)) {
+        if (status == KERNEL_SCHEDULER_STATUS_OK && !*child && matching && blocking && !wide) {
             status = kernel_wait_prepare(&parent->group_leader->child_exit_queue, 0, 1, &token);
             if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
             status = select_wait_child(parent, which, target, options, child, event, &matching);
         }
-        if (status != KERNEL_SCHEDULER_STATUS_OK || *child || !matching || (options & LINUX_WNOHANG)) {
+        if (status != KERNEL_SCHEDULER_STATUS_OK || *child || !matching || !blocking) {
             enum kernel_scheduler_status finished = token.task ? kernel_wait_finish(&token) : KERNEL_SCHEDULER_STATUS_OK;
             if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
             if (finished != KERNEL_SCHEDULER_STATUS_OK) return finished;

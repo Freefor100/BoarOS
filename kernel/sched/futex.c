@@ -61,6 +61,9 @@ static int futex_wake_entry_locked(struct kernel_wait_node *node,struct kernel_w
     kernel_wait_task_pin(node->task);
     *token=(struct kernel_wait_token){node->task,node->generation};
     __atomic_store_n(&entry->woken,1,__ATOMIC_RELEASE);
+    /* The token borrow keeps the vector alive through notification. */
+    if (entry->kind == FUTEX_ENTRY_VECTOR)
+        __atomic_store_n(&entry->vector->notified,1,__ATOMIC_RELEASE);
     kernel_wait_node_remove_locked(node);
     return 1;
 }
@@ -498,7 +501,7 @@ uint32_t kernel_futex_release_mm(struct kernel_task *task)
     }
     /* 用户复制可能睡眠；返回前仍是 MM 使用者，不能让另一退出者误判为独占。 */
     uint32_t users = kernel_mm_remove_user(&task->mm);
-    if (!users && *kernel_mm_aio_contexts(&task->mm))
+    if (!users && kernel_mm_aio_registry(&task->mm)->head)
         kernel_aio_exit(&task->mm);
     return users;
 }

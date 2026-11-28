@@ -1,5 +1,6 @@
 #include <kernel/cost.h>
 #include <kernel/cpu.h>
+#include <kernel/errno.h>
 #include <arch/mmu.h>
 #include <arch/uaccess.h>
 #include <kernel/task.h>
@@ -152,6 +153,29 @@ size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
 #else
     (void)mm;(void)destination;(void)user_source;(void)size;
 #endif
+    return 0;
+}
+
+int kernel_user_check_zero_tail(struct kernel_mm *mm, uint64_t address,
+    size_t known, size_t size)
+{
+    for (size_t offset=known; offset<size;) {
+        uint64_t words[8];
+        size_t count=size-offset, copied;
+        if (address>UINT64_MAX-offset) return -KERNEL_EFAULT;
+        uint64_t source=address+offset;
+        size_t page_left=BOAROS_PAGE_SIZE-(source&BOAROS_PAGE_MASK);
+        if (count>sizeof(words)) count=sizeof(words);
+        if (count>page_left) count=page_left;
+        if (kernel_copy_from_user(mm,words,source,count,&copied) || copied!=count)
+            return -KERNEL_EFAULT;
+        size_t complete_words=count/sizeof(words[0]);
+        for (size_t i=0;i<complete_words;i++) if (words[i]) return -KERNEL_E2BIG;
+        const unsigned char *bytes=(const unsigned char *)words;
+        for (size_t i=complete_words*sizeof(words[0]);i<count;i++)
+            if (bytes[i]) return -KERNEL_E2BIG;
+        offset+=count;
+    }
     return 0;
 }
 

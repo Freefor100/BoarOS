@@ -125,6 +125,7 @@ BoarOS 完整实现了现代 Linux 进程内存控制接口，各项机制均复
 
 - **堆管理（`brk`）与重映射（`mremap`）**：`brk` 维护字节级精确堆顶并按页对齐增删堆区 VMA，受 `RLIMIT_DATA` / `RLIMIT_AS` / `RLIMIT_MEMLOCK` 约束；`mremap` 支持原地缩扩、允许搬移（`MREMAP_MAYMOVE`）、指定目标搬移（`MREMAP_FIXED`）与保留旧区域（`MREMAP_DONTUNMAP`），搬移叶表项时同步迁移文件驻留与懒回收登记。
 - **内存锁定与驻留查询（`mlock` / `mlock2` / `mlockall` / `mincore`）**：记录 VMA 锁定标志与未来锁定策略（`MCL_FUTURE`），按线程组 `RLIMIT_MEMLOCK` 软限额计费（拥有 `CAP_IPC_LOCK` 豁免）；`mlock2(MLOCK_ONFAULT)` 允许仅登记锁定策略而推迟至首次缺页装入；`mincore` 每次批量查询最多 16 页的实际物理驻留状态而不触发装页。
+  - `mincore` 按连续虚拟内存区域和文件来源分段，在每批内共用页表遍历、后端引用和文件驻留权限检查。后端查询在地址空间操作保护之外执行，返回后核对映射版本。遇到空洞时保留已查询前缀。
 - **内存使用建议（`madvise`）与同步（`msync`）**：
   - 访问模式提示：`MADV_NORMAL` / `RANDOM` / `SEQUENTIAL`（控制邻页预装）；`MADV_WILLNEED` 预热最多 16 页文件缓存而不建页表；`MADV_POPULATE_READ` / `POPULATE_WRITE` 主动预装真实页表项。
   - 页面回收与打洞：`MADV_DONTNEED` 立即撤销映射（私有页重读得零，文件/共享页保留后备数据）；`MADV_FREE` 将私有匿名页标记为懒回收候选（通过写保护感知再次写入，仅在物理内存紧张时由 `kernel_mm_reclaim_lazy` 批量回收）；`MADV_REMOVE` 直接删除共享匿名对象页或调用文件系统的打洞路径释放磁盘块。

@@ -274,6 +274,24 @@ int main(int argc,char **argv)
     CHECK(write(p[1],"x",1)==1 && (event(ctx).res&POLLIN));
     struct timespec timeout={0,0};
     CHECK(!syscall(SYS_io_pgetevents,ctx,0,1,&e,&timeout,NULL));
+    int duplicate[2];
+    CHECK(!pipe(duplicate));
+    cb=(struct iocb){.aio_lio_opcode=IOCB_CMD_POLL,.aio_fildes=duplicate[0],.aio_buf=POLLIN,.aio_data=1};
+    CHECK(submit(ctx,&cb)==1);
+    cb.aio_data=2;
+    CHECK(submit(ctx,&cb)==1);
+    uint64_t cancelled_data=0;
+    for (unsigned i=0;i<2;i++) {
+        CHECK(syscall(SYS_io_cancel,ctx,&cb,NULL)==-1 && errno==EINPROGRESS);
+        e=event(ctx);
+        CHECK(e.obj==(uintptr_t)&cb && (e.data==1 || e.data==2) && !e.res);
+#ifdef BOAROS_AIO_WORKER
+        CHECK(e.data==2-i);
+#endif
+        cancelled_data |= UINT64_C(1)<<e.data;
+    }
+    CHECK(cancelled_data==6);
+    CHECK(!close(duplicate[0]) && !close(duplicate[1]));
     pid_t child=fork(); CHECK(child>=0);
     if (!child) _exit(syscall(SYS_io_destroy,ctx)==-1 && errno==EINVAL ? 0:1);
     int status; CHECK(waitpid(child,&status,0)==child && !status);
