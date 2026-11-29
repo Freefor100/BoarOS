@@ -1620,7 +1620,6 @@ static void journal_checkpoint_worker(void *context)
     if(!journal_await_start(adapter,1))return;
     const uint64_t window_ns = 100000000;
     uint64_t pending_deadline = 0;
-    uint64_t last_durable = 0;
     kernel_io_context_current()->background_reclaim = 1;
     for (;;) {
         int stopping;
@@ -1640,13 +1639,7 @@ static void journal_checkpoint_worker(void *context)
         struct ext4_journal_progress progress;
         if (ext4_journal_group_progress(adapter->mount_point, &progress) != EOK) __builtin_trap();
         if (!progress.checkpoint_pending) pending_deadline = 0;
-        else if (!pending_deadline || progress.durable != last_durable)
-            pending_deadline = kernel_time_monotonic_ns() + window_ns;
-        /* A newly durable group can share the home writes and tail barrier
-         * with its predecessors. Wakeups alone do not extend the idle window.
-         * The group count, log space, memory and explicit targets still
-         * select a checkpoint immediately through checkpoint_ready. */
-        last_durable = progress.durable;
+        else if (!pending_deadline) pending_deadline = kernel_time_monotonic_ns() + window_ns;
         int result = progress.error;
         int deferred = 0;
         if (!result && (progress.checkpoint_ready || (pending_deadline &&
