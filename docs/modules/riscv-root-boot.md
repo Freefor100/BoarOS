@@ -105,16 +105,15 @@ PID 1 可通过 `clone`/`clone3` 创建子进程并使用 `wait4`/`waitid` 回�
 
 ```sh
 make test-root-init-riscv
-make test-exec-riscv
 make test-root-orphan-riscv
 make test-root-boot-cleanup-riscv
 make test-init-config-riscv
 make test-root-multi-block-riscv
 QEMU_MEMORY=1G make test-root-init-riscv
-QEMU_MEMORY=16G make test-exec-riscv
+QEMU_MEMORY=16G make test-root-init-riscv
 ```
 
-- `test-root-init-riscv` / `test-exec-riscv`：在真实 ext4 根盘中验证静态/动态 ELF、多阶段 `exec`、`brk`、父子 `clone`/`wait`、孙进程托管、资源基线归零与 SBI 关机。
+- `test-root-init-riscv`：在真实 ext4 根盘中验证静态/动态 ELF、多阶段 `exec`、`brk`、父子 `clone`/`wait`、孙进程托管、资源基线归零与 SBI 关机。
 - `test-root-orphan-riscv`：PID 1 留下未等待僵尸子进程直接退出，验证收尾阶段排空孤儿队列且不泄漏任务元数据页。
 - `test-root-boot-cleanup-riscv`：注入 `fs_context` 创建失败与日志卸载写错误，验证最多三次清理重试期间所有者一致且不触发二次破坏。
 - `test-init-config-riscv`：在同一构建目录交替默认与自定义 `INIT_CONFIG`，验证 `path`/`argv`/`envp`/`AT_EXECFN` 传递与缺失入口报错。

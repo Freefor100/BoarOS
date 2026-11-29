@@ -135,7 +135,7 @@ sp ──▶ [ argc ]
 ### 双架构运行库支持与定向验证入口
 
 - **边界与段特性验证**：`make test-elf-boundary-riscv test-elf-boundary-loongarch TEST_MEMORIES="512M 1G"`、`make test-elf-rwx-riscv`、`make test-elf-tail-riscv`
-- **按需装页、执行事务与根启动**：`make test-demand-page-riscv`、`make test-exec-riscv`、`make test-root-init-riscv`、`make test-riscv`
+- **按需装页、执行事务与根启动**：`make test-demand-page-riscv`、`make test-root-init-riscv`、`make test-riscv`
 - **双架构 GNU/musl 运行库验收**：`make test-glibc-riscv`、`make test-glibc-loongarch`、`make prepare-la-glibc test-glibc-profile-host`、`python3 -B tests/userland/glibc/run.py --arch riscv|loongarch`（覆盖静态、动态、PIE、静态 PIE 与 pthread PIE 五种形态，含 TLS、dlopen TLS 与信号处理；LoongArch 平台细节见 [LoongArch 启动模块](loongarch-boot.md)）
 
 </details>

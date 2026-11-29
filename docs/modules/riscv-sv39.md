@@ -135,7 +135,7 @@ flowchart LR
 ### 定向验证入口
 
 - **Sv39 页表单元与故障验证**：`make test-sv39-riscv`、`make test-sv39-fault-riscv`
-- **大页、按需调页、堆与映射回归**：`make test-huge-riscv`、`make test-demand-page-riscv`、`make test-brk-riscv`、`make test-mmap-riscv`
+- **大页、按需调页、堆与映射回归**：`make test-huge-riscv`、`make test-demand-page-riscv`、`make test-vma-riscv`
 - **指令缓存同步与全量回归**：`make test-instruction-sync-host`、`tests/workloads/resource/icache.c`、`make test-riscv`
 
 </details>

@@ -20,9 +20,25 @@ static void datasync_times(struct kernel_heap *heap,struct physical_page_allocat
     assert(!kernel_vfs_sync(&file,0,&observed) && times_sync_calls==1 &&
         adapter->device.fs->jbd_journal->committed_id!=committed);
     times_sync_file=NULL;
+
+    unsigned char page[BOAROS_PAGE_SIZE], actual;
+    memset(page,0x41,sizeof(page));
+    assert(!kernel_vfs_pwrite(&file,0,page,sizeof(page),&written) && written==sizeof(page));
+    assert(!kernel_vfs_sync(&file,0,&observed));
+    assert(!kernel_vfs_start_journal_worker(&mount));
+    memset(page,0x62,sizeof(page));
+    uint64_t epoch=kernel_block_writeback_epoch(&disk);
+    assert(!kernel_vfs_pwrite(&file,0,page,sizeof(page),&written) && written==sizeof(page));
+    assert(!kernel_vfs_file_modified(&file,0,0));
+    assert(!kernel_vfs_sync(&file,0,&observed));
+    assert(kernel_block_writeback_epoch(&disk)>epoch &&
+        disk.flushed_writeback_epoch==kernel_block_writeback_epoch(&disk));
+    assert(!__real_kernel_vfs_node_pread(kernel_vfs_file_node(&file),sizeof(page)-1,
+        &actual,1,&written) && written==1 && actual==0x62);
+
     assert(!kernel_vfs_close(&file) && !kernel_vfs_unmount(&mount) &&
         !kernel_page_cache_destroy(&cache) && !close(image_fd));current_cache=NULL;
-    puts("PASS fdatasync leaves independent pending timestamps for fsync; no extra timestamp transaction");
+    puts("PASS fdatasync defers independent timestamps; fsync persists mapped overwrite data and metadata");
 }
 
 struct fixed_target_sync { ext4_file *file;struct lwext4_mount_adapter *reclaim;int result; };

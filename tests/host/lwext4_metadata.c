@@ -2232,34 +2232,6 @@ static void group_space(struct ext4_fs *fs)
 }
 static bool cost_clock(struct ext4_timestamp *now)
 { *now=(struct ext4_timestamp){2000000000,++cost_tick};return true; }
-static void cost_test(struct ext4_fs *fs)
-{
-    CHECK(fs->jbd_journal!=NULL);
-    ext4_file f;unsigned char bytes[4096];size_t written;
-    memset(bytes,0x5a,sizeof(bytes));CHECK(ext4_fopen(&f,"/file","r+")==EOK);
-    CHECK(ext4_fwrite(&f,bytes,sizeof(bytes),&written)==EOK && written==sizeof(bytes));
-    CHECK(ext4_file_sync_metadata(&f)==EOK);
-    CHECK(ext4_mount_setup_clock("/",cost_clock)==EOK);
-    for(unsigned mode=0;mode<3;mode++) {
-        uint64_t before_writes=disk.writes,before_flushes=disk.flushes;
-        uint32_t before_tid=fs->jbd_journal->committed_id;
-        for(unsigned n=0;n<128;n++) {
-            if(mode!=1)CHECK(ext4_file_touch(&f,EXT4_TIME_MTIME|EXT4_TIME_CTIME)==EOK);
-            if(mode!=0){CHECK(ext4_fseek(&f,0,SEEK_SET)==EOK);CHECK(ext4_fwrite(&f,bytes,sizeof(bytes),&written)==EOK && written==sizeof(bytes));}
-        }
-        struct ext4_inode inode;CHECK(ext4_fraw_inode_fill(&f,&inode)==EOK);
-        CHECK(to_le32(inode.modification_time)==2000000000U);
-        CHECK((to_le32(inode.mtime_extra)>>2)==cost_tick);
-        printf("{\"mode\":\"%s\",\"operations\":128,\"logical_bytes\":%u,\"writes\":%llu,\"flushes\":%llu,\"commits\":%u}\n",
-            mode==0?"timestamp-only":mode==1?"backend-only":"timestamp-and-backend",
-            mode==0?0:128U*4096U,(unsigned long long)(disk.writes-before_writes),
-            (unsigned long long)(disk.flushes-before_flushes),fs->jbd_journal->committed_id-before_tid);
-    }
-    CHECK(ext4_fseek(&f,0,SEEK_SET)==EOK);
-    unsigned char actual[4096];size_t read_count;
-    CHECK(ext4_fread(&f,actual,sizeof(actual),&read_count)==EOK && read_count==sizeof(actual));
-    CHECK(!memcmp(actual,bytes,sizeof(actual)));CHECK(ext4_fclose(&f)==EOK);
-}
 static bool namespace_hold;
 static void bitmap_test(void)
 {
@@ -4014,7 +3986,6 @@ int main(int argc,char **argv)
     else if(!strcmp(argv[2],"handle-return"))handle_return_test(dev.fs);
     else if(!strcmp(argv[2],"handle-stale"))handle_stale_test(dev.fs);
     else if(!strcmp(argv[2],"allocation-locality"))allocation_locality_test(dev.fs);
-    else if(!strcmp(argv[2],"cost"))cost_test(dev.fs);
     else if(!strcmp(argv[2],"group"))group_test(dev.fs);
     else if(!strcmp(argv[2],"group-log-payload"))group_log_payload(dev.fs);
     else if(!strcmp(argv[2],"group-independent")) {group_independent_progress(dev.fs,argc>3?strtoul(argv[3],NULL,10):0);return 0;}

@@ -9802,6 +9802,41 @@ int kernel_mm_local_secret_address(struct kernel_mm *mm,uint64_t address)
     return !kernel_mm_vma_lookup(mm,address,&vma) && (vma.flags & KERNEL_VMA_SECRET);
 }
 
+#if BOAROS_MAX_CPUS == 1
+#if defined(__loongarch__)
+void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address,
+    uint32_t access, uint64_t cache_page)
+#else
+void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address, uint32_t access)
+#endif
+{
+    struct kernel_mm_record *record;
+    if (mm->state!=KERNEL_MM_LIVE || resolve_record(mm,&record)) return NULL;
+    int closed=pin_admission_closed(record);
+    if (closed==1 || (closed==2 && access==KERNEL_MM_WRITE)) return NULL;
+
+    uint64_t physical;
+#if defined(__loongarch__)
+    if (!arch_mmu_user_base_page(&record->space,address,access,&physical)) return NULL;
+#else
+    if (!riscv_sv39_user_accessible_page(&record->space,address,access,&physical)) return NULL;
+#endif
+    if (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) return NULL;
+    if (access==KERNEL_MM_WRITE) {
+        struct mm_file_alias_resident *resident=file_alias_resident(
+            find_file_resident(record,address&~BOAROS_PAGE_MASK));
+        if (resident && kernel_page_cache_alias_active(&resident->alias)) return NULL;
+    }
+#if defined(__loongarch__)
+    if (physical != cache_page && kernel_cpu_current()->active_mm_record == record)
+        return (void *)(uintptr_t)address;
+#endif
+    void *page;
+    if (physical_page_map_owned(mm->allocator,physical,&page)) return NULL;
+    return (unsigned char *)page+(address&BOAROS_PAGE_MASK);
+}
+#endif
+
 #if defined(__loongarch__)
 int kernel_mm_copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
     size_t length,enum kernel_user_copy_direction direction,size_t *copied)

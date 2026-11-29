@@ -5,6 +5,28 @@
 #include <kernel/uaccess.h>
 #include <kernel/cost.h>
 
+#if BOAROS_MAX_CPUS == 1
+/* Caller keeps interrupts disabled through a bounded, nonblocking copy.
+ * The page-table entry owns the bytes. Copies within the same physical page
+ * use its kernel address so memmove can recognize overlap. */
+#if defined(__loongarch__)
+void *kernel_mm_ready_user_address(const struct kernel_mm *, uint64_t address,
+    uint32_t access, uint64_t cache_page);
+#else
+void *kernel_mm_ready_user_address(const struct kernel_mm *, uint64_t address, uint32_t access);
+#endif
+static inline void *kernel_mm_ready_cache_address(const struct kernel_mm *mm, uint64_t address,
+    uint32_t access, uint64_t cache_page)
+{
+#if defined(__loongarch__)
+    return kernel_mm_ready_user_address(mm, address, access, cache_page);
+#else
+    (void)cache_page;
+    return kernel_mm_ready_user_address(mm, address, access);
+#endif
+}
+#endif
+
 int kernel_mm_local_secret_address(struct kernel_mm *,uint64_t address);
 
 #if defined(__loongarch__)

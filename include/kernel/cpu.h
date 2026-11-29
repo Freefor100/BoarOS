@@ -139,6 +139,12 @@ void kernel_cpu_boot_initialize(uint64_t hardware_id);
 void kernel_cpu_boot_rebind(void);
 void kernel_preempt_disable(void);
 void kernel_preempt_enable(void);
+/* The caller keeps local interrupts disabled while inspecting this CPU. */
+static inline void kernel_assert_can_block_local(void)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (cpu->raw_locks || cpu->preempt_depth) __builtin_trap();
+}
 void kernel_assert_can_block(void);
 #if BOAROS_MAX_CPUS > 1
 /* raw外发送；操作批次先归还对象资格，再提交其中的远端目标。 */

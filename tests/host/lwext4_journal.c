@@ -504,6 +504,8 @@ static void write_unwritten_range(struct ext4_blockdev *dev)
 
 static uint64_t ordered_now;
 static uint64_t ordered_clock(void *context) { (void)context; return ordered_now; }
+static bool peer_writeback;
+static bool peer_data_pending(void *context) { (void)context; return peer_writeback; }
 
 static void count_commit_requests(void *context, unsigned work)
 {
@@ -519,6 +521,7 @@ static void metadata_age_test(struct ext4_blockdev *dev)
     unsigned requests = 0;
     const struct ext4_journal_runtime runtime = {
         .context = &requests, .now_ns = ordered_clock, .request = count_commit_requests,
+        .join_pending_data = peer_data_pending,
     };
     CHECK(ext4_journal_group_enable("/",&runtime,4*1024*1024) == EOK);
     struct jbd_journal *journal = dev->fs->jbd_journal;
@@ -538,8 +541,27 @@ static void metadata_age_test(struct ext4_blockdev *dev)
 
     CHECK(ext4_file_set_mode(&file,0644) == EOK);
     uint64_t target;
+    peer_writeback = true;
     CHECK(ext4_file_sync_metadata_prepare(&file,false,&target) == EOK && target == group + 1);
+    CHECK(ext4_journal_group_commit("/",false) == EOK && journal->durable_sequence == group);
+    CHECK(ext4_journal_group_progress("/",&progress) == EOK &&
+        !progress.commit_ready && progress.deadline_ns > ordered_now);
+    /* The other file reaches the running group before its data drain ends. */
+    ext4_file peer;
+    CHECK(ext4_fopen(&peer,"/removable","r+") == EOK);
+    CHECK(ext4_file_set_mode(&peer,0640) == EOK && ext4_fclose(&peer) == EOK);
+    CHECK(journal->accepted_sequence == target);
+    peer_writeback = false;
     CHECK(ext4_journal_group_commit("/",false) == EOK && journal->durable_sequence == target);
+
+    CHECK(ext4_file_set_mode(&file,0600) == EOK);
+    peer_writeback = true;
+    CHECK(ext4_file_sync_metadata_prepare(&file,false,&target) == EOK);
+    CHECK(ext4_journal_group_progress("/",&progress) == EOK &&
+        !progress.commit_ready && progress.deadline_ns > ordered_now);
+    ordered_now = progress.deadline_ns;
+    CHECK(ext4_journal_group_commit("/",false) == EOK && journal->durable_sequence == target);
+    peer_writeback = false;
 
     uint64_t first_dirty = ordered_now;
     CHECK(ext4_file_set_mode(&file,0640) == EOK);

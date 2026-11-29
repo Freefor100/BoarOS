@@ -53,6 +53,7 @@ struct lwext4_mount_adapter {
     uint64_t published_sealed, published_durable, published_checkpoint;
     uint64_t published_ordered_release;
     int published_error;
+    unsigned syncing_file_data;
 };
 struct lwext4_directory_mapping {
     uint64_t epoch;

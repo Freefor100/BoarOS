@@ -111,6 +111,6 @@ make test-capability-abi-riscv test-fsize-abi-riscv test-core-limit-abi-riscv
 make test-elf-boundary-riscv test-abi-boundary-riscv test-tty-diff-riscv
 ```
 
-- 每次运行结果、双侧原始串口日志、规范化记录、`results.diff` 与完整环境指纹保存在 `build/diff-abi/run/metadata.json`（成功自动清理临时镜像，失败保留三份镜像供排查），核对后可通过 `make prune-build` 清理临时运行目录。
+- 每次运行结果、双侧原始串口日志、规范化记录、`results.diff` 与完整环境指纹保存在 `build/diff-abi/run/metadata.json`（成功自动清理临时镜像，失败保留三份镜像供排查）。
 
 </details>

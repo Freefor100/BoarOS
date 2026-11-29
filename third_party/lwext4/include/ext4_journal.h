@@ -240,6 +240,7 @@ struct jbd_journal {
 	/* One recently recycled file extent and the accepted file allocation frontier. */
 	ext4_fsblk_t reuse_first, file_allocation_end;
 	uint32_t reuse_count;
+	uint64_t sync_data_join_deadline_ns;
 };
 
 static inline int jbd_journal_error(const struct jbd_journal *journal)

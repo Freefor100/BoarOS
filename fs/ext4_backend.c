@@ -1415,6 +1415,12 @@ static bool journal_join_pending_metadata(void *context)
     return adapter->dirty_times_count != 0;
 }
 
+static bool journal_join_pending_data(void *context)
+{
+    struct lwext4_mount_adapter *adapter = context;
+    return __atomic_load_n(&adapter->syncing_file_data, __ATOMIC_ACQUIRE) != 0;
+}
+
 static void journal_request(void *context, unsigned work)
 {
     journal_request_flags(context, work);
@@ -1684,6 +1690,7 @@ static int start_journal_workers(struct kernel_vfs_mount *mount)
             .context=adapter,.now_ns=journal_now,.request=journal_request,.wait=journal_wait,
             .prewrite_fresh=kernel_cpu_get_boot_count()>1,
             .join_pending_metadata=journal_join_pending_metadata,
+            .join_pending_data=journal_join_pending_data,
             .ordered_released=journal_ordered_released
         };
         int result = ext4_journal_group_enable(adapter->mount_point, &runtime, budget);
@@ -2830,9 +2837,8 @@ static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
     if (!file || file->state != VFS_FILE_STATE_LIVE || !file->private_data) return;
     struct kernel_vfs_node *base = file->private_data;
     struct lwext4_mount_adapter *adapter = lwext4_instance(base->instance);
-    if (base->instance->read_only || mount_error(adapter)) return;
     if ((base->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG) {
-        if (nowait) return;
+        if (nowait || base->instance->read_only || mount_error(adapter)) return;
         KERNEL_LOCK_SCOPE(mutation);
         if (!file->write_lease) kernel_vfs_mutation_lock(file->mount, &mutation);
         if (kernel_vfs_file_atime_enabled(file)) {
@@ -3030,6 +3036,16 @@ static int ext4_backend_killpriv(struct kernel_vfs_node *node,uint32_t mode)
     return lwext4_error(result);
 }
 
+static int ext4_write_timestamps(struct kernel_vfs_node *node)
+{
+    int result = mount_error(lwext4_instance(node->instance));
+    if (result) return lwext4_error(result);
+    struct ext4_timestamp now;
+    if (ext4_file_read_clock(lwext4_node_file(node), &now))
+        time_dirty((struct lwext4_node *)node, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
+    return 0;
+}
+
 static int ext4_backend_modified(struct kernel_vfs_file *file,
                               uint64_t offset, int append)
 {
@@ -3045,12 +3061,7 @@ static int ext4_backend_modified(struct kernel_vfs_file *file,
     /* Linux generic/ext4 write checks reject the maximum position before
      * file_modified, even when the user buffer would fault. */
     if (offset >= node->max_size) return -KERNEL_EFBIG;
-    int result = mount_error(lwext4_instance(node->instance));
-    if (result) return lwext4_error(result);
-    struct ext4_timestamp now;
-    if (ext4_file_read_clock(lwext4_node_file(node), &now)) time_dirty((struct lwext4_node *)node,
-                                      EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
-    return 0;
+    return ext4_write_timestamps(node);
 }
 
 /* Keep the raw inode buffer out of a metadata hit's call frame. */
@@ -3922,6 +3933,8 @@ static void ext4_backend_accept_reservation(struct kernel_vfs_node *node,struct 
 { ext4_file_accept_reservation(lwext4_node_file(node),ticket,start,end); }
 static bool ext4_backend_overwrite_mapped(struct kernel_vfs_node *node, uint64_t offset, size_t length)
 { return ext4_file_overwrite_mapped(lwext4_node_file(node), offset, length); }
+static bool ext4_backend_extend_reserved(struct kernel_vfs_node *node, uint64_t offset, size_t length)
+{ return ext4_file_extend_reserved(lwext4_node_file(node), offset, length); }
 static void ext4_backend_finish_reservation(struct kernel_vfs_node *node,struct file_write_reservation *ticket,uint64_t start,uint64_t end)
 { ext4_file_finish_reservation(lwext4_node_file(node),ticket,start,end); }
 static int ext4_backend_complete_write(struct kernel_vfs_node *node)
@@ -3985,6 +3998,29 @@ static int ext4_backend_flush(struct kernel_vfs_instance *instance)
     return status == KERNEL_BLOCK_STATUS_OK ? 0 :
         status == KERNEL_BLOCK_STATUS_UNSUPPORTED ? -KERNEL_ENOTSUP : -KERNEL_EIO;
 }
+
+static void ext4_backend_sync_file_data(struct kernel_vfs_instance *instance, bool entering)
+{
+    struct lwext4_mount_adapter *adapter = lwext4_instance(instance);
+    if (entering) {
+        __atomic_add_fetch(&adapter->syncing_file_data, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    unsigned previous = __atomic_fetch_sub(&adapter->syncing_file_data, 1, __ATOMIC_ACQ_REL);
+    if (!previous) __builtin_trap();
+    if (previous != 1) return;
+
+    bool resume = false;
+    boaros_lwext4_state_lock(&adapter->backend_lock);
+    struct jbd_journal *journal = adapter->device.fs->jbd_journal;
+    if (journal && journal->sync_data_join_deadline_ns) {
+        journal->sync_data_join_deadline_ns = 0;
+        resume = true;
+    }
+    boaros_lwext4_state_unlock(&adapter->backend_lock);
+    if (resume) journal_request_flags(adapter, EXT4_JOURNAL_WORK_COMMIT);
+}
+
 static void ext4_backend_sync_drain(struct kernel_vfs_instance *instance, bool entering)
 {
     struct lwext4_mount_adapter *adapter=lwext4_instance(instance);
@@ -4119,6 +4155,7 @@ static void initialize_backend(void)
     ops->fallocate = ext4_backend_fallocate;
     ops->reserve_write = ext4_backend_reserve_write;
     ops->overwrite_mapped = ext4_backend_overwrite_mapped;
+    ops->extend_reserved = ext4_backend_extend_reserved;
     ops->finish_reservation = ext4_backend_finish_reservation;
     ops->finish_full_reservation = ext4_finish_full_reservation;
     ops->accept_reservation = ext4_backend_accept_reservation;
@@ -4131,6 +4168,7 @@ static void initialize_backend(void)
     ops->complete_data_range = ext4_backend_complete_data_range;
     ops->complete_data_batch = ext4_backend_complete_data_batch;
     ops->sync_prepare = ext4_backend_sync_prepare;
+    ops->sync_file_data = ext4_backend_sync_file_data;
     ops->sync_filesystem = ext4_backend_sync_filesystem;
     ops->sync_metadata = ext4_backend_sync_metadata;
     ops->sync_drain = ext4_backend_sync_drain;
@@ -4164,6 +4202,7 @@ static void initialize_backend(void)
     ops->forget_cache_shadows = kernel_page_cache_forget_node;
     ops->accessed_after_relatime = ext4_backend_accessed_after_relatime;
     ops->modified = ext4_backend_modified;
+    ops->write_timestamps = ext4_write_timestamps;
     ops->stat = ext4_backend_stat;
     ops->stat_inode = ext4_backend_stat_inode;
     ops->mkdir = ext4_backend_mkdir;

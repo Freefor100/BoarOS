@@ -23,13 +23,6 @@ BoarOS 的四层验证体系详见 [正确性保证与四层验证体系](docs/v
 - **测试目录保洁**：`tests/` 只维护长期可复用的行为契约、夹具与执行器；一次性探针、单轮组合日志与临时运行盘统一放在被 Git 忽略的 `build/` 目录下。
 - **分工明确**：功能测试验证行为正确性，源码分析评估算法与锁粒度，受控对照实验（关闭诊断后复跑）验证实际吞吐、延迟与资源代价。
 
-常用验证与清理命令：
-
-```sh
-make test-riscv      # RISC-V 64 核心回归套件
-make test-loongarch  # LoongArch 64 核心回归套件
-make prune-build     # 清理可重建的构建产物与临时实验目录（保留交互根盘与工具缓存）
-```
 
 ---
 
@@ -48,18 +41,3 @@ make prune-build     # 清理可重建的构建产物与临时实验目录（保
 - **原子提交**：每次提交聚焦解决一个可清晰说明、可独立验证的问题；纯格式化改动不与功能或性能修改混在同一提交中。
 - **标题格式**：采用英文 `type(scope): subject` 形式（`scope` 按需填写），简明概括结果。
 - **正文说明**：除拼写或格式微调外，标题空一行后须包含说明正文，简述改动动机、关键机制与约束，并以 `Validation:` 段记录本次验证范围及仍存在的限制。合并提交保留 `Merge ...` 标题并说明集成边界。
-- **Trailer 格式**：标题、正文与连续 trailer 之间各保留一个空行，trailer 之间不插空行，文件末尾保留换行；`Co-authored-by` 等 trailer 不替代说明正文。
-
-AI 协作 Trailer 示例：
-
-```text
-Co-authored-by: GPT-5.6 Sol <codex@openai.com>
-Co-authored-by: GPT-5.6 Luna <codex@openai.com>
-Co-authored-by: GPT-6 Astra <codex@openai.com>
-Co-authored-by: GPT-6.1 Sol <codex@openai.com>
-Co-authored-by: GPT-6 Sol <codex@openai.com>
-Co-authored-by: GPT-6 Luna <codex@openai.com>
-Co-authored-by: GLM 5.3 <noreply@z.ai>
-Co-authored-by: DeepSeek V4 Flash <noreply@deepseek.com>
-Assisted-by: Google Antigravity
-```

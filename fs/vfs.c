@@ -5242,13 +5242,30 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
     }
     if (source->mm || source->user_payload) {
         /* 首字节用户fault仍保留修改时间；限额拒绝则没有这项副作用。 */
-        result = kernel_vfs_file_modified(file, offset, 0);
+        result = file->write_lease && node->instance->ops->write_timestamps
+            ? node->instance->ops->write_timestamps(node)
+            : kernel_vfs_file_modified(file, offset, 0);
         if (result) return result;
     }
     if (node->file_seals&KERNEL_SEAL_WRITES) return -KERNEL_EPERM;
     source->overwrite_mapped = (BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP || size <= BOAROS_PAGE_SIZE) &&
         node->instance->ops->overwrite_mapped &&
         node->instance->ops->overwrite_mapped(node, offset, size);
+#if BOAROS_MAX_CPUS == 1
+    bool notify_dirty;
+    if (size<=1024 && source->mm && source->user.count==1 && !source->user.index && !source->direct &&
+        ((source->overwrite_mapped && offset<=node->size && size<=node->size-offset) ||
+         (offset==node->size && node->instance->ops->extend_reserved &&
+          node->instance->ops->extend_reserved(node,offset,size))) &&
+        kernel_page_cache_try_write_resident(node->instance->page_cache,node,offset,source,size,&notify_dirty)) {
+        if (offset+size>node->size) kernel_vfs_node_written(node,offset+size);
+        kernel_lock_release(&node_guard);
+        if (notify_dirty) kernel_page_cache_notify_dirty_node(node->instance->page_cache,node);
+        written=size;
+        result=0;
+        goto WriteFinished;
+    }
+#endif
     kernel_lock_release(&node_guard);
     int direct=0;
     if (source->direct && node->instance->ops->direct_write_limit) {
@@ -5268,6 +5285,9 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
             written=0; result=flush;
         }
     }
+#if BOAROS_MAX_CPUS == 1
+WriteFinished:
+#endif
     file->size = node->size;
     *bytes_written = written;
     if (written) kernel_vfs_notify_file(file,VFS_NOTIFY_MODIFY);
@@ -7370,8 +7390,10 @@ int kernel_vfs_sync_range_borrowing(struct kernel_vfs_file *file,
     struct vfs_sync_call call = {.request = &request,
         .data_only = data_only && (node->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR};
     if (!node->instance->read_only)
+        /* Both sync operations can persist initialized blocks through the
+         * device epoch. Metadata preparation still uses its own target. */
         call.result = cache ? kernel_page_cache_writeback_range_borrowing(
-            cache, node, start, end, borrowed, call.data_only) : 0;
+            cache, node, start, end, borrowed, true) : 0;
     kernel_raw_lock_init(&request.metadata, KERNEL_RAW_RANK_OBJECT);
     if (kernel_vfs_file_metadata_requires_cpu0(file)) {
         enum kernel_page_cache_status status = kernel_page_cache_run_cpu0_borrowing(
@@ -7773,17 +7795,27 @@ static int vfs_create_raw(struct kernel_vfs_mount *mount,
     return instance->ops->create(mount, parent, path, mode, file,umask);
 }
 
-int kernel_vfs_file_atime_enabled(const struct kernel_vfs_file *file)
+static inline struct kernel_vfs_instance *file_atime_instance(const struct kernel_vfs_file *file)
 {
-    if (!file || !file->mount || !file->mount->private_data) return 0;
-    uint8_t policy=__atomic_load_n(&file->mount->atime_policy,__ATOMIC_RELAXED);
-    return !kernel_vfs_mount_is_readonly(file->mount) && !(policy&VFS_ATIME_NONE) &&
-        !((policy&VFS_ATIME_NODIR) && (file->mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR);
+    if (!file || !file->mount) return NULL;
+    const struct kernel_vfs_mount *mount=file->mount;
+    struct kernel_vfs_instance *instance=mount->private_data;
+    if (!instance || instance->read_only || mount->read_only) return NULL;
+    uint8_t policy=__atomic_load_n(&mount->atime_policy,__ATOMIC_RELAXED);
+    if ((policy&VFS_ATIME_NONE) ||
+        ((policy&VFS_ATIME_NODIR) && (file->mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR))
+        return NULL;
+    return instance;
 }
+
+int kernel_vfs_file_atime_enabled(const struct kernel_vfs_file *file)
+{ return file_atime_instance(file)!=NULL; }
+
 static void file_accessed(struct kernel_vfs_file *file,uint32_t open_flags,bool relatime_expired)
 {
-    if ((open_flags&01000000U) || !kernel_vfs_file_atime_enabled(file)) return;
-    struct kernel_vfs_instance *instance=file->mount->private_data;
+    if (open_flags&01000000U) return;
+    struct kernel_vfs_instance *instance=file_atime_instance(file);
+    if (!instance) return;
     if (relatime_expired && instance->ops->accessed_after_relatime)
         instance->ops->accessed_after_relatime(file);
     else instance->ops->accessed(file);
@@ -7794,9 +7826,9 @@ void kernel_vfs_file_accessed(struct kernel_vfs_file *file,uint32_t open_flags)
 }
 void kernel_vfs_file_accessed_nowait(struct kernel_vfs_file *file, uint32_t open_flags)
 {
-    if ((open_flags & 01000000U) || !kernel_vfs_file_atime_enabled(file)) return;
-    struct kernel_vfs_instance *instance = file->mount->private_data;
-    instance->ops->accessed_nowait(file);
+    if (open_flags&01000000U) return;
+    struct kernel_vfs_instance *instance=file_atime_instance(file);
+    if (instance) instance->ops->accessed_nowait(file);
 }
 
 int kernel_vfs_file_modified(struct kernel_vfs_file *file,

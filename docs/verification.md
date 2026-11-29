@@ -110,6 +110,5 @@ flowchart LR
 | **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
 | **Linux 差分 ABI** | `make test-diff-abi-riscv` | 同 ELF 与参考 Linux 的 1,744 项系统调用严格差分 |
 | **真实程序与离线编译** | `make test-offline-c-riscv` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序矩阵 |
-| **测试产物清理** | `make prune-build` | 清理可重建的测试镜像与中间日志（保留交互根盘与已缓存工具） |
 
 更多测试目录组织方式见 [测试目录说明](../tests/README.md)；各模块的定向测试入口收束在对应子系统文档末尾。

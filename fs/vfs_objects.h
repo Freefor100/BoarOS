@@ -258,6 +258,8 @@ struct kernel_vfs_backend {
     /* Called under the inode writer. The outer write gate excludes destructive
      * range changes until all accepted bytes have been copied. */
     bool (*overwrite_mapped)(struct kernel_vfs_node *, uint64_t, size_t);
+    /* The inode I/O writer keeps an accepted tail-block reservation live. */
+    bool (*extend_reserved)(struct kernel_vfs_node *, uint64_t, size_t);
     void (*finish_reservation)(struct kernel_vfs_node *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);
     /* Accept while inode qualification still protects this mapping generation. */
     void (*accept_reservation)(struct kernel_vfs_node *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);
@@ -280,6 +282,7 @@ struct kernel_vfs_backend {
      * NULL denotes a memory-only backend without persistent metadata. */
     void (*sync_prepare)(struct kernel_vfs_node *node, int data_only,
                          struct kernel_vfs_sync_request *request);
+    void (*sync_file_data)(struct kernel_vfs_instance *instance, bool entering);
     /* Synchronizes the instance owned by the view. NULL denotes a backend
      * without persistent writeback. */
     int (*sync_filesystem)(struct kernel_vfs_mount *mount);
@@ -338,6 +341,8 @@ struct kernel_vfs_backend {
     void (*accessed_after_relatime)(struct kernel_vfs_file *file);
     int (*modified)(struct kernel_vfs_file *file,
         uint64_t offset, int append);
+    /* The caller owns the inode I/O writer and has validated the write. */
+    int (*write_timestamps)(struct kernel_vfs_node *);
     int (*stat)(const struct kernel_vfs_file *file,
         struct kernel_vfs_stat *stat);
     /* Metadata-only lookup of a regular entry in a namespace-qualified directory. */

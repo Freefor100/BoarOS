@@ -1,5 +1,6 @@
 #include <kernel/cost.h>
 #include <kernel/irq.h>
+#include <arch/riscv/direct_map.h>
 #include <arch/riscv/hwprobe.h>
 #include <arch/riscv/smp.h>
 #include <arch/riscv/sv39.h>
@@ -508,6 +509,14 @@ static enum riscv_sv39_status resolve_runtime_table(
     if (entries == 0) {
         return RISCV_SV39_STATUS_INVALID;
     }
+#if defined(__riscv)
+    if (allocator->access == riscv_direct_map_page_access) {
+        pointer = (void *)(uintptr_t)riscv_direct_map_owned(address, BOAROS_PAGE_SIZE);
+        if (!pointer) return RISCV_SV39_STATUS_INVALID;
+        *entries = pointer;
+        return RISCV_SV39_STATUS_OK;
+    }
+#endif
     status = physical_page_map_owned(allocator, address, &pointer);
     if (status == PHYSICAL_PAGE_STATUS_STATE) {
         return RISCV_SV39_STATUS_STATE;
@@ -1530,6 +1539,22 @@ enum riscv_sv39_status riscv_sv39_user_leaf_snapshot(const struct riscv_sv39_use
 { return riscv_sv39_user_leaf_probe(s,v,out,NULL); }
 
 #if BOAROS_MAX_CPUS == 1
+int riscv_sv39_user_accessible_page(const struct riscv_sv39_user_space *space,
+    uint64_t address, uint32_t access, uint64_t *physical)
+{
+    uint64_t *slot;
+    uint32_t order;
+    if (resolve_leaf_order(space,address,&slot,&order,NULL) || order) return 0;
+    uint64_t required=RISCV_SV39_PTE_VALID |
+        (access==RISCV_SV39_WRITE ? RISCV_SV39_PTE_WRITE : RISCV_SV39_PTE_READ);
+    /* The walker checked the leaf format. An invalid protected entry can
+     * still own a page, but cannot supply bytes to this copy. */
+    uint64_t entry=*slot;
+    if ((entry&required)!=required) return 0;
+    *physical=entry_address(entry);
+    return 1;
+}
+
 unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *space,
     uint64_t first, unsigned count, uint32_t access, uint64_t *physical)
 {

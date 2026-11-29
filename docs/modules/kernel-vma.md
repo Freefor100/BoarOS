@@ -119,7 +119,7 @@ flowchart LR
 
 ### 定向验证入口
 
-- **VMA 区间语义、事务与并发**：`make test-vma-riscv`、`make test-mmap-riscv`、`make test-brk-riscv`、`make test-io-sleep-riscv`
+- **VMA 区间语义、事务与并发**：`make test-vma-riscv`、`make test-root-init-riscv`、`make test-io-sleep-riscv`
 - **资源限额与系统调用对照**：`tests/host/mm-resource-limits.sh`、`make test-root-init-riscv`、`make test-diff-abi-riscv`、`make test-sqlite-wal-riscv`、`make test-riscv`
 
 </details>

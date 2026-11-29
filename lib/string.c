@@ -21,6 +21,26 @@ static inline __attribute__((always_inline)) void *copy_forward(
     if (((uintptr_t)input & (width - 1U)) == 0U) {
         memory_word *words_out = (memory_word *)(void *)output;
         const memory_word *words_in = (const memory_word *)(const void *)input;
+#if defined(__loongarch__)
+        /* 大块复制先读入八个字再写回，缩短源地址和目标地址交替切换的次数。 */
+        if (size >= 4096U) {
+            while (size >= 8U * width) {
+                memory_word a=words_in[0], b=words_in[1];
+                memory_word c=words_in[2], d=words_in[3];
+                memory_word e=words_in[4], f=words_in[5];
+                memory_word g=words_in[6], h=words_in[7];
+                __asm__ volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d),
+                    "+r"(e), "+r"(f), "+r"(g), "+r"(h) : : "memory");
+                words_out[0]=a; words_out[1]=b;
+                words_out[2]=c; words_out[3]=d;
+                words_out[4]=e; words_out[5]=f;
+                words_out[6]=g; words_out[7]=h;
+                words_out += 8;
+                words_in += 8;
+                size -= 8U * width;
+            }
+        }
+#endif
         while (size >= 4U * width) {
             memory_word a=words_in[0], b=words_in[1];
             memory_word c=words_in[2], d=words_in[3];

@@ -99,4 +99,3 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
 | `make run-riscv` / `make run-loongarch` | 无盘快速启动内核，检查早期引导与基础自检输出 |
 | `make debug-riscv` | 以 GDB 调试模式启动 RISC-V 虚拟机（暂停在入口等待调试器连接） |
 | `make test-riscv` / `make test-loongarch` | 运行对应架构的核心回归测试套件 |
-| `make prune-build` | 清理中间对象文件与临时测试镜像（保留交互根盘与已编译的工具缓存） |

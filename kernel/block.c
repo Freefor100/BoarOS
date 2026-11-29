@@ -232,6 +232,10 @@ enum kernel_block_status kernel_block_flush_through(struct kernel_block_device *
     }
     BLOCK_REQUEST(device);
     struct kernel_block_device *disk = physical(device);
+    /* A completed epoch is already durable. Later device work cannot
+     * invalidate it or require this caller to wait for the phase barrier. */
+    if (target && __atomic_load_n(&disk->flushed_writeback_epoch, __ATOMIC_ACQUIRE) >= target)
+        return KERNEL_BLOCK_STATUS_OK;
     KERNEL_LOCK_SCOPE(io); kernel_rwlock_write(&disk->phase_barrier, &io);
     KERNEL_LOCK_SCOPE(transfer);
     /* A device fence that owns aligned-write admission can share a

@@ -145,9 +145,6 @@ make test-sqlite-rollback-riscv test-sqlite-wal-riscv
 make test-sqlite-recovery-riscv test-sqlite-recovery-matrix-riscv
 make test-sqlite-wal-recovery-riscv test-sqlite-wal-recovery-matrix-riscv
 
-# 6. 预览并清理一次性运行目录与临时镜像（保留工具链、SDK 与活动 worktree）
-python3 tests/tools/prune-build.py
-make prune-build
 ```
 
 </details>
