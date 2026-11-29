@@ -145,6 +145,7 @@ struct kernel_vma_edit {
     uint64_t generation;
     uint64_t start;
     uint64_t end;
+    uint32_t first, last; /* Half-open descriptor interval at generation. */
     uint32_t permissions;
     uint32_t flags, flags_mask;
     enum kernel_vma_edit_kind kind;

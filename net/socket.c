@@ -4798,6 +4798,15 @@ int kernel_socket_accept_check(struct kernel_socket *socket)
 }
 
 static int socket_receive_empty(const struct kernel_socket *, int);
+static uint32_t socket_poll_locked(struct kernel_socket *, uint32_t);
+
+static int socket_receive_ready_locked(const struct kernel_socket *socket)
+{
+    return socket->read_request == 0 &&
+        (socket->listening || socket->packets_head != 0 ||
+         socket_receive_empty(socket, 0) != -KERNEL_EAGAIN);
+}
+
 #if BOAROS_USER_SMP
 static void tcp_owner_receive_before_wait(struct socket_tcp_owner *owner);
 #endif
@@ -4826,8 +4835,9 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
     for (;;) {
         SOCKET_ENDPOINT(state,socket);
         int ready = events == KERNEL_POLLIN && !socket->listening
-            ? kernel_socket_receive_ready(socket)
-            : (kernel_socket_poll(socket, 0) & (events | KERNEL_POLLERR | KERNEL_POLLHUP)) != 0;
+            ? socket_receive_ready_locked(socket)
+            : (socket_poll_locked(socket, UINT32_MAX) &
+               (events | KERNEL_POLLERR | KERNEL_POLLHUP)) != 0;
         if (request && request->peek_offset) {
             /* Already peeked bytes are still POLLIN, but cannot satisfy this
              * continuation. A consuming reader invalidates the peek cursor. */
@@ -4922,8 +4932,7 @@ static int socket_receive_empty(const struct kernel_socket *socket, int nonblock
 int kernel_socket_receive_ready(struct kernel_socket *socket)
 {
     SOCKET_ENDPOINT(saved,socket);
-    return socket->read_request == 0 &&
-        (socket->listening || socket->packets_head != 0 || socket_receive_empty(socket, 0) != -KERNEL_EAGAIN);
+    return socket_receive_ready_locked(socket);
 }
 
 static uint32_t packet_available(const struct socket_packet *packet)

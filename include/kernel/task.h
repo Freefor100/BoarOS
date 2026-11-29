@@ -149,11 +149,15 @@ enum kernel_task_status kernel_task_mm_borrow_mutable(
     struct kernel_task *task,
     struct kernel_mm **mm);
 
-/* The returned file table is borrowed and may be mutated by this syscall. */
+/* Borrow a file table and sample the descriptor allocation limit. */
 enum kernel_task_status kernel_task_files_borrow(
     struct kernel_task *task,
     struct kernel_files **files);
-/* Borrow both caller-owned resources for scalar I/O on an installed FD. */
+/* Borrow a file table without preparing to install a descriptor. */
+enum kernel_task_status kernel_task_existing_files_borrow(
+    struct kernel_task *task,
+    struct kernel_files **files);
+/* Borrow the table and address space for I/O on installed descriptors. */
 enum kernel_task_status kernel_task_file_io_borrow(
     struct kernel_task *,struct kernel_files **,struct kernel_mm **);
 /* Borrow the current user task's three pathname resources together. */

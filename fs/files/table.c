@@ -74,14 +74,16 @@ enum kernel_files_status kernel_files_ioctl(
     struct kernel_files *files, struct kernel_mm *mm, int64_t fd,
     uint64_t command, uint64_t argument, int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
     struct kernel_open_file_description *description = 0;
     if (!kernel_files_is_live(files) || !linux_result)
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     enum kernel_files_status status = kernel_files_pin_data(files, fd, &description,
                                                        linux_result);
     if (status != KERNEL_FILES_STATUS_OK || *linux_result) return status;
-    if (command==UINT32_C(0x5421)) { /* FIONBIO changes OFD state, not device configuration. */
+    bool socket_readable = command == KERNEL_FILES_FIONREAD &&
+        description->kind == KERNEL_OPEN_FILE_KIND_SOCKET;
+    KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !socket_readable);
+    if (command == KERNEL_FILES_FIONBIO) {
         int32_t on=0;size_t copied=0;
         if (kernel_copy_from_user(mm,&on,argument,sizeof(on),&copied) || copied!=sizeof(on))
             *linux_result=-KERNEL_EFAULT;
@@ -103,7 +105,7 @@ enum kernel_files_status kernel_files_ioctl(
             if (!set && !*linux_result && (kernel_copy_to_user(mm,argument,&flags,sizeof(flags),&copied) || copied!=sizeof(flags)))
                 *linux_result=-KERNEL_EFAULT;
         }
-    } else if (description->kind==KERNEL_OPEN_FILE_KIND_SOCKET && command==UINT32_C(0x541b)) {
+    } else if (socket_readable) {
         int32_t bytes=kernel_socket_readable_bytes(kernel_open_file_socket(description));
         if (bytes<0) *linux_result=bytes;
         else {
@@ -985,21 +987,26 @@ enum kernel_files_status kernel_files_open_boot_console(
 }
 
 /* 锁内摘下槽owner；所有后端、record lock和末引用处理留在锁外。 */
+static inline void clear_fd_slot_locked(struct kernel_files_record *record,
+    struct kernel_file_slot *slot, uint32_t fd)
+{
+    slot->description = 0;
+    if (slot->flags & KERNEL_FILES_FD_CLOEXEC) {
+        if (!record->statistics.close_on_exec_fds) __builtin_trap();
+        record->statistics.close_on_exec_fds--;
+    }
+    slot->flags = 0;
+    if (!record->statistics.current_open_fds) __builtin_trap();
+    record->statistics.current_open_fds--;
+    free_fd_locked(record, fd);
+}
+
 static struct kernel_open_file_description *detach_fd_locked(
     struct kernel_files *files, uint32_t fd)
 {
     struct kernel_file_slot *slot = &files->record->slots[fd];
     struct kernel_open_file_description *description = slot->description;
-    if (!description) return 0;
-    slot->description = 0;
-    if (slot->flags & KERNEL_FILES_FD_CLOEXEC) {
-        if (!files->record->statistics.close_on_exec_fds) __builtin_trap();
-        files->record->statistics.close_on_exec_fds--;
-    }
-    slot->flags = 0;
-    if (!files->record->statistics.current_open_fds) __builtin_trap();
-    files->record->statistics.current_open_fds--;
-    free_fd_locked(files->record, fd);
+    if (description) clear_fd_slot_locked(files->record, slot, fd);
     return description;
 }
 static enum kernel_files_status release_detached(
@@ -1389,14 +1396,17 @@ static enum kernel_files_status close_fd(
     struct kernel_open_file_description *description;
     {
         KERNEL_FILES_SCOPE(guard, files);
-        KERNEL_FILES_NOTE(files, close_calls, 1);
-        description = lookup_locked(files, fd);
+        struct kernel_files_record *record = files->record;
+        record->statistics.close_calls++;
+        struct kernel_file_slot *slot = (uint64_t)fd < record->statistics.capacity ?
+            &record->slots[fd] : NULL;
+        description = slot ? slot->description : NULL;
         if (!description || (!allow_ring && description->kind == KERNEL_OPEN_FILE_KIND_IO_URING)) {
-            KERNEL_FILES_NOTE(files, close_failures, 1);
+            record->statistics.close_failures++;
             *linux_result = -KERNEL_EBADF;
             return KERNEL_FILES_STATUS_OK;
         }
-        description = detach_fd_locked(files, (uint32_t)fd);
+        clear_fd_slot_locked(record, slot, (uint32_t)fd);
     }
     *linux_result = 0;
     return release_detached(files, description, 1, kernel_task_current());
