@@ -65,6 +65,7 @@ int __wrap_ext4_balloc_alloc_blocks(struct ext4_inode_ref *ref,ext4_fsblk_t goal
 }
 #endif
 
+static uint64_t failed_sector=UINT64_MAX;
 static uint64_t direct_partial_sector=UINT64_MAX;
 static unsigned direct_partial_writes;
 static struct fault_block disk;
@@ -105,6 +106,7 @@ static int dev_read(struct ext4_blockdev *b,void *p,uint64_t n,uint32_t c)
 static int dev_write(struct ext4_blockdev *b,const void *p,uint64_t n,uint32_t c)
 {
     (void)b;
+    if (n <= failed_sector && failed_sector - n < c) return EIO;
     if (checkpoint_watch_block) for (unsigned i=0;i<3;i++) {
         uint64_t sector=checkpoint_homes[i]*checkpoint_watch_block/512;
         if (n<=sector && sector<n+c) checkpoint_home_writes[i]++;
@@ -283,6 +285,69 @@ static void group_barrier(struct ext4_fs *fs, unsigned fault, unsigned persist)
     CHECK(fault_block_crash(&disk)==0);
     printf("group barrier: data and log body share precommit flush; fault=%u persist=%u\n",fault,persist);
 }
+static void group_join_checkpoint(struct ext4_fs *fs, unsigned cut)
+{
+    struct ext4_journal_runtime runtime = {.now_ns = group_clock};
+    CHECK(ext4_journal_group_enable("/", &runtime, 4*1024*1024) == EOK);
+    ext4_file old, next;
+    CHECK(!ext4_fopen(&old, "/file", "r+") && !ext4_fopen(&next, "/other", "r+"));
+    CHECK(!ext4_file_set_mode(&next, 0700) && !ext4_journal_group_drain("/"));
+    struct jbd_journal *journal = fs->jbd_journal;
+    for (unsigned i = 0; i < 7; i++) {
+        CHECK(!ext4_file_set_mode(&old, 0600+i));
+        CHECK(!ext4_journal_group_commit("/", true));
+        CHECK(journal->checkpoint_count == i+1);
+    }
+    CHECK(!ext4_file_set_mode(&next, 0755) && !jbd_journal_freeze(journal));
+    CHECK(jbd_journal_select_stage(journal, JBD_JOURNAL_COMMIT) == JBD_JOURNAL_COMMIT);
+    CHECK(journal->checkpoint_with_commit && journal->checkpoint_last && journal->committing);
+    CHECK(jbd_journal_select_stage(journal, JBD_JOURNAL_CHECKPOINT) == JBD_JOURNAL_IDLE);
+    uint64_t durable = journal->durable_sequence, checkpoint = journal->checkpoint_sequence;
+    uint64_t flushes = disk.flushes;
+    unsigned sectors = fs->bdev->lg_bsize / 512;
+    if (cut == 1) disk.fail_write = disk.writes + 1;
+    if (cut == 2) disk.fail_flush = flushes + 1;
+    if (cut == 3) failed_sector = journal->log_map[0] * sectors;
+    if (cut == 4) {
+        struct jbd_trans *tx = journal->committing;
+        uint32_t pos = tx->start_iblock + tx->alloc_blocks - 1;
+        if (pos >= jbd_get32(&journal->jbd_fs->sb, maxlen))
+            pos -= jbd_get32(&journal->jbd_fs->sb, maxlen) - journal->first;
+        failed_sector = journal->log_map[pos] * sectors;
+    }
+    if (cut >= 5) disk.fail_flush = flushes + 2;
+    int result = jbd_journal_submit(journal);
+    CHECK(result == (cut ? EIO : EOK));
+    CHECK(jbd_journal_retire(journal, result) == result);
+    if (!cut) {
+        CHECK(disk.flushes == flushes+2 && journal->checkpoint_count == 1);
+        CHECK(journal->durable_sequence == durable+1 && journal->checkpoint_sequence == durable);
+    } else {
+        CHECK(journal->durable_sequence == durable && journal->checkpoint_sequence == checkpoint);
+        CHECK(journal->checkpointing && journal->committing && journal->error == EIO);
+        if (cut >= 5) {
+            CHECK(disk.count == 2*sectors);
+            for (size_t i = disk.count; i; i--) {
+                bool tail = i <= sectors;
+                if ((tail && (cut == 6 || cut == 8)) || (!tail && (cut == 7 || cut == 8)))
+                    CHECK(!fault_block_persist(&disk, i-1));
+            }
+        }
+    }
+    CHECK(!fault_block_crash(&disk));
+}
+
+static void group_join_checkpoint_recover(struct ext4_fs *fs, unsigned cut)
+{
+    ext4_file file;
+    struct ext4_inode inode;
+    CHECK(!ext4_fopen(&file, "/file", "r") && !ext4_fraw_inode_fill(&file, &inode));
+    CHECK((ext4_inode_get_mode(&fs->sb, &inode) & 0777) == 0606 && !ext4_fclose(&file));
+    CHECK(!ext4_fopen(&file, "/other", "r") && !ext4_fraw_inode_fill(&file, &inode));
+    CHECK((ext4_inode_get_mode(&fs->sb, &inode) & 0777) == (!cut || cut >= 7 ? 0755 : 0700));
+    CHECK(!ext4_fclose(&file));
+}
+
 static void group_barrier_recovery(struct ext4_fs *fs)
 {
     CHECK(!fs->jbd_journal->error);
@@ -3988,6 +4053,8 @@ int main(int argc,char **argv)
     else if(!strcmp(argv[2],"allocation-locality"))allocation_locality_test(dev.fs);
     else if(!strcmp(argv[2],"group"))group_test(dev.fs);
     else if(!strcmp(argv[2],"group-log-payload"))group_log_payload(dev.fs);
+    else if(!strcmp(argv[2],"group-join-checkpoint")) {group_join_checkpoint(dev.fs,atoi(argv[3]));return 0;}
+    else if(!strcmp(argv[2],"group-join-checkpoint-recover")) group_join_checkpoint_recover(dev.fs,atoi(argv[3]));
     else if(!strcmp(argv[2],"group-independent")) {group_independent_progress(dev.fs,argc>3?strtoul(argv[3],NULL,10):0);return 0;}
     else if(!strcmp(argv[2],"group-independent-recovery"))group_independent_recovery(dev.fs,argc>3 && atoi(argv[3])>=10 && atoi(argv[3])<=13);
     else if(!strcmp(argv[2],"group-checkpoint-collapse")) {group_checkpoint_collapse(dev.fs,argc>3?strtoul(argv[3],NULL,10):0);return 0;}
