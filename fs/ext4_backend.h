@@ -71,6 +71,10 @@ struct lwext4_node {
     ext4_file file;
     struct ext4_timestamp times[3];
     int64_t relatime_due;
+    int64_t last_write_coarse_sec;
+    uint32_t last_write_coarse_nsec;
+    uint32_t last_write_epoch_gen;
+    uint32_t time_queried;
     uint64_t time_version[3];
     struct lwext4_node *dirty_next, **dirty_previous;
 #if BOAROS_MAX_CPUS > 1

@@ -920,6 +920,9 @@ uint64_t kernel_vfs_allocate_mount_id(void)
     return id;
 }
 
+#if BOAROS_MAX_CPUS == 1
+uint32_t kernel_vfs_reap_pending;
+#endif
 static struct kernel_vfs_instance *pending_instances, *retired_instances, *active_instances;
 static struct kernel_vfs_mount *retired_mount_trees;
 static void detach_retired_mount_tree(struct kernel_vfs_mount *);
@@ -1358,7 +1361,16 @@ void kernel_vfs_notify_close(const struct kernel_vfs_file *file,uint32_t mask,
     }
 }
 
-void kernel_vfs_notify_file(const struct kernel_vfs_file *file,uint32_t mask)
+#if defined(__riscv) || defined(__loongarch__)
+uint32_t kernel_vfs_notify_active_instances;
+
+void kernel_vfs_notify_file_slow(const struct kernel_vfs_file *file,uint32_t mask)
+{
+    notify_file_at(file,file?file->path:NULL,mask);
+}
+#endif
+
+void (kernel_vfs_notify_file)(const struct kernel_vfs_file *file,uint32_t mask)
 {
     notify_file_at(file,file?file->path:NULL,mask);
 }
@@ -1448,6 +1460,11 @@ static int drain_instances(int retry_failed)
                 *tail=take_ready_instances(&pending_instances);
                 retry_failed=0;
             }
+#if BOAROS_MAX_CPUS == 1
+            if (!__atomic_load_n(&retired_mount_trees,__ATOMIC_RELAXED) &&
+                !__atomic_load_n(&retired_instances,__ATOMIC_RELAXED))
+                __atomic_store_n(&kernel_vfs_reap_pending, 0U, __ATOMIC_RELEASE);
+#endif
         }
         if (!batch) break;
         while (batch) {
@@ -1513,6 +1530,9 @@ static int mount_release(struct kernel_vfs_mount *mount,struct kernel_vfs_instan
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         instance->cleanup_next=__atomic_load_n(&retired_instances,__ATOMIC_RELAXED);
         __atomic_store_n(&retired_instances,instance,__ATOMIC_RELEASE);instance->cleanup_queued=1;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_store_n(&kernel_vfs_reap_pending, 1U, __ATOMIC_RELEASE);
+#endif
     }
     return 0;
 }
@@ -2292,6 +2312,9 @@ void kernel_vfs_retire_mount_tree(struct kernel_vfs_mount *top)
     __atomic_store_n(&top->namespace_retiring,1,__ATOMIC_RELEASE);
     top->namespace_retirement_next=__atomic_load_n(&retired_mount_trees,__ATOMIC_RELAXED);
     __atomic_store_n(&retired_mount_trees,top,__ATOMIC_RELEASE);
+#if BOAROS_MAX_CPUS == 1
+    __atomic_store_n(&kernel_vfs_reap_pending, 1U, __ATOMIC_RELEASE);
+#endif
 }
 struct unmount_entry {
     struct kernel_vfs_mount *mount;
@@ -5391,6 +5414,62 @@ int kernel_vfs_pwrite_cached(struct kernel_vfs_file *file,uint64_t offset,
     return pwrite_source(file,offset,&source,size,written);
 }
 
+#if BOAROS_MAX_CPUS == 1
+bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *file, struct kernel_mm *mm,
+    uint64_t user_buffer, size_t count, uint64_t *offset_in_out, uint64_t fsize_limit,
+    bool *notify_dirty_out, struct kernel_page_cache **cache_out,
+    struct kernel_vfs_node **node_out)
+{
+    if (__builtin_expect(!file, 0)) return false;
+    struct kernel_vfs_node *node = file->private_data;
+    uint64_t file_bad = (uint64_t)(file->state != VFS_FILE_STATE_LIVE) |
+                        (uint64_t)(node == NULL) |
+                        (uint64_t)(file->write_lease == 0) |
+                        (uint64_t)((file->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG);
+    if (__builtin_expect(file_bad != 0U, 0)) return false;
+    struct kernel_vfs_instance *instance = node->instance;
+    const struct kernel_vfs_mount *mount = file->mount;
+    uint64_t node_bad = (uint64_t)((node->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG) |
+                        (uint64_t)(node->hugetlb != 0) |
+                        (uint64_t)(node->memory != 0) |
+                        (uint64_t)(instance == NULL) |
+                        (uint64_t)(mount == NULL);
+    if (__builtin_expect(node_bad != 0U, 0)) return false;
+    const struct kernel_vfs_backend *ops = instance->ops;
+    const struct kernel_vfs_instance *mount_instance = mount->private_data;
+    uint64_t state_bad = (uint64_t)(ops->copy_up != NULL) |
+                         (uint64_t)(ops->write_resident_ready == NULL) |
+                         (uint64_t)(mount_instance == NULL) |
+                         (uint64_t)(mount->read_only != 0) |
+                         (uint64_t)(kernel_rwlock_busy_locked(&node->write_operation.lock, 1) != 0) |
+                         (uint64_t)(kernel_rwlock_busy_locked(&node->io_lock, 1) != 0) |
+                         (uint64_t)((node->attributes & KERNEL_VFS_INODE_IMMUTABLE) != 0U) |
+                         (uint64_t)((node->file_seals & KERNEL_SEAL_WRITES) != 0U);
+    if (__builtin_expect(state_bad != 0U, 0)) return false;
+    uint64_t offset = *offset_in_out;
+    uint64_t mount_limit_bad = (uint64_t)(mount_instance->read_only != 0) |
+                               (uint64_t)((mount_instance->sync_flags & VFS_MS_SYNCHRONOUS) != 0U) |
+                               (uint64_t)(offset >= node->max_size) |
+                               (uint64_t)(count > node->max_size - offset);
+    if (__builtin_expect(mount_limit_bad != 0U, 0)) return false;
+    if (__builtin_expect(fsize_limit != UINT64_MAX, 0) &&
+        (offset >= fsize_limit || count > fsize_limit - offset))
+        return false;
+    if (__builtin_expect(!ops->write_resident_ready(node, offset, count), 0))
+        return false;
+    if (__builtin_expect(!kernel_page_cache_try_write_resident_user_irqs_off(instance->page_cache, node, offset,
+            mm, user_buffer, count, notify_dirty_out), 0))
+        return false;
+    if (__builtin_expect(offset + count > node->size, 0))
+        kernel_vfs_node_written(node, offset + count);
+    file->size = node->size;
+    *offset_in_out = offset + count;
+    *cache_out = instance->page_cache;
+    *node_out = node;
+    return true;
+}
+#endif
+
 int kernel_vfs_write_user_mode(struct kernel_vfs_file *file,struct kernel_mm *mm,
     const struct kernel_uaccess_iovec *iov,size_t iov_count,size_t count,
     uint64_t offset,int append,int direct,struct kernel_vfs_size_limit *limit,
@@ -7797,13 +7876,17 @@ static int vfs_create_raw(struct kernel_vfs_mount *mount,
 
 static inline struct kernel_vfs_instance *file_atime_instance(const struct kernel_vfs_file *file)
 {
-    if (!file || !file->mount) return NULL;
+    if (__builtin_expect(!file, 0)) return NULL;
     const struct kernel_vfs_mount *mount=file->mount;
+    if (__builtin_expect(!mount, 0)) return NULL;
     struct kernel_vfs_instance *instance=mount->private_data;
-    if (!instance || instance->read_only || mount->read_only) return NULL;
     uint8_t policy=__atomic_load_n(&mount->atime_policy,__ATOMIC_RELAXED);
-    if ((policy&VFS_ATIME_NONE) ||
-        ((policy&VFS_ATIME_NODIR) && (file->mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR))
+    uint64_t skip = (uint64_t)(instance == NULL) |
+                    (uint64_t)(mount->read_only != 0) |
+                    (uint64_t)((policy & VFS_ATIME_NONE) != 0U) |
+                    ((uint64_t)((policy & VFS_ATIME_NODIR) != 0U) &
+                     (uint64_t)((file->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR));
+    if (__builtin_expect(skip != 0U, 0) || __builtin_expect(instance->read_only != 0, 0))
         return NULL;
     return instance;
 }

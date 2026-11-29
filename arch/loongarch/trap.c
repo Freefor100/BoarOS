@@ -7,6 +7,7 @@
 #include <platform/loongarch_virt.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
+#include <kernel/vfs.h>
 #include <kernel/ptrace.h>
 #include <kernel/cpu.h>
 #include <kernel/tick.h>
@@ -55,6 +56,86 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
 #endif
     uint64_t code=(frame->estat>>16)&63;
     int user=(frame->prmd&3)==3;
+    if (__builtin_expect(((user != 0) & (code == 11U)) != 0, 1)) {
+        kernel_cpu_account_user_trap_begin();
+#if BOAROS_USER_SMP
+        kernel_cpu_current()->user_traps++;
+#endif
+        /* 用户陷入已切到所属内核栈且关闭中断；在此核对一次真实执行者。 */
+        struct kernel_task *caller=arch_current_thread_get();
+        if (__builtin_expect((((caller == NULL) | (frame->kernel_tp != (uintptr_t)caller) |
+                               (kernel_cpu_current()->current != caller)) != 0), 0))
+            la_virt_fatal("syscall owner");
+        if (__builtin_expect(__atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE) != NULL, 0) &&
+            !kernel_ptrace_syscall_enter(caller, frame)) return;
+        struct kernel_syscall_request request={.number=frame->regs[11],.user_sp=frame->regs[3],.instruction_pointer=frame->era+4,
+            .arguments={frame->regs[4],frame->regs[5],frame->regs[6],frame->regs[7],frame->regs[8],frame->regs[9]}};
+        struct kernel_syscall_result result;
+        if (__builtin_expect(kernel_syscall_dispatch(caller,&request,&result)!=KERNEL_SYSCALL_STATUS_OK, 0))
+            la_virt_fatal("syscall dispatch");
+        if (__builtin_expect((((result.action != KERNEL_SYSCALL_ACTION_RETURN) |
+                               (result.value == -KERNEL_ERESTARTSYS)) == 0), 1)) {
+            kernel_bpf_trace_exit(caller,request.number,result.value);
+            frame->regs[4]=(uint64_t)result.value; frame->era+=4;
+            if (__builtin_expect(caller->ptrace != NULL, 0))
+                kernel_ptrace_syscall_exit(caller,frame,request.number);
+            return;
+        }
+        switch (result.action) {
+        case KERNEL_SYSCALL_ACTION_EXIT_GROUP: kernel_user_group_exit(KERNEL_THREAD_EXIT_SYSCALL,result.value,0);
+        case KERNEL_SYSCALL_ACTION_EXIT: kernel_user_thread_exit(KERNEL_THREAD_EXIT_SYSCALL,result.value,0);
+        case KERNEL_SYSCALL_ACTION_YIELD:
+            if (kernel_scheduler_yield_current()!=KERNEL_SCHEDULER_STATUS_OK) la_virt_fatal("yield");
+            result.value=0; break;
+        case KERNEL_SYSCALL_ACTION_CLONE3:
+            if (kernel_clone3_current(frame,caller,&request,&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
+                la_virt_fatal("clone3");
+            break;
+        case KERNEL_SYSCALL_ACTION_CLONE:
+            /* LA syscall ABI 的 child_tid/TLS 顺序与通用 clone 接口相反。 */
+            if (arch_process_clone_current(frame,request.arguments[0],request.arguments[1],
+                request.arguments[2],request.arguments[4],request.arguments[3],request.arguments[2],NULL,0,-1,&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
+                la_virt_fatal("clone");
+            break;
+        case KERNEL_SYSCALL_ACTION_WAIT4:
+            if (kernel_scheduler_wait4_current((int32_t)request.arguments[0],request.arguments[1],
+                request.arguments[2],request.arguments[3],&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
+                la_virt_fatal("wait4");
+            break;
+        case KERNEL_SYSCALL_ACTION_WAITID:
+            if (kernel_scheduler_waitid_current((int32_t)request.arguments[0],
+                (int64_t)(int32_t)(uint32_t)request.arguments[1],request.arguments[2],
+                (uint32_t)request.arguments[3],request.arguments[4],&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
+                la_virt_fatal("waitid");
+            break;
+        case KERNEL_SYSCALL_ACTION_EXEC:
+            if (kernel_scheduler_exec_commit()!=KERNEL_SCHEDULER_STATUS_OK) la_virt_fatal("exec commit");
+            kernel_bpf_trace_exit(kernel_task_current(),request.number,0);
+            if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
+            return;
+        case KERNEL_SYSCALL_ACTION_SIGNAL_RETURN:
+            la_signal_restore_current(frame);
+            kernel_bpf_trace_exit(kernel_task_current(),frame->regs[11],(int64_t)frame->regs[4]);
+            if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
+            return;
+        case KERNEL_SYSCALL_ACTION_RETURN: case KERNEL_SYSCALL_ACTION_RETURN_FINAL: break;
+        default: la_virt_fatal("unsupported internal syscall action");
+        }
+        kernel_bpf_trace_exit(caller,request.number,result.value);
+        if (result.action!=KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value==-KERNEL_ERESTARTSYS) {
+            if(caller->ptrace) {
+                uint64_t argument=frame->regs[4];
+                frame->regs[4]=(uint64_t)result.value;frame->era+=4;
+                kernel_ptrace_syscall_exit(caller,frame,request.number);
+                if((int64_t)frame->regs[4]!=-KERNEL_ERESTARTSYS)return;
+                frame->regs[4]=argument;frame->era-=4;
+            }
+            kernel_signal_note_syscall_restart(caller); return;
+        }
+        frame->regs[4]=(uint64_t)result.value; frame->era+=4;
+        if(caller->ptrace)kernel_ptrace_syscall_exit(caller,frame,request.number);
+        return;
+    }
 #if BOAROS_USER_SMP
     if(user){kernel_cpu_current()->user_traps++;if(!code)kernel_cpu_current()->user_local_interrupts++;}
 #endif
@@ -131,72 +212,6 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
         if (status==KERNEL_MM_STATUS_BUS_FAULT) { fault(7,2,frame->badv);return; }
         la_virt_fatal("fault owner");
     }
-    if (user && code==11) {
-        /* 用户陷入已切到所属内核栈且关闭中断；在此核对一次真实执行者。 */
-        struct kernel_task *caller=arch_current_thread_get();
-        if(!caller || frame->kernel_tp!=(uintptr_t)caller ||
-           kernel_cpu_current()->current!=caller)la_virt_fatal("syscall owner");
-        if (__atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE) &&
-            !kernel_ptrace_syscall_enter(caller, frame)) return;
-        struct kernel_syscall_request request={.number=frame->regs[11],.user_sp=frame->regs[3],.instruction_pointer=frame->era+4};
-        for (unsigned i=0;i<6;i++) request.arguments[i]=frame->regs[4+i];
-        struct kernel_syscall_result result;
-        if (kernel_syscall_dispatch(caller,&request,&result)!=KERNEL_SYSCALL_STATUS_OK) la_virt_fatal("syscall dispatch");
-        switch (result.action) {
-        case KERNEL_SYSCALL_ACTION_EXIT_GROUP: kernel_user_group_exit(KERNEL_THREAD_EXIT_SYSCALL,result.value,0);
-        case KERNEL_SYSCALL_ACTION_EXIT: kernel_user_thread_exit(KERNEL_THREAD_EXIT_SYSCALL,result.value,0);
-        case KERNEL_SYSCALL_ACTION_YIELD:
-            if (kernel_scheduler_yield_current()!=KERNEL_SCHEDULER_STATUS_OK) la_virt_fatal("yield");
-            result.value=0; break;
-        case KERNEL_SYSCALL_ACTION_CLONE3:
-            if (kernel_clone3_current(frame,caller,&request,&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
-                la_virt_fatal("clone3");
-            break;
-        case KERNEL_SYSCALL_ACTION_CLONE:
-            /* LA syscall ABI 的 child_tid/TLS 顺序与通用 clone 接口相反。 */
-            if (arch_process_clone_current(frame,request.arguments[0],request.arguments[1],
-                request.arguments[2],request.arguments[4],request.arguments[3],request.arguments[2],NULL,0,-1,&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
-                la_virt_fatal("clone");
-            break;
-        case KERNEL_SYSCALL_ACTION_WAIT4:
-            if (kernel_scheduler_wait4_current((int32_t)request.arguments[0],request.arguments[1],
-                request.arguments[2],request.arguments[3],&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
-                la_virt_fatal("wait4");
-            break;
-        case KERNEL_SYSCALL_ACTION_WAITID:
-            if (kernel_scheduler_waitid_current((int32_t)request.arguments[0],
-                (int64_t)(int32_t)(uint32_t)request.arguments[1],request.arguments[2],
-                (uint32_t)request.arguments[3],request.arguments[4],&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
-                la_virt_fatal("waitid");
-            break;
-        case KERNEL_SYSCALL_ACTION_EXEC:
-            if (kernel_scheduler_exec_commit()!=KERNEL_SCHEDULER_STATUS_OK) la_virt_fatal("exec commit");
-            kernel_bpf_trace_exit(kernel_task_current(),request.number,0);
-            if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
-            return;
-        case KERNEL_SYSCALL_ACTION_SIGNAL_RETURN:
-            la_signal_restore_current(frame);
-            kernel_bpf_trace_exit(kernel_task_current(),frame->regs[11],(int64_t)frame->regs[4]);
-            if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
-            return;
-        case KERNEL_SYSCALL_ACTION_RETURN: case KERNEL_SYSCALL_ACTION_RETURN_FINAL: break;
-        default: la_virt_fatal("unsupported internal syscall action");
-        }
-        kernel_bpf_trace_exit(kernel_task_current(),request.number,result.value);
-        if (result.action!=KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value==-KERNEL_ERESTARTSYS) {
-            if(caller->ptrace) {
-                uint64_t argument=frame->regs[4];
-                frame->regs[4]=(uint64_t)result.value;frame->era+=4;
-                kernel_ptrace_syscall_exit(caller,frame,request.number);
-                if((int64_t)frame->regs[4]!=-KERNEL_ERESTARTSYS)return;
-                frame->regs[4]=argument;frame->era-=4;
-            }
-            kernel_signal_note_syscall_restart(kernel_task_current()); return;
-        }
-        frame->regs[4]=(uint64_t)result.value; frame->era+=4;
-        if(caller->ptrace)kernel_ptrace_syscall_exit(caller,frame,request.number);
-        return;
-    }
     if (user) {
         if(code==12) {
             struct kernel_mm *mm;uint32_t instruction;
@@ -230,6 +245,28 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
 void la_trap_return_prepare(struct arch_trap_frame *frame)
 {
     if ((frame->prmd&3)==3) {
+#if BOAROS_MAX_CPUS == 1
+        struct kernel_cpu *cpu = kernel_cpu_current();
+        struct kernel_task *task = cpu->current;
+        if (__builtin_expect(task != NULL, 1)) {
+            uint64_t work = (uint64_t)kernel_cpu_schedule_requested(cpu) |
+                (uint64_t)(task->arch.user_mode != 1U) |
+                (uintptr_t)__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) |
+                (uint64_t)task->rseq.pending |
+                task->set_tid_address |
+                (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, __ATOMIC_ACQUIRE) |
+                (uint64_t)__atomic_load_n(&kernel_mm_retired_sources_pending, __ATOMIC_ACQUIRE) |
+                (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, __ATOMIC_ACQUIRE) |
+                kernel_signal_has_user_return_work(task);
+            if (__builtin_expect(work == 0U, 1)) {
+                kernel_cpu_account_user_return();
+#if BOAROS_COST_DIAGNOSTICS
+                kernel_cost_user_return();
+#endif
+                return;
+            }
+        }
+#endif
         if(__atomic_load_n(&kernel_task_current()->ptrace,__ATOMIC_ACQUIRE))
             kernel_ptrace_user_return(kernel_task_current(),frame);
         for (;;) {

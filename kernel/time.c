@@ -26,7 +26,34 @@ static uint64_t time_boot_realtime_ns;
 static int rtc_available;
 static int32_t time_tai_offset;
 static uint64_t time_coarse_monotonic_ns;
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
+struct kernel_coarse_realtime_state kernel_coarse_realtime;
+#define coarse_realtime kernel_coarse_realtime
+#else
+static struct {
+    int64_t seconds;
+    uint32_t nanoseconds;
+    uint32_t epoch_gen;
+    uint32_t seq;
+} coarse_realtime;
+#endif
 static int32_t time_timezone[2];
+
+static void publish_coarse_realtime(uint64_t realtime_ns, uint32_t bump_epoch)
+{
+    int64_t sec = (int64_t)(realtime_ns / UINT64_C(1000000000));
+    uint32_t nsec = (uint32_t)(realtime_ns % UINT64_C(1000000000));
+    uint32_t seq = __atomic_load_n(&coarse_realtime.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&coarse_realtime.seq, seq + 1U, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    coarse_realtime.seconds = sec;
+    coarse_realtime.nanoseconds = nsec;
+    if (bump_epoch) {
+        uint32_t next_gen = coarse_realtime.epoch_gen + 1U;
+        coarse_realtime.epoch_gen = next_gen ? next_gen : 1U;
+    }
+    __atomic_store_n(&coarse_realtime.seq, seq + 2U, __ATOMIC_RELEASE);
+}
 static uint32_t time_sequence, time_disciplined;
 static struct kernel_clock_epoch time_epoch;
 /* Control fields are serialized by the clock-control mutex. */
@@ -202,8 +229,9 @@ enum kernel_time_status kernel_time_init(uint32_t timebase_frequency,
         KERNEL_TIME_NS_PER_SECOND;
     rtc_available = boot_realtime_ns != 0;
     time_boot_realtime_ns = rtc_available ? *boot_realtime_ns : 0;
-    __atomic_store_n(&time_coarse_monotonic_ns,
-        kernel_time_ticks_to_ns(arch_time_read()), __ATOMIC_RELAXED);
+    uint64_t init_mono = kernel_time_ticks_to_ns(arch_time_read());
+    __atomic_store_n(&time_coarse_monotonic_ns, init_mono, __ATOMIC_RELAXED);
+    publish_coarse_realtime(time_boot_realtime_ns + init_mono, 1U);
 #if KERNEL_HAS_VDSO_ELF
     {
         KERNEL_RAW_SCOPE(guard, &vvar_lock);
@@ -299,8 +327,41 @@ void kernel_time_update_coarse(void)
 #if KERNEL_HAS_VDSO_ELF
     KERNEL_RAW_SCOPE(guard, &vvar_lock);
     if (vvar) __atomic_store_n(&vvar->coarse_monotonic_ns, now, __ATOMIC_RELAXED);
-#endif
     __atomic_store_n(&time_coarse_monotonic_ns, now, __ATOMIC_RELAXED);
+    publish_coarse_realtime(__atomic_load_n(&time_boot_realtime_ns, __ATOMIC_RELAXED) + now, 0U);
+#else
+    __atomic_store_n(&time_coarse_monotonic_ns, now, __ATOMIC_RELAXED);
+    publish_coarse_realtime(__atomic_load_n(&time_boot_realtime_ns, __ATOMIC_RELAXED) + now, 0U);
+#endif
+}
+
+int kernel_time_coarse_realtime_split(int64_t *seconds, uint32_t *nanoseconds,
+                                      uint32_t *epoch_gen)
+{
+    if (!time_initialized) return 0;
+    for (;;) {
+#if BOAROS_MAX_CPUS == 1
+        uint32_t seq = __atomic_load_n(&coarse_realtime.seq, __ATOMIC_RELAXED);
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+#else
+        uint32_t seq = __atomic_load_n(&coarse_realtime.seq, __ATOMIC_ACQUIRE);
+#endif
+        if (seq & 1U) continue;
+        int64_t sec = coarse_realtime.seconds;
+        uint32_t nsec = coarse_realtime.nanoseconds;
+        uint32_t gen = coarse_realtime.epoch_gen;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+#else
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+        if (seq == __atomic_load_n(&coarse_realtime.seq, __ATOMIC_RELAXED)) {
+            *seconds = sec;
+            *nanoseconds = nsec;
+            if (epoch_gen) *epoch_gen = gen;
+            return 1;
+        }
+    }
 }
 
 uint64_t kernel_time_coarse_monotonic_ns(void)
@@ -492,6 +553,9 @@ static void begin_time_change(void)
 
 static void end_time_change(void)
 {
+    publish_coarse_realtime(
+        __atomic_load_n(&time_boot_realtime_ns, __ATOMIC_RELAXED) +
+        __atomic_load_n(&time_coarse_monotonic_ns, __ATOMIC_RELAXED), 1U);
 #if KERNEL_HAS_VDSO_ELF
     if (vvar) finish_vvar();
 #endif

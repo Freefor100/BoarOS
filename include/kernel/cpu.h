@@ -110,7 +110,9 @@ static inline int kernel_cpu_online(const struct kernel_cpu *cpu)
 static inline struct kernel_cpu *kernel_cpu_current(void)
 {
     struct kernel_cpu *cpu = arch_current_cpu_get();
+#if BOAROS_LOCK_DEBUG || (!defined(__riscv) && !defined(__loongarch__))
     if (!cpu || cpu->initialized != KERNEL_CPU_INITIALIZED) __builtin_trap();
+#endif
     return cpu;
 }
 

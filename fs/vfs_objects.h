@@ -260,6 +260,10 @@ struct kernel_vfs_backend {
     bool (*overwrite_mapped)(struct kernel_vfs_node *, uint64_t, size_t);
     /* The inode I/O writer keeps an accepted tail-block reservation live. */
     bool (*extend_reserved)(struct kernel_vfs_node *, uint64_t, size_t);
+    /* Optional UP fast-path readiness check (IRQs off, inode locks idle):
+     * backend healthy, killpriv/timestamps require no work, and range is
+     * already mapped or accepted in the tail reservation. */
+    bool (*write_resident_ready)(struct kernel_vfs_node *, uint64_t, size_t);
     void (*finish_reservation)(struct kernel_vfs_node *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);
     /* Accept while inode qualification still protects this mapping generation. */
     void (*accept_reservation)(struct kernel_vfs_node *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);
@@ -396,7 +400,7 @@ struct kernel_vfs_backend {
     /* Lock-free eligibility hint while the cache owns the entry. */
     bool (*writeback_small_candidate)(const struct kernel_vfs_node *);
     /* Under the inode read lock, choose a larger allocation transaction. */
-    bool (*writeback_growth)(struct kernel_vfs_node *, uint64_t start);
+    uint64_t (*writeback_size)(struct kernel_vfs_node *);
     /* Synchronous data-only submission; EOPNOTSUPP leaves bytes untouched. */
     int (*writeback_mapped)(struct kernel_vfs_node *, struct file_write_span *, size_t, bool try_only);
     /* Caller owns inode io_lock; positive result is the returned byte count. */

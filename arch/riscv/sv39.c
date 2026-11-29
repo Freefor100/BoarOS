@@ -1539,19 +1539,60 @@ enum riscv_sv39_status riscv_sv39_user_leaf_snapshot(const struct riscv_sv39_use
 { return riscv_sv39_user_leaf_probe(s,v,out,NULL); }
 
 #if BOAROS_MAX_CPUS == 1
+static inline uint64_t *resolve_user_base_leaf_slot(const struct riscv_sv39_user_space *space,
+    uint64_t address)
+{
+    if (__builtin_expect(!space, 0)) return NULL;
+    if (__builtin_expect(((address >= RISCV_SV39_USER_LIMIT) |
+                          (space->state != RISCV_SV39_USER_SPACE_LIVE)) != 0, 0))
+        return NULL;
+#if defined(__riscv)
+    if (__builtin_expect(space->allocator->access == riscv_direct_map_page_access, 1)) {
+        const uint64_t nonleaf_mask = ~RISCV_SV39_PTE_ALLOWED_MASK | RISCV_SV39_PTE_FLAGS_MASK;
+        const uint64_t max_pa = RISCV_DIRECT_MAP_SIZE - BOAROS_PAGE_SIZE;
+        uint64_t e2 = space->root_entries[(address >> 30U) & RISCV_SV39_INDEX_MASK];
+        uint64_t pa1 = entry_address(e2);
+        if (__builtin_expect((((e2 & nonleaf_mask) != RISCV_SV39_PTE_VALID) | (pa1 > max_pa)) != 0, 0))
+            return NULL;
+        uint64_t *l1 = (uint64_t *)(uintptr_t)(RISCV_DIRECT_MAP_BASE + pa1);
+        uint64_t e1 = l1[(address >> 21U) & RISCV_SV39_INDEX_MASK];
+        uint64_t pa0 = entry_address(e1);
+        if (__builtin_expect((((e1 & nonleaf_mask) != RISCV_SV39_PTE_VALID) | (pa0 > max_pa)) != 0, 0))
+            return NULL;
+        uint64_t *l0 = (uint64_t *)(uintptr_t)(RISCV_DIRECT_MAP_BASE + pa0);
+        return &l0[(address >> BOAROS_PAGE_SHIFT) & RISCV_SV39_INDEX_MASK];
+    }
+#endif
+    uint64_t *slot;
+    uint32_t order;
+    if (resolve_leaf_order(space, address, &slot, &order, NULL) || order) return NULL;
+    return slot;
+}
+
+static inline int fast_user_leaf_accessible(uint64_t entry, uint32_t access)
+{
+    const uint64_t base_mask = ~RISCV_SV39_PTE_ALLOWED_MASK |
+        RISCV_SV39_PTE_VALID | RISCV_SV39_PTE_USER | RISCV_SV39_PTE_READ |
+        RISCV_SV39_PTE_COW | RISCV_SV39_PTE_FILE;
+    if (access == RISCV_SV39_WRITE) {
+        return (entry & (base_mask | RISCV_SV39_PTE_WRITE)) ==
+            (RISCV_SV39_PTE_VALID | RISCV_SV39_PTE_USER |
+             RISCV_SV39_PTE_READ | RISCV_SV39_PTE_WRITE);
+    }
+    if ((entry & base_mask) ==
+        (RISCV_SV39_PTE_VALID | RISCV_SV39_PTE_USER | RISCV_SV39_PTE_READ))
+        return 1;
+    return (entry & RISCV_SV39_PTE_READ) != 0U && valid_user_leaf_entry(entry);
+}
+
 int riscv_sv39_user_accessible_page(const struct riscv_sv39_user_space *space,
     uint64_t address, uint32_t access, uint64_t *physical)
 {
-    uint64_t *slot;
-    uint32_t order;
-    if (resolve_leaf_order(space,address,&slot,&order,NULL) || order) return 0;
-    uint64_t required=RISCV_SV39_PTE_VALID |
-        (access==RISCV_SV39_WRITE ? RISCV_SV39_PTE_WRITE : RISCV_SV39_PTE_READ);
-    /* The walker checked the leaf format. An invalid protected entry can
-     * still own a page, but cannot supply bytes to this copy. */
-    uint64_t entry=*slot;
-    if ((entry&required)!=required) return 0;
-    *physical=entry_address(entry);
+    uint64_t *slot = resolve_user_base_leaf_slot(space, address);
+    if (!slot) return 0;
+    uint64_t entry = *slot;
+    if (!fast_user_leaf_accessible(entry, access)) return 0;
+    *physical = entry_address(entry);
     return 1;
 }
 
@@ -1559,20 +1600,17 @@ unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *sp
     uint64_t first, unsigned count, uint32_t access, uint64_t *physical)
 {
     if (first & BOAROS_PAGE_MASK) return 0;
-    const uint64_t permission=access==RISCV_SV39_WRITE ? RISCV_SV39_PTE_WRITE : RISCV_SV39_PTE_READ;
     unsigned done=0;
     while (done<count) {
         uint64_t address=first+(uint64_t)done*BOAROS_PAGE_SIZE;
-        uint64_t *slot;
-        uint32_t order;
-        if (resolve_leaf_order(space,address,&slot,&order,NULL) || order)
-            break;
+        uint64_t *slot = resolve_user_base_leaf_slot(space, address);
+        if (!slot) break;
         unsigned remaining=(RISCV_SV39_PAGE_SIZE_2M-
             (address & (RISCV_SV39_PAGE_SIZE_2M-1)))>>BOAROS_PAGE_SHIFT;
         if (remaining>count-done) remaining=count-done;
         for (unsigned i=0;i<remaining;i++) {
             uint64_t entry=slot[i];
-            if (!(entry & permission) || !valid_user_leaf_entry(entry))
+            if (!fast_user_leaf_accessible(entry, access))
                 return done;
             physical[done++]=entry_address(entry);
         }

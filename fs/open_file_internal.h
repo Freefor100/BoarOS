@@ -20,7 +20,7 @@ int kernel_open_file_control(const struct kernel_open_file_description *, int wr
     uint64_t *offset, char *buffer, size_t size, size_t *count);
 int kernel_open_file_try_seek_regular(struct kernel_open_file_description *, int64_t,
     bool relative, int64_t *result);
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1
 int kernel_open_file_try_seek_regular_irqs_off(struct kernel_open_file_description *,
     int64_t, bool relative, int64_t *result);
 #endif

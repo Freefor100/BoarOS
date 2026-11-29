@@ -205,7 +205,7 @@ int kernel_open_file_try_seek_regular(struct kernel_open_file_description *file,
     return seek_regular_if_idle(file, offset, relative, result);
 }
 
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1
 int kernel_open_file_try_seek_regular_irqs_off(struct kernel_open_file_description *file,
     int64_t offset, bool relative, int64_t *result)
 {

@@ -2278,6 +2278,7 @@ static int ext4_backend_set_times(struct kernel_vfs_file *file,
                                                     (uint32_t)times[i].nanoseconds};
     }
     struct lwext4_node *owner = (struct lwext4_node *)node;
+    __atomic_store_n(&owner->last_write_epoch_gen, 0U, __ATOMIC_RELEASE);
     if (can_defer_attribute_times(owner, adapter)) {
         int notify;
         {
@@ -2834,10 +2835,13 @@ static int time_access_needed(const struct lwext4_node *node, struct ext4_timest
 static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
     bool relatime_expired, bool nowait)
 {
-    if (!file || file->state != VFS_FILE_STATE_LIVE || !file->private_data) return;
+    if (__builtin_expect(!file, 0)) return;
     struct kernel_vfs_node *base = file->private_data;
+    if (__builtin_expect((((uint64_t)(file->state != VFS_FILE_STATE_LIVE) |
+                           (uint64_t)(base == NULL)) != 0U), 0))
+        return;
     struct lwext4_mount_adapter *adapter = lwext4_instance(base->instance);
-    if ((base->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG) {
+    if (__builtin_expect((base->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG, 0)) {
         if (nowait || base->instance->read_only || mount_error(adapter)) return;
         KERNEL_LOCK_SCOPE(mutation);
         if (!file->write_lease) kernel_vfs_mutation_lock(file->mount, &mutation);
@@ -2852,12 +2856,28 @@ static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
         return;
     }
     struct lwext4_node *node = (struct lwext4_node *)base;
-    if (node->noatime) return;
+    if (__builtin_expect(node->noatime != 0, 0)) return;
     struct ext4_timestamp now;
-    if (!(file->mount->atime_policy&VFS_ATIME_STRICT)) {
-        int64_t due=__atomic_load_n(&node->relatime_due,__ATOMIC_ACQUIRE);
-        if (due!=INT64_MIN && (!ext4_file_read_clock(lwext4_node_file(base),&now) ||
-            now.seconds<due)) return;
+    if (__builtin_expect(!(file->mount->atime_policy & VFS_ATIME_STRICT), 1)) {
+#if BOAROS_MAX_CPUS == 1
+        int64_t due = node->relatime_due;
+#else
+        int64_t due = __atomic_load_n(&node->relatime_due, __ATOMIC_ACQUIRE);
+#endif
+        if (__builtin_expect(due != INT64_MIN, 1)) {
+            if (__builtin_expect(ext4_file_uses_clock(lwext4_node_file(base), vfs_realtime), 1)) {
+                int64_t sec;
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
+                if (__builtin_expect(!kernel_time_coarse_realtime_seconds_up(&sec) || sec < due, 1))
+                    return;
+#else
+                uint32_t nsec;
+                if (!kernel_time_coarse_realtime_split(&sec, &nsec, NULL) || sec < due)
+                    return;
+#endif
+            } else if (!ext4_file_read_clock(lwext4_node_file(base),&now) ||
+                now.seconds<due) return;
+        }
     }
     /* Suppressed relatime reads do not mutate the mount. Recheck after taking
      * remount qualification: another reader may already have published atime. */
@@ -3038,11 +3058,43 @@ static int ext4_backend_killpriv(struct kernel_vfs_node *node,uint32_t mode)
 
 static int ext4_write_timestamps(struct kernel_vfs_node *node)
 {
-    int result = mount_error(lwext4_instance(node->instance));
+    struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
+    int result = mount_error(adapter);
     if (result) return lwext4_error(result);
+    struct lwext4_node *ext = (struct lwext4_node *)node;
+    ext4_file *file = lwext4_node_file(node);
+    if (ext4_file_uses_clock(file, vfs_realtime)) {
+        int64_t sec;
+        uint32_t nsec, gen;
+        if (!kernel_time_coarse_realtime_split(&sec, &nsec, &gen)) return 0;
+        if (!__atomic_load_n(&ext->time_queried, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&ext->last_write_epoch_gen, __ATOMIC_RELAXED) == gen &&
+            ext->last_write_coarse_sec == sec &&
+            ext->last_write_coarse_nsec == nsec &&
+            __atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) == INT64_MIN) {
+            return 0;
+        }
+        int notify;
+        {
+            TIMESTAMP_SCOPE(times, adapter);
+            bool queried = __atomic_load_n(&ext->time_queried, __ATOMIC_RELAXED) != 0;
+            struct ext4_timestamp now = {sec, nsec};
+            if ((queried ||
+                 __atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN) &&
+                !vfs_realtime(&now)) return 0;
+            notify = time_dirty_locked(ext, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
+            ext->last_write_coarse_sec = sec;
+            ext->last_write_coarse_nsec = nsec;
+            __atomic_store_n(&ext->last_write_epoch_gen, gen, __ATOMIC_RELEASE);
+            /* Consume only observations of the timestamp being replaced. */
+            if (queried) __atomic_store_n(&ext->time_queried, 0U, __ATOMIC_RELAXED);
+        }
+        time_notify(adapter, notify);
+        return 0;
+    }
     struct ext4_timestamp now;
-    if (ext4_file_read_clock(lwext4_node_file(node), &now))
-        time_dirty((struct lwext4_node *)node, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
+    if (ext4_file_read_clock(file, &now))
+        time_dirty(ext, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
     return 0;
 }
 
@@ -3076,6 +3128,13 @@ static __attribute__((noinline)) int read_inode_attributes(const struct kernel_v
     return 0;
 }
 
+static inline void snapshot_queried_times(struct lwext4_node *node,
+    struct ext4_timestamp times[3])
+{
+    memcpy(times, node->times, sizeof(node->times));
+    __atomic_store_n(&node->time_queried, 1U, __ATOMIC_RELEASE);
+}
+
 static int ext4_backend_stat(const struct kernel_vfs_file *file,
                      struct kernel_vfs_stat *stat)
 {
@@ -3101,7 +3160,7 @@ static int ext4_backend_stat(const struct kernel_vfs_file *file,
         epoch=live->metadata_epoch;
         if (live->metadata_seen==epoch) {
             *stat=live->metadata;cached=1;
-            if (regular) memcpy(times,live->times,sizeof(times));
+            if (regular) snapshot_queried_times(live, times);
         }
     }
     KERNEL_LOCK_SCOPE(inode_guard);
@@ -3115,7 +3174,7 @@ static int ext4_backend_stat(const struct kernel_vfs_file *file,
             if (!private && epoch==live->metadata_epoch) {
                 live->metadata=*stat;live->metadata_seen=epoch;
             }
-            if (regular) memcpy(times,live->times,sizeof(times));
+            if (regular) snapshot_queried_times(live, times);
         }
     }
     stat->dev=node->instance->device_id;
@@ -3582,15 +3641,15 @@ static bool ext4_backend_writeback_small_candidate(const struct kernel_vfs_node 
     return __atomic_load_n(&live->delalloc.fresh_extent,__ATOMIC_RELAXED);
 }
 
-static bool ext4_backend_writeback_growth(struct kernel_vfs_node *node, uint64_t start)
+static uint64_t ext4_backend_writeback_size(struct kernel_vfs_node *node)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
     struct jbd_journal *journal = adapter->device.fs->jbd_journal;
-    if (!journal || !journal->grouped || !adapter->interface.bwrite_batch) return false;
+    if (!journal || !journal->grouped || !adapter->interface.bwrite_batch) return UINT64_MAX;
     boaros_lwext4_state_read_lock(&adapter->backend_lock);
     uint64_t stored = ext4_fsize(lwext4_node_file(node));
     boaros_lwext4_state_unlock(&adapter->backend_lock);
-    return start >= stored;
+    return stored;
 }
 
 static int complete_data_result(struct lwext4_mount_adapter *adapter, int result)
@@ -3935,6 +3994,59 @@ static bool ext4_backend_overwrite_mapped(struct kernel_vfs_node *node, uint64_t
 { return ext4_file_overwrite_mapped(lwext4_node_file(node), offset, length); }
 static bool ext4_backend_extend_reserved(struct kernel_vfs_node *node, uint64_t offset, size_t length)
 { return ext4_file_extend_reserved(lwext4_node_file(node), offset, length); }
+#if BOAROS_MAX_CPUS == 1
+static bool ext4_backend_write_resident_ready(struct kernel_vfs_node *node, uint64_t offset, size_t length)
+{
+    struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
+    struct lwext4_node *ext = (struct lwext4_node *)node;
+    struct ext4_fs *fs = adapter->device.fs;
+    uint64_t head_bad = (uint64_t)(node->instance->quiescing != 0) |
+                        (uint64_t)(adapter->mount_error != 0) |
+                        (uint64_t)(fs == NULL) |
+                        (uint64_t)(ext->capability_absent == 0) |
+                        (uint64_t)((node->mode & 06000U) != 0U);
+    if (__builtin_expect(head_bad != 0U, 0)) return false;
+    struct jbd_journal *journal = fs->jbd_journal;
+    uint64_t fs_bad = (uint64_t)(journal == NULL) |
+                      (uint64_t)(fs->read_only != 0) |
+                      (uint64_t)(kernel_io_context_inline()->ext4_operations != NULL);
+    if (__builtin_expect(fs_bad != 0U, 0)) return false;
+    if (__builtin_expect(journal->error != 0, 0)) return false;
+    ext4_file *file = lwext4_node_file(node);
+    if (__builtin_expect(!ext4_file_uses_clock(file, vfs_realtime), 0))
+        return false;
+    int64_t sec;
+    uint32_t nsec, gen;
+#if defined(__riscv) || defined(__loongarch__)
+    if (__builtin_expect(kernel_time_coarse_realtime_irqs_off(&sec, &nsec, &gen) != 0, 1)) {
+#else
+    if (kernel_time_coarse_realtime_split(&sec, &nsec, &gen)) {
+#endif
+        uint64_t time_dirty = (uint64_t)(ext->time_queried != 0) |
+                              (uint64_t)(ext->last_write_epoch_gen ^ gen) |
+                              (uint64_t)(ext->last_write_coarse_sec ^ sec) |
+                              (uint64_t)(ext->last_write_coarse_nsec ^ nsec) |
+                              (uint64_t)(ext->relatime_due != INT64_MIN);
+        if (__builtin_expect(time_dirty != 0U, 0))
+            return false;
+    }
+    uint64_t current_size = node->size;
+    if (__builtin_expect((((uint64_t)(offset > current_size) |
+                           (uint64_t)(length > current_size - offset)) == 0U), 1)) {
+        const struct ext4_delalloc *da = &ext->delalloc;
+        uint64_t block = fs->bdev->lg_bsize;
+        uint64_t end = da->mapped_end * block;
+        uint64_t map_bad = (uint64_t)(da->mapped_end == 0U) |
+                           (uint64_t)(offset < da->mapped_first * block) |
+                           (uint64_t)(offset > end) |
+                           (uint64_t)(length > end - offset);
+        return map_bad == 0U;
+    }
+    if (offset == current_size)
+        return ext4_file_extend_reserved(file, offset, length);
+    return false;
+}
+#endif
 static void ext4_backend_finish_reservation(struct kernel_vfs_node *node,struct file_write_reservation *ticket,uint64_t start,uint64_t end)
 { ext4_file_finish_reservation(lwext4_node_file(node),ticket,start,end); }
 static int ext4_backend_complete_write(struct kernel_vfs_node *node)
@@ -4156,6 +4268,9 @@ static void initialize_backend(void)
     ops->reserve_write = ext4_backend_reserve_write;
     ops->overwrite_mapped = ext4_backend_overwrite_mapped;
     ops->extend_reserved = ext4_backend_extend_reserved;
+#if BOAROS_MAX_CPUS == 1
+    ops->write_resident_ready = ext4_backend_write_resident_ready;
+#endif
     ops->finish_reservation = ext4_backend_finish_reservation;
     ops->finish_full_reservation = ext4_finish_full_reservation;
     ops->accept_reservation = ext4_backend_accept_reservation;
@@ -4217,7 +4332,7 @@ static void initialize_backend(void)
     ops->writeback_files = ext4_backend_writeback_files;
     ops->writeback_small_candidate = ext4_backend_writeback_small_candidate;
     ops->writeback_mapped = ext4_backend_writeback_mapped;
-    ops->writeback_growth = ext4_backend_writeback_growth;
+    ops->writeback_size = ext4_backend_writeback_size;
     ops->complete_data_detached = ext4_backend_complete_data_detached;
     ops->direct_io = ext4_backend_direct_io;
     ops->direct_alignment = ext4_backend_direct_alignment;

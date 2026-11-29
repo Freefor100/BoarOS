@@ -230,6 +230,26 @@ void scheduler_task_cpu_time_locked(const struct kernel_task *task,uint64_t *use
     *user=__atomic_load_n(&task->usage.user_ns,__ATOMIC_RELAXED);
     *system=__atomic_load_n(&task->usage.kernel_ns,__ATOMIC_RELAXED);
 }
+void kernel_cpu_account_user_trap_begin(void)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    struct kernel_task *task = cpu->accounting_owner;
+    if (__builtin_expect(!task, 0)) {
+        if (!accounting_initialize(cpu)) return;
+        task = cpu->accounting_owner;
+    }
+    accounting_write_begin(cpu);
+    uint64_t now = accounting_counter();
+    uint64_t started = __atomic_load_n(&cpu->accounting_started_ticks, __ATOMIC_RELAXED);
+    if (__builtin_expect(now < started, 0)) __builtin_trap();
+    uint64_t elapsed = now - started;
+    uint64_t is_nice = -(uint64_t)(task->accounting_mode == ACCOUNT_NICE);
+    accounting_add(&cpu->accounting_nice_ticks, elapsed & is_nice);
+    accounting_add(&cpu->accounting_user_ticks, elapsed & ~is_nice);
+    __atomic_store_n(&cpu->accounting_started_ticks, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&task->accounting_mode, ACCOUNT_KERNEL, __ATOMIC_RELAXED);
+    accounting_write_end(cpu);
+}
 void kernel_cpu_account_trap_begin(struct kernel_cpu_account_scope *scope,int user,int interrupt)
 {
     scope->task=0;
@@ -266,13 +286,21 @@ void kernel_cpu_account_interrupt_end(struct kernel_cpu_account_scope *scope)
 void kernel_cpu_account_user_return(void)
 {
     struct kernel_cpu *cpu=kernel_cpu_current();
-    if (!cpu->accounting_owner && !accounting_initialize(cpu)) __builtin_trap();
-    accounting_write_begin(cpu);
-    account_interval(cpu, accounting_counter(), &cpu->accounting_kernel_ticks);
     struct kernel_task *task = cpu->accounting_owner;
+    if (__builtin_expect(!task, 0)) {
+        if (!accounting_initialize(cpu)) __builtin_trap();
+        task = cpu->accounting_owner;
+    }
+    accounting_write_begin(cpu);
+    uint64_t now = accounting_counter();
+    uint64_t started = __atomic_load_n(&cpu->accounting_started_ticks, __ATOMIC_RELAXED);
+    if (__builtin_expect(now < started, 0)) __builtin_trap();
+    accounting_add(&cpu->accounting_kernel_ticks, now - started);
+    __atomic_store_n(&cpu->accounting_started_ticks, now, __ATOMIC_RELAXED);
     /* Only the published nice value determines this user-time bucket. */
     uint64_t priority = __atomic_load_n(&task->scheduling.execution_priority, __ATOMIC_RELAXED);
-    uint32_t mode = (int32_t)(priority >> 32) > 0 ? ACCOUNT_NICE : ACCOUNT_USER;
+    _Static_assert(ACCOUNT_NICE - ACCOUNT_USER == 2, "branchless nice mode offset");
+    uint32_t mode = ACCOUNT_USER + ((uint32_t)((int32_t)(priority >> 32) > 0) << 1);
     __atomic_store_n(&task->accounting_mode, mode, __ATOMIC_RELAXED);
     accounting_write_end(cpu);
 }

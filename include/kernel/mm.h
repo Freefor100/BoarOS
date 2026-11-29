@@ -79,6 +79,9 @@ enum kernel_mm_status kernel_mm_flush_instructions(struct kernel_mm *, int local
 unsigned kernel_mm_membarrier_registrations(const struct kernel_mm *);
 void kernel_mm_membarrier_register(struct kernel_mm *, unsigned);
 unsigned kernel_mm_membarrier_active(const struct kernel_mm *);
+#if BOAROS_MAX_CPUS == 1
+extern uint32_t kernel_mm_retired_sources_pending;
+#endif
 enum kernel_mm_status kernel_mm_check_files_domain(const struct kernel_mm *, const struct kernel_heap *);
 
 struct kernel_mm_mapping {
@@ -153,6 +156,8 @@ struct kernel_mm_copy_source_page {
 /* The caller holds each cache source until return. */
 unsigned kernel_mm_copy_cache_to_ready_user_pages(const struct kernel_mm *, uint64_t address,
     const struct kernel_mm_copy_source_page *, unsigned count);
+bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *, uint64_t address,
+    const struct kernel_mm_copy_source_page *, unsigned count);
 #endif
 
 #if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
@@ -164,6 +169,8 @@ bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *, uint64_t add
     void *destination);
 /* Resident writable base pages, excluding shared file-write aliases. */
 unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *, uint64_t first,
+    const void *const *source, unsigned count);
+bool kernel_mm_copy_to_ready_user_pages_exact(struct kernel_mm *, uint64_t first,
     const void *const *source, unsigned count);
 /* Copy complete cache pages to a missing, writable shared-anonymous prefix. */
 unsigned kernel_mm_copy_to_missing_anon_pages(struct kernel_mm *, uint64_t first,

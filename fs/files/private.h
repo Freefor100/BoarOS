@@ -62,7 +62,7 @@ enum kernel_files_status kernel_files_release_io(struct kernel_files *,
     struct kernel_open_file_description **, enum kernel_files_status);
 enum kernel_files_status kernel_files_pipe_result(int64_t bytes,unsigned broken);
 int kernel_files_description_writable(const struct kernel_open_file_description *);
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1
 bool kernel_files_try_seek_regular(struct kernel_files *, int64_t fd, int64_t offset,
     bool relative, int64_t *result);
 #endif

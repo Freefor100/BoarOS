@@ -214,6 +214,7 @@ int ext4_mount_setup_inode_observer(const char *mount_point,
 int ext4_mount_setup_clock(const char *mount_point, ext4_clock_read clock);
 /* Read the mount clock without inode lookup or a metadata transaction. */
 bool ext4_file_read_clock(const ext4_file *file, struct ext4_timestamp *now);
+bool ext4_file_uses_clock(const ext4_file *file, ext4_clock_read clock);
 int ext4_file_touch(ext4_file *file, unsigned int fields);
 /* Pure relatime query under a shared mount gate. A true result grants no
  * mutation right: reacquire exclusive ownership and recheck before updating. */

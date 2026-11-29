@@ -3055,12 +3055,17 @@ void kernel_user_thread_exit(
 struct kernel_task *kernel_task_current(void)
 {
     if (scheduler.initialized != KERNEL_SCHEDULER_INITIALIZED) return 0;
+#if BOAROS_MAX_CPUS == 1
+    struct kernel_task *current = kernel_cpu_current()->current;
+    return arch_current_thread_get() == current ? current : 0;
+#else
     /* CPU字段只在短IRQ区借用；返回任务自身的稳定owner，而非CPU记录借用。 */
     uintptr_t irq = arch_interrupt_save();
     struct kernel_task *current = kernel_cpu_current()->current;
     if (arch_current_thread_get() != current) current = 0;
     arch_interrupt_restore(irq);
     return current;
+#endif
 }
 
 enum kernel_task_status kernel_task_set_tid_address(
@@ -3357,9 +3362,23 @@ enum kernel_task_status kernel_task_mm_borrow_mutable(
     return KERNEL_TASK_STATUS_OK;
 }
 
-enum kernel_task_status validate_task_resource_borrow(
+static inline enum kernel_task_status validate_task_resource_borrow_inline(
     const struct kernel_task *task)
 {
+    uint64_t bad = (uint64_t)(task != kernel_cpu_current()->current) |
+        (uint64_t)(task->magic != KERNEL_THREAD_MAGIC) |
+        (uint64_t)(task->state != KERNEL_THREAD_STATE_RUNNING) |
+        (uint64_t)(task->arch.user_mode != 1U) |
+        (uint64_t)(task->files.state != KERNEL_FILES_LIVE) |
+        (uint64_t)(task->files.record == NULL) |
+        (uint64_t)(task->files.heap == NULL) |
+        (uint64_t)(task->fs.state != KERNEL_FS_CONTEXT_LIVE) |
+        (uint64_t)(task->fs.heap == NULL) |
+        (uint64_t)(task->fs.record == NULL) |
+        (uint64_t)(task->fs.namespace == NULL);
+    if (__builtin_expect(bad == 0U, 1)) {
+        return KERNEL_TASK_STATUS_OK;
+    }
     if (task != kernel_cpu_current()->current ||
         task->magic != KERNEL_THREAD_MAGIC ||
         task->state != KERNEL_THREAD_STATE_RUNNING ||
@@ -3370,11 +3389,13 @@ enum kernel_task_status validate_task_resource_borrow(
         task->fs.state == KERNEL_FS_CONTEXT_EMPTY) {
         return KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE;
     }
-    if (!kernel_files_is_live(&task->files) ||
-        !kernel_fs_context_is_live(&task->fs)) {
-        return KERNEL_TASK_STATUS_STATE;
-    }
-    return KERNEL_TASK_STATUS_OK;
+    return KERNEL_TASK_STATUS_STATE;
+}
+
+enum kernel_task_status validate_task_resource_borrow(
+    const struct kernel_task *task)
+{
+    return validate_task_resource_borrow_inline(task);
 }
 
 int kernel_task_has_user_context(const struct kernel_task *task)
@@ -3402,7 +3423,7 @@ enum kernel_task_status kernel_task_files_borrow(
         return KERNEL_TASK_STATUS_OK;
     }
 #endif
-    status = validate_task_resource_borrow(task);
+    status = validate_task_resource_borrow_inline(task);
     if (status != KERNEL_TASK_STATUS_OK) {
         return status;
     }
@@ -3422,7 +3443,7 @@ enum kernel_task_status kernel_task_file_io_borrow(
         return status ? status : kernel_task_mm_borrow_mutable(task,mm);
     }
 #endif
-    enum kernel_task_status status=validate_task_resource_borrow(task);
+    enum kernel_task_status status=validate_task_resource_borrow_inline(task);
     if (status) return status;
     if (task->mm.state!=KERNEL_MM_LIVE) return KERNEL_TASK_STATUS_STATE;
     /* This operation does not reserve a descriptor. The allocation limit is
@@ -3437,7 +3458,7 @@ enum kernel_task_status kernel_task_file_path_borrow(struct kernel_task *task,
     bool allocates_fd)
 {
     if (!task || !files || !fs || !mm) return KERNEL_TASK_STATUS_INVALID_ARGUMENT;
-    enum kernel_task_status status=validate_task_resource_borrow(task);
+    enum kernel_task_status status=validate_task_resource_borrow_inline(task);
     if (status) return status;
     if (task->mm.state!=KERNEL_MM_LIVE) return KERNEL_TASK_STATUS_STATE;
     if (allocates_fd) task->files.nofile_limit=(uint32_t)__atomic_load_n(

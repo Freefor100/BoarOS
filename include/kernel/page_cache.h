@@ -199,6 +199,12 @@ struct kernel_mm;
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     uint64_t position, struct kernel_mm *, uint64_t address,
     size_t length);
+#if defined(__riscv) || defined(__loongarch__)
+/* The caller keeps preemption disabled on UP across the full page-aligned copy. */
+size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backing,
+    uint64_t position, struct kernel_mm *, uint64_t address,
+    size_t length);
+#endif
 #endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
 /* Borrow only the demand page. Optional neighbours share its disk submission. */

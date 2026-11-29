@@ -2490,6 +2490,14 @@ bool ext4_file_read_clock(const ext4_file *file, struct ext4_timestamp *now)
         file->mp->clock(now);
 }
 
+bool ext4_file_uses_clock(const ext4_file *file, ext4_clock_read clock)
+{
+    if (__builtin_expect(!file, 0)) return false;
+    const struct ext4_mountpoint *mp = file->mp;
+    if (__builtin_expect(!mp, 0)) return false;
+    return (((uint64_t)(!mp->mounted) | (uint64_t)(mp->clock != clock)) == 0U);
+}
+
 int ext4_mount_setup_inode_observer(const char *mount_point,
                                   const struct ext4_inode_observer *observer)
 {
