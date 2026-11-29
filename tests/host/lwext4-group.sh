@@ -28,6 +28,16 @@ for block in 1024 4096; do
     "$work/probe" "$work/disk.img" seed
     "$work/probe" "$work/disk.img" operation-context
     cp "$work/disk.img" "$work/base.img"
+    if [ -z "${GROUP_TEST_CASE:-}" ] || [ "$GROUP_TEST_CASE" = join-checkpoint ]; then
+        for cut in 0 1 2 3 4 5 6 7 8; do
+            cp "$work/base.img" "$work/join.img"
+            "$work/probe" "$work/join.img" group-join-checkpoint "$cut"
+            "$work/probe" "$work/join.img" group-join-checkpoint-recover "$cut"
+            e2fsck -fn "$work/join.img" > "$work/fsck.log" 2>&1 || { cat "$work/fsck.log" >&2; exit 1; }
+        done
+        printf 'PASS: shared checkpoint and commit barriers, recovery cuts 0-8, block=%s\n' "$block"
+        [ "${GROUP_TEST_CASE:-}" != join-checkpoint ] || continue
+    fi
     if [ "${GROUP_TEST_CASE:-}" != ordered-release ]; then
         cp "$work/base.img" "$work/placement.img"
         "$work/probe" "$work/placement.img" group-recycled-placement

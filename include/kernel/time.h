@@ -88,6 +88,34 @@ void kernel_time_update_coarse(void);
 uint64_t kernel_time_coarse_monotonic_ns(void);
 uint64_t kernel_time_coarse_realtime_ns(void);
 uint64_t kernel_time_coarse_resolution_ns(void);
+int kernel_time_coarse_realtime_split(int64_t *seconds, uint32_t *nanoseconds,
+                                      uint32_t *epoch_gen);
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
+struct kernel_coarse_realtime_state {
+    int64_t seconds;
+    uint32_t nanoseconds;
+    uint32_t epoch_gen;
+    uint32_t seq;
+};
+extern struct kernel_coarse_realtime_state kernel_coarse_realtime;
+static inline __attribute__((always_inline)) int kernel_time_coarse_realtime_irqs_off(
+    int64_t *seconds, uint32_t *nanoseconds, uint32_t *epoch_gen)
+{
+    uint32_t gen = kernel_coarse_realtime.epoch_gen;
+    if (__builtin_expect(!gen, 0)) return 0;
+    *seconds = kernel_coarse_realtime.seconds;
+    *nanoseconds = kernel_coarse_realtime.nanoseconds;
+    if (epoch_gen) *epoch_gen = gen;
+    return 1;
+}
+static inline __attribute__((always_inline)) int kernel_time_coarse_realtime_seconds_up(
+    int64_t *seconds)
+{
+    if (__builtin_expect(!kernel_coarse_realtime.epoch_gen, 0)) return 0;
+    *seconds = __atomic_load_n(&kernel_coarse_realtime.seconds, __ATOMIC_RELAXED);
+    return 1;
+}
+#endif
 
 /* Converts time-counter ticks to nanoseconds (0 before init). */
 uint64_t kernel_time_ticks_to_ns(uint64_t ticks);

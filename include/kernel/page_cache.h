@@ -193,6 +193,19 @@ struct kernel_page_cache_read_page {
 enum kernel_page_cache_status kernel_page_cache_get_batch(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, int no_reuse);
+#if BOAROS_MAX_CPUS == 1
+struct kernel_mm;
+/* The caller keeps local interrupts masked through the copy. */
+size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
+    uint64_t position, struct kernel_mm *, uint64_t address,
+    size_t length);
+#if defined(__riscv) || defined(__loongarch__)
+/* The caller keeps preemption disabled on UP across the full page-aligned copy. */
+size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backing,
+    uint64_t position, struct kernel_mm *, uint64_t address,
+    size_t length);
+#endif
+#endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
 /* Borrow only the demand page. Optional neighbours share its disk submission. */
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
@@ -216,6 +229,11 @@ void kernel_page_cache_forget_node(struct kernel_page_cache *,
     struct kernel_vfs_node *);
 /* The successful batch entry keeps the mapped payload alive until put. */
 const void *kernel_page_cache_read_data(const struct kernel_page_cache_read_page *);
+#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+/* Collect the full-page prefix while the caller holds the cache borrows. */
+unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_page *,
+    const void **data, unsigned count);
+#endif
 
 /* A successful lookup also returns an owned physical-page reference. */
 enum kernel_page_cache_status kernel_page_cache_lookup_nowait(
@@ -327,7 +345,7 @@ void kernel_page_cache_wait_range(struct kernel_page_cache *, struct kernel_vfs_
  * 调用者持有这些资格并等待所有窗口结束。 */
 int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *,
     struct kernel_vfs_node *, uint64_t start, uint64_t end,
-    const struct kernel_lock_guard *borrowed, bool data_only);
+    const struct kernel_lock_guard *borrowed, bool prefer_mapped_for_sync);
 /* Caller owns the inode mutation lock. Growth only touches the cached old
  * EOF tail; shrink follows mapping invalidation and removes out-of-range pages. */
 void kernel_page_cache_truncate(struct kernel_page_cache *cache,

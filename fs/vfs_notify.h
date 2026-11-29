@@ -28,6 +28,21 @@ struct kernel_vfs_notify_ops {
 
 void kernel_vfs_notify_create(struct kernel_vfs_path *, const char *);
 void kernel_vfs_notify_file(const struct kernel_vfs_file *, uint32_t);
+#if defined(__riscv) || defined(__loongarch__)
+extern uint32_t kernel_vfs_notify_active_instances;
+void kernel_vfs_notify_file_slow(const struct kernel_vfs_file *, uint32_t);
+static inline __attribute__((always_inline)) void kernel_vfs_notify_file_fast(
+    const struct kernel_vfs_file *file, uint32_t mask)
+{
+#if BOAROS_MAX_CPUS == 1
+    if (__builtin_expect(__atomic_load_n(&kernel_vfs_notify_active_instances, __ATOMIC_RELAXED) != 0U, 0))
+#else
+    if (__builtin_expect(__atomic_load_n(&kernel_vfs_notify_active_instances, __ATOMIC_ACQUIRE) != 0U, 0))
+#endif
+        kernel_vfs_notify_file_slow(file, mask);
+}
+#define kernel_vfs_notify_file(file, mask) kernel_vfs_notify_file_fast((file), (mask))
+#endif
 void kernel_vfs_notify_open(const struct kernel_vfs_file *, struct kernel_vfs_path **, uint32_t mask);
 void kernel_vfs_notify_close(const struct kernel_vfs_file *, uint32_t, struct kernel_vfs_path **);
 int kernel_vfs_fanotify_permission(const struct kernel_vfs_file *, uint32_t, uint8_t *track_access);

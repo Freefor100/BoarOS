@@ -25,6 +25,9 @@
 #include <kernel/vfs.h>
 #include <kernel/tmpfs.h>
 #include <arch/elf.h>
+#if defined(__riscv)
+#include <arch/riscv/direct_map.h>
+#endif
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 #include <arch/riscv/uaccess.h>
 #endif
@@ -216,6 +219,7 @@ struct kernel_mm_record {
     size_t resident_capacity;
     size_t resident_count;
     unsigned resident_bucket_shift;
+    unsigned alias_resident_count;
     uint64_t private_read_window_end, private_read_window_generation;
     struct kernel_mm_elf_source *elf_sources;
     _Atomic(struct kernel_mm_elf_source *) retired_elf_sources;
@@ -841,7 +845,10 @@ static void publish_file_resident(struct kernel_mm_record *record,
                                    struct mm_file_resident *page)
 {
     struct mm_file_alias_resident *shared = file_alias_resident(page);
-    if (shared) shared->record = record;
+    if (shared) {
+        shared->record = record;
+        record->alias_resident_count++;
+    }
     if (record->resident_count >= record->resident_capacity) __builtin_trap();
     size_t index = file_resident_bucket(page->address, record->resident_bucket_shift);
 #if BOAROS_LOCK_DEBUG
@@ -959,6 +966,7 @@ static void unlink_file_resident(struct kernel_mm_record *record,
     struct mm_file_resident *page = *link;
     *link = page->hash_next;
     record->resident_count--;
+    if (file_alias_resident(page)) record->alias_resident_count--;
     *page->previous = page->next;
     if (page->next) page->next->previous = page->previous;
     page->previous = 0;
@@ -1282,6 +1290,10 @@ static void drain_file_registrations(struct kernel_mm_record *record,
     }
 }
 
+#if BOAROS_MAX_CPUS == 1
+uint32_t kernel_mm_retired_sources_pending;
+#endif
+
 /* Keep busy retired nodes published while holding MM write qualification.
  * Their last borrower may return without that qualification (self-pin try),
  * so a later operation/user return must still find the cleanup obligation. */
@@ -1289,14 +1301,25 @@ static struct kernel_mm_file_source *take_ready_file_sources(struct kernel_mm_re
 {
     struct kernel_mm_file_source *pending=record->retired_file_sources;
     struct kernel_mm_file_source *ready=NULL,*busy=NULL;
+#if BOAROS_MAX_CPUS == 1
+    uint32_t taken = 0;
+#endif
     while (pending) {
         struct kernel_mm_file_source *source=pending; pending=source->next;
         if (__atomic_load_n(&source->operations,__ATOMIC_ACQUIRE)) {
             if (record->stage!=KERNEL_MM_RECORD_LIVE) __builtin_trap();
             source->next=busy; busy=source;
-        } else { source->next=ready; ready=source; }
+        } else {
+            source->next=ready; ready=source;
+#if BOAROS_MAX_CPUS == 1
+            taken++;
+#endif
+        }
     }
     record->retired_file_sources=busy;
+#if BOAROS_MAX_CPUS == 1
+    if (taken) __atomic_fetch_sub(&kernel_mm_retired_sources_pending, taken, __ATOMIC_ACQ_REL);
+#endif
     return ready;
 }
 
@@ -1319,6 +1342,9 @@ static int release_file_sources(struct kernel_mm_record *record,
     while (failed) {
         struct kernel_mm_file_source *source=failed; failed=source->next;
         source->next=record->retired_file_sources; record->retired_file_sources=source;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
+#endif
     }
     return 1;
 }
@@ -1348,6 +1374,9 @@ static enum kernel_mm_status drain_file_sources(
         *link = source->next;
         source->draining=1;
         source->next=record->retired_file_sources; record->retired_file_sources=source;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
+#endif
     }
     /* Active sources are now exactly those with VMAs. The retired chain
      * still owns its OFDs until registration callbacks have stopped. */
@@ -1388,6 +1417,9 @@ static int release_elf_sources(struct kernel_mm_record *record,
     while (failed) {
         struct kernel_mm_elf_source *source=failed; failed=source->next;
         source->next=record->retired_elf_sources; record->retired_elf_sources=source;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
+#endif
     }
     return 1;
 }
@@ -1396,14 +1428,25 @@ static struct kernel_mm_elf_source *take_ready_elf_sources(struct kernel_mm_reco
 {
     struct kernel_mm_elf_source *pending=record->retired_elf_sources;
     struct kernel_mm_elf_source *ready=NULL,*busy=NULL;
+#if BOAROS_MAX_CPUS == 1
+    uint32_t taken = 0;
+#endif
     while (pending) {
         struct kernel_mm_elf_source *source=pending; pending=source->next;
         if (__atomic_load_n(&source->faults,__ATOMIC_ACQUIRE)) {
             if (record->stage!=KERNEL_MM_RECORD_LIVE) __builtin_trap();
             source->next=busy; busy=source;
-        } else { source->next=ready; ready=source; }
+        } else {
+            source->next=ready; ready=source;
+#if BOAROS_MAX_CPUS == 1
+            taken++;
+#endif
+        }
     }
     record->retired_elf_sources=busy;
+#if BOAROS_MAX_CPUS == 1
+    if (taken) __atomic_fetch_sub(&kernel_mm_retired_sources_pending, taken, __ATOMIC_ACQ_REL);
+#endif
     return ready;
 }
 
@@ -1437,6 +1480,9 @@ static enum kernel_mm_status drain_elf_sources(
         *link = entry->next;
         entry->draining=1;
         entry->next=record->retired_elf_sources; record->retired_elf_sources=entry;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
+#endif
     }
     int failed=release_elf_sources(record,defer ? NULL : take_ready_elf_sources(record));
     if (invalid) return KERNEL_MM_STATUS_STATE;
@@ -3082,17 +3128,22 @@ unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *mm, uint64
     return complete;
 }
 
-unsigned kernel_mm_copy_cache_to_ready_user_pages(const struct kernel_mm *mm, uint64_t address,
-    const struct kernel_mm_copy_source_page *source, unsigned count)
+static inline __attribute__((always_inline)) unsigned copy_cache_to_ready_user_pages_impl(
+    const struct kernel_mm *mm, uint64_t address,
+    const struct kernel_mm_copy_source_page *source, unsigned count, bool require_all)
 {
-    struct kernel_mm_record *record;
+    struct kernel_mm_record *record = mm->record;
     size_t skew = address & BOAROS_PAGE_MASK;
     unsigned extra = skew != 0;
-    if (!count || count > KERNEL_MM_COPY_READY_PAGES ||
-        kernel_user_range_check(address, (size_t)count * BOAROS_PAGE_SIZE) ||
-        mm->state != KERNEL_MM_LIVE || resolve_record(mm, &record) ||
-        kernel_cpu_current()->active_mm_record != record)
-        return 0;
+    size_t total_bytes = (size_t)count * BOAROS_PAGE_SIZE;
+    uint64_t invalid = (uint64_t)(count - 1U >= KERNEL_MM_COPY_READY_PAGES) |
+                       (uint64_t)(address > ARCH_MMU_USER_LIMIT - total_bytes) |
+                       (uint64_t)(mm->state != KERNEL_MM_LIVE) |
+                       (uint64_t)(record == NULL) |
+                       (uint64_t)(mm->allocator == NULL) |
+                       (mm->record_page_address & BOAROS_PAGE_MASK) |
+                       (uint64_t)(kernel_cpu_current()->active_mm_record != record);
+    if (__builtin_expect(invalid != 0U, 0)) return 0;
 
     uint64_t low = source[0].physical, high = low;
     for (unsigned i = 1; i < count; i++) {
@@ -3107,22 +3158,37 @@ unsigned kernel_mm_copy_cache_to_ready_user_pages(const struct kernel_mm *mm, ui
     kernel_preempt_disable();
     {
         KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
-        if (!pin_admission_closed(record) && !record->pending_retirement) {
+        if (__builtin_expect((((record->access_pins | record->write_pins) & MM_PIN_CLOSED) |
+                              (uint64_t)(record->pending_retirement != 0U)) == 0U, 1)) {
             unsigned mapped = la_mmu_accessible_base_pages(&record->space, address - skew,
                 count + extra, ARCH_MMU_WRITE, pages);
-            for (; ready < mapped; ready++) {
-                uint64_t physical = pages[ready];
-                if ((physical >= low && physical <= high) ||
-                    (record->has_secret_mappings && kernel_secretmem_page_protected(physical)))
-                    break;
-                uint64_t virtual_page = address - skew + (uint64_t)ready * BOAROS_PAGE_SIZE;
-                struct mm_file_alias_resident *resident =
-                    file_alias_resident(find_file_resident(record, virtual_page));
-                if (resident && kernel_page_cache_alias_active(&resident->alias)) break;
+            if (__builtin_expect((((uint64_t)(record->has_secret_mappings != 0U) |
+                                   (uint64_t)(record->alias_resident_count != 0U)) == 0U), 1)) {
+                for (; ready < mapped; ready++) {
+                    uint64_t physical = pages[ready];
+                    if (__builtin_expect(physical >= low && physical <= high, 0)) break;
+                }
+            } else {
+                for (; ready < mapped; ready++) {
+                    uint64_t physical = pages[ready];
+                    if ((physical >= low && physical <= high) ||
+                        (record->has_secret_mappings && kernel_secretmem_page_protected(physical)))
+                        break;
+                    if (record->alias_resident_count) {
+                        uint64_t virtual_page = address - skew + (uint64_t)ready * BOAROS_PAGE_SIZE;
+                        struct mm_file_alias_resident *resident =
+                            file_alias_resident(find_file_resident(record, virtual_page));
+                        if (resident && kernel_page_cache_alias_active(&resident->alias)) break;
+                    }
+                }
             }
         }
     }
     unsigned complete = ready > extra ? ready - extra : 0;
+    if (require_all && __builtin_expect(complete != count, 0)) {
+        kernel_preempt_enable();
+        return 0;
+    }
     for (unsigned first = 0; first < complete;) {
         unsigned end = first + 1;
         while (end < complete &&
@@ -3137,7 +3203,32 @@ unsigned kernel_mm_copy_cache_to_ready_user_pages(const struct kernel_mm *mm, ui
     COST_ADD(COPY_TO_USER, (size_t)complete * BOAROS_PAGE_SIZE);
     return complete;
 }
+
+unsigned kernel_mm_copy_cache_to_ready_user_pages(const struct kernel_mm *mm, uint64_t address,
+    const struct kernel_mm_copy_source_page *source, unsigned count)
+{
+    return copy_cache_to_ready_user_pages_impl(mm, address, source, count, false);
+}
+
+bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *mm, uint64_t address,
+    const struct kernel_mm_copy_source_page *source, unsigned count)
+{
+    return copy_cache_to_ready_user_pages_impl(mm, address, source, count, true) == count;
+}
 #endif
+
+static inline bool mm_map_owned_fast(const struct physical_page_allocator *allocator,
+    uint64_t physical, void **pointer)
+{
+#if defined(__riscv)
+    if (__builtin_expect((((uint64_t)(allocator->access != riscv_direct_map_page_access) |
+                           (uint64_t)(physical > RISCV_DIRECT_MAP_SIZE - BOAROS_PAGE_SIZE)) == 0U), 1)) {
+        *pointer = (void *)(uintptr_t)(RISCV_DIRECT_MAP_BASE + physical);
+        return true;
+    }
+#endif
+    return physical_page_map_owned(allocator, physical, pointer) == PHYSICAL_PAGE_STATUS_OK;
+}
 
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t address,
@@ -3165,7 +3256,7 @@ bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t a
             for (; ready < mapped; ready++) {
                 if (record->has_secret_mappings && kernel_secretmem_page_protected(physical[ready]))
                     break;
-                if (physical_page_map_owned(mm->allocator, physical[ready], &source[ready]))
+                if (!mm_map_owned_fast(mm->allocator, physical[ready], &source[ready]))
                     break;
             }
         }
@@ -3183,13 +3274,18 @@ bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t a
     return ready == count;
 }
 
-unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first,
-    const void *const *source, unsigned count)
+static inline __attribute__((always_inline)) unsigned copy_to_ready_user_pages_impl(
+    struct kernel_mm *mm, uint64_t first,
+    const void *const *source, unsigned count, bool require_all)
 {
     if (!count) return 0;
     if (count>KERNEL_MM_COPY_READY_PAGES) __builtin_trap();
-    struct kernel_mm_record *record;
-    if (mm->state!=KERNEL_MM_LIVE || resolve_record(mm,&record)) return 0;
+    struct kernel_mm_record *record = mm->record;
+    uint64_t invalid = (uint64_t)(mm->state != KERNEL_MM_LIVE) |
+                       (uint64_t)(record == NULL) |
+                       (uint64_t)(mm->allocator == NULL) |
+                       (mm->record_page_address & BOAROS_PAGE_MASK);
+    if (__builtin_expect(invalid != 0U, 0)) return 0;
     uint64_t physical[KERNEL_MM_COPY_READY_PAGES];
     void *destination[KERNEL_MM_COPY_READY_PAGES];
 
@@ -3199,16 +3295,31 @@ unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first
     unsigned ready=0;
     {
         KERNEL_RAW_READ_SCOPE(guard,&record->metadata);
-        if (!pin_admission_closed(record)) {
-            count=riscv_sv39_user_accessible_pages(&record->space,first,count,KERNEL_MM_WRITE,physical);
-            for (;ready<count;ready++) {
-                uint64_t v=first+(uint64_t)ready*BOAROS_PAGE_SIZE;
-                if (record->has_secret_mappings && kernel_secretmem_page_protected(physical[ready])) break;
-                struct mm_file_alias_resident *resident=file_alias_resident(find_file_resident(record,v));
-                if (resident && kernel_page_cache_alias_active(&resident->alias)) break;
-                if (physical_page_map_owned(mm->allocator,physical[ready],&destination[ready])) break;
+        if (__builtin_expect(((record->access_pins | record->write_pins) & MM_PIN_CLOSED) == 0U, 1)) {
+            unsigned mapped=riscv_sv39_user_accessible_pages(&record->space,first,count,KERNEL_MM_WRITE,physical);
+            if (__builtin_expect((((uint64_t)(record->has_secret_mappings != 0U) |
+                                   (uint64_t)(record->alias_resident_count != 0U) |
+                                   (uint64_t)(mm->allocator->access != riscv_direct_map_page_access)) == 0U), 1)) {
+                for (;ready<mapped;ready++) {
+                    if (__builtin_expect(physical[ready] > RISCV_DIRECT_MAP_SIZE - BOAROS_PAGE_SIZE, 0)) break;
+                    destination[ready] = (void *)(uintptr_t)(RISCV_DIRECT_MAP_BASE + physical[ready]);
+                }
+            } else {
+                for (;ready<mapped;ready++) {
+                    if (record->has_secret_mappings && kernel_secretmem_page_protected(physical[ready])) break;
+                    if (record->alias_resident_count) {
+                        uint64_t v=first+(uint64_t)ready*BOAROS_PAGE_SIZE;
+                        struct mm_file_alias_resident *resident=file_alias_resident(find_file_resident(record,v));
+                        if (resident && kernel_page_cache_alias_active(&resident->alias)) break;
+                    }
+                    if (!mm_map_owned_fast(mm->allocator,physical[ready],&destination[ready])) break;
+                }
             }
         }
+    }
+    if (require_all && __builtin_expect(ready != count, 0)) {
+        kernel_preempt_enable();
+        return 0;
     }
 #if BOAROS_COST_DIAGNOSTICS
     struct kernel_cost_tag tag=kernel_cost_capture();
@@ -3223,6 +3334,18 @@ unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first
     kernel_preempt_enable();
     COST_ADD(COPY_TO_USER,ready*BOAROS_PAGE_SIZE);
     return ready;
+}
+
+unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first,
+    const void *const *source, unsigned count)
+{
+    return copy_to_ready_user_pages_impl(mm, first, source, count, false);
+}
+
+bool kernel_mm_copy_to_ready_user_pages_exact(struct kernel_mm *mm, uint64_t first,
+    const void *const *source, unsigned count)
+{
+    return copy_to_ready_user_pages_impl(mm, first, source, count, true) == count;
 }
 #endif
 
@@ -9802,6 +9925,51 @@ int kernel_mm_local_secret_address(struct kernel_mm *mm,uint64_t address)
     return !kernel_mm_vma_lookup(mm,address,&vma) && (vma.flags & KERNEL_VMA_SECRET);
 }
 
+#if BOAROS_MAX_CPUS == 1
+#if defined(__loongarch__)
+void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address,
+    uint32_t access, uint64_t cache_page)
+#else
+void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address, uint32_t access)
+#endif
+{
+    struct kernel_mm_record *record = mm->record;
+    uint64_t invalid = (uint64_t)(mm->state != KERNEL_MM_LIVE) |
+                       (uint64_t)(record == NULL) |
+                       (uint64_t)(mm->allocator == NULL) |
+                       (mm->record_page_address & BOAROS_PAGE_MASK);
+    if (__builtin_expect(invalid != 0U, 0)) return NULL;
+    uint64_t write_mask = -(uint64_t)(access == KERNEL_MM_WRITE);
+    uint64_t closed_bits = (record->access_pins | (record->write_pins & write_mask)) & MM_PIN_CLOSED;
+    if (__builtin_expect(closed_bits != 0U, 0)) return NULL;
+
+    uint64_t physical;
+#if defined(__loongarch__)
+    if (__builtin_expect(!arch_mmu_user_base_page(&record->space,address,access,&physical), 0)) return NULL;
+#else
+    if (__builtin_expect(!riscv_sv39_user_accessible_page(&record->space,address,access,&physical), 0)) return NULL;
+#endif
+    uint32_t special = (uint32_t)(record->has_secret_mappings != 0U) |
+                       ((uint32_t)(access == KERNEL_MM_WRITE) & (uint32_t)(record->alias_resident_count != 0U));
+    if (__builtin_expect(special != 0U, 0)) {
+        if (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) return NULL;
+        if (access==KERNEL_MM_WRITE && record->alias_resident_count) {
+            struct mm_file_alias_resident *resident=file_alias_resident(
+                find_file_resident(record,address&~BOAROS_PAGE_MASK));
+            if (resident && kernel_page_cache_alias_active(&resident->alias)) return NULL;
+        }
+    }
+#if defined(__loongarch__)
+    if (__builtin_expect((((uint64_t)(physical == cache_page) |
+                           (uint64_t)(kernel_cpu_current()->active_mm_record != record)) == 0U), 1))
+        return (void *)(uintptr_t)address;
+#endif
+    void *page;
+    if (__builtin_expect(!mm_map_owned_fast(mm->allocator,physical,&page), 0)) return NULL;
+    return (unsigned char *)page+(address&BOAROS_PAGE_MASK);
+}
+#endif
+
 #if defined(__loongarch__)
 int kernel_mm_copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
     size_t length,enum kernel_user_copy_direction direction,size_t *copied)
@@ -9817,7 +9985,7 @@ int kernel_mm_copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffe
     if (!arch_mmu_user_base_page(&record->space,address,write ? KERNEL_MM_WRITE : KERNEL_MM_READ,
         &physical)) return 0;
     if (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) return 0;
-    if (write) {
+    if (write && record->alias_resident_count) {
         struct mm_file_alias_resident *resident=file_alias_resident(
             find_file_resident(record,address&~BOAROS_PAGE_MASK));
         if (resident && kernel_page_cache_alias_active(&resident->alias)) return 0;

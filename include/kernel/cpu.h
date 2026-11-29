@@ -110,7 +110,9 @@ static inline int kernel_cpu_online(const struct kernel_cpu *cpu)
 static inline struct kernel_cpu *kernel_cpu_current(void)
 {
     struct kernel_cpu *cpu = arch_current_cpu_get();
+#if BOAROS_LOCK_DEBUG || (!defined(__riscv) && !defined(__loongarch__))
     if (!cpu || cpu->initialized != KERNEL_CPU_INITIALIZED) __builtin_trap();
+#endif
     return cpu;
 }
 
@@ -139,6 +141,12 @@ void kernel_cpu_boot_initialize(uint64_t hardware_id);
 void kernel_cpu_boot_rebind(void);
 void kernel_preempt_disable(void);
 void kernel_preempt_enable(void);
+/* The caller keeps local interrupts disabled while inspecting this CPU. */
+static inline void kernel_assert_can_block_local(void)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (cpu->raw_locks || cpu->preempt_depth) __builtin_trap();
+}
 void kernel_assert_can_block(void);
 #if BOAROS_MAX_CPUS > 1
 /* raw外发送；操作批次先归还对象资格，再提交其中的远端目标。 */

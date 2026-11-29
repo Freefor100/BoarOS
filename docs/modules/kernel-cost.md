@@ -86,8 +86,6 @@ stateDiagram-v2
 
 - **观测内核构建产物**：RV64 单核观测内核位于 `build/cost/kernel-rv`；`USER_SMP` 观测内核位于 `build/cost-smp<容量后缀>/`。
 - **严格 Schema 解析器**：`tests/cost/cost_report.py` 对快照的字段完整性、唯一性、单位、直方图桶数与窗口状态执行严格校验。
-- **专项预算实验脚本**：
-  - 存储与 TCP 数据路径实验：`tests/cost/io-budget-experiment.py`、`tests/cost/network-budget-experiment.py`（方法与完成条件见[数据路径实验工具](../learning/data-path-budget-experiments.md)）。
-  - CPU 记账、线程与定时器开销测量：`tests/cost/accounting/cost.py`（见[CPU 记账成本](../learning/cpu-accounting-cost.md)）。
+- **测量口径**见[性能工程](../performance.md)和[处理器时间记账](../learning/cpu-accounting-cost.md)。
 
 </details>

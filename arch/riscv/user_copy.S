@@ -259,8 +259,8 @@ riscv_copy_page:
     lui a2,1
     add a2,a2,a0
 .Lcopy_page:
-    /* Read the entire cache line before storing it, even when the source
-     * and destination evict each other's translation. */
+    /* Read an entire cache line before storing it, even when the source and
+     * destination evict each other's translation. Unroll 256B per loop. */
     ld t0,0(a1)
     ld t1,8(a1)
     ld t2,16(a1)
@@ -277,8 +277,56 @@ riscv_copy_page:
     sd a3,40(a0)
     sd a4,48(a0)
     sd a5,56(a0)
-    addi a0,a0,64
-    addi a1,a1,64
+    ld t0,64(a1)
+    ld t1,72(a1)
+    ld t2,80(a1)
+    ld t3,88(a1)
+    ld t4,96(a1)
+    ld a3,104(a1)
+    ld a4,112(a1)
+    ld a5,120(a1)
+    sd t0,64(a0)
+    sd t1,72(a0)
+    sd t2,80(a0)
+    sd t3,88(a0)
+    sd t4,96(a0)
+    sd a3,104(a0)
+    sd a4,112(a0)
+    sd a5,120(a0)
+    ld t0,128(a1)
+    ld t1,136(a1)
+    ld t2,144(a1)
+    ld t3,152(a1)
+    ld t4,160(a1)
+    ld a3,168(a1)
+    ld a4,176(a1)
+    ld a5,184(a1)
+    sd t0,128(a0)
+    sd t1,136(a0)
+    sd t2,144(a0)
+    sd t3,152(a0)
+    sd t4,160(a0)
+    sd a3,168(a0)
+    sd a4,176(a0)
+    sd a5,184(a0)
+    ld t0,192(a1)
+    ld t1,200(a1)
+    ld t2,208(a1)
+    ld t3,216(a1)
+    ld t4,224(a1)
+    ld a3,232(a1)
+    ld a4,240(a1)
+    ld a5,248(a1)
+    sd t0,192(a0)
+    sd t1,200(a0)
+    sd t2,208(a0)
+    sd t3,216(a0)
+    sd t4,224(a0)
+    sd a3,232(a0)
+    sd a4,240(a0)
+    sd a5,248(a0)
+    addi a0,a0,256
+    addi a1,a1,256
     bne a0,a2,.Lcopy_page
     ret
     .size riscv_copy_page,.-riscv_copy_page

@@ -103,4 +103,3 @@
 - **[proc 控制文件读写契约](learning/proc-controls.md)**：短读、文件定位（`seek`）、分散拷贝故障与参数原子提交。
 - **[内核随机源设计](learning/random-source.md)**：可信硬件熵注入、BLAKE2s 混种与字符设备协议。
 - **[CPU 记账测量方法](learning/cpu-accounting-cost.md)**：固定工作量下的定时器开销、CPU 记账成本与扩展性观察。
-- **[存储与网络数据路径实验工具](learning/data-path-budget-experiments.md)**：固定工作量性能对照脚本、参数配置与完成边界口径。

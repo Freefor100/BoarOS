@@ -176,7 +176,21 @@ enum kernel_files_status kernel_files_move(
     struct kernel_files *destination,
     struct kernel_files *source);
 
+#if BOAROS_MAX_CPUS == 1
+extern uint32_t kernel_files_cleanup_pending;
+#endif
+
+#if defined(__riscv) || defined(__loongarch__)
+static inline int kernel_files_is_live(const struct kernel_files *files)
+{
+    if (__builtin_expect(!files, 0)) return 0;
+    return (((uint64_t)(files->state != KERNEL_FILES_LIVE) |
+             (uint64_t)(files->heap == 0) |
+             (uint64_t)(files->record == 0)) == 0U);
+}
+#else
 int kernel_files_is_live(const struct kernel_files *files);
+#endif
 
 int kernel_files_next_open_fd(const struct kernel_files *files, int after,
                               int *fd);

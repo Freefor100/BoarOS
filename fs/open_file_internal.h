@@ -18,7 +18,12 @@ struct kernel_shm_limits;
 int kernel_open_file_control_permission(const struct kernel_open_file_description *, int write);
 int kernel_open_file_control(const struct kernel_open_file_description *, int write,
     uint64_t *offset, char *buffer, size_t size, size_t *count);
-int kernel_open_file_try_seek_regular(struct kernel_open_file_description *, uint64_t);
+int kernel_open_file_try_seek_regular(struct kernel_open_file_description *, int64_t,
+    bool relative, int64_t *result);
+#if BOAROS_MAX_CPUS == 1
+int kernel_open_file_try_seek_regular_irqs_off(struct kernel_open_file_description *,
+    int64_t, bool relative, int64_t *result);
+#endif
 enum kernel_proc_page_stream {
     KERNEL_PROC_PAGE_STREAM_NONE,
     KERNEL_PROC_PAGE_STREAM_PAGEMAP,

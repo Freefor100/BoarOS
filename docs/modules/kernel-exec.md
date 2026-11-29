@@ -109,7 +109,7 @@ $$\text{budget} = \max\left(128\ \text{KiB},\ \min\left(\frac{\text{RLIMIT\_STAC
 
 ```sh
 # 主线进程替换、根盘初始化与 glibc 静态/动态/PIE 验收
-make test-exec-riscv
+make test-root-init-riscv
 make test-root-init-riscv
 make test-glibc-riscv
 make test-riscv

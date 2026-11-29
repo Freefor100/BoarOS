@@ -88,8 +88,7 @@ void kernel_preempt_enable(void)
 void kernel_assert_can_block(void)
 {
     uintptr_t irq = arch_interrupt_save();
-    struct kernel_cpu *cpu = kernel_cpu_current();
-    if (cpu->raw_locks || cpu->preempt_depth) __builtin_trap();
+    kernel_assert_can_block_local();
     arch_interrupt_restore(irq);
 }
 #if BOAROS_MAX_CPUS > 1

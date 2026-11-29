@@ -13,7 +13,9 @@
 static struct kernel_raw_lock trace_lock={
     .rank=KERNEL_RAW_RANK_OBJECT,.initialized=KERNEL_RAW_INITIALIZED
 };
-static struct bpf_perf *first_event,*last_event;
+struct bpf_perf *kernel_bpf_first_event;
+static struct bpf_perf *last_event;
+#define first_event kernel_bpf_first_event
 enum { PERF_TYPE_SOFTWARE=1, PERF_TYPE_TRACEPOINT=2 };
 enum { PERF_COUNT_SW_CPU_CLOCK=0, PERF_FORMAT_ID=4, PERF_FLAG_FD_CLOEXEC=8 };
 enum {
@@ -347,14 +349,22 @@ static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint3
 int kernel_bpf_trace_active(void)
 { return __atomic_load_n(&first_event,__ATOMIC_ACQUIRE)!=NULL; }
 
+#if defined(__riscv) || defined(__loongarch__)
+void kernel_bpf_trace_enter_slow(struct kernel_task *task,uint64_t nr,const uint64_t args[6])
+#else
 void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t args[6])
+#endif
 {
     if(!__atomic_load_n(&first_event,__ATOMIC_ACQUIRE))return;
     kernel_pid_t tid;if(kernel_task_tid(task,&tid))__builtin_trap();
     struct kernel_trace_sys_enter entry={.common={.type=KERNEL_TRACE_SYS_ENTER,.pid=tid},.id=(long)nr};
     memcpy(entry.args,args,sizeof(entry.args));trace_run(task,KERNEL_TRACE_SYS_ENTER,&entry,sizeof(entry));
 }
+#if defined(__riscv) || defined(__loongarch__)
+void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result)
+#else
 void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result)
+#endif
 {
     if(!__atomic_load_n(&first_event,__ATOMIC_ACQUIRE))return;
     kernel_pid_t tid;if(kernel_task_tid(task,&tid))__builtin_trap();

@@ -20,6 +20,7 @@
 #include <kernel/signal_fd.h>
 #include <kernel/heap.h>
 #include <kernel/hugetlb.h>
+#include <kernel/irq.h>
 #include <kernel/mm.h>
 #include <kernel/open_file.h>
 #include <kernel/page.h>
@@ -29,6 +30,9 @@
 #include <kernel/socket.h>
 #include <kernel/socket_control.h>
 #include <kernel/task.h>
+#if BOAROS_MAX_CPUS == 1
+#include <kernel/task_state.h>
+#endif
 #include <kernel/time.h>
 #include <kernel/uts.h>
 #include <kernel/uaccess.h>
@@ -135,6 +139,42 @@ enum kernel_files_status kernel_files_release_io(
         return operation_status;
     }
     return KERNEL_FILES_STATUS_STATE;
+}
+
+static inline enum kernel_files_status scalar_data_file(struct kernel_files *files,
+    int64_t fd, struct kernel_open_file_description **description,
+    int64_t *result, bool *borrowed)
+{
+    *borrowed = false;
+#if BOAROS_MAX_CPUS == 1
+    struct kernel_task *task = arch_current_thread_get();
+    struct kernel_files_record *record = files->record;
+    if (__builtin_expect(task && files == &task->files &&
+                         record->references == 1U &&
+                         (uint64_t)fd < record->statistics.capacity, 1)) {
+        struct kernel_open_file_description *file = record->slots[fd].description;
+        /* Only this task may replace a slot in its private table. The
+         * regular-file operation can sleep, but never consumes the slot. */
+        if (__builtin_expect(file != NULL, 1)) {
+            uint64_t non_reg = (uint64_t)(file->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
+                               (uint64_t)(file->block != NULL) |
+                               (uint64_t)(file->device != NULL);
+            if (__builtin_expect(non_reg == 0U, 1)) {
+                *description = file;
+                *result = 0;
+                *borrowed = true;
+                return KERNEL_FILES_STATUS_OK;
+            }
+        }
+    }
+#endif
+    return kernel_files_pin_data(files, fd, description, result);
+}
+
+static inline enum kernel_files_status scalar_data_done(struct kernel_files *files,
+    struct kernel_open_file_description **description, enum kernel_files_status status, bool borrowed)
+{
+    return borrowed ? status : kernel_files_release_io(files, description, status);
 }
 
 /* Sysctl reads commit the backend position only after the complete generated
@@ -552,25 +592,22 @@ static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_io
     if (count>bytes/BOAROS_PAGE_SIZE) count=bytes/BOAROS_PAGE_SIZE;
     unsigned done=0;
     while (count-done>1) {
-#if defined(__loongarch__)
-        struct kernel_mm_copy_source_page source[KERNEL_MM_COPY_READY_PAGES];
-#else
-        const void *source[KERNEL_MM_COPY_READY_PAGES];
-#endif
         unsigned window=count-done;
         if (window>KERNEL_MM_COPY_READY_PAGES) window=KERNEL_MM_COPY_READY_PAGES;
+#if defined(__loongarch__)
+        struct kernel_mm_copy_source_page source[KERNEL_MM_COPY_READY_PAGES];
         unsigned prepared=0;
         while (prepared<window) {
             const struct kernel_page_cache_read_page *page=&pages[done+prepared];
             if (page->status || page->valid_bytes!=BOAROS_PAGE_SIZE) break;
-#if defined(__loongarch__)
             source[prepared]=(struct kernel_mm_copy_source_page){
                 kernel_page_cache_read_data(page), page->physical_address};
-#else
-            source[prepared]=kernel_page_cache_read_data(page);
-#endif
             prepared++;
         }
+#else
+        const void *source[KERNEL_MM_COPY_READY_PAGES];
+        unsigned prepared=kernel_page_cache_read_data_prefix(pages+done,source,window);
+#endif
         if (prepared<2) break;
 #if defined(__loongarch__)
         unsigned copied=kernel_mm_copy_cache_to_ready_user_pages(mm,address,source,prepared);
@@ -708,6 +745,75 @@ static enum kernel_files_status disk_read(
     return status;
 }
 
+#if BOAROS_MAX_CPUS == 1
+static int cache_read_eligible(struct kernel_open_file_description *file,
+    const struct kernel_uaccess_iov_cursor *cursor,uint64_t request,uint32_t flags)
+{
+    return request<=1024 && cursor->count==1 && !cursor->index &&
+        request<=cursor->iov->length-cursor->offset && !(flags&KERNEL_FILES_O_DIRECT) &&
+        !kernel_open_file_read_no_reuse(file);
+}
+
+static size_t read_cached_user(const struct kernel_vfs_file *backing,struct kernel_mm *mm,
+    const struct kernel_uaccess_iov_cursor *cursor,uint64_t position,size_t request)
+{
+    return kernel_page_cache_try_read_user(backing,position,mm,
+        cursor->iov->base+cursor->offset,request);
+}
+
+static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_description *file,
+    const struct kernel_uaccess_iov_cursor *cursor,uint64_t request)
+{
+    uint32_t flags=kernel_open_file_flags(file);
+    if (!cache_read_eligible(file,cursor,request,flags)) return 0;
+    size_t copied;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (kernel_rwlock_busy_locked(&file->offset_lock.lock,1)) return 0;
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+        if (file->read_sequential || file->readahead_cookie) return 0;
+#endif
+        /* The installed description and the two ready mappings remain live
+         * through the bounded copy and the shared-position update. */
+        copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request);
+        file->offset+=copied;
+    }
+    if (copied) kernel_vfs_file_accessed(&file->file,flags);
+    return copied;
+}
+#endif
+
+static enum kernel_files_status read_disk_file(
+    struct kernel_files *files, struct kernel_mm *mm, struct kernel_open_file_description *file,
+    struct kernel_uaccess_iov_cursor *cursor, uint64_t request, uint64_t position, int advance,
+    int64_t *result)
+{
+#if BOAROS_MAX_CPUS == 1
+    if (request<=1024 && cache_read_eligible(file,cursor,request,kernel_open_file_flags(file))) {
+        const struct kernel_vfs_file *backing=kernel_vfs_data_file(&file->file);
+        size_t copied;
+        {
+            KERNEL_IRQ_SCOPE(irq);
+            copied=read_cached_user(backing,mm,cursor,position,request);
+        }
+        if (copied) {
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+            if (!advance && backing==&file->file)
+                (void)kernel_open_file_positioned_read_ahead(file,position,request);
+#endif
+            cursor->offset+=copied;
+            if (advance) file->offset=position+copied;
+            kernel_open_file_read_progress(file,position,copied,0);
+            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,bytes_read,copied);
+            *result=(int64_t)copied;
+            return KERNEL_FILES_STATUS_OK;
+        }
+    }
+#endif
+    return disk_read(files,mm,file,cursor,request,position,advance,result);
+}
+
 static enum kernel_files_status read_device_zeros(
     struct kernel_files *files,struct kernel_mm *mm,struct kernel_uaccess_iov_cursor *cursor,
     uint64_t count,int64_t *linux_result)
@@ -811,6 +917,20 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
         *linux_result = 0;
         return KERNEL_FILES_STATUS_OK;
     }
+#if BOAROS_MAX_CPUS == 1
+    if (scalar && count<=1024 && kind==KERNEL_OPEN_FILE_KIND_REGULAR && !borrowed_offset &&
+        !kernel_open_file_memory_backed(description) &&
+        !kernel_vfs_node_hugetlb(kernel_open_file_node(description))) {
+        size_t copied=read_cached_offset(mm,description,cursor,count);
+        if (copied) {
+            cursor->offset+=copied;
+            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,bytes_read,copied);
+            *linux_result=(int64_t)copied;
+            return KERNEL_FILES_STATUS_OK;
+        }
+    }
+#endif
     KERNEL_LOCK_SCOPE(offset_guard);
     if ((kind == KERNEL_OPEN_FILE_KIND_REGULAR || kind == KERNEL_OPEN_FILE_KIND_GENERATED) &&
         !regular_borrows_offset(description,borrowed_offset))
@@ -826,7 +946,7 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
     if (kernel_open_file_memory_backed(description) ||
         kernel_vfs_node_hugetlb(kernel_open_file_node(description)))
         return memory_read(files, mm, description, cursor, request, position, 1, linux_result);
-    return disk_read(files, mm, description, cursor, request, position, 1, linux_result);
+    return read_disk_file(files, mm, description, cursor, request, position, 1, linux_result);
 }
 
 static enum kernel_files_status read_socket_pinned(
@@ -1104,29 +1224,130 @@ enum kernel_files_status kernel_files_read(
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
+    bool borrowed;
 
-    if (!kernel_files_is_live(files) || mm == 0 || linux_result == 0) {
+    if (__builtin_expect((((uint64_t)(!kernel_files_is_live(files)) |
+                           (uint64_t)(mm == 0) |
+                           (uint64_t)(linux_result == 0)) != 0U), 0)) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     }
     KERNEL_FILES_NOTE(files, read_calls, 1);
-    status = kernel_files_pin_data(files, fd, &description, linux_result);
-    if (status != KERNEL_FILES_STATUS_OK) {
-        return status;
-    }
-    if (*linux_result != 0) {
+    status = scalar_data_file(files, fd, &description, linux_result, &borrowed);
+    if (__builtin_expect(status != KERNEL_FILES_STATUS_OK, 0)) return status;
+    if (__builtin_expect(*linux_result != 0, 0)) {
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
     }
+#if BOAROS_MAX_CPUS == 1
+    uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U) |
+                         (uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
+                         (uint64_t)(description->block != NULL) |
+                         (uint64_t)(description->device != NULL);
+    if (__builtin_expect(fast_skip == 0U, 1)) {
+        uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        if (__builtin_expect((open_flags & 1U) != 0U, 0)) {
+            *linux_result = -KERNEL_EBADF;
+            KERNEL_FILES_NOTE(files, read_failures, 1);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0)) {
+            *linux_result = -KERNEL_EFAULT;
+            KERNEL_FILES_NOTE(files, read_failures, 1);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        uint64_t opt_skip = (uint64_t)(description->file.notify_access_perm != 0) |
+                            (uint64_t)((open_flags & KERNEL_FILES_O_DIRECT) != 0U) |
+                            (uint64_t)(kernel_open_file_read_no_reuse(description) != 0);
+        if (__builtin_expect(opt_skip == 0U, 1)) {
+            size_t copied = 0;
+            {
+                KERNEL_IRQ_SCOPE(irq);
+                uint64_t lock_skip = (uint64_t)(kernel_rwlock_busy_locked(&description->offset_lock.lock, 1) != 0)
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                                   | (uint64_t)(description->read_sequential != 0U)
+                                   | description->readahead_cookie
+#endif
+                                   ;
+                if (__builtin_expect(lock_skip == 0U, 1)) {
+                    copied = kernel_page_cache_try_read_user(&description->file,
+                        description->offset, mm, user_buffer, (size_t)count);
+                    description->offset += copied;
+                }
+            }
+            if (__builtin_expect(copied != 0U, 1)) {
+                kernel_vfs_file_accessed(&description->file,
+                    open_flags & ~(0100U | 0200U | 0400U | 01000U | 02000000U));
+                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, bytes_read, copied);
+                *linux_result = (int64_t)copied;
+                kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
+                return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+            }
+        }
+    }
+#if defined(__riscv) || defined(__loongarch__)
+    else if (count >= BOAROS_PAGE_SIZE &&
+             count <= KERNEL_MM_COPY_READY_PAGES * BOAROS_PAGE_SIZE &&
+             (count & BOAROS_PAGE_MASK) == 0U &&
+#if defined(__riscv)
+             (user_buffer & BOAROS_PAGE_MASK) == 0U &&
+#endif
+             (((uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
+               (uint64_t)(description->block != NULL) |
+               (uint64_t)(description->device != NULL)) == 0U)) {
+        uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        if (__builtin_expect((open_flags & 1U) != 0U, 0)) {
+            *linux_result = -KERNEL_EBADF;
+            KERNEL_FILES_NOTE(files, read_failures, 1);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0)) {
+            *linux_result = -KERNEL_EFAULT;
+            KERNEL_FILES_NOTE(files, read_failures, 1);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        uint64_t opt_skip = (uint64_t)(description->file.notify_access_perm != 0) |
+                            (uint64_t)((open_flags & KERNEL_FILES_O_DIRECT) != 0U) |
+                            (uint64_t)(kernel_open_file_read_no_reuse(description) != 0);
+        if (__builtin_expect(opt_skip == 0U, 1)) {
+            size_t copied = 0;
+            kernel_preempt_disable();
+            uint64_t lock_skip = (uint64_t)(kernel_rwlock_busy_locked(&description->offset_lock.lock, 1) != 0) |
+                                 (description->offset & BOAROS_PAGE_MASK)
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                               | (uint64_t)(description->read_sequential != 0U)
+                               | description->readahead_cookie
+#endif
+                               ;
+            if (__builtin_expect(lock_skip == 0U, 1)) {
+                copied = kernel_page_cache_try_read_pages_user(&description->file,
+                    description->offset, mm, user_buffer, (size_t)count);
+                description->offset += copied;
+            }
+            kernel_preempt_enable();
+            if (__builtin_expect(copied != 0U, 1)) {
+                kernel_vfs_file_accessed(&description->file,
+                    open_flags & ~(0100U | 0200U | 0400U | 01000U | 02000000U));
+                KERNEL_FILES_NOTE(files, read_chunks, copied >> BOAROS_PAGE_SHIFT);
+                KERNEL_FILES_NOTE(files, bytes_read, copied);
+                *linux_result = (int64_t)copied;
+                kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
+                return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+            }
+        }
+    }
+#endif
+#endif
     if ((description->kind==KERNEL_OPEN_FILE_KIND_EVENTFD || description->kind==KERNEL_OPEN_FILE_KIND_TIMERFD || description->kind==KERNEL_OPEN_FILE_KIND_SIGNALFD) &&
         (kernel_user_range_check(user_buffer,(size_t)count) || scalar_empty_range_fault(user_buffer,count))) {
         *linux_result=-KERNEL_EFAULT;KERNEL_FILES_NOTE(files,read_failures,1);
-        return kernel_files_release_io(files,&description,KERNEL_FILES_STATUS_OK);
+        return scalar_data_done(files,&description,KERNEL_FILES_STATUS_OK,borrowed);
     }
     status = read_pinned(files, mm, &description, &iov, 1U, count, 1,
                          linux_result, 0U, 0, 0, NULL, NULL);
     if (!status && *linux_result>0 && description)
         kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
-    return kernel_files_release_io(files, &description, status);
+    return scalar_data_done(files, &description, status, borrowed);
 }
 
 enum positioned_read_mode {
@@ -1474,8 +1695,7 @@ static enum kernel_files_status pread_iov_pinned(
         return memory_read(files, mm, description, &cursor, request, position, 0, linux_result);
     }
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
-    return disk_read(files, mm, description, &cursor, request, position, 0, linux_result
-        );
+    return read_disk_file(files, mm, description, &cursor, request, position, 0, linux_result);
 }
 
 enum kernel_files_status kernel_files_pread(
@@ -2167,38 +2387,88 @@ enum kernel_files_status kernel_files_write(
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
+    bool borrowed;
 
-    if (!kernel_files_is_live(files) || mm == 0 || linux_result == 0) {
+    if (__builtin_expect((((uint64_t)(!kernel_files_is_live(files)) |
+                           (uint64_t)(mm == 0) |
+                           (uint64_t)(linux_result == 0)) != 0U), 0)) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     }
     KERNEL_FILES_NOTE(files, write_calls, 1);
-    status = kernel_files_pin_data(files, fd, &description, linux_result);
-    if (status != KERNEL_FILES_STATUS_OK) {
-        return status;
-    }
-    if (*linux_result != 0) {
+    status = scalar_data_file(files, fd, &description, linux_result, &borrowed);
+    if (__builtin_expect(status != KERNEL_FILES_STATUS_OK, 0)) return status;
+    if (__builtin_expect(*linux_result != 0, 0)) {
         *linux_result = -KERNEL_EBADF;
         account_write(files, *linux_result);
         return KERNEL_FILES_STATUS_OK;
     }
+#if BOAROS_MAX_CPUS == 1
+    uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U) |
+                         (uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
+                         (uint64_t)(description->block != NULL) |
+                         (uint64_t)(description->device != NULL);
+    if (__builtin_expect(fast_skip == 0U, 1)) {
+        uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        uint32_t access = open_flags & 3U;
+        if (__builtin_expect((access - 1U) > 1U, 0)) {
+            *linux_result = -KERNEL_EBADF;
+            account_write(files, *linux_result);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0)) {
+            *linux_result = -KERNEL_EFAULT;
+            account_write(files, *linux_result);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        if (__builtin_expect((open_flags & (KERNEL_FILES_O_APPEND | KERNEL_FILES_O_DIRECT |
+                                            KERNEL_FILES_O_DSYNC | KERNEL_FILES_O_SYNC)) == 0U, 1)) {
+            struct kernel_task *task = arch_current_thread_get();
+            uint64_t fsize_limit;
+            if (__builtin_expect(task != NULL &&
+                                 (((uint64_t)(task->arch.user_mode != 1U) |
+                                   (uint64_t)(task->limits == NULL)) == 0U), 1))
+                fsize_limit = __atomic_load_n(&task->limits->values[KERNEL_RLIMIT_FSIZE].current, __ATOMIC_RELAXED);
+            else
+                fsize_limit = kernel_task_current_fsize_limit();
+            bool wrote = false, notify_dirty = false;
+            struct kernel_page_cache *dirty_cache = NULL;
+            struct kernel_vfs_node *dirty_node = NULL;
+            {
+                KERNEL_IRQ_SCOPE(irq);
+                if (__builtin_expect(!kernel_rwlock_busy_locked(&description->offset_lock.lock, 1), 1)) {
+                    wrote = kernel_vfs_try_write_cached_user_irqs_off(&description->file, mm,
+                        user_buffer, (size_t)count, &description->offset, fsize_limit,
+                        &notify_dirty, &dirty_cache, &dirty_node);
+                }
+            }
+            if (__builtin_expect(wrote, 1)) {
+                if (__builtin_expect(notify_dirty, 0))
+                    kernel_page_cache_notify_dirty_node(dirty_cache, dirty_node);
+                kernel_vfs_notify_file(&description->file, VFS_NOTIFY_MODIFY);
+                KERNEL_FILES_NOTE(files, write_chunks, 1);
+                KERNEL_FILES_NOTE(files, bytes_written, count);
+                *linux_result = (int64_t)count;
+                return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+            }
+        }
+    }
+#endif
     if(description->kind==KERNEL_OPEN_FILE_KIND_MQUEUE){
         *linux_result=kernel_open_file_writable(description)?-KERNEL_EINVAL:-KERNEL_EBADF;
         account_write(files,*linux_result);
-        return kernel_files_release_io(files,&description,KERNEL_FILES_STATUS_OK);
+        return scalar_data_done(files,&description,KERNEL_FILES_STATUS_OK,borrowed);
     }
     if (kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_EPOLL ||
         description->kind==KERNEL_OPEN_FILE_KIND_PIDFD ||
         description->kind==KERNEL_OPEN_FILE_KIND_TIMERFD || description->kind==KERNEL_OPEN_FILE_KIND_SIGNALFD) {
         *linux_result = -KERNEL_EINVAL;
         account_write(files, *linux_result);
-        return kernel_files_release_io(files, &description,
-                                      KERNEL_FILES_STATUS_OK);
+        return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
     }
     if (!kernel_files_description_writable(description)) {
         *linux_result = -KERNEL_EBADF;
         account_write(files, *linux_result);
-        return kernel_files_release_io(files, &description,
-                                      KERNEL_FILES_STATUS_OK);
+        return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
     }
     /* Validate the original range before clipping; rejection cannot accept data. */
     if (kernel_user_range_check(user_buffer, (size_t)count) !=
@@ -2206,8 +2476,7 @@ enum kernel_files_status kernel_files_write(
         scalar_empty_range_fault(user_buffer, count)) {
         *linux_result = -KERNEL_EFAULT;
         account_write(files, *linux_result);
-        return kernel_files_release_io(files, &description,
-                                      KERNEL_FILES_STATUS_OK);
+        return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
     }
     if (count > KERNEL_FILES_MAX_RW_COUNT) count = KERNEL_FILES_MAX_RW_COUNT;
     iov.length = count;
@@ -2220,7 +2489,7 @@ enum kernel_files_status kernel_files_write(
     if (status == KERNEL_FILES_STATUS_OK) {
         account_write(files, *linux_result);
     }
-    return kernel_files_release_io(files, &description, status);
+    return scalar_data_done(files, &description, status, borrowed);
 }
 
 enum kernel_files_status kernel_files_pwrite(
@@ -2602,9 +2871,9 @@ static enum kernel_files_status lseek_pinned(
     }
     const enum kernel_open_file_kind kind = kernel_open_file_kind(description);
     if (kind == KERNEL_OPEN_FILE_KIND_REGULAR && !description->block && !description->device &&
-        !borrowed && whence == KERNEL_FILES_SEEK_SET && offset >= 0 &&
-        kernel_open_file_try_seek_regular(description, (uint64_t)offset)) {
-        *linux_result = offset;
+        !borrowed && (whence == KERNEL_FILES_SEEK_SET || whence == KERNEL_FILES_SEEK_CUR) &&
+        kernel_open_file_try_seek_regular(description, offset, whence == KERNEL_FILES_SEEK_CUR,
+            linux_result)) {
         return KERNEL_FILES_STATUS_OK;
     }
     int64_t current, target;
@@ -2722,8 +2991,44 @@ enum kernel_files_status kernel_files_lseek(
     uint64_t whence, int64_t *linux_result)
 {
     struct kernel_open_file_description *description = 0;
-    if (!kernel_files_is_live(files) || !linux_result)
+    if (__builtin_expect((((uint64_t)(!kernel_files_is_live(files)) |
+                           (uint64_t)(!linux_result)) != 0U), 0))
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+#if BOAROS_MAX_CPUS == 1
+    if (__builtin_expect((((uint64_t)(whence != KERNEL_FILES_SEEK_SET) |
+                           (uint64_t)(offset < 0)) == 0U), 1)) {
+        KERNEL_IRQ_SCOPE(irq);
+        struct kernel_files_record *record = files->record;
+        if (__builtin_expect((uint64_t)fd < record->statistics.capacity, 1)) {
+            struct kernel_open_file_description *file = record->slots[fd].description;
+            if (__builtin_expect(file != NULL, 1)) {
+                uint64_t bad = (uint64_t)(file->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
+                               (uint64_t)(file->block != NULL) |
+                               (uint64_t)(file->device != NULL) |
+                               (uint64_t)(kernel_rwlock_busy_locked(&file->offset_lock.lock, 1) != 0)
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                             | file->readahead_cookie
+#endif
+                             ;
+                if (__builtin_expect(bad == 0U, 1)) {
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                    __atomic_store_n(&file->read_sequential, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&file->read_end, 0, __ATOMIC_RELAXED);
+                    file->readahead_end = 0;
+                    file->readahead_pages = 0;
+#endif
+                    file->offset = (uint64_t)offset;
+                    *linux_result = offset;
+                    return KERNEL_FILES_STATUS_OK;
+                }
+            }
+        }
+    }
+    if (whence <= KERNEL_FILES_SEEK_CUR &&
+        kernel_files_try_seek_regular(files, fd, offset, whence==KERNEL_FILES_SEEK_CUR,
+            linux_result))
+        return KERNEL_FILES_STATUS_OK;
+#endif
     enum kernel_files_status status = kernel_files_pin_data(files, fd, &description, linux_result);
     if (status != KERNEL_FILES_STATUS_OK || *linux_result) return status;
     if(description->kind==KERNEL_OPEN_FILE_KIND_PIDFD) {

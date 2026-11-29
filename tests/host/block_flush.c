@@ -1,5 +1,6 @@
 #include <kernel/block.h>
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -210,6 +211,48 @@ static enum kernel_block_status flush(void *context)
     return completion;
 }
 
+static pthread_mutex_t flush_test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flush_test_changed = PTHREAD_COND_INITIALIZER;
+static struct kernel_rwlock *observed_phase;
+static bool returned, waited;
+static uint64_t covered_epoch;
+
+void block_model_lock_waiting(struct kernel_rwlock *lock)
+{
+    if (lock != observed_phase) return;
+    pthread_mutex_lock(&flush_test_lock);
+    waited = true;
+    pthread_cond_signal(&flush_test_changed);
+    pthread_mutex_unlock(&flush_test_lock);
+}
+
+static void *sync_covered_epoch(void *partition)
+{
+    assert(kernel_block_flush_through(partition, covered_epoch) == KERNEL_BLOCK_STATUS_OK);
+    pthread_mutex_lock(&flush_test_lock);
+    returned = true;
+    pthread_cond_signal(&flush_test_changed);
+    pthread_mutex_unlock(&flush_test_lock);
+    return NULL;
+}
+
+static void test_covered_epoch(struct kernel_block_device *partition, uint64_t first)
+{
+    observed_phase = &partition->parent->phase_barrier;
+    covered_epoch = first;
+    struct kernel_lock_guard phase = {0};
+    kernel_rwlock_write(observed_phase, &phase);
+    pthread_t reader;
+    assert(!pthread_create(&reader, NULL, sync_covered_epoch, partition));
+    pthread_mutex_lock(&flush_test_lock);
+    while (!waited && !returned) pthread_cond_wait(&flush_test_changed, &flush_test_lock);
+    assert(returned && !waited);
+    pthread_mutex_unlock(&flush_test_lock);
+    kernel_lock_release(&phase);
+    assert(!pthread_join(reader, NULL));
+    observed_phase = NULL;
+}
+
 int main(void)
 {
     struct kernel_block_device device = {0};
@@ -245,6 +288,8 @@ int main(void)
     completion = KERNEL_BLOCK_STATUS_OK;
     assert(kernel_block_flush_through(&partition, first) == completion);
     assert(kernel_block_flush_through(&device, first) == completion);
+    assert(calls == before + 3);
+    test_covered_epoch(&partition, first);
     assert(calls == before + 3);
     kernel_block_note_writeback(&device);
     uint64_t second = kernel_block_writeback_epoch(&partition);

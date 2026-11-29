@@ -1,11 +1,17 @@
 #include <arch/riscv/direct_map.h>
 #include <arch/riscv/memory_layout.h>
+#include <kernel/page.h>
 
 #include <stdint.h>
 
 _Static_assert(RISCV_DIRECT_MAP_SIZE - 1U <=
                    UINT64_MAX - RISCV_DIRECT_MAP_BASE,
                "RISC-V direct map must not wrap");
+
+void *riscv_direct_map_page_access(uint64_t physical_address)
+{
+    return (void *)(uintptr_t)riscv_direct_map_owned(physical_address, BOAROS_PAGE_SIZE);
+}
 
 static int range_within(uint64_t offset, uint64_t size, uint64_t limit)
 {
@@ -17,12 +23,12 @@ enum riscv_direct_map_status riscv_direct_map_pa_to_va(
     uint64_t size,
     uint64_t *virtual_address)
 {
-    if (virtual_address == 0 ||
-        !range_within(physical_address, size, RISCV_DIRECT_MAP_SIZE)) {
+    uint64_t mapped = riscv_direct_map_owned(physical_address, size);
+    if (!virtual_address || !mapped) {
         return RISCV_DIRECT_MAP_STATUS_INVALID;
     }
 
-    *virtual_address = RISCV_DIRECT_MAP_BASE + physical_address;
+    *virtual_address = mapped;
     return RISCV_DIRECT_MAP_STATUS_OK;
 }
 

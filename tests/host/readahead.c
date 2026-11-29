@@ -112,7 +112,9 @@ static void prediction_boundaries(struct kernel_open_file_description *file,stru
         read_bytes(file,offset,count);offset+=count;
     }
     assert(file->readahead_cookie);
-    assert(!kernel_open_file_try_seek_regular(file, BOAROS_PAGE_SIZE));
+    int64_t position_result;
+    assert(!kernel_open_file_try_seek_regular(file, BOAROS_PAGE_SIZE, false, &position_result));
+    assert(!kernel_open_file_try_seek_regular(file, 1, true, &position_result));
     assert(!kernel_open_file_offset(file) && file->readahead_cookie);
     kernel_open_file_read_begin(file,0);
     assert(!file->readahead_cookie && !file->read_sequential);
@@ -120,12 +122,18 @@ static void prediction_boundaries(struct kernel_open_file_description *file,stru
     {
         KERNEL_LOCK_SCOPE(position);
         kernel_mutex_lock(&file->offset_lock, &position);
-        assert(!kernel_open_file_try_seek_regular(file, BOAROS_PAGE_SIZE));
+        assert(!kernel_open_file_try_seek_regular(file, BOAROS_PAGE_SIZE, false, &position_result));
         assert(!kernel_open_file_offset(file));
     }
-    assert(kernel_open_file_try_seek_regular(file, BOAROS_PAGE_SIZE) &&
+    assert(kernel_open_file_try_seek_regular(file, BOAROS_PAGE_SIZE, false, &position_result) &&
+           position_result == BOAROS_PAGE_SIZE &&
            kernel_open_file_offset(file) == BOAROS_PAGE_SIZE &&
            !file->read_sequential && !file->read_end);
+    assert(kernel_open_file_try_seek_regular(file, -1, true, &position_result) &&
+           position_result == BOAROS_PAGE_SIZE - 1);
+    assert(kernel_open_file_try_seek_regular(file, INT64_MAX, true, &position_result) &&
+           position_result == -KERNEL_EINVAL &&
+           kernel_open_file_offset(file) == BOAROS_PAGE_SIZE - 1);
     puts("PASS nonsequential begin and seek cancel the current prediction");
 
     cold_stream(file,cache);

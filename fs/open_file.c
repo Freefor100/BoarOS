@@ -148,6 +148,17 @@ static uint64_t reset_read_prediction_locked(struct kernel_open_file_description
     file->readahead_pages = 0;
     return cookie;
 }
+
+static uint64_t seek_relative_prediction_locked(struct kernel_open_file_description *file,
+    uint64_t offset)
+{
+    if (file->read_sequential && offset >= file->offset &&
+        follows_read_end(READ_FORWARD_SEEK,file->read_end,offset)) {
+        __atomic_store_n(&file->read_sequential,READ_TRACKED|READ_FORWARD_SEEK,__ATOMIC_RELAXED);
+        return 0;
+    }
+    return reset_read_prediction_locked(file);
+}
 #endif
 
 static void reset_read_prediction(struct kernel_open_file_description *file)
@@ -164,20 +175,43 @@ static void reset_read_prediction(struct kernel_open_file_description *file)
 #endif
 }
 
-int kernel_open_file_try_seek_regular(struct kernel_open_file_description *file, uint64_t offset)
+static inline int seek_regular_if_idle(struct kernel_open_file_description *file,
+    int64_t offset, bool relative, int64_t *result)
 {
-    struct kernel_rwlock *lock = &file->offset_lock.lock;
-    KERNEL_RAW_SCOPE(position, &lock->metadata);
     /* With no outstanding position owner, the update can finish under the
      * lock metadata. A competing owner or cancellation uses the full path. */
-    if (kernel_rwlock_busy_locked(lock, 1)) return 0;
+    if (kernel_rwlock_busy_locked(&file->offset_lock.lock, 1)) return 0;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     if (file->readahead_cookie) return 0;
-    (void)reset_read_prediction_locked(file);
 #endif
-    file->offset = offset;
+    int64_t target = offset;
+    if ((relative && __builtin_add_overflow((int64_t)file->offset, offset, &target)) || target < 0) {
+        *result = -KERNEL_EINVAL;
+        return 1;
+    }
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    if (relative) (void)seek_relative_prediction_locked(file, (uint64_t)target);
+    else (void)reset_read_prediction_locked(file);
+#endif
+    file->offset = (uint64_t)target;
+    *result = target;
     return 1;
 }
+
+int kernel_open_file_try_seek_regular(struct kernel_open_file_description *file,
+    int64_t offset, bool relative, int64_t *result)
+{
+    KERNEL_RAW_SCOPE(position, &file->offset_lock.lock.metadata);
+    return seek_regular_if_idle(file, offset, relative, result);
+}
+
+#if BOAROS_MAX_CPUS == 1
+int kernel_open_file_try_seek_regular_irqs_off(struct kernel_open_file_description *file,
+    int64_t offset, bool relative, int64_t *result)
+{
+    return seek_regular_if_idle(file, offset, relative, result);
+}
+#endif
 
 int kernel_open_file_advise(struct kernel_open_file_description *file,int64_t offset,
     int64_t length,int advice,int explicit_readahead)
@@ -1481,10 +1515,7 @@ enum kernel_open_file_status kernel_open_file_seek_relative(
         uint64_t cookie=0;
         {
             KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
-            if (file->read_sequential && offset>=file->offset &&
-                follows_read_end(READ_FORWARD_SEEK,file->read_end,offset))
-                __atomic_store_n(&file->read_sequential,READ_TRACKED|READ_FORWARD_SEEK,__ATOMIC_RELAXED);
-            else cookie=reset_read_prediction_locked(file);
+            cookie=seek_relative_prediction_locked(file,offset);
             file->offset=offset;
         }
         if (cookie) kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),cookie);

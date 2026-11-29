@@ -351,7 +351,8 @@ enum kernel_uaccess_status kernel_copy_to_user(
         *bytes_copied = 0;
         if (kernel_user_range_check(user_destination, size))
             return KERNEL_UACCESS_STATUS_FAULT;
-        if (size<=KERNEL_MM_SHORT_COPY_BYTES && copy_ready_short(mm,user_destination,
+        const size_t direct_limit = BOAROS_MAX_CPUS == 1 ? 1024U : KERNEL_MM_SHORT_COPY_BYTES;
+        if (size<=direct_limit && copy_ready_short(mm,user_destination,
             (void *)kernel_source,size,USER_COPY_OUT,bytes_copied)) {
             COST_ADD(COPY_TO_USER,size);
             return KERNEL_UACCESS_STATUS_OK;

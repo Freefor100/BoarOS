@@ -327,4 +327,38 @@ struct kernel_task {
     struct kernel_rseq rseq;
 } __attribute__((aligned(16)));
 
+static inline uint64_t kernel_signal_has_user_return_work(const struct kernel_task *task)
+{
+    const struct kernel_task *leader = task->group_leader;
+    uint64_t observed = __atomic_load_n(&task->signal_pending, __ATOMIC_RELAXED) |
+        (leader ? __atomic_load_n(&leader->group_pending, __ATOMIC_RELAXED) : 0U);
+    return (uint64_t)(task->syscall_restart.kind != KERNEL_SYSCALL_RESTART_NONE) |
+        (uint64_t)task->signal_fault.signal |
+        (uint64_t)task->terminate_requested |
+        (uint64_t)task->signal_restore_mask |
+        (observed & ~__atomic_load_n(&task->signal_blocked, __ATOMIC_RELAXED));
+}
+
+static inline void kernel_task_account_io_return_inline(
+    struct kernel_task *task, int64_t completed, unsigned directions)
+{
+    if (completed < 0 && !(directions & KERNEL_IO_ACCOUNT_VECTOR)) return;
+    if (directions & KERNEL_IO_ACCOUNT_READ) {
+        if (completed > 0)
+            __atomic_store_n(&task->usage.rchar,
+                __atomic_load_n(&task->usage.rchar, __ATOMIC_RELAXED) + (uint64_t)completed,
+                __ATOMIC_RELAXED);
+        __atomic_store_n(&task->usage.syscr,
+            __atomic_load_n(&task->usage.syscr, __ATOMIC_RELAXED) + 1U, __ATOMIC_RELAXED);
+    }
+    if (directions & KERNEL_IO_ACCOUNT_WRITE) {
+        if (completed > 0)
+            __atomic_store_n(&task->usage.wchar,
+                __atomic_load_n(&task->usage.wchar, __ATOMIC_RELAXED) + (uint64_t)completed,
+                __ATOMIC_RELAXED);
+        __atomic_store_n(&task->usage.syscw,
+            __atomic_load_n(&task->usage.syscw, __ATOMIC_RELAXED) + 1U, __ATOMIC_RELAXED);
+    }
+}
+
 #endif

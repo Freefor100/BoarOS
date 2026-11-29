@@ -255,8 +255,12 @@ static void remove_mark(struct inotify_mark *mark,struct inotify_mark **retired,
         if (cursor->mark == mark) cursor->mark = mark->group_next;
     mark->group->mark_count--;
     descriptor_remove(mark);
-    if (!--mark->instance->notify_marks)
+    if (!--mark->instance->notify_marks) {
         __atomic_store_n(&mark->instance->notify_ops,NULL,__ATOMIC_RELEASE);
+#if defined(__riscv) || defined(__loongarch__)
+        __atomic_fetch_sub(&kernel_vfs_notify_active_instances,1U,__ATOMIC_RELEASE);
+#endif
+    }
     mark->group->account->inotify_marks--;
     mark->previous=NULL;mark->group_previous=NULL;
     if (!--mark->references) {mark->dispose_next=*retired;*retired=mark;}
@@ -610,8 +614,12 @@ static int watch_install(struct inotify_group *group,struct kernel_vfs_instance 
     group->marks=candidate;
     group->mark_count++;
     descriptor_insert(candidate);
-    if (!instance->notify_marks++)
+    if (!instance->notify_marks++) {
         __atomic_store_n(&instance->notify_ops,&inotify_ops,__ATOMIC_RELEASE);
+#if defined(__riscv) || defined(__loongarch__)
+        __atomic_fetch_add(&kernel_vfs_notify_active_instances,1U,__ATOMIC_RELEASE);
+#endif
+    }
     group->account->inotify_marks++;
     return candidate->wd;
 }

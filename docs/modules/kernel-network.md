@@ -230,6 +230,6 @@ flowchart TD
 - **协议所有权、重组与 `netlink`（宿主）**：`make test-lwip-host`、`make test-lwip-reassembly-host`、`python3 -B tests/host/network_owner.py --sanitize`、`sh tests/host/tcp-waitall.sh`、`sh tests/host/netlink-notify.sh`。
 - **双架构客机与外部网络验证**：`tests/userland/network-external.py`、`tests/userland/ipv6-external.py`、`tests/userland/ipv6-multicast.py`、`tests/userland/rtnetlink.py`、`tests/userland/tcp-waitall.py`、`tests/userland/tcp-cork.py`、`tests/userland/tcp-keepalive.py`、`tests/userland/tcp-info.py`、`tests/workloads/network/packet_ring.c`。
 - **IPv4 控制消息对照**。静态编译 `tests/userland/ipv4-ancillary.c` 后，将程序作为 `tests/diff-abi/harness.py --program` 的输入，并用 `--case-manifest tests/userland/ipv4-ancillary-cases.txt` 固定比较顺序。BoarOS 与固定 Linux 运行同一程序，比较回环报文的源地址、控制消息内容与截断行为。
-- **固定工作量吞吐与延迟对照**：`python3 -B tests/cost/network-budget-experiment.py --help`。
+- **固定工作量吞吐与延迟对照**：`python3 -B tests/userland/network-external.py --help`。
 
 </details>

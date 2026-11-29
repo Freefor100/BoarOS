@@ -82,6 +82,6 @@ flowchart LR
 
 - **时钟驯服与 vDSO 一致性**：`tests/userland/clock-discipline.c`、`tests/diff-abi/`（coarse clock 与时间边界用例）。
 - **POSIX 定时器、`timerfd` 与信号超时**：`tests/workloads/event/`、`tests/userland/ipc-fds.py`。
-- **CPU 记账与定时器迟到测量**：详见 [CPU 记账测量](../learning/cpu-accounting-cost.md) 与 `tests/cost/accounting/cost.py`。
+- **CPU 记账与定时器迟到测量**：详见 [CPU 记账测量](../learning/cpu-accounting-cost.md)。
 
 </details>

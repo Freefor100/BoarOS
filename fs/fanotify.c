@@ -288,8 +288,12 @@ static void unlink_mark(struct fan_mark *mark)
         for (unsigned i = 0; i < 3; ++i)
             if (cursor->mark[i] == mark) cursor->mark[i] = mark->group_next;
     struct kernel_vfs_instance *instance = mark->key.instance;
-    if (!--instance->fanotify_marks)
+    if (!--instance->fanotify_marks) {
         __atomic_store_n(&instance->fanotify_ops, NULL, __ATOMIC_RELEASE);
+#if defined(__riscv) || defined(__loongarch__)
+        __atomic_fetch_sub(&kernel_vfs_notify_active_instances, 1U, __ATOMIC_RELEASE);
+#endif
+    }
     if (!(mark->group->init_flags & FAN_UNLIMITED_MARKS))
         mark->group->account->fanotify_marks--;
     mark->group->mark_count--;
@@ -1661,8 +1665,12 @@ static int update_mark(struct fan_group *group, struct fan_key key, unsigned fla
                     if (*list) (*list)->group_previous = &mark->group_next;
                     *list = mark;
                     RB_INSERT(fan_marks, &marks, mark);
-                    if (!key.instance->fanotify_marks++)
+                    if (!key.instance->fanotify_marks++) {
                         __atomic_store_n(&key.instance->fanotify_ops, &fan_ops, __ATOMIC_RELEASE);
+#if defined(__riscv) || defined(__loongarch__)
+                        __atomic_fetch_add(&kernel_vfs_notify_active_instances, 1U, __ATOMIC_RELEASE);
+#endif
+                    }
                     if (!(group->init_flags & FAN_UNLIMITED_MARKS))
                         group->account->fanotify_marks++;
                     group->mark_count++;

@@ -23,6 +23,7 @@ struct kernel_task_usage {
 struct kernel_cpu_account_scope { struct kernel_task *task; uint32_t restore_mode; };
 /* 架构trap/返回入口已关闭本地IRQ；数值发布期间不等待、不迁移。 */
 void kernel_cpu_account_trap_begin(struct kernel_cpu_account_scope *, int user, int interrupt);
+void kernel_cpu_account_user_trap_begin(void);
 void kernel_cpu_account_interrupt_end(struct kernel_cpu_account_scope *);
 static inline void kernel_cpu_account_trap_end(struct kernel_cpu_account_scope *scope)
 {

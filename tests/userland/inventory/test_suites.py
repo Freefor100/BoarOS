@@ -26,7 +26,7 @@ class ObservationTests(unittest.TestCase):
         here=Path(__file__).parent
         required={line for line in (here/'linux.config').read_text().splitlines()
                   if line.startswith('CONFIG_') and line.endswith('=y')}
-        actual=set((here.parent/'smp/linux-user.config').read_text().splitlines())
+        actual=set((here.parents[1]/'smp/linux-user.config').read_text().splitlines())
         self.assertFalse(required-actual, sorted(required-actual))
     def test_execution_profile_does_not_change_default_architecture_facts(self):
         original = suites.PROFILES['riscv'].boot('qemu', 'kernel', '512M')

@@ -8,6 +8,9 @@
 #include <kernel/open_file.h>
 #include <kernel/scheduler.h>
 #include <kernel/task.h>
+#if defined(__riscv) || defined(__loongarch__)
+#include <kernel/task_state.h>
+#endif
 #include <kernel/tmpfs.h>
 #include <kernel/socket.h>
 #include <kernel/uaccess.h>
@@ -553,7 +556,11 @@ enum kernel_syscall_status syscall_handle_read(
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+#if defined(__riscv) || defined(__loongarch__)
+    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
+#else
     kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
+#endif
     decoded->value = linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -684,7 +691,11 @@ enum kernel_syscall_status syscall_handle_pread64(
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+#if defined(__riscv) || defined(__loongarch__)
+    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
+#else
     kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
+#endif
     decoded->value = linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -719,7 +730,11 @@ enum kernel_syscall_status syscall_handle_pwrite64(
                             &linux_result) != KERNEL_FILES_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+#if defined(__riscv) || defined(__loongarch__)
+    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
+#else
     kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
+#endif
     decoded->value = linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -750,7 +765,11 @@ enum kernel_syscall_status syscall_handle_write(
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+#if defined(__riscv) || defined(__loongarch__)
+    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
+#else
     kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
+#endif
     decoded->value = linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
 }

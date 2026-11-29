@@ -1638,6 +1638,18 @@ static uint64_t ext4_group_age_deadline(const struct jbd_trans *running)
 	return idle < maximum ? idle : maximum;
 }
 
+static uint64_t ext4_group_join_deadline(const struct ext4_mountpoint *mp)
+{
+	const struct jbd_journal *journal = mp->fs.jbd_journal;
+	const struct ext4_journal_runtime *runtime = &mp->journal_runtime;
+	uint64_t deadline = journal->sync_join_deadline_ns;
+	if (journal->running && !journal->running->ordered_count &&
+	    journal->sync_data_join_deadline_ns > deadline &&
+	    runtime->join_pending_data && runtime->join_pending_data(runtime->context))
+		deadline = journal->sync_data_join_deadline_ns;
+	return deadline;
+}
+
 __unused
 static bool ext4_group_due(struct ext4_mountpoint *mp, bool force)
 {
@@ -1651,7 +1663,7 @@ static bool ext4_group_due(struct ext4_mountpoint *mp, bool force)
 	 * its fixed target is sealed as soon as that consumer becomes available. */
 	bool sync_due = journal->seal_target >= running->sequence &&
 		!journal->committing && TAILQ_EMPTY(&journal->sealed_queue) &&
-		now >= journal->sync_join_deadline_ns;
+		now >= ext4_group_join_deadline(mp);
 	return force || sync_due ||
 		(uint64_t)running->reserved_logs * journal->block_size >= 256 * 1024 ||
 		now >= ext4_group_age_deadline(running);
@@ -1708,6 +1720,7 @@ static int ext4_group_wait_with_retry(struct ext4_mountpoint *mp, uint64_t targe
 	if (error || reached >= target) return error;
 	if (journal->seal_target < target) journal->seal_target = target;
 	journal->sync_join_deadline_ns = 0;
+	journal->sync_data_join_deadline_ns = 0;
 	if (kind == EXT4_JOURNAL_WAIT_ORDERED_RELEASE && journal->ordered_release_target < target)
 		__atomic_store_n(&journal->ordered_release_target,target,__ATOMIC_RELEASE);
 	if (kind == EXT4_JOURNAL_WAIT_CHECKPOINT && journal->checkpoint_target < target)
@@ -2142,10 +2155,11 @@ int ext4_journal_group_progress(const char *mount_point, struct ext4_journal_pro
 			(!TAILQ_EMPTY(&journal->sealed_queue) || ext4_group_due(mp, false));
 		bool checkpoint_ready = jbd_journal_checkpoint_ready(journal);
 		uint64_t deadline = running ? ext4_group_age_deadline(running) : 0;
+		uint64_t join_deadline = ext4_group_join_deadline(mp);
 		if (running && !journal->committing && TAILQ_EMPTY(&journal->sealed_queue) &&
-		    journal->seal_target >= running->sequence && journal->sync_join_deadline_ns &&
-		    journal->sync_join_deadline_ns < deadline)
-			deadline = journal->sync_join_deadline_ns;
+		    journal->seal_target >= running->sequence && join_deadline &&
+		    join_deadline < deadline)
+			deadline = join_deadline;
 		*progress = (struct ext4_journal_progress){
 			.accepted = journal->accepted_sequence, .sealed = journal->sealed_sequence,
 			.durable = journal->durable_sequence, .checkpoint = journal->checkpoint_sequence,
@@ -2474,6 +2488,14 @@ bool ext4_file_read_clock(const ext4_file *file, struct ext4_timestamp *now)
 {
     return file && file->mp && file->mp->mounted && file->mp->clock &&
         file->mp->clock(now);
+}
+
+bool ext4_file_uses_clock(const ext4_file *file, ext4_clock_read clock)
+{
+    if (__builtin_expect(!file, 0)) return false;
+    const struct ext4_mountpoint *mp = file->mp;
+    if (__builtin_expect(!mp, 0)) return false;
+    return (((uint64_t)(!mp->mounted) | (uint64_t)(mp->clock != clock)) == 0U);
 }
 
 int ext4_mount_setup_inode_observer(const char *mount_point,
@@ -4722,6 +4744,21 @@ bool ext4_file_overwrite_mapped(const ext4_file *file, uint64_t offset, size_t l
     return offset >= da->mapped_first * block && offset <= end && length <= end - offset;
 }
 
+bool ext4_file_extend_reserved(const ext4_file *file, uint64_t offset, size_t length)
+{
+    struct ext4_delalloc *da = file->delalloc;
+    struct ext4_fs *fs = &file->mp->fs;
+    if (!da || !fs->jbd_journal || fs->read_only || ext4_current_operation(fs))
+        return false;
+    uint64_t block = fs->bdev->lg_bsize;
+    unsigned within = offset % block;
+    if (!within || length > block - within) return false;
+    uint64_t logical = offset / block;
+    /* The inode writer stabilizes the credit already accepted by a write. */
+    const struct ext4_delalloc_chunk *chunk = delalloc_find(da, logical >> 6);
+    return chunk && (chunk->accepted & (UINT64_C(1) << (logical & 63)));
+}
+
 int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t *ready,
     struct file_write_reservation *ticket)
 {
@@ -4746,7 +4783,9 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
      * On that inode, the I/O writer and space-counter guard suffice until a
      * mapping change invalidates this fact through delalloc_range(). */
     bool fresh_extent=stable_mapping && __atomic_load_n(&da->fresh_extent,__ATOMIC_RELAXED);
-    if (!fresh_extent) EXT4_MP_LOCK(file->mp);
+    bool single_block=stable_mapping && length<=block && length<=block-offset%block;
+    bool locked=!stable_mapping;
+    if (locked) EXT4_MP_LOCK(file->mp);
     struct ext4_inode_ref ref;
     bool have_ref=false;
     int r=EOK;
@@ -4773,6 +4812,12 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
             holes=delalloc_mask(bit,maximum);
         } else if (!range.count) {
             if (!have_ref) {
+                /* The inode writer protects the reservation index. Enter
+                 * the backend only if this range needs a physical lookup. */
+                if (!locked) {
+                    EXT4_MP_LOCK(file->mp);
+                    locked = true;
+                }
                 r=ext4_fs_get_inode_ref_read(fs,file->inode,&ref);
                 if (r)break;
                 have_ref=true;
@@ -4811,7 +4856,11 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
         if (r)break;
         if (!range.count) {r=EIO;break;}
         if (range.count>maximum)range.count=maximum;
-        if (!range.block) {
+        uint64_t mask=range.block?0:delalloc_mask(bit,range.count);
+        /* A previous successful write owns these credits. Only ranges with
+         * unaccepted blocks require a borrow and completion ticket. */
+        if (!range.block && !(single_block && existing &&
+            (existing->accepted & mask) == mask)) {
             struct file_write_reservation *change=ticket->owner?ext4_calloc(1,sizeof(*change)):ticket;
             struct ext4_delalloc_chunk *candidate=missing_chunk?ext4_calloc(1,sizeof(*candidate)):NULL;
             if (!change || (missing_chunk && !candidate)) {
@@ -4819,7 +4868,7 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
                 ext4_free(candidate);r=ENOMEM;break;
             }
             if (candidate)candidate->key=key;
-            uint64_t mask=delalloc_mask(bit,range.count),missing=mask&~(existing?existing->mask:0);
+            uint64_t missing=mask&~(existing?existing->mask:0);
             unsigned charged=delalloc_count(missing);
             bool pending_extent_space=false;
             if (charged) {
@@ -4875,7 +4924,7 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
         *ready+=bytes;
     }
     int put=have_ref?ext4_fs_put_inode_ref(&ref):EOK;if(!r)r=put;
-    if (!fresh_extent) EXT4_MP_UNLOCK(file->mp);
+    if (locked) EXT4_MP_UNLOCK(file->mp);
     return r;
 }
 void ext4_file_accept_reservation(ext4_file *file,struct file_write_reservation *ticket,uint64_t start,uint64_t accepted_end)
@@ -6904,6 +6953,16 @@ int ext4_file_sync_metadata_prepare(ext4_file *file, bool data_only, uint64_t *t
                 if (journal->seal_target < sequence) {
                     journal->seal_target = sequence;
                     journal->sync_join_deadline_ns = 0;
+                    journal->sync_data_join_deadline_ns = 0;
+                    if (journal->running && journal->running->sequence == sequence &&
+                        !journal->running->ordered_count &&
+                        runtime->now_ns && runtime->join_pending_data &&
+                        runtime->join_pending_data(runtime->context)) {
+                        /* Give concurrent data drains one opportunity to
+                         * join this group. Later syncs cannot extend it. */
+                        uint64_t now = runtime->now_ns(runtime->context);
+                        journal->sync_data_join_deadline_ns = now + UINT64_C(16000000);
+                    }
                     if (join && journal->running && journal->running->sequence == sequence &&
                         !journal->running->ordered_count && !journal->committing &&
                         TAILQ_EMPTY(&journal->sealed_queue)) {

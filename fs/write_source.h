@@ -209,6 +209,20 @@ static inline void kernel_vfs_write_source_finish(struct kernel_vfs_write_source
 
 int kernel_page_cache_write_source(struct kernel_page_cache *, struct kernel_vfs_file *,
     uint64_t offset, struct kernel_vfs_write_source *, size_t size, size_t *written);
+#if BOAROS_MAX_CPUS == 1
+/* The inode I/O writer stabilizes the admitted mapping or reservation. */
+bool kernel_page_cache_try_write_resident(struct kernel_page_cache *, struct kernel_vfs_node *,
+    uint64_t offset, struct kernel_vfs_write_source *, size_t length, bool *notify_dirty);
+/* Caller holds local interrupts masked and verified inode/cache locks idle. */
+bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache *,
+    struct kernel_vfs_node *, uint64_t offset, struct kernel_mm *, uint64_t address,
+    size_t length, bool *notify_dirty);
+bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *, struct kernel_mm *,
+    uint64_t user_buffer, size_t count, uint64_t *offset_in_out, uint64_t fsize_limit,
+    bool *notify_dirty_out, struct kernel_page_cache **cache_out,
+    struct kernel_vfs_node **node_out);
+void kernel_page_cache_notify_dirty_node(struct kernel_page_cache *, struct kernel_vfs_node *);
+#endif
 /* The file-copy caller holds the destination write operation and the source
  * prefix alive until this returns. Source and destination are distinct inodes. */
 int kernel_vfs_pwrite_cached(struct kernel_vfs_file *,uint64_t offset,

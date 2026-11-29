@@ -77,20 +77,6 @@ static unsigned char
                            BOAROS_PAGE_SIZE]
     __attribute__((aligned(BOAROS_PAGE_SIZE)));
 
-static void *direct_map_page_access(uint64_t physical_address)
-{
-    uint64_t virtual_address;
-
-    if (riscv_direct_map_pa_to_va(physical_address,
-                                  BOAROS_PAGE_SIZE,
-                                  &virtual_address) !=
-        RISCV_DIRECT_MAP_STATUS_OK) {
-        return 0;
-    }
-
-    return (void *)(uintptr_t)virtual_address;
-}
-
 static void shutdown_for_dtb_error(enum dtb_status status)
     __attribute__((noreturn));
 
@@ -637,7 +623,7 @@ static void verify_direct_map_runtime(void)
     virt_uart_puts(" offset=");
     virt_uart_put_hex((unsigned long)(virtual_address - physical_address));
     virt_uart_puts(" access=");
-    virt_uart_put_hex((unsigned long)(uintptr_t)direct_map_page_access);
+    virt_uart_put_hex((unsigned long)(uintptr_t)riscv_direct_map_page_access);
     virt_uart_puts(" value=");
     virt_uart_put_hex((unsigned long)pattern);
     virt_uart_puts(" reused=");
@@ -931,7 +917,7 @@ static void kernel_main_high(void)
 
     page_status = physical_page_allocator_bind_access(
         &page_allocator,
-        direct_map_page_access);
+        riscv_direct_map_page_access);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         shutdown_for_physical_page_error(page_status);
     }

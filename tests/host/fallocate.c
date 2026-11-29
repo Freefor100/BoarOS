@@ -568,6 +568,7 @@ static void delayed_allocation(struct kernel_page_cache *cache, struct kernel_vf
         unsigned queries=__atomic_load_n(&reservation_extent_queries,__ATOMIC_RELAXED);
         assert(!ext4_file_reserve_write(raw,0,2*block,&ready,&a) && ready==2*block);
         assert(__atomic_load_n(&reservation_extent_queries,__ATOMIC_RELAXED)==queries);
+        assert(!ext4_file_extend_reserved(raw,block+1,block-1));
         struct lwext4_mount_adapter *adapter=lwext4_instance(mount->private_data);
         reservation_state_lock=adapter->locks.state_lock;reservation_state_calls=0;
         adapter->locks.state_lock=count_reservation_state_lock;
@@ -580,6 +581,12 @@ static void delayed_allocation(struct kernel_page_cache *cache, struct kernel_vf
         adapter->locks.state_lock=reservation_state_lock;
         assert(!reservation_state_calls);
         ext4_file_finish_reservation(raw,&b,block,2*block);
+        assert(ext4_file_extend_reserved(raw,block+1,block-1));
+        assert(!ext4_file_extend_reserved(raw,block+1,block));
+        assert(!ext4_file_extend_reserved(raw,block,block));
+        struct file_write_reservation reuse={0};
+        assert(!ext4_file_reserve_write(raw,block+1,1,&ready,&reuse) &&
+               ready==1 && !reuse.owner && fs->delayed_blocks==baseline+2);
         ext4_file_finish_reservation(raw,&a,0,0);
         assert(fs->delayed_blocks==baseline+1);
         if (adapter->locks.resource_acquire) {
@@ -594,6 +601,7 @@ static void delayed_allocation(struct kernel_page_cache *cache, struct kernel_vf
             assert(!reservation_state_calls && fs->delayed_blocks==baseline+1);
         }
         ext4_file_release_reservations(raw,0);
+        assert(!ext4_file_extend_reserved(raw,block+1,block-1));
         assert(fs->delayed_blocks==baseline);
         assert(!ext4_file_reserve_write(raw,0,block,&ready,&a));
         reservation_state_lock=adapter->locks.state_lock;reservation_state_calls=0;

@@ -131,9 +131,33 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
     return 0;
 #endif
 }
+
+static inline void grant_available(struct kernel_rwlock *lock,
+    struct kernel_io_context *owner, int write)
+{
+    if (write) lock->writer = owner;
+    else {
+        if (lock->readers == UINT32_MAX) __builtin_trap();
+        lock->readers++;
+    }
+}
+
+static inline void install_guard(struct kernel_rwlock *lock,
+    struct kernel_lock_guard *guard, struct kernel_io_context *owner, int write)
+{
+    *guard = (struct kernel_lock_guard){.lock=lock, .owner=owner,
+        .previous=owner->locks, .write=write};
+    owner->locks = guard;
+}
+
 static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only)
 {
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    uintptr_t local_irq = arch_interrupt_save();
+    kernel_assert_can_block_local();
+#else
     kernel_assert_can_block();
+#endif
     COST_SCOPE(acquire_cost, OPERATION_TICKS);
     struct kernel_io_context *owner = kernel_io_context_current();
     if (!lock || !guard || guard->lock || !lock->waiters.initialized) __builtin_trap();
@@ -144,6 +168,16 @@ static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, 
         if (outer->rank > lock->rank ||
             (outer->rank == lock->rank && outer->key >= lock->key)) __builtin_trap();
     }
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    /* No other CPU can touch metadata, and the immediate grant cannot sleep. */
+    int available = !kernel_rwlock_busy_locked(lock, write);
+    if (available) {
+        grant_available(lock, owner, write);
+        install_guard(lock, guard, owner, write);
+    }
+    arch_interrupt_restore(local_irq);
+    if (available || try_only) return available;
+#endif
 #if BOAROS_COST_DIAGNOSTICS
     unsigned rank = kernel_cost_rank(lock->rank);
     enum kernel_cost_metric metric = kernel_cost_lock_metric(rank);
@@ -171,23 +205,14 @@ static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, 
         (void)acquire_waiter(lock, owner, write, &metadata, irq);
 #endif
     } else {
-        if (write) lock->writer = owner;
-        else {
-            if (lock->readers == UINT32_MAX) __builtin_trap();
-            lock->readers++;
-        }
+        grant_available(lock, owner, write);
 #if BOAROS_COST_DIAGNOSTICS
         grant_ticks = kernel_cost_clock();
 #endif
     }
-    *guard = (struct kernel_lock_guard){lock, owner, owner->locks, write
-#if BOAROS_COST_DIAGNOSTICS
-        ,0,0
-#endif
-    };
     /* The raw unlock may enable IRQ/preemption: publish the actual owner
      * chain first, not in a second surrounding IRQ-disabled region. */
-    owner->locks=guard;
+    install_guard(lock, guard, owner, write);
     kernel_raw_lock_release(&metadata);
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t cost_irq=kernel_cost_lock();
@@ -223,6 +248,21 @@ void kernel_rwlock_read(struct kernel_rwlock *lock, struct kernel_lock_guard *gu
 { (void)acquire(lock, guard, 0, 0); }
 void kernel_rwlock_write(struct kernel_rwlock *lock, struct kernel_lock_guard *guard)
 { (void)acquire(lock, guard, 1, 0); }
+
+static inline void drop_grant(struct kernel_rwlock *lock,
+    struct kernel_lock_guard *guard, struct kernel_io_context *owner)
+{
+    if (guard->write) {
+        if (lock->writer != owner || lock->readers) __builtin_trap();
+        lock->writer = 0;
+    } else {
+        if (lock->writer || !lock->readers) __builtin_trap();
+        lock->readers--;
+    }
+    owner->locks = guard->previous;
+    *guard = (struct kernel_lock_guard){0};
+}
+
 /* RV/LA 函数体不足 1 KiB；入口对齐避免频繁释放时跨代码页拆分短指令序列。 */
 __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard *guard)
 {
@@ -230,6 +270,13 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
     if (!guard || !guard->lock || guard->owner != owner || owner->locks != guard)
         __builtin_trap();
     struct kernel_rwlock *lock = guard->lock;
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    uintptr_t local_irq = arch_interrupt_save();
+    int empty = !lock->pending_head;
+    if (empty) drop_grant(lock, guard, owner);
+    arch_interrupt_restore(local_irq);
+    if (empty) return;
+#endif
 #if BOAROS_COST_DIAGNOSTICS
     struct kernel_cost_scope hold = {
         .start=guard->cost_start,
@@ -239,18 +286,10 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
 #endif
     struct kernel_raw_guard metadata = {0};
     kernel_raw_lock_acquire(&lock->metadata, &metadata);
-    if (guard->write) {
-        if (lock->writer != owner || lock->readers) __builtin_trap();
-        lock->writer = 0;
-    } else {
-        if (lock->writer || !lock->readers) __builtin_trap();
-        lock->readers--;
-    }
+    drop_grant(lock, guard, owner);
 #if BOAROS_COST_DIAGNOSTICS
     released = kernel_cost_clock();
 #endif
-    owner->locks = guard->previous;
-    *guard = (struct kernel_lock_guard){0};
     if (!lock->writer && !lock->readers && !lock->handoff_owner && lock->pending_head) {
         lock->handoff_owner = owner;
         struct kernel_lock_waiter *boundary = lock->pending_tail;

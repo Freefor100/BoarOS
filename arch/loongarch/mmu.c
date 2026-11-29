@@ -518,15 +518,44 @@ static enum arch_mmu_status walk_leaf(const struct arch_mmu_user_space *s,
         current = table(s, *entry);
     }
 }
+static inline uint64_t *walk_base_slot(const struct arch_mmu_user_space *s, uint64_t address)
+{
+    if (__builtin_expect(!s, 0)) return NULL;
+    if (__builtin_expect(((s->state != ARCH_MMU_USER_SPACE_LIVE) |
+                          (address >= ARCH_MMU_USER_LIMIT) |
+                          (s->root_entries == NULL) |
+                          (s->allocator == NULL) |
+                          (s->table_pages == 0U)) != 0, 0))
+        return NULL;
+    if (__builtin_expect(s->allocator->access == la_virt_page_access, 1)) {
+        uint64_t e2 = s->root_entries[(address >> 36U) & (ENTRIES - 1U)];
+        if (__builtin_expect(((e2 == 0U) | ((e2 & ~PTE_ADDRESS) != 0U)) != 0, 0)) return NULL;
+        uint64_t *l1 = la_virt_direct_page(e2);
+        uint64_t e1 = l1[(address >> 25U) & (ENTRIES - 1U)];
+        if (__builtin_expect(((e1 == 0U) | ((e1 & ~PTE_ADDRESS) != 0U)) != 0, 0)) return NULL;
+        uint64_t *l0 = la_virt_direct_page(e1);
+        return &l0[(address >> 14U) & (ENTRIES - 1U)];
+    }
+    uint64_t *slot;
+    uint32_t order;
+    if (walk_leaf(s, address, &slot, &order) || order) return NULL;
+    return slot;
+}
 int arch_mmu_user_base_page(const struct arch_mmu_user_space *s,uint64_t address,
     uint32_t access,uint64_t *physical)
 {
-    uint64_t *slot;
-    uint32_t order;
-    if (walk_leaf(s,address,&slot,&order) || order) return 0;
-    uint64_t entry=*slot;
-    if ((leaf_permissions(entry)&(access|ARCH_MMU_USER))!=(access|ARCH_MMU_USER)) return 0;
-    *physical=entry&PTE_ADDRESS;
+    uint64_t *slot = walk_base_slot(s, address);
+    if (__builtin_expect(!slot, 0)) return 0;
+    uint64_t entry = *slot;
+    uint64_t required = PTE_PRESENT | ((access & ARCH_MMU_WRITE) ? PTE_DIRTY : 0U);
+    uint64_t rejected = PTE_HUGE | PTE_NONE |
+        ((access & ARCH_MMU_READ) ? PTE_NR : 0U) |
+        ((access & ARCH_MMU_WRITE) ? PTE_COW : 0U) |
+        ((access & ARCH_MMU_EXECUTE) ? PTE_NX : 0U);
+    if (__builtin_expect((((entry & (required | rejected)) != required) |
+                          ((access & ~(ARCH_MMU_USER | ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE)) != 0U)) != 0, 0))
+        return 0;
+    *physical = entry & PTE_ADDRESS;
     return 1;
 }
 
@@ -542,9 +571,8 @@ unsigned la_mmu_accessible_base_pages(const struct arch_mmu_user_space *s, uint6
     unsigned ready = 0;
     while (ready < count) {
         uint64_t address = first + (uint64_t)ready * BOAROS_PAGE_SIZE;
-        uint64_t *slot;
-        uint32_t order;
-        if (walk_leaf(s, address, &slot, &order) || order) break;
+        uint64_t *slot = walk_base_slot(s, address);
+        if (!slot) break;
         unsigned end = ready + ENTRIES - ((address >> BOAROS_PAGE_SHIFT) & (ENTRIES - 1));
         if (end > count) end = count;
         for (; ready < end; ready++, slot++) {

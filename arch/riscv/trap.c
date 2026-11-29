@@ -22,6 +22,7 @@
 #include <kernel/time.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
+#include <kernel/vfs.h>
 #include <kernel/ptrace.h>
 #include <kernel/tick.h>
 
@@ -142,6 +143,158 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
     kernel_cost_irq_disabled(kernel_cost_cpu_current()->trap_timestamp);
 #endif
     int from_user = (frame->sstatus & RISCV_SSTATUS_SPP) == 0U;
+    if (__builtin_expect(((from_user != 0) & (frame->scause == RISCV_SCAUSE_USER_ECALL)) != 0, 1)) {
+        kernel_cpu_account_user_trap_begin();
+#if BOAROS_USER_SMP
+        kernel_cpu_current()->user_traps++;
+#endif
+        /* 用户陷入已切到所属内核栈且关闭中断；在此核对一次真实执行者。 */
+        struct kernel_task *caller = arch_current_thread_get();
+        if (__builtin_expect((((caller == NULL) | (frame->kernel_tp != (uintptr_t)caller) |
+                               (kernel_cpu_current()->current != caller)) != 0), 0))
+            riscv_trap_fatal(frame);
+        struct kernel_ptrace_state *tracer = __atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(tracer != NULL, 0) && !kernel_ptrace_syscall_enter(caller, frame))
+            return;
+#if BOAROS_USER_SMP
+        kernel_cpu_current()->syscall_dispatches++;
+#endif
+#if !BOAROS_COST_DIAGNOSTICS
+        uint64_t number = frame->a7;
+        uint32_t option = (uint32_t)frame->a0;
+        int fast_meta = (number == LINUX_SYSCALL_GETPID) |
+            ((number == LINUX_SYSCALL_PRCTL) &
+             (option - LINUX_PR_SET_TIMERSLACK <= LINUX_PR_GET_TIMERSLACK - LINUX_PR_SET_TIMERSLACK));
+        if (__builtin_expect(fast_meta != 0, 0) && !tracer &&
+                             frame->sepc <= UINT64_MAX - 4 &&
+                             !__atomic_load_n(&caller->seccomp_mode, __ATOMIC_RELAXED) &&
+                             !kernel_bpf_trace_active()) {
+            int64_t value;
+            if (number == LINUX_SYSCALL_GETPID) {
+                kernel_pid_t pid;
+                if (kernel_task_user_tgid(caller, &pid) != KERNEL_TASK_STATUS_OK) riscv_trap_fatal(frame);
+                value = pid;
+            } else if (option == LINUX_PR_SET_TIMERSLACK) {
+                kernel_task_timerslack_set(caller, frame->a1);
+                value = 0;
+            } else value = (int64_t)kernel_task_timerslack_get(caller);
+            kernel_bpf_trace_exit(caller, number, value);
+            frame->a0 = (uint64_t)value;
+            frame->sepc += 4;
+            if (caller->ptrace) kernel_ptrace_syscall_exit(caller, frame, number);
+            return;
+        }
+#endif
+        struct kernel_syscall_request request = {
+            .number = frame->a7,
+            .user_sp = frame->sp,
+            .instruction_pointer = frame->sepc + 4,
+            .arguments = {
+                frame->a0, frame->a1, frame->a2,
+                frame->a3, frame->a4, frame->a5,
+            },
+        };
+        struct kernel_syscall_result result;
+        if (__builtin_expect(kernel_syscall_dispatch(caller, &request, &result) !=
+                             KERNEL_SYSCALL_STATUS_OK, 0)) {
+            riscv_trap_fatal(frame);
+        }
+        if (__builtin_expect((((result.action != KERNEL_SYSCALL_ACTION_RETURN) |
+                               (result.value == -KERNEL_ERESTARTSYS) |
+                               (frame->sepc > UINT64_MAX - 4U)) == 0), 1)) {
+            kernel_bpf_trace_exit(caller, (int32_t)request.number, result.value);
+            frame->a0 = (unsigned long)result.value;
+            frame->sepc += 4U;
+            if (__builtin_expect(caller->ptrace != NULL, 0))
+                kernel_ptrace_syscall_exit(caller, frame, request.number);
+            return;
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_EXIT_GROUP) {
+            kernel_user_group_exit(KERNEL_THREAD_EXIT_SYSCALL, (uint64_t)result.value, 0U);
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_EXIT) {
+            kernel_user_thread_exit(KERNEL_THREAD_EXIT_SYSCALL, (uint64_t)result.value, 0U);
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_EXEC) {
+            enum kernel_scheduler_status scheduler_status = kernel_scheduler_exec_commit();
+            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
+                riscv_scheduler_fatal(frame, scheduler_status);
+            }
+            kernel_bpf_trace_exit(kernel_task_current(), (int32_t)request.number, 0);
+            if (kernel_task_current()->ptrace) kernel_ptrace_syscall_exit(kernel_task_current(), frame, request.number);
+            return;
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_CLONE3) {
+            enum kernel_scheduler_status status = kernel_clone3_current(frame, caller, &request, &result.value);
+            if (status != KERNEL_SCHEDULER_STATUS_OK) riscv_scheduler_fatal(frame, status);
+            result.action = KERNEL_SYSCALL_ACTION_RETURN;
+        } else if (result.action == KERNEL_SYSCALL_ACTION_CLONE) {
+            enum kernel_scheduler_status scheduler_status = riscv_process_clone_current(
+                frame, request.arguments[0], request.arguments[1], request.arguments[2],
+                request.arguments[3], request.arguments[4], request.arguments[2], NULL, 0,
+                -1, &result.value);
+            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
+                riscv_scheduler_fatal(frame, scheduler_status);
+            }
+            result.action = KERNEL_SYSCALL_ACTION_RETURN;
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_WAIT4) {
+            enum kernel_scheduler_status scheduler_status = kernel_scheduler_wait4_current(
+                (int64_t)(int32_t)(uint32_t)request.arguments[0], request.arguments[1],
+                (uint32_t)request.arguments[2], request.arguments[3], &result.value);
+            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
+                riscv_scheduler_fatal(frame, scheduler_status);
+            }
+            result.action = KERNEL_SYSCALL_ACTION_RETURN;
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_WAITID) {
+            enum kernel_scheduler_status scheduler_status = kernel_scheduler_waitid_current(
+                (int32_t)request.arguments[0], (int64_t)(int32_t)(uint32_t)request.arguments[1],
+                request.arguments[2], (uint32_t)request.arguments[3], request.arguments[4],
+                &result.value);
+            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
+                riscv_scheduler_fatal(frame, scheduler_status);
+            }
+            result.action = KERNEL_SYSCALL_ACTION_RETURN;
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_YIELD) {
+            enum kernel_scheduler_status scheduler_status = kernel_scheduler_yield_current();
+            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
+                riscv_scheduler_fatal(frame, scheduler_status);
+            }
+            result.value = 0;
+            result.action = KERNEL_SYSCALL_ACTION_RETURN;
+        }
+        if (result.action == KERNEL_SYSCALL_ACTION_SIGNAL_RETURN) {
+            riscv_signal_restore_current(frame);
+            kernel_bpf_trace_exit(kernel_task_current(), (int32_t)frame->a7, (int64_t)frame->a0);
+            if (kernel_task_current()->ptrace) kernel_ptrace_syscall_exit(kernel_task_current(), frame, request.number);
+            return;
+        }
+        if (result.action != KERNEL_SYSCALL_ACTION_RETURN &&
+            result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL) {
+            riscv_trap_fatal(frame);
+        }
+        kernel_bpf_trace_exit(caller, (int32_t)request.number, result.value);
+        if (result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value == -KERNEL_ERESTARTSYS) {
+            if (caller->ptrace) {
+                uint64_t argument = frame->a0;
+                frame->a0 = (uint64_t)result.value; frame->sepc += 4;
+                kernel_ptrace_syscall_exit(caller, frame, request.number);
+                if ((int64_t)frame->a0 != -KERNEL_ERESTARTSYS) return;
+                frame->a0 = argument; frame->sepc -= 4;
+            }
+            kernel_signal_note_syscall_restart(caller);
+            return;
+        }
+        if (frame->sepc > UINT64_MAX - 4U) {
+            kernel_user_thread_exit(KERNEL_THREAD_EXIT_USER_FAULT, frame->scause, frame->stval);
+        }
+        frame->a0 = (unsigned long)result.value;
+        frame->sepc += 4U;
+        if (caller->ptrace) kernel_ptrace_syscall_exit(caller, frame, request.number);
+        return;
+    }
     struct kernel_cpu_account_scope accounting __attribute__((cleanup(kernel_cpu_account_trap_end)));
     kernel_cpu_account_trap_begin(&accounting, from_user, !!(frame->scause & RISCV_SCAUSE_INTERRUPT));
 #if BOAROS_USER_SMP
@@ -254,174 +407,6 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
         }
     }
 
-    if (from_user && frame->scause == RISCV_SCAUSE_USER_ECALL) {
-        /* 用户陷入已切到所属内核栈且关闭中断；在此核对一次真实执行者。 */
-        struct kernel_task *caller = arch_current_thread_get();
-        if (!caller || frame->kernel_tp != (uintptr_t)caller ||
-            kernel_cpu_current()->current != caller) riscv_trap_fatal(frame);
-        struct kernel_ptrace_state *tracer=__atomic_load_n(&caller->ptrace,__ATOMIC_ACQUIRE);
-        if (tracer && !kernel_ptrace_syscall_enter(caller,frame)) return;
-#if BOAROS_USER_SMP
-        kernel_cpu_current()->syscall_dispatches++;
-#endif
-#if !BOAROS_COST_DIAGNOSTICS
-        uint64_t number = frame->a7;
-        uint32_t option = (uint32_t)frame->a0;
-        int timer_slack = number == LINUX_SYSCALL_PRCTL &&
-            option - LINUX_PR_SET_TIMERSLACK <= LINUX_PR_GET_TIMERSLACK - LINUX_PR_SET_TIMERSLACK;
-        if ((number == LINUX_SYSCALL_GETPID || timer_slack) && !tracer && frame->sepc <= UINT64_MAX - 4 &&
-            !__atomic_load_n(&caller->seccomp_mode,__ATOMIC_RELAXED) &&
-            !kernel_bpf_trace_active()) {
-            int64_t value;
-            if (number == LINUX_SYSCALL_GETPID) {
-                kernel_pid_t pid;
-                if (kernel_task_user_tgid(caller,&pid)!=KERNEL_TASK_STATUS_OK) riscv_trap_fatal(frame);
-                value = pid;
-            } else if (option == LINUX_PR_SET_TIMERSLACK) {
-                kernel_task_timerslack_set(caller, frame->a1);
-                value = 0;
-            } else value = (int64_t)kernel_task_timerslack_get(caller);
-            kernel_bpf_trace_exit(caller, number, value);
-            frame->a0=(uint64_t)value;
-            frame->sepc+=4;
-            if (caller->ptrace) kernel_ptrace_syscall_exit(caller, frame, number);
-            return;
-        }
-#endif
-        struct kernel_syscall_request request = {
-            .number = frame->a7,
-            .user_sp = frame->sp,
-            .instruction_pointer = frame->sepc+4,
-            .arguments = {
-                frame->a0,
-                frame->a1,
-                frame->a2,
-                frame->a3,
-                frame->a4,
-                frame->a5,
-            },
-        };
-        struct kernel_syscall_result result;
-        if (kernel_syscall_dispatch(caller,
-                                    &request,
-                                    &result) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            riscv_trap_fatal(frame);
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_EXIT_GROUP) {
-            kernel_user_group_exit(KERNEL_THREAD_EXIT_SYSCALL,
-                                   (uint64_t)result.value, 0U);
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_EXIT) {
-            kernel_user_thread_exit(KERNEL_THREAD_EXIT_SYSCALL,
-                                    (uint64_t)result.value,
-                                    0U);
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_EXEC) {
-            enum kernel_scheduler_status scheduler_status =
-                kernel_scheduler_exec_commit();
-
-            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
-                riscv_scheduler_fatal(frame, scheduler_status);
-            }
-            kernel_bpf_trace_exit(kernel_task_current(),(int32_t)request.number,0);
-            if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
-            return;
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_CLONE3) {
-            enum kernel_scheduler_status status = kernel_clone3_current(frame, caller, &request, &result.value);
-            if (status != KERNEL_SCHEDULER_STATUS_OK) riscv_scheduler_fatal(frame, status);
-            result.action = KERNEL_SYSCALL_ACTION_RETURN;
-        } else if (result.action == KERNEL_SYSCALL_ACTION_CLONE) {
-            enum kernel_scheduler_status scheduler_status =
-                riscv_process_clone_current(
-                    frame,
-                    request.arguments[0],
-                    request.arguments[1],
-                    request.arguments[2],
-                    request.arguments[3],
-                    request.arguments[4],
-                    request.arguments[2], NULL, 0,
-                    -1,
-                    &result.value);
-
-            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
-                riscv_scheduler_fatal(frame, scheduler_status);
-            }
-            result.action = KERNEL_SYSCALL_ACTION_RETURN;
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_WAIT4) {
-            enum kernel_scheduler_status scheduler_status =
-                kernel_scheduler_wait4_current(
-                    (int64_t)(int32_t)(uint32_t)request.arguments[0],
-                    request.arguments[1],
-                    (uint32_t)request.arguments[2],
-                    request.arguments[3],
-                    &result.value);
-
-            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
-                riscv_scheduler_fatal(frame, scheduler_status);
-            }
-            result.action = KERNEL_SYSCALL_ACTION_RETURN;
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_WAITID) {
-            enum kernel_scheduler_status scheduler_status =
-                kernel_scheduler_waitid_current(
-                    (int32_t)request.arguments[0],
-                    (int64_t)(int32_t)(uint32_t)request.arguments[1],
-                    request.arguments[2],
-                    (uint32_t)request.arguments[3],
-                    request.arguments[4],
-                    &result.value);
-
-            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
-                riscv_scheduler_fatal(frame, scheduler_status);
-            }
-            result.action = KERNEL_SYSCALL_ACTION_RETURN;
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_YIELD) {
-            enum kernel_scheduler_status scheduler_status =
-                kernel_scheduler_yield_current();
-
-            if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
-                riscv_scheduler_fatal(frame, scheduler_status);
-            }
-            result.value = 0;
-            result.action = KERNEL_SYSCALL_ACTION_RETURN;
-        }
-        if (result.action == KERNEL_SYSCALL_ACTION_SIGNAL_RETURN) {
-            riscv_signal_restore_current(frame);
-            kernel_bpf_trace_exit(kernel_task_current(),(int32_t)frame->a7,(int64_t)frame->a0);
-            if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
-            return;
-        }
-        if (result.action != KERNEL_SYSCALL_ACTION_RETURN &&
-            result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL) {
-            riscv_trap_fatal(frame);
-        }
-        kernel_bpf_trace_exit(caller,(int32_t)request.number,result.value);
-        if (result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value == -KERNEL_ERESTARTSYS) {
-            if(caller->ptrace) {
-                uint64_t argument=frame->a0;
-                frame->a0=(uint64_t)result.value;frame->sepc+=4;
-                kernel_ptrace_syscall_exit(caller,frame,request.number);
-                if((int64_t)frame->a0!=-KERNEL_ERESTARTSYS)return;
-                frame->a0=argument;frame->sepc-=4;
-            }
-            kernel_signal_note_syscall_restart(caller);
-            return;
-        }
-        if (frame->sepc > UINT64_MAX - 4U) {
-            kernel_user_thread_exit(KERNEL_THREAD_EXIT_USER_FAULT,
-                                    frame->scause,
-                                    frame->stval);
-        }
-        frame->a0 = (unsigned long)result.value;
-        frame->sepc += 4U;
-        if(caller->ptrace)kernel_ptrace_syscall_exit(caller,frame,request.number);
-        return;
-    }
-
     if (from_user &&
         (frame->scause & RISCV_SCAUSE_INTERRUPT) == 0U) {
         uint32_t signal = 4U;
@@ -448,6 +433,23 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
 void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
 {
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) {
+#if BOAROS_MAX_CPUS == 1
+        struct kernel_cpu *cpu = kernel_cpu_current();
+        struct kernel_task *task = cpu->current;
+        if (__builtin_expect(task != NULL, 1)) {
+            uint64_t work = (uint64_t)kernel_cpu_schedule_requested(cpu) |
+                (uint64_t)(task->arch.user_mode != 1U) |
+                (uintptr_t)__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) |
+                (uint64_t)task->rseq.pending |
+                task->set_tid_address |
+                (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, __ATOMIC_ACQUIRE) |
+                (uint64_t)__atomic_load_n(&kernel_mm_retired_sources_pending, __ATOMIC_ACQUIRE) |
+                (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, __ATOMIC_ACQUIRE) |
+                kernel_signal_has_user_return_work(task);
+            if (__builtin_expect(work == 0U, 1))
+                goto ReturnAccounting;
+        }
+#endif
         if (__atomic_load_n(&kernel_task_current()->ptrace, __ATOMIC_ACQUIRE))
             kernel_ptrace_user_return(kernel_task_current(), frame);
         for (;;) {
@@ -477,6 +479,9 @@ void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
          * can run a task that depends on that timer. */
         kernel_scheduler_prepare_idle_return();
     }
+#if BOAROS_MAX_CPUS == 1
+ReturnAccounting:
+#endif
 #if BOAROS_COST_DIAGNOSTICS
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) kernel_cost_user_return();
 #endif

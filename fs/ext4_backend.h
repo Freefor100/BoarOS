@@ -53,6 +53,7 @@ struct lwext4_mount_adapter {
     uint64_t published_sealed, published_durable, published_checkpoint;
     uint64_t published_ordered_release;
     int published_error;
+    unsigned syncing_file_data;
 };
 struct lwext4_directory_mapping {
     uint64_t epoch;
@@ -70,6 +71,10 @@ struct lwext4_node {
     ext4_file file;
     struct ext4_timestamp times[3];
     int64_t relatime_due;
+    int64_t last_write_coarse_sec;
+    uint32_t last_write_coarse_nsec;
+    uint32_t last_write_epoch_gen;
+    uint32_t time_queried;
     uint64_t time_version[3];
     struct lwext4_node *dirty_next, **dirty_previous;
 #if BOAROS_MAX_CPUS > 1

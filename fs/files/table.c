@@ -141,12 +141,18 @@ static int empty_files(const struct kernel_files *files)
            files->record == 0;
 }
 
+#if BOAROS_MAX_CPUS == 1
+uint32_t kernel_files_cleanup_pending;
+#endif
+
+#if !defined(__riscv) && !defined(__loongarch__)
 int kernel_files_is_live(const struct kernel_files *files)
 {
     if (!files || files->state != KERNEL_FILES_LIVE || !files->heap || !files->record)
         return 0;
     return 1;
 }
+#endif
 int kernel_files_is_shared(const struct kernel_files *files)
 {
     if (!kernel_files_is_live(files)) __builtin_trap();
@@ -159,6 +165,18 @@ static struct kernel_open_file_description *lookup_locked(
     return fd >= 0 && (uint64_t)fd < files->record->statistics.capacity
         ? files->record->slots[fd].description : 0;
 }
+#if BOAROS_MAX_CPUS == 1
+bool kernel_files_try_seek_regular(struct kernel_files *files, int64_t fd,
+    int64_t offset, bool relative, int64_t *result)
+{
+    /* On UP, local IRQ exclusion protects both the task-level FD table lookup
+     * and the idle OFD offset update without acquiring the table raw lock. */
+    KERNEL_IRQ_SCOPE(irq);
+    struct kernel_open_file_description *file = lookup_locked(files, fd);
+    return file && file->kind==KERNEL_OPEN_FILE_KIND_REGULAR && !file->block && !file->device &&
+        kernel_open_file_try_seek_regular_irqs_off(file, offset, relative, result);
+}
+#endif
 int kernel_files_next_open_fd(const struct kernel_files *files, int after, int *fd)
 {
     if (!kernel_files_is_live(files) || !fd || after < -1) return -KERNEL_EINVAL;
@@ -488,6 +506,9 @@ enum kernel_files_status kernel_files_drain_file_cleanup(
         struct kernel_open_file_description *description = pending;
         pending = description->cleanup_next;
         description->cleanup_next = 0;
+#if BOAROS_MAX_CPUS == 1
+        __atomic_fetch_sub(&kernel_files_cleanup_pending, 1U, __ATOMIC_ACQ_REL);
+#endif
         enum kernel_files_status status = cleanup_description(files, description);
         if (status != KERNEL_FILES_STATUS_OK) {
             if (status != KERNEL_FILES_STATUS_CLEANUP_REQUIRED) __builtin_trap();
@@ -676,6 +697,9 @@ void kernel_files_queue_description(
     KERNEL_FILES_SCOPE(guard, files);
     description->cleanup_next = files->record->cleanup_files;
     files->record->cleanup_files = description;
+#if BOAROS_MAX_CPUS == 1
+    __atomic_fetch_add(&kernel_files_cleanup_pending, 1U, __ATOMIC_RELEASE);
+#endif
 }
 
 void kernel_files_cancel_reserved_fd(struct kernel_files_fd_reservation *reservation)
@@ -781,19 +805,6 @@ int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint
     return 0;
 }
 
-enum kernel_files_status kernel_files_pin_data(
-    struct kernel_files *files, int64_t fd,
-    struct kernel_open_file_description **description, int64_t *result)
-{
-    enum kernel_files_status status = kernel_files_pin(files, fd, description, result);
-    if (status != KERNEL_FILES_STATUS_OK || *result || !*description) return status;
-    if (kernel_open_file_kind(*description) == KERNEL_OPEN_FILE_KIND_PATH) {
-        if (kernel_open_file_release(description) != KERNEL_OPEN_FILE_STATUS_OK) __builtin_trap();
-        *result = -KERNEL_EBADF;
-    }
-    return status;
-}
-
 enum kernel_files_status kernel_files_pin_epoll_control(
     struct kernel_files *files, int64_t epfd, int64_t fd,
     struct kernel_open_file_description **epoll, struct kernel_open_file_description **target,
@@ -834,7 +845,8 @@ static enum kernel_files_status pin_file(
     int64_t fd,
     struct kernel_open_file_description **owner,
     uint32_t *fd_flags,
-    int64_t *linux_result)
+    int64_t *linux_result,
+    bool require_data)
 {
     struct kernel_open_file_description *description;
 
@@ -844,7 +856,7 @@ static enum kernel_files_status pin_file(
     }
     KERNEL_FILES_SCOPE(guard, files);
     description = lookup_locked(files, fd);
-    if (description == 0) {
+    if (!description || (require_data && description->kind == KERNEL_OPEN_FILE_KIND_PATH)) {
         *linux_result = -KERNEL_EBADF;
         return KERNEL_FILES_STATUS_OK;
     }
@@ -861,7 +873,13 @@ static enum kernel_files_status pin_file(
 enum kernel_files_status kernel_files_pin(struct kernel_files *files, int64_t fd,
     struct kernel_open_file_description **owner, int64_t *linux_result)
 {
-    return pin_file(files, fd, owner, NULL, linux_result);
+    return pin_file(files, fd, owner, NULL, linux_result, false);
+}
+
+enum kernel_files_status kernel_files_pin_data(struct kernel_files *files, int64_t fd,
+    struct kernel_open_file_description **owner, int64_t *linux_result)
+{
+    return pin_file(files, fd, owner, NULL, linux_result, true);
 }
 
 enum kernel_files_status kernel_files_pin_exec(struct kernel_files *files, int64_t fd,
@@ -870,7 +888,7 @@ enum kernel_files_status kernel_files_pin_exec(struct kernel_files *files, int64
 {
     if (!fd_flags) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     /* 描述符复用或修改CLOEXEC时，文件身份和标志来自同一次表内查询。 */
-    return pin_file(files, fd, owner, fd_flags, linux_result);
+    return pin_file(files, fd, owner, fd_flags, linux_result, false);
 }
 
 enum kernel_files_status kernel_files_open_console(
