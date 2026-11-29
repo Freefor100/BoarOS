@@ -206,7 +206,6 @@ struct jbd_journal {
 	unsigned ordered_trees;
 	uint64_t checkpoint_target;
 	bool grouped;
-	bool checkpoint_with_commit;
 	/* Transaction lists own each range until abort or safe reuse. The
 	 * block/inode indexes borrow the same nodes across accept and sealing. */
 	RB_HEAD(jbd_quarantine_tree, jbd_quarantine) quarantine_index[2];

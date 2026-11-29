@@ -3323,21 +3323,6 @@ static int jbd_release_ordered_after_flush(struct jbd_trans *trans)
     return jbd_journal_error(journal);
 }
 
-/* The caller has already made every selected home block durable. The
- * checkpoint image stays private until the following flush completes. */
-static int jbd_write_checkpoint_tail(struct jbd_journal *journal)
-{
-    struct jbd_trans *last = journal->checkpoint_last;
-    uint32_t end = last->start_iblock + last->alloc_blocks;
-    wrap(&journal->jbd_fs->sb, end);
-    struct jbd_sb *sb = journal->checkpoint_image->data;
-    jbd_set32(sb, start, end);
-    jbd_set32(sb, sequence, last->trans_id + 1);
-    memset((uint8_t *)sb + sizeof(*sb), 0, journal->block_size - sizeof(*sb));
-    jbd_sb_csum_set(sb);
-    return ext4_blocks_set_direct(journal->jbd_fs->bdev, sb, journal->log_map[0], 1);
-}
-
 static int jbd_encode_submit(struct jbd_trans *trans)
 {
     struct jbd_journal *journal = trans->journal;
@@ -3347,10 +3332,6 @@ static int jbd_encode_submit(struct jbd_trans *trans)
     uint8_t *wire = journal->commit_image->data;
     unsigned used = 0;
     struct ext4_block_write control_io;
-    if (journal->checkpoint_with_commit) {
-        int error = ext4_blocks_set_phase(bdev, journal->checkpoint_io);
-        if (error) return error;
-    }
     KERNEL_LOCK_SCOPE(ordered);
     kernel_mutex_lock(&journal->ordered_io,&ordered);
     if (jbd_journal_error(journal)) return jbd_journal_error(journal);
@@ -3457,10 +3438,6 @@ static int jbd_encode_submit(struct jbd_trans *trans)
         __atomic_load_n(&journal->ordered_release_target,__ATOMIC_ACQUIRE)>=trans->sequence &&
         journal->ordered_released) {
         result=jbd_release_ordered_after_flush(trans);
-        if (result) return result;
-    }
-    if (journal->checkpoint_with_commit) {
-        result = jbd_write_checkpoint_tail(journal);
         if (result) return result;
     }
     uint32_t commit = jbd_wire_next(trans, &used);
@@ -3948,16 +3925,6 @@ int jbd_journal_submit(struct jbd_journal *journal)
 #define JBD_CHECKPOINT_BATCH_GROUPS 8U
 #define JBD_CHECKPOINT_BATCH_BYTES (256U * 1024U)
 
-static bool jbd_checkpoint_batch_full(const struct jbd_journal *journal,
-    const struct jbd_trans *last, unsigned count)
-{
-    if (count >= JBD_CHECKPOINT_BATCH_GROUPS) return true;
-    uint32_t end = last->start_iblock + last->alloc_blocks;
-    wrap(&journal->jbd_fs->sb, end);
-    return (uint64_t)jbd_log_used_blocks(journal, end) * journal->block_size >=
-        JBD_CHECKPOINT_BATCH_BYTES;
-}
-
 bool jbd_journal_checkpoint_ready(const struct jbd_journal *journal)
 {
     JBD_STATE_READ_SCOPE(journal);
@@ -3966,10 +3933,14 @@ bool jbd_journal_checkpoint_ready(const struct jbd_journal *journal)
 	if (journal->checkpoint_target > journal->checkpoint_sequence)
 		return true;
 	if (journal->sync_drains) return false;
+	if (journal->checkpoint_count >= JBD_CHECKPOINT_BATCH_GROUPS) return true;
 	/* Only committed records can be reclaimed by this checkpoint. Small
 	 * groups can share the home-write and journal-tail barriers. */
 	const struct jbd_trans *last = TAILQ_LAST(&journal->cp_queue, jbd_cp_queue);
-	if (jbd_checkpoint_batch_full(journal, last, journal->checkpoint_count)) return true;
+	uint32_t end = last->start_iblock + last->alloc_blocks;
+	wrap(&journal->jbd_fs->sb, end);
+	if ((uint64_t)jbd_log_used_blocks(journal, end) * journal->block_size >=
+	    JBD_CHECKPOINT_BATCH_BYTES) return true;
 	struct jbd_memory_stats memory;
 	jbd_memory_snapshot(journal->memory, &memory);
     if (memory.used - memory.cached <= memory.limit / 2) return false;
@@ -3980,75 +3951,59 @@ bool jbd_journal_checkpoint_ready(const struct jbd_journal *journal)
         goal.stage==JBD_JOURNAL_CHECKPOINT;
 }
 
-static void jbd_select_checkpoint_prefix(struct jbd_journal *journal)
-{
-    struct jbd_trans *trans = TAILQ_FIRST(&journal->cp_queue);
-    journal->checkpointing = journal->checkpoint_last = trans;
-    unsigned count = 1;
-    while (count < JBD_CHECKPOINT_BATCH_GROUPS && TAILQ_NEXT(journal->checkpoint_last, trans_node)) {
-        journal->checkpoint_last = TAILQ_NEXT(journal->checkpoint_last, trans_node);
-        count++;
-    }
-    /* Selection holds the modification lock. Publish one immutable home
-     * version per LBA from this durable prefix, never from a later group.
-     * A revoke discards the older incarnation; later metadata may replace it. */
-    TAILQ_INIT(&journal->checkpoint_bufs);
-    for (;;) {
-        struct jbd_buf *jb;
-        TAILQ_FOREACH(jb, &trans->buf_queue, buf_node) {
-            struct jbd_block_rec *rec = jb->block_rec;
-            if (rec->checkpoint)
-                TAILQ_REMOVE(&journal->checkpoint_bufs, rec->checkpoint, checkpoint_node);
-            rec->checkpoint = jb;
-            TAILQ_INSERT_TAIL(&journal->checkpoint_bufs, jb, checkpoint_node);
-        }
-        struct jbd_revoke_rec *revoke;
-        RB_FOREACH(revoke, jbd_revoke_tree, &trans->revoke_root) {
-            struct jbd_block_rec *rec = jbd_trans_block_rec_lookup(journal, revoke->lba);
-            if (rec && rec->checkpoint) {
-                TAILQ_REMOVE(&journal->checkpoint_bufs, rec->checkpoint, checkpoint_node);
-                rec->checkpoint = NULL;
-            }
-        }
-        if (trans == journal->checkpoint_last) break;
-        trans = TAILQ_NEXT(trans, trans_node);
-    }
-    struct jbd_io_phase phase = {0};
-    struct jbd_buf *jb;
-    TAILQ_FOREACH(jb, &journal->checkpoint_bufs, checkpoint_node)
-        jbd_phase_add(journal, &phase, &jb->home_io, jb->after->data,
-            jb->block.lb_id, 0, journal->block_size);
-    journal->checkpoint_io = phase.first;
-}
-
 enum jbd_journal_stage jbd_journal_select_stage(struct jbd_journal *journal,
 	enum jbd_journal_stage stage)
 {
     JBD_STATE_SCOPE(journal);
 	if (jbd_journal_error(journal)) return JBD_JOURNAL_IDLE;
+	struct jbd_trans *trans = TAILQ_FIRST(&journal->cp_queue);
 	/* Reclaim pressure is shared with progress reporting. An empty sealed
 	 * queue says nothing about a commit currently doing device I/O. */
 	if (stage != JBD_JOURNAL_COMMIT && jbd_journal_checkpoint_ready(journal)) {
-        jbd_select_checkpoint_prefix(journal);
+		journal->checkpointing = journal->checkpoint_last = trans;
+		unsigned count = 1;
+		while (count < JBD_CHECKPOINT_BATCH_GROUPS && TAILQ_NEXT(journal->checkpoint_last, trans_node)) {
+			journal->checkpoint_last = TAILQ_NEXT(journal->checkpoint_last, trans_node);
+			count++;
+		}
+		/* Selection holds the modification lock. Publish one immutable home
+		 * version per LBA from this durable prefix, never from a later group.
+		 * A revoke discards the older incarnation; later metadata may replace it. */
+		TAILQ_INIT(&journal->checkpoint_bufs);
+		for (;;) {
+			struct jbd_buf *jb;
+			TAILQ_FOREACH(jb, &trans->buf_queue, buf_node) {
+				struct jbd_block_rec *rec = jb->block_rec;
+				if (rec->checkpoint)
+					TAILQ_REMOVE(&journal->checkpoint_bufs, rec->checkpoint, checkpoint_node);
+				rec->checkpoint = jb;
+				TAILQ_INSERT_TAIL(&journal->checkpoint_bufs, jb, checkpoint_node);
+			}
+			struct jbd_revoke_rec *revoke;
+			RB_FOREACH(revoke, jbd_revoke_tree, &trans->revoke_root) {
+				struct jbd_block_rec *rec = jbd_trans_block_rec_lookup(journal, revoke->lba);
+				if (rec && rec->checkpoint) {
+					TAILQ_REMOVE(&journal->checkpoint_bufs, rec->checkpoint, checkpoint_node);
+					rec->checkpoint = NULL;
+				}
+			}
+			if (trans == journal->checkpoint_last) break;
+			trans = TAILQ_NEXT(trans, trans_node);
+		}
+        struct jbd_io_phase phase = {0};
+        struct jbd_buf *jb;
+        TAILQ_FOREACH(jb, &journal->checkpoint_bufs, checkpoint_node)
+            jbd_phase_add(journal, &phase, &jb->home_io, jb->after->data,
+                jb->block.lb_id, 0, journal->block_size);
+        journal->checkpoint_io = phase.first;
 		return JBD_JOURNAL_CHECKPOINT;
 	}
 	if (journal->committing || stage == JBD_JOURNAL_CHECKPOINT) return JBD_JOURNAL_IDLE;
-	struct jbd_trans *trans = TAILQ_FIRST(&journal->sealed_queue);
+	trans = TAILQ_FIRST(&journal->sealed_queue);
 	if (!trans) return JBD_JOURNAL_IDLE;
 	TAILQ_REMOVE(&journal->sealed_queue, trans, trans_node);
 	journal->sealed_count--;
 	journal->committing = trans;
-    /* If this commit would bring the durable queue to its normal checkpoint
-     * threshold, write the previous durable prefix alongside it. Its home
-     * blocks precede the body flush; its new tail and our commit record
-     * precede the second flush. Only retirement permits old slots to be reused. */
-    if (stage == JBD_JOURNAL_COMMIT && !journal->checkpointing &&
-        !journal->sync_drains && journal->checkpoint_count &&
-        journal->checkpoint_target <= journal->checkpoint_sequence &&
-        jbd_checkpoint_batch_full(journal, trans, journal->checkpoint_count + 1)) {
-        jbd_select_checkpoint_prefix(journal);
-        journal->checkpoint_with_commit = true;
-    }
 	return JBD_JOURNAL_COMMIT;
 }
 
@@ -4065,19 +4020,30 @@ bool jbd_journal_select(struct jbd_journal *journal)
 
 int jbd_journal_checkpoint(struct jbd_journal *journal)
 {
-    COST_SCOPE(checkpoint_cost, JOURNAL_CHECKPOINT_TICKS);
-    if (!journal->checkpointing) return EOK;
-    struct ext4_blockdev *bdev = journal->jbd_fs->bdev;
-    int result;
-    {
-        COST_PHASE_SCOPE(home_phase, 3);
-        result = ext4_blocks_set_phase(bdev, journal->checkpoint_io);
-        if (!result) result = ext4_blockdev_flush(bdev);
+	COST_SCOPE(checkpoint_cost, JOURNAL_CHECKPOINT_TICKS);
+	struct jbd_trans *trans = journal->checkpointing;
+	if (!trans) return EOK;
+	struct ext4_blockdev *bdev = journal->jbd_fs->bdev;
+	int r = EOK;
+	{
+	COST_PHASE_SCOPE(home_phase, 3);
+	r = ext4_blocks_set_phase(bdev, journal->checkpoint_io);
+	if (r != EOK) return r;
+	r = ext4_blockdev_flush(bdev);
+	}
+	trans = journal->checkpoint_last;
+	COST_PHASE_SCOPE(checkpoint_phase, 4);
+    if (r == EOK) {
+        uint32_t end = trans->start_iblock + trans->alloc_blocks;
+        wrap(&journal->jbd_fs->sb, end);
+        struct jbd_sb *sb = journal->checkpoint_image->data;
+        jbd_set32(sb, start, end);
+        jbd_set32(sb, sequence, trans->trans_id + 1);
+        memset((uint8_t *)sb + sizeof(*sb), 0, journal->block_size - sizeof(*sb));
+        jbd_sb_csum_set(sb);
+        r = ext4_blocks_set_direct(bdev, sb, journal->log_map[0], 1);
     }
-    if (result) return result;
-    COST_PHASE_SCOPE(checkpoint_phase, 4);
-    result = jbd_write_checkpoint_tail(journal);
-    return result ? result : ext4_blockdev_flush(bdev);
+	return r != EOK ? r : ext4_blockdev_flush(bdev);
 }
 
 static void jbd_group_release(struct jbd_journal *journal, struct jbd_trans *trans)
@@ -4162,10 +4128,6 @@ int jbd_journal_retire_stage(struct jbd_journal *journal,
         /* An older checkpoint may have failed while sources were being
          * released. The completed commit still owns recovery metadata. */
         if (jbd_journal_error(journal)) return jbd_journal_error(journal);
-        if (journal->checkpoint_with_commit) {
-            jbd_checkpoint_retire_state_held(journal);
-            journal->checkpoint_with_commit = false;
-        }
         journal->committed_id=trans->trans_id;
         journal->durable_sequence=trans->sequence;
         jbd_release_committed_file_blocks(journal, trans);
@@ -4180,8 +4142,7 @@ int jbd_journal_retire_stage(struct jbd_journal *journal,
 
 int jbd_journal_retire(struct jbd_journal *journal, int error)
 {
-	if (journal->committing && journal->checkpointing && !journal->checkpoint_with_commit)
-		__builtin_trap();
+	if (journal->committing && journal->checkpointing) __builtin_trap();
 	return jbd_journal_retire_stage(journal, journal->committing ?
 		JBD_JOURNAL_COMMIT : JBD_JOURNAL_CHECKPOINT, error);
 }
