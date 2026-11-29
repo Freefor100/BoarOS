@@ -5488,7 +5488,7 @@ enum kernel_mm_status kernel_mm_shmdt(struct kernel_mm *mm, uint64_t address)
 
 static uint32_t protection_for_leaf(struct kernel_mm_record *record, uint64_t leaf, uint32_t permissions)
 {
-    if (!(permissions & KERNEL_MM_WRITE)) return permissions;
+    if (!(permissions & KERNEL_MM_WRITE) || !record->alias_resident_count) return permissions;
     struct mm_file_resident *resident=find_file_resident(record,leaf);
     if (resident) {
         COST_ADD(MPROTECT_RESIDENT_VISITS, 1);

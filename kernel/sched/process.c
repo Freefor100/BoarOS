@@ -3404,9 +3404,9 @@ int kernel_task_has_user_context(const struct kernel_task *task)
         task->state==KERNEL_THREAD_STATE_RUNNING && task->arch.user_mode==1U;
 }
 
-enum kernel_task_status kernel_task_files_borrow(
+static inline enum kernel_task_status borrow_files(
     struct kernel_task *task,
-    struct kernel_files **files)
+    struct kernel_files **files, bool allocate_fd)
 {
     enum kernel_task_status status;
 
@@ -3428,9 +3428,22 @@ enum kernel_task_status kernel_task_files_borrow(
         return status;
     }
     *files = &task->files;
-    task->files.nofile_limit =
-        (uint32_t)__atomic_load_n(&task->limits->values[KERNEL_RLIMIT_NOFILE].current, __ATOMIC_RELAXED);
+    if (allocate_fd)
+        task->files.nofile_limit = (uint32_t)__atomic_load_n(
+            &task->limits->values[KERNEL_RLIMIT_NOFILE].current, __ATOMIC_RELAXED);
     return KERNEL_TASK_STATUS_OK;
+}
+
+enum kernel_task_status kernel_task_files_borrow(
+    struct kernel_task *task, struct kernel_files **files)
+{
+    return borrow_files(task, files, true);
+}
+
+enum kernel_task_status kernel_task_existing_files_borrow(
+    struct kernel_task *task, struct kernel_files **files)
+{
+    return borrow_files(task, files, false);
 }
 
 enum kernel_task_status kernel_task_file_io_borrow(
@@ -3439,7 +3452,7 @@ enum kernel_task_status kernel_task_file_io_borrow(
     if (!task || !files || !mm) return KERNEL_TASK_STATUS_INVALID_ARGUMENT;
 #if BOAROS_MAX_CPUS > 1
     if (!task->arch.user_mode) {
-        enum kernel_task_status status=kernel_task_files_borrow(task,files);
+        enum kernel_task_status status=borrow_files(task,files,false);
         return status ? status : kernel_task_mm_borrow_mutable(task,mm);
     }
 #endif

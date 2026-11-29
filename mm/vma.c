@@ -263,6 +263,13 @@ static uint32_t first_overlap(const struct kernel_vma_set *set, uint64_t start)
     return index;
 }
 
+static uint32_t overlap_end(const struct kernel_vma_set *set, uint32_t first, uint64_t end)
+{
+    if (first == set->count || set->entries[first].start >= end) return first;
+    if (set->entries[first].end >= end) return first + 1;
+    return lower_bound(set, end);
+}
+
 uint64_t kernel_vma_set_locked_range(const struct kernel_vma_set *set, uint64_t start, uint64_t end)
 {
     if (!set->usage.locked || start >= end) return 0;
@@ -435,13 +442,11 @@ static void move_entries(struct kernel_vma_set *set,
 }
 
 static enum kernel_vma_status insert_entry(struct kernel_vma_set *set,
-                                            const struct kernel_vma *vma)
+    const struct kernel_vma *vma, uint32_t index)
 {
     struct kernel_vma merged;
-    uint32_t index;
     enum kernel_vma_status status;
 
-    index = lower_bound(set, vma->start);
     if ((index > 0U && set->entries[index - 1U].end > vma->start) ||
         (index < set->count && set->entries[index].start < vma->end)) {
         return KERNEL_VMA_STATUS_CONFLICT;
@@ -476,24 +481,14 @@ static enum kernel_vma_status insert_entry(struct kernel_vma_set *set,
     return KERNEL_VMA_STATUS_OK;
 }
 
-static enum kernel_vma_status split_at(struct kernel_vma_set *set,
-                                        uint64_t address)
+static enum kernel_vma_status split_entry(struct kernel_vma_set *set,
+    uint32_t index, uint64_t address)
 {
-    struct kernel_vma right;
-    uint64_t delta;
-    uint32_t index;
-
-    index = lower_bound(set, address + (address != UINT64_MAX ? 1U : 0U));
-    if (index == 0U || address <= set->entries[index - 1U].start ||
-        address >= set->entries[index - 1U].end) {
-        return KERNEL_VMA_STATUS_OK;
-    }
     if (set->count >= set->capacity) {
         return KERNEL_VMA_STATUS_STATE;
     }
-    index--;
-    right = set->entries[index];
-    delta = address - right.start;
+    struct kernel_vma right = set->entries[index];
+    uint64_t delta = address - right.start;
     if (right.kind != KERNEL_VMA_KIND_ANONYMOUS) {
         if (right.backing_offset > UINT64_MAX - delta) {
             return KERNEL_VMA_STATUS_STATE;
@@ -510,6 +505,21 @@ static enum kernel_vma_status split_at(struct kernel_vma_set *set,
     struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&right);
     if (attachment) kernel_shm_attachment_open(attachment);
     set->count++;
+    return KERNEL_VMA_STATUS_OK;
+}
+
+static enum kernel_vma_status split_range(struct kernel_vma_set *set,
+    uint64_t start, uint64_t end, uint32_t *first, uint32_t *last)
+{
+    if (*first == *last) return KERNEL_VMA_STATUS_OK;
+    if (set->entries[*first].start < start) {
+        enum kernel_vma_status status = split_entry(set, *first, start);
+        if (status) return status;
+        ++*first;
+        ++*last;
+    }
+    if (set->entries[*last - 1].end > end)
+        return split_entry(set, *last - 1, end);
     return KERNEL_VMA_STATUS_OK;
 }
 
@@ -649,7 +659,7 @@ enum kernel_vma_status kernel_vma_set_insert(
     if (set->generation == UINT64_MAX) {
         return KERNEL_VMA_STATUS_STATE;
     }
-    status = insert_entry(set, vma);
+    status = insert_entry(set, vma, lower_bound(set, vma->start));
     if (status == KERNEL_VMA_STATUS_OK) {
         /* 相邻合并不改变原用量；成功后只计本次新增区间。 */
         account_bytes(&set->usage, vma, vma->end - vma->start, 1);
@@ -717,18 +727,20 @@ enum kernel_vma_status kernel_vma_set_rebind_backing(struct kernel_vma_set *set,
     return KERNEL_VMA_STATUS_OK;
 }
 
-static int huge_edit_aligned(const struct kernel_vma_set *set,uint64_t start,uint64_t end)
+static int huge_edit_aligned(const struct kernel_vma_set *set,
+    uint64_t start, uint64_t end, uint32_t first, uint32_t last)
 {
-    if (!((start|end)&(ARCH_MMU_HUGE_SIZE-1))) return 1;
-    for (uint32_t i=first_overlap(set,start);i<set->count;i++) {
-        const struct kernel_vma *v=&set->entries[i];
-        if (v->start>=end) break;
-        if (v->kind!=KERNEL_VMA_KIND_HUGETLB_PRIVATE &&
-            v->kind!=KERNEL_VMA_KIND_HUGETLB_SHARED) continue;
-        if ((start>v->start && (start&(ARCH_MMU_HUGE_SIZE-1))) ||
-            (end<v->end && (end&(ARCH_MMU_HUGE_SIZE-1)))) return 0;
-    }
-    return 1;
+    if (first == last || !((start | end) & (ARCH_MMU_HUGE_SIZE - 1))) return 1;
+    /* Interior descriptors are fully covered, so only the two clipped
+     * descriptors can cut through a large page. */
+    const struct kernel_vma *left = &set->entries[first];
+    const struct kernel_vma *right = &set->entries[last - 1];
+    if ((start & (ARCH_MMU_HUGE_SIZE - 1)) && start > left->start &&
+        (left->kind == KERNEL_VMA_KIND_HUGETLB_PRIVATE ||
+         left->kind == KERNEL_VMA_KIND_HUGETLB_SHARED)) return 0;
+    return !(end & (ARCH_MMU_HUGE_SIZE - 1)) || end >= right->end ||
+        (right->kind != KERNEL_VMA_KIND_HUGETLB_PRIVATE &&
+         right->kind != KERNEL_VMA_KIND_HUGETLB_SHARED);
 }
 
 enum kernel_vma_status kernel_vma_set_find_topdown_gap(
@@ -788,48 +800,20 @@ enum kernel_vma_status kernel_vma_set_find_topdown_gap(
     return KERNEL_VMA_STATUS_NOT_FOUND;
 }
 
-static int split_needed(const struct kernel_vma_set *set,
-                        uint64_t address)
-{
-    uint32_t index = lower_bound(
-        set,
-        address + (address != UINT64_MAX ? 1U : 0U));
-
-    return index > 0U && address > set->entries[index - 1U].start &&
-           address < set->entries[index - 1U].end;
-}
-
 static enum kernel_vma_status reserve_edit_capacity(
     struct kernel_vma_set *set,
     uint64_t start,
     uint64_t end,
-    int replacement)
+    uint32_t first, uint32_t last, int replacement)
 {
-    if (!huge_edit_aligned(set,start,end)) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
-    uint32_t required = set->count;
-    uint32_t extra = (uint32_t)split_needed(set, start) +
-                     (uint32_t)split_needed(set, end);
-    int overlaps;
-
-    if (required > UINT32_MAX - extra) {
+    if (!huge_edit_aligned(set, start, end, first, last))
+        return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
+    uint32_t extra = first == last ? (unsigned)replacement :
+        (uint32_t)(set->entries[first].start < start) +
+        (uint32_t)(set->entries[last - 1].end > end);
+    if (set->count > UINT32_MAX - extra)
         return KERNEL_VMA_STATUS_NO_MEMORY;
-    }
-    required += extra;
-    if (replacement != 0) {
-        if (kernel_vma_set_overlaps(set, start, end, &overlaps) !=
-            KERNEL_VMA_STATUS_OK) {
-            return KERNEL_VMA_STATUS_STATE;
-        }
-        if (overlaps == 0) {
-            if (set->count == UINT32_MAX) {
-                return KERNEL_VMA_STATUS_NO_MEMORY;
-            }
-            if (required < set->count + 1U) {
-                required = set->count + 1U;
-            }
-        }
-    }
-    return reserve_entries(set, required);
+    return reserve_entries(set, set->count + extra);
 }
 
 enum kernel_vma_status kernel_vma_set_prepare_replace(
@@ -850,14 +834,15 @@ enum kernel_vma_status kernel_vma_set_prepare_replace(
     if (set->generation == UINT64_MAX) {
         return KERNEL_VMA_STATUS_STATE;
     }
+    uint32_t first = first_overlap(set, start);
+    uint32_t last = overlap_end(set, first, end);
     if (replacement) {
-        status = reserve_edit_capacity(set, start, end, 1);
+        status = reserve_edit_capacity(set, start, end, first, last, 1);
     } else {
-        if (!huge_edit_aligned(set, start, end)) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
-        uint32_t first = first_overlap(set, start);
+        if (!huge_edit_aligned(set, start, end, first, last)) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
         /* Only punching the middle of one VMA increases the final count. */
         status = KERNEL_VMA_STATUS_OK;
-        if (first < set->count && start > set->entries[first].start &&
+        if (first != last && start > set->entries[first].start &&
             end < set->entries[first].end) {
             if (set->count == UINT32_MAX) return KERNEL_VMA_STATUS_NO_MEMORY;
             status = reserve_entries(set, set->count + 1U);
@@ -871,6 +856,8 @@ enum kernel_vma_status kernel_vma_set_prepare_replace(
         .generation = set->generation,
         .start = start,
         .end = end,
+        .first = first,
+        .last = last,
         .kind = replacement == 0 ? KERNEL_VMA_EDIT_REMOVE
                                  : KERNEL_VMA_EDIT_REPLACE,
     };
@@ -881,12 +868,11 @@ enum kernel_vma_status kernel_vma_set_prepare_replace(
 }
 
 static int range_is_covered(const struct kernel_vma_set *set,
-                            uint64_t start,
-                            uint64_t end)
+    uint64_t start, uint64_t end, uint32_t first, uint32_t last)
 {
     uint64_t cursor = start;
-    uint32_t index = first_overlap(set, start);
-    while (index < set->count && cursor < end) {
+    uint32_t index = first;
+    while (index < last && cursor < end) {
         COST_ADD(VMA_COVERAGE, 1);
         if (set->entries[index].start > cursor ||
             set->entries[index].end <= cursor) {
@@ -978,11 +964,12 @@ enum kernel_vma_status kernel_vma_set_prepare_protect(
     if (!set_valid(set) || start >= end || edit == 0) {
         return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
     }
-    if (!range_is_covered(set, start, end)) {
+    uint32_t first = first_overlap(set, start);
+    uint32_t last = overlap_end(set, first, end);
+    if (!range_is_covered(set, start, end, first, last)) {
         return KERNEL_VMA_STATUS_NOT_FOUND;
     }
-    uint32_t first = first_overlap(set, start);
-    for (uint32_t index = first; index < set->count && set->entries[index].start < end; index++) {
+    for (uint32_t index = first; index < last; index++) {
         COST_ADD(VMA_PERMISSION, 1);
         if (permissions & KERNEL_VMA_ALL_PERMISSIONS & ~set->entries[index].maximum_permissions)
             return KERNEL_VMA_STATUS_ACCESS;
@@ -990,7 +977,7 @@ enum kernel_vma_status kernel_vma_set_prepare_protect(
     if (set->generation == UINT64_MAX) {
         return KERNEL_VMA_STATUS_STATE;
     }
-    status = reserve_edit_capacity(set, start, end, 0);
+    status = reserve_edit_capacity(set, start, end, first, last, 0);
     if (status != KERNEL_VMA_STATUS_OK) {
         return status;
     }
@@ -999,6 +986,8 @@ enum kernel_vma_status kernel_vma_set_prepare_protect(
         .generation = set->generation,
         .start = start,
         .end = end,
+        .first = first,
+        .last = last,
         .permissions = permissions,
         .kind = KERNEL_VMA_EDIT_PROTECT,
     };
@@ -1014,8 +1003,10 @@ enum kernel_vma_status kernel_vma_set_prepare_mprotect(
     edit->set = 0;
     if (!set_valid(set) || start >= end)
         return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
-    if (!huge_edit_aligned(set,start,end)) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
     uint32_t index = first_overlap(set, start);
+    if (((start | end) & (ARCH_MMU_HUGE_SIZE - 1)) &&
+        !huge_edit_aligned(set, start, end, index, overlap_end(set, index, end)))
+        return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
     uint32_t first_split = 0;
     uint64_t data = set->usage.data;
     struct kernel_memory_limits limits;
@@ -1062,11 +1053,12 @@ enum kernel_vma_status kernel_vma_set_prepare_mprotect(
         if (!edit->set) {
             *edit = (struct kernel_vma_edit){
                 .set = set, .generation = set->generation,
-                .start = start, .permissions = permissions,
+                .start = start, .first = index - 1, .permissions = permissions,
                 .kind = KERNEL_VMA_EDIT_PROTECT,
             };
         }
         edit->end = finish;
+        edit->last = index;
         start = finish;
     }
     return KERNEL_VMA_STATUS_OK;
@@ -1080,12 +1072,15 @@ enum kernel_vma_status kernel_vma_set_prepare_flags(struct kernel_vma_set *set,
         ((mask & KERNEL_VMA_LOCK_MASK) != KERNEL_VMA_LOCK_MASK ||
          (flags & KERNEL_VMA_LOCK_MASK) == KERNEL_VMA_LOCK_ONFAULT)))
         return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
-    if (!range_is_covered(set, start, end)) return KERNEL_VMA_STATUS_NOT_FOUND;
+    uint32_t first = first_overlap(set, start);
+    uint32_t last = overlap_end(set, first, end);
+    if (!range_is_covered(set, start, end, first, last)) return KERNEL_VMA_STATUS_NOT_FOUND;
     if (set->generation == UINT64_MAX) return KERNEL_VMA_STATUS_STATE;
-    enum kernel_vma_status status = reserve_edit_capacity(set, start, end, 0);
+    enum kernel_vma_status status = reserve_edit_capacity(set, start, end, first, last, 0);
     if (status) return status;
     *edit = (struct kernel_vma_edit){ .set = set, .generation = set->generation,
-        .start = start, .end = end, .kind = KERNEL_VMA_EDIT_FLAGS, .flags = flags, .flags_mask = mask };
+        .start = start, .end = end, .first = first, .last = last,
+        .kind = KERNEL_VMA_EDIT_FLAGS, .flags = flags, .flags_mask = mask };
     return KERNEL_VMA_STATUS_OK;
 }
 
@@ -1116,7 +1111,8 @@ void kernel_vma_set_clear_userfault(struct kernel_vma_set *set,
 int kernel_vma_set_userfault(struct kernel_vma_set *set, uint64_t start, uint64_t end,
     struct kernel_userfault_ctx *ctx, int enable)
 {
-    uint32_t first = first_overlap(set, start), last = lower_bound(set, end);
+    uint32_t first = first_overlap(set, start);
+    uint32_t last = overlap_end(set, first, end);
     if (first == last) return -KERNEL_EINVAL;
     int changed = 0;
     for (uint32_t i = first; i < last; i++) {
@@ -1132,10 +1128,8 @@ int kernel_vma_set_userfault(struct kernel_vma_set *set, uint64_t start, uint64_
         if (enable ? owner == NULL : owner != NULL) changed = 1;
     }
     if (!changed) return 0;
-    if (reserve_edit_capacity(set, start, end, 0)) return -KERNEL_ENOMEM;
-    if (split_at(set, start) || split_at(set, end)) __builtin_trap();
-    first = first_overlap(set, start);
-    last = lower_bound(set, end);
+    if (reserve_edit_capacity(set, start, end, first, last, 0)) return -KERNEL_ENOMEM;
+    if (split_range(set, start, end, &first, &last)) __builtin_trap();
     for (uint32_t i = first; i < last; i++) {
         struct kernel_vma *vma = &set->entries[i];
         if (enable) {
@@ -1149,10 +1143,8 @@ int kernel_vma_set_userfault(struct kernel_vma_set *set, uint64_t start, uint64_
 }
 
 static enum kernel_vma_status remove_range(struct kernel_vma_set *set,
-    uint64_t start, uint64_t end)
+    uint64_t start, uint64_t end, uint32_t first, uint32_t last)
 {
-    uint32_t first = first_overlap(set, start);
-    uint32_t last = lower_bound(set, end);
     if (first == last) return KERNEL_VMA_STATUS_OK;
 
     int keep_left = set->entries[first].start < start;
@@ -1225,23 +1217,19 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
          edit->replacement.end != edit->end)) {
         return KERNEL_VMA_STATUS_STATE;
     }
+    first = edit->first;
+    last = edit->last;
     if (edit->kind == KERNEL_VMA_EDIT_REMOVE) {
-        status = remove_range(set, edit->start, edit->end);
+        status = remove_range(set, edit->start, edit->end, first, last);
         if (status != KERNEL_VMA_STATUS_OK) return status;
         if (set->deferred_merge) merge_all(set);
         set->generation++;
         return KERNEL_VMA_STATUS_OK;
     }
-    status = split_at(set, edit->start);
+    status = split_range(set, edit->start, edit->end, &first, &last);
     if (status != KERNEL_VMA_STATUS_OK) {
         return KERNEL_VMA_STATUS_STATE;
     }
-    status = split_at(set, edit->end);
-    if (status != KERNEL_VMA_STATUS_OK) {
-        return KERNEL_VMA_STATUS_STATE;
-    }
-    first = lower_bound(set, edit->start);
-    last = lower_bound(set, edit->end);
     /* split/merge只改变描述符；用量随本次受影响项计算，整次成功才发布。 */
     struct vma_usage usage = set->usage;
     if (edit->kind == KERNEL_VMA_EDIT_PROTECT || edit->kind == KERNEL_VMA_EDIT_FLAGS) {
@@ -1271,7 +1259,7 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
                      last,
                      set->count - last);
         set->count -= last - first;
-        status = insert_entry(set, &edit->replacement);
+        status = insert_entry(set, &edit->replacement, first);
         if (status != KERNEL_VMA_STATUS_OK) {
             account_shared_mapping(&edit->replacement,edit->end-edit->start,0);
             return KERNEL_VMA_STATUS_STATE;

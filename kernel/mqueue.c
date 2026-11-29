@@ -553,10 +553,10 @@ static struct mq_priority *priority_find(struct kernel_mqueue *q,uint32_t priori
     while(node&&node->key!=priority)node=priority<node->key?node->left:node->right;
     return (void *)node;
 }
-static void message_enqueue(struct kernel_mqueue_request *r)
+/* The priority bucket was resolved under the caller's queue lock. */
+static void message_enqueue(struct kernel_mqueue_request *r,struct mq_priority *p)
 {
     struct kernel_mqueue *q=r->queue;struct mq_message *m=r->message;
-    struct mq_priority *p=priority_find(q,m->priority);
     if(!p){
         p=r->priority;if(!p)__builtin_trap();r->priority=0;
         q->priorities=kernel_avl_insert_node(q->priorities,&p->node);
@@ -574,7 +574,7 @@ static void message_dequeue(struct kernel_mqueue_request *r)
     }
     q->count--;q->bytes-=r->message->size;
 }
-static int message_publish(struct kernel_mqueue_request *sender)
+static int message_publish(struct kernel_mqueue_request *sender,struct mq_priority *priority)
 {
     struct kernel_mqueue *q=sender->queue;
     int enqueued=!q->recv_head;
@@ -594,7 +594,7 @@ static int message_publish(struct kernel_mqueue_request *sender)
                 sender->sender_uid=kernel_credentials_current()->uid;
             }
         }
-        message_enqueue(sender);
+        message_enqueue(sender,priority);
     }
     q->mtime=q->ctime=mq_now();
     return enqueued;
@@ -613,10 +613,11 @@ int64_t kernel_mqueue_send(struct kernel_task *task,struct kernel_mm *mm,int64_t
     for(;;){
       { KERNEL_RAW_SCOPE(g,&r->queue->lock);
         if(r->queue->count<r->queue->maxmsg){
-            if(!r->queue->recv_head&&!r->priority&&!priority_find(r->queue,priority))error=2;
+            struct mq_priority *bucket=r->queue->recv_head?NULL:priority_find(r->queue,priority);
+            if(!r->queue->recv_head&&!r->priority&&!bucket)error=2;
             else{
                 /* Direct delivery wakes its receiver; queue readiness is unchanged. */
-                if(message_publish(r))
+                if(message_publish(r,bucket))
                     notify=kernel_wait_cursor_prepare(&r->queue->waiters,&cursor);
                 error=0;
             }
@@ -652,7 +653,8 @@ int64_t kernel_mqueue_receive(struct kernel_task *task,struct kernel_mm *mm,int6
           message_dequeue(r);
           if(r->queue->send_head){
               struct kernel_mqueue_request *sender=r->queue->send_head;
-              message_enqueue(sender);request_complete(sender);
+              struct mq_priority *bucket=priority_find(r->queue,sender->message->priority);
+              message_enqueue(sender,bucket);request_complete(sender);
           }else notify=kernel_wait_cursor_prepare(&r->queue->waiters,&cursor);
           r->queue->atime=r->queue->ctime=mq_now();
           error=0;

@@ -1,3 +1,4 @@
+#include <arch/mmu.h>
 #include <kernel/heap.h>
 #include <kernel/page.h>
 #include <kernel/vma.h>
@@ -17,6 +18,48 @@ static int address_of(const void *p,uint64_t *out) { *out=(uintptr_t)p;return 1;
 static void usage(struct kernel_vma_set *set,uint64_t total,uint64_t data)
 { assert(kernel_vma_set_total_bytes(set)==total*P);assert(kernel_vma_set_data_bytes(set)==data*P); }
 
+static void prepared_edit_boundaries(void)
+{
+    struct kernel_vma_set *set = NULL;
+    struct kernel_vma_edit edit;
+    struct kernel_vma current;
+    int backing;
+    const uint64_t huge = ARCH_MMU_HUGE_SIZE;
+    struct kernel_vma ordinary = {
+        .start=P, .end=5*P, .permissions=3, .maximum_permissions=7,
+        .kind=KERNEL_VMA_KIND_ANONYMOUS, .role=KERNEL_VMA_ROLE_MMAP,
+        .fault_policy=KERNEL_VMA_FAULT_DEMAND_ZERO,
+    };
+    struct kernel_vma large = {
+        .start=huge, .end=huge*2, .permissions=3, .maximum_permissions=7,
+        .kind=KERNEL_VMA_KIND_HUGETLB_PRIVATE, .role=KERNEL_VMA_ROLE_MMAP,
+        .fault_policy=KERNEL_VMA_FAULT_HUGETLB, .backing=&backing,
+    };
+    assert(!kernel_vma_set_create(&heap, &set));
+    assert(!kernel_vma_set_insert(set, &ordinary));
+    assert(!kernel_vma_set_insert(set, &large));
+
+    /* A misaligned cut in the last huge mapping precedes the ordinary
+     * prefix edit, even when an unmapped gap separates the two mappings. */
+    assert(kernel_vma_set_prepare_mprotect(set, 2*P, huge+P, 1, &edit) ==
+           KERNEL_VMA_STATUS_INVALID_ARGUMENT && !edit.set);
+    assert(kernel_vma_set_prepare_mprotect(set, 2*P, huge, 1, &edit) ==
+           KERNEL_VMA_STATUS_NO_MEMORY && edit.set);
+    assert(!kernel_vma_set_commit_edit(set, &edit));
+    assert(!kernel_vma_set_lookup(set, P, &current) && current.permissions == 3);
+    assert(!kernel_vma_set_lookup(set, 2*P, &current) &&
+           current.end == 5*P && current.permissions == 1);
+    assert(!kernel_vma_set_lookup(set, huge, &current) && current.permissions == 3);
+
+    assert(!kernel_vma_set_prepare_mprotect(set, 3*P, 5*P, 3, &edit) && edit.set);
+    ordinary.start = 6*P;
+    ordinary.end = 7*P;
+    assert(!kernel_vma_set_insert(set, &ordinary));
+    assert(kernel_vma_set_commit_edit(set, &edit) == KERNEL_VMA_STATUS_STATE);
+    assert(!kernel_vma_set_lookup(set, 3*P, &current) && current.permissions == 1);
+    assert(!kernel_vma_set_destroy(&set));
+}
+
 struct rebind_failure { unsigned visited; int child_owner; };
 static enum kernel_vma_status fail_second_rebind(struct kernel_vma *entry,void *context)
 {
@@ -32,6 +75,7 @@ int main(void)
     assert(!physical_page_allocator_init(&pages,&layout)&&!physical_page_allocator_bind_access(&pages,access)&&!physical_page_allocator_finalize(&pages));
     assert(!kernel_heap_init(&heap,&pages,address_of));
     uint64_t baseline=physical_page_available(&pages);
+    prepared_edit_boundaries();
     struct kernel_vma_set *set=0,*copy=0;assert(!kernel_vma_set_create(&heap,&set));
     struct kernel_vma v={.start=P,.end=2*P,.permissions=3,.maximum_permissions=7,
         .kind=KERNEL_VMA_KIND_ANONYMOUS,.role=KERNEL_VMA_ROLE_MMAP,.fault_policy=KERNEL_VMA_FAULT_DEMAND_ZERO};
