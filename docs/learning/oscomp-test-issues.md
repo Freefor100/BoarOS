@@ -16,7 +16,6 @@
 | **`setxattr01`（LoongArch glibc）** | 现象为误报缺少 `mkfs.ext4`，连 `system("exit 0")` 也返回 `127`。追踪发现 glibc 的 `posix_spawn()` 发起 `clone3` 时携带 `CLONE_CLEAR_SIGHAND`（要求子进程重置所有已捕获信号为默认动作）。旧内核返回 `EOPNOTSUPP`（95），而 glibc 仅在收到 `EINVAL` 或 `ENOSYS` 时回退传统 `clone`。 | 通用内核已实现 `CLONE_CLEAR_SIGHAND` 语义，原发布测例无需改动即可通过。 |
 | **`nobody` 用户与权限测例** | `access01`、`mkdir02`、`readlink01`、`pidfd_send_signal02`、`pidfd_getfd02`、`mlock02`、`mlock202`、`shmctl02`、`mount03`、`umount03`、`mq_open01`、`mq_unlink01` 等通过 C 库从用户表查询 `nobody`。初赛发布盘缺少 `/etc/passwd`，`getpwnam("nobody")` 失败会使程序在降权之前退出。 | 启动脚本在可写根盘中补入 `nobody:x:65534:65534:nobody:/:/bin/false`。`umount03` 随后可以切换有效用户身份，验证缺少卸载权限时内核返回 `EPERM`。 |
 | **`linkat02` 的准备条件** | `SAFE_GETPWNAM("nobody")` 从 `/etc/passwd` 取得用户编号，程序用该编号切换有效用户身份，验证缺少目录访问权限时 `linkat()` 返回 `EACCES`。查询失败时，程序在准备阶段以 `TBROK` 退出。 | 其他分支还会格式化测试分区、只读重挂载，并创建硬链接直至达到文件系统上限。原程序用旧式 `tst_resm()` 输出断言，初赛判分器只读取 `Summary:`。正式流程按预算跳过此项。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/linkat/linkat02.c) |
-| **`setfsgid03` 与 `setfsgid03_16` 的组查询** | 两项先查询 `nobody` 并降权，再从组编号 1 开始逐号调用 `getgrgid()`。如果用户表已补齐而组表仍缺失，循环会持续查找，监督器到期时程序尚未调用 `setfsgid()`。 | 初赛启动脚本进入 LTP 组前，如果可写根盘缺少 `/etc/group`，就创建 `root:x:0:`、`daemon:x:1:` 和 `nogroup:x:65534:`。找到组 1 后，普通变体验证无权限时文件系统组身份保持原值，16 位变体检查该架构是否提供旧入口。[启动脚本](../../tests/oscomp/init.sh) |
 | **glibc `float_*` 五项浮点测例** | `float_bessel`、`float_exp_log`、`float_iperb`、`float_power`、`float_trigo` 在线程取消或退出时，glibc 依赖 `libgcc_s.so.1` 执行栈展开，发布镜像缺失该库导致动态加载失败。且双架构 `musl` 变体也均无可计分摘要。 | 按确切程序名列入跳过表。 |
 | **LoongArch 动态加载器路径** | 动态可执行文件的解释器路径写死在 `PT_INTERP` 段（如 `/lib64/ld-linux-loongarch-lp64d.so.1` 与 `/lib64/ld-musl-loongarch-lp64d.so.1`）。缺同名路径链接在参考 Linux 上同样无法启动。 | 启动脚本按 `tests/oscomp/inputs.json` 清单创建指向原盘真实加载器的符号链接。 |
 | **LoongArch `musl` 调度函数桩** | 发布盘的 LoongArch `musl` 将四个 `sched_*` 接口直接实现为返回 `ENOSYS`，根本不进入内核。 | 由工具分区 [linux-sched.so 调度适配](../modules/oscomp-compat.md) 经 `LD_PRELOAD` 桥接至原生系统调用。 |
@@ -26,6 +25,15 @@
 | **`keyctl02`** | 程序临时提高 `/proc/sys/kernel/keys/root_maxkeys`，并发读取和撤销密钥。准备阶段还读取 `CONFIG_PREEMPT_RT` 与 `CONFIG_PREEMPT_RT_FULL`，据此决定是否给实时内核的线程清理留出额外时间。缺少配置文件会导致 `Cannot parse kernel .config`。 | 定向执行时，兼容脚本通过 `KCONFIG_PATH` 提供两项调度配置的实际值。原程序重复制造竞争，最终只报告整个并发场景的结果，正式跳过表按时间预算收录此项。 |
 | **`accept03` / `readahead01` / `splice07`** | 三者通过 [tst_fd.c](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_fd.c) 的 `tst_fd_next()` 构造多类描述符。当前可构造 `perf_event_open` 的软件 CPU 时钟计数器、`fsopen("ext2", 0)` 的配置描述符和 `userfaultfd` 描述符。`io_uring_setup` 和 `memfd_secret` 分别用于创建共享输入输出环和秘密内存文件。任一辅助调用返回 `ENOSYS` 时，该类描述符的变体在准备阶段就会跳过。`userfaultfd01` 另行检查私有匿名映射的登记、缺页事件和页面填充。 | 按日志区分构造阶段的配置跳过与实际系统调用断言。保留发布程序及原判分规则。 |
 | **`open_by_handle_at02` 的挂载实例假设** | `stale-dfd` 子项用标准输入（文件描述符 0）选定挂载实例。初赛启动时，标准输入是根盘上的 `/dev/console`，测例又在同一实例的 `/tmp` 建文件，句柄仍能打开。 | 判断 `ESTALE` 要核对描述符所属的挂载实例。参考 Linux 上的 `/dev/console` 位于独立的设备临时文件系统（devtmpfs）。在 BoarOS 上将另一文件系统的文件作为标准输入，也可构造跨实例条件。 |
+
+### 为什么 `setfsgid03` 和 `setfsgid03_16` 先报找不到用户，后来又超时
+
+两种架构的初赛原盘都缺少 `/etc/passwd`（用户表）和 `/etc/group`（组表）。两个测例使用同一份源码，要依次完成两次查询才能调用待测接口。
+
+1. **先找以谁的身份运行。** 程序用 `getpwnam("nobody")` 查用户表，取得用户编号，再调用 `setuid()` 降权。原盘查不到这个用户，程序随即报告 `TBROK`（准备失败）并退出，根本走不到查组的代码。
+2. **再找要切换到哪个组。** 只补上 `nobody` 后，程序从组编号 1 开始调用 `getgrgid()`。每次查不到就把编号加一，源码没有设置搜索上限。`/etc/passwd` 中的 65534 是 `nobody` 的主组编号，无法代替这一步所查的组表。组表缺失时，程序一直重试，直到监督程序在 120 秒后终止它。
+
+初赛启动脚本在可写根盘补入 `nobody` 用户。遇到缺失的组表，它会创建 `root`（组 0）、`daemon`（组 1）和 `nogroup`（组 65534）。这样第一次查询组 1 就能找到 `daemon`。普通变体随后以低权限身份调用 `setfsgid(1)`，尝试改变内核检查文件访问权限时使用的组编号。按 Linux 约定，这个调用无论成功或失败都返回原来的组编号；原测例只检查返回值，没有再次查询调用后的组身份。`_16` 变体走完相同的准备步骤后，还需要旧式 16 位组编号入口。两种目标架构都没有这个入口，因此该变体报告 `TCONF`（当前架构不适用）。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/setfsgid/setfsgid03.c) · [初赛启动脚本](../../tests/oscomp/init.sh) · [Linux 的返回值约定](https://man7.org/linux/man-pages/man2/setfsgid.2.html)
 
 ---
 
@@ -103,11 +111,29 @@
 | **`mmap04`** | RISC-V Linux 会为 `PROT_WRITE` 映射自动附加 `VM_READ` 使 `/proc/<pid>/maps` 显示 `rw-`，而原测例断言 `-w-`。LoongArch 保留逻辑权限显示 `-w-`（硬件有效访问仍允许读）。 | 架构特定权限显示差异，需区分映射展示与实际硬件访问权限。 |
 | **RISC-V musl `mount07`** | 挂载启用 `MS_NOSYMFOLLOW` 后，直接打开符号链接返回 `ELOOP`、`readlink()` 与 `statfs()` 均通过，但原 `musl` 的 `realpath()` 返回 `ELOOP`——同一发布程序在参考 Linux 上表现完全相同。 | 属 `musl` `realpath()` 实现与参考 Linux 一致的行为。 |
 | **RISC-V musl `sendmsg01`** | 反汇编确认原 `musl` 包装在进入系统调用前先在用户态复制 `msg_control`，传入非法指针直接在用户态触发 `SIGSEGV`，与参考 Linux 一致。 | 属 C 库用户态前置拷贝行为。 |
-| **`cve-2016-7117`** | 并发关闭描述符时 `recvmmsg` 实际已正确返回 `EBADF`，但旧日志把 `EINVAL` 误记在其上——原因是紧随其后的 `clock_gettime(CLOCK_MONOTONIC_RAW)` 在旧内核返回 `EINVAL` 覆盖了线程 `errno`。 | 通用内核已补齐 `CLOCK_MONOTONIC_RAW`。判读日志时需拆分相邻系统调用的 `errno`。 |
 | **RISC-V 静态 glibc 时钟断言** | 某些静态 glibc 程序在时钟调用返回 `0` 时断言 `errno == 0` 失败：原因是进入 `main` 前 `malloc` 初始化调用 `getrandom` 收到 `EAGAIN`，随后成功的时钟调用按 POSIX 规则不清空旧 `errno`。 | 初赛启动流程通过一次性种子提前完成内核随机源就绪，消除前置 `EAGAIN`。 |
-| **`send02` 的短报文交接** | 测例先发 16 字节，再带 `MSG_MORE` 暂留下一段，最后发 1 字节结束本批。若前一段尚未确认，Nagle 算法可能推迟短报文发送，直至对端延迟确认定时器到期。接收方此时会在非阻塞轮询中反复重试。 | 用 `TCP_INFO` 检查未确认的数据段，再核对对端发出确认的时机。对首个有序数据段及时确认，可以保留 `MSG_MORE` 对后续短写入的合并语义。 |
 | **`clock_getres01` / `timer_*` 闹钟分支** | 闹钟时钟（`CLOCK_REALTIME_ALARM` / `CLOCK_BOOTTIME_ALARM`）依赖运行环境提供可用实时时钟（Real-Time Clock，RTC）。 | 判读时区分单调/启动时钟、国际原子时（TAI）与需要探测到 RTC 才启用的闹钟接口。 |
 | **RISC-V musl `iperf3` 的 `REVERSE_TCP`** | 反向传输会复用常驻服务端。若新连接到达时上一轮控制连接和监听器仍在收尾，错误可能表现为连接重置。 | 核对前一轮 `REVERSE_UDP` 结束、服务端处理关闭以及新连接建立的先后顺序。单独启动反向传输会改变这一时序。 |
+
+### `cve-2016-7117` 为什么把时钟查询的错误报成接收错误
+
+这个测例检查套接字的生命周期。一个线程用 `recvmmsg()` 批量接收消息，另一个线程关闭同一文件描述符。若关闭先完成，接收调用可以报告 `EBADF`（文件描述符无效）；若接收已经取得套接字引用，内核必须让该对象存活到本次操作结束。测例针对的是旧版 Linux 在这里过早释放对象的问题。
+
+旧版 BoarOS 的调用跟踪里，接收确实报告了 `EBADF`。测例保存了接收调用的返回值，却在读取错误码前调用了计时函数。该函数通过 `clock_gettime(CLOCK_MONOTONIC_RAW)` 查询原始单调时钟，旧版 BoarOS 不支持这种时钟，因而报告 `EINVAL`（参数无效）。C 库把错误码写入当前线程的 `errno`，后一次失败覆盖了前一次。测例最后把接收调用的返回值和时钟查询的错误码配在一起，打印出 `recvmmsg failed unexpectedly`。BoarOS 现已支持该时钟查询。[LTP 的计时函数](https://github.com/linux-test-project/ltp/blob/20240524/include/tst_fuzzy_sync.h) · [BoarOS 时钟查询实现](../../kernel/syscall/time.c)
+
+### `send02` 为什么发完最后 1 字节后还要等
+
+测例检查发送标志 `MSG_MORE`。发送方用它告诉内核，应用还有数据要写，可以把当前数据留到后续写入时一起发送。测例先用传输控制协议（Transmission Control Protocol，TCP）的回环连接检查 `send()`，再用用户数据报协议（User Datagram Protocol，UDP）检查 `send()`、`sendto()` 和 `sendmsg()`。每种方式都按以下顺序收发。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/send/send02.c)
+
+| 发送方的操作 | 测例在接收端检查什么 |
+|---|---|
+| 发 16 字节，不设标志 | 读到最初的 16 字节。 |
+| 再发 16 字节，设置 `MSG_MORE` | 立即做一次非阻塞读取，此时应报告 `EAGAIN`（暂时没有可读数据）。 |
+| 最后发 1 字节，不设标志 | 读到上一笔暂留的 16 字节和最后的 1 字节，共 17 字节。 |
+
+旧版 BoarOS 的等待发生在 TCP 的最后一步。接收应用已经读走最初的 16 字节，但接收端协议栈推迟了给发送端的确认。通过 `TCP_INFO` 查询发送端状态，可以看到最后一次 `send()` 已经返回时，最初的数据段仍未得到确认。发送端的 Nagle 算法会在有数据尚未确认时暂缓发送后续的小段，于是接收应用反复读取都得到 `EAGAIN`。测例每轮新建一条连接，同一段等待便反复发生。
+
+BoarOS 的 TCP 接收端现在收到每条连接的首个按序数据段时就安排发送确认。这样发送端在应用结束本批写入后便能及时发出剩余数据，第二笔写入的 `MSG_MORE` 仍然有效。[TCP 收包时的确认处理](../../third_party/lwip/src/core/tcp_in.c)
 
 ### `select03` 如何选择等待接口
 
