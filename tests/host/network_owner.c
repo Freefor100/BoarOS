@@ -2471,7 +2471,8 @@ static void tcp_detached_copy(void)
     tcpwnd_size_t room=pcb->snd_buf;
     CHECK(!pcb->unsent && !pcb->snd_queuelen && mss>16 && 2U*mss+7<=room);
     kernel_socket_protocol_leave(&scope);
-    static unsigned char source[32768], output[32768];
+    static unsigned char source[2 * BOAROS_LWIP_LOOPBACK_MSS + 7];
+    static unsigned char output[sizeof(source)];
     unsigned length=2U*mss+7;
     CHECK(length<=sizeof(source));
     for (unsigned i=0;i<length;i++) source[i]=(unsigned char)(31*i+3);
@@ -2815,7 +2816,8 @@ static void tcp_loopback_train_contract(void)
     struct kernel_socket *listener = NULL, *client = NULL, *server = NULL;
     kernel_socket_network_initialize();
     connected_pair(&listener, &client, &server);
-    static unsigned char body[16384], user_buffer[16392] __attribute__((aligned(8)));
+    static unsigned char body[2 * BOAROS_LWIP_LOOPBACK_MSS];
+    static unsigned char user_buffer[sizeof(body) + 8] __attribute__((aligned(8)));
     for (unsigned i = 0; i < sizeof(body); i++) body[i] = (unsigned char)(i * 17U + i / 251U);
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
@@ -2924,7 +2926,7 @@ static void tcp_ack_receive_batch(void)
     ip_data.current_input_netif = loop;
     ip_addr_copy(ip_data.current_iphdr_src, pcb->remote_ip);
     ip_addr_copy(ip_data.current_iphdr_dest, pcb->local_ip);
-    static unsigned char bytes[16384];
+    static unsigned char bytes[2 * BOAROS_LWIP_LOOPBACK_MSS];
     u16_t mss = tcp_mss(pcb);
     CHECK(2U*mss <= sizeof(bytes));
     pcb->cwnd = 2U*mss;
@@ -3908,6 +3910,14 @@ static void endpoint_ownership(void)
         struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
         udp_received(socket,socket->udp,payload,&peer,24001);
         kernel_socket_protocol_leave(&scope);
+        /* A busy protocol owner makes the reader leave the buffer for
+         * worker service or final close. */
+        pthread_t holder;
+        remote_work = remote_done = 0;
+        CHECK(!pthread_create(&holder,NULL,hold_tcp_receive_protocol,NULL));
+        CHECK(!pthread_mutex_lock(&remote_gate));
+        while (!remote_work) CHECK(!pthread_cond_wait(&remote_changed,&remote_gate));
+        CHECK(!pthread_mutex_unlock(&remote_gate));
         unsigned locks=acquired, returned=retired_payloads;
         struct kernel_open_file_description *pin=(void *)socket;
         struct kernel_socket_read_request read={0};
@@ -3916,6 +3926,10 @@ static void endpoint_ownership(void)
         kernel_socket_copy_read(&read,0,out,4);
         CHECK(kernel_socket_finish_read(&read,0)==4 && !memcmp(out,bytes,4));
         CHECK(acquired==locks && retired_payloads==returned && socket->retired_head && !socket->packets_head);
+        CHECK(!pthread_mutex_lock(&remote_gate));
+        remote_done=1;
+        CHECK(!pthread_cond_broadcast(&remote_changed) && !pthread_mutex_unlock(&remote_gate));
+        CHECK(!pthread_join(holder,NULL));
         if (!final_close) {
             (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
             CHECK(!socket->retired_head && retired_payloads==returned+1);
