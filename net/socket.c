@@ -709,6 +709,10 @@ struct socket_tcp_input {
     uint64_t queued_ticks;
 #endif
 };
+struct socket_tcp_input_wake {
+    struct kernel_socket *socket;
+    uint32_t events;
+};
 struct socket_tcp_owner {
     struct kernel_mutex mutex;
     struct boaros_lwip_tcp_context context;
@@ -721,7 +725,7 @@ struct socket_tcp_owner {
      * worker joins both locks when it prepares to sleep. */
     struct kernel_raw_lock ingress;
     struct socket_tcp_input ring[TCP_RX_RING];
-    struct kernel_socket **ack_waiter;
+    struct socket_tcp_input_wake *input_wake;
     unsigned index, head, count, depth, nic_blocked, timewait_count;
     uint8_t timer_running, stopping, output_reserved, waiting;
 };
@@ -2514,14 +2518,29 @@ static void tcp_owner_receive(struct socket_tcp_owner *owner,const struct socket
                                 &owner->input_buckets[input->route_bucket]);
 }
 
-static void tcp_prepare_ack_wake(struct kernel_socket *socket, struct kernel_wait_notification *wake)
+static int tcp_defer_input_wake(struct kernel_socket *socket, uint32_t events)
 {
-    if (!socket) return;
-    KERNEL_IRQ_LOCK_SCOPE(guard, socket_endpoint_lock(socket));
-    (void)kernel_wait_notification_prepare(&socket->wait,wake,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+    struct socket_tcp_owner *owner=current_tcp_owner();
+    struct socket_tcp_input_wake *pending=owner?owner->input_wake:NULL;
+    if (!pending || (pending->socket && pending->socket!=socket)) return 0;
+    if (pending->socket || kernel_wait_queue_registrations(&socket->wait)) {
+        if (pending->events & events & KERNEL_POLLOUT) COST_ADD(TCP_ACK_COALESCED, 1);
+        pending->socket=socket;
+        pending->events|=events;
+    }
+    return 1;
 }
 
-static void tcp_wake_ack_waiters(struct kernel_wait_notification *wake)
+static void tcp_prepare_input_wake(const struct socket_tcp_input_wake *pending,
+                                   struct kernel_wait_notification *wake)
+{
+    struct kernel_socket *socket=pending->socket;
+    if (!socket) return;
+    KERNEL_IRQ_LOCK_SCOPE(guard, socket_endpoint_lock(socket));
+    (void)kernel_wait_notification_prepare(&socket->wait,wake,pending->events);
+}
+
+static void tcp_notify_input_waiters(struct kernel_wait_notification *wake)
 {
     if (!wake->queue) return;
     uintptr_t interrupts = arch_interrupt_save();
@@ -2545,18 +2564,18 @@ static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
     if (!tcp_owner_lock(&scope,owner,1)) return 0;
     unsigned count=0;
     if (!tcp_owner_stopping(owner) && !network_is_stopping()) {
-        struct kernel_socket *ack_socket=NULL;
-        owner->ack_waiter=&ack_socket;
+        struct socket_tcp_input_wake pending={0};
+        owner->input_wake=&pending;
         count=tcp_owner_receive_batch(owner,TCP_RX_BATCH,0
 #if BOAROS_COST_DIAGNOSTICS
                                      ,locking,kernel_cost_clock()
 #endif
                                      );
-        owner->ack_waiter=NULL;
-        tcp_prepare_ack_wake(ack_socket,&wake);
+        owner->input_wake=NULL;
+        tcp_prepare_input_wake(&pending,&wake);
     }
     kernel_socket_protocol_leave(&scope);
-    tcp_wake_ack_waiters(&wake);
+    tcp_notify_input_waiters(&wake);
     return count;
 }
 
@@ -2585,15 +2604,15 @@ static int tcp_try_inline_ack(struct socket_tcp_owner *owner, const struct socke
             ordered = !owner->count && !owner->output_reserved && !tcp_owner_stopping(owner);
         }
         if (ordered) {
-            struct kernel_socket *ack_socket = NULL;
-            owner->ack_waiter = &ack_socket;
+            struct socket_tcp_input_wake pending = {0};
+            owner->input_wake = &pending;
             tcp_owner_receive(owner, input);
-            owner->ack_waiter = NULL;
-            tcp_prepare_ack_wake(ack_socket, &wake);
+            owner->input_wake = NULL;
+            tcp_prepare_input_wake(&pending, &wake);
         }
         kernel_socket_protocol_leave(&scope);
     }
-    tcp_wake_ack_waiters(&wake);
+    tcp_notify_input_waiters(&wake);
     boaros_lwip_ip_lock(ip);
     return ordered;
 }
@@ -3016,12 +3035,8 @@ static void packet_publish_locked(struct kernel_socket *socket, struct socket_pa
     struct socket_state_guard *state=socket_state_owner(socket_endpoint_lock(socket));
     int tcp = kernel_socket_is_tcp(socket);
 #if BOAROS_USER_SMP
-    struct socket_tcp_owner *owner = tcp && !socket->tcp_loopback ?
-        current_tcp_owner() : NULL;
-    struct kernel_socket **pending = owner ? owner->ack_waiter : NULL;
-    if (pending && (!*pending || *pending == socket)) {
-        if (!*pending && kernel_wait_queue_registrations(&socket->wait)) *pending = socket;
-    } else
+    if (!(tcp && !socket->tcp_loopback &&
+          tcp_defer_input_wake(socket,KERNEL_POLLIN | KERNEL_POLLRDNORM)))
 #endif
         socket_state_notify_event(state,&socket->wait,tcp ? KERNEL_POLLIN | KERNEL_POLLRDNORM : 0);
     socket_state_async(state,&socket->async_events,KERNEL_ASYNC_POLL_IN);
@@ -3510,12 +3525,7 @@ static err_t tcp_data_sent(void *context, struct tcp_pcb *pcb, u16_t length)
             COST_ADD(TCP_ACK_WAITER_PRESENT, 1);
 #endif
 #if BOAROS_USER_SMP
-        struct socket_tcp_owner *owner = current_tcp_owner();
-        struct kernel_socket **pending = owner ? owner->ack_waiter : NULL;
-        if (pending && (!*pending || *pending == socket)) {
-            if (*pending) COST_ADD(TCP_ACK_COALESCED, 1);
-            else if (kernel_wait_queue_registrations(&socket->wait)) *pending = socket;
-        } else
+        if (!tcp_defer_input_wake(socket,KERNEL_POLLOUT | KERNEL_POLLWRNORM))
 #endif
             socket_state_notify_event(state.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
         socket_async(socket,KERNEL_ASYNC_POLL_OUT);
@@ -8667,8 +8677,8 @@ static void tcp_owner_worker(void *arg)
         int stopping;
         __atomic_store_n(&owner->waiting,0,__ATOMIC_RELAXED);
         stopping=tcp_owner_stopping(owner);
-        struct kernel_socket *ack_socket = NULL;
-        owner->ack_waiter = &ack_socket;
+        struct socket_tcp_input_wake pending = {0};
+        owner->input_wake = &pending;
         for (unsigned remaining=16;remaining;) {
             unsigned limit=remaining<TCP_RX_BATCH?remaining:TCP_RX_BATCH;
             unsigned count=tcp_owner_receive_batch(owner,limit,stopping
@@ -8679,10 +8689,10 @@ static void tcp_owner_worker(void *arg)
             if (!count) break;
             remaining-=count;
         }
-        owner->ack_waiter = NULL;
-        struct kernel_wait_notification ack_wake = {0};
-        /* Include any consumer that registered since earlier ACKs in the batch. */
-        tcp_prepare_ack_wake(ack_socket, &ack_wake);
+        owner->input_wake = NULL;
+        struct kernel_wait_notification input_wake = {0};
+        /* Include consumers that registered after earlier events in the batch. */
+        tcp_prepare_input_wake(&pending, &input_wake);
         if (!stopping) service_orphan_nic(owner->index);
         for (unsigned i=0;i<8 && service_ready_socket(4,&owner->ready,&scope);i++) {}
         if (!stopping) {
@@ -8706,7 +8716,7 @@ static void tcp_owner_worker(void *arg)
             }
         }
         kernel_socket_protocol_leave(&scope);
-        tcp_wake_ack_waiters(&ack_wake);
+        tcp_notify_input_waiters(&input_wake);
         if (done) return;
         if (token.task) {
             enum kernel_wait_wake_reason reason;
