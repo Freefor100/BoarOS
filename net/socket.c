@@ -698,9 +698,6 @@ static int capacity_ready(const struct socket_work_queue *queue, uint64_t genera
 #define TCP_RX_RING 64U
 #define TCP_RX_BATCH 4U
 #define TCP_ROUTE_BUCKETS 64U
-/* Two ordinary loopback connections can share one context. Spread new
- * work once there are already four active endpoints on its preferred CPU. */
-#define TCP_OWNER_SPREAD_AT 4U
 struct socket_tcp_input {
     struct pbuf *packet;
     struct netif *interface;
@@ -2812,10 +2809,8 @@ static unsigned tcp_pick_owner(const struct tcp_pcb *pcb,unsigned count,uint32_t
             return p->boaros_owner;
     }
     unsigned chosen=1+hash%count;
-    /* A loopback pair shares its owner and benefits from locality. External
-     * peers can fill a receive window independently and share the same
-     * bounded ingress ring, so spread their work at connection promotion. */
-    if (pcb->boaros_loopback && tcp_owner_active[chosen]<TCP_OWNER_SPREAD_AT) return chosen;
+    /* The reverse tuple follows the existing pair above. An unrelated
+     * connection can use a less loaded owner without splitting that pair. */
     for (unsigned cpu=1;cpu<=count && tcp_owner_active[chosen];cpu++)
         if (tcp_owner_active[cpu]<tcp_owner_active[chosen]) chosen=cpu;
     return chosen;

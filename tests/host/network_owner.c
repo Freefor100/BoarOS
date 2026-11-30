@@ -2210,6 +2210,7 @@ static void tcp_owner_placement(void)
             port++;
         pcb->local_port=server[i]->tcp->remote_port=port;
     }
+    unsigned used=0;
     for (unsigned i=0;i<OWNERS;i++) {
         CHECK(tcp_promote(client[i],&scope));
         unsigned cpu=tcp_socket_cpu(client[i]);
@@ -2217,7 +2218,8 @@ static void tcp_owner_placement(void)
         reverse.boaros_loopback=0;
         CHECK(tcp_pick_owner(&reverse,OWNERS,tcp_pcb_hash(&reverse))==cpu);
         CHECK(tcp_promote(server[i],&scope));
-        CHECK(cpu && cpu==tcp_socket_cpu(server[i]) && (i<2 ? cpu==1 : cpu!=1));
+        CHECK(cpu && cpu==tcp_socket_cpu(server[i]) && !(used & (1U<<cpu)));
+        used |= 1U<<cpu;
         CHECK(client[i]->tcp->boaros_loopback_peer==server[i]->tcp);
     }
     kernel_socket_protocol_leave(&scope);
