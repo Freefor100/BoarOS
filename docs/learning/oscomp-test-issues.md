@@ -10,6 +10,9 @@
 
 **有些文件只能由控制程序调用。** 例如 `doio` 从标准输入读取 `iogen` 生成的操作指令，`fs_racer_*` 等辅助程序由父进程组织并发并负责终止。按文件名逐个启动会丢失这些前提。`hackbench` 则可以独立运行，但输出的是基准测试耗时，同样没有判分器所需的摘要。
 
+- **`sched_datafile` 是调度压力测试读入的数据。** 上游的 `runtest/sched` 指定执行 `sched_stress.sh`。构建时生成的 `sched_datafile` 由 1,200,010 个字符 `A` 组成。脚本把它的路径写入环境变量 `KERNEL`，再启动 `sched_driver`。初赛脚本把同目录下的普通文件都当作命令，导致 Shell 尝试执行这份数据，报告文件名过长或可执行格式错误。兼容分支只跳过对该文件的独立调用，调度测试仍可读取它。[上游调度场景](https://github.com/linux-test-project/ltp/blob/20240524/runtest/sched) · [数据文件生成规则](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/sched/sched_stress/Makefile) · [调用脚本](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/sched/sched_stress/sched_stress.sh)
+- **`tst_cgctl` 是控制组（control group）测例调用的辅助工具。** 上游脚本执行 `tst_cgctl require "$ctrl" $$`，传入要使用的控制器名称及当前测试进程编号，并保存工具输出的配置。清理时，脚本再把这份配置传给 `tst_cgctl cleanup`。初赛单独、无参数执行工具，参数检查便打印用法并返回 1，程序尚未访问任何控制器。这条报错来自初赛的调用方式。[上游调用者](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/controllers/cgroup_lib.sh) · [参数检查](https://github.com/linux-test-project/ltp/blob/20240524/testcases/lib/tst_cgctl.c)
+
 **压力测例的耗时与计分单位不同。** `fs_fill` 会反复写入、同步，直到填满测试分区。`shm_test` 的默认压力场景没有内部运行上限，也不输出摘要。`keyctl02` 反复并发读取和撤销密钥，最后对整个场景报告结果，增加循环次数不会增加可计分的断言。类似的有 `dio_append`、`dio_sparse`、`inotify09`、`mmap1`、`mmap3` 和 `starvation`。兼容分支因整轮时间预算跳过的程序及逐项理由见[初赛跳过表](../../tests/oscomp/ltp-skips.tsv)。线上整轮预算为 7,200 秒，本地初赛框架的虚拟机时限为 3,600 秒。兼容分支对单个程序另设 120 秒的默认监督时限。监督程序终止、测例自行报告 `TCONF`（配置不适用）和无摘要得零分各有不同原因。
 
 ### 零分时，怎样判断程序执行到了哪一步
@@ -26,7 +29,12 @@
 
 **测试中断（`TBROK`）表示程序无法正常继续。** 例如 `acct02` 的 `Cannot parse kernel .config` 出现在选择记账记录格式时。测试环境没有提供可读取的配置，程序还没有比较实际记账数据。`creat07_child` 单独启动时报的是另一项前提缺失：父程序没有通过 `LTP_IPC_PATH` 告诉它到哪里连接测试框架的进程间通信区。中断也可能发生在执行或清理阶段。同一程序既有 `TFAIL` 又有 `TBROK` 时，应分别看哪条断言失败、哪个步骤中断。
 
-**没有摘要，只说明判分器取不到通过数。** `mincore01` 会逐条报告旧式 `TPASS`，其中 `failed as expected` 表示内核正确拒绝了非法输入。另一种完全不同的情况是 `sched_datafile`：上游把它作为调度压力测试的输入文件，初赛却尝试将其作为命令执行。这两个文件都没有计分摘要，只有前者的输出可以证明执行过功能断言。[mincore01 的断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mincore/mincore01.c) · [调度测例怎样使用输入文件](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/sched/sched_stress/sched_stress.sh)
+**没有摘要，只说明判分器取不到通过数。** `mincore01` 会逐条报告旧式 `TPASS`，其中 `failed as expected` 表示内核正确拒绝了非法输入。[mincore01 的断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mincore/mincore01.c)
+
+| 程序 | 上游规定的行为 | 初赛为什么不计分 |
+|---|---|---|
+| `ebizzy` | 可以无参数独立运行。多个线程反复选取内存中的数据块，分配缓冲区、复制记录、查找键并释放缓冲区，用以模拟应用服务器的内存负载。默认测量约十秒。 | 正常输出是每秒处理的记录数（`records/s`）、实际经过时间、用户态和内核态处理器时间。初赛 LTP 判分器只读 `Summary:` 中的 `passed`，没有将这项基准的吞吐换算为分数。兼容分支在正式枚举时跳过它。[上游用法](https://github.com/linux-test-project/ltp/blob/20240524/utils/benchmark/ebizzy-0.3/README) |
+| `mknod07` | 无参数运行有效。程序检查创建特殊文件时目录不可写、创建设备节点的权限不足、文件系统只读和符号链接层数过多等错误。 | 每条符合预期的结果由旧式 `tst_resm(TPASS, …)` 单独报告，程序没有输出计分摘要。初赛兼容流程按时间预算跳过该项。[原始断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mknod/mknod07.c) |
 
 ## 发布盘缺少账户、命令或运行库
 
@@ -48,7 +56,7 @@ LoongArch 盘还有一处独立的 Shell 兼容问题。LTP 的计时函数通�
 | 问题归属 | 受影响的测例与原因 |
 |---|---|
 | 发布程序的编译配置 | `acl1` 在构建时未启用 `libacl` 支持，发布文件启动后只打印 `The acl library was missing upon compilation.`。即使重编出实际检查访问控制列表的程序，还需要传入目标文件、目录和用户。两种架构、两种 C 库的 `io_setup01` 均编入了缺少 `libaio` 的配置跳过分支，运行它们不会调用 `io_setup()`。[acl1 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/network/nfsv4/acl/acl1.c) · [io_setup01 的编译条件](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/io_setup/io_setup01.c) |
-| 发布盘的运行库与输出格式 | glibc 的 `float_bessel`、`float_exp_log`、`float_iperb`、`float_power`、`float_trigo` 在线程取消或退出时需要 `libgcc_s.so.1` 展开调用栈，盘内缺少该共享库。两架构的 musl 版本也没有可供判分的摘要。缺少共享库是 glibc 版本的诊断。 |
+| 发布盘缺少线程栈展开运行库 | glibc 的 `float_bessel`、`float_exp_log`、`float_iperb`、`float_power`、`float_trigo` 和 `openfile` 均涉及线程退出。glibc 在这条路径上按需装入 `libgcc_s.so.1`，以展开调用栈并执行线程清理。初赛盘缺少该库，所以程序可以正常启动，甚至已打印通过断言，之后仍会中止。工具盘为两种架构分别提供官方编译容器中的 glibc 版运行库。浮点测例的公共主程序在生成参考数据的子进程退出时也会打印旧式 `TPASS`。主进程此后才启动计算线程并等待它们结束，单凭第一条通过行不能判定整个测例完成。原程序没有计分摘要。[浮点测例的公共主程序](https://github.com/linux-test-project/ltp/blob/20240524/testcases/misc/math/float/main.c) · [openfile 的线程退出路径](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/fs/openfile/openfile.c) |
 | 动态加载器路径与脚本解释器 | 部分 LoongArch 程序要求从 `/lib64/ld-linux-loongarch-lp64d.so.1` 或 `/lib64/ld-musl-loongarch-lp64d.so.1` 装入解释器。即使盘上的库文件存在，程序头指定的路径也必须可访问。另有 `libc-test` 的 `run-static.sh` 和 `run-dynamic.sh` 缺少指定解释器的首行，盘内 LoongArch BusyBox 直接执行会失败，在参考 Linux 上也如此。 |
 | 文件系统工具 | `fanotify22` 会调用 `debugfs` 直接操作独立 ext4 测试分区的元数据，初赛原盘缺少这个用户态工具。部分磁盘配额测例也要执行外部命令 `quotacheck`。工具找不到时，相应准备步骤无法完成。 |
 | Linux 内核配置文件 | `eventfd01/02` 在测试前查询 `CONFIG_EVENTFD`。`acct02` 根据 `CONFIG_BSD_PROCESS_ACCT` 和 `CONFIG_BSD_PROCESS_ACCT_V3` 选择进程记账记录的布局。`keyctl02` 读取 `CONFIG_PREEMPT_RT` 和 `CONFIG_PREEMPT_RT_FULL`，决定是否为实时抢占内核的线程退出留出额外时间。评测环境没有提供可读的相应配置时，程序可能在调用待测接口前退出。[keyctl02 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/keyctl/keyctl02.c) |

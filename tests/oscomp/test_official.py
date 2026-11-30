@@ -145,6 +145,9 @@ class OfficialFlowTests(unittest.TestCase):
     def test_budget_policy_skips_selected_programs_for_both_libcs(self):
         cases = {
             'fs_fill': 'evaluation-time-budget',
+            'sched_datafile': 'scheduler-input-data-not-executable',
+            'mknod07': 'evaluation-no-score-without-summary',
+            'ebizzy': 'evaluation-benchmark-without-score',
             'epoll-ltp': 'evaluation-no-score-without-summary',
             'hackbench': 'evaluation-benchmark-without-score',
             'semop05': 'evaluation-no-score-without-summary',

@@ -35,6 +35,7 @@ memcg_test_4	testcases/kernel/controllers/memcg/regression/memcg_test_4.c	contro
 netstress	testcases/network/netstress/netstress.c	controller-client-and-termination-required
 pids_task2	testcases/kernel/controllers/pids/pids_task2.c	controller-kill-required
 pthserv	testcases/kernel/sched/clisrv/pthserv.c	controller-client-and-termination-required
+sched_datafile	testcases/kernel/sched/sched_stress/Makefile	scheduler-input-data-not-executable
 shell_pipe01.sh	testcases/commands/shell/shell_pipe01.sh	upstream-pipeline-stdin-required
 shm_test	testcases/kernel/mem/mtest07/shm_test.c	evaluation-unbounded-stress-without-summary
 timed_forkbomb	testcases/kernel/controllers/freezer/timed_forkbomb.c	controller-stdin-start-token-required
@@ -53,6 +54,7 @@ inode02	testcases/kernel/fs/inode/inode02.c	evaluation-no-score-without-summary
 kill02	testcases/kernel/syscalls/kill/kill02.c	evaluation-no-score-without-summary
 lchown03	testcases/kernel/syscalls/lchown/lchown03.c	evaluation-no-score-without-summary
 linkat02	testcases/kernel/syscalls/linkat/linkat02.c	evaluation-no-score-without-summary
+mknod07	testcases/kernel/syscalls/mknod/mknod07.c	evaluation-no-score-without-summary
 mknodat02	testcases/kernel/syscalls/mknodat/mknodat02.c	evaluation-no-score-without-summary
 nptl01	testcases/kernel/sched/nptl/nptl01.c	evaluation-no-score-without-summary
 open12	testcases/kernel/syscalls/open/open12.c	evaluation-no-score-without-summary
@@ -63,6 +65,7 @@ sendmsg02	testcases/kernel/syscalls/sendmsg/sendmsg02.c	evaluation-no-score-with
 umount2_01	testcases/kernel/syscalls/umount2/umount2_01.c	evaluation-no-score-without-summary
 
 # Published legacy or benchmark output contributes no raw score.
+ebizzy	utils/benchmark/ebizzy-0.3/ebizzy.c	evaluation-benchmark-without-score
 epoll-ltp	testcases/kernel/syscalls/epoll/epoll-ltp.c	evaluation-no-score-without-summary
 proc01	testcases/kernel/fs/proc/proc01.c	evaluation-no-score-without-summary
 hackbench	testcases/kernel/sched/cfs-scheduler/hackbench.c	evaluation-benchmark-without-score

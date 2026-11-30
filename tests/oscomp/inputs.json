@@ -89,7 +89,8 @@
           "/lib/ld-musl-riscv64-sf.so.1"
         ]
       ],
-      "tools_prefix": "/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-"
+      "tools_prefix": "/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-",
+      "glibc_libgcc_s": "/usr/riscv64-linux-gnu/lib/libgcc_s.so.1"
     },
     "loongarch": {
       "elf_machine": 258,
@@ -118,7 +119,8 @@
           "/lib64/ld-musl-loongarch-lp64d.so.1"
         ]
       ],
-      "tools_prefix": "/opt/loongarch64-linux-musl-cross/bin/loongarch64-linux-musl-"
+      "tools_prefix": "/opt/loongarch64-linux-musl-cross/bin/loongarch64-linux-musl-",
+      "glibc_libgcc_s": "/opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib64/libgcc_s.so.1"
     }
   },
   "container": {

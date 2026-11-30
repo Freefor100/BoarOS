@@ -93,6 +93,7 @@ LoongArch 手动启动改为 `--arch loongarch` 与独立输出目录，QEMU 使
 2. **动态链接器路径对齐**：按 `tests/oscomp/inputs.json` 为两个架构的 `glibc` 与 `musl` 创建实际 `PT_INTERP` 解释器链接（LoongArch 涵盖 `/lib`、`/lib64`、`/usr/lib64`，RISC-V 涵盖普通与软浮点 `musl` 名称）。
 3. **工具分区与启动熵**：将 `/dev/vdb1` 只读挂载至 `/boaros-tools`，运行 `seed` 向内核随机数池注入熵，再建立 `/dev/vda2` 别名。LTP 使用 `/dev/vdb3` 作为可重新格式化的测试分区，需要默认格式时使用 ext4。遍历文件系统的测例按内核支持、可用的格式化工具及测例自身的筛选规则选择文件系统。
 4. **测试组遍历与环境隔离**：默认按 `basic`、`busybox`、`cyclictest`、`iozone`、`iperf`、`libcbench`、`libctest`、`lmbench`、`lua`、`netperf`、`ltp` 顺序运行，每组均先 `glibc` 后 `musl`，分别设置独立工作目录与 `LD_LIBRARY_PATH`。
+   - glibc 组的 LTP 程序先在发布盘的 `/glibc/lib` 查找共享库，再到只读工具分区 `/boaros-tools` 查找本架构的 `libgcc_s.so.1`。这个库来自官方编译容器的 glibc 目标工具链，为线程退出和取消提供栈展开函数。
    - 对 `basic/run-all.sh` 仅补齐执行权限（原发布镜像为 `0644`）；
    - 对 `lmbench` 在 `/code/lmbench_src/bin/build/lmbench_all` 建立指向当前 C 库原二进制的链接；
    - 进入 `ltp` 组前，仅在可写根盘缺少 `nobody` 账户时向 `/etc/passwd` 追加 `nobody:x:65534:65534:nobody:/:/bin/false`，并确保 `$LTPROOT/testcases/bin` 排在 `/$libc` 之前，避免与同名 Lua 驱动脚本 `test.sh` 冲突。

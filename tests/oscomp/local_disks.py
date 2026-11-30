@@ -283,7 +283,9 @@ def prepare_assets(cache, arch):
                 if stream.read(facts['seed_bytes']) == bytes(facts['seed_bytes']):
                     return target
     compiler = Path(INPUTS['architectures'][arch]['tools_prefix'] + 'gcc')
-    if not compiler.is_file() or not Path(INPUTS['dosfstools']['path']).is_file():
+    libgcc_s = Path(INPUTS['architectures'][arch]['glibc_libgcc_s'])
+    fat = Path(INPUTS['dosfstools']['path'])
+    if not all(path.is_file() for path in (compiler, fat, libgcc_s)):
         # Native run/debug use the same offline container toolchain and cache as delivery.
         cache.mkdir(parents=True, exist_ok=True)
         command = ['docker', 'run', '--rm', '--pull=never', '--network', 'none',
@@ -296,11 +298,11 @@ def prepare_assets(cache, arch):
         return cache / arch
     host, target = build_tools(cache, 'host'), build_tools(cache, arch)
     files = payload_files(arch)
+    files['libgcc_s.so.1'] = libgcc_s
     for name in ('mke2fs', 'mke2fs.conf', 'debugfs', 'seed', 'stat', 'df'):
         files[name] = target / name
     if arch == 'loongarch':
         files['dash'] = target / 'dash'
-    fat = Path(INPUTS['dosfstools']['path'])
     version = subprocess.run([fat, '--help'], capture_output=True, text=True).stdout
     if 'mkfs.fat ' + INPUTS['dosfstools']['version'] not in version:
         raise RuntimeError('fixed dosfstools version required: ' + version)

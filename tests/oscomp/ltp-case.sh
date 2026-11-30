@@ -32,6 +32,9 @@ while IFS="$tab" read -r helper source reason <&3; do
     fi
 done
 exec 3<&- || exit 125
+if [ "$shell" = /glibc/busybox ]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/glibc/lib}:/boaros-tools"
+fi
 if [ "$name" = df01.sh ]; then
     # df01.sh 需要 GNU stat 和 df 的选项。
     PATH=/boaros-tools:$PATH
