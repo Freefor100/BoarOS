@@ -731,6 +731,8 @@ struct socket_tcp_owner {
     struct socket_tcp_input_wake *input_wake;
     unsigned index, head, count, depth, nic_blocked, timewait_count;
     uint8_t timer_running, stopping, output_reserved, waiting;
+    /* The short-write caller owns both fields until it drains or notifies. */
+    uint8_t defer_local_wake, local_input_queued;
 };
 static struct socket_tcp_owner tcp_owners[BOAROS_MAX_CPUS-1];
 static unsigned tcp_owner_count;
@@ -2499,7 +2501,7 @@ static int tcp_queue_input_locked(struct socket_tcp_owner *owner,struct pbuf *p,
     COST_ADD(TCP_INPUT_QUEUE_DEPTH,count+1);
 #endif
     __atomic_store_n(&owner->count,count+1,__ATOMIC_RELAXED);
-    if (!count && tcp_owner_take_waiting(owner))
+    if (wake && !count && tcp_owner_take_waiting(owner))
         (void)kernel_wait_cursor_prepare(&owner->work,wake);
     return 1;
 }
@@ -2556,6 +2558,7 @@ static unsigned tcp_owner_receive_batch(struct socket_tcp_owner *owner,unsigned 
                                        ,uint64_t locking,uint64_t locked
 #endif
                                        );
+static void tcp_drain_local_input(struct socket_tcp_owner *owner);
 
 static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
 {
@@ -2703,6 +2706,7 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
     if (tcp->src!=lwip_htons(pcb->local_port) || tcp->dest!=lwip_htons(pcb->remote_port)) return 0;
     const int transfer = p->boaros_loopback_transfer == BOAROS_LOOPBACK_SHARD_TRANSFER;
     struct kernel_wait_cursor wake={0};
+    struct kernel_wait_cursor *notify=owner->defer_local_wake?NULL:&wake;
     uint64_t state;
     {
         KERNEL_RAW_SCOPE(ingress,&owner->ingress);
@@ -2715,12 +2719,13 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
             /* The shared owner keeps the receiver from freeing this control
              * packet before the sender observes the ownership transfer. */
             p->if_idx=netif_get_index(netif);
-            if (!tcp_queue_input_locked(owner,p,netif,src,dst,peer->boaros_route_bucket,&wake))
+            if (!tcp_queue_input_locked(owner,p,netif,src,dst,peer->boaros_route_bucket,notify))
                 __builtin_trap();
             p->boaros_loopback_transfer=BOAROS_LOOPBACK_QUEUED;
         } else owner->output_reserved=1;
     }
     if (transfer) {
+        if (!notify) owner->local_input_queued=1;
         if (wake.queue) kernel_wait_cursor_wake(&wake,1);
         *result=ERR_OK;
         return 1;
@@ -2740,10 +2745,11 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
             uint64_t current=__atomic_load_n(&fast_loopback_state,__ATOMIC_ACQUIRE);
             if (tcp_owner_stopping(owner) || network_is_stopping()) error=ERR_IF;
             else if ((current&~UINT64_C(2))!=(state&~UINT64_C(2))) error=ERR_RTE;
-            else if (!tcp_queue_input_locked(owner,input,netif,src,dst,peer->boaros_route_bucket,&wake)) __builtin_trap();
+            else if (!tcp_queue_input_locked(owner,input,netif,src,dst,peer->boaros_route_bucket,notify)) __builtin_trap();
             else input=0;
         }
     }
+    if (!error && !notify) owner->local_input_queued=1;
     if (wake.queue) kernel_wait_cursor_wake(&wake,1);
     if (input) pbuf_free(input);
     *result=error;
@@ -7200,7 +7206,17 @@ static int protocol_request(struct kernel_socket_write_request *request,enum soc
                 if (operation == SOCKET_PROTOCOL_STREAM) COST_ADD(TCP_STREAM_INLINE, 1);
                 /* The owner's lock protects both ends of a local TCP pair.
                  * Publish ordered output in the same turn as the send. */
+                struct kernel_socket *socket=request->socket;
+                int inline_input=operation==SOCKET_PROTOCOL_STREAM && socket->tcp_loopback &&
+                    protocol.outer && socket->tcp && request->reserved<=tcp_mss(socket->tcp) &&
+                    !__atomic_load_n(&owner->count,__ATOMIC_RELAXED);
+                if (inline_input) owner->defer_local_wake=1;
                 int result=execute_protocol_request(request);
+                if (inline_input) {
+                    if (owner->local_input_queued) tcp_drain_local_input(owner);
+                    owner->local_input_queued=0;
+                    owner->defer_local_wake=0;
+                }
                 request->segments=0;
                 kernel_socket_protocol_leave(&protocol);
                 return result;
@@ -8709,6 +8725,34 @@ static void tcp_owner_receive_before_wait(struct socket_tcp_owner *owner)
     if (caller_owns_protocol()) return;
     unsigned count=tcp_try_receive_prefix(owner);
     if (count) COST_ADD(TCP_INPUT_WAIT_ASSIST,count);
+}
+
+static __attribute__((noinline)) void tcp_drain_local_input(struct socket_tcp_owner *owner)
+{
+#if BOAROS_COST_DIAGNOSTICS
+    uint64_t owned=kernel_cost_clock();
+#endif
+    for (unsigned remaining=TCP_RX_BATCH; remaining;) {
+        if (tcp_owner_stopping(owner) || network_is_stopping()) break;
+        unsigned count=tcp_owner_receive_batch(owner,remaining,0
+#if BOAROS_COST_DIAGNOSTICS
+                                               ,owned,owned
+#endif
+                                              );
+        if (!count) break;
+        remaining-=count;
+        if (!__atomic_load_n(&owner->count,__ATOMIC_RELAXED)) break;
+    }
+    /* The wait registration and the empty-to-nonempty transition share
+     * ingress protection. External producers continue to notify normally. */
+    if (!__atomic_load_n(&owner->count,__ATOMIC_RELAXED)) return;
+    struct kernel_wait_cursor wake={0};
+    {
+        KERNEL_RAW_SCOPE(ingress,&owner->ingress);
+        if (owner->count && tcp_owner_take_waiting(owner))
+            (void)kernel_wait_cursor_prepare(&owner->work,&wake);
+    }
+    if (wake.queue) kernel_wait_cursor_wake(&wake,1);
 }
 
 static uint64_t tcp_owner_deadline(void)

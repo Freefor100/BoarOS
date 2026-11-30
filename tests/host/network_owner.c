@@ -2133,6 +2133,66 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *owner)
     tcp_owner_receive(owner,&input);
 }
 
+static void tcp_shard_local_send(void)
+{
+    struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
+    connected_pair(&listener,&client,&server);
+    struct socket_tcp_owner *owner=tcp_lookup_test_start();
+    kernel_wait_queue_init(&model_work_queue);
+    kernel_socket_network_hooks(NULL,&model_work_queue,NULL,NULL,NULL);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    CHECK(tcp_promote(server,&scope) && tcp_promote(client,&scope));
+    kernel_socket_protocol_leave(&scope);
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_NODELAY,1));
+
+    owner->waiting=1;
+    CHECK(write_buffer(client,"a",1,0)==1);
+    CHECK(server->rx_bytes==1 && !owner->count && owner->waiting);
+    CHECK(pbuf_get_at(server->packets_head->payload,0)=='a');
+    CHECK(!owner->defer_local_wake && !owner->local_input_queued);
+
+    struct netif *loop=loopback_netif();
+    kernel_socket_protocol_enter(&scope);
+    struct pbuf *older=tcp_lookup_test_packet(client->tcp,loop);
+    tcp_lookup_test_dispatch(older,loop,client->tcp);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(!owner->waiting && owner->count==1);
+    CHECK(write_buffer(client,"b",1,0)==1);
+    CHECK(server->rx_bytes==1 && owner->count==2 && owner->ring[owner->head].packet==older);
+    CHECK(tcp_try_receive_prefix(owner)==2 && server->rx_bytes==2);
+    CHECK(pbuf_get_at(server->packets_tail->payload,0)=='b');
+
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    while (owner->count) tcp_lookup_test_drain(owner);
+    owner->waiting=1;
+    for (unsigned i=0;i<TCP_RX_BATCH+1;i++) {
+        struct tcp_pcb *pcb=server->tcp;
+        struct pbuf *ack=tcp_lookup_test_packet(pcb,loop);
+        KERNEL_RAW_SCOPE(ingress,&owner->ingress);
+        CHECK(tcp_queue_input_locked(owner,ack,loop,&pcb->remote_ip,&pcb->local_ip,
+            pcb->boaros_route_bucket,NULL));
+    }
+    tcp_drain_local_input(owner);
+    CHECK(owner->count==1 && !owner->waiting);
+
+    tcp_abandon(client->tcp,0);
+    tcp_abandon(server->tcp,0);
+    while (owner->count) tcp_lookup_test_drain(owner);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(client);
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(listener);
+    for (unsigned i=0;i<8 && loopback_pending;i++)
+        (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    CHECK(!kernel_wait_queue_close(&model_work_queue) && !kernel_wait_queue_destroy(&model_work_queue));
+    CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
+    tcp_owner_count=0;
+    CHECK(!heap_live);
+    puts("PASS short TCP loopback writes deliver from the owned FIFO and preserve older input");
+}
+
 static void tcp_shard_receive_before_wait(void)
 {
     struct kernel_socket *listener = NULL, *client = NULL, *server = NULL;
@@ -7457,6 +7517,7 @@ int main(int argc, char **argv)
 #if BOAROS_USER_SMP
     else if (!strcmp(argv[1], "tcp-single-cpu-service")) tcp_single_cpu_service();
     else if (!strcmp(argv[1], "tcp-shard-receive-before-wait")) tcp_shard_receive_before_wait();
+    else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
     else if (!strcmp(argv[1], "tcp-owner-lookup")) tcp_owner_lookup();
     else if (!strcmp(argv[1], "tcp-owner-train")) tcp_receive_train_contract(1);
     else if (!strcmp(argv[1], "tcp-owner-placement")) tcp_owner_placement();
