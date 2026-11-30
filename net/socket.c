@@ -6667,6 +6667,7 @@ static void stream_commit_owned(struct kernel_socket_write_request **requests, u
     int flush=0;
 #if BOAROS_USER_SMP
     int reap=0;
+    int continue_write=0;
 #endif
     /* 预约在输出前仍计入远端可接纳额度；协议 owner 读实际 PCB 额度时，
      * 已处理请求的预约不再重复扣减。 */
@@ -6695,9 +6696,12 @@ static void stream_commit_owned(struct kernel_socket_write_request **requests, u
             request->reserved=0;
             if (request->result<=0) continue;
             request->progressed=SOCKET_WRITE_ACCEPTED;
-            if ((request->flags & KERNEL_SOCKET_IO_MORE) && available)
+            if ((request->flags & KERNEL_SOCKET_IO_MORE) && available) {
                 request->progressed|=SOCKET_WRITE_DEFERRED;
-            else flush=1;
+#if BOAROS_USER_SMP
+                continue_write=1;
+#endif
+            } else flush=1;
         }
         /* COPY 消耗与预约归还共同决定额度变化，只有净增加才唤醒额度等待者。 */
         if(available>previous) {
@@ -6705,6 +6709,15 @@ static void stream_commit_owned(struct kernel_socket_write_request **requests, u
             socket_async(socket,KERNEL_ASYNC_POLL_OUT);
         }
     }
+#if BOAROS_USER_SMP
+    if (!flush && continue_write && !defer_output && !socket->tcp_loopback &&
+        tcp_socket_cpu(socket)) {
+        struct tcp_pcb *pcb=socket->tcp;
+        /* Keep a full segment moving on an idle connection while the writer
+         * prepares the rest of this syscall. A short prefix can still merge. */
+        flush=pcb && !pcb->unacked && pcb->unsent && pcb->unsent->len>=tcp_mss(pcb);
+    }
+#endif
     if(requests[0]->queued) {
         KERNEL_IRQ_LOCK_SCOPE(queue_state,&socket_state_lock);
         for(unsigned i=0;i<count;i++) complete_protocol_request_locked(requests[i]);

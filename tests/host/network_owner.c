@@ -1887,6 +1887,8 @@ static void tcp_resolved_output_contract(int serial)
 static void tcp_physical_submit_contract(void)
 {
     kernel_socket_network_initialize();
+    kernel_wait_queue_init(&model_work_queue);
+    kernel_socket_network_hooks(NULL, &model_work_queue, NULL, NULL, NULL);
     struct socket_tcp_owner *owner = tcp_lookup_test_start();
     struct virtio_net_device device = {0};
     struct kernel_network network = {.device = &device};
@@ -1964,14 +1966,48 @@ static void tcp_physical_submit_contract(void)
     tcp_lookup_test_drain(owner);
     tcp_lookup_test_drain(owner);
     CHECK(!owner->count && pcb->boaros_segs_in == received + 4);
+    for (unsigned i = 0; i < parallel_dma_count; i++) {
+        CHECK(parallel_dma[i]->ref == 1);
+        kernel_socket_pbuf_free(parallel_dma[i]);
+    }
+    parallel_dma_count = 0;
+
+    struct kernel_open_file_description *open = (void *)socket;
+    struct kernel_socket_write_request request = {0};
+    char payload[TCP_MSS];
+    unsigned mss = tcp_mss(pcb);
+    CHECK(mss > 1 && mss <= sizeof(payload));
+    memset(payload, 'c', sizeof(payload));
+    kernel_socket_stream_begin(&request, &open);
+    CHECK(kernel_socket_stream_reserve(&request, mss - 1, 0) == (int)mss - 1);
+    CHECK(kernel_socket_stream_commit(&request, payload, mss - 1,
+                                      KERNEL_SOCKET_IO_MORE) == (int)mss - 1);
+    CHECK(!parallel_dma_count && !pcb->unacked && pcb->unsent);
+    CHECK(kernel_socket_stream_reserve(&request, 1, 0) == 1);
+    CHECK(kernel_socket_stream_commit(&request, "d", 1, KERNEL_SOCKET_IO_MORE) == 1);
+    CHECK(parallel_dma_count == 1 && pcb->unacked && !pcb->unsent);
+    CHECK(pbuf_get_at(parallel_dma[0], parallel_dma[0]->tot_len - 1) == 'd');
+
+    CHECK(kernel_socket_stream_reserve(&request, mss, 0) == (int)mss);
+    CHECK(kernel_socket_stream_commit(&request, payload, mss, KERNEL_SOCKET_IO_MORE) == (int)mss);
+    CHECK(parallel_dma_count == 1 && pcb->unsent);
+    CHECK(kernel_socket_stream_reserve(&request, 1, 0) == 1);
+    CHECK(kernel_socket_stream_commit(&request, "e", 1, 0) == 1);
+    kernel_socket_stream_finish(&request);
+    CHECK(open == (void *)socket && parallel_dma_count == 3 && !pcb->unsent);
+    CHECK(pbuf_get_at(parallel_dma[1], parallel_dma[1]->tot_len - 1) == 'c');
+    CHECK(pbuf_get_at(parallel_dma[2], parallel_dma[2]->tot_len - 1) == 'e');
     tcp_abandon(pcb,0);
     kernel_socket_protocol_leave(&scope);
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = 0; i < parallel_dma_count; i++) {
         CHECK(parallel_dma[i]->ref == 1);
         kernel_socket_pbuf_free(parallel_dma[i]);
     }
     kernel_socket_destroy(socket);
     netif_remove(&network.interface);
+    kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
+    CHECK(kernel_wait_queue_close(&model_work_queue) == KERNEL_SCHEDULER_STATUS_OK);
+    CHECK(kernel_wait_queue_destroy(&model_work_queue) == KERNEL_SCHEDULER_STATUS_OK);
     CHECK(!heap_live && !owner->context.active);
     puts("PASS physical TCP submit outside IP mutex preserves order, retry and DMA lifetime");
 }
