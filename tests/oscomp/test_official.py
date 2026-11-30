@@ -148,6 +148,9 @@ class OfficialFlowTests(unittest.TestCase):
             'epoll-ltp': 'evaluation-no-score-without-summary',
             'hackbench': 'evaluation-benchmark-without-score',
             'semop05': 'evaluation-no-score-without-summary',
+            'linkat02': 'evaluation-no-score-without-summary',
+            'proc01': 'evaluation-no-score-without-summary',
+            'keyctl02': 'evaluation-time-budget-low-score',
             'copy_file_range01': 'evaluation-time-budget-low-score',
             'fork14': 'evaluation-time-budget-low-score',
             'mallocstress': 'evaluation-time-budget-low-score',
@@ -182,8 +185,10 @@ class OfficialFlowTests(unittest.TestCase):
         root = Path(self.temp.name)
         env = dict(os.environ, TMPDIR=str(root))
         env.pop('KCONFIG_PATH', None)
+        selected_skips = root / 'selected-skips.tsv'
+        selected_skips.write_text('')
         base = ['sh', str(HERE / 'ltp-case.sh'), str(self.binary),
-                str(HERE / 'ltp-skips.tsv'), '3', '/bin/sh']
+                str(selected_skips), '3', '/bin/sh']
         for name, expected in (
                 ('keyctl02', '# CONFIG_PREEMPT_RT is not set\n'
                              '# CONFIG_PREEMPT_RT_FULL is not set\n'),

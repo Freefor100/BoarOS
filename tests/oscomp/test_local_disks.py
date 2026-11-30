@@ -1,5 +1,6 @@
 """Official and local launches share immutable inputs and freshly seeded delivery disks."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import struct
@@ -120,6 +121,27 @@ class LocalDiskTests(unittest.TestCase):
                 self.assertEqual(command.count('-drive'),2)
                 self.assertNotIn('-object',command)
                 self.assertIn('-S',command)
+
+    def test_changed_skip_table_invalidates_cached_tools_partition(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            target = cache / 'riscv'
+            target.mkdir()
+            policy = cache / 'ltp-skips.tsv'
+            policy.write_text('old policy\n')
+            with (target / 'delivery-template.img').open('wb') as stream:
+                stream.truncate(disks.INPUTS['local_disk']['bytes'])
+            inputs = {'builder': disks.sha(Path(disks.__file__)),
+                      'files': {'ltp-skips.tsv': disks.sha(policy)}}
+            (target / 'delivery-template.json').write_text(json.dumps({'inputs': inputs}))
+            with patch.object(disks, 'payload_files', return_value={'ltp-skips.tsv': policy}), \
+                    patch.dict(disks.INPUTS['architectures']['riscv'], tools_prefix=str(cache / 'cross-')), \
+                    patch.object(disks.subprocess, 'run') as run:
+                self.assertEqual(disks.prepare_assets(cache, 'riscv'), target)
+                run.assert_not_called()
+                policy.write_text('changed policy\n')
+                disks.prepare_assets(cache, 'riscv')
+                run.assert_called_once()
 
     def test_missing_native_toolchain_uses_same_offline_container_and_host_owner(self):
         with tempfile.TemporaryDirectory() as temporary, \

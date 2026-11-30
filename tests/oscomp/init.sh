@@ -45,6 +45,9 @@ case " $groups " in
             if [ -s /etc/passwd ]; then printf '\n' >> /etc/passwd; fi
             printf '%s\n' 'nobody:x:65534:65534:nobody:/:/bin/false' >> /etc/passwd
         fi
+        if [ ! -e /etc/group ]; then
+            printf '%s\n' 'root:x:0:' 'daemon:x:1:' 'nogroup:x:65534:' > /etc/group
+        fi
         ;;
 esac
 for group in $groups; do

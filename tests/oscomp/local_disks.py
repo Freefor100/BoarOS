@@ -272,12 +272,16 @@ def prepare_assets(cache, arch):
     facts = INPUTS['local_disk']
     template = target / 'delivery-template.img'
     stamp = target / 'delivery-template.json'
-    if (template.is_file() and template.stat().st_size == facts['bytes'] and stamp.is_file() and
-            json.loads(stamp.read_text()).get('inputs', {}).get('builder') == sha(Path(__file__))):
-        with template.open('rb') as stream:
-            stream.seek(facts['seed_offset'])
-            if stream.read(facts['seed_bytes']) == bytes(facts['seed_bytes']):
-                return target
+    if template.is_file() and template.stat().st_size == facts['bytes'] and stamp.is_file():
+        previous = json.loads(stamp.read_text()).get('inputs', {})
+        recorded = previous.get('files', {})
+        if previous.get('builder') == sha(Path(__file__)) and all(
+                recorded.get(name) == sha(path) for name, path in payload_files(arch).items()
+                if path.parent == HERE or path.is_file()):
+            with template.open('rb') as stream:
+                stream.seek(facts['seed_offset'])
+                if stream.read(facts['seed_bytes']) == bytes(facts['seed_bytes']):
+                    return target
     compiler = Path(INPUTS['architectures'][arch]['tools_prefix'] + 'gcc')
     if not compiler.is_file() or not Path(INPUTS['dosfstools']['path']).is_file():
         # Native run/debug use the same offline container toolchain and cache as delivery.
