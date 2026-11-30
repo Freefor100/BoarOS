@@ -303,12 +303,17 @@ static int receive_contract(void)
     pool_stats.used=PBUF_POOL_SIZE-16;
     if (boaros_lwip_udp_copy_borrowed(received) || released!=4 || copied!=sizeof(bytes))
         return 1;
-    pool_stats.used=0;
+    received->tot_len=0;
+    if (boaros_lwip_udp_copy_borrowed(received)) return 1;
+    received->tot_len=sizeof(bytes);
+    /* A receive-only frame fits in the one buffer above the reserve. */
+    pool_stats.used=PBUF_POOL_SIZE-17;
     struct pbuf *owned=boaros_lwip_udp_copy_borrowed(received);
     if (!owned || owned->payload==bytes || owned->boaros_udp_rx_borrowed ||
         memcmp(owned->payload,bytes,sizeof(bytes))) return 1;
     if (!pbuf_free(received) || released!=5 || owner.device->loaned!=32) return 1;
-    if (!pbuf_free(owned) || pool_stats.used) return 1;
+    if (!pbuf_free(owned) || pool_stats.used!=PBUF_POOL_SIZE-17) return 1;
+    pool_stats.used=0;
     kernel_socket_protocol_leave(&scope);
     printf("PASS same RX input: loan copies=0 fallback copies=%u; final reference, OOM, reserve and input error balanced\n", copied);
     return 0;
