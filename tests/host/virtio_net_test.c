@@ -721,6 +721,30 @@ static void test_device_needs_reset_flush(void)
     puts("PASS: VirtIO-net v2 reset ahead of a deferred flush leaves descriptors unpublished");
 }
 
+static void test_device_needs_reset_batch_publish(void)
+{
+    struct riscv_virtio_mmio_net d;
+    start(2, &d);
+    uint64_t phys;
+    *(unsigned char *)model_extra_memory(&phys) = 'x';
+    struct riscv_net_tx_segment segment = {phys, 1};
+    int owners[3];
+    unsigned reads = status_reads;
+    assert(!virtio_net_send_segments(&d, &segment, 1, &owners[0], 1));
+    assert(!virtio_net_send_segments(&d, &segment, 1, &owners[1], 1));
+    assert(status_reads == reads + 1 && d.tx_count == 2 && !available_index(1));
+    regs[MMIO_STATUS / 4] |= STATUS_DEVICE_NEEDS_RESET;
+    assert(virtio_net_send_segments(&d, &segment, 1, &owners[2], 0) == -KERNEL_EIO);
+    assert(status_reads == reads + 2 && d.failed && d.tx_count == 2 && !available_index(1));
+    assert(!virtio_net_quiesce(&d));
+    released_count = 0;
+    assert(virtio_net_tx_release(&d, collect_owner, 1) == 2);
+    assert(released_owner[0] == &owners[0] && released_owner[1] == &owners[1]);
+    model_extra_free(phys);
+    stop(&d);
+    puts("PASS: VirtIO-net reads status at TX batch boundaries and rejects publication after reset");
+}
+
 static void test_legacy_reserved_status(void)
 {
     struct riscv_virtio_mmio_net d; start(1, &d);
@@ -1158,5 +1182,6 @@ int main(void)
     for (unsigned entry = 0; entry < 3; entry++) errors += test_device_needs_reset(entry);
     errors += test_device_needs_reset_loan();
     test_device_needs_reset_flush();
+    test_device_needs_reset_batch_publish();
     return errors ? 1 : 0;
 }

@@ -10,6 +10,7 @@
 
 enum { RX_FREE, RX_POSTED, RX_READY, RX_CPU, RX_LOAN };
 enum { TX_FREE, TX_PENDING, TX_POSTED, TX_DONE, TX_FILLING };
+enum { TX_NOTIFY_BATCH = 8 };
 _Static_assert(VIRTIO_NET_TX_TABLE_OFFSET % 16U == 0U &&
                VIRTIO_NET_TX_TABLE_OFFSET +
                    (VIRTIO_NET_TX_SEGMENTS + 1U) * 16U <=
@@ -560,10 +561,17 @@ static int tx_status(const struct virtio_net_device *d)
     if (d->failed) return -KERNEL_EIO;
     return d->stopping || !d->configured || !d->link_up ? -KERNEL_ENETDOWN : 0;
 }
-static int tx_slot(struct virtio_net_device *d, int *notify)
+static int tx_publish_due(unsigned pending, uint64_t available, int more)
+{ return !more || pending >= TX_NOTIFY_BATCH || !available; }
+
+static int tx_slot(struct virtio_net_device *d, int *notify, int deferred)
 {
     int failed = d->failed;
-    check_status(d);
+    uint64_t slots = d->tx_available;
+    /* The first reservation and every publication sample device status.
+     * Reservations in between only fill private slots under this lock. */
+    if (!d->tx_count || tx_publish_due(d->tx_count + 1, slots & (slots - 1), deferred))
+        check_status(d);
     *notify = !failed && d->failed;
     int status = tx_status(d);
     if (status) return status;
@@ -588,7 +596,7 @@ static void tx_publish(struct virtio_net_device *d, unsigned b, uint32_t size, i
     d->statistics.tx_packets++; d->statistics.tx_bytes += size;
     /* Keep the first packets flowing in long batches and alongside senders
      * that are waiting for queue capacity. */
-    if (!more || d->tx_count >= 8 || !d->tx_available) flush_tx(d);
+    if (tx_publish_due(d->tx_count, d->tx_available, more)) flush_tx(d);
 }
 
 void virtio_net_tx_flush(struct virtio_net_device *d)
@@ -615,7 +623,7 @@ int virtio_net_send_copy(struct virtio_net_device *d, uint32_t size,
     unsigned h = 0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        slot = tx_slot(d, &notify);
+        slot = tx_slot(d, &notify, 0);
         if (slot >= 0) {
             d->tx_state[slot] = TX_FILLING;
             buffer = tx_data(d, (unsigned)slot);
@@ -663,7 +671,7 @@ int virtio_net_send_segments(struct virtio_net_device *d,
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         if (!(d->feature_low & (1U << 28))) return -KERNEL_ENOTSUP;
-        slot = tx_slot(d, &notify);
+        slot = tx_slot(d, &notify, more);
         if (slot >= 0) {
             unsigned b = (unsigned)slot;
             unsigned h = header(d);

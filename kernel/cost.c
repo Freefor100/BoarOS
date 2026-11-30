@@ -11,7 +11,7 @@ enum { cost_histograms = 0
 #include <kernel/cost.def>
 };
 #undef X
-#define X(id, name, unit, hist) _Static_assert(sizeof(#name) <= 32, "cost metric name budget");
+#define X(id, name, unit, hist) _Static_assert(sizeof(#name) <= 64, "cost report key");
 #include <kernel/cost.def>
 #undef X
 /* 名称按实际长度保存，给新增诊断留空间而保留完整直方图。 */
@@ -39,16 +39,14 @@ enum cost_unit { UNIT_bytes, UNIT_count, UNIT_entries, UNIT_operations,
 static const char unit_names[][11] = {
     "bytes","count","entries","operations","pages","requests","tasks","ticks","ns"
 };
-static const unsigned char units[] = {
-#define X(id, name, unit, hist) UNIT_##unit,
+enum { COST_HAS_HISTOGRAM = 1U << 7 };
+static const unsigned char metric_format[] = {
+#define X(id, name, unit, hist) UNIT_##unit | ((hist) ? COST_HAS_HISTOGRAM : 0),
 #include <kernel/cost.def>
 #undef X
 };
-static const unsigned char histograms[] = {
-#define X(id, name, unit, hist) hist,
-#include <kernel/cost.def>
-#undef X
-};
+static int metric_has_histogram(unsigned metric)
+{ return (metric_format[metric] & COST_HAS_HISTOGRAM) != 0; }
 static uint32_t timebase;
 void kernel_cost_set_timebase(uint32_t frequency) { __atomic_store_n(&timebase, frequency, __ATOMIC_RELAXED); }
 uint32_t kernel_cost_timebase(void) { return __atomic_load_n(&timebase, __ATOMIC_RELAXED); }
@@ -69,7 +67,7 @@ static const enum kernel_cost_metric lock_metrics[]={
     COST_LOCK21_ATTEMPTS,COST_LOCK31_ATTEMPTS,COST_LOCK32_ATTEMPTS,COST_LOCK35_ATTEMPTS,
     COST_LOCK45_ATTEMPTS
 };
-enum { cost_storage = sizeof(cost) + sizeof(names) + sizeof(name_offsets) + sizeof(units) + sizeof(unit_names) + sizeof(histograms) + sizeof(histogram_indexes) + sizeof(lanes) + sizeof(timebase) + sizeof(aggregate_lock) + sizeof(cpu_states) + sizeof(lock_metrics) + BOAROS_MAX_CPUS * (sizeof(struct kernel_cost_cpu) + KERNEL_COST_CPU_SERVICE_BYTES + KERNEL_COST_CPU_LWIP_BYTES) };
+enum { cost_storage = sizeof(cost) + sizeof(names) + sizeof(name_offsets) + sizeof(metric_format) + sizeof(unit_names) + sizeof(histogram_indexes) + sizeof(lanes) + sizeof(timebase) + sizeof(aggregate_lock) + sizeof(cpu_states) + sizeof(lock_metrics) + BOAROS_MAX_CPUS * (sizeof(struct kernel_cost_cpu) + KERNEL_COST_CPU_SERVICE_BYTES + KERNEL_COST_CPU_LWIP_BYTES) };
 _Static_assert(cost_storage <= 100 * 1024, "cost aggregate budget");
 static void record(struct kernel_cost_tag tag, enum kernel_cost_metric metric, uint64_t value);
 static void register_cpu(struct kernel_cost_cpu *cpu)
@@ -259,7 +257,7 @@ void kernel_cost_sample_tag(struct kernel_cost_tag tag, enum kernel_cost_metric 
     if (!cost.active || !tag.epoch || tag.epoch != cost.epoch) return;
     uint64_t start = kernel_cost_clock();
     record(tag, metric, value);
-    if (!histograms[metric]) __builtin_trap();
+    if (!metric_has_histogram(metric)) __builtin_trap();
     unsigned bucket = value ? 1U : 0U;
     uint64_t remaining = value;
     if (remaining >> 32) { bucket += 32; remaining >>= 32; }
@@ -350,7 +348,7 @@ static void leave_at(struct kernel_cost_scope *scope,uint64_t end)
     uint64_t start = scope->start < cost.start ? cost.start : scope->start;
     if (end<start) return;
     uint64_t elapsed = end - start;
-    if (histograms[scope->metric]) kernel_cost_sample_tag(tag, scope->metric, elapsed);
+    if (metric_has_histogram(scope->metric)) kernel_cost_sample_tag(tag, scope->metric, elapsed);
     else kernel_cost_add_tag(tag, scope->metric, elapsed);
 }
 void kernel_cost_leave(struct kernel_cost_scope *scope)
@@ -437,7 +435,10 @@ int kernel_cost_begin(uint64_t owner, uint32_t frequency, int fixture, int defer
     uint64_t epoch=cost.epoch+1;
     memset(&cost,0,sizeof(cost));
     unsigned index=0;
-    for (unsigned i=0;i<COST_METRIC_COUNT;i++) { histogram_indexes[i]=(unsigned char)index;index+=histograms[i]; }
+    for (unsigned i=0;i<COST_METRIC_COUNT;i++) {
+        histogram_indexes[i]=(unsigned char)index;
+        index+=metric_has_histogram(i);
+    }
     cost.epoch=epoch;cost.owner=owner;cost.frequency=frequency;
     cost.fixture=!!fixture;cost.state=1;
     cost.boundary_actor=kernel_cost_current();
@@ -601,11 +602,11 @@ int kernel_cost_format(char *buffer, size_t capacity)
     for (unsigned lane = 0; lane < 3; ++lane) for (unsigned m = 0; m < COST_METRIC_COUNT; ++m) {
         char key[128]; size_t n = strlen(lanes[lane]); memcpy(key, lanes[lane], n); key[n++] = '.';
         size_t len = strlen(metric_name(m)); memcpy(key + n, metric_name(m), len); n += len; key[n++] = '.'; key[n] = 0;
-        text(&f, key); text(&f, "unit="); text(&f, unit_names[units[m]]); text(&f, "\n");
+        text(&f, key); text(&f, "unit="); text(&f, unit_names[metric_format[m] & ~COST_HAS_HISTOGRAM]); text(&f, "\n");
         const char suffix[][8] = {"value", "samples", "max"};
         uint64_t values[] = {cost.counters[lane][m].value, cost.counters[lane][m].samples, cost.counters[lane][m].maximum};
         for (unsigned j = 0; j < 3; ++j) { text(&f, key); field(&f, suffix[j], values[j]); }
-        if (histograms[m]) for (unsigned b = 0; b < 65; ++b) {
+        if (metric_has_histogram(m)) for (unsigned b = 0; b < 65; ++b) {
             text(&f, key); text(&f, "bucket."); number(&f, b); text(&f, "=");
             number(&f, cost.bins[lane][histogram_index((enum kernel_cost_metric)m)][b]); text(&f, "\n");
         }
