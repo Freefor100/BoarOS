@@ -2514,18 +2514,18 @@ static void tcp_owner_receive(struct socket_tcp_owner *owner,const struct socket
                                 &owner->input_buckets[input->route_bucket]);
 }
 
-static void tcp_prepare_ack_wake(struct kernel_socket *socket, struct kernel_wait_cursor *wake)
+static void tcp_prepare_ack_wake(struct kernel_socket *socket, struct kernel_wait_notification *wake)
 {
     if (!socket) return;
     KERNEL_IRQ_LOCK_SCOPE(guard, socket_endpoint_lock(socket));
-    (void)kernel_wait_cursor_prepare(&socket->wait, wake);
+    (void)kernel_wait_notification_prepare(&socket->wait,wake,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
 }
 
-static void tcp_wake_ack_waiters(struct kernel_wait_cursor *wake)
+static void tcp_wake_ack_waiters(struct kernel_wait_notification *wake)
 {
     if (!wake->queue) return;
     uintptr_t interrupts = arch_interrupt_save();
-    kernel_wait_cursor_wake(wake, 1);
+    kernel_wait_notification_wake(wake);
     arch_interrupt_restore(interrupts);
 }
 
@@ -2538,7 +2538,7 @@ static unsigned tcp_owner_receive_batch(struct socket_tcp_owner *owner,unsigned 
 static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
 {
     struct kernel_socket_protocol_scope scope;
-    struct kernel_wait_cursor wake={0};
+    struct kernel_wait_notification wake={0};
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t locking=kernel_cost_clock();
 #endif
@@ -2577,7 +2577,7 @@ static int tcp_try_inline_ack(struct socket_tcp_owner *owner, const struct socke
     struct kernel_lock_guard *ip = boaros_lwip_ip_drop_current();
     if (!ip) return 0;
     struct kernel_socket_protocol_scope scope;
-    struct kernel_wait_cursor wake = {0};
+    struct kernel_wait_notification wake = {0};
     int ordered = 0;
     if (tcp_owner_lock(&scope, owner, 1)) {
         {
@@ -8680,7 +8680,7 @@ static void tcp_owner_worker(void *arg)
             remaining-=count;
         }
         owner->ack_waiter = NULL;
-        struct kernel_wait_cursor ack_wake = {0};
+        struct kernel_wait_notification ack_wake = {0};
         /* Include any consumer that registered since earlier ACKs in the batch. */
         tcp_prepare_ack_wake(ack_socket, &ack_wake);
         if (!stopping) service_orphan_nic(owner->index);
