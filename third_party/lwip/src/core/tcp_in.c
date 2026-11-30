@@ -400,28 +400,21 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
 
   PERF_START;
 
-  if (data_count) {
-    /* Unlike serial ACK aggregation, the data path can run on several owners. */
+  unsigned batch_count = data_count ? data_count : ack_count;
+  if (batch_count) {
 #if TCP_STATS
 # ifdef BOAROS_LWIP_SHARED_MEMORY
-    (void)__atomic_fetch_add(&lwip_stats.tcp.recv, data_count, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&lwip_stats.tcp.recv, batch_count, __ATOMIC_RELAXED);
 # else
-    STATS_STORE(tcp.recv, STATS_GET(tcp.recv) + data_count);
+    STATS_STORE(tcp.recv, STATS_GET(tcp.recv) + batch_count);
 # endif
 #endif
 #if MIB2_STATS
 # ifdef BOAROS_LWIP_SHARED_MEMORY
-    (void)__atomic_fetch_add(&lwip_stats.mib2.tcpinsegs, data_count, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&lwip_stats.mib2.tcpinsegs, batch_count, __ATOMIC_RELAXED);
 # else
-    STATS_STORE(mib2.tcpinsegs, STATS_GET(mib2.tcpinsegs) + data_count);
+    STATS_STORE(mib2.tcpinsegs, STATS_GET(mib2.tcpinsegs) + batch_count);
 # endif
-#endif
-  } else if (ack_count) {
-#if TCP_STATS
-    STATS_STORE(tcp.recv, STATS_GET(tcp.recv) + ack_count);
-#endif
-#if MIB2_STATS
-    STATS_STORE(mib2.tcpinsegs, STATS_GET(mib2.tcpinsegs) + ack_count);
 #endif
   } else {
     TCP_STATS_INC(tcp.recv);
@@ -846,10 +839,66 @@ tcp_receive_train(struct pbuf *const packets[], unsigned count,
 }
 
 #if BOAROS_USER_SMP
+static unsigned
+tcp_ack_train(struct pbuf *const packets[], unsigned count,
+    struct netif *inp, const ip_addr_t *src, const ip_addr_t *dst, struct tcp_pcb **owner_bucket)
+{
+#if defined(LWIP_HOOK_TCP_INPACKET_PCB)
+  LWIP_UNUSED_ARG(packets);
+  LWIP_UNUSED_ARG(count);
+  LWIP_UNUSED_ARG(inp);
+  LWIP_UNUSED_ARG(src);
+  LWIP_UNUSED_ARG(dst);
+  LWIP_UNUSED_ARG(owner_bucket);
+  return 0;
+#else
+  const struct pbuf *head = packets[0];
+  const struct tcp_hdr *first = head->payload;
+  if (head->len != TCP_HLEN || head->next ||
+      first->_hdrlen_rsvd_flags != lwip_htons((5U << 12) | TCP_ACK) || !first->wnd) return 0;
+  struct tcp_input_state key = {.inp=inp,.src=src,.dst=dst,.tcphdr=head->payload};
+  struct tcp_pcb *pcb = tcp_input_owned_active(owner_bucket, &key);
+  /* Queued data may become eligible after an individual ACK. Let the
+   * ordinary input path advance its output at that boundary. */
+  if (!pcb || pcb->state != ESTABLISHED || pcb->unsent || pcb->refused_data || pcb->dupacks || pcb->nrtx ||
+      (pcb->flags & (TF_INFR | TF_RTO | TF_ACK_NOW)) || !boaros_lwip_tcp_socket_unfiltered(pcb) ||
+      lwip_ntohl(first->seqno) != pcb->rcv_nxt ||
+      (tcpwnd_size_t)SND_WND_SCALE(pcb,lwip_ntohs(first->wnd)) != pcb->snd_wnd) return 0;
+
+  u32_t acks[8], previous = pcb->lastack;
+  unsigned frames = 0;
+  count = LWIP_MIN(count, LWIP_ARRAYSIZE(acks));
+  for (; frames < count; frames++) {
+    struct pbuf *p = packets[frames];
+    const struct tcp_hdr *h = p->payload;
+    if (p->len != TCP_HLEN || p->next || h->_hdrlen_rsvd_flags != first->_hdrlen_rsvd_flags ||
+        h->src != first->src || h->dest != first->dest || h->seqno != first->seqno || h->wnd != first->wnd)
+      break;
+    u32_t ack = lwip_ntohl(h->ackno);
+    if (!TCP_SEQ_GT(ack,previous) || TCP_SEQ_GT(ack,pcb->snd_nxt)) break;
+#if CHECKSUM_CHECK_TCP
+    IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_TCP) {
+      if (ip_chksum_pseudo(p,IP_PROTO_TCP,TCP_HLEN,src,dst)) break;
+    }
+#endif
+    acks[frames] = previous = ack;
+  }
+  if (frames < 2) return 0;
+
+  /* Use the queue prefix already owned by this CPU. tcp_receive accounts
+   * for each advancing ACK's congestion credit and releases buffers once. */
+  for (unsigned i = 0; i + 1 < frames; i++) pbuf_free(packets[i]);
+  tcp_input_on(packets[frames - 1],inp,NULL,src,dst,owner_bucket,NULL,0,acks,frames,pcb,0,0,0);
+  return frames;
+#endif
+}
+
 unsigned
 boaros_lwip_tcp_receive_train(struct pbuf *const packets[], unsigned count,
     struct netif *inp, const ip_addr_t *src, const ip_addr_t *dst, struct tcp_pcb **owner_bucket)
 {
+  if (packets[0]->tot_len == TCP_HLEN)
+    return tcp_ack_train(packets,count,inp,src,dst,owner_bucket);
   return tcp_receive_train(packets,count,inp,src,dst,owner_bucket,0);
 }
 #endif
