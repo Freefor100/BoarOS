@@ -998,6 +998,9 @@ pbuf_free(struct pbuf *p)
   while (p != NULL) {
     LWIP_PBUF_REF_T ref;
     u16_t storage_refs = 1;
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+    struct pbuf *free_next = NULL;
+#endif
     SYS_ARCH_DECL_PROTECT(old_level);
     /* Since decrementing ref cannot be guaranteed to be a single machine operation
      * we must protect it. We put the new ref into a local variable to prevent
@@ -1018,12 +1021,29 @@ pbuf_free(struct pbuf *p)
       LWIP_ASSERT("live pbuf storage", p->storage_refs != 0);
       storage_refs = (u16_t)(p->storage_refs - 1);
       __atomic_store_n(&p->storage_refs, storage_refs, __ATOMIC_RELEASE);
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+      /* A shared receive header has no disposal callback on this put. Drop
+       * the following sole chain reference during the same lock acquisition. */
+      if (storage_refs && q && q->ref == 1) {
+        struct pbuf *next = q->next;
+        LWIP_ASSERT("live next pbuf storage", q->storage_refs != 0);
+        u16_t following_refs = (u16_t)(q->storage_refs - 1);
+        __atomic_store_n(&q->ref, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&q->storage_refs, following_refs, __ATOMIC_RELEASE);
+        if (!following_refs) free_next = q;
+        q = next;
+        count++;
+      }
+#endif
     }
     SYS_ARCH_UNPROTECT(old_level);
     /* this pbuf is no longer referenced to? */
     if (ref == 0) {
       LWIP_DEBUGF( PBUF_DEBUG | LWIP_DBG_TRACE, ("pbuf_free: deallocating %p\n", (void *)p));
       if (!storage_refs) pbuf_deallocate(p);
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+      if (free_next) pbuf_deallocate(free_next);
+#endif
       count++;
       /* proceed to next pbuf */
       p = q;
