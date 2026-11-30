@@ -18,7 +18,7 @@ enum virtio_status virtio_split_initialize(struct virtio_split_queue *q,void *me
     if(q->inflight || q->transport)return VIRTIO_STATE;
     *q=(struct virtio_split_queue){.descriptors=memory,
         .available=(void *)((unsigned char *)memory+available),
-        .used=(void *)((unsigned char *)memory+used),.size=size};
+        .used=(void *)((unsigned char *)memory+used),.size=size,.index_mask=(uint16_t)(size-1U)};
     memset(q->descriptors,0,16U*size);
     memset((void *)q->available,0,6U+2U*size);
     memset((void *)q->used,0,6U+8U*size);
@@ -50,7 +50,7 @@ enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio
     q->transport=t;q->owners[head].token=token;q->owners[head].mask=mask;
     q->owners[head].min_length=min_length;q->owners[head].max_length=max_length;
     q->claimed|=mask;q->inflight++;
-    q->available->ring[q->next_available++%q->size]=head;
+    q->available->ring[q->next_available++ & q->index_mask]=head;
     return VIRTIO_OK;
 }
 static void publish_available(struct virtio_split_queue *q)
@@ -105,7 +105,7 @@ enum virtio_status virtio_split_take_before(struct virtio_split_queue *q,uint16_
     uint16_t count=(uint16_t)(observed-q->last_used);
     if(count>q->size)return fault(q,VIRTIO_QUEUE_OVERFLOW,observed,count,UINT32_MAX,0);
     if(!count)return VIRTIO_EMPTY;
-    struct virtio_used_element item=q->used->ring[q->last_used++%q->size];
+    struct virtio_used_element item=q->used->ring[q->last_used++ & q->index_mask];
     if(item.id>=q->size || !q->owners[item.id].token)return fault(q,VIRTIO_QUEUE_BAD_HEAD,observed,count,item.id,item.length);
     if(item.length<q->owners[item.id].min_length || item.length>q->owners[item.id].max_length)
         return fault(q,VIRTIO_QUEUE_BAD_LENGTH,observed,count,item.id,item.length);

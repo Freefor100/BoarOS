@@ -32,7 +32,7 @@ struct virtio_split_queue {
     struct virtio_descriptor *descriptors;
     volatile struct virtio_available_ring *available;
     volatile struct virtio_used_ring *used;
-    uint16_t size,last_used,next_available,published_available,inflight;
+    uint16_t size,last_used,next_available,published_available,inflight,index_mask;
     uint64_t claimed;
     struct { void *token; uint64_t mask; uint32_t min_length,max_length; } owners[VIRTIO_SPLIT_MAX_SIZE];
     struct virtio_queue_fault fault;
