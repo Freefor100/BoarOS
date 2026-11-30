@@ -149,6 +149,7 @@ class OfficialFlowTests(unittest.TestCase):
             'mknod07': 'evaluation-no-score-without-summary',
             'ebizzy': 'evaluation-benchmark-without-score',
             'epoll-ltp': 'evaluation-no-score-without-summary',
+            'openfile': 'evaluation-no-score-without-summary',
             'hackbench': 'evaluation-benchmark-without-score',
             'semop05': 'evaluation-no-score-without-summary',
             'linkat02': 'evaluation-no-score-without-summary',

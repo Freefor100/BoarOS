@@ -33,6 +33,7 @@
 
 | 程序 | 上游规定的行为 | 初赛为什么不计分 |
 |---|---|---|
+| `openfile` | 多个线程打开同一个文件。主线程等到所有工作线程都到达等待点，唤醒它们，再打印 `TPASS: Threads are done reading`。 | 程序用旧式 `tst_resm()` 报告这条断言，清理后直接调用 `_exit(0)`，没有输出 `Summary:`。初赛判分器只读取摘要中的 `passed`，因此正常退出也得 0 分。正式流程按文件名 `openfile` 跳过该项。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/fs/openfile/openfile.c) |
 | `ebizzy` | 可以无参数独立运行。多个线程反复选取内存中的数据块，分配缓冲区、复制记录、查找键并释放缓冲区，用以模拟应用服务器的内存负载。默认测量约十秒。 | 正常输出是每秒处理的记录数（`records/s`）、实际经过时间、用户态和内核态处理器时间。初赛 LTP 判分器只读 `Summary:` 中的 `passed`，没有将这项基准的吞吐换算为分数。兼容分支在正式枚举时跳过它。[上游用法](https://github.com/linux-test-project/ltp/blob/20240524/utils/benchmark/ebizzy-0.3/README) |
 | `mknod07` | 无参数运行有效。程序检查创建特殊文件时目录不可写、创建设备节点的权限不足、文件系统只读和符号链接层数过多等错误。 | 每条符合预期的结果由旧式 `tst_resm(TPASS, …)` 单独报告，程序没有输出计分摘要。初赛兼容流程按时间预算跳过该项。[原始断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mknod/mknod07.c) |
 

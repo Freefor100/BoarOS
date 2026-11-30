@@ -67,6 +67,7 @@ umount2_01	testcases/kernel/syscalls/umount2/umount2_01.c	evaluation-no-score-wi
 # Published legacy or benchmark output contributes no raw score.
 ebizzy	utils/benchmark/ebizzy-0.3/ebizzy.c	evaluation-benchmark-without-score
 epoll-ltp	testcases/kernel/syscalls/epoll/epoll-ltp.c	evaluation-no-score-without-summary
+openfile	testcases/kernel/fs/openfile/openfile.c	evaluation-no-score-without-summary
 proc01	testcases/kernel/fs/proc/proc01.c	evaluation-no-score-without-summary
 hackbench	testcases/kernel/sched/cfs-scheduler/hackbench.c	evaluation-benchmark-without-score
 semop05	testcases/kernel/syscalls/ipc/semop/semop05.c	evaluation-no-score-without-summary
