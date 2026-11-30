@@ -20,8 +20,10 @@ static uint32_t rd(struct virtio_net_device *d, enum virtio_register reg)
 { return d->transport.ops.read(d->transport.context, reg); }
 static unsigned stride(const struct virtio_net_device *d)
 { return d->version == 1 ? 2 * BOAROS_PAGE_SIZE : 4096; }
-static unsigned used_offset(const struct virtio_net_device *d)
-{ return d->version == 1 ? BOAROS_PAGE_SIZE : 584; }
+static unsigned used_offset(const struct virtio_net_device *d, unsigned size)
+{ return d->version == 1 ? BOAROS_PAGE_SIZE : (18U * size + 9U) & ~3U; }
+static uint64_t tx_descriptor_mask(const struct virtio_net_device *d)
+{ return d->split[1].size == VIRTIO_NET_TX_QUEUE_SIZE ? UINT64_MAX : UINT32_MAX; }
 static unsigned header(const struct virtio_net_device *d) { return d->version == 1 ? 10 : 12; }
 /* Untagged Ethernet (14), IPv4 without options (20) and UDP (8)
  * put the payload at byte 64. The IP header is also word-aligned. */
@@ -110,8 +112,9 @@ static void note_tx_free(struct virtio_net_device *d, unsigned b, uint64_t now)
 static void flush_tx(struct virtio_net_device *d)
 {
     unsigned submitted = 0;
-    while (!d->failed && !d->stopping && d->configured && d->tx_count && d->tx_posted != UINT32_MAX) {
-        unsigned id = free_head(d->tx_posted);
+    uint64_t mask = tx_descriptor_mask(d);
+    while (!d->failed && !d->stopping && d->configured && d->tx_count && d->tx_posted != mask) {
+        unsigned id = first_tx_slot(mask & ~d->tx_posted);
         unsigned b = d->tx_pending[d->tx_head++ % 64];
         d->tx_count--;
         if (d->tx_state[b] != TX_PENDING) __builtin_trap();
@@ -135,7 +138,7 @@ static void flush_tx(struct virtio_net_device *d)
             d->tx_free_valid &= ~(UINT64_C(1) << b);
         }
 #endif
-        d->tx_posted |= UINT32_C(1) << id;
+        d->tx_posted |= UINT64_C(1) << id;
         stage(d, 1, id, b); submitted++;
     }
     if (submitted && virtio_split_notify(&d->split[1], &d->transport, 1) != VIRTIO_OK) __builtin_trap();
@@ -162,7 +165,8 @@ static void report_failure(struct virtio_net_device *d)
     const char *reason;
     struct {
         uintptr_t context;
-        uint32_t q, id, length, transport, version, status, irq, posted;
+        uint32_t q, id, length, transport, version, status, irq;
+        uint64_t posted;
         uint16_t available, consumed, loaned, ready, pending, done, used, avail_rx, avail_tx;
         uint8_t configured, link;
     } report;
@@ -172,7 +176,6 @@ static void report_failure(struct virtio_net_device *d)
         if (!reason) return;
         d->failure_reason = 0;
         unsigned q = d->failure_queue;
-        volatile uint16_t *used_words = (void *)((unsigned char *)d->queues + used_offset(d));
         report.context = (uintptr_t)d->transport.context;
         report.q = q; report.id = d->failure_id; report.length = d->failure_length;
         report.transport = d->transport.kind; report.version = d->version;
@@ -180,7 +183,7 @@ static void report_failure(struct virtio_net_device *d)
         report.posted = q ? d->tx_posted : d->rx_posted;
         report.available = d->split[q].next_available; report.consumed = d->split[q].last_used;
         report.loaned = d->loaned; report.ready = d->ready_count; report.pending = d->tx_count;
-        report.done = d->tx_retired_count + d->tx_done_count; report.used = used_words[1];
+        report.done = d->tx_retired_count + d->tx_done_count; report.used = d->split[q].used->index;
         report.avail_rx = d->split[0].next_available; report.avail_tx = d->split[1].next_available;
         report.configured = d->configured; report.link = d->link_up;
     }
@@ -254,7 +257,6 @@ static int harvest(struct virtio_net_device *d)
         struct virtio_split_queue *ring = &d->split[q];
         uint16_t index = virtio_split_completion_index(ring);
         unsigned count = (uint16_t)(index - ring->last_used);
-        uint32_t *posted = q ? &d->tx_posted : &d->rx_posted;
         if (count > ring->inflight) { fail(d, "used-index", q, index, count); return 1; }
         progress |= count != 0;
         while (ring->last_used != index) {
@@ -268,7 +270,8 @@ static int harvest(struct virtio_net_device *d)
             }
             unsigned b = q ? d->tx_map[e.head] : d->rx_map[e.head];
             void *token = q ? (void *)&d->tx_state[b] : (void *)&d->rx_state[b];
-            if (e.token != token || !( *posted & (UINT32_C(1) << e.head)) ||
+            uint64_t posted = UINT64_C(1) << e.head;
+            if (e.token != token || !((q ? d->tx_posted : d->rx_posted) & posted) ||
                 (q ? d->tx_state[b] != TX_POSTED : d->rx_state[b] != RX_POSTED)) __builtin_trap();
             if (!q) {
                 const uint8_t *network_header = rx_data(d, b);
@@ -277,8 +280,8 @@ static int harvest(struct virtio_net_device *d)
                     fail(d, "unnegotiated-offload", q, e.head, e.length); return 1;
                 }
             }
-            *posted &= ~(UINT32_C(1) << e.head);
             if (q) {
+                d->tx_posted &= ~posted;
 #if BOAROS_COST_DIAGNOSTICS
                 d->tx_done_time[b] = arch_time_read();
                 d->tx_done_valid |= UINT64_C(1) << b;
@@ -288,7 +291,7 @@ static int harvest(struct virtio_net_device *d)
                     /* Retire references without running protocol callbacks
                      * in the device lock or delaying reuse of a DMA slot.
                      * A full retirement queue falls back to holding slots. */
-                    if (d->tx_retired_count == VIRTIO_NET_QUEUE_SIZE || d->tx_done_count) {
+                    if (d->tx_retired_count == VIRTIO_NET_TX_RETIRE_SIZE || d->tx_done_count) {
                         if (d->tx_done_count == VIRTIO_NET_BUFFERS) __builtin_trap();
                         d->tx_state[b] = TX_DONE;
                         d->tx_done[(d->tx_done_head + d->tx_done_count++) %
@@ -296,7 +299,7 @@ static int harvest(struct virtio_net_device *d)
                         continue;
                     }
                     d->tx_retired[(d->tx_retired_head + d->tx_retired_count++) %
-                                  VIRTIO_NET_QUEUE_SIZE] = d->tx_owner[b];
+                                  VIRTIO_NET_TX_RETIRE_SIZE] = d->tx_owner[b];
                     d->tx_owner[b] = 0;
                 }
                 tx_slot_return(d, b);
@@ -305,6 +308,7 @@ static int harvest(struct virtio_net_device *d)
 #endif
             }
             else {
+                d->rx_posted &= ~(uint32_t)posted;
                 if (d->ready_count == 64) __builtin_trap();
                 d->rx_state[b] = RX_READY; d->rx_length[b] = (uint16_t)(e.length - header(d));
                 d->rx_ready[(d->ready_head + d->ready_count++) % 64] = (uint16_t)b;
@@ -365,6 +369,15 @@ static int allocate(struct virtio_net_device *d, unsigned order, uint64_t *phys,
     memset(*data, 0, (size_t)BOAROS_PAGE_SIZE << order);
     return 0;
 }
+static enum virtio_status setup_queue(struct virtio_net_device *d, unsigned q, unsigned size)
+{
+    unsigned available = 16U * size;
+    unsigned used = used_offset(d, size);
+    if (virtio_split_initialize(&d->split[q], queue(d, q), stride(d), size,
+        available, used) != VIRTIO_OK) __builtin_trap();
+    return virtio_transport_queue(&d->transport, q, size, d->queue_phys + q * stride(d),
+        available, used, BOAROS_PAGE_SIZE);
+}
 int virtio_net_init(struct virtio_net_device *d, const struct virtio_transport *transport,
     struct physical_page_allocator *allocator, uint64_t frequency, uint32_t source)
 {
@@ -403,12 +416,11 @@ int virtio_net_init(struct virtio_net_device *d, const struct virtio_transport *
     if ((error = allocate(d, d->queue_order, &d->queue_phys, &d->queues)) ||
         (error = allocate(d, d->buffer_order, &d->rx_phys, &d->rx_memory)) ||
         (error = allocate(d, d->buffer_order, &d->tx_phys, &d->tx_memory))) goto failed;
-    for (unsigned q = 0; q < 2; q++) {
-        if (virtio_split_initialize(&d->split[q], queue(d, q), stride(d), 32, 512, used_offset(d)) != VIRTIO_OK) __builtin_trap();
-        status = virtio_transport_queue(&d->transport, q, 32, d->queue_phys + q * stride(d),
-            512, used_offset(d), BOAROS_PAGE_SIZE);
-        if (status != VIRTIO_OK) { error = status == VIRTIO_UNSUPPORTED ? -KERNEL_ENOTSUP : -KERNEL_EIO; goto failed; }
-    }
+    status = setup_queue(d, 0, VIRTIO_NET_RX_QUEUE_SIZE);
+    if (status != VIRTIO_OK) { error = status == VIRTIO_UNSUPPORTED ? -KERNEL_ENOTSUP : -KERNEL_EIO; goto failed; }
+    status = setup_queue(d, 1, VIRTIO_NET_TX_QUEUE_SIZE);
+    if (status == VIRTIO_UNSUPPORTED) status = setup_queue(d, 1, VIRTIO_NET_RX_QUEUE_SIZE);
+    if (status != VIRTIO_OK) { error = status == VIRTIO_UNSUPPORTED ? -KERNEL_ENOTSUP : -KERNEL_EIO; goto failed; }
     for (unsigned i = 0; i < 64; i++) d->rx_free[i] = (uint16_t)i;
     d->rx_count = 64;
     d->tx_available = UINT64_MAX >> (64 - VIRTIO_NET_BUFFERS);
@@ -449,7 +461,7 @@ uint64_t virtio_net_watchdog_deadline(struct virtio_net_device *d)
     uint64_t interval = d->frequency * 5;
     uint64_t remaining = interval;
     if (!d->failed) {
-        for (uint32_t posted = d->tx_posted; posted; posted &= posted - 1) {
+        for (uint64_t posted = d->tx_posted; posted; posted &= posted - 1) {
             unsigned id = first_tx_slot(posted);
             uint64_t age = now - d->tx_time[d->tx_map[id]];
             if (age >= interval) return now;
@@ -477,9 +489,10 @@ static int service(struct virtio_net_device *d, int poll)
             arch_dma_barrier();
         }
         harvest(d);
-        if (!d->failed) {
+        if (!d->failed && d->tx_posted) {
             uint64_t now = arch_time_read();
-            for (unsigned i = 0; i < 32; i++) if (d->tx_posted & (UINT32_C(1) << i)) {
+            for (uint64_t posted = d->tx_posted; posted; posted &= posted - 1) {
+                unsigned i = first_tx_slot(posted);
                 unsigned b = d->tx_map[i];
                 if (now - d->tx_time[b] >= d->frequency * 5) { fail(d, "tx-timeout", 1, i, 0); break; }
             }
@@ -604,7 +617,7 @@ void virtio_net_tx_flush(struct virtio_net_device *d)
     int failed;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        if (!d->tx_count || d->tx_posted == UINT32_MAX || d->failed ||
+        if (!d->tx_count || d->tx_posted == tx_descriptor_mask(d) || d->failed ||
             d->stopping || !d->configured) return;
         /* This batch can reach the device long after its slots were reserved. */
         check_status(d);
@@ -720,17 +733,23 @@ int virtio_net_tx_reclaim(struct virtio_net_device *d,
 {
     void *owners[8];
     unsigned count=0;
-    int available;
+    int available, notify=0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard,&d->state);
         /* Entries already moved to tx_retired no longer hold a slot.
          * Leave those references to the worker. */
         if (!d->tx_available && !tx_status(d)) {
-            while (d->tx_done_count && count<sizeof(owners)/sizeof(*owners))
-                owners[count++]=tx_detach_owner(d,tx_take_completed(d));
+            /* A completion can arrive between failed admission and this
+             * retry while the interrupt is masked for polling. */
+            if (!d->tx_done_count && d->split[1].used->index != d->split[1].last_used)
+                notify=harvest(d);
+            if (!d->failed && !d->tx_available)
+                while (d->tx_done_count && count<sizeof(owners)/sizeof(*owners))
+                    owners[count++]=tx_detach_owner(d,tx_take_completed(d));
         }
-        available=d->tx_available!=0;
+        available=d->tx_available && !tx_status(d);
     }
+    if (notify) wake(d);
     if (count) {
         COST_ADD(NET_TX_RETURN,count);
         COST_ADD(NET_TX_RETURN_BATCHES,1);
@@ -743,13 +762,13 @@ unsigned virtio_net_tx_release(struct virtio_net_device *d,
     void (*release)(void *const *owners, unsigned count), int abandon)
 {
     if (!d || !release) return 0;
-    void *owners[VIRTIO_NET_BUFFERS + VIRTIO_NET_QUEUE_SIZE];
+    void *owners[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE];
     unsigned released = 0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         if (abandon && (!d->transport.quiescent || d->transport.started)) __builtin_trap();
         while (d->tx_retired_count) {
-            unsigned i = d->tx_retired_head++ % VIRTIO_NET_QUEUE_SIZE;
+            unsigned i = d->tx_retired_head++ % VIRTIO_NET_TX_RETIRE_SIZE;
             owners[released++] = d->tx_retired[i];
             d->tx_retired[i] = 0;
             d->tx_retired_count--;

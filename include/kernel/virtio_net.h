@@ -6,7 +6,9 @@
 #include <kernel/virtio_split_queue.h>
 #include <stdint.h>
 
-#define VIRTIO_NET_QUEUE_SIZE 32U
+#define VIRTIO_NET_RX_QUEUE_SIZE 32U
+#define VIRTIO_NET_TX_QUEUE_SIZE 64U
+#define VIRTIO_NET_TX_RETIRE_SIZE 32U
 #define VIRTIO_NET_BUFFERS 64U
 #define VIRTIO_NET_BUFFER_SIZE 2048U
 #define VIRTIO_NET_TX_SEGMENTS 2U
@@ -43,13 +45,13 @@ struct virtio_net_device {
     uint64_t tx_done_time[VIRTIO_NET_BUFFERS], tx_free_time[VIRTIO_NET_BUFFERS];
     uint64_t tx_done_valid, tx_free_valid;
 #endif
-    uint64_t tx_capacity_generation, tx_available;
+    uint64_t tx_capacity_generation, tx_available, tx_posted;
     uint32_t version, queue_order, buffer_order, irq_source, feature_low;
-    uint32_t rx_posted, tx_posted;
+    uint32_t rx_posted;
     uint16_t rx_free[VIRTIO_NET_BUFFERS], rx_ready[VIRTIO_NET_BUFFERS];
     uint16_t tx_pending[VIRTIO_NET_BUFFERS];
     uint16_t rx_head, rx_count, ready_head, ready_count, tx_head, tx_count;
-    uint16_t rx_map[VIRTIO_NET_QUEUE_SIZE], tx_map[VIRTIO_NET_QUEUE_SIZE];
+    uint16_t rx_map[VIRTIO_NET_RX_QUEUE_SIZE], tx_map[VIRTIO_NET_TX_QUEUE_SIZE];
     uint16_t rx_length[VIRTIO_NET_BUFFERS];
     uint8_t rx_state[VIRTIO_NET_BUFFERS], tx_state[VIRTIO_NET_BUFFERS];
     uint8_t mac[6], link_up, configured, irq_registered, stopping, failed, polling;
@@ -58,7 +60,7 @@ struct virtio_net_device {
      * retired payload reference can outlive that slot's descriptor storage. */
     void *tx_owner[VIRTIO_NET_BUFFERS];
     uint16_t tx_table[VIRTIO_NET_BUFFERS];
-    void *tx_retired[VIRTIO_NET_QUEUE_SIZE];
+    void *tx_retired[VIRTIO_NET_TX_RETIRE_SIZE];
     uint16_t tx_retired_head, tx_retired_count;
     uint16_t tx_done[VIRTIO_NET_BUFFERS];
     uint16_t tx_done_head, tx_done_count;
