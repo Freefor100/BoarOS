@@ -471,6 +471,7 @@ struct writeback_storage {
     struct prepared_writeback prepared[BOAROS_PAGE_CACHE_WRITEBACK_PAGES];
     struct file_write_span spans[BOAROS_PAGE_CACHE_WRITEBACK_PAGES];
     struct kernel_page_cache_entry *selected[BOAROS_PAGE_CACHE_WRITEBACK_PAGES];
+    uint8_t owners[BOAROS_PAGE_CACHE_WRITEBACK_PAGES];
 };
 union foreground_workspace {
     struct read_workspace read;
@@ -4106,7 +4107,8 @@ static __attribute__((noinline)) bool copy_hot_write(struct kernel_page_cache *c
 }
 #endif
 
-static int copy_cached_source(struct kernel_page_cache *cache,struct kernel_vfs_file *file,
+/* Release the page-copy frame before a legacy mapping completes synchronous writeback. */
+static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache *cache,struct kernel_vfs_file *file,
     uint64_t offset,struct kernel_vfs_write_source *source,size_t size,size_t *written,int *complete,struct prepare_space *reservation)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
@@ -4410,14 +4412,22 @@ static int complete_writeback(struct kernel_page_cache *cache,
 _Static_assert(BOAROS_PAGE_SIZE <= UINT32_MAX && BOAROS_PAGE_CACHE_WRITEBACK_PAGES <= UINT8_MAX,
     "writeback page offsets and span indices must fit their stored representation");
 _Static_assert(BOAROS_PAGE_CACHE_WRITEBACK_PAGES * (sizeof(struct prepared_writeback) +
-    sizeof(struct file_write_span) + sizeof(struct kernel_page_cache_entry *)) <= 2U*BOAROS_PAGE_SIZE,
+    sizeof(struct file_write_span) + sizeof(struct kernel_page_cache_entry *) + sizeof(uint8_t)) <= 2U*BOAROS_PAGE_SIZE,
     "a complete writeback workspace must fit two physical pages");
 
 struct writeback_workspace {
     struct prepared_writeback *prepared;
     struct file_write_span *spans;
     struct kernel_page_cache_entry **selected;
+    uint8_t *owners;
 };
+
+static struct writeback_workspace writeback_storage_view(struct writeback_storage *storage)
+{
+    return (struct writeback_workspace){.prepared=storage->prepared, .spans=storage->spans,
+        .selected=storage->selected, .owners=storage->owners};
+}
+
 #if BOAROS_USER_SMP
 /* count publishes both the selected entry loans and exclusive use of the
  * workspace. Only the consuming thread returns the loans, including on stop. */
@@ -4435,10 +4445,11 @@ struct writeback_lane {
 static int writeback_workspace_init(struct kernel_page_cache *cache,struct writeback_workspace *work,
     size_t count)
 {
-    size_t bytes=count*(sizeof(*work->prepared)+sizeof(*work->spans)+sizeof(*work->selected));
+    size_t bytes=count*(sizeof(*work->prepared)+sizeof(*work->spans)+sizeof(*work->selected)+sizeof(*work->owners));
     if (kernel_heap_allocate(cache->heap,bytes,(void **)&work->prepared)) return -KERNEL_ENOMEM;
     work->spans=(void *)(work->prepared+count);
     work->selected=(void *)(work->spans+count);
+    work->owners=(void *)(work->selected+count);
     return 0;
 }
 static void writeback_workspace_release(struct kernel_page_cache *cache,struct writeback_workspace *work)
@@ -4823,9 +4834,9 @@ static void reclaim_window_memory(struct kernel_page_cache *cache)
 
 /* Candidates are already pinned. Each selected page supplies a separate stable
  * version, so the batch never requires physically contiguous snapshot storage. */
-static int writeback_run(struct kernel_page_cache *cache,
+static int writeback_batch(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry **entries,size_t count,uint64_t limit,size_t *used,
-    struct writeback_workspace *workspace,int background)
+    struct writeback_workspace *workspace,size_t minimum_spans,int background)
 {
     enum { max_pages = KERNEL_VFS_GROWTH_WRITEBACK_MAX };
     _Static_assert(max_pages <= UINT8_MAX, "span owners must fit in one byte");
@@ -4833,20 +4844,12 @@ static int writeback_run(struct kernel_page_cache *cache,
     reclaim_window_memory(cache);
     /* Progress I/O (including loop) is exempt from admission throttling, but
      * that says nothing about ownership of this cache worker's workspace. */
-    if (workspace && workspace==cache->record->writeback_workspace) {
+    if (workspace==cache->record->writeback_workspace) {
         if (!kernel_page_cache_is_executor(cache)) __builtin_trap();
         if (count>cache->record->writeback_capacity) count=cache->record->writeback_capacity;
     }
-    size_t span_capacity=workspace?BOAROS_PAGE_CACHE_WRITEBACK_PAGES:1;
-    if (span_capacity<count) span_capacity=count;
-    uint8_t span_owners[max_pages];
-    struct prepared_writeback single_prepared;
-    struct file_write_span single_span;
-    struct writeback_workspace local={.prepared=&single_prepared,.spans=&single_span};
-    if (!workspace) {
-        if (count!=1) __builtin_trap();
-        workspace=&local;
-    }
+    size_t span_capacity = count > minimum_spans ? count : minimum_spans;
+    uint8_t *span_owners=workspace->owners;
     struct prepared_writeback *prepared=workspace->prepared;
     struct file_write_span *spans=workspace->spans;
     for (size_t first=0;first<count;) {
@@ -4915,6 +4918,27 @@ static int writeback_run(struct kernel_page_cache *cache,
     __builtin_unreachable();
 }
 
+
+/* Only a scalar caller supplies its own snapshot and span descriptors on the stack. */
+static __attribute__((noinline)) int writeback_single(struct kernel_page_cache *cache,
+    struct kernel_page_cache_entry **entries,uint64_t limit,size_t *used,int background)
+{
+    struct prepared_writeback prepared;
+    struct file_write_span span;
+    uint8_t owner;
+    struct writeback_workspace single = {.prepared=&prepared, .spans=&span, .owners=&owner};
+    return writeback_batch(cache,entries,1,limit,used,&single,1,background);
+}
+
+static int writeback_run(struct kernel_page_cache *cache,struct kernel_page_cache_entry **entries,
+    size_t count,uint64_t limit,size_t *used,struct writeback_workspace *workspace,int background)
+{
+    if (!workspace) {
+        if (count!=1) __builtin_trap();
+        return writeback_single(cache,entries,limit,used,background);
+    }
+    return writeback_batch(cache,entries,count,limit,used,workspace,BOAROS_PAGE_CACHE_WRITEBACK_PAGES,background);
+}
 
 struct write_admission_request {
     struct kernel_page_cache *cache;
@@ -5017,8 +5041,7 @@ static void write_admission_local(struct write_admission_request *request)
     union foreground_workspace *lease=foreground_workspace_take(request->cache);
     struct writeback_workspace work;
     if (lease) {
-        work=(struct writeback_workspace){.prepared=lease->writeback.prepared,
-            .spans=lease->writeback.spans,.selected=lease->writeback.selected};
+        work=writeback_storage_view(&lease->writeback);
         request->workspace=&work;
     }
     write_admission_window(request);
@@ -5384,8 +5407,7 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
             request_return(r);
             return -KERNEL_ENOMEM;
         }
-        work=(struct writeback_workspace){.prepared=lease->writeback.prepared,
-            .spans=lease->writeback.spans,.selected=lease->writeback.selected};
+        work=writeback_storage_view(&lease->writeback);
     }
     struct foreground_writeback request={.cache=cache,.node=node,.cursor=cursor,.last=last,
         .end=end,.selected=multiple?work.selected:&single,.workspace=multiple?&work:NULL,
@@ -5537,8 +5559,7 @@ int kernel_page_cache_writeback_mount(struct kernel_page_cache *cache,
         if (batch && !lease && count-i>1) {
             lease=foreground_workspace_take(cache);
             if (!lease) batch=false;
-            else work=(struct writeback_workspace){.prepared=lease->writeback.prepared,
-                .spans=lease->writeback.spans,.selected=lease->writeback.selected};
+            else work=writeback_storage_view(&lease->writeback);
         }
         size_t accepted=lease?writeback_files(cache,nodes+i,NULL,count-i,&work,
             BOAROS_PAGE_CACHE_WRITEBACK_PAGES,&attempted,NULL):0;

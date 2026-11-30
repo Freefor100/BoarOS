@@ -330,35 +330,31 @@ enum kernel_block_status kernel_block_write_at(
 
 static enum kernel_block_status partition_write_translated(
     struct kernel_block_device *device, const struct kernel_block_span *spans,
-    struct kernel_block_span *translated, size_t count, enum kernel_block_priority priority)
+    struct kernel_block_span *translated, size_t count)
 {
     for (size_t i = 0; i < count; i++) {
         translated[i] = spans[i]; translated[i].offset += device->start_bytes;
     }
     struct kernel_block_device *disk = physical(device);
-    if (disk->write_batch_prio)
-        return disk->write_batch_prio(disk->context, translated, count, priority);
     return disk->write_batch(disk->context, translated, count);
 }
 
 static __attribute__((noinline)) enum kernel_block_status partition_write_batch_large(
-    struct kernel_block_device *device, const struct kernel_block_span *spans, size_t count,
-    enum kernel_block_priority priority)
+    struct kernel_block_device *device, const struct kernel_block_span *spans, size_t count)
 {
     struct kernel_block_span translated[KERNEL_BLOCK_BATCH_MAX];
-    return partition_write_translated(device,spans,translated,count,priority);
+    return partition_write_translated(device,spans,translated,count);
 }
 
 /* A 4 KiB fault can split into four 1 KiB filesystem blocks. Keep that path
  * separate from the maximum batch frame without splitting a driver's batch.
  * The caller's transfer qualification and request owner cover completion. */
-static __attribute__((noinline)) enum kernel_block_status partition_write_batch_prio(
-    struct kernel_block_device *device, const struct kernel_block_span *spans, size_t count,
-    enum kernel_block_priority priority)
+static __attribute__((noinline)) enum kernel_block_status partition_write_batch(
+    struct kernel_block_device *device, const struct kernel_block_span *spans, size_t count)
 {
-    if(count>PARTITION_SMALL_BATCH)return partition_write_batch_large(device,spans,count,priority);
+    if(count>PARTITION_SMALL_BATCH)return partition_write_batch_large(device,spans,count);
     struct kernel_block_span translated[PARTITION_SMALL_BATCH];
-    return partition_write_translated(device,spans,translated,count,priority);
+    return partition_write_translated(device,spans,translated,count);
 }
 
 enum kernel_block_status kernel_block_write_batch_prio(
@@ -412,10 +408,11 @@ enum kernel_block_status kernel_block_write_batch_prio(
     if (disk->write_batch_prio || disk->write_batch) {
         uint64_t started = block_io_begin(device);
         enum kernel_block_status result;
-        if (device->parent)
-            result = partition_write_batch_prio(device, spans, count, priority);
-        else if (disk->write_batch_prio)
-            result = disk->write_batch_prio(disk->context, spans, count, priority);
+        if (disk->write_batch_prio)
+            result = disk->write_batch_prio(disk->context, device->parent ? device->start_bytes : 0,
+                                            spans, count, priority);
+        else if (device->parent)
+            result = partition_write_batch(device, spans, count);
         else result = disk->write_batch(disk->context, spans, count);
         block_io_end(device, BLOCK_IO_WRITE, started, result ? 0 : submitted);
         return result;

@@ -1226,15 +1226,15 @@ static enum kernel_block_status virtio_block_write(void *context, uint64_t offse
 }
 
 
-static int earlier_sector_pending(const struct kernel_block_span *spans,
+static int earlier_sector_pending(uint64_t base_bytes, const struct kernel_block_span *spans,
     const struct batch_transfer *parts, size_t index)
 {
-    uint64_t first = spans[index].offset / VIRTIO_BLOCK_SECTOR_SIZE;
-    uint64_t last = (spans[index].offset + spans[index].size - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
+    uint64_t first = (base_bytes + spans[index].offset) / VIRTIO_BLOCK_SECTOR_SIZE;
+    uint64_t last = (base_bytes + spans[index].offset + spans[index].size - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
     for (size_t j = 0; j < index; j++) {
         if (!parts[j].remaining) continue;
-        uint64_t other_first = spans[j].offset / VIRTIO_BLOCK_SECTOR_SIZE;
-        uint64_t other_last = (spans[j].offset + spans[j].size - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
+        uint64_t other_first = (base_bytes + spans[j].offset) / VIRTIO_BLOCK_SECTOR_SIZE;
+        uint64_t other_last = (base_bytes + spans[j].offset + spans[j].size - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
         if (first <= other_last && other_first <= last) return 1;
     }
     return 0;
@@ -1330,7 +1330,7 @@ static void batch_ready_insert(struct batch_transfer *parts, uint8_t *head, unsi
     *head = (uint8_t)index;
 }
 
-static enum kernel_block_status transfer_batch_parts(struct virtio_block_device *device,
+static enum kernel_block_status transfer_batch_parts(struct virtio_block_device *device, uint64_t base_bytes,
     const struct kernel_block_span *writes, struct block_read_span *reads, size_t count,
     struct block_batch_workspace *workspace,
     kernel_block_phase_next_fn next, const void *next_context, const void *cursor,
@@ -1357,7 +1357,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
     int ordered_reads = reads != NULL, serialize_sectors = 0;
     bytes_zero(parts, count * sizeof(*parts));
     for (size_t i = 0; !next && i < count; i++) {
-        parts[i].offset = writes ? writes[i].offset : reads[i].offset;
+        parts[i].offset = writes ? base_bytes + writes[i].offset : reads[i].offset;
         parts[i].buffer = writes ? (unsigned char *)writes[i].buffer : reads[i].buffer;
         parts[i].remaining = writes ? writes[i].size : reads[i].size;
         if (!parts[i].remaining) continue;
@@ -1470,7 +1470,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
             candidates &= ~bit;
             struct batch_transfer *part = &parts[i];
             if (writing && result != KERNEL_BLOCK_STATUS_OK) break;
-            if (serialize_sectors && earlier_sector_pending(writes, parts, i)) continue;
+            if (serialize_sectors && earlier_sector_pending(base_bytes, writes, parts, i)) continue;
             if (!device_live(device)) {
                 if (reads) {
                     reads[i].status = KERNEL_BLOCK_STATUS_IO;
@@ -1766,7 +1766,7 @@ static enum kernel_block_status transfer_phase_indirect(struct virtio_block_devi
     return result;
 }
 
-static enum kernel_block_status transfer_batch(struct virtio_block_device *device,
+static enum kernel_block_status transfer_batch(struct virtio_block_device *device, uint64_t base_bytes,
     const struct kernel_block_span *writes, struct block_read_span *reads, size_t count,
     kernel_block_phase_next_fn next, const void *next_context, const void *cursor,
     const struct block_read_completion *completion, int unordered,
@@ -1793,7 +1793,7 @@ static enum kernel_block_status transfer_batch(struct virtio_block_device *devic
         (slot % per_page) * VIRTIO_BLOCK_BATCH_WORKSPACE_BYTES);
     enum kernel_block_status status = next && device->block.write_phase_bytes ?
         transfer_phase_indirect(device, workspace, next, next_context, cursor, unordered) :
-        transfer_batch_parts(device, writes, reads, count, workspace, next, next_context, cursor, completion, priority);
+        transfer_batch_parts(device, base_bytes, writes, reads, count, workspace, next, next_context, cursor, completion, priority);
     /* 全部本次 DMA 完成或 reset 确认后，才归还槽位供另一调用使用。 */
     kernel_irq_lock_acquire(&device->metadata,&guard);
     if (!(device->batch_claimed & (1U << slot))) __builtin_trap();
@@ -1806,11 +1806,11 @@ static enum kernel_block_status transfer_batch(struct virtio_block_device *devic
 
 static enum kernel_block_status virtio_block_write_batch(void *context,
     const struct kernel_block_span *spans, size_t count)
-{ return transfer_batch(context, spans, NULL, count, NULL, NULL, NULL, NULL, 0, KERNEL_BLOCK_PRIO_NORMAL); }
+{ return transfer_batch(context, 0, spans, NULL, count, NULL, NULL, NULL, NULL, 0, KERNEL_BLOCK_PRIO_NORMAL); }
 
-static enum kernel_block_status virtio_block_write_batch_prio(void *context,
+static enum kernel_block_status virtio_block_write_batch_prio(void *context, uint64_t base_bytes,
     const struct kernel_block_span *spans, size_t count, enum kernel_block_priority priority)
-{ return transfer_batch(context, spans, NULL, count, NULL, NULL, NULL, NULL, 0, priority); }
+{ return transfer_batch(context, base_bytes, spans, NULL, count, NULL, NULL, NULL, NULL, 0, priority); }
 
 static enum kernel_block_status read_direct_span(struct virtio_block_device *device,
     const struct block_read_span *span, uint64_t physical)
@@ -1867,13 +1867,13 @@ static enum kernel_block_status virtio_block_read_batch(void *context,
         spans[0].completed=result==KERNEL_BLOCK_STATUS_OK?spans[0].size:0;
         return result;
     }
-    return transfer_batch(context,NULL,spans,count,NULL,NULL,NULL,completion,0,KERNEL_BLOCK_PRIO_HIGH);
+    return transfer_batch(context,0,NULL,spans,count,NULL,NULL,NULL,completion,0,KERNEL_BLOCK_PRIO_HIGH);
 }
 
 static enum kernel_block_status virtio_block_write_phase(void *context,
     kernel_block_phase_next_fn next, const void *next_context, const void *first, int unordered)
 {
-    return transfer_batch(context, NULL, NULL, KERNEL_BLOCK_BATCH_MAX, next, next_context, first, NULL,
+    return transfer_batch(context, 0, NULL, NULL, KERNEL_BLOCK_BATCH_MAX, next, next_context, first, NULL,
         unordered, KERNEL_BLOCK_PRIO_NORMAL);
 }
 

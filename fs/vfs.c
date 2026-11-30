@@ -4970,7 +4970,7 @@ static void apply_truncated_size(struct kernel_vfs_node *node,
         kernel_page_cache_truncate(node->instance->page_cache, node, size);
 }
 
-static int memory_write_source(struct kernel_vfs_node *node,uint64_t offset,
+static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node *node,uint64_t offset,
     struct kernel_vfs_write_source *source,size_t size,size_t *written)
 {
     struct physical_page_allocator *allocator=node->instance->heap->page_allocator;
@@ -5148,7 +5148,7 @@ int kernel_vfs_direct_pread(struct kernel_vfs_file *file,uint64_t offset,
     return direct_transfer(file,offset,buffer,size,0,done,&operation);
 }
 
-static int direct_write_source(struct kernel_vfs_file *file,uint64_t offset,
+static __attribute__((noinline)) int direct_write_source(struct kernel_vfs_file *file,uint64_t offset,
     struct kernel_vfs_write_source *source,size_t size,size_t *written)
 {
     struct kernel_vfs_node *node=file->private_data;

@@ -497,13 +497,6 @@ int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsi
         assert((const void *)spans==(const void *)write_counts->spans);
     }
     unsigned fault=__atomic_exchange_n(&write_error,0,__ATOMIC_ACQ_REL);
-#if BOAROS_USER_SMP
-    if (fail_lane_backend) {
-        fail_lane_backend=0;
-        fault=1;
-        __atomic_store_n(&failed_lane_submit,1,__ATOMIC_RELEASE);
-    }
-#endif
     if (fault) {
         for (unsigned i=0;i<count;i++) spans[i].written=0;
         if (fault==2 && count && spans[0].size>1) {
@@ -516,6 +509,19 @@ int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsi
     }
     return __real_ext4_fpwrite_batch(file,spans,count);
 }
+
+#if BOAROS_USER_SMP
+int __real_ext4_fpwrite_batch_wait(ext4_file *,struct file_write_span *,unsigned,struct file_writeback_wait *);
+int __wrap_ext4_fpwrite_batch_wait(ext4_file *file,struct file_write_span *spans,unsigned count,
+    struct file_writeback_wait *wait)
+{
+    if (!fail_lane_backend) return __real_ext4_fpwrite_batch_wait(file,spans,count,wait);
+    fail_lane_backend=0;
+    for (unsigned i=0; i<count; ++i) spans[i].written=0;
+    __atomic_store_n(&failed_lane_submit,1,__ATOMIC_RELEASE);
+    return KERNEL_EIO;
+}
+#endif
 
 struct claim_actor {
     struct kernel_page_cache *cache;

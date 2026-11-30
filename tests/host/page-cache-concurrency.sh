@@ -5,6 +5,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 if [ "${1:-all}" = parallel-writeback ]; then
     CACHE_HOST_FLAGS="${CACHE_HOST_FLAGS:-} -DBOAROS_USER_SMP=1"
+    CACHE_HOST_LDFLAGS="${CACHE_HOST_LDFLAGS:-} -Wl,--wrap=ext4_fpwrite_batch_wait"
     CACHE_HOST_BUILD=${CACHE_HOST_BUILD:-build/host/cache-parallel-writeback}
 fi
 if [ "${1:-all}" = detached-append ]; then

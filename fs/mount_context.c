@@ -310,7 +310,6 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
         p->mask|=1U;p->flags=(p->flags&~UINT64_C(1))|(!strcmp(key,"ro")?1U:0U);return 0;
     }
     if (!strcmp(key,"sync") || !strcmp(key,"async") || !strcmp(key,"dirsync")) {
-        if (command != 0) return -KERNEL_EINVAL;
         uint64_t bit = !strcmp(key,"dirsync") ? VFS_MS_DIRSYNC : VFS_MS_SYNCHRONOUS;
         p->mask |= bit;
         p->flags = (p->flags & ~bit) | (!strcmp(key,"async") ? 0 : bit);
