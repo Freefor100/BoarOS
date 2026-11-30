@@ -14,6 +14,7 @@ static inline int kernel_avl_height(const struct kernel_avl_node *task)
 }
 
 typedef void (*kernel_avl_augment)(struct kernel_avl_node *);
+typedef int (*kernel_avl_less)(const struct kernel_avl_node *, const struct kernel_avl_node *);
 
 static inline void kernel_avl_update(struct kernel_avl_node *task, kernel_avl_augment augment)
 {
@@ -66,14 +67,14 @@ static inline struct kernel_avl_node *kernel_avl_balance(struct kernel_avl_node 
 static inline int kernel_avl_before(const struct kernel_avl_node *a,const struct kernel_avl_node *b)
 { return a->key<b->key || (a->key==b->key && (uintptr_t)a<(uintptr_t)b); }
 
-static inline struct kernel_avl_node *kernel_avl_insert_node_augmented(struct kernel_avl_node *root,
-                                                struct kernel_avl_node *task, kernel_avl_augment augment)
+static inline struct kernel_avl_node *kernel_avl_insert_ordered(struct kernel_avl_node *root,
+    struct kernel_avl_node *task, kernel_avl_less before, kernel_avl_augment augment)
 {
     if (root == 0) return task;
-    if (kernel_avl_before(task, root))
-        root->left = kernel_avl_insert_node_augmented(root->left, task, augment);
+    if (before(task, root))
+        root->left = kernel_avl_insert_ordered(root->left, task, before, augment);
     else
-        root->right = kernel_avl_insert_node_augmented(root->right, task, augment);
+        root->right = kernel_avl_insert_ordered(root->right, task, before, augment);
     return kernel_avl_balance(root, augment);
 }
 
@@ -88,17 +89,15 @@ static inline struct kernel_avl_node *kernel_avl_extract_min(struct kernel_avl_n
     return kernel_avl_balance(root, augment);
 }
 
-static inline struct kernel_avl_node *kernel_avl_remove_node_augmented(struct kernel_avl_node *root,
-                                                const struct kernel_avl_node *task, kernel_avl_augment augment)
+static inline struct kernel_avl_node *kernel_avl_remove_ordered(struct kernel_avl_node *root,
+    const struct kernel_avl_node *task, kernel_avl_less before, kernel_avl_augment augment)
 {
     if (root == 0) __builtin_trap();
     if (root != task) {
-        if (kernel_avl_before(task, root))
-            root->left =
-                kernel_avl_remove_node_augmented(root->left, task, augment);
+        if (before(task, root))
+            root->left = kernel_avl_remove_ordered(root->left, task, before, augment);
         else
-            root->right =
-                kernel_avl_remove_node_augmented(root->right, task, augment);
+            root->right = kernel_avl_remove_ordered(root->right, task, before, augment);
         return kernel_avl_balance(root, augment);
     }
     if (root->left == 0) return root->right;
@@ -109,6 +108,14 @@ static inline struct kernel_avl_node *kernel_avl_remove_node_augmented(struct ke
     next->right = right;
     return kernel_avl_balance(next, augment);
 }
+
+static inline struct kernel_avl_node *kernel_avl_insert_node_augmented(struct kernel_avl_node *root,
+    struct kernel_avl_node *node, kernel_avl_augment augment)
+{ return kernel_avl_insert_ordered(root, node, kernel_avl_before, augment); }
+
+static inline struct kernel_avl_node *kernel_avl_remove_node_augmented(struct kernel_avl_node *root,
+    const struct kernel_avl_node *node, kernel_avl_augment augment)
+{ return kernel_avl_remove_ordered(root, node, kernel_avl_before, augment); }
 
 static inline struct kernel_avl_node *kernel_avl_insert_node(struct kernel_avl_node *root,
     struct kernel_avl_node *node)

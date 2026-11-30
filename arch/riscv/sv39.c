@@ -2610,7 +2610,7 @@ enum riscv_sv39_status riscv_sv39_user_unmap_owned_range(
 }
 
 static enum riscv_sv39_status protect_leaf(struct riscv_sv39_user_space *space,
-    uint64_t *leaf, uint32_t permissions)
+    uint64_t *leaf, uint32_t permissions, uint32_t pages)
 {
     if (space->leaf_pages > UINT32_MAX - space->protected_pages ||
         space->cow_pages > space->leaf_pages + space->protected_pages)
@@ -2618,24 +2618,22 @@ static enum riscv_sv39_status protect_leaf(struct riscv_sv39_user_space *space,
     uint64_t old = *leaf, replacement;
     int present = valid_user_leaf_entry(old);
     if (!present && !valid_protected_entry(old)) return RISCV_SV39_STATUS_STATE;
-    void *owned_page;
-    if (physical_page_map_owned(space->allocator, entry_address(old), &owned_page) !=
-            PHYSICAL_PAGE_STATUS_OK) return RISCV_SV39_STATUS_STATE;
+    /* The published entry keeps its backing reference. A permission change
+     * neither translates that physical address in the kernel nor accesses
+     * its bytes. The page-table writer retains the entry until publication. */
     int cow = present ? present_cow_entry(old) : protected_cow_entry(old);
-    if ((present && space->leaf_pages == 0) ||
-        (!present && space->protected_pages == 0) ||
-        (cow && space->cow_pages == 0)) return RISCV_SV39_STATUS_STATE;
+    if ((present && space->leaf_pages < pages) ||
+        (!present && space->protected_pages < pages) ||
+        (cow && space->cow_pages < pages)) return RISCV_SV39_STATUS_STATE;
     if (permissions == 0) {
         if (!present) return RISCV_SV39_STATUS_OK;
-        if (space->protected_pages == UINT32_MAX) return RISCV_SV39_STATUS_STATE;
         replacement = encode_user_entry(entry_address(old), 0, user_entry_flags(old));
-        space->leaf_pages--;
-        space->protected_pages++;
+        space->leaf_pages -= pages;
+        space->protected_pages += pages;
     } else {
         if (!present) {
-            if (space->leaf_pages == UINT32_MAX) return RISCV_SV39_STATUS_STATE;
-            space->protected_pages--;
-            space->leaf_pages++;
+            space->protected_pages -= pages;
+            space->leaf_pages += pages;
         }
         replacement = encode_user_entry(entry_address(old), permissions, user_entry_flags(old));
     }
@@ -2655,7 +2653,7 @@ enum riscv_sv39_status riscv_sv39_user_protect_resident_page(
         return RISCV_SV39_STATUS_INVALID;
     if (space->state != RISCV_SV39_USER_SPACE_LIVE) return RISCV_SV39_STATUS_STATE;
     enum riscv_sv39_status status = resolve_existing_user_leaf(space, address, &leaf, &space->protect_visits);
-    return status ? status : protect_leaf(space, leaf, permissions);
+    return status ? status : protect_leaf(space, leaf, permissions, 1);
 }
 
 enum riscv_sv39_status riscv_sv39_user_protect_batch(struct riscv_sv39_user_space *space,
@@ -2668,8 +2666,13 @@ enum riscv_sv39_status riscv_sv39_user_protect_batch(struct riscv_sv39_user_spac
     if (status) return status;
     if (!count) {
         if (address < begin || *cursor > end) return RISCV_SV39_STATUS_INVALID;
-        return riscv_sv39_user_protect_owned_range(space, address, *cursor,
-                                                 permissions(context, address));
+        uint32_t perms = permissions(context, address);
+        if (perms && !valid_user_permissions(perms)) return RISCV_SV39_STATUS_INVALID;
+        space->protect_visits++;
+        COST_ADD(MPROTECT_PTE_VISITS, 1);
+        /* next_owned_leaf has resolved the large entry. Synchronize the
+         * changed range with the rest of the caller's protection batch. */
+        return protect_leaf(space, entries, perms, RISCV_SV39_PAGE_SIZE_2M / BOAROS_PAGE_SIZE);
     }
     /* The page-table writer keeps this leaf table alive for the whole batch.
      * Resume by address after dropping the lock. */
@@ -2678,7 +2681,7 @@ enum riscv_sv39_status riscv_sv39_user_protect_batch(struct riscv_sv39_user_spac
     COST_ADD(MPROTECT_PTE_VISITS, count);
     for (unsigned i = 0; i < count; i++, address += BOAROS_PAGE_SIZE) {
         if (!entries[i]) continue;
-        status = protect_leaf(space, &entries[i], permissions(context, address));
+        status = protect_leaf(space, &entries[i], permissions(context, address), 1);
         if (status) return status;
     }
     *cursor = address;

@@ -175,6 +175,54 @@ static int notifyq(int fd,int type,int signal,uint64_t value)
 }
 static void removeq(struct kernel_mqueue *q)
 {assert(!kernel_mqueue_remove_name(kernel_mqueue_namespace_tree(kernel_task_ipc_namespace(),1),q->name,strlen(q->name)));kernel_mqueue_put(q);}
+
+static void directory_cursor(void)
+{
+    enum { count = 64 };
+    struct kernel_mqueue *queues[count];
+    struct kernel_mqueue_tree *tree = kernel_mqueue_namespace_tree(kernel_task_ipc_namespace(), 1);
+    char name[32];
+    uint64_t cursor = 1, id;
+    for (unsigned i = 0; i < count; i++) {
+        snprintf(name, sizeof(name), "directory-%u", 100 - i);
+        queues[i] = make(name, 1, 32);
+    }
+    assert(kernel_mqueue_next(tree, &cursor, &id, name, 2) == -KERNEL_ENAMETOOLONG);
+    assert(cursor == 1);
+    assert(kernel_mqueue_next(tree, &cursor, &id, name, sizeof(name)) == 1);
+    assert(id == queues[0]->inode && !strcmp(name, queues[0]->name));
+    /* Delete the current and next entries, then recreate the first name. */
+    assert(!kernel_mqueue_remove_name(tree, queues[0]->name, strlen(queues[0]->name)));
+    assert(!kernel_mqueue_remove_name(tree, queues[1]->name, strlen(queues[1]->name)));
+    assert(!kernel_mqueue_lookup_inode(tree, queues[0]->inode));
+    assert(!kernel_mqueue_lookup_name(tree, queues[1]->name, strlen(queues[1]->name)));
+    struct kernel_mqueue *recreated = make(queues[0]->name, 1, 32);
+    assert(recreated->inode > queues[count - 1]->inode);
+    assert(!queues[0]->linked && !queues[1]->linked);
+    int fd = descriptor(queues[0], 2);
+    assert(!sendq(fd, "old", 4, 0) && recvq(fd, name, sizeof(name), 0) == 4);
+    closefd(fd);
+    for (unsigned i = 2; i < count; i++) {
+        struct kernel_mqueue *q = kernel_mqueue_lookup_name(tree, queues[i]->name,
+            strlen(queues[i]->name));
+        assert(q == queues[i]);
+        kernel_mqueue_put(q);
+        assert(kernel_mqueue_next(tree, &cursor, &id, name, sizeof(name)) == 1);
+        assert(id == queues[i]->inode && !strcmp(name, queues[i]->name));
+        q = kernel_mqueue_lookup_inode(tree, id);
+        assert(q == queues[i]);
+        kernel_mqueue_put(q);
+        removeq(queues[i]);
+    }
+    assert(kernel_mqueue_next(tree, &cursor, &id, name, sizeof(name)) == 1);
+    assert(id == recreated->inode && !strcmp(name, recreated->name));
+    assert(!kernel_mqueue_next(tree, &cursor, &id, name, sizeof(name)));
+    removeq(recreated);
+    kernel_mqueue_put(queues[0]);
+    kernel_mqueue_put(queues[1]);
+    puts("mqueue directory cursor, unlink/recreate, and inode/name lookup PASS");
+}
+
 static void priority_and_lifetime(void)
 {
     privileged=1;struct kernel_mqueue *q=make("priority",4,9000);privileged=0;
@@ -360,7 +408,7 @@ static void ipc_namespace_lifetime(void)
     struct kernel_vfs_stat a,b;kernel_mqueue_queue_stat(q,&a);kernel_mqueue_queue_stat(other,&b);
     assert(a.dev!=b.dev);
     kernel_namespace_put(left);
-    assert(!tree->namespace&&tree->head==q);
+    assert(!tree->namespace&&tree->named==1);
     struct kernel_mqueue *found=kernel_mqueue_lookup_name(tree,"isolated",8);assert(found==q);kernel_mqueue_put(found);
     struct kernel_mqueue *made=0;int created=0;
     assert(kernel_mqueue_create_name(tree,cpu.current,"new",0600,0,1,&made,&created)==-KERNEL_EACCES);
@@ -382,7 +430,7 @@ int main(void)
         identities[i].ancestor=(struct kernel_pid_binding){.registry=&root,.number=42};
         tasks[i].identities[KERNEL_PID_TGID].identity=&identities[i].id;
         kernel_wait_record_init(&tasks[i].wait);kernel_wait_node_init(&tasks[i].default_wait_node,&tasks[i]);}
-    current(0);scheduler_wait_order();priority_and_lifetime();notifications();handoff_and_timeout();fault_and_quota();namespace_metadata();abandoned_owners_and_allocations();
+    current(0);directory_cursor();scheduler_wait_order();priority_and_lifetime();notifications();handoff_and_timeout();fault_and_quota();namespace_metadata();abandoned_owners_and_allocations();
     ipc_namespace_lifetime();
     assert(!allocations&&!kernel_ipc_namespace_state(kernel_ipc_initial())->mq&&!account.mqueue_bytes&&account.references==1);
     for(unsigned i=0;i<3;i++)assert(identities[i].id.references==1&&!tasks[i].mqueue_request);

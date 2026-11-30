@@ -133,10 +133,10 @@ struct uring_buffer_range {
     uint32_t length, first, count;
 };
 struct uring_buffer_group {
+    struct kernel_avl_node node;
     struct uring_buffer_group *next;
     struct uring_buffer_range *head, **tail;
     uint32_t entries;
-    uint16_t id;
 };
 struct uring_fixed_buffer {
     uint64_t address, length;
@@ -165,6 +165,7 @@ struct kernel_io_uring {
     struct kernel_open_file_description *eventfd;
     struct uring_file_table *files;
     struct uring_buffer_group *groups;
+    struct kernel_avl_node *groups_by_id;
     struct uring_fixed_buffers *fixed_buffers;
     struct kernel_uid_account *memory_account;
     struct kernel_mm_long_pin *external_pages;
@@ -678,11 +679,12 @@ static bool needs_file(unsigned opcode)
         opcode != URING_OP_PROVIDE_BUFFERS && opcode != URING_OP_REMOVE_BUFFERS;
 }
 
-static struct uring_buffer_group *buffer_group(struct kernel_io_uring *ring, uint16_t id)
+/* Both indexes belong to the submission lock. Empty groups retain their ID. */
+static struct uring_buffer_group *buffer_group(const struct kernel_io_uring *ring, uint16_t id)
 {
-    struct uring_buffer_group *group = ring->groups;
-    while (group && group->id != id) group = group->next;
-    return group;
+    struct kernel_avl_node *node = ring->groups_by_id;
+    while (node && node->key != id) node = id < node->key ? node->left : node->right;
+    return (struct uring_buffer_group *)node;
 }
 
 static int provide_buffers(struct kernel_io_uring *ring, const struct uring_sqe *sqe)
@@ -707,10 +709,12 @@ static int provide_buffers(struct kernel_io_uring *ring, const struct uring_sqe 
             if (kernel_heap_allocate_zeroed(ring->heap, 1, sizeof(*group), (void **)&group))
                 result = -KERNEL_ENOMEM;
             else {
-                group->id = sqe->buffer;
+                group->node.key = sqe->buffer;
+                group->node.height = 1;
                 group->next = ring->groups;
                 group->tail = &group->head;
                 ring->groups = group;
+                ring->groups_by_id = kernel_avl_insert_node(ring->groups_by_id, &group->node);
             }
         }
         if (!result) {

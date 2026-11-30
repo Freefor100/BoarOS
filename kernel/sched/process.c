@@ -101,14 +101,15 @@ static struct kernel_task *session_target(struct kernel_task *caller, kernel_pid
     return target && target->accounted && target->group_leader ? target : 0;
 }
 
-static void identity_change_role(struct kernel_task *task, enum kernel_pid_role role,
+static bool identity_change_role(struct kernel_task *task, enum kernel_pid_role role,
                                  struct kernel_pid *replacement)
 {
-    if (task->identities[role].identity == replacement) return;
+    if (task->identities[role].identity == replacement) return false;
     kernel_pid_get(replacement);
     kernel_pid_detach(&task->identities[role]);
     kernel_pid_attach(&task->identities[role], replacement, role, task);
     kernel_pid_put(replacement);
+    return true;
 }
 
 int64_t kernel_task_getpgid(struct kernel_task *caller, kernel_pid_t pid)
@@ -125,14 +126,23 @@ int64_t kernel_task_getsid(struct kernel_task *caller, kernel_pid_t pid)
     return target ? kernel_pid_number_in(process_identity(target, KERNEL_PID_SID), process_pid_active(caller)) : -KERNEL_ESRCH;
 }
 
-static int64_t setpgid_locked(struct kernel_task *caller, kernel_pid_t pid, kernel_pid_t pgid)
+static int64_t setpgid_locked(struct kernel_task *caller, kernel_pid_t pid,
+    kernel_pid_t pgid, bool *changed)
 {
     struct kernel_task *leader = caller->group_leader;
-    if (!pid) pid = kernel_pid_number_in(process_identity(leader, KERNEL_PID_TGID), process_pid_active(caller));
+    struct kernel_pid_registry *view = process_pid_active(caller);
+    struct kernel_task *target = NULL;
+    if (!pid) {
+        struct kernel_pid *self = process_identity(leader, KERNEL_PID_TGID);
+        pid = kernel_pid_number_in(self, view);
+        /* The published thread-group identity already supplies its TID member. */
+        if (pid > 0 && self->published == 1 && self->members[KERNEL_PID_TID])
+            target = self->members[KERNEL_PID_TID]->task;
+    }
     if (!pgid) pgid = pid;
     if (pgid < 0) return -KERNEL_EINVAL;
-    struct kernel_task *target = session_target(caller, pid);
-    if (!target) return -KERNEL_ESRCH;
+    if (!target) target = pid ? process_find_identity_in(pid, KERNEL_PID_TID, view) : caller;
+    if (!target || !target->accounted || !target->group_leader) return -KERNEL_ESRCH;
     if (target != target->group_leader) return -KERNEL_EINVAL;
     if (target->parent == leader) {
         if (process_identity(target, KERNEL_PID_SID) != process_identity(leader, KERNEL_PID_SID))
@@ -142,24 +152,25 @@ static int64_t setpgid_locked(struct kernel_task *caller, kernel_pid_t pid, kern
     if (target->session_leader) return -KERNEL_EPERM;
     struct kernel_pid *group = process_identity(target, KERNEL_PID_TGID);
     if (pgid != pid) {
-        group = kernel_pid_find(process_pid_active(caller), pgid);
+        group = kernel_pid_find(view, pgid);
         struct kernel_task *member = group && group->members[KERNEL_PID_PGID]
             ? group->members[KERNEL_PID_PGID]->task : 0;
         if (!member || process_identity(member, KERNEL_PID_SID) !=
                        process_identity(leader, KERNEL_PID_SID)) return -KERNEL_EPERM;
     }
-    identity_change_role(target, KERNEL_PID_PGID, group);
+    *changed = identity_change_role(target, KERNEL_PID_PGID, group);
     return 0;
 }
 
 int64_t kernel_task_setpgid(struct kernel_task *caller, kernel_pid_t pid, kernel_pid_t pgid)
 {
     int64_t result;
+    bool changed = false;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        result = setpgid_locked(caller, pid, pgid);
+        result = setpgid_locked(caller, pid, pgid, &changed);
     }
-    process_identity_collect();
+    if (changed) process_identity_collect();
     return result;
 }
 

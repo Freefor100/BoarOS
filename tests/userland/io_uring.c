@@ -115,6 +115,15 @@ static void expect(struct ring *r, uint64_t user_data, int result)
     struct completion cqe = pop(r);
     CHECK(cqe.data == user_data && cqe.result == result && cqe.flags == 0);
 }
+static int op(struct ring *r, struct io_uring_sqe sqe)
+{
+    sqe.user_data = 0x987;
+    push(r, &sqe);
+    CHECK(enter(r, 1, 1, IORING_ENTER_GETEVENTS) == 1);
+    struct completion event = pop(r);
+    CHECK(event.data == sqe.user_data);
+    return event.result;
+}
 static void destroy(struct ring *r)
 {
     CHECK(!close(r->fd));
@@ -296,6 +305,30 @@ static void buffer_selection(void)
     push(&r,&select);
     CHECK(enter(&r,1,1,IORING_ENTER_GETEVENTS) == 1);
     expect(&r,52,-ENOBUFS);
+
+    CHECK(op(&r, remove) == 0);
+    remove.buf_group = 1;
+    CHECK(op(&r, remove) == -ENOENT);
+    const uint16_t groups[] = {0, 1024, 4096, 8192, 32768, UINT16_MAX};
+    provide.fd = 1;
+    provide.addr = (uintptr_t)&storage[1];
+    for (unsigned i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+        provide.buf_group = groups[i];
+        CHECK(op(&r, provide) == 0);
+    }
+    provide.buf_group = 55;
+    provide.off = UINT16_MAX;
+    CHECK(op(&r, provide) == 0);
+    remove.buf_group = UINT16_MAX;
+    CHECK(op(&r, remove) == 1 && op(&r, remove) == 0);
+    push(&r, &select);
+    CHECK(enter(&r, 1, 1, IORING_ENTER_GETEVENTS) == 1);
+    event = pop(&r);
+    CHECK(event.data == 52 && event.result == sizeof(bytes) &&
+        event.flags == (IORING_CQE_F_BUFFER | (uint32_t)UINT16_MAX << 16));
+    CHECK(!memcmp(bytes, storage[1], sizeof(bytes)));
+    remove.buf_group = 0;
+    CHECK(op(&r, remove) == 1);
     CHECK(!close(file) && !unlink("uring-selected"));
     destroy(&r);
     puts("IO_URING PASS provided-buffer FIFO, length, removal and exhaustion");
@@ -356,16 +389,6 @@ static void fixed_buffers(void)
     CHECK(!munmap(buffer,pagesize*2) && !close(file) && !unlink("uring-fixed"));
     destroy(&r);
     puts("IO_URING PASS fixed pages cross page boundaries, survive unmap and preserve fork COW");
-}
-
-static int op(struct ring *r, struct io_uring_sqe sqe)
-{
-    sqe.user_data = 0x987;
-    push(r, &sqe);
-    CHECK(enter(r, 1, 1, IORING_ENTER_GETEVENTS) == 1);
-    struct completion event = pop(r);
-    CHECK(event.data == sqe.user_data);
-    return event.result;
 }
 
 static void filesystem(void)

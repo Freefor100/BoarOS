@@ -16,6 +16,7 @@
 #include <kernel/wait_internal.h>
 #include "../fs/open_file_internal.h"
 #include "../fs/files/private.h"
+#include "../third_party/lwext4/include/misc/tree.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -53,7 +54,11 @@ struct mq_notification {
 struct kernel_mqueue {
     struct kernel_mqueue_tree *tree;
     struct kernel_flock_identity flock_identity;
-    struct kernel_mqueue *next;
+    RB_ENTRY(kernel_mqueue) inode_link;
+    union {
+        RB_ENTRY(kernel_mqueue) name_link;
+        struct kernel_mqueue *retired_next;
+    };
     struct kernel_raw_lock lock;
     struct kernel_wait_queue waiters;
     struct kernel_avl_node *priorities;
@@ -63,7 +68,8 @@ struct kernel_mqueue {
     uint64_t inode,charge,count,bytes,maxmsg,msgsize;
     struct kernel_vfs_timespec atime,mtime,ctime;
     uint32_t references,linked,uid,gid,mode,published;
-    char name[256];
+    uint16_t name_size;
+    char name[];
 };
 struct mq_file { struct kernel_open_file_description file; struct kernel_mqueue *queue; };
 struct kernel_mqueue_request {
@@ -81,15 +87,60 @@ struct kernel_mqueue_request {
     uint32_t sender_uid,outgoing_reason;
     int result,sending,queued;
 };
+RB_HEAD(mq_names, kernel_mqueue);
+RB_HEAD(mq_inodes, kernel_mqueue);
 struct kernel_mqueue_tree {
     uint32_t references,owners;
     struct kernel_namespace *namespace; /* Weak: mounts and queues must not retain an IPC namespace. */
     struct kernel_raw_lock lock;
-    struct kernel_mqueue *head;
+    struct mq_names names;
+    struct mq_inodes inodes;
     uint64_t next_inode,named,device_id;
     uint32_t queues,root_mode,root_uid,root_gid;
     struct kernel_vfs_timespec root_atime,root_mtime,root_ctime;
 };
+
+static int name_compare(const char *name, size_t size, const struct kernel_mqueue *q)
+{
+    if (size != q->name_size) return size < q->name_size ? -1 : 1;
+    return memcmp(name, q->name, size);
+}
+
+static int name_node_compare(const struct kernel_mqueue *a, const struct kernel_mqueue *b)
+{
+    return name_compare(a->name, a->name_size, b);
+}
+
+static int inode_node_compare(const struct kernel_mqueue *a, const struct kernel_mqueue *b)
+{
+    return (a->inode > b->inode) - (a->inode < b->inode);
+}
+
+RB_GENERATE_INTERNAL(mq_names, kernel_mqueue, name_link, name_node_compare, static inline)
+RB_GENERATE_INTERNAL(mq_inodes, kernel_mqueue, inode_link, inode_node_compare, static inline)
+
+static inline struct kernel_mqueue **find_name_slot_locked(struct kernel_mqueue_tree *tree,
+    const char *name, size_t size, struct kernel_mqueue **parent)
+{
+    struct kernel_mqueue **slot = &RB_ROOT(&tree->names);
+    *parent = NULL;
+    while (*slot) {
+        struct kernel_mqueue *q = *slot;
+        int order = name_compare(name, size, q);
+        if (!order) break;
+        *parent = q;
+        slot = order < 0 ? &RB_LEFT(q, name_link) : &RB_RIGHT(q, name_link);
+    }
+    return slot;
+}
+
+static struct kernel_mqueue *find_name_locked(struct kernel_mqueue_tree *tree,
+    const char *name, size_t size)
+{
+    struct kernel_mqueue *parent;
+    return *find_name_slot_locked(tree, name, size, &parent);
+}
+
 static struct kernel_heap *mq_heap;
 static void *mq_allocate(size_t size)
 {
@@ -132,6 +183,33 @@ struct kernel_mqueue_tree *kernel_mqueue_namespace_tree(struct kernel_namespace 
 }
 static void tree_put(struct kernel_mqueue_tree *tree)
 {if(!__atomic_sub_fetch(&tree->references,1,__ATOMIC_ACQ_REL))mq_free(tree);}
+
+static struct kernel_mqueue *unpublish_all_locked(struct kernel_mqueue_tree *tree)
+{
+    struct kernel_mqueue *q, *retired = NULL;
+    /* The inode index orders this walk. Reuse the detached name link to
+     * collect the namespace's references for release outside the locks. */
+    RB_INIT(&tree->names);
+    RB_FOREACH(q, mq_inodes, &tree->inodes) {
+        KERNEL_RAW_SCOPE(state, &q->lock);
+        q->linked = 0;
+        q->retired_next = retired;
+        retired = q;
+    }
+    RB_INIT(&tree->inodes);
+    tree->named = 0;
+    return retired;
+}
+
+static void release_unpublished(struct kernel_mqueue *head)
+{
+    while (head) {
+        struct kernel_mqueue *q = head;
+        head = q->retired_next;
+        kernel_mqueue_put(q);
+    }
+}
+
 void kernel_mqueue_tree_get(struct kernel_mqueue_tree *tree)
 {
     KERNEL_RAW_SCOPE(g,&tree->lock);
@@ -144,9 +222,8 @@ void kernel_mqueue_tree_put(struct kernel_mqueue_tree *tree)
     struct kernel_mqueue *head=0;
     {KERNEL_RAW_SCOPE(g,&tree->lock);
      if(!tree->owners)__builtin_trap();
-     if(!--tree->owners){head=tree->head;tree->head=0;tree->named=0;
-       for(struct kernel_mqueue *q=head;q;q=q->next){KERNEL_RAW_SCOPE(state,&q->lock);q->linked=0;}}}
-    while(head){struct kernel_mqueue *q=head;head=q->next;q->next=0;kernel_mqueue_put(q);}
+     if(!--tree->owners)head=unpublish_all_locked(tree);}
+    release_unpublished(head);
     tree_put(tree);
 }
 void kernel_mqueue_namespace_destroy(struct kernel_mqueue_tree *tree)
@@ -161,10 +238,8 @@ int kernel_mqueue_shutdown(void)
     struct kernel_mqueue_tree *tree=ns->mq;if(!tree)return 0;
     if(tree->owners!=1)return -KERNEL_EBUSY;
     struct kernel_mqueue *head;
-    {KERNEL_RAW_SCOPE(g,&tree->lock);
-     head=tree->head;tree->head=0;tree->named=0;
-     for(struct kernel_mqueue *q=head;q;q=q->next){KERNEL_RAW_SCOPE(state,&q->lock);q->linked=0;}}
-    while(head){struct kernel_mqueue *q=head;head=q->next;q->next=0;kernel_mqueue_put(q);}
+    {KERNEL_RAW_SCOPE(g,&tree->lock);head=unpublish_all_locked(tree);}
+    release_unpublished(head);
     {KERNEL_RAW_SCOPE(g,&tree->lock);if(tree->queues)return -KERNEL_EBUSY;}
     ns->mq=0;kernel_mqueue_namespace_destroy(tree);return 0;
 }
@@ -216,16 +291,22 @@ struct kernel_mqueue *kernel_mqueue_lookup_name(struct kernel_mqueue_tree *tree,
 {
     if(!tree)return 0;
     KERNEL_RAW_SCOPE(g,&tree->lock);
-    for(struct kernel_mqueue *q=tree->head;q;q=q->next)
-        if(strlen(q->name)==size&&!memcmp(q->name,name,size)){kernel_mqueue_get(q);return q;}
-    return 0;
+    struct kernel_mqueue *q = find_name_locked(tree, name, size);
+    if (q) kernel_mqueue_get(q);
+    return q;
 }
 struct kernel_mqueue *kernel_mqueue_lookup_inode(struct kernel_mqueue_tree *tree,uint64_t id)
 {
     KERNEL_RAW_SCOPE(g,&tree->lock);
-    for(struct kernel_mqueue *q=tree->head;q;q=q->next)
-        if(q->inode==id){kernel_mqueue_get(q);return q;}
-    return 0;
+    struct kernel_mqueue *q = RB_ROOT(&tree->inodes);
+    while (q) {
+        if (q->inode == id) {
+            kernel_mqueue_get(q);
+            break;
+        }
+        q = id < q->inode ? RB_LEFT(q, inode_link) : RB_RIGHT(q, inode_link);
+    }
+    return q;
 }
 int kernel_mqueue_queue_permission(struct kernel_mqueue *q,unsigned access)
 {
@@ -275,15 +356,22 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
         struct kernel_mqueue *found=0;
         { KERNEL_RAW_SCOPE(g,&tree->lock);
           if(!tree->namespace){result=-KERNEL_EACCES;break;}
-          for(found=tree->head;found;found=found->next)if(!strcmp(found->name,name))break;
+          struct kernel_mqueue *name_parent;
+          struct kernel_mqueue **name_slot=find_name_slot_locked(tree,name,n,&name_parent);
+          found=*name_slot;
           if(found){kernel_mqueue_get(found);}
           else if((result=kernel_vfs_dac_permission(tree->root_mode,tree->root_uid,tree->root_gid,3,c))){}
           else if(!privileged && tree->queues>=256)result=-KERNEL_ENOSPC;
           else if(!candidate)result=1;
           else {
               if(tree->next_inode==UINT64_MAX)__builtin_trap();
-              candidate->inode=tree->next_inode++;candidate->next=tree->head;
-              tree->head=candidate;tree->queues++;tree->named++;candidate->linked=candidate->published=1;
+              candidate->inode=tree->next_inode++;
+              /* Use the insertion point from the name check in this lock scope. */
+              RB_SET(candidate,name_parent,name_link);
+              *name_slot=candidate;
+              mq_names_RB_INSERT_COLOR(&tree->names,candidate);
+              if (RB_INSERT(mq_inodes,&tree->inodes,candidate)) __builtin_trap();
+              tree->queues++;tree->named++;candidate->linked=candidate->published=1;
               tree->root_mtime=tree->root_ctime=mq_now();
               kernel_mqueue_get(candidate);*out=candidate;*created=1;candidate=0;result=0;
           }
@@ -294,7 +382,7 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
         if(count<=0||size<=0||count>(privileged?65536:10)||size>(privileged?16777216:8192)){
             result=-KERNEL_EINVAL;break;
         }
-        candidate=mq_allocate(sizeof(*candidate));if(!candidate){result=-KERNEL_ENOMEM;break;}
+        candidate=mq_allocate(sizeof(*candidate)+n+1);if(!candidate){result=-KERNEL_ENOMEM;break;}
         candidate->references=1;candidate->tree=tree;__atomic_fetch_add(&tree->references,1,__ATOMIC_RELAXED);candidate->maxmsg=(uint64_t)count;candidate->msgsize=(uint64_t)size;
         candidate->charge=(uint64_t)count*((uint64_t)size+48)+((uint64_t)count<MQ_PRIO_MAX?(uint64_t)count:MQ_PRIO_MAX)*48;
         struct kernel_rlimit64 limit;
@@ -305,6 +393,7 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
         candidate->mode=KERNEL_VFS_S_IFREG|(mode&0777);
         candidate->atime=candidate->mtime=candidate->ctime=mq_now();
         memcpy(candidate->name,name,n+1);
+        candidate->name_size=(uint16_t)n;
         kernel_raw_lock_init(&candidate->lock,KERNEL_RAW_RANK_OBJECT);
         kernel_wait_queue_init(&candidate->waiters);
     }
@@ -319,14 +408,15 @@ int kernel_mqueue_remove_name(struct kernel_mqueue_tree *tree,const char *name,s
     struct kernel_mqueue *q=0;int result=-KERNEL_ENOENT;
     const struct kernel_credentials *c=kernel_credentials_current();
     { KERNEL_RAW_SCOPE(g,&tree->lock);
-      struct kernel_mqueue **link=&tree->head;
-      while(*link && (strlen((*link)->name)!=n||memcmp((*link)->name,name,n)))link=&(*link)->next;
-      q=*link;
+      q=find_name_locked(tree,name,n);
       if(q){KERNEL_RAW_SCOPE(state,&q->lock);
           if((result=kernel_vfs_dac_permission(tree->root_mode,tree->root_uid,tree->root_gid,3,c))){}
           else if((tree->root_mode&01000U)&&c->fsuid!=tree->root_uid&&c->fsuid!=q->uid&&
               !kernel_credentials_capable(c,KERNEL_CAP_FOWNER))result=-KERNEL_EPERM;
-          else{*link=q->next;q->next=0;q->linked=0;tree->named--;
+          else{
+              RB_REMOVE(mq_names,&tree->names,q);
+              RB_REMOVE(mq_inodes,&tree->inodes,q);
+              q->linked=0;tree->named--;
               q->ctime=tree->root_mtime=tree->root_ctime=mq_now();result=0;}
       }
     }
@@ -336,11 +426,17 @@ int kernel_mqueue_remove_name(struct kernel_mqueue_tree *tree,const char *name,s
 int kernel_mqueue_next(struct kernel_mqueue_tree *tree,uint64_t *cursor,uint64_t *id,char *name,size_t capacity)
 {
     KERNEL_RAW_SCOPE(g,&tree->lock);
-    struct kernel_mqueue *best=0;
-    for(struct kernel_mqueue *q=tree->head;q;q=q->next)
-        if(q->inode>*cursor&&(!best||q->inode<best->inode))best=q;
+    struct kernel_mqueue *q = RB_ROOT(&tree->inodes), *best = NULL;
+    while (q) {
+        if (q->inode > *cursor) {
+            best = q;
+            q = RB_LEFT(q, inode_link);
+        } else {
+            q = RB_RIGHT(q, inode_link);
+        }
+    }
     if(!best)return 0;
-    size_t n=strlen(best->name);if(n+1>capacity)return -KERNEL_ENAMETOOLONG;
+    size_t n=best->name_size;if(n+1>capacity)return -KERNEL_ENAMETOOLONG;
     memcpy(name,best->name,n+1);*cursor=*id=best->inode;return 1;
 }
 static struct kernel_mqueue *file_queue(struct kernel_open_file_description *file)
