@@ -263,10 +263,12 @@ struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *p)
 {
     struct network_rx *rx=(void *)p;
     struct virtio_net_device *device=rx->device;
-    unsigned bytes=LWIP_MEM_ALIGN_SIZE(PBUF_TRANSPORT)+p->tot_len;
+    /* The datagram is already past UDP input. It needs space only for the
+     * receive payload, which lets a 1472-byte body fit in one pool buffer. */
+    unsigned bytes=p->tot_len ? p->tot_len : 1U;
     unsigned pool=(bytes+PBUF_POOL_BUFSIZE-1)/PBUF_POOL_BUFSIZE;
     if (!udp_capacity_after(virtio_net_loan_count(device),0,pool)) return NULL;
-    struct pbuf *owned=pbuf_clone(PBUF_TRANSPORT,PBUF_POOL,p);
+    struct pbuf *owned=pbuf_clone(PBUF_RAW,PBUF_POOL,p);
     if (owned) {
         owned->if_idx=p->if_idx;
         device->statistics.copied_packets++;
@@ -673,6 +675,7 @@ static void worker(void *context)
         uintptr_t irq = arch_interrupt_save();
         struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
         struct virtio_net_progress state = virtio_net_get_progress(d);
+        unsigned received = 0;
         if (n->capacity_generation != state.tx_capacity_generation) {
             n->capacity_generation = state.tx_capacity_generation;
             kernel_socket_network_capacity();
@@ -681,11 +684,15 @@ static void worker(void *context)
             device_failed(n);
         } else {
             if (state.link_up) netif_set_link_up(&n->interface); else netif_set_link_down(&n->interface);
-            receive_inline(n);
+            received = receive_inline(n);
         }
         struct kernel_socket_service_result service = kernel_socket_service_owned(&scope,
             (struct kernel_socket_service_budget){8, 8, 1});
-        if (virtio_net_service(d)) device_failed(n);
+        /* Exhausting the input budget leaves polling active for the next
+         * turn. A short turn re-arms interrupts and rechecks completions. */
+        int result = received == KERNEL_NETWORK_RECEIVE_BATCH ?
+            virtio_net_poll_service(d) : virtio_net_service(d);
+        if (result) device_failed(n);
         /* Release completed payload references outside the protocol scope. */
         wait_progress(n, &scope, service, n->capacity_generation);
         arch_interrupt_restore(irq);

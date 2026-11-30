@@ -1359,9 +1359,9 @@ static void udp_receive_queue(void)
     struct kernel_socket *socket=NULL;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&socket));
     int size;
-    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==96*1024);
+    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==192*1024);
     CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_RCVBUF,128*1024));
-    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==96*1024);
+    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==192*1024);
     CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_RCVBUF,0));
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
