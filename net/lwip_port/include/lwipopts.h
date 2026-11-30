@@ -122,7 +122,7 @@
 #define TCP_SND_BUF (BOAROS_LWIP_WINDOW_MSS * TCP_MSS)
 /* Only connections routed over lo may use the larger segment and window. */
 #ifndef BOAROS_LWIP_LOOPBACK_MSS
-#define BOAROS_LWIP_LOOPBACK_MSS 8192U
+#define BOAROS_LWIP_LOOPBACK_MSS 16384U
 #endif
 #define BOAROS_LWIP_LOOPBACK_WINDOW 49152U
 
