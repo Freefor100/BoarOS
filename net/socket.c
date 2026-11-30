@@ -2682,6 +2682,8 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
     if (receiver && socket_filter_attached(receiver)) return 0;
     const struct tcp_hdr *tcp=p->payload;
     if (tcp->src!=lwip_htons(pcb->local_port) || tcp->dest!=lwip_htons(pcb->remote_port)) return 0;
+    const int transfer = p->boaros_loopback_transfer == BOAROS_LOOPBACK_SHARD_TRANSFER;
+    struct kernel_wait_cursor wake={0};
     uint64_t state;
     {
         KERNEL_RAW_SCOPE(ingress,&owner->ingress);
@@ -2690,7 +2692,19 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
             tcp_owner_stopping(owner) || network_is_stopping() ||
             owner->count==TCP_RX_RING) return 0;
         if (owner->output_reserved) __builtin_trap();
-        owner->output_reserved=1;
+        if (transfer) {
+            /* The shared owner keeps the receiver from freeing this control
+             * packet before the sender observes the ownership transfer. */
+            p->if_idx=netif_get_index(netif);
+            if (!tcp_queue_input_locked(owner,p,netif,src,dst,peer->boaros_route_bucket,&wake))
+                __builtin_trap();
+            p->boaros_loopback_transfer=BOAROS_LOOPBACK_QUEUED;
+        } else owner->output_reserved=1;
+    }
+    if (transfer) {
+        if (wake.queue) kernel_wait_cursor_wake(&wake,1);
+        *result=ERR_OK;
+        return 1;
     }
     /* The peer shares this owner, so newer legacy output cannot pass the
      * reservation. RX has its own header and borrows only the TX payload. */
@@ -2699,7 +2713,6 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
     struct pbuf *input=pbuf_clone_shared(PBUF_RAW,p,header);
     err_t error=input?ERR_OK:ERR_MEM;
     if (input) input->if_idx=netif_get_index(netif);
-    struct kernel_wait_cursor wake={0};
     {
         KERNEL_RAW_SCOPE(ingress,&owner->ingress);
         if (!owner->output_reserved) __builtin_trap();
@@ -7097,14 +7110,9 @@ static int protocol_request(struct kernel_socket_write_request *request,enum soc
                   (request->socket->work_flags & SOCKET_WORK_OUTPUT)); }
             if (admit) {
                 if (operation == SOCKET_PROTOCOL_STREAM) COST_ADD(TCP_STREAM_INLINE, 1);
-                int result;
-                if (operation==SOCKET_PROTOCOL_STREAM && request->socket->tcp &&
-                    request->socket->tcp->boaros_loopback && kernel_cpu_current()->logical_id!=cpu) {
-                    /* Keep traffic already paired with this shard local.
-                     * The caller can still copy while holding its qualification. */
-                    stream_commit_owned(&request,1,1);
-                    result=request->result;
-                } else result=execute_protocol_request(request);
+                /* The owner's lock protects both ends of a local TCP pair.
+                 * Publish ordered output in the same turn as the send. */
+                int result=execute_protocol_request(request);
                 request->segments=0;
                 kernel_socket_protocol_leave(&protocol);
                 return result;

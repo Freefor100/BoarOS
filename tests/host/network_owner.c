@@ -2065,6 +2065,12 @@ static void tcp_shard_receive_before_wait(void)
     CHECK(kernel_wait_node_remove_sync(&observer)==KERNEL_SCHEDULER_STATUS_OK);
 
     CHECK(tcp_owner_lock(&scope,owner,0));
+    unsigned pending = owner->count;
+    CHECK(tcp_send_empty_ack(server->tcp)==ERR_OK);
+    CHECK(owner->count==pending+1);
+    struct pbuf *control = owner->ring[(owner->head+pending)%TCP_RX_RING].packet;
+    CHECK(control->boaros_loopback_transfer==BOAROS_LOOPBACK_QUEUED &&
+          control->len==control->tot_len && control->ref==1);
     tcp_abandon(client->tcp,0);
     tcp_abandon(server->tcp,0);
     /* Retire the queued suffix and any replies after removing both routes. */
