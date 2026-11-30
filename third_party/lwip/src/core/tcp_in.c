@@ -636,24 +636,25 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
         if (tcp_input_delayed_close(rx, pcb)) {
           goto aborted;
         }
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+/* Only a scaled local receive window can produce a chain bigger than 64 KiB. */
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
         while (rx->recv_data != NULL) {
           struct pbuf *rest = NULL;
           pbuf_split_64k(rx->recv_data, &rest);
-#else /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#else /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
         if (rx->recv_data != NULL) {
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
 
           LWIP_ASSERT("pcb->refused_data == NULL", pcb->refused_data == NULL);
           if (pcb->flags & TF_RXCLOSED) {
             /* received data although already closed -> abort (send RST) to
                notify the remote host that not all data has been processed */
             pbuf_free(rx->recv_data);
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
             if (rest != NULL) {
               pbuf_free(rest);
             }
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
             tcp_abort(pcb);
             goto aborted;
           }
@@ -661,29 +662,29 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
           /* Notify application that data has been received. */
           TCP_EVENT_RECV(pcb, rx->recv_data, ERR_OK, err);
           if (err == ERR_ABRT) {
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
             if (rest != NULL) {
               pbuf_free(rest);
             }
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
             goto aborted;
           }
 
           /* If the upper layer can't receive this data, store it */
           if (err != ERR_OK) {
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
             if (rest != NULL) {
               pbuf_cat(rx->recv_data, rest);
             }
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
             pcb->refused_data = rx->recv_data;
             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: keep incoming packet, because pcb is \"full\"\n"));
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
             break;
           } else {
             /* Upper layer received the data, go on with the rest if > 64K */
             rx->recv_data = rest;
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
           }
         }
 
@@ -1493,6 +1494,7 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
           if (!pcb->unsent) pcb->unsent_tail = NULL;
         } else {
           pcb->unacked = rseg->next;
+          if (!pcb->unacked) pcb->unacked_tail = NULL;
         }
         tcp_seg_free(rseg);
 
@@ -1908,6 +1910,7 @@ tcp_receive(struct tcp_input_state *rx, struct tcp_pcb *pcb)
       /* If there's nothing left to acknowledge, stop the retransmit
          timer, otherwise reset it to start again */
       if (pcb->unacked == NULL) {
+        pcb->unacked_tail = NULL;
         pcb->rtime = -1;
       } else {
         pcb->rtime = 0;

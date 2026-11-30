@@ -3010,13 +3010,14 @@ static void tcp_ack_receive_batch(void)
     u32_t start = pcb->lastack;
     CHECK(tcp_write(pcb, bytes, 2U*mss, TCP_WRITE_FLAG_COPY) == ERR_OK);
     CHECK(tcp_output(pcb) == ERR_OK && pcb->snd_nxt == start + 2U*mss && pcb->unacked);
+    CHECK(pcb->unacked->next == pcb->unacked_tail && !pcb->unacked_tail->next);
     boaros_lwip_tcp_ack_batch_begin();
     deliver_plain_ack(pcb, loop, start + mss);
     CHECK(pcb->lastack == start);
     deliver_plain_ack(pcb, loop, start + 2U*mss);
     CHECK(pcb->lastack == start);
     boaros_lwip_tcp_ack_batch_end();
-    CHECK(pcb->lastack == start + 2U*mss && !pcb->unacked);
+    CHECK(pcb->lastack == start + 2U*mss && !pcb->unacked && !pcb->unacked_tail);
     CHECK(pcb->cwnd == 3U*mss && pcb->bytes_acked == mss);
     start = pcb->lastack;
     CHECK(tcp_write(pcb, bytes, 2U*mss, TCP_WRITE_FLAG_COPY) == ERR_OK);
@@ -3026,11 +3027,22 @@ static void tcp_ack_receive_batch(void)
     CHECK(pcb->lastack == start);
     deliver_plain_ack(pcb, loop, start + mss);
     CHECK(pcb->lastack == start + mss && pcb->dupacks == 1);
+    CHECK(pcb->unacked && pcb->unacked == pcb->unacked_tail);
     deliver_plain_ack(pcb, loop, start + 3U*mss);
     CHECK(pcb->lastack == start + mss && pcb->unacked);
     deliver_plain_ack(pcb, loop, start + 2U*mss);
     boaros_lwip_tcp_ack_batch_end();
-    CHECK(pcb->lastack == start + 2U*mss && !pcb->unacked);
+    CHECK(pcb->lastack == start + 2U*mss && !pcb->unacked && !pcb->unacked_tail);
+
+    CHECK(tcp_write(pcb, bytes, 2U*mss, TCP_WRITE_FLAG_COPY) == ERR_OK);
+    CHECK(tcp_output(pcb) == ERR_OK && pcb->unacked && pcb->unacked->next);
+    struct tcp_seg *first = pcb->unacked, *last = pcb->unacked_tail;
+    CHECK(tcp_rexmit(pcb) == ERR_OK && pcb->unacked == last && pcb->unacked_tail == last);
+    CHECK(tcp_output(pcb) == ERR_OK && pcb->unacked == first && first->next == last);
+    CHECK(pcb->unacked_tail == last && !last->next);
+    CHECK(tcp_rexmit_rto_prepare(pcb) == ERR_OK && !pcb->unacked && !pcb->unacked_tail);
+    CHECK(pcb->unsent == first && pcb->unsent_tail == last);
+    CHECK(tcp_output(pcb) == ERR_OK && pcb->unacked == first && pcb->unacked_tail == last);
     ip_data = saved;
     tcp_abandon(client->tcp, 0);
     tcp_abandon(server->tcp, 0);
@@ -4186,6 +4198,74 @@ static void tcp_readiness_direction(void)
         kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
     CHECK(!heap_live);
     puts("PASS TCP receive publication and returned send credit wake only the matching direction");
+}
+
+static void tcp_adaptive_send(void)
+{
+    struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
+    connected_pair(&listener,&client,&server);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct tcp_pcb *pcb=client->tcp;
+    uint32_t initial=tcp_sndbuf_limit(pcb);
+    pcb->snd_wnd=pcb->cwnd=initial;
+    struct kernel_open_file_description *file=(void *)client;
+    struct kernel_socket_write_request request={0};
+    kernel_socket_stream_begin(&request,&file);
+    for (unsigned sample=0;sample<2;sample++) {
+        SOCKET_ENDPOINT(state,client);
+        pcb->snd_buf=0;
+        tcp_publish_capacity_locked(client);
+        socket_state_release(&state);
+        CHECK(kernel_socket_stream_reserve(&request,1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
+        kernel_socket_stream_finish(&request);
+        pcb->snd_buf=1000;
+        CHECK(tcp_data_sent(client,pcb,1000)==ERR_OK);
+        CHECK((tcp_sndbuf_limit(pcb)>initial)==(sample!=0));
+        kernel_socket_stream_begin(&request,&file);
+    }
+    uint32_t grown=tcp_sndbuf_limit(pcb);
+    CHECK(pcb->snd_buf==1000+grown-initial && pcb->poll==tcp_send_idle);
+    pcb->snd_buf=grown;
+    CHECK(tcp_send_idle(client,pcb)==ERR_OK && tcp_sndbuf_limit(pcb)==grown);
+    kernel_socket_stream_finish(&request);
+    CHECK(tcp_send_idle(client,pcb)==ERR_OK && tcp_sndbuf_limit(pcb)==initial);
+    CHECK(pcb->snd_buf==initial && !pcb->poll && !pcb->boaros_sndbuf_extra);
+    kernel_socket_protocol_leave(&scope);
+
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_SNDBUF,8192));
+    kernel_socket_protocol_enter(&scope);
+    kernel_socket_stream_begin(&request,&file);
+    for (unsigned sample=0;sample<2;sample++) {
+        SOCKET_ENDPOINT(state,client);
+        pcb->snd_buf=0;
+        tcp_publish_capacity_locked(client);
+        socket_state_release(&state);
+        CHECK(kernel_socket_stream_reserve(&request,1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
+        pcb->snd_buf=1000;
+        CHECK(tcp_data_sent(client,pcb,1000)==ERR_OK && tcp_sndbuf_limit(pcb)==initial);
+    }
+    kernel_socket_stream_finish(&request);
+    pcb->snd_buf=initial;
+
+    struct tcp_pcb *one=tcp_new(), *two=tcp_new();
+    CHECK(one && two);
+    while (boaros_lwip_tcp_grow_send_buffer(one)) {}
+    while (boaros_lwip_tcp_grow_send_buffer(two)) {}
+    CHECK(one->boaros_sndbuf_extra && tcp_sndbuf_limit(one)<=BOAROS_LWIP_TCP_AUTO_SEND_MAX);
+    tcp_abort(one);
+    CHECK(boaros_lwip_tcp_grow_send_buffer(two));
+    tcp_abort(two);
+    tcp_abort(client->tcp);
+    tcp_abort(server->tcp);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(client);
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(listener);
+    for (unsigned i=0;i<8;i++)
+        kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
+    CHECK(!heap_live);
+    puts("PASS TCP grows on repeated credit stalls, recovers idle capacity, and preserves explicit limits");
 }
 
 static void tcp_quota_notifications(void)
@@ -7391,6 +7471,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "unix-sender")) unix_sender_owner();
     else if (!strcmp(argv[1], "tcp-batch")) copy_capacity(0,1);
     else if (!strcmp(argv[1], "tcp-quota-notify")) tcp_quota_notifications();
+    else if (!strcmp(argv[1], "tcp-adaptive-send")) tcp_adaptive_send();
     else if (!strcmp(argv[1], "tcp-readiness-direction")) tcp_readiness_direction();
     else if (!strcmp(argv[1], "pool-release-owner")) pool_release_owner();
     else if (!strcmp(argv[1], "tcp-batch-last")) copy_capacity(0,2);

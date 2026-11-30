@@ -408,12 +408,59 @@ boaros_lwip_tcp_cork_due(unsigned budget)
   return done;
 }
 
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+_Static_assert(sizeof(tcpwnd_size_t) == sizeof(u32_t), "TCP send budget needs a 32-bit counter");
+static u32_t tcp_send_growth_charged;
+
+int
+boaros_lwip_tcp_grow_send_buffer(struct tcp_pcb *pcb)
+{
+  u32_t limit = tcp_sndbuf_limit(pcb);
+  if (limit >= BOAROS_LWIP_TCP_AUTO_SEND_MAX || STATS_GET(mem.used) >= MEM_SIZE * 3U / 4U) {
+    return 0;
+  }
+  /* Additional allowance never claims more than a share of the protocol
+   * heap. The ordinary payload allocator still charges actual allocations. */
+  u32_t increase = LWIP_MIN(limit / 2U, BOAROS_LWIP_TCP_AUTO_SEND_MAX - limit);
+  u32_t charged = __atomic_load_n(&tcp_send_growth_charged, __ATOMIC_RELAXED);
+  do {
+    if (increase > MEM_SIZE / 4U || charged > MEM_SIZE / 4U - increase) return 0;
+  } while (!__atomic_compare_exchange_n(&tcp_send_growth_charged, &charged, charged + increase, 0,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  pcb->boaros_sndbuf_extra += increase;
+  pcb->snd_buf += increase;
+  return 1;
+}
+
+static void
+tcp_release_send_allowance(struct tcp_pcb *pcb)
+{
+  u32_t extra = pcb->boaros_sndbuf_extra;
+  if (extra) {
+    u32_t charged = __atomic_fetch_sub(&tcp_send_growth_charged, extra, __ATOMIC_RELAXED);
+    LWIP_ASSERT("TCP send allowance is charged", charged >= extra);
+    pcb->boaros_sndbuf_extra = 0;
+  }
+}
+
+void
+boaros_lwip_tcp_shrink_send_buffer(struct tcp_pcb *pcb)
+{
+  LWIP_ASSERT("only reclaim available TCP send space", pcb->snd_buf >= pcb->boaros_sndbuf_extra);
+  pcb->snd_buf -= pcb->boaros_sndbuf_extra;
+  tcp_release_send_allowance(pcb);
+}
+#endif
+
 /** Free a tcp pcb */
 void
 tcp_free(struct tcp_pcb *pcb)
 {
   LWIP_ASSERT("tcp_free: LISTEN", pcb->state != LISTEN);
   LWIP_ASSERT("tcp_free: pending cork deadline", !pcb->boaros_cork_pending);
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+  tcp_release_send_allowance(pcb);
+#endif
 #if BOAROS_LWIP_TCP_WRITEV
   boaros_lwip_pbuf_retire_tcp_storage(pcb);
 #endif
@@ -1893,36 +1940,36 @@ tcp_txnow(void)
 err_t
 tcp_process_refused_data(struct tcp_pcb *pcb)
 {
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
   struct pbuf *rest;
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
 
   LWIP_ERROR("tcp_process_refused_data: invalid pcb", pcb != NULL, return ERR_ARG);
 
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
   while (pcb->refused_data != NULL)
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
   {
     err_t err;
     u8_t refused_flags = pcb->refused_data->flags;
     /* set pcb->refused_data to NULL in case the callback frees it and then
        closes the pcb */
     struct pbuf *refused_data = pcb->refused_data;
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
     pbuf_split_64k(refused_data, &rest);
     pcb->refused_data = rest;
-#else /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#else /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
     pcb->refused_data = NULL;
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
     /* Notify again application with data previously received. */
     LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: notify kept packet\n"));
     TCP_EVENT_RECV(pcb, refused_data, ERR_OK, err);
     if (err == ERR_OK) {
       /* did refused_data include a FIN? */
       if ((refused_flags & PBUF_FLAG_TCP_FIN)
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
           && (rest == NULL)
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
          ) {
         /* correct rcv_wnd as the application won't call tcp_recved()
            for the FIN's seqno */
@@ -1942,11 +1989,11 @@ tcp_process_refused_data(struct tcp_pcb *pcb)
       return ERR_ABRT;
     } else {
       /* data is still refused, pbuf is still valid (go on for ACK-only packets) */
-#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE
       if (rest != NULL) {
         pbuf_cat(refused_data, rest);
       }
-#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE && TCP_RCV_SCALE */
       pcb->refused_data = refused_data;
       return ERR_INPROGRESS;
     }
@@ -2581,7 +2628,13 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);
     pcb->unacked = pcb->unsent = NULL;
-    pcb->unsent_tail = NULL;
+    pcb->unacked_tail = pcb->unsent_tail = NULL;
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+    if (pcb->boaros_sndbuf_extra) {
+      pcb->snd_buf = tcp_default_sndbuf_limit(pcb);
+      tcp_release_send_allowance(pcb);
+    }
+#endif
 #if TCP_OVERSIZE
     pcb->unsent_oversize = 0;
 #endif /* TCP_OVERSIZE */

@@ -120,6 +120,9 @@
 #define TCP_MSS 1460
 #define TCP_WND (BOAROS_LWIP_WINDOW_MSS * TCP_MSS)
 #define TCP_SND_BUF (BOAROS_LWIP_WINDOW_MSS * TCP_MSS)
+#define BOAROS_LWIP_TCP_AUTO_SEND_MAX (128U * 1024U)
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 0
 /* Only connections routed over lo may use the larger segment and window. */
 #ifndef BOAROS_LWIP_LOOPBACK_MSS
 #define BOAROS_LWIP_LOOPBACK_MSS 16384U

@@ -78,6 +78,7 @@
 #define UDP_INLINE_COPY_LIMIT 2048U
 #define UDP_RETIRE_BATCH 4U
 #define UDP_RECEIVE_LIMIT (192U * 1024U)
+#define SOCKET_DEFAULT_SEND_LIMIT 65536U
 #define UDP_ERROR_RECORD_LIMIT 64U
 #define UDP_ERROR_HISTORY 32U
 #define UDP_ERROR_HISTORY_MS 30000U
@@ -204,6 +205,8 @@ struct kernel_socket {
     uint32_t tx_limit;
     uint32_t tx_reserved;
     uint32_t tx_budget;
+    uint32_t tcp_send_pressure_tick;
+    uint8_t tcp_send_fixed, tcp_send_stalled, tcp_send_pressure;
     uint32_t unix_packets;
     uint64_t unix_memory;
     struct socket_packet *unix_stream_spares[2];
@@ -3507,15 +3510,53 @@ static err_t tcp_data_received(void *context, struct tcp_pcb *pcb,
     return ERR_OK;
 }
 
+static err_t tcp_send_idle(void *context, struct tcp_pcb *pcb)
+{
+    struct kernel_socket *socket=context;
+    SOCKET_ENDPOINT(state,socket);
+    if (socket->active_writes || socket->tx_reserved ||
+        pcb->snd_buf!=tcp_sndbuf_limit(pcb)) return ERR_OK;
+    boaros_lwip_tcp_shrink_send_buffer(pcb);
+    if (!socket->tcp_send_fixed) socket->tx_limit=SOCKET_DEFAULT_SEND_LIMIT;
+    socket->tcp_send_pressure=0;
+    tcp_publish_capacity_locked(socket);
+    tcp_poll(pcb,NULL,0);
+    return ERR_OK;
+}
+
+static __attribute__((noinline)) void tcp_tune_send(struct kernel_socket *socket,
+                                                    struct tcp_pcb *pcb,u16_t returned)
+{
+    socket->tcp_send_stalled=0;
+    /* Only a writer that exhausted the byte budget and then made ACK
+     * progress supplies a sample. Pool and peer-window stalls have their
+     * own recovery paths. */
+    if (pcb->snd_buf!=returned ||
+        LWIP_MIN(pcb->snd_wnd,pcb->cwnd)<tcp_default_sndbuf_limit(pcb)/2U) {
+        socket->tcp_send_pressure=0;
+        return;
+    }
+    u32_t tick=tcp_ticks;
+    if (!socket->tcp_send_pressure || (u32_t)(tick-socket->tcp_send_pressure_tick)>1U) {
+        socket->tcp_send_pressure=1;
+        socket->tcp_send_pressure_tick=tick;
+        return;
+    }
+    socket->tcp_send_pressure=0;
+    if (boaros_lwip_tcp_grow_send_buffer(pcb)) {
+        socket->tx_limit=LWIP_MAX(SOCKET_DEFAULT_SEND_LIMIT,tcp_sndbuf_limit(pcb));
+        tcp_poll(pcb,tcp_send_idle,4);
+    }
+}
+
 static err_t tcp_data_sent(void *context, struct tcp_pcb *pcb, u16_t length)
 {
     struct kernel_socket *socket = context;
-    (void)pcb;
-    (void)length;
     COST_ADD(TCP_ACK_CREDIT_EVENTS, 1);
     write_retry_disarm(socket);
     SOCKET_ENDPOINT(state,socket);
     uint32_t previous=tcp_admission_capacity_locked(socket);
+    if (socket->tcp_send_stalled) tcp_tune_send(socket,pcb,length);
     tcp_publish_capacity_locked(socket);
     if(tcp_admission_capacity_locked(socket)>previous) {
         COST_ADD(TCP_ACK_PUBLICATIONS, 1);
@@ -3626,6 +3667,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->v6only = listener->v6only;
     child->rx_limit = listener->rx_limit;
     child->tx_limit = listener->tx_limit;
+    child->tcp_send_fixed = listener->tcp_send_fixed;
     child->reuseaddr = listener->reuseaddr;
     child->reuseport = !!ip_get_option(pcb, SOF_REUSEPORT);
     child->keepalive = listener->keepalive;
@@ -3762,7 +3804,7 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     socket->family = (uint8_t)family;
     socket->domain = KERNEL_SOCKET_DOMAIN_INET;
     socket->rx_limit = type==SOCKET_DGRAM ? UDP_RECEIVE_LIMIT : 65536U;
-    socket->tx_limit = 65536U;
+    socket->tx_limit = SOCKET_DEFAULT_SEND_LIMIT;
     socket->ipv4_ttl=64;socket->multicast_ttl=1;
     socket->ipv6_multicast_hops=1;socket->ipv6_multicast_loop=1;socket->ipv6_multicast_all=1;
     socket->ipv4_multicast_loop=1;socket->ipv4_multicast_all=1;
@@ -6433,7 +6475,7 @@ static uint32_t tcp_protocol_budget(const struct kernel_socket *socket)
 {
     if (!socket->tcp || socket->listening || !socket->connected || socket->write_closed ||
         __atomic_load_n(&socket->write_blocked,__ATOMIC_RELAXED) || tcp_sndqueuelen(socket->tcp) >= TCP_SND_QUEUELEN) return 0;
-    uint32_t available = tcp_sndbuf(socket->tcp);
+    uint32_t available = socket->tcp->snd_buf;
     uint32_t outstanding = tcp_sndbuf_limit(socket->tcp) - available;
     uint32_t budget = outstanding < socket->tx_limit ? socket->tx_limit - outstanding : 0;
     return available < budget ? available : budget;
@@ -6519,6 +6561,10 @@ int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
         if (!size) {
             int require_output = request->progressed & SOCKET_WRITE_DEFERRED;
             int full = !request->socket->tx_budget;
+            if (full && !request->socket->tcp_send_fixed &&
+                request->socket->tx_limit<BOAROS_LWIP_TCP_AUTO_SEND_MAX &&
+                !__atomic_load_n(&request->socket->write_blocked,__ATOMIC_RELAXED))
+                request->socket->tcp_send_stalled=1;
 #if !defined(BOAROS_ARCH_LOONGARCH)
             /* A plain loopback write with no accepted prefix can wait for
              * the ACK or retry that already owns its outstanding data. */
@@ -7495,7 +7541,14 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
 #if BOAROS_USER_SMP
         uint32_t previous_receive_limit=socket->rx_limit;
 #endif
-        if (send) socket->tx_limit = limit;
+        if (send) {
+            socket->tx_limit = limit;
+            if (tcp) {
+                socket->tcp_send_fixed=1;
+                socket->tcp_send_stalled=0;
+                socket->tcp_send_pressure=0;
+            }
+        }
         else {
             socket->rx_limit = limit;
             /* UNIX接收缓存值可查询，但不能替发送者归还在途内存。 */

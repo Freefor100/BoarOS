@@ -565,6 +565,11 @@ err_t tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split);
 err_t tcp_zero_window_probe(struct tcp_pcb *pcb);
 void  tcp_trigger_input_pcb_close(void);
 
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+int boaros_lwip_tcp_grow_send_buffer(struct tcp_pcb *pcb);
+void boaros_lwip_tcp_shrink_send_buffer(struct tcp_pcb *pcb);
+#endif
+
 #if TCP_CALCULATE_EFF_SEND_MSS
 u16_t tcp_eff_send_mss_netif(u16_t sendmss, struct netif *outif,
                              const ip_addr_t *dest);

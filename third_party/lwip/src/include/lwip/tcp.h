@@ -140,11 +140,16 @@ typedef err_t (*tcp_connected_fn)(void *arg, struct tcp_pcb *tpcb, err_t err);
 #define tcp_mss_limit(pcb) ((pcb)->boaros_loopback ? BOAROS_LWIP_LOOPBACK_MSS : TCP_MSS)
 #define tcp_default_rcv_wnd_limit(pcb) ((pcb)->boaros_loopback ? BOAROS_LWIP_LOOPBACK_WINDOW : TCP_WND)
 #define tcp_rcv_wnd_limit(pcb) ((pcb)->boaros_rcv_capacity)
-#define tcp_sndbuf_limit(pcb) ((pcb)->boaros_loopback ? BOAROS_LWIP_LOOPBACK_WINDOW : TCP_SND_BUF)
+#define tcp_default_sndbuf_limit(pcb) ((pcb)->boaros_loopback ? BOAROS_LWIP_LOOPBACK_WINDOW : TCP_SND_BUF)
 #else
 #define tcp_mss_limit(pcb) TCP_MSS
 #define tcp_rcv_wnd_limit(pcb) TCP_WND
-#define tcp_sndbuf_limit(pcb) TCP_SND_BUF
+#define tcp_default_sndbuf_limit(pcb) TCP_SND_BUF
+#endif
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+#define tcp_sndbuf_limit(pcb) (tcp_default_sndbuf_limit(pcb) + (pcb)->boaros_sndbuf_extra)
+#else
+#define tcp_sndbuf_limit(pcb) tcp_default_sndbuf_limit(pcb)
 #endif
 #if LWIP_WND_SCALE
 #define RCV_WND_SCALE(pcb, wnd) (((wnd) >> (pcb)->rcv_scale))
@@ -360,6 +365,9 @@ struct tcp_pcb {
   tcpwnd_size_t snd_wnd_max; /* the maximum sender window announced by the remote host */
 
   tcpwnd_size_t snd_buf;   /* Available buffer space for sending (in bytes). */
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+  u32_t boaros_sndbuf_extra; /* Charge held until the PCB sheds its extra budget. */
+#endif
 #define TCP_SNDQUEUELEN_OVERFLOW (0xffffU-3)
   u16_t snd_queuelen; /* Number of pbufs currently in the send buffer. */
 
@@ -374,6 +382,7 @@ struct tcp_pcb {
   struct tcp_seg *unsent;   /* Unsent (queued) segments. */
   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
   struct tcp_seg *unsent_tail;
+  struct tcp_seg *unacked_tail;
 #if TCP_QUEUE_OOSEQ
   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
 #endif /* TCP_QUEUE_OOSEQ */
