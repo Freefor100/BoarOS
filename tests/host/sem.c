@@ -30,7 +30,9 @@ static _Thread_local unsigned allocation_calls;
 static struct kernel_credentials cred = {.euid = 10, .egid = 20};
 static uint64_t time_ns = 1000000000;
 static pthread_barrier_t parked, proceed;
+static pthread_barrier_t later_parked, later_proceed;
 static _Thread_local int block_handshake;
+static _Thread_local int later_wait;
 static _Thread_local int abandon_import;
 static int abandon_park;
 static _Thread_local int wake_on_park = -1;
@@ -151,8 +153,8 @@ enum kernel_scheduler_status kernel_wait_backend_switch(struct kernel_task *t)
 {
 
     if (block_handshake) {
-        barrier(&parked);
-        barrier(&proceed);
+        barrier(later_wait ? &later_parked : &parked);
+        barrier(later_wait ? &later_proceed : &proceed);
         if (abandon_park) {
             /* Model forced scheduler teardown: finish the stopped wait on its
              * executing CPU, then abandon the syscall stack without unwinding. */
@@ -213,6 +215,71 @@ static void end_wait(pthread_t t, int expected)
     assert(!pthread_join(t, 0));
     assert(waitresult == expected && !task[1].sem_request && !task[1].wait.borrows);
 }
+
+struct later_operation {
+    int id;
+    unsigned count;
+    struct kernel_sembuf ops[2];
+};
+
+static void *later_waiter(void *argument)
+{
+    current(2);
+    block_handshake = later_wait = 1;
+    struct later_operation *operation = argument;
+    assert(!op(operation->id, operation->ops, operation->count));
+    return NULL;
+}
+
+static void wait_dependencies(void)
+{
+    int id = make(3);
+    struct kernel_sembuf early = {0, -1, 0};
+    pthread_t first = start_wait(id, &early, 1), later;
+    assert(!pthread_barrier_init(&later_parked, NULL, 2));
+    assert(!pthread_barrier_init(&later_proceed, NULL, 2));
+    struct later_operation takes_and_supplies = {id, 2, {{1, -1, 0}, {0, 1, 0}}};
+    assert(!pthread_create(&later, NULL, later_waiter, &takes_and_supplies));
+    barrier(&later_parked);
+    assert(!ctl(id, 2, KERNEL_SEM_SETVAL, 1));
+    assert(ctl(id, 0, KERNEL_SEM_GETNCNT, 0) == 1 &&
+           ctl(id, 1, KERNEL_SEM_GETNCNT, 0) == 1);
+    /* The later request commits first and supplies the earlier one's token. */
+    assert(!ctl(id, 1, KERNEL_SEM_SETVAL, 1));
+    assert(val(id, 0) == 0 && val(id, 1) == 0);
+    end_wait(first, 0);
+    barrier(&later_proceed);
+    assert(!pthread_join(later, NULL));
+
+    assert(!ctl(id, 0, KERNEL_SEM_SETVAL, 2));
+    early.sem_op = 0;
+    first = start_wait(id, &early, 1);
+    struct later_operation takes_all = {id, 1, {{0, -3, 0}}};
+    assert(!pthread_create(&later, NULL, later_waiter, &takes_all));
+    barrier(&later_parked);
+    assert(ctl(id, 0, KERNEL_SEM_GETZCNT, 0) == 1 &&
+           ctl(id, 0, KERNEL_SEM_GETNCNT, 0) == 1);
+    /* The single decrement still has to retry an earlier wait for zero. */
+    assert(!ctl(id, 0, KERNEL_SEM_SETVAL, 3));
+    end_wait(first, 0);
+    barrier(&later_proceed);
+    assert(!pthread_join(later, NULL));
+    assert(!pthread_barrier_destroy(&later_parked));
+    assert(!pthread_barrier_destroy(&later_proceed));
+    assert(!task[2].sem_request && !task[2].wait.borrows);
+
+    /* A different member than the current blocker may invalidate the prefix. */
+    assert(!ctl(id, 0, KERNEL_SEM_SETVAL, 1));
+    struct kernel_sembuf prefix[] = {{0, -1, KERNEL_IPC_NOWAIT}, {1, -1, 0}};
+    first = start_wait(id, prefix, 2);
+    assert(ctl(id, 1, KERNEL_SEM_GETNCNT, 0) == 1);
+    assert(!ctl(id, 0, KERNEL_SEM_SETVAL, 0));
+    end_wait(first, -KERNEL_EAGAIN);
+    assert(ctl(id, 1, KERNEL_SEM_GETNCNT, 0) == 0);
+    rm(id);
+    puts("PASS unrelated update, later vector releases earlier waiter, decrement to zero, NOWAIT prefix change");
+}
+
 static _Thread_local struct kernel_raw_lock *pause_lock;
 void __real_kernel_raw_lock_acquire(struct kernel_raw_lock *, struct kernel_raw_guard *);
 void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock, struct kernel_raw_guard *guard)
@@ -602,6 +669,7 @@ int main(int argc,char **argv)
     import_order();
     undo_share();
     waits();
+    wait_dependencies();
     oom();
     remove_exit_race();
     undo_boundaries_and_thread_pid();

@@ -41,6 +41,7 @@ struct sem_set {
     int64_t otime, ctime;
     struct sem_undo_entry *undo;
     struct kernel_sem_request *head, *tail;
+    uint64_t waiting_members;
     struct sem_member members[];
 };
 struct kernel_sem_request {
@@ -48,10 +49,13 @@ struct kernel_sem_request {
     struct kernel_task *task;
     struct kernel_pid *pid;
     struct sem_undo_entry *undo;
-    void *buffer;
+    union {
+        void *buffer; /* Array semctl requests have no operation vector. */
+        struct { uint64_t members, changes; };
+    };
     struct kernel_sem_request *previous, *next, *wake_next;
     struct kernel_wait_token token;
-    uint32_t references, count, blocking, queued, prepared, alter;
+    uint32_t references, count, blocking, queued, prepared;
     int result;
     struct kernel_sembuf ops[];
 };
@@ -359,7 +363,7 @@ static void request_put(struct kernel_sem_request *request)
     if (request->pid) kernel_task_identity_put(request->pid);
     if (request->undo) entry_put(request->undo);
     if (request->set) set_put(request->set);
-    sem_free(request->buffer);
+    if (!request->count) sem_free(request->buffer);
     sem_free(request);
 }
 static void request_remove(struct kernel_sem_request *request)
@@ -372,6 +376,27 @@ static void request_remove(struct kernel_sem_request *request)
     else set->tail = request->previous;
     request->next = request->previous = 0;
     request->queued = 0;
+    if (!set->head) set->waiting_members = 0;
+}
+
+/* Members sharing a bit can cause extra retries, but a missing bit
+ * rules a member out. No additional storage depends on the set size. */
+static inline uint64_t member_mask(uint32_t member)
+{
+    return UINT64_C(1) << (member % 64U);
+}
+
+static void request_members(struct kernel_sem_request *request)
+{
+    uint64_t members = 0, changes = 0;
+    for (uint32_t i = 0; i < request->count; i++) {
+        const struct kernel_sembuf *op = &request->ops[i];
+        uint64_t member = member_mask(op->sem_num);
+        members |= member;
+        if (op->sem_op) changes |= member;
+    }
+    request->members = members;
+    request->changes = changes;
 }
 /* Temporary mutations cannot escape the set lock. Roll back the applied prefix
  * in reverse order: this also handles repeated indices without a second state
@@ -429,20 +454,42 @@ static void request_complete(struct kernel_sem_request *request, int result,
     request->wake_next = *wake;
     *wake = request;
 }
-static void set_update(struct sem_set *set, struct kernel_sem_request **wake)
+
+static inline int single_decrement(const struct kernel_sem_request *request)
 {
+    return request->count == 1 && request->ops[0].sem_op < 0;
+}
+
+static void set_update(struct sem_set *set, uint64_t changes, struct kernel_sem_request **wake)
+{
+    if (!(set->waiting_members & changes)) return;
+    uint64_t earlier = 0, earlier_other = 0;
     struct kernel_sem_request *request = set->head;
     while (request) {
         struct kernel_sem_request *next = request->next;
-        int result = request_try(request);
-        if (result != 1) {
-            unsigned changed = !result && request->alter;
-            request_complete(request, result, wake);
-            /* A later vector can satisfy an earlier blocked vector. */
-            if (changed) next = set->head;
+        /* An operation preceding the last blocker can also become invalid. */
+        if (request->members & changes) {
+            int result = request_try(request);
+            if (result != 1) {
+                uint64_t advanced = result ? 0 : request->changes;
+                request_complete(request, result, wake);
+                changes |= advanced;
+                /* A single decrement cannot make a blocked single decrement
+                 * possible. Zero tests and full vectors can still progress. */
+                if ((earlier & advanced) &&
+                    (!single_decrement(request) || (earlier_other & advanced))) {
+                    earlier = earlier_other = 0;
+                    next = set->head;
+                }
+                request = next;
+                continue;
+            }
         }
+        earlier |= request->members;
+        if (!single_decrement(request)) earlier_other |= request->members;
         request = next;
     }
+    set->waiting_members = earlier;
 }
 static void wake_requests(struct kernel_sem_request *wake)
 {
@@ -507,11 +554,12 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
     struct sem_set *set = set_lookup(id, 0);
     if (!set) goto done;
     request->set = set;
-    unsigned undo = 0;
+    unsigned undo = 0, alter = 0;
     for (uint32_t i = 0; i < request->count; i++) {
-        if (request->ops[i].sem_num >= set->nsems) { result = -KERNEL_EFBIG; goto done; }
-        if (request->ops[i].sem_flg & KERNEL_SEM_UNDO) undo = 1;
-        if (request->ops[i].sem_op) request->alter = 1;
+        const struct kernel_sembuf *op = &request->ops[i];
+        if (op->sem_num >= set->nsems) { result = -KERNEL_EFBIG; goto done; }
+        if (op->sem_flg & KERNEL_SEM_UNDO) undo = 1;
+        if (op->sem_op) alter = 1;
     }
     request->pid = task_pid_get(task);
     if (!request->pid) { result = -KERNEL_ESRCH; goto done; }
@@ -520,13 +568,16 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
     {
         KERNEL_RAW_SCOPE(guard, &set->lock);
         if (set->removed) result = -KERNEL_EIDRM;
-        else if ((result = permission(set, kernel_credentials_current(), request->alter ? 2 : 4))) { }
+        else if ((result = permission(set, kernel_credentials_current(), alter ? 2 : 4))) { }
         else {
             result = request_try(request);
-            if (!result && request->alter) set_update(set, &wake);
-            else if (result == 1) {
+            if (!result && alter && set->waiting_members) {
+                request_members(request);
+                set_update(set, request->changes, &wake);
+            } else if (result == 1) {
                 if (expired) result = -KERNEL_EAGAIN;
                 else {
+                    request_members(request);
                     enum kernel_scheduler_status prepared=target_ns ?
                         kernel_wait_prepare_monotonic(0,target_ns,1,&request->token) :
                         kernel_wait_prepare(0,0,1,&request->token);
@@ -538,6 +589,7 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
                     else set->head = request;
                     set->tail = request;
                     request->queued = 1;
+                    set->waiting_members |= request->members;
                 }
             }
         }
@@ -740,7 +792,8 @@ int64_t kernel_sem_ctl(struct kernel_task *task, struct kernel_mm *mm, int32_t i
                 }
             }
             set->ctime = sem_now();
-            set_update(set, &wake);
+            /* Every member's undo adjustment was also cleared. */
+            set_update(set, UINT64_MAX, &wake);
             goto unlock;
         }
         if (num < 0 || (uint32_t)num >= set->nsems) { result = -KERNEL_EINVAL; goto unlock; }
@@ -762,7 +815,7 @@ int64_t kernel_sem_ctl(struct kernel_task *task, struct kernel_mm *mm, int32_t i
                 member_pid_set(member, pid);
             }
             set->ctime = sem_now();
-            set_update(set, &wake);
+            set_update(set, member_mask((uint32_t)num), &wake);
             break;
         default: __builtin_trap();
         }
@@ -837,17 +890,19 @@ void kernel_sem_exit(struct kernel_task *task)
             }
             if (detached && !set->removed) {
                 if (!pid) __builtin_trap();
+                uint64_t changes = 0;
                 {
                     KERNEL_RAW_SCOPE(identity_guard, &kernel_wait_domain);
                     for (uint32_t i = 0; i < set->nsems; i++) {
                         if (!entry->adjustment[i]) continue;
+                        changes |= member_mask(i);
                         int value = set->members[i].value + entry->adjustment[i];
                         set->members[i].value = value < 0 ? 0 : value > KERNEL_SEMVMX ? KERNEL_SEMVMX : value;
                         member_pid_set(&set->members[i], pid);
                     }
                 }
                 set->otime = sem_now();
-                set_update(set, &wake);
+                set_update(set, changes, &wake);
             }
         }
         wake_requests(wake);

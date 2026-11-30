@@ -19,6 +19,8 @@ static uint64_t now_ns;
 static uint64_t wall_offset;
 static uint64_t tai_offset;
 static unsigned live,ignored,allocation_calls,allocation_fail,cpu_samples;
+static uint64_t ignored_signals, ignored_thread_signals;
+static unsigned *restore_order, restored_count;
 static int detach_recipient;
 static uint64_t cpu_user,cpu_kernel;
 static pthread_barrier_t entered,released;
@@ -78,10 +80,23 @@ unsigned scheduler_rt_limit_check_locked(struct kernel_task *t)
 }
 void signal_cpu_timer_notify(struct kernel_task *t,unsigned fired){assert(t==&task&&!fired);}
 void signal_timer_notify(struct kernel_task *t,unsigned sig){(void)t;(void)sig;abort();}
+static int timer_ignored(int thread, unsigned sig)
+{
+    uint64_t mask = ignored_signals | (thread ? ignored_thread_signals : 0);
+    return ignored || (mask & (UINT64_C(1) << (sig - 1)));
+}
 int signal_timer_disposition_ignored_locked(struct kernel_pid *p,int thread,unsigned sig)
-{assert(p==&pid);(void)thread;(void)sig;return ignored;}
+{assert(p==&pid);return timer_ignored(thread,sig);}
 int signal_timer_post_locked(struct kernel_pid *p,int thread,struct signal_queue_record *record,struct kernel_wait_cursor *cursor,struct kernel_task **wake)
-{assert(p==&pid);(void)cursor;*wake=0;if(ignored)return 2;signal_pending_post_timer_locked(&task,!thread,record);return 1;}
+{
+    assert(p==&pid);(void)cursor;*wake=0;
+    if (timer_ignored(thread,record->info.signal)) return 2;
+    if (restore_order) {
+        assert(restored_count < 5);
+        restore_order[restored_count++] = record->info.sender;
+    }
+    signal_pending_post_timer_locked(&task,!thread,record);return 1;
+}
 void kernel_wait_cursor_wake(struct kernel_wait_cursor *cursor,int all){(void)cursor;(void)all;abort();}
 enum kernel_scheduler_status kernel_scheduler_wake_signal(struct kernel_task *t){(void)t;abort();}
 static unsigned sleep_mode,sleep_notified;
@@ -109,6 +124,7 @@ static void init(void)
     pid=(struct kernel_pid){.number=1,.references=1,.generation=1};
     for(unsigned r=0;r<2;r++){members[r]=(struct kernel_pid_member){.identity=&pid,.role=r,.task=&task};pid.members[r]=&members[r];}
     ignored=allocation_fail=cpu_samples=0;cpu_user=cpu_kernel=0;now_ns=1000000000;wall_offset=1000000000000ULL;
+    ignored_signals=ignored_thread_signals=0;restore_order=NULL;restored_count=0;
 }
 static void finish(void)
 {kernel_posix_timers_exec(&task);kernel_signal_pending_cleanup(&task);assert(!count()&&!live&&!task.storage_borrows&&pid.references==1&&!kernel_posix_timer_deadline());}
@@ -154,6 +170,50 @@ static void stale_and_ignored(void)
     now_ns+=100000;ignored=0;kernel_posix_timer_unignore(&task,36);expire(now_ns+100);
     struct kernel_signal_wait_info out=take(36);assert(out.signal==36&&out.uid>=1000);
     assert(!kernel_posix_timer_delete(&task,id));finish();
+}
+
+static void parked_signal_selection(void)
+{
+    init();
+    ignored = 1;
+    int owner = create_timer(1,37), first = create_timer(1,36), other = create_timer(1,37);
+    struct kernel_posix_event event = {.notify=4,.signal=36,.tid=1};
+    int32_t thread;
+    struct kernel_posix_timer *timer;
+    assert(!kernel_posix_timer_prepare(&task,1,&event,&thread,&timer));
+    kernel_posix_timer_publish(timer,1);
+    int latest = create_timer(1,36), removed = create_timer(1,37);
+    arm(owner,now_ns+100,1000);arm(first,now_ns+200,1000);
+    arm(other,now_ns+300,1000);arm(thread,now_ns+400,1000);
+    arm(latest,now_ns+500,1000);arm(removed,now_ns+600,1000);
+    expire(now_ns+600);
+    assert(!task.signal_pending && !task.group_pending && !kernel_posix_timer_deadline());
+    assert(!kernel_posix_timer_delete(&task,removed));
+    /* The oldest signal-37 timer leaves while its signal bucket still has a member. */
+    assert(!kernel_posix_timer_delete(&task,owner));
+
+    unsigned order[5];
+    restore_order = order;
+    ignored = 0;
+    ignored_signals = UINT64_C(1) << 36;
+    ignored_thread_signals = UINT64_C(1) << 35;
+    kernel_posix_timer_unignore(&task,36);
+    assert(restored_count == 2 && order[0] == (unsigned)latest && order[1] == (unsigned)first);
+    assert(!task.signal_pending && !(task.group_pending & (UINT64_C(1)<<36)));
+    assert(take(36).sender == (unsigned)latest && take(36).sender == (unsigned)first);
+
+    ignored_signals = ignored_thread_signals = 0;
+    kernel_posix_timer_unignore(&task,0);
+    assert(restored_count == 4 && order[2] == (unsigned)thread && order[3] == (unsigned)other);
+    assert(take(37).sender == (unsigned)other);
+    struct kernel_signal_wait_info out;
+    struct signal_pending_prepared prepared = {0};
+    {KERNEL_RAW_SCOPE(g,&kernel_wait_domain);signal_pending_take_locked(&task,0,36,&out,&prepared);}
+    signal_pending_finish(&prepared);
+    assert(out.signal == 36 && out.sender == (unsigned)thread &&
+           !task.signal_pending && !task.group_pending);
+    restore_order = NULL;
+    finish();
 }
 static void clear_batch_and_exec(void)
 {
@@ -368,7 +428,7 @@ static void thread_recipient_view(void)
 int main(void)
 {
     thread_recipient_view();retired_kernel_worker();rttime_index_only();cpu_sleep_owner();
-    reservation_and_mixed();stale_and_ignored();clear_batch_and_exec();completion_owner();completion_reset();cpu_thresholds();changed_uid_reservation();
+    reservation_and_mixed();stale_and_ignored();parked_signal_selection();clear_batch_and_exec();completion_owner();completion_reset();cpu_thresholds();changed_uid_reservation();
     clock_steps();queued_periodic_clock_steps();alarm_and_tai_indexes();
     puts("POSIX native reservation, mixed FIFO, stale generation, ignore phase, completion/delete owner and clock steps passed");return 0;
 }

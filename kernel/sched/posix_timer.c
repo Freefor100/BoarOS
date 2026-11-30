@@ -14,11 +14,16 @@
 _Static_assert(sizeof(struct kernel_posix_event)==64,"Linux sigevent");
 _Static_assert(sizeof(struct kernel_posix_itimerspec)==32,"Linux itimerspec64");
 #define TIMER_BUCKETS 64U
+struct timer_park_link {
+    struct timer_park_link *next;
+    struct timer_park_link **previous;
+};
 struct kernel_posix_timer_registry {
     struct kernel_heap *heap;
     struct kernel_posix_timer *buckets[TIMER_BUCKETS];
     uint32_t next_id,references;
-    struct kernel_posix_timer *parked;
+    struct timer_park_link *parked;
+    struct kernel_avl_node *parked_signals;
 };
 struct kernel_posix_timer {
     struct kernel_posix_timer *hash_next;
@@ -37,7 +42,9 @@ struct kernel_posix_timer {
     uint64_t expires,interval,generation;
     struct kernel_avl_node deadline;
     struct kernel_cpu_timer_index *cpu_index;
-    struct kernel_posix_timer *park_next;
+    struct timer_park_link park_all, park_signal;
+    struct kernel_avl_node park_signal_node;
+    struct timer_park_link *park_signal_first;
     uint64_t queued_generation,claim_generation,claim_expiry,claim_interval;
     struct kernel_signal_wait_info *claim_output;
     uint32_t indexed,armed,queued,busy,deferred,parked;
@@ -126,12 +133,77 @@ static struct kernel_avl_node **wall_index(enum kernel_time_domain domain)
 {
     return domain == KERNEL_TIME_TAI ? &tai_root : &wall_root;
 }
+
+static struct kernel_posix_timer *signal_bucket_owner(struct kernel_avl_node *node)
+{
+    return (void *)((char *)node - offsetof(struct kernel_posix_timer, park_signal_node));
+}
+
+static struct kernel_avl_node **parked_signal_slot(struct kernel_posix_timer_registry *r,
+    unsigned sig)
+{
+    struct kernel_avl_node **slot = &r->parked_signals;
+    while (*slot && (*slot)->key != sig)
+        slot = sig < (*slot)->key ? &(*slot)->left : &(*slot)->right;
+    return slot;
+}
+
+static void park_enqueue(struct timer_park_link **first, struct timer_park_link *link)
+{
+    link->previous = first;
+    link->next = *first;
+    if (link->next) link->next->previous = &link->next;
+    *first = link;
+}
+
+static void park_unlink(struct timer_park_link *link)
+{
+    *link->previous = link->next;
+    if (link->next) link->next->previous = link->previous;
+}
+
+static void park_locked(struct kernel_posix_timer *t)
+{
+    if (!t->interval || t->parked) return;
+    struct kernel_posix_timer_registry *r = t->owner;
+    unsigned sig = (unsigned)t->event.signal;
+    struct kernel_avl_node *node = *parked_signal_slot(r, sig);
+    struct kernel_posix_timer *bucket = t;
+    /* One already reserved timer supplies the index entry for this signal. */
+    if (node) bucket = signal_bucket_owner(node);
+    else {
+        t->park_signal_node = (struct kernel_avl_node){.key = sig, .height = 1};
+        r->parked_signals = kernel_avl_insert_node(r->parked_signals, &t->park_signal_node);
+    }
+    park_enqueue(&bucket->park_signal_first, &t->park_signal);
+    park_enqueue(&r->parked, &t->park_all);
+    t->parked = 1;
+}
+
 static void unpark_locked(struct kernel_posix_timer *t)
 {
-    if(!t->parked)return;
-    struct kernel_posix_timer **link=&t->owner->parked;
-    while(*link!=t){if(!*link)__builtin_trap();link=&(*link)->park_next;}
-    *link=t->park_next;t->park_next=0;t->parked=0;
+    if (!t->parked) return;
+    park_unlink(&t->park_all);
+    park_unlink(&t->park_signal);
+    t->parked = 0;
+    if (!t->park_signal_node.height) return;
+
+    struct kernel_posix_timer_registry *r = t->owner;
+    struct timer_park_link *first = t->park_signal_first;
+    if (first) {
+        /* Promote a parked member without altering the signal key or shape. */
+        struct kernel_posix_timer *replacement =
+            (void *)((char *)first - offsetof(struct kernel_posix_timer, park_signal));
+        struct kernel_avl_node **slot = parked_signal_slot(r, (unsigned)t->event.signal);
+        replacement->park_signal_node = t->park_signal_node;
+        replacement->park_signal_first = first;
+        first->previous = &replacement->park_signal_first;
+        *slot = &replacement->park_signal_node;
+        t->park_signal_first = NULL;
+    } else {
+        r->parked_signals = kernel_avl_remove_node(r->parked_signals, &t->park_signal_node);
+    }
+    t->park_signal_node.height = 0;
 }
 static void deactivate_locked(struct kernel_posix_timer *t)
 {
@@ -209,7 +281,7 @@ static void queue_locked(struct kernel_posix_timer *t,struct kernel_wait_cursor 
     r->info=(struct kernel_signal_wait_info){.signal=(uint32_t)t->event.signal,.code=-2,.sender=t->id,.value=t->event.value};
     int status=signal_timer_post_locked(t->recipient,t->event.notify==4,r,cursor,wake);
     if(status==1){t->references++;t->queued=1;}
-    else if(status==2&&t->interval&&!t->parked){t->parked=1;t->park_next=t->owner->parked;t->owner->parked=t;}
+    else if(status==2)park_locked(t);
 }
 static struct kernel_posix_timer *find_locked(struct kernel_posix_timer_registry *r,uint32_t id)
 {
@@ -272,9 +344,7 @@ int posix_timer_record_take_locked(struct signal_queue_record *record,struct ker
 void posix_timer_record_clear_locked(struct signal_queue_record *record,int ignored,struct signal_pending_prepared *p)
 {
     struct kernel_posix_timer *t=record->timer;t->queued=0;
-    if(ignored&&!t->dead&&t->queued_generation==t->generation&&t->interval&&!t->parked){
-        t->parked=1;t->park_next=t->owner->parked;t->owner->parked=t;
-    }
+    if(ignored&&!t->dead&&t->queued_generation==t->generation)park_locked(t);
     retire_record_locked(t,p);
 }
 void posix_timer_record_complete(struct signal_queue_record *record)
@@ -356,7 +426,7 @@ int kernel_posix_timer_prepare(struct kernel_task *caller,int32_t clock,
         t->event=event?*event:(struct kernel_posix_event){.signal=14,.notify=0,.value=t->id};
         int notify=t->event.notify;
         if(!error && notify!=0 && notify!=1 && notify!=2 && notify!=4)error=-KERNEL_EINVAL;
-        if(!error && notify!=1 && (t->event.signal<=0 || t->event.signal>64))error=-KERNEL_EINVAL;
+        if(!error && notify!=1 && (t->event.signal<=0 || (unsigned)t->event.signal>KERNEL_SIGNAL_COUNT))error=-KERNEL_EINVAL;
         if(!error) {
             target=notify==4?process_find_identity_in(t->event.tid,KERNEL_PID_TID,process_pid_active(caller)):group;
             if(!target || target->group_leader!=group) {target=0;error=-KERNEL_EINVAL;}
@@ -596,6 +666,27 @@ void kernel_posix_timer_tai_changed(void)
 {
     reindex_wall_timers(1);
 }
+
+static struct kernel_posix_timer *parked_deliverable_locked(
+    struct kernel_posix_timer_registry *r, unsigned sig)
+{
+    struct timer_park_link *link = r->parked;
+    size_t offset = offsetof(struct kernel_posix_timer, park_all);
+    if (sig) {
+        struct kernel_avl_node *node = *parked_signal_slot(r, sig);
+        if (!node) return NULL;
+        link = signal_bucket_owner(node)->park_signal_first;
+        offset = offsetof(struct kernel_posix_timer, park_signal);
+    }
+    for (; link; link = link->next) {
+        struct kernel_posix_timer *t = (void *)((char *)link - offset);
+        if (!signal_timer_disposition_ignored_locked(t->recipient, t->event.notify == 4,
+                                                     (unsigned)t->event.signal))
+            return t;
+    }
+    return NULL;
+}
+
 void kernel_posix_timer_unignore(struct kernel_task *task,unsigned sig)
 {
     for(;;) {
@@ -603,11 +694,7 @@ void kernel_posix_timer_unignore(struct kernel_task *task,unsigned sig)
         {
             KERNEL_RAW_SCOPE(g,&kernel_wait_domain);
             struct kernel_posix_timer_registry *r=task->group_leader->posix_timers;
-            for(t=r?r->parked:0;t;t=t->park_next) {
-                unsigned signo=(unsigned)t->event.signal;
-                if((!sig || signo==sig) &&
-                   !signal_timer_disposition_ignored_locked(t->recipient,t->event.notify==4,signo))break;
-            }
+            t = r ? parked_deliverable_locked(r, sig) : NULL;
             if(!t)break;
             t->references++;unpark_locked(t);queue_locked(t,&cursor,&wake,0);
         }

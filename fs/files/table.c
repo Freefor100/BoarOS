@@ -315,7 +315,7 @@ static int description_in_domain(const struct kernel_files *files,
     const struct kernel_open_file_description *file)
 {
     if (!file) return 1;
-    if (file->heap != files->heap || file->ep_items || file->record_locks ||
+    if (file->heap != files->heap || kernel_open_file_has_epoll_watches(file) || file->record_locks ||
         file->device_opened || file->generated_ready) return 0;
     if (file->kind == KERNEL_OPEN_FILE_KIND_REGULAR)
         return !kernel_open_file_check_io_domain(file, files->heap, files->heap->page_allocator);

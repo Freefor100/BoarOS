@@ -222,23 +222,6 @@ static void epoll_index_remove(struct kernel_epoll *epoll, struct kernel_epoll_i
     item->index_parent = 0;
     epoll_index_balance(epoll, parent);
 }
-static struct kernel_epoll_item *epoll_index_first(struct kernel_epoll *epoll)
-{
-    struct kernel_epoll_item *item = epoll->items_root;
-    while (item && item->index_left) item = item->index_left;
-    return item;
-}
-static struct kernel_epoll_item *epoll_index_next(struct kernel_epoll_item *item)
-{
-    if (item->index_right) {
-        item = item->index_right;
-        while (item->index_left) item = item->index_left;
-        return item;
-    }
-    while (item->index_parent && item == item->index_parent->index_right) item = item->index_parent;
-    return item->index_parent;
-}
-
 int kernel_epoll_create(
     struct kernel_heap *heap,
     struct kernel_epoll **out_epoll)
@@ -290,8 +273,13 @@ static void epoll_item_unlink_and_destroy(struct epoll_state_guard *irq,
     epoll_remove_from_ready_list(epoll, item);
     epoll_remove_from_pending_list(epoll, item);
     epoll_index_remove(epoll, item);
+    if (target_file->kind == KERNEL_OPEN_FILE_KIND_EPOLL) {
+        if (item->nested_prev) item->nested_prev->nested_next = item->nested_next;
+        else epoll->nested_head = item->nested_next;
+        if (item->nested_next) item->nested_next->nested_prev = item->nested_prev;
+    }
     if (item->target_prev) item->target_prev->target_next = item->target_next;
-    else target_file->ep_items = item->target_next;
+    else __atomic_store_n(&target_file->ep_items, item->target_next, __ATOMIC_RELEASE);
     if (item->target_next) item->target_next->target_prev = item->target_prev;
     item->target_prev = item->target_next = 0;
     item->target_file = 0;
@@ -431,7 +419,7 @@ static int epoll_check_downward(
     int top = 0;
     int max_depth = 0;
 
-    stack[0].item = epoll_index_first(target_epoll);
+    stack[0].item = target_epoll->nested_head;
     stack[0].depth = 0;
 
     while (top >= 0) {
@@ -440,28 +428,15 @@ static int epoll_check_downward(
             top--;
             continue;
         }
-        stack[top].item = epoll_index_next(item);
-
-        if (item->target_file != 0 &&
-            kernel_open_file_kind(item->target_file) == KERNEL_OPEN_FILE_KIND_EPOLL &&
-            item->target_file->epoll != 0) {
-            struct kernel_epoll *child_ep = item->target_file->epoll;
-            if (child_ep == inserting_into) {
-                return -KERNEL_ELOOP;
-            }
-            int d = stack[top].depth + 1;
-            if (d > max_depth) {
-                max_depth = d;
-            }
-            if (d > (int)KERNEL_EPOLL_MAX_NESTS) {
-                return -KERNEL_ELOOP;
-            }
-            if (top + 1 < 8) {
-                top++;
-                stack[top].item = epoll_index_first(child_ep);
-                stack[top].depth = d;
-            }
-        }
+        stack[top].item = item->nested_next;
+        struct kernel_epoll *child_ep = item->target_file->epoll;
+        if (child_ep == inserting_into) return -KERNEL_ELOOP;
+        int depth = stack[top].depth + 1;
+        if (depth > (int)KERNEL_EPOLL_MAX_NESTS) return -KERNEL_ELOOP;
+        if (depth > max_depth) max_depth = depth;
+        top++;
+        stack[top].item = child_ep->nested_head;
+        stack[top].depth = depth;
     }
     *out_down_depth = max_depth;
     return 0;
@@ -548,7 +523,6 @@ enum kernel_files_status kernel_files_epoll_ctl(
     uint64_t data,
     int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
     struct kernel_open_file_description *epoll_file = 0;
     struct kernel_open_file_description *target_file = 0;
     struct kernel_epoll *epoll;
@@ -560,10 +534,13 @@ enum kernel_files_status kernel_files_epoll_ctl(
 
     pin_status = kernel_files_pin_epoll_control(files, epfd, fd, &epoll_file, &target_file, linux_result);
     if (pin_status != KERNEL_FILES_STATUS_OK || *linux_result) {
-        if (epoll_file) (void)kernel_open_file_release(&epoll_file);
+        if (epoll_file) return kernel_files_release_io(files, &epoll_file, pin_status);
         return pin_status;
     }
     epoll = epoll_file->epoll;
+    int nested = target_file->kind == KERNEL_OPEN_FILE_KIND_EPOLL;
+    KERNEL_SERVICE_SCOPE_IF(service, (nested && op != KERNEL_EPOLL_CTL_MOD) ||
+        (op != KERNEL_EPOLL_CTL_DEL && kernel_open_file_poll_requires_cpu0(target_file)));
 
     switch (op) {
     case KERNEL_EPOLL_CTL_ADD: {
@@ -573,7 +550,6 @@ enum kernel_files_status kernel_files_epoll_ctl(
         }
         /* 分配允许换任务；候选尚未发布，图与重复key必须在它之后检查。 */
         int socket_target = target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET;
-        int nested = target_file->kind == KERNEL_OPEN_FILE_KIND_EPOLL;
         item = NULL;
         if (socket_target && __atomic_load_n(&epoll->socket_spare,__ATOMIC_RELAXED))
             item = __atomic_exchange_n(&epoll->socket_spare,NULL,__ATOMIC_ACQUIRE);
@@ -598,6 +574,7 @@ enum kernel_files_status kernel_files_epoll_ctl(
             item->wait_node.readiness_mask = events | KERNEL_POLLERR | KERNEL_POLLHUP;
         int error = 0;
         if (nested) {
+            /* 嵌套连接的增删和最终关闭都在 CPU0，暂停抢占直至发布。 */
             kernel_preempt_disable();
             error = epoll_check_nesting(epoll, target_file->epoll);
         }
@@ -611,9 +588,14 @@ enum kernel_files_status kernel_files_epoll_ctl(
             break;
         }
         item->linked = 1;
+        if (nested) {
+            item->nested_next = epoll->nested_head;
+            if (item->nested_next) item->nested_next->nested_prev = item;
+            epoll->nested_head = item;
+        }
         item->target_next = target_file->ep_items;
         if (item->target_next) item->target_next->target_prev = item;
-        target_file->ep_items = item;
+        __atomic_store_n(&target_file->ep_items, item, __ATOMIC_RELEASE);
         /* The pinned socket owns a fixed wait queue. Subscribe before the
          * first readiness query instead of polling to discover the source. */
         if (socket_target) {
@@ -698,9 +680,9 @@ enum kernel_files_status kernel_files_epoll_ctl(
         break;
     }
 
-    (void)kernel_open_file_release(&target_file);
-    (void)kernel_open_file_release(&epoll_file);
-    return KERNEL_FILES_STATUS_OK;
+    enum kernel_files_status status = kernel_files_release_io(files, &target_file,
+        KERNEL_FILES_STATUS_OK);
+    return kernel_files_release_io(files, &epoll_file, status);
 }
 
 static int epoll_setup_sigmask(
