@@ -1743,7 +1743,7 @@ tcp_prepare_output_head(struct tcp_pcb *pcb, struct netif *netif, u16_t ipv4_mtu
 err_t
 tcp_output(struct tcp_pcb *pcb)
 {
-  struct tcp_seg *seg, *useg;
+  struct tcp_seg *seg, *tail;
   u32_t wnd, snd_nxt;
   err_t err;
   struct netif *netif;
@@ -1828,11 +1828,7 @@ tcp_output(struct tcp_pcb *pcb)
   /* Stop persist timer, above conditions are not active */
   pcb->persist_backoff = 0;
 
-  /* useg should point to last segment on unacked queue */
-  useg = pcb->unacked;
-  if (useg != NULL) {
-    for (; useg->next != NULL; useg = useg->next);
-  }
+  tail = pcb->unacked_tail;
   /* data available and window allows it to be sent? */
   while (seg != NULL && tcp_output_window_end(pcb, seg) <= wnd) {
     LWIP_ASSERT("RST not expected here!",
@@ -1911,30 +1907,19 @@ tcp_output(struct tcp_pcb *pcb)
       pcb->boaros_push_pending = 0;
     /* put segment on unacknowledged list if length > 0 */
     if (TCP_TCPLEN(seg) > 0) {
-      seg->next = NULL;
-      /* unacked list is empty? */
-      if (pcb->unacked == NULL) {
-        pcb->unacked = seg;
-        useg = seg;
-        /* unacked list is not empty? */
-      } else {
-        /* In the case of fast retransmit, the packet should not go to the tail
-         * of the unacked queue, but rather somewhere before it. We need to check for
-         * this case. -STJ Jul 27, 2004 */
-        if (TCP_SEQ_LT(lwip_ntohl(seg->tcphdr->seqno), lwip_ntohl(useg->tcphdr->seqno))) {
-          /* add segment to before tail of unacked list, keeping the list sorted */
-          struct tcp_seg **cur_seg = &(pcb->unacked);
-          while (*cur_seg &&
-                 TCP_SEQ_LT(lwip_ntohl((*cur_seg)->tcphdr->seqno), lwip_ntohl(seg->tcphdr->seqno))) {
-            cur_seg = &((*cur_seg)->next );
-          }
-          seg->next = (*cur_seg);
-          (*cur_seg) = seg;
-        } else {
-          /* add segment to tail of unacked list */
-          useg->next = seg;
-          useg = useg->next;
+      if (tail && TCP_SEQ_LT(lwip_ntohl(seg->tcphdr->seqno), lwip_ntohl(tail->tcphdr->seqno))) {
+        /* A fast retransmit inserts an older segment in sequence order. */
+        struct tcp_seg **link = &pcb->unacked;
+        while (TCP_SEQ_LT(lwip_ntohl((*link)->tcphdr->seqno), lwip_ntohl(seg->tcphdr->seqno))) {
+          link = &(*link)->next;
         }
+        seg->next = *link;
+        *link = seg;
+      } else {
+        seg->next = NULL;
+        if (tail) tail->next = seg;
+        else pcb->unacked = seg;
+        pcb->unacked_tail = tail = seg;
       }
       /* do not queue empty segments on the unacked list */
     } else {
@@ -2235,6 +2220,7 @@ tcp_rexmit_rto_prepare(struct tcp_pcb *pcb)
   pcb->unsent = pcb->unacked;
   /* unacked queue is now empty */
   pcb->unacked = NULL;
+  pcb->unacked_tail = NULL;
 
   /* Mark RTO in-progress */
   tcp_set_flags(pcb, TF_RTO);
@@ -2318,6 +2304,7 @@ tcp_rexmit(struct tcp_pcb *pcb)
   /* Move the first unacked segment to the unsent queue */
   /* Keep the unsent queue sorted. */
   pcb->unacked = seg->next;
+  if (!pcb->unacked) pcb->unacked_tail = NULL;
 
   cur_seg = &(pcb->unsent);
   while (*cur_seg &&
