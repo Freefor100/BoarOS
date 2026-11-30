@@ -530,7 +530,7 @@ unsigned virtio_net_loan_count(const struct virtio_net_device *device)
 void virtio_net_release(struct virtio_net_device *device, unsigned buffer)
 {
     CHECK(!kernel_cpu_current()->raw_locks && device->loaned == 2U-buffer);
-    CHECK(buffer<2 && !!caller_owns_protocol()==(buffer==1));
+    CHECK(buffer<2 && !!caller_owns_protocol()==(buffer==1 && !boaros_lwip_parallel_enabled()));
     --device->loaned;
 }
 int virtio_net_send_segments(struct virtio_net_device *device,
@@ -7142,6 +7142,27 @@ static void parallel_receive_retirement(void)
     CHECK(kernel_socket_finish_read(&request,0)==sizeof(input) && !socket->retired_head);
 
     ip_addr_t source; IP_ADDR4(&source,10,77,0,1);
+    for (unsigned shared = 0; shared < 2; shared++) {
+        struct virtio_net_device device = {.loaned=1};
+        struct network_rx loan = {.custom.custom_free_function=rx_free, .device=&device, .buffer=1};
+        kernel_socket_protocol_enter(&scope);
+        payload = pbuf_alloced_custom(PBUF_RAW, sizeof(input), PBUF_REF, &loan.custom, input, sizeof(input));
+        CHECK(payload);
+        if (shared) pbuf_ref(payload);
+        udp_received(socket,socket->udp,payload,&source,18000);
+        kernel_socket_protocol_leave(&scope);
+        CHECK(kernel_socket_reserve_read(socket,NULL,&request,&pin,sizeof(input),0,NULL)==sizeof(input));
+        kernel_socket_copy_read(&request,0,output,sizeof(output));
+        CHECK(kernel_socket_finish_read(&request,0)==sizeof(input) && !memcmp(input,output,sizeof(input)));
+        CHECK(device.loaned==shared && !!socket->retired_head==(int)shared);
+        if (shared) {
+            kernel_socket_protocol_enter(&scope);
+            retire_received(socket);
+            kernel_socket_protocol_leave(&scope);
+            CHECK(device.loaned==1 && pbuf_free(payload)==1);
+        }
+        CHECK(!device.loaned && !socket->retired_head);
+    }
     struct pbuf_custom last={.custom_free_function=retired_payload_free};
     unsigned char last_input[]={'t','a','i','l'};
     kernel_socket_protocol_enter(&scope);

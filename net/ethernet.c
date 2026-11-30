@@ -84,6 +84,14 @@ int kernel_network_virtio_rx_owned(const struct pbuf *p)
         __atomic_load_n(&p->ref,__ATOMIC_ACQUIRE)==1 &&
         __atomic_load_n(&p->storage_refs,__ATOMIC_ACQUIRE)==1;
 }
+#if BOAROS_USER_SMP
+void kernel_network_virtio_rx_release_owned(struct pbuf *p)
+{
+    p->ref = 0;
+    p->storage_refs = 0;
+    rx_free(p);
+}
+#endif
 static int copy_pbuf(const void *context, void *destination, uint32_t length)
 { return pbuf_copy_partial(context, destination, (u16_t)length, 0) == length; }
 static int copy_frame(const void *context, void *destination, uint32_t length)

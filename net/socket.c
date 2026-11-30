@@ -5300,6 +5300,11 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         int parallel = boaros_lwip_parallel_enabled();
         int empty_external_queue = request->datagram && !socket->packets_head &&
             retired && !retired->loopback;
+#if BOAROS_USER_SMP
+        int release_owned_loan = parallel && has_udp_return && !udp_loopback &&
+            kernel_network_virtio_rx_owned(retired->payload);
+        if (release_owned_loan) empty_external_queue = 0;
+#endif
         if (retired && (empty_external_queue ||
             (!parallel && !(has_udp_return && !udp_loopback &&
                 kernel_network_virtio_rx_owned(retired->payload))))) {
@@ -5366,7 +5371,11 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
             }
             socket_state_release(&scope);
             if (reuse_payload) {
-                pbuf_free(reuse_payload);
+#if BOAROS_USER_SMP
+                if (release_owned_loan) kernel_network_virtio_rx_release_owned(reuse_payload);
+                else
+#endif
+                    pbuf_free(reuse_payload);
                 receive_capacity();
             } else release_inet_packets(socket,retired);
             retired=NULL;
