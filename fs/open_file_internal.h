@@ -93,6 +93,8 @@ struct kernel_open_file_description {
     struct kernel_vfs_path *mapping_path; /* Visible name of an internal backing description. */
 };
 enum { KERNEL_READ_RANDOM=1, KERNEL_READ_SEQUENTIAL=2, KERNEL_READ_NOREUSE=4 };
+static inline int kernel_open_file_has_epoll_watches(const struct kernel_open_file_description *file)
+{ return __atomic_load_n(&file->ep_items, __ATOMIC_ACQUIRE) != 0; }
 static inline int kernel_open_file_read_no_reuse(const struct kernel_open_file_description *file)
 { return !!(__atomic_load_n(&file->read_advice,__ATOMIC_RELAXED)&KERNEL_READ_NOREUSE); }
 struct kernel_flock_identity *kernel_open_file_flock_identity(

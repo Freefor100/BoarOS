@@ -102,7 +102,7 @@ flowchart LR
   - 显式撤销套接字监视后，每个 `epoll` 实例最多保留一个已摘除的监视项。等待队列中在途的通知和事件扫描引用全部结束后，后续登记才能复用这块存储。关闭 `epoll` 实例时归还保留项。
   - 每个 `epoll` 实例（`struct kernel_epoll`）用 **AVL 平衡树 `items_root`** 按 `(target_fd, target_file)` 索引所有注册监视项，通过独立的 `ready_head` 就绪链表实现 O(1) 收集活跃事件，避免随总监视数线性扫描；
   - 完整支持 **水平触发（LT）**、**边缘触发（`EPOLLET`，仅在状态新变就绪时交付一次）**、**单次触发（`EPOLLONESHOT`，交付一次后自动解除激活直至重新 `MOD`）** 与 **防惊群唤醒（`EPOLLEXCLUSIVE`）**；
-  - **环形嵌套深度检查（`epoll_check_nesting`）**：当把一个 `epoll` 描述符加入另一个 `epoll` 时，双向遍历上下游有向图，拒绝成环或嵌套深度超过 **4 层**（`KERNEL_EPOLL_MAX_NESTS = 4`）的请求并返回 `-ELOOP`。
+  - 普通监视项的增删和兴趣掩码修改在调用核执行。需要设备服务的就绪查询仍在第 0 号逻辑处理器（CPU0）执行。嵌套 `epoll` 的连接发布与拆除由 CPU0 串行处理。`epoll_check_nesting` 沿专用的嵌套出边与文件上的反向登记双向遍历，拒绝成环或嵌套深度超过 **4 层**的请求并返回 `ELOOP`。管道、套接字和其他普通监视项的增删无需参与拓扑遍历。
 
 ### 5.2 `eventfd`、`timerfd` 与 `signalfd`
 

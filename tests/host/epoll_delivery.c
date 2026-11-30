@@ -91,6 +91,8 @@ enum kernel_open_file_kind kernel_open_file_kind(const struct kernel_open_file_d
 { return f->kind; }
 int kernel_open_file_supports_epoll(const struct kernel_open_file_description *f)
 { return f != NULL; }
+int kernel_open_file_poll_requires_cpu0(const struct kernel_open_file_description *f)
+{ return f->kind==KERNEL_OPEN_FILE_KIND_CONSOLE; }
 enum kernel_open_file_status kernel_open_file_acquire(struct kernel_open_file_description *f)
 { CHECK(f);if(!f->references || f->references==UINT32_MAX)return KERNEL_OPEN_FILE_STATUS_STATE;f->references++;return KERNEL_OPEN_FILE_STATUS_OK; }
 enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_description **p)
@@ -103,6 +105,12 @@ enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_de
         if(f->kind==KERNEL_OPEN_FILE_KIND_EPOLL) CHECK(kernel_epoll_destroy(f->epoll)==KERNEL_FILES_STATUS_OK);
     }
     return KERNEL_OPEN_FILE_STATUS_OK;
+}
+enum kernel_files_status kernel_files_release_io(struct kernel_files *f,
+    struct kernel_open_file_description **owner, enum kernel_files_status status)
+{
+    CHECK(f==&files && kernel_open_file_release(owner)==KERNEL_OPEN_FILE_STATUS_OK);
+    return status;
 }
 enum kernel_files_status kernel_files_pin_data(struct kernel_files *f,int64_t fd,
     struct kernel_open_file_description **p,int64_t *result)
@@ -769,8 +777,12 @@ int main(int argc, char **argv)
     close_with_borrowed_callback();
     epoll_single_waiter();
     retiring_target();
-    setup(0);struct linux_epoll_event local_event;unsigned services=service_entries;
-    CHECK(wait_events(&local_event,1)==1 && service_entries==services);
+    unsigned services=service_entries;
+    setup(0);struct linux_epoll_event local_event;
+    CHECK(wait_events(&local_event,1)==1);
+    control(KERNEL_EPOLL_CTL_MOD,0,42);
+    control(KERNEL_EPOLL_CTL_DEL,0,0);
+    CHECK(service_entries==services);
     teardown();
 
     if(argc>1 && !strcmp(argv[1],"query-overlap")) { overlapping_observers(); return 0; }

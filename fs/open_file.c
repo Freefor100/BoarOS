@@ -1142,23 +1142,25 @@ static void close_cpu0(void *argument)
 
 static int close_is_local(const struct kernel_open_file_description *file)
 {
-    if (file->kind == KERNEL_OPEN_FILE_KIND_SECRETMEM) return !file->ep_items;
+    if (file->kind == KERNEL_OPEN_FILE_KIND_SECRETMEM) return !kernel_open_file_has_epoll_watches(file);
     if(file->mount_tree || file->ipc_proc_namespace || (file->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE &&
         kernel_namespace_file(file)->type!=KERNEL_NS_UTS))return 0;
-    if(file->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE)return !file->ep_items;
+    if(file->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE)return !kernel_open_file_has_epoll_watches(file);
     if(file->kind==KERNEL_OPEN_FILE_KIND_MQUEUE)return 1;
-    if(file->kind==KERNEL_OPEN_FILE_KIND_INOTIFY || file->kind==KERNEL_OPEN_FILE_KIND_BPF)return !file->ep_items;
+    if(file->kind==KERNEL_OPEN_FILE_KIND_INOTIFY || file->kind==KERNEL_OPEN_FILE_KIND_BPF)return !kernel_open_file_has_epoll_watches(file);
     if (file->vfs_closed) return 1;
     if (file->file.mount && !kernel_vfs_namespace_requires_cpu0(file->file.mount) &&
         (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR || file->kind==KERNEL_OPEN_FILE_KIND_DIRECTORY ||
-         file->kind==KERNEL_OPEN_FILE_KIND_PATH) && !file->ep_items && !file->device_opened &&
+         file->kind==KERNEL_OPEN_FILE_KIND_PATH) && !file->device_opened &&
+        !kernel_open_file_has_epoll_watches(file) &&
         !file->record_locks && !file->generated_ready) return 1;
     /* 无观察者的匿名端点由最后OFD owner就地结束，通知和等待借用
      * 沿管道短保护归还；有epoll登记或FIFO节点时继续走所属清理路径。 */
     if ((file->kind==KERNEL_OPEN_FILE_KIND_EVENTFD || file->kind==KERNEL_OPEN_FILE_KIND_TIMERFD ||
-         file->kind==KERNEL_OPEN_FILE_KIND_SIGNALFD || file->kind==KERNEL_OPEN_FILE_KIND_PIDFD) && !file->ep_items) return 1;
+         file->kind==KERNEL_OPEN_FILE_KIND_SIGNALFD || file->kind==KERNEL_OPEN_FILE_KIND_PIDFD) &&
+        !kernel_open_file_has_epoll_watches(file)) return 1;
     return file->kind==KERNEL_OPEN_FILE_KIND_PIPE && file->pipe && !file->pipe->fifo_node &&
-        !file->file.private_data && !file->ep_items && !file->device_opened &&
+        !file->file.private_data && !file->device_opened && !kernel_open_file_has_epoll_watches(file) &&
         !file->record_locks && !file->generated_ready;
 }
 static enum kernel_open_file_status finish_close(struct kernel_open_file_description **owner,
@@ -1184,7 +1186,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
         if (file->device->release) file->device->release(file->device_instance);
         file->device_instance = 0;
     }
-    if (file->ep_items != 0) {
+    if (kernel_open_file_has_epoll_watches(file)) {
         kernel_epoll_notify_file_release(file);
     }
     if (file->generated_ready) kernel_open_file_reset_generated(file);
@@ -1595,7 +1597,7 @@ enum kernel_open_file_status kernel_open_file_check_io_domain(
     const struct physical_page_allocator *allocator)
 {
     if (!open_file_live(file) || file->kind!=KERNEL_OPEN_FILE_KIND_REGULAR || file->heap!=heap ||
-        file->ep_items || file->record_locks || file->device_opened || file->generated_ready)
+        kernel_open_file_has_epoll_watches(file) || file->record_locks || file->device_opened || file->generated_ready)
         return KERNEL_OPEN_FILE_STATUS_STATE;
     struct kernel_vfs_node *node=kernel_open_file_node(file);
     int error=kernel_vfs_check_io_domain(node,heap,allocator);
