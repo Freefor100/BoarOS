@@ -91,6 +91,16 @@ void kernel_network_virtio_rx_release_owned(struct pbuf *p)
     p->storage_refs = 0;
     rx_free(p);
 }
+int kernel_network_virtio_rx_release_owned_quiet(struct pbuf *p)
+{
+    struct network_rx *r = (void *)p;
+    p->ref = 0;
+    p->storage_refs = 0;
+    if (virtio_net_release_quiet(r->device, r->buffer)) return 1;
+    p->ref = 1;
+    p->storage_refs = 1;
+    return 0;
+}
 #endif
 static int copy_pbuf(const void *context, void *destination, uint32_t length)
 { return pbuf_copy_partial(context, destination, (u16_t)length, 0) == length; }

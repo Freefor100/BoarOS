@@ -13,6 +13,7 @@ int kernel_network_virtio_rx_owned(const struct pbuf *);
 #if BOAROS_USER_SMP
 /* The caller just removed the exclusive buffer from its visible queue. */
 void kernel_network_virtio_rx_release_owned(struct pbuf *);
+int kernel_network_virtio_rx_release_owned_quiet(struct pbuf *);
 #endif
 /* Device/transport are borrowed from platform; stop joins worker and returns
  * all loans/TX references, then platform may destroy hardware. NULL is timer-only. */

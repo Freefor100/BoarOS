@@ -397,6 +397,8 @@ static void test_loan_budget(unsigned version)
     assert(riscv_virtio_mmio_net_receive(&d, &frame) == 1);
     assert(riscv_virtio_mmio_net_lend(&d, frame.buffer) == -KERNEL_EAGAIN);
     unsigned wakes = queue_wakes;
+    assert(!virtio_net_release_quiet(&d, frame.buffer));
+    assert(queue_wakes == wakes && d.loaned == 32);
     riscv_virtio_mmio_net_release(&d, frame.buffer);
     assert(queue_wakes == wakes + 1 && virtio_net_get_progress(&d).rx_refill_pending);
     for (unsigned i = 0; i < 2; i++) {
@@ -1131,7 +1133,10 @@ static void test_interrupt_poll_turn(unsigned version)
     assert(!virtio_net_poll_service(&d) && d.polling);
     struct virtio_net_frame frame;
     assert(virtio_net_receive(&d, &frame) && !memcmp(frame.data, "first", 5));
-    virtio_net_release(&d, frame.buffer);
+    assert(!virtio_net_lend(&d, frame.buffer));
+    unsigned wakes = queue_wakes;
+    assert(virtio_net_release_quiet(&d, frame.buffer));
+    assert(!d.loaned && queue_wakes == wakes);
     assert(virtio_net_receive(&d, &frame) && !memcmp(frame.data, "quiet", 5));
     virtio_net_release(&d, frame.buffer);
 

@@ -11,6 +11,7 @@ EXCLUDED(kernel_network_send_frame)
 EXCLUDED(kernel_network_virtio_rx_owned)
 #if BOAROS_USER_SMP
 EXCLUDED(kernel_network_virtio_rx_release_owned)
+EXCLUDED(kernel_network_virtio_rx_release_owned_quiet)
 #endif
 EXCLUDED(kernel_epoll_create)
 EXCLUDED(kernel_socket_copy_read)

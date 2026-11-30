@@ -5265,6 +5265,9 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
     uint32_t bytes = user_fault && !request->datagram ? request->completed_bytes : request->bytes;
     uint32_t remaining = bytes, charge = bytes;
     struct socket_packet *retired = 0, *tail = 0;
+#if BOAROS_USER_SMP
+    int loan_returned = 0;
+#endif
     struct kernel_socket *released_sender = NULL;
     if (request->datagram) {
         charge = packet_available(socket->packets_head);
@@ -5416,17 +5419,26 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
                 udp_recycle_locked(socket,retired);
                 retired=NULL;
             }
-            socket_state_release(&scope);
-            if (reuse_payload) {
+            /* The endpoint ranks before the device lock. A quiet return
+             * publishes no wait callbacks while the endpoint is held. */
 #if BOAROS_USER_SMP
-                if (release_owned_loan) kernel_network_virtio_rx_release_owned(reuse_payload);
-                else
+            loan_returned = reuse_payload && release_owned_loan &&
+                kernel_network_virtio_rx_release_owned_quiet(reuse_payload);
+            if (!loan_returned)
 #endif
-                    pbuf_free(reuse_payload);
-                receive_capacity();
-            } else release_inet_packets(socket,retired);
+            {
+                socket_state_release(&scope);
+                if (reuse_payload) {
+#if BOAROS_USER_SMP
+                    if (release_owned_loan) kernel_network_virtio_rx_release_owned(reuse_payload);
+                    else
+#endif
+                        pbuf_free(reuse_payload);
+                    receive_capacity();
+                } else release_inet_packets(socket,retired);
+                socket_state_acquire_lock(&scope,socket_endpoint_lock(socket));
+            }
             retired=NULL;
-            socket_state_acquire_lock(&scope,socket_endpoint_lock(socket));
         }
     }
     socket->read_request = 0;
@@ -5449,6 +5461,9 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         if (peek) request->peek_offset += delivered;
     }
     socket_state_release(&scope);
+#if BOAROS_USER_SMP
+    if (loan_returned) receive_capacity();
+#endif
     /* STREAM在载荷actor失败前已经捕获凭据；零字节recv也可接收rights。 */
     if(received && (!message || (!unix_stream &&
         ((user_fault && (peek || request->datagram || !bytes)) || (!bytes && !request->datagram))))) {
