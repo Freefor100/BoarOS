@@ -28,8 +28,20 @@ static void shared_payload_cases(void)
     for (u16_t i = 0; i < view->tot_len; i++) assert(pbuf_get_at(view, i) == (u8_t)(i + 20));
     for (u16_t i = 20; i < retransmit->tot_len; i++) assert(pbuf_get_at(retransmit, i) == (u8_t)i);
     pbuf_free(view);
-    pbuf_free(retransmit);
+    assert(pbuf_free(retransmit) == 3);
     assert(lwip_stats.mem.used == before);
+
+    /* Dropping a private header cannot consume a separately retained view. */
+    source = pbuf_alloc(PBUF_RAW, 96, PBUF_RAM);
+    assert(source);
+    pbuf_put_at(source, 20, 0xa5);
+    view = pbuf_clone_shared(PBUF_RAW, source, 20);
+    assert(view && view->next && !view->next->next);
+    struct pbuf *payload = view->next;
+    pbuf_ref(payload);
+    assert(pbuf_free(source) == 1 && pbuf_free(view) == 1);
+    assert(payload->ref == 1 && pbuf_get_at(payload, 0) == 0xa5);
+    assert(pbuf_free(payload) == 1 && lwip_stats.mem.used == before);
 
     /* External storage may change immediately after the sender is finished. */
     unsigned char external[128];
