@@ -109,11 +109,51 @@ static void note_tx_free(struct virtio_net_device *d, unsigned b, uint64_t now)
     d->tx_free_time[b] = now; d->tx_free_valid |= bit;
 }
 #endif
+static unsigned tx_take_slot(struct virtio_net_device *d)
+{
+    unsigned b = first_tx_slot(d->tx_available);
+    d->tx_available &= ~(UINT64_C(1) << b);
+    return b;
+}
+static void tx_queue_slot(struct virtio_net_device *d, unsigned b)
+{
+    d->tx_state[b] = TX_PENDING;
+    d->tx_pending[(d->tx_head + d->tx_count++) % VIRTIO_NET_BUFFERS] = (uint16_t)b;
+}
+static void tx_fill_segments(struct virtio_net_device *d, unsigned b,
+    const struct virtio_net_tx_segment *segments, unsigned count, void *owner)
+{
+    unsigned h = header(d);
+    memset(tx_data(d, b), 0, h);
+    struct virtio_descriptor *table = (void *)((char *)d->tx_memory +
+        b * VIRTIO_NET_BUFFER_SIZE + VIRTIO_NET_TX_TABLE_OFFSET);
+    table[0] = (struct virtio_descriptor){d->tx_phys + b * VIRTIO_NET_BUFFER_SIZE +
+        tx_padding(d), h, 1U, 1U};
+    for (unsigned i = 0; i < count; i++)
+        table[1 + i] = (struct virtio_descriptor){segments[i].physical_address,
+            segments[i].length, i + 1U < count ? 1U : 0U, (uint16_t)(i + 2U)};
+    d->tx_table[b] = (uint16_t)((count + 1U) * 16U);
+    d->tx_owner[b] = owner;
+}
+static void tx_fill_deferred(struct virtio_net_device *d)
+{
+    while (d->tx_deferred_count && d->tx_available) {
+        struct virtio_net_deferred_tx *next =
+            &d->tx_deferred[d->tx_deferred_head++ % VIRTIO_NET_TX_DEFERRED_SIZE];
+        d->tx_deferred_count--;
+        unsigned b = tx_take_slot(d);
+        tx_fill_segments(d, b, next->segments, next->count, next->owner);
+        next->owner = NULL;
+        tx_queue_slot(d, b);
+    }
+}
 static void flush_tx(struct virtio_net_device *d)
 {
+    if (d->failed || d->stopping || !d->configured) return;
+    if (d->tx_deferred_count) tx_fill_deferred(d);
     unsigned submitted = 0;
     uint64_t mask = tx_descriptor_mask(d);
-    while (!d->failed && !d->stopping && d->configured && d->tx_count && d->tx_posted != mask) {
+    while (d->tx_count && d->tx_posted != mask) {
         unsigned id = first_tx_slot(mask & ~d->tx_posted);
         unsigned b = d->tx_pending[d->tx_head++ % 64];
         d->tx_count--;
@@ -182,7 +222,8 @@ static void report_failure(struct virtio_net_device *d)
         report.status = rd(d, VIRTIO_REG_STATUS); report.irq = d->irq_source;
         report.posted = q ? d->tx_posted : d->rx_posted;
         report.available = d->split[q].next_available; report.consumed = d->split[q].last_used;
-        report.loaned = d->loaned; report.ready = d->ready_count; report.pending = d->tx_count;
+        report.loaned = d->loaned; report.ready = d->ready_count;
+        report.pending = d->tx_count + d->tx_deferred_count;
         report.done = d->tx_retired_count + d->tx_done_count; report.used = d->split[q].used->index;
         report.avail_rx = d->split[0].next_available; report.avail_tx = d->split[1].next_available;
         report.configured = d->configured; report.link = d->link_up;
@@ -583,7 +624,8 @@ static int tx_slot(struct virtio_net_device *d, int *notify, int deferred)
     uint64_t slots = d->tx_available;
     /* The first reservation and every publication sample device status.
      * Reservations in between only fill private slots under this lock. */
-    if (!d->tx_count || tx_publish_due(d->tx_count + 1, slots & (slots - 1), deferred))
+    if (d->tx_deferred_count || !d->tx_count ||
+        tx_publish_due(d->tx_count + 1, slots & (slots - 1), deferred))
         check_status(d);
     *notify = !failed && d->failed;
     int status = tx_status(d);
@@ -593,19 +635,18 @@ static int tx_slot(struct virtio_net_device *d, int *notify, int deferred)
          * once before returning EAGAIN in case the device just made progress. */
         *notify = harvest(d);
         if (d->failed) return -KERNEL_EIO;
-        if (!d->tx_available) {
-            COST_ADD(NET_TX_NOSLOT, 1);
-            return -KERNEL_EAGAIN;
-        }
     }
-    unsigned slot = first_tx_slot(d->tx_available);
-    d->tx_available &= ~(UINT64_C(1) << slot);
-    return (int)slot;
+    /* Claim completed slots for earlier accepted frames first. */
+    if (d->tx_deferred_count && d->tx_available) flush_tx(d);
+    if (!d->tx_available) {
+        COST_ADD(NET_TX_NOSLOT, 1);
+        return -KERNEL_EAGAIN;
+    }
+    return (int)tx_take_slot(d);
 }
 static void tx_publish(struct virtio_net_device *d, unsigned b, uint32_t size, int more)
 {
-    d->tx_state[b] = TX_PENDING;
-    d->tx_pending[(d->tx_head + d->tx_count++) % VIRTIO_NET_BUFFERS] = (uint16_t)b;
+    tx_queue_slot(d, b);
     d->statistics.tx_packets++; d->statistics.tx_bytes += size;
     /* Keep the first packets flowing in long batches and alongside senders
      * that are waiting for queue capacity. */
@@ -617,7 +658,8 @@ void virtio_net_tx_flush(struct virtio_net_device *d)
     int failed;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        if (!d->tx_count || d->tx_posted == tx_descriptor_mask(d) || d->failed ||
+        if ((!d->tx_count && !(d->tx_deferred_count && d->tx_available)) ||
+            d->tx_posted == tx_descriptor_mask(d) || d->failed ||
             d->stopping || !d->configured) return;
         /* This batch can reach the device long after its slots were reserved. */
         check_status(d);
@@ -687,20 +729,25 @@ int virtio_net_send_segments(struct virtio_net_device *d,
         slot = tx_slot(d, &notify, more);
         if (slot >= 0) {
             unsigned b = (unsigned)slot;
-            unsigned h = header(d);
-            memset(tx_data(d, b), 0, h);
-            struct virtio_descriptor *table = (void *)((char *)d->tx_memory +
-                b * VIRTIO_NET_BUFFER_SIZE + VIRTIO_NET_TX_TABLE_OFFSET);
-            table[0] = (struct virtio_descriptor){ d->tx_phys + b * VIRTIO_NET_BUFFER_SIZE +
-                tx_padding(d), h, 1U, 1U };
-            for (unsigned i = 0; i < count; i++) {
-                table[1 + i] = (struct virtio_descriptor){ segments[i].physical_address,
-                    segments[i].length, i + 1U < count ? 1U : 0U, (uint16_t)(i + 2U) };
-            }
-            d->tx_table[b] = (uint16_t)((count + 1U) * 16U);
-            d->tx_owner[b] = owner;
+            tx_fill_segments(d, b, segments, count, owner);
             d->statistics.tx_sg_packets++;
             tx_publish(d, b, (uint32_t)total, more);
+        } else if (slot == -KERNEL_EAGAIN && owner &&
+                   d->tx_deferred_count < VIRTIO_NET_TX_DEFERRED_SIZE &&
+                   (d->tx_deferred_count || !d->tx_done_count)) {
+            /* If there is no backlog, let the caller reclaim known
+             * completions before holding more live packet references. */
+            unsigned index = (d->tx_deferred_head + d->tx_deferred_count++) % VIRTIO_NET_TX_DEFERRED_SIZE;
+            struct virtio_net_deferred_tx *queued = &d->tx_deferred[index];
+            memcpy(queued->segments, segments, count * sizeof(*segments));
+            queued->count = count;
+            queued->owner = owner;
+            if (d->tx_deferred_count > d->statistics.tx_deferred_peak)
+                d->statistics.tx_deferred_peak = d->tx_deferred_count;
+            d->statistics.tx_sg_packets++;
+            d->statistics.tx_packets++;
+            d->statistics.tx_bytes += total;
+            slot = 0;
         }
     }
     if (notify) {
@@ -762,7 +809,7 @@ unsigned virtio_net_tx_release(struct virtio_net_device *d,
     void (*release)(void *const *owners, unsigned count), int abandon)
 {
     if (!d || !release) return 0;
-    void *owners[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE];
+    void *owners[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE + VIRTIO_NET_TX_DEFERRED_SIZE];
     unsigned released = 0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
@@ -784,6 +831,14 @@ unsigned virtio_net_tx_release(struct virtio_net_device *d,
             owners[released++]=tx_detach_owner(d,b);
         }
         if (abandon) {
+            while (d->tx_deferred_count) {
+                struct virtio_net_deferred_tx *queued =
+                    &d->tx_deferred[d->tx_deferred_head++ % VIRTIO_NET_TX_DEFERRED_SIZE];
+                owners[released++] = queued->owner;
+                queued->owner = NULL;
+                d->tx_deferred_count--;
+            }
+            d->tx_deferred_head = 0;
             d->tx_head = d->tx_count = d->tx_done_head = d->tx_done_count = 0;
             d->tx_retired_head = 0;
         }
@@ -827,7 +882,7 @@ int virtio_net_stop(struct virtio_net_device *d)
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         /* DMA stop does not revoke a CPU copy, RX lease or protocol reference. */
-        if (d->loaned || d->tx_retired_count) return -KERNEL_EBUSY;
+        if (d->loaned || d->tx_retired_count || d->tx_deferred_count) return -KERNEL_EBUSY;
         for (unsigned i = 0; i < 64; i++)
             if (d->rx_state[i] == RX_CPU || d->tx_state[i] == TX_FILLING || d->tx_owner[i])
                 return -KERNEL_EBUSY;

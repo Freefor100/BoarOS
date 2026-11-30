@@ -105,7 +105,8 @@ static void model_extra_free(uint64_t phys)
         if (memory[i].data && memory[i].phys == phys) { free(memory[i].data); memory[i].data = 0; return; }
     assert(0);
 }
-static void *released_owner[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE];
+static void *released_owner[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE +
+                            VIRTIO_NET_TX_DEFERRED_SIZE];
 static unsigned released_count, release_batches;
 static void collect_owner(void *const *owners, unsigned count)
 {
@@ -874,6 +875,8 @@ static void test_tx_retirement_pressure(unsigned version)
     assert(d.tx_retired_count == VIRTIO_NET_TX_RETIRE_SIZE && d.tx_done_count == VIRTIO_NET_BUFFERS);
     assert(virtio_net_get_progress(&d).tx_done_count == COUNT);
     assert(virtio_net_send(&d,"x",1)==-KERNEL_EAGAIN);
+    assert(virtio_net_send_segments(&d, &segment, 1, &owners[0], 0)==-KERNEL_EAGAIN);
+    assert(!d.tx_deferred_count);
     released_count = release_batches = 0;
     assert(virtio_net_tx_reclaim(&d, collect_owner));
     assert(released_count==8 && release_batches==1 && d.tx_capacity_generation==VIRTIO_NET_TX_RETIRE_SIZE+8);
@@ -891,6 +894,58 @@ static void test_tx_retirement_pressure(unsigned version)
     stop(&d);
     model_extra_free(phys);
     printf("PASS: VirtIO-net v%u reuses completed slots with bounded callback backlog\n", version);
+}
+
+static void test_tx_deferred(unsigned version, unsigned tx_size)
+{
+    struct riscv_virtio_mmio_net d;
+    start_with_tx_limit(version, &d, tx_size);
+    enum { COUNT = VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_DEFERRED_SIZE };
+    uint64_t phys;
+    unsigned char *bytes = model_extra_memory(&phys);
+    for (unsigned i = 0; i < COUNT; i++) {
+        bytes[i] = (unsigned char)i;
+        struct riscv_net_tx_segment segment = {phys+i, 1};
+        assert(!virtio_net_send_segments(&d, &segment, 1, bytes+i, 0));
+    }
+    assert(queues[1].pending_count == tx_size);
+    assert(d.tx_count == VIRTIO_NET_BUFFERS - tx_size && d.tx_deferred_count == VIRTIO_NET_TX_DEFERRED_SIZE);
+    assert(d.statistics.tx_packets == COUNT && d.statistics.tx_sg_packets == COUNT);
+    struct riscv_net_tx_segment overflow = {phys, 1};
+    assert(virtio_net_send_segments(&d, &overflow, 1, bytes, 0) == -KERNEL_EAGAIN);
+    assert(virtio_net_send(&d, "x", 1) == -KERNEL_EAGAIN);
+
+    complete(1, next_head(1), 0, 0);
+    assert(!virtio_net_service(&d));
+    assert(queues[1].pending_count == tx_size && d.tx_deferred_count == VIRTIO_NET_TX_DEFERRED_SIZE - 1);
+    unsigned last = queues[1].pending[tx_size - 1];
+    struct wire_descriptor desc = descriptor(1, last);
+    assert(desc.flags == 4 && resolve(desc.address));
+    assert(read64((char *)resolve(desc.address) + 16) == phys+tx_size);
+    assert(d.statistics.tx_packets == COUNT && d.statistics.tx_sg_packets == COUNT);
+    assert(d.statistics.tx_deferred_peak == VIRTIO_NET_TX_DEFERRED_SIZE);
+
+    complete(1, next_head(1), 0, 0);
+    struct riscv_net_tx_segment following = {phys+COUNT, 1};
+    bytes[COUNT] = COUNT;
+    assert(!virtio_net_send_segments(&d, &following, 1, bytes+COUNT, 0));
+    assert(queues[1].pending_count == tx_size && d.tx_deferred_count == VIRTIO_NET_TX_DEFERRED_SIZE - 1);
+    desc = descriptor(1, queues[1].pending[tx_size - 1]);
+    assert(read64((char *)resolve(desc.address) + 16) == phys+tx_size+1);
+
+    assert(virtio_net_stop(&d) == -KERNEL_EBUSY);
+    released_count = release_batches = 0;
+    assert(virtio_net_tx_release(&d, collect_owner, 1) == COUNT+1 && release_batches == 1);
+    unsigned seen[COUNT+1] = {0};
+    for (unsigned i = 0; i < released_count; i++) {
+        ptrdiff_t offset = (unsigned char *)released_owner[i] - bytes;
+        assert(offset >= 0 && offset <= COUNT && !seen[offset]++);
+    }
+    assert(!virtio_net_tx_release(&d, collect_owner, 1));
+    stop(&d);
+    model_extra_free(phys);
+    printf("PASS: VirtIO-net v%u %u-deep TX preserves deferred FIFO and returns all owners on reset\n",
+           version, tx_size);
 }
 
 struct tx_release_probe {
@@ -1172,6 +1227,8 @@ int main(void)
 {
     test_batch_notify(1, VIRTIO_NET_TX_QUEUE_SIZE); test_batch_notify(2, VIRTIO_NET_TX_QUEUE_SIZE);
     test_batch_notify(1, VIRTIO_NET_RX_QUEUE_SIZE); test_batch_notify(2, VIRTIO_NET_RX_QUEUE_SIZE);
+    test_tx_deferred(1, VIRTIO_NET_TX_QUEUE_SIZE);
+    test_tx_deferred(2, VIRTIO_NET_RX_QUEUE_SIZE);
     test_receive_batch(1); test_receive_batch(2);
     test_poll_reenable(1); test_poll_reenable(2);
     test_interrupt_poll_turn(1); test_interrupt_poll_turn(2);
