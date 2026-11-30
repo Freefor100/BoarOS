@@ -589,20 +589,31 @@ int virtio_net_lend(struct virtio_net_device *d, unsigned b)
     if (d->loaned > d->statistics.loan_peak) d->statistics.loan_peak = d->loaned;
     return 0;
 }
+static void rx_return_locked(struct virtio_net_device *d, unsigned b)
+{
+    if (b >= 64 || (d->rx_state[b] != RX_CPU && d->rx_state[b] != RX_LOAN)) __builtin_trap();
+    if (d->rx_state[b] == RX_LOAN) {
+        if (!d->loaned) __builtin_trap();
+        __atomic_store_n(&d->loaned, d->loaned - 1, __ATOMIC_RELAXED);
+    }
+    d->rx_state[b] = RX_FREE;
+    if (d->rx_count == 64) __builtin_trap();
+    d->rx_free[(d->rx_head + d->rx_count++) % 64] = (uint16_t)b;
+}
+int virtio_net_release_quiet(struct virtio_net_device *d, unsigned b)
+{
+    KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
+    if (!d->rx_count) return 0;
+    rx_return_locked(d, b);
+    return 1;
+}
 void virtio_net_release(struct virtio_net_device *d, unsigned b)
 {
     int notify;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        if (b >= 64 || (d->rx_state[b] != RX_CPU && d->rx_state[b] != RX_LOAN)) __builtin_trap();
-        if (d->rx_state[b] == RX_LOAN) {
-            if (!d->loaned) __builtin_trap();
-            __atomic_store_n(&d->loaned, d->loaned - 1, __ATOMIC_RELAXED);
-        }
-        d->rx_state[b] = RX_FREE;
-        if (d->rx_count == 64) __builtin_trap();
         notify = !d->rx_count;
-        d->rx_free[(d->rx_head + d->rx_count++) % 64] = (uint16_t)b;
+        rx_return_locked(d, b);
         notify = notify && rx_refill_pending(d);
     }
     if (notify) {

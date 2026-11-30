@@ -99,6 +99,9 @@ unsigned virtio_net_receive_batch(struct virtio_net_device *device,
 unsigned virtio_net_loan_count(const struct virtio_net_device *device);
 int virtio_net_lend(struct virtio_net_device *device, unsigned buffer);
 void virtio_net_release(struct virtio_net_device *device, unsigned buffer);
+/* Return a lease without waking the service thread when a free slot already
+ * exists. Failure leaves the lease with the caller. */
+int virtio_net_release_quiet(struct virtio_net_device *device, unsigned buffer);
 int virtio_net_send(struct virtio_net_device *device, const void *data, uint32_t size);
 int virtio_net_send_copy(struct virtio_net_device *device, uint32_t size,
     int (*copy)(const void *, void *, uint32_t), const void *context, int more);

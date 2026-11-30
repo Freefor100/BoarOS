@@ -533,6 +533,14 @@ void virtio_net_release(struct virtio_net_device *device, unsigned buffer)
     CHECK(buffer<2 && !!caller_owns_protocol()==(buffer==1 && !boaros_lwip_parallel_enabled()));
     --device->loaned;
 }
+int virtio_net_release_quiet(struct virtio_net_device *device, unsigned buffer)
+{
+    CHECK(kernel_cpu_current()->raw_locks && device->loaned == 1 && buffer == 1);
+    if (!device->rx_count) return 0;
+    --device->loaned;
+    device->rx_count++;
+    return 1;
+}
 int virtio_net_send_segments(struct virtio_net_device *device,
     const struct virtio_net_tx_segment *segments, unsigned count, void *owner, int more)
 {
@@ -7338,8 +7346,9 @@ static void parallel_receive_retirement(void)
     CHECK(kernel_socket_finish_read(&request,0)==sizeof(input) && !socket->retired_head);
 
     ip_addr_t source; IP_ADDR4(&source,10,77,0,1);
-    for (unsigned shared = 0; shared < 2; shared++) {
-        struct virtio_net_device device = {.loaned=1};
+    for (unsigned mode = 0; mode < 3; mode++) {
+        unsigned shared = mode == 2;
+        struct virtio_net_device device = {.loaned=1, .rx_count=mode == 0};
         struct network_rx loan = {.custom.custom_free_function=rx_free, .device=&device, .buffer=1};
         kernel_socket_protocol_enter(&scope);
         payload = pbuf_alloced_custom(PBUF_RAW, sizeof(input), PBUF_REF, &loan.custom, input, sizeof(input));
@@ -7358,6 +7367,7 @@ static void parallel_receive_retirement(void)
             CHECK(device.loaned==1 && pbuf_free(payload)==1);
         }
         CHECK(!device.loaned && !socket->retired_head);
+        if (mode == 0) CHECK(device.rx_count == 2);
     }
     struct pbuf_custom last={.custom_free_function=retired_payload_free};
     unsigned char last_input[]={'t','a','i','l'};
