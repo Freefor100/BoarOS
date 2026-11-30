@@ -1705,7 +1705,7 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *);
 static void tcp_inline_ack_ready(struct kernel_wait_node *node, uint32_t reason, uint64_t event)
 {
     CHECK(reason == KERNEL_WAIT_WOKEN && !current_tcp_owner());
-    CHECK(event == (KERNEL_POLLOUT | KERNEL_POLLWRNORM));
+    CHECK(!node->readiness_mask || (event & node->readiness_mask));
     CHECK(!pthread_mutex_trylock(&model_ip_mutex));
     CHECK(!pthread_mutex_unlock(&model_ip_mutex));
     (*(unsigned *)node->context)++;
@@ -2002,6 +2002,33 @@ static void tcp_physical_submit_contract(void)
     CHECK(open == (void *)socket && parallel_dma_count == 3 && !pcb->unsent);
     CHECK(pbuf_get_at(parallel_dma[1], parallel_dma[1]->tot_len - 1) == 'c');
     CHECK(pbuf_get_at(parallel_dma[2], parallel_dma[2]->tot_len - 1) == 'e');
+    kernel_socket_protocol_leave(&scope);
+    parallel_tx_probe = dma_eligible = 0;
+
+    /* An incoming data segment may publish only input or both directions. */
+    for (unsigned confirms_output = 0; confirms_output <= 1; confirms_output++) {
+        notifications = read_notifications = 0;
+        kernel_wait_queue_add(&socket->wait, &reader);
+        kernel_wait_queue_add(&socket->wait, &observer);
+        kernel_socket_protocol_enter(&scope);
+        struct pbuf *data = tcp_lookup_test_packet(pcb, &network.interface);
+        struct pbuf *body = pbuf_alloc(PBUF_RAW, 1, PBUF_RAM);
+        CHECK(body && pbuf_take(body, "f", 1) == ERR_OK);
+        pbuf_cat(data, body);
+        struct tcp_hdr *data_header = data->payload;
+        if (confirms_output) data_header->ackno = lwip_htonl(pcb->snd_nxt);
+        data_header->chksum = 0;
+        data_header->chksum = ip_chksum_pseudo(data, IP_PROTO_TCP, data->tot_len,
+                                              &pcb->remote_ip, &pcb->local_ip);
+        tcp_lookup_test_dispatch(data, &network.interface, pcb);
+        kernel_socket_protocol_leave(&scope);
+        CHECK(tcp_try_receive_prefix(owner) == 1);
+        CHECK(read_notifications == 1 && notifications == confirms_output);
+        CHECK(kernel_wait_node_remove_sync(&reader) == KERNEL_SCHEDULER_STATUS_OK);
+        CHECK(kernel_wait_node_remove_sync(&observer) == KERNEL_SCHEDULER_STATUS_OK);
+    }
+    CHECK(socket->rx_bytes == 2 && !pcb->unacked);
+    CHECK(tcp_owner_lock(&scope,owner,0));
     tcp_abandon(pcb,0);
     kernel_socket_protocol_leave(&scope);
     for (unsigned i = 0; i < parallel_dma_count; i++) {
