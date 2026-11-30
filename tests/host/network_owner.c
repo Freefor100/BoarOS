@@ -1704,8 +1704,8 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *);
 
 static void tcp_inline_ack_ready(struct kernel_wait_node *node, uint32_t reason, uint64_t event)
 {
-    (void)event;
     CHECK(reason == KERNEL_WAIT_WOKEN && !current_tcp_owner());
+    CHECK(event == (KERNEL_POLLOUT | KERNEL_POLLWRNORM));
     CHECK(!pthread_mutex_trylock(&model_ip_mutex));
     CHECK(!pthread_mutex_unlock(&model_ip_mutex));
     (*(unsigned *)node->context)++;
@@ -1933,9 +1933,13 @@ static void tcp_physical_submit_contract(void)
     kernel_socket_protocol_enter(&scope);
     u32_t received = pcb->boaros_segs_in;
     owner->waiting = 1;
-    unsigned notifications = 0;
-    struct kernel_wait_node observer = {0};
+    unsigned notifications = 0, read_notifications = 0;
+    struct kernel_wait_node observer = {0}, reader = {0};
     kernel_wait_node_init_callback(&observer,tcp_inline_ack_ready,&notifications);
+    kernel_wait_node_init_callback(&reader,tcp_inline_ack_ready,&read_notifications);
+    observer.readiness_mask = KERNEL_POLLOUT;
+    reader.readiness_mask = KERNEL_POLLIN | KERNEL_POLLERR | KERNEL_POLLHUP;
+    kernel_wait_queue_add(&socket->wait,&reader);
     kernel_wait_queue_add(&socket->wait,&observer);
     struct pbuf *ack = tcp_lookup_test_packet(pcb,&network.interface);
     struct tcp_hdr *header = ack->payload;
@@ -1945,6 +1949,7 @@ static void tcp_physical_submit_contract(void)
     tcp_lookup_test_dispatch(ack,&network.interface,pcb);
     CHECK(!owner->count && pcb->boaros_segs_in == received + 1 && !pcb->unacked);
     CHECK(notifications == 1 && kernel_wait_node_remove_sync(&observer) == KERNEL_SCHEDULER_STATUS_OK);
+    CHECK(!read_notifications && kernel_wait_node_remove_sync(&reader) == KERNEL_SCHEDULER_STATUS_OK);
     owner->waiting = 1;
     ack = tcp_lookup_test_packet(pcb, &network.interface);
     ack->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
