@@ -998,6 +998,7 @@ int kernel_network_stop(struct kernel_network **owner)
         print_text(" copy-packets="); print_u64(n->device->statistics.copied_packets);
         print_text(" copy-bytes="); print_u64(n->device->statistics.copied_bytes);
         print_text(" tx-sg="); print_u64(n->device->statistics.tx_sg_packets);
+        print_text(" tx-deferred-peak="); print_u64(n->device->statistics.tx_deferred_peak);
         print_text(" tx-copy="); print_u64(n->device->statistics.tx_copy_packets);
         print_text(" drops="); print_u64(n->device->statistics.drops);
         print_text(" errors="); print_u64(n->device->statistics.errors);

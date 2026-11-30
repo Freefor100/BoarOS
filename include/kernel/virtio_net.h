@@ -9,6 +9,7 @@
 #define VIRTIO_NET_RX_QUEUE_SIZE 32U
 #define VIRTIO_NET_TX_QUEUE_SIZE 64U
 #define VIRTIO_NET_TX_RETIRE_SIZE 32U
+#define VIRTIO_NET_TX_DEFERRED_SIZE 32U
 #define VIRTIO_NET_BUFFERS 64U
 #define VIRTIO_NET_BUFFER_SIZE 2048U
 #define VIRTIO_NET_TX_SEGMENTS 2U
@@ -16,6 +17,11 @@
 
 struct virtio_net_frame { void *data; uint32_t size, buffer; int more_ready; };
 struct virtio_net_tx_segment { uint64_t physical_address; uint32_t length; };
+struct virtio_net_deferred_tx {
+    struct virtio_net_tx_segment segments[VIRTIO_NET_TX_SEGMENTS];
+    void *owner;
+    unsigned count;
+};
 struct virtio_net_progress {
     uint64_t tx_capacity_generation;
     uint16_t tx_done_count, ready_count, loaned;
@@ -24,7 +30,7 @@ struct virtio_net_progress {
 struct virtio_net_statistics {
     uint64_t rx_packets, rx_bytes, tx_packets, tx_bytes, drops, errors, interrupts;
     uint64_t loan_packets, loan_bytes, loan_peak, copied_packets, copied_bytes;
-    uint64_t tx_sg_packets, tx_copy_packets;
+    uint64_t tx_sg_packets, tx_copy_packets, tx_deferred_peak;
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t tx_done_free_count, tx_done_free_ticks, tx_done_free_max;
     uint64_t tx_free_post_count, tx_free_post_ticks, tx_free_post_max;
@@ -64,6 +70,9 @@ struct virtio_net_device {
     uint16_t tx_retired_head, tx_retired_count;
     uint16_t tx_done[VIRTIO_NET_BUFFERS];
     uint16_t tx_done_head, tx_done_count;
+    /* Accepted scatter/gather frames waiting for a DMA slot. */
+    struct virtio_net_deferred_tx tx_deferred[VIRTIO_NET_TX_DEFERRED_SIZE];
+    uint16_t tx_deferred_head, tx_deferred_count;
     struct kernel_raw_lock state;
     const char *failure_reason;
     uint32_t failure_queue, failure_id, failure_length;
@@ -93,14 +102,14 @@ void virtio_net_release(struct virtio_net_device *device, unsigned buffer);
 int virtio_net_send(struct virtio_net_device *device, const void *data, uint32_t size);
 int virtio_net_send_copy(struct virtio_net_device *device, uint32_t size,
     int (*copy)(const void *, void *, uint32_t), const void *context, int more);
-/* Zero-copy TX: post an indirect table of header plus segments, holding owner
- * until the caller releases it. Needs the negotiated indirect feature. */
+/* Zero-copy TX: hold owner through DMA completion. The bounded admission
+ * queue can hold the frame before it has a DMA slot. Needs indirect support. */
 int virtio_net_send_segments(struct virtio_net_device *device,
     const struct virtio_net_tx_segment *segments, unsigned count, void *owner, int more);
 /* Every accepted deferred send is covered by a flush at the end of its batch. */
 void virtio_net_tx_flush(struct virtio_net_device *device);
 /* Detach a batch under the device lock, then pass the owner array to the
- * caller outside that lock. Abandon also detaches posted/pending owners
+ * caller outside that lock. Abandon also detaches all accepted TX owners
  * after DMA stopped. */
 unsigned virtio_net_tx_release(struct virtio_net_device *device,
     void (*release)(void *const *owners, unsigned count), int abandon);
