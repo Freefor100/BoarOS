@@ -1711,6 +1711,14 @@ static void tcp_inline_ack_ready(struct kernel_wait_node *node, uint32_t reason,
     (*(unsigned *)node->context)++;
 }
 
+static unsigned physically_acked_callbacks, physically_acked_bytes;
+static err_t count_physical_acks(void *context, struct tcp_pcb *pcb, u16_t credit)
+{
+    physically_acked_callbacks++;
+    physically_acked_bytes += credit;
+    return tcp_data_sent(context,pcb,credit);
+}
+
 static void test_arp_reply(struct netif *netif, const ip4_addr_t *peer, unsigned char last)
 {
     struct pbuf *packet = pbuf_alloc(PBUF_RAW, SIZEOF_ETHARP_HDR, PBUF_RAM);
@@ -1975,6 +1983,44 @@ static void tcp_physical_submit_contract(void)
         CHECK(parallel_dma[i]->ref == 1);
         kernel_socket_pbuf_free(parallel_dma[i]);
     }
+    parallel_dma_count = 0;
+
+    u32_t first_ack = pcb->lastack;
+    u32_t original_segs = pcb->boaros_segs_in;
+    tcp_sent(pcb,count_physical_acks);
+    for (unsigned i=0;i<3;i++) {
+        CHECK(tcp_write(pcb,"a",1,TCP_WRITE_FLAG_COPY) == ERR_OK);
+        socket_tcp_output(pcb);
+    }
+    CHECK(pcb->snd_nxt == first_ack + 3 && parallel_dma_count == 3);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_protocol_enter(&scope);
+    for (unsigned i=0;i<3;i++) {
+        struct pbuf *packet = tcp_lookup_test_packet(pcb,&network.interface);
+        struct tcp_hdr *h = packet->payload;
+        h->ackno = lwip_htonl(first_ack+i+1);
+        h->chksum = 0;
+        h->chksum = ip_chksum_pseudo(packet,IP_PROTO_TCP,packet->tot_len,&pcb->remote_ip,&pcb->local_ip);
+        if (i==2) h->chksum ^= 1;
+        packet->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
+        tcp_lookup_test_dispatch(packet,&network.interface,pcb);
+    }
+    kernel_socket_protocol_leave(&scope);
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    CHECK(tcp_owner_receive_batch(owner,TCP_RX_BATCH,0,0,0) == 3);
+    CHECK(physically_acked_callbacks == 1 && physically_acked_bytes == 2);
+    CHECK(pcb->lastack == first_ack + 2 && pcb->boaros_segs_in == original_segs + 2);
+    CHECK(pcb->unacked && pcb->unacked == pcb->unacked_tail);
+    struct pbuf *last_ack = tcp_lookup_test_packet(pcb,&network.interface);
+    struct tcp_hdr *last_header = last_ack->payload;
+    last_header->ackno = lwip_htonl(first_ack+3);
+    last_header->chksum = 0;
+    last_header->chksum = ip_chksum_pseudo(last_ack,IP_PROTO_TCP,last_ack->tot_len,&pcb->remote_ip,&pcb->local_ip);
+    boaros_lwip_tcp_input_packet(last_ack,&network.interface,&pcb->remote_ip,&pcb->local_ip,
+        (const char *)last_ack->payload-IP_HLEN,IP_HLEN,&owner->input_buckets[pcb->boaros_route_bucket]);
+    CHECK(physically_acked_callbacks == 2 && physically_acked_bytes == 3 && !pcb->unacked);
+    tcp_sent(pcb,tcp_data_sent);
+    for (unsigned i=0;i<parallel_dma_count;i++) kernel_socket_pbuf_free(parallel_dma[i]);
     parallel_dma_count = 0;
 
     struct kernel_open_file_description *open = (void *)socket;
