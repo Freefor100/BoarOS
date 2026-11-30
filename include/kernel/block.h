@@ -54,8 +54,9 @@ typedef enum kernel_block_status (*kernel_block_read_batch_fn)(
 typedef enum kernel_block_status (*kernel_block_write_batch_fn)(
     void *context, const struct kernel_block_span *spans, size_t count);
 
+/* The driver adds base_bytes to each device-relative offset while preparing its requests. */
 typedef enum kernel_block_status (*kernel_block_write_batch_prio_fn)(
-    void *context, const struct kernel_block_span *spans, size_t count,
+    void *context, uint64_t base_bytes, const struct kernel_block_span *spans, size_t count,
     enum kernel_block_priority priority);
 
 /* Restartable immutable producer for one journal I/O phase. context is stable

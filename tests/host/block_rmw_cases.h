@@ -68,20 +68,22 @@ static enum kernel_block_status rmw_backend_write(void *context,uint64_t offset,
     }
     return 0;
 }
-static enum kernel_block_status rmw_backend_batch(void *context,const struct kernel_block_span *spans,size_t count)
+static enum kernel_block_status rmw_backend_batch_at(void *context,uint64_t base,const struct kernel_block_span *spans,size_t count)
 {
     for (size_t i=0;i<count;i++) {
-        enum kernel_block_status result=rmw_backend_write(context,spans[i].offset,spans[i].buffer,spans[i].size);
+        enum kernel_block_status result=rmw_backend_write(context,base+spans[i].offset,spans[i].buffer,spans[i].size);
         if (result)return result;
     }
     return 0;
 }
-static enum kernel_block_status rmw_backend_prio(void *context,const struct kernel_block_span *spans,size_t count,
+static enum kernel_block_status rmw_backend_batch(void *context,const struct kernel_block_span *spans,size_t count)
+{ return rmw_backend_batch_at(context,0,spans,count); }
+static enum kernel_block_status rmw_backend_prio(void *context,uint64_t base,const struct kernel_block_span *spans,size_t count,
     enum kernel_block_priority priority)
 {
     assert(rmw_current && priority==(rmw_current->operation==RMW_PRIO ?
         KERNEL_BLOCK_PRIO_LOW : KERNEL_BLOCK_PRIO_NORMAL));
-    return rmw_backend_batch(context,spans,count);
+    return rmw_backend_batch_at(context,base,spans,count);
 }
 static void *rmw_actor(void *argument)
 {

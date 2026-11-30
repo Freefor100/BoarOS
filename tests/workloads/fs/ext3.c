@@ -90,8 +90,11 @@ int main(void)
     verify_content();
     int pick = syscall(SYS_fspick, AT_FDCWD, point, FSPICK_CLOEXEC);
     CHECK(pick >= 0);
+    CHECK(syscall(SYS_fsconfig, pick, FSCONFIG_SET_STRING, "sync", "false", 0) == 0);
     CHECK(syscall(SYS_fsconfig, pick, FSCONFIG_SET_FLAG, "ro", NULL, 0) == 0);
     CHECK(syscall(SYS_fsconfig, pick, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == 0);
+    struct statfs attributes;
+    CHECK(statfs(point, &attributes) == 0 && (attributes.f_flags & MS_SYNCHRONOUS));
     CHECK(close(pick) == 0);
     CHECK(open(payload, O_WRONLY) == -1 && errno == EROFS);
     verify_content();

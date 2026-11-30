@@ -130,22 +130,27 @@ static struct {
     unsigned calls, notified;
     enum kernel_block_priority priority;
 } boundary;
-static enum kernel_block_status boundary_write(void *context,const struct kernel_block_span *spans,size_t count)
+static enum kernel_block_status boundary_write_at(void *context,uint64_t base,const struct kernel_block_span *spans,size_t count)
 {
     assert(count==boundary.count && boundary.partition->references);
     boundary.calls++;
     for(size_t i=0;i<count;i++) {
-        assert(spans[i].offset==boundary.partition->start_bytes+boundary.writes[i].offset &&
+        assert(base+spans[i].offset==boundary.partition->start_bytes+boundary.writes[i].offset &&
                spans[i].buffer==boundary.writes[i].buffer && spans[i].size==boundary.writes[i].size);
         if(i==boundary.fail)return KERNEL_BLOCK_STATUS_IO;
-        if(spans[i].size)assert(!wr(context,spans[i].offset,spans[i].buffer,spans[i].size));
+        if(spans[i].size)assert(!wr(context,base+spans[i].offset,spans[i].buffer,spans[i].size));
     }
     return KERNEL_BLOCK_STATUS_OK;
 }
-static enum kernel_block_status boundary_write_prio(void *context,const struct kernel_block_span *spans,
+static enum kernel_block_status boundary_write(void *context,const struct kernel_block_span *spans,size_t count)
+{
+    return boundary_write_at(context,0,spans,count);
+}
+static enum kernel_block_status boundary_write_prio(void *context,uint64_t base,const struct kernel_block_span *spans,
     size_t count,enum kernel_block_priority priority)
 {
-    assert(priority==boundary.priority);return boundary_write(context,spans,count);
+    assert(priority==boundary.priority && base==boundary.partition->start_bytes && spans==boundary.writes);
+    return boundary_write_at(context,base,spans,count);
 }
 static void boundary_complete(void *context,unsigned index,const struct block_read_span *span)
 {

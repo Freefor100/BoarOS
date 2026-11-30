@@ -2,6 +2,7 @@
 #include <kernel/scheduler.h>
 #include <kernel/cpu.h>
 #include <kernel/time.h>
+#include <kernel/task.h>
 #include <kernel/aio.h>
 #include "../../../mm/uaccess_internal.h"
 #include <pthread.h>
@@ -137,6 +138,18 @@ enum kernel_mm_status kernel_mm_pin_user_pair(const struct kernel_mm *mm,
 { (void)mm; (void)first; (void)second; (void)access; (void)pins; (void)count; excluded(); return KERNEL_MM_STATUS_STATE; }
 void kernel_mm_unpin_user_pair(struct kernel_mm_user_pin pins[2])
 { (void)pins; excluded(); }
+#if BOAROS_USER_SMP
+unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm,uint64_t first,
+    unsigned count,struct kernel_mm_user_pin *pins)
+{ (void)mm; (void)first; (void)count; (void)pins; excluded(); return 0; }
+void kernel_mm_unpin_user_read_batch(struct kernel_mm_user_pin *pins,unsigned count)
+{ (void)pins; (void)count; excluded(); }
+enum kernel_task_status kernel_task_io_buffer_acquire(struct kernel_task_io_buffer *buffer,
+    struct physical_page_allocator *allocator)
+{ (void)buffer; (void)allocator; excluded(); __builtin_unreachable(); }
+void kernel_task_io_buffer_release(struct kernel_task_io_buffer *buffer)
+{ (void)buffer; excluded(); }
+#endif
 #endif
 #ifndef MADVISE_REMOVE_CASES
 struct kernel_shm_attachment;

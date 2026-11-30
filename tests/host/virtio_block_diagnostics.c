@@ -1610,8 +1610,21 @@ static void cross_cpu_notification_case(unsigned version)
     printf("PASS cross-CPU completion transport=%u: notification ends before request reuse; payload and owners returned\n",version);
 }
 
+static void partition_sector_overlap(void)
+{
+    const struct kernel_block_span writes[] = {
+        {.offset=511, .size=1}, {.offset=512, .size=1}
+    };
+    struct batch_transfer parts[2] = {{.remaining=1}, {.remaining=1}};
+    assert(!earlier_sector_pending(0, writes, parts, 1));
+    assert(earlier_sector_pending(1, writes, parts, 1));
+    parts[0].remaining=0;
+    assert(!earlier_sector_pending(1, writes, parts, 1));
+}
+
 int main(int argc, char **argv)
 {
+    partition_sector_overlap();
     if (argc==2 && !strcmp(argv[1],"cross-cpu")) {
         cross_cpu_notification_case(1);cross_cpu_notification_case(2);return 0;
     }
