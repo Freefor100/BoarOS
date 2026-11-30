@@ -105,7 +105,7 @@ static void model_extra_free(uint64_t phys)
         if (memory[i].data && memory[i].phys == phys) { free(memory[i].data); memory[i].data = 0; return; }
     assert(0);
 }
-static void *released_owner[VIRTIO_NET_BUFFERS + VIRTIO_NET_QUEUE_SIZE];
+static void *released_owner[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE];
 static unsigned released_count, release_batches;
 static void collect_owner(void *const *owners, unsigned count)
 {
@@ -327,15 +327,18 @@ void kernel_cost_add(enum kernel_cost_metric metric, uint64_t value)
     (void)value;
 }
 #endif
-static void start(unsigned version, struct riscv_virtio_mmio_net *d)
+static void start_with_tx_limit(unsigned version, struct riscv_virtio_mmio_net *d, unsigned maximum)
 {
     setup(version); memset(d, 0, sizeof(*d));
+    queues[1].maximum = maximum;
     assert(riscv_virtio_mmio_net_init(d, regs, sizeof(regs), &allocator, 100, 7) == 0);
     assert(live == 3 && d->link_up && !memcmp(d->mac, device_mac, sizeof(device_mac)));
     assert(driver_features[0] == (FEATURE_MAC | FEATURE_STATUS | (low_features & FEATURE_INDIRECT)));
     assert(driver_features[1] == (version == 2 ? 1U : 0U));
     assert(queues[0].pending_count == queues[0].number && queues[1].pending_count == 0);
 }
+static void start(unsigned version, struct riscv_virtio_mmio_net *d)
+{ start_with_tx_limit(version, d, 256); }
 static void stop(struct riscv_virtio_mmio_net *d)
 { assert(riscv_virtio_mmio_net_stop(d) == 0 && !live && !d->transport.context); }
 static void trigger_interrupt(unsigned bits)
@@ -418,7 +421,9 @@ static void test_tx_copy_budget(unsigned version)
     assert(queue_wakes == wakes);
     for (unsigned i = 1; i < 64; i++) assert(riscv_virtio_mmio_net_send(&d, input, sizeof(input)) == 64);
     assert(riscv_virtio_mmio_net_send(&d, input, sizeof(input)) == -KERNEL_EAGAIN);
-    memset(input, 'z', sizeof(input)); unsigned id = next_head(1);
+    memset(input, 'z', sizeof(input));
+    unsigned id = queues[1].pending[queues[1].pending_count - 1];
+    assert(id == VIRTIO_NET_TX_QUEUE_SIZE - 1);
     struct wire_descriptor desc = descriptor(1, id);
     assert(desc.length == h + sizeof(input));
     assert(((char *)resolve(desc.address))[h] == 'x');
@@ -429,6 +434,10 @@ static void test_tx_copy_budget(unsigned version)
     assert(d.statistics.tx_done_free_count == 1 && d.statistics.tx_done_free_ticks == 0 &&
            d.statistics.tx_done_free_max == 0 && !d.statistics.tx_latency_overflow);
 #endif
+    /* The next frame completes after failed admission, without an IRQ. */
+    assert(virtio_net_send(&d, input, sizeof(input)) == -KERNEL_EAGAIN);
+    complete(1, next_head(1), 0, 0);
+    assert(virtio_net_tx_reclaim(&d, collect_owner) && d.tx_capacity_generation == 2);
     complete(1, 99, 0, 1); failed_owner(&d); stop(&d);
     printf("PASS: VirtIO-net v%u TX copies, 64-buffer budget and out-of-range used ID\n", version);
 }
@@ -854,21 +863,21 @@ static void test_tx_retirement_pressure(unsigned version)
     uint64_t phys;
     *(unsigned char *)model_extra_memory(&phys) = 'p';
     struct riscv_net_tx_segment segment = {phys, 1};
-    enum { COUNT = VIRTIO_NET_QUEUE_SIZE + VIRTIO_NET_BUFFERS };
+    enum { COUNT = VIRTIO_NET_TX_RETIRE_SIZE + VIRTIO_NET_BUFFERS };
     unsigned owners[COUNT];
     for (unsigned i = 0; i < COUNT; i++) {
         owners[i] = i;
         assert(!riscv_virtio_mmio_net_send_segments(&d, &segment, 1, &owners[i], 0));
         complete(1, next_head(1), 0, 1);
     }
-    assert(d.tx_capacity_generation == VIRTIO_NET_QUEUE_SIZE);
-    assert(d.tx_retired_count == VIRTIO_NET_QUEUE_SIZE && d.tx_done_count == VIRTIO_NET_BUFFERS);
+    assert(d.tx_capacity_generation == VIRTIO_NET_TX_RETIRE_SIZE);
+    assert(d.tx_retired_count == VIRTIO_NET_TX_RETIRE_SIZE && d.tx_done_count == VIRTIO_NET_BUFFERS);
     assert(virtio_net_get_progress(&d).tx_done_count == COUNT);
     assert(virtio_net_send(&d,"x",1)==-KERNEL_EAGAIN);
     released_count = release_batches = 0;
     assert(virtio_net_tx_reclaim(&d, collect_owner));
-    assert(released_count==8 && release_batches==1 && d.tx_capacity_generation==VIRTIO_NET_QUEUE_SIZE+8);
-    for (unsigned i=0;i<8;i++) assert(released_owner[i]==&owners[VIRTIO_NET_QUEUE_SIZE+i]);
+    assert(released_count==8 && release_batches==1 && d.tx_capacity_generation==VIRTIO_NET_TX_RETIRE_SIZE+8);
+    for (unsigned i=0;i<8;i++) assert(released_owner[i]==&owners[VIRTIO_NET_TX_RETIRE_SIZE+i]);
     assert(virtio_net_tx_reclaim(&d, collect_owner) && released_count==8);
     /* Reset must retain the old references, including those no longer
      * attached to a descriptor slot. */
@@ -876,8 +885,8 @@ static void test_tx_retirement_pressure(unsigned version)
     released_count = release_batches = 0;
     assert(riscv_virtio_mmio_net_tx_release(&d, collect_owner, 0) == COUNT-8);
     assert(released_count == COUNT-8 && release_batches == 1 && d.tx_capacity_generation == COUNT);
-    for (unsigned i=0;i<VIRTIO_NET_QUEUE_SIZE;i++) assert(released_owner[i]==&owners[i]);
-    for (unsigned i=VIRTIO_NET_QUEUE_SIZE;i<COUNT-8;i++) assert(released_owner[i]==&owners[i+8]);
+    for (unsigned i=0;i<VIRTIO_NET_TX_RETIRE_SIZE;i++) assert(released_owner[i]==&owners[i]);
+    for (unsigned i=VIRTIO_NET_TX_RETIRE_SIZE;i<COUNT-8;i++) assert(released_owner[i]==&owners[i+8]);
     assert(!riscv_virtio_mmio_net_tx_release(&d, collect_owner, 1));
     stop(&d);
     model_extra_free(phys);
@@ -952,9 +961,10 @@ static void test_tx_release_reentry(unsigned version, unsigned abandon)
            version, abandon ? "reset-abandon" : "completed");
 }
 
-static void test_batch_notify(unsigned version)
+static void test_batch_notify(unsigned version, unsigned tx_size)
 {
-    struct riscv_virtio_mmio_net d; start(version,&d);
+    struct riscv_virtio_mmio_net d; start_with_tx_limit(version,&d,tx_size);
+    assert(queues[0].number == VIRTIO_NET_RX_QUEUE_SIZE && queues[1].number == tx_size);
     assert(queues[0].notifications==1 && !queues[1].notifications);
     unsigned rx_before=queues[0].notifications;
     for(unsigned i=0;i<8;i++) {
@@ -980,11 +990,14 @@ static void test_batch_notify(unsigned version)
     assert(released_owner[0] == &owner[0] && released_owner[1] == &owner[1]);
     model_extra_free(phys);
     for(unsigned i=0;i<64;i++) assert(virtio_net_send(&d,"x",1)==1);
-    assert(d.tx_count==32 && queues[1].pending_count==32);
+    unsigned pending = VIRTIO_NET_BUFFERS - tx_size;
+    assert(d.tx_count==pending && queues[1].pending_count==tx_size);
     unsigned tx_before=queues[1].notifications;
     for(unsigned i=0;i<8;i++) complete(1,next_head(1),0,0);
     assert(!virtio_net_service(&d));
-    assert(d.tx_count==24 && queues[1].pending_count==32 && queues[1].notifications==tx_before+1);
+    unsigned posted = pending < 8 ? pending : 8;
+    assert(d.tx_count==pending-posted && queues[1].pending_count==tx_size-8+posted &&
+           queues[1].notifications==tx_before+(posted!=0));
     rx_before=queues[0].notifications;tx_before=queues[1].notifications;
     assert(!virtio_net_service(&d));
     assert(queues[0].notifications==rx_before && queues[1].notifications==tx_before);
@@ -1157,7 +1170,8 @@ static void test_concurrent_copy(unsigned version, int stop_during_copy)
 
 int main(void)
 {
-    test_batch_notify(1); test_batch_notify(2);
+    test_batch_notify(1, VIRTIO_NET_TX_QUEUE_SIZE); test_batch_notify(2, VIRTIO_NET_TX_QUEUE_SIZE);
+    test_batch_notify(1, VIRTIO_NET_RX_QUEUE_SIZE); test_batch_notify(2, VIRTIO_NET_RX_QUEUE_SIZE);
     test_receive_batch(1); test_receive_batch(2);
     test_poll_reenable(1); test_poll_reenable(2);
     test_interrupt_poll_turn(1); test_interrupt_poll_turn(2);

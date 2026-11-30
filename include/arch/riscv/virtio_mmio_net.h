@@ -5,7 +5,6 @@
 #define riscv_net_frame virtio_net_frame
 #define riscv_net_tx_segment virtio_net_tx_segment
 #define riscv_net_statistics virtio_net_statistics
-#define RISCV_NET_QUEUE_SIZE VIRTIO_NET_QUEUE_SIZE
 #define RISCV_NET_BUFFERS VIRTIO_NET_BUFFERS
 #define RISCV_NET_BUFFER_SIZE VIRTIO_NET_BUFFER_SIZE
 #define RISCV_NET_TX_SEGMENTS VIRTIO_NET_TX_SEGMENTS
