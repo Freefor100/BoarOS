@@ -214,10 +214,9 @@ struct kernel_task {
     struct kernel_task *group_next;
     struct kernel_task *group_previous;
     /* 组身份拥有定时器；活动索引在最后成员清理前摘除。 */
-    struct kernel_task *real_timer_next;
-    uint64_t real_timer_deadline;
+    struct kernel_avl_node real_timer_node;
+    uint64_t real_timer_order;
     uint64_t real_timer_interval;
-    uint32_t real_timer_active;
     uint32_t group_members;
     struct kernel_pid *child_creator;
     uint32_t terminate_requested;

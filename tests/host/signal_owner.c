@@ -546,13 +546,62 @@ static void real_timer_order(void)
     kernel_signal_timer_set(&first,0,800000,900000,&old,&interval);
     assert(!old && !interval && real_timer_next_ns == now + 800000);
     kernel_signal_timer_set(&second,0,400000,500000,&old,&interval);
-    assert(!old && !interval && real_timer_next_ns == now + 400000 && real_timers == &second);
+    assert(!old && !interval && real_timer_next_ns == now + 400000 &&
+           real_timer_owner(real_timer_first) == &second);
     kernel_signal_timer_get(&first,0,&old,&interval);
     assert(old == 800000 && interval == 900000);
     kernel_signal_timer_set(&second,0,0,0,&old,&interval);
     assert(old == 400000 && interval == 500000 && real_timer_next_ns == now + 800000);
     kernel_signal_timer_set(&first,0,0,0,&old,&interval);
-    assert(old == 800000 && interval == 900000 && !real_timer_next_ns && !real_timers);
+    assert(old == 800000 && interval == 900000 && !real_timer_next_ns &&
+           !real_timer_first && !real_timers);
+
+    /* Reverse storage order to distinguish FIFO ties from address ordering.
+     * Rearming and moving a group's timer both reenter at the end of the tie. */
+    struct kernel_task peers[5] = {0};
+    for (unsigned i = 5; i-- > 1;) {
+        peers[i].group_leader = &peers[i];
+        kernel_signal_timer_set(&peers[i],0,100000,150000,&old,&interval);
+    }
+    assert(real_timer_owner(real_timer_first) == &peers[4]);
+    kernel_signal_timer_set(&peers[4],0,100000,150000,&old,&interval);
+    assert(real_timer_owner(real_timer_first) == &peers[3]);
+    kernel_signal_timer_adopt(&peers[0], &peers[3]);
+    assert(!peers[3].real_timer_node.height && !peers[3].real_timer_interval);
+    assert(real_timer_owner(real_timer_first) == &peers[2]);
+    kernel_signal_timer_cancel(&peers[2]);
+    assert(real_timer_owner(real_timer_first) == &peers[1]);
+
+    /* Expiry removes an entry before SIGALRM consumption rearms it. */
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        real_timer_remove(&peers[1]);
+        real_timer_publish_locked();
+    }
+    real_timer_rearm(&peers[1]);
+    assert(real_timer_owner(real_timer_first) == &peers[4]);
+    kernel_signal_timer_cancel(&peers[4]);
+    assert(real_timer_owner(real_timer_first) == &peers[0]);
+    kernel_signal_timer_cancel(&peers[0]);
+    assert(real_timer_owner(real_timer_first) == &peers[1]);
+    kernel_signal_timer_cancel(&peers[1]);
+    assert(!real_timer_next_ns && !real_timer_first && !real_timers);
+
+    const unsigned population = REAL_TIMER_TREE_START + 2;
+    struct kernel_task *many = calloc(population, sizeof(*many));
+    assert(many);
+    for (unsigned i = population; i-- > 0;) {
+        many[i].group_leader = &many[i];
+        kernel_signal_timer_set(&many[i],0,700000,0,&old,&interval);
+    }
+    assert(real_timers && real_timer_count == population);
+    for (unsigned i = population; i-- > 0;) {
+        assert(real_timer_owner(real_timer_first) == &many[i]);
+        kernel_signal_timer_cancel(&many[i]);
+        assert((real_timers != NULL) == (i > REAL_TIMER_TREE_STOP));
+    }
+    assert(!real_timer_next_ns && !real_timer_first && !real_timer_count);
+    free(many);
     puts("real interval timer: queued deadlines, prior value and cancellation agree");
 }
 

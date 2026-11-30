@@ -67,13 +67,29 @@ static void signal_sender_view_locked(struct kernel_signal_wait_info *info,
                                         process_pid_active(receiver)))info->sender=0;
 }
 
-static struct kernel_task *real_timers;
+/* Owned by kernel_wait_domain. Small queues use right links as a sorted list.
+ * A nonzero height denotes membership in either representation. */
+enum { REAL_TIMER_TREE_START = 33, REAL_TIMER_TREE_STOP = 16 };
+static struct kernel_avl_node *real_timers, *real_timer_first;
+static unsigned real_timer_count;
+static uint64_t real_timer_arm_sequence;
 static uint64_t real_timer_next_ns;
+
+static struct kernel_task *real_timer_owner(const struct kernel_avl_node *node)
+{
+    return (void *)((uintptr_t)node - offsetof(struct kernel_task, real_timer_node));
+}
+
+static int real_timer_before(const struct kernel_avl_node *a, const struct kernel_avl_node *b)
+{
+    return a->key < b->key || (a->key == b->key &&
+        real_timer_owner(a)->real_timer_order < real_timer_owner(b)->real_timer_order);
+}
 
 static void real_timer_publish_locked(void)
 {
-    __atomic_store_n(&real_timer_next_ns,real_timers ? real_timers->real_timer_deadline : 0,
-                     __ATOMIC_RELEASE);
+    uint64_t deadline = real_timer_first ? real_timer_first->key : 0;
+    __atomic_store_n(&real_timer_next_ns, deadline, __ATOMIC_RELEASE);
 }
 /* PID-derived identities occupy the low generation range. */
 static uint64_t unshared_signal_identity = UINT64_C(1) << 63U;
@@ -96,53 +112,105 @@ static uint64_t cpu_timer_remaining(uint64_t expires, uint64_t now, int setting)
         return UINT64_C(1000000000) / KERNEL_TICKS_PER_SECOND;
     return expires - now;
 }
+/* Build directly from the sorted list in linear time. Traversing left to
+ * right assigns the original FIFO order to all equal-deadline entries. */
+static struct kernel_avl_node *real_timer_build_tree(struct kernel_avl_node **next,
+    unsigned count)
+{
+    if (!count) return NULL;
+    unsigned half = count / 2;
+    struct kernel_avl_node *left = real_timer_build_tree(next, half);
+    struct kernel_avl_node *node = *next;
+    *next = node->right;
+    real_timer_owner(node)->real_timer_order = ++real_timer_arm_sequence;
+    node->left = left;
+    node->right = real_timer_build_tree(next, count - half - 1);
+    kernel_avl_update(node, NULL);
+    return node;
+}
+
+static void real_timer_restore_list(void)
+{
+    struct kernel_avl_node **link = &real_timer_first;
+    while (real_timers) {
+        struct kernel_avl_node *node;
+        real_timers = kernel_avl_extract_min(real_timers, &node, NULL);
+        node->height = 1;
+        *link = node;
+        link = &node->right;
+    }
+    *link = NULL;
+}
+
 static void real_timer_remove(struct kernel_task *leader)
 {
-    if (!leader->real_timer_active) return;
-    struct kernel_task **link = &real_timers;
-    while (*link != leader) {
-        if (!*link) __builtin_trap();
-        link = &(*link)->real_timer_next;
+    struct kernel_avl_node *node = &leader->real_timer_node;
+    if (!node->height) return;
+    real_timer_count--;
+    if (real_timers) {
+        real_timers = kernel_avl_remove_ordered(real_timers, node, real_timer_before, NULL);
+        if (real_timer_count == REAL_TIMER_TREE_STOP)
+            real_timer_restore_list();
+        else if (real_timer_first == node)
+            real_timer_first = kernel_avl_first(real_timers);
+    } else {
+        struct kernel_avl_node **link = &real_timer_first;
+        while (*link != node)
+            link = &(*link)->right;
+        *link = node->right;
     }
-    *link = leader->real_timer_next;
-    leader->real_timer_next = 0;
-    leader->real_timer_active = 0;
+    node->height = 0;
 }
 
 static void real_timer_insert(struct kernel_task *leader)
 {
-    struct kernel_task **link = &real_timers;
-    while (*link && (*link)->real_timer_deadline <= leader->real_timer_deadline)
-        link = &(*link)->real_timer_next;
-    leader->real_timer_next = *link;
-    *link = leader;
-    leader->real_timer_active = 1;
+    struct kernel_avl_node *node = &leader->real_timer_node;
+    node->height = 1;
+    real_timer_count++;
+    if (!real_timers) {
+        struct kernel_avl_node **link = &real_timer_first;
+        while (*link && (*link)->key <= node->key)
+            link = &(*link)->right;
+        node->right = *link;
+        *link = node;
+        if (real_timer_count == REAL_TIMER_TREE_START) {
+            struct kernel_avl_node *next = real_timer_first;
+            real_timer_arm_sequence = 0;
+            real_timers = real_timer_build_tree(&next, real_timer_count);
+        }
+        return;
+    }
+    leader->real_timer_order = ++real_timer_arm_sequence;
+    node->left = node->right = NULL;
+    real_timers = kernel_avl_insert_ordered(real_timers, node, real_timer_before, NULL);
+    /* Equal deadlines keep first-armed order, including rearmed timers. */
+    if (!real_timer_first || node->key < real_timer_first->key) real_timer_first = node;
 }
 
 static void real_timer_rearm(struct kernel_task *leader)
 {
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-    if (!leader || leader->real_timer_active || !leader->real_timer_interval) return;
+    if (!leader || leader->real_timer_node.height || !leader->real_timer_interval) return;
     uint64_t now = kernel_time_monotonic_ns();
-    uint64_t deadline = leader->real_timer_deadline;
+    uint64_t deadline = leader->real_timer_node.key;
     uint64_t interval = leader->real_timer_interval;
     /* 在 SIGALRM 消费时转到下一期限；阻塞信号不会产生密集 timer 噪声。 */
     uint64_t advance = deadline <= now ? (now - deadline) / interval + 1 : 0;
     deadline = advance > (UINT64_MAX - deadline) / interval ? UINT64_MAX : deadline + advance * interval;
-    leader->real_timer_deadline = deadline;
+    leader->real_timer_node.key = deadline;
     real_timer_insert(leader);
     real_timer_publish_locked();
 }
 
-static void real_timer_snapshot_locked(const struct kernel_task *leader,
-    uint64_t *remaining, uint64_t *interval)
+static uint64_t real_timer_snapshot_locked(const struct kernel_task *leader,
+    bool setting, uint64_t *remaining, uint64_t *interval)
 {
+    const struct kernel_avl_node *node = &leader->real_timer_node;
+    uint64_t now = node->height || setting ? kernel_time_monotonic_ns() : 0;
     *remaining = 0;
-    if (leader->real_timer_active) {
-        uint64_t now = kernel_time_monotonic_ns();
-        *remaining = leader->real_timer_deadline > now ? leader->real_timer_deadline - now : 1000;
-    }
+    if (node->height) *remaining = node->key > now ? node->key - now : 1000;
     *interval = leader->real_timer_interval;
+    return now;
 }
 
 void kernel_signal_timer_get(struct kernel_task *task, uint32_t which,
@@ -159,14 +227,14 @@ void kernel_signal_timer_get(struct kernel_task *task, uint32_t which,
         return;
     }
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-    real_timer_snapshot_locked(task->group_leader,remaining,interval);
+    real_timer_snapshot_locked(task->group_leader,false,remaining,interval);
 }
 
 void kernel_signal_timer_cancel(struct kernel_task *leader)
 {
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     real_timer_remove(leader);
-    leader->real_timer_deadline = leader->real_timer_interval = 0;
+    leader->real_timer_node.key = leader->real_timer_interval = 0;
     real_timer_publish_locked();
     memset(leader->cpu_timers, 0, sizeof(leader->cpu_timers));
     scheduler_cpu_timer_update_locked(leader,0);
@@ -195,26 +263,25 @@ void kernel_signal_timer_set(struct kernel_task *task, uint32_t which,
     }
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     leader = task->group_leader;
-    real_timer_snapshot_locked(leader,old_remaining,old_interval);
-    real_timer_remove(leader);
-    leader->real_timer_deadline = leader->real_timer_interval = 0;
-    if (value) {
-        uint64_t now = kernel_time_monotonic_ns();
-        leader->real_timer_deadline = value > UINT64_MAX - now ? UINT64_MAX : now + value;
-        leader->real_timer_interval = interval;
+    uint64_t now = real_timer_snapshot_locked(leader,value != 0,old_remaining,old_interval);
+    struct kernel_avl_node *node = &leader->real_timer_node;
+    bool stays = value && real_timer_first == node && real_timer_count == 1;
+    if (!stays) real_timer_remove(leader);
+    node->key = value ? timer_add(now, value) : 0;
+    leader->real_timer_interval = value ? interval : 0;
+    if (value && !stays)
         real_timer_insert(leader);
-    }
     real_timer_publish_locked();
 }
 
 void kernel_signal_timer_adopt(struct kernel_task *task, struct kernel_task *old_leader)
 {
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-    uint32_t active = old_leader->real_timer_active;
+    int active = old_leader->real_timer_node.height != 0;
     real_timer_remove(old_leader);
-    task->real_timer_deadline = old_leader->real_timer_deadline;
+    task->real_timer_node.key = old_leader->real_timer_node.key;
     task->real_timer_interval = old_leader->real_timer_interval;
-    old_leader->real_timer_deadline = old_leader->real_timer_interval = 0;
+    old_leader->real_timer_node.key = old_leader->real_timer_interval = 0;
     if (active) real_timer_insert(task);
     real_timer_publish_locked();
     memcpy(task->cpu_timers, old_leader->cpu_timers, sizeof(task->cpu_timers));
@@ -1750,12 +1817,12 @@ void kernel_signal_timer_expire(void)
             SCHEDULER_TASK_BORROW(leader,0);
             {
                 KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-                if (!real_timers || real_timers->real_timer_deadline > now) break;
-                leader = real_timers;
+                if (!real_timer_first || real_timer_first->key > now) break;
+                leader = real_timer_owner(real_timer_first);
                 scheduler_task_get_locked(leader);
                 real_timer_remove(leader);
                 real_timer_publish_locked();
-                earliest = real_timers ? real_timers->real_timer_deadline : UINT64_MAX;
+                earliest = real_timer_first ? real_timer_first->key : UINT64_MAX;
             }
             SCHEDULER_TASK_BORROW(representative,signal_group_representative_get(leader));
             if(representative&&signal_send_one(leader,14U,0,1,128,0,0,0)!=KERNEL_SIGNAL_STATUS_OK)__builtin_trap();

@@ -11,11 +11,14 @@ static struct arch_mmu_page_table kernel;
 static unsigned access_calls, fences;
 static uint64_t observed_root = UINT64_MAX;
 static unsigned root_accesses;
+static uint64_t observed_data = UINT64_MAX;
+static unsigned data_accesses;
 void mm_test_fence(uint64_t,int);
 static void *access(uint64_t physical)
 {
     access_calls++;
     if (physical == observed_root) root_accesses++;
+    if (physical == observed_data) data_accesses++;
     return physical < sizeof(pool) ? pool + physical : 0;
 }
 void riscv_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int instructions)
@@ -99,10 +102,13 @@ int main(void)
  assert(!prepared.table_mask && space.table_pages==table_pages);
  assert(!root_accesses && "live lookup and publication must reuse the owned root mapping");
  observed_root=UINT64_MAX;
+ observed_data=next;
  assert(!arch_mmu_user_protect_owned_page(&space,va+BOAROS_PAGE_SIZE,0));
  assert(arch_mmu_user_protect_resident_page(&space,va+2*BOAROS_PAGE_SIZE,0)==ARCH_MMU_STATUS_NOT_MAPPED);
  assert(!arch_mmu_user_protect_resident_page(&space,va+BOAROS_PAGE_SIZE,ARCH_MMU_READ));
  assert(!arch_mmu_user_protect_resident_page(&space,va+BOAROS_PAGE_SIZE,0));
+ assert(!data_accesses && "protection changes only the published leaf, not its backing page");
+ observed_data=UINT64_MAX;
  const unsigned window=65536/BOAROS_PAGE_SIZE;
  unsigned empty;
  access_calls=0;

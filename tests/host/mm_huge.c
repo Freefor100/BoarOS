@@ -30,6 +30,11 @@ static uint64_t allocate(void)
     return physical;
 }
 #define HUGE (UINT64_C(1)<<21)
+static uint32_t protection(void *context, uint64_t address)
+{
+    assert(address == HUGE);
+    return *(const uint32_t *)context;
+}
 static void drain(struct kernel_mm_retirement *batch)
 {
     arch_mmu_flush_all();
@@ -57,6 +62,20 @@ int main(void)
     prepared.tables[0]=allocate();
     assert(!arch_mmu_user_map_prepared_order(&parent,HUGE,data,ARCH_MMU_READ|ARCH_MMU_WRITE,0,9,&prepared));
     assert(prepared.tables[0]==KERNEL_MM_NO_PAGE && parent.table_pages==2 && parent.leaf_pages==512);
+    uint32_t perms=0;
+    uint64_t protect_cursor=HUGE;
+    uint64_t visits=parent.protect_visits;
+    assert(arch_mmu_user_protect_batch(&parent,&protect_cursor,HUGE+BOAROS_PAGE_SIZE,
+        2*HUGE,protection,&perms)==ARCH_MMU_STATUS_INVALID);
+    assert(parent.leaf_pages==512 && parent.protected_pages==0);
+    protect_cursor=HUGE;
+    assert(!arch_mmu_user_protect_batch(&parent,&protect_cursor,HUGE,2*HUGE,protection,&perms));
+    assert(protect_cursor==2*HUGE && parent.protect_visits-visits==1);
+    assert(parent.leaf_pages==0 && parent.protected_pages==512);
+    perms=ARCH_MMU_READ|ARCH_MMU_WRITE;
+    protect_cursor=HUGE;
+    assert(!arch_mmu_user_protect_batch(&parent,&protect_cursor,HUGE,2*HUGE,protection,&perms));
+    assert(parent.leaf_pages==512 && parent.protected_pages==0);
     struct kernel_mm_leaf leaf;
     assert(!arch_mmu_user_leaf_snapshot(&parent,HUGE+12345,&leaf));
     assert(leaf.virtual_address==HUGE && leaf.physical_address==data && leaf.order==9 && !leaf.cow);
