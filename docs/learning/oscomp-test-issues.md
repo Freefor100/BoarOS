@@ -12,6 +12,22 @@
 
 **压力测例的耗时与计分单位不同。** `fs_fill` 会反复写入、同步，直到填满测试分区。`shm_test` 的默认压力场景没有内部运行上限，也不输出摘要。`keyctl02` 反复并发读取和撤销密钥，最后对整个场景报告结果，增加循环次数不会增加可计分的断言。类似的有 `dio_append`、`dio_sparse`、`inotify09`、`mmap1`、`mmap3` 和 `starvation`。兼容分支因整轮时间预算跳过的程序及逐项理由见[初赛跳过表](../../tests/oscomp/ltp-skips.tsv)。线上整轮预算为 7,200 秒，本地初赛框架的虚拟机时限为 3,600 秒。兼容分支对单个程序另设 120 秒的默认监督时限。监督程序终止、测例自行报告 `TCONF`（配置不适用）和无摘要得零分各有不同原因。
 
+### 零分时，怎样判断程序执行到了哪一步
+
+**配置跳过（`TCONF`）表示测例检查了一项运行前提，并决定不执行相应变体。** 同一种结果可以来自三处，归因取决于紧跟在 `TCONF` 后的诊断。
+
+| 官方程序检查的前提 | 谁提供这项条件 | 日志能说明什么 |
+|---|---|---|
+| 网络压力脚本在启动收发程序前加载 `check_envval`。这个公共脚本先查 `cut`、`locale`、`rsh` 三条命令，再用 `locale` 枚举需要清除的语言环境变量。 | 发布盘的用户态工具与双端测试环境 | `command locale not found` 表示程序在准备环境时就退出。许多网络脚本复用同一段代码，因此同一个缺失命令可以让整批脚本跳过。补入命令后还需满足远端执行和网络接口等条件。[公共脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/ltp-full-20240524/testcases/network/stress/ns-tools/check_envval) |
+| `setresuid02_16` 等变体只测试旧式 16 位身份编号入口。 | 目标架构的系统调用表 | RISC-V 64 位和 LoongArch 64 位没有这类旧入口。日志中的 `16-bit version … is not supported` 只适用于该变体，原生身份接口由普通版本测试。 |
+| `hugemmap21` 使用公共函数准备大页。公共函数先检查 `/sys/kernel/mm/hugepages/` 是否可访问。 | 运行内核导出的查询接口及其挂载环境 | 路径不可访问时，测例会直接打印 `hugetlbfs is not supported`；仅凭这句无法判断大页文件系统能否挂载。另一种提示 `Not enough hugepages for testing` 表示大页数量未满足测例要求。[大页准备函数](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_hugepage.c) |
+
+**断言失败（`TFAIL`）要看程序在比较什么。** 有的断言比较系统调用的返回值，有的只检查启动参数。例如 `getrusage03_child` 是由父程序传参启动的辅助程序。初赛把它当独立程序无参启动时，它首先检查参数数量，然后报告 `argc is 1, expected more than two`。这条失败属于初赛调用方式，尚未检查进程资源用量。[父程序的启动调用](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03.c) · [辅助程序的参数检查](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03_child.c)
+
+**测试中断（`TBROK`）表示程序无法正常继续。** 例如 `acct02` 的 `Cannot parse kernel .config` 出现在选择记账记录格式时。测试环境没有提供可读取的配置，程序还没有比较实际记账数据。`creat07_child` 单独启动时报的是另一项前提缺失：父程序没有通过 `LTP_IPC_PATH` 告诉它到哪里连接测试框架的进程间通信区。中断也可能发生在执行或清理阶段。同一程序既有 `TFAIL` 又有 `TBROK` 时，应分别看哪条断言失败、哪个步骤中断。
+
+**没有摘要，只说明判分器取不到通过数。** `mincore01` 会逐条报告旧式 `TPASS`，其中 `failed as expected` 表示内核正确拒绝了非法输入。另一种完全不同的情况是 `sched_datafile`：上游把它作为调度压力测试的输入文件，初赛却尝试将其作为命令执行。这两个文件都没有计分摘要，只有前者的输出可以证明执行过功能断言。[mincore01 的断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mincore/mincore01.c) · [调度测例怎样使用输入文件](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/sched/sched_stress/sched_stress.sh)
+
 ## 发布盘缺少账户、命令或运行库
 
 ### 权限测例为什么需要两份账户文件
