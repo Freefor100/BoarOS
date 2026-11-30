@@ -2532,10 +2532,12 @@ tcp_output_control_segment_netif(const struct tcp_pcb *pcb, struct pbuf *p,
 #endif
   TCP_STATS_INC(tcp.xmit);
 #if BOAROS_LWIP_LINUX_LOOPBACK && LWIP_HAVE_LOOPIF && !LWIP_NETIF_LOOPBACK_MULTITHREADING
-  /* This private control packet has no retransmission owner. On serial lo
-   * the receive queue can take it after the IP header is complete. */
-  int transfer = netif == netif_get_loopif() && !boaros_lwip_parallel_enabled();
-  if (transfer) p->boaros_loopback_transfer = BOAROS_LOOPBACK_TRANSFER;
+  /* Control packets have no retransmission owner. A local connection's
+   * shard can take this buffer while the sender holds its protocol lock.
+   * The common IP queue may adopt only under serial protocol execution. */
+  int transfer = netif == netif_get_loopif();
+  if (transfer) p->boaros_loopback_transfer = boaros_lwip_parallel_enabled() ?
+      BOAROS_LOOPBACK_SHARD_TRANSFER : BOAROS_LOOPBACK_TRANSFER;
 #endif
 #if BOAROS_USER_SMP
   struct netif **ack_batch = boaros_lwip_tcp_context_current()->input_ack_batch;
