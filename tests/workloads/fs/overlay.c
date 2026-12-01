@@ -86,6 +86,8 @@ static void populate(void)
     CHECK(!setxattr(LOWER "/alpha", "user.copyup", "value", 5, XATTR_CREATE));
     create_file(LOWER "/shared", "physical-lower");
     create_file(LOWER "/removed", "hide");
+    create_file(LOWER "/upgrade", "old-version");
+    create_file(LOWER "/backup", "hidden");
     create_file(UPPER "/shared", "upper");
     create_file(UPPER "/only-upper", "upper-only");
     CHECK(!mkdir(LOWER "/opaque", 0755));
@@ -385,12 +387,45 @@ static void multiple_lowers(void)
     CHECK(!umount(VIEW) && !umount(second) && !rmdir(second));
 }
 
+static void replace_with_backup(void)
+{
+    CHECK(!unlink(VIEW "/backup"));
+    CHECK(!link(VIEW "/upgrade",VIEW "/backup"));
+    struct stat source, backup;
+    CHECK(!stat(VIEW "/upgrade",&source) && !stat(VIEW "/backup",&backup));
+    CHECK(source.st_ino==backup.st_ino && source.st_nlink==2 && backup.st_nlink==2);
+    DIR *directory=opendir(VIEW);
+    CHECK(directory);
+    unsigned names=0;
+    struct dirent *entry;
+    while ((entry=readdir(directory))) {
+        if (strcmp(entry->d_name,"upgrade") && strcmp(entry->d_name,"backup")) continue;
+        CHECK(entry->d_ino==source.st_ino);
+        names++;
+    }
+    CHECK(names==2 && !closedir(directory));
+    int old=open(VIEW "/upgrade",O_RDONLY);
+    CHECK(old>=0);
+    create_file(VIEW "/replacement","new-version");
+    CHECK(!rename(VIEW "/replacement",VIEW "/upgrade"));
+    check_file(VIEW "/upgrade","new-version");
+    check_file(VIEW "/backup","old-version");
+    CHECK(!unlink(VIEW "/backup") && !fstat(old,&source) && !source.st_nlink);
+    check_bytes(old,"old-version");
+    CHECK(!close(old) && !unlink(VIEW "/upgrade"));
+    missing(VIEW "/backup");
+    missing(VIEW "/upgrade");
+    check_file(LOWER "/upgrade","old-version");
+    puts("OVERLAY CASE hardlink-copy-up-replace PASS");
+}
+
 int main(void)
 {
     populate();
     CHECK(!mount("overlay", VIEW, "overlay", 0, OPTIONS));
     struct statfs status;
     CHECK(!statfs(VIEW, &status) && (unsigned long)status.f_type == 0x794c7630UL);
+    replace_with_backup();
     check_file(VIEW "/alpha", "lower");
     check_file(VIEW "/shared", "upper");
     const char *const before[] = {".", "..", "alpha", "shared", "removed", "only-upper",

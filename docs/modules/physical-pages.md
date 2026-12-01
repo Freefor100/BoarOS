@@ -78,7 +78,7 @@ $$
 
 | 接口组 | 语义与典型消费者 |
 | :--- | :--- |
-| **单页与高阶整块分配**（`allocate` / `allocate_order` / `allocate_order_nosleep`） | 分配 $2^{\text{order}}$ 个物理连续且按块大小自然对齐的页帧；`nosleep` 变体只做单次伙伴尝试，绝不触发回收或睡眠。内核线程栈（order-1，8 KiB）、内核大对象堆和原生大页均使用高阶接口 |
+| **单页与高阶整块分配**（`allocate` / `allocate_order` / `allocate_order_nosleep`） | 分配 $2^{\text{order}}$ 个物理连续且按块大小自然对齐的页帧；`nosleep` 变体只做单次伙伴尝试，绝不触发回收或睡眠。内核线程栈、内核大对象堆和原生大页均使用高阶接口 |
 | **已拆分的连续页**（`allocate_contiguous`） | 先申请 $2^{\text{order}}$ 连续页，再在同一次锁保护内将私有子树拆成独立的 0 阶页帧（`split_allocated_pages`），调用者可逐页共享或释放，不能按高阶整块释放 |
 | **批量分配与批量引用**（`allocate_batch` / `acquire_batch` / `release_batch` / `release_order_batch`） | 单次分配器锁内最多处理 **16 项**（`PHYSICAL_PAGE_ALLOCATION_BATCH_MAX` / `PHYSICAL_PAGE_REFERENCE_BATCH_MAX`）。`allocate_batch` 自动将合适的大块拆成独立 0 阶页，不要求整批物理连续；`release_order_batch` 供虚拟内存退休批次在跨核 TLB 失效后一次归还混合阶数的页帧与页表 |
 | **共享引用与写时复制借用**（`acquire` / `acquire_order` / `cow_borrow` / `cow_borrow_order`） | 32 位引用计数保护共享页（页缓存、写时复制、用户页固定借用）。`cow_borrow` 在同一次持锁内返回原引用数，仅当原引用数大于 1 时原子递增临时借用引用；引用数为 1 时直接原地恢复写权限，避免两次取锁。高阶整块引用仅维护块头计数，不触碰尾页元数据 |

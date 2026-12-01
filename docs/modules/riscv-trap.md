@@ -118,7 +118,7 @@ flowchart TD
 ### 中断开关与内核栈边界
 
 - **`riscv_interrupt_restore()` 使用纪律**：与底层单指令实现一致，`riscv_interrupt_restore(old)` 仅在 `old & RISCV_SSTATUS_SIE` 非零时重新开启 `SIE`，默认调用前中断已经关闭。若某耗时 C 路径（如 `getrandom`）在内核态临时开启了中断，结束时必须先显式关中断再恢复入口状态，严禁在中断仍开启状态下直接写 `sscratch` 或进入 `riscv_trap_return`，否则窗口期到达的异步中断会将半恢复的内核现场误判为用户陷入。
-- **内核栈布局与保护**。CPU0 启动和空闲任务使用 `.bss` 末尾的 16 KiB 静态启动栈。普通任务的栈位于 `RISCV_KERNEL_STACK_WINDOW_BASE`（`0xffffffffc0000000`）窗口，每槽底部保留 4 KiB 未映射保护页（Guard Page）。发布构建每任务栈为 8 KiB，成本诊断构建为 16 KiB。陷入复用当前任务的内核栈。
+- **内核栈布局与保护**。第 0 号处理器启动和空闲任务使用 `.bss` 末尾的 16 KiB 静态启动栈。普通任务使用 16 KiB 内核栈，每槽底部保留 4 KiB 未映射保护页（Guard Page）。内核在处理叠加文件系统操作时仍可能遇到监督态中断，陷入入口在当前任务栈上保存寄存器，栈空间需同时容纳文件系统调用链和陷入帧。
 - **成本观测插桩（默认关闭）**：开启 `BOAROS_COST_DIAGNOSTICS` 时，汇编入口在保存 `t0`/`t1` 后采样 `rdtime` 时间戳，返回尾在恢复 `t0`/`t1` 前发布结束时间戳，不改变 288 字节 Trap Frame 布局；采样盲区与口径见 [内核成本观测](kernel-cost.md)。
 
 ### 定向验证入口

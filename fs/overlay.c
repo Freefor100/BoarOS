@@ -2,6 +2,7 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <string.h>
+#include "../third_party/lwext4/include/misc/tree.h"
 
 #define OVERLAY_MAGIC UINT64_C(0x794c7630)
 #define UPPER_INODE (UINT64_C(1) << 63)
@@ -20,6 +21,17 @@ struct overlay_copy_work {
     struct kernel_vfs_stat stat;
     struct kernel_vfs_file file;
 };
+struct overlay_origin {
+    RB_ENTRY(overlay_origin) index;
+    uint64_t inode, upper_inode;
+    uint32_t generation, upper_generation;
+};
+RB_HEAD(overlay_origins, overlay_origin);
+
+static int origin_order(const struct overlay_origin *a,const struct overlay_origin *b)
+{ return a->upper_inode<b->upper_inode ? -1 : a->upper_inode!=b->upper_inode; }
+RB_GENERATE_INTERNAL(overlay_origins,overlay_origin,index,origin_order,static inline)
+
 struct overlay_mount {
     struct kernel_vfs_instance instance;
     struct kernel_vfs_mount view;
@@ -29,6 +41,7 @@ struct overlay_mount {
     const struct kernel_credentials *creator;
     struct overlay_mount *next;
     struct overlay_work *cleanup;
+    struct overlay_origins origins;
     uint64_t temporary;
 };
 struct overlay_node {
@@ -185,9 +198,47 @@ static uint64_t layer_inode(uint64_t inode,bool up,unsigned slot)
     return up ? inode | UPPER_INODE : inode | ((uint64_t)slot << LAYER_INODE_BITS);
 }
 
-static uint64_t inode_number(const struct kernel_vfs_path *p,bool up,unsigned slot)
+static uint32_t layer_generation(const struct kernel_vfs_path *p)
 {
-    return layer_inode(kernel_vfs_path_inode(p),up,slot);
+    struct kernel_vfs_node *n=p->file.private_data;
+    return n->instance->ops->export->generation(n);
+}
+
+static struct overlay_origin *find_origin(struct overlay_mount *m,uint64_t inode)
+{
+    struct overlay_origin probe={.upper_inode=inode};
+    return RB_FIND(overlay_origins,&m->origins,&probe);
+}
+
+static uint64_t inode_number(struct overlay_mount *m,const struct kernel_vfs_path *p,
+    bool up,unsigned slot,uint32_t *generation)
+{
+    uint64_t inode=kernel_vfs_path_inode(p);
+    if (generation) *generation=layer_generation(p);
+    if (up) {
+        /* A promoted object keeps the same identity through all upper names. */
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        struct overlay_origin *origin=find_origin(m,inode);
+        if (origin && origin->upper_generation==(generation ? *generation : layer_generation(p))) {
+            if (generation) *generation=origin->generation;
+            return origin->inode;
+        }
+    }
+    return layer_inode(inode,up,slot);
+}
+
+static void forget_origin(struct overlay_mount *m,const struct kernel_vfs_path *upper_path)
+{
+    if (!upper_path) return;
+    struct overlay_origin *origin;
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        origin=find_origin(m,kernel_vfs_path_inode(upper_path));
+        if (origin && origin->upper_generation==layer_generation(upper_path))
+            RB_REMOVE(overlay_origins,&m->origins,origin);
+        else origin=NULL;
+    }
+    if (origin) kernel_heap_release(m->instance.heap,origin);
 }
 
 static int close_node(struct kernel_vfs_node *node)
@@ -219,8 +270,8 @@ static int publish(struct kernel_vfs_mount *view,struct kernel_vfs_node *parent,
     }
     memcpy(e->name,name,length);
     e->parent=parent;
-    e->generation=backing->instance->ops->export->generation(backing);
-    e->vfs.inode=parent ? inode_number(path,match->upper!=NULL,match->lower_slot) : UINT64_MAX;
+    e->vfs.inode=inode_number(match->mount,path,match->upper!=NULL,match->lower_slot,&e->generation);
+    if (!parent) e->vfs.inode=UINT64_MAX;
     e->vfs.mode=backing->mode;
     e->vfs.uid=backing->uid;
     e->vfs.gid=backing->gid;
@@ -412,11 +463,20 @@ static int copy_one(struct overlay_mount *m,struct overlay_node *e)
         error=-KERNEL_EOPNOTSUPP;
     struct overlay_work *work=&copy->cleanup;
     if (error) { finish_work(m,work,false,directory); return error; }
+    struct overlay_origin *origin;
+    if (kernel_heap_allocate(m->instance.heap,sizeof(*origin),(void **)&origin)) {
+        finish_work(m,work,false,directory);
+        return -KERNEL_ENOMEM;
+    }
     const char *name=work->name;
     struct kernel_vfs_file *file=&copy->file;
     if (directory) error=kernel_vfs_mkdir_at(m->work,m->work,name,0700,0);
     else error=kernel_vfs_create_at(m->work,m->work,name,0600,file,0);
-    if (error) { finish_work(m,work,false,directory); return error; }
+    if (error) {
+        finish_work(m,work,false,directory);
+        kernel_heap_release(m->instance.heap,origin);
+        return error;
+    }
 
     PATH_OWNER(candidate);
     error=lookup(m->work,name,strlen(name),&candidate);
@@ -437,10 +497,23 @@ static int copy_one(struct overlay_mount *m,struct overlay_node *e)
         if (!error) error=kernel_vfs_sync(file,0,&observed);
         if (kernel_vfs_close(file) && !error) error=-KERNEL_EIO;
     }
-    if (!error) error=kernel_vfs_rename_at(m->work,parent,m->work,name,e->name,1);
+    if (!error) error=kernel_vfs_rename_layer_entries(m->work,parent,name,e->name,1);
     finish_work(m,work,error!=0,directory);
-    if (error) return error;
-    __atomic_store_n(&e->upper,candidate,__ATOMIC_RELEASE);
+    if (error) {
+        kernel_heap_release(m->instance.heap,origin);
+        return error;
+    }
+    *origin=(struct overlay_origin){.inode=e->vfs.inode,.generation=e->generation,
+        .upper_inode=kernel_vfs_path_inode(candidate),.upper_generation=layer_generation(candidate)};
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        struct overlay_origin *stale=find_origin(m,origin->upper_inode);
+        if (stale) RB_REMOVE(overlay_origins,&m->origins,stale);
+        RB_INSERT(overlay_origins,&m->origins,origin);
+        __atomic_store_n(&e->upper,candidate,__ATOMIC_RELEASE);
+        origin=stale;
+    }
+    if (origin) kernel_heap_release(m->instance.heap,origin);
     candidate=NULL;
     return 0;
 }
@@ -631,7 +704,18 @@ static int read_directory(struct kernel_vfs_file *f,struct kernel_vfs_dir_batch 
                     if (hidden<0) return hidden;
                     if (hidden) continue;
                 }
-                inode=layer_inode(inode,!phase,phase ? phase-1 : 0);
+                bool copied=false;
+                if (!phase) {
+                    KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+                    copied=find_origin(volume(e->vfs.instance),inode)!=NULL;
+                }
+                if (copied) {
+                    PATH_OWNER(path);
+                    int error=lookup(layer,name,size,&path);
+                    if (error) return error;
+                    if (!path) continue;
+                    inode=inode_number(volume(e->vfs.instance),path,true,0,NULL);
+                } else inode=layer_inode(inode,!phase,phase ? phase-1 : 0);
             }
             uint64_t cookie=position|((uint64_t)phase << COOKIE_BITS);
             if (kernel_vfs_dir_emit(output,cookie,inode,record[18],name,strlen(name))!=1) return 1;
@@ -747,9 +831,9 @@ static int create_object(struct kernel_vfs_mount *view,uint64_t parent_inode,
         error=kernel_vfs_path_xattr(candidate,KERNEL_XATTR_SET,OPAQUE_XATTR,&opaque,1,0);
     }
     if (!error && directory && hidden)
-        error=kernel_vfs_exchange_layer_entries(m->work,destination,work_name,name);
+        error=kernel_vfs_rename_layer_entries(m->work,destination,work_name,name,2);
     else if (!error)
-        error=kernel_vfs_rename_at(m->work,destination,m->work,work_name,name,hidden ? 0 : 1);
+        error=kernel_vfs_rename_layer_entries(m->work,destination,work_name,name,hidden ? 0 : 1);
     finish_work(m,pending,error!=0 || (directory && hidden),error!=0 && directory);
     if (error) return error;
     if (output) {
@@ -759,7 +843,7 @@ static int create_object(struct kernel_vfs_mount *view,uint64_t parent_inode,
     }
     if (handle) {
         struct kernel_vfs_node *backing = candidate->file.private_data;
-        *handle = (struct kernel_vfs_handle){.inode = inode_number(candidate, true, 0),
+        *handle = (struct kernel_vfs_handle){.inode = inode_number(m,candidate,true,0,NULL),
             .generation = backing->instance->ops->export->generation(backing)};
         filesystem_id(i, handle->filesystem);
     }
@@ -821,14 +905,15 @@ static int remove_resolved(struct kernel_vfs_mount *view,uint64_t number,const c
             error=kernel_vfs_mknod_at(m->work,m->work,work->name,KERNEL_VFS_S_IFCHR,0,0);
             bool created=error==0;
             if (created)
-                error=kernel_vfs_exchange_layer_entries(m->work,destination,work->name,name);
+                error=kernel_vfs_rename_layer_entries(m->work,destination,work->name,name,2);
             finish_work(m,work,created,!error && directory);
         } else {
-            error=kernel_vfs_rename_at(destination,m->work,destination,name,work->name,1);
+            error=kernel_vfs_rename_layer_entries(destination,m->work,name,work->name,1);
             finish_work(m,work,!error,directory);
         }
     }
     if (!error && last_link) {
+        forget_origin(m,upper(e));
         KERNEL_LOCK_SCOPE(io);
         kernel_vfs_node_lock(node,&io,1);
         node->unlinked=1;
@@ -841,6 +926,35 @@ static void release_unlinked(struct kernel_vfs_node *node)
     KERNEL_LOCK_SCOPE(io);
     kernel_vfs_node_lock(node,&io,1);
     if (!node->open_files) node->retired=1;
+}
+
+static int link_inode(struct kernel_vfs_instance *i,uint64_t inode,uint64_t parent_inode,
+    const char *name)
+{
+    struct overlay_mount *m=volume(i);
+    NODE_OWNER(source)=kernel_vfs_node_pin(i,inode);
+    NODE_OWNER(parent)=kernel_vfs_node_pin(i,parent_inode);
+    if (!source || !parent) return -KERNEL_ENOENT;
+    struct overlay_node *from=entry(source),*to=entry(parent);
+    int error=ensure_upper(from);
+    if (!error) error=ensure_upper(to);
+    if (error) return error;
+    LAYER_CREDS(m);
+    struct kernel_vfs_path *backing=upper(from),*destination=upper(to);
+    PATH_OWNER(old);
+    error=lookup(destination,name,strlen(name),&old);
+    if (error) return error;
+    if (!old) return kernel_vfs_link_at(backing,destination,destination,name);
+    int hidden=is_whiteout(old);
+    if (hidden<=0) return hidden ? hidden : -KERNEL_EEXIST;
+
+    struct overlay_work *work=prepare_work(m,sizeof(*work));
+    if (!work) return -KERNEL_ENOMEM;
+    error=kernel_vfs_link_at(backing,m->work,m->work,work->name);
+    bool created=error==0;
+    if (created) error=kernel_vfs_rename_layer_entries(m->work,destination,work->name,name,0);
+    finish_work(m,work,created && error!=0,false);
+    return error;
 }
 
 static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const char *old_name,
@@ -872,7 +986,8 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const 
     }
     if (new.lower && is_dir(old.upper)) return -KERNEL_EXDEV;
     if ((flags&1U) && target_exists) return -KERNEL_EEXIST;
-    uint64_t replaced=target_exists ? inode_number(new.upper ? new.upper : new.lower,new.upper!=NULL,new.lower_slot) : 0;
+    uint64_t replaced=target_exists ? inode_number(m,new.upper ? new.upper : new.lower,
+        new.upper!=NULL,new.lower_slot,NULL) : 0;
     bool last_link=false;
     if (target_exists) {
         struct kernel_vfs_path *target=new.upper ? new.upper : new.lower;
@@ -888,9 +1003,10 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const 
     }
     error=ensure_upper(to);
     if (error) return error;
-    error=kernel_vfs_rename_at(upper(from),upper(to),upper(from),old_name,new_name,
+    error=kernel_vfs_rename_layer_entries(upper(from),upper(to),old_name,new_name,
         replaced==0 && new.upper ? 0 : flags);
     if (!error) {
+        if (last_link) forget_origin(m,new.upper);
         result->changed=1;
         result->replaced_inode=replaced;
         result->replaced_last_link=last_link;
@@ -936,6 +1052,11 @@ static int unmount(struct kernel_vfs_mount *view)
             kernel_heap_release(m->instance.heap,work);
         } while (m->cleanup);
     }
+    struct overlay_origin *origin;
+    while ((origin=RB_MIN(overlay_origins,&m->origins))) {
+        RB_REMOVE(overlay_origins,&m->origins,origin);
+        kernel_heap_release(m->instance.heap,origin);
+    }
     {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         struct overlay_mount **link=&active_overlays;
@@ -970,7 +1091,7 @@ static const struct kernel_vfs_backend overlay_ops={
     .accessed=accessed,.modified=modified,.set_mode=set_mode,.set_owner=set_owner,.set_times=set_times,.xattr=xattr,
     .create=create,.mkdir=mkdir,.symlink=symlink,.remove_resolved=remove_resolved,
     .create_with_handle=create_with_handle,
-    .release_unlinked=release_unlinked,.rename=rename_inode,
+    .release_unlinked=release_unlinked,.rename=rename_inode,.link=link_inode,
     .read_directory=read_directory,.sync_filesystem=sync_filesystem,.remount=remount,.unmount=unmount,
     .sync_metadata=sync_metadata,
 };

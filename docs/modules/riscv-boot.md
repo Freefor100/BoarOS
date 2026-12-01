@@ -72,7 +72,7 @@ flowchart TD
 | `0xffffffc000000000` 起 | `128 GiB`（`RISCV_DIRECT_MAP_BASE`） | 全局不可执行（NX）；镜像 `.text`/`.rodata` 对应区为 R，其余 RAM 为 RW | 物理内存线性直接映射区，物理地址 `PA` 对应虚拟地址 `PA + 0xffffffc000000000` |
 | `0xffffffe000000000` 起 | 至 `0xffffffff80000000`（`RISCV_KERNEL_MMIO_BASE`） | RW（仅监督者模式） | 外设内存映射 I/O（MMIO）高半区别名区；早期 UART 位于 `0xffffffe010000000`，Goldfish RTC 位于 `0xffffffe000101000`，同时映射 DTB 发现的 UART、PLIC 与全部 VirtIO MMIO 区域 |
 | `0xffffffff80000000` 起 | 内核镜像长度（`RISCV_KERNEL_VIRTUAL_BASE`） | `.text` 为 RX，`.rodata` 为 R，`.data`/`.bss` 为 RW | 高半区内核代码与静态数据段 |
-| `0xffffffffc0000000` 起 | `128 MiB`（`RISCV_KERNEL_STACK_WINDOW_BASE`） | 预留空顶层页表子树，运行时按需插入 RW 叶子 | 内核任务栈窗口，每个槽位 `0x3000`（12 KiB）= 4 KiB 未映射保护页（Guard Page） + 8 KiB 内核栈；在任何用户进程复制内核根页表项前预留，保证所有地址空间共享同一内核栈窗口 |
+| `0xffffffffc0000000` 起 | `256 MiB`（`RISCV_KERNEL_STACK_WINDOW_BASE`） | 预留空顶层页表子树，运行时按需插入可读写的叶页表项 | 内核任务栈窗口。每个槽位为 20 KiB，由 4 KiB 未映射保护页（Guard Page）和 16 KiB 内核栈组成。窗口在建立用户地址空间之前预留，供所有地址空间共享。 |
 
 3. **地址切换与栈帧隔离**：`kernel_main` 先激活过渡页表，随即调用 `riscv_relocate_to_high(offset)` 将 `ra`、`sp`、`tp` 以及 `stvec` 统一加上高半区偏移量 `KERNEL_VIRTUAL_BASE - physical_start`，跳往高半区地址并重新装载高半区 `gp`。之后调用标记为 `__attribute__((noinline, noreturn))` 的 `kernel_main_high()`，确保切换前栈帧中可能残留的低地址局部指针不会跨入最终页表阶段。`kernel_main_high()` 激活最终页表后，低地址映射立即失效，随即调用 `virt_uart_use_kernel_mapping()` 将串口基址切换至高半区 `0xffffffe010000000`。
 

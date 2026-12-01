@@ -6566,7 +6566,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
                          struct kernel_vfs_path *new_start,
                          struct kernel_vfs_path *root,
                          const char *old_input, const char *new_input,
-                         unsigned flags,bool exchange)
+                         unsigned flags,char (*components)[256])
 {
     if (!old_start || !old_start->file.mount || !old_start->file.mount->private_data) return -KERNEL_EINVAL;
     VFS_PATH_WALK(walk,old_start,root);
@@ -6577,22 +6577,35 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
 
     struct kernel_vfs_path *source = 0, *target = 0, *new_parent = 0;
     struct kernel_vfs_path *source_parent = 0;
-    char missing[256] = {0}, old_component[256];
+    const char *old_component=old_input,*missing=new_input;
     char *new_name = 0;
     char *exchange_name = NULL;
     struct kernel_vfs_rename_result renamed = {0};
-    int old_special, new_special, old_trailing, new_trailing;
+    int old_special=0,new_special=0,old_trailing=0,new_trailing=0;
     int result;
+    bool exchange=(flags&2U)!=0;
     if ((flags & ~7U) || ((flags & 2U) && (flags & 5U))) return -KERNEL_EINVAL;
     if ((flags & 6U) && !exchange) return -KERNEL_ENOTSUP;
     if (!old_start || !new_start || !root || !old_input || !new_input)
         return -KERNEL_EINVAL;
-    result = rename_parent(old_start, root, old_input, &source_parent,
-                             old_component, &old_special, &old_trailing, &walk);
-    if (result) goto Finish;
-    result = rename_parent(new_start, root, new_input, &new_parent,
-                             missing, &new_special, &new_trailing, &walk);
-    if (result) goto Finish;
+    if (components) {
+        result=rename_parent(old_start,root,old_input,&source_parent,components[0],
+            &old_special,&old_trailing,&walk);
+        if (result) goto Finish;
+        result=rename_parent(new_start,root,new_input,&new_parent,components[1],
+            &new_special,&new_trailing,&walk);
+        if (result) goto Finish;
+        old_component=components[0];
+        missing=components[1];
+    } else {
+        /* OverlayFS has already resolved the directories and final names. */
+        result=kernel_vfs_path_acquire(old_start);
+        if (result) goto Finish;
+        source_parent=old_start;
+        result=kernel_vfs_path_acquire(new_start);
+        if (result) goto Finish;
+        new_parent=new_start;
+    }
     if (source_parent->file.mount != new_parent->file.mount) {
         result = -KERNEL_EXDEV;
         goto Finish;
@@ -6801,13 +6814,14 @@ Finish:
 int kernel_vfs_rename_at(struct kernel_vfs_path *old_start,struct kernel_vfs_path *new_start,
     struct kernel_vfs_path *root,const char *old_input,const char *new_input,unsigned flags)
 {
-    return vfs_rename_at(old_start,new_start,root,old_input,new_input,flags,(flags & 2U)!=0);
+    char components[2][256];
+    return vfs_rename_at(old_start,new_start,root,old_input,new_input,flags,components);
 }
 
-int kernel_vfs_exchange_layer_entries(struct kernel_vfs_path *old_parent,
-    struct kernel_vfs_path *new_parent,const char *old_name,const char *new_name)
+int kernel_vfs_rename_layer_entries(struct kernel_vfs_path *old_parent,
+    struct kernel_vfs_path *new_parent,const char *old_name,const char *new_name,unsigned flags)
 {
-    return vfs_rename_at(old_parent,new_parent,old_parent,old_name,new_name,2U,true);
+    return vfs_rename_at(old_parent,new_parent,old_parent,old_name,new_name,flags,NULL);
 }
 
 /* The identity index borrows registered nodes. Its embedded links require no
