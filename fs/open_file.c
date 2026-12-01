@@ -99,7 +99,7 @@ int kernel_open_file_fallocate(struct kernel_open_file_description *file,
 }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-enum { READ_TRACKED = 1, READ_FORWARD_SEEK = 2 };
+enum { READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4 };
 
 bool kernel_open_file_positioned_read_ahead(struct kernel_open_file_description *file,
     uint64_t offset,uint64_t length)
@@ -288,18 +288,20 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     if (!count || !file || (!cache_miss && !__atomic_load_n(&file->read_sequential,__ATOMIC_RELAXED))) return;
     uint32_t policy=__atomic_load_n(&file->read_advice,__ATOMIC_RELAXED);
     if (policy&KERNEL_READ_RANDOM) return;
-    const unsigned maximum=BOAROS_PAGE_CACHE_READAHEAD_PAGES*((policy&KERNEL_READ_SEQUENTIAL)?2U:1U);
+    unsigned maximum=BOAROS_PAGE_CACHE_READAHEAD_PAGES*((policy&KERNEL_READ_SEQUENTIAL)?2U:1U);
     if (!open_file_live(file) || file->kind!=KERNEL_OPEN_FILE_KIND_REGULAR ||
         kernel_open_file_memory_backed(file) || kernel_vfs_file_generated(&file->file)) return;
     if (kernel_vfs_data_file(&file->file)!=&file->file) return;
-    /* A demand batch already as large as the prediction window needs no
-     * competing speculative stream. Tiny configured windows still train on
-     * page reads; the useful demand batching threshold starts at 16 KiB. */
     const size_t demand_window=maximum*BOAROS_PAGE_SIZE<16384U?16384U:maximum*BOAROS_PAGE_SIZE;
-    if (count>=demand_window) {reset_read_prediction(file);return;}
+    const bool wide=count>=demand_window && !(policy&KERNEL_READ_NOREUSE);
+    if (count>=demand_window && !wide) {reset_read_prediction(file);return;}
     if (offset>UINT64_MAX-count) __builtin_trap();
-    const unsigned initial=BOAROS_PAGE_CACHE_READAHEAD_PAGES<16384U/BOAROS_PAGE_SIZE?
+    unsigned initial=BOAROS_PAGE_CACHE_READAHEAD_PAGES<16384U/BOAROS_PAGE_SIZE?
         BOAROS_PAGE_CACHE_READAHEAD_PAGES:16384U/BOAROS_PAGE_SIZE;
+    if (wide) {
+        maximum=KERNEL_PAGE_CACHE_STREAM_PAGES;
+        initial=maximum/2;
+    }
     uint64_t cancel=0,cookie=0,end=offset+count,previous_end=0;
     uint64_t next_unread=(end>>BOAROS_PAGE_SHIFT)+!!(end&BOAROS_PAGE_MASK);
     unsigned pages=initial;int queue;
@@ -308,12 +310,12 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
         if (file->read_advice!=policy) return;
         uint64_t last_end=file->read_end;
         unsigned state=file->read_sequential;
-        int sequential=state && follows_read_end(state,last_end,offset);
+        int sequential=state && !!(state&READ_WIDE)==wide && follows_read_end(state,last_end,offset);
         if (!sequential) {
             cancel=file->readahead_cookie;file->readahead_cookie=0;file->readahead_end=0;file->readahead_pages=initial;
         }
         __atomic_store_n(&file->read_end,end,__ATOMIC_RELAXED);
-        __atomic_store_n(&file->read_sequential,READ_TRACKED,__ATOMIC_RELAXED);
+        __atomic_store_n(&file->read_sequential,READ_TRACKED|(wide?READ_WIDE:0),__ATOMIC_RELAXED);
         previous_end=file->readahead_end;cookie=file->readahead_cookie;
         /* 需求读已装入未对齐末端所在页；从下一整页预读，首个窗口仍须有实际跨页进展。 */
         queue=sequential && next_unread>=previous_end &&

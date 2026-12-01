@@ -35,6 +35,7 @@
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES < 0 || BOAROS_PAGE_CACHE_READAHEAD_PAGES > (131072U / BOAROS_PAGE_SIZE)
 #error "BOAROS_PAGE_CACHE_READAHEAD_PAGES must fit the 128 KiB window"
 #endif
+#define KERNEL_PAGE_CACHE_STREAM_PAGES ((512U * 1024U) / BOAROS_PAGE_SIZE)
 
 struct kernel_heap;
 struct kernel_page_cache_record;

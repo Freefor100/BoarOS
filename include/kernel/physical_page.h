@@ -168,6 +168,9 @@ enum physical_page_status physical_page_allocate_two_references(
  * failure; success must be released page-by-page, not with release_order. */
 enum physical_page_status physical_page_allocate_contiguous(
     struct physical_page_allocator *allocator, uint32_t order, uint64_t *address);
+/* Best-effort contiguous base pages for speculative I/O, without reclaim. */
+enum physical_page_status physical_page_try_contiguous(
+    struct physical_page_allocator *allocator, uint32_t order, uint64_t *address);
 /* A transparent anonymous compound allocation can become independent base
  * owners after the caller drains pins and withdraws its huge translation. */
 void physical_page_mark_thp(struct physical_page_allocator *, uint64_t address);
