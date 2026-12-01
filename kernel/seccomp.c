@@ -7,11 +7,13 @@
 #include <kernel/syscall.h>
 #include <kernel/task_state.h>
 #include <kernel/uaccess.h>
+#include "seccomp_notify.h"
 
 #define RET_KILL_PROCESS UINT32_C(0x80000000)
 #define RET_KILL_THREAD UINT32_C(0)
 #define RET_TRAP UINT32_C(0x00030000)
 #define RET_ERRNO UINT32_C(0x00050000)
+#define RET_USER_NOTIF UINT32_C(0x7fc00000)
 #define RET_TRACE UINT32_C(0x7ff00000)
 #define RET_ALLOW UINT32_C(0x7fff0000)
 #define ACTION UINT32_C(0xffff0000)
@@ -20,6 +22,7 @@
 struct kernel_seccomp_filter {
     struct kernel_seccomp_filter *previous;
     struct kernel_heap *heap;
+    struct seccomp_listener *listener;
     uint32_t references, count, path_count;
     struct kernel_bpf_classic_insn instructions[];
 };
@@ -27,7 +30,8 @@ struct kernel_seccomp_filter {
 static int action_supported(uint32_t action)
 {
     return action==RET_KILL_PROCESS || action==RET_KILL_THREAD ||
-        action==RET_TRAP || action==RET_ERRNO || action==RET_TRACE || action==RET_ALLOW;
+        action==RET_TRAP || action==RET_ERRNO || action==RET_USER_NOTIF ||
+        action==RET_TRACE || action==RET_ALLOW;
 }
 
 int kernel_seccomp_validate(const struct kernel_bpf_classic_insn *insns,
@@ -48,8 +52,8 @@ int kernel_seccomp_validate(const struct kernel_bpf_classic_insn *insns,
             return -KERNEL_EOPNOTSUPP;
         case 0x06:
             switch (i->k&ACTION) {
-            case 0x7fc00000:case 0x7ffc0000:
-                return -KERNEL_EOPNOTSUPP; /* USER_NOTIF, LOG */
+            case 0x7ffc0000:
+                return -KERNEL_EOPNOTSUPP; /* LOG */
             default: break; /* Unknown actions deliberately fail closed at run time. */
             }
             break;
@@ -124,7 +128,11 @@ static int copy_in(struct kernel_task *task,void *to,uint64_t from,size_t size)
 int64_t kernel_seccomp_set(struct kernel_task *task,uint32_t mode,uint32_t flags,uint64_t address)
 {
     if (mode!=1 && mode!=2) return -KERNEL_EINVAL;
-    if (flags & ~1U || (mode==1 && flags)) return -KERNEL_EINVAL;
+    if (flags & ~(SECCOMP_TSYNC|SECCOMP_NEW_LISTENER|SECCOMP_TSYNC_ESRCH|SECCOMP_WAIT_KILLABLE_RECV) ||
+        (mode==1 && flags)) return -KERNEL_EINVAL;
+    if ((flags&SECCOMP_WAIT_KILLABLE_RECV) && !(flags&SECCOMP_NEW_LISTENER)) return -KERNEL_EINVAL;
+    if ((flags&(SECCOMP_TSYNC|SECCOMP_NEW_LISTENER|SECCOMP_TSYNC_ESRCH))==
+        (SECCOMP_TSYNC|SECCOMP_NEW_LISTENER)) return -KERNEL_EINVAL;
     if (mode==1) {
         if (address) return -KERNEL_EINVAL;
         return kernel_seccomp_install(task,0,0);
@@ -144,10 +152,16 @@ int64_t kernel_seccomp_set(struct kernel_task *task,uint32_t mode,uint32_t flags
         error=kernel_seccomp_validate(filter->instructions,program.count,&env);
     }
     if (error) {release(heap,filter);return error;}
+    struct seccomp_listener_setup setup={0};
+    if (flags&SECCOMP_NEW_LISTENER) {
+        error=seccomp_listener_prepare(task,flags,&setup);
+        if (error) {release(heap,filter);return error;}
+    }
+    filter->listener=setup.listener;
     filter->heap=heap;filter->references=1;filter->count=program.count;
     int64_t result=kernel_seccomp_install(task,filter,flags);
     if(result) release(heap,filter);
-    return result;
+    return seccomp_listener_finish(&setup,result);
 }
 
 static int ancestor(struct kernel_seccomp_filter *parent,struct kernel_seccomp_filter *child)
@@ -174,6 +188,9 @@ int64_t kernel_seccomp_attach_locked(struct kernel_task *task,
     uint32_t path=filter->count;
     if(task->seccomp_filter)path+=task->seccomp_filter->path_count+4;
     if(path>PATH_MAX)return -KERNEL_ENOMEM;
+    if (flags&SECCOMP_NEW_LISTENER)
+        for (const struct kernel_seccomp_filter *old=task->seccomp_filter;old;old=old->previous)
+            if (seccomp_listener_active(old->listener)) return -KERNEL_EBUSY;
     if(flags&1) {
         struct kernel_task *peer=task->group_next;
         for(;peer!=task;peer=peer->group_next) {
@@ -184,7 +201,7 @@ int64_t kernel_seccomp_attach_locked(struct kernel_task *task,
                 struct kernel_pid *caller=task->identities[KERNEL_PID_TID].identity;
                 kernel_pid_t failed=kernel_pid_number_in(
                     peer->identities[KERNEL_PID_TID].identity,caller?caller->registry:NULL);
-                return failed?failed:-KERNEL_ESRCH;
+                return failed && !(flags&SECCOMP_TSYNC_ESRCH)?failed:-KERNEL_ESRCH;
             }
         }
     }
@@ -210,6 +227,7 @@ int64_t kernel_seccomp_attach_locked(struct kernel_task *task,
 int64_t kernel_seccomp_syscall(struct kernel_task *task,uint32_t operation,uint32_t flags,uint64_t address)
 {
     if (operation<2) return kernel_seccomp_set(task,operation+1,flags,address);
+    if (operation==3 && !flags) return seccomp_notif_sizes(task,address);
     if (operation!=2 || flags) return -KERNEL_EINVAL;
     uint32_t action;
     int error=copy_in(task,&action,address,sizeof(action));
@@ -230,6 +248,7 @@ void kernel_seccomp_release(struct kernel_task *task)
     task->seccomp_filter=0;
     while (filter && __atomic_fetch_sub(&filter->references,1,__ATOMIC_ACQ_REL)==1) {
         struct kernel_seccomp_filter *previous=filter->previous;
+        if (filter->listener) seccomp_listener_drop_filter(filter->listener);
         release(filter->heap,filter);filter=previous;
     }
 }
@@ -251,14 +270,26 @@ static int check(struct kernel_task *task,struct kernel_syscall_request *request
         .instruction_pointer=request->instruction_pointer};
     for (unsigned i=0;i<6;i++) data.args[i]=request->arguments[i];
     uint32_t verdict=RET_ALLOW;
+    struct kernel_seccomp_filter *selected=NULL;
     for (struct kernel_seccomp_filter *f=__atomic_load_n(&task->seccomp_filter,__ATOMIC_ACQUIRE);f;f=f->previous) {
         uint32_t value=kernel_seccomp_run(f->instructions,f->count,&data);
         /* Signed action ordering gives KILL_PROCESS highest precedence. Equal
          * priority preserves data from the most recently installed filter. */
-        if ((int32_t)(value&ACTION)<(int32_t)(verdict&ACTION)) verdict=value;
+        if ((int32_t)(value&ACTION)<(int32_t)(verdict&ACTION)) {
+            verdict=value;
+            selected=f;
+        }
     }
     switch (verdict&ACTION) {
     case RET_ALLOW:return 0;
+    case RET_USER_NOTIF:
+        if (seccomp_notify_user(selected->listener,task,&data,&result->value)) return 0;
+        if (result->value==-KERNEL_ERESTARTSYS) result->action=KERNEL_SYSCALL_ACTION_RETURN;
+        else {
+            kernel_signal_clear_syscall_restart(task);
+            result->action=KERNEL_SYSCALL_ACTION_RETURN_FINAL;
+        }
+        return 1;
     case RET_TRACE:
         if (retrace) return 0;
         if (!kernel_ptrace_seccomp(task,request,result,verdict&0xffff)) {

@@ -52,6 +52,7 @@
 #include "../exec_internal.h"
 #include "private.h"
 #include <kernel/seccomp.h>
+#pragma weak kernel_seccomp_abort
 #include "ptrace_internal.h"
 #include <kernel/remote_memory.h>
 #include <kernel/io_uring.h>
@@ -2025,6 +2026,7 @@ static int cleanup_task_io_requests(struct kernel_task *thread)
     }
     if (thread->io_buffer) kernel_task_io_buffer_release(thread->io_buffer);
     if (thread->io_uring_call && kernel_io_uring_abort(thread)) return -KERNEL_EIO;
+    if (thread->seccomp_call) kernel_seccomp_abort(thread);
     return 0;
 }
 

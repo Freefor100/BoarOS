@@ -10,6 +10,22 @@
 #include <kernel/syscall.h>
 #include <kernel/credentials.h>
 #include <kernel/uaccess.h>
+#include "../../kernel/seccomp_notify.h"
+
+int seccomp_listener_prepare(struct kernel_task *task,unsigned flags,struct seccomp_listener_setup *setup)
+{(void)task;(void)flags;(void)setup;return -KERNEL_EOPNOTSUPP;}
+int seccomp_listener_finish(struct seccomp_listener_setup *setup,int64_t result)
+{(void)setup;return result;}
+int seccomp_listener_active(const struct seccomp_listener *listener)
+{assert(!listener);return 0;}
+void seccomp_listener_drop_filter(struct seccomp_listener *listener)
+{assert(!listener);}
+int seccomp_notify_user(struct seccomp_listener *listener,struct kernel_task *task,
+    const struct kernel_seccomp_data *data,int64_t *result)
+{assert(!listener);(void)task;(void)data;*result=-KERNEL_ENOSYS;return 0;}
+int seccomp_notif_sizes(struct kernel_task *task,uint64_t address)
+{(void)task;(void)address;return -KERNEL_EOPNOTSUPP;}
+
 static int live,fail_after=-1,signal_seen,group_seen;
 static jmp_buf killed;
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t n,void **p)

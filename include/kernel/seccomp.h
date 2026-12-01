@@ -23,6 +23,7 @@ int kernel_seccomp_check(struct kernel_task *, struct kernel_syscall_request *,
 /* Installation serializes with group publication and exec credential capture.
  * The prepared node stays caller-owned on failure; publication consumes it. */
 void kernel_seccomp_abort_wait_locked(struct kernel_task *);
+void kernel_seccomp_abort(struct kernel_task *);
 int64_t kernel_seccomp_install(struct kernel_task *, struct kernel_seccomp_filter *, uint32_t);
 int64_t kernel_seccomp_attach_locked(struct kernel_task *, struct kernel_seccomp_filter *, uint32_t);
 /* Child is unpublished; parent leaf is stabilized by the scheduler domain. */
