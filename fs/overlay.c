@@ -4,8 +4,10 @@
 #include <string.h>
 
 #define OVERLAY_MAGIC UINT64_C(0x794c7630)
-#define UPPER_INODE (UINT64_C(1) << 32)
-#define LOWER_COOKIE (UINT64_C(1) << 62)
+#define UPPER_INODE (UINT64_C(1) << 63)
+#define COOKIE_BITS 54U
+#define LOCAL_COOKIE_MASK ((UINT64_C(1) << COOKIE_BITS)-1)
+#define LAYER_INODE_BITS 54U
 #define OPAQUE_XATTR "trusted.overlay.opaque"
 
 struct overlay_work {
@@ -13,10 +15,17 @@ struct overlay_work {
     bool directory;
     char name[25];
 };
+struct overlay_copy_work {
+    struct overlay_work cleanup;
+    struct kernel_vfs_stat stat;
+    struct kernel_vfs_file file;
+};
 struct overlay_mount {
     struct kernel_vfs_instance instance;
     struct kernel_vfs_mount view;
-    struct kernel_vfs_path *lower, *upper, *work;
+    struct kernel_vfs_path *upper, *work;
+    unsigned lower_count;
+    struct kernel_vfs_path **lowers;
     const struct kernel_credentials *creator;
     struct overlay_mount *next;
     struct overlay_work *cleanup;
@@ -27,6 +36,8 @@ struct overlay_node {
     struct kernel_vfs_path *lower, *upper;
     struct kernel_vfs_node *parent;
     uint32_t generation;
+    unsigned lower_slot;
+    struct kernel_vfs_path **other_dirs;
     char name[];
 };
 static struct overlay_mount *active_overlays;
@@ -77,49 +88,128 @@ static int is_whiteout(struct kernel_vfs_path *p)
 }
 static int is_opaque(struct kernel_vfs_path *p)
 {
+    struct kernel_vfs_node *backing=p->file.private_data;
+    if (!backing->instance->ops->xattr) return 0;
     char value;
     int result=kernel_vfs_path_xattr(p,KERNEL_XATTR_GET,OPAQUE_XATTR,&value,1,0);
     if (result==-KERNEL_ENODATA) return 0;
     return result<0 ? result : result==1 && value=='y';
 }
-static int lookup_layers(struct overlay_node *parent,const char *name,size_t length,
-    struct kernel_vfs_path **low,struct kernel_vfs_path **up)
+struct overlay_match {
+    struct overlay_mount *mount;
+    struct kernel_vfs_path *lower, *upper, **other_dirs;
+    unsigned lower_slot;
+};
+
+static void release_match(struct overlay_match *match)
 {
-    int error=lookup(upper(parent),name,length,up);
-    if (error) return error;
-    int hidden=is_whiteout(*up);
-    if (hidden) return hidden<0 ? hidden : -KERNEL_ENOENT;
-    error=lookup(parent->lower,name,length,low);
-    if (error) return error;
-    if (!*low && !*up) return -KERNEL_ENOENT;
-    if (is_dir(*up) && is_dir(*low)) {
-        int result=is_opaque(*up);
-        if (result<0) return result;
-        if (result) put_path(low);
+    put_path(&match->upper);
+    put_path(&match->lower);
+    if (match->other_dirs) {
+        for (unsigned i=0;i<match->mount->lower_count;i++) put_path(&match->other_dirs[i]);
+        kernel_heap_release(match->mount->instance.heap,match->other_dirs);
+    }
+}
+
+static struct kernel_vfs_path *lower_at(const struct overlay_node *node,unsigned slot)
+{
+    if (slot==node->lower_slot) return node->lower;
+    return node->other_dirs ? node->other_dirs[slot] : NULL;
+}
+
+static int lookup_first_lower(const struct overlay_node *parent,const char *name,size_t length,
+    struct kernel_vfs_path **path)
+{
+    unsigned count=parent->other_dirs ? volume(parent->vfs.instance)->lower_count : 1;
+    for (unsigned i=0;i<count;i++) {
+        unsigned slot=parent->other_dirs ? i : parent->lower_slot;
+        int error=lookup(lower_at(parent,slot),name,length,path);
+        if (error) return error;
+        if (!*path) continue;
+        int hidden=is_whiteout(*path);
+        if (hidden>0) put_path(path);
+        return hidden<0 ? hidden : 0;
     }
     return 0;
 }
-static uint64_t inode_number(const struct kernel_vfs_path *p,bool up)
-{ return kernel_vfs_path_inode(p) | (up ? UPPER_INODE : 0); }
+
+static int add_lower_match(struct overlay_match *match,struct kernel_vfs_path **path,unsigned slot)
+{
+    if (!match->lower) {
+        match->lower=*path;
+        match->lower_slot=slot;
+    } else {
+        if (!match->other_dirs && kernel_heap_allocate_zeroed(match->mount->instance.heap,
+            match->mount->lower_count,sizeof(*match->other_dirs),(void **)&match->other_dirs))
+            return -KERNEL_ENOMEM;
+        match->other_dirs[slot]=*path;
+    }
+    *path=NULL;
+    return 0;
+}
+
+static int lookup_layers(struct overlay_node *parent,const char *name,size_t length,
+    struct overlay_match *match)
+{
+    int error=lookup(upper(parent),name,length,&match->upper);
+    if (error) return error;
+    int hidden=is_whiteout(match->upper);
+    if (hidden) return hidden<0 ? hidden : -KERNEL_ENOENT;
+    if (is_dir(match->upper)) {
+        int opaque=is_opaque(match->upper);
+        if (opaque) return opaque<0 ? opaque : 0;
+    }
+
+    unsigned count=parent->other_dirs ? match->mount->lower_count : 1;
+    for (unsigned i=0;i<count;i++) {
+        unsigned slot=parent->other_dirs ? i : parent->lower_slot;
+        PATH_OWNER(path);
+        error=lookup(lower_at(parent,slot),name,length,&path);
+        if (error) return error;
+        if (!path) continue;
+        hidden=is_whiteout(path);
+        if (hidden<0) return hidden;
+        if (hidden || (match->lower && !is_dir(path))) break;
+        bool merge=is_dir(path) && (!match->upper || is_dir(match->upper));
+        int opaque=merge && i+1<count ? is_opaque(path) : 0;
+        if (opaque<0) return opaque;
+        error=add_lower_match(match,&path,slot);
+        if (error) return error;
+        if (!merge || opaque) break;
+    }
+    return match->lower || match->upper ? 0 : -KERNEL_ENOENT;
+}
+
+static uint64_t layer_inode(uint64_t inode,bool up,unsigned slot)
+{
+    return up ? inode | UPPER_INODE : inode | ((uint64_t)slot << LAYER_INODE_BITS);
+}
+
+static uint64_t inode_number(const struct kernel_vfs_path *p,bool up,unsigned slot)
+{
+    return layer_inode(kernel_vfs_path_inode(p),up,slot);
+}
+
 static int close_node(struct kernel_vfs_node *node)
 {
     struct overlay_node *e=entry(node);
-    put_path(&e->upper);
-    put_path(&e->lower);
+    struct overlay_match match={.mount=volume(node->instance),
+        .lower=e->lower,.upper=e->upper,.other_dirs=e->other_dirs};
+    release_match(&match);
     put_node(&e->parent);
     return 0;
 }
 
 static int publish(struct kernel_vfs_mount *view,struct kernel_vfs_node *parent,
-    const char *name,size_t length,struct kernel_vfs_path **low,struct kernel_vfs_path **up,
-    struct kernel_vfs_file *file)
+    const char *name,size_t length,struct overlay_match *match,struct kernel_vfs_file *file)
 {
     struct kernel_vfs_instance *i=view->private_data;
-    struct kernel_vfs_path *path=*up ? *up : *low;
+    struct kernel_vfs_path *path=match->upper ? match->upper : match->lower;
     struct kernel_vfs_node *backing=path->file.private_data;
     unsigned type=backing->mode&KERNEL_VFS_S_IFMT;
     if (type!=KERNEL_VFS_S_IFDIR && type!=KERNEL_VFS_S_IFREG && type!=KERNEL_VFS_S_IFLNK)
         return -KERNEL_EOPNOTSUPP;
+    if (kernel_vfs_path_inode(path)>=(UINT64_C(1)<<LAYER_INODE_BITS)) return -KERNEL_EOVERFLOW;
     struct overlay_node *e;
     if (kernel_heap_allocate_zeroed(i->heap,1,sizeof(*e)+length+1,(void **)&e))
         return -KERNEL_ENOMEM;
@@ -130,53 +220,67 @@ static int publish(struct kernel_vfs_mount *view,struct kernel_vfs_node *parent,
     memcpy(e->name,name,length);
     e->parent=parent;
     e->generation=backing->instance->ops->export->generation(backing);
-    e->vfs.inode=parent ? inode_number(path,*up!=NULL) : UINT64_MAX;
+    e->vfs.inode=parent ? inode_number(path,match->upper!=NULL,match->lower_slot) : UINT64_MAX;
     e->vfs.mode=backing->mode;
     e->vfs.uid=backing->uid;
     e->vfs.gid=backing->gid;
     e->vfs.size=kernel_vfs_node_size(backing);
     e->vfs.max_size=backing->max_size;
     e->vfs.attributes=kernel_vfs_node_attributes(backing);
-    e->lower=*low; e->upper=*up;
-    *low=*up=NULL;
+    e->lower=match->lower;
+    e->lower_slot=match->lower_slot;
+    e->upper=match->upper;
+    e->other_dirs=match->other_dirs;
+    match->lower=match->upper=NULL;
+    match->other_dirs=NULL;
     return kernel_vfs_publish_node(view,&e->vfs,file,false);
 }
 
 static int lookup_open(struct kernel_vfs_node *parent,const char *name,size_t length,
     struct kernel_vfs_file *file)
 {
-    LAYER_CREDS(volume(parent->instance));
-    PATH_OWNER(low); PATH_OWNER(up);
-    int error=lookup_layers(entry(parent),name,length,&low,&up);
-    return error ? error : publish(parent->mount,parent,name,length,&low,&up,file);
+    struct overlay_match match __attribute__((cleanup(release_match)))={.mount=volume(parent->instance)};
+    LAYER_CREDS(match.mount);
+    int error=lookup_layers(entry(parent),name,length,&match);
+    return error ? error : publish(parent->mount,parent,name,length,&match,file);
 }
+
 static int root(struct kernel_vfs_instance *i,uint64_t *inode,uint32_t *mode)
 {
     struct overlay_mount *m=volume(i);
-    *inode=UINT64_MAX; *mode=kernel_vfs_path_mode(m->upper ? m->upper : m->lower);
+    *inode=UINT64_MAX; *mode=kernel_vfs_path_mode(m->upper ? m->upper : m->lowers[0]);
     return 0;
 }
+
 static int open_root(struct kernel_vfs_mount *view,const char *path,uint64_t inode,
     uint32_t mode,struct kernel_vfs_file *file)
 {
     (void)path; (void)mode;
     if (inode!=UINT64_MAX) return -KERNEL_ENOENT;
     struct overlay_mount *m=volume(view->private_data);
-    PATH_OWNER(low); PATH_OWNER(up);
-    int error=kernel_vfs_path_acquire(m->lower);
-    if (error) return error;
-    low=m->lower;
+    struct overlay_match match __attribute__((cleanup(release_match)))={.mount=m};
+    LAYER_CREDS(m);
     if (m->upper) {
-        error=kernel_vfs_path_acquire(m->upper);
+        int error=kernel_vfs_path_acquire(m->upper);
         if (error) return error;
-        up=m->upper;
-        LAYER_CREDS(m);
-        int result=is_opaque(up);
-        if (result<0) return result;
-        if (result) put_path(&low);
+        match.upper=m->upper;
+        int opaque=is_opaque(match.upper);
+        if (opaque) return opaque<0 ? opaque : publish(view,NULL,"",0,&match,file);
     }
-    return publish(view,NULL,"",0,&low,&up,file);
+    for (unsigned i=0;i<m->lower_count;i++) {
+        int error=kernel_vfs_path_acquire(m->lowers[i]);
+        if (error) return error;
+        PATH_OWNER(lower);
+        lower=m->lowers[i];
+        int opaque=i+1<m->lower_count ? is_opaque(lower) : 0;
+        if (opaque<0) return opaque;
+        error=add_lower_match(&match,&lower,i);
+        if (error) return error;
+        if (opaque) break;
+    }
+    return publish(view,NULL,"",0,&match,file);
 }
+
 static int stat_inode(const struct kernel_vfs_file *f,struct kernel_vfs_stat *st)
 {
     struct kernel_vfs_node *n=f->private_data;
@@ -187,7 +291,7 @@ static int stat_inode(const struct kernel_vfs_file *f,struct kernel_vfs_stat *st
 static int statfs(struct kernel_vfs_mount *view,struct kernel_vfs_statfs *st)
 {
     struct overlay_mount *m=volume(view->private_data);
-    int error=kernel_vfs_mount_statfs((m->upper ? m->upper : m->lower)->file.mount,st);
+    int error=kernel_vfs_mount_statfs((m->upper ? m->upper : m->lowers[0])->file.mount,st);
     if (!error) st->type=OVERLAY_MAGIC;
     return error;
 }
@@ -196,9 +300,12 @@ static int readlink(struct kernel_vfs_node *n,char *buffer,size_t size,size_t *c
 static int permission(struct kernel_vfs_node *n,const struct kernel_credentials *actor,unsigned access)
 {
     struct kernel_vfs_node *backing=data_file(n)->private_data;
+    const struct kernel_vfs_backend *ops=backing->instance->ops;
+    if (!ops->acl_permission)
+        return kernel_vfs_dac_permission(backing->mode,backing->uid,backing->gid,access,actor);
     KERNEL_LOCK_SCOPE(io);
     kernel_vfs_node_lock(backing,&io,0);
-    return backing->instance->ops->acl_permission(backing,actor,access);
+    return ops->acl_permission(backing,actor,access);
 }
 static void accessed(struct kernel_vfs_file *f)
 {
@@ -216,10 +323,10 @@ static void temp_name(struct overlay_mount *m,char name[25])
     name[24]=0;
 }
 
-static struct overlay_work *prepare_work(struct overlay_mount *m)
+static struct overlay_work *prepare_work(struct overlay_mount *m,size_t size)
 {
     struct overlay_work *work;
-    if (kernel_heap_allocate_zeroed(m->instance.heap,1,sizeof(*work),(void **)&work))
+    if (kernel_heap_allocate_zeroed(m->instance.heap,1,size,(void **)&work))
         return NULL;
     temp_name(m,work->name);
     return work;
@@ -239,6 +346,8 @@ static void finish_work(struct overlay_mount *m,struct overlay_work *work,bool r
 static int copy_xattrs(struct overlay_mount *m,struct kernel_vfs_path *from,
     struct kernel_vfs_path *to)
 {
+    struct kernel_vfs_node *backing=from->file.private_data;
+    if (!backing->instance->ops->xattr) return 0;
     int size=kernel_vfs_path_xattr(from,KERNEL_XATTR_LIST,NULL,NULL,0,0);
     if (size<=0) return size;
     char *names;
@@ -294,39 +403,39 @@ static int copy_one(struct overlay_mount *m,struct overlay_node *e)
 {
     struct kernel_vfs_path *parent=upper(entry(e->parent));
     struct kernel_vfs_path *original=e->lower;
-    struct kernel_vfs_stat st;
-    int error=kernel_vfs_path_stat(original,&st);
-    if (error) return error;
+    struct overlay_copy_work *copy=(void *)prepare_work(m,sizeof(*copy));
+    if (!copy) return -KERNEL_ENOMEM;
+    struct kernel_vfs_stat *st=&copy->stat;
+    int error=kernel_vfs_path_stat(original,st);
     bool directory=is_dir(original);
-    if (!directory && ((st.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG || st.nlink!=1))
-        return -KERNEL_EOPNOTSUPP;
-
-    struct overlay_work *work=prepare_work(m);
-    if (!work) return -KERNEL_ENOMEM;
+    if (!error && !directory && ((st->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG || st->nlink!=1))
+        error=-KERNEL_EOPNOTSUPP;
+    struct overlay_work *work=&copy->cleanup;
+    if (error) { finish_work(m,work,false,directory); return error; }
     const char *name=work->name;
-    struct kernel_vfs_file file={0};
+    struct kernel_vfs_file *file=&copy->file;
     if (directory) error=kernel_vfs_mkdir_at(m->work,m->work,name,0700,0);
-    else error=kernel_vfs_create_at(m->work,m->work,name,0600,&file,0);
+    else error=kernel_vfs_create_at(m->work,m->work,name,0600,file,0);
     if (error) { finish_work(m,work,false,directory); return error; }
 
     PATH_OWNER(candidate);
     error=lookup(m->work,name,strlen(name),&candidate);
     if (!error && !candidate) error=-KERNEL_EIO;
     if (!error && !directory) {
-        file.notify_suppressed=1;
-        error=copy_data(m,original,&file,st.size);
+        file->notify_suppressed=1;
+        error=copy_data(m,original,file,st->size);
     }
-    if (!error) error=kernel_vfs_path_set_owner(candidate,st.uid,st.gid);
-    if (!error) error=kernel_vfs_path_set_mode(candidate,st.mode&07777U);
+    if (!error) error=kernel_vfs_path_set_owner(candidate,st->uid,st->gid);
+    if (!error) error=kernel_vfs_path_set_mode(candidate,st->mode&07777U);
     if (!error) error=copy_xattrs(m,original,candidate);
     if (!error) {
-        struct kernel_vfs_timespec times[2]={st.atime,st.mtime};
+        struct kernel_vfs_timespec times[2]={st->atime,st->mtime};
         error=kernel_vfs_path_set_times(candidate,times);
     }
-    if (file.private_data) {
+    if (file->private_data) {
         uint64_t observed=0;
-        if (!error) error=kernel_vfs_sync(&file,0,&observed);
-        if (kernel_vfs_close(&file) && !error) error=-KERNEL_EIO;
+        if (!error) error=kernel_vfs_sync(file,0,&observed);
+        if (kernel_vfs_close(file) && !error) error=-KERNEL_EIO;
     }
     if (!error) error=kernel_vfs_rename_at(m->work,parent,m->work,name,e->name,1);
     finish_work(m,work,error!=0,directory);
@@ -456,6 +565,7 @@ static int xattr(struct kernel_vfs_node *n,enum kernel_xattr_operation op,const 
     if (write) kernel_vfs_mutation_lock(file->mount,&mutation);
     KERNEL_LOCK_SCOPE(io);
     kernel_vfs_node_lock(backing,&io,write);
+    if (!backing->instance->ops->xattr) return op==KERNEL_XATTR_LIST ? 0 : -KERNEL_EOPNOTSUPP;
     int result=backing->instance->ops->xattr(backing,op,name,buffer,size,
         op==KERNEL_XATTR_LIST ? flags&~KERNEL_XATTR_LIST_TRUSTED : flags);
     if (!result && write) n->mode=backing->mode;
@@ -474,12 +584,14 @@ static int read_directory(struct kernel_vfs_file *f,struct kernel_vfs_dir_batch 
     struct overlay_node *e=f->private_data;
     LAYER_CREDS(volume(e->vfs.instance));
     struct kernel_vfs_path *up=upper(e);
-    bool lower_phase=output->position>=LOWER_COOKIE || !up;
-    uint64_t position=output->position&(LOWER_COOKIE-1);
+    unsigned phase=output->position >> COOKIE_BITS;
+    uint64_t position=output->position & LOCAL_COOKIE_MASK;
+    if (!up && !phase) phase=e->lower_slot+1;
+    unsigned last=e->other_dirs ? volume(e->vfs.instance)->lower_count : e->lower ? e->lower_slot+1 : 0;
     unsigned char data[512];
-    for (;;) {
-        struct kernel_vfs_path *layer=lower_phase ? e->lower : up;
-        if (!is_dir(layer)) return 0;
+    while (phase<=last) {
+        struct kernel_vfs_path *layer=phase ? lower_at(e,phase-1) : up;
+        if (!is_dir(layer)) { phase++;position=0;continue; }
         struct kernel_vfs_dir_batch scan={.data=data,.capacity=sizeof(data),.position=position};
         int result=kernel_vfs_read_directory(&layer->file,&scan,NULL);
         if (result<0) return result;
@@ -490,39 +602,47 @@ static int read_directory(struct kernel_vfs_file *f,struct kernel_vfs_dir_batch 
             const char *name=(const char *)record+19;
             offset+=length;
             position=directory_field(record,8);
+            if (position>LOCAL_COOKIE_MASK) return -KERNEL_EOVERFLOW;
             bool dot=!strcmp(name,".");
             bool dotdot=!strcmp(name,"..");
             uint64_t inode=directory_field(record,0);
             if (dot || dotdot) {
-                if (lower_phase && up) continue;
+                if (phase && (up || phase!=e->lower_slot+1)) continue;
                 inode=dotdot && e->parent ? e->parent->inode : e->vfs.inode;
-            } else if (lower_phase && up) {
-                PATH_OWNER(shadow);
-                int error=lookup(up,name,strlen(name),&shadow);
-                if (error) return error;
-                if (shadow) continue;
-            } else if (!lower_phase && record[18]==2) { /* DT_CHR */
-                PATH_OWNER(path);
-                int error=lookup(up,name,strlen(name),&path);
-                if (error) return error;
-                int hidden=is_whiteout(path);
-                if (hidden<0) return hidden;
-                if (hidden) continue;
+            } else {
+                size_t size=strlen(name);
+                bool shadowed=false;
+                if (phase) {
+                    for (unsigned earlier=0;earlier<phase;earlier++) {
+                        struct kernel_vfs_path *higher=earlier ? lower_at(e,earlier-1) : up;
+                        PATH_OWNER(shadow);
+                        int error=lookup(higher,name,size,&shadow);
+                        if (error) return error;
+                        if (shadow) { shadowed=true;break; }
+                        if (!e->other_dirs) break;
+                    }
+                }
+                if (shadowed) continue;
+                if (record[18]==2) { /* DT_CHR */
+                    PATH_OWNER(path);
+                    int error=lookup(layer,name,size,&path);
+                    if (error) return error;
+                    int hidden=is_whiteout(path);
+                    if (hidden<0) return hidden;
+                    if (hidden) continue;
+                }
+                inode=layer_inode(inode,!phase,phase ? phase-1 : 0);
             }
-            if (!lower_phase && !dot && !dotdot) inode|=UPPER_INODE;
-            uint64_t cookie=position|(lower_phase ? LOWER_COOKIE : 0);
+            uint64_t cookie=position|((uint64_t)phase << COOKIE_BITS);
             if (kernel_vfs_dir_emit(output,cookie,inode,record[18],name,strlen(name))!=1) return 1;
         }
         position=scan.position;
         if (result) continue;
-        if (lower_phase) {
-            output->position=position|LOWER_COOKIE;
-            return 0;
-        }
-        lower_phase=true;
+        phase++;
         position=0;
-        output->position=LOWER_COOKIE;
+        output->position=(uint64_t)phase << COOKIE_BITS;
     }
+    return 0;
 }
 
 /* Check ordinary or merged directories. A directory being removed can have
@@ -601,14 +721,14 @@ static int create_object(struct kernel_vfs_mount *view,uint64_t parent_inode,
     uint32_t uid,gid;
     kernel_vfs_creation_identity(parent->mode,parent->gid,&mode,&uid,&gid);
     LAYER_CREDS(m);
-    PATH_OWNER(old); PATH_OWNER(candidate); PATH_OWNER(low);
+    PATH_OWNER(old); PATH_OWNER(candidate);
     error=lookup(destination,name,strlen(name),&old);
     if (error) return error;
     int hidden=is_whiteout(old);
     if (hidden<0) return hidden;
     if (old && !hidden) return -KERNEL_EEXIST;
 
-    struct overlay_work *pending=prepare_work(m);
+    struct overlay_work *pending=prepare_work(m,sizeof(*pending));
     if (!pending) return -KERNEL_ENOMEM;
     const char *work_name=pending->name;
     bool directory=(mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR;
@@ -632,10 +752,14 @@ static int create_object(struct kernel_vfs_mount *view,uint64_t parent_inode,
         error=kernel_vfs_rename_at(m->work,destination,m->work,work_name,name,hidden ? 0 : 1);
     finish_work(m,pending,error!=0 || (directory && hidden),error!=0 && directory);
     if (error) return error;
-    if (output) return publish(view,parent,name,strlen(name),&low,&candidate,output);
+    if (output) {
+        struct overlay_match match __attribute__((cleanup(release_match)))={.mount=m,.upper=candidate};
+        candidate=NULL;
+        return publish(view,parent,name,strlen(name),&match,output);
+    }
     if (handle) {
         struct kernel_vfs_node *backing = candidate->file.private_data;
-        *handle = (struct kernel_vfs_handle){.inode = inode_number(candidate, true),
+        *handle = (struct kernel_vfs_handle){.inode = inode_number(candidate, true, 0),
             .generation = backing->instance->ops->export->generation(backing)};
         filesystem_id(i, handle->filesystem);
     }
@@ -684,14 +808,14 @@ static int remove_resolved(struct kernel_vfs_mount *view,uint64_t number,const c
     LAYER_CREDS(m);
     struct kernel_vfs_path *destination=upper(dir);
     PATH_OWNER(low);
-    error=lookup(dir->lower,name,strlen(name),&low);
+    error=lookup_first_lower(dir,name,strlen(name),&low);
     if (error) return error;
     if (!low && !directory)
         error=kernel_vfs_unlink_at(destination,destination,name,0);
     else if (!upper(e)) {
         error=kernel_vfs_mknod_at(destination,destination,name,KERNEL_VFS_S_IFCHR,0,0);
     } else {
-        struct overlay_work *work=prepare_work(m);
+        struct overlay_work *work=prepare_work(m,sizeof(*work));
         if (!work) return -KERNEL_ENOMEM;
         if (low) {
             error=kernel_vfs_mknod_at(m->work,m->work,work->name,KERNEL_VFS_S_IFCHR,0,0);
@@ -728,43 +852,44 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const 
     if (!old_parent || !new_parent) return -KERNEL_ENOENT;
     struct overlay_node *from=entry(old_parent), *to=entry(new_parent);
     LAYER_CREDS(m);
-    PATH_OWNER(old_low); PATH_OWNER(old_up); PATH_OWNER(new_low); PATH_OWNER(new_up);
-    int error=lookup_layers(from,old_name,strlen(old_name),&old_low,&old_up);
+    struct overlay_match old __attribute__((cleanup(release_match)))={.mount=m};
+    struct overlay_match new __attribute__((cleanup(release_match)))={.mount=m};
+    int error=lookup_layers(from,old_name,strlen(old_name),&old);
     if (error) return error;
     /* An opaque directory hides its lower directory during lookup. Moving
      * it would still need a whiteout at the original name. */
-    if (is_dir(old_up) && !old_low) {
-        error=lookup(from->lower,old_name,strlen(old_name),&old_low);
+    if (is_dir(old.upper) && !old.lower) {
+        error=lookup_first_lower(from,old_name,strlen(old_name),&old.lower);
         if (error) return error;
     }
-    if (old_low || !old_up) return -KERNEL_EXDEV;
-    error=lookup_layers(to,new_name,strlen(new_name),&new_low,&new_up);
+    if (old.lower || !old.upper) return -KERNEL_EXDEV;
+    error=lookup_layers(to,new_name,strlen(new_name),&new);
     if (error && error!=-KERNEL_ENOENT) return error;
     bool target_exists=error==0;
-    if (is_dir(old_up) && is_dir(new_up) && !new_low) {
-        error=lookup(to->lower,new_name,strlen(new_name),&new_low);
+    if (is_dir(old.upper) && is_dir(new.upper) && !new.lower) {
+        error=lookup_first_lower(to,new_name,strlen(new_name),&new.lower);
         if (error) return error;
     }
-    if (new_low && is_dir(old_up)) return -KERNEL_EXDEV;
+    if (new.lower && is_dir(old.upper)) return -KERNEL_EXDEV;
     if ((flags&1U) && target_exists) return -KERNEL_EEXIST;
-    uint64_t replaced=target_exists ? inode_number(new_up ? new_up : new_low,new_up!=NULL) : 0;
+    uint64_t replaced=target_exists ? inode_number(new.upper ? new.upper : new.lower,new.upper!=NULL,new.lower_slot) : 0;
     bool last_link=false;
     if (target_exists) {
-        struct kernel_vfs_path *target=new_up ? new_up : new_low;
+        struct kernel_vfs_path *target=new.upper ? new.upper : new.lower;
         struct kernel_vfs_stat stat;
         error=kernel_vfs_path_stat(target,&stat);
         if (error) return error;
         last_link=is_dir(target) || stat.nlink<=1;
     }
-    if (new_low && !new_up) {
+    if (new.lower && !new.upper) {
         /* The upper rename hides a lower file that remains a live object. */
-        if (is_dir(new_low)) return -KERNEL_EISDIR;
-        if (is_dir(old_up)) return -KERNEL_ENOTDIR;
+        if (is_dir(new.lower)) return -KERNEL_EISDIR;
+        if (is_dir(old.upper)) return -KERNEL_ENOTDIR;
     }
     error=ensure_upper(to);
     if (error) return error;
     error=kernel_vfs_rename_at(upper(from),upper(to),upper(from),old_name,new_name,
-        replaced==0 && new_up ? 0 : flags);
+        replaced==0 && new.upper ? 0 : flags);
     if (!error) {
         result->changed=1;
         result->replaced_inode=replaced;
@@ -819,7 +944,7 @@ static int unmount(struct kernel_vfs_mount *view)
     }
     put_path(&m->work);
     put_path(&m->upper);
-    put_path(&m->lower);
+    for (unsigned i=0;i<m->lower_count;i++) put_path(&m->lowers[i]);
     kernel_credentials_put(m->creator);
     kernel_heap_release(m->instance.heap,m);
     return 0;
@@ -862,23 +987,37 @@ static bool same_or_below(const struct kernel_vfs_path *path,const struct kernel
 static bool overlaps(const struct kernel_vfs_path *a,const struct kernel_vfs_path *b)
 { return same_or_below(a,b) || same_or_below(b,a); }
 
-int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct kernel_credentials *creator,
-    struct kernel_vfs_path *const layers[3],struct kernel_vfs_mount **owner)
+static bool lower_supported(const struct kernel_vfs_path *path)
 {
-    struct kernel_vfs_path *low=layers[KERNEL_OVERLAY_LOWER];
-    struct kernel_vfs_path *up=layers[KERNEL_OVERLAY_UPPER];
-    struct kernel_vfs_path *work=layers[KERNEL_OVERLAY_WORK];
-    if (!is_dir(low) || (!!up!=!!work)) return -KERNEL_EINVAL;
-    for (unsigned j=0;j<3;j++) if (layers[j]) {
-        struct kernel_vfs_instance *i=layers[j]->file.mount->private_data;
-        if (strcmp(i->ops->type,"ext4")) return -KERNEL_EOPNOTSUPP;
-        if (!is_dir(layers[j])) return -KERNEL_ENOTDIR;
-    }
-    if (up && work->file.mount!=up->file.mount) return -KERNEL_EINVAL;
-    if (up && kernel_vfs_mount_is_readonly(up->file.mount)) return -KERNEL_EROFS;
+    struct kernel_vfs_instance *instance=path->file.mount->private_data;
+    const char *type=instance->ops->type;
+    return instance->ops->export && (!strcmp(type,"ext4") || !strcmp(type,"ext3") ||
+        !strcmp(type,"ext2") || !strcmp(type,"vfat") || !strcmp(type,"tmpfs"));
+}
 
+int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct kernel_credentials *creator,
+    const struct kernel_overlay_layers *layers,struct kernel_vfs_mount **owner)
+{
+    struct kernel_vfs_path *up=layers->upper,*work=layers->work;
+    if (!layers->count || layers->count>KERNEL_OVERLAY_MAX_LOWER || (!!up!=!!work))
+        return -KERNEL_EINVAL;
+    for (unsigned i=0;i<layers->count;i++) {
+        if (!is_dir(layers->lower[i])) return -KERNEL_ENOTDIR;
+        if (!lower_supported(layers->lower[i])) return -KERNEL_EOPNOTSUPP;
+    }
+    if (up) {
+        if (!is_dir(up) || !is_dir(work)) return -KERNEL_ENOTDIR;
+        if (work->file.mount!=up->file.mount) return -KERNEL_EINVAL;
+        struct kernel_vfs_instance *instance=up->file.mount->private_data;
+        if (strcmp(instance->ops->type,"ext4") && strcmp(instance->ops->type,"ext3"))
+            return -KERNEL_EOPNOTSUPP;
+        if (kernel_vfs_mount_is_readonly(up->file.mount)) return -KERNEL_EROFS;
+    }
     struct overlay_mount *m;
-    if (kernel_heap_allocate_zeroed(heap,1,sizeof(*m),(void **)&m)) return -KERNEL_ENOMEM;
+    if (kernel_heap_allocate_zeroed(heap,1,sizeof(*m)+layers->count*sizeof(*m->lowers),(void **)&m))
+        return -KERNEL_ENOMEM;
+    m->lowers=(struct kernel_vfs_path **)(m+1);
+    m->lower_count=layers->count;
     m->creator=kernel_credentials_get(creator);
     m->instance.heap=heap;
     m->instance.ops=&overlay_ops;
@@ -893,11 +1032,18 @@ int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct ke
     m->view.state=VFS_MOUNT_STATE_LIVE;
 
     int error=0;
-    struct kernel_vfs_path **slots[3]={&m->lower,&m->upper,&m->work};
-    for (unsigned j=0;j<3;j++) if (layers[j]) {
-        error=kernel_vfs_path_acquire(layers[j]);
+    for (unsigned i=0;i<layers->count;i++) {
+        error=kernel_vfs_path_acquire(layers->lower[i]);
         if (error) goto fail;
-        *slots[j]=layers[j];
+        m->lowers[i]=layers->lower[i];
+    }
+    if (up) {
+        error=kernel_vfs_path_acquire(up);
+        if (error) goto fail;
+        m->upper=up;
+        error=kernel_vfs_path_acquire(work);
+        if (error) goto fail;
+        m->work=work;
     }
     if (work) {
         LAYER_CREDS(m);
@@ -906,12 +1052,20 @@ int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct ke
     }
     {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
-        if (overlaps(low,up) || overlaps(low,work) || overlaps(up,work)) error=-KERNEL_EINVAL;
-        for (struct overlay_mount *v=active_overlays;v && !error;v=v->next)
+        if (overlaps(up,work)) error=-KERNEL_EINVAL;
+        for (unsigned i=0;i<m->lower_count && !error;i++)
+            if (overlaps(m->lowers[i],up) || overlaps(m->lowers[i],work))
+                error=-KERNEL_EINVAL;
+        for (struct overlay_mount *v=active_overlays;v && !error;v=v->next) {
             if (overlaps(up,v->upper) || overlaps(work,v->work) ||
-                overlaps(up,v->work) || overlaps(work,v->upper) ||
-                overlaps(low,v->upper) || overlaps(low,v->work) ||
-                overlaps(up,v->lower) || overlaps(work,v->lower)) error=-KERNEL_EBUSY;
+                overlaps(up,v->work) || overlaps(work,v->upper)) error=-KERNEL_EBUSY;
+            for (unsigned i=0;i<m->lower_count && !error;i++)
+                if (overlaps(m->lowers[i],v->upper) || overlaps(m->lowers[i],v->work))
+                    error=-KERNEL_EBUSY;
+            for (unsigned i=0;i<v->lower_count && !error;i++)
+                if (overlaps(up,v->lowers[i]) || overlaps(work,v->lowers[i]))
+                    error=-KERNEL_EBUSY;
+        }
         if (!error) { m->next=active_overlays; active_overlays=m; }
     }
     if (error) goto fail;
@@ -922,7 +1076,7 @@ int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct ke
 fail:
     put_path(&m->work);
     put_path(&m->upper);
-    put_path(&m->lower);
+    for (unsigned i=0;i<m->lower_count;i++) put_path(&m->lowers[i]);
     kernel_credentials_put(m->creator);
     kernel_heap_release(heap,m);
     return error;

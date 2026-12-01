@@ -394,11 +394,18 @@ int kernel_vfs_mount_ext2(struct kernel_vfs_mount *mount,
 int kernel_vfs_mount_ext3(struct kernel_vfs_mount *mount,
     struct kernel_block_device *block, struct kernel_heap *heap,
     struct kernel_page_cache *page_cache, int read_only);
+struct kernel_vfat_options {
+    uint32_t uid, gid, fmask, dmask;
+};
+int kernel_vfat_option(struct kernel_vfat_options *, const char *key, size_t key_length,
+    const char *value, size_t value_length);
+int kernel_vfat_mount_options(const struct kernel_vfs_mount *, struct kernel_vfat_options *);
 int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount,
     struct kernel_block_device *block, struct kernel_heap *heap,
-    struct kernel_page_cache *page_cache, int read_only);
+    struct kernel_page_cache *page_cache, int read_only, const struct kernel_vfat_options *);
 int kernel_vfs_disk_create(struct kernel_heap *heap, uint64_t device_number,
-    int read_only, const char *source, const char *type, struct kernel_vfs_mount **owner);
+    int read_only, const char *source, const char *type, const struct kernel_vfat_options *,
+    struct kernel_vfs_mount **owner);
 /* Shutdown-only: retry retained filesystem/disk cleanup after user owners exit. */
 int kernel_vfs_disk_cleanup_pending(void);
 void kernel_vfs_disk_defer_cleanup(struct kernel_vfs_mount *mount);

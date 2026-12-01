@@ -28,6 +28,7 @@ struct bpf_fs {
     struct kernel_raw_lock lock;
     struct bpf_inode *entries;
     uint64_t next_inode,magic;
+    const struct bpf_fs_dynamic *dynamic;
 };
 static struct kernel_vfs_backend bpf_ops;
 static struct bpf_fs *fs(struct kernel_vfs_instance *i){return i->backend_data;}
@@ -90,11 +91,33 @@ static int error(struct kernel_vfs_instance *i){(void)i;return 0;}
 static int root(struct kernel_vfs_instance *i,uint64_t *id,uint32_t *mode)
 {*id=1;*mode=inode(fs(i),1)->stat.mode;return 0;}
 static int lookup(struct kernel_vfs_instance *i,uint64_t parent,const char *name,size_t size,uint64_t *id,uint32_t *mode)
-{if(fs(i)->magic==BPF_FS_MAGIC)for(size_t j=0;j<size;j++)if(name[j]=='.')return -KERNEL_EPERM;
-    struct bpf_inode *n=child(fs(i),parent,name,size);if(!n)return -KERNEL_ENOENT;*id=n->stat.ino;*mode=n->stat.mode;return 0;}
+{
+    struct bpf_fs *f=fs(i);
+    if (f->magic==BPF_FS_MAGIC)
+        for(size_t j=0;j<size;j++)if(name[j]=='.')return -KERNEL_EPERM;
+    struct bpf_inode *n=parent&BPF_METADATA_DYNAMIC?NULL:child(f,parent,name,size);
+    if (!n) return f->dynamic ? f->dynamic->lookup(parent,name,size,id,mode) : -KERNEL_ENOENT;
+    *id=n->stat.ino;*mode=n->stat.mode;
+    return 0;
+}
 static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,uint32_t mode,struct kernel_vfs_file *file)
 {
-    (void)path;(void)mode;struct kernel_vfs_instance *i=m->private_data;struct bpf_inode *n=inode(fs(i),id);
+    (void)path;(void)mode;struct kernel_vfs_instance *i=m->private_data;
+    struct bpf_fs *f=fs(i);
+    if (id&BPF_METADATA_DYNAMIC) {
+        if (!f->dynamic) return -KERNEL_ENOENT;
+        struct kernel_vfs_stat stat={0};
+        int error=f->dynamic->stat(id,&stat);
+        if (error) return error;
+        struct kernel_vfs_node *node=NULL;
+        error=allocate(i->heap,sizeof(*node),(void **)&node);
+        if (error) return error;
+        node->inode=id;
+        node->mode=stat.mode;
+        node->size=stat.size;
+        return kernel_vfs_publish_node(m,node,file,0);
+    }
+    struct bpf_inode *n=inode(f,id);
     if(!n)return -KERNEL_ENOENT;
     struct kernel_vfs_node *node=0;int r=allocate(i->heap,sizeof(*node),(void **)&node);if(r)return r;
     node->inode=id;node->backend_data=n;node->mode=n->stat.mode;node->uid=n->stat.uid;node->gid=n->stat.gid;
@@ -108,6 +131,7 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
 }
 static int close_node(struct kernel_vfs_node *node)
 {
+    if (node->inode&BPF_METADATA_DYNAMIC) return 0;
     struct bpf_fs *f=fs(node->instance);struct bpf_inode *n=node->backend_data;
     KERNEL_RAW_SCOPE(guard,&f->lock);
     if(!n->references)__builtin_trap();
@@ -173,7 +197,22 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t op,const char *ol
     n->parent=np;memcpy(n->name,name,strlen(name)+1);n->stat.ctime=now();out->changed=1;return 0;
 }
 static int stat_inode(const struct kernel_vfs_file *file,struct kernel_vfs_stat *s)
-{struct kernel_vfs_node *n=file->private_data;*s=((struct bpf_inode *)n->backend_data)->stat;return 0;}
+{
+    struct kernel_vfs_node *n=file->private_data;
+    if (n->inode&BPF_METADATA_DYNAMIC) {
+        struct bpf_fs *f=fs(n->instance);
+        int error=f->dynamic->stat(n->inode,s);
+        if (!error) s->dev=f->mount.id;
+        return error;
+    }
+    *s=((struct bpf_inode *)n->backend_data)->stat;
+    return 0;
+}
+static int readlink_inode(struct kernel_vfs_node *node,char *text,size_t size,size_t *length)
+{
+    if (!(node->inode&BPF_METADATA_DYNAMIC)) return -KERNEL_EINVAL;
+    return fs(node->instance)->dynamic->readlink(node->inode,text,size,length);
+}
 static int statfs_inode(struct kernel_vfs_mount *m,struct kernel_vfs_statfs *s)
 {struct bpf_fs *f=fs(m->private_data);*s=(struct kernel_vfs_statfs){.type=f->magic,.block_size=4096,.name_length=255,.fsid=m->id,.flags=f->instance.read_only?1U:0U};return 0;}
 static int set_mode(struct kernel_vfs_file *file,uint32_t mode)
@@ -188,18 +227,23 @@ static int no_truncate(struct kernel_vfs_node *n,uint64_t s,uint64_t *a,int *c){
 static void release_unlinked(struct kernel_vfs_node *n){(void)n;}
 static int dir_entry(struct kernel_vfs_file *file,uint64_t position,uint64_t *next,uint64_t *id,uint8_t *type,char *name,size_t size)
 {
-    struct kernel_vfs_node *node=file->private_data;struct bpf_inode *d=node->backend_data;
+    struct kernel_vfs_node *node=file->private_data;
+    struct bpf_fs *f=fs(node->instance);
+    if (node->inode&BPF_METADATA_DYNAMIC)
+        return f->dynamic->entry(node->inode,position,next,id,type,name,size);
+    struct bpf_inode *d=node->backend_data;
     if((d->stat.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR)return -KERNEL_ENOTDIR;
     if(position<2){const char *s=position?"..":".";if(size<strlen(s)+1)return -KERNEL_ERANGE;strcpy(name,s);*id=position?d->parent:d->stat.ino;*next=position+1;*type=4;return 1;}
     struct bpf_inode *found=0;
     for(struct bpf_inode *n=fs(node->instance)->entries;n;n=n->next)
         if(n->parent==d->stat.ino && n!=d && n->stat.ino>=position && (!found||n->stat.ino<found->stat.ino))found=n;
-    if(!found)return 0;
+    if(!found)return f->dynamic?f->dynamic->entry(node->inode,position,next,id,type,name,size):0;
     if(size<=strlen(found->name))return -KERNEL_ERANGE;
     strcpy(name,found->name);*id=found->stat.ino;*next=*id+1;*type=(found->stat.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR?4:8;return 1;
 }
 static int pread_inode(struct kernel_vfs_node *node,uint64_t offset,void *data,size_t size,size_t *read)
 {
+    if (node->inode&BPF_METADATA_DYNAMIC) return -KERNEL_EINVAL;
     struct bpf_inode *n=node->backend_data;*read=0;
     if((n->stat.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)return -KERNEL_EISDIR;
     if(n->object)return -KERNEL_EINVAL;
@@ -244,13 +288,19 @@ static int metadata_control(struct kernel_vfs_node *node,void *context,int write
 }
 
 static int is_attribute(const struct kernel_vfs_node *node)
-{ return node && ((const struct bpf_inode *)node->backend_data)->attribute_snapshot != NULL; }
+{
+    return node && (node->inode&BPF_METADATA_DYNAMIC ?
+        (node->mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG :
+        ((const struct bpf_inode *)node->backend_data)->attribute_snapshot != NULL);
+}
 
 static int snapshot_attribute(struct kernel_vfs_node *node, struct kernel_heap *heap,
     struct kernel_namespace *space, struct kernel_pid_registry *view, char **data, size_t *length)
 {
     (void)space;
     (void)view;
+    if (node->inode&BPF_METADATA_DYNAMIC)
+        return fs(node->instance)->dynamic->snapshot(node->inode,heap,data,length);
     const struct bpf_inode *inode = node->backend_data;
     return inode->attribute_snapshot(inode->attribute_key, inode->attribute_generation,
         heap, data, length);
@@ -266,19 +316,19 @@ static int unmount(struct kernel_vfs_mount *m)
 static struct kernel_vfs_backend bpf_ops={
     .read_execution=KERNEL_VFS_EXECUTION_CALLER,.file_operation_execution=KERNEL_VFS_EXECUTION_CALLER,.namespace_execution=KERNEL_VFS_EXECUTION_CALLER,
     .check_domain=check_domain,.control=metadata_control,.snapshot=snapshot_attribute,.is_generated=is_attribute,
-    .error=error,.root=root,.lookup=lookup,.open=open_inode,.close_node=close_node,
+    .error=error,.root=root,.lookup=lookup,.open=open_inode,.close_node=close_node,.readlink=readlink_inode,
     .mkdir=mkdir_inode,.unlink=unlink_inode,.rmdir=rmdir_inode,.rename=rename_inode,
     .stat=stat_inode,.statfs=statfs_inode,.set_mode=set_mode,.set_owner=set_owner,.set_times=set_times,
     .accessed=accessed,.modified=modified,.truncate=no_truncate,.writeback_allowed=error,.flush=error,
     .release_unlinked=release_unlinked,.dir_entry=dir_entry,.pread=pread_inode,.unmount=unmount,
 };
-int bpf_metadata_mount_attributes(struct kernel_heap *h,uint64_t flags,uint64_t magic,
+int bpf_metadata_mount_dynamic(struct kernel_heap *h,uint64_t flags,uint64_t magic,
     const struct bpf_fs_entry *entries,size_t count,const struct bpf_fs_attribute *attrs,
-    size_t attributes,struct kernel_vfs_mount **out)
+    size_t attributes,const struct bpf_fs_dynamic *dynamic,struct kernel_vfs_mount **out)
 {
     if(!h || !out || *out)return -KERNEL_EINVAL;
     struct bpf_fs *f=0;int r=allocate(h,sizeof(*f),(void **)&f);if(r)return r;
-    f->magic=magic;f->next_inode=1;f->instance.heap=h;f->instance.ops=&bpf_ops;f->instance.backend_data=f;f->instance.read_only=!!(flags&1);
+    f->magic=magic;f->next_inode=1;f->dynamic=dynamic;f->instance.heap=h;f->instance.ops=&bpf_ops;f->instance.backend_data=f;f->instance.read_only=!!(flags&1);
     kernel_rwlock_init(&f->instance.reconfiguration,19,(uintptr_t)&f->instance);
     kernel_mutex_init(&f->instance.namespace_lock,20,(uintptr_t)&f->instance);
     kernel_raw_lock_init(&f->instance.error_lock,KERNEL_RAW_RANK_OBJECT);kernel_raw_lock_init(&f->lock,KERNEL_RAW_RANK_OBJECT);
@@ -291,6 +341,10 @@ int bpf_metadata_mount_attributes(struct kernel_heap *h,uint64_t flags,uint64_t 
     if(r){unmount(&f->mount);return r;}
     kernel_vfs_mount_initialize(&f->mount);*out=&f->mount;return 0;
 }
+int bpf_metadata_mount_attributes(struct kernel_heap *h,uint64_t flags,uint64_t magic,
+    const struct bpf_fs_entry *entries,size_t count,const struct bpf_fs_attribute *attrs,
+    size_t attributes,struct kernel_vfs_mount **out)
+{ return bpf_metadata_mount_dynamic(h,flags,magic,entries,count,attrs,attributes,NULL,out); }
 int bpf_metadata_mount(struct kernel_heap *h,uint64_t flags,uint64_t magic,
     const struct bpf_fs_entry *entries,size_t count,struct kernel_vfs_mount **out)
 { return bpf_metadata_mount_attributes(h,flags,magic,entries,count,NULL,0,out); }

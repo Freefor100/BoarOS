@@ -192,9 +192,81 @@ struct procfs_mount {
     struct kernel_vfs_mount mount;
     struct kernel_vfs_instance instance;
     struct kernel_heap *heap;
-    uint64_t flags;
+    uint64_t flags, policy;
     struct kernel_pid_registry *pid_view;
 };
+
+#define PROC_HIDE_SHIFT 32U
+
+int kernel_procfs_option(uint64_t *policy,const char *key,size_t key_length,const char *value,size_t length)
+{
+    if (!value) return -KERNEL_EINVAL;
+    if (key_length==6 && !memcmp(key,"subset",6)) {
+        if (length==3 && !memcmp(value,"pid",3)) *policy|=KERNEL_PROC_MOUNT_PIDONLY;
+        else if (!length) *policy&=~KERNEL_PROC_MOUNT_PIDONLY;
+        else return -KERNEL_EINVAL;
+        return 0;
+    }
+    bool hide=key_length==7 && !memcmp(key,"hidepid",7);
+    if (!hide && (key_length!=3 || memcmp(key,"gid",3))) return -KERNEL_EINVAL;
+    uint32_t number=0;
+    if (!length) return -KERNEL_EINVAL;
+    if (hide && length==3 && !memcmp(value,"off",3)) number=0;
+    else if (hide && length==8 && !memcmp(value,"noaccess",8)) number=1;
+    else if (hide && length==9 && !memcmp(value,"invisible",9)) number=2;
+    else if (hide && length==10 && !memcmp(value,"ptraceable",10)) number=4;
+    else for (size_t i=0;i<length;i++) {
+        unsigned digit=(unsigned char)value[i]-'0';
+        if (digit>9 || number>(UINT32_MAX-digit)/10) return -KERNEL_EINVAL;
+        number=number*10+digit;
+    }
+    if (hide) {
+        if (number!=0 && number!=1 && number!=2 && number!=4) return -KERNEL_EINVAL;
+        *policy=(*policy&~(UINT64_C(255)<<PROC_HIDE_SHIFT))|((uint64_t)number<<PROC_HIDE_SHIFT);
+    } else {
+        *policy=(*policy&~UINT64_C(0xffffffff))|number;
+    }
+    return 0;
+}
+
+int kernel_procfs_parse_options(uint64_t *policy,const char *options)
+{
+    if (!options) return 0;
+    for (const char *at=options;*at;) {
+        const char *end=at, *equal=at;
+        while (*end && *end!=',') end++;
+        while (equal!=end && *equal!='=') equal++;
+        if (equal==end) return -KERNEL_EINVAL;
+        int result=kernel_procfs_option(policy,at,equal-at,equal+1,end-equal-1);
+        if (result) return result;
+        at=*end ? end+1 : end;
+    }
+    return 0;
+}
+
+uint64_t kernel_procfs_mount_policy(const struct kernel_vfs_mount *mount)
+{
+    const struct kernel_vfs_instance *instance=mount->private_data;
+    const struct procfs_mount *proc=instance->backend_data;
+    return __atomic_load_n(&proc->policy,__ATOMIC_ACQUIRE);
+}
+
+void kernel_procfs_publish_policy(struct kernel_vfs_mount *mount,uint64_t policy)
+{
+    const struct kernel_vfs_instance *instance=mount->private_data;
+    struct procfs_mount *proc=instance->backend_data;
+    __atomic_store_n(&proc->policy,policy,__ATOMIC_RELEASE);
+}
+
+static int proc_visibility(uint64_t policy,kernel_pid_t pid,uint64_t identity,int thread,unsigned minimum)
+{
+    unsigned hide=(uint8_t)(policy>>PROC_HIDE_SHIFT);
+    if (hide<minimum) return 0;
+    if (hide!=4 && (uint32_t)policy!=UINT32_MAX &&
+        kernel_credentials_in_group(kernel_credentials_current(),(uint32_t)policy)) return 0;
+    if (kernel_proc_may_inspect(pid,identity,thread)) return 0;
+    return minimum==2 || hide==2 ? -KERNEL_ENOENT : -KERNEL_EPERM;
+}
 
 static uint32_t proc_namespace_type(uint8_t kind)
 {
@@ -398,7 +470,12 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
                        const char *name, size_t length,
                        uint64_t *inode, uint32_t *mode)
 {
-    (void)instance;
+    struct procfs_mount *proc=instance->backend_data;
+    uint64_t policy=__atomic_load_n(&proc->policy,__ATOMIC_ACQUIRE);
+    if ((policy&KERNEL_PROC_MOUNT_PIDONLY) && parent==PROC_ROOT_INODE && length &&
+        (name[0]<'0' || name[0]>'9') && name[0]!='.' &&
+        !(length==4 && !memcmp(name,"self",4)) &&
+        !(length==11 && !memcmp(name,"thread-self",11))) return -KERNEL_ENOENT;
     if (parent == PROC_NET_INODE) {
         if (length != 5U || memcmp(name, "route", 5U)) return -KERNEL_ENOENT;
         *inode = PROC_NET_ROUTE_INODE;
@@ -694,6 +771,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
     if (kernel_proc_view_lookup(((struct procfs_mount *)instance->backend_data)->pid_view,
             pid, 0, 0, 0, &pid, &identity))
         return -KERNEL_ENOENT;
+    if ((uint8_t)(policy>>PROC_HIDE_SHIFT)==4 && proc_visibility(policy,pid,identity,0,2))
+        return -KERNEL_ENOENT;
     *inode = proc_pid_inode((kernel_pid_t)pid, identity,
                             PROC_PID_DIR_KIND);
     *mode = KERNEL_VFS_S_IFDIR | 0555U;
@@ -852,6 +931,13 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
 
 static int proc_permission(struct kernel_vfs_node *node,const struct kernel_credentials *cred,unsigned mask)
 {
+    if (node->inode>=(UINT64_C(1)<<30U)) {
+        struct procfs_mount *proc=node->instance->backend_data;
+        uint64_t policy=__atomic_load_n(&proc->policy,__ATOMIC_ACQUIRE);
+        int error=proc_visibility(policy,proc_inode_pid(node->inode),proc_inode_identity(node->inode),
+            proc_inode_is_thread(node->inode),1);
+        if (error) return error;
+    }
     if (node->inode == PROC_HOSTNAME_INODE || node->inode == PROC_DOMAINNAME_INODE ||
         node->inode == PROC_NR_HUGEPAGES_INODE || node->inode == PROC_AIO_MAX_NR_INODE ||
         node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
@@ -896,6 +982,9 @@ static int proc_stat(const struct kernel_vfs_file *file,
         uint64_t identity;
         if (proc_inode_identity_current(inode, &identity) ||
             identity != proc_inode_identity(inode)) return -KERNEL_ENOENT;
+        int visibility=proc_visibility(kernel_procfs_mount_policy(file->mount),
+            proc_inode_pid(inode),identity,proc_inode_is_thread(inode),2);
+        if (visibility) return visibility;
         if (proc_inode_kind(inode) == PROC_PID_FD_LINK_KIND) {
             int found;
             int fd = proc_inode_fd(inode);
@@ -1157,13 +1246,22 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                 position >= 5U ? 8U : 10U;
         return 1;
     }
+    uint64_t policy=kernel_procfs_mount_policy(file->mount);
+    if (policy&KERNEL_PROC_MOUNT_PIDONLY) {
+        while (position<PROC_ROOT_STATIC_COUNT && position>=2 &&
+               proc_root_entries[position].inode!=PROC_SELF_INODE &&
+               proc_root_entries[position].inode!=PROC_THREAD_SELF_INODE) position++;
+    }
     if (position >= PROC_ROOT_STATIC_COUNT) {
         uint64_t cookie=position-PROC_ROOT_STATIC_COUNT;
         kernel_pid_t pid, number;
         uint64_t identity;
-        if (cookie >= INT32_MAX ||
-            kernel_proc_view_next(((struct procfs_mount *)((struct kernel_vfs_node *)file->private_data)->instance->backend_data)->pid_view,
-                (kernel_pid_t)cookie, 0, 0, 0, &number, &pid, &identity)) return 0;
+        do {
+            if (cookie>=INT32_MAX ||
+                kernel_proc_view_next(((struct procfs_mount *)((struct kernel_vfs_node *)file->private_data)->instance->backend_data)->pid_view,
+                    (kernel_pid_t)cookie,0,0,0,&number,&pid,&identity)) return 0;
+            cookie=(uint32_t)number;
+        } while (proc_visibility(policy,pid,identity,0,2));
         size_t length = decimal(name, (uint32_t)number);
         if (name_size <= length) return -KERNEL_ERANGE;
         name[length] = '\0';
@@ -1761,10 +1859,46 @@ struct proc_mount_entry {
     const char *source;
     const char *bpf_type;
     uint64_t id,parent,device,shared,master,dominating;
+    uint64_t proc_policy;
+    struct kernel_vfat_options fat_options;
     uint8_t unbindable,super_read_only,super_sync_flags;
-    uint8_t is_proc, is_tmpfs, is_devpts;
+    uint8_t is_proc, is_tmpfs, is_devpts, is_fat;
     uint8_t read_only,nosuid,nodev,noexec,nosymfollow,atime_policy;
 };
+
+#pragma weak kernel_vfat_mount_options
+static size_t append_mount_policy(char *buffer, const struct proc_mount_entry *entry)
+{
+    size_t used=0;
+    if (entry->is_fat) {
+        const struct kernel_vfat_options *fat=&entry->fat_options;
+        memcpy(buffer+used,",uid=",5);used+=5;
+        used+=decimal(buffer+used,fat->uid);
+        memcpy(buffer+used,",gid=",5);used+=5;
+        used+=decimal(buffer+used,fat->gid);
+        const uint32_t masks[]={fat->fmask,fat->dmask};
+        const char *names[]={",fmask=",",dmask="};
+        for (unsigned i=0;i<2;i++) {
+            memcpy(buffer+used,names[i],7);used+=7;
+            for (int shift=9;shift>=0;shift-=3) buffer[used++]='0'+((masks[i]>>shift)&7U);
+        }
+    } else if (entry->is_proc) {
+        uint32_t gid=(uint32_t)entry->proc_policy;
+        unsigned hide=(uint8_t)(entry->proc_policy>>PROC_HIDE_SHIFT);
+        if (gid!=UINT32_MAX) {
+            memcpy(buffer+used,",gid=",5);used+=5;
+            used+=decimal(buffer+used,gid);
+        }
+        if (hide) {
+            memcpy(buffer+used,",hidepid=",9);used+=9;
+            used+=decimal(buffer+used,hide);
+        }
+        if (entry->proc_policy&KERNEL_PROC_MOUNT_PIDONLY) {
+            memcpy(buffer+used,",subset=pid",11);used+=11;
+        }
+    }
+    return used;
+}
 
 static void release_mount_entries(struct kernel_heap *heap,
                                    struct proc_mount_entry **owner,
@@ -1830,6 +1964,8 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
             struct kernel_vfs_instance *instance=it->private_data;
             e->bpf_type=kernel_vfs_mount_type(it);
             e->is_proc=kernel_procfs_is_mount(it);e->is_tmpfs=kernel_tmpfs_is_mount(it);e->is_devpts=kernel_devpts_is_mount(it);
+            if (e->is_proc) e->proc_policy=kernel_procfs_mount_policy(it);
+            e->is_fat=kernel_vfat_mount_options && kernel_vfat_mount_options(it,&e->fat_options);
             e->nosuid=it->nosuid;e->nodev=it->nodev;e->noexec=it->noexec;e->atime_policy=it->atime_policy;
             e->nosymfollow=it->nosymfollow;
             e->read_only=kernel_vfs_mount_is_readonly(it);e->super_read_only=instance->read_only;
@@ -1907,10 +2043,12 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
             memcpy(data+used," - ",3);used+=3;
             size_t n=strlen(kind);memcpy(data+used,kind,n);used+=n;data[used++]=' ';
             used+=append_escaped(data+used,source);
-            const char *super[]={entries[i].super_read_only?" ro":" rw",sync,dirsync,"\n"};
+            const char *super[]={entries[i].super_read_only?" ro":" rw",sync,dirsync};
             for (size_t j=0;j<sizeof(super)/sizeof(super[0]);j++) {
                 n=strlen(super[j]);memcpy(data+used,super[j],n);used+=n;
             }
+            used+=append_mount_policy(data+used,&entries[i]);
+            data[used++]='\n';
             continue;
         }
         size_t suffix_length=0;
@@ -1926,9 +2064,11 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
         part = strlen(kind);
         memcpy(data + used, kind, part);
         used += part;
-        for (size_t j=0;j<sizeof(options)/sizeof(options[0]);j++) {
+        for (size_t j=0;j+1<sizeof(options)/sizeof(options[0]);j++) {
             part=strlen(options[j]);memcpy(data+used,options[j],part);used+=part;
         }
+        used+=append_mount_policy(data+used,&entries[i]);
+        memcpy(data+used," 0 0\n",5);used+=5;
     }
     data[used] = '\0';
     *buffer = data;
@@ -2901,9 +3041,12 @@ static void initialize_backend(void)
 }
 
 int kernel_procfs_create_in(struct kernel_heap *heap, uint64_t flags,
-    struct kernel_pid_registry *view, struct kernel_vfs_mount **owner)
+    struct kernel_pid_registry *view,const char *options,struct kernel_vfs_mount **owner)
 {
     if (!heap || !owner || *owner) return -KERNEL_EINVAL;
+    uint64_t policy=KERNEL_PROC_MOUNT_DEFAULT;
+    int error=kernel_procfs_parse_options(&policy,options);
+    if (error) return error;
     struct procfs_mount *proc = 0;
     enum kernel_heap_status status = kernel_heap_allocate_zeroed(
         heap, 1U, sizeof(*proc), (void **)&proc);
@@ -2911,6 +3054,7 @@ int kernel_procfs_create_in(struct kernel_heap *heap, uint64_t flags,
         return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     proc->heap = heap;
     proc->flags = flags;
+    proc->policy = policy;
     if (view) { kernel_proc_view_retain(view); proc->pid_view = view; }
     else proc->pid_view = kernel_proc_view_acquire();
     initialize_backend();
@@ -2933,7 +3077,7 @@ int kernel_procfs_create_in(struct kernel_heap *heap, uint64_t flags,
 
 int kernel_procfs_create(struct kernel_heap *heap, uint64_t flags,
     struct kernel_vfs_mount **owner)
-{ return kernel_procfs_create_in(heap, flags, NULL, owner); }
+{ return kernel_procfs_create_in(heap, flags, NULL, NULL, owner); }
 
 int kernel_procfs_is_mount(const struct kernel_vfs_mount *mount)
 {

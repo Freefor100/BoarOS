@@ -352,6 +352,39 @@ static void copy_across_views(void)
     puts("OVERLAY CASE copy-range-cross-instance PASS");
 }
 
+static void multiple_lowers(void)
+{
+    const char *const second=ROOT "/lower:two";
+    CHECK(!mkdir(second,0755) && !mount("tmpfs",second,"tmpfs",0,NULL));
+    create_file(ROOT "/lower:two/alpha","shadowed");
+    create_file(ROOT "/lower:two/second-only","second");
+    CHECK(!mkdir(ROOT "/lower:two/opaque",0755));
+    create_file(ROOT "/lower:two/opaque/second-child","merged directory");
+    CHECK(!mount("overlay",VIEW,"overlay",MS_RDONLY,
+                 "lowerdir=" LOWER ":" ROOT "/lower\\:two"));
+    check_file(VIEW "/alpha","lower");
+    check_file(VIEW "/second-only","second");
+    check_file(VIEW "/opaque/child","child");
+    check_file(VIEW "/opaque/second-child","merged directory");
+    DIR *dir=opendir(VIEW);
+    CHECK(dir);
+    unsigned duplicates=0,second_entries=0;
+    for (struct dirent *entry;(entry=readdir(dir));) {
+        duplicates+=!strcmp(entry->d_name,"alpha");
+        second_entries+=!strcmp(entry->d_name,"second-only");
+    }
+    CHECK(duplicates==1 && second_entries==1 && !closedir(dir) && !umount(VIEW));
+    int fs=syscall(SYS_fsopen,"overlay",0);
+    CHECK(fs>=0 && !syscall(SYS_fsconfig,fs,FSCONFIG_SET_STRING,"lowerdir+",LOWER,0) &&
+          !syscall(SYS_fsconfig,fs,FSCONFIG_SET_STRING,"lowerdir+",second,0) &&
+          !syscall(SYS_fsconfig,fs,FSCONFIG_CMD_CREATE,NULL,NULL,0));
+    int fd=syscall(SYS_fsmount,fs,0,0);
+    CHECK(fd>=0 && !syscall(SYS_move_mount,fd,"",AT_FDCWD,VIEW,MOVE_MOUNT_F_EMPTY_PATH));
+    CHECK(!close(fd) && !close(fs));
+    check_file(VIEW "/second-only","second");
+    CHECK(!umount(VIEW) && !umount(second) && !rmdir(second));
+}
+
 int main(void)
 {
     populate();
@@ -414,6 +447,7 @@ int main(void)
     CHECK(fd >= 0);
     check_bytes(fd, "upper-only");
     CHECK(!close(fd) && !close(directory));
+    multiple_lowers();
     puts("OVERLAY PASS scope copy-up whiteouts remount detach");
     return 0;
 }

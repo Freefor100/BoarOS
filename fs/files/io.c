@@ -21,6 +21,7 @@
 #include <kernel/heap.h>
 #include <kernel/hugetlb.h>
 #include <kernel/irq.h>
+#include <kernel/memory_object.h>
 #include <kernel/mm.h>
 #include <kernel/open_file.h>
 #include <kernel/page.h>
@@ -358,16 +359,16 @@ static enum kernel_uaccess_status memory_read_secret(struct kernel_mm *mm,
 static enum kernel_files_status memory_read(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description,
+    struct kernel_vfs_node *node, struct kernel_memory_object *object,
     struct kernel_uaccess_iov_cursor *cursor, uint64_t count,
     uint64_t offset, int advance, int64_t *linux_result)
 {
     struct kernel_uaccess_write_cursor output = {0};
-    struct kernel_vfs_node *node = kernel_open_file_node(description);
     struct kernel_hugetlb_map *huge = kernel_vfs_node_hugetlb(node);
     size_t page_size = huge ? ARCH_MMU_HUGE_SIZE : BOAROS_PAGE_SIZE;
     uint64_t total = 0;
     int error = 0;
-    if (offset >= kernel_open_file_size(description)) { *linux_result = 0; return KERNEL_FILES_STATUS_OK; }
+    if (offset >= kernel_vfs_node_size(node)) { *linux_result = 0; return KERNEL_FILES_STATUS_OK; }
     while (total < count) {
         uint64_t destination;
         size_t chunk=kernel_uaccess_iov_span(cursor,(size_t)(count-total),&destination);
@@ -396,7 +397,7 @@ static enum kernel_files_status memory_read(
             kernel_vfs_node_lock(node,&source,0);
             continue;
         }
-        uint64_t position=offset+total,size=kernel_open_file_size(description);
+        uint64_t position=offset+total,size=kernel_vfs_node_size(node);
         if (position>=size) break;
         size_t within=position & (page_size-1U);
         size_t available=page_size-within;
@@ -410,8 +411,14 @@ static enum kernel_files_status memory_read(
             found=status==KERNEL_HUGETLB_NOT_FOUND ? KERNEL_PAGE_CACHE_STATUS_NOT_FOUND :
                 status ? KERNEL_PAGE_CACHE_STATUS_INVALID_ARGUMENT : KERNEL_PAGE_CACHE_STATUS_OK;
             valid=page_size;
-        } else found=kernel_open_file_lookup_page(description,
-            position>>BOAROS_PAGE_SHIFT,&physical,&valid);
+        } else {
+            enum kernel_memory_object_status status=kernel_memory_object_find_page(object,
+                position>>BOAROS_PAGE_SHIFT,&physical);
+            found=status==KERNEL_MEMORY_OBJECT_NOT_FOUND ? KERNEL_PAGE_CACHE_STATUS_NOT_FOUND :
+                status==KERNEL_MEMORY_OBJECT_NO_MEMORY ? KERNEL_PAGE_CACHE_STATUS_NO_MEMORY :
+                status ? KERNEL_PAGE_CACHE_STATUS_STATE : KERNEL_PAGE_CACHE_STATUS_OK;
+            valid=page_size;
+        }
         void *page=NULL;
         if (!found) {
             if (within>=valid || available>valid-within || physical_page_map_owned(mm->allocator,physical,&page))
@@ -943,9 +950,11 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
         kernel_open_file_read_begin(description, position);
         kernel_vfs_file_accessed(&description->file,kernel_open_file_flags(description));
     }
-    if (kernel_open_file_memory_backed(description) ||
-        kernel_vfs_node_hugetlb(kernel_open_file_node(description)))
-        return memory_read(files, mm, description, cursor, request, position, 1, linux_result);
+    const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
+    struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
+    struct kernel_memory_object *object=kernel_vfs_file_memory(backing);
+    if (object || kernel_vfs_node_hugetlb(node))
+        return memory_read(files,mm,description,node,object,cursor,request,position,1,linux_result);
     return read_disk_file(files, mm, description, cursor, request, position, 1, linux_result);
 }
 
@@ -1689,10 +1698,12 @@ static enum kernel_files_status pread_iov_pinned(
     if (request > file_size - position) {
         request = file_size - position;
     }
-    if (kernel_open_file_memory_backed(description) ||
-        kernel_vfs_node_hugetlb(kernel_open_file_node(description))) {
+    const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
+    struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
+    struct kernel_memory_object *object=kernel_vfs_file_memory(backing);
+    if (object || kernel_vfs_node_hugetlb(node)) {
         struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
-        return memory_read(files, mm, description, &cursor, request, position, 0, linux_result);
+        return memory_read(files,mm,description,node,object,&cursor,request,position,0,linux_result);
     }
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
     return read_disk_file(files, mm, description, &cursor, request, position, 0, linux_result);

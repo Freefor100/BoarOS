@@ -16,6 +16,7 @@
 #include <kernel/irq.h>
 #include <kernel/errno.h>
 #include <kernel/process_acct.h>
+#include <kernel/procfs.h>
 
 /* Also linked by VFS test binaries without the scheduler accounting owner. */
 #pragma weak kernel_process_acct_lock
@@ -23,6 +24,10 @@
 #pragma weak kernel_process_acct_unmount
 #pragma weak kernel_bpf_filesystem_type
 #pragma weak kernel_devtmpfs_is_mount
+#pragma weak kernel_procfs_is_mount
+#pragma weak kernel_procfs_mount_policy
+#pragma weak kernel_procfs_parse_options
+#pragma weak kernel_procfs_publish_policy
 #include <kernel/file_mapping.h>
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
@@ -7222,7 +7227,9 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
     if (mask != UINT64_MAX && (mask & VFS_MS_DIRSYNC)) return -KERNEL_EINVAL;
     struct kernel_vfs_mount *mount=root->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
-    bool abort = options && *options;
+    bool proc_options = options && *options && kernel_procfs_is_mount &&
+        kernel_procfs_is_mount(mount) && !(flags & 4096U);
+    bool abort = options && *options && !proc_options;
     if (abort) {
         if (!instance->ops->abort_mount || strcmp(options,"abort") ||
             (flags & 4096U)) return -KERNEL_ENOTSUP;
@@ -7233,6 +7240,14 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
     KERNEL_LOCK_SCOPE(configuration);
     kernel_rwlock_write(&instance->reconfiguration,&configuration);
     if (instance->quiescing) return -KERNEL_EIO;
+    uint64_t proc_policy=0;
+    if (proc_options) {
+        proc_policy=kernel_procfs_mount_policy(mount);
+        uint64_t original=proc_policy;
+        int error=kernel_procfs_parse_options(&proc_policy,options);
+        if (error) return error;
+        if ((original^proc_policy)&KERNEL_PROC_MOUNT_PIDONLY) return -KERNEL_EINVAL;
+    }
     int read_only=(mask&1U)?!!(flags&1U):instance->read_only, result=0;
     if (flags & 4096U) {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
@@ -7277,6 +7292,7 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
             mount->silent=!!(flags&32768U);
         }
     }
+    if (proc_options) kernel_procfs_publish_policy(mount,proc_policy);
     if (abort) instance->ops->abort_mount(instance);
     return 0;
 }

@@ -22,13 +22,17 @@ int kernel_vfs_write_long_pins(struct kernel_vfs_file *, const struct kernel_mm_
 struct kernel_credentials;
 struct kernel_vfs_mount;
 struct kernel_heap;
-enum kernel_overlay_layer {
-    KERNEL_OVERLAY_LOWER, KERNEL_OVERLAY_UPPER, KERNEL_OVERLAY_WORK
+#define KERNEL_OVERLAY_MAX_LOWER 500U
+struct kernel_overlay_layers {
+    struct kernel_vfs_path **lower;
+    struct kernel_vfs_path *upper, *work;
+    unsigned count, capacity;
+    bool incremental;
 };
 /* The context keeps its directory references through creation. The backend
  * acquires independent owners for an instance that is successfully created. */
 int kernel_overlay_mount(struct kernel_heap *, uint64_t, const struct kernel_credentials *,
-    struct kernel_vfs_path *const [3], struct kernel_vfs_mount **);
+    const struct kernel_overlay_layers *, struct kernel_vfs_mount **);
 int kernel_vfs_reuse_cgroup_tree(struct kernel_heap *,uint64_t,struct kernel_vfs_path **);
 int kernel_vfs_reuse_block_tree(uint64_t,const char *,int,int,struct kernel_heap *,uint64_t,struct kernel_vfs_path **);
 

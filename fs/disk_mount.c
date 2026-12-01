@@ -60,7 +60,8 @@ int kernel_vfs_disk_cleanup_pending(void)
 }
 
 int kernel_vfs_disk_create(struct kernel_heap *heap, uint64_t device_number,
-    int read_only, const char *source, const char *type, struct kernel_vfs_mount **owner)
+    int read_only, const char *source, const char *type, const struct kernel_vfat_options *fat_options,
+    struct kernel_vfs_mount **owner)
 {
     if (!heap || !owner || *owner || !source || !type) return -KERNEL_EINVAL;
     bool ext2 = !strcmp(type, "ext2"), ext3 = !strcmp(type, "ext3"), ext4 = !strcmp(type, "ext4");
@@ -101,7 +102,7 @@ int kernel_vfs_disk_create(struct kernel_heap *heap, uint64_t device_number,
     int result = ext2 ? kernel_vfs_mount_ext2(&disk->mount, block, heap, &disk->cache, read_only) :
         ext3 ? kernel_vfs_mount_ext3(&disk->mount, block, heap, &disk->cache, read_only) :
         ext4 ? kernel_vfs_mount_ext4(&disk->mount, block, heap, &disk->cache, read_only) :
-        kernel_vfs_mount_fat32(&disk->mount, block, heap, &disk->cache, read_only);
+        kernel_vfs_mount_fat32(&disk->mount, block, heap, &disk->cache, read_only, fat_options);
     /* 后端失败可能仍持有日志和 I/O；发布到清理注册表而非丢失真实 owner。 */
     disk->mount.release_owner = release_disk;
     if (disk->mount.private_data) kernel_vfs_mount_initialize(&disk->mount);

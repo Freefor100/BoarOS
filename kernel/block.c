@@ -684,6 +684,69 @@ static struct kernel_block_device *registered_devices;
 static kernel_block_devnode_fn devnode_publisher;
 static uint64_t registration_generation;
 
+static void block_identity(const struct kernel_block_device *device,
+    struct kernel_block_identity_snapshot *out)
+{
+    const struct kernel_block_device *parent=device->parent;
+    *out=(struct kernel_block_identity_snapshot){
+        .number=device->device_number,.generation=device->registration_generation,
+        .parent_number=parent?parent->device_number:0,
+        .parent_generation=parent?parent->registration_generation:0,
+        .capacity=capacity(device),.start=device->start_bytes,
+        .sector=kernel_block_logical_size(device),.read_only=kernel_block_read_only(device),
+    };
+}
+
+int kernel_block_identity_find(const char *name,size_t length,struct kernel_block_identity_snapshot *out)
+{
+    uintptr_t irq=registry_lock();
+    int result=-KERNEL_ENOENT;
+    for (struct kernel_block_device *device=registered_devices;device;device=device->registry_next) {
+        char actual[32];
+        if (!device->registered || !kernel_block_device_name(device->device_number,actual) ||
+            strlen(actual)!=length || memcmp(actual,name,length)) continue;
+        block_identity(device,out);
+        result=0;
+        break;
+    }
+    registry_unlock(irq);
+    return result;
+}
+
+int kernel_block_identity_get(uint64_t generation,struct kernel_block_identity_snapshot *out)
+{
+    uintptr_t irq=registry_lock();
+    struct kernel_block_device *device=registered_devices;
+    while (device && (!device->registered || device->registration_generation!=generation))
+        device=device->registry_next;
+    if (device) block_identity(device,out);
+    registry_unlock(irq);
+    return device?0:-KERNEL_ENODEV;
+}
+
+int kernel_block_identity_by_number(uint64_t number,struct kernel_block_identity_snapshot *out)
+{
+    uintptr_t irq=registry_lock();
+    const struct kernel_block_device *device=registered_devices;
+    while (device && (!device->registered || device->device_number!=number))
+        device=device->registry_next;
+    if (device) block_identity(device,out);
+    registry_unlock(irq);
+    return device?0:-KERNEL_ENOENT;
+}
+
+int kernel_block_identity_next(uint64_t after,struct kernel_block_identity_snapshot *out)
+{
+    uintptr_t irq=registry_lock();
+    const struct kernel_block_device *next=NULL;
+    for (const struct kernel_block_device *device=registered_devices;device;device=device->registry_next)
+        if (device->registered && device->registration_generation>after &&
+            (!next || device->registration_generation<next->registration_generation)) next=device;
+    if (next) block_identity(next,out);
+    registry_unlock(irq);
+    return next?1:0;
+}
+
 void kernel_block_set_devnode_publisher(kernel_block_devnode_fn fn)
 {
     uintptr_t irq = registry_lock();

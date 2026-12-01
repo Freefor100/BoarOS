@@ -7715,9 +7715,7 @@ int ext4_create_child_acl(const char *mount, uint32_t parent, const char *name,
     struct ext4_inode_ref ref;
     int result;
     if (!mp->fs.jbd_journal) {
-        if (ext4_sb_feature_com(&mp->fs.sb, EXT4_FCOM_HAS_JOURNAL) ||
-            (mp->fs.ext2_format && type != EXT4_DE_SYMLINK &&
-             type != EXT4_DE_REG_FILE && type != EXT4_DE_DIR))
+        if (ext4_sb_feature_com(&mp->fs.sb, EXT4_FCOM_HAS_JOURNAL))
             result = ENOTSUP;
         else
             result = ext4_create_child_nojournal(mp, parent, name, mode, type, device, target, &file,

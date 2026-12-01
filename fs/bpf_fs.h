@@ -16,6 +16,17 @@ struct bpf_fs_attribute {
         char **, size_t *);
     int (*store)(struct kernel_heap *, const char *, size_t);
 };
+#define BPF_METADATA_DYNAMIC (UINT64_C(1)<<63)
+struct bpf_fs_dynamic {
+    int (*lookup)(uint64_t, const char *, size_t, uint64_t *, uint32_t *);
+    int (*entry)(uint64_t, uint64_t, uint64_t *, uint64_t *, uint8_t *, char *, size_t);
+    int (*stat)(uint64_t, struct kernel_vfs_stat *);
+    int (*snapshot)(uint64_t, struct kernel_heap *, char **, size_t *);
+    int (*readlink)(uint64_t, char *, size_t, size_t *);
+};
+int bpf_metadata_mount_dynamic(struct kernel_heap *,uint64_t flags,uint64_t magic,
+    const struct bpf_fs_entry *,size_t,const struct bpf_fs_attribute *,size_t,
+    const struct bpf_fs_dynamic *,struct kernel_vfs_mount **);
 int bpf_metadata_mount(struct kernel_heap *,uint64_t flags,uint64_t magic,
     const struct bpf_fs_entry *,size_t count,struct kernel_vfs_mount **);
 int bpf_metadata_mount_attributes(struct kernel_heap *,uint64_t flags,uint64_t magic,

@@ -95,6 +95,7 @@ int kernel_proc_comm(kernel_pid_t, uint64_t identity, int thread,
 
 int kernel_proc_same_group(kernel_pid_t,uint64_t,int thread);
 int kernel_proc_inode_owner(kernel_pid_t,uint64_t,int thread,uint32_t mode,uint32_t *uid,uint32_t *gid);
+int kernel_proc_may_inspect(kernel_pid_t, uint64_t, int thread);
 
 /* Resource queries may address a thread rather than its group leader. */
 #define KERNEL_PROC_THREAD_TARGET (UINT64_C(1) << 63U)
