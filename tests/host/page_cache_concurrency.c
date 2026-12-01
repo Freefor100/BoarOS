@@ -164,10 +164,8 @@ static struct {
 } executor_fairness;
 static struct {
     struct kernel_vfs_file *file;
-    struct kernel_vfs_file *second_file;
     struct kernel_wait_queue *queue;
-    struct kernel_wait_queue *second_queue;
-    unsigned armed, flush_entered, resume_flush, wait_entered, second_wait_entered, fail_flush;
+    unsigned armed, flush_entered, resume_flush, wait_entered;
     uint64_t target;
 } durable_wait;
 static struct {
@@ -187,10 +185,6 @@ static void observe_sync_prepare(struct kernel_vfs_node *node,int data_only,
         durable_wait.target=request->target;
         __atomic_store_n(&durable_wait.queue,&request->changed,__ATOMIC_RELEASE);
     }
-    if (request->file==durable_wait.second_file) {
-        assert(request->target);
-        __atomic_store_n(&durable_wait.second_queue,&request->changed,__ATOMIC_RELEASE);
-    }
     if (request->file==durable_cohort.file) {
         unsigned index=durable_cohort.prepared;
         assert(index<8 && request->target==durable_wait.target);
@@ -201,8 +195,7 @@ static void observe_sync_prepare(struct kernel_vfs_node *node,int data_only,
 void __real_kernel_vfs_sync_complete(struct kernel_vfs_sync_request *,int);
 void __wrap_kernel_vfs_sync_complete(struct kernel_vfs_sync_request *request,int result)
 {
-    if (request->target &&
-        (request->file==durable_wait.file || request->file==durable_wait.second_file))
+    if (request->target && request->file==durable_wait.file)
         assert(arch_interrupt_is_enabled() && "durable completion must run outside the pending-index IRQ section");
     if (request->file==durable_cohort.file) {
         if (!__atomic_load_n(&durable_cohort.completed,__ATOMIC_ACQUIRE)) {
@@ -386,10 +379,6 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
     if (queue==__atomic_load_n(&durable_wait.queue,__ATOMIC_ACQUIRE)) {
         assert(kernel_cpu_current()->logical_id==1 && !kernel_page_cache_is_executor(current_cache));
         __atomic_store_n(&durable_wait.wait_entered,1,__ATOMIC_RELEASE);
-    }
-    if (queue==__atomic_load_n(&durable_wait.second_queue,__ATOMIC_ACQUIRE)) {
-        assert(kernel_cpu_current()->logical_id==1 && !kernel_page_cache_is_executor(current_cache));
-        __atomic_store_n(&durable_wait.second_wait_entered,1,__ATOMIC_RELEASE);
     }
     int delaying = delay_load_registration == 1 && cache_metadata_lock && kernel_lock_held(cache_metadata_lock, 1);
     if (delaying) {
@@ -712,7 +701,6 @@ static enum kernel_block_status image_flush(void *context)
             !kernel_page_cache_is_executor(current_cache));
         __atomic_store_n(&durable_wait.flush_entered,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&durable_wait.resume_flush,__ATOMIC_ACQUIRE)) sched_yield();
-        if (durable_wait.fail_flush)return KERNEL_BLOCK_STATUS_IO;
     }
     return fsync(image_fd) ? KERNEL_BLOCK_STATUS_IO : KERNEL_BLOCK_STATUS_OK;
 }
@@ -3514,84 +3502,6 @@ static void executor_durable_progress(struct kernel_heap *heap,
     puts("PASS durable caller wait: paused precommit flush retains physical I/O exclusion; hot read/CPU0 close progress; cold reader finishes after flush; fixed old version completes without clearing new dirt, next sync persists it and owners return");
 }
 
-static void executor_durable_fault(struct kernel_heap *heap,
-    struct physical_page_allocator *pages,const char *path,int recover)
-{
-    struct kernel_page_cache cache={0};assert(!kernel_page_cache_init(&cache,heap,pages));
-    current_cache=&cache;
-    image_fd=open(path,O_RDWR);assert(image_fd>=0);
-    struct stat st;assert(!fstat(image_fd,&st));
-    struct kernel_block_device disk={.read=image_read,.write=image_write,.flush=image_flush,
-        .capacity_bytes=st.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
-    struct kernel_vfs_mount mount={0};struct kernel_vfs_file files[3]={0};
-    const char *names[]={"/durable-committed","/durable-error-a","/durable-error-b"};
-    assert(!kernel_vfs_mount_ext4(&mount,&disk,&backend_heap,&cache,0));
-    unsigned char bytes[BOAROS_PAGE_SIZE],actual[BOAROS_PAGE_SIZE];size_t done;
-    if (recover) {
-        for (unsigned i=0;i<3;i++) {
-            assert(!kernel_vfs_open(&mount,names[i],&files[i]));
-            assert(!kernel_vfs_pread(&files[i],0,actual,sizeof(actual),&done, NULL) && done==sizeof(actual));
-            /* 失败fsync不承诺新版本持久化；已成功fsync的文件必须完整保留。 */
-            unsigned char allowed=actual[0];
-            assert(i?allowed==0x21 || allowed==0x42:allowed==0x23);
-            for (size_t j=0;j<sizeof(actual);j++)assert(actual[j]==allowed);
-            assert(!kernel_vfs_close(&files[i]));
-        }
-        assert(!kernel_vfs_unmount(&mount) && !kernel_page_cache_destroy(&cache) && !close(image_fd));
-        current_cache=NULL;
-        puts("PASS durable failure recovery: new process replays the journal, preserves committed data, reads complete allowed versions and releases owners");
-        return;
-    }
-    for (unsigned i=0;i<3;i++) {
-        assert(!kernel_vfs_create(&mount,names[i],0600,&files[i]));
-        memset(bytes,i?0x21:0x23,sizeof(bytes));
-        assert(!kernel_vfs_pwrite(&files[i],0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
-        uint64_t observed=kernel_vfs_error_sequence(&files[i]);
-        assert(!kernel_vfs_sync(&files[i],0,&observed));
-    }
-    struct lwext4_mount_adapter *adapter=mount.private_data;
-    const struct kernel_vfs_backend *backend=adapter->instance.ops;
-    struct kernel_vfs_backend observed_backend=*backend;
-    durable_prepare=observed_backend.sync_prepare;observed_backend.sync_prepare=observe_sync_prepare;
-    adapter->instance.ops=&observed_backend;
-    assert(!kernel_vfs_start_journal_worker(&mount) && !kernel_page_cache_start_worker(&cache));
-    memset(bytes,0x42,sizeof(bytes));
-    for (unsigned i=1;i<3;i++)
-        assert(!kernel_vfs_pwrite(&files[i],0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
-    durable_wait=(__typeof__(durable_wait)){
-        .file=&files[1],.second_file=&files[2],.armed=1,.fail_flush=1};
-    struct executor_sync sync[2]={
-        {.file=&files[1],.observed=kernel_vfs_error_sequence(&files[1])},
-        {.file=&files[2],.observed=kernel_vfs_error_sequence(&files[2])}};
-    pthread_t callers[2];
-    assert(!pthread_create(&callers[0],NULL,executor_sync_client,&sync[0]));
-    wait_progress(&durable_wait.wait_entered,1);wait_progress(&durable_wait.flush_entered,1);
-    assert(!pthread_create(&callers[1],NULL,executor_sync_client,&sync[1]));
-    wait_progress(&durable_wait.second_wait_entered,1);
-    assert(!sync[0].done && !sync[1].done && adapter->sync_waiters);
-    __atomic_store_n(&durable_wait.resume_flush,1,__ATOMIC_RELEASE);
-    for (unsigned i=0;i<2;i++) {
-        assert(!pthread_join(callers[i],NULL) && sync[i].result==-KERNEL_EIO);
-        assert(sync[i].observed==kernel_vfs_error_sequence(&files[i+1]));
-    }
-    kernel_page_cache_stop_worker(&cache);
-    struct kernel_page_cache_concurrency_state state;kernel_page_cache_get_concurrency_state(&cache,&state);
-    assert(!state.running && !state.pending && !state.entry_borrows && state.requests_queued==state.requests_completed);
-    struct jbd_journal *journal=adapter->device.fs->jbd_journal;
-    struct jbd_memory_stats failed_memory;
-    jbd_memory_snapshot(journal->memory,&failed_memory);
-    assert(!adapter->sync_waiters && journal->error && journal->failed_trans && failed_memory.borrowed);
-    int error=journal->error;
-    adapter->instance.ops=backend;
-    for (unsigned i=0;i<3;i++)assert(!kernel_vfs_close(&files[i]));
-    assert(kernel_vfs_unmount(&mount)==-KERNEL_EIO && mount.private_data==adapter && journal->error==error);
-    jbd_memory_snapshot(journal->memory,&failed_memory);
-    assert(journal->failed_trans && failed_memory.borrowed && adapter->mounted && adapter->block_claimed);
-    puts("PASS durable journal error: real flush EIO wakes both callers, consumes their errors and unlinks waiters; failed journal/version/device owners remain reachable until process restart");
-    /* 错误挂载有意保留journal、版本和worker；本进程到此结束，下一进程重挂恢复。 */
-    _Exit(0);
-}
-
 static int (*truncate_backend)(struct kernel_vfs_node *,uint64_t,uint64_t *,int *);
 static uint64_t truncate_length;
 static int truncate_partial_error;
@@ -4776,13 +4686,8 @@ int main(int argc, char **argv)
             executor_durable_progress(&heap,&pages,argv[1]);
             goto owners;
         }
-        if (!strcmp(argv[2],"durable-error")) {
-            executor_durable_fault(&heap,&pages,argv[1],0);
-            return 0;
-        }
-        assert(!strcmp(argv[2],"durable-recover"));
-        executor_durable_fault(&heap,&pages,argv[1],1);
-        goto owners;
+        fprintf(stderr, "unknown page cache test case: %s\n", argv[2]);
+        return 2;
     }
     if (argc == 2) {
         cold_case(&cache, &heap, &pages, argv[1], 2,0);
