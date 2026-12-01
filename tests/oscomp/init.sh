@@ -31,19 +31,19 @@ groups=${BOAROS_EVAL_GROUPS:-'basic busybox cyclictest iozone iperf libcbench li
 export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-120}
 case " $groups " in
     *' ltp '*)
-        # 权限测例通过 C 库从可写根盘查询低权限账户。
+        # 权限测例通过 C 库从可写根盘查询 root 和 nobody。
         $BB mkdir -p /etc
-        add_nobody=1
-        if [ -e /etc/passwd ]; then
-            if $BB grep -q '^nobody:' /etc/passwd; then
-                add_nobody=0
-            else
-                [ "$?" -eq 1 ] || exit 125
+        root_entry='root:x:0:0:root:/root:/bin/sh'
+        nobody_entry='nobody:x:65534:65534:nobody:/:/bin/false'
+        if [ ! -e /etc/passwd ]; then
+            printf '%s\n' "$root_entry" "$nobody_entry" > /etc/passwd
+        else
+            if ! $BB grep -q '^root:' /etc/passwd; then
+                printf '\n%s\n' "$root_entry" >> /etc/passwd
             fi
-        fi
-        if [ "$add_nobody" -eq 1 ]; then
-            if [ -s /etc/passwd ]; then printf '\n' >> /etc/passwd; fi
-            printf '%s\n' 'nobody:x:65534:65534:nobody:/:/bin/false' >> /etc/passwd
+            if ! $BB grep -q '^nobody:' /etc/passwd; then
+                printf '\n%s\n' "$nobody_entry" >> /etc/passwd
+            fi
         fi
         if [ ! -e /etc/group ]; then
             printf '%s\n' 'root:x:0:' 'daemon:x:1:' 'nogroup:x:65534:' > /etc/group

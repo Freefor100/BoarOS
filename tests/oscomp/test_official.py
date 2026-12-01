@@ -153,6 +153,8 @@ class OfficialFlowTests(unittest.TestCase):
             'hackbench': 'evaluation-benchmark-without-score',
             'semop05': 'evaluation-no-score-without-summary',
             'linkat02': 'evaluation-no-score-without-summary',
+            'recvfrom01': 'evaluation-no-score-without-summary',
+            'getresuid01_16': 'architecture-no-legacy-16bit-id-syscall',
             'proc01': 'evaluation-no-score-without-summary',
             'keyctl02': 'evaluation-time-budget-low-score',
             'copy_file_range01': 'evaluation-time-budget-low-score',
@@ -176,14 +178,16 @@ class OfficialFlowTests(unittest.TestCase):
                     self.assertIn('reason=' + reason + ' ', result.stderr)
 
     def test_unlisted_case_keeps_native_exit_and_output(self):
-        program = Path(self.temp.name) / 'ordinary-test'
-        program.write_text('#!/bin/sh\necho real-result\nexit 7\n')
-        program.chmod(0o755)
-        result = subprocess.run(['sh', str(HERE / 'ltp-case.sh'), str(self.binary),
-            str(HERE / 'ltp-skips.tsv'), '3', '/bin/sh', str(program)],
-            capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 7, result.stderr)
-        self.assertEqual(result.stdout, 'real-result\n')
+        for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02'):
+            with self.subTest(name=name):
+                program = Path(self.temp.name) / name
+                program.write_text('#!/bin/sh\necho real-result\nexit 7\n')
+                program.chmod(0o755)
+                result = subprocess.run(['sh', str(HERE / 'ltp-case.sh'), str(self.binary),
+                    str(HERE / 'ltp-skips.tsv'), '3', '/bin/sh', str(program)],
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(result.stdout, 'real-result\n')
 
     def test_keyctl02_config_is_scoped_to_that_case(self):
         root = Path(self.temp.name)

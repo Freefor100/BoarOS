@@ -26,6 +26,8 @@
 
 旧入口涉及文件所有者修改（`chown`、`fchown`、`lchown`）、身份查询（`getuid`、`geteuid`、`getgid`、`getegid`、`getgroups`、`getresuid`、`getresgid`）和身份修改（`setuid`、`setgid`、`setgroups`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`setfsuid`、`setfsgid`）。`_16` 是构建变体的文件名后缀。具体还要看测例实际调用哪个函数。例如 `getegid01_16` 直接调用 C 库的 `getegid()`，并与 `/proc/self/status` 中的有效组编号比较，因此它在这两种架构上仍可运行。[旧接口选择](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/utils/compat_tst_16.h) · [`getegid01` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getegid/getegid01.c)
 
+初赛按完整文件名跳过确实要求旧入口的变体。原生版本及调用原生接口的 `_16` 变体仍由初赛脚本执行。[初赛跳过表](../../tests/oscomp/ltp-skips.tsv)
+
 **断言失败（`TFAIL`）要看程序在比较什么。** 有的断言比较系统调用的返回值，有的只检查启动参数。例如 `getrusage03_child` 是由父程序传参启动的辅助程序。初赛把它当独立程序无参启动时，它首先检查参数数量，然后报告 `argc is 1, expected more than two`。这条失败属于初赛调用方式，尚未检查进程资源用量。[父程序的启动调用](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03.c) · [辅助程序的参数检查](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03_child.c)
 
 **测试中断（`TBROK`）表示程序无法正常继续。** 例如 `acct02` 的 `Cannot parse kernel .config` 出现在选择记账记录格式时。测试环境没有提供可读取的配置，程序还没有比较实际记账数据。`creat07_child` 单独启动时报的是另一项前提缺失：父程序没有通过 `LTP_IPC_PATH` 告诉它到哪里连接测试框架的进程间通信区。中断也可能发生在执行或清理阶段。同一程序既有 `TFAIL` 又有 `TBROK` 时，应分别看哪条断言失败、哪个步骤中断。
@@ -37,12 +39,15 @@
 | `openfile` | 多个线程打开同一个文件。主线程等到所有工作线程都到达等待点，唤醒它们，再打印 `TPASS: Threads are done reading`。 | 程序用旧式 `tst_resm()` 报告这条断言，清理后直接调用 `_exit(0)`，没有输出 `Summary:`。初赛判分器只读取摘要中的 `passed`，因此正常退出也得 0 分。正式流程按文件名 `openfile` 跳过该项。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/fs/openfile/openfile.c) |
 | `ebizzy` | 可以无参数独立运行。多个线程反复选取内存中的数据块，分配缓冲区、复制记录、查找键并释放缓冲区，用以模拟应用服务器的内存负载。默认测量约十秒。 | 正常输出是每秒处理的记录数（`records/s`）、实际经过时间、用户态和内核态处理器时间。初赛 LTP 判分器只读 `Summary:` 中的 `passed`，没有将这项基准的吞吐换算为分数。兼容分支在正式枚举时跳过它。[上游用法](https://github.com/linux-test-project/ltp/blob/20240524/utils/benchmark/ebizzy-0.3/README) |
 | `mknod07` | 无参数运行有效。程序检查创建特殊文件时目录不可写、创建设备节点的权限不足、文件系统只读和符号链接层数过多等错误。 | 每条符合预期的结果由旧式 `tst_resm(TPASS, …)` 单独报告，程序没有输出计分摘要。初赛兼容流程按时间预算跳过该项。[原始断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mknod/mknod07.c) |
+| `recvfrom01` | 建立本机传输控制协议（Transmission Control Protocol，TCP）连接，检查非法文件描述符、缓冲区、地址长度和接收标志等情况。 | 程序用旧式 `tst_resm()` 逐条报告结果，再调用 `tst_exit()`。发布程序没有输出 `Summary:`，因此断言通过也不计分。初赛兼容流程按文件名跳过该项。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/recvfrom/recvfrom01.c) |
 
 ## 发布盘缺少账户、命令或运行库
 
 ### 权限测例为什么需要两份账户文件
 
 **两种架构的初赛原盘都缺少用户表 `/etc/passwd` 和组表 `/etc/group`。** 内核用数字身份检查权限，测例却要先通过 C 库把账户名转换为编号。`umount03`、`linkat02`、`access01`、`mkdir02`、`readlink01`、`pidfd_send_signal02`、`pidfd_getfd02`、`mlock02`、`mlock202`、`shmctl02`、`mount03` 和 `mq_open01`、`mq_unlink01` 等都需要低权限用户 `nobody`。查不到该用户时，程序可以在降权之前就报告 `TBROK`（测试准备失败）。例如 `umount03` 此时还没有发起那次预期会被内核拒绝的卸载请求。[初赛根盘的账户配置](../../tests/oscomp/init.sh)
+
+- **`root` 用户也需要自己的记录。** `getegid02` 通过 `getpwuid()` 查当前有效用户编号对应的账户，再比较账户的主组和进程的有效组。`setgid02` 和 `setresgid01` 用 `getpwnam("root")` 取得要测试的身份。三者的 `_16` 构建变体也有相同的准备步骤。`/etc/group` 中的 `root` 组无法满足这些用户查询。启动脚本在可写根盘的 `/etc/passwd` 补齐缺少的 `root` 和 `nobody`；其中 `setgid02_16` 和 `setresgid01_16` 查到用户后还需要旧系统调用，`getegid02_16` 则使用原生查询接口。[`getegid02` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getegid/getegid02.c) · [`setgid02` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/setgid/setgid02.c) · [`setresgid01` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/setresgid/setresgid01.c)
 
 - **`setfsgid03` 和 `setfsgid03_16` 要依次查两张表。** 第一步用 `getpwnam("nobody")` 取得用户编号，再调用 `setuid()` 降权。第二步从组编号 1 开始调用 `getgrgid()`，找到一个有记录的组后才尝试改变文件访问检查所用的组身份。缺用户表时，第一步就退出。只补用户后，第二步仍会对不存在的组表逐号重试，因为测例没有为搜索设上限。初赛兼容启动脚本在可写根盘补入 `nobody`，并在组表缺失时创建包含 `daemon`（组 1）的组表，两个查询因而都能完成。普通变体随后检查 `setfsgid(1)` 的返回值。这个接口按约定返回原组编号，测例没有再次查询改变后的身份。`_16` 变体还要求旧式 16 位组编号入口，RISC-V 64 位和 LoongArch 64 位原生接口都没有该编号，这一处 `TCONF` 属于架构差异。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/setfsgid/setfsgid03.c) · [返回值约定](https://man7.org/linux/man-pages/man2/setfsgid.2.html)
 - **`linkat02` 查的是用户表。** 程序要取得 `nobody` 的编号，切换有效用户，再检查缺少目录访问权限时创建硬链接是否返回 `EACCES`（权限不足）。补入用户即可满足这一步。另一些断言要只读重挂载或创建硬链接直至达到文件系统上限。即使全部执行完，初赛判分器也无法从它的旧式输出取得分数。这是独立于缺账户的第二个问题。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/linkat/linkat02.c)
