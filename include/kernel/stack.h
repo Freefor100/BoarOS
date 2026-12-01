@@ -3,9 +3,13 @@
 
 #include <kernel/page.h>
 
-/* Chosen from compiler frame reports and measured production workloads.
- * This is a physical stack allocation; it has no unmapped guard page. */
+/* Instrumented RISC-V paths can nest a second trap on top of cost accounting.
+ * The guard page is outside this physical allocation. */
+#if defined(__riscv) && BOAROS_COST_DIAGNOSTICS
+#define KERNEL_STACK_ORDER 2U
+#else
 #define KERNEL_STACK_ORDER 1U
+#endif
 #define KERNEL_STACK_PAGES (UINT64_C(1) << KERNEL_STACK_ORDER)
 #define KERNEL_STACK_BYTES (BOAROS_PAGE_SIZE * KERNEL_STACK_PAGES)
 #define KERNEL_STACK_GUARD_BYTES 16U

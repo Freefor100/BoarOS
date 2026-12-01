@@ -8,6 +8,7 @@
 #include <kernel/signal.h>
 #include <kernel/tmpfs.h>
 #include <kernel/fs_context.h>
+#include <kernel/task.h>
 #include <kernel/uaccess.h>
 #include "../../fs/files/private.h"
 #include "../../fs/open_file_internal.h"
@@ -32,6 +33,29 @@ void kernel_task_identity_retain(struct kernel_pid *id)
 { (void)id;assert(!"anonymous files fixture has no process identity"); }
 void kernel_task_identity_put(struct kernel_pid *id)
 { (void)id;assert(!"anonymous files fixture has no process identity"); }
+enum kernel_task_status kernel_task_user_tid(const struct kernel_task *task, kernel_pid_t *tid)
+{
+    (void)task;
+    (void)tid;
+    return KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE;
+}
+enum kernel_task_status kernel_task_io_buffer_acquire(struct kernel_task_io_buffer *buffer,
+    struct physical_page_allocator *allocator)
+{
+    uint64_t physical;
+    enum physical_page_status status = physical_page_allocate(allocator, &physical);
+    if (status == PHYSICAL_PAGE_STATUS_EMPTY) return KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE;
+    assert(status == PHYSICAL_PAGE_STATUS_OK);
+    void *data;
+    assert(!physical_page_map_owned(allocator, physical, &data));
+    *buffer = (struct kernel_task_io_buffer){.allocator=allocator,.physical_address=physical,.data=data};
+    return KERNEL_TASK_STATUS_OK;
+}
+void kernel_task_io_buffer_release(struct kernel_task_io_buffer *buffer)
+{
+    assert(!physical_page_release(buffer->allocator,buffer->physical_address));
+    *buffer = (struct kernel_task_io_buffer){0};
+}
 void kernel_signal_sigio(struct kernel_pid *id,int type,uint32_t uid,uint32_t euid,unsigned sig,int fd,unsigned reason)
 { (void)id;(void)type;(void)uid;(void)euid;(void)sig;(void)fd;(void)reason;assert(!"no asynchronous owner installed"); }
 struct kernel_socket;
@@ -464,6 +488,7 @@ static void *count_statistics(void *unused)
 #endif
 int main(void)
 {
+    kernel_files_enable_io_statistics();
     setvbuf(stdout, 0, _IONBF, 0); mm_test_attach(0);
     struct physical_page_allocator pages = {0}; struct kernel_heap heap = {0};
     struct boot_memory_layout layout = {.usable_count=1,

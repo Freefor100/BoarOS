@@ -77,7 +77,9 @@
 #define UDP_MAX_PAYLOAD 65507U
 #define UDP_INLINE_COPY_LIMIT 2048U
 #define UDP_RETIRE_BATCH 4U
-#define UDP_RECEIVE_LIMIT (192U * 1024U)
+#define UDP_RECEIVE_DEFAULT 212992U
+#define UDP_RECEIVE_LIMIT (UDP_RECEIVE_DEFAULT * 2U)
+#define UDP_RECEIVE_BURST_LIMIT (UDP_RECEIVE_LIMIT * 2U)
 #define SOCKET_DEFAULT_SEND_LIMIT 65536U
 #define UDP_ERROR_RECORD_LIMIT 64U
 #define UDP_ERROR_HISTORY 32U
@@ -178,10 +180,7 @@ struct kernel_socket {
     struct socket_packet *packets_head;
     struct socket_packet *packets_tail;
     struct socket_packet *retired_head, *retired_tail;
-    union {
-        struct socket_packet *udp_spares;
-        struct socket_packet *tcp_receive_spare;
-    };
+    struct socket_packet *udp_spares;
     uint32_t receive_credit;
     uint64_t receive_sequence;
     struct socket_pending *pending_head;
@@ -206,7 +205,8 @@ struct kernel_socket {
     uint32_t tx_reserved;
     uint32_t tx_budget;
     uint32_t tcp_send_pressure_tick;
-    uint8_t tcp_send_fixed, tcp_send_stalled, tcp_send_pressure;
+    union { uint32_t tcp_recv_consumed, udp_recv_consumed; };
+    uint8_t tcp_send_fixed, tcp_send_stalled, tcp_send_pressure, tcp_recv_fixed;
     uint32_t unix_packets;
     uint64_t unix_memory;
     struct socket_packet *unix_stream_spares[2];
@@ -227,6 +227,7 @@ struct kernel_socket {
     uint32_t rx_bytes;
     uint32_t rx_limit;
     uint8_t udp_spare_count, udp_retire_pending;
+    uint8_t udp_recv_fixed;
     int error;
     uint8_t type;
     uint8_t domain;
@@ -298,6 +299,7 @@ static void packet_tap_unlink(struct kernel_socket *socket)
 
 static void packet_tap_update(struct kernel_socket *socket,uint32_t index,uint16_t protocol)
 {
+    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
     int was_hooked=packet_hooked(socket);
     socket->packet_index=index;
     socket->packet_protocol=protocol;
@@ -462,6 +464,7 @@ static void socket_ipv4_members_release(struct kernel_socket *);
 static void socket_ipv6_members_release(struct kernel_socket *);
 static void udp_received(void *,struct udp_pcb *,struct pbuf *,const ip_addr_t *,u16_t);
 static int udp_receive_fits_locked(const struct kernel_socket *, uint32_t);
+static int udp_receive_admit_locked(struct kernel_socket *, uint32_t, const struct netif *);
 static void tcp_failed(void *,err_t);
 static void socket_tcp_info_retire(struct tcp_pcb *);
 static err_t socket_tcp_accepted(void *,struct tcp_pcb *,err_t);
@@ -521,7 +524,7 @@ static int socket_udp_ingress_filter(struct udp_pcb *pcb,struct pbuf *p,struct n
          * should be copied out of the transient receive slot. */
         uint32_t charge=p->tot_len>header?p->tot_len-header:1;
         KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
-        if (!udp_receive_fits_locked(socket,charge)) {
+        if (!udp_receive_admit_locked(socket,charge,input)) {
             UDP_STATS_INC(udp.memerr);
             return 0;
         }
@@ -698,8 +701,10 @@ static int capacity_ready(const struct socket_work_queue *queue, uint64_t genera
 #if BOAROS_USER_SMP
 /* TCP packets enter this ring after IP has checked and removed its header.
  * Ownership of the pbuf (and any DMA loan) transfers with the ring entry. */
-#define TCP_RX_RING 64U
-#define TCP_RX_BATCH 4U
+#define TCP_RX_RING 256U
+#define TCP_RX_BATCH 16U
+#define TCP_RX_LOOPBACK_BATCH 8U
+#define TCP_RX_INLINE_BUDGET 8U
 #define TCP_ROUTE_BUCKETS 64U
 struct socket_tcp_input {
     struct pbuf *packet;
@@ -712,9 +717,15 @@ struct socket_tcp_input {
     uint64_t queued_ticks;
 #endif
 };
+enum { TCP_INPUT_WAKE_SLOTS = 4 };
 struct socket_tcp_input_wake {
-    struct kernel_socket *socket;
-    uint32_t events;
+    struct kernel_socket *sockets[TCP_INPUT_WAKE_SLOTS];
+    uint32_t events[TCP_INPUT_WAKE_SLOTS];
+    unsigned count;
+};
+struct socket_tcp_input_notifications {
+    struct kernel_wait_notification wakes[TCP_INPUT_WAKE_SLOTS];
+    unsigned count;
 };
 struct socket_tcp_owner {
     struct kernel_mutex mutex;
@@ -728,6 +739,10 @@ struct socket_tcp_owner {
      * worker joins both locks when it prepares to sleep. */
     struct kernel_raw_lock ingress;
     struct socket_tcp_input ring[TCP_RX_RING];
+    /* The protocol mutex protects the claimed prefix until the consumer
+     * finishes. Producers can reuse its ring slots as soon as it is copied. */
+    struct socket_tcp_input input_batch[TCP_RX_BATCH];
+    struct pbuf *input_train[TCP_RX_BATCH];
     struct socket_tcp_input_wake *input_wake;
     unsigned index, head, count, depth, nic_blocked, timewait_count;
     uint8_t timer_running, stopping, output_reserved, waiting;
@@ -1140,7 +1155,6 @@ static void socket_schedule(struct kernel_socket *socket, unsigned flags)
     SOCKET_STATE(state);
     socket_schedule_locked(socket,flags,state.owner);
 }
-#if BOAROS_USER_SMP
 static int udp4_output_socket(const struct kernel_socket *socket)
 {
     return socket->family == KERNEL_SOCKET_AF_INET && socket->type == SOCKET_DGRAM;
@@ -1148,11 +1162,14 @@ static int udp4_output_socket(const struct kernel_socket *socket)
 
 static void udp4_forget_path(struct kernel_socket *socket)
 {
-    if (!udp4_output_socket(socket) || !boaros_lwip_parallel_enabled()) return;
+    if (!udp4_output_socket(socket)) return;
+#if BOAROS_USER_SMP
     KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
+#endif
     socket->udp->boaros_path4.ip.generation = 0;
 }
 
+#if BOAROS_USER_SMP
 static int udp4_begin_output_locked(struct kernel_socket_write_request *request)
 {
     /* The same qualification covers queued, synchronous and resolved sends.
@@ -1216,6 +1233,12 @@ static void protocol_capacity(int pool)
     if (pool != -1 && pool != MEMP_TCP_SEG && pool != MEMP_PBUF && pool != MEMP_PBUF_POOL
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
         && pool != MEMP_TCP_LOOPBACK_BODY
+#endif
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+        && pool != MEMP_TCP_WIRE_BODY
+#endif
+#if BOAROS_LWIP_SHARED_VIEW_SLOTS
+        && pool != MEMP_PBUF_SHARED_VIEW
 #endif
         ) return;
     /* 协议池及其等待链归协议 owner；只在实际有等待者时触碰
@@ -2527,29 +2550,45 @@ static int tcp_defer_input_wake(struct kernel_socket *socket, uint32_t events)
 {
     struct socket_tcp_owner *owner=current_tcp_owner();
     struct socket_tcp_input_wake *pending=owner?owner->input_wake:NULL;
-    if (!pending || (pending->socket && pending->socket!=socket)) return 0;
-    if (pending->socket || kernel_wait_queue_registrations(&socket->wait)) {
-        if (pending->events & events & KERNEL_POLLOUT) COST_ADD(TCP_ACK_COALESCED, 1);
-        pending->socket=socket;
-        pending->events|=events;
+    if (!pending) return 0;
+    for (unsigned i = 0; i < pending->count; i++) {
+        if (pending->sockets[i] == socket) {
+            if (pending->events[i] & events & KERNEL_POLLOUT) COST_ADD(TCP_ACK_COALESCED, 1);
+            pending->events[i] |= events;
+            return 1;
+        }
+    }
+    if (pending->count >= TCP_INPUT_WAKE_SLOTS) return 0;
+    if (kernel_wait_queue_registrations(&socket->wait)) {
+        pending->sockets[pending->count] = socket;
+        pending->events[pending->count] = events;
+        pending->count++;
     }
     return 1;
 }
 
 static void tcp_prepare_input_wake(const struct socket_tcp_input_wake *pending,
-                                   struct kernel_wait_notification *wake)
+                                   struct socket_tcp_input_notifications *notifications)
 {
-    struct kernel_socket *socket=pending->socket;
-    if (!socket) return;
-    KERNEL_IRQ_LOCK_SCOPE(guard, socket_endpoint_lock(socket));
-    (void)kernel_wait_notification_prepare(&socket->wait,wake,pending->events);
+    notifications->count = 0;
+    for (unsigned i = 0; i < pending->count; i++) {
+        struct kernel_socket *socket = pending->sockets[i];
+        if (!socket) continue;
+        struct kernel_wait_notification wake = {0};
+        {
+            KERNEL_IRQ_LOCK_SCOPE(guard, socket_endpoint_lock(socket));
+            (void)kernel_wait_notification_prepare(&socket->wait, &wake, pending->events[i]);
+        }
+        if (wake.queue) notifications->wakes[notifications->count++] = wake;
+    }
 }
 
-static void tcp_notify_input_waiters(struct kernel_wait_notification *wake)
+static void tcp_notify_input_waiters(struct socket_tcp_input_notifications *notifications)
 {
-    if (!wake->queue) return;
+    if (!notifications->count) return;
     uintptr_t interrupts = arch_interrupt_save();
-    kernel_wait_notification_wake(wake);
+    for (unsigned i = 0; i < notifications->count; i++)
+        kernel_wait_notification_wake(&notifications->wakes[i]);
     arch_interrupt_restore(interrupts);
 }
 
@@ -2563,7 +2602,7 @@ static void tcp_drain_local_input(struct socket_tcp_owner *owner);
 static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
 {
     struct kernel_socket_protocol_scope scope;
-    struct kernel_wait_notification wake={0};
+    struct socket_tcp_input_notifications wake={0};
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t locking=kernel_cost_clock();
 #endif
@@ -2595,14 +2634,14 @@ static void tcp_relieve_ingress(struct socket_tcp_owner *owner)
     boaros_lwip_ip_lock(ip);
 }
 
-static int tcp_try_inline_ack(struct socket_tcp_owner *owner, const struct socket_tcp_input *input)
+static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct socket_tcp_input *input)
 {
-    /* Established ACKs can use an idle shard's qualification on the
+    /* An established flow can use its idle owner's qualification on the
      * receiving CPU. Do not wait for a busy owner from the shared IP path. */
     struct kernel_lock_guard *ip = boaros_lwip_ip_drop_current();
     if (!ip) return 0;
     struct kernel_socket_protocol_scope scope;
-    struct kernel_wait_notification wake = {0};
+    struct socket_tcp_input_notifications wake = {0};
     int ordered = 0;
     if (tcp_owner_lock(&scope, owner, 1)) {
         {
@@ -2631,21 +2670,26 @@ static int tcp_dispatch(struct pbuf *p,struct netif *input,const ip_addr_t *src,
     unsigned cpu=tcp_packet_cpu(p,input,src,dst,&bucket,&established);
     if (!cpu) return 0;
     const struct tcp_hdr *header = p->payload;
-    int ack_only = TCPH_FLAGS(header) == TCP_ACK && TCPH_HDRLEN_BYTES(header) == p->tot_len;
+    unsigned flags=TCPH_FLAGS(header), head_bytes=TCPH_HDRLEN_BYTES(header);
+    int ack_only = flags == TCP_ACK && head_bytes == p->tot_len;
     struct socket_tcp_owner *owner=tcp_owner_at(cpu);
-    /* Leave pending Ethernet frames to the receiving CPU and let the owner
-     * merge notifications while serving its own pending acknowledgements. */
-    if (established && ack_only && input->hwaddr_len &&
+    /* Serve an isolated short exchange in one context. Backlogged input
+     * stays on the owner so independent flows can be processed in parallel. */
+    if (established && p->tot_len <= TCP_HLEN + 256U + 40U && input->hwaddr_len &&
         !(p->flags & PBUF_FLAG_BOAROS_RX_BACKLOG) &&
         __atomic_load_n(&owner->waiting, __ATOMIC_RELAXED)) {
-        struct socket_tcp_input packet = {.packet=p, .interface=input, .src=*src, .dst=*dst,
-            .route_bucket=bucket, .network_length=ip_current_header_tot_len()};
-        packet.network = (const unsigned char *)ip_next_header_ptr() - packet.network_length;
-        if (tcp_try_inline_ack(owner, &packet)) {
-            COST_ADD(TCP_INPUT_INLINE_ACK, 1);
-            return 1;
+        int short_data = (flags & ~TCP_PSH) == TCP_ACK && head_bytes >= TCP_HLEN &&
+            p->tot_len > head_bytes && p->tot_len - head_bytes <= 256U;
+        if (ack_only || short_data) {
+            struct socket_tcp_input packet = {.packet=p, .interface=input, .src=*src, .dst=*dst,
+                .route_bucket=bucket, .network_length=ip_current_header_tot_len()};
+            packet.network = (const unsigned char *)ip_next_header_ptr() - packet.network_length;
+            if (tcp_try_inline_input(owner, &packet)) {
+                if (ack_only) COST_ADD(TCP_INPUT_INLINE_ACK, 1);
+                return 1;
+            }
+            COST_ADD(TCP_INPUT_INLINE_MISS, 1);
         }
-        COST_ADD(TCP_INPUT_INLINE_MISS, 1);
     }
     int queued;
     struct kernel_wait_cursor wake={0};
@@ -3043,11 +3087,16 @@ static void packet_publish_locked(struct kernel_socket *socket, struct socket_pa
     socket->packets_tail = packet;
     struct socket_state_guard *state=socket_state_owner(socket_endpoint_lock(socket));
     int tcp = kernel_socket_is_tcp(socket);
+    int suppress_wake = 0;
 #if BOAROS_USER_SMP
-    if (!(tcp && !socket->tcp_loopback &&
-          tcp_defer_input_wake(socket,KERNEL_POLLIN | KERNEL_POLLRDNORM)))
+    if (tcp && tcp_defer_input_wake(socket,KERNEL_POLLIN | KERNEL_POLLRDNORM))
+        suppress_wake = 1;
 #endif
-        socket_state_notify_event(state,&socket->wait,tcp ? KERNEL_POLLIN | KERNEL_POLLRDNORM : 0);
+    /* A UDP read reservation hides the whole queue from other readers.
+     * Its owner publishes readiness when releasing the reservation. */
+    int udp = !tcp && kernel_socket_is_udp(socket);
+    if (!suppress_wake && !(udp && socket->read_request))
+        socket_state_notify_event(state,&socket->wait,(tcp || udp) ? KERNEL_POLLIN | KERNEL_POLLRDNORM : 0);
     socket_state_async(state,&socket->async_events,KERNEL_ASYNC_POLL_IN);
 }
 
@@ -3266,6 +3315,25 @@ static int udp_receive_fits_locked(const struct kernel_socket *socket, uint32_t 
     return charge<=socket->rx_limit && socket->rx_bytes<=socket->rx_limit-charge;
 }
 
+static int udp_receive_admit_locked(struct kernel_socket *socket, uint32_t charge,
+    const struct netif *input)
+{
+    if (udp_receive_fits_locked(socket,charge)) return 1;
+    /* A second increase requires the application to have drained at least
+     * one default queue's worth in this same burst. The shared receive
+     * reserve is checked before the endpoint may retain any packet. */
+    if (!input || !input->hwaddr_len || socket->udp_recv_fixed || socket->read_closed ||
+        !socket->udp_recv_consumed || !socket->rx_bytes) return 0;
+    uint32_t limit;
+    if (socket->rx_limit == UDP_RECEIVE_DEFAULT) limit = UDP_RECEIVE_LIMIT;
+    else if (socket->rx_limit == UDP_RECEIVE_LIMIT && socket->udp_recv_consumed >= UDP_RECEIVE_DEFAULT)
+        limit = UDP_RECEIVE_BURST_LIMIT;
+    else return 0;
+    if (charge > limit || socket->rx_bytes > limit - charge) return 0;
+    socket->rx_limit = limit;
+    return 1;
+}
+
 enum udp_delivery { UDP_NEEDS_HEADERS, UDP_CONSUMED, UDP_RECEIVER_BACKLOG };
 
 /* The caller owns the unpublished record and holds the endpoint lock. IP's
@@ -3292,7 +3360,7 @@ static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct
     if (udp_receive_capacity()) {
         SOCKET_ENDPOINT(state,socket);
         if (headerless && socket->filter) return UDP_NEEDS_HEADERS;
-        if (udp_receive_fits_locked(socket,charge)) {
+        if (udp_receive_admit_locked(socket,charge,input)) {
             struct socket_packet *packet=socket->udp_spares;
             if (packet) {
                 socket->udp_spares=packet->next;
@@ -3310,7 +3378,7 @@ static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct
                     kernel_heap_release(socket->heap,packet);
                     return UDP_NEEDS_HEADERS;
                 }
-                if (!udp_receive_fits_locked(socket,charge)) {
+                if (!udp_receive_admit_locked(socket,charge,input)) {
                     socket_state_release(&state);
                     kernel_heap_release(socket->heap,packet);
                     goto drop;
@@ -3484,35 +3552,45 @@ static err_t tcp_data_received(void *context, struct tcp_pcb *pcb,
     if (error != ERR_OK) return error;
     /* TCP already charged the advertised receive credit, including bytes
      * promised before SO_RCVBUF was lowered. Only real memory can fail here. */
-    if (socket->tcp_receive_spare) {
-        packet=socket->tcp_receive_spare;
-        socket->tcp_receive_spare=NULL;
-        status=KERNEL_HEAP_STATUS_OK;
-    } else status=kernel_heap_allocate(socket->heap,sizeof(*packet),(void **)&packet);
-    if (status == KERNEL_HEAP_STATUS_EMPTY) {
-        {
-            KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
-            socket->receive_retry=1;
-            work_remove_locked(&receive_wait, socket);
-            work_add_locked(&receive_wait, socket, receive_generation);
-        }
-#if BOAROS_USER_SMP
-        /* A reader may have returned a packet before seeing this waiter.
-         * Recheck the heap after publication, with the work-list lock free. */
+    SOCKET_ENDPOINT(state,socket);
+    if (socket->udp_spares) {
+        packet=socket->udp_spares;
+        socket->udp_spares=packet->next;
+        socket->udp_spare_count--;
+    } else {
+        socket_state_release(&state);
         status=kernel_heap_allocate(socket->heap,sizeof(*packet),(void **)&packet);
-        if (status == KERNEL_HEAP_STATUS_EMPTY) return ERR_MEM;
+        if (status == KERNEL_HEAP_STATUS_EMPTY) {
+            {
+                KERNEL_IRQ_LOCK_SCOPE(retry,&socket_state_lock);
+                socket->receive_retry=1;
+                work_remove_locked(&receive_wait, socket);
+                work_add_locked(&receive_wait, socket, receive_generation);
+            }
+#if BOAROS_USER_SMP
+            /* A reader may have returned a packet before seeing this waiter.
+             * Recheck the heap after publication, with the work-list lock free. */
+            status=kernel_heap_allocate(socket->heap,sizeof(*packet),(void **)&packet);
+            if (status == KERNEL_HEAP_STATUS_EMPTY) return ERR_MEM;
 #else
-        return ERR_MEM;
+            return ERR_MEM;
 #endif
+        }
+        if (status != KERNEL_HEAP_STATUS_OK) __builtin_trap();
+        if (socket->receive_retry) {
+            KERNEL_IRQ_LOCK_SCOPE(retry,&socket_state_lock);
+            socket->receive_retry=0;
+            work_remove_locked(&receive_wait, socket);
+        }
+        socket_state_acquire_lock(&state,socket_endpoint_lock(socket));
     }
-    if (status != KERNEL_HEAP_STATUS_OK) __builtin_trap();
     *packet=(struct socket_packet){.payload=payload};
     if (socket->receive_retry) {
-        KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
+        KERNEL_IRQ_LOCK_SCOPE(retry,&socket_state_lock);
         socket->receive_retry=0;
         work_remove_locked(&receive_wait, socket);
     }
-    packet_publish(socket,packet,payload->tot_len);
+    packet_publish_locked(socket,packet,payload->tot_len);
     return ERR_OK;
 }
 
@@ -3520,13 +3598,25 @@ static err_t tcp_send_idle(void *context, struct tcp_pcb *pcb)
 {
     struct kernel_socket *socket=context;
     SOCKET_ENDPOINT(state,socket);
-    if (socket->active_writes || socket->tx_reserved ||
-        pcb->snd_buf!=tcp_sndbuf_limit(pcb)) return ERR_OK;
-    boaros_lwip_tcp_shrink_send_buffer(pcb);
-    if (!socket->tcp_send_fixed) socket->tx_limit=SOCKET_DEFAULT_SEND_LIMIT;
-    socket->tcp_send_pressure=0;
-    tcp_publish_capacity_locked(socket);
-    tcp_poll(pcb,NULL,0);
+    if (pcb->boaros_sndbuf_extra && !socket->active_writes && !socket->tx_reserved &&
+        pcb->snd_buf==tcp_sndbuf_limit(pcb)) {
+        boaros_lwip_tcp_shrink_send_buffer(pcb);
+        if (!socket->tcp_send_fixed) socket->tx_limit=SOCKET_DEFAULT_SEND_LIMIT;
+        socket->tcp_send_pressure=0;
+        tcp_publish_capacity_locked(socket);
+    }
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+    if (pcb->boaros_rcvbuf_extra && !socket->packets_head && !socket->read_request &&
+        !socket->receive_credit && pcb->rcv_wnd==pcb->boaros_rcv_capacity) {
+        boaros_lwip_tcp_shrink_receive_window(pcb);
+        if (!socket->tcp_recv_fixed) socket->rx_limit=65536U;
+        socket->tcp_recv_consumed=0;
+    }
+    if (!pcb->boaros_sndbuf_extra && !pcb->boaros_rcvbuf_extra)
+        tcp_poll(pcb,NULL,0);
+#else
+    if (!pcb->boaros_sndbuf_extra) tcp_poll(pcb,NULL,0);
+#endif
     return ERR_OK;
 }
 
@@ -3537,7 +3627,7 @@ static __attribute__((noinline)) void tcp_tune_send(struct kernel_socket *socket
     /* Only a writer that exhausted the byte budget and then made ACK
      * progress supplies a sample. Pool and peer-window stalls have their
      * own recovery paths. */
-    if (pcb->snd_buf!=returned ||
+    if ((pcb->snd_buf > returned && pcb->snd_buf - returned >= pcb->mss) ||
         LWIP_MIN(pcb->snd_wnd,pcb->cwnd)<tcp_default_sndbuf_limit(pcb)/2U) {
         socket->tcp_send_pressure=0;
         return;
@@ -3554,6 +3644,31 @@ static __attribute__((noinline)) void tcp_tune_send(struct kernel_socket *socket
         tcp_poll(pcb,tcp_send_idle,4);
     }
 }
+
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+static __attribute__((noinline)) void tcp_tune_receive(struct kernel_socket *socket,
+                                                       struct tcp_pcb *pcb, uint32_t credit)
+{
+    if (socket->tcp_recv_fixed || pcb->boaros_rcv_limit || !(pcb->flags & TF_WND_SCALE))
+        return;
+    u32_t cap = pcb->boaros_rcv_capacity;
+    if (pcb->rcv_wnd > cap / 2U && credit < cap / 4U) {
+        socket->tcp_recv_consumed = 0;
+        return;
+    }
+    if (socket->tcp_recv_consumed > UINT32_MAX - credit) socket->tcp_recv_consumed = UINT32_MAX;
+    else socket->tcp_recv_consumed += credit;
+    if (socket->tcp_recv_consumed < cap) return;
+    socket->tcp_recv_consumed = 0;
+    if (boaros_lwip_tcp_grow_receive_window(pcb)) {
+        SOCKET_ENDPOINT(state, socket);
+        if (!socket->tcp_recv_fixed && pcb->boaros_rcv_capacity > socket->rx_limit)
+            socket->rx_limit = pcb->boaros_rcv_capacity;
+        socket_state_release(&state);
+        tcp_poll(pcb, tcp_send_idle, 4);
+    }
+}
+#endif
 
 static err_t tcp_data_sent(void *context, struct tcp_pcb *pcb, u16_t length)
 {
@@ -3674,6 +3789,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->rx_limit = listener->rx_limit;
     child->tx_limit = listener->tx_limit;
     child->tcp_send_fixed = listener->tcp_send_fixed;
+    child->tcp_recv_fixed = listener->tcp_recv_fixed;
     child->reuseaddr = listener->reuseaddr;
     child->reuseport = !!ip_get_option(pcb, SOF_REUSEPORT);
     child->keepalive = listener->keepalive;
@@ -3809,7 +3925,7 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     socket->type = (uint8_t)type;
     socket->family = (uint8_t)family;
     socket->domain = KERNEL_SOCKET_DOMAIN_INET;
-    socket->rx_limit = type==SOCKET_DGRAM ? UDP_RECEIVE_LIMIT : 65536U;
+    socket->rx_limit = type==SOCKET_DGRAM ? UDP_RECEIVE_DEFAULT : 65536U;
     socket->tx_limit = SOCKET_DEFAULT_SEND_LIMIT;
     socket->ipv4_ttl=64;socket->multicast_ttl=1;
     socket->ipv6_multicast_hops=1;socket->ipv6_multicast_loop=1;socket->ipv6_multicast_all=1;
@@ -3872,6 +3988,17 @@ int kernel_socket_pair(struct kernel_heap *heap,int type,
     *owner_a=a;*owner_b=b;return 0;
 }
 
+enum { TCP_PACKET_SPARE_LIMIT = 16 };
+
+static unsigned packet_spare_limit(const struct kernel_socket *socket)
+{
+    if (socket->destroying) return 0;
+    if (socket->udp) return KERNEL_NETWORK_RECEIVE_BATCH;
+    if (kernel_socket_is_tcp(socket) && !__atomic_load_n(&receive_wait.head, __ATOMIC_RELAXED))
+        return TCP_PACKET_SPARE_LIMIT;
+    return 0;
+}
+
 static void udp_recycle_locked(struct kernel_socket *socket, struct socket_packet *packet)
 {
     packet->payload=NULL;
@@ -3883,18 +4010,9 @@ static void udp_recycle_locked(struct kernel_socket *socket, struct socket_packe
 static void release_inet_packets(struct kernel_socket *socket, struct socket_packet *packets)
 {
     if (!packets) return;
-    /* The serial protocol owner recycles one descriptor, never its payload.
-     * Under receive pressure the descriptor returns to the shared heap. */
-    if (socket->tcp_loopback && !boaros_lwip_parallel_enabled() && !socket->destroying &&
-        !receive_wait.head && !socket->tcp_receive_spare) {
-        socket->tcp_receive_spare=packets;
-        packets=packets->next;
-        pbuf_free(socket->tcp_receive_spare->payload);
-        socket->tcp_receive_spare->payload=NULL;
-        if (!packets) return;
-    }
     struct socket_packet *spares=NULL;
-    unsigned remaining=socket->udp && !socket->destroying?KERNEL_NETWORK_RECEIVE_BATCH:0;
+    unsigned limit=packet_spare_limit(socket);
+    unsigned remaining=limit;
     do {
         struct socket_packet *next = packets->next;
         if (packets->payload) pbuf_free(packets->payload);
@@ -3907,7 +4025,8 @@ static void release_inet_packets(struct kernel_socket *socket, struct socket_pac
     } while (packets);
     if (spares) {
         SOCKET_ENDPOINT(state,socket);
-        while (spares && socket->udp_spare_count<KERNEL_NETWORK_RECEIVE_BATCH) {
+        unsigned cap=packet_spare_limit(socket);
+        while (spares && socket->udp_spare_count<cap) {
             struct socket_packet *packet=spares;
             spares=packet->next;
             udp_recycle_locked(socket,packet);
@@ -3922,7 +4041,7 @@ static void release_inet_packets(struct kernel_socket *socket, struct socket_pac
 }
 
 static __attribute__((noinline)) void retire_udp_batch(struct kernel_socket *socket,
-    struct socket_packet *packets, kernel_irq_lock_guard *guard)
+    struct socket_packet *packets, unsigned limit, kernel_irq_lock_guard *guard)
 {
     struct pbuf *payloads[UDP_RETIRE_BATCH];
     unsigned count = 0;
@@ -3933,7 +4052,7 @@ static __attribute__((noinline)) void retire_udp_batch(struct kernel_socket *soc
         payloads[count++] = packet->payload;
         udp_recycle_locked(socket, packet);
     } while (packets && count < UDP_RETIRE_BATCH &&
-             socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH);
+             socket->udp_spare_count < limit);
     kernel_irq_lock_release(guard);
     for (unsigned i = 0; i < count; i++)
         if (payloads[i]) pbuf_free(payloads[i]);
@@ -3950,11 +4069,11 @@ static void retire_received(struct kernel_socket *socket)
     socket->retired_head = socket->retired_tail = 0;
     socket->udp_retire_pending = 0;
     socket->receive_credit = 0;
-    if (packets && socket->udp && !socket->destroying &&
-        socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH) {
+    unsigned limit = packet_spare_limit(socket);
+    if (packets && limit && socket->udp_spare_count < limit) {
         if (packets->next) {
-            retire_udp_batch(socket, packets, &irq);
-            return;
+            retire_udp_batch(socket, packets, limit, &irq);
+            goto credit_tcp;
         }
         udp_payload = packets->payload;
         udp_recycle_locked(socket, packets);
@@ -3965,11 +4084,56 @@ static void retire_received(struct kernel_socket *socket)
         pbuf_free(udp_payload);
         receive_capacity();
     } else release_inet_packets(socket, packets);
-    if (socket->tcp && !socket->listening) while (credit) {
-        u16_t part = credit > UINT16_MAX ? UINT16_MAX : (u16_t)credit;
-        tcp_recved(socket->tcp, part); credit -= part;
+credit_tcp:
+    if (socket->tcp && !socket->listening && credit) {
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+        tcp_tune_receive(socket, socket->tcp, credit);
+#endif
+        while (credit) {
+            u16_t part = credit > UINT16_MAX ? UINT16_MAX : (u16_t)credit;
+            tcp_recved(socket->tcp, part); credit -= part;
+        }
     }
 }
+
+#if BOAROS_USER_SMP
+/* An SMP TCP reader can return receive credit and send window updates inline
+ * when the connection's shard owner is idle, avoiding a cross-CPU worker hop. */
+static __attribute__((noinline)) int try_retire_tcp_smp(struct kernel_socket *socket)
+{
+    unsigned cpu = tcp_socket_cpu(socket);
+    if (!cpu) return 0;
+    struct socket_tcp_owner *owner = tcp_owner_at(cpu);
+    /* If the shard already has queued input, let its worker retire credit
+     * in the same turn instead of contending on the shard mutex. */
+    if (__atomic_load_n(&owner->count, __ATOMIC_RELAXED)) return 0;
+    struct kernel_socket_protocol_scope scope;
+    if (!tcp_owner_lock(&scope, owner, 1)) return 0;
+    int done = 0;
+    struct socket_tcp_input_notifications wakes = {0};
+    if (tcp_socket_cpu(socket) == cpu && !tcp_owner_stopping(owner) &&
+        !network_is_stopping() && !socket->receive_retry) {
+        struct socket_tcp_input_wake pending = {0};
+        int inline_loop = scope.outer && socket->tcp_loopback;
+        if (scope.outer) owner->input_wake = &pending;
+        if (inline_loop) owner->defer_local_wake = 1;
+        retire_received(socket);
+        if (inline_loop) {
+            if (owner->local_input_queued) tcp_drain_local_input(owner);
+            owner->local_input_queued = 0;
+            owner->defer_local_wake = 0;
+        }
+        if (scope.outer) {
+            owner->input_wake = NULL;
+            tcp_prepare_input_wake(&pending, &wakes);
+        }
+        done = 1;
+    }
+    kernel_socket_protocol_leave(&scope);
+    tcp_notify_input_waiters(&wakes);
+    return done;
+}
+#endif
 
 #if !defined(BOAROS_ARCH_LOONGARCH)
 static void service_loopback(struct kernel_socket_service_result *, unsigned);
@@ -4327,10 +4491,12 @@ void kernel_socket_destroy(struct kernel_socket *socket)
     unsigned cpu=tcp_socket_cpu(socket);
     if (cpu) tcp_control_enter(&old_status,&remote,cpu);
 #endif
-    KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
-    if (socket->read_request != 0 || socket->tx_reserved || socket->writes_head || socket->active_writes) __builtin_trap();
-    socket->destroying = 1;
-    kernel_irq_lock_release(&state);
+    {
+        SOCKET_ENDPOINT(endpoint,socket);
+        KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
+        if (socket->read_request != 0 || socket->tx_reserved || socket->writes_head || socket->active_writes) __builtin_trap();
+        socket->destroying = 1;
+    }
     if (socket->listener && socket->pending_ready) {
         KERNEL_IRQ_LOCK_SCOPE(backlog,socket_endpoint_lock(socket->listener));
         if (!socket->listener->pending_live) __builtin_trap();
@@ -4376,17 +4542,17 @@ void kernel_socket_destroy(struct kernel_socket *socket)
         kernel_socket_destroy(entry->child);
         kernel_heap_release(socket->heap, entry);
     }
+    while (socket->udp_spares) {
+        struct socket_packet *packet=socket->udp_spares;
+        socket->udp_spares=packet->next;
+        kernel_heap_release(socket->heap,packet);
+    }
+    socket->udp_spare_count=0;
     if (socket->udp != 0) {
         socket_udp_error_purge(socket->udp_errors,socket->heap);
-        while (socket->udp_spares) {
-            struct socket_packet *packet=socket->udp_spares;
-            socket->udp_spares=packet->next;
-            kernel_heap_release(socket->heap,packet);
-        }
         udp_pending_discard(socket);
         udp_remove(socket->udp);
-    } else if (socket->tcp_receive_spare)
-        kernel_heap_release(socket->heap,socket->tcp_receive_spare);
+    }
     if (socket->raw != 0) {raw_recv(socket->raw,NULL,NULL);raw_remove(socket->raw);socket->raw=NULL;}
     if (socket->tcp != 0) {
         if (!socket->listening) {
@@ -4735,19 +4901,20 @@ int kernel_socket_connect(struct kernel_socket *socket,
         kernel_socket_protocol_leave(&old_status);return lwip_error(error);
     }
     if (socket->udp != 0) {
-#if BOAROS_USER_SMP
         udp4_forget_path(socket);
-#endif
         if (address->family == 0) {
             udp_disconnect(socket->udp);
-            socket->udp->netif_idx=socket->bound_device;
-            { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->connected=0; }
-            if (socket->explicit_bind) ip_addr_copy(socket->udp->local_ip, socket->udp_bind_ip);
-            else {
-                ip_addr_set_zero(&socket->udp->local_ip);
-                IP_SET_TYPE(&socket->udp->local_ip, socket->family == KERNEL_SOCKET_AF_INET ? IPADDR_TYPE_V4 :
-                             socket->v6only ? IPADDR_TYPE_V6 : IPADDR_TYPE_ANY);
+            {
+                BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+                socket->udp->netif_idx=socket->bound_device;
+                if (socket->explicit_bind) ip_addr_copy(socket->udp->local_ip, socket->udp_bind_ip);
+                else {
+                    ip_addr_set_zero(&socket->udp->local_ip);
+                    IP_SET_TYPE(&socket->udp->local_ip, socket->family == KERNEL_SOCKET_AF_INET ? IPADDR_TYPE_V4 :
+                                 socket->v6only ? IPADDR_TYPE_V6 : IPADDR_TYPE_ANY);
+                }
             }
+            { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->connected=0; }
             if (!socket->explicit_port) boaros_lwip_udp_release_port(socket->udp);
             error = ERR_OK;
         } else {
@@ -4758,9 +4925,13 @@ int kernel_socket_connect(struct kernel_socket *socket,
             if(result) {kernel_socket_protocol_leave(&old_status);return result;}
             error = udp_connect(socket->udp, &remote, address->port);
             if (error == ERR_OK) {
+                {
+                    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+                    if (ip_addr_isany(&socket->udp->local_ip))
+                        ip_addr_copy(socket->udp->local_ip, *source);
+                }
                 { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->connected=1;
                   address_export(socket,&socket->udp->remote_ip,socket->udp->remote_port,&socket->saved_peer); }
-                if (ip_addr_isany(&socket->udp->local_ip)) ip_addr_copy(socket->udp->local_ip, *source);
             }
         }
         kernel_socket_protocol_leave(&old_status);
@@ -5380,6 +5551,31 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
             }
             retired = 0;
         }
+        /* On SMP TCP, return consumed payload buffers (and recycle packet
+         * descriptors) before sending window updates so pools are refilled
+         * before the peer can transmit new segments. */
+#if BOAROS_USER_SMP
+        if (retired && parallel && kernel_socket_is_tcp(socket)) {
+            struct pbuf *payloads[TCP_PACKET_SPARE_LIMIT];
+            unsigned count = 0;
+            unsigned limit = packet_spare_limit(socket);
+            while (retired && count < TCP_PACKET_SPARE_LIMIT &&
+                   socket->udp_spare_count < limit) {
+                struct socket_packet *p = retired;
+                retired = p->next;
+                payloads[count++] = p->payload;
+                udp_recycle_locked(socket, p);
+            }
+            struct socket_packet *rest = retired;
+            retired = NULL;
+            socket_state_release(&scope);
+            for (unsigned i = 0; i < count; i++)
+                if (payloads[i]) pbuf_free(payloads[i]);
+            if (rest) release_inet_packets(socket, rest);
+            else if (count) receive_capacity();
+            socket_state_acquire_lock(&scope, socket_endpoint_lock(socket));
+        }
+#endif
         /* Only consumption owns work here. tcp_recved sends its own window
          * update; a peek, failed copy or zero-byte read creates no credit. */
 #if BOAROS_USER_SMP
@@ -5407,6 +5603,16 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
                 socket_state_acquire_lock(&scope,socket_endpoint_lock(socket));
                 if (done) needs_reap = 0;
             }
+#if BOAROS_USER_SMP
+            else if (parallel && kernel_socket_is_tcp(socket) && tcp_socket_cpu(socket) &&
+                !socket->receive_retry && !network_is_stopping() &&
+                !kernel_io_context_inline()->locks) {
+                socket_state_release(&scope);
+                int done = try_retire_tcp_smp(socket);
+                socket_state_acquire_lock(&scope, socket_endpoint_lock(socket));
+                if (done) needs_reap = 0;
+            }
+#endif
             if (needs_reap && (socket->receive_credit || socket->retired_head)) {
                 /* Publish the first retirement before clearing the request. Stop
                  * drains both under the endpoint lock; callbacks must see neither lock. */
@@ -5459,6 +5665,19 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         if (socket->packets_head || socket_receive_empty(socket,0)!=-KERNEL_EAGAIN)
             socket_state_notify_event(scope.owner,&socket->wait,
                 KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLERR | KERNEL_POLLHUP);
+    } else if (kernel_socket_is_udp(socket)) {
+        if (!socket->udp_recv_fixed) {
+            if (!socket->rx_bytes) {
+                socket->udp_recv_consumed = 0;
+                socket->rx_limit = UDP_RECEIVE_DEFAULT;
+            } else if (!user_fault && socket->udp_recv_consumed < UDP_RECEIVE_DEFAULT)
+                socket->udp_recv_consumed += charge;
+        }
+        uint32_t events = 0;
+        if (socket->packets_head || socket->read_closed) events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
+        if (socket->pending_error || socket->udp_icmp_error ||
+            (socket->udp_errors && socket->udp_errors->head) || network_is_stopping()) events |= KERNEL_POLLERR;
+        if (events) socket_state_notify_event(scope.owner,&socket->wait,events);
     } else if (!unix_stream || socket_receive_empty(socket,0)!=-KERNEL_EAGAIN) wake_socket(socket);
     else if (socket->packets_head) unix_stream_ready(socket,KERNEL_POLLIN|KERNEL_POLLRDNORM);
     uint32_t delivered = user_fault && request->datagram ? 0 : bytes;
@@ -6582,8 +6801,10 @@ int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
         if (!size) {
             int require_output = request->progressed & SOCKET_WRITE_DEFERRED;
             int full = !request->socket->tx_budget;
+            uint32_t auto_max = request->socket->tcp_loopback ?
+                BOAROS_LWIP_TCP_AUTO_LOOPBACK_SEND_MAX : BOAROS_LWIP_TCP_AUTO_SEND_MAX;
             if (full && !request->socket->tcp_send_fixed &&
-                request->socket->tx_limit<BOAROS_LWIP_TCP_AUTO_SEND_MAX &&
+                request->socket->tx_limit<auto_max &&
                 !__atomic_load_n(&request->socket->write_blocked,__ATOMIC_RELAXED))
                 request->socket->tcp_send_stalled=1;
 #if !defined(BOAROS_ARCH_LOONGARCH)
@@ -6683,12 +6904,12 @@ static int stream_copy_owned(struct kernel_socket_write_request *request,
                 prepared += size;
             }
         uint32_t length = available < prepared ? available : prepared;
-        if (length > UINT16_MAX) length = UINT16_MAX;
+        if (length > 65536U) length = 65536U;
         if (!length) result = -KERNEL_EAGAIN;
         else {
             /* Pins cover the whole vector. lwIP copies directly into final
              * segments and publishes only the prefix it could prepare. */
-            u16_t accepted = 0;
+            u32_t accepted = 0;
             u8_t write_flags = TCP_WRITE_FLAG_COPY;
             if ((flags & (KERNEL_SOCKET_IO_MORE | KERNEL_SOCKET_MSG_MORE)) || length < prepared)
                 write_flags |= TCP_WRITE_FLAG_MORE;
@@ -6697,14 +6918,21 @@ static int stream_copy_owned(struct kernel_socket_write_request *request,
 #if BOAROS_USER_SMP
             if (request->tcp_prepare_size) {
                 if (request->tcp_prepare_failed) write_flags|=TCP_WRITE_FLAG_MORE;
-                error=request->tcp_prepared?boaros_lwip_tcp_publishv(socket->tcp,
-                    &request->tcp_prepared,(u16_t)length,write_flags,&accepted):ERR_MEM;
+                error=request->tcp_prepared?boaros_lwip_tcp_publishv32(socket->tcp,
+                    &request->tcp_prepared,length,write_flags,&accepted):ERR_MEM;
                 if (error==ERR_OK && request->tcp_prepare_failed) error=ERR_MEM;
             } else
 #endif
             {
-                error=boaros_lwip_tcp_writev(socket->tcp,segments,count,
-                    (u16_t)length,write_flags,&accepted);
+                if (length <= UINT16_MAX) {
+                    u16_t accepted16 = 0;
+                    error=boaros_lwip_tcp_writev(socket->tcp,segments,count,
+                        (u16_t)length,write_flags,&accepted16);
+                    accepted = accepted16;
+                } else {
+                    error=boaros_lwip_tcp_writev32(socket->tcp,segments,count,
+                        length,write_flags,&accepted);
+                }
                 if (error==ERR_OK && accepted!=length) __builtin_trap();
             }
             if (accepted) {
@@ -6854,7 +7082,6 @@ static int udp_pending_append(struct kernel_socket_write_request *request,
 
 enum { DATAGRAM_REQUIRES_WORKER = INT32_MIN };
 
-#if BOAROS_USER_SMP
 static void udp4_remember_path(struct kernel_socket *socket, struct netif *interface,
     const ip_addr_t *src,const ip_addr_t *dst,uint16_t port)
 {
@@ -6875,10 +7102,11 @@ static void udp4_remember_path(struct kernel_socket *socket, struct netif *inter
     resolved.no_checksum=!!(pcb->flags & UDP_FLAGS_NOCHKSUM);
     resolved.matches_peer=socket->connected && port==pcb->remote_port &&
         ip_addr_cmp(dst,&pcb->remote_ip);
+#if BOAROS_USER_SMP
     KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
+#endif
     pcb->boaros_path4=resolved;
 }
-#endif
 
 static enum udp_delivery datagram_loopback_deliver(struct udp_pcb *sender, struct pbuf *payload,
     struct netif *route, const ip_addr_t *source, const ip_addr_t *destination, uint16_t port,
@@ -6939,6 +7167,44 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
     struct socket_udp_pending *pending=socket->udp_pending;
     struct pbuf *payload=request->protocol_payload;
     if (!payload) __builtin_trap();
+    if (!caller_only && !pending && !(request->flags & KERNEL_SOCKET_MSG_MORE) &&
+        !request->ipv4_pktinfo && udp4_output_socket(socket) && socket->udp &&
+        !socket->write_closed && !__atomic_load_n(&socket->udp->boaros_recverr,__ATOMIC_RELAXED) &&
+        !boaros_lwip_parallel_enabled()) {
+        const struct boaros_udp4_path *stored=&socket->udp->boaros_path4;
+        if (stored->ip.generation &&
+            stored->ip.generation==boaros_lwip_ipv4_path_generation() &&
+            request->payload_size+UDP_HLEN+IP_HLEN<=stored->ip.mtu) {
+            int match=0;
+            if (request->destination) {
+                uint32_t address;
+                __builtin_memcpy(&address,request->destination->bytes,sizeof(address));
+                match=request->destination->family==KERNEL_SOCKET_AF_INET &&
+                    address==stored->ip.destination.addr &&
+                    request->destination->port==stored->remote_port;
+            } else match=stored->matches_peer;
+            if (match) {
+                uint8_t *batch=request->udp_batch_interface;
+                uint8_t index=0;
+                if (batch && stored->ip.interface->boaros_link_flush)
+                    index=netif_get_index(stored->ip.interface);
+                if (batch && *batch && *batch!=index) {
+                    kernel_socket_datagram_flush(*batch);
+                    *batch=0;
+                }
+                int tx_more=index && (request->flags & KERNEL_SOCKET_IO_MORE);
+                int error=lwip_error(boaros_udp4_output_resolved(stored,payload,tx_more));
+                if (!error && index) *batch=tx_more?index:0;
+                request->protocol_payload=NULL;
+                kernel_socket_pbuf_free(payload);
+                return error ? error : (int)request->payload_size;
+            }
+        }
+        if (request->udp_batch_interface && *request->udp_batch_interface) {
+            kernel_socket_datagram_flush(*request->udp_batch_interface);
+            *request->udp_batch_interface=0;
+        }
+    }
     ip_addr_t remote={0};
     uint16_t port=request->destination?request->destination->port:socket->udp?socket->udp->remote_port:0;
     if (pending) {
@@ -7019,9 +7285,12 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
         pcb->ttl=IP_IS_V4(&remote)?socket->ipv4_ttl:64;
         if (socket->udp) {
             udp_set_multicast_ttl(socket->udp,IP_IS_V4(&remote)?socket->multicast_ttl:socket->ipv6_multicast_hops);
-            if (IP_IS_V4(&remote)?socket->ipv4_multicast_loop:socket->ipv6_multicast_loop)
-                socket->udp->flags|=UDP_FLAGS_MULTICAST_LOOP;
-            else socket->udp->flags&=(uint8_t)~UDP_FLAGS_MULTICAST_LOOP;
+            int multicast_loop=IP_IS_V4(&remote)?socket->ipv4_multicast_loop:socket->ipv6_multicast_loop;
+            if (!!(socket->udp->flags & UDP_FLAGS_MULTICAST_LOOP) != multicast_loop) {
+                BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+                if (multicast_loop) socket->udp->flags|=UDP_FLAGS_MULTICAST_LOOP;
+                else socket->udp->flags&=(uint8_t)~UDP_FLAGS_MULTICAST_LOOP;
+            }
             if (route==netif_get_loopif() && !payload->next && !ip_addr_ismulticast(&remote)) {
                 /* The outer synchronous send can finish its own input.
                  * Queued requests share the worker's packet budget. */
@@ -7038,11 +7307,9 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
         if (failure==-KERNEL_EMSGSIZE && socket->udp_errors && IP_IS_V4(&remote))
             socket_udp_local_mtu(socket,&remote,
                 boaros_ipv4_socket_mtu(route,ip_2_ip4(&remote),pcb->boaros_ipv4_mtu_discover,NULL));
-#if BOAROS_USER_SMP
         if (!failure && !pktinfo && !more && !pending && udp4_output_socket(socket) &&
-            route->boaros_link_submit && boaros_lwip_parallel_enabled())
+            route->boaros_link_submit)
             udp4_remember_path(socket,route,source,&remote,port);
-#endif
     }
     /* Transfer the sole reference after output has returned and reset the
      * netif hints. The input may free the payload before returning. */
@@ -7076,6 +7343,22 @@ static int execute_protocol_request(struct kernel_socket_write_request *request)
         tcp_flush_output(socket);request->progressed &= (uint8_t)~SOCKET_WRITE_DEFERRED;return 0;
     }
     __builtin_trap();
+}
+
+void kernel_socket_datagram_flush(uint8_t interface_index)
+{
+#if BOAROS_USER_SMP
+    BOAROS_LWIP_IP_SCOPE(ip);
+    struct netif *interface=netif_get_by_index(interface_index);
+    if (interface && interface->boaros_link_flush) interface->boaros_link_flush(interface);
+#else
+    struct kernel_socket_protocol_scope scope;
+    int enter = !caller_owns_protocol();
+    if (enter) kernel_socket_protocol_enter(&scope);
+    struct netif *interface=netif_get_by_index(interface_index);
+    if (interface && interface->boaros_link_flush) interface->boaros_link_flush(interface);
+    if (enter) kernel_socket_protocol_leave(&scope);
+#endif
 }
 
 #if BOAROS_USER_SMP
@@ -7124,11 +7407,165 @@ static int udp4_try_resolved(struct kernel_socket_write_request *request)
     return result;
 }
 
-void kernel_socket_datagram_flush(uint8_t interface_index)
+static int udp4_publish_loopback(struct kernel_socket_write_request *request,
+                                 struct netif *lo, uint32_t dst_raw, uint16_t dst_port)
 {
-    BOAROS_LWIP_IP_SCOPE(ip);
-    struct netif *interface=netif_get_by_index(interface_index);
-    if (interface && interface->boaros_link_flush) interface->boaros_link_flush(interface);
+    struct kernel_socket *socket = request->socket;
+    struct pbuf *payload = request->protocol_payload;
+    if (!payload || payload->next) return DATAGRAM_REQUIRES_WORKER;
+    uint32_t charge = payload->tot_len ? payload->tot_len : 1U;
+    int has_capacity = udp_receive_capacity();
+
+    struct socket_packet *prealloc = NULL;
+    for (;;) {
+        struct kernel_wait_notification wake = {0};
+        struct kernel_wait_cursor async_wake = {0};
+        int need_alloc = 0;
+        int delivered = 0;
+        int fallback = 0;
+        {
+            BOAROS_LWIP_UDP_INDEX_READ(index_guard);
+            if ((__atomic_load_n(&fast_loopback_state, __ATOMIC_ACQUIRE) &
+                 (LOOPBACK_AVAILABLE | LOOPBACK_LEGACY)) != LOOPBACK_AVAILABLE ||
+                packet_taps_active() || !boaros_lwip_raw_input_idle() ||
+                network_is_stopping() || udp_has_pending(socket)) {
+                fallback = 1;
+            }
+            struct udp_pcb *sender = socket->udp;
+            uint8_t ttl;
+            {
+                KERNEL_IRQ_LOCK_SCOPE(ep, socket_endpoint_lock(socket));
+                fallback |= socket->write_closed ||
+                    __atomic_load_n(&sender->boaros_recverr, __ATOMIC_RELAXED);
+                ttl = socket->ipv4_ttl;
+            }
+            if (!fallback && !sender->netif_idx && sender->local_port &&
+                !(sender->flags & UDP_FLAGS_UDPLITE)) {
+                ip_addr_t dst_ip, src_ip;
+                uint16_t port = dst_port;
+                if (request->destination) {
+                    ip_addr_set_ip4_u32_val(dst_ip, dst_raw);
+                } else if ((sender->flags & UDP_FLAGS_CONNECTED) &&
+                           IP_IS_V4(&sender->remote_ip) && sender->remote_port &&
+                           ip4_addr_isloopback(ip_2_ip4(&sender->remote_ip)) &&
+                           !ip4_addr_isbroadcast(ip_2_ip4(&sender->remote_ip), lo)) {
+                    ip_addr_copy(dst_ip, sender->remote_ip);
+                    port = sender->remote_port;
+                } else {
+                    fallback = 1;
+                }
+                if (!fallback && ip4_addr_isbroadcast(ip_2_ip4(&dst_ip), lo))
+                    fallback = 1;
+                if (!fallback) {
+                    if (ip4_addr_isany(ip_2_ip4(&sender->local_ip)))
+                        ip_addr_set_ip4_u32_val(src_ip, netif_ip4_addr(lo)->addr);
+                    else if (IP_IS_V4(&sender->local_ip) &&
+                             ip4_addr_isloopback(ip_2_ip4(&sender->local_ip)))
+                        ip_addr_copy(src_ip, sender->local_ip);
+                    else
+                        fallback = 1;
+                }
+                struct udp_pcb *target_pcb = fallback ? NULL :
+                    boaros_lwip_udp4_local_target_ro(lo, &src_ip, &dst_ip, sender->local_port, port);
+                struct kernel_socket *target = target_pcb && target_pcb->recv == udp_received &&
+                    !(target_pcb->flags & UDP_FLAGS_UDPLITE) ? target_pcb->recv_arg : NULL;
+                if (!target) {
+                    fallback = 1;
+                } else {
+                    payload->if_idx = netif_get_index(lo);
+                    KERNEL_IRQ_LOCK_SCOPE(ep, socket_endpoint_lock(target));
+                    if (target->destroying || target->filter) {
+                        fallback = 1;
+                    } else if (!has_capacity || !udp_receive_fits_locked(target, charge)) {
+                        UDP_STATS_INC(udp.memerr);
+                        delivered = 2;
+                    } else {
+                        struct socket_packet *packet = prealloc;
+                        if (packet) {
+                            prealloc = NULL;
+                        } else if (target->udp_spares) {
+                            packet = target->udp_spares;
+                            target->udp_spares = packet->next;
+                            target->udp_spare_count--;
+                        } else {
+                            need_alloc = 1;
+                        }
+                        if (packet) {
+                            *packet = (struct socket_packet){
+                                .payload = payload, .loopback = 1,
+                            };
+                            address_export(target, &src_ip, sender->local_port, &packet->address);
+                            packet_set_ipv4(target, packet, lo, ip_2_ip4(&dst_ip), ttl);
+                            if (target->rx_bytes > UINT32_MAX - charge) __builtin_trap();
+                            target->rx_bytes += charge;
+                            if (target->packets_tail) target->packets_tail->next = packet;
+                            else target->packets_head = packet;
+                            target->packets_tail = packet;
+                            (void)kernel_wait_notification_prepare(&target->wait, &wake, 0);
+                            if (kernel_wait_queue_registrations(&target->async_events))
+                                (void)kernel_wait_cursor_prepare_event(&target->async_events,
+                                    &async_wake, KERNEL_ASYNC_POLL_IN, NULL);
+                            delivered = 1;
+                        }
+                    }
+                }
+            } else {
+                fallback = 1;
+            }
+        }
+        if (need_alloc) {
+            prealloc = udp_packet_allocate(socket);
+            if (!prealloc) {
+                UDP_STATS_INC(udp.memerr);
+                request->protocol_payload = NULL;
+                kernel_socket_pbuf_free(payload);
+                return (int)request->payload_size;
+            }
+            continue;
+        }
+        if (prealloc) kernel_heap_release(socket->heap, prealloc);
+        if (fallback) return DATAGRAM_REQUIRES_WORKER;
+        if (delivered == 2) {
+            request->protocol_payload = NULL;
+            kernel_socket_pbuf_free(payload);
+            return (int)request->payload_size;
+        }
+        request->protocol_payload = NULL;
+        if (wake.queue || async_wake.queue) {
+            uintptr_t irq = arch_interrupt_save();
+            if (wake.queue) kernel_wait_notification_wake(&wake);
+            if (async_wake.queue) kernel_wait_cursor_wake(&async_wake, 1);
+            arch_interrupt_restore(irq);
+        }
+        return (int)request->payload_size;
+    }
+}
+
+
+static int udp4_try_loopback(struct kernel_socket_write_request *request)
+{
+    if (request->ipv4_pktinfo || !network_work_queue) return DATAGRAM_REQUIRES_WORKER;
+    uint32_t dst_raw = 0;
+    uint16_t dst_port = 0;
+    if (request->destination) {
+        if (request->destination->family != KERNEL_SOCKET_AF_INET)
+            return DATAGRAM_REQUIRES_WORKER;
+        __builtin_memcpy(&dst_raw, request->destination->bytes, sizeof(dst_raw));
+        dst_port = request->destination->port;
+        ip4_addr_t dst = {.addr = dst_raw};
+        if (!dst_port || !ip4_addr_isloopback(&dst)) return DATAGRAM_REQUIRES_WORKER;
+    }
+    if ((__atomic_load_n(&fast_loopback_state, __ATOMIC_ACQUIRE) &
+         (LOOPBACK_AVAILABLE | LOOPBACK_LEGACY)) != LOOPBACK_AVAILABLE)
+        return DATAGRAM_REQUIRES_WORKER;
+    struct netif *lo = fast_loopback;
+    {
+        KERNEL_IRQ_LOCK_SCOPE(state, &socket_state_lock);
+        if (!udp4_begin_output_locked(request)) return DATAGRAM_REQUIRES_WORKER;
+    }
+    int result = udp4_publish_loopback(request, lo, dst_raw, dst_port);
+    udp4_end_output(request);
+    return result;
 }
 
 static int datagram_try_caller(struct kernel_socket_write_request *request)
@@ -7146,6 +7583,8 @@ static int datagram_try_caller(struct kernel_socket_write_request *request)
         kernel_socket_datagram_flush(*request->udp_batch_interface);
         *request->udp_batch_interface=0;
     }
+    int looped = udp4_try_loopback(request);
+    if (looped != DATAGRAM_REQUIRES_WORKER) return looped;
     if (!kernel_cpu_current()->logical_id ||
         !__atomic_load_n(&protocol_mutex_initialized,__ATOMIC_ACQUIRE))
         return DATAGRAM_REQUIRES_WORKER;
@@ -7210,15 +7649,23 @@ static int protocol_request(struct kernel_socket_write_request *request,enum soc
                 int inline_input=operation==SOCKET_PROTOCOL_STREAM && socket->tcp_loopback &&
                     protocol.outer && socket->tcp && request->reserved<=tcp_mss(socket->tcp) &&
                     !__atomic_load_n(&owner->count,__ATOMIC_RELAXED);
-                if (inline_input) owner->defer_local_wake=1;
+                struct socket_tcp_input_wake pending={0};
+                struct socket_tcp_input_notifications wakes={0};
+                if (inline_input) {
+                    owner->defer_local_wake=1;
+                    owner->input_wake=&pending;
+                }
                 int result=execute_protocol_request(request);
                 if (inline_input) {
                     if (owner->local_input_queued) tcp_drain_local_input(owner);
                     owner->local_input_queued=0;
                     owner->defer_local_wake=0;
+                    owner->input_wake=NULL;
+                    tcp_prepare_input_wake(&pending,&wakes);
                 }
                 request->segments=0;
                 kernel_socket_protocol_leave(&protocol);
+                tcp_notify_input_waiters(&wakes);
                 return result;
             }
             kernel_socket_protocol_leave(&protocol);
@@ -7351,24 +7798,21 @@ int kernel_socket_stream_commitv(struct kernel_socket_write_request *request,
 }
 
 #if BOAROS_USER_SMP
-int kernel_socket_stream_has_shard(const struct kernel_socket *socket)
-{ return tcp_socket_cpu(socket)!=0; }
-
 int kernel_socket_stream_preparev(struct kernel_socket_write_request *request,
     const struct kernel_socket_write_segment *segments,unsigned count,uint32_t size)
 {
     unsigned mss=request->tcp_prepare_mss;
     /* Keep short writes in the normal path, where they can extend a tail. */
-    if (!mss || size<2*mss || size>UINT16_MAX) return 0;
+    if (!mss || size<2*mss || size>65536U) return 0;
     if (!segments || !count || size>request->reserved || request->tcp_prepare_size ||
         request->tcp_prepared || request->segments) __builtin_trap();
-    request->tcp_prepare_size=(uint16_t)size;
+    request->tcp_prepare_size=size;
 #if BOAROS_COST_DIAGNOSTICS
     struct kernel_cost_tag preparing=kernel_cost_capture();
     uint64_t started=preparing.epoch?kernel_cost_clock():0;
 #endif
-    err_t error=boaros_lwip_tcp_preparev(segments,count,(u16_t)size,(u16_t)mss,
-        &request->tcp_prepared);
+    err_t error=boaros_lwip_tcp_preparev_flags(segments,count,size,(u16_t)mss,
+        !request->socket->tcp_loopback,&request->tcp_prepared);
 #if BOAROS_COST_DIAGNOSTICS
     if (preparing.epoch)
         kernel_cost_add_tag(preparing,COST_NETWORK_PREPARE_TICKS,kernel_cost_clock()-started);
@@ -7427,9 +7871,7 @@ int kernel_socket_shutdown(struct kernel_socket *socket,int how)
     int close_tx=how!=0 && !socket->write_closed;
     if(how!=1)socket->read_closed=1;
     if(close_tx) {
-#if BOAROS_USER_SMP
         udp4_forget_path(socket);
-#endif
         socket->write_closed=1;
         if(socket->peer && socket_connection_oriented(socket))socket->peer->peer_closed=1;
     }
@@ -7478,6 +7920,10 @@ static __attribute__((noinline)) int socket_set_reuseport(struct kernel_socket *
     }
     struct ip_pcb *pcb=socket_ip_pcb(socket);
     if (pcb) {
+#if BOAROS_USER_SMP
+        struct kernel_raw_guard udp_guard __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+        if (socket->udp) kernel_raw_rwlock_write_acquire(&boaros_lwip_udp_index_lock, &udp_guard);
+#endif
         if (value) ip_set_option(pcb,SOF_REUSEPORT|SOF_SHARED_BIND);
         else ip_reset_option(pcb,SOF_REUSEPORT);
     }
@@ -7499,10 +7945,8 @@ static __attribute__((noinline)) int socket_set_ipv4_mtu_discover(struct kernel_
     if ((unsigned)value>BOAROS_IPV4_PMTUDISC_OMIT) return -KERNEL_EINVAL;
     struct kernel_socket_protocol_scope protocol;
     socket_protocol_enter(&protocol,socket);
-#if BOAROS_USER_SMP
     udp4_forget_path(socket);
     if (socket->tcp && !socket->listening) socket->tcp->boaros_path4.generation=0;
-#endif
     {
         KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
         __atomic_store_n(&socket->ipv4_mtu_discover,(uint8_t)value,__ATOMIC_RELAXED);
@@ -7563,7 +8007,8 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
         uint32_t minimum = send ? 4608U : 2304U;
         /* UNIX按Linux倍增/下限和4MiB配置上限；INET保留现有协议预算。 */
         uint32_t maximum=force ? INT32_MAX/2U :
-            socket->domain!=KERNEL_SOCKET_DOMAIN_INET ? (4U<<20) : 32768U;
+            socket->domain!=KERNEL_SOCKET_DOMAIN_INET ? (4U<<20) :
+            (tcp ? (256U * 1024U) : 32768U);
         if (!force && !send && kernel_socket_is_udp(socket)) maximum=UDP_RECEIVE_LIMIT/2U;
         if(limit>maximum)limit=maximum;
         limit *= 2;
@@ -7578,10 +8023,17 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
                 socket->tcp_send_fixed=1;
                 socket->tcp_send_stalled=0;
                 socket->tcp_send_pressure=0;
+                if (socket->tcp) boaros_lwip_tcp_set_send_limit(socket->tcp,limit);
+                tcp_publish_capacity_locked(socket);
             }
         }
         else {
             socket->rx_limit = limit;
+            if (kernel_socket_is_udp(socket)) socket->udp_recv_fixed = 1;
+            if (tcp) {
+                socket->tcp_recv_fixed=1;
+                socket->tcp_recv_consumed=0;
+            }
             /* UNIX接收缓存值可查询，但不能替发送者归还在途内存。 */
         }
         wake_socket(socket);
@@ -7610,6 +8062,10 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
           if (option == KERNEL_SOCKET_REUSEADDR) socket->reuseaddr = value != 0;
           else socket->keepalive = value != 0; }
         if (pcb != 0) {
+#if BOAROS_USER_SMP
+            struct kernel_raw_guard udp_guard __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+            if (socket->udp) kernel_raw_rwlock_write_acquire(&boaros_lwip_udp_index_lock, &udp_guard);
+#endif
             if (value) ip_set_option(pcb, flag | (flag == SOF_REUSEADDR ? SOF_SHARED_BIND : 0));
             else ip_reset_option(pcb, flag);
         }
@@ -7617,15 +8073,19 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
     }
     case KERNEL_SOCKET_BROADCAST:
         {SOCKET_ENDPOINT(state,socket);socket->broadcast=value!=0;}
-        if(pcb) {if(value)ip_set_option(pcb,SOF_BROADCAST);else ip_reset_option(pcb,SOF_BROADCAST);}
+        if(pcb) {
+#if BOAROS_USER_SMP
+            struct kernel_raw_guard udp_guard __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+            if (socket->udp) kernel_raw_rwlock_write_acquire(&boaros_lwip_udp_index_lock, &udp_guard);
+#endif
+            if(value)ip_set_option(pcb,SOF_BROADCAST);else ip_reset_option(pcb,SOF_BROADCAST);
+        }
         break;
     case KERNEL_SOCKET_IPV4_TTL:
         if(socket->domain!=KERNEL_SOCKET_DOMAIN_INET) {result=-KERNEL_ENOPROTOOPT;break;}
         if(value==-1)value=64;
         if(value<1 || value>255) {result=-KERNEL_EINVAL;break;}
-#if BOAROS_USER_SMP
         udp4_forget_path(socket);
-#endif
         {SOCKET_ENDPOINT(state,socket);socket->ipv4_ttl=(uint8_t)value;}
         if(pcb && IP_IS_V4(&pcb->local_ip))pcb->ttl=(u8_t)value;
         break;
@@ -7936,19 +8396,24 @@ int kernel_socket_set_bound_device(struct kernel_socket *socket,const char *name
       if(socket->bound_device &&
          !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_RAW))result=-KERNEL_EPERM;
       else {
-#if BOAROS_USER_SMP
           udp4_forget_path(socket);
-#endif
           socket->bound_device=chosen?netif_get_index(chosen):0;
       } }
     if(!result) {
         struct ip_pcb *pcb=socket_ip_pcb(socket);
 #if BOAROS_USER_SMP
-        /* The ingress route index reads netif_idx under this same short lock;
-         * the PCB itself remains protected by its actual protocol owner. */
-        KERNEL_RAW_SCOPE(route_guard,&tcp_route_lock);
-#endif
+        if (socket->udp) {
+            BOAROS_LWIP_UDP_INDEX_WRITE(udp_guard);
+            if(pcb)pcb->netif_idx=socket->bound_device;
+        } else {
+            /* The ingress route index reads netif_idx under this same short lock;
+             * the PCB itself remains protected by its actual protocol owner. */
+            KERNEL_RAW_SCOPE(route_guard,&tcp_route_lock);
+            if(pcb)pcb->netif_idx=socket->bound_device;
+        }
+#else
         if(pcb)pcb->netif_idx=socket->bound_device;
+#endif
     }
 #if BOAROS_USER_SMP
     if(cpu)tcp_control_leave(&base,&remote);
@@ -8336,11 +8801,14 @@ static struct netif *loopback_netif(void)
 static void fast_loopback_revoke(struct netif *netif)
 {
     if (netif!=fast_loopback) return;
-    uint64_t state=__atomic_load_n(&fast_loopback_state,__ATOMIC_RELAXED);
-    if (state>UINT64_MAX-LOOPBACK_GENERATION) __builtin_trap();
-    __atomic_store_n(&fast_loopback_state,(state+LOOPBACK_GENERATION)&~UINT64_C(1),__ATOMIC_RELEASE);
-    /* A direct publisher may already have sampled the old configuration.
-     * Drain its publication before changing the interface outside this lock. */
+    {
+        /* Existing UDP readers finish publishing before the configuration changes. */
+        BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+        uint64_t state=__atomic_load_n(&fast_loopback_state,__ATOMIC_RELAXED);
+        if (state>UINT64_MAX-LOOPBACK_GENERATION) __builtin_trap();
+        __atomic_store_n(&fast_loopback_state,(state+LOOPBACK_GENERATION)&~UINT64_C(1),__ATOMIC_RELEASE);
+    }
+    /* TCP publishers use their destination owner's ingress lock. */
     unsigned count=__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE);
     for (unsigned cpu=1;cpu<=count;cpu++) {
         KERNEL_RAW_SCOPE(ingress,&tcp_owner_at(cpu)->ingress);
@@ -8659,7 +9127,18 @@ static unsigned tcp_owner_take_input(struct socket_tcp_owner *owner,
     unsigned count=owner->count<limit?owner->count:limit;
     if (!count) return 0;
     /* Copy the claimed entries before returning their slots to producers. */
-    for (unsigned i=0;i<count;i++) input[i]=owner->ring[(owner->head+i)%TCP_RX_RING];
+    for (unsigned i=0;i<count;i++) {
+        const struct socket_tcp_input *packet=&owner->ring[(owner->head+i)%TCP_RX_RING];
+        if (count>TCP_RX_LOOPBACK_BATCH && packet->interface==fast_loopback) {
+            /* Bound loopback work sharing a shard with its own sender. */
+            if (i>=TCP_RX_LOOPBACK_BATCH) {
+                count=i;
+                break;
+            }
+            count=TCP_RX_LOOPBACK_BATCH;
+        }
+        input[i]=*packet;
+    }
     owner->head=(owner->head+count)%TCP_RX_RING;
     __atomic_store_n(&owner->count,owner->count-count,__ATOMIC_RELAXED);
     return count;
@@ -8671,34 +9150,42 @@ static unsigned tcp_owner_receive_batch(struct socket_tcp_owner *owner,unsigned 
 #endif
                                        )
 {
-    struct socket_tcp_input input[TCP_RX_BATCH];
+    struct socket_tcp_input *input=owner->input_batch;
     unsigned count=tcp_owner_take_input(owner,input,limit);
     struct netif *ack_interface=NULL;
     /* The connection owner already holds this prefix. Do not wait for
      * subsequent input or retain the interface beyond this protocol turn. */
     if (count>1 && !stopping) owner->context.input_ack_batch=&ack_interface;
+    struct pbuf **packets=owner->input_train;
+    unsigned train_end=0;
     for (unsigned i=0;i<count;) {
 #if BOAROS_COST_DIAGNOSTICS
         uint64_t dispatch=kernel_cost_clock();
 #endif
         unsigned train=0;
-        if (!stopping && i+1<count && input[i].interface->hwaddr_len &&
-            input[i].network_length==IP_HLEN && IP_IS_V4(&input[i].src)) {
-            struct pbuf *packets[TCP_RX_BATCH] = {input[i].packet};
-            unsigned run=1;
-            while (i+run<count && input[i+run].interface==input[i].interface &&
-                input[i+run].route_bucket==input[i].route_bucket &&
-                input[i+run].network_length==IP_HLEN &&
-                ip_addr_eq(&input[i].src,&input[i+run].src) &&
-                ip_addr_eq(&input[i].dst,&input[i+run].dst)) {
-                packets[run]=input[i+run].packet;
-                run++;
+        if (i==train_end) {
+            train_end=i+1;
+            if (!stopping && train_end<count && IP_IS_V4(&input[i].src) &&
+                ((input[i].interface->hwaddr_len && input[i].network_length==IP_HLEN) ||
+                 (!input[i].interface->hwaddr_len && input[i].interface==fast_loopback &&
+                  !input[i].network_length))) {
+                packets[i]=input[i].packet;
+                /* Keep the staged suffix when protocol validation accepts
+                 * only part of this run or falls back to a single packet. */
+                while (train_end<count && input[train_end].interface==input[i].interface &&
+                    input[train_end].route_bucket==input[i].route_bucket &&
+                    input[train_end].network_length==input[i].network_length &&
+                    ip_addr_eq(&input[i].src,&input[train_end].src) &&
+                    ip_addr_eq(&input[i].dst,&input[train_end].dst)) {
+                    packets[train_end]=input[train_end].packet;
+                    train_end++;
+                }
             }
-            if (run>1) {
-                COST_SCOPE(input_cost,TCP_INPUT_PROCESS_TICKS);
-                train=boaros_lwip_tcp_receive_train(packets,run,input[i].interface,
-                    &input[i].src,&input[i].dst,&owner->input_buckets[input[i].route_bucket]);
-            }
+        }
+        if (train_end-i>1) {
+            COST_SCOPE(input_cost,TCP_INPUT_PROCESS_TICKS);
+            train=boaros_lwip_tcp_receive_train(packets+i,train_end-i,input[i].interface,
+                &input[i].src,&input[i].dst,&owner->input_buckets[input[i].route_bucket]);
         }
         if (train) {
 #if BOAROS_COST_DIAGNOSTICS
@@ -8732,9 +9219,10 @@ static __attribute__((noinline)) void tcp_drain_local_input(struct socket_tcp_ow
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t owned=kernel_cost_clock();
 #endif
-    for (unsigned remaining=TCP_RX_BATCH; remaining;) {
+    for (unsigned remaining=TCP_RX_INLINE_BUDGET; remaining;) {
         if (tcp_owner_stopping(owner) || network_is_stopping()) break;
-        unsigned count=tcp_owner_receive_batch(owner,remaining,0
+        unsigned limit=remaining<TCP_RX_BATCH?remaining:TCP_RX_BATCH;
+        unsigned count=tcp_owner_receive_batch(owner,limit,0
 #if BOAROS_COST_DIAGNOSTICS
                                                ,owned,owned
 #endif
@@ -8791,7 +9279,7 @@ static void tcp_owner_worker(void *arg)
         stopping=tcp_owner_stopping(owner);
         struct socket_tcp_input_wake pending = {0};
         owner->input_wake = &pending;
-        for (unsigned remaining=16;remaining;) {
+        for (unsigned remaining=64;remaining;) {
             unsigned limit=remaining<TCP_RX_BATCH?remaining:TCP_RX_BATCH;
             unsigned count=tcp_owner_receive_batch(owner,limit,stopping
 #if BOAROS_COST_DIAGNOSTICS
@@ -8802,7 +9290,7 @@ static void tcp_owner_worker(void *arg)
             remaining-=count;
         }
         owner->input_wake = NULL;
-        struct kernel_wait_notification input_wake = {0};
+        struct socket_tcp_input_notifications input_wake = {0};
         /* Include consumers that registered after earlier events in the batch. */
         tcp_prepare_input_wake(&pending, &input_wake);
         if (!stopping) service_orphan_nic(owner->index);

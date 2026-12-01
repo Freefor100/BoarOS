@@ -285,7 +285,7 @@ enum physical_page_status physical_page_allocate_order(struct physical_page_allo
 {
     assert(a == &allocator);
     if (++allocation_calls == allocation_fail) return PHYSICAL_PAGE_STATUS_EMPTY;
-    unsigned i = allocation_count++; assert(i < 8 && order <= 5);
+    unsigned i = allocation_count++; assert(i < 8 && order <= 7);
     memory[i] = (struct allocation){dma_base + i * UINT64_C(0x100000),
                                     calloc(1, BOAROS_PAGE_SIZE << order), order};
     assert(memory[i].data); *p = memory[i].phys; live++; return PHYSICAL_PAGE_STATUS_OK;
@@ -386,27 +386,28 @@ static void failed_owner(struct riscv_virtio_mmio_net *d)
 }
 static void test_loan_budget(unsigned version)
 {
-    struct riscv_virtio_mmio_net d; start(version, &d); struct riscv_net_frame frames[32];
-    for (unsigned i = 0; i < 32; i++) {
+    struct riscv_virtio_mmio_net d; start(version, &d); struct riscv_net_frame frames[VIRTIO_NET_LOAN_LIMIT];
+    for (unsigned i = 0; i < VIRTIO_NET_LOAN_LIMIT; i++) {
         receive("owned", 5); assert(riscv_virtio_mmio_net_receive(&d, &frames[i]) == 1);
         assert(frames[i].size == 5 && !memcmp(frames[i].data, "owned", 5));
         assert(!riscv_virtio_mmio_net_lend(&d, frames[i].buffer));
         assert(!riscv_virtio_mmio_net_service(&d));
     }
-    assert(d.loaned == 32); receive("later", 5); struct riscv_net_frame frame;
+    assert(d.loaned == VIRTIO_NET_LOAN_LIMIT); receive("later", 5); struct riscv_net_frame frame;
     assert(riscv_virtio_mmio_net_receive(&d, &frame) == 1);
     assert(riscv_virtio_mmio_net_lend(&d, frame.buffer) == -KERNEL_EAGAIN);
     unsigned wakes = queue_wakes;
     assert(!virtio_net_release_quiet(&d, frame.buffer));
-    assert(queue_wakes == wakes && d.loaned == 32);
+    assert(queue_wakes == wakes && d.loaned == VIRTIO_NET_LOAN_LIMIT);
     riscv_virtio_mmio_net_release(&d, frame.buffer);
     assert(queue_wakes == wakes + 1 && virtio_net_get_progress(&d).rx_refill_pending);
     for (unsigned i = 0; i < 2; i++) {
         assert(riscv_virtio_mmio_net_stop(&d) == -KERNEL_EBUSY && live == 3 && d.transport.context);
-        for (unsigned j = 0; j < 32; j++) assert(!memcmp(frames[j].data, "owned", 5));
+        for (unsigned j = 0; j < VIRTIO_NET_LOAN_LIMIT; j++) assert(!memcmp(frames[j].data, "owned", 5));
     }
-    for (unsigned i = 0; i < 32; i++) riscv_virtio_mmio_net_release(&d, frames[i].buffer);
-    stop(&d); printf("PASS: VirtIO-net v%u DMA loans survive reset, 32-loan budget and final owner release\n", version);
+    for (unsigned i = 0; i < VIRTIO_NET_LOAN_LIMIT; i++) riscv_virtio_mmio_net_release(&d, frames[i].buffer);
+    stop(&d); printf("PASS: VirtIO-net v%u DMA loans survive reset, %u-loan budget and final owner release\n",
+                     version, VIRTIO_NET_LOAN_LIMIT);
 }
 static void test_tx_copy_budget(unsigned version)
 {
@@ -459,8 +460,11 @@ static void seed_ring(struct riscv_virtio_mmio_net *d, unsigned q, uint16_t cons
 static void test_index_wrap(unsigned version)
 {
     struct riscv_virtio_mmio_net d; start(version, &d);
-    seed_ring(&d, 0, 65498U, 65530U); seed_ring(&d, 1, 65530U, 65530U);
-    for (unsigned i = 0; i < 40; i++) {
+    unsigned rx_size = queues[0].number;
+    uint16_t rx_consumed = (uint16_t)(65530U - rx_size);
+    seed_ring(&d, 0, rx_consumed, 65530U); seed_ring(&d, 1, 65530U, 65530U);
+    unsigned packets = rx_size + 8U;
+    for (unsigned i = 0; i < packets; i++) {
         unsigned char payload[4] = {'w', (unsigned char)i, 'r', 'p'};
         receive(payload, sizeof(payload)); struct riscv_net_frame frame;
         assert(riscv_virtio_mmio_net_receive(&d, &frame) == 1 && frame.size == sizeof(payload));
@@ -471,9 +475,13 @@ static void test_index_wrap(unsigned version)
         assert(!memcmp((char *)resolve(desc.address) + (version == 1 ? 10 : 12), payload, sizeof(payload)));
         complete(1, id, 0, 1); assert(!riscv_virtio_mmio_net_service(&d));
     }
-    assert(used_index(0) == 2 && d.split[0].last_used == 2 && available_index(0) == 34 && d.split[0].next_available == 34);
-    assert(used_index(1) == 34 && d.split[1].last_used == 34 && available_index(1) == 34 && d.split[1].next_available == 34);
-    assert(d.statistics.rx_packets == 40 && d.statistics.tx_packets == 40);
+    uint16_t expected_rx_used = (uint16_t)(rx_consumed + packets);
+    uint16_t expected_avail = (uint16_t)(65530U + packets);
+    assert(used_index(0) == expected_rx_used && d.split[0].last_used == expected_rx_used &&
+           available_index(0) == expected_avail && d.split[0].next_available == expected_avail);
+    assert(used_index(1) == expected_avail && d.split[1].last_used == expected_avail &&
+           available_index(1) == expected_avail && d.split[1].next_available == expected_avail);
+    assert(d.statistics.rx_packets == packets && d.statistics.tx_packets == packets);
     assert(queues[0].pending_count == queues[0].number && queues[1].pending_count == 0);
     stop(&d); printf("PASS: VirtIO-net v%u RX/TX available and used indices cross 65535 to 0\n", version);
 }
@@ -652,16 +660,20 @@ static void test_rx_cpu_lease(unsigned version)
 
 static unsigned test_device_needs_reset(unsigned entry)
 {
-    static const char *const names[] = {"config-IRQ", "service-without-IRQ", "send-without-IRQ"};
+    static const char *const names[] = {
+        "config-IRQ", "service-without-IRQ", "send-without-IRQ", "poll-refill-without-IRQ"
+    };
     struct riscv_virtio_mmio_net d; start(2, &d);
+    if (entry == 3) receive("ready", 5);
     uint16_t advertised[2] = {available_index(0), available_index(1)};
     unsigned notifications = queues[0].notifications + queues[1].notifications;
     /* QEMU virtio_error publishes this modern status bit, then config IRQ. */
     regs[MMIO_STATUS / 4] |= STATUS_DEVICE_NEEDS_RESET;
     if (entry == 0) trigger_interrupt(2);
     int irq_reported = entry != 0 || (d.failed == 1 && d.statistics.errors == 1);
-    int result = entry == 2 ? riscv_virtio_mmio_net_send(&d, "x", 1) :
-                              riscv_virtio_mmio_net_service(&d);
+    int result = entry == 3 ? virtio_net_poll_service(&d) :
+        entry == 2 ? riscv_virtio_mmio_net_send(&d, "x", 1) :
+        riscv_virtio_mmio_net_service(&d);
     int correct = result == -KERNEL_EIO && irq_reported &&
                   d.failed == 1 && d.statistics.errors == 1 && live == 3 &&
                   d.statistics.tx_packets == 0 &&
@@ -1151,6 +1163,20 @@ static void test_interrupt_poll_turn(unsigned version)
     assert(!d.split[0].available->flags && !d.split[1].available->flags);
     assert(virtio_net_receive(&d, &frame) && !memcmp(frame.data, "last", 4));
     virtio_net_release(&d, frame.buffer);
+
+    unsigned drained = d.split[0].size / 2;
+    unsigned before = queues[0].notifications;
+    for (unsigned i = 0; i < drained; i++) {
+        id = prepare_rx(&i, sizeof(i), 0, 0);
+        complete(0, id, header + sizeof(i), 0);
+    }
+    trigger_interrupt(1);
+    assert(queues[0].notifications == before + 1 && d.split[0].inflight == d.split[0].size);
+    for (unsigned i = 0; i < drained; i++) {
+        assert(virtio_net_receive(&d, &frame) && frame.size == sizeof(i) &&
+               !memcmp(frame.data, &i, sizeof(i)));
+        virtio_net_release(&d, frame.buffer);
+    }
     stop(&d);
     printf("PASS: VirtIO-net v%u IRQ hands off polling through assist and rearm\n",version);
 }
@@ -1231,9 +1257,9 @@ static void test_concurrent_copy(unsigned version, int stop_during_copy)
 int main(void)
 {
     test_batch_notify(1, VIRTIO_NET_TX_QUEUE_SIZE); test_batch_notify(2, VIRTIO_NET_TX_QUEUE_SIZE);
-    test_batch_notify(1, VIRTIO_NET_RX_QUEUE_SIZE); test_batch_notify(2, VIRTIO_NET_RX_QUEUE_SIZE);
+    test_batch_notify(1, 32U); test_batch_notify(2, 32U);
     test_tx_deferred(1, VIRTIO_NET_TX_QUEUE_SIZE);
-    test_tx_deferred(2, VIRTIO_NET_RX_QUEUE_SIZE);
+    test_tx_deferred(2, 32U);
     test_receive_batch(1); test_receive_batch(2);
     test_poll_reenable(1); test_poll_reenable(2);
     test_interrupt_poll_turn(1); test_interrupt_poll_turn(2);
@@ -1255,7 +1281,7 @@ int main(void)
         test_tx_release_reentry(version, 0); test_tx_release_reentry(version, 1);
     }
     test_legacy_reserved_status();
-    for (unsigned entry = 0; entry < 3; entry++) errors += test_device_needs_reset(entry);
+    for (unsigned entry = 0; entry < 4; entry++) errors += test_device_needs_reset(entry);
     errors += test_device_needs_reset_loan();
     test_device_needs_reset_flush();
     test_device_needs_reset_batch_publish();

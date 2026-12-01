@@ -137,6 +137,31 @@ static enum kernel_uaccess_status local_string(struct kernel_mm *mm,char *buffer
 }
 #endif
 
+#if defined(__riscv)
+int kernel_try_copy_sized16_to_user(struct kernel_mm *mm, uint64_t destination,
+    uint64_t length, const void *source)
+{
+    if ((destination | length | (uintptr_t)source) & 3U ||
+        ((destination ^ length) & ~BOAROS_PAGE_MASK) ||
+        (destination & BOAROS_PAGE_MASK) > BOAROS_PAGE_SIZE - 16 ||
+        (destination < length ? length - destination < 16 : destination - length < 4) ||
+        kernel_user_range_check(length, sizeof(uint32_t)) || !local_user_mm(mm))
+        return 0;
+    /* The writer accepts only an existing capacity of 16. A fault after
+     * publishing the length leaves the same capacity for the normal path. */
+    COST_SCOPE(copy, UACCESS_COPY_TICKS);
+    int result=riscv_try_copy_sized16_to_user((void *)(uintptr_t)destination,
+        (uint32_t *)(uintptr_t)length,source);
+    if (result) {
+        COST_ADD(UACCESS_COPY_BYTES,24);
+        COST_ADD(COPY_FROM_USER,4);
+        COST_IO_ADD(3,4);
+        COST_ADD(COPY_TO_USER,20);
+    }
+    return result;
+}
+#endif
+
 size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     uint64_t user_source, size_t size)
 {

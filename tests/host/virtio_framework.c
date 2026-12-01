@@ -182,6 +182,25 @@ int main(void)
     assert(virtio_split_enqueue(&q,&t,63,&large_owners[63],1,16)==VIRTIO_OK);
     assert(q.claimed==(UINT64_C(1)<<63));
     assert(virtio_transport_reset(&t)==VIRTIO_OK && virtio_split_reset(&q,&t)==VIRTIO_OK);
-    assert(!q.claimed && !q.inflight && !q.owners[63].token);
+    assert(!q.claimed && !q.claimed_high && !q.inflight && !q.owners[63].token);
+    assert(virtio_split_initialize(&q,memory,sizeof(memory),128,2048,4096)==VIRTIO_OK);
+    assert(virtio_transport_begin(&t,0,0,0)==VIRTIO_OK);
+    assert(virtio_transport_start(&t)==VIRTIO_OK);
+    int wide_owners[128]={0};
+    for(unsigned i=0;i<128;i++) {
+        q.descriptors[i]=(struct virtio_descriptor){0x200000+16*i,16,VIRTIO_DESC_WRITE,0};
+        assert(virtio_split_enqueue(&q,&t,i,&wide_owners[i],1,16)==VIRTIO_OK);
+    }
+    assert(q.claimed==UINT64_MAX && q.claimed_high==UINT64_MAX && q.inflight==128);
+    assert(virtio_split_notify(&q,&t,0)==VIRTIO_OK);
+    for(int i=127;i>=0;i--)complete(&q,(unsigned)i,16);
+    for(int i=127;i>=0;i--) {
+        assert(virtio_split_take(&q,&done)==VIRTIO_OK && done.head==(unsigned)i && done.token==&wide_owners[i]);
+    }
+    assert(!q.claimed && !q.claimed_high && !q.inflight);
+    assert(virtio_split_enqueue(&q,&t,127,&wide_owners[127],1,16)==VIRTIO_OK);
+    assert(!q.claimed && q.claimed_high==(UINT64_C(1)<<63));
+    assert(virtio_transport_reset(&t)==VIRTIO_OK && virtio_split_reset(&q,&t)==VIRTIO_OK);
+    assert(!q.claimed && !q.claimed_high && !q.inflight && !q.owners[127].token);
     puts("VirtIO feature/reset/descriptor ownership, chain, reverse completion, wrap and malformed device tests passed");
 }

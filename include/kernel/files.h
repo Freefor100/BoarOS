@@ -625,6 +625,9 @@ enum kernel_files_status kernel_files_pin_data(
 enum kernel_files_status kernel_files_close_on_exec(
     struct kernel_files *files);
 
+/* Operation counters are opt-in outside cost diagnostics. FD occupancy is
+ * maintained for every table. */
+void kernel_files_enable_io_statistics(void);
 void kernel_files_get_statistics(
     const struct kernel_files *files,
     struct kernel_files_statistics *statistics);

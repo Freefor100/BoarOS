@@ -75,8 +75,8 @@
 
 #include "lwip/priv/boaros_reuseport.h"
 
-/** Initial CWND calculation as defined RFC 2581 */
-#define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)LWIP_MIN((4U * (mss)), LWIP_MAX((2U * (mss)), 4380U)))
+/** Initial CWND calculation (RFC 6928 IW10 on wire, 4 MSS on large loopback) */
+#define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)LWIP_MIN((10U * (mss)), LWIP_MAX((4U * (mss)), 14600U)))
 
 /* A packet keeps its parsing state on the input stack. Each TCP owner can
    receive and ACK independently without touching another packet's scratch. */
@@ -117,6 +117,10 @@ tcp_input_notify_sent(struct tcp_input_state *rx, struct tcp_pcb *pcb)
 {
   if (rx->recv_acked > 0) {
     err_t err;
+#ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
+    if (pcb->boaros_sndbuf_user && pcb->boaros_sndbuf_capacity > pcb->boaros_sndbuf_user)
+      boaros_lwip_tcp_set_send_limit(pcb, pcb->boaros_sndbuf_user);
+#endif
 #if LWIP_WND_SCALE
     /* The ACK count can exceed the width of a single sent callback. */
     u32_t acked = rx->recv_acked;
@@ -899,7 +903,8 @@ boaros_lwip_tcp_receive_train(struct pbuf *const packets[], unsigned count,
 {
   if (packets[0]->tot_len == TCP_HLEN)
     return tcp_ack_train(packets,count,inp,src,dst,owner_bucket);
-  return tcp_receive_train(packets,count,inp,src,dst,owner_bucket,0);
+  int loopback_view = !inp->hwaddr_len && inp == netif_get_loopif();
+  return tcp_receive_train(packets,count,inp,src,dst,owner_bucket,loopback_view);
 }
 #endif
 
@@ -1296,6 +1301,7 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
     ip_addr_copy(npcb->remote_ip, *rx->src);
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
     npcb->boaros_rcv_limit = pcb->boaros_rcv_limit;
+    npcb->boaros_sndbuf_user = pcb->boaros_sndbuf_user;
     tcp_set_connection_limits(npcb, rx->inp);
 #endif
     npcb->local_port = pcb->local_port;
@@ -2668,6 +2674,9 @@ tcp_parseopt(struct tcp_input_state *rx, struct tcp_pcb *pcb)
             /* window scaling is enabled, we can use the full receive window */
             LWIP_ASSERT("window not at default value", pcb->rcv_wnd == TCPWND_MIN16(tcp_rcv_wnd_limit(pcb)));
             LWIP_ASSERT("window not at default value", pcb->rcv_ann_wnd == TCPWND_MIN16(tcp_rcv_wnd_limit(pcb)));
+#ifdef BOAROS_LWIP_LOOPBACK_MSS
+            boaros_lwip_tcp_refresh_receive_capacity(pcb);
+#endif
             pcb->rcv_wnd = pcb->rcv_ann_wnd = tcp_rcv_wnd_limit(pcb);
           }
           break;

@@ -250,6 +250,46 @@ riscv_uaccess_fixups_start:
     copy riscv_copy_to_user,1
     copy riscv_copy_from_user,0
 
+    .section .text.riscv_try_copy_sized16_to_user,"ax",@progbits
+    .balign 4
+    .globl riscv_try_copy_sized16_to_user
+    .type riscv_try_copy_sized16_to_user,@function
+riscv_try_copy_sized16_to_user:
+    li t6,SUM
+    csrs sstatus,t6
+.Lsized16_read_len:
+    lw t0,0(a1)
+    li t1,16
+    bne t0,t1,.Lsized16_retry
+    lw t0,0(a2)
+    lw t2,4(a2)
+    lw t3,8(a2)
+    lw t4,12(a2)
+.Lsized16_write_len:
+    sw t1,0(a1)
+.Lsized16_store0:
+    sw t0,0(a0)
+.Lsized16_store4:
+    sw t2,4(a0)
+.Lsized16_store8:
+    sw t3,8(a0)
+.Lsized16_store12:
+    sw t4,12(a0)
+    li a0,1
+    csrc sstatus,t6
+    ret
+.Lsized16_retry:
+    li a0,0
+    csrc sstatus,t6
+    ret
+    recover .Lsized16_read_len,.Lsized16_retry
+    recover .Lsized16_write_len,.Lsized16_retry
+    recover .Lsized16_store0,.Lsized16_retry
+    recover .Lsized16_store4,.Lsized16_retry
+    recover .Lsized16_store8,.Lsized16_retry
+    recover .Lsized16_store12,.Lsized16_retry
+    .size riscv_try_copy_sized16_to_user,.-riscv_try_copy_sized16_to_user
+
 #if BOAROS_MAX_CPUS == 1
     .section .text.riscv_copy_page,"ax",@progbits
     .balign 4

@@ -704,8 +704,32 @@ static unsigned long run_write_pin_geometry(void)
     return 0U;
 }
 
+static unsigned long run_resident_read_batch(void)
+{
+    struct physical_page_allocator allocator;
+    struct riscv_sv39_page_table table;
+    struct kernel_mm mm = {0};
+    uint64_t baseline;
+    if (!setup_mm(&allocator, &table, &mm, &baseline)) return 1;
+
+    struct kernel_mm_user_pin pins[3];
+    if (kernel_mm_try_pin_user_read_batch(&mm, TEST_USER_BASE, 3, pins) != 2 ||
+        !pins[0].registration || !pins[1].registration ||
+        pins[0].cache_write.entry || pins[1].cache_write.entry) return 2;
+    kernel_mm_unpin_user_read_batch(pins, 2);
+    if (kernel_mm_try_pin_user_read_batch(&mm,TEST_READ_ONLY_ADDRESS,1,pins) != 1)
+        return 3;
+    kernel_mm_unpin_user_read_batch(pins, 1);
+    if (kernel_mm_try_pin_user_read_batch(&mm,TEST_EXEC_ONLY_ADDRESS,1,pins)) return 4;
+    if (kernel_mm_release(&mm) != KERNEL_MM_STATUS_OK ||
+        physical_page_available(&allocator) != baseline) return 5;
+    return 0;
+}
+
 unsigned long run_all_uaccess_cases(void)
 {
+    unsigned long batch = run_resident_read_batch();
+    if (batch) return UINT64_C(0xd00) + batch;
     unsigned long result = run_cross_page_copy();
 
     if (result != 0U) {

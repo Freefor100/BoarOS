@@ -862,7 +862,7 @@ enum riscv_sv39_status riscv_sv39_secret_page_restore(
 
 static int kernel_window_valid(uint64_t address, unsigned pages)
 {
-    return kernel_stack_window.active && pages && pages <= 2 &&
+    return kernel_stack_window.active && pages && pages <= KERNEL_STACK_PAGES &&
         !(address & BOAROS_PAGE_MASK) && kernel_window_contains(address) &&
         kernel_window_contains(address + (pages - 1U) * BOAROS_PAGE_SIZE);
 }
@@ -1538,7 +1538,6 @@ enum riscv_sv39_status riscv_sv39_user_leaf_snapshot(const struct riscv_sv39_use
     uint64_t v, struct kernel_mm_leaf *out)
 { return riscv_sv39_user_leaf_probe(s,v,out,NULL); }
 
-#if BOAROS_MAX_CPUS == 1
 static inline uint64_t *resolve_user_base_leaf_slot(const struct riscv_sv39_user_space *space,
     uint64_t address)
 {
@@ -1585,6 +1584,7 @@ static inline int fast_user_leaf_accessible(uint64_t entry, uint32_t access)
     return (entry & RISCV_SV39_PTE_READ) != 0U && valid_user_leaf_entry(entry);
 }
 
+#if BOAROS_MAX_CPUS == 1
 int riscv_sv39_user_accessible_page(const struct riscv_sv39_user_space *space,
     uint64_t address, uint32_t access, uint64_t *physical)
 {
@@ -1595,6 +1595,7 @@ int riscv_sv39_user_accessible_page(const struct riscv_sv39_user_space *space,
     *physical = entry_address(entry);
     return 1;
 }
+#endif
 
 unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *space,
     uint64_t first, unsigned count, uint32_t access, uint64_t *physical)
@@ -1609,7 +1610,7 @@ unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *sp
             (address & (RISCV_SV39_PAGE_SIZE_2M-1)))>>BOAROS_PAGE_SHIFT;
         if (remaining>count-done) remaining=count-done;
         for (unsigned i=0;i<remaining;i++) {
-            uint64_t entry=slot[i];
+            uint64_t entry=__atomic_load_n(&slot[i],__ATOMIC_RELAXED);
             if (!fast_user_leaf_accessible(entry, access))
                 return done;
             physical[done++]=entry_address(entry);
@@ -1617,7 +1618,6 @@ unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *sp
     }
     return done;
 }
-#endif
 
 enum riscv_sv39_status riscv_sv39_user_empty_window_slot(const struct riscv_sv39_user_space *s,
     uint64_t address, unsigned count, unsigned *empty, uint64_t **base_slot)

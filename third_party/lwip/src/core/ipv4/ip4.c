@@ -56,10 +56,8 @@
 #include "lwip/autoip.h"
 #include "lwip/stats.h"
 #include "lwip/prot/iana.h"
-#if BOAROS_USER_SMP
 #include "lwip/etharp.h"
 #include "netif/ethernet.h"
-#endif
 
 #include <string.h>
 
@@ -1035,7 +1033,6 @@ ip4_prepend_header(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest
   return ERR_OK;
 }
 
-#if BOAROS_USER_SMP
 /* Snapshot under the IP mutex. Keep only unicast, directly reachable peers
  * with fresh ARP entries. ARP probes, loopback and fragmentation use regular
  * IP output; the interface remains live until its TCP owners have drained. */
@@ -1098,7 +1095,6 @@ boaros_ipv4_output_resolved(const struct boaros_ipv4_path *path, struct pbuf *p,
   IP_STATS_INC(ip.xmit);
   return boaros_ethernet_output_resolved(path->interface, p, &path->link_source, &path->link_destination, more);
 }
-#endif
 
 /**
  * Sends an IP packet on a network interface. This function constructs

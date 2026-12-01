@@ -147,7 +147,8 @@ typedef err_t (*tcp_connected_fn)(void *arg, struct tcp_pcb *tpcb, err_t err);
 #define tcp_default_sndbuf_limit(pcb) TCP_SND_BUF
 #endif
 #ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
-#define tcp_sndbuf_limit(pcb) (tcp_default_sndbuf_limit(pcb) + (pcb)->boaros_sndbuf_extra)
+#define tcp_sndbuf_limit(pcb) ((pcb)->boaros_sndbuf_user ? (pcb)->boaros_sndbuf_capacity : \
+    tcp_default_sndbuf_limit(pcb) + (pcb)->boaros_sndbuf_extra)
 #else
 #define tcp_sndbuf_limit(pcb) tcp_default_sndbuf_limit(pcb)
 #endif
@@ -225,7 +226,7 @@ typedef u16_t tcpflags_t;
 #define TCP_ALLFLAGS 0xffffU
 
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
-#define TCP_PCB_RCV_POLICY u32_t boaros_rcv_limit;
+#define TCP_PCB_RCV_POLICY u32_t boaros_rcv_limit; u32_t boaros_sndbuf_user;
 #else
 #define TCP_PCB_RCV_POLICY
 #endif
@@ -322,8 +323,12 @@ struct tcp_pcb {
   tcpwnd_size_t rcv_ann_wnd; /* receiver window to announce */
   u32_t rcv_ann_right_edge; /* announced right edge of window */
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
-  /* Applied capacity retains credit promised before a policy reduction. */
+/* Applied capacity retains credit promised before a policy reduction. */
   tcpwnd_size_t boaros_rcv_capacity;
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+  u32_t boaros_rcvbuf_extra; /* Dynamic receive window allowance above default. */
+  u32_t boaros_rcvbuf_charge; /* Includes credit retained beyond the new target. */
+#endif
 #endif
 
 #if LWIP_TCP_SACK_OUT
@@ -367,6 +372,7 @@ struct tcp_pcb {
   tcpwnd_size_t snd_buf;   /* Available buffer space for sending (in bytes). */
 #ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
   u32_t boaros_sndbuf_extra; /* Charge held until the PCB sheds its extra budget. */
+  u32_t boaros_sndbuf_capacity; /* Includes outstanding bytes after SO_SNDBUF shrinks. */
 #endif
 #define TCP_SNDQUEUELEN_OVERFLOW (0xffffU-3)
   u16_t snd_queuelen; /* Number of pbufs currently in the send buffer. */
@@ -453,9 +459,9 @@ struct tcp_pcb {
 #if BOAROS_USER_SMP
   u8_t boaros_route_bucket;
   struct tcp_pcb *boaros_input_next;
+#endif
+#endif
   struct boaros_ipv4_path boaros_path4;
-#endif
-#endif
 };
 
 #ifdef BOAROS_LWIP_SHARED_MEMORY
@@ -489,6 +495,7 @@ err_t lwip_tcp_event(void *arg, struct tcp_pcb *pcb,
 /* Application program's interface: */
 /* The queued short tail retains its MORE hint across output sources. */
 void boaros_lwip_tcp_push(struct tcp_pcb *pcb);
+void boaros_lwip_tcp_set_send_limit(struct tcp_pcb *pcb, u32_t limit);
 void boaros_lwip_tcp_cork_arm(struct tcp_pcb *pcb);
 void boaros_lwip_tcp_cork_cancel(struct tcp_pcb *pcb);
 int boaros_lwip_tcp_cork_ready(void);
@@ -569,14 +576,21 @@ err_t            tcp_write   (struct tcp_pcb *pcb, const void *dataptr, u16_t le
 err_t            boaros_lwip_tcp_writev(struct tcp_pcb *pcb,
     const struct kernel_socket_write_segment *segments, unsigned count,
     u16_t len, u8_t apiflags, u16_t *written);
+err_t            boaros_lwip_tcp_writev32(struct tcp_pcb *pcb,
+    const struct kernel_socket_write_segment *segments, unsigned count,
+    u32_t len, u8_t apiflags, u32_t *written);
 #ifdef BOAROS_LWIP_TCP_CONTEXT
 /* Preparation owns only detached pbufs, not a PCB. Publication consumes a
  * complete segment prefix, leaving the unused suffix with the caller. */
 u16_t            boaros_lwip_tcp_detached_mss(const struct tcp_pcb *pcb);
 err_t            boaros_lwip_tcp_preparev(const struct kernel_socket_write_segment *segments,
     unsigned count, u16_t len, u16_t mss, struct tcp_seg **owner);
+err_t            boaros_lwip_tcp_preparev_flags(const struct kernel_socket_write_segment *segments,
+    unsigned count, u32_t len, u16_t mss, int do_chksum, struct tcp_seg **owner);
 err_t            boaros_lwip_tcp_publishv(struct tcp_pcb *pcb, struct tcp_seg **owner,
     u16_t limit, u8_t apiflags, u16_t *written);
+err_t            boaros_lwip_tcp_publishv32(struct tcp_pcb *pcb, struct tcp_seg **owner,
+    u32_t limit, u8_t apiflags, u32_t *written);
 #endif
 #endif
 

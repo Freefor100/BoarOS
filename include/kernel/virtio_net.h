@@ -6,16 +6,18 @@
 #include <kernel/virtio_split_queue.h>
 #include <stdint.h>
 
-#define VIRTIO_NET_RX_QUEUE_SIZE 32U
+#define VIRTIO_NET_RX_QUEUE_SIZE 128U
 #define VIRTIO_NET_TX_QUEUE_SIZE 64U
 #define VIRTIO_NET_TX_RETIRE_SIZE 32U
 #define VIRTIO_NET_TX_DEFERRED_SIZE 32U
 #define VIRTIO_NET_BUFFERS 64U
+#define VIRTIO_NET_RX_BUFFERS 256U
+#define VIRTIO_NET_LOAN_LIMIT 128U
 #define VIRTIO_NET_BUFFER_SIZE 2048U
 #define VIRTIO_NET_TX_SEGMENTS 2U
 #define VIRTIO_NET_TX_TABLE_OFFSET 64U
 
-struct virtio_net_frame { void *data; uint32_t size, buffer; int more_ready; };
+struct virtio_net_frame { void *data; uint32_t size; uint16_t buffer; uint8_t more_ready, lent; };
 struct virtio_net_tx_segment { uint64_t physical_address; uint32_t length; };
 struct virtio_net_deferred_tx {
     struct virtio_net_tx_segment segments[VIRTIO_NET_TX_SEGMENTS];
@@ -52,14 +54,13 @@ struct virtio_net_device {
     uint64_t tx_done_valid, tx_free_valid;
 #endif
     uint64_t tx_capacity_generation, tx_available, tx_posted;
-    uint32_t version, queue_order, buffer_order, irq_source, feature_low;
-    uint32_t rx_posted;
-    uint16_t rx_free[VIRTIO_NET_BUFFERS], rx_ready[VIRTIO_NET_BUFFERS];
+    uint32_t version, queue_order, buffer_order, rx_buffer_order, irq_source, feature_low;
+    uint16_t rx_free[VIRTIO_NET_RX_BUFFERS], rx_ready[VIRTIO_NET_RX_BUFFERS];
     uint16_t tx_pending[VIRTIO_NET_BUFFERS];
     uint16_t rx_head, rx_count, ready_head, ready_count, tx_head, tx_count;
     uint16_t rx_map[VIRTIO_NET_RX_QUEUE_SIZE], tx_map[VIRTIO_NET_TX_QUEUE_SIZE];
-    uint16_t rx_length[VIRTIO_NET_BUFFERS];
-    uint8_t rx_state[VIRTIO_NET_BUFFERS], tx_state[VIRTIO_NET_BUFFERS];
+    uint16_t rx_length[VIRTIO_NET_RX_BUFFERS];
+    uint8_t rx_state[VIRTIO_NET_RX_BUFFERS], tx_state[VIRTIO_NET_BUFFERS];
     uint8_t mac[6], link_up, configured, irq_registered, stopping, failed, polling;
     uint16_t loaned;
     /* The posted slot owns the payload until hardware completes it. A
@@ -95,6 +96,10 @@ uint64_t virtio_net_watchdog_deadline(struct virtio_net_device *device);
 int virtio_net_receive(struct virtio_net_device *device, struct virtio_net_frame *frame);
 /* Each returned frame owns a separate CPU lease. Process in FIFO order. */
 unsigned virtio_net_receive_batch(struct virtio_net_device *device,
+    struct virtio_net_frame *frames, unsigned capacity);
+/* Same as receive_batch, but pre-lends frames up to VIRTIO_NET_LOAN_LIMIT
+ * under the same lock acquisition, marking frame->lent = 1 for lent slots. */
+unsigned virtio_net_receive_batch_lend(struct virtio_net_device *device,
     struct virtio_net_frame *frames, unsigned capacity);
 unsigned virtio_net_loan_count(const struct virtio_net_device *device);
 int virtio_net_lend(struct virtio_net_device *device, unsigned buffer);

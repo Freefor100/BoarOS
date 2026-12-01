@@ -12,6 +12,9 @@ uint64_t kernel_timer_fd_next;
 #ifdef SOCKET_PROTOCOL_CASES
 #include "../../net/socket.c"
 unsigned boaros_lwip_parallel;
+struct kernel_raw_rwlock boaros_lwip_udp_index_lock = {
+    .writer = { .rank = KERNEL_RAW_RANK_CACHE_INDEX, .initialized = KERNEL_RAW_INITIALIZED }
+};
 void boaros_lwip_ip_init(unsigned cpus) { assert(cpus==1); }
 void boaros_lwip_ip_lock_shared(struct kernel_lock_guard *guard)
 { (void)guard; assert(!"COPY must not acquire IP qualification"); }
@@ -26,10 +29,17 @@ UNUSED_SOCKET_API(struct kernel_socket *, kernel_open_file_socket, struct kernel
 UNUSED_SOCKET_API(enum kernel_open_file_status, kernel_open_file_release, struct kernel_open_file_description **)
 UNUSED_SOCKET_API(void, tcp_recved, struct tcp_pcb *, u16_t)
 UNUSED_SOCKET_API(void, tcp_set_receive_limit, struct tcp_pcb *, u32_t)
+UNUSED_SOCKET_API(void, boaros_lwip_tcp_set_send_limit, struct tcp_pcb *, u32_t)
+UNUSED_SOCKET_API(err_t, boaros_lwip_tcp_writev32, struct tcp_pcb *,
+    const struct kernel_socket_write_segment *, unsigned, u32_t, u8_t, u32_t *)
 UNUSED_SOCKET_API(err_t, boaros_lwip_tcp_preparev, const struct kernel_socket_write_segment *,
     unsigned, u16_t, u16_t, struct tcp_seg **)
+UNUSED_SOCKET_API(err_t, boaros_lwip_tcp_preparev_flags, const struct kernel_socket_write_segment *,
+    unsigned, u32_t, u16_t, int, struct tcp_seg **)
 UNUSED_SOCKET_API(err_t, boaros_lwip_tcp_publishv, struct tcp_pcb *, struct tcp_seg **,
     u16_t, u8_t, u16_t *)
+UNUSED_SOCKET_API(err_t, boaros_lwip_tcp_publishv32, struct tcp_pcb *, struct tcp_seg **,
+    u32_t, u8_t, u32_t *)
 UNUSED_SOCKET_API(void, tcp_segs_free, struct tcp_seg *)
 UNUSED_SOCKET_API(err_t, tcp_process_refused_data, struct tcp_pcb *)
 UNUSED_SOCKET_API(void, tcp_abort, struct tcp_pcb *)
@@ -41,6 +51,8 @@ UNUSED_SOCKET_API(void, tcp_recv, struct tcp_pcb *, tcp_recv_fn)
 UNUSED_SOCKET_API(void, tcp_sent, struct tcp_pcb *, tcp_sent_fn)
 UNUSED_SOCKET_API(void, tcp_poll, struct tcp_pcb *, tcp_poll_fn, u8_t)
 UNUSED_SOCKET_API(void, udp_remove, struct udp_pcb *)
+UNUSED_SOCKET_API(struct udp_pcb *, boaros_lwip_udp4_local_target_ro, struct netif *,
+    const struct ip_addr *, const struct ip_addr *, uint16_t, uint16_t)
 UNUSED_SOCKET_API(err_t, udp_send, struct udp_pcb *, struct pbuf *)
 UNUSED_SOCKET_API(err_t, udp_sendto, struct udp_pcb *, struct pbuf *, const ip_addr_t *, u16_t)
 UNUSED_SOCKET_API(struct pbuf *, pbuf_alloc, pbuf_layer, u16_t, pbuf_type)

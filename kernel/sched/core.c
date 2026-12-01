@@ -607,11 +607,13 @@ _Static_assert(KERNEL_STACK_BYTES + BOAROS_PAGE_SIZE ==
     ((uint32_t)(ARCH_KERNEL_STACK_WINDOW_SIZE / ARCH_KERNEL_STACK_SLOT_SIZE))
 #define KERNEL_STACK_SLOT_WORDS ((KERNEL_STACK_SLOT_COUNT + 63U) / 64U)
 #define KERNEL_STACK_ALIAS_PAGES (BOAROS_PAGE_SIZE / sizeof(uint64_t))
+#define KERNEL_STACK_SLOT_PAGES (KERNEL_STACK_PAGES + 1U)
+#define KERNEL_STACK_SLOT_INVERSE (KERNEL_STACK_PAGES == 4 ? \
+    (2 * KERNEL_STACK_ALIAS_PAGES + 1) / 5 : (KERNEL_STACK_ALIAS_PAGES + 1) / 3)
 _Static_assert(KERNEL_STACK_ALIAS_PAGES > 1 &&
-                   (KERNEL_STACK_ALIAS_PAGES + 1) % 3 == 0 &&
-                   ARCH_KERNEL_STACK_SLOT_SIZE == 3 * BOAROS_PAGE_SIZE &&
+                   KERNEL_STACK_SLOT_INVERSE * KERNEL_STACK_SLOT_PAGES % KERNEL_STACK_ALIAS_PAGES == 1 &&
                    (ARCH_KERNEL_STACK_WINDOW_BASE / BOAROS_PAGE_SIZE) % KERNEL_STACK_ALIAS_PAGES == 0,
-               "stack aliases require an aligned three-page slot geometry");
+               "stack aliases require an aligned window and invertible slot stride");
 static uint64_t kernel_stack_slot_bitmap[KERNEL_STACK_SLOT_WORDS];
 static struct kernel_raw_lock kernel_stack_slot_lock = {
     .rank = KERNEL_RAW_RANK_MM, .initialized = KERNEL_RAW_INITIALIZED,
@@ -639,9 +641,9 @@ static int kernel_stack_slot_acquire(uint64_t stack_address, uint64_t *window_ad
 {
     KERNEL_RAW_SCOPE(guard, &kernel_stack_slot_lock);
     /* 线性槽号曾让热栈与ext4对象反复争用QEMU soft-TLB同一槽；
-     * 按物理栈页号分散别名。3的模逆元为(N+1)/3，无同色空槽仍用全容量。 */
+     * 按物理栈页号及槽距的模逆元分散别名，无同色空槽仍用全容量。 */
     uint32_t selected = (uint32_t)(((stack_address / BOAROS_PAGE_SIZE - 1) *
-        ((KERNEL_STACK_ALIAS_PAGES + 1) / 3)) & (KERNEL_STACK_ALIAS_PAGES - 1));
+        KERNEL_STACK_SLOT_INVERSE) & (KERNEL_STACK_ALIAS_PAGES - 1));
     for (; selected < KERNEL_STACK_SLOT_COUNT; selected += KERNEL_STACK_ALIAS_PAGES) {
         if (!(kernel_stack_slot_bitmap[selected / 64U] & (UINT64_C(1) << (selected % 64U))))
             goto found;
@@ -795,7 +797,7 @@ enum kernel_scheduler_status map_task_stack(struct kernel_task *thread)
         stack_va = window + BOAROS_PAGE_SIZE;
 #if !defined(BOAROS_ARCH_LOONGARCH)
         map_status = arch_mmu_kernel_window_map_pages(scheduler.allocator, stack_va,
-                                                      stack_address, 2);
+                                                      stack_address, KERNEL_STACK_PAGES);
 #else
         map_status = arch_mmu_kernel_window_map(scheduler.allocator,
                                                   stack_va, stack_address);

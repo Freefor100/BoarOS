@@ -412,19 +412,39 @@ boaros_lwip_tcp_cork_due(unsigned budget)
 _Static_assert(sizeof(tcpwnd_size_t) == sizeof(u32_t), "TCP send budget needs a 32-bit counter");
 static u32_t tcp_send_growth_charged;
 
+static u32_t
+tcp_auto_send_max(const struct tcp_pcb *pcb)
+{
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && defined(BOAROS_LWIP_TCP_AUTO_LOOPBACK_SEND_MAX)
+  if (pcb->boaros_loopback) return BOAROS_LWIP_TCP_AUTO_LOOPBACK_SEND_MAX;
+#else
+  LWIP_UNUSED_ARG(pcb);
+#endif
+  return BOAROS_LWIP_TCP_AUTO_SEND_MAX;
+}
+
 int
 boaros_lwip_tcp_grow_send_buffer(struct tcp_pcb *pcb)
 {
   u32_t limit = tcp_sndbuf_limit(pcb);
-  if (limit >= BOAROS_LWIP_TCP_AUTO_SEND_MAX || STATS_GET(mem.used) >= MEM_SIZE * 3U / 4U) {
+  u32_t max_send = tcp_auto_send_max(pcb);
+  if (pcb->boaros_sndbuf_user || limit >= max_send ||
+      STATS_GET(mem.used) >= MEM_SIZE * 3U / 4U) {
     return 0;
   }
-  /* Additional allowance never claims more than a share of the protocol
-   * heap. The ordinary payload allocator still charges actual allocations. */
-  u32_t increase = LWIP_MIN(limit / 2U, BOAROS_LWIP_TCP_AUTO_SEND_MAX - limit);
+  /* Additional allowance never claims more than a bounded share of total
+   * send capacity. The ordinary payload allocator still charges real storage. */
+  u32_t increase = LWIP_MIN(limit, max_send - limit);
+  u32_t global_cap = LWIP_MIN(MEM_SIZE / 2U, (BOAROS_LWIP_TCP_AUTO_SEND_MAX * 3U) / 2U);
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && defined(BOAROS_LWIP_TCP_AUTO_LOOPBACK_SEND_MAX)
+  if (pcb->boaros_loopback) global_cap = LWIP_MAX(global_cap, MEM_SIZE);
+#endif
   u32_t charged = __atomic_load_n(&tcp_send_growth_charged, __ATOMIC_RELAXED);
   do {
-    if (increase > MEM_SIZE / 4U || charged > MEM_SIZE / 4U - increase) return 0;
+    if (charged >= global_cap) return 0;
+    u32_t avail = global_cap - charged;
+    if (increase > avail) increase = avail;
+    if (!increase) return 0;
   } while (!__atomic_compare_exchange_n(&tcp_send_growth_charged, &charged, charged + increase, 0,
                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED));
   pcb->boaros_sndbuf_extra += increase;
@@ -450,6 +470,47 @@ boaros_lwip_tcp_shrink_send_buffer(struct tcp_pcb *pcb)
   pcb->snd_buf -= pcb->boaros_sndbuf_extra;
   tcp_release_send_allowance(pcb);
 }
+
+void
+boaros_lwip_tcp_set_send_limit(struct tcp_pcb *pcb, u32_t limit)
+{
+  LWIP_ASSERT_CORE_LOCKED();
+  if (pcb->state == LISTEN) {
+    pcb->boaros_sndbuf_user = limit;
+    return;
+  }
+  u32_t outstanding = tcp_sndbuf_limit(pcb) - pcb->snd_buf;
+  pcb->boaros_sndbuf_user = limit;
+  pcb->boaros_sndbuf_capacity = LWIP_MAX(outstanding, limit);
+  pcb->snd_buf = pcb->boaros_sndbuf_capacity - outstanding;
+  tcp_release_send_allowance(pcb);
+}
+#endif
+
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && defined(BOAROS_LWIP_TCP_AUTO_RECV_MAX)
+static u32_t tcp_recv_growth_charged;
+
+static u32_t
+tcp_rcv_scale_max(const struct tcp_pcb *pcb)
+{
+#if LWIP_WND_SCALE
+  if (pcb->flags & TF_WND_SCALE) return (u32_t)0xffffU << pcb->rcv_scale;
+#else
+  LWIP_UNUSED_ARG(pcb);
+#endif
+  return 0xffffU;
+}
+
+static void
+tcp_trim_receive_charge(struct tcp_pcb *pcb, u32_t keep)
+{
+  u32_t extra = pcb->boaros_rcvbuf_charge - keep;
+  if (extra) {
+    u32_t charged = __atomic_fetch_sub(&tcp_recv_growth_charged, extra, __ATOMIC_RELAXED);
+    LWIP_ASSERT("TCP receive allowance is charged", charged >= extra);
+    pcb->boaros_rcvbuf_charge = keep;
+  }
+}
 #endif
 
 /** Free a tcp pcb */
@@ -460,6 +521,9 @@ tcp_free(struct tcp_pcb *pcb)
   LWIP_ASSERT("tcp_free: pending cork deadline", !pcb->boaros_cork_pending);
 #ifdef BOAROS_LWIP_TCP_AUTO_SEND_MAX
   tcp_release_send_allowance(pcb);
+#endif
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && defined(BOAROS_LWIP_TCP_AUTO_RECV_MAX)
+  tcp_trim_receive_charge(pcb, 0);
 #endif
 #if BOAROS_LWIP_TCP_WRITEV
   boaros_lwip_pbuf_retire_tcp_storage(pcb);
@@ -1175,6 +1239,7 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   lpcb->local_port = pcb->local_port;
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
   lpcb->boaros_rcv_limit = pcb->boaros_rcv_limit;
+  lpcb->boaros_sndbuf_user = pcb->boaros_sndbuf_user;
 #endif
   tcp_set_state(lpcb, LISTEN);
   lpcb->prio = pcb->prio;
@@ -1237,8 +1302,17 @@ done:
 static tcpwnd_size_t
 tcp_receive_target(const struct tcp_pcb *pcb)
 {
-  return (tcpwnd_size_t)(pcb->boaros_rcv_limit ? pcb->boaros_rcv_limit :
-                         tcp_default_rcv_wnd_limit(pcb));
+  u32_t target = pcb->boaros_rcv_limit ? pcb->boaros_rcv_limit :
+                 (tcp_default_rcv_wnd_limit(pcb)
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+                  + pcb->boaros_rcvbuf_extra
+#endif
+                 );
+#if defined(BOAROS_LWIP_TCP_AUTO_RECV_MAX)
+  u32_t wire_max = tcp_rcv_scale_max(pcb);
+  if (target > wire_max) target = wire_max;
+#endif
+  return (tcpwnd_size_t)target;
 }
 
 static void
@@ -1253,17 +1327,96 @@ tcp_receive_capacity(struct tcp_pcb *pcb)
   promised = TCP_SEQ_GT(pcb->rcv_ann_right_edge, pcb->rcv_nxt) ?
              pcb->rcv_ann_right_edge - pcb->rcv_nxt : 0;
   capacity = LWIP_MAX(target, consumed + promised);
+#if defined(BOAROS_LWIP_TCP_AUTO_RECV_MAX)
+  LWIP_ASSERT("bounded receive capacity", capacity <= tcp_rcv_scale_max(pcb));
+#else
   LWIP_ASSERT("bounded receive capacity", capacity <= 0xffff);
+#endif
   pcb->boaros_rcv_capacity = (tcpwnd_size_t)capacity;
   pcb->rcv_wnd = (tcpwnd_size_t)(capacity - consumed);
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+  /* Space already promised to the peer remains charged during shrink. */
+  u32_t retain = pcb->boaros_rcvbuf_extra + capacity - target;
+  tcp_trim_receive_charge(pcb, LWIP_MIN(retain, pcb->boaros_rcvbuf_charge));
+#endif
 }
+
+void
+boaros_lwip_tcp_refresh_receive_capacity(struct tcp_pcb *pcb)
+{
+  tcp_receive_capacity(pcb);
+}
+
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+int
+boaros_lwip_tcp_grow_receive_window(struct tcp_pcb *pcb)
+{
+  LWIP_ASSERT_CORE_LOCKED();
+  if (!pcb || pcb->boaros_rcv_limit || pcb->state < ESTABLISHED || pcb->state >= TIME_WAIT)
+    return 0;
+  if (pcb->boaros_rcvbuf_charge != pcb->boaros_rcvbuf_extra) return 0;
+#if LWIP_WND_SCALE
+  if (!(pcb->flags & TF_WND_SCALE)) return 0;
+  u32_t step_align = 1U << pcb->rcv_scale;
+#else
+  return 0;
+#endif
+  u32_t max_rcv = pcb->boaros_loopback ? BOAROS_LWIP_TCP_AUTO_LOOPBACK_RECV_MAX :
+                                         BOAROS_LWIP_TCP_AUTO_RECV_MAX;
+  u32_t wire_max = tcp_rcv_scale_max(pcb);
+  if (max_rcv > wire_max) max_rcv = wire_max;
+  u32_t limit = tcp_default_rcv_wnd_limit(pcb) + pcb->boaros_rcvbuf_extra;
+  if (limit >= max_rcv) return 0;
+  if (pcb->boaros_loopback) {
+    if (STATS_GET(mem.used) >= (MEM_SIZE * 3U) / 4U) return 0;
+  } else {
+    if (MEMP_STATS_GET(used, MEMP_PBUF_POOL) >= (PBUF_POOL_SIZE * 3U) / 4U) return 0;
+  }
+  u32_t increase = LWIP_MIN(limit, max_rcv - limit);
+  increase &= ~(step_align - 1U);
+  if (!increase) return 0;
+  const u32_t global_cap = 2U * 1024U * 1024U;
+  u32_t charged = __atomic_load_n(&tcp_recv_growth_charged, __ATOMIC_RELAXED);
+  do {
+    if (charged >= global_cap) return 0;
+    u32_t avail = (global_cap - charged) & ~(step_align - 1U);
+    if (increase > avail) increase = avail;
+    if (!increase) return 0;
+  } while (!__atomic_compare_exchange_n(&tcp_recv_growth_charged, &charged, charged + increase, 0,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  pcb->boaros_rcvbuf_extra += increase;
+  pcb->boaros_rcvbuf_charge += increase;
+  tcp_receive_capacity(pcb);
+  tcp_ack_now(pcb);
+  return 1;
+}
+
+void
+boaros_lwip_tcp_shrink_receive_window(struct tcp_pcb *pcb)
+{
+  LWIP_ASSERT_CORE_LOCKED();
+  if (!pcb || !pcb->boaros_rcvbuf_extra) return;
+  pcb->boaros_rcvbuf_extra = 0;
+  if (pcb->state != LISTEN && pcb->state != CLOSED) {
+    tcp_receive_capacity(pcb);
+    (void)tcp_update_rcv_ann_wnd(pcb);
+  }
+}
+#endif
 
 void
 tcp_set_receive_limit(struct tcp_pcb *pcb, u32_t bytes)
 {
   LWIP_ASSERT_CORE_LOCKED();
   LWIP_ASSERT("receive policy pcb", pcb != NULL);
+#if defined(BOAROS_LWIP_TCP_AUTO_RECV_MAX)
+  u32_t limit_cap = (pcb->state == LISTEN || pcb->state == CLOSED || pcb->state == SYN_SENT) ?
+                    ((u32_t)0xffffU << TCP_RCV_SCALE) : tcp_rcv_scale_max(pcb);
+  pcb->boaros_rcv_limit = LWIP_MIN(bytes, limit_cap);
+  if (pcb->state != LISTEN) pcb->boaros_rcvbuf_extra = 0;
+#else
   pcb->boaros_rcv_limit = LWIP_MIN(bytes, 0xffffU);
+#endif
   if (pcb->state == LISTEN || pcb->state == CLOSED) return;
   tcp_receive_capacity(pcb);
   if (TCP_SEQ_GT(pcb->rcv_nxt + pcb->rcv_wnd, pcb->rcv_ann_right_edge)) {
@@ -2635,6 +2788,10 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
       tcp_release_send_allowance(pcb);
     }
 #endif
+#if defined(BOAROS_LWIP_LOOPBACK_MSS) && defined(BOAROS_LWIP_TCP_AUTO_RECV_MAX)
+    pcb->boaros_rcvbuf_extra = 0;
+    tcp_trim_receive_charge(pcb, 0);
+#endif
 #if TCP_OVERSIZE
     pcb->unsent_oversize = 0;
 #endif /* TCP_OVERSIZE */
@@ -2727,6 +2884,7 @@ tcp_set_connection_limits(struct tcp_pcb *pcb, struct netif *netif)
                        ip_addr_isloopback(&pcb->remote_ip);
   pcb->boaros_rcv_capacity = TCPWND_MIN16(tcp_receive_target(pcb));
   pcb->rcv_wnd = pcb->rcv_ann_wnd = pcb->boaros_rcv_capacity;
+  pcb->boaros_sndbuf_capacity = pcb->boaros_sndbuf_user;
   pcb->snd_buf = pcb->ssthresh = tcp_sndbuf_limit(pcb);
 }
 #endif

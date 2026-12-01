@@ -155,7 +155,6 @@ tcp_route(const struct tcp_pcb *pcb, const ip_addr_t *src, const ip_addr_t *dst)
   }
 }
 
-#if BOAROS_USER_SMP
 static int
 tcp_path4_current(const struct tcp_pcb *pcb)
 {
@@ -166,17 +165,14 @@ tcp_path4_current(const struct tcp_pcb *pcb)
          ip4_addr_eq(&path->source, ip_2_ip4(&pcb->local_ip)) &&
          ip4_addr_eq(&path->destination, ip_2_ip4(&pcb->remote_ip));
 }
-#endif
 
 static struct netif *
 tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
 {
-#if BOAROS_USER_SMP
   if (tcp_path4_current(pcb)) {
     if (ipv4_mtu) *ipv4_mtu = pcb->boaros_path4.mtu;
     return pcb->boaros_path4.interface;
   }
-#endif
   BOAROS_LWIP_IP_SCOPE(ip);
   struct netif *netif = tcp_route(pcb, &pcb->local_ip, &pcb->remote_ip);
   if (!netif) {
@@ -192,11 +188,14 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
     }
     ip_addr_copy(pcb->local_ip, *source);
   }
-#if BOAROS_USER_SMP
   pcb->boaros_path4.generation = 0;
-  if ((pcb->boaros_owner || !boaros_lwip_parallel_enabled()) &&
+  if ((
+#ifdef BOAROS_LWIP_TCP_CONTEXT
+       pcb->boaros_owner ||
+#endif
+       !boaros_lwip_parallel_enabled()) &&
       IP_IS_V4(&pcb->local_ip) && IP_IS_V4(&pcb->remote_ip)) {
-    if (pcb->boaros_owner && pcb->boaros_loopback && netif == netif_get_loopif() && !netif->mtu) {
+    if (pcb->boaros_loopback && netif == netif_get_loopif() && !netif->mtu) {
       /* An internal route needs no link addresses. Zero MTU distinguishes
        * this route snapshot from a resolved Ethernet transmit path. */
       pcb->boaros_path4 = (struct boaros_ipv4_path) {
@@ -210,7 +209,6 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
                                IP_PROTO_TCP);
     }
   }
-#endif
   return netif;
 }
 
@@ -220,16 +218,12 @@ tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
               const ip_addr_t *src, const ip_addr_t *dst, u16_t ipv4_mtu, u16_t *path_mtu,
               struct netif **batch)
 {
-#if BOAROS_USER_SMP
   int route_only = pcb && pcb->boaros_path4.generation && !pcb->boaros_path4.mtu &&
                    pcb->boaros_path4.interface == netif;
-#endif
 #ifdef BOAROS_LWIP_TCP_CONTEXT
   int local_result;
   if (boaros_lwip_parallel_enabled() && pcb && pcb->boaros_owner &&
-#if BOAROS_USER_SMP
       (!route_only || tcp_path4_current(pcb)) &&
-#endif
       boaros_lwip_tcp_local_output(pcb, p, netif, src, dst, &local_result)) {
 #ifdef BOAROS_LWIP_TCP_INFO
     if (local_result == ERR_OK && pcb->state != LISTEN) {
@@ -250,12 +244,10 @@ tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
   }
 #endif
   BOAROS_LWIP_IP_SCOPE(ip);
-#if BOAROS_USER_SMP
   /* A packet prepared for lo may omit the TCP checksum. A route change
    * cannot send that packet to an Ethernet interface. */
   if (route_only && !tcp_path4_current(pcb) && tcp_route(pcb, src, dst) != netif)
     return ERR_RTE;
-#endif
   int more = batch && netif->boaros_link_flush;
   int split = more;
 #if BOAROS_USER_SMP
@@ -419,7 +411,7 @@ tcp_create_segment(const struct tcp_pcb *pcb, struct pbuf *p, u8_t hdrflags, u32
 static struct pbuf *
 tcp_pbuf_prealloc(pbuf_layer layer, u16_t length, u16_t max_length,
                   u16_t *oversize, struct tcp_pcb *pcb, u8_t apiflags,
-                  u8_t first_seg, int pair, u16_t end)
+                  u8_t first_seg, int pair, u32_t end)
 {
   struct pbuf *p;
   u16_t alloc = length;
@@ -543,7 +535,15 @@ tcp_write_cursor_copy(struct tcp_write_cursor *input, void *dst, u16_t len
   while (len) {
     if (!input->left) tcp_write_cursor_refill(input);
     u16_t take = (u16_t)LWIP_MIN(input->left, len);
+#if TCP_CHECKSUM_ON_COPY
+    if (chksum) {
+      TCP_DATA_COPY2(out, input->data, take, chksum, swapped);
+    } else {
+      MEMCPY(out, input->data, take);
+    }
+#else
     TCP_DATA_COPY2(out, input->data, take, chksum, swapped);
+#endif
     input->data += take;
     input->left -= take;
     out += take;
@@ -571,11 +571,15 @@ tcp_write_cursor_copy(struct tcp_write_cursor *input, void *dst, u16_t len
 static struct tcp_seg *
 tcp_copy_segment(struct tcp_pcb *pcb, u16_t length, u16_t maximum,
                  u16_t *oversize, u8_t optlen, u8_t optflags, u8_t apiflags,
-                 u8_t first, struct tcp_write_cursor *vector, const void *source, int pair, u16_t end)
+                 u8_t first, struct tcp_write_cursor *vector, const void *source, int pair, u32_t end,
+                 int do_chksum)
 {
 #if !TCP_OVERSIZE
   LWIP_UNUSED_ARG(pcb); LWIP_UNUSED_ARG(maximum); LWIP_UNUSED_ARG(oversize);
   LWIP_UNUSED_ARG(apiflags); LWIP_UNUSED_ARG(first);
+#endif
+#if !TCP_CHECKSUM_ON_COPY
+  LWIP_UNUSED_ARG(do_chksum);
 #endif
   LWIP_UNUSED_ARG(pair); LWIP_UNUSED_ARG(end);
 #if BOAROS_COST_DIAGNOSTICS
@@ -598,10 +602,18 @@ tcp_copy_segment(struct tcp_pcb *pcb, u16_t length, u16_t maximum,
     kernel_cost_add_tag(allocation, COST_NETWORK_SEGMENT_ALLOC_TICKS, kernel_cost_clock() - started);
 #endif
   if (!seg) return NULL;
+#if TCP_CHECKSUM_ON_COPY
+  if (do_chksum) {
+    if (vector) TCP_COPY_CURSOR(vector, destination, length, &seg->chksum, &seg->chksum_swapped);
+    else TCP_DATA_COPY(destination, source, length, seg);
+    seg->flags |= TF_SEG_DATA_CHECKSUMMED;
+  } else {
+    if (vector) TCP_COPY_CURSOR(vector, destination, length, NULL, NULL);
+    else MEMCPY(destination, source, length);
+  }
+#else
   if (vector) TCP_COPY_CURSOR(vector, destination, length, &seg->chksum, &seg->chksum_swapped);
   else TCP_DATA_COPY(destination, source, length, seg);
-#if TCP_CHECKSUM_ON_COPY
-  seg->flags |= TF_SEG_DATA_CHECKSUMMED;
 #endif
   return seg;
 }
@@ -621,7 +633,7 @@ tcp_write_mss(const struct tcp_pcb *pcb)
  * @return ERR_OK if tcp_write is allowed to proceed, another err_t otherwise
  */
 static err_t
-tcp_write_checks(struct tcp_pcb *pcb, u16_t len)
+tcp_write_checks(struct tcp_pcb *pcb, u32_t len)
 {
   LWIP_ASSERT("tcp_write_checks: invalid pcb", pcb != NULL);
 
@@ -717,12 +729,12 @@ tcp_unsent_append(struct tcp_pcb *pcb, struct tcp_seg *head, struct tcp_seg *tai
  * @return ERR_OK if enqueued, another err_t on error
  */
 static err_t
-tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
-    struct tcp_write_cursor *vector, u16_t *written)
+tcp_write_common(struct tcp_pcb *pcb, const void *arg, u32_t len, u8_t apiflags,
+    struct tcp_write_cursor *vector, u32_t *written)
 {
   struct pbuf *concat_p = NULL;
   struct tcp_seg *last_unsent = NULL, *seg = NULL, *prev_seg = NULL, *queue = NULL;
-  u16_t pos = 0; /* position in 'arg' data */
+  u32_t pos = 0; /* position in 'arg' data */
   u16_t queuelen;
   u8_t optlen;
   u8_t optflags = 0;
@@ -838,7 +850,7 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
     if (oversize > 0) {
       LWIP_ASSERT("inconsistent oversize vs. space", oversize <= space);
       seg = last_unsent;
-      oversize_used = LWIP_MIN(space, LWIP_MIN(oversize, len));
+      oversize_used = (u16_t)LWIP_MIN((u32_t)space, LWIP_MIN((u32_t)oversize, len));
       pos += oversize_used;
       if (vector) tcp_write_cursor_skip(vector, oversize_used);
       oversize -= oversize_used;
@@ -865,7 +877,7 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
      * oversize info is lost.
      */
     if ((pos < len) && (space > 0) && (last_unsent->len > 0)) {
-      u16_t seglen = LWIP_MIN(space, len - pos);
+      u16_t seglen = (u16_t)LWIP_MIN((u32_t)space, len - pos);
       seg = last_unsent;
 
       /* Create a pbuf with a copy or reference to seglen bytes. We
@@ -882,13 +894,27 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
 #if TCP_OVERSIZE_DBGCHECK
         oversize_add = oversize;
 #endif /* TCP_OVERSIZE_DBGCHECK */
+#if TCP_CHECKSUM_ON_COPY
+        if (!pcb->boaros_loopback && (last_unsent->flags & TF_SEG_DATA_CHECKSUMMED)) {
+          if (vector) {
+            TCP_COPY_CURSOR(vector, concat_p->payload, seglen, &concat_chksum, &concat_chksum_swapped);
+          } else {
+            TCP_DATA_COPY2(concat_p->payload, (const u8_t *)arg + pos, seglen, &concat_chksum, &concat_chksum_swapped);
+          }
+          concat_chksummed += seglen;
+        } else {
+          if (vector) {
+            TCP_COPY_CURSOR(vector, concat_p->payload, seglen, NULL, NULL);
+          } else {
+            MEMCPY(concat_p->payload, (const u8_t *)arg + pos, seglen);
+          }
+        }
+#else /* TCP_CHECKSUM_ON_COPY */
         if (vector) {
           TCP_COPY_CURSOR(vector, concat_p->payload, seglen, &concat_chksum, &concat_chksum_swapped);
         } else {
           TCP_DATA_COPY2(concat_p->payload, (const u8_t *)arg + pos, seglen, &concat_chksum, &concat_chksum_swapped);
         }
-#if TCP_CHECKSUM_ON_COPY
-        concat_chksummed += seglen;
 #endif /* TCP_CHECKSUM_ON_COPY */
         queuelen += pbuf_clen(concat_p);
       } else {
@@ -911,10 +937,12 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
           queuelen += pbuf_clen(concat_p);
         }
 #if TCP_CHECKSUM_ON_COPY
-        /* calculate the checksum of nocopy-data */
-        tcp_seg_add_chksum(~inet_chksum((const u8_t *)arg + pos, seglen), seglen,
-                           &concat_chksum, &concat_chksum_swapped);
-        concat_chksummed += seglen;
+        if (!pcb->boaros_loopback && (last_unsent->flags & TF_SEG_DATA_CHECKSUMMED)) {
+          /* calculate the checksum of nocopy-data */
+          tcp_seg_add_chksum(~inet_chksum((const u8_t *)arg + pos, seglen), seglen,
+                             &concat_chksum, &concat_chksum_swapped);
+          concat_chksummed += seglen;
+        }
 #endif /* TCP_CHECKSUM_ON_COPY */
       }
 
@@ -935,9 +963,9 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
    * variable, ready to be appended to pcb->unsent.
    */
   while (pos < len) {
-    u16_t left = len - pos;
+    u32_t left = len - pos;
     u16_t max_len = mss_local - optlen;
-    u16_t seglen = LWIP_MIN(left, max_len);
+    u16_t seglen = (u16_t)LWIP_MIN(left, (u32_t)max_len);
     u16_t next_queuelen;
 #if TCP_OVERSIZE
     u16_t next_oversize = 0;
@@ -962,7 +990,8 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
                              NULL,
 #endif
                              optlen, optflags, apiflags, queue == NULL, vector,
-                             vector ? NULL : (const u8_t *)arg + pos, pair, (u16_t)(pos + seglen));
+                             vector ? NULL : (const u8_t *)arg + pos, pair, pos + seglen,
+                             !pcb->boaros_loopback);
       if (!seg) goto memerr;
       tcp_segment_header(seg, pcb, 0, pcb->snd_lbb + pos, optlen);
     } else {
@@ -980,11 +1009,13 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
         goto memerr;
       }
 #if TCP_CHECKSUM_ON_COPY
-      /* calculate the checksum of nocopy-data */
-      chksum = ~inet_chksum((const u8_t *)arg + pos, seglen);
-      if (seglen & 1) {
-        chksum_swapped = 1;
-        chksum = SWAP_BYTES_IN_WORD(chksum);
+      if (!pcb->boaros_loopback) {
+        /* calculate the checksum of nocopy-data */
+        chksum = ~inet_chksum((const u8_t *)arg + pos, seglen);
+        if (seglen & 1) {
+          chksum_swapped = 1;
+          chksum = SWAP_BYTES_IN_WORD(chksum);
+        }
       }
 #endif /* TCP_CHECKSUM_ON_COPY */
       /* reference the non-volatile payload data */
@@ -1007,9 +1038,11 @@ tcp_write_common(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags,
       }
       if ((seg = tcp_create_segment(pcb, p, 0, pcb->snd_lbb + pos, optflags)) == NULL) goto memerr;
 #if TCP_CHECKSUM_ON_COPY
-      seg->chksum = chksum;
-      seg->chksum_swapped = chksum_swapped;
-      seg->flags |= TF_SEG_DATA_CHECKSUMMED;
+      if (!pcb->boaros_loopback) {
+        seg->chksum = chksum;
+        seg->chksum_swapped = chksum_swapped;
+        seg->flags |= TF_SEG_DATA_CHECKSUMMED;
+      }
 #endif
     }
     queuelen = next_queuelen;
@@ -1061,14 +1094,28 @@ commit:
       p->tot_len += oversize_used;
       if (p->next == NULL) {
         void *dst = (u8_t *)p->payload + p->len;
+#if TCP_CHECKSUM_ON_COPY
+        if (!pcb->boaros_loopback && (last_unsent->flags & TF_SEG_DATA_CHECKSUMMED)) {
+          if (vector) {
+            TCP_COPY_CURSOR(&initial, dst, oversize_used, &last_unsent->chksum, &last_unsent->chksum_swapped);
+          } else {
+            TCP_DATA_COPY(dst, arg, oversize_used, last_unsent);
+          }
+        } else {
+          if (vector) {
+            TCP_COPY_CURSOR(&initial, dst, oversize_used, NULL, NULL);
+          } else {
+            MEMCPY(dst, arg, oversize_used);
+          }
+          last_unsent->flags &= (u8_t)~TF_SEG_DATA_CHECKSUMMED;
+        }
+#else
         if (vector) {
           TCP_COPY_CURSOR(&initial, dst, oversize_used, &last_unsent->chksum, &last_unsent->chksum_swapped);
-#if TCP_CHECKSUM_ON_COPY
-          last_unsent->flags |= TF_SEG_DATA_CHECKSUMMED;
-#endif
         } else {
           TCP_DATA_COPY(dst, arg, oversize_used, last_unsent);
         }
+#endif
         p->len += oversize_used;
       }
     }
@@ -1114,6 +1161,8 @@ commit:
     tcp_seg_add_chksum(concat_chksum, concat_chksummed, &last_unsent->chksum,
                        &last_unsent->chksum_swapped);
     last_unsent->flags |= TF_SEG_DATA_CHECKSUMMED;
+  } else if (concat_p != NULL || extendlen > 0) {
+    last_unsent->flags &= (u8_t)~TF_SEG_DATA_CHECKSUMMED;
   }
 #endif /* TCP_CHECKSUM_ON_COPY */
 
@@ -1171,15 +1220,28 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
 
 #ifdef BOAROS_LWIP_TCP_WRITEV
 err_t
-boaros_lwip_tcp_writev(struct tcp_pcb *pcb,
+boaros_lwip_tcp_writev32(struct tcp_pcb *pcb,
     const struct kernel_socket_write_segment *segments, unsigned count,
-    u16_t len, u8_t apiflags, u16_t *written)
+    u32_t len, u8_t apiflags, u32_t *written)
 {
   LWIP_ERROR("tcp_writev: missing byte count", written != NULL, return ERR_ARG;);
   *written = 0;
   LWIP_ERROR("tcp_writev: empty input", segments && count && len, return ERR_ARG;);
   struct tcp_write_cursor input = {.next = segments, .end = segments + count};
   return tcp_write_common(pcb, NULL, len, apiflags | TCP_WRITE_FLAG_COPY, &input, written);
+}
+
+err_t
+boaros_lwip_tcp_writev(struct tcp_pcb *pcb,
+    const struct kernel_socket_write_segment *segments, unsigned count,
+    u16_t len, u8_t apiflags, u16_t *written)
+{
+  u32_t out = 0;
+  LWIP_ERROR("tcp_writev: missing byte count", written != NULL, return ERR_ARG;);
+  *written = 0;
+  err_t err = boaros_lwip_tcp_writev32(pcb, segments, count, len, apiflags, &out);
+  *written = (u16_t)out;
+  return err;
 }
 #ifdef BOAROS_LWIP_TCP_CONTEXT
 u16_t
@@ -1192,16 +1254,16 @@ boaros_lwip_tcp_detached_mss(const struct tcp_pcb *pcb)
 }
 
 err_t
-boaros_lwip_tcp_preparev(const struct kernel_socket_write_segment *segments,
-    unsigned count, u16_t len, u16_t mss, struct tcp_seg **owner)
+boaros_lwip_tcp_preparev_flags(const struct kernel_socket_write_segment *segments,
+    unsigned count, u32_t len, u16_t mss, int do_chksum, struct tcp_seg **owner)
 {
   LWIP_ASSERT("detached COPY: invalid input", segments && count && len && mss && owner && !*owner);
   struct tcp_write_cursor input = {.next = segments, .end = segments + count};
   while (len) {
-    u16_t take = LWIP_MIN(mss, len);
+    u16_t take = (u16_t)LWIP_MIN((u32_t)mss, len);
     u16_t unused = 0;
     struct tcp_seg *seg = tcp_copy_segment(NULL, take, take, &unused, 0, 0,
-        TCP_WRITE_FLAG_COPY, 0, &input, NULL, 0, 0);
+        TCP_WRITE_FLAG_COPY, 0, &input, NULL, 0, 0, do_chksum);
     if (!seg) return ERR_MEM;
     *owner = seg;
     owner = &seg->next;
@@ -1211,8 +1273,15 @@ boaros_lwip_tcp_preparev(const struct kernel_socket_write_segment *segments,
 }
 
 err_t
-boaros_lwip_tcp_publishv(struct tcp_pcb *pcb, struct tcp_seg **owner,
-                       u16_t limit, u8_t apiflags, u16_t *written)
+boaros_lwip_tcp_preparev(const struct kernel_socket_write_segment *segments,
+    unsigned count, u16_t len, u16_t mss, struct tcp_seg **owner)
+{
+  return boaros_lwip_tcp_preparev_flags(segments, count, len, mss, 1, owner);
+}
+
+err_t
+boaros_lwip_tcp_publishv32(struct tcp_pcb *pcb, struct tcp_seg **owner,
+                         u32_t limit, u8_t apiflags, u32_t *written)
 {
   LWIP_ASSERT("detached COPY: invalid owner", owner && *owner && limit && written);
   *written = 0;
@@ -1244,6 +1313,18 @@ boaros_lwip_tcp_publishv(struct tcp_pcb *pcb, struct tcp_seg **owner,
   pcb->snd_buf -= *written;
   pcb->snd_queuelen = segments;
   return ERR_OK;
+}
+
+err_t
+boaros_lwip_tcp_publishv(struct tcp_pcb *pcb, struct tcp_seg **owner,
+                       u16_t limit, u8_t apiflags, u16_t *written)
+{
+  u32_t out = 0;
+  LWIP_ASSERT("detached COPY: invalid owner", written != NULL);
+  *written = 0;
+  err_t err = boaros_lwip_tcp_publishv32(pcb, owner, limit, apiflags, &out);
+  *written = (u16_t)out;
+  return err;
 }
 #endif /* BOAROS_LWIP_TCP_CONTEXT */
 #endif
@@ -1333,9 +1414,11 @@ tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split)
     goto memerr;
   }
 #if TCP_CHECKSUM_ON_COPY
-  /* calculate the checksum on remainder data */
-  tcp_seg_add_chksum(~inet_chksum((const u8_t *)p->payload + optlen, remainder), remainder,
-                     &chksum, &chksum_swapped);
+  if (!pcb->boaros_loopback) {
+    /* calculate the checksum on remainder data */
+    tcp_seg_add_chksum(~inet_chksum((const u8_t *)p->payload + optlen, remainder), remainder,
+                       &chksum, &chksum_swapped);
+  }
 #endif /* TCP_CHECKSUM_ON_COPY */
 
   /* Options are created when calling tcp_output() */
@@ -1368,9 +1451,11 @@ tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split)
   useg->boaros_sent_bytes = LWIP_MIN(useg->boaros_sent_bytes, split);
 #endif
 #if TCP_CHECKSUM_ON_COPY
-  seg->chksum = chksum;
-  seg->chksum_swapped = chksum_swapped;
-  seg->flags |= TF_SEG_DATA_CHECKSUMMED;
+  if (!pcb->boaros_loopback) {
+    seg->chksum = chksum;
+    seg->chksum_swapped = chksum_swapped;
+    seg->flags |= TF_SEG_DATA_CHECKSUMMED;
+  }
 #endif /* TCP_CHECKSUM_ON_COPY */
 
   /* Remove this segment from the queue since trimming it may free pbufs */
@@ -1393,19 +1478,24 @@ tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split)
   /* The checksum on the split segment is now incorrect. We need to re-run it over the split */
   useg->chksum = 0;
   useg->chksum_swapped = 0;
-  q = useg->p;
-  offset = q->tot_len - useg->len; /* Offset due to exposed headers */
+  if (!pcb->boaros_loopback) {
+    q = useg->p;
+    offset = q->tot_len - useg->len; /* Offset due to exposed headers */
 
-  /* Advance to the pbuf where the offset ends */
-  while (q != NULL && offset > q->len) {
-    offset -= q->len;
-    q = q->next;
-  }
-  LWIP_ASSERT("Found start of payload pbuf", q != NULL);
-  /* Checksum the first payload pbuf accounting for offset, then other pbufs are all payload */
-  for (; q != NULL; offset = 0, q = q->next) {
-    tcp_seg_add_chksum(~inet_chksum((const u8_t *)q->payload + offset, q->len - offset), q->len - offset,
-                       &useg->chksum, &useg->chksum_swapped);
+    /* Advance to the pbuf where the offset ends */
+    while (q != NULL && offset > q->len) {
+      offset -= q->len;
+      q = q->next;
+    }
+    LWIP_ASSERT("Found start of payload pbuf", q != NULL);
+    /* Checksum the first payload pbuf accounting for offset, then other pbufs are all payload */
+    for (; q != NULL; offset = 0, q = q->next) {
+      tcp_seg_add_chksum(~inet_chksum((const u8_t *)q->payload + offset, q->len - offset), q->len - offset,
+                         &useg->chksum, &useg->chksum_swapped);
+    }
+    useg->flags |= TF_SEG_DATA_CHECKSUMMED;
+  } else {
+    useg->flags &= (u8_t)~TF_SEG_DATA_CHECKSUMMED;
   }
 #endif /* TCP_CHECKSUM_ON_COPY */
 
@@ -2009,14 +2099,20 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
   if (seg->flags & TF_SEG_OPTS_WND_SCALE) {
     /* The Window field in a SYN segment itself (the only type where we send
        the window scale option) is never scaled. */
-    seg->tcphdr->wnd = lwip_htons(TCPWND_MIN16(pcb->rcv_ann_wnd));
-  } else
-#endif /* LWIP_WND_SCALE */
-  {
-    seg->tcphdr->wnd = lwip_htons(TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd)));
+    u16_t syn_wnd = TCPWND_MIN16(pcb->rcv_ann_wnd);
+    seg->tcphdr->wnd = lwip_htons(syn_wnd);
+    pcb->rcv_ann_right_edge = pcb->rcv_nxt + syn_wnd;
+  } else {
+    u16_t adv_wnd = TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd));
+    seg->tcphdr->wnd = lwip_htons(adv_wnd);
+    u32_t edge = pcb->rcv_nxt + ((u32_t)adv_wnd << pcb->rcv_scale);
+    if (TCP_SEQ_GT(edge, pcb->rcv_ann_right_edge))
+      pcb->rcv_ann_right_edge = edge;
   }
-
+#else /* LWIP_WND_SCALE */
+  seg->tcphdr->wnd = lwip_htons(TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd)));
   pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_ann_wnd;
+#endif /* LWIP_WND_SCALE */
 
   /* Add any requested options.  NB MSS option is only set on SYN
      packets, so ignore it here */
@@ -2097,35 +2193,36 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
 #if CHECKSUM_GEN_TCP
   IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_TCP) {
 #if TCP_CHECKSUM_ON_COPY
-    u32_t acc;
+    if ((seg->flags & TF_SEG_DATA_CHECKSUMMED) != 0 ||
+        seg->p->tot_len == TCPH_HDRLEN_BYTES(seg->tcphdr)) {
+      u32_t acc;
 #if TCP_CHECKSUM_ON_COPY_SANITY_CHECK
-    u16_t chksum_slow = ip_chksum_pseudo(seg->p, IP_PROTO_TCP,
-                                         seg->p->tot_len, &pcb->local_ip, &pcb->remote_ip);
+      u16_t chksum_slow = ip_chksum_pseudo(seg->p, IP_PROTO_TCP,
+                                           seg->p->tot_len, &pcb->local_ip, &pcb->remote_ip);
 #endif /* TCP_CHECKSUM_ON_COPY_SANITY_CHECK */
-    if ((seg->flags & TF_SEG_DATA_CHECKSUMMED) == 0) {
-      LWIP_ASSERT("data included but not checksummed",
-                  seg->p->tot_len == TCPH_HDRLEN_BYTES(seg->tcphdr));
-    }
-
-    /* rebuild TCP header checksum (TCP header changes for retransmissions!) */
-    acc = ip_chksum_pseudo_partial(seg->p, IP_PROTO_TCP,
-                                   seg->p->tot_len, TCPH_HDRLEN_BYTES(seg->tcphdr), &pcb->local_ip, &pcb->remote_ip);
-    /* add payload checksum */
-    if (seg->chksum_swapped) {
-      seg_chksum_was_swapped = 1;
-      seg->chksum = SWAP_BYTES_IN_WORD(seg->chksum);
-      seg->chksum_swapped = 0;
-    }
-    acc = (u16_t)~acc + seg->chksum;
-    seg->tcphdr->chksum = (u16_t)~FOLD_U32T(acc);
+      /* rebuild TCP header checksum (TCP header changes for retransmissions!) */
+      acc = ip_chksum_pseudo_partial(seg->p, IP_PROTO_TCP,
+                                     seg->p->tot_len, TCPH_HDRLEN_BYTES(seg->tcphdr), &pcb->local_ip, &pcb->remote_ip);
+      /* add payload checksum */
+      if (seg->chksum_swapped) {
+        seg_chksum_was_swapped = 1;
+        seg->chksum = SWAP_BYTES_IN_WORD(seg->chksum);
+        seg->chksum_swapped = 0;
+      }
+      acc = (u16_t)~acc + seg->chksum;
+      seg->tcphdr->chksum = (u16_t)~FOLD_U32T(acc);
 #if TCP_CHECKSUM_ON_COPY_SANITY_CHECK
-    if (chksum_slow != seg->tcphdr->chksum) {
-      TCP_CHECKSUM_ON_COPY_SANITY_CHECK_FAIL(
-        ("tcp_output_segment: calculated checksum is %"X16_F" instead of %"X16_F"\n",
-         seg->tcphdr->chksum, chksum_slow));
-      seg->tcphdr->chksum = chksum_slow;
-    }
+      if (chksum_slow != seg->tcphdr->chksum) {
+        TCP_CHECKSUM_ON_COPY_SANITY_CHECK_FAIL(
+          ("tcp_output_segment: calculated checksum is %"X16_F" instead of %"X16_F"\n",
+           seg->tcphdr->chksum, chksum_slow));
+        seg->tcphdr->chksum = chksum_slow;
+      }
 #endif /* TCP_CHECKSUM_ON_COPY_SANITY_CHECK */
+    } else {
+      seg->tcphdr->chksum = ip_chksum_pseudo(seg->p, IP_PROTO_TCP,
+                                             seg->p->tot_len, &pcb->local_ip, &pcb->remote_ip);
+    }
 #else /* TCP_CHECKSUM_ON_COPY */
     seg->tcphdr->chksum = ip_chksum_pseudo(seg->p, IP_PROTO_TCP,
                                            seg->p->tot_len, &pcb->local_ip, &pcb->remote_ip);
@@ -2138,7 +2235,6 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
 #ifdef BOAROS_LWIP_TCP_INFO
   path_mtu = &pcb->boaros_pmtu;
 #endif
-#if BOAROS_USER_SMP
   const struct boaros_ipv4_path *path = &pcb->boaros_path4;
   if (seg->len && path->interface == netif && path->generation && path->mtu &&
       seg->p->tot_len <= path->mtu - IP_HLEN &&
@@ -2154,9 +2250,7 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
       pcb->boaros_pmtu = path->mtu;
     }
 #endif
-  } else
-#endif
-  {
+  } else {
     err = tcp_ip_output(pcb, seg->p, netif, &pcb->local_ip, &pcb->remote_ip, ipv4_mtu, path_mtu, batch);
   }
 
@@ -2417,12 +2511,18 @@ tcp_output_alloc_header(struct tcp_pcb *pcb, u16_t optlen, u16_t datalen,
 {
   LWIP_ASSERT("tcp_output_alloc_header: invalid pcb", pcb != NULL);
 
+  u16_t adv_wnd = TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd));
   p = tcp_output_alloc_header_common(pcb->rcv_nxt, optlen, datalen,
-    seqno_be, pcb->local_port, pcb->remote_port, TCP_ACK,
-    TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd)), p);
+    seqno_be, pcb->local_port, pcb->remote_port, TCP_ACK, adv_wnd, p);
   if (p != NULL) {
     /* If we're sending a packet, update the announced right window edge */
+#if LWIP_WND_SCALE
+    u32_t edge = pcb->rcv_nxt + ((u32_t)adv_wnd << pcb->rcv_scale);
+    if (TCP_SEQ_GT(edge, pcb->rcv_ann_right_edge))
+      pcb->rcv_ann_right_edge = edge;
+#else
     pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_ann_wnd;
+#endif
   }
   return p;
 }
@@ -2528,6 +2628,9 @@ tcp_output_control_segment_netif(const struct tcp_pcb *pcb, struct pbuf *p,
 #endif
 #if BOAROS_USER_SMP
   struct netif **ack_batch = boaros_lwip_tcp_context_current()->input_ack_batch;
+#else
+  struct netif **ack_batch = NULL;
+#endif
   if (use_resolved_path && pcb->boaros_path4.interface == netif && pcb->boaros_path4.mtu &&
       tcp_path4_current(pcb) && p->tot_len <= pcb->boaros_path4.mtu - IP_HLEN) {
     int more = ack_batch && netif->boaros_link_flush;
@@ -2542,17 +2645,11 @@ tcp_output_control_segment_netif(const struct tcp_pcb *pcb, struct pbuf *p,
       LWIP_CONST_CAST(struct tcp_pcb *, pcb)->boaros_segs_out++;
     }
 #endif
-  } else
-#else
-  LWIP_UNUSED_ARG(use_resolved_path);
-#endif
-  {
-#if BOAROS_USER_SMP
+  } else {
     if (ack_batch && *ack_batch) {
       tcp_flush_batch(ack_batch);
       *ack_batch = NULL;
     }
-#endif
     err = tcp_ip_output(pcb, p, netif, src, dst, 0, NULL, NULL);
   }
 
@@ -2699,7 +2796,7 @@ tcp_send_empty_ack(struct tcp_pcb *pcb)
   p = NULL;
 #if BOAROS_LWIP_LOOPBACK_ACK_SLOTS
   if (pcb->boaros_loopback && pcb->state == ESTABLISHED && !optlen &&
-      IP_IS_V4(&pcb->remote_ip) && !boaros_lwip_parallel_enabled() &&
+      IP_IS_V4(&pcb->remote_ip) &&
       (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == netif_get_index(netif_get_loopif()))) {
     p = boaros_lwip_pbuf_alloc_loopback_ack();
   }

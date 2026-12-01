@@ -117,10 +117,13 @@ void
 boaros_lwip_udp_release_port(struct udp_pcb *pcb)
 {
   LWIP_ASSERT_CORE_LOCKED();
-  udp_port_unlink(pcb);
+  {
+    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+    udp_port_unlink(pcb);
+    pcb->boaros_reuseport_group_id = 0;
+    pcb->local_port = 0;
+  }
   mib2_udp_unbind(pcb);
-  pcb->boaros_reuseport_group_id = 0;
-  pcb->local_port = 0;
 }
 
 /**
@@ -340,12 +343,6 @@ udp_unicast_target(struct netif *inp, struct udp_pcb **bucket, const ip_addr_t *
           (ip_addr_isany_val(pcb->remote_ip) ||
            ip_addr_eq(&pcb->remote_ip, src_ip))) {
         /* the first fully matching PCB */
-        if (pcb->previous != bucket) {
-          udp_port_unlink(pcb);
-          udp_port_insert(pcb);
-        } else {
-          UDP_STATS_INC(udp.cachehit);
-        }
         break;
       }
     }
@@ -375,6 +372,13 @@ boaros_lwip_udp4_local_target(struct netif *inp, const ip_addr_t *src_ip,
                             const ip_addr_t *dst_ip, u16_t src, u16_t dst)
 {
   LWIP_ASSERT_CORE_LOCKED();
+  return udp_unicast_target(inp, udp_port_bucket(dst), src_ip, dst_ip, src, dst);
+}
+
+struct udp_pcb *
+boaros_lwip_udp4_local_target_ro(struct netif *inp, const ip_addr_t *src_ip,
+                               const ip_addr_t *dst_ip, u16_t src, u16_t dst)
+{
   return udp_unicast_target(inp, udp_port_bucket(dst), src_ip, dst_ip, src, dst);
 }
 
@@ -876,7 +880,6 @@ udp_finish_header(struct pbuf *p, const struct netif *netif, const ip_addr_t *so
 #endif
 }
 
-#if BOAROS_USER_SMP
 /* The caller owns this private payload and a resolved unicast path. No
  * mutable UDP PCB or shared network-layer state is needed after admission. */
 err_t
@@ -899,7 +902,6 @@ boaros_udp4_output_resolved(const struct boaros_udp4_path *path, struct pbuf *p,
   UDP_STATS_INC(udp.xmit);
   return result;
 }
-#endif
 
 /** @ingroup udp_raw
  * Same as @ref udp_sendto_if, but with source address */
@@ -1200,27 +1202,30 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
     }
   }
 
-  if (pcb->boaros_reuseport_group_id && !ip_addr_eq(&pcb->local_ip, ipaddr)) {
-    pcb->boaros_reuseport_group_id = 0;
-  }
-  ip_addr_set_ipaddr(&pcb->local_ip, ipaddr);
-
-  /* Preserve same-port precedence when only the local address changes. */
-  if (pcb->local_port != port || pcb->previous == NULL) {
-    udp_port_unlink(pcb);
-    pcb->local_port = port;
-    pcb->boaros_reuseport_group_id = 0;
-    if (ip_get_option(pcb, SOF_REUSEPORT)) {
-      struct udp_pcb *peer = *udp_port_bucket(port);
-      for (; peer; peer = peer->next) {
-        if (peer->local_port == port && ip_get_option(peer, SOF_REUSEPORT) &&
-            boaros_reuseport_same_key((const struct ip_pcb *)pcb, (const struct ip_pcb *)peer)) {
-          break;
-        }
-      }
-      boaros_reuseport_attach((struct ip_pcb *)pcb, (struct ip_pcb *)peer);
+  {
+    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+    if (pcb->boaros_reuseport_group_id && !ip_addr_eq(&pcb->local_ip, ipaddr)) {
+      pcb->boaros_reuseport_group_id = 0;
     }
-    udp_port_insert(pcb);
+    ip_addr_set_ipaddr(&pcb->local_ip, ipaddr);
+
+    /* Preserve same-port precedence when only the local address changes. */
+    if (pcb->local_port != port || pcb->previous == NULL) {
+      udp_port_unlink(pcb);
+      pcb->local_port = port;
+      pcb->boaros_reuseport_group_id = 0;
+      if (ip_get_option(pcb, SOF_REUSEPORT)) {
+        struct udp_pcb *peer = *udp_port_bucket(port);
+        for (; peer; peer = peer->next) {
+          if (peer->local_port == port && ip_get_option(peer, SOF_REUSEPORT) &&
+              boaros_reuseport_same_key((const struct ip_pcb *)pcb, (const struct ip_pcb *)peer)) {
+            break;
+          }
+        }
+        boaros_reuseport_attach((struct ip_pcb *)pcb, (struct ip_pcb *)peer);
+      }
+      udp_port_insert(pcb);
+    }
   }
   mib2_udp_bind(pcb);
   LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("udp_bind: bound to "));
@@ -1245,6 +1250,7 @@ void
 udp_bind_netif(struct udp_pcb *pcb, const struct netif *netif)
 {
   LWIP_ASSERT_CORE_LOCKED();
+  BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
 
   if (netif != NULL) {
     pcb->netif_idx = netif_get_index(netif);
@@ -1285,26 +1291,29 @@ udp_connect(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
     }
   }
 
-  ip_addr_set_ipaddr(&pcb->remote_ip, ipaddr);
+  {
+    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
+    ip_addr_set_ipaddr(&pcb->remote_ip, ipaddr);
 #if LWIP_IPV6 && LWIP_IPV6_SCOPES
-  /* If the given IP address should have a zone but doesn't, assign one now,
-   * using the bound address to make a more informed decision when possible. */
-  if (IP_IS_V6(&pcb->remote_ip) &&
-      ip6_addr_lacks_zone(ip_2_ip6(&pcb->remote_ip), IP6_UNKNOWN)) {
-    ip6_addr_select_zone(ip_2_ip6(&pcb->remote_ip), ip_2_ip6(&pcb->local_ip));
-  }
+    /* If the given IP address should have a zone but doesn't, assign one now,
+     * using the bound address to make a more informed decision when possible. */
+    if (IP_IS_V6(&pcb->remote_ip) &&
+        ip6_addr_lacks_zone(ip_2_ip6(&pcb->remote_ip), IP6_UNKNOWN)) {
+      ip6_addr_select_zone(ip_2_ip6(&pcb->remote_ip), ip_2_ip6(&pcb->local_ip));
+    }
 #endif /* LWIP_IPV6 && LWIP_IPV6_SCOPES */
 
-  pcb->remote_port = port;
-  pcb->flags |= UDP_FLAGS_CONNECTED;
+    pcb->remote_port = port;
+    pcb->flags |= UDP_FLAGS_CONNECTED;
 
-  LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("udp_connect: connected to "));
-  ip_addr_debug_print_val(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE,
-                          pcb->remote_ip);
-  LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, (", port %"U16_F")\n", pcb->remote_port));
+    LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("udp_connect: connected to "));
+    ip_addr_debug_print_val(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE,
+                            pcb->remote_ip);
+    LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, (", port %"U16_F")\n", pcb->remote_port));
 
-  if (pcb->previous == NULL) {
-    udp_port_insert(pcb);
+    if (pcb->previous == NULL) {
+      udp_port_insert(pcb);
+    }
   }
   return ERR_OK;
 }
@@ -1323,6 +1332,7 @@ udp_disconnect(struct udp_pcb *pcb)
 
   LWIP_ERROR("udp_disconnect: invalid pcb", pcb != NULL, return);
 
+  BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
   /* reset remote address association */
 #if LWIP_IPV4 && LWIP_IPV6
   if (IP_IS_ANY_TYPE_VAL(pcb->local_ip)) {
@@ -1460,6 +1470,7 @@ void udp_netif_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_a
   struct udp_pcb *upcb;
 
   if (!ip_addr_isany(old_addr) && !ip_addr_isany(new_addr)) {
+    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
     for (unsigned i = 0; i < UDP_PORT_BUCKETS; i++) {
       for (upcb = udp_ports[i]; upcb != NULL; upcb = upcb->next) {
         if (ip_addr_eq(&upcb->local_ip, old_addr)) {

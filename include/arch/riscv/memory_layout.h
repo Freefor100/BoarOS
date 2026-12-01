@@ -2,6 +2,7 @@
 #define BOAROS_ARCH_RISCV_MEMORY_LAYOUT_H
 
 #include <stdint.h>
+#include <kernel/stack.h>
 
 /* Keep this synchronized with KERNEL_VIRTUAL_BASE in linker.ld. */
 #define RISCV_KERNEL_VIRTUAL_BASE UINT64_C(0xffffffff80000000)
@@ -19,6 +20,6 @@
  * root copy shares it, and leaves are inserted at runtime. */
 #define RISCV_KERNEL_STACK_WINDOW_BASE UINT64_C(0xffffffffc0000000)
 #define RISCV_KERNEL_STACK_WINDOW_SIZE UINT64_C(0x08000000)
-#define RISCV_KERNEL_STACK_SLOT_SIZE UINT64_C(0x3000)
+#define RISCV_KERNEL_STACK_SLOT_SIZE (KERNEL_STACK_BYTES + BOAROS_PAGE_SIZE)
 
 #endif

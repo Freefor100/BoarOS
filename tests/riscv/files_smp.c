@@ -186,6 +186,7 @@ static void seed_file_target(void)
 void riscv_files_smp_prepare(struct kernel_heap *heap,struct kernel_mm *mm,unsigned count,
     struct kernel_open_file_description *file,struct kernel_page_cache *page_cache)
 {
+    kernel_files_enable_io_statistics();
     pool=heap; space=mm; cpus=count; cache=page_cache;
     int error;
     check(!kernel_open_file_create(pool,file->file.mount,"/pipe-buffer",&buffer_file,&error),"files-buffer-open-status");
