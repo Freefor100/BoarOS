@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <kernel/random.h>
 #include <kernel/physical_page.h>
 #include <kernel/raw_lock.h>
@@ -196,6 +197,10 @@ void kernel_console_putc(char byte) { fputc((unsigned char)byte,stderr); }
 void kernel_cost_add(enum kernel_cost_metric metric,uint64_t value)
 { if (metric==COST_NETWORK_SERVICE_CALLS) protocol_services+=(unsigned)value; }
 static size_t user_remaining = SIZE_MAX;
+#if BOAROS_USER_SMP
+static _Thread_local struct kernel_socket_read_request *wire_read_pin;
+static void (*wire_copy_check)(void);
+#endif
 static struct kernel_socket *close_during_copy;
 static struct kernel_socket *shutdown_during_copy;
 static struct kernel_socket *read_shutdown_during_copy;
@@ -675,9 +680,27 @@ enum kernel_task_status kernel_task_socket_write_register(struct kernel_task *t,
 enum kernel_task_status kernel_task_socket_write_clear(struct kernel_task *t, struct kernel_socket_write_request *r)
 {CHECK(remote_testing && t==remote_task && remote_waiter.request==r);remote_waiter.request=NULL;return KERNEL_TASK_STATUS_OK;}
 enum kernel_task_status kernel_task_socket_read_register(struct kernel_task *t, struct kernel_socket_read_request *r)
-{ (void)t;(void)r;CHECK(reservation_actor);reservation_arrive();return KERNEL_TASK_STATUS_OK; }
+{
+#if BOAROS_USER_SMP
+    if (r->udp_wire_cpu) {
+        CHECK(t == remote_task && !wire_read_pin);
+        wire_read_pin = r;
+        return KERNEL_TASK_STATUS_OK;
+    }
+#endif
+    (void)t;(void)r;CHECK(reservation_actor);reservation_arrive();return KERNEL_TASK_STATUS_OK;
+}
 enum kernel_task_status kernel_task_socket_read_clear(struct kernel_task *t, struct kernel_socket_read_request *r)
-{ (void)t;(void)r;return KERNEL_TASK_STATUS_OK; }
+{
+#if BOAROS_USER_SMP
+    if (r->udp_wire_cpu) {
+        CHECK(t == remote_task && wire_read_pin == r);
+        wire_read_pin = NULL;
+        return KERNEL_TASK_STATUS_OK;
+    }
+#endif
+    (void)t;(void)r;return KERNEL_TASK_STATUS_OK;
+}
 void kernel_signal_note_syscall_restart(struct kernel_task *t) { (void)t; abort(); }
 enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *q,uint64_t d,int i,struct kernel_wait_token *t)
 {
@@ -749,7 +772,11 @@ enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *m,void *out,u
 
 enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *m,uint64_t out,const void *in,size_t n,size_t *copied)
 {
-    (void)m;CHECK(!caller_owns_protocol() && !kernel_cpu_current()->raw_locks);*copied=n<user_remaining?n:user_remaining;
+    (void)m;CHECK(!caller_owns_protocol() && !kernel_cpu_current()->raw_locks);
+#if BOAROS_USER_SMP
+    if (wire_copy_check) wire_copy_check();
+#endif
+    *copied=n<user_remaining?n:user_remaining;
     memcpy((void *)(uintptr_t)out,in,*copied);
     if(user_remaining!=SIZE_MAX)user_remaining-=*copied;
     return *copied==n?KERNEL_UACCESS_STATUS_OK:KERNEL_UACCESS_STATUS_FAULT;
@@ -7625,6 +7652,131 @@ static void parallel_receive_retirement(void)
     puts("PASS TCP and queued UDP return buffers locally; the final external datagram retires once");
 }
 
+static struct kernel_socket *wire_endpoint;
+static struct kernel_wait_node wire_stop_waiter;
+static unsigned wire_stop_wakes;
+static jmp_buf wire_cancelled;
+static struct kernel_open_file_description *wire_cancel_pin;
+
+static void wire_cancel_copy(void)
+{
+    CHECK(wire_read_pin && wire_read_pin->packet && udp_wire_reads_pending());
+    kernel_socket_abort_read(wire_read_pin);
+    longjmp(wire_cancelled,1);
+}
+
+static int udp_wire_peer(void *context, const struct kernel_socket_address *peer)
+{
+    CHECK(wire_read_pin && !wire_read_pin->packet && !wire_endpoint->read_request);
+    CHECK(peer->family == KERNEL_SOCKET_AF_INET && peer->port == 18001);
+    ++*(unsigned *)context;
+    return 0;
+}
+
+static void wire_check_peer(void)
+{
+    wire_copy_check = NULL;
+    struct kernel_socket_read_request *first = wire_read_pin;
+    CHECK(first && first->packet && !wire_endpoint->read_request && udp_wire_reads_pending());
+    CHECK(wire_endpoint->rx_bytes == 4);
+    wire_read_pin = NULL;
+    struct kernel_open_file_description *second = (void *)wire_endpoint;
+    char byte = 0;
+    int64_t result = 0;
+    unsigned peers = 0;
+    CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&second,(void *)wire_endpoint,
+        (uintptr_t)&byte,1,KERNEL_SOCKET_MSG_TRUNC,udp_wire_peer,&peers,&result));
+    CHECK(second == (void *)wire_endpoint && result == 4 && byte == 'b' && peers == 1);
+    CHECK(!wire_read_pin && !wire_endpoint->rx_bytes && udp_wire_reads_pending());
+    wire_read_pin = first;
+    /* The stop consumer can observe the first read only through its real
+     * payload borrow. Returning it must notify even with an empty endpoint. */
+    __atomic_fetch_or(&udp_wire_copies[first->udp_wire_cpu-1].state,UDP_WIRE_DRAINING,
+                      __ATOMIC_ACQ_REL);
+}
+
+static void parallel_udp_wire_read(void)
+{
+    kernel_socket_network_initialize();
+    struct kernel_wait_queue work;
+    kernel_wait_queue_init(&work);
+    kernel_wait_node_init_callback(&wire_stop_waiter,tcp_quota_wakeup,&wire_stop_wakes);
+    kernel_wait_queue_add(&work,&wire_stop_waiter);
+    kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&wire_endpoint));
+    static struct virtio_net_device devices[2] = {{.loaned=1},{.loaned=1}};
+    struct network_rx loans[2] = {
+        {.custom.custom_free_function=rx_free,.device=&devices[0],.buffer=1},
+        {.custom.custom_free_function=rx_free,.device=&devices[1],.buffer=1},
+    };
+    char body[2][4] = {{'a','r','s','t'},{'b','r','s','t'}};
+    ip_addr_t source;
+    IP_ADDR4(&source,10,77,0,1);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    for (unsigned i = 0; i < 2; i++) {
+        struct pbuf *payload = pbuf_alloced_custom(PBUF_RAW,sizeof(body[i]),PBUF_REF,
+            &loans[i].custom,body[i],sizeof(body[i]));
+        CHECK(payload);
+        udp_received(wire_endpoint,wire_endpoint->udp,payload,&source,(u16_t)(18000+i));
+    }
+    kernel_socket_protocol_leave(&scope);
+    remote_task = (void *)&test_context;
+    wire_copy_check = wire_check_peer;
+    struct kernel_open_file_description *pin = (void *)wire_endpoint;
+    char output[4];
+    int64_t result = 0;
+    CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&pin,(void *)wire_endpoint,
+        (uintptr_t)output,sizeof(output),0,NULL,NULL,&result));
+    CHECK(pin == (void *)wire_endpoint && result == 4 && !memcmp(output,body[0],4));
+    CHECK(!wire_read_pin && !udp_wire_reads_pending() && wire_stop_wakes == 1);
+    CHECK(!devices[0].loaned && !devices[1].loaned);
+
+    kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+    kernel_socket_protocol_enter(&scope);
+    devices[0].loaned = 1;
+    struct pbuf *payload = pbuf_alloced_custom(PBUF_RAW,sizeof(body[0]),PBUF_REF,
+        &loans[0].custom,body[0],sizeof(body[0]));
+    CHECK(payload);
+    udp_received(wire_endpoint,wire_endpoint->udp,payload,&source,18000);
+    kernel_socket_protocol_leave(&scope);
+    user_remaining = 2;
+    unsigned peers = 0;
+    CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&pin,(void *)wire_endpoint,
+        (uintptr_t)output,sizeof(output),0,udp_wire_peer,&peers,&result));
+    user_remaining = SIZE_MAX;
+    CHECK(result == -KERNEL_EFAULT && !peers && !wire_read_pin &&
+        !devices[0].loaned && !wire_endpoint->rx_bytes);
+    CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&pin,(void *)wire_endpoint,
+        (uintptr_t)output,sizeof(output),KERNEL_SOCKET_MSG_DONTWAIT,NULL,NULL,&result));
+    CHECK(result == -KERNEL_EAGAIN);
+    kernel_socket_protocol_enter(&scope);
+    devices[0].loaned = 1;
+    payload = pbuf_alloced_custom(PBUF_RAW,sizeof(body[0]),PBUF_REF,
+        &loans[0].custom,body[0],sizeof(body[0]));
+    CHECK(payload);
+    udp_received(wire_endpoint,wire_endpoint->udp,payload,&source,18000);
+    kernel_socket_protocol_leave(&scope);
+    struct kernel_open_file_description *file = model_socket_file_create(wire_endpoint);
+    CHECK(!kernel_open_file_acquire(file));
+    wire_cancel_pin = file;
+    wire_copy_check = wire_cancel_copy;
+    if (!setjmp(wire_cancelled)) {
+        kernel_socket_try_recv_udp_wire(wire_endpoint,&wire_cancel_pin,(void *)wire_endpoint,
+            (uintptr_t)output,sizeof(output),0,NULL,NULL,&result);
+        abort();
+    }
+    wire_copy_check = NULL;
+    CHECK(!wire_cancel_pin && !wire_read_pin && !devices[0].loaned &&
+        !udp_wire_reads_pending() && kernel_open_file_references(file) == 1);
+    remote_task = NULL;
+    CHECK(!kernel_wait_node_remove_sync(&wire_stop_waiter));
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    CHECK(!kernel_open_file_release(&file));
+    CHECK(!heap_live);
+    puts("PASS wire UDP: independent reads, truncation, copy fault, cancellation, and final loan notification");
+}
+
 static void tcp_single_cpu_service(void)
 {
     model_boot_cpus = 1;
@@ -7742,6 +7894,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "endpoint-owner")) endpoint_ownership();
 #if BOAROS_USER_SMP
     else if (!strcmp(argv[1], "parallel-receive-retire")) parallel_receive_retirement();
+    else if (!strcmp(argv[1], "parallel-udp-wire-read")) parallel_udp_wire_read();
 #endif
     else if (!strcmp(argv[1], "receive-chains")) receive_packet_chains();
     else if (!strcmp(argv[1], "receive-prefix")) receive_prefix();
