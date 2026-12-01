@@ -30,6 +30,8 @@
 
 **断言失败（`TFAIL`）要看程序在比较什么。** 有的断言比较系统调用的返回值，有的只检查启动参数。例如 `getrusage03_child` 是由父程序传参启动的辅助程序。初赛把它当独立程序无参启动时，它首先检查参数数量，然后报告 `argc is 1, expected more than two`。这条失败属于初赛调用方式，尚未检查进程资源用量。[父程序的启动调用](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03.c) · [辅助程序的参数检查](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03_child.c)
 
+**`mmapstress06`、`mmapstress07` 和 `mmapstress09` 需要上游场景清单提供的参数。** `mmapstress06 20` 指定等待 20 秒。`mmapstress07` 接收清单用 `mktemp` 创建的文件路径。`mmapstress09 -p 20 -t 0.2` 指定 20 个映射子进程和 0.2 分钟的运行时间。初赛无参执行这三个程序时，它们在参数检查阶段打印用法并退出，尚未进入各自的映射压力场景。[上游内存测试清单](https://github.com/linux-test-project/ltp/blob/20240524/runtest/mm)
+
 **测试中断（`TBROK`）表示程序无法正常继续。** 例如 `acct02` 的 `Cannot parse kernel .config` 出现在选择记账记录格式时。测试环境没有提供可读取的配置，程序还没有比较实际记账数据。`creat07_child` 单独启动时报的是另一项前提缺失：父程序没有通过 `LTP_IPC_PATH` 告诉它到哪里连接测试框架的进程间通信区。中断也可能发生在执行或清理阶段。同一程序既有 `TFAIL` 又有 `TBROK` 时，应分别看哪条断言失败、哪个步骤中断。
 
 **没有摘要，只说明判分器取不到通过数。** `mincore01` 会逐条报告旧式 `TPASS`，其中 `failed as expected` 表示内核正确拒绝了非法输入。[mincore01 的断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mincore/mincore01.c)
@@ -65,8 +67,9 @@ LoongArch 盘还有一处独立的 Shell 兼容问题。LTP 的计时函数通�
 | 发布程序的编译配置 | `acl1` 在构建时未启用 `libacl` 支持，发布文件启动后只打印 `The acl library was missing upon compilation.`。即使重编出实际检查访问控制列表的程序，还需要传入目标文件、目录和用户。两种架构、两种 C 库的 `io_setup01` 均编入了缺少 `libaio` 的配置跳过分支，运行它们不会调用 `io_setup()`。[acl1 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/network/nfsv4/acl/acl1.c) · [io_setup01 的编译条件](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/io_setup/io_setup01.c) |
 | 发布盘缺少线程栈展开运行库 | glibc 的 `float_bessel`、`float_exp_log`、`float_iperb`、`float_power`、`float_trigo` 和 `openfile` 均涉及线程退出。glibc 在这条路径上按需装入 `libgcc_s.so.1`，以展开调用栈并执行线程清理。初赛盘缺少该库，所以程序可以正常启动，甚至已打印通过断言，之后仍会中止。工具盘为两种架构分别提供官方编译容器中的 glibc 版运行库。浮点测例的公共主程序在生成参考数据的子进程退出时也会打印旧式 `TPASS`。主进程此后才启动计算线程并等待它们结束，单凭第一条通过行不能判定整个测例完成。原程序没有计分摘要。[浮点测例的公共主程序](https://github.com/linux-test-project/ltp/blob/20240524/testcases/misc/math/float/main.c) · [openfile 的线程退出路径](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/fs/openfile/openfile.c) |
 | 动态加载器路径与脚本解释器 | 部分 LoongArch 程序要求从 `/lib64/ld-linux-loongarch-lp64d.so.1` 或 `/lib64/ld-musl-loongarch-lp64d.so.1` 装入解释器。即使盘上的库文件存在，程序头指定的路径也必须可访问。另有 `libc-test` 的 `run-static.sh` 和 `run-dynamic.sh` 缺少指定解释器的首行，盘内 LoongArch BusyBox 直接执行会失败，在参考 Linux 上也如此。 |
+| 发布盘缺少 `ldd` 和通用 `mkfs` 命令 | `ldd01.sh` 用 `ldd` 和 `ldd -v` 检查上游随测例提供的程序依赖哪些共享库。`ldd: not found` 表示命令没有启动，后面的依赖匹配失败来自空输出。`mkfs01.sh` 调用通用 `mkfs`，按测试项选择文件系统类型、格式化选项和大小，再检查结果。`mkfs: not found` 表示这次格式化没有开始。提供 `mkfs.ext4` 等某种文件系统专用的工具，仍不能满足脚本对 `mkfs` 命令名的查找。[`ldd01.sh`](https://github.com/linux-test-project/ltp/blob/20240524/testcases/commands/ldd/ldd01.sh) · [`mkfs01.sh`](https://github.com/linux-test-project/ltp/blob/20240524/testcases/commands/mkfs/mkfs01.sh) |
 | 文件系统工具 | `fanotify22` 会调用 `debugfs` 直接操作独立 ext4 测试分区的元数据，初赛原盘缺少这个用户态工具。部分磁盘配额测例也要执行外部命令 `quotacheck`。工具找不到时，相应准备步骤无法完成。 |
-| Linux 内核配置文件 | `eventfd01/02` 在测试前查询 `CONFIG_EVENTFD`。`acct02` 根据 `CONFIG_BSD_PROCESS_ACCT` 和 `CONFIG_BSD_PROCESS_ACCT_V3` 选择进程记账记录的布局。`keyctl02` 读取 `CONFIG_PREEMPT_RT` 和 `CONFIG_PREEMPT_RT_FULL`，决定是否为实时抢占内核的线程退出留出额外时间。评测环境没有提供可读的相应配置时，程序可能在调用待测接口前退出。[keyctl02 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/keyctl/keyctl02.c) |
+| Linux 内核配置文件 | LTP 的配置读取器优先检查环境变量 `KCONFIG_PATH` 指定的文件，再尝试 `/proc/config.gz` 和 `/boot/config-<内核版本>` 等常见路径。找不到配置路径时，测例会在准备阶段报告 `Cannot parse kernel .config`。`eventfd01/02` 用 `CONFIG_EVENTFD` 决定是否开始测试，`acct02` 用 `CONFIG_BSD_PROCESS_ACCT` 和 `CONFIG_BSD_PROCESS_ACCT_V3` 选择进程记账记录布局，`keyctl02` 用 `CONFIG_PREEMPT_RT` 和 `CONFIG_PREEMPT_RT_FULL` 决定是否延长实时抢占内核的线程退出等待时间。配置数据应与被测内核的实际行为一致。[LTP 配置读取器](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_kconfig.c) |
 
 ## 测例自身的诊断与断言问题
 
@@ -84,6 +87,7 @@ LoongArch 盘还有一处独立的 Shell 兼容问题。LTP 的计时函数通�
 | `mremap05` | 测例在检查搬移后的内存内容时，数值错误的分支也调用 `tst_resm(TPASS, …)`，同时打印 `value failed`。该分支的通过标志与实际比较结果相反。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/mremap/mremap05.c) |
 | `libc-test` 的 `clock_gettime` | 程序在检查返回值为 0 的同时还要求 `errno == 0`。成功的时钟查询没有清除先前错误码的义务。运行库在进入 `main()` 前留下的错误码就足以让断言失败。[发布源码](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/libc-test/src/functional/clock_gettime.c) |
 | `epoll_ctl04` | LTP 20240524 对嵌套超过上限只接受 `EINVAL`。部分 Linux 版本优先检测到嵌套过深，返回 `ELOOP`。这是测例预期与内核版本之间的差异，上游已将两种错误都列为有效结果。[上游修订](https://github.com/linux-test-project/ltp/commit/e84f0689cf7a8a77478a0e70aa62560f66c3bceb) |
+| `fsmount02` | LTP 20240524 把 `fsmount()` 第二个参数 `flags` 的 `0x02` 当成非法值，期待 `EINVAL`。较新的 Linux 在这个参数中把 `0x02` 定义为 `FSMOUNT_NAMESPACE`，有权限的调用者可用它在新的挂载命名空间中创建挂载并取得该命名空间的文件描述符。BoarOS 采用这个语义。该断言的预期取决于测试所对应的接口版本。[原断言](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/fsmount/fsmount02.c) · [Linux 标志定义](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/include/uapi/linux/mount.h#L113) |
 
 ## 发布程序与环境能覆盖哪些变体
 
@@ -123,6 +127,8 @@ LoongArch 盘还有一处独立的 Shell 兼容问题。LTP 的计时函数通�
 | LoongArch 发布盘的 musl | `sched_getparam`、`sched_setparam`、`sched_getscheduler`、`sched_setscheduler` 四个库函数直接报告 `ENOSYS`（接口未实现），没有进入对应系统调用。[发布运行库适配说明](../modules/oscomp-compat.md) |
 | `readlink03`、`readlinkat02` 的 LoongArch musl 发布程序 | 测例传入长度 `0`，期待 `EINVAL`（无效参数）。盘内的 `readlink()` 和 `readlinkat()` 库函数都改用一个字节的临时缓冲区发起 `readlinkat` 系统调用，读取成功后向测例返回 `0`。`readlinkat02` 日志中的 `NULL` 是固定文案，实际传给库函数的是栈上的缓冲区。原始 `readlinkat` 系统调用可直接检查内核对零长度的处理。[`readlink03` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/readlink/readlink03.c) · [`readlinkat02` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/readlinkat/readlinkat02.c) |
 | 两架构发布盘的 musl | `sigwaitinfo01` 和 `sigtimedwait01` 要求信号打断等待后报告 `EINTR`（调用被中断）。发布库收到这个结果后重新等待空信号集，直到测例内部超时。同一发布程序及库在参考 Linux 上亦如此。 |
+| 两架构发布盘的 musl `sbrk()` | `sbrk()` 的非零增量用于移动进程数据段的末端。盘内两份库都对非零增量直接返回 `ENOMEM`（内存不足），只有零增量查询会调用内核 `brk`。`sbrk01` 因此无法检验期望的增减行为。`shmt09` 和 `mmapstress02/03/05` 则在调整数据段、准备后续共享内存或映射操作时失败。这些返回值来自盘内 C 库。[`sbrk01` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/sbrk/sbrk01.c) · [`shmt09` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/mem/shmt/shmt09.c) |
+| RISC-V 发布盘的 musl `epoll_create()` | `epoll_create02` 分别调用旧系统调用和 C 库包装，检查 `size` 为 `0` 或 `-1` 时是否返回 `EINVAL`。两种参赛架构都没有旧系统调用入口。RISC-V 盘内库直接丢弃 `size` 并调用 `epoll_create1(0)`，其中 `0` 是新接口的标志参数，属于合法值。LoongArch 盘内包装先检查 `size`，再调用新入口。因此 RISC-V musl 的失败落在库函数变体。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/epoll_create/epoll_create02.c) |
 | RISC-V 发布盘的 musl | `sendmsg01` 的无效控制消息指针在 C 库复制控制信息时就触发段错误。`mount07` 在禁止跟随符号链接的挂载上调用库函数 `realpath()`，得到 `ELOOP`。同一程序和库在参考 Linux 上也有这两种表现。 |
 | 页大小与映射权限 | LoongArch musl 版 `mremap06` 按 4 KiB 步长计算搬移地址，放在 16 KiB 页的参考 Linux 上也无法满足页对齐要求。`mmap04` 把只请求写入权限的映射预期为 `-w-`。RISC-V Linux 在 `/proc/self/maps` 还会显示读权限，因而与该断言有差异。 |
 | 编译期调用编号与架构入口 | 初赛 RISC-V 版 `futex_waitv01/02/03` 把调用编号编成了无效值 −1。LoongArch 版 `getrlimit03` 则要求本架构没有提供的旧式限额查询入口。前者属于发布程序的构建，后者属于架构差异。 |
