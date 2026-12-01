@@ -101,7 +101,7 @@ static uint16_t network_port(uint16_t port)
 static enum kernel_syscall_status borrow_socket(
     struct kernel_task *caller, int32_t fd, struct kernel_files **files_out,
     struct kernel_open_file_description **file_out, uint32_t accept_flags,
-    struct kernel_mm **io_mm, int64_t *result)
+    struct kernel_mm **io_mm, struct kernel_socket **socket_out, int64_t *result)
 {
     enum kernel_task_status status = io_mm
         ? kernel_task_file_io_borrow(caller, files_out, io_mm)
@@ -122,10 +122,13 @@ static enum kernel_syscall_status borrow_socket(
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         *result = -KERNEL_EINVAL;
     }
-    if (*result == 0 && kernel_open_file_socket(*file_out) == 0) {
-        if (kernel_open_file_release(file_out) != KERNEL_OPEN_FILE_STATUS_OK)
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        *result = -KERNEL_ENOTSOCK;
+    if (*result == 0) {
+        struct kernel_socket *socket = kernel_open_file_socket(*file_out);
+        if (!socket) {
+            if (kernel_open_file_release(file_out) != KERNEL_OPEN_FILE_STATUS_OK)
+                return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+            *result = -KERNEL_ENOTSOCK;
+        } else if (socket_out) *socket_out = socket;
     }
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -873,7 +876,7 @@ enum kernel_syscall_status syscall_handle_bind(
     int64_t linux_result = 0;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     if (borrow_socket(caller, (int32_t)request->arguments[0],
-                      &files, &file, 0, NULL, &linux_result) != KERNEL_SYSCALL_STATUS_OK)
+                      &files, &file, 0, NULL, NULL, &linux_result) != KERNEL_SYSCALL_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     (void)files;
     if (linux_result != 0) {
@@ -1181,7 +1184,7 @@ enum kernel_syscall_status syscall_handle_socket_message(
     struct kernel_open_file_description *file=0;
     int64_t result=0;
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
-    if (borrow_socket(caller,(int32_t)request->arguments[0],&files,&file,0,NULL,&result)!=KERNEL_SYSCALL_STATUS_OK)
+    if (borrow_socket(caller,(int32_t)request->arguments[0],&files,&file,0,NULL,NULL,&result)!=KERNEL_SYSCALL_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     if (result) { decoded->value=result; return KERNEL_SYSCALL_STATUS_OK; }
     if (kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK) {
@@ -1236,7 +1239,7 @@ enum kernel_syscall_status syscall_handle_socket_mmessage(
         } else end.seconds=timeout.seconds+seconds;
     }
     if (writing && count>1024) count=1024;
-    if (borrow_socket(caller,(int32_t)request->arguments[0],&files,&file,0,NULL,&result)!=KERNEL_SYSCALL_STATUS_OK)
+    if (borrow_socket(caller,(int32_t)request->arguments[0],&files,&file,0,NULL,NULL,&result)!=KERNEL_SYSCALL_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     if (result) { decoded->value=result; return KERNEL_SYSCALL_STATUS_OK; }
     struct kernel_socket_call call={0};
@@ -1506,6 +1509,23 @@ static enum kernel_syscall_status socket_operation_owned(
     return socket_control_or_send_owned(files, mm, file_owner, request, range_size, force_nonblock, output);
 }
 
+#if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
+extern unsigned kernel_files_collect_io_statistics;
+static int recvfrom_udp_wire(struct kernel_socket *socket, struct kernel_mm *mm,
+    struct kernel_open_file_description **file, const struct kernel_syscall_request *request,
+    uint32_t count, int64_t *result)
+{
+    uint32_t flags = (uint32_t)request->arguments[3];
+    if (flags & ~(KERNEL_SOCKET_MSG_DONTWAIT | KERNEL_SOCKET_MSG_TRUNC)) return 0;
+    if (!kernel_socket_is_udp(socket) ||
+        __atomic_load_n(&kernel_files_collect_io_statistics,__ATOMIC_RELAXED)) return 0;
+    if (kernel_open_file_flags(*file) & LINUX_SOCK_NONBLOCK) flags |= KERNEL_SOCKET_MSG_DONTWAIT;
+    struct accept_peer_output peer = {mm,request->arguments[4],request->arguments[5]};
+    return kernel_socket_try_recv_udp_wire(socket,file,mm,request->arguments[1],count,flags,
+        peer.address ? copy_accept_peer : NULL,&peer,result);
+}
+#endif
+
 enum kernel_syscall_status syscall_handle_socket_operation(
     struct kernel_task *caller,
     const struct kernel_syscall_request *request,
@@ -1517,6 +1537,12 @@ enum kernel_syscall_status syscall_handle_socket_operation(
     struct kernel_files *files;
     struct kernel_open_file_description *file = NULL;
     struct kernel_mm *mm;
+#if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
+    struct kernel_socket *socket = NULL;
+    struct kernel_socket **socket_out = op == 207 ? &socket : NULL;
+#else
+    struct kernel_socket **socket_out = NULL;
+#endif
     int64_t result = 0;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     uint64_t count = request->arguments[2];
@@ -1530,9 +1556,14 @@ enum kernel_syscall_status syscall_handle_socket_operation(
     }
     enum kernel_syscall_status status = borrow_socket(caller, (int32_t)request->arguments[0],
         &files, &file, op == 242 ? (uint32_t)request->arguments[3] : 0,
-        transfer ? &mm : NULL, &result);
+        transfer ? &mm : NULL, socket_out, &result);
     if (status) return status;
     if (!result) {
+#if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
+        if (socket && recvfrom_udp_wire(socket,mm,&file,request,(uint32_t)count,&result))
+            status = KERNEL_SYSCALL_STATUS_OK;
+        else
+#endif
         if (!transfer && kernel_task_mm_borrow_mutable(caller, &mm))
             status = KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         else status = socket_operation_owned(files, mm, &file, request, count, 0, &result);

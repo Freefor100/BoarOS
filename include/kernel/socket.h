@@ -49,6 +49,10 @@ struct kernel_socket_read_request {
     uint64_t peek_sequence;
     uint32_t peek_offset;
     uint8_t waitall, progressed;
+#if BOAROS_USER_SMP
+    /* Original logical CPU plus one for a detached VirtIO payload borrow. */
+    uint8_t udp_wire_cpu;
+#endif
     int datagram;
     struct kernel_socket_message *message;
     void *peek_control;
@@ -256,6 +260,11 @@ int kernel_socket_read_user(struct kernel_socket_read_request *request,
     struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor);
 uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request,
                                int user_fault);
+#if BOAROS_USER_SMP
+int kernel_socket_try_recv_udp_wire(struct kernel_socket *,
+    struct kernel_open_file_description **, struct kernel_mm *, uint64_t, uint32_t,
+    uint32_t, int (*)(void *, const struct kernel_socket_address *), void *, int64_t *);
+#endif
 void kernel_socket_abort_read(struct kernel_socket_read_request *request);
 int kernel_socket_wait_read(struct kernel_socket *socket,
     struct kernel_socket_read_request *request, uint64_t target_ns, uint32_t flags);
