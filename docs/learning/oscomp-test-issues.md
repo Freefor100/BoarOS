@@ -22,8 +22,9 @@
 | 官方程序检查的前提 | 谁提供这项条件 | 日志能说明什么 |
 |---|---|---|
 | 网络压力脚本在启动收发程序前加载 `check_envval`。这个公共脚本先查 `cut`、`locale`、`rsh` 三条命令，再用 `locale` 枚举需要清除的语言环境变量。 | 发布盘的用户态工具与双端测试环境 | `command locale not found` 表示程序在准备环境时就退出。许多网络脚本复用同一段代码，因此同一个缺失命令可以让整批脚本跳过。补入命令后还需满足远端执行和网络接口等条件。[公共脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/ltp-full-20240524/testcases/network/stress/ns-tools/check_envval) |
-| `setresuid02_16` 等变体只测试旧式 16 位身份编号入口。 | 目标架构的系统调用表 | RISC-V 64 位和 LoongArch 64 位没有这类旧入口。日志中的 `16-bit version … is not supported` 只适用于该变体，原生身份接口由普通版本测试。 |
-| `hugemmap21` 使用公共函数准备大页。公共函数先检查 `/sys/kernel/mm/hugepages/` 是否可访问。 | 运行内核导出的查询接口及其挂载环境 | 路径不可访问时，测例会直接打印 `hugetlbfs is not supported`；仅凭这句无法判断大页文件系统能否挂载。另一种提示 `Not enough hugepages for testing` 表示大页数量未满足测例要求。[大页准备函数](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_hugepage.c) |
+| 旧式身份变体检查用户编号（User ID，UID）或组编号（Group ID，GID）的 16 位系统调用。 | 目标架构的系统调用表 | RISC-V 64 位和 LoongArch 64 位的原生身份接口使用 32 位编号。测例打印 `16-bit version … is not supported` 时，是在寻找旧入口的阶段报告 `TCONF`。 |
+
+旧入口涉及文件所有者修改（`chown`、`fchown`、`lchown`）、身份查询（`getuid`、`geteuid`、`getgid`、`getegid`、`getgroups`、`getresuid`、`getresgid`）和身份修改（`setuid`、`setgid`、`setgroups`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`setfsuid`、`setfsgid`）。`_16` 是构建变体的文件名后缀。具体还要看测例实际调用哪个函数。例如 `getegid01_16` 直接调用 C 库的 `getegid()`，并与 `/proc/self/status` 中的有效组编号比较，因此它在这两种架构上仍可运行。[旧接口选择](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/utils/compat_tst_16.h) · [`getegid01` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getegid/getegid01.c)
 
 **断言失败（`TFAIL`）要看程序在比较什么。** 有的断言比较系统调用的返回值，有的只检查启动参数。例如 `getrusage03_child` 是由父程序传参启动的辅助程序。初赛把它当独立程序无参启动时，它首先检查参数数量，然后报告 `argc is 1, expected more than two`。这条失败属于初赛调用方式，尚未检查进程资源用量。[父程序的启动调用](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03.c) · [辅助程序的参数检查](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/getrusage/getrusage03_child.c)
 
@@ -108,11 +109,14 @@ LoongArch 盘还有一处独立的 Shell 兼容问题。LTP 的计时函数通�
 
 例如同为 64 位系统，x86-64 可以直接测原生 `select`，RISC-V 和 LoongArch 则通过 C 库和 `pselect6` 验证等待语义。日志中的 `syscall(-1)` 来自 LTP 对无编号入口使用的占位值。[测例选择入口的源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/select/select_var.h) · [x86-64 系统调用表](https://github.com/torvalds/linux/blob/v6.7/arch/x86/entry/syscalls/syscall_64.tbl) · [MIPS 系统调用表](https://github.com/torvalds/linux/blob/v6.7/arch/mips/kernel/syscalls/syscall_n64.tbl)
 
+两种架构的原生接口也没有 `socketcall`、`epoll_create`、`getdents`、旧 `readdir`、`sigpending`、`sgetmask/ssetmask`、`stime`、`futimesat`、`_sysctl`、旧 `sysfs()` 和 `ustat`。它们使用独立套接字调用、`epoll_create1`、`getdents64`、`rt_sigpending`、`utimensat` 及对应的文件系统查询接口。类似地，旧 `getrlimit` 和 `setrlimit` 只在这两个架构中的 RISC-V 原生表保留，LoongArch 使用 `prlimit64`。应分别核对发布文件的编号和目标架构的表。例如盘内 RISC-V 程序把 `futex_waitv` 编译为 `-1`，但两种架构都已分配 449 号。[Linux 通用系统调用表](https://github.com/torvalds/linux/blob/master/scripts/syscall.tbl)
+
 ### C 库、页大小和架构入口的其他差异
 
 | 归属 | 原程序的行为与判读依据 |
 |---|---|
 | LoongArch 发布盘的 musl | `sched_getparam`、`sched_setparam`、`sched_getscheduler`、`sched_setscheduler` 四个库函数直接报告 `ENOSYS`（接口未实现），没有进入对应系统调用。[发布运行库适配说明](../modules/oscomp-compat.md) |
+| `readlink03`、`readlinkat02` 的 LoongArch musl 发布程序 | 测例传入长度 `0`，期待 `EINVAL`（无效参数）。盘内的 `readlink()` 和 `readlinkat()` 库函数都改用一个字节的临时缓冲区发起 `readlinkat` 系统调用，读取成功后向测例返回 `0`。`readlinkat02` 日志中的 `NULL` 是固定文案，实际传给库函数的是栈上的缓冲区。原始 `readlinkat` 系统调用可直接检查内核对零长度的处理。[`readlink03` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/readlink/readlink03.c) · [`readlinkat02` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/readlinkat/readlinkat02.c) |
 | 两架构发布盘的 musl | `sigwaitinfo01` 和 `sigtimedwait01` 要求信号打断等待后报告 `EINTR`（调用被中断）。发布库收到这个结果后重新等待空信号集，直到测例内部超时。同一发布程序及库在参考 Linux 上亦如此。 |
 | RISC-V 发布盘的 musl | `sendmsg01` 的无效控制消息指针在 C 库复制控制信息时就触发段错误。`mount07` 在禁止跟随符号链接的挂载上调用库函数 `realpath()`，得到 `ELOOP`。同一程序和库在参考 Linux 上也有这两种表现。 |
 | 页大小与映射权限 | LoongArch musl 版 `mremap06` 按 4 KiB 步长计算搬移地址，放在 16 KiB 页的参考 Linux 上也无法满足页对齐要求。`mmap04` 把只请求写入权限的映射预期为 `-w-`。RISC-V Linux 在 `/proc/self/maps` 还会显示读权限，因而与该断言有差异。 |
