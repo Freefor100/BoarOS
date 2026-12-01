@@ -51,6 +51,86 @@ static pid_t into(int fd)
 static void wait_ok(pid_t child)
 {int s;CHECK(waitpid(child,&s,0)==child);CHECK(WIFEXITED(s)&&WEXITSTATUS(s)==0);}
 static int ready[2],release_child[2];
+static void put_at(int directory,const char *name,const char *value)
+{
+    int file=openat(directory,name,O_WRONLY);
+    CHECK(file>=0);
+    write_fd(file,value);
+    CHECK(!close(file));
+}
+static void expect_at(int directory,const char *name,const char *expected)
+{
+    char text[32];
+    contents_at(directory,name,text,sizeof(text));
+    CHECK(!strcmp(text,expected));
+}
+static void *unexpected_thread(void *argument)
+{
+    (void)argument;
+    _exit(10);
+}
+static void pids_controller(void)
+{
+    char controllers[256];
+    contents_at(root,"cgroup.controllers",controllers,sizeof(controllers));
+    CHECK(strstr(controllers,"pids"));
+    put_at(root,"cgroup.subtree_control","+pids");
+    put_at(dir,"cgroup.subtree_control","+pids");
+    put_at(dir,"pids.max","1");
+    CHECK(!mkdirat(dir,"limited",0755));
+    int limited=openat(dir,"limited",O_PATH|O_DIRECTORY);
+    CHECK(limited>=0);
+    expect_at(limited,"pids.current","0\n");
+    expect_at(limited,"pids.max","max\n");
+    pid_t child=into(limited);
+    CHECK(child>=0);
+    if(!child) {
+        CHECK(fork()==-1 && errno==EAGAIN);
+        pthread_t thread;
+        CHECK(pthread_create(&thread,NULL,unexpected_thread,NULL)==EAGAIN);
+        write_fd(ready[1],"R");
+        char byte;
+        CHECK(read(release_child[0],&byte,1)==1);
+        _exit(0);
+    }
+    char byte;
+    CHECK(read(ready[0],&byte,1)==1);
+    expect_at(limited,"pids.current","1\n");
+    CHECK(into(limited)==-1 && errno==EAGAIN);
+    expect_at(dir,"pids.events","max 3\n");
+    expect_at(dir,"pids.events.local","max 3\n");
+    expect_at(limited,"pids.events","max 0\n");
+    put_at(limited,"pids.max","0");
+    pid_t migrated=fork();
+    CHECK(migrated>=0);
+    if(!migrated) {
+        CHECK(read(release_child[0],&byte,1)==1);
+        _exit(0);
+    }
+    char pid[32];
+    snprintf(pid,sizeof(pid),"%d",migrated);
+    put_at(limited,"cgroup.procs",pid);
+    expect_at(dir,"pids.current","2\n");
+    expect_at(limited,"pids.current","2\n");
+    expect_at(limited,"pids.peak","2\n");
+    write_fd(release_child[1],"XX");
+    siginfo_t information;
+    CHECK(!waitid(P_PID,child,&information,WEXITED|WNOWAIT));
+    expect_at(limited,"pids.current","2\n");
+    wait_ok(child);
+    expect_at(limited,"pids.current","1\n");
+    wait_ok(migrated);
+    expect_at(limited,"pids.current","0\n");
+    put_at(limited,"pids.max","max");
+    child=into(limited);
+    CHECK(child>=0);
+    if(!child)_exit(0);
+    wait_ok(child);
+    CHECK(!close(limited) && !unlinkat(dir,"limited",AT_REMOVEDIR));
+    put_at(dir,"cgroup.subtree_control","-pids");
+    put_at(root,"cgroup.subtree_control","-pids");
+    puts("PIDS controller fork thread clone3 migration hierarchical events and reap PASS");
+}
 static void *thread(void *unused)
 {
     (void)unused;write_fd(ready[1],"R");char c;CHECK(read(release_child[0],&c,1)==1);
@@ -151,6 +231,7 @@ int main(int argc,char **argv)
     int trace_status;CHECK(waitpid(child,&trace_status,0)==child&&WIFSTOPPED(trace_status));
     CHECK(!ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACEFORK));CHECK(!ptrace(PTRACE_CONT,child,0,0));wait_ok(child);
     puts("CGROUP CASE delegation-opener PASS");
+    pids_controller();
     CHECK(!close(procs));CHECK(!close(a));CHECK(!unlinkat(dir,"a",AT_REMOVEDIR));CHECK(!close(dir));
     CHECK(!unlinkat(root,"boaros-test",AT_REMOVEDIR));CHECK(!close(root));
     CHECK(!umount(base));CHECK(!rmdir(base));

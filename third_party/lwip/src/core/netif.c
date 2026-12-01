@@ -186,6 +186,19 @@ netif_loopif_init(struct netif *netif)
 #endif
   return ERR_OK;
 }
+
+int boaros_netif_add_loopback(struct netif *netif)
+{
+  ip4_addr_t address, mask, gateway = {0};
+  IP4_ADDR(&address, 127, 0, 0, 1);
+  IP4_ADDR(&mask, 255, 0, 0, 0);
+  if (!netif_add(netif, &address, &mask, &gateway, NULL, netif_loopif_init, ip_input))
+    return 0;
+  IP_ADDR6_HOST(netif->ip6_addr, 0, 0, 0, 0x00000001UL);
+  netif->ip6_addr_state[0] = IP6_ADDR_VALID;
+  netif_set_link_up(netif);
+  return 1;
+}
 #endif /* LWIP_HAVE_LOOPIF */
 
 void
@@ -478,16 +491,16 @@ netif_add(struct netif *netif,
 }
 
 static void
-netif_do_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_addr)
+netif_do_ip_addr_changed(struct netif *netif, const ip_addr_t *old_addr, const ip_addr_t *new_addr)
 {
 #if LWIP_TCP
-  tcp_netif_ip_addr_changed(old_addr, new_addr);
+  tcp_netif_ip_addr_changed(netif->boaros_netns, old_addr, new_addr);
 #endif /* LWIP_TCP */
 #if LWIP_UDP
-  udp_netif_ip_addr_changed(old_addr, new_addr);
+  udp_netif_ip_addr_changed(netif->boaros_netns, old_addr, new_addr);
 #endif /* LWIP_UDP */
 #if LWIP_RAW
-  raw_netif_ip_addr_changed(old_addr, new_addr);
+  raw_netif_ip_addr_changed(netif->boaros_netns, old_addr, new_addr);
 #endif /* LWIP_RAW */
 }
 
@@ -509,7 +522,7 @@ netif_do_set_ipaddr(struct netif *netif, const ip4_addr_t *ipaddr, ip_addr_t *ol
 
     LWIP_DEBUGF(NETIF_DEBUG | LWIP_DBG_STATE, ("netif_set_ipaddr: netif address being changed\n"));
     if (!preserve_pcbs) {
-      netif_do_ip_addr_changed(old_addr, &new_addr);
+      netif_do_ip_addr_changed(netif, old_addr, &new_addr);
     }
 
 #if LWIP_ACD
@@ -829,7 +842,7 @@ netif_remove(struct netif *netif)
 #if LWIP_IPV4
   boaros_ipv4_pmtu_clear(netif);
   if (!ip4_addr_isany_val(*netif_ip4_addr(netif))) {
-    netif_do_ip_addr_changed(netif_ip_addr4(netif), NULL);
+    netif_do_ip_addr_changed(netif, netif_ip_addr4(netif), NULL);
   }
 
 #if LWIP_IGMP
@@ -843,7 +856,7 @@ netif_remove(struct netif *netif)
 #if LWIP_IPV6
   for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
     if (ip6_addr_isvalid(netif_ip6_addr_state(netif, i))) {
-      netif_do_ip_addr_changed(netif_ip_addr6(netif, i), NULL);
+      netif_do_ip_addr_changed(netif, netif_ip_addr6(netif, i), NULL);
     }
   }
 #if LWIP_IPV6_MLD
@@ -1680,7 +1693,7 @@ netif_ip6_addr_set_parts(struct netif *netif, s8_t addr_idx, u32_t i0, u32_t i1,
     ip6_addr_assign_zone(ip_2_ip6(&new_ipaddr), IP6_UNICAST, netif);
 
     if (ip6_addr_isvalid(netif_ip6_addr_state(netif, addr_idx))) {
-      netif_do_ip_addr_changed(netif_ip_addr6(netif, addr_idx), &new_ipaddr);
+      netif_do_ip_addr_changed(netif, netif_ip_addr6(netif, addr_idx), &new_ipaddr);
     }
     /* @todo: remove/re-add mib2 ip6 entries? */
 
@@ -1740,7 +1753,7 @@ netif_ip6_addr_set_state_mode(struct netif *netif, s8_t addr_idx, u8_t state, in
 
     if (old_valid && !new_valid) {
       /* address about to be removed by setting invalid */
-      if (!preserve_pcbs) netif_do_ip_addr_changed(netif_ip_addr6(netif, addr_idx), NULL);
+      if (!preserve_pcbs) netif_do_ip_addr_changed(netif, netif_ip_addr6(netif, addr_idx), NULL);
       /* @todo: remove mib2 ip6 entries? */
     }
     netif->ip6_addr_state[addr_idx] = state;

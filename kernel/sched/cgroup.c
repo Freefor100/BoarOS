@@ -31,22 +31,29 @@ int kernel_cgroup_move(struct kernel_cgroup *destination, int32_t tid, int threa
         /* kernfs authorizes the selected leader even when only another
          * thread remains alive. Exiting tasks retain their original cgroup. */
         struct kernel_cgroup *source = membership(task);
-        int error = kernel_cgroup_migration_permission(source,destination,credentials);
+        struct kernel_cgroup *shared=NULL;
+        int error = kernel_cgroup_migration_permission(source,destination,credentials,&shared);
         if (error) return error;
         if (thread && source != destination) return -KERNEL_EOPNOTSUPP;
         task = representative(task,thread);
         if (!task || membership(task) == destination) return 0;
+        if (membership(task) != source) shared=NULL;
+        error = kernel_cgroup_domain_locked(destination);
+        if (error) return error;
         old = task->cgroup;
         struct kernel_task *leader = task->group_leader, *member = leader;
+        unsigned moved = 0;
         do {
             if (live(member)) {
                 if (member->cgroup != old) __builtin_trap();
                 if (old) { if (!old->members) __builtin_trap(); old->members--; released++; }
-                member->cgroup = destination == kernel_cgroup_root() ? 0 : kernel_cgroup_get(destination);
+                member->cgroup = destination->parent ? kernel_cgroup_get(destination) : NULL;
                 if (member->cgroup) member->cgroup->members++;
+                moved++;
             }
             member = member->group_next;
         } while (member != leader);
+        kernel_cgroup_pids_move_locked(old,destination,shared,moved);
     }
     while (released--) kernel_cgroup_put(old);
     return 0;

@@ -574,6 +574,7 @@ struct netif *boaros_lwip_ip6_route(const ip6_addr_t *source,const ip6_addr_t *d
     if(ip6_addr_ismulticast(destination)) {
         struct netif *chosen=NULL;
         for(struct netif *n=netif_list;n;n=n->next) {
+            if(n->boaros_netns)continue;
             if(!netif_is_up(n) || !netif_is_link_up(n) || (n->hwaddr_len && n->mtu<1280) ||
                (ip6_addr_has_zone(destination) && !ip6_addr_test_zone(destination,n)))continue;
             if(ip6_addr_ismulticast_iflocal(destination) && n->hwaddr_len)continue;
@@ -589,6 +590,7 @@ struct netif *boaros_lwip_ip6_route(const ip6_addr_t *source,const ip6_addr_t *d
     }
     struct netif *best=NULL,*fallback=NULL,*advertised=NULL;int length=-1;
     for(struct netif *n=netif_list;n;n=n->next) {
+            if(n->boaros_netns)continue;
         if(!netif_is_up(n) || !netif_is_link_up(n) || (n->hwaddr_len && n->mtu<1280))continue;
         int source_ok=ip6_addr_isany(source),global=0;
         for(unsigned i=0;i<LWIP_IPV6_NUM_ADDRESSES;i++) {

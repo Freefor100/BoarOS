@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused read-only RTNETLINK syscall contract, using an already built static ELF/kernel."""
+"""Focused RTNETLINK syscall contract, using an already built static ELF/kernel."""
 import argparse
 import os
 from pathlib import Path
@@ -35,8 +35,12 @@ if a.arch=='riscv':command+=['-global','virtio-mmio.force-legacy=false']
 log=work/'guest.log'
 harness.run_logged(command,log,timeout=120)
 text=log.read_text()
-if (a.ip and 'RTNETLINK iproute2 PASS' not in text) or 'RTNETLINK ALL PASS' not in text or 'RTNETLINK FAIL' in text or 'RTNETLINK answers:' in text or 'ioctl(' in text or not profile.root_poweroff_success(text):
+ip_checks=('RTNETLINK iproute2 PASS',
+           'RTNETLINK veth network namespace link move route TCP and UDP PASS',
+           'RTNETLINK named namespace create enter fd target and delete PASS')
+if (a.ip and any(mark not in text for mark in ip_checks)) or 'RTNETLINK ALL PASS' not in text or 'RTNETLINK FAIL' in text or 'RTNETLINK answers:' in text or 'ioctl(' in text or not profile.root_poweroff_success(text):
     raise RuntimeError(f'incomplete RTNETLINK contract or root cleanup: {log}')
 if a.network and a.ip and ('eth0' not in text or 'default via' not in text):
     raise RuntimeError(f'missing real Ethernet/default route: {log}')
-disk.unlink();print(f'PASS read-only RTNETLINK {a.arch} cpus={a.cpus}: {log}')
+harness.run_logged(['e2fsck','-fn',str(disk)],work/'fsck.log')
+disk.unlink();print(f'PASS RTNETLINK {a.arch} cpus={a.cpus}: {log}')

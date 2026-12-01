@@ -1,0 +1,654 @@
+#include "net_namespace_internal.h"
+#include <kernel/errno.h>
+#include <kernel/heap.h>
+#include <kernel/network.h>
+#include <kernel/socket.h>
+#include <kernel/task.h>
+#include <kernel/task_state.h>
+#include <string.h>
+#include "boaros_lwip.h"
+#include "lwip/def.h"
+#include "lwip/etharp.h"
+#include "lwip/ip.h"
+#include "lwip/ip4_frag.h"
+#include "lwip/nd6.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "netif/ethernet.h"
+
+#define VETH_QUEUE 32U
+#define NETNS_INTERFACES 16U
+#define IPV4_ROUTE_REPLACE 0x100U
+#define IPV4_ROUTE_EXCLUSIVE 0x200U
+#define IPV4_ROUTE_CREATE 0x400U
+
+struct kernel_net_namespace {
+    struct kernel_namespace base;
+    struct kernel_net_namespace *next;
+    struct netif loop;
+    struct kernel_ipv4_route_update routes[KERNEL_IPV4_ROUTE_MAX];
+    unsigned route_count;
+};
+
+struct veth_end {
+    struct netif interface;
+    struct kernel_heap *heap;
+    struct veth_end *peer;
+    struct veth_end *ready_next, **ready_previous;
+    struct pbuf *frames[VETH_QUEUE];
+    uint32_t broadcast;
+    uint8_t mac[6];
+    uint8_t head, count, address_scope, has_broadcast;
+    char name[16];
+};
+
+static struct kernel_net_namespace initial={
+    .base={.references=1,.type=KERNEL_NS_NET,.id=KERNEL_NS_INITIAL_NET_ID}
+};
+static struct kernel_net_namespace *net_namespaces;
+static struct veth_end *veth_ready;
+static struct veth_end **veth_ready_tail=&veth_ready;
+
+struct kernel_net_namespace *kernel_netns_initial(void) { return &initial; }
+struct kernel_net_namespace *kernel_netns_get(struct kernel_net_namespace *ns)
+{ return ns==&initial ? ns : (void *)kernel_namespace_get(kernel_netns_base(ns)); }
+void kernel_netns_put(struct kernel_net_namespace *ns)
+{ if (ns!=&initial)kernel_namespace_put(kernel_netns_base(ns)); }
+uint64_t kernel_netns_id(const struct kernel_net_namespace *ns) { return ns->base.id; }
+
+static struct kernel_net_namespace *find_netns(uint64_t tag)
+{
+    if(!tag)return &initial;
+    for(struct kernel_net_namespace *ns=net_namespaces;ns;ns=ns->next)
+        if(ns->base.id==tag)return ns;
+    return NULL;
+}
+static struct veth_end *veth(const struct netif *interface)
+{ return interface->boaros_virtual; }
+
+const char *kernel_netns_interface_name(const struct netif *n)
+{
+    const struct veth_end *end=veth(n);
+    if(end)return end->name;
+    if(n->name[0]=='l' && n->name[1]=='o')return "lo";
+    if(n->name[0]=='i' && n->name[1]=='z')return "eth1";
+    return "eth0";
+}
+unsigned kernel_netns_interface_index(const struct netif *n)
+{
+    return n->boaros_netns && !n->hwaddr_len ? 1U : netif_get_index(n);
+}
+unsigned kernel_netns_interface_peer(const struct netif *n)
+{
+    struct veth_end *end=veth(n);
+    return end && end->peer ? kernel_netns_interface_index(&end->peer->interface) : 0;
+}
+unsigned kernel_netns_interface_ipv4_scope(const struct netif *n)
+{
+    struct veth_end *end=veth(n);
+    return end ? end->address_scope : !n->hwaddr_len ? 254U : 0U;
+}
+unsigned kernel_netns_interface_ipv4_broadcast(const struct netif *n)
+{
+    struct veth_end *end=veth(n);
+    if(end && end->has_broadcast)return end->broadcast;
+    return netif_ip4_addr(n)->addr | ~netif_ip4_netmask(n)->addr;
+}
+struct netif *kernel_netns_interface(uint64_t tag,unsigned index)
+{
+    if(!index || index>UINT8_MAX)return NULL;
+    if(tag && index==1) {
+        struct kernel_net_namespace *ns=find_netns(tag);
+        return ns ? &ns->loop : NULL;
+    }
+    struct netif *n=netif_get_by_index(index);
+    return n && n->boaros_netns==tag ? n : NULL;
+}
+
+static struct netif *find_interface(uint64_t tag,const char *name)
+{
+    for(struct netif *n=netif_list;n;n=n->next)
+        if(n->boaros_netns==tag && !strcmp(name,kernel_netns_interface_name(n)))return n;
+    return NULL;
+}
+
+static struct netif *select_interface(uint64_t tag,const struct kernel_link_update *a)
+{ return a->index ? kernel_netns_interface(tag,a->index) : find_interface(tag,a->name); }
+
+static unsigned interface_count(uint64_t tag,int global)
+{
+    unsigned count=0;
+    for(struct netif *n=netif_list;n;n=n->next)
+        if(global || n->boaros_netns==tag)count++;
+    return count;
+}
+
+static void unqueue(struct veth_end *end)
+{
+    if(!end->ready_previous)return;
+    *end->ready_previous=end->ready_next;
+    if(end->ready_next)end->ready_next->ready_previous=end->ready_previous;
+    else veth_ready_tail=end->ready_previous;
+    end->ready_previous=NULL;
+    end->ready_next=NULL;
+}
+static void queue_end(struct veth_end *end)
+{
+    if(end->ready_previous)return;
+    end->ready_previous=veth_ready_tail;
+    *veth_ready_tail=end;
+    veth_ready_tail=&end->ready_next;
+}
+static void discard_ingress(struct veth_end *end)
+{
+    unqueue(end);
+    while(end->count) {
+        pbuf_free(end->frames[end->head]);
+        end->head=(end->head+1)%VETH_QUEUE;
+        end->count--;
+    }
+}
+static void flush_loopback(struct netif *n)
+{
+    while(n->loop_first) {
+        struct pbuf *first=n->loop_first,*last=first;
+        while(last->tot_len!=last->len)last=last->next;
+        n->loop_first=last->next;
+        last->next=NULL;
+        pbuf_free(first);
+    }
+    n->loop_last=NULL;
+}
+static void routes_publish(struct kernel_net_namespace *ns)
+{
+    uint64_t tag=kernel_netns_tag(ns);
+    for(struct netif *n=netif_list;n;n=n->next)
+        if(n->boaros_netns==tag)n->boaros_static_routes=ns->route_count!=0;
+    boaros_lwip_ipv4_path_changed();
+}
+static void routes_remove_interface(struct netif *n)
+{
+    struct kernel_net_namespace *ns=find_netns(n->boaros_netns);
+    unsigned index=kernel_netns_interface_index(n);
+    if(!ns || !ns->route_count)return;
+    unsigned original=ns->route_count;
+    for(unsigned i=0;i<ns->route_count;) {
+        if(ns->routes[i].index==index)ns->routes[i]=ns->routes[--ns->route_count];
+        else i++;
+    }
+    if(original!=ns->route_count)routes_publish(ns);
+}
+static void detach_interface(struct netif *n)
+{
+    routes_remove_interface(n);
+    flush_loopback(n);
+    kernel_socket_packet_detach(n);
+    ip4_reass_cleanup_netif(n);
+    etharp_cleanup_netif(n);
+    nd6_cleanup_netif(n);
+    boaros_ipv4_pmtu_clear(n);
+    netif_remove(n);
+}
+static void remove_pair(struct veth_end *end)
+{
+    struct veth_end *peer=end->peer;
+    end->peer=peer->peer=NULL;
+    discard_ingress(end);discard_ingress(peer);
+    detach_interface(&end->interface);detach_interface(&peer->interface);
+    kernel_heap_release(peer->heap,peer);
+    kernel_heap_release(end->heap,end);
+}
+
+void kernel_veth_purge(void)
+{
+    for(struct netif *n=netif_list;n;) {
+        if(veth(n)) {
+            remove_pair(veth(n));
+            n=netif_list;
+        } else n=n->next;
+    }
+    initial.route_count=0;
+    routes_publish(&initial);
+}
+
+static void destroy_namespace(struct kernel_namespace *base)
+{
+    struct kernel_net_namespace *ns=(void *)base;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    for(;;) {
+        struct netif *n;
+        for(n=netif_list;n;n=n->next)
+            if(n->boaros_netns==base->id && veth(n))break;
+        if(!n)break;
+        remove_pair(veth(n));
+    }
+    detach_interface(&ns->loop);
+    struct kernel_net_namespace **link=&net_namespaces;
+    while(*link!=ns)link=&(*link)->next;
+    *link=ns->next;
+    kernel_socket_protocol_leave(&scope);
+    kernel_heap_release(base->heap,ns);
+}
+
+int kernel_netns_create(struct kernel_heap *heap,struct kernel_net_namespace **out)
+{
+    struct kernel_net_namespace *ns;
+    if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ns),(void **)&ns))return -KERNEL_ENOMEM;
+    kernel_socket_network_initialize();
+    kernel_namespace_init(&ns->base,KERNEL_NS_NET,heap,destroy_namespace);
+    ns->loop.boaros_netns=ns->base.id;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    int added=interface_count(0,1)<UINT8_MAX && boaros_netif_add_loopback(&ns->loop);
+    if(added) {
+        ns->next=net_namespaces;
+        net_namespaces=ns;
+    }
+    kernel_socket_protocol_leave(&scope);
+    if(!added){kernel_heap_release(heap,ns);return -KERNEL_ENOSPC;}
+    *out=ns;
+    return 0;
+}
+
+static err_t veth_input(struct pbuf *packet,struct netif *n)
+{
+    if(pbuf_get_at(packet,12)==0x86 && pbuf_get_at(packet,13)==0xdd) {
+        pbuf_free(packet);
+        return ERR_OK;
+    }
+    return ethernet_input(packet,n);
+}
+
+static err_t enqueue_wire(struct netif *n,struct pbuf *packet)
+{
+    struct veth_end *end=veth(n),*peer=end->peer;
+    if(!netif_is_link_up(n) || !peer || !netif_is_up(&peer->interface))return ERR_IF;
+    if(peer->count==VETH_QUEUE)return ERR_MEM;
+    int wake=!veth_ready;
+    peer->frames[(peer->head+peer->count)%VETH_QUEUE]=packet;
+    peer->count++;
+    queue_end(peer);
+    if(wake)kernel_socket_veth_ready();
+    return ERR_OK;
+}
+static err_t veth_output(struct netif *n,struct pbuf *packet)
+{
+    struct veth_end *peer=veth(n)->peer;
+    if(!netif_is_link_up(n) || !peer || !netif_is_up(&peer->interface))return ERR_IF;
+    if(peer->count==VETH_QUEUE)return ERR_MEM;
+    struct pbuf *copy=pbuf_clone(PBUF_RAW,PBUF_RAM,packet);
+    if(!copy)return ERR_MEM;
+    err_t error=enqueue_wire(n,copy);
+    if(error)pbuf_free(copy);
+    else kernel_socket_packet_ethernet(n,packet,NULL,packet->tot_len,1);
+    return error;
+}
+int kernel_veth_raw_frame(struct netif *n,const void *frame,uint16_t size)
+{
+    struct pbuf *p=pbuf_alloc(PBUF_RAW,size,PBUF_RAM);
+    if(!p)return -KERNEL_ENOMEM;
+    err_t error=pbuf_take(p,frame,size);
+    if(!error)error=enqueue_wire(n,p);
+    if(error)pbuf_free(p);
+    return error==ERR_MEM ? -KERNEL_EAGAIN : error ? -KERNEL_ENETDOWN : 0;
+}
+int kernel_veth_pending(void) { return veth_ready!=NULL; }
+unsigned kernel_veth_poll(unsigned budget)
+{
+    unsigned count=0;
+    while(veth_ready && count<budget) {
+        struct veth_end *end=veth_ready;
+        struct netif *n=&end->interface;
+        struct pbuf *p=end->frames[end->head];
+        end->head=(end->head+1)%VETH_QUEUE;
+        unqueue(end);
+        if(--end->count)queue_end(end);
+        kernel_socket_packet_ethernet(n,p,NULL,p->tot_len,0);
+        if(n->input(p,n)!=ERR_OK)pbuf_free(p);
+        count++;
+    }
+    return count;
+}
+static err_t veth_no_ipv6(struct netif *n,struct pbuf *p,const ip6_addr_t *destination)
+{ (void)n;(void)p;(void)destination;return ERR_RTE; }
+
+static err_t veth_init(struct netif *n)
+{
+    struct veth_end *end=n->state;
+    n->boaros_virtual=end;
+    n->name[0]='v';n->name[1]='e';
+    n->mtu=1500;
+    n->hwaddr_len=6;
+    memcpy(n->hwaddr,end->mac,6);
+    n->flags=NETIF_FLAG_ETHERNET|NETIF_FLAG_ETHARP|NETIF_FLAG_BROADCAST|NETIF_FLAG_IGMP;
+    n->output=etharp_output;n->output_ip6=veth_no_ipv6;n->linkoutput=veth_output;
+    n->ip6_autoconfig_enabled=0;
+    return ERR_OK;
+}
+static int attach_veth(struct veth_end *end,uint64_t tag)
+{
+    struct netif *n=&end->interface;
+    ip4_addr_t empty={0};
+    n->boaros_netns=tag;
+    struct kernel_net_namespace *ns=find_netns(tag);
+    n->boaros_static_routes=ns && ns->route_count;
+    return netif_add(n,&empty,&empty,&empty,end,veth_init,veth_input)!=NULL;
+}
+void kernel_veth_carrier_changed(struct netif *interface)
+{
+    struct veth_end *end=veth(interface);
+    if(!end || !end->peer)return;
+    struct netif *peer=&end->peer->interface;
+    if(netif_is_up(interface) && netif_is_up(peer)) {
+        netif_set_link_up(interface);netif_set_link_up(peer);
+    } else {
+        discard_ingress(end);discard_ingress(end->peer);
+        netif_set_link_down(interface);netif_set_link_down(peer);
+    }
+}
+static int valid_attrs(const struct kernel_link_update *a)
+{
+    if(a->requested_index || (a->change&~1U))return -KERNEL_EOPNOTSUPP;
+    if(a->mtu && (a->mtu<68 || a->mtu>UINT16_MAX-14))return -KERNEL_EINVAL;
+    if(a->has_mac && ((a->mac[0]&1) ||
+        !(a->mac[0]|a->mac[1]|a->mac[2]|a->mac[3]|a->mac[4]|a->mac[5])))return -KERNEL_EADDRNOTAVAIL;
+    return 0;
+}
+static void generated_name(char name[16],unsigned ordinal)
+{
+    char digits[3];unsigned n=0;
+    do {digits[n++]=(char)('0'+ordinal%10);ordinal/=10;}while(ordinal);
+    memcpy(name,"veth",4);
+    for(unsigned i=0;i<n;i++)name[4+i]=digits[n-1-i];
+    name[4+n]=0;
+}
+static int choose_name(char out[16],uint64_t tag,const char *name,const char *reserved)
+{
+    if(name && *name) {
+        if(find_interface(tag,name) || (reserved && !strcmp(name,reserved)))return -KERNEL_EEXIST;
+        memcpy(out,name,strlen(name)+1);
+    } else {
+        for(unsigned i=0;i<=UINT8_MAX;i++) {
+            generated_name(out,i);
+            if(!find_interface(tag,out) && (!reserved || strcmp(out,reserved)))return 0;
+        }
+        return -KERNEL_ENOSPC;
+    }
+    return 0;
+}
+static int reserve_end(struct kernel_heap *heap,struct veth_end **out)
+{
+    if(kernel_heap_allocate_zeroed(heap,1,sizeof(**out),(void **)out))return -KERNEL_ENOMEM;
+    (*out)->heap=heap;
+    return 0;
+}
+static void update_end(struct veth_end *end,const struct kernel_link_update *a)
+{
+    struct netif *n=&end->interface;
+    if(a->has_mac) {
+        memcpy(end->mac,a->mac,6);
+        memcpy(n->hwaddr,a->mac,6);
+        etharp_cleanup_netif(n);
+    }
+    if(a->mtu)n->mtu=(uint16_t)a->mtu;
+    if(a->change&1) {
+        if(a->flags&1)netif_set_up(n);
+        else netif_set_down(n);
+        kernel_veth_carrier_changed(n);
+    }
+}
+
+int kernel_veth_create(struct kernel_net_namespace *ns,const struct kernel_link_update *a,
+    const struct kernel_link_update *b)
+{
+    int error=valid_attrs(a);
+    if(!error)error=valid_attrs(b);
+    if(error)return error;
+    struct kernel_heap *heap=kernel_task_current()->files.heap;
+    struct veth_end *left,*right;
+    error=reserve_end(heap,&left);
+    if(error)return error;
+    error=reserve_end(heap,&right);
+    if(error){kernel_heap_release(heap,left);return error;}
+    uint64_t ta=kernel_netns_tag(a->target?a->target:ns),tb=kernel_netns_tag(b->target?b->target:ns);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_network_initialize();
+    kernel_socket_protocol_enter(&scope);
+    if(interface_count(0,1)>UINT8_MAX-2 ||
+        interface_count(ta,0)>NETNS_INTERFACES-(ta==tb?2:1) ||
+        (ta!=tb && interface_count(tb,0)==NETNS_INTERFACES))error=-KERNEL_ENOSPC;
+    if(!error)error=choose_name(left->name,ta,a->new_name,
+        ta==tb && b->new_name[0]?b->new_name:NULL);
+    if(!error)error=choose_name(right->name,tb,b->new_name,ta==tb?left->name:NULL);
+    if(!error && !attach_veth(left,ta))error=-KERNEL_ENOMEM;
+    if(!error && !attach_veth(right,tb)) {
+        detach_interface(&left->interface);
+        error=-KERNEL_ENOMEM;
+    }
+    if(!error) {
+        struct veth_end *ends[]={left,right};
+        left->peer=right;right->peer=left;
+        for(unsigned i=0;i<2;i++) {
+            struct veth_end *end=ends[i];
+            end->mac[0]=2;end->mac[5]=netif_get_index(&end->interface);
+            memcpy(end->interface.hwaddr,end->mac,6);
+        }
+        update_end(left,a);update_end(right,b);
+    }
+    kernel_socket_protocol_leave(&scope);
+    if(error){kernel_heap_release(heap,right);kernel_heap_release(heap,left);}
+    return error;
+}
+
+int kernel_net_link_change(struct kernel_net_namespace *ns,const struct kernel_link_update *a)
+{
+    int error=valid_attrs(a);
+    if(error)return error;
+    uint64_t tag=kernel_netns_tag(ns),target=a->target?kernel_netns_tag(a->target):tag;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_network_initialize();
+    kernel_socket_protocol_enter(&scope);
+    struct netif *n=select_interface(tag,a);
+    if(!n)error=-KERNEL_ENODEV;
+    else if(!veth(n)) {
+        if(a->new_name[0] || target!=tag || a->has_mac ||
+           (a->mtu && a->mtu!=n->mtu))error=-KERNEL_EOPNOTSUPP;
+        else if(a->change&1)kernel_socket_set_netif_up(n,a->flags&1);
+    } else {
+        struct veth_end *end=veth(n);
+        if(a->new_name[0] || target!=tag) {
+            const char *name=a->new_name[0]?a->new_name:end->name;
+            struct netif *conflict=find_interface(target,name);
+            if(conflict && conflict!=n)error=-KERNEL_EEXIST;
+            else if(target!=tag && interface_count(target,0)==NETNS_INTERFACES)error=-KERNEL_ENOSPC;
+            else {
+                if(target!=tag) {
+                    uint16_t mtu=n->mtu;
+                    discard_ingress(end);
+                    detach_interface(n);
+                    if(!attach_veth(end,target))__builtin_trap();
+                    n->mtu=mtu;
+                    end->broadcast=end->address_scope=end->has_broadcast=0;
+                    kernel_veth_carrier_changed(n);
+                }
+                if(name!=end->name)memcpy(end->name,name,strlen(name)+1);
+            }
+        }
+        if(!error)update_end(end,a);
+    }
+    kernel_socket_protocol_leave(&scope);
+    return error;
+}
+
+int kernel_net_link_delete(struct kernel_net_namespace *ns,const struct kernel_link_update *a)
+{
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *n=select_interface(kernel_netns_tag(ns),a);
+    int error=!n ? -KERNEL_ENODEV : !veth(n) ? -KERNEL_EOPNOTSUPP : 0;
+    if(!error)remove_pair(veth(n));
+    kernel_socket_protocol_leave(&scope);
+    return error;
+}
+
+static uint32_t network_mask(unsigned prefix)
+{ return prefix ? lwip_htonl(UINT32_MAX<<(32-prefix)) : 0; }
+
+int kernel_net_ipv4_address_change(struct kernel_net_namespace *ns,
+    const struct kernel_ipv4_address_update *a,unsigned flags,int add)
+{
+    if(a->prefix>32 || !a->address ||
+       (lwip_ntohl(a->address)>>28)==14)return -KERNEL_EINVAL;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *n=kernel_netns_interface(kernel_netns_tag(ns),a->index);
+    int error=0;
+    if(!n)error=-KERNEL_ENODEV;
+    else {
+        uint32_t old=netif_ip4_addr(n)->addr,mask=network_mask(a->prefix);
+        if(add && old && !(flags&IPV4_ROUTE_REPLACE))
+            error=old==a->address ? -KERNEL_EEXIST : -KERNEL_EOPNOTSUPP;
+        else if(!add && (old!=a->address || netif_ip4_netmask(n)->addr!=mask))
+            error=-KERNEL_EADDRNOTAVAIL;
+        else {
+            struct veth_end *end=veth(n);
+            if(end){
+                end->has_broadcast=add && a->has_broadcast;
+                end->broadcast=a->broadcast;end->address_scope=add?a->scope:0;
+            }
+            ip4_addr_t ip={add?a->address:0},netmask={add?mask:0},gw={0};
+            netif_set_addr(n,&ip,&netmask,&gw);
+        }
+    }
+    kernel_socket_protocol_leave(&scope);
+    return error;
+}
+
+static unsigned prefix_length(uint32_t mask)
+{
+    unsigned bits=0;
+    mask=lwip_ntohl(mask);
+    while(mask&0x80000000U) {bits++;mask<<=1;}
+    return bits;
+}
+static int usable_route(struct netif *n)
+{
+    return n && netif_is_up(n) && netif_is_link_up(n) && netif_ip4_addr(n)->addr;
+}
+static const struct kernel_ipv4_route_update *best_route(
+    const struct kernel_net_namespace *ns,const ip4_addr_t *dest,unsigned minimum)
+{
+    const struct kernel_ipv4_route_update *best=NULL;
+    for(unsigned i=0;i<ns->route_count;i++) {
+        const struct kernel_ipv4_route_update *r=&ns->routes[i];
+        if(r->prefix<minimum || (dest->addr&network_mask(r->prefix))!=r->destination ||
+           !usable_route(kernel_netns_interface(kernel_netns_tag(ns),r->index)))
+            continue;
+        if(!best || r->prefix>best->prefix ||
+           (r->prefix==best->prefix && r->metric<best->metric))best=r;
+    }
+    return best;
+}
+
+static struct netif *route_select(const struct kernel_net_namespace *ns,
+    const ip4_addr_t *dest,const struct kernel_ipv4_route_update **explicit)
+{
+    uint64_t tag=kernel_netns_tag(ns);
+    struct netif *chosen=NULL;
+    unsigned longest=0;
+    for(struct netif *n=netif_list;n;n=n->next) {
+        if(n->boaros_netns!=tag || !usable_route(n))continue;
+        if(n->hwaddr_len && ip4_addr_isloopback(dest))continue;
+        if(ip4_addr_cmp(dest,netif_ip4_addr(n)))return n;
+        uint32_t mask=netif_ip4_netmask(n)->addr;
+        if(mask && ((dest->addr^netif_ip4_addr(n)->addr)&mask)==0) {
+            unsigned prefix=prefix_length(mask);
+            if(!chosen || prefix>longest) {chosen=n;longest=prefix;}
+        }
+    }
+    if(ip4_addr_isloopback(dest))return chosen;
+    const struct kernel_ipv4_route_update *r=best_route(ns,dest,chosen?longest+1:0);
+    if(r) {
+        *explicit=r;
+        return kernel_netns_interface(tag,r->index);
+    }
+    return chosen?chosen:!tag && usable_route(netif_default)?netif_default:NULL;
+}
+struct netif *boaros_netns_ip4_route(uint64_t tag,const ip4_addr_t *dest)
+{
+    if(!tag && !initial.route_count)return ip4_route(dest);
+    struct kernel_net_namespace *ns=find_netns(tag);
+    const struct kernel_ipv4_route_update *route;
+    return ns ? route_select(ns,dest,&route) : NULL;
+}
+struct netif *boaros_netns_ip_route(uint64_t tag,const ip_addr_t *source,const ip_addr_t *dest)
+{
+    if(!IP_IS_V6(dest))return boaros_netns_ip4_route(tag,ip_2_ip4(dest));
+    if(!tag)return ip6_route(ip_2_ip6(source),ip_2_ip6(dest));
+    /* The virtual Ethernet control plane currently configures IPv4.
+     * Keep the socket's IPv6 loopback local to its own namespace. */
+    struct kernel_net_namespace *ns=find_netns(tag);
+    return ns && netif_is_up(&ns->loop) && ip6_addr_isloopback(ip_2_ip6(dest)) ? &ns->loop : NULL;
+}
+int boaros_netns_next_hop(struct netif *n,const ip4_addr_t *dest,ip4_addr_t *next)
+{
+    struct kernel_net_namespace *ns=find_netns(n->boaros_netns);
+    const struct kernel_ipv4_route_update *route=NULL;
+    if(!ns || route_select(ns,dest,&route)!=n || !route)return 0;
+    next->addr=route->gateway?route->gateway:dest->addr;
+    return 1;
+}
+size_t kernel_netns_routes_locked(const struct kernel_net_namespace *ns,
+    struct kernel_ipv4_route_update *out)
+{
+    memcpy(out,ns->routes,ns->route_count*sizeof(*out));
+    return ns->route_count;
+}
+
+int kernel_net_ipv4_route_change(struct kernel_net_namespace *ns,
+    const struct kernel_ipv4_route_update *a,unsigned flags,int add)
+{
+    if(a->prefix>32 || (a->destination & ~network_mask(a->prefix)))return -KERNEL_EINVAL;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    uint64_t tag=kernel_netns_tag(ns);
+    struct kernel_ipv4_route_update updated=*a;
+    int error=0,found=-1;
+    for(unsigned i=0;i<ns->route_count;i++) {
+        struct kernel_ipv4_route_update *r=&ns->routes[i];
+        if(r->destination==a->destination && r->prefix==a->prefix && r->metric==a->metric &&
+           (add || ((!a->index || a->index==r->index) && (!a->gateway || a->gateway==r->gateway)))) {
+            found=(int)i;
+            break;
+        }
+    }
+    if(!add) {
+        if(found<0)error=-KERNEL_ESRCH;
+        else ns->routes[found]=ns->routes[--ns->route_count];
+    } else if(found>=0 && (!(flags&IPV4_ROUTE_REPLACE) || (flags&IPV4_ROUTE_EXCLUSIVE)))
+        error=-KERNEL_EEXIST;
+    else if(found<0 && (!(flags&IPV4_ROUTE_CREATE) || ns->route_count==KERNEL_IPV4_ROUTE_MAX))
+        error=(flags&IPV4_ROUTE_CREATE)?-KERNEL_ENOSPC:-KERNEL_ENOENT;
+    else {
+        struct netif *n=kernel_netns_interface(tag,a->index);
+        if(!n && a->gateway && !a->index) {
+            ip4_addr_t hop={a->gateway};
+            n=boaros_netns_ip4_route(tag,&hop);
+        }
+        if(!n)error=a->index ? -KERNEL_ENODEV : -KERNEL_ENETUNREACH;
+        else if(a->source && a->source!=netif_ip4_addr(n)->addr)
+            error=-KERNEL_EADDRNOTAVAIL;
+        else if(a->gateway &&
+            ((a->gateway^netif_ip4_addr(n)->addr)&netif_ip4_netmask(n)->addr))
+            error=-KERNEL_ENETUNREACH;
+        else {
+            updated.index=kernel_netns_interface_index(n);
+            if(found<0)found=(int)ns->route_count++;
+            ns->routes[found]=updated;
+        }
+    }
+    if(!error)routes_publish(ns);
+    kernel_socket_protocol_leave(&scope);
+    return error;
+}

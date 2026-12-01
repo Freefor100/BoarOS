@@ -11,6 +11,7 @@
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 #include "lwip/udp.h"
+#include "lwip_initial_namespace.h"
 
 #include <stddef.h>
 #include <stdint.h>

@@ -70,6 +70,7 @@ struct kernel_vfs_instance {
     unsigned fanotify_interest_count[32], fanotify_parent_count[32];
     unsigned fanotify_create_targets;
     uint64_t device_id; /* Filesystem st_dev, shared by every mount view. */
+    struct kernel_namespace *namespace_file; /* nsfs keeps the exported namespace alive. */
     char *owned_source_name; /* Non-disk mount source retained by the instance. */
 };
 

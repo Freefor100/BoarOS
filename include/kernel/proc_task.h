@@ -1,6 +1,7 @@
 #ifndef BOAROS_KERNEL_PROC_TASK_H
 #define BOAROS_KERNEL_PROC_TASK_H
 
+#include <kernel/namespace.h>
 #include <kernel/pid.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -106,8 +107,10 @@ int kernel_proc_mounts_snapshot(kernel_pid_t,uint64_t,struct kernel_fs_mounts *)
 int kernel_proc_namespace_handle(kernel_pid_t,uint64_t,uint32_t,struct kernel_namespace **);
 /* Requested entries are returned with real references, in MNT/UTS/IPC order. */
 /* Caller retains the identity (e.g. a pidfd); no local-number reinterpretation. */
-int kernel_proc_namespaces_identity_handle(struct kernel_pid *,uint32_t,struct kernel_namespace *owners[4]);
-int kernel_proc_namespaces_handle(kernel_pid_t,uint64_t,uint32_t,int fscreds,struct kernel_namespace *owners[4]);
+int kernel_proc_namespaces_identity_handle(struct kernel_pid *,uint32_t,
+    struct kernel_namespace *owners[KERNEL_NS_SLOT_COUNT]);
+int kernel_proc_namespaces_handle(kernel_pid_t,uint64_t,uint32_t,int fscreds,
+    struct kernel_namespace *owners[KERNEL_NS_SLOT_COUNT]);
 /* Retain the already resolved proc process inode's identity, not a later
  * numeric lookup. The node releases this owner after its final reference. */
 int kernel_proc_process_identity_acquire(kernel_pid_t pid,uint64_t identity,

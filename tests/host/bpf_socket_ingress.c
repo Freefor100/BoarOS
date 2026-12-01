@@ -11,6 +11,7 @@
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/pbuf.h"
 #include "lwip/stats.h"
+#include "lwip_initial_namespace.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>

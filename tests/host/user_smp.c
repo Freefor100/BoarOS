@@ -366,6 +366,8 @@ struct kernel_task *process_find_identity(kernel_pid_t pid, enum kernel_pid_role
 { (void)role; for (unsigned i=0; i<4; i++) if (tasks[i].tid==pid) return &tasks[i]; return 0; }
 void kernel_cgroup_put(struct kernel_cgroup *group)
 {assert(!group);}
+void kernel_cgroup_task_release_locked(struct kernel_cgroup *group)
+{assert(!group);}
 
 struct kernel_pid_registry *process_pid_active(const struct kernel_task *task)
 {(void)task;return &scheduler.identities;}

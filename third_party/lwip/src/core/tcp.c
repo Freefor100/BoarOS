@@ -206,7 +206,7 @@ static u8_t tcp_timer;
 static u8_t tcp_timer_ctr;
 static struct boaros_lwip_cork_queue tcp_corks;
 #endif
-static u16_t tcp_new_port(void);
+static u16_t tcp_new_port(const struct tcp_pcb *candidate);
 
 static err_t tcp_close_shutdown_fin(struct tcp_pcb *pcb);
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
@@ -1048,7 +1048,7 @@ tcp_bind(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
 #endif /* LWIP_IPV6 && LWIP_IPV6_SCOPES */
 
   if (port == 0) {
-    port = tcp_new_port();
+    port = tcp_new_port(pcb);
     if (port == 0) {
       return ERR_BUF;
     }
@@ -1060,7 +1060,7 @@ tcp_bind(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
 #endif
     for (i = 0; i < max_pcb_list; i++) {
       for (cpcb = *tcp_pcb_lists[i]; cpcb != NULL; cpcb = cpcb->next) {
-        if (cpcb->local_port == port &&
+        if (cpcb->local_port == port && cpcb->boaros_netns == pcb->boaros_netns &&
             (!pcb->netif_idx || !cpcb->netif_idx || pcb->netif_idx==cpcb->netif_idx)) {
 #if SO_REUSE
           /* Omit checking for the same port if both pcbs have REUSEADDR set.
@@ -1218,7 +1218,7 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
        is declared (listen-/connection-pcb), we have to make sure now that
        this port is only used once for every local IP. */
     for (lpcb = tcp_listen_pcbs.listen_pcbs; lpcb != NULL; lpcb = lpcb->next) {
-      if ((lpcb->local_port == pcb->local_port) &&
+      if ((lpcb->local_port == pcb->local_port) && lpcb->boaros_netns == pcb->boaros_netns &&
           (!pcb->netif_idx || !lpcb->netif_idx || pcb->netif_idx==lpcb->netif_idx) &&
           ip_addr_eq(&lpcb->local_ip, &pcb->local_ip) &&
           !boaros_reuseport_share((const struct ip_pcb *)pcb, (const struct ip_pcb *)lpcb)) {
@@ -1249,6 +1249,7 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   lpcb->boaros_ipv4_mtu_discover = pcb->boaros_ipv4_mtu_discover;
   lpcb->boaros_reuseport_group_id = 0;
   lpcb->netif_idx = pcb->netif_idx;
+  lpcb->boaros_netns = pcb->boaros_netns;
   lpcb->ttl = pcb->ttl;
   lpcb->tos = pcb->tos;
 #if LWIP_VLAN_PCP
@@ -1537,7 +1538,7 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
  * @return a new (free) local TCP port number
  */
 static u16_t
-tcp_new_port(void)
+tcp_new_port(const struct tcp_pcb *candidate)
 {
   u8_t i;
   u16_t n = 0;
@@ -1550,7 +1551,7 @@ again:
   }
 #ifdef BOAROS_LWIP_TCP_CONTEXT
   if (boaros_lwip_parallel_enabled() &&
-      boaros_lwip_tcp_conflict(NULL, NULL, tcp_port, NULL, 0)) {
+      boaros_lwip_tcp_conflict(candidate, NULL, tcp_port, NULL, 0)) {
     if (++n > (TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START)) return 0;
     goto again;
   }
@@ -1558,7 +1559,7 @@ again:
   /* Check all PCB lists. */
   for (i = 0; i < NUM_TCP_PCB_LISTS; i++) {
     for (pcb = *tcp_pcb_lists[i]; pcb != NULL; pcb = pcb->next) {
-      if (pcb->local_port == tcp_port) {
+      if (pcb->local_port == tcp_port && pcb->boaros_netns == candidate->boaros_netns) {
         n++;
         if (n > (TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START)) {
           return 0;
@@ -1624,9 +1625,9 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
     netif = netif_get_by_index(pcb->netif_idx);
   } else {
     /* check if we have a route to the remote host */
-    netif = ip_route(local_ip, &remote_ip);
+    netif = boaros_netns_ip_route(pcb->boaros_netns, local_ip, &remote_ip);
   }
-  if (netif == NULL) {
+  if (netif == NULL || netif->boaros_netns != pcb->boaros_netns) {
     /* Don't even try to send a SYN packet if we have no route since that will fail. */
     return ERR_RTE;
   }
@@ -1650,7 +1651,7 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
 
   old_local_port = pcb->local_port;
   if (pcb->local_port == 0) {
-    pcb->local_port = tcp_new_port();
+    pcb->local_port = tcp_new_port(pcb);
     if (pcb->local_port == 0) {
       return ERR_BUF;
     }
@@ -1665,7 +1666,7 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
     /* Listen and bound PCBs have no established tuple. */
     for (int i = 2; i < NUM_TCP_PCB_LISTS; i++) {
       for (struct tcp_pcb *cpcb = *tcp_pcb_lists[i]; cpcb != NULL; cpcb = cpcb->next) {
-        if (cpcb->local_port == pcb->local_port &&
+        if (cpcb->local_port == pcb->local_port && cpcb->boaros_netns == pcb->boaros_netns &&
             (!pcb->netif_idx || !cpcb->netif_idx || pcb->netif_idx == cpcb->netif_idx) &&
             cpcb->remote_port == port && ip_addr_eq(&cpcb->local_ip, local_ip) &&
             ip_addr_eq(&cpcb->remote_ip, &remote_ip)) {
@@ -2958,7 +2959,7 @@ tcp_eff_send_mss_netif(u16_t sendmss, struct netif *outif, const ip_addr_t *dest
 
 /** Helper function for tcp_netif_ip_addr_changed() that iterates a pcb list */
 static void
-tcp_netif_ip_addr_changed_pcblist(const ip_addr_t *old_addr, struct tcp_pcb *pcb_list)
+tcp_netif_ip_addr_changed_pcblist(uint64_t netns, const ip_addr_t *old_addr, struct tcp_pcb *pcb_list)
 {
   struct tcp_pcb *pcb;
   pcb = pcb_list;
@@ -2967,7 +2968,7 @@ tcp_netif_ip_addr_changed_pcblist(const ip_addr_t *old_addr, struct tcp_pcb *pcb
 
   while (pcb != NULL) {
     /* PCB bound to current local interface address? */
-    if (ip_addr_eq(&pcb->local_ip, old_addr)
+    if (pcb->boaros_netns == netns && ip_addr_eq(&pcb->local_ip, old_addr)
 #if LWIP_AUTOIP
         /* connections to link-local addresses must persist (RFC3927 ch. 1.9) */
         && (!IP_IS_V4_VAL(pcb->local_ip) || !ip4_addr_islinklocal(ip_2_ip4(&pcb->local_ip)))
@@ -2990,19 +2991,19 @@ tcp_netif_ip_addr_changed_pcblist(const ip_addr_t *old_addr, struct tcp_pcb *pcb
  * @param new_addr IP address of the netif after change or NULL if netif has been removed
  */
 void
-tcp_netif_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_addr)
+tcp_netif_ip_addr_changed(uint64_t netns, const ip_addr_t *old_addr, const ip_addr_t *new_addr)
 {
   struct tcp_pcb_listen *lpcb;
 
   if (!ip_addr_isany(old_addr)) {
-    tcp_netif_ip_addr_changed_pcblist(old_addr, tcp_active_pcbs);
-    tcp_netif_ip_addr_changed_pcblist(old_addr, tcp_bound_pcbs);
+    tcp_netif_ip_addr_changed_pcblist(netns, old_addr, tcp_active_pcbs);
+    tcp_netif_ip_addr_changed_pcblist(netns, old_addr, tcp_bound_pcbs);
 
     if (!ip_addr_isany(new_addr)) {
       /* PCB bound to current local interface address? */
       for (lpcb = tcp_listen_pcbs.listen_pcbs; lpcb != NULL; lpcb = lpcb->next) {
         /* PCB bound to current local interface address? */
-        if (ip_addr_eq(&lpcb->local_ip, old_addr)) {
+        if (lpcb->boaros_netns == netns && ip_addr_eq(&lpcb->local_ip, old_addr)) {
           /* The PCB is listening to the old ipaddr and
             * is set to listen to the new one instead */
           ip_addr_copy(lpcb->local_ip, *new_addr);

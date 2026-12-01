@@ -60,6 +60,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "net_namespace_internal.h"
 #include "rtnetlink.h"
 
 #define SOCKET_DGRAM 2
@@ -173,6 +174,8 @@ static void unix_cred_release(struct unix_credentials *cred)
 struct kernel_socket {
     struct kernel_heap *heap;
     struct kernel_raw_lock endpoint_lock;
+    struct kernel_net_namespace *net_namespace;
+    uint64_t netns_tag;
     struct kernel_bpf_program *filter;
     unsigned filter_locked;
     struct kernel_wait_queue wait;
@@ -262,6 +265,7 @@ struct kernel_socket {
     uint32_t gc_inflight;
     unsigned gc_mark, passcred;
     uint32_t netlink_references, record_memory, netlink_port;
+    uint8_t netlink_admin;
     struct kernel_socket *netlink_next;
     struct kernel_socket *packet_next, **packet_previous;
     struct socket_packet_options *packet_options;
@@ -630,7 +634,7 @@ static int address_import(const struct kernel_socket *socket,
                 /* SEND preparation runs on the caller with only its endpoint
                  * lock. Keep this a value snapshot; owner-side routing checks
                  * interface existence after copying, under protocol ownership. */
-                if (index>255U || (use!=SOCKET_ADDRESS_SEND && index && !netif_get_by_index((u8_t)index)))
+                if (index>255U || (use!=SOCKET_ADDRESS_SEND && index && !kernel_netns_interface(socket->netns_tag,index)))
                     return binding?-KERNEL_ENODEV:-KERNEL_ENETUNREACH;
                 ip6_addr_set_zone(ip_2_ip6(ip), (u8_t)index);
             }
@@ -941,7 +945,7 @@ void kernel_socket_protocol_leave(struct kernel_socket_protocol_scope *scope)
     struct kernel_io_context *owner=protocol_current_owner();
     if (protocol_depth != 1 || owner != kernel_io_context_current() ||
         !owner->allocation_depth) __builtin_trap();
-    int publish_work = loopback_notification_deferred && loopback_pending;
+    int publish_work = loopback_notification_deferred && (loopback_pending || kernel_veth_pending());
     loopback_notification_deferred = 0;
     if (socket_work_notification_deferred)
         publish_work |= take_deferred_socket_work();
@@ -1231,6 +1235,13 @@ static void protocol_work_ready(void)
         return;
     }
     socket_work_ready();
+}
+void kernel_socket_veth_ready(void)
+{
+    if(!boaros_lwip_parallel_enabled() &&
+       protocol_current_owner()==kernel_io_context_current())
+        loopback_notification_deferred=1;
+    else socket_work_ready();
 }
 static void protocol_capacity(int pool)
 {
@@ -1685,11 +1696,23 @@ static int unix_put_locked(struct kernel_socket *socket)
     if(release && (socket->destroying!=2 || socket->unix_packets || socket->unix_memory))__builtin_trap();
     return release;
 }
+static void socket_attach_namespace(struct kernel_socket *socket,struct kernel_net_namespace *ns)
+{
+    socket->netns_tag=kernel_netns_tag(ns);
+    if(socket->netns_tag)socket->net_namespace=kernel_netns_get(ns);
+}
+
+static void socket_storage_free(struct kernel_socket *socket)
+{
+    kernel_netns_put(socket->net_namespace);
+    kernel_heap_release(socket->heap,socket);
+}
+
 static void unix_storage_free(struct kernel_socket *socket)
 {
     unix_name_put(socket->unix_name);
     unix_cred_release(&socket->peercred);
-    kernel_heap_release(socket->heap,socket);
+    socket_storage_free(socket);
 }
 static void unix_put(struct kernel_socket *socket)
 {
@@ -1732,13 +1755,13 @@ static unsigned unix_socket_hash(struct kernel_socket *socket)
 static int unix_same_path(struct kernel_vfs_path *a,struct kernel_vfs_path *b)
 { return a && b && kernel_vfs_path_mount(a)==kernel_vfs_path_mount(b) && kernel_vfs_path_inode(a)==kernel_vfs_path_inode(b); }
 static struct kernel_socket *unix_find_locked(const struct kernel_socket_address *address,
-    struct kernel_vfs_path *path,unsigned type)
+    struct kernel_vfs_path *path,unsigned type,uint64_t tag)
 {
     unsigned slot=path?unix_path_hash(path):unix_name_hash(address->unix_path,address->unix_length,type);
     for(struct kernel_socket *socket=unix_names[slot];socket;socket=socket->unix_hash_next) {
         if(socket->destroying)continue;
         if(path?unix_same_path(socket->unix_path,path):
-            !socket->unix_path && socket->type==type && socket->unix_name->length==address->unix_length &&
+            !socket->unix_path && socket->netns_tag==tag && socket->type==type && socket->unix_name->length==address->unix_length &&
             !__builtin_memcmp(socket->unix_name->bytes,address->unix_path,address->unix_length))return socket;
     }
     return NULL;
@@ -1768,7 +1791,7 @@ static int unix_lookup(struct kernel_socket *sender,const struct kernel_socket_a
         result=unix_path_resolve(pathname,0,&path);if(result)return result;
     }
     KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
-    struct kernel_socket *target=unix_find_locked(address,path,sender->type);
+    struct kernel_socket *target=unix_find_locked(address,path,sender->type,sender->netns_tag);
     result=!target?-KERNEL_ECONNREFUSED:target->type!=sender->type?-KERNEL_EPROTOTYPE:0;
     if(!result) {unix_get_locked(target);*owner=target;}
     kernel_irq_lock_release(&state);
@@ -1787,7 +1810,7 @@ static int unix_bind(struct kernel_socket *socket,const struct kernel_socket_add
         for(;;) {
             SOCKET_STATE(state);uint32_t value=++unix_autoname;
             for(unsigned i=1;i<6;i++)auto_bytes[i]=(unsigned char)hex[(value>>((5-i)*4))&15];
-            if(!unix_find_locked(&normalized,NULL,socket->type))break;
+            if(!unix_find_locked(&normalized,NULL,socket->type,socket->netns_tag))break;
             if(++attempts==0x100000U)return -KERNEL_ENOSPC;
         }
     }
@@ -1807,7 +1830,7 @@ static int unix_bind(struct kernel_socket *socket,const struct kernel_socket_add
     if(!result) {
         normalized.unix_path=name->bytes;normalized.unix_length=name->length;
         SOCKET_STATE(state);
-        result=socket->unix_name?-KERNEL_EINVAL:unix_find_locked(&normalized,path,socket->type)?-KERNEL_EADDRINUSE:0;
+        result=socket->unix_name?-KERNEL_EINVAL:unix_find_locked(&normalized,path,socket->type,socket->netns_tag)?-KERNEL_EADDRINUSE:0;
         if(!result) {
             name->path=path;socket->unix_name=name;socket->unix_path=path;socket->explicit_bind=1;name=NULL;path=NULL;
             unsigned slot=unix_socket_hash(socket);socket->unix_hash_next=unix_names[slot];unix_names[slot]=socket;
@@ -2048,26 +2071,26 @@ static struct ip_pcb *socket_ip_pcb(struct kernel_socket *socket)
     return socket->udp?(struct ip_pcb *)socket->udp:(struct ip_pcb *)socket->tcp;
 }
 
-static struct netif *ipv4_multicast_route(const ip4_addr_t *group)
+static struct netif *ipv4_multicast_route(uint64_t tag,const ip4_addr_t *group)
 {
-    struct netif *selected=ip4_route(group);
+    struct netif *selected=boaros_netns_ip4_route(tag,group);
     if (selected) return selected;
     /* BoarOS has no separate multicast route table. A configured Ethernet
      * network can transmit to an on-link group without a unicast gateway. */
     for (struct netif *n=netif_list;n;n=n->next) {
-        if (!(n->flags&NETIF_FLAG_IGMP) || !netif_is_up(n) || !netif_is_link_up(n) ||
+        if (n->boaros_netns!=tag || !(n->flags&NETIF_FLAG_IGMP) || !netif_is_up(n) || !netif_is_link_up(n) ||
             ip4_addr_isany(netif_ip4_addr(n))) continue;
         if (!selected || (n->hwaddr_len && !selected->hwaddr_len)) selected=n;
     }
     return selected;
 }
 
-static int ipv4_source_status(const ip4_addr_t *source)
+static int ipv4_source_status(uint64_t tag,const ip4_addr_t *source)
 {
     if (ip4_addr_ismulticast(source) || source->addr==PP_HTONL(0xffffffffU)) return -KERNEL_EINVAL;
     for (struct netif *n=netif_list;n;n=n->next)
-        if (netif_ip4_addr(n)->addr==source->addr ||
-            (ip4_addr_isloopback(source) && ip4_addr_isloopback(netif_ip4_addr(n)))) return 0;
+        if (n->boaros_netns==tag && (netif_ip4_addr(n)->addr==source->addr ||
+            (ip4_addr_isloopback(source) && ip4_addr_isloopback(netif_ip4_addr(n))))) return 0;
     return -KERNEL_ENETUNREACH;
 }
 
@@ -2082,26 +2105,26 @@ static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
     const ip_addr_t *local=source_override?source_override:&pcb->local_ip;
     int source_checked=source_override && !ip_addr_isany(source_override);
     if (source_checked) {
-        int error=ipv4_source_status(ip_2_ip4(source_override));
+        int error=ipv4_source_status(socket->netns_tag,ip_2_ip4(source_override));
         if (error) return error;
     }
     int multicast=IP_IS_V4(remote) && ip_addr_ismulticast(remote);
     if(output_index) {
-        if(output_index>UINT8_MAX || !(interface=netif_get_by_index((uint8_t)output_index)))
+        if(output_index>UINT8_MAX || !(interface=kernel_netns_interface(socket->netns_tag,output_index)))
             return -KERNEL_ENODEV;
     } else if(pcb->netif_idx)interface=netif_get_by_index(pcb->netif_idx);
     else if(multicast && socket->multicast_index)
         interface=netif_get_by_index(socket->multicast_index);
-    else if(multicast) interface=ipv4_multicast_route(ip_2_ip4(remote));
+    else if(multicast) interface=ipv4_multicast_route(socket->netns_tag,ip_2_ip4(remote));
     else if(IP_IS_V6(remote) && ip_addr_ismulticast(remote) && socket->ipv6_multicast_index)
         interface=netif_get_by_index(socket->ipv6_multicast_index);
     else if(IP_IS_V4(remote) && ip4_addr_get_u32(ip_2_ip4(remote))==PP_HTONL(0xffffffffU)) {
         for(struct netif *n=netif_list;n;n=n->next)
-            if(n->hwaddr_len && netif_is_up(n) && netif_is_link_up(n) &&
+            if(n->boaros_netns==socket->netns_tag && n->hwaddr_len && netif_is_up(n) && netif_is_link_up(n) &&
                !ip4_addr_isany_val(*netif_ip4_addr(n)) &&
                (!interface || netif_get_index(n)<netif_get_index(interface)))interface=n;
-    } else interface=ip_route(local,remote);
-    if(!interface || !netif_is_up(interface) || !netif_is_link_up(interface))return -KERNEL_ENETUNREACH;
+    } else interface=boaros_netns_ip_route(socket->netns_tag,local,remote);
+    if(!interface || interface->boaros_netns!=socket->netns_tag || !netif_is_up(interface) || !netif_is_link_up(interface))return -KERNEL_ENETUNREACH;
     if(IP_IS_V4(remote) && ip_addr_isbroadcast(remote,interface) && !socket->broadcast)
         return -KERNEL_EACCES;
     if(ip_addr_isany(local) || ip_addr_ismulticast(local)) {
@@ -2132,7 +2155,7 @@ static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
         /* An indexed IP_MULTICAST_IF may retain any requested address, but
          * ordinary send still requires a current local source. Lookup may
          * find another interface; Linux permits that, including 127/8 aliases. */
-        int error=ipv4_source_status(ip_2_ip4(local));
+        int error=ipv4_source_status(socket->netns_tag,ip_2_ip4(local));
         if (error) return error;
     }
     *selected=interface;*source=local;return 0;
@@ -2273,8 +2296,8 @@ static int socket_ipv4_learn_mtu(const struct ip_pcb *pcb,const ip_addr_t *local
 {
     if (pcb->boaros_ipv4_mtu_discover>=BOAROS_IPV4_PMTUDISC_INTERFACE) return 0;
     uint8_t index=output_ifindex?output_ifindex:pcb->netif_idx;
-    struct netif *route=index?netif_get_by_index(index):ip_route(local,remote);
-    if (!route || !netif_is_up(route) || !netif_is_link_up(route)) return 0;
+    struct netif *route=index?netif_get_by_index(index):boaros_netns_ip_route(pcb->boaros_netns,local,remote);
+    if (!route || route->boaros_netns!=pcb->boaros_netns || !netif_is_up(route) || !netif_is_link_up(route)) return 0;
     boaros_ipv4_pmtu_update(route,ip_2_ip4(remote),mtu);
     return 1;
 }
@@ -2325,7 +2348,7 @@ static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
         }
         for (struct kernel_socket *entry=inet_sockets;entry;entry=entry->inet_next) {
             const struct raw_pcb *raw=entry->raw;
-            if (!raw || raw->protocol!=IPH_PROTO(&inner) ||
+            if (!raw || raw->boaros_netns!=input->boaros_netns || raw->protocol!=IPH_PROTO(&inner) ||
                 (raw->netif_idx && raw->netif_idx!=netif_get_index(input)) ||
                 ((raw->flags & RAW_FLAGS_CONNECTED) && !ip_addr_eq(&raw->remote_ip,&remote_ip)) ||
                 (!ip_addr_isany(&raw->local_ip) && !ip_addr_eq(&raw->local_ip,&local_ip))) continue;
@@ -2668,7 +2691,8 @@ static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct soc
 
 static int tcp_dispatch(struct pbuf *p,struct netif *input,const ip_addr_t *src,const ip_addr_t *dst)
 {
-    if (!__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE)) return 0;
+    if (input->boaros_netns || kernel_veth_is_interface(input) ||
+        !__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE)) return 0;
     uint8_t bucket;
     int established;
     unsigned cpu=tcp_packet_cpu(p,input,src,dst,&bucket,&established);
@@ -2876,6 +2900,7 @@ static unsigned tcp_pick_owner(const struct tcp_pcb *pcb,unsigned count,uint32_t
     if (count==1) return 1;
     KERNEL_RAW_SCOPE(guard,&tcp_route_lock);
     for (const struct tcp_pcb *p=tcp_routes[hash%TCP_ROUTE_BUCKETS];p;p=p->boaros_route_next) {
+        if (p->boaros_netns!=pcb->boaros_netns)continue;
         if (p->local_port==pcb->local_port && p->remote_port==pcb->remote_port &&
             ip_addr_cmp(&p->local_ip,&pcb->local_ip) && ip_addr_cmp(&p->remote_ip,&pcb->remote_ip))
             return p->boaros_owner;
@@ -2898,7 +2923,7 @@ static void tcp_link_loopback_peer(struct tcp_pcb *pcb,unsigned bucket)
 {
     if (!pcb->boaros_loopback) return;
     for (struct tcp_pcb *peer=tcp_routes[bucket];peer;peer=peer->boaros_route_next) {
-        if (!peer->boaros_loopback || peer->local_port!=pcb->remote_port ||
+        if (!peer->boaros_loopback || peer->boaros_netns!=pcb->boaros_netns || peer->local_port!=pcb->remote_port ||
             peer->remote_port!=pcb->local_port || !ip_addr_cmp(&peer->local_ip,&pcb->remote_ip) ||
             !ip_addr_cmp(&peer->remote_ip,&pcb->local_ip) ||
             (peer->netif_idx && pcb->netif_idx && peer->netif_idx!=pcb->netif_idx)) continue;
@@ -2920,7 +2945,7 @@ static int tcp_route_conflict(const struct tcp_pcb *pcb,const ip_addr_t *local,
     unsigned end=remote?first+1:TCP_ROUTE_BUCKETS;
     for (unsigned i=first;i<end;i++)
         for (const struct tcp_pcb *p=tcp_routes[i];p;p=p->boaros_route_next) {
-            if (p==pcb || p->local_port!=port ||
+            if (p==pcb || p->boaros_netns!=pcb->boaros_netns || p->local_port!=port ||
                 (pcb->netif_idx && p->netif_idx && pcb->netif_idx!=p->netif_idx)) continue;
             if (!local) return 1;
             if (remote) {
@@ -2948,8 +2973,13 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
 {
     unsigned count=__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE);
     struct tcp_pcb *pcb=socket->tcp;
-    if (!count || !scope->outer || !pcb ||
+    if (!count || !scope->outer || !pcb || socket->netns_tag ||
         (pcb->state!=ESTABLISHED && pcb->state!=CLOSE_WAIT) || tcp_socket_cpu(socket)) return 0;
+    if(!socket->tcp_loopback) {
+        struct netif *via=pcb->netif_idx ? netif_get_by_index(pcb->netif_idx) :
+            boaros_netns_ip_route(0,&pcb->local_ip,&pcb->remote_ip);
+        if(!via || kernel_veth_is_interface(via))return 0;
+    }
     uint32_t hash=tcp_pcb_hash(pcb);
     unsigned cpu=tcp_pick_owner(pcb,count,hash);
     struct socket_tcp_owner *owner=tcp_owner_at(cpu);
@@ -2990,7 +3020,7 @@ static void socket_tcp4_learn_mtu(struct tcp_pcb *pcb,int bucketed,const struct 
                                   const uint16_t ports[2],uint32_t seq,uint16_t mtu)
 {
     for (;pcb;) {
-        if (pcb->state!=TIME_WAIT && pcb->local_port==ports[0] && pcb->remote_port==ports[1] &&
+        if (pcb->boaros_netns==input->boaros_netns && pcb->state!=TIME_WAIT && pcb->local_port==ports[0] && pcb->remote_port==ports[1] &&
             ip_addr_eq(local,&pcb->local_ip) && ip_addr_eq(remote,&pcb->remote_ip) &&
             (!pcb->netif_idx || pcb->netif_idx==netif_get_index(input)) &&
             TCP_SEQ_BETWEEN(seq,pcb->lastack,pcb->snd_nxt)) {
@@ -3042,7 +3072,7 @@ static int port_conflict(struct kernel_socket *socket, const ip_addr_t *ip,
 #if BOAROS_USER_SMP
         if (tcp_socket_cpu(other)) continue; /* Remote TCP tuples are checked by tcp_bind(). */
 #endif
-        if (other == socket || other->type != socket->type ||
+        if (other == socket || other->netns_tag!=socket->netns_tag || other->type != socket->type ||
             (socket->bound_device && other->bound_device && socket->bound_device!=other->bound_device) ||
             local_port(other) != port || local_ip(other) == 0 ||
             !address_overlap(ip, local_ip(other))) continue;
@@ -3146,10 +3176,10 @@ static void packet_tap(struct netif *interface,struct packet_frame *view,unsigne
     view->start=0;
     if (packet_frame_read(view,0,header,sizeof(header))) return;
     uint16_t protocol=(uint16_t)header[12]<<8|header[13];
-    uint32_t index=netif_get_index(interface);
-    uint16_t hardware=view->prefix || interface==loopback_netif() ? 772 : 1;
+    uint32_t index=kernel_netns_interface_index(interface);
+    uint16_t hardware=view->prefix || !interface->hwaddr_len ? 772 : 1;
     for (struct kernel_socket *socket=packet_taps;socket;socket=socket->packet_next) {
-        if (!packet_hooked(socket) || socket==sender ||
+        if (!packet_hooked(socket) || socket==sender || socket->netns_tag!=interface->boaros_netns ||
             (socket->packet_index && socket->packet_index!=index)) continue;
         if (socket->packet_protocol!=PACKET_ETH_ALL &&
             (type==PACKET_OUTGOING || socket->packet_protocol!=protocol)) continue;
@@ -3264,7 +3294,7 @@ void kernel_socket_packet_loopback(struct netif *interface,const struct pbuf *pb
     kernel_socket_protocol_enter(&protocol);
     KERNEL_NO_RECLAIM_IO;
     /* IP delivered locally uses the loopback device in the socket address. */
-    struct netif *loop=loopback_netif();
+    struct netif *loop=kernel_netns_interface(interface->boaros_netns,1);
     if (loop) interface=loop;
     struct packet_frame view={.pbuf=pbuf,.prefix=header,.length=pbuf->tot_len+sizeof(header)};
     packet_tap(interface,&view,PACKET_OUTGOING,NULL);
@@ -3276,9 +3306,9 @@ void kernel_socket_packet_detach(struct netif *interface)
 {
     /* Called before netif_remove under the IP qualification; this index can
      * no longer be used for either filtering or sending on the old interface. */
-    uint32_t index=netif_get_index(interface);
+    uint32_t index=kernel_netns_interface_index(interface);
     for (struct kernel_socket *socket=packet_taps;socket;socket=socket->packet_next) {
-        if (socket->packet_index!=index) continue;
+        if (socket->netns_tag!=interface->boaros_netns || socket->packet_index!=index) continue;
         packet_tap_update(socket,UINT32_MAX,socket->packet_protocol);
         SOCKET_ENDPOINT(state,socket);
         socket->pending_error=-KERNEL_ENODEV;
@@ -3430,7 +3460,7 @@ static void udp_received(void *context, struct udp_pcb *pcb,
 static int socket_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struct netif *input,
     const void *network,uint16_t network_length,uint16_t port)
 {
-    if(pcb->recv!=udp_received)return 0;
+    if(pcb->boaros_netns!=input->boaros_netns || pcb->recv!=udp_received)return 0;
     struct kernel_socket *socket=pcb->recv_arg;
     int ipv6=ip_current_is_v6();
     int broadcast=!ipv6 && !ip4_addr_ismulticast(ip4_current_dest_addr());
@@ -3813,6 +3843,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->multicast_index=listener->multicast_index;
     ip_addr_copy(child->multicast_source,listener->multicast_source);
     pcb->ttl=IP_IS_V4(&pcb->remote_ip)?child->ipv4_ttl:64;
+    socket_attach_namespace(child,listener->net_namespace);
     child->type = SOCKET_STREAM;
     child->tcp = pcb;
     if (child->nodelay) tcp_nagle_disable(pcb);
@@ -3896,6 +3927,8 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     }
     if (status != KERNEL_HEAP_STATUS_OK) __builtin_trap();
     kernel_raw_lock_init(&socket->endpoint_lock,KERNEL_RAW_RANK_OBJECT-1);
+    socket->heap=heap;
+    socket_attach_namespace(socket,kernel_netns_current());
     if(family==KERNEL_SOCKET_AF_UNIX) {unix_initialize(socket,heap,type);*owner=socket;return 0;}
     if (family==KERNEL_SOCKET_AF_NETLINK || family==KERNEL_SOCKET_AF_PACKET) {
         socket->heap=heap;socket->type=(uint8_t)type;socket->family=(uint8_t)family;
@@ -3904,13 +3937,15 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         if (family==KERNEL_SOCKET_AF_PACKET) {
             struct socket_packet_options *options;
             if (kernel_heap_allocate_zeroed(heap,1,sizeof(*options),(void **)&options)) {
-                kernel_heap_release(heap,socket);
+                socket_storage_free(socket);
                 return -KERNEL_ENOMEM;
             }
             kernel_mutex_init(&options->configuration,12,(uintptr_t)options);
             socket->packet_options=options;
         }
         socket->netlink_references=1;
+        if(family==KERNEL_SOCKET_AF_NETLINK)
+            socket->netlink_admin=kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN);
         socket->rx_limit=socket->tx_limit=212992;
         socket->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
         kernel_wait_queue_init(&socket->wait);kernel_wait_queue_init(&socket->async_events);
@@ -3961,10 +3996,11 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         (type == SOCKET_RAW && socket->raw == 0) ||
         (type == SOCKET_STREAM && socket->tcp == 0)) {
         kernel_socket_protocol_leave(&old_status);
-        kernel_heap_release(heap, socket);
+        socket_storage_free(socket);
         return -KERNEL_ENOMEM;
     }
     struct ip_pcb *pcb = socket_ip_pcb(socket);
+    pcb->boaros_netns=socket->netns_tag;
     pcb->boaros_reuseport_uid = kernel_credentials_current()->fsuid;
     pcb->boaros_reuseport_v6 = family == KERNEL_SOCKET_AF_INET6;
     pcb->boaros_ipv4_mtu_discover = socket->ipv4_mtu_discover = BOAROS_IPV4_PMTUDISC_WANT;
@@ -4278,7 +4314,7 @@ static int netlink_bind(struct kernel_socket *socket,uint32_t port,int automatic
     for(;;) {
         int used=!selected;
         for(struct kernel_socket *p=netlink_ports;p;p=p->netlink_next)
-            if(p->netlink_port==selected) {used=1;break;}
+            if(p->netns_tag==socket->netns_tag && p->netlink_port==selected) {used=1;break;}
         if(!used)break;
         if(port)return -KERNEL_EADDRINUSE;
         selected=netlink_next_port++;
@@ -4311,7 +4347,7 @@ static void netlink_storage_free(struct kernel_socket *socket)
         kernel_wait_backend_quiesce();
     }
     arch_interrupt_restore(interrupts);
-    kernel_heap_release(socket->heap,socket);
+    socket_storage_free(socket);
 }
 
 int kernel_socket_packet_option_set(struct kernel_socket *socket, unsigned option, int value)
@@ -4583,12 +4619,11 @@ void kernel_socket_destroy(struct kernel_socket *socket)
         kernel_wait_backend_quiesce();
     }
     arch_interrupt_restore(wait_irq);
-    struct kernel_heap *heap = socket->heap;
 #if BOAROS_USER_SMP
     if (cpu) tcp_control_leave(&old_status,&remote);
 #endif
     kernel_socket_protocol_leave(&old_status);
-    kernel_heap_release(heap, socket);
+    socket_storage_free(socket);
     receive_capacity();
 }
 
@@ -4600,7 +4635,7 @@ int kernel_socket_bind(struct kernel_socket *socket,
         struct kernel_socket_protocol_scope protocol;
         kernel_socket_protocol_enter(&protocol);
         uint32_t index=address->scope;
-        int error=index && (index>255 || !netif_get_by_index((uint8_t)index)) ? -KERNEL_ENODEV : 0;
+        int error=index && (index>255 || !kernel_netns_interface(socket->netns_tag,index)) ? -KERNEL_ENODEV : 0;
         if (!error) packet_tap_update(socket,index,address->port ? address->port : socket->packet_protocol);
         kernel_socket_protocol_leave(&protocol);
         return error;
@@ -4637,6 +4672,7 @@ int kernel_socket_bind(struct kernel_socket *socket,
         !(IP_IS_V4(&local) ? ip4_addr_isloopback(ip_2_ip4(&local)) : ip6_addr_isloopback(ip_2_ip6(&local)))) {
         int found = 0;
         for (struct netif *n = netif_list; n; n = n->next) {
+            if(n->boaros_netns!=socket->netns_tag)continue;
             if (IP_IS_V4(&local) && ip4_addr_eq(ip_2_ip4(&local), netif_ip4_addr(n))) found = 1;
             if (IP_IS_V6(&local)) for (unsigned i=0;i<LWIP_IPV6_NUM_ADDRESSES;i++)
                 if (ip6_addr_isvalid(netif_ip6_addr_state(n,i)) &&
@@ -4679,11 +4715,11 @@ int kernel_socket_getname(struct kernel_socket *socket,
         *address=(struct kernel_socket_address){.family=KERNEL_SOCKET_AF_PACKET,
             .scope=socket->packet_index,.port=socket->packet_protocol,.link_size=12};
         struct netif *interface=socket->packet_index && socket->packet_index<=255 ?
-            netif_get_by_index((uint8_t)socket->packet_index) : NULL;
+            kernel_netns_interface(socket->netns_tag,socket->packet_index) : NULL;
         if (interface) {
             address->link_length=6;
             address->link_size=18;
-            address->link_type=interface==loopback_netif() ? 772 : 1;
+            address->link_type=!interface->hwaddr_len ? 772 : 1;
             if (interface->hwaddr_len==6) __builtin_memcpy(address->link_address,interface->hwaddr,6);
         }
         kernel_socket_protocol_leave(&protocol);
@@ -4803,6 +4839,10 @@ static __attribute__((noinline)) int unix_connect(struct kernel_socket *socket,c
     result=unix_lookup(socket,address,&target);if(result)return result;
     struct kernel_socket *child=NULL;
     result=kernel_socket_create(socket->heap,KERNEL_SOCKET_AF_UNIX,socket->type, 0,&child);
+    if(!result && child->netns_tag!=target->netns_tag) {
+        kernel_netns_put(child->net_namespace);child->net_namespace=NULL;
+        socket_attach_namespace(child,target->net_namespace);
+    }
     if(result) {unix_put(target);return result;}
     struct socket_pending *entry=NULL;
     enum kernel_heap_status status=kernel_heap_allocate_zeroed(socket->heap,1,sizeof(*entry),(void **)&entry);
@@ -6461,30 +6501,26 @@ static __attribute__((noinline)) int socket_finish_packet(
     return result;
 }
 
-#define ROUTE_SNAPSHOT_MAX 16U
 #define ROUTE_RESPONSE_MAX 16384U
-static int route_snapshot(struct kernel_socket_interface *,size_t *);
 static int netlink_send(struct kernel_socket_write_request *request)
 {
     struct kernel_socket *socket=request->socket;
-    if(request->payload_size<sizeof(struct route_header))return (int)request->payload_size;
-    size_t count=0;
-    int result;
+    struct route_workspace *workspace;
     struct socket_packet *packet=NULL;
     const size_t snapshot_offset=(sizeof(*packet)+ROUTE_RESPONSE_MAX+
-        _Alignof(struct kernel_socket_interface)-1)&~(size_t)(_Alignof(struct kernel_socket_interface)-1);
+        _Alignof(struct route_workspace)-1)&~(size_t)(_Alignof(struct route_workspace)-1);
     KERNEL_NO_RECLAIM_IO;
     enum kernel_heap_status status=kernel_heap_allocate_zeroed(socket->heap,1,
-        snapshot_offset+sizeof(struct kernel_socket_interface)*ROUTE_SNAPSHOT_MAX,(void **)&packet);
+        snapshot_offset+sizeof(*workspace),(void **)&packet);
     if(status!=KERNEL_HEAP_STATUS_OK) {
         if(status!=KERNEL_HEAP_STATUS_EMPTY)__builtin_trap();
         return -KERNEL_ENOMEM;
     }
-    struct kernel_socket_interface *interfaces=(void *)((unsigned char *)packet+snapshot_offset);
-    result=route_snapshot(interfaces,&count);
-    if(result){kernel_heap_release(socket->heap,packet);return result;}
+    workspace=(void *)((unsigned char *)packet+snapshot_offset);
     struct route_output out={.data=packet->data,.capacity=ROUTE_RESPONSE_MAX,.port=socket->netlink_port};
-    result=route_encode(&out,((struct socket_packet *)request->packet)->data,request->payload_size,interfaces,count);
+    struct kernel_net_namespace *ns=socket->net_namespace?socket->net_namespace:kernel_netns_initial();
+    int result=route_encode(&out,((struct socket_packet *)request->packet)->data,request->payload_size,
+        ns,kernel_task_current(),socket->netlink_admin,workspace);
     if(!result && out.used) {
         /* Queue only exact-sized storage: quota tracks the allocation, not
          * a small payload retained in the maximum-size encoding workspace. */
@@ -6518,11 +6554,11 @@ static int packet_send_frame(struct kernel_socket_write_request *request)
     struct kernel_socket_protocol_scope protocol;
     kernel_socket_protocol_enter(&protocol);
     struct netif *interface=address->scope && address->scope<=255 ?
-        netif_get_by_index((uint8_t)address->scope) : NULL;
+        kernel_netns_interface(socket->netns_tag,address->scope) : NULL;
     int result=-KERNEL_ENXIO;
     if (!interface) goto Out;
     if (!netif_is_up(interface)) { result=-KERNEL_ENETDOWN;goto Out; }
-    struct netif *loop=loopback_netif();
+    struct netif *loop=kernel_netns_interface(socket->netns_tag,1);
     uint32_t bytes=packet->length;
     if (socket->type==SOCKET_DGRAM) {
         if (interface!=loop) {
@@ -8457,11 +8493,7 @@ int kernel_socket_get_option(struct kernel_socket *socket,
 }
 
 static const char *network_interface_name(const struct netif *interface)
-{
-    if (interface->name[0] == 'l' && interface->name[1] == 'o') return "lo";
-    if (interface->name[0] == 'i' && interface->name[1] == 'z') return "eth1";
-    return "eth0";
-}
+{ return kernel_netns_interface_name(interface); }
 
 int kernel_socket_set_bound_device(struct kernel_socket *socket,const char *name)
 {
@@ -8469,7 +8501,7 @@ int kernel_socket_set_bound_device(struct kernel_socket *socket,const char *name
     struct netif *chosen=NULL;
     if(name[0]) {
         for(struct netif *n=netif_list;n;n=n->next) {
-            if (!strcmp(name, network_interface_name(n))) {chosen=n;break;}
+            if (n->boaros_netns==socket->netns_tag && !strcmp(name, network_interface_name(n))) {chosen=n;break;}
         }
         if(!chosen) {kernel_socket_protocol_leave(&base);return -KERNEL_ENODEV;}
     }
@@ -8517,7 +8549,7 @@ int kernel_socket_get_bound_device(struct kernel_socket *socket,char name[16],ui
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     struct netif *interface=netif_get_by_index((u8_t)index);
     int result=-KERNEL_ENODEV;
-    if(interface) {
+    if(interface && interface->boaros_netns==socket->netns_tag) {
         const char *device = network_interface_name(interface);
         *length = strlen(device) + 1;
         memcpy(name, device, *length);
@@ -8554,15 +8586,16 @@ int kernel_socket_ipv4_membership(struct kernel_socket *socket,uint32_t group_ad
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     struct netif *n=NULL;
     if(index) {
-        if(index<=UINT8_MAX)n=netif_get_by_index((uint8_t)index);
+        if(index<=UINT8_MAX)n=kernel_netns_interface(socket->netns_tag,index);
     } else if(address) {
         ip4_addr_t local={address};
         for(struct netif *candidate=netif_list;candidate;candidate=candidate->next)
-            if(address==netif_ip4_addr(candidate)->addr ||
-                (ip4_addr_isloopback(&local) && ip4_addr_isloopback(netif_ip4_addr(candidate)))) {
+            if(candidate->boaros_netns==socket->netns_tag &&
+                (address==netif_ip4_addr(candidate)->addr ||
+                 (ip4_addr_isloopback(&local) && ip4_addr_isloopback(netif_ip4_addr(candidate))))) {
                 n=candidate;break;
             }
-    } else n=ipv4_multicast_route(&group);
+    } else n=ipv4_multicast_route(socket->netns_tag,&group);
     if(n)index=netif_get_index(n);
     int result=0;
     if((!remove || (!index && !address)) && (!n || !(n->flags&NETIF_FLAG_IGMP))) {
@@ -8649,7 +8682,7 @@ int kernel_socket_ipv6_membership(struct kernel_socket *socket,const uint8_t byt
     }
     if(remove){result=-KERNEL_EADDRNOTAVAIL;goto out;}
     if(index>UINT8_MAX){result=-KERNEL_ENODEV;goto out;}
-    struct netif *n=index?netif_get_by_index((uint8_t)index):ip6_route(IP6_ADDR_ANY6,&group);
+    struct netif *n=index?kernel_netns_interface(socket->netns_tag,index):socket->netns_tag?NULL:ip6_route(IP6_ADDR_ANY6,&group);
     if(!n){result=-KERNEL_ENODEV;goto out;}
     if(n->hwaddr_len && n->mtu<1280){result=-KERNEL_ENODEV;goto out;}
     if(count>=32){result=-KERNEL_ENOBUFS;goto out;}
@@ -8677,7 +8710,7 @@ int kernel_socket_set_ipv6_multicast_interface(struct kernel_socket *socket,uint
     if(index>UINT8_MAX)return -KERNEL_ENODEV;
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     int result=0;
-    if(index && !netif_get_by_index((uint8_t)index))result=-KERNEL_ENODEV;
+    if(index && !kernel_netns_interface(socket->netns_tag,index))result=-KERNEL_ENODEV;
     else {SOCKET_ENDPOINT(state,socket);
       if(index && socket->bound_device && index!=socket->bound_device)result=-KERNEL_EINVAL;
       else socket->ipv6_multicast_index=(uint8_t)index;}
@@ -8695,10 +8728,10 @@ int kernel_socket_set_multicast_interface(struct kernel_socket *socket,uint32_t 
     if(socket->type==SOCKET_STREAM)return -KERNEL_EINVAL;
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     struct netif *interface=NULL;
-    if(index && index<=255U)interface=netif_get_by_index((u8_t)index);
+    if(index && index<=255U)interface=kernel_netns_interface(socket->netns_tag,index);
     else if(!index && address)for(struct netif *n=netif_list;n;n=n->next)
-        if(netif_ip4_addr(n)->addr==address ||
-           ((lwip_ntohl(address)>>24)==127 && n->name[0]=='l' && n->name[1]=='o')) {interface=n;break;}
+        if(n->boaros_netns==socket->netns_tag && (netif_ip4_addr(n)->addr==address ||
+           ((lwip_ntohl(address)>>24)==127 && n->name[0]=='l' && n->name[1]=='o'))) {interface=n;break;}
     int result=0;
     if((index || address) && !interface)result=-KERNEL_EADDRNOTAVAIL;
     if(!result && interface && socket->bound_device && socket->bound_device!=netif_get_index(interface))result=-KERNEL_EINVAL;
@@ -8875,14 +8908,7 @@ static int is_loopback_name(const char name[16])
 }
 
 static struct netif *loopback_netif(void)
-{
-    struct netif *interface;
-    NETIF_FOREACH(interface) {
-        if (interface->name[0] == 'l' && interface->name[1] == 'o')
-            return interface;
-    }
-    return 0;
-}
+{ return netif_get_loopif(); }
 
 #if BOAROS_USER_SMP
 static void fast_loopback_revoke(struct netif *netif)
@@ -8915,7 +8941,7 @@ static void fast_loopback_refresh(struct netif *netif)
 #endif
 
 static void ipv6_withdraw(struct netif *);
-static void socket_set_interface_up(struct netif *netif,int up)
+void kernel_socket_set_netif_up(struct netif *netif,int up)
 {
     if (!!netif_is_up(netif)==!!up) return;
 #if BOAROS_USER_SMP
@@ -8961,7 +8987,7 @@ int kernel_socket_set_loopback_flags(const char name[16], uint16_t flags)
     if (!is_loopback_name(name)) { kernel_socket_protocol_leave(&scope); return -KERNEL_ENODEV; }
     loopback = loopback_netif();
     if (loopback == 0) { kernel_socket_protocol_leave(&scope); return -KERNEL_ENODEV; }
-    socket_set_interface_up(loopback,flags & UINT16_C(0x1));
+    kernel_socket_set_netif_up(loopback,flags & UINT16_C(0x1));
     kernel_socket_protocol_leave(&scope);
     return 0;
 }
@@ -9119,7 +9145,7 @@ int kernel_socket_work_pending(void)
     int timer_ready=sys_timeouts_sleeptime()==0 || boaros_lwip_tcp_cork_ready() ||
         (packet_timer_head && (int32_t)(sys_now()-packet_timer_head->packet_options->deadline)>=0);
     SOCKET_STATE(state);
-    int runnable = rights_dirty || (rights_retry_pending && (int32_t)(sys_now()-rights_retry_ms)>=0) || ready_work.head || loopback_pending || (orphan_nic_ready & 1U) ||
+    int runnable = rights_dirty || (rights_retry_pending && (int32_t)(sys_now()-rights_retry_ms)>=0) || ready_work.head || loopback_pending || kernel_veth_pending() || (orphan_nic_ready & 1U) ||
         capacity_ready(&pool_wait,__atomic_load_n(&pool_generation,__ATOMIC_RELAXED)) || capacity_ready(&nic_wait, nic_generation) ||
         capacity_ready(&receive_wait, receive_generation) || timer_ready ||
         (write_retry_head && (int32_t)(sys_now() - write_retry_head->write_retry_ms) >= 0);
@@ -9643,6 +9669,7 @@ static struct kernel_socket_service_result socket_service_owned(
     if (!socket_initialized) return result;
     COST_ADD(NETWORK_SERVICE_CALLS, 1);
     if (loopback_pending) service_loopback(&result, budget.packets);
+    if (kernel_veth_pending()) result.packets+=kernel_veth_poll(budget.packets-result.packets);
     unsigned socket_budget = budget.sockets;
     if (socket_budget) {
         /* The service queues share one state owner. Avoid acquiring it
@@ -9708,6 +9735,7 @@ struct kernel_socket_service_result kernel_socket_service_pending(struct kernel_
 void kernel_socket_network_purge_orphans(void)
 {
     struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
+    kernel_veth_purge();
     { SOCKET_STATE(state); orphan_nic_wait &= ~1U; orphan_nic_ready &= ~1U; }
     struct tcp_pcb *lists[] = {tcp_active_pcbs, tcp_bound_pcbs, tcp_tw_pcbs};
     for (unsigned i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
@@ -9731,10 +9759,11 @@ void kernel_socket_network_failed(uint32_t address)
     struct kernel_socket_protocol_scope saved; kernel_socket_protocol_enter(&saved);
     struct netif *failed=NULL;
     for (struct netif *n=netif_list;n;n=n->next)
-        if (n->hwaddr_len && netif_ip4_addr(n)->addr==address) {failed=n;break;}
+        if (!n->boaros_netns && !kernel_veth_is_interface(n) && n->hwaddr_len && netif_ip4_addr(n)->addr==address) {failed=n;break;}
     socket_device_failed = 1;
     COST_ADD(NETWORK_GLOBAL_SCANS, 1);
     for (struct kernel_socket *s = inet_sockets; s; s = s->inet_next) {
+        if(s->netns_tag)continue;
 #if BOAROS_USER_SMP
         if (tcp_socket_cpu(s)) {
             uint32_t local_address;
@@ -9782,13 +9811,16 @@ void kernel_socket_network_failed(uint32_t address)
     kernel_socket_protocol_leave(&saved);
 }
 int kernel_socket_family(const struct kernel_socket *s) {return s->family;}
+const struct kernel_net_namespace *kernel_socket_net_namespace(const struct kernel_socket *s)
+{ return s->net_namespace; }
 static void ipv6_withdraw(struct netif *n)
 {
     for(unsigned i=1;i<LWIP_IPV6_NUM_ADDRESSES;i++)
         if(!ip6_addr_isinvalid(netif_ip6_addr_state(n,i)))netif_ip6_addr_set_state_preserve_pcbs(n,i,IP6_ADDR_INVALID);
 }
-int kernel_socket_ipv6_address(uint32_t index,const uint8_t bytes[16],uint32_t prefix,int remove)
+int kernel_socket_ipv6_address(const struct kernel_net_namespace *ns, uint32_t index,const uint8_t bytes[16],uint32_t prefix,int remove)
 {
+    if(kernel_netns_tag(ns))return -KERNEL_EOPNOTSUPP;
     if(prefix>128)return -KERNEL_EINVAL;
     if(!index || index>UINT8_MAX)return -KERNEL_ENODEV;
     ip6_addr_t address;__builtin_memcpy(address.addr,bytes,16);ip6_addr_clear_zone(&address);
@@ -9831,16 +9863,18 @@ int kernel_socket_ipv6_address(uint32_t index,const uint8_t bytes[16],uint32_t p
     }
     kernel_socket_protocol_leave(&scope);return result;
 }
-int kernel_socket_ipv6_gateway(uint32_t index,const uint8_t bytes[16],int remove)
+int kernel_socket_ipv6_gateway(const struct kernel_net_namespace *ns, uint32_t index,const uint8_t bytes[16],int remove)
 {
+    if(kernel_netns_tag(ns))return -KERNEL_EOPNOTSUPP;
     if(index>UINT8_MAX)return -KERNEL_ENODEV;
     ip6_addr_t gateway;__builtin_memcpy(gateway.addr,bytes,16);ip6_addr_clear_zone(&gateway);
     if(!remove && !index && ip6_addr_islinklocal(&gateway))return -KERNEL_EINVAL;
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
-    struct netif *n=index?netif_get_by_index(index):NULL;int result=remove?-KERNEL_ESRCH:-KERNEL_ENETUNREACH;
+    struct netif *n=index?kernel_netns_interface(0,index):NULL;int result=remove?-KERNEL_ESRCH:-KERNEL_ENETUNREACH;
     if(index && !n)result=-KERNEL_ENODEV;
     else {
         if(!n)for(struct netif *p=netif_list;p;p=p->next) {
+            if(p->boaros_netns)continue;
             if(remove && !ip6_addr_isany(&p->ip6_gateway)){n=p;break;}
             if(!remove && !ip6_addr_islinklocal(&gateway) && boaros_lwip_ip6_onlink(p,&gateway)>=0){n=p;break;}
         }
@@ -9871,7 +9905,10 @@ static void interface_snapshot(struct netif *n, struct kernel_socket_interface *
     int loop = n->name[0] == 'l' && n->name[1] == 'o';
     const char *name = network_interface_name(n);
     memcpy(s->name, name, strlen(name) + 1);
-    s->index = netif_get_index(n); s->address = netif_ip4_addr(n)->addr;
+    s->index=kernel_netns_interface_index(n);s->address=netif_ip4_addr(n)->addr;
+    s->peer_index=kernel_netns_interface_peer(n);
+    s->ipv4_scope=kernel_netns_interface_ipv4_scope(n);
+    s->ipv4_broadcast=kernel_netns_interface_ipv4_broadcast(n);
     /* loopif的0表示不受L2 MTU限制；Linux逻辑MTU容纳完整IPv4长度范围。 */
     s->netmask = netif_ip4_netmask(n)->addr; s->mtu = loop && n->mtu == 0 ? 65536U : n->mtu;
     s->gateway = netif_ip4_gw(n)->addr;
@@ -9921,64 +9958,82 @@ static void interface_snapshot(struct netif *n, struct kernel_socket_interface *
     s->flags |= loop ? 8 : 0x1002;
     if (!loop) __builtin_memcpy(s->mac, n->hwaddr, 6);
 }
-static int route_snapshot(struct kernel_socket_interface *interfaces,size_t *count)
+static int route_snapshot(struct kernel_net_namespace *ns,struct route_workspace *ws,int include_ipv4_routes)
 {
     KERNEL_SERVICE_SCOPE(service);
     kernel_socket_network_initialize();
+    uint64_t tag=kernel_netns_tag(ns);
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
+    int error=0;
+    ws->count=0;ws->route_count=0;
     for(struct netif *n=netif_list;n;n=n->next) {
-        if(*count==ROUTE_SNAPSHOT_MAX) {kernel_socket_protocol_leave(&scope);return -KERNEL_ENOBUFS;}
-        interface_snapshot(n,&interfaces[(*count)++]);
+        if(n->boaros_netns!=tag)continue;
+        if(ws->count==ROUTE_SNAPSHOT_MAX) {error=-KERNEL_ENOBUFS;break;}
+        interface_snapshot(n,&ws->interfaces[ws->count++]);
     }
-    kernel_socket_protocol_leave(&scope);return 0;
+    if(!error && include_ipv4_routes)ws->route_count=kernel_netns_routes_locked(ns,ws->routes);
+    kernel_socket_protocol_leave(&scope);return error;
 }
-int kernel_socket_interface_index(uint32_t index, struct kernel_socket_interface *s)
+
+int kernel_socket_interface_index(const struct kernel_net_namespace *ns, uint32_t index, struct kernel_socket_interface *s)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq);
-    for (struct netif *n = netif_list; n; n = n->next) if (netif_get_index(n) == index) {
+    struct netif *n=kernel_netns_interface(kernel_netns_tag(ns),index);
+    if(n) {
         interface_snapshot(n, s); kernel_socket_protocol_leave(&irq); return 0;
     }
     kernel_socket_protocol_leave(&irq); return -KERNEL_ENODEV;
 }
-int kernel_socket_interface_get(const char name[16], struct kernel_socket_interface *s)
+int kernel_socket_interface_get(const struct kernel_net_namespace *ns, const char name[16], struct kernel_socket_interface *s)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq);
+    uint64_t tag=kernel_netns_tag(ns);
     for (struct netif *n = netif_list; n; n = n->next) {
+        if(n->boaros_netns!=tag)continue;
         if (!strcmp(name, network_interface_name(n))) {
             interface_snapshot(n, s); kernel_socket_protocol_leave(&irq); return 0;
         }
     }
     kernel_socket_protocol_leave(&irq); return -KERNEL_ENODEV;
 }
-int kernel_socket_interface_nth(uint32_t ordinal, struct kernel_socket_interface *s)
+int kernel_socket_interface_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *s)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq); unsigned previous = 0;
+    uint64_t tag=kernel_netns_tag(ns);
     for (uint32_t i = 0; i <= ordinal; i++) {
         struct netif *selected = 0;
         for (struct netif *n = netif_list; n; n = n->next)
-            if (netif_get_index(n) > previous && (!selected || netif_get_index(n) < netif_get_index(selected))) selected = n;
+            if(n->boaros_netns==tag && kernel_netns_interface_index(n)>previous &&
+               (!selected || kernel_netns_interface_index(n)<kernel_netns_interface_index(selected)))selected=n;
         if (!selected) { kernel_socket_protocol_leave(&irq); return -KERNEL_ENODEV; }
-        previous = netif_get_index(selected);
+        previous=kernel_netns_interface_index(selected);
         if (i == ordinal) { interface_snapshot(selected, s); kernel_socket_protocol_leave(&irq); return 0; }
     }
     __builtin_trap();
 }
-int kernel_socket_interface_set_flags(const char name[16], uint16_t flags)
+int kernel_socket_interface_set_flags(const struct kernel_net_namespace *ns, const char name[16], uint16_t flags)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq);
+    uint64_t tag=kernel_netns_tag(ns);
     for (struct netif *n = netif_list; n; n = n->next) {
+        if(n->boaros_netns!=tag)continue;
         if (!strcmp(name, network_interface_name(n))) {
-            socket_set_interface_up(n,flags & 1);
+            if(kernel_veth_is_interface(n)) {
+                if(flags&1)netif_set_up(n);else netif_set_down(n);
+                kernel_veth_carrier_changed(n);
+            } else kernel_socket_set_netif_up(n,flags&1);
             kernel_socket_protocol_leave(&irq); return 0;
         }
     }
     kernel_socket_protocol_leave(&irq); return -KERNEL_ENODEV;
 }
-int kernel_socket_interface_set_ipv4(const char name[16], uint32_t command, uint32_t value)
+int kernel_socket_interface_set_ipv4(const struct kernel_net_namespace *ns, const char name[16], uint32_t command, uint32_t value)
 {
     struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
     int result = -KERNEL_ENODEV;
+    uint64_t tag=kernel_netns_tag(ns);
     for (struct netif *n = netif_list; n; n = n->next) {
+        if(n->boaros_netns!=tag)continue;
         if (strcmp(name, network_interface_name(n))) continue;
         ip4_addr_t address = {value};
         uint32_t host = lwip_ntohl(value);
@@ -10025,11 +10080,13 @@ int kernel_socket_interface_set_ipv4(const char name[16], uint32_t command, uint
     }
     kernel_socket_protocol_leave(&scope); return result;
 }
-int kernel_socket_interface_set_mtu(const char name[16], int32_t mtu)
+int kernel_socket_interface_set_mtu(const struct kernel_net_namespace *ns, const char name[16], int32_t mtu)
 {
     struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
     int result = -KERNEL_ENODEV;
+    uint64_t tag=kernel_netns_tag(ns);
     for (struct netif *n = netif_list; n; n = n->next) {
+        if(n->boaros_netns!=tag)continue;
         int loop = n->name[0] == 'l' && n->name[1] == 'o';
         if (strcmp(name, network_interface_name(n))) continue;
         if (mtu < 68 || mtu > (loop ? 65536 : 1500)) result = -KERNEL_EINVAL;
@@ -10079,14 +10136,16 @@ int kernel_socket_interface_set_mtu(const char name[16], int32_t mtu)
     }
     kernel_socket_protocol_leave(&scope); return result;
 }
-int kernel_socket_default_route(const char *name, uint32_t gateway, int remove)
+int kernel_socket_default_route(const struct kernel_net_namespace *ns, const char *name, uint32_t gateway, int remove)
 {
+    if(kernel_netns_tag(ns))return -KERNEL_EOPNOTSUPP;
     struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
     struct netif *chosen = 0;
     ip4_addr_t address = {gateway};
     int result = -KERNEL_ENETUNREACH;
     if (remove && !name && !gateway) chosen = netif_default;
     for (struct netif *n = netif_list; n; n = n->next) {
+        if(n->boaros_netns)continue;
         if (chosen) break;
         if (name && strcmp(name, network_interface_name(n))) continue;
         if (!name && gateway && !ip4_addr_net_eq(&address, netif_ip4_addr(n), netif_ip4_netmask(n)))

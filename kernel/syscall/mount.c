@@ -15,6 +15,7 @@
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
 #include <kernel/mm.h>
+#include <kernel/namespace.h>
 #include <kernel/procfs.h>
 #include <kernel/process_acct.h>
 #include <kernel/devpts.h>
@@ -130,8 +131,19 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
         struct kernel_vfs_path *source=NULL;
         if (!request->arguments[0]) {result=-KERNEL_EINVAL;goto Finish;}
         result=kernel_vfs_path_resolve(fs_paths.cwd,fs_paths.root,source_name,1,&source);
-        if (!result && !kernel_vfs_mount_contains(top,source)) result=-KERNEL_EINVAL;
-        if (!result) result=kernel_vfs_bind_mount(source,covered,!!(flags & LINUX_MS_REC));
+        if(result==-KERNEL_ENOENT) {
+            /* A proc namespace link selects an object outside its proc mount.
+             * Its bind mount retains that object after the process departs. */
+            result=kernel_vfs_path_resolve(fs_paths.cwd,fs_paths.root,source_name,0,&source);
+            if(!result && !kernel_vfs_mount_contains(top,source))result=-KERNEL_EINVAL;
+            struct kernel_namespace *ns=NULL;
+            if(!result)result=kernel_procfs_namespace_at(source,&ns);
+            if(!result)result=kernel_namespace_bind_mount(ns,fs->heap,covered);
+            kernel_namespace_put(ns);
+        } else if(!result) {
+            if(!kernel_vfs_mount_contains(top,source))result=-KERNEL_EINVAL;
+            else result=kernel_vfs_bind_mount(source,covered,!!(flags & LINUX_MS_REC));
+        }
         if (source && kernel_vfs_path_release(&source)) __builtin_trap();
         goto Finish;
     }

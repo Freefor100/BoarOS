@@ -85,8 +85,9 @@ int kernel_vfs_publish_node(struct kernel_vfs_mount *mount,struct kernel_vfs_nod
 }
 static void namespace_directories(void)
 {
-    const char *const names[]={"mnt","uts","ipc","pid","pid_for_children"};
-    const uint32_t types[]={KERNEL_NS_MNT,KERNEL_NS_UTS,KERNEL_NS_IPC,KERNEL_NS_PID,KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN};
+    const char *const names[]={"mnt","uts","ipc","pid","pid_for_children","net"};
+    const uint32_t types[]={KERNEL_NS_MNT,KERNEL_NS_UTS,KERNEL_NS_IPC,KERNEL_NS_PID,
+        KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN,KERNEL_NS_NET};
     struct kernel_vfs_instance instance={.heap=&heap};
     struct kernel_vfs_mount mount={.private_data=&instance};
     for(unsigned thread=0;thread<2;thread++) {
@@ -95,7 +96,7 @@ static void namespace_directories(void)
             proc_thread_resource_inode(pid,identity,PROC_PID_NS_DIR_KIND,0) :
             proc_pid_inode(pid,identity,PROC_PID_NS_DIR_KIND)};
         struct kernel_vfs_file file={.private_data=&directory};
-        for(unsigned i=0;i<5;i++) {
+        for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
             uint64_t inode,next,looked;uint8_t type;char name[24];uint32_t mode;
             assert(proc_dir_entry(&file,i+2,&next,&inode,&type,name,sizeof(name))==1);
             assert(type==10 && next==i+3 && !strcmp(name,names[i]));
@@ -112,7 +113,7 @@ static void namespace_directories(void)
             assert(!opened.private_data && !allocations);
         }
         uint64_t next,inode;uint8_t type;char name[24];
-        assert(!proc_dir_entry(&file,7,&next,&inode,&type,name,sizeof(name)));
+        assert(!proc_dir_entry(&file,8,&next,&inode,&type,name,sizeof(name)));
     }
 }
 int kernel_proc_view_lookup(struct kernel_pid_registry *view, kernel_pid_t number,

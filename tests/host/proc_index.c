@@ -15,6 +15,11 @@ static struct kernel_task tasks[6];
 static struct kernel_resource_limits limits[6];
 static struct kernel_pid ids[7];
 static struct kernel_namespace namespaces[6][3];
+static struct kernel_namespace initial_net={
+    .references=1,.type=KERNEL_NS_NET,.id=KERNEL_NS_INITIAL_NET_ID
+};
+struct kernel_net_namespace *kernel_netns_initial(void)
+{ return (struct kernel_net_namespace *)&initial_net; }
 static unsigned namespace_change;
 static struct kernel_credentials namespace_credentials;
 static uint64_t bitmap[2];
@@ -247,15 +252,15 @@ static void thread_resources_case(void)
 }
 static void namespace_handles_case(void)
 {
-    const uint32_t mask=KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_PID;
+    const uint32_t mask=KERNEL_NS_ALL;
     for(namespace_change=0;namespace_change<=4;namespace_change++) {
         setup();active->current=&tasks[1];
-        struct kernel_namespace *owners[4]={0};
+        struct kernel_namespace *owners[KERNEL_NS_SLOT_COUNT]={0};
         namespace_credentials=*kernel_credentials_initial();
         int error=kernel_proc_namespaces_handle(2,ids[1].generation,mask,1,owners);
         if(namespace_change) {
             assert(error==(namespace_change>=3 ? -KERNEL_ENOENT : -KERNEL_EACCES));
-            assert(!owners[0]&&!owners[1]&&!owners[2]&&!owners[3]);
+            for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++)assert(!owners[i]);
         } else {
             assert(!error);
             for(unsigned i=0;i<3;i++) {
@@ -265,13 +270,22 @@ static void namespace_handles_case(void)
             assert(process_pid_namespace_registry(owners[3])==&scheduler.identities);
             assert(owners[3]->id==KERNEL_NS_INITIAL_PID_ID);
             kernel_namespace_put(owners[3]);
+            assert(owners[KERNEL_NS_SLOT_NET]==&initial_net && initial_net.references==2);
+            kernel_namespace_put(owners[KERNEL_NS_SLOT_NET]);
             struct kernel_namespace *thread=0;
             assert(!kernel_proc_namespace_handle(3,ids[2].generation|KERNEL_PROC_THREAD_TARGET,KERNEL_NS_UTS,&thread));
             assert(thread==&namespaces[2][1]);kernel_namespace_put(thread);
             thread=0;
             assert(kernel_proc_namespace_handle(3,(ids[2].generation+1)|KERNEL_PROC_THREAD_TARGET,KERNEL_NS_IPC,&thread)==-KERNEL_ENOENT);
+            struct kernel_namespace thread_net={.references=1,.type=KERNEL_NS_NET,.id=5000};
+            tasks[2].net_namespace=(struct kernel_net_namespace *)&thread_net;
+            assert(!kernel_proc_namespace_handle(3,ids[2].generation|KERNEL_PROC_THREAD_TARGET,KERNEL_NS_NET,&thread));
+            assert(thread==&thread_net && thread_net.references==2);
+            kernel_namespace_put(thread);tasks[2].net_namespace=NULL;
+            assert(thread_net.references==1);
         }
         for(unsigned i=0;i<3;i++)assert(namespaces[1][i].references==1);
+        assert(initial_net.references==1);
         borrows_returned();tasks[1].credentials=kernel_credentials_initial();active->current=0;
     }
     namespace_change=0;
@@ -306,11 +320,12 @@ static void namespace_handles_case(void)
     from.gid=from.egid=from.sgid=to.gid=to.egid=to.sgid=to.fsgid=1000;
     from.fsuid=from.fsgid=2000;from.effective=from.permitted=to.effective=to.permitted=0;
     tasks[0].credentials=&from;tasks[1].credentials=&to;
-    struct kernel_namespace *owners[4]={0};
+    struct kernel_namespace *owners[KERNEL_NS_SLOT_COUNT]={0};
     assert(!kernel_proc_namespaces_handle(2,ids[1].generation,KERNEL_NS_UTS,0,owners));
     kernel_namespace_put(owners[1]);owners[1]=0;
     assert(kernel_proc_namespaces_handle(2,ids[1].generation,KERNEL_NS_UTS,1,owners)==-KERNEL_EACCES);
-    assert(!owners[0]&&!owners[1]&&!owners[2]&&!owners[3]);borrows_returned();
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++)assert(!owners[i]);
+    borrows_returned();
     tasks[0].credentials=tasks[1].credentials=kernel_credentials_initial();active->current=0;
     puts("PASS proc combined MNT/UTS/IPC owner snapshot, selected TID, REALCREDS/FSCREDS, changed MM/credentials/PID identity/exit and returned references");
 }
@@ -695,14 +710,15 @@ static void namespace_views_case(void)
         snap.namespace_ids[0][KERNEL_PID_TGID]==1 && !inner.storage_borrows && !worker.storage_borrows);
     kernel_credentials_put(snap.credentials);
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);worker.group_leader=&inner; }
-    struct kernel_namespace *ns_owners[4]={0};
+    struct kernel_namespace *ns_owners[KERNEL_NS_SLOT_COUNT]={0};
     struct kernel_pid *ns_identity=process_identity(&inner,KERNEL_PID_TID);
     kernel_task_identity_retain(ns_identity);
     assert(ns_identity->number==1 && inner.tid!=1);
-    assert(!kernel_proc_namespaces_identity_handle(ns_identity,KERNEL_NS_PID|KERNEL_NS_UTS|KERNEL_NS_IPC,ns_owners));
+    assert(!kernel_proc_namespaces_identity_handle(ns_identity,KERNEL_NS_PID|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_NET,ns_owners));
     assert(ns_owners[1]==inner.uts_namespace && ns_owners[2]==inner.ipc_namespace &&
         process_pid_namespace_registry(ns_owners[3])==a);
-    for(unsigned i=0;i<4;i++){kernel_namespace_put(ns_owners[i]);ns_owners[i]=NULL;}
+    assert(ns_owners[KERNEL_NS_SLOT_NET]==&initial_net);
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++){kernel_namespace_put(ns_owners[i]);ns_owners[i]=NULL;}
     struct kernel_proc_fdinfo info={0};
     struct kernel_pid *retained=process_identity(&nested,KERNEL_PID_TID);
     kernel_task_identity_retain(retained);
@@ -727,7 +743,7 @@ static void namespace_views_case(void)
       process_identity_release_locked(&inner);process_identity_release_locked(&sibling);
       kernel_pid_registry_put(deep);kernel_pid_registry_put(a);kernel_pid_registry_put(b); }
     assert(kernel_proc_namespaces_identity_handle(ns_identity,KERNEL_NS_PID,ns_owners)==-KERNEL_ENOENT);
-    assert(!ns_owners[0] && !ns_owners[1] && !ns_owners[2] && !ns_owners[3]);
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++)assert(!ns_owners[i]);
     kernel_task_identity_put(ns_identity);
     proc_pidfd_numbers(retained,a,&info);
     assert(info.pid==-1 && !info.namespace_count);

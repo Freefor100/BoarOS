@@ -21,6 +21,7 @@ static inline int
 boaros_reuseport_same_key(const struct ip_pcb *a, const struct ip_pcb *b)
 {
   return a->boaros_reuseport_uid == b->boaros_reuseport_uid &&
+         a->boaros_netns == b->boaros_netns &&
          a->boaros_reuseport_v6 == b->boaros_reuseport_v6 &&
          a->netif_idx == b->netif_idx && ip_addr_eq(&a->local_ip, &b->local_ip);
 }

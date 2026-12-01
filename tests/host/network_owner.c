@@ -23,9 +23,17 @@ static err_t held_completion_tcp_output(struct tcp_pcb *);
 #undef tcp_output
 #undef boaros_lwip_tcp_writev
 #include "../../net/ethernet.c"
+#include "../../net/net_namespace.c"
 #include "../../kernel/pid.c"
+#include "../../kernel/namespace.c"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __func__, __LINE__, #x); exit(1); } } while (0)
+struct kernel_net_namespace *kernel_netns_current(void)
+{ return kernel_netns_initial(); }
+int kernel_netns_from_fd(struct kernel_task *task,int fd,struct kernel_net_namespace **out)
+{ (void)task;(void)fd;(void)out;return -KERNEL_EBADF; }
+int kernel_netns_from_pid(int32_t pid,struct kernel_net_namespace **out)
+{ (void)pid;(void)out;return -KERNEL_ESRCH; }
 /* This fixture attaches a VirtIO interface. The other link backend is not used. */
 void kernel_igb_mac_address(const struct kernel_igb_rx *device, uint8_t address[6])
 { (void)device;(void)address;abort(); }
@@ -858,7 +866,7 @@ static void ipv4_route_output(void)
     ip4_addr_set_zero(&empty);
     CHECK(netif_add(&interface, &local, &mask, &empty, NULL, route_interface_init, ip_input));
     netif_set_up(&interface); netif_set_link_up(&interface);
-    CHECK(!kernel_socket_default_route("eth0", gateway.addr, 0));
+    CHECK(!kernel_socket_default_route(NULL, "eth0", gateway.addr, 0));
     CHECK(ip4_route(&remote) == &interface);
     struct pbuf *packet = pbuf_alloc(PBUF_IP, 20, PBUF_RAM); CHECK(packet);
     memset(packet->payload, 0, 20); ((unsigned char *)packet->payload)[0] = 0x45;
@@ -878,7 +886,7 @@ static void ipv4_route_output(void)
     CHECK(ethernet_input(arp, &interface) == ERR_OK);
     CHECK(route_frame_size >= 34 && !memcmp(route_frame, gateway_mac, 6));
     CHECK(route_frame[12] == 8 && route_frame[13] == 0 && !memcmp(route_frame + 30, &remote.addr, 4));
-    CHECK(!kernel_socket_default_route("eth0", gateway.addr, 1));
+    CHECK(!kernel_socket_default_route(NULL, "eth0", gateway.addr, 1));
     CHECK(etharp_output(&interface, packet, &remote) == ERR_RTE);
     pbuf_free(packet); etharp_cleanup_netif(&interface); netif_remove(&interface);
     puts("PASS configured IPv4 gateway determines the ARP target for off-subnet traffic");
@@ -950,7 +958,7 @@ static void ipv4_address_shutdown(void)
     socket->tcp->cwnd = TCP_MSS; socket->tcp->snd_wnd = socket->tcp->snd_wnd_max = TCP_WND;
     TCP_REG_ACTIVE(socket->tcp);
     const char name[16] = "eth0";
-    CHECK(!kernel_socket_interface_set_ipv4(name, 0x8916, changed.addr));
+    CHECK(!kernel_socket_interface_set_ipv4(NULL, name, 0x8916, changed.addr));
     CHECK(socket->tcp && ip4_addr_eq(ip_2_ip4(&socket->tcp->local_ip), &local));
     struct kernel_socket *survivor = NULL;
     CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &survivor));
@@ -6700,7 +6708,7 @@ static void ipv6_ra(void)
     unsigned char router[24]={134,0,0,0,64,0,0,60,0,0,0,0,0,0,0,0,1,1,0x52,0x55,0,0,0,2};
     ra_wire(n,&peer,&dst,router,sizeof(router),255,0,0,0);
     ip6_addr_t manual;CHECK(ip6addr_aton("fe80::10",&manual));ip6_addr_assign_zone(&manual,IP6_UNICAST,n);
-    CHECK(!kernel_socket_ipv6_gateway(netif_get_index(n),(void *)manual.addr,0));
+    CHECK(!kernel_socket_ipv6_gateway(NULL, netif_get_index(n),(void *)manual.addr,0));
     struct kernel_socket *routed=NULL;CHECK(!kernel_socket_create(&test_heap,10,SOCKET_DGRAM,0,&routed));
     struct kernel_socket_address route_source={.family=10},route_dest={.family=10,.port=19224};
     memcpy(route_source.bytes,netif_ip6_addr(n,3)->addr,16);memcpy(route_dest.bytes,global.addr,16);
@@ -6713,7 +6721,7 @@ static void ipv6_ra(void)
         CHECK(ip6_addr_zoneless_eq(&destination_cache[i].next_hop_addr,&manual));found++;
     }
     CHECK(found==1 && lwip_stats.memp[MEMP_ND6_QUEUE]->used);
-    CHECK(!kernel_socket_ipv6_gateway(netif_get_index(n),(void *)manual.addr,2));
+    CHECK(!kernel_socket_ipv6_gateway(NULL, netif_get_index(n),(void *)manual.addr,2));
     CHECK(!lwip_stats.memp[MEMP_ND6_QUEUE]->used);
     CHECK(kernel_socket_write_datagram(&route_pin,NULL,&route_iov,1,5,0,&route_dest,NULL)==5);
     CHECK(captured_size==67 && captured[20]==17 && !memcmp(captured+62,"route",5) &&
@@ -6750,7 +6758,7 @@ static void ipv6_ra(void)
     ra_pio(ra+16,"2001:db8:4::",64,0x40,500,400);ra_wire(n,&peer,&dst,ra,48,255,0,0,0);
     CHECK(ip6_addr_isinvalid(netif_ip6_addr_state(n,1)) && ip6_addr_isinvalid(netif_ip6_addr_state(n,2)));
     CHECK(ip6addr_aton("2001:db8:4::5054:ff:fe12:3456",&b));
-    CHECK(!kernel_socket_ipv6_address(netif_get_index(n),(const uint8_t *)b.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, netif_get_index(n),(const uint8_t *)b.addr,64,0));
     ra_wire(n,&peer,&dst,ra,48,255,0,0,0);
     CHECK(n->ip6_configured[1] && netif_ip6_addr_isstatic(n,1));
     /* Existing address natural expiry preserves bound PCB, clears queued ND. */
@@ -6773,12 +6781,12 @@ static void ipv6_ra(void)
     unsigned char duplicate[24]={136};memcpy(duplicate+8,netif_ip6_addr(n,4)->addr,16);
     ipv6_inject(n,&peer,&dst,duplicate,sizeof(duplicate));
     CHECK(ip6_addr_isduplicated(netif_ip6_addr_state(n,4)));
-    CHECK(!kernel_socket_interface_set_flags((char[16]){"eth0"},0));
+    CHECK(!kernel_socket_interface_set_flags(NULL, (char[16]){"eth0"},0));
     CHECK(!nd6_default_gateway(n) && nd6_onlink_prefix_length(n,&a)==-1);
     for(unsigned i=0;i<LWIP_IPV6_NUM_ADDRESSES;i++)CHECK(ip6_addr_isinvalid(netif_ip6_addr_state(n,i)));
-    CHECK(!kernel_socket_interface_set_flags((char[16]){"eth0"},1));
+    CHECK(!kernel_socket_interface_set_flags(NULL, (char[16]){"eth0"},1));
     CHECK(ip6_addr_istentative(netif_ip6_addr_state(n,0)));
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1200));ra_rejected(n,&peer,&dst,ra,48,255,0,0);
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1200));ra_rejected(n,&peer,&dst,ra,48,255,0,0);
     netif_poll_all();nd6_cleanup_netif(n);netif_remove(n);CHECK(!heap_live);
     puts("PASS RA full-wire preflight/checksum/fragments, L/A, DAD, lifetimes, bounded coexistence, MTU and teardown");
 }
@@ -7081,11 +7089,11 @@ static void ipv6_mld(void)
     a=mld_socket(19300);b=mld_socket(19300);
     CHECK(!kernel_socket_ipv6_membership(a,(void *)group.addr,index,0));
     CHECK(!kernel_socket_ipv6_membership(b,(void *)group.addr,index,0));
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1200));
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1200));
     CHECK(!netif_mld6_data(n) && a->ipv6_members && !a->ipv6_members->active &&
       b->ipv6_members && !b->ipv6_members->active);
     CHECK(kernel_socket_ipv6_membership(a,(void *)group.addr,index,0)==-KERNEL_EADDRINUSE);
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1500));
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1500));
     for(unsigned tick=0;tick<4;tick++)nd6_tmr();
     CHECK(!mld6_lookfor_group(n,&group));
     ipv6_inject_protocol(n,&peer,&group,body,sizeof(body),17,2);
@@ -7111,7 +7119,7 @@ static void ipv6_mld(void)
     while(used<MEMP_NUM_MLD6_GROUP && (held[used]=memp_malloc(MEMP_MLD6_GROUP)))used++;
     CHECK(used && used<MEMP_NUM_MLD6_GROUP);
     ip6_addr_t pending;CHECK(ip6addr_aton("2001:db8:55::55",&pending));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)pending.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)pending.addr,64,0));
     unsigned dad=captured_dad_packets;
     for(unsigned tick=0;tick<3;tick++)nd6_tmr();
     CHECK(netif_ip6_addr_state(n,1)==IP6_ADDR_TENTATIVE && !n->ip6_mld_joined[1] && captured_dad_packets==dad);
@@ -7120,7 +7128,7 @@ static void ipv6_mld(void)
       !memcmp(captured_dad_target,pending.addr,16));
     for(unsigned tick=0;tick<3;tick++)nd6_tmr();
     CHECK(ip6_addr_ispreferred(netif_ip6_addr_state(n,1)));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)pending.addr,64,1));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)pending.addr,64,1));
     netif_poll_all();nd6_cleanup_netif(n);netif_remove(n);CHECK(!heap_live);
     puts("PASS MLD Ethernet multicast join/leave, ALL, immutable fanout, BPF lengths, peer/device selection, PEEK/truncation and close owners");
 }
@@ -7188,7 +7196,7 @@ static void ipv6_linklocal(void)
     ip4_addr_t local={lwip_htonl(0x0a4d0002)},mask={lwip_htonl(0xffffff00)},zero={0};
     CHECK(netif_add(n,&local,&mask,&zero,&network,interface_init,ethernet_input));
     netif_create_ip6_linklocal_address(n,1);netif_set_up(n);netif_set_link_up(n);
-    struct kernel_socket_interface view;CHECK(!kernel_socket_interface_index(netif_get_index(n),&view));
+    struct kernel_socket_interface view;CHECK(!kernel_socket_interface_index(NULL, netif_get_index(n),&view));
     CHECK(view.ipv6_present && view.ipv6_flags==(128|64));
     const unsigned char expected[16]={0xfe,0x80,0,0,0,0,0,0,0x50,0x54,0,0xff,0xfe,0x12,0x34,0x56};
     CHECK(!memcmp(view.ipv6_address,expected,16));
@@ -7228,7 +7236,7 @@ static void ipv6_linklocal(void)
     ipv6_inject(n,&peer,&dst,echo,sizeof(echo));
     CHECK(captured_size==94 && captured[54]==129 && !memcmp(captured+58,echo+4,36));
     CHECK(!memcmp(captured+22,expected,16) && !memcmp(captured+38,peer.addr,16));
-    CHECK(!kernel_socket_interface_index(netif_get_index(n),&view) && view.ipv6_flags==128);
+    CHECK(!kernel_socket_interface_index(NULL, netif_get_index(n),&view) && view.ipv6_flags==128);
     unsigned char datagram[16]={0x4c,0x04,0,0,0,16,0,0,1,2,3,4,5,6,7,8};
     datagram[2]=local_port(socket)>>8;datagram[3]=local_port(socket);
     ipv6_inject_protocol(n,&peer,&dst,datagram,sizeof(datagram),17,0);CHECK(!socket->rx_bytes);
@@ -7244,16 +7252,16 @@ static void ipv6_linklocal(void)
     memcpy(remote.bytes,peer.addr,16);remote.bytes[15]^=4; /* Unknown neighbor exercises ND queue withdrawal. */
     struct kernel_open_file_description *pin=(void *)socket;
     unsigned char content[1400]={1};struct kernel_uaccess_iovec iov={(uintptr_t)content,sizeof(content)};
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1300));
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1300));
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,sizeof(content),0,&remote,NULL)==-KERNEL_EMSGSIZE);
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1500));
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1500));
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,sizeof(content),0,&remote,NULL)==sizeof(content));
     CHECK(lwip_stats.memp[MEMP_ND6_QUEUE]->used==1);
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1200));
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1200));
     CHECK(!lwip_stats.memp[MEMP_ND6_QUEUE]->used);
     iov.length=64;
-    CHECK(!kernel_socket_interface_index(netif_get_index(n),&view) && !view.ipv6_present);
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1500));
+    CHECK(!kernel_socket_interface_index(NULL, netif_get_index(n),&view) && !view.ipv6_present);
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1500));
     CHECK(ip6_addr_istentative(netif_ip6_addr_state(n,0)));
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,64,0,&remote,NULL)==-KERNEL_ENETUNREACH);
     /* An NA for a tentative address must fail DAD, not make it bindable. */
@@ -7263,13 +7271,13 @@ static void ipv6_linklocal(void)
     ip6_addr_assign_zone(&dst,IP6_MULTICAST,n);
     ipv6_inject(n,&peer,&dst,na,sizeof(na));
     CHECK(ip6_addr_isduplicated(netif_ip6_addr_state(n,0)));
-    CHECK(!kernel_socket_interface_index(netif_get_index(n),&view) && (view.ipv6_flags==(128|64|8)));
+    CHECK(!kernel_socket_interface_index(NULL, netif_get_index(n),&view) && (view.ipv6_flags==(128|64|8)));
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,64,0,&remote,NULL)==-KERNEL_ENETUNREACH);
     kernel_socket_network_failed(local.addr);CHECK(socket->pending_error==-KERNEL_EIO);
     kernel_socket_destroy(socket);
-    CHECK(!kernel_socket_interface_set_flags((char[16]){"eth0"},0));
+    CHECK(!kernel_socket_interface_set_flags(NULL, (char[16]){"eth0"},0));
     CHECK(ip6_addr_isinvalid(netif_ip6_addr_state(n,0)));
-    CHECK(!kernel_socket_interface_set_flags((char[16]){"eth0"},1));
+    CHECK(!kernel_socket_interface_set_flags(NULL, (char[16]){"eth0"},1));
     CHECK(ip6_addr_istentative(netif_ip6_addr_state(n,0)));
     ip6_addr_t any;ip6_addr_set_zero(&any);
     ip6_addr_set_solicitednode(&dst,netif_ip6_addr(n,0)->addr[3]);
@@ -7313,8 +7321,8 @@ static void ipv6_source_prefix(void)
     ip6_addr_t a,b,destination;
     CHECK(ip6addr_aton("2001:db8:1::123",&a) && ip6addr_aton("2001:db8:2::456",&b) &&
           ip6addr_aton("2001:db8:2::123",&destination));
-    CHECK(!kernel_socket_ipv6_address(netif_get_index(n),(void *)a.addr,64,0));
-    CHECK(!kernel_socket_ipv6_address(netif_get_index(n),(void *)b.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, netif_get_index(n),(void *)a.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, netif_get_index(n),(void *)b.addr,64,0));
     for(unsigned tick=0;tick<3;tick++)nd6_tmr();
     CHECK(ip6_addr_eq(ip_2_ip6(ip6_select_source_address(n,&destination)),&b));
     netif_poll_all();nd6_cleanup_netif(n);netif_remove(n);CHECK(!heap_live);
@@ -7347,14 +7355,14 @@ static void ipv6_global(void)
     CHECK(ip6addr_aton("fe80::2",&gateway));ip6_addr_assign_zone(&gateway,IP6_UNICAST,n);
     const uint32_t bad_indices[]={0,255,256,257,UINT32_MAX};
     for(unsigned i=0;i<sizeof(bad_indices)/sizeof(bad_indices[0]);i++) {
-        CHECK(kernel_socket_ipv6_address(bad_indices[i],(void *)a.addr,80,0)==-KERNEL_ENODEV);
-        if(bad_indices[i])CHECK(kernel_socket_ipv6_gateway(bad_indices[i],(void *)gateway.addr,0)==-KERNEL_ENODEV);
+        CHECK(kernel_socket_ipv6_address(NULL, bad_indices[i],(void *)a.addr,80,0)==-KERNEL_ENODEV);
+        if(bad_indices[i])CHECK(kernel_socket_ipv6_gateway(NULL, bad_indices[i],(void *)gateway.addr,0)==-KERNEL_ENODEV);
     }
-    CHECK(kernel_socket_ipv6_address(index,(void *)a.addr,129,0)==-KERNEL_EINVAL);
-    CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,80,0));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)b.addr,80,0));
-    CHECK(kernel_socket_ipv6_address(index,(void *)a.addr,80,0)==-KERNEL_EEXIST);
-    CHECK(kernel_socket_ipv6_address(index,(void *)peer.addr,80,0)==-KERNEL_ENOBUFS);
+    CHECK(kernel_socket_ipv6_address(NULL, index,(void *)a.addr,129,0)==-KERNEL_EINVAL);
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,80,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)b.addr,80,0));
+    CHECK(kernel_socket_ipv6_address(NULL, index,(void *)a.addr,80,0)==-KERNEL_EEXIST);
+    CHECK(kernel_socket_ipv6_address(NULL, index,(void *)peer.addr,80,0)==-KERNEL_ENOBUFS);
     struct kernel_socket *socket=NULL;CHECK(!kernel_socket_create(&test_heap,10,SOCKET_DGRAM,0,&socket));
     struct kernel_socket_address bindaddr={.family=10,.port=19461};memcpy(bindaddr.bytes,b.addr,16);
     CHECK(kernel_socket_bind(socket,&bindaddr)==-KERNEL_EADDRNOTAVAIL);
@@ -7366,18 +7374,19 @@ static void ipv6_global(void)
     struct kernel_network other={.device=&device};struct netif *n2=&other.interface;
     CHECK(netif_add(n2,&local,&mask,&zero,&other,interface_init,ethernet_input));
     netif_set_up(n2);netif_set_link_up(n2);
-    CHECK(!kernel_socket_ipv6_address(netif_get_index(n2),(void *)a.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, netif_get_index(n2),(void *)a.addr,64,0));
     for(unsigned i=0;i<3;i++)nd6_tmr();
     netif_set_default(n2);
     CHECK(ip6_route(&any,&peer)==n && ip6_route(&any,&off)==NULL);
     nd6_cleanup_netif(n2);netif_set_default(NULL);netif_remove(n2);
     CHECK(ip6_addr_eq(ip_2_ip6(ip6_select_source_address(n,&peer)),&b));
     CHECK(!kernel_socket_bind(socket,&bindaddr));
-    struct kernel_socket_interface view;CHECK(!kernel_socket_interface_index(index,&view));
+    struct kernel_socket_interface view;CHECK(!kernel_socket_interface_index(NULL, index,&view));
     CHECK(view.ipv6_static[0].flags==128 && view.ipv6_static[1].flags==128);
     unsigned char dump[4096];struct route_output encoded={.data=dump,.capacity=sizeof(dump)};
     struct {struct route_header h;unsigned char family;} request={{17,26,0x301,99,0},10};
-    CHECK(!route_encode(&encoded,&request,17,&view,1));
+    struct route_workspace snapshot={.interfaces={view},.count=1};
+    CHECK(!route_request(&encoded,&request.h,&request.family,1,&snapshot));
     unsigned routes=0,globals=0;
     for(size_t at=0;at<encoded.used;) {
         struct route_header *h=(void *)(dump+at);CHECK(h->sequence==99 && h->length>=16);
@@ -7398,7 +7407,7 @@ static void ipv6_global(void)
     CHECK(captured_size==126 && captured[20]==17 && !memcmp(captured+22,b.addr,16) &&
           !memcmp(captured+38,peer.addr,16) && !memcmp(captured+62,content,64));
     CHECK(!lwip_stats.memp[MEMP_ND6_QUEUE]->used);
-    CHECK(kernel_socket_ipv6_gateway(index+256,(void *)gateway.addr,0)==-KERNEL_ENODEV);
+    CHECK(kernel_socket_ipv6_gateway(NULL, index+256,(void *)gateway.addr,0)==-KERNEL_ENODEV);
     /* Explicit GUA source may reach a scoped link-local peer on this NIC. */
     memcpy(remote.bytes,gateway.addr,16);remote.scope=index;
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,64,0,&remote,NULL)==64);
@@ -7417,62 +7426,63 @@ static void ipv6_global(void)
     kernel_socket_destroy(ll_source);
     remote.scope=0;
     gateway.addr[3]^=lwip_htonl(4); /* Unresolved gateway verifies queue invalidation on removal. */
-    CHECK(kernel_socket_ipv6_gateway(0,(void *)gateway.addr,0)==-KERNEL_EINVAL);
-    CHECK(!kernel_socket_ipv6_gateway(index,(void *)gateway.addr,0));
+    CHECK(kernel_socket_ipv6_gateway(NULL, 0,(void *)gateway.addr,0)==-KERNEL_EINVAL);
+    CHECK(!kernel_socket_ipv6_gateway(NULL, index,(void *)gateway.addr,0));
     CHECK(ip6_route(&any,&off)==n);ipv6_no_loopback_egress(n);
     memcpy(remote.bytes,off.addr,16);
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,64,0,&remote,NULL)==64);
     CHECK(captured[54]==135 && !memcmp(captured+62,gateway.addr,16));
-    CHECK(!kernel_socket_ipv6_gateway(index,(void *)gateway.addr,2));
+    CHECK(!kernel_socket_ipv6_gateway(NULL, index,(void *)gateway.addr,2));
     CHECK(!lwip_stats.memp[MEMP_ND6_QUEUE]->used && ip6_route(&any,&off)==NULL);
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,64,0,&remote,NULL)==-KERNEL_ENETUNREACH);
-    CHECK(!kernel_socket_ipv6_gateway(index,(void *)gateway.addr,0));
+    CHECK(!kernel_socket_ipv6_gateway(NULL, index,(void *)gateway.addr,0));
     struct kernel_socket *bound_tcp=NULL;CHECK(!kernel_socket_create(&test_heap,10,SOCKET_STREAM,0,&bound_tcp));
     struct kernel_socket_address tcp_address=bindaddr;tcp_address.port++;
     CHECK(!kernel_socket_bind(bound_tcp,&tcp_address));struct tcp_pcb *saved_tcp=bound_tcp->tcp;
-    CHECK(kernel_socket_ipv6_address(index,(void *)b.addr,64,1)==-KERNEL_EADDRNOTAVAIL);
-    CHECK(!kernel_socket_ipv6_address(index,(void *)b.addr,80,1));
+    CHECK(kernel_socket_ipv6_address(NULL, index,(void *)b.addr,64,1)==-KERNEL_EADDRNOTAVAIL);
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)b.addr,80,1));
     CHECK(!ip6_addr_isany(&n->ip6_gateway));
     CHECK(bound_tcp->tcp==saved_tcp && !bound_tcp->error && ip6_addr_eq(ip_2_ip6(&saved_tcp->local_ip),&b));
     kernel_socket_destroy(bound_tcp);
     CHECK(kernel_socket_write_datagram(&pin,NULL,&iov,1,64,0,&remote,NULL)==-KERNEL_ENETUNREACH);
-    CHECK(!kernel_socket_ipv6_address(index,(void *)b.addr,80,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)b.addr,80,0));
     /* Simultaneous DAD NS must fail a global address as well as link-local. */
     ip6_addr_t solicited;ip6_addr_set_solicitednode(&solicited,b.addr[3]);ip6_addr_assign_zone(&solicited,IP6_MULTICAST,n);
     unsigned char ns[24]={135};memcpy(ns+8,b.addr,16);
     ipv6_inject(n,&any,&solicited,ns,sizeof(ns));
     CHECK(ip6_addr_isduplicated(netif_ip6_addr_state(n,2)));
-    CHECK(!kernel_socket_interface_index(index,&view) && view.ipv6_static[1].flags==(128|64|8));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)b.addr,80,1));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)b.addr,80,0));for(unsigned i=0;i<3;i++)nd6_tmr();
+    CHECK(!kernel_socket_interface_index(NULL, index,&view) && view.ipv6_static[1].flags==(128|64|8));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)b.addr,80,1));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)b.addr,80,0));for(unsigned i=0;i<3;i++)nd6_tmr();
     kernel_socket_network_failed(local.addr);CHECK(socket->pending_error==-KERNEL_EIO);kernel_socket_destroy(socket);
-    CHECK(!kernel_socket_interface_set_flags((char[16]){"eth0"},0));
+    CHECK(!kernel_socket_interface_set_flags(NULL, (char[16]){"eth0"},0));
     CHECK(!n->ip6_configured[1] && !n->ip6_configured[2] && ip6_addr_isany(&n->ip6_gateway));
-    CHECK(kernel_socket_ipv6_gateway(index,(void *)gateway.addr,0)==-KERNEL_ENETDOWN);
-    CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,128,0));
+    CHECK(kernel_socket_ipv6_gateway(NULL, index,(void *)gateway.addr,0)==-KERNEL_ENETDOWN);
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,128,0));
     for(unsigned i=0;i<3;i++)nd6_tmr();
     CHECK(ip6_addr_istentative(netif_ip6_addr_state(n,1)) && !netif_is_up(n));
-    CHECK(!kernel_socket_interface_set_flags((char[16]){"eth0"},1));
+    CHECK(!kernel_socket_interface_set_flags(NULL, (char[16]){"eth0"},1));
     for(unsigned i=0;i<3;i++)nd6_tmr();
     CHECK(ip6_addr_ispreferred(netif_ip6_addr_state(n,1)));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,128,1));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,64,0));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)b.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,128,1));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)b.addr,64,0));
     for(unsigned i=0;i<3;i++)nd6_tmr();
-    CHECK(!kernel_socket_interface_index(index,&view));encoded.used=0;
-    CHECK(!route_encode(&encoded,&request,17,&view,1));routes=0;
+    CHECK(!kernel_socket_interface_index(NULL, index,&view));encoded.used=0;
+    snapshot.interfaces[0]=view;
+    CHECK(!route_request(&encoded,&request.h,&request.family,1,&snapshot));routes=0;
     for(size_t at=0;at<encoded.used;) {struct route_header *h=(void *)(dump+at);if(h->type==24)routes++;at+=route_align(h->length);}
     CHECK(routes==5); /* one shared connected /64, two local /128s */
-    CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,64,1));CHECK(ip6_route(&any,&peer)==n);
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1200));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,64,1));CHECK(ip6_route(&any,&peer)==n);
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1200));
     CHECK(!n->ip6_configured[1]);
-    CHECK(kernel_socket_ipv6_address(index,(void *)a.addr,80,0)==-KERNEL_EINVAL);
-    CHECK(!kernel_socket_interface_set_mtu((char[16]){"eth0"},1500));
+    CHECK(kernel_socket_ipv6_address(NULL, index,(void *)a.addr,80,0)==-KERNEL_EINVAL);
+    CHECK(!kernel_socket_interface_set_mtu(NULL, (char[16]){"eth0"},1500));
     CHECK(!n->ip6_configured[1]);
     const unsigned prefixes[]={0,63,64,65,127,128};
     for(unsigned k=0;k<sizeof(prefixes)/sizeof(prefixes[0]);k++) {
         unsigned prefix=prefixes[k];
-        CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,prefix,0));
+        CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,prefix,0));
         for(unsigned tick=0;tick<3;tick++)nd6_tmr();
         if(!prefix)ipv6_no_loopback_egress(n);
         ip6_addr_t target;ip6_addr_copy(target,a);
@@ -7483,11 +7493,11 @@ static void ipv6_global(void)
             ((unsigned char *)target.addr)[bit/8]^=(unsigned char)(128U>>(bit%8));
             CHECK(ip6_route(&any,&target)==NULL);
         }
-        CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,prefix,1));
+        CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,prefix,1));
     }
     ip6_addr_t ula;CHECK(ip6addr_aton("fd00:1234::1",&ula));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)ula.addr,64,0));
-    CHECK(!kernel_socket_ipv6_address(index,(void *)a.addr,80,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)ula.addr,64,0));
+    CHECK(!kernel_socket_ipv6_address(NULL, index,(void *)a.addr,80,0));
     for(unsigned tick=0;tick<3;tick++)nd6_tmr();
     CHECK(ip6_addr_eq(ip_2_ip6(ip6_select_source_address(n,&peer)),&a));
     CHECK(ip6_addr_eq(ip_2_ip6(ip6_select_source_address(n,&ula)),&ula));

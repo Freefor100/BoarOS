@@ -1,16 +1,14 @@
 /* TCP/lwIP、MM pin、syscall I/O均为生产实现；宿主只负责执行握手与等待。 */
 #include <stdlib.h>
 #include <kernel/time.h>
-#include <kernel/random.h>
 #include <kernel/socket.h>
 #include <kernel/signal.h>
 #include "lwip/init.h"
 #include "lwip/mem.h"
 #include "lwip/tcp.h"
 #include "lwip/priv/tcp_priv.h"
-int kernel_random_available(void) { return 0; }
-enum kernel_random_status kernel_random_fill(void *data,size_t size)
-{ (void)data;(void)size;abort(); }
+struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *p)
+{ (void)p;abort(); } /* This fixture owns its buffers and has no NIC loans. */
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t time,uint64_t *out)
 { *out=time;return KERNEL_TIME_STATUS_OK; }
 extern unsigned mm_test_parked(unsigned);

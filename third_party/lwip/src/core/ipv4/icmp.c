@@ -416,7 +416,8 @@ icmp_send_response(struct pbuf *p, u8_t type, u8_t code)
     netif = ip4_route_src(&iphdr_dst, &iphdr_src);
   }
 #else
-  netif = ip4_route(&iphdr_src);
+  struct netif *input=ip_current_input_netif();
+  netif = boaros_netns_ip4_route(input ? input->boaros_netns : 0, &iphdr_src);
 #endif
   if (netif != NULL) {
     /* calculate checksum */
