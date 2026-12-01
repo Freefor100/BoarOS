@@ -248,23 +248,31 @@ _Static_assert(MEMP_STATS && BOAROS_LWIP_TCP_PCB_LIMIT <= UINT16_MAX,
                "TCP PCB quota must fit the pool counters");
 static unsigned tcp_pcb_pending;
 
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+#define MEMP_POOL_PROTECT(pool, level) ((level) = boaros_lwip_pool_lock((pool)))
+#define MEMP_POOL_UNPROTECT(pool, level) boaros_lwip_pool_unlock((pool), (level))
+#else
+#define MEMP_POOL_PROTECT(pool, level) do { LWIP_UNUSED_ARG(pool); SYS_ARCH_PROTECT(level); } while (0)
+#define MEMP_POOL_UNPROTECT(pool, level) do { LWIP_UNUSED_ARG(pool); SYS_ARCH_UNPROTECT(level); } while (0)
+#endif
+
 static struct memp *
 tcp_pcb_allocate(void)
 {
   SYS_ARCH_DECL_PROTECT(level);
-  SYS_ARCH_PROTECT(level);
+  MEMP_POOL_PROTECT(MEMP_TCP_PCB, level);
   if (MEMP_STATS_GET(used, MEMP_TCP_PCB) + tcp_pcb_pending >= BOAROS_LWIP_TCP_PCB_LIMIT) {
     STATS_INC(memp[MEMP_TCP_PCB]->err);
-    SYS_ARCH_UNPROTECT(level);
+    MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
     return NULL;
   }
   /* Hold the quota without holding the shared lwIP memory lock in the
    * backing heap. Concurrent protocol owners must count pending attempts. */
   ++tcp_pcb_pending;
-  SYS_ARCH_UNPROTECT(level);
+  MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
   struct memp *storage = boaros_lwip_tcp_pcb_allocate(
     MEMP_SIZE + MEMP_ALIGN_SIZE(sizeof(struct tcp_pcb)));
-  SYS_ARCH_PROTECT(level);
+  MEMP_POOL_PROTECT(MEMP_TCP_PCB, level);
   --tcp_pcb_pending;
   if (storage) {
     mem_size_t used = MEMP_STATS_GET(used, MEMP_TCP_PCB) + 1U;
@@ -274,7 +282,7 @@ tcp_pcb_allocate(void)
   } else {
     STATS_INC(memp[MEMP_TCP_PCB]->err);
   }
-  SYS_ARCH_UNPROTECT(level);
+  MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
   return storage;
 }
 
@@ -283,17 +291,17 @@ tcp_pcb_release(struct memp *storage)
 {
   SYS_ARCH_DECL_PROTECT(level);
   boaros_lwip_tcp_pcb_release(storage);
-  SYS_ARCH_PROTECT(level);
+  MEMP_POOL_PROTECT(MEMP_TCP_PCB, level);
   MEMP_STATS_DEC(used, MEMP_TCP_PCB);
-  SYS_ARCH_UNPROTECT(level);
+  MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
 }
 #endif
 
 static void *
 #if !MEMP_OVERFLOW_CHECK
-do_memp_malloc_pool(const struct memp_desc *desc)
+do_memp_malloc_pool(const struct memp_desc *desc, unsigned pool_index)
 #else
-do_memp_malloc_pool_fn(const struct memp_desc *desc, const char *file, const int line)
+do_memp_malloc_pool_fn(const struct memp_desc *desc, unsigned pool_index, const char *file, const int line)
 #endif
 {
   struct memp *memp;
@@ -301,9 +309,9 @@ do_memp_malloc_pool_fn(const struct memp_desc *desc, const char *file, const int
 
 #if MEMP_MEM_MALLOC
   memp = (struct memp *)mem_malloc(MEMP_SIZE + MEMP_ALIGN_SIZE(desc->size));
-  SYS_ARCH_PROTECT(old_level);
+  MEMP_POOL_PROTECT(pool_index, old_level);
 #else /* MEMP_MEM_MALLOC */
-  SYS_ARCH_PROTECT(old_level);
+  MEMP_POOL_PROTECT(pool_index, old_level);
 
   memp = *desc->tab;
 #endif /* MEMP_MEM_MALLOC */
@@ -342,7 +350,7 @@ do_memp_malloc_pool_fn(const struct memp_desc *desc, const char *file, const int
     }
 #endif
 #endif
-    SYS_ARCH_UNPROTECT(old_level);
+    MEMP_POOL_UNPROTECT(pool_index, old_level);
     /* cast through u8_t* to get rid of alignment warnings */
     return ((u8_t *)memp + MEMP_SIZE);
   } else {
@@ -354,7 +362,7 @@ do_memp_malloc_pool_fn(const struct memp_desc *desc, const char *file, const int
     desc->stats->err++;
 #endif
 #endif
-    SYS_ARCH_UNPROTECT(old_level);
+    MEMP_POOL_UNPROTECT(pool_index, old_level);
     LWIP_DEBUGF(MEMP_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("memp_malloc: out of memory in pool %s\n", desc->desc));
   }
 
@@ -381,9 +389,9 @@ memp_malloc_pool_fn(const struct memp_desc *desc, const char *file, const int li
   }
 
 #if !MEMP_OVERFLOW_CHECK
-  return do_memp_malloc_pool(desc);
+  return do_memp_malloc_pool(desc, MEMP_MAX);
 #else
-  return do_memp_malloc_pool_fn(desc, file, line);
+  return do_memp_malloc_pool_fn(desc, MEMP_MAX, file, line);
 #endif
 }
 
@@ -422,16 +430,16 @@ memp_malloc_fn(memp_t type, const char *file, const int line)
 #endif /* MEMP_OVERFLOW_CHECK >= 2 */
 
 #if !MEMP_OVERFLOW_CHECK
-  memp = do_memp_malloc_pool(memp_pools[type]);
+  memp = do_memp_malloc_pool(memp_pools[type], (unsigned)type);
 #else
-  memp = do_memp_malloc_pool_fn(memp_pools[type], file, line);
+  memp = do_memp_malloc_pool_fn(memp_pools[type], (unsigned)type, file, line);
 #endif
 
   return memp;
 }
 
 static void
-do_memp_free_pool(const struct memp_desc *desc, void *mem)
+do_memp_free_pool(const struct memp_desc *desc, unsigned pool_index, void *mem)
 {
   struct memp *memp;
   SYS_ARCH_DECL_PROTECT(old_level);
@@ -442,7 +450,7 @@ do_memp_free_pool(const struct memp_desc *desc, void *mem)
   /* cast through void* to get rid of alignment warnings */
   memp = (struct memp *)(void *)((u8_t *)mem - MEMP_SIZE);
 
-  SYS_ARCH_PROTECT(old_level);
+  MEMP_POOL_PROTECT(pool_index, old_level);
 
 #if MEMP_OVERFLOW_CHECK == 1
   memp_overflow_check_element(memp, desc);
@@ -459,7 +467,7 @@ do_memp_free_pool(const struct memp_desc *desc, void *mem)
 
 #if MEMP_MEM_MALLOC
   LWIP_UNUSED_ARG(desc);
-  SYS_ARCH_UNPROTECT(old_level);
+  MEMP_POOL_UNPROTECT(pool_index, old_level);
   mem_free(memp);
 #else /* MEMP_MEM_MALLOC */
   memp->next = *desc->tab;
@@ -469,7 +477,7 @@ do_memp_free_pool(const struct memp_desc *desc, void *mem)
   LWIP_ASSERT("memp sanity", memp_sanity(desc));
 #endif /* MEMP_SANITY_CHECK */
 
-  SYS_ARCH_UNPROTECT(old_level);
+  MEMP_POOL_UNPROTECT(pool_index, old_level);
 #endif /* !MEMP_MEM_MALLOC */
 }
 
@@ -487,7 +495,7 @@ memp_free_pool(const struct memp_desc *desc, void *mem)
     return;
   }
 
-  do_memp_free_pool(desc, mem);
+  do_memp_free_pool(desc, MEMP_MAX, mem);
 }
 
 /**
@@ -528,7 +536,7 @@ memp_free(memp_t type, void *mem)
   old_first = *memp_pools[type]->tab;
 #endif
 
-  do_memp_free_pool(memp_pools[type], mem);
+  do_memp_free_pool(memp_pools[type], (unsigned)type, mem);
 #ifdef LWIP_HOOK_MEMP_RELEASED
   LWIP_HOOK_MEMP_RELEASED(type);
 #endif

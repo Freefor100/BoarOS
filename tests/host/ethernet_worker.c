@@ -72,8 +72,13 @@ unsigned virtio_net_receive_batch(struct virtio_net_device *d,
     d->ready_count = 0;
     return count;
 }
+unsigned virtio_net_receive_batch_lend(struct virtio_net_device *d,
+    struct virtio_net_frame *frames, unsigned capacity)
+{ return virtio_net_receive_batch(d, frames, capacity); }
 unsigned virtio_net_loan_count(const struct virtio_net_device *d) { return d->loaned; }
 static unsigned protocol_held, ack_batch_active, ack_begins, ack_flushes;
+void kernel_socket_stop_tcp_owners(void)
+{ if (protocol_held || !arch_interrupt_is_enabled()) abort(); }
 void boaros_lwip_tcp_ack_batch_begin(void)
 { if (!protocol_held || ack_batch_active) abort(); ack_batch_active = 1; ack_begins++; }
 void boaros_lwip_tcp_ack_batch_flush(void)
@@ -131,11 +136,12 @@ enum kernel_scheduler_status kernel_scheduler_yield_current(void) { if (++yields
 
 /* RX boundary model: actual input decision, public pbuf refs and DMA loan API. */
 struct stats_ lwip_stats;
+unsigned boaros_lwip_parallel;
 static struct stats_mem pool_stats;
 static struct pbuf *received;
 static unsigned released, copied, allocation_fail;
 static unsigned abandon_calls, drain_calls;
-static unsigned char lent[64];
+static unsigned char lent[VIRTIO_NET_RX_BUFFERS];
 static err_t input_result;
 struct pbuf *pbuf_alloced_custom(pbuf_layer layer, u16_t length, pbuf_type type,
     struct pbuf_custom *p, void *payload, u16_t capacity)
@@ -214,17 +220,19 @@ int arch_dma_image_address(uint64_t v, uint64_t size,
     uint64_t *p)
 { (void)v; (void)size; (void)p; return 0; }
 int virtio_net_lend(struct virtio_net_device *d, unsigned b)
-{ if (d->loaned == 32) return -KERNEL_EAGAIN; lent[b] = 1; d->loaned++; return 0; }
+{ if (d->loaned == VIRTIO_NET_LOAN_LIMIT) return -KERNEL_EAGAIN; lent[b] = 1; d->loaned++; return 0; }
 void virtio_net_release(struct virtio_net_device *d, unsigned b)
 { released++; if (lent[b]) { lent[b] = 0; d->loaned--; } }
 static err_t receive_input(struct pbuf *p, struct netif *n)
 { (void)n; received = p; return input_result; }
 static unsigned batch_inputs;
-static unsigned flush_at_input[3];
+static unsigned flush_at_input[4], queued_inputs;
 static err_t batch_input(struct pbuf *p, struct netif *n)
 {
     (void)n;
-    if (batch_inputs == 3) abort();
+    if (batch_inputs == 4) abort();
+    if (p->flags & PBUF_FLAG_BOAROS_RX_BACKLOG)
+        queued_inputs |= 1U << batch_inputs;
     flush_at_input[batch_inputs++] = ack_flushes;
     pbuf_free(p);
     return ERR_OK;
@@ -262,6 +270,33 @@ static int receive_batch_contract(void)
     return 0;
 }
 
+static int parallel_receive_batch_contract(void)
+{
+    struct virtio_net_device device = {0};
+    struct kernel_network owner = {.device=&device};
+    unsigned char ack[64] = {[0]=1, [12]=8, [14]=0x45, [23]=6, [46]=0x50, [47]=0x10};
+    struct virtio_net_frame frames[4];
+    owner.interface.input = batch_input;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    boaros_lwip_parallel = 1;
+    rx_frames = frames;
+    for (unsigned count = 3; count <= 4; count++) {
+        for (unsigned i = 0; i < count; i++)
+            frames[i] = (struct virtio_net_frame){.data=ack, .size=sizeof(ack),
+                .buffer=(uint16_t)i, .more_ready=i+1<count};
+        device.ready_count = count;
+        batch_inputs = queued_inputs = 0;
+        if (receive_inline(&owner) != count || batch_inputs != count ||
+            queued_inputs != (count == 4 ? 7U : 0) || device.loaned) return 1;
+    }
+    rx_frames = NULL;
+    boaros_lwip_parallel = 0;
+    kernel_socket_protocol_leave(&scope);
+    puts("PASS parallel RX: short batches may run inline; sustained input leaves the ordered prefix to its owners");
+    return 0;
+}
+
 static int receive_contract(void)
 {
     struct virtio_net_device device = {0};
@@ -273,31 +308,31 @@ static int receive_contract(void)
     lwip_stats.memp[MEMP_PBUF_POOL] = &pool_stats;
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
-    input_frame_owned(&owner, &frame);
+    input_frame_owned(&owner, &frame, 0);
     if (received->payload != bytes || copied || released || owner.device->loaned != 1) return 1;
     received->ref++; if (pbuf_free(received) || released) return 1;
     if (!pbuf_free(received) || released != 1 || owner.device->loaned) return 1;
-    owner.device->loaned = 32; released = 0;
-    input_frame_owned(&owner, &frame);
+    owner.device->loaned = VIRTIO_NET_LOAN_LIMIT; released = 0;
+    input_frame_owned(&owner, &frame, 0);
     if (received->payload == bytes || copied != sizeof(bytes) || released != 1 ||
-        memcmp(received->payload, bytes, sizeof(bytes)) || owner.device->loaned != 32) return 1;
+        memcmp(received->payload, bytes, sizeof(bytes)) || owner.device->loaned != VIRTIO_NET_LOAN_LIMIT) return 1;
     if (!pbuf_free(received) || pool_stats.used) return 1;
-    allocation_fail = 1; input_frame_owned(&owner, &frame);
+    allocation_fail = 1; input_frame_owned(&owner, &frame, 0);
     if (released != 2 || owner.device->statistics.drops != 1) return 1;
     allocation_fail = 0; pool_stats.used = PBUF_POOL_SIZE - 16;
-    input_frame_owned(&owner, &frame);
+    input_frame_owned(&owner, &frame, 0);
     if (released != 3 || owner.device->statistics.drops != 2 || copied != sizeof(bytes)) return 1;
     pool_stats.used = 0; owner.device->loaned = 0; input_result = ERR_IF;
-    input_frame_owned(&owner, &frame);
+    input_frame_owned(&owner, &frame, 0);
     if (released != 4 || owner.device->loaned) return 1;
     input_result=ERR_OK;
-    owner.device->loaned=32;
+    owner.device->loaned=VIRTIO_NET_LOAN_LIMIT;
     memcpy(bytes,device.mac,sizeof(device.mac));
     bytes[14]=0x45;bytes[20]=bytes[21]=0;
     ip4_addr_t destination={PP_HTONL(0x0a4d0002)};
     memcpy(bytes+30,&destination.addr,sizeof(destination.addr));
     ip_addr_copy_from_ip4(owner.interface.ip_addr,destination);
-    input_frame_owned(&owner,&frame);
+    input_frame_owned(&owner,&frame,0);
     if (received->payload!=bytes || !received->boaros_udp_rx_borrowed ||
         released!=4 || copied!=sizeof(bytes)) return 1;
     pool_stats.used=PBUF_POOL_SIZE-16;
@@ -311,7 +346,7 @@ static int receive_contract(void)
     struct pbuf *owned=boaros_lwip_udp_copy_borrowed(received);
     if (!owned || owned->payload==bytes || owned->boaros_udp_rx_borrowed ||
         memcmp(owned->payload,bytes,sizeof(bytes))) return 1;
-    if (!pbuf_free(received) || released!=5 || owner.device->loaned!=32) return 1;
+    if (!pbuf_free(received) || released!=5 || owner.device->loaned!=VIRTIO_NET_LOAN_LIMIT) return 1;
     if (!pbuf_free(owned) || pool_stats.used!=PBUF_POOL_SIZE-17) return 1;
     pool_stats.used=0;
     kernel_socket_protocol_leave(&scope);
@@ -449,7 +484,7 @@ int main(void)
     worker_mode = 0;
     wait_contract(); current_work_contract(); stop_contract();
     caller_tx_reclaims_completed_slot();
-    return receive_contract() || receive_batch_contract();
+    return receive_contract() || receive_batch_contract() || parallel_receive_batch_contract();
 }
 
 static struct kernel_wait_queue *wait_queue;

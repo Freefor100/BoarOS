@@ -107,8 +107,16 @@ static inline void kernel_files_scope_release(struct kernel_raw_guard *guard)
 #define KERNEL_FILES_SCOPE(name, files) \
     KERNEL_RAW_SCOPE(name, &(files)->record->metadata_lock)
 #endif
-#define KERNEL_FILES_NOTE(files, field, value) \
-    __atomic_fetch_add(&(files)->record->statistics.field, (uint64_t)(value), __ATOMIC_RELAXED)
+extern unsigned kernel_files_collect_io_statistics;
+static inline bool kernel_files_io_statistics_enabled(void)
+{
+    return BOAROS_COST_DIAGNOSTICS ||
+        __atomic_load_n(&kernel_files_collect_io_statistics, __ATOMIC_RELAXED);
+}
+#define KERNEL_FILES_NOTE(files, field, value) do { \
+    if (__builtin_expect(kernel_files_io_statistics_enabled(), 0)) \
+        __atomic_fetch_add(&(files)->record->statistics.field, (uint64_t)(value), __ATOMIC_RELAXED); \
+} while (0)
 int kernel_files_fd_matches(struct kernel_files *, int64_t,
     const struct kernel_open_file_description *);
 enum kernel_files_status kernel_files_pin_epoll_control(struct kernel_files *, int64_t, int64_t,

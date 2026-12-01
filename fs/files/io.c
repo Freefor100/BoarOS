@@ -1969,14 +1969,9 @@ static enum kernel_files_status unix_write_request(struct kernel_files *files, s
     return KERNEL_FILES_STATUS_OK;
 }
 
-/* The task scratch holds the page loans and fragments for one send. An
- * unaligned 16 KiB payload can straddle five 4 KiB pages. */
-enum { TCP_USER_PINS_INLINE=BOAROS_PAGE_SIZE == 4096U ? 5 : 4, TCP_USER_SHORT_WRITE=256,
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
-       TCP_USER_PINS_MAX=9 /* Unaligned 32 KiB send window. */
-#else
-       TCP_USER_PINS_MAX=TCP_USER_PINS_INLINE
-#endif
+/* A 64 KiB user buffer can span an additional page when unaligned. */
+enum { TCP_USER_TRANSFER_MAX=65536U, TCP_USER_SHORT_WRITE=256,
+       TCP_USER_PINS_MAX=TCP_USER_TRANSFER_MAX/BOAROS_PAGE_SIZE+1
 };
 struct tcp_user_batch {
     struct kernel_mm_user_pin pins[TCP_USER_PINS_MAX];
@@ -1984,7 +1979,7 @@ struct tcp_user_batch {
     struct kernel_socket_write_segment segments[TCP_USER_PINS_MAX];
 };
 _Static_assert(sizeof(struct tcp_user_batch) <= BOAROS_PAGE_SIZE, "TCP pin workspace");
-_Static_assert(TCP_USER_PINS_MAX <= KERNEL_MM_USER_READ_BATCH, "TCP pin batch limit");
+_Static_assert(TCP_USER_PINS_MAX <= KERNEL_MM_USER_READ_BATCH+1, "TCP pin batch limit");
 
 static unsigned tcp_append_user_segment(struct kernel_socket_write_segment *segments,
     unsigned count,const void *data,uint32_t length)
@@ -1999,13 +1994,13 @@ static unsigned tcp_append_user_segment(struct kernel_socket_write_segment *segm
 
 static int tcp_write_user_batch(struct kernel_mm *mm,
     struct kernel_socket_write_request *request, struct kernel_task_io_buffer *workspace,
-    struct kernel_uaccess_iov_cursor *cursor,uint32_t size,uint32_t flags,int *fault,unsigned limit)
+    struct kernel_uaccess_iov_cursor *cursor,uint32_t size,uint32_t flags,int *fault)
 {
     if (!workspace->allocator && kernel_task_io_buffer_acquire(workspace,mm->allocator)!=KERNEL_TASK_STATUS_OK)
         return -KERNEL_ENOMEM;
     struct tcp_user_batch *batch=workspace->data;
     struct kernel_uaccess_iov_cursor gather=*cursor;
-    unsigned pins=0,segments=0;
+    unsigned pins=0,resident_pins=0,segments=0;
     uint32_t prepared=0;
     int result=0;
     uint64_t start;
@@ -2013,9 +2008,13 @@ static int tcp_write_user_batch(struct kernel_mm *mm,
         size<=gather.iov[gather.index].length-gather.offset) {
         uint64_t skew=start&BOAROS_PAGE_MASK;
         unsigned pages=(unsigned)((skew+size+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT);
-        if (pages>limit) __builtin_trap();
-        memset(batch->pins,0,pages*sizeof(batch->pins[0]));
-        pins=kernel_mm_try_pin_user_read_batch(mm,start-skew,pages,batch->pins);
+        if (pages>TCP_USER_PINS_MAX) __builtin_trap();
+        unsigned first_batch=pages<KERNEL_MM_USER_READ_BATCH?pages:KERNEL_MM_USER_READ_BATCH;
+        resident_pins=kernel_mm_try_pin_user_read_batch(mm,start-skew,first_batch,batch->pins);
+        pins=resident_pins;
+        if (resident_pins==first_batch && resident_pins<pages)
+            pins+=kernel_mm_try_pin_user_read_batch(mm,start-skew+(uint64_t)resident_pins*BOAROS_PAGE_SIZE,
+                1,&batch->pins[resident_pins]);
         COST_ADD(USER_RESOLUTIONS,pins);COST_IO_ADD(4,pins);
         /* The batch is a resident prefix. Submit it before resolving a
          * missing mapping or waiting for an address-space editor. */
@@ -2029,8 +2028,7 @@ static int tcp_write_user_batch(struct kernel_mm *mm,
         }
         gather.offset+=prepared;
     }
-    int resident_batch=pins!=0;
-    while (!resident_batch && prepared<size) {
+    while (!resident_pins && prepared<size) {
         uint64_t address;
         size_t length=kernel_uaccess_iov_span(&gather,size-prepared,&address);
         if (!length) __builtin_trap();
@@ -2038,7 +2036,7 @@ static int tcp_write_user_batch(struct kernel_mm *mm,
         unsigned index=0;
         while (index<pins && batch->pages[index]!=page) index++;
         if (index==pins) {
-            if (pins==limit || segments==limit) break;
+            if (pins==TCP_USER_PINS_MAX || segments==TCP_USER_PINS_MAX) break;
             struct kernel_mm_user_pin *pin=&batch->pins[pins];
             *pin=(struct kernel_mm_user_pin){0};
             enum kernel_uaccess_status access;
@@ -2063,7 +2061,7 @@ static int tcp_write_user_batch(struct kernel_mm *mm,
         const void *data=(const unsigned char *)batch->pins[index].page+(address&BOAROS_PAGE_MASK);
         /* Source pages stay pinned through COPY. Contiguous kernel addresses
          * can share a fragment across page boundaries. */
-        if (segments==limit && (uintptr_t)batch->segments[segments-1].data+
+        if (segments==TCP_USER_PINS_MAX && (uintptr_t)batch->segments[segments-1].data+
             batch->segments[segments-1].size!=(uintptr_t)data) break;
         segments=tcp_append_user_segment(batch->segments,segments,data,(uint32_t)length);
         prepared+=(uint32_t)length;gather.offset+=length;
@@ -2076,7 +2074,10 @@ static int tcp_write_user_batch(struct kernel_mm *mm,
     if (prepared)
 #endif
         result=kernel_socket_stream_commitv(request,batch->segments,segments,flags);
-    if (resident_batch) kernel_mm_unpin_user_read_batch(batch->pins,pins);
+    if (resident_pins) {
+        if (pins>resident_pins) kernel_mm_unpin_user_page(&batch->pins[pins-1]);
+        kernel_mm_unpin_user_read_batch(batch->pins,resident_pins);
+    }
     else while (pins) kernel_mm_unpin_user_page(&batch->pins[--pins]);
 #if BOAROS_USER_SMP
     /* The request now owns the final payload; even a busy shard no longer
@@ -2140,22 +2141,17 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
     stage_scalar=count && count<=TCP_USER_SHORT_WRITE && iov_count==1 &&
         count<=BOAROS_PAGE_SIZE-(iov[0].base&BOAROS_PAGE_MASK);
 #endif
-    unsigned pins=TCP_USER_PINS_INLINE;
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
-    if (kernel_socket_stream_has_shard(socket)) pins=TCP_USER_PINS_MAX;
-#endif
     if (timeout) {
         uint64_t now=kernel_time_monotonic_ns();
         target=UINT64_MAX-now<timeout?UINT64_MAX:now+timeout;
     }
     kernel_socket_stream_begin(&request,&description);
     do {
-        int compact=stage_scalar || staged>consumed || tcp_fragmented_prefix(cursor,count-total,pins);
+        int compact=stage_scalar || staged>consumed ||
+            tcp_fragmented_prefix(cursor,count-total,TCP_USER_PINS_MAX);
         size_t chunk=staged-consumed;
         if (!chunk && count) {
-            uint64_t address;
-            if (!kernel_uaccess_iov_span(&cursor,1,&address)) __builtin_trap();
-            size_t limit=compact?BOAROS_PAGE_SIZE:pins*BOAROS_PAGE_SIZE-(address&BOAROS_PAGE_MASK);
+            size_t limit=compact?BOAROS_PAGE_SIZE:TCP_USER_TRANSFER_MAX;
             chunk=count-total<limit?(size_t)(count-total):limit;
         }
         int result=kernel_socket_stream_reserve(&request,(uint32_t)chunk,flags);
@@ -2165,7 +2161,7 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
             chunk=(size_t)result;
             if (!compact) {
                 result=tcp_write_user_batch(mm,&request,&buffer,&cursor,(uint32_t)chunk,
-                    flags|((total+chunk<count)?KERNEL_SOCKET_IO_MORE:0),&fault,pins);
+                    flags|((total+chunk<count)?KERNEL_SOCKET_IO_MORE:0),&fault);
 #if defined(__riscv) || defined(__loongarch__)
                 if (result==-KERNEL_EFAULT && fault) {
                     uint64_t address;

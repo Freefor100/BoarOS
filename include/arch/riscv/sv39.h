@@ -334,9 +334,9 @@ enum riscv_sv39_status riscv_sv39_user_leaf_snapshot(const struct riscv_sv39_use
 #if BOAROS_MAX_CPUS == 1
 int riscv_sv39_user_accessible_page(const struct riscv_sv39_user_space *,
     uint64_t address, uint32_t access, uint64_t *physical);
+#endif
 unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *,
     uint64_t first, unsigned count, uint32_t access, uint64_t *physical);
-#endif
 enum riscv_sv39_status riscv_sv39_user_leaf_probe(const struct riscv_sv39_user_space *,
     uint64_t, struct kernel_mm_leaf *, unsigned *missing_tables);
 /* Only a mapped base page supplies a slot. Keep the MM metadata writer

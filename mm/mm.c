@@ -3036,6 +3036,19 @@ enum kernel_mm_status kernel_mm_pin_user_pair(const struct kernel_mm *mm,
     return pin_user_prefix(mm,first,second,access,pins,count,1);
 }
 
+static inline bool mm_map_owned_fast(const struct physical_page_allocator *allocator,
+    uint64_t physical, void **pointer)
+{
+#if defined(__riscv)
+    if (__builtin_expect((((uint64_t)(allocator->access != riscv_direct_map_page_access) |
+                           (uint64_t)(physical > RISCV_DIRECT_MAP_SIZE - BOAROS_PAGE_SIZE)) == 0U), 1)) {
+        *pointer = (void *)(uintptr_t)(RISCV_DIRECT_MAP_BASE + physical);
+        return true;
+    }
+#endif
+    return physical_page_map_owned(allocator, physical, pointer) == PHYSICAL_PAGE_STATUS_OK;
+}
+
 unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t first,
     unsigned count, struct kernel_mm_user_pin *pins)
 {
@@ -3046,11 +3059,11 @@ unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t 
     if (pin_admission_closed(record) == 1) return 0;
     uint64_t pages[KERNEL_MM_USER_READ_BATCH];
     unsigned ready = 0;
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if defined(__riscv)
     count=riscv_sv39_user_accessible_pages(&record->space,first,count,KERNEL_MM_READ,pages);
     for (;ready<count;ready++) {
         if (record->has_secret_mappings && kernel_secretmem_page_protected(pages[ready])) break;
-        if (physical_page_map_owned(mm->allocator,pages[ready],&pins[ready].page)) break;
+        if (!mm_map_owned_fast(mm->allocator,pages[ready],&pins[ready].page)) break;
     }
 #else
     for (; ready < count; ready++) {
@@ -3069,9 +3082,11 @@ unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t 
     __atomic_fetch_add(&record->pin_acquisitions,ready,__ATOMIC_RELAXED);
 #endif
     struct kernel_io_context *owner = kernel_io_context_current();
-    for (unsigned i = 0; i < ready; i++)
+    for (unsigned i = 0; i < ready; i++) {
+        pins[i].cache_write.entry = NULL;
         link_user_pin(owner, mm, record, pages[i], pages[i], 0, pins[i].page,
             KERNEL_MM_READ, &pins[i]);
+    }
     return ready;
 }
 
@@ -3216,19 +3231,6 @@ bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *mm, 
     return copy_cache_to_ready_user_pages_impl(mm, address, source, count, true) == count;
 }
 #endif
-
-static inline bool mm_map_owned_fast(const struct physical_page_allocator *allocator,
-    uint64_t physical, void **pointer)
-{
-#if defined(__riscv)
-    if (__builtin_expect((((uint64_t)(allocator->access != riscv_direct_map_page_access) |
-                           (uint64_t)(physical > RISCV_DIRECT_MAP_SIZE - BOAROS_PAGE_SIZE)) == 0U), 1)) {
-        *pointer = (void *)(uintptr_t)(RISCV_DIRECT_MAP_BASE + physical);
-        return true;
-    }
-#endif
-    return physical_page_map_owned(allocator, physical, pointer) == PHYSICAL_PAGE_STATUS_OK;
-}
 
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t address,

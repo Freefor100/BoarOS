@@ -88,7 +88,8 @@ struct kernel_socket_write_request {
     uint8_t progressed, unix_receive_reserved;
 #if BOAROS_USER_SMP
     uint8_t tcp_prepare_failed;
-    uint16_t tcp_prepare_mss, tcp_prepare_size;
+    uint16_t tcp_prepare_mss;
+    uint32_t tcp_prepare_size;
     struct tcp_seg *tcp_prepared;
 #endif
     void *protocol_payload;
@@ -107,8 +108,8 @@ struct kernel_socket_write_request {
     uint8_t operation, queued;
 #if BOAROS_USER_SMP
     uint8_t udp_output_owned;
-    uint8_t *udp_batch_interface;
 #endif
+    uint8_t *udp_batch_interface;
     struct kernel_socket *unix_destination;
     struct kernel_wait_token completion;
 #if BOAROS_COST_DIAGNOSTICS
@@ -123,9 +124,7 @@ int kernel_socket_is_udp(const struct kernel_socket *socket);
 int kernel_socket_is_ipv4_raw(const struct kernel_socket *socket);
 /* Linux SEQPACKET checks pending error/connection before SCM interpretation. */
 int kernel_socket_prepare_send(struct kernel_socket *socket);
-#if BOAROS_USER_SMP
 void kernel_socket_datagram_flush(uint8_t interface_index);
-#endif
 int kernel_socket_prepare_receive(struct kernel_socket *socket);
 int kernel_socket_is_unix(const struct kernel_socket *socket);
 int kernel_socket_is_netlink(const struct kernel_socket *socket);
@@ -161,7 +160,6 @@ int kernel_socket_stream_commitv(struct kernel_socket_write_request *request,
     const struct kernel_socket_write_segment *segments, unsigned count, uint32_t flags);
 #if BOAROS_USER_SMP
 /* A successful preparation no longer needs the source pages. */
-int kernel_socket_stream_has_shard(const struct kernel_socket *socket);
 int kernel_socket_stream_preparev(struct kernel_socket_write_request *request,
     const struct kernel_socket_write_segment *segments, unsigned count, uint32_t size);
 int kernel_socket_stream_publish(struct kernel_socket_write_request *request, uint32_t flags);

@@ -214,6 +214,12 @@ struct pbuf {
   /** misc flags */
   u8_t flags;
 
+  /** IPv4 socket transmit policy (zero for packets with preformed or internal headers). */
+  u8_t boaros_ipv4_tx_mode;
+
+  /** For incoming packets, this contains the input netif's index */
+  u8_t if_idx;
+
   /**
    * the reference count always equals the number of pointers
    * that refer to this pbuf. This can be pointers from an application,
@@ -221,14 +227,8 @@ struct pbuf {
    */
   LWIP_PBUF_REF_T ref;
 
-  /** IPv4 socket transmit policy (zero for packets with preformed or internal headers). */
-  u8_t boaros_ipv4_tx_mode;
-
   /** Allocation owner plus immutable payload views; independent of TCP ref. */
-  u16_t storage_refs;
-
-  /** For incoming packets, this contains the input netif's index */
-  u8_t if_idx;
+  u32_t storage_refs;
 
   /** Aligned bytes before a RAM pbuf owned by the same allocation. */
   u8_t allocation_prefix;
@@ -293,7 +293,7 @@ void pbuf_free_ooseq(void);
 struct pbuf *pbuf_alloc(pbuf_layer l, u16_t length, pbuf_type type);
 struct tcp_pcb;
 #if BOAROS_LWIP_TCP_WRITEV
-struct pbuf *boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, struct tcp_pcb *, int pair, u16_t end);
+struct pbuf *boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, struct tcp_pcb *, int pair, u32_t end);
 void boaros_lwip_pbuf_retire_tcp_storage(struct tcp_pcb *);
 #endif
 struct pbuf *pbuf_alloc_reference(void *payload, u16_t length, pbuf_type type);

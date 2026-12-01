@@ -569,6 +569,13 @@ void  tcp_trigger_input_pcb_close(void);
 int boaros_lwip_tcp_grow_send_buffer(struct tcp_pcb *pcb);
 void boaros_lwip_tcp_shrink_send_buffer(struct tcp_pcb *pcb);
 #endif
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+int boaros_lwip_tcp_grow_receive_window(struct tcp_pcb *pcb);
+void boaros_lwip_tcp_shrink_receive_window(struct tcp_pcb *pcb);
+#endif
+#ifdef BOAROS_LWIP_LOOPBACK_MSS
+void boaros_lwip_tcp_refresh_receive_capacity(struct tcp_pcb *pcb);
+#endif
 
 #if TCP_CALCULATE_EFF_SEND_MSS
 u16_t tcp_eff_send_mss_netif(u16_t sendmss, struct netif *outif,

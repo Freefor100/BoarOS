@@ -333,7 +333,6 @@ ethernet_output(struct netif *netif, struct pbuf *p, const struct eth_addr *src,
   return err == ERR_OK ? netif->linkoutput(netif, p) : err;
 }
 
-#if BOAROS_USER_SMP
 err_t
 boaros_ethernet_output_resolved(struct netif *netif, struct pbuf *p,
                                const struct eth_addr *src, const struct eth_addr *dst, int more)
@@ -341,6 +340,5 @@ boaros_ethernet_output_resolved(struct netif *netif, struct pbuf *p,
   err_t err = ethernet_prepend(netif, p, src, dst, ETHTYPE_IP);
   return err == ERR_OK ? netif->boaros_link_submit(netif, p, more) : err;
 }
-#endif
 
 #endif /* LWIP_ARP || LWIP_ETHERNET */

@@ -4041,6 +4041,7 @@ static void run_partial_write_test(const void *dtb)
 void kernel_main(unsigned long hart_id, const void *dtb)
 {
     (void)hart_id;
+    kernel_files_enable_io_statistics();
 
 #ifdef FILES_PARTIAL_WRITE_TEST
     run_partial_write_test(dtb);

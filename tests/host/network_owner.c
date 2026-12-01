@@ -1367,9 +1367,9 @@ static void udp_receive_queue(void)
     struct kernel_socket *socket=NULL;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&socket));
     int size;
-    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==192*1024);
-    CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_RCVBUF,128*1024));
-    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==192*1024);
+    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==(int)UDP_RECEIVE_DEFAULT);
+    CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_RCVBUF,256*1024));
+    CHECK(!kernel_socket_get_option(socket,KERNEL_SOCKET_RCVBUF,&size) && size==(int)UDP_RECEIVE_LIMIT);
     CHECK(!kernel_socket_set_option(socket,KERNEL_SOCKET_RCVBUF,0));
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
@@ -1524,6 +1524,12 @@ static void unix_stream_packet_boundary(void)
     puts("PASS UNIX stream packet boundary: metadata fits half-sndbuf/32KiB allocation, gather prefix content and sender accounting returned");
 }
 
+static void count_udp_readiness(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
+{
+    CHECK(reason==KERNEL_WAIT_WOKEN && (event & node->readiness_mask));
+    (*(unsigned *)node->context)++;
+}
+
 static void receive_payload(void)
 {
     kernel_socket_network_initialize();
@@ -1559,8 +1565,68 @@ static void receive_payload(void)
     CHECK(kernel_socket_read_user(&request,(void *)receiver,&cursor)==-KERNEL_EFAULT);
     kernel_socket_finish_read(&request,1);user_remaining=SIZE_MAX;
     CHECK(!receiver->rx_bytes && !receiver->packets_head);
+
+    unsigned readable=0,writable=0;
+    struct kernel_wait_node reader={0},writer={0};
+    kernel_wait_node_init_callback(&reader,count_udp_readiness,&readable);
+    kernel_wait_node_init_callback(&writer,count_udp_readiness,&writable);
+    reader.readiness_mask=KERNEL_POLLIN;
+    writer.readiness_mask=KERNEL_POLLOUT;
+    kernel_wait_queue_add(&receiver->wait,&reader);
+    kernel_wait_queue_add(&receiver->wait,&writer);
+    kernel_socket_protocol_enter(&irq);
+    head=pbuf_alloc(PBUF_RAW,1,PBUF_RAM);
+    CHECK(head);
+    udp_received(receiver,receiver->udp,head,&peer,23001);
+    kernel_socket_protocol_leave(&irq);
+    CHECK(readable==1 && !writable);
+    CHECK(kernel_socket_reserve_read(receiver,0,&request,&owner,1,0,NULL)==1);
+    kernel_socket_protocol_enter(&irq);
+    tail=pbuf_alloc(PBUF_RAW,1,PBUF_RAM);
+    CHECK(tail);
+    udp_received(receiver,receiver->udp,tail,&peer,23001);
+    kernel_socket_protocol_leave(&irq);
+    CHECK(readable==1 && !writable && !kernel_socket_receive_ready(receiver));
+    kernel_socket_finish_read(&request,1);
+    CHECK(readable==2 && !writable && kernel_socket_receive_ready(receiver));
+    CHECK(kernel_socket_reserve_read(receiver,0,&request,&owner,1,0,NULL)==1);
+    kernel_socket_finish_read(&request,1);
+    CHECK(readable==2 && !writable && !kernel_socket_receive_ready(receiver));
+    CHECK(!kernel_wait_node_remove_sync(&reader) && !kernel_wait_node_remove_sync(&writer));
+    struct netif wire={.hwaddr_len=6};
+    {
+        SOCKET_ENDPOINT(state,receiver);
+        receiver->rx_bytes=UDP_RECEIVE_DEFAULT;
+        CHECK(!udp_receive_admit_locked(receiver,1,&wire));
+        receiver->udp_recv_consumed=1;
+        CHECK(!udp_receive_admit_locked(receiver,1,netif_get_loopif()));
+        CHECK(udp_receive_admit_locked(receiver,1,&wire) && receiver->rx_limit==UDP_RECEIVE_LIMIT);
+        receiver->rx_bytes=UDP_RECEIVE_LIMIT;
+        CHECK(!udp_receive_admit_locked(receiver,1,&wire));
+        receiver->udp_recv_consumed=UDP_RECEIVE_DEFAULT;
+        CHECK(udp_receive_admit_locked(receiver,1,&wire) && receiver->rx_limit==UDP_RECEIVE_BURST_LIMIT);
+        receiver->rx_bytes=UDP_RECEIVE_BURST_LIMIT;
+        CHECK(!udp_receive_admit_locked(receiver,1,&wire));
+        receiver->rx_bytes=0;
+    }
+    kernel_socket_protocol_enter(&irq);
+    head=pbuf_alloc(PBUF_RAW,1,PBUF_RAM);
+    CHECK(head);
+    udp_received(receiver,receiver->udp,head,&peer,23001);
+    kernel_socket_protocol_leave(&irq);
+    CHECK(kernel_socket_reserve_read(receiver,0,&request,&owner,1,0,NULL)==1);
+    kernel_socket_finish_read(&request,1);
+    CHECK(receiver->rx_limit==UDP_RECEIVE_DEFAULT && !receiver->udp_recv_consumed);
+    CHECK(!kernel_socket_set_option(receiver,KERNEL_SOCKET_RCVBUF,UDP_RECEIVE_DEFAULT/2));
+    {
+        SOCKET_ENDPOINT(state,receiver);
+        receiver->rx_bytes=UDP_RECEIVE_DEFAULT;
+        receiver->udp_recv_consumed=UDP_RECEIVE_DEFAULT;
+        CHECK(!udp_receive_admit_locked(receiver,1,&wire) && receiver->rx_limit==UDP_RECEIVE_DEFAULT);
+        receiver->rx_bytes=0;
+    }
     kernel_socket_destroy(receiver);
-    puts("PASS direct receive: multi-iovec, chained pbuf, STREAM fault replay and UDP fault discard");
+    puts("PASS direct receive: multi-iovec, chained pbuf, STREAM fault replay, UDP fault discard and readiness handoff");
 }
 
 static void connected_pair(struct kernel_socket **listener, struct kernel_socket **client, struct kernel_socket **server)
@@ -2074,9 +2140,11 @@ static void tcp_physical_submit_contract(void)
         data_header->chksum = 0;
         data_header->chksum = ip_chksum_pseudo(data, IP_PROTO_TCP, data->tot_len,
                                               &pcb->remote_ip, &pcb->local_ip);
+        owner->waiting = 1;
+        if (confirms_output) data->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
         tcp_lookup_test_dispatch(data, &network.interface, pcb);
         kernel_socket_protocol_leave(&scope);
-        CHECK(tcp_try_receive_prefix(owner) == 1);
+        CHECK(tcp_try_receive_prefix(owner) == confirms_output);
         CHECK(read_notifications == 1 && notifications == confirms_output);
         CHECK(kernel_wait_node_remove_sync(&reader) == KERNEL_SCHEDULER_STATUS_OK);
         CHECK(kernel_wait_node_remove_sync(&observer) == KERNEL_SCHEDULER_STATUS_OK);
@@ -2166,7 +2234,7 @@ static void tcp_shard_local_send(void)
     CHECK(tcp_owner_lock(&scope,owner,0));
     while (owner->count) tcp_lookup_test_drain(owner);
     owner->waiting=1;
-    for (unsigned i=0;i<TCP_RX_BATCH+1;i++) {
+    for (unsigned i=0;i<TCP_RX_INLINE_BUDGET+1;i++) {
         struct tcp_pcb *pcb=server->tcp;
         struct pbuf *ack=tcp_lookup_test_packet(pcb,loop);
         KERNEL_RAW_SCOPE(ingress,&owner->ingress);
@@ -2202,14 +2270,14 @@ static void tcp_shard_receive_before_wait(void)
     kernel_socket_protocol_enter(&scope);
     struct netif *loop = loopback_netif();
     CHECK(tcp_promote(server,&scope) && tcp_promote(client,&scope));
-    for (unsigned i = 1; i < TCP_RX_BATCH; i++)
+    for (unsigned i = 1; i < TCP_RX_LOOPBACK_BATCH; i++)
         tcp_lookup_test_dispatch(tcp_lookup_test_packet(client->tcp,loop),loop,client->tcp);
     kernel_socket_protocol_leave(&scope);
 
     CHECK(tcp_owner_lock(&scope,owner,0));
     CHECK(tcp_write(client->tcp,"a",1,TCP_WRITE_FLAG_COPY)==ERR_OK);
     socket_tcp_output(client->tcp);
-    CHECK(owner->count==TCP_RX_BATCH && client->tcp->unacked);
+    CHECK(owner->count==TCP_RX_LOOPBACK_BATCH && client->tcp->unacked);
     client->tx_budget=0;
     kernel_socket_protocol_leave(&scope);
 
@@ -2221,13 +2289,13 @@ static void tcp_shard_receive_before_wait(void)
     ack->chksum=ip_chksum_pseudo(suffix,IP_PROTO_TCP,suffix->tot_len,&client->tcp->remote_ip,&client->tcp->local_ip);
     tcp_lookup_test_dispatch(suffix,loop,client->tcp);
     kernel_socket_protocol_leave(&scope);
-    CHECK(owner->count==TCP_RX_BATCH+1 && !kernel_socket_receive_ready(server));
+    CHECK(owner->count==TCP_RX_LOOPBACK_BATCH+1 && !kernel_socket_receive_ready(server));
     CHECK(kernel_socket_wait_ready(server,KERNEL_POLLIN,0,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
-    CHECK(owner->count==TCP_RX_BATCH+1);
+    CHECK(owner->count==TCP_RX_LOOPBACK_BATCH+1);
 
     CHECK(!pthread_mutex_lock(&model_tcp_mutex[0]));
     tcp_owner_receive_before_wait(owner);
-    CHECK(owner->count==TCP_RX_BATCH+1);
+    CHECK(owner->count==TCP_RX_LOOPBACK_BATCH+1);
     CHECK(!pthread_mutex_unlock(&model_tcp_mutex[0]));
 
     CHECK(!kernel_socket_wait_ready(server,KERNEL_POLLIN,0,0));
@@ -2794,7 +2862,21 @@ static void internet_checksum(void)
     }
     memset(bytes,0xff,sizeof(bytes));
     CHECK(inet_chksum(bytes+7,UINT16_MAX)==checksum_reference(bytes+7,UINT16_MAX));
-    puts("PASS Internet checksum: all alignments, odd tails, MTU-size input and carry folding");
+    for (unsigned i=0; i<sizeof(bytes); i++) bytes[i]=(unsigned char)(i*61^(i>>4));
+    unsigned char copy_buf[1600];
+    static const unsigned copy_sizes[]={0,1,2,3,4,5,7,8,9,11,12,13,15,16,31,32,33,47,63,64,65,127,128,1459,1460,1461,1472,1500};
+    for (unsigned dst_off=0; dst_off<8; dst_off++) {
+        for (unsigned src_off=0; src_off<8; src_off++) {
+            for (unsigned k=0; k<sizeof(copy_sizes)/sizeof(copy_sizes[0]); k++) {
+                uint16_t sz=(uint16_t)copy_sizes[k];
+                memset(copy_buf,0xa5,sizeof(copy_buf));
+                uint16_t sum=boaros_lwip_internet_copy_sum(copy_buf+dst_off,bytes+src_off,sz);
+                CHECK(!memcmp(copy_buf+dst_off,bytes+src_off,sz));
+                CHECK((uint16_t)~sum==checksum_reference(bytes+src_off,sz));
+            }
+        }
+    }
+    puts("PASS Internet checksum: all alignments, odd tails, MTU-size input, copy-sum and carry folding");
 }
 
 static void tcp_loopback_checksum(void)
@@ -4348,6 +4430,9 @@ static void tcp_adaptive_send(void)
     kernel_socket_protocol_leave(&scope);
 
     CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_SNDBUF,8192));
+    int limit=0;
+    CHECK(!kernel_socket_get_option(client,KERNEL_SOCKET_SNDBUF,&limit) && limit==16384);
+    CHECK(pcb->snd_buf==(u32_t)limit && client->tx_budget==(u32_t)limit);
     kernel_socket_protocol_enter(&scope);
     kernel_socket_stream_begin(&request,&file);
     for (unsigned sample=0;sample<2;sample++) {
@@ -4357,10 +4442,10 @@ static void tcp_adaptive_send(void)
         socket_state_release(&state);
         CHECK(kernel_socket_stream_reserve(&request,1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
         pcb->snd_buf=1000;
-        CHECK(tcp_data_sent(client,pcb,1000)==ERR_OK && tcp_sndbuf_limit(pcb)==initial);
+        CHECK(tcp_data_sent(client,pcb,1000)==ERR_OK && tcp_sndbuf_limit(pcb)==(u32_t)limit);
     }
     kernel_socket_stream_finish(&request);
-    pcb->snd_buf=initial;
+    pcb->snd_buf=(u32_t)limit;
 
     struct tcp_pcb *one=tcp_new(), *two=tcp_new();
     CHECK(one && two);
@@ -4380,6 +4465,53 @@ static void tcp_adaptive_send(void)
         kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
     CHECK(!heap_live);
     puts("PASS TCP grows on repeated credit stalls, recovers idle capacity, and preserves explicit limits");
+}
+
+static void tcp_buffer_limits(void)
+{
+    struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
+    connected_pair(&listener,&client,&server);
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_SNDBUF,128*1024));
+    /* Protocol credit follows getsockopt and admissions before the next ACK. */
+    int limit=0;
+    CHECK(!kernel_socket_get_option(client,KERNEL_SOCKET_SNDBUF,&limit));
+    struct tcp_pcb *pcb=client->tcp;
+    CHECK(pcb->snd_buf==(u32_t)limit && client->tx_budget==(u32_t)limit);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    pcb->snd_buf-=32768U;
+    kernel_socket_protocol_leave(&scope);
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_SNDBUF,8192));
+    CHECK(!pcb->snd_buf && tcp_sndbuf_limit(pcb)==32768U && !client->tx_budget);
+    kernel_socket_protocol_enter(&scope);
+    pcb->snd_buf += 24576U; /* Peer has acknowledged this many outstanding bytes. */
+    boaros_lwip_tcp_set_send_limit(pcb,pcb->boaros_sndbuf_user);
+    CHECK(tcp_sndbuf_limit(pcb)==16384U && pcb->snd_buf==8192U);
+    pcb->snd_buf=16384U;
+#ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
+    pcb=server->tcp;
+    u32_t base=tcp_default_rcv_wnd_limit(pcb);
+    CHECK(boaros_lwip_tcp_grow_receive_window(pcb));
+    u32_t charge=pcb->boaros_rcvbuf_charge;
+    u32_t capacity=pcb->boaros_rcv_capacity;
+    CHECK(charge && capacity==base+charge);
+    pcb->rcv_ann_right_edge=pcb->rcv_nxt+capacity;
+    boaros_lwip_tcp_shrink_receive_window(pcb);
+    CHECK(!pcb->boaros_rcvbuf_extra && pcb->boaros_rcvbuf_charge==charge &&
+          pcb->boaros_rcv_capacity==capacity);
+    pcb->rcv_nxt+=charge;
+    pcb->rcv_wnd-=charge;
+    tcp_recved(pcb,(u16_t)charge);
+    CHECK(!pcb->boaros_rcvbuf_charge && pcb->boaros_rcv_capacity==base);
+#endif
+    tcp_abort(client->tcp);
+    tcp_abort(server->tcp);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(client);kernel_socket_destroy(server);kernel_socket_destroy(listener);
+    for (unsigned i=0;i<8;i++)
+        kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
+    CHECK(!heap_live);
+    puts("PASS explicit TCP send limit and delayed retirement of advertised receive credit");
 }
 
 static void tcp_quota_notifications(void)
@@ -4902,10 +5034,37 @@ static void udp_caller_submit(void)
     }
     CHECK(!received);
 
+    kernel_socket_destroy(tap);
+    unsigned wakes=0;
+    struct kernel_wait_node readable={0};
+    kernel_wait_node_init_callback(&readable,tcp_quota_wakeup,&wakes);
+    kernel_wait_queue_add(&receiver->wait,&readable);
+    for (unsigned i=0;i<2;i++) {
+        struct kernel_socket_write_request direct = {
+            .socket=sender, .payload_size=1,
+            .protocol_payload=pbuf_alloc(PBUF_TRANSPORT,1,PBUF_RAM),
+        };
+        CHECK(direct.protocol_payload);
+        CHECK(udp4_try_loopback(&direct)==1 && !direct.protocol_payload);
+        CHECK(wakes==i+1 && receiver->rx_bytes==4+i);
+    }
+    kernel_socket_protocol_enter(&scope);
+    struct netif *lo=loopback_netif();
+    socket_set_interface_up(lo,0);
+    struct kernel_socket_write_request withdrawn = {
+        .socket=sender, .payload_size=1,
+        .protocol_payload=pbuf_alloc(PBUF_TRANSPORT,1,PBUF_RAM),
+    };
+    CHECK(withdrawn.protocol_payload);
+    CHECK(udp4_try_loopback(&withdrawn)==DATAGRAM_REQUIRES_WORKER &&
+          withdrawn.protocol_payload && wakes==2 && receiver->rx_bytes==5);
+    pbuf_free(withdrawn.protocol_payload);
+    socket_set_interface_up(lo,1);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(kernel_wait_node_remove_sync(&readable)==KERNEL_SCHEDULER_STATUS_OK);
     kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
     CHECK(kernel_open_file_release(&pin) == KERNEL_OPEN_FILE_STATUS_OK && !pin);
     kernel_socket_destroy(receiver);
-    kernel_socket_destroy(tap);
     kernel_socket_protocol_enter(&scope);
     netif_remove(netif);
     kernel_socket_protocol_leave(&scope);
@@ -6956,6 +7115,9 @@ static void ipv6_prepare_withdraw(void)
     struct kernel_socket_address remote={.family=10,.port=19460,.scope=index,.bytes={0xfe,0x80}};
     remote.bytes[15]=2;
     uint32_t memory=lwip_stats.mem.used;unsigned live=heap_live;
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+    unsigned wire_used=MEMP_STATS_GET(used,MEMP_TCP_WIRE_BODY);
+#endif
     scoped_lookup_contract=1;
     for(unsigned removed=0;removed<2;removed++) {
         struct kernel_open_file_description *pin=(void *)socket;
@@ -6965,7 +7127,12 @@ static void ipv6_prepare_withdraw(void)
         CHECK(!protocol_current_owner());
         CHECK(!kernel_socket_packet_prepare(&request,&pin,4,0,&remote,1,NULL));
         CHECK(!pin && request.protocol_payload && request.active_previous &&
-            request.inet_destination.scope==index && lwip_stats.mem.used>memory);
+            request.inet_destination.scope==index &&
+            (lwip_stats.mem.used>memory
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+             || MEMP_STATS_GET(used,MEMP_TCP_WIRE_BODY)>wire_used
+#endif
+            ));
         if(!removed) {
             /* Deterministic prepare -> withdraw -> commit interleaving. The
              * modeled interface owner withdraws under protocol protection;
@@ -6977,7 +7144,11 @@ static void ipv6_prepare_withdraw(void)
         }
         CHECK(kernel_socket_packet_write(&request,NULL,NULL,"wire",NULL,NULL)==-KERNEL_ENETUNREACH);
         CHECK(pin==(void *)socket && !request.protocol_payload && !request.active_previous &&
-            !socket->tx_reserved && lwip_stats.mem.used==memory && heap_live==live);
+            !socket->tx_reserved && lwip_stats.mem.used==memory && heap_live==live
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+            && MEMP_STATS_GET(used,MEMP_TCP_WIRE_BODY)==wire_used
+#endif
+            );
     }
     scoped_lookup_contract=0;kernel_socket_destroy(socket);CHECK(!heap_live);
     puts("PASS parallel IPv6 prepare captures scope without netif lookup; withdrawal before commit returns owners and payload");
@@ -7589,6 +7760,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-batch")) copy_capacity(0,1);
     else if (!strcmp(argv[1], "tcp-quota-notify")) tcp_quota_notifications();
     else if (!strcmp(argv[1], "tcp-adaptive-send")) tcp_adaptive_send();
+    else if (!strcmp(argv[1], "tcp-buffer-limits")) tcp_buffer_limits();
     else if (!strcmp(argv[1], "tcp-readiness-direction")) tcp_readiness_direction();
     else if (!strcmp(argv[1], "pool-release-owner")) pool_release_owner();
     else if (!strcmp(argv[1], "tcp-batch-last")) copy_capacity(0,2);

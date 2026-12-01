@@ -617,7 +617,6 @@ etharp_find_addr(struct netif *netif, const ip4_addr_t *ipaddr,
   return -1;
 }
 
-#if BOAROS_USER_SMP
 int
 boaros_etharp_fresh_neighbor(struct netif *netif, const ip4_addr_t *ipaddr,
                            struct eth_addr *address)
@@ -631,7 +630,6 @@ boaros_etharp_fresh_neighbor(struct netif *netif, const ip4_addr_t *ipaddr,
   *address = arp_table[i].ethaddr;
   return 1;
 }
-#endif
 
 /**
  * Possibility to iterate over stable ARP table entries

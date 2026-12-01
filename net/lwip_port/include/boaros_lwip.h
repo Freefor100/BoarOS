@@ -43,6 +43,8 @@ enum {
 void boaros_lwip_udp_loopback_input(struct netif *, struct pbuf *);
 struct udp_pcb *boaros_lwip_udp4_local_target(struct netif *, const struct ip_addr *,
                                              const struct ip_addr *, uint16_t, uint16_t);
+struct udp_pcb *boaros_lwip_udp4_local_target_ro(struct netif *, const struct ip_addr *,
+                                                const struct ip_addr *, uint16_t, uint16_t);
 int boaros_lwip_raw_input_idle(void);
 struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *);
 struct boaros_lwip_hooks {
@@ -111,15 +113,21 @@ void boaros_lwip_ip_init(unsigned cpu_count);
 uint64_t boaros_lwip_monotonic_ms(void);
 void boaros_lwip_ip_unlock(struct kernel_lock_guard *);
 #if BOAROS_MAX_CPUS != 1
+uintptr_t boaros_lwip_pool_lock(unsigned pool);
+void boaros_lwip_pool_unlock(unsigned pool, uintptr_t irq);
 extern unsigned boaros_lwip_parallel;
 static inline int boaros_lwip_parallel_enabled(void)
 { return __atomic_load_n(&boaros_lwip_parallel, __ATOMIC_RELAXED) != 0; }
 #else
 static inline int boaros_lwip_parallel_enabled(void) { return 0; }
 #endif
-#if BOAROS_USER_SMP
 uint64_t boaros_lwip_ipv4_path_generation(void);
 void boaros_lwip_ipv4_path_changed(void);
+#if BOAROS_USER_SMP
+#include <kernel/raw_lock.h>
+extern struct kernel_raw_rwlock boaros_lwip_udp_index_lock;
+#define BOAROS_LWIP_UDP_INDEX_WRITE(name) KERNEL_RAW_WRITE_SCOPE(name, &boaros_lwip_udp_index_lock)
+#define BOAROS_LWIP_UDP_INDEX_READ(name) KERNEL_RAW_READ_SCOPE(name, &boaros_lwip_udp_index_lock)
 void boaros_lwip_ip_lock_shared(struct kernel_lock_guard *);
 int boaros_lwip_ip_try_lock(struct kernel_lock_guard *);
 struct kernel_lock_guard *boaros_lwip_ip_drop_current(void);
@@ -131,7 +139,8 @@ static inline void boaros_lwip_ip_lock(struct kernel_lock_guard *guard)
     struct kernel_lock_guard name __attribute__((cleanup(kernel_lock_scope_release))) = {0}; \
     boaros_lwip_ip_lock(&name)
 #else
-static inline void boaros_lwip_ipv4_path_changed(void) {}
+#define BOAROS_LWIP_UDP_INDEX_WRITE(name) (void)0
+#define BOAROS_LWIP_UDP_INDEX_READ(name) (void)0
 static inline void boaros_lwip_ip_lock(struct kernel_lock_guard *guard) { (void)guard; }
 #define BOAROS_LWIP_IP_SCOPE(name) (void)0
 #endif

@@ -42,6 +42,13 @@ enum kernel_uaccess_status kernel_copy_from_user(
 size_t kernel_copy_from_user_nofault(struct kernel_mm *, void *,
     uint64_t user_source, size_t size);
 
+#if defined(__riscv)
+/* An aligned 16-byte output with a separate 32-bit length on the same user
+ * page. Return 0 for the caller's normal size handling and fault recovery. */
+int kernel_try_copy_sized16_to_user(struct kernel_mm *, uint64_t destination,
+    uint64_t length, const void *source);
+#endif
+
 /* Check structure bytes after the known prefix. Return E2BIG for a nonzero
  * byte and EFAULT for inaccessible memory. Check each page before the next. */
 int kernel_user_check_zero_tail(struct kernel_mm *, uint64_t address,

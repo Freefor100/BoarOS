@@ -7,6 +7,7 @@
 #include "boaros_lwip.h"
 
 #include <stdint.h>
+#include <string.h>
 #if defined(__riscv) || defined(__loongarch__)
 #include <kernel/heap.h>
 #else
@@ -28,6 +29,10 @@ extern void free(void *);
 #ifdef BOAROS_LWIP_SHARED_MEMORY
 unsigned boaros_lwip_parallel;
 static unsigned memory_busy;
+#define BOAROS_LWIP_POOL_LOCK_SLOTS 32U
+static struct {
+    unsigned busy;
+} __attribute__((aligned(64))) pool_locks[BOAROS_LWIP_POOL_LOCK_SLOTS];
 #if BOAROS_COST_DIAGNOSTICS
 static struct lwip_memory_cost {
     struct kernel_cost_tag tag;
@@ -36,9 +41,9 @@ static struct lwip_memory_cost {
 _Static_assert(sizeof(struct lwip_memory_cost)==KERNEL_COST_CPU_LWIP_BYTES,
     "lwIP cost CPU budget");
 #endif
-sys_prot_t sys_arch_protect(void)
+static inline uintptr_t lock_spin_word(unsigned *word)
 {
-    sys_prot_t irq=0;
+    uintptr_t irq=0;
 #if defined(__riscv) || defined(__loongarch__)
     irq=arch_interrupt_save();
 #endif
@@ -48,8 +53,8 @@ sys_prot_t sys_arch_protect(void)
     uint64_t started=cost->tag.epoch?kernel_cost_clock():0;
 #endif
     if (boaros_lwip_parallel_enabled()) {
-        while(__atomic_exchange_n(&memory_busy,1,__ATOMIC_ACQUIRE))
-            while(__atomic_load_n(&memory_busy,__ATOMIC_RELAXED)) {}
+        while(__atomic_exchange_n(word,1,__ATOMIC_ACQUIRE))
+            while(__atomic_load_n(word,__ATOMIC_RELAXED)) {}
     }
 #if BOAROS_COST_DIAGNOSTICS
     if (cost->tag.epoch) {
@@ -60,7 +65,7 @@ sys_prot_t sys_arch_protect(void)
     return irq;
 }
 
-void sys_arch_unprotect(sys_prot_t irq)
+static inline void unlock_spin_word(unsigned *word, uintptr_t irq)
 {
 #if BOAROS_COST_DIAGNOSTICS
     struct lwip_memory_cost *cost=&memory_cost[kernel_cpu_current()->logical_id];
@@ -70,7 +75,7 @@ void sys_arch_unprotect(sys_prot_t irq)
     cost->tag.epoch=0;
 #endif
     if (boaros_lwip_parallel_enabled())
-        __atomic_store_n(&memory_busy,0,__ATOMIC_RELEASE);
+        __atomic_store_n(word,0,__ATOMIC_RELEASE);
 #if BOAROS_COST_DIAGNOSTICS
     /* IRQ exclusion fixes the CPU until restore; the real storage lock is
      * already free before publishing to the COST aggregate. */
@@ -85,9 +90,32 @@ void sys_arch_unprotect(sys_prot_t irq)
     (void)irq;
 #endif
 }
+
+sys_prot_t sys_arch_protect(void)
+{
+    return lock_spin_word(&memory_busy);
+}
+
+void sys_arch_unprotect(sys_prot_t irq)
+{
+    unlock_spin_word(&memory_busy, irq);
+}
+
+uintptr_t boaros_lwip_pool_lock(unsigned pool)
+{
+    return lock_spin_word(&pool_locks[pool % BOAROS_LWIP_POOL_LOCK_SLOTS].busy);
+}
+
+void boaros_lwip_pool_unlock(unsigned pool, uintptr_t irq)
+{
+    unlock_spin_word(&pool_locks[pool % BOAROS_LWIP_POOL_LOCK_SLOTS].busy, irq);
+}
 #endif
 
 #if BOAROS_USER_SMP
+struct kernel_raw_rwlock boaros_lwip_udp_index_lock = {
+    .writer = { .rank = KERNEL_RAW_RANK_CACHE_INDEX, .initialized = KERNEL_RAW_INITIALIZED }
+};
 static struct kernel_mutex ip_mutex;
 #endif
 void boaros_lwip_ip_init(unsigned cpu_count)
@@ -101,9 +129,8 @@ void boaros_lwip_ip_init(unsigned cpu_count)
     (void)cpu_count;
 #endif
 }
-#if BOAROS_USER_SMP
 /* Configuration and neighbor writers publish under the IP mutex. Cached
- * TCP paths contain copies, so an already admitted frame needs no pin on ARP. */
+ * TCP/UDP paths contain copies, so an already admitted frame needs no pin on ARP. */
 static uint64_t ipv4_path_generation = 1;
 
 uint64_t boaros_lwip_ipv4_path_generation(void)
@@ -116,6 +143,7 @@ void boaros_lwip_ipv4_path_changed(void)
     __atomic_add_fetch(&ipv4_path_generation,1,__ATOMIC_RELEASE);
 }
 
+#if BOAROS_USER_SMP
 void boaros_lwip_ip_lock_shared(struct kernel_lock_guard *guard)
 {
     if(!kernel_lock_held(&ip_mutex.lock,1)) {
@@ -160,12 +188,25 @@ u32_t sys_now(void) { return (u32_t)boaros_lwip_monotonic_ms(); }
 
 typedef uint16_t checksum_halfword __attribute__((__may_alias__));
 typedef uint32_t checksum_word __attribute__((__may_alias__));
+typedef uint64_t checksum_dword __attribute__((__may_alias__));
+
+static inline uint16_t fold_sum64(uint64_t sum, uint64_t carry, unsigned odd)
+{
+    sum += carry;
+    if (sum < carry) sum++;
+    sum = (sum >> 32) + (uint32_t)sum;
+    sum = (sum >> 32) + (uint32_t)sum;
+    sum = (sum >> 16) + (uint16_t)sum;
+    sum = (sum >> 16) + (uint16_t)sum;
+    uint16_t folded = (uint16_t)sum;
+    return odd ? __builtin_bswap16(folded) : folded;
+}
 
 uint16_t boaros_lwip_internet_sum(const void *data, int length)
 {
     const uint8_t *bytes = data;
     unsigned odd = (uintptr_t)bytes & 1U;
-    uint64_t sum = 0;
+    uint64_t sum = 0, carry = 0;
     if (odd && length > 0) {
         sum = (uint32_t)*bytes++ << 8;
         length--;
@@ -175,31 +216,157 @@ uint16_t boaros_lwip_internet_sum(const void *data, int length)
         bytes += 2;
         length -= 2;
     }
-    /* Both targets use little-endian packet words. Even INT_MAX bytes of
-     * 32-bit words fit in the accumulator without a carry in the loop. */
-    while (length >= 16) {
-        const checksum_word *words = (const void *)bytes;
-        sum += (uint64_t)words[0] + words[1] + words[2] + words[3];
-        bytes += 16;
-        length -= 16;
-    }
-    while (length >= 4) {
+    if (((uintptr_t)bytes & 4U) && length >= 4) {
         sum += *(const checksum_word *)(const void *)bytes;
         bytes += 4;
         length -= 4;
     }
+    /* Both targets use little-endian packet words; align to 8 bytes to avoid
+     * unaligned traps on RV64 and halve memory load pressure. */
+    while (length >= 64) {
+        const checksum_dword *dwords = (const void *)bytes;
+        uint64_t w0 = dwords[0], w1 = dwords[1], w2 = dwords[2], w3 = dwords[3];
+        uint64_t w4 = dwords[4], w5 = dwords[5], w6 = dwords[6], w7 = dwords[7];
+        uint64_t s0 = w0 + w1; carry += (s0 < w0);
+        uint64_t s1 = w2 + w3; carry += (s1 < w2);
+        uint64_t s2 = w4 + w5; carry += (s2 < w4);
+        uint64_t s3 = w6 + w7; carry += (s3 < w6);
+        uint64_t t0 = s0 + s1; carry += (t0 < s0);
+        uint64_t t1 = s2 + s3; carry += (t1 < s2);
+        uint64_t t2 = t0 + t1; carry += (t2 < t0);
+        sum += t2; carry += (sum < t2);
+        bytes += 64;
+        length -= 64;
+    }
+    while (length >= 8) {
+        uint64_t w = *(const checksum_dword *)(const void *)bytes;
+        sum += w; carry += (sum < w);
+        bytes += 8;
+        length -= 8;
+    }
+    if (length >= 4) {
+        uint64_t w = *(const checksum_word *)(const void *)bytes;
+        sum += w; carry += (sum < w);
+        bytes += 4;
+        length -= 4;
+    }
     if (length >= 2) {
-        sum += *(const checksum_halfword *)(const void *)bytes;
+        uint64_t w = *(const checksum_halfword *)(const void *)bytes;
+        sum += w; carry += (sum < w);
         bytes += 2;
         length -= 2;
     }
-    if (length > 0) sum += *bytes;
-    sum = (sum >> 32) + (uint32_t)sum;
-    sum = (sum >> 32) + (uint32_t)sum;
-    sum = (sum >> 16) + (uint16_t)sum;
-    sum = (sum >> 16) + (uint16_t)sum;
-    uint16_t folded = (uint16_t)sum;
-    return odd ? __builtin_bswap16(folded) : folded;
+    if (length > 0) {
+        uint64_t w = *bytes;
+        sum += w; carry += (sum < w);
+    }
+    return fold_sum64(sum, carry, odd);
+}
+
+uint16_t boaros_lwip_internet_copy_sum(void *dst, const void *src, uint16_t length)
+{
+    uint8_t *out = dst;
+    const uint8_t *in = src;
+    uintptr_t diff = ((uintptr_t)out ^ (uintptr_t)in) & 7U;
+    if (diff != 0U && diff != 4U) {
+        memcpy(out, in, length);
+        return boaros_lwip_internet_sum(out, length);
+    }
+    unsigned odd = (uintptr_t)out & 1U;
+    uint64_t sum = 0, carry = 0;
+    if (odd && length > 0) {
+        uint8_t b = *in++;
+        *out++ = b;
+        sum = (uint32_t)b << 8;
+        length--;
+    }
+    if (((uintptr_t)out & 2U) && length >= 2) {
+        uint16_t h = *(const checksum_halfword *)(const void *)in;
+        *(checksum_halfword *)(void *)out = h;
+        sum += h;
+        in += 2; out += 2; length -= 2;
+    }
+    if (((uintptr_t)out & 4U) && length >= 4) {
+        uint32_t w = *(const checksum_word *)(const void *)in;
+        *(checksum_word *)(void *)out = w;
+        sum += w;
+        in += 4; out += 4; length -= 4;
+    }
+    if (diff == 0U) {
+        while (length >= 64) {
+            const checksum_dword *s = (const void *)in;
+            checksum_dword *d = (void *)out;
+            uint64_t w0 = s[0], w1 = s[1], w2 = s[2], w3 = s[3];
+            d[0] = w0; d[1] = w1; d[2] = w2; d[3] = w3;
+            uint64_t w4 = s[4], w5 = s[5], w6 = s[6], w7 = s[7];
+            d[4] = w4; d[5] = w5; d[6] = w6; d[7] = w7;
+            uint64_t s0 = w0 + w1; carry += (s0 < w0);
+            uint64_t s1 = w2 + w3; carry += (s1 < w2);
+            uint64_t s2 = w4 + w5; carry += (s2 < w4);
+            uint64_t s3 = w6 + w7; carry += (s3 < w6);
+            uint64_t t0 = s0 + s1; carry += (t0 < s0);
+            uint64_t t1 = s2 + s3; carry += (t1 < s2);
+            uint64_t t2 = t0 + t1; carry += (t2 < t0);
+            sum += t2; carry += (sum < t2);
+            in += 64; out += 64; length -= 64;
+        }
+        while (length >= 8) {
+            uint64_t w = *(const checksum_dword *)(const void *)in;
+            *(checksum_dword *)(void *)out = w;
+            sum += w; carry += (sum < w);
+            in += 8; out += 8; length -= 8;
+        }
+    } else if (length >= 12) {
+        /* out is 8-byte aligned and in is 4-byte aligned (common for odd
+         * 1460-byte TCP segments): use aligned 64-bit loads and stores. */
+        uint32_t low = *(const checksum_word *)(const void *)in;
+        in += 4; length -= 4;
+        while (length >= 32) {
+            const checksum_dword *s = (const void *)in;
+            checksum_dword *d = (void *)out;
+            uint64_t r0 = s[0], r1 = s[1], r2 = s[2], r3 = s[3];
+            uint64_t w0 = (uint64_t)low | (r0 << 32);
+            uint64_t w1 = (r0 >> 32) | (r1 << 32);
+            uint64_t w2 = (r1 >> 32) | (r2 << 32);
+            uint64_t w3 = (r2 >> 32) | (r3 << 32);
+            low = (uint32_t)(r3 >> 32);
+            d[0] = w0; d[1] = w1; d[2] = w2; d[3] = w3;
+            uint64_t s0 = w0 + w1; carry += (s0 < w0);
+            uint64_t s1 = w2 + w3; carry += (s1 < w2);
+            uint64_t t0 = s0 + s1; carry += (t0 < s0);
+            sum += t0; carry += (sum < t0);
+            in += 32; out += 32; length -= 32;
+        }
+        while (length >= 8) {
+            uint64_t r = *(const checksum_dword *)(const void *)in;
+            uint64_t w = (uint64_t)low | (r << 32);
+            low = (uint32_t)(r >> 32);
+            *(checksum_dword *)(void *)out = w;
+            sum += w; carry += (sum < w);
+            in += 8; out += 8; length -= 8;
+        }
+        *(checksum_word *)(void *)out = low;
+        out += 4;
+        sum += low; carry += (sum < low);
+    }
+    while (length >= 4) {
+        uint32_t w = *(const checksum_word *)(const void *)in;
+        *(checksum_word *)(void *)out = w;
+        sum += w; carry += (sum < w);
+        in += 4; out += 4; length -= 4;
+    }
+    if (length >= 2) {
+        uint16_t h = *(const checksum_halfword *)(const void *)in;
+        *(checksum_halfword *)(void *)out = h;
+        sum += h; carry += (sum < h);
+        in += 2; out += 2; length -= 2;
+    }
+    if (length > 0) {
+        uint8_t b = *in;
+        *out = b;
+        sum += b; carry += (sum < b);
+    }
+    return fold_sum64(sum, carry, odd);
 }
 
 unsigned int boaros_lwip_random(void)

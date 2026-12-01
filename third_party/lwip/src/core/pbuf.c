@@ -228,6 +228,12 @@ boaros_lwip_pbuf_alloc_loopback_ack(void)
   return p;
 }
 #endif
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+#define PBUF_ALLOC_SRC_TCP_WIRE (PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN + 4U)
+#endif
+#if BOAROS_LWIP_SHARED_VIEW_SLOTS
+#define PBUF_ALLOC_SRC_SHARED_VIEW (PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN + 5U)
+#endif
 
 #if BOAROS_LWIP_TCP_WRITEV
 #define PBUF_ALLOC_SRC_TCP_STORAGE PBUF_TYPE_ALLOC_SRC_MASK_APP_MIN
@@ -282,7 +288,7 @@ pbuf_free_tcp_storage(struct pbuf *p)
 #endif
 
 static inline struct pbuf *
-pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb, int pair, u16_t end)
+pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb, int pair, u32_t end)
 {
   const u16_t offset = (u16_t)layer;
   const mem_size_t payload_len = (mem_size_t)(LWIP_MEM_ALIGN_SIZE(offset) + LWIP_MEM_ALIGN_SIZE(length));
@@ -308,9 +314,9 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
   allocation = NULL;
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
   int staged_body = 0;
-  if (tcp_data && pcb && pcb->boaros_loopback && layer == PBUF_TRANSPORT &&
+  if (tcp_data && (!pcb || pcb->boaros_loopback) && layer == PBUF_TRANSPORT &&
       length == BOAROS_LWIP_LOOPBACK_MSS) {
-    int serial = !boaros_lwip_parallel_enabled();
+    int serial = pcb && !boaros_lwip_parallel_enabled();
     staged_body = serial && end && pcb->state == ESTABLISHED &&
         !TCP_SEQ_LEQ(pcb->snd_lbb + end, pcb->lastack + pcb->snd_wnd);
     /* A full pool, live private storage and a closed overflow window leave
@@ -324,6 +330,14 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
       allocation = memp_malloc(MEMP_TCP_LOOPBACK_BODY);
       if (allocation) type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_LOOPBACK);
     }
+  }
+#endif
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+  if (!allocation && layer == PBUF_TRANSPORT &&
+      ((tcp_data && (!pcb || !pcb->boaros_loopback) && length == TCP_MSS) ||
+       (!tcp_data && length <= (TCP_MSS > 1472U ? TCP_MSS : 1472U)))) {
+    allocation = memp_malloc(MEMP_TCP_WIRE_BODY);
+    if (allocation) type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_TCP_WIRE);
   }
 #endif
   if (!allocation)
@@ -403,7 +417,7 @@ pbuf_alloc_ram(pbuf_layer layer, u16_t length, int tcp_data, struct tcp_pcb *pcb
 
 #if BOAROS_LWIP_TCP_WRITEV
 struct pbuf *
-boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, struct tcp_pcb *pcb, int pair, u16_t end)
+boaros_lwip_pbuf_alloc_tcp_data(pbuf_layer layer, u16_t length, struct tcp_pcb *pcb, int pair, u32_t end)
 {
   return pbuf_alloc_ram(layer, length, 1, pcb, pair, end);
 }
@@ -919,6 +933,14 @@ pbuf_deallocate(struct pbuf *p)
     } else if (alloc_src == PBUF_ALLOC_SRC_TCP_LOOPBACK_ACK) {
       memp_free(MEMP_TCP_LOOPBACK_ACK, p);
 #endif
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+    } else if (alloc_src == PBUF_ALLOC_SRC_TCP_WIRE) {
+      memp_free(MEMP_TCP_WIRE_BODY, (u8_t *)p - p->allocation_prefix);
+#endif
+#if BOAROS_LWIP_SHARED_VIEW_SLOTS
+    } else if (alloc_src == PBUF_ALLOC_SRC_SHARED_VIEW) {
+      memp_free(MEMP_PBUF_SHARED_VIEW, p);
+#endif
 #if BOAROS_LWIP_TCP_WRITEV
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
     } else if (alloc_src == PBUF_ALLOC_SRC_TCP_BULK) {
@@ -997,60 +1019,41 @@ pbuf_free(struct pbuf *p)
    * obtain a zero reference count after decrementing*/
   while (p != NULL) {
     LWIP_PBUF_REF_T ref;
-    u16_t storage_refs = 1;
+    u32_t storage_refs = 1;
 #ifdef BOAROS_LWIP_SHARED_MEMORY
-    struct pbuf *free_next = NULL;
-#endif
+    q = p->next;
+    LWIP_ASSERT("pbuf_free: p->ref > 0", __atomic_load_n(&p->ref, __ATOMIC_RELAXED) > 0);
+    ref = __atomic_sub_fetch(&p->ref, 1U, __ATOMIC_ACQ_REL);
+    if (!ref) {
+      LWIP_ASSERT("live pbuf storage", __atomic_load_n(&p->storage_refs, __ATOMIC_RELAXED) != 0);
+      storage_refs = __atomic_sub_fetch(&p->storage_refs, 1U, __ATOMIC_ACQ_REL);
+    }
+#else
     SYS_ARCH_DECL_PROTECT(old_level);
-    /* Since decrementing ref cannot be guaranteed to be a single machine operation
-     * we must protect it. We put the new ref into a local variable to prevent
-     * further protection. */
     SYS_ARCH_PROTECT(old_level);
     /* all pbufs in a chain are referenced at least once */
     LWIP_ASSERT("pbuf_free: p->ref > 0", p->ref > 0);
     /* decrease reference count (number of pointers to pbuf) */
-#ifdef BOAROS_LWIP_SHARED_MEMORY
-    ref = (LWIP_PBUF_REF_T)(p->ref - 1U);
-    __atomic_store_n(&p->ref, ref, __ATOMIC_RELEASE);
-#else
     ref = --(p->ref);
-#endif
     if (!ref) {
       /* Capture the chain before the last view can free the allocation. */
       q = p->next;
       LWIP_ASSERT("live pbuf storage", p->storage_refs != 0);
-      storage_refs = (u16_t)(p->storage_refs - 1);
-      __atomic_store_n(&p->storage_refs, storage_refs, __ATOMIC_RELEASE);
-#ifdef BOAROS_LWIP_SHARED_MEMORY
-      /* A shared receive header has no disposal callback on this put. Drop
-       * the following sole chain reference during the same lock acquisition. */
-      if (storage_refs && q && q->ref == 1) {
-        struct pbuf *next = q->next;
-        LWIP_ASSERT("live next pbuf storage", q->storage_refs != 0);
-        u16_t following_refs = (u16_t)(q->storage_refs - 1);
-        __atomic_store_n(&q->ref, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&q->storage_refs, following_refs, __ATOMIC_RELEASE);
-        if (!following_refs) free_next = q;
-        q = next;
-        count++;
-      }
-#endif
+      storage_refs = --(p->storage_refs);
     }
     SYS_ARCH_UNPROTECT(old_level);
+#endif
     /* this pbuf is no longer referenced to? */
     if (ref == 0) {
       LWIP_DEBUGF( PBUF_DEBUG | LWIP_DBG_TRACE, ("pbuf_free: deallocating %p\n", (void *)p));
       if (!storage_refs) pbuf_deallocate(p);
-#ifdef BOAROS_LWIP_SHARED_MEMORY
-      if (free_next) pbuf_deallocate(free_next);
-#endif
       count++;
       /* proceed to next pbuf */
       p = q;
       /* p->ref > 0, this pbuf is still referenced to */
       /* (and so the remaining pbufs in chain as well) */
     } else {
-      LWIP_DEBUGF( PBUF_DEBUG | LWIP_DBG_TRACE, ("pbuf_free: %p has ref %"U16_F", ending here.\n", (void *)p, (u16_t)ref));
+      LWIP_DEBUGF( PBUF_DEBUG | LWIP_DBG_TRACE, ("pbuf_free: %p has ref %"U32_F", ending here.\n", (void *)p, (u32_t)ref));
       /* stop walking through the chain */
       p = NULL;
     }
@@ -1092,12 +1095,9 @@ pbuf_ref(struct pbuf *p)
   /* pbuf given? */
   if (p != NULL) {
 #ifdef BOAROS_LWIP_SHARED_MEMORY
-    SYS_ARCH_DECL_PROTECT(level);
-    SYS_ARCH_PROTECT(level);
-    LWIP_PBUF_REF_T ref = (LWIP_PBUF_REF_T)(p->ref + 1U);
-    LWIP_ASSERT("pbuf ref overflow", ref > 0);
-    __atomic_store_n(&p->ref, ref, __ATOMIC_RELAXED);
-    SYS_ARCH_UNPROTECT(level);
+    LWIP_PBUF_REF_T ref = __atomic_add_fetch(&p->ref, 1U, __ATOMIC_RELAXED);
+    LWIP_ASSERT("pbuf ref overflow", ref > 1U);
+    LWIP_UNUSED_ARG(ref);
 #else
     SYS_ARCH_SET(p->ref, (LWIP_PBUF_REF_T)(p->ref + 1));
     LWIP_ASSERT("pbuf ref overflow", p->ref > 0);
@@ -1635,16 +1635,21 @@ pbuf_storage_view_free(struct pbuf *p)
 {
   struct pbuf_storage_view *view = (struct pbuf_storage_view *)p;
   struct pbuf *storage = view->storage, *group = view->group;
-  u16_t storage_refs, group_refs;
+  u32_t storage_refs, group_refs;
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+  LWIP_ASSERT("live source and group",
+              __atomic_load_n(&storage->storage_refs, __ATOMIC_RELAXED) &&
+              __atomic_load_n(&group->storage_refs, __ATOMIC_RELAXED));
+  storage_refs = __atomic_sub_fetch(&storage->storage_refs, 1U, __ATOMIC_ACQ_REL);
+  group_refs = __atomic_sub_fetch(&group->storage_refs, 1U, __ATOMIC_ACQ_REL);
+#else
   SYS_ARCH_DECL_PROTECT(level);
-  /* Both lifetimes end at this descriptor; return them in one metadata visit. */
   SYS_ARCH_PROTECT(level);
   LWIP_ASSERT("live source and group", storage->storage_refs && group->storage_refs);
-  storage_refs = (u16_t)(storage->storage_refs - 1);
-  group_refs = (u16_t)(group->storage_refs - 1);
-  __atomic_store_n(&storage->storage_refs, storage_refs, __ATOMIC_RELEASE);
-  __atomic_store_n(&group->storage_refs, group_refs, __ATOMIC_RELEASE);
+  storage_refs = --(storage->storage_refs);
+  group_refs = --(group->storage_refs);
   SYS_ARCH_UNPROTECT(level);
+#endif
   if (!storage_refs) pbuf_deallocate(storage);
   if (!group_refs) pbuf_deallocate(group);
 }
@@ -1655,6 +1660,9 @@ pbuf_storage_shareable(const struct pbuf *source, u8_t alloc_src)
 {
   return !(source->flags & PBUF_FLAG_IS_CUSTOM) &&
       (alloc_src == PBUF_TYPE_ALLOC_SRC_MASK_STD_HEAP
+#if BOAROS_LWIP_WIRE_BODY_SLOTS
+       || alloc_src == PBUF_ALLOC_SRC_TCP_WIRE
+#endif
 #if BOAROS_LWIP_TCP_WRITEV
        || alloc_src == PBUF_ALLOC_SRC_TCP_STORAGE
 #if BOAROS_LWIP_LOOPBACK_BODY_SLOTS
@@ -1668,15 +1676,27 @@ static int
 pbuf_storage_view_init(struct pbuf_storage_view *view, struct pbuf *group,
                        struct pbuf *source, u16_t skip, u16_t total, u16_t length)
 {
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+  u32_t refs = __atomic_load_n(&source->storage_refs, __ATOMIC_RELAXED);
+  LWIP_ASSERT("shared source remains owned",
+              __atomic_load_n(&source->ref, __ATOMIC_RELAXED) && refs);
+  for (;;) {
+    if (refs == 0xffffU) return 0;
+    if (__atomic_compare_exchange_n(&source->storage_refs, &refs, refs + 1U, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      break;
+  }
+#else
   SYS_ARCH_DECL_PROTECT(level);
   SYS_ARCH_PROTECT(level);
   LWIP_ASSERT("shared source remains owned", source->ref && source->storage_refs);
-  if (source->storage_refs == 0xffff) {
+  if (source->storage_refs == 0xffffU) {
     SYS_ARCH_UNPROTECT(level);
     return 0;
   }
-  __atomic_store_n(&source->storage_refs, (u16_t)(source->storage_refs + 1), __ATOMIC_RELEASE);
+  source->storage_refs++;
   SYS_ARCH_UNPROTECT(level);
+#endif
   view->custom.custom_free_function = pbuf_storage_view_free;
   pbuf_init_alloced_pbuf(&view->custom.pbuf, (u8_t *)source->payload + skip,
                         total, length, PBUF_ROM, PBUF_FLAG_IS_CUSTOM);
@@ -1734,10 +1754,18 @@ pbuf_clone_shared(pbuf_layer layer, struct pbuf *p, u16_t private_length)
   views_offset = payload_offset + LWIP_MEM_ALIGN_SIZE(private_length);
   allocation = views_offset + count * sizeof(*views);
   if ((mem_size_t)allocation != allocation) return NULL;
-  head = (struct pbuf *)mem_malloc((mem_size_t)allocation);
+  pbuf_type head_type = PBUF_RAM;
+  head = NULL;
+#if BOAROS_LWIP_SHARED_VIEW_SLOTS
+  if (count <= 1U && allocation <= BOAROS_LWIP_SHARED_VIEW_SIZE) {
+    head = (struct pbuf *)memp_malloc(MEMP_PBUF_SHARED_VIEW);
+    if (head) head_type = (pbuf_type)(PBUF_RAM | PBUF_ALLOC_SRC_SHARED_VIEW);
+  }
+#endif
+  if (!head) head = (struct pbuf *)mem_malloc((mem_size_t)allocation);
   if (!head) return NULL;
   pbuf_init_alloced_pbuf(head, (u8_t *)head + payload_offset,
-                        p->tot_len, private_length, PBUF_RAM, 0);
+                        p->tot_len, private_length, head_type, 0);
 #if BOAROS_LWIP_TCP_WRITEV
   head->boaros_tcp_progress = progress;
 #endif

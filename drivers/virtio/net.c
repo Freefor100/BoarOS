@@ -10,7 +10,7 @@
 
 enum { RX_FREE, RX_POSTED, RX_READY, RX_CPU, RX_LOAN };
 enum { TX_FREE, TX_PENDING, TX_POSTED, TX_DONE, TX_FILLING };
-enum { TX_NOTIFY_BATCH = 8 };
+enum { TX_NOTIFY_BATCH = 16 };
 _Static_assert(VIRTIO_NET_TX_TABLE_OFFSET % 16U == 0U &&
                VIRTIO_NET_TX_TABLE_OFFSET +
                    (VIRTIO_NET_TX_SEGMENTS + 1U) * 16U <=
@@ -59,8 +59,18 @@ static unsigned first_tx_slot(uint64_t available)
     return (unsigned)__builtin_ctzll(available);
 #endif
 }
-static unsigned free_head(uint32_t mask)
-{ return first_tx_slot((uint32_t)~mask); }
+static unsigned rx_free_head(const struct virtio_split_queue *ring)
+{
+    /* Each RX buffer owns one descriptor. Use the split queue's claim map. */
+    uint64_t low_mask = ring->size >= 64U ? UINT64_MAX : ((UINT64_C(1) << ring->size) - 1U);
+    uint64_t free0 = low_mask & ~ring->claimed;
+    if (free0) return first_tx_slot(free0);
+    if (ring->size <= 64U) __builtin_trap();
+    uint64_t high_mask = ring->size >= 128U ? UINT64_MAX : ((UINT64_C(1) << (ring->size - 64U)) - 1U);
+    uint64_t free1 = high_mask & ~ring->claimed_high;
+    if (!free1) __builtin_trap();
+    return 64U + first_tx_slot(free1);
+}
 static void stage(struct virtio_net_device *d, unsigned q, unsigned id, unsigned b)
 {
     void *token = q ? (void *)&d->tx_state[b] : (void *)&d->rx_state[b];
@@ -68,23 +78,25 @@ static void stage(struct virtio_net_device *d, unsigned q, unsigned id, unsigned
         q ? 0 : header(d), q ? VIRTIO_NET_BUFFER_SIZE : rx_capacity(d)) != VIRTIO_OK) __builtin_trap();
 }
 static int rx_refill_pending(const struct virtio_net_device *d)
-{ return !d->failed && !d->stopping && d->configured && d->rx_count && d->rx_posted != UINT32_MAX; }
+{ return !d->failed && !d->stopping && d->configured && d->rx_count && d->split[0].inflight < d->split[0].size; }
 static void refill_rx(struct virtio_net_device *d)
 {
-    unsigned submitted = 0;
-    while (rx_refill_pending(d)) {
-        unsigned id = free_head(d->rx_posted);
-        unsigned b = d->rx_free[d->rx_head++ % 64];
+    if (!rx_refill_pending(d)) return;
+    struct virtio_split_queue *ring = &d->split[0];
+    unsigned count = ring->size - ring->inflight;
+    if (count > d->rx_count) count = d->rx_count;
+    for (unsigned i = 0; i < count; i++) {
+        unsigned id = rx_free_head(ring);
+        unsigned b = d->rx_free[d->rx_head++ % VIRTIO_NET_RX_BUFFERS];
         d->rx_count--;
         if (d->rx_state[b] != RX_FREE) __builtin_trap();
         d->rx_state[b] = RX_POSTED; d->rx_map[id] = (uint16_t)b;
         struct virtio_descriptor *desc = queue(d, 0);
         desc[id] = (struct virtio_descriptor){d->rx_phys + b * VIRTIO_NET_BUFFER_SIZE +
             rx_padding(d), rx_capacity(d), 2, 0};
-        d->rx_posted |= UINT32_C(1) << id;
-        stage(d, 0, id, b); submitted++;
+        stage(d, 0, id, b);
     }
-    if (submitted && virtio_split_notify(&d->split[0], &d->transport, 0) != VIRTIO_OK) __builtin_trap();
+    if (virtio_split_notify(ring, &d->transport, 0) != VIRTIO_OK) __builtin_trap();
 }
 #if BOAROS_COST_DIAGNOSTICS
 static void latency_sample(struct virtio_net_device *d, uint64_t elapsed,
@@ -220,7 +232,7 @@ static void report_failure(struct virtio_net_device *d)
         report.q = q; report.id = d->failure_id; report.length = d->failure_length;
         report.transport = d->transport.kind; report.version = d->version;
         report.status = rd(d, VIRTIO_REG_STATUS); report.irq = d->irq_source;
-        report.posted = q ? d->tx_posted : d->rx_posted;
+        report.posted = q ? d->tx_posted : d->split[0].claimed;
         report.available = d->split[q].next_available; report.consumed = d->split[q].last_used;
         report.loaned = d->loaned; report.ready = d->ready_count;
         report.pending = d->tx_count + d->tx_deferred_count;
@@ -252,20 +264,26 @@ static void report_failure(struct virtio_net_device *d)
     diagnostic_text(" avail-tx="); diagnostic_hex(report.avail_tx);
     diagnostic_text("\n");
     uint64_t now = arch_time_read();
-    for (unsigned b = 0; b < VIRTIO_NET_BUFFERS; b++) {
-        unsigned rx, tx, length;
-        uintptr_t owner;
-        uint64_t time;
+    for (unsigned b = 0; b < VIRTIO_NET_RX_BUFFERS; b++) {
+        unsigned rx, length;
         {
             KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-            rx = d->rx_state[b]; tx = d->tx_state[b]; length = d->rx_length[b];
-            owner = (uintptr_t)d->tx_owner[b]; time = d->tx_time[b];
+            rx = d->rx_state[b]; length = d->rx_length[b];
         }
         if (rx != RX_FREE) {
             diagnostic_text("BoarOS: VirtIO-net rx buffer="); diagnostic_hex(b);
             diagnostic_text(" state="); diagnostic_hex(rx);
             diagnostic_text(" length="); diagnostic_hex(length);
             diagnostic_text("\n");
+        }
+    }
+    for (unsigned b = 0; b < VIRTIO_NET_BUFFERS; b++) {
+        unsigned tx;
+        uintptr_t owner;
+        uint64_t time;
+        {
+            KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
+            tx = d->tx_state[b]; owner = (uintptr_t)d->tx_owner[b]; time = d->tx_time[b];
         }
         if (tx != TX_FREE) {
             diagnostic_text("BoarOS: VirtIO-net tx buffer="); diagnostic_hex(b);
@@ -311,8 +329,7 @@ static int harvest(struct virtio_net_device *d)
             }
             unsigned b = q ? d->tx_map[e.head] : d->rx_map[e.head];
             void *token = q ? (void *)&d->tx_state[b] : (void *)&d->rx_state[b];
-            uint64_t posted = UINT64_C(1) << e.head;
-            if (e.token != token || !((q ? d->tx_posted : d->rx_posted) & posted) ||
+            if (e.token != token || (q && !(d->tx_posted & (UINT64_C(1) << e.head))) ||
                 (q ? d->tx_state[b] != TX_POSTED : d->rx_state[b] != RX_POSTED)) __builtin_trap();
             if (!q) {
                 const uint8_t *network_header = rx_data(d, b);
@@ -322,7 +339,7 @@ static int harvest(struct virtio_net_device *d)
                 }
             }
             if (q) {
-                d->tx_posted &= ~posted;
+                d->tx_posted &= ~(UINT64_C(1) << e.head);
 #if BOAROS_COST_DIAGNOSTICS
                 d->tx_done_time[b] = arch_time_read();
                 d->tx_done_valid |= UINT64_C(1) << b;
@@ -349,10 +366,9 @@ static int harvest(struct virtio_net_device *d)
 #endif
             }
             else {
-                d->rx_posted &= ~(uint32_t)posted;
-                if (d->ready_count == 64) __builtin_trap();
+                if (d->ready_count == VIRTIO_NET_RX_BUFFERS) __builtin_trap();
                 d->rx_state[b] = RX_READY; d->rx_length[b] = (uint16_t)(e.length - header(d));
-                d->rx_ready[(d->ready_head + d->ready_count++) % 64] = (uint16_t)b;
+                d->rx_ready[(d->ready_head + d->ready_count++) % VIRTIO_NET_RX_BUFFERS] = (uint16_t)b;
                 d->statistics.rx_packets++; d->statistics.rx_bytes += e.length - header(d);
             }
         }
@@ -374,12 +390,23 @@ static void start_poll_locked(struct virtio_net_device *d)
         d->polling = 1;
     }
 }
+static void refill_rx_under_pressure(struct virtio_net_device *d)
+{
+    const struct virtio_split_queue *ring = &d->split[0];
+    /* The worker balances refill with transmission when both are backlogged. */
+    if (ring->inflight <= ring->size / 2 && !d->tx_posted &&
+        !d->tx_count && !d->tx_deferred_count && rx_refill_pending(d)) {
+        check_status(d);
+        refill_rx(d);
+    }
+}
 static void interrupt(void *owner)
 {
     struct virtio_net_device *d = owner;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        /* 先ack再收割；新的完成必须仍能留下通知。IRQ不发布新RX/TX。 */
+        /* Acknowledge before harvesting so a later completion can interrupt.
+         * Replenish a drained RX ring with spare buffers before waking the worker. */
         uint32_t pending = d->transport.ops.ack_interrupt(d->transport.context);
         arch_io_barrier();
         if (pending & VIRTIO_INTERRUPT_CONFIG) {
@@ -388,7 +415,10 @@ static void interrupt(void *owner)
                 fail(d, "configuration", 0, 0, 0);
         }
         d->statistics.interrupts++;
-        if (harvest(d)) start_poll_locked(d);
+        if (harvest(d)) {
+            start_poll_locked(d);
+            refill_rx_under_pressure(d);
+        }
     }
     wake(d);
 }
@@ -433,6 +463,7 @@ int virtio_net_init(struct virtio_net_device *d, const struct virtio_transport *
     d->irq_source = source; d->version = transport->version;
     d->queue_order = d->version == 1 ? 2 : (BOAROS_PAGE_SHIFT < 13 ? 13 - BOAROS_PAGE_SHIFT : 0);
     d->buffer_order = 17 - BOAROS_PAGE_SHIFT;
+    d->rx_buffer_order = 19 - BOAROS_PAGE_SHIFT;
     kernel_wait_queue_init(&d->progress);
     uint64_t features;
     enum virtio_status status = virtio_transport_begin(&d->transport,
@@ -455,15 +486,17 @@ int virtio_net_init(struct virtio_net_device *d, const struct virtio_transport *
     if ((d->mac[0] & 1) || !memcmp(d->mac, "\0\0\0\0\0\0", 6)) { error = -KERNEL_EIO; goto failed; }
     if (link_read(d)) goto failed;
     if ((error = allocate(d, d->queue_order, &d->queue_phys, &d->queues)) ||
-        (error = allocate(d, d->buffer_order, &d->rx_phys, &d->rx_memory)) ||
+        (error = allocate(d, d->rx_buffer_order, &d->rx_phys, &d->rx_memory)) ||
         (error = allocate(d, d->buffer_order, &d->tx_phys, &d->tx_memory))) goto failed;
     status = setup_queue(d, 0, VIRTIO_NET_RX_QUEUE_SIZE);
+    if (status == VIRTIO_UNSUPPORTED) status = setup_queue(d, 0, 64U);
+    if (status == VIRTIO_UNSUPPORTED) status = setup_queue(d, 0, 32U);
     if (status != VIRTIO_OK) { error = status == VIRTIO_UNSUPPORTED ? -KERNEL_ENOTSUP : -KERNEL_EIO; goto failed; }
     status = setup_queue(d, 1, VIRTIO_NET_TX_QUEUE_SIZE);
-    if (status == VIRTIO_UNSUPPORTED) status = setup_queue(d, 1, VIRTIO_NET_RX_QUEUE_SIZE);
+    if (status == VIRTIO_UNSUPPORTED) status = setup_queue(d, 1, 32U);
     if (status != VIRTIO_OK) { error = status == VIRTIO_UNSUPPORTED ? -KERNEL_ENOTSUP : -KERNEL_EIO; goto failed; }
-    for (unsigned i = 0; i < 64; i++) d->rx_free[i] = (uint16_t)i;
-    d->rx_count = 64;
+    for (unsigned i = 0; i < VIRTIO_NET_RX_BUFFERS; i++) d->rx_free[i] = (uint16_t)i;
+    d->rx_count = VIRTIO_NET_RX_BUFFERS;
     d->tx_available = UINT64_MAX >> (64 - VIRTIO_NET_BUFFERS);
     if (!d->transport.ops.register_irq(d->transport.context, source, interrupt, d)) { error = -KERNEL_EIO; goto failed; }
     d->irq_registered = 1;
@@ -519,7 +552,7 @@ static int service(struct virtio_net_device *d, int poll)
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         int failed = d->failed;
-        check_status(d);
+        if (!poll) check_status(d);
         if (poll) start_poll_locked(d);
         else if (d->polling) {
             d->split[0].available->flags = 0;
@@ -538,7 +571,14 @@ static int service(struct virtio_net_device *d, int poll)
                 if (now - d->tx_time[b] >= d->frequency * 5) { fail(d, "tx-timeout", 1, i, 0); break; }
             }
         }
-        if (!d->failed) { refill_rx(d); flush_tx(d); }
+        /* Polling only skips the status read when there is nothing to publish. */
+        if (poll && (rx_refill_pending(d) ||
+            (d->tx_posted != tx_descriptor_mask(d) &&
+             (d->tx_count || (d->tx_deferred_count && d->tx_available)))))
+            check_status(d);
+        if (!d->failed) {
+            refill_rx(d); flush_tx(d);
+        }
         result = d->failed ? -KERNEL_EIO : 0;
         notify = !failed && d->failed;
     }
@@ -549,29 +589,53 @@ static int service(struct virtio_net_device *d, int poll)
 int virtio_net_poll_service(struct virtio_net_device *d) { return service(d, 1); }
 int virtio_net_service(struct virtio_net_device *d) { return service(d, 0); }
 
-unsigned virtio_net_receive_batch(struct virtio_net_device *d,
-    struct virtio_net_frame *frames, unsigned capacity)
+static unsigned receive_batch_internal(struct virtio_net_device *d,
+    struct virtio_net_frame *frames, unsigned capacity, int pre_lend)
 {
     KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
     if (!capacity || d->stopping || d->failed) return 0;
     /* A writer helping with receive need not wait for the worker to re-arm
      * interrupts if the device has already published another frame. */
-    if (!d->ready_count && d->polling && d->split[0].used->index != d->split[0].last_used)
+    if (!d->ready_count && d->polling && d->split[0].used->index != d->split[0].last_used) {
         harvest(d);
+        refill_rx_under_pressure(d);
+    }
     if (d->failed) return 0;
     unsigned count = d->ready_count < capacity ? d->ready_count : capacity;
+    unsigned h = header(d);
+    uint16_t loaned = d->loaned;
     for (unsigned i = 0; i < count; i++) {
-        unsigned b = d->rx_ready[d->ready_head++ % VIRTIO_NET_BUFFERS];
+        unsigned b = d->rx_ready[d->ready_head++ % VIRTIO_NET_RX_BUFFERS];
         if (d->rx_state[b] != RX_READY) __builtin_trap();
-        d->rx_state[b] = RX_CPU;
+        uint8_t lent = 0;
+        if (pre_lend && loaned < VIRTIO_NET_LOAN_LIMIT) {
+            d->rx_state[b] = RX_LOAN;
+            loaned++;
+            d->statistics.loan_packets++;
+            d->statistics.loan_bytes += d->rx_length[b];
+            lent = 1;
+        } else {
+            d->rx_state[b] = RX_CPU;
+        }
         frames[i] = (struct virtio_net_frame){
-            .data = (char *)rx_data(d, b) + header(d), .size = d->rx_length[b],
-            .buffer = b, .more_ready = i + 1 < d->ready_count,
+            .data = (char *)rx_data(d, b) + h, .size = d->rx_length[b],
+            .buffer = (uint16_t)b, .more_ready = i + 1 < d->ready_count ? 1U : 0U,
+            .lent = lent,
         };
+    }
+    if (loaned != d->loaned) {
+        __atomic_store_n(&d->loaned, loaned, __ATOMIC_RELAXED);
+        if (loaned > d->statistics.loan_peak) d->statistics.loan_peak = loaned;
     }
     d->ready_count -= (uint16_t)count;
     return count;
 }
+unsigned virtio_net_receive_batch(struct virtio_net_device *d,
+    struct virtio_net_frame *frames, unsigned capacity)
+{ return receive_batch_internal(d, frames, capacity, 0); }
+unsigned virtio_net_receive_batch_lend(struct virtio_net_device *d,
+    struct virtio_net_frame *frames, unsigned capacity)
+{ return receive_batch_internal(d, frames, capacity, 1); }
 int virtio_net_receive(struct virtio_net_device *d, struct virtio_net_frame *frame)
 { return (int)virtio_net_receive_batch(d, frame, 1); }
 
@@ -581,8 +645,8 @@ unsigned virtio_net_loan_count(const struct virtio_net_device *d)
 int virtio_net_lend(struct virtio_net_device *d, unsigned b)
 {
     KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-    if (b >= 64 || d->rx_state[b] != RX_CPU) __builtin_trap();
-    if (d->loaned == 32) return -KERNEL_EAGAIN;
+    if (b >= VIRTIO_NET_RX_BUFFERS || d->rx_state[b] != RX_CPU) __builtin_trap();
+    if (d->loaned == VIRTIO_NET_LOAN_LIMIT) return -KERNEL_EAGAIN;
     d->rx_state[b] = RX_LOAN;
     __atomic_store_n(&d->loaned, d->loaned + 1, __ATOMIC_RELAXED);
     d->statistics.loan_packets++; d->statistics.loan_bytes += d->rx_length[b];
@@ -591,14 +655,14 @@ int virtio_net_lend(struct virtio_net_device *d, unsigned b)
 }
 static void rx_return_locked(struct virtio_net_device *d, unsigned b)
 {
-    if (b >= 64 || (d->rx_state[b] != RX_CPU && d->rx_state[b] != RX_LOAN)) __builtin_trap();
+    if (b >= VIRTIO_NET_RX_BUFFERS || (d->rx_state[b] != RX_CPU && d->rx_state[b] != RX_LOAN)) __builtin_trap();
     if (d->rx_state[b] == RX_LOAN) {
         if (!d->loaned) __builtin_trap();
         __atomic_store_n(&d->loaned, d->loaned - 1, __ATOMIC_RELAXED);
     }
     d->rx_state[b] = RX_FREE;
-    if (d->rx_count == 64) __builtin_trap();
-    d->rx_free[(d->rx_head + d->rx_count++) % 64] = (uint16_t)b;
+    if (d->rx_count == VIRTIO_NET_RX_BUFFERS) __builtin_trap();
+    d->rx_free[(d->rx_head + d->rx_count++) % VIRTIO_NET_RX_BUFFERS] = (uint16_t)b;
 }
 int virtio_net_release_quiet(struct virtio_net_device *d, unsigned b)
 {
@@ -820,6 +884,9 @@ unsigned virtio_net_tx_release(struct virtio_net_device *d,
     void (*release)(void *const *owners, unsigned count), int abandon)
 {
     if (!d || !release) return 0;
+    if (!abandon && !__atomic_load_n(&d->tx_retired_count, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&d->tx_done_count, __ATOMIC_RELAXED))
+        return 0;
     void *owners[VIRTIO_NET_BUFFERS + VIRTIO_NET_TX_RETIRE_SIZE + VIRTIO_NET_TX_DEFERRED_SIZE];
     unsigned released = 0;
     {
@@ -894,16 +961,17 @@ int virtio_net_stop(struct virtio_net_device *d)
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         /* DMA stop does not revoke a CPU copy, RX lease or protocol reference. */
         if (d->loaned || d->tx_retired_count || d->tx_deferred_count) return -KERNEL_EBUSY;
-        for (unsigned i = 0; i < 64; i++)
-            if (d->rx_state[i] == RX_CPU || d->tx_state[i] == TX_FILLING || d->tx_owner[i])
-                return -KERNEL_EBUSY;
+        for (unsigned i = 0; i < VIRTIO_NET_RX_BUFFERS; i++)
+            if (d->rx_state[i] == RX_CPU) return -KERNEL_EBUSY;
+        for (unsigned i = 0; i < VIRTIO_NET_BUFFERS; i++)
+            if (d->tx_state[i] == TX_FILLING || d->tx_owner[i]) return -KERNEL_EBUSY;
         queue_phys = d->queue_phys; rx_phys = d->rx_phys; tx_phys = d->tx_phys;
         d->queue_phys = d->rx_phys = d->tx_phys = 0;
         d->queues = d->rx_memory = d->tx_memory = 0;
         memset(d->split, 0, sizeof(d->split)); d->transport.context = 0;
     }
     if (queue_phys && physical_page_release_order(d->allocator, queue_phys, d->queue_order) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
-    if (rx_phys && physical_page_release_order(d->allocator, rx_phys, d->buffer_order) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
+    if (rx_phys && physical_page_release_order(d->allocator, rx_phys, d->rx_buffer_order) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
     if (tx_phys && physical_page_release_order(d->allocator, tx_phys, d->buffer_order) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
     return 0;
 }

@@ -31,13 +31,19 @@ enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio
     if(q->fault.reason || !t->started || t->quiescent ||
         (q->transport && q->transport!=t))return VIRTIO_STATE;
     if(q->inflight==q->size)return VIRTIO_FULL;
-    uint64_t mask=0;uint16_t index=head;
+    uint64_t mask=0,mask_high=0;uint16_t index=head;
     for(;;) {
-        if(index>=q->size || (mask&(UINT64_C(1)<<index)))return VIRTIO_STATE;
+        if(index>=q->size)return VIRTIO_STATE;
+        if(index<64U) {
+            if(mask&(UINT64_C(1)<<index))return VIRTIO_STATE;
+            mask|=UINT64_C(1)<<index;
+        } else {
+            if(mask_high&(UINT64_C(1)<<(index-64U)))return VIRTIO_STATE;
+            mask_high|=UINT64_C(1)<<(index-64U);
+        }
         struct virtio_descriptor d=q->descriptors[index];
         if(d.address>UINT64_MAX-d.length)return VIRTIO_STATE;
         if(d.flags&~(VIRTIO_DESC_NEXT|VIRTIO_DESC_WRITE|VIRTIO_DESC_INDIRECT))return VIRTIO_STATE;
-        mask|=UINT64_C(1)<<index;
         if(d.flags&VIRTIO_DESC_INDIRECT) {
             if(!(t->features&VIRTIO_FEATURE_INDIRECT_DESC))return VIRTIO_UNSUPPORTED;
             if(index!=head || d.flags!=VIRTIO_DESC_INDIRECT || (d.address&15) || !d.length || (d.length&15))return VIRTIO_STATE;
@@ -46,10 +52,11 @@ enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio
         if(!(d.flags&VIRTIO_DESC_NEXT))break;
         index=d.next;
     }
-    if((mask&q->claimed) || q->owners[head].token || q->available->index!=q->published_available)return VIRTIO_STATE;
-    q->transport=t;q->owners[head].token=token;q->owners[head].mask=mask;
+    if((mask&q->claimed) || (mask_high&q->claimed_high) ||
+       q->owners[head].token || q->available->index!=q->published_available)return VIRTIO_STATE;
+    q->transport=t;q->owners[head].token=token;q->owners[head].mask=mask;q->owners[head].mask_high=mask_high;
     q->owners[head].min_length=min_length;q->owners[head].max_length=max_length;
-    q->claimed|=mask;q->inflight++;
+    q->claimed|=mask;q->claimed_high|=mask_high;q->inflight++;
     q->available->ring[q->next_available++ & q->index_mask]=head;
     return VIRTIO_OK;
 }
@@ -110,8 +117,8 @@ enum virtio_status virtio_split_take_before(struct virtio_split_queue *q,uint16_
     if(item.length<q->owners[item.id].min_length || item.length>q->owners[item.id].max_length)
         return fault(q,VIRTIO_QUEUE_BAD_LENGTH,observed,count,item.id,item.length);
     *done=(struct virtio_completion){q->owners[item.id].token,item.id,item.length};
-    q->claimed&=~q->owners[item.id].mask;q->inflight--;
-    q->owners[item.id].token=0;q->owners[item.id].mask=0;
+    q->claimed&=~q->owners[item.id].mask;q->claimed_high&=~q->owners[item.id].mask_high;q->inflight--;
+    q->owners[item.id].token=0;q->owners[item.id].mask=0;q->owners[item.id].mask_high=0;
     return VIRTIO_OK;
 }
 enum virtio_status virtio_split_take(struct virtio_split_queue *q,struct virtio_completion *done)
@@ -124,7 +131,7 @@ enum virtio_status virtio_split_reset(struct virtio_split_queue *q,const struct 
 {
     if(!q || !q->size || !t)return VIRTIO_INVALID;
     if(!t->quiescent || t->started || (q->transport && q->transport!=t))return VIRTIO_STATE;
-    memset(q->owners,0,sizeof(q->owners));q->inflight=0;q->claimed=0;
+    memset(q->owners,0,sizeof(q->owners));q->inflight=0;q->claimed=0;q->claimed_high=0;
     q->last_used=0;q->next_available=0;q->published_available=0;
     q->transport=0;q->fault=(struct virtio_queue_fault){0};
     q->available->index=0;q->used->index=0;arch_dma_barrier();return VIRTIO_OK;

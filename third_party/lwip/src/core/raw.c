@@ -68,7 +68,7 @@ static struct raw_pcb *raw_pcbs;
 int
 boaros_lwip_raw_input_idle(void)
 {
-  return raw_pcbs == NULL;
+  return __atomic_load_n(&raw_pcbs, __ATOMIC_ACQUIRE) == NULL;
 }
 
 static u8_t
@@ -190,7 +190,7 @@ raw_input(struct pbuf *p, struct netif *inp)
                found faster next time */
             prev->next = pcb->next;
             pcb->next = raw_pcbs;
-            raw_pcbs = pcb;
+            __atomic_store_n(&raw_pcbs, pcb, __ATOMIC_RELEASE);
           }
           return RAW_INPUT_EATEN;
         } else {
@@ -573,7 +573,7 @@ raw_remove(struct raw_pcb *pcb)
   /* pcb to be removed is first in list? */
   if (raw_pcbs == pcb) {
     /* make list start at 2nd pcb */
-    raw_pcbs = raw_pcbs->next;
+    __atomic_store_n(&raw_pcbs, raw_pcbs->next, __ATOMIC_RELEASE);
     /* pcb not 1st in list */
   } else {
     for (pcb2 = raw_pcbs; pcb2 != NULL; pcb2 = pcb2->next) {
@@ -618,8 +618,9 @@ raw_new(u8_t proto)
     raw_set_multicast_ttl(pcb, RAW_TTL);
 #endif /* LWIP_MULTICAST_TX_OPTIONS */
     pcb_tci_init(pcb);
+    BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
     pcb->next = raw_pcbs;
-    raw_pcbs = pcb;
+    __atomic_store_n(&raw_pcbs, pcb, __ATOMIC_RELEASE);
   }
   return pcb;
 }

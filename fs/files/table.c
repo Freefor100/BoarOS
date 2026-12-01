@@ -1397,12 +1397,13 @@ static enum kernel_files_status close_fd(
     {
         KERNEL_FILES_SCOPE(guard, files);
         struct kernel_files_record *record = files->record;
-        record->statistics.close_calls++;
+        bool collecting = kernel_files_io_statistics_enabled();
+        if (collecting) record->statistics.close_calls++;
         struct kernel_file_slot *slot = (uint64_t)fd < record->statistics.capacity ?
             &record->slots[fd] : NULL;
         description = slot ? slot->description : NULL;
         if (!description || (!allow_ring && description->kind == KERNEL_OPEN_FILE_KIND_IO_URING)) {
-            record->statistics.close_failures++;
+            if (collecting) record->statistics.close_failures++;
             *linux_result = -KERNEL_EBADF;
             return KERNEL_FILES_STATUS_OK;
         }
@@ -1485,6 +1486,13 @@ enum kernel_files_status kernel_files_close_on_exec(struct kernel_files *files)
     if (change_fd_range(files, 0, UINT32_MAX, FD_RANGE_CLOSE_ON_EXEC, kernel_task_current()))
         __builtin_trap();
     return kernel_files_drain_file_cleanup(files);
+}
+
+unsigned kernel_files_collect_io_statistics;
+
+void kernel_files_enable_io_statistics(void)
+{
+    __atomic_store_n(&kernel_files_collect_io_statistics, 1, __ATOMIC_RELAXED);
 }
 
 void kernel_files_get_statistics(

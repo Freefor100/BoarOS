@@ -30,8 +30,10 @@ static inline uint32_t boaros_lwip_swap32(uint32_t field)
 #define LWIP_PLATFORM_ASSERT(message) __builtin_trap()
 #define LWIP_RAND() boaros_lwip_random()
 #define LWIP_CHKSUM(data, length) boaros_lwip_internet_sum((data), (length))
+#define LWIP_CHKSUM_COPY(dst, src, len) boaros_lwip_internet_copy_sum((dst), (src), (len))
 
 unsigned int boaros_lwip_random(void);
 uint16_t boaros_lwip_internet_sum(const void *data, int length);
+uint16_t boaros_lwip_internet_copy_sum(void *dst, const void *src, uint16_t length);
 
 #endif

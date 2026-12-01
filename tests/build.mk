@@ -343,7 +343,8 @@ $(VMA_TEST_KERNEL_RV): $(VMA_TEST_OBJECTS) \
 $(UACCESS_TEST_KERNEL_RV): $(UACCESS_TEST_OBJECTS) \
 		arch/riscv/linker.ld
 	$(CC) $(LDFLAGS) \
-		-Wl,--wrap=kernel_mm_pin_user_page -Wl,-Map,$(BUILD_DIR)/tests/kernel-uaccess-rv.map \
+		-Wl,--wrap=kernel_mm_pin_user_page,--wrap=kernel_mm_pin_user_pair \
+		-Wl,-Map,$(BUILD_DIR)/tests/kernel-uaccess-rv.map \
 		-o $@ $(UACCESS_TEST_OBJECTS)
 
 $(FILES_TEST_KERNEL_RV): $(FILES_TEST_OBJECTS) arch/riscv/linker.ld

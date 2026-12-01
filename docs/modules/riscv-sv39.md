@@ -26,7 +26,7 @@ RISC-V Sv39 采用 39 位规范（Canonical）虚拟地址（第 38 位向高 25
 | `0xffffffc000000000` .. `0xffffffdfffffffff` | 128 GiB（`RISCV_DIRECT_MAP_BASE`） | 物理内存直接映射窗口：`VA = 0xffffffc000000000 + PA`；镜像 `.text`/`.rodata` 对应别名只读且不可执行，其余物理内存为可读写不可执行 |
 | `0xffffffe000000000` .. `0xffffffff7fffffff` | 126 GiB（`RISCV_KERNEL_MMIO_BASE`） | 平台外设 MMIO 高半区窗口：`VA = 0xffffffe000000000 + PA`（覆盖 UART、RTC、PLIC 与 VirtIO MMIO，仅内核态可读写） |
 | `0xffffffff80000000` .. 镜像末端 | 按内核镜像大小 | 内核高半区执行别名（`RISCV_KERNEL_VIRTUAL_BASE`）：`.text` 为 RX、`.rodata` 为 R、`.data`/`.bss`/启动栈为 RW |
-| `0xffffffffc0000000` .. `0xffffffffc7ffffff` | 128 MiB（`RISCV_KERNEL_STACK_WINDOW_BASE`） | 动态内核栈窗口：每槽 `0x3000`（12 KiB = 4 KiB 未映射保护页 + 8 KiB 内核栈），在根表中预留共享 Level 1 子树 |
+| `0xffffffffc0000000` .. `0xffffffffc7ffffff` | 128 MiB（`RISCV_KERNEL_STACK_WINDOW_BASE`） | 动态内核栈窗口。每槽由一个 4 KiB 未映射保护页和任务栈组成。发布构建使用 8 KiB 栈，成本诊断构建使用 16 KiB 栈。 |
 
 ### 2.1 页表项（PTE）软件与硬件位约定
 
@@ -65,7 +65,7 @@ flowchart LR
 
 所有用户进程页表在初始化时都会按值复制最终内核页表的高半区根项（索引 `256..511`）。为了让运行期动态创建或回收的内核栈自动对所有进程页表可见，启动阶段在 `kernel_page_table` 仍处于 `BUILDING` 时调用 `riscv_sv39_kernel_window_reserve()`，在栈窗口对应的单个根表槽内预先分配并挂入一张空的 Level 1 页表。
 
-运行期映射或撤销栈页（`riscv_sv39_kernel_window_map_pages` / `unmap_pages`，单次最多 2 页即 8 KiB 内核栈）：
+运行期使用 `riscv_sv39_kernel_window_map_pages` 和 `riscv_sv39_kernel_window_unmap_pages` 一次映射或撤销一组任务栈页。每组包含发布构建的两页或成本诊断构建的四页。
 - 缺失的 Level 0 页表由调用核在锁外私有分配清零，获取 `kernel_window_lock`（`KERNEL_RAW_RANK_MM`）后二次复核并原子发布；
 - 数组 `mapped_leaves[512]` 追踪每张 Level 0 表的活跃叶数，归零时摘除对应的 Level 1 项；
 - 释放锁后执行跨核同步：仅改叶表项时按栈页地址刷新，发布或摘除非叶项时广播全地址范围刷新，确保所有在线核确认失效后再将空 Level 0 表归还物理页分配器。

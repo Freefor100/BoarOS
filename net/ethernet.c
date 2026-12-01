@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <string.h>
 
+enum { NETWORK_PARALLEL_POLL_MIN = 4 };
+
 struct network_rx {
     struct pbuf_custom custom;
     struct virtio_net_device *device;
@@ -55,7 +57,9 @@ struct kernel_network {
     uint64_t frequency;
     uint8_t stopping;
     struct netif interface;
-    struct network_rx rx[64];
+    struct network_rx rx[VIRTIO_NET_RX_BUFFERS];
+    /* Callers hold the outer network protocol scope through delivery. */
+    struct virtio_net_frame receive_frames[KERNEL_NETWORK_RECEIVE_BATCH];
     struct kernel_heap *heap;
     uint64_t deadline, capacity_generation;
     uint8_t attached, failure_delivered;
@@ -267,7 +271,8 @@ static int udp_capacity_after(unsigned loaned, unsigned loans, unsigned pbufs)
     unsigned used = pool_used() + pbufs;
     uint64_t owned = STATS_GET(mem.used) + ((uint64_t)loaned + loans) * 2048 +
         (uint64_t)used * PBUF_POOL_BUFSIZE;
-    return used <= PBUF_POOL_SIZE - 16 && owned <= MEM_SIZE - (65536U + 4096U);
+    return used <= PBUF_POOL_SIZE - 16 &&
+        owned <= (uint64_t)MEM_SIZE + (uint64_t)VIRTIO_NET_LOAN_LIMIT * VIRTIO_NET_BUFFER_SIZE - (65536U + 4096U);
 }
 static int udp_capacity(void *context)
 {
@@ -375,7 +380,7 @@ static void timer_worker(void *context)
         uintptr_t irq = arch_interrupt_save();
         struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
         struct kernel_socket_service_result service = kernel_socket_service_owned(&scope,
-            (struct kernel_socket_service_budget){8, 8, 1});
+            (struct kernel_socket_service_budget){16, 16, 1});
         wait_progress(n, &scope, service, 0);
         arch_interrupt_restore(irq);
     }
@@ -448,10 +453,11 @@ static unsigned igb_refill(struct network_igb_area *area)
     unsigned space = area->isolated ? kernel_igb_zc_space(n->igb) : KERNEL_IGB_RX_DEPTH;
     uint64_t available = __atomic_load_n(&area->free_buffers, __ATOMIC_ACQUIRE);
     while (available && count < space) {
-        struct kernel_igb_rx_buffer batch[KERNEL_NETWORK_RECEIVE_BATCH];
+        enum { IGB_REFILL_BATCH = 8 };
+        struct kernel_igb_rx_buffer batch[IGB_REFILL_BATCH];
         uint64_t taken = 0;
         unsigned used = 0;
-        for (unsigned i = 0; i < IGB_PORT_BUFFERS && used < KERNEL_NETWORK_RECEIVE_BATCH &&
+        for (unsigned i = 0; i < IGB_PORT_BUFFERS && used < IGB_REFILL_BATCH &&
              used + count < space; i++) {
             uint64_t bit = UINT64_C(1) << i;
             if (!(available & bit)) continue;
@@ -566,7 +572,8 @@ static unsigned igb_receive_inline(struct network_igb_area *area, unsigned budge
     return received;
 }
 
-static void input_frame_owned(struct kernel_network *n, const struct virtio_net_frame *frame)
+static void input_frame_owned(struct kernel_network *n, const struct virtio_net_frame *frame,
+                              int backlogged)
 {
     const unsigned char *data = frame->data;
     kernel_socket_packet_ethernet(&n->interface,NULL,data,(uint16_t)frame->size,0);
@@ -579,13 +586,14 @@ static void input_frame_owned(struct kernel_network *n, const struct virtio_net_
         /* Only this receive scope can add loans. Concurrent returns can
          * make this budget estimate conservative and need no device lock. */
         unsigned loaned = virtio_net_loan_count(n->device);
-        unsigned loans = loaned < 32 ? 1 : 0;
-        unsigned pool = loans ? 0 : (frame->size + PBUF_POOL_BUFSIZE - 1) / PBUF_POOL_BUFSIZE;
+        unsigned loans = frame->lent ? 0 : (loaned < VIRTIO_NET_LOAN_LIMIT ? 1 : 0);
+        unsigned pool = (frame->lent || loans) ? 0 :
+            (frame->size + PBUF_POOL_BUFSIZE - 1) / PBUF_POOL_BUFSIZE;
         if (!udp_capacity_after(loaned, loans, pool)) goto dropped;
     }
     struct pbuf *p;
-    int lent=!virtio_net_lend(n->device,frame->buffer);
-    int borrowed=!lent && budgeted && udp_frame_can_borrow(n,frame);
+    int lent = frame->lent ? 1 : !virtio_net_lend(n->device, frame->buffer);
+    int borrowed = !lent && budgeted && udp_frame_can_borrow(n, frame);
     if (lent || borrowed) {
         struct network_rx *rx = &n->rx[frame->buffer];
         rx->device = n->device; rx->buffer = frame->buffer; rx->custom.custom_free_function = rx_free;
@@ -601,7 +609,9 @@ static void input_frame_owned(struct kernel_network *n, const struct virtio_net_
         virtio_net_release(n->device, frame->buffer);
     }
 #if BOAROS_USER_SMP
-    if (frame->more_ready) p->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
+    if (backlogged) p->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
+#else
+    (void)backlogged;
 #endif
     deliver_pbuf(&n->interface, p);
     return;
@@ -629,16 +639,20 @@ static unsigned receive_inline(void *context)
         (!__atomic_load_n(&d->polling, __ATOMIC_RELAXED) ||
          d->split[0].used->index == __atomic_load_n(&d->split[0].last_used, __ATOMIC_RELAXED)))
         return 0;
-    struct virtio_net_frame frames[KERNEL_NETWORK_RECEIVE_BATCH];
+    struct virtio_net_frame *frames = n->receive_frames;
     unsigned count = 0;
     int serial = !boaros_lwip_parallel_enabled();
     int batch_ready = 0;
     int batching = 0;
     while (count < KERNEL_NETWORK_RECEIVE_BATCH) {
-        unsigned ready = virtio_net_receive_batch(d, frames,
+        unsigned ready = virtio_net_receive_batch_lend(d, frames,
             KERNEL_NETWORK_RECEIVE_BATCH - count);
         if (!ready) break;
         batch_ready |= serial && frames[0].more_ready;
+        /* A few arrivals can still finish on this CPU. For sustained input,
+         * give the connection owners the queued work in parallel. */
+        int sustained = !serial &&
+            (count + ready >= NETWORK_PARALLEL_POLL_MIN || frames[ready-1].more_ready);
         for (unsigned i = 0; i < ready; i++) {
             const struct virtio_net_frame *frame = &frames[i];
             const unsigned char *data = frame->data;
@@ -656,13 +670,16 @@ static unsigned receive_inline(void *context)
                              (data[20] & 0x3f) || data[21] ||
                              data[46] != 0x50 || (data[47] & ~8U)!=0x10))
                 boaros_lwip_tcp_ack_batch_flush();
-            input_frame_owned(n, frame);
+            input_frame_owned(n, frame, sustained && frame->more_ready);
         }
         count += ready;
         if (!frames[ready-1].more_ready) {
             if (batching) boaros_lwip_tcp_ack_batch_end();
             batching = 0;
             batch_ready = 0;
+            if (!__atomic_load_n(&d->polling, __ATOMIC_RELAXED) ||
+                d->split[0].used->index == __atomic_load_n(&d->split[0].last_used, __ATOMIC_RELAXED))
+                break;
         }
     }
     if (batching) boaros_lwip_tcp_ack_batch_end();
@@ -705,10 +722,10 @@ static void worker(void *context)
             received = receive_inline(n);
         }
         struct kernel_socket_service_result service = kernel_socket_service_owned(&scope,
-            (struct kernel_socket_service_budget){8, 8, 1});
-        /* Exhausting the input budget leaves polling active for the next
-         * turn. A short turn re-arms interrupts and rechecks completions. */
-        int result = received == KERNEL_NETWORK_RECEIVE_BATCH ?
+            (struct kernel_socket_service_budget){16, 16, 1});
+        /* Sustained input keeps polling active for the next turn. A short
+         * turn re-arms interrupts and rechecks completions. */
+        int result = received >= (boaros_lwip_parallel_enabled() ? NETWORK_PARALLEL_POLL_MIN : 8U) ?
             virtio_net_poll_service(d) : virtio_net_service(d);
         if (result) device_failed(n);
         /* Release completed payload references outside the protocol scope. */
@@ -735,7 +752,7 @@ static void igb_worker(void *context)
         }
         receive_inline(n);
         struct kernel_socket_service_result service = kernel_socket_service_owned(&scope,
-            (struct kernel_socket_service_budget){8, 8, 1});
+            (struct kernel_socket_service_budget){16, 16, 1});
         wait_progress(n, &scope, service, 0);
         arch_interrupt_restore(irq);
     }
@@ -854,8 +871,12 @@ static int network_start(struct kernel_network **owner, struct kernel_heap *heap
         print_text("\n");
     } else if (device) {
         print_text("BoarOS: eth0 ready transport="); print_text(device->version == 1 ? "legacy" : "modern");
-        print_text(" irq="); print_u64(device->irq_source); print_text(" MTU=1500 RX/TX=32 DMA-bytes=");
-        print_u64(((uint64_t)BOAROS_PAGE_SIZE << device->queue_order) + 2 * 131072U);
+        print_text(" irq="); print_u64(device->irq_source); print_text(" MTU=1500 RX/TX=");
+        print_u64(device->split[0].size); print_text("/"); print_u64(device->split[1].size);
+        print_text(" DMA-bytes=");
+        print_u64(((uint64_t)BOAROS_PAGE_SIZE << device->queue_order) +
+                  ((uint64_t)BOAROS_PAGE_SIZE << device->rx_buffer_order) +
+                  ((uint64_t)BOAROS_PAGE_SIZE << device->buffer_order));
         print_text(" control-bytes="); print_u64(sizeof(*n)); print_text("\n");
     }
     return 0;
@@ -1013,6 +1034,7 @@ int kernel_network_stop(struct kernel_network **owner)
         print_text(" loan-packets="); print_u64(n->device->statistics.loan_packets);
         print_text(" loan-bytes="); print_u64(n->device->statistics.loan_bytes);
         print_text(" loan-peak="); print_u64(n->device->statistics.loan_peak);
+        print_text(" loan-limit="); print_u64(VIRTIO_NET_LOAN_LIMIT);
         print_text(" copy-packets="); print_u64(n->device->statistics.copied_packets);
         print_text(" copy-bytes="); print_u64(n->device->statistics.copied_bytes);
         print_text(" tx-sg="); print_u64(n->device->statistics.tx_sg_packets);

@@ -11,6 +11,7 @@ with tempfile.TemporaryDirectory(prefix='boaros-ethernet-worker-') as name:
     exe = work / 'worker'
     subprocess.run(['cc', '-std=c11', '-DBOAROS_HOST_IRQ_STATE', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                    '-DBOAROS_MAX_CPUS=2', '-DBOAROS_USER_SMP=1',
                     '-DBOAROS_PAGE_SHIFT=12', '-Itests/host/random', '-idirafter', 'include', '-idirafter', 'net/lwip_port/include',
                     '-Ithird_party/lwip/src/include', '-I' + str(work),
                     'tests/host/ethernet_worker.c', '-o', str(exe)], cwd=root, check=True, timeout=30)

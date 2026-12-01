@@ -277,6 +277,11 @@ static int copy_address_out(struct kernel_mm *mm, uint64_t user_address,
             .port=network_port(address->port)};
         __builtin_memcpy(&local.v4.address, address->bytes, 4);
         size = sizeof(local.v4);
+#if defined(__riscv)
+        if (address->family==LINUX_AF_INET &&
+            kernel_try_copy_sized16_to_user(mm,user_address,user_length,&local.v4))
+            return 0;
+#endif
     }
     int32_t length;
     size_t copied = 0;
@@ -989,10 +994,8 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_send_message_
         batch,&snapshot,&phase,result);
     if(requested)*requested=snapshot.total;
     if(!status && !*result) {
-#if BOAROS_USER_SMP
         if (batch && kernel_socket_is_udp(phase.write.socket))
             phase.write.udp_batch_interface=&call->udp_batch_interface;
-#endif
         struct kernel_uaccess_iov_cursor cursor={snapshot.view,snapshot.count,0,0};
         *result=kernel_socket_packet_write(&phase.write,mm,&cursor,NULL,NULL,&call->message);
     }
@@ -1248,9 +1251,7 @@ enum kernel_syscall_status syscall_handle_socket_mmessage(
         uint64_t requested=0;
         uint64_t entry=request->arguments[1]+(uint64_t)completed*sizeof(struct linux_mmsghdr);
         int batch=1;
-#if BOAROS_USER_SMP
         if (writing && completed+1<count) batch=2;
-#endif
         if (socket_message_pinned(files,mm,&file,entry,
                 writing?flags:(flags&~UINT32_C(0x10000)),writing,batch,&requested,&result,&call)!=KERNEL_SYSCALL_STATUS_OK) {
             kernel_socket_call_end(&call);
