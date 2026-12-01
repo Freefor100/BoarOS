@@ -724,6 +724,8 @@ void kernel_heap_release(struct kernel_heap *h,void *p)
 
 enum kernel_heap_status kernel_heap_allocate_zeroed_nosleep(struct kernel_heap *heap,size_t count,size_t size,void **out)
 { return kernel_heap_allocate_zeroed(heap,count,size,out); }
+enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *heap,size_t size,void **out)
+{ return kernel_heap_allocate_zeroed(heap,1,size,out); }
 
 void signal_owner_heap_empty(void)
 { assert(!__atomic_load_n(&queue_allocations,__ATOMIC_RELAXED)); }

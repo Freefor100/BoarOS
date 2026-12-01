@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdio.h>
 #include "../../fs/event_fd.c"
+uint64_t kernel_rtc_next_tick;
+void kernel_rtc_expire(uint64_t tick) { (void)tick; }
 _Thread_local uintptr_t network_host_irq=RISCV_SSTATUS_SIE;
 static uint64_t now_ns=1000000000;
 static uint64_t wall_offset=10000000000;
@@ -45,7 +47,7 @@ void kernel_heap_release(struct kernel_heap *h,void *p){(void)h;assert(p&&alloca
 void kernel_rwlock_init(struct kernel_rwlock *m,uint32_t rank,uintptr_t key){(void)m;(void)rank;(void)key;}
 uint32_t kernel_open_file_flags(const struct kernel_open_file_description *f){return f->open_flags;}
 enum kernel_files_status kernel_files_find_free_fd(struct kernel_files *f,uint32_t *fd,int *error){(void)f;for(unsigned i=0;i<256;i++)if(!slots[i]){*fd=i;*error=0;return 0;}*error=-KERNEL_EMFILE;return 0;}
-void kernel_files_cancel_reservation(struct kernel_files_fd_reservation *r){(void)r;}
+void kernel_files_cancel_reserved_fd(struct kernel_files_fd_reservation *r){r->files=NULL;}
 enum kernel_files_status kernel_files_install_new_owned_at(struct kernel_files *f,uint32_t fd,uint32_t flags,struct kernel_open_file_description **o){(void)f;(void)flags;slots[fd]=*o;*o=0;return 0;}
 struct kernel_open_file_description *kernel_files_hold_fd(struct kernel_files *f,int64_t fd,struct kernel_files_pin_guard *g){(void)f;g->description=fd>=0&&fd<256?slots[fd]:0;return g->description;}
 void kernel_files_pin_guard_release(struct kernel_files_pin_guard *g){g->description=0;}

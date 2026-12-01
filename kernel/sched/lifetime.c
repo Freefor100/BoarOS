@@ -246,6 +246,7 @@ void scheduler_task_collect(void)
         }
         if (task->signal_table_address && kernel_signal_release_table(task)) __builtin_trap();
         kernel_ptrace_dispose(task);
+        if(task->sched_deadline)kernel_heap_release(&scheduler.identity_heap,task->sched_deadline);
         kernel_seccomp_release(task);
         kernel_resource_limits_put(task->limits);
         task->limits = 0;
@@ -296,6 +297,7 @@ void kernel_task_lookup_put(struct kernel_task *task) { scheduler_task_put(task)
 void exited_append_locked(struct kernel_task *thread)
 {
     if (thread->exit_queued || thread->next || thread->exit_previous) __builtin_trap();
+    if(thread->sched_deadline)scheduler_dl_exit_locked(thread);
     thread->exit_previous = scheduler.exited_tail;
     if (scheduler.exited_tail) scheduler.exited_tail->next = thread;
     else scheduler.exited_head = thread;

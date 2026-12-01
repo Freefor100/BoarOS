@@ -6,6 +6,8 @@ unsigned arch_uart_rx_ready(void);
 char arch_uart_getc(void);
 int arch_external_interrupt_active(void);
 int arch_rtc_read_ns(uint64_t *);
+int arch_rtc_set_time(uint64_t ns,unsigned year,unsigned month,unsigned day,
+    unsigned hour,unsigned minute,unsigned second);
 #define ARCH_RTC_STATUS_OK 0
 #else
 #include <arch/riscv/virt_uart.h>
@@ -14,7 +16,8 @@ int arch_rtc_read_ns(uint64_t *);
 #define arch_uart_rx_ready virt_uart_rx_ready
 #define arch_uart_getc virt_uart_getc
 #define arch_external_interrupt_active riscv_plic_in_interrupt
-#define arch_rtc_read_ns riscv_virt_rtc_read_ns
+#define arch_rtc_read_ns riscv_virt_rtc_read_device_ns
+#define arch_rtc_set_time riscv_virt_rtc_set_time
 #define ARCH_RTC_STATUS_OK RISCV_VIRT_RTC_STATUS_OK
 #endif
 #endif

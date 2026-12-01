@@ -1089,6 +1089,7 @@ int kernel_open_file_supports_epoll(
     }
     switch (file->kind) {
     case KERNEL_OPEN_FILE_KIND_BPF:
+    case KERNEL_OPEN_FILE_KIND_RTC:
         return file->device && file->device->poll;
     case KERNEL_OPEN_FILE_KIND_MQUEUE:
     case KERNEL_OPEN_FILE_KIND_INOTIFY:
@@ -1466,6 +1467,7 @@ int kernel_open_file_readable(
     case KERNEL_OPEN_FILE_KIND_FULL:
     case KERNEL_OPEN_FILE_KIND_RANDOM:
     case KERNEL_OPEN_FILE_KIND_URANDOM:
+    case KERNEL_OPEN_FILE_KIND_RTC:
         return access_mode == 0U || access_mode == 2U;
     case KERNEL_OPEN_FILE_KIND_PIPE:
         return access_mode == 0U || access_mode == 2U;

@@ -1763,6 +1763,17 @@ enum kernel_signal_status signal_send_kernel_group(struct kernel_task *target, u
         : KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
 }
 
+void kernel_signal_interrupt_init(void)
+{
+    SCHEDULER_TASK_BORROW(init, NULL);
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        init=process_pid_reaper_locked(&scheduler.identities);
+        if (init) scheduler_task_get_locked(init);
+    }
+    if (init) (void)signal_send_kernel_group(init, 2U);
+}
+
 unsigned signal_cpu_timer_check_locked(struct kernel_task *leader,const struct kernel_task_usage *usage)
 {
     KERNEL_RUN_SET(runs);

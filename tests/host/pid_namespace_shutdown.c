@@ -152,10 +152,10 @@ static void namespace_shutdown_case(enum kernel_reboot_action reboot,int init_ca
     borrow=kernel_task_find_by_tid(a.tid);assert(borrow==&a);kernel_task_lookup_put(borrow);
     a.scheduling.nice=4;peer.scheduling.nice=9;b.scheduling.nice=7;
     struct kernel_sched_policy policy;
-    assert(!kernel_task_sched_get(&a,1,&policy) && policy.nice==4);
-    assert(!kernel_task_sched_get(&peer,1,&policy) && policy.nice==9);
-    assert(!kernel_task_sched_get(&b,1,&policy) && policy.nice==7);
-    assert(kernel_task_sched_get(&peer,a.tid,&policy)==-KERNEL_ESRCH);
+    assert(!kernel_task_sched_get(&a,1,&policy,NULL) && policy.nice==4);
+    assert(!kernel_task_sched_get(&peer,1,&policy,NULL) && policy.nice==9);
+    assert(!kernel_task_sched_get(&b,1,&policy,NULL) && policy.nice==7);
+    assert(kernel_task_sched_get(&peer,a.tid,&policy,NULL)==-KERNEL_ESRCH);
     /* USER filters PID visibility, but inherited canonical PGID=0 does not.
      * Publish a controlled traversal without changing the shutdown fixture's
      * existing scheduler ownership list. */
@@ -184,7 +184,7 @@ static void namespace_shutdown_case(enum kernel_reboot_action reboot,int init_ca
     assert(kernel_task_affinity_get(&peer,a.tid,&affinity)==-KERNEL_ESRCH);
     assert(!kernel_task_affinity_set(&a,1,1));
     assert(kernel_task_affinity_set(&peer,a.tid,0)==-KERNEL_ESRCH);
-    assert(kernel_task_sched_get(&peer,-1,&policy)==-KERNEL_EINVAL);
+    assert(kernel_task_sched_get(&peer,-1,&policy,NULL)==-KERNEL_EINVAL);
     assert(kernel_task_affinity_get(&peer,-1,&affinity)==-KERNEL_ESRCH);
     puts("PASS resource caller-view lifetime lookup and scheduler sibling isolation");
     pid_namespace_ptrace_cases(&root,&a,&b,&peer,&c);

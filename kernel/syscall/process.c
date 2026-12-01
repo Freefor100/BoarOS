@@ -424,6 +424,11 @@ enum kernel_syscall_status syscall_handle_reboot(struct kernel_task *caller,
           if(nested>0)decoded->action=KERNEL_SYSCALL_ACTION_EXIT;
           return KERNEL_SYSCALL_STATUS_OK;
       } }
+    if (action==KERNEL_REBOOT_CAD_ON || action==KERNEL_REBOOT_CAD_OFF) {
+        kernel_reboot_cad_set(action==KERNEL_REBOOT_CAD_ON);
+        decoded->value=0;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
     char command[KERNEL_REBOOT_COMMAND_SIZE]={0};
     if((uint32_t)request->arguments[2]==KERNEL_REBOOT_CMD_RESTART2) {
         struct kernel_mm *mm;size_t length=0;

@@ -13,6 +13,9 @@
 | `kernel/sched/posix_timer.c` | POSIX 进程/线程定时器（`timer_create` ～ `timer_delete`）、墙钟/TAI/CPU 定时器平衡树 |
 | `kernel/sched/cpu_clock.c` | 进程与线程级动态 CPU 时间时钟编码与高精度 CPU 睡眠 |
 | `fs/event_fd.c` | 面向事件循环的定时器文件描述符（`timerfd_create` / `settime` / `gettime`） |
+| `fs/rtc_device.c` | 实时时钟（Real-Time Clock，RTC）设备的日历读取、设时、闹钟与更新通知 |
+
+`/dev/rtc0` 的设时命令实际写入平台设备。`clock_settime()` 管理系统墙钟，两条路径各自维护时间。RTC 闹钟与秒更新共用一个最近期限，RISC-V 的 QEMU `virt` 平台使用 Goldfish 实时时钟比较中断。LoongArch 使用现有调度定时器在期限到来时重新读取 LS7A 实时时钟。两条路径都在设备事件到来后累加事件计数，供 `read()` 读取并唤醒 `poll()` 和 `epoll()` 的等待者。设备关闭时取消重复更新通知，保留已设置的一次性闹钟。
 
 ### 支持的时钟源一览
 

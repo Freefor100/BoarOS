@@ -331,5 +331,6 @@ int64_t kernel_signal_send_thread(struct kernel_task *caller,
 /* Current active PID view; returns a storage borrow released with
  * kernel_task_lookup_put(). Internal root lookups use scheduler helpers. */
 struct kernel_task *kernel_signal_find_user_tid(kernel_pid_t tid);
+void kernel_signal_interrupt_init(void);
 
 #endif

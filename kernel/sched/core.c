@@ -386,13 +386,18 @@ static enum kernel_scheduler_status validate_ready_queue(
         (queue->rt_first && queue->rt_first->previous) || (queue->rt_last && queue->rt_last->next))
         return KERNEL_SCHEDULER_STATUS_QUEUE_CORRUPT;
     struct kernel_sched_node *ends[2]={kernel_sched_pick(queue,1),kernel_sched_last(queue)};
+    if (!ends[0] && queue->dl_throttled) {
+        ends[0]=(void *)kernel_avl_first(queue->dl_throttled);
+        ends[1]=(void *)kernel_avl_last(queue->dl_throttled);
+    }
     if(!!ends[0]!=!!queue->count || !!ends[1]!=!!queue->count)
         return KERNEL_SCHEDULER_STATUS_QUEUE_CORRUPT;
     for (unsigned i=0; i<2 && ends[i]; i++) {
         struct kernel_sched_node *node=ends[i];
         struct kernel_task *task=node->owner;
         if (!task || node!=&task->ready_node || !node->queued || task->wait.on_cpu ||
-            node->priority!=(unsigned)task->scheduling.priority
+            (node->priority!=(unsigned)task->scheduling.priority &&
+             !(task->sched_deadline && node->priority==KERNEL_SCHED_DL_THROTTLED))
 #if BOAROS_MAX_CPUS > 1
             || task->ready_cpu!=owner
 #endif

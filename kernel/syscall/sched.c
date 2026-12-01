@@ -127,21 +127,21 @@ enum kernel_syscall_status syscall_handle_sched(
         uint64_t address=request->arguments[1];
         unsigned size=(unsigned)request->arguments[2];
         unsigned flags=(unsigned)request->arguments[3];
+        struct kernel_sched_attr attr={0};
         if (!address || pid<0 || size<48 || size>BOAROS_PAGE_SIZE)
             result=-KERNEL_EINVAL;
-        else result=kernel_task_sched_get(caller,pid,&state);
+        else result=kernel_task_sched_get(caller,pid,&state,&attr);
         if (!result && flags) result=-KERNEL_EINVAL;
         if (!result) {
-            struct kernel_sched_attr attr={
-                .size=size<sizeof(attr) ? size : sizeof(attr),
-                .policy=(uint32_t)state.policy,
-                .nice=state.policy==KERNEL_SCHED_FIFO||state.policy==KERNEL_SCHED_RR?0:state.nice,
-                .flags=state.reset_on_fork ? 1 : 0,
-                .priority=(state.policy==KERNEL_SCHED_FIFO || state.policy==KERNEL_SCHED_RR)
-                    ? (uint32_t)state.priority : 0,
-                .runtime=state.policy!=KERNEL_SCHED_FIFO && state.policy!=KERNEL_SCHED_RR
-                    ? kernel_sched_fair_slice(&state) : 0,
-            };
+            attr.size=size<sizeof(attr) ? size : sizeof(attr);
+            attr.policy=(uint32_t)state.policy;
+            attr.flags=state.reset_on_fork ? 1 : 0;
+            if(state.policy==KERNEL_SCHED_FIFO || state.policy==KERNEL_SCHED_RR)
+                attr.priority=(uint32_t)state.priority;
+            else if(state.policy!=KERNEL_SCHED_DEADLINE) {
+                attr.nice=state.nice;
+                attr.runtime=kernel_sched_fair_slice(&state);
+            }
             /* Linux先清扩展尾部；尾部fault时不写已知字段。任务快照已释放身份锁。 */
             const uint64_t zeros[8]={0};
             struct kernel_mm *mm;
@@ -157,14 +157,14 @@ enum kernel_syscall_status syscall_handle_sched(
         }
     } else if (nr==120 || nr==121 || nr==127) {
         if (nr==121 && !request->arguments[1]) result=-KERNEL_EINVAL;
-        else result=kernel_task_sched_get(caller,pid,&state);
+        else result=kernel_task_sched_get(caller,pid,&state,NULL);
         if (!result) {
             if (nr==120) result=state.policy |
                 (state.reset_on_fork ? KERNEL_SCHED_RESET_ON_FORK : 0);
             else if (nr==121) result=sched_copy(caller,request->arguments[1],
                                                &state.priority,sizeof(state.priority),1);
             else {
-                uint64_t ns=state.policy==KERNEL_SCHED_FIFO ? 0 :
+                uint64_t ns=state.policy==KERNEL_SCHED_FIFO || state.policy==KERNEL_SCHED_DEADLINE ? 0 :
                     state.policy==KERNEL_SCHED_RR ? kernel_sched_rr_slice_ns() :
                         kernel_sched_fair_slice(&state);
                 struct { int64_t sec,nsec; } interval={
