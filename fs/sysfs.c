@@ -1,10 +1,12 @@
 #include "bpf_fs.h"
+#include <arch/mmu.h>
 #include <kernel/block.h>
 #include <kernel/bpf.h>
 #include <kernel/cpu.h>
 #include <arch/smp.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
+#include <kernel/hugetlb.h>
 #include <string.h>
 static char *number(char *out,uint64_t n)
 {char digits[20];unsigned count=0;do{digits[count++]=(char)('0'+n%10);n/=10;}while(n);while(count)*out++=digits[--count];return out;}
@@ -44,8 +46,43 @@ static int block_stat_snapshot(uint64_t device, uint64_t generation, struct kern
     return 0;
 }
 
+enum huge_attribute { HUGE_TOTAL, HUGE_FREE, HUGE_RESERVED, HUGE_SURPLUS };
+
+static int huge_snapshot(uint64_t key,uint64_t generation,struct kernel_heap *heap,
+    char **buffer,size_t *length)
+{
+    (void)generation;
+    struct kernel_hstate_snapshot pool;
+    int error=kernel_hstate_default_snapshot(heap->page_allocator,&pool);
+    if(error)return error;
+    const uint64_t counts[]={pool.total,pool.free,pool.reserved,pool.surplus};
+    char *data;
+    if(kernel_heap_allocate(heap,21,(void **)&data))return -KERNEL_ENOMEM;
+    char *end=number(data,counts[key]);
+    *end++='\n';
+    *buffer=data;
+    *length=(size_t)(end-data);
+    return 0;
+}
+
+static int huge_store(struct kernel_heap *heap,const char *data,size_t length)
+{
+    if(data[length-1]=='\n')length--;
+    size_t i=length && data[0]=='+';
+    if(i==length)return -KERNEL_EINVAL;
+    uint64_t pages=0;
+    for(;i<length;i++) {
+        unsigned digit=(unsigned char)data[i]-'0';
+        if(digit>9)return -KERNEL_EINVAL;
+        if(pages>(UINT64_MAX-digit)/10)return -KERNEL_ERANGE;
+        pages=pages*10+digit;
+    }
+    return kernel_hstate_set_default_pool(heap,pages);
+}
+
 static int mount_block_snapshot(struct kernel_heap *heap,uint64_t flags,
     const struct bpf_fs_entry *base,size_t base_count,uint64_t block_inode,
+    const struct bpf_fs_attribute *base_attributes,size_t base_attribute_count,
     struct kernel_vfs_mount **out)
 {
     struct kernel_block_device **devices=NULL;
@@ -59,20 +96,22 @@ static int mount_block_snapshot(struct kernel_heap *heap,uint64_t flags,
     }
     if (result || !count) {
         if (devices) kernel_heap_release(heap,devices);
-        return result ? result : bpf_metadata_mount(heap,flags,0x62656572,base,base_count,out);
+        return result ? result : bpf_metadata_mount_attributes(heap,flags,0x62656572,
+            base,base_count,base_attributes,base_attribute_count,out);
     }
 
     struct bpf_fs_entry *entries=NULL;
     struct bpf_fs_attribute *attributes=NULL;
     struct sysfs_block_data *data=NULL;
-    size_t used=base_count, attribute_count=0;
+    size_t used=base_count, attribute_count=base_attribute_count;
     if (count>(SIZE_MAX-base_count)/4 ||
         kernel_heap_allocate_zeroed(heap,base_count+count*4,sizeof(*entries),(void **)&entries) ||
         kernel_heap_allocate_zeroed(heap,count,sizeof(*data),(void **)&data) ||
-        kernel_heap_allocate_zeroed(heap,count,sizeof(*attributes),(void **)&attributes))
+        kernel_heap_allocate_zeroed(heap,count+base_attribute_count,sizeof(*attributes),(void **)&attributes))
         result=-KERNEL_ENOMEM;
     if (!result) {
         memcpy(entries,base,base_count*sizeof(*entries));
+        memcpy(attributes,base_attributes,base_attribute_count*sizeof(*attributes));
         for (size_t i=0;i<count;i++) {
             const struct kernel_block_device *device=devices[i];
             struct sysfs_block_data *disk=&data[i];
@@ -102,7 +141,8 @@ static int mount_block_snapshot(struct kernel_heap *heap,uint64_t flags,
             }
             if (data[i].inode)
                 attributes[attribute_count++]=(struct bpf_fs_attribute){
-                    data[i].inode,"stat",device->device_number,device->registration_generation,block_stat_snapshot
+                    .parent=data[i].inode,.name="stat",.key=device->device_number,
+                    .generation=device->registration_generation,.snapshot=block_stat_snapshot,
                 };
         }
     }
@@ -132,17 +172,32 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
     }
     *o++='\n';uint32_t size;const void *btf=kernel_bpf_kernel_btf(&size);
     if(!btf)return -KERNEL_ENOENT;
+    char huge_name[sizeof("hugepages-")+20+sizeof("kB")];
+    memcpy(huge_name,"hugepages-",sizeof("hugepages-")-1);
+    char *huge_end=number(huge_name+sizeof("hugepages-")-1,ARCH_MMU_HUGE_SIZE/1024);
+    memcpy(huge_end,"kB",sizeof("kB"));
+    enum { SYSFS_MM_INODE=13, SYSFS_HUGEPAGES_INODE, SYSFS_HUGE_SIZE_INODE };
 #define DIR(p,n) {p,n,0,0,KERNEL_VFS_S_IFDIR|0555}
 #define FILE(p,n,d,s) {p,n,d,s,KERNEL_VFS_S_IFREG|0444}
     const struct bpf_fs_entry entries[]={
         DIR(1,"devices"),DIR(2,"system"),DIR(3,"cpu"),
         FILE(4,"possible",possible,(size_t)(p-possible)),FILE(4,"online",online,(size_t)(o-online)),
         DIR(1,"kernel"),DIR(7,"btf"),{8,"vmlinux",btf,size,KERNEL_VFS_S_IFREG|0444},
-        DIR(1,"fs"),DIR(10,"bpf"),DIR(7,"tracing"),DIR(1,"block"),
+        DIR(1,"fs"),DIR(10,"bpf"),DIR(7,"tracing"),
+        DIR(7,"mm"),DIR(SYSFS_MM_INODE,"hugepages"),DIR(SYSFS_HUGEPAGES_INODE,huge_name),
+        DIR(1,"block"),
+    };
+    const struct bpf_fs_attribute attributes[]={
+        {.parent=SYSFS_HUGE_SIZE_INODE,.name="nr_hugepages",.key=HUGE_TOTAL,
+            .snapshot=huge_snapshot,.store=huge_store},
+        {.parent=SYSFS_HUGE_SIZE_INODE,.name="free_hugepages",.key=HUGE_FREE,.snapshot=huge_snapshot},
+        {.parent=SYSFS_HUGE_SIZE_INODE,.name="resv_hugepages",.key=HUGE_RESERVED,.snapshot=huge_snapshot},
+        {.parent=SYSFS_HUGE_SIZE_INODE,.name="surplus_hugepages",.key=HUGE_SURPLUS,.snapshot=huge_snapshot},
     };
 #undef DIR
 #undef FILE
     size_t base_count=sizeof(entries)/sizeof(entries[0]);
     /* The root is inode 1. The last base entry owns the block directory. */
-    return mount_block_snapshot(heap,flags,entries,base_count,base_count+1,out);
+    return mount_block_snapshot(heap,flags,entries,base_count,base_count+1,
+        attributes,sizeof(attributes)/sizeof(attributes[0]),out);
 }

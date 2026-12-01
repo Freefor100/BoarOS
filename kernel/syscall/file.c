@@ -351,10 +351,10 @@ enum kernel_syscall_status syscall_handle_readlinkat(
     }
     if (task_status != KERNEL_TASK_STATUS_OK ||
         kernel_files_readlinkat(files, fs, mm,
-                                (int64_t)request->arguments[0],
+                                (int32_t)request->arguments[0],
                                 request->arguments[1],
                                 request->arguments[2],
-                                request->arguments[3],
+                                (int32_t)request->arguments[3],
                                 &linux_result) != KERNEL_FILES_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;

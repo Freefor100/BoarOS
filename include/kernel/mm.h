@@ -26,6 +26,8 @@ struct kernel_futex_key;
 #define KERNEL_MM_MAP_FIXED_NOREPLACE (UINT32_C(1) << 1U)
 #define KERNEL_MM_MAP_SHARED (UINT32_C(1) << 2U)
 #define KERNEL_MM_MAP_GROWSDOWN (UINT32_C(1) << 4U)
+#define KERNEL_MM_MAP_NO_MAYWRITE (UINT32_C(1) << 5U)
+#define KERNEL_MM_MAP_NO_MAYEXEC (UINT32_C(1) << 6U)
 #define KERNEL_MM_MAP_LOCKED (UINT32_C(1) << 3U)
 
 enum kernel_mm_status {

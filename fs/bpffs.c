@@ -20,6 +20,7 @@ struct bpf_inode {
     struct kernel_memory_object *memory;
     uint64_t attribute_key, attribute_generation;
     int (*attribute_snapshot)(uint64_t, uint64_t, struct kernel_heap *, char **, size_t *);
+    int (*attribute_store)(struct kernel_heap *, const char *, size_t);
 };
 struct bpf_fs {
     struct kernel_vfs_mount mount;
@@ -75,6 +76,7 @@ static int add_node(struct bpf_fs *f,uint64_t parent,const char *name,uint32_t m
         n->attribute_key = attribute->key;
         n->attribute_generation = attribute->generation;
         n->attribute_snapshot = attribute->snapshot;
+        n->attribute_store = attribute->store;
     }
     if(object)bpf_object_get(object);
     struct bpf_inode *p=inode(f,parent);
@@ -99,6 +101,7 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
     node->size=n->stat.size;node->max_size=n->stat.size;node->memory=n->memory;
     if(n->memory)node->file_seals=KERNEL_SEAL_SEAL|KERNEL_SEAL_SHRINK|KERNEL_SEAL_GROW|KERNEL_SEAL_WRITE;
     if(n->object)node->generated_control=KERNEL_VFS_CONTROL_READ|KERNEL_VFS_CONTROL_WRITE;
+    if(n->attribute_store)node->generated_control=KERNEL_VFS_CONTROL_WRITE;
     KERNEL_RAW_SCOPE(guard,&fs(i)->lock);n->references++;
     kernel_raw_lock_release(&guard);
     return kernel_vfs_publish_node(m,node,file,0);
@@ -224,8 +227,21 @@ static int check_domain(const struct kernel_vfs_node *node,const struct kernel_h
     return n->stat.ino!=node->inode || n->memory!=node->memory ||
         kernel_memory_object_check_domain(n->memory,heap,allocator)?-KERNEL_EINVAL:0;
 }
-static int pin_control(struct kernel_vfs_node *n,void *context,int write,uint64_t *offset,char *bytes,size_t size,size_t *count)
-{(void)n;(void)context;(void)write;(void)offset;(void)bytes;(void)size;*count=0;return -KERNEL_EINVAL;}
+static int metadata_control(struct kernel_vfs_node *node,void *context,int write,
+    uint64_t *offset,char *bytes,size_t size,size_t *count)
+{
+    (void)context;
+    const struct bpf_inode *n=node->backend_data;
+    *count=0;
+    if(!write || !n->attribute_store) return -KERNEL_EINVAL;
+    if(!size) return 0;
+    int error=n->attribute_store(node->instance->heap,bytes,size);
+    if(!error) {
+        *count=size;
+        *offset+=size;
+    }
+    return error;
+}
 
 static int is_attribute(const struct kernel_vfs_node *node)
 { return node && ((const struct bpf_inode *)node->backend_data)->attribute_snapshot != NULL; }
@@ -249,7 +265,7 @@ static int unmount(struct kernel_vfs_mount *m)
 }
 static struct kernel_vfs_backend bpf_ops={
     .read_execution=KERNEL_VFS_EXECUTION_CALLER,.file_operation_execution=KERNEL_VFS_EXECUTION_CALLER,.namespace_execution=KERNEL_VFS_EXECUTION_CALLER,
-    .check_domain=check_domain,.control=pin_control,.snapshot=snapshot_attribute,.is_generated=is_attribute,
+    .check_domain=check_domain,.control=metadata_control,.snapshot=snapshot_attribute,.is_generated=is_attribute,
     .error=error,.root=root,.lookup=lookup,.open=open_inode,.close_node=close_node,
     .mkdir=mkdir_inode,.unlink=unlink_inode,.rmdir=rmdir_inode,.rename=rename_inode,
     .stat=stat_inode,.statfs=statfs_inode,.set_mode=set_mode,.set_owner=set_owner,.set_times=set_times,
@@ -270,7 +286,8 @@ int bpf_metadata_mount_attributes(struct kernel_heap *h,uint64_t flags,uint64_t 
     r=add(f,1,"",KERNEL_VFS_S_IFDIR|(magic==BPF_FS_MAGIC?01777:0555),0,0,0);
     for(size_t j=0;!r&&j<count;j++)r=add(f,entries[j].parent,entries[j].name,entries[j].mode,0,entries[j].data,entries[j].size);
     for (size_t j = 0; !r && j < attributes; j++)
-        r = add_node(f, attrs[j].parent, attrs[j].name, KERNEL_VFS_S_IFREG|0444, NULL, NULL, 0, &attrs[j]);
+        r = add_node(f, attrs[j].parent, attrs[j].name,
+            KERNEL_VFS_S_IFREG | (attrs[j].store ? 0644 : 0444), NULL, NULL, 0, &attrs[j]);
     if(r){unmount(&f->mount);return r;}
     kernel_vfs_mount_initialize(&f->mount);*out=&f->mount;return 0;
 }

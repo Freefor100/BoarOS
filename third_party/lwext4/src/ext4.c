@@ -1029,6 +1029,7 @@ static bool ext4_relatime_expired(struct ext4_inode_ref *ref, struct ext4_timest
         ext4_time_compare(ctime, atime) >= 0 || now.seconds - atime.seconds >= 86400;
 }
 
+#define EXT4_TIME_CREATION 32U
 static unsigned ext4_store_current_times(struct ext4_mountpoint *mp,
     struct ext4_inode_ref *ref, unsigned fields)
 {
@@ -1047,6 +1048,9 @@ static unsigned ext4_store_current_times(struct ext4_mountpoint *mp,
     if (fields & EXT4_TIME_CTIME)
         ext4_time_store(ref, offsetof(struct ext4_inode, change_inode_time),
                         offsetof(struct ext4_inode, ctime_extra), now);
+    if ((fields & EXT4_TIME_CREATION) && ext4_time_has_extra(ref,offsetof(struct ext4_inode,crtime)))
+        ext4_time_store(ref,offsetof(struct ext4_inode,crtime),
+                        offsetof(struct ext4_inode,crtime_extra),now);
     return fields;
 }
 
@@ -1060,7 +1064,8 @@ static void ext4_initialize_inode_times(struct ext4_mountpoint *mp,struct ext4_i
 {
     /* The caller will publish the newly allocated inode and its initial
      * attributes together. There is no live timestamp owner yet. */
-    (void)ext4_store_current_times(mp,ref,EXT4_TIME_ATIME | EXT4_TIME_MTIME | EXT4_TIME_CTIME);
+    (void)ext4_store_current_times(mp,ref,EXT4_TIME_ATIME | EXT4_TIME_MTIME | EXT4_TIME_CTIME |
+                                  EXT4_TIME_CREATION);
 }
 
 static int ext4_touch_create_parent(struct ext4_mountpoint *mp,

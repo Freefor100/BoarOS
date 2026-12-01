@@ -150,8 +150,11 @@ struct kernel_vfs_stat {
     struct kernel_vfs_timespec atime;
     struct kernel_vfs_timespec mtime;
     struct kernel_vfs_timespec ctime;
+    struct kernel_vfs_timespec btime;
+    uint32_t statx_mask;
 };
 
+#define KERNEL_VFS_STATX_BTIME UINT32_C(0x0800)
 #define KERNEL_VFS_STATX_MNT_ID UINT32_C(0x1000)
 #define KERNEL_VFS_STATX_DIOALIGN UINT32_C(0x2000)
 #define KERNEL_VFS_STATX_MNT_ID_UNIQUE UINT32_C(0x4000)

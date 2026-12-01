@@ -1,10 +1,12 @@
 #include <kernel/hugetlb.h>
+#include <arch/mmu.h>
 #include <kernel/avl.h>
 #include <kernel/physical_page.h>
 #include <kernel/heap.h>
 #include <kernel/page.h>
 #include <kernel/sync.h>
 #include <kernel/irq.h>
+#include <kernel/errno.h>
 #include <string.h>
 #include <stddef.h>
 
@@ -322,6 +324,31 @@ void kernel_hstate_snapshot(struct kernel_hstate *h,struct kernel_hstate_snapsho
     KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
     uint64_t persistent=h->total<h->target?h->total:h->target;
     *out=(struct kernel_hstate_snapshot){h->total,h->free,h->reserved,h->maps,persistent,h->total-persistent,h->order};
+}
+
+int kernel_hstate_default_snapshot(struct physical_page_allocator *allocator,
+    struct kernel_hstate_snapshot *snapshot)
+{
+    *snapshot=(struct kernel_hstate_snapshot){.order=ARCH_MMU_HUGE_ORDER};
+    struct kernel_hstate *state=NULL;
+    enum kernel_hugetlb_status status=kernel_hstate_get(allocator,&state);
+    if(status==KERNEL_HUGETLB_NOT_FOUND)return 0;
+    if(status)return -KERNEL_EIO;
+    kernel_hstate_snapshot(state,snapshot);
+    kernel_hstate_put(state);
+    return 0;
+}
+
+int kernel_hstate_set_default_pool(struct kernel_heap *heap,uint64_t pages)
+{
+    struct kernel_hstate *state=NULL;
+    enum kernel_hugetlb_status status=kernel_hstate_get_or_create(heap,heap->page_allocator,
+        ARCH_MMU_HUGE_ORDER,&state);
+    if(status)return status==KERNEL_HUGETLB_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
+    status=kernel_hstate_resize(state,pages);
+    kernel_hstate_put(state);
+    /* Fragmentation can limit growth. The next read reports the attained count. */
+    return status==KERNEL_HUGETLB_OK || status==KERNEL_HUGETLB_NO_MEMORY?0:-KERNEL_EINVAL;
 }
 
 enum kernel_hugetlb_status kernel_hugetlb_subpool_create(struct kernel_hstate *h,
