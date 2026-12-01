@@ -13,6 +13,8 @@ static _Thread_local struct kernel_rwlock *target_lock;
 static _Thread_local unsigned target_locks, pinned_resize;
 static struct kernel_vfs_node *target_read;
 static unsigned target_reads;
+static bool fail_target_read;
+static unsigned pause_target_read, target_read_entered, resume_target_read;
 static unsigned source_pin_entered,source_editor_done,source_pin_armed,source_editor_parked;
 
 enum kernel_uaccess_status __wrap_kernel_uaccess_pin_user_page(struct kernel_mm *space,uint64_t address,
@@ -43,7 +45,14 @@ int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *,struct file_read
 int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,struct file_read_span *spans,size_t count,
     struct file_read_workspace *workspace,const struct file_read_completion *completion)
 {
-    if(node==target_read)target_reads++;
+    if (node==target_read) {
+        target_reads++;
+        if (fail_target_read) return -KERNEL_EIO;
+        if (__atomic_exchange_n(&pause_target_read,0,__ATOMIC_ACQ_REL)) {
+            __atomic_store_n(&target_read_entered,1,__ATOMIC_RELEASE);
+            while (!__atomic_load_n(&resume_target_read,__ATOMIC_ACQUIRE)) sched_yield();
+        }
+    }
     return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace,completion);
 }
 
@@ -225,6 +234,87 @@ static void pinned_resize_busy(struct kernel_heap *heap,struct kernel_vfs_mount 
     puts("PASS resize busy while pinned: no wait registration and no retained source or target borrow");
 }
 
+static void *read_after_block_overwrite(void *arg)
+{
+    mm_test_attach(3);
+    mm_test_activate_task();
+    size_t done;
+    assert(!kernel_open_file_pread(arg,0,actual,BOAROS_PAGE_SIZE,&done) && done==BOAROS_PAGE_SIZE);
+    mm_test_finish();
+    return NULL;
+}
+
+static void cold_block_overwrite(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
+    struct kernel_page_cache *cache)
+{
+    if (BOAROS_PAGE_SIZE<=4096) return;
+    struct kernel_files local={0};
+    struct kernel_open_file_description *file=target_file(heap,mount,&local,"/cold-block-overwrite");
+    struct kernel_vfs_node *node=kernel_open_file_node(file);
+    assert(node->instance->writeback_block_size<BOAROS_PAGE_SIZE);
+    const size_t half=BOAROS_PAGE_SIZE/2;
+    size_t done;
+    memset(expected,0x31,BOAROS_PAGE_SIZE);
+    assert(!kernel_vfs_pwrite(&file->file,0,expected,BOAROS_PAGE_SIZE,&done) && done==BOAROS_PAGE_SIZE);
+    uint64_t observed=kernel_vfs_error_sequence(&file->file);
+    assert(!kernel_vfs_sync(&file->file,0,&observed));
+    assert(!kernel_page_cache_invalidate_node(cache,node));
+
+    memset(expected,0x62,half);
+    target_read=node;
+    target_reads=0;
+    fail_target_read=true;
+    assert(!kernel_vfs_pwrite(&file->file,0,expected,half,&done) && done==half);
+    assert(!target_reads);
+    assert(kernel_open_file_pread(file,0,actual,BOAROS_PAGE_SIZE,&done)==-KERNEL_EIO && !done);
+    assert(target_reads==1);
+    fail_target_read=false;
+
+    __atomic_store_n(&pause_target_read,1,__ATOMIC_RELEASE);
+    pthread_t reader;
+    assert(!pthread_create(&reader,NULL,read_after_block_overwrite,file));
+    uint64_t deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
+    while (!__atomic_load_n(&target_read_entered,__ATOMIC_ACQUIRE) && kernel_time_monotonic_ns()<deadline)
+        sched_yield();
+    assert(__atomic_load_n(&target_read_entered,__ATOMIC_ACQUIRE));
+    /* A blocked read of the old half must leave the dirty half writable. */
+    assert(!kernel_page_cache_writeback(cache,node));
+    __atomic_store_n(&resume_target_read,1,__ATOMIC_RELEASE);
+    assert(!pthread_join(reader,NULL));
+    assert(!memcmp(actual,expected,BOAROS_PAGE_SIZE) && target_reads==2);
+    assert(!kernel_vfs_sync(&file->file,0,&observed));
+    assert(!kernel_page_cache_invalidate_node(cache,node));
+
+    memset(expected,0x83,BOAROS_PAGE_SIZE);
+    fail_target_read=true;
+    target_reads=0;
+    assert(!kernel_vfs_pwrite(&file->file,half,expected+half,half,&done) && done==half);
+    assert(!kernel_vfs_pwrite(&file->file,0,expected,half,&done) && done==half);
+    assert(!kernel_open_file_pread(file,0,actual,BOAROS_PAGE_SIZE,&done) && done==BOAROS_PAGE_SIZE);
+    assert(!memcmp(actual,expected,done) && !target_reads);
+    fail_target_read=false;
+    target_read=NULL;
+    assert(!kernel_vfs_sync(&file->file,0,&observed));
+    assert(!kernel_page_cache_invalidate_node(cache,node));
+    target_contents(file,BOAROS_PAGE_SIZE);
+
+    assert(!kernel_page_cache_invalidate_node(cache,node));
+    memset(expected+half,0x9c,half);
+    assert(!kernel_vfs_pwrite(&file->file,half,expected+half,half,&done) && done==half);
+    assert(!kernel_vfs_ftruncate(&file->file,half+1) &&
+        !kernel_vfs_ftruncate(&file->file,BOAROS_PAGE_SIZE));
+    memset(expected+half+1,0,half-1);
+    struct kernel_open_file_description *mapping_file=file;
+    assert(!kernel_open_file_acquire(file));
+    uint64_t mapping;
+    assert(!kernel_mm_mmap_file_private(&mm,&mapping_file,0x700000,BOAROS_PAGE_SIZE,0,
+        KERNEL_MM_READ,KERNEL_MM_MAP_FIXED_NOREPLACE,&mapping));
+    assert(!kernel_copy_from_user(&mm,actual,mapping,BOAROS_PAGE_SIZE,&done) && done==BOAROS_PAGE_SIZE);
+    assert(!memcmp(actual,expected,done) && !kernel_mm_munmap(&mm,mapping,BOAROS_PAGE_SIZE));
+    assert(!kernel_files_release(&local) && !kernel_vfs_unlink(mount,"/cold-block-overwrite"));
+    puts("PASS cold block overwrite, read-error retry, concurrent writeback, truncate and mapped contents");
+}
+
 int main(int argc,char **argv)
 {
     assert(argc==2);setvbuf(stdout,NULL,_IONBF,0);mm_test_attach(0);mm_test_activate_task();
@@ -240,6 +330,8 @@ int main(int argc,char **argv)
     assert(!kernel_mm_mmap_anonymous(&mm,0x100000,2*BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE,KERNEL_MM_MAP_FIXED_NOREPLACE,&address));
     assert(!kernel_mm_mmap_anonymous(&mm,0x200000,4*BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE,KERNEL_MM_MAP_FIXED_NOREPLACE,&address));
     assert(!kernel_mm_mmap_anonymous(&mm,SOURCE_ADDRESS,4*BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE,KERNEL_MM_MAP_FIXED_NOREPLACE,&address));
+    bool cold_blocks_only=getenv("FILE_IO_COLD_BLOCKS_ONLY")!=NULL;
+    if (!cold_blocks_only) {
     for(size_t i=0;i<sizeof(expected);i++)expected[i]=(unsigned char)(i*13+i/31);
     struct kernel_vfs_mount *memory=NULL;assert(!kernel_tmpfs_create(&heap,0,"",&memory));
     complete_target_pages(&heap,memory,NULL,0);complete_target_pages(&heap,memory,NULL,1);
@@ -247,18 +339,22 @@ int main(int argc,char **argv)
     scattered_sources(&heap,memory,NULL,0);scattered_sources(&heap,memory,NULL,1);
     mapped_source_overlap(&heap,memory);source_editor_prefix(&heap,memory,NULL);write_page_fragments(&heap,memory);
     assert(!kernel_vfs_unmount(memory));
+    }
     image=open(argv[1],O_RDWR);assert(image>=0);struct stat info;assert(!fstat(image,&info));
     struct kernel_page_cache cache={0};assert(!kernel_page_cache_init(&cache,&heap,&pages));
     struct kernel_block_device disk={.read=read_image,.write=write_image,.flush=flush_image,.capacity_bytes=info.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
     assert(!kernel_block_register(&disk,KERNEL_BLOCK_DEVICE_NUMBER(108)));
     struct kernel_vfs_mount mount={0};assert(!kernel_vfs_mount_ext4(&mount,&disk,&backend_heap,&cache,0));
     assert(!kernel_vfs_start_journal_worker(&mount));
+    if (!cold_blocks_only) {
     complete_target_pages(&heap,&mount,&cache,0);complete_target_pages(&heap,&mount,&cache,1);
     source_fault_prefix(&heap,&mount,&cache,0);source_fault_prefix(&heap,&mount,&cache,1);
     scattered_sources(&heap,&mount,&cache,0);scattered_sources(&heap,&mount,&cache,1);
     mapped_source_overlap(&heap,&mount);
     source_editor_prefix(&heap,&mount,&cache);
     write_page_fragments(&heap,&mount);pinned_resize_busy(&heap,&mount,&cache);
+    }
+    cold_block_overwrite(&heap,&mount,&cache);
     assert(!kernel_vfs_unmount(&mount) && !kernel_page_cache_destroy(&cache) && !kernel_block_unregister(&disk));
     mm_test_context=0;assert(!kernel_mm_release(&mm) && !physical_page_release(&pages,kernel.root_address));mm_test_finish();
     assert(physical_page_available(&pages)==available && physical_page_available(&backend_pages)==backend_available);
