@@ -31,8 +31,14 @@ struct kernel_sched_node *kernel_sched_fair_pick_cpu(const struct kernel_sched_r
 void kernel_sched_enqueue(struct kernel_sched_runqueue *queue,
     struct kernel_sched_node *node,void *owner,unsigned priority,int at_head)
 {
-    if(!queue||!node||node->queued||!owner||priority>99)__builtin_trap();
+    if(!queue||!node||node->queued||!owner||priority>KERNEL_SCHED_DL_THROTTLED)__builtin_trap();
     node->owner=owner;node->priority=priority;node->queued=1;queue->count++;
+    if(priority>=KERNEL_SCHED_DL_READY) {
+        struct kernel_avl_node **tree=priority==KERNEL_SCHED_DL_READY ? &queue->dl_ready : &queue->dl_throttled;
+        node->fair.left=node->fair.right=0;node->fair.height=1;
+        *tree=kernel_avl_insert_node(*tree,&node->fair);
+        return;
+    }
     if(!priority) {
         node->fair.left=node->fair.right=0;node->fair.height=1;
 #if BOAROS_MAX_CPUS > 1
@@ -63,7 +69,11 @@ void kernel_sched_dequeue(struct kernel_sched_runqueue *queue,struct kernel_sche
     if(!queue||!node||!node->queued||!queue->count)__builtin_trap();
     queue->count--;
     unsigned p=node->priority;
-    if(!p) {
+    if(p>=KERNEL_SCHED_DL_READY) {
+        struct kernel_avl_node **tree=p==KERNEL_SCHED_DL_READY ? &queue->dl_ready : &queue->dl_throttled;
+        *tree=kernel_avl_remove_node(*tree,&node->fair);
+        node->fair.left=node->fair.right=0;node->fair.height=0;
+    } else if(!p) {
 #if BOAROS_MAX_CPUS > 1
         queue->fair_root=kernel_avl_remove_node_augmented(queue->fair_root,&node->fair,fair_update_affinity);
 #else
@@ -80,11 +90,21 @@ void kernel_sched_dequeue(struct kernel_sched_runqueue *queue,struct kernel_sche
     node->queued=0;
 }
 struct kernel_sched_node *kernel_sched_pick(struct kernel_sched_runqueue *q,int rt)
-{ return rt&&q->rt_first?q->rt_first:fair_node(kernel_avl_first(q->fair_root)); }
+{
+    if(q->dl_ready)return fair_node(kernel_avl_first(q->dl_ready));
+    return rt&&q->rt_first?q->rt_first:fair_node(kernel_avl_first(q->fair_root));
+}
 struct kernel_sched_node *kernel_sched_last(struct kernel_sched_runqueue *q)
-{ struct kernel_avl_node *node=kernel_avl_last(q->fair_root);return node?fair_node(node):q->rt_last; }
+{
+    struct kernel_avl_node *node=kernel_avl_last(q->fair_root);
+    return node?fair_node(node):q->rt_last?q->rt_last:fair_node(kernel_avl_last(q->dl_ready));
+}
 struct kernel_sched_node *kernel_sched_next(struct kernel_sched_runqueue *q,struct kernel_sched_node *node)
 {
+    if(node->priority==KERNEL_SCHED_DL_READY) {
+        struct kernel_avl_node *next=kernel_avl_next(q->dl_ready,&node->fair);
+        return next?fair_node(next):q->rt_first?q->rt_first:fair_node(kernel_avl_first(q->fair_root));
+    }
     if(node->priority)return node->next?node->next:fair_node(kernel_avl_first(q->fair_root));
     return fair_node(kernel_avl_next(q->fair_root,&node->fair));
 }

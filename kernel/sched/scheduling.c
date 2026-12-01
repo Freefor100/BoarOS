@@ -4,11 +4,13 @@
 #include <kernel/event_fd.h>
 #include <kernel/tty_task.h>
 #include <arch/timer.h>
+#include <arch/smp.h>
 #include <kernel/errno.h>
 #include <kernel/irq.h>
 #include <kernel/time.h>
 #include <kernel/tick.h>
 
+#define DL_BW_ONE (1U<<20)
 #if BOAROS_USER_SMP
 #define FAIR_BALANCE_NS UINT64_C(20000000)
 #define FAIR_BALANCE_BATCH 8
@@ -55,6 +57,94 @@ static struct kernel_sched_runqueue *cpu_queue(struct kernel_cpu *cpu)
 #else
     (void)cpu;return &scheduler.runqueue;
 #endif
+}
+
+static uint32_t dl_limit(uint64_t period,int64_t runtime)
+{ return runtime<0 ? DL_BW_ONE : (uint64_t)runtime*DL_BW_ONE/period; }
+
+static struct kernel_cpu *dl_select_home(const struct kernel_task *task,
+    uint32_t mask,uint32_t bandwidth)
+{
+    const struct kernel_rt_configuration *rt=&scheduler.rt_configuration;
+    uint32_t limit=dl_limit(rt->period_ns,rt->runtime_ns);
+    struct kernel_cpu *home=NULL;
+    uint32_t best=UINT32_MAX;
+    for(struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next) {
+#if BOAROS_USER_SMP
+        if(!(mask&(1U<<cpu->logical_id)) || !kernel_cpu_online(cpu))continue;
+#else
+        (void)mask;
+        if(cpu!=kernel_cpu_current())continue;
+#endif
+        uint32_t used=cpu_queue(cpu)->dl_reserved;
+        if(task->sched_deadline && task->sched_deadline->home==cpu)
+            used-=task->sched_deadline->reservation;
+        if(used+bandwidth<=limit &&
+           (used<best || (used==best && cpu==task->cpu))) {home=cpu;best=used;}
+    }
+    return home;
+}
+
+/* The ready node is in exactly one of the two deadline trees. Sleeping
+ * tasks need no replenishment event until they become runnable again. */
+static uint64_t dl_replenishment(const struct kernel_sched_deadline *dl)
+{ return dl->absolute + (dl->period-dl->deadline); }
+
+static void dl_activate(struct kernel_sched_deadline *dl,uint64_t now)
+{
+    if(!dl->remaining && dl->absolute && now<dl_replenishment(dl))return;
+    if(!dl->remaining || (dl->dormant && (now>=dl->absolute ||
+        (__uint128_t)dl->remaining*dl->deadline > (__uint128_t)(dl->absolute-now)*dl->runtime))) {
+        dl->absolute=now+dl->deadline;
+        dl->remaining=dl->runtime;
+    }
+    dl->dormant=0;
+}
+
+static void dl_enqueue(struct kernel_sched_runqueue *queue,struct kernel_task *task,uint64_t now)
+{
+    struct kernel_sched_deadline *dl=task->sched_deadline;
+    dl_activate(dl,now);
+    int runnable=dl->remaining || __atomic_load_n(&task->terminate_requested,__ATOMIC_RELAXED);
+    task->ready_node.fair.key=runnable ? dl->absolute : dl_replenishment(dl);
+    kernel_sched_enqueue(queue,&task->ready_node,task,
+        runnable?KERNEL_SCHED_DL_READY:KERNEL_SCHED_DL_THROTTLED,0);
+}
+
+static void dl_replenish(struct kernel_sched_runqueue *queue,uint64_t now)
+{
+    while(queue->dl_throttled) {
+        struct kernel_avl_node *first=kernel_avl_first(queue->dl_throttled);
+        if(first->key>now)break;
+        struct kernel_sched_node *node=(void *)first;
+        struct kernel_task *task=node->owner;
+        struct kernel_sched_deadline *dl=task->sched_deadline;
+        uint64_t next=first->key;
+        kernel_sched_dequeue(queue,node);
+        dl->absolute=(now-next>=dl->period?now:next)+dl->deadline;
+        dl->remaining=dl->runtime;
+        dl->dormant=0;
+        node->fair.key=dl->absolute;
+        kernel_sched_enqueue(queue,node,task,KERNEL_SCHED_DL_READY,0);
+    }
+}
+
+void scheduler_dl_exit_locked(struct kernel_task *task)
+{
+    struct kernel_sched_deadline *dl=task->sched_deadline;
+    if(!dl->reservation)return;
+    KERNEL_RUN_SET(runs);
+    cpu_queue(dl->home)->dl_reserved-=dl->reservation;
+    dl->reservation=0;
+}
+
+void scheduler_dl_terminate_locked(struct kernel_task *task)
+{
+    KERNEL_RUN_SET(runs);
+    if(task->ready_node.queued && task->ready_node.priority==KERNEL_SCHED_DL_THROTTLED) {
+        ready_remove_locked(task);
+        ready_enqueue_locked(task,0);
+    }
 }
 
 #define READY_WAIT_NS (2 * KERNEL_SCHED_WAKE_NS)
@@ -168,6 +258,7 @@ static struct kernel_task *ready_wait_pick(struct kernel_cpu *cpu,struct kernel_
 
 static void fair_place(struct kernel_task *task,struct kernel_cpu *cpu)
 {
+    if(task->sched_deadline)return;
     struct kernel_sched_runqueue *queue=cpu_queue(cpu);
     uint64_t credit=KERNEL_SCHED_FAIR_NS;
     if (task->fair_sleep_floor) {
@@ -198,7 +289,7 @@ static int fair_preempts(const struct kernel_task *task,const struct kernel_task
 
 static int is_rt(const struct kernel_task *task)
 {
-    return task && !task->idle && task->scheduling.priority != 0;
+    return task && !task->idle && (unsigned)(task->scheduling.priority-1)<99;
 }
 
 #if BOAROS_MAX_CPUS > 1
@@ -295,6 +386,7 @@ static uint32_t effective_cpu_mask(const struct kernel_task *task)
 #if BOAROS_USER_SMP
     if (task->arch.user_mode && task->user_service) return 1;
 #endif
+    if(task->sched_deadline)return 1U<<task->sched_deadline->home->logical_id;
 #if BOAROS_USER_SMP
     if (task->reservation_node.queued) return 1U << task->reservation_cpu->logical_id;
 #endif
@@ -587,6 +679,7 @@ static void account_cpu(struct kernel_cpu *cpu, uint64_t now)
         kernel_sched_policy_charge(&task->scheduling,delta);
     }
     kernel_rt_bandwidth_account(&cpu->rt_bandwidth, now, is_rt(cpu->current));
+    if(cpu_queue(cpu)->dl_throttled)dl_replenish(cpu_queue(cpu),now);
 }
 
 void scheduler_account_runtime_locked(void)
@@ -900,19 +993,14 @@ struct kernel_task *ready_best_locked(void)
     KERNEL_RUN_SET(runs);
     struct kernel_cpu *cpu=kernel_cpu_current();
     int eligible=rt_eligible(cpu);
+    struct kernel_sched_node *node=kernel_sched_pick(cpu_queue(cpu),eligible);
+    if(node && node->priority==KERNEL_SCHED_DL_READY)return node->owner;
 #if BOAROS_USER_SMP
     if (!cpu->logical_id) {
         struct kernel_sched_node *service=kernel_sched_pick(&scheduler.rt_services,eligible);
         if (service) return service->owner;
     }
 #endif
-    struct kernel_sched_node *node=kernel_sched_pick(
-#if BOAROS_MAX_CPUS > 1
-        &cpu->runqueue,
-#else
-        &scheduler.runqueue,
-#endif
-        eligible);
 #if BOAROS_USER_SMP
     if (node && user_reserved_out_locked(cpu,node->owner)) {
         struct kernel_sched_node *reservation=kernel_sched_pick(&cpu->user_reservations,eligible);
@@ -941,6 +1029,16 @@ static void ready_remove_owned(struct kernel_task *task)
 void ready_remove_locked(struct kernel_task *task)
 #endif
 {
+    if(task->sched_deadline) {
+#if BOAROS_MAX_CPUS > 1
+        struct kernel_cpu *owner=task->ready_cpu;
+        task->ready_cpu=NULL;
+#else
+        struct kernel_cpu *owner=kernel_cpu_current();
+#endif
+        kernel_sched_dequeue(cpu_queue(owner),&task->ready_node);
+        return;
+    }
 #if BOAROS_MAX_CPUS > 1
     if (!task->ready_cpu || !task->ready_node.queued) __builtin_trap();
     struct kernel_cpu *owner=task->ready_cpu;
@@ -984,6 +1082,21 @@ static void ready_enqueue_at_locked(struct kernel_task *task, int flags
 #endif
     if (!task->accounted) scheduler_task_publish_locked(task);
     task->next=0;
+    if(task->sched_deadline) {
+#if BOAROS_MAX_CPUS > 1
+        target=task->sched_deadline->home;
+#if BOAROS_USER_SMP
+        if(task->user_service)target=arch_smp_cpu(0);
+#endif
+        task->ready_cpu=target;
+#else
+        struct kernel_cpu *target=kernel_cpu_current();
+#endif
+        dl_enqueue(cpu_queue(target),task,kernel_time_raw_ns());
+        /* Also publishes a newly earlier replenishment timer. */
+        kernel_cpu_request_schedule(target);
+        return;
+    }
 #if BOAROS_MAX_CPUS > 1
     if (task->ready_cpu) __builtin_trap();
     if (!target) target=ready_place_locked(task,flags);
@@ -1065,6 +1178,8 @@ static struct kernel_task *claim_next_locked(struct kernel_cpu *cpu,
         ) __builtin_trap();
     if (!next) next = cpu->idle;
     if (next == previous) return 0;
+    if(previous->sched_deadline && (previous->state==KERNEL_THREAD_STATE_BLOCKED ||
+       previous->state==KERNEL_THREAD_STATE_STOPPED))previous->sched_deadline->dormant=1;
     /* 等待通知或 SIGCONT 可在切离前把状态改回 READY。只有确实
      * 带着睡眠/停止状态离开 CPU 才结束连续 RT；迁移和节流仍是 READY。
      * DUE 只在计数非零后发布；按历史计数判断，退出 RT 或取消限额后也要清理。 */
@@ -1207,6 +1322,17 @@ static uint64_t scheduler_deadline_with_wait_locked(struct kernel_cpu *cpu,uint6
         if (!delay || balance<delay) delay=balance;
     }
 #endif
+    struct kernel_sched_runqueue *queue=cpu_queue(cpu);
+    if(cpu->current && cpu->current->sched_deadline) {
+        uint64_t remaining=cpu->current->sched_deadline->remaining;
+        if(remaining && (!delay || remaining<delay))delay=remaining;
+    }
+    if(queue->dl_throttled) {
+        uint64_t next=kernel_avl_first(queue->dl_throttled)->key;
+        uint64_t now=cpu->rt_bandwidth.last_account_ns;
+        uint64_t replenish=next>now?next-now:1;
+        if(!delay || replenish<delay)delay=replenish;
+    }
     uint64_t deadline = 0;
     if (delay && kernel_time_is_initialized()) {
         uint64_t now = cpu->rt_bandwidth.last_account_ns;
@@ -1275,7 +1401,7 @@ static int local_queue_eligible(struct kernel_cpu *cpu,struct kernel_task *curre
     return (current->idle || (scheduler_local_task(current,cpu) && !current->user_slice_expired &&
         (blocked || current->state==KERNEL_THREAD_STATE_RUNNING))) && !cpu->user_reservations.rt_first &&
         (cpu->logical_id || !scheduler.rt_services.rt_first) &&
-        !cpu->runqueue.rt_first;
+        !cpu->runqueue.rt_first && !cpu->runqueue.dl_ready && !cpu->runqueue.dl_throttled;
 }
 
 static int remote_rt_ready(const struct kernel_cpu *cpu)
@@ -1538,6 +1664,10 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
     }
 #endif
     int throttled = is_rt(current) && !rt_eligible(cpu);
+    if(current->sched_deadline && !__atomic_load_n(&current->terminate_requested,__ATOMIC_RELAXED)) {
+        if(voluntary)current->sched_deadline->remaining=0;
+        throttled=!current->sched_deadline->remaining;
+    }
     int expired = current != cpu->idle && kernel_sched_policy_expired(&current->scheduling);
 #if BOAROS_USER_SMP
     /* 片尾先归还逻辑资格，再选择同级后继，不能用旧保留者过滤掉它。 */
@@ -1551,9 +1681,11 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
     int higher = next && (ready_wait_preempts(cpu,oldest) || current == cpu->idle ||
                          next->scheduling.priority > current->scheduling.priority ||
                          fair_preempts(next,current,cpu_queue(cpu)));
-    int fair_expired=!is_rt(current) && current->scheduling.fair_slice_used>=kernel_sched_fair_slice(&current->scheduling);
+    if(next && next->sched_deadline && current->sched_deadline)
+        higher=next->sched_deadline->absolute<current->sched_deadline->absolute;
+    int fair_expired=!current->scheduling.priority && current->scheduling.fair_slice_used>=kernel_sched_fair_slice(&current->scheduling);
     if(fair_expired)current->scheduling.fair_slice_used=0;
-    int rotate=voluntary||expired||((rotate_other||fair_expired)&&!is_rt(current)&&next&&
+    int rotate=voluntary||expired||((rotate_other||fair_expired)&&!current->scheduling.priority&&next&&
         current->ready_node.fair.key>=next->ready_node.fair.key);
     /* 当前任务尚未入队；yield/片尾只可轮转同级，不能把低优先级当成替代者。 */
     int same_priority = next && next->scheduling.priority == current->scheduling.priority;
@@ -1654,8 +1786,19 @@ int kernel_task_affinity_set(struct kernel_task *caller, int32_t pid, uint64_t m
 #if BOAROS_USER_SMP
     if (task->cpu_mask != requested) {
         KERNEL_RUN_SET(runs);
+        struct kernel_sched_deadline *dl=task->sched_deadline;
+        struct kernel_cpu *home=NULL;
+        if(dl && !(requested&(1U<<dl->home->logical_id))) {
+            home=dl_select_home(task,requested,dl->reservation);
+            if(!home)return -KERNEL_EBUSY;
+        }
         int queued = task->ready_node.queued;
         if (queued) ready_remove_locked(task);
+        if(home) {
+            cpu_queue(dl->home)->dl_reserved-=dl->reservation;
+            cpu_queue(home)->dl_reserved+=dl->reservation;
+            dl->home=home;
+        }
         if (task->reservation_cpu && !(requested & (1U << task->reservation_cpu->logical_id)))
             scheduler_user_reservation_release_locked(task);
         task->cpu_mask = requested;
@@ -1684,14 +1827,22 @@ void scheduler_policy_snapshot_locked(const struct kernel_task *task,
 }
 
 int kernel_task_sched_get(struct kernel_task *caller, int32_t pid,
-                           struct kernel_sched_policy *state)
+                           struct kernel_sched_policy *state,struct kernel_sched_attr *deadline)
 {
     if (pid < 0) return -KERNEL_EINVAL;
     int result = -KERNEL_ESRCH;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         struct kernel_task *task = sched_target(caller, pid);
-        if (task) { scheduler_policy_snapshot_locked(task, state); result = 0; }
+        if (task) {
+            scheduler_policy_snapshot_locked(task,state);
+            if(deadline && task->sched_deadline) {
+                deadline->runtime=task->sched_deadline->runtime;
+                deadline->deadline=task->sched_deadline->deadline;
+                deadline->period=task->sched_deadline->period;
+            }
+            result=0;
+        }
     }
     return result;
 }
@@ -1706,6 +1857,7 @@ void scheduler_pi_priority_locked(struct kernel_task *task,unsigned base,unsigne
     struct kernel_cpu *caller=kernel_cpu_current();
     if(!kernel_raw_lock_owned(&kernel_wait_domain) ||
        !task || base>99 || inherited>99)__builtin_trap();
+    if(task->sched_deadline)return;
     KERNEL_RUN_SET(runs);
     unsigned priority=base>inherited?base:inherited;
     unsigned saved=priority>base?base+1U:0;
@@ -1787,7 +1939,7 @@ uint64_t kernel_task_timerslack_get(const struct kernel_task *task)
 void kernel_task_timerslack_set_locked(struct kernel_task *task, uint64_t ns)
 {
     int policy = task->scheduling.policy;
-    if (policy == KERNEL_SCHED_FIFO || policy == KERNEL_SCHED_RR)
+    if (policy == KERNEL_SCHED_FIFO || policy == KERNEL_SCHED_RR || policy == KERNEL_SCHED_DEADLINE)
         ns = 0;
     else if (!ns)
         ns = task->default_timer_slack_ns;
@@ -1861,6 +2013,7 @@ static int sched_permission_locked(struct kernel_task *caller,struct kernel_task
     const struct kernel_sched_policy *updated)
 {
     if(kernel_credentials_capable(kernel_credentials_task_locked(caller),KERNEL_CAP_SYS_NICE))return 0;
+    if(task->sched_deadline)return -KERNEL_EPERM;
     uint64_t rtprio=task->limits->values[KERNEL_RLIMIT_RTPRIO].current;
     if(!sched_owner_locked(caller,task) ||
         (updated->priority && ((updated->policy!=task->scheduling.policy && !rtprio) ||
@@ -1871,10 +2024,94 @@ static int sched_permission_locked(struct kernel_task *caller,struct kernel_task
         (task->scheduling.reset_on_fork&&!updated->reset_on_fork))return -KERNEL_EPERM;
     return 0;
 }
+
+static void dl_settle_running(struct kernel_task *task)
+{
+    struct kernel_cpu *cpu=task->cpu;
+    if(!task->wait.on_cpu || !cpu)return;
+    if(cpu->current==task)account_cpu(cpu,kernel_time_raw_ns());
+    else if(cpu->accounting_owner==task)
+        scheduler_fair_account(task,scheduler_cpu_execution_ns(cpu,task));
+}
+
+/* Called by setters only. Changing away from the class retires its owner
+ * outside scheduler protection, even if the target is between stacks. */
+static struct kernel_sched_deadline *dl_leave_locked(struct kernel_task *task,
+    const struct kernel_sched_policy *updated)
+{
+    struct kernel_sched_deadline *old=task->sched_deadline;
+    if(!old){sched_commit_locked(task,updated);return NULL;}
+    dl_settle_running(task);
+    int queued=task->ready_node.queued;
+    if(queued)ready_remove_locked(task);
+    scheduler_dl_exit_locked(task);
+    task->sched_deadline=NULL;
+    task->scheduling.policy=KERNEL_SCHED_OTHER;
+    kernel_sched_publish_priority(&task->scheduling,0,task->scheduling.nice);
+    task->fair_queue=NULL;
+    task->ready_node.fair=(struct kernel_avl_node){0};
+    task->fair_sleep_floor=0;
+    if(task->pi_owned || task->pi_request)kernel_futex_pi_recalculate_locked(task,updated->priority);
+    sched_commit_locked(task,updated);
+    kernel_task_timerslack_set_locked(task,kernel_task_timerslack_get(task));
+    if(queued)ready_enqueue_locked(task,0);
+    if(task->wait.on_cpu)kernel_cpu_request_schedule(task->cpu);
+    return old;
+}
+
+static int dl_enter_locked(struct kernel_task *caller,struct kernel_task *task,
+    const struct kernel_sched_attr *attr,struct kernel_sched_deadline **prepared)
+{
+    struct kernel_sched_deadline *old=task->sched_deadline;
+    uint64_t period=attr->period?attr->period:attr->deadline;
+    if(attr->priority || attr->runtime<1024 || attr->runtime>attr->deadline ||
+        attr->deadline>period || period<100000 || period>4194304000ULL)return -KERNEL_EINVAL;
+    if(!kernel_credentials_capable(kernel_credentials_task_locked(caller),KERNEL_CAP_SYS_NICE))
+        return -KERNEL_EPERM;
+    if(!task->arch.user_mode || task->retirement || task->terminate_requested ||
+       task->state==KERNEL_THREAD_STATE_EXITED || task->state==KERNEL_THREAD_STATE_ZOMBIE ||
+       task->state==KERNEL_THREAD_STATE_GROUP_DEAD || task->pi_owned || task->pi_request)
+        return -KERNEL_EBUSY;
+    if(old && old->runtime==attr->runtime && old->deadline==attr->deadline && old->period==period) {
+        task->scheduling.reset_on_fork=!!(attr->flags&1U);
+        return 0;
+    }
+    if(!old && !*prepared)return -KERNEL_ENOMEM;
+    /* For constrained deadlines use density. It is a sufficient admission
+     * test for EDF on one CPU, including tasks whose deadline is < period. */
+    uint32_t bandwidth=(attr->runtime*DL_BW_ONE+attr->deadline-1)/attr->deadline;
+    uint32_t mask=1;
+#if BOAROS_USER_SMP
+    mask=task->cpu_mask?task->cpu_mask:online_user_mask_locked();
+#endif
+    struct kernel_cpu *home=dl_select_home(task,mask,bandwidth);
+    if(!home)return -KERNEL_EBUSY;
+    dl_settle_running(task);
+    int queued=task->ready_node.queued;
+    if(queued)ready_remove_locked(task);
+    scheduler_user_reservation_release_locked(task);
+    struct kernel_sched_deadline *dl=old;
+    if(old)scheduler_dl_exit_locked(task);
+    else {dl=*prepared;*prepared=NULL;}
+    *dl=(struct kernel_sched_deadline){.home=home,.runtime=attr->runtime,
+        .deadline=attr->deadline,.period=period,.reservation=bandwidth};
+    dl_activate(dl,kernel_time_raw_ns());
+    cpu_queue(home)->dl_reserved+=bandwidth;
+    task->sched_deadline=dl;
+    task->scheduling.policy=KERNEL_SCHED_DEADLINE;
+    task->scheduling.reset_on_fork=!!(attr->flags&1U);
+    kernel_sched_publish_priority(&task->scheduling,KERNEL_SCHED_DL_READY,task->scheduling.nice);
+    kernel_task_timerslack_set_locked(task,kernel_task_timerslack_get(task));
+    if(queued)ready_enqueue_locked(task,0);
+    if(task->wait.on_cpu)kernel_cpu_request_schedule(task->cpu);
+    return 0;
+}
+
 int kernel_task_sched_set(struct kernel_task *caller,int32_t pid,int policy,int priority,int keep_policy)
 {
     if(pid<0)return -KERNEL_EINVAL;
     int result=-KERNEL_ESRCH;
+    struct kernel_sched_deadline *retired=NULL;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         struct kernel_task *task=sched_target(caller,pid);
@@ -1884,9 +2121,10 @@ int kernel_task_sched_set(struct kernel_task *caller,int32_t pid,int policy,int 
             updated.priority=(int)scheduler_base_priority(task);
             result=kernel_sched_policy_set(&updated,policy,priority,keep_policy);
             if(!result)result=sched_permission_locked(caller,task,&updated);
-            if(!result)sched_commit_locked(task,&updated);
+            if(!result)retired=dl_leave_locked(task,&updated);
         }
     }
+    if(retired)kernel_heap_release(&scheduler.identity_heap,retired);
     if(!result)scheduler_rearm_timer();
     return result;
 }
@@ -1894,6 +2132,9 @@ int kernel_task_sched_setattr(struct kernel_task *caller,int32_t pid,const struc
 {
     if(pid<0)return -KERNEL_EINVAL;
     int result=-KERNEL_ESRCH;
+    struct kernel_sched_deadline *prepared=NULL,*retired=NULL;
+    if(input->policy==KERNEL_SCHED_DEADLINE && !(input->flags&8U))
+        (void)kernel_heap_allocate(&scheduler.identity_heap,sizeof(*prepared),(void **)&prepared);
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         struct kernel_task *task=sched_target(caller,pid);
@@ -1902,13 +2143,19 @@ int kernel_task_sched_setattr(struct kernel_task *caller,int32_t pid,const struc
             struct kernel_sched_attr attr=*input;
             int policy=(attr.flags&8U)?task->scheduling.policy:(int)attr.policy;
             if(attr.flags&16U) {
-                if(task->scheduling.policy==KERNEL_SCHED_FIFO || task->scheduling.policy==KERNEL_SCHED_RR)
+                if(task->sched_deadline) {
+                    attr.priority=0;
+                    attr.runtime=task->sched_deadline->runtime;
+                    attr.deadline=task->sched_deadline->deadline;
+                    attr.period=task->sched_deadline->period;
+                } else if(task->scheduling.policy==KERNEL_SCHED_FIFO || task->scheduling.policy==KERNEL_SCHED_RR)
                     attr.priority=scheduler_base_priority(task);
                 else {attr.nice=task->scheduling.nice;attr.runtime=task->scheduling.fair_slice_ns;}
             }
             if(attr.flags&~UINT64_C(0x7f))result=-KERNEL_EINVAL;
             else if(attr.flags&0x66U)result=-KERNEL_ENOTSUP;
-            else if(policy==6||policy==7)result=-KERNEL_ENOTSUP;
+            else if(policy==KERNEL_SCHED_DEADLINE)result=dl_enter_locked(caller,task,&attr,&prepared);
+            else if(policy==7)result=-KERNEL_ENOTSUP;
             else if(policy!=0&&policy!=1&&policy!=2&&policy!=3&&policy!=5)result=-KERNEL_EINVAL;
             else if(attr.priority>99)result=-KERNEL_EINVAL;
             else {
@@ -1929,10 +2176,12 @@ int kernel_task_sched_setattr(struct kernel_task *caller,int32_t pid,const struc
                     updated=task->scheduling;updated.priority=(int)scheduler_base_priority(task);
                     updated.reset_on_fork=reset;
                 }
-                if(!result)sched_commit_locked(task,&updated);
+                if(!result && updated.policy!=KERNEL_SCHED_DEADLINE)retired=dl_leave_locked(task,&updated);
             }
         }
     }
+    if(prepared)kernel_heap_release(&scheduler.identity_heap,prepared);
+    if(retired)kernel_heap_release(&scheduler.identity_heap,retired);
     if(!result)scheduler_rearm_timer();
     return result;
 }
@@ -1944,6 +2193,10 @@ static int priority_one_locked(struct kernel_task *caller,struct kernel_task *ta
         !kernel_credentials_capable(kernel_credentials_task_locked(caller),KERNEL_CAP_SYS_NICE))
         return -KERNEL_EACCES;
     KERNEL_RUN_SET(runs);
+    if(task->sched_deadline) {
+        kernel_sched_publish_priority(&task->scheduling,KERNEL_SCHED_DL_READY,nice);
+        return 0;
+    }
     struct kernel_sched_policy updated=task->scheduling;
     updated.priority=(int)scheduler_base_priority(task);updated.nice=nice;
     sched_commit_locked(task,&updated);return 0;
@@ -2028,6 +2281,11 @@ int kernel_scheduler_rt_bandwidth_set(int runtime_field, int64_t value)
             .period_start_ns = now, .last_account_ns = now
         };
         result = kernel_rt_bandwidth_set(&proposed, runtime_field, value, now, 0);
+        if(!result && proposed.runtime_ns>=0) {
+            uint32_t limit=dl_limit(proposed.period_ns,proposed.runtime_ns);
+            for(struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next)
+                if(cpu_queue(cpu)->dl_reserved>limit){result=-KERNEL_EBUSY;break;}
+        }
         if (!result) scheduler.rt_configuration = (struct kernel_rt_configuration){
             .period_ns = proposed.period_ns, .runtime_ns = proposed.runtime_ns };
         if (!result) {
@@ -2056,7 +2314,7 @@ int kernel_scheduler_rt_bandwidth_set(int runtime_field, int64_t value)
  * 同一 tick 变成两份预算，普通 trap 与未启用限制的任务不进入索引。 */
 void scheduler_rt_watchdog_locked(struct kernel_task *task,uint64_t stamp)
 {
-    if (!task || !task->arch.user_mode || !task->scheduling.priority || !task->limits) return;
+    if (!is_rt(task) || !task->arch.user_mode || !task->limits) return;
     const struct kernel_rlimit64 *limit=&task->limits->values[KERNEL_RLIMIT_RTTIME];
     uint64_t soft=limit->current,hard=limit->maximum;
     if (soft==KERNEL_RLIM_INFINITY) return;

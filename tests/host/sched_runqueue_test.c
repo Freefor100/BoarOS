@@ -52,6 +52,21 @@ int main(void)
         assert(kernel_sched_pick(&q,0)==(at<count ? &nodes[model[at]] : 0));
     }
     while(q.count)kernel_sched_dequeue(&q,kernel_sched_pick(&q,1));
+    struct kernel_sched_node first={0},later={0},throttled={0},rt={0};
+    first.fair.key=50;later.fair.key=100;throttled.fair.key=30;
+    kernel_sched_enqueue(&q,&rt,&rt,99,0);
+    kernel_sched_enqueue(&q,&later,&later,KERNEL_SCHED_DL_READY,0);
+    kernel_sched_enqueue(&q,&throttled,&throttled,KERNEL_SCHED_DL_THROTTLED,0);
+    kernel_sched_enqueue(&q,&first,&first,KERNEL_SCHED_DL_READY,0);
+    assert(kernel_sched_pick(&q,0)==&first && kernel_sched_next(&q,&first)==&later);
+    kernel_sched_dequeue(&q,&first);
+    assert(kernel_sched_pick(&q,1)==&later);
+    kernel_sched_dequeue(&q,&later);
+    assert(kernel_sched_pick(&q,1)==&rt);
+    kernel_sched_dequeue(&q,&rt);
+    assert(!kernel_sched_pick(&q,1) && q.count==1 && q.dl_throttled->key==30);
+    kernel_sched_dequeue(&q,&throttled);
+    assert(!q.count&&!q.dl_throttled);
     a.fair.key=300;b.fair.key=100;c.fair.key=200;
     kernel_sched_enqueue(&q,&a,&a,0,0);kernel_sched_enqueue(&q,&b,&b,0,0);kernel_sched_enqueue(&q,&c,&c,0,0);
     assert(kernel_sched_pick(&q,1)==&b && kernel_sched_next(&q,&b)==&c && kernel_sched_last(&q)==&a);

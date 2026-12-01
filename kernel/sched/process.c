@@ -318,6 +318,7 @@ static void request_thread_termination_locked(struct kernel_task *task)
     if (task->state == KERNEL_THREAD_STATE_EXITED || task->state == KERNEL_THREAD_STATE_ZOMBIE ||
         task->state == KERNEL_THREAD_STATE_GROUP_DEAD || task->retirement) return;
     __atomic_store_n(&task->terminate_requested,1,__ATOMIC_RELAXED);
+    if(task->sched_deadline)scheduler_dl_terminate_locked(task);
 #if BOAROS_USER_SMP
     scheduler_user_request_locked(task);
 #endif
@@ -1031,6 +1032,10 @@ enum kernel_scheduler_status arch_process_clone_current(
 #endif
         struct kernel_sched_policy inherited;
         scheduler_policy_snapshot_locked(parent, &inherited);
+        if (inherited.policy==KERNEL_SCHED_DEADLINE && !inherited.reset_on_fork) {
+            kernel_raw_lock_release(&guard);
+            return finish_clone_failure(child,-KERNEL_EAGAIN,linux_result,KERNEL_SCHEDULER_STATUS_OK);
+        }
         kernel_sched_policy_fork(&child->scheduling,&inherited);
         child->timer_slack_ns = child->default_timer_slack_ns =
             kernel_task_timerslack_get(parent);

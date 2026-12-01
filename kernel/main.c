@@ -10,6 +10,7 @@
 #include <arch/riscv/sv39.h>
 #include <arch/riscv/timer.h>
 #include <arch/riscv/virt_rtc.h>
+#include <kernel/rtc.h>
 #include <arch/riscv/virt_uart.h>
 #include <kernel/boot_logo.h>
 #include <kernel/boot_memory.h>
@@ -1064,6 +1065,7 @@ static void kernel_main_high(void)
     if (time_status != KERNEL_TIME_STATUS_OK) {
         shutdown_for_time_error(time_status);
     }
+    kernel_rtc_attach();
 
     /* OpenSBI hands the hart over with sstatus.FS=Dirty; start Clean so
      * kernel-only execution never produces an FP save. */

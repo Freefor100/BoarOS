@@ -8,6 +8,7 @@
 #include <kernel/event_fd.h>
 #include <kernel/heap.h>
 #include <kernel/errno.h>
+#include <kernel/rtc.h>
 #include <kernel/raw_lock.h>
 #include <kernel/wait_internal.h>
 #include <kernel/signal.h>
@@ -85,9 +86,12 @@ static struct kernel_timer_fd *timer_first(void)
 static void timer_publish(void)
 {
     struct kernel_timer_fd *first=timer_first();
+    uint64_t when=first?first->deadline.key:0;
+    uint64_t rtc=__atomic_load_n(&kernel_rtc_next_tick,__ATOMIC_ACQUIRE);
+    if(rtc && (!when || rtc<when))when=rtc;
     /* Scheduler reads this summary under its own lock; it never enters the
      * timer index while holding the wait domain. */
-    __atomic_store_n(&kernel_timer_fd_next,first?first->deadline.key:0,__ATOMIC_RELEASE);
+    __atomic_store_n(&kernel_timer_fd_next,when,__ATOMIC_RELEASE);
 }
 static void timer_changed(void)
 {
@@ -97,6 +101,15 @@ static void timer_changed(void)
     }
 #endif
     kernel_scheduler_deadline_changed();
+}
+
+void kernel_rtc_rearm_timer(void)
+{
+    {
+        KERNEL_RAW_SCOPE(guard,&timer_lock);
+        timer_publish();
+    }
+    timer_changed();
 }
 static void timer_insert(struct kernel_timer_fd *timer)
 {
@@ -120,6 +133,12 @@ static void timer_forward(struct kernel_timer_fd *timer)
 }
 void kernel_timer_fd_expire(uint64_t now)
 {
+    uint64_t rtc=__atomic_load_n(&kernel_rtc_next_tick,__ATOMIC_ACQUIRE);
+    if(rtc && (int64_t)(now-rtc)>=0) {
+        kernel_rtc_expire(now);
+        KERNEL_RAW_SCOPE(guard,&timer_lock);
+        timer_publish();
+    }
     for (;;) {
         struct kernel_wait_cursor cursor={0};struct kernel_timer_fd *timer;int notify;
         {

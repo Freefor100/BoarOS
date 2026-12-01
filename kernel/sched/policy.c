@@ -70,7 +70,8 @@ void kernel_sched_policy_fork(struct kernel_sched_policy *child,
     child->fair_remainder=child->fair_slice_used=0;
     if (child->reset_on_fork) {
         child->fair_slice_ns=0;
-        if (child->policy==KERNEL_SCHED_FIFO || child->policy==KERNEL_SCHED_RR) {
+        if (child->policy==KERNEL_SCHED_FIFO || child->policy==KERNEL_SCHED_RR ||
+            child->policy==KERNEL_SCHED_DEADLINE) {
             child->policy=KERNEL_SCHED_OTHER;child->priority=0;child->nice=0;
         } else if (child->nice<0) child->nice=0;
         child->reset_on_fork=0;

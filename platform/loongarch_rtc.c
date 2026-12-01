@@ -47,3 +47,13 @@ int la_virt_rtc_initialize(uint64_t *out)
     la_rtc_write32(0x40,la_rtc_read32(0x40)|TOY_ENABLE);
     return arch_rtc_read_ns(out);
 }
+
+int arch_rtc_set_time(uint64_t ns,unsigned year,unsigned month,unsigned day,
+    unsigned hour,unsigned minute,unsigned second)
+{
+    (void)ns;
+    if((la_rtc_read32(0x40)&TOY_ENABLE)!=TOY_ENABLE)return 1;
+    la_rtc_write32(0x28,year-1900);
+    la_rtc_write32(0x24,month<<26 | day<<21 | hour<<16 | minute<<10 | second<<4);
+    return 0;
+}

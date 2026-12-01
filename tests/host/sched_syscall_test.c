@@ -22,10 +22,10 @@ struct kernel_task *process_find_identity_in(kernel_pid_t pid, enum kernel_pid_r
 { assert(kind == KERNEL_PID_TID && registry == &pid_registry); return pid == 1 ? &task : 0; }
 static struct kernel_sched_policy state;
 static uintptr_t output_limit;
-int __wrap_kernel_task_sched_get(struct kernel_task *caller,int32_t pid,struct kernel_sched_policy *out)
-{ (void)caller;if(pid<0)return -KERNEL_EINVAL;if(pid>1)return -KERNEL_ESRCH;*out=state;return 0; }
+int __wrap_kernel_task_sched_get(struct kernel_task *caller,int32_t pid,struct kernel_sched_policy *out,struct kernel_sched_attr *deadline)
+{ (void)deadline; (void)caller;if(pid<0)return -KERNEL_EINVAL;if(pid>1)return -KERNEL_ESRCH;*out=state;return 0; }
 int __wrap_kernel_task_sched_set(struct kernel_task *caller,int32_t pid,int policy,int priority,int keep)
-{ struct kernel_sched_policy old;int r=__wrap_kernel_task_sched_get(caller,pid,&old);return r?r:kernel_sched_policy_set(&state,policy,priority,keep); }
+{ struct kernel_sched_policy old;int r=__wrap_kernel_task_sched_get(caller,pid,&old,NULL);return r?r:kernel_sched_policy_set(&state,policy,priority,keep); }
 int64_t __wrap_kernel_task_priority(struct kernel_task *caller,int setting,int32_t which,int32_t who,int32_t nice)
 {
     (void)caller;if(which<0||which>2)return -KERNEL_EINVAL;if(who)return -KERNEL_ESRCH;
@@ -46,6 +46,14 @@ enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *mm,uint64_t add
 {(void)mm;*copied=0;if(address<4096)return KERNEL_UACCESS_STATUS_FAULT;size_t available=size;if(output_limit&&address+size>output_limit)available=address<output_limit?output_limit-address:0;memcpy((void *)(uintptr_t)address,source,available);*copied=available;return available==size?KERNEL_UACCESS_STATUS_OK:KERNEL_UACCESS_STATUS_FAULT;}
 enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm,void *destination,uint64_t address,size_t size,size_t *copied)
 {(void)mm;*copied=0;if(address<4096)return KERNEL_UACCESS_STATUS_FAULT;memcpy(destination,(void *)(uintptr_t)address,size);*copied=size;return KERNEL_UACCESS_STATUS_OK;}
+int kernel_user_check_zero_tail(struct kernel_mm *mm,uint64_t address,size_t known,size_t size)
+{
+    (void)mm;
+    if(address<4096)return -KERNEL_EFAULT;
+    const unsigned char *bytes=(void *)(uintptr_t)address;
+    for(size_t i=known;i<size;i++)if(bytes[i])return -KERNEL_E2BIG;
+    return 0;
+}
 extern enum kernel_syscall_status syscall_handle_sched(struct kernel_task *,const struct kernel_syscall_request *,struct kernel_syscall_result *);
 static int64_t call4(uint64_t n,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {struct kernel_syscall_request req={.number=n,.arguments={a,b,c,d}};struct kernel_syscall_result res;assert(syscall_handle_sched(&task,&req,&res)==KERNEL_SYSCALL_STATUS_OK);return res.value;}

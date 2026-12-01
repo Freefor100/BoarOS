@@ -762,7 +762,7 @@ static void independent_runtime(void)
     assert(!kernel_task_sched_set(&tasks[0], 0, KERNEL_SCHED_FIFO, 70, 0));
     check_policy_domain = 0;
     struct kernel_sched_policy result;
-    assert(!kernel_task_sched_get(&tasks[0], 0, &result));
+    assert(!kernel_task_sched_get(&tasks[0], 0, &result,NULL));
     assert(result.policy == KERNEL_SCHED_FIFO && result.priority == 70);
     assert(!kernel_scheduler_rt_bandwidth_set(0, 2000000));
     assert(cpus[0].rt_bandwidth.consumed_ns == UINT64_C(25000000));

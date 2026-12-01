@@ -1,9 +1,11 @@
 #include <kernel/reboot.h>
 #include <kernel/errno.h>
 #include <kernel/scheduler.h>
+#include <kernel/signal.h>
 #include <kernel/wait_internal.h>
 
 static int enabled;
+static unsigned cad_restarts=1;
 static enum kernel_reboot_action requested;
 static char command[KERNEL_REBOOT_COMMAND_SIZE];
 
@@ -23,6 +25,12 @@ int kernel_reboot_decode(uint32_t magic1, uint32_t magic2, uint32_t value,
         return 0;
     case KERNEL_REBOOT_CMD_POWER_OFF:
         *action=KERNEL_REBOOT_POWER_OFF;
+        return 0;
+    case KERNEL_REBOOT_CMD_CAD_ON:
+        *action=KERNEL_REBOOT_CAD_ON;
+        return 0;
+    case KERNEL_REBOOT_CMD_CAD_OFF:
+        *action=KERNEL_REBOOT_CAD_OFF;
         return 0;
     default:
         return -KERNEL_EINVAL;
@@ -72,3 +80,21 @@ enum kernel_reboot_action kernel_reboot_action_requested(void)
 }
 
 const char *kernel_reboot_command(void) { return command; }
+
+void kernel_reboot_cad_set(int restart)
+{
+    __atomic_store_n(&cad_restarts, !!restart, __ATOMIC_RELAXED);
+}
+
+int kernel_reboot_cad_get(void)
+{
+    return __atomic_load_n(&cad_restarts, __ATOMIC_RELAXED);
+}
+
+void kernel_reboot_cad_event(void)
+{
+    if (kernel_reboot_cad_get())
+        (void)kernel_reboot_request(KERNEL_REBOOT_RESTART, NULL);
+    else
+        kernel_signal_interrupt_init();
+}

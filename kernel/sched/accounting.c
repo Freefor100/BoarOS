@@ -123,6 +123,11 @@ void scheduler_fair_account(struct kernel_task *task,uint64_t total)
 {
     if(total<task->fair_runtime_seen)__builtin_trap();
     uint64_t delta=total-task->fair_runtime_seen;task->fair_runtime_seen=total;
+    struct kernel_sched_deadline *dl=task->sched_deadline;
+    if(dl) {
+        dl->remaining=delta>=dl->remaining?0:dl->remaining-delta;
+        return;
+    }
     if(task->scheduling.policy==KERNEL_SCHED_FIFO||task->scheduling.policy==KERNEL_SCHED_RR)return;
     uint64_t advance=kernel_sched_fair_delta(&task->scheduling,delta);
     if(advance>UINT64_MAX-task->ready_node.fair.key)__builtin_trap();

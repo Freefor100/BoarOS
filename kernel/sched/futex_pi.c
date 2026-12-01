@@ -45,7 +45,7 @@ void kernel_futex_pi_recalculate_locked(struct kernel_task *task,int base)
                 inherited=(unsigned)p->head->task->scheduling.priority;
         unsigned requested=base<0?scheduler_base_priority(task):(unsigned)base;
         int old=task->scheduling.priority;
-        scheduler_pi_priority_locked(task,requested,inherited);
+        scheduler_pi_priority_locked(task,requested,inherited>99?99:inherited);
         struct kernel_futex_pi_request *request=task->pi_request;
         if(old==task->scheduling.priority || !request || !request->queued)break;
         waiter_remove(request);waiter_insert(request);

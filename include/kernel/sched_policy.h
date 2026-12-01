@@ -6,6 +6,7 @@
 #define KERNEL_SCHED_RR 2
 #define KERNEL_SCHED_BATCH 3
 #define KERNEL_SCHED_IDLE 5
+#define KERNEL_SCHED_DEADLINE 6
 #define KERNEL_SCHED_FAIR_NS UINT64_C(10000000)
 #define KERNEL_SCHED_FAIR_MIN_NS UINT64_C(100000)
 #define KERNEL_SCHED_FAIR_MAX_NS UINT64_C(100000000)
@@ -79,7 +80,7 @@ struct kernel_task;
 int kernel_task_sched_setattr(struct kernel_task *,int32_t,const struct kernel_sched_attr *);
 int64_t kernel_task_priority(struct kernel_task *,int setting,int32_t which,int32_t who,int32_t nice);
 int kernel_task_sched_get(struct kernel_task *caller, int32_t pid,
-                           struct kernel_sched_policy *state);
+                           struct kernel_sched_policy *state, struct kernel_sched_attr *deadline);
 int kernel_task_sched_set(struct kernel_task *caller, int32_t pid,
                            int policy, int priority, int keep_policy);
 #endif

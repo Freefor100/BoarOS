@@ -21,5 +21,10 @@ enum riscv_virt_rtc_status {
  * device is absent or reads implausible values (e.g. non-virt boards).
  */
 enum riscv_virt_rtc_status riscv_virt_rtc_read_ns(uint64_t *nanoseconds);
+int riscv_virt_rtc_read_device_ns(uint64_t *);
+int riscv_virt_rtc_set_time(uint64_t ns,unsigned year,unsigned month,unsigned day,
+    unsigned hour,unsigned minute,unsigned second);
+int riscv_virt_rtc_register_alarm(void (*handler)(void *),void *owner);
+void riscv_virt_rtc_arm_alarm(uint64_t ns);
 
 #endif
