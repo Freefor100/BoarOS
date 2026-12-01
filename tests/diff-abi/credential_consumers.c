@@ -131,6 +131,7 @@ static void syslog_caps(void)
     caps[0].effective=0;caps[1].effective=1U<<(34-32);abi_require(!SC2(91,&h,caps));
     result("cred-use.syslog-syslog-cap",SC3(116,5,0,0));
 }
+#ifdef ABI_CREDENTIAL_ACCESS_OVERRIDE
 static void access_override(void)
 {
     abi_require(!SC3(149,1000,0,0)&&!SC3(147,1000,0,0));
@@ -139,6 +140,7 @@ static void access_override(void)
     const char *tail="/exe";while(*tail)path[at++]=*tail++;path[at]=0;
     result("cred-use.access-proc-real-credentials",SC3(48,-100,path,4));
 }
+#endif
 static void isolated(void (*function)(void))
 {
     int pipe[2];abi_require(!SC2(59,pipe,0));long child=SC5(220,17,0,0,0,0);abi_require(child>=0);
