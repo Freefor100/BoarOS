@@ -55,6 +55,9 @@ struct kernel_page_cache_entry {
     uint8_t writeback;
     uint32_t users;
     uint32_t load_status;
+#if BOAROS_PAGE_SIZE > 4096
+    uint16_t valid_begin, valid_end;
+#endif
     struct kernel_wait_queue ready;
     struct kernel_page_cache_alias *aliases;
 #if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
@@ -65,6 +68,11 @@ _Static_assert(sizeof(struct kernel_page_cache_entry)<=256,"page cache entry mus
 
 
 #define CACHE_LOAD_EARLY UINT32_C(0x80000000)
+#define CACHE_LOAD_PARTIAL ((enum kernel_page_cache_status)0x100U)
+#define CACHE_LOAD_PARTIAL_BUSY ((enum kernel_page_cache_status)0x101U)
+#if BOAROS_PAGE_SIZE > 4096
+_Static_assert(BOAROS_PAGE_SIZE <= UINT16_MAX, "partial cache offsets must fit");
+#endif
 /* 索引保护内读最终结果无需额外fence；提前发布的页先取得DMA内容可见性。
  * producer借用覆盖entry寿命，整批排空后在cache保护内清除EARLY。 */
 static enum kernel_page_cache_status entry_load_status(const struct kernel_page_cache_entry *entry)
@@ -75,6 +83,15 @@ static enum kernel_page_cache_status entry_load_status(const struct kernel_page_
 }
 static int entry_loading(const struct kernel_page_cache_entry *entry)
 { return entry_load_status(entry) == KERNEL_PAGE_CACHE_STATUS_BUSY; }
+
+static inline bool read_pending(enum kernel_page_cache_status status)
+{
+    return status==KERNEL_PAGE_CACHE_STATUS_BUSY
+#if BOAROS_PAGE_SIZE > 4096
+        || status==CACHE_LOAD_PARTIAL_BUSY
+#endif
+        ;
+}
 
 struct page_cache_group {
     struct physical_page_allocator *allocator;
@@ -1397,7 +1414,7 @@ static void remove_retired_entry(struct kernel_page_cache *cache,struct kernel_p
 static void remove_entry(struct kernel_page_cache *cache,
                          struct kernel_page_cache_entry *entry)
 {
-    if (entry->aliases || entry_loading(entry)) __builtin_trap();
+    if (entry->aliases || read_pending(entry_load_status(entry))) __builtin_trap();
     {
         CACHE_INDEX_SCOPE(index,entry->node);
         retire_index_entry(entry);
@@ -2124,6 +2141,65 @@ static inline void take_read_page_borrow(struct kernel_page_cache *cache,
     note_read_access(cache,entry,no_reuse);
 }
 
+#if BOAROS_PAGE_SIZE > 4096
+static inline int read_cache_open(struct kernel_vfs_node *node);
+
+/* The inode read lock fixes the backing mapping. Only the missing ranges
+ * are filled, so accepted writes survive both successful and failed reads. */
+static enum kernel_page_cache_status load_partial_page(struct kernel_page_cache *cache,
+    struct kernel_page_cache_entry *entry)
+{
+    struct kernel_vfs_node *node=entry->node;
+    KERNEL_LOCK_SCOPE(io);
+    kernel_vfs_node_lock(node,&io,0);
+    if (!read_cache_open(node)) {
+        if (io.lock) kernel_lock_release(&io);
+        kernel_file_mapping_wait(node);
+        return KERNEL_PAGE_CACHE_STATUS_OK;
+    }
+    uint32_t begin,end;
+    {
+        CACHE_SCOPE(start,cache);
+        if (entry_retired(entry)) return KERNEL_PAGE_CACHE_STATUS_NOT_FOUND;
+        if (entry_load_status(entry)!=CACHE_LOAD_PARTIAL ||
+            (__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED))
+            return KERNEL_PAGE_CACHE_STATUS_OK;
+        begin=entry->valid_begin;
+        end=entry->valid_end;
+        /* A stable snapshot may still write out the already valid blocks. */
+        __atomic_store_n(&entry->load_status,CACHE_LOAD_PARTIAL_BUSY,__ATOMIC_RELAXED);
+    }
+    uint64_t offset=entry->page_index<<BOAROS_PAGE_SHIFT;
+    size_t valid=entry_valid_bytes(entry);
+    int error=0;
+    const uint32_t starts[]={0,end}, limits[]={begin,BOAROS_PAGE_SIZE};
+    for (unsigned i=0;!error && i<2;i++) {
+        size_t first=starts[i],last=limits[i];
+        if (first==last) continue;
+        size_t length=valid>first?(valid<last?valid:last)-first:0;
+        if (length) {
+            struct file_read_span span={offset+first,entry->data+first,length,0,0};
+            error=kernel_vfs_node_pread_batch(node,&span,1,NULL,NULL);
+            if (!error && (span.error || span.completed!=length))
+                error=span.error?span.error:-KERNEL_EIO;
+        }
+        if (!error && length<last-first)
+            memset(entry->data+first+length,0,last-first-length);
+    }
+    {
+        CACHE_SCOPE(publish,cache);
+        {
+            CACHE_INDEX_SCOPE(index,node);
+            __atomic_store_n(&entry->load_status,error?CACHE_LOAD_PARTIAL:KERNEL_PAGE_CACHE_STATUS_OK,
+                __ATOMIC_RELAXED);
+        }
+        cache_wake(&entry->ready);
+    }
+    return error==-KERNEL_ENOMEM?KERNEL_PAGE_CACHE_STATUS_NO_MEMORY:
+        error?KERNEL_PAGE_CACHE_STATUS_IO:KERNEL_PAGE_CACHE_STATUS_OK;
+}
+#endif
+
 static enum kernel_page_cache_status finish_read_page(
     struct kernel_page_cache *cache, struct kernel_page_cache_entry *entry,
     uint64_t *address, size_t *valid, void **entry_out, int no_reuse)
@@ -2136,7 +2212,17 @@ static enum kernel_page_cache_status finish_read_page(
         {
             CACHE_SCOPE(guard, cache);
             status = entry_load_status(entry);
-            if (status != KERNEL_PAGE_CACHE_STATUS_BUSY && !(__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED)) {
+            if (!read_pending(status) && !(__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED)) {
+#if BOAROS_PAGE_SIZE > 4096
+                if (status==CACHE_LOAD_PARTIAL) {
+                    kernel_lock_release(&guard);
+                    status=load_partial_page(cache,entry);
+                    if (!status) continue;
+                    CACHE_SCOPE(done,cache);
+                    entry_return(entry);
+                    break;
+                }
+#endif
                 if (!status) {
                     *entry_out = entry;
                     *address = entry->physical_address;
@@ -2149,7 +2235,8 @@ static enum kernel_page_cache_status finish_read_page(
                 break;
             }
             if (kernel_wait_prepare(&entry->ready, 0, 0, &token)) __builtin_trap();
-            park = entry_loading(entry) || (__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED);
+            park = read_pending(entry_load_status(entry)) ||
+                (__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED);
         }
         enum kernel_wait_wake_reason reason;
         if (park && kernel_wait_park(&token, &reason)) __builtin_trap();
@@ -2217,7 +2304,15 @@ static __attribute__((always_inline)) inline enum kernel_page_cache_status looku
     if (!read_cache_open(node)) return KERNEL_PAGE_CACHE_STATUS_BUSY;
     struct kernel_page_cache_entry *entry=index_find_scalar(cache,node,index);
     if (!entry) return KERNEL_PAGE_CACHE_STATUS_NOT_FOUND;
-    if (!read_entry_ready(entry)) return entry_load_status(entry) ? entry_load_status(entry) : KERNEL_PAGE_CACHE_STATUS_BUSY;
+    if (!read_entry_ready(entry)) {
+        enum kernel_page_cache_status status=entry_load_status(entry);
+        if (!status
+#if BOAROS_PAGE_SIZE > 4096
+            || status==CACHE_LOAD_PARTIAL || status==CACHE_LOAD_PARTIAL_BUSY
+#endif
+        ) return KERNEL_PAGE_CACHE_STATUS_BUSY;
+        return status;
+    }
     size_t bytes=entry_valid_bytes(entry);
     if (!bytes) return KERNEL_PAGE_CACHE_STATUS_OUT_OF_RANGE;
     take_read_page(cache,entry,address,valid,bytes,no_reuse);
@@ -3704,19 +3799,51 @@ enum kernel_page_cache_status kernel_page_cache_get_forward_page(
 
 static void resize_apply(struct kernel_page_cache_resize *,uint64_t);
 static int write_admission(struct kernel_page_cache *cache,struct kernel_vfs_node *node,int space_pressure);
+
+#if BOAROS_PAGE_SIZE > 4096
+static bool can_start_partial_write(const struct kernel_vfs_node *node,
+    uint64_t offset,size_t count)
+{
+    const struct kernel_vfs_instance *instance=node->instance;
+    size_t block=instance->writeback_block_size;
+    uint64_t base=offset&~(uint64_t)BOAROS_PAGE_MASK;
+    uint64_t size=kernel_vfs_node_size(node);
+    return instance->ops->partial_cache_writes && block && block<BOAROS_PAGE_SIZE &&
+        !((offset|count)&(block-1U)) && base<=size && size-base>=BOAROS_PAGE_SIZE;
+}
+
+static bool can_extend_partial_write(const struct kernel_page_cache_entry *entry,
+    size_t start,size_t end)
+{
+    size_t begin=entry->valid_begin,limit=entry->valid_end;
+    size_t mask=entry->node->instance->writeback_block_size-1U;
+    /* Keep the known range contiguous. Any added filesystem blocks must be
+     * complete, including when a user copy ended early. */
+    return start<=limit && end>=begin &&
+        (start>=begin || !(start&mask)) && (end<=limit || !(end&mask));
+}
+#endif
+
 /* 已发布entry的借用覆盖其数据页，不再另加物理引用；完整冷覆盖只准备私有候选，
  * 用户来源缺页结束后才发布，避免把未初始化数据交给读取者或等待自身加载。 */
 static enum kernel_page_cache_status prepare_write_entry(struct kernel_page_cache *cache,
-    struct kernel_vfs_file *file, struct kernel_vfs_node *node, uint64_t index, int whole,
+    struct kernel_vfs_file *file, struct kernel_vfs_node *node, uint64_t offset, size_t count,int whole,
     struct kernel_page_cache_entry **entry, struct kernel_page_cache_entry **candidate,
     uint64_t *address)
 {
+    uint64_t index=offset>>BOAROS_PAGE_SHIFT;
     int missing;
     {
         CACHE_SCOPE(guard,cache);
         *entry = index_find(node, index);
         missing = *entry == NULL;
-        if (!missing && entry_load_status(*entry) == KERNEL_PAGE_CACHE_STATUS_OK) {
+        enum kernel_page_cache_status status=missing?KERNEL_PAGE_CACHE_STATUS_NOT_FOUND:entry_load_status(*entry);
+        if (status==KERNEL_PAGE_CACHE_STATUS_OK
+#if BOAROS_PAGE_SIZE > 4096
+            || (status==CACHE_LOAD_PARTIAL &&
+                can_extend_partial_write(*entry,offset&BOAROS_PAGE_MASK,(offset&BOAROS_PAGE_MASK)+count))
+#endif
+        ) {
             entry_borrow(*entry);
             *address=(*entry)->physical_address;
             return KERNEL_PAGE_CACHE_STATUS_OK;
@@ -3726,6 +3853,15 @@ static enum kernel_page_cache_status prepare_write_entry(struct kernel_page_cach
     if (missing && (whole || (index<<BOAROS_PAGE_SHIFT)>=kernel_vfs_node_size(node))) {
         return allocate_entry(cache,node,index,whole ? CACHE_PAGE_FILL_CONTENT : CACHE_PAGE_FILL_ZERO,candidate);
     }
+#if BOAROS_PAGE_SIZE > 4096
+    if (missing && can_start_partial_write(node,offset,count)) {
+        enum kernel_page_cache_status status=allocate_entry(cache,node,index,CACHE_PAGE_FILL_CONTENT,candidate);
+        if (!status) (*candidate)->load_status=CACHE_LOAD_PARTIAL;
+        return status;
+    }
+#else
+    (void)count;
+#endif
     struct kernel_page_cache_read_page page={0};
     enum kernel_page_cache_status status=kernel_page_cache_get_batch(cache,file,index,&page,1, 0);
     if (status) return status;
@@ -4351,7 +4487,7 @@ PrepareTarget:
              * 索引和容量，避免每页为同一个未命中先取得一次缓存锁。 */
             status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,CACHE_PAGE_FILL_APPEND,&candidate);
         } else
-            status=prepare_write_entry(cache,file,node,offset>>BOAROS_PAGE_SHIFT,
+            status=prepare_write_entry(cache,file,node,offset,count,
                 whole,&entry,&candidate,&address);
         if (status) {
             kernel_page_cache_resize_finish(&resize,old_size);
@@ -4378,12 +4514,25 @@ PrepareTarget:
             }
             return source->staging_error;
         }
-        if (candidate && whole && view.size<count) {
+        bool rebuild_candidate=candidate && whole;
+#if BOAROS_PAGE_SIZE > 4096
+        rebuild_candidate|=candidate && entry_load_status(candidate)==CACHE_LOAD_PARTIAL;
+        bool needs_fill=entry && entry_load_status(entry)==CACHE_LOAD_PARTIAL &&
+            !can_extend_partial_write(entry,start,start+view.size);
+#else
+        const bool needs_fill=false;
+#endif
+        if ((rebuild_candidate && view.size<count) || needs_fill) {
             /* 第二来源页尚不可用时仍须接纳真实前缀；私有完整覆盖候选
              * 没有旧尾，先结束来源借用，再按部分覆盖装入旧内容或零页。 */
             count=view.size;
             kernel_vfs_write_source_finish(source,&view);
-            (void)abandon_entry(cache,candidate,KERNEL_PAGE_CACHE_STATUS_OK);
+            if (candidate) (void)abandon_entry(cache,candidate,KERNEL_PAGE_CACHE_STATUS_OK);
+            if (entry) {
+                CACHE_SCOPE(returned,cache);
+                entry_return(entry);
+                entry=NULL;
+            }
             candidate=NULL;whole=0;
             goto PrepareTarget;
         }
@@ -4438,7 +4587,15 @@ PrepareTarget:
                     admitted=resize.entry==entry || writer_begin(entry,&writer);
                 }
             } else {
-                publish_entry(cache,candidate,KERNEL_PAGE_CACHE_STATUS_OK);
+                enum kernel_page_cache_status published_status=KERNEL_PAGE_CACHE_STATUS_OK;
+#if BOAROS_PAGE_SIZE > 4096
+                if (entry_load_status(candidate)==CACHE_LOAD_PARTIAL) {
+                    candidate->valid_begin=start;
+                    candidate->valid_end=start+count;
+                    published_status=CACHE_LOAD_PARTIAL;
+                }
+#endif
+                publish_entry(cache,candidate,published_status);
                 dirty_mark(candidate,start,start+count);
                 candidate=NULL;*source=copied_source;admitted=published=1;
             }
@@ -4469,6 +4626,16 @@ PrepareTarget:
         resize_apply(&resize,offset>old_size?offset:old_size);
         if (!published) {
             CACHE_SCOPE(guard,cache);
+#if BOAROS_PAGE_SIZE > 4096
+            if (entry_load_status(entry)==CACHE_LOAD_PARTIAL) {
+                if (start<entry->valid_begin) entry->valid_begin=start;
+                if (start+count>entry->valid_end) entry->valid_end=start+count;
+                if (!entry->valid_begin && entry->valid_end==BOAROS_PAGE_SIZE) {
+                    CACHE_INDEX_SCOPE(index,node);
+                    __atomic_store_n(&entry->load_status,KERNEL_PAGE_CACHE_STATUS_OK,__ATOMIC_RELAXED);
+                }
+            }
+#endif
             dirty_mark(entry,start,start+count);
             if (writer.registration) writer_end_locked(&writer);
             entry_return(entry);
@@ -6257,7 +6424,8 @@ int kernel_page_cache_resize_prepare(struct kernel_page_cache *cache,struct kern
         int park;
         {
             CACHE_SCOPE(guard,cache);
-            if (!entry->writeback && !entry_loading(entry) && !(__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&(CACHE_WRITES_CLOSED | CACHE_ENTRY_CLOSED))) {
+            if (!entry->writeback && !read_pending(entry_load_status(entry)) &&
+                !(__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&(CACHE_WRITES_CLOSED | CACHE_ENTRY_CLOSED))) {
                 __atomic_fetch_or(&entry->writes,CACHE_WRITES_CLOSED | CACHE_ENTRY_CLOSED,__ATOMIC_ACQ_REL);
                 aliases=entry->aliases;alias_borrow(aliases);break;
             }
@@ -6265,7 +6433,7 @@ int kernel_page_cache_resize_prepare(struct kernel_page_cache *cache,struct kern
                 entry_return(entry);return -KERNEL_EBUSY;
             }
             if (kernel_wait_prepare(&entry->ready,0,0,&wait)) __builtin_trap();
-            park = entry->writeback || entry_loading(entry) ||
+            park = entry->writeback || read_pending(entry_load_status(entry)) ||
                 (__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&(CACHE_WRITES_CLOSED | CACHE_ENTRY_CLOSED));
         }
         enum kernel_wait_wake_reason reason;

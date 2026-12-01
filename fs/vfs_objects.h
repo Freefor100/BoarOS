@@ -245,6 +245,9 @@ struct kernel_vfs_backend {
      * The backend may accept the resize with whole retained pages still dirty. */
     bool (*truncate_preserves_dirty_prefix)(struct kernel_vfs_node *node, uint64_t size);
     bool fallocate_zero_range;
+    /* Buffered writeback can store a complete filesystem block without
+     * needing bytes from the rest of a larger cache page. */
+    bool partial_cache_writes;
     /* Called with inode write ownership for a page-aligned extension
      * that starts at or beyond the old logical EOF. */
     bool (*fallocate_preserves_dirty_prefix)(struct kernel_vfs_node *node);

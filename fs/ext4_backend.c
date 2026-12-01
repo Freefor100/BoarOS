@@ -4334,6 +4334,7 @@ static void initialize_backend(void)
     ops->truncate = ext4_backend_truncate;
     ops->truncate_preserves_dirty_prefix = ext4_backend_truncate_preserves_dirty_prefix;
     ops->fallocate_zero_range = true;
+    ops->partial_cache_writes = true;
     ops->fallocate_preserves_dirty_prefix = ext4_backend_fallocate_preserves_dirty_prefix;
     ops->fallocate = ext4_backend_fallocate;
     ops->reserve_write = ext4_backend_reserve_write;
