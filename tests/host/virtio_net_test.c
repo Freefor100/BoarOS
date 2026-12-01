@@ -546,13 +546,20 @@ static void test_tx_timeout(unsigned version)
     assert(queue_wakes == wakes);
     now = 140;
     assert(riscv_virtio_mmio_net_send(&d, "y", 1) == 1);
+    unsigned middle = queues[1].pending[1];
+    now = 160;
+    assert(riscv_virtio_mmio_net_send(&d, "z", 1) == 1);
     now = initial;
     assert(!riscv_virtio_mmio_net_service(&d) && virtio_net_watchdog_deadline(&d) == 620);
+    complete(1, middle, 0, 1);
+    assert(virtio_net_watchdog_deadline(&d) == 620);
+    assert(riscv_virtio_mmio_net_send(&d, "w", 1) == 1);
+    assert(queues[1].pending[2] == middle);
     complete(1, next_head(1), 0, 1);
-    assert(virtio_net_watchdog_deadline(&d) == 640);
-    now = 639; assert(!riscv_virtio_mmio_net_service(&d) && live == 3);
-    now = 640; failed_owner(&d); stop(&d);
-    printf("PASS: VirtIO-net v%u TX timeout at five seconds retains DMA until reset\n", version);
+    assert(virtio_net_watchdog_deadline(&d) == 660);
+    now = 659; assert(!riscv_virtio_mmio_net_service(&d) && live == 3);
+    now = 660; failed_owner(&d); stop(&d);
+    printf("PASS: VirtIO-net v%u oldest TX timeout after out-of-order completion and reuse\n", version);
 }
 static void test_configuration_irq(unsigned version)
 {

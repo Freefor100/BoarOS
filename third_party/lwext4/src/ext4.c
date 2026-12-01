@@ -4788,7 +4788,6 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
      * On that inode, the I/O writer and space-counter guard suffice until a
      * mapping change invalidates this fact through delalloc_range(). */
     bool fresh_extent=stable_mapping && __atomic_load_n(&da->fresh_extent,__ATOMIC_RELAXED);
-    bool single_block=stable_mapping && length<=block && length<=block-offset%block;
     bool locked=!stable_mapping;
     if (locked) EXT4_MP_LOCK(file->mp);
     struct ext4_inode_ref ref;
@@ -4864,7 +4863,7 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
         uint64_t mask=range.block?0:delalloc_mask(bit,range.count);
         /* A previous successful write owns these credits. Only ranges with
          * unaccepted blocks require a borrow and completion ticket. */
-        if (!range.block && !(single_block && existing &&
+        if (!range.block && !(stable_mapping && existing &&
             (existing->accepted & mask) == mask)) {
             struct file_write_reservation *change=ticket->owner?ext4_calloc(1,sizeof(*change)):ticket;
             struct ext4_delalloc_chunk *candidate=missing_chunk?ext4_calloc(1,sizeof(*candidate)):NULL;

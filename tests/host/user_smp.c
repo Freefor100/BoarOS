@@ -337,9 +337,11 @@ static void socket_protocol_cases(void)
 extern void scheduler_user_service_set_locked(struct kernel_task *, int);
 extern void scheduler_user_request_locked(struct kernel_task *);
 static int cancel_stop_on_handoff, local_rotation_active, local_run_required, forbid_cpu0_run;
+static _Thread_local unsigned accounting_cpu1_locks;
 static const struct kernel_wait_token *local_park_token;
 static unsigned local_park_case, local_park_switched, local_park_run_locks;
 enum kernel_scheduler_status __real_kernel_scheduler_wake_signal(struct kernel_task *);
+uint32_t kernel_vfs_reap_pending;
 
 static void local_park_wake(void)
 {
@@ -368,6 +370,8 @@ void kernel_cgroup_put(struct kernel_cgroup *group)
 {assert(!group);}
 void kernel_cgroup_task_release_locked(struct kernel_cgroup *group)
 {assert(!group);}
+enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *heap, size_t size, void **out)
+{ (void)heap; (void)size; (void)out; assert(!"host scheduler model allocates no deadline tasks"); return KERNEL_HEAP_STATUS_EMPTY; }
 
 struct kernel_pid_registry *process_pid_active(const struct kernel_task *task)
 {(void)task;return &scheduler.identities;}
@@ -504,6 +508,7 @@ void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_r
             local_park_wake();
     }
     assert(!forbid_cpu0_run || lock!=kernel_run_lock(&cpus[0]));
+    if (lock==kernel_run_lock(&cpus[1])) accounting_cpu1_locks++;
     __real_kernel_raw_lock_acquire(lock,guard);
 }
 void __real_kernel_raw_lock_release(struct kernel_raw_guard *);
@@ -685,9 +690,11 @@ static void ordinary_local_wake(void)
           assert(scheduler_select_next_locked(active,active->idle,1)==&tasks[0]);
           kernel_wait_switch_finish_locked(&idles[1]);active->switch_previous=0; }
         assert(!kernel_wait_prepare(0,deadline,1,&token));
+        cpus[1].load_delta = 1;
         { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
           kernel_wait_record_transition(&tasks[0].wait,token.generation,KERNEL_WAIT_COMMITTED,KERNEL_WAIT_WOKEN);
           kernel_wait_backend_commit(&tasks[0],deadline,1);
+          assert(!cpus[1].load_delta);
           assert(scheduler_select_next_locked(active,&tasks[0],1)==active->idle); }
         local_run_required=!timed;
         if (after) assert(scheduler_finish_local(active));
@@ -696,6 +703,7 @@ static void ordinary_local_wake(void)
         assert(!kernel_wait_notify(&token,timed?KERNEL_WAIT_TIMEOUT:KERNEL_WAIT_WOKEN));
         forbid_cpu0_run=0;
         assert(!kernel_wait_notify(&token,KERNEL_WAIT_SIGNALLED));
+        assert(cpus[0].load_delta == 1 && !cpus[1].load_delta);
         assert(kernel_wait_record_reason(&tasks[0].wait)==(timed?KERNEL_WAIT_TIMEOUT:KERNEL_WAIT_WOKEN));
         assert(!tasks[0].deadline_indexed && !scheduler.deadline_root);
         active=&cpus[1];
@@ -1222,6 +1230,49 @@ static void busy_rt_long_queue(void)
     puts("PASS busy RT pull: a long ineligible prefix preserves explicit head insertion and same-priority FIFO");
 }
 
+static void user_return_and_accounting(void)
+{
+    reset_two_queues();
+    active=&cpus[0];
+    struct kernel_files_retire_queue cleanup={0};
+    struct kernel_mm_retired_sources sources={0};
+    struct kernel_task *task=&tasks[0];
+    *task=(struct kernel_task){.cpu=&cpus[0],.arch.user_mode=1,
+        .files={.state=KERNEL_FILES_LIVE,.record=(void *)&cleanup},
+        .mm={.state=KERNEL_MM_LIVE,.record=(void *)&sources},
+        .usage={.user_ns=100,.kernel_ns=200}};
+    active->current=task;
+    kernel_cpu_consume_schedule(active);
+    assert(!kernel_task_user_return_has_work(active));
+    cleanup.first=(void *)task;
+    assert(kernel_task_user_return_has_work(active));
+    cleanup.first=0;
+    sources.elf=(void *)task;
+    assert(kernel_task_user_return_has_work(active));
+    sources.elf=0;
+    task->user_return_pending=KERNEL_USER_RETURN_SIGNAL;
+    assert(kernel_task_user_return_has_work(active));
+    task->user_return_pending=0;
+    kernel_vfs_reap_pending=1;
+    assert(kernel_task_user_return_has_work(active));
+    kernel_vfs_reap_pending=0;
+    assert(!kernel_task_user_return_has_work(active));
+    struct kernel_task_usage usage;
+    {
+        KERNEL_RAW_SCOPE(domain,&kernel_wait_domain);
+        unsigned before=accounting_cpu1_locks;
+        forbid_cpu0_run=1;
+        scheduler_usage_thread_locked(task,&usage);
+        assert(usage.user_ns==100 && usage.kernel_ns==200 && accounting_cpu1_locks==before);
+        task->cpu=&cpus[1];
+        scheduler_usage_thread_locked(task,&usage);
+        assert(usage.user_ns==100 && usage.kernel_ns==200 && accounting_cpu1_locks==before+1);
+        forbid_cpu0_run=0;
+    }
+    *task=(struct kernel_task){0};
+    puts("PASS user-return owner queues and local/remote task accounting lock scope");
+}
+
 int main(int argc,char **argv)
 {
     if (argc==2 && !strcmp(argv[1],"--rt-balance-only")) {
@@ -1243,6 +1294,7 @@ int main(int argc,char **argv)
     }
     if (argc==2) {kernel_wait_domain_init();ordinary_local_park();return 0;}
     assert(!controlled_smp_main(0,0));
+    user_return_and_accounting();
     ordinary_local_park();
     local_fifo_cases();
     ordinary_local_claim();

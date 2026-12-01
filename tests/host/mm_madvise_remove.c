@@ -36,11 +36,14 @@ enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_page(struct
     }
     return status;
 }
-enum arch_mmu_status __real_riscv_sv39_user_space_fork_prepare(struct arch_mmu_user_space *,struct arch_mmu_user_space *,int (*)(void *,uint64_t),void *);
+enum arch_mmu_status __real_riscv_sv39_user_space_fork_prepare(struct arch_mmu_user_space *,
+    struct arch_mmu_user_space *, int (*)(void *,uint64_t),
+    enum arch_mmu_status (*)(void *,uint64_t,uint64_t,uint64_t), void *);
 enum arch_mmu_status __wrap_riscv_sv39_user_space_fork_prepare(struct arch_mmu_user_space *to,
-    struct arch_mmu_user_space *from,int (*action)(void *,uint64_t),void *owner)
+    struct arch_mmu_user_space *from, int (*action)(void *,uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *,uint64_t,uint64_t,uint64_t), void *owner)
 {
-    enum arch_mmu_status status=__real_riscv_sv39_user_space_fork_prepare(to,from,action,owner);
+    enum arch_mmu_status status=__real_riscv_sv39_user_space_fork_prepare(to,from,action,copy_pinned,owner);
     if (__atomic_exchange_n(&remove_pause_fork,0,__ATOMIC_ACQ_REL)) {
         assert(!status);__atomic_store_n(&remove_fork_ready,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&remove_continue_fork,__ATOMIC_ACQUIRE)) sched_yield();

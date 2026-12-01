@@ -76,7 +76,7 @@ static void range_detach(void)
             assert(!arch_mmu_user_protect_owned_page(&space,address,0) && fences==before);
         }
     }
-    assert(!arch_mmu_user_space_fork_prepare(&child,&space,0,0));
+    assert(!arch_mmu_user_space_fork_prepare(&child,&space,0,0,0));
     /* COW、PROT_NONE及部分覆盖的边界表都走同一个有界摘除路径。 */
     detach(&space,start,end,600);
     assert(space.leaf_pages+space.protected_pages==2 && space.table_pages>1);

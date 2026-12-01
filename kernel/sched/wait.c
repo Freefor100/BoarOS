@@ -228,6 +228,8 @@ static inline void publish_blocked(struct kernel_task *task)
 #if BOAROS_COST_DIAGNOSTICS
     kernel_cost_block(&task->cost);
 #endif
+    if (task->accounted && kernel_wait_record_interruptible(&task->wait))
+        scheduler_load_change(-1);
 #if BOAROS_USER_SMP
     __atomic_store_n(&task->state,KERNEL_THREAD_STATE_BLOCKED,__ATOMIC_RELAXED);
 #else
@@ -302,6 +304,8 @@ void kernel_wait_backend_notify(struct kernel_task *task, uint32_t reason)
 #endif
     deadline_index_remove(task);
     kernel_wait_queue_remove(&task->default_wait_node);
+    if (task->accounted && kernel_wait_record_interruptible(&task->wait))
+        scheduler_load_change(1);
     (void)reason; /* 通知者在摘除期限索引后发布record.reason/phase。 */
 #if BOAROS_USER_SMP
     __atomic_store_n(&task->state,KERNEL_THREAD_STATE_READY,__ATOMIC_RELAXED);

@@ -159,6 +159,28 @@ static void tx_fill_deferred(struct virtio_net_device *d)
         tx_queue_slot(d, b);
     }
 }
+/* Descriptor IDs are reused and the device may complete them out of order.
+ * Keep submission order separately so timeout checks need only its head. */
+#define TX_NO_DESCRIPTOR VIRTIO_NET_TX_QUEUE_SIZE
+static void tx_watchdog_post(struct virtio_net_device *d, unsigned id)
+{
+    unsigned tail = d->tx_newest;
+    d->tx_older[id] = (uint8_t)tail;
+    d->tx_newer[id] = TX_NO_DESCRIPTOR;
+    if (tail != TX_NO_DESCRIPTOR) d->tx_newer[tail] = (uint8_t)id;
+    else d->tx_oldest = (uint8_t)id;
+    d->tx_newest = (uint8_t)id;
+}
+
+static void tx_watchdog_complete(struct virtio_net_device *d, unsigned id)
+{
+    unsigned before = d->tx_older[id], after = d->tx_newer[id];
+    if (before != TX_NO_DESCRIPTOR) d->tx_newer[before] = (uint8_t)after;
+    else d->tx_oldest = (uint8_t)after;
+    if (after != TX_NO_DESCRIPTOR) d->tx_older[after] = (uint8_t)before;
+    else d->tx_newest = (uint8_t)before;
+}
+
 static void flush_tx(struct virtio_net_device *d)
 {
     if (d->failed || d->stopping || !d->configured) return;
@@ -191,6 +213,7 @@ static void flush_tx(struct virtio_net_device *d)
         }
 #endif
         d->tx_posted |= UINT64_C(1) << id;
+        tx_watchdog_post(d, id);
         stage(d, 1, id, b); submitted++;
     }
     if (submitted && virtio_split_notify(&d->split[1], &d->transport, 1) != VIRTIO_OK) __builtin_trap();
@@ -340,6 +363,7 @@ static int harvest(struct virtio_net_device *d)
             }
             if (q) {
                 d->tx_posted &= ~(UINT64_C(1) << e.head);
+                tx_watchdog_complete(d, e.head);
 #if BOAROS_COST_DIAGNOSTICS
                 d->tx_done_time[b] = arch_time_read();
                 d->tx_done_valid |= UINT64_C(1) << b;
@@ -429,6 +453,8 @@ static int reset_locked(struct virtio_net_device *d)
     d->polling = 0;
     for (unsigned q = 0; q < 2; q++) if (d->split[q].size &&
         virtio_split_reset(&d->split[q], &d->transport) != VIRTIO_OK) __builtin_trap();
+    d->tx_posted = 0;
+    d->tx_oldest = d->tx_newest = TX_NO_DESCRIPTOR;
     return 0;
 }
 static int allocate(struct virtio_net_device *d, unsigned order, uint64_t *phys, void **data)
@@ -498,6 +524,7 @@ int virtio_net_init(struct virtio_net_device *d, const struct virtio_transport *
     for (unsigned i = 0; i < VIRTIO_NET_RX_BUFFERS; i++) d->rx_free[i] = (uint16_t)i;
     d->rx_count = VIRTIO_NET_RX_BUFFERS;
     d->tx_available = UINT64_MAX >> (64 - VIRTIO_NET_BUFFERS);
+    d->tx_oldest = d->tx_newest = TX_NO_DESCRIPTOR;
     if (!d->transport.ops.register_irq(d->transport.context, source, interrupt, d)) { error = -KERNEL_EIO; goto failed; }
     d->irq_registered = 1;
     {
@@ -534,13 +561,9 @@ uint64_t virtio_net_watchdog_deadline(struct virtio_net_device *d)
     uint64_t now = arch_time_read();
     uint64_t interval = d->frequency * 5;
     uint64_t remaining = interval;
-    if (!d->failed) {
-        for (uint64_t posted = d->tx_posted; posted; posted &= posted - 1) {
-            unsigned id = first_tx_slot(posted);
-            uint64_t age = now - d->tx_time[d->tx_map[id]];
-            if (age >= interval) return now;
-            if (interval - age < remaining) remaining = interval - age;
-        }
+    if (!d->failed && d->tx_posted) {
+        uint64_t age = now - d->tx_time[d->tx_map[d->tx_oldest]];
+        remaining = age < interval ? interval - age : 0;
     }
     /* Even an empty queue sets a deadline no later than the expiry of a
      * descriptor published after this snapshot. Submission need not wake. */
@@ -564,12 +587,10 @@ static int service(struct virtio_net_device *d, int poll)
         }
         harvest(d);
         if (!d->failed && d->tx_posted) {
+            unsigned i = d->tx_oldest;
             uint64_t now = arch_time_read();
-            for (uint64_t posted = d->tx_posted; posted; posted &= posted - 1) {
-                unsigned i = first_tx_slot(posted);
-                unsigned b = d->tx_map[i];
-                if (now - d->tx_time[b] >= d->frequency * 5) { fail(d, "tx-timeout", 1, i, 0); break; }
-            }
+            if (now - d->tx_time[d->tx_map[i]] >= d->frequency * 5)
+                fail(d, "tx-timeout", 1, i, 0);
         }
         /* Polling only skips the status read when there is nothing to publish. */
         if (poll && (rx_refill_pending(d) ||

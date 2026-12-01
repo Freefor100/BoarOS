@@ -107,6 +107,31 @@ unsigned signal_cpu_timer_check_locked(struct kernel_task *,const struct kernel_
 void signal_cpu_timer_notify(struct kernel_task *,unsigned);
 
 extern struct kernel_scheduler scheduler;
+
+static inline int scheduler_load_active(const struct kernel_task *task, unsigned state)
+{
+    return (state == KERNEL_THREAD_STATE_READY || state == KERNEL_THREAD_STATE_RUNNING ||
+        (state == KERNEL_THREAD_STATE_BLOCKED && !kernel_wait_record_interruptible(&task->wait)));
+}
+
+/* Each CPU owns its delta with IRQs disabled. A later transition can occur
+ * on another CPU, so the sample sums all deltas modulo 2^64. */
+static inline void scheduler_load_change(int delta)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    uint64_t previous = __atomic_load_n(&cpu->load_delta, __ATOMIC_RELAXED);
+    __atomic_store_n(&cpu->load_delta, previous + (uint64_t)delta, __ATOMIC_RELAXED);
+}
+
+static inline void scheduler_change_load_state(struct kernel_task *task, unsigned state)
+{
+    if (task->accounted) {
+        unsigned old = __atomic_load_n(&task->state, __ATOMIC_RELAXED);
+        int delta = scheduler_load_active(task, state) - scheduler_load_active(task, old);
+        if (delta) scheduler_load_change(delta);
+    }
+    __atomic_store_n(&task->state, state, __ATOMIC_RELAXED);
+}
 /* Boot-only initialization before secondary/task publication. */
 void kernel_futex_init(void);
 void kernel_kcmp_initialize(void);

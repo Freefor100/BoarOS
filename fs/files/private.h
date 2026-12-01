@@ -73,8 +73,8 @@ struct kernel_file_slot {
 };
 
 struct kernel_files_record {
+    struct kernel_files_retire_queue cleanup;
     struct kernel_file_slot *slots;
-    _Atomic(struct kernel_open_file_description *) cleanup_files;
     struct kernel_record_lock *record_locks;
     struct kernel_files_statistics statistics;
     uint32_t references;

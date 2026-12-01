@@ -501,10 +501,10 @@ static enum kernel_files_status cleanup_description(
 enum kernel_files_status kernel_files_drain_file_cleanup(
     struct kernel_files *files)
 {
-    if (!__atomic_load_n(&files->record->cleanup_files,__ATOMIC_ACQUIRE)) return KERNEL_FILES_STATUS_OK;
+    if (!__atomic_load_n(&files->record->cleanup.first,__ATOMIC_ACQUIRE)) return KERNEL_FILES_STATUS_OK;
     struct kernel_open_file_description *pending;
     { KERNEL_FILES_SCOPE(guard, files);
-      pending=files->record->cleanup_files; files->record->cleanup_files=0; }
+      pending=files->record->cleanup.first; files->record->cleanup.first=0; }
     struct kernel_open_file_description *failed = 0;
     while (pending) {
         struct kernel_open_file_description *description = pending;
@@ -699,8 +699,8 @@ void kernel_files_queue_description(
     struct kernel_open_file_description *description)
 {
     KERNEL_FILES_SCOPE(guard, files);
-    description->cleanup_next = files->record->cleanup_files;
-    files->record->cleanup_files = description;
+    description->cleanup_next = files->record->cleanup.first;
+    files->record->cleanup.first = description;
 #if BOAROS_MAX_CPUS == 1
     __atomic_fetch_add(&kernel_files_cleanup_pending, 1U, __ATOMIC_RELEASE);
 #endif

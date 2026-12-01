@@ -1197,7 +1197,7 @@ static void signal_resume_stopped(struct kernel_task *task)
     if (task->state != KERNEL_THREAD_STATE_STOPPED) return;
     KERNEL_RUN_SET(runs);
     stopped_unlink_locked(task);
-    task->state = KERNEL_THREAD_STATE_READY;
+    scheduler_change_load_state(task, KERNEL_THREAD_STATE_READY);
 #if BOAROS_USER_SMP
     struct kernel_task *leader=signal_group_leader(task);
     if ((task->signal_pending | (leader ? leader->group_pending : 0)) & ~task->signal_blocked)
@@ -2122,7 +2122,7 @@ static void signal_stop_member(struct kernel_task *task, uint32_t sig)
     task->wait_status = (uint32_t)(sig << 8) | LINUX_WAIT_STOPPED;
     task->stop_notified = 0U;
     task->continue_notified = 0U;
-    task->state = KERNEL_THREAD_STATE_STOPPED;
+    scheduler_change_load_state(task, KERNEL_THREAD_STATE_STOPPED);
     stopped_append_locked(task);
 }
 

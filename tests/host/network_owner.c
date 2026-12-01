@@ -112,10 +112,12 @@ static _Thread_local struct kernel_io_context test_context;
 _Thread_local uintptr_t network_host_irq = RISCV_SSTATUS_SIE;
 _Thread_local unsigned network_host_irq_saves,network_host_irq_restores;
 static unsigned scoped_lookup_contract;
+static _Thread_local unsigned route_index_lookups;
 struct netif *__real_netif_get_by_index(u8_t index);
 struct netif *__wrap_netif_get_by_index(u8_t index)
 {
     if(scoped_lookup_contract)CHECK(protocol_current_owner()==kernel_io_context_current());
+    route_index_lookups++;
     return __real_netif_get_by_index(index);
 }
 static unsigned heap_allocations,protocol_services,allow_ofd_release,heap_fail_after,heap_fail_again;
@@ -856,6 +858,11 @@ static err_t route_interface_init(struct netif *interface)
     interface->output = etharp_output; interface->linkoutput = route_link_output;
     return ERR_OK;
 }
+static err_t route_link_submit(struct netif *interface,struct pbuf *packet,int more)
+{
+    (void)more;
+    return route_link_output(interface,packet);
+}
 static void ipv4_route_output(void)
 {
     kernel_socket_network_initialize();
@@ -888,8 +895,40 @@ static void ipv4_route_output(void)
     CHECK(route_frame[12] == 8 && route_frame[13] == 0 && !memcmp(route_frame + 30, &remote.addr, 4));
     CHECK(!kernel_socket_default_route(NULL, "eth0", gateway.addr, 1));
     CHECK(etharp_output(&interface, packet, &remote) == ERR_RTE);
-    pbuf_free(packet); etharp_cleanup_netif(&interface); netif_remove(&interface);
-    puts("PASS configured IPv4 gateway determines the ARP target for off-subnet traffic");
+
+    struct kernel_net_namespace *ns=kernel_netns_initial();
+    unsigned index=netif_get_index(&interface);
+    struct kernel_ipv4_route_update route={.destination=remote.addr,.gateway=gateway.addr,
+        .index=index,.prefix=32};
+    CHECK(!kernel_net_ipv4_route_change(ns,&route,IPV4_ROUTE_CREATE,1));
+    unsigned before=route_index_lookups;
+    CHECK(boaros_netns_ip4_route(0,&remote)==&interface);
+    CHECK(route_index_lookups==before+1);
+    CHECK(etharp_output(&interface,packet,&remote)==ERR_OK);
+    CHECK(route_index_lookups==before+1 && !memcmp(route_frame,gateway_mac,6));
+    interface.boaros_link_submit=route_link_submit;
+    struct boaros_ipv4_path cached;
+    boaros_ipv4_path_resolve(&cached,&interface,&local,&remote,0,BOAROS_IPV4_PMTUDISC_WANT,IP_PROTO_UDP);
+    CHECK(cached.generation && !memcmp(&cached.link_destination,gateway_mac,6));
+    CHECK(route_index_lookups==before+1);
+
+    netif_set_link_down(&interface);
+    CHECK(!boaros_netns_ip4_route(0,&remote));
+    netif_set_link_up(&interface);
+    CHECK(boaros_netns_ip4_route(0,&remote)==&interface);
+    IP4_ADDR(&gateway,10,77,0,3);
+    route.gateway=gateway.addr;
+    CHECK(!kernel_net_ipv4_route_change(ns,&route,IPV4_ROUTE_REPLACE,1));
+    CHECK(etharp_output(&interface,packet,&remote)==ERR_OK);
+    CHECK(route_frame[12]==8 && route_frame[13]==6 && !memcmp(route_frame+38,&gateway.addr,4));
+    boaros_ipv4_path_resolve(&cached,&interface,&local,&remote,0,BOAROS_IPV4_PMTUDISC_WANT,IP_PROTO_UDP);
+    CHECK(!cached.generation);
+
+    pbuf_free(packet);
+    netif_remove(&interface);
+    CHECK(!netif_get_by_index((u8_t)index) && !boaros_netns_ip4_route(0,&remote));
+    CHECK(!kernel_net_ipv4_route_change(ns,&route,0,0));
+    puts("PASS IPv4 route and ARP share selection, then refresh after link, route and interface changes");
 }
 static void tcp_ephemeral_ports(void)
 {
@@ -5085,7 +5124,7 @@ static void udp_caller_submit(void)
     }
     kernel_socket_protocol_enter(&scope);
     struct netif *lo=loopback_netif();
-    socket_set_interface_up(lo,0);
+    kernel_socket_set_netif_up(lo,0);
     struct kernel_socket_write_request withdrawn = {
         .socket=sender, .payload_size=1,
         .protocol_payload=pbuf_alloc(PBUF_TRANSPORT,1,PBUF_RAM),
@@ -5094,7 +5133,7 @@ static void udp_caller_submit(void)
     CHECK(udp4_try_loopback(&withdrawn)==DATAGRAM_REQUIRES_WORKER &&
           withdrawn.protocol_payload && wakes==2 && receiver->rx_bytes==5);
     pbuf_free(withdrawn.protocol_payload);
-    socket_set_interface_up(lo,1);
+    kernel_socket_set_netif_up(lo,1);
     kernel_socket_protocol_leave(&scope);
     CHECK(kernel_wait_node_remove_sync(&readable)==KERNEL_SCHEDULER_STATUS_OK);
     kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);

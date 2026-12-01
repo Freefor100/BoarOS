@@ -1294,16 +1294,10 @@ out:
 
 static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **file_owner,
+    struct kernel_open_file_description **file_owner, struct kernel_socket *socket,
     const struct kernel_syscall_request *request, uint64_t range_size,
     int force_nonblock, int64_t *output)
 {
-    struct kernel_socket *socket = kernel_open_file_socket(*file_owner);
-    if (!socket) {
-        *output = -KERNEL_ENOTSOCK;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-
     uint64_t user_address = request->arguments[4];
     struct kernel_socket_address peer_address;
     struct kernel_socket_call data_call __attribute__((cleanup(kernel_socket_call_end)));
@@ -1353,10 +1347,8 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
             user_address ? &peer_address : NULL,&message_size,&result,
             (flags & KERNEL_SOCKET_MSG_PEEK)?&data_call.message:NULL) != KERNEL_FILES_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    if (result >= 0) {
-        int datagram = kernel_socket_preserves_messages(socket);
-        if ((flags & KERNEL_SOCKET_MSG_TRUNC) && datagram) result = message_size;
-    }
+    if (result >= 0 && (flags & KERNEL_SOCKET_MSG_TRUNC) && kernel_socket_preserves_messages(socket))
+        result = message_size;
     if (result >= 0 && user_address) {
         int address_result = copy_address_out(mm, user_address, request->arguments[5], &peer_address);
         if (address_result != 0) result = address_result;
@@ -1367,18 +1359,13 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
 
 static enum kernel_syscall_status socket_control_or_send_owned(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **file_owner,
+    struct kernel_open_file_description **file_owner, struct kernel_socket *socket,
     const struct kernel_syscall_request *request, uint64_t range_size,
     int force_nonblock, int64_t *output)
 {
     int op = (int)request->number;
     int local = (unsigned)op - 204U <= 5U;
     KERNEL_SERVICE_SCOPE_IF(service, force_nonblock && !local);
-    struct kernel_socket *socket = kernel_open_file_socket(*file_owner);
-    if (!socket) {
-        *output = -KERNEL_ENOTSOCK;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
     struct kernel_socket_address address;
     union linux_sockaddr_storage snapshot = {0};
     struct kernel_socket_address peer_address
@@ -1486,13 +1473,13 @@ static enum kernel_syscall_status socket_control_or_send_owned(
 
 static enum kernel_syscall_status socket_operation_owned(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **file_owner,
+    struct kernel_open_file_description **file_owner, struct kernel_socket *socket,
     const struct kernel_syscall_request *request, uint64_t range_size,
     int force_nonblock, int64_t *output)
 {
     if (request->number == 207)
-        return socket_receive_owned(files, mm, file_owner, request, range_size, force_nonblock, output);
-    return socket_control_or_send_owned(files, mm, file_owner, request, range_size, force_nonblock, output);
+        return socket_receive_owned(files, mm, file_owner, socket, request, range_size, force_nonblock, output);
+    return socket_control_or_send_owned(files, mm, file_owner, socket, request, range_size, force_nonblock, output);
 }
 
 #if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
@@ -1523,12 +1510,7 @@ enum kernel_syscall_status syscall_handle_socket_operation(
     struct kernel_files *files;
     struct kernel_open_file_description *file = NULL;
     struct kernel_mm *mm;
-#if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
     struct kernel_socket *socket = NULL;
-    struct kernel_socket **socket_out = op == 207 ? &socket : NULL;
-#else
-    struct kernel_socket **socket_out = NULL;
-#endif
     int64_t result = 0;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     uint64_t count = request->arguments[2];
@@ -1542,17 +1524,17 @@ enum kernel_syscall_status syscall_handle_socket_operation(
     }
     enum kernel_syscall_status status = borrow_socket(caller, (int32_t)request->arguments[0],
         &files, &file, op == 242 ? (uint32_t)request->arguments[3] : 0,
-        transfer ? &mm : NULL, socket_out, &result);
+        transfer ? &mm : NULL, &socket, &result);
     if (status) return status;
     if (!result) {
 #if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
-        if (socket && recvfrom_udp_wire(socket,mm,&file,request,(uint32_t)count,&result))
+        if (op == 207 && recvfrom_udp_wire(socket,mm,&file,request,(uint32_t)count,&result))
             status = KERNEL_SYSCALL_STATUS_OK;
         else
 #endif
         if (!transfer && kernel_task_mm_borrow_mutable(caller, &mm))
             status = KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        else status = socket_operation_owned(files, mm, &file, request, count, 0, &result);
+        else status = socket_operation_owned(files, mm, &file, socket, request, count, 0, &result);
         if (release_socket(&file)) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     decoded->value = result;
@@ -1670,6 +1652,6 @@ int64_t kernel_io_uring_socket_execute(struct kernel_files *files, struct kernel
     default:
         return -KERNEL_EINVAL;
     }
-    return socket_operation_owned(files, mm, owner, &request, count, 1, &result) ?
+    return socket_operation_owned(files, mm, owner, socket, &request, count, 1, &result) ?
         -KERNEL_EIO : result;
 }

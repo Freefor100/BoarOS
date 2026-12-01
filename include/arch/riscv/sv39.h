@@ -263,7 +263,8 @@ enum riscv_sv39_status riscv_sv39_user_mark_cow_page(
     struct riscv_sv39_user_space *, uint64_t);
 enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
     struct riscv_sv39_user_space *, struct riscv_sv39_user_space *,
-    int (*)(void *, uint64_t), void *);
+    int (*)(void *, uint64_t),
+    enum riscv_sv39_status (*)(void *, uint64_t, uint64_t, uint64_t), void *);
 
 /*
  * Changes access for owned leaves in [start, end).  permissions == 0 keeps

@@ -1404,6 +1404,7 @@ static uint64_t fork_child_entry(uint64_t leaf, int action)
 
 static enum arch_mmu_status fork_fill_leaf_table(struct arch_mmu_user_space *to,
     const uint64_t *parent_entries, uint64_t base, int (*policy)(void *, uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
     void *context, int *executable)
 {
     uint64_t *child_entries = NULL;
@@ -1452,21 +1453,31 @@ static enum arch_mmu_status fork_fill_leaf_table(struct arch_mmu_user_space *to,
         to->protected_pages += protected;
         to->cow_pages += cow;
         resident_peak(to);
+        if (copy_pinned && cow) {
+            for (unsigned i = 0; i < count; i++) {
+                if (!(entries[i] & PTE_COW)) continue;
+                uint64_t address = base + slots[i] * BOAROS_PAGE_SIZE;
+                enum arch_mmu_status status = copy_pinned(context, address, refs[i], entries[i]);
+                if (status) return status;
+            }
+        }
     }
     return ARCH_MMU_STATUS_OK;
 }
 
 static enum arch_mmu_status fork_tree(struct arch_mmu_user_space *to,struct arch_mmu_user_space *from,
-    uint64_t root,unsigned level,uint64_t base,int (*shared)(void *,uint64_t),void *context,int commit,int *executable)
+    uint64_t root,unsigned level,uint64_t base,int (*shared)(void *,uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
+    void *context,int commit,int *executable)
 {
     uint64_t *p=table(from,root), span=UINT64_C(1)<<(14+level*11);
-    if (!level && !commit) return fork_fill_leaf_table(to, p, base, shared, context, executable);
+    if (!level && !commit) return fork_fill_leaf_table(to, p, base, shared, copy_pinned, context, executable);
     for (unsigned i=0;i<ENTRIES;i++) {
         if (!p[i]) continue;
         uint64_t v=base+i*span;
         if (level && !(level == 1 && (p[i] & PTE_HUGE))) {
             if (!directory_entry(p[i])) return ARCH_MMU_STATUS_STATE;
-            enum arch_mmu_status status=fork_tree(to,from,p[i],level-1,v,shared,context,commit,executable);
+            enum arch_mmu_status status=fork_tree(to,from,p[i],level-1,v,shared,copy_pinned,context,commit,executable);
             if (status!=ARCH_MMU_STATUS_OK) return status;
         } else {
             uint64_t leaf=p[i]; uint32_t order=level?HUGE_ORDER:0, pages=1U<<order;
@@ -1502,14 +1513,15 @@ static enum arch_mmu_status fork_tree(struct arch_mmu_user_space *to,struct arch
     return ARCH_MMU_STATUS_OK;
 }
 enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *to,struct arch_mmu_user_space *from,
-    int (*shared)(void *,uint64_t),void *context)
+    int (*shared)(void *,uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context)
 {
     if (!live(from)) return ARCH_MMU_STATUS_STATE;
     struct arch_mmu_page_table kernel={.allocator=from->allocator,.state=ARCH_MMU_STATE_ACTIVE};
     enum arch_mmu_status status=arch_mmu_user_space_init(to,from->allocator,&kernel);
     if (status!=ARCH_MMU_STATUS_OK) return status;
     int executable = 0;
-    status=fork_tree(to,from,from->root_address,2,0,shared,context,0,&executable);
+    status=fork_tree(to,from,from->root_address,2,0,shared,copy_pinned,context,0,&executable);
     if (status!=ARCH_MMU_STATUS_OK) return status;
     /* The first context activation publishes the child root and flushes user
      * translations. Only the separate commit modifies parent permissions. */
@@ -1519,8 +1531,8 @@ enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space
 enum arch_mmu_status arch_mmu_user_space_fork(struct arch_mmu_user_space *to,
     struct arch_mmu_user_space *from, int (*shared)(void *, uint64_t), void *context)
 {
-    enum arch_mmu_status status = arch_mmu_user_space_fork_prepare(to, from, shared, context);
-    return status == ARCH_MMU_STATUS_OK ? fork_tree(to,from,from->root_address,2,0,shared,context,1,NULL) : status;
+    enum arch_mmu_status status = arch_mmu_user_space_fork_prepare(to, from, shared, NULL, context);
+    return status == ARCH_MMU_STATUS_OK ? fork_tree(to,from,from->root_address,2,0,shared,NULL,context,1,NULL) : status;
 }
 enum arch_mmu_status arch_mmu_user_resolve_cow(struct arch_mmu_user_space *s,uint64_t v,uint32_t perms)
 {

@@ -157,7 +157,8 @@ unsigned arch_mmu_user_map_required_window(struct arch_mmu_user_space *, uint64_
 enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *, uint64_t);
 enum arch_mmu_status arch_mmu_user_space_fork_prepare(
     struct arch_mmu_user_space *, struct arch_mmu_user_space *,
-    int (*)(void *, uint64_t), void *);
+    int (*)(void *, uint64_t),
+    enum arch_mmu_status (*)(void *, uint64_t, uint64_t, uint64_t), void *);
 
 /* The user-space object and kernel table must use the same allocator. */
 enum arch_mmu_status arch_mmu_user_space_init(

@@ -1222,6 +1222,23 @@ static void indirect_batch_case(unsigned version, int writing, int fragmented)
     if (!writing)
         for (unsigned i = 0; i < 2; i++)
             assert(reads[i].status == KERNEL_BLOCK_STATUS_OK && reads[i].completed == window);
+    if (version == 2 && !writing && !fragmented) {
+        struct block_read_span shuffled[] = {
+            {0, first, window / 2, 0, 0},
+            {window, second, window, 0, 0},
+            {window / 2, first + window / 2, window / 2, 0, 0},
+        };
+        requests_before = device.statistics.requests;
+        memset(first, 0, window);
+        memset(second, 0, window);
+        assert(kernel_block_read_batch(&device.block, shuffled, 3, NULL) == KERNEL_BLOCK_STATUS_OK);
+        assert(device.statistics.requests == requests_before + 1);
+        for (unsigned i = 0; i < 3; i++)
+            assert(shuffled[i].status == KERNEL_BLOCK_STATUS_OK &&
+                shuffled[i].completed == shuffled[i].size);
+        assert(!memcmp(first, sg_disk, window) && !memcmp(second, sg_disk + window, window));
+        puts("PASS shuffled disjoint reads coalesce by disk offset and retain caller completion slots");
+    }
     assert(!device.active && !device.queue.inflight && !device.queue.claimed && !device.batch_claimed);
     fragment_dma = 0;
     assert(destroy_model(&device) == RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations == releases);
@@ -1612,14 +1629,19 @@ static void cross_cpu_notification_case(unsigned version)
 
 static void partition_sector_overlap(void)
 {
-    const struct kernel_block_span writes[] = {
-        {.offset=511, .size=1}, {.offset=512, .size=1}
+    struct batch_transfer parts[3] = {
+        {.offset=511, .remaining=1}, {.offset=512, .remaining=1}, {.offset=513, .remaining=1}
     };
-    struct batch_transfer parts[2] = {{.remaining=1}, {.remaining=1}};
-    assert(!earlier_sector_pending(0, writes, parts, 1));
-    assert(earlier_sector_pending(1, writes, parts, 1));
-    parts[0].remaining=0;
-    assert(!earlier_sector_pending(1, writes, parts, 1));
+    uint32_t dependencies[3];
+    batch_sector_dependencies(parts, 3, dependencies);
+    assert(!dependencies[1] && dependencies[2] == (UINT32_C(1) << 1));
+    parts[0].offset++;
+    parts[1].offset++;
+    parts[2].offset++;
+    batch_sector_dependencies(parts, 3, dependencies);
+    assert(dependencies[1] == 1 && dependencies[2] == 3);
+    uint32_t pending = UINT32_C(1) << 1;
+    assert(!(dependencies[1] & pending) && (dependencies[2] & pending));
 }
 
 int main(int argc, char **argv)

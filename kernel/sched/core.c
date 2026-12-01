@@ -1546,20 +1546,12 @@ static enum kernel_scheduler_status scheduler_sample_load(uint64_t elapsed)
         enum kernel_scheduler_status status = validate_queues_locked();
         if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
     }
-    uint64_t active = 0;
-    struct scheduler_task_cursor cursor;
-    scheduler_task_cursor_begin(&cursor);
-    while (cursor.task) {
-        {
-            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-            struct kernel_task *task = cursor.task;
-            if (task->accounted && (task->state == KERNEL_THREAD_STATE_READY ||
-                task->state == KERNEL_THREAD_STATE_RUNNING ||
-                (task->state == KERNEL_THREAD_STATE_BLOCKED && !kernel_wait_record_interruptible(&task->wait)))) active++;
-        }
-        scheduler_task_cursor_next(&cursor);
-    }
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+    uint64_t active = 0;
+    for (struct kernel_cpu *cpu = scheduler.cpus; cpu; cpu = cpu->scheduler_next)
+        active += __atomic_load_n(&cpu->load_delta, __ATOMIC_RELAXED);
+    /* Concurrent transitions can momentarily straddle two CPU snapshots. */
+    if (active > INT64_MAX) active = 0;
     active <<= 11;
     static const unsigned decay[3] = {1884, 2014, 2037};
     while (scheduler.load_ticks >= period) {

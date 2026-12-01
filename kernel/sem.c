@@ -41,7 +41,7 @@ struct sem_set {
     int64_t otime, ctime;
     struct sem_undo_entry *undo;
     struct kernel_sem_request *head, *tail;
-    uint64_t waiting_members;
+    struct kernel_avl_node *waiting;
     struct sem_member members[];
 };
 struct kernel_sem_request {
@@ -54,6 +54,8 @@ struct kernel_sem_request {
         struct { uint64_t members, changes; };
     };
     struct kernel_sem_request *previous, *next, *wake_next;
+    struct kernel_avl_node wait_index;
+    uint64_t subtree_members, subtree_other_members;
     struct kernel_wait_token token;
     uint32_t references, count, blocking, queued, prepared;
     int result;
@@ -366,6 +368,47 @@ static void request_put(struct kernel_sem_request *request)
     if (!request->count) sem_free(request->buffer);
     sem_free(request);
 }
+static inline int single_decrement(const struct kernel_sem_request *request)
+{
+    return request->count == 1 && request->ops[0].sem_op < 0;
+}
+
+static struct kernel_sem_request *wait_request(struct kernel_avl_node *node)
+{
+    return node ? (void *)((char *)node - offsetof(struct kernel_sem_request, wait_index)) : NULL;
+}
+
+static uint64_t wait_members(struct kernel_avl_node *node, int other)
+{
+    struct kernel_sem_request *request = wait_request(node);
+    return !request ? 0 : other ? request->subtree_other_members : request->subtree_members;
+}
+
+static void wait_index_update(struct kernel_avl_node *node)
+{
+    struct kernel_sem_request *request = wait_request(node);
+    request->subtree_members = request->members |
+        wait_members(node->left, 0) | wait_members(node->right, 0);
+    request->subtree_other_members = (single_decrement(request) ? 0 : request->members) |
+        wait_members(node->left, 1) | wait_members(node->right, 1);
+}
+
+static void request_append(struct kernel_sem_request *request)
+{
+    struct sem_set *set = request->set;
+    uint64_t sequence = set->tail ? set->tail->wait_index.key + 1 : 1;
+    if (!sequence) __builtin_trap();
+    request->previous = set->tail;
+    if (set->tail) set->tail->next = request;
+    else set->head = request;
+    set->tail = request;
+    request->queued = 1;
+    request->wait_index = (struct kernel_avl_node){.key=sequence,.height=1};
+    wait_index_update(&request->wait_index);
+    set->waiting = kernel_avl_insert_node_augmented(set->waiting, &request->wait_index,
+        wait_index_update);
+}
+
 static void request_remove(struct kernel_sem_request *request)
 {
     struct sem_set *set = request->set;
@@ -376,7 +419,8 @@ static void request_remove(struct kernel_sem_request *request)
     else set->tail = request->previous;
     request->next = request->previous = 0;
     request->queued = 0;
-    if (!set->head) set->waiting_members = 0;
+    set->waiting = kernel_avl_remove_node_augmented(set->waiting, &request->wait_index,
+        wait_index_update);
 }
 
 /* Members sharing a bit can cause extra retries, but a missing bit
@@ -455,41 +499,51 @@ static void request_complete(struct kernel_sem_request *request, int result,
     *wake = request;
 }
 
-static inline int single_decrement(const struct kernel_sem_request *request)
+/* Queue position still orders complete vectors. A subtree bitmap can rule
+ * out unrelated requests without changing which eligible vector runs first. */
+static struct kernel_sem_request *wait_match_after(struct kernel_avl_node *node,
+    uint64_t after, uint64_t changes, int other)
 {
-    return request->count == 1 && request->ops[0].sem_op < 0;
+    while (wait_members(node, other) & changes) {
+        if (node->key > after) {
+            struct kernel_sem_request *match = wait_match_after(node->left, after, changes, other);
+            if (match) return match;
+            struct kernel_sem_request *request = wait_request(node);
+            if ((request->members & changes) && (!other || !single_decrement(request)))
+                return request;
+        }
+        node = node->right;
+    }
+    return NULL;
 }
 
 static void set_update(struct sem_set *set, uint64_t changes, struct kernel_sem_request **wake)
 {
-    if (!(set->waiting_members & changes)) return;
-    uint64_t earlier = 0, earlier_other = 0;
+    if (!(wait_members(set->waiting, 0) & changes)) return;
     struct kernel_sem_request *request = set->head;
     while (request) {
+        if (!(request->members & changes)) {
+            request = wait_match_after(set->waiting, request->wait_index.key, changes, 0);
+            continue;
+        }
         struct kernel_sem_request *next = request->next;
-        /* An operation preceding the last blocker can also become invalid. */
-        if (request->members & changes) {
-            int result = request_try(request);
-            if (result != 1) {
-                uint64_t advanced = result ? 0 : request->changes;
-                request_complete(request, result, wake);
-                changes |= advanced;
-                /* A single decrement cannot make a blocked single decrement
-                 * possible. Zero tests and full vectors can still progress. */
-                if ((earlier & advanced) &&
-                    (!single_decrement(request) || (earlier_other & advanced))) {
-                    earlier = earlier_other = 0;
-                    next = set->head;
-                }
-                request = next;
-                continue;
+        int result = request_try(request);
+        if (result != 1) {
+            uint64_t advanced = result ? 0 : request->changes;
+            uint64_t sequence = request->wait_index.key;
+            int retry = advanced && request->previous;
+            int decrement = single_decrement(request);
+            request_complete(request, result, wake);
+            changes |= advanced;
+            /* A single decrement cannot unblock another single decrement.
+             * Zero tests and multi-operation vectors may need another pass. */
+            if (retry) {
+                struct kernel_sem_request *earlier = wait_match_after(set->waiting, 0, advanced, decrement);
+                if (earlier && earlier->wait_index.key < sequence) next = set->head;
             }
         }
-        earlier |= request->members;
-        if (!single_decrement(request)) earlier_other |= request->members;
         request = next;
     }
-    set->waiting_members = earlier;
 }
 static void wake_requests(struct kernel_sem_request *wake)
 {
@@ -571,7 +625,7 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
         else if ((result = permission(set, kernel_credentials_current(), alter ? 2 : 4))) { }
         else {
             result = request_try(request);
-            if (!result && alter && set->waiting_members) {
+            if (!result && alter && set->waiting) {
                 request_members(request);
                 set_update(set, request->changes, &wake);
             } else if (result == 1) {
@@ -584,12 +638,7 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
                     if (prepared) __builtin_trap();
                     request->prepared = 1;
                     request->result = 1;
-                    request->previous = set->tail;
-                    if (set->tail) set->tail->next = request;
-                    else set->head = request;
-                    set->tail = request;
-                    request->queued = 1;
-                    set->waiting_members |= request->members;
+                    request_append(request);
                 }
             }
         }

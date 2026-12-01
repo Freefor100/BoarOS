@@ -108,9 +108,7 @@ int kernel_vfs_umount(struct kernel_vfs_path *root, unsigned flags);
 /* The target lookup of umount must preserve an earlier expiry mark. */
 int kernel_vfs_umount_path_release(struct kernel_vfs_path **owner);
 /* User-return/exit drains fresh retirements; explicit cleanup also retries failures. */
-#if BOAROS_MAX_CPUS == 1
 extern uint32_t kernel_vfs_reap_pending;
-#endif
 int kernel_vfs_reap_mounts(void);
 int kernel_vfs_cleanup_pending(void);
 int kernel_vfs_mount_attach(struct kernel_vfs_mount *mount,

@@ -111,6 +111,7 @@ static netif_ext_callback_t *ext_callback;
 
 #if !LWIP_SINGLE_NETIF
 struct netif *netif_list;
+static struct netif *netif_by_index[UINT8_MAX + 1U];
 #endif /* !LWIP_SINGLE_NETIF */
 struct netif *netif_default;
 
@@ -393,8 +394,16 @@ netif_add(struct netif *netif,
 #endif /* LWIP_IPV6 && LWIP_IPV6_MLD */
 
   /* remember netif specific state information data */
+  unsigned num = netif_num;
+#if !LWIP_SINGLE_NETIF
+  /* Keep index zero invalid and preserve the allocation order across wrap. */
+  while (netif_by_index[num + 1U]) {
+    num = (num + 1U) % UINT8_MAX;
+    if (num == netif_num) return NULL;
+  }
+#endif
   netif->state = state;
-  netif->num = netif_num;
+  netif->num = (u8_t)num;
   netif->input = input;
 
 #if LWIP_ACD
@@ -427,42 +436,13 @@ netif_add(struct netif *netif,
 #endif /* LWIP_IPV6 && LWIP_ND6_ALLOW_RA_UPDATES */
 
 #if !LWIP_SINGLE_NETIF
-  /* Assign a unique netif number in the range [0..254], so that (num+1) can
-     serve as an interface index that fits in a u8_t.
-     We assume that the new netif has not yet been added to the list here.
-     This algorithm is O(n^2), but that should be OK for lwIP.
-     */
-  {
-    struct netif *netif2;
-    int num_netifs;
-    do {
-      if (netif->num == 255) {
-        netif->num = 0;
-      }
-      num_netifs = 0;
-      for (netif2 = netif_list; netif2 != NULL; netif2 = netif2->next) {
-        LWIP_ASSERT("netif already added", netif2 != netif);
-        num_netifs++;
-        LWIP_ASSERT("too many netifs, max. supported number is 255", num_netifs <= 255);
-        if (netif2->num == netif->num) {
-          netif->num++;
-          break;
-        }
-      }
-    } while (netif2 != NULL);
-  }
-  if (netif->num == 254) {
-    netif_num = 0;
-  } else {
-    netif_num = (u8_t)(netif->num + 1);
-  }
+  netif_num = (u8_t)((num + 1U) % UINT8_MAX);
 
   /* add this netif to the list */
-#if BOAROS_USER_SMP
-  boaros_lwip_ipv4_path_changed();
-#endif
   netif->next = netif_list;
   netif_list = netif;
+  netif_by_index[netif_get_index(netif)] = netif;
+  boaros_lwip_ipv4_path_changed();
 #endif /* "LWIP_SINGLE_NETIF */
   mib2_netif_added(netif);
 
@@ -533,9 +513,7 @@ netif_do_set_ipaddr(struct netif *netif, const ip4_addr_t *ipaddr, ip_addr_t *ol
     mib2_remove_route_ip4(0, netif);
     /* set new IP address to netif */
     boaros_ipv4_pmtu_clear(netif);
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     ip4_addr_set(ip_2_ip4(&netif->ip_addr), ipaddr);
     IP_SET_TYPE_VAL(netif->ip_addr, IPADDR_TYPE_V4);
     mib2_add_ip4(netif);
@@ -610,11 +588,16 @@ netif_do_set_netmask(struct netif *netif, const ip4_addr_t *netmask, ip_addr_t *
     mib2_remove_route_ip4(0, netif);
     /* set new netmask to netif */
     boaros_ipv4_pmtu_clear(netif);
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     ip4_addr_set(ip_2_ip4(&netif->netmask), netmask);
     IP_SET_TYPE_VAL(netif->netmask, IPADDR_TYPE_V4);
+    u32_t mask = lwip_ntohl(netmask->addr);
+    u8_t prefix = 0;
+    while (mask & 0x80000000U) {
+      prefix++;
+      mask <<= 1;
+    }
+    netif->boaros_ip4_prefix = prefix;
     mib2_add_route_ip4(0, netif);
     LWIP_DEBUGF(NETIF_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("netif: netmask of interface %c%c set to %"U16_F".%"U16_F".%"U16_F".%"U16_F"\n",
                 netif->name[0], netif->name[1],
@@ -677,9 +660,7 @@ netif_do_set_gw(struct netif *netif, const ip4_addr_t *gw, ip_addr_t *old_gw)
     LWIP_UNUSED_ARG(old_gw);
 #endif
 
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     ip4_addr_set(ip_2_ip4(&netif->gw), gw);
     IP_SET_TYPE_VAL(netif->gw, IPADDR_TYPE_V4);
     LWIP_DEBUGF(NETIF_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("netif: GW address of interface %c%c set to %"U16_F".%"U16_F".%"U16_F".%"U16_F"\n",
@@ -878,9 +859,6 @@ netif_remove(struct netif *netif)
     netif_set_default(NULL);
   }
 #if !LWIP_SINGLE_NETIF
-#if BOAROS_USER_SMP
-  boaros_lwip_ipv4_path_changed();
-#endif
   /*  is it the first netif? */
   if (netif_list == netif) {
     netif_list = netif->next;
@@ -897,6 +875,8 @@ netif_remove(struct netif *netif)
       return; /* netif is not on the list */
     }
   }
+  netif_by_index[netif_get_index(netif)] = NULL;
+  boaros_lwip_ipv4_path_changed();
 #endif /* !LWIP_SINGLE_NETIF */
   mib2_netif_removed(netif);
 #if LWIP_NETIF_REMOVE_CALLBACK
@@ -926,11 +906,9 @@ netif_set_default(struct netif *netif)
     /* install default route */
     mib2_add_route_ip4(1, netif);
   }
-#if BOAROS_USER_SMP
   if (netif_default != netif) {
     boaros_lwip_ipv4_path_changed();
   }
-#endif
   netif_default = netif;
   LWIP_DEBUGF(NETIF_DEBUG, ("netif: setting default interface %c%c\n",
                             netif ? netif->name[0] : '\'', netif ? netif->name[1] : '\''));
@@ -949,9 +927,7 @@ netif_set_up(struct netif *netif)
   LWIP_ERROR("netif_set_up: invalid netif", netif != NULL, return);
 
   if (!(netif->flags & NETIF_FLAG_UP)) {
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     netif_set_flags(netif, NETIF_FLAG_UP);
 
     MIB2_COPY_SYSUPTIME_TO(&netif->ts);
@@ -1041,9 +1017,7 @@ netif_set_down(struct netif *netif)
     }
 #endif
 
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     netif_clear_flags(netif, NETIF_FLAG_UP);
     MIB2_COPY_SYSUPTIME_TO(&netif->ts);
 
@@ -1105,9 +1079,7 @@ netif_set_link_up(struct netif *netif)
   LWIP_ERROR("netif_set_link_up: invalid netif", netif != NULL, return);
 
   if (!(netif->flags & NETIF_FLAG_LINK_UP)) {
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     netif_set_flags(netif, NETIF_FLAG_LINK_UP);
 
 #if LWIP_DHCP
@@ -1149,9 +1121,7 @@ netif_set_link_down(struct netif *netif)
 #if LWIP_IPV4
     boaros_ipv4_pmtu_clear(netif);
 #endif
-#if BOAROS_USER_SMP
     boaros_lwip_ipv4_path_changed();
-#endif
     netif_clear_flags(netif, NETIF_FLAG_LINK_UP);
 
 #if LWIP_AUTOIP
@@ -2022,19 +1992,12 @@ netif_index_to_name(u8_t idx, char *name)
 struct netif *
 netif_get_by_index(u8_t idx)
 {
-  struct netif *netif;
-
   LWIP_ASSERT_CORE_LOCKED();
-
-  if (idx != NETIF_NO_INDEX) {
-    NETIF_FOREACH(netif) {
-      if (idx == netif_get_index(netif)) {
-        return netif; /* found! */
-      }
-    }
-  }
-
-  return NULL;
+#if LWIP_SINGLE_NETIF
+  return netif_default && idx == netif_get_index(netif_default) ? netif_default : NULL;
+#else
+  return netif_by_index[idx];
+#endif
 }
 
 /**

@@ -336,6 +336,39 @@ static void fork_cow(void)
     assert(parent_mapping.physical_address == child_mapping.physical_address); /* 最后引用原地恢复。 */
 }
 
+static void fork_cow_with_long_pin(void)
+{
+    uint64_t base;
+    uint64_t length = 3 * BOAROS_PAGE_SIZE;
+    assert(!kernel_mm_mmap_anonymous(&mm[0], 0x67000000, length,
+        KERNEL_MM_READ | KERNEL_MM_WRITE, KERNEL_MM_MAP_FIXED, &base));
+    unsigned char byte = 0x29;
+    size_t copied;
+    assert(!kernel_copy_to_user(&mm[0], base, &byte, 1, &copied) && copied == 1);
+    uint64_t adjacent = base + 2 * BOAROS_PAGE_SIZE;
+    assert(!kernel_copy_to_user(&mm[0], adjacent, &byte, 1, &copied) && copied == 1);
+    struct kernel_mm_long_pin pin = {0};
+    assert(!kernel_mm_long_pin_acquire(&mm[0], base, &pin));
+    assert(!kernel_mm_fork(&child, &mm[0]));
+    struct kernel_mm_mapping parent, inherited;
+    assert(!kernel_mm_lookup(&mm[0], adjacent, &parent));
+    assert(!kernel_mm_lookup(&child, adjacent, &inherited));
+    assert(inherited.physical_address == parent.physical_address);
+    assert(!kernel_mm_lookup(&child, base, &inherited));
+    assert(inherited.physical_address != pin.physical);
+    *(unsigned char *)pin.page = 0x83;
+    assert(!kernel_copy_from_user(&mm[0], &byte, base, 1, &copied) && byte == 0x83);
+    assert(!kernel_mm_context(&child, &child_context));
+    mm_test_context = child_context;
+    assert(!kernel_copy_from_user(&child, &byte, base, 1, &copied) && byte == 0x29);
+    mm_test_context = context;
+    kernel_mm_long_pin_release(&pin);
+    assert(!kernel_mm_release(&child));
+    child = (struct kernel_mm){0};
+    assert(!kernel_mm_munmap(&mm[0], base, length));
+    puts("MM fork preserves the snapshot of pinned frames, shares unpinned neighbors and returns both references");
+}
+
 static void anonymous_zero_aliases(void)
 {
     const uint64_t page = BOAROS_PAGE_SIZE;
@@ -823,6 +856,7 @@ int main(void)
     self_pin_fault();
     fault_candidates();
     fork_cow();
+    fork_cow_with_long_pin();
     anonymous_zero_aliases();
     shared_anonymous_read_window();
     retirement();

@@ -13,6 +13,8 @@ struct kernel_vfs_path;
 struct kernel_elf64_source;
 struct kernel_io_context;
 struct kernel_mm_record;
+struct kernel_mm_file_source;
+struct kernel_mm_elf_source;
 struct kernel_heap;
 struct kernel_futex_key;
 
@@ -81,9 +83,18 @@ enum kernel_mm_status kernel_mm_flush_instructions(struct kernel_mm *, int local
 unsigned kernel_mm_membarrier_registrations(const struct kernel_mm *);
 void kernel_mm_membarrier_register(struct kernel_mm *, unsigned);
 unsigned kernel_mm_membarrier_active(const struct kernel_mm *);
-#if BOAROS_MAX_CPUS == 1
 extern uint32_t kernel_mm_retired_sources_pending;
-#endif
+/* First member of an owned address-space record. */
+struct kernel_mm_retired_sources {
+    _Atomic(struct kernel_mm_file_source *) files;
+    _Atomic(struct kernel_mm_elf_source *) elf;
+};
+static inline int kernel_mm_has_retired_sources(const struct kernel_mm *mm)
+{
+    const struct kernel_mm_retired_sources *sources = (const void *)mm->record;
+    return sources && (__atomic_load_n(&sources->files, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&sources->elf, __ATOMIC_ACQUIRE));
+}
 enum kernel_mm_status kernel_mm_check_files_domain(const struct kernel_mm *, const struct kernel_heap *);
 
 struct kernel_mm_mapping {

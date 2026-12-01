@@ -156,6 +156,7 @@ struct kernel_mm_range_claim {
 };
 
 struct kernel_mm_record {
+    struct kernel_mm_retired_sources retired_sources;
     uint64_t futex_id;
     uint32_t references;
     uint32_t users;
@@ -204,7 +205,6 @@ struct kernel_mm_record {
     struct kernel_vma_set *vmas;
     struct kernel_heap *vma_heap;
     struct kernel_mm_file_source *file_sources;
-    _Atomic(struct kernel_mm_file_source *) retired_file_sources;
     struct mm_huge_map *huge_maps, *retired_huge_maps;
     struct kernel_mm_shared_anon *shared_anon;
     struct kernel_mm_shared_anon *retired_shared_anon;
@@ -222,7 +222,6 @@ struct kernel_mm_record {
     unsigned alias_resident_count;
     uint64_t private_read_window_end, private_read_window_generation;
     struct kernel_mm_elf_source *elf_sources;
-    _Atomic(struct kernel_mm_elf_source *) retired_elf_sources;
     struct kernel_open_file_description *executable_file;
     uint32_t future_lock_flags;
     struct mm_lazy_page *lazy_pages, *lazy_retired, **lazy_buckets;
@@ -1299,7 +1298,7 @@ uint32_t kernel_mm_retired_sources_pending;
  * so a later operation/user return must still find the cleanup obligation. */
 static struct kernel_mm_file_source *take_ready_file_sources(struct kernel_mm_record *record)
 {
-    struct kernel_mm_file_source *pending=record->retired_file_sources;
+    struct kernel_mm_file_source *pending=record->retired_sources.files;
     struct kernel_mm_file_source *ready=NULL,*busy=NULL;
 #if BOAROS_MAX_CPUS == 1
     uint32_t taken = 0;
@@ -1316,7 +1315,7 @@ static struct kernel_mm_file_source *take_ready_file_sources(struct kernel_mm_re
 #endif
         }
     }
-    record->retired_file_sources=busy;
+    record->retired_sources.files=busy;
 #if BOAROS_MAX_CPUS == 1
     if (taken) __atomic_fetch_sub(&kernel_mm_retired_sources_pending, taken, __ATOMIC_ACQ_REL);
 #endif
@@ -1341,7 +1340,7 @@ static int release_file_sources(struct kernel_mm_record *record,
         kernel_rwlock_write(&record->operations,&guard);
     while (failed) {
         struct kernel_mm_file_source *source=failed; failed=source->next;
-        source->next=record->retired_file_sources; record->retired_file_sources=source;
+        source->next=record->retired_sources.files; record->retired_sources.files=source;
 #if BOAROS_MAX_CPUS == 1
         __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
 #endif
@@ -1373,7 +1372,7 @@ static enum kernel_mm_status drain_file_sources(
         }
         *link = source->next;
         source->draining=1;
-        source->next=record->retired_file_sources; record->retired_file_sources=source;
+        source->next=record->retired_sources.files; record->retired_sources.files=source;
 #if BOAROS_MAX_CPUS == 1
         __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
 #endif
@@ -1416,7 +1415,7 @@ static int release_elf_sources(struct kernel_mm_record *record,
         kernel_rwlock_write(&record->operations,&guard);
     while (failed) {
         struct kernel_mm_elf_source *source=failed; failed=source->next;
-        source->next=record->retired_elf_sources; record->retired_elf_sources=source;
+        source->next=record->retired_sources.elf; record->retired_sources.elf=source;
 #if BOAROS_MAX_CPUS == 1
         __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
 #endif
@@ -1426,7 +1425,7 @@ static int release_elf_sources(struct kernel_mm_record *record,
 
 static struct kernel_mm_elf_source *take_ready_elf_sources(struct kernel_mm_record *record)
 {
-    struct kernel_mm_elf_source *pending=record->retired_elf_sources;
+    struct kernel_mm_elf_source *pending=record->retired_sources.elf;
     struct kernel_mm_elf_source *ready=NULL,*busy=NULL;
 #if BOAROS_MAX_CPUS == 1
     uint32_t taken = 0;
@@ -1443,7 +1442,7 @@ static struct kernel_mm_elf_source *take_ready_elf_sources(struct kernel_mm_reco
 #endif
         }
     }
-    record->retired_elf_sources=busy;
+    record->retired_sources.elf=busy;
 #if BOAROS_MAX_CPUS == 1
     if (taken) __atomic_fetch_sub(&kernel_mm_retired_sources_pending, taken, __ATOMIC_ACQ_REL);
 #endif
@@ -1479,7 +1478,7 @@ static enum kernel_mm_status drain_elf_sources(
         }
         *link = entry->next;
         entry->draining=1;
-        entry->next=record->retired_elf_sources; record->retired_elf_sources=entry;
+        entry->next=record->retired_sources.elf; record->retired_sources.elf=entry;
 #if BOAROS_MAX_CPUS == 1
         __atomic_fetch_add(&kernel_mm_retired_sources_pending, 1U, __ATOMIC_RELEASE);
 #endif
@@ -1727,6 +1726,8 @@ struct fork_policy_cursor {
     const struct kernel_vma_set *vmas;
     uint64_t start, end;
     int action;
+    struct kernel_mm_record *pinned_parent, *child;
+    uint64_t first_pinned, last_pinned;
 };
 
 static int long_pin_present(struct kernel_mm_record *record, uint64_t physical)
@@ -1738,35 +1739,45 @@ static int long_pin_present(struct kernel_mm_record *record, uint64_t physical)
     return node != NULL;
 }
 
-/* Long-lived device writes cannot follow a later COW split. Copy the
- * corresponding child's private pages before publishing either space. */
-static enum arch_mmu_status fork_copy_long_pins(struct kernel_mm_record *parent,
-    struct kernel_mm_record *child)
+/* The parent's exclusive operation gate prevents new pins. Retiring a
+ * pin can only shrink this range, and the exact lookup still holds metadata. */
+static void fork_pinned_range(struct fork_policy_cursor *policy,
+    struct kernel_mm_record *parent, struct kernel_mm_record *child)
 {
-    uint64_t cursor = 0, address;
-    enum arch_mmu_status status;
-    while (!(status = arch_mmu_user_next_owned(&child->space, &cursor,
-            ARCH_MMU_USER_LIMIT, &address))) {
-        struct kernel_mm_leaf leaf;
-        if (arch_mmu_user_leaf_snapshot(&child->space, address, &leaf)) __builtin_trap();
-        if (!leaf.cow || !long_pin_present(parent, leaf.physical_address)) continue;
-        struct kernel_vma vma;
-        if (leaf.order || kernel_vma_set_lookup(child->vmas, address, &vma)) __builtin_trap();
-        uint64_t copy;
-        if (physical_page_allocate(child->space.allocator, &copy))
-            return ARCH_MMU_STATUS_NO_MEMORY;
-        void *destination, *source;
-        if (physical_page_map_owned(child->space.allocator, copy, &destination) ||
-            physical_page_map_owned(child->space.allocator, leaf.physical_address, &source))
-            __builtin_trap();
-        memcpy(destination, source, BOAROS_PAGE_SIZE);
-        struct kernel_mm_retirement retired = {0};
-        if (arch_mmu_user_cow_commit(&child->space, address, leaf.cookie, copy,
-                backend_permissions_from_mm(vma.permissions), &retired)) __builtin_trap();
-        /* The child's page table has not run on any CPU. */
-        kernel_mm_retirement_release(child->space.allocator, &retired);
-    }
-    return status == ARCH_MMU_STATUS_NOT_MAPPED ? ARCH_MMU_STATUS_OK : status;
+    KERNEL_RAW_READ_SCOPE(guard, &parent->metadata);
+    struct kernel_avl_node *root = parent->long_pins;
+    if (!root) return;
+    policy->pinned_parent = parent;
+    policy->child = child;
+    policy->first_pinned = kernel_avl_first(root)->key;
+    policy->last_pinned = kernel_avl_last(root)->key;
+}
+
+/* Device writes keep the original frame across a later COW split. Copy
+ * that frame while constructing the child's still-private leaf batch. */
+static enum arch_mmu_status fork_copy_long_pin(void *context, uint64_t address,
+    uint64_t physical, uint64_t entry)
+{
+    struct fork_policy_cursor *policy = context;
+    if (physical < policy->first_pinned || physical > policy->last_pinned ||
+        !long_pin_present(policy->pinned_parent, physical))
+        return ARCH_MMU_STATUS_OK;
+    struct kernel_mm_record *child = policy->child;
+    struct kernel_vma vma;
+    if (kernel_vma_set_lookup(child->vmas, address, &vma)) __builtin_trap();
+    uint64_t copy;
+    if (physical_page_allocate(child->space.allocator, &copy))
+        return ARCH_MMU_STATUS_NO_MEMORY;
+    void *destination, *source;
+    if (physical_page_map_owned(child->space.allocator, copy, &destination) ||
+        physical_page_map_owned(child->space.allocator, physical, &source))
+        __builtin_trap();
+    memcpy(destination, source, BOAROS_PAGE_SIZE);
+    struct kernel_mm_retirement retired = {0};
+    if (arch_mmu_user_cow_commit(&child->space, address, entry, copy,
+            backend_permissions_from_mm(vma.permissions), &retired)) __builtin_trap();
+    kernel_mm_retirement_release(child->space.allocator, &retired);
+    return ARCH_MMU_STATUS_OK;
 }
 
 static int fork_vma_action(const struct kernel_vma *vma)
@@ -1996,7 +2007,8 @@ static enum kernel_mm_status mm_fork_impl(
         }
     }
     struct fork_policy_cursor policy = {.vmas = source_record->vmas};
-    bool long_pins = __atomic_load_n(&source_record->long_pins, __ATOMIC_ACQUIRE) != NULL;
+    if (__atomic_load_n(&source_record->long_pins, __ATOMIC_ACQUIRE))
+        fork_pinned_range(&policy, source_record, destination_record);
     size_t inherited_residents = 0;
     struct mm_file_resident *residents = NULL;
     struct mm_file_resident **tail = &residents;
@@ -2038,7 +2050,9 @@ static enum kernel_mm_status mm_fork_impl(
          page && status==KERNEL_MM_STATUS_OK;page=page->next) {
         if (source_record->vmas && fork_leaf_action(&policy,page->address)==ARCH_MMU_FORK_SKIP)
             continue;
-        if (long_pins && long_pin_present(source_record, page->physical)) continue;
+        if (policy.pinned_parent && page->physical >= policy.first_pinned &&
+            page->physical <= policy.last_pinned && long_pin_present(source_record, page->physical))
+            continue;
         struct mm_lazy_page *copy;
         enum kernel_heap_status hs=lazy_reserve(destination_record,destination_record->lazy_count+1);
         if (!hs) hs=kernel_heap_allocate_zeroed(destination_record->vma_heap,1,sizeof(*copy),(void **)&copy);
@@ -2081,9 +2095,8 @@ static enum kernel_mm_status mm_fork_impl(
         return status;
     }
     backend_status = arch_mmu_user_space_fork_prepare(&destination_record->space,
-        &source_record->space, source_record->vmas ? fork_leaf_action : 0, &policy);
-    if (backend_status == ARCH_MMU_STATUS_OK && long_pins)
-        backend_status = fork_copy_long_pins(source_record, destination_record);
+        &source_record->space, source_record->vmas ? fork_leaf_action : NULL,
+        policy.pinned_parent ? fork_copy_long_pin : NULL, &policy);
     if (backend_status == ARCH_MMU_STATUS_OK) {
         int changed = 0;
         if (arch_mmu_user_space_fork_commit(&source_record->space,
@@ -6140,7 +6153,7 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
         if (record->vmas == 0 && !record->huge_maps && record->shared_anon == 0 &&
             record->file_sources == 0 &&
             record->elf_sources == 0 && record->executable_file == 0 &&
-            !record->retired_file_sources && !record->retired_elf_sources) {
+            !record->retired_sources.files && !record->retired_sources.elf) {
             backend_status = arch_mmu_user_space_destroy(&record->space);
             if (backend_status != ARCH_MMU_STATUS_OK) {
                 __builtin_trap();
@@ -6604,8 +6617,8 @@ enum kernel_mm_status kernel_mm_mmap_hugetlb_file(struct kernel_mm *mm,
 void kernel_mm_drain_sources(const struct kernel_mm *mm)
 {
     struct kernel_mm_record *record=mm->record;
-    if (!__atomic_load_n(&record->retired_file_sources,__ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&record->retired_elf_sources,__ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&record->retired_sources.files,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&record->retired_sources.elf,__ATOMIC_ACQUIRE)) return;
     struct mm_operation operation __attribute__((cleanup(mm_operation_end)))={0};
     if (mm_operation_begin(mm,&operation)) __builtin_trap();
 }

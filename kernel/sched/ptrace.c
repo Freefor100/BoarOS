@@ -108,7 +108,8 @@ static void request_stop_locked(struct kernel_task *t,unsigned status)
     if (t->ptrace->phase==TRACE_LISTENING) resume_locked(t->ptrace);
     if (t->state==KERNEL_THREAD_STATE_STOPPED) {
         KERNEL_RUN_SET(runs);
-        stopped_unlink_locked(t); t->state=KERNEL_THREAD_STATE_READY;
+        stopped_unlink_locked(t);
+        scheduler_change_load_state(t, KERNEL_THREAD_STATE_READY);
         if (t->wait.on_cpu) t->wait.ready_pending=1;
         else ready_enqueue_locked(t,0);
     }
