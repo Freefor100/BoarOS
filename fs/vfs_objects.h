@@ -215,6 +215,8 @@ struct kernel_vfs_backend {
     const struct kernel_vfs_file *(*copy_range_backing)(struct kernel_vfs_node *);
     int (*prepare_access)(struct kernel_vfs_path *, unsigned);
     int (*copy_up)(struct kernel_vfs_file *);
+    /* Prepare a private copy for rename on the same ordered journal. */
+    int (*stage_layer_copy)(struct kernel_vfs_file *);
     /* A backend with one directory entry per inode can expose several lookup
      * spellings (VFAT long/short names). They share one canonical path owner. */
     int (*entry_name)(struct kernel_vfs_instance *, uint64_t inode, char *, size_t);
