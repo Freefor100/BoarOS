@@ -198,33 +198,42 @@ static void journal_wake(struct kernel_wait_queue *queue)
     if (kernel_wait_queue_wake_all(queue)) __builtin_trap();
 }
 
-/* Journal state qualification stabilizes progress; the short control domain
- * publishes only completed values and keeps waiter registration independent. */
+static bool journal_progress_current(const struct lwext4_mount_adapter *adapter,
+    const struct jbd_journal *journal, int error)
+{
+    return __atomic_load_n(&adapter->published_sealed, __ATOMIC_RELAXED) == journal->sealed_sequence &&
+        __atomic_load_n(&adapter->published_durable, __ATOMIC_RELAXED) == journal->durable_sequence &&
+        __atomic_load_n(&adapter->published_checkpoint, __ATOMIC_RELAXED) == journal->checkpoint_sequence &&
+        __atomic_load_n(&adapter->published_ordered_release, __ATOMIC_RELAXED) == journal->ordered_release_sequence &&
+        __atomic_load_n(&adapter->published_error, __ATOMIC_RELAXED) == error;
+}
+
+/* The journal state lock keeps the source snapshot stable. Unchanged
+ * progress needs no waiter lock; concurrent publishers recheck there. */
 static int journal_publish_locked(struct lwext4_mount_adapter *adapter)
 {
     struct ext4_fs *fs = adapter->device.fs;
     struct jbd_journal *journal = fs ? fs->jbd_journal : NULL;
     if (!journal || !journal->grouped) return 0;
-    int wake_commit = 0, wake_checkpoint = 0;
+    int prior = __atomic_load_n(&adapter->published_error, __ATOMIC_RELAXED);
+    int error = prior ? prior : mount_error(adapter);
+    if (journal_progress_current(adapter, journal, error)) return 0;
+
+    int wake_commit = 0, wake_checkpoint = 0, complete;
     {
         KERNEL_TASK_LOCK_SCOPE(guard, &adapter->journal_control);
-        /* Stable journal readers may publish concurrently. Compare and update
-         * the adapter's waiter-visible progress under its actual owner lock. */
-        int error = adapter->published_error ? adapter->published_error : mount_error(adapter);
-        if (adapter->published_sealed == journal->sealed_sequence &&
-            adapter->published_durable == journal->durable_sequence &&
-            adapter->published_checkpoint == journal->checkpoint_sequence &&
-            adapter->published_ordered_release == journal->ordered_release_sequence &&
-            adapter->published_error == error) return 0;
+        if (adapter->published_error) error = adapter->published_error;
+        if (journal_progress_current(adapter, journal, error)) return 0;
         int committed = adapter->published_durable != journal->durable_sequence;
         int reclaimed = adapter->published_checkpoint != journal->checkpoint_sequence;
         int failed = adapter->published_error != error;
-        adapter->published_sealed = journal->sealed_sequence;
-        adapter->published_durable = journal->durable_sequence;
-        adapter->published_checkpoint = journal->checkpoint_sequence;
-        adapter->published_ordered_release = journal->ordered_release_sequence;
-        adapter->published_error = error;
-        if (committed || failed) {
+        __atomic_store_n(&adapter->published_sealed, journal->sealed_sequence, __ATOMIC_RELAXED);
+        __atomic_store_n(&adapter->published_durable, journal->durable_sequence, __ATOMIC_RELAXED);
+        __atomic_store_n(&adapter->published_checkpoint, journal->checkpoint_sequence, __ATOMIC_RELAXED);
+        __atomic_store_n(&adapter->published_ordered_release, journal->ordered_release_sequence, __ATOMIC_RELAXED);
+        __atomic_store_n(&adapter->published_error, error, __ATOMIC_RELAXED);
+        complete = committed || failed;
+        if (complete) {
             wake_checkpoint = !adapter->checkpoint_requested;
             adapter->checkpoint_requested = 1;
         }
@@ -236,7 +245,7 @@ static int journal_publish_locked(struct lwext4_mount_adapter *adapter)
     journal_wake(&adapter->journal_progress);
     if (wake_checkpoint) journal_wake(&adapter->checkpoint_work);
     if (wake_commit) journal_wake(&adapter->journal_work);
-    return 1;
+    return complete;
 }
 
 static void backend_unlock(void *lock)
@@ -1503,22 +1512,34 @@ static struct kernel_vfs_sync_request *sync_target_take_first(struct kernel_vfs_
 
 static void complete_sync_waiters(struct lwext4_mount_adapter *adapter)
 {
+    enum { SYNC_COMPLETION_BATCH = 8 };
     for (;;) {
-        struct kernel_vfs_sync_request *request;
+        struct kernel_vfs_sync_request *head = NULL, **tail = &head;
         int error;
+        bool more = false;
         {
             KERNEL_TASK_LOCK_SCOPE(guard, &adapter->journal_control);
-            request = adapter->sync_waiters;
-            while (request && request->index_left) request = request->index_left;
             error = adapter->published_error;
-            if (!request || (!error && adapter->published_durable < request->target)) return;
-            adapter->sync_waiters = sync_target_take_first(adapter->sync_waiters);
-            request->index_left = request->index_right = NULL;
-            request->index_height = 0;
+            for (unsigned count = 0; count < SYNC_COMPLETION_BATCH; count++) {
+                struct kernel_vfs_sync_request *request = adapter->sync_waiters;
+                while (request && request->index_left) request = request->index_left;
+                if (!request || (!error && adapter->published_durable < request->target)) break;
+                adapter->sync_waiters = sync_target_take_first(adapter->sync_waiters);
+                request->index_left = request->index_right = NULL;
+                request->index_height = 0;
+                *tail = request;
+                tail = &request->index_right;
+                more = count + 1 == SYNC_COMPLETION_BATCH && adapter->sync_waiters;
+            }
         }
-        /* Notification can retire the caller's stack. The removed request is
-         * borrowed through this completion; never touch it afterwards. */
-        kernel_vfs_sync_complete(request, lwext4_error(error));
+        while (head) {
+            struct kernel_vfs_sync_request *request = head;
+            head = request->index_right;
+            request->index_right = NULL;
+            /* The caller may retire its stack as soon as completion returns. */
+            kernel_vfs_sync_complete(request, lwext4_error(error));
+        }
+        if (!more) return;
     }
 }
 
@@ -1601,7 +1622,6 @@ static void journal_worker(void *context)
             result = ext4_journal_group_commit(adapter->mount_point, force || metadata == EAGAIN);
             if (ext4_journal_group_progress(adapter->mount_point, &progress) != EOK) __builtin_trap();
         }
-        complete_sync_waiters(adapter);
         uint64_t deadline = 0;
         uint64_t due = progress.deadline_ns;
         times_due = time_deadline(adapter);
@@ -1811,8 +1831,10 @@ static int ext4_backend_remount(struct kernel_vfs_mount *mount, int read_only)
         if (!result) {
             KERNEL_TASK_LOCK_SCOPE(control,&adapter->journal_control);
             if (adapter->sync_waiters) __builtin_trap();
-            adapter->published_sealed=adapter->published_durable=adapter->published_checkpoint=0;
-            adapter->published_ordered_release=0;
+            __atomic_store_n(&adapter->published_sealed, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&adapter->published_durable, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&adapter->published_checkpoint, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&adapter->published_ordered_release, 0, __ATOMIC_RELAXED);
         }
         if (!result) {
             int started=start_journal_workers(mount);

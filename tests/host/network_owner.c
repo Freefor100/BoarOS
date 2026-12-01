@@ -97,9 +97,10 @@ static struct kernel_credentials model_credentials={.effective=KERNEL_CAP_VALID_
 struct model_socket_file {
     struct model_socket_file *next;
     struct kernel_socket *socket;
-    uint32_t references;
+    uint32_t references, flags;
 };
 static struct model_socket_file *model_socket_files;
+static unsigned model_flag_reads;
 static unsigned regular_rights_no_graph, ordinary_control_no_graph, graph_acquisitions;
 static uint64_t model_nofile_limit=KERNEL_RLIMIT_NOFILE_CAP;
 static struct {
@@ -641,6 +642,13 @@ static struct kernel_open_file_description *model_socket_file_create(struct kern
 }
 struct kernel_socket *kernel_open_file_socket(struct kernel_open_file_description *f)
 { struct model_socket_file *file=model_socket_file(f);return file?file->socket:(struct kernel_socket *)(uintptr_t)f; }
+uint32_t kernel_open_file_flags(const struct kernel_open_file_description *f)
+{
+    struct model_socket_file *file = model_socket_file(f);
+    CHECK(file);
+    model_flag_reads++;
+    return file->flags;
+}
 uint32_t kernel_open_file_references(const struct kernel_open_file_description *description)
 { CHECK(!regular_rights_no_graph);struct model_socket_file *file=model_socket_file(description);CHECK(file);return __atomic_load_n(&file->references,__ATOMIC_ACQUIRE); }
 enum kernel_open_file_status kernel_open_file_acquire(struct kernel_open_file_description *f)
@@ -4390,6 +4398,7 @@ static void tcp_readiness_direction(void)
     kernel_wait_queue_add(&server->wait,&writer);
     CHECK(write_buffer(client,"ab",2,0)==2);
     CHECK(server->rx_bytes==2 && reads==1 && !writes);
+    CHECK(kernel_socket_poll_mask(server,KERNEL_POLLIN,NULL)==KERNEL_POLLIN);
 
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
@@ -5472,6 +5481,8 @@ static void unix_named_datagram(void)
     /* Fill the receiver using actual packets, then drain one to dispatch the
      * connected writer callback outside the endpoint lock. */
     for(unsigned i=0;i<11;i++)CHECK(write_buffer(sender,"q",1,KERNEL_SOCKET_MSG_DONTWAIT)==1);
+    CHECK(!sender->unix_space_wait && !kernel_socket_poll_mask(sender,KERNEL_POLLIN,NULL) &&
+        !sender->unix_space_wait);
     CHECK(write_buffer(sender,"q",1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
     CHECK(!(kernel_socket_poll(sender,NULL)&KERNEL_POLLOUT) && sender->unix_space_wait);
     saved=read_named_packet(b,"q");kernel_socket_address_release(&saved);
@@ -7798,7 +7809,19 @@ static void parallel_udp_wire_read(void)
         !devices[0].loaned && !wire_endpoint->rx_bytes);
     CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&pin,(void *)wire_endpoint,
         (uintptr_t)output,sizeof(output),KERNEL_SOCKET_MSG_DONTWAIT,NULL,NULL,&result));
-    CHECK(result == -KERNEL_EAGAIN);
+    CHECK(result == -KERNEL_EAGAIN && !model_flag_reads);
+    struct kernel_open_file_description *file = model_socket_file_create(wire_endpoint);
+    for (unsigned closed = 0; closed < 2; closed++) {
+        wire_endpoint->read_closed = closed;
+        model_socket_file(file)->flags = 0;
+        CHECK(!kernel_socket_try_recv_udp_wire(wire_endpoint,&file,(void *)wire_endpoint,
+            (uintptr_t)output,sizeof(output),0,NULL,NULL,&result));
+        model_socket_file(file)->flags = KERNEL_FILES_O_NONBLOCK;
+        CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&file,(void *)wire_endpoint,
+            (uintptr_t)output,sizeof(output),0,NULL,NULL,&result) && result == -KERNEL_EAGAIN);
+    }
+    wire_endpoint->read_closed = 0;
+    CHECK(model_flag_reads == 4);
     kernel_socket_protocol_enter(&scope);
     devices[0].loaned = 1;
     payload = pbuf_alloced_custom(PBUF_RAW,sizeof(body[0]),PBUF_REF,
@@ -7806,7 +7829,15 @@ static void parallel_udp_wire_read(void)
     CHECK(payload);
     udp_received(wire_endpoint,wire_endpoint->udp,payload,&source,18000);
     kernel_socket_protocol_leave(&scope);
-    struct kernel_open_file_description *file = model_socket_file_create(wire_endpoint);
+    struct kernel_socket_read_request active = {0};
+    wire_endpoint->read_request = &active;
+    CHECK(kernel_socket_try_recv_udp_wire(wire_endpoint,&file,(void *)wire_endpoint,
+        (uintptr_t)output,sizeof(output),0,NULL,NULL,&result) && result == -KERNEL_EAGAIN &&
+        wire_endpoint->rx_bytes == sizeof(body[0]));
+    model_socket_file(file)->flags = 0;
+    CHECK(!kernel_socket_try_recv_udp_wire(wire_endpoint,&file,(void *)wire_endpoint,
+        (uintptr_t)output,sizeof(output),0,NULL,NULL,&result));
+    wire_endpoint->read_request = NULL;
     CHECK(!kernel_open_file_acquire(file));
     wire_cancel_pin = file;
     wire_copy_check = wire_cancel_copy;
@@ -7817,7 +7848,8 @@ static void parallel_udp_wire_read(void)
     }
     wire_copy_check = NULL;
     CHECK(!wire_cancel_pin && !wire_read_pin && !devices[0].loaned &&
-        !udp_wire_reads_pending() && kernel_open_file_references(file) == 1);
+        !udp_wire_reads_pending() && kernel_open_file_references(file) == 1 &&
+        model_flag_reads == 6);
     remote_task = NULL;
     CHECK(!kernel_wait_node_remove_sync(&wire_stop_waiter));
     kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);

@@ -368,6 +368,18 @@ enum kernel_uaccess_status kernel_copy_to_user(
     struct kernel_mm *mm, uint64_t user_destination, const void *kernel_source,
     size_t size, size_t *bytes_copied)
 {
+#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+    /* The active caller needs no pin cursor for a one-shot copy. The
+     * fault resolver still handles an absent or protected destination. */
+    int native = local_user_mm(mm);
+    if (native && size && kernel_source && bytes_copied) {
+        if (kernel_user_range_check(user_destination,size)) {
+            *bytes_copied = 0;
+            return KERNEL_UACCESS_STATUS_FAULT;
+        }
+        return local_copy(mm,user_destination,(void *)kernel_source,size,bytes_copied,1);
+    }
+#endif
     size_t first=BOAROS_PAGE_SIZE-(user_destination&BOAROS_PAGE_MASK);
 #if defined(__loongarch__)
     /* A one-shot copy within one destination page owns the pin until the
@@ -400,7 +412,9 @@ enum kernel_uaccess_status kernel_copy_to_user(
 #endif
     if (size>first && size-first<=BOAROS_PAGE_SIZE && mm && kernel_source &&
         bytes_copied && !kernel_user_range_check(user_destination,size)
-#if ARCH_UACCESS_NATIVE
+#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+        && !native
+#elif ARCH_UACCESS_NATIVE
         && !local_user_mm(mm)
 #endif
         )

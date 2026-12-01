@@ -1490,9 +1490,7 @@ static int recvfrom_udp_wire(struct kernel_socket *socket, struct kernel_mm *mm,
 {
     uint32_t flags = (uint32_t)request->arguments[3];
     if (flags & ~(KERNEL_SOCKET_MSG_DONTWAIT | KERNEL_SOCKET_MSG_TRUNC)) return 0;
-    if (!kernel_socket_is_udp(socket) ||
-        __atomic_load_n(&kernel_files_collect_io_statistics,__ATOMIC_RELAXED)) return 0;
-    if (kernel_open_file_flags(*file) & LINUX_SOCK_NONBLOCK) flags |= KERNEL_SOCKET_MSG_DONTWAIT;
+    if (__atomic_load_n(&kernel_files_collect_io_statistics,__ATOMIC_RELAXED)) return 0;
     struct accept_peer_output peer = {mm,request->arguments[4],request->arguments[5]};
     return kernel_socket_try_recv_udp_wire(socket,file,mm,request->arguments[1],count,flags,
         peer.address ? copy_accept_peer : NULL,&peer,result);

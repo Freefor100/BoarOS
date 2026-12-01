@@ -200,7 +200,7 @@ static int poll_run_socket(struct kernel_socket *socket, struct kernel_task *tas
     uint32_t mask = (uint16_t)pfd->events | KERNEL_POLLERR | KERNEL_POLLHUP | KERNEL_POLLNVAL;
     int events;
     if (immediate) {
-        events = (int)(kernel_socket_poll(socket, NULL) & mask);
+        events = (int)kernel_socket_poll_mask(socket, mask, NULL);
     } else {
         if (deadline) deadline = kernel_time_select_deadline(task, deadline);
         for (;;) {
@@ -220,7 +220,7 @@ static int poll_run_socket(struct kernel_socket *socket, struct kernel_task *tas
             if (events < 0) return events;
             if (reason == KERNEL_WAIT_SIGNALLED) return -KERNEL_EINTR;
             if (reason == KERNEL_WAIT_TIMEOUT) {
-                events = (int)(kernel_socket_poll(socket, NULL) & mask);
+                events = (int)kernel_socket_poll_mask(socket, mask, NULL);
                 break;
             }
         }

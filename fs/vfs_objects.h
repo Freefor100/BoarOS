@@ -123,6 +123,7 @@ struct kernel_vfs_node {
 #if BOAROS_MAX_CPUS > 1
     struct kernel_raw_lock cache_index_lock;
     uint8_t cache_index_closed;
+    struct kernel_page_cache_entry *cache_read_hint;
 #endif
     struct kernel_hugetlb_map *hugetlb;
 };

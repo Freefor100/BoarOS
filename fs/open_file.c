@@ -1852,7 +1852,8 @@ uint32_t kernel_open_file_poll(
     case KERNEL_OPEN_FILE_KIND_EPOLL:
         return kernel_epoll_poll(file->epoll, requested_events, out_queue);
     case KERNEL_OPEN_FILE_KIND_SOCKET:
-        return kernel_socket_poll(file->socket, out_queue);
+        return kernel_socket_poll_mask(file->socket,
+            requested_events | KERNEL_POLLERR | KERNEL_POLLHUP, out_queue);
     default:
         return KERNEL_POLLNVAL;
     }

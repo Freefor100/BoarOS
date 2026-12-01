@@ -26,6 +26,7 @@ EXCLUDED(kernel_socket_discard_receive)
 EXCLUDED(kernel_socket_finish_read)
 #endif
 EXCLUDED(kernel_socket_poll)
+EXCLUDED(kernel_socket_poll_mask)
 EXCLUDED(kernel_socket_read_info)
 EXCLUDED(kernel_socket_receive_ready)
 #ifndef TCP_IO_CASES

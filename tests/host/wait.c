@@ -570,6 +570,7 @@ static void finish_many(void)
 static void owner_failures(void)
 {
     for (unsigned which = 0; which < 6; which++) {
+        if (which == 2 && !BOAROS_LOCK_DEBUG) continue;
         pid_t child = fork(); assert(child >= 0);
         if (!child) {
             struct kernel_wait_queue queue;
@@ -1142,6 +1143,48 @@ static void stale_signal_generation(void)
     assert(!kernel_wait_finish(&token));
     puts("wait: stale signal generation preserves finished and later noninterruptible waits");
 }
+
+#if BOAROS_MAX_CPUS > 1
+enum { GENERATIONS_PER_WORKER = 137 };
+static uint64_t issued_generations[2][GENERATIONS_PER_WORKER];
+static pthread_barrier_t start_generations;
+
+static void *allocate_wait_generations(void *arg)
+{
+    unsigned id = (unsigned)(uintptr_t)arg;
+    initialize(id);
+    barrier(&start_generations);
+    unsigned refills = 0;
+    for (unsigned i = 0; i < GENERATIONS_PER_WORKER; i++) {
+        struct kernel_wait_token token;
+        uint64_t before = cpu.wait_generation_end;
+        assert(!kernel_wait_prepare(NULL, 0, 1, &token));
+        issued_generations[id][i] = token.generation;
+        refills += before != cpu.wait_generation_end;
+        assert(!kernel_wait_finish(&token));
+        if (i) assert(issued_generations[id][i - 1] < issued_generations[id][i]);
+    }
+    assert(refills == 3);
+    return NULL;
+}
+
+static void wait_generation_ranges(void)
+{
+    pthread_t workers[2];
+    assert(!pthread_barrier_init(&start_generations, NULL, 2));
+    assert(!pthread_create(&workers[0], NULL, allocate_wait_generations, (void *)0));
+    assert(!pthread_create(&workers[1], NULL, allocate_wait_generations, (void *)1));
+    assert(!pthread_join(workers[0], NULL) && !pthread_join(workers[1], NULL));
+    assert(!pthread_barrier_destroy(&start_generations));
+    unsigned i = 0, j = 0;
+    while (i < GENERATIONS_PER_WORKER && j < GENERATIONS_PER_WORKER) {
+        assert(issued_generations[0][i] != issued_generations[1][j]);
+        if (issued_generations[0][i] < issued_generations[1][j]) i++;
+        else j++;
+    }
+    puts("wait: independent CPUs reserve disjoint generations in batches without token reuse");
+}
+#endif
 static pthread_barrier_t signal_generation_step;
 static struct kernel_task *signal_generation_task;
 static void *signal_generation_worker(void *unused)
@@ -1210,6 +1253,9 @@ int main(void)
     independent_wait_registration();
     independent_registration();
     stale_signal_generation();
+#if BOAROS_MAX_CPUS > 1
+    wait_generation_ranges();
+#endif
     if (BOAROS_MAX_CPUS>1) {
         stale_signal_while_domain_busy();
         registration_while_unrelated_locks_busy();
