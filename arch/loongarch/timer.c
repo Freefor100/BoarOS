@@ -16,11 +16,13 @@ uint32_t la_timer_frequency(void)
     if (!divider || !multiplier || !base || base*multiplier/divider>UINT32_MAX) return 0;
     return (uint32_t)(base*multiplier/divider);
 }
-static void arm(void)
+static uint64_t first_deadline(uint64_t tick,uint64_t scheduler)
 {
-    uint64_t now=arch_time_read(), deadline=tick_deadline;
-    uint64_t scheduler_deadline=kernel_cpu_current()->timer_deadline;
-    if (scheduler_deadline && (int64_t)(scheduler_deadline-deadline)<0) deadline=scheduler_deadline;
+    return scheduler && (int64_t)(scheduler-tick)<0?scheduler:tick;
+}
+static void arm(uint64_t deadline)
+{
+    uint64_t now=arch_time_read();
     uint64_t delta=(int64_t)(deadline-now)>0 ? deadline-now : 1;
     /* TCFG 的最低两位是配置，deadline 向上取整而不提前触发。 */
     uint64_t config=((delta+3)&~UINT64_C(3))|1;
@@ -30,7 +32,8 @@ enum arch_timer_status la_timer_start(uint32_t frequency,uint32_t ticks)
 {
     if (!frequency || !ticks || frequency<ticks) return ARCH_TIMER_STATUS_INVALID_FREQUENCY;
     if (period) return ARCH_TIMER_STATUS_ALREADY_STARTED;
-    period=frequency/ticks; tick_deadline=arch_time_read()+period; arm();
+    period=frequency/ticks; tick_deadline=arch_time_read()+period;
+    arm(first_deadline(tick_deadline,kernel_cpu_current()->timer_deadline));
     uint64_t mask=UINT64_C(1)<<11, enabled=mask;
     __asm__ volatile("csrxchg %0, %1, 4" : "+r"(enabled) : "r"(mask) : "memory");
     return ARCH_TIMER_STATUS_OK;
@@ -40,8 +43,15 @@ enum arch_timer_status arch_timer_set_scheduler_deadline(uint64_t deadline)
     if (!period) return ARCH_TIMER_STATUS_NOT_STARTED;
     uintptr_t irq=arch_interrupt_save();
     struct kernel_cpu *cpu=kernel_cpu_current();
-    /* IRQ路径已重装周期/到期事件；保持已编入的相同期限。 */
-    if (cpu->timer_deadline!=deadline) { cpu->timer_deadline=deadline; arm(); }
+    if (cpu->timer_deadline!=deadline) {
+        uint64_t tick=tick_deadline;
+        uint64_t previous=first_deadline(tick,cpu->timer_deadline);
+        uint64_t next=first_deadline(tick,deadline);
+        cpu->timer_deadline=deadline;
+        /* A changed scheduler deadline may still leave the periodic tick
+         * as the event already programmed into the hardware. */
+        if (previous!=next) arm(next);
+    }
     arch_interrupt_restore(irq);
     return ARCH_TIMER_STATUS_OK;
 }
@@ -55,6 +65,10 @@ enum arch_timer_status la_timer_interrupt(uint64_t *elapsed)
         *elapsed=1+(now-tick_deadline)/period; tick_deadline+=*elapsed*period;
     }
     uint64_t scheduler_deadline=kernel_cpu_current()->timer_deadline;
-    if (scheduler_deadline && (int64_t)(now-scheduler_deadline)>=0) kernel_cpu_current()->timer_deadline=0;
-    arm(); return ARCH_TIMER_STATUS_OK;
+    if (scheduler_deadline && (int64_t)(now-scheduler_deadline)>=0) {
+        scheduler_deadline=0;
+        kernel_cpu_current()->timer_deadline=0;
+    }
+    arm(first_deadline(tick_deadline,scheduler_deadline));
+    return ARCH_TIMER_STATUS_OK;
 }

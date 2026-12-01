@@ -202,6 +202,41 @@ static void regular_io(void)
     puts("IO_URING PASS linked write and read");
 }
 
+static void resident_read_vectors(void)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    size_t size=4*page;
+    unsigned char *source=malloc(size);
+    unsigned char *output=mmap(NULL,size,PROT_READ|PROT_WRITE,
+        MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(source && output!=MAP_FAILED);
+    for (size_t i=0;i<size;i++) source[i]=(unsigned char)(i^(i>>7));
+    int fd=open("uring-resident-read",O_CREAT|O_TRUNC|O_RDWR,0600);
+    CHECK(fd>=0 && write(fd,source,size)==(ssize_t)size);
+    struct ring r=setup(4);
+    struct iovec vectors[]={{output+page/2,page*2},{output+3*page,page/2}};
+    struct io_uring_sqe request={.opcode=IORING_OP_READV,.fd=fd,.off=page/3,
+        .addr=(uintptr_t)vectors,.len=2,.user_data=201};
+    for (unsigned cold=0;cold<2;cold++) {
+        memset(output,0x4f,size);
+        if (cold) CHECK(!madvise(output,size,MADV_DONTNEED));
+        CHECK(op(&r,request)==(int)(page*2+page/2));
+        CHECK(!memcmp(vectors[0].iov_base,source+page/3,vectors[0].iov_len));
+        CHECK(!memcmp(vectors[1].iov_base,source+page/3+vectors[0].iov_len,vectors[1].iov_len));
+    }
+    CHECK(!mprotect(output+3*page,page,PROT_NONE));
+    CHECK(lseek(fd,(off_t)(page/3),SEEK_SET)==(off_t)(page/3));
+    request.off=UINT64_MAX;
+    CHECK(op(&r,request)==(int)(page*2));
+    CHECK(lseek(fd,0,SEEK_CUR)==(off_t)(page/3+page*2));
+    CHECK(!memcmp(vectors[0].iov_base,source+page/3,vectors[0].iov_len));
+    CHECK(!close(fd) && !unlink("uring-resident-read"));
+    CHECK(!munmap(output,size));
+    free(source);
+    destroy(&r);
+    puts("IO_URING PASS multi-page vectors with ready, missing and protected output");
+}
+
 static void registrations(void)
 {
     struct ring r = setup(4);
@@ -775,6 +810,7 @@ int main(void)
     nop_and_overflow();
     completion_reservation_prefix();
     regular_io();
+    resident_read_vectors();
     async_file_drain();
     async_file_wait();
     registrations();

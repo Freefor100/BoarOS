@@ -3317,6 +3317,69 @@ struct cache_read_batch_request {
 };
 
 #if BOAROS_MAX_CPUS == 1
+struct ready_read_copy {
+    void *to;
+    const void *from;
+    size_t size;
+};
+
+bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uint64_t position,
+    struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, unsigned count,
+    size_t length, int no_reuse)
+{
+    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
+    if (!node || node->memory || node->hugetlb || node->instance->ops->data_file ||
+        !cache_live(node->instance->page_cache) || !length || count>8 ||
+        length>KERNEL_PAGE_CACHE_INLINE_READ_PAGES*BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK))
+        return false;
+    struct kernel_page_cache_record *record=node->instance->page_cache->record;
+    struct kernel_uaccess_iov_cursor cursor={iov,count,0,0};
+    /* Each boundary comes from a source page, a destination page, or the
+     * end of a vector. Preflight them all before storing the first byte. */
+    struct ready_read_copy copies[2*KERNEL_PAGE_CACHE_INLINE_READ_PAGES+16];
+    struct kernel_page_cache_entry *pages[KERNEL_PAGE_CACHE_INLINE_READ_PAGES];
+    unsigned used=0, loaded=0;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (kernel_rwlock_busy_locked(&record->metadata.lock,1) || !read_cache_open(node) ||
+            position>=node->size || length>node->size-position) return false;
+        uint64_t index=position>>BOAROS_PAGE_SHIFT;
+        struct kernel_page_cache_entry *entry=index_at_or_after(node,index);
+        size_t byte=position&BOAROS_PAGE_MASK;
+        for (size_t remaining=length;remaining;index++) {
+            if (!entry || entry->page_index!=index || !read_entry_ready(entry)) return false;
+            pages[loaded++]=entry;
+            size_t limit=BOAROS_PAGE_SIZE-byte;
+            if (limit>remaining) limit=remaining;
+            do {
+                uint64_t address;
+                size_t bytes=kernel_uaccess_iov_span(&cursor,limit,&address);
+                if (!bytes || used==sizeof(copies)/sizeof(copies[0])) return false;
+                void *to=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,entry->physical_address);
+                if (!to) return false;
+                copies[used++]=(struct ready_read_copy){to,entry->data+byte,bytes};
+                cursor.offset+=bytes;
+                byte+=bytes;
+                limit-=bytes;
+                remaining-=bytes;
+            } while (limit);
+            byte=0;
+            if (remaining) entry=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
+        }
+    }
+    /* Neither a task unmapping the destination nor reclaiming the source
+     * can run on this CPU until the caller restores preemption. */
+    for (unsigned i=0;i<used;i++)
+        memmove(copies[i].to,copies[i].from,copies[i].size);
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        for (unsigned i=0;i<loaded;i++) note_read_access(node->instance->page_cache,pages[i],no_reuse);
+        record->statistics.hits+=loaded;
+    }
+    COST_ADD(COPY_TO_USER,length);
+    return true;
+}
+
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length)
 {

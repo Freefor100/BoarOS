@@ -3387,8 +3387,14 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
     bool nowait=!!(flags&KERNEL_RWF_NOWAIT);
     bool ready_read=!writing && !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(file));
-    if (try_inline && (!ready_read || flags || elements!=1 ||
-        count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK))) return -KERNEL_EAGAIN;
+    if (try_inline && (!ready_read || flags)) return -KERNEL_EAGAIN;
+#if BOAROS_MAX_CPUS > 1
+    if (try_inline && (elements!=1 || count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK)))
+        return -KERNEL_EAGAIN;
+#else
+    if (try_inline && (elements>8 || count>KERNEL_PAGE_CACHE_INLINE_READ_PAGES*BOAROS_PAGE_SIZE))
+        return -KERNEL_EAGAIN;
+#endif
     KERNEL_LOCK_SCOPE(guard);
     if (offset<0) {
         if (nowait || try_inline) {
@@ -3398,13 +3404,49 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
     uint64_t position=offset<0?file->offset:(uint64_t)offset;
     int64_t result=vector_request_error(file,position,count,flags,ready_read);
     if (result || !count) return result;
+#if BOAROS_MAX_CPUS > 1
     if (try_inline && count>BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK)) return -KERNEL_EAGAIN;
+#endif
     enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
     if (nowait || try_inline) {
         result=kernel_vfs_fanotify_access_nowait(&file->file);
         if (result) return result;
-        struct kernel_uaccess_iov_cursor cursor={iov,elements,0,0};
-        result=read_ready_file(files,mm,file,&cursor,count,position,offset<0);
+#if BOAROS_MAX_CPUS == 1
+        if (try_inline && (elements!=1 || count>BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK) ||
+            count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK))) {
+            kernel_preempt_disable();
+            uint64_t size=kernel_open_file_size(file);
+            size_t bytes=position<size?(count<size-position?count:size-position):0;
+            int no_reuse=kernel_open_file_read_no_reuse(file);
+            bool ready;
+#if defined(__riscv) || defined(__loongarch__)
+            if (bytes && elements==1 && !no_reuse &&
+                !((position|bytes
+#if defined(__riscv)
+                    |iov->base
+#endif
+                )&BOAROS_PAGE_MASK))
+                ready=kernel_page_cache_try_read_pages_user(&file->file,position,mm,iov->base,bytes)==bytes;
+            else
+#endif
+                ready=!bytes || kernel_page_cache_try_read_iov_user(&file->file,position,mm,
+                    iov,(unsigned)elements,bytes,no_reuse);
+            kernel_preempt_enable();
+            if (!ready) return -KERNEL_EAGAIN;
+            if (offset<0) file->offset=position+bytes;
+            if (bytes) {
+                kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
+                kernel_open_file_read_progress(file,position,bytes,0);
+                KERNEL_FILES_NOTE(files,read_chunks,((position&BOAROS_PAGE_MASK)+bytes+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT);
+                KERNEL_FILES_NOTE(files,bytes_read,bytes);
+            }
+            result=(int64_t)bytes;
+        } else
+#endif
+        {
+            struct kernel_uaccess_iov_cursor cursor={iov,elements,0,0};
+            result=read_ready_file(files,mm,file,&cursor,count,position,offset<0);
+        }
     } else if (writing) {
         status=write_request(files,mm,file,iov,elements,count,offset>=0,position,&result,
             0,guard.lock?&guard:NULL,NULL,flags);
