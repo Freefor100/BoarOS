@@ -46,9 +46,9 @@ int kernel_vfs_path_lookup_object(struct kernel_vfs_path *,const char *,size_t,s
 /* Look up a directory entry of the selected layer without following another
  * filesystem mounted on that entry. Honor search permission on the layer. */
 int kernel_vfs_path_lookup_layer(struct kernel_vfs_path *,const char *,size_t,struct kernel_vfs_path **);
-/* Atomically exchange two existing ext4 backing names within the layer. */
-int kernel_vfs_exchange_layer_entries(struct kernel_vfs_path *,struct kernel_vfs_path *,
-    const char *,const char *);
+/* Rename entries named by already resolved backing directories. */
+int kernel_vfs_rename_layer_entries(struct kernel_vfs_path *,struct kernel_vfs_path *,
+    const char *,const char *,unsigned);
 #include <stdint.h>
 
 #define VFS_PATH_CLOSING (UINT32_C(1)<<31U)

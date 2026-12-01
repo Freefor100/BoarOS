@@ -19,7 +19,7 @@
  * subtree is reserved while the page table is BUILDING so every user
  * root copy shares it, and leaves are inserted at runtime. */
 #define RISCV_KERNEL_STACK_WINDOW_BASE UINT64_C(0xffffffffc0000000)
-#define RISCV_KERNEL_STACK_WINDOW_SIZE UINT64_C(0x08000000)
+#define RISCV_KERNEL_STACK_WINDOW_SIZE UINT64_C(0x10000000)
 #define RISCV_KERNEL_STACK_SLOT_SIZE (KERNEL_STACK_BYTES + BOAROS_PAGE_SIZE)
 
 #endif

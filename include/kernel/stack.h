@@ -3,9 +3,9 @@
 
 #include <kernel/page.h>
 
-/* Instrumented RISC-V paths can nest a second trap on top of cost accounting.
- * The guard page is outside this physical allocation. */
-#if defined(__riscv) && BOAROS_COST_DIAGNOSTICS
+/* RISC-V can take a supervisor trap on the task stack while a layered
+ * filesystem operation is using it. The guard page is outside the allocation. */
+#if defined(__riscv)
 #define KERNEL_STACK_ORDER 2U
 #else
 #define KERNEL_STACK_ORDER 1U

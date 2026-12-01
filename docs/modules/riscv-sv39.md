@@ -26,7 +26,7 @@ RISC-V Sv39 采用 39 位规范（Canonical）虚拟地址（第 38 位向高 25
 | `0xffffffc000000000` .. `0xffffffdfffffffff` | 128 GiB（`RISCV_DIRECT_MAP_BASE`） | 物理内存直接映射窗口：`VA = 0xffffffc000000000 + PA`；镜像 `.text`/`.rodata` 对应别名只读且不可执行，其余物理内存为可读写不可执行 |
 | `0xffffffe000000000` .. `0xffffffff7fffffff` | 126 GiB（`RISCV_KERNEL_MMIO_BASE`） | 平台外设 MMIO 高半区窗口：`VA = 0xffffffe000000000 + PA`（覆盖 UART、RTC、PLIC 与 VirtIO MMIO，仅内核态可读写） |
 | `0xffffffff80000000` .. 镜像末端 | 按内核镜像大小 | 内核高半区执行别名（`RISCV_KERNEL_VIRTUAL_BASE`）：`.text` 为 RX、`.rodata` 为 R、`.data`/`.bss`/启动栈为 RW |
-| `0xffffffffc0000000` .. `0xffffffffc7ffffff` | 128 MiB（`RISCV_KERNEL_STACK_WINDOW_BASE`） | 动态内核栈窗口。每槽由一个 4 KiB 未映射保护页和任务栈组成。发布构建使用 8 KiB 栈，成本诊断构建使用 16 KiB 栈。 |
+| `0xffffffffc0000000` .. `0xffffffffcfffffff` | 256 MiB（`RISCV_KERNEL_STACK_WINDOW_BASE`） | 动态内核栈窗口。每槽包含一个 4 KiB 未映射保护页和 16 KiB 任务栈。物理页随任务分配。 |
 
 ### 2.1 页表项（PTE）软件与硬件位约定
 
