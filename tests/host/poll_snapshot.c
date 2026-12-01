@@ -60,8 +60,8 @@ uint32_t kernel_open_file_poll(struct kernel_open_file_description *f,uint32_t r
   if (target_kind==KERNEL_OPEN_FILE_KIND_REGULAR)
       return KERNEL_POLLIN|KERNEL_POLLRDNORM|KERNEL_POLLOUT|KERNEL_POLLWRNORM;
   return readable?(requested&(KERNEL_POLLIN|KERNEL_POLLRDNORM)):0; }
-uint32_t kernel_socket_poll(struct kernel_socket *socket,struct kernel_wait_queue **out)
-{ CHECK(socket==(void *)&target);return kernel_open_file_poll(&target,UINT16_MAX,out); }
+uint32_t kernel_socket_poll_mask(struct kernel_socket *socket,uint32_t mask,struct kernel_wait_queue **out)
+{ CHECK(socket==(void *)&target);return kernel_open_file_poll(&target,mask,out); }
 int kernel_epoll_wait_pending(struct kernel_open_file_description *f,struct kernel_wait_queue **out)
 { CHECK(f==&target && target_kind==KERNEL_OPEN_FILE_KIND_EPOLL && live);if(out)*out=&queue;hints++;if(!out && stale_hint){stale_hint--;return 1;}return readable; }
 void kernel_wait_node_init(struct kernel_wait_node *n,struct kernel_task *t)
@@ -76,7 +76,7 @@ enum kernel_scheduler_status kernel_wait_prepare_monotonic(struct kernel_wait_qu
 int kernel_socket_poll_prepare(struct kernel_socket *socket,uint32_t mask,uint64_t deadline,
     struct kernel_wait_token *token)
 {
-    unsigned ready=kernel_socket_poll(socket,NULL)&mask;
+    unsigned ready=kernel_socket_poll_mask(socket,mask,NULL);
     if (ready) return (int)ready;
     CHECK(!kernel_wait_prepare_monotonic(&queue,deadline,1,token));
     binds++;

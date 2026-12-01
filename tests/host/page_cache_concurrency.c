@@ -155,6 +155,7 @@ static int observe_metadata_close(struct kernel_vfs_node *node)
     return metadata_close_node(node);
 }
 static struct lwext4_mount_adapter *journal_wait_owner;
+static _Thread_local unsigned journal_control_acquisitions;
 static struct { unsigned hold, entered, release; } durable_before_park;
 static _Thread_local unsigned hold_durable_wait;
 static struct {
@@ -173,6 +174,8 @@ static struct {
     struct kernel_vfs_file *file;
     struct kernel_wait_queue *queues[8];
     unsigned prepared,waiting,completed,seen[8];
+    unsigned completion_acquisitions;
+    struct kernel_io_context *completion_owner;
 } durable_cohort;
 static void (*durable_prepare)(struct kernel_vfs_node *,int,struct kernel_vfs_sync_request *);
 static void observe_sync_prepare(struct kernel_vfs_node *node,int data_only,
@@ -201,8 +204,16 @@ void __wrap_kernel_vfs_sync_complete(struct kernel_vfs_sync_request *request,int
     if (request->target &&
         (request->file==durable_wait.file || request->file==durable_wait.second_file))
         assert(arch_interrupt_is_enabled() && "durable completion must run outside the pending-index IRQ section");
-    if (request->file==durable_cohort.file)
+    if (request->file==durable_cohort.file) {
+        if (!__atomic_load_n(&durable_cohort.completed,__ATOMIC_ACQUIRE)) {
+            durable_cohort.completion_acquisitions=journal_control_acquisitions;
+            durable_cohort.completion_owner=kernel_io_context_current();
+        } else {
+            assert(durable_cohort.completion_owner==kernel_io_context_current());
+            assert(durable_cohort.completion_acquisitions==journal_control_acquisitions);
+        }
         __atomic_fetch_add(&durable_cohort.completed,1,__ATOMIC_RELEASE);
+    }
     __real_kernel_vfs_sync_complete(request,result);
 }
 static enum kernel_page_cache_status expected_status;
@@ -226,6 +237,8 @@ static _Thread_local struct kernel_rwlock *read_inode_lock;
 static _Thread_local struct physical_page_allocator *read_allocator;
 static void cache_raw_observe(struct kernel_raw_lock *lock)
 {
+    if (journal_wait_owner && lock==&journal_wait_owner->journal_control)
+        journal_control_acquisitions++;
     if (allocation_object_locks && lock->rank==KERNEL_RAW_RANK_OBJECT) (*allocation_object_locks)++;
     if (observe_cache_group && lock->rank==KERNEL_RAW_RANK_OBJECT) {
         assert(!cache_group_lock || cache_group_lock==lock);
@@ -1092,7 +1105,17 @@ static void read_borrow_retirement(struct kernel_page_cache *cache,const char *p
     unsigned char bytes[BOAROS_PAGE_SIZE];memset(bytes,0x5d,sizeof(bytes));size_t done;
     assert(!kernel_vfs_pwrite(&file,0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
     struct kernel_page_cache_read_page old={0},grown={0};
+    struct kernel_page_cache_statistics before,after;
+    kernel_page_cache_get_statistics(cache,&before);
     assert(!kernel_page_cache_get_batch(cache,&file,0,&old,1, 0) && old.entry);
+    cache_test_attach(1);
+    uint64_t address; size_t valid;
+    assert(!kernel_page_cache_lookup_ready(cache,&file,0,&address,&valid,0));
+    assert(address==old.physical_address && valid==BOAROS_PAGE_SIZE);
+    assert(!physical_page_release(cache->allocator,address));
+    cache_test_attach(0);
+    kernel_page_cache_get_statistics(cache,&after);
+    assert(after.hits==before.hits+2);
     assert(!kernel_vfs_ftruncate(&file,0) && !kernel_vfs_ftruncate(&file,BOAROS_PAGE_SIZE));
     assert(!kernel_page_cache_get_batch(cache,&file,0,&grown,1, 0) && grown.entry);
     assert(old.physical_address!=grown.physical_address &&

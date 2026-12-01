@@ -7930,12 +7930,12 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
     int continuous_cow = 0;
     int absent = 0;
     enum kernel_mm_status status = KERNEL_MM_STATUS_OK;
-    /* A missing disk read leaf does not access mutable inode contents
-     * here. The cache admits the read against current EOF, and publication
-     * still takes inode I/O qualification and rechecks the captured epoch. */
+    /* Shared aliases probe before upgrading the MM reader. A private
+     * READY window starts its epoch check with the inode reader held,
+     * before any source page is borrowed. */
     if (disk && !force && access != KERNEL_MM_WRITE &&
-        !kernel_file_mapping_epoch(node, &epoch) && offset < kernel_vfs_node_size(node)) {
-        if (shared) {
+        offset < kernel_vfs_node_size(node)) {
+        if (shared && !kernel_file_mapping_epoch(node, &epoch)) {
             struct kernel_mm_leaf leaf;
             KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
             absent = fault_lookup_leaf(record,address,0,&leaf,&missing,NULL) == KERNEL_MM_STATUS_NOT_MAPPED;
@@ -7949,7 +7949,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
             if (shared) operation->shared = 0;
             if (kernel_vfs_node_try_read(node, &inode)) {
                 uint64_t latest;
-                if (!kernel_file_mapping_epoch(node,&latest) && latest == epoch) {
+                if (!kernel_file_mapping_epoch(node,&latest) && (!shared || latest == epoch)) {
                     uint64_t first = address;
                     int sequential = 0;
                     uint64_t end = map_file_neighbours(operation,file,NULL,view,address,&first,
@@ -7974,7 +7974,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
                 kernel_lock_release(&inode);
             }
         }
-        if (!shared) {
+        if (!shared && !kernel_file_mapping_epoch(node, &epoch)) {
             struct kernel_mm_leaf leaf;
             KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
             absent = fault_lookup_leaf(record,address,0,&leaf,&missing,NULL) == KERNEL_MM_STATUS_NOT_MAPPED;

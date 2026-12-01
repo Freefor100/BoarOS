@@ -99,6 +99,9 @@ struct kernel_cpu {
     uint64_t borrowed_mm_generation,borrowed_mm_kernel_context;
     uint64_t accounting_nice_ticks;
     uint64_t load_delta;
+#if BOAROS_MAX_CPUS > 1
+    uint64_t wait_generation, wait_generation_end;
+#endif
     struct kernel_cpu_statistics statistics;
 };
 #if BOAROS_COST_DIAGNOSTICS

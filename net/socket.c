@@ -5117,8 +5117,7 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
         SOCKET_ENDPOINT(state,socket);
         int ready = events == KERNEL_POLLIN && !socket->listening
             ? socket_receive_ready_locked(socket)
-            : (socket_poll_locked(socket, UINT32_MAX) &
-               (events | KERNEL_POLLERR | KERNEL_POLLHUP)) != 0;
+            : socket_poll_locked(socket, events | KERNEL_POLLERR | KERNEL_POLLHUP) != 0;
         if (request && request->peek_offset) {
             /* Already peeked bytes are still POLLIN, but cannot satisfy this
              * continuation. A consuming reader invalidates the peek cursor. */
@@ -5291,7 +5290,9 @@ int kernel_socket_try_recv_udp_wire(struct kernel_socket *socket,
             return 0;
         struct socket_packet *packet = socket->packets_head;
         if (socket->read_request || !packet) {
-            if (!(flags & KERNEL_SOCKET_MSG_DONTWAIT)) return 0;
+            if (!(flags & KERNEL_SOCKET_MSG_DONTWAIT) &&
+                !(kernel_open_file_flags(*pin_owner) & KERNEL_FILES_O_NONBLOCK))
+                return 0;
             *result = -KERNEL_EAGAIN;
             return 1;
         }
@@ -8791,6 +8792,8 @@ uint64_t kernel_socket_receive_timeout(struct kernel_socket *socket)
 
 static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
 {
+    const uint32_t read_events = KERNEL_POLLIN | KERNEL_POLLRDNORM;
+    const uint32_t write_events = KERNEL_POLLOUT | KERNEL_POLLWRNORM;
     uint32_t events = 0;
     COST_ADD(NETWORK_POLL_CALLS, 1);
 #if BOAROS_COST_DIAGNOSTICS
@@ -8805,46 +8808,46 @@ static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
             if(socket->read_closed)events|=KERNEL_POLLRDHUP;
             if((socket->read_closed && socket->write_closed) || (!socket->connected && !socket->listening))
                 events|=KERNEL_POLLHUP;
-            uint32_t write_events = KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLWRBAND;
-            if ((mask & write_events) && !socket->listening && unix_writable(socket))
-                events |= write_events;
+            const uint32_t stream_write = write_events | KERNEL_POLLWRBAND;
+            if ((mask & stream_write) && !socket->listening && unix_writable(socket))
+                events |= stream_write;
         } else {
             if ((socket->packets_head != 0 || socket->read_closed) && socket->read_request == 0)
                 events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
             if (socket->read_closed) events |= KERNEL_POLLRDHUP;
             if (socket->read_closed && socket->write_closed) events |= KERNEL_POLLHUP;
-            if (socket->peer != 0 && !socket->peer->read_closed) {
-                if (unix_writable(socket) && !unix_queue_full(socket,socket->peer)) {
-                    events |= KERNEL_POLLOUT | KERNEL_POLLWRNORM;
-                } else if(unix_queue_full(socket,socket->peer))socket->unix_space_wait=1;
-            } else {
-                events |= KERNEL_POLLOUT | KERNEL_POLLWRNORM;
+            if (mask & write_events) {
+                if (socket->peer && !socket->peer->read_closed) {
+                    if (unix_queue_full(socket,socket->peer)) socket->unix_space_wait=1;
+                    else if (unix_writable(socket)) events |= write_events;
+                } else {
+                    events |= write_events;
+                }
             }
         }
 #if BOAROS_COST_DIAGNOSTICS
         (*polling)--;
 #endif
-        return events;
+        return events & mask;
     }
 
     if (kernel_socket_preserves_messages(socket)) {
         if ((socket->packets_head != 0 || socket->read_closed) && socket->read_request == 0)
             events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
-        if (socket->packet_options && socket->packet_options->ring &&
+        if ((mask & read_events) && socket->packet_options && socket->packet_options->ring &&
             packet_ring_poll(socket->packet_options->ring))
-            events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
-        events |= KERNEL_POLLOUT | KERNEL_POLLWRNORM;
+            events |= read_events;
+        events |= write_events;
     } else if (socket->listening) {
         if (socket->pending_live != 0) events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
     } else if (socket->connected) {
         if (socket->peer_closed || socket->read_closed) events |= KERNEL_POLLRDHUP;
         if ((socket->peer_closed || socket->read_closed) && socket->write_closed) events |= KERNEL_POLLHUP;
-        if (socket->write_closed) events |= KERNEL_POLLOUT | KERNEL_POLLWRNORM;
         if ((socket->packets_head != 0 || socket->peer_closed || socket->read_closed) &&
             socket->read_request == 0)
             events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
-        if (tcp_admission_capacity_locked(socket))
-            events |= KERNEL_POLLOUT | KERNEL_POLLWRNORM;
+        if ((mask & write_events) && (socket->write_closed || tcp_admission_capacity_locked(socket)))
+            events |= write_events;
     } else if (socket->peer_closed) {
         events |= KERNEL_POLLHUP | KERNEL_POLLOUT | KERNEL_POLLRDHUP | KERNEL_POLLIN;
     } else if (socket_receive_empty(socket, 0) == -KERNEL_ENOTCONN) {
@@ -8856,15 +8859,19 @@ static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
 #if BOAROS_COST_DIAGNOSTICS
     (*polling)--;
 #endif
-    return events;
+    return events & mask;
 }
 
-uint32_t kernel_socket_poll(struct kernel_socket *socket, struct kernel_wait_queue **queue)
+uint32_t kernel_socket_poll_mask(struct kernel_socket *socket, uint32_t mask,
+    struct kernel_wait_queue **queue)
 {
     SOCKET_ENDPOINT(state,socket);
     if (queue) *queue = &socket->wait;
-    return socket_poll_locked(socket, UINT32_MAX);
+    return socket_poll_locked(socket, mask);
 }
+
+uint32_t kernel_socket_poll(struct kernel_socket *socket, struct kernel_wait_queue **queue)
+{ return kernel_socket_poll_mask(socket, UINT32_MAX, queue); }
 
 #if BOAROS_MAX_CPUS == 1
 int kernel_socket_stream_ready_snapshot(struct kernel_socket *socket, uint32_t mask, uint32_t *ready)
@@ -8873,7 +8880,7 @@ int kernel_socket_stream_ready_snapshot(struct kernel_socket *socket, uint32_t m
         (socket->domain != KERNEL_SOCKET_DOMAIN_UNIX && socket->domain != KERNEL_SOCKET_DOMAIN_INET))
         return 0;
     if (BOAROS_LOCK_DEBUG && arch_interrupt_is_enabled()) __builtin_trap();
-    *ready = socket_poll_locked(socket, mask) & mask;
+    *ready = socket_poll_locked(socket, mask);
     return 1;
 }
 #endif
@@ -8887,7 +8894,7 @@ int kernel_socket_poll_prepare(struct kernel_socket *socket, uint32_t mask,
     /* Sampling and registration never stage endpoint notifications. */
     KERNEL_IRQ_LOCK_SCOPE(state, socket_endpoint_lock(socket));
 #endif
-    uint32_t ready = socket_poll_locked(socket, mask) & mask;
+    uint32_t ready = socket_poll_locked(socket, mask);
     if (ready) return (int)ready;
 
     enum kernel_scheduler_status status = kernel_wait_prepare_poll(&socket->wait,

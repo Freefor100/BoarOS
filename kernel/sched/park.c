@@ -7,8 +7,26 @@ struct kernel_raw_lock kernel_wait_domain __attribute__((section(".bss.scheduler
 #if BOAROS_MAX_CPUS > 1
 _Static_assert(__atomic_always_lock_free(8, 0), "wait states require inline 64-bit atomics");
 #endif
-/* 全局不回退代次也覆盖任务页复用，旧token不能命中同地址的新owner。 */
+/* 不重复的代次覆盖任务页复用，旧token不能命中同地址的新owner。 */
 static uint64_t wait_generation;
+#if BOAROS_MAX_CPUS > 1
+static __attribute__((noinline)) uint64_t refill_wait_generations(struct kernel_cpu *cpu)
+{
+    enum { BATCH = 64 };
+    uint64_t previous = __atomic_load_n(&wait_generation, __ATOMIC_RELAXED);
+    uint64_t end;
+    do {
+        uint64_t remaining = KERNEL_WAIT_GENERATION_MAX - previous;
+        if (!remaining) return 0;
+        end = previous + (remaining < BATCH ? remaining : BATCH);
+    } while (!__atomic_compare_exchange_n(&wait_generation, &previous, end, 0,
+                __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    cpu->wait_generation_end = end;
+    cpu->wait_generation = previous + 1;
+    return cpu->wait_generation;
+}
+#endif
+
 void kernel_wait_domain_init(void)
 { kernel_raw_lock_init(&kernel_wait_domain, KERNEL_RAW_RANK_SCHEDULER); }
 void kernel_wait_record_init(struct kernel_wait_record *record)
@@ -111,7 +129,7 @@ static void put(struct kernel_wait_node *node)
 }
 void kernel_wait_node_add_locked(struct kernel_wait_queue *queue, struct kernel_wait_node *node)
 {
-    if (queue) queue_shape(queue);
+    if (BOAROS_LOCK_DEBUG && queue) queue_shape(queue);
     uint32_t registrations=queue?__atomic_load_n(&queue->registrations,__ATOMIC_RELAXED):0;
     if (!queue || queue->initialized != KERNEL_WAIT_QUEUE_INITIALIZED || queue->closed ||
         !node || node->queue || node->borrow_owner || registrations == UINT32_MAX ||
@@ -130,7 +148,7 @@ void kernel_wait_node_remove_locked(struct kernel_wait_node *node)
 {
     if (!node || !node->queue) return;
     struct kernel_wait_queue *queue = node->queue;
-    queue_shape(queue);
+    if (BOAROS_LOCK_DEBUG) queue_shape(queue);
     uint32_t registrations=__atomic_load_n(&queue->registrations,__ATOMIC_RELAXED);
     if (queue->initialized != KERNEL_WAIT_QUEUE_INITIALIZED || !registrations ||
         (node->previous ? node->previous->next != node : queue->head != node) ||
@@ -215,12 +233,13 @@ static enum kernel_scheduler_status prepare_owner(struct kernel_wait_queue *queu
         (queue && queue->closed)) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     uint64_t generation;
 #if BOAROS_MAX_CPUS > 1
-    generation=__atomic_load_n(&wait_generation,__ATOMIC_RELAXED);
-    do {
-        if (generation==KERNEL_WAIT_GENERATION_MAX) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-    } while (!__atomic_compare_exchange_n(&wait_generation,&generation,generation+1,0,
-                __ATOMIC_RELAXED,__ATOMIC_RELAXED));
-    generation++;
+    /* IRQs pin the allocator to the current CPU; only refill is shared. */
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (cpu->wait_generation != cpu->wait_generation_end) generation = ++cpu->wait_generation;
+    else {
+        generation = refill_wait_generations(cpu);
+        if (!generation) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    }
 #else
     if (wait_generation==KERNEL_WAIT_GENERATION_MAX) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     generation=++wait_generation;
@@ -520,7 +539,7 @@ static int cursor_prepare_queue_locked(struct kernel_wait_queue *queue,
 {
     if (!queue || queue->initialized!=KERNEL_WAIT_QUEUE_INITIALIZED || queue->borrows==UINT32_MAX)
         __builtin_trap();
-    queue_shape(queue);
+    if (BOAROS_LOCK_DEBUG) queue_shape(queue);
     if (!allow_empty) {
         struct kernel_wait_node *head=queue->head;
         if (!head) return 0;
@@ -551,7 +570,7 @@ int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
     struct kernel_wait_node *node = queue->head;
     if (node && node == queue->tail && node->task && node->generation &&
         !node->callback && !node->event_mask && readiness_accepts(node, event)) {
-        queue_shape(queue);
+        if (BOAROS_LOCK_DEBUG) queue_shape(queue);
         if (node->borrow_owner != queue) __builtin_trap();
         notification->token = (struct kernel_wait_token){node->task, node->generation};
         kernel_wait_task_pin(node->task);
@@ -707,7 +726,7 @@ static enum kernel_scheduler_status wake(struct kernel_wait_queue *queue, int al
         struct kernel_wait_node *node=queue->head;
         if (node && node==queue->tail && !node->callback && !node->event_mask &&
             node->generation && node->task && node==kernel_wait_default_node(node->task)) {
-            queue_shape(queue);
+            if (BOAROS_LOCK_DEBUG) queue_shape(queue);
             if (node->borrow_owner!=queue) __builtin_trap();
             token=(struct kernel_wait_token){node->task,node->generation};
             kernel_wait_task_pin(token.task);

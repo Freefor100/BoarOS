@@ -343,6 +343,8 @@ void kernel_socket_set_receive_timeout(struct kernel_socket *socket,
 uint64_t kernel_socket_receive_timeout(struct kernel_socket *socket);
 uint32_t kernel_socket_poll(struct kernel_socket *socket,
                             struct kernel_wait_queue **queue);
+uint32_t kernel_socket_poll_mask(struct kernel_socket *, uint32_t mask,
+                                struct kernel_wait_queue **queue);
 #if BOAROS_MAX_CPUS == 1
 /* Interrupts disabled and the caller protects the socket lifetime.
  * Stream readiness is a bounded snapshot of endpoint state. */
