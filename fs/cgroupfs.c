@@ -8,12 +8,16 @@
 #include <kernel/wait_internal.h>
 #include <string.h>
 
-/* No controllers are advertised. A domain hierarchy still has real task
- * membership and delegation; enabling a controller must never silently work. */
-enum { CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS };
+enum {
+    CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS,
+    CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_EVENTS_LOCAL,
+};
+#define CG_PIDS_UNLIMITED UINT64_C(4194305)
 static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threads",
-    "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events"};
-static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444};
+    "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events",
+    "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local"};
+static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
+    0644,0444,0444,0444,0444};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
 static struct kernel_cgroup *groups=&root_group;
 static uint64_t next_id=2,device_id;
@@ -32,8 +36,14 @@ void kernel_cgroup_put(struct kernel_cgroup *g)
 {
     while(g && g!=&root_group) {
         if(__atomic_fetch_sub(&g->refs,1,__ATOMIC_ACQ_REL)!=1)return;
-        if(g->linked || g->members || g->children || g->nodes)__builtin_trap();
+        if(g->linked || g->members || g->dying_members || g->children || g->nodes)__builtin_trap();
         struct kernel_cgroup *p=g->parent;
+        if(g->registered) {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            struct kernel_cgroup **link=&groups;
+            while(*link!=g)link=&(*link)->all_next;
+            *link=g->all_next;
+        }
         __atomic_fetch_sub(&allocated_groups,1,__ATOMIC_RELAXED);
         kernel_heap_release(g->heap,g);g=p;
     }
@@ -41,38 +51,146 @@ void kernel_cgroup_put(struct kernel_cgroup *g)
 static struct kernel_vfs_timespec now(void)
 {uint64_t t=kernel_time_realtime_ns();return (struct kernel_vfs_timespec){t/1000000000,t%1000000000};}
 static unsigned kind(uint64_t id){return id&15;}
-static uint64_t ino(const struct kernel_cgroup *g,unsigned k){return (g->id<<4)|k;}
+static uint64_t ino(const struct kernel_cgroup *g,unsigned k)
+{return ((k>=CG_PIDS_MAX?g->pids_inode:g->id)<<4)|k;}
 /* Callers hold wait_domain: no object allocation, disposal or uaccess here. */
 static struct kernel_cgroup *find(uint64_t id)
 {for(struct kernel_cgroup *g=groups;g;g=g->all_next)if(g->id==id)return g;return NULL;}
+static struct kernel_cgroup *find_pids(uint64_t id)
+{for(struct kernel_cgroup *g=groups;g;g=g->all_next)if(g->pids_inode==id)return g;return NULL;}
 static struct kernel_cgroup *child(struct kernel_cgroup *p,const char *s,size_t n)
 {for(struct kernel_cgroup *g=p->children;g;g=g->next)if(strlen(g->name)==n&&!memcmp(g->name,s,n))return g;return NULL;}
-static void initialize_stat(struct kernel_cgroup *g,uint32_t uid,uint32_t gid,struct kernel_vfs_timespec time)
+static void set_stat(struct kernel_cgroup *g,unsigned k,uint32_t uid,uint32_t gid,
+    struct kernel_vfs_timespec time)
 {
-    for(unsigned k=0;k<KERNEL_CGROUP_FILES;k++)g->stat[k]=(struct kernel_vfs_stat){
+    g->stat[k]=(struct kernel_vfs_stat){
         .dev=device_id,.ino=ino(g,k),.mode=(k?KERNEL_VFS_S_IFREG:KERNEL_VFS_S_IFDIR)|modes[k],
         .uid=uid,.gid=gid,.nlink=k?1:2,.blksize=BOAROS_PAGE_SIZE,.atime=time,.mtime=time,.ctime=time};
 }
-static int available(struct kernel_cgroup *g,unsigned k)
-{return k<KERNEL_CGROUP_FILES && !(g==&root_group && (k==CG_EVENTS || k==CG_TYPE));}
+static void initialize_stat(struct kernel_cgroup *g,uint32_t uid,uint32_t gid,struct kernel_vfs_timespec time)
+{for(unsigned k=0;k<CG_PIDS_MAX;k++)set_stat(g,k,uid,gid,time);}
+static int available(const struct kernel_cgroup *g,unsigned k)
+{
+    return k<KERNEL_CGROUP_FILES && (k>=CG_PIDS_MAX ? !!g->pids_inode :
+        (g!=&root_group || (k!=CG_EVENTS && k!=CG_TYPE)));
+}
+static int node_live(const struct kernel_vfs_node *n,const struct kernel_cgroup *g)
+{
+    unsigned k=kind(n->inode);
+    return g->linked && available(g,k) && n->inode==ino(g,k);
+}
+static void pids_files_enable(struct kernel_cgroup *g,const struct kernel_credentials *owner,
+    struct kernel_vfs_timespec time)
+{
+    g->pids_inode=next_id++;
+    g->pids_limit=CG_PIDS_UNLIMITED;
+    g->pids_peak=g->pids_current;
+    g->pids_events=g->pids_events_local=0;
+    for(unsigned k=CG_PIDS_MAX;k<KERNEL_CGROUP_FILES;k++)
+        set_stat(g,k,owner->fsuid,owner->fsgid,time);
+}
 static int dac(struct kernel_cgroup *g,unsigned k,const struct kernel_credentials *c,unsigned access)
 {struct kernel_vfs_stat *s=&g->stat[k];return kernel_vfs_dac_permission(s->mode,s->uid,s->gid,access,c);}
-int kernel_cgroup_migration_permission(struct kernel_cgroup *src,struct kernel_cgroup *dst,const struct kernel_credentials *c)
+static struct kernel_cgroup *common_parent(struct kernel_cgroup *src,struct kernel_cgroup *dst)
 {
-    if(!src)src=&root_group;
-    if(!dst)dst=&root_group;
-    if(!dst->linked)return -KERNEL_ENODEV;
     struct kernel_cgroup *a=src,*b=dst;
     /* Parent chains share root. Switching heads aligns their depths without
      * stored depth metadata or a quadratic ancestor search. */
     while(a!=b){a=a?a->parent:dst;b=b?b->parent:src;}
-    return dac(a,CG_PROCS,c,2);
+    return a;
+}
+int kernel_cgroup_migration_permission(struct kernel_cgroup *src,struct kernel_cgroup *dst,
+    const struct kernel_credentials *c,struct kernel_cgroup **parent)
+{
+    if(!src)src=&root_group;
+    if(!dst)dst=&root_group;
+    if(!dst->linked)return -KERNEL_ENODEV;
+    struct kernel_cgroup *shared=common_parent(src,dst);
+    if(parent)*parent=shared;
+    return dac(shared,CG_PROCS,c,2);
+}
+static int domain_valid(const struct kernel_cgroup *g)
+{
+    for(g=g->parent;g && g->parent;g=g->parent)
+        if(g->pids_subtree && g->members)return 0;
+    return 1;
+}
+static int has_populated_child(const struct kernel_cgroup *g)
+{
+    for(const struct kernel_cgroup *child=g->children;child;) {
+        if(child->members)return 1;
+        if(child->children){child=child->children;continue;}
+        while(child->parent!=g && !child->next)child=child->parent;
+        child=child->next;
+    }
+    return 0;
+}
+int kernel_cgroup_domain_locked(const struct kernel_cgroup *g)
+{
+    if(!root_group.pids_subtree || !g->parent)return 0;
+    if(!domain_valid(g))return -KERNEL_EOPNOTSUPP;
+    if(g->pids_subtree && has_populated_child(g))return -KERNEL_EBUSY;
+    return 0;
+}
+int kernel_cgroup_pids_check_locked(struct kernel_cgroup *g)
+{
+    if(!root_group.pids_subtree)return 0;
+    for(;g->parent;g=g->parent) {
+        if(!g->pids_inode || g->pids_current<g->pids_limit)continue;
+        g->pids_events_local++;
+        for(;g->parent;g=g->parent)g->pids_events++;
+        return -KERNEL_EAGAIN;
+    }
+    return 0;
+}
+static void pids_add(struct kernel_cgroup *g,struct kernel_cgroup *end,unsigned count)
+{
+    for(;g!=end;g=g->parent) {
+        g->pids_current+=count;
+        if(g->pids_current>g->pids_peak)g->pids_peak=g->pids_current;
+    }
+}
+static void pids_remove(struct kernel_cgroup *g,struct kernel_cgroup *end,unsigned count)
+{
+    for(;g!=end;g=g->parent) {
+        if(g->pids_current<count)__builtin_trap();
+        g->pids_current-=count;
+    }
+}
+void kernel_cgroup_task_add_locked(struct kernel_cgroup *g)
+{
+    g->members++;
+    if(root_group.pids_subtree)pids_add(g,&root_group,1);
+}
+void kernel_cgroup_task_depart_locked(struct kernel_cgroup *g)
+{
+    if(!g->members)__builtin_trap();
+    g->members--;
+    g->dying_members++;
+}
+void kernel_cgroup_task_release_locked(struct kernel_cgroup *g)
+{
+    if(!g->dying_members)__builtin_trap();
+    g->dying_members--;
+    if(root_group.pids_subtree)pids_remove(g,&root_group,1);
+}
+void kernel_cgroup_pids_move_locked(struct kernel_cgroup *src,struct kernel_cgroup *dst,
+    struct kernel_cgroup *parent,unsigned count)
+{
+    if(!root_group.pids_subtree || !count)return;
+    if(!src)src=&root_group;
+    if(!dst)dst=&root_group;
+    if(!parent)parent=common_parent(src,dst);
+    pids_remove(src,parent,count);
+    pids_add(dst,parent,count);
 }
 int kernel_cgroup_permission(struct kernel_cgroup *src,struct kernel_cgroup *dst,const struct kernel_credentials *c)
 {
     if(!dst)dst=&root_group;
     if(!dst->linked)return -KERNEL_ENODEV;
-    int r=dac(dst,CG_PROCS,c,2);return r?r:kernel_cgroup_migration_permission(src,dst,c);
+    int error=dac(dst,CG_PROCS,c,2);
+    if(!error)error=kernel_cgroup_migration_permission(src,dst,c,NULL);
+    return error?error:kernel_cgroup_domain_locked(dst);
 }
 int kernel_cgroup_file(const struct kernel_vfs_file *file)
 {return file && file->mount && file->mount->private_data && ((struct kernel_vfs_instance *)file->mount->private_data)->ops==&cgroup_ops;}
@@ -108,11 +226,13 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
     struct cgroup_node *cn=NULL;if(kernel_heap_allocate_zeroed(i->heap,1,sizeof(*cn),(void **)&cn))return -KERNEL_ENOMEM;
     struct kernel_vfs_node *n=&cn->node;int r=0;
     {
-        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *g=find(id>>4);unsigned k=kind(id);
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);unsigned k=kind(id);
+        struct kernel_cgroup *g=k>=CG_PIDS_MAX?find_pids(id>>4):find(id>>4);
         if(!g || !g->linked || !available(g,k))r=-KERNEL_ENOENT;
         else {
             n->inode=id;n->backend_data=kernel_cgroup_get(g);n->mode=g->stat[k].mode;n->uid=g->stat[k].uid;n->gid=g->stat[k].gid;
-            if(k){n->generated_control=KERNEL_VFS_CONTROL_WRITE;
+            if(k){
+                if(k<CG_PIDS_MAX || k==CG_PIDS_MAX)n->generated_control=KERNEL_VFS_CONTROL_WRITE;
                 if(k!=CG_PROCS && k!=CG_THREADS)n->generated_control|=KERNEL_VFS_CONTROL_READ;
                 n->max_size=UINT64_MAX;}
             cn->next=g->nodes;g->nodes=cn;
@@ -142,11 +262,13 @@ static int mkdir_inode(struct kernel_vfs_mount *m,uint64_t parent,const char *na
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>4);
         if(!p || !p->linked)r=-KERNEL_ENOENT;
         else if(child(p,name,length))r=-KERNEL_EEXIST;
-        else if(next_id>=UINT64_MAX/16)r=-KERNEL_ENOSPC;
+        else if(next_id+p->pids_subtree>=UINT64_MAX/16)r=-KERNEL_ENOSPC;
         else {
-            for(unsigned k=1;k<KERNEL_CGROUP_FILES;k++)if(!strcmp(names[k],name)){r=-KERNEL_EEXIST;break;}
-            if(!r){g->id=next_id++;g->parent=kernel_cgroup_get(p);g->linked=1;
+            for(unsigned k=1;k<KERNEL_CGROUP_FILES;k++)
+                if(available(p,k) && !strcmp(names[k],name)){r=-KERNEL_EEXIST;break;}
+            if(!r){g->id=next_id++;g->parent=kernel_cgroup_get(p);g->linked=g->registered=1;
                 initialize_stat(g,c->fsuid,c->fsgid,time);g->stat[0].mode=KERNEL_VFS_S_IFDIR|(mode&0777&~umask);
+                if(p->pids_subtree)pids_files_enable(g,c,time);
                 __atomic_fetch_add(&allocated_groups,1,__ATOMIC_RELAXED);
                 g->next=p->children;p->children=g;g->all_next=groups;groups=g;
                 p->stat[0].nlink++;p->stat[0].mtime=p->stat[0].ctime=time;}
@@ -164,7 +286,6 @@ static int rmdir_inode(struct kernel_vfs_mount *m,uint64_t parent,const char *na
         g=child(p,name,strlen(name));if(!g)return -KERNEL_ENOENT;
         if(g->children || g->members)return -KERNEL_EBUSY;
         struct kernel_cgroup **link=&p->children;while(*link!=g)link=&(*link)->next;*link=g->next;g->next=NULL;
-        link=&groups;while(*link!=g)link=&(*link)->all_next;*link=g->all_next;g->all_next=NULL;
         g->linked=0;for(unsigned k=0;k<KERNEL_CGROUP_FILES;k++)g->stat[k].nlink=0;
         p->stat[0].nlink--;p->stat[0].mtime=p->stat[0].ctime=time;
     }
@@ -177,30 +298,36 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t p,const char *s,u
 static int permission(struct kernel_vfs_node *n,const struct kernel_credentials *c,unsigned access)
 {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);return dac(n->backend_data,kind(n->inode),c,access);}
 static int stat_inode(const struct kernel_vfs_file *file,struct kernel_vfs_stat *s)
-{struct kernel_vfs_node *n=file->private_data;KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);*s=((struct kernel_cgroup *)n->backend_data)->stat[kind(n->inode)];return 0;}
+{
+    struct kernel_vfs_node *n=file->private_data;struct kernel_cgroup *g=n->backend_data;
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    *s=g->stat[kind(n->inode)];
+    if(!node_live(n,g)){s->ino=n->inode;s->nlink=0;s->mode=n->mode;s->uid=n->uid;s->gid=n->gid;}
+    return 0;
+}
 static int statfs_inode(struct kernel_vfs_mount *m,struct kernel_vfs_statfs *s)
 {*s=(struct kernel_vfs_statfs){.type=0x63677270,.block_size=BOAROS_PAGE_SIZE,.name_length=255,.fsid=device_id,.flags=m->read_only?1:0};return 0;}
 static void refresh_nodes(struct kernel_cgroup *g,unsigned k)
-{for(struct cgroup_node *n=g->nodes;n;n=n->next)if(kind(n->node.inode)==k){n->node.mode=g->stat[k].mode;n->node.uid=g->stat[k].uid;n->node.gid=g->stat[k].gid;}}
+{for(struct cgroup_node *n=g->nodes;n;n=n->next)if(n->node.inode==ino(g,k)){n->node.mode=g->stat[k].mode;n->node.uid=g->stat[k].uid;n->node.gid=g->stat[k].gid;}}
 static int set_mode(struct kernel_vfs_file *f,uint32_t mode)
 {
     struct kernel_vfs_node *n=f->private_data;struct kernel_cgroup *g=n->backend_data;unsigned k=kind(n->inode);
     struct kernel_vfs_timespec time=now();KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    if(!g->linked)return -KERNEL_ENODEV;
+    if(!node_live(n,g))return -KERNEL_ENODEV;
     g->stat[k].mode=(g->stat[k].mode&KERNEL_VFS_S_IFMT)|(mode&07777);g->stat[k].ctime=time;refresh_nodes(g,k);return 0;
 }
 static int set_owner(struct kernel_vfs_file *f,uint32_t uid,uint32_t gid)
 {
     struct kernel_vfs_node *n=f->private_data;struct kernel_cgroup *g=n->backend_data;unsigned k=kind(n->inode);
     struct kernel_vfs_timespec time=now();KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    if(!g->linked)return -KERNEL_ENODEV;
+    if(!node_live(n,g))return -KERNEL_ENODEV;
     if(uid!=UINT32_MAX)g->stat[k].uid=uid;
     if(gid!=UINT32_MAX)g->stat[k].gid=gid;
     g->stat[k].ctime=time;refresh_nodes(g,k);return 0;
 }
 static int set_times(struct kernel_vfs_file *f,const struct kernel_vfs_timespec t[2])
 {struct kernel_vfs_node *n=f->private_data;KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *g=n->backend_data;
-    if(!g->linked)return -KERNEL_ENODEV;
+    if(!node_live(n,g))return -KERNEL_ENODEV;
     g->stat[kind(n->inode)].atime=t[0];g->stat[kind(n->inode)].mtime=t[1];return 0;}
 static int dir_entry(struct kernel_vfs_file *f,uint64_t position,uint64_t *next,uint64_t *id,uint8_t *type,char *name,size_t size)
 {
@@ -227,7 +354,7 @@ static void copy_part(uint64_t offset,uint64_t start,const char *part,size_t len
 }
 static int whitespace(char c){return c==' '||c=='\t'||c=='\n'||c=='\r'||c=='\v'||c=='\f';}
 /* Match kstrtoint(..., 0) followed by the cgroup PID nonnegative check. */
-static int parse_pid(const char *text,size_t length,int32_t *pid)
+static int parse_number(const char *text,size_t length,uint64_t *number)
 {
     if(!length)return -KERNEL_EINVAL;
     size_t at=0;int negative=0;
@@ -238,37 +365,129 @@ static int parse_pid(const char *text,size_t length,int32_t *pid)
         if(at+1<length && (text[at+1]=='x' || text[at+1]=='X')){base=16;at+=2;}
     }
     if(at==length)return -KERNEL_EINVAL;
-    uint32_t value=0;
+    uint64_t value=0,limit=negative?(uint64_t)INT64_MAX+1:INT64_MAX;
     for(;at<length;at++) {
         unsigned digit=text[at]>='0'&&text[at]<='9'?(unsigned)(text[at]-'0'):
             text[at]>='a'&&text[at]<='f'?(unsigned)(text[at]-'a'+10):
             text[at]>='A'&&text[at]<='F'?(unsigned)(text[at]-'A'+10):UINT32_MAX;
-        if(digit>=base || value>((uint32_t)INT32_MAX-digit)/base)return -KERNEL_EINVAL;
+        if(digit>=base)return -KERNEL_EINVAL;
+        if(value>(limit-digit)/base)return -KERNEL_ERANGE;
         value=value*base+digit;
     }
     if(negative && value)return -KERNEL_EINVAL;
-    *pid=(int32_t)value;return 0;
+    *number=value;return 0;
+}
+static int parse_subtree(const char *text,size_t length,int *enable)
+{
+    size_t position=0;
+    while(position<length) {
+        if(text[position]==' '){position++;continue;}
+        size_t end=position;
+        while(end<length && text[end]!=' ')end++;
+        if(end-position!=5 || (text[position]!='+' && text[position]!='-') ||
+            memcmp(text+position+1,"pids",4))return -KERNEL_EINVAL;
+        *enable=text[position]=='+';
+        position=end;
+    }
+    return 0;
+}
+static void recount_pids(void)
+{
+    for(struct kernel_cgroup *g=groups;g->parent;g=g->all_next)
+        g->pids_current=g->members+g->dying_members;
+    /* Descendants precede their parents in the group registry. */
+    for(struct kernel_cgroup *g=groups;g->parent;g=g->all_next)
+        if(g->parent->parent)g->parent->pids_current+=g->pids_current;
+}
+static int set_subtree_locked(struct kernel_cgroup *g,int enable,const struct kernel_credentials *owner,
+    struct kernel_vfs_timespec time)
+{
+    if(!g->linked)return -KERNEL_ENODEV;
+    if(enable<0 || (unsigned)enable==g->pids_subtree)return 0;
+    if(enable) {
+        if(g->parent && !g->pids_inode)return -KERNEL_ENOENT;
+        if(!domain_valid(g))return -KERNEL_EOPNOTSUPP;
+        if(g->parent && g->members && has_populated_child(g))return -KERNEL_EBUSY;
+        uint64_t needed=0;
+        for(struct kernel_cgroup *c=g->children;c;c=c->next) {
+            needed++;
+            for(struct kernel_cgroup *d=c->children;d;d=d->next)
+                for(unsigned k=CG_PIDS_MAX;k<KERNEL_CGROUP_FILES;k++)
+                    if(!strcmp(d->name,names[k]))return -KERNEL_EEXIST;
+        }
+        if(needed>=UINT64_MAX/16-next_id)return -KERNEL_ENOSPC;
+        if(!g->parent)recount_pids();
+        for(struct kernel_cgroup *c=g->children;c;c=c->next)pids_files_enable(c,owner,time);
+    } else {
+        for(struct kernel_cgroup *c=g->children;c;c=c->next)
+            if(c->pids_subtree)return -KERNEL_EBUSY;
+        for(struct kernel_cgroup *c=g->children;c;c=c->next)c->pids_inode=0;
+    }
+    g->pids_subtree=enable;
+    return 0;
+}
+static const char *decimal(uint64_t number,const char *prefix,char buffer[32])
+{
+    char *p=buffer+31;
+    *p--=0;
+    *p='\n';
+    do {*--p=(char)('0'+number%10);number/=10;}while(number);
+    size_t n=strlen(prefix);
+    memcpy(p-n,prefix,n);
+    return p-n;
 }
 static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *offset,char *bytes,size_t size,size_t *count)
 {
     (void)context;
     struct kernel_cgroup *g=n->backend_data;unsigned k=kind(n->inode);*count=0;
-    {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);if(!g->linked)return -KERNEL_ENODEV;}
     if(write) {
         size_t begin=0,end=size;while(begin<end&&whitespace(bytes[begin]))begin++;while(end>begin&&whitespace(bytes[end-1]))end--;
         if(k==CG_PROCS || k==CG_THREADS){
-            int32_t pid=0;int r=parse_pid(bytes+begin,end-begin,&pid);if(r)return r;
-            r=kernel_cgroup_move(g,pid,k==CG_THREADS,kernel_credentials_current());if(r)return r;
+            uint64_t pid;
+            if(parse_number(bytes+begin,end-begin,&pid) || pid>INT32_MAX)return -KERNEL_EINVAL;
+            int r=kernel_cgroup_move(g,(int32_t)pid,k==CG_THREADS,kernel_credentials_current());if(r)return r;
         }else if(k==CG_SUBTREE){
-            if(begin!=end)return -KERNEL_EINVAL;
+            int enable=-1,r=parse_subtree(bytes+begin,end-begin,&enable);
+            if(r)return r;
+            struct kernel_vfs_timespec time=now();
+            const struct kernel_credentials *owner=kernel_credentials_current();
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            r=set_subtree_locked(g,enable,owner,time);if(r)return r;
+        }else if(k==CG_PIDS_MAX) {
+            uint64_t max=CG_PIDS_UNLIMITED;
+            if(end-begin!=3 || memcmp(bytes+begin,"max",3)) {
+                int r=parse_number(bytes+begin,end-begin,&max);if(r)return r;
+                if(max>=CG_PIDS_UNLIMITED)return -KERNEL_EINVAL;
+            }
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if(!node_live(n,g))return -KERNEL_ENODEV;
+            g->pids_limit=max;
         }else if(k==CG_TYPE){return end-begin==8&&!memcmp(bytes+begin,"threaded",8)?-KERNEL_EOPNOTSUPP:-KERNEL_EINVAL;}
         else return -KERNEL_EACCES;
         *count=size;*offset+=size;return 0;
     }
     if(k==CG_PROCS || k==CG_THREADS)return -KERNEL_EINVAL;
     const char *text="";
-    if(k==CG_TYPE)text="domain\n";
-    else if(k==CG_EVENTS)text=kernel_cgroup_populated(g)?"populated 1\nfrozen 0\n":"populated 0\nfrozen 0\n";
+    uint64_t value=0;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        if(!node_live(n,g))return -KERNEL_ENODEV;
+        switch(k) {
+        case CG_CONTROLLERS:if(!g->parent || g->pids_inode)text="pids\n";break;
+        case CG_SUBTREE:if(g->pids_subtree)text="pids\n";break;
+        case CG_TYPE:text=!domain_valid(g)?"domain invalid\n":
+            g->members && g->pids_subtree?"domain threaded\n":"domain\n";break;
+        case CG_PIDS_MAX:value=g->pids_limit;break;
+        case CG_PIDS_CURRENT:value=g->pids_current;break;
+        case CG_PIDS_PEAK:value=g->pids_peak;break;
+        case CG_PIDS_EVENTS:value=g->pids_events;break;
+        case CG_PIDS_EVENTS_LOCAL:value=g->pids_events_local;break;
+        }
+    }
+    char number[32];
+    if(k==CG_EVENTS)text=kernel_cgroup_populated(g)?"populated 1\nfrozen 0\n":"populated 0\nfrozen 0\n";
+    else if(k>=CG_PIDS_MAX)text=(k==CG_PIDS_MAX && value==CG_PIDS_UNLIMITED)?"max\n":
+        decimal(value,k>=CG_PIDS_EVENTS?"max ":"",number);
     copy_part(*offset,0,text,strlen(text),bytes,size,count);
     *offset+=*count;return 0;
 }
@@ -327,7 +546,7 @@ int kernel_cgroup_shutdown(struct kernel_heap *heap)
             if(g==&root_group)continue;
             uint64_t expected=1;
             for(struct kernel_cgroup *c=g->children;c;c=c->next)expected++;
-            if(g->heap!=heap || g->nodes || g->members || !g->linked ||
+            if(g->heap!=heap || g->nodes || g->members || g->dying_members || !g->linked ||
                 __atomic_load_n(&g->refs,__ATOMIC_ACQUIRE)!=expected)return -KERNEL_EBUSY;
             count++;
         }
@@ -335,9 +554,9 @@ int kernel_cgroup_shutdown(struct kernel_heap *heap)
         release=groups;
         for(struct kernel_cgroup *g=release;g;g=g->all_next) {
             if(g==&root_group)continue;
-            g->linked=0;g->children=NULL;g->next=NULL;
+            g->linked=g->registered=0;g->children=NULL;g->next=NULL;
         }
-        groups=&root_group;root_group.children=NULL;root_group.all_next=NULL;
+        groups=&root_group;root_group.children=NULL;root_group.all_next=NULL;root_group.pids_subtree=0;
         memset(root_group.stat,0,sizeof(root_group.stat));
         initialized=0;device_id=0;next_id=2;
     }

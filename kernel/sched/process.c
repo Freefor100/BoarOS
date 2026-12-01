@@ -6,6 +6,7 @@
 #include "../../fs/open_file_internal.h"
 #include <kernel/reboot.h>
 #include <kernel/namespace.h>
+#include <kernel/net_namespace.h>
 #include <kernel/ipc_namespace.h>
 #include <kernel/uts.h>
 #include <kernel/proc_task.h>
@@ -682,23 +683,26 @@ enum kernel_scheduler_status process_group_exec_current(void)
 
 void kernel_task_namespaces_initial(struct kernel_task *task)
 {
-    if(task->uts_namespace || task->ipc_namespace)__builtin_trap();
+    if(task->uts_namespace || task->ipc_namespace || task->net_namespace)__builtin_trap();
     task->uts_namespace=kernel_namespace_get(kernel_uts_initial());
     task->ipc_namespace=kernel_namespace_get(kernel_ipc_initial());
 }
 void kernel_task_namespaces_release(struct kernel_task *task)
 {
-    if(!task->uts_namespace && !task->ipc_namespace && !task->pid_for_children)return;
-    struct kernel_namespace *uts,*ipc;
+    if(!task->uts_namespace && !task->ipc_namespace && !task->pid_for_children &&
+       !task->net_namespace)return;
+    struct kernel_namespace *uts,*ipc,*net;
     int had_pid_override;
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
       uts=task->uts_namespace;ipc=task->ipc_namespace;
       task->uts_namespace=task->ipc_namespace=0;
+      net=kernel_netns_base(task->net_namespace);task->net_namespace=NULL;
       had_pid_override=task->pid_for_children!=NULL;
       if(task->pid_for_children) {
           kernel_pid_registry_put(task->pid_for_children);task->pid_for_children=NULL;
       } }
     kernel_namespace_put(uts);kernel_namespace_put(ipc);
+    kernel_namespace_put(net);
     if(had_pid_override)process_identity_collect();
 }
 struct kernel_namespace *kernel_task_uts_namespace(void)
@@ -713,13 +717,41 @@ struct kernel_namespace *kernel_task_ipc_namespace(void)
     if(task && task->arch.user_mode && !task->ipc_namespace)__builtin_trap();
     return task && task->ipc_namespace?task->ipc_namespace:kernel_ipc_initial();
 }
+struct kernel_net_namespace *kernel_netns_current(void)
+{
+    struct kernel_task *task=kernel_task_current();
+    return task && task->net_namespace ? task->net_namespace : kernel_netns_initial();
+}
+
+int kernel_netns_from_fd(struct kernel_task *task,int fd,struct kernel_net_namespace **out)
+{
+    KERNEL_FILES_PIN_SCOPE(pin);
+    struct kernel_open_file_description *file=kernel_files_hold_fd(&task->files,fd,&pin);
+    if(!file || (kernel_open_file_flags(file)&010000000U))return -KERNEL_EBADF;
+    struct kernel_namespace *ns=kernel_namespace_file(file);
+    if(!ns || ns->type!=KERNEL_NS_NET)return -KERNEL_EINVAL;
+    *out=kernel_netns_get((struct kernel_net_namespace *)ns);
+    return 0;
+}
+
+int kernel_netns_from_pid(int32_t pid,struct kernel_net_namespace **out)
+{
+    if(pid<=0)return -KERNEL_ESRCH;
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    struct kernel_pid_registry *view=process_pid_active(kernel_task_current());
+    struct kernel_task *task=view?process_find_identity_in(pid,KERNEL_PID_TID,view):NULL;
+    if(!task || !task->accounted || task->retirement || task->proc_exiting)return -KERNEL_ESRCH;
+    struct kernel_net_namespace *ns=task->net_namespace?task->net_namespace:kernel_netns_initial();
+    *out=kernel_netns_get(ns);
+    return 0;
+}
 /* A successful quota charge belongs to child, including on later errors:
  * the common clone unwind releases it with the other child resources. */
 int process_clone_admit(struct kernel_task *child, struct kernel_task *parent, uint64_t flags)
 {
     int error = kernel_nproc_acquire(child, parent);
     if (error) return error;
-    if ((flags & (LINUX_CLONE_NEWNS | LINUX_CLONE_NEWUTS | LINUX_CLONE_NEWIPC | LINUX_CLONE_NEWPID)) &&
+    if ((flags & KERNEL_NS_ALL) &&
         !kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_SYS_ADMIN))
         return -KERNEL_EPERM;
     return 0;
@@ -737,6 +769,11 @@ static int clone_namespaces(struct kernel_task *child,struct kernel_task *parent
             result=kernel_ipc_namespace_create(parent->files.heap,&child->ipc_namespace);
         else child->ipc_namespace=kernel_namespace_get(parent->ipc_namespace);
     }
+    if(!result && (flags&KERNEL_NS_NET))
+        result=kernel_netns_create(parent->files.heap,&child->net_namespace);
+    else if(!result && parent->net_namespace)
+        child->net_namespace=(struct kernel_net_namespace *)kernel_namespace_get(
+            kernel_netns_base(parent->net_namespace));
     return result;
 }
 
@@ -1158,6 +1195,12 @@ enum kernel_scheduler_status arch_process_clone_current(
             if (!rejected && thread_clone && source != destination) rejected = -KERNEL_EOPNOTSUPP;
             if (rejected) break;
         }
+        struct kernel_cgroup *chosen = destination ? destination : parent->cgroup;
+        if (chosen && !chosen->parent) chosen=NULL;
+        if (chosen) {
+            rejected = kernel_cgroup_pids_check_locked(chosen);
+            if (rejected) break;
+        }
         /* Attach may race the fallible allocations above. Choose the child
          * trace link at publication, outside-lock allocation only if needed. */
         int event = ptrace_clone_locked(parent, child, flags);
@@ -1171,10 +1214,9 @@ enum kernel_scheduler_status arch_process_clone_current(
             continue;
         }
         /* Install group membership before making the child runnable. */
-        struct kernel_cgroup *chosen = destination ? destination : parent->cgroup;
-        if (chosen && chosen != kernel_cgroup_root()) {
+        if (chosen) {
             child->cgroup = kernel_cgroup_get(chosen);
-            chosen->members++;
+            kernel_cgroup_task_add_locked(chosen);
         }
         /* Publish the inherited policy together with the child so a
          * concurrent TSYNC cannot miss an unpublished descendant. */
@@ -2879,10 +2921,7 @@ static void process_begin_exit(struct kernel_task *current,
 {
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        if (current->cgroup) {
-            if (!current->cgroup->members) __builtin_trap();
-            current->cgroup->members--;
-        }
+        if (current->cgroup) kernel_cgroup_task_depart_locked(current->cgroup);
         if (kernel_wait_record_phase(&current->wait) != KERNEL_WAIT_FINISHED || current->wait.nodes || kernel_wait_record_borrows(&current->wait))
             __builtin_trap();
         current->proc_exiting = 1;
@@ -3525,14 +3564,15 @@ enum kernel_task_status kernel_task_fs_context_borrow(
     return KERNEL_TASK_STATUS_OK;
 }
 
-/* All fallible preparation precedes undo consumption and publication. The
- * access qualification gives pidfd readers one combined FS/UTS/IPC/PID view. */
+/* All fallible preparation precedes undo consumption and publication.
+ * The access qualification gives pidfd readers one combined view. */
 static void install_namespaces(struct kernel_task *task,struct kernel_fs_context *fs,
-    struct kernel_namespace **uts,struct kernel_namespace **ipc,struct kernel_pid_registry *pid,
+    struct kernel_namespace **uts,struct kernel_namespace **ipc,struct kernel_namespace **net,
+    struct kernel_pid_registry *pid,
     int detach_sem,int shared_paths,int fresh_pid)
 {
     struct kernel_fs_context previous={0};
-    struct kernel_namespace *old_uts=0,*old_ipc=0;
+    struct kernel_namespace *old_uts=0,*old_ipc=0,*old_net=0;
     if(detach_sem)kernel_sem_exit(task);
     {
         KERNEL_RAW_SCOPE(access,&task->files_access);
@@ -3548,14 +3588,22 @@ static void install_namespaces(struct kernel_task *task,struct kernel_fs_context
         } else if(pid && process_pid_children_install_locked(task,pid))__builtin_trap();
         if(*uts){old_uts=task->uts_namespace;task->uts_namespace=*uts;*uts=0;}
         if(*ipc){old_ipc=task->ipc_namespace;task->ipc_namespace=*ipc;*ipc=0;}
+        if(*net) {
+            old_net=kernel_netns_base(task->net_namespace);
+            if((*net)->id==KERNEL_NS_INITIAL_NET_ID)task->net_namespace=NULL;
+            else {
+                task->net_namespace=(struct kernel_net_namespace *)*net;
+                *net=NULL;
+            }
+        }
     }
     if(previous.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&previous))__builtin_trap();
-    kernel_namespace_put(old_uts);kernel_namespace_put(old_ipc);
+    kernel_namespace_put(old_uts);kernel_namespace_put(old_ipc);kernel_namespace_put(old_net);
     if(pid && !fresh_pid)process_identity_collect();
 }
 int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
 {
-    const uint64_t namespaces=KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_PID;
+    const uint64_t namespaces=KERNEL_NS_ALL;
     if(flags&~(LINUX_CLONE_FS|LINUX_CLONE_FILES|LINUX_CLONE_THREAD|namespaces|LINUX_CLONE_SYSVSEM))return -KERNEL_EINVAL;
     if(!flags)return 0;
     /* In the pinned Linux ksys_unshare NEWPID alone does not imply THREAD. */
@@ -3575,6 +3623,7 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
         }
     }
     struct kernel_fs_context fs={0};struct kernel_namespace *uts=0,*ipc=0;
+    struct kernel_net_namespace *net=NULL;
     struct kernel_pid_registry *pid=NULL;int error=0;
     /* NEWNS copies even exclusive FS state before the namespace privilege
      * check. On denial prepare only the FS record, never the mount tree. */
@@ -3586,6 +3635,7 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
     if(!error && denied)error=-KERNEL_EPERM;
     if(!error && (flags&KERNEL_NS_UTS))error=kernel_uts_clone(task->uts_namespace,task->files.heap,&uts);
     if(!error && (flags&KERNEL_NS_IPC))error=kernel_ipc_namespace_create(task->files.heap,&ipc);
+    if(!error && (flags&KERNEL_NS_NET))error=kernel_netns_create(task->files.heap,&net);
     if(!error && (flags&KERNEL_NS_PID)) {
         /* The running caller owns its active identity throughout unshare. */
         struct kernel_pid_registry *active=process_pid_active(task);
@@ -3593,26 +3643,29 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
         else if(active->depth==KERNEL_PID_NAMESPACE_MAX_DEPTH)error=-KERNEL_ENOSPC;
         else error=process_pid_namespace_create(active,&scheduler.identity_heap,&pid);
     }
+    struct kernel_namespace *net_base=kernel_netns_base(net);
     if(!error) {
-        install_namespaces(task,&fs,&uts,&ipc,pid,!!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL);
+        install_namespaces(task,&fs,&uts,&ipc,&net_base,pid,
+            !!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL);
         if((flags&LINUX_CLONE_FILES) && task->files_change)publish_files_change(task);
     }
     if(flags&LINUX_CLONE_FILES)(void)finish_files_change(task);
     if(fs.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&fs))__builtin_trap();
-    kernel_namespace_put(uts);kernel_namespace_put(ipc);return error;
+    kernel_namespace_put(uts);kernel_namespace_put(ipc);kernel_namespace_put(net_base);
+    return error;
 }
 int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
 {
     KERNEL_FILES_PIN_SCOPE(pin);
     struct kernel_open_file_description *file=kernel_files_hold_fd(&task->files,fd,&pin);
     if(!file)return -KERNEL_EBADF;
-    const uint32_t all=KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_PID;
-    struct kernel_namespace *next[4]={0},*direct=kernel_namespace_file(file);
+    const uint32_t all=KERNEL_NS_ALL;
+    struct kernel_namespace *next[KERNEL_NS_SLOT_COUNT]={0},*direct=kernel_namespace_file(file);
     uint32_t mask=type;int error=0;
     if(direct) {
         if(!(direct->type&all) || (type && type!=direct->type) || (kernel_open_file_flags(file)&010000000U))return -KERNEL_EINVAL;
         mask=direct->type;
-        next[mask==KERNEL_NS_MNT?0:mask==KERNEL_NS_UTS?1:mask==KERNEL_NS_IPC?2:3]=kernel_namespace_get(direct);
+        next[kernel_namespace_slot(mask)]=kernel_namespace_get(direct);
     } else if(file->kind!=KERNEL_OPEN_FILE_KIND_PIDFD || !mask || (mask&~all))return -KERNEL_EINVAL;
     const struct kernel_credentials *cred=kernel_credentials_current();
     if(!kernel_credentials_capable(cred,KERNEL_CAP_SYS_ADMIN) ||
@@ -3623,18 +3676,19 @@ int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
         if(error==-KERNEL_ENOENT)error=-KERNEL_ESRCH;
         else if(error==-KERNEL_EACCES)error=-KERNEL_EPERM;
     }
-    struct kernel_pid_registry *pid=process_pid_namespace_registry(next[3]);
+    struct kernel_pid_registry *pid=process_pid_namespace_registry(next[KERNEL_NS_SLOT_PID]);
     if(!error && (mask&KERNEL_NS_PID)) {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         error=process_pid_children_check_locked(task,pid);
     }
     struct kernel_fs_context fs={0};
     int shared_paths=(mask&KERNEL_NS_MNT) && (mask&~KERNEL_NS_MNT);
-    if(!error && next[0])error=kernel_fs_context_prepare_namespace(&fs,&task->fs,
-        (struct kernel_mount_namespace *)next[0],shared_paths);
-    if(!error)install_namespaces(task,&fs,&next[1],&next[2],pid,!!(mask&KERNEL_NS_IPC),shared_paths,0);
+    if(!error && next[KERNEL_NS_SLOT_MNT])error=kernel_fs_context_prepare_namespace(&fs,&task->fs,
+        (struct kernel_mount_namespace *)next[KERNEL_NS_SLOT_MNT],shared_paths);
+    if(!error)install_namespaces(task,&fs,&next[KERNEL_NS_SLOT_UTS],&next[KERNEL_NS_SLOT_IPC],
+        &next[KERNEL_NS_SLOT_NET],pid,!!(mask&KERNEL_NS_IPC),shared_paths,0);
     if(fs.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&fs))__builtin_trap();
-    for(unsigned i=0;i<4;i++)kernel_namespace_put(next[i]);
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++)kernel_namespace_put(next[i]);
     return error;
 }
 

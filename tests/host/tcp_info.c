@@ -4,11 +4,6 @@
 #include "file_io_concurrency.c"
 #undef main
 #undef __wrap_kernel_time_monotonic_ns
-struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *packet)
-{
-    (void)packet;
-    abort(); /* The fixture has no network device receive buffers. */
-}
 static uint64_t keepalive_now;
 uint64_t __wrap_kernel_time_monotonic_ns(void) { return keepalive_now; }
 static void slow_tick(void)

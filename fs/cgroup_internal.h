@@ -6,7 +6,7 @@ struct kernel_heap;
 struct kernel_credentials;
 struct kernel_open_file_description;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 7
+#define KERNEL_CGROUP_FILES 12
 /* Topology, attributes, node aliases and membership are synchronized with
  * kernel_wait_domain; get is
  * safe under that lock, final put must run outside it. NULL task membership
@@ -17,7 +17,9 @@ struct kernel_cgroup {
     struct cgroup_node *nodes;
     uint32_t refs;
     uint64_t members, id;
-    unsigned linked;
+    uint64_t dying_members;
+    uint64_t pids_inode, pids_current, pids_peak, pids_limit, pids_events, pids_events_local;
+    unsigned linked, registered, pids_subtree;
     struct kernel_vfs_stat stat[KERNEL_CGROUP_FILES];
     char name[256];
 };
@@ -27,7 +29,15 @@ void kernel_cgroup_put(struct kernel_cgroup *);
 int kernel_cgroup_from_file(struct kernel_open_file_description *,struct kernel_cgroup **);
 /* Both permission checks require kernel_wait_domain. */
 int kernel_cgroup_permission(struct kernel_cgroup *,struct kernel_cgroup *,const struct kernel_credentials *);
-int kernel_cgroup_migration_permission(struct kernel_cgroup *,struct kernel_cgroup *,const struct kernel_credentials *);
+int kernel_cgroup_migration_permission(struct kernel_cgroup *,struct kernel_cgroup *,
+    const struct kernel_credentials *,struct kernel_cgroup **);
+int kernel_cgroup_domain_locked(const struct kernel_cgroup *);
+int kernel_cgroup_pids_check_locked(struct kernel_cgroup *);
+void kernel_cgroup_task_add_locked(struct kernel_cgroup *);
+void kernel_cgroup_task_depart_locked(struct kernel_cgroup *);
+void kernel_cgroup_task_release_locked(struct kernel_cgroup *);
+void kernel_cgroup_pids_move_locked(struct kernel_cgroup *,struct kernel_cgroup *,
+    struct kernel_cgroup *,unsigned);
 int kernel_cgroup_file(const struct kernel_vfs_file *);
 int kernel_cgroup_shutdown(struct kernel_heap *);
 int kernel_cgroup_mount(struct kernel_heap *,uint64_t,struct kernel_vfs_mount **);

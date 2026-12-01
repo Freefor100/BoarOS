@@ -33,11 +33,9 @@
 #define LINUX_O_LARGEFILE UINT64_C(00100000)
 #define LINUX_O_CLOEXEC UINT64_C(02000000)
 
-static int namespace_ioctl(struct kernel_files *files, struct kernel_open_file_description *file,
-    uint32_t command, uint64_t argument)
+static int namespace_ioctl(struct kernel_files *files,struct kernel_namespace *ns,
+    uint32_t command,uint64_t argument)
 {
-    if (kernel_open_file_flags(file) & 010000000U) return -KERNEL_EBADF;
-    struct kernel_namespace *ns = kernel_namespace_file(file);
     switch (command) {
     case 0xb702U: { /* NS_GET_PARENT */
         struct kernel_namespace *parent = NULL;
@@ -123,11 +121,15 @@ enum kernel_files_status kernel_files_ioctl(
             value=(int32_t)kernel_open_file_async_fcntl(description,KERNEL_FILES_F_GETOWN,0,mm);
             *linux_result=kernel_copy_to_user(mm,argument,&value,sizeof(value),&copied) || copied!=sizeof(value)?-KERNEL_EFAULT:0;
         }
-    } else if (description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE)
-        *linux_result = namespace_ioctl(files, description, command, argument);
-    else *linux_result = description->block ? kernel_block_file_ioctl(files, &description, mm, command, argument) :
+    } else {
+        struct kernel_namespace *ns=(description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE ||
+            ((command>>8)&0xffU)==0xb7U) ? kernel_namespace_file(description) : NULL;
+        if(ns)*linux_result=(kernel_open_file_flags(description)&010000000U) ? -KERNEL_EBADF :
+            namespace_ioctl(files,ns,command,argument);
+        else *linux_result = description->block ? kernel_block_file_ioctl(files, &description, mm, command, argument) :
         description->device && description->device->ioctl
         ? description->device->ioctl(description->device_instance, kernel_task_current(), files, &description, mm, command, argument) : -KERNEL_ENOTTY;
+    }
     enum kernel_open_file_status release = kernel_open_file_release(&description);
     if (release == KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED && description) {
         kernel_files_queue_description(files, description);

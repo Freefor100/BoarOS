@@ -1097,7 +1097,7 @@ static int interface_ioctl_command(uint32_t command)
     }
 }
 
-static int64_t interface_ipv6_ioctl(struct kernel_mm *mm,uint32_t command,uint64_t user)
+static int64_t interface_ipv6_ioctl(const struct kernel_net_namespace *ns,struct kernel_mm *mm,uint32_t command,uint64_t user)
 {
     if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN))return -KERNEL_EPERM;
     size_t copied=0;
@@ -1105,7 +1105,7 @@ static int64_t interface_ipv6_ioctl(struct kernel_mm *mm,uint32_t command,uint64
         struct {uint8_t address[16];uint32_t prefix,index;} request;
         _Static_assert(sizeof(request)==24 && __builtin_offsetof(__typeof__(request),index)==20,"in6_ifreq");
         if(kernel_copy_from_user(mm,&request,user,sizeof(request),&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=sizeof(request))return -KERNEL_EFAULT;
-        return kernel_socket_ipv6_address(request.index,request.address,request.prefix,command==0x8936);
+        return kernel_socket_ipv6_address(ns, request.index,request.address,request.prefix,command==0x8936);
     }
     struct {uint8_t destination[16],source[16],gateway[16];uint32_t type;uint16_t dst_len,src_len;
         uint32_t metric;uint32_t pad;uint64_t info;uint32_t flags;int32_t index;} route;
@@ -1117,9 +1117,9 @@ static int64_t interface_ipv6_ioctl(struct kernel_mm *mm,uint32_t command,uint64
        __builtin_memcmp(route.source,zero,16) || (route.flags&~3U) ||
        (command==0x890b && !(route.flags&2U)) || (route.metric && route.metric!=1024) ||
        route.info || route.type)return -KERNEL_EOPNOTSUPP;
-    return kernel_socket_ipv6_gateway((uint32_t)route.index,route.gateway,command==0x890c?((route.flags&2U)?2:1):0);
+    return kernel_socket_ipv6_gateway(ns, (uint32_t)route.index,route.gateway,command==0x890c?((route.flags&2U)?2:1):0);
 }
-static int64_t interface_route_ioctl(struct kernel_mm *mm, uint32_t command,
+static int64_t interface_route_ioctl(const struct kernel_net_namespace *ns,struct kernel_mm *mm, uint32_t command,
                                      uint64_t user_route)
 {
     struct linux_route_entry route;
@@ -1147,11 +1147,11 @@ static int64_t interface_route_ioctl(struct kernel_mm *mm, uint32_t command,
                 KERNEL_UACCESS_STATUS_OK || copied != sizeof(name) - 1U)
             return -KERNEL_EFAULT;
     }
-    return kernel_socket_default_route(route.device ? name : 0,
+    return kernel_socket_default_route(ns, route.device ? name : 0,
                                         route.gateway.address, command == 0x890c);
 }
 
-static int64_t interface_configuration_ioctl(struct kernel_mm *mm,
+static int64_t interface_configuration_ioctl(const struct kernel_net_namespace *ns,struct kernel_mm *mm,
                                              uint64_t user_configuration)
 {
     struct linux_interface_configuration configuration;
@@ -1164,7 +1164,7 @@ static int64_t interface_configuration_ioctl(struct kernel_mm *mm,
         return -KERNEL_EFAULT;
 
     for (uint32_t ordinal = 0;; ordinal++) {
-        int result = kernel_socket_interface_nth(ordinal, &snapshot);
+        int result = kernel_socket_interface_nth(ns, ordinal, &snapshot);
         if (result == -KERNEL_ENODEV) break;
         if (result != 0) return result;
         if (snapshot.address == 0U) continue;
@@ -1194,7 +1194,7 @@ static int64_t interface_configuration_ioctl(struct kernel_mm *mm,
     return 0;
 }
 
-static int64_t interface_request_ioctl(struct kernel_mm *mm, uint32_t command,
+static int64_t interface_request_ioctl(const struct kernel_net_namespace *ns,struct kernel_mm *mm, uint32_t command,
                                       uint64_t user_interface)
 {
     struct linux_interface_request interface;
@@ -1215,14 +1215,14 @@ static int64_t interface_request_ioctl(struct kernel_mm *mm, uint32_t command,
         interface.data.address.family != KERNEL_SOCKET_AF_INET)
         return -KERNEL_EINVAL;
     if (command == 0x8910) {
-        result = kernel_socket_interface_index((uint32_t)interface.data.value,
+        result = kernel_socket_interface_index(ns, (uint32_t)interface.data.value,
                                                &snapshot);
     } else {
         __builtin_memcpy(name, interface.name, sizeof(name));
         for (size_t i = 0; i < sizeof(name) && name[i] != 0; i++) {
             if (name[i] == ':') { name[i] = 0; alias = 1; break; }
         }
-        result = kernel_socket_interface_get(name, &snapshot);
+        result = kernel_socket_interface_get(ns, name, &snapshot);
     }
     if (result != 0) return result;
 
@@ -1238,13 +1238,13 @@ static int64_t interface_request_ioctl(struct kernel_mm *mm, uint32_t command,
         break;
     case 0x8914:
         if (alias) return -KERNEL_EADDRNOTAVAIL;
-        return kernel_socket_interface_set_flags(name, interface.data.flags);
+        return kernel_socket_interface_set_flags(ns, name, interface.data.flags);
     case 0x8916:
     case 0x891c:
         if (alias) return -KERNEL_EOPNOTSUPP;
-        return kernel_socket_interface_set_ipv4(name, command, interface.data.address.address);
+        return kernel_socket_interface_set_ipv4(ns, name, command, interface.data.address.address);
     case 0x8922:
-        return kernel_socket_interface_set_mtu(name, interface.data.value);
+        return kernel_socket_interface_set_mtu(ns, name, interface.data.value);
     case 0x8915:
     case 0x891b:
         if (alias || snapshot.address == 0U) return -KERNEL_EADDRNOTAVAIL;
@@ -1306,22 +1306,23 @@ enum kernel_syscall_status syscall_handle_ioctl(
         if (linux_result == 0 && kernel_open_file_socket(file) == 0)
             linux_result = -KERNEL_ENOTTY;
         if (linux_result == 0) {
+            const struct kernel_net_namespace *ns=kernel_socket_net_namespace(kernel_open_file_socket(file));
             if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK) {
                 status = KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
             } else if (kernel_socket_family(kernel_open_file_socket(file))==KERNEL_SOCKET_AF_INET6 &&
                        ((uint32_t)request->arguments[1]==0x8916 || (uint32_t)request->arguments[1]==0x8936 ||
                         (uint32_t)request->arguments[1]==0x890b || (uint32_t)request->arguments[1]==0x890c)) {
-                linux_result=interface_ipv6_ioctl(mm,(uint32_t)request->arguments[1],request->arguments[2]);
+                linux_result=interface_ipv6_ioctl(ns,mm,(uint32_t)request->arguments[1],request->arguments[2]);
             } else if ((uint32_t)request->arguments[1] == 0x8936) {
                 linux_result=-KERNEL_ENOTTY;
             } else if ((uint32_t)request->arguments[1] == 0x890b ||
                        (uint32_t)request->arguments[1] == 0x890c) {
-                linux_result = interface_route_ioctl(mm, (uint32_t)request->arguments[1],
+                linux_result = interface_route_ioctl(ns,mm, (uint32_t)request->arguments[1],
                                                       request->arguments[2]);
             } else if ((uint32_t)request->arguments[1] == 0x8912) {
-                linux_result = interface_configuration_ioctl(mm, request->arguments[2]);
+                linux_result = interface_configuration_ioctl(ns,mm, request->arguments[2]);
             } else {
-                linux_result = interface_request_ioctl(mm, (uint32_t)request->arguments[1],
+                linux_result = interface_request_ioctl(ns,mm, (uint32_t)request->arguments[1],
                                                        request->arguments[2]);
             }
         }

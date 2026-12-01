@@ -11,7 +11,7 @@ void *sync_test_cpu(void){return &cpu;}
 void kernel_cpu_flush_notifications(void){assert(!cpu.outbound);}
 void *sync_test_current_task(void){return cpu.current;}
 struct kernel_task *kernel_task_current(void){return cpu.current;}
-static struct kernel_cgroup root={.refs=1,.linked=1},destination={.refs=1,.linked=1};
+static struct kernel_cgroup root={.refs=1,.linked=1},destination={.refs=1,.linked=1,.parent=&root};
 static struct kernel_heap heap;
 static struct kernel_credentials opener;
 static unsigned allocations,fail_alloc;
@@ -20,8 +20,14 @@ static void (*allocation_hook)(void);
 struct kernel_cgroup *kernel_cgroup_root(void){return &root;}
 struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *g){assert(g->refs);g->refs++;return g;}
 void kernel_cgroup_put(struct kernel_cgroup *g){assert(!cpu.raw_locks&&g->refs>1);g->refs--;}
-int kernel_cgroup_migration_permission(struct kernel_cgroup *from,struct kernel_cgroup *to,const struct kernel_credentials *cred)
-{assert(cpu.raw_locks&&from&&to&&cred==&opener);return denied?-KERNEL_EACCES:0;}
+int kernel_cgroup_migration_permission(struct kernel_cgroup *from,struct kernel_cgroup *to,
+    const struct kernel_credentials *cred,struct kernel_cgroup **shared)
+{assert(cpu.raw_locks&&from&&to&&cred==&opener);*shared=&root;return denied?-KERNEL_EACCES:0;}
+int kernel_cgroup_domain_locked(const struct kernel_cgroup *group)
+{assert(cpu.raw_locks&&group);return 0;}
+void kernel_cgroup_pids_move_locked(struct kernel_cgroup *from,struct kernel_cgroup *to,
+    struct kernel_cgroup *shared,unsigned count)
+{(void)from;assert(cpu.raw_locks&&to&&shared==&root&&count);}
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t size,void **out)
 {assert(h==&heap&&!cpu.raw_locks);if(fail_alloc)return KERNEL_HEAP_STATUS_EMPTY;*out=malloc(size);assert(*out);allocations++;if(allocation_hook){void (*hook)(void)=allocation_hook;allocation_hook=NULL;hook();}return KERNEL_HEAP_STATUS_OK;}
 void kernel_heap_release(struct kernel_heap *h,void *p){assert(h==&heap&&!cpu.raw_locks&&allocations);free(p);allocations--;}

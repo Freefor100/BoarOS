@@ -243,6 +243,7 @@ tcp_tuple_matches(const struct tcp_pcb *pcb, const struct tcp_input_state *rx,
                   u16_t remote, u16_t local, u8_t input_index)
 {
   return pcb->remote_port == remote && pcb->local_port == local &&
+         pcb->boaros_netns == rx->inp->boaros_netns &&
          (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == input_index) &&
          ip_addr_eq(&pcb->remote_ip, rx->src) && ip_addr_eq(&pcb->local_ip, rx->dst);
 }
@@ -298,6 +299,7 @@ tcp_input_owned_active(struct tcp_pcb **bucket, const struct tcp_input_state *rx
     if (pcb->state == TIME_WAIT) continue;
     LWIP_ASSERT("tcp_input: owned active PCB state", pcb->state != CLOSED && pcb->state != LISTEN);
     if (pcb->remote_port != remote_port || pcb->local_port != local_port ||
+        pcb->boaros_netns != rx->inp->boaros_netns ||
         (pcb->netif_idx != NETIF_NO_INDEX && pcb->netif_idx != input_index) ||
         !ip_addr_eq(&pcb->remote_ip, rx->src) || !ip_addr_eq(&pcb->local_ip, rx->dst)) continue;
 
@@ -325,7 +327,8 @@ tcp_input_listener(const struct tcp_input_state *rx)
   u16_t port = lwip_ntohs(rx->tcphdr->dest);
   for (struct tcp_pcb_listen **link = head; *link; link = &(*link)->next) {
     struct tcp_pcb_listen *pcb = *link;
-    if (pcb->local_port != port || (pcb->netif_idx && pcb->netif_idx != netif_get_index(rx->inp))) {
+    if (pcb->local_port != port || pcb->boaros_netns != rx->inp->boaros_netns ||
+        (pcb->netif_idx && pcb->netif_idx != netif_get_index(rx->inp))) {
       continue;
     }
     if (!IP_IS_ANY_TYPE_VAL(pcb->local_ip) &&
@@ -491,8 +494,8 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
       LWIP_ASSERT("tcp_input: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
 
       /* check if PCB is bound to specific netif */
-      if ((pcb->netif_idx != NETIF_NO_INDEX) &&
-          (pcb->netif_idx != netif_get_index(rx->inp))) {
+      if (pcb->boaros_netns != rx->inp->boaros_netns ||
+          ((pcb->netif_idx != NETIF_NO_INDEX) && (pcb->netif_idx != netif_get_index(rx->inp)))) {
         continue;
       }
 
@@ -1020,6 +1023,7 @@ tcp_serial_ack_offer(struct pbuf *p, struct netif *inp, const ip_addr_t *src, co
   if (!tcp_serial_acks.count) {
     for (; pcb != NULL; pcb = pcb->next) {
       if (pcb->remote_port == remote && pcb->local_port == local &&
+          pcb->boaros_netns == inp->boaros_netns &&
           (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == netif_get_index(inp)) &&
           ip_addr_eq(&pcb->remote_ip, src) && ip_addr_eq(&pcb->local_ip, dst)) {
         break;
@@ -1331,6 +1335,7 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
     npcb->boaros_reuseport_uid = pcb->boaros_reuseport_uid;
     npcb->boaros_reuseport_v6 = pcb->boaros_reuseport_v6;
     npcb->netif_idx = pcb->netif_idx;
+    npcb->boaros_netns = pcb->boaros_netns;
     npcb->boaros_ipv4_mtu_discover = pcb->boaros_ipv4_mtu_discover;
     /* Register the new PCB so that we can begin receiving segments
        for it. */
@@ -1342,7 +1347,8 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
     npcb->snd_wnd_max = npcb->snd_wnd;
 
 #if TCP_CALCULATE_EFF_SEND_MSS
-    npcb->mss = tcp_eff_send_mss(npcb->mss, &npcb->local_ip, &npcb->remote_ip);
+    npcb->mss = tcp_eff_send_mss_netif(npcb->mss,
+        boaros_netns_ip_route(npcb->boaros_netns, &npcb->local_ip, &npcb->remote_ip), &npcb->remote_ip);
 #endif /* TCP_CALCULATE_EFF_SEND_MSS */
 
     MIB2_STATS_INC(mib2.tcppassiveopens);
@@ -1529,7 +1535,8 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
         tcp_set_state(pcb, ESTABLISHED);
 
 #if TCP_CALCULATE_EFF_SEND_MSS
-        pcb->mss = tcp_eff_send_mss(pcb->mss, &pcb->local_ip, &pcb->remote_ip);
+        pcb->mss = tcp_eff_send_mss_netif(pcb->mss,
+            boaros_netns_ip_route(pcb->boaros_netns, &pcb->local_ip, &pcb->remote_ip), &pcb->remote_ip);
 #endif /* TCP_CALCULATE_EFF_SEND_MSS */
 
         pcb->cwnd = LWIP_TCP_CALC_INITIAL_CWND(pcb->mss);

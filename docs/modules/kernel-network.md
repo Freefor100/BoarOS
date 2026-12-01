@@ -1,6 +1,6 @@
 # 多核网络协议栈与套接字
 
-BoarOS 的网络子系统基于 `lwIP`（`STABLE-2_2_1_RELEASE`，`NO_SYS=1`）构建内核协议栈。内核提供 Linux 套接字层，将已建立的传输控制协议（Transmission Control Protocol，TCP）连接分配到不同处理器核，支持批量收发、纯确认报文（Acknowledgment，ACK）合并与直连路由快照复用。套接字层还提供本地域套接字（`AF_UNIX`）、链路层共享内存接收环（`TPACKET_V3`）及运行时路由查询（`rtnetlink`）。
+BoarOS 的网络子系统基于 `lwIP`（`STABLE-2_2_1_RELEASE`，`NO_SYS=1`）构建内核协议栈。内核提供 Linux 套接字层，将初始网络命名空间内符合条件的传输控制协议（Transmission Control Protocol，TCP）连接分配到不同处理器核，支持批量收发、纯确认报文（Acknowledgment，ACK）合并与直连路由快照复用。套接字层还提供本地域套接字（`AF_UNIX`）、链路层共享内存接收环（`TPACKET_V3`）及运行时网络管理（`rtnetlink`）。
 
 ---
 
@@ -12,7 +12,8 @@ BoarOS 的网络子系统基于 `lwIP`（`STABLE-2_2_1_RELEASE`，`NO_SYS=1`）�
 | `net/socket.c`、`net/socket_state.h` | 统一套接字端点、收发队列与额度管理、多核 TCP 归属核调度、回环快路径、`AF_UNIX` 与 `AF_NETLINK` |
 | `net/ethernet.c` | 以太网帧收发接入、VirtIO 和 Intel 82576 的协议栈接入、串行纯 ACK 合并与 IPv4 组播/UDP 快速接收 |
 | `drivers/net/igb.c` | Intel 82576 原生收发描述符、完成通知、硬件队列停用与目的地址分流 |
-| `net/packet_ring.c`、`net/rtnetlink.h` | `AF_PACKET` 第三版共享内存接收环（`TPACKET_V3`）与 `rtnetlink` 接口/地址/路由查询 |
+| `net/packet_ring.c`、`net/rtnetlink.h` | `AF_PACKET` 第三版共享内存接收环（`TPACKET_V3`）与 `rtnetlink` 接口、地址和路由管理 |
+| `net/net_namespace.c` | 私有回环设备、虚拟以太网接口对、IPv4 路由选择和接口寿命 |
 | `net/lwip_port/`、`third_party/lwip/` | lwIP 内核移植层（内存池预算、直连路由快照、IPv4 分片重组所有权与 `TIME_WAIT` 回收钩子） |
 
 ### 支持的协议族与套接字类型
@@ -23,7 +24,7 @@ BoarOS 的网络子系统基于 `lwIP`（`STABLE-2_2_1_RELEASE`，`NO_SYS=1`）�
 | **`AF_INET6`（IPv6）** | `SOCK_STREAM`（TCP）、`SOCK_DGRAM`（UDP）、双栈通配监听与 `IPV6_V6ONLY`；支持链路本地地址、静态 IPv6（2 槽）、无状态地址自动配置（SLAAC）、默认路由与 MLDv1 组播（每套接字上限 32 组，全局上限 48 组以保留邻居发现槽位） |
 | **`AF_UNIX`（本地域）** | `SOCK_STREAM`、`SOCK_DGRAM`、`SOCK_SEQPACKET`；支持路径名绑定与抽象命名空间（允许含零字节，64 桶散列）、对端凭据（`SO_PEERCRED`/`SO_PASSCRED`）以及经辅助数据传递文件描述符（`SCM_RIGHTS`，内置标记-清除环路垃圾回收器防止相互持有引发泄漏） |
 | **`AF_PACKET`（链路层）** | `SOCK_RAW`（含以太网头）与 `SOCK_DGRAM`（剥离或自动构造以太网头），支持 `ETH_P_ALL` 抓包、套接字过滤与 **`TPACKET_V3`** 共享内存接收环（单环上限 64 MiB） |
-| **`AF_NETLINK`** | 只读 `NETLINK_ROUTE` 查询（`RTM_GETLINK`、`RTM_GETADDR`、`RTM_GETROUTE`）及 POSIX 消息队列异步线程通知（`mq_notify(SIGEV_THREAD)`） |
+| **`AF_NETLINK`** | `NETLINK_ROUTE` 接口、地址与路由查询，虚拟以太网接口对及 IPv4 配置，可移植操作系统接口（Portable Operating System Interface，POSIX）消息队列异步线程通知（`mq_notify(SIGEV_THREAD)`） |
 
 ### 套接字系统调用与参数范围
 
@@ -45,7 +46,15 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 
 套接字描述符同样接入 `read/write`、向量输入输出、`poll`、`pselect6`、`epoll`、异步信号通知和 `ioctl`。设备配置支持查询和修改接口地址、掩码、状态、最大传输单元，以及管理 IPv4 默认网关。普通文件可通过 `sendfile` 发送到流式套接字，管道可通过 `splice` 与支持的流式套接字传输。链路层接收环通过 `mmap` 交给应用。`io_uring` 支持套接字创建、监听、绑定、连接、接收连接、关闭方向和单次收发，也支持独立网卡队列上的接收零拷贝。
 
-当前缺口包括 IPv6 的扩展错误队列 `IPV6_RECVERR`、发送零拷贝标志 `MSG_ZEROCOPY`、IPv6 报文信息与分片重组、可通过 `rtnetlink` 修改的任意 IPv4 路由和多地址，以及网络命名空间。TCP 套接字可查询或设置 `SO_OOBINLINE`，完整的紧急数据发送与读取尚未接入。
+当前缺口包括 IPv6 的扩展错误队列 `IPV6_RECVERR`、发送零拷贝标志 `MSG_ZEROCOPY`、IPv6 报文信息与分片重组、同一接口的多个 IPv4 地址及策略路由。TCP 套接字可查询或设置 `SO_OOBINLINE`，紧急数据的发送与读取仍待接入。
+
+### 网络命名空间与虚拟以太网接口对
+
+新命名空间带有独立回环设备。套接字保留创建时的命名空间引用，进程切换命名空间后，旧套接字继续使用原来的接口、选路、端口和监听范围。协议控制块与接收接口携带命名空间标识，按端口或地址匹配时同时检查该标识。本地域抽象套接字名称也按命名空间解析，文件系统路径名依然由对应的挂载视图解析。
+
+虚拟以太网接口对（Virtual Ethernet Pair，veth）的两端可分属不同命名空间。发送端把报文交给对端有界接收队列，再由现有网络执行线程调用常规以太网接收入口。虚拟链路在现有协议执行域内收发，物理网卡原有的连接分核策略继续生效。删除任一端即撤下整对接口，同时归还排队报文并清除接口关联的邻居、路由和分片重组状态。命名空间最后一个引用归还后，内核以相同方式清理所属接口。
+
+每个命名空间支持一个独立回环接口，虚拟以太网控制面支持每接口一个 IPv4 主地址和每命名空间最多 16 条显式 IPv4 路由。非初始命名空间支持 IPv6 回环。虚拟以太网的 IPv6 配置与转发及物理设备跨命名空间迁移属于后续范围。 [网络控制接口](../network-rtnetlink.md)
 
 ### 端口复用与 IPv4 UDP 错误交付
 

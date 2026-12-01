@@ -36,6 +36,7 @@
 #include <kernel/uts.h>
 #include <kernel/tty_task.h>
 #include <kernel/socket.h>
+#include <kernel/net_namespace.h>
 #include <kernel/bpf.h>
 #include <kernel/shm.h>
 #include <kernel/ipc_namespace.h>
@@ -171,6 +172,7 @@ static const struct proc_root_entry {
 #define PROC_PID_PAGEMAP_KIND 29U
 #define PROC_PAGEMAP_BITS 0x30aU
 #define PROC_PID_TIMERSLACK_KIND 30U
+#define PROC_PID_NET_NS_KIND 31U
 #define PROC_TIMERSLACK_BITS 0x310U
 #define PROC_TIMERSLACK_WRITE_MAX 66U
 #define PROC_CGROUP_BITS 0x304U
@@ -181,6 +183,7 @@ static const struct proc_root_entry {
 #define PROC_IPC_NS_BITS 0x204U
 #define PROC_PID_NS_BITS 0x206U
 #define PROC_CHILDREN_NS_BITS 0x208U
+#define PROC_NET_NS_BITS 0x20aU
 #define PROC_MOUNTINFO_BITS 0x300U
 #define PROC_PID_MOUNTINFO_KIND 18U
 #define PROC_SUPER_MAGIC UINT64_C(0x9fa0)
@@ -199,13 +202,15 @@ static uint32_t proc_namespace_type(uint8_t kind)
         kind==PROC_PID_UTS_NS_KIND ? KERNEL_NS_UTS :
         kind==PROC_PID_IPC_NS_KIND ? KERNEL_NS_IPC :
         kind==PROC_PID_PID_NS_KIND ? KERNEL_NS_PID :
+        kind==PROC_PID_NET_NS_KIND ? KERNEL_NS_NET :
         kind==PROC_PID_CHILDREN_NS_KIND ? KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN : 0;
 }
 
 static const char *proc_namespace_name(uint8_t kind)
 {
     return kind==PROC_PID_MNT_NS_KIND ? "mnt" : kind==PROC_PID_UTS_NS_KIND ? "uts" :
-        kind==PROC_PID_PID_NS_KIND ? "pid" : kind==PROC_PID_CHILDREN_NS_KIND ? "pid_for_children" : "ipc";
+        kind==PROC_PID_PID_NS_KIND ? "pid" : kind==PROC_PID_NET_NS_KIND ? "net" :
+        kind==PROC_PID_CHILDREN_NS_KIND ? "pid_for_children" : "ipc";
 }
 
 
@@ -241,7 +246,8 @@ static uint64_t proc_pid_inode(kernel_pid_t pid, uint64_t identity,
         return proc_pid_inode_fd(pid,identity,PROC_PID_MOUNTS_KIND,
             kind==PROC_PID_NS_DIR_KIND?PROC_NS_DIR_BITS:kind==PROC_PID_MNT_NS_KIND?PROC_MNT_NS_BITS:
             kind==PROC_PID_UTS_NS_KIND?PROC_UTS_NS_BITS:kind==PROC_PID_IPC_NS_KIND?PROC_IPC_NS_BITS:
-            kind==PROC_PID_PID_NS_KIND?PROC_PID_NS_BITS:kind==PROC_PID_CHILDREN_NS_KIND?PROC_CHILDREN_NS_BITS:PROC_MOUNTINFO_BITS);
+            kind==PROC_PID_PID_NS_KIND?PROC_PID_NS_BITS:kind==PROC_PID_CHILDREN_NS_KIND?PROC_CHILDREN_NS_BITS:
+            kind==PROC_PID_NET_NS_KIND?PROC_NET_NS_BITS:PROC_MOUNTINFO_BITS);
     if (kind == PROC_TID_STAT_KIND || kind == PROC_TID_STATUS_KIND)
         return proc_pid_inode_fd(pid, identity,
             kind == PROC_TID_STAT_KIND ? PROC_PID_STAT_KIND : PROC_PID_STATUS_KIND, 1U);
@@ -285,6 +291,7 @@ static uint8_t proc_inode_kind(uint64_t inode)
         if(encoded==PROC_IPC_NS_BITS)return PROC_PID_IPC_NS_KIND;
         if(encoded==PROC_PID_NS_BITS)return PROC_PID_PID_NS_KIND;
         if(encoded==PROC_CHILDREN_NS_BITS)return PROC_PID_CHILDREN_NS_KIND;
+        if(encoded==PROC_NET_NS_BITS)return PROC_PID_NET_NS_KIND;
         if(encoded==PROC_MOUNTINFO_BITS)return PROC_PID_MOUNTINFO_KIND;
         if(encoded==PROC_TIMERSLACK_BITS)return PROC_PID_TIMERSLACK_KIND;
         if(encoded==PROC_FILTER_BITS)return PROC_PID_FILTER_KIND;
@@ -497,6 +504,7 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             uint8_t kind=length==16U ? PROC_PID_CHILDREN_NS_KIND :!memcmp(name,"mnt",3) ? PROC_PID_MNT_NS_KIND :
                 !memcmp(name,"uts",3) ? PROC_PID_UTS_NS_KIND :
                 !memcmp(name,"ipc",3) ? PROC_PID_IPC_NS_KIND :
+                !memcmp(name,"net",3) ? PROC_PID_NET_NS_KIND :
                 !memcmp(name,"pid",3) ? PROC_PID_PID_NS_KIND : 0;
             if(!kind)return -KERNEL_ENOENT;
             *inode=proc_pid_inode(pid,identity,kind)|
@@ -1027,10 +1035,11 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
             identity != proc_inode_identity(directory)) return -KERNEL_ENOENT;
         uint8_t kind = proc_inode_kind(directory);
         if (kind==PROC_PID_NS_DIR_KIND) {
-            if (position>6U) return 0;
+            if (position>7U) return 0;
             uint8_t leaf=position==2 ? PROC_PID_MNT_NS_KIND :
                 position==3 ? PROC_PID_UTS_NS_KIND : position==4 ? PROC_PID_IPC_NS_KIND :
-                position==5 ? PROC_PID_PID_NS_KIND : PROC_PID_CHILDREN_NS_KIND;
+                position==5 ? PROC_PID_PID_NS_KIND :
+                position==6 ? PROC_PID_CHILDREN_NS_KIND : PROC_PID_NET_NS_KIND;
             const char *entry=position==0?".":position==1?"..":proc_namespace_name(leaf);
             if (name_size<=strlen(entry)) return -KERNEL_ERANGE;
             strcpy(name,entry);
@@ -1395,6 +1404,16 @@ static int proc_reopen_link(struct kernel_vfs_node *node,
     return kernel_proc_fd_reopen_link(proc_inode_pid(node->inode),
         proc_resource_identity(node->inode), proc_inode_fd(node->inode), heap,
         flags, owner);
+}
+
+int kernel_procfs_namespace_at(const struct kernel_vfs_path *path,struct kernel_namespace **owner)
+{
+    if(!path || !kernel_procfs_is_mount(path->file.mount))return -KERNEL_ENOENT;
+    const struct kernel_vfs_node *node=path->file.private_data;
+    uint32_t type=node?proc_namespace_type(proc_inode_kind(node->inode)):0;
+    if(!type)return -KERNEL_ENOENT;
+    return kernel_proc_namespace_handle(proc_inode_pid(node->inode),
+        proc_resource_identity(node->inode),type,owner);
 }
 
 static int proc_stat_link(struct kernel_vfs_node *node,
@@ -2396,7 +2415,7 @@ static int proc_route_snapshot(struct kernel_heap *heap, char **buffer, size_t *
     memcpy(data, header, used);
     for (uint32_t i = 0;; i++) {
         struct kernel_socket_interface s;
-        int result = kernel_socket_interface_nth(i, &s);
+        int result = kernel_socket_interface_nth(kernel_netns_current(),i,&s);
         if (result == -KERNEL_ENODEV) break;
         if (result) { kernel_heap_release(heap, data); return result; }
         if (!(s.flags & 1U) || !s.address) continue;

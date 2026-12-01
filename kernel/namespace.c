@@ -4,6 +4,7 @@
 #include <kernel/heap.h>
 #include "../fs/open_file_internal.h"
 #include "../fs/char_device_internal.h"
+#include "../fs/vfs_objects.h"
 
 uint64_t kernel_namespace_allocate_id(void)
 {
@@ -17,8 +18,7 @@ void kernel_namespace_init(struct kernel_namespace *ns,uint32_t type,
     struct kernel_heap *heap,void (*destroy)(struct kernel_namespace *))
 {
     uint64_t id=kernel_namespace_allocate_id();
-    if (!heap || !destroy ||
-        (type!=KERNEL_NS_MNT && type!=KERNEL_NS_UTS && type!=KERNEL_NS_IPC && type!=KERNEL_NS_PID))
+    if (!heap || !destroy || kernel_namespace_slot(type)==KERNEL_NS_SLOT_COUNT)
         __builtin_trap();
     *ns=(struct kernel_namespace){.references=1,.type=type,.id=id,.heap=heap,
         .destroy=destroy};
@@ -85,5 +85,9 @@ int kernel_namespace_open(struct kernel_namespace *ns,struct kernel_heap *heap,
 
 struct kernel_namespace *kernel_namespace_file(const struct kernel_open_file_description *file)
 {
-    return file && file->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE?file->device_instance:NULL;
+    if(!file)return NULL;
+    if(file->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE)return file->device_instance;
+    const struct kernel_vfs_mount *mount=file->file.mount;
+    if(!mount || !mount->private_data)return NULL;
+    return ((const struct kernel_vfs_instance *)mount->private_data)->namespace_file;
 }

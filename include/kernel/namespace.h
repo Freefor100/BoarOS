@@ -10,9 +10,30 @@
 #define KERNEL_NS_IPC UINT32_C(0x08000000)
 #define KERNEL_NS_INITIAL_UTS_ID UINT64_C(4026531838)
 #define KERNEL_NS_INITIAL_IPC_ID UINT64_C(4026531839)
+#define KERNEL_NS_NET UINT32_C(0x40000000)
+#define KERNEL_NS_INITIAL_NET_ID UINT64_C(0xeffffff9)
+#define KERNEL_NS_ALL (KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_PID|KERNEL_NS_NET)
+
+enum kernel_namespace_slot {
+    KERNEL_NS_SLOT_MNT, KERNEL_NS_SLOT_UTS, KERNEL_NS_SLOT_IPC, KERNEL_NS_SLOT_PID,
+    KERNEL_NS_SLOT_NET, KERNEL_NS_SLOT_COUNT
+};
+
+static inline enum kernel_namespace_slot kernel_namespace_slot(uint32_t type)
+{
+    switch(type) {
+    case KERNEL_NS_MNT: return KERNEL_NS_SLOT_MNT;
+    case KERNEL_NS_UTS: return KERNEL_NS_SLOT_UTS;
+    case KERNEL_NS_IPC: return KERNEL_NS_SLOT_IPC;
+    case KERNEL_NS_PID: return KERNEL_NS_SLOT_PID;
+    case KERNEL_NS_NET: return KERNEL_NS_SLOT_NET;
+    default: return KERNEL_NS_SLOT_COUNT;
+    }
+}
 
 struct kernel_heap;
 struct kernel_open_file_description;
+struct kernel_vfs_path;
 
 /* A task, an operation snapshot or a namespace FD holds one real reference.
  * Backends embed this first; the final owner calls destroy outside raw locks. */
@@ -36,5 +57,7 @@ int kernel_pidns_parent(struct kernel_namespace *, struct kernel_namespace **);
 int kernel_pidns_translate(struct kernel_namespace *, int32_t tid, int from_fd, int tgid);
 /* Borrowed under an existing OFD owner. */
 struct kernel_namespace *kernel_namespace_file(const struct kernel_open_file_description *);
+int kernel_namespace_bind_mount(struct kernel_namespace *,struct kernel_heap *,
+    struct kernel_vfs_path *);
 
 #endif

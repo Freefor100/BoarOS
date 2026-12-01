@@ -7,6 +7,8 @@ struct kernel_heap;
 struct kernel_vfs_mount;
 struct kernel_vfs_file;
 struct kernel_pid;
+struct kernel_namespace;
+struct kernel_vfs_path;
 
 /* The caller owns an unattached mount until attach succeeds. */
 struct kernel_pid_registry;
@@ -25,6 +27,7 @@ int kernel_procfs_pagemap_open(const struct kernel_vfs_file *, struct kernel_hea
     struct kernel_mm_pagemap **);
 /* Borrowed while the actual opened process-directory file remains owned. */
 struct kernel_pid *kernel_procfs_process_identity(const struct kernel_vfs_file *file);
+int kernel_procfs_namespace_at(const struct kernel_vfs_path *,struct kernel_namespace **);
 /* Called after all users have exited, before the root ext4 unmount. */
 int kernel_procfs_unmount_children(struct kernel_vfs_mount *root);
 

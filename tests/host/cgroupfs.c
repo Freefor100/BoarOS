@@ -12,7 +12,7 @@ static int32_t moved;
 static int moved_thread;
 static struct kernel_cgroup *moved_group;
 int kernel_cgroup_move(struct kernel_cgroup *g,int32_t tid,int thread,const struct kernel_credentials *c)
-{assert(c);moved=tid;moved_thread=thread;moved_group=g;return 0;}
+{assert(c);if(!g->linked)return -KERNEL_ENODEV;moved=tid;moved_thread=thread;moved_group=g;return 0;}
 int kernel_cgroup_members_snapshot(struct kernel_cgroup *g,int threads,struct kernel_heap *h,char **data,size_t *size)
 {(void)g;(void)threads;*size=5;if(kernel_heap_allocate(h,*size,(void **)data))return -KERNEL_ENOMEM;memcpy(*data,"4\n87\n",5);return 0;}
 int kernel_cgroup_populated(struct kernel_cgroup *g){return !!g->members;}
@@ -31,13 +31,64 @@ static void text(struct kernel_vfs_mount *m,uint64_t dir,const char *name,const 
         kernel_heap_release(&heap,data);close_file(&f);return;
     }
     uint64_t offset=0;char result[80]={0};size_t count=0,total=0;
-    do {assert(!ops(m)->control(f.private_data,0,&offset,result+total,1,&count));total+=count;}while(count);
+    do {assert(!ops(m)->control(f.private_data,NULL,0,&offset,result+total,1,&count));total+=count;}while(count);
     assert(total==strlen(expected)&&!memcmp(result,expected,total));close_file(&f);
 }
 static int write_file(struct kernel_vfs_file *f,const char *s)
-{size_t count=0;uint64_t offset=0;int r=ops(f->mount)->control(f->private_data,1,&offset,(char *)s,strlen(s),&count);
+{size_t count=0;uint64_t offset=0;int r=ops(f->mount)->control(f->private_data,NULL,1,&offset,(char *)s,strlen(s),&count);
     if(!r)assert(count==strlen(s)&&offset==count);
     return r;}
+static void pids(struct kernel_vfs_mount *m,uint64_t root,uint64_t dir,struct kernel_cgroup *g)
+{
+    struct kernel_vfs_file root_control={0},control={0},limit={0},child_dir={0};
+    absent(m,root,"pids.max");absent(m,dir,"pids.max");
+    text(m,root,"cgroup.controllers","pids\n");
+    open_id(m,find(m,root,"cgroup.subtree_control",NULL),&root_control);
+    open_id(m,find(m,dir,"cgroup.subtree_control",NULL),&control);
+    assert(write_file(&control,"+pids")==-KERNEL_ENOENT);
+    assert(!ops(m)->mkdir(m,dir,"child",0755,0));
+    uint64_t child_id=find(m,dir,"child",NULL);
+    open_id(m,child_id,&child_dir);
+    struct kernel_cgroup *child=((struct kernel_vfs_node *)child_dir.private_data)->backend_data;
+    {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);kernel_cgroup_task_add_locked(child);}
+    assert(!write_file(&root_control,"+pids"));
+    text(m,dir,"pids.current","1\n");text(m,dir,"pids.peak","1\n");text(m,dir,"pids.max","max\n");
+    assert(!write_file(&control,"+pids"));
+    text(m,child_id,"pids.current","1\n");
+    assert(write_file(&root_control,"-pids")==-KERNEL_EBUSY);
+    uint64_t old_limit=find(m,dir,"pids.max",NULL);
+    open_id(m,old_limit,&limit);
+    assert(write_file(&limit,"4194305")==-KERNEL_EINVAL);
+    assert(write_file(&limit,"9223372036854775808")==-KERNEL_ERANGE);
+    assert(!write_file(&limit," 0x1\n"));
+    {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        assert(kernel_cgroup_pids_check_locked(child)==-KERNEL_EAGAIN);}
+    text(m,dir,"pids.current","1\n");
+    text(m,dir,"pids.events","max 1\n");text(m,dir,"pids.events.local","max 1\n");
+    text(m,child_id,"pids.events","max 0\n");
+    struct kernel_vfs_file child_limit={0};
+    open_id(m,find(m,child_id,"pids.max",NULL),&child_limit);
+    assert(!write_file(&child_limit,"1"));
+    {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        assert(kernel_cgroup_pids_check_locked(child)==-KERNEL_EAGAIN);
+        kernel_cgroup_task_depart_locked(child);}
+    text(m,dir,"pids.events","max 2\n");text(m,dir,"pids.events.local","max 1\n");
+    text(m,child_id,"pids.events.local","max 1\n");
+    assert(!ops(m)->rmdir(m,dir,"child"));
+    assert(!write_file(&control,"-pids"));assert(!write_file(&root_control,"-pids"));
+    assert(write_file(&limit,"2")==-KERNEL_ENODEV);absent(m,dir,"pids.max");
+    assert(!write_file(&root_control,"+pids"));
+    assert(find(m,dir,"pids.max",NULL)!=old_limit);
+    assert(write_file(&limit,"2")==-KERNEL_ENODEV);
+    text(m,dir,"pids.current","1\n");text(m,dir,"pids.events","max 0\n");
+    {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        kernel_cgroup_task_release_locked(child);
+        assert(!kernel_cgroup_pids_check_locked(g));}
+    text(m,dir,"pids.current","0\n");text(m,dir,"pids.peak","1\n");
+    assert(!write_file(&root_control,"-pids"));
+    close_file(&child_dir);close_file(&child_limit);close_file(&limit);
+    close_file(&control);close_file(&root_control);
+}
 static void cases(void)
 {
     struct kernel_vfs_mount *m=NULL,*alias=NULL;
@@ -85,6 +136,7 @@ static void cases(void)
     struct kernel_cgroup *g=NULL;struct kernel_vfs_path path={.file=d};
     struct kernel_open_file_description ofd={.file={.path=&path,.mount=m,.mode=KERNEL_VFS_S_IFDIR}};
     assert(!kernel_cgroup_from_file(&ofd,&g));assert(g==moved_group);
+    pids(m,root,dir,g);
     struct kernel_open_file_description bad={.file=procs};assert(kernel_cgroup_from_file(&bad,&moved_group)==-KERNEL_EBADF);
     assert(!ops(m)->set_owner(&procs,123,456));assert(!ops(m)->set_mode(&procs,0600));
     struct kernel_vfs_node *n=other.private_data;assert(n->uid==123 && n->gid==456 && (n->mode&0777)==0600);

@@ -143,7 +143,7 @@ udp_init(void)
  * @return a new (free) local UDP port number
  */
 static u16_t
-udp_new_port(void)
+udp_new_port(uint64_t netns)
 {
   u16_t n = 0;
   struct udp_pcb *pcb;
@@ -153,7 +153,7 @@ again:
     udp_port = UDP_LOCAL_PORT_RANGE_START;
   }
   for (pcb = *udp_port_bucket(udp_port); pcb != NULL; pcb = pcb->next) {
-    if (pcb->local_port == udp_port) {
+    if (pcb->local_port == udp_port && pcb->boaros_netns == netns) {
       if (++n > (UDP_LOCAL_PORT_RANGE_END - UDP_LOCAL_PORT_RANGE_START)) {
         return 0;
       }
@@ -180,9 +180,8 @@ udp_input_local_match(struct udp_pcb *pcb, struct netif *inp, const ip_addr_t *d
   LWIP_ASSERT("udp_input_local_match: invalid pcb", pcb != NULL);
   LWIP_ASSERT("udp_input_local_match: invalid netif", inp != NULL);
 
-  /* check if PCB is bound to specific netif */
-  if ((pcb->netif_idx != NETIF_NO_INDEX) &&
-      (pcb->netif_idx != netif_get_index(inp))) {
+  if (pcb->boaros_netns != inp->boaros_netns ||
+      ((pcb->netif_idx != NETIF_NO_INDEX) && (pcb->netif_idx != netif_get_index(inp)))) {
     return 0;
   }
 
@@ -397,7 +396,8 @@ boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_w
   unsigned best_score = 0;
   int tied = 0;
   for (struct udp_pcb *pcb = *udp_port_bucket(port); pcb != NULL; pcb = pcb->next) {
-    if (pcb->local_port != port || (pcb->flags & UDP_FLAGS_UDPLITE)) {
+    if (pcb->local_port != port || pcb->boaros_netns != inp->boaros_netns ||
+        (pcb->flags & UDP_FLAGS_UDPLITE)) {
       continue;
     }
     /* The selected IP_PKTINFO source and a sendto peer may differ from the
@@ -410,8 +410,7 @@ boaros_lwip_udp4_error_target(struct netif *inp, const struct boaros_lwip_udp4_w
       *output_ifindex = (u8_t)output;
       continue;
     }
-    if ((pcb->netif_idx && pcb->netif_idx != netif_get_index(inp)) ||
-        !udp_input_local_match(pcb, inp, &local, 0)) {
+    if (!udp_input_local_match(pcb, inp, &local, 0)) {
       continue;
     }
     int connected = !!(pcb->flags & UDP_FLAGS_CONNECTED);
@@ -700,6 +699,7 @@ udp_sendto_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
        * gone stale, we fall through and do the regular route lookup after all. */
       if (pcb->mcast_ifindex != NETIF_NO_INDEX) {
         netif = netif_get_by_index(pcb->mcast_ifindex);
+        if (netif && netif->boaros_netns != pcb->boaros_netns) netif = NULL;
       }
 #if LWIP_IPV4
       else
@@ -714,7 +714,7 @@ udp_sendto_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
              fails, we try regular routing as though no override was set. */
           if (!ip4_addr_isany_val(pcb->mcast_ip4) &&
               !ip4_addr_eq(&pcb->mcast_ip4, IP4_ADDR_BROADCAST)) {
-            netif = ip4_route_src(ip_2_ip4(&pcb->local_ip), &pcb->mcast_ip4);
+            netif = boaros_netns_ip4_route(pcb->boaros_netns, &pcb->mcast_ip4);
           }
         }
 #endif /* LWIP_IPV4 */
@@ -724,7 +724,7 @@ udp_sendto_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
 #endif /* LWIP_MULTICAST_TX_OPTIONS */
     {
       /* find the outgoing network interface for this packet */
-      netif = ip_route(&pcb->local_ip, dst_ip);
+      netif = boaros_netns_ip_route(pcb->boaros_netns, &pcb->local_ip, dst_ip);
     }
   }
 
@@ -933,6 +933,8 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
   LWIP_ERROR("udp_sendto_if_src: invalid dst_ip", dst_ip != NULL, return ERR_ARG);
   LWIP_ERROR("udp_sendto_if_src: invalid src_ip", src_ip != NULL, return ERR_ARG);
   LWIP_ERROR("udp_sendto_if_src: invalid netif", netif != NULL, return ERR_ARG);
+
+  if (netif->boaros_netns != pcb->boaros_netns) return ERR_RTE;
 
   if (!IP_ADDR_PCB_VERSION_MATCH(pcb, src_ip) ||
       !IP_ADDR_PCB_VERSION_MATCH(pcb, dst_ip)) {
@@ -1168,7 +1170,7 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
 
   /* no port specified? */
   if (port == 0) {
-    port = udp_new_port();
+    port = udp_new_port(pcb->boaros_netns);
     if (port == 0) {
       /* no more ports available in local range */
       LWIP_DEBUGF(UDP_DEBUG, ("udp_bind: out of free UDP ports\n"));
@@ -1176,7 +1178,8 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
     }
   } else {
     for (ipcb = *udp_port_bucket(port); ipcb != NULL; ipcb = ipcb->next) {
-      if (pcb != ipcb && (!pcb->netif_idx || !ipcb->netif_idx || pcb->netif_idx==ipcb->netif_idx)) {
+      if (pcb != ipcb && pcb->boaros_netns == ipcb->boaros_netns &&
+          (!pcb->netif_idx || !ipcb->netif_idx || pcb->netif_idx==ipcb->netif_idx)) {
         /* Each overlapping bind must allow address reuse or same-owner port sharing. */
 #if SO_REUSE
         if ((!ip_get_option(pcb, SOF_REUSEADDR) || !ip_get_option(ipcb, SOF_REUSEADDR)) &&
@@ -1465,7 +1468,7 @@ udp_new_ip_type(u8_t type)
  * @param old_addr IP address of the netif before change
  * @param new_addr IP address of the netif after change
  */
-void udp_netif_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_addr)
+void udp_netif_ip_addr_changed(uint64_t netns, const ip_addr_t *old_addr, const ip_addr_t *new_addr)
 {
   struct udp_pcb *upcb;
 
@@ -1473,7 +1476,7 @@ void udp_netif_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_a
     BOAROS_LWIP_UDP_INDEX_WRITE(index_guard);
     for (unsigned i = 0; i < UDP_PORT_BUCKETS; i++) {
       for (upcb = udp_ports[i]; upcb != NULL; upcb = upcb->next) {
-        if (ip_addr_eq(&upcb->local_ip, old_addr)) {
+        if (upcb->boaros_netns == netns && ip_addr_eq(&upcb->local_ip, old_addr)) {
           ip_addr_copy(upcb->local_ip, *new_addr);
         }
       }

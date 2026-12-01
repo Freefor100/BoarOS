@@ -17,6 +17,7 @@
 #include <kernel/tty_task.h>
 #include <kernel/vfs.h>
 #include <kernel/namespace.h>
+#include <kernel/net_namespace.h>
 #include "ptrace_internal.h"
 #include <string.h>
 
@@ -705,16 +706,17 @@ int kernel_proc_mounts_snapshot(kernel_pid_t pid,uint64_t identity,struct kernel
 }
 
 int kernel_proc_namespaces_handle(kernel_pid_t pid,uint64_t identity,uint32_t mask,int fscreds,
-    struct kernel_namespace *owners[4])
+    struct kernel_namespace *owners[KERNEL_NS_SLOT_COUNT])
 {
-    if(pid<=0 || !identity || !owners || owners[0] || owners[1] || owners[2] || owners[3] ||
-       !mask || (mask&~(KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN)) ||
+    if(pid<=0 || !identity || !owners ||
+       !mask || (mask&~(KERNEL_NS_ALL|KERNEL_PROC_PID_FOR_CHILDREN)) ||
        ((mask&KERNEL_PROC_PID_FOR_CHILDREN) && !(mask&KERNEL_NS_PID)))return -KERNEL_EINVAL;
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++)if(owners[i])return -KERNEL_EINVAL;
     SCHEDULER_TASK_BORROW(task,find_resource_owner(pid,identity));
     struct proc_access access __attribute__((cleanup(proc_access_release)))={0};
     int error=proc_access_begin_mode(task,&access,fscreds);
     if(error)return error;
-    struct kernel_namespace *snapshot[4]={0};
+    struct kernel_namespace *snapshot[KERNEL_NS_SLOT_COUNT]={0};
     struct kernel_pid_registry *pid_space = NULL;
     struct kernel_fs_mounts mounts __attribute__((cleanup(kernel_fs_mounts_release)))={0};
     {
@@ -723,21 +725,26 @@ int kernel_proc_namespaces_handle(kernel_pid_t pid,uint64_t identity,uint32_t ma
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if(!proc_resource_matches_locked(task,pid,identity))error=-KERNEL_ENOENT;
         else {
-            if(mask&KERNEL_NS_MNT)snapshot[0]=kernel_namespace_get(kernel_mount_namespace_base(mounts.namespace));
-            if(mask&KERNEL_NS_UTS)snapshot[1]=kernel_namespace_get(task->uts_namespace);
-            if(mask&KERNEL_NS_IPC)snapshot[2]=kernel_namespace_get(task->ipc_namespace);
+            if(mask&KERNEL_NS_MNT)snapshot[KERNEL_NS_SLOT_MNT]=kernel_namespace_get(kernel_mount_namespace_base(mounts.namespace));
+            if(mask&KERNEL_NS_UTS)snapshot[KERNEL_NS_SLOT_UTS]=kernel_namespace_get(task->uts_namespace);
+            if(mask&KERNEL_NS_IPC)snapshot[KERNEL_NS_SLOT_IPC]=kernel_namespace_get(task->ipc_namespace);
+            if(mask&KERNEL_NS_NET) {
+                struct kernel_net_namespace *ns=task->net_namespace?task->net_namespace:kernel_netns_initial();
+                snapshot[KERNEL_NS_SLOT_NET]=kernel_namespace_get(kernel_netns_base(ns));
+            }
             if(mask&KERNEL_NS_PID) {
                 pid_space = mask&KERNEL_PROC_PID_FOR_CHILDREN ?
                     process_pid_children_locked(task) : process_pid_active(task);
                 if(pid_space) kernel_pid_registry_get(pid_space);
                 else error=-KERNEL_ENOENT;
             }
-            if(((mask&KERNEL_NS_MNT)&&!snapshot[0]) || ((mask&KERNEL_NS_UTS)&&!snapshot[1]) ||
-               ((mask&KERNEL_NS_IPC)&&!snapshot[2]))error=-KERNEL_ENOENT;
+            if(((mask&KERNEL_NS_MNT)&&!snapshot[KERNEL_NS_SLOT_MNT]) ||
+               ((mask&KERNEL_NS_UTS)&&!snapshot[KERNEL_NS_SLOT_UTS]) ||
+               ((mask&KERNEL_NS_IPC)&&!snapshot[KERNEL_NS_SLOT_IPC]))error=-KERNEL_ENOENT;
         }
     }
     if(!error && pid_space)
-        error=process_pid_namespace_snapshot(pid_space,&scheduler.identity_heap,&snapshot[3]);
+        error=process_pid_namespace_snapshot(pid_space,&scheduler.identity_heap,&snapshot[KERNEL_NS_SLOT_PID]);
     if(pid_space) {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         kernel_pid_registry_put(pid_space);
@@ -750,7 +757,7 @@ int kernel_proc_namespaces_handle(kernel_pid_t pid,uint64_t identity,uint32_t ma
             kernel_credentials_task_locked(task)!=access.credentials ||
             !kernel_credentials_may_access_locked(kernel_task_current(),task,fscreds))error=-KERNEL_EACCES;
     }
-    for(unsigned i=0;i<4;i++) {
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++) {
         if(error)kernel_namespace_put(snapshot[i]);
         else owners[i]=snapshot[i];
     }
@@ -758,7 +765,7 @@ int kernel_proc_namespaces_handle(kernel_pid_t pid,uint64_t identity,uint32_t ma
 }
 
 int kernel_proc_namespaces_identity_handle(struct kernel_pid *id,uint32_t mask,
-    struct kernel_namespace *owners[4])
+    struct kernel_namespace *owners[KERNEL_NS_SLOT_COUNT])
 {
     kernel_pid_t canonical;uint64_t generation;
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -770,11 +777,12 @@ int kernel_proc_namespaces_identity_handle(struct kernel_pid *id,uint32_t mask,
 int kernel_proc_namespace_handle(kernel_pid_t pid,uint64_t identity,uint32_t type,
     struct kernel_namespace **owner)
 {
-    if(!owner || *owner || (type!=KERNEL_NS_MNT && type!=KERNEL_NS_UTS && type!=KERNEL_NS_IPC &&
-        type!=KERNEL_NS_PID && type!=(KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN)))return -KERNEL_EINVAL;
-    struct kernel_namespace *snapshot[4]={0};
+    enum kernel_namespace_slot slot=kernel_namespace_slot(type&~KERNEL_PROC_PID_FOR_CHILDREN);
+    if(!owner || *owner || slot==KERNEL_NS_SLOT_COUNT ||
+       ((type&KERNEL_PROC_PID_FOR_CHILDREN) && slot!=KERNEL_NS_SLOT_PID))return -KERNEL_EINVAL;
+    struct kernel_namespace *snapshot[KERNEL_NS_SLOT_COUNT]={0};
     int error=kernel_proc_namespaces_handle(pid,identity,type,1,snapshot);
-    if(!error)*owner=snapshot[type==KERNEL_NS_MNT ? 0 : type==KERNEL_NS_UTS ? 1 : type==KERNEL_NS_IPC ? 2 : 3];
+    if(!error)*owner=snapshot[slot];
     return error;
 }
 
@@ -869,7 +877,8 @@ int kernel_proc_fd_pseudo_snapshot(kernel_pid_t pid, uint64_t identity,
             struct kernel_namespace *ns=kernel_namespace_file(file);
             if(!ns)__builtin_trap();
             const char *prefix=ns->type==KERNEL_NS_MNT ? "mnt:[" :
-                ns->type==KERNEL_NS_UTS ? "uts:[" : ns->type==KERNEL_NS_IPC ? "ipc:[" : ns->type==KERNEL_NS_PID ? "pid:[" : NULL;
+                ns->type==KERNEL_NS_UTS ? "uts:[" : ns->type==KERNEL_NS_IPC ? "ipc:[" :
+                ns->type==KERNEL_NS_PID ? "pid:[" : ns->type==KERNEL_NS_NET ? "net:[" : NULL;
             if(!prefix)__builtin_trap();
             memcpy(snapshot->name,prefix,6);
         }

@@ -21,6 +21,7 @@
 #include "netif/ethernet.h"
 #include <stddef.h>
 #include <string.h>
+#include "net_namespace_internal.h"
 
 enum { NETWORK_PARALLEL_POLL_MIN = 4 };
 
@@ -187,6 +188,7 @@ static err_t link_output(struct netif *interface, struct pbuf *p)
 }
 int kernel_network_send_frame(struct netif *interface, const void *frame, uint16_t size)
 {
+    if(kernel_veth_is_interface(interface))return kernel_veth_raw_frame(interface,frame,size);
     /* The protocol owner keeps the Ethernet attachment and device alive. */
     if (interface->linkoutput != link_output) return -KERNEL_EOPNOTSUPP;
     struct kernel_network *n=interface->state;
@@ -904,6 +906,7 @@ int kernel_network_igb_zc_attach(uint32_t ifindex, unsigned queue,
     const struct kernel_network_igb_zc_ops *ops, void *provider)
 {
     if (queue != 1 || !ops || !ops->take || !ops->put || !provider) return -KERNEL_EINVAL;
+    if (kernel_netns_tag(kernel_netns_current())) return -KERNEL_ENODEV;
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
     struct network_igb_area *area = igb_zc_by_index(ifindex);

@@ -76,9 +76,9 @@ raw_input_local_match(struct raw_pcb *pcb, u8_t broadcast)
 {
   LWIP_UNUSED_ARG(broadcast); /* in IPv6 only case */
 
-  /* check if PCB is bound to specific netif */
-  if ((pcb->netif_idx != NETIF_NO_INDEX) &&
-      (pcb->netif_idx != netif_get_index(ip_data.current_input_netif))) {
+  const struct netif *input = ip_data.current_input_netif;
+  if (pcb->boaros_netns != input->boaros_netns ||
+      ((pcb->netif_idx != NETIF_NO_INDEX) && (pcb->netif_idx != netif_get_index(input)))) {
     return 0;
   }
 
@@ -378,12 +378,13 @@ raw_sendto(struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *ipaddr)
        * determine the outgoing interface, if an interface index is set and a
        * matching netif can be found. Otherwise, fall back to regular routing. */
       netif = netif_get_by_index(pcb->mcast_ifindex);
+      if (netif && netif->boaros_netns != pcb->boaros_netns) netif = NULL;
     }
 
     if (netif == NULL)
 #endif /* LWIP_MULTICAST_TX_OPTIONS */
     {
-      netif = ip_route(&pcb->local_ip, ipaddr);
+      netif = boaros_netns_ip_route(pcb->boaros_netns, &pcb->local_ip, ipaddr);
     }
   }
 
@@ -438,6 +439,7 @@ raw_sendto_if_src(struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
       !IP_ADDR_PCB_VERSION_MATCH(pcb, src_ip) || !IP_ADDR_PCB_VERSION_MATCH(pcb, dst_ip)) {
     return ERR_VAL;
   }
+  if (netif->boaros_netns != pcb->boaros_netns) return ERR_RTE;
 
   header_size = (
 #if LWIP_IPV4 && LWIP_IPV6
@@ -662,14 +664,14 @@ raw_new_ip_type(u8_t type, u8_t proto)
  * @param old_addr IP address of the netif before change
  * @param new_addr IP address of the netif after change
  */
-void raw_netif_ip_addr_changed(const ip_addr_t *old_addr, const ip_addr_t *new_addr)
+void raw_netif_ip_addr_changed(uint64_t netns, const ip_addr_t *old_addr, const ip_addr_t *new_addr)
 {
   struct raw_pcb *rpcb;
 
   if (!ip_addr_isany(old_addr) && !ip_addr_isany(new_addr)) {
     for (rpcb = raw_pcbs; rpcb != NULL; rpcb = rpcb->next) {
       /* PCB bound to current local interface address? */
-      if (ip_addr_eq(&rpcb->local_ip, old_addr)) {
+      if (rpcb->boaros_netns == netns && ip_addr_eq(&rpcb->local_ip, old_addr)) {
         /* The PCB is bound to the old ipaddr and
          * is set to bound to the new one instead */
         ip_addr_copy(rpcb->local_ip, *new_addr);

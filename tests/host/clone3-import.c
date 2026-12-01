@@ -3,6 +3,7 @@
 #include <kernel/syscall.h>
 #include <kernel/uaccess.h>
 #include <kernel/errno.h>
+#include <kernel/namespace.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,6 +16,12 @@ enum kernel_task_status kernel_task_mm_borrow_mutable(struct kernel_task *task, 
 { *mm=&task->mm; return KERNEL_TASK_STATUS_OK; }
 enum kernel_uaccess_status kernel_user_range_check(uint64_t addr, size_t size)
 { (void)addr; (void)size; return KERNEL_UACCESS_STATUS_OK; }
+int kernel_user_check_zero_tail(struct kernel_mm *mm,uint64_t address,size_t known,size_t supplied)
+{
+    (void)mm;
+    assert(address==(uintptr_t)args && known>=supplied);
+    return 0;
+}
 enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm, void *dst, uint64_t src,
     size_t size, size_t *copied)
 {
@@ -34,7 +41,7 @@ enum kernel_scheduler_status arch_process_clone_current(const struct arch_trap_f
     const int32_t *tids, size_t count, int32_t cgroup, int64_t *result)
 {
     (void)frame;
-    assert(flags==17 && !stack && !ptid && !tls && !ctid && !pidfd && cgroup==-1);
+    assert(flags==(KERNEL_NS_NET|17) && !stack && !ptid && !tls && !ctid && !pidfd && cgroup==-1);
     assert(count==3 && tids[0]==1 && tids[1]==17 && tids[2]==45);
     creates++; *result=45;
     return KERNEL_SCHEDULER_STATUS_OK;
@@ -42,6 +49,7 @@ enum kernel_scheduler_status arch_process_clone_current(const struct arch_trap_f
 int main(void)
 {
     struct kernel_task task={0};
+    args[0]=KERNEL_NS_NET;
     args[8]=(uintptr_t)user_tids;
     const struct kernel_syscall_request req={.number=435,.arguments={(uintptr_t)args,sizeof(args)}};
     int64_t result=-1;

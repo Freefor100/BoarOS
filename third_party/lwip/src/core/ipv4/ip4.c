@@ -319,6 +319,7 @@ ip4_route(const ip4_addr_t *dest)
 
   /* iterate through netifs */
   NETIF_FOREACH(netif) {
+    if (netif->boaros_netns) continue;
     /* is the netif up, does it have a link and a valid address? */
     if (netif_is_up(netif) && netif_is_link_up(netif) && !ip4_addr_isany_val(*netif_ip4_addr(netif))) {
       /* network mask matches? */
@@ -745,7 +746,7 @@ ip4_input(struct pbuf *p, struct netif *inp)
       {
 #if !LWIP_SINGLE_NETIF
         NETIF_FOREACH(netif) {
-          if (netif == inp) {
+          if (netif == inp || netif->boaros_netns != inp->boaros_netns) {
             /* we checked that before already */
             continue;
           }

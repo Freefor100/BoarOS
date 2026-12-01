@@ -121,6 +121,7 @@ ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
     /* Find a netif based on the zone. For custom mappings, one zone may map
      * to multiple netifs, so find one that can actually send a packet. */
     NETIF_FOREACH(netif) {
+      if (netif->boaros_netns) continue;
       if (ip6_addr_test_zone(dest, netif) &&
           netif_is_up(netif) && netif_is_link_up(netif)) {
         return netif;
@@ -158,6 +159,7 @@ ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
     if (ip6_addr_has_zone(src)) {
       /* Find a netif matching the source zone (relatively cheap). */
       NETIF_FOREACH(netif) {
+      if (netif->boaros_netns) continue;
         if (netif_is_up(netif) && netif_is_link_up(netif) &&
             ip6_addr_test_zone(src, netif)) {
           return netif;
@@ -168,6 +170,7 @@ ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
     {
       /* Find a netif matching the source address (relatively expensive). */
       NETIF_FOREACH(netif) {
+      if (netif->boaros_netns) continue;
         if (!netif_is_up(netif) || !netif_is_link_up(netif)) {
           continue;
         }
@@ -201,6 +204,7 @@ ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
    * still need to check for exact matches here. By (lwIP) policy, statically
    * configured addresses do always have an implied local /64 subnet. */
   NETIF_FOREACH(netif) {
+      if (netif->boaros_netns) continue;
     if (!netif_is_up(netif) || !netif_is_link_up(netif)) {
       continue;
     }
@@ -224,6 +228,7 @@ ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
    * for scoped source addresses, this applies to unscoped addresses only. */
   if (!ip6_addr_isany(src)) {
     NETIF_FOREACH(netif) {
+      if (netif->boaros_netns) continue;
       if (!netif_is_up(netif) || !netif_is_link_up(netif)) {
         continue;
       }
@@ -245,6 +250,7 @@ ip6_route(const ip6_addr_t *src, const ip6_addr_t *dest)
     }
     /* default netif is not up, just use any netif for loopback traffic */
     NETIF_FOREACH(netif) {
+      if (netif->boaros_netns) continue;
       if (netif_is_up(netif)) {
         return netif;
       }
@@ -430,7 +436,7 @@ ip6_forward(struct pbuf *p, struct ip6_hdr *iphdr, struct netif *inp)
 #endif /* LWIP_IPV6_SCOPES */
   /* Do not forward packets onto the same network interface on which
    * they arrived. */
-  if (netif == inp) {
+  if (netif == inp || netif->boaros_netns != inp->boaros_netns) {
     LWIP_DEBUGF(IP6_DEBUG, ("ip6_forward: not bouncing packets back on incoming interface.\n"));
     IP6_STATS_INC(ip6.rterr);
     IP6_STATS_INC(ip6.drop);
@@ -673,7 +679,7 @@ ip6_input(struct pbuf *p, struct netif *inp)
 #endif /* !LWIP_NETIF_LOOPBACK || LWIP_HAVE_LOOPIF */
 #if !LWIP_SINGLE_NETIF
       NETIF_FOREACH(netif) {
-        if (netif == inp) {
+        if (netif == inp || netif->boaros_netns != inp->boaros_netns) {
           /* we checked that before already */
           continue;
         }

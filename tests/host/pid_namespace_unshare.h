@@ -1,15 +1,36 @@
 #include <kernel/uts.h>
 #include <kernel/ipc_namespace.h>
+#include <kernel/net_namespace.h>
 #include <kernel/credentials.h>
 
-/* The transaction uses real UTS/IPC/PID owners. Model the FS prepare and
- * exchange boundary with one allocated record, and count undo consumption. */
+/* Use real UTS, IPC and PID owners, and model network and file-system creation. */
 static unsigned undo_exits,shared_fs,mount_copies;
+void scheduler_dl_exit_locked(struct kernel_task *task)
+{(void)task;assert(0);}
+int kernel_files_is_shared(const struct kernel_files *files)
+{(void)files;assert(0);}
+enum kernel_files_status kernel_files_release_for_task(struct kernel_files *files,struct kernel_task *task)
+{(void)files;(void)task;assert(0);}
+enum kernel_files_status kernel_files_fork(struct kernel_files *to,const struct kernel_files *from)
+{(void)to;(void)from;assert(0);}
+enum kernel_files_status kernel_files_fork_except(struct kernel_files *to,const struct kernel_files *from,
+    uint32_t first,uint32_t last)
+{(void)to;(void)from;(void)first;(void)last;assert(0);}
 void kernel_sem_exit(struct kernel_task *task) { assert(task==cpu.current);undo_exits++; }
 void kernel_sem_namespace_destroy(struct kernel_sem_table *p){assert(!p);}
 void kernel_msg_namespace_destroy(struct kernel_msg_table *p){assert(!p);}
 void kernel_shm_namespace_destroy(struct kernel_shm_table *p){assert(!p);}
 void kernel_mqueue_namespace_destroy(struct kernel_mqueue_tree *p){assert(!p);}
+static void destroy_net_namespace(struct kernel_namespace *ns)
+{kernel_heap_release(ns->heap,ns);}
+int kernel_netns_create(struct kernel_heap *heap,struct kernel_net_namespace **out)
+{
+    struct kernel_namespace *ns;
+    if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ns),(void **)&ns))return -KERNEL_ENOMEM;
+    kernel_namespace_init(ns,KERNEL_NS_NET,heap,destroy_net_namespace);
+    *out=(struct kernel_net_namespace *)ns;
+    return 0;
+}
 enum kernel_fs_context_status kernel_fs_context_fork(struct kernel_fs_context *to,const struct kernel_fs_context *from)
 {
     assert(from==&cpu.current->fs);
@@ -31,7 +52,7 @@ enum kernel_fs_context_status kernel_fs_context_release(struct kernel_fs_context
 {assert(fs->record);kernel_heap_release(&scheduler.identity_heap,fs->record);*fs=(struct kernel_fs_context){0};return 0;}
 static void unshare_case(struct kernel_task *parent)
 {
-    const uint64_t flags=KERNEL_NS_PID|KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC;
+    const uint64_t flags=KERNEL_NS_ALL;
     unsigned live=allocations,refs=scheduler.identities.references;
     struct kernel_credentials denied={0};
     scheduler.initialized=KERNEL_SCHEDULER_INITIALIZED;
@@ -56,29 +77,31 @@ static void unshare_case(struct kernel_task *parent)
         assert(kernel_task_unshare_namespaces(parent,copy_flags[i])==-KERNEL_EPERM);
         assert(!mount_copies && !undo_exits && !parent->fs.record && !parent->pid_for_children &&
             parent->uts_namespace==kernel_uts_initial() && parent->ipc_namespace==kernel_ipc_initial() &&
-            allocations==live && scheduler.identities.references==refs);
+            !parent->net_namespace && allocations==live && scheduler.identities.references==refs);
     }
     shared_fs=0;
     parent->credentials=NULL;
-    for(unsigned fail=1;fail<=4;fail++) {
+    for(unsigned fail=1;fail<=5;fail++) {
         fail_allocation=fail;
         assert(kernel_task_unshare_namespaces(parent,flags)==-KERNEL_ENOMEM);
         assert(!parent->fs.record && parent->uts_namespace==kernel_uts_initial() &&
-            parent->ipc_namespace==kernel_ipc_initial() && !parent->pid_for_children);
+            parent->ipc_namespace==kernel_ipc_initial() && !parent->pid_for_children && !parent->net_namespace);
         assert(!undo_exits && allocations==live && scheduler.identities.references==refs);
     }
     assert(!kernel_task_unshare_namespaces(parent,flags));
     struct kernel_pid_registry *target=parent->pid_for_children;
     assert(target && target->parent==&scheduler.identities && !target->child_reaper &&
         process_pid_active(parent)==&scheduler.identities && parent->fs.record &&
-        parent->uts_namespace!=kernel_uts_initial() && parent->ipc_namespace!=kernel_ipc_initial() && undo_exits==1);
+        parent->uts_namespace!=kernel_uts_initial() && parent->ipc_namespace!=kernel_ipc_initial() &&
+        parent->net_namespace && kernel_netns_base(parent->net_namespace)->type==KERNEL_NS_NET && undo_exits==1);
     struct kernel_task child={0};
     unsigned after=allocations;
     struct kernel_namespace *uts=parent->uts_namespace,*ipc=parent->ipc_namespace;
+    struct kernel_net_namespace *net=parent->net_namespace;
     struct kernel_fs_context_record *paths=parent->fs.record;
     assert(kernel_task_unshare_namespaces(parent,flags)==-KERNEL_EINVAL);
     assert(parent->pid_for_children==target && parent->uts_namespace==uts &&
-        parent->ipc_namespace==ipc && parent->fs.record==paths && undo_exits==1 &&
+        parent->ipc_namespace==ipc && parent->net_namespace==net && parent->fs.record==paths && undo_exits==1 &&
         allocations==after && target->references==1);
     publish(&child,parent);
     assert(process_pid_active(&child)==target && process_identity(&child,KERNEL_PID_TID)->number==1);
@@ -87,8 +110,8 @@ static void unshare_case(struct kernel_task *parent)
      assert(!process_pid_children_install_locked(parent,&scheduler.identities));}
     process_identity_collect();
     kernel_fs_context_release(&parent->fs);
-    kernel_namespace_put(parent->uts_namespace);kernel_namespace_put(parent->ipc_namespace);
-    parent->uts_namespace=parent->ipc_namespace=NULL;parent->group_members=1;
+    kernel_task_namespaces_release(parent);
+    parent->group_members=1;
     scheduler.initialized=0;
     assert(allocations==live && scheduler.identities.references==refs);
 }

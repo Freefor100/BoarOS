@@ -4,8 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/reboot.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -133,7 +136,7 @@ static void contract(void)
     request(fd,RTM_GETLINK,NLM_F_REQUEST,21,16,0);CHECK(receive(fd,21,NLMSG_ERROR,0)==1);CHECK(((struct nlmsgerr *)(buffer+16))->error==-EINVAL);
     request(fd,RTM_GETADDR,NLM_F_REQUEST,22,8,0);CHECK(receive(fd,22,NLMSG_ERROR,0)==1);CHECK(((struct nlmsgerr *)(buffer+16))->error==-EOPNOTSUPP);
     request(fd,RTM_GETROUTE,NLM_F_REQUEST,23,12,0);CHECK(receive(fd,23,NLMSG_ERROR,0)==1);CHECK(((struct nlmsgerr *)(buffer+16))->error==-EOPNOTSUPP);
-    request(fd,RTM_NEWLINK,NLM_F_REQUEST,24,16,1);CHECK(receive(fd,24,NLMSG_ERROR,0)==1);CHECK(((struct nlmsgerr *)(buffer+16))->error==-EOPNOTSUPP);
+    request(fd,RTM_NEWLINK,NLM_F_REQUEST|NLM_F_CREATE,24,16,0);CHECK(receive(fd,24,NLMSG_ERROR,0)==1);CHECK(((struct nlmsgerr *)(buffer+16))->error==-EOPNOTSUPP);
     request(fd,RTM_GETLINK,NLM_F_REQUEST|NLM_F_DUMP,25,1,0);
     struct iovec iov={buffer,1};struct msghdr m={.msg_iov=&iov,.msg_iovlen=1};
     CHECK(recvmsg(fd,&m,MSG_PEEK|MSG_TRUNC)>1 && (m.msg_flags&MSG_TRUNC));
@@ -156,6 +159,20 @@ static void concurrent(void)
     }
     close(fd);puts("RTNETLINK concurrent shared-socket snapshots PASS");
 }
+static void run_ip(char *const args[])
+{
+    pid_t p=fork();CHECK(p>=0);
+    if(!p){execv("/ip",args);_exit(127);}
+    int status;CHECK(waitpid(p,&status,0)==p);
+    if(!WIFEXITED(status) || WEXITSTATUS(status)) {
+        fprintf(stderr,"RTNETLINK ip exited status=%x",status);
+        for(size_t i=0;args[i];i++)fprintf(stderr," %s",args[i]);
+        fputc('\n',stderr);
+        CHECK(0);
+    }
+}
+#define IP(...) run_ip((char *const[]){"ip",__VA_ARGS__,NULL})
+
 static void iproute(void)
 {
     if(access("/ip",X_OK))return;
@@ -164,10 +181,128 @@ static void iproute(void)
     struct ifreq ifr={0};strcpy(ifr.ifr_name,"eth0");int network=!ioctl(control,SIOCGIFINDEX,&ifr);close(control);
     for(unsigned i=0;i<(network?8U:6U);i++) {
         char *args[8]={0};for(unsigned j=0;j<7;j++)args[j]=(char *)commands[i][j];
-        pid_t p=fork();CHECK(p>=0);if(!p){execv("/ip",args);_exit(127);}
-        int status;CHECK(waitpid(p,&status,0)==p && WIFEXITED(status) && !WEXITSTATUS(status));
+        run_ip(args);
     }
     puts("RTNETLINK iproute2 PASS");
 }
+
+static void step(int incoming,int outgoing)
+{
+    char value='v';
+    if(outgoing>=0)CHECK(write(outgoing,&value,1)==1);
+    if(incoming>=0)CHECK(read(incoming,&value,1)==1 && value=='v');
+}
+
+static int udp_endpoint(void)
+{
+    int fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);CHECK(fd>=0);
+    struct timeval timeout={.tv_sec=3};
+    CHECK(!setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)));
+    return fd;
+}
+
+static int tcp_listener(struct sockaddr_in address)
+{
+    int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);CHECK(fd>=0);
+    CHECK(!bind(fd,(void *)&address,sizeof(address)) && !listen(fd,1));
+    return fd;
+}
+
+static void veth_contract(void)
+{
+    if(access("/ip",X_OK))return;
+    IP("link","add","boarleft","type","veth","peer","name","boarright");
+    unsigned outer=if_nametoindex("boarleft");CHECK(outer && if_nametoindex("boarright"));
+    int old_route=open_route();
+    int to_child[2],to_parent[2];
+    CHECK(!pipe(to_child) && !pipe(to_parent));
+    struct sockaddr_in peer={.sin_family=AF_INET,.sin_port=htons(25731)}, wildcard=peer;
+    struct sockaddr_in stream=peer;stream.sin_port=htons(25732);
+    CHECK(inet_pton(AF_INET,"192.0.2.2",&peer.sin_addr)==1);
+    pid_t child=fork();CHECK(child>=0);
+    if(!child) {
+        close(to_child[1]);close(to_parent[0]);
+        CHECK(!unshare(CLONE_NEWNET));
+        CHECK(if_nametoindex("lo")==1 && !if_nametoindex("boarleft") && !if_nametoindex("boarright"));
+        request(old_route,RTM_GETLINK,NLM_F_REQUEST,80,16,outer);
+        CHECK(receive(old_route,80,RTM_NEWLINK,0)==1);close(old_route);
+        step(to_child[0],to_parent[1]);
+        CHECK(if_nametoindex("boarright") && !if_nametoindex("boarleft"));
+        IP("link","set","dev","lo","up");
+        IP("link","set","dev","boarright","mtu","1400","up");
+        IP("address","add","192.0.2.2/24","dev","boarright");
+        int fd=udp_endpoint();CHECK(!bind(fd,(void *)&wildcard,sizeof(wildcard)));
+        int listener=tcp_listener(stream);
+        step(-1,to_parent[1]);
+        char payload[4];
+        struct sockaddr_in source={0};socklen_t length=sizeof(source);
+        CHECK(recvfrom(fd,payload,sizeof(payload),0,(void *)&source,&length)==4 && !memcmp(payload,"veth",4));
+        CHECK(source.sin_addr.s_addr==htonl(0xc0000201U));
+        CHECK(sendto(fd,payload,sizeof(payload),0,(void *)&source,length)==4);
+        int accepted=accept(listener,NULL,NULL);CHECK(accepted>=0);
+        CHECK(recv(accepted,payload,sizeof(payload),MSG_WAITALL)==4 && !memcmp(payload,"veth",4));
+        CHECK(send(accepted,payload,sizeof(payload),0)==4);
+        close(accepted);close(listener);
+        IP("address","del","192.0.2.2/24","dev","boarright");
+        step(to_child[0],to_parent[1]);
+        CHECK(!if_nametoindex("boarright"));
+        close(fd);
+        _exit(0);
+    }
+    close(to_child[0]);close(to_parent[1]);
+    step(to_parent[0],-1);
+    char pid[24];snprintf(pid,sizeof(pid),"%d",child);
+    IP("link","set","dev","boarright","netns",pid);
+    CHECK(!if_nametoindex("boarright"));
+    IP("link","set","dev","boarleft","up");
+    IP("address","add","192.0.2.1/24","dev","boarleft");
+    step(to_parent[0],to_child[1]);
+    IP("route","add","198.51.100.0/24","via","192.0.2.2","dev","boarleft");
+    lookup(old_route,"198.51.100.7",0,0,0);
+    CHECK(route_attr(RTA_OIF)==outer && route_attr(RTA_GATEWAY)==peer.sin_addr.s_addr);
+    IP("route","del","198.51.100.0/24","via","192.0.2.2","dev","boarleft");
+    int fd=udp_endpoint();char payload[4];
+    CHECK(!bind(fd,(void *)&wildcard,sizeof(wildcard)));
+    wildcard.sin_port=stream.sin_port;
+    int listener=tcp_listener(wildcard);
+    CHECK(sendto(fd,"veth",4,0,(void *)&peer,sizeof(peer))==4);
+    CHECK(recv(fd,payload,sizeof(payload),0)==4 && !memcmp(payload,"veth",4));
+    stream.sin_addr=peer.sin_addr;
+    int connected=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    CHECK(connected>=0 && !connect(connected,(void *)&stream,sizeof(stream)));
+    CHECK(send(connected,"veth",4,0)==4);
+    CHECK(recv(connected,payload,sizeof(payload),MSG_WAITALL)==4 && !memcmp(payload,"veth",4));
+    close(connected);close(listener);
+    step(to_parent[0],-1);
+    IP("link","del","dev","boarleft");
+    CHECK(!if_nametoindex("boarleft"));
+    step(-1,to_child[1]);
+    int status;CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    close(to_child[1]);close(to_parent[0]);close(fd);close(old_route);
+    puts("RTNETLINK veth network namespace link move route TCP and UDP PASS");
+}
+
+static void named_namespace(void)
+{
+    if(access("/ip",X_OK))return;
+    CHECK(!mkdir("/var",0755) || errno==EEXIST);
+    CHECK(!mkdir("/var/run",0755) || errno==EEXIST);
+    CHECK(!mkdir("/sys",0755) || errno==EEXIST);
+    CHECK(!mkdir("/proc",0755) || errno==EEXIST);
+    CHECK(!mount("proc","/proc","proc",0,NULL) || errno==EBUSY);
+    IP("netns","add","boaros-test");
+    IP("netns","exec","boaros-test","/ip","link","show","dev","lo");
+    IP("link","add","namedleft","type","veth","peer","name","namedright","netns","boaros-test");
+    CHECK(!if_nametoindex("namedright"));
+    IP("netns","exec","boaros-test","/ip","link","show","dev","namedright");
+    IP("link","del","dev","namedleft");
+    IP("netns","del","boaros-test");
+    CHECK(access("/var/run/netns/boaros-test",F_OK)==-1 && errno==ENOENT);
+    CHECK(!umount2("/proc",MNT_DETACH));
+    puts("RTNETLINK named namespace create enter fd target and delete PASS");
+    /* The root shutdown path also owns links left behind by users. */
+    IP("link","add","leftstale","type","veth","peer","name","rightstale");
+}
+
 int main(void)
-{setvbuf(stdout,NULL,_IONBF,0);setup_default();contract();point_contract();concurrent();iproute();puts("RTNETLINK ALL PASS");sync();reboot(RB_POWER_OFF);return 0;}
+{setvbuf(stdout,NULL,_IONBF,0);setup_default();contract();point_contract();concurrent();iproute();veth_contract();named_namespace();puts("RTNETLINK ALL PASS");sync();reboot(RB_POWER_OFF);return 0;}

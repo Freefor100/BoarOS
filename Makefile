@@ -350,7 +350,7 @@ COMMON_C_SOURCES := \
 	fs/page_cache.c \
 	fs/vfs.c \
 	fs/file_mapping.c \
-	fs/procfs.c \
+	fs/procfs.c fs/nsfs.c \
 	fs/bpffs.c fs/tracefs.c fs/sysfs.c fs/cgroupfs.c \
 	fs/tmpfs.c \
 	fs/overlay.c \
@@ -434,7 +434,7 @@ COMMON_C_SOURCES := \
 	kernel/reboot.c \
 	kernel/cost.c \
 	kernel/sched/cost.c \
-	net/socket.c net/packet_ring.c \
+	net/socket.c net/packet_ring.c net/net_namespace.c \
 	net/ethernet.c \
 	lib/qsort.c \
 	lib/string.c \
@@ -591,6 +591,7 @@ $(BUILD_DIR)/fs/lwext4_port.o $(BUILD_DIR)/fs/ext4_backend.o $(BUILD_DIR)/fs/pag
 $(BUILD_DIR)/third_party/lwip/src/core/%.o \
 $(BUILD_DIR)/net/lwip_port/%.o \
 $(BUILD_DIR)/net/socket.o \
+$(BUILD_DIR)/net/net_namespace.o \
 $(BUILD_DIR)/net/ethernet.o \
 $(BUILD_DIR)/third_party/lwip/src/netif/ethernet.o: CPPFLAGS += $(LWIP_CPPFLAGS)
 

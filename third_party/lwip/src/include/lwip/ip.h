@@ -88,7 +88,8 @@ extern "C" {
   u32_t boaros_reuseport_uid;               \
   u8_t boaros_reuseport_v6;                 \
   u8_t boaros_ipv4_mtu_discover;            \
-  uint64_t boaros_reuseport_group_id        \
+  uint64_t boaros_reuseport_group_id;       \
+  uint64_t boaros_netns                     \
   /* link layer address resolution hint */ \
   IP_PCB_NETIFHINT
 
@@ -96,6 +97,10 @@ struct ip_pcb {
   /* Common members of all PCB types */
   IP_PCB;
 };
+
+struct netif *boaros_netns_ip_route(uint64_t, const ip_addr_t *, const ip_addr_t *);
+struct netif *boaros_netns_ip4_route(uint64_t, const ip4_addr_t *);
+int boaros_netns_next_hop(struct netif *,const ip4_addr_t *,ip4_addr_t *);
 
 #if LWIP_VLAN_PCP
 #define pcb_has_tci(pcb) ((pcb)->netif_hints.tci >= 0)

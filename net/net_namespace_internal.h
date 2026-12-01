@@ -1,0 +1,28 @@
+#ifndef BOAROS_NET_NAMESPACE_INTERNAL_H
+#define BOAROS_NET_NAMESPACE_INTERNAL_H
+#include <stddef.h>
+#include <kernel/net_namespace.h>
+#include "link_control.h"
+#include "lwip/netif.h"
+
+static inline uint64_t kernel_netns_tag(const struct kernel_net_namespace *ns)
+{ return ns && ns!=kernel_netns_initial() ? kernel_netns_id(ns) : 0; }
+
+struct netif *kernel_netns_interface(uint64_t tag, unsigned index);
+const char *kernel_netns_interface_name(const struct netif *);
+unsigned kernel_netns_interface_index(const struct netif *);
+unsigned kernel_netns_interface_peer(const struct netif *);
+unsigned kernel_netns_interface_ipv4_scope(const struct netif *);
+unsigned kernel_netns_interface_ipv4_broadcast(const struct netif *);
+size_t kernel_netns_routes_locked(const struct kernel_net_namespace *,
+    struct kernel_ipv4_route_update *);
+int kernel_veth_pending(void);
+void kernel_veth_purge(void);
+void kernel_socket_veth_ready(void);
+unsigned kernel_veth_poll(unsigned);
+static inline int kernel_veth_is_interface(const struct netif *n)
+{ return n->boaros_virtual!=NULL; }
+void kernel_socket_set_netif_up(struct netif *,int);
+void kernel_veth_carrier_changed(struct netif *);
+int kernel_veth_raw_frame(struct netif *, const void *, uint16_t);
+#endif

@@ -16,6 +16,7 @@ static unsigned live;
 void *sync_test_cpu(void){return &cpu;}
 void *sync_test_current_task(void){return cpu.current;}
 void kernel_cpu_flush_notifications(void){assert(!cpu.outbound);}
+void kernel_cgroup_task_release_locked(struct kernel_cgroup *group){assert(!group);}
 enum kernel_heap_status kernel_heap_allocate_zeroed(struct kernel_heap *h,size_t n,size_t size,void **out)
 {assert(h==&heap&&!cpu.raw_locks);*out=calloc(n,size);assert(*out);__atomic_add_fetch(&live,1,__ATOMIC_RELAXED);return 0;}
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t size,void **out)
