@@ -435,42 +435,27 @@ void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
     uint64_t live_status;
 
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) {
-#if BOAROS_MAX_CPUS == 1
-        struct kernel_cpu *cpu = kernel_cpu_current();
-        struct kernel_task *task = cpu->current;
-        if (__builtin_expect(task != NULL, 1)) {
-            uint64_t work = (uint64_t)kernel_cpu_schedule_requested(cpu) |
-                (uint64_t)(task->arch.user_mode != 1U) |
-                (uintptr_t)__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) |
-                (uint64_t)task->rseq.pending |
-                task->set_tid_address |
-                (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, __ATOMIC_ACQUIRE) |
-                (uint64_t)__atomic_load_n(&kernel_mm_retired_sources_pending, __ATOMIC_ACQUIRE) |
-                (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, __ATOMIC_ACQUIRE) |
-                kernel_signal_has_user_return_work(task);
-            if (__builtin_expect(work == 0U, 1))
-                goto ReturnAccounting;
-        }
-#endif
-        if (__atomic_load_n(&kernel_task_current()->ptrace, __ATOMIC_ACQUIRE))
-            kernel_ptrace_user_return(kernel_task_current(), frame);
-        for (;;) {
-            if (kernel_task_prepare_user_return()) {
-                riscv_signal_prepare_user_return(frame);
+        if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
+            if (__atomic_load_n(&kernel_task_current()->ptrace, __ATOMIC_ACQUIRE))
+                kernel_ptrace_user_return(kernel_task_current(), frame);
+            for (;;) {
+                if (kernel_task_prepare_user_return()) {
+                    riscv_signal_prepare_user_return(frame);
 #if BOAROS_USER_SMP
-                if (kernel_scheduler_user_service_active())
-                    kernel_scheduler_leave_user_service();
+                    if (kernel_scheduler_user_service_active())
+                        kernel_scheduler_leave_user_service();
 #endif
+                }
+                struct kernel_task *task = kernel_task_current();
+                if (task->ptrace) kernel_ptrace_user_return(task, frame);
+                if (__builtin_expect(task->rseq.pending, 0) &&
+                    kernel_rseq_resume(task, &frame->sepc))
+                    continue;
+#if BOAROS_USER_SMP
+                if (kernel_scheduler_user_return_pending()) continue;
+#endif
+                break;
             }
-            struct kernel_task *task = kernel_task_current();
-            if (task->ptrace) kernel_ptrace_user_return(task, frame);
-            if (__builtin_expect(task->rseq.pending, 0) &&
-                kernel_rseq_resume(task, &frame->sepc))
-                continue;
-#if BOAROS_USER_SMP
-            if (kernel_scheduler_user_return_pending()) continue;
-#endif
-            break;
         }
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_returns++;
@@ -481,9 +466,6 @@ void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
          * can run a task that depends on that timer. */
         kernel_scheduler_prepare_idle_return();
     }
-#if BOAROS_MAX_CPUS == 1
-ReturnAccounting:
-#endif
 #if BOAROS_COST_DIAGNOSTICS
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) kernel_cost_user_return();
 #endif

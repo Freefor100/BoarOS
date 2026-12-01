@@ -59,6 +59,8 @@ struct virtio_net_device {
     uint16_t tx_pending[VIRTIO_NET_BUFFERS];
     uint16_t rx_head, rx_count, ready_head, ready_count, tx_head, tx_count;
     uint16_t rx_map[VIRTIO_NET_RX_QUEUE_SIZE], tx_map[VIRTIO_NET_TX_QUEUE_SIZE];
+    uint8_t tx_oldest, tx_newest;
+    uint8_t tx_older[VIRTIO_NET_TX_QUEUE_SIZE], tx_newer[VIRTIO_NET_TX_QUEUE_SIZE];
     uint16_t rx_length[VIRTIO_NET_RX_BUFFERS];
     uint8_t rx_state[VIRTIO_NET_RX_BUFFERS], tx_state[VIRTIO_NET_BUFFERS];
     uint8_t mac[6], link_up, configured, irq_registered, stopping, failed, polling;

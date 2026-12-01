@@ -139,6 +139,7 @@ void scheduler_task_publish_locked(struct kernel_task *task)
     if (task->all_next) task->all_next->all_previous = task;
     scheduler.all_tasks = task;
     task->accounted = 1;
+    if (scheduler_load_active(task, task->state)) scheduler_load_change(1);
     if (scheduler.task_count == UINT64_MAX) __builtin_trap();
     scheduler.task_count++;
     /* Publication commits the new task identity, including CLONE_THREAD. */
@@ -165,6 +166,7 @@ void scheduler_task_unlink_locked(struct kernel_task *task)
         else task->all_next = 0;
         task->all_previous = 0;
         task->accounted = 0;
+        if (scheduler_load_active(task, task->state)) scheduler_load_change(-1);
         if (!scheduler.task_count) __builtin_trap();
         scheduler.task_count--;
     }

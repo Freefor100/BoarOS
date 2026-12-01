@@ -920,9 +920,7 @@ uint64_t kernel_vfs_allocate_mount_id(void)
     return id;
 }
 
-#if BOAROS_MAX_CPUS == 1
 uint32_t kernel_vfs_reap_pending;
-#endif
 static struct kernel_vfs_instance *pending_instances, *retired_instances, *active_instances;
 static struct kernel_vfs_mount *retired_mount_trees;
 static void detach_retired_mount_tree(struct kernel_vfs_mount *);
@@ -1460,11 +1458,9 @@ static int drain_instances(int retry_failed)
                 *tail=take_ready_instances(&pending_instances);
                 retry_failed=0;
             }
-#if BOAROS_MAX_CPUS == 1
             if (!__atomic_load_n(&retired_mount_trees,__ATOMIC_RELAXED) &&
                 !__atomic_load_n(&retired_instances,__ATOMIC_RELAXED))
                 __atomic_store_n(&kernel_vfs_reap_pending, 0U, __ATOMIC_RELEASE);
-#endif
         }
         if (!batch) break;
         while (batch) {
@@ -1530,9 +1526,7 @@ static int mount_release(struct kernel_vfs_mount *mount,struct kernel_vfs_instan
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         instance->cleanup_next=__atomic_load_n(&retired_instances,__ATOMIC_RELAXED);
         __atomic_store_n(&retired_instances,instance,__ATOMIC_RELEASE);instance->cleanup_queued=1;
-#if BOAROS_MAX_CPUS == 1
         __atomic_store_n(&kernel_vfs_reap_pending, 1U, __ATOMIC_RELEASE);
-#endif
     }
     return 0;
 }
@@ -2313,9 +2307,7 @@ void kernel_vfs_retire_mount_tree(struct kernel_vfs_mount *top)
     __atomic_store_n(&top->namespace_retiring,1,__ATOMIC_RELEASE);
     top->namespace_retirement_next=__atomic_load_n(&retired_mount_trees,__ATOMIC_RELAXED);
     __atomic_store_n(&retired_mount_trees,top,__ATOMIC_RELEASE);
-#if BOAROS_MAX_CPUS == 1
     __atomic_store_n(&kernel_vfs_reap_pending, 1U, __ATOMIC_RELEASE);
-#endif
 }
 struct unmount_entry {
     struct kernel_vfs_mount *mount;
@@ -2703,6 +2695,9 @@ void kernel_vfs_namespace_lock(struct kernel_vfs_mount *mount, struct kernel_loc
 
 static int dentry_acquire(struct kernel_vfs_dentry *);
 static void dentry_release(struct kernel_vfs_dentry **);
+static int dentry_put_nonfinal(struct kernel_vfs_dentry *);
+static int dentry_put_locked(struct kernel_vfs_dentry *);
+static struct kernel_vfs_dentry *dentry_destroy(struct kernel_vfs_dentry *);
 static int path_wrap(struct kernel_vfs_mount *,struct kernel_vfs_dentry *,struct kernel_vfs_path **);
 static int mount_put(struct kernel_vfs_mount *);
 static unsigned path_height(const struct kernel_vfs_dentry *node)
@@ -2803,40 +2798,46 @@ static void dentry_cache_append(struct kernel_vfs_dentry *entry)
 static void dentry_cache_trim_bounded(struct kernel_vfs_instance *instance,size_t keep,size_t budget)
 {
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(&instance->backend_mount));
-    size_t remaining;
-    struct kernel_vfs_path *idle = NULL;
-    {
-        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
-        remaining=instance->dentry_cache_count>keep ? instance->dentry_cache_count-keep : 0;
-        if (!keep) {
-            idle = instance->idle_path;
-            instance->idle_path = NULL;
-        }
-    }
-    if (idle) kernel_heap_release(instance->heap, idle);
-    if (remaining>budget) remaining=budget;
-    /* Cache hits only flag recency. Bound how many second chances each
-     * trim can spend without giving up its eviction target. */
+    size_t remaining = budget;
     unsigned second_chances=8;
-    while (remaining) {
-        struct kernel_vfs_dentry *entry;
+    bool reclaim_idle = !keep;
+    do {
+        enum { TRIM_BATCH = 8 };
+        struct kernel_vfs_dentry *retired[TRIM_BATCH];
+        unsigned retired_count = 0;
+        struct kernel_vfs_path *idle = NULL;
         {
             KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
-            if (instance->dentry_cache_count<=keep) return;
-            entry=instance->dentry_cache_first;
-            if (keep && second_chances &&
-                __atomic_exchange_n(&entry->recently_used,0,__ATOMIC_RELAXED)) {
-                second_chances--;
-                dentry_cache_remove(entry);dentry_cache_append(entry);
-                continue;
+            size_t excess = instance->dentry_cache_count > keep ?
+                instance->dentry_cache_count - keep : 0;
+            if (remaining > excess) remaining = excess;
+            if (reclaim_idle) {
+                idle = instance->idle_path;
+                instance->idle_path = NULL;
+                reclaim_idle = false;
             }
-            dentry_cache_remove(entry);
+            for (unsigned scanned = 0; scanned < TRIM_BATCH && remaining; scanned++) {
+                struct kernel_vfs_dentry *entry = instance->dentry_cache_first;
+                if (keep && second_chances &&
+                    __atomic_exchange_n(&entry->recently_used,0,__ATOMIC_RELAXED)) {
+                    second_chances--;
+                    dentry_cache_remove(entry);
+                    dentry_cache_append(entry);
+                    continue;
+                }
+                dentry_cache_remove(entry);
+                remaining--;
+                if (!dentry_put_nonfinal(entry) && dentry_put_locked(entry))
+                    retired[retired_count++] = entry;
+            }
         }
-        /* Transfer the real cache reference before closing outside protection.
-         * A lookup that already acquired it continues with its own identity. */
-        dentry_release(&entry);
-        remaining--;
-    }
+        if (idle) kernel_heap_release(instance->heap, idle);
+        /* Closing an inode and dropping its parent can acquire other locks. */
+        for (unsigned i = 0; i < retired_count; i++) {
+            struct kernel_vfs_dentry *parent = dentry_destroy(retired[i]);
+            dentry_release(&parent);
+        }
+    } while (remaining);
 }
 
 static void dentry_cache_trim(struct kernel_vfs_instance *instance,size_t keep)
@@ -3910,37 +3911,52 @@ static int dentry_acquire(struct kernel_vfs_dentry *entry)
         if (__atomic_compare_exchange_n(&entry->references,&refs,refs+1,1,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
     }
 }
+static int dentry_put_nonfinal(struct kernel_vfs_dentry *entry)
+{
+    /* An owned non-final reference changes no namespace or cache state. */
+    uint32_t refs=__atomic_load_n(&entry->references,__ATOMIC_ACQUIRE);
+    while (refs>1) {
+        if (__atomic_compare_exchange_n(&entry->references,&refs,refs-1,1,
+            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 1;
+    }
+    return 0;
+}
+/* VFS state is held. Return a retired entry for destruction outside the lock. */
+static int dentry_put_locked(struct kernel_vfs_dentry *entry)
+{
+    if (!entry->references) __builtin_trap();
+    if (entry->parent && entry->index_height) {
+        /* A reader may promote a weak name while holding this lock.
+         * The final decrement and unindex must be indivisible to it. */
+        KERNEL_TASK_LOCK_SCOPE(names,&entry->parent->names_lock);
+        if (__atomic_fetch_sub(&entry->references,1,__ATOMIC_ACQ_REL)!=1) return 0;
+        unregister_path(entry);
+    } else {
+        if (__atomic_fetch_sub(&entry->references,1,__ATOMIC_ACQ_REL)!=1) return 0;
+        /* Anonymous dentries use their parent only for ancestry. */
+        if (entry->previous) unregister_path(entry);
+        else if (!entry->detached) __builtin_trap();
+    }
+    return 1;
+}
+static struct kernel_vfs_dentry *dentry_destroy(struct kernel_vfs_dentry *entry)
+{
+    struct kernel_vfs_dentry *parent=entry->parent;
+    if (kernel_vfs_close(&entry->file)) __builtin_trap();
+    if (entry->name!=entry->initial_name) kernel_heap_release(entry->heap,entry->name);
+    kernel_heap_release(entry->heap,entry);
+    return parent;
+}
 static void dentry_release(struct kernel_vfs_dentry **owner)
 {
     struct kernel_vfs_dentry *entry=*owner;*owner=NULL;
     while (entry) {
-        /* An owned non-final reference changes no namespace or cache state.
-         * Only the last transition competes with weak index lookups. */
-        uint32_t refs=__atomic_load_n(&entry->references,__ATOMIC_ACQUIRE);
-        while (refs>1) {
-            if (__atomic_compare_exchange_n(&entry->references,&refs,refs-1,1,
-                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
-        }
+        if (dentry_put_nonfinal(entry)) return;
         {
             KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
-            if (!entry->references) __builtin_trap();
-            if (entry->parent && entry->index_height) {
-                /* A reader may promote a weak name while holding this lock.
-                 * The final decrement and unindex must be indivisible to it. */
-                KERNEL_TASK_LOCK_SCOPE(names,&entry->parent->names_lock);
-                if (__atomic_fetch_sub(&entry->references,1,__ATOMIC_ACQ_REL)!=1) return;
-                unregister_path(entry);
-            } else {
-                if (__atomic_fetch_sub(&entry->references,1,__ATOMIC_ACQ_REL)!=1) return;
-                /* Anonymous dentries use their parent only for ancestry. */
-                if (entry->previous) unregister_path(entry);
-                else if (!entry->detached) __builtin_trap();
-            }
+            if (!dentry_put_locked(entry)) return;
         }
-        struct kernel_vfs_dentry *parent=entry->parent;
-        if (kernel_vfs_close(&entry->file)) __builtin_trap();
-        if (entry->name!=entry->initial_name) kernel_heap_release(entry->heap,entry->name);
-        kernel_heap_release(entry->heap,entry);entry=parent;
+        entry=dentry_destroy(entry);
     }
 }
 /* A fresh persistent location starts zeroed for index/list insertion.

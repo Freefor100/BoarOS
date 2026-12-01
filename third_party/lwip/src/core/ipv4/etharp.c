@@ -856,7 +856,7 @@ etharp_output(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr)
     netif_addr_idx_t i;
     /* outside local network? if so, this can neither be a global broadcast nor
        a subnet broadcast. */
-    if (netif->boaros_static_routes && boaros_netns_next_hop(netif,ipaddr,&configured_hop)) {
+    if (netif->boaros_route_namespace && boaros_netns_next_hop(netif,ipaddr,&configured_hop)) {
       dst_addr=&configured_hop;
     } else if (!ip4_addr_net_eq(ipaddr, netif_ip4_addr(netif), netif_ip4_netmask(netif)) &&
         !ip4_addr_islinklocal(ipaddr)) {

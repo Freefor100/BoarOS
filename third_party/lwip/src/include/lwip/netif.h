@@ -153,6 +153,7 @@ enum lwip_internal_netif_client_data_index
 #endif /* LWIP_CHECKSUM_CTRL_PER_NETIF */
 
 struct netif;
+struct kernel_net_namespace;
 
 /** MAC Filter Actions, these are passed to a netif's igmp_mac_filter or
  * mld_mac_filter callback function. */
@@ -279,13 +280,14 @@ struct netif {
 #endif
   uint64_t boaros_netns;
   void *boaros_virtual;
-  u8_t boaros_static_routes;
+  struct kernel_net_namespace *boaros_route_namespace;
 
 #if LWIP_IPV4
   /** IP address configuration in network byte order */
   ip_addr_t ip_addr;
   ip_addr_t netmask;
   ip_addr_t gw;
+  u8_t boaros_ip4_prefix;
 #endif /* LWIP_IPV4 */
 #if LWIP_IPV6
   /** Array of IPv6 addresses for this netif. */

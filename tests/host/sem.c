@@ -187,6 +187,37 @@ static int64_t op(int id, struct kernel_sembuf *o, unsigned n)
 }
 static int val(int id, int n) { return (int)ctl(id, n, KERNEL_SEM_GETVAL, 0); }
 static void rm(int id) { assert(!ctl(id, 0, KERNEL_IPC_RMID, 0)); }
+
+static void sparse_wait_index(void)
+{
+    struct sem_set set = {0};
+    struct kernel_sem_request *requests[96];
+    uint64_t affected = member_mask(21);
+    for (unsigned i = 0; i < 96; i++) {
+        struct kernel_sem_request *r = calloc(1, sizeof(*r) + sizeof(*r->ops));
+        assert(r);
+        requests[i] = r;
+        r->set = &set;
+        r->count = 1;
+        r->ops[0].sem_num = i == 47 || i == 95 ? 21 : 9;
+        r->ops[0].sem_op = i == 95 ? 0 : -1;
+        request_members(r);
+        request_append(r);
+    }
+    assert(wait_match_after(set.waiting, 0, affected, 0) == requests[47]);
+    assert(wait_match_after(set.waiting, requests[47]->wait_index.key, affected, 0) == requests[95]);
+    assert(wait_match_after(set.waiting, 0, affected, 1) == requests[95]);
+    request_remove(requests[47]);
+    request_remove(requests[95]);
+    assert(!(wait_members(set.waiting, 0) & affected));
+    for (unsigned i = 0; i < 96; i++) {
+        request_remove(requests[i]);
+        free(requests[i]);
+    }
+    assert(!set.waiting && !set.head && !set.tail);
+    puts("PASS sparse semaphore wake index keeps vector order and removes retired dependencies");
+}
+
 static int waitid;
 static struct kernel_sembuf waitops[3];
 static unsigned waitcount;
@@ -670,6 +701,7 @@ int main(int argc,char **argv)
     undo_share();
     waits();
     wait_dependencies();
+    sparse_wait_index();
     oom();
     remove_exit_race();
     undo_boundaries_and_thread_pid();

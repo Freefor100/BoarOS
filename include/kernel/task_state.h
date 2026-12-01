@@ -19,6 +19,7 @@
 #include <kernel/signal.h>
 #include <kernel/sync.h>
 #include <kernel/task.h>
+#include <kernel/vfs.h>
 #include <kernel/wait_internal.h>
 #include <stdint.h>
 
@@ -338,6 +339,33 @@ static inline uint64_t kernel_signal_has_user_return_work(const struct kernel_ta
         (uint64_t)task->terminate_requested |
         (uint64_t)task->signal_restore_mask |
         (observed & ~__atomic_load_n(&task->signal_blocked, __ATOMIC_RELAXED));
+}
+
+/* The trap still owns this stack and the task's resource handles. A shared
+ * table or address space publishes work on its own record. */
+static inline int kernel_task_user_return_has_work(struct kernel_cpu *cpu)
+{
+    const struct kernel_task *task = cpu->current;
+    if (!task) return 1;
+    uint64_t work = (uint64_t)kernel_cpu_schedule_requested(cpu) |
+        (uint64_t)(task->arch.user_mode != 1U) |
+        (uintptr_t)__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) |
+        (uint64_t)task->rseq.pending | task->set_tid_address |
+        (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, __ATOMIC_ACQUIRE);
+#if BOAROS_USER_SMP
+    work |= task->user_service |
+        __atomic_load_n(&task->user_return_pending, __ATOMIC_ACQUIRE);
+#else
+    work |= kernel_signal_has_user_return_work(task);
+#endif
+#if BOAROS_MAX_CPUS == 1
+    work |= (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, __ATOMIC_ACQUIRE) |
+        (uint64_t)__atomic_load_n(&kernel_mm_retired_sources_pending, __ATOMIC_ACQUIRE);
+    return work != 0;
+#else
+    return work || kernel_files_has_cleanup(&task->files) ||
+        kernel_mm_has_retired_sources(&task->mm);
+#endif
 }
 
 static inline void kernel_task_account_io_return_inline(

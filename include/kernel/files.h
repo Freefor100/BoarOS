@@ -178,9 +178,18 @@ enum kernel_files_status kernel_files_move(
     struct kernel_files *destination,
     struct kernel_files *source);
 
-#if BOAROS_MAX_CPUS == 1
 extern uint32_t kernel_files_cleanup_pending;
-#endif
+
+/* First member of the owned file table record. */
+struct kernel_files_retire_queue {
+    _Atomic(struct kernel_open_file_description *) first;
+};
+static inline int kernel_files_has_cleanup(const struct kernel_files *files)
+{
+    if (files->state != KERNEL_FILES_LIVE) return 0;
+    const struct kernel_files_retire_queue *queue = (const void *)files->record;
+    return __atomic_load_n(&queue->first, __ATOMIC_ACQUIRE) != NULL;
+}
 
 #if defined(__riscv) || defined(__loongarch__)
 static inline int kernel_files_is_live(const struct kernel_files *files)

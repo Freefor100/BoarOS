@@ -99,6 +99,7 @@ struct block_batch_workspace {
         struct kernel_block_span ordered_phase[KERNEL_BLOCK_BATCH_MAX];
     };
     struct kernel_wait_queue done;
+    uint32_t predecessors[KERNEL_BLOCK_BATCH_MAX];
     /* Published descriptors contain the SG addresses and lengths. The same
      * workspace can then hold a capacity registration until wait_finish. */
     union {
@@ -1226,23 +1227,32 @@ static enum kernel_block_status virtio_block_write(void *context, uint64_t offse
 }
 
 
-static int earlier_sector_pending(uint64_t base_bytes, const struct kernel_block_span *spans,
-    const struct batch_transfer *parts, size_t index)
+/* A partial-sector write may keep a read-modify-write owner across two
+ * submissions. Compute its original sector dependencies before admission. */
+static void batch_sector_dependencies(const struct batch_transfer *parts,
+    size_t count, uint32_t *predecessors)
 {
-    uint64_t first = (base_bytes + spans[index].offset) / VIRTIO_BLOCK_SECTOR_SIZE;
-    uint64_t last = (base_bytes + spans[index].offset + spans[index].size - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
-    for (size_t j = 0; j < index; j++) {
-        if (!parts[j].remaining) continue;
-        uint64_t other_first = (base_bytes + spans[j].offset) / VIRTIO_BLOCK_SECTOR_SIZE;
-        uint64_t other_last = (base_bytes + spans[j].offset + spans[j].size - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
-        if (first <= other_last && other_first <= last) return 1;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t earlier = 0;
+        if (parts[i].remaining) {
+            uint64_t first = parts[i].offset / VIRTIO_BLOCK_SECTOR_SIZE;
+            uint64_t last = (parts[i].offset + parts[i].remaining - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
+            for (size_t j = 0; j < i; j++) {
+                if (!parts[j].remaining) continue;
+                uint64_t other_first = parts[j].offset / VIRTIO_BLOCK_SECTOR_SIZE;
+                uint64_t other_last = (parts[j].offset + parts[j].remaining - 1) / VIRTIO_BLOCK_SECTOR_SIZE;
+                if (first <= other_last && other_first <= last)
+                    earlier |= UINT32_C(1) << j;
+            }
+        }
+        predecessors[i] = earlier;
     }
-    return 0;
 }
 
 static void publish_batch_part(struct virtio_block_device *device,
     struct batch_transfer *parts, size_t count, size_t index,
-    int writing, int ordered, unsigned free, struct virtio_descriptor *scratch)
+    int writing, int ordered, unsigned free, struct virtio_descriptor *scratch,
+    const uint32_t *predecessors, uint32_t pending)
 {
     struct batch_transfer *part = &parts[index];
     struct block_request *r = part->request;
@@ -1285,6 +1295,7 @@ static void publish_batch_part(struct virtio_block_device *device,
                 next = candidate->next_ready;
                 if (next >= count || parts[next].offset != offset ||
                     !parts[next].remaining || parts[next].copied || parts[next].request) break;
+                if (predecessors && (predecessors[next] & pending)) break;
                 continue;
             }
             for (next = 0; next < count; next++) {
@@ -1354,6 +1365,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
      * leading span. An RMW owner stays reserved between its two requests. */
     uint32_t ready_mask = 0, remaining_parts = 0, dma_parts = 0, owned = 0;
     uint64_t previous_end = 0;
+    uint32_t *predecessors = workspace->predecessors;
     int ordered_reads = reads != NULL, serialize_sectors = 0;
     bytes_zero(parts, count * sizeof(*parts));
     for (size_t i = 0; !next && i < count; i++) {
@@ -1377,6 +1389,23 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
             if (tail != KERNEL_BLOCK_BATCH_MAX) parts[tail].next_ready = i;
         }
         tail = i;
+    }
+    if (serialize_sectors) batch_sector_dependencies(parts, count, predecessors);
+    if (reads && !ordered_reads) {
+        /* A shuffled batch of disjoint reads still has one physical
+         * successor per span. Keep caller order for overlapping reads. */
+        ready_head = KERNEL_BLOCK_BATCH_MAX;
+        for (uint32_t unread = remaining_parts; unread; unread &= unread - 1)
+            batch_ready_insert(parts, &ready_head, first_descriptor(unread));
+        ordered_reads = 1;
+        previous_end = 0;
+        for (unsigned i = ready_head; i < count; i = parts[i].next_ready) {
+            if (parts[i].offset < previous_end) {
+                ordered_reads = 0;
+                break;
+            }
+            previous_end = parts[i].offset + parts[i].remaining;
+        }
     }
     enum kernel_block_status result = KERNEL_BLOCK_STATUS_OK;
     uint32_t completed_reads = 0;
@@ -1470,7 +1499,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
             candidates &= ~bit;
             struct batch_transfer *part = &parts[i];
             if (writing && result != KERNEL_BLOCK_STATUS_OK) break;
-            if (serialize_sectors && earlier_sector_pending(base_bytes, writes, parts, i)) continue;
+            if (serialize_sectors && (predecessors[i] & remaining_parts)) continue;
             if (!device_live(device)) {
                 if (reads) {
                     reads[i].status = KERNEL_BLOCK_STATUS_IO;
@@ -1491,7 +1520,8 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 part->request->completion = &workspace->done;
                 owned |= bit;
             }
-            publish_batch_part(device, parts, count, i, writing, writing || ordered_reads, free, workspace->segments);
+            publish_batch_part(device, parts, count, i, writing, writing || ordered_reads, free,
+                workspace->segments, serialize_sectors ? predecessors : NULL, remaining_parts);
             published++;
             uint32_t members = part->request->batch_members;
             dma_parts |= members;

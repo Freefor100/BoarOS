@@ -1034,8 +1034,8 @@ ip4_prepend_header(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest
   return ERR_OK;
 }
 
-/* Snapshot under the IP mutex. Keep only unicast, directly reachable peers
- * with fresh ARP entries. ARP probes, loopback and fragmentation use regular
+/* Snapshot under the IP mutex. Keep only unicast next hops with fresh ARP
+ * entries. ARP probes, loopback and fragmentation use regular
  * IP output; the interface remains live until its TCP owners have drained. */
 void
 boaros_ipv4_path_resolve(struct boaros_ipv4_path *path, struct netif *netif,
@@ -1047,11 +1047,17 @@ boaros_ipv4_path_resolve(struct boaros_ipv4_path *path, struct netif *netif,
       !netif_is_up(netif) || !netif_is_link_up(netif) ||
       !ip4_addr_eq(src, netif_ip4_addr(netif)) || ip4_addr_isany(src) ||
       ip4_addr_isany(dst) || ip4_addr_isloopback(dst) || ip4_addr_ismulticast(dst) ||
-      ip4_addr_eq(src, dst) || ip4_addr_isbroadcast(dst, netif) ||
-      !ip4_addr_net_eq(dst, src, netif_ip4_netmask(netif)) ||
-      !boaros_etharp_fresh_neighbor(netif, dst, &path->link_destination)) {
+      ip4_addr_eq(src, dst) || ip4_addr_isbroadcast(dst, netif)) {
     return;
   }
+  ip4_addr_t next_hop;
+  const ip4_addr_t *neighbor = dst;
+  if (netif->boaros_route_namespace && boaros_netns_next_hop(netif, dst, &next_hop)) {
+    neighbor = &next_hop;
+  } else if (!ip4_addr_net_eq(dst, src, netif_ip4_netmask(netif))) {
+    return;
+  }
+  if (!boaros_etharp_fresh_neighbor(netif, neighbor, &path->link_destination)) return;
   /* A learned exception expires independently of ARP. Keep that destination
    * in the serialized path until expiry, so cached headers cannot outlive it. */
   int locked = 0;

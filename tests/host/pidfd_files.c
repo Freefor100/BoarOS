@@ -31,6 +31,8 @@ static int pidfd;
 
 void kernel_mqueue_close_fd(struct kernel_open_file_description *file,struct kernel_task *task)
 { (void)file;(void)task;assert(!"pidfd fixture does not own an mqueue"); }
+void kernel_cgroup_task_depart_locked(struct kernel_cgroup *group)
+{ assert(!group); }
 void *sync_test_cpu(void){return &cpu;}
 void *sync_test_current_task(void){return running;}
 void kernel_cpu_flush_notifications(void){assert(!cpu.outbound);}
@@ -402,9 +404,9 @@ int main(int argc,char **argv)
     }else if(!strcmp(argv[1],"cleanup-owner")){
         limits.values[KERNEL_RLIMIT_NOFILE].current=1;close_source=1;cleanup_failures=1;
         assert(kernel_pidfd_getfd(&caller,pidfd,7,0)==-KERNEL_EMFILE);
-        assert(!cleanup_failures && caller.files.record->cleanup_files);
+        assert(!cleanup_failures && kernel_files_has_cleanup(&caller.files));
         assert(!subject.files.record->statistics.current_open_fds);
-        assert(!kernel_files_drain_file_cleanup(&caller.files) && !caller.files.record->cleanup_files);
+        assert(!kernel_files_drain_file_cleanup(&caller.files) && !kernel_files_has_cleanup(&caller.files));
     }else if(!strcmp(argv[1],"exit"))exit_case();
     else if(!strcmp(argv[1],"reserved-cloexec"))reserved_cloexec_case();
     else if(!strcmp(argv[1],"close-range-unshare"))unshare_case();

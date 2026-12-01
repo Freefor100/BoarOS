@@ -168,31 +168,10 @@ static void expect_bytes(struct kernel_vfs_file *file,const unsigned char *expec
         offset+=chunk;
     }
 }
-static int create_file(struct kernel_vfs_mount *mount,const char *name,uint32_t mode,struct kernel_vfs_file *file)
-{
-    struct lwext4_mount_adapter *adapter=lwext4_instance(mount->private_data);
-    if (adapter->device.fs->jbd_journal) return kernel_vfs_create(mount,name,mode,file);
-    struct kernel_vfs_path *root=NULL;
-    assert(!kernel_vfs_path_root(mount,adapter->instance.heap, &root));
-    const uint32_t types[]={KERNEL_VFS_S_IFREG,KERNEL_VFS_S_IFIFO,KERNEL_VFS_S_IFCHR};
-    for (unsigned i=0;i<sizeof(types)/sizeof(types[0]);i++) {
-        assert(kernel_vfs_mknod_at(root,root,"/nojournal-denied",types[i]|0600,0,0)==-KERNEL_EOPNOTSUPP);
-        struct kernel_vfs_file missing={0};
-        assert(kernel_vfs_open(mount,"/nojournal-denied",&missing)==-KERNEL_ENOENT);
-    }
-    assert(!kernel_vfs_path_release(&root));
-    /* Namespace create+chmod needs an atomic journal group in the VFS backend.
-     * Seed nojournal fixtures through the library, then exercise real VFS I/O. */
-    char path[96]; snprintf(path,sizeof(path),"%s%s",adapter->mount_point,name+1);
-    ext4_file seeded;
-    int result=ext4_fopen(&seeded,path,"w+");
-    if (!result) result=ext4_fclose(&seeded);
-    return result ? -result : kernel_vfs_open(mount,name,file);
-}
 static void basic_ranges(struct kernel_page_cache *cache,struct kernel_vfs_mount *mount)
 {
     struct kernel_vfs_file file={0};
-    int created=create_file(mount,"/ranges",0600,&file);
+    int created=kernel_vfs_create(mount,"/ranges",0600,&file);
     if (created) fprintf(stderr,"create ranges error=%d\n",created);
     assert(!created);
     size_t block=kernel_vfs_file_node(&file)->instance->writeback_block_size;
@@ -217,12 +196,12 @@ static void basic_ranges(struct kernel_page_cache *cache,struct kernel_vfs_mount
     assert(!kernel_vfs_fallocate(&file,1,3*block,3*block));
     assert(mapped(&file,3).unwritten && !mapped(&file,4).unwritten && mapped(&file,5).unwritten);
     assert(!kernel_vfs_close(&file));
-    assert(!create_file(mount,"/mixed",0600,&file));
+    assert(!kernel_vfs_create(mount,"/mixed",0600,&file));
     assert(!kernel_vfs_pwrite(&file,0,&marker,1,&done) && done==1);
     assert(!kernel_vfs_fallocate(&file,1,block,block));
     assert(!mapped(&file,0).unwritten && mapped(&file,0).count==1 && mapped(&file,1).unwritten);
     assert(!kernel_vfs_close(&file));
-    assert(!create_file(mount,"/punch",0600,&file));
+    assert(!kernel_vfs_create(mount,"/punch",0600,&file));
     size_t length=4*BOAROS_PAGE_SIZE+117;
     unsigned char *expected=malloc(length); assert(expected);
     for (size_t i=0;i<length;i++) expected[i]=(unsigned char)(i*37+(i>>9));
@@ -248,7 +227,7 @@ static void basic_ranges(struct kernel_page_cache *cache,struct kernel_vfs_mount
     assert(kernel_vfs_fallocate(&file,8,0,1)==-KERNEL_EOPNOTSUPP);
     assert(kernel_vfs_fallocate(&file,2,0,1)==-KERNEL_EOPNOTSUPP);
     free(expected); assert(!kernel_vfs_close(&file));
-    assert(!create_file(mount,"/unlinked-reservation",0600,&file));
+    assert(!kernel_vfs_create(mount,"/unlinked-reservation",0600,&file));
     assert(!kernel_vfs_fallocate(&file,1,block,8*block) && allocated(&file)==8*block/512);
     assert(!kernel_vfs_ftruncate(&file,0) && !allocated(&file));
     assert(!kernel_vfs_fallocate(&file,1,0,block));
@@ -265,7 +244,7 @@ static void zero_range(struct kernel_vfs_mount *mount)
 {
     const unsigned zero = KERNEL_VFS_FALLOC_ZERO_RANGE;
     struct kernel_vfs_file file = {0};
-    assert(!create_file(mount,"/zero-range",0600,&file));
+    assert(!kernel_vfs_create(mount,"/zero-range",0600,&file));
     size_t block = kernel_vfs_file_node(&file)->instance->writeback_block_size;
     size_t length = 6*block, done;
     unsigned char *expected = calloc(1,length);
@@ -320,7 +299,7 @@ static void zero_range(struct kernel_vfs_mount *mount)
 
 static void rollback_ranges(struct kernel_vfs_mount *mount)
 {
-    struct kernel_vfs_file file={0}; assert(!create_file(mount,"/rollback",0600,&file));
+    struct kernel_vfs_file file={0}; assert(!kernel_vfs_create(mount,"/rollback",0600,&file));
     size_t block=kernel_vfs_file_node(&file)->instance->writeback_block_size,done;
     unsigned char marker=0x8e;
     assert(!kernel_vfs_pwrite(&file,4*block+7,&marker,1,&done) && done==1);
@@ -374,7 +353,7 @@ static void pending_truncate(struct kernel_vfs_mount *mount)
 }
 static void nonjournal_failure(struct kernel_vfs_mount *mount)
 {
-    struct kernel_vfs_file file={0}; assert(!create_file(mount,"/nonjournal-space",0600,&file));
+    struct kernel_vfs_file file={0}; assert(!kernel_vfs_create(mount,"/nonjournal-space",0600,&file));
     struct kernel_vfs_statfs before,after;
     assert(!kernel_vfs_mount_statfs(mount,&before));
     assert(kernel_vfs_fallocate(&file,1,0,64*1024*1024)==-KERNEL_ENOSPC);
@@ -403,8 +382,8 @@ static void reserved_write_full(struct kernel_page_cache *cache,struct kernel_vf
     unsigned count,int middle,int grouped,int fail_zero)
 {
     struct kernel_vfs_file victim={0},filler={0},last={0};
-    assert(!create_file(mount,"/reserved-full",0600,&victim));
-    assert(!create_file(mount,"/filler",0600,&filler) && !create_file(mount,"/last-block",0600,&last));
+    assert(!kernel_vfs_create(mount,"/reserved-full",0600,&victim));
+    assert(!kernel_vfs_create(mount,"/filler",0600,&filler) && !kernel_vfs_create(mount,"/last-block",0600,&last));
     size_t block=kernel_vfs_file_node(&victim)->instance->writeback_block_size,done;
     unsigned second=middle?count-1:2;
     assert(!kernel_vfs_fallocate(&victim,0,0,count*block));
@@ -454,8 +433,8 @@ static void reserved_abort_reuse(struct kernel_page_cache *cache,struct kernel_v
     struct lwext4_mount_adapter *adapter=lwext4_instance(mount->private_data);
     assert(adapter->device.fs->jbd_journal && !adapter->device.fs->jbd_journal->grouped);
     struct kernel_vfs_file victim={0},filler={0},last={0};
-    assert(!create_file(mount,"/abort-reuse",0600,&victim));
-    assert(!create_file(mount,"/filler",0600,&filler) && !create_file(mount,"/last-block",0600,&last));
+    assert(!kernel_vfs_create(mount,"/abort-reuse",0600,&victim));
+    assert(!kernel_vfs_create(mount,"/filler",0600,&filler) && !kernel_vfs_create(mount,"/last-block",0600,&last));
     size_t block=adapter->device.lg_bsize,length=16*block,done;
     unsigned char *expected=malloc(length); assert(expected); memset(expected,0x5e,length);
     assert(!kernel_vfs_pwrite(&victim,0,expected,length,&done) && done==length);
@@ -500,9 +479,9 @@ static void delayed_extent_growth(struct kernel_page_cache *cache,struct kernel_
     size_t block=fs->bdev->lg_bsize,done;
     unsigned char bytes[4096];memset(bytes,0x63,block);
     uint64_t observed=0;
-    assert(!create_file(mount,"/extent-growth",0600,&file));
-    assert(!create_file(mount,"/pending-space",0600,&filler));
-    assert(!create_file(mount,"/last-space",0600,&tail));
+    assert(!kernel_vfs_create(mount,"/extent-growth",0600,&file));
+    assert(!kernel_vfs_create(mount,"/pending-space",0600,&filler));
+    assert(!kernel_vfs_create(mount,"/last-space",0600,&tail));
     for (unsigned i=0;i<4;i++) {
         assert(!kernel_vfs_pwrite(&file,2*i*block,bytes,block,&done) && done==block);
         assert(!kernel_vfs_sync(&file,0,&observed));
@@ -555,7 +534,7 @@ static void delayed_extent_growth(struct kernel_page_cache *cache,struct kernel_
 static void delayed_allocation(struct kernel_page_cache *cache, struct kernel_vfs_mount *mount)
 {
     struct kernel_vfs_file file={0};
-    assert(!create_file(mount,"/delayed",0600,&file));
+    assert(!kernel_vfs_create(mount,"/delayed",0600,&file));
     struct ext4_fs *fs=lwext4_instance(mount->private_data)->device.fs;
     size_t block=kernel_vfs_file_node(&file)->instance->writeback_block_size;
     uint64_t baseline=fs->delayed_blocks;
@@ -633,6 +612,18 @@ static void delayed_allocation(struct kernel_page_cache *cache, struct kernel_vf
         assert(fs->delayed_blocks==baseline);
         assert(!ext4_file_reserve_write(raw,start,2*block,&ready,&cross) && ready==2*block);
         ext4_file_accept_reservation(raw,&cross,start,start+block);
+        ext4_file_finish_reservation(raw,&cross,start,start);
+        assert(fs->delayed_blocks==baseline+2);
+        /* Overwriting the accepted prefix crosses two chunks without
+         * allocating or borrowing another ticket. Extending it reserves
+         * only the chunk containing bytes beyond that prefix. */
+        fail_reservation_allocation=1;
+        assert(!ext4_file_reserve_write(raw,start,block,&ready,&cross) &&
+               ready==block && !cross.owner && !cross.next);
+        assert(!ext4_file_reserve_write(raw,start,2*block,&ready,&cross) &&
+               ready==2*block && cross.owner && !cross.next);
+        assert(fail_reservation_allocation==1 && fs->delayed_blocks==baseline+3);
+        fail_reservation_allocation=0;
         ext4_file_finish_reservation(raw,&cross,start,start);
         assert(fs->delayed_blocks==baseline+2);
         ext4_file_release_reservations(raw,0);
@@ -719,8 +710,8 @@ static void delayed_allocation(struct kernel_page_cache *cache, struct kernel_vf
     /* The old preparation stays alive while fallocate turns a nearby hole
      * into an unwritten mapping. Covering that mapping must work at zero quota. */
     struct kernel_vfs_file filler={0},tail={0};
-    assert(!create_file(mount,"/delalloc-full-quota",0600,&filler));
-    assert(!create_file(mount,"/delalloc-last-space",0600,&tail));
+    assert(!kernel_vfs_create(mount,"/delalloc-full-quota",0600,&filler));
+    assert(!kernel_vfs_create(mount,"/delalloc-last-space",0600,&tail));
     struct file_write_reservation held={0},full={0};
     {
         KERNEL_LOCK_SCOPE(io);kernel_vfs_node_lock(kernel_vfs_file_node(&file),&io,1);
@@ -777,8 +768,8 @@ static void admission_legacy(struct kernel_vfs_mount *mount,struct kernel_vfs_fi
 static void admission_prefix(struct kernel_page_cache *cache,struct kernel_vfs_mount *mount,int legacy)
 {
     struct kernel_vfs_file target={0},filler={0},last={0},spare={0};
-    assert(!create_file(mount,"/prefix",0600,&target) && !create_file(mount,"/filler",0600,&filler) &&
-        !create_file(mount,"/last",0600,&last) && !create_file(mount,"/spare",0600,&spare));
+    assert(!kernel_vfs_create(mount,"/prefix",0600,&target) && !kernel_vfs_create(mount,"/filler",0600,&filler) &&
+        !kernel_vfs_create(mount,"/last",0600,&last) && !kernel_vfs_create(mount,"/spare",0600,&spare));
     if (legacy) admission_legacy(mount,&target);
     size_t block=kernel_vfs_file_node(&target)->instance->writeback_block_size;
     assert(!kernel_vfs_fallocate(&last,0,0,2*block));
@@ -812,9 +803,9 @@ static void admission_full(struct kernel_page_cache *cache,struct kernel_vfs_mou
 {
     struct admission_fill fill={0};
     struct kernel_vfs_file spare={0};
-    assert(!create_file(mount,"/accepted-a",0600,&fill.files[0]) &&
-        !create_file(mount,"/accepted-b",0600,&fill.files[1]) &&
-        !create_file(mount,"/sync-spare",0600,&spare));
+    assert(!kernel_vfs_create(mount,"/accepted-a",0600,&fill.files[0]) &&
+        !kernel_vfs_create(mount,"/accepted-b",0600,&fill.files[1]) &&
+        !kernel_vfs_create(mount,"/sync-spare",0600,&spare));
     if (legacy) admission_legacy(mount,&fill.files[1]);
     size_t block=kernel_vfs_file_node(&spare)->instance->writeback_block_size;
     assert(!kernel_vfs_fallocate(&spare,0,0,64*block));
@@ -955,7 +946,7 @@ static void namespace_pressure(struct kernel_page_cache *cache,struct kernel_vfs
     for (unsigned index=0;index<(direct?1:48);index++) {
         char name[32];snprintf(name,sizeof(name),"/namespace-%u",index);
         struct kernel_vfs_file file={0};
-        int error=create_file(mount,name,0600,&file);
+        int error=kernel_vfs_create(mount,name,0600,&file);
         fprintf(stderr,"namespace index=%u create=%d free=%llu\n",index,error,
             (unsigned long long)physical_page_available(cache->allocator));
         assert(!error);
@@ -1073,8 +1064,8 @@ static void namespace_budget(struct kernel_vfs_mount *mount)
     struct kernel_vfs_file source={0},victim={0},removed={0},directory={0};
     assert(!kernel_vfs_mkdir(mount,"/budget-left",0700) && !kernel_vfs_mkdir(mount,"/budget-right",0700) &&
         !kernel_vfs_mkdir(mount,"/budget-empty",0700));
-    assert(!create_file(mount,"/budget-left/source",0600,&source) && !create_file(mount,"/budget-right/victim",0600,&victim) &&
-        !create_file(mount,"/budget-unlink",0600,&removed) && !kernel_vfs_open(mount,"/budget-empty",&directory));
+    assert(!kernel_vfs_create(mount,"/budget-left/source",0600,&source) && !kernel_vfs_create(mount,"/budget-right/victim",0600,&victim) &&
+        !kernel_vfs_create(mount,"/budget-unlink",0600,&removed) && !kernel_vfs_open(mount,"/budget-empty",&directory));
     unsigned char padding[48]={1};uint32_t capability[5]={0x02000000,1,0,0,0};
     struct ext4_inode owner_inode;ext4_file *owner=lwext4_node_file(kernel_vfs_file_node(&source));
     assert(!ext4_file_setxattr(owner,"user.padding",12,padding,sizeof(padding),0) &&
@@ -1097,7 +1088,7 @@ static void namespace_budget(struct kernel_vfs_mount *mount)
         metadata_probe=1;metadata_open_calls=0;metadata_failed_step=NULL;
         struct kernel_vfs_file file={0};int result;
         switch (operation) {
-        case 0:result=create_file(mount,"/budget-created",0640,&file);break;
+        case 0:result=kernel_vfs_create(mount,"/budget-created",0640,&file);break;
         case 1:result=kernel_vfs_mkdir(mount,"/budget-created-dir",0710);break;
         case 2:result=kernel_vfs_mknod_at(root,root,"/budget-created-fifo",KERNEL_VFS_S_IFIFO|0620,0,0);break;
         case 3:result=kernel_vfs_rename_at(root,root,root,"/budget-left/source","/budget-right/victim",0);break;
@@ -1146,7 +1137,7 @@ static void namespace_budget(struct kernel_vfs_mount *mount)
     metadata_limit(journal,block);
     uint64_t before=jbd_memory_budget_failures(journal),checkpoint=journal->checkpoint_sequence;
     struct kernel_vfs_file absent={0};metadata_open_calls=0;metadata_probe=1;
-    int result=create_file(mount,"/budget-too-large",0600,&absent);metadata_probe=0;
+    int result=kernel_vfs_create(mount,"/budget-too-large",0600,&absent);metadata_probe=0;
     fprintf(stderr,"metadata no older owner: result=%d attempts=%u failures=%llu\n",result,metadata_open_calls,(unsigned long long)(jbd_memory_budget_failures(journal)-before));
     assert(result==-KERNEL_ENOMEM && metadata_open_calls==1 && jbd_memory_budget_failures(journal)>before && journal->checkpoint_sequence==checkpoint);
     jbd_memory_set_limit(journal,4*1024*1024);assert(!ext4_journal_group_drain(adapter->mount_point));
@@ -1196,7 +1187,7 @@ static void *punch_during_writeback(void *unused)
 }
 static void active_writeback(struct kernel_vfs_mount *mount)
 {
-    struct kernel_vfs_file file={0}; assert(!create_file(mount,"/parallel",0600,&file));
+    struct kernel_vfs_file file={0}; assert(!kernel_vfs_create(mount,"/parallel",0600,&file));
     size_t length=4*BOAROS_PAGE_SIZE,done;
     unsigned char *expected=malloc(length); assert(expected); memset(expected,0x9b,length);
     assert(!kernel_vfs_pwrite(&file,0,expected,length,&done) && done==length);
@@ -1239,7 +1230,7 @@ static void *orphan_last_close(void *argument)
 static void unlink_during_writeback(struct kernel_page_cache *cache,struct kernel_vfs_mount *mount)
 {
     struct kernel_vfs_file file={0};size_t done;
-    assert(!create_file(mount,"/unlink-active",0600,&file));
+    assert(!kernel_vfs_create(mount,"/unlink-active",0600,&file));
     unsigned char bytes[4096];memset(bytes,0x76,sizeof(bytes));
     assert(!kernel_vfs_pwrite(&file,0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
     assert(!kernel_vfs_unlink(mount,"/unlink-active"));
@@ -1257,7 +1248,7 @@ static void unlink_during_writeback(struct kernel_page_cache *cache,struct kerne
     assert(!pthread_join(writer,NULL) && !pthread_join(closer,NULL));
     assert(orphan_close_done && !request.node);
     cache_test_attach(0);
-    assert(!create_file(mount,"/unlink-active",0600,&file));
+    assert(!kernel_vfs_create(mount,"/unlink-active",0600,&file));
     memset(bytes,0x29,sizeof(bytes));
     assert(!kernel_vfs_pwrite(&file,0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
     uint64_t error=0;assert(!kernel_vfs_sync(&file,0,&error));expect_bytes(&file,bytes,sizeof(bytes));
@@ -1304,7 +1295,7 @@ static void admission_fault(struct kernel_page_cache *cache,struct kernel_heap *
     assert(!arch_mmu_user_space_init(&space,pages,&kernel) && !kernel_mm_create(&mm,&space) && !kernel_mm_vma_enable(&mm,heap));
     assert(!kernel_mm_context(&mm,&mm_test_context) && !kernel_mm_brk_initialize(&mm,0x10000,0x20000));
     for (unsigned legacy=0;legacy<2;legacy++) {
-        struct kernel_vfs_file file={0};assert(!create_file(mount,legacy?"/fault-legacy":"/fault-extents",0600,&file));
+        struct kernel_vfs_file file={0};assert(!kernel_vfs_create(mount,legacy?"/fault-legacy":"/fault-extents",0600,&file));
         if (legacy) admission_legacy(mount,&file);
         struct kernel_uaccess_iovec source={.base=0x900000,.length=BOAROS_PAGE_SIZE};
         struct kernel_vfs_user_write_result result;
@@ -1322,7 +1313,7 @@ static void admission_fault(struct kernel_page_cache *cache,struct kernel_heap *
     }
     for (unsigned cleanup=0;cleanup<3;cleanup++) {
         const char *name=cleanup==2?"/fault-close":cleanup?"/fault-unlink":"/fault-truncate";
-        struct kernel_vfs_file file={0}; assert(!create_file(mount,name,0600,&file));admission_legacy(mount,&file);
+        struct kernel_vfs_file file={0}; assert(!kernel_vfs_create(mount,name,0600,&file));admission_legacy(mount,&file);
         struct kernel_vfs_statfs before,after;assert(!kernel_vfs_mount_statfs(mount,&before));
         struct kernel_uaccess_iovec source={.base=0x900000,.length=BOAROS_PAGE_SIZE};
         struct kernel_vfs_user_write_result result; fail_complete=1;
@@ -1335,7 +1326,7 @@ static void admission_fault(struct kernel_page_cache *cache,struct kernel_heap *
         if (cleanup!=2) assert(after.free_blocks==before.free_blocks);
     }
     {
-        struct kernel_vfs_file file={0}; assert(!create_file(mount,"/legacy-wb-error",0600,&file));admission_legacy(mount,&file);
+        struct kernel_vfs_file file={0}; assert(!kernel_vfs_create(mount,"/legacy-wb-error",0600,&file));admission_legacy(mount,&file);
         unsigned char bytes[BOAROS_PAGE_SIZE];memset(bytes,0x59,sizeof(bytes));size_t done;
         write_error=1;
         assert(!kernel_vfs_pwrite(&file,0,bytes,sizeof(bytes),&done) && done==sizeof(bytes) && !write_error);
@@ -1363,8 +1354,8 @@ static void admission_mmap(struct kernel_page_cache *cache,struct kernel_heap *h
     struct physical_page_allocator *pages,struct kernel_vfs_mount *mount)
 {
     struct kernel_vfs_file created={0},filler={0},last={0},spare={0};
-    assert(!create_file(mount,"/mmap-full",0600,&created) && !kernel_vfs_ftruncate(&created,BOAROS_PAGE_SIZE) && !kernel_vfs_close(&created));
-    assert(!create_file(mount,"/fill",0600,&filler) && !create_file(mount,"/last",0600,&last) && !create_file(mount,"/spare",0600,&spare));
+    assert(!kernel_vfs_create(mount,"/mmap-full",0600,&created) && !kernel_vfs_ftruncate(&created,BOAROS_PAGE_SIZE) && !kernel_vfs_close(&created));
+    assert(!kernel_vfs_create(mount,"/fill",0600,&filler) && !kernel_vfs_create(mount,"/last",0600,&last) && !kernel_vfs_create(mount,"/spare",0600,&spare));
     size_t block=kernel_vfs_file_node(&filler)->instance->writeback_block_size;
     int partial=BOAROS_PAGE_SIZE>block;
     if (partial) assert(!kernel_vfs_fallocate(&last,0,0,block));
@@ -1452,7 +1443,7 @@ static void inode_attributes(struct kernel_heap *heap,struct physical_page_alloc
 {
     struct kernel_vfs_file created={0};
     assert(!(memory ? kernel_vfs_create(mount,"/attr",0600,&created) :
-        create_file(mount,"/attr",0600,&created)));
+        kernel_vfs_create(mount,"/attr",0600,&created)));
     assert(!kernel_vfs_close(&created));
     struct kernel_open_file_description *file=NULL;
     int error;
@@ -1554,7 +1545,7 @@ static void mmap_ranges(struct kernel_page_cache *cache,struct kernel_heap *heap
     assert(!arch_mmu_user_space_init(&space,pages,&kernel) && !kernel_mm_create(&mm,&space) && !kernel_mm_vma_enable(&mm,heap));
     assert(!kernel_mm_context(&mm,&mm_test_context) && !kernel_mm_brk_initialize(&mm,0x10000,0x20000));
     struct kernel_vfs_file created={0};
-    assert(!create_file(mount,"/mmap-hole",0600,&created) && !kernel_vfs_close(&created));
+    assert(!kernel_vfs_create(mount,"/mmap-hole",0600,&created) && !kernel_vfs_close(&created));
     struct kernel_open_file_description *file=0; int error;
     assert(!kernel_open_file_create(heap,mount,"/mmap-hole",&file,&error) && !error); file->open_flags=2;
     size_t length=2*BOAROS_PAGE_SIZE,done;

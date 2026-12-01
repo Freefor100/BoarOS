@@ -155,8 +155,8 @@ void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *
     accounting_write_begin(cpu);
     account_time(cpu,now);
     /* task保存已结束执行片段的纳秒值；本CPU的硬件tick只在查询/交接换算。 */
-    previous->usage.user_ns+=kernel_time_ticks_to_ns(accounting_user_ticks(cpu));
-    previous->usage.kernel_ns+=kernel_time_ticks_to_ns(cpu->accounting_kernel_ticks);
+    accounting_add(&previous->usage.user_ns, kernel_time_ticks_to_ns(accounting_user_ticks(cpu)));
+    accounting_add(&previous->usage.kernel_ns, kernel_time_ticks_to_ns(cpu->accounting_kernel_ticks));
     accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_USER], cpu->accounting_user_ticks);
     accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_NICE], cpu->accounting_nice_ticks);
     accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_SYSTEM], cpu->accounting_kernel_ticks);
@@ -165,18 +165,18 @@ void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *
     if(!previous->idle)scheduler_fair_account(previous,previous->usage.user_ns+previous->usage.kernel_ns);
     __atomic_store_n(&cpu->accounting_user_ticks,0,__ATOMIC_RELAXED);
     __atomic_store_n(&cpu->accounting_kernel_ticks,0,__ATOMIC_RELAXED);
-    accounting_write_end(cpu);
     /* current已发布next，旧栈借用覆盖previous，真正切栈前才转移owner。 */
     if (previous->arch.user_mode) {
         if (previous->state==KERNEL_THREAD_STATE_BLOCKED || previous->state==KERNEL_THREAD_STATE_STOPPED ||
-            previous->state==KERNEL_THREAD_STATE_EXITED) previous->usage.voluntary++;
-        else previous->usage.involuntary++;
+            previous->state==KERNEL_THREAD_STATE_EXITED) accounting_add(&previous->usage.voluntary, 1);
+        else accounting_add(&previous->usage.involuntary, 1);
     }
     /* PERF_COUNT_SW_CPU_CLOCK includes the whole dispatched interval. User
      * and system time above deliberately exclude interrupt handling. */
-    previous->scheduled_ticks+=now-cpu->accounting_dispatch_ticks;
+    accounting_add(&previous->scheduled_ticks, now-cpu->accounting_dispatch_ticks);
     cpu->accounting_dispatch_ticks=now;
     cpu->accounting_owner=next;
+    accounting_write_end(cpu);
 }
 
 int kernel_task_perf_clock_authorize(const struct kernel_task *caller,
@@ -191,49 +191,95 @@ int kernel_task_perf_clock_authorize(const struct kernel_task *caller,
         ? 0 : -KERNEL_EACCES;
 }
 
-uint64_t kernel_task_scheduled_ns(const struct kernel_task *task)
+/* A task's last CPU retains its accounting owner through the old-stack
+ * handoff. The task cannot next execute elsewhere until that handoff settles
+ * the previous interval. Use only that CPU's queue for the active interval. */
+static struct kernel_cpu *task_accounting_cpu(const struct kernel_task *task,
+                                             struct kernel_raw_guard *guard)
 {
-    /* The context switch publishes the dispatch timestamp and owner under
-     * the same protection. The hardware clock advances between switches. */
-    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    KERNEL_RUN_SET(runs);
-    uint64_t elapsed=task->scheduled_ticks;
-    for (struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next) {
-        if (cpu->accounting_owner!=task) continue;
-        elapsed+=accounting_counter()-cpu->accounting_dispatch_ticks;
-        break;
+#if BOAROS_USER_SMP
+    for (;;) {
+        struct kernel_cpu *cpu = __atomic_load_n(&task->cpu, __ATOMIC_ACQUIRE);
+        if (!cpu || cpu == kernel_cpu_current()) return cpu;
+        struct kernel_raw_lock *lock = kernel_run_lock(cpu);
+        if (!kernel_raw_lock_owned(lock)) kernel_raw_lock_acquire(lock, guard);
+        if (cpu == __atomic_load_n(&task->cpu, __ATOMIC_ACQUIRE)) return cpu;
+        if (guard->lock) kernel_raw_lock_release(guard);
     }
-    return kernel_time_ticks_to_ns(elapsed);
+#else
+    (void)guard;
+    return task->cpu;
+#endif
 }
 
-void scheduler_task_cpu_time_locked(const struct kernel_task *task,uint64_t *user,uint64_t *system)
+static inline int task_accounting_stayed(const struct kernel_task *task,
+                                         const struct kernel_cpu *cpu)
 {
-    KERNEL_RUN_SET(runs);
-    for (struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next) {
-        if (cpu->accounting_owner!=task || task->idle || task==cpu->idle) continue;
-        for (;;) {
-#if BOAROS_MAX_CPUS > 1
-            uint64_t sequence=__atomic_load_n(&cpu->accounting_sequence,__ATOMIC_ACQUIRE);
-            if (sequence&1U) continue;
+#if BOAROS_USER_SMP
+    /* A reader seeing a newly settled interval also sees the destination
+     * CPU published before accounting_write_begin() on that CPU. */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return cpu == __atomic_load_n(&task->cpu, __ATOMIC_RELAXED);
+#else
+    (void)task;
+    (void)cpu;
+    return 1;
 #endif
-            uint64_t u=accounting_user_ticks(cpu);
-            uint64_t k=__atomic_load_n(&cpu->accounting_kernel_ticks,__ATOMIC_RELAXED);
-            uint64_t started=__atomic_load_n(&cpu->accounting_started_ticks,__ATOMIC_RELAXED);
-            uint32_t mode=__atomic_load_n(&task->accounting_mode,__ATOMIC_RELAXED);
-            uint64_t now=accounting_counter();
+}
+
+uint64_t kernel_task_scheduled_ns(const struct kernel_task *task)
+{
+    KERNEL_RAW_SCOPE(domain, &kernel_wait_domain);
+    for (;;) {
+        struct kernel_raw_guard owner __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+        const struct kernel_cpu *cpu = task_accounting_cpu(task, &owner);
+        uint64_t elapsed = __atomic_load_n(&task->scheduled_ticks, __ATOMIC_RELAXED);
+        /* Only the protected switch writer changes owner and dispatch time. */
+        if (cpu && cpu->accounting_owner == task)
+            elapsed += accounting_counter() - cpu->accounting_dispatch_ticks;
+        if (task_accounting_stayed(task, cpu)) return kernel_time_ticks_to_ns(elapsed);
+    }
+}
+
+static void task_cpu_time(const struct kernel_task *task, const struct kernel_cpu *cpu,
+                         uint64_t *user, uint64_t *system)
+{
+    for (;;) {
+#if BOAROS_MAX_CPUS > 1
+        uint64_t sequence = cpu ? __atomic_load_n(&cpu->accounting_sequence, __ATOMIC_ACQUIRE) : 0;
+        if (sequence & 1U) continue;
+#endif
+        uint64_t u = __atomic_load_n(&task->usage.user_ns, __ATOMIC_RELAXED);
+        uint64_t k = __atomic_load_n(&task->usage.kernel_ns, __ATOMIC_RELAXED);
+        if (cpu && cpu->accounting_owner == task && !task->idle && task != cpu->idle) {
+            uint64_t user_ticks = accounting_user_ticks(cpu);
+            uint64_t system_ticks = __atomic_load_n(&cpu->accounting_kernel_ticks, __ATOMIC_RELAXED);
+            uint64_t started = __atomic_load_n(&cpu->accounting_started_ticks, __ATOMIC_RELAXED);
+            uint32_t mode = __atomic_load_n(&task->accounting_mode, __ATOMIC_RELAXED);
+            uint64_t now = accounting_counter();
 #if BOAROS_MAX_CPUS > 1
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (sequence!=__atomic_load_n(&cpu->accounting_sequence,__ATOMIC_RELAXED)) continue;
+            if (sequence != __atomic_load_n(&cpu->accounting_sequence, __ATOMIC_RELAXED)) continue;
 #endif
-            if (now<started) __builtin_trap();
-            uint64_t elapsed=now-started;
-            *user=task->usage.user_ns+kernel_time_ticks_to_ns(u+(accounting_user_mode(mode) ? elapsed : 0));
-            *system=task->usage.kernel_ns+kernel_time_ticks_to_ns(k+(mode==ACCOUNT_KERNEL ? elapsed : 0));
-            return;
+            if (now < started) __builtin_trap();
+            uint64_t elapsed = now - started;
+            u += kernel_time_ticks_to_ns(user_ticks + (accounting_user_mode(mode) ? elapsed : 0));
+            k += kernel_time_ticks_to_ns(system_ticks + (mode == ACCOUNT_KERNEL ? elapsed : 0));
         }
+        *user = u;
+        *system = k;
+        return;
     }
-    *user=__atomic_load_n(&task->usage.user_ns,__ATOMIC_RELAXED);
-    *system=__atomic_load_n(&task->usage.kernel_ns,__ATOMIC_RELAXED);
+}
+
+void scheduler_task_cpu_time_locked(const struct kernel_task *task, uint64_t *user, uint64_t *system)
+{
+    for (;;) {
+        struct kernel_raw_guard owner __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+        const struct kernel_cpu *cpu = task_accounting_cpu(task, &owner);
+        task_cpu_time(task, cpu, user, system);
+        if (task_accounting_stayed(task, cpu)) return;
+    }
 }
 void kernel_cpu_account_user_trap_begin(void)
 {
@@ -399,21 +445,26 @@ void scheduler_usage_add(struct kernel_task_usage *to, const struct kernel_task_
 
 void scheduler_usage_thread_locked(const struct kernel_task *task, struct kernel_task_usage *usage)
 {
-    KERNEL_RUN_SET(runs);
-    *usage = (struct kernel_task_usage){
-        .minor_faults = __atomic_load_n(&task->usage.minor_faults, __ATOMIC_RELAXED),
-        .major_faults = __atomic_load_n(&task->usage.major_faults, __ATOMIC_RELAXED),
-        .read_bytes = __atomic_load_n(&task->usage.read_bytes, __ATOMIC_RELAXED),
-        .write_bytes = __atomic_load_n(&task->usage.write_bytes, __ATOMIC_RELAXED),
-        .rchar = __atomic_load_n(&task->usage.rchar, __ATOMIC_RELAXED),
-        .wchar = __atomic_load_n(&task->usage.wchar, __ATOMIC_RELAXED),
-        .syscr = __atomic_load_n(&task->usage.syscr, __ATOMIC_RELAXED),
-        .syscw = __atomic_load_n(&task->usage.syscw, __ATOMIC_RELAXED),
-        .cancelled_write_bytes = __atomic_load_n(&task->usage.cancelled_write_bytes, __ATOMIC_RELAXED),
-        .maxrss_pages = task->usage.maxrss_pages,
-        .voluntary = task->usage.voluntary, .involuntary = task->usage.involuntary,
-    };
-    scheduler_task_cpu_time_locked(task, &usage->user_ns, &usage->kernel_ns);
+    for (;;) {
+        struct kernel_raw_guard owner __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+        const struct kernel_cpu *cpu = task_accounting_cpu(task, &owner);
+        *usage = (struct kernel_task_usage){
+            .minor_faults = __atomic_load_n(&task->usage.minor_faults, __ATOMIC_RELAXED),
+            .major_faults = __atomic_load_n(&task->usage.major_faults, __ATOMIC_RELAXED),
+            .read_bytes = __atomic_load_n(&task->usage.read_bytes, __ATOMIC_RELAXED),
+            .write_bytes = __atomic_load_n(&task->usage.write_bytes, __ATOMIC_RELAXED),
+            .rchar = __atomic_load_n(&task->usage.rchar, __ATOMIC_RELAXED),
+            .wchar = __atomic_load_n(&task->usage.wchar, __ATOMIC_RELAXED),
+            .syscr = __atomic_load_n(&task->usage.syscr, __ATOMIC_RELAXED),
+            .syscw = __atomic_load_n(&task->usage.syscw, __ATOMIC_RELAXED),
+            .cancelled_write_bytes = __atomic_load_n(&task->usage.cancelled_write_bytes, __ATOMIC_RELAXED),
+            .maxrss_pages = task->usage.maxrss_pages,
+            .voluntary = __atomic_load_n(&task->usage.voluntary, __ATOMIC_RELAXED),
+            .involuntary = __atomic_load_n(&task->usage.involuntary, __ATOMIC_RELAXED),
+        };
+        task_cpu_time(task, cpu, &usage->user_ns, &usage->kernel_ns);
+        if (task_accounting_stayed(task, cpu)) return;
+    }
 }
 
 void scheduler_usage_save_mm(struct kernel_task *task)

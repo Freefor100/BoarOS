@@ -852,6 +852,7 @@ static void cpu_time_without_ticks(void)
     tasks[0] = (struct kernel_task){.magic=KERNEL_THREAD_MAGIC,.arch.user_mode=1,.group_members=1};
     tasks[0].group_leader=&tasks[0];
     kernel_cpu_initialize(&cpus[0],0,0);active_cpu=&cpus[0];cpus[0].current=&tasks[0];
+    tasks[0].cpu=&cpus[0];
     kernel_rt_bandwidth_init(&cpus[0].rt_bandwidth,0);
     scheduler.cpus=&cpus[0];kernel_raw_lock_init(&kernel_wait_domain,KERNEL_RAW_RANK_SCHEDULER);
     now=0;
@@ -874,7 +875,7 @@ static void cpu_time_without_ticks(void)
     assert(u==1000 && k==20000200);
     struct kernel_cpu_account_scope syscall;
     kernel_cpu_account_trap_begin(&syscall,1,0);now+=30;
-    tasks[1]=(struct kernel_task){.magic=KERNEL_THREAD_MAGIC};
+    tasks[1]=(struct kernel_task){.magic=KERNEL_THREAD_MAGIC,.cpu=&cpus[0]};
     cpus[0].current=&tasks[1];scheduler_cpu_time_switch(&tasks[0],&tasks[1]);now+=1000;
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
       scheduler_task_cpu_time_locked(&tasks[0],&u,&k);assert(u==1000 && k==20000230);
@@ -904,7 +905,7 @@ static void accounting_progress_without_scheduler_lock(void)
     kernel_raw_lock_init(&kernel_wait_domain,KERNEL_RAW_RANK_SCHEDULER);
     for (unsigned i=0;i<2;i++) {
         kernel_cpu_initialize(&cpus[i],i,0);active_cpu=&cpus[i];sync_test_irq=0;
-        tasks[i]=(struct kernel_task){.magic=KERNEL_THREAD_MAGIC,.arch.user_mode=1,.group_members=1};
+        tasks[i]=(struct kernel_task){.magic=KERNEL_THREAD_MAGIC,.arch.user_mode=1,.group_members=1,.cpu=&cpus[i]};
         tasks[i].group_leader=&tasks[i];cpus[i].current=&tasks[i];
         cpus[i].scheduler_next=i ? &cpus[0] : 0;
         kernel_cpu_account_user_return();

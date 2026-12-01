@@ -3022,7 +3022,9 @@ static enum riscv_sv39_status share_huge_leaf(struct riscv_sv39_user_space *chil
 
 static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
     struct riscv_sv39_user_space *child, const uint64_t *parent_entries,
-    uint64_t base, int (*policy)(void *, uint64_t), void *context)
+    uint64_t base, int (*policy)(void *, uint64_t),
+    enum riscv_sv39_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
+    void *context)
 {
     const unsigned batch = PHYSICAL_PAGE_REFERENCE_BATCH_MAX;
     const unsigned limit = RISCV_SV39_INDEX_MASK + 1U;
@@ -3070,6 +3072,14 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
         child->leaf_pages += count-protected;
         child->cow_pages += cow;
         resident_peak(child);
+        if (copy_pinned && cow) {
+            for (unsigned i = 0; i < count; i++) {
+                if (!(entries[i] & RISCV_SV39_PTE_COW)) continue;
+                uint64_t address = base | ((uint64_t)slots[i] << BOAROS_PAGE_SHIFT);
+                enum riscv_sv39_status status = copy_pinned(context, address, refs[i], entries[i]);
+                if (status) return status;
+            }
+        }
     }
     return RISCV_SV39_STATUS_OK;
 }
@@ -3078,6 +3088,7 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
     struct riscv_sv39_user_space *destination,
     struct riscv_sv39_user_space *source,
     int (*fork_leaf)(void *context, uint64_t virtual_address),
+    enum riscv_sv39_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
     void *context)
 {
     uint64_t *root;
@@ -3134,7 +3145,7 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
                 return status;
             }
             uint64_t base = ((uint64_t)root_index << 30) | ((uint64_t)level1_index << 21);
-            status = share_leaf_table(destination, level0, base, fork_leaf, context);
+            status = share_leaf_table(destination, level0, base, fork_leaf, copy_pinned, context);
             if (status) return status;
         }
     }
@@ -3239,7 +3250,7 @@ enum riscv_sv39_status riscv_sv39_user_space_fork(
     int (*fork_leaf)(void *, uint64_t), void *context)
 {
     enum riscv_sv39_status status = riscv_sv39_user_space_fork_prepare(
-        destination, source, fork_leaf, context);
+        destination, source, fork_leaf, NULL, context);
     if (status) return status;
     int changed = 0;
     status = riscv_sv39_user_space_fork_commit(source, destination, NULL, &changed);

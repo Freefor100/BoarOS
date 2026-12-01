@@ -21,12 +21,25 @@
 #define IPV4_ROUTE_REPLACE 0x100U
 #define IPV4_ROUTE_EXCLUSIVE 0x200U
 #define IPV4_ROUTE_CREATE 0x400U
+#define IPV4_ROUTE_CACHE_SIZE 8U
+
+struct ipv4_route_selection {
+    struct netif *interface;
+    const struct kernel_ipv4_route_update *route;
+};
+
+struct ipv4_route_cache_entry {
+    struct ipv4_route_selection result;
+    uint64_t generation;
+    uint32_t destination;
+};
 
 struct kernel_net_namespace {
     struct kernel_namespace base;
     struct kernel_net_namespace *next;
     struct netif loop;
     struct kernel_ipv4_route_update routes[KERNEL_IPV4_ROUTE_MAX];
+    struct ipv4_route_cache_entry route_cache[IPV4_ROUTE_CACHE_SIZE];
     unsigned route_count;
 };
 
@@ -163,7 +176,7 @@ static void routes_publish(struct kernel_net_namespace *ns)
 {
     uint64_t tag=kernel_netns_tag(ns);
     for(struct netif *n=netif_list;n;n=n->next)
-        if(n->boaros_netns==tag)n->boaros_static_routes=ns->route_count!=0;
+        if(n->boaros_netns==tag)n->boaros_route_namespace=ns->route_count ? ns : NULL;
     boaros_lwip_ipv4_path_changed();
 }
 static void routes_remove_interface(struct netif *n)
@@ -332,7 +345,7 @@ static int attach_veth(struct veth_end *end,uint64_t tag)
     ip4_addr_t empty={0};
     n->boaros_netns=tag;
     struct kernel_net_namespace *ns=find_netns(tag);
-    n->boaros_static_routes=ns && ns->route_count;
+    n->boaros_route_namespace=ns && ns->route_count ? ns : NULL;
     return netif_add(n,&empty,&empty,&empty,end,veth_init,veth_input)!=NULL;
 }
 void kernel_veth_carrier_changed(struct netif *interface)
@@ -525,62 +538,70 @@ int kernel_net_ipv4_address_change(struct kernel_net_namespace *ns,
     return error;
 }
 
-static unsigned prefix_length(uint32_t mask)
-{
-    unsigned bits=0;
-    mask=lwip_ntohl(mask);
-    while(mask&0x80000000U) {bits++;mask<<=1;}
-    return bits;
-}
 static int usable_route(struct netif *n)
 {
     return n && netif_is_up(n) && netif_is_link_up(n) && netif_ip4_addr(n)->addr;
 }
-static const struct kernel_ipv4_route_update *best_route(
-    const struct kernel_net_namespace *ns,const ip4_addr_t *dest,unsigned minimum)
-{
-    const struct kernel_ipv4_route_update *best=NULL;
-    for(unsigned i=0;i<ns->route_count;i++) {
-        const struct kernel_ipv4_route_update *r=&ns->routes[i];
-        if(r->prefix<minimum || (dest->addr&network_mask(r->prefix))!=r->destination ||
-           !usable_route(kernel_netns_interface(kernel_netns_tag(ns),r->index)))
-            continue;
-        if(!best || r->prefix>best->prefix ||
-           (r->prefix==best->prefix && r->metric<best->metric))best=r;
-    }
-    return best;
-}
-
-static struct netif *route_select(const struct kernel_net_namespace *ns,
-    const ip4_addr_t *dest,const struct kernel_ipv4_route_update **explicit)
+static struct netif *route_interface(struct kernel_net_namespace *ns,unsigned index)
 {
     uint64_t tag=kernel_netns_tag(ns);
-    struct netif *chosen=NULL;
+    if(tag && index==1)return &ns->loop;
+    struct netif *interface=netif_get_by_index((u8_t)index);
+    return interface && interface->boaros_netns==tag ? interface : NULL;
+}
+
+static struct ipv4_route_selection route_select(struct kernel_net_namespace *ns,const ip4_addr_t *dest)
+{
+    uint64_t tag=kernel_netns_tag(ns);
+    struct ipv4_route_selection chosen={0};
     unsigned longest=0;
     for(struct netif *n=netif_list;n;n=n->next) {
         if(n->boaros_netns!=tag || !usable_route(n))continue;
         if(n->hwaddr_len && ip4_addr_isloopback(dest))continue;
-        if(ip4_addr_cmp(dest,netif_ip4_addr(n)))return n;
+        if(ip4_addr_cmp(dest,netif_ip4_addr(n)))return (struct ipv4_route_selection){.interface=n};
         uint32_t mask=netif_ip4_netmask(n)->addr;
         if(mask && ((dest->addr^netif_ip4_addr(n)->addr)&mask)==0) {
-            unsigned prefix=prefix_length(mask);
-            if(!chosen || prefix>longest) {chosen=n;longest=prefix;}
+            unsigned prefix=n->boaros_ip4_prefix;
+            if(!chosen.interface || prefix>longest) {chosen.interface=n;longest=prefix;}
         }
     }
     if(ip4_addr_isloopback(dest))return chosen;
-    const struct kernel_ipv4_route_update *r=best_route(ns,dest,chosen?longest+1:0);
-    if(r) {
-        *explicit=r;
-        return kernel_netns_interface(tag,r->index);
+    unsigned minimum=chosen.interface ? longest+1 : 0;
+    for(unsigned i=0;i<ns->route_count;i++) {
+        const struct kernel_ipv4_route_update *r=&ns->routes[i];
+        if(r->prefix<minimum || (dest->addr&network_mask(r->prefix))!=r->destination ||
+           (chosen.route && r->prefix==longest && r->metric>=chosen.route->metric))
+            continue;
+        struct netif *interface=route_interface(ns,r->index);
+        if(!usable_route(interface))continue;
+        chosen=(struct ipv4_route_selection){interface,r};
+        minimum=longest=r->prefix;
     }
-    return chosen?chosen:!tag && usable_route(netif_default)?netif_default:NULL;
+    if(!chosen.interface && !tag && usable_route(netif_default))chosen.interface=netif_default;
+    return chosen;
+}
+
+/* IP selection and Ethernet next-hop lookup share one result. Interface
+ * removal, link/address changes and route replacement invalidate it under
+ * the existing protocol qualification before either pointer is used again. */
+static struct ipv4_route_selection route_cached(struct kernel_net_namespace *ns,const ip4_addr_t *dest)
+{
+    uint32_t key=dest->addr;
+    uint32_t hash=key^(key>>8)^(key>>16)^(key>>24);
+    struct ipv4_route_cache_entry *entry=&ns->route_cache[hash&(IPV4_ROUTE_CACHE_SIZE-1)];
+    uint64_t generation=boaros_lwip_ipv4_path_generation();
+    if(entry->generation!=generation || entry->destination!=key) {
+        entry->result=route_select(ns,dest);
+        entry->destination=key;
+        entry->generation=generation;
+    }
+    return entry->result;
 }
 struct netif *boaros_netns_ip4_route(uint64_t tag,const ip4_addr_t *dest)
 {
     if(!tag && !initial.route_count)return ip4_route(dest);
     struct kernel_net_namespace *ns=find_netns(tag);
-    const struct kernel_ipv4_route_update *route;
-    return ns ? route_select(ns,dest,&route) : NULL;
+    return ns ? route_cached(ns,dest).interface : NULL;
 }
 struct netif *boaros_netns_ip_route(uint64_t tag,const ip_addr_t *source,const ip_addr_t *dest)
 {
@@ -593,10 +614,11 @@ struct netif *boaros_netns_ip_route(uint64_t tag,const ip_addr_t *source,const i
 }
 int boaros_netns_next_hop(struct netif *n,const ip4_addr_t *dest,ip4_addr_t *next)
 {
-    struct kernel_net_namespace *ns=find_netns(n->boaros_netns);
-    const struct kernel_ipv4_route_update *route=NULL;
-    if(!ns || route_select(ns,dest,&route)!=n || !route)return 0;
-    next->addr=route->gateway?route->gateway:dest->addr;
+    struct kernel_net_namespace *ns=n->boaros_route_namespace;
+    if(!ns)return 0;
+    struct ipv4_route_selection result=route_cached(ns,dest);
+    if(result.interface!=n || !result.route)return 0;
+    next->addr=result.route->gateway ? result.route->gateway : dest->addr;
     return 1;
 }
 size_t kernel_netns_routes_locked(const struct kernel_net_namespace *ns,

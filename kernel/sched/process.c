@@ -336,7 +336,7 @@ static void request_thread_termination_locked(struct kernel_task *task)
     if (task->state == KERNEL_THREAD_STATE_STOPPED) {
         KERNEL_RUN_SET(runs);
         stopped_unlink_locked(task);
-        task->state = KERNEL_THREAD_STATE_READY;
+        scheduler_change_load_state(task, KERNEL_THREAD_STATE_READY);
         if (task->wait.on_cpu) task->wait.ready_pending = 1;
         else ready_enqueue_locked(task, 0);
     }
@@ -1272,7 +1272,7 @@ enum kernel_scheduler_status arch_process_clone_current(
         (void)kernel_copy_to_user(&parent->mm, parent_tid, &parent_visible_tid, sizeof(parent_visible_tid), &copied);
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         if (child->state != KERNEL_THREAD_STATE_NEW) __builtin_trap();
-        child->state = KERNEL_THREAD_STATE_READY;
+        scheduler_change_load_state(child, KERNEL_THREAD_STATE_READY);
 #if BOAROS_USER_SMP
         if (kernel_signal_has_pending(child)) scheduler_signal_request_locked(child);
 #endif
@@ -3012,7 +3012,7 @@ static void kernel_thread_finish(
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         KERNEL_RUN_SET(runs);
-        current->state = KERNEL_THREAD_STATE_EXITED;
+        scheduler_change_load_state(current, KERNEL_THREAD_STATE_EXITED);
         exited_append_locked(current);
         scheduler_account_runtime_locked();
         struct kernel_task *cleanup = scheduler.cleanup_task;
