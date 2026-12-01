@@ -493,8 +493,7 @@ static int copy_one(struct overlay_mount *m,struct overlay_node *e)
         error=kernel_vfs_path_set_times(candidate,times);
     }
     if (file->private_data) {
-        uint64_t observed=0;
-        if (!error) error=kernel_vfs_sync(file,0,&observed);
+        if (!error) error=kernel_vfs_stage_layer_copy(file);
         if (kernel_vfs_close(file) && !error) error=-KERNEL_EIO;
     }
     if (!error) error=kernel_vfs_rename_layer_entries(m->work,parent,name,e->name,1);

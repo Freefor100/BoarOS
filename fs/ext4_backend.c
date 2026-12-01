@@ -4163,6 +4163,24 @@ static void ext4_backend_sync_prepare(struct kernel_vfs_node *node, int data_onl
     }
     if (reached) kernel_vfs_sync_complete(request, lwext4_error(result));
 }
+
+static int ext4_backend_stage_layer_copy(struct kernel_vfs_file *file)
+{
+    struct kernel_vfs_node *node=file->private_data;
+    struct lwext4_mount_adapter *adapter=lwext4_instance(node->instance);
+    struct jbd_journal *journal=adapter->device.fs->jbd_journal;
+    if (!journal || !journal->grouped || kernel_vfs_file_mount_synchronous(file))
+        return -KERNEL_EOPNOTSUPP;
+    /* Writeback admits initialized data and its inode mappings into the same
+     * ordered log, or completes freshly allocated data before admitting its
+     * mapping. A later rename on this instance cannot replay ahead of them. */
+    int error=kernel_page_cache_writeback_range_borrowing(node->instance->page_cache,
+        node,0,UINT64_MAX,NULL,true);
+    if (error) return error;
+    KERNEL_LOCK_SCOPE(io);
+    kernel_vfs_node_lock(node,&io,0);
+    return lwext4_error(writeback_times(node,true));
+}
 static int ext4_backend_flush(struct kernel_vfs_instance *instance)
 {
     enum kernel_block_status status = kernel_block_flush(lwext4_instance(instance)->block);
@@ -4336,6 +4354,7 @@ static void initialize_backend(void)
     ops->complete_data_range = ext4_backend_complete_data_range;
     ops->complete_data_batch = ext4_backend_complete_data_batch;
     ops->sync_prepare = ext4_backend_sync_prepare;
+    ops->stage_layer_copy = ext4_backend_stage_layer_copy;
     ops->sync_file_data = ext4_backend_sync_file_data;
     ops->sync_filesystem = ext4_backend_sync_filesystem;
     ops->sync_metadata = ext4_backend_sync_metadata;

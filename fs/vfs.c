@@ -7410,6 +7410,20 @@ static int observe_node_writeback_error(struct kernel_vfs_node *node,
     return result;
 }
 
+int kernel_vfs_stage_layer_copy(struct kernel_vfs_file *file)
+{
+    struct kernel_vfs_node *node=file->private_data;
+    uint64_t observed=0;
+    if (node->instance->ops->stage_layer_copy) {
+        KERNEL_LOCK_SCOPE(configuration);
+        kernel_vfs_mutation_lock(file->mount,&configuration);
+        int error=node->instance->ops->stage_layer_copy(file);
+        if (error!=-KERNEL_EOPNOTSUPP)
+            return observe_node_writeback_error(node,&observed,error);
+    }
+    return kernel_vfs_sync(file,0,&observed);
+}
+
 int kernel_vfs_sync_file_range(struct kernel_vfs_file *file, uint64_t start,
     uint64_t end, unsigned flags, uint64_t *observed_error)
 {

@@ -49,6 +49,7 @@ int kernel_vfs_path_lookup_layer(struct kernel_vfs_path *,const char *,size_t,st
 /* Rename entries named by already resolved backing directories. */
 int kernel_vfs_rename_layer_entries(struct kernel_vfs_path *,struct kernel_vfs_path *,
     const char *,const char *,unsigned);
+int kernel_vfs_stage_layer_copy(struct kernel_vfs_file *);
 #include <stdint.h>
 
 #define VFS_PATH_CLOSING (UINT32_C(1)<<31U)
