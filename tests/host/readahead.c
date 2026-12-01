@@ -2,7 +2,19 @@
 #include "file_io_concurrency.c"
 #undef main
 
-static unsigned char contents[96*BOAROS_PAGE_SIZE+37];
+static unsigned char contents[100*BOAROS_PAGE_SIZE+37];
+static unsigned reject_cluster, cluster_entered, release_cluster;
+
+static enum kernel_block_status read_with_cluster_failure(
+    void *context,uint64_t offset,void *data,size_t size)
+{
+    if (__atomic_exchange_n(&reject_cluster,0,__ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&cluster_entered,1,__ATOMIC_RELEASE);
+        while (!__atomic_load_n(&release_cluster,__ATOMIC_ACQUIRE)) sched_yield();
+        return KERNEL_BLOCK_STATUS_IO;
+    }
+    return read_image(context,offset,data,size);
+}
 
 static struct kernel_page_cache_statistics readahead_stats(struct kernel_page_cache *cache)
 {
@@ -151,7 +163,7 @@ static void prediction_boundaries(struct kernel_open_file_description *file,stru
     puts("PASS completed EOF prefix does not queue beyond the last file page");
 }
 
-static void demand_reset_and_error_prefix(struct kernel_open_file_description *file,struct kernel_page_cache *cache)
+static void demand_window_and_error_prefix(struct kernel_open_file_description *file,struct kernel_page_cache *cache)
 {
     static unsigned char bytes[65536];
     cold_stream(file,cache);
@@ -166,9 +178,9 @@ static void demand_reset_and_error_prefix(struct kernel_open_file_description *f
     size_t copied=0;
     assert(!kernel_open_file_pread(file,BOAROS_PAGE_SIZE,bytes,sizeof(bytes),&copied) && copied==sizeof(bytes));
     assert(!memcmp(bytes,contents+BOAROS_PAGE_SIZE,copied));
-    assert(!file->read_sequential && !file->read_end && !file->readahead_cookie);
+    assert(file->read_sequential && file->read_end==BOAROS_PAGE_SIZE+copied && !file->readahead_cookie);
     assert(readahead_stats(cache).readahead_queued==before.readahead_queued);
-    puts("PASS 64 KiB demand batch resets prediction and queues no competing stream");
+    puts("PASS first 64 KiB demand batch records progress without speculative I/O");
 
     cold_stream(file,cache);
     kernel_page_cache_stop_worker(cache);
@@ -183,6 +195,73 @@ static void demand_reset_and_error_prefix(struct kernel_open_file_description *f
     read_bytes(file,BOAROS_PAGE_SIZE,4096);
     assert(readahead_stats(cache).readahead_queued==before.readahead_queued);
     puts("PASS read error preserves only the completed prefix; stopped worker accepts no prediction");
+}
+
+struct wide_read {
+    struct kernel_open_file_description *file;
+    uint64_t offset;
+};
+
+static void *read_during_prefetch(void *context)
+{
+    const struct wide_read *call=context;
+    mm_test_attach(3);
+    mm_test_activate_task();
+    read_bytes(call->file,call->offset,4096);
+    mm_test_finish();
+    return NULL;
+}
+
+static void wide_stream(struct kernel_open_file_description *file,struct kernel_page_cache *cache)
+{
+    static unsigned char bytes[65536];
+    const uint64_t start=BOAROS_PAGE_SIZE/2;
+    const unsigned first=2*sizeof(bytes)/BOAROS_PAGE_SIZE+1;
+    const unsigned predicted=KERNEL_PAGE_CACHE_STREAM_PAGES/2;
+    cold_stream(file,cache);
+    struct kernel_page_cache_statistics before=readahead_stats(cache);
+    for (unsigned i=0;i<2;i++) {
+        size_t copied=0;
+        uint64_t offset=start+i*sizeof(bytes);
+        assert(!kernel_open_file_pread(file,offset,bytes,sizeof(bytes),&copied));
+        assert(copied==sizeof(bytes) && !memcmp(bytes,contents+offset,copied));
+    }
+    wait_prediction(cache,before.readahead_completed+1);
+    struct kernel_page_cache_statistics after=readahead_stats(cache);
+    assert(after.readahead_batches==before.readahead_batches+1);
+    assert(after.readahead_loaded==before.readahead_loaded+predicted);
+    cached_page(file,first);
+    cached_page(file,first+predicted-1);
+
+    cold_stream(file,cache);
+    before=readahead_stats(cache);
+    __atomic_store_n(&reject_cluster,1,__ATOMIC_RELEASE);
+    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),first,predicted,0).cookie);
+    uint64_t deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
+    while (!__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE) && kernel_time_monotonic_ns()<deadline)
+        sched_yield();
+    assert(__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE));
+
+    struct kernel_page_cache_concurrency_state state;
+    kernel_page_cache_get_concurrency_state(cache,&state);
+    uint64_t producer=state.entry_borrows;
+    struct wide_read read={file,(uint64_t)first*BOAROS_PAGE_SIZE};
+    pthread_t demand;
+    assert(!pthread_create(&demand,NULL,read_during_prefetch,&read));
+    deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
+    do {
+        kernel_page_cache_get_concurrency_state(cache,&state);
+        if (state.entry_borrows>producer) break;
+        sched_yield();
+    } while (kernel_time_monotonic_ns()<deadline);
+    assert(state.entry_borrows>producer);
+    __atomic_store_n(&release_cluster,1,__ATOMIC_RELEASE);
+    assert(!pthread_join(demand,NULL));
+    wait_prediction(cache,before.readahead_completed+1);
+    after=readahead_stats(cache);
+    assert(after.readahead_failed==before.readahead_failed+predicted);
+    assert(after.readahead_loaded==before.readahead_loaded);
+    puts("PASS an active demand retries after its clustered prefetch fails");
 }
 
 static void forward_seek_prediction(struct kernel_open_file_description *file,struct kernel_page_cache *cache)
@@ -221,7 +300,7 @@ int main(int argc,char **argv)
     uint64_t available=physical_page_available(&pages),backend_available=physical_page_available(&backend_pages);
     image=open(argv[1],O_RDWR);assert(image>=0);struct stat info;assert(!fstat(image,&info));
     struct kernel_page_cache cache={0};assert(!kernel_page_cache_init(&cache,&heap,&pages));
-    struct kernel_block_device disk={.read=read_image,.write=write_image,.flush=flush_image,.capacity_bytes=info.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
+    struct kernel_block_device disk={.read=read_with_cluster_failure,.write=write_image,.flush=flush_image,.capacity_bytes=info.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
     assert(!kernel_block_register(&disk,KERNEL_BLOCK_DEVICE_NUMBER(107)));
     struct kernel_vfs_mount mount={0};assert(!kernel_vfs_mount_ext4(&mount,&disk,&backend_heap,&cache,0));
     assert(!kernel_vfs_start_journal_worker(&mount));
@@ -232,7 +311,8 @@ int main(int argc,char **argv)
     uint64_t observed=0;assert(!kernel_vfs_sync(&file->file,0,&observed));
     unaligned_stream(file,&cache,1024);unaligned_stream(file,&cache,4096);
     prediction_boundaries(file,&cache);
-    demand_reset_and_error_prefix(file,&cache);
+    demand_window_and_error_prefix(file,&cache);
+    wide_stream(file,&cache);
     forward_seek_prediction(file,&cache);
     positioned_read_ahead(file,&cache);
     kernel_page_cache_stop_worker(&cache);

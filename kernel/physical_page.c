@@ -1534,12 +1534,13 @@ int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 #endif
 }
 
-enum physical_page_status physical_page_allocate_contiguous(
-    struct physical_page_allocator *a, uint32_t order, uint64_t *address)
+static enum physical_page_status allocate_contiguous(
+    struct physical_page_allocator *a, uint32_t order, uint64_t *address, int reclaim)
 {
     if (!address) return PHYSICAL_PAGE_STATUS_INVALID;
     uint64_t base;
-    enum physical_page_status status=physical_page_allocate_order(a, order, &base);
+    enum physical_page_status status=reclaim ? physical_page_allocate_order(a, order, &base) :
+        physical_page_allocate_order_nosleep(a, order, &base);
     if (status) return status;
     if (order) {
         PAGE_METADATA_SCOPE(work, a);
@@ -1554,6 +1555,18 @@ enum physical_page_status physical_page_allocate_contiguous(
     }
     *address=base;
     return PHYSICAL_PAGE_STATUS_OK;
+}
+
+enum physical_page_status physical_page_allocate_contiguous(
+    struct physical_page_allocator *a, uint32_t order, uint64_t *address)
+{
+    return allocate_contiguous(a,order,address,1);
+}
+
+enum physical_page_status physical_page_try_contiguous(
+    struct physical_page_allocator *a, uint32_t order, uint64_t *address)
+{
+    return allocate_contiguous(a,order,address,0);
 }
 
 enum physical_page_status physical_page_allocate_order_nosleep(
