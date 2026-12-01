@@ -80,7 +80,8 @@ enum kernel_files_status kernel_files_ioctl(
     if (status != KERNEL_FILES_STATUS_OK || *linux_result) return status;
     bool socket_readable = command == KERNEL_FILES_FIONREAD &&
         description->kind == KERNEL_OPEN_FILE_KIND_SOCKET;
-    KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !socket_readable);
+    KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !socket_readable &&
+        description->kind!=KERNEL_OPEN_FILE_KIND_SECCOMP);
     if (command == KERNEL_FILES_FIONBIO) {
         int32_t on=0;size_t copied=0;
         if (kernel_copy_from_user(mm,&on,argument,sizeof(on),&copied) || copied!=sizeof(on))
@@ -1231,6 +1232,23 @@ enum kernel_files_status kernel_files_dup(
 {
     if (!kernel_files_is_live(files) || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     return dup_from(files, oldfd, 0, 0, result);
+}
+int kernel_files_receive_replace(struct kernel_files *files,
+    struct kernel_open_file_description **owner,uint32_t fd,unsigned flags)
+{
+    if (fd>=files->nofile_limit || fd>=KERNEL_FILES_MAX_CAPACITY) return -KERNEL_EBADF;
+    int64_t result=0;
+    enum kernel_files_status status=ensure_slot_capacity(files,fd+1,&result);
+    if (status || result) return status ? -KERNEL_EIO : (int)result;
+    struct kernel_open_file_description *replaced;
+    {
+        KERNEL_FILES_SCOPE(guard,files);
+        if (files->record->slots[fd].flags&KERNEL_FILES_FD_RESERVED) return -KERNEL_EBUSY;
+        replaced=detach_fd_locked(files,fd);
+        if (kernel_files_install_owned_locked(files,fd,flags,owner)) __builtin_trap();
+    }
+    if (replaced && release_detached(files,replaced,0,kernel_task_current())) return -KERNEL_EIO;
+    return (int)fd;
 }
 enum kernel_files_status kernel_files_dup3(
     struct kernel_files *files, int64_t oldfd, int64_t newfd, uint64_t flags, int64_t *result)

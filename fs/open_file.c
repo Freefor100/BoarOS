@@ -371,6 +371,7 @@ struct kernel_flock_identity *kernel_open_file_flock_identity(
     case KERNEL_OPEN_FILE_KIND_FANOTIFY:
     case KERNEL_OPEN_FILE_KIND_USERFAULTFD:
     case KERNEL_OPEN_FILE_KIND_IO_URING:
+    case KERNEL_OPEN_FILE_KIND_SECCOMP:
     case KERNEL_OPEN_FILE_KIND_SIGNALFD: return kernel_flock_anonymous_identity();
     case KERNEL_OPEN_FILE_KIND_PIDFD: return kernel_pidfd_flock_identity(file);
     case KERNEL_OPEN_FILE_KIND_CONSOLE: return kernel_flock_bootstrap_console_identity();
@@ -970,7 +971,7 @@ int kernel_open_file_pseudo_stat(
 {
     if (!open_file_live(file) || !stat || kernel_open_file_path(file))
         return -KERNEL_ENOTSUP;
-    if (file->kind==KERNEL_OPEN_FILE_KIND_FS_CONTEXT) {
+    if (file->kind==KERNEL_OPEN_FILE_KIND_FS_CONTEXT || file->kind==KERNEL_OPEN_FILE_KIND_SECCOMP) {
         *stat=(struct kernel_vfs_stat){.mode=0600U,.nlink=1,
             .blksize=BOAROS_PAGE_SIZE};return 0;
     }
@@ -1094,6 +1095,7 @@ int kernel_open_file_supports_epoll(
     case KERNEL_OPEN_FILE_KIND_MQUEUE:
     case KERNEL_OPEN_FILE_KIND_INOTIFY:
     case KERNEL_OPEN_FILE_KIND_FANOTIFY:
+    case KERNEL_OPEN_FILE_KIND_SECCOMP:
     case KERNEL_OPEN_FILE_KIND_USERFAULTFD:
     case KERNEL_OPEN_FILE_KIND_IO_URING:
     case KERNEL_OPEN_FILE_KIND_PIDFD:
@@ -1225,7 +1227,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
         else if (file->kind==KERNEL_OPEN_FILE_KIND_INOTIFY ||
                    file->kind==KERNEL_OPEN_FILE_KIND_FANOTIFY || file->kind==KERNEL_OPEN_FILE_KIND_BPF ||
                    file->kind==KERNEL_OPEN_FILE_KIND_USERFAULTFD ||
-                   file->kind==KERNEL_OPEN_FILE_KIND_SECRETMEM) {
+                   file->kind==KERNEL_OPEN_FILE_KIND_SECRETMEM || file->kind==KERNEL_OPEN_FILE_KIND_SECCOMP) {
             file->device->release(file->device_instance);
             file->device_instance=NULL;file->vfs_closed=1;
         } else if(file->kind==KERNEL_OPEN_FILE_KIND_MQUEUE){

@@ -2,6 +2,7 @@
 #define BOAROS_KERNEL_PROCFS_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 struct kernel_heap;
 struct kernel_vfs_mount;
@@ -12,8 +13,14 @@ struct kernel_vfs_path;
 
 /* The caller owns an unattached mount until attach succeeds. */
 struct kernel_pid_registry;
+#define KERNEL_PROC_MOUNT_DEFAULT UINT64_C(0xffffffff)
+#define KERNEL_PROC_MOUNT_PIDONLY (UINT64_C(1)<<40)
 int kernel_procfs_create_in(struct kernel_heap *, uint64_t,
-    struct kernel_pid_registry *, struct kernel_vfs_mount **);
+    struct kernel_pid_registry *, const char *, struct kernel_vfs_mount **);
+int kernel_procfs_option(uint64_t *, const char *, size_t, const char *, size_t);
+int kernel_procfs_parse_options(uint64_t *, const char *);
+uint64_t kernel_procfs_mount_policy(const struct kernel_vfs_mount *);
+void kernel_procfs_publish_policy(struct kernel_vfs_mount *, uint64_t);
 int kernel_procfs_create(struct kernel_heap *heap, uint64_t flags,
                          struct kernel_vfs_mount **owner);
 int kernel_procfs_is_mount(const struct kernel_vfs_mount *mount);

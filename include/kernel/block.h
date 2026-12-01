@@ -152,6 +152,15 @@ typedef int (*kernel_block_devnode_fn)(struct kernel_block_device *const *, size
 void kernel_block_set_devnode_publisher(kernel_block_devnode_fn);
 int kernel_block_snapshot(struct kernel_block_device **, size_t capacity, size_t *count);
 int kernel_block_stat(uint64_t number, uint64_t generation, struct kernel_block_usage *);
+struct kernel_block_identity_snapshot {
+    uint64_t number, generation, parent_number, parent_generation;
+    uint64_t capacity, start;
+    uint32_t sector, read_only;
+};
+int kernel_block_identity_find(const char *, size_t, struct kernel_block_identity_snapshot *);
+int kernel_block_identity_by_number(uint64_t number, struct kernel_block_identity_snapshot *);
+int kernel_block_identity_get(uint64_t generation, struct kernel_block_identity_snapshot *);
+int kernel_block_identity_next(uint64_t after, struct kernel_block_identity_snapshot *);
 /* The caller pins this registration while sampling its counters. */
 void kernel_block_usage_snapshot(const struct kernel_block_device *, struct kernel_block_usage *);
 enum { KERNEL_BLOCK_STAT_FIELDS = 17 };

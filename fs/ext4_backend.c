@@ -2051,16 +2051,41 @@ static int mount_ext_filesystem(struct kernel_vfs_mount *mount,
         (void)cleanup_mount(mount);
         return lwext4_error(result);
     }
-    if (read_only && (ext4_sb_feature_incom(superblock, EXT4_FINCOM_RECOVER) ||
+    bool restore_read_only = read_only && (ext4_sb_feature_incom(superblock, EXT4_FINCOM_RECOVER) ||
         ext4_get32(superblock, last_orphan) != 0 ||
-        ext4_sb_feature_ro_com(superblock, EXT4_FRO_COM_ORPHAN_PRESENT))) {
-        (void)cleanup_mount(mount);
-        return -KERNEL_EUCLEAN;
+        ext4_sb_feature_ro_com(superblock, EXT4_FRO_COM_ORPHAN_PRESENT));
+    if (restore_read_only) {
+        const uint32_t features = EXT3_SUPPORTED_FRO_COM | EXT4_FRO_COM_BTREE_DIR;
+        if (format != EXT4_DISK_EXT3 || (ext4_get32(superblock, features_read_only) & ~features)) {
+            (void)cleanup_mount(mount);
+            return -KERNEL_EUCLEAN;
+        }
+        if (kernel_block_read_only(block)) {
+            (void)cleanup_mount(mount);
+            return -KERNEL_EROFS;
+        }
+        kernel_page_cache_unbind_writeback(&adapter->instance.writeback);
+        result=kernel_page_cache_bind_writeback(page_cache,block,1,&adapter->instance.writeback);
+        if (result) {
+            (void)cleanup_mount(mount);
+            return result;
+        }
+        /* Until publication, only the mount owner can change this session. */
+        adapter->device.fs->read_only = false;
     }
 
     if (ext4_sb_feature_com(superblock, EXT4_FCOM_HAS_JOURNAL)) {
         adapter->recovery_pending = 1U;
         result = prepare_journal_mount(adapter);
+        if (result == EOK && restore_read_only) {
+            result = ext4_remount(adapter->mount_point, true);
+            if (result != EOK) __atomic_store_n(&adapter->mount_error, result, __ATOMIC_RELEASE);
+            else {
+                kernel_page_cache_unbind_writeback(&adapter->instance.writeback);
+                if (kernel_page_cache_bind_writeback(page_cache,block,0,&adapter->instance.writeback))
+                    __builtin_trap();
+            }
+        }
         if (result != EOK) {
             if (!mount_error(adapter)) (void)cleanup_mount(mount);
             return lwext4_error(result);
@@ -4213,8 +4238,6 @@ static int ext4_backend_mknod(struct kernel_vfs_instance *instance,
     if (!parent_inode || parent_inode > UINT32_MAX) return -KERNEL_EOVERFLOW;
     struct lwext4_mount_adapter *adapter = lwext4_instance(instance);
     if (adapter->instance.read_only) return -KERNEL_EROFS;
-    if (adapter->device.fs->ext2_format && type != KERNEL_VFS_S_IFREG)
-        return -KERNEL_EOPNOTSUPP;
     struct namespace_create request = {.mount=adapter->mount_point, .parent=parent_inode,
         .path=name, .type=type, .mode=mode & 07777U, .device=device,.umask=umask};
     return lwext4_error(namespace_create_execute(adapter,&request));
@@ -4228,10 +4251,6 @@ static int ext4_backend_create_with_handle(struct kernel_vfs_mount *mount, uint6
     struct lwext4_mount_adapter *adapter = mount->private_data;
     if (adapter->instance.read_only) return -KERNEL_EROFS;
     uint32_t type = mode & KERNEL_VFS_S_IFMT;
-    struct ext4_fs *fs = adapter->device.fs;
-    if (fs->ext2_format && type != KERNEL_VFS_S_IFLNK &&
-        type != KERNEL_VFS_S_IFDIR && type != KERNEL_VFS_S_IFREG)
-        return -KERNEL_EOPNOTSUPP;
     struct ext4_inode initial;
     *handle = (struct kernel_vfs_handle){0};
     struct namespace_create request = {.mount=adapter->mount_point, .parent=parent,

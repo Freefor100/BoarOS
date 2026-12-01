@@ -204,6 +204,7 @@ static void metadata(struct kernel_vfs_mount *mount,struct kernel_heap *heap)
 {
     struct kernel_vfs_file file={0},dir={0}; struct kernel_vfs_stat stat;
     assert(!kernel_vfs_create(mount,"/readonly",0444,&file));
+    assert(!kernel_vfs_file_set_mode(&file,0555));
     assert(!kernel_vfs_fstat(&file,&stat) && !(stat.mode&0222));
     assert(!kernel_vfs_close(&file));
     assert(!kernel_vfs_create(mount,"/remote-time",0666,&file));
@@ -266,13 +267,13 @@ static void corrupt_mounts(struct kernel_vfs_mount *mount,struct kernel_block_de
 {
     unsigned char boot[512]; assert(pread(fd,boot,512,0)==512);
     unsigned char invalid[2]={0}; assert(pwrite(fd,invalid,2,11)==2);
-    assert(kernel_vfs_mount_fat32(mount,block,heap,cache,0)==-KERNEL_EINVAL && !mount->private_data && !kernel_block_claimed(block));
+    assert(kernel_vfs_mount_fat32(mount,block,heap,cache,0,NULL)==-KERNEL_EINVAL && !mount->private_data && !kernel_block_claimed(block));
     assert(pwrite(fd,boot+11,2,11)==2);
     assert(boot[16]==2);
     uint64_t other=(word(boot+14)+(uint64_t)dword(boot+36))*word(boot+11)+8;
     unsigned char saved[4],bad[4]; assert(pread(fd,saved,4,other)==4);
     memcpy(bad,saved,4); bad[0]^=0x80; assert(pwrite(fd,bad,4,other)==4);
-    assert(kernel_vfs_mount_fat32(mount,block,heap,cache,0)==-KERNEL_EUCLEAN && !mount->private_data && !kernel_block_claimed(block));
+    assert(kernel_vfs_mount_fat32(mount,block,heap,cache,0,NULL)==-KERNEL_EUCLEAN && !mount->private_data && !kernel_block_claimed(block));
     assert(pwrite(fd,saved,4,other)==4);
 }
 int main(int argc, char **argv)
@@ -292,7 +293,7 @@ int main(int argc, char **argv)
     struct kernel_page_cache cache = {0}; struct kernel_vfs_mount mount = {0};
     assert(!kernel_page_cache_init(&cache, &heap, &pages));
     corrupt_mounts(&mount,&block,&heap,&cache);
-    assert(!kernel_vfs_mount_fat32(&mount, &block, &heap, &cache, 0));
+    assert(!kernel_vfs_mount_fat32(&mount, &block, &heap, &cache, 0,NULL));
     struct kernel_vfs_file file={0}, same={0}; size_t done;
     if(argc==3 && !strcmp(argv[2],"fault")) {
         assert(!kernel_vfs_create(&mount,"/fault",0666,&file) && !kernel_vfs_ftruncate(&file,4096));
@@ -374,7 +375,7 @@ int main(int argc, char **argv)
     assert(!kernel_page_cache_destroy(&cache));
     struct kernel_page_cache read_cache={0};
     assert(!kernel_page_cache_init(&read_cache,&heap,&pages));
-    assert(!kernel_vfs_mount_fat32(&mount,&block,&heap,&read_cache,1));
+    assert(!kernel_vfs_mount_fat32(&mount,&block,&heap,&read_cache,1,NULL));
     assert(!kernel_vfs_path_root(&mount,&heap,&root));
     assert(kernel_vfs_decode_handle(&mount, handle_type, &reuse, &decoded) == -KERNEL_ESTALE);
     assert(!kernel_block_set_read_only(&block,1));

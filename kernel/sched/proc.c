@@ -37,6 +37,16 @@ int kernel_credentials_may_access_locked(const struct kernel_task *caller,const 
         gid==to->gid && gid==to->egid && gid==to->sgid &&
         kernel_exec_security_dumpable(target->exec_security)==1 && !(to->permitted&~caps);
 }
+
+int kernel_proc_may_inspect(kernel_pid_t pid,uint64_t generation,int thread)
+{
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    enum kernel_pid_role role=thread?KERNEL_PID_TID:KERNEL_PID_TGID;
+    struct kernel_task *target=process_find_identity(pid,role);
+    struct kernel_pid *identity=target?process_identity(target,role):NULL;
+    return identity && identity->generation==generation && target->accounted && !target->retirement &&
+        kernel_credentials_may_access_locked(kernel_task_current(),target,1);
+}
 struct proc_access {
     struct kernel_task *task;
     const struct kernel_credentials *credentials;

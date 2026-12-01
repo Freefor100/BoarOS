@@ -440,6 +440,16 @@ struct kernel_pid *kernel_task_identity_get_current(enum kernel_pid_role role)
     return identity;
 }
 
+void kernel_task_identity_get_current_pair(struct kernel_pid **pid,struct kernel_pid **tid)
+{
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    struct kernel_task *task=kernel_task_current();
+    *pid=process_identity(task,KERNEL_PID_TGID);
+    *tid=process_identity(task,KERNEL_PID_TID);
+    if (*pid) kernel_pid_get(*pid);
+    if (*tid) kernel_pid_get(*tid);
+}
+
 int kernel_task_identity_get_user(int32_t pid,struct kernel_pid **owner)
 {
     if(!owner)return -KERNEL_EINVAL;

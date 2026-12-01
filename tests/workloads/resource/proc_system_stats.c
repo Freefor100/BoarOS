@@ -1,14 +1,18 @@
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -194,6 +198,48 @@ static void check_disk_stats(void)
     }
 }
 
+static void check_proc_policy(void)
+{
+    static const char path[]="/tmp/proc-policy";
+    CHECK(!mkdir(path,0755));
+    CHECK(!mount("proc",path,"proc",0,"hidepid=2,gid=4207,subset=pid"));
+    struct stat info;
+    CHECK(stat("/tmp/proc-policy/stat",&info)==-1 && errno==ENOENT);
+    CHECK(!stat("/tmp/proc-policy/self/status",&info));
+    char foreign[100], pid_name[24];
+    snprintf(pid_name,sizeof(pid_name),"%d",(int)getpid());
+    snprintf(foreign,sizeof(foreign),"%s/%s/status",path,pid_name);
+    for (unsigned pass=0;pass<4;pass++) {
+        pid_t child=fork();
+        CHECK(child>=0);
+        if (!child) {
+            gid_t exempt=4207;
+            CHECK(!setgroups(pass==1 || pass==3,&exempt));
+            CHECK(!setgid(4208) && !setuid(4208));
+            int fd=open(foreign,O_RDONLY);
+            if (pass==1) CHECK(fd>=0 && !close(fd));
+            else CHECK(fd==-1 && errno==(pass==2?EPERM:ENOENT));
+            DIR *dir=opendir(path);
+            CHECK(dir);
+            unsigned matches=0;
+            for (struct dirent *entry;(entry=readdir(dir));)
+                matches+=!strcmp(entry->d_name,pid_name);
+            CHECK(matches==(pass==1 || pass==2) && !closedir(dir));
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+        if (pass==1) {
+            int fs=syscall(SYS_fspick,AT_FDCWD,path,0);
+            CHECK(fs>=0 && !syscall(SYS_fsconfig,fs,1,"hidepid","1",0) &&
+                  !syscall(SYS_fsconfig,fs,7,NULL,NULL,0) && !close(fs));
+        }
+        if (pass==2) CHECK(!mount(NULL,path,NULL,MS_REMOUNT,"hidepid=4"));
+    }
+    CHECK(!umount(path) && !rmdir(path));
+    puts("PROC POLICY PASS subset, group exemption and reconfigure");
+}
+
 int main(void)
 {
     DIR *directory = opendir("/proc");
@@ -207,6 +253,7 @@ int main(void)
     CHECK(stat_entry && disks_entry);
     check_system_stats();
     check_disk_stats();
+    check_proc_policy();
     puts("PROC SYSTEM STATS PASS");
     return 0;
 }

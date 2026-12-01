@@ -64,7 +64,8 @@ static void mount_arguments_initialize(struct mount_arguments *storage)
     /* Legacy mount chooses the caller view at creation, unlike fsopen's
      * retained view. Heap contents are not guaranteed to start at zero. */
     storage->parameters.pid_view=NULL;
-    memset(storage->parameters.overlay_layers,0,sizeof(storage->parameters.overlay_layers));
+    storage->parameters.overlay=(struct kernel_overlay_layers){0};
+    storage->parameters.creator_umask_set=false;
 }
 static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, const struct kernel_fs_context *fs,
                       const struct kernel_syscall_request *request)
@@ -498,7 +499,7 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
         struct kernel_open_file_description *file=NULL;
         if(error==-KERNEL_ENAMETOOLONG)error=-KERNEL_EINVAL;
         if(!error && !kernel_mount_type_supported(type))error=-KERNEL_ENODEV;
-        if(!error)error=kernel_mount_context_open(fs->heap,type,NULL,&file);
+        if(!error)error=kernel_mount_context_open(fs,type,NULL,&file);
         kernel_heap_release(fs->heap,type);
         return error?error:install_context_file(files,&file,flags&1U);
     }
@@ -512,7 +513,7 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
     if(error)return error;
     if(!kernel_vfs_path_is_mount_root(call->source))return -KERNEL_EINVAL;
     struct kernel_open_file_description *file=NULL;
-    error=kernel_mount_context_open(fs->heap,NULL,call->source,&file);
+    error=kernel_mount_context_open(fs,NULL,call->source,&file);
     return error?error:install_context_file(files,&file,flags&1U);
 }
 

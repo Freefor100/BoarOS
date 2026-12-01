@@ -135,7 +135,7 @@ LoongArch 盘还有一处独立的 Shell 兼容问题。LTP 的计时函数通�
 
 ### 文件系统、设备和挂载布局的前提
 
-- **`fanotify13` 按挂载层次分变体。** 基础变体在普通挂载上打开和关闭文件。叠加文件系统（OverlayFS）变体还要在上层、下层或叠加视图设置监视，并核对事件所属的文件系统和文件句柄。BoarOS 的叠加挂载要求后备目录使用 ext4。在 ext2、ext3、vfat 或 tmpfs 上，受此限制的是叠加变体，基础挂载上的断言仍可独立执行。这项配置跳过来自内核支持范围。其他遍历文件系统的通知测例也分别依赖格式化、挂载及句柄支持。[fanotify13 的变体定义](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/fanotify/fanotify13.c)
+- **`fanotify13` 按挂载层次分变体。** 基础变体在普通挂载上打开和关闭文件。叠加文件系统（OverlayFS）变体还要在上层、下层或叠加视图设置监视，并核对事件所属的文件系统和文件句柄。叠加视图允许 ext2、ext3、ext4、VFAT 和 tmpfs 作为下层。需要可写上层的变体须使用 ext3 或 ext4。变体若把 ext2、VFAT 或 tmpfs 同时用作可写上层，仍受上层文件系统范围限制。其他遍历文件系统的通知测例也分别依赖格式化、挂载及句柄支持。[fanotify13 的变体定义](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/fanotify/fanotify13.c)
 - **`open_by_handle_at02` 的 `stale-dfd` 假定标准输入与测试文件来自不同文件系统。** 它用标准输入（描述符 0）选择挂载实例，却用临时目录中的文件生成句柄。两者来自不同实例时，期望的结果是 `ESTALE`（文件句柄失效）。若标准输入是根盘上的 `/dev/console`，临时目录又在同一实例，这个前提就不成立。归属是测例对启动环境挂载布局的假设。[测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/open_by_handle_at/open_by_handle_at02.c)
 - **准备工作也可能先触发配置跳过。** `accept03`、`readahead01`、`splice07` 用公共函数构造不同种类的描述符。如果用于构造描述符的接口不可用，该变体无法进入待测调用。`readahead02` 依赖进程输入输出统计、清理缓存和设置块设备预读的权限。`msync04` 要读取 `/proc/self/pagemap` 和 `/proc/kpageflags` 判断共享映射是否仍脏。`clock_getres01` 和 `timer_*` 的闹钟分支还取决于系统有无可用的实时时钟设备（Real-Time Clock，RTC）。[描述符构造函数](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_fd.c)
 

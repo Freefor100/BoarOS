@@ -298,7 +298,7 @@ CPU_C_SOURCES := kernel/cpu.c kernel/raw_lock.c
 COMMON_C_SOURCES := \
 	$(CPU_C_SOURCES) \
 	kernel/pci.c \
-	kernel/seccomp.c kernel/sched/seccomp.c kernel/bpf/vm.c kernel/bpf/verify.c kernel/bpf/classic.c \
+	kernel/seccomp.c kernel/seccomp_notify.c kernel/sched/seccomp.c kernel/bpf/vm.c kernel/bpf/verify.c kernel/bpf/classic.c \
 	kernel/bpf/maps.c kernel/bpf/ringbuf.c kernel/bpf/objects.c \
 	kernel/bpf/syscall.c kernel/bpf/program.c kernel/bpf/runtime.c \
 	kernel/bpf/btf.c kernel/bpf/trace.c kernel/bpf/info.c \

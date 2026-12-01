@@ -77,38 +77,68 @@ static void mount_creation_super_flags(struct kernel_vfs_mount *mount, uint64_t 
     __atomic_store_n(&instance->sync_flags, flags & VFS_MS_SYNC_FLAGS, __ATOMIC_RELAXED);
 }
 
-static int overlay_layer_index(const char *key,size_t length)
+static void overlay_put_path(struct kernel_vfs_path **path)
 {
-    if (length==8 && !memcmp(key,"lowerdir",8)) return KERNEL_OVERLAY_LOWER;
-    if (length==8 && !memcmp(key,"upperdir",8)) return KERNEL_OVERLAY_UPPER;
-    if (length==7 && !memcmp(key,"workdir",7)) return KERNEL_OVERLAY_WORK;
-    return -KERNEL_EINVAL;
+    if (*path && kernel_vfs_path_release(path)) __builtin_trap();
 }
 
-static void overlay_release_layers(struct kernel_vfs_path *layers[3])
+static void overlay_release_lower(struct kernel_heap *heap, struct kernel_overlay_layers *layers)
 {
-    for (unsigned i=0;i<3;i++)
-        if (layers[i] && kernel_vfs_path_release(&layers[i])) __builtin_trap();
+    for (unsigned i=0;i<layers->count;i++) overlay_put_path(&layers->lower[i]);
+    if (layers->lower) kernel_heap_release(heap,layers->lower);
+    layers->lower=NULL;
+    layers->count=layers->capacity=0;
+    layers->incremental=false;
 }
 
-static int overlay_resolve_layer(const struct kernel_fs_paths *paths,int layer,
-    const char *value,struct kernel_vfs_path **owner)
+static void overlay_release_layers(struct kernel_heap *heap, struct kernel_overlay_layers *layers)
 {
-    if (!*value) return layer==KERNEL_OVERLAY_LOWER?0:-KERNEL_ENOENT;
+    overlay_release_lower(heap,layers);
+    overlay_put_path(&layers->upper);
+    overlay_put_path(&layers->work);
+}
+
+static int overlay_resolve_layer(const struct kernel_fs_paths *paths,
+    const char *value, struct kernel_vfs_path **owner)
+{
+    if (!*value) return -KERNEL_ENOENT;
     int error=kernel_vfs_path_resolve(paths->cwd,paths->root,value,1,owner);
     if (!error && (kernel_vfs_path_mode(*owner)&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) {
-        if (kernel_vfs_path_release(owner)) __builtin_trap();
-        error=-KERNEL_ENOTDIR;
+        overlay_put_path(owner);
+        return -KERNEL_ENOTDIR;
     }
     return error;
 }
 
-static int overlay_layer_value(const char **argument,char *decoded,int layer,bool monolithic)
+static int overlay_add_lower(struct kernel_heap *heap, struct kernel_overlay_layers *layers,
+    const struct kernel_fs_paths *paths, const char *value)
+{
+    if (layers->count == KERNEL_OVERLAY_MAX_LOWER) return -KERNEL_EINVAL;
+    struct kernel_vfs_path *path=NULL;
+    int error=overlay_resolve_layer(paths,value,&path);
+    if (error) return error;
+    if (layers->count==layers->capacity) {
+        unsigned capacity=layers->capacity ? 2*layers->capacity : 1;
+        if (capacity>KERNEL_OVERLAY_MAX_LOWER) capacity=KERNEL_OVERLAY_MAX_LOWER;
+        struct kernel_vfs_path **lower;
+        if (kernel_heap_allocate(heap, capacity*sizeof(*lower),(void **)&lower)) {
+            overlay_put_path(&path);
+            return -KERNEL_ENOMEM;
+        }
+        if (layers->count) memcpy(lower,layers->lower,layers->count*sizeof(*lower));
+        if (layers->lower) kernel_heap_release(heap,layers->lower);
+        layers->lower=lower;
+        layers->capacity=capacity;
+    }
+    layers->lower[layers->count++]=path;
+    return 0;
+}
+
+static int overlay_layer_value(const char **argument,char *decoded,bool colon,bool monolithic)
 {
     const char *input=*argument;
-    while (*input && (!monolithic || *input!=',')) {
+    while (*input && (!monolithic || *input!=',') && (!colon || *input!=':')) {
         char byte=*input++;
-        if (byte==':' && layer==KERNEL_OVERLAY_LOWER) return -KERNEL_EOPNOTSUPP;
         if (byte=='\\') {
             if (!*input) return -KERNEL_EINVAL;
             byte=*input++;
@@ -120,13 +150,54 @@ static int overlay_layer_value(const char **argument,char *decoded,int layer,boo
     return 0;
 }
 
-/* Legacy mount supplies a comma-separated string. Unescape each value before
- * lookup and reject the colon separator for configurations with multiple lower
- * layers. Directory names containing either separator may be escaped. */
-static int overlay_resolve_options(const struct kernel_fs_context *fs,const char *options,
-    struct kernel_vfs_path *layers[3])
+static int overlay_option(struct kernel_heap *heap, const struct kernel_fs_paths *paths,
+    struct kernel_overlay_layers *layers,const char *key,size_t length,const char **input,
+    char *decoded,bool monolithic)
 {
-    if (!*options) return -KERNEL_EINVAL;
+    if (length==8 && !memcmp(key,"lowerdir",8)) {
+        struct kernel_overlay_layers candidate={0};
+        int error=0;
+        if (**input && (!monolithic || **input!=',')) {
+            for (;;) {
+                error=overlay_layer_value(input,decoded,true,monolithic);
+                if (error) break;
+                error=*decoded?overlay_add_lower(heap,&candidate,paths,decoded):-KERNEL_EINVAL;
+                if (error || **input!=':') break;
+                (*input)++;
+            }
+        }
+        if (error) {
+            overlay_release_lower(heap,&candidate);
+            return error;
+        }
+        overlay_release_lower(heap,layers);
+        layers->lower=candidate.lower;
+        layers->count=candidate.count;
+        layers->capacity=candidate.capacity;
+        return 0;
+    }
+    if (length==9 && !memcmp(key,"lowerdir+",9) && !monolithic) {
+        if (layers->count && !layers->incremental) return -KERNEL_EINVAL;
+        int error=overlay_add_lower(heap,layers,paths,*input);
+        if (!error) layers->incremental=true;
+        return error;
+    }
+    struct kernel_vfs_path **slot;
+    if (length==8 && !memcmp(key,"upperdir",8)) slot=&layers->upper;
+    else if (length==7 && !memcmp(key,"workdir",7)) slot=&layers->work;
+    else return -KERNEL_EINVAL;
+    struct kernel_vfs_path *path=NULL;
+    int error=overlay_layer_value(input,decoded,false,monolithic);
+    if (!error) error=overlay_resolve_layer(paths,decoded,&path);
+    if (error) return error;
+    overlay_put_path(slot);
+    *slot=path;
+    return 0;
+}
+
+static int overlay_resolve_options(const struct kernel_fs_context *fs,const char *options,
+    struct kernel_overlay_layers *layers)
+{
     KERNEL_FS_PATHS(paths,fs);
     char *argument;
     if (kernel_heap_allocate(fs->heap,strlen(options)+1,(void **)&argument)) return -KERNEL_ENOMEM;
@@ -134,13 +205,10 @@ static int overlay_resolve_options(const struct kernel_fs_context *fs,const char
     for (const char *input=options;*input && !error;) {
         const char *key=input;
         while (*input && *input!='=' && *input!=',') input++;
-        int layer=overlay_layer_index(key,(size_t)(input-key));
-        if (layer<0 || *input!='=') {error=-KERNEL_EINVAL;break;}
+        if (*input!='=') {error=-KERNEL_EINVAL;break;}
+        size_t length=input-key;
         input++;
-        error=overlay_layer_value(&input,argument,layer,true);
-        if (error) break;
-        if (layers[layer] && kernel_vfs_path_release(&layers[layer])) __builtin_trap();
-        error=overlay_resolve_layer(&paths,layer,argument,&layers[layer]);
+        error=overlay_option(fs->heap,&paths,layers,key,length,&input,argument,true);
         if (*input==',') input++;
     }
     kernel_heap_release(fs->heap,argument);
@@ -150,14 +218,14 @@ static int overlay_resolve_options(const struct kernel_fs_context *fs,const char
 static int mount_overlay(const struct kernel_fs_context *fs,const struct kernel_mount_parameters *p,
     const struct kernel_credentials *creator,struct kernel_vfs_path **owner)
 {
-    struct kernel_vfs_path *resolved[3]={0};
+    struct kernel_overlay_layers resolved={0};
     struct kernel_vfs_mount *mount=NULL;
     int error=0;
     if (p->options[0]) {
-        error=overlay_resolve_options(fs,p->options,resolved);
-        if (!error) error=kernel_overlay_mount(fs->heap,p->flags,creator,resolved,&mount);
-        overlay_release_layers(resolved);
-    } else error=kernel_overlay_mount(fs->heap,p->flags,creator,p->overlay_layers,&mount);
+        error=overlay_resolve_options(fs,p->options,&resolved);
+        if (!error) error=kernel_overlay_mount(fs->heap,p->flags,creator,&resolved,&mount);
+        overlay_release_layers(fs->heap,&resolved);
+    } else error=kernel_overlay_mount(fs->heap,p->flags,creator,&p->overlay,&mount);
     if (error) return error;
     mount_creation_flags(mount,p->flags);
     mount_creation_super_flags(mount,p->flags);
@@ -200,7 +268,24 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
         return 0;
     }
     bool hugetlbfs = !strcmp(p->type,"hugetlbfs");
-    if (!hugetlbfs && strcmp(p->type,"tmpfs") && strcmp(p->type,"devpts") && p->options[0])
+    bool fat = !strcmp(p->type,"vfat");
+    struct kernel_vfat_options fat_options;
+    if (fat) {
+        unsigned mask = p->creator_umask_set ? p->creator_umask : kernel_fs_context_umask(fs);
+        fat_options = (struct kernel_vfat_options){creator->uid, creator->gid, mask, mask};
+        for (const char *option = p->options; *option;) {
+            const char *end = option;
+            while (*end && *end != ',') end++;
+            const char *equal = option;
+            while (equal != end && *equal != '=') equal++;
+            if (equal == end) return -KERNEL_EINVAL;
+            int error = kernel_vfat_option(&fat_options, option, equal - option, equal + 1, end - equal - 1);
+            if (error) return error;
+            option = *end ? end + 1 : end;
+        }
+    }
+    if (!hugetlbfs && !fat && strcmp(p->type,"tmpfs") && strcmp(p->type,"devpts") &&
+        strcmp(p->type,"proc") && p->options[0])
         return -KERNEL_ENOTSUP;
     if(disk) {
         int reused=kernel_vfs_reuse_block_tree(device,p->type,!!(p->flags&1U),exclusive,
@@ -230,7 +315,7 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
     }
     struct kernel_vfs_mount *mount=NULL;
     const struct kernel_credentials *previous=kernel_credentials_override(creator);
-    int error=disk?kernel_vfs_disk_create(fs->heap,device,p->flags&1U,p->source,p->type,&mount):
+    int error=disk?kernel_vfs_disk_create(fs->heap,device,p->flags&1U,p->source,p->type,fat?&fat_options:NULL,&mount):
         !strcmp(p->type,"cgroup2")?kernel_cgroup_mount(fs->heap,p->flags&1U,&mount):
         !strcmp(p->type,"bpf")?kernel_bpffs_mount(fs->heap,p->flags&1U,&mount):
         !strcmp(p->type,"tracefs")?kernel_tracefs_mount(fs->heap,p->flags&1U,&mount):
@@ -239,7 +324,7 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
         !strcmp(p->type,"mqueue")?kernel_mqueue_fs_create(fs->heap,p->flags&1U,p->ipc_namespace?p->ipc_namespace:kernel_task_ipc_namespace(),&mount):
         !strcmp(p->type,"tmpfs")?kernel_tmpfs_create(fs->heap,p->flags&1U,p->options,&mount):
         hugetlbfs?kernel_hugetlbfs_create(fs->heap,p->flags&1U,p->options,&mount):
-        kernel_procfs_create_in(fs->heap,p->flags&1U,p->pid_view,&mount);
+        kernel_procfs_create_in(fs->heap,p->flags&1U,p->pid_view,p->options,&mount);
     kernel_credentials_override(previous);
 
     if(error)return error;
@@ -257,7 +342,7 @@ static void context_release(void *object)
 {
     struct mount_context *ctx=object;
     kernel_mount_discard(&ctx->root);
-    overlay_release_layers(ctx->parameters.overlay_layers);
+    overlay_release_layers(ctx->heap,&ctx->parameters.overlay);
     kernel_credentials_put(ctx->creator);
     if(ctx->parameters.ipc_namespace)kernel_namespace_put(ctx->parameters.ipc_namespace);
     if(ctx->parameters.pid_view)kernel_proc_view_release(ctx->parameters.pid_view);
@@ -270,9 +355,10 @@ static int context_read(void *object,struct kernel_task *task,uint32_t flags,
     return -KERNEL_ENODATA;
 }
 static const struct kernel_char_device context_operations={.release=context_release,.read=context_read,.read_once=1};
-int kernel_mount_context_open(struct kernel_heap *heap,const char *type,struct kernel_vfs_path *root,
+int kernel_mount_context_open(const struct kernel_fs_context *fs,const char *type,struct kernel_vfs_path *root,
     struct kernel_open_file_description **owner)
 {
+    struct kernel_heap *heap=fs->heap;
     if (type && !strcmp(type, "devtmpfs")) {
         int error = kernel_loop_initialize(heap);
         if (error) return error;
@@ -283,6 +369,10 @@ int kernel_mount_context_open(struct kernel_heap *heap,const char *type,struct k
     ctx->heap=heap;ctx->creator=kernel_credentials_get(kernel_credentials_current());
     kernel_mutex_init(&ctx->lock,11,(uintptr_t)ctx);
     if(type)memcpy(ctx->parameters.type,type,strlen(type)+1);
+    if(type&&!strcmp(type,"vfat")) {
+        ctx->parameters.creator_umask=kernel_fs_context_umask(fs);
+        ctx->parameters.creator_umask_set=true;
+    }
     if(type&&!strcmp(type,"mqueue")&&!root)
         ctx->parameters.ipc_namespace=kernel_namespace_get(kernel_task_ipc_namespace());
     if(type&&!strcmp(type,"proc")&&!root)
@@ -291,6 +381,8 @@ int kernel_mount_context_open(struct kernel_heap *heap,const char *type,struct k
         int error=kernel_vfs_clone_tree(root,0,&ctx->root);
         if(!error)error=kernel_vfs_change_propagation(ctx->root,UINT64_C(262144),0);
         if(error){context_release(ctx);return error;}
+        const char *mounted_type=kernel_vfs_mount_type(kernel_vfs_path_mount(ctx->root));
+        if(mounted_type)memcpy(ctx->parameters.type,mounted_type,strlen(mounted_type)+1);
         ctx->phase=2;
     }
     if(kernel_heap_allocate_zeroed(heap,1,sizeof(*file),(void **)&file)){
@@ -320,24 +412,21 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
         size_t n=strlen(value);if(n>=sizeof(p->source))return -KERNEL_ENAMETOOLONG;
         memcpy(p->source,value,n+1);ctx->source_set=1;return 0;
     }
-    if(ctx->phase==2 || command>1)return -KERNEL_EINVAL;
+    bool proc=!strcmp(p->type,"proc");
+    if((ctx->phase==2 && !proc) || command>1)return -KERNEL_EINVAL;
     if (!strcmp(p->type,"overlay")) {
-        int layer=overlay_layer_index(key,strlen(key));
-        if (command!=1 || layer<0) return -KERNEL_EINVAL;
-        int error=overlay_layer_value(&value,candidate,layer,false);
-        if (error) return error;
-        struct kernel_vfs_path *path=NULL;
+        if (command!=1) return -KERNEL_EINVAL;
         KERNEL_FS_PATHS(paths,fs);
-        error=overlay_resolve_layer(&paths,layer,candidate,&path);
-        if (error) return error;
-        if (p->overlay_layers[layer] && kernel_vfs_path_release(&p->overlay_layers[layer])) __builtin_trap();
-        p->overlay_layers[layer]=path;
-        return 0;
+        return overlay_option(fs->heap,&paths,&p->overlay,key,strlen(key),&value,candidate,false);
     }
     int tmpfs=!strcmp(p->type,"tmpfs") || !strcmp(p->type,"devtmpfs"),devpts=!strcmp(p->type,"devpts");
     const char *scalar=command==0?NULL:value;
+    struct kernel_vfat_options fat_options;
+    uint64_t proc_options=KERNEL_PROC_MOUNT_DEFAULT;
     int error=tmpfs?kernel_tmpfs_check_mount_parameter(ctx->heap,key,scalar):
         devpts?kernel_devpts_check_mount_parameter(key,scalar):
+        proc?kernel_procfs_option(&proc_options,key,strlen(key),scalar,scalar?strlen(scalar):0):
+        !strcmp(p->type,"vfat")?kernel_vfat_option(&fat_options,key,strlen(key),scalar,scalar?strlen(scalar):0):
         !strcmp(p->type,"hugetlbfs")?kernel_hugetlbfs_check_mount_parameter(key,scalar):-KERNEL_EINVAL;
     if(error)return error;
     int flag=command==0;
@@ -369,7 +458,7 @@ int kernel_mount_context_configure(struct kernel_open_file_description *file,con
         if(ctx->phase!=0)return -KERNEL_EBUSY;
         if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))return -KERNEL_EPERM;
         int error=kernel_mount_create(fs,&ctx->parameters,ctx->creator,command==8,&ctx->root);
-        overlay_release_layers(ctx->parameters.overlay_layers);
+        overlay_release_layers(ctx->heap,&ctx->parameters.overlay);
         ctx->phase=error?3:1;return error;
     }
     if(command==7) {

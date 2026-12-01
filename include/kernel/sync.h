@@ -12,6 +12,7 @@ struct kernel_lock_waiter;
 struct kernel_mm_user_pin;
 struct kernel_page_cache_write_borrow;
 struct kernel_task;
+struct kernel_pid;
 struct ext4_operation;
 struct ext4_fs;
 struct boaros_lwext4_resource;
@@ -54,12 +55,19 @@ struct boaros_lwext4_resource_set {
     unsigned retry, request_count;
     struct boaros_lwext4_resource_request requests[BOAROS_LWEXT4_INLINE_RESOURCES];
 };
+struct kernel_file_io_actor {
+    struct kernel_task *task;
+    uint64_t fsize_limit;
+    struct kernel_pid *pid, *tid;
+    const unsigned *stopping;
+};
 struct kernel_io_context {
     struct kernel_lock_guard *locks;
     struct kernel_mm_user_pin *user_pins;
     struct kernel_page_cache_write_borrow *cache_writes;
     /* 同步执行请求借用被阻塞的原调用者，磁盘读记账随实际I/O归属。 */
     struct kernel_task *account_task;
+    const struct kernel_file_io_actor *file_actor;
     unsigned allocation_depth;
     uint32_t reclaim_depth;
     unsigned backend_depth;

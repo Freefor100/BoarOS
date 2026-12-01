@@ -20,10 +20,10 @@
 
 | 子系统领域 | 待补齐的特性清单 |
 | :--- | :--- |
-| **文件系统与存储** | 挂载用户身份映射（ID-mapped mounts）、同步挂载属性、延迟时间戳更新（`lazytime`）、强制卸载（`MNT_FORCE`）、叠加文件系统（OverlayFS）的多下层配置与跨层重命名、`fanotify` 文件范围预访问通知，以及 `RWF_NOWAIT` 的直接输入输出和写入。 |
+| **文件系统与存储** | 挂载用户身份映射（ID-mapped mounts）、同步挂载属性、延迟时间戳更新（`lazytime`）、强制卸载（`MNT_FORCE`）、叠加文件系统（OverlayFS）的跨层目录重命名、`fanotify` 文件范围预访问通知，以及 `RWF_NOWAIT` 的直接输入输出和写入。 |
 | **内存与容器隔离** | 交换空间（Swap）、透明大页（Transparent Huge Pages，THP）的后台合并和文件后备、用户命名空间（User Namespace）及控制组第二版（cgroup v2）的内存与处理器时间控制器。现有[任务数控制器](modules/kernel-scheduler.md#54-控制组第二版的任务数限制)按组限制线程数。 |
 | **网络与 eBPF 扩展** | IPv6 报文分片重组、组播侦听发现协议第二版（Multicast Listener Discovery version 2，MLDv2）、虚拟以太网的 IPv6 配置、每接口多个 IPv4 地址和策略路由。扩展伯克利数据包过滤器（extended Berkeley Packet Filter，eBPF）还需补齐部分挂载点及双架构即时编译（Just-In-Time，JIT）后端。 |
-| **异步 I/O 深化** | 补齐共享输入输出环的通用异步执行、提交轮询、直接输入输出完成轮询和常规套接字的多次完成。扩展独立接收队列之外的网卡与分流方式。 |
+| **异步输入输出深化** | 将共享输入输出环的异步执行从普通文件扩展到更多操作。补齐提交轮询、直接输入输出完成轮询及常规套接字的多次完成。扩展独立接收队列之外的网卡与分流方式。 |
 
 ---
 

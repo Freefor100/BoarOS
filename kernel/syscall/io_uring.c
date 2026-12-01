@@ -25,6 +25,7 @@
 #include "../../fs/char_device_internal.h"
 #include "../../fs/files/private.h"
 #include "../../fs/open_file_internal.h"
+#include "../../fs/uaccess_iov_internal.h"
 #include <string.h>
 
 /* Linux UAPI, pinned at references/sources.tsv. Offsets for the shared
@@ -72,7 +73,7 @@ enum {
 };
 enum {
     URING_FEAT_SINGLE_MMAP = 1U << 0, URING_FEAT_NODROP = 1U << 1,
-    URING_FEAT_SUBMIT_STABLE = 1U << 2, URING_FEAT_EXT_ARG = 1U << 8,
+    URING_FEAT_SUBMIT_STABLE = 1U << 2, URING_FEAT_RW_CUR_POS = 1U << 3, URING_FEAT_EXT_ARG = 1U << 8,
     URING_FEAT_CQE_SKIP = 1U << 11,
 };
 #define URING_OFF_CQ_RING UINT64_C(0x8000000)
@@ -118,6 +119,12 @@ struct uring_file_table {
     struct kernel_open_file_description *files[];
 };
 struct uring_pending;
+struct uring_file_batch;
+struct uring_order {
+    struct uring_order *next, **previous;
+    uint64_t number;
+    bool drain;
+};
 struct uring_personality {
     struct uring_personality *next;
     const struct kernel_credentials *credentials;
@@ -157,6 +164,14 @@ struct kernel_io_uring {
     struct kernel_raw_lock cq_lock;
     struct kernel_wait_queue ready, work;
     struct kernel_thread_join worker;
+    struct kernel_wait_queue file_ready;
+    struct kernel_thread_join file_worker;
+    struct kernel_files file_context;
+    struct uring_file_batch *file_batches, *last_file_batch;
+    unsigned file_worker_state, file_pending;
+    struct uring_order *order, **order_tail, *drain;
+    uint64_t order_number;
+    bool drain_disabled;
     struct uring_pending *pending, *work_head, **work_tail, *zcrx_parked;
     struct kernel_avl_node *pending_by_data, *timers[2];
     struct kernel_open_file_description *retired;
@@ -193,6 +208,7 @@ struct kernel_io_uring_call {
     struct uring_fixed_buffers *preparing_buffers;
     struct kernel_io_uring *preparing_ring;
     struct kernel_io_uring_zcrx *preparing_zcrx;
+    struct uring_file_batch *preparing_batch;
     struct kernel_files_fd_reservation *preparing_fd;
     unsigned first, submitted, staged_completions;
     bool allocated;
@@ -208,14 +224,17 @@ struct uring_pending {
     struct uring_pending *next, **previous, *work_next, *peer;
     struct uring_pending *zcrx_next, **zcrx_previous;
     struct kernel_avl_node deadline_node, data_node;
+    struct uring_order order;
     struct kernel_wait_node watch;
     uint64_t data, deadline;
     uint32_t events, zcrx_remaining;
     unsigned zcrx : 1, zcrx_bounded : 1;
     unsigned queued : 1, active : 1, canceled : 1, busy : 1, dirty : 1;
-    unsigned realtime : 1, uses_realtime : 1;
+    unsigned realtime : 1, uses_realtime : 1, file_work : 1;
 };
 static void stop_worker(struct kernel_io_uring *);
+static int stop_file_worker(struct kernel_io_uring *);
+static void release_preparing_batch(struct kernel_io_uring *, struct uring_file_batch *);
 static void refill_zcrx(struct kernel_io_uring *);
 static void destroy_waiters(struct kernel_wait_queue *);
 static struct kernel_wait_queue wall_changed = KERNEL_WAIT_QUEUE_STATIC_INITIALIZER;
@@ -358,6 +377,7 @@ int kernel_io_uring_release_file(struct kernel_open_file_description *file)
 {
     struct kernel_io_uring *ring = from_file(file);
     if (!ring) return 0;
+    if (stop_file_worker(ring)) return -KERNEL_EAGAIN;
     stop_worker(ring);
     if (kernel_io_uring_zcrx_release(&ring->zcrx)) return -KERNEL_EAGAIN;
     while (ring->retired) {
@@ -397,6 +417,7 @@ int kernel_io_uring_release_file(struct kernel_open_file_description *file)
     }
     destroy_waiters(&ring->ready);
     destroy_waiters(&ring->work);
+    destroy_waiters(&ring->file_ready);
     while (ring->overflow) {
         struct uring_overflow *entry = ring->overflow;
         ring->overflow = entry->next;
@@ -585,7 +606,7 @@ static __attribute__((noinline)) int setup_ring(struct kernel_io_uring_call *cal
     params.sq_entries = sq;
     params.cq_entries = cq;
     params.features = URING_FEAT_SINGLE_MMAP|URING_FEAT_NODROP|
-        URING_FEAT_SUBMIT_STABLE|URING_FEAT_EXT_ARG|URING_FEAT_CQE_SKIP;
+        URING_FEAT_SUBMIT_STABLE|URING_FEAT_RW_CUR_POS|URING_FEAT_EXT_ARG|URING_FEAT_CQE_SKIP;
 #define SHARED(field) offsetof(struct uring_shared, field)
     params.sq = (struct uring_sq_offsets){
         .head=SHARED(sq_head), .tail=SHARED(sq_tail), .ring_mask=SHARED(sq_mask),
@@ -604,7 +625,9 @@ static __attribute__((noinline)) int setup_ring(struct kernel_io_uring_call *cal
     if (error) goto fail;
     kernel_wait_queue_init(&ring->ready);
     kernel_wait_queue_init(&ring->work);
+    kernel_wait_queue_init(&ring->file_ready);
     ring->work_tail = &ring->work_head;
+    ring->order_tail = &ring->order;
     if ((flags & (URING_SINGLE_ISSUER|URING_DISABLED)) == URING_SINGLE_ISSUER) {
         ring->issuer = kernel_task_current();
         kernel_task_storage_get(ring->issuer);
@@ -969,7 +992,7 @@ static int64_t dispatch_sqe(struct kernel_io_uring *ring, struct kernel_files *f
 static int validate_sqe(const struct kernel_io_uring *ring, const struct uring_sqe *sqe)
 {
     const unsigned known = URING_FIXED_FILE|URING_LINK|URING_HARDLINK|URING_BUFFER_SELECT|
-        URING_SKIP_SUCCESS;
+        URING_SKIP_SUCCESS|URING_DRAIN|URING_ASYNC;
     if (!opcode_supported(sqe->opcode) || (sqe->flags & ~known) ||
         (sqe->flags & (URING_LINK|URING_HARDLINK)) == (URING_LINK|URING_HARDLINK))
         return -KERNEL_EINVAL;
@@ -1046,10 +1069,54 @@ static void completion_unstage(struct kernel_io_uring *ring, struct kernel_io_ur
     ring->cq_reserved-=call->staged_completions;
     call->staged_completions=0;
 }
+static void order_transfer_locked(struct kernel_io_uring *ring,struct uring_order *from,
+    struct uring_order *to)
+{
+    *to=*from;
+    *to->previous=to;
+    if (to->next) to->next->previous=&to->next;
+    else ring->order_tail=&to->next;
+    if (ring->drain==from) ring->drain=to;
+    from->previous=NULL;
+}
+
+static bool order_remove_locked(struct kernel_io_uring *ring,struct uring_order *order)
+{
+    if (!order || !order->previous) return false;
+    bool wake=ring->drain && ring->order==order;
+    *order->previous=order->next;
+    if (order->next) order->next->previous=order->previous;
+    else ring->order_tail=order->previous;
+    if (ring->drain==order) {
+        struct uring_order *next=order->next;
+        while (next && !next->drain) next=next->next;
+        ring->drain=next;
+        wake=true;
+    }
+    order->previous=NULL;
+    return wake;
+}
+
+static void order_append(struct kernel_io_uring *ring,struct uring_order *order,bool drain)
+{
+    KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+    *order=(struct uring_order){.previous=ring->order_tail,.number=++ring->order_number,.drain=drain};
+    *order->previous=order;
+    ring->order_tail=&order->next;
+    if (drain && !ring->drain) ring->drain=order;
+}
+
+static bool order_blocked_locked(const struct kernel_io_uring *ring,const struct uring_order *order)
+{
+    return ring->drain && (order->number>ring->drain->number ||
+        (ring->drain==order && ring->order!=order));
+}
+
 static void complete_sqe(struct kernel_io_uring *ring, const struct uring_completion *cqe,
-    struct uring_overflow *spare, bool from_worker)
+    struct uring_overflow *spare, bool from_worker,struct uring_order *order)
 {
     bool deferred = from_worker && (ring->flags & URING_DEFER_TASKRUN);
+    bool wake_files;
     {
         KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
         if (!spare) ring->cq_reserved--;
@@ -1067,8 +1134,10 @@ static void complete_sqe(struct kernel_io_uring *ring, const struct uring_comple
             __atomic_fetch_or(&ring->shared->sq_flags, deferred ? URING_SQ_TASKRUN : URING_CQ_OVERFLOW,
                 __ATOMIC_RELAXED);
         }
+        wake_files=order_remove_locked(ring,order);
     }
     if (spare) kernel_heap_release(ring->heap, spare);
+    if (wake_files) wake_queue(&ring->file_ready);
 }
 static void destroy_waiters(struct kernel_wait_queue *queue)
 {
@@ -1126,12 +1195,12 @@ static void attach_pending_locked(struct kernel_io_uring *ring, struct uring_pen
     request->active = 1;
     request->data_node = (struct kernel_avl_node){.key=request->data, .height=1};
     ring->pending_by_data = kernel_avl_insert_node(ring->pending_by_data, &request->data_node);
-    if (!request->file) {
+    if (!request->file && !request->file_work) {
         request->deadline_node = (struct kernel_avl_node){.key=request->deadline, .height=1};
         struct kernel_avl_node **timers = &ring->timers[request->realtime];
         *timers = kernel_avl_insert_node(*timers, &request->deadline_node);
         ring->work_generation++;
-    } else queue_work_locked(request);
+    } else if (!request->file_work) queue_work_locked(request);
 }
 
 static void detach_pending_locked(struct uring_pending *request)
@@ -1140,7 +1209,7 @@ static void detach_pending_locked(struct uring_pending *request)
     struct kernel_io_uring *ring = request->ring;
     *request->previous = request->next;
     if (request->next) request->next->previous = request->previous;
-    if (!request->file) {
+    if (!request->file && !request->file_work) {
         struct kernel_avl_node **timers = &ring->timers[request->realtime];
         *timers = kernel_avl_remove_node(*timers, &request->deadline_node);
     }
@@ -1188,7 +1257,10 @@ static struct uring_pending *next_work_locked(struct kernel_io_uring *ring, uint
         if (!ring->work_head) ring->work_tail = &ring->work_head;
         request->work_next = NULL;
         request->queued = 0;
-    } else if (ring->stopping) request = ring->pending;
+    } else if (ring->stopping) {
+        request=ring->pending;
+        while (request && request->file_work) request=request->next;
+    }
     else if (current && current->key <= now) request = timer_from_node(current);
     else if (absolute && absolute->key <= wall) request = timer_from_node(absolute);
     if (request) {
@@ -1255,13 +1327,13 @@ static void run_zcrx(struct uring_pending *request)
     if (finished) {
         if (kernel_wait_node_remove_sync(&request->watch)) __builtin_trap();
         retire_operand(ring, &request->file);
-        kernel_heap_release(ring->heap, request);
     }
     if (publish) {
         cqe.result = result;
-        complete_sqe(ring, &cqe, completed, true);
+        complete_sqe(ring,&cqe,completed,true,finished?&request->order:NULL);
         notify_batch(ring, 1, true);
     }
+    if (finished) kernel_heap_release(ring->heap,request);
 }
 
 static void run_pending(struct uring_pending *request)
@@ -1301,7 +1373,7 @@ static void run_pending(struct uring_pending *request)
     if (request->signal_recipient) kernel_task_identity_put(request->signal_recipient);
     retire_operand(ring,&request->file);
     struct uring_completion cqe = {.data=request->data, .result=result};
-    complete_sqe(ring,&cqe,request->spare,true);
+    complete_sqe(ring,&cqe,request->spare,true,&request->order);
     kernel_heap_release(ring->heap,request);
     notify_batch(ring,1,true);
 }
@@ -1436,7 +1508,7 @@ static void initialize_timer(struct uring_pending *request, struct kernel_io_uri
 static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
     const struct uring_sqe *sqe, struct kernel_open_file_description **file,
     struct uring_overflow *spare, int64_t *result, const struct uring_sqe *linked,
-    struct uring_overflow *linked_spare)
+    struct uring_overflow *linked_spare,struct uring_order *order,struct uring_order *linked_order)
 {
     struct kernel_wait_queue *queue = NULL;
     uint32_t events = 0;
@@ -1513,8 +1585,12 @@ static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
     *file = NULL;
     {
         KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+        order_transfer_locked(ring,order,&pending->order);
         attach_pending_locked(ring,pending);
-        if (pending->peer) attach_pending_locked(ring,pending->peer);
+        if (pending->peer) {
+            order_transfer_locked(ring,linked_order,&pending->peer->order);
+            attach_pending_locked(ring,pending->peer);
+        }
     }
     wake_queue(&ring->work);
     return 1;
@@ -1534,6 +1610,7 @@ static int cancel_pending(struct kernel_io_uring *ring, struct kernel_mm *mm, co
         if (!(flags & URING_TIMEOUT_ABS)) replacement = kernel_time_monotonic_after(replacement);
     }
     int result = -KERNEL_ENOENT;
+    bool file_work=false;
     {
         KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
         struct kernel_avl_node *first = NULL;
@@ -1544,7 +1621,7 @@ static int cancel_pending(struct kernel_io_uring *ring, struct kernel_mm *mm, co
         for (struct kernel_avl_node *node = first; node && node->key == sqe->address;
              node = kernel_avl_next(ring->pending_by_data, node)) {
             struct uring_pending *request = (void *)((char *)node - offsetof(struct uring_pending, data_node));
-            if (request->canceled ||
+            if (request->canceled || (request->file_work && sqe->opcode!=URING_OP_ASYNC_CANCEL) ||
                 (sqe->opcode == URING_OP_POLL_REMOVE && !request->file) ||
                 (sqe->opcode == URING_OP_TIMEOUT_REMOVE && request->file)) continue;
             if (update) {
@@ -1558,14 +1635,16 @@ static int cancel_pending(struct kernel_io_uring *ring, struct kernel_mm *mm, co
                 *timers = kernel_avl_insert_node(*timers, &request->deadline_node);
                 ring->work_generation++;
             } else {
+                if (request->file_work && request->busy) return -KERNEL_EALREADY;
                 request->canceled = 1;
-                queue_work_locked(request);
+                file_work=request->file_work;
+                if (!file_work) queue_work_locked(request);
             }
             result = 0;
             break;
         }
     }
-    if (!result) wake_queue(&ring->work);
+    if (!result) wake_queue(file_work?&ring->file_ready:&ring->work);
     return result;
 }
 
@@ -1647,6 +1726,7 @@ static int register_restrictions(struct kernel_io_uring *ring, struct kernel_mm 
 
 struct uring_submission {
     struct uring_sqe sqe;
+    struct uring_order order;
     struct kernel_open_file_description *file;
     struct kernel_open_file_description *file_in;
     struct uring_overflow *spare;
@@ -1656,6 +1736,347 @@ struct uring_submission {
     int error;
     bool linked_file;
 };
+
+struct uring_file_item {
+    struct uring_pending pending;
+    struct uring_sqe sqe;
+    struct kernel_uaccess_iov_snapshot iov;
+    const struct kernel_credentials *credentials;
+    struct uring_fixed_buffers *buffers;
+    int error;
+    bool new_spare, new_credentials;
+};
+
+struct uring_file_batch {
+    struct uring_file_batch *next;
+    struct kernel_heap *heap;
+    struct kernel_mm mm;
+    struct kernel_file_io_actor actor;
+    unsigned count, prepared, first;
+    bool cancel_next;
+    struct uring_file_item items[];
+};
+
+static struct uring_file_batch *retired_mm;
+
+int kernel_io_uring_mm_cleanup_pending(void)
+{ return __atomic_load_n(&retired_mm,__ATOMIC_ACQUIRE)!=NULL; }
+
+static void queue_mm_cleanup(struct uring_file_batch *batch)
+{
+    struct uring_file_batch *first=__atomic_load_n(&retired_mm,__ATOMIC_RELAXED);
+    do {batch->next=first;} while (!__atomic_compare_exchange_n(&retired_mm,&first,batch,1,
+        __ATOMIC_RELEASE,__ATOMIC_RELAXED));
+    kernel_scheduler_notify_cleanup();
+}
+
+int kernel_io_uring_mm_cleanup(void)
+{
+    struct uring_file_batch *batch=__atomic_exchange_n(&retired_mm,NULL,__ATOMIC_ACQUIRE);
+    int error=0;
+    while (batch) {
+        struct uring_file_batch *next=batch->next;
+        if (kernel_mm_release(&batch->mm)) {
+            queue_mm_cleanup(batch);
+            error=-KERNEL_EIO;
+        } else kernel_heap_release(batch->heap,batch);
+        batch=next;
+    }
+    return error;
+}
+
+static void release_file_batch(struct uring_file_batch *batch)
+{
+    if (batch->actor.pid) kernel_task_identity_put(batch->actor.pid);
+    if (batch->actor.tid) kernel_task_identity_put(batch->actor.tid);
+    if (batch->actor.task) kernel_task_storage_put(batch->actor.task);
+    if (batch->mm.state==KERNEL_MM_LIVE && !kernel_mm_try_release_shared(&batch->mm)) {
+        /* Final MM teardown can release a mapping of this very ring. */
+        queue_mm_cleanup(batch);
+    } else kernel_heap_release(batch->heap,batch);
+}
+
+static void release_preparing_batch(struct kernel_io_uring *ring,struct uring_file_batch *batch)
+{
+    if (!batch) return;
+    for (unsigned i=0;i<batch->prepared;i++) {
+        struct uring_file_item *item=&batch->items[i];
+        kernel_uaccess_iov_cleanup(&item->iov,ring->heap);
+        if (item->new_credentials) kernel_credentials_put(item->credentials);
+        if (item->new_spare) kernel_heap_release(ring->heap,item->pending.spare);
+    }
+    release_file_batch(batch);
+}
+
+static bool file_opcode(unsigned opcode)
+{
+    return opcode==URING_OP_READ || opcode==URING_OP_WRITE ||
+        opcode==URING_OP_READV || opcode==URING_OP_WRITEV ||
+        opcode==URING_OP_READ_FIXED || opcode==URING_OP_WRITE_FIXED || opcode==URING_OP_FSYNC;
+}
+
+static bool file_operation(const struct uring_submission *entry)
+{
+    return entry->sqe.opcode==URING_OP_NOP || (file_opcode(entry->sqe.opcode) &&
+        !(entry->sqe.flags&URING_BUFFER_SELECT) &&
+        (entry->error || !entry->file || entry->file->kind==KERNEL_OPEN_FILE_KIND_REGULAR));
+}
+
+static int import_file_iov(struct uring_file_item *item,struct uring_file_batch *batch)
+{
+    unsigned operation=item->sqe.opcode;
+    if (operation==URING_OP_READV || operation==URING_OP_WRITEV) {
+        if (item->sqe.length>1024) return -KERNEL_EINVAL;
+        int64_t result=0;
+        int status=kernel_uaccess_iov_import(&item->iov,batch->heap,&batch->mm,
+            item->sqe.address,item->sqe.length,&result);
+        return status?-KERNEL_EIO:(int)result;
+    }
+    if (operation==URING_OP_READ || operation==URING_OP_WRITE) {
+        uint64_t count=item->sqe.length;
+        if (count>KERNEL_FILES_MAX_RW_COUNT) count=KERNEL_FILES_MAX_RW_COUNT;
+        if (kernel_user_range_check(item->sqe.address,count)) return -KERNEL_EFAULT;
+        item->iov.local[0]=(struct kernel_uaccess_iovec){item->sqe.address,count};
+        item->iov.view=item->iov.local;
+        item->iov.count=1;
+        item->iov.total=count;
+    }
+    return 0;
+}
+
+static int file_item_result(struct uring_file_item *item,struct uring_file_batch *batch,
+    struct kernel_io_uring *ring,struct uring_completion *completion)
+{
+    const struct uring_sqe *sqe=&item->sqe;
+    if (item->error) return item->error;
+    if (sqe->opcode==URING_OP_READ || sqe->opcode==URING_OP_READV ||
+        sqe->opcode==URING_OP_WRITE || sqe->opcode==URING_OP_WRITEV)
+        return (int)kernel_files_uring_regular_rw(&ring->file_context,&batch->mm,&item->pending.file,
+            item->iov.view,item->iov.count,item->iov.total,(int64_t)sqe->offset,sqe->op_flags,
+            sqe->opcode==URING_OP_WRITE || sqe->opcode==URING_OP_WRITEV,false);
+    /* For fixed buffers, operand capture keeps the buffer table referenced
+     * alongside the real file description. */
+    return (int)dispatch_sqe(ring,&ring->file_context,&batch->mm,sqe,&item->pending.file,
+        NULL,NULL,item->buffers,completion);
+}
+
+static void enqueue_file_batch_locked(struct kernel_io_uring *ring,struct uring_file_batch *batch)
+{
+    uint64_t order=batch->items[batch->first].pending.order.number;
+    struct uring_file_batch *last=ring->last_file_batch;
+    if (!last || last->items[last->first].pending.order.number<order) {
+        batch->next=NULL;
+        if (last) last->next=batch;
+        else ring->file_batches=batch;
+        ring->last_file_batch=batch;
+        return;
+    }
+    struct uring_file_batch **at=&ring->file_batches;
+    while (*at && (*at)->items[(*at)->first].pending.order.number<order)
+        at=&(*at)->next;
+    batch->next=*at;
+    *at=batch;
+}
+
+static bool file_worker_waiting(struct kernel_io_uring *ring)
+{
+    KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+    struct uring_file_batch *batch=ring->file_batches;
+    return !ring->stopping && (!batch ||
+        order_blocked_locked(ring,&batch->items[batch->first].pending.order));
+}
+
+static void file_worker(void *context)
+{
+    struct kernel_io_uring *ring=context;
+    for (;;) {
+        struct uring_file_batch *batch;
+        struct uring_file_item *item=NULL;
+        bool canceled=false;
+        {
+            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+            batch=ring->file_batches;
+            if (!batch && ring->stopping) return;
+            if (batch) {
+                item=&batch->items[batch->first];
+                canceled=ring->stopping || item->pending.canceled || batch->cancel_next;
+                if (!ring->stopping && order_blocked_locked(ring,&item->pending.order)) item=NULL;
+                if (item) {
+                    ring->file_batches=batch->next;
+                    if (!ring->file_batches) ring->last_file_batch=NULL;
+                    item->pending.busy=1;
+                }
+            }
+        }
+        if (!item) {
+            enum kernel_wait_wake_reason reason;
+            if (KERNEL_WAIT_RECHECK(&ring->file_ready,0,0,&reason,file_worker_waiting(ring)))
+                __builtin_trap();
+            continue;
+        }
+        const struct kernel_credentials *old=kernel_credentials_override(item->credentials);
+        struct kernel_io_context *io=kernel_io_context_current();
+        io->file_actor=&batch->actor;
+        io->account_task=batch->actor.task;
+        struct uring_completion completion={.data=item->sqe.data};
+        int result=canceled?-KERNEL_ECANCELED:file_item_result(item,batch,ring,&completion);
+        if (result==-KERNEL_ERESTARTSYS && __atomic_load_n(&ring->stopping,__ATOMIC_ACQUIRE))
+            result=-KERNEL_ECANCELED;
+        io->account_task=NULL;
+        io->file_actor=NULL;
+        kernel_credentials_override(old);
+        kernel_credentials_put(item->credentials);
+        bool short_io=result>=0 && item->iov.view && (uint64_t)result<item->iov.total;
+        kernel_uaccess_iov_cleanup(&item->iov,ring->heap);
+        put_buffers(item->buffers);
+        retire_operand(ring,&item->pending.file);
+        if (!short_io && (item->sqe.opcode==URING_OP_READ_FIXED || item->sqe.opcode==URING_OP_WRITE_FIXED))
+            short_io=result>=0 && (uint32_t)result<item->sqe.length;
+        batch->cancel_next=!!(item->sqe.flags&(URING_LINK|URING_HARDLINK)) &&
+            (batch->cancel_next || item->error ||
+             ((item->sqe.flags&URING_LINK) && (result<0 || short_io)));
+        completion.result=result;
+        bool publish=!(item->sqe.flags&URING_SKIP_SUCCESS) || result<0;
+        {
+            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+            detach_pending_locked(&item->pending);
+            ring->file_pending--;
+        }
+        complete_sqe(ring,publish?&completion:NULL,item->pending.spare,true,&item->pending.order);
+        notify_batch(ring,publish,true);
+        if (++batch->first<batch->count) {
+            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+            enqueue_file_batch_locked(ring,batch);
+        } else release_file_batch(batch);
+    }
+}
+
+static int ensure_file_worker(struct kernel_io_uring *ring)
+{
+    if (__atomic_load_n(&ring->file_worker_state,__ATOMIC_ACQUIRE)==2) return 0;
+    unsigned idle=0;
+    if (!__atomic_compare_exchange_n(&ring->file_worker_state,&idle,1,0,
+            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return -KERNEL_EAGAIN;
+    if (kernel_files_create(&ring->file_context,ring->heap)) {
+        __atomic_store_n(&ring->file_worker_state,0,__ATOMIC_RELEASE);
+        return -KERNEL_ENOMEM;
+    }
+#if BOAROS_MAX_CPUS > 1
+    unsigned cpu=kernel_cpu_current()->logical_id;
+#endif
+    KERNEL_SERVICE_SCOPE(service);
+#if BOAROS_MAX_CPUS > 1
+    int status=kernel_thread_create_joinable_worker(file_worker,ring,&ring->file_worker,cpu);
+#else
+    int status=kernel_thread_create_joinable(file_worker,ring,&ring->file_worker);
+#endif
+    if (status) {
+        if (kernel_files_release(&ring->file_context)) __builtin_trap();
+        ring->file_context=(struct kernel_files){0};
+    }
+    __atomic_store_n(&ring->file_worker_state,status?0:2,__ATOMIC_RELEASE);
+    return status ? -KERNEL_EAGAIN : 0;
+}
+
+static int stop_file_worker(struct kernel_io_uring *ring)
+{
+    if (ring->file_worker_state==2) {
+        {
+            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+            __atomic_store_n(&ring->stopping,1,__ATOMIC_RELEASE);
+        }
+        wake_queue(&ring->file_ready);
+        wake_queue(&ring->work);
+        kernel_thread_interrupt_joinable_wait(&ring->file_worker);
+        KERNEL_SERVICE_SCOPE(service);
+        kernel_thread_join(&ring->file_worker);
+        ring->file_worker_state=3;
+    }
+    if (ring->file_worker_state==3) {
+        if (kernel_files_release(&ring->file_context)) return -KERNEL_EIO;
+        ring->file_worker_state=0;
+    }
+    return 0;
+}
+
+static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_call *call,
+    struct kernel_mm *mm,struct uring_submission *entries,unsigned count)
+{
+    int error=ensure_file_worker(ring);
+    if (error) return error;
+    struct uring_file_batch *batch=NULL;
+    if (kernel_heap_allocate_zeroed(ring->heap,1,sizeof(*batch)+count*sizeof(*batch->items),(void **)&batch))
+        return -KERNEL_ENOMEM;
+    batch->heap=ring->heap;
+    batch->count=count;
+    call->preparing_batch=batch;
+    if (kernel_mm_acquire(&batch->mm,mm)) {
+        error=-KERNEL_EIO;
+        goto Fail;
+    }
+    batch->actor=(struct kernel_file_io_actor){
+        .task=kernel_task_current(),.fsize_limit=kernel_task_current_fsize_limit(),.stopping=&ring->stopping};
+    kernel_task_identity_get_current_pair(&batch->actor.pid,&batch->actor.tid);
+    kernel_task_storage_get(batch->actor.task);
+    for (unsigned i=0;i<count;i++) {
+        struct uring_submission *entry=&entries[i];
+        struct uring_file_item *item=&batch->items[i];
+        batch->prepared++;
+        item->sqe=entry->sqe;
+        item->pending.ring=ring;
+        item->pending.file_work=1;
+        item->pending.data=entry->sqe.data;
+        if (!entry->spare) {
+            error=completion_reserve_overflow(ring,&item->pending.spare);
+            if (error) goto Fail;
+            item->new_spare=true;
+        }
+        if (!entry->error && entry->linked_file && !entry->file) {
+            KERNEL_LOCK_SCOPE(submission);
+            kernel_mutex_lock(&ring->submit_lock,&submission);
+            entry->error=pin_operands(ring,call->files,&entry->sqe,&entry->file,&entry->file_in);
+        }
+        item->error=entry->error;
+        if (!item->error && !file_operation(entry)) item->error=-KERNEL_EOPNOTSUPP;
+        if (!item->error) item->error=import_file_iov(item,batch);
+        item->credentials=entry->credentials;
+        if (!item->credentials) {
+            item->credentials=kernel_credentials_get(kernel_credentials_current());
+            item->new_credentials=true;
+        }
+    }
+    {
+        KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+        if (count>ring->sq_entries-ring->file_pending) error=-KERNEL_EAGAIN;
+        if (!error) {
+            for (unsigned i=0;i<count;i++) {
+                struct uring_submission *entry=&entries[i];
+                struct uring_file_item *item=&batch->items[i];
+                item->pending.file=entry->file;
+                entry->file=NULL;
+                item->buffers=entry->buffers;
+                entry->buffers=NULL;
+                entry->credentials=NULL;
+                if (item->new_spare) ring->cq_reserved--;
+                else item->pending.spare=entry->spare;
+                order_transfer_locked(ring,&entry->order,&item->pending.order);
+                attach_pending_locked(ring,&item->pending);
+            }
+            ring->file_pending+=count;
+            enqueue_file_batch_locked(ring,batch);
+            call->preparing_batch=NULL;
+            call->first+=count;
+        }
+    }
+    if (!error) {
+        wake_queue(&ring->file_ready);
+        return 0;
+    }
+Fail:
+    call->preparing_batch=NULL;
+    release_preparing_batch(ring,batch);
+    return error;
+}
 
 int kernel_io_uring_abort(struct kernel_task *task)
 {
@@ -1672,6 +2093,8 @@ int kernel_io_uring_abort(struct kernel_task *task)
     call->preparing_file = NULL;
     call->preparing_ring = NULL;
     struct kernel_io_uring *ring = from_file(call->file);
+    release_preparing_batch(ring,call->preparing_batch);
+    call->preparing_batch=NULL;
     completion_unstage(ring, call);
     if (call->overridden) {
         task->credentials_override = call->saved_credentials;
@@ -1684,7 +2107,7 @@ int kernel_io_uring_abort(struct kernel_task *task)
         if (entry->credentials) kernel_credentials_put(entry->credentials);
         put_buffers(entry->buffers);
         struct uring_completion canceled = {.data=entry->sqe.data, .result=-KERNEL_ECANCELED};
-        complete_sqe(ring, &canceled, entry->spare, false);
+        complete_sqe(ring, &canceled, entry->spare, false,&entry->order);
         call->first++;
     }
     if (call->allocated) kernel_heap_release(ring->heap, call->batch);
@@ -1722,7 +2145,7 @@ static unsigned submit_nops(struct kernel_io_uring *ring, unsigned count, unsign
         unsigned old = completed;
         {
             KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
-            if (ring->overflow) return completed;
+            if (ring->overflow || ring->drain) return completed;
             unsigned space = ring->cq_entries - cq_ready(ring) - ring->cq_reserved;
             if (space > count - completed) space = count - completed;
             if (space > 16) space = 16;
@@ -1800,6 +2223,15 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             entry->credentials = NULL;
             entry->buffers = NULL;
             memcpy(&entry->sqe, slot, sizeof(entry->sqe));
+            bool gated;
+            {
+                KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+                gated=ring->drain!=NULL;
+            }
+            if (gated && entry->sqe.opcode!=URING_OP_NOP && !file_opcode(entry->sqe.opcode)) {
+                resource_error=-KERNEL_EAGAIN;
+                break;
+            }
             bool deferred=is_deferred(entry->sqe.opcode) || entry->sqe.opcode==URING_OP_LINK_TIMEOUT;
             if (deferred)
                 completion_unstage(ring, call);
@@ -1818,6 +2250,14 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             ring->sq_head++;
             call->submitted++;
             entry->error = validate_sqe(ring, &entry->sqe);
+            if (!entry->error && (entry->sqe.flags&URING_SKIP_SUCCESS))
+                ring->drain_disabled=true;
+            if (!entry->error && (entry->sqe.flags&URING_DRAIN) && ring->drain_disabled)
+                entry->error=-KERNEL_EOPNOTSUPP;
+            if (!entry->error && (entry->sqe.flags&(URING_ASYNC|URING_DRAIN)) &&
+                entry->sqe.opcode!=URING_OP_NOP && !file_opcode(entry->sqe.opcode))
+                entry->error=-KERNEL_EOPNOTSUPP;
+            order_append(ring,&entry->order,!!(entry->sqe.flags&URING_DRAIN) && !entry->error);
             if (!entry->error && entry->sqe.personality) {
                 struct uring_personality *personality = *personality_slot(ring,entry->sqe.personality);
                 if (!personality) entry->error = -KERNEL_EINVAL;
@@ -1854,6 +2294,39 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
     int events = fast != 0, cancel_next = 0;
     for (unsigned i = 0; i < submitted; i++) {
         struct uring_submission *entry = &batch[i];
+        bool gated;
+        {
+            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+            gated=order_blocked_locked(ring,&entry->order);
+        }
+        bool ordered=gated || (entry->sqe.flags&(URING_ASYNC|URING_DRAIN));
+        bool file_io=file_opcode(entry->sqe.opcode);
+        bool eligible=file_operation(entry);
+        unsigned chain=1;
+        while (i+chain<submitted &&
+               (batch[i+chain-1].sqe.flags&(URING_LINK|URING_HARDLINK))) {
+            if (!file_operation(&batch[i+chain])) {eligible=false;break;}
+            chain++;
+        }
+        int64_t inline_result=-KERNEL_EAGAIN;
+        if (file_io && eligible && chain==1 && !ordered && !entry->error && !cancel_next &&
+            !entry->credentials && !entry->linked_file && entry->sqe.opcode==URING_OP_READ) {
+            const struct uring_sqe *sqe=&entry->sqe;
+            struct kernel_uaccess_iovec iov={sqe->address,sqe->length};
+            if (sqe->length<=KERNEL_FILES_MAX_RW_COUNT && !kernel_user_range_check(iov.base,iov.length))
+                inline_result=kernel_files_uring_regular_rw(files,mm,&entry->file,&iov,1,iov.length,
+                    (int64_t)sqe->offset,sqe->op_flags,false,!(sqe->op_flags&KERNEL_RWF_NOWAIT));
+            else inline_result=-KERNEL_EFAULT;
+        }
+        bool inline_done=inline_result!=-KERNEL_EAGAIN ||
+            (file_io && eligible && !ordered && chain==1 && !entry->error && !cancel_next &&
+             !entry->credentials && !entry->linked_file && entry->sqe.opcode==URING_OP_READ &&
+             (entry->sqe.op_flags&KERNEL_RWF_NOWAIT));
+        if (eligible && (file_io || ordered) && !inline_done && !cancel_next && !entry->error) {
+            int queued=queue_file_batch(ring,call,mm,entry,chain);
+            if (!queued) { i+=chain-1;continue; }
+            entry->error=queued;
+        } else if (!eligible && ordered && !entry->error) entry->error=-KERNEL_EOPNOTSUPP;
         struct uring_submission *linked = NULL;
         if (i + 1 < submitted && (entry->sqe.flags & (URING_LINK|URING_HARDLINK)) &&
             batch[i+1].sqe.opcode == URING_OP_LINK_TIMEOUT && !batch[i+1].error &&
@@ -1867,7 +2340,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             kernel_mutex_lock(&ring->submit_lock, &submission);
             result = pin_operands(ring, files, &entry->sqe, &entry->file, &entry->file_in);
         }
-        if (!result) {
+        if (!result && inline_done) result=inline_result;
+        else if (!result) {
             if (entry->credentials) {
                 call->saved_credentials = kernel_credentials_override(entry->credentials);
                 call->overridden = true;
@@ -1882,7 +2356,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
                 result = -KERNEL_EOPNOTSUPP;
             } else if (is_deferred(entry->sqe.opcode))
                 deferred = defer_sqe(ring, mm, &entry->sqe, &entry->file, entry->spare, &result,
-                    linked ? &linked->sqe : NULL, linked ? linked->spare : NULL);
+                    linked ? &linked->sqe : NULL, linked ? linked->spare : NULL,
+                    &entry->order,linked?&linked->order:NULL);
             else if (entry->sqe.opcode == URING_OP_POLL_REMOVE ||
                      entry->sqe.opcode == URING_OP_TIMEOUT_REMOVE ||
                      entry->sqe.opcode == URING_OP_ASYNC_CANCEL)
@@ -1917,7 +2392,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
         } else cancel_next = (entry->sqe.flags & URING_LINK) && (entry->error || result < 0);
         cqe.result = (int32_t)result;
         int publish = !(entry->sqe.flags & URING_SKIP_SUCCESS) || result < 0;
-        complete_sqe(ring, publish ? &cqe : NULL, entry->spare, false);
+        complete_sqe(ring, publish ? &cqe : NULL, entry->spare, false,&entry->order);
         call->first++;
         events |= publish;
     }

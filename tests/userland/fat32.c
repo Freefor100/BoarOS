@@ -11,6 +11,7 @@
 #include <sys/sendfile.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -209,6 +210,68 @@ static int direct_contract(void)
     return 0;
 }
 
+static int block_attributes(dev_t device)
+{
+    stage="sysfs-partition";
+    CHECK(mkdir("/sys",0755)==0 || errno==EEXIST);
+    CHECK(!mount("sysfs","/sys","sysfs",0,NULL));
+    char number[64],alias[96],target[96],bytes[64];
+    int length=snprintf(number,sizeof(number),"%u:%u\n",major(device),minor(device));
+    CHECK(length>0);
+    int fd=open("/sys/block/vdb/vdb2/dev",O_RDONLY);
+    CHECK(fd>=0 && read(fd,bytes,sizeof(bytes))==length && !memcmp(bytes,number,length) && !close(fd));
+    snprintf(alias,sizeof(alias),"/sys/dev/block/%u:%u",major(device),minor(device));
+    CHECK(readlink(alias,target,sizeof(target))==(ssize_t)strlen("../../block/vdb/vdb2") &&
+          !memcmp(target,"../../block/vdb/vdb2",strlen("../../block/vdb/vdb2")));
+    fd=open("/sys/class/block/vdb2/partition",O_RDONLY);
+    CHECK(fd>=0 && read(fd,bytes,sizeof(bytes))==2 && !memcmp(bytes,"2\n",2) && !close(fd));
+    fd=open("/sys/block/vdb/queue/logical_block_size",O_RDONLY);
+    CHECK(fd>=0 && read(fd,bytes,sizeof(bytes))==4 && !memcmp(bytes,"512\n",4) && !close(fd));
+    CHECK(!mknod("/dev/loop-control",S_IFCHR|0600,makedev(10,237)) || errno==EEXIST);
+    int control=open("/dev/loop-control",O_RDWR);
+    CHECK(control>=0);
+    struct stat st;
+    CHECK(stat("/sys/block/loop37",&st)==-1 && errno==ENOENT);
+    CHECK(ioctl(control,0x4c80,37)==37);
+    fd=open("/sys/block/loop37/dev",O_RDONLY);
+    CHECK(fd>=0 && !ioctl(control,0x4c81,37));
+    CHECK(stat("/sys/block/loop37",&st)==-1 && errno==ENOENT);
+    CHECK(ioctl(control,0x4c80,37)==37);
+    int replacement=open("/sys/block/loop37/dev",O_RDONLY);
+    CHECK(replacement>=0 && read(replacement,bytes,sizeof(bytes))==5 &&
+          !memcmp(bytes,"7:37\n",5));
+    FAILS(read(fd,bytes,sizeof(bytes)),ENODEV);
+    CHECK(!close(fd) && !close(replacement) && !ioctl(control,0x4c81,37) && !close(control));
+    CHECK(!umount("/sys"));
+    return 0;
+}
+
+static int mount_permissions(const char *device)
+{
+    stage="mount-permissions";
+    CHECK(!mount(device,"/fat-test","vfat",0,"uid=4207,gid=4208,umask=0077,fmask=0137"));
+    struct stat st;
+    CHECK(!stat("/fat-test",&st) && st.st_uid==4207 && st.st_gid==4208 && (st.st_mode&0777)==0700);
+    int fd=open("/fat-test/MASK.CHK",O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(fd>=0 && !fstat(fd,&st) && st.st_uid==4207 && st.st_gid==4208 && (st.st_mode&0777)==0640);
+    CHECK(write(fd,"mask",4)==4);
+    CHECK(!fchmod(fd,0440) && !fstat(fd,&st) && (st.st_mode&0777)==0440 && !close(fd));
+    CHECK(!umount("/fat-test"));
+    int fs=syscall(SYS_fsopen,"vfat",0);
+    CHECK(fs>=0 && !syscall(SYS_fsconfig,fs,1,"source",device,0) &&
+          !syscall(SYS_fsconfig,fs,1,"dmask","0027",0) &&
+          !syscall(SYS_fsconfig,fs,6,NULL,NULL,0));
+    int tree=syscall(SYS_fsmount,fs,0,0);
+    CHECK(tree>=0 && !syscall(SYS_move_mount,tree,"",AT_FDCWD,"/fat-test",4));
+    CHECK(!close(tree) && !close(fs));
+    CHECK(!stat("/fat-test",&st) && (st.st_mode&0777)==0750);
+    CHECK(!mkdir("/fat-overlay",0755) &&
+          !mount("overlay","/fat-overlay","overlay",MS_RDONLY,"lowerdir=/fat-test"));
+    CHECK(named("/fat-overlay/MASK.CHK","mask",4) && !umount("/fat-overlay") && !rmdir("/fat-overlay"));
+    CHECK(!unlink("/fat-test/MASK.CHK") && !umount("/fat-test"));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *device = argc > 1 ? argv[1] : "/dev/vdb2";
@@ -222,7 +285,9 @@ int main(int argc, char **argv)
     }
     CHECK(S_ISBLK(node.st_mode));
     if (!strcmp(device, "/dev/vdb2")) CHECK(node.st_rdev == makedev(252, 18));
+    if (!strcmp(device, "/dev/vdb2")) CHECK(!block_attributes(node.st_rdev));
     CHECK(mkdir("/fat-test", 0755) == 0 || errno == EEXIST);
+    CHECK(!mount_permissions(device));
     CHECK(mount(device, "/fat-test", "vfat", 0, 0) == 0);
     /* 独占自己的目录；旧失败留下的文件必须由调用者检查，不能偷偷覆盖。 */
     CHECK(mkdir(BASE, 0755) == 0);

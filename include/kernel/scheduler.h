@@ -336,6 +336,7 @@ enum kernel_scheduler_status kernel_thread_set_cpu_mask(struct kernel_thread_joi
 int kernel_scheduler_core_quiescent(struct kernel_cpu *);
 #endif
 void kernel_thread_join(struct kernel_thread_join *join);
+void kernel_thread_interrupt_joinable_wait(struct kernel_thread_join *join);
 
 enum kernel_scheduler_status kernel_scheduler_yield_current(void);
 

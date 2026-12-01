@@ -22,6 +22,10 @@
 #include <fcntl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <poll.h>
 #include <linux/futex.h>
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"SECCOMP FAIL %d: %s errno=%d\n",__LINE__,#x,errno);exit(1);}}while(0)
 static const char *self;
@@ -406,11 +410,76 @@ static void restart_rejected(void)
         CHECK(!kill(p,SIGCONT));joined(p,0);
     }
 }
+static void user_notification(void)
+{
+    nnp();
+    struct seccomp_notif_sizes sizes;
+    CHECK(!syscall(SYS_seccomp,SECCOMP_GET_NOTIF_SIZES,0,&sizes));
+    CHECK(sizes.seccomp_notif==sizeof(struct seccomp_notif) &&
+          sizes.seccomp_notif_resp==sizeof(struct seccomp_notif_resp) &&
+          sizes.seccomp_data==sizeof(struct seccomp_data));
+    struct sock_filter filter[]={BPF_STMT(BPF_LD|BPF_W|BPF_ABS,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getppid,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+    struct sock_fprog program={.len=4,.filter=filter};
+    int listener=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,
+                         SECCOMP_FILTER_FLAG_NEW_LISTENER | (1U<<5),&program);
+    CHECK(listener>=0 && fcntl(listener,F_GETFD)==FD_CLOEXEC);
+    int source=open("/dev/null",O_RDWR);
+    CHECK(source>=0);
+    int epoll=epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event={.events=EPOLLIN};
+    CHECK(epoll>=0 && !epoll_ctl(epoll,EPOLL_CTL_ADD,listener,&event));
+    pid_t owner=getpid(), child=fork();
+    CHECK(child>=0);
+    if (!child) {
+        CHECK(!close(epoll) && !close(listener) && dup2(source,75)==75 && !close(source));
+        CHECK(syscall(SYS_getppid)==42);
+        CHECK(syscall(SYS_getppid)==-1 && errno==EACCES);
+        CHECK(syscall(SYS_getppid)==owner);
+        CHECK(syscall(SYS_getppid)==75 && fcntl(75,F_GETFD)==FD_CLOEXEC);
+        CHECK(syscall(SYS_getppid)==-1 && errno==ENOSYS);
+        _exit(0);
+    }
+    size_t page=sysconf(_SC_PAGESIZE);
+    void *read_only=mmap(NULL,page,PROT_READ,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(read_only!=MAP_FAILED);
+    struct pollfd ready={.fd=listener,.events=POLLIN};
+    CHECK(epoll_wait(epoll,&event,1,3000)==1 && (event.events&EPOLLIN));
+    CHECK(poll(&ready,1,3000)==1 && (ready.revents&POLLIN));
+    CHECK(ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,read_only)==-1 && errno==EFAULT);
+    CHECK(!munmap(read_only,page));
+    for (unsigned step=0;step<5;step++) {
+        struct seccomp_notif notice={0};
+        CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notice));
+        CHECK(notice.pid==(unsigned)child && notice.data.nr==SYS_getppid && !notice.flags);
+        CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notice.id));
+        if (step==4) break;
+        if (step==3) {
+            struct seccomp_notif_addfd add={.id=notice.id,.flags=3,.srcfd=source,
+                                           .newfd=75,.newfd_flags=O_CLOEXEC};
+            CHECK(ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add)==75);
+        } else {
+            struct seccomp_notif_resp response={.id=notice.id,.val=step==0?42:0,
+                .error=step==1?-EACCES:0,.flags=step==2?SECCOMP_USER_NOTIF_FLAG_CONTINUE:0};
+            CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&response));
+        }
+        CHECK(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notice.id)==-1 && errno==ENOENT);
+    }
+    CHECK(!close(listener) && !close(epoll) && !close(source));
+    joined(child,0);
+}
+
 int main(int argc,char **argv)
 {
     if(argc>1&&!strcmp(argv[1],"exec-thread")){CHECK(prctl(PR_GET_SECCOMP)==2);CHECK(syscall(SYS_getpid)==-1&&errno==EAGAIN);return 0;}
     if(argc>1&&!strcmp(argv[1],"exec")){CHECK(prctl(PR_GET_SECCOMP)==2);CHECK(syscall(SYS_getpid)==-1&&errno==EACCES);return 0;}
     setvbuf(stdout,0,_IONBF,0);alarm(40);self=argv[0];initial_mode=prctl(PR_GET_SECCOMP);
+    child_case(user_notification,0);puts("SECCOMP notification, response and descriptor installation PASS");
+    if (argc>1 && !strcmp(argv[1],"notification-only")) {
+        if (getpid()==1) reboot(RB_POWER_OFF);
+        return 0;
+    }
     child_case(restart_rejected,0);puts("SECCOMP rejected restart state/PC PASS");
     child_case(trap_return,0);child_case(trap_thread,0);child_case(trap_ptrace,0);child_case(trap_blocked,SIGSYS);child_case(trap_ignored,SIGSYS);puts("SECCOMP TRAP metadata/return/forced PASS");
     child_case(errors,0);puts("SECCOMP errors PASS");

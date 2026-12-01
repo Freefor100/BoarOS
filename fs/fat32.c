@@ -18,7 +18,7 @@ struct fat_inode {
     uint32_t cursor, cursor_index;
     uint64_t prepared_end;
     uint64_t direct_limit; /* Linux FAT mmu_private: initialized allocation frontier. */
-    uint8_t slots, linked, measured, times_dirty;
+    uint8_t slots, linked, measured, times_dirty, attribute_read_only;
     struct kernel_vfs_timespec atime, mtime, ctime;
     struct fat_inode *retired_next;
 };
@@ -29,6 +29,7 @@ struct fat_mount {
     struct kernel_vfs_mount *mount;
     struct kernel_block_device *block;
     struct kernel_mutex metadata;
+    struct kernel_vfat_options options;
     struct fat_id_tree inodes;
     struct fat_entry_tree entries;
     struct fat_inode *retired_inodes;
@@ -47,8 +48,45 @@ static int entry_compare(const struct fat_inode *a, const struct fat_inode *b)
 RB_GENERATE_INTERNAL(fat_id_tree, fat_inode, by_id, id_compare, static inline)
 RB_GENERATE_INTERNAL(fat_entry_tree, fat_inode, by_entry, entry_compare, static inline)
 static const struct kernel_vfs_backend fat_ops;
+
+int kernel_vfat_option(struct kernel_vfat_options *options, const char *key, size_t key_length,
+    const char *value, size_t value_length)
+{
+    if (!value || !value_length) return -KERNEL_EINVAL;
+    bool mask = key_length == 5;
+    unsigned base = mask ? 8U : 10U;
+    uint32_t number = 0;
+    for (size_t i = value[0] == '+'; i < value_length; i++) {
+        unsigned digit = (unsigned char)value[i] - '0';
+        if (digit >= base || number > (UINT32_MAX - digit) / base) return -KERNEL_EINVAL;
+        number = number * base + digit;
+    }
+    if (value_length == 1 && value[0] == '+') return -KERNEL_EINVAL;
+    if (mask) number &= 0777U;
+    else if (number == UINT32_MAX) return -KERNEL_EINVAL;
+    if (key_length == 3 && !memcmp(key,"uid",3)) options->uid = number;
+    else if (key_length == 3 && !memcmp(key,"gid",3)) options->gid = number;
+    else if (mask && !memcmp(key,"umask",5)) options->fmask = options->dmask = number;
+    else if (mask && !memcmp(key,"fmask",5)) options->fmask = number;
+    else if (mask && !memcmp(key,"dmask",5)) options->dmask = number;
+    else return -KERNEL_EINVAL;
+    return 0;
+}
+
+static uint32_t fat_mode(const struct fat_mount *m, bool directory, bool read_only)
+{
+    if (directory) return KERNEL_VFS_S_IFDIR | (0777U & ~m->options.dmask);
+    return KERNEL_VFS_S_IFREG | ((read_only ? 0555U : 0777U) & ~m->options.fmask);
+}
 static struct kernel_vfs_timespec from_dos(uint16_t date, uint16_t clock);
 static struct fat_mount *fm(struct kernel_vfs_instance *i) { return i->backend_data; }
+int kernel_vfat_mount_options(const struct kernel_vfs_mount *mount, struct kernel_vfat_options *options)
+{
+    struct kernel_vfs_instance *instance = mount->private_data;
+    if (instance->ops != &fat_ops) return 0;
+    *options = fm(instance)->options;
+    return 1;
+}
 static struct fat_inode *fi(struct kernel_vfs_node *n) { return n->backend_data; }
 static uint16_t le16(const uint8_t *p) { return p[0] | (uint16_t)p[1] << 8; }
 static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
@@ -448,8 +486,8 @@ static int record_inode(struct fat_mount *m, uint64_t parent, const struct fat_r
         i->first = ((uint32_t)le16(record->raw + 20) << 16) | le16(record->raw + 26);
         i->first &= 0x0fffffff; i->size = le32(record->raw + 28);
         i->direct_limit = i->size;
-        i->mode = (record->raw[11] & 16 ? KERNEL_VFS_S_IFDIR : KERNEL_VFS_S_IFREG) | 0777;
-        if (record->raw[11] & 1) i->mode &= ~0222U;
+        i->attribute_read_only = !!(record->raw[11] & 1);
+        i->mode = fat_mode(m, !!(record->raw[11] & 16), i->attribute_read_only);
         if (record->raw[11] & 16) i->size = 0;
         i->atime = from_dos(le16(record->raw + 18), 0);
         i->mtime = from_dos(le16(record->raw + 24), le16(record->raw + 22));
@@ -526,7 +564,7 @@ static int store_inode(struct fat_mount *m, struct fat_inode *i)
     if (!raw[0] || raw[0] == 0xe5 || raw[11] == 15) return fail(m, -KERNEL_EUCLEAN);
     put16(raw + 20, i->first >> 16); put16(raw + 26, i->first);
     put32(raw + 28, (i->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR ? 0 : i->size);
-    raw[11] = (raw[11] & ~1U) | ((i->mode & 0222) ? 0 : 1);
+    raw[11] = (raw[11] & ~1U) | i->attribute_read_only;
     entry_times(raw, i);
     r = bytes(m, i->entry, raw, 32, 1);
     if (!r) i->times_dirty = 0;
@@ -695,6 +733,8 @@ static int open_inode(struct kernel_vfs_mount *mount, const char *path, uint64_t
         if (!i || !i->linked) return -KERNEL_ENOENT;
         r = alloc(m, sizeof(*node), (void **)&node); if (r) return r;
         node->inode = i->id; node->mode = i->mode; node->size = i->size;
+        node->uid = m->options.uid;
+        node->gid = m->options.gid;
         node->max_size = UINT32_MAX; node->backend_data = i;
         __atomic_add_fetch(&i->handles, 1, __ATOMIC_RELAXED);
     }
@@ -764,7 +804,6 @@ static int create_child(struct fat_mount *m, uint64_t parent_inode, const char *
         if (r) return r;
     }
     uint8_t raw[32] = {0}; raw[11] = directory ? 16 : 32;
-    if (!(mode & 0222)) raw[11] |= 1;
     put16(raw + 20, fresh.first >> 16); put16(raw + 26, fresh.first); entry_times(raw, &fresh);
     r = add_entry(m, parent, name, n, raw, &record);
     if (r) { if (!m->error && fresh.first) (void)free_chain(m, fresh.first); return r; }
@@ -1097,6 +1136,7 @@ static int stat_inode(const struct kernel_vfs_file *file, struct kernel_vfs_stat
     r = measure(m, i); if (r) return r;
     uint64_t size = (i->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR ? (uint64_t)i->clusters * m->cluster_size : node->size;
     *stat = (struct kernel_vfs_stat){.dev = m->instance.device_id, .ino = i->id, .mode = i->mode,
+        .uid = m->options.uid, .gid = m->options.gid,
         .nlink = i->linked ? ((i->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR ? 2 : 1) : 0,
         .size = size, .blocks = (uint64_t)i->clusters * m->cluster_size / 512,
         .blksize = m->cluster_size, .atime = i->atime, .mtime = i->mtime, .ctime = i->ctime};
@@ -1182,8 +1222,16 @@ static int set_mode(struct kernel_vfs_file *file, uint32_t mode)
     int allowed=kernel_vfs_chmod_allowed(node->uid,node->gid,&mode); if (allowed) return allowed;
     int r = fat_error(node->instance); if (r) return r;
     struct fat_inode *i = fi(node);
-    /* FAT's persistent permission is the read-only attribute. */
-    i->mode = (i->mode & KERNEL_VFS_S_IFMT) | 0555 | (mode & 0222 ? 0222 : 0);
+    if (mode & ~(KERNEL_VFS_S_IFMT | 0777U)) return -KERNEL_EPERM;
+    bool directory = (i->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR;
+    uint32_t allowed_mode = fat_mode(m, directory, false) & 0777U;
+    uint32_t requested = mode & allowed_mode;
+    if ((requested & 0555U) != (allowed_mode & 0555U) ||
+        ((requested & 0222U) != (allowed_mode & 0222U) && (directory || (requested & 0222U))))
+        return 0;
+    if (!directory && (allowed_mode & 0222U))
+        i->attribute_read_only = !(requested & 0222U);
+    i->mode = fat_mode(m, directory, i->attribute_read_only);
     node->mode = file->mode = i->mode; i->ctime = now();
     return store_inode(m, i);
 }
@@ -1192,7 +1240,8 @@ static int set_owner(struct kernel_vfs_file *file, uint32_t uid, uint32_t gid)
     struct kernel_vfs_node *node=file->private_data;
     KERNEL_LOCK_SCOPE(io);kernel_vfs_node_lock(node,&io,1);
     int allowed=kernel_vfs_chown_allowed(node->uid,node->gid,node->mode,uid,gid);if (allowed) return allowed;
-    return (uid == 0 || uid == UINT32_MAX) && (gid == 0 || gid == UINT32_MAX) ? 0 : -KERNEL_EPERM;
+    return (uid == node->uid || uid == UINT32_MAX) && (gid == node->gid || gid == UINT32_MAX)
+        ? 0 : -KERNEL_EPERM;
 }
 static int flush_locked(struct fat_mount *m)
 {
@@ -1355,7 +1404,8 @@ static const struct kernel_vfs_backend fat_ops = {
 };
 
 int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_device *block,
-    struct kernel_heap *heap, struct kernel_page_cache *cache, int read_only)
+    struct kernel_heap *heap, struct kernel_page_cache *cache, int read_only,
+    const struct kernel_vfat_options *options)
 {
     if (!mount || mount->state || mount->private_data || !block || !block->logical_block_size || !heap || !cache ||
         cache->state != KERNEL_PAGE_CACHE_LIVE) return -KERNEL_EINVAL;
@@ -1364,6 +1414,7 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
     enum kernel_heap_status allocation=kernel_heap_allocate_zeroed(heap,1,sizeof(*m),(void **)&m);
     if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     m->block=block;m->instance.heap=heap;m->instance.page_cache=cache;
+    if (options) m->options = *options;
     m->instance.backend_data=m;m->instance.ops=&fat_ops;m->instance.read_only=read_only!=0;
     m->handle_epoch = kernel_time_realtime_ns();
     mount->private_data=&m->instance;mount->id=kernel_vfs_allocate_mount_id();mount->state=VFS_MOUNT_STATE_CLEANUP;
@@ -1435,7 +1486,7 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
     struct fat_inode *root_inode = 0; r = alloc(m, sizeof(*root_inode), (void **)&root_inode);
     if (r) goto invalid;
     root_inode->id = root_inode->parent = 1; root_inode->linked = 1;
-    root_inode->mode = KERNEL_VFS_S_IFDIR | 0777; root_inode->first = m->root_cluster;
+    root_inode->mode = fat_mode(m, true, false); root_inode->first = m->root_cluster;
     root_inode->atime = root_inode->mtime = root_inode->ctime = now();
     if (RB_INSERT(fat_id_tree, &m->inodes, root_inode)) __builtin_trap();
     r = measure(m, root_inode); if (r) goto invalid;
