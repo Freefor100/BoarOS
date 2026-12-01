@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <linux/fanotify.h>
 #include <linux/openat2.h>
 #include <linux/stat.h>
 #include <poll.h>
@@ -229,6 +230,87 @@ static void registrations(void)
     CHECK(!unlink("uring-registered") && !close(notification));
     destroy(&r);
     puts("IO_URING PASS registered file survives descriptor reuse and event notification");
+}
+
+static void async_file_drain(void)
+{
+    struct ring r=setup(8);
+    int fd=open("uring-async",O_CREAT|O_TRUNC|O_RDWR,0600);
+    int gate=eventfd(0,EFD_CLOEXEC);
+    CHECK(fd>=0 && gate>=0);
+    char contents[]="deferred write";
+    struct iovec vector={contents,sizeof(contents)};
+    struct timespec timeout={0,20000000};
+    struct io_uring_sqe poll_request={.opcode=IORING_OP_POLL_ADD,.fd=gate,
+                                      .poll_events=POLLIN,.user_data=140};
+    struct io_uring_sqe timer_request={.opcode=IORING_OP_TIMEOUT,.fd=-1,.len=1,
+                                       .addr=(uintptr_t)&timeout,.user_data=141};
+    struct io_uring_sqe write_request={.opcode=IORING_OP_WRITEV,.flags=IOSQE_ASYNC|IOSQE_IO_DRAIN,
+        .fd=fd,.addr=(uintptr_t)&vector,.len=1,.user_data=142};
+    struct io_uring_sqe sync_request={.opcode=IORING_OP_FSYNC,.flags=IOSQE_ASYNC,
+                                      .fd=fd,.user_data=143};
+    push(&r,&poll_request);
+    push(&r,&timer_request);
+    push(&r,&write_request);
+    push(&r,&sync_request);
+    CHECK(enter(&r,4,1,IORING_ENTER_GETEVENTS)==4);
+    expect(&r,141,-ETIME);
+    char readback[sizeof(contents)]={0};
+    CHECK(pread(fd,readback,sizeof(readback),0)==0);
+    uint64_t signal=1;
+    CHECK(write(gate,&signal,sizeof(signal))==sizeof(signal));
+    expect(&r,140,POLLIN);
+    expect(&r,142,sizeof(contents));
+    expect(&r,143,0);
+    CHECK(pread(fd,readback,sizeof(readback),0)==sizeof(readback) &&
+          !memcmp(readback,contents,sizeof(contents)));
+    CHECK(!close(gate) && !close(fd) && !unlink("uring-async"));
+    destroy(&r);
+    puts("IO_URING PASS asynchronous file I/O, drain and independent timer");
+}
+
+static void async_file_wait(void)
+{
+    struct ring r=setup(8);
+    const char path[]="uring-permission";
+    int fd=open(path,O_CREAT|O_TRUNC|O_RDWR,0600);
+    CHECK(fd>=0 && write(fd,"x",1)==1 && !close(fd));
+    int permission=syscall(SYS_fanotify_init,FAN_CLASS_CONTENT|FAN_CLOEXEC|FAN_NONBLOCK,O_RDONLY);
+    CHECK(permission>=0);
+    CHECK(!syscall(SYS_fanotify_mark,permission,FAN_MARK_ADD,(uint64_t)FAN_ACCESS_PERM,
+                   AT_FDCWD,path));
+    fd=open(path,O_RDONLY);
+    CHECK(fd>=0);
+    for (unsigned cancel=0;cancel<2;cancel++) {
+        char byte=0;
+        struct io_uring_sqe rd={.opcode=IORING_OP_READ,.fd=fd,.flags=IOSQE_ASYNC,
+                                .addr=(uintptr_t)&byte,.len=1,.user_data=149};
+        push(&r,&rd);
+        CHECK(enter(&r,1,0,0)==1);
+        struct pollfd poller={.fd=permission,.events=POLLIN};
+        CHECK(poll(&poller,1,3000)==1);
+        struct fanotify_event_metadata event;
+        CHECK(read(permission,&event,sizeof(event))==sizeof(event) &&
+              event.mask==FAN_ACCESS_PERM && event.fd>=0 && event.pid==getpid());
+        if (cancel) {
+            destroy(&r);
+            CHECK(!close(event.fd));
+            break;
+        }
+        struct timespec timeout={0,1000000};
+        struct io_uring_sqe timer={.opcode=IORING_OP_TIMEOUT,.fd=-1,.len=1,
+                                   .addr=(uintptr_t)&timeout,.user_data=150};
+        push(&r,&timer);
+        CHECK(enter(&r,1,1,IORING_ENTER_GETEVENTS)==1);
+        expect(&r,150,-ETIME);
+        CHECK(!byte);
+        struct fanotify_response response={event.fd,FAN_ALLOW};
+        CHECK(write(permission,&response,sizeof(response))==sizeof(response) && !close(event.fd));
+        expect(&r,149,1);
+        CHECK(byte=='x');
+    }
+    CHECK(!close(permission) && !close(fd) && !unlink(path));
+    puts("IO_URING PASS blocked file request, timer progress and last close");
 }
 
 static void pending_requests(void)
@@ -693,6 +775,8 @@ int main(void)
     nop_and_overflow();
     completion_reservation_prefix();
     regular_io();
+    async_file_drain();
+    async_file_wait();
     registrations();
     pending_requests();
     timer_clocks_and_update();

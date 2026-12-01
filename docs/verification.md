@@ -8,7 +8,7 @@ BoarOS 用同一用户程序对照 Linux 应用二进制接口（Application Bin
 
 `membarrier(283)` 用于协调多个处理器核上的内存访问顺序。例如，数据结构的一方可以请求其他核执行完整内存屏障，再继续更新共享状态。使用 `MEMBARRIER_CMD_PRIVATE_EXPEDITED` 时，应用先用 `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` 为当前地址空间登记。普通用户可以登记和调用。未登记就执行私有加速屏障会得到 `EPERM`，表示当前地址空间缺少该命令所需的登记。应用可用 `MEMBARRIER_CMD_QUERY` 查询内核支持的命令位图。无效命令和不适用于该命令的标志返回 `EINVAL`。 [分派与参数检查](../kernel/syscall/membarrier.c)
 
-调用核先执行本地屏障，再从当前地址空间的活动处理器核中选取远端目标，发布带代次的请求并发送核间中断（Inter-Processor Interrupt，IPI）。远端核执行屏障后确认本次代次。调用核等到所有目标确认才返回，等待期间也处理其他核发来的请求，使两个调用能够同时推进。单核运行只需执行本地屏障。跨核取指同步命令 `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` 当前返回 `EINVAL`。 [跨核请求与确认](../kernel/syscall/membarrier.c) · [支持的命令](modules/kernel-syscall.md#23-跨核内存屏障membarrier283)
+调用核先执行本地屏障，再从当前地址空间的活动处理器核中选取远端目标，发布带代次的请求并发送核间中断（Inter-Processor Interrupt，IPI）。远端核执行屏障后确认本次代次。调用核等到所有目标确认才返回，等待期间也处理其他核发来的请求，使两个调用能够同时推进。单核运行只需执行本地屏障。跨核取指同步命令 `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` 当前返回 `EINVAL`。 [跨核请求与确认](../kernel/syscall/membarrier.c) · [支持的命令](modules/kernel-syscall.md#24-跨核内存屏障membarrier283)
 
 [定向程序](../tests/workloads/resource/linux_abi_wave1.c) 检查未登记调用、非法参数、重复登记和子进程继承。在可使用至少两个核时，它将两个线程绑定到不同核，并在一个线程持续请求屏障期间由另一线程发起全局与私有屏障，要求两边的调用均成功且对端实际完成过请求。[客机执行器](../tests/userland/linux-abi-wave1.py) 可用同一可执行文件对照 Linux，跨核用例需要在两边都分配至少两个核。
 

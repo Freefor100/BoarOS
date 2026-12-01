@@ -21,6 +21,7 @@
 #include <kernel/random.h>
 #include <kernel/reboot.h>
 #include <kernel/scheduler.h>
+#include <kernel/io_uring.h>
 #include <kernel/socket.h>
 #include <kernel/tick.h>
 #include <kernel/time.h>
@@ -719,7 +720,8 @@ static void storage_cleanup_worker(void *argument)
         /* Explicit requests also stop PID 1 before releasing device/FS owners. */
         int users_pending = stopping && kernel_scheduler_stop_users();
         arch_interrupt_restore(interrupt_status);
-        if (stopping && !users_pending) {
+        int deferred_mm_error=kernel_io_uring_mm_cleanup_pending()?kernel_io_uring_mm_cleanup():0;
+        if (stopping && !users_pending && !deferred_mm_error) {
 #if BOAROS_USER_SMP_COMPOSITION
             riscv_user_composition_finish();
 #endif
@@ -813,7 +815,7 @@ static void storage_cleanup_worker(void *argument)
             shutdown_for_scheduler_error(scheduler_status);
         }
         int cleanup_retry =
-            scheduler_status == KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP;
+            scheduler_status == KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP || deferred_mm_error;
         interrupt_status = arch_interrupt_save();
         kernel_scheduler_wait_cleanup(cleanup_retry ? riscv_time_read() + cleanup_retry_ticks : 0);
         arch_interrupt_restore(interrupt_status);

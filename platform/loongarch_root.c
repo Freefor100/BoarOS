@@ -27,6 +27,7 @@
 #include <kernel/msg.h>
 #include <kernel/mqueue.h>
 #include <kernel/errno.h>
+#include <kernel/io_uring.h>
 #include <kernel/virtio_pci_block.h>
 #include <kernel/virtio_pci_rng.h>
 #include <kernel/virtio_pci_net.h>
@@ -241,7 +242,8 @@ static void cleanup_worker(void *unused)
         int stopping=reaped || action!=KERNEL_REBOOT_NONE;
         int pending=stopping && kernel_scheduler_stop_users();
         arch_interrupt_restore(irq);
-        if(stopping && !pending) {
+        int deferred_mm_error=kernel_io_uring_mm_cleanup_pending()?kernel_io_uring_mm_cleanup():0;
+        if(stopping && !pending && !deferred_mm_error) {
             int error=release_root();
             if(!error) {
 #if BOAROS_MAX_CPUS > 1
@@ -282,7 +284,7 @@ static void cleanup_worker(void *unused)
             if(action!=KERNEL_REBOOT_NONE)park_failed_reboot("root-reaper",(int)status);
             la_virt_fatal("root reaper");
         }
-        irq=arch_interrupt_save();kernel_scheduler_wait_cleanup(status==KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP ?
+        irq=arch_interrupt_save();kernel_scheduler_wait_cleanup(status==KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP || deferred_mm_error ?
             arch_time_read()+la_timer_frequency()/100 : 0);arch_interrupt_restore(irq);
     }
 }

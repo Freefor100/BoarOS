@@ -500,6 +500,8 @@ enum kernel_mm_status kernel_mm_shmdt(
 /* Cleanup workers preserve the initiating task for VMA close accounting. */
 enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *,const struct kernel_task *);
 enum kernel_mm_status kernel_mm_release(struct kernel_mm *mm);
+/* Consume a shared owner if another owner remains to run final teardown. */
+bool kernel_mm_try_release_shared(struct kernel_mm *);
 
 /* MM句柄owner覆盖此无等待快照；保护页仍占用RSS，高水位跨unmap保留。 */
 uint64_t kernel_mm_peak_resident_pages(const struct kernel_mm *mm);

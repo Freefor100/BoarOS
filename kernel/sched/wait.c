@@ -218,8 +218,12 @@ struct kernel_task *kernel_wait_current_task(void)
 int kernel_wait_backend_initialized(void) { return scheduler.initialized == KERNEL_SCHEDULER_INITIALIZED; }
 int kernel_wait_backend_signal(struct kernel_task *task)
 {
-    return task->arch.user_mode && (__atomic_load_n(&task->terminate_requested,__ATOMIC_RELAXED) ||
-        (task->wait.interruptible != KERNEL_WAIT_KILLABLE && kernel_signal_has_pending(task)));
+    if (!task->arch.user_mode) {
+        const struct kernel_file_io_actor *actor=task->io_context.file_actor;
+        return actor && __atomic_load_n(actor->stopping,__ATOMIC_ACQUIRE);
+    }
+    return __atomic_load_n(&task->terminate_requested,__ATOMIC_RELAXED) ||
+        (task->wait.interruptible != KERNEL_WAIT_KILLABLE && kernel_signal_has_pending(task));
 }
 uint64_t kernel_wait_backend_time(void) { return arch_time_read(); }
 static inline void publish_blocked(struct kernel_task *task)
@@ -441,6 +445,18 @@ enum kernel_scheduler_status kernel_scheduler_wake_signal(struct kernel_task *ta
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     kernel_wait_interrupt_locked(task);
     return KERNEL_SCHEDULER_STATUS_OK;
+}
+
+void kernel_thread_interrupt_joinable_wait(struct kernel_thread_join *join)
+{
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    struct kernel_task *task=join->task;
+    if (!task) return;
+    uint64_t generation=kernel_wait_signal_generation(&task->wait,1);
+    if (generation) {
+        const struct kernel_wait_token token={task,generation};
+        (void)kernel_wait_notify_locked(&token,KERNEL_WAIT_SIGNALLED);
+    }
 }
 
 /* Only the rare clock-control path walks tasks. Normal waits retain the

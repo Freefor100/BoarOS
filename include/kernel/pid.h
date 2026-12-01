@@ -56,6 +56,7 @@ struct kernel_pid;
 int kernel_task_identity_get(int32_t number,struct kernel_pid **owner);
 /* Returns a retained identity for the executing thread or its thread group. */
 struct kernel_pid *kernel_task_identity_get_current(enum kernel_pid_role);
+void kernel_task_identity_get_current_pair(struct kernel_pid **pid,struct kernel_pid **tid);
 /* Exclusive owner slot and stable task TGID role (current or stopped cleanup
  * owner), outside raw locks. NULL task clears; identical identity does not
  * enter the PID domain. */

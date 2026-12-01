@@ -53,6 +53,7 @@
 #include "private.h"
 #include <kernel/seccomp.h>
 #pragma weak kernel_seccomp_abort
+#pragma weak kernel_io_uring_mm_cleanup_pending
 #include "ptrace_internal.h"
 #include <kernel/remote_memory.h>
 #include <kernel/io_uring.h>
@@ -1891,7 +1892,8 @@ static int cleanup_waiting(uint64_t retry_deadline)
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     return retry_deadline ||
         ((!kernel_reboot_requested_locked() || scheduler.shutdown_waiting) &&
-         !scheduler.shutdown_progress && !scheduler_cleanup_ready_locked());
+         !scheduler.shutdown_progress && !scheduler_cleanup_ready_locked() &&
+         (!kernel_io_uring_mm_cleanup_pending || !kernel_io_uring_mm_cleanup_pending()));
 }
 
 void kernel_scheduler_wait_cleanup(uint64_t retry_deadline)
@@ -3296,7 +3298,10 @@ int kernel_task_prlimit(struct kernel_task *task,uint32_t resource,
 uint64_t kernel_task_current_fsize_limit(void)
 {
     struct kernel_task *task = kernel_task_current();
-    if (!kernel_task_has_user_context(task)) return KERNEL_RLIM_INFINITY;
+    if (!kernel_task_has_user_context(task)) {
+        const struct kernel_file_io_actor *actor=kernel_io_context_current()->file_actor;
+        return actor ? actor->fsize_limit : KERNEL_RLIM_INFINITY;
+    }
     /* 当前执行owner保持组身份；限额接纳只读软值，不取得整组快照锁。 */
     return __atomic_load_n(&task->limits->values[KERNEL_RLIMIT_FSIZE].current, __ATOMIC_RELAXED);
 }

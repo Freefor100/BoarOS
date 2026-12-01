@@ -87,8 +87,8 @@ BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmet
 ### 4. 虚拟文件系统（VFS）与存储持久化
 - **清晰的对象分层**：VFS 严格分离目录项（dentry，负责路径名称）、索引节点（inode，负责文件元数据与数据本体）以及打开文件描述（Open File Description，OFD，负责读写偏移与打开状态）。因此文件被重命名或删除后，已打开的描述符仍可正常读写；通过 `dup` 或 `fork` 继承的描述符共享同一读写偏移。
 - **ext4 并发与持久化**。文件读写和内存映射共用页缓存（Page Cache）。启用日志的 ext4 在写入文件空洞时先预留空间与元数据额度，写回再分配物理块。不同目录可以并发处理，日志提交和检查点线程按挂载与在线核数分配执行核。显式同步（`fsync`）等待对应事务及块设备缓存刷新（`FLUSH`）完成。
-- **文件系统与挂载接口**。支持挂载 **ext4、ext3、ext2、OverlayFS、FAT32/VFAT、内存文件系统（tmpfs）、进程信息文件系统（procfs）、系统属性文件系统（sysfs）、伪终端（devpts）、跟踪文件系统（tracefs）与 BPF 文件系统（bpffs）**。OverlayFS 将底层目录与可写上层合成一个视图。挂载命名空间允许不同进程看到不同的挂载树。支持访问控制列表（Access Control List，ACL）、扩展属性（xattr）、按句柄打开文件（`name_to_handle_at`／`open_by_handle_at`）及文件访问通知（`fanotify`）。应用可用 `fsopen`／`fsconfig`／`fsmount` 创建挂载，也可用 `statmount`／`listmount` 查询挂载。
-- **共享输入输出环**：`io_uring` 支持批量提交和收取结果、登记文件和缓冲区，以及文件读写、轮询和定时器等操作。高速非易失性存储设备（Non-Volatile Memory Express，NVMe）可通过该接口接收设备命令。支持范围见[系统调用模块说明](docs/modules/kernel-syscall.md)。
+- **文件系统与挂载接口**。支持挂载 **ext4、ext3、ext2、OverlayFS、FAT32/VFAT、内存文件系统（tmpfs）、进程信息文件系统（procfs）、系统属性文件系统（sysfs）、伪终端（devpts）、跟踪文件系统（tracefs）与 BPF 文件系统（bpffs）**。OverlayFS 将多个有序下层目录与可写上层合成一个视图。挂载命名空间允许不同进程看到不同的挂载树。支持访问控制列表（Access Control List，ACL）、扩展属性（xattr）、按句柄打开文件（`name_to_handle_at`／`open_by_handle_at`）及文件访问通知（`fanotify`）。应用可用 `fsopen`／`fsconfig`／`fsmount` 创建挂载，也可用 `statmount`／`listmount` 查询挂载。
+- **共享输入输出环**。应用可用 `io_uring` 批量提交请求并收取结果。普通文件的读写和同步可以异步执行，轮询和定时器独立推进。应用可预先登记文件和缓冲区。高速非易失性存储设备（Non-Volatile Memory Express，NVMe）可通过该接口接收设备命令。 [系统调用模块说明](docs/modules/kernel-syscall.md)
 
 ### 5. 多核网络协议栈、eBPF 与可观测性
 - **双栈协议与多核 TCP 分片**。基于 lwIP 支持 IPv4 和 IPv6 的 TCP、用户数据报协议（User Datagram Protocol，UDP）、无状态地址自动配置（Stateless Address Autoconfiguration，SLAAC）、组播（IGMPv2 / MLDv1）以及原始 ICMP 套接字。已建立的 TCP 连接由归属核推进，用户数据复制与阻塞等待留在调用核。数据路径可以合并相邻的纯确认报文、复用 IPv4 直连路由信息，并向回环对端直接交付报文。

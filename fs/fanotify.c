@@ -3,6 +3,7 @@
 #include <kernel/bitops.h>
 #include <kernel/fanotify.h>
 #include <kernel/fs_context.h>
+#include <kernel/io_context.h>
 #include <kernel/pid.h>
 #include <kernel/pidfd.h>
 #include <kernel/wait_internal.h>
@@ -761,7 +762,11 @@ static struct kernel_pid *fan_sender(struct fan_senders *senders, const struct f
     unsigned thread = !!(group->init_flags & FAN_REPORT_TID);
     unsigned bit = 1U << thread;
     if (!(senders->sampled & bit)) {
-        senders->identity[thread] =
+        const struct kernel_file_io_actor *actor=kernel_io_context_inline()->file_actor;
+        if (actor) {
+            senders->identity[thread]=thread ? actor->tid : actor->pid;
+            if (senders->identity[thread]) kernel_task_identity_retain(senders->identity[thread]);
+        } else senders->identity[thread]=
             kernel_task_identity_get_current(thread ? KERNEL_PID_TID : KERNEL_PID_TGID);
         senders->sampled |= bit;
     }

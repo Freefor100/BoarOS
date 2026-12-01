@@ -6104,6 +6104,27 @@ enum kernel_mm_status kernel_mm_activate(const struct kernel_mm *next,uint64_t k
 enum kernel_mm_status kernel_mm_activate_for_task(const struct kernel_mm *next,uint64_t kernel_context)
 { return activate_mm(next,kernel_context,1); }
 
+static bool release_shared_handle(struct kernel_mm *mm,struct kernel_mm_record *record)
+{
+    uint32_t references=__atomic_load_n(&record->references,__ATOMIC_ACQUIRE);
+    while (references>1U) {
+        if (__atomic_compare_exchange_n(&record->references,&references,references-1U,
+            0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            finish_handle(mm,KERNEL_MM_RELEASED);
+            return true;
+        }
+    }
+    if (!references) __builtin_trap();
+    return false;
+}
+
+bool kernel_mm_try_release_shared(struct kernel_mm *mm)
+{
+    struct kernel_mm_record *record;
+    return mm && mm->state==KERNEL_MM_LIVE && owner_handle(mm) &&
+        !resolve_record(mm,&record) && release_shared_handle(mm,record);
+}
+
 enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const struct kernel_task *task)
 {
     KERNEL_NO_RECLAIM_IO;
@@ -6130,15 +6151,7 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
         if (record->stage != KERNEL_MM_RECORD_LIVE) {
             return KERNEL_MM_STATUS_STATE;
         }
-        uint32_t references = __atomic_load_n(&record->references, __ATOMIC_ACQUIRE);
-        while (references > 1U) {
-            if (__atomic_compare_exchange_n(&record->references, &references, references - 1U,
-                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                finish_handle(mm, KERNEL_MM_RELEASED);
-                return KERNEL_MM_STATUS_OK;
-            }
-        }
-        if (!references) __builtin_trap();
+        if (release_shared_handle(mm,record)) return KERNEL_MM_STATUS_OK;
         /* This CPU may be the kernel executor that inherited the dying root.
          * Leave it before the backend detaches and frees user page tables. */
         struct kernel_cpu *cpu=kernel_cpu_current();

@@ -1,5 +1,6 @@
 #include <kernel/aio.h>
 #include <kernel/io_uring.h>
+#include <kernel/io_context.h>
 #include "../vfs_notify.h"
 #include "private.h"
 #include "../open_file_internal.h"
@@ -106,8 +107,13 @@ static void truncate_cpu0(void *);
 
 void kernel_files_size_limit_notify(const struct kernel_vfs_size_limit *limit)
 {
-    if (limit->exceeded && kernel_signal_send_file_limit(kernel_task_current()) != KERNEL_SIGNAL_STATUS_OK)
+    if (!limit->exceeded) return;
+    const struct kernel_file_io_actor *actor=kernel_io_context_inline()->file_actor;
+    if (actor) {
+        (void)kernel_signal_send_file_limit(actor->task);
+    } else if (kernel_signal_send_file_limit(kernel_task_current()) != KERNEL_SIGNAL_STATUS_OK) {
         __builtin_trap();
+    }
 }
 
 /* 核心只报告接纳/断端；仅真实用户调用有SIGPIPE及syscall restart上下文。 */
@@ -3367,6 +3373,61 @@ int64_t kernel_files_uring_rw(struct kernel_files *files, struct kernel_mm *mm,
     }
 out:
     kernel_uaccess_iov_cleanup(&snapshot, files->heap);
+    return status ? -KERNEL_EIO : result;
+}
+
+int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_mm *mm,
+    struct kernel_open_file_description **owner,const struct kernel_uaccess_iovec *iov,size_t elements,
+    uint64_t count,int64_t offset,uint32_t flags,bool writing,bool try_inline)
+{
+    struct kernel_open_file_description *file=*owner;
+    if (writing ? !kernel_files_description_writable(file) : !kernel_open_file_readable(file))
+        return -KERNEL_EBADF;
+    if (offset<-1) return -KERNEL_EINVAL;
+    bool nowait=!!(flags&KERNEL_RWF_NOWAIT);
+    bool ready_read=!writing && !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT) &&
+        kernel_vfs_node_cache_reporting(kernel_open_file_node(file));
+    if (try_inline && (!ready_read || flags || elements!=1 ||
+        count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK))) return -KERNEL_EAGAIN;
+    KERNEL_LOCK_SCOPE(guard);
+    if (offset<0) {
+        if (nowait || try_inline) {
+            if (!kernel_mutex_try_lock(&file->offset_lock,&guard)) return -KERNEL_EAGAIN;
+        } else kernel_mutex_lock(&file->offset_lock,&guard);
+    }
+    uint64_t position=offset<0?file->offset:(uint64_t)offset;
+    int64_t result=vector_request_error(file,position,count,flags,ready_read);
+    if (result || !count) return result;
+    if (try_inline && count>BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK)) return -KERNEL_EAGAIN;
+    enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
+    if (nowait || try_inline) {
+        result=kernel_vfs_fanotify_access_nowait(&file->file);
+        if (result) return result;
+        struct kernel_uaccess_iov_cursor cursor={iov,elements,0,0};
+        result=read_ready_file(files,mm,file,&cursor,count,position,offset<0);
+    } else if (writing) {
+        status=write_request(files,mm,file,iov,elements,count,offset>=0,position,&result,
+            0,guard.lock?&guard:NULL,NULL,flags);
+        if (!status) account_write(files,result);
+    } else {
+        if (file->file.notify_access_perm) {
+            if (guard.lock) kernel_lock_release(&guard);
+            result=kernel_vfs_fanotify_permission(&file->file,VFS_NOTIFY_ACCESS_PERM,NULL);
+            if (result) return result;
+            if (offset<0) {
+                kernel_mutex_lock(&file->offset_lock,&guard);
+                result=vector_request_error(file,file->offset,count,flags,false);
+                if (result) return result;
+            }
+        }
+        if (offset<0)
+            status=read_pinned(files,mm,owner,iov,elements,count,0,&result,0,NULL,NULL,NULL,&guard);
+        else
+            status=pread_iov_pinned(files,mm,owner,iov,elements,count,offset,
+                POSITIONED_READ_VECTOR,&result);
+    }
+    if (!writing && !status && result>0 && *owner)
+        kernel_vfs_notify_file(&(*owner)->file,VFS_NOTIFY_ACCESS);
     return status ? -KERNEL_EIO : result;
 }
 

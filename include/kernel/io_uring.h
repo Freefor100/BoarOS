@@ -2,11 +2,13 @@
 #define BOAROS_KERNEL_IO_URING_H
 #include <kernel/syscall.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 struct kernel_open_file_description;
 struct kernel_files;
 struct kernel_mm;
 struct kernel_mm_long_pin;
+struct kernel_uaccess_iovec;
 
 struct uring_sqe {
     uint8_t opcode, flags;
@@ -36,6 +38,8 @@ int kernel_io_uring_mmap_page(struct kernel_open_file_description *, uint64_t of
     int writable, uint64_t *physical);
 int kernel_io_uring_release_file(struct kernel_open_file_description *);
 int kernel_io_uring_abort(struct kernel_task *);
+int kernel_io_uring_mm_cleanup_pending(void);
+int kernel_io_uring_mm_cleanup(void);
 void kernel_io_uring_clock_changed(void);
 int64_t kernel_files_uring_rw(struct kernel_files *, struct kernel_mm *,
     struct kernel_open_file_description **, unsigned op, uint64_t buffer,
@@ -43,5 +47,8 @@ int64_t kernel_files_uring_rw(struct kernel_files *, struct kernel_mm *,
 int64_t kernel_files_uring_fixed_rw(struct kernel_files *,
     struct kernel_open_file_description *, int writing, const struct kernel_mm_long_pin *,
     size_t first, size_t count, int64_t offset, uint32_t flags);
+int64_t kernel_files_uring_regular_rw(struct kernel_files *,struct kernel_mm *,
+    struct kernel_open_file_description **,const struct kernel_uaccess_iovec *,size_t,
+    uint64_t count,int64_t offset,uint32_t flags,bool writing,bool try_inline);
 
 #endif
