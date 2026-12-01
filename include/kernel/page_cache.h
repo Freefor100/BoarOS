@@ -40,6 +40,8 @@
 struct kernel_heap;
 struct kernel_page_cache_record;
 struct kernel_page_cache_entry;
+struct kernel_mm;
+struct kernel_uaccess_iovec;
 /* Owned by one MM resident; the cache borrows it while attached. */
 struct kernel_page_cache_alias {
     struct kernel_page_cache_entry *entry;
@@ -195,7 +197,10 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, int no_reuse);
 #if BOAROS_MAX_CPUS == 1
-struct kernel_mm;
+#define KERNEL_PAGE_CACHE_INLINE_READ_PAGES 16U
+/* Caller disables preemption. Copy the complete range or leave user bytes untouched. */
+bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *, uint64_t,
+    struct kernel_mm *, const struct kernel_uaccess_iovec *, unsigned, size_t, int);
 /* The caller keeps local interrupts masked through the copy. */
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     uint64_t position, struct kernel_mm *, uint64_t address,

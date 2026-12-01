@@ -2000,7 +2000,8 @@ static int stop_file_worker(struct kernel_io_uring *ring)
 }
 
 static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_call *call,
-    struct kernel_mm *mm,struct uring_submission *entries,unsigned count)
+    struct kernel_mm *mm,struct uring_submission *entries,unsigned count,
+    const struct kernel_uaccess_iov_snapshot *ready_iov)
 {
     int error=ensure_file_worker(ring);
     if (error) return error;
@@ -2038,7 +2039,14 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         }
         item->error=entry->error;
         if (!item->error && !file_operation(entry)) item->error=-KERNEL_EOPNOTSUPP;
-        if (!item->error) item->error=import_file_iov(item,batch);
+        if (!item->error) {
+            if (!i && ready_iov) {
+                item->iov.view=item->iov.local;
+                item->iov.count=ready_iov->count;
+                item->iov.total=ready_iov->total;
+                memcpy(item->iov.local,ready_iov->local,ready_iov->count*sizeof(ready_iov->local[0]));
+            } else item->error=import_file_iov(item,batch);
+        }
         item->credentials=entry->credentials;
         if (!item->credentials) {
             item->credentials=kernel_credentials_get(kernel_credentials_current());
@@ -2173,6 +2181,37 @@ static unsigned submit_nops(struct kernel_io_uring *ring, unsigned count, unsign
     }
     return completed;
 }
+
+#if BOAROS_MAX_CPUS == 1
+static bool capture_ready_readv(struct kernel_mm *mm,const struct uring_sqe *sqe,
+    struct kernel_uaccess_iov_snapshot *snapshot,int64_t *error)
+{
+    unsigned count=sqe->length;
+    if (count>sizeof(snapshot->local)/sizeof(snapshot->local[0])) return false;
+    size_t remaining=count*sizeof(snapshot->local[0]);
+    uint64_t address=sqe->address;
+    if (remaining && kernel_user_range_check(address,remaining)) return false;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        unsigned char *output=(unsigned char *)snapshot->local;
+        while (remaining) {
+            size_t part=BOAROS_PAGE_SIZE-(address&BOAROS_PAGE_MASK);
+            if (part>remaining) part=remaining;
+            const void *source=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_READ,UINT64_MAX);
+            if (!source) return false;
+            memcpy(output,source,part);
+            output+=part;
+            address+=part;
+            remaining-=part;
+        }
+    }
+    snapshot->view=snapshot->local;
+    snapshot->count=count;
+    snapshot->total=0;
+    *error=kernel_uaccess_iov_validate(snapshot,snapshot->local,count);
+    return true;
+}
+#endif
 
 static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
     struct kernel_mm *mm, unsigned requested, unsigned *ready)
@@ -2309,8 +2348,22 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             chain++;
         }
         int64_t inline_result=-KERNEL_EAGAIN;
-        if (file_io && eligible && chain==1 && !ordered && !entry->error && !cancel_next &&
-            !entry->credentials && !entry->linked_file && entry->sqe.opcode==URING_OP_READ) {
+        bool inline_read=file_io && eligible && chain==1 && !ordered && !entry->error &&
+            !cancel_next && !entry->credentials && !entry->linked_file;
+        const struct kernel_uaccess_iov_snapshot *ready_iov=NULL;
+#if BOAROS_MAX_CPUS == 1
+        struct kernel_uaccess_iov_snapshot snapshot;
+        if (inline_read && entry->sqe.opcode==URING_OP_READV && !entry->sqe.op_flags &&
+            !(entry->sqe.flags&(URING_LINK|URING_HARDLINK)) &&
+            capture_ready_readv(mm,&entry->sqe,&snapshot,&inline_result)) {
+            if (!inline_result) {
+                ready_iov=&snapshot;
+                inline_result=kernel_files_uring_regular_rw(files,mm,&entry->file,snapshot.view,
+                    snapshot.count,snapshot.total,(int64_t)entry->sqe.offset,0,false,true);
+            }
+        }
+#endif
+        if (inline_read && entry->sqe.opcode==URING_OP_READ) {
             const struct uring_sqe *sqe=&entry->sqe;
             struct kernel_uaccess_iovec iov={sqe->address,sqe->length};
             if (sqe->length<=KERNEL_FILES_MAX_RW_COUNT && !kernel_user_range_check(iov.base,iov.length))
@@ -2319,11 +2372,10 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             else inline_result=-KERNEL_EFAULT;
         }
         bool inline_done=inline_result!=-KERNEL_EAGAIN ||
-            (file_io && eligible && !ordered && chain==1 && !entry->error && !cancel_next &&
-             !entry->credentials && !entry->linked_file && entry->sqe.opcode==URING_OP_READ &&
+            (inline_read && entry->sqe.opcode==URING_OP_READ &&
              (entry->sqe.op_flags&KERNEL_RWF_NOWAIT));
         if (eligible && (file_io || ordered) && !inline_done && !cancel_next && !entry->error) {
-            int queued=queue_file_batch(ring,call,mm,entry,chain);
+            int queued=queue_file_batch(ring,call,mm,entry,chain,ready_iov);
             if (!queued) { i+=chain-1;continue; }
             entry->error=queued;
         } else if (!eligible && ordered && !entry->error) entry->error=-KERNEL_EOPNOTSUPP;

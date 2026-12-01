@@ -28,6 +28,24 @@ struct kernel_uaccess_iov_snapshot {
 
 /* count已由入口按各自errno限制。先检查所有有符号长度，再检查原始
  * 数值范围；即使前缀已达到MAX_RW_COUNT，非法尾向量仍须返回EFAULT。 */
+static inline int kernel_uaccess_iov_validate(struct kernel_uaccess_iov_snapshot *snapshot,
+    struct kernel_uaccess_iovec *iov, size_t count)
+{
+    for (size_t i=0;i<count;i++)
+        if (iov[i].length>INT64_MAX) return -KERNEL_EINVAL;
+    for (size_t i=0;i<count;i++) {
+        if (count==1 && iov[i].length>KERNEL_FILES_MAX_RW_COUNT)
+            iov[i].length=KERNEL_FILES_MAX_RW_COUNT;
+        if (kernel_user_range_check(iov[i].base,iov[i].length) ||
+            (!iov[i].length && iov[i].base && kernel_user_range_check(iov[i].base-1,1)))
+            return -KERNEL_EFAULT;
+        if (iov[i].length>KERNEL_FILES_MAX_RW_COUNT-snapshot->total)
+            iov[i].length=KERNEL_FILES_MAX_RW_COUNT-snapshot->total;
+        snapshot->total+=iov[i].length;
+    }
+    return 0;
+}
+
 static inline enum kernel_files_status kernel_uaccess_iov_import(
     struct kernel_uaccess_iov_snapshot *snapshot, struct kernel_heap *heap,
     struct kernel_mm *mm, uint64_t user_iov, size_t count, int64_t *result)
@@ -49,19 +67,7 @@ static inline enum kernel_files_status kernel_uaccess_iov_import(
     enum kernel_uaccess_status status=kernel_copy_from_user(mm,iov,user_iov,count*sizeof(*iov),&copied);
     if (status==KERNEL_UACCESS_STATUS_FAULT) { *result=-KERNEL_EFAULT; return KERNEL_FILES_STATUS_OK; }
     if (status || copied!=count*sizeof(*iov)) __builtin_trap();
-    for (size_t i=0;i<count;i++)
-        if (iov[i].length>INT64_MAX) { *result=-KERNEL_EINVAL; return KERNEL_FILES_STATUS_OK; }
-    for (size_t i=0;i<count;i++) {
-        if (count==1 && iov[i].length>KERNEL_FILES_MAX_RW_COUNT)
-            iov[i].length=KERNEL_FILES_MAX_RW_COUNT;
-        if (kernel_user_range_check(iov[i].base,iov[i].length) ||
-            (!iov[i].length && iov[i].base && kernel_user_range_check(iov[i].base-1,1))) {
-            *result=-KERNEL_EFAULT; return KERNEL_FILES_STATUS_OK;
-        }
-        if (iov[i].length>KERNEL_FILES_MAX_RW_COUNT-snapshot->total)
-            iov[i].length=KERNEL_FILES_MAX_RW_COUNT-snapshot->total;
-        snapshot->total+=iov[i].length;
-    }
+    *result=kernel_uaccess_iov_validate(snapshot,iov,count);
     return KERNEL_FILES_STATUS_OK;
 }
 
