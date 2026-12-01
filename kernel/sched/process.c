@@ -2285,6 +2285,32 @@ static enum kernel_files_status finish_files_change(struct kernel_task *task)
     return KERNEL_FILES_STATUS_OK;
 }
 
+static int prepare_files_change(struct kernel_task *task, const struct kernel_files *files,
+    int omit_range, uint32_t first, uint32_t last)
+{
+    struct kernel_files_change *change=NULL;
+    enum kernel_heap_status allocated=kernel_heap_allocate_zeroed(files->heap,1,sizeof(*change),(void **)&change);
+    if(allocated==KERNEL_HEAP_STATUS_EMPTY)return -KERNEL_ENOMEM;
+    if(allocated)__builtin_trap();
+    change->heap=files->heap;
+    task->files_change=change;
+    enum kernel_files_status status=omit_range ?
+        kernel_files_fork_except(&change->candidate,files,first,last) :
+        kernel_files_fork(&change->candidate,files);
+    if(!status)return 0;
+    if(finish_files_change(task)!=KERNEL_FILES_STATUS_OK)return -KERNEL_EIO;
+    return status==KERNEL_FILES_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+}
+
+static void publish_files_change(struct kernel_task *task)
+{
+    struct kernel_files_change *change=task->files_change;
+    KERNEL_RAW_SCOPE(access,&task->files_access);
+    change->retired=task->files;
+    task->files=change->candidate;
+    change->candidate=(struct kernel_files){0};
+}
+
 int64_t kernel_task_close_range(struct kernel_task *task, uint32_t first,
     uint32_t last, uint32_t flags)
 {
@@ -2294,25 +2320,9 @@ int64_t kernel_task_close_range(struct kernel_task *task, uint32_t first,
     KERNEL_SERVICE_SCOPE_IF(service, (flags&2U) || task->files_change);
     if(finish_files_change(task)) return -KERNEL_EIO;
     if((flags&2U) && kernel_files_is_shared(files)) {
-        struct kernel_files_change *change=0;
-        enum kernel_heap_status allocated=kernel_heap_allocate_zeroed(files->heap,1,sizeof(*change),(void **)&change);
-        if(allocated==KERNEL_HEAP_STATUS_EMPTY) return -KERNEL_ENOMEM;
-        if(allocated) __builtin_trap();
-        change->heap=files->heap;
-        task->files_change=change;
-        enum kernel_files_status status=(flags&4U)
-            ? kernel_files_fork(&change->candidate,files)
-            : kernel_files_fork_except(&change->candidate,files,first,last);
-        if(status) {
-            if(finish_files_change(task)!=KERNEL_FILES_STATUS_OK) return -KERNEL_EIO;
-            return status==KERNEL_FILES_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
-        }
-        {
-            KERNEL_RAW_SCOPE(access,&task->files_access);
-            change->retired=task->files;
-            task->files=change->candidate;
-            change->candidate=(struct kernel_files){0};
-        }
+        int error=prepare_files_change(task,files,!(flags&4U),first,last);
+        if(error)return error;
+        publish_files_change(task);
         files=&task->files;
     }
     enum kernel_files_status status=kernel_files_close_range(files,first,last,!!(flags&4U),task);
@@ -3541,7 +3551,7 @@ static void install_namespaces(struct kernel_task *task,struct kernel_fs_context
 int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
 {
     const uint64_t namespaces=KERNEL_NS_MNT|KERNEL_NS_UTS|KERNEL_NS_IPC|KERNEL_NS_PID;
-    if(flags&~(LINUX_CLONE_FS|LINUX_CLONE_THREAD|namespaces|LINUX_CLONE_SYSVSEM))return -KERNEL_EINVAL;
+    if(flags&~(LINUX_CLONE_FS|LINUX_CLONE_FILES|LINUX_CLONE_THREAD|namespaces|LINUX_CLONE_SYSVSEM))return -KERNEL_EINVAL;
     if(!flags)return 0;
     /* In the pinned Linux ksys_unshare NEWPID alone does not imply THREAD. */
     if(flags&LINUX_CLONE_THREAD) {
@@ -3551,6 +3561,14 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
     }
     int denied=(flags&namespaces) &&
         !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN);
+    KERNEL_SERVICE_SCOPE_IF(service,flags&LINUX_CLONE_FILES);
+    if(flags&LINUX_CLONE_FILES) {
+        if(finish_files_change(task))return -KERNEL_EIO;
+        if(!denied && kernel_files_is_shared(&task->files)) {
+            int error=prepare_files_change(task,&task->files,0,0,0);
+            if(error)return error;
+        }
+    }
     struct kernel_fs_context fs={0};struct kernel_namespace *uts=0,*ipc=0;
     struct kernel_pid_registry *pid=NULL;int error=0;
     /* NEWNS copies even exclusive FS state before the namespace privilege
@@ -3570,7 +3588,11 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
         else if(active->depth==KERNEL_PID_NAMESPACE_MAX_DEPTH)error=-KERNEL_ENOSPC;
         else error=process_pid_namespace_create(active,&scheduler.identity_heap,&pid);
     }
-    if(!error)install_namespaces(task,&fs,&uts,&ipc,pid,!!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL);
+    if(!error) {
+        install_namespaces(task,&fs,&uts,&ipc,pid,!!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL);
+        if((flags&LINUX_CLONE_FILES) && task->files_change)publish_files_change(task);
+    }
+    if(flags&LINUX_CLONE_FILES)(void)finish_files_change(task);
     if(fs.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&fs))__builtin_trap();
     kernel_namespace_put(uts);kernel_namespace_put(ipc);return error;
 }

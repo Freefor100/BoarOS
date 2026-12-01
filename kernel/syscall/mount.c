@@ -151,9 +151,13 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
         goto Finish;
     }
     if (flags & LINUX_MS_REC) {result=-KERNEL_ENOTSUP;goto Finish;}
+    if (!request->arguments[2]) {result=-KERNEL_EINVAL;goto Finish;}
     if(!kernel_mount_type_supported(type)){result=-KERNEL_ENODEV;goto Finish;}
     storage->parameters.flags=flags;
     result=kernel_mount_create(fs,&storage->parameters,kernel_credentials_current(),0,&created);
+    if (!result && kernel_vfs_path_is_mount_root(covered) &&
+        created->file.mount->private_data==covered->file.mount->private_data)
+        result=-KERNEL_EBUSY;
     /* Legacy mount checks the new root type after creating the filesystem;
      * move_mount has its own EINVAL rule for mismatched existing trees. */
     if(!result && (kernel_vfs_path_mode(covered)&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR)result=-KERNEL_ENOTDIR;

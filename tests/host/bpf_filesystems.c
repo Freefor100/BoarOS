@@ -1,6 +1,7 @@
 /* Reuse the existing tmpfs allocator/node-publication fixture. The backends,
  * permission metadata, immutable read data and object owners remain real. */
 #include "../../fs/vfs_objects.h"
+#include <arch/mmu.h>
 #include <kernel/errno.h>
 #include <kernel/block.h>
 #include <string.h>
@@ -98,7 +99,24 @@ static void metadata(void)
     uint64_t k=find(m,1,"kernel",0),btf=find(m,k,"btf",0);open_id(m,find(m,btf,"vmlinux",0),&f);
     unsigned char bytes[20];assert(!ops(m)->pread(f.private_data,1,bytes,sizeof(bytes),&n));
     assert(n==sizeof(kernel_btf_bytes)-1&&!memcmp(bytes,kernel_btf_bytes+1,n));
-    close_file(&f);assert(!ops(m)->unmount(m));
+    close_file(&f);
+    uint64_t mm=find(m,k,"mm",0),huge=find(m,mm,"hugepages",0);
+    char pool_name[48];
+    snprintf(pool_name,sizeof(pool_name),"hugepages-%llu%s",
+        (unsigned long long)(ARCH_MMU_HUGE_SIZE/1024),"kB");
+    uint64_t pool=find(m,huge,pool_name,0);
+    const char *names[]={"nr_hugepages","free_hugepages","resv_hugepages","surplus_hugepages"};
+    for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
+        uint32_t mode;
+        open_id(m,find(m,pool,names[i],&mode),&f);
+        assert(mode==(KERNEL_VFS_S_IFREG | (i==0 ? 0644 : 0444)));
+        char *data=NULL;
+        assert(!ops(m)->snapshot(f.private_data,&heap,NULL,NULL,&data,&n));
+        assert(n==2 && !memcmp(data,"0\n",n));
+        kernel_heap_release(&heap,data);
+        close_file(&f);
+    }
+    assert(!ops(m)->unmount(m));
 }
 
 static enum kernel_block_status stat_read(void *context, uint64_t offset,

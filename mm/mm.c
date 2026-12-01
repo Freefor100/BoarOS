@@ -4658,7 +4658,8 @@ static enum kernel_mm_status mm_mmap_anonymous_impl(
         !normalize_user_permissions(permissions, &normalized) ||
         (flags & ~(KERNEL_MM_MAP_FIXED |
                    KERNEL_MM_MAP_FIXED_NOREPLACE |
-                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN)) != 0U ||
+                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN |
+                   KERNEL_MM_MAP_NO_MAYWRITE | KERNEL_MM_MAP_NO_MAYEXEC)) != 0U ||
         (flags & (KERNEL_MM_MAP_FIXED |
                   KERNEL_MM_MAP_FIXED_NOREPLACE)) ==
             (KERNEL_MM_MAP_FIXED | KERNEL_MM_MAP_FIXED_NOREPLACE)) {
@@ -4754,7 +4755,9 @@ static enum kernel_mm_status mm_mmap_anonymous_impl(
             ((flags & KERNEL_MM_MAP_GROWSDOWN) ? KERNEL_VMA_GROWSDOWN : 0),
         .backing_offset = 0U,
         .permissions = normalized,
-        .maximum_permissions = KERNEL_VMA_ALL_PERMISSIONS,
+        .maximum_permissions = KERNEL_VMA_ALL_PERMISSIONS &
+            ~((flags&KERNEL_MM_MAP_NO_MAYWRITE ? KERNEL_MM_WRITE : 0U) |
+              (flags&KERNEL_MM_MAP_NO_MAYEXEC ? KERNEL_MM_EXECUTE : 0U)),
         .kind = shared_object != 0 ? KERNEL_VMA_KIND_ANON_SHARED
                                    : KERNEL_VMA_KIND_ANONYMOUS,
         .role = KERNEL_VMA_ROLE_MMAP,
@@ -6797,7 +6800,8 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
         !normalize_user_permissions(permissions, &normalized) ||
         (flags & ~(KERNEL_MM_MAP_FIXED |
                    KERNEL_MM_MAP_FIXED_NOREPLACE |
-                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN)) != 0U ||
+                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN |
+                   KERNEL_MM_MAP_NO_MAYWRITE | KERNEL_MM_MAP_NO_MAYEXEC)) != 0U ||
         (flags & (KERNEL_MM_MAP_FIXED |
                   KERNEL_MM_MAP_FIXED_NOREPLACE)) ==
             (KERNEL_MM_MAP_FIXED | KERNEL_MM_MAP_FIXED_NOREPLACE)) {
@@ -6896,7 +6900,9 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
         .flags = mapping_lock_flags(record, flags) |
             ((flags & KERNEL_MM_MAP_GROWSDOWN) ? KERNEL_VMA_GROWSDOWN : 0),
         .backing_offset = 0U, .permissions = normalized,
-        .maximum_permissions = KERNEL_VMA_ALL_PERMISSIONS,
+        .maximum_permissions = KERNEL_VMA_ALL_PERMISSIONS &
+            ~((flags&KERNEL_MM_MAP_NO_MAYWRITE ? KERNEL_MM_WRITE : 0U) |
+              (flags&KERNEL_MM_MAP_NO_MAYEXEC ? KERNEL_MM_EXECUTE : 0U)),
         .kind = KERNEL_VMA_KIND_ANONYMOUS, .role = KERNEL_VMA_ROLE_MMAP,
         .fault_policy = KERNEL_VMA_FAULT_DEMAND_ZERO,
     };

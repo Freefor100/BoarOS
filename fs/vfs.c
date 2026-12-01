@@ -545,7 +545,7 @@ static int xattr_permission(struct kernel_vfs_node *node, const char *name, int 
     const struct kernel_credentials *cred=kernel_credentials_current();
     if (!strncmp(name,"user.",5)) {
         uint32_t type=node->mode & KERNEL_VFS_S_IFMT;
-        if (type!=KERNEL_VFS_S_IFREG && type!=KERNEL_VFS_S_IFDIR && type!=KERNEL_VFS_S_IFSOCK)
+        if (type!=KERNEL_VFS_S_IFREG && type!=KERNEL_VFS_S_IFDIR)
             return write ? -KERNEL_EPERM : -KERNEL_ENODATA;
         if (write && type==KERNEL_VFS_S_IFDIR && (node->mode & 01000U) &&
             cred->fsuid!=node->uid && !kernel_credentials_capable(cred,KERNEL_CAP_FOWNER))
@@ -2192,6 +2192,7 @@ int kernel_vfs_reuse_block_tree(uint64_t device,const char *type,int read_only,i
     for(struct kernel_vfs_instance *i=active_instances;i;i=i->active_next){
         struct kernel_block_device *block=i->ops->block_device?i->ops->block_device(i):NULL;
         if(!block || block->device_number!=device)continue;
+        if(!read_only && kernel_block_read_only(block))return -KERNEL_EACCES;
         if(exclusive || i->quiescing || !i->views || !!i->read_only!=read_only ||
            !i->ops->type || strcmp(type,i->ops->type))return -KERNEL_EBUSY;
         struct kernel_vfs_mount *copy=NULL;
@@ -6295,6 +6296,10 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     }
     result=path_walk_select_mode(&walk,parent,1,0);
     if (result) goto Finish;
+    if (!directory && kernel_vfs_mount_is_readonly(parent->file.mount)) {
+        result = -KERNEL_EROFS;
+        goto Finish;
+    }
     /* Keep basename lookup and removal in one namespace operation; a racing
      * rename must not redirect unlink to the object's new name. */
     if (!directory) walk.component = &leaf;

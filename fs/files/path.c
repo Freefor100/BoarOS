@@ -787,7 +787,7 @@ enum kernel_files_status kernel_files_readlinkat(
     int64_t dirfd,
     uint64_t user_path,
     uint64_t user_buffer,
-    uint64_t size,
+    int32_t size,
     int64_t *linux_result)
 {
     struct kernel_fs_paths fs_paths __attribute__((cleanup(kernel_fs_paths_release))) = {0};
@@ -802,7 +802,7 @@ enum kernel_files_status kernel_files_readlinkat(
 
     if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
         mm == 0 || linux_result == 0) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    if (size == 0U) {
+    if (size <= 0) {
         *linux_result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
     }
@@ -826,13 +826,11 @@ enum kernel_files_status kernel_files_readlinkat(
     else if (!length) {
         KERNEL_FILES_PIN_SCOPE(selected_fd);
         if (dirfd == KERNEL_FS_AT_FDCWD) {
-            fs_paths = kernel_fs_context_snapshot(fs);
-            lookup_start = fs_paths.cwd;
-            result = lookup_start ? 0 : -KERNEL_EBADF;
+            result = -KERNEL_ENOENT;
         } else {
             struct kernel_open_file_description *file = kernel_files_hold_fd(files,dirfd,&selected_fd);
             struct kernel_vfs_path *path = file ? file->file.path : NULL;
-            result = path ? kernel_vfs_path_acquire(path) : file ? -KERNEL_EINVAL : -KERNEL_EBADF;
+            result = path ? kernel_vfs_path_acquire(path) : file ? -KERNEL_ENOENT : -KERNEL_EBADF;
             if (!result) lookup_start = start = path;
         }
     } else {
@@ -843,11 +841,12 @@ enum kernel_files_status kernel_files_readlinkat(
         return KERNEL_FILES_STATUS_STATE;
     }
     if (result == 0) {
-        size_t capacity = size < KERNEL_FS_PATH_MAX ? (size_t)size :
+        size_t capacity = (size_t)size < KERNEL_FS_PATH_MAX ? (size_t)size :
                           KERNEL_FS_PATH_MAX;
         result = buffer[0] ?
             kernel_vfs_readlink_at(lookup_start, fs_paths.root, buffer, buffer, capacity, &bytes_read) :
             kernel_vfs_path_readlink(lookup_start, buffer, capacity, &bytes_read);
+        if (!length && result == -KERNEL_EINVAL) result = -KERNEL_ENOENT;
     }
     if (result == 0) {
         access_status = kernel_copy_to_user(mm, user_buffer, buffer,
@@ -948,6 +947,10 @@ static int copy_stat_to_user(struct kernel_mm *mm,
         stat->mode=source->mode;stat->ino=source->ino;stat->size=source->size;stat->blocks=source->blocks;
         stat->atime=(struct linux_statx_timestamp){source->atime.seconds,source->atime.nanoseconds,0};
         stat->btime=(struct linux_statx_timestamp){0};
+        if (source->statx_mask & extra->request & KERNEL_VFS_STATX_BTIME) {
+            stat->mask |= KERNEL_VFS_STATX_BTIME;
+            stat->btime=(struct linux_statx_timestamp){source->btime.seconds,source->btime.nanoseconds,0};
+        }
         stat->mtime=(struct linux_statx_timestamp){source->mtime.seconds,source->mtime.nanoseconds,0};
         stat->ctime=(struct linux_statx_timestamp){source->ctime.seconds,source->ctime.nanoseconds,0};
         stat->dev_major=device_major(source->dev);stat->dev_minor=device_minor(source->dev);

@@ -4,18 +4,21 @@
 #include "proc_sysvipc.c"
 #undef main
 static struct kernel_hstate_snapshot huge_model={.order=ARCH_MMU_HUGE_ORDER};
-static unsigned pool_exists, acquired, creates;
-static int pool_tag;
-enum kernel_hugetlb_status kernel_hstate_get(struct physical_page_allocator *a,struct kernel_hstate **out)
-{ (void)a;if(!pool_exists)return KERNEL_HUGETLB_NOT_FOUND;*out=(void *)&pool_tag;acquired++;return 0; }
-enum kernel_hugetlb_status kernel_hstate_get_or_create(struct kernel_heap *h,struct physical_page_allocator *a,uint32_t order,struct kernel_hstate **out)
-{ assert(h==&heap && order==ARCH_MMU_HUGE_ORDER);pool_exists=1;creates++;return kernel_hstate_get(a,out); }
-void kernel_hstate_put(struct kernel_hstate *h)
-{ assert(h==(void *)&pool_tag && acquired);acquired--; }
-void kernel_hstate_snapshot(struct kernel_hstate *h,struct kernel_hstate_snapshot *out)
-{ assert(h==(void *)&pool_tag && acquired);*out=huge_model; }
-enum kernel_hugetlb_status kernel_hstate_resize(struct kernel_hstate *h,uint64_t count)
-{ assert(h==(void *)&pool_tag && acquired);huge_model.total=huge_model.free=huge_model.persistent=count>4?4:count;return count>4?KERNEL_HUGETLB_NO_MEMORY:0; }
+static unsigned writes;
+static struct kernel_credentials current_credentials;
+const struct kernel_credentials *kernel_credentials_current(void)
+{ return &current_credentials; }
+int kernel_credentials_capable(const struct kernel_credentials *credentials,unsigned capability)
+{ return (credentials->effective & (UINT64_C(1)<<capability)) != 0; }
+int kernel_hstate_default_snapshot(struct physical_page_allocator *allocator,
+    struct kernel_hstate_snapshot *out)
+{ (void)allocator; *out=huge_model; return 0; }
+int kernel_hstate_set_default_pool(struct kernel_heap *h,uint64_t count)
+{
+    assert(h==&heap); writes++;
+    huge_model.total=huge_model.free=huge_model.persistent=count>4?4:count;
+    return 0;
+}
 #ifndef PROC_FILTER_PROVIDER
 int kernel_proc_coredump_filter(kernel_pid_t p,uint64_t i,int t,unsigned *v,int w)
 {(void)p;(void)i;(void)t;(void)v;(void)w;abort();}
@@ -71,15 +74,25 @@ int main(void)
     assert(!proc_permission(&node,&cred,4));cred.euid=0;assert(!proc_permission(&node,&cred,6));
     uint64_t offset=0;size_t count=0;char data[24]={0};
     assert(!proc_control(&node,NULL,0,&offset,data,sizeof(data),&count) && count==2 && !memcmp(data,"0\n",2));
-    assert(!creates && !acquired && !pool_exists);
+    assert(!writes);
     offset=0;memcpy(data,"9\n",2);
-    assert(!proc_control(&node,NULL,1,&offset,data,2,&count) && count==2 && huge_model.total==4 && !acquired);
+    assert(!proc_control(&node,NULL,1,&offset,data,2,&count) && count==2 && huge_model.total==4);
     offset=0;memset(data,0,sizeof(data));
     assert(!proc_control(&node,NULL,0,&offset,data,sizeof(data),&count) && count==2 && !memcmp(data,"4\n",2));
     offset=0;memcpy(data,"-1\n",3);assert(proc_control(&node,NULL,1,&offset,data,3,&count)==-KERNEL_EINVAL);
     offset=0;memcpy(data,"0x2\n",4);assert(!proc_control(&node,NULL,1,&offset,data,4,&count) && huge_model.total==2);
     offset=4;memcpy(data,"4\n",2);assert(!proc_control(&node,NULL,1,&offset,data,2,&count) && huge_model.total==2);
-    assert(!acquired);
+    assert(writes==2);
+    assert(!proc_lookup(0,PROC_KERNEL_INODE,"tainted",7,&inode,&mode) && inode==PROC_TAINTED_INODE);
+    node.inode=inode;
+    offset=0;memcpy(data,"64\n",3);
+    assert(proc_control(&node,NULL,1,&offset,data,3,&count)==-KERNEL_EPERM);
+    current_credentials.effective=UINT64_C(1)<<KERNEL_CAP_SYS_ADMIN;
+    assert(!proc_control(&node,NULL,1,&offset,data,3,&count) && count==3);
+    offset=0;memcpy(data,"0\n",2);
+    assert(!proc_control(&node,NULL,1,&offset,data,2,&count));
+    offset=0;
+    assert(!proc_control(&node,NULL,0,&offset,data,sizeof(data),&count) && count==3 && !memcmp(data,"64\n",3));
     puts("proc huge pool: path, EUID permissions, zero-without-create, actual partial growth and parse verified");
 }
 

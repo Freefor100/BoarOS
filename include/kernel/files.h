@@ -287,7 +287,7 @@ enum kernel_files_status kernel_files_readlinkat(
     int64_t dirfd,
     uint64_t user_path,
     uint64_t user_buffer,
-    uint64_t size,
+    int32_t size,
     int64_t *linux_result);
 
 enum kernel_files_status kernel_files_mkdirat(

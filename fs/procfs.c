@@ -89,6 +89,10 @@
 #define PROC_SHM_LIMIT_FIRST_INODE (PROC_KEY_QUOTA_FIRST_INODE + KERNEL_KEY_QUOTA_COUNT)
 #define PROC_STAT_INODE (PROC_SHM_LIMIT_FIRST_INODE + KERNEL_SHM_LIMIT_COUNT)
 #define PROC_DISKSTATS_INODE (PROC_STAT_INODE + 1U)
+#define PROC_VERSION_INODE (PROC_DISKSTATS_INODE + 1U)
+#define PROC_TAINTED_INODE (PROC_VERSION_INODE + 1U)
+#define PROC_TAINT_MASK ((1U << 20) - 1U)
+static uint32_t kernel_taint_flags;
 
 static const char *const proc_key_quota_names[KERNEL_KEY_QUOTA_COUNT] = {
     [KERNEL_KEY_QUOTA_MAXKEYS] = "maxkeys",
@@ -127,6 +131,7 @@ static const struct proc_root_entry {
     {"filesystems", PROC_FILESYSTEMS_INODE, 8},
     {"cpuinfo", PROC_CPUINFO_INODE, 8},
     {"stat", PROC_STAT_INODE, 8}, {"diskstats", PROC_DISKSTATS_INODE, 8},
+    {"version", PROC_VERSION_INODE, 8},
 #if BOAROS_COST_DIAGNOSTICS
     {"boaros_cost", PROC_COST_INODE, 8}, {"boaros_cost_control", PROC_COST_CONTROL_INODE, 8},
     {"boaros_net_stats", PROC_NETWORK_STATS_INODE, 8}, {"boaros_mem_stats", PROC_MEMORY_STATS_INODE, 8},
@@ -461,6 +466,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             *inode = PROC_PID_MAX_INODE;
         else if(length==25U && !memcmp(name,"unprivileged_bpf_disabled",25U))
             *inode=PROC_UNPRIVILEGED_BPF_INODE;
+        else if (length==7 && !memcmp(name,"tainted",7))
+            *inode=PROC_TAINTED_INODE;
         else if (length == 8U && !memcmp(name, "hostname", 8U))
             *inode = PROC_HOSTNAME_INODE;
         else if (length == 10U && !memcmp(name, "domainname", 10U))
@@ -618,6 +625,11 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         *mode = KERNEL_VFS_S_IFDIR | 0555U;
         return 0;
     }
+    if (length == 7U && !memcmp(name, "version", length)) {
+        *inode = PROC_VERSION_INODE;
+        *mode = KERNEL_VFS_S_IFREG | 0444U;
+        return 0;
+    }
     if (length == 7U && !memcmp(name, "meminfo", length)) {
         *inode = PROC_MEMINFO_INODE;
         *mode = KERNEL_VFS_S_IFREG | 0444U;
@@ -698,6 +710,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
     (void)path;
     if ((inode != PROC_ROOT_INODE && inode != PROC_MEMINFO_INODE && inode != PROC_CPUINFO_INODE &&
          inode != PROC_STAT_INODE && inode != PROC_DISKSTATS_INODE &&
+         inode != PROC_VERSION_INODE && inode != PROC_TAINTED_INODE &&
          inode != PROC_KPAGEFLAGS_INODE &&
          inode != PROC_DROP_CACHES_INODE && inode != PROC_CACHE_PRESSURE_INODE && inode != PROC_FILESYSTEMS_INODE &&
          inode != PROC_UPTIME_INODE && inode != PROC_SELF_INODE && inode != PROC_THREAD_SELF_INODE &&
@@ -755,6 +768,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
             (proc_kind_mode(proc_inode_kind(inode)) & KERNEL_VFS_S_IFMT)) ||
         ((inode == PROC_MEMINFO_INODE || inode == PROC_CPUINFO_INODE ||
           inode == PROC_STAT_INODE || inode == PROC_DISKSTATS_INODE ||
+          inode == PROC_VERSION_INODE || inode == PROC_TAINTED_INODE ||
           inode == PROC_KPAGEFLAGS_INODE || inode == PROC_UPTIME_INODE ||
           inode == PROC_DROP_CACHES_INODE || inode == PROC_CACHE_PRESSURE_INODE || inode == PROC_FILESYSTEMS_INODE ||
           inode == PROC_AIO_NR_INODE || inode == PROC_AIO_MAX_NR_INODE ||
@@ -789,6 +803,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               proc_is_key_quota(inode) || proc_is_shm_limit(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
     if (inode==PROC_AIO_NR_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
+    if (inode==PROC_TAINTED_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ|KERNEL_VFS_CONTROL_WRITE;
     if (inode==PROC_DROP_CACHES_INODE)
         node->generated_control=KERNEL_VFS_CONTROL_WRITE|KERNEL_VFS_CONTROL_SYSTEM;
     if (inode==PROC_CACHE_PRESSURE_INODE)
@@ -833,7 +848,8 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
         node->inode == PROC_NR_HUGEPAGES_INODE || node->inode == PROC_AIO_MAX_NR_INODE ||
         node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
-        node->inode == PROC_DROP_CACHES_INODE || proc_is_key_quota(node->inode) ||
+        node->inode == PROC_DROP_CACHES_INODE || node->inode == PROC_TAINTED_INODE ||
+        proc_is_key_quota(node->inode) ||
         proc_is_shm_limit(node->inode)) {
         /* sysctl table permissions use effective UID and grant no DAC bypass. */
         if (node->inode==PROC_DROP_CACHES_INODE)
@@ -969,6 +985,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
             {"sched_rt_period_us", PROC_RT_PERIOD_INODE, 8},
             {"sched_rt_runtime_us", PROC_RT_RUNTIME_INODE, 8},
             {"pid_max", PROC_PID_MAX_INODE, 8}, {"unprivileged_bpf_disabled", PROC_UNPRIVILEGED_BPF_INODE, 8},
+            {"tainted", PROC_TAINTED_INODE, 8},
             {"hostname", PROC_HOSTNAME_INODE, 8}, {"domainname", PROC_DOMAINNAME_INODE, 8},
             {"sched_rr_timeslice_ms", PROC_RR_TIMESLICE_INODE, 8}, {"keys", PROC_KEYS_INODE, 4},
         };
@@ -1424,19 +1441,6 @@ static unsigned proc_digit(unsigned char c)
            c >= 'A' && c <= 'F' ? c - 'A' + 10U : 16U;
 }
 
-static int proc_huge_snapshot(struct physical_page_allocator *allocator,
-    struct kernel_hstate_snapshot *snapshot)
-{
-    *snapshot=(struct kernel_hstate_snapshot){.order=ARCH_MMU_HUGE_ORDER};
-    struct kernel_hstate *state=NULL;
-    enum kernel_hugetlb_status status=kernel_hstate_get(allocator,&state);
-    if (status==KERNEL_HUGETLB_NOT_FOUND) return 0;
-    if (status) return -KERNEL_EIO;
-    kernel_hstate_snapshot(state,snapshot);
-    kernel_hstate_put(state);
-    return 0;
-}
-
 /* Linux kstrtoull_from_user accepts an optional plus and terminal newline. */
 static int proc_parse_unsigned(const char *buffer, size_t size, unsigned base,
                                uint64_t *value)
@@ -1559,6 +1563,27 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         }
         return 0;
     }
+    if (node->inode==PROC_TAINTED_INODE) {
+        if (write) {
+            if (!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))
+                return -KERNEL_EPERM;
+            uint64_t flags;
+            if (*offset || size>21) return -KERNEL_EINVAL;
+            int error=proc_parse_unsigned(buffer,size,0,&flags);
+            if (error) return error;
+            /* A write can mark the running kernel, but cannot clear flags. */
+            __atomic_fetch_or(&kernel_taint_flags,(uint32_t)flags & PROC_TAINT_MASK,__ATOMIC_RELAXED);
+            *count=size;
+        } else if (!*offset) {
+            char text[21];
+            size_t length=decimal(text,__atomic_load_n(&kernel_taint_flags,__ATOMIC_RELAXED));
+            text[length++]='\n';
+            *count=length<size?length:size;
+            memcpy(buffer,text,*count);
+        }
+        *offset+=*count;
+        return 0;
+    }
     int shm_limit = proc_is_shm_limit(node->inode);
     if (!write) {
         if (*offset) return 0;
@@ -1589,7 +1614,7 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         }
         if (node->inode==PROC_NR_HUGEPAGES_INODE) {
             struct kernel_hstate_snapshot snapshot;
-            int error=proc_huge_snapshot(node->instance->heap->page_allocator,&snapshot);
+            int error=kernel_hstate_default_snapshot(node->instance->heap->page_allocator,&snapshot);
             if (error) return error;
             value=(int64_t)snapshot.persistent;
         } else if (node->inode == PROC_LEASE_BREAK_TIME_INODE)
@@ -1678,16 +1703,7 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         result=0;
     } else if (node->inode==PROC_NR_HUGEPAGES_INODE) {
         if (negative) return -KERNEL_EINVAL;
-        struct kernel_hstate *state=NULL;
-        struct kernel_heap *heap=node->instance->heap;
-        enum kernel_hugetlb_status status=kernel_hstate_get_or_create(heap,heap->page_allocator,
-            ARCH_MMU_HUGE_ORDER,&state);
-        if (status) return status==KERNEL_HUGETLB_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
-        status=kernel_hstate_resize(state,value);
-        kernel_hstate_put(state);
-        /* Linux reports the attainable pool via the next read, not a false
-         * allocation guarantee when physical fragmentation limits growth. */
-        result=status==KERNEL_HUGETLB_OK || status==KERNEL_HUGETLB_NO_MEMORY?0:-KERNEL_EINVAL;
+        result=kernel_hstate_set_default_pool(node->instance->heap,value);
     } else if(node->inode==PROC_UNPRIVILEGED_BPF_INODE)
         result=negative || value>2?-KERNEL_EINVAL:kernel_bpf_unprivileged_set((unsigned)value);
     else if (node->inode == PROC_RR_TIMESLICE_INODE)
@@ -2744,6 +2760,7 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         return proc_mounts_snapshot(node, heap, buffer, length);
     }
     if (node->inode != PROC_MEMINFO_INODE && node->inode != PROC_FILESYSTEMS_INODE &&
+        node->inode != PROC_VERSION_INODE &&
         node->inode != PROC_UPTIME_INODE &&
         node->inode != PROC_PID_MAX_INODE) return -KERNEL_EINVAL;
     char *data = 0;
@@ -2752,7 +2769,16 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
     if (status != KERNEL_HEAP_STATUS_OK)
         return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     size_t used = 0U;
-    if (node->inode == PROC_FILESYSTEMS_INODE) {
+    if (node->inode==PROC_VERSION_INODE) {
+        struct kernel_utsname name;
+        kernel_uts_snapshot(kernel_uts_initial(),&name);
+        const char *fields[]={name.sysname," version ",name.release," ",name.version,"\n"};
+        for (size_t i=0;i<sizeof(fields)/sizeof(fields[0]);i++) {
+            size_t length=strlen(fields[i]);
+            memcpy(data+used,fields[i],length);
+            used+=length;
+        }
+    } else if (node->inode == PROC_FILESYSTEMS_INODE) {
         int block;
         const char *type;
         for (size_t i=0;(type=kernel_mount_registered_type(i,&block));i++) {
@@ -2785,7 +2811,7 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         used+=append_kib(data+used,"AnonHugePages:  ",
             physical_page_thp_pages(heap->page_allocator)*BOAROS_PAGE_SIZE);
         struct kernel_hstate_snapshot huge;
-        int error=proc_huge_snapshot(heap->page_allocator,&huge);
+        int error=kernel_hstate_default_snapshot(heap->page_allocator,&huge);
         if (error) { kernel_heap_release(heap,data); return error; }
         const char *huge_names[]={"HugePages_Total: ","HugePages_Free:  ","HugePages_Rsvd:  ","HugePages_Surp:  "};
         const uint64_t counts[]={huge.total,huge.free,huge.reserved,huge.surplus};

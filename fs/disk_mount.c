@@ -68,6 +68,10 @@ int kernel_vfs_disk_create(struct kernel_heap *heap, uint64_t device_number,
     if (!ext && strcmp(type, "vfat")) return -KERNEL_ENODEV;
     struct kernel_block_device *block = kernel_block_get(device_number);
     if (!block) return -KERNEL_ENXIO;
+    if (!read_only && kernel_block_read_only(block)) {
+        kernel_block_put(block);
+        return -KERNEL_EACCES;
+    }
     struct disk_mount *disk = 0;
     enum kernel_heap_status allocation = kernel_heap_allocate_zeroed(heap, 1,
         sizeof(*disk), (void **)&disk);

@@ -36,6 +36,8 @@ enum kernel_hugetlb_status kernel_hstate_destroy(struct kernel_hstate **);
  * be quiesced. Rejects live map/pin owners rather than hiding a cleanup leak. */
 enum kernel_hugetlb_status kernel_hstate_shutdown(struct physical_page_allocator *);
 void kernel_hstate_snapshot(struct kernel_hstate *, struct kernel_hstate_snapshot *);
+int kernel_hstate_default_snapshot(struct physical_page_allocator *, struct kernel_hstate_snapshot *);
+int kernel_hstate_set_default_pool(struct kernel_heap *, uint64_t);
 /* UINT64_MAX means no mount-specific ceiling. The guarantee is held until
  * both the last mount/map reference and the last charged block are gone. */
 enum kernel_hugetlb_status kernel_hugetlb_subpool_create(struct kernel_hstate *,

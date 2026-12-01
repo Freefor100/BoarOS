@@ -2104,12 +2104,16 @@ static int valid_utime_nsec(int64_t value)
            value == KERNEL_VFS_UTIME_NOW || value == KERNEL_VFS_UTIME_OMIT;
 }
 
-static unsigned inode_time_fields(struct ext4_sblock *superblock,struct ext4_inode *inode)
+static uint32_t inode_extra_end(struct ext4_sblock *superblock,const struct ext4_inode *inode)
 {
     uint32_t size=ext4_get16(superblock,inode_size);
     if (size<=EXT4_GOOD_OLD_INODE_SIZE) return 0;
     uint32_t end=EXT4_GOOD_OLD_INODE_SIZE+(uint32_t)to_le16(inode->extra_isize);
-    if (end>size) end=size;
+    return end>size?size:end;
+}
+
+static unsigned inode_time_fields(uint32_t end,const struct ext4_inode *inode)
+{
     unsigned fields=0;
     if (end>=offsetof(struct ext4_inode,atime_extra)+sizeof(inode->atime_extra)) fields|=EXT4_TIME_ATIME;
     if (end>=offsetof(struct ext4_inode,mtime_extra)+sizeof(inode->mtime_extra)) fields|=EXT4_TIME_MTIME;
@@ -2145,8 +2149,8 @@ static unsigned fill_stat(struct kernel_vfs_mount *mount,
     stat->dev = ((struct kernel_vfs_instance *)mount->private_data)->device_id;
     stat->ino = inode_number;
     stat->mode = ext4_inode_get_mode(superblock, inode);
-    stat->attributes=ext4_inode_get_flags(inode)&KERNEL_VFS_INODE_ATTRIBUTES;
-    stat->attributes_mask=KERNEL_VFS_INODE_ATTRIBUTES;
+    stat->attributes_mask=KERNEL_VFS_INODE_ATTRIBUTES|EXT4_INODE_FLAG_COMPR;
+    stat->attributes=ext4_inode_get_flags(inode)&stat->attributes_mask;
     stat->nlink = ext4_inode_get_links_cnt(inode);
     stat->uid = to_le16(inode->uid);
     stat->gid = to_le16(inode->gid);
@@ -2161,10 +2165,18 @@ static unsigned fill_stat(struct kernel_vfs_mount *mount,
     stat->size = ext4_inode_get_size(superblock, inode);
     stat->blocks = ext4_inode_get_blocks_count(superblock, inode);
     stat->blksize = ext4_sb_get_block_size(superblock);
-    unsigned times=inode_time_fields(superblock,inode);
+    uint32_t extra_end=inode_extra_end(superblock,inode);
+    unsigned times=inode_time_fields(extra_end,inode);
     stat->atime = decode_inode_time(to_le32(inode->access_time),inode->atime_extra,times&EXT4_TIME_ATIME);
     stat->mtime = decode_inode_time(to_le32(inode->modification_time),inode->mtime_extra,times&EXT4_TIME_MTIME);
     stat->ctime = decode_inode_time(to_le32(inode->change_inode_time),inode->ctime_extra,times&EXT4_TIME_CTIME);
+    stat->statx_mask=0;
+    stat->btime=(struct kernel_vfs_timespec){0};
+    if (extra_end>=offsetof(struct ext4_inode,crtime)+sizeof(inode->crtime)) {
+        stat->statx_mask=KERNEL_VFS_STATX_BTIME;
+        stat->btime=decode_inode_time(to_le32(inode->crtime),inode->crtime_extra,
+            extra_end>=offsetof(struct ext4_inode,crtime_extra)+sizeof(inode->crtime_extra));
+    }
     return times;
 }
 

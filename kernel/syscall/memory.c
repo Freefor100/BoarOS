@@ -255,7 +255,7 @@ enum kernel_syscall_status syscall_handle_mmap(
             else if (object_mapping) {
                 if (!(mm_flags & KERNEL_MM_MAP_SHARED)) error=-KERNEL_EINVAL;
                 else if (!secret_mapping && (protections & LINUX_PROT_EXEC)) error=-KERNEL_EPERM;
-            } else if (kind!=KERNEL_OPEN_FILE_KIND_REGULAR)
+            } else if (kind!=KERNEL_OPEN_FILE_KIND_REGULAR && kind!=KERNEL_OPEN_FILE_KIND_ZERO)
                 error=-KERNEL_ENODEV;
             if (error) {
                 if (kernel_open_file_release(&file)!=KERNEL_OPEN_FILE_STATUS_OK)
@@ -267,7 +267,14 @@ enum kernel_syscall_status syscall_handle_mmap(
              * A later PTE refault does not create another file access. */
             if (kind==KERNEL_OPEN_FILE_KIND_REGULAR)
                 kernel_vfs_file_accessed((struct kernel_vfs_file *)source,kernel_open_file_flags(file));
-            if (huge_file) {
+            if (kind==KERNEL_OPEN_FILE_KIND_ZERO) {
+                if ((mm_flags&KERNEL_MM_MAP_SHARED) && access_mode==0U)
+                    mm_flags|=KERNEL_MM_MAP_NO_MAYWRITE;
+                if (source->mount && source->mount->noexec)
+                    mm_flags|=KERNEL_MM_MAP_NO_MAYEXEC;
+                status=kernel_mm_mmap_anonymous(mm,request->arguments[0],mapped_length,
+                    mm_permissions_from_linux(protections),mm_flags,&mapped_address);
+            } else if (huge_file) {
                 status=kernel_mm_mmap_hugetlb_file(mm,file,request->arguments[0],mapped_length,
                     request->arguments[5],mm_permissions_from_linux(protections),mm_flags,
                     !!(flags&LINUX_MAP_NORESERVE),&mapped_address);

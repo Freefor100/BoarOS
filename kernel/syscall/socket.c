@@ -1143,10 +1143,6 @@ static enum kernel_syscall_status socket_message_pinned(
     if (*result<0) goto out;
     header.control_length=control_used;
     if (header.name) {
-        if (!unix_socket && !kernel_socket_preserves_messages(socket)) {
-            int error=kernel_socket_getpeer(socket,&address);
-            if (error) { *result=error; goto out; }
-        }
         if (address.family) {
             int error=copy_address_out(mm,header.name,user_header+offsetof(struct linux_msghdr,name_length),&address);
             if (error) { *result=error; goto out; }
@@ -1360,20 +1356,10 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
     if (result >= 0) {
         int datagram = kernel_socket_preserves_messages(socket);
         if ((flags & KERNEL_SOCKET_MSG_TRUNC) && datagram) result = message_size;
-        if (user_address && !datagram && !kernel_socket_is_unix(socket)) {
-            int peer_result = kernel_socket_getpeer(socket, &peer_address);
-            if (peer_result != 0) result = peer_result;
-        }
     }
     if (result >= 0 && user_address) {
-        if (peer_address.family) {
-            int address_result = copy_address_out(mm, user_address, request->arguments[5], &peer_address);
-            if (address_result != 0) result = address_result;
-        } else {
-            uint32_t no_address=0;size_t copied=0;
-            if (kernel_copy_to_user(mm,request->arguments[5],&no_address,sizeof(no_address),&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=sizeof(no_address))
-                result=-KERNEL_EFAULT;
-        }
+        int address_result = copy_address_out(mm, user_address, request->arguments[5], &peer_address);
+        if (address_result != 0) result = address_result;
     }
     *output = result;
     return KERNEL_SYSCALL_STATUS_OK;
