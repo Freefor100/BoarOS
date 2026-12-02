@@ -471,26 +471,47 @@ void kernel_memory_object_finish_page(struct kernel_memory_object *object,
 
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 unsigned kernel_memory_object_prepare_page_run(struct kernel_memory_object *object,
-    uint64_t first, uint64_t *physical, unsigned count)
+    uint64_t first, uint64_t *physical, unsigned count, unsigned *pending)
 {
     KERNEL_NO_RECLAIM_IO;
     KERNEL_LOCK_SCOPE(guard);
     kernel_mutex_lock(&object->lock, &guard);
     unsigned ready=0;
+    *pending=0;
+    /* Other address spaces may already have adopted this shared backing.
+     * Borrow the resident prefix in one allocator section. */
     for (;ready<count;ready++) {
-        int created;
-        if (get_page_locked(object,first+ready,&physical[ready],&created,1,NULL)) break;
+        struct kernel_memory_object_page *page=adopted_page(object,first+ready);
+        if (!page) break;
+        physical[ready]=page->physical_address;
+    }
+    if (ready) physical_page_acquire_batch(object->allocator,physical,ready);
+    for (;ready<count;ready++) {
+        int created, needs_finish=1;
+        if (get_page_locked(object,first+ready,&physical[ready],&created,1,&needs_finish)) break;
+        if (needs_finish) *pending |= 1U<<ready;
     }
     return ready;
 }
 
 void kernel_memory_object_finish_page_run(struct kernel_memory_object *object,
-    uint64_t first, const uint64_t *physical, unsigned count, unsigned installed)
+    uint64_t first, const uint64_t *physical, unsigned count, unsigned pending, unsigned installed)
 {
-    KERNEL_LOCK_SCOPE(guard);
-    kernel_mutex_lock(&object->lock, &guard);
-    for (unsigned i=0;i<count;i++)
-        finish_page_locked(object,first+i,physical[i],installed&(1U<<i));
+    if (pending) {
+        KERNEL_LOCK_SCOPE(guard);
+        kernel_mutex_lock(&object->lock, &guard);
+        for (unsigned i=0;pending>>i;i++)
+            if (pending&(1U<<i))
+                finish_page_locked(object,first+i,physical[i],installed&(1U<<i));
+    }
+    unsigned rejected=((1U<<count)-1)&~(pending|installed);
+    if (rejected) {
+        uint64_t addresses[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        unsigned release=0;
+        for (unsigned i=0;rejected>>i;i++)
+            if (rejected&(1U<<i)) addresses[release++]=physical[i];
+        physical_page_release_batch(object->allocator,addresses,release);
+    }
 }
 #endif
 
