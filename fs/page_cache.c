@@ -220,8 +220,8 @@ struct kernel_page_cache_record {
 #if BOAROS_MAX_CPUS > 1
     /* Keep writers on different CPUs from sharing a coherence line. */
     struct {
-        uint64_t hits;
-        unsigned char padding[56];
+        uint64_t hits, misses;
+        unsigned char padding[48];
     } read_stats[BOAROS_MAX_CPUS];
 #endif
     unsigned int writeback_active;
@@ -2115,6 +2115,16 @@ static inline void note_read_hits(struct kernel_page_cache *cache,size_t count)
 #endif
 }
 
+static inline void note_read_misses(struct kernel_page_cache *cache,size_t count)
+{
+#if BOAROS_MAX_CPUS > 1
+    unsigned cpu=kernel_cpu_current()->logical_id;
+    __atomic_fetch_add(&cache->record->read_stats[cpu].misses,count,__ATOMIC_RELAXED);
+#else
+    cache->record->statistics.misses+=count;
+#endif
+}
+
 static inline void note_read_hit(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry *entry,int no_reuse)
 {
@@ -2574,12 +2584,28 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     const struct file_read_completion completion = {complete_read_page, &progress};
     int result = kernel_vfs_node_pread_batch(node, spans, count, workspace,
         count > 1 ? &completion : NULL), identified = 0;
-    for (size_t i = 0; i < count; i++) identified |= spans[i].error != 0;
+#if BOAROS_MAX_CPUS > 1
+    bool handoff=outputs && !result;
+#endif
+    for (size_t i = 0; i < count; i++) {
+        identified |= spans[i].error != 0;
+#if BOAROS_MAX_CPUS > 1
+        if (handoff && (!outputs[i] || spans[i].error || spans[i].completed!=spans[i].size ||
+            ((progress.completed & (UINT32_C(1) << i)) && entry_load_status(entries[i]))))
+            handoff=false;
+#endif
+    }
     int clean = 0;
     size_t failed = 0;
     {
-        CACHE_SCOPE(complete, cache);
-        cache->record->statistics.misses += count;
+        KERNEL_LOCK_SCOPE(complete);
+#if BOAROS_MAX_CPUS > 1
+        /* A complete demand batch transfers every producer borrow to its
+         * caller. Only errors or pages without a consumer need cache retirement. */
+        if (!handoff)
+#endif
+            kernel_mutex_lock(&cache->record->metadata,&complete);
+        note_read_misses(cache,count);
         for (size_t first = 0; first < count; first += READ_INDEX_BATCH) {
             size_t end = count-first>READ_INDEX_BATCH ? first+READ_INDEX_BATCH : count;
             enum kernel_page_cache_status statuses[READ_INDEX_BATCH];
@@ -2829,7 +2855,7 @@ static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct re
     {
         CACHE_SCOPE(account,cache);
         record->statistics.readahead_batches++;
-        record->statistics.misses+=pages;
+        note_read_misses(cache,pages);
         record->statistics.readahead_loaded+=complete;
         record->statistics.readahead_failed+=pages-complete;
         if (pages>record->statistics.readahead_peak_pages) record->statistics.readahead_peak_pages=pages;
@@ -3851,9 +3877,21 @@ scalar:;
         entries[0]=NULL;
         pending=1;
     } else for (;;) {
-        CACHE_SCOPE(lookup, cache);
+        KERNEL_LOCK_SCOPE(lookup);
+#if BOAROS_MAX_CPUS > 1
+        CACHE_INDEX_SCOPE(index,node);
+        if (node->cache_index_closed) {
+            kernel_raw_lock_release(&index);
+            kernel_mutex_lock(&cache->record->metadata,&lookup);
+        }
+#else
+        kernel_mutex_lock(&cache->record->metadata,&lookup);
+#endif
         if (!read_cache_open(node)) {
-            kernel_lock_release(&lookup);
+#if BOAROS_MAX_CPUS > 1
+            if (index.lock) kernel_raw_lock_release(&index);
+#endif
+            if (lookup.lock) kernel_lock_release(&lookup);
             kernel_file_mapping_wait(node);
             continue;
         }
@@ -7634,8 +7672,10 @@ void kernel_page_cache_get_statistics(
         CACHE_SCOPE(guard, (struct kernel_page_cache *)cache);
         *statistics = cache->record->statistics;
 #if BOAROS_MAX_CPUS > 1
-        for (unsigned i = 0; i < BOAROS_MAX_CPUS; i++)
+        for (unsigned i = 0; i < BOAROS_MAX_CPUS; i++) {
             statistics->hits += __atomic_load_n(&cache->record->read_stats[i].hits,__ATOMIC_RELAXED);
+            statistics->misses += __atomic_load_n(&cache->record->read_stats[i].misses,__ATOMIC_RELAXED);
+        }
 #endif
     }
 }
