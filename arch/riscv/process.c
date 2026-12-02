@@ -21,6 +21,7 @@ enum kernel_scheduler_status riscv_process_prepare_clone(
     riscv_fpu_state_save(&parent->fpu);
     child->fpu = parent->fpu;
     *frame = *parent_frame;
+    child->clone_arg0 = parent_frame->a0;
     frame->a0 = 0U;
     frame->sepc += 4U;
     frame->scause = 0U;

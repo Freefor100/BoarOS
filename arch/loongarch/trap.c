@@ -75,7 +75,7 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
             la_virt_fatal("syscall dispatch");
         if (__builtin_expect((((result.action != KERNEL_SYSCALL_ACTION_RETURN) |
                                (result.value == -KERNEL_ERESTARTSYS)) == 0), 1)) {
-            kernel_bpf_trace_exit(caller,request.number,result.value);
+            kernel_bpf_trace_exit(caller,(int32_t)request.number,result.value,request.arguments[0]);
             frame->regs[4]=(uint64_t)result.value; frame->era+=4;
             if (__builtin_expect(caller->ptrace != NULL, 0))
                 kernel_ptrace_syscall_exit(caller,frame,request.number);
@@ -110,18 +110,18 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
             break;
         case KERNEL_SYSCALL_ACTION_EXEC:
             if (kernel_scheduler_exec_commit()!=KERNEL_SCHEDULER_STATUS_OK) la_virt_fatal("exec commit");
-            kernel_bpf_trace_exit(kernel_task_current(),request.number,0);
+            kernel_bpf_trace_exit_pc(kernel_task_current(),(int32_t)request.number,0,request.arguments[0],0);
             if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
             return;
         case KERNEL_SYSCALL_ACTION_SIGNAL_RETURN:
             la_signal_restore_current(frame);
-            kernel_bpf_trace_exit(kernel_task_current(),frame->regs[11],(int64_t)frame->regs[4]);
+            kernel_bpf_trace_exit_pc(kernel_task_current(),(int32_t)frame->regs[11],(int64_t)frame->regs[4],request.arguments[0],0);
             if(kernel_task_current()->ptrace)kernel_ptrace_syscall_exit(kernel_task_current(),frame,request.number);
             return;
         case KERNEL_SYSCALL_ACTION_RETURN: case KERNEL_SYSCALL_ACTION_RETURN_FINAL: break;
         default: la_virt_fatal("unsupported internal syscall action");
         }
-        kernel_bpf_trace_exit(caller,request.number,result.value);
+        kernel_bpf_trace_exit(caller,(int32_t)request.number,result.value,request.arguments[0]);
         if (result.action!=KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value==-KERNEL_ERESTARTSYS) {
             if(caller->ptrace) {
                 uint64_t argument=frame->regs[4];
@@ -282,5 +282,5 @@ void la_trap_return_prepare(struct arch_trap_frame *frame)
 void la_bpf_first_return(struct arch_trap_frame *frame)
 {
     if(frame->regs[11]==220 || frame->regs[11]==435)
-        kernel_bpf_trace_exit(kernel_task_current(),frame->regs[11],0);
+        kernel_bpf_trace_exit_pc(kernel_task_current(),frame->regs[11],0,kernel_task_current()->clone_arg0,0);
 }

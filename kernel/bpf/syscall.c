@@ -337,6 +337,9 @@ int64_t kernel_bpf_syscall(struct kernel_task *task,uint32_t command,
     case BPF_BTF_LOAD:return btf_load(files,mm,&a);
     case BPF_OBJ_PIN:case BPF_OBJ_GET:return pin_object(task,files,mm,command,&a);
     case BPF_LINK_CREATE:return bpf_link_create(files,&a);
+    case BPF_RAW_TRACEPOINT_OPEN:
+        if(zero_tail(&a,sizeof(a.raw)))return -KERNEL_EINVAL;
+        return bpf_raw_tracepoint_open(files,mm,&a);
     case BPF_ENABLE_STATS:return enable_stats(files,&a);
     case BPF_OBJ_GET_INFO_BY_FD:{
         if(zero_tail(&a,sizeof(a.info)))return -KERNEL_EINVAL;
