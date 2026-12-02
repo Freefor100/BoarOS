@@ -2188,7 +2188,7 @@ static enum kernel_page_cache_status load_partial_page(struct kernel_page_cache 
         size_t length=valid>first?(valid<last?valid:last)-first:0;
         if (length) {
             struct file_read_span span={offset+first,entry->data+first,length,0,0};
-            error=kernel_vfs_node_pread_batch(node,&span,1,NULL,NULL);
+            error=kernel_vfs_node_pread_batch(node,&span,1,NULL,NULL,NULL);
             if (!error && (span.error || span.completed!=length))
                 error=span.error?span.error:-KERNEL_EIO;
         }
@@ -2579,15 +2579,13 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     struct kernel_file_mapping_state *read_loan)
 {
     if (!count) {
-#if BOAROS_MAX_CPUS > 1
         if (read_loan) kernel_file_mapping_return_read(read_loan);
-#endif
         return 0;
     }
     struct read_pages_progress progress = {.entries=entries,.full_pages=read_loan!=NULL};
     const struct file_read_completion completion = {complete_read_page, &progress};
     int result = kernel_vfs_node_pread_batch(node, spans, count, workspace,
-        count > 1 ? &completion : NULL), identified = 0;
+        count > 1 ? &completion : NULL, read_loan), identified = 0;
 #if BOAROS_MAX_CPUS > 1
     bool handoff=outputs && !result;
 #endif
@@ -2657,11 +2655,7 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
             }
         }
     }
-#if BOAROS_MAX_CPUS > 1
     if (read_loan) kernel_file_mapping_return_read(read_loan);
-#else
-    (void)read_loan;
-#endif
     if (clean) { uint64_t released = 0; (void)drain_entries(cache, &released); }
     return failed;
 }
@@ -2837,7 +2831,7 @@ static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct re
     }
 
     struct file_read_span span={first<<BOAROS_PAGE_SHIFT,data,(size_t)pages*BOAROS_PAGE_SIZE,0,0};
-    (void)kernel_vfs_node_pread_batch(node,&span,1,&work->backend,NULL);
+    (void)kernel_vfs_node_pread_batch(node,&span,1,&work->backend,NULL,NULL);
     if (span.completed>span.size) __builtin_trap();
     unsigned complete=span.completed>>BOAROS_PAGE_SHIFT;
     bool failed=complete!=pages;
@@ -3251,7 +3245,6 @@ static void commit_read_batch(void *argument)
     enum kernel_page_cache_status allocation=request->allocation;
     KERNEL_LOCK_SCOPE(inode);
     struct kernel_file_mapping_state *read_loan=NULL;
-#if BOAROS_MAX_CPUS > 1
     if (node->detached_read) {
         read_loan=kernel_file_mapping_try_read(node);
         if (read_loan && first+count>kernel_vfs_node_size(node)/BOAROS_PAGE_SIZE) {
@@ -3259,7 +3252,6 @@ static void commit_read_batch(void *argument)
             read_loan=NULL;
         }
     }
-#endif
     while (!read_loan) {
         kernel_vfs_node_lock(node,&inode,0);
         if (read_cache_open(node)) break;
@@ -3323,7 +3315,6 @@ static void commit_read_batch(void *argument)
         struct kernel_page_cache_entry *entry=discard;discard=entry->cleanup_next;entry->cleanup_next=NULL;
         (void)abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_OK);
     }
-#if BOAROS_MAX_CPUS > 1
     /* Whole pages before EOF are fixed by their loading entries and the
      * backing loan. An append can proceed beyond this batch while truncate,
      * direct I/O and orphan retirement still drain it before changing data. */
@@ -3335,7 +3326,6 @@ static void commit_read_batch(void *argument)
             read_loan=kernel_file_mapping_try_read(node);
         if (read_loan) kernel_lock_release(&inode);
     }
-#endif
     /* 自有加载全部完成后才等待其他producer，反向重叠批次不互等。 */
     (void)load_read_pages(cache,node,loads,spans,ready,outputs,request->backend,read_loan);
 }

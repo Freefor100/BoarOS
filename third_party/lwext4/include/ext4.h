@@ -650,10 +650,14 @@ int ext4_file_seek_sparse(const ext4_file *, uint64_t offset, uint64_t end,
  * EXT4_PREAD_PAD_EOF grants DMA access within each span beyond logical EOF.
  * Only callers owning that suffix may enable it; they initialize the tail
  * before exposure. EXT4_PREAD_LOCK_HELD borrows the mount scope already
- * held by the caller until synchronous completion. */
+ * held by the caller until synchronous completion. EXT4_PREAD_DETACH_LAST
+ * permits this call to release its own mount scope after planning the last
+ * submission. The caller keeps the planned physical blocks valid and excludes
+ * writes to the cached ranges until all device reads drain. */
 enum ext4_pread_flags {
     EXT4_PREAD_PAD_EOF = 1U,
     EXT4_PREAD_LOCK_HELD = 2U,
+    EXT4_PREAD_DETACH_LAST = 4U,
 };
 int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
     struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion, unsigned flags);

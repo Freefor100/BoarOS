@@ -560,8 +560,11 @@ static void print_counters(const char *phase, const struct riscv_virtio_mmio_blo
 static void *access_page(uint64_t address) { return (void *)(uintptr_t)address; }
 static int physical(const void *p, uint64_t *out) { *out = (uintptr_t)p; return 1; }
 static int dma(const void *p, uint64_t n, uint64_t *out) { (void)n; *out = (uintptr_t)p; return 1; }
-int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *, struct file_read_span *, size_t, struct file_read_workspace *, const struct file_read_completion *);
-int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node, struct file_read_span *spans, size_t count, struct file_read_workspace *workspace, const struct file_read_completion *completion)
+struct kernel_file_mapping_state;
+int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *, struct file_read_span *, size_t, struct file_read_workspace *, const struct file_read_completion *,
+    const struct kernel_file_mapping_state *);
+int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node, struct file_read_span *spans, size_t count, struct file_read_workspace *workspace, const struct file_read_completion *completion,
+    const struct kernel_file_mapping_state *read_loan)
 {
     if (loading_probe) {
         loads++;
@@ -569,7 +572,7 @@ int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node, struct file
         check(kernel_scheduler_yield_current() == KERNEL_SCHEDULER_STATUS_OK, 10);
         riscv_interrupt_restore(irq);
     }
-    return __real_kernel_vfs_node_pread_batch(node, spans, count, workspace, completion);
+    return __real_kernel_vfs_node_pread_batch(node, spans, count, workspace, completion, read_loan);
 }
 int __real_kernel_vfs_node_writeback(struct kernel_vfs_node *, struct file_write_span *, size_t, struct file_writeback_wait *);
 int __real_ext4_fpwrite_batch(ext4_file *, struct file_write_span *, unsigned);
@@ -849,7 +852,7 @@ static void batch_reader(void *unused)
         KERNEL_LOCK_SCOPE(guard);
         kernel_vfs_node_lock(kernel_vfs_file_node(&read_batch_file), &guard, 0);
         static struct file_read_workspace file_read_work;
-        check(kernel_vfs_node_pread_batch(kernel_vfs_file_node(&read_batch_file), pages, 8, &file_read_work, NULL) == 0, 351);
+        check(kernel_vfs_node_pread_batch(kernel_vfs_file_node(&read_batch_file), pages, 8, &file_read_work, NULL, NULL) == 0, 351);
         for (unsigned i = 0; i < 8; i++) {
             check(!pages[i].error && pages[i].completed == 4096, 352);
             for (unsigned j = 0; j < 4096; j++) check(read_batch_pages[i][j] == i + 1, 353);

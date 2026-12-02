@@ -568,9 +568,10 @@ enum virtio_status __wrap_virtio_split_enqueue(struct virtio_split_queue *queue,
     }
     return __real_virtio_split_enqueue(queue,transport,head,token,minimum,maximum);
 }
-int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *,struct file_read_span *,size_t,struct file_read_workspace *, const struct file_read_completion *);
+struct kernel_file_mapping_state;
+int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *,struct file_read_span *,size_t,struct file_read_workspace *, const struct file_read_completion *, const struct kernel_file_mapping_state *);
 int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,struct file_read_span *spans,size_t count,
-    struct file_read_workspace *workspace, const struct file_read_completion *completion)
+    struct file_read_workspace *workspace, const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan)
 {
     kernel_pid_t tid=0;
     struct kernel_task *owner=kernel_task_current();
@@ -580,7 +581,7 @@ int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,struct file_
         read_backend_calls++;
         for(size_t i=0;i<count;i++)read_backend_bytes+=spans[i].size;
     }
-    return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace, completion);
+    return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace, completion, read_loan);
 }
 void riscv_user_composition_fault_retry(uint64_t address,int resumed)
 {

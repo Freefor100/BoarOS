@@ -11,15 +11,11 @@ struct kernel_file_mapping_state {
     struct kernel_file_mapping *mappings;
     uint64_t epoch;
     uint32_t borrows;
-#if BOAROS_MAX_CPUS > 1
     uint32_t backend_reads;
-#endif
 };
 
 #define FILE_MAPPING_CLOSED (UINT64_C(1) << 63)
-#if BOAROS_MAX_CPUS > 1
 #define FILE_READ_CLOSED (UINT32_C(1) << 31)
-#endif
 
 static struct kernel_file_mapping_state *state(struct kernel_vfs_node *node)
 { return __atomic_load_n(&node->mapping_state, __ATOMIC_ACQUIRE); }
@@ -57,9 +53,7 @@ int kernel_file_mapping_empty(struct kernel_vfs_node *node)
     struct kernel_file_mapping_state *s = state(node);
     if (!s) return 1;
     KERNEL_RAW_SCOPE(guard, &s->metadata);
-#if BOAROS_MAX_CPUS > 1
     if (__atomic_load_n(&s->backend_reads,__ATOMIC_ACQUIRE)&~FILE_READ_CLOSED) return 0;
-#endif
     return !s->mappings && !s->borrows;
 }
 
@@ -95,7 +89,6 @@ static void changed(struct kernel_file_mapping_state *s)
     arch_interrupt_restore(irq);
 }
 
-#if BOAROS_MAX_CPUS > 1
 struct kernel_file_mapping_state *kernel_file_mapping_try_read(struct kernel_vfs_node *node)
 {
     struct kernel_file_mapping_state *s = state(node);
@@ -129,7 +122,6 @@ static void drain_backend_reads(struct kernel_file_mapping_state *s)
     }
     arch_interrupt_restore(irq);
 }
-#endif
 
 /* Retired successor references can form a long chain. Drop at most 16 per
  * raw segment; the returned continuation itself still holds a real borrow. */
@@ -261,14 +253,10 @@ void kernel_file_mapping_close(struct kernel_vfs_node *node)
         KERNEL_RAW_SCOPE(guard, &s->metadata);
         uint64_t epoch = __atomic_load_n(&s->epoch, __ATOMIC_RELAXED);
         if (epoch >= FILE_MAPPING_CLOSED - 1) __builtin_trap();
-#if BOAROS_MAX_CPUS > 1
         __atomic_fetch_or(&s->backend_reads,FILE_READ_CLOSED,__ATOMIC_ACQ_REL);
-#endif
         __atomic_store_n(&s->epoch, (epoch + 1) | FILE_MAPPING_CLOSED, __ATOMIC_RELEASE);
     }
-#if BOAROS_MAX_CPUS > 1
     drain_backend_reads(s);
-#endif
 }
 
 void kernel_file_mapping_open(struct kernel_vfs_node *node)
@@ -279,9 +267,7 @@ void kernel_file_mapping_open(struct kernel_vfs_node *node)
       uint64_t epoch = __atomic_load_n(&s->epoch, __ATOMIC_RELAXED);
       if (!(epoch & FILE_MAPPING_CLOSED)) __builtin_trap();
       __atomic_store_n(&s->epoch, epoch & ~FILE_MAPPING_CLOSED, __ATOMIC_RELEASE);
-#if BOAROS_MAX_CPUS > 1
       __atomic_store_n(&s->backend_reads,0,__ATOMIC_RELEASE);
-#endif
     }
     changed(s);
 }

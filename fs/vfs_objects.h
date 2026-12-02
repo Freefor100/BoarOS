@@ -119,11 +119,11 @@ struct kernel_vfs_node {
     uint8_t attributes; /* Three Linux inode flags, published after backend acceptance. */
     uint8_t file_seals; /* Protected by the inode I/O qualification. */
     uint8_t memfd;
+    bool detached_read; /* Cold loads can hold a backing read loan instead of the inode lock. */
     uint64_t shared_write_bytes; /* Committed MAYWRITE VMA bytes, including read-only mappings. */
 #if BOAROS_MAX_CPUS > 1
     struct kernel_raw_lock cache_index_lock;
     uint8_t cache_index_closed;
-    bool detached_read; /* Cold loads use the backing read loan after publication. */
     struct kernel_page_cache_entry *cache_read_hint;
 #endif
     struct kernel_hugetlb_map *hugetlb;
@@ -395,7 +395,7 @@ struct kernel_vfs_backend {
         size_t *bytes_read);
     int (*pread_batch)(struct kernel_vfs_node *node,
         struct file_read_span *spans, size_t count, struct file_read_workspace *workspace,
-        const struct file_read_completion *completion);
+        const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan);
     void (*memory_written)(struct kernel_vfs_node *node, uint64_t end);
     int (*writeback)(struct kernel_vfs_node *node,
         struct file_write_span *spans, size_t count, struct file_writeback_wait *);

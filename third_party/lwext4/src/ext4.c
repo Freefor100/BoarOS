@@ -5792,7 +5792,8 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
     struct file_read_workspace *progress = plan->progress;
     const struct block_read_completion forward = {ext4_file_read_completed, progress};
     const struct ext4_lock *locks = file->mp->os_locks;
-    if (!(flags & EXT4_PREAD_LOCK_HELD)) {
+    bool owns_mount = !(flags & EXT4_PREAD_LOCK_HELD);
+    if (owns_mount) {
         if (locks && locks->read_lock) locks->read_lock(locks->context);
         else EXT4_MP_LOCK(file->mp);
     }
@@ -5824,8 +5825,10 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
         ext4_fsblk_t disk_until = 0;
         memset(mapping_errors, 0, count * sizeof(*mapping_errors));
         unsigned parts = 0, pending = 0;
+        bool hit_capacity = false;
         if (progress) for (unsigned i = 0; i < count; i++) progress->completion_cursor[i] = capacity;
-        for (unsigned i = 0; i < count && parts < capacity; i++) {
+        unsigned i = 0;
+        for (; i < count && parts < capacity; i++) {
             if (progress) progress->completion_cursor[i] = parts;
             size_t planned = spans[i].completed;
             while (!spans[i].error && planned < limits[i]) {
@@ -5911,7 +5914,10 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                 if (parts == capacity) {
                     /* 片段已满时仍可扩展最后一个设备区间。空输出只查询当前
                      * 版本，不能把未接纳片段提前复制进调用者。 */
-                    if (!extend || (!disk_only && ext4_copy_pending_data(fs->bdev, physical, skip, NULL, 0))) break;
+                    if (!extend || (!disk_only && ext4_copy_pending_data(fs->bdev, physical, skip, NULL, 0))) {
+                        hit_capacity = true;
+                        break;
+                    }
                     reads[pending - 1].size += io_length;
                     fragments[parts - 1].length += length;
                     planned += length;
@@ -5937,6 +5943,15 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                 planned += length;
                 range_offset = offset + length;
             }
+        }
+        /* The caller holds the loading cache entries and their backing loan.
+         * After the last plan is ready its sector addresses are sufficient. */
+        bool detached = (flags & EXT4_PREAD_DETACH_LAST) && owns_mount &&
+            pending && i == count && !hit_capacity;
+        if (detached) {
+            result = ext4_fs_put_inode_ref(&ref);
+            EXT4_MP_UNLOCK(file->mp);
+            owns_mount = false;
         }
         if (progress) {
             progress->completion_parts = parts;
@@ -5970,6 +5985,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
         /* 本轮已排空但还要继续映射/读下一窗时，先交付已经完整的页。 */
         if (progress && more)
             for (unsigned i = 0; i < count; i++) ext4_file_read_publish(progress, i);
+        if (detached) goto Failed;
         if (!more) break;
     }
 Put:
@@ -5980,7 +5996,7 @@ Failed:
         if (result && !spans[i].error) spans[i].error = result;
     }
     for (unsigned i = 0; i < count; i++) if (!result) result = spans[i].error;
-    if (!(flags & EXT4_PREAD_LOCK_HELD)) EXT4_MP_UNLOCK(file->mp);
+    if (owns_mount) EXT4_MP_UNLOCK(file->mp);
     return result;
 }
 

@@ -13,6 +13,7 @@ extern struct kernel_raw_lock kernel_vfs_state_lock;
 struct kernel_fs_context;
 struct kernel_vfs_path;
 struct kernel_vfs_file;
+struct kernel_file_mapping_state;
 struct kernel_vfs_size_limit;
 struct kernel_vfs_user_write_result;
 struct kernel_mm_long_pin;
@@ -166,9 +167,11 @@ int kernel_vfs_nodes_idle(struct kernel_vfs_instance *, struct kernel_vfs_node *
  * calls lend an independent request workspace through synchronous completion.
  * An optional completion publishes a final span before batch drain, at most once;
  * unreported results arrive on return. Its result pointer
- * is borrowed only during the callback. No later payload writes follow it. */
+ * is borrowed only during the callback. No later payload writes follow it.
+ * A backing loan lets the backend submit a prepared plan without its mount lock. */
 int kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,
-    struct file_read_span *spans, size_t count, struct file_read_workspace *workspace, const struct file_read_completion *completion);
+    struct file_read_span *spans, size_t count, struct file_read_workspace *workspace,
+    const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan);
 
 int kernel_vfs_node_pread(struct kernel_vfs_node *node,
                           uint64_t offset,
