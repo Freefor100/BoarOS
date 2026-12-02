@@ -2153,12 +2153,16 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
     uint64_t total=0,target=0,timeout=(flags&KERNEL_SOCKET_MSG_DONTWAIT)?0:kernel_socket_send_timeout(socket);
     int fault=0;
     size_t staged=0,consumed=0;
-    int stage_scalar=0;
+    int stage_short=0;
 #if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS == 1
     /* The native user copy avoids loaning a physical page for a short
      * scalar buffer. Longer sends still copy once into final TCP segments. */
-    stage_scalar=count && count<=TCP_USER_SHORT_WRITE && iov_count==1 &&
+    stage_short=count && count<=TCP_USER_SHORT_WRITE && iov_count==1 &&
         count<=BOAROS_PAGE_SIZE-(iov[0].base&BOAROS_PAGE_MASK);
+#elif ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+    /* Short vectors use the task's retained buffer instead of borrowing
+     * physical pages and carrying them through protocol ownership. */
+    stage_short=count && count<=TCP_USER_SHORT_WRITE;
 #endif
     if (timeout) {
         uint64_t now=kernel_time_monotonic_ns();
@@ -2166,7 +2170,7 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
     }
     kernel_socket_stream_begin(&request,&description);
     do {
-        int compact=stage_scalar || staged>consumed ||
+        int compact=stage_short || staged>consumed ||
             tcp_fragmented_prefix(cursor,count-total,TCP_USER_PINS_MAX);
         size_t chunk=staged-consumed;
         if (!chunk && count) {
@@ -2199,7 +2203,7 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
                         *linux_result=total?(int64_t)total:-KERNEL_ENOMEM;break;
                     }
                     /* A native copy may also read a secret mapping. */
-                    if (stage_scalar) buffer.wipe_bytes=(uint32_t)count;
+                    if (stage_short) buffer.wipe_bytes=(uint32_t)count;
                     size_t copied=0;
                     enum kernel_uaccess_status access=kernel_copy_from_user_iov(mm,&cursor,buffer.data,chunk,&copied);
                     if ((access!=KERNEL_UACCESS_STATUS_OK && access!=KERNEL_UACCESS_STATUS_FAULT) ||
@@ -3391,7 +3395,14 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
         kernel_vfs_node_cache_reporting(kernel_open_file_node(file));
     if (try_inline && (!ready_read || flags)) return -KERNEL_EAGAIN;
 #if BOAROS_MAX_CPUS > 1
-    if (try_inline && (elements!=1 || count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK)))
+    bool aligned_batch=false;
+#if defined(__riscv)
+    aligned_batch=try_inline && elements==1 && offset>=0 && count>BOAROS_PAGE_SIZE &&
+        count<=KERNEL_PAGE_CACHE_READ_BATCH_MAX*BOAROS_PAGE_SIZE &&
+        !(((uint64_t)offset|iov->base|count)&BOAROS_PAGE_MASK) &&
+        !kernel_open_file_read_no_reuse(file);
+#endif
+    if (try_inline && !aligned_batch && (elements!=1 || count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK)))
         return -KERNEL_EAGAIN;
 #else
     if (try_inline && (elements>8 || count>KERNEL_PAGE_CACHE_INLINE_READ_PAGES*BOAROS_PAGE_SIZE))
@@ -3407,12 +3418,23 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
     int64_t result=vector_request_error(file,position,count,flags,ready_read);
     if (result || !count) return result;
 #if BOAROS_MAX_CPUS > 1
-    if (try_inline && count>BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK)) return -KERNEL_EAGAIN;
+    if (try_inline && !aligned_batch && count>BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK)) return -KERNEL_EAGAIN;
 #endif
     enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
     if (nowait || try_inline) {
         result=kernel_vfs_fanotify_access_nowait(&file->file);
         if (result) return result;
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+        if (aligned_batch) {
+            if (!kernel_page_cache_try_read_exact(&file->file,position,mm,iov->base,count))
+                return -KERNEL_EAGAIN;
+            kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
+            kernel_open_file_read_progress(file,position,count,0);
+            KERNEL_FILES_NOTE(files,read_chunks,count>>BOAROS_PAGE_SHIFT);
+            KERNEL_FILES_NOTE(files,bytes_read,count);
+            result=(int64_t)count;
+        } else
+#endif
 #if BOAROS_MAX_CPUS == 1
         if (try_inline && (elements!=1 || count>BOAROS_PAGE_SIZE-(position&BOAROS_PAGE_MASK) ||
             count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK))) {

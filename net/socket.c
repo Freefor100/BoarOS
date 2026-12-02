@@ -5677,11 +5677,26 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
             }
             retired = 0;
         }
+#if BOAROS_USER_SMP
+        bool tcp = kernel_socket_is_tcp(socket);
+        unsigned tcp_cpu = parallel && tcp ? tcp_socket_cpu(socket) : 0;
+        if (tcp_cpu && !socket->tcp_loopback) {
+            uint32_t threshold = socket->rx_limit / 4U;
+            if (threshold > 8192U) threshold = 8192U;
+            if (!threshold) threshold = 1U;
+            /* A drained input queue has no later reader to return credit. */
+            needs_reap = !peek && bytes && (!socket->packets_head ||
+                socket->receive_retry ||
+                (old_credit < threshold && socket->receive_credit >= threshold));
+        }
+        bool try_tcp_retire = needs_reap && tcp_cpu && socket->receive_credit &&
+            !socket->receive_retry && !network_is_stopping() && !kernel_io_context_inline()->locks;
+#endif
         /* On SMP TCP, return consumed payload buffers (and recycle packet
          * descriptors) before sending window updates so pools are refilled
          * before the peer can transmit new segments. */
 #if BOAROS_USER_SMP
-        if (retired && parallel && kernel_socket_is_tcp(socket)) {
+        if (retired && parallel && tcp) {
             struct pbuf *payloads[TCP_PACKET_SPARE_LIMIT];
             unsigned count = 0;
             unsigned limit = packet_spare_limit(socket);
@@ -5699,23 +5714,17 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
                 if (payloads[i]) pbuf_free(payloads[i]);
             if (rest) release_inet_packets(socket, rest);
             else if (count) receive_capacity();
+            /* Retire credit in the same unlocked interval as the payload.
+             * The active read request still pins the socket for both. */
+            if (try_tcp_retire) {
+                if (try_retire_tcp_smp(socket)) needs_reap = 0;
+                try_tcp_retire = false;
+            }
             socket_state_acquire_lock(&scope, socket_endpoint_lock(socket));
         }
 #endif
         /* Only consumption owns work here. tcp_recved sends its own window
          * update; a peek, failed copy or zero-byte read creates no credit. */
-#if BOAROS_USER_SMP
-        if (kernel_socket_is_tcp(socket) && !socket->tcp_loopback && tcp_socket_cpu(socket)) {
-            uint32_t threshold = socket->rx_limit / 4U;
-            if (threshold > 8192U) threshold = 8192U;
-            if (!threshold) threshold = 1U;
-            /* Coalesce partial reads. When the input queue drains, no
-             * subsequent read is guaranteed to return the remaining credit. */
-            needs_reap = !peek && bytes && (!socket->packets_head ||
-                socket->receive_retry ||
-                (old_credit < threshold && socket->receive_credit >= threshold));
-        }
-#endif
         if (needs_reap && (socket->receive_credit || socket->retired_head)) {
             if ((has_udp_return || kernel_socket_is_tcp(socket)) && !parallel &&
                 !socket->receive_retry && !network_is_stopping() &&
@@ -5730,9 +5739,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
                 if (done) needs_reap = 0;
             }
 #if BOAROS_USER_SMP
-            else if (parallel && kernel_socket_is_tcp(socket) && tcp_socket_cpu(socket) &&
-                !socket->receive_retry && !network_is_stopping() &&
-                !kernel_io_context_inline()->locks) {
+            else if (try_tcp_retire) {
                 socket_state_release(&scope);
                 int done = try_retire_tcp_smp(socket);
                 socket_state_acquire_lock(&scope, socket_endpoint_lock(socket));

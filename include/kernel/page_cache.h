@@ -217,6 +217,10 @@ size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backi
     size_t length);
 #endif
 #endif
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *, uint64_t position,
+    struct kernel_mm *, uint64_t address, size_t length);
+#endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
 /* Borrow only the demand page. Optional neighbours share its disk submission. */
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
