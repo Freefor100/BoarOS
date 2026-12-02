@@ -38,7 +38,7 @@ enum kernel_bpf_vm_arg_kind {
      * This does not establish readable memory or initialized source bytes. */
     KERNEL_BPF_ARG_ANY,
     KERNEL_BPF_ARG_CONTEXT, KERNEL_BPF_ARG_MAP,
-    KERNEL_BPF_ARG_MAP_KEY, KERNEL_BPF_ARG_MAP_VALUE,
+    KERNEL_BPF_ARG_MAP_KEY, KERNEL_BPF_ARG_MAP_VALUE, KERNEL_BPF_ARG_MAP_VALUE_OUT,
     KERNEL_BPF_ARG_MEM_READ, KERNEL_BPF_ARG_MEM_WRITE,
     KERNEL_BPF_ARG_RINGBUF,
 };

@@ -101,8 +101,8 @@ static int program_info(struct kernel_mm *mm,struct kernel_bpf_program *p,uint64
     }
     out.btf_id=p->btf?p->btf->object.id:0;
     out.func_record_size=8;out.line_record_size=16;out.jited_line_record_size=8;
-    out.run_count=__atomic_load_n(&p->run_count,__ATOMIC_RELAXED);
-    out.run_time=__atomic_load_n(&p->run_time,__ATOMIC_RELAXED);
+    struct bpf_cpu_stats stats=bpf_program_stats(p);
+    out.run_count=stats.count;out.run_time=stats.time;
     out.recursion_misses=__atomic_load_n(&p->recursion_misses,__ATOMIC_RELAXED);
     const struct kernel_credentials *credentials=kernel_credentials_current();
     if(kernel_credentials_capable(credentials,KERNEL_CAP_BPF) ||
@@ -159,14 +159,18 @@ int bpf_object_information(struct kernel_mm *mm,struct bpf_object *object,uint64
     }
     case BPF_OBJECT_LINK:{
         struct bpf_link_information in={0},out={0};struct bpf_link *link=(void *)object;
-        /* perf_event.tracepoint ends at offset 48 of the Linux union. */
-        error=input(mm,address,length,&in,48);if(error)return error;
-        const char *name=link->event->event==KERNEL_TRACE_SYS_ENTER?"sys_enter":"sys_exit";
-        error=copy_name(mm,in.payload[1],(uint32_t)in.payload[2],name);if(error)return error;
+        const char *name=kernel_trace_name(link->event?link->event->event:link->trace_event);
+        /* The raw and perf variants place the name at different offsets. */
+        unsigned index=link->event?1:0;
+        error=input(mm,address,length,&in,link->event?48:40);if(error)return error;
+        error=copy_name(mm,in.payload[index],(uint32_t)in.payload[index+1],name);
+        if(error && (link->event || error!=-KERNEL_ENOSPC))return error;
         out.type=link->type;out.id=object->id;out.program_id=link->program->object.id;
-        out.payload[0]=5;out.payload[1]=in.payload[1];out.payload[2]=strlen(name)+1;
-        out.payload[3]=link->cookie;
-        return *length?bpf_user_copy(mm,address,&out,*length,0):0;
+        if(link->event)out.payload[0]=5;
+        out.payload[index]=in.payload[index];out.payload[index+1]=strlen(name)+1;
+        out.payload[index+2]=link->cookie;
+        int copied=*length?bpf_user_copy(mm,address,&out,*length,0):0;
+        return copied?copied:error;
     }
     default:return -KERNEL_EINVAL;
     }
@@ -196,8 +200,9 @@ int kernel_bpf_fdinfo(const struct kernel_open_file_description *file,char *buff
             char hex[3]={"0123456789abcdef"[p->tag[i]>>4],"0123456789abcdef"[p->tag[i]&15],0};text(&out,hex);
         }
         text(&out,"\n");field(&out,"prog_id",object->id);
-        field(&out,"run_time_ns",__atomic_load_n(&p->run_time,__ATOMIC_RELAXED));
-        field(&out,"run_cnt",__atomic_load_n(&p->run_count,__ATOMIC_RELAXED));
+        struct bpf_cpu_stats stats=bpf_program_stats(p);
+        field(&out,"run_time_ns",stats.time);
+        field(&out,"run_cnt",stats.count);
         field(&out,"recursion_misses",__atomic_load_n(&p->recursion_misses,__ATOMIC_RELAXED));break;
     }
     case BPF_OBJECT_MAP:{
@@ -207,15 +212,20 @@ int kernel_bpf_fdinfo(const struct kernel_open_file_description *file,char *buff
         text(&out,"\n");field(&out,"map_id",object->id);field(&out,"frozen",bpf_map_is_frozen(map->storage));break;
     }
     case BPF_OBJECT_BTF:field(&out,"btf_id",object->id);break;
+    case BPF_OBJECT_STATS:break;
     case BPF_OBJECT_LINK:{
-        struct bpf_link *link=(void *)object;text(&out,"link_type:\tperf_event\n");field(&out,"link_id",object->id);
+        struct bpf_link *link=(void *)object;
+        text(&out,link->event?"link_type:\tperf_event\n":"link_type:\traw_tracepoint\n");
+        field(&out,"link_id",object->id);
         text(&out,"prog_tag:\t");
         for(unsigned i=0;i<8;i++){
             unsigned char byte=link->program->tag[i];
             char hex[3]={"0123456789abcdef"[byte>>4],"0123456789abcdef"[byte&15],0};text(&out,hex);
         }
-        text(&out,"\n");field(&out,"prog_id",link->program->object.id);text(&out,"event_type:\ttracepoint\n");
-        text(&out,"tp_name:\t");text(&out,link->event->event==KERNEL_TRACE_SYS_ENTER?"sys_enter":"sys_exit");
+        text(&out,"\n");field(&out,"prog_id",link->program->object.id);
+        if(link->event)text(&out,"event_type:\ttracepoint\n");
+        text(&out,"tp_name:\t");
+        text(&out,kernel_trace_name(link->event?link->event->event:link->trace_event));
         text(&out,"\n");field(&out,"cookie",link->cookie);break;
     }
     case BPF_OBJECT_PERF:{

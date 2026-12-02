@@ -52,7 +52,10 @@ static int map_create(struct kernel_files *files,union bpf_attribute *a)
         a->map.extra || a->map.vmlinux_type || a->map.value_btf_fd ||
         a->map.token_fd || a->map.exclusive_hash || a->map.exclusive_hash_size)
         return -KERNEL_EINVAL;
-    if(kernel_bpf_unprivileged_get() && !privileged(KERNEL_CAP_BPF))return -KERNEL_EPERM;
+    int privileged_map=bpf_map_type_sequence(a->map.type) ||
+        a->map.type==BPF_STORAGE_LRU_HASH || a->map.type==BPF_STORAGE_LRU_PERCPU_HASH;
+    if((privileged_map || kernel_bpf_unprivileged_get()) && !privileged(KERNEL_CAP_BPF))
+        return -KERNEL_EPERM;
     struct bpf_map_object *map=NULL;
     if(kernel_heap_allocate_zeroed(files->heap,1,sizeof(*map),(void **)&map))return -KERNEL_ENOMEM;
     bpf_object_initialize(&map->object,files->heap,BPF_OBJECT_MAP);
@@ -103,7 +106,9 @@ static int64_t map_element(struct kernel_files *files,struct kernel_mm *mm,
     const struct bpf_map_spec *spec=bpf_map_spec(map->storage);
     size_t value_size=bpf_map_user_value_size(map->storage);
     size_t key_size=spec->key_size;
-    if(!key_size){error=-KERNEL_EINVAL;goto done;}
+    if(!key_size && (!bpf_map_type_sequence(spec->type) || a->element.key)){
+        error=-KERNEL_EINVAL;goto done;
+    }
     if((command==BPF_MAP_LOOKUP_ELEM || command==BPF_MAP_LOOKUP_AND_DELETE_ELEM) &&
         a->element.flags){error=-KERNEL_EINVAL;goto done;}
     if(key_size>SIZE_MAX-value_size){error=-KERNEL_ENOMEM;goto done;}
@@ -112,7 +117,7 @@ static int64_t map_element(struct kernel_files *files,struct kernel_mm *mm,
         error=-KERNEL_ENOMEM;goto done;
     }
     void *key=buffer,*value=buffer+key_size;
-    if(a->element.key || command!=BPF_MAP_GET_NEXT_KEY)
+    if(key_size && (a->element.key || command!=BPF_MAP_GET_NEXT_KEY))
         error=bpf_user_copy(mm,a->element.key,key,key_size,1);
     else key=NULL;
     if(!error)switch(command){
@@ -271,6 +276,30 @@ static int64_t pin_object(struct kernel_task *task,struct kernel_files *files,
     if(object)bpf_object_put(object);
     kernel_heap_release(files->heap,path);return error;
 }
+static int activate_stats(struct bpf_object *object)
+{
+    uint32_t count=__atomic_load_n(&bpf_stats_users,__ATOMIC_RELAXED);
+    do {
+        if(count>INT32_MAX/2)return -KERNEL_EBUSY;
+    } while(!__atomic_compare_exchange_n(&bpf_stats_users,&count,count+1,1,
+        __ATOMIC_RELEASE,__ATOMIC_RELAXED));
+    object->stats_enabled=1;
+    return 0;
+}
+static int enable_stats(struct kernel_files *files,const union bpf_attribute *a)
+{
+    if(zero_tail(a,sizeof(a->stats)))return -KERNEL_EINVAL;
+    if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))
+        return -KERNEL_EPERM;
+    if(a->stats.type)return -KERNEL_EINVAL;
+    struct bpf_object *object;
+    if(kernel_heap_allocate_zeroed(files->heap,1,sizeof(*object),(void **)&object))
+        return -KERNEL_ENOMEM;
+    bpf_object_initialize(object,files->heap,BPF_OBJECT_STATS);
+    int fd=bpf_object_install_prepared(files,object,2,1,activate_stats);
+    bpf_object_put(object);
+    return fd;
+}
 int64_t kernel_bpf_syscall(struct kernel_task *task,uint32_t command,
     uint64_t user_attribute,uint32_t size)
 {
@@ -308,6 +337,7 @@ int64_t kernel_bpf_syscall(struct kernel_task *task,uint32_t command,
     case BPF_BTF_LOAD:return btf_load(files,mm,&a);
     case BPF_OBJ_PIN:case BPF_OBJ_GET:return pin_object(task,files,mm,command,&a);
     case BPF_LINK_CREATE:return bpf_link_create(files,&a);
+    case BPF_ENABLE_STATS:return enable_stats(files,&a);
     case BPF_OBJ_GET_INFO_BY_FD:{
         if(zero_tail(&a,sizeof(a.info)))return -KERNEL_EINVAL;
         struct bpf_object *object=NULL;

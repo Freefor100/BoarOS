@@ -13,6 +13,7 @@ static struct kernel_raw_lock objects_lock={
     .rank=KERNEL_RAW_RANK_OBJECT,.initialized=KERNEL_RAW_INITIALIZED
 };
 static struct bpf_object *roots[BPF_OBJECT_KINDS];
+uint32_t bpf_stats_users;
 static uint32_t next_ids[BPF_OBJECT_KINDS]={1,1,1,1,1};
 static struct kernel_mutex initialize_mutex;
 static unsigned initialize_mutex_ready;
@@ -119,12 +120,13 @@ static int try_get(struct bpf_object *object)
 }
 void bpf_object_initialize(struct bpf_object *object,struct kernel_heap *heap,unsigned kind)
 {
-    if(kind>=BPF_OBJECT_KINDS)__builtin_trap();
+    if(kind>BPF_OBJECT_STATS)__builtin_trap();
     object->heap=heap;object->kind=kind;object->references=1;object->height=1;
     object->uid=kernel_credentials_current()->uid;
 }
 int bpf_object_publish(struct bpf_object *object)
 {
+    if(object->kind>=BPF_OBJECT_KINDS)__builtin_trap();
     KERNEL_RAW_SCOPE(guard,&objects_lock);
     if(object->published)__builtin_trap();
     uint32_t id=next_ids[object->kind];
@@ -199,6 +201,9 @@ void bpf_object_put(struct bpf_object *object)
         break;
     }
     case BPF_OBJECT_PERF:bpf_perf_destroy((void *)object);break;
+    case BPF_OBJECT_STATS:
+        if(object->stats_enabled)__atomic_fetch_sub(&bpf_stats_users,1,__ATOMIC_RELEASE);
+        break;
     default:__builtin_trap();
     }
     kernel_heap_release(object->heap,object);
@@ -323,7 +328,8 @@ int bpf_object_file(struct kernel_heap *heap,struct bpf_object *object,uint32_t 
     kernel_mutex_init(&file->offset_lock,10,(uintptr_t)file);
     bpf_object_get(object);*out=file;return 0;
 }
-int bpf_object_install(struct kernel_files *files,struct bpf_object *object,uint32_t flags,uint32_t fd_flags)
+int bpf_object_install_prepared(struct kernel_files *files,struct bpf_object *object,
+    uint32_t flags,uint32_t fd_flags,int (*prepare)(struct bpf_object *))
 {
     uint32_t fd;int error;
     if(kernel_files_find_free_fd(files,&fd,&error))__builtin_trap();
@@ -333,12 +339,18 @@ int bpf_object_install(struct kernel_files *files,struct bpf_object *object,uint
     struct kernel_open_file_description *file=NULL;
     error=bpf_object_file(files->heap,object,flags,&file);
     if(error)return error;
+    if(prepare && (error=prepare(object))){
+        if(kernel_open_file_release(&file))__builtin_trap();
+        return error;
+    }
     if(kernel_files_install_new_owned_at(files,fd,fd_flags,&file)){
         if(kernel_open_file_release(&file))__builtin_trap();
         __builtin_trap();
     }
     reservation.files=NULL;return (int)fd;
 }
+int bpf_object_install(struct kernel_files *files,struct bpf_object *object,uint32_t flags,uint32_t fd_flags)
+{ return bpf_object_install_prepared(files,object,flags,fd_flags,NULL); }
 const char *kernel_bpf_fd_name(const struct kernel_open_file_description *file)
 {
     struct bpf_object *o=bpf_object_from_file(file);
@@ -349,6 +361,7 @@ const char *kernel_bpf_fd_name(const struct kernel_open_file_description *file)
     case BPF_OBJECT_BTF:return "anon_inode:bpf-btf";
     case BPF_OBJECT_LINK:return "anon_inode:bpf-link";
     case BPF_OBJECT_PERF:return "anon_inode:[perf_event]";
+    case BPF_OBJECT_STATS:return "anon_inode:bpf-stats";
     default:__builtin_trap();
     }
 }

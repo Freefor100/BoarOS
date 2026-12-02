@@ -76,6 +76,7 @@ union bpf_attribute {
         uint64_t extra[6];
     } link;
     struct { uint32_t fd; } detach;
+    struct { uint32_t type; } stats;
     struct { uint32_t prog_fd,map_fd,flags; } bind;
     uint64_t padding[32];
 };
