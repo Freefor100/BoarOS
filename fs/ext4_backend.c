@@ -1137,7 +1137,10 @@ static int block_read_batch(struct ext4_blockdev *device,
     if (count > KERNEL_BLOCK_BATCH_MAX || (count && !spans)) return EINVAL;
     for (unsigned i = 0; i < count; i++) spans[i].status = KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
     const struct block_read_completion forward = {block_read_completed, (void *)completion};
-    kernel_block_read_batch(adapter->block, spans, count, completion ? &forward : NULL);
+    /* Successful block-layer results already have the filesystem's success
+     * status. The outer block-device layer still checks completed lengths. */
+    if (kernel_block_read_batch(adapter->block, spans, count, completion ? &forward : NULL) ==
+        KERNEL_BLOCK_STATUS_OK) return EOK;
     int result = EOK;
     for (unsigned i = 0; i < count; i++) {
         block_read_error(&spans[i]);
@@ -3630,9 +3633,18 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
      * already an error. Extend the former to the captured cache EOF. */
     struct ext4_file_read_progress progress = {kernel_vfs_node_size(node), completion, 0};
     const struct file_read_completion forward = {file_read_completed, &progress};
-    int result = ext4_fpread_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
-        completion ? &forward : NULL, EXT4_PREAD_PAD_EOF |
-        (read_loan && !adapter->locks.resource_acquire ? EXT4_PREAD_DETACH_LAST : 0));
+    unsigned flags = EXT4_PREAD_PAD_EOF |
+        (read_loan && !adapter->locks.resource_acquire ? EXT4_PREAD_DETACH_LAST : 0);
+    int result;
+#if BOAROS_MAX_CPUS == 1
+    uint64_t epoch;
+    if ((flags & EXT4_PREAD_DETACH_LAST) && !kernel_file_mapping_epoch(node, &epoch))
+        result = ext4_fpread_cached_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
+            completion ? &forward : NULL, flags, &((struct lwext4_node *)node)->read_extents, epoch);
+    else
+#endif
+        result = ext4_fpread_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
+            completion ? &forward : NULL, flags);
     for (size_t i = 0; i < count; i++)
         file_read_result(&progress, &spans[i], !(progress.completed & (UINT32_C(1) << i)));
     return result ? ext4_node_io_error(node, result) : 0;

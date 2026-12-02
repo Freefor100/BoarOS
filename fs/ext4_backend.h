@@ -69,6 +69,9 @@ struct lwext4_directory_mapping {
 struct lwext4_node {
     struct kernel_vfs_node node;
     ext4_file file;
+#if BOAROS_MAX_CPUS == 1
+    struct ext4_read_extent_cache read_extents;
+#endif
     struct ext4_timestamp times[3];
     int64_t relatime_due;
     int64_t last_write_coarse_sec;

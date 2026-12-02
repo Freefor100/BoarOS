@@ -4,6 +4,7 @@
 #include <ext4_fs.h>
 #include <ext4_errno.h>
 #include <ext4_blockdev.h>
+#include <ext4_inode.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -378,6 +379,26 @@ int main(int argc,char **argv)
         CHECK(((unsigned char *)out)[i] == want);
     }
     cached.buf->journal_pending=0;CHECK(ext4_block_set(&dev,&cached)==EOK);
+    struct ext4_inode_ref mapping;
+    CHECK(ext4_fs_get_inode_ref_read(dev.fs,file.inode,&mapping)==EOK);
+    bool extents=ext4_inode_has_flag(mapping.inode,EXT4_INODE_FLAG_EXTENTS);
+    CHECK(ext4_fs_put_inode_ref(&mapping)==EOK);
+    if (extents) {
+        struct ext4_read_extent_cache hint={0};
+        spans[0]=(struct file_read_span){0,out[0],sizeof(out[0]),0,0};
+        CHECK(ext4_fpread_cached_batch(&file,spans,1,&read_workspace,UINT64_MAX,NULL,
+            EXT4_PREAD_DETACH_LAST,&hint,1)==EOK);
+        CHECK(hint.epoch==1 && hint.count==1 && hint.accepted_eof==65536+123 && out[0][0]==1);
+        CHECK(ext4_fpread_cached_batch(&file,spans,1,&read_workspace,UINT64_MAX,NULL,
+            EXT4_PREAD_DETACH_LAST,&hint,1)==EOK && out[0][0]==1);
+        /* A new lease epoch must discard even a previously accepted mapping. */
+        hint.runs[0].block=dev.lg_bcnt;
+        hint.accepted_eof=UINT64_MAX;
+        CHECK(ext4_fpread_cached_batch(&file,spans,1,&read_workspace,UINT64_MAX,NULL,
+            EXT4_PREAD_DETACH_LAST,&hint,2)==EOK);
+        CHECK(hint.epoch==2 && hint.runs[0].block<dev.lg_bcnt &&
+            hint.accepted_eof==65536+123 && spans[0].completed==4096 && out[0][0]==1);
+    }
     directory_batches(&dev);
     CHECK(ext4_fclose(&file)==EOK && ext4_umount("/")==EOK && ext4_device_unregister("batch")==EOK);
     fault_block_close(&disk);
