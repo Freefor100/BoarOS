@@ -9025,9 +9025,9 @@ unsigned kernel_mm_copy_to_missing_anon_pages(struct kernel_mm *mm, uint64_t fir
     unsigned leaf_remaining=(leaf_bytes-(first&(leaf_bytes-1)))/BOAROS_PAGE_SIZE;
     if (count>leaf_remaining) count=leaf_remaining;
     if (count<2) return 0;
+    uint64_t *leaf;
     {
         KERNEL_RAW_READ_SCOPE(raw,&record->metadata);
-        uint64_t *leaf;
         unsigned empty;
         if (pin_admission_closed(record) ||
             riscv_sv39_user_empty_window_slot(&record->space,first,count,&empty,&leaf) ||
@@ -9040,34 +9040,64 @@ unsigned kernel_mm_copy_to_missing_anon_pages(struct kernel_mm *mm, uint64_t fir
     struct kernel_memory_object *object=vma->backing;
     uint64_t offset=vma->backing_offset+first-vma->start, epoch;
     if (!kernel_memory_object_contains_offset(object,offset+(count-1)*BOAROS_PAGE_SIZE) ||
-        kernel_memory_object_epoch(object,&epoch) || kernel_memory_object_acquire(object))
+        kernel_memory_object_epoch(object,&epoch))
         return 0;
-    /* Backing preparation can allocate. The captured object stays alive
-     * while the MM gate is open. Recheck both lifetimes before publication. */
-    mm_operation_release(&operation);
     uint64_t pages[KERNEL_MM_COPY_READY_PAGES];
-    unsigned prepared=kernel_memory_object_prepare_page_run(object,
-        offset>>BOAROS_PAGE_SHIFT,pages,count);
+    _Static_assert(KERNEL_MM_COPY_READY_PAGES <= PHYSICAL_PAGE_REFERENCE_BATCH_MAX,
+        "copy window fits one physical reference batch");
     unsigned installed=0;
     struct kernel_mm_retirement batch;
     batch.count=batch.nonleaf=batch.compound=0;
     uint32_t targets=0;
-    if (prepared && !mm_operation_lock(&operation)) {
+    unsigned prepared=count;
+    unsigned mask=(1U<<count)-1;
+    unsigned ready=kernel_memory_object_try_borrow_adopted(object,
+        offset>>BOAROS_PAGE_SHIFT,mask,0,pages);
+    if (ready==mask) {
         uint64_t current;
         KERNEL_RAW_WRITE_SCOPE(raw,&record->metadata);
-        if (!pin_admission_closed(record) &&
-            !memory_fault_view_changed(record,first,&view) &&
-            !kernel_memory_object_epoch(object,&current) && current==epoch) {
-            installed=arch_mmu_user_map_required_window(&record->space,first,
-                (1U<<prepared)-1,pages,backend_permissions_from_mm(vma->permissions),0,0);
-            if (installed) targets=note_fault_change_locked(record,&batch,0,0);
+        /* No VMA or page table edit can cross the held MM writer gate. */
+        if (!kernel_memory_object_epoch(object,&current) && current==epoch) {
+            riscv_sv39_user_publish_empty_window(&record->space,leaf,mask,pages,
+                backend_permissions_from_mm(vma->permissions),0);
+            installed=mask;
+            targets=note_fault_change_locked(record,&batch,0,0);
+        }
+    }
+    bool prepare_backing=!installed;
+    unsigned pending=0;
+    if (prepare_backing) {
+        if (ready) {
+            unsigned borrowed=0;
+            for (;ready;ready&=ready-1) borrowed++;
+            physical_page_release_batch(mm->allocator,pages,borrowed);
+        }
+        /* Allocation can block. Keep the object live without the MM gate,
+         * then revalidate the mapping before publishing its pages. */
+        if (kernel_memory_object_acquire(object)) return 0;
+        mm_operation_release(&operation);
+        prepared=kernel_memory_object_prepare_page_run(object,
+            offset>>BOAROS_PAGE_SHIFT,pages,count,&pending);
+        if (prepared && !mm_operation_lock(&operation)) {
+            uint64_t current;
+            KERNEL_RAW_WRITE_SCOPE(raw,&record->metadata);
+            if (!pin_admission_closed(record) &&
+                !memory_fault_view_changed(record,first,&view) &&
+                !kernel_memory_object_epoch(object,&current) && current==epoch) {
+                installed=arch_mmu_user_map_required_window(&record->space,first,
+                    (1U<<prepared)-1,pages,backend_permissions_from_mm(vma->permissions),0,0);
+                if (installed) targets=note_fault_change_locked(record,&batch,0,0);
+            }
         }
     }
     if (installed) finish_fault_change(record,&batch,targets,first,
         (uint64_t)prepared*BOAROS_PAGE_SIZE,0,0);
-    if (prepared) kernel_memory_object_finish_page_run(object,offset>>BOAROS_PAGE_SHIFT,
-        pages,prepared,installed);
-    kernel_memory_object_release(&object);
+    if (prepare_backing) {
+        if (pending || installed != (1U<<prepared)-1)
+            kernel_memory_object_finish_page_run(object,offset>>BOAROS_PAGE_SHIFT,
+                pages,prepared,pending,installed);
+        kernel_memory_object_release(&object);
+    }
     /* The publishing gate keeps the accepted PTEs live through the copy.
      * Only the contiguous prefix contributes to the I/O result. */
 #if BOAROS_COST_DIAGNOSTICS
