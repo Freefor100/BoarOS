@@ -2211,7 +2211,32 @@ static enum kernel_page_cache_status finish_read_page(
     int clean = 0;
     for (;;) {
         struct kernel_wait_token token = {0};
-        int park;
+        int park=0;
+#if BOAROS_MAX_CPUS > 1
+        {
+            CACHE_INDEX_SCOPE(index,entry->node);
+            status=entry_load_status(entry);
+            if (!entry_retired(entry) &&
+                !(__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED)) {
+                if (!status) {
+                    *entry_out=entry;
+                    *address=entry->physical_address;
+                    *valid=entry_valid_bytes(entry);
+                    note_read_hit(cache,entry,no_reuse);
+                    return status;
+                }
+                if (read_pending(status)) {
+                    /* The existing entry borrow keeps the queue alive. A
+                     * completion can precede registration, so recheck after
+                     * linking the waiter before dropping the index lock. */
+                    if (kernel_wait_prepare(&entry->ready,0,0,&token)) __builtin_trap();
+                    park=read_pending(entry_load_status(entry)) ||
+                        (__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_ENTRY_CLOSED);
+                }
+            }
+        }
+        if (!token.task)
+#endif
         {
             CACHE_SCOPE(guard, cache);
             status = entry_load_status(entry);
@@ -2398,7 +2423,7 @@ unsigned kernel_page_cache_acquire_ready(struct kernel_page_cache *cache,
 
 #if defined(__riscv) && BOAROS_MAX_CPUS > 1
 bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *file, uint64_t position,
-    struct kernel_mm *mm, uint64_t address, size_t length)
+    struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, unsigned vectors, size_t length)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
     if (!node || node->memory || node->hugetlb || node->instance->ops->data_file) return false;
@@ -2430,7 +2455,7 @@ bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *file, uint64
             if (physical_page_map_owned(cache->allocator,physical[i],&page)) __builtin_trap();
             data[i]=page;
         }
-        copied=kernel_mm_copy_to_ready_user_pages_exact(mm,address,data,pages);
+        copied=kernel_mm_copy_to_ready_user_iov_pages_exact(mm,iov,vectors,data,pages);
     }
     for (unsigned index=0;index<ready;) {
         unsigned batch=ready-index;
@@ -2655,7 +2680,10 @@ struct kernel_page_cache_prediction kernel_page_cache_readahead(struct kernel_pa
         struct readahead_job *job=&r->readahead_jobs[i];
         if (!job->node) {if (!available) available=job;continue;}
         if (cookie && job->cookie==cookie && job->node==node && !job->cancelled) {
-            if (!job->active) {job->first=first;job->pages=pages;}
+            if (!job->active && first < job->first+job->pages) {
+                job->first=first;
+                job->pages=pages;
+            }
             return (struct kernel_page_cache_prediction){cookie,job->first+job->pages};
         }
     }

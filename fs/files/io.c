@@ -595,14 +595,13 @@ static enum kernel_files_status direct_read(struct kernel_files *files,struct ke
 static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor,
     const struct kernel_page_cache_read_page *pages, size_t count, uint64_t bytes, int *miss)
 {
-    if (cursor->count!=1 || cursor->index || cursor->offset>=cursor->iov->length) return 0;
-    uint64_t address=cursor->iov->base+cursor->offset;
+    uint64_t address;
+    size_t available=kernel_uaccess_iov_span(cursor,bytes,&address);
+    if (available<2U*BOAROS_PAGE_SIZE) return 0;
 #if defined(__riscv)
     if (address&BOAROS_PAGE_MASK) return 0;
 #endif
-    uint64_t available=cursor->iov->length-cursor->offset;
-    if (bytes>available) bytes=available;
-    if (count>bytes/BOAROS_PAGE_SIZE) count=bytes/BOAROS_PAGE_SIZE;
+    if (count>available/BOAROS_PAGE_SIZE) count=available/BOAROS_PAGE_SIZE;
     unsigned done=0;
     while (count-done>1) {
         unsigned window=count-done;
@@ -702,7 +701,12 @@ static enum kernel_files_status disk_read(
         unsigned ready=0;
 #if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
         if (!start && count>1) {
-            ready=copy_cached_pages(mm,cursor,pages,count,remaining,&cache_miss);
+            do {
+                unsigned copied=copy_cached_pages(mm,cursor,pages+ready,count-ready,
+                    remaining-(size_t)ready*BOAROS_PAGE_SIZE,&cache_miss);
+                if (!copied) break;
+                ready+=copied;
+            } while (ready+1<count && cursor->count>1);
             size_t copied=(size_t)ready*BOAROS_PAGE_SIZE;
             total+=copied;
             position+=copied;
@@ -3397,10 +3401,18 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
 #if BOAROS_MAX_CPUS > 1
     bool aligned_batch=false;
 #if defined(__riscv)
-    aligned_batch=try_inline && elements==1 && offset>=0 && count>BOAROS_PAGE_SIZE &&
+    aligned_batch=try_inline && elements<=8 && offset>=0 && count>BOAROS_PAGE_SIZE &&
         count<=KERNEL_PAGE_CACHE_READ_BATCH_MAX*BOAROS_PAGE_SIZE &&
-        !(((uint64_t)offset|iov->base|count)&BOAROS_PAGE_MASK) &&
+        !(((uint64_t)offset|count)&BOAROS_PAGE_MASK) &&
         !kernel_open_file_read_no_reuse(file);
+    if (aligned_batch) {
+        for (size_t i=0;i<elements;i++) {
+            if (iov[i].length && ((iov[i].base|iov[i].length)&BOAROS_PAGE_MASK)) {
+                aligned_batch=false;
+                break;
+            }
+        }
+    }
 #endif
     if (try_inline && !aligned_batch && (elements!=1 || count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK)))
         return -KERNEL_EAGAIN;
@@ -3426,7 +3438,7 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
         if (result) return result;
 #if defined(__riscv) && BOAROS_MAX_CPUS > 1
         if (aligned_batch) {
-            if (!kernel_page_cache_try_read_exact(&file->file,position,mm,iov->base,count))
+            if (!kernel_page_cache_try_read_exact(&file->file,position,mm,iov,elements,count))
                 return -KERNEL_EAGAIN;
             kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
             kernel_open_file_read_progress(file,position,count,0);

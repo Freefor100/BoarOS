@@ -182,8 +182,14 @@ bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *, ui
 /* Resident writable base pages, excluding shared file-write aliases. */
 unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *, uint64_t first,
     const void *const *source, unsigned count);
+#if BOAROS_MAX_CPUS > 1
+bool kernel_mm_copy_to_ready_user_iov_pages_exact(struct kernel_mm *,
+    const struct kernel_uaccess_iovec *, unsigned vectors,
+    const void *const *source, unsigned count);
+#else
 bool kernel_mm_copy_to_ready_user_pages_exact(struct kernel_mm *, uint64_t first,
     const void *const *source, unsigned count);
+#endif
 #endif
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 /* Copy one page of resident user data into a private, unpublished page. */

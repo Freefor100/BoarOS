@@ -235,6 +235,18 @@ static void resident_read_vectors(void)
     CHECK(op(&r,whole)==(int)last && !memcmp(output,source,last));
     CHECK(!mprotect(output+last,page,PROT_READ|PROT_WRITE));
     for (size_t i=last;i<size;i++) CHECK(output[i]==0x4f);
+
+    struct iovec scattered[]={{output+last,page},{NULL,0},{output,first}};
+    struct io_uring_sqe scatter={.opcode=IORING_OP_READV,.fd=fd,
+        .addr=(uintptr_t)scattered,.len=3,.user_data=203};
+    CHECK(op(&r,scatter)==(int)last);
+    CHECK(!memcmp(output+last,source,page) && !memcmp(output,source+page,first));
+    memset(output,0x4f,size);
+    CHECK(!mprotect(output,page,PROT_NONE));
+    CHECK(op(&r,scatter)==(int)page && !memcmp(output+last,source,page));
+    CHECK(!mprotect(output,page,PROT_READ|PROT_WRITE));
+    for (size_t i=0;i<first;i++) CHECK(output[i]==0x4f);
+
     CHECK(!mprotect(output+last,page,PROT_NONE));
     CHECK(lseek(fd,(off_t)(page/3),SEEK_SET)==(off_t)(page/3));
     request.off=UINT64_MAX;

@@ -7,6 +7,7 @@
 #include <kernel/elf64_source.h>
 #include <kernel/errno.h>
 #include <kernel/file_mapping.h>
+#include <kernel/files.h>
 #include <kernel/futex.h>
 #include <kernel/heap.h>
 #include <kernel/irq.h>
@@ -3506,21 +3507,26 @@ unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first
     return ready;
 }
 
-bool kernel_mm_copy_to_ready_user_pages_exact(struct kernel_mm *mm, uint64_t first,
+bool kernel_mm_copy_to_ready_user_iov_pages_exact(struct kernel_mm *mm,
+    const struct kernel_uaccess_iovec *iov, unsigned vectors,
     const void *const *source, unsigned count)
 {
     struct kernel_mm_user_pin pins[KERNEL_PAGE_CACHE_READ_BATCH_MAX];
     if (count>KERNEL_PAGE_CACHE_READ_BATCH_MAX || !count) __builtin_trap();
     unsigned ready=0;
-    while (ready<count) {
-        unsigned batch=count-ready;
-        if (batch>KERNEL_MM_USER_READ_BATCH) batch=KERNEL_MM_USER_READ_BATCH;
-        unsigned taken=try_pin_user_batch(mm,first+(uint64_t)ready*BOAROS_PAGE_SIZE,
-            batch,pins+ready,KERNEL_MM_WRITE);
-        ready+=taken;
-        if (taken!=batch) break;
+    for (unsigned i=0;i<vectors && ready<count;i++) {
+        uint64_t end=iov[i].base+iov[i].length;
+        for (uint64_t address=iov[i].base;address<end;) {
+            unsigned batch=(end-address)>>BOAROS_PAGE_SHIFT;
+            if (batch>KERNEL_MM_USER_READ_BATCH) batch=KERNEL_MM_USER_READ_BATCH;
+            unsigned taken=try_pin_user_batch(mm,address,batch,pins+ready,KERNEL_MM_WRITE);
+            ready+=taken;
+            if (taken!=batch) goto release;
+            address+=(uint64_t)batch*BOAROS_PAGE_SIZE;
+        }
     }
     if (ready==count) copy_ready_page_borrows(pins,source,count);
+release:
     for (unsigned left=ready;left;) {
         unsigned start=(left-1)/KERNEL_MM_USER_READ_BATCH*KERNEL_MM_USER_READ_BATCH;
         unpin_user_pages(pins+start,left-start);
