@@ -3025,14 +3025,14 @@ static bool ext4_access_acl_absent(const struct lwext4_node *node,uint64_t *epoc
     return *epoch && __atomic_load_n(&node->access_acl_absent_epoch,__ATOMIC_ACQUIRE)==*epoch;
 }
 
-static bool ext4_search_cached(struct kernel_vfs_node *node,const struct kernel_credentials *cred)
+static bool ext4_access_cached(struct kernel_vfs_node *node,const struct kernel_credentials *cred,unsigned access)
 {
     if (cred->fsuid!=node->uid && (node->mode&0070U)) {
         uint64_t epoch;
         if (!ext4_access_acl_absent((struct lwext4_node *)node,&epoch) ||
             ext4_current_operation(lwext4_instance(node->instance)->device.fs)) return false;
     }
-    return !kernel_vfs_dac_permission(node->mode,node->uid,node->gid,KERNEL_VFS_MAY_EXEC,cred);
+    return !kernel_vfs_dac_permission(node->mode,node->uid,node->gid,access,cred);
 }
 
 static int ext4_backend_permission(struct kernel_vfs_node *node,const struct kernel_credentials *cred,unsigned access)
@@ -4407,7 +4407,7 @@ static void initialize_backend(void)
     ops->set_mode = ext4_backend_set_mode;
     ops->set_owner = ext4_backend_set_owner;
     ops->acl_permission = ext4_backend_permission;
-    ops->search_cached = ext4_search_cached;
+    ops->access_cached = ext4_access_cached;
     ops->exec_metadata=ext4_backend_exec_metadata;
     ops->xattr=ext4_backend_xattr;
     ops->killpriv=ext4_backend_killpriv;

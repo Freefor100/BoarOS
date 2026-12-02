@@ -666,6 +666,9 @@ static enum kernel_files_status disk_read(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     bool positioned_ahead = !advance && backing == &description->file &&
         kernel_open_file_positioned_read_ahead(description,position,request);
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4
+    struct kernel_task *reader = advance ? kernel_task_current() : NULL;
+#endif
 #endif
     while (total < request && !done) {
         /* As in kernel_vfs_pread, this snapshot only sizes the demand. The
@@ -684,17 +687,25 @@ static enum kernel_files_status disk_read(
         /* A short initial read can be the start of a buffered stream.
          * Small files can share that first transfer with the rest of the
          * file, within the existing cache admission rules. */
-        bool initial_ahead=advance && !position && remaining<=1024U && end>BOAROS_PAGE_SIZE &&
-            end<=4U*BOAROS_PAGE_SIZE && !no_reuse && backing==&description->file &&
+        enum kernel_page_cache_fault_window initial = KERNEL_PAGE_CACHE_FAULT_SINGLE;
+        if (advance && !position && remaining<=1024U && end>BOAROS_PAGE_SIZE &&
+            !no_reuse && backing==&description->file &&
             cache && kernel_open_file_speculative_read_allowed(description) &&
-            physical_page_total(cache->allocator)>(128U*1024U*1024U)/BOAROS_PAGE_SIZE;
+            physical_page_total(cache->allocator)>(128U*1024U*1024U)/BOAROS_PAGE_SIZE) {
+            if (end<=4U*BOAROS_PAGE_SIZE) initial=KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD;
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4
+            if (reader && end<=KERNEL_PAGE_CACHE_INITIAL_READ_MAX*BOAROS_PAGE_SIZE &&
+                reader->initial_read_confidence>=3)
+                initial=KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD;
+#endif
+        }
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_PAGE_SIZE > 4096
         forward_ahead |= advance && count==1 && backing==&description->file &&
             kernel_open_file_read_forward_window(description,position);
 #endif
-        if (count==1 && (forward_ahead || initial_ahead))
+        if (count==1 && (forward_ahead || initial))
             loaded=kernel_page_cache_get_forward_page(cache,backing,
-                position>>BOAROS_PAGE_SHIFT,pages,initial_ahead);
+                position>>BOAROS_PAGE_SHIFT,pages,initial ? initial : KERNEL_PAGE_CACHE_FAULT_READ_AHEAD);
         else
 #endif
         loaded = kernel_page_cache_get_batch(
@@ -704,6 +715,11 @@ static enum kernel_files_status disk_read(
             status=KERNEL_FILES_STATUS_STATE;
             break;
         }
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4
+        if (reader && initial && !pages[0].status && pages[0].cache_miss &&
+            reader->initial_read_confidence)
+            reader->initial_read_confidence--;
+#endif
         struct kernel_uaccess_write_cursor user_copy={0};
         unsigned ready=0;
 #if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
@@ -763,6 +779,14 @@ static enum kernel_files_status disk_read(
         kernel_uaccess_write_cursor_finish(&user_copy);
         kernel_page_cache_put_batch(cache, pages, count);
     }
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4
+    /* Repeated short headers followed by substantial sequential reads justify
+     * merging larger initial reads. Every cold initial window spends credit. */
+    if (reader && read_start && read_start<=1024U && total>=BOAROS_PAGE_SIZE &&
+        !no_reuse && backing==&description->file &&
+        kernel_open_file_speculative_read_allowed(description) && reader->initial_read_confidence<6)
+        reader->initial_read_confidence+=2;
+#endif
     kernel_open_file_read_progress(description,read_start,(size_t)total,cache_miss);
     if (chunks) KERNEL_FILES_NOTE(files,read_chunks,chunks);
     if (error) KERNEL_FILES_NOTE(files, read_failures, 1);

@@ -197,6 +197,9 @@ struct kernel_task {
     struct physical_page_allocator *io_scratch_allocator;
     uint64_t io_scratch_physical_address;
     void *io_scratch_data;
+#if BOAROS_MAX_CPUS == 1
+    uint8_t initial_read_confidence; /* Thread-local evidence for extending an initial read. */
+#endif
     struct kernel_tty_request *tty_request;
     struct kernel_tty *controlling_tty;
     struct kernel_io_context io_context;

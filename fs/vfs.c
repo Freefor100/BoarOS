@@ -3157,7 +3157,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
     struct kernel_vfs_instance *instance=mount->private_data;
     size_t begin=part->begin,end=part->end,cursor=part->next;
     if (namespace_is_parallel(instance) || !instance->ops->owns_dentry_names ||
-        !instance->ops->search_cached || length-begin>256U ||
+        !instance->ops->access_cached || length-begin>256U ||
         (instance->ops->error && instance->ops->error(instance))) return NULL;
 
     const struct kernel_credentials *cred=kernel_credentials_current();
@@ -3177,7 +3177,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
             struct kernel_vfs_node *node=ancestor->file.private_data;
             if (child==mount->root_dentry || child==walk->root->dentry ||
                 __atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE) ||
-                node->unlinked || !instance->ops->search_cached(node,cred)) break;
+                node->unlinked || !instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC)) break;
             if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
                 __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
             child=ancestor;
@@ -3198,7 +3198,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
         struct kernel_vfs_node *node=parent->file.private_data;
         if (count>255U || (path[begin]=='.' && (count==1 || (count==2 && path[begin+1]=='.'))) ||
             (node->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR || node->unlinked ||
-            !instance->ops->search_cached(node,cred)) break;
+            !instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC)) break;
         struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,count);
         if (!child || (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR ||
             __atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE) ||
@@ -3223,7 +3223,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
 Found:
     if (!walk->final_write && !walk->terminal && end==length && end>begin && end-begin<=255U) {
         struct kernel_vfs_node *node=parent->file.private_data;
-        if (!node->unlinked && instance->ops->search_cached(node,cred)) {
+        if (!node->unlinked && instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC)) {
             struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,end-begin);
             if (!child) part->missing=parent->names_published;
             if (child && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
@@ -3248,7 +3248,7 @@ Found:
     }
     if (walk->mkdir && cursor==length && end>begin && end-begin<=255U) {
         struct kernel_vfs_node *node=parent->file.private_data;
-        if (!node->unlinked && instance->ops->search_cached(node,cred)) {
+        if (!node->unlinked && instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC)) {
             struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,end-begin);
             if (child && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR &&
                 child!=mount->root_dentry && child!=walk->root->dentry &&
@@ -4431,6 +4431,19 @@ static int path_open_checked(struct kernel_vfs_path **owner,
     struct kernel_vfs_path *path=*owner;
     struct kernel_vfs_node *node=path->file.private_data;
     const struct kernel_vfs_backend *ops=node->instance->ops;
+#if BOAROS_MAX_CPUS == 1
+    if ((path->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG && !path->transient &&
+        request->access == KERNEL_VFS_MAY_READ && !(request->flags & KERNEL_VFS_OPEN_NOATIME) &&
+        ops->owns_dentry_names && ops->access_cached && !ops->permission && !ops->prepare_access) {
+        const struct kernel_credentials *cred = kernel_credentials_current();
+        KERNEL_IRQ_SCOPE(irq);
+        /* The owned path and an idle inode let permission and open counts
+         * be committed together on the only processor. */
+        if (!kernel_rwlock_busy_locked(&node->io_lock, 1) &&
+            ops->access_cached(node, cred, KERNEL_VFS_MAY_READ))
+            return path_open_locked(path, file, owner, true);
+    }
+#endif
     KERNEL_LOCK_SCOPE(inode);
     if ((path->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
         ops->owns_dentry_names && !ops->permission && !ops->prepare_access) {
@@ -5928,6 +5941,18 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
         if (path_release(&file->path,keep_location,false)) __builtin_trap();
         if (keep_location) file->location_owner=1;
     }
+#if BOAROS_MAX_CPUS == 1
+    bool dropped_open = false;
+    if (!file->write_lease && !file->exec_lease && !node->unlinked) {
+        KERNEL_IRQ_SCOPE(irq);
+        if (!node->unlinked && !kernel_rwlock_busy_locked(&node->io_lock, 1)) {
+            if (!node->open_files) __builtin_trap();
+            node->open_files--;
+            dropped_open = true;
+        }
+    }
+    if (!dropped_open)
+#endif
     {
         KERNEL_LOCK_SCOPE(node_guard);
         kernel_vfs_node_lock(node, &node_guard, 1);

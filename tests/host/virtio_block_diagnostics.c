@@ -1462,9 +1462,17 @@ static void inline_read_case(unsigned version,unsigned indirect)
     assert(kernel_block_read_batch(&device.block,reads,4,NULL)==KERNEL_BLOCK_STATUS_IO);
     for (unsigned i=0;i<4;i++) assert(reads[i].status==KERNEL_BLOCK_STATUS_IO && !reads[i].completed);
     assert(device.batch_claimed==255 && !device.active && !device.queue.inflight && !device.queue.claimed);
-    device.batch_claimed=0;sg_fail_sector=UINT32_MAX;
+    sg_fail_sector=UINT32_MAX;
+    struct block_read_span consecutive[8];
+    for (unsigned i=0;i<8;i++) consecutive[i]=(struct block_read_span){i*512,batch_output[0]+i*512,512,0,0};
+    uint64_t before=device.statistics.requests;
+    assert(kernel_block_read_batch(&device.block,consecutive,8,NULL)==KERNEL_BLOCK_STATUS_OK &&
+        device.statistics.requests==before+1 && device.batch_claimed==255);
+    for (unsigned i=0;i<8;i++) assert(!consecutive[i].status && consecutive[i].completed==512);
+    assert(!memcmp(batch_output[0],sg_disk,4096));
+    device.batch_claimed=0;
     assert(destroy_model(&device)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations==releases);
-    printf("PASS four adjacent read spans transport=%u indirect=%u: one request, full batch pool, error and owner return\n",
+    printf("PASS adjacent read spans transport=%u indirect=%u: one request, full batch pool, error and owner return\n",
         version,indirect);
 }
 

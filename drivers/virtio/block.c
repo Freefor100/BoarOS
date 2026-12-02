@@ -1980,8 +1980,7 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
 static unsigned single_read_request(struct virtio_block_device *device,
     const struct block_read_span *spans, size_t count, struct virtio_descriptor *segments)
 {
-    if (!count || count > VIRTIO_BLOCK_INLINE_READ_SPANS ||
-        spans[0].offset % VIRTIO_BLOCK_SECTOR_SIZE) return 0;
+    if (!count || spans[0].offset % VIRTIO_BLOCK_SECTOR_SIZE) return 0;
     uint64_t offset = spans[0].offset;
     uint32_t total = 0;
     unsigned used = 0, limit=device->max_segments;

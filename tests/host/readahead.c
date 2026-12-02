@@ -66,7 +66,8 @@ static void positioned_read_ahead(struct kernel_open_file_description *file,
     }
     assert(kernel_open_file_positioned_read_ahead(file,30*BOAROS_PAGE_SIZE,256));
     struct kernel_page_cache_read_page demand;
-    assert(!kernel_page_cache_get_forward_page(cache,&file->file,30,&demand,false));
+    assert(!kernel_page_cache_get_forward_page(cache,&file->file,30,&demand,
+        KERNEL_PAGE_CACHE_FAULT_READ_AHEAD));
     kernel_page_cache_put_batch(cache,&demand,1);
     cached_page(file,31);
     puts("PASS repeated positioned header reads train a bounded forward load");
@@ -79,11 +80,19 @@ static void initial_read_ahead(struct kernel_open_file_description *file,
     uint64_t physical;
     size_t valid;
     cold_stream(file,cache);
-    assert(!kernel_page_cache_get_forward_page(cache,&file->file,0,&demand,true));
+    assert(!kernel_page_cache_get_forward_page(cache,&file->file,0,&demand,
+        KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD));
     kernel_page_cache_put_batch(cache,&demand,1);
     cached_page(file,3);
     assert(kernel_open_file_lookup_page(file,4,&physical,&valid)==KERNEL_PAGE_CACHE_STATUS_NOT_FOUND);
-    puts("PASS initial read caps the cache window at four pages");
+    cold_stream(file,cache);
+    assert(!kernel_page_cache_get_forward_page(cache,&file->file,0,&demand,
+        KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD));
+    kernel_page_cache_put_batch(cache,&demand,1);
+    cached_page(file,KERNEL_PAGE_CACHE_INITIAL_READ_MAX-1U);
+    assert(kernel_open_file_lookup_page(file,KERNEL_PAGE_CACHE_INITIAL_READ_MAX,&physical,&valid)==
+        KERNEL_PAGE_CACHE_STATUS_NOT_FOUND);
+    puts("PASS default and trained initial read respect their cache window bounds");
 }
 
 static void unaligned_stream(struct kernel_open_file_description *file,struct kernel_page_cache *cache,size_t chunk)
