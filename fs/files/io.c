@@ -3420,7 +3420,8 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
             int no_reuse=kernel_open_file_read_no_reuse(file);
             bool ready;
 #if defined(__riscv) || defined(__loongarch__)
-            if (bytes && elements==1 && !no_reuse &&
+            if (bytes && bytes<=KERNEL_MM_COPY_READY_PAGES*BOAROS_PAGE_SIZE &&
+                elements==1 && !no_reuse &&
                 !((position|bytes
 #if defined(__riscv)
                     |iov->base

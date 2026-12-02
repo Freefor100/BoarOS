@@ -3103,7 +3103,7 @@ unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t 
     return ready;
 }
 
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
 unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *mm, uint64_t address,
     const struct kernel_mm_copy_target *target, unsigned count)
 {
@@ -3122,6 +3122,9 @@ unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *mm, uint64
         if (physical > high) high = physical;
     }
     uint64_t pages[KERNEL_MM_USER_READ_BATCH + 1];
+#if defined(__riscv)
+    void *source[KERNEL_MM_USER_READ_BATCH + 1];
+#endif
     unsigned ready = 0;
     /* On one CPU, no task can edit these verified mappings or replace the
      * active root until copying ends. Drop the metadata lock for the copy. */
@@ -3129,8 +3132,14 @@ unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *mm, uint64
     {
         KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
         if (pin_admission_closed(record) != 1 && !record->pending_retirement) {
-            unsigned mapped = la_mmu_accessible_base_pages(&record->space, address - skew,
-                count + extra, ARCH_MMU_READ, pages);
+            unsigned mapped;
+#if defined(__riscv)
+            mapped=riscv_sv39_user_accessible_pages(&record->space,address-skew,
+                count+extra,KERNEL_MM_READ,pages);
+#else
+            mapped=la_mmu_accessible_base_pages(&record->space,address-skew,
+                count+extra,ARCH_MMU_READ,pages);
+#endif
             for (; ready < mapped; ready++) {
                 uint64_t physical = pages[ready];
                 /* File aliases use the ordered fragment copy, including
@@ -3138,10 +3147,23 @@ unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *mm, uint64
                 if ((physical >= low && physical <= high) ||
                     (record->has_secret_mappings && kernel_secretmem_page_protected(physical)))
                     break;
+#if defined(__riscv)
+                if (!mm_map_owned_fast(mm->allocator,physical,&source[ready])) break;
+#endif
             }
         }
     }
     unsigned complete = ready > extra ? ready - extra : 0;
+#if defined(__riscv)
+    for (unsigned i=0;i<complete;i++) {
+        if (!skew) riscv_copy_page(target[i].data,source[i]);
+        else {
+            size_t first=BOAROS_PAGE_SIZE-skew;
+            memcpy(target[i].data,(unsigned char *)source[i]+skew,first);
+            memcpy((unsigned char *)target[i].data+first,source[i+1],skew);
+        }
+    }
+#else
     for (unsigned first = 0; first < complete;) {
         unsigned end = first + 1;
         while (end < complete &&
@@ -3152,10 +3174,13 @@ unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *mm, uint64
             (size_t)(end - first) * BOAROS_PAGE_SIZE);
         first = end;
     }
+#endif
     kernel_preempt_enable();
     return complete;
 }
 
+#endif
+#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
 static inline __attribute__((always_inline)) unsigned copy_cache_to_ready_user_pages_impl(
     const struct kernel_mm *mm, uint64_t address,
     const struct kernel_mm_copy_source_page *source, unsigned count, bool require_all)

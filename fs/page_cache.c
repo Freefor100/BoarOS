@@ -18,6 +18,9 @@
 #include <kernel/block.h>
 #include <kernel/physical_page.h>
 #include <kernel/vfs.h>
+#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#include <arch/riscv/uaccess.h>
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -3319,14 +3322,14 @@ struct cache_read_batch_request {
 #if BOAROS_MAX_CPUS == 1
 struct ready_read_copy {
     void *to;
-    const void *from;
-    size_t size;
+    uint16_t page, start, size;
 };
 
 bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uint64_t position,
     struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, unsigned count,
     size_t length, int no_reuse)
 {
+    _Static_assert(BOAROS_PAGE_SIZE<=UINT16_MAX,"inline read fragments must fit");
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
     if (!node || node->memory || node->hugetlb || node->instance->ops->data_file ||
         !cache_live(node->instance->page_cache) || !length || count>8 ||
@@ -3357,7 +3360,7 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
                 if (!bytes || used==sizeof(copies)/sizeof(copies[0])) return false;
                 void *to=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,entry->physical_address);
                 if (!to) return false;
-                copies[used++]=(struct ready_read_copy){to,entry->data+byte,bytes};
+                copies[used++]=(struct ready_read_copy){to,loaded-1U,byte,bytes};
                 cursor.offset+=bytes;
                 byte+=bytes;
                 limit-=bytes;
@@ -3369,8 +3372,17 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
     }
     /* Neither a task unmapping the destination nor reclaiming the source
      * can run on this CPU until the caller restores preemption. */
-    for (unsigned i=0;i<used;i++)
-        memmove(copies[i].to,copies[i].from,copies[i].size);
+    for (unsigned i=0;i<used;i++) {
+        const struct ready_read_copy *copy=&copies[i];
+        const void *from=pages[copy->page]->data+copy->start;
+#if defined(__riscv)
+        if (copy->size==BOAROS_PAGE_SIZE) {
+            if (copy->to!=from) riscv_copy_page(copy->to,from);
+            continue;
+        }
+#endif
+        memmove(copy->to,from,copy->size);
+    }
     {
         KERNEL_IRQ_SCOPE(irq);
         for (unsigned i=0;i<loaded;i++) note_read_access(node->instance->page_cache,pages[i],no_reuse);
@@ -4083,7 +4095,7 @@ static inline void copy_cached_user_page(struct kernel_vfs_write_source *source,
     kernel_vfs_write_source_advance(source, BOAROS_PAGE_SIZE);
 }
 
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
 static __attribute__((noinline)) unsigned copy_cached_user_ready(
     struct kernel_vfs_write_source *source, uint64_t address, unsigned count,
     void *const *entries, const struct kernel_page_cache_write_borrow *writers)
@@ -4158,7 +4170,7 @@ static __attribute__((noinline)) size_t copy_cached_append_batch(
     physical_page_release_batch(cache->allocator, pages + built, owned - built);
     struct kernel_vfs_write_source copy = *source;
     unsigned complete = 0;
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
     if (built) complete = copy_cached_user_ready(&copy, address, built, entries, NULL);
 #endif
     if (built && !complete) {
@@ -4226,6 +4238,50 @@ static __attribute__((noinline)) size_t copy_cached_append_batch(
     return bytes;
 }
 
+#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+static size_t copy_resident_overwrite_pair(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node, uint64_t offset,
+    struct kernel_vfs_write_source *source, uint64_t address)
+{
+    KERNEL_LOCK_SCOPE(io);
+    kernel_vfs_node_lock(node, &io, 1);
+    struct kernel_page_cache_record *record = cache->record;
+    void *entries[2];
+    unsigned complete = 0;
+    kernel_preempt_disable();
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        unsigned found = 0;
+        if (!kernel_rwlock_busy_locked(&record->metadata.lock, 1) && read_cache_open(node)) {
+            uint64_t first = offset >> BOAROS_PAGE_SHIFT;
+            struct kernel_page_cache_entry *entry = index_find(node, first);
+            for (; found < 2; found++) {
+                if (!entry || entry->page_index != first + found || entry->load_status ||
+                    entry->retired || entry->writes || entry->writeback || entry->retry_blocked)
+                    break;
+                entries[found] = entry;
+                if (!found) entry = RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry);
+            }
+        }
+        if (found != 2) goto out;
+    }
+    /* With the inode writer held and preemption disabled on this CPU, cache
+     * retirement and writeback cannot start before the copy is published. */
+    complete = copy_cached_user_ready(source, address, 2, entries, NULL);
+    if (complete) {
+        KERNEL_IRQ_SCOPE(irq);
+        unsigned newly_dirty = 0;
+        for (unsigned i = 0; i < complete; i++)
+            newly_dirty += dirty_mark_entry(entries[i], 0, BOAROS_PAGE_SIZE, false);
+        if (newly_dirty) dirty_charge(record, node, newly_dirty);
+        dirty_notify_forced(record);
+    }
+out:
+    kernel_preempt_enable();
+    return (size_t)complete * BOAROS_PAGE_SIZE;
+}
+#endif
+
 /* A resident overwrite of whole file pages can keep its inode writer across the
  * copy. Source faults and closed destination entries fall back at the first
  * unaccepted page. A batch never takes the cache mutex until publishing dirt. */
@@ -4239,6 +4295,12 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     uint64_t address;
     unsigned count = cached_user_batch(source, offset, limit, &address);
     if (count < 2) return 0;
+#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+    if (count == 2) {
+        size_t bytes = copy_resident_overwrite_pair(cache, node, offset, source, address);
+        if (bytes) return bytes;
+    }
+#endif
     size_t skew = address & BOAROS_PAGE_MASK;
     unsigned extra = skew != 0;
 
@@ -4246,7 +4308,7 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     if (kernel_task_io_buffer_acquire(&scratch, cache->allocator)) return 0;
     struct cached_write_workspace *work = scratch.data;
     struct kernel_mm_user_pin *pins = work->pins;
-#if !defined(__loongarch__) || BOAROS_MAX_CPUS > 1
+#if (!defined(__riscv) && !defined(__loongarch__)) || BOAROS_MAX_CPUS > 1
     memset(pins, 0, (count + extra) * sizeof(*pins));
     unsigned pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, count + extra, pins);
     if (pinned <= extra) {
@@ -4283,7 +4345,7 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
                 if (used) entry_borrows_add(cache->record, used);
             }
         }
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
         complete = used ? copy_cached_user_ready(source, address, used, NULL, writers) : 0;
         if (used && !complete) {
             unsigned request = used + extra;

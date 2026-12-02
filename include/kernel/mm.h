@@ -154,7 +154,7 @@ unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *, uint64_t fi
     unsigned count, struct kernel_mm_user_pin *);
 void kernel_mm_unpin_user_read_batch(struct kernel_mm_user_pin *, unsigned count);
 
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
 struct kernel_mm_copy_target {
     void *data;
     uint64_t physical;
@@ -162,6 +162,8 @@ struct kernel_mm_copy_target {
 /* Complete a prefix of whole destination pages using the current user MM. */
 unsigned kernel_mm_copy_from_ready_user_pages(const struct kernel_mm *, uint64_t address,
     const struct kernel_mm_copy_target *, unsigned count);
+#endif
+#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
 struct kernel_mm_copy_source_page {
     const void *data;
     uint64_t physical;
