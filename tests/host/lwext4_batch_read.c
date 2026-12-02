@@ -26,6 +26,8 @@ static unsigned active_count;
 static uint32_t active_completed, file_completed;
 static const struct file_read_completion *file_completion;
 static int suppress_progress;
+static const unsigned *observed_mount_depth;
+static unsigned expected_mount_depth, observed_submissions;
 static void observe_file_read(void *unused, unsigned index, const struct file_read_span *span)
 {
     (void)unused;
@@ -58,6 +60,10 @@ static int dev_write(struct ext4_blockdev *d,const void *p,uint64_t b,uint32_t n
 {(void)d;(void)p;(void)b;(void)n;return EROFS;}
 static int dev_batch(struct ext4_blockdev *d,struct block_read_span *s,unsigned n, const struct block_read_completion *completion)
 {
+    if (observed_mount_depth) {
+        CHECK(*observed_mount_depth == expected_mount_depth);
+        observed_submissions++;
+    }
     batches++;if(n>width)width=n;int first=EOK;
     if (fail_pair_as_one_request && n==2 && s[1].offset/512==fail_sector) {
         s[0].status=s[1].status=EIO;
@@ -244,8 +250,16 @@ int main(int argc,char **argv)
     CHECK(ext4_fpread_batch(&file,spans,1,NULL,123,NULL,EXT4_PREAD_LOCK_HELD)==EOK);
     CHECK(depth==1 && spans[0].completed==123);
     leave_read_scope(&depth);
+    spans[0]=(struct file_read_span){0,out[0],4096,0,0};
+    observed_mount_depth=&depth;
+    expected_mount_depth=1;
+    CHECK(ext4_fpread_batch(&file,spans,1,NULL,UINT64_MAX,NULL,0)==EOK);
+    expected_mount_depth=0;
+    CHECK(ext4_fpread_batch(&file,spans,1,NULL,UINT64_MAX,NULL,EXT4_PREAD_DETACH_LAST)==EOK);
+    CHECK(observed_submissions==2 && spans[0].completed==4096 && !depth);
+    observed_mount_depth=NULL;
     CHECK(ext4_mount_setup_locks("/",NULL)==EOK && !depth);
-    puts("batch reads share the caller's mount qualification until completion");
+    puts("batch read scopes preserve a borrowed lock and release an owned lock before detached I/O");
     puts("cache EOF tail uses final output storage; ordinary read preserves its untouched suffix");
     CHECK(ext4_fpread_batch(&file,spans,8,NULL,UINT64_MAX, NULL, false)==ENOMEM);
     for(unsigned i=0;i<8;i++)CHECK(spans[i].error==ENOMEM && !spans[i].completed);

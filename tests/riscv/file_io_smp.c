@@ -112,15 +112,16 @@ enum kernel_uaccess_status __wrap_kernel_uaccess_write_cursor_copy(struct kernel
     }
     return __real_kernel_uaccess_write_cursor_copy(mm,cursor,address,source,size,copied);
 }
-int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *,struct file_read_span *,size_t,struct file_read_workspace *, const struct file_read_completion *);
+struct kernel_file_mapping_state;
+int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *,struct file_read_span *,size_t,struct file_read_workspace *, const struct file_read_completion *, const struct kernel_file_mapping_state *);
 int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,struct file_read_span *spans,size_t count,
-    struct file_read_workspace *workspace, const struct file_read_completion *completion)
+    struct file_read_workspace *workspace, const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan)
 {
     if(watch_cold && cold_control && node==kernel_open_file_node(cold_control)) {
         if(kernel_cpu_current()->logical_id!=copy_cpu)riscv_smp_fail("file-io-cold-backend-left-caller",-1);
         cold_loads++;
     }
-    return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace, completion);
+    return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace, completion, read_loan);
 }
 uint64_t riscv_file_io_retained_shared_pages(void)
 {
@@ -284,7 +285,7 @@ static void verify(void *unused)
     {
         KERNEL_LOCK_SCOPE(inode);
         kernel_vfs_node_lock(kernel_open_file_node(cold_control),&inode,0);
-        check(!__real_kernel_vfs_node_pread_batch(kernel_open_file_node(cold_control),&direct,1,NULL,NULL) &&
+        check(!__real_kernel_vfs_node_pread_batch(kernel_open_file_node(cold_control),&direct,1,NULL,NULL,NULL) &&
             !direct.error && direct.completed==4 && !memcmp(raw_bytes,"COLD",4),
             "ext4-direct-caller-content");
     }

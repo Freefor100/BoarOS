@@ -40,10 +40,11 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
         "resize must return busy before waiting with source pins");
     return fixture_wait_prepare(queue,deadline,interruptible,token);
 }
+struct kernel_file_mapping_state;
 int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *,struct file_read_span *,size_t,
-    struct file_read_workspace *,const struct file_read_completion *);
+    struct file_read_workspace *,const struct file_read_completion *, const struct kernel_file_mapping_state *);
 int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,struct file_read_span *spans,size_t count,
-    struct file_read_workspace *workspace,const struct file_read_completion *completion)
+    struct file_read_workspace *workspace,const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan)
 {
     if (node==target_read) {
         target_reads++;
@@ -53,7 +54,7 @@ int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,struct file_
             while (!__atomic_load_n(&resume_target_read,__ATOMIC_ACQUIRE)) sched_yield();
         }
     }
-    return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace,completion);
+    return __real_kernel_vfs_node_pread_batch(node,spans,count,workspace,completion, read_loan);
 }
 
 #define SOURCE_ADDRESS UINT64_C(0x300000)

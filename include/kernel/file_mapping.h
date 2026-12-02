@@ -49,11 +49,9 @@ void kernel_file_mapping_open(struct kernel_vfs_node *node);
 int kernel_file_mapping_epoch(struct kernel_vfs_node *node, uint64_t *epoch);
 void kernel_file_mapping_wait(struct kernel_vfs_node *node);
 
-#if BOAROS_MAX_CPUS > 1
 /* Existing open epoch and a referenced inode. The caller publishes loading
  * entries before issuing a full-page read and returns the loan after I/O. */
 struct kernel_file_mapping_state *kernel_file_mapping_try_read(struct kernel_vfs_node *node);
 void kernel_file_mapping_return_read(struct kernel_file_mapping_state *);
-#endif
 
 #endif

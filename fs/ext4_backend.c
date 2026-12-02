@@ -2603,11 +2603,9 @@ static int ext4_backend_open_inode(struct kernel_vfs_mount *mount,
     node->uid=ext4_inode_get_uid(&initial);node->gid=ext4_inode_get_gid(&initial);
     node->attributes=ext4_inode_get_flags(&initial)&KERNEL_VFS_INODE_ATTRIBUTES;
     if (!result) {
-#if BOAROS_MAX_CPUS > 1
-        node->detached_read = kernel_cpu_get_boot_count()>1 && adapter->device.fs->jbd_journal &&
+        node->detached_read = adapter->device.fs->jbd_journal &&
             (node->mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
             ext4_inode_has_flag(&initial,EXT4_INODE_FLAG_EXTENTS);
-#endif
         initialize_times(node,adapter,&initial);
         /* An inline link's target is already in the validated inode snapshot.
          * The live inode owns these immutable bytes across rename and unlink. */
@@ -2877,10 +2875,8 @@ static int ext4_backend_create_common(struct kernel_vfs_mount *mount,
         ((struct lwext4_node *)node)->access_acl_absent_epoch=1;
     ((struct lwext4_node *)node)->delalloc.fresh_extent=type==KERNEL_VFS_S_IFREG &&
         ext4_inode_has_flag(&initial,EXT4_INODE_FLAG_EXTENTS);
-#if BOAROS_MAX_CPUS > 1
-    node->detached_read = kernel_cpu_get_boot_count()>1 && adapter->device.fs->jbd_journal &&
+    node->detached_read = adapter->device.fs->jbd_journal &&
         ((struct lwext4_node *)node)->delalloc.fresh_extent;
-#endif
     node->unlinked = path == NULL;
     return kernel_vfs_publish_node(mount, node, file, 1);
 }
@@ -3470,11 +3466,9 @@ static void ext4_backend_release_unlinked(struct kernel_vfs_node *node)
         goto out;
     }
 
-#if BOAROS_MAX_CPUS > 1
     bool close_mapping=node->detached_read &&
         __atomic_load_n(&node->mapping_state,__ATOMIC_ACQUIRE);
     if (close_mapping) kernel_file_mapping_close(node);
-#endif
     if (node->instance != 0 && node->instance->page_cache != 0) {
         /* Retire prepared snapshots through the same path as truncation. */
         kernel_page_cache_truncate(node->instance->page_cache, node, 0);
@@ -3492,9 +3486,7 @@ static void ext4_backend_release_unlinked(struct kernel_vfs_node *node)
         }
         if (dirty_pin && kernel_vfs_node_release(&dirty_pin)) __builtin_trap();
     }
-#if BOAROS_MAX_CPUS > 1
     if (close_mapping) kernel_file_mapping_open(node);
-#endif
 
 out:
     kernel_lock_scope_release(&guard);
@@ -3629,19 +3621,18 @@ static void file_read_completed(void *context, unsigned index, const struct file
 }
 static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
     struct file_read_span *spans, size_t count, struct file_read_workspace *workspace,
-    const struct file_read_completion *completion)
+    const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan)
 {
     if (!node || !__atomic_load_n(&node->references,__ATOMIC_ACQUIRE) || node->closed || count > KERNEL_VFS_READ_BATCH_MAX) return -KERNEL_EINVAL;
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
-    adapter->locks.read_lock(adapter->locks.context);
     /* The backend plan reads the accepted disk size with the inode block.
      * A successful short plan ends at that size; block-layer short DMA is
      * already an error. Extend the former to the captured cache EOF. */
     struct ext4_file_read_progress progress = {kernel_vfs_node_size(node), completion, 0};
     const struct file_read_completion forward = {file_read_completed, &progress};
     int result = ext4_fpread_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
-        completion ? &forward : NULL, EXT4_PREAD_PAD_EOF | EXT4_PREAD_LOCK_HELD);
-    adapter->locks.unlock(adapter->locks.context);
+        completion ? &forward : NULL, EXT4_PREAD_PAD_EOF |
+        (read_loan && !adapter->locks.resource_acquire ? EXT4_PREAD_DETACH_LAST : 0));
     for (size_t i = 0; i < count; i++)
         file_read_result(&progress, &spans[i], !(progress.completed & (UINT32_C(1) << i)));
     return result ? ext4_node_io_error(node, result) : 0;

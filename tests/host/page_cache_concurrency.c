@@ -749,9 +749,9 @@ static void source_read_completed(void *context, unsigned index, const struct fi
     progress->completion->complete(progress->completion->context, destination, &progress->spans[destination]);
     if (observe_load_publication && !destination) __atomic_store_n(&load_published, 1, __ATOMIC_RELEASE);
 }
-int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *, struct file_read_span *, size_t, struct file_read_workspace *, const struct file_read_completion *);
+int __real_kernel_vfs_node_pread_batch(struct kernel_vfs_node *, struct file_read_span *, size_t, struct file_read_workspace *, const struct file_read_completion *, const struct kernel_file_mapping_state *);
 int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,
-    struct file_read_span *spans, size_t count, struct file_read_workspace *workspace, const struct file_read_completion *completion)
+    struct file_read_span *spans, size_t count, struct file_read_workspace *workspace, const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan)
 {
     assert(count && count <= KERNEL_VFS_READ_BATCH_MAX);
     for (size_t i = 0; i < count; i++) {
@@ -787,7 +787,7 @@ int __wrap_kernel_vfs_node_pread_batch(struct kernel_vfs_node *node,
     }
     struct source_read_progress progress = {spans, destinations, completion};
     const struct file_read_completion forward = {source_read_completed, &progress};
-    int result = used ? __real_kernel_vfs_node_pread_batch(node, kept, used, workspace, completion ? &forward : NULL) : 0;
+    int result = used ? __real_kernel_vfs_node_pread_batch(node, kept, used, workspace, completion ? &forward : NULL, read_loan) : 0;
     for (size_t i = 0; i < used; i++) {
         spans[destinations[i]] = kept[i];
         if (source_short && !spans[destinations[i]].error && spans[destinations[i]].completed)
