@@ -28,7 +28,7 @@
 #if defined(__riscv)
 #include <arch/riscv/direct_map.h>
 #endif
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if defined(__riscv)
 #include <arch/riscv/uaccess.h>
 #endif
 #include "../fs/vfs_internal.h"
@@ -3062,27 +3062,33 @@ static inline bool mm_map_owned_fast(const struct physical_page_allocator *alloc
     return physical_page_map_owned(allocator, physical, pointer) == PHYSICAL_PAGE_STATUS_OK;
 }
 
-unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t first,
-    unsigned count, struct kernel_mm_user_pin *pins)
+static inline __attribute__((always_inline)) unsigned try_pin_user_batch(const struct kernel_mm *mm, uint64_t first,
+    unsigned count, struct kernel_mm_user_pin *pins, uint32_t access)
 {
     struct kernel_mm_record *record;
     if (mm->state != KERNEL_MM_LIVE || resolve_record(mm, &record)) return 0;
     if (count > KERNEL_MM_USER_READ_BATCH) __builtin_trap();
     KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
-    if (pin_admission_closed(record) == 1) return 0;
+    int closed = pin_admission_closed(record);
+    if (closed == 1 || (closed && access == KERNEL_MM_WRITE)) return 0;
     uint64_t pages[KERNEL_MM_USER_READ_BATCH];
     unsigned ready = 0;
 #if defined(__riscv)
-    count=riscv_sv39_user_accessible_pages(&record->space,first,count,KERNEL_MM_READ,pages);
+    count=riscv_sv39_user_accessible_pages(&record->space,first,count,access,pages);
     for (;ready<count;ready++) {
         if (record->has_secret_mappings && kernel_secretmem_page_protected(pages[ready])) break;
+        if (access == KERNEL_MM_WRITE && record->alias_resident_count) {
+            uint64_t address = first + (uint64_t)ready * BOAROS_PAGE_SIZE;
+            struct mm_file_alias_resident *resident = file_alias_resident(find_file_resident(record, address));
+            if (resident && kernel_page_cache_alias_active(&resident->alias)) break;
+        }
         if (!mm_map_owned_fast(mm->allocator,pages[ready],&pins[ready].page)) break;
     }
 #else
     for (; ready < count; ready++) {
         struct kernel_mm_mapping mapping;
         if (lookup_user_mapping(record, first + (uint64_t)ready * BOAROS_PAGE_SIZE,
-            KERNEL_MM_READ, &mapping) || mapping.order) break;
+            access, &mapping) || mapping.order) break;
         pages[ready] = mapping.physical_address & ~BOAROS_PAGE_MASK;
         if (record->has_secret_mappings && kernel_secretmem_page_protected(pages[ready])) break;
         if (physical_page_map_owned(mm->allocator, pages[ready], &pins[ready].page)) break;
@@ -3091,6 +3097,8 @@ unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t 
     if (!ready) return 0;
     physical_page_acquire_batch(mm->allocator, pages, ready);
     if (pin_count_add(&record->access_pins,ready) > UINT32_MAX-ready) __builtin_trap();
+    if (access == KERNEL_MM_WRITE && pin_count_add(&record->write_pins,ready) > UINT32_MAX-ready)
+        __builtin_trap();
 #if BOAROS_COST_DIAGNOSTICS
     __atomic_fetch_add(&record->pin_acquisitions,ready,__ATOMIC_RELAXED);
 #endif
@@ -3098,9 +3106,15 @@ unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t 
     for (unsigned i = 0; i < ready; i++) {
         pins[i].cache_write.entry = NULL;
         link_user_pin(owner, mm, record, pages[i], pages[i], 0, pins[i].page,
-            KERNEL_MM_READ, &pins[i]);
+            access, &pins[i]);
     }
     return ready;
+}
+
+unsigned kernel_mm_try_pin_user_read_batch(const struct kernel_mm *mm, uint64_t first,
+    unsigned count, struct kernel_mm_user_pin *pins)
+{
+    return try_pin_user_batch(mm, first, count, pins, KERNEL_MM_READ);
 }
 
 #if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
@@ -3464,6 +3478,28 @@ void kernel_mm_unpin_user_read_batch(struct kernel_mm_user_pin *pins, unsigned c
     if (count > KERNEL_MM_USER_READ_BATCH) __builtin_trap();
     if (count) unpin_user_pages(pins,count);
 }
+
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first,
+    const void *const *source, unsigned count)
+{
+    struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
+    _Static_assert(KERNEL_MM_COPY_READY_PAGES <= KERNEL_MM_USER_READ_BATCH, "batch fits borrowed pages");
+    unsigned ready = try_pin_user_batch(mm, first, count, pins, KERNEL_MM_WRITE);
+    if (!ready) return 0;
+    /* An address-space editor drains write borrows before changing the
+     * destination mappings. The copying itself needs no metadata lock. */
+    {
+        COST_SCOPE(copy, UACCESS_COPY_TICKS);
+        for (unsigned i = 0; i < ready; i++)
+            if (pins[i].page != source[i]) riscv_copy_page(pins[i].page, source[i]);
+    }
+    COST_ADD(COPY_TO_USER, ready * BOAROS_PAGE_SIZE);
+    COST_ADD(UACCESS_COPY_BYTES, ready * BOAROS_PAGE_SIZE);
+    unpin_user_pages(pins, ready);
+    return ready;
+}
+#endif
 
 enum kernel_mm_status kernel_mm_vma_enable(
     struct kernel_mm *mm,

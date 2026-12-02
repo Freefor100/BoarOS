@@ -226,6 +226,15 @@ static void resident_read_vectors(void)
         CHECK(!memcmp(vectors[0].iov_base,source+page/3,vectors[0].iov_len));
         CHECK(!memcmp(vectors[1].iov_base,source+page/3+vectors[0].iov_len,vectors[1].iov_len));
     }
+    struct iovec aligned={output,size};
+    struct io_uring_sqe whole={.opcode=IORING_OP_READV,.fd=fd,
+        .addr=(uintptr_t)&aligned,.len=1,.user_data=202};
+    CHECK(op(&r,whole)==(int)size && !memcmp(output,source,size));
+    memset(output,0x4f,size);
+    CHECK(!mprotect(output+last,page,PROT_NONE));
+    CHECK(op(&r,whole)==(int)last && !memcmp(output,source,last));
+    CHECK(!mprotect(output+last,page,PROT_READ|PROT_WRITE));
+    for (size_t i=last;i<size;i++) CHECK(output[i]==0x4f);
     CHECK(!mprotect(output+last,page,PROT_NONE));
     CHECK(lseek(fd,(off_t)(page/3),SEEK_SET)==(off_t)(page/3));
     request.off=UINT64_MAX;

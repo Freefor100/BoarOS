@@ -290,7 +290,6 @@ riscv_try_copy_sized16_to_user:
     recover .Lsized16_store12,.Lsized16_retry
     .size riscv_try_copy_sized16_to_user,.-riscv_try_copy_sized16_to_user
 
-#if BOAROS_MAX_CPUS == 1
     .section .text.riscv_copy_page,"ax",@progbits
     .balign 4
     .globl riscv_copy_page
@@ -370,7 +369,6 @@ riscv_copy_page:
     bne a0,a2,.Lcopy_page
     ret
     .size riscv_copy_page,.-riscv_copy_page
-#endif
 
     .section .text.riscv_copy_string_from_user,"ax",@progbits
     .balign 4
