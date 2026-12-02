@@ -591,7 +591,7 @@ static enum kernel_files_status direct_read(struct kernel_files *files,struct ke
     return 0;
 }
 
-#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
+#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
 static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor,
     const struct kernel_page_cache_read_page *pages, size_t count, uint64_t bytes, int *miss)
 {
@@ -626,8 +626,10 @@ static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_io
         unsigned copied=kernel_mm_copy_cache_to_ready_user_pages(mm,address,source,prepared);
 #else
         unsigned copied=kernel_mm_copy_to_ready_user_pages(mm,address,source,prepared);
+#if BOAROS_MAX_CPUS == 1
         if (!copied && !done)
             copied=kernel_mm_copy_to_missing_anon_pages(mm,address,source,prepared);
+#endif
 #endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
         for (unsigned i=0;i<copied && !*miss;i++) *miss=pages[done+i].cache_miss;
@@ -698,7 +700,7 @@ static enum kernel_files_status disk_read(
         }
         struct kernel_uaccess_write_cursor user_copy={0};
         unsigned ready=0;
-#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
+#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
         if (!start && count>1) {
             ready=copy_cached_pages(mm,cursor,pages,count,remaining,&cache_miss);
             size_t copied=(size_t)ready*BOAROS_PAGE_SIZE;

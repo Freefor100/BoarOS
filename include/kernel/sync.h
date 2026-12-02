@@ -37,7 +37,8 @@ struct kernel_lock_guard {
     struct kernel_lock_guard *previous;
     int write;
 #if BOAROS_COST_DIAGNOSTICS
-    uint64_t cost_start, cost_registered;
+    bool cost_registered;
+    uint64_t cost_start;
 #endif
 };
 #define BOAROS_LWEXT4_INLINE_RESOURCES 4U

@@ -3063,7 +3063,7 @@ const void *kernel_page_cache_read_data(const struct kernel_page_cache_read_page
     return entry->data;
 }
 
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if defined(__riscv)
 unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_page *pages,
     const void **data, unsigned count)
 {
