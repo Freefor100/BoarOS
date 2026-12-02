@@ -130,7 +130,7 @@ make shell-loongarch QEMU_LOONGARCH64=qemu-system-loongarch64
 > **提示**
 > - 首次制作根盘时会自动下载静态 BusyBox 并用 `e2fsprogs` 生成 ext4 镜像，缓存在 `build/rootfs/` 中，后续启动直接复用盘内数据。
 > - 内核构建默认离线编译仓库附带的 `pahole`（缓存于 `build/tools/pahole/`）以生成内核 BTF；若宿主机已安装 `pahole`，可追加 `PAHOLE=pahole` 直接调用系统版本。
-> - 看到 `Please press Enter to activate this console.` 后按回车进入 `/ #`，可执行 `ls /`、`uname -a` 等命令，输入 `poweroff -f` 安全关机。
+> - 新制作的根盘启动时会把进程信息文件系统挂载到 `/proc`。看到 `Please press Enter to activate this console.` 后按回车进入 `/ #`，可执行 `ls /`、`ps`、`uname -a` 等命令，输入 `poweroff -f` 安全关机。
 
 ### 在 Docker 容器中构建与启动
 
