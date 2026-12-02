@@ -1799,7 +1799,7 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
      * nested ext4 leaf still has a name entry, but needs a new path. */
     struct kernel_vfs_instance *instance=mount->private_data;
     struct kernel_vfs_file spare_owner={0};
-    if (instance->ops->search_cached && !instance->namespace_parallel) {
+    if (instance->ops->access_cached && !instance->namespace_parallel) {
         assert(!kernel_vfs_open(mount,"/pathname-storage",&spare_owner));
         assert(!instance->idle_path);
     }

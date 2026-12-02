@@ -36,6 +36,8 @@
 #error "BOAROS_PAGE_CACHE_READAHEAD_PAGES must fit the 128 KiB window"
 #endif
 #define KERNEL_PAGE_CACHE_STREAM_PAGES ((512U * 1024U) / BOAROS_PAGE_SIZE)
+#define KERNEL_PAGE_CACHE_INITIAL_READ_MAX \
+    (BOAROS_PAGE_CACHE_READAHEAD_PAGES < 8U ? BOAROS_PAGE_CACHE_READAHEAD_PAGES : 8U)
 
 struct kernel_heap;
 struct kernel_page_cache_record;
@@ -176,6 +178,7 @@ enum kernel_page_cache_fault_window {
     KERNEL_PAGE_CACHE_FAULT_READ_AHEAD,
     KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD,
     KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD,
+    KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD,
 };
 enum kernel_page_cache_status kernel_page_cache_get_for_fault(
     struct kernel_page_cache *,const struct kernel_vfs_file *,uint64_t,
@@ -226,7 +229,7 @@ bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *, uint64_t p
 /* Borrow only the demand page. Optional neighbours share its disk submission. */
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t,
-    struct kernel_page_cache_read_page *, bool initial);
+    struct kernel_page_cache_read_page *, enum kernel_page_cache_fault_window);
 #endif
 void kernel_page_cache_put_batch(
     struct kernel_page_cache *cache,

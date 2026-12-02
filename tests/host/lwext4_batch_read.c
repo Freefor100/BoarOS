@@ -169,6 +169,48 @@ static void observe_prefix(void *context, unsigned index, const struct file_read
     observation->seen |= UINT32_C(1) << index;
     for (unsigned j = 0; j < 4096; j++) CHECK(((unsigned char *)span->buffer)[j] == expected(observation->offset+j));
 }
+static void snapshot_read_run(struct ext4_blockdev *dev, uint32_t inode,
+    const struct file_read_completion *completion)
+{
+    ext4_file opened;
+    struct ext4_open_inode_snapshot snapshot = {0};
+    CHECK(!ext4_fopen_inode_snapshot(&opened, "/", inode, &snapshot) && snapshot.readonly_epoch);
+    struct ext4_inode_ref ref;
+    struct ext4_inode_block_range extent;
+    CHECK(!ext4_fs_get_inode_ref_read(dev->fs, inode, &ref));
+    CHECK(!ext4_fs_get_inode_dblk_range(&ref, 0, 2, false, &extent));
+    CHECK(!ext4_fs_put_inode_ref(&ref) && extent.block && extent.count == 2 && !extent.unwritten);
+
+    unsigned size = dev->lg_bsize;
+    unsigned char *output = malloc(2U * size);
+    CHECK(output);
+    struct file_read_span spans[2] = {{0, output, size, 0, 0}, {size, output + size, size, 0, 0}};
+    file_completion = completion;
+    file_completed = 0;
+    CHECK(!ext4_fpread_snapshot_batch(&opened, spans, 2, &read_workspace, 2U*size-19,
+        completion, EXT4_PREAD_PAD_EOF, &snapshot));
+    CHECK(file_completed == 3 && spans[0].completed == size && spans[1].completed == size-19);
+    for (unsigned i = 0; i < 2U*size-19; i++) CHECK(output[i] == expected(i));
+
+    file_completed = 0;
+    short_sector = (extent.block+1U) * (size/512);
+    CHECK(ext4_fpread_snapshot_batch(&opened, spans, 2, &read_workspace, 2U*size-19,
+        completion, EXT4_PREAD_PAD_EOF, &snapshot) == EIO);
+    CHECK(file_completed == 3 && !spans[0].error && spans[0].completed == size &&
+        spans[1].error == EIO && !spans[1].completed);
+    short_sector = UINT64_MAX;
+    file_completion = NULL;
+
+    uint64_t first = 8U*4096U - size;
+    spans[0].offset = first;
+    spans[1].offset = first + size;
+    CHECK(!ext4_fpread_snapshot_batch(&opened, spans, 2, &read_workspace, UINT64_MAX,
+        NULL, EXT4_PREAD_PAD_EOF, &snapshot));
+    CHECK(spans[0].completed == size && spans[1].completed == size);
+    for (unsigned i = 0; i < 2U*size; i++) CHECK(output[i] == expected(first+i));
+    CHECK(!ext4_fclose(&opened));
+    free(output);
+}
 int main(int argc,char **argv)
 {
     CHECK(argc==2 && fault_block_open(&disk,argv[1])==0);
@@ -181,6 +223,7 @@ int main(int argc,char **argv)
     unsigned char out[8][4096];struct file_read_span spans[8];
     for(unsigned i=0;i<8;i++)spans[i]=(struct file_read_span){i*4096,out[i],4096,0,0};
     const struct file_read_completion completion={observe_file_read,NULL};
+    snapshot_read_run(&dev, file.inode, &completion);
     file_completion=&completion;file_completed=0;
     clear(&dev);CHECK(read_batch(&file,spans,8)==EOK && file_completed==255);
     suppress_progress=1;file_completed=0;

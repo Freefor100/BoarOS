@@ -3924,6 +3924,7 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     struct kernel_page_cache_read_page *demand=request->pages;
     uint64_t demand_first=request->first, window_first=demand_first;
+    bool empty_window=false;
     if (demand_count==1 && request->read_window && !request->no_reuse && request->all_missing) {
         unsigned maximum=BOAROS_PAGE_CACHE_READAHEAD_PAGES;
         if (request->read_window==KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD) {
@@ -3932,8 +3933,10 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
                 maximum=KERNEL_PAGE_CACHE_READ_BATCH_MAX;
         } else if (request->read_window==KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD) {
             if (maximum>4U) maximum=4U;
+        } else if (request->read_window==KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD) {
+            maximum=KERNEL_PAGE_CACHE_INITIAL_READ_MAX;
         }
-        CACHE_SCOPE(check,cache);
+        CACHE_READ_SCOPE(check,cache,true);
         uint64_t size=kernel_vfs_node_size(node);
         uint64_t offset=request->first<<BOAROS_PAGE_SHIFT;
         if (!cache->record->stopping && read_cache_open(node) && offset<size &&
@@ -3944,6 +3947,7 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
             }
             uint64_t remaining=((size-1)>>BOAROS_PAGE_SHIFT)+1-window_first;
             window=remaining<maximum?(size_t)remaining:maximum;
+            empty_window=BOAROS_MAX_CPUS==1 && RB_EMPTY(&node->cache_pages);
         }
     }
 #endif
@@ -3974,6 +3978,11 @@ scalar:;
     struct kernel_page_cache_entry **entries=lease?lease->read.entries:&single_entry;
     int pending=0;
     bool all_missing = request->all_missing && required<0;
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    /* A forward window on an empty index has the same preparation order
+     * as a demand batch. Publication still reconciles concurrent loaders. */
+    all_missing |= required==0 && empty_window;
+#endif
     if (all_missing) {
         /* Publication rechecks the range even if allocation failed. */
         memset(entries,0,request->count*sizeof(*entries));
@@ -4099,9 +4108,8 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *cache,const struct kernel_vfs_file *file,uint64_t first,
-    struct kernel_page_cache_read_page *page,bool initial)
+    struct kernel_page_cache_read_page *page,enum kernel_page_cache_fault_window window)
 {
-    int window=initial ? KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD : KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
     return get_batch(cache,file,first,page,1,0,window,false);
 }
 #endif
