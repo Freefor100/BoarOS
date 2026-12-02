@@ -52,6 +52,10 @@ enum virtio_status virtio_split_enqueue(struct virtio_split_queue *,struct virti
  * The caller must publish the staged prefix with notify under the same guard. */
 enum virtio_status virtio_split_stage(struct virtio_split_queue *,struct virtio_transport *,
     uint16_t,void *,uint32_t,uint32_t);
+/* The caller built this direct chain and its exact descriptor mask under the
+ * queue lock. Lock diagnostics also compare the mask against the wire chain. */
+enum virtio_status virtio_split_stage_direct64(struct virtio_split_queue *,struct virtio_transport *,
+    uint16_t,void *,uint32_t,uint32_t,uint64_t);
 enum virtio_status virtio_split_notify(struct virtio_split_queue *,struct virtio_transport *,uint16_t);
 /* Snapshot the device's completed prefix under the same queue guard used
  * to consume it. Entries published later belong to the next snapshot. */

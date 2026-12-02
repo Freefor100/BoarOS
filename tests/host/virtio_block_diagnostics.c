@@ -31,6 +31,7 @@ static int injected, final_statistics;
 static unsigned batch_mode, batch_popped, batch_pushed;
 static int batch_is_write;
 static struct virtio_block_device *wait_irq_device;
+static unsigned advance_irq_deadline;
 static unsigned char batch_output[96][8192] __attribute__((aligned(4096)));
 static unsigned char sg_disk[1048576];
 static unsigned notifications, first_notify_heads, sg_max_segments, park_calls;
@@ -390,9 +391,18 @@ void kernel_wait_notification_wake(struct kernel_wait_notification *notification
 enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_queue *queue,
     uint64_t deadline, int interruptible, enum kernel_wait_wake_reason *reason)
 {
-    (void)queue; (void)deadline; (void)interruptible;
+    (void)queue; (void)interruptible;
     assert(!block_cpu.raw_locks && !block_cpu.preempt_depth);
     park_calls++;
+    if (advance_irq_deadline) {
+        assert(wait_irq_device && deadline > clock_value);
+        uint64_t next = fault == NO_COMPLETION || complete_at >= deadline ? deadline : complete_at;
+        clock_value = next - 1;
+        host_block_time();
+        *reason = next == deadline ? KERNEL_WAIT_TIMEOUT : KERNEL_WAIT_WOKEN;
+        if (*reason == KERNEL_WAIT_WOKEN) block_irq(wait_irq_device);
+        return KERNEL_SCHEDULER_STATUS_OK;
+    }
     if (fault == SG_BATCH && wait_irq_device && !release_batch_slot)
         assert(wait_irq_device->queue.inflight && "no submitted DMA can free capacity");
     if (wait_irq_device) {
@@ -720,7 +730,7 @@ static void queue_reuse_case(unsigned version)
 /* Advance device time independently of the caller. A late FLUSH must keep its
  * original DMA request and report its eventual result, without reissuing it. */
 static void slow_completion_case(unsigned version, unsigned type,
-                                 uint64_t completion_time, enum fault_kind kind)
+                                 uint64_t completion_time, enum fault_kind kind, int irq)
 {
     struct riscv_virtio_mmio_block device = {0};
     struct physical_page_allocator allocator = {0};
@@ -740,9 +750,22 @@ static void slow_completion_case(unsigned version, unsigned type,
     diagnostic[0] = 0;
     assert(initialize_model(&device, registers, sizeof(registers),
         &allocator, dma_address, 1000) == RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK);
+    if (irq) {
+        device.irq_source = 1; wait_irq_device = &device; advance_irq_deadline = 1;
+    }
     enum kernel_block_status status = type == 4 ? device.block.flush(device.block.context) :
         type == 1 ? device.block.write(device.block.context, 0, buffer, sizeof(buffer)) :
                     device.block.read(device.block.context, 0, buffer, sizeof(buffer));
+    if (irq) {
+        device.irq_source = 0; wait_irq_device = NULL; advance_irq_deadline = 0;
+    }
+    if (kind == NO_COMPLETION) {
+        assert(status == KERNEL_BLOCK_STATUS_TIMEOUT && device.statistics.timeouts == 1);
+        assert(!device_live(&device) && !device.active && !device.queue.inflight && !device.queue.claimed);
+        assert(destroy_model(&device) == RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations == releases);
+        printf("PASS block IRQ deadline transport=%u: reset ends DMA before releasing the request\n", version);
+        return;
+    }
     assert(status == (kind == DEVICE_IO ? KERNEL_BLOCK_STATUS_IO :
         kind == DEVICE_UNSUPPORTED ? KERNEL_BLOCK_STATUS_UNSUPPORTED : KERNEL_BLOCK_STATUS_OK));
     assert(clock_value >= completion_time && !device.statistics.timeouts);
@@ -1757,7 +1780,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "flush-late")) {
         for (unsigned version = 1; version <= 2; version++)
             for (enum fault_kind kind = NORMAL; kind <= DEVICE_UNSUPPORTED; kind++)
-                slow_completion_case(version, 4, 95000, kind);
+                slow_completion_case(version, 4, 95000, kind, 0);
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "flush-read")) {
@@ -1766,9 +1789,9 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "slow")) {
         for (unsigned version = 1; version <= 2; version++) {
-            slow_completion_case(version, 0, 2500, NORMAL);
-            slow_completion_case(version, 1, 2500, NORMAL);
-            slow_completion_case(version, 4, 2500, NORMAL);
+            slow_completion_case(version, 0, 2500, NORMAL, 0);
+            slow_completion_case(version, 1, 2500, NORMAL, 0);
+            slow_completion_case(version, 4, 2500, NORMAL, 0);
         }
         return 0;
     }
@@ -1814,11 +1837,13 @@ int main(int argc, char **argv)
             sg_batch_case(version, 4, writing, 0, 0);
             sg_batch_case(version, 8, writing, 0, 0);
         }
-        slow_completion_case(version, 0, 2500, NORMAL);
-        slow_completion_case(version, 1, 2500, NORMAL);
-        slow_completion_case(version, 4, 2500, NORMAL);
+        slow_completion_case(version, 0, 2500, NORMAL, 0);
+        slow_completion_case(version, 1, 2500, NORMAL, 0);
+        slow_completion_case(version, 4, 2500, NORMAL, 0);
         for (enum fault_kind kind = NORMAL; kind <= DEVICE_UNSUPPORTED; kind++)
-            slow_completion_case(version, 4, 95000, kind);
+            slow_completion_case(version, 4, 95000, kind, 0);
+        slow_completion_case(version, 0, 0, NO_COMPLETION, 1);
+        slow_completion_case(version, 4, 95000, NORMAL, 1);
         read_during_flush_case(version);
         queue_reuse_case(version);
         completed_before_park_case(version, 0);

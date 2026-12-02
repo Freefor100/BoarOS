@@ -24,13 +24,18 @@ enum virtio_status virtio_split_initialize(struct virtio_split_queue *q,void *me
     memset((void *)q->used,0,6U+8U*size);
     return VIRTIO_OK;
 }
-enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio_transport *t,
+static inline enum virtio_status stage_check(const struct virtio_split_queue *q,const struct virtio_transport *t,
     uint16_t head,void *token,uint32_t min_length,uint32_t max_length)
 {
     if(!q || !q->size || !t || !t->ops.write || !token || head>=q->size || min_length>max_length)return VIRTIO_INVALID;
     if(q->fault.reason || !t->started || t->quiescent ||
         (q->transport && q->transport!=t))return VIRTIO_STATE;
     if(q->inflight==q->size)return VIRTIO_FULL;
+    return VIRTIO_OK;
+}
+static enum virtio_status descriptor_mask(const struct virtio_split_queue *q,
+    const struct virtio_transport *t,uint16_t head,uint64_t *low,uint64_t *high)
+{
     uint64_t mask=0,mask_high=0;uint16_t index=head;
     for(;;) {
         if(index>=q->size)return VIRTIO_STATE;
@@ -52,6 +57,12 @@ enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio
         if(!(d.flags&VIRTIO_DESC_NEXT))break;
         index=d.next;
     }
+    *low=mask;*high=mask_high;
+    return VIRTIO_OK;
+}
+static inline enum virtio_status stage_claim(struct virtio_split_queue *q,struct virtio_transport *t,
+    uint16_t head,void *token,uint32_t min_length,uint32_t max_length,uint64_t mask,uint64_t mask_high)
+{
     if((mask&q->claimed) || (mask_high&q->claimed_high) ||
        q->owners[head].token || q->available->index!=q->published_available)return VIRTIO_STATE;
     q->transport=t;q->owners[head].token=token;q->owners[head].mask=mask;q->owners[head].mask_high=mask_high;
@@ -59,6 +70,30 @@ enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio
     q->claimed|=mask;q->claimed_high|=mask_high;q->inflight++;
     q->available->ring[q->next_available++ & q->index_mask]=head;
     return VIRTIO_OK;
+}
+enum virtio_status virtio_split_stage(struct virtio_split_queue *q,struct virtio_transport *t,
+    uint16_t head,void *token,uint32_t min_length,uint32_t max_length)
+{
+    enum virtio_status status=stage_check(q,t,head,token,min_length,max_length);
+    if(status!=VIRTIO_OK)return status;
+    uint64_t mask,mask_high;
+    status=descriptor_mask(q,t,head,&mask,&mask_high);
+    if(status!=VIRTIO_OK)return status;
+    return stage_claim(q,t,head,token,min_length,max_length,mask,mask_high);
+}
+enum virtio_status virtio_split_stage_direct64(struct virtio_split_queue *q,struct virtio_transport *t,
+    uint16_t head,void *token,uint32_t min_length,uint32_t max_length,uint64_t mask)
+{
+    enum virtio_status status=stage_check(q,t,head,token,min_length,max_length);
+    if(status!=VIRTIO_OK)return status;
+    if(q->size>64U || (q->size<64U && (mask>>q->size)) || !(mask&(UINT64_C(1)<<head)))return VIRTIO_INVALID;
+#if BOAROS_LOCK_DEBUG
+    uint64_t actual,high;
+    status=descriptor_mask(q,t,head,&actual,&high);
+    if(status!=VIRTIO_OK)return status;
+    if(high || actual!=mask || (q->descriptors[head].flags&VIRTIO_DESC_INDIRECT))return VIRTIO_STATE;
+#endif
+    return stage_claim(q,t,head,token,min_length,max_length,mask,0);
 }
 static void publish_available(struct virtio_split_queue *q)
 {
