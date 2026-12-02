@@ -662,6 +662,20 @@ enum ext4_pread_flags {
 int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
     struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion, unsigned flags);
 
+/* Only initialized mappings are reused. The adapter lends this cache on
+ * one CPU while the live inode's mapping epoch protects those blocks. */
+struct ext4_read_extent_cache {
+    uint64_t epoch;
+    uint64_t accepted_eof;
+    unsigned count, replacement;
+    struct {
+        uint64_t block;
+        uint32_t first, count;
+    } runs[16];
+};
+int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+    struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion,
+    unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch);
 
 /**@brief   Write data to file.
  *

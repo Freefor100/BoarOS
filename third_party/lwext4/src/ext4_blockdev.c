@@ -588,15 +588,16 @@ int ext4_blockdev_read_batch(struct ext4_blockdev *bdev,
 	    (count && !spans)) return EINVAL;
 	uint32_t sector = bdev->bdif->ph_bsize;
 	if (!sector) return EINVAL;
+	bool invalid = false;
 	for (unsigned i = 0; i < count; i++) {
 		spans[i].completed = 0;
 		spans[i].status = EIO;
+		invalid |= spans[i].offset % sector || spans[i].size % sector ||
+			spans[i].size / sector > UINT32_MAX;
 	}
-	for (unsigned i = 0; i < count; i++) {
-		if (spans[i].offset % sector || spans[i].size % sector || spans[i].size / sector > UINT32_MAX) {
-			for (unsigned j = 0; j < count; j++) spans[j].status = EINVAL;
-			return EINVAL;
-		}
+	if (invalid) {
+		for (unsigned i = 0; i < count; i++) spans[i].status = EINVAL;
+		return EINVAL;
 	}
     const struct block_read_completion forward = {ext4_bread_completed, (void *)completion};
 	if (count && bdev->bdif->bread_batch) {

@@ -1933,7 +1933,6 @@ static int inode_dblk_range(struct ext4_inode_ref *ref,
 {
     COST_PHASE_SCOPE(read_source, 6);
     if (!range || !max_blocks) return EINVAL;
-    *range = (struct ext4_inode_block_range){0};
     struct ext4_fs *fs = ref->fs;
 #if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
     if (ext4_sb_feature_incom(ext4_fs_super(fs), EXT4_FINCOM_EXTENTS) &&
@@ -1943,6 +1942,7 @@ static int inode_dblk_range(struct ext4_inode_ref *ref,
         return ext4_extent_get_range(ref, iblock, max_blocks, create, range);
     }
 #endif
+    *range = (struct ext4_inode_block_range){0};
     return ext4_fs_indirect_range(ref, iblock, max_blocks, create, range);
 }
 

@@ -36,6 +36,7 @@
 
 #include <ext4_config.h>
 #include <kernel/cost.h>
+#include <kernel/irq.h>
 #include <kernel/raw_lock.h>
 #include <ext4_types.h>
 #include <ext4_misc.h>
@@ -5777,7 +5778,96 @@ struct ext4_file_read_plan {
     int *mapping_errors;
     unsigned capacity;
     struct file_read_workspace *progress;
+    struct ext4_read_extent_cache *cache;
+    uint64_t epoch;
 };
+
+static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const ext4_file *file,
+    struct ext4_inode_ref *ref, ext4_lblk_t logical, uint32_t maximum,
+    struct ext4_inode_block_range *range)
+{
+    struct ext4_read_extent_cache *cache = plan->cache;
+    if (!cache)
+        return ext4_fs_get_inode_dblk_range(ref, logical, maximum, false, range);
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (cache->epoch == plan->epoch) for (unsigned i = 0; i < cache->count; i++) {
+            uint32_t delta = logical - cache->runs[i].first;
+            if (delta >= cache->runs[i].count) continue;
+            uint32_t count = cache->runs[i].count - delta;
+            *range = (struct ext4_inode_block_range){
+                .block = cache->runs[i].block + delta, .count = count < maximum ? count : maximum,
+            };
+            return EOK;
+        }
+    }
+    if (!ref->inode) {
+        int error = ext4_fs_get_inode_ref_read(&file->mp->fs, file->inode, ref);
+        if (error) { ref->inode = NULL; return error; }
+    }
+    int error = ext4_fs_get_inode_dblk_range(ref, logical, UINT32_MAX, false, range);
+    if (error) return error;
+    /* Appends and unmapped writeback can make a hole or unwritten range
+     * readable without closing the mapping. Cache only initialized blocks. */
+    if (range->block && !range->unwritten) {
+        KERNEL_IRQ_SCOPE(irq);
+        if (cache->epoch != plan->epoch) {
+            cache->epoch = plan->epoch;
+            cache->accepted_eof = 0;
+            cache->count = cache->replacement = 0;
+        }
+        unsigned slot = 0;
+        for (; slot < cache->count; slot++)
+            if ((uint64_t)cache->runs[slot].first + cache->runs[slot].count ==
+                    (uint64_t)logical + range->count &&
+                cache->runs[slot].block + cache->runs[slot].count == range->block + range->count) {
+                /* A concurrent reader may have filled a longer suffix. */
+                if (cache->runs[slot].first <= logical) goto clip;
+                break;
+            }
+        if (slot == cache->count) {
+            if (cache->count < sizeof(cache->runs)/sizeof(cache->runs[0])) cache->count++;
+            else {
+                slot = cache->replacement;
+                cache->replacement = (slot + 1) % (sizeof(cache->runs)/sizeof(cache->runs[0]));
+            }
+        }
+        cache->runs[slot].first = logical;
+        cache->runs[slot].block = range->block;
+        cache->runs[slot].count = range->count;
+    }
+clip:
+    if (range->count > maximum) range->count = maximum;
+    return EOK;
+}
+
+static uint64_t ext4_read_cached_eof(const struct ext4_file_read_plan *plan,
+    const struct file_read_span *spans, unsigned count)
+{
+    if (!plan->cache) return 0;
+    uint64_t eof;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (plan->cache->epoch != plan->epoch) return 0;
+        eof = plan->cache->accepted_eof;
+    }
+    for (unsigned i = 0; i < count; i++)
+        if (spans[i].offset > eof || spans[i].size > eof - spans[i].offset) return 0;
+    return eof;
+}
+
+static void ext4_read_remember_eof(const struct ext4_file_read_plan *plan, uint64_t eof)
+{
+    if (!plan->cache) return;
+    KERNEL_IRQ_SCOPE(irq);
+    struct ext4_read_extent_cache *cache = plan->cache;
+    if (cache->epoch != plan->epoch) {
+        cache->epoch = plan->epoch;
+        cache->accepted_eof = 0;
+        cache->count = cache->replacement = 0;
+    }
+    if (cache->accepted_eof < eof) cache->accepted_eof = eof;
+}
 
 static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
     struct file_read_span *spans, unsigned count, const struct ext4_file_read_plan *plan,
@@ -5800,15 +5890,19 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
     int result = EOK;
     if (file->flags & O_WRONLY) { result = EPERM; goto Failed; }
     struct ext4_fs *fs = &file->mp->fs;
-    struct ext4_inode_ref ref;
-    result = ext4_fs_get_inode_ref_read(fs, file->inode, &ref);
-    if (result) goto Failed;
-    uint64_t size = ext4_inode_get_size(ext4_fs_super(fs), ref.inode);
-    if (size > file->fmax) { result = EFBIG; goto Put; }
+    struct ext4_inode_ref ref = {0};
+    uint64_t size = ext4_read_cached_eof(plan, spans, count);
+    if (!size) {
+        result = ext4_fs_get_inode_ref_read(fs, file->inode, &ref);
+        if (result) goto Failed;
+        size = ext4_inode_get_size(ext4_fs_super(fs), ref.inode);
+        if (size > file->fmax) { result = EFBIG; goto Put; }
+        ext4_read_remember_eof(plan, size);
+    }
     if (size > size_limit) size = size_limit;
     unsigned block_size = ext4_sb_get_block_size(ext4_fs_super(fs));
     unsigned sector = fs->bdev->bdif->ph_bsize;
-    bool inline_link = ext4_inode_is_type(ext4_fs_super(fs), ref.inode, EXT4_INODE_MODE_SOFTLINK) &&
+    bool inline_link = ref.inode && ext4_inode_is_type(ext4_fs_super(fs), ref.inode, EXT4_INODE_MODE_SOFTLINK) &&
         size < sizeof(ref.inode->blocks) && !ext4_inode_get_blocks_count(ext4_fs_super(fs), ref.inode);
     for (unsigned i = 0; i < count; i++) {
         limits[i] = spans[i].offset >= size ? 0 : size - spans[i].offset < spans[i].size ?
@@ -5849,7 +5943,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                     }
                     uint64_t needed = (end - 1) / block_size - logical + 1;
                     uint32_t maximum = needed > UINT32_MAX ? UINT32_MAX : needed;
-                    int r = ext4_fs_get_inode_dblk_range(&ref, logical, maximum, false, &range);
+                    int r = ext4_read_planned_range(plan, file, &ref, logical, maximum, &range);
                     if (r) { mapping_errors[i] = r; break; }
                     range_start = logical;
                     disk_until = 0;
@@ -5949,7 +6043,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
         bool detached = (flags & EXT4_PREAD_DETACH_LAST) && owns_mount &&
             pending && i == count && !hit_capacity;
         if (detached) {
-            result = ext4_fs_put_inode_ref(&ref);
+            if (ref.inode) result = ext4_fs_put_inode_ref(&ref);
             EXT4_MP_UNLOCK(file->mp);
             owns_mount = false;
         }
@@ -5989,7 +6083,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
         if (!more) break;
     }
 Put:
-    { int r = ext4_fs_put_inode_ref(&ref); if (!result) result = r; }
+    if (ref.inode) { int r = ext4_fs_put_inode_ref(&ref); if (!result) result = r; }
 Failed:
     for (unsigned i = 0; i < count; i++) {
         if (progress && (progress->completion_emitted & (UINT32_C(1) << i))) continue;
@@ -6012,7 +6106,7 @@ static __attribute__((noinline)) int ext4_fpread_scalar##capacity(const ext4_fil
     unsigned owners[capacity]; \
     int mapping_error; \
     const struct ext4_file_read_plan plan = { \
-        &limit, fragments, reads, owners, &mapping_error, capacity, NULL \
+        &limit, fragments, reads, owners, &mapping_error, capacity, NULL, NULL, 0 \
     }; \
     return ext4_fpread_planned(file, span, 1, &plan, size_limit, flags); \
 }
@@ -6022,8 +6116,9 @@ EXT4_SCALAR_READ(4)
 EXT4_SCALAR_READ(8)
 #undef EXT4_SCALAR_READ
 
-int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
-    struct file_read_workspace *work, uint64_t size_limit, const struct file_read_completion *completion, unsigned flags)
+int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+    struct file_read_workspace *work, uint64_t size_limit, const struct file_read_completion *completion,
+    unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch)
 {
     if (!file || !file->mp || count > EXT4_BLOCK_BATCH_MAX || (count && !spans)) return EINVAL;
     for (unsigned i = 0; i < count; i++) { spans[i].completed = 0; spans[i].error = EINVAL; }
@@ -6070,7 +6165,7 @@ int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsig
         }
         const struct ext4_file_read_plan plan = {
             work->limits, work->fragments, work->reads, work->owners,
-            work->mapping_errors, EXT4_BLOCK_BATCH_MAX, progress
+            work->mapping_errors, EXT4_BLOCK_BATCH_MAX, progress, cache, epoch
         };
         return ext4_fpread_planned(file, spans, count, &plan, size_limit, flags);
     }
@@ -6082,6 +6177,13 @@ int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsig
     if (blocks <= 2) return ext4_fpread_scalar2(file, spans, size_limit, flags);
     if (blocks <= 4) return ext4_fpread_scalar4(file, spans, size_limit, flags);
     return ext4_fpread_scalar8(file, spans, size_limit, flags);
+}
+
+int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+    struct file_read_workspace *work, uint64_t size_limit,
+    const struct file_read_completion *completion, unsigned flags)
+{
+    return ext4_fpread_cached_batch(file, spans, count, work, size_limit, completion, flags, NULL, 0);
 }
 
 /* Direct writes borrow the input until device completion. A private journaled
