@@ -5806,6 +5806,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
     if (size > file->fmax) { result = EFBIG; goto Put; }
     if (size > size_limit) size = size_limit;
     unsigned block_size = ext4_sb_get_block_size(ext4_fs_super(fs));
+    unsigned sector = fs->bdev->bdif->ph_bsize;
     bool inline_link = ext4_inode_is_type(ext4_fs_super(fs), ref.inode, EXT4_INODE_MODE_SOFTLINK) &&
         size < sizeof(ref.inode->blocks) && !ext4_inode_get_blocks_count(ext4_fs_super(fs), ref.inode);
     for (unsigned i = 0; i < count; i++) {
@@ -5820,6 +5821,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
     ext4_lblk_t range_start = 0;
     uint64_t range_offset = UINT64_MAX;
     while (!inline_link) {
+        ext4_fsblk_t disk_until = 0;
         memset(mapping_errors, 0, count * sizeof(*mapping_errors));
         unsigned parts = 0, pending = 0;
         if (progress) for (unsigned i = 0; i < count; i++) progress->completion_cursor[i] = capacity;
@@ -5847,6 +5849,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                     int r = ext4_fs_get_inode_dblk_range(&ref, logical, maximum, false, &range);
                     if (r) { mapping_errors[i] = r; break; }
                     range_start = logical;
+                    disk_until = 0;
                 }
                 ext4_fsblk_t physical = range.unwritten || !range.block ? 0 :
                     range.block + (logical - range_start);
@@ -5855,8 +5858,29 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                     length = bytes < limits[i] - planned ? bytes : limits[i] - planned;
                 }
                 void *out = (uint8_t *)spans[i].buffer + planned;
-                unsigned sector = fs->bdev->bdif->ph_bsize;
                 uint64_t block = fs->bdev->part_offset + physical * block_size + skip;
+                bool disk_only = false;
+                if (physical && !skip && length == block_size && !(block_size % sector) &&
+                    limits[i] <= (uint64_t)UINT32_MAX * sector) {
+                    uint32_t mapped = range.count - (logical - range_start);
+                    if (mapped > 1 && physical >= disk_until) {
+                        /* Bound the disk run by the next possible in-memory
+                         * version. The mapping owner excludes overlapping
+                         * writes; completion can retire an ordered version. */
+                        ext4_fsblk_t ordered = jbd_journal_next_data(fs, physical);
+                        ext4_fsblk_t cached = ext4_bcache_next_lba(fs->bdev->bc, physical);
+                        disk_until = physical + mapped;
+                        if (ordered < disk_until) disk_until = ordered;
+                        if (cached < disk_until) disk_until = cached;
+                    }
+                    if (physical < disk_until) {
+                        size_t full_blocks = (limits[i] - planned) / block_size;
+                        if (full_blocks > disk_until - physical)
+                            full_blocks = disk_until - physical;
+                        length = full_blocks * block_size;
+                        disk_only = true;
+                    }
+                }
                 /* Cache targets own their EOF suffix. Use that real capacity
                  * for the last sector instead of allocating/copying scratch;
                  * logical completion remains length and the cache zeros EOF. */
@@ -5887,7 +5911,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                 if (parts == capacity) {
                     /* 片段已满时仍可扩展最后一个设备区间。空输出只查询当前
                      * 版本，不能把未接纳片段提前复制进调用者。 */
-                    if (!extend || ext4_copy_pending_data(fs->bdev, physical, skip, NULL, 0)) break;
+                    if (!extend || (!disk_only && ext4_copy_pending_data(fs->bdev, physical, skip, NULL, 0))) break;
                     reads[pending - 1].size += io_length;
                     fragments[parts - 1].length += length;
                     planned += length;
@@ -5899,7 +5923,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                 if (!physical) memset(out, 0, length);
                 else if (!aligned)
                     fragments[part].error = ext4_read_pending_data(fs->bdev, physical, skip, out, length);
-                else if (!ext4_copy_pending_data(fs->bdev, physical, skip, out, length)) {
+                else if (disk_only || !ext4_copy_pending_data(fs->bdev, physical, skip, out, length)) {
                     if (extend) {
                         parts--;
                         reads[pending - 1].size += io_length;

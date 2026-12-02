@@ -9,6 +9,13 @@
 /* This scheduler/standard-signal model has no active timerfd. */
 uint64_t kernel_timer_fd_next;
 
+struct seccomp_listener;
+void seccomp_listener_drop_filter(struct seccomp_listener *listener)
+{
+    (void)listener;
+    __builtin_trap();
+}
+
 #ifdef SOCKET_PROTOCOL_CASES
 #include "../../net/socket.c"
 unsigned boaros_lwip_parallel;
@@ -699,9 +706,11 @@ static void ordinary_local_wake(void)
         local_run_required=!timed;
         if (after) assert(scheduler_finish_local(active));
         active=&cpus[0];
+        unsigned locks_before_wake = accounting_cpu1_locks;
         forbid_cpu0_run=1;
         assert(!kernel_wait_notify(&token,timed?KERNEL_WAIT_TIMEOUT:KERNEL_WAIT_WOKEN));
         forbid_cpu0_run=0;
+        assert(accounting_cpu1_locks == locks_before_wake + 1);
         assert(!kernel_wait_notify(&token,KERNEL_WAIT_SIGNALLED));
         assert(cpus[0].load_delta == 1 && !cpus[1].load_delta);
         assert(kernel_wait_record_reason(&tasks[0].wait)==(timed?KERNEL_WAIT_TIMEOUT:KERNEL_WAIT_WOKEN));

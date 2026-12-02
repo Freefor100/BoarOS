@@ -1097,13 +1097,16 @@ static bool order_remove_locked(struct kernel_io_uring *ring,struct uring_order 
     return wake;
 }
 
-static void order_append(struct kernel_io_uring *ring,struct uring_order *order,bool drain)
+static bool order_append(struct kernel_io_uring *ring,struct uring_order *order,bool drain)
 {
     KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
     *order=(struct uring_order){.previous=ring->order_tail,.number=++ring->order_number,.drain=drain};
     *order->previous=order;
     ring->order_tail=&order->next;
     if (drain && !ring->drain) ring->drain=order;
+    /* A later drain cannot block this entry. An earlier one can retire
+     * while the submitter is capturing the rest of the batch. */
+    return ring->drain != NULL;
 }
 
 static bool order_blocked_locked(const struct kernel_io_uring *ring,const struct uring_order *order)
@@ -1734,7 +1737,7 @@ struct uring_submission {
     const struct kernel_credentials *credentials;
     struct uring_fixed_buffers *buffers;
     int error;
-    bool linked_file;
+    bool linked_file, may_wait_for_drain;
 };
 
 struct uring_file_item {
@@ -2267,14 +2270,12 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             entry->credentials = NULL;
             entry->buffers = NULL;
             memcpy(&entry->sqe, slot, sizeof(entry->sqe));
-            bool gated;
-            {
+            if (entry->sqe.opcode != URING_OP_NOP && !file_opcode(entry->sqe.opcode)) {
                 KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
-                gated=ring->drain!=NULL;
-            }
-            if (gated && entry->sqe.opcode!=URING_OP_NOP && !file_opcode(entry->sqe.opcode)) {
-                resource_error=-KERNEL_EAGAIN;
-                break;
+                if (ring->drain) {
+                    resource_error=-KERNEL_EAGAIN;
+                    break;
+                }
             }
             bool deferred=is_deferred(entry->sqe.opcode) || entry->sqe.opcode==URING_OP_LINK_TIMEOUT;
             if (deferred)
@@ -2301,7 +2302,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             if (!entry->error && (entry->sqe.flags&(URING_ASYNC|URING_DRAIN)) &&
                 entry->sqe.opcode!=URING_OP_NOP && !file_opcode(entry->sqe.opcode))
                 entry->error=-KERNEL_EOPNOTSUPP;
-            order_append(ring,&entry->order,!!(entry->sqe.flags&URING_DRAIN) && !entry->error);
+            entry->may_wait_for_drain = order_append(ring, &entry->order,
+                (entry->sqe.flags & URING_DRAIN) && !entry->error);
             if (!entry->error && entry->sqe.personality) {
                 struct uring_personality *personality = *personality_slot(ring,entry->sqe.personality);
                 if (!personality) entry->error = -KERNEL_EINVAL;
@@ -2338,8 +2340,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
     int events = fast != 0, cancel_next = 0;
     for (unsigned i = 0; i < submitted; i++) {
         struct uring_submission *entry = &batch[i];
-        bool gated;
-        {
+        bool gated = false;
+        if (entry->may_wait_for_drain) {
             KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
             gated=order_blocked_locked(ring,&entry->order);
         }
