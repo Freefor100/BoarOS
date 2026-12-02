@@ -1435,6 +1435,39 @@ static void bad_segment_limits_case(unsigned version)
     printf("PASS invalid segment limits transport=%u: reject before allocating DMA\n", version);
 }
 
+static void inline_read_case(unsigned version,unsigned indirect)
+{
+    struct riscv_virtio_mmio_block device={0};
+    struct physical_page_allocator allocator={0};
+    memset(registers,0,sizeof(registers));
+    registers[0]=0x74726976;registers[1]=version;registers[2]=2;
+    registers[0x10/4]=1U|(indirect ? 1U<<28 : 0U);
+    registers[0x34/4]=64;registers[0x100/4]=128;
+    fault=SG_BATCH;batch_popped=batch_pushed=clock_value=0;
+    indirect_heads=0;sg_fail_sector=UINT32_MAX;
+    assert(initialize_model(&device,registers,sizeof(registers),&allocator,
+        dma_address,1000)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK);
+    struct block_read_span reads[4];
+    for (unsigned i=0;i<4;i++) {
+        memset(sg_disk+i*4096,41+i,4096);
+        reads[i]=(struct block_read_span){i*4096,batch_output[i],4096,0,0};
+    }
+    device.batch_claimed=255;
+    assert(kernel_block_read_batch(&device.block,reads,4,NULL)==KERNEL_BLOCK_STATUS_OK);
+    assert(device.statistics.requests==1 && indirect_heads==indirect);
+    for (unsigned i=0;i<4;i++)
+        assert(!reads[i].status && reads[i].completed==4096 &&
+            !memcmp(reads[i].buffer,sg_disk+i*4096,4096));
+    sg_fail_sector=0;
+    assert(kernel_block_read_batch(&device.block,reads,4,NULL)==KERNEL_BLOCK_STATUS_IO);
+    for (unsigned i=0;i<4;i++) assert(reads[i].status==KERNEL_BLOCK_STATUS_IO && !reads[i].completed);
+    assert(device.batch_claimed==255 && !device.active && !device.queue.inflight && !device.queue.claimed);
+    device.batch_claimed=0;sg_fail_sector=UINT32_MAX;
+    assert(destroy_model(&device)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations==releases);
+    printf("PASS four adjacent read spans transport=%u indirect=%u: one request, full batch pool, error and owner return\n",
+        version,indirect);
+}
+
 static void workspace_pool_case(unsigned version)
 {
     struct riscv_virtio_mmio_block device = {0};
@@ -1736,6 +1769,7 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "sg-128k")) {
         for (unsigned version = 1; version <= 2; version++) for (int writing = 0; writing <= 1; writing++) {
+            inline_read_case(version,writing);
             bad_segment_limits_case(version);
             workspace_pool_case(version);
             sg_128k_case(version, 64, writing, 0, 0);
@@ -1822,6 +1856,8 @@ int main(int argc, char **argv)
         write_phase_case(version,0,0);
         write_phase_case(version,1,0);
         bad_segment_limits_case(version);
+        inline_read_case(version,0);
+        inline_read_case(version,1);
         workspace_pool_case(version);
         for (int writing = 0; writing <= 1; writing++) {
             sg_128k_case(version, 64, writing, 0, 0);

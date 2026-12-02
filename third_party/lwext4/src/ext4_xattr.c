@@ -777,6 +777,14 @@ static int ext4_xattr_ibody(struct ext4_inode_ref *ref,struct ext4_xattr_ibody_h
     *header=candidate;
     return EOK;
 }
+
+bool ext4_xattr_empty(struct ext4_inode_ref *ref)
+{
+    struct ext4_xattr_ibody_header *header;
+    return !ext4_inode_get_file_acl(ref->inode, &ref->fs->sb) &&
+        !ext4_xattr_ibody(ref, &header) && !header;
+}
+
 static int ext4_xattr_ibody_find_entry(struct ext4_inode_ref *inode_ref,
     struct ext4_xattr_finder *finder)
 {

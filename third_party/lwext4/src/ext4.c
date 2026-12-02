@@ -748,6 +748,7 @@ struct ext4_mountpoint {
 	bool journal_stopped;
 	bool overhead_valid;
 	uint64_t overhead_blocks;
+	uint64_t readonly_epoch;
 };
 
 static int ext4_result(int result, int cleanup)
@@ -1286,6 +1287,7 @@ static int ext4_mount_format(const char *dev_name, const char *mount_point,
 			s_mp[i].clock = NULL;
 			s_mp[i].journal_stopped = false;
 			s_mp[i].overhead_valid = false;
+			s_mp[i].readonly_epoch = 1;
 			mp = &s_mp[i];
 			break;
 		}
@@ -1469,6 +1471,7 @@ int ext4_remount(const char *mount_point, bool read_only)
         result=ext4_fs_check_features(fs,&required_read_only);
         if (!result && required_read_only) result=EROFS;
         if (result) goto Finish;
+        if (!++mp->readonly_epoch) __builtin_trap();
         fs->read_only=false;
         if (ext4_sb_feature_com(&fs->sb,EXT4_FCOM_HAS_JOURNAL)) {
             result=ext4_orphan_validate(fs);
@@ -5780,6 +5783,7 @@ struct ext4_file_read_plan {
     struct file_read_workspace *progress;
     struct ext4_read_extent_cache *cache;
     uint64_t epoch;
+    const struct ext4_open_inode_snapshot *snapshot;
 };
 
 static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const ext4_file *file,
@@ -5891,8 +5895,18 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
     if (file->flags & O_WRONLY) { result = EPERM; goto Failed; }
     struct ext4_fs *fs = &file->mp->fs;
     struct ext4_inode_ref ref = {0};
-    uint64_t size = ext4_read_cached_eof(plan, spans, count);
-    if (!size) {
+    const struct ext4_open_inode_snapshot *snapshot = plan->snapshot;
+    bool immutable = snapshot && fs->read_only && !fs->jbd_journal &&
+        snapshot->readonly_epoch == file->mp->readonly_epoch;
+    uint64_t size;
+    if (immutable) {
+        /* The snapshot owns a checked copy, which never borrowed a block. */
+        ref.inode = (struct ext4_inode *)&snapshot->inode;
+        ref.index = file->inode;
+        ref.fs = fs;
+        size = ext4_inode_get_size(ext4_fs_super(fs), ref.inode);
+    } else size = ext4_read_cached_eof(plan, spans, count);
+    if (!immutable && !size) {
         result = ext4_fs_get_inode_ref_read(fs, file->inode, &ref);
         if (result) goto Failed;
         size = ext4_inode_get_size(ext4_fs_super(fs), ref.inode);
@@ -5964,11 +5978,13 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                         /* Bound the disk run by the next possible in-memory
                          * version. The mapping owner excludes overlapping
                          * writes; completion can retire an ordered version. */
-                        ext4_fsblk_t ordered = jbd_journal_next_data(fs, physical);
-                        ext4_fsblk_t cached = ext4_bcache_next_lba(fs->bdev->bc, physical);
                         disk_until = physical + mapped;
-                        if (ordered < disk_until) disk_until = ordered;
-                        if (cached < disk_until) disk_until = cached;
+                        if (!immutable) {
+                            ext4_fsblk_t ordered = jbd_journal_next_data(fs, physical);
+                            ext4_fsblk_t cached = ext4_bcache_next_lba(fs->bdev->bc, physical);
+                            if (ordered < disk_until) disk_until = ordered;
+                            if (cached < disk_until) disk_until = cached;
+                        }
                     }
                     if (physical < disk_until) {
                         size_t full_blocks = (limits[i] - planned) / block_size;
@@ -6008,7 +6024,8 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                 if (parts == capacity) {
                     /* 片段已满时仍可扩展最后一个设备区间。空输出只查询当前
                      * 版本，不能把未接纳片段提前复制进调用者。 */
-                    if (!extend || (!disk_only && ext4_copy_pending_data(fs->bdev, physical, skip, NULL, 0))) {
+                    if (!extend || (!immutable && !disk_only &&
+                        ext4_copy_pending_data(fs->bdev, physical, skip, NULL, 0))) {
                         hit_capacity = true;
                         break;
                     }
@@ -6023,7 +6040,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
                 if (!physical) memset(out, 0, length);
                 else if (!aligned)
                     fragments[part].error = ext4_read_pending_data(fs->bdev, physical, skip, out, length);
-                else if (disk_only || !ext4_copy_pending_data(fs->bdev, physical, skip, out, length)) {
+                else if (immutable || disk_only || !ext4_copy_pending_data(fs->bdev, physical, skip, out, length)) {
                     if (extend) {
                         parts--;
                         reads[pending - 1].size += io_length;
@@ -6043,7 +6060,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
         bool detached = (flags & EXT4_PREAD_DETACH_LAST) && owns_mount &&
             pending && i == count && !hit_capacity;
         if (detached) {
-            if (ref.inode) result = ext4_fs_put_inode_ref(&ref);
+            if (ref.inode && !immutable) result = ext4_fs_put_inode_ref(&ref);
             EXT4_MP_UNLOCK(file->mp);
             owns_mount = false;
         }
@@ -6083,7 +6100,7 @@ static __attribute__((noinline)) int ext4_fpread_planned(const ext4_file *file,
         if (!more) break;
     }
 Put:
-    if (ref.inode) { int r = ext4_fs_put_inode_ref(&ref); if (!result) result = r; }
+    if (ref.inode && !immutable) { int r = ext4_fs_put_inode_ref(&ref); if (!result) result = r; }
 Failed:
     for (unsigned i = 0; i < count; i++) {
         if (progress && (progress->completion_emitted & (UINT32_C(1) << i))) continue;
@@ -6098,7 +6115,8 @@ Failed:
  * entry owns its descriptors until the common executor has drained DMA. */
 #define EXT4_SCALAR_READ(capacity) \
 static __attribute__((noinline)) int ext4_fpread_scalar##capacity(const ext4_file *file, \
-    struct file_read_span *span, uint64_t size_limit, unsigned flags) \
+    struct file_read_span *span, uint64_t size_limit, unsigned flags, \
+    const struct ext4_open_inode_snapshot *snapshot) \
 { \
     size_t limit; \
     struct file_read_fragment fragments[capacity]; \
@@ -6106,7 +6124,7 @@ static __attribute__((noinline)) int ext4_fpread_scalar##capacity(const ext4_fil
     unsigned owners[capacity]; \
     int mapping_error; \
     const struct ext4_file_read_plan plan = { \
-        &limit, fragments, reads, owners, &mapping_error, capacity, NULL, NULL, 0 \
+        &limit, fragments, reads, owners, &mapping_error, capacity, NULL, NULL, 0, snapshot \
     }; \
     return ext4_fpread_planned(file, span, 1, &plan, size_limit, flags); \
 }
@@ -6116,9 +6134,10 @@ EXT4_SCALAR_READ(4)
 EXT4_SCALAR_READ(8)
 #undef EXT4_SCALAR_READ
 
-int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+static int ext4_fpread_batch_plan(const ext4_file *file, struct file_read_span *spans, unsigned count,
     struct file_read_workspace *work, uint64_t size_limit, const struct file_read_completion *completion,
-    unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch)
+    unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch,
+    const struct ext4_open_inode_snapshot *snapshot)
 {
     if (!file || !file->mp || count > EXT4_BLOCK_BATCH_MAX || (count && !spans)) return EINVAL;
     for (unsigned i = 0; i < count; i++) { spans[i].completed = 0; spans[i].error = EINVAL; }
@@ -6165,7 +6184,7 @@ int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans
         }
         const struct ext4_file_read_plan plan = {
             work->limits, work->fragments, work->reads, work->owners,
-            work->mapping_errors, EXT4_BLOCK_BATCH_MAX, progress, cache, epoch
+            work->mapping_errors, EXT4_BLOCK_BATCH_MAX, progress, cache, epoch, snapshot
         };
         return ext4_fpread_planned(file, spans, count, &plan, size_limit, flags);
     }
@@ -6173,17 +6192,31 @@ int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans
     uint64_t blocks = spans[0].size / bs;
     if (blocks < 8)
         blocks += (spans[0].offset % bs + spans[0].size % bs + bs - 1) / bs;
-    if (blocks <= 1) return ext4_fpread_scalar1(file, spans, size_limit, flags);
-    if (blocks <= 2) return ext4_fpread_scalar2(file, spans, size_limit, flags);
-    if (blocks <= 4) return ext4_fpread_scalar4(file, spans, size_limit, flags);
-    return ext4_fpread_scalar8(file, spans, size_limit, flags);
+    if (blocks <= 1) return ext4_fpread_scalar1(file, spans, size_limit, flags, snapshot);
+    if (blocks <= 2) return ext4_fpread_scalar2(file, spans, size_limit, flags, snapshot);
+    if (blocks <= 4) return ext4_fpread_scalar4(file, spans, size_limit, flags, snapshot);
+    return ext4_fpread_scalar8(file, spans, size_limit, flags, snapshot);
+}
+
+int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+    struct file_read_workspace *work, uint64_t size_limit, const struct file_read_completion *completion,
+    unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch)
+{
+    return ext4_fpread_batch_plan(file, spans, count, work, size_limit, completion, flags, cache, epoch, NULL);
+}
+
+int ext4_fpread_snapshot_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+    struct file_read_workspace *work, uint64_t size_limit, const struct file_read_completion *completion,
+    unsigned flags, const struct ext4_open_inode_snapshot *snapshot)
+{
+    return ext4_fpread_batch_plan(file, spans, count, work, size_limit, completion, flags, NULL, 0, snapshot);
 }
 
 int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
     struct file_read_workspace *work, uint64_t size_limit,
     const struct file_read_completion *completion, unsigned flags)
 {
-    return ext4_fpread_cached_batch(file, spans, count, work, size_limit, completion, flags, NULL, 0);
+    return ext4_fpread_batch_plan(file, spans, count, work, size_limit, completion, flags, NULL, 0, NULL);
 }
 
 /* Direct writes borrow the input until device completion. A private journaled
@@ -8441,7 +8474,7 @@ int ext4_chrdev_open_file(ext4_file *file, const char *path)
 }
 
 static int fopen_inode(ext4_file *file, const char *mount_point, uint32_t inode_number,
-    struct ext4_inode *initial, const uint32_t *generation)
+    struct ext4_inode *initial, const uint32_t *generation, struct ext4_open_inode_snapshot *snapshot)
 {
     struct ext4_mountpoint *mp = ext4_get_mount(mount_point);
     struct ext4_inode_ref ref;
@@ -8475,6 +8508,12 @@ static int fopen_inode(ext4_file *file, const char *mount_point, uint32_t inode_
         file->fsize = ext4_inode_get_size(ext4_fs_super(&mp->fs), ref.inode);
         file->fmax = ext4_inode_max_size(&mp->fs, ref.inode);
         if (initial) copy_inode_snapshot(&ref,initial);
+        if (snapshot) {
+            snapshot->no_xattrs = !ext4_current_operation(&mp->fs) && ext4_xattr_empty(&ref);
+            snapshot->readonly_epoch = mp->fs.read_only && !mp->fs.jbd_journal &&
+                ext4_inode_is_type(sb, ref.inode, EXT4_INODE_MODE_FILE) &&
+                file->fsize <= file->fmax ? mp->readonly_epoch : 0;
+        }
         result = ext4_fs_put_inode_ref(&ref);
     }
 unlock:
@@ -8484,11 +8523,17 @@ unlock:
 
 int ext4_fopen_inode(ext4_file *file, const char *mount, uint32_t inode,
     struct ext4_inode *initial)
-{ return fopen_inode(file, mount, inode, initial, NULL); }
+{ return fopen_inode(file, mount, inode, initial, NULL, NULL); }
+
+int ext4_fopen_inode_snapshot(ext4_file *file, const char *mount, uint32_t inode,
+    struct ext4_open_inode_snapshot *snapshot)
+{
+    return fopen_inode(file, mount, inode, &snapshot->inode, NULL, snapshot);
+}
 
 int ext4_fopen_handle(ext4_file *file, const char *mount, uint32_t inode,
     uint32_t generation, struct ext4_inode *initial)
-{ return fopen_inode(file, mount, inode, initial, &generation); }
+{ return fopen_inode(file, mount, inode, initial, &generation, NULL); }
 
 static int lookup_child(struct ext4_mountpoint *mp, uint32_t parent_inode,
                       const char *name, uint32_t name_length,

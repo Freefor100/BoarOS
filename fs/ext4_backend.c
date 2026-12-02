@@ -2525,7 +2525,8 @@ static int ext4_backend_open_inode(struct kernel_vfs_mount *mount,
     struct kernel_vfs_node *node;
     enum kernel_heap_status heap_status;
     uint32_t mode;
-    struct ext4_inode initial;
+    struct ext4_inode inspected;
+    struct ext4_inode *initial=&inspected;
     int result;
 
     if (mount == 0 || mount->state != VFS_MOUNT_STATE_LIVE ||
@@ -2556,10 +2557,20 @@ static int ext4_backend_open_inode(struct kernel_vfs_mount *mount,
     node->instance=&adapter->instance;
     node->backend_data = &((struct lwext4_node *)node)->file;
     if (path == 0) {
-        result = generation ?
-            ext4_fopen_handle(lwext4_node_file(node), adapter->mount_point,
-                inode_number, *generation, &initial) :
-            ext4_fopen_inode(lwext4_node_file(node), adapter->mount_point, inode_number, &initial);
+        if (generation)
+            result=ext4_fopen_handle(lwext4_node_file(node),adapter->mount_point,
+                inode_number,*generation,initial);
+        else {
+#if BOAROS_MAX_CPUS == 1
+            struct lwext4_node *live=(struct lwext4_node *)node;
+            result=ext4_fopen_inode_snapshot(lwext4_node_file(node),adapter->mount_point,
+                inode_number,&live->open_snapshot);
+            initial=&live->open_snapshot.inode;
+            if (live->open_snapshot.no_xattrs) live->access_acl_absent_epoch=1;
+#else
+            result=ext4_fopen_inode(lwext4_node_file(node),adapter->mount_point,inode_number,initial);
+#endif
+        }
         if (result != EOK) {
             if (result == EIO || result == EUCLEAN) report_ext4_error(adapter, result, 0, 0);
             kernel_heap_release(adapter->instance.heap, node);
@@ -2596,27 +2607,27 @@ static int ext4_backend_open_inode(struct kernel_vfs_mount *mount,
     node->inode = lwext4_node_file(node)->inode;
     node->max_size = lwext4_node_file(node)->fmax;
     node->size = ext4_fsize(lwext4_node_file(node));
-    if (path) result=ext4_fraw_inode_fill(lwext4_node_file(node),&initial);
-    node->mode=ext4_inode_get_mode(&adapter->device.fs->sb,&initial);
-    ((struct lwext4_node *)node)->generation = ext4_inode_get_generation(&initial);
+    if (path) result=ext4_fraw_inode_fill(lwext4_node_file(node),initial);
+    node->mode=ext4_inode_get_mode(&adapter->device.fs->sb,initial);
+    ((struct lwext4_node *)node)->generation = ext4_inode_get_generation(initial);
     if (!result && !valid_disk_inode_type(node->mode)) {
         report_ext4_error(adapter, EUCLEAN, node->inode, ((struct lwext4_node *)node)->generation);
         result = EUCLEAN;
     }
-    node->uid=ext4_inode_get_uid(&initial);node->gid=ext4_inode_get_gid(&initial);
-    node->attributes=ext4_inode_get_flags(&initial)&KERNEL_VFS_INODE_ATTRIBUTES;
+    node->uid=ext4_inode_get_uid(initial);node->gid=ext4_inode_get_gid(initial);
+    node->attributes=ext4_inode_get_flags(initial)&KERNEL_VFS_INODE_ATTRIBUTES;
     if (!result) {
         node->detached_read = adapter->device.fs->jbd_journal &&
             (node->mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
-            ext4_inode_has_flag(&initial,EXT4_INODE_FLAG_EXTENTS);
-        initialize_times(node,adapter,&initial);
+            ext4_inode_has_flag(initial,EXT4_INODE_FLAG_EXTENTS);
+        initialize_times(node,adapter,initial);
         /* An inline link's target is already in the validated inode snapshot.
          * The live inode owns these immutable bytes across rename and unlink. */
         if ((node->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFLNK &&
-            node->size < sizeof(initial.blocks) &&
-            !ext4_inode_get_blocks_count(&adapter->device.fs->sb, &initial)) {
+            node->size < sizeof(initial->blocks) &&
+            !ext4_inode_get_blocks_count(&adapter->device.fs->sb, initial)) {
             struct lwext4_node *owner = (struct lwext4_node *)node;
-            memcpy(owner->inline_link, initial.blocks, node->size);
+            memcpy(owner->inline_link, initial->blocks, node->size);
             owner->inline_link_length = node->size;
         }
     }
@@ -3637,10 +3648,14 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
         (read_loan && !adapter->locks.resource_acquire ? EXT4_PREAD_DETACH_LAST : 0);
     int result;
 #if BOAROS_MAX_CPUS == 1
+    struct lwext4_node *live=(struct lwext4_node *)node;
     uint64_t epoch;
-    if ((flags & EXT4_PREAD_DETACH_LAST) && !kernel_file_mapping_epoch(node, &epoch))
+    if (live->open_snapshot.readonly_epoch && adapter->instance.read_only)
+        result=ext4_fpread_snapshot_batch(lwext4_node_file(node),spans,count,workspace,progress.size,
+            completion?&forward:NULL,flags,&live->open_snapshot);
+    else if ((flags & EXT4_PREAD_DETACH_LAST) && !kernel_file_mapping_epoch(node, &epoch))
         result = ext4_fpread_cached_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
-            completion ? &forward : NULL, flags, &((struct lwext4_node *)node)->read_extents, epoch);
+            completion ? &forward : NULL, flags, &live->read_extents, epoch);
     else
 #endif
         result = ext4_fpread_batch(lwext4_node_file(node), spans, count, workspace, progress.size,

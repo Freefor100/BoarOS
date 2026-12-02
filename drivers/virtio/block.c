@@ -1922,6 +1922,8 @@ static enum kernel_block_status virtio_block_write_batch_prio(void *context, uin
     const struct kernel_block_span *spans, size_t count, enum kernel_block_priority priority)
 { return transfer_batch(context, base_bytes, spans, NULL, count, NULL, NULL, NULL, NULL, 0, priority); }
 
+enum { VIRTIO_BLOCK_INLINE_READ_SPANS = 4 };
+
 static enum kernel_block_status read_direct_segments(struct virtio_block_device *device,
     uint64_t offset, const struct virtio_descriptor *segments, unsigned count)
 {
@@ -1931,14 +1933,28 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
         KERNEL_IRQ_LOCK_SCOPE(guard,&device->metadata);
         /* The admission, slot and descriptors can be claimed together.
          * Waiting for the device drops metadata protection before parking. */
-        uint16_t indices[4];
-        uint64_t mask=choose_direct_descriptors(device,count,indices);
+        uint16_t indices[VIRTIO_BLOCK_INLINE_READ_SPANS+2];
+        bool indirect=count>2 && count<=device->max_indirect_segments;
+        uint64_t mask=indirect ? free_descriptor_mask(device) :
+            choose_direct_descriptors(device,count,indices);
         if (mask && admission_available(device, BLOCK_CALL_READ)) {
             struct block_request *request = try_reserve_request(device, KERNEL_BLOCK_PRIO_HIGH);
             if (request) {
                 COST_SCOPE(device_cost, OPERATION_TICKS);
                 start_call_locked(device, BLOCK_CALL_READ);
-                publish_direct_chain(device,request,VIRTIO_BLOCK_REQUEST_IN,sector,segments,count,0,indices,mask);
+                if (indirect) {
+                    uint64_t address;
+                    struct virtio_descriptor *table=request_indirect_table(device,request,&address);
+                    uint32_t length=0;
+                    for (unsigned i=0;i<count;i++) {
+                        table[i+1]=segments[i];
+                        length+=segments[i].length;
+                    }
+                    finish_indirect_table(device,request,table,count);
+                    publish_indirect(device,request,VIRTIO_BLOCK_REQUEST_IN,sector,address,count+2,length,0);
+                } else {
+                    publish_direct_chain(device,request,VIRTIO_BLOCK_REQUEST_IN,sector,segments,count,0,indices,mask);
+                }
                 if (virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK)
                     __builtin_trap();
                 enum kernel_block_status result=wait_request_locked(device,request,&guard);
@@ -1964,16 +1980,18 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
 static unsigned single_read_request(struct virtio_block_device *device,
     const struct block_read_span *spans, size_t count, struct virtio_descriptor *segments)
 {
-    if (!count || count > 2 || spans[0].offset % VIRTIO_BLOCK_SECTOR_SIZE) return 0;
+    if (!count || count > VIRTIO_BLOCK_INLINE_READ_SPANS ||
+        spans[0].offset % VIRTIO_BLOCK_SECTOR_SIZE) return 0;
     uint64_t offset = spans[0].offset;
     uint32_t total = 0;
-    unsigned used = 0;
+    unsigned used = 0, limit=device->max_segments;
+    if (limit>VIRTIO_BLOCK_INLINE_READ_SPANS) limit=VIRTIO_BLOCK_INLINE_READ_SPANS;
     for (size_t i = 0; i < count; i++) {
         const struct block_read_span *span = &spans[i];
         if (span->offset != offset || !span->size || span->size % VIRTIO_BLOCK_SECTOR_SIZE ||
             span->size > VIRTIO_BLOCK_TRANSFER_BYTES - total || span->size > device->max_segment_size ||
-            append_dma_segment(device, segments, &used, device->max_segments < 2 ? 1 : 2,
-                span->buffer, (uint32_t)span->size, VIRTQ_DESC_WRITE) != span->size) return 0;
+            append_dma_segment(device, segments, &used, limit, span->buffer,
+                (uint32_t)span->size, VIRTQ_DESC_NEXT | VIRTQ_DESC_WRITE) != span->size) return 0;
         total += span->size;
         offset += span->size;
     }
@@ -1984,7 +2002,7 @@ static enum kernel_block_status virtio_block_read_batch(void *context,
     struct block_read_span *spans, size_t count, const struct block_read_completion *completion)
 {
     struct virtio_block_device *device=context;
-    struct virtio_descriptor segments[2];
+    struct virtio_descriptor segments[VIRTIO_BLOCK_INLINE_READ_SPANS];
     unsigned used = single_read_request(device, spans, count, segments);
     /* Adjacent disk spans that fit one request complete together. Their
      * original boundaries still determine how much each caller receives. */

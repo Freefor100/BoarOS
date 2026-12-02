@@ -71,6 +71,7 @@ struct lwext4_node {
     ext4_file file;
 #if BOAROS_MAX_CPUS == 1
     struct ext4_read_extent_cache read_extents;
+    struct ext4_open_inode_snapshot open_snapshot;
 #endif
     struct ext4_timestamp times[3];
     int64_t relatime_due;

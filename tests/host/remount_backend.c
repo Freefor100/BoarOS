@@ -158,6 +158,13 @@ int main(int argc,char **argv)
     assert(!kernel_vfs_remount(root,1|2|4,NULL) && adapter->instance.read_only && adapter->device.fs->read_only);
     assert(!adapter->device.fs->jbd_journal && !adapter->instance.writeback.domain && adapter->journal_started);
     assert(!kernel_vfs_pread(&reader,0,bytes,6,&done,NULL)&&done==6&&!memcmp(bytes,"stable",6));
+    ext4_file raw={0};
+    struct ext4_open_inode_snapshot readonly={0};
+    assert(!ext4_fopen_inode_snapshot(&raw,adapter->mount_point,
+        kernel_vfs_file_inode(&reader),&readonly) && readonly.readonly_epoch && readonly.no_xattrs);
+    struct file_read_span span={0,bytes,6,0,0};
+    assert(!ext4_fpread_snapshot_batch(&raw,&span,1,NULL,UINT64_MAX,NULL,0,&readonly) &&
+        span.completed==6 && !memcmp(bytes,"stable",6));
     assert(!kernel_vfs_remount(root,0,NULL) && !adapter->instance.read_only && !adapter->device.fs->read_only);
     uint64_t observed=kernel_vfs_error_sequence(&reader);
     assert(!kernel_vfs_sync(&reader,0,&observed));
@@ -166,8 +173,14 @@ int main(int argc,char **argv)
     assert(!kernel_vfs_ftruncate(&writer,4096));
     assert(!kernel_vfs_fallocate(&writer,0,0,8192));
     assert(!kernel_vfs_close(&reader));
-    assert(!kernel_vfs_pwrite(&writer,0,"STABLE",6,&done)&&done==6 && !kernel_vfs_close(&writer));
-    assert(!kernel_vfs_remount(root,1,NULL) && !kernel_vfs_remount(root,0,NULL));
+    assert(!kernel_vfs_pwrite(&writer,0,"STABLE",6,&done)&&done==6);
+    assert(!kernel_vfs_pwrite(&writer,4096,"new-tail",8,&done)&&done==8 && !kernel_vfs_close(&writer));
+    assert(!kernel_vfs_remount(root,1,NULL));
+    span=(struct file_read_span){4096,bytes,sizeof(bytes),0,0};
+    assert(!ext4_fpread_snapshot_batch(&raw,&span,1,NULL,UINT64_MAX,NULL,0,&readonly) &&
+        span.completed==sizeof(bytes) && !memcmp(bytes,"new-tail",sizeof(bytes)));
+    assert(!ext4_fclose(&raw) && !kernel_vfs_remount(root,0,NULL));
+    puts("PASS read-only inode snapshot invalidated across writable remount");
 Unmount:
     assert(!kernel_vfs_path_release(&root) && !kernel_vfs_unmount(&mount));
     assert(!kernel_page_cache_destroy(&cache) && !kernel_block_unregister(&disk));
