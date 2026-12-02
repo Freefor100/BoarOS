@@ -795,6 +795,23 @@ static void ordinary_pull(void)
         assert(!local_run_required && !cpus[0].runqueue.count && !tasks[0].ready_cpu &&
                tasks[0].cpu==active && tasks[0].wait.on_cpu && active->current==&tasks[0]);
     }
+    reset_two_queues();active=&cpus[1];
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        setup_task(0,3,0);
+        assert_ready_owner(&tasks[0],&cpus[1]);
+    }
+    active=&cpus[0];
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        setup_task(1,1,0);
+    }
+    unsigned remote_locks=accounting_cpu1_locks;
+    struct kernel_task *next;
+    uint64_t deadline;
+    assert(scheduler_select_local(0,0,0,&next,&deadline) && next==&tasks[1]);
+    assert(accounting_cpu1_locks==remote_locks);
+    assert_ready_owner(&tasks[0],&cpus[1]);
     puts("PASS ordinary steal transfers execution directly under source/destination runqueue locks");
 }
 

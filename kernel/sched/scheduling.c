@@ -1411,6 +1411,12 @@ static int remote_rt_ready(const struct kernel_cpu *cpu)
     return cpu->remote_rt_ready!=0;
 }
 
+static int pull_destination_state(struct kernel_cpu *cpu, struct kernel_task *current, int blocked)
+{
+    if (!local_queue_eligible(cpu,current,blocked) || remote_rt_ready(cpu)) return -1;
+    return !cpu->runqueue.count && !(blocked && current->wait.ready_pending);
+}
+
 /* 空闲核只借实际来源和目标两把队列锁。来源选中前旧栈必已归还；
  * 领取时一次完成摘除、CPU归属发布和执行权转交。RT由共同策略仲裁。 */
 static __attribute__((noinline)) int try_pull_ordinary(struct kernel_cpu *cpu,
@@ -1422,12 +1428,24 @@ static __attribute__((noinline)) int try_pull_ordinary(struct kernel_cpu *cpu,
         struct kernel_task *next=0;
         {
             struct kernel_raw_lock *one=kernel_run_lock(cpu),*two=kernel_run_lock(source);
-            if (cpu->logical_id>source->logical_id) { one=two; two=kernel_run_lock(cpu); }
+            bool source_first=cpu->logical_id>source->logical_id;
+            if (source_first) { one=two; two=kernel_run_lock(cpu); }
             KERNEL_RAW_SCOPE(first,one);
+            /* The first lock can already rule out this transfer. Keep an
+             * eligible source node stable while acquiring the destination. */
+            struct kernel_sched_node *node=NULL;
+            if (source_first) {
+                node=kernel_sched_fair_pick_cpu(&source->runqueue,cpu->logical_id);
+                if (!node) continue;
+            } else {
+                int state=pull_destination_state(cpu,current,blocked);
+                if (state<=0) return state;
+            }
             KERNEL_RAW_SCOPE(second,two);
-            if (!local_queue_eligible(cpu,current,blocked) || remote_rt_ready(cpu)) return -1;
-            if (cpu->runqueue.count || (blocked && current->wait.ready_pending)) return 0;
-            struct kernel_sched_node *node=kernel_sched_fair_pick_cpu(&source->runqueue,cpu->logical_id);
+            if (source_first) {
+                int state=pull_destination_state(cpu,current,blocked);
+                if (state<=0) return state;
+            } else node=kernel_sched_fair_pick_cpu(&source->runqueue,cpu->logical_id);
             if (node) {
                 next=node->owner;
                 if (!scheduler_local_task(next,cpu)) return -1;

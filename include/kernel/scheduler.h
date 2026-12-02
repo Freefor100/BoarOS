@@ -207,6 +207,8 @@ struct kernel_wait_node {
  * close停止新登记，destroy在注册/游标/回调借用未归零时返回BUSY并保留owner。 */
 struct kernel_wait_queue {
     uint32_t initialized;
+    /* Nonzero only for a known singleton with immutable poll interest. */
+    uint32_t single_poll_interest;
     struct kernel_wait_node *head;
     struct kernel_wait_node *tail;
     uint64_t sequence;

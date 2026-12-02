@@ -19,6 +19,7 @@
 #include <arch/uaccess.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
+#include <kernel/irq.h>
 #include <kernel/fs_context.h>
 #include <kernel/files.h>
 #include <kernel/vfs.h>
@@ -1971,11 +1972,10 @@ static struct socket_packet *unix_stream_take_spare(struct kernel_socket *sender
     uint32_t allocation)
 {
     unsigned index = unix_stream_spare_index(allocation);
-    struct socket_packet *packet = sender->unix_stream_spares[index];
-    if (packet) {
-        sender->unix_stream_spares[index] = NULL;
-        unix_stream_spare_count--;
-    }
+    struct socket_packet **slot = &sender->unix_stream_spares[index];
+    struct socket_packet *packet = __atomic_load_n(slot,__ATOMIC_RELAXED)
+        ? __atomic_exchange_n(slot,NULL,__ATOMIC_ACQUIRE) : NULL;
+    if (packet) unix_stream_spare_count--;
     return packet;
 }
 
@@ -1985,10 +1985,10 @@ static int unix_stream_keep_spare(struct kernel_socket *sender, struct socket_pa
         unix_stream_spare_count == UNIX_STREAM_SPARE_LIMIT)
         return 0;
     unsigned index = unix_stream_spare_index(packet->send_charge);
-    if (sender->unix_stream_spares[index]) return 0;
+    if (__atomic_load_n(&sender->unix_stream_spares[index],__ATOMIC_RELAXED)) return 0;
     packet->unix_sender = NULL;
-    sender->unix_stream_spares[index] = packet;
     unix_stream_spare_count++;
+    __atomic_store_n(&sender->unix_stream_spares[index],packet,__ATOMIC_RELEASE);
     return 1;
 }
 
@@ -6177,6 +6177,21 @@ static int unix_filter_read(void *object,int64_t offset,void *buffer,uint32_t le
     if(offset<0 || (uint64_t)offset+length>packet->length)return -1;
     __builtin_memcpy(buffer,packet->data+offset,length);return 0;
 }
+
+static void unix_queue_packet(struct kernel_socket *sender,struct kernel_socket *peer,
+    struct socket_packet *packet,uint32_t charge)
+{
+    unix_publish_owner(sender,packet,charge);
+    if(peer->packets_tail)peer->packets_tail->next=packet;else peer->packets_head=packet;
+    peer->packets_tail=packet;
+    uint32_t payload=packet->length ? packet->length : 1U;
+    if(peer->rx_bytes>UINT32_MAX-payload)__builtin_trap();
+    peer->rx_bytes+=payload;
+    if (peer->type==SOCKET_STREAM) unix_stream_ready(peer,KERNEL_POLLIN|KERNEL_POLLRDNORM);
+    else wake_socket(peer);
+    socket_async(peer,KERNEL_ASYNC_POLL_IN);
+}
+
 static __attribute__((noinline)) int unix_publish_packet(
     struct kernel_socket_write_request *request,uint32_t count,struct kernel_socket_control **control)
 {
@@ -6203,19 +6218,60 @@ static __attribute__((noinline)) int unix_publish_packet(
             packet->control=*control;*control=NULL;
             if(packet->control->count)control_queue(packet->control,peer,packet);
         }
-        unix_publish_owner(request->socket,packet,charge);
-        if(peer->packets_tail)peer->packets_tail->next=packet;else peer->packets_head=packet;
-        peer->packets_tail=packet;
-        uint32_t payload=packet->length ? packet->length : 1U;
-        if(peer->rx_bytes>UINT32_MAX-payload)__builtin_trap();
-        peer->rx_bytes+=payload;request->packet=0;
-        if (peer->type==SOCKET_STREAM) unix_stream_ready(peer,KERNEL_POLLIN|KERNEL_POLLRDNORM);
-        else wake_socket(peer);
-        socket_async(peer,KERNEL_ASYNC_POLL_IN);result=(int)count;
+        unix_queue_packet(request->socket,peer,packet,charge);
+        request->packet=NULL;
+        result=(int)count;
         /* 发布已经归还全部reservation；同一次提交撤销request和peer借用。 */
         if(socket_write_end_locked(request))__builtin_trap();
     }
     return result;}
+
+static __attribute__((noinline)) int unix_stream_send_spare(struct kernel_socket *socket,
+    struct kernel_mm *mm,struct kernel_uaccess_iov_cursor *cursor,const void *buffer,
+    uint32_t count,unsigned index)
+{
+    struct socket_packet *packet;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        struct socket_packet **slot=&socket->unix_stream_spares[index];
+        packet=__atomic_exchange_n(slot,NULL,__ATOMIC_ACQUIRE);
+        if (!packet) return 0;
+        size_t copied=count;
+        uint32_t charge=packet_charge(count);
+        /* The counted spare is now private. An access fault can be resolved by
+         * the regular writer after returning the spare to this sender. */
+        if (buffer) __builtin_memcpy(packet->data,buffer,count);
+        else {
+#if ARCH_UACCESS_NATIVE
+            copied=kernel_copy_from_user_nofault(mm,packet->data,
+                cursor->iov[0].base+cursor->offset,count);
+#else
+            (void)mm;(void)cursor;
+            copied=0;
+#endif
+        }
+        __builtin_memset(packet,0,sizeof(*packet));
+        packet->length=count;
+        SOCKET_STATE(state);
+        struct kernel_socket *peer=socket->peer;
+        if (copied==count && peer && !peer->destroying && !peer->read_closed && !socket->write_closed &&
+            !socket->passcred && !peer->passcred && !peer->listener && charge<=socket->tx_limit/2 &&
+            socket->unix_memory+socket->tx_reserved<socket->tx_limit) {
+            unix_stream_spare_count--;
+            unix_queue_packet(socket,peer,packet,charge);
+            if (!buffer) cursor->offset+=count;
+            return (int)count;
+        }
+        if (!__atomic_load_n(slot,__ATOMIC_RELAXED)) {
+            __atomic_store_n(slot,packet,__ATOMIC_RELEASE);
+            return 0;
+        }
+        unix_stream_spare_count--;
+    }
+    kernel_heap_release(socket->heap,packet);
+    receive_capacity();
+    return 0;
+}
 
 /* The route and broadcast permission precede the IP header length and any
  * user payload access. Recheck under protocol ownership before transmission. */
@@ -6725,6 +6781,19 @@ static int socket_write_packet_source(struct kernel_open_file_description **pin_
     struct kernel_socket_write_request request;
     request.socket=NULL;
     if(user_fault)*user_fault=0;
+    if (!destination && (!message || (!message->control && !message->credentials)) &&
+        count && count<=UNIX_STREAM_SPARE_MAX-sizeof(struct socket_packet) &&
+        (kernel_buffer || (ARCH_UACCESS_NATIVE && cursor && cursor->count==1 && !cursor->index &&
+            cursor->offset<=cursor->iov[0].length && count<=cursor->iov[0].length-cursor->offset))) {
+        struct kernel_socket *socket=kernel_open_file_socket(*pin_owner);
+        if (socket->domain==KERNEL_SOCKET_DOMAIN_UNIX && socket->type==SOCKET_STREAM) {
+            unsigned index=unix_stream_spare_index(packet_charge((uint32_t)count));
+            if (__atomic_load_n(&socket->unix_stream_spares[index],__ATOMIC_RELAXED)) {
+                int sent=unix_stream_send_spare(socket,mm,cursor,kernel_buffer,(uint32_t)count,index);
+                if (sent) return sent;
+            }
+        }
+    }
     int result=kernel_socket_packet_prepare(&request,pin_owner,count,flags,destination,
         kernel_buffer!=NULL,message);
     if(result || !request.socket)return result;

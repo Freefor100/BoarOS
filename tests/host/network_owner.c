@@ -5742,7 +5742,9 @@ static void unix_write_completion_notifications(void)
         CHECK(notifications && !sender->unix_memory && !sender->unix_packets);
         if (type==SOCKET_STREAM) {
             unsigned allocations=heap_allocations;
+            unsigned locks=state_acquires;
             CHECK(write_buffer(sender,"fresh",5,0)==5 && heap_allocations==allocations);
+            CHECK(state_acquires==locks+1 && !sender->active_writes && !sender->tx_reserved);
             struct kernel_open_file_description *peek_pin=(void *)receiver;
             struct kernel_socket_message message={.flags=KERNEL_SOCKET_MSG_PEEK};
             struct kernel_socket_read_request peek={0};

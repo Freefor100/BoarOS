@@ -142,6 +142,10 @@ void kernel_wait_node_add_locked(struct kernel_wait_queue *queue, struct kernel_
     if (queue->tail) queue->tail->next = node;
     else queue->head = node;
     queue->tail = node;
+    if (!registrations && node->readiness_mask && !node->callback)
+        __atomic_store_n(&queue->single_poll_interest,node->readiness_mask,__ATOMIC_RELEASE);
+    else if (registrations==1 && queue->single_poll_interest)
+        __atomic_store_n(&queue->single_poll_interest,0,__ATOMIC_RELEASE);
     __atomic_store_n(&queue->registrations,registrations+1,__ATOMIC_RELEASE);
 }
 void kernel_wait_node_remove_locked(struct kernel_wait_node *node)
@@ -164,6 +168,8 @@ void kernel_wait_node_remove_locked(struct kernel_wait_node *node)
     node->previous=node->next=0;
     if (!kernel_wait_node_references(node)) node->borrow_owner=0;
     publish_queue(node,0);
+    if (registrations==1 && queue->single_poll_interest)
+        __atomic_store_n(&queue->single_poll_interest,0,__ATOMIC_RELEASE);
     __atomic_store_n(&queue->registrations,registrations-1,__ATOMIC_RELEASE);
 }
 void kernel_wait_queue_remove(struct kernel_wait_node *node)
@@ -567,6 +573,12 @@ int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
 {
     if (!queue || queue->initialized != KERNEL_WAIT_QUEUE_INITIALIZED) __builtin_trap();
     if (!kernel_wait_queue_registrations(queue)) return 0;
+    if (event) {
+        /* A poll registration takes the producer's condition lock or checks
+         * readiness after linking. Mutable callback interests use the cursor. */
+        uint32_t interest=__atomic_load_n(&queue->single_poll_interest,__ATOMIC_ACQUIRE);
+        if (interest && !(interest&event)) return 0;
+    }
     KERNEL_IRQ_LOCK_SCOPE(guard, &queue->lock);
     struct kernel_wait_node *node = queue->head;
     if (node && node == queue->tail && node->task && node->generation &&

@@ -933,15 +933,28 @@ static void singleton_notification(void)
         uint64_t deadline = committed ? 0 : 123;
         assert(!kernel_wait_prepare_poll(&queue, deadline, 1, &token));
         assert(task.wait.deadline == deadline && task.node.queue == &queue);
+        measured_wake_queue = &queue;
+        wake_queue_acquisitions = 0;
         assert(!kernel_wait_notification_prepare(&queue, &notification, 2));
+        assert(!wake_queue_acquisitions);
         assert(!queue.borrows && !kernel_wait_record_borrows(&task.wait));
+        if (!committed) {
+            unsigned calls=0;
+            struct kernel_wait_node callback;
+            kernel_wait_node_init_callback(&callback,event_callback,&calls);
+            callback.readiness_mask=2;
+            kernel_wait_queue_add(&queue,&callback);
+            assert(kernel_wait_notification_prepare(&queue,&notification,2) && !notification.direct);
+            kernel_wait_notification_wake(&notification);
+            assert(calls==1 && kernel_wait_record_phase(&task.wait)==KERNEL_WAIT_PREPARED);
+            assert(!kernel_wait_node_remove_sync(&callback));
+        }
         if (committed) {
             kernel_wait_backend_commit(&task, 0, 1);
             kernel_wait_record_transition(&task.wait, token.generation,
                 KERNEL_WAIT_COMMITTED, KERNEL_WAIT_WOKEN);
             task.wait.on_cpu = 0;
         }
-        measured_wake_queue = &queue;
         wake_queue_acquisitions = 0;
         assert(kernel_wait_notification_prepare(&queue, &notification, 1));
         assert(wake_queue_acquisitions == 1 && notification.direct &&
