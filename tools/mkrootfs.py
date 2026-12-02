@@ -46,7 +46,10 @@ def build_image(arch, output):
         (root / "bin/busybox").symlink_to("../init")
         for applet in ("sh", "cat", "ls", "uname", "mount", "umount", "ps", "poweroff"):
             (root / "bin" / applet).symlink_to("busybox")
-        (root / "etc/inittab").write_text("ttyS0::askfirst:-/bin/sh\n")
+        (root / "etc/inittab").write_text(
+            "::sysinit:/bin/mount -t proc proc /proc\n"
+            "ttyS0::askfirst:-/bin/sh\n"
+        )
 
         image = work / "root.img"
         with image.open("wb") as disk:
