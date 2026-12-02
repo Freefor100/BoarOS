@@ -175,6 +175,7 @@ enum kernel_page_cache_fault_window {
     KERNEL_PAGE_CACHE_FAULT_SINGLE,
     KERNEL_PAGE_CACHE_FAULT_READ_AHEAD,
     KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD,
+    KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD,
 };
 enum kernel_page_cache_status kernel_page_cache_get_for_fault(
     struct kernel_page_cache *,const struct kernel_vfs_file *,uint64_t,
@@ -225,7 +226,7 @@ bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *, uint64_t p
 /* Borrow only the demand page. Optional neighbours share its disk submission. */
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t,
-    struct kernel_page_cache_read_page *);
+    struct kernel_page_cache_read_page *, bool initial);
 #endif
 void kernel_page_cache_put_batch(
     struct kernel_page_cache *cache,

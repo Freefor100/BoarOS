@@ -1059,9 +1059,13 @@ void kernel_vfs_mount_initialize(struct kernel_vfs_mount *mount)
     uint64_t pages=physical_page_total(instance->heap->page_allocator);
     KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
     if (!instance->backend_mount.private_data) {
-        /* Keep the entry budget comparable across hardware page sizes. */
+        /* Retaining a name can keep its inode live. Leave the first 128 MiB
+         * on the compact budget so names do not displace file data there. */
+        const uint64_t reserve=(128U*1024U*1024U)/BOAROS_PAGE_SIZE;
         size_t limit=pages/(UINT64_C(1048576)/BOAROS_PAGE_SIZE);
-        instance->dentry_cache_limit=limit<16 ? 16 : limit>8192 ? 8192 : limit;
+        if (pages>reserve)
+            limit+=(pages-reserve)/(UINT64_C(32768)/BOAROS_PAGE_SIZE);
+        instance->dentry_cache_limit=limit<16 ? 16 : limit>32768 ? 32768 : limit;
         instance->backend_mount.private_data=instance;
         instance->backend_mount.id=mount->id;
         instance->device_id=mount->id;
@@ -3562,6 +3566,17 @@ static int resolve_object(struct kernel_vfs_path *start,
         if (component_length > 255U) {
             result = -KERNEL_ENAMETOOLONG;
             goto Finish;
+        }
+        if (component_length==1U && !trailing_only && pending[begin]=='.') {
+            if ((current->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) {
+                result=-KERNEL_ENOTDIR;
+                goto Finish;
+            }
+            result=inode_permission(current->file.private_data,KERNEL_VFS_MAY_EXEC,1,false);
+            if (result) goto Finish;
+            /* The walk already owns this directory. Keep its anchor so
+             * the next component can still use the cached prefix. */
+            continue;
         }
         if (borrowed && pending==path && walk->cached_prefix && suffix && !trailing_only) {
             struct path_component_span part={.begin=begin,.end=end,.next=cursor,

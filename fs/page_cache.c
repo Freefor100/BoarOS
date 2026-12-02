@@ -3930,6 +3930,8 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
             maximum*=2U;
             if (maximum>KERNEL_PAGE_CACHE_READ_BATCH_MAX)
                 maximum=KERNEL_PAGE_CACHE_READ_BATCH_MAX;
+        } else if (request->read_window==KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD) {
+            if (maximum>4U) maximum=4U;
         }
         CACHE_SCOPE(check,cache);
         uint64_t size=kernel_vfs_node_size(node);
@@ -4097,8 +4099,11 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *cache,const struct kernel_vfs_file *file,uint64_t first,
-    struct kernel_page_cache_read_page *page)
-{ return get_batch(cache,file,first,page,1,0,KERNEL_PAGE_CACHE_FAULT_READ_AHEAD,false); }
+    struct kernel_page_cache_read_page *page,bool initial)
+{
+    int window=initial ? KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD : KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
+    return get_batch(cache,file,first,page,1,0,window,false);
+}
 #endif
 
 static void resize_apply(struct kernel_page_cache_resize *,uint64_t);

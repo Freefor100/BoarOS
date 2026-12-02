@@ -680,12 +680,20 @@ static enum kernel_files_status disk_read(
         enum kernel_page_cache_status loaded;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
         bool forward_ahead = positioned_ahead;
+        /* A short initial read can be the start of a buffered stream.
+         * Small files can share that first transfer with the rest of the
+         * file, within the existing cache admission rules. */
+        bool initial_ahead=advance && !position && remaining<=1024U && end>BOAROS_PAGE_SIZE &&
+            end<=4U*BOAROS_PAGE_SIZE && !no_reuse && backing==&description->file &&
+            cache && kernel_open_file_speculative_read_allowed(description) &&
+            physical_page_total(cache->allocator)>(128U*1024U*1024U)/BOAROS_PAGE_SIZE;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_PAGE_SIZE > 4096
         forward_ahead |= advance && count==1 && backing==&description->file &&
             kernel_open_file_read_forward_window(description,position);
 #endif
-        if (count==1 && forward_ahead)
-            loaded=kernel_page_cache_get_forward_page(cache,backing,position>>BOAROS_PAGE_SHIFT,pages);
+        if (count==1 && (forward_ahead || initial_ahead))
+            loaded=kernel_page_cache_get_forward_page(cache,backing,
+                position>>BOAROS_PAGE_SHIFT,pages,initial_ahead);
         else
 #endif
         loaded = kernel_page_cache_get_batch(
