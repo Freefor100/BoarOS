@@ -2543,6 +2543,58 @@ struct read_pages_progress {
     bool full_pages;
 };
 enum { READ_INDEX_BATCH = 8 };
+#if BOAROS_MAX_CPUS == 1
+struct cache_read_guard {
+    struct kernel_lock_guard lock;
+    uintptr_t interrupts;
+    bool masked;
+};
+
+static inline void cache_read_guard_release(struct cache_read_guard *guard)
+{
+    if (guard->lock.lock) kernel_lock_release(&guard->lock);
+    if (guard->masked) {
+        guard->masked = false;
+        arch_interrupt_restore(guard->interrupts);
+    }
+}
+
+/* With interrupts masked on the only CPU, a reserved grant cannot turn
+ * into an entered critical section. The writer's guard is installed before
+ * acquire returns and removed after its last access to the protected state.
+ * A short cache update can use that gap without changing the grant or queue. */
+static inline bool cache_metadata_entered(const struct kernel_rwlock *lock)
+{
+    if (lock->readers) return true;
+    const struct kernel_io_context *writer = lock->writer;
+    if (writer) {
+        for (const struct kernel_lock_guard *held = writer->locks; held; held = held->previous) {
+            if (held->lock == lock) return true;
+            if (held->lock->rank < lock->rank) break;
+        }
+    }
+    return false;
+}
+
+static inline void cache_read_guard_acquire(struct cache_read_guard *guard,
+    struct kernel_page_cache *cache, bool bounded)
+{
+    struct kernel_mutex *metadata = &cache->record->metadata;
+    if (bounded) {
+        guard->interrupts = arch_interrupt_save();
+        guard->masked = true;
+        if (!cache_metadata_entered(&metadata->lock)) return;
+    }
+    kernel_mutex_lock(metadata, &guard->lock);
+}
+
+#define CACHE_READ_SCOPE(name, cache, bounded) \
+    struct cache_read_guard name __attribute__((cleanup(cache_read_guard_release))) = {0}; \
+    cache_read_guard_acquire(&(name), (cache), (bounded))
+#else
+#define CACHE_READ_SCOPE(name, cache, bounded) CACHE_SCOPE(name, cache)
+#endif
+
 static inline enum kernel_page_cache_status read_page_result(const struct file_read_span *span,
     size_t valid)
 {
@@ -2600,13 +2652,15 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     int clean = 0;
     size_t failed = 0;
     {
-        KERNEL_LOCK_SCOPE(complete);
 #if BOAROS_MAX_CPUS > 1
+        KERNEL_LOCK_SCOPE(complete);
         /* A complete demand batch transfers every producer borrow to its
          * caller. Only errors or pages without a consumer need cache retirement. */
         if (!handoff)
-#endif
             kernel_mutex_lock(&cache->record->metadata,&complete);
+#else
+        CACHE_READ_SCOPE(complete, cache, count <= READ_INDEX_BATCH);
+#endif
         note_read_misses(cache,count);
         for (size_t first = 0; first < count; first += READ_INDEX_BATCH) {
             size_t end = count-first>READ_INDEX_BATCH ? first+READ_INDEX_BATCH : count;
@@ -3153,7 +3207,7 @@ void kernel_page_cache_put_batch(struct kernel_page_cache *cache,
 #endif
     int clean = 0;
     {
-        CACHE_SCOPE(guard, cache);
+        CACHE_READ_SCOPE(guard, cache, count <= READ_INDEX_BATCH);
         size_t released_entries = 0;
         for (size_t i = 0; i < count; i++) {
             if (pages[i].status == KERNEL_PAGE_CACHE_STATUS_OK) {
@@ -3261,7 +3315,7 @@ static void commit_read_batch(void *argument)
     struct kernel_page_cache_entry *discard=NULL;
     size_t ready=0;
     {
-        CACHE_SCOPE(publish,cache);
+        CACHE_READ_SCOPE(publish, cache, count <= READ_INDEX_BATCH);
         /* An acquired loan covers only complete pages. Shrinking cannot
          * change the range until publication and completion both finish. */
         uint64_t size=read_loan ? 0 : kernel_vfs_node_size(node);
@@ -3725,16 +3779,8 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
         CACHE_INDEX_SCOPE(guard,node);
         retry=node->cache_index_closed;
 #else
-        KERNEL_LOCK_SCOPE(guard);
-        KERNEL_IRQ_SCOPE(irq);
-        struct kernel_mutex *metadata=&cache->record->metadata;
-        /* An idle cache can lend a bounded batch before another task can
-         * retire its entries. Slow paths acquire the actual cache owner. */
-        if (take_physical || request->count>KERNEL_MM_COPY_READY_PAGES ||
-            kernel_rwlock_busy_locked(&metadata->lock,1)) {
-            arch_interrupt_restore(irq);
-            kernel_mutex_lock(metadata,&guard);
-        }
+        CACHE_READ_SCOPE(guard, cache,
+            !take_physical && request->count <= KERNEL_MM_COPY_READY_PAGES);
         struct lru_read_run run={0};
         const bool promote_run=!request->no_reuse && request->count>=4;
 #endif
@@ -3903,21 +3949,23 @@ scalar:;
         entries[0]=NULL;
         pending=1;
     } else for (;;) {
-        KERNEL_LOCK_SCOPE(lookup);
 #if BOAROS_MAX_CPUS > 1
+        KERNEL_LOCK_SCOPE(lookup);
         CACHE_INDEX_SCOPE(index,node);
         if (node->cache_index_closed) {
             kernel_raw_lock_release(&index);
             kernel_mutex_lock(&cache->record->metadata,&lookup);
         }
 #else
-        kernel_mutex_lock(&cache->record->metadata,&lookup);
+        CACHE_READ_SCOPE(lookup, cache, request->count <= READ_INDEX_BATCH);
 #endif
         if (!read_cache_open(node)) {
 #if BOAROS_MAX_CPUS > 1
             if (index.lock) kernel_raw_lock_release(&index);
-#endif
             if (lookup.lock) kernel_lock_release(&lookup);
+#else
+            cache_read_guard_release(&lookup);
+#endif
             kernel_file_mapping_wait(node);
             continue;
         }
@@ -6935,12 +6983,15 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
     struct kernel_page_cache_record *r=cache->record;
     uint64_t released=0,scanned=0,limit;
 #if BOAROS_MAX_CPUS > 1
+    const unsigned window_limit = 32;
     /* Only a page postponed by second chance needs a second pass. */
     uint64_t first_pass;
     bool postponed=false;
+#else
+    const unsigned window_limit = READ_INDEX_BATCH;
 #endif
     {
-        CACHE_SCOPE(guard,cache);
+        CACHE_READ_SCOPE(guard, cache, true);
         r->statistics.reclaim_calls++;
         limit=r->statistics.current_pages;
 #if BOAROS_MAX_CPUS > 1
@@ -6954,16 +7005,16 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
         struct kernel_page_cache_entry *retired[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
         unsigned selected=0;
         {
-            CACHE_SCOPE(guard,cache);
+            CACHE_READ_SCOPE(guard, cache, true);
             if (!r->reclaim_cursor) r->reclaim_cursor=r->lru_tail;
             unsigned window=0;
             while (r->reclaim_cursor && released+selected<target_pages && scanned<limit &&
-                   window<32 && selected<PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
+                   window<window_limit && selected<PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
                 struct kernel_vfs_node *node=r->reclaim_cursor->node;
                 uint64_t addresses[PHYSICAL_PAGE_BASE_BATCH];
                 struct kernel_page_cache_entry *candidates[PHYSICAL_PAGE_BASE_BATCH];
                 unsigned count=0,first=selected;
-                unsigned visits=32-window;
+                unsigned visits=window_limit-window;
                 if (visits>limit-scanned) visits=(unsigned)(limit-scanned);
                 if (visits>PHYSICAL_PAGE_BASE_BATCH) visits=PHYSICAL_PAGE_BASE_BATCH;
                 unsigned capacity=PHYSICAL_PAGE_REFERENCE_BATCH_MAX-selected;
@@ -7010,7 +7061,7 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
             released+=selected;
         }
     }
-    { CACHE_SCOPE(guard,cache);
+    { CACHE_READ_SCOPE(guard, cache, true);
       cache->record->statistics.pages_reclaimed+=released;
       if (cache->record->started && cache->record->cleanup_entries) {
           cache->record->requested=1;cache_wake(&cache->record->work);
