@@ -161,6 +161,12 @@ static void preparations(int accepted)
         kernel_memory_object_finish_page(objects[0],7,addresses[0],1);
         ((unsigned char *)access(addresses[0]))[0]=0x5b;
         assert(!physical_page_release(&pages,addresses[0])); /* adopter的PTE先结束。 */
+        uint64_t page;
+        int fresh, pending;
+        assert(!kernel_memory_object_prepare_fault(objects[0],7,&page,&fresh,&pending));
+        assert(page==addresses[0] && !fresh && !pending);
+        /* A rejected PTE only returns its ordinary reference. */
+        assert(!physical_page_release(&pages,page));
     }
     for(unsigned i=accepted!=0;i<actors;i++)
         kernel_memory_object_finish_page(objects[0],7,addresses[i],0);

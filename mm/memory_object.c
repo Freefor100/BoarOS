@@ -253,9 +253,17 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
     return KERNEL_MEMORY_OBJECT_OK;
 }
 
+static struct kernel_memory_object_page *adopted_page(struct kernel_memory_object *object,
+    uint64_t index)
+{
+    struct kernel_memory_object_page *page = object->buckets[bucket_for(index, object->bucket_count)];
+    while (page && page->index != index) page = page->next;
+    return page && page->publication == PAGE_ADOPTED && !page->preallocated ? page : NULL;
+}
+
 static enum kernel_memory_object_status get_page_locked(
     struct kernel_memory_object *object, uint64_t page_index,
-    uint64_t *physical_address, int *created, int preparing)
+    uint64_t *physical_address, int *created, int preparing, int *pending)
 {
     struct kernel_memory_object_page *page;
     enum kernel_memory_object_status status;
@@ -265,7 +273,11 @@ static enum kernel_memory_object_status get_page_locked(
         if (physical_page_acquire(object->allocator,
                                   page->physical_address) !=
             PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
-        if (preparing) {
+        if (pending && page->publication == PAGE_ADOPTED && !page->preallocated) {
+            /* The backing is already committed. The fault gets an ordinary
+             * reference and has no page publication or rollback to finish. */
+            *pending = 0;
+        } else if (preparing) {
             if (page->preparations == UINT32_MAX) __builtin_trap();
             page->preparations++;
             /* 继承直接消费者保存的页；新协议不能撤销其既有内容。 */
@@ -300,15 +312,30 @@ static enum kernel_memory_object_status get_page_locked(
 }
 
 static enum kernel_memory_object_status get_page(struct kernel_memory_object *object,
-    uint64_t index, uint64_t *address, int *created, int preparing)
+    uint64_t index, uint64_t *address, int *created, int preparing, int *pending)
 {
     if (!object || !address || !created ||
         !__atomic_load_n(&object->references, __ATOMIC_ACQUIRE))
         return KERNEL_MEMORY_OBJECT_STATE;
     KERNEL_NO_RECLAIM_IO;
     KERNEL_LOCK_SCOPE(guard);
-    kernel_mutex_lock(&object->lock, &guard);
-    return get_page_locked(object,index,address,created,preparing);
+#if BOAROS_MAX_CPUS > 1
+    if (pending) {
+        kernel_rwlock_read(&object->lock.lock, &guard);
+        struct kernel_memory_object_page *page = adopted_page(object, index);
+        if (page) {
+            if (physical_page_acquire(object->allocator,page->physical_address)) __builtin_trap();
+            *address=page->physical_address;
+            *created=0;
+            *pending=0;
+            return KERNEL_MEMORY_OBJECT_OK;
+        }
+        if (!kernel_rwlock_try_upgrade(&guard)) kernel_lock_release(&guard);
+    }
+#endif
+    if (!guard.lock) kernel_mutex_lock(&object->lock, &guard);
+    if (pending) *pending = 1;
+    return get_page_locked(object,index,address,created,preparing,pending);
 }
 
 /* Publish the range once, rather than get/pin/unpin and relock each page.
@@ -369,25 +396,21 @@ enum kernel_memory_object_status kernel_memory_object_preallocate(
 
 enum kernel_memory_object_status kernel_memory_object_get_page(
     struct kernel_memory_object *object, uint64_t index, uint64_t *address, int *created)
-{ return get_page(object, index, address, created, 0); }
+{ return get_page(object, index, address, created, 0, NULL); }
 
 enum kernel_memory_object_status kernel_memory_object_prepare_page(
     struct kernel_memory_object *object, uint64_t index, uint64_t *address, int *created)
-{ return get_page(object, index, address, created, 1); }
+{ return get_page(object, index, address, created, 1, NULL); }
 
-static struct kernel_memory_object_page *adopted_page(struct kernel_memory_object *object,
-    uint64_t index)
-{
-    struct kernel_memory_object_page *page = object->buckets[bucket_for(index, object->bucket_count)];
-    while (page && page->index != index) page = page->next;
-    return page && page->publication == PAGE_ADOPTED ? page : NULL;
-}
+enum kernel_memory_object_status kernel_memory_object_prepare_fault(
+    struct kernel_memory_object *object, uint64_t index, uint64_t *address, int *created, int *pending)
+{ return get_page(object, index, address, created, 1, pending); }
 
 unsigned kernel_memory_object_try_borrow_adopted(struct kernel_memory_object *object,
     uint64_t first, unsigned selected, unsigned demand, uint64_t *physical)
 {
     KERNEL_LOCK_SCOPE(guard);
-    if (!kernel_mutex_try_lock(&object->lock, &guard)) return 0;
+    if (!kernel_rwlock_try_read(&object->lock.lock, &guard)) return 0;
     struct kernel_memory_object_page *required = adopted_page(object, first + demand);
     if (!required) return 0;
     unsigned ready = 0, count = 0;
@@ -456,7 +479,7 @@ unsigned kernel_memory_object_prepare_page_run(struct kernel_memory_object *obje
     unsigned ready=0;
     for (;ready<count;ready++) {
         int created;
-        if (get_page_locked(object,first+ready,&physical[ready],&created,1)) break;
+        if (get_page_locked(object,first+ready,&physical[ready],&created,1,NULL)) break;
     }
     return ready;
 }

@@ -2086,6 +2086,20 @@ physical_page_reference_count(const struct physical_page_allocator *a, uint64_t 
     return PHYSICAL_PAGE_STATUS_OK;
 }
 
+unsigned physical_page_exclusive_mask(const struct physical_page_allocator *a,
+    const uint64_t *addresses, unsigned count)
+{
+    if (!count) return 0;
+    if (count > PHYSICAL_PAGE_REFERENCE_BATCH_MAX) __builtin_trap();
+    PAGE_METADATA_SCOPE(work, a);
+    unsigned mask = 0;
+    for (unsigned i=0;i<count;i++) {
+        uint32_t page;
+        if (*page_references_locked(a,addresses[i],&page,&work)==1) mask |= 1U<<i;
+    }
+    return mask;
+}
+
 enum physical_page_status physical_page_allocator_set_compound_recycler(
     struct physical_page_allocator *a, const struct physical_page_compound_recycler *recycler)
 {

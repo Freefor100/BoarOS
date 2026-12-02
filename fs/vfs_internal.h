@@ -85,6 +85,9 @@ struct kernel_memory_object;
 struct kernel_memory_object *kernel_vfs_file_memory(const struct kernel_vfs_file *file);
 /* An independent live owner excludes final inode disposal during the batch. */
 void kernel_vfs_node_release_pinned_refs(struct kernel_vfs_node *node,unsigned count);
+/* Return a batch of owned references, leaving one for the retirement path
+ * if this batch owns all remaining references to the inode. */
+unsigned kernel_vfs_node_release_nonfinal_refs(struct kernel_vfs_node *node,unsigned count);
 
 struct kernel_page_cache;
 struct kernel_page_cache_entry;

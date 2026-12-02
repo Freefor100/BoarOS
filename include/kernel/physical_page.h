@@ -245,6 +245,10 @@ enum physical_page_status physical_page_reference_count(
     const struct physical_page_allocator *allocator,
     uint64_t address,
     uint32_t *references);
+/* Bit i reports that addresses[i] has one reference. Hold the existing
+ * owners and exclude new borrowers if the result is used to retire pages. */
+unsigned physical_page_exclusive_mask(const struct physical_page_allocator *,
+    const uint64_t *addresses, unsigned count);
 
 enum physical_page_status physical_page_release_order(
     struct physical_page_allocator *allocator,

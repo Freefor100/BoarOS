@@ -41,11 +41,7 @@ struct kernel_page_cache_entry {
     struct kernel_page_cache_entry *lru_next;
     struct kernel_page_cache_entry *cleanup_next;
     RB_ENTRY(kernel_page_cache_entry) dirty_link;
-    union {
-        RB_ENTRY(kernel_page_cache_entry) page_link;
-        /* Reclaim links only entries already removed from the inode tree. */
-        struct kernel_page_cache_entry *reclaim_next;
-    };
+    RB_ENTRY(kernel_page_cache_entry) page_link;
     struct kernel_page_cache *cache;
     struct kernel_vfs_node *node;
     uint64_t page_index;
@@ -4409,9 +4405,9 @@ out:
 }
 #endif
 
-/* A resident overwrite of whole file pages can keep its inode writer across the
- * copy. Source faults and closed destination entries fall back at the first
- * unaccepted page. A batch never takes the cache mutex until publishing dirt. */
+/* The write-operation guard already excludes competing writes and file
+ * extent edits. An in-place copy uses a shared inode I/O guard and borrows
+ * each destination under the same cache protection as mapped writeback. */
 static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     struct kernel_page_cache *cache, struct kernel_vfs_node *node, uint64_t offset,
     struct kernel_vfs_write_source *source, size_t limit)
@@ -4451,13 +4447,12 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     unsigned complete;
     {
         KERNEL_LOCK_SCOPE(io);
-        kernel_vfs_node_lock(node, &io, 1);
+        kernel_vfs_node_lock(node, &io, BOAROS_MAX_CPUS == 1);
         {
+            CACHE_SCOPE(guard, cache);
 #if BOAROS_MAX_CPUS > 1
-            CACHE_INDEX_SCOPE(index, node);
             if (!node->cache_index_closed && read_cache_open(node)) {
 #else
-            CACHE_SCOPE(guard, cache);
             if (read_cache_open(node)) {
 #endif
                 uint64_t first = offset >> BOAROS_PAGE_SHIFT;
@@ -6800,47 +6795,62 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
 
 /* Both cache metadata and the inode index protect admission here. After
  * unlink, new lookups cannot claim the page or its control block. */
+static int clean_page_idle(const struct kernel_page_cache_entry *entry)
+{
+    return !entry->dirty_end && !entry_loading(entry) && !entry->writeback && !entry_users(entry) &&
+        !entry->aliases && !__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
+}
+
 static int clean_page_exclusive(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry *entry)
 {
     uint32_t refs;
-    return !entry->dirty_end && !entry_loading(entry) && !entry->writeback && !entry_users(entry) &&
-        !entry->aliases && !__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE) &&
+    return clean_page_idle(entry) &&
         !physical_page_reference_count(cache->allocator,entry->physical_address,&refs) && refs==1;
 }
 
-static int retire_clean_page(struct kernel_page_cache *cache,struct kernel_page_cache_entry *entry,int second_chance)
+/* Unlink transferred sole custody of the entries to this batch. Return the
+ * pages and headers without a second pass through the shared retired list.
+ * A last inode reference can require backend work; hand that one to cleanup. */
+static void release_reclaimed_pages(struct kernel_page_cache *cache,
+    struct kernel_page_cache_entry **entries,unsigned count)
 {
-    {
-        CACHE_INDEX_SCOPE(index,entry->node);
-#if BOAROS_MAX_CPUS > 1
-        if (second_chance && __atomic_exchange_n(&entry->accessed,0,__ATOMIC_RELAXED)) return 0;
-#else
-        (void)second_chance;
-#endif
-        if (!clean_page_exclusive(cache,entry)) return 0;
-        entry_borrow(entry);
-        retire_index_entry(entry);
+    uint64_t pages[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+    void *headers[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+    for (unsigned i=0;i<count;i++) {
+        if (entries[i]->page_references_owned!=1) __builtin_trap();
+        pages[i]=entries[i]->physical_address;
     }
-    remove_retired_entry(cache,entry);
-    return 1;
-}
-static uint64_t release_reclaimed_pages(struct kernel_page_cache *cache,struct kernel_page_cache_entry *retired)
-{
-    uint64_t released=0;
-    for (struct kernel_page_cache_entry *entry=retired;entry;entry=entry->reclaim_next) {
-        if (physical_page_release(cache->allocator,entry->physical_address)) __builtin_trap();
-        released++;
+    physical_page_release_batch(cache->allocator,pages,count);
+    unsigned released=0;
+    struct kernel_page_cache_entry *retired=NULL;
+    for (unsigned first=0;first<count;) {
+        struct kernel_vfs_node *node=entries[first]->node;
+        unsigned end=first+1;
+        while (end<count && entries[end]->node==node) end++;
+        unsigned refs=kernel_vfs_node_release_nonfinal_refs(node,end-first);
+        for (unsigned i=first;i<first+refs;i++) headers[released++]=entries[i];
+        if (refs<end-first) {
+            struct kernel_page_cache_entry *entry=entries[end-1];
+            entry->physical_address=0;
+            entry->data=NULL;
+            entry->page_references_owned=0;
+            entry->cleanup_next=retired;
+            retired=entry;
+        }
+        first=end;
     }
+    kernel_heap_release_small_batch(cache->heap,headers,released);
     if (retired) {
         CACHE_SCOPE(guard,cache);
         while (retired) {
-            struct kernel_page_cache_entry *entry=retired;retired=entry->reclaim_next;
-            entry->physical_address=0;entry->data=NULL;
-            entry->page_references_owned=0;entry->reclaim_next=NULL;entry_return(entry);
+            struct kernel_page_cache_entry *entry=retired;
+            retired=entry->cleanup_next;
+            entry->cleanup_next=cache->record->cleanup_entries;
+            cache->record->cleanup_entries=entry;
         }
     }
-    return released;
+    entry_borrows_sub(cache->record,count);
 }
 void kernel_page_cache_dontneed(struct kernel_page_cache *cache,struct kernel_vfs_node *node,
     uint64_t first,uint64_t last)
@@ -6894,6 +6904,11 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
 {
     struct kernel_page_cache_record *r=cache->record;
     uint64_t released=0,scanned=0,limit;
+#if BOAROS_MAX_CPUS > 1
+    /* Only a page postponed by second chance needs a second pass. */
+    uint64_t first_pass;
+    bool postponed=false;
+#endif
     {
         CACHE_SCOPE(guard,cache);
         r->statistics.reclaim_calls++;
@@ -6901,28 +6916,69 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
 #if BOAROS_MAX_CPUS > 1
         /* A referenced page gets one chance; if all pages were used, reclaim
          * may still complete a full round on the next pass. */
+        first_pass=limit;
         if (second_chance) limit*=2;
 #endif
     }
     while (scanned<limit && released<target_pages) {
-        struct kernel_page_cache_entry *retired=NULL;
-        uint64_t selected=0;
+        struct kernel_page_cache_entry *retired[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        unsigned selected=0;
         {
             CACHE_SCOPE(guard,cache);
             if (!r->reclaim_cursor) r->reclaim_cursor=r->lru_tail;
             unsigned window=0;
-            while (r->reclaim_cursor && released+selected<target_pages && scanned<limit && window<64) {
-                struct kernel_page_cache_entry *entry=r->reclaim_cursor;
-                r->reclaim_cursor=entry->lru_previous;scanned++;window++;
-                if (!retire_clean_page(cache,entry,second_chance)) continue;
-                if (second_chance)
-                    shadow_record_reclaim(r, entry->node, entry->page_index);
-                entry->reclaim_next=retired;retired=entry;selected++;
+            while (r->reclaim_cursor && released+selected<target_pages && scanned<limit &&
+                   window<32 && selected<PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
+                struct kernel_vfs_node *node=r->reclaim_cursor->node;
+                uint64_t addresses[PHYSICAL_PAGE_BASE_BATCH];
+                struct kernel_page_cache_entry *candidates[PHYSICAL_PAGE_BASE_BATCH];
+                unsigned count=0,first=selected;
+                unsigned visits=32-window;
+                if (visits>limit-scanned) visits=(unsigned)(limit-scanned);
+                if (visits>PHYSICAL_PAGE_BASE_BATCH) visits=PHYSICAL_PAGE_BASE_BATCH;
+                unsigned capacity=PHYSICAL_PAGE_REFERENCE_BATCH_MAX-selected;
+                if (capacity>target_pages-released-selected) capacity=(unsigned)(target_pages-released-selected);
+                {
+                    CACHE_INDEX_SCOPE(index,node);
+                    for (unsigned i=0;i<visits && count<capacity;i++) {
+                        struct kernel_page_cache_entry *entry=r->reclaim_cursor;
+                        if (!entry || entry->node!=node) break;
+                        r->reclaim_cursor=entry->lru_previous;
+                        scanned++;window++;
+                        if (!clean_page_idle(entry)) continue;
+                        addresses[count]=entry->physical_address;
+                        candidates[count++]=entry;
+                    }
+                    unsigned mask=physical_page_exclusive_mask(cache->allocator,addresses,count);
+                    for (unsigned i=0;mask;i++,mask>>=1) {
+                        if (!(mask&1U)) continue;
+                        struct kernel_page_cache_entry *entry=candidates[i];
+#if BOAROS_MAX_CPUS > 1
+                        if (second_chance && __atomic_exchange_n(&entry->accessed,0,__ATOMIC_RELAXED)) {
+                            postponed=true;
+                            continue;
+                        }
+#endif
+                        retire_index_entry(entry);
+                        retired[selected++]=entry;
+                    }
+                }
+                for (unsigned i=first;i<selected;i++) {
+                    struct kernel_page_cache_entry *entry=retired[i];
+                    unpublish_retired_entry(cache,entry);
+                    if (second_chance) shadow_record_reclaim(r,entry->node,entry->page_index);
+                }
             }
             if (!window) break;
+            if (selected) entry_borrows_add(r,selected);
+#if BOAROS_MAX_CPUS > 1
+            if (scanned>=first_pass && !postponed) limit=scanned;
+#endif
         }
-        /* The entry borrow spans physical release outside cache metadata. */
-        released+=release_reclaimed_pages(cache,retired);
+        if (selected) {
+            release_reclaimed_pages(cache,retired,selected);
+            released+=selected;
+        }
     }
     { CACHE_SCOPE(guard,cache);
       cache->record->statistics.pages_reclaimed+=released;
