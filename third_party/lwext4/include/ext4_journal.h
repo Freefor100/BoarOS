@@ -318,6 +318,7 @@ int jbd_journal_plan_data(struct jbd_journal *, const struct jbd_data_range *,
 int jbd_journal_submit_data_plan(struct jbd_journal *, struct jbd_data_plan *);
 int jbd_journal_complete_data_batch(struct jbd_journal *, const struct jbd_data_range *, unsigned);
 bool jbd_journal_overlaps_data(struct jbd_journal *, const struct ext4_block_write *);
+ext4_fsblk_t jbd_journal_next_data(struct ext4_fs *, ext4_fsblk_t);
 int jbd_trans_revoke_block(struct jbd_trans *trans,
 			   ext4_fsblk_t lba);
 int jbd_trans_try_revoke_range(struct jbd_trans *trans,

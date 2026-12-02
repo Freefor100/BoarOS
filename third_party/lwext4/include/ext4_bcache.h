@@ -352,6 +352,7 @@ int ext4_bcache_fini_dynamic(struct ext4_bcache *bc);
  * @param   from starting lba
  * @param   cnt block counts*/
 bool ext4_bcache_has_lba(struct ext4_bcache *bc, uint64_t first, uint64_t end);
+uint64_t ext4_bcache_next_lba(struct ext4_bcache *bc, uint64_t first);
 void ext4_bcache_invalidate_lba(struct ext4_bcache *bc,
 				uint64_t from,
 				uint32_t cnt);

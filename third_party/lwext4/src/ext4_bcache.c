@@ -251,6 +251,14 @@ static struct ext4_buf *lookup_locked(struct ext4_bcache *bc, uint64_t lba)
     return buf;
 }
 
+uint64_t ext4_bcache_next_lba(struct ext4_bcache *bc, uint64_t first)
+{
+    KERNEL_TASK_LOCK_SCOPE(guard, &bc->metadata);
+    struct ext4_buf key = {.lba = first};
+    struct ext4_buf *buf = RB_NFIND(ext4_buf_lba, &bc->lba_root, &key);
+    return buf ? buf->lba : UINT64_MAX;
+}
+
 static void remove_index_locked(struct ext4_bcache *bc,struct ext4_buf *buf)
 {
     struct ext4_buf **slot=&bc->recent[buf->lba%EXT4_BCACHE_RECENT];
@@ -532,10 +540,7 @@ void ext4_bcache_cancel_fresh(struct ext4_buf *buf)
 
 bool ext4_bcache_has_lba(struct ext4_bcache *bc, uint64_t first, uint64_t end)
 {
-    KERNEL_TASK_LOCK_SCOPE(guard, &bc->metadata);
-    struct ext4_buf key = {.lba = first};
-    struct ext4_buf *buf = RB_NFIND(ext4_buf_lba, &bc->lba_root, &key);
-    return buf && buf->lba < end;
+    return ext4_bcache_next_lba(bc, first) < end;
 }
 
 void ext4_bcache_invalidate_lba(struct ext4_bcache *bc, uint64_t from, uint32_t cnt)

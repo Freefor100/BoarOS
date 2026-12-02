@@ -357,8 +357,12 @@ int main(int argc,char **argv)
     /* Cache's newer content wins over the disk even before checkpoint. */
     struct ext4_block cached={0};CHECK(ext4_block_get(&dev,&cached,home)==EOK);
     memset(cached.data,0xa5,dev.lg_bsize);cached.buf->journal_pending=1;
-    spans[0]=(struct file_read_span){dev.lg_bsize,out[0],4096,0,0};
-    CHECK(read_batch(&file,spans,1)==EOK && out[0][0]==0xa5);
+    spans[0] = (struct file_read_span){0, out, 3 * dev.lg_bsize, 0, 0};
+    CHECK(read_batch(&file, spans, 1) == EOK && spans[0].completed == spans[0].size);
+    for (unsigned i = 0; i < spans[0].size; i++) {
+        unsigned char want = i >= dev.lg_bsize && i < 2 * dev.lg_bsize ? 0xa5 : expected(i);
+        CHECK(((unsigned char *)out)[i] == want);
+    }
     cached.buf->journal_pending=0;CHECK(ext4_block_set(&dev,&cached)==EOK);
     directory_batches(&dev);
     CHECK(ext4_fclose(&file)==EOK && ext4_umount("/")==EOK && ext4_device_unregister("batch")==EOK);

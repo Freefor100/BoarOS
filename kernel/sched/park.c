@@ -390,7 +390,8 @@ static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
     }
 #if BOAROS_USER_SMP
     struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
-    if ((state&3U)==KERNEL_WAIT_COMMITTED) {
+    /* Only the shared deadline owner can remove a timed wait. */
+    if ((state&3U)==KERNEL_WAIT_COMMITTED && !(state&KERNEL_WAIT_STATE_TIMED)) {
         int result=kernel_wait_backend_lock_local(token,&guard,0);
         if (result>0) return notify_locked(token,reason,1);
         if (!result) return 0;
@@ -430,7 +431,7 @@ enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *to
 #endif
 #if BOAROS_USER_SMP
     if (kernel_wait_state_generation(state_fast)==token->generation && (state_fast&3U)==KERNEL_WAIT_PREPARED &&
-        !record_fast->deadline &&
+        !(state_fast&KERNEL_WAIT_STATE_TIMED) &&
         kernel_wait_backend_park_local(token,&status)) goto resumed;
 #endif
     {

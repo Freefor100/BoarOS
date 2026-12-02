@@ -13,7 +13,7 @@ enum kernel_scheduler_status kernel_wait_prepare_clock(struct kernel_wait_queue 
  * protects links/cursors; the execution owner protects READY and stack handoff. */
 struct kernel_wait_record {
 #if BOAROS_MAX_CPUS > 1
-    /* Generation, phase and notification reason are one atomic publication. */
+    /* Publish the generation, completion state and lock requirements together. */
     uint64_t state;
 #else
     uint64_t generation;
@@ -45,12 +45,18 @@ static inline uint32_t kernel_wait_record_borrows(const struct kernel_wait_recor
 #endif
 }
 #if BOAROS_MAX_CPUS > 1
-#define KERNEL_WAIT_GENERATION_SHIFT 6
+#define KERNEL_WAIT_STATE_TIMED (UINT64_C(1) << 6)
+#define KERNEL_WAIT_GENERATION_SHIFT 7
 #define KERNEL_WAIT_GENERATION_MAX (UINT64_MAX >> KERNEL_WAIT_GENERATION_SHIFT)
 static inline uint64_t kernel_wait_state_generation(uint64_t state)
 { return state >> KERNEL_WAIT_GENERATION_SHIFT; }
 static inline uint64_t kernel_wait_state(uint64_t generation, unsigned phase, unsigned reason)
 { return (generation << KERNEL_WAIT_GENERATION_SHIFT) | ((uint64_t)reason << 2) | phase; }
+static inline uint64_t kernel_wait_state_mode(const struct kernel_wait_record *record)
+{
+    return ((uint64_t)record->interruptible << 4) |
+        (record->deadline ? KERNEL_WAIT_STATE_TIMED : 0);
+}
 static inline uint64_t kernel_wait_record_load(const struct kernel_wait_record *record)
 { return __atomic_load_n(&record->state, __ATOMIC_ACQUIRE); }
 static inline uint64_t kernel_wait_record_generation(const struct kernel_wait_record *record)
@@ -62,7 +68,7 @@ static inline unsigned kernel_wait_record_reason(const struct kernel_wait_record
 static inline void kernel_wait_record_store(struct kernel_wait_record *record,
     uint64_t generation, unsigned phase, unsigned reason)
 { __atomic_store_n(&record->state, kernel_wait_state(generation,phase,reason) |
-        ((uint64_t)record->interruptible<<4), __ATOMIC_RELEASE); }
+        kernel_wait_state_mode(record), __ATOMIC_RELEASE); }
 static inline void kernel_wait_record_transition(struct kernel_wait_record *record,
     uint64_t generation, unsigned phase, unsigned reason)
 { kernel_wait_record_store(record,generation,phase,reason); }
@@ -71,7 +77,7 @@ static inline void kernel_wait_record_transition(struct kernel_wait_record *reco
 static inline int kernel_wait_try_commit(struct kernel_wait_record *record,uint64_t generation)
 {
     uint64_t expected=kernel_wait_state(generation,KERNEL_WAIT_PREPARED,KERNEL_WAIT_WOKEN) |
-        ((uint64_t)record->interruptible<<4);
+        kernel_wait_state_mode(record);
     uint64_t committed=(expected&~UINT64_C(3))|KERNEL_WAIT_COMMITTED;
     if (__atomic_compare_exchange_n(&record->state,&expected,committed,0,
             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 1;

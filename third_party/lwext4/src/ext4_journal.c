@@ -1882,12 +1882,40 @@ static struct jbd_data *jbd_trans_find_data(struct jbd_trans *trans, ext4_fsblk_
 	return RB_FIND(jbd_data_tree, &trans->data_root, &key);
 }
 
-static bool jbd_trans_overlaps_data(struct jbd_trans *trans, ext4_fsblk_t first, uint64_t count)
+static ext4_fsblk_t jbd_trans_next_data(struct jbd_trans *trans, ext4_fsblk_t first)
 {
-    if (!trans || !trans->ordered_count) return false;
+    if (!trans || !trans->ordered_count) return UINT64_MAX;
     struct jbd_data key = {.block.lb_id = first};
     struct jbd_data *data = RB_NFIND(jbd_data_tree, &trans->data_root, &key);
-    return data && data->block.lb_id - first < count;
+    return data ? data->block.lb_id : UINT64_MAX;
+}
+
+static bool jbd_trans_overlaps_data(struct jbd_trans *trans, ext4_fsblk_t first, uint64_t count)
+{
+    ext4_fsblk_t next = jbd_trans_next_data(trans, first);
+    return next != UINT64_MAX && next - first < count;
+}
+
+ext4_fsblk_t jbd_journal_next_data(struct ext4_fs *fs, ext4_fsblk_t first)
+{
+    struct jbd_journal *journal = fs->jbd_journal;
+    if (!journal || !__atomic_load_n(&journal->ordered_trees, __ATOMIC_ACQUIRE))
+        return UINT64_MAX;
+    JBD_STATE_READ_SCOPE(journal);
+    ext4_fsblk_t next = jbd_trans_next_data(ext4_current_trans(fs), first);
+    ext4_fsblk_t bound = jbd_trans_next_data(journal->running, first);
+    if (bound < next) next = bound;
+    bound = jbd_trans_next_data(journal->committing, first);
+    if (bound < next) next = bound;
+    bound = jbd_trans_next_data(journal->failed_trans, first);
+    if (bound < next) next = bound;
+    struct jbd_trans *trans;
+    TAILQ_FOREACH(trans, &journal->sealed_queue, trans_node) {
+        if (next == first) break;
+        bound = jbd_trans_next_data(trans, first);
+        if (bound < next) next = bound;
+    }
+    return next;
 }
 
 bool jbd_journal_overlaps_data(struct jbd_journal *journal, const struct ext4_block_write *writes)

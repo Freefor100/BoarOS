@@ -1085,17 +1085,16 @@ static enum kernel_files_status epoll_pwait_deadline(
         {
             enum kernel_wait_wake_reason wake_reason = KERNEL_WAIT_WOKEN;
             EPOLL_STATE(saved_intr);
+            if (!epoll->scan_owner && epoll->ready_head) continue;
             struct kernel_wait_token token;
             enum kernel_scheduler_status sched_status = effective ?
                 kernel_wait_prepare_monotonic(&epoll->wait_queue,effective,1,&token) :
                 kernel_wait_prepare(&epoll->wait_queue,0,1,&token);
             if (sched_status == KERNEL_SCHEDULER_STATUS_OK) {
-                int ready = !epoll->scan_owner && epoll->ready_head;
                 uintptr_t interrupts=epoll_state_unlock_wait(&saved_intr);
-                if (!ready) sched_status = kernel_wait_park(&token, &wake_reason);
+                sched_status = kernel_wait_park(&token, &wake_reason);
                 if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
                 arch_interrupt_restore(interrupts);
-                if (ready) continue;
             }
             epoll_state_release(&saved_intr);
             if (sched_status != KERNEL_SCHEDULER_STATUS_OK) {
