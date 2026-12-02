@@ -730,8 +730,9 @@ static void scan_admission(void)
     struct linux_epoll_event event;
     unsigned before=epoll_state_acquires;
     CHECK(wait_events(&event,1)==1 && event.data==42);
-    /* Claim plus snapshot, poll recheck, delivery and scan completion. */
-    CHECK(epoll_state_acquires==before+4);
+    /* Claim the candidate, publish delivery, then finish the scan. SMP
+     * validates the control generation after polling without taking the lock. */
+    CHECK(epoll_state_acquires==before+(BOAROS_MAX_CPUS>1?3U:4U));
     before=epoll_state_acquires;
     CHECK(wait_events(&event,1)==0);
     CHECK(epoll_state_acquires==before+1);

@@ -2182,7 +2182,7 @@ static unsigned submit_nops(struct kernel_io_uring *ring, unsigned count, unsign
     return completed;
 }
 
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 || defined(__riscv)
 static bool capture_ready_readv(struct kernel_mm *mm,const struct uring_sqe *sqe,
     struct kernel_uaccess_iov_snapshot *snapshot,int64_t *error)
 {
@@ -2191,6 +2191,10 @@ static bool capture_ready_readv(struct kernel_mm *mm,const struct uring_sqe *sqe
     size_t remaining=count*sizeof(snapshot->local[0]);
     uint64_t address=sqe->address;
     if (remaining && kernel_user_range_check(address,remaining)) return false;
+#if BOAROS_MAX_CPUS > 1
+    if (remaining && kernel_copy_from_user_nofault(mm,snapshot->local,address,remaining)!=remaining)
+        return false;
+#else
     {
         KERNEL_IRQ_SCOPE(irq);
         unsigned char *output=(unsigned char *)snapshot->local;
@@ -2205,6 +2209,7 @@ static bool capture_ready_readv(struct kernel_mm *mm,const struct uring_sqe *sqe
             remaining-=part;
         }
     }
+#endif
     snapshot->view=snapshot->local;
     snapshot->count=count;
     snapshot->total=0;
@@ -2351,7 +2356,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
         bool inline_read=file_io && eligible && chain==1 && !ordered && !entry->error &&
             !cancel_next && !entry->credentials && !entry->linked_file;
         const struct kernel_uaccess_iov_snapshot *ready_iov=NULL;
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 || defined(__riscv)
         struct kernel_uaccess_iov_snapshot snapshot;
         if (inline_read && entry->sqe.opcode==URING_OP_READV && !entry->sqe.op_flags &&
             !(entry->sqe.flags&(URING_LINK|URING_HARDLINK)) &&

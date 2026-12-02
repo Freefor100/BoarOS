@@ -3480,6 +3480,18 @@ void kernel_mm_unpin_user_read_batch(struct kernel_mm_user_pin *pins, unsigned c
 }
 
 #if defined(__riscv) && BOAROS_MAX_CPUS > 1
+static void copy_ready_page_borrows(const struct kernel_mm_user_pin *pins,
+    const void *const *source, unsigned count)
+{
+    {
+        COST_SCOPE(copy, UACCESS_COPY_TICKS);
+        for (unsigned i = 0; i < count; i++)
+            if (pins[i].page != source[i]) riscv_copy_page(pins[i].page, source[i]);
+    }
+    COST_ADD(COPY_TO_USER, count * BOAROS_PAGE_SIZE);
+    COST_ADD(UACCESS_COPY_BYTES, count * BOAROS_PAGE_SIZE);
+}
+
 unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first,
     const void *const *source, unsigned count)
 {
@@ -3489,15 +3501,32 @@ unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first
     if (!ready) return 0;
     /* An address-space editor drains write borrows before changing the
      * destination mappings. The copying itself needs no metadata lock. */
-    {
-        COST_SCOPE(copy, UACCESS_COPY_TICKS);
-        for (unsigned i = 0; i < ready; i++)
-            if (pins[i].page != source[i]) riscv_copy_page(pins[i].page, source[i]);
-    }
-    COST_ADD(COPY_TO_USER, ready * BOAROS_PAGE_SIZE);
-    COST_ADD(UACCESS_COPY_BYTES, ready * BOAROS_PAGE_SIZE);
+    copy_ready_page_borrows(pins, source, ready);
     unpin_user_pages(pins, ready);
     return ready;
+}
+
+bool kernel_mm_copy_to_ready_user_pages_exact(struct kernel_mm *mm, uint64_t first,
+    const void *const *source, unsigned count)
+{
+    struct kernel_mm_user_pin pins[KERNEL_PAGE_CACHE_READ_BATCH_MAX];
+    if (count>KERNEL_PAGE_CACHE_READ_BATCH_MAX || !count) __builtin_trap();
+    unsigned ready=0;
+    while (ready<count) {
+        unsigned batch=count-ready;
+        if (batch>KERNEL_MM_USER_READ_BATCH) batch=KERNEL_MM_USER_READ_BATCH;
+        unsigned taken=try_pin_user_batch(mm,first+(uint64_t)ready*BOAROS_PAGE_SIZE,
+            batch,pins+ready,KERNEL_MM_WRITE);
+        ready+=taken;
+        if (taken!=batch) break;
+    }
+    if (ready==count) copy_ready_page_borrows(pins,source,count);
+    for (unsigned left=ready;left;) {
+        unsigned start=(left-1)/KERNEL_MM_USER_READ_BATCH*KERNEL_MM_USER_READ_BATCH;
+        unpin_user_pages(pins+start,left-start);
+        left=start;
+    }
+    return ready==count;
 }
 #endif
 

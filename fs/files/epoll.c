@@ -269,6 +269,9 @@ static void epoll_item_unlink_and_destroy(struct epoll_state_guard *irq,
     struct kernel_epoll *epoll = item->epoll;
     struct kernel_open_file_description *target_file = item->target_file;
 
+#if BOAROS_MAX_CPUS > 1
+    __atomic_add_fetch(&item->control_generation, 1, __ATOMIC_RELEASE);
+#endif
     item->linked = 0;
     epoll_remove_from_ready_list(epoll, item);
     epoll_remove_from_pending_list(epoll, item);
@@ -642,13 +645,17 @@ enum kernel_files_status kernel_files_epoll_ctl(
             *linux_result = -KERNEL_ENOENT;
             break;
         }
-        uint64_t control = ++item->control_generation;
         item->events = events;
         if (target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET)
             __atomic_store_n(&item->wait_node.readiness_mask,
                 events | KERNEL_POLLERR | KERNEL_POLLHUP, __ATOMIC_RELAXED);
         item->data = data;
         item->oneshot_disarmed = 0;
+#if BOAROS_MAX_CPUS > 1
+        uint64_t control = __atomic_add_fetch(&item->control_generation, 1, __ATOMIC_RELEASE);
+#else
+        uint64_t control = ++item->control_generation;
+#endif
         if (epoll_stream_snapshot(target_file, events, &current_revents)) {
             if (current_revents) epoll_publish_ready_locked(item);
             *linux_result = 0;
@@ -839,6 +846,15 @@ static enum epoll_candidate_status epoll_candidate_refresh(
     if (!request->target) return EPOLL_CANDIDATE_READY;
     candidate->event.events = kernel_open_file_poll(request->target, candidate->interest, 0) &
         (candidate->interest | KERNEL_POLLERR | KERNEL_POLLHUP);
+#if BOAROS_MAX_CPUS > 1
+    if (!request->observing) {
+        /* The scan holds the item and exclusively owns one-shot delivery.
+         * MOD and unlink publish a generation change before releasing it. */
+        if (candidate->control != __atomic_load_n(&item->control_generation, __ATOMIC_ACQUIRE))
+            candidate->event.events = 0;
+        return EPOLL_CANDIDATE_READY;
+    }
+#endif
     epoll_state_acquire(&irq);
     if (!item->linked || item->oneshot_disarmed || candidate->control != item->control_generation)
         candidate->event.events = 0;

@@ -233,6 +233,22 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     cached_page(file,first);
     cached_page(file,first+predicted-1);
 
+#if BOAROS_PAGE_SIZE == 4096
+    /* A demand producer may already have filled the start of a wide window. */
+    cold_stream(file,cache);
+    static unsigned char prefix[32*BOAROS_PAGE_SIZE];
+    size_t copied;
+    assert(!kernel_open_file_pread(file,0,prefix,sizeof(prefix),&copied) && copied==sizeof(prefix));
+    before=readahead_stats(cache);
+    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,100,0).cookie);
+    wait_prediction(cache,before.readahead_completed+1);
+    after=readahead_stats(cache);
+    assert(after.readahead_batches==before.readahead_batches+2);
+    assert(after.readahead_loaded==before.readahead_loaded+68);
+    for (unsigned i=0;i<100;i++) cached_page(file,i);
+    puts("PASS shared cached prefix keeps a contiguous speculative suffix");
+#endif
+
     cold_stream(file,cache);
     before=readahead_stats(cache);
     __atomic_store_n(&reject_cluster,1,__ATOMIC_RELEASE);
