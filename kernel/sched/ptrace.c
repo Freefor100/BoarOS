@@ -110,8 +110,9 @@ static void request_stop_locked(struct kernel_task *t,unsigned status)
         KERNEL_RUN_SET(runs);
         stopped_unlink_locked(t);
         scheduler_change_load_state(t, KERNEL_THREAD_STATE_READY);
+        t->wait.ready_flags |= SCHED_READY_TRACE_WAKEUP;
         if (t->wait.on_cpu) t->wait.ready_pending=1;
-        else ready_enqueue_locked(t,0);
+        else ready_enqueue_locked(t,SCHED_READY_TRACE_WAKEUP);
     }
 #if BOAROS_USER_SMP
     scheduler_signal_request_locked(t);

@@ -283,6 +283,60 @@ static void failed_construction(void)
     }
     assert(!fail_heap && !fail_page);
 }
+static void sequence_maps(void)
+{
+    for(unsigned type=BPF_STORAGE_QUEUE;type<=BPF_STORAGE_STACK;type++){
+        struct bpf_map_spec spec={type,0,4,2,0};
+        struct bpf_map *map;
+        assert(!bpf_map_create(&heap,&pages,&spec,&map));
+        unsigned one=1,two=2,three=3,out=99;
+        assert(bpf_map_sequence_read(map,&out,0,1)==-KERNEL_ENOENT && !out);
+        assert(bpf_map_update(map,&one,&one,0,1,0)==-KERNEL_EINVAL);
+        assert(bpf_map_update(map,NULL,&one,1,1,0)==-KERNEL_EINVAL);
+        assert(!bpf_map_update(map,NULL,&one,0,1,0));
+        assert(!bpf_map_update(map,NULL,&two,0,0,1));
+        assert(bpf_map_update(map,NULL,&three,0,1,0)==-KERNEL_E2BIG);
+        assert(!bpf_map_update(map,NULL,&three,2,1,0));
+        assert(!bpf_map_lookup(map,NULL,&out,1,0));
+        assert(out==(type==BPF_STORAGE_QUEUE?two:three));
+        assert(!bpf_map_sequence_read(map,&out,0,0));
+        assert(!bpf_map_lookup_and_delete(map,NULL,&out));
+        assert(out==(type==BPF_STORAGE_QUEUE?two:three));
+        assert(!bpf_map_sequence_read(map,&out,0,1));
+        assert(out==(type==BPF_STORAGE_QUEUE?three:two));
+        assert(!bpf_map_freeze(map));
+        assert(bpf_map_update(map,NULL,&one,0,1,0)==-KERNEL_EPERM);
+        assert(!bpf_map_update(map,NULL,&one,0,0,0));
+        bpf_map_put(map);
+    }
+}
+static void lru_maps(void)
+{
+    for(unsigned type=BPF_STORAGE_LRU_HASH;type<=BPF_STORAGE_LRU_PERCPU_HASH;type++){
+        struct bpf_map_spec spec={type,4,8,2,0};
+        struct bpf_map *map;
+        assert(!bpf_map_create(&heap,&pages,&spec,&map));
+        unsigned a=1,b=2,c=3,d=4;
+        uint64_t values[2]={11,22},out[2]={0};
+        assert(!bpf_map_update(map,&a,values,0,1,0));
+        assert(!bpf_map_update(map,&b,values,0,1,0));
+        bpf_map_borrow_begin(map);
+        uint64_t *old=bpf_map_lookup_borrowed(map,&b,1);
+        assert(*old==(type==BPF_STORAGE_LRU_HASH?11:22));
+        assert(bpf_map_lookup_borrowed(map,&a,0));
+        assert(!bpf_map_lookup(map,&b,out,1,0));
+        assert(!bpf_map_update(map,&c,values,0,1,0));
+        assert(bpf_map_lookup(map,&b,out,1,0)==-KERNEL_ENOENT);
+        assert(*old==(type==BPF_STORAGE_LRU_HASH?11:22));
+        assert(!bpf_map_update(map,&d,values,0,1,0));
+        assert(bpf_map_update(map,&a,values,0,1,0)==-KERNEL_E2BIG);
+        bpf_map_borrow_end(map);
+        assert(!bpf_map_update(map,&a,values,0,1,0));
+        assert(!bpf_map_lookup_and_delete(map,&a,out));
+        assert(out[0]==11);
+        bpf_map_put(map);
+    }
+}
 int main(void)
 {
     mm_test_attach(0);struct boot_memory_layout layout={0};layout.usable_count=1;
@@ -293,8 +347,9 @@ int main(void)
     assert(!kernel_heap_init(&heap,&pages,address_of));
     uint64_t baseline=physical_page_available(&pages);
     contiguous();ordinary();percpu();concurrency();lookup_delete();batch();array_mapping();ring();failed_construction();
+    sequence_maps();lru_maps();
     struct kernel_heap_statistics s;kernel_heap_get_statistics(&heap,&s);
     assert(!s.live_allocations && !s.current_pages && physical_page_available(&pages)==baseline);
     assert(!physical_page_allocator_audit(&pages));
-    puts("BPF maps: flags, percpu, borrow/delete handshake, batch, ring order/wrap/full and page ownership passed");
+    puts("BPF maps: access, per-CPU values, borrow/delete, batch, ring, queue/stack and LRU passed");
 }

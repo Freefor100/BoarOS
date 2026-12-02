@@ -2,8 +2,10 @@
 #define BOAROS_KERNEL_BPF_H
 #include <stddef.h>
 #include <stdint.h>
+#include <kernel/trace_events.h>
 
 struct kernel_task;
+struct kernel_cpu;
 struct kernel_heap;
 struct kernel_mm;
 struct kernel_lock_guard;
@@ -44,28 +46,51 @@ uint32_t kernel_bpf_filter(struct kernel_bpf_program *,
     const struct kernel_bpf_packet *);
 
 #if defined(__riscv) || defined(__loongarch__)
-struct bpf_perf;
-extern struct bpf_perf *kernel_bpf_first_event;
+extern uint32_t kernel_bpf_trace_mask;
+static inline uint32_t kernel_bpf_events_active(uint32_t mask)
+{ return __atomic_load_n(&kernel_bpf_trace_mask,__ATOMIC_ACQUIRE)&mask; }
+static inline int kernel_bpf_event_active(unsigned id)
+{ return kernel_bpf_events_active(1U<<id)!=0; }
+static inline int kernel_bpf_trace_active(void)
+{ return kernel_bpf_events_active((1U<<KERNEL_TRACE_SYS_ENTER)|(1U<<KERNEL_TRACE_SYS_EXIT))!=0; }
+void kernel_bpf_trace_capture(unsigned id,void *record);
+void kernel_bpf_trace_drain(struct kernel_cpu *);
+uint64_t kernel_bpf_trace_dropped(void);
+void kernel_bpf_sched_wakeup(const struct kernel_task *,unsigned target_cpu);
+void kernel_bpf_sched_switch(const struct kernel_task *,const struct kernel_task *);
 void kernel_bpf_trace_enter_slow(struct kernel_task *, uint64_t nr,
     const uint64_t arguments[6]);
-void kernel_bpf_trace_exit_slow(struct kernel_task *, uint64_t nr, int64_t result);
+void kernel_bpf_trace_exit_slow(struct kernel_task *, uint64_t nr,int64_t result,
+    uint64_t original,unsigned pc_advance);
 static inline void kernel_bpf_trace_enter(struct kernel_task *task, uint64_t nr,
     const uint64_t arguments[6])
 {
-    if (__builtin_expect(__atomic_load_n(&kernel_bpf_first_event, __ATOMIC_ACQUIRE) != 0, 0))
+    if (__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SYS_ENTER), 0))
         kernel_bpf_trace_enter_slow(task, nr, arguments);
 }
-static inline void kernel_bpf_trace_exit(struct kernel_task *task, uint64_t nr, int64_t result)
+static inline void kernel_bpf_trace_exit_pc(struct kernel_task *task,uint64_t nr,int64_t result,
+    uint64_t original,unsigned pc_advance)
 {
-    if (__builtin_expect(__atomic_load_n(&kernel_bpf_first_event, __ATOMIC_ACQUIRE) != 0, 0))
-        kernel_bpf_trace_exit_slow(task, nr, result);
+    if (__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SYS_EXIT), 0))
+        kernel_bpf_trace_exit_slow(task,nr,result,original,pc_advance);
 }
+static inline void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,
+    uint64_t original)
+{ kernel_bpf_trace_exit_pc(task,nr,result,original,4); }
 #else
 void kernel_bpf_trace_enter(struct kernel_task *, uint64_t nr,
     const uint64_t arguments[6]);
-void kernel_bpf_trace_exit(struct kernel_task *, uint64_t nr, int64_t result);
-#endif
+void kernel_bpf_trace_exit(struct kernel_task *, uint64_t nr, int64_t result,uint64_t original);
 int kernel_bpf_trace_active(void);
+static inline uint32_t kernel_bpf_events_active(uint32_t mask){(void)mask;return 0;}
+static inline int kernel_bpf_event_active(unsigned id){(void)id;return 0;}
+static inline void kernel_bpf_trace_capture(unsigned id,void *record){(void)id;(void)record;}
+static inline void kernel_bpf_trace_drain(struct kernel_cpu *cpu){(void)cpu;}
+static inline uint64_t kernel_bpf_trace_dropped(void){return 0;}
+static inline void kernel_bpf_sched_wakeup(const struct kernel_task *t,unsigned n){(void)t;(void)n;}
+static inline void kernel_bpf_sched_switch(const struct kernel_task *a,const struct kernel_task *b)
+{(void)a;(void)b;}
+#endif
 
 /* The MM retains the OFD as its mapping source, independently of the FD. */
 /* On success guard holds freeze serialization until VMA publication. */

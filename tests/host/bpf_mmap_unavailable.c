@@ -7,6 +7,7 @@ EXCLUDED(kernel_files_hold_fd)
 EXCLUDED(kernel_files_pin_guard_release)
 EXCLUDED(kernel_task_lookup_put)
 EXCLUDED(kernel_task_mm_borrow_mutable)
+EXCLUDED(kernel_task_scheduled_ns)
 int kernel_scheduler_can_sleep(void) { return 1; }
 int riscv_plic_in_interrupt(void) { return 0; }
 EXCLUDED(kernel_elf64_source_program_header)

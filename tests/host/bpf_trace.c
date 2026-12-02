@@ -22,11 +22,13 @@ static struct kernel_files files={.heap=&heap};
 static struct bpf_object *fds[128];
 static uint32_t next_id=1;
 static unsigned allocations,invocations,privileged=1;
+static int filter_result=1;
 static _Thread_local struct kernel_cpu cpu={.initialized=KERNEL_CPU_INITIALIZED};
 static _Thread_local unsigned locks;
 static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t admitted,resume;
 static int pause_vm;
+static int reenter_vm;
 void *sync_test_cpu(void){return &cpu;}
 void kernel_preempt_disable(void){cpu.preempt_depth++;}
 void kernel_preempt_enable(void){assert(cpu.preempt_depth);cpu.preempt_depth--;}
@@ -93,8 +95,12 @@ uint64_t bpf_runtime_run(struct kernel_bpf_program *p,struct kernel_task *t,void
     struct kernel_trace_sys_enter *e=ctx;assert(e->common.pid==t->tid && e->id==155);
     assert(size==sizeof(*e) && e->args[0]==123 && e->args[5]==456);
     __atomic_fetch_add(&invocations,1,__ATOMIC_RELAXED);
+    if(reenter_vm){
+        reenter_vm=0;
+        kernel_bpf_trace_enter(t,e->id,e->args);
+    }
     if(__atomic_load_n(&pause_vm,__ATOMIC_ACQUIRE)){barrier(&admitted);barrier(&resume);}
-    return p->run_time;
+    return filter_result;
 }
 struct perf_attr {uint32_t type,size;uint64_t config,period,sample,read_format,flags;uint32_t wakeup,bp;uint64_t rest[11];};
 static int open_event(int pid,int cpu_id)
@@ -105,7 +111,7 @@ static void *running(void *unused){(void)unused;emit(&actor);return NULL;}
 static int new_program(void)
 {
     struct kernel_bpf_program *p;assert(!kernel_heap_allocate_zeroed(&heap,1,sizeof(*p),(void **)&p));
-    bpf_object_initialize(&p->object,&heap,BPF_OBJECT_PROGRAM);p->type=BPF_TRACEPOINT;p->run_time=1;bpf_object_publish(&p->object);
+    bpf_object_initialize(&p->object,&heap,BPF_OBJECT_PROGRAM);p->type=BPF_TRACEPOINT;bpf_object_publish(&p->object);
     int fd=bpf_object_install(&files,&p->object,2,1);bpf_object_put(&p->object);return fd;
 }
 static void io(int fd,uint64_t command,uint64_t arg){assert(!bpf_perf_ioctl((void *)fds[fd],&actor,&files,command,arg));}
@@ -134,9 +140,10 @@ static void lifecycle(void)
     /* The return value combines all attached programs, not just the program
      * belonging to a qualified perf event; no early stop skips later BPF. */
     int p1=new_program(),p2=new_program(),f1=open_event(0,-1),f2=open_event(0,-1);
-    ((struct kernel_bpf_program *)fds[p1])->run_time=0;
+    filter_result=0;
     io(f1,0x40042408,p1);io(f2,0x40042408,p2);io(f1,0x2400,0);io(f2,0x2400,0);
     unsigned before=invocations;emit(&actor);assert(invocations==before+2 && !count(f1) && !count(f2));
+    filter_result=1;
     close_fd(f1);close_fd(f2);close_fd(p1);close_fd(p2);assert(!actor.borrows && !allocations);
 }
 static void pid_views(void)
@@ -153,6 +160,18 @@ static void pid_views(void)
     int newer=open_event(43,-1);assert(newer>=0&&replacement.borrows==1);
     close_fd(fd);close_fd(newer);close_fd(prog);local_other=&other;
     assert(!other.borrows&&!replacement.borrows&&!allocations);
+}
+static void recursion(void)
+{
+    int prog=new_program(),fd=open_event(0,-1);
+    assert(fd>=0);
+    io(fd,0x40042408,prog);io(fd,0x2400,0);
+    unsigned before=invocations;
+    reenter_vm=1;
+    emit(&actor);
+    assert(invocations==before+1 && count(fd)==1);
+    assert(((struct kernel_bpf_program *)fds[prog])->recursion_misses==1);
+    close_fd(fd);close_fd(prog);assert(!allocations);
 }
 static void attributes(void)
 {
@@ -194,4 +213,4 @@ static void cpu_clock(void)
     privileged=1;
 }
 
-int main(void){attributes();lifecycle();pid_views();cpu_clock();puts("BPF TRACE HOST PASS ABI targeting lifecycle concurrent close CPU clock");return 0;}
+int main(void){attributes();lifecycle();pid_views();cpu_clock();recursion();puts("BPF TRACE HOST PASS ABI targeting lifecycle concurrent close recursion CPU clock");return 0;}

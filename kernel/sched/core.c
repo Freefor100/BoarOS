@@ -1,3 +1,4 @@
+#include <kernel/bpf.h>
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
 #endif
@@ -572,6 +573,8 @@ enum kernel_scheduler_status scheduler_switch_claimed(
     struct kernel_task *previous, struct kernel_task *next)
 {
     kernel_assert_can_block();
+    if(__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SCHED_SWITCH),0))
+        kernel_bpf_sched_switch(previous,next);
     enum kernel_scheduler_status status = activate_thread_address_space(next);
     if (status != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
 #if BOAROS_COST_DIAGNOSTICS

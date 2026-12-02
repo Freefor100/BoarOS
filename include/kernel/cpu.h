@@ -103,6 +103,7 @@ struct kernel_cpu {
     uint64_t wait_generation, wait_generation_end;
 #endif
     struct kernel_cpu_statistics statistics;
+    unsigned bpf_trace_pending;
 };
 #if BOAROS_COST_DIAGNOSTICS
 _Static_assert(offsetof(struct kernel_cpu, cost) == 32, "cost assembly CPU prefix");

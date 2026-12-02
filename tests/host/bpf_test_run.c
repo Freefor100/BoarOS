@@ -11,6 +11,8 @@ static struct kernel_heap heap;
 static struct kernel_files files={.heap=&heap};
 static struct kernel_bpf_program program;
 static unsigned allocations,preempt,writes;
+uint32_t bpf_stats_users;
+static uint64_t clock_reads;
 static uintptr_t output_base;
 static unsigned output_start,output_end,fail_write;
 static size_t write_offsets[4];
@@ -36,7 +38,7 @@ unsigned kernel_cpu_get_boot_count(void){return 1;}
 void kernel_preempt_disable(void){assert(!preempt);preempt++;}
 void kernel_preempt_enable(void){assert(preempt);preempt--;}
 struct kernel_task *kernel_task_current(void){return NULL;}
-uint64_t kernel_time_monotonic_ns(void){static uint64_t n;return ++n;}
+uint64_t kernel_time_monotonic_ns(void){return ++clock_reads;}
 #define I(c,d,s,o,i) {c,d,s,o,i}
 #define EXIT I(0x95,0,0,0,0)
 static void load(unsigned type,struct kernel_bpf_insn *code,unsigned count)
@@ -56,8 +58,18 @@ int main(void)
     struct kernel_bpf_insn raw[]={I(0x79,0,1,8,0),EXIT};uint64_t ctx[12]={0,91};
     load(17,raw,2);assert(program.max_context_size==16);
     union bpf_attribute a={.test={.fd=7,.context_in=(uintptr_t)ctx,.context_in_size=8}};
-    assert(run(a,80,0,80,0)==-KERNEL_EINVAL && !program.run_count && !writes);
+    assert(run(a,80,0,80,0)==-KERNEL_EINVAL && !bpf_program_stats(&program).count && !writes);
     a.test.context_in_size=17;assert(!run(a,80,4,8,0) && user.test.result==91 && writes==1 && write_offsets[0]==4);
+    uint64_t before=clock_reads;
+    assert(bpf_runtime_run(&program,NULL,ctx,16,NULL,0)==91);
+    assert(clock_reads==before && !bpf_program_stats(&program).count);
+    bpf_stats_users=1;
+    assert(bpf_runtime_run(&program,NULL,ctx,16,NULL,0)==91);
+    assert(clock_reads==before+2 && bpf_program_stats(&program).count==1 &&
+        bpf_program_stats(&program).time==1);
+    bpf_stats_users=0;
+    assert(bpf_runtime_run(&program,NULL,ctx,16,NULL,0)==91 &&
+        clock_reads==before+2 && bpf_program_stats(&program).count==1);
     a.test.context_in_size=97;assert(run(a,80,0,80,0)==-KERNEL_EINVAL);unload();
     struct kernel_bpf_insn constant[]={I(0xb7,0,0,0,73),EXIT};load(17,constant,2);
     a=(union bpf_attribute){.test={.fd=7}};

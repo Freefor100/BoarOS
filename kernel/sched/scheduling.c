@@ -1,3 +1,4 @@
+#include <kernel/bpf.h>
 #include <kernel/credentials.h>
 #include <kernel/posix_timer.h>
 #include "private.h"
@@ -1079,6 +1080,18 @@ void ready_remove_locked(struct kernel_task *task)
 { KERNEL_RUN_SET(runs); ready_remove_owned(task); }
 #endif
 
+static void ready_trace_wakeup(struct kernel_task *task,int flags,struct kernel_cpu *target)
+{
+    if(!(flags&SCHED_READY_TRACE_WAKEUP))return;
+    task->wait.ready_flags &= ~SCHED_READY_TRACE_WAKEUP;
+    if(kernel_bpf_event_active(KERNEL_TRACE_SCHED_WAKEUP))
+#if BOAROS_MAX_CPUS > 1
+        kernel_bpf_sched_wakeup(task,target->logical_id);
+#else
+        kernel_bpf_sched_wakeup(task,0);
+    (void)target;
+#endif
+}
 static void ready_enqueue_at_locked(struct kernel_task *task, int flags
 #if BOAROS_MAX_CPUS > 1
     ,struct kernel_cpu *target
@@ -1102,6 +1115,7 @@ static void ready_enqueue_at_locked(struct kernel_task *task, int flags
         struct kernel_cpu *target=kernel_cpu_current();
 #endif
         dl_enqueue(cpu_queue(target),task,kernel_time_raw_ns());
+        ready_trace_wakeup(task,flags,target);
         /* Also publishes a newly earlier replenishment timer. */
         kernel_cpu_request_schedule(target);
         return;
@@ -1137,6 +1151,7 @@ static void ready_enqueue_at_locked(struct kernel_task *task, int flags
     enqueue_task(queue,&task->ready_node,task,flags&SCHED_READY_HEAD);
 #endif
     ready_wait_append(queue,task);
+    ready_trace_wakeup(task,flags,target);
     int preempt=!target->current || target->current->idle ||
         task->scheduling.priority>target->current->scheduling.priority ||
         fair_preempts(task,target->current,queue);

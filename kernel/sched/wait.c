@@ -1,3 +1,4 @@
+#include <kernel/bpf.h>
 #include <kernel/time.h>
 #include <kernel/timex.h>
 #include <kernel/errno.h>
@@ -301,6 +302,8 @@ void kernel_wait_backend_commit(struct kernel_task *task, uint64_t deadline, int
 }
 void kernel_wait_backend_notify(struct kernel_task *task, uint32_t reason)
 {
+    if(__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SCHED_WAKEUP),0))
+        task->wait.ready_flags |= SCHED_READY_TRACE_WAKEUP;
 #if BOAROS_COST_DIAGNOSTICS
     kernel_cost_wake(&task->cost);
     if (reason == KERNEL_WAIT_TIMEOUT && task->wait.deadline)

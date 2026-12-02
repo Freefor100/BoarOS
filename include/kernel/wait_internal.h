@@ -138,7 +138,8 @@ static inline uint64_t kernel_wait_signal_generation(const struct kernel_wait_re
 }
 extern struct kernel_raw_lock kernel_wait_domain;
 /* 阻塞提交清除上次的轮转及唤醒交接提示。 */
-enum { SCHED_READY_HEAD = 1, SCHED_READY_LOCAL = 2, SCHED_READY_HANDOFF = 4 };
+enum { SCHED_READY_HEAD = 1, SCHED_READY_LOCAL = 2, SCHED_READY_HANDOFF = 4,
+       SCHED_READY_TRACE_WAKEUP = 8 };
 void kernel_wait_domain_init(void);
 void kernel_wait_record_init(struct kernel_wait_record *);
 /* Node operations require their queue lock. Release that lock before notifying

@@ -1,4 +1,5 @@
 #include <kernel/raw_lock.h>
+#include <kernel/bpf.h>
 _Static_assert(__atomic_always_lock_free(4, 0), "raw locks require inline 32-bit atomics");
 
 void kernel_raw_lock_init(struct kernel_raw_lock *lock, uint32_t rank)
@@ -99,6 +100,8 @@ static inline void raw_release_finish(struct kernel_raw_guard *guard, unsigned r
 #else
     (void)cpu;
 #endif
+    if(__builtin_expect(cpu->bpf_trace_pending,0) && !cpu->preempt_depth)
+        kernel_bpf_trace_drain(cpu);
     arch_interrupt_restore(guard->interrupts);
 #if BOAROS_COST_DIAGNOSTICS
     if (guard->cost.epoch) kernel_cost_raw_lock(guard->cost, rank, guard->wait_ticks, hold);

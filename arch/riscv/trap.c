@@ -178,7 +178,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
                 kernel_task_timerslack_set(caller, frame->a1);
                 value = 0;
             } else value = (int64_t)kernel_task_timerslack_get(caller);
-            kernel_bpf_trace_exit(caller, number, value);
+            kernel_bpf_trace_exit(caller, number, value,frame->a0);
             frame->a0 = (uint64_t)value;
             frame->sepc += 4;
             if (caller->ptrace) kernel_ptrace_syscall_exit(caller, frame, number);
@@ -202,7 +202,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
         if (__builtin_expect((((result.action != KERNEL_SYSCALL_ACTION_RETURN) |
                                (result.value == -KERNEL_ERESTARTSYS) |
                                (frame->sepc > UINT64_MAX - 4U)) == 0), 1)) {
-            kernel_bpf_trace_exit(caller, (int32_t)request.number, result.value);
+            kernel_bpf_trace_exit(caller,(int32_t)request.number,result.value,request.arguments[0]);
             frame->a0 = (unsigned long)result.value;
             frame->sepc += 4U;
             if (__builtin_expect(caller->ptrace != NULL, 0))
@@ -220,7 +220,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
             if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) {
                 riscv_scheduler_fatal(frame, scheduler_status);
             }
-            kernel_bpf_trace_exit(kernel_task_current(), (int32_t)request.number, 0);
+            kernel_bpf_trace_exit_pc(kernel_task_current(),(int32_t)request.number,0,request.arguments[0],0);
             if (kernel_task_current()->ptrace) kernel_ptrace_syscall_exit(kernel_task_current(), frame, request.number);
             return;
         }
@@ -267,7 +267,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
         }
         if (result.action == KERNEL_SYSCALL_ACTION_SIGNAL_RETURN) {
             riscv_signal_restore_current(frame);
-            kernel_bpf_trace_exit(kernel_task_current(), (int32_t)frame->a7, (int64_t)frame->a0);
+            kernel_bpf_trace_exit_pc(kernel_task_current(),(int32_t)frame->a7,(int64_t)frame->a0,request.arguments[0],0);
             if (kernel_task_current()->ptrace) kernel_ptrace_syscall_exit(kernel_task_current(), frame, request.number);
             return;
         }
@@ -275,7 +275,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
             result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL) {
             riscv_trap_fatal(frame);
         }
-        kernel_bpf_trace_exit(caller, (int32_t)request.number, result.value);
+        kernel_bpf_trace_exit(caller,(int32_t)request.number,result.value,request.arguments[0]);
         if (result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value == -KERNEL_ERESTARTSYS) {
             if (caller->ptrace) {
                 uint64_t argument = frame->a0;
@@ -492,5 +492,5 @@ void riscv_trap_bad_return(struct riscv_trap_frame *frame)
 void riscv_bpf_first_return(struct riscv_trap_frame *frame)
 {
     if(frame->a7==220 || frame->a7==435)
-        kernel_bpf_trace_exit(kernel_task_current(),frame->a7,0);
+        kernel_bpf_trace_exit_pc(kernel_task_current(),frame->a7,0,kernel_task_current()->clone_arg0,0);
 }

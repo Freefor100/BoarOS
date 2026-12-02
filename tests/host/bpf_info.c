@@ -1,6 +1,7 @@
 #include "../../kernel/bpf/private.h"
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
+#include <kernel/trace_events.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -36,9 +37,11 @@ static void information(void)
     assert(size==sizeof(mi) && mi.id==41 && mi.max_entries==10 && mi.key_size==4);
     struct bpf_map_object *maps[]={&map};struct kernel_bpf_insn code[3]={{.code=0x18,.src_reg=1,.imm=7},{0},{.code=0x95}};
     struct bpf_program_binding binding={.pc=0,.map=&map};uint32_t funcs[2]={0,1},lines[4]={0,1,2,3};
+    struct bpf_cpu_stats stats[]={{.time=400,.count=6},{.time=56,.count=1}};
     struct kernel_bpf_program p={.object={.kind=BPF_OBJECT_PROGRAM,.id=9,.uid=42,.name="tracer"},
         .type=5,.count=3,.instructions=code,.bindings=&binding,.binding_count=1,.maps=maps,.map_count=1,
-        .loaded_at=123,.run_time=456,.run_count=7,.gpl=1,.function_info=funcs,.function_count=1,
+        .loaded_at=123,.execution=stats,.execution_cpus=2,.execution_stride=sizeof(*stats),
+        .gpl=1,.function_info=funcs,.function_count=1,
         .line_info=lines,.line_count=1};
     bpf_program_calculate_tag(&p);uint32_t ids[2]={0},fout[2],lout[4];struct kernel_bpf_insn translated[3];
     struct bpf_program_information pi={.map_count=2,.map_ids=(uintptr_t)ids,
@@ -64,5 +67,11 @@ static void information(void)
     char tpname[16]={0};struct bpf_link_information li={.payload={0,(uintptr_t)tpname,sizeof(tpname)}};size=sizeof(li);
     assert(!bpf_object_information(NULL,&link.object,(uintptr_t)&li,&size));
     assert(size==48 && li.program_id==9 && li.payload[0]==5 && li.payload[3]==1234 && !strcmp(tpname,"sys_enter"));
+    link.event=NULL;link.trace_event=KERNEL_TRACE_SYS_ENTER;link.type=1;
+    li=(struct bpf_link_information){.payload={(uintptr_t)tpname,sizeof(tpname)}};
+    size=sizeof(li);
+    assert(!bpf_object_information(NULL,&link.object,(uintptr_t)&li,&size));
+    assert(size==40 && li.program_id==9 && li.type==1 && li.payload[1]==10 &&
+        li.payload[2]==1234 && !strcmp(tpname,"sys_enter"));
 }
 int main(void){tags();information();puts("BPF INFO HOST PASS SHA256 nested buffers lengths metadata");}

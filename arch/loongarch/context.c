@@ -46,6 +46,7 @@ enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *chil
     child->fpu.width=child->fpu.saved ? 1 : 0;
     child->fpu.live_width=child->fpu.saved ? 1 : 0;
     *frame=*old; frame->regs[4]=0; frame->era+=4; frame->kernel_tp=(uintptr_t)child;
+    child->clone_arg0=old->regs[4];
     child->arch.signal_error_code=parent->arch.signal_error_code;
     frame->estat=0; frame->badv=0;
     if (stack) frame->regs[3]=stack;

@@ -1,4 +1,8 @@
 #include <kernel/cost.h>
+#include <kernel/bpf.h>
+#include <kernel/time.h>
+#include <kernel/errno.h>
+#include <kernel/task_state.h>
 #include <kernel/virtio_block.h>
 #include <kernel/page.h>
 #include <kernel/sync.h>
@@ -12,6 +16,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define VIRTIO_STATUS_ACKNOWLEDGE 1U
 #define VIRTIO_STATUS_DRIVER 2U
@@ -75,6 +80,7 @@ struct block_request {
     uint32_t data_length;
     uint32_t batch_members;
     int bounce_used;
+    uint64_t trace_id;
     unsigned char bounce[VIRTIO_BLOCK_SECTOR_SIZE];
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t publish_time;
@@ -375,6 +381,39 @@ static void wake(struct kernel_wait_queue *queue)
 static void diagnose_queue_fault(struct virtio_block_device *device,
     const char *reason, uint16_t used_index, uint16_t observed_count,
     uint32_t pending, const struct virtio_used_element *item);
+static char trace_block_operation(const struct block_request *request)
+{
+    switch(request->header.type){
+    case VIRTIO_BLOCK_REQUEST_IN:return 'R';
+    case VIRTIO_BLOCK_REQUEST_OUT:return 'W';
+    default:return 'F';
+    }
+}
+static uint32_t trace_block_device(const struct virtio_block_device *device)
+{
+    uint32_t encoded=(uint32_t)device->block.device_number;
+    return ((encoded&0xfff00U)<<12)|(encoded&255U)|((encoded>>12)&~255U);
+}
+static void trace_block_completion(const struct virtio_block_device *device,
+    const struct block_request *request)
+{
+    if(!kernel_bpf_event_active(KERNEL_TRACE_BLOCK_COMPLETE))return;
+    int error;
+    switch(request->result){
+    case KERNEL_BLOCK_STATUS_OK:error=0;break;
+    case KERNEL_BLOCK_STATUS_TIMEOUT:error=-KERNEL_ETIMEDOUT;break;
+    case KERNEL_BLOCK_STATUS_UNSUPPORTED:error=-KERNEL_EOPNOTSUPP;break;
+    default:error=-KERNEL_EIO;break;
+    }
+    struct kernel_trace_block_complete record={
+        .dev=trace_block_device(device),.sector=request->header.sector,
+        .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,.error=error,
+        .rwbs={trace_block_operation(request)},
+        .cmd=(1U<<16)|offsetof(struct kernel_trace_block_complete,cmd_text),
+        .event_ns=kernel_time_monotonic_ns(),.request_id=request->trace_id,
+    };
+    kernel_bpf_trace_capture(KERNEL_TRACE_BLOCK_COMPLETE,&record);
+}
 static void fail_device(struct virtio_block_device *device, enum kernel_block_status result)
 {
     __atomic_store_n(&device->state,VIRTIO_BLOCK_STATE_FAILED,__ATOMIC_RELAXED);
@@ -395,6 +434,7 @@ static void fail_device(struct virtio_block_device *device, enum kernel_block_st
         struct block_request *r = request_at(device, i);
         if (r->state == 2) {
             r->result = result; r->state = 3;
+            trace_block_completion(device,r);
 #if BOAROS_COST_DIAGNOSTICS
             enum kernel_cost_metric metric = (enum kernel_cost_metric)(COST_DEVICE0_REQUESTS + r->cost_device * 8);
             kernel_cost_add_tag(r->cost_tag, (enum kernel_cost_metric)(metric + 1), 1);
@@ -541,6 +581,7 @@ snapshot:
             fail_device(device, KERNEL_BLOCK_STATUS_IO); return;
         }
         r->state = 3;
+        trace_block_completion(device,r);
 #if BOAROS_COST_DIAGNOSTICS
         r->cost_completed = kernel_cost_clock();
         r->cost_woken = kernel_wait_queue_registrations(r->completion) != 0;
@@ -873,6 +914,7 @@ static void enqueue_request(struct virtio_block_device *device, struct block_req
     r->data_length = data_length; r->bounce_used = bounce;
     uint64_t publish_now = time_now();
     r->deadline = publish_now + device->timeout_ticks;
+    r->trace_id=0;
     account_inflight(device);
     device->statistics.requests++;
 #if BOAROS_COST_DIAGNOSTICS
@@ -940,6 +982,38 @@ static void publish_direct_chain(struct virtio_block_device *device,
     }
     d[indices[count + 1]] = (struct virtio_descriptor){physical + offsetof(struct block_request, status), 1, VIRTQ_DESC_WRITE, 0};
     enqueue_request(device,r,type,sector,indices[0],data_length,bounce,mask);
+}
+
+static void trace_block_publish(void *context,uint16_t previous)
+{
+    struct virtio_block_device *device=context;
+    static uint64_t request_generation;
+    int issue=kernel_bpf_event_active(KERNEL_TRACE_BLOCK_ISSUE);
+    const struct kernel_task *actor=arch_current_thread_get();
+    uint16_t published=device->queue.published_available;
+    uint64_t timestamp=issue?kernel_time_monotonic_ns():0;
+    for(;previous!=published;previous++){
+        uint16_t descriptor=device->queue.available->ring[previous&device->queue.index_mask];
+        struct block_request *request=device->queue.owners[descriptor].token;
+        request->trace_id=__atomic_add_fetch(&request_generation,1,__ATOMIC_RELAXED);
+        if(!issue)continue;
+        struct kernel_trace_block_issue record={
+            .dev=trace_block_device(device),.sector=request->header.sector,.bytes=request->data_length,
+            .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,
+            .rwbs={trace_block_operation(request)},
+            .cmd=(1U<<16)|offsetof(struct kernel_trace_block_issue,cmd_text),
+            .event_ns=timestamp,.request_id=request->trace_id,
+        };
+        if(actor)memcpy(record.comm,actor->comm,sizeof(record.comm));
+        kernel_bpf_trace_capture(KERNEL_TRACE_BLOCK_ISSUE,&record);
+    }
+}
+static enum virtio_status notify_requests(struct virtio_block_device *device)
+{
+    if(__builtin_expect(kernel_bpf_events_active(
+        (1U<<KERNEL_TRACE_BLOCK_ISSUE)|(1U<<KERNEL_TRACE_BLOCK_COMPLETE))!=0,0))
+        return virtio_split_notify_observed(&device->queue,&device->transport,0,trace_block_publish,device);
+    return virtio_split_notify(&device->queue,&device->transport,0);
 }
 
 static enum kernel_block_status publish_segments(struct virtio_block_device *device,
@@ -1022,7 +1096,7 @@ static enum kernel_block_status publish_request_locked(struct virtio_block_devic
     enum kernel_block_status status = publish_segments(device, r, type, sector,
         &data, type == VIRTIO_BLOCK_REQUEST_FLUSH ? 0 : 1, bounce);
     if (status == KERNEL_BLOCK_STATUS_OK) {
-        if (virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK) __builtin_trap();
+        if (notify_requests(device) != VIRTIO_OK) __builtin_trap();
         if (type == VIRTIO_BLOCK_REQUEST_FLUSH) {
             /* FLUSH owns its queue slot and descriptors before readers can
              * join. New writes wait for the durable completion. */
@@ -1612,7 +1686,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 ready_mask &= ~members;
             }
         }
-        if (published && virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK) __builtin_trap();
+        if (published && notify_requests(device) != VIRTIO_OK) __builtin_trap();
         if (writing && result != KERNEL_BLOCK_STATUS_OK) {
             for (uint32_t requests = owned; requests; requests &= requests - 1) {
                 unsigned i = first_descriptor(requests);
@@ -1859,7 +1933,7 @@ static enum kernel_block_status transfer_phase_indirect(struct virtio_block_devi
                 published = 1;
             }
             if (published && device_live(device) &&
-                virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK) __builtin_trap();
+                notify_requests(device) != VIRTIO_OK) __builtin_trap();
             /* An IRQ may have harvested a completion while the table was
              * built. Consume it before registering a new wait. */
             if (published || built) continue;
@@ -1955,7 +2029,7 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
                 } else {
                     publish_direct_chain(device,request,VIRTIO_BLOCK_REQUEST_IN,sector,segments,count,0,indices,mask);
                 }
-                if (virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK)
+                if (notify_requests(device) != VIRTIO_OK)
                     __builtin_trap();
                 enum kernel_block_status result=wait_request_locked(device,request,&guard);
                 release_request_locked(device, request);

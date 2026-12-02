@@ -286,7 +286,8 @@ static int helper_call(struct verifier*v,struct state*s,uint32_t id)
         }
         uint32_t n=desc.fixed_size;
         if(desc.kind==KERNEL_BPF_ARG_MAP_KEY)n=map.key_size;
-        else if(desc.kind==KERNEL_BPF_ARG_MAP_VALUE)n=map.value_size;
+        else if(desc.kind==KERNEL_BPF_ARG_MAP_VALUE || desc.kind==KERNEL_BPF_ARG_MAP_VALUE_OUT)
+            n=map.value_size;
         else if(desc.size_arg) {
             if(desc.size_arg>5||s->r[desc.size_arg].type!=SCALAR||s->r[desc.size_arg].max>UINT32_MAX)
                 return fail(v,"unbounded helper memory size");
@@ -300,7 +301,8 @@ static int helper_call(struct verifier*v,struct state*s,uint32_t id)
             if(r.type==STACK||r.type==VALUE||r.type==RING||r.type==PACKET)continue;
             return fail(v,"invalid zero-size helper pointer");
         }
-        enum memory_operation operation=desc.kind==KERNEL_BPF_ARG_MEM_WRITE?
+        enum memory_operation operation=desc.kind==KERNEL_BPF_ARG_MEM_WRITE ||
+            desc.kind==KERNEL_BPF_ARG_MAP_VALUE_OUT?
             MEMORY_CHECK_WRITE:MEMORY_READ;
         if(!memory(v,s,r,0,n,operation,0,0))return 0;
         if(operation==MEMORY_CHECK_WRITE)output_sizes[a]=n;

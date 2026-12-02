@@ -120,6 +120,7 @@ struct kernel_task {
     uint64_t stack_physical_address;
     uintptr_t stack_low;
     uintptr_t stack_high;
+    uint64_t clone_arg0;
     struct kernel_task *next;
     struct kernel_task *all_next;
     struct kernel_task *all_previous;

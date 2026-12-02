@@ -10,12 +10,13 @@
 #include "abi.h"
 
 enum bpf_object_kind { BPF_OBJECT_PROGRAM=0, BPF_OBJECT_MAP,
-    BPF_OBJECT_BTF, BPF_OBJECT_LINK, BPF_OBJECT_PERF, BPF_OBJECT_KINDS };
+    BPF_OBJECT_BTF, BPF_OBJECT_LINK, BPF_OBJECT_PERF, BPF_OBJECT_KINDS,
+    BPF_OBJECT_STATS=BPF_OBJECT_KINDS };
 struct bpf_object {
     struct bpf_object *left,*right;
     struct kernel_heap *heap;
     uint32_t references,id,uid;
-    uint8_t height,kind,published;
+    uint8_t height,kind,published,stats_enabled;
     char name[16];
 };
 struct bpf_btf {
@@ -46,7 +47,7 @@ struct kernel_bpf_program {
     struct bpf_map_object **maps;
     struct bpf_btf *btf;
     struct kernel_bpf_vm_env environment;
-    uint64_t loaded_at,run_time,run_count,recursion_misses;
+    uint64_t loaded_at,recursion_misses;
     uint32_t type,count,classic_count,binding_count;
     uint32_t map_count,max_context_size;
     uint8_t gpl,prepared;
@@ -60,13 +61,27 @@ struct kernel_bpf_program {
     void *function_info,*line_info;
     uint32_t function_count,function_size,line_count,line_size;
 };
+struct bpf_cpu_stats { uint64_t time,count; };
+static inline struct bpf_cpu_stats *bpf_program_cpu_stats(const struct kernel_bpf_program *p,unsigned cpu)
+{ return (void *)((char *)p->execution+cpu*p->execution_stride); }
+static inline struct bpf_cpu_stats bpf_program_stats(const struct kernel_bpf_program *p)
+{
+    struct bpf_cpu_stats total={0};
+    for(unsigned cpu=0;cpu<p->execution_cpus;cpu++){
+        const struct bpf_cpu_stats *stats=bpf_program_cpu_stats(p,cpu);
+        total.time+=__atomic_load_n(&stats->time,__ATOMIC_RELAXED);
+        total.count+=__atomic_load_n(&stats->count,__ATOMIC_RELAXED);
+    }
+    return total;
+}
+extern uint32_t bpf_stats_users;
 struct bpf_perf {
     struct bpf_object object;
     struct bpf_perf *next,*previous;
     struct kernel_bpf_program *program;
     struct kernel_task *target_task;
     struct bpf_link *link; /* weak; protected by trace lock */
-    uint64_t cookie,count,read_format;
+    uint64_t cookie,count,read_format,registered_at,attached_at;
     int32_t pid,cpu;
     uint32_t event;
     uint8_t enabled,registered,file_closed;
@@ -78,8 +93,9 @@ struct bpf_link {
     struct bpf_object object;
     struct bpf_perf *event;
     struct kernel_bpf_program *program;
-    uint64_t cookie;
-    uint32_t type;
+    struct bpf_link *trace_next;
+    uint64_t cookie,attached_at;
+    uint32_t type,trace_event;
     uint8_t detached;
 };
 void bpf_object_initialize(struct bpf_object *, struct kernel_heap *, unsigned kind);
@@ -93,6 +109,8 @@ struct bpf_object *bpf_object_fd(struct kernel_files *,int32_t,unsigned kind,int
 enum {BPF_FD_READ=1,BPF_FD_WRITE=2};
 struct bpf_map_object *bpf_map_fd(struct kernel_files *,int32_t,unsigned access,int *error);
 int bpf_object_install(struct kernel_files *,struct bpf_object *,uint32_t flags,uint32_t fd_flags);
+int bpf_object_install_prepared(struct kernel_files *,struct bpf_object *,uint32_t,uint32_t,
+    int (*prepare)(struct bpf_object *));
 int bpf_object_file(struct kernel_heap *,struct bpf_object *,uint32_t flags,
     struct kernel_open_file_description **);
 int bpf_user_copy(struct kernel_mm *,uint64_t,void *,size_t,int from_user);
@@ -106,6 +124,8 @@ int bpf_runtime_prepare(struct kernel_bpf_program *);
 void bpf_runtime_release(struct kernel_bpf_program *);
 uint64_t bpf_runtime_run(struct kernel_bpf_program *,struct kernel_task *,void *,
     uint32_t context_size,const struct kernel_bpf_packet *,uint64_t cookie);
+uint64_t bpf_runtime_run_raw(struct kernel_bpf_program *,struct kernel_task *,uint64_t args[2],
+    size_t registers_size,uint64_t cookie);
 /* The supported __sk_buff metadata prefix, owned by one packet invocation. */
 struct bpf_skb_context {
     uint32_t length,packet_type,mark,queue,protocol,vlan_present,vlan_tci,vlan_protocol;
@@ -126,6 +146,7 @@ void bpf_perf_close_file(struct bpf_perf *);
 int bpf_perf_ioctl(struct bpf_perf *,struct kernel_task *,struct kernel_files *,
     uint64_t command,uint64_t argument);
 int64_t bpf_link_create(struct kernel_files *,union bpf_attribute *);
+int bpf_raw_tracepoint_open(struct kernel_files *,struct kernel_mm *,const union bpf_attribute *);
 int bpf_perf_read(struct bpf_perf *,void *,size_t,size_t *);
 int bpf_pin_object(const struct kernel_fs_context *,const char *,struct bpf_object *);
 int bpf_get_pinned(const struct kernel_fs_context *,const char *,uint32_t,

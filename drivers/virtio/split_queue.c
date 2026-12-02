@@ -110,17 +110,27 @@ enum virtio_status virtio_split_enqueue(struct virtio_split_queue *q,struct virt
     if(status==VIRTIO_OK)publish_available(q);
     return status;
 }
-enum virtio_status virtio_split_notify(struct virtio_split_queue *q,struct virtio_transport *t,uint16_t queue)
+static inline enum virtio_status notify(struct virtio_split_queue *q,struct virtio_transport *t,
+    uint16_t queue,void (*observe)(void *,uint16_t),void *context)
 {
     if(!q || !q->size || !t || !t->ops.write)return VIRTIO_INVALID;
     if(q->fault.reason || q->transport!=t || !t->started || t->quiescent)return VIRTIO_STATE;
-    if (q->next_available!=q->published_available)publish_available(q);
+    if(q->next_available!=q->published_available){
+        uint16_t first=q->published_available;
+        publish_available(q);
+        if(observe)observe(context,first);
+    }
     /* Publish the new index before reading the device's suppression hint. */
     arch_dma_barrier();
     if (!(q->used->flags & VIRTIO_USED_NO_NOTIFY))
         t->ops.write(t->context,VIRTIO_REG_QUEUE_NOTIFY,queue);
     return VIRTIO_OK;
 }
+enum virtio_status virtio_split_notify(struct virtio_split_queue *q,struct virtio_transport *t,uint16_t queue)
+{ return notify(q,t,queue,NULL,NULL); }
+enum virtio_status virtio_split_notify_observed(struct virtio_split_queue *q,struct virtio_transport *t,
+    uint16_t queue,void (*observe)(void *,uint16_t),void *context)
+{ return notify(q,t,queue,observe,context); }
 enum virtio_status virtio_split_publish(struct virtio_split_queue *q,struct virtio_transport *t,
     uint16_t queue,uint16_t head,void *token,uint32_t min_length,uint32_t max_length)
 {
