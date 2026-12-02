@@ -326,7 +326,7 @@ enum kernel_scheduler_status kernel_wait_prepare_poll(struct kernel_wait_queue *
         wait_prepare(queue,0,KERNEL_WAIT_INTERRUPTIBLE,mask,token);
 }
 static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
-    int committed_locked)
+    int committed_locked, unsigned ready_flags)
 {
     if (!token || !token->task || !token->generation) return 0;
     struct kernel_wait_record *record=kernel_wait_record_of(token->task);
@@ -357,6 +357,7 @@ static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
 #endif
     if (phase==KERNEL_WAIT_COMMITTED) {
         if (!committed_locked) return -1;
+        record->ready_flags |= ready_flags;
         kernel_wait_backend_notify(token->task,reason);
         if (record->on_cpu) record->ready_pending=1;
         else kernel_wait_backend_ready(token->task);
@@ -369,14 +370,14 @@ int kernel_wait_notify_locked(const struct kernel_wait_token *token,uint32_t rea
 {
 #if BOAROS_USER_SMP
     /* The scheduler domain alone no longer excludes a local commit. */
-    int notified=notify_locked(token,reason,0);
+    int notified=notify_locked(token,reason,0,0);
     if (notified>=0) return notified;
     struct kernel_raw_guard run __attribute__((cleanup(kernel_raw_scope_release)))={0};
     int local=kernel_wait_backend_lock_local(token,&run,1);
-    if (local>=0) return local ? notify_locked(token,reason,1) : 0;
+    if (local>=0) return local ? notify_locked(token,reason,1,0) : 0;
     KERNEL_RUN_SET(runs);
 #endif
-    return notify_locked(token,reason,1);
+    return notify_locked(token,reason,1,0);
 }
 static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
 {
@@ -399,7 +400,7 @@ static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
     /* Only the shared deadline owner can remove a timed wait. */
     if ((state&3U)==KERNEL_WAIT_COMMITTED && !(state&KERNEL_WAIT_STATE_TIMED)) {
         int result=kernel_wait_backend_lock_local(token,&guard,0);
-        if (result>0) return notify_locked(token,reason,1);
+        if (result>0) return notify_locked(token,reason,1,0);
         if (!result) return 0;
     }
     kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
@@ -587,11 +588,11 @@ int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
         if (node->borrow_owner != queue) __builtin_trap();
         notification->token = (struct kernel_wait_token){node->task, node->generation};
         kernel_wait_task_pin(node->task);
-        notification->direct = 1;
+        notification->direct = KERNEL_WAIT_DELIVERY_DIRECT;
     } else {
         if (!cursor_prepare_queue_locked(queue, &notification->cursor, 0, event, NULL))
             return 0;
-        notification->direct = 0;
+        notification->direct = KERNEL_WAIT_DELIVERY_CURSOR;
     }
     notification->queue = queue;
     return 1;
@@ -602,7 +603,16 @@ void kernel_wait_notification_wake(struct kernel_wait_notification *notification
     if (notification->direct) {
         /* The token owns the task record. Later registrations and source
          * teardown do not change this captured notification. */
+#if BOAROS_MAX_CPUS == 1
+        {
+            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+            unsigned flags = notification->direct == KERNEL_WAIT_DELIVERY_HANDOFF ?
+                SCHED_READY_HANDOFF : 0;
+            (void)notify_locked(&notification->token, KERNEL_WAIT_WOKEN, 1, flags);
+        }
+#else
         (void)notify_token(&notification->token, KERNEL_WAIT_WOKEN);
+#endif
         kernel_wait_task_unpin(notification->token.task);
     } else {
         kernel_wait_cursor_wake(&notification->cursor, 1);

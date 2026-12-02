@@ -137,6 +137,8 @@ static inline uint64_t kernel_wait_signal_generation(const struct kernel_wait_re
 #endif
 }
 extern struct kernel_raw_lock kernel_wait_domain;
+/* 阻塞提交清除上次的轮转及唤醒交接提示。 */
+enum { SCHED_READY_HEAD = 1, SCHED_READY_LOCAL = 2, SCHED_READY_HANDOFF = 4 };
 void kernel_wait_domain_init(void);
 void kernel_wait_record_init(struct kernel_wait_record *);
 /* Node operations require their queue lock. Release that lock before notifying
@@ -159,13 +161,18 @@ struct kernel_wait_cursor {
     uint64_t event;
     struct kernel_task *recipient;
 };
+enum kernel_wait_delivery {
+    KERNEL_WAIT_DELIVERY_CURSOR,
+    KERNEL_WAIT_DELIVERY_DIRECT,
+    KERNEL_WAIT_DELIVERY_HANDOFF,
+};
 struct kernel_wait_notification {
     struct kernel_wait_queue *queue;
     union {
         struct kernel_wait_cursor cursor;
         struct kernel_wait_token token;
     };
-    int direct;
+    enum kernel_wait_delivery direct;
 };
 /* For queues whose task nodes stay registered until their owner finishes.
  * Capture under the producer's condition lock, deliver after unlocking. */

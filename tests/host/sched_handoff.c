@@ -1,4 +1,5 @@
 #include "../../kernel/sched/private.h"
+#include "../../kernel/seccomp_notify.h"
 #include <arch/timer.h>
 #include <kernel/mm_backend.h>
 #include <kernel/signal.h>
@@ -34,6 +35,8 @@ void kernel_ptrace_dispose(struct kernel_task *task)
 { assert(!task->ptrace); }
 void kernel_namespace_put(struct kernel_namespace *ns)
 { assert(!ns); }
+void seccomp_listener_drop_filter(struct seccomp_listener *listener)
+{ assert(!listener); }
 int kernel_signal_has_pending(const struct kernel_task *task)
 { (void)task;__builtin_trap(); /* These kernel actors have no signal state. */ }
 enum kernel_signal_status kernel_signal_release_table(struct kernel_task *task)
@@ -288,6 +291,28 @@ static void fair_peer_wake_case(int nice, unsigned competitors, uint32_t slice, 
     assert(switches==1 && selected==&peer);
 }
 
+static void fair_handoff_case(int hinted, int nice, int policy,
+    int64_t advance, unsigned expected)
+{
+    setup(KERNEL_SCHED_OTHER, 0, 0);
+    kernel_sched_dequeue(&scheduler.runqueue, &peer.ready_node);
+    running.arch.user_mode = peer.arch.user_mode = 1;
+    running.ready_node.fair.key = KERNEL_SCHED_WAKE_NS;
+    peer.ready_node.fair.key = KERNEL_SCHED_WAKE_NS + advance;
+    peer.fair_queue = &scheduler.runqueue;
+    peer.accounted = 1;
+    peer.scheduling.nice = nice;
+    peer.scheduling.policy = policy;
+    peer.wait.ready_flags = hinted ? SCHED_READY_HANDOFF : 0;
+    ready_append(&peer);
+    assert(!scheduler_reschedule(0, 0, 0));
+    assert(switches == expected);
+    if (expected) {
+        assert(selected == &peer && !peer.wait.ready_flags);
+        assert(peer.ready_node.fair.key <= running.ready_node.fair.key);
+    }
+}
+
 static void fair_sleep_credit_case(uint64_t credit)
 {
     setup(KERNEL_SCHED_OTHER, 0, 0);
@@ -453,6 +478,11 @@ int main(int argc,char **argv)
     fair_peer_wake_case(-1,0,0,0);
     fair_peer_wake_case(0,9,0,0);
     fair_peer_wake_case(0,0,0,1);
+    fair_handoff_case(0, 0, KERNEL_SCHED_OTHER, -100000, 0);
+    fair_handoff_case(1, 0, KERNEL_SCHED_OTHER, -100000, 1);
+    fair_handoff_case(1, 0, KERNEL_SCHED_OTHER, 100000, 0);
+    fair_handoff_case(1, 5, KERNEL_SCHED_OTHER, -100000, 0);
+    fair_handoff_case(1, 0, KERNEL_SCHED_BATCH, -100000, 0);
     fair_sleep_credit_case(0);
     fair_sleep_credit_case(KERNEL_SCHED_WAKE_NS / 2);
     fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 2, 1);
