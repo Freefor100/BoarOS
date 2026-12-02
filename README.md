@@ -93,7 +93,7 @@ BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmet
 ### 5. 多核网络协议栈、eBPF 与可观测性
 - **双栈协议与多核 TCP 分片**。基于 lwIP 支持 IPv4 和 IPv6 的 TCP、用户数据报协议（User Datagram Protocol，UDP）、无状态地址自动配置（Stateless Address Autoconfiguration，SLAAC）、组播（IGMPv2 / MLDv1）以及原始 ICMP 套接字。已建立的 TCP 连接由归属核推进，用户数据复制与阻塞等待留在调用核。数据路径可以合并相邻的纯确认报文、复用 IPv4 直连路由信息，并向回环对端直接交付报文。
 - **套接字与共享报文环**。本地域套接字（`AF_UNIX`）支持传递文件描述符与进程凭据。链路层套接字（`AF_PACKET`）可将报文复制到共享内存接收环（`TPACKET_V3`），抓包程序映射该环后可直接读取整块报文，省去逐包接收系统调用和从环到用户缓冲区的复制。运行时网络配置使用 `rtnetlink`。
-- **原生 eBPF 与内置性能归因**：双架构共用静态安全校验器与每核独立解释器，支持 `ARRAY` / `HASH` / `PERCPU` / `RINGBUF` 等映射类型、套接字包过滤与 `raw_syscalls` 系统调用跟踪点；构建期利用 `pahole` 从内核自身调试信息生成真实 BTF 并挂载于 `/sys/kernel/btf/vmlinux`。调试构建还可开启 `COST_DIAGNOSTICS`，通过 `/proc/boaros_cost` 输出精细的内核时间与计数归因快照。
+- **原生 eBPF 与内置性能归因**。双架构共用静态校验器和每核解释器，支持数组、哈希表、队列、栈与环形缓冲区。程序可以过滤套接字报文，观察系统调用及调度交接，也可以按请求代次配对 VirtIO 块设备的提交和完成。构建时由 `pahole` 从内核调试信息生成 BTF，运行时通过 `/sys/kernel/btf/vmlinux` 提供。启用 `COST_DIAGNOSTICS` 的诊断构建通过 `/proc/boaros_cost` 提供内核阶段计时。详见 [eBPF 程序执行与事件跟踪](docs/modules/kernel-bpf.md)。
 
 ---
 

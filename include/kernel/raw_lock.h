@@ -110,6 +110,9 @@ typedef struct {
     struct kernel_cpu *cpu;
     uint32_t previous_depth;
 } kernel_task_lock_guard;
+#if defined(__riscv) || defined(__loongarch__)
+void kernel_bpf_trace_drain(struct kernel_cpu *);
+#endif
 static inline void kernel_task_lock_acquire(struct kernel_raw_lock *lock,
     kernel_task_lock_guard *guard)
 {
@@ -132,6 +135,13 @@ static inline void kernel_task_lock_release(kernel_task_lock_guard *guard)
     guard->cpu=0;
     __asm__ volatile("" ::: "memory");
     cpu->preempt_depth=guard->previous_depth;
+#if defined(__riscv) || defined(__loongarch__)
+    if(__builtin_expect(cpu->bpf_trace_pending,0) && !cpu->preempt_depth){
+        uintptr_t irq=arch_interrupt_save();
+        kernel_bpf_trace_drain(cpu);
+        arch_interrupt_restore(irq);
+    }
+#endif
 }
 static inline void kernel_task_lock_scope_release(kernel_task_lock_guard *guard)
 { if (guard->cpu) kernel_task_lock_release(guard); }

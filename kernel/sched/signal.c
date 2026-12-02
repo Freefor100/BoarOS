@@ -1203,8 +1203,9 @@ static void signal_resume_stopped(struct kernel_task *task)
     if ((task->signal_pending | (leader ? leader->group_pending : 0)) & ~task->signal_blocked)
         scheduler_signal_request_locked(task);
 #endif
+    task->wait.ready_flags |= SCHED_READY_TRACE_WAKEUP;
     if (task->wait.on_cpu) task->wait.ready_pending = 1;
-    else ready_enqueue_locked(task, 0);
+    else ready_enqueue_locked(task,SCHED_READY_TRACE_WAKEUP);
 }
 
 static void signal_prepare_group(struct kernel_task *task, uint32_t sig,int nosleep)

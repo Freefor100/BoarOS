@@ -1,8 +1,8 @@
-# eBPF 子系统与系统调用跟踪
+# eBPF 程序执行与事件跟踪
 
-扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）允许用户态程序在经过内核严格静态安全验证后，以沙箱字节码的形式动态注入内核执行，用于高性能网络包过滤、系统调用追踪与可观测性分析。
+扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）允许用户态程序在经过内核严格静态安全验证后，以沙箱字节码的形式在内核挂接点执行，用于网络包过滤和事件跟踪。
 
-BoarOS 在 `kernel/bpf/` 中为 RISC-V 64 与 LoongArch 64 实现了一套**双架构完全共享的 eBPF/cBPF 子系统**，包含静态安全校验器、每核独立解释器、五大标准映射结构（Map）、BPF 文件系统（`bpffs`）、基于内核自身调试信息自动生成的 **BPF 类型格式（BPF Type Format，BTF）**，以及面向 `raw_syscalls` 的跟踪点与软件 CPU 时钟计数器，可直接运行未经修改的上游 **`bpftool`、`libbpf` 与 `bpftrace`**。
+RISC-V 64 与 LoongArch 64 共用程序校验器、每核解释器、数据映射和对象管理。用户可以把过滤器挂到套接字，也可以跟踪系统调用、调度交接和 VirtIO 块设备请求。内核从本身的调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 和 `bpftrace` 查询或加载程序。
 
 ---
 
@@ -13,7 +13,7 @@ BoarOS 在 `kernel/bpf/` 中为 RISC-V 64 与 LoongArch 64 实现了一套**双�
 | `kernel/bpf/syscall.c`、`objects.c` | `bpf(280)` 系统调用入口、对象引用计数与全局 ID 索引、冻结（Freeze）与权限校验 |
 | `kernel/bpf/verify.c`、`classic.c` | eBPF 路径敏感静态校验器、常量折叠、经典 cBPF DAG 校验与指令翻译 |
 | `kernel/bpf/vm.c`、`runtime.c`、`program.c` | 统一 eBPF 字节码解释器、每核预分配无锁执行工作区、辅助函数（Helper）与 `PROG_TEST_RUN` |
-| `kernel/bpf/maps.c`、`ringbuf.c` | `ARRAY`、`HASH`、`PERCPU_ARRAY`、`PERCPU_HASH` 与零拷贝共享环形缓冲 `RINGBUF` |
+| `kernel/bpf/maps.c`、`ringbuf.c` | 数组、哈希表、队列、栈与共享环形缓冲 |
 | `kernel/bpf/btf.c`、`tools/embed-btf.py` | BTF v1 解析、类型环路校验、映射/程序绑定以及内核 ELF 的内嵌 `vmlinux` BTF 管线 |
 | `kernel/bpf/trace.c`、`fs/bpffs.c` | `perf_event_open(241)` 跟踪点绑定、软件 CPU 时钟计数器与 `bpffs` 对象持久化挂载 |
 
@@ -42,22 +42,26 @@ BoarOS 在 `kernel/bpf/` 中为 RISC-V 64 与 LoongArch 64 实现了一套**双�
 flowchart LR
     User["用户态工具（bpftool / libbpf / bpftrace）"]
     Syscall["bpf(280) 系统调用 / mmap 映射 / bpffs 路径"]
-    Maps["五大 Map 结构<br/>ARRAY · HASH · PERCPU_ARRAY · PERCPU_HASH · RINGBUF"]
+    Maps["数组、哈希表、队列、栈、共享环形缓冲"]
     Prog["已校验 eBPF 程序（每核独立执行）<br/>通过 Helper 读写 Map 与提交 RingBuf 记录"]
-    Hooks["内核挂载点<br/>Socket 过滤（TCP/UDP/UNIX/PACKET）· raw_syscalls 跟踪点"]
+    Hooks["内核挂载点<br/>套接字过滤 · 系统调用 · 调度 · 块设备"]
 
     User <--> Syscall
     Syscall <--> Maps
     Hooks --> Prog
     Prog <--> Maps
-    Maps -. "RingBuf / ARRAY 共享物理页零拷贝" .-> User
+    Maps -. "通过共享页映射读取" .-> User
 ```
 
-- **支持的 Map 类型**：
-  - `ARRAY`（1）与 `PERCPU_ARRAY`（5）：连续索引数组，支持 `BPF_F_MMAPABLE` 连续物理页映射（供全局变量/只读数据段共享）与 `BPF_MAP_FREEZE` 冻结；
-  - `HASH`（2）与 `PERCPU_HASH`（6）：预分配哈希表，支持原子 `LOOKUP_AND_DELETE`；并发删除或替换时将仍被运行中程序借用的旧值延迟至执行结束后回收；
-  - `RINGBUF`（27）：采用 Linux 标准共享页布局（1 页消费者指针 + 1 页生产者指针 + 连续两次映射的数据页环），通过 `BUSY`/`DISCARD` 头部状态原子发布记录，并接入 `poll`/`epoll` 等待队列，实现内核向用户态的高吞吐零拷贝事件流传输。
-- **批量操作与持久化挂载**：普通与 Per-CPU Map 均支持 `*_BATCH` 批量读写/删除；通过 `bpffs`（魔数 `0xcafe4a11`）的 `BPF_OBJ_PIN` / `BPF_OBJ_GET`，可将程序、Map、BTF 与 Link 持久化挂载到文件系统路径，解除对原进程文件描述符的依赖。
+| 类型 | 元素与生命周期 |
+| --- | --- |
+| `HASH`（1）、`PERCPU_HASH`（5） | 支持原子查询并删除，以及按键批量操作。已被解释器借用的旧值在执行结束后回收。 |
+| `ARRAY`（2）、`PERCPU_ARRAY`（6） | 数字索引的固定长度数组。普通 `ARRAY` 支持 `BPF_F_MMAPABLE`。 |
+| `LRU_HASH`（9）、`LRU_PERCPU_HASH`（10） | 增加最近最少使用（Least Recently Used，LRU）淘汰。程序查询更新热度，用户查询与枚举保留原顺序。每核版本的值各核独立，淘汰顺序由同一映射共享。 |
+| `QUEUE`（22）、`STACK`（23） | 分别按先进先出和后进先出读取。用户态用 `LOOKUP_ELEM` 查看、用 `LOOKUP_AND_DELETE_ELEM` 取出。满时可用 `BPF_EXIST` 丢弃最早写入的元素，为新元素腾出位置。 |
+| `RINGBUF`（27） | 消费者位置、生产者位置及两段连续的虚拟地址映射共享物理页。`bpf_ringbuf_reserve()` 返回当前解释器的临时载荷空间，提交时把载荷复制到共享页，然后发布记录。用户态从映射直接消费。 |
+
+用 `BPF_OBJ_PIN` 将程序、映射、类型信息或挂接对象保存在 `bpffs` 路径，其他进程可用 `BPF_OBJ_GET` 重新打开。路径持有自己的对象引用，删除路径、关闭文件描述符和执行结束分别归还各自的引用。
 
 ---
 
@@ -65,7 +69,7 @@ flowchart LR
 
 ### 4.1 由 BoarOS 自身构建自动生成的 BTF
 
-不同于硬编码伪造一份 Linux 结构体的做法，BoarOS 在构建流程中真正打通了完整的 BTF 工具链：
+构建工具从当前内核的调试信息生成类型数据，步骤如下。
 1. 编译内核生成带完整 DWARF 调试信息的 ELF；
 2. 由离线构建或系统安装的 `pahole` 从本次编译出的 BoarOS 内核 ELF 直接提取生成真实二进制 BTF；
 3. `tools/embed-btf.py` 将其嵌入最终内核段 `__boaros_btf_start..__boaros_btf_end`；
@@ -74,7 +78,11 @@ flowchart LR
 ### 4.2 套接字过滤、跟踪点与线程软件时钟
 
 - **套接字过滤（`BPF_PROG_TYPE_SOCKET_FILTER`）**：支持 `SO_ATTACH_FILTER` / `SO_ATTACH_BPF` / `SO_LOCK_FILTER`（TCP `accept` 自动继承过滤器与锁定状态）。UDP/TCP 在协议状态机变化前执行，直接跨 `pbuf` 链读取报文载荷而无需拼装完整副本；同时支持 `BPF_PROG_TEST_RUN` 离线测试以太网/三层输入。
-- **`raw_syscalls` 系统调用跟踪点**：`tracefs` 暴露真实的 `events/raw_syscalls/sys_enter` 与 `sys_exit` 事件 ID 和字段格式。用户通过 `perf_event_open(241)`（`PERF_TYPE_TRACEPOINT`）创建事件，再用 `PERF_EVENT_IOC_SET_BPF` 或现代 `BPF_LINK_CREATE` 挂载最多 64 个 eBPF 程序；钩子分别位于公共分派入口 `kernel_bpf_trace_enter()` 与架构返回边界 `kernel_bpf_trace_exit()`（在信号处理前记录真实返回值，包括 `-ERESTART*`）。
+- **系统调用。** 格式化的 `raw_syscalls:sys_enter` 提供调用号与六个参数，`sys_exit` 提供调用号和返回值。原始跟踪程序用 `BPF_RAW_TRACEPOINT_OPEN` 按 `sys_enter` 或 `sys_exit` 挂接。它读取两个 64 位参数槽，第一个指向当次寄存器快照，第二个在入口为调用号、在出口为返回值。快照只在当次程序执行期间有效。
+- **调度。** `sched_wakeup` 在已阻塞任务加入可运行队列时记录任务和目标核。`sched_switch` 在调度器实际交接时记录离开和进入运行的任务。按线程编号和发生时间配对，可以测量唤醒到被调度的时间。
+- **块设备。** VirtIO 驱动在发布可用描述符环后记录 `block_rq_issue`，回收设备完成项或复位结束在途请求时记录 `block_rq_complete`。记录包含设备、扇区范围、操作类型与请求代次，完成记录额外包含错误码。两端使用 `event_ns` 和 `request_id` 配对。同一槽位多次复用会产生不同代次。探针开启之前已提交的请求可能只有完成记录，其代次为零。
+- **格式化事件挂接。** 跟踪文件系统 `tracefs` 的 `events/<类别>/<事件>/id` 和 `format` 描述事件编号与实际字段。用 `perf_event_open(241)` 打开事件，再用 `PERF_EVENT_IOC_SET_BPF` 或 `BPF_LINK_CREATE` 挂接。持锁路径只记录快照，程序在原核释放保护后执行。分析调度或设备延迟时读取 `event_ns`，它保留了事件发生时刻。`/sys/kernel/tracing/dropped_events` 给出每核暂存区溢出的累计丢失总数。
+- **按需运行统计。** 具备 `CAP_SYS_ADMIN` 的调用者可用 `BPF_ENABLE_STATS` 返回一个统计文件描述符。只要仍有统计对象存活，解释器就累加各核的运行次数和耗时。最后一个对象释放后停止计量，已累计数据可继续从程序信息读取。
 - **单线程软件 CPU 时钟计数器**：`perf_event_open(241)` 同时支持 `PERF_TYPE_SOFTWARE` + `PERF_COUNT_SW_CPU_CLOCK`（`cpu = -1`），利用调度器实际运行权交接记录的线程累计调度纳秒数（`kernel_task_scheduled_ns`），支持启停、清零、`PERF_FORMAT_ID` 读取及跨核迁移跟随，线程退出后仍可读出最终累计值。
 
 ---
@@ -87,8 +95,8 @@ flowchart LR
 | 项目 | 当前实现规则 |
 | :--- | :--- |
 | **特权与开关** | 加载特权程序与 Map 检查 `CAP_BPF`，跟踪检查 `CAP_PERFMON`（同时兼容 `CAP_SYS_ADMIN`）；`/proc/sys/kernel/unprivileged_bpf_disabled` 默认值 `2`，特权用户可在 `0`/`2` 间切换，置 `1` 后不可逆关闭。 |
-| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT` 以及供工具能力探测使用的 `KPROBE` 加载；尚未接入即时编译（JIT）、`XDP`/`TC`、硬件性能监控单元（PMU）以及真实 `kprobe`/`uprobe`/`fentry` 挂载。 |
-| **内置 Helper 集合** | Map 查找/更新/删除、单调/启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
+| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT` 以及供工具能力探测使用的 `KPROBE` 加载；尚未接入即时编译（Just-In-Time compilation，JIT）、`XDP`/`TC`、硬件性能监控单元（PMU）以及真实 `kprobe`/`uprobe`/`fentry` 挂载。 |
+| **内置 Helper 集合** | 映射查找、更新、删除及队列／栈操作，单调／启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
 
 ### 定向验证入口
 

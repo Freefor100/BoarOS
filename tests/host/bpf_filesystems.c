@@ -83,10 +83,14 @@ static void metadata(void)
         assert(completed);
     }
     assert(!kernel_tracefs_mount(&heap,0,&m));
-    read_text(m,1,"available_events","raw_syscalls:sys_enter\nraw_syscalls:sys_exit\n");
+    read_text(m,1,"available_events","raw_syscalls:sys_enter\nraw_syscalls:sys_exit\n"
+        "sched:sched_wakeup\nsched:sched_switch\nblock:block_rq_issue\nblock:block_rq_complete\n");
     uint64_t events=find(m,1,"events",0),raw=find(m,events,"raw_syscalls",0);
     uint64_t enter=find(m,raw,"sys_enter",0),exit=find(m,raw,"sys_exit",0);
     read_text(m,enter,"id","1\n");read_text(m,exit,"id","2\n");
+    uint64_t sched=find(m,events,"sched",0),block=find(m,events,"block",0);
+    read_text(m,find(m,sched,"sched_switch",0),"id","4\n");
+    read_text(m,find(m,block,"block_rq_complete",0),"id","6\n");
     struct kernel_vfs_file f={0};open_id(m,find(m,enter,"format",0),&f);
     char format[2048]={0};size_t n;assert(!ops(m)->pread(f.private_data,0,format,sizeof(format)-1,&n));
     assert(strstr(format,"field:long id;\toffset:8;\tsize:8;\tsigned:1;"));
@@ -183,10 +187,12 @@ static void block_metadata(void)
     assert(reads == 2 && sectors == 1 && busy == 6);
     block_stat(m, vda1, &reads, &sectors, &busy);
     assert(reads == 2 && sectors == 1 && busy == 6);
-    assert(!kernel_block_unregister(&part));
-    assert(!kernel_block_register(&part, dev + 1));
     struct kernel_vfs_file stale = {0};
     open_id(m, find(m, vda1, "stat", 0), &stale);
+    assert(!kernel_block_unregister(&part));
+    assert(!kernel_block_register(&part, dev + 1));
+    absent(m, vda1, "stat");
+    assert(find(m, vda, "vda1", 0)!=vda1);
     char *snapshot = NULL;
     size_t length;
     assert(ops(m)->snapshot(stale.private_data, &heap, NULL, NULL, &snapshot, &length) == -KERNEL_ENODEV);

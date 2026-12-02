@@ -124,7 +124,7 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
         if(a.config!=PERF_COUNT_SW_CPU_CLOCK){error=-KERNEL_ENOENT;goto target_error;}
         if(cpu!=-1){error=-KERNEL_EOPNOTSUPP;goto target_error;}
     } else if(a.type!=PERF_TYPE_TRACEPOINT ||
-        (a.config!=KERNEL_TRACE_SYS_ENTER && a.config!=KERNEL_TRACE_SYS_EXIT)){
+        (a.config>=KERNEL_TRACE_COUNT || !kernel_trace_size((unsigned)a.config))){
         error=-KERNEL_ENOENT;goto target_error;
     }
     /* RAW/period=1/wakeup=1 is the standard libbpf tracepoint attach
@@ -546,3 +546,126 @@ void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,u
     struct kernel_trace_sys_exit entry={.common={.type=KERNEL_TRACE_SYS_EXIT,.pid=tid},.id=(long)nr,.ret=result};
     trace_run(task,KERNEL_TRACE_SYS_EXIT,&entry,sizeof(entry),generation,0);
 }
+
+#if defined(__riscv) || defined(__loongarch__)
+union trace_payload {
+    struct kernel_trace_entry entry;
+    struct kernel_trace_sched_wakeup wakeup;
+    struct kernel_trace_sched_switch change;
+    struct kernel_trace_block_issue issue;
+    struct kernel_trace_block_complete complete;
+};
+struct trace_record {
+    struct kernel_task *actor;
+    uint64_t generation;
+    unsigned recursive;
+    union trace_payload payload;
+};
+#define TRACE_PENDING_CAPACITY 64U
+static struct trace_pending {
+    unsigned head,count;
+    uint64_t dropped;
+    struct trace_record records[TRACE_PENDING_CAPACITY];
+} pending_records[BOAROS_MAX_CPUS];
+
+static unsigned trace_cpu(const struct kernel_cpu *cpu)
+{
+#if BOAROS_MAX_CPUS > 1
+    return cpu->logical_id;
+#else
+    (void)cpu;return 0;
+#endif
+}
+uint64_t kernel_bpf_trace_dropped(void)
+{
+    uint64_t result=0;
+    for(unsigned cpu=0;cpu<kernel_cpu_get_boot_count();cpu++)
+        result+=__atomic_load_n(&pending_records[cpu].dropped,__ATOMIC_RELAXED);
+    return result;
+}
+void kernel_bpf_trace_capture(unsigned id,void *record)
+{
+    uintptr_t irq=arch_interrupt_save();
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    unsigned index=trace_cpu(cpu);
+    struct trace_pending *pending=&pending_records[index];
+    uint64_t generation=__atomic_load_n(&trace_slots[id].generation,__ATOMIC_ACQUIRE);
+    struct kernel_task *actor=arch_current_thread_get();
+    struct kernel_trace_entry *entry=record;
+    kernel_pid_t tid=0;
+    if(actor && !actor->idle)(void)kernel_task_tid(actor,&tid);
+    *entry=(struct kernel_trace_entry){.type=(uint16_t)id,.pid=tid};
+
+    /* The running stack owns actor until the next handoff. The outer
+     * exclusion ends and drains these records before another stack can run. */
+    if(pending->count==TRACE_PENDING_CAPACITY){
+        __atomic_fetch_add(&pending->dropped,1,__ATOMIC_RELAXED);
+    }else{
+        unsigned tail=(pending->head+pending->count)%TRACE_PENDING_CAPACITY;
+        struct trace_record *item=&pending->records[tail];
+        item->actor=actor;item->generation=generation;
+        item->recursive=__atomic_load_n(&trace_running[index],__ATOMIC_RELAXED);
+        memcpy(&item->payload,record,kernel_trace_size(id));
+        pending->count++;
+        cpu->bpf_trace_pending=1;
+    }
+    if(!cpu->preempt_depth)kernel_bpf_trace_drain(cpu);
+    arch_interrupt_restore(irq);
+}
+void kernel_bpf_trace_drain(struct kernel_cpu *cpu)
+{
+    if(!cpu->bpf_trace_pending || cpu->preempt_depth)return;
+    struct trace_pending *pending=&pending_records[trace_cpu(cpu)];
+    kernel_preempt_disable();
+    while(pending->count){
+        struct trace_record item=pending->records[pending->head];
+        pending->head=(pending->head+1)%TRACE_PENDING_CAPACITY;
+        pending->count--;
+        unsigned id=item.payload.entry.type;
+        trace_run(item.actor,id,&item.payload,(uint32_t)kernel_trace_size(id),
+            item.generation,item.recursive);
+    }
+    cpu->bpf_trace_pending=0;
+    kernel_preempt_enable();
+}
+
+static int task_priority(const struct kernel_task *task)
+{
+    uint64_t effective=__atomic_load_n(&task->scheduling.execution_priority,__ATOMIC_RELAXED);
+    int priority=(int32_t)effective;
+    return priority?99-priority:120+(int32_t)(effective>>32);
+}
+static int32_t trace_tid(const struct kernel_task *task)
+{
+    kernel_pid_t tid=0;
+    if(!task->idle)(void)kernel_task_tid(task,&tid);
+    return tid;
+}
+void kernel_bpf_sched_wakeup(const struct kernel_task *task,unsigned target_cpu)
+{
+    struct kernel_trace_sched_wakeup event={.pid=trace_tid(task),
+        .prio=task_priority(task),.target_cpu=(int32_t)target_cpu,
+        .event_ns=kernel_time_monotonic_ns()};
+    memcpy(event.comm,task->comm,sizeof(event.comm));
+    kernel_bpf_trace_capture(KERNEL_TRACE_SCHED_WAKEUP,&event);
+}
+void kernel_bpf_sched_switch(const struct kernel_task *previous,const struct kernel_task *next)
+{
+    int64_t state=0;
+    switch(__atomic_load_n(&previous->state,__ATOMIC_RELAXED)){
+    case KERNEL_THREAD_STATE_BLOCKED:
+        state=kernel_wait_record_interruptible(&previous->wait)?1:2;
+        break;
+    case KERNEL_THREAD_STATE_STOPPED:state=4;break;
+    case KERNEL_THREAD_STATE_EXITED:case KERNEL_THREAD_STATE_GROUP_DEAD:state=16;break;
+    case KERNEL_THREAD_STATE_ZOMBIE:state=32;break;
+    default:break;
+    }
+    struct kernel_trace_sched_switch event={.prev_pid=trace_tid(previous),
+        .prev_prio=task_priority(previous),.prev_state=state,.next_pid=trace_tid(next),
+        .next_prio=task_priority(next),.event_ns=kernel_time_monotonic_ns()};
+    memcpy(event.prev_comm,previous->comm,sizeof(event.prev_comm));
+    memcpy(event.next_comm,next->comm,sizeof(event.next_comm));
+    kernel_bpf_trace_capture(KERNEL_TRACE_SCHED_SWITCH,&event);
+}
+#endif

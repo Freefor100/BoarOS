@@ -339,8 +339,9 @@ static void request_thread_termination_locked(struct kernel_task *task)
         KERNEL_RUN_SET(runs);
         stopped_unlink_locked(task);
         scheduler_change_load_state(task, KERNEL_THREAD_STATE_READY);
+        task->wait.ready_flags |= SCHED_READY_TRACE_WAKEUP;
         if (task->wait.on_cpu) task->wait.ready_pending = 1;
-        else ready_enqueue_locked(task, 0);
+        else ready_enqueue_locked(task,SCHED_READY_TRACE_WAKEUP);
     }
     ptrace_terminate_locked(task);
     kernel_seccomp_abort_wait_locked(task);

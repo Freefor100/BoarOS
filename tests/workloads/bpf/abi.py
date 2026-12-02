@@ -121,6 +121,11 @@ def execute(args):
     metadata['runs'].append(record);(output/'result.json').write_text(json.dumps(metadata,indent=2)+'\n')
     print(f'{args.arch} {workload} {platform} {cpus}cpu: '+('PASS' if passed else 'FAIL'),flush=True)
     print('\n'.join(raw.splitlines()[-12:]),flush=True)
+    if passed:
+     check=subprocess.run(['e2fsck','-fn',str(image)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+     (case/'e2fsck.log').write_bytes(check.stdout)
+     passed=record['passed']=check.returncode==0
+     (output/'result.json').write_text(json.dumps(metadata,indent=2)+'\n')
     if not passed:failures.append(record['console'])
     else:image.unlink()
  if failures:raise RuntimeError('failed BPF guests: '+', '.join(failures))
