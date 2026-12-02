@@ -307,9 +307,8 @@ static enum kernel_heap_status slab_create(struct kernel_heap *heap,
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         return page_status_to_heap(page_status);
     }
-    page_status = physical_page_resolve(heap->page_allocator,
-                                        physical_address,
-                                        &pointer);
+    /* Allocation already owns this page, so mapping it needs no buddy lookup. */
+    page_status = physical_page_map_owned(heap->page_allocator, physical_address, &pointer);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         (void)physical_page_release_order(heap->page_allocator,
                                           physical_address,
@@ -488,9 +487,7 @@ static enum kernel_heap_status allocate_large(struct kernel_heap *heap,
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         return page_status_to_heap(page_status);
     }
-    page_status = physical_page_resolve(heap->page_allocator,
-                                        physical_address,
-                                        &result);
+    page_status = physical_page_map_owned(heap->page_allocator, physical_address, &result);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         (void)physical_page_release_order(heap->page_allocator,
                                           physical_address,

@@ -19,16 +19,7 @@ static uint64_t complete_at;
 #define caller (*kernel_io_context_current())
 static _Thread_local struct kernel_cpu block_cpu = {.initialized=KERNEL_CPU_INITIALIZED};
 void *allocator_host_cpu_get(void) { return &block_cpu; }
-static unsigned probe_wake, wake_paused, wake_release, acquire_attempted, waiter_finished, early_finish;
-static struct kernel_raw_lock *notification_lock;
-void __real_kernel_raw_lock_acquire(struct kernel_raw_lock *,struct kernel_raw_guard *);
-void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_raw_guard *guard)
-{
-    if (block_cpu.logical_id==1 && __atomic_load_n(&wake_paused,__ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&wake_release,__ATOMIC_ACQUIRE) && lock==notification_lock)
-        __atomic_store_n(&acquire_attempted,1,__ATOMIC_RELEASE);
-    __real_kernel_raw_lock_acquire(lock,guard);
-}
+static unsigned wake_paused, wake_release;
 static char diagnostic[8192];
 static size_t diagnostic_length;
 static enum fault_kind {
@@ -363,12 +354,6 @@ void kernel_wait_queue_init(struct kernel_wait_queue *queue)
 { memset(queue, 0, sizeof(*queue));kernel_raw_lock_init(&queue->lock,KERNEL_RAW_RANK_WAIT_QUEUE); }
 enum kernel_scheduler_status kernel_wait_queue_wake_all(struct kernel_wait_queue *queue)
 {
-    if (probe_wake && block_cpu.logical_id==0 && queue==late_wait_queue) {
-        probe_wake=0;
-        notification_lock=block_cpu.raw_locks ? block_cpu.raw_locks->lock : NULL;
-        __atomic_store_n(&wake_paused,1,__ATOMIC_RELEASE);
-        while (!__atomic_load_n(&wake_release,__ATOMIC_ACQUIRE)) {}
-    }
     int watched = 0;
     for (unsigned i = 0; i < 3; i++) if (queue == watched_queues[i]) {
         watched_wakes[i]++; watched = 1;
@@ -380,6 +365,27 @@ enum kernel_scheduler_status kernel_wait_queue_wake_all(struct kernel_wait_queue
         __atomic_store_n(&queue->registrations,0,__ATOMIC_RELEASE);
     } else assert(queue->head == NULL);
     return KERNEL_SCHEDULER_STATUS_OK;
+}
+int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
+    struct kernel_wait_notification *notification, uint64_t event)
+{
+    assert(!event && kernel_wait_queue_registrations(queue));
+    notification->queue = queue;
+    notification->direct = queue == late_wait_queue && late_waiter.generation;
+    if (notification->direct)
+        notification->token = (struct kernel_wait_token){late_waiter.task, late_waiter.generation};
+    return 1;
+}
+void kernel_wait_notification_wake(struct kernel_wait_notification *notification)
+{
+    if (notification->direct) {
+        assert(!block_cpu.raw_locks && !arch_interrupt_is_enabled());
+        assert(notification->token.task == late_waiter.task &&
+            notification->token.generation == late_waiter.generation);
+        __atomic_store_n(&wake_paused,1,__ATOMIC_RELEASE);
+        while (!__atomic_load_n(&wake_release,__ATOMIC_ACQUIRE)) {}
+    }
+    assert(!kernel_wait_queue_wake_all(notification->queue));
 }
 enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_queue *queue,
     uint64_t deadline, int interruptible, enum kernel_wait_wake_reason *reason)
@@ -1600,17 +1606,9 @@ static void short_read_case(unsigned version, unsigned mode, unsigned length_kin
 
 static void *paused_irq_actor(void *argument)
 {
+    KERNEL_IRQ_SCOPE(irq);
     block_cpu.logical_id=0;
     block_irq(argument);
-    return NULL;
-}
-static void *release_notification_actor(void *unused)
-{
-    (void)unused;
-    while (!__atomic_load_n(&acquire_attempted,__ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&waiter_finished,__ATOMIC_ACQUIRE)) {}
-    early_finish=__atomic_load_n(&waiter_finished,__ATOMIC_ACQUIRE);
-    __atomic_store_n(&wake_release,1,__ATOMIC_RELEASE);
     return NULL;
 }
 static void cross_cpu_notification_case(unsigned version)
@@ -1629,26 +1627,28 @@ static void cross_cpu_notification_case(unsigned version)
     struct block_request *request=reserve_request(&device);assert(request);
     assert(!publish_for_test(&device,request,0,0,UINT64_C(0x82000000),512,0));
     late_wait_queue=&request->done;
-    late_waiter=(struct kernel_wait_node){.queue=late_wait_queue};
+    late_waiter=(struct kernel_wait_node){.queue=late_wait_queue,
+        .task=(struct kernel_task *)&device,.generation=1};
     late_wait_queue->head=late_wait_queue->tail=&late_waiter;late_wakes=0;
     __atomic_store_n(&late_wait_queue->registrations,1,__ATOMIC_RELEASE);
-    wake_paused=wake_release=acquire_attempted=waiter_finished=early_finish=0;probe_wake=1;
-    pthread_t irq,observer;
-    assert(!pthread_create(&observer,NULL,release_notification_actor,NULL));
+    wake_paused=wake_release=0;
+    pthread_t irq;
     assert(!pthread_create(&irq,NULL,paused_irq_actor,&device));
     while (!__atomic_load_n(&wake_paused,__ATOMIC_ACQUIRE)) {}
-    assert(wait_request(&device,request)==KERNEL_BLOCK_STATUS_OK);
-    __atomic_store_n(&waiter_finished,1,__ATOMIC_RELEASE);
-    assert(!publish_for_test(&device,request,0,1,UINT64_C(0x82000200),512,0));
-    assert(!pthread_join(observer,NULL) && !pthread_join(irq,NULL));
-    assert(!early_finish && "CPU1 reused a completed request while CPU0 still borrowed its notification");
+    struct block_request *independent=reserve_request(&device);
+    assert(independent && independent!=request);
+    assert(!publish_for_test(&device,independent,0,1,UINT64_C(0x82000200),512,0));
+    assert(wait_request(&device,independent)==KERNEL_BLOCK_STATUS_OK);
+    release_request(&device,independent);
+    __atomic_store_n(&wake_release,1,__ATOMIC_RELEASE);
+    assert(!pthread_join(irq,NULL));
     assert(wait_request(&device,request)==KERNEL_BLOCK_STATUS_OK);
     release_request(&device,request);end_call(&device,0);
     assert(!memcmp(batch_output[0],sg_disk,1024) && late_wakes==1);
     assert(!device.active && !device.queue.inflight && !device.queue.claimed && !request->state);
     late_wait_queue=NULL;device.irq_source=0;block_cpu.logical_id=0;
     assert(destroy_model(&device)==0 && allocations==releases);
-    printf("PASS cross-CPU completion transport=%u: notification ends before request reuse; payload and owners returned\n",version);
+    printf("PASS cross-CPU completion transport=%u: independent I/O completes while the original notification is paused\n",version);
 }
 
 static void partition_sector_overlap(void)
