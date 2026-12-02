@@ -51,6 +51,11 @@ enum kernel_scheduler_status kernel_wait_queue_wake_all(struct kernel_wait_queue
     }
     return KERNEL_SCHEDULER_STATUS_OK;
 }
+int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
+    struct kernel_wait_notification *notification, uint64_t event)
+{ (void)queue; (void)notification; (void)event; abort(); }
+void kernel_wait_notification_wake(struct kernel_wait_notification *notification)
+{ (void)notification; abort(); }
 
 enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_queue *queue,
     uint64_t deadline, int interruptible, enum kernel_wait_wake_reason *reason)

@@ -2,6 +2,7 @@
 #include <kernel/virtio_block.h>
 #include <kernel/page.h>
 #include <kernel/sync.h>
+#include <kernel/wait_internal.h>
 #include <kernel/irq.h>
 #include <arch/context.h>
 #include <arch/timer.h>
@@ -479,7 +480,21 @@ static void diagnose_queue_fault(struct virtio_block_device *device,
 }
 
 static unsigned first_descriptor(uint64_t bits);
-static void harvest_used(struct virtio_block_device *device, uint32_t pending)
+struct block_irq_wake {
+    struct kernel_wait_notification notification;
+#if BOAROS_COST_DIAGNOSTICS
+    struct kernel_cost_tag tag;
+    uint64_t completed;
+#endif
+};
+
+struct block_irq_wakes {
+    unsigned count;
+    struct block_irq_wake waits[REQUEST_SLOTS];
+};
+
+static void harvest_used(struct virtio_block_device *device, uint32_t pending,
+    struct block_irq_wakes *wakes)
 {
     uint32_t completed = 0;
     struct kernel_wait_queue *last_completion = NULL;
@@ -537,7 +552,7 @@ snapshot:
 #endif
         if (r->result != KERNEL_BLOCK_STATUS_OK) device->statistics.io_errors++;
         int first = r->completion != last_completion;
-        uint32_t previous = first ? completed : 0;
+        uint32_t previous = first && r->completion != &r->done ? completed : 0;
         last_completion = r->completion;
         while (previous) {
             unsigned j = first_descriptor(previous);
@@ -545,10 +560,24 @@ snapshot:
             if (request_at(device, j)->completion == r->completion) { first = 0; break; }
         }
         completed |= UINT32_C(1) << (offset / REQUEST_STRIDE);
-        if (first) {
-            if (kernel_wait_queue_registrations(r->completion)) {
+        if (first && kernel_wait_queue_registrations(r->completion)) {
+            if (!wakes) {
                 device->statistics.wakes++;
                 if (kernel_wait_queue_wake_all(r->completion)) __builtin_trap();
+            } else {
+                struct block_irq_wake *wake = &wakes->waits[wakes->count];
+                if (kernel_wait_notification_prepare(r->completion, &wake->notification, 0)) {
+                    device->statistics.wakes++;
+                    if (wake->notification.direct) {
+#if BOAROS_COST_DIAGNOSTICS
+                        wake->tag = r->cost_tag;
+                        wake->completed = r->cost_completed;
+#endif
+                        wakes->count++;
+                        continue;
+                    }
+                    kernel_wait_notification_wake(&wake->notification);
+                }
             }
         }
 #if BOAROS_COST_DIAGNOSTICS
@@ -569,7 +598,7 @@ static uint32_t acknowledge_interrupt(struct virtio_block_device *device)
 static void collect_used_locked(struct virtio_block_device *device)
 {
     if (device->queue.used->index == device->queue.last_used) return;
-    harvest_used(device, acknowledge_interrupt(device));
+    harvest_used(device, acknowledge_interrupt(device), NULL);
 }
 static int completion_wait_needed(struct virtio_block_device *device, const struct block_request *request)
 {
@@ -584,7 +613,8 @@ static void wait_for_progress(struct virtio_block_device *device, struct kernel_
     uint64_t deadline, const struct block_request *request, int submitted,
     struct kernel_wait_queue *also,struct kernel_wait_node *capacity_node,kernel_irq_lock_guard *guard)
 {
-    if (!completion_wait_needed(device, request)) return;
+    /* The direct-request owner already checked the ring under this guard. */
+    if (!request && !completion_wait_needed(device, NULL)) return;
     struct kernel_wait_token token;
     enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
     if (kernel_wait_prepare(queue, deadline, KERNEL_WAIT_BLOCK_IO, &token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
@@ -630,10 +660,24 @@ static void wait_for_progress(struct virtio_block_device *device, struct kernel_
 static void block_irq(void *owner)
 {
     struct virtio_block_device *device = owner;
-    KERNEL_IRQ_LOCK_SCOPE(guard,&device->metadata);
-    device->statistics.interrupts++;
-    uint32_t pending = acknowledge_interrupt(device);
-    if (device_live(device)) harvest_used(device, pending);
+    struct block_irq_wakes wakes;
+    wakes.count = 0;
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,&device->metadata);
+        device->statistics.interrupts++;
+        uint32_t pending = acknowledge_interrupt(device);
+        if (device_live(device))
+            harvest_used(device, pending, BOAROS_MAX_CPUS > 1 ? &wakes : NULL);
+    }
+    /* Each detached notification owns only the original task and wait
+     * generation. The request slot and its queue can now be reused. */
+    for (unsigned i = 0; i < wakes.count; i++) {
+        struct block_irq_wake *wake = &wakes.waits[i];
+        kernel_wait_notification_wake(&wake->notification);
+#if BOAROS_COST_DIAGNOSTICS
+        kernel_cost_add_tag(wake->tag, COST_IO_COMPLETE_TO_READY, kernel_cost_clock() - wake->completed);
+#endif
+    }
 }
 int virtio_block_enable_irq(struct virtio_block_device *device, uint32_t source)
 {
@@ -761,10 +805,12 @@ static void release_request_owner(struct virtio_block_device *device, struct blo
 {
     if (r->state != 1 || r->owner != kernel_io_context_current() || !device->active)
         __builtin_trap();
+#if BOAROS_LOCK_DEBUG
     {
         KERNEL_RAW_SCOPE(wait_guard,&r->done.lock);
         if (r->done.head || r->done.borrows) __builtin_trap();
     }
+#endif
     unsigned index = request_index(device, r);
     device->free_slots |= 1U << index;
     SLOT_CHANGE(device);
