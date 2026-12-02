@@ -3493,20 +3493,6 @@ static void copy_ready_page_borrows(const struct kernel_mm_user_pin *pins,
     COST_ADD(UACCESS_COPY_BYTES, count * BOAROS_PAGE_SIZE);
 }
 
-unsigned kernel_mm_copy_to_ready_user_pages(struct kernel_mm *mm, uint64_t first,
-    const void *const *source, unsigned count)
-{
-    struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
-    _Static_assert(KERNEL_MM_COPY_READY_PAGES <= KERNEL_MM_USER_READ_BATCH, "batch fits borrowed pages");
-    unsigned ready = try_pin_user_batch(mm, first, count, pins, KERNEL_MM_WRITE);
-    if (!ready) return 0;
-    /* An address-space editor drains write borrows before changing the
-     * destination mappings. The copying itself needs no metadata lock. */
-    copy_ready_page_borrows(pins, source, ready);
-    unpin_user_pages(pins, ready);
-    return ready;
-}
-
 bool kernel_mm_copy_to_ready_user_iov_pages_exact(struct kernel_mm *mm,
     const struct kernel_uaccess_iovec *iov, unsigned vectors,
     const void *const *source, unsigned count)
