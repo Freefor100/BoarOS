@@ -677,6 +677,15 @@ int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans
     struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion,
     unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch);
 
+struct ext4_open_inode_snapshot {
+    struct ext4_inode inode;
+    uint64_t readonly_epoch;
+    bool no_xattrs;
+};
+int ext4_fpread_snapshot_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
+    struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion,
+    unsigned flags, const struct ext4_open_inode_snapshot *snapshot);
+
 /**@brief   Write data to file.
  *
  * @param   file File handle.
@@ -923,6 +932,8 @@ int ext4_fopen_handle(ext4_file *, const char *, uint32_t inode, uint32_t genera
     struct ext4_inode *initial);
 int ext4_fopen_inode(ext4_file *file, const char *mount_point,
                      uint32_t inode_number, struct ext4_inode *initial);
+int ext4_fopen_inode_snapshot(ext4_file *file, const char *mount_point,
+    uint32_t inode_number, struct ext4_open_inode_snapshot *snapshot);
 /* The file output is published only on success. Optional initial attributes
  * are caller scratch filled before releasing the new inode reference, not a
  * disk/checksum image. Discard them on failure; a successful result remains
