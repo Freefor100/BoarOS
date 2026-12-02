@@ -277,6 +277,14 @@ static int fair_preempts(const struct kernel_task *task,const struct kernel_task
     if(!task || !current || task->scheduling.priority || current->scheduling.priority)return 0;
     if(current->idle)return 1;
     if(current->scheduling.policy==KERNEL_SCHED_IDLE && task->scheduling.policy!=KERNEL_SCHED_IDLE)return 1;
+#if BOAROS_MAX_CPUS == 1
+    if ((task->wait.ready_flags & SCHED_READY_HANDOFF) &&
+        task->ready_node.fair.key <= current->ready_node.fair.key &&
+        task->arch.user_mode && current->arch.user_mode &&
+        ready_wait_fair(task) && ready_wait_fair(current) &&
+        task->scheduling.nice == current->scheduling.nice && ready_wait_short_queue(queue))
+        return 1;
+#endif
     if(task->scheduling.policy!=KERNEL_SCHED_OTHER || current->ready_node.fair.key<=task->ready_node.fair.key ||
         current->ready_node.fair.key-task->ready_node.fair.key<=KERNEL_SCHED_WAKE_NS)return 0;
     /* 同档普通任务先取得一小段连续执行时间。短队列的就绪等待
@@ -1063,6 +1071,7 @@ void ready_remove_locked(struct kernel_task *task)
 #else
     ready_wait_remove(&scheduler.runqueue,task);
     dequeue_task(&scheduler.runqueue,&task->ready_node);
+    task->wait.ready_flags &= ~SCHED_READY_HANDOFF;
 #endif
 }
 #if BOAROS_USER_SMP

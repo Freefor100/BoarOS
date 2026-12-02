@@ -6186,9 +6186,22 @@ static void unix_queue_packet(struct kernel_socket *sender,struct kernel_socket 
     peer->packets_tail=packet;
     uint32_t payload=packet->length ? packet->length : 1U;
     if(peer->rx_bytes>UINT32_MAX-payload)__builtin_trap();
+#if BOAROS_MAX_CPUS == 1
+    bool handoff = !peer->rx_bytes && charge<=UNIX_STREAM_SPARE_MAX;
+#endif
     peer->rx_bytes+=payload;
-    if (peer->type==SOCKET_STREAM) unix_stream_ready(peer,KERNEL_POLLIN|KERNEL_POLLRDNORM);
-    else wake_socket(peer);
+    if (peer->type==SOCKET_STREAM) {
+#if BOAROS_MAX_CPUS == 1
+        struct kernel_wait_notification *notification = socket_state_notify_event(
+            socket_state_owner(&socket_state_lock), &peer->wait, KERNEL_POLLIN|KERNEL_POLLRDNORM);
+        /* An empty receive queue gained one small packet. The scheduler
+         * may run its direct waiter if that thread is already owed CPU time. */
+        if (handoff && notification && notification->direct == KERNEL_WAIT_DELIVERY_DIRECT)
+            notification->direct = KERNEL_WAIT_DELIVERY_HANDOFF;
+#else
+        unix_stream_ready(peer,KERNEL_POLLIN|KERNEL_POLLRDNORM);
+#endif
+    } else wake_socket(peer);
     socket_async(peer,KERNEL_ASYNC_POLL_IN);
 }
 

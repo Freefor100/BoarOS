@@ -347,8 +347,6 @@ enum kernel_signal_status kernel_signal_release_table(
 void kernel_signal_task_exit(struct kernel_task *task);
 
 
-/* ready_flags携带换栈后的本核轮转意图；阻塞提交清零，不影响wake放置。 */
-enum { SCHED_READY_HEAD = 1, SCHED_READY_LOCAL = 2 };
 void ready_enqueue_locked(struct kernel_task *task, int flags);
 struct kernel_task *ready_best_locked(void);
 void ready_remove_locked(struct kernel_task *task);

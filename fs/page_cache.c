@@ -3395,9 +3395,31 @@ static size_t read_allocation_slot(size_t step, int required)
 }
 
 /* 只有缺失批次进入此处；页、描述及容量由调用CPU准备，热命中不租工作区。 */
+static unsigned prepare_cold_read_headers(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node, uint64_t first, unsigned count,
+    struct kernel_page_cache_entry **loads)
+{
+    void *headers[READ_INDEX_BATCH];
+    unsigned allocated = kernel_heap_allocate_zeroed_batch_nosleep(cache->heap,
+        count, sizeof(struct kernel_page_cache_entry), headers);
+    unsigned initialized = 0;
+    for (; initialized < allocated; initialized++) {
+        if (kernel_vfs_node_acquire(node)) break;
+        struct kernel_page_cache_entry *entry = headers[initialized];
+        entry->cache = cache;
+        entry->node = node;
+        entry->page_index = first + initialized;
+        loads[initialized] = entry;
+    }
+    if (initialized < allocated)
+        kernel_heap_release_small_batch(cache->heap, headers + initialized, allocated - initialized);
+    return initialized;
+}
+
 static void __attribute__((noinline)) read_batch_local(struct kernel_page_cache *cache,const struct kernel_vfs_file *file,
     uint64_t first,struct kernel_page_cache_read_page *pages,size_t count,
-    struct kernel_page_cache_entry **entries,struct read_workspace *workspace,int no_reuse,int required)
+    struct kernel_page_cache_entry **entries,struct read_workspace *workspace,int no_reuse,int required,
+    bool all_missing)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
     struct kernel_page_cache_entry *single_load;
@@ -3412,7 +3434,9 @@ Prepare:
     size_t candidates=0;
     memset(loads,0,count*sizeof(*loads));
     enum kernel_page_cache_status allocation=KERNEL_PAGE_CACHE_STATUS_OK;
-    for (size_t step=0;!allocation && step<count;step++) {
+    if (BOAROS_MAX_CPUS == 1 && all_missing && count > 1 && count <= READ_INDEX_BATCH)
+        candidates = prepare_cold_read_headers(cache, node, first, count, loads);
+    for (size_t step=candidates;!allocation && step<count;step++) {
         size_t i=read_allocation_slot(step,required);
         if (pages[i].status!=KERNEL_PAGE_CACHE_STATUS_NOT_FOUND || entries[i]) continue;
         allocation=allocate_entry_header(cache,node,first+i,&loads[i]);
@@ -3500,7 +3524,10 @@ Prepare:
     }
     /* Speculative I/O can fail outside the requested range. Retry the
      * affected demand pages with the normal request and keep other results. */
-    if (retry) goto Prepare;
+    if (retry) {
+        all_missing = false;
+        goto Prepare;
+    }
 }
 
 struct cache_read_batch_request {
@@ -3511,7 +3538,7 @@ struct cache_read_batch_request {
     struct kernel_page_cache_read_page *pages;
     size_t count;
     int no_reuse,read_window;
-    bool demand_missing;
+    bool all_missing;
 };
 
 #if BOAROS_MAX_CPUS == 1
@@ -3813,7 +3840,8 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
                 page->cache_miss=1;
 #endif
-                if (request->count == 1) request->demand_missing = true;
+                if (!i && (!next || next->page_index-first>=request->count))
+                    request->all_missing = true;
                 pending=1;
                 if (remote<0) remote=remote_cache_client();
                 if (!remote) break;
@@ -3896,7 +3924,7 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     struct kernel_page_cache_read_page *demand=request->pages;
     uint64_t demand_first=request->first, window_first=demand_first;
-    if (request->read_window && !request->no_reuse && request->demand_missing) {
+    if (demand_count==1 && request->read_window && !request->no_reuse && request->all_missing) {
         unsigned maximum=BOAROS_PAGE_CACHE_READAHEAD_PAGES;
         if (request->read_window==KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD) {
             maximum*=2U;
@@ -3943,10 +3971,10 @@ scalar:;
     struct kernel_page_cache_entry *single_entry;
     struct kernel_page_cache_entry **entries=lease?lease->read.entries:&single_entry;
     int pending=0;
-    if (request->count==1 && request->demand_missing) {
-        /* The optimistic scan saw no entry. Recheck under the inode's I/O
-         * guard when publishing, including when allocation failed. */
-        entries[0]=NULL;
+    bool all_missing = request->all_missing && required<0;
+    if (all_missing) {
+        /* Publication rechecks the range even if allocation failed. */
+        memset(entries,0,request->count*sizeof(*entries));
         pending=1;
     } else for (;;) {
 #if BOAROS_MAX_CPUS > 1
@@ -4013,7 +4041,7 @@ scalar:;
         break;
     }
     if (pending) read_batch_local(cache,request->file,request->first,request->pages,request->count,entries,
-        lease?&lease->read:NULL,request->no_reuse,required);
+        lease?&lease->read:NULL,request->no_reuse,required,all_missing);
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     if (required>=0) {
         *demand=request->pages[required];

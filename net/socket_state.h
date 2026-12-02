@@ -97,7 +97,7 @@ static struct socket_state_guard *socket_state_owner(struct kernel_raw_lock *loc
     return (struct socket_state_guard *)held;
 #endif
 }
-static void socket_state_notify_event(struct socket_state_guard *guard,
+static struct kernel_wait_notification *socket_state_notify_event(struct socket_state_guard *guard,
     struct kernel_wait_queue *queue, uint32_t events)
 {
     for (unsigned i=0;i<guard->count;i++) {
@@ -107,10 +107,13 @@ static void socket_state_notify_event(struct socket_state_guard *guard,
             uint64_t previous = pending->cursor.event;
             pending->cursor.event = previous && events ? previous | events : 0;
         }
-        return;
+        return pending;
     }
     if(guard->count==2)__builtin_trap();
-    if(kernel_wait_notification_prepare(queue,&guard->notifications[guard->count],events))guard->count++;
+    struct kernel_wait_notification *notification=&guard->notifications[guard->count];
+    if (!kernel_wait_notification_prepare(queue,notification,events)) return NULL;
+    guard->count++;
+    return notification;
 }
 static void socket_state_notify(struct socket_state_guard *guard,struct kernel_wait_queue *queue)
 { socket_state_notify_event(guard,queue,0); }
