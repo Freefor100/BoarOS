@@ -96,6 +96,21 @@ int main(void)
     assert(virtio_split_take_before(&q,completed,&done)==VIRTIO_OK && done.token==&owners[0]);
     assert(virtio_split_take_before(&q,completed,&done)==VIRTIO_EMPTY && q.inflight==1);
     assert(virtio_split_take(&q,&done)==VIRTIO_OK && done.token==&owners[1]);
+    q.descriptors[3].flags=VIRTIO_DESC_NEXT;
+    q.descriptors[3].next=29;
+    uint64_t mask=(UINT64_C(1)<<3)|(UINT64_C(1)<<29);
+    assert(virtio_split_stage_direct64(&q,&t,3,&owners[3],0,16,UINT64_C(1)<<29)==VIRTIO_INVALID);
+#if BOAROS_LOCK_DEBUG
+    assert(virtio_split_stage_direct64(&q,&t,3,&owners[3],0,16,mask|1U)==VIRTIO_STATE);
+#endif
+    assert(virtio_split_stage_direct64(&q,&t,3,&owners[3],0,16,mask)==VIRTIO_OK);
+    assert(virtio_split_stage_direct64(&q,&t,29,&owners[29],0,16,UINT64_C(1)<<29)==VIRTIO_STATE);
+    assert(q.claimed==mask && !q.claimed_high && q.inflight==1);
+    assert(virtio_split_notify(&q,&t,0)==VIRTIO_OK);
+    complete(&q,3,16);
+    assert(virtio_split_take(&q,&done)==VIRTIO_OK && done.token==&owners[3]);
+    assert(!q.claimed && !q.inflight);
+    q.descriptors[3].flags=VIRTIO_DESC_WRITE;
     notified=m.notified;
     q.used->flags=1;
     first=q.available->index;

@@ -609,12 +609,13 @@ static int completion_wait_needed(struct virtio_block_device *device, const stru
     }
     return device_live(device) && (!request || request->state == 2);
 }
-static void wait_for_progress(struct virtio_block_device *device, struct kernel_wait_queue *queue,
+static enum kernel_wait_wake_reason wait_for_progress(
+    struct virtio_block_device *device, struct kernel_wait_queue *queue,
     uint64_t deadline, const struct block_request *request, int submitted,
     struct kernel_wait_queue *also,struct kernel_wait_node *capacity_node,kernel_irq_lock_guard *guard)
 {
     /* The direct-request owner already checked the ring under this guard. */
-    if (!request && !completion_wait_needed(device, NULL)) return;
+    if (!request && !completion_wait_needed(device, NULL)) return KERNEL_WAIT_WOKEN;
     struct kernel_wait_token token;
     enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
     if (kernel_wait_prepare(queue, deadline, KERNEL_WAIT_BLOCK_IO, &token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
@@ -656,6 +657,7 @@ static void wait_for_progress(struct virtio_block_device *device, struct kernel_
     }
 #endif
     if (reason == KERNEL_WAIT_TIMEOUT && device_live(device)) collect_used_locked(device);
+    return reason;
 }
 static void block_irq(void *owner)
 {
@@ -861,7 +863,8 @@ static unsigned first_descriptor(uint64_t bits)
 /* The metadata lock covers selection through enqueue. A request slot owns its
  * header, status, bounce buffer and optional indirect table. */
 static void enqueue_request(struct virtio_block_device *device, struct block_request *r,
-    uint32_t type, uint64_t sector, uint16_t head, uint32_t data_length, int bounce)
+    uint32_t type, uint64_t sector, uint16_t head, uint32_t data_length, int bounce,
+    uint64_t direct_mask)
 {
     if (r->state != 1 || r->owner != kernel_io_context_current()) __builtin_trap();
     int flushing = type == VIRTIO_BLOCK_REQUEST_FLUSH;
@@ -892,11 +895,51 @@ static void enqueue_request(struct virtio_block_device *device, struct block_req
 #else
     (void)flushing;
 #endif
-    if (virtio_split_stage(&device->queue, &device->transport, head, r,
-        !legacy_transport(device) && type == VIRTIO_BLOCK_REQUEST_IN ? 0 : 1,
-        1U + (type == VIRTIO_BLOCK_REQUEST_IN ? data_length : 0)) != VIRTIO_OK) __builtin_trap();
+    uint32_t minimum=!legacy_transport(device) && type==VIRTIO_BLOCK_REQUEST_IN ? 0 : 1;
+    uint32_t maximum=1U+(type==VIRTIO_BLOCK_REQUEST_IN ? data_length : 0);
+    enum virtio_status staged=direct_mask ?
+        virtio_split_stage_direct64(&device->queue,&device->transport,head,r,minimum,maximum,direct_mask) :
+        virtio_split_stage(&device->queue,&device->transport,head,r,minimum,maximum);
+    if (staged!=VIRTIO_OK) __builtin_trap();
     DESCRIPTOR_CHANGE(device);
     if (device->queue.inflight > device->statistics.max_inflight) device->statistics.max_inflight = device->queue.inflight;
+}
+
+static inline uint64_t choose_direct_descriptors(const struct virtio_block_device *device,
+    unsigned count,uint16_t *indices)
+{
+    uint64_t available = free_descriptor_mask(device), free = available;
+    uint64_t next = free & (free - 1);
+    if (!next) return 0;
+    indices[0] = first_descriptor(free);
+    indices[1] = first_descriptor(next);
+    free = next & (next - 1);
+    for (unsigned i = 2; i < count + 2; i++) {
+        if (!free) return 0;
+        indices[i] = first_descriptor(free);
+        free &= free - 1;
+    }
+    return available ^ free;
+}
+
+static void publish_direct_chain(struct virtio_block_device *device,
+    struct block_request *r,uint32_t type,uint64_t sector,
+    const struct virtio_descriptor *segments,unsigned count,int bounce,
+    const uint16_t *indices,uint64_t mask)
+{
+    uint32_t data_length = 0;
+    struct virtio_descriptor *d = device->queue.descriptors;
+    uint64_t physical = request_physical(device, r);
+    d[indices[0]] = (struct virtio_descriptor){physical, sizeof(r->header), VIRTQ_DESC_NEXT, indices[1]};
+    for (unsigned i = 0; i < count; i++) {
+        if (data_length > UINT32_MAX - segments[i].length ||
+            segments[i].address > UINT64_MAX - segments[i].length) __builtin_trap();
+        data_length += segments[i].length;
+        d[indices[i + 1]] = (struct virtio_descriptor){segments[i].address, segments[i].length,
+            VIRTQ_DESC_NEXT | (type == VIRTIO_BLOCK_REQUEST_IN ? VIRTQ_DESC_WRITE : 0), indices[i + 2]};
+    }
+    d[indices[count + 1]] = (struct virtio_descriptor){physical + offsetof(struct block_request, status), 1, VIRTQ_DESC_WRITE, 0};
+    enqueue_request(device,r,type,sector,indices[0],data_length,bounce,mask);
 }
 
 static enum kernel_block_status publish_segments(struct virtio_block_device *device,
@@ -905,30 +948,10 @@ static enum kernel_block_status publish_segments(struct virtio_block_device *dev
 {
     if (!device_live(device)) return KERNEL_BLOCK_STATUS_IO;
     if (device->queue.size < 2 || count > device->queue.size - 2U) __builtin_trap();
-    uint64_t free = free_descriptor_mask(device);
-    uint64_t next = free & (free - 1);
-    if (!next) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
     uint16_t indices[VIRTIO_SPLIT_MAX_SIZE];
-    indices[0] = first_descriptor(free);
-    indices[1] = first_descriptor(next);
-    free = next & (next - 1);
-    for (unsigned i = 2; i < count + 2; i++) {
-        if (!free) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
-        indices[i] = first_descriptor(free);
-        free &= free - 1;
-    }
-    uint32_t data_length = 0;
-    struct virtio_descriptor *d = device->queue.descriptors;
-    uint64_t physical = request_physical(device, r);
-    d[indices[0]] = (struct virtio_descriptor){physical, sizeof(r->header), VIRTQ_DESC_NEXT, indices[1]};
-    for (unsigned i = 0; i < count; i++) {
-        if (data_length > UINT32_MAX - segments[i].length) __builtin_trap();
-        data_length += segments[i].length;
-        d[indices[i + 1]] = (struct virtio_descriptor){segments[i].address, segments[i].length,
-            VIRTQ_DESC_NEXT | (type == VIRTIO_BLOCK_REQUEST_IN ? VIRTQ_DESC_WRITE : 0), indices[i + 2]};
-    }
-    d[indices[count + 1]] = (struct virtio_descriptor){physical + offsetof(struct block_request, status), 1, VIRTQ_DESC_WRITE, 0};
-    enqueue_request(device, r, type, sector, indices[0], data_length, bounce);
+    uint64_t mask=choose_direct_descriptors(device,count,indices);
+    if (!mask) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+    publish_direct_chain(device,r,type,sector,segments,count,bounce,indices,mask);
     return KERNEL_BLOCK_STATUS_OK;
 }
 
@@ -959,7 +982,7 @@ static void publish_indirect(struct virtio_block_device *device, struct block_re
     uint16_t head = first_descriptor(free);
     device->queue.descriptors[head] = (struct virtio_descriptor){address,
         descriptors * sizeof(struct virtio_descriptor), VIRTIO_DESC_INDIRECT, 0};
-    enqueue_request(device, request, type, sector, head, bytes, bounce);
+    enqueue_request(device, request, type, sector, head, bytes, bounce, 0);
 }
 
 static uint32_t append_dma_segment(const struct virtio_block_device *device,
@@ -1032,27 +1055,30 @@ static enum kernel_block_status wait_request_locked(struct virtio_block_device *
     while (r->state == 2) {
         collect_used_locked(device);
         if (r->state != 2) break;
-        if ((int64_t)(time_now() - r->deadline) >= 0) {
+        if (device->irq_source) {
+            /* The scheduler already checks this absolute deadline and the
+             * waiter collects any racing completion before returning timeout. */
+            if (wait_for_progress(device,&r->done,r->deadline,r,1,NULL,NULL,guard)!=KERNEL_WAIT_TIMEOUT)
+                continue;
+        } else {
+            if ((int64_t)(time_now()-r->deadline)<0) continue;
             /* Time reads and DMA progress are independent. Harvest again at
              * the deadline before revoking the caller's borrowed buffer. */
             collect_used_locked(device);
-            if (r->state == 2) {
-                if (r->header.type == VIRTIO_BLOCK_REQUEST_FLUSH) {
-                    /* A host backing-file flush has no bounded completion
-                     * time. Keep this request and the flush barrier owned
-                     * until the device publishes its real result. */
-                    r->deadline = time_now() + device->timeout_ticks;
-                    block_puts("BoarOS: FLUSH still pending; waiting for completion device=");
-                    block_hex((uintptr_t)device->transport.context);
-                    block_puts("\n");
-                    continue;
-                }
-                device->statistics.timeouts++;
-                fail_device(device, KERNEL_BLOCK_STATUS_TIMEOUT);
-            }
-            break;
         }
-        if (device->irq_source) wait_for_progress(device, &r->done, r->deadline,r,1,NULL,NULL,guard);
+        if (r->state!=2) break;
+        if (r->header.type == VIRTIO_BLOCK_REQUEST_FLUSH) {
+            /* A host backing-file flush has no bounded completion time. Keep
+             * the request and barrier until the device publishes its result. */
+            r->deadline = time_now() + device->timeout_ticks;
+            block_puts("BoarOS: FLUSH still pending; waiting for completion device=");
+            block_hex((uintptr_t)device->transport.context);
+            block_puts("\n");
+            continue;
+        }
+        device->statistics.timeouts++;
+        fail_device(device, KERNEL_BLOCK_STATUS_TIMEOUT);
+        break;
     }
     enum kernel_block_status result = finish_request(device, r);
     return result;
@@ -1905,20 +1931,17 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
         KERNEL_IRQ_LOCK_SCOPE(guard,&device->metadata);
         /* The admission, slot and descriptors can be claimed together.
          * Waiting for the device drops metadata protection before parking. */
-        uint64_t free = free_descriptor_mask(device);
-        for (unsigned i = 0; i < count + 1; i++) free &= free - 1;
-        if (free && admission_available(device, BLOCK_CALL_READ)) {
+        uint16_t indices[4];
+        uint64_t mask=choose_direct_descriptors(device,count,indices);
+        if (mask && admission_available(device, BLOCK_CALL_READ)) {
             struct block_request *request = try_reserve_request(device, KERNEL_BLOCK_PRIO_HIGH);
             if (request) {
                 COST_SCOPE(device_cost, OPERATION_TICKS);
                 start_call_locked(device, BLOCK_CALL_READ);
-                enum kernel_block_status result = publish_segments(device, request,
-                    VIRTIO_BLOCK_REQUEST_IN, sector, segments, count, 0);
-                if (result == KERNEL_BLOCK_STATUS_OK) {
-                    if (virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK)
-                        __builtin_trap();
-                    result = wait_request_locked(device, request, &guard);
-                }
+                publish_direct_chain(device,request,VIRTIO_BLOCK_REQUEST_IN,sector,segments,count,0,indices,mask);
+                if (virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK)
+                    __builtin_trap();
+                enum kernel_block_status result=wait_request_locked(device,request,&guard);
                 release_request_locked(device, request);
                 end_call_locked(device, BLOCK_CALL_READ);
                 return result;
