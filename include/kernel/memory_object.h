@@ -64,6 +64,10 @@ enum kernel_memory_object_status kernel_memory_object_get_page(
  * Direct get/find consumers accept existing prepared content immediately. */
 enum kernel_memory_object_status kernel_memory_object_prepare_page(
     struct kernel_memory_object *, uint64_t index, uint64_t *address, int *created);
+/* If pending is zero on success, the caller owns an ordinary reference and
+ * needs no finish_page call even if PTE installation fails. */
+enum kernel_memory_object_status kernel_memory_object_prepare_fault(
+    struct kernel_memory_object *, uint64_t index, uint64_t *address, int *created, int *pending);
 void kernel_memory_object_finish_page(struct kernel_memory_object *,
     uint64_t index, uint64_t address, int accepted);
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1

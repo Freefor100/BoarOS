@@ -7025,6 +7025,18 @@ void kernel_vfs_node_release_pinned_refs(struct kernel_vfs_node *node,unsigned c
     if (__atomic_fetch_sub(&node->references,count,__ATOMIC_ACQ_REL)<=count) __builtin_trap();
 }
 
+unsigned kernel_vfs_node_release_nonfinal_refs(struct kernel_vfs_node *node,unsigned count)
+{
+    uint32_t references=__atomic_load_n(&node->references,__ATOMIC_RELAXED);
+    for (;;) {
+        if (references<count) __builtin_trap();
+        unsigned released=count-(references==count);
+        if (!released || __atomic_compare_exchange_n(&node->references,&references,
+                references-released,1,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+            return released;
+    }
+}
+
 int kernel_vfs_node_release(struct kernel_vfs_node **owner)
 {
     struct kernel_vfs_node *node;

@@ -8793,14 +8793,15 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
             physical_page_release(allocator, original);
         }
     } else if (object) {
-        enum kernel_memory_object_status result = kernel_memory_object_prepare_page(object,
+        int pending;
+        enum kernel_memory_object_status result = kernel_memory_object_prepare_fault(object,
             (vma->backing_offset + address - vma->start) >> BOAROS_PAGE_SHIFT,
-            &replacement, &created);
+            &replacement, &created, &pending);
         status = result == KERNEL_MEMORY_OBJECT_OK ? KERNEL_MM_STATUS_OK :
             result == KERNEL_MEMORY_OBJECT_NO_MEMORY ? KERNEL_MM_STATUS_NO_MEMORY : KERNEL_MM_STATUS_STATE;
         if (status == KERNEL_MM_STATUS_OK) {
             MM_DIAGNOSTIC(prepared_count += created != 0);
-            shared_preparation = replacement;
+            if (pending) shared_preparation = replacement;
         }
 #if KERNEL_HAS_VDSO_ELF
     } else if (vma->role == KERNEL_VMA_ROLE_VVAR) {

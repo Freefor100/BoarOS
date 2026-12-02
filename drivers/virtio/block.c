@@ -649,14 +649,17 @@ enum block_barrier { BLOCK_BARRIER_PREPARING = 1, BLOCK_BARRIER_SUBMITTED };
 
 static int admission_available(const struct virtio_block_device *device, enum block_call call)
 {
-    if (call == BLOCK_CALL_FLUSH) return !device->barrier && !device->active;
+    /* A read has no effect on the durable write prefix. It can retain its
+     * request while the flush acquires its own slot and descriptors. */
+    if (call == BLOCK_CALL_FLUSH) return !device->barrier && !device->active_writers;
     return !device->barrier_waiters && (!device->barrier ||
         (call == BLOCK_CALL_READ && device->barrier == BLOCK_BARRIER_SUBMITTED));
 }
-static void start_call_locked(struct virtio_block_device *device)
+static void start_call_locked(struct virtio_block_device *device, enum block_call call)
 {
     if (device->active == UINT32_MAX) __builtin_trap();
     device->active++;
+    if (call == BLOCK_CALL_WRITE) device->active_writers++;
 }
 static void check_io_context(const struct virtio_block_device *device)
 {
@@ -671,7 +674,7 @@ static int begin_call(struct virtio_block_device *device, enum block_call call)
     for (;;) {
         if (!device_live(device)) break;
         if (admission_available(device, call)) {
-            start_call_locked(device);
+            start_call_locked(device, call);
             if (barrier) { device->barrier_waiters--; device->barrier = BLOCK_BARRIER_PREPARING; }
             return 1;
         }
@@ -686,8 +689,13 @@ static void end_call_locked(struct virtio_block_device *device, enum block_call 
     int barrier = call == BLOCK_CALL_FLUSH;
     if (!device->active || (barrier && !device->barrier)) __builtin_trap();
     device->active--;
+    if (call == BLOCK_CALL_WRITE) {
+        if (!device->active_writers) __builtin_trap();
+        device->active_writers--;
+    }
     if (barrier) device->barrier = 0;
-    if (!device->active) wake(&device->idle);
+    if (call != BLOCK_CALL_READ && device->barrier_waiters &&
+        !device->active_writers && !device->barrier) wake(&device->idle);
     if (barrier && !device->barrier_waiters) wake(&device->admission);
 }
 static void end_call(struct virtio_block_device *device, enum block_call call)
@@ -1842,60 +1850,84 @@ static enum kernel_block_status virtio_block_write_batch_prio(void *context, uin
     const struct kernel_block_span *spans, size_t count, enum kernel_block_priority priority)
 { return transfer_batch(context, base_bytes, spans, NULL, count, NULL, NULL, NULL, NULL, 0, priority); }
 
-static enum kernel_block_status read_direct_span(struct virtio_block_device *device,
-    const struct block_read_span *span, uint64_t physical)
+static enum kernel_block_status read_direct_segments(struct virtio_block_device *device,
+    uint64_t offset, const struct virtio_descriptor *segments, unsigned count)
 {
-    const uint64_t sector = span->offset / VIRTIO_BLOCK_SECTOR_SIZE;
+    const uint64_t sector = offset / VIRTIO_BLOCK_SECTOR_SIZE;
     check_io_context(device);
     {
         KERNEL_IRQ_LOCK_SCOPE(guard,&device->metadata);
-        /* The admission, slot and three descriptors can be claimed together.
+        /* The admission, slot and descriptors can be claimed together.
          * Waiting for the device drops metadata protection before parking. */
         uint64_t free = free_descriptor_mask(device);
-        free &= free - 1;
-        free &= free - 1;
+        for (unsigned i = 0; i < count + 1; i++) free &= free - 1;
         if (free && admission_available(device, BLOCK_CALL_READ)) {
             struct block_request *request = try_reserve_request(device, KERNEL_BLOCK_PRIO_HIGH);
             if (request) {
                 COST_SCOPE(device_cost, OPERATION_TICKS);
-                start_call_locked(device);
-                enum kernel_block_status result = publish_request_locked(device, request,
-                    VIRTIO_BLOCK_REQUEST_IN, sector, physical, (uint32_t)span->size, 0);
-                if (result == KERNEL_BLOCK_STATUS_OK) result = wait_request_locked(device, request, &guard);
+                start_call_locked(device, BLOCK_CALL_READ);
+                enum kernel_block_status result = publish_segments(device, request,
+                    VIRTIO_BLOCK_REQUEST_IN, sector, segments, count, 0);
+                if (result == KERNEL_BLOCK_STATUS_OK) {
+                    if (virtio_split_notify(&device->queue, &device->transport, 0) != VIRTIO_OK)
+                        __builtin_trap();
+                    result = wait_request_locked(device, request, &guard);
+                }
                 release_request_locked(device, request);
                 end_call_locked(device, BLOCK_CALL_READ);
                 return result;
             }
         }
     }
+    if (count > 1) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
     if (!begin_call(device, BLOCK_CALL_READ)) return KERNEL_BLOCK_STATUS_IO;
     struct block_request *request = reserve_request_prio(device, KERNEL_BLOCK_PRIO_HIGH);
     enum kernel_block_status result = KERNEL_BLOCK_STATUS_IO;
     if (request) {
         result = submit_request(device, request, VIRTIO_BLOCK_REQUEST_IN,
-            sector, physical, (uint32_t)span->size, 0);
+            sector, segments[0].address, segments[0].length, 0);
         release_request(device, request);
     }
     end_call(device, BLOCK_CALL_READ);
     return result;
 }
 
+static unsigned single_read_request(struct virtio_block_device *device,
+    const struct block_read_span *spans, size_t count, struct virtio_descriptor *segments)
+{
+    if (!count || count > 2 || spans[0].offset % VIRTIO_BLOCK_SECTOR_SIZE) return 0;
+    uint64_t offset = spans[0].offset;
+    uint32_t total = 0;
+    unsigned used = 0;
+    for (size_t i = 0; i < count; i++) {
+        const struct block_read_span *span = &spans[i];
+        if (span->offset != offset || !span->size || span->size % VIRTIO_BLOCK_SECTOR_SIZE ||
+            span->size > VIRTIO_BLOCK_TRANSFER_BYTES - total || span->size > device->max_segment_size ||
+            append_dma_segment(device, segments, &used, device->max_segments < 2 ? 1 : 2,
+                span->buffer, (uint32_t)span->size, VIRTQ_DESC_WRITE) != span->size) return 0;
+        total += span->size;
+        offset += span->size;
+    }
+    return used;
+}
+
 static enum kernel_block_status virtio_block_read_batch(void *context,
     struct block_read_span *spans, size_t count, const struct block_read_completion *completion)
 {
     struct virtio_block_device *device=context;
-    uint64_t physical;
-    /* One contiguous DMA needs one request owner, not a batch workspace and
-     * another completion queue. The final span completes through the return;
-     * multi-span, fragmented and oversized reads keep the SG pipeline. */
-    if (count==1 && spans[0].size && spans[0].size<=device->max_segment_size &&
-        !(spans[0].offset%VIRTIO_BLOCK_SECTOR_SIZE) &&
-        !(spans[0].size%VIRTIO_BLOCK_SECTOR_SIZE) &&
-        device->dma_address(spans[0].buffer,spans[0].size,&physical)) {
-        enum kernel_block_status result=read_direct_span(device,spans,physical);
-        spans[0].status=result;
-        spans[0].completed=result==KERNEL_BLOCK_STATUS_OK?spans[0].size:0;
-        return result;
+    struct virtio_descriptor segments[2];
+    unsigned used = single_read_request(device, spans, count, segments);
+    /* Adjacent disk spans that fit one request complete together. Their
+     * original boundaries still determine how much each caller receives. */
+    if (used) {
+        enum kernel_block_status result = read_direct_segments(device,spans[0].offset,segments,used);
+        if (result != KERNEL_BLOCK_STATUS_NOT_SUBMITTED) {
+            for (size_t i = 0; i < count; i++) {
+                spans[i].status = result;
+                spans[i].completed = result == KERNEL_BLOCK_STATUS_OK ? spans[i].size : 0;
+            }
+            return result;
+        }
     }
     return transfer_batch(context,0,NULL,spans,count,NULL,NULL,NULL,completion,0,KERNEL_BLOCK_PRIO_HIGH);
 }

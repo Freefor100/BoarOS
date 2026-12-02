@@ -1305,7 +1305,7 @@ static void notification_conditions_case(unsigned version)
     assert(initialize_model(&device,registers,sizeof(registers),&allocator,dma_address,1000)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK);
     struct block_request *requests[8];
     for (unsigned i=0;i<8;i++) {
-        assert(begin_call(&device,0)); requests[i]=reserve_request(&device); assert(requests[i]);
+        assert(begin_call(&device,BLOCK_CALL_WRITE)); requests[i]=reserve_request(&device); assert(requests[i]);
         assert(!publish_for_test(&device,requests[i],VIRTIO_BLOCK_REQUEST_OUT,i,
             UINT64_C(0x82000000)+i*512,512,0));
     }
@@ -1324,7 +1324,7 @@ static void notification_conditions_case(unsigned version)
     for (unsigned i=0;i<8;i++) {
         assert(!wait_request(&device,requests[i])); release_request(&device,requests[i]);
         assert(watched_wakes[0]==i+1 && !watched_wakes[1]);
-        end_call(&device,0);
+        end_call(&device,BLOCK_CALL_WRITE);
         assert(watched_wakes[1]==(i==7));
     }
     device.barrier_waiters=0;
@@ -1348,7 +1348,20 @@ static void read_during_flush_case(unsigned version)
     notifications=0; sg_fail_sector=UINT32_MAX;
     assert(initialize_model(&device,registers,sizeof(registers),&allocator,
         dma_address,1000)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK);
+    assert(begin_call(&device,BLOCK_CALL_WRITE));
+    assert(!admission_available(&device,BLOCK_CALL_FLUSH));
+    end_call(&device,BLOCK_CALL_WRITE);
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    struct block_request *older_read=reserve_request(&device);
+    uint64_t physical;
+    assert(older_read && dma_address(batch_output[0],512,&physical));
+    assert(!publish_for_test(&device,older_read,VIRTIO_BLOCK_REQUEST_IN,0,physical,512,0));
     assert(begin_call(&device,BLOCK_CALL_FLUSH));
+    assert(older_read->state==2 && device.active==2);
+    sg_device_step();
+    assert(!wait_request(&device,older_read));
+    release_request(&device,older_read);
+    end_call(&device,BLOCK_CALL_READ);
     assert(!admission_available(&device,BLOCK_CALL_READ));
     struct block_request *flush=reserve_request(&device);
     assert(flush && !publish_for_test(&device,flush,VIRTIO_BLOCK_REQUEST_FLUSH,0,0,0,0));
@@ -1424,9 +1437,19 @@ static void workspace_pool_case(unsigned version)
         reads[0].completed==4096 && reads[0].status==KERNEL_BLOCK_STATUS_OK);
     assert(device.batch_claimed==255 && allocations==before && park_calls==parks);
     assert(!memcmp(batch_output[0],sg_disk,4096));
+    uint64_t requests = device.statistics.requests;
+    assert(kernel_block_read_batch(&device.block,reads,2,NULL)==KERNEL_BLOCK_STATUS_OK);
+    assert(device.statistics.requests==requests+1 && device.batch_claimed==255 && park_calls==parks);
+    for (unsigned i=0;i<2;i++) {
+        assert(reads[i].completed==4096 && reads[i].status==KERNEL_BLOCK_STATUS_OK);
+        assert(!memcmp(batch_output[i],sg_disk+i*4096,4096));
+    }
     sg_fail_sector=0;
     assert(kernel_block_read_batch(&device.block,reads,1,NULL)==KERNEL_BLOCK_STATUS_IO &&
         !reads[0].completed && reads[0].status==KERNEL_BLOCK_STATUS_IO);
+    assert(device.batch_claimed==255 && !device.active && !device.queue.inflight && !device.queue.claimed);
+    assert(kernel_block_read_batch(&device.block,reads,2,NULL)==KERNEL_BLOCK_STATUS_IO);
+    for (unsigned i=0;i<2;i++) assert(!reads[i].completed && reads[i].status==KERNEL_BLOCK_STATUS_IO);
     assert(device.batch_claimed==255 && !device.active && !device.queue.inflight && !device.queue.claimed);
     sg_fail_sector=UINT32_MAX;
     if (version==2) {
@@ -1438,6 +1461,7 @@ static void workspace_pool_case(unsigned version)
     for (unsigned i=0;i<VIRTIO_BLOCK_BATCH_POOL_PAGES*4096;i++)
         assert(((unsigned char *)device.batch_memory[i/4096])[i%4096]==0xa7);
     release_batch_slot = 8;
+    reads[1].offset=2*4096; /* Nonadjacent disk ranges still use the batch pool. */
     assert(kernel_block_read_batch(&device.block, reads, 2, NULL) == KERNEL_BLOCK_STATUS_OK);
     assert(park_calls == 1 && !release_batch_slot && device.batch_claimed == 127);
     for (unsigned i = 0; i < 7 * VIRTIO_BLOCK_BATCH_WORKSPACE_BYTES; i++)
