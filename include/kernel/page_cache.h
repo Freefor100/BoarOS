@@ -197,7 +197,12 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, int no_reuse);
 #if BOAROS_MAX_CPUS == 1
+#if defined(__riscv)
+/* Fit one ordinary file-read batch, including callers using more than 64 KiB. */
+#define KERNEL_PAGE_CACHE_INLINE_READ_PAGES KERNEL_PAGE_CACHE_READ_BATCH_MAX
+#else
 #define KERNEL_PAGE_CACHE_INLINE_READ_PAGES 16U
+#endif
 /* Caller disables preemption. Copy the complete range or leave user bytes untouched. */
 bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *, uint64_t,
     struct kernel_mm *, const struct kernel_uaccess_iovec *, unsigned, size_t, int);
