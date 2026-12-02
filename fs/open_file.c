@@ -304,6 +304,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     }
     uint64_t cancel=0,cookie=0,end=offset+count,previous_end=0;
     uint64_t next_unread=(end>>BOAROS_PAGE_SHIFT)+!!(end&BOAROS_PAGE_MASK);
+    uint64_t ahead_first=next_unread;
     unsigned pages=initial;int queue;
     {
         KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
@@ -317,8 +318,13 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
         __atomic_store_n(&file->read_end,end,__ATOMIC_RELAXED);
         __atomic_store_n(&file->read_sequential,READ_TRACKED|(wide?READ_WIDE:0),__ATOMIC_RELAXED);
         previous_end=file->readahead_end;cookie=file->readahead_cookie;
-        /* 需求读已装入未对齐末端所在页；从下一整页预读，首个窗口仍须有实际跨页进展。 */
-        queue=sequential && next_unread>=previous_end &&
+        /* Start a large sequential continuation one demand read before the
+         * current window is exhausted. Extend from its end, leaving pages
+         * still covered by a queued or running producer to that producer. */
+        if (wide && previous_end>next_unread &&
+            previous_end-next_unread<=((count-1)>>BOAROS_PAGE_SHIFT)+1)
+            ahead_first=previous_end;
+        queue=sequential && ahead_first>=previous_end &&
             (previous_end || (end>>BOAROS_PAGE_SHIFT)>(last_end>>BOAROS_PAGE_SHIFT));
 #if BOAROS_PAGE_SIZE > 4096
         /* A short relative scan fills neighbours in the caller when it
@@ -335,7 +341,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     if (cancel) kernel_page_cache_cancel_readahead(cache,cancel);
     if (queue) {
         struct kernel_page_cache_prediction published=kernel_page_cache_readahead(cache,
-            kernel_vfs_file_node(&file->file),next_unread,pages,cookie);
+            kernel_vfs_file_node(&file->file),ahead_first,pages,cookie);
         int keep;
         {
             KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);

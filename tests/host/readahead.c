@@ -232,6 +232,16 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     assert(after.readahead_loaded==before.readahead_loaded+predicted);
     cached_page(file,first);
     cached_page(file,first+predicted-1);
+    for (unsigned i=0;i+1<predicted*BOAROS_PAGE_SIZE/sizeof(bytes);i++) {
+        uint64_t offset=start+(2U+i)*sizeof(bytes);
+        size_t copied=0;
+        assert(!kernel_open_file_pread(file,offset,bytes,sizeof(bytes),&copied));
+        assert(copied==sizeof(bytes) && !memcmp(bytes,contents+offset,copied));
+    }
+    wait_prediction(cache,before.readahead_completed+2);
+    assert(file->read_end<(uint64_t)(first+predicted)*BOAROS_PAGE_SIZE);
+    cached_page(file,first+predicted);
+    puts("PASS sequential continuation begins before consuming the last covered read");
 
 #if BOAROS_PAGE_SIZE == 4096
     /* A demand producer may already have filled the start of a wide window. */
