@@ -591,12 +591,12 @@ static enum kernel_files_status direct_read(struct kernel_files *files,struct ke
     return 0;
 }
 
-#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
 static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor,
     const struct kernel_page_cache_read_page *pages, size_t count, uint64_t bytes, int *miss)
 {
     uint64_t address;
-    size_t available=kernel_uaccess_iov_span(cursor,bytes,&address);
+    size_t available=kernel_uaccess_iov_contiguous(cursor,bytes,&address);
     if (available<2U*BOAROS_PAGE_SIZE) return 0;
 #if defined(__riscv)
     if (address&BOAROS_PAGE_MASK) return 0;
@@ -625,10 +625,8 @@ static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_io
         unsigned copied=kernel_mm_copy_cache_to_ready_user_pages(mm,address,source,prepared);
 #else
         unsigned copied=kernel_mm_copy_to_ready_user_pages(mm,address,source,prepared);
-#if BOAROS_MAX_CPUS == 1
         if (!copied && !done)
             copied=kernel_mm_copy_to_missing_anon_pages(mm,address,source,prepared);
-#endif
 #endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
         for (unsigned i=0;i<copied && !*miss;i++) *miss=pages[done+i].cache_miss;
@@ -699,7 +697,7 @@ static enum kernel_files_status disk_read(
         }
         struct kernel_uaccess_write_cursor user_copy={0};
         unsigned ready=0;
-#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
         if (!start && count>1) {
             do {
                 unsigned copied=copy_cached_pages(mm,cursor,pages+ready,count-ready,

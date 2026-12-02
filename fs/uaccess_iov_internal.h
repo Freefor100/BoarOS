@@ -78,8 +78,8 @@ static inline void kernel_uaccess_iov_cleanup(struct kernel_uaccess_iov_snapshot
     snapshot->allocation=0;
 }
 
-/* 描述下一段但不解析用户页；复制和后端进展分别由调用者提交。 */
-static inline size_t kernel_uaccess_iov_span(struct kernel_uaccess_iov_cursor *cursor,
+/* 查询当前向量元素的可用长度，允许覆盖多个用户页。 */
+static inline size_t kernel_uaccess_iov_contiguous(struct kernel_uaccess_iov_cursor *cursor,
     size_t limit, uint64_t *address)
 {
     while (cursor->index < cursor->count && cursor->offset == cursor->iov[cursor->index].length) {
@@ -88,9 +88,17 @@ static inline size_t kernel_uaccess_iov_span(struct kernel_uaccess_iov_cursor *c
     if (cursor->index == cursor->count) return 0;
     *address = cursor->iov[cursor->index].base + cursor->offset;
     uint64_t available = cursor->iov[cursor->index].length - cursor->offset;
-    if (available < limit) limit = (size_t)available;
+    return available < limit ? (size_t)available : limit;
+}
+
+/* 描述当前用户页内的一段；复制和后端进展分别由调用者提交。 */
+static inline size_t kernel_uaccess_iov_span(struct kernel_uaccess_iov_cursor *cursor,
+    size_t limit, uint64_t *address)
+{
+    size_t available = kernel_uaccess_iov_contiguous(cursor,limit,address);
+    if (!available) return 0;
     size_t page_left = BOAROS_PAGE_SIZE - (*address & BOAROS_PAGE_MASK);
-    return limit < page_left ? limit : page_left;
+    return available < page_left ? available : page_left;
 }
 
 /* The caller commits backend progress separately. A FAULT can carry a
