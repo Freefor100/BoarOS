@@ -50,6 +50,14 @@ static int udp_ingress(struct udp_pcb *pcb,struct pbuf *p,struct netif *input,in
 {return ingress(pcb->recv_arg,p,input,ipv6,network,network_length,header);}
 static int tcp_ingress(struct tcp_pcb *pcb,struct pbuf *p,struct netif *input,int ipv6,const void *network,uint16_t network_length,uint16_t header)
 {return ingress(pcb->callback_arg,p,input,ipv6,network,network_length,header);}
+int boaros_lwip_tcp_socket_unfiltered(struct tcp_pcb *pcb)
+{return pcb->callback_arg==NULL;}
+struct pbuf *boaros_lwip_udp_copy_borrowed(struct pbuf *packet)
+{
+    (void)packet;
+    /* This fixture supplies only owned loopback buffers. */
+    __builtin_trap();
+}
 uint64_t kernel_time_monotonic_ns(void){return UINT64_C(1000000000);}
 int kernel_random_available(void){return 1;}
 enum kernel_random_status kernel_random_fill(void *p,size_t n){memset(p,0x37,n);return KERNEL_RANDOM_STATUS_OK;}
