@@ -380,7 +380,8 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
         assert(kernel_cpu_current()->logical_id==1 && !kernel_page_cache_is_executor(current_cache));
         __atomic_store_n(&durable_wait.wait_entered,1,__ATOMIC_RELEASE);
     }
-    int delaying = delay_load_registration == 1 && cache_metadata_lock && kernel_lock_held(cache_metadata_lock, 1);
+    int delaying = delay_load_registration == 1 &&
+        kernel_raw_lock_owned(&kernel_vfs_file_node(current_file)->cache_index_lock);
     if (delaying) {
         delay_load_registration = 2;
         __atomic_store_n(&load_registration_entered, 1, __ATOMIC_RELEASE);
@@ -2420,6 +2421,8 @@ static void demand_operation_cases(struct kernel_page_cache *cache, struct kerne
     kernel_page_cache_get_concurrency_state(cache, &state);
     observe_cache_metadata = 0;
     assert(cache_metadata_lock);
+    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
+    assert(!kernel_file_mapping_prepare(node));
     const unsigned sizes[]={1,8,KERNEL_PAGE_CACHE_READ_BATCH_MAX};
     for (unsigned remote = 0; remote < 2; remote++) for (unsigned warm = 0; warm < 2; warm++)
         for (unsigned test=0;test<(KERNEL_PAGE_CACHE_READ_BATCH_MAX==8?2U:3U);test++) {
@@ -2451,7 +2454,7 @@ static void demand_operation_cases(struct kernel_page_cache *cache, struct kerne
                 (unsigned long long)read.counts.cache_allocations);
             assert(read.counts.cache_allocations == (warm ? 0 : count));
 #endif
-            assert(read.counts.inode_locks == !warm);
+            assert(read.counts.inode_locks == (!warm && !node->detached_read));
             /* A resident read must not wait behind a different inode's
              * dirty queue, publication or reclaim bookkeeping. */
             if (warm) assert(!read.counts.metadata_locks);
@@ -2619,7 +2622,8 @@ static void demand_hot_resize(struct kernel_page_cache *cache,struct kernel_vfs_
     }
     assert(!kernel_page_cache_invalidate_node(cache,node));
     struct demand_read prefix={.count=1};read_demand_batch(&prefix);assert(!prefix.status);
-    struct demand_read mixed={.count=2,.watch_inode=1,.pause_inode=1};pthread_t mixed_reader;
+    /* Include the partial EOF page so this mixed call uses the inode path. */
+    struct demand_read mixed={.count=4,.watch_inode=1,.pause_inode=1};pthread_t mixed_reader;
     assert(!pthread_create(&mixed_reader,NULL,read_demand_batch,&mixed));
     wait_progress(&mixed.inode_attempts,1);
     uint32_t references;
@@ -2725,7 +2729,8 @@ static void demand_completion_before_registration(struct kernel_page_cache *cach
     wait_progress(&read_entered, 1);
     assert(!pthread_create(&reader, NULL, read_demand_batch, &waiting));
     wait_progress(&load_registration_entered, 1);
-    /* reader仍持cache保护，但尚未登记entry等待；producer在此窗口真正完成P0。 */
+    /* The reader holds the inode cache index but has not linked its waiter.
+     * The producer can publish the early result during that interval. */
     __atomic_store_n(&resume_read, 1, __ATOMIC_RELEASE);
     wait_progress(&load_published, 1);
     __atomic_store_n(&load_registration_resume, 1, __ATOMIC_RELEASE);
@@ -2936,6 +2941,16 @@ static void demand_truncate(struct kernel_page_cache *cache, struct kernel_vfs_f
     pthread_t client, truncator;
     assert(!pthread_create(&client, 0, read_demand_batch, &loading));
     wait_progress(&read_entered, 1);
+    /* A suspended disk read owns eight loading pages. A later append can
+     * publish its new page, but a truncate of the read range must drain it. */
+    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
+    uint64_t end=kernel_vfs_node_size(node);
+    assert(node->detached_read && !(end&BOAROS_PAGE_MASK));
+    size_t written;
+    const unsigned char marker=0x73;
+    assert(!kernel_vfs_pwrite(file,end,&marker,1,&written) && written==1);
+    assert(kernel_vfs_node_size(node)==end+1);
+    assert(!__atomic_load_n(&loading.done,__ATOMIC_ACQUIRE));
     unsigned parked = mm_test_parked(0);
     assert(!pthread_create(&truncator, 0, truncate_demand_file, 0));
     wait_progress(&demand_truncate_started, 1);
@@ -2985,7 +3000,7 @@ static void demand_truncate(struct kernel_page_cache *cache, struct kernel_vfs_f
     for (unsigned i = 3; i < 8; i++) demand_contents(&grown.pages[i], 0, BOAROS_PAGE_SIZE);
     demand_release(&grown);
     demand_idle(cache,0);
-    puts("PASS truncate waits for demand loading: short EOF, retired owners, zero tail and no stale pages after growth");
+    puts("PASS append overlaps cold loading; truncate waits, short EOF and regrowth preserve owners and data");
 }
 static void demand_cases(struct kernel_page_cache *cache, struct kernel_vfs_file *file, unsigned actors)
 {
