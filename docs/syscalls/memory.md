@@ -1,222 +1,225 @@
 # 虚拟内存与地址同步
 
-[系统调用总表](../syscalls.md)
-
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
-
-实现与验证入口见[子系统说明](../modules/kernel-mm.md)。该子系统的一项专题测试可用 `make test-selected-abi-riscv` 运行。
-
-## futex
-
-`syscall(SYS_futex, uaddr, FUTEX_WAIT_PRIVATE, expected, timeout, NULL, 0)`
-
-原始参数为 `u32 *uaddr, int op, u32 val, const struct __kernel_timespec *utime, u32 *uaddr2, u32 val3`。
-
-检查 uaddr 的对齐 32 位值等于 expected 时登记等待。FUTEX_WAIT_PRIVATE 以调用进程的地址空间作为键，timeout 指向相对时间或为空。其余两个参数对该命令为占位。内存中的值发生变化时返回 `EAGAIN`。超时返回 `ETIMEDOUT`，信号中断可返回 `EINTR`。`FUTEX_WAKE_PRIVATE` 的第三槽是最多唤醒数，返回实际唤醒数。掩码、重排和优先级继承操作按各命令解释参数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L655) · [Linux futex(2)](https://man7.org/linux/man-pages/man2/futex.2.html)
-
-## set_robust_list
-
-`syscall(SYS_set_robust_list, head, len)`
-
-原始参数为 `struct robust_list_head *head, size_t len`。
-
-登记当前线程的稳健快速用户空间互斥锁（Fast Userspace Mutex，futex）链表。head 指向 struct robust_list_head，len 是结构字节数。线程退出时内核据此处理仍持有的锁。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L674) · [Linux set_robust_list(2)](https://man7.org/linux/man-pages/man2/set_robust_list.2.html)
-
-## get_robust_list
-
-`syscall(SYS_get_robust_list, tid, &head, &len)`
-
-原始参数为 `int pid, struct robust_list_head **head_ptr, size_t *len_ptr`。
-
-查询 tid 对应线程的稳健锁链表地址和长度，tid 为 0 查询自身。两个指针分别接收地址和字节数，跨任务查询按权限检查。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L700) · [Linux get_robust_list(2)](https://man7.org/linux/man-pages/man2/get_robust_list.2.html)
-
-## brk
-
-两架构编号都是 214。原始系统调用接收一个完整的 64 位用户虚拟地址。参数为 0 时，内核返回当前堆末端地址。传入其它地址时，内核尝试把堆末端移到该地址。BoarOS 以字节为单位保存堆末端，在跨页时增加或撤销相应的虚拟内存区域。低于初始堆末端、超出数据段或地址空间限额、与现有映射冲突、无法分配必要内核资源时，内核保留并返回原堆末端。
-
-```c
-#define _DEFAULT_SOURCE
-#include <stdint.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-static int grow_heap_by_64_bytes(void)
-{
-    uintptr_t old_end = (uintptr_t)syscall(SYS_brk, (void *)0);
-    uintptr_t desired_end = old_end + 64;
-    uintptr_t actual_end = (uintptr_t)syscall(SYS_brk, (void *)desired_end);
-    return actual_end == desired_end ? 0 : -1;
-}
-```
-
-调用 `syscall(SYS_brk, (void *)desired_end)` 得到的是实际地址。使用 GNU C 库的 `int brk(void *addr)` 时，可以调用 `brk((void *)desired_end)`，库函数把结果转换成成功时的 0 或失败时的 −1，失败时把 `errno` 设为 `ENOMEM`。示例直接操作进程堆，适用于独立的系统调用测试。应用通常交由 C 库的内存分配器维护堆状态。
-
-[BoarOS 系统调用入口](../../kernel/syscall/memory.c#L55) · [堆末端调整](../../mm/mm.c#L5810) · [Linux brk(2)](https://man7.org/linux/man-pages/man2/brk.2.html)
-
-## munmap
-
-`syscall(SYS_munmap, addr, length)`
-
-原始参数为 `unsigned long addr, size_t len`。
-
-解除从页对齐 addr 起覆盖 length 字节的映射。length 按页向上取整，成功返回 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L774) · [Linux munmap(2)](https://man7.org/linux/man-pages/man2/munmap.2.html)
-
-## mremap
-
-`syscall(SYS_mremap, old_addr, old_size, new_size, MREMAP_MAYMOVE, 0UL)`
-
-原始参数为 `unsigned long addr, unsigned long old_len, unsigned long new_len, unsigned long flags, unsigned long new_addr`。
-
-缩放 old_addr 处的映射，大小以字节计。MREMAP_MAYMOVE 允许改变映射地址，成功返回结果地址。最后一槽仅在 MREMAP_FIXED 时接收目标地址。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L779) · [Linux mremap(2)](https://man7.org/linux/man-pages/man2/mremap.2.html)
-
-## mmap
-
-`syscall(SYS_mmap, NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0UL)`
-
-原始参数为 `unsigned long addr, unsigned long len, unsigned long prot, unsigned long flags, unsigned long fd, unsigned long offset`。
-
-创建 length 字节的私有匿名映射，返回映射基址。NULL 让内核选择地址，PROT 指定位权限。该组合无文件后备，描述符为 −1，偏移为 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L784) · [Linux mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html)
-
-## mprotect
-
-`syscall(SYS_mprotect, addr, length, PROT_READ)`
-
-原始参数为 `unsigned long start, size_t len, unsigned long prot`。
-
-把覆盖指定范围的映射保护设为只读。地址按页对齐，长度按页取整。与映射最大权限冲突时拒绝改变。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L803) · [Linux mprotect(2)](https://man7.org/linux/man-pages/man2/mprotect.2.html)
-
-## msync
-
-`syscall(SYS_msync, addr, length, MS_SYNC)`
-
-原始参数为 `unsigned long start, size_t len, int flags`。
-
-同步指定共享文件映射的修改。MS_SYNC 等待同步完成，MS_ASYNC 选择异步方式，MS_INVALIDATE 请求处理相应缓存失效条件。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L798) · [Linux msync(2)](https://man7.org/linux/man-pages/man2/msync.2.html)
-
-## mlock
-
-`syscall(SYS_mlock, addr, length)`
-
-原始参数为 `unsigned long start, size_t len`。
-
-锁住与指定字节范围相交的页面，使其保持驻留。内存锁定额度适用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L789) · [Linux mlock(2)](https://man7.org/linux/man-pages/man2/mlock.2.html)
-
-## munlock
-
-`syscall(SYS_munlock, addr, length)`
-
-原始参数为 `unsigned long start, size_t len`。
-
-解除该地址范围的页面锁定。映射继续提供原来的访问权限。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L789) · [Linux munlock(2)](https://man7.org/linux/man-pages/man2/munlock.2.html)
-
-## mlockall
-
-`syscall(SYS_mlockall, MCL_CURRENT | MCL_FUTURE)`
-
-原始参数为 `int flags`。
-
-锁定当前映射，并将锁定政策应用于以后的映射。MCL_ONFAULT 可将实际锁定推迟到缺页时。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L789) · [Linux mlockall(2)](https://man7.org/linux/man-pages/man2/mlockall.2.html)
-
-## munlockall
-
-`syscall(SYS_munlockall)`
-
-该入口只接收调用编号。
-
-解除调用进程各映射的锁定和未来锁定策略。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L789) · [Linux munlockall(2)](https://man7.org/linux/man-pages/man2/munlockall.2.html)
-
-## mincore
-
-`syscall(SYS_mincore, addr, length, vec)`
-
-原始参数为 `unsigned long start, size_t len, unsigned char *vec`。
-
-查询从页对齐 addr 起各页的驻留状态。vec 每页占一个字节，最低位为 1 表示已驻留。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L792) · [Linux mincore(2)](https://man7.org/linux/man-pages/man2/mincore.2.html)
-
-## madvise
-
-`syscall(SYS_madvise, addr, length, MADV_DONTNEED)`
-
-原始参数为 `unsigned long start, size_t len, int behavior`。
-
-对地址范围应用 advice 指定的策略。本例提示内核可以撤销相关驻留页，后续访问按映射类型重新取得页面。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L795) · [Linux madvise(2)](https://man7.org/linux/man-pages/man2/madvise.2.html)
-
-## riscv_hwprobe
-
-`syscall(SYS_riscv_hwprobe, pairs, pair_count, cpusetsize, cpus, flags)`
-
-原始参数为 `struct riscv_hwprobe *pairs, size_t pair_count, size_t cpusetsize, unsigned long *cpus, unsigned int flags`。
-
-查询所选处理器的硬件能力。pairs 指向键值数组，pair_count 为数组元素数量，cpusetsize 是处理器位图缓冲区的字节数，`cpus` 指向该位图。传 `cpusetsize=0`、`cpus=NULL`、`flags=0` 查询在线核的共同能力。使用 `RISCV_HWPROBE_WHICH_CPUS` 时按输入键值筛选，并把符合条件的核写回位图。键值和匹配规则见[硬件能力探测](../modules/kernel-syscall.md#26-risc-v-硬件能力探测riscv_hwprobe258)。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L911) · [Linux riscv_hwprobe(2)](https://man7.org/linux/man-pages/man2/riscv_hwprobe.2.html)
-
-## riscv_flush_icache
-
-`syscall(SYS_riscv_flush_icache, start, end, flags)`
-
-原始参数为 `uintptr_t start, uintptr_t end, uintptr_t flags`。
-
-通知内核发布可执行内存改动。传 0 同步可能运行同一地址空间的处理器，SYS_RISCV_FLUSH_ICACHE_LOCAL 请求只在调用核同步。当前实现将地址范围按整地址空间处理。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L236) · [Linux riscv_flush_icache(2)](https://man7.org/linux/man-pages/man2/riscv_flush_icache.2.html)
-
-## process_vm_readv
-
-`syscall(SYS_process_vm_readv, pid, local, liovcnt, remote, riovcnt, 0UL)`
-
-原始参数为 `pid_t pid, const struct iovec *lvec, unsigned long liovcnt, const struct iovec *rvec, unsigned long riovcnt, unsigned long flags`。
-
-从目标进程 pid 的 remote 向量读入调用者的 local 向量。两个计数为各自元素个数，flags 为 0，权限及部分完成按实现处理。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L612) · [Linux process_vm_readv(2)](https://man7.org/linux/man-pages/man2/process_vm_readv.2.html)
-
-## process_vm_writev
-
-`syscall(SYS_process_vm_writev, pid, local, liovcnt, remote, riovcnt, 0UL)`
-
-原始参数为 `pid_t pid, const struct iovec *lvec, unsigned long liovcnt, const struct iovec *rvec, unsigned long riovcnt, unsigned long flags`。
-
-把调用者 local 向量中的数据写入 pid 的 remote 向量，按目标映射权限处理，返回已搬运字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L612) · [Linux process_vm_writev(2)](https://man7.org/linux/man-pages/man2/process_vm_writev.2.html)
-
-## userfaultfd
-
-`syscall(SYS_userfaultfd, O_CLOEXEC | UFFD_USER_MODE_ONLY)`
-
-原始参数为 `int flags`。
-
-创建用户态缺页处理描述符。O_CLOEXEC 设置执行关闭，UFFD_USER_MODE_ONLY 选择用户态访问触发的缺页，随后通过描述符控制命令协商和登记范围。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L347) · [Linux userfaultfd(2)](https://man7.org/linux/man-pages/man2/userfaultfd.2.html)
-
-## membarrier
-
-`syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0)`
-
-原始参数为 `int cmd, unsigned int flags, int cpu_id`。
-
-返回已实现命令的位集合。私有加急屏障通过对应登记命令启用，再在适用地址空间内完成同步。示例中 flags 和 cpu_id 为 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L892) · [Linux membarrier(2)](https://man7.org/linux/man-pages/man2/membarrier.2.html)
-
-## mlock2
-
-`syscall(SYS_mlock2, addr, length, MLOCK_ONFAULT)`
-
-原始参数为 `unsigned long start, size_t len, int flags`。
-
-把范围标为锁定，已驻留页立即受保护，其余页在缺页装入时锁定。flags 为 0 时执行普通锁页。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L789) · [Linux mlock2(2)](https://man7.org/linux/man-pages/man2/mlock2.2.html)
-
-## rseq
-
-`syscall(SYS_rseq, &area, sizeof(area), flags, signature)`
-
-原始参数为 `struct rseq *rseq, uint32_t rseq_len, int flags, uint32_t sig`。
-
-为调用线程登记可重启序列区域。area 保存处理器编号和当前临界区描述，size 声明区域大小，signature 用于校验中止处理位置。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L895) · [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L344)
-
-## memfd_secret
-
-`syscall(SYS_memfd_secret, 0U)`
-
-原始参数为 `unsigned int flags`。
-
-创建秘密内存文件并返回描述符。文件按 mmap 规则映射，页面由秘密内存后备管理。flags 使用 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L904) · [Linux memfd_secret(2)](https://man7.org/linux/man-pages/man2/memfd_secret.2.html)
-
-## futex_waitv
-
-`syscall(SYS_futex_waitv, waiters, nr_waiters, 0U, timeout, clockid)`
-
-原始参数为 `struct futex_waitv *waiters, unsigned int nr_futexes, unsigned int flags, struct __kernel_timespec *timeout, clockid_t clockid`。
-
-按数组中指定的地址和值等待多个 32 位字。nr_waiters 是元素数，timeout 为指定时钟的绝对时间或为空，成功返回触发唤醒的下标。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L648) · [Linux futex_waitv(2)](https://man7.org/linux/man-pages/man2/futex_waitv.2.html)
+本页说明 BoarOS 在虚拟内存区间管理、内存映射与保护、物理锁定与驻留探查、跨进程拷贝、用户态同步原语（`futex` / `rseq` / `membarrier`）、`userfaultfd`、秘密内存以及 RISC-V 专用探测/指令缓存同步接口方面的 25 个系统调用。
+
+另见 [内存管理模块](../modules/kernel-mm.md)、[VMA 与缺页](../modules/kernel-vma.md) 与 [系统调用索引](../syscalls.md)。其中 `riscv_hwprobe(258)` 与 `riscv_flush_icache(259)` 为 **RV64 独有**（LA64 原生表无此编号）。下文 `-EINVAL` 等负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（例如多数返回 `-1` 并置 `errno`，`mmap` 返回 `MAP_FAILED`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
+
+---
+
+## `futex`
+
+- **编号与原型**：RV64 / LA64 `98`（[kernel/sched/futex.c](../../kernel/sched/futex.c) 第 320–471 行与 [kernel/sched/futex_pi.c](../../kernel/sched/futex_pi.c) 第 362–688 行）
+  ```c
+  /* 无通用 C 库封装，用户态通过 syscall(2) 发起 */
+  long ret = syscall(SYS_futex, uaddr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, expected, &ts, NULL, 0);
+  ```
+- **参数与支持范围**：
+  - 修饰位：`FUTEX_PRIVATE_FLAG(128)`（进程内私有，支持所有操作）；`FUTEX_CLOCK_REALTIME(256)`（切换绝对超时为 `CLOCK_REALTIME`，**仅允许配合 `FUTEX_WAIT_BITSET(9)` 与 `FUTEX_LOCK_PI2(13)`**，其余命令携带返 **`-ENOSYS`**）。
+  - 支持操作码 `op & ~(128|256)`：`WAIT(0)`、`WAKE(1)`、`REQUEUE(3)`、`CMP_REQUEUE(4)`、`WAKE_OP(5，支持 op 0..4、cmp 0..5，超出返 -ENOSYS)`、`LOCK_PI(6)`、`UNLOCK_PI(7)`、`TRYLOCK_PI(8)`、`WAIT_BITSET(9)`、`WAKE_BITSET(10)`、`WAIT_REQUEUE_PI(11)`、`CMP_REQUEUE_PI(12)`、`LOCK_PI2(13)`。PI 路径支持死锁环检测（深度上限 1024 返 `-EDEADLK`）。
+  - **不支持**：过时 `FUTEX_FD(2)` 与 `> 13` 返回 **`-ENOSYS`**；非 4 字节对齐返 `-EINVAL`。
+
+## `set_robust_list`
+
+- **编号与原型**：RV64 / LA64 `99`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 256–269 行）
+  ```c
+  long set_robust_list(struct robust_list_head *head, size_t len);
+  ```
+- **支持范围与限制**：64 位 ABI 强制要求 `len == 24`（`3 * sizeof(uint64_t)`，否则 `-EINVAL`）。线程退出时内核沿链表扫描至多 `2048` 项，自动置 `FUTEX_OWNER_DIED` 并唤醒普通或 PI 锁等待者。
+
+## `get_robust_list`
+
+- **编号与原型**：RV64 / LA64 `100`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 271–321 行）
+  ```c
+  long get_robust_list(int pid, struct robust_list_head **head_ptr, size_t *len_ptr);
+  ```
+- **支持范围与限制**：`pid == 0` 查询自身，`pid > 0` 按活动命名空间查找并校验 ptrace 权限（无权 `-EPERM`，未找到 `-ESRCH`），固定向 `*len_ptr` 写回 `24`。
+
+## `brk`
+
+- **编号与原型**：RV64 / LA64 `214`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 55–72 行与 [mm/mm.c](../../mm/mm.c) 第 5810–5913 行）
+  ```c
+  /* 原始系统调用：成功或失败均返回当前 64 位堆顶虚地址（非 0/-1） */
+  unsigned long cur = (unsigned long)syscall(SYS_brk, 0);
+  unsigned long next = (unsigned long)syscall(SYS_brk, cur + 4096);
+  /* 区别于标准 C 库封装：int brk(void *addr); 成功返回 0，失败返回 -1 并置 errno=ENOMEM */
+  ```
+- **支持范围与限制**：按字节维护 `current_brk`，仅跨页变更时增删 `KERNEL_VMA_ROLE_HEAP` 匿名零页 VMA；若 `addr < start_brk`、超 `brk_limit`、超 `RLIMIT_DATA`/`RLIMIT_AS`/`RLIMIT_MEMLOCK` 或撞到已有 VMA 则保持原值不变并返回当前 `brk`（区别于部分旧测例或包装层将其截断为 `int` 后丢失高 32 位的错误用法）。
+
+## `munmap`
+
+- **编号与原型**：RV64 / LA64 `215`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 375–400 行与 [mm/mm.c](../../mm/mm.c) 第 7028–7088 行）
+  ```c
+  int munmap(void *addr, size_t length);
+  ```
+- **支持范围与限制**：`addr` 须页对齐、`length > 0` 且区间不超出用户虚拟地址上限（否则 `-EINVAL`）；允许跨越未映射空洞或裁剪已有 VMA 边界。
+
+## `mremap`
+
+- **编号与原型**：RV64 / LA64 `216`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 402–418 行与 [mm/mm.c](../../mm/mm.c) 第 7451–7644 行）
+  ```c
+  void *mremap(void *old_address, size_t old_size, size_t new_size,
+               int flags, ... /* void *new_address */);
+  ```
+- **参数与限制**：`flags`（合法位 `0..7`）支持 `MREMAP_MAYMOVE(1)`、`FIXED(2，须配合 MAYMOVE)` 与 `DONTUNMAP(4，须等长且配合 MAYMOVE)`。**仅限 `MMAP`、`HUGETLB_FILE` 与特定 `SYSV_SHM` 区域**；**不支持多 VMA 组合的等长 `MREMAP_FIXED` 搬移与 `ELF_PRIVATE` VMA（返回 `-EOPNOTSUPP`）**；搬移后目的地清除 `userfaultfd` 注册。
+
+## `mmap`
+
+- **编号与原型**：RV64 / LA64 `222`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 111–373 行与 [mm/mm.c](../../mm/mm.c) 第 4730–5250 行）
+  ```c
+  void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
+  ```
+- **参数与支持范围**：
+  - `prot`：`PROT_NONE(0)` 或 `PROT_READ(1)`、`WRITE(2)`、`EXEC(4)` 组合（含其它位 `-EINVAL`；遵循 `READ_IMPLIES_EXEC` 人格）。
+  - `flags` 类型：`MAP_SHARED(1)`、`PRIVATE(2)`、`SHARED_VALIDATE(3，禁匿名、未知修饰位返 -EOPNOTSUPP)`；修饰位：`FIXED(0x10)`、`FIXED_NOREPLACE(0x100000)`、`ANONYMOUS(0x20)`、`GROWSDOWN(0x100)`、`DENYWRITE(0x800)`、`EXECUTABLE(0x1000)`、`LOCKED(0x2000)`、`NORESERVE(0x4000)`、`POPULATE(0x8000)`、`NONBLOCK(0x10000)`、`STACK(0x20000)` 与 `HUGETLB(0x40000，仅 0 或默认大页阶)`。
+  - `fd` 后备支持常规文件、`/dev/zero`、大页文件、`memfd_secret`、`io_uring`、`bpf` 数组与 `AF_PACKET` 环形区（其它类型返 `-ENODEV`；特殊对象需 `MAP_SHARED` 且除 `secretmem` 外禁用 `PROT_EXEC`）。
+
+## `mprotect`
+
+- **编号与原型**：RV64 / LA64 `226`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 420–463 行与 [mm/mm.c](../../mm/mm.c) 第 7149–7232 行）
+  ```c
+  int mprotect(void *addr, size_t len, int prot);
+  ```
+- **支持范围与限制**：支持 `PROT_NONE(0)`、`READ(1)`、`WRITE(2)`、`EXEC(4)` 与 `PROT_GROWSDOWN(0x01000000，需目标 VMA 具备 GROWSDOWN)`；`PROT_GROWSUP` 等未知位返 `-EINVAL`，越过最大权限返 `-EACCES`，含空洞返 `-ENOMEM`。
+
+## `msync`
+
+- **编号与原型**：RV64 / LA64 `227`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 465–477 行与 [mm/mm.c](../../mm/mm.c) 第 6781–6857 行）
+  ```c
+  int msync(void *addr, size_t length, int flags);
+  ```
+- **支持范围与限制**：支持 `MS_ASYNC(1)`、`MS_INVALIDATE(2)` 与 `MS_SYNC(4)`（互斥 `ASYNC | SYNC` 返 `-EINVAL`）；`MS_INVALIDATE` 遇锁定页返 `-EBUSY`，范围含未映射空洞返 `-ENOMEM`。
+
+## `mlock`
+
+- **编号与原型**：RV64 / LA64 `228`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 491–508 行与 [mm/mm.c](../../mm/mm.c) 第 10946–11041 行）
+  ```c
+  int mlock(const void *addr, size_t len);
+  ```
+- **支持范围与限制**：将区间内所有覆盖页面立即缺页装入并物理锁定；受 `RLIMIT_MEMLOCK` 配额约束（为 `0` 且无 `CAP_IPC_LOCK` 返 `-EPERM`，超额返 `-ENOMEM`）。
+
+## `munlock`
+
+- **编号与原型**：RV64 / LA64 `229`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 491–508 行）
+  ```c
+  int munlock(const void *addr, size_t len);
+  ```
+- **支持范围与限制**：解除区间内存物理锁定标记并释放对应 `RLIMIT_MEMLOCK` 记账。
+
+## `mlockall`
+
+- **编号与原型**：RV64 / LA64 `230`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 491–508 行）
+  ```c
+  int mlockall(int flags);
+  ```
+- **支持范围与限制**：`flags` 须非零且仅包含 `MCL_CURRENT(1)`、`MCL_FUTURE(2)`、`MCL_ONFAULT(4)`（并至少置入 `CURRENT` 或 `FUTURE`），否则 `-EINVAL`；受 `RLIMIT_MEMLOCK` 限制。
+
+## `munlockall`
+
+- **编号与原型**：RV64 / LA64 `231`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 491–508 行）
+  ```c
+  int munlockall(void);
+  ```
+- **支持范围与限制**：清除进程全部已锁定区域与未来锁定标志。
+
+## `mincore`
+
+- **编号与原型**：RV64 / LA64 `232`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 510–539 行）
+  ```c
+  int mincore(void *addr, size_t length, unsigned char *vec);
+  ```
+- **支持范围与限制**：`addr` 须页对齐，检测硬件 PTE、大页、内存对象及文件页缓存驻留状态并按页写入 `vec`（`1` 常驻 / `0` 未驻留，不触发缺页）；存在未映射空洞返 `-ENOMEM`。
+
+## `madvise`
+
+- **编号与原型**：RV64 / LA64 `233`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 479–489 行与 [mm/mm.c](../../mm/mm.c) 第 10864–10944 行）
+  ```c
+  int madvise(void *addr, size_t length, int advice);
+  ```
+- **支持与不支持**：支持 `NORMAL(0)`、`RANDOM(1)`、`SEQUENTIAL(2)`、`WILLNEED(3，限文件映射)`、`DONTNEED(4)`、`FREE(8)`、`REMOVE(9)`、`DONTFORK(10)`、`DOFORK(11)`、`HUGEPAGE(14)`、`NOHUGEPAGE(15)`、`DONTDUMP(16)`、`DODUMP(17)`、`WIPEONFORK(18)`、`KEEPONFORK(19)`、`POPULATE_READ(22)`、`POPULATE_WRITE(23)` 与 `COLLAPSE(25)`；**`MERGEABLE(12)`、`UNMERGEABLE(13)`、`COLD(20)`、`PAGEOUT(21)`、`DONTNEED_LOCKED(24)`、`HWPOISON(100)` 与 `SOFT_OFFLINE(101)` 返 `-EINVAL`**。含空洞返 `-ENOMEM`。
+
+## `riscv_hwprobe`
+
+- **编号与原型**：**仅 RV64 `258`** / LA64 无编号（[arch/riscv/hwprobe.c](../../arch/riscv/hwprobe.c) 第 136–248 行）
+  ```c
+  struct riscv_hwprobe pairs[] = { { RISCV_HWPROBE_KEY_IMA_EXT_0, 0 } };
+  long ret = syscall(SYS_riscv_hwprobe, pairs, 1, 0, NULL, 0U);
+  ```
+- **支持范围与限制**：支持 `flags = 0` 与 `RISCV_HWPROBE_WHICH_CPUS(1)`；支持键 `0..10`（`MVENDORID`/`MARCHID`/`MIMPID`、`BASE_BEHAVIOR`、`IMA_EXT_0(FD/C/V/Zba/Zbb/Zbs/Zicboz)`、`CPUPERF_0`、`ZICBOZ_BLOCK_SIZE(64)`、`HIGHEST_VIRT_ADDRESS`、`TIME_CSR_FREQ`、`MISALIGNED_SCALAR_PERF` 与 `MISALIGNED_VECTOR_PERF`）；其余未知键返回 `key = -1`。
+
+## `riscv_flush_icache`
+
+- **编号与原型**：**仅 RV64 `259`** / LA64 无编号（[mm/mm.c](../../mm/mm.c) 第 5973–6000 行）
+  ```c
+  long ret = syscall(SYS_riscv_flush_icache, start, end, 0UL /* 或 SYS_RISCV_FLUSH_ICACHE_LOCAL */);
+  ```
+- **支持范围与限制**：`flags` 支持 `0`（向同地址空间核发核间同步）或 `SYS_RISCV_FLUSH_ICACHE_LOCAL(1)`（仅刷本核并推进代次惰性同步其余核），其余位返 `-EINVAL`；当前忽略 `start`/`end` 始终刷新全地址空间。
+
+## `process_vm_readv`
+
+- **编号与原型**：RV64 / LA64 `270`（[kernel/syscall/process_vm.c](../../kernel/syscall/process_vm.c) 第 16–128 行）
+  ```c
+  ssize_t process_vm_readv(pid_t pid, const struct iovec *local_iov, unsigned long liovcnt,
+                           const struct iovec *remote_iov, unsigned long riovcnt, unsigned long flags);
+  ```
+- **支持范围与限制**：`flags` 须为 `0`，两侧向量各至多 `1024` 项，执行 ptrace 权限检查，跨地址空间逐页安全拷贝并返回已完成字节数。
+
+## `process_vm_writev`
+
+- **编号与原型**：RV64 / LA64 `271`（[kernel/syscall/process_vm.c](../../kernel/syscall/process_vm.c) 第 16–128 行）
+  ```c
+  ssize_t process_vm_writev(pid_t pid, const struct iovec *local_iov, unsigned long liovcnt,
+                            const struct iovec *remote_iov, unsigned long riovcnt, unsigned long flags);
+  ```
+- **支持范围与限制**：`flags` 须为 `0`，校验 ptrace 权限并按目标页写入权限/写时复制安全写入。
+
+## `userfaultfd`
+
+- **编号与原型**：RV64 / LA64 `282`（[mm/userfaultfd.c](../../mm/userfaultfd.c) 第 17–323 行）
+  ```c
+  long uffd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+  ```
+- **支持范围与限制**：`flags` 支持 `UFFD_USER_MODE_ONLY(1)`（省略时需 `CAP_SYS_PTRACE`）、`O_NONBLOCK`、`O_CLOEXEC`。`ioctl` 仅支持 `UFFDIO_API`（`features` 须为 `0`）、`REGISTER`（仅 **`UFFDIO_REGISTER_MODE_MISSING`**）、`UNREGISTER`、`WAKE`、`COPY` 与 `ZEROPAGE`；不支持写保护（WP）、Minor 与 Continue，事件流仅产出 `UFFD_EVENT_PAGEFAULT`。
+
+## `membarrier`
+
+- **编号与原型**：RV64 / LA64 `283`（[kernel/syscall/membarrier.c](../../kernel/syscall/membarrier.c) 第 9–155 行）
+  ```c
+  long mask = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0U, 0);
+  long ret  = syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0U, 0);
+  ```
+- **支持范围与限制**：`QUERY(0)` 返回位图 `0x39f`：支持 `GLOBAL(1)`、`GLOBAL_EXPEDITED(2)`/`REGISTER(4)`、`PRIVATE_EXPEDITED(8)`/`REGISTER(16)`、`PRIVATE_EXPEDITED_RSEQ(128)`/`REGISTER(256)` 与 `GET_REGISTRATIONS(512)`（`FLAG_CPU(1)` 仅配合 `RSEQ`）。**不支持 `SYNC_CORE(32/64)`（返 `-EINVAL`）**；未预先注册私有屏障执行返 `-EPERM`。
+
+## `mlock2`
+
+- **编号与原型**：RV64 / LA64 `284`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 491–508 行）
+  ```c
+  int mlock2(const void *addr, size_t len, unsigned int flags);
+  ```
+- **支持范围与限制**：`flags` 仅支持 `0`（等价 `mlock`）与 `MLOCK_ONFAULT(1)`（仅标记而不立即预填充未驻留页），未知位返 `-EINVAL`。
+
+## `rseq`
+
+- **编号与原型**：RV64 / LA64 `293`（[kernel/syscall/rseq.c](../../kernel/syscall/rseq.c) 第 117–159 行）
+  ```c
+  long ret = syscall(SYS_rseq, rseq_ptr, 32U, 0 /* 或 RSEQ_FLAG_UNREGISTER */, sig);
+  ```
+- **支持范围与限制**：仅支持固定 `32` 字节对齐 `struct rseq`（`rseq_len == 32`，不支持扩展尺寸）与 `flags = 0 / RSEQ_FLAG_UNREGISTER(1)`，自动在核切换/信号投递时更新 `cpu_id`/`cpu_id_start` 并检验 `rseq_cs` 中止签名 `sig`。
+
+## `memfd_secret`
+
+- **编号与原型**：RV64 / LA64 `447`（[mm/secretmem.c](../../mm/secretmem.c) 第 143–194 行）
+  ```c
+  /* 无标准 C 库包装；flags 接收文件打开标志 O_CLOEXEC(02000000)，而非描述符标志 FD_CLOEXEC(1) */
+  long fd = syscall(SYS_memfd_secret, O_CLOEXEC);
+  ```
+- **支持范围与限制**：`flags` 仅接受 `0` 或 **`O_CLOEXEC`（八进制 `02000000`）**，内核据此在安装描述符时置位 `FD_CLOEXEC`；若误传 `FD_CLOEXEC(1)` 或其它位则返回 **`-EINVAL`**。若直映隔离支持未激活返回 **`-ENOSYS`**；页面从内核线性直映移除、受 `RLIMIT_MEMLOCK` 配额管控、释放清零且仅允许 `MAP_SHARED` 映射（允许 `PROT_EXEC`）。
+
+## `futex_waitv`
+
+- **编号与原型**：RV64 / LA64 `449`（[kernel/sched/futex_waitv.c](../../kernel/sched/futex_waitv.c) 第 17–115 行）
+  ```c
+  /* 同时支持进程间共享等待（FUTEX_32）与进程内私有等待（FUTEX_32 | FUTEX_PRIVATE_FLAG） */
+  struct futex_waitv w = { .val = expected, .uaddr = (uintptr_t)addr, .flags = FUTEX_32 /* 可选 | FUTEX_PRIVATE_FLAG */, .__reserved = 0 };
+  long idx = syscall(SYS_futex_waitv, &w, 1U, 0U, &abs_ts, CLOCK_MONOTONIC);
+  ```
+- **支持范围与限制**：允许同时等待 `1..128` 项（`flags` 须为 `0`，可选 `CLOCK_REALTIME(0)` 或 `CLOCK_MONOTONIC(1)` 绝对超时）。每一项 `struct futex_waitv` 必须以 `FUTEX_32(2)` 指定 32 位字宽（`__reserved == 0`），并可按需附加 **`FUTEX_PRIVATE_FLAG(0x80)`**：**内核同时支持共享（不置 `FUTEX_PRIVATE_FLAG`）与私有（置 `FUTEX_PRIVATE_FLAG`）的 32 位等待**；非 32 位字宽或未定义位返回 `-EINVAL`，NUMA/MPOL 扩展位（`0x0c`）返回 **`-EOPNOTSUPP`**。

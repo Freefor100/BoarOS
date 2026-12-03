@@ -1,191 +1,210 @@
 # 事件通知、跟踪与异步输入输出
 
-[系统调用总表](../syscalls.md)
+本页说明 BoarOS 在 I/O 多路复用、文件/事件/信号通知、性能跟踪、原生异步 I/O（AIO）与 `io_uring` 共享环方面的 **23 个**系统调用。
+
+另见 [系统调用索引](../syscalls.md) 与 [系统调用与快路径设计](../modules/kernel-syscall.md)。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
 
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
-
-实现与验证入口见[子系统说明](../modules/kernel-syscall.md)。该子系统的一项专题测试可用 `make test-event-fd-host` 运行。
-
-## io_setup
-
-`syscall(SYS_io_setup, nr_events, &ctx)`
-
-原始参数为 `unsigned nr_reqs, aio_context_t *ctx`。
-
-建立原生异步输入输出上下文。nr_events 请求事件容量，ctx 初始为 0，成功时写入上下文编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L907) · [Linux io_setup(2)](https://man7.org/linux/man-pages/man2/io_setup.2.html)
-
-## io_destroy
-
-`syscall(SYS_io_destroy, ctx)`
-
-原始参数为 `aio_context_t ctx`。
-
-销毁异步输入输出上下文。内核处理在途请求及资源归还，ctx 是 io_setup 返回的编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L907) · [Linux io_destroy(2)](https://man7.org/linux/man-pages/man2/io_destroy.2.html)
-
-## io_submit
-
-`syscall(SYS_io_submit, ctx, nr, iocbs)`
-
-原始参数为 `aio_context_t, long, struct iocb **`。
-
-提交指针数组 iocbs 中的 nr 个控制块，返回已接纳的请求数。每个控制块描述操作、描述符、数据缓冲区和用户标识。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L907) · [Linux io_submit(2)](https://man7.org/linux/man-pages/man2/io_submit.2.html)
-
-## io_cancel
-
-`syscall(SYS_io_cancel, ctx, iocb, &result)`
-
-原始参数为 `aio_context_t ctx_id, struct iocb *iocb, struct io_event *result`。
-
-尝试取消由 iocb 标识的请求，result 用于交付取消的完成记录。已经进入执行的工作按取消规则处理。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L907) · [Linux io_cancel(2)](https://man7.org/linux/man-pages/man2/io_cancel.2.html)
-
-## io_getevents
-
-`syscall(SYS_io_getevents, ctx, min_nr, nr, events, timeout)`
-
-原始参数为 `aio_context_t ctx_id, long min_nr, long nr, struct io_event *events, struct __kernel_timespec *timeout`。
-
-收取完成记录，最多 nr 条。min_nr 指定等待门槛，events 是输出数组，timeout 为相对时长或空指针。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L907) · [Linux io_getevents(2)](https://man7.org/linux/man-pages/man2/io_getevents.2.html)
-
-## eventfd2
-
-`syscall(SYS_eventfd2, initval, EFD_CLOEXEC | EFD_NONBLOCK)`
-
-原始参数为 `unsigned int count, int flags`。
-
-创建带初始 32 位值 initval 的 64 位事件计数器。描述符以八字节整数读写，EFD_SEMAPHORE 让每次读取减一。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L350) · [Linux eventfd2(2)](https://man7.org/linux/man-pages/man2/eventfd2.2.html)
-
-## epoll_create1
-
-`syscall(SYS_epoll_create1, EPOLL_CLOEXEC)`
-
-原始参数为 `int flags`。
-
-创建就绪事件集合。EPOLL_CLOEXEC 设置描述符的执行关闭标志，传 0 时使用默认描述符状态。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L353) · [Linux epoll_create1(2)](https://man7.org/linux/man-pages/man2/epoll_create1.2.html)
-
-## epoll_ctl
-
-`syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, fd, &event)`
-
-原始参数为 `int epfd, int op, int fd, struct epoll_event *event`。
-
-将 fd 登记到 epfd。event.events 选择就绪事件，event.data 在交付时原样返回。EPOLL_CTL_MOD 更新登记，EPOLL_CTL_DEL 删除登记。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L358) · [Linux epoll_ctl(2)](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html)
-
-## epoll_pwait
-
-`syscall(SYS_epoll_pwait, epfd, events, maxevents, timeout_ms, NULL, sizeof(uint64_t))`
-
-原始参数为 `int epfd, struct epoll_event *events, int maxevents, int timeout, const sigset_t *sigmask, size_t sigsetsize`。
-
-从集合取得最多 maxevents 条就绪记录。timeout_ms 以毫秒计，−1 允许无限等待，0 立即查询。第五个参数可指向临时信号掩码，第六个是内核掩码字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L363) · [Linux epoll_pwait(2)](https://man7.org/linux/man-pages/man2/epoll_pwait.2.html)
-
-## inotify_init1
-
-`syscall(SYS_inotify_init1, IN_NONBLOCK | IN_CLOEXEC)`
-
-原始参数为 `int flags`。
-
-创建文件系统事件监听实例。两个标志分别设置非阻塞读取和执行关闭，成功返回实例描述符。文件事件名、监视队列及对象范围见[文件系统事件监控](../modules/kernel-files.md#六文件系统事件监控inotify-与-fanotify)。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L341) · [Linux inotify_init1(2)](https://man7.org/linux/man-pages/man2/inotify_init1.2.html)
-
-## inotify_add_watch
-
-`syscall(SYS_inotify_add_watch, fd, pathname, IN_MODIFY | IN_CLOSE_WRITE)`
-
-原始参数为 `int fd, const char *path, u32 mask`。
-
-在 fd 指定的实例内登记路径改动与写入关闭事件。mask 还可选择符号链接查找及标记更新行为，成功返回监视编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L341) · [Linux inotify_add_watch(2)](https://man7.org/linux/man-pages/man2/inotify_add_watch.2.html)
-
-## inotify_rm_watch
-
-`syscall(SYS_inotify_rm_watch, fd, wd)`
-
-原始参数为 `int fd, __s32 wd`。
-
-从实例 fd 删除编号为 wd 的监视项，内核可交付 IN_IGNORED 事件作为结束标记。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L341) · [Linux inotify_rm_watch(2)](https://man7.org/linux/man-pages/man2/inotify_rm_watch.2.html)
-
-## pselect6
-
-`syscall(SYS_pselect6, nfds, readfds, writefds, exceptfds, timeout, sigarg)`
-
-原始参数为 `int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct __kernel_timespec *timeout, void *sigarg`。
-
-等待编号小于 nfds 的描述符。三个 fd_set 在返回时改写为已就绪集合。timeout 是高精度相对时长，第六个参数指向包含掩码指针和字节数的内核结构。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L630) · [Linux pselect6(2)](https://man7.org/linux/man-pages/man2/pselect6.2.html)
-
-## ppoll
-
-`syscall(SYS_ppoll, fds, nfds, timeout, NULL, sizeof(uint64_t))`
-
-原始参数为 `struct pollfd *, unsigned int, struct __kernel_timespec *, const sigset_t *, size_t`。
-
-等待或查询 fds 中 nfds 个描述符。每个 pollfd 的 events 是输入，revents 是输出。timeout 为相对时间或空指针，第五个参数给出内核信号掩码字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L635) · [Linux ppoll(2)](https://man7.org/linux/man-pages/man2/ppoll.2.html)
-
-## signalfd4
-
-`syscall(SYS_signalfd4, -1, &mask, sizeof(mask), SFD_CLOEXEC)`
-
-原始参数为 `int ufd, sigset_t *user_mask, size_t sizemask, int flags`。
-
-创建用来读取所选信号的描述符。第一个参数为已有编号时更新实例，mask 是内核布局的信号位集合。SFD_NONBLOCK 可设置非阻塞读取。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L330) · [Linux signalfd4(2)](https://man7.org/linux/man-pages/man2/signalfd4.2.html)
-
-## perf_event_open
-
-`syscall(SYS_perf_event_open, &attr, pid, cpu, group_fd, PERF_FLAG_FD_CLOEXEC)`
-
-原始参数为 `struct perf_event_attr *attr_uptr, pid_t pid, int cpu, int group_fd, unsigned long flags`。
-
-按 perf_event_attr 中的 type、config、size 等字段建立计数或采样对象。pid 和 cpu 选定观察对象，group_fd 为 −1 时独立打开；exec 时关闭由示例标志选择。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L223) · [Linux perf_event_open(2)](https://man7.org/linux/man-pages/man2/perf_event_open.2.html)
-
-## fanotify_init
-
-`syscall(SYS_fanotify_init, FAN_CLASS_NOTIF | FAN_REPORT_FID, O_RDONLY | O_CLOEXEC)`
-
-原始参数为 `unsigned int flags, unsigned int event_f_flags`。
-
-创建文件访问通知组。首个参数选择通知组模式及文件句柄载荷，第二个参数指定交付事件文件时采用的打开标志。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L344) · [Linux fanotify_init(2)](https://man7.org/linux/man-pages/man2/fanotify_init.2.html)
-
-## fanotify_mark
-
-`syscall(SYS_fanotify_mark, fan_fd, FAN_MARK_ADD, FAN_OPEN | FAN_CLOSE, dirfd, pathname)`
-
-原始参数为 `int fanotify_fd, unsigned int flags, u64 mask, int fd, const char *pathname`。
-
-为通知组增加路径标记。第二参数 `FAN_MARK_ADD` 增加或扩展标记，`FAN_MARK_REMOVE` 撤销选定掩码，`FAN_MARK_FLUSH` 清除同类型标记。第三参数是 64 位事件位图，`FAN_OPEN` 选择打开事件，`FAN_CLOSE` 选择写入与非写入关闭。最后两槽使用目录描述符和路径定位标记，挂载或文件系统范围由相应类型位选择。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L344) · [Linux fanotify_mark(2)](https://man7.org/linux/man-pages/man2/fanotify_mark.2.html)
-
-## io_pgetevents
-
-`syscall(SYS_io_pgetevents, ctx, min_nr, nr, events, timeout, sigarg)`
-
-原始参数为 `aio_context_t ctx_id, long min_nr, long nr, struct io_event *events, struct __kernel_timespec *timeout, const struct __aio_sigset *sig`。
-
-收取异步完成事件。第六参数可在等待期间提供临时信号掩码及其内核字节数，其余字段与 io_getevents 相同。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L907) · [Linux io_getevents(2)](https://man7.org/linux/man-pages/man2/io_getevents.2.html)
-
-## io_uring_setup
-
-`syscall(SYS_io_uring_setup, entries, &params)`
-
-原始参数为 `u32 entries, struct io_uring_params *p`。
-
-创建提交和完成环。entries 请求队列深度，params 中的 flags、尺寸及队列字段用于配置，内核回写实际容量、功能位和映射偏移。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L986) · [Linux io_uring_setup(2)](https://man7.org/linux/man-pages/man2/io_uring_setup.2.html)
-
-## io_uring_enter
-
-`syscall(SYS_io_uring_enter, ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, arg, argsz)`
-
-原始参数为 `unsigned int fd, u32 to_submit, u32 min_complete, u32 flags, const void *argp, size_t argsz`。
-
-通知内核消费提交环中的 to_submit 项，并按指定门槛等待完成。最后两槽传信号掩码或扩展参数及其字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L986) · [Linux io_uring_enter(2)](https://man7.org/linux/man-pages/man2/io_uring_enter.2.html)
-
-## io_uring_register
-
-`syscall(SYS_io_uring_register, ring_fd, IORING_REGISTER_FILES, files, nr)`
-
-原始参数为 `unsigned int fd, unsigned int op, void *arg, unsigned int nr_args`。
-
-由 opcode 选择环的资源登记或控制操作。本例登记 nr 个文件描述符，files 指向 int 数组。其它操作由 `opcode` 决定参数类型。以 `IORING_REGISTER_BUFFERS` 登记缓冲区时，第三槽指向 `struct iovec`，第四槽给出数组元素数。当前接入的环控制项、提交操作和限制见[共享提交与完成环](../modules/kernel-syscall.md#22-共享提交与完成环io_uring)。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L986) · [Linux io_uring_register(2)](https://man7.org/linux/man-pages/man2/io_uring_register.2.html)
-
-## epoll_pwait2
-
-`syscall(SYS_epoll_pwait2, epfd, events, maxevents, timeout, NULL, sizeof(uint64_t))`
-
-原始参数为 `int epfd, struct epoll_event *events, int maxevents, const struct __kernel_timespec *timeout, const sigset_t *sigmask, size_t sigsetsize`。
-
-等待集合事件。timeout 指向纳秒精度的相对时间结构或为空，掩码、事件缓冲区和返回规则与 epoll_pwait 相同。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L363) · [Linux epoll_pwait2(2)](https://man7.org/linux/man-pages/man2/epoll_pwait2.2.html)
+---
+
+## `io_setup`
+
+- **编号与原型**：RV64 / LA64 `0`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 340、671 行）
+  ```c
+  /* Linux 原生 AIO 无标准 libc 封装，用户态经 syscall(2) 或 libaio 调用 */
+  aio_context_t ctx = 0;
+  long ret = syscall(SYS_io_setup, 64U, &ctx);
+  ```
+- **支持范围与限制**：创建共享异步 I/O 上下文与环形队列。要求 `*ctx_idp` 初始必须为 `0` 且 `1 <= nr_events <= 0x400000`（否则 `-EINVAL`），同时受全局 AIO 未回收槽位上限（默认 `65536`）约束（超出返 `-EAGAIN`）。
+
+## `io_destroy`
+
+- **编号与原型**：RV64 / LA64 `1`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 396、698 行）
+  ```c
+  long io_destroy(aio_context_t ctx_id);
+  ```
+- **支持范围与限制**：停止上下文并排干全部正在进行的后台工作线程后释放映射与结构（无效 `ctx_id` 返 `-EINVAL`）。
+
+## `io_submit`
+
+- **编号与原型**：RV64 / LA64 `2`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 520–578 行）
+  ```c
+  long submitted = syscall(SYS_io_submit, ctx, nr, iocbpp);
+  ```
+- **参数与支持范围**：批量提交 `iocbpp` 数组中的 `nr` 个请求（上限夹紧至 `ctx->nr`）：
+  - **支持 `aio_lio_opcode`**：`IOCB_CMD_PREAD(0)`、`PWRITE(1)`、`PREADV(7)`、`PWRITEV(8)`（限常规文件与块设备，向量 `<= 1024`；对齐且 `<= 64 KiB` 的 `O_DIRECT` 走后台异步，其余同步内联完成）、`FSYNC(2)`/`FDSYNC(3)`（常规/块/目录）与 `POLL(5)`（`aio_buf` 为轮询掩码，自动补 `POLLERR|POLLHUP`，支持 `signalfd`）。
+  - **支持标志**：`IOCB_FLAG_RESFD(1)`（完成时通知指定 `eventfd`）与 `IOCB_FLAG_IOPRIO(2)`（RW 请求，`RT` 类别需 `CAP_SYS_ADMIN`/`CAP_SYS_NICE`）。
+  - **不支持**：`IOCB_CMD_NOOP(4)` 与未知操作码返回 **`-EINVAL`**（此前已成功入队项不回滚并返回已完成提交条数）。
+
+## `io_cancel`
+
+- **编号与原型**：RV64 / LA64 `3`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 581–594、674–678 行）
+  ```c
+  long io_cancel(aio_context_t ctx_id, struct iocb *iocb, struct io_event *result);
+  ```
+- **支持范围与限制**：仅支持取消已登记在取消索引表中的 **`IOCB_CMD_POLL(5)`** 请求；按当前实现，校验 `iocb->aio_key == 0` 后**忽略第 3 参 `result` 指针**，成功发起异步取消返回 **`-EINPROGRESS`**，未找到可取消项返回 **`-EINVAL`**。
+
+## `io_getevents`
+
+- **编号与原型**：RV64 / LA64 `4`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 624–660 行）
+  ```c
+  long io_getevents(aio_context_t ctx_id, long min_nr, long nr,
+                    struct io_event *events, struct __kernel_timespec *timeout);
+  ```
+- **支持范围与限制**：收集 `[min_nr, nr]` 条 `io_event` 完成记录（`min_nr < 0 || nr < min_nr` 返 `-EINVAL`）；`timeout` 为相对单调时间（传空无限等待，非正时长非阻塞返回）。无事件时被信号中断返 `-EINTR`。
+
+## `eventfd2`
+
+- **编号与原型**：RV64 / LA64 `19`（[fs/event_fd.c](../../fs/event_fd.c) 第 236–382 行）
+  ```c
+  int eventfd2(unsigned int initval, int flags);
+  ```
+- **参数与支持范围**：将 32 位初始值置入 64 位事件计数；`flags` 仅支持 `0`、`EFD_SEMAPHORE(1)`（每次 `read` 返回 `1` 并减 `1`）、`EFD_NONBLOCK(04000)` 与 `EFD_CLOEXEC(02000000)`（其它位 `-EINVAL`）。`read`/`write` 精确校验 `8` 字节（禁止写入 `UINT64_MAX`）。
+
+## `epoll_create1`
+
+- **编号与原型**：RV64 / LA64 `20`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 341–360 行）
+  ```c
+  int epoll_create1(int flags);
+  ```
+- **支持范围与限制**：`flags` 仅支持 `0` 或 `EPOLL_CLOEXEC(0x80000)`，其它高位返 `-EINVAL`。
+
+## `epoll_ctl`
+
+- **编号与原型**：RV64 / LA64 `21`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 520–700 行）
+  ```c
+  int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
+  ```
+- **支持范围与限制**：支持 `EPOLL_CTL_ADD(1)`、`DEL(2)`、`MOD(3)`；监控对象覆盖一切可轮询内核 FD（常规文件/块设备返 `-EPERM`，`O_PATH` 返 `-EBADF`）。完整支持 **`EPOLLET(1U<<31)`**（边缘触发）与 **`EPOLLONESHOT(1U<<30)`**，隐含关注 `EPOLLERR`/`EPOLLHUP`。**最大嵌套 4 层**（自加 `-EINVAL`，成环或超深 `-ELOOP`）。**`EPOLLEXCLUSIVE` 与 `EPOLLWAKEUP` 尚无专用互斥或唤醒锁行为**。
+
+## `epoll_pwait`
+
+- **编号与原型**：RV64 / LA64 `22`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 1000–1128 行）
+  ```c
+  int epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
+                  int timeout, const sigset_t *sigmask, size_t sigsetsize);
+  ```
+- **支持范围与限制**：`maxevents <= 0` 返 `-EINVAL`；`timeout` 为毫秒（`-1` 无限等待、`0` 立即轮询）；若 `sigmask != NULL` 则 `sigsetsize` 必为 `8`；信号中断返 `-EINTR`（无重启）。
+
+## `inotify_init1`
+
+- **编号与原型**：RV64 / LA64 `26`（[fs/inotify.c](../../fs/inotify.c) 第 546–575 行）
+  ```c
+  int inotify_init1(int flags);
+  ```
+- **支持范围与限制**：`flags` 支持 `0`、`IN_NONBLOCK(04000)` 与 `IN_CLOEXEC(02000000)`；每真实 UID 限制 `128` 组（`-EMFILE`），事件环形缓冲区 `64 KiB`（溢出入队 `IN_Q_OVERFLOW`）。
+
+## `inotify_add_watch`
+
+- **编号与原型**：RV64 / LA64 `27`（[fs/inotify.c](../../fs/inotify.c) 第 590–705 行）
+  ```c
+  int inotify_add_watch(int fd, const char *pathname, uint32_t mask);
+  ```
+- **支持范围与限制**：支持标准全部 `IN_*` 文件事件（`ACCESS`、`MODIFY`、`ATTRIB`、`CLOSE_*`、`OPEN`、`MOVED_*`、`CREATE`、`DELETE`、`DELETE_SELF`、`MOVE_SELF`）及修饰标志 `ONLYDIR`、`DONT_FOLLOW`、`EXCL_UNLINK`、`MASK_CREATE`（互斥 `MASK_ADD`）、`ONESHOT`。每 UID 最多 `65536` 个 watch；支持 `ioctl(fd, FIONREAD, &bytes)` 查询待读字节数。
+
+## `inotify_rm_watch`
+
+- **编号与原型**：RV64 / LA64 `28`（[fs/inotify.c](../../fs/inotify.c) 第 670–690 行）
+  ```c
+  int inotify_rm_watch(int fd, int wd);
+  ```
+- **支持范围与限制**：移除指定 `wd`（未知返 `-EINVAL`）并向读取队列投递 `IN_IGNORED(0x8000)` 事件。
+
+## `pselect6`
+
+- **编号与原型**：RV64 / LA64 `72`（[fs/files/poll.c](../../fs/files/poll.c) 第 493–785 行）
+  ```c
+  int pselect6(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+               const struct __kernel_timespec *timeout, const void *sigmask_argpack);
+  ```
+- **支持范围与限制**：**`nfds` 限制在 `0..1024`**（与 `RLIMIT_NOFILE` 最大封顶 `1024` 一致，越界返 `-EINVAL`）；第 6 参按 `16` 字节 `{ sigmask_ptr, sigsetsize }` 解包，非空指针下 `sigsetsize` 须为 `8`。携带正数 `timeout` 时**每次返回均写回剩余时间**（除非开启 `STICKY_TIMEOUTS` 人格）；信号中断返 `-EINTR`。
+
+## `ppoll`
+
+- **编号与原型**：RV64 / LA64 `73`（[fs/files/poll.c](../../fs/files/poll.c) 第 367–490 行）
+  ```c
+  int ppoll(struct pollfd *fds, nfds_t nfds, const struct __kernel_timespec *tmo_p,
+            const sigset_t *sigmask, size_t sigsetsize);
+  ```
+- **支持范围与限制**：`nfds` 上限 `1024`；支持 8 字节临时信号掩码原子切换、`tmo_p` 剩余单调时间写回（受 `STICKY_TIMEOUTS` 控制）与 `-EINTR` 中断语义。
+
+## `signalfd4`
+
+- **编号与原型**：RV64 / LA64 `74`（[kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 470–482 行与 [fs/signal_fd.c](../../fs/signal_fd.c)）
+  ```c
+  int signalfd4(int fd, const sigset_t *mask, size_t sigsetsize, int flags);
+  ```
+- **支持范围与限制**：要求 `sigsetsize == 8`，`flags` 支持 `0`、`SFD_NONBLOCK(04000)` 与 `SFD_CLOEXEC(02000000)`。`fd == -1` 新建；更新已有 `signalfd` 时原子替换掩码（自动剔除 `SIGKILL`/`SIGSTOP`，**但不改动既有的 `NONBLOCK`/`CLOEXEC` 属性**）。`read` 需至少 `128` 字节读取 `signalfd_siginfo`。
+
+## `perf_event_open`
+
+- **编号与原型**：RV64 / LA64 `241`（[kernel/bpf/trace.c](../../kernel/bpf/trace.c) 第 241–540 行）
+  ```c
+  /* 无标准 C 库包装，直接通过 syscall(2) 调用 */
+  long pfd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+  ```
+- **支持与不支持范围**：
+  - `group_fd` **须为 `-1`**（事件组传其它有效 FD 返 `-EOPNOTSUPP`）；`flags` 仅允许 `0` 或 `PERF_FLAG_FD_CLOEXEC(8)`（其余 `-EOPNOTSUPP`）。
+  - `attr->type` 支持 **`PERF_TYPE_SOFTWARE(1)`**（仅 `SW_CPU_CLOCK(0)`、`SW_TASK_CLOCK(1)`、`SW_DUMMY(9)`、`SW_BPF_OUTPUT(10)`）与 **`PERF_TYPE_TRACEPOINT(2)`**（仅 `1:sys_enter`、`2:sys_exit`、`3:sched_wakeup`、`4:sched_switch`、`5:block_rq_issue`、`6:block_rq_complete`）；**`HARDWARE`、`HW_CACHE`、`RAW`、`BREAKPOINT` 均返回 `-ENOENT`**。
+  - 无 `CAP_PERFMON`/`CAP_SYS_ADMIN` 仅允许 `cpu == -1` 且置 `exclude_kernel` 的非输出软件计数。支持 `read`、`mmap`（`1+2^k` 页环）、`poll` 与 `ioctl`（`ENABLE/DISABLE/RESET/ID/SET_BPF`）。
+
+## `fanotify_init`
+
+- **编号与原型**：RV64 / LA64 `262`（[fs/fanotify.c](../../fs/fanotify.c) 第 1479–1520 行）
+  ```c
+  int fanotify_init(unsigned int flags, unsigned int event_f_flags);
+  ```
+- **支持范围与限制**：支持通知类别 `NOTIF(0)`、`CONTENT(4)`、`PRE_CONTENT(8)`，控制位 `CLOEXEC`/`NONBLOCK`/`UNLIMITED_QUEUE`/`UNLIMITED_MARKS` 及报告标识 `REPORT_PIDFD`/`TID`/`FID`/`DIR_FID`/`NAME`/`TARGET_FID`（其余未知/扩展标志 `0x40`/`0x2000`/`0x4000` 返 `-EOPNOTSUPP`）；无 `CAP_SYS_ADMIN` 仅可非特权使用 FID 通知。上限每 UID 128 组 / 8192 标记 / 16384 队列事件。
+
+## `fanotify_mark`
+
+- **编号与原型**：RV64 / LA64 `263`（[fs/fanotify.c](../../fs/fanotify.c) 第 1709–1790 行）
+  ```c
+  int fanotify_mark(int fanotify_fd, unsigned int flags, uint64_t mask,
+                    int dirfd, const char *pathname);
+  ```
+- **支持范围与限制**：支持标记操作 `ADD/REMOVE/FLUSH`、位置选择 `DONT_FOLLOW/ONLYDIR/MOUNT/FILESYSTEM/EVICTABLE` 与忽略掩码 `IGNORED_MASK/IGNORED_SURV_MODIFY/IGNORE`（挂载/文件系统标记需 `CAP_SYS_ADMIN`）；监视事件覆盖读写打开关闭、`ATTRIB`/`DELETE_SELF`/`MOVE_SELF`、目录事件与 `FAN_RENAME`、权限裁决 `*_PERM`（向 FD 写入 8 字节 `{ fd, FAN_ALLOW/FAN_DENY }`）及文件系统错误 `FAN_FS_ERROR`。支持 `FIONREAD` 查询可读字节（24 字节/条）。
+
+## `io_pgetevents`
+
+- **编号与原型**：RV64 / LA64 `292`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 678–716 行）
+  ```c
+  long io_pgetevents(aio_context_t ctx_id, long min_nr, long nr,
+                     struct io_event *events, struct __kernel_timespec *timeout,
+                     const struct __aio_sigset *sig);
+  ```
+- **支持范围与限制**：与 `io_getevents` 相同，增加等待期间原子切换信号掩码（`sig->sigmask != NULL` 时 `sigsetsize` 必为 `8`）；若 0 事件时被信号打断则登记可重启状态并返回 **`-ERESTARTSYS`**。
+
+## `io_uring_setup`
+
+- **编号与原型**：RV64 / LA64 `425`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c) 第 490–662 行）
+  ```c
+  /* 无标准 libc 包装，直接通过 syscall(2) 或 liburing 发起 */
+  long ring_fd = syscall(SYS_io_uring_setup, 64U, &params);
+  ```
+- **支持范围与限制**：SQ 上限 `32768`、CQ 上限 `65536`；支持 **`IORING_SETUP_CQSIZE`、`CLAMP`、`R_DISABLED`、`SUBMIT_ALL`、`SQE128`、`CQE32`、`SINGLE_ISSUER`、`DEFER_TASKRUN`、`NO_MMAP`、`NO_SQARRAY`**（输出特性 `SINGLE_MMAP | NODROP | SUBMIT_STABLE | RW_CUR_POS | EXT_ARG | CQE_SKIP`）。**不支持 `SQPOLL`、`IOPOLL`、`COOP_TASKRUN`、`ATTACH_WQ`、`REGISTERED_FD_ONLY`（返 `-EINVAL`）**；返回 FD 自动带 `FD_CLOEXEC`。
+
+## `io_uring_enter`
+
+- **编号与原型**：RV64 / LA64 `426`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c) 第 664–694、2896–2919 行）
+  ```c
+  long ret = syscall(SYS_io_uring_enter, ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, NULL, 0UL);
+  ```
+- **支持范围与限制**：`flags` 支持 **`IORING_ENTER_GETEVENTS(1)`、`EXT_ARG(8)`、`ABS_TIMER(32)`**（`SQ_WAKEUP`/`REGISTERED_RING` 等返 `-EINVAL`）。内核完整支持 **49 种操作码**（读写/向量/固定缓冲读写、`FSYNC`/`SYNC_FILE_RANGE`、`POLL_*`、`TIMEOUT*`/`LINK_TIMEOUT`、`ASYNC_CANCEL`、`OPENAT*`/`CLOSE`/`STATX`/`FALLOCATE`/`FTRUNCATE`、`RENAMEAT`/`UNLINKAT`/`MKDIRAT`/`SYMLINKAT`/`LINKAT`/`PIPE`、`SET/GET/F*XATTR`、`EPOLL_CTL`、`FADVISE`/`MADVISE`、`SPLICE`/`TEE`、`PROVIDE/REMOVE_BUFFERS`、全部基础套接字 I/O 与连接管理、`FIXED_FD_INSTALL`、`RECV_ZC` 零拷贝接收及 NVMe `URING_CMD`）；其余操作码返 `-EINVAL`。
+
+## `io_uring_register`
+
+- **编号与原型**：RV64 / LA64 `427`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c) 第 2754–2880 行）
+  ```c
+  long ret = syscall(SYS_io_uring_register, ring_fd, IORING_REGISTER_PROBE, probe_buf, 65U);
+  ```
+- **支持范围与限制**：支持 `REGISTER_BUFFERS`/`UNREGISTER_BUFFERS`、`REGISTER_FILES`/`FILES2`/`FILES_UPDATE`/`FILES_UPDATE2`/`UNREGISTER_FILES`/`FILE_ALLOC_RANGE`、`REGISTER_EVENTFD`/`EVENTFD_ASYNC`/`UNREGISTER_EVENTFD`、`REGISTER_PROBE`、`REGISTER_PERSONALITY`/`UNREGISTER_PERSONALITY`、`REGISTER_RESTRICTIONS`、`ENABLE_RINGS` 与网卡零拷贝 `REGISTER_ZCRX`/`REGISTER_ZCRX_CTRL`；其余未列 opcode 返 `-EINVAL`。
+
+## `epoll_pwait2`
+
+- **编号与原型**：RV64 / LA64 `441`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 1134–1158 行）
+  ```c
+  int epoll_pwait2(int epfd, struct epoll_event *events, int maxevents,
+                   const struct __kernel_timespec *timeout,
+                   const sigset_t *sigmask, size_t sigsetsize);
+  ```
+- **支持范围与限制**：语义与 `epoll_pwait` 一致，并将超时参数由毫秒提升为纳秒精度 `timespec`（验证 `tv_sec >= 0 && 0 <= tv_nsec < 10^9`）；信号中断返 `-EINTR`。
