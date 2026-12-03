@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 #define BOAROS_ARCH_RISCV_CONTEXT_H
+#define ARCH_TASK_CPU_OFFSET 32
+static inline void *arch_current_cpu_get(void) { return NULL; }
 static uintptr_t riscv_interrupt_save(void) { return 0; }
 static void riscv_interrupt_restore(uintptr_t saved) { (void)saved; }
 #include <arch/riscv/uart_tty.h>

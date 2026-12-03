@@ -8,6 +8,8 @@
 #include <sys/mman.h>
 
 #define BOAROS_ARCH_RISCV_CONTEXT_H
+#define ARCH_TASK_CPU_OFFSET 32
+static inline void *arch_current_cpu_get(void) { return NULL; }
 
 static unsigned queued, logged, disabled;
 uintptr_t riscv_interrupt_save(void) { disabled++; return 0; }
