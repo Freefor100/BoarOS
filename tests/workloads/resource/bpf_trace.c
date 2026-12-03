@@ -2,7 +2,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/filter.h>
 #include <linux/perf_event.h>
+#include <linux/seccomp.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -10,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -109,21 +112,17 @@ static int open_raw(int fd,const char *name,uint64_t cookie)
     memcpy(&a,attr,sizeof(attr));
     return bpf(BPF_RAW_TRACEPOINT_OPEN,&a);
 }
-static void raw_test(void)
+static void raw_syscall_test(int number,int result)
 {
 #if defined(__loongarch__)
     enum { ORIG_A0=256 };
 #else
     enum { ORIG_A0=280 };
 #endif
-    struct bpf_insn extra[]={I(0x79,0,1,16,0),I(0x95,0,0,0,0)};
-    int extra_fd=load_program(BPF_PROG_TYPE_RAW_TRACEPOINT,extra,sizeof(extra)/sizeof(*extra));
-    CHECK(open_raw(extra_fd,"sys_enter",0)==-1 && errno==EINVAL);
-    close(extra_fd);
     int map=make_map();
     for(int enter=1;enter>=0;enter--){
         struct bpf_insn code[]={
-            I(0xbf,6,1,0,0),I(0x79,1,6,8,0),I(0x55,1,0,19,enter?1000:-ENOSYS),
+            I(0xbf,6,1,0,0),I(0x79,1,6,8,0),I(0x55,1,0,19,enter?number:result),
             I(0x79,3,6,0,0),I(0x07,3,0,0,ORIG_A0),
             I(0xbf,1,10,0,0),I(0x07,1,0,0,-16),I(0xb7,2,0,0,8),
             I(0x85,0,0,0,BPF_FUNC_probe_read_kernel),I(0x55,0,0,12,0),
@@ -148,13 +147,50 @@ static void raw_test(void)
         CHECK(info.type==BPF_LINK_TYPE_RAW_TRACEPOINT && !strcmp(name,link_name));
         CHECK(info.raw_tracepoint.tp_name_len==strlen(name)+1);
         int duplicate=dup(link);CHECK(duplicate>=0);close(link);close(fd);
-        CHECK(syscall(1000,123,456)==-1 && errno==ENOSYS);
+        long value=syscall(number,123,456);
+        CHECK(result<0?(value==-1 && errno==-result):value==result);
         CHECK(get(map,enter).count==1 && get(map,enter).first==123);
         close(duplicate);
-        CHECK(syscall(1000,123,456)==-1 && errno==ENOSYS);
+        value=syscall(number,123,456);
+        CHECK(result<0?(value==-1 && errno==-result):value==result);
         CHECK(get(map,enter).count==1);
     }
     close(map);
+}
+
+static void raw_test(void)
+{
+    struct bpf_insn extra[]={I(0x79,0,1,16,0),I(0x95,0,0,0,0)};
+    int fd=load_program(BPF_PROG_TYPE_RAW_TRACEPOINT,extra,sizeof(extra)/sizeof(*extra));
+    CHECK(open_raw(fd,"sys_enter",0)==-1 && errno==EINVAL);
+    close(fd);
+    raw_syscall_test(1000,-ENOSYS);
+    raw_syscall_test(__NR_getpid,(int)syscall(__NR_getpid));
+}
+
+static void filtered_getpid(unsigned enter_id)
+{
+    int event=perf(enter_id,0,-1,PERF_FLAG_FD_CLOEXEC);
+    CHECK(event>=0);
+    enable(event);
+    pid_t child=fork();
+    CHECK(child>=0);
+    if(!child){
+        struct sock_filter code[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,0),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_getpid,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EPERM),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
+        };
+        struct sock_fprog filter={.len=sizeof(code)/sizeof(*code),.filter=code};
+        CHECK(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        CHECK(!syscall(__NR_seccomp,SECCOMP_SET_MODE_FILTER,0,&filter));
+        CHECK(syscall(__NR_getpid)==-1 && errno==EPERM);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    close(event);
 }
 static uint64_t program_runs(int fd)
 {
@@ -285,6 +321,7 @@ static void kernel_events(void)
 int main(int argc,char **argv)
 {
     if(argc>1)return 0;
+    long pid=syscall(__NR_getpid);
     unsigned enter_id=trace_id("sys_enter"),exit_id=trace_id("sys_exit");
     int imap=make_map(),omap=make_map(),iprog=program(imap,1),oprog=program(omap,0);
     int in=perf(enter_id,0,-1,0),out=perf(exit_id,0,-1,PERF_FLAG_FD_CLOEXEC);
@@ -292,12 +329,13 @@ int main(int argc,char **argv)
     CHECK(!ioctl(in,PERF_EVENT_IOC_SET_BPF,iprog));int link=link_to(oprog,out);
     enable(in);enable(out);
     for(int i=0;i<64;i++)CHECK(syscall(__NR_getpgid,0)>=0);
-    for(int i=0;i<7;i++)CHECK(syscall(__NR_getpid)>0);
+    for(int i=0;i<7;i++)CHECK(syscall(__NR_getpid,123,456)==pid);
     CHECK(syscall(1000,123,456)==-1 && errno==ENOSYS);
     disable(in);disable(out);
     struct record a=get(imap,__NR_getpgid),b=get(omap,__NR_getpgid);
     CHECK(a.count==64 && a.first==0 && b.count==64 && b.first>=0);
-    CHECK(get(imap,__NR_getpid).count==7 && get(omap,__NR_getpid).count==7);
+    a=get(imap,__NR_getpid);b=get(omap,__NR_getpid);
+    CHECK(a.count==7 && a.first==123 && a.second==456 && b.count==7 && b.first==pid);
     a=get(imap,1000);b=get(omap,1000);CHECK(a.count==1 && a.first==123 && a.second==456);
     CHECK(b.count==1 && b.first==-ENOSYS);
     CHECK(syscall(__NR_getpgid,0)>=0);CHECK(get(imap,__NR_getpgid).count==65);
@@ -336,7 +374,7 @@ int main(int argc,char **argv)
     CHECK(!get(fmap,__NR_exit).count && !get(fmap,__NR_exit_group).count);
     close(fevent);close(fprog);close(fmap);
     cookie_test(enter_id);
-    raw_test();stats_test();queue_stack_test();kernel_events();
+    raw_test();filtered_getpid(enter_id);stats_test();queue_stack_test();kernel_events();
     puts("BPF TRACE PASS formatted/raw syscalls, register snapshots, link lifetime, stats, maps and kernel events");
     return 0;
 }

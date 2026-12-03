@@ -20,21 +20,31 @@
 #endif
 #include <string.h>
 
-/* The list borrows events. A final put unlinks before freeing, while readers
- * acquire only nonzero references under the same lock. Programs and events
- * stay owned across a run; no raw lock spans verification, the VM or uaccess. */
+/* A final put unlinks an event before freeing it. The formatted dispatcher
+ * borrows the program it will run. No raw lock spans the VM or uaccess. */
 static struct kernel_raw_lock trace_lock={
     .rank=KERNEL_RAW_RANK_OBJECT,.initialized=KERNEL_RAW_INITIALIZED
 };
+#define TRACE_MAX_PROGRAMS 64U
+struct trace_invocation {
+    struct kernel_bpf_program *program;
+    uint64_t cookie;
+};
+struct trace_execution {
+    unsigned running;
+    struct trace_invocation programs[TRACE_MAX_PROGRAMS];
+};
 struct trace_slot {
     struct bpf_perf *first,*last;
+    struct bpf_perf *programs;
     struct bpf_link *raw;
     uint64_t generation;
+    unsigned program_count;
 };
 static struct trace_slot trace_slots[KERNEL_TRACE_COUNT];
 uint32_t kernel_bpf_trace_mask;
 static uint32_t raw_trace_mask;
-static unsigned trace_running[BOAROS_MAX_CPUS];
+static struct trace_execution trace_executions[BOAROS_MAX_CPUS];
 static struct bpf_perf *samplers;
 static struct bpf_perf *metadata_first, *metadata_last;
 static uint64_t metadata_generation;
@@ -57,6 +67,28 @@ static void trace_refresh(unsigned id)
     for(struct bpf_perf *event=slot->first;event;event=event->next)
         if(event->enabled || event->program){trace_activate(id);return;}
     __atomic_fetch_and(&kernel_bpf_trace_mask,~(1U<<id),__ATOMIC_RELEASE);
+}
+
+static void trace_program_add(struct trace_slot *slot,struct bpf_perf *event)
+{
+    /* Preserve perf event registration order across out-of-order attaches. */
+    struct bpf_perf **at=&slot->programs;
+    while(*at && (*at)->registered_at<event->registered_at)
+        at=&(*at)->trace_program_next;
+    event->trace_program_next=*at;
+    *at=event;
+    slot->program_count++;
+}
+
+static void trace_program_remove(struct bpf_perf *event)
+{
+    if(event->cpu_clock || !event->program)return;
+    struct trace_slot *slot=&trace_slots[event->event];
+    struct bpf_perf **at=&slot->programs;
+    while(*at!=event)at=&(*at)->trace_program_next;
+    *at=event->trace_program_next;
+    event->trace_program_next=NULL;
+    slot->program_count--;
 }
 enum { PERF_TYPE_SOFTWARE=1, PERF_TYPE_TRACEPOINT=2 };
 enum { PERF_COUNT_SW_CPU_CLOCK=0, PERF_COUNT_SW_TASK_CLOCK=1, PERF_COUNT_SW_DUMMY=9,
@@ -374,6 +406,7 @@ void bpf_perf_destroy(struct bpf_perf *event)
     {
         KERNEL_RAW_SCOPE(lock,&trace_lock);
         if(event->link)__builtin_trap();
+        trace_program_remove(event);
         if(event->registered){
             struct trace_slot *slot=&trace_slots[event->event];
             if(event->previous)event->previous->next=event->next;
@@ -398,6 +431,7 @@ void bpf_perf_close_file(struct bpf_perf *event)
         KERNEL_RAW_SCOPE(lock,&trace_lock);
         event->file_closed=1;
         if(!event->link){
+            trace_program_remove(event);
             __atomic_store_n(&event->enabled,0,__ATOMIC_RELAXED);
             program=event->program;event->program=NULL;
         }
@@ -418,15 +452,14 @@ static int attach(struct bpf_perf *event,struct kernel_bpf_program *program,stru
     if(event->file_closed || __atomic_load_n(&event->target_retired,__ATOMIC_RELAXED))
         return -KERNEL_ENODEV;
     if(event->program)return -KERNEL_EEXIST;
-    unsigned count=0;
     struct trace_slot *slot=&trace_slots[event->event];
-    for(struct bpf_perf *p=event->cpu_clock?NULL:slot->first;p;p=p->next)
-        if(p->program)count++;
-    if(count>=64)return -KERNEL_E2BIG; /* Linux BPF_TRACE_MAX_PROGS */
+    if(!event->cpu_clock && slot->program_count==TRACE_MAX_PROGRAMS)
+        return -KERNEL_E2BIG; /* Linux BPF_TRACE_MAX_PROGS */
     kernel_bpf_program_get(program);event->program=program;event->link=link;
     event->cookie=link?link->cookie:0;
     if(!event->cpu_clock){
         event->attached_at=slot->generation+1;
+        trace_program_add(slot,event);
         publish_generation(slot,event->attached_at);
         trace_activate(event->event);
     }
@@ -595,6 +628,7 @@ int bpf_link_detach(struct bpf_link *link)
             return 0;
         }
         if(event->link!=link || event->program!=link->program)__builtin_trap();
+        trace_program_remove(event);
         event->link=NULL;program=event->program;event->program=NULL;event->cookie=0;
         link->detached=1;
         if(event->file_closed)__atomic_store_n(&event->enabled,0,__ATOMIC_RELAXED);
@@ -604,6 +638,7 @@ int bpf_link_detach(struct bpf_link *link)
         sampler_update(event,0);
     kernel_bpf_program_put(program);return 0;
 }
+#if defined(__riscv) || defined(__loongarch__)
 static int perf_event_try_get(struct bpf_perf *event)
 {
     uint32_t refs=__atomic_load_n(&event->object.references,__ATOMIC_RELAXED);
@@ -615,7 +650,6 @@ static int perf_event_try_get(struct bpf_perf *event)
     return 0;
 }
 
-#if defined(__riscv) || defined(__loongarch__)
 /* Linux record misc extensions share bit 13, with meaning set by type. */
 #define PERF_MISC_USER 2U
 #define PERF_MISC_EXTENSION (1U<<13)
@@ -863,14 +897,51 @@ void kernel_perf_exec_maps(struct kernel_task *task,const struct kernel_mm *mm)
 }
 #endif
 
-struct trace_invocation {
-    struct kernel_bpf_program *program;
-    uint64_t cookie;
-    struct bpf_perf *event;
+static inline __attribute__((always_inline)) void
+trace_count_locked(const struct trace_slot *slot,const struct kernel_task *task,
+    uint64_t generation,unsigned cpu)
+{
+    for(struct bpf_perf *event=slot->first;event && event->registered_at<=generation;
+        event=event->next)
+        if(event->enabled && (!event->target_task || event->target_task==task) &&
+            (event->cpu<0 || (unsigned)event->cpu==cpu) &&
+            __atomic_load_n(&event->object.references,__ATOMIC_RELAXED))
+            event->count++;
+}
+
+/* One acquisition fixes the complete program order. Each entry keeps its
+ * program and cookie across detach. The caller pins this CPU until release. */
+static unsigned trace_snapshot(struct trace_slot *slot,struct trace_execution *execution,
+    const struct kernel_task *task,uint64_t generation,unsigned cpu,int recursive)
+{
+    KERNEL_RAW_SCOPE(lock,&trace_lock);
+    struct bpf_perf *event=slot->programs;
+    unsigned count=0;
+    if(recursive || __atomic_load_n(&execution->running,__ATOMIC_RELAXED)){
+        for(;event && event->registered_at<=generation;event=event->trace_program_next)
+            if(event->attached_at<=generation)
+                __atomic_fetch_add(&event->program->recursion_misses,1,__ATOMIC_RELAXED);
+        return 0;
+    }
+    for(;event && event->registered_at<=generation;event=event->trace_program_next){
+        if(event->attached_at>generation ||
+            !__atomic_load_n(&event->object.references,__ATOMIC_RELAXED))continue;
+        kernel_bpf_program_get(event->program);
+        execution->programs[count++]=(struct trace_invocation){event->program,event->cookie};
+    }
+    if(count)__atomic_store_n(&execution->running,1,__ATOMIC_RELAXED);
+    else trace_count_locked(slot,task,generation,cpu);
+    return count;
+}
+
+struct trace_syscall_data {
+    uint64_t number;
+    const uint64_t *arguments;
+    int64_t result;
 };
-#define TRACE_RUN_BATCH 8U
+
 static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint32_t size,
-    uint64_t generation,int recursive)
+    uint64_t generation,int recursive,const struct trace_syscall_data *syscall)
 {
     kernel_preempt_disable();
 #if BOAROS_MAX_CPUS > 1
@@ -879,51 +950,51 @@ static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint3
     unsigned cpu=0;
 #endif
     struct trace_slot *slot=&trace_slots[type];
-    struct bpf_perf *event;
-    uint64_t last=0;
-    uint32_t accepted=1;
-    if(recursive || __atomic_exchange_n(&trace_running[cpu],1,__ATOMIC_RELAXED)){
-        KERNEL_RAW_SCOPE(lock,&trace_lock);
-        for(struct bpf_perf *p=slot->first;p && p->registered_at<=generation;p=p->next)
-            if(p->program && p->attached_at<=generation)
-                __atomic_fetch_add(&p->program->recursion_misses,1,__ATOMIC_RELAXED);
-        kernel_raw_lock_release(&lock);
+    struct trace_execution *execution=&trace_executions[cpu];
+    unsigned count=trace_snapshot(slot,execution,task,generation,cpu,recursive);
+    if(!count){
         kernel_preempt_enable();
         return;
     }
-    struct trace_invocation batch[TRACE_RUN_BATCH];
-    for(;;){
-        unsigned count=0;
-        {
-            KERNEL_RAW_SCOPE(lock,&trace_lock);
-            for(event=slot->first;event && event->registered_at<=generation;event=event->next){
-                if(event->registered_at<=last || !event->program || event->attached_at>generation ||
-                    !perf_event_try_get(event))continue;
-                kernel_bpf_program_get(event->program);
-                last=event->registered_at;
-                batch[count++]=(struct trace_invocation){event->program,event->cookie,event};
-                if(count==TRACE_RUN_BATCH)break;
-            }
+
+    union {
+        struct kernel_trace_sys_enter enter;
+        struct kernel_trace_sys_exit exit;
+    } payload;
+    if(syscall){
+        kernel_pid_t tid;
+        if(kernel_task_tid(task,&tid))__builtin_trap();
+        if(type==KERNEL_TRACE_SYS_ENTER){
+            payload.enter=(struct kernel_trace_sys_enter){
+                .common={.type=type,.pid=tid},.id=(long)syscall->number};
+            memcpy(payload.enter.args,syscall->arguments,sizeof(payload.enter.args));
+            context=&payload.enter;
+            size=sizeof(payload.enter);
+        }else{
+            payload.exit=(struct kernel_trace_sys_exit){
+                .common={.type=type,.pid=tid},.id=(long)syscall->number,.ret=syscall->result};
+            context=&payload.exit;
+            size=sizeof(payload.exit);
         }
-        for(unsigned i=0;i<count;i++){
-            accepted&=(uint32_t)bpf_runtime_run(batch[i].program,task,context,size,NULL,batch[i].cookie);
-            kernel_bpf_program_put(batch[i].program);
-            bpf_object_put(&batch[i].event->object);
-        }
-        if(count<TRACE_RUN_BATCH)break;
     }
-    /* The shared event programs run independently of the per-open counter
-     * filter. Their combined return value qualifies the perf event. */
+
+    uint32_t accepted=1;
+    for(unsigned i=0;i<count;i++){
+        const struct trace_invocation *entry=&execution->programs[i];
+        accepted&=(uint32_t)bpf_runtime_run(entry->program,task,context,size,NULL,entry->cookie);
+        kernel_bpf_program_put(entry->program);
+    }
+    /* Counting is a live commit after filtering. Disable, reset and close
+     * serialize here without changing the program snapshot already in use. */
     if(accepted){
         KERNEL_RAW_SCOPE(lock,&trace_lock);
-        for(event=slot->first;event && event->registered_at<=generation;event=event->next)
-            if(event->enabled && (!event->target_task || event->target_task==task) &&
-                (event->cpu<0 || (unsigned)event->cpu==cpu) &&
-                __atomic_load_n(&event->object.references,__ATOMIC_RELAXED))event->count++;
+        trace_count_locked(slot,task,generation,cpu);
     }
-    __atomic_store_n(&trace_running[cpu],0,__ATOMIC_RELAXED);
+    __atomic_store_n(&execution->running,0,__ATOMIC_RELAXED);
     kernel_preempt_enable();
 }
+
+#define TRACE_RUN_BATCH 8U /* Raw links have a separate registration path. */
 
 #if !defined(__riscv) && !defined(__loongarch__)
 int kernel_bpf_trace_active(void)
@@ -998,10 +1069,8 @@ void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t 
         raw_syscall(task,KERNEL_TRACE_SYS_ENTER,nr,args[0],4,generation);
 #endif
     if(!__atomic_load_n(&slot->first,__ATOMIC_ACQUIRE))return;
-    kernel_pid_t tid;if(kernel_task_tid(task,&tid))__builtin_trap();
-    struct kernel_trace_sys_enter entry={.common={.type=KERNEL_TRACE_SYS_ENTER,.pid=tid},.id=(long)nr};
-    memcpy(entry.args,args,sizeof(entry.args));
-    trace_run(task,KERNEL_TRACE_SYS_ENTER,&entry,sizeof(entry),generation,0);
+    const struct trace_syscall_data syscall={.number=nr,.arguments=args};
+    trace_run(task,KERNEL_TRACE_SYS_ENTER,NULL,0,generation,0,&syscall);
 }
 #if defined(__riscv) || defined(__loongarch__)
 void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result,
@@ -1024,9 +1093,8 @@ void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,u
     (void)original;
 #endif
     if(!__atomic_load_n(&slot->first,__ATOMIC_ACQUIRE))return;
-    kernel_pid_t tid;if(kernel_task_tid(task,&tid))__builtin_trap();
-    struct kernel_trace_sys_exit entry={.common={.type=KERNEL_TRACE_SYS_EXIT,.pid=tid},.id=(long)nr,.ret=result};
-    trace_run(task,KERNEL_TRACE_SYS_EXIT,&entry,sizeof(entry),generation,0);
+    const struct trace_syscall_data syscall={.number=nr,.result=result};
+    trace_run(task,KERNEL_TRACE_SYS_EXIT,NULL,0,generation,0,&syscall);
 }
 
 #if defined(__riscv) || defined(__loongarch__)
@@ -1142,7 +1210,7 @@ void kernel_bpf_trace_capture(unsigned id,void *record)
             unsigned tail=(pending->head+pending->count)%TRACE_PENDING_CAPACITY;
             struct trace_record *item=&pending->records[tail];
             item->actor=actor;item->generation=generation;
-            item->recursive=__atomic_load_n(&trace_running[index],__ATOMIC_RELAXED);
+            item->recursive=__atomic_load_n(&trace_executions[index].running,__ATOMIC_RELAXED);
             memcpy(&item->payload,record,kernel_trace_size(id));
             pending->count++;
             cpu->bpf_trace_pending=1;
@@ -1167,7 +1235,7 @@ void kernel_bpf_trace_drain(struct kernel_cpu *cpu)
         }
         unsigned id=item.payload.entry.type;
         trace_run(item.actor,id,&item.payload,(uint32_t)kernel_trace_size(id),
-            item.generation,item.recursive);
+            item.generation,item.recursive,NULL);
     }
     kernel_preempt_enable();
 }
