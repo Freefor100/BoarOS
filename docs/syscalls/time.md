@@ -1,159 +1,189 @@
 # 时钟与定时器
 
-[系统调用总表](../syscalls.md)
-
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
-
-实现与验证入口见[子系统说明](../modules/kernel-time.md)。该子系统的一项专题测试可用 `make test-itimer-abi-riscv` 运行。
-
-## timerfd_create
-
-`syscall(SYS_timerfd_create, CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK)`
-
-原始参数为 `int clockid, int flags`。
-
-创建以单调时钟计时的定时器描述符。两个标志分别设置执行关闭和非阻塞读取，读取返回累计到期次数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L338) · [Linux timerfd_create(2)](https://man7.org/linux/man-pages/man2/timerfd_create.2.html)
-
-## timerfd_settime
-
-`syscall(SYS_timerfd_settime, fd, TFD_TIMER_ABSTIME, &new_value, &old_value)`
-
-原始参数为 `int ufd, int flags, const struct __kernel_itimerspec *utmr, struct __kernel_itimerspec *otmr`。
-
-按 itimerspec 设置下一次到期和周期。TFD_TIMER_ABSTIME 把到期值解释为绝对时刻。old_value 可为空，非空则接收旧值。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L338) · [Linux timerfd_settime(2)](https://man7.org/linux/man-pages/man2/timerfd_settime.2.html)
-
-## timerfd_gettime
-
-`syscall(SYS_timerfd_gettime, fd, &value)`
-
-原始参数为 `int ufd, struct __kernel_itimerspec *otmr`。
-
-查询描述符定时器的剩余时间和周期，写入 struct itimerspec。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L338) · [Linux timerfd_gettime(2)](https://man7.org/linux/man-pages/man2/timerfd_gettime.2.html)
-
-## nanosleep
-
-`syscall(SYS_nanosleep, &req, &rem)`
-
-原始参数为 `struct __kernel_timespec *rqtp, struct __kernel_timespec *rmtp`。
-
-休眠 req 指定的相对时间，秒和纳秒分别记录在 timespec 两个字段。被信号打断时可通过 rem 接收剩余时间。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L871) · [Linux nanosleep(2)](https://man7.org/linux/man-pages/man2/nanosleep.2.html)
-
-## getitimer
-
-`syscall(SYS_getitimer, ITIMER_REAL, &value)`
-
-原始参数为 `int which, struct __kernel_old_itimerval *value`。
-
-查询进程的指定间隔定时器。ITIMER_REAL 使用墙钟经过的时间，value 接收剩余时间和周期。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L435) · [Linux getitimer(2)](https://man7.org/linux/man-pages/man2/getitimer.2.html)
-
-## setitimer
-
-`syscall(SYS_setitimer, ITIMER_REAL, &new_value, &old_value)`
-
-原始参数为 `int which, struct __kernel_old_itimerval *value, struct __kernel_old_itimerval *ovalue`。
-
-设置进程间隔定时器，value 和 interval 使用秒及微秒。到期触发对应信号，old_value 可为空。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L435) · [Linux setitimer(2)](https://man7.org/linux/man-pages/man2/setitimer.2.html)
-
-## timer_create
-
-`syscall(SYS_timer_create, clockid, &sevp, &timerid)`
-
-原始参数为 `clockid_t which_clock, struct sigevent *timer_event_spec, timer_t *created_timer_id`。
-
-创建指定时钟的进程定时器。sigevent 选择通知方式和接收目标，timerid 接收内核编号，供其它 timer 调用使用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L335) · [Linux timer_create(2)](https://man7.org/linux/man-pages/man2/timer_create.2.html)
-
-## timer_gettime
-
-`syscall(SYS_timer_gettime, timerid, &value)`
-
-原始参数为 `timer_t timer_id, struct __kernel_itimerspec *setting`。
-
-查询进程定时器的剩余时间和周期，写入 struct itimerspec。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L335) · [Linux timer_gettime(2)](https://man7.org/linux/man-pages/man2/timer_gettime.2.html)
-
-## timer_getoverrun
-
-`syscall(SYS_timer_getoverrun, timerid)`
-
-原始参数为 `timer_t timer_id`。
-
-返回上一次定时器通知交付时的超期次数，即在通知尚未处理期间累计的额外到期次数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L335) · [Linux timer_getoverrun(2)](https://man7.org/linux/man-pages/man2/timer_getoverrun.2.html)
-
-## timer_settime
-
-`syscall(SYS_timer_settime, timerid, TIMER_ABSTIME, &new_value, &old_value)`
-
-原始参数为 `timer_t timer_id, int flags, const struct __kernel_itimerspec *new_setting, struct __kernel_itimerspec *old_setting`。
-
-装设进程定时器。TIMER_ABSTIME 使用时钟的绝对到期值，传 0 使用相对时长，初值 0 停止定时器。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L335) · [Linux timer_settime(2)](https://man7.org/linux/man-pages/man2/timer_settime.2.html)
-
-## timer_delete
-
-`syscall(SYS_timer_delete, timerid)`
-
-原始参数为 `timer_t timer_id`。
-
-删除进程定时器，取消其未来到期计划并归还编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L335) · [Linux timer_delete(2)](https://man7.org/linux/man-pages/man2/timer_delete.2.html)
-
-## clock_settime
-
-`syscall(SYS_clock_settime, CLOCK_REALTIME, &value)`
-
-原始参数为 `clockid_t which_clock, const struct __kernel_timespec *tp`。
-
-由具备 CAP_SYS_TIME 的调用者把实时时钟设置为给定的秒和纳秒。改变后按新时间重新处理受影响的绝对定时。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L848) · [Linux clock_settime(2)](https://man7.org/linux/man-pages/man2/clock_settime.2.html)
-
-## clock_gettime
-
-`syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &value)`
-
-原始参数为 `clockid_t which_clock, struct __kernel_timespec *tp`。
-
-读取指定时钟。CLOCK_MONOTONIC 返回单调经过时间，value 接收秒和纳秒。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L851) · [Linux clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
-
-## clock_getres
-
-`syscall(SYS_clock_getres, CLOCK_MONOTONIC, &resolution)`
-
-原始参数为 `clockid_t which_clock, struct __kernel_timespec *tp`。
-
-查询时钟分辨率，向 timespec 写入时间粒度。也可传空指针查询该时钟是否可用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L856) · [Linux clock_getres(2)](https://man7.org/linux/man-pages/man2/clock_getres.2.html)
-
-## clock_nanosleep
-
-`syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL)`
-
-原始参数为 `clockid_t which_clock, int flags, const struct __kernel_timespec *rqtp, struct __kernel_timespec *rmtp`。
-
-睡到指定的绝对单调时间。flags 为 0 时休眠相对时长，第四参数可接收相对睡眠被中断后的剩余时间。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L880) · [Linux clock_nanosleep(2)](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html)
-
-## gettimeofday
-
-`syscall(SYS_gettimeofday, &tv, NULL)`
-
-原始参数为 `struct __kernel_old_timeval *tv, struct timezone *tz`。
-
-读取以秒和微秒表示的墙钟时间到 struct timeval。第二参数是旧时区结构，可传空指针。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L861) · [Linux gettimeofday(2)](https://man7.org/linux/man-pages/man2/gettimeofday.2.html)
-
-## settimeofday
-
-`syscall(SYS_settimeofday, &tv, NULL)`
-
-原始参数为 `struct __kernel_old_timeval *tv, struct timezone *tz`。
-
-由具备 CAP_SYS_TIME 的调用者以秒和微秒设置墙钟时间。第二参数是旧时区请求，本例省略。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L848) · [Linux settimeofday(2)](https://man7.org/linux/man-pages/man2/settimeofday.2.html)
-
-## adjtimex
-
-`syscall(SYS_adjtimex, &tx)`
-
-原始参数为 `struct __kernel_timex *txc_p`。
-
-按 struct timex 的 modes 读取或改变实时时钟调校参数，tx 同时接收状态。modes 为 0 时只查询，写模式检查 CAP_SYS_TIME。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L901) · [Linux adjtimex(2)](https://man7.org/linux/man-pages/man2/adjtimex.2.html)
-
-## clock_adjtime
-
-`syscall(SYS_clock_adjtime, CLOCK_REALTIME, &tx)`
-
-原始参数为 `clockid_t which_clock, struct __kernel_timex *tx`。
-
-对指定时钟调校。本例选择系统实时时钟，tx 同时携带模式及请求值并接收状态。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L901) · [Linux clock_adjtime(2)](https://man7.org/linux/man-pages/man2/clock_adjtime.2.html)
+本页说明 BoarOS 在 POSIX 时钟查询与校准、休眠等待、传统进程间隔定时器、`timerfd` 文件描述符定时器与 POSIX 进程定时器方面的 19 个系统调用。底层硬件定时器、`vDSO`（虚拟动态共享对象）直读与 `adjtimex` 调频模型见 [时间子系统文档](../modules/kernel-time.md)。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数则按各自接口约定返回错误（例如 `clock_nanosleep(2)` 失败时直接返回正错误号而不修改 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
+
+### 全局支持的 `clockid_t` 时钟域
+
+- **`CLOCK_REALTIME(0)`**：系统实时墙钟（可受 `clock_settime`/`settimeofday`/`adjtimex` 跳变或调速）。
+- **`CLOCK_MONOTONIC(1)`**：自开机起的单调递增时钟（受频率调校影响，不向后跳变）。
+- **`CLOCK_PROCESS_CPUTIME_ID(2)`** / **`CLOCK_THREAD_CPUTIME_ID(3)`**：调用进程或调用线程消耗的 CPU 时间。
+- **`CLOCK_MONOTONIC_RAW(4)`**：未经 NTP/调频修正的原始硬件单调时钟。
+- **`CLOCK_REALTIME_COARSE(5)`** / **`CLOCK_MONOTONIC_COARSE(6)`**：按内核时钟滴答（`KERNEL_TICKS_PER_SECOND`）刷新的快速低分辨率时钟。
+- **`CLOCK_BOOTTIME(7)`**：系统开机单调时间（含休眠统计基准，当前在 BoarOS 语义等同单调增量）。
+- **`CLOCK_REALTIME_ALARM(8)`** / **`CLOCK_BOOTTIME_ALARM(9)`**：带唤醒告警能力时钟（依赖底层实时时钟硬件 RTC，创建/休眠需 **`CAP_WAKE_ALARM`**）。
+- **`CLOCK_TAI(11)`**：国际原子时（实时墙钟加上内核维护的 `TAI` 闰秒偏移）。
+- **动态负值 CPU 时钟**：按 Linux ABI 将目标 `PID`/`TID` 与时钟域编码入负值 `clockid_t`（低 2 位 `(id & 3) != 3`；`-1` 等非法 ID 返回 `-EINVAL`）。
+
+---
+
+## `timerfd_create`
+
+- **编号与原型**：RV64 / LA64 `85`（[fs/event_fd.c](../../fs/event_fd.c) 第 402–481 行）
+  ```c
+  int timerfd_create(int clockid, int flags);
+  ```
+- **参数与宏解析**：
+  - `clockid`：`CLOCK_REALTIME(0)`、`CLOCK_MONOTONIC(1)`、`CLOCK_BOOTTIME(7)`；以及 **`CLOCK_REALTIME_ALARM(8)`**、**`CLOCK_BOOTTIME_ALARM(9)`**（需具备 **`CAP_WAKE_ALARM`** 能力，否则 `-EPERM`）。
+  - `flags`：`0` 或按位组合 `TFD_NONBLOCK(04000)`（`read` 无到期时非阻塞返 `-EAGAIN`）与 `TFD_CLOEXEC(02000000)`（`execve` 时自动关闭）。
+- **支持范围与限制**：其余时钟（如 `MONOTONIC_RAW`、`*_CPUTIME_ID`、`*_COARSE`、`TAI`）或未知 `flags` 返回 `-EINVAL`。通过 `read()` 每次读取 `8` 字节无符号 `uint64_t` 累计到期次数，支持 `epoll`/`poll`/`select`。
+
+## `timerfd_settime`
+
+- **编号与原型**：RV64 / LA64 `86`（[fs/event_fd.c](../../fs/event_fd.c)）
+  ```c
+  int timerfd_settime(int fd, int flags,
+                      const struct itimerspec *new_value,
+                      struct itimerspec *old_value);
+  ```
+- **参数与宏解析**：
+  - `flags`：`0`（相对时间）、`TFD_TIMER_ABSTIME(1)`（`it_value` 为绝对时刻）与 `TFD_TIMER_CANCEL_ON_SET(2)`（仅针对 `REALTIME`/`REALTIME_ALARM`：当墙钟被 `clock_settime`/`settimeofday` 显式改动时唤醒等待者，后续 `read` 返回 `-ECANCELED`）。
+  - `new_value`：`it_value` 为全零停止定时器；非零时 `tv_sec >= 0 && 0 <= tv_nsec < 10^9`。`old_value` 可传 `NULL`。
+- **支持范围与限制**：未知 `flags` 位或非 `timerfd` 返回 `-EINVAL`/`-EBADF`。
+
+## `timerfd_gettime`
+
+- **编号与原型**：RV64 / LA64 `87`（[fs/event_fd.c](../../fs/event_fd.c)）
+  ```c
+  int timerfd_gettime(int fd, struct itimerspec *curr_value);
+  ```
+- **支持范围与限制**：返回距离下一次到期的相对剩余时间与重复周期间隔；已停止定时器 `it_value` 为 `{0, 0}`。
+
+## `nanosleep`
+
+- **编号与原型**：RV64 / LA64 `101`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 549–640 行）
+  ```c
+  int nanosleep(const struct __kernel_timespec *req, struct __kernel_timespec *rem);
+  ```
+- **参数与支持范围**：挂起当前线程相对时长 `*req`（内部转换为单调时钟，不随调时缩短）；`tv_sec < 0` 或 `tv_nsec >= 10^9` 返回 `-EINVAL`。被信号打断且 `rem != NULL` 时回填未睡完剩余时间，并通过重启块向支持 `SA_RESTART` 的信号返回 **`-ERESTARTSYS`** 接续等待。
+
+## `getitimer`
+
+- **编号与原型**：RV64 / LA64 `102`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 43–88 行与 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 216–275 行）
+  ```c
+  int getitimer(int which, struct itimerval *curr_value);
+  ```
+- **参数与支持范围**：`which` 支持 `ITIMER_REAL(0)`（墙钟单调定时，`SIGALRM`）、`ITIMER_VIRTUAL(1)`（仅用户态 CPU 时间，`SIGVTALRM`）与 `ITIMER_PROF(2)`（用户+内核态 CPU 时间，`SIGPROF`）。查询线程组对应定时器的微秒级剩余值与重装周期；其它 `which` 值返 `-EINVAL`。
+
+## `setitimer`
+
+- **编号与原型**：RV64 / LA64 `103`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 43–88 行）
+  ```c
+  int setitimer(int which, const struct itimerval *new_value,
+                struct itimerval *old_value);
+  ```
+- **参数与支持范围**：装设或撤除线程组级间隔定时器（`new_value->it_value` 为 `{0, 0}` 表示停用；`old_value` 可选回填旧状态）。微秒字段必须在 `[0, 999999]` 内且非负，否则 `-EINVAL`。
+
+## `timer_create`
+
+- **编号与原型**：RV64 / LA64 `107`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c) 第 386–539 行）
+  ```c
+  int timer_create(clockid_t clockid, struct sigevent *sevp, timer_t *timerid);
+  ```
+- **参数与宏解析**：
+  - `clockid`：支持 `CLOCK_REALTIME(0)`、`MONOTONIC(1)`、`PROCESS_CPUTIME_ID(2)`、`THREAD_CPUTIME_ID(3)`、`BOOTTIME(7)`、`REALTIME_ALARM(8)`、`BOOTTIME_ALARM(9)`、`TAI(11)` 与合法负值动态 CPU 时钟；**`MONOTONIC_RAW(4)`、`REALTIME_COARSE(5)`、`MONOTONIC_COARSE(6)` 返 `-EOPNOTSUPP`**，非法 ID 返 `-EINVAL`。
+  - `sevp`（`NULL` 默认 `{ SIGEV_SIGNAL, SIGALRM, timerid }`）：`SIGEV_SIGNAL(0)`（线程组信号）、`SIGEV_NONE(1)`（仅计数不发信号）、`SIGEV_THREAD(2)`（内核等同信号通知）与 `SIGEV_THREAD_ID(4)`（定向至同线程组 `_tid`）。
+- **支持范围与限制**：`*_ALARM` 需 `CAP_WAKE_ALARM` 且有 RTC 硬件（缺权限 `-EPERM`、无硬件 `-EOPNOTSUPP`）；创建时向 `RLIMIT_SIGPENDING` 预占 1 条信号额度（满额返 `-EAGAIN`）。
+
+## `timer_gettime`
+
+- **编号与原型**：RV64 / LA64 `108`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+  ```c
+  int timer_gettime(timer_t timerid, struct itimerspec *curr_value);
+  ```
+- **支持范围与限制**：查询同一线程组内 `timerid` 距离下一次触发的相对剩余时间与重复周期；无效 `timerid` 返 `-EINVAL`。
+
+## `timer_getoverrun`
+
+- **编号与原型**：RV64 / LA64 `109`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+  ```c
+  int timer_getoverrun(timer_t timerid);
+  ```
+- **支持范围与限制**：返回指定 POSIX 定时器上一次信号递送时累计错过的额外到期次数（受溢出上限钳位）。
+
+## `timer_settime`
+
+- **编号与原型**：RV64 / LA64 `110`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+  ```c
+  int timer_settime(timer_t timerid, int flags,
+                    const struct itimerspec *new_value, struct itimerspec *old_value);
+  ```
+- **参数与支持范围**：`flags` 支持 `0`（相对）或 `TIMER_ABSTIME(1)`（绝对触发时刻）；`new_value->it_value` 为 `{0, 0}` 时停用定时器；`old_value` 可传 `NULL`。
+
+## `timer_delete`
+
+- **编号与原型**：RV64 / LA64 `111`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+  ```c
+  int timer_delete(timer_t timerid);
+  ```
+- **支持范围与限制**：撤销定时器后续调度并归还所占 `timerid` 与预留信号配额。
+
+## `clock_settime`
+
+- **编号与原型**：RV64 / LA64 `112`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 262–301 行）
+  ```c
+  int clock_settime(clockid_t clockid, const struct __kernel_timespec *tp);
+  ```
+- **支持范围与限制**：**仅支持修改 `CLOCK_REALTIME(0)`**（其它一切 `clockid` 返 `-EINVAL`）；必须具备 **`CAP_SYS_TIME`**（`-EPERM`），约束 `0 <= tv_sec < 8277292036ULL` 且 `0 <= tv_nsec < 10^9`。成功后自动触发相关 `timerfd`（含 `CANCEL_ON_SET` 取消）、POSIX 定时器与绝对睡眠重索引。
+
+## `clock_gettime`
+
+- **编号与原型**：RV64 / LA64 `113`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 97–204 行与 [kernel/sched/cpu_clock.c](../../kernel/sched/cpu_clock.c)）
+  ```c
+  int clock_gettime(clockid_t clockid, struct __kernel_timespec *tp);
+  ```
+- **支持范围与限制**：完整支持 `REALTIME(0)`、`MONOTONIC(1)`、`PROCESS_CPUTIME_ID(2)`、`THREAD_CPUTIME_ID(3)`、`MONOTONIC_RAW(4)`、`REALTIME_COARSE(5)`、`MONOTONIC_COARSE(6)`、`BOOTTIME(7)`、`TAI(11)` 与合法负值动态 CPU 时钟；`REALTIME_ALARM(8)` 与 `BOOTTIME_ALARM(9)` **仅当存在 RTC 硬件（`kernel_time_has_rtc()`）时成功**，否则返回 `-EINVAL`。
+
+## `clock_getres`
+
+- **编号与原型**：RV64 / LA64 `114`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 97–204 行）
+  ```c
+  int clock_getres(clockid_t clockid, struct __kernel_timespec *res);
+  ```
+- **支持范围与限制**：支持集合与 `clock_gettime` 完全一致；`res == NULL` 合法并只做时钟合法性检查；高精度及调度器统计时钟返回 `1 ns`，粗粒度时钟（`*_COARSE`）与滴答计费 CPU 时钟返回 `10^9 / KERNEL_TICKS_PER_SECOND` ns。
+
+## `clock_nanosleep`
+
+- **编号与原型**：RV64 / LA64 `115`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 549–640 行）
+  ```c
+  int clock_nanosleep(clockid_t clockid, int flags,
+                      const struct __kernel_timespec *request,
+                      struct __kernel_timespec *remain);
+  ```
+- **参数与支持范围**：`flags` 为 `0`（相对）或 `TIMER_ABSTIME(1)`（绝对）。支持 `CLOCK_REALTIME(0)`、`MONOTONIC(1)`、`PROCESS_CPUTIME_ID(2)`、`BOOTTIME(7)`、`TAI(11)`、`*_ALARM(8/9，需 CAP_WAKE_ALARM 且无 RTC 返 -EOPNOTSUPP)` 与他线程动态负值 CPU 时钟；按规则**`THREAD_CPUTIME_ID(3)`、`MONOTONIC_RAW(4)`、`REALTIME_COARSE(5)`、`MONOTONIC_COARSE(6)` 返回 `-EOPNOTSUPP`**，非法时钟或睡自身线程动态时钟返 `-EINVAL`。注意：内核陷入返回 `-errno`（经 `syscall(SYS_clock_nanosleep, ...)` 返回 `-1` 并置 `errno`），而具名 C 库函数 `clock_nanosleep()` 按 POSIX 约定在失败时**直接返回正错误号**（如 `EINTR`、`EINVAL`、`EOPNOTSUPP`）而不设置 `errno`。
+
+## `gettimeofday`
+
+- **编号与原型**：RV64 / LA64 `169`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 206–240 行）
+  ```c
+  int gettimeofday(struct timeval *tv, struct timezone *tz);
+  ```
+- **支持范围与限制**：可选写入当前墙钟微秒时间 `tv` 与内核维护时区 `tz`（任一均可为 `NULL`）。
+
+## `settimeofday`
+
+- **编号与原型**：RV64 / LA64 `170`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 262–301 行）
+  ```c
+  int settimeofday(const struct timeval *tv, const struct timezone *tz);
+  ```
+- **支持范围与限制**：需 **`CAP_SYS_TIME`**（`-EPERM`）；要求 `tv_usec < 1000000` 及 `-900 <= tz_minuteswest <= 900`（否则 `-EINVAL`）。若首次配置时区且 `tv == NULL`，执行 Linux 标准首次时区跃迁（Warp）语义。
+
+## `adjtimex`
+
+- **编号与原型**：RV64 / LA64 `171`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 302–354 行与 [kernel/time.c](../../kernel/time.c) 第 607–707 行）
+  ```c
+  int adjtimex(struct __kernel_timex *tx);
+  ```
+- **参数与支持范围**：
+  - `tx->modes == 0` 仅只读查询当前调校状态；带修改标志需 **`CAP_SYS_TIME`**（`-EPERM`）。
+  - 支持 `ADJ_OFFSET(1)`、`FREQUENCY(2)`、`MAXERROR(4)`、`ESTERROR(8)`、`STATUS(16)`、`TIMECONST(32)`、`TAI(128，0..100000)`、`SETOFFSET(256)`、`MICRO(4096)`、`NANO(8192)`、`TICK(16384，9000..11000us)`、`ADJTIME(32768，须配 OFFSET)`、`SINGLESHOT(32769)` 与 `OFFSET_SS_READ(40961)`。
+  - **不支持闰秒插删标志 `STA_INS(16)` 与 `STA_DEL(32)`**（写操作带之返 **`-EOPNOTSUPP`**）；PPS 硬件字段恒为 `0`。返回 `TIME_OK(0)` 或 `TIME_ERROR(5)`。
+
+## `clock_adjtime`
+
+- **编号与原型**：RV64 / LA64 `266`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 302–354 行）
+  ```c
+  int clock_adjtime(clockid_t clockid, struct __kernel_timex *tx);
+  /* 原始陷入示例 */
+  long state = syscall(SYS_clock_adjtime, CLOCK_REALTIME, &tx);
+  ```
+- **支持范围与限制**：**仅 `clockid == CLOCK_REALTIME(0)` 支持调校**（与 `adjtimex` 共享实现）；对其余合法静态时钟（`1..9`、`11`）及有效动态时钟返回 **`-EOPNOTSUPP`**，非法 `clockid` 返回 `-EINVAL`。

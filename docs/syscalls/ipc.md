@@ -1,151 +1,249 @@
 # 消息队列、信号量与进程间共享内存
 
-[系统调用总表](../syscalls.md)
-
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
-
-实现与验证入口见[子系统说明](../modules/ipc-namespace.md)。该子系统的一项专题测试可用 `make test-proc-sysvipc-host` 运行。
-
-## mq_open
-
-`syscall(SYS_mq_open, name, O_CREAT | O_RDWR, 0600, &attr)`
-
-原始参数为 `const char *name, int oflag, umode_t mode, struct mq_attr *attr`。
-
-按 name 打开或创建消息队列，返回描述符。mode 指定创建权限，attr 请求最大消息数和单条消息大小。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L254) · [Linux mq_open(2)](https://man7.org/linux/man-pages/man2/mq_open.2.html)
-
-## mq_unlink
-
-`syscall(SYS_mq_unlink, name)`
-
-原始参数为 `const char *name`。
-
-撤下名字对应的消息队列。仍有打开描述符时队列继续为这些引用提供服务。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L254) · [Linux mq_unlink(2)](https://man7.org/linux/man-pages/man2/mq_unlink.2.html)
-
-## mq_timedsend
-
-`syscall(SYS_mq_timedsend, mqdes, msg, len, prio, abs_timeout)`
-
-原始参数为 `mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned int msg_prio, const struct __kernel_timespec *abs_timeout`。
-
-发送 len 字节消息及优先级 prio。队列空间不足时可以等待至实时时钟绝对期限，具体等待还取决于描述符的非阻塞标志。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L254) · [Linux mq_timedsend(2)](https://man7.org/linux/man-pages/man2/mq_timedsend.2.html)
-
-## mq_timedreceive
-
-`syscall(SYS_mq_timedreceive, mqdes, buf, len, &prio, abs_timeout)`
-
-原始参数为 `mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned int *msg_prio, const struct __kernel_timespec *abs_timeout`。
-
-接收最高优先级的消息。len 为字节容量，prio 可接收优先级，abs_timeout 指定可选的绝对期限。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L254) · [Linux mq_timedreceive(2)](https://man7.org/linux/man-pages/man2/mq_timedreceive.2.html)
-
-## mq_notify
-
-`syscall(SYS_mq_notify, mqdes, &notification)`
-
-原始参数为 `mqd_t mqdes, const struct sigevent *notification`。
-
-登记消息到达通知。sigevent 选择通知方式，传空指针撤销由调用者持有的登记。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L254) · [Linux mq_notify(2)](https://man7.org/linux/man-pages/man2/mq_notify.2.html)
-
-## mq_getsetattr
-
-`syscall(SYS_mq_getsetattr, mqdes, &new_attr, &old_attr)`
-
-原始参数为 `mqd_t mqdes, const struct mq_attr *mqstat, struct mq_attr *omqstat`。
-
-查询或改变队列描述符属性。支持设置的状态由 new_attr 提供，传空指针只查询。old_attr 接收原状态及队列属性。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L254) · [Linux mq_getsetattr(2)](https://man7.org/linux/man-pages/man2/mq_getsetattr.2.html)
-
-## msgget
-
-`syscall(SYS_msgget, key, IPC_CREAT | 0600)`
-
-原始参数为 `key_t key, int msgflg`。
-
-按 key 查找或建立系统 V 消息队列。IPC_CREAT 允许创建，低位 0600 指定初始权限，返回队列编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L257) · [Linux msgget(2)](https://man7.org/linux/man-pages/man2/msgget.2.html)
-
-## msgctl
-
-`syscall(SYS_msgctl, msqid, IPC_STAT, &buf)`
-
-原始参数为 `int msqid, int cmd, struct msqid_ds *buf`。
-
-控制编号为 msqid 的消息队列。IPC_STAT 查询属性到 struct msqid_ds，IPC_SET 更新权限及队列限制，IPC_RMID 删除队列。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L257) · [Linux msgctl(2)](https://man7.org/linux/man-pages/man2/msgctl.2.html)
-
-## msgrcv
-
-`syscall(SYS_msgrcv, msqid, msgp, msgsz, msgtyp, IPC_NOWAIT)`
-
-原始参数为 `int msqid, struct msgbuf *msgp, size_t msgsz, long msgtyp, int msgflg`。
-
-按有符号 msgtyp 选择消息，msgsz 是正文容量。IPC_NOWAIT 让无匹配消息时立即失败，返回实际复制的正文长度。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L257) · [Linux msgrcv(2)](https://man7.org/linux/man-pages/man2/msgrcv.2.html)
-
-## msgsnd
-
-`syscall(SYS_msgsnd, msqid, msgp, msgsz, IPC_NOWAIT)`
-
-原始参数为 `int msqid, struct msgbuf *msgp, size_t msgsz, int msgflg`。
-
-提交 msgp 中的正数类型和 msgsz 字节正文。IPC_NOWAIT 让无法接纳时立即返回相应错误。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L257) · [Linux msgsnd(2)](https://man7.org/linux/man-pages/man2/msgsnd.2.html)
-
-## semget
-
-`syscall(SYS_semget, key, nsems, IPC_CREAT | 0600)`
-
-原始参数为 `key_t key, int nsems, int semflg`。
-
-查找或建立系统 V 信号量集合。nsems 是元素数量，返回集合编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L260) · [Linux semget(2)](https://man7.org/linux/man-pages/man2/semget.2.html)
-
-## semctl
-
-`syscall(SYS_semctl, semid, semnum, GETVAL, 0UL)`
-
-原始参数为 `int semid, int semnum, int cmd, unsigned long arg`。
-
-对集合执行控制命令。本例取得编号 semnum 的元素值，第四槽占位。SETVAL 传值，IPC_STAT 等传由命令规定的指针。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L260) · [Linux semctl(2)](https://man7.org/linux/man-pages/man2/semctl.2.html)
-
-## semtimedop
-
-`syscall(SYS_semtimedop, semid, ops, nsops, &timeout)`
-
-原始参数为 `int semid, struct sembuf *sops, unsigned nsops, const struct __kernel_timespec *timeout`。
-
-按 ops 数组提交 nsops 个信号量操作，原子应用或等待。timeout 指定相对时长，也可为空。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L260) · [Linux semtimedop(2)](https://man7.org/linux/man-pages/man2/semtimedop.2.html)
-
-## semop
-
-`syscall(SYS_semop, semid, ops, nsops)`
-
-原始参数为 `int semid, struct sembuf *sops, unsigned nsops`。
-
-按数组提交 nsops 个信号量增减或等零操作。各 sembuf 可指定 IPC_NOWAIT 或 SEM_UNDO。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L260) · [Linux semop(2)](https://man7.org/linux/man-pages/man2/semop.2.html)
-
-## shmget
-
-`syscall(SYS_shmget, key, size, IPC_CREAT | 0600)`
-
-原始参数为 `key_t key, size_t size, int flag`。
-
-查找或建立系统 V 共享内存段。size 为字节数，创建标志及权限由 shmflg 设置，返回段编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L263) · [Linux shmget(2)](https://man7.org/linux/man-pages/man2/shmget.2.html)
-
-## shmctl
-
-`syscall(SYS_shmctl, shmid, IPC_STAT, &buf)`
-
-原始参数为 `int shmid, int cmd, struct shmid_ds *buf`。
-
-查询共享内存段属性。本例把属性写入 shmid_ds，IPC_SET 和 IPC_RMID 分别更新属性和撤销段编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L268) · [Linux shmctl(2)](https://man7.org/linux/man-pages/man2/shmctl.2.html)
-
-## shmat
-
-`syscall(SYS_shmat, shmid, NULL, SHM_RDONLY)`
-
-原始参数为 `int shmid, char *shmaddr, int shmflg`。
-
-把共享内存段映射到调用进程。NULL 让内核选择地址，SHM_RDONLY 请求只读，返回映射地址。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L273) · [Linux shmat(2)](https://man7.org/linux/man-pages/man2/shmat.2.html)
-
-## shmdt
-
-`syscall(SYS_shmdt, shmaddr)`
-
-原始参数为 `char *shmaddr`。
-
-解除以 shmaddr 为返回地址的共享内存附着，归还该映射持有的引用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L278) · [Linux shmdt(2)](https://man7.org/linux/man-pages/man2/shmdt.2.html)
+本页说明 BoarOS 在进程间通信（Inter-Process Communication，IPC）子系统提供的全部 18 个系统调用：POSIX 消息队列（`180..185`）、System V 消息队列（`186..189`）、System V 信号量（`190..193`）及 System V 共享内存（`194..197`）。
+
+两类 IPC 资源均按进程当前的 **IPC 命名空间（`CLONE_NEWIPC`）** 互相隔离，详见 [系统调用索引](../syscalls.md)、[POSIX 消息队列模块](../modules/posix-mqueue.md)、[System V 模块说明](../modules/sysv-msg.md) 与 [IPC 命名空间](../modules/ipc-namespace.md)。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
+
+---
+
+## POSIX 消息队列（`180..185`）
+
+实现位于 [kernel/syscall/mqueue.c](../../kernel/syscall/mqueue.c) 与 [kernel/mqueue.c](../../kernel/mqueue.c)。
+
+### `mq_open`
+
+- **编号与原型**：RV64 / LA64 `180`
+  ```c
+  mqd_t mq_open(const char *name, int oflag, umode_t mode, struct mq_attr *attr);
+  ```
+- **参数与宏解析**：
+  - `name`：队列名（内核约定与 Linux `mq_open` 系统调用一致，glibc 通常剥除开头 `/` 后传入，非空且 `<= 255` 字节，禁止包含 `/` 或为 `.` / `..`，否则返回 `-ENAMETOOLONG` / `-EACCES`）。
+  - `oflag`：
+    - 访问模式：`O_RDONLY(0)`、`O_WRONLY(1)`、`O_RDWR(2)`（传 `3` 返回 `-EINVAL`）；
+    - 创建/行为标志：`O_CREAT(0100)`、`O_EXCL(0200)`、`O_NONBLOCK(04000)`。
+  - `mode` / `attr`：仅当带 `O_CREAT` 且队列不存在时使用；`attr == NULL` 采用默认值 `mq_maxmsg = 10`、`mq_msgsize = 8192`。
+- **BoarOS 支持范围与限制**：
+  - 默认每 IPC 命名空间最多 `256` 个队列（超限返 `-ENOSPC`，`CAP_SYS_RESOURCE` 可越过计数上限）。
+  - 非特权创建限制 `1 <= mq_maxmsg <= 10` 且 `1 <= mq_msgsize <= 8192`；具备 `CAP_SYS_RESOURCE` 上限提升至 `mq_maxmsg <= 65536`、`mq_msgsize <= 16777216`，否则 `-EINVAL`。队列内存配额计入创建者 **`RLIMIT_MSGQUEUE`**（超限返 `-EMFILE` / `-ENOMEM`）。返回的文件描述符自动携带 `FD_CLOEXEC`。
+
+### `mq_unlink`
+
+- **编号与原型**：RV64 / LA64 `181`
+  ```c
+  int mq_unlink(const char *name);
+  ```
+- **支持范围与限制**：
+  - 从当前 IPC 命名空间摘除指定队列名（不存在返回 `-ENOENT`；受 sticky 位或权限保护时校验属主或 `CAP_FOWNER`）。已由其他进程打开的描述符可继续读写至全关闭后销毁资源。
+
+### `mq_timedsend`
+
+- **编号与原型**：RV64 / LA64 `182`
+  ```c
+  int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
+                   unsigned int msg_prio, const struct __kernel_timespec *abs_timeout);
+  ```
+- **参数与宏解析**：
+  - `msg_prio`：无符号消息优先级，须 `< MQ_PRIO_MAX(32768)`（否则 `-EINVAL`）。
+  - `msg_len`：不得超过队列的 `mq_msgsize` 属性（否则 `-EMSGSIZE`）。
+  - `abs_timeout`（可空）：当队列已满且描述符未设 `O_NONBLOCK` 时使用的 **`CLOCK_REALTIME` 绝对时间**（超时返回 `-ETIMEDOUT`；信号打断触发可重启时返 `-ERESTARTSYS`）。
+- **BoarOS 支持范围与限制**：
+  - 描述符须具备写权限（否则 `-EBADF`）；支持 `0` 长度消息负载；成功唤醒空队通知或阻塞接收者。
+
+### `mq_timedreceive`
+
+- **编号与原型**：RV64 / LA64 `183`
+  ```c
+  ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr, size_t msg_len,
+                          unsigned int *msg_prio, const struct __kernel_timespec *abs_timeout);
+  ```
+- **参数与宏解析**：
+  - `msg_len`：接收缓冲区字节数，必须 `>=` 队列 `mq_msgsize`（否则 `-EMSGSIZE`）。
+  - `msg_prio`（可空）：输出取出消息的优先级。
+  - `abs_timeout`（可空）：队列空时使用的 `CLOCK_REALTIME` 绝对超时期限。
+- **BoarOS 支持范围与限制**：
+  - 始终优先返回当前队列中**优先级最高、同优先级按先入先出（FIFO）最靠前**的一条消息；需要可读打开方式。
+
+### `mq_notify`
+
+- **编号与原型**：RV64 / LA64 `184`
+  ```c
+  int mq_notify(mqd_t mqdes, const struct sigevent *sevp);
+  ```
+- **参数与宏解析**：
+  - `sevp`：传 `NULL` 注销呼叫者自己在此队列上登记的通知；非空时支持三种 `sigev_notify` 类型：
+    - `SIGEV_SIGNAL(0)`：队列由空转非空时向调用进程发送 `sigev_signo`（`1..64`）并附带 `sigev_value`。
+    - `SIGEV_NONE(1)`：占坑登记但不投递具体事件。
+    - `SIGEV_THREAD(2)`：按 Linux ABI 实现——`sigev_signo` 须为有效的 `AF_NETLINK` 套接字描述符，`sigev_value.sival_ptr` 指向用户态 32 字节载荷缓冲区（通过 `kernel_socket_mqueue_cookie_prepare` 备妥唤醒包，供 glibc 通知辅助线程收取）。
+- **BoarOS 支持范围与限制**：
+  - 每个队列同时只允许存在一个通知注册者（已被他人占用时返回 `-EBUSY`）；收到消息后一次性自动消费注销。其他 `sigev_notify` 类型返回 `-EINVAL`。
+
+### `mq_getsetattr`
+
+- **编号与原型**：RV64 / LA64 `185`
+  ```c
+  /* 内核原始接口对应 C 库的 mq_getattr(3) 与 mq_setattr(3) */
+  long ret = syscall(SYS_mq_getsetattr, mqdes, &newattr, &oldattr);
+  ```
+- **支持范围与限制**：
+  - 分别可选写入旧队列属性 `oldattr` 并更新 `mqdes` 的状态标志；遵循 POSIX 规范，修改时**仅允许修改 `newattr->mq_flags` 中的 `O_NONBLOCK(04000)` 位**（`newattr->mq_flags` 携带其他非零位返回 `-EINVAL`，`mq_maxmsg`/`mq_msgsize`/`mq_curmsgs` 在创建后只读）。
+
+---
+
+## System V 消息队列（`186..189`）
+
+全局限制（[include/kernel/msg.h](../../include/kernel/msg.h)）：`KERNEL_MSGMNI = 32000`（队列上限）、`KERNEL_MSGMAX = 8192`（单消息正文上限）、`KERNEL_MSGMNB = 16384`（默认队列容量上限）。
+
+### `msgget`
+
+- **编号与原型**：RV64 / LA64 `186`（实现于 [kernel/syscall/msg.c](../../kernel/syscall/msg.c) 与 [kernel/msg.c](../../kernel/msg.c)）
+  ```c
+  int msgget(key_t key, int msgflg);
+  ```
+- **参数与宏解析**：
+  - `key`：全局键值或 `IPC_PRIVATE(0)`（总是新建私有队列）。
+  - `msgflg`：低 9 位 `0777` 为访问权限，可组合 `IPC_CREAT(01000)`（不存在则建）与 `IPC_EXCL(02000)`（合用 `IPC_CREAT` 时若已存在返 `-EEXIST`）。
+- **BoarOS 支持范围与限制**：
+  - 返回由序列号与槽位号打包而成的 `msqid`（`(seq << 15) | slot`）；权限不足返 `-EACCES`，不存在且未传 `IPC_CREAT` 返 `-ENOENT`。
+
+### `msgctl`
+
+- **编号与原型**：RV64 / LA64 `187`（实现于 [kernel/msg.c](../../kernel/msg.c) 第 904 行）
+  ```c
+  int msgctl(int msqid, int cmd, struct msqid_ds *buf);
+  ```
+- **支持的 `cmd` 与权限规则**：
+  - `IPC_RMID(0)`：立即删除队列并唤醒所有阻塞收发者（返 `-EIDRM`），需属主/创建者或 `CAP_SYS_ADMIN`。
+  - `IPC_SET(1)`：修改 `uid`/`gid`/`mode` 与队列容量 `msg_qbytes`（将 `msg_qbytes` 提升到超过 `16384` 需要 **`CAP_SYS_RESOURCE`**，否则 `-EPERM`）。
+  - `IPC_STAT(2)`、`MSG_STAT(11)`、`MSG_STAT_ANY(13)`：输出队列统计信息 `msqid64_ds`（后两者按内部槽位索引遍历并支持非读权限信息查询）。
+  - `IPC_INFO(3)`、`MSG_INFO(12)`：向 `struct msginfo` 输出全局 `MSGMNI`/`MSGMAX`/`MSGMNB` 限额及当前活跃计数。
+- **BoarOS 支持范围与限制**：
+  - 原生 64 位 ABI 入口直接按 `cmd` 原值分派（**未剥离旧 32 位 `IPC_64(0x0100)` 标志位**，C 库在 64 位架构默认传原生命令值）。其他命令返回 `-EINVAL`。
+
+### `msgrcv`
+
+- **编号与原型**：RV64 / LA64 `188`
+  ```c
+  ssize_t msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg);
+  ```
+- **参数与宏解析**：
+  - `msgtyp`（前 `sizeof(long)` 字节 `mtype` 匹配规则）：
+    - `msgtyp == 0`：取队列中最早的一条消息；
+    - `msgtyp > 0`：默认取第一条 `mtype == msgtyp` 的消息；若带 `MSG_EXCEPT(020000)` 则改为取第一条 `mtype != msgtyp` 的消息；
+    - `msgtyp < 0`：取满足 `mtype <= |msgtyp|` 且 `mtype` 最小的最早消息。
+  - `msgflg`：`IPC_NOWAIT(04000)`（无匹配立即返 `-ENOMSG`）、`MSG_NOERROR(010000)`（正文大于 `msgsz` 时静默截断，不设则返 `-E2BIG`）、`MSG_EXCEPT(020000)`、`MSG_COPY(040000)`（非破坏性复制第 `msgtyp` 条消息，按 Linux 语义**必须**同时指定 `IPC_NOWAIT` 且不能指定 `MSG_EXCEPT`，否则 `-EINVAL`）。
+- **BoarOS 支持范围与限制**：
+  - 完整支持上述四种 `msgflg` 与负/零/正 `msgtyp` 筛选；成功返回实际拷入 `mtext` 的正文字节数。
+
+### `msgsnd`
+
+- **编号与原型**：RV64 / LA64 `189`
+  ```c
+  int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg);
+  ```
+- **BoarOS 支持范围与限制**：
+  - 要求消息首部 `mtype >= 1`（否则 `-EINVAL`）且 `msgsz <= 8192`；当队列字节或条数达到 `msg_qbytes` 上限时，若设 `IPC_NOWAIT(04000)` 返回 `-EAGAIN`，否则阻塞等待或因队列被删除返 `-EIDRM`。
+
+---
+
+## System V 信号量（`190..193`）
+
+全局限制（[include/kernel/sem.h](../../include/kernel/sem.h)）：`KERNEL_SEMMNI = 32000`（数组数）、`KERNEL_SEMMSL = 32000`（单数组最大信号量数）、`KERNEL_SEMMNS = 1024000000`、`KERNEL_SEMOPM = 500`（单次最大操作数组长度）、`KERNEL_SEMVMX = 32767`。
+
+### `semget`
+
+- **编号与原型**：RV64 / LA64 `190`（实现于 [kernel/syscall/sem.c](../../kernel/syscall/sem.c) 与 [kernel/sem.c](../../kernel/sem.c)）
+  ```c
+  int semget(key_t key, int nsems, int semflg);
+  ```
+- **支持范围与限制**：
+  - 创建新信号量集时要求 `1 <= nsems <= 32000`，查找已有集时可传 `0` 但不得超过已有集合实际大小（否则 `-EINVAL`）；支持 `IPC_PRIVATE`、`IPC_CREAT`、`IPC_EXCL` 与低 9 位权限。
+
+### `semctl`
+
+- **编号与原型**：RV64 / LA64 `191`
+  ```c
+  int semctl(int semid, int semnum, int cmd, ... /* union semun arg */);
+  ```
+- **支持的 `cmd`**：
+  - 集合控制：`IPC_RMID(0)`、`IPC_SET(1)`、`IPC_STAT(2)`、`IPC_INFO(3)`、`SEM_STAT(18)`、`SEM_INFO(19)`、`SEM_STAT_ANY(20)`；
+  - 成员操作：`GETPID(11)`（返回最后修改该信号的进程 PID）、`GETVAL(12)`、`GETALL(13)`、`GETNCNT(14)`（等待增加的阻塞任务数）、`GETZCNT(15)`（等待变零的阻塞任务数）、`SETVAL(16)`（清除对应信号量 `undo` 并设置 `0..32767` 新值）、`SETALL(17)`（批量设置）。
+- **BoarOS 支持范围与限制**：
+  - 自动剥离可能混入的 `IPC_64(0x0100)` 标志；越界 `semnum` 或 `val > 32767` 返回 `-EINVAL` / `-ERANGE`。
+
+### `semtimedop`
+
+- **编号与原型**：RV64 / LA64 `192`
+  ```c
+  int semtimedop(int semid, struct sembuf *sops, size_t nsops,
+                 const struct __kernel_timespec *timeout);
+  ```
+- **参数与宏解析**：
+  - `sops`：`nsops`（`1..500`，`0` 返 `-EINVAL`，`> 500` 返 `-E2BIG`）个 `{ uint16_t sem_num; int16_t sem_op; int16_t sem_flg; }`。
+  - `sem_op`：`> 0` 增加信号值并唤醒等待者；`== 0` 等待信号值变为 `0`；`< 0` 尝试减去 `|sem_op|`，不足则阻塞（除非带有 `IPC_NOWAIT(04000)` 立即返 `-EAGAIN`）。
+  - `sem_flg`：`IPC_NOWAIT(04000)` 与 `SEM_UNDO(0x1000)`（在进程退出时按净偏移原子反向回滚，防止异常死亡导致死锁）。
+  - `timeout`（可空）：相对单调时钟超时上限（超时返 `-EAGAIN`）。
+- **BoarOS 支持范围与限制**：
+  - 整批 `sops` 原子的“全有或全无”提交；写或等零会分别校验对象读/改权限，并在集合被 `IPC_RMID` 删除时唤醒返回 `-EIDRM`。
+
+### `semop`
+
+- **编号与原型**：RV64 / LA64 `193`
+  ```c
+  int semop(int semid, struct sembuf *sops, size_t nsops);
+  ```
+- **BoarOS 支持范围与限制**：
+  - 与 `semtimedop` 完全等价于 `timeout == NULL`（无超时阻塞），共用内核实现路径。
+
+---
+
+## System V 共享内存（`194..197`）
+
+默认限制（[include/kernel/shm.h](../../include/kernel/shm.h)）：`KERNEL_SHMMIN = 1`、`KERNEL_SHMMNI = 128`（可调至 `32768`）、`KERNEL_SHMMAX = 1 GiB`、`KERNEL_SHMALL = KERNEL_SHMMAX >> 12`（支持 sysctl 调节）。
+
+### `shmget`
+
+- **编号与原型**：RV64 / LA64 `194`（实现于 [mm/shm.c](../../mm/shm.c)）
+  ```c
+  int shmget(key_t key, size_t size, int shmflg);
+  ```
+- **参数与宏解析**：
+  - `size`：字节大小（页向上对齐，`SHMMIN <= size <= SHMMAX`，否则 `-EINVAL`）。
+  - `shmflg`：`IPC_CREAT`、`IPC_EXCL`、`0777` 权限位，及可选：
+    - `SHM_HUGETLB(04000)`：使用大页后备（需 `CAP_IPC_LOCK` 或属组 `0`；大页编码位移 `SHM_HUGE_SHIFT = 26` 仅支持 `0` 或当前架构默认大页阶 `BOAROS_PAGE_SHIFT + ARCH_MMU_HUGE_ORDER`）。
+    - `SHM_NORESERVE(010000)`：跳过预先配额/内存预留记账。
+- **BoarOS 支持范围与限制**：
+  - 完整校验大小、`key` 冲突与共享内存总页上限 `SHMALL`（超限返 `-ENOSPC`）。
+
+### `shmctl`
+
+- **编号与原型**：RV64 / LA64 `195`
+  ```c
+  int shmctl(int shmid, int cmd, struct shmid_ds *buf);
+  ```
+- **支持的 `cmd`**：
+  - `IPC_RMID(0)`：立即从键表摘除，若有存活映射或附着（`nattch > 0 || attachments > 0`）则置 `SHM_DEST` 标记延迟至最后 `shmdt`/退出后释放物理对象。
+  - `IPC_SET(1)`、`IPC_STAT(2)`、`IPC_INFO(3)`、`SHM_STAT(13)`、`SHM_INFO(14)`、`SHM_STAT_ANY(15)`；
+  - `SHM_LOCK(11)`、`SHM_UNLOCK(12)`：锁定或解锁整段物理页面防止换出/计入非大页 **`RLIMIT_MEMLOCK`**（需 `CAP_IPC_LOCK` 或 `euid` 匹配属主/创建者）。
+- **BoarOS 支持范围与限制**：
+  - 原生剥离 `IPC_64(0x0100)`；非大页锁定超 `RLIMIT_MEMLOCK` 返回 `-ENOMEM`。
+
+### `shmat`
+
+- **编号与原型**：RV64 / LA64 `196`（实现于 [mm/shm.c](../../mm/shm.c) 与 [mm/mm.c](../../mm/mm.c) 第 5332 行）
+  ```c
+  void *shmat(int shmid, const void *shmaddr, int shmflg);
+  ```
+- **参数与宏解析**：
+  - `shmaddr`：若传 `NULL` 由内核自动挑选未映射虚址区间；否则结合 `SHM_RND` 向下对齐到 `SHMLBA`。
+  - `shmflg`：`SHM_RDONLY(010000)`（只读映射）、`SHM_RND(020000)`（将 `shmaddr` 向下圆整）、`SHM_REMAP(040000)`（允许原子覆盖 `shmaddr` 起原有映射，不可传 `NULL`）、`SHM_EXEC(0100000)`（授予 `PROT_EXEC`）。
+- **BoarOS 支持范围与限制**：
+  - 按 `SHM_RDONLY` 决定需求是 `MAY_READ` 还是 `MAY_READ | MAY_WRITE`（无权限返 `-EACCES`）；地址冲突且未传 `SHM_REMAP` 或未对齐返回 `-EINVAL`。
+
+### `shmdt`
+
+- **编号与原型**：RV64 / LA64 `197`
+  ```c
+  int shmdt(const void *shmaddr);
+  ```
+- **BoarOS 支持范围与限制**：
+  - `shmaddr` 必须页对齐（否则 `-EINVAL`）且精确命中当前进程已附着的某段 SysV 共享内存；成功解除整个段在进程内的映射并递减 `nattch`（若此前标记了 `IPC_RMID` 且归零则回收对象）。

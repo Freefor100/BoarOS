@@ -1,151 +1,170 @@
 # 通信端点与报文传输
 
-[系统调用总表](../syscalls.md)
-
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
-
-实现与验证入口见[子系统说明](../modules/kernel-network.md)。该子系统的一项专题测试可用 `make test-socket-protocol-host` 运行。
-
-## socket
-
-`syscall(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)`
-
-原始参数依次为 `int domain, int type, int protocol`。
-
-创建 IPv4 字节流套接字。domain 选择地址族，type 选择套接字类型和描述符标志，协议号 0 使用该组合的默认协议。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L283) · [Linux socket(2)](https://man7.org/linux/man-pages/man2/socket.2.html)
-
-## socketpair
-
-`syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, sv)`
-
-原始参数依次为 `int domain, int type, int protocol, int sv[2]`。
-
-建立一对已经连接的本地字节流套接字，按顺序把两个描述符写入 int sv[2]。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L288) · [Linux socketpair(2)](https://man7.org/linux/man-pages/man2/socketpair.2.html)
-
-## bind
-
-`syscall(SYS_bind, sockfd, addr, addrlen)`
-
-原始参数为 `int, struct sockaddr *, int`。
-
-把本地地址绑定到套接字。addr 指向与该地址族相符的地址结构，addrlen 为结构实际字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L293) · [Linux bind(2)](https://man7.org/linux/man-pages/man2/bind.2.html)
-
-## listen
-
-`syscall(SYS_listen, sockfd, backlog)`
-
-原始参数为 `int, int`。
-
-把面向连接的套接字转换为监听对象，backlog 是待接纳连接的队列请求上限。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux listen(2)](https://man7.org/linux/man-pages/man2/listen.2.html)
-
-## accept
-
-`syscall(SYS_accept, sockfd, addr, &addrlen)`
-
-原始参数为 `int, struct sockaddr *, int *`。
-
-从监听套接字接纳一个连接，返回新的描述符。addr 接收对端地址，addrlen 为输入容量及输出实际长度。地址可省略。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux accept(2)](https://man7.org/linux/man-pages/man2/accept.2.html)
-
-## connect
-
-`syscall(SYS_connect, sockfd, addr, addrlen)`
-
-原始参数为 `int, struct sockaddr *, int`。
-
-连接到 addr 指定的对端，addrlen 为地址字节数。非阻塞 TCP 正在建立连接时可返回 EINPROGRESS，完成后通过套接字状态查询结果。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux connect(2)](https://man7.org/linux/man-pages/man2/connect.2.html)
-
-## getsockname
-
-`syscall(SYS_getsockname, sockfd, addr, &addrlen)`
-
-原始参数为 `int, struct sockaddr *, int *`。
-
-取得套接字的本地地址，addrlen 先给出 addr 的容量，再接收实际长度。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux getsockname(2)](https://man7.org/linux/man-pages/man2/getsockname.2.html)
-
-## getpeername
-
-`syscall(SYS_getpeername, sockfd, addr, &addrlen)`
-
-原始参数为 `int, struct sockaddr *, int *`。
-
-取得已连接套接字的对端地址，缓冲区容量和实际长度通过 addrlen 传递。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux getpeername(2)](https://man7.org/linux/man-pages/man2/getpeername.2.html)
-
-## sendto
-
-`syscall(SYS_sendto, sockfd, buf, len, MSG_DONTWAIT, dest_addr, addrlen)`
-
-原始参数为 `int, void *, size_t, unsigned, struct sockaddr *, int`。
-
-从 buf 发送最多 len 字节。MSG_DONTWAIT 让本次操作以非阻塞方式执行，dest_addr 和 addrlen 为显式目的地址。已连接套接字可按类型省略地址。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux sendto(2)](https://man7.org/linux/man-pages/man2/sendto.2.html)
-
-## recvfrom
-
-`syscall(SYS_recvfrom, sockfd, buf, len, MSG_DONTWAIT, src_addr, &addrlen)`
-
-原始参数为 `int, void *, size_t, unsigned, struct sockaddr *, int *`。
-
-收取最多 len 字节到 buf。src_addr 可接收来源地址，addrlen 是地址容量及实际长度。MSG_DONTWAIT 让空队列立即返回相应错误。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux recvfrom(2)](https://man7.org/linux/man-pages/man2/recvfrom.2.html)
-
-## setsockopt
-
-`syscall(SYS_setsockopt, sockfd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled))`
-
-原始参数为 `int fd, int level, int optname, char *optval, int optlen`。
-
-设置套接字选项。本例发送 int 类型的 enabled，选择本地地址复用。`level` 与 `optname` 共同决定数值类型、单位和适用套接字。BoarOS 的选项范围见[套接字参数表](../modules/kernel-network.md#套接字系统调用与参数范围)。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux setsockopt(2)](https://man7.org/linux/man-pages/man2/setsockopt.2.html)
-
-## getsockopt
-
-`syscall(SYS_getsockopt, sockfd, SOL_SOCKET, SO_ERROR, &error, &size)`
-
-原始参数为 `int fd, int level, int optname, char *optval, int *optlen`。
-
-读取套接字选项。本例取得并清除待报告的套接字错误，error 是 int 输出，size 先给容量再接收实际字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux getsockopt(2)](https://man7.org/linux/man-pages/man2/getsockopt.2.html)
-
-## shutdown
-
-`syscall(SYS_shutdown, sockfd, SHUT_WR)`
-
-原始参数为 `int, int`。
-
-关闭连接的发送方向。SHUT_RD 选择接收方向，SHUT_RDWR 选择两者，套接字描述符仍由 close 释放。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux shutdown(2)](https://man7.org/linux/man-pages/man2/shutdown.2.html)
-
-## sendmsg
-
-`syscall(SYS_sendmsg, sockfd, &msg, MSG_NOSIGNAL)`
-
-原始参数为 `int fd, struct msghdr *msg, unsigned flags`。
-
-`msg` 是用户态 `struct msghdr`。`msg_iov` 指向数据向量，`msg_iovlen` 是元素数。`msg_name` 和 `msg_namelen` 提供可选目的地址及字节数。`msg_control` 和 `msg_controllen` 提供控制区和容量。BoarOS 的本地域套接字支持描述符与凭据传递。MSG_NOSIGNAL 抑制本次断管信号，调用仍返回写入错误或实际字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L298) · [Linux sendmsg(2)](https://man7.org/linux/man-pages/man2/sendmsg.2.html)
-
-## recvmsg
-
-`syscall(SYS_recvmsg, sockfd, &msg, MSG_CMSG_CLOEXEC)`
-
-原始参数为 `int fd, struct msghdr *msg, unsigned flags`。
-
-`msg` 为输入输出结构。调用者提供数据向量、来源地址及控制区缓冲，内核写回地址和控制区长度以及 `msg_flags`。本机 IPv4 UDP 可用 `MSG_ERRQUEUE` 读取错误队列。MSG_CMSG_CLOEXEC 使接收到的文件描述符带执行关闭标志。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L298) · [Linux recvmsg(2)](https://man7.org/linux/man-pages/man2/recvmsg.2.html)
-
-## accept4
-
-`syscall(SYS_accept4, sockfd, addr, &addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC)`
-
-原始参数为 `int, struct sockaddr *, int *, int`。
-
-接纳连接并设置新描述符状态。SOCK_NONBLOCK 设置非阻塞，SOCK_CLOEXEC 设置执行关闭，地址参数与 accept 相同。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L303) · [Linux accept4(2)](https://man7.org/linux/man-pages/man2/accept4.2.html)
-
-## recvmmsg
-
-`syscall(SYS_recvmmsg, sockfd, messages, vlen, MSG_DONTWAIT, NULL)`
-
-原始参数为 `int fd, struct mmsghdr *msg, unsigned int vlen, unsigned flags, struct __kernel_timespec *timeout`。
-
-批量接收最多 vlen 条消息，messages 为 mmsghdr 数组。每个 msg_len 接收字节数，系统调用返回完成条数，最后一槽可指向超时结构。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L233) · [Linux recvmmsg(2)](https://man7.org/linux/man-pages/man2/recvmmsg.2.html)
-
-## sendmmsg
-
-`syscall(SYS_sendmmsg, sockfd, messages, vlen, MSG_DONTWAIT)`
-
-原始参数为 `int fd, struct mmsghdr *msg, unsigned int vlen, unsigned flags`。
-
-批量发送 mmsghdr 数组中的最多 vlen 条消息，成功接纳条目逐条写回 msg_len，返回完成条数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L233) · [Linux sendmmsg(2)](https://man7.org/linux/man-pages/man2/sendmmsg.2.html)
+本页说明 BoarOS 在套接字网络、Unix 域通信、Netlink 路由管理与分组环形抓取方面的 18 个系统调用。底层传输栈与过滤机制见 [网络模块文档](../modules/kernel-network.md) 与 [net/rtnetlink.h](../../net/rtnetlink.h)。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
+
+### 全局协议族、标志与控制消息范围
+
+- **支持地址族**（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 26–47、737–789 行，其余族返 `-EAFNOSUPPORT`）：
+  - `AF_UNIX(1)`：`SOCK_STREAM(1)`、`DGRAM(2)`、`SEQPACKET(5)`（`protocol = 0` 或 `1`；支持路径/抽象名/自动绑定）。
+  - `AF_INET(2)`：`STREAM`（TCP）、`DGRAM`（UDP）、`RAW(3)`（**仅支持 `IPPROTO_ICMP(1)`** 且需 `CAP_NET_RAW`）。
+  - `AF_INET6(10)`：`STREAM`（TCP）、`DGRAM`（UDP）；**不支持 `AF_INET6` `SOCK_RAW`**。
+  - `AF_NETLINK(16)`：`RAW`/`DGRAM` 且 `protocol == 0`（**仅 `NETLINK_ROUTE`**，`bind` 多播组 `!= 0` 返 `-EOPNOTSUPP`）。
+  - `AF_PACKET(17)`：`RAW`/`DGRAM`（需 `CAP_NET_RAW`），支持 v3 捕获环与 `mmap`（`connect`/`listen`/`accept`/`getpeername`/`shutdown` 返 `-EOPNOTSUPP`）。
+- **传输标志（`msg_flags`）**：支持 `MSG_DONTWAIT(0x40)`、`MSG_NOSIGNAL(0x4000)`、`MSG_PEEK(0x2)`、`MSG_TRUNC(0x20)`、`MSG_CMSG_CLOEXEC(0x40000000)`、`MSG_CTRUNC(0x8)`、`MSG_MORE(0x8000)`（UDP/TCP/`SEQPACKET`/IPv4 RAW）、`MSG_EOR(0x80)`（`SEQPACKET` 与 `sendmmsg`）、`MSG_WAITALL(0x100)`（TCP/`SEQPACKET`/`NETLINK`）、`MSG_ERRQUEUE(0x2000)`（仅 IPv4 UDP）与 `MSG_WAITFORONE(0x10000)`（`recvmmsg`）；**不支持 `MSG_OOB(0x1)`**（TCP 接收返 `-EINVAL`/`-ENOTCONN`，其余协议返 `-EOPNOTSUPP`）。
+
+---
+
+## `socket`
+
+- **编号与原型**：RV64 / LA64 `198`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 791–822 行）
+  ```c
+  int socket(int domain, int type, int protocol);
+  /* 原始陷入示例 */
+  long fd = syscall(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+  ```
+- **参数与支持范围**：`type` 低位指定语义类型，高位可按位组合 `SOCK_NONBLOCK(00004000)` 与 `SOCK_CLOEXEC(02000000)`（其它高位 `-EINVAL`）。按上方地址族支持范围创建未连接套接字描述符，未实现类型/协议分别返回 `-EAFNOSUPPORT`、`-ESOCKTNOSUPPORT` 或 `-EPROTONOSUPPORT`。
+
+## `socketpair`
+
+- **编号与原型**：RV64 / LA64 `199`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 824–863 行与 [fs/files/socket.c](../../fs/files/socket.c) 第 201–288 行）
+  ```c
+  int socketpair(int domain, int type, int protocol, int sv[2]);
+  ```
+- **参数与限制**：创建已相互连接的匿名双向套接字对写入 `sv[2]`。**仅支持 `AF_UNIX(1)`** 下的 `SOCK_STREAM`、`SOCK_DGRAM`、`SOCK_SEQPACKET` 与 `NONBLOCK`/`CLOEXEC`；其余合法地址族均返回 **`-EOPNOTSUPP`**。
+
+## `bind`
+
+- **编号与原型**：RV64 / LA64 `200`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 865–899 行）
+  ```c
+  int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+  ```
+- **支持范围与限制**：`addrlen` 限 `0..128`（最小要求：`UNIX>=2`、`INET>=16`、`INET6>=24`、`NETLINK>=12`、`PACKET>=20`）；`AF_NETLINK` 多播组 `groups != 0` 返回 `-EOPNOTSUPP`。
+
+## `listen`
+
+- **编号与原型**：RV64 / LA64 `201`（[net/socket.c](../../net/socket.c) 第 4919–4948 行）
+  ```c
+  int listen(int sockfd, int backlog);
+  ```
+- **支持范围与限制**：仅适用于 `SOCK_STREAM`/`SOCK_SEQPACKET`（其余 `-EOPNOTSUPP`）；`backlog` 在 `AF_UNIX` 钳位于 `[0, 4096]`，在 lwIP TCP 钳位于 `[1, 255]`。
+
+## `accept`
+
+- **编号与原型**：RV64 / LA64 `202`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1455–1466 行）
+  ```c
+  int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+  ```
+- **支持范围与限制**：从监听套接字连接队列提取首个已完成连接并返回新套接字描述符（等价 `accept4(..., 0)`）；`addr` 与 `addrlen` 均允许同时为 `NULL`。
+
+## `connect`
+
+- **编号与原型**：RV64 / LA64 `203`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1392–1405 行）
+  ```c
+  int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+  ```
+- **支持范围与限制**：为流/顺序包套接字建立连接，为数据报设置默认目标；`AF_INET` 下连接 `0.0.0.0` 自动映射为 `127.0.0.1`；非阻塞模式支持返回 `-EINPROGRESS`。
+
+## `getsockname`
+
+- **编号与原型**：RV64 / LA64 `204`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1384–1391 行）
+  ```c
+  int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+  ```
+- **支持范围与限制**：输出套接字本地绑定地址；若提供缓冲区小于真实长度则按容量拷贝前缀但在 `*addrlen` 写回实际完整长度。
+
+## `getpeername`
+
+- **编号与原型**：RV64 / LA64 `205`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1385–1391 行）
+  ```c
+  int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+  ```
+- **支持范围与限制**：查询已连接对端协议地址（未连接返回 `-ENOTCONN`；`AF_PACKET` 返回 `-EOPNOTSUPP`）。
+
+## `sendto`
+
+- **编号与原型**：RV64 / LA64 `206`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1406–1447 行）
+  ```c
+  ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
+                 const struct sockaddr *dest_addr, socklen_t addrlen);
+  ```
+- **支持范围与限制**：向 `dest_addr`（或已连接的默认对端，此时传 `NULL`）发送最多 `len` 字节数据，`flags` 遵循页首传输标志规则。
+
+## `recvfrom`
+
+- **编号与原型**：RV64 / LA64 `207`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1295–1358、1480–1497 行）
+  ```c
+  ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
+                   struct sockaddr *src_addr, socklen_t *addrlen);
+  ```
+- **支持范围与限制**：收取数据并可选写回对端源地址；支持 `MSG_PEEK`、`MSG_TRUNC`、`MSG_DONTWAIT`、`MSG_WAITALL` 与 `MSG_ERRQUEUE`（仅 IPv4 UDP）；不支持 `MSG_OOB`。
+
+## `setsockopt`
+
+- **编号与原型**：RV64 / LA64 `208`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 305–723 行）
+  ```c
+  int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
+  ```
+- **支持的协议层与可写选项**：
+  - `SOL_SOCKET(1)`：`SO_REUSEADDR(2)`、`BROADCAST(6)`、`SNDBUF(7)`、`RCVBUF(8)`（写入加倍，非强设上限非网 4 MiB / TCP 256 KiB / UDP 收 212992B / 其他 INET 发 32768B）、`KEEPALIVE(9)`、`OOBINLINE(10)`、`REUSEPORT(15)`、`PASSCRED(16)`、`RCVTIMEO(20)`、`SNDTIMEO(21)`、`BINDTODEVICE(25)`、`ATTACH_FILTER(26，cBPF <= 4096)`、`DETACH_FILTER(27)`、`SNDBUFFORCE(32)`/`RCVBUFFORCE(33)`（需 `CAP_NET_ADMIN`）、`LOCK_FILTER(44)`、`ATTACH_BPF(50，eBPF)`。
+  - `SOL_IP(0)`：`IP_TTL(2)`、`HDRINCL(3，RAW)`、`PKTINFO(8)`、`MTU_DISCOVER(10)`、`RECVERR(11，UDP)`、`RECVTTL(12)`、`MULTICAST_IF(32)`、`MULTICAST_TTL(33)`、`MULTICAST_LOOP(34)`、`ADD/DROP_MEMBERSHIP(35/36)`、`MCAST_JOIN/LEAVE_GROUP(42/45)`、`MULTICAST_ALL(49)`。
+  - `IPPROTO_TCP(6)`：`TCP_NODELAY(1)`、`MAXSEG(2)`、`CORK(3)`、`KEEPIDLE(4)`、`KEEPINTVL(5)`、`KEEPCNT(6)`。
+  - `IPPROTO_IPV6(41)`：`IPV6_MULTICAST_IF(17)`、`HOPS(18)`、`LOOP(19)`、`ADD/DROP_MEMBERSHIP(20/21)`、`V6ONLY(26)`、`MULTICAST_ALL(29)`。
+  - `SOL_PACKET(263)`：`PACKET_RX_RING(5，需 TPACKET_V3)`、`VERSION(10)`、`RESERVE(12)`。
+  - 其余选项返 `-ENOPROTOOPT`。
+
+## `getsockopt`
+
+- **编号与原型**：RV64 / LA64 `209`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 610–723 行）
+  ```c
+  int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
+  ```
+- **支持的查询选项**：覆盖上述全部可写选项外，另支持只读查询 **`SO_TYPE(3)`、`SO_ERROR(4，读后清零)`、`SO_PEERCRED(17，12B)`、`SO_ACCEPTCONN(30)`、`IP_MTU(14)`、`TCP_INFO(11，232 字节)`、`PACKET_STATISTICS(6，读后清零)` 与 `PACKET_HDRLEN(11)`**。其它层或未知选项返 `-ENOPROTOOPT`（TCP 查询外层选项返 `-EOPNOTSUPP`）。
+
+## `shutdown`
+
+- **编号与原型**：RV64 / LA64 `210`（[net/socket.c](../../net/socket.c) 第 8096–8136 行）
+  ```c
+  int shutdown(int sockfd, int how);
+  ```
+- **支持范围与限制**：`how` 仅允许 `SHUT_RD(0)`（关闭接收）、`SHUT_WR(1)`（关闭发送/TCP 发 FIN）或 `SHUT_RDWR(2)`（双向半关闭），否则 `-EINVAL`。未连接的 INET 套接字返回 `-ENOTCONN`；`AF_NETLINK`/`AF_PACKET` 返回 `-EOPNOTSUPP`。
+
+## `sendmsg`
+
+- **编号与原型**：RV64 / LA64 `211`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1036–1200 行与 [kernel/syscall/socket_control.c](../../kernel/syscall/socket_control.c)）
+  ```c
+  ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags);
+  ```
+- **支持范围与限制**：向量上限 `1024`，控制区 `< 128 KiB`。支持 `AF_UNIX` 随附 `SCM_RIGHTS(1)`（最多 `253` 个 FD）与 `SCM_CREDENTIALS(2)`、`AF_INET` 随附 `IP_PKTINFO(8)` 及 TCP 对有效 `SOL_SOCKET` 控制头的兼容验证；不支持其它控制消息返 `-EINVAL`/`-EOPNOTSUPP`。
+
+## `recvmsg`
+
+- **编号与原型**：RV64 / LA64 `212`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1036–1200 行与 [kernel/syscall/socket_control.c](../../kernel/syscall/socket_control.c)）
+  ```c
+  ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
+  ```
+- **支持范围与限制**：收包并填充辅助消息：支持 `AF_UNIX` 接收 `SCM_RIGHTS`（受 `MSG_CMSG_CLOEXEC` 置位控制）及 `SCM_CREDENTIALS`（`SO_PASSCRED`）、IPv4 接收 `IP_PKTINFO(8)` / `IP_TTL(2)` / `IP_RECVERR(11)`（在 `MSG_ERRQUEUE` 下出队）及截断标记 `MSG_CTRUNC(0x8)`。
+
+## `accept4`
+
+- **编号与原型**：RV64 / LA64 `242`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 118–124、1456–1466 行）
+  ```c
+  int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
+  ```
+- **支持范围与限制**：接纳连接并在安装新描述符时原子设置 `SOCK_NONBLOCK(00004000)` 与/或 `SOCK_CLOEXEC(02000000)`（其它位返 `-EINVAL`）。
+
+## `recvmmsg`
+
+- **编号与原型**：RV64 / LA64 `243`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1202–1293 行）
+  ```c
+  int recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen,
+               int flags, struct __kernel_timespec *timeout);
+  ```
+- **支持范围与限制**：批量收取至多 `vlen` 条消息并写回各 `msg_len`；支持 `MSG_WAITFORONE(0x10000)`（首条收取成功后续消息自动转非阻塞）与相对单调 `timeout`（可传 `NULL`）。
+
+## `sendmmsg`
+
+- **编号与原型**：RV64 / LA64 `269`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1202–1293 行）
+  ```c
+  int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags);
+  ```
+- **支持范围与限制**：`vlen` 上限截断为 `1024`，逐条发送并回填已发送长度到每项 `msg_len`，返回成功发出条数。

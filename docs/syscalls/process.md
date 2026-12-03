@@ -1,404 +1,408 @@
 # 进程、线程与调度
 
-[系统调用总表](../syscalls.md)
+本页说明 BoarOS 在进程与线程创建、程序映像加载、等待回收、会话/进程组、CPU 亲和性与调度策略（含 `SCHED_DEADLINE`）、资源限额、`prctl`、`ptrace`、`kcmp` 与 `pidfd` 方面的 **49 个**系统调用。
 
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
+其中 **`getrlimit(163)` 与 `setrlimit(164)` 仅存在于 RV64**（LA64 原生 ABI 统一改用 `prlimit64(261)`）；**`clone(220)` 在两个架构的末尾两个参数顺序互换且与标准 C 库回调式 `clone(fn, stack, flags, arg, ...)` 签名完全不同**；`getpid(172)`/`getppid(173)`/`gettid(178)`/`prctl(167)` 接入陷入快路径。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。详见 [调度模块](../modules/kernel-scheduler.md)、[程序加载](../modules/kernel-exec.md) 与 [Ptrace 模块](../modules/kernel-ptrace.md)。
 
-实现与验证入口见[子系统说明](../modules/kernel-scheduler.md)。该子系统的一项专题测试可用 `make test-waitid-abi-riscv` 运行。
+---
 
-## ioprio_set
+## `ioprio_set`
 
-`syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, who, ioprio)`
+- **编号与原型**：RV64 / LA64 `30`（[kernel/sched/ioprio.c](../../kernel/sched/ioprio.c) 第 112–175 行）
+  ```c
+  /* 无标准 C 库包装，需经 syscall(2) 调用 */
+  long ret = syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid, ioprio);
+  ```
+- **参数与支持范围**：`which` 支持 `IOPRIO_WHO_PROCESS(1)`、`PGRP(2)`、`USER(3)`；`ioprio` 高 3 位类别支持 `NONE(0)`、`RT(1，需 CAP_SYS_ADMIN 或 CAP_SYS_NICE)`、`BE(2)`、`IDLE(3)`，低 13 位级别 `0..7`（`NONE` 下须为 `0`）。跨凭据操作无 `CAP_SYS_NICE` 返 `-EPERM`。
 
-原始参数为 `int which, int who, int ioprio`。
+## `ioprio_get`
 
-设置目标的输入输出优先级。which 选择进程、进程组或用户，who 为目标或 0，ioprio 编码类别和级别。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L250) · [Linux ioprio_set(2)](https://man7.org/linux/man-pages/man2/ioprio_set.2.html)
+- **编号与原型**：RV64 / LA64 `31`（[kernel/sched/ioprio.c](../../kernel/sched/ioprio.c)）
+  ```c
+  long ioprio = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, pid);
+  ```
+- **支持范围**：返回匹配进程、进程组或用户范围内任务的最高 I/O 调度优先级编码值。
 
-## ioprio_get
+## `vhangup`
 
-`syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, who)`
+- **编号与原型**：RV64 / LA64 `58`（[fs/tty.c](../../fs/tty.c) 第 854–891 行）
+  ```c
+  int vhangup(void);
+  ```
+- **支持范围与限制**：需 **`CAP_SYS_TTY_CONFIG`**（`-EPERM`）；刷新控制终端世代并唤醒异步等待者，解绑会话终端并向会话首进程投递 `SIGHUP` 与 `SIGCONT`。
 
-原始参数为 `int which, int who`。
+## `acct`
 
-查询目标的输入输出优先级，返回编码后的类别和级别。which 及 who 的选择与设置接口相同。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L250) · [Linux ioprio_get(2)](https://man7.org/linux/man-pages/man2/ioprio_get.2.html)
+- **编号与原型**：RV64 / LA64 `89`（[kernel/sched/process_acct.c](../../kernel/sched/process_acct.c) 第 248–294 行）
+  ```c
+  int acct(const char *filename);
+  ```
+- **支持范围与限制**：需 **`CAP_SYS_PACCT`**（`-EPERM`）；传路径则面向当前活动 PID 命名空间启用写向该文件的 `acct_v3`（64 字节）进程退出记账，传 `NULL` 关闭记账。
 
-## vhangup
+## `personality`
 
-`syscall(SYS_vhangup)`
+- **编号与原型**：RV64 / LA64 `92`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 129–145 行与 [include/kernel/personality.h](../../include/kernel/personality.h) 第 5–13 行）
+  ```c
+  int personality(unsigned long persona);
+  ```
+- **支持与不支持范围**：传 `0xffffffff` 只读查询当前人格；设置仅支持 `UNAME26(0x20000)`、`ADDR_NO_RANDOMIZE(0x40000)`、`READ_IMPLIES_EXEC(0x400000)` 与 `STICKY_TIMEOUTS(0x4000000)`（在 set-ID `execve` 时自动清除 `ADDR_NO_RANDOMIZE | READ_IMPLIES_EXEC`）。其它未知标志或旧执行域（`PER_LINUX32` 等）返回 **`-EOPNOTSUPP`**。
 
-该入口只接收调用编号。
+## `exit`
 
-使当前控制终端进入挂断状态，使旧终端引用观察到挂断。调用者需具备 CAP_SYS_TTY_CONFIG。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L515) · [Linux vhangup(2)](https://man7.org/linux/man-pages/man2/vhangup.2.html)
+- **编号与原型**：RV64 / LA64 `93`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 640–647 行）
+  ```c
+  _Noreturn void _exit_thread(int status);
+  ```
+- **支持范围**：仅结束调用线程本身（低 8 位状态码 `status & 0xff`），同组其余线程继续运行；触发 `robust_list` 清理与 `clear_child_tid` 唤醒。
 
-## acct
+## `exit_group`
 
-`syscall(SYS_acct, path)`
+- **编号与原型**：RV64 / LA64 `94`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 640–647 行）
+  ```c
+  _Noreturn void exit_group(int status);
+  ```
+- **支持范围**：终止整个线程组全部成员，保存 `status & 0xff` 供父进程等待读取并递送 `SIGCHLD`。
 
-原始参数为 `const char *name`。
+## `waitid`
 
-启用进程退出记账并写入 path 所指的文件，传空指针关闭记账。调用者需具备 CAP_SYS_PACCT。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L414) · [Linux acct(2)](https://man7.org/linux/man-pages/man2/acct.2.html)
+- **编号与原型**：RV64 / LA64 `95`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 63–84、1744–1872 行）
+  ```c
+  int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options,
+             ... /* struct rusage *rusage */);
+  ```
+- **支持范围**：`idtype` 支持 `P_ALL(0)`、`P_PID(1)`、`P_PGID(2)`、`P_PIDFD(3)`；`options` 须含 `WEXITED(4)`、`WSTOPPED(2)`、`WCONTINUED(8)` 至少其一，并支持 `WNOHANG(1)`、`WNOWAIT(0x01000000)`、`__WNOTHREAD`、`__WALL`、`__WCLONE`。配合非阻塞 `pidfd` 无结果返 `-EAGAIN`。
 
-## personality
+## `set_tid_address`
 
-`syscall(SYS_personality, 0xffffffffUL)`
+- **编号与原型**：RV64 / LA64 `96`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 240–254 行）
+  ```c
+  pid_t set_tid_address(int *tidptr);
+  ```
+- **支持范围**：登记 `clear_child_tid` 并返回当前活动 PID 命名空间 TID；线程退出时若内存地址空间仍有他线程共享，自动向 `*tidptr` 写入 `0` 并 `futex` 唤醒 1 个等待者。
 
-原始参数为 `unsigned int personality`。
+## `ptrace`
 
-查询当前进程执行人格。传入实际 personality 值时更新执行域与支持的兼容标志，返回旧值。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L606) · [Linux personality(2)](https://man7.org/linux/man-pages/man2/personality.2.html)
+- **编号与原型**：RV64 / LA64 `117`（[kernel/sched/ptrace.c](../../kernel/sched/ptrace.c)、[arch/riscv/ptrace.c](../../arch/riscv/ptrace.c)、[arch/loongarch/ptrace.c](../../arch/loongarch/ptrace.c)）
+  ```c
+  long ptrace(enum __ptrace_request request, pid_t pid, void *addr, void *data);
+  ```
+- **支持与不支持**：支持 `TRACEME(0)`、`PEEKTEXT/DATA(1/2)`、`POKETEXT/DATA(4/5)`、`PEEKUSER/POKEUSER(3/6，**仅 LA64 支持 `index <= 34`，RV64 固定返 `-EIO`**)`、`CONT(7)`、`KILL(8)`、`ATTACH(16)`、`DETACH(17)`、`SYSCALL(24)`、`SETOPTIONS(0x4200，支持 EXITKILL 与全部 8 项 0xff 跟踪事件位)`、`GETEVENTMSG(0x4201)`、`GET/SETSIGINFO(0x4202/4203)`、`GET/SETREGSET(0x4204/4205，RV64 支持 GPR/FP/Vector，LA64 支持 GPR/FP)`、`SEIZE(0x4206)`、`INTERRUPT(0x4207)`、`LISTEN(0x4208)`、`GET/SETSIGMASK(0x420a/420b)` 与 `GET_SYSCALL_INFO(0x420e)`。**不支持 `SINGLESTEP(9)`、`SYSEMU(31/32)` 等，返回 `-EIO`**。
 
-## exit
+## `sched_setparam`
 
-`syscall(SYS_exit, status)`
+- **编号与原型**：RV64 / LA64 `118`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c) 与 [kernel/sched/policy.c](../../kernel/sched/policy.c)）
+  ```c
+  int sched_setparam(pid_t pid, const struct sched_param *param);
+  ```
+- **支持范围**：保持当前调度策略不变，更新目标线程实时静态优先级（`FIFO/RR` 为 `1..99`；公平/Idle/Batch 须为 `0`；`SCHED_DEADLINE` 禁设 `-EINVAL`）。
 
-原始参数为 `int error_code`。
+## `sched_setscheduler`
 
-结束当前线程。status 的低八位用于进程终止状态，正常执行时调用无返回。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L640) · [Linux exit(2)](https://man7.org/linux/man-pages/man2/exit.2.html)
+- **编号与原型**：RV64 / LA64 `119`（[kernel/sched/policy.c](../../kernel/sched/policy.c) 第 52–54 行）
+  ```c
+  int sched_setscheduler(pid_t pid, int policy, const struct sched_param *param);
+  ```
+- **支持与不支持**：支持 **`SCHED_OTHER(0)`、`SCHED_FIFO(1)`、`SCHED_RR(2)`、`SCHED_BATCH(3)`、`SCHED_IDLE(5)`** 及 **`SCHED_RESET_ON_FORK(0x40000000)`**（实时策略需 `CAP_SYS_NICE` 或 `RLIMIT_RTPRIO`）。**不支持 `SCHED_DEADLINE(6)` 与 `SCHED_EXT(7)`（返 `-EINVAL`；前者请使用 `sched_setattr`）**。
 
-## exit_group
+## `sched_getscheduler`
+
+- **编号与原型**：RV64 / LA64 `120`
+  ```c
+  int sched_getscheduler(pid_t pid);
+  ```
+- **支持范围**：返回目标线程（`pid == 0` 自身）当前调度策略编号及 `SCHED_RESET_ON_FORK` 标志位。
 
-`syscall(SYS_exit_group, status)`
+## `sched_getparam`
+
+- **编号与原型**：RV64 / LA64 `121`
+  ```c
+  int sched_getparam(pid_t pid, struct sched_param *param);
+  ```
+- **支持范围**：向 `param` 输出目标线程当前静态实时优先级（普通策略为 `0`）。
 
-原始参数为 `int error_code`。
+## `sched_setaffinity`
+
+- **编号与原型**：RV64 / LA64 `122`
+  ```c
+  int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t *mask);
+  ```
+- **支持范围**：用 64 位处理器掩码限制线程可运行核集合（与在线核掩码取交集，非空方有效，否则 `-EINVAL`）。
 
-结束整个线程组。status 的低八位作为可等待的退出值，正常执行时调用无返回。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L640) · [Linux exit_group(2)](https://man7.org/linux/man-pages/man2/exit_group.2.html)
+## `sched_getaffinity`
+
+- **编号与原型**：RV64 / LA64 `123`
+  ```c
+  int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask);
+  ```
+- **支持范围**：要求 `cpusetsize >= 8` 且为 8 字节倍数，写入有效在线掩码并返回写入字节数 `8`。
 
-## waitid
+## `sched_yield`
+
+- **编号与原型**：RV64 / LA64 `124`
+  ```c
+  int sched_yield(void);
+  ```
+- **支持范围**：当前线程主动让出本时间片并触发调度重排。
 
-`syscall(SYS_waitid, P_PID, child, &info, WEXITED, &usage)`
+## `sched_get_priority_max`
+
+- **编号与原型**：RV64 / LA64 `125`
+  ```c
+  int sched_get_priority_max(int policy);
+  ```
+- **支持范围**：`SCHED_FIFO(1)` / `SCHED_RR(2)` 返回 `99`；`OTHER(0)`/`BATCH(3)`/`IDLE(5)`/`DEADLINE(6)`/`EXT(7)` 返回 `0`；其它值返 `-EINVAL`。
 
-原始参数为 `int which, pid_t pid, struct siginfo *infop, int options, struct rusage *ru`。
+## `sched_get_priority_min`
+
+- **编号与原型**：RV64 / LA64 `126`
+  ```c
+  int sched_get_priority_min(int policy);
+  ```
+- **支持范围**：`SCHED_FIFO(1)` / `SCHED_RR(2)` 返回 `1`；其余支持策略返回 `0`；无效值返 `-EINVAL`。
 
-按 idtype 和 id 选择子任务。WEXITED 请求退出事件，info 接收信号信息，原始调用第五槽可接收 struct rusage。WNOWAIT 保留事件供以后回收。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L835) · [Linux waitid(2)](https://man7.org/linux/man-pages/man2/waitid.2.html)
+## `sched_rr_get_interval`
+
+- **编号与原型**：RV64 / LA64 `127`
+  ```c
+  int sched_rr_get_interval(pid_t pid, struct __kernel_timespec *tp);
+  ```
+- **支持范围**：`FIFO`/`DEADLINE` 返回 `0`；`RR` 返回当前轮转时间片（默认 `100ms`，受 `/proc/sys/kernel/sched_rr_timeslice_ms` 控制）；公平类策略返回 `10ms`。
 
-## set_tid_address
+## `restart_syscall`
+
+- **编号与原型**：RV64 / LA64 `128`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 489–540 行）
+  ```c
+  long restart_syscall(void);
+  ```
+- **支持范围**：由内核信号返回机制自动路由至之前被中断的可重启调用（覆盖 `futex` 限时等待、`nanosleep`/`clock_nanosleep` 与 CPU 时钟睡眠）；无待续记录时返回 `-ENOSYS`。
 
-`syscall(SYS_set_tid_address, tidptr)`
+## `setpriority`
+
+- **编号与原型**：RV64 / LA64 `140`
+  ```c
+  int setpriority(int which, id_t who, int prio);
+  ```
+- **支持范围**：`which` 支持 `PRIO_PROCESS(0)`、`PRIO_PGRP(1)` 与 `PRIO_USER(2)`；`prio` 截断到 `[-20, 19]`（提升优先或操作跨用户目标受 `CAP_SYS_NICE` / `RLIMIT_NICE` 检验）。
 
-原始参数为 `int *tidptr`。
+## `getpriority`
+
+- **编号与原型**：RV64 / LA64 `141`
+  ```c
+  int getpriority(int which, id_t who);
+  ```
+- **支持范围**：返回范围内匹配任务的最高优先级偏置值 `20 - nice`（范围 `1..40`，`40` 对应 nice `-20`）。
 
-登记线程退出时清零并通知的用户地址，返回当前线程编号。可传空指针撤销。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L667) · [Linux set_tid_address(2)](https://man7.org/linux/man-pages/man2/set_tid_address.2.html)
+## `reboot`
+
+- **编号与原型**：RV64 / LA64 `142`（[kernel/reboot.c](../../kernel/reboot.c)）
+  ```c
+  int reboot(int magic1, int magic2, int cmd, void *arg);
+  ```
+- **支持与不支持**：需 **`CAP_SYS_BOOT`** 及魔数验证（`0xfee1dead` 与 4 组 Linus 生日魔数）；支持 `RESTART`、`HALT`、`POWER_OFF`、`RESTART2`、`CAD_ON`、`CAD_OFF` 及子 PID 命名空间关停；**`SW_SUSPEND` 与 `KEXEC` 返 `-EINVAL`**。
 
-## ptrace
+## `times`
+
+- **编号与原型**：RV64 / LA64 `153`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 390–439 行）
+  ```c
+  clock_t times(struct tms *buf);
+  ```
+- **支持范围**：填充 `{ tms_utime, tms_stime, tms_cutime, tms_cstime }`（可传 `NULL`），返回系统启动滴答数（单位 `KERNEL_TICKS_PER_SECOND`）。
 
-`syscall(SYS_ptrace, PTRACE_CONT, pid, 0UL, signal)`
-
-原始参数为 `long request, long pid, unsigned long addr, unsigned long data`。
-
-按 request 对目标任务执行跟踪操作。PTRACE_CONT 恢复已停止目标，第四槽传要投递的信号或 0，第三槽占位。寄存器和地址访问的参数随命令变化。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L609) · [Linux ptrace(2)](https://man7.org/linux/man-pages/man2/ptrace.2.html)
-
-## sched_setparam
-
-`syscall(SYS_sched_setparam, pid, &param)`
-
-原始参数为 `pid_t pid, struct sched_param *param`。
-
-设置 pid 所指线程的调度参数，param 通过 sched_priority 指定实时优先级。pid 为 0 指当前线程。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_setparam(2)](https://man7.org/linux/man-pages/man2/sched_setparam.2.html)
-
-## sched_setscheduler
-
-`syscall(SYS_sched_setscheduler, pid, SCHED_RR, &param)`
-
-原始参数为 `pid_t pid, int policy, struct sched_param *param`。
-
-为目标线程应用轮转实时调度策略及优先级，权限和优先级范围按策略检查。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_setscheduler(2)](https://man7.org/linux/man-pages/man2/sched_setscheduler.2.html)
-
-## sched_getscheduler
-
-`syscall(SYS_sched_getscheduler, pid)`
-
-原始参数为 `pid_t pid`。
-
-返回目标线程当前的调度策略编号。pid 为 0 指当前线程。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_getscheduler(2)](https://man7.org/linux/man-pages/man2/sched_getscheduler.2.html)
-
-## sched_getparam
-
-`syscall(SYS_sched_getparam, pid, &param)`
-
-原始参数为 `pid_t pid, struct sched_param *param`。
-
-查询目标线程的调度参数，将优先级写入 struct sched_param。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_getparam(2)](https://man7.org/linux/man-pages/man2/sched_getparam.2.html)
-
-## sched_setaffinity
-
-`syscall(SYS_sched_setaffinity, pid, len, mask)`
-
-原始参数为 `pid_t pid, unsigned int len, unsigned long *user_mask_ptr`。
-
-将目标线程可运行的处理器限制为位图 mask，len 为位图字节数。有效结果还受在线处理器和现有调度约束限制。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_setaffinity(2)](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
-
-## sched_getaffinity
-
-`syscall(SYS_sched_getaffinity, pid, len, mask)`
-
-原始参数为 `pid_t pid, unsigned int len, unsigned long *user_mask_ptr`。
-
-把目标线程有效的处理器亲和性写入 mask。len 为缓冲区字节数，原始调用返回所用字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_getaffinity(2)](https://man7.org/linux/man-pages/man2/sched_getaffinity.2.html)
-
-## sched_yield
-
-`syscall(SYS_sched_yield)`
-
-该入口只接收调用编号。
-
-让当前线程让出本轮调度机会。是否切换取决于当前策略和就绪任务。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L838) · [Linux sched_yield(2)](https://man7.org/linux/man-pages/man2/sched_yield.2.html)
-
-## sched_get_priority_max
-
-`syscall(SYS_sched_get_priority_max, SCHED_RR)`
-
-原始参数为 `int policy`。
-
-返回指定调度策略允许的最高静态优先级。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_get_priority_max(2)](https://man7.org/linux/man-pages/man2/sched_get_priority_max.2.html)
-
-## sched_get_priority_min
-
-`syscall(SYS_sched_get_priority_min, SCHED_RR)`
-
-原始参数为 `int policy`。
-
-返回指定调度策略允许的最低静态优先级。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_get_priority_min(2)](https://man7.org/linux/man-pages/man2/sched_get_priority_min.2.html)
-
-## sched_rr_get_interval
-
-`syscall(SYS_sched_rr_get_interval, pid, &interval)`
-
-原始参数为 `pid_t pid, struct __kernel_timespec *interval`。
-
-查询目标线程的轮转时间片，interval 以秒及纳秒接收结果。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_rr_get_interval(2)](https://man7.org/linux/man-pages/man2/sched_rr_get_interval.2.html)
-
-## restart_syscall
-
-`syscall(SYS_restart_syscall)`
-
-该入口只接收调用编号。
-
-按当前线程保存的重启记录继续被中断的系统调用，由内核信号返回路径进入。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L757) · [Linux restart_syscall(2)](https://man7.org/linux/man-pages/man2/restart_syscall.2.html)
-
-## setpriority
-
-`syscall(SYS_setpriority, PRIO_PROCESS, who, nice_value)`
-
-原始参数为 `int which, int who, int niceval`。
-
-设置指定目标的普通调度优先级。which 可选择进程、组或用户，who 为 0 选择相应的当前对象。nice 值在 −20 至 19 之间。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux setpriority(2)](https://man7.org/linux/man-pages/man2/setpriority.2.html)
-
-## getpriority
-
-`syscall(SYS_getpriority, PRIO_PROCESS, who)`
-
-原始参数为 `int which, int who`。
-
-查询目标的普通调度优先级。原始调用返回 20 − nice，C 库再解码为 nice 值。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux getpriority(2)](https://man7.org/linux/man-pages/man2/getpriority.2.html)
-
-## reboot
-
-`syscall(SYS_reboot, magic1, magic2, command, arg)`
-
-原始参数为 `int magic1, int magic2, unsigned int cmd, void *arg`。
-
-按经校验的魔数和命令执行关机或重启。调用者需具备 CAP_SYS_BOOT。带字符串的命令从 arg 读取参数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L513) · [Linux reboot(2)](https://man7.org/linux/man-pages/man2/reboot.2.html)
-
-## times
-
-`syscall(SYS_times, &tms)`
-
-原始参数为 `struct tms *tbuf`。
-
-读取本进程及已回收子进程的用户态和内核态处理器时间，写入 struct tms，单位为时钟滴答。系统调用另返回经过时间。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L866) · [Linux times(2)](https://man7.org/linux/man-pages/man2/times.2.html)
-
-## setpgid
-
-`syscall(SYS_setpgid, pid, pgid)`
-
-原始参数为 `pid_t pid, pid_t pgid`。
-
-设置进程所属的进程组。pid 为 0 选择自己，pgid 为 0 使用目标进程的编号。会话关系限制可选组。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L684) · [Linux setpgid(2)](https://man7.org/linux/man-pages/man2/setpgid.2.html)
-
-## getpgid
-
-`syscall(SYS_getpgid, pid)`
-
-原始参数为 `pid_t pid`。
-
-返回目标进程的进程组编号，pid 为 0 查询自己。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L688) · [Linux getpgid(2)](https://man7.org/linux/man-pages/man2/getpgid.2.html)
-
-## getsid
-
-`syscall(SYS_getsid, pid)`
-
-原始参数为 `pid_t pid`。
-
-返回目标进程的会话编号，pid 为 0 查询自己。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L692) · [Linux getsid(2)](https://man7.org/linux/man-pages/man2/getsid.2.html)
-
-## setsid
-
-`syscall(SYS_setsid)`
-
-该入口只接收调用编号。
-
-创建新会话和同编号的新进程组，返回会话编号。已经是进程组组长时返回 EPERM。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L696) · [Linux setsid(2)](https://man7.org/linux/man-pages/man2/setsid.2.html)
-
-## getrlimit
-
-`syscall(SYS_getrlimit, RLIMIT_NOFILE, &limit)`
-
-原始参数为 `unsigned int resource, struct rlimit *rlim`。
-
-查询当前进程的描述符个数限额，在 struct rlimit 回填软、硬两个值。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L616) · [Linux getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
-
-## setrlimit
-
-`syscall(SYS_setrlimit, RLIMIT_NOFILE, &limit)`
-
-原始参数为 `unsigned int resource, struct rlimit *rlim`。
-
-设置当前进程的描述符个数限额。抬高硬限额需要相应能力，软限额不能大于硬限额。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L616) · [Linux setrlimit(2)](https://man7.org/linux/man-pages/man2/setrlimit.2.html)
-
-## getrusage
-
-`syscall(SYS_getrusage, RUSAGE_SELF, &usage)`
-
-原始参数为 `int who, struct rusage *ru`。
-
-查询指定归属的资源用量。RUSAGE_SELF 为当前进程，RUSAGE_CHILDREN 为已回收子进程，RUSAGE_THREAD 为当前线程。usage 接收 CPU 时间、缺页等字段。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L432) · [Linux getrusage(2)](https://man7.org/linux/man-pages/man2/getrusage.2.html)
-
-## prctl
-
-`syscall(SYS_prctl, PR_SET_TIMERSLACK, slack_ns, 0UL, 0UL, 0UL)`
-
-原始参数为 `int option, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5`。
-
-按 option 控制调用进程或线程属性。本例将定时器容差设为 slack_ns 纳秒，0 恢复默认。其它槽由命令决定，未使用槽传 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L984) · [Linux prctl(2)](https://man7.org/linux/man-pages/man2/prctl.2.html)
-
-## getcpu
-
-`syscall(SYS_getcpu, &cpu, &node, NULL)`
-
-原始参数为 `unsigned *cpu, unsigned *node, void *cache`。
-
-查询当前逻辑处理器及节点编号，前两个输出可按需省略，第三槽是历史缓存参数，传空指针。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux getcpu(2)](https://man7.org/linux/man-pages/man2/getcpu.2.html)
-
-## getpid
-
-`syscall(SYS_getpid)`
-
-该入口只接收调用编号。
-
-返回调用线程所属线程组的进程编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L958) · [Linux getpid(2)](https://man7.org/linux/man-pages/man2/getpid.2.html)
-
-## getppid
-
-`syscall(SYS_getppid)`
-
-该入口只接收调用编号。
-
-返回调用进程的父进程编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L964) · [Linux getppid(2)](https://man7.org/linux/man-pages/man2/getppid.2.html)
-
-## gettid
-
-`syscall(SYS_gettid)`
-
-该入口只接收调用编号。
-
-返回调用线程独有的线程编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L970) · [Linux gettid(2)](https://man7.org/linux/man-pages/man2/gettid.2.html)
-
-## clone
-
-```c
-/* RISC-V */
-syscall(SYS_clone, flags, stack, parent_tid, tls, child_tid);
-/* LoongArch */
-syscall(SYS_clone, flags, stack, parent_tid, child_tid, tls);
-```
-
-`flags` 是无符号长整数的低 32 位，低八位可指定子任务退出时的信号，`CLONE_VM`、`CLONE_FILES` 等位分别选择共享地址空间和文件表。`stack` 是子任务的用户栈指针。`CLONE_PARENT_SETTID` 使用 `int *parent_tid` 向父进程写入新线程编号。`CLONE_CHILD_SETTID` 和 `CLONE_CHILD_CLEARTID` 分别使用 `int *child_tid` 写入或在退出时清零子线程编号。`CLONE_SETTLS` 使用 `unsigned long tls` 初始化线程局部存储基址。父任务成功时得到子任务编号，子任务得到 0。标志组合或退出信号无效时返回 `EINVAL`。两架构的第四、第五个参数顺序如上，C 库的回调式 `clone(fn, stack, flags, arg, ...)` 还负责安排子任务调用 `fn(arg)`。
-
-[参数组合检查](../../kernel/syscall/process.c#L357) · [RISC-V 陷入入口](../../arch/riscv/trap.c#L249) · [LoongArch 陷入入口](../../arch/loongarch/trap.c#L94) · [Linux clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html)
-
-## execve
-
-`syscall(SYS_execve, path, argv, envp)`
-
-原始参数为 `const char *filename, const char *const  *argv, const char *const  *envp`。
-
-用 path 所指程序替换当前进程映像。argv 与 envp 为以空指针结束的字符串指针数组。成功后从新程序入口继续执行。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L808) · [Linux execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)
-
-## wait4
-
-`syscall(SYS_wait4, pid, &status, 0, &usage)`
-
-原始参数为 `pid_t pid, int *stat_addr, int options, struct rusage *ru`。
-
-等待选定的子进程状态，返回子进程编号。status 接收编码状态，usage 可接收资源用量，WNOHANG 允许立即返回。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L832) · [Linux wait4(2)](https://man7.org/linux/man-pages/man2/wait4.2.html)
-
-## prlimit64
-
-`syscall(SYS_prlimit64, pid, RLIMIT_NOFILE, NULL, &old_limit)`
-
-原始参数为 `pid_t pid, unsigned int resource, const struct rlimit64 *new_rlim, struct rlimit64 *old_rlim`。
-
-读取或改变目标进程的限额。pid 为 0 选择自己。第三个参数非空时提供新软硬限额，第四个参数非空时接收旧值。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L620) · [Linux prlimit64(2)](https://man7.org/linux/man-pages/man2/prlimit64.2.html)
-
-## kcmp
-
-`syscall(SYS_kcmp, pid1, pid2, KCMP_FILE, fd1, fd2)`
-
-原始参数为 `pid_t pid1, pid_t pid2, int type, unsigned long idx1, unsigned long idx2`。
-
-比较两个进程是否引用同一内核资源。本例比较文件描述符的打开文件身份，相同返回 0。检查对两个目标的访问权限。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L317) · [Linux kcmp(2)](https://man7.org/linux/man-pages/man2/kcmp.2.html)
-
-## sched_setattr
-
-`syscall(SYS_sched_setattr, pid, &attr, 0U)`
-
-原始参数为 `pid_t pid, struct sched_attr *attr, unsigned int flags`。
-
-按 struct sched_attr 设置目标线程的策略、普通优先级或实时优先级等属性。attr.size 给出结构长度，系统调用第三个参数传 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_setattr(2)](https://man7.org/linux/man-pages/man2/sched_setattr.2.html)
-
-## sched_getattr
-
-`syscall(SYS_sched_getattr, pid, &attr, sizeof(attr), 0U)`
-
-原始参数为 `pid_t pid, struct sched_attr *attr, unsigned int size, unsigned int flags`。
-
-读取目标线程的调度属性。第三个参数为输出缓冲区长度，第四个参数传 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L678) · [Linux sched_getattr(2)](https://man7.org/linux/man-pages/man2/sched_getattr.2.html)
-
-## execveat
-
-`syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH)`
-
-原始参数为 `int dfd, const char *filename, const char *const  *argv, const char *const  *envp, int flags`。
-
-按描述符执行新程序。AT_EMPTY_PATH 让空路径选中 fd 本身，其余加载规则与 execve 相同。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L808) · [Linux execveat(2)](https://man7.org/linux/man-pages/man2/execveat.2.html)
-
-## pidfd_send_signal
-
-`syscall(SYS_pidfd_send_signal, pidfd, sig, NULL, 0U)`
-
-原始参数为 `int pidfd, int sig, siginfo_t *info, unsigned int flags`。
-
-通过进程描述符投递信号。sig 为 0 时检查可投递性，第三槽可以提交信号信息，标志按目标类别解释。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L328) · [Linux pidfd_send_signal(2)](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html)
-
-## pidfd_open
-
-`syscall(SYS_pidfd_open, pid, 0U)`
-
-原始参数为 `pid_t pid, unsigned int flags`。
-
-取得 pid 的稳定进程描述符，传 0 使用默认行为。目标退出或编号重用后，描述符仍绑定原对象。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L322) · [Linux pidfd_open(2)](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
-
-## clone3
-
-`syscall(SYS_clone3, &args, sizeof(args))`
-
-原始参数为 `struct clone_args *uargs, size_t size`。
-
-通过 struct clone_args 创建子任务。结构分别描述标志、栈及尺寸、线程局部存储、编号输出、退出信号等，第二槽给出结构字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L827) · [Linux clone3(2)](https://man7.org/linux/man-pages/man2/clone3.2.html)
-
-## pidfd_getfd
-
-`syscall(SYS_pidfd_getfd, pidfd, targetfd, 0U)`
-
-原始参数为 `int pidfd, int fd, unsigned int flags`。
-
-复制目标进程的 targetfd 到当前文件表。pidfd 固定目标身份，flags 用 0。跨进程访问依权限检查。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L322) · [Linux pidfd_getfd(2)](https://man7.org/linux/man-pages/man2/pidfd_getfd.2.html)
+## `setpgid`
+
+- **编号与原型**：RV64 / LA64 `154`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 119–197 行）
+  ```c
+  int setpgid(pid_t pid, pid_t pgid);
+  ```
+- **支持范围**：在同一会话内设置或迁移目标进程组（`pid=0` 指自身，`pgid=0` 等同于使用目标 `pid`）。
+
+## `getpgid`
+
+- **编号与原型**：RV64 / LA64 `155`
+  ```c
+  pid_t getpgid(pid_t pid);
+  ```
+- **支持范围**：返回目标在活动命名空间内的进程组 ID（`pid == 0` 查询自身）。
+
+## `getsid`
+
+- **编号与原型**：RV64 / LA64 `156`
+  ```c
+  pid_t getsid(pid_t pid);
+  ```
+- **支持范围**：返回目标所在会话领导进程在活动命名空间内的 PID（`pid == 0` 查询自身）。
+
+## `setsid`
+
+- **编号与原型**：RV64 / LA64 `157`
+  ```c
+  pid_t setsid(void);
+  ```
+- **支持范围**：若调用者当前并非进程组长，则创建新会话与同名新进程组，清除控制终端并返回新会话 ID（已是组长返 `-EPERM`）。
+
+## `getrlimit`
+
+- **编号与原型**：**仅 RV64 `163`** / LA64 无编号（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 149–238 行）
+  ```c
+  int getrlimit(int resource, struct rlimit *rlim);
+  ```
+- **支持范围**：读取当前线程组 `0..15` 号全套 Linux 标准资源限额（`CPU`、`FSIZE`、`DATA`、`STACK`、`CORE`、`RSS`、`NPROC`、`NOFILE`、`MEMLOCK`、`AS`、`LOCKS`、`SIGPENDING`、`MSGQUEUE`、`NICE`、`RTPRIO`、`RTTIME`）；`>= 16` 返 `-EINVAL`。
+
+## `setrlimit`
+
+- **编号与原型**：**仅 RV64 `164`** / LA64 无编号（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 149–238 行）
+  ```c
+  int setrlimit(int resource, const struct rlimit *rlim);
+  ```
+- **支持范围与限制**：设置当前线程组 `0..15` 号资源软硬限额（`rlim_cur > rlim_max` 返 `-EINVAL`，提升硬限额需 `CAP_SYS_RESOURCE`；其中 `RLIMIT_NOFILE(7)` 不可突破内核封顶 **`1024`**，否则 `-EPERM`）。
+
+## `getrusage`
+
+- **编号与原型**：RV64 / LA64 `165`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 642–656 行）
+  ```c
+  int getrusage(int who, struct rusage *usage);
+  ```
+- **支持范围**：`who` 支持 `RUSAGE_SELF(0)`、`RUSAGE_CHILDREN(-1)` 与 `RUSAGE_THREAD(1)`，填满时间、最大常驻集 KiB、缺页、切换及块 I/O 字段。
+
+## `prctl`
+
+- **编号与原型**：RV64 / LA64 `167`（快路径，[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 46–127 行与 [kernel/syscall/credentials.c](../../kernel/syscall/credentials.c) 第 154–220 行）
+  ```c
+  int prctl(int option, ... /* unsigned long arg2..arg5 */);
+  ```
+- **支持选项全集**（其余一切选项返 `-EINVAL`）：`PR_SET/GET_PDEATHSIG(1/2)`、`GET/SET_DUMPABLE(3/4，仅 0/1)`、`GET/SET_KEEPCAPS(7/8)`、`SET/GET_NAME(15/16)`、`GET/SET_SECCOMP(21/22)`、`CAPBSET_READ/DROP(23/24)`、`GET/SET_SECUREBITS(27/28)`、`SET/GET_TIMERSLACK(29/30，RV64 极速陷入路径)`、`SET/GET_CHILD_SUBREAPER(36/37)`、`SET/GET_NO_NEW_PRIVS(38/39)`、`SET/GET_THP_DISABLE(41/42)`、`CAP_AMBIENT(47)` 与 **RV64 专属 `PR_RISCV_V_SET/GET_CONTROL(69/70)`**。
+
+## `getcpu`
+
+- **编号与原型**：RV64 / LA64 `168`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c)）
+  ```c
+  int getcpu(unsigned *cpu, unsigned *node, void *tcache);
+  ```
+- **支持范围**：分别写入当前逻辑 CPU 编号与固定节点 `0`（两输出指针均允许为 `NULL`，`tcache` 忽略）。
+
+## `getpid`
+
+- **编号与原型**：RV64 / LA64 `172`（极速陷入与共用快路径）
+  ```c
+  pid_t getpid(void);
+  ```
+- **支持范围**：返回调用线程所属线程组在活动 PID 命名空间内的 TGID。
+
+## `getppid`
+
+- **编号与原型**：RV64 / LA64 `173`（快路径）
+  ```c
+  pid_t getppid(void);
+  ```
+- **支持范围**：返回父进程在当前命名空间内可见的 TGID（跨父命名空间不可见返回 `0`）。
+
+## `gettid`
+
+- **编号与原型**：RV64 / LA64 `178`（快路径）
+  ```c
+  pid_t tid = (pid_t)syscall(SYS_gettid);
+  ```
+- **支持范围**：返回调用线程自身在活动 PID 命名空间内的 TID。
+
+## `clone`
+
+- **编号与原型**：RV64 / LA64 `220`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 817–831 行、[arch/riscv/trap.c](../../arch/riscv/trap.c) 第 249 行与 [arch/loongarch/trap.c](../../arch/loongarch/trap.c) 第 94 行）
+  ```c
+  /* 内核原始陷入（两架构第 4、第 5 参数槽顺序相反；禁止把 C 库 clone() 签名混同于此） */
+  /* RV64: */ long pid = syscall(SYS_clone, flags, stack, parent_tid, tls, child_tid);
+  /* LA64: */ long pid = syscall(SYS_clone, flags, stack, parent_tid, child_tid, tls);
+  /* 对照标准 C 库回调式封装：int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...); */
+  ```
+- **调用层与支持范围**：标准 C 库 `clone()` 的第 1 参数是子任务入口函数 `fn`，由 C 库在子任务切换新栈后调用 `fn(arg)`；直接经 `syscall(SYS_clone, ...)` 陷入内核时，父任务得到子任务 PID、子任务从同一位置继续执行并得到 `0`。支持线程模式（`VM | SIGHAND | THREAD`）、`FORK`/`VFORK` 进程模式、可选 `FS`/`FILES`/`PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND` 及已实现的 5 种命名空间。**不支持 `CLONE_PARENT`、`NEWUSER`、`NEWCGROUP`（返回 `-ENOTSUP`）与 `CLONE_NEWTIME`（返 `-EINVAL`）**；禁止同设 `PARENT_SETTID | PIDFD`。
+
+## `execve`
+
+- **编号与原型**：RV64 / LA64 `221`（[kernel/exec.c](../../kernel/exec.c) 第 674–994 行）
+  ```c
+  int execve(const char *pathname, char *const argv[], char *const envp[]);
+  ```
+- **支持范围**：加载 ELF64（支持动态链接解释器 `PT_INTERP`）与 `#!` 脚本，处理 setuid/setgid、文件能力、`no_new_privs`、`FD_CLOEXEC` 及 `RLIMIT_STACK` 参数长度限制。
+
+## `wait4`
+
+- **编号与原型**：RV64 / LA64 `260`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 63–84、1744–1872 行）
+  ```c
+  pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage);
+  ```
+- **支持范围**：`pid` 支持 `> 0`、`0`、`-1`、`< -1`；`options` 支持 `WNOHANG(1)`、`WUNTRACED(2)`、`WCONTINUED(8)`、`__WNOTHREAD`、`__WALL`、`__WCLONE`（未知位 `-EINVAL`）；可选输出 `wstatus` 与 `struct rusage`。
+
+## `prlimit64`
+
+- **编号与原型**：RV64 / LA64 `261`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 149–238 行）
+  ```c
+  int prlimit64(pid_t pid, int resource,
+                const struct rlimit64 *new_limit, struct rlimit64 *old_limit);
+  ```
+- **支持范围**：双架构通用原子读写目标进程（`0` 指自己）的 `0..15` 号全套 64 位资源限额（`NOFILE` 上限仍为 `1024`，提升硬上限需 `CAP_SYS_RESOURCE`）。
+
+## `kcmp`
+
+- **编号与原型**：RV64 / LA64 `272`（[kernel/sched/kcmp.c](../../kernel/sched/kcmp.c) 第 9–118 行）
+  ```c
+  long cmp = syscall(SYS_kcmp, pid1, pid2, KCMP_FILE, fd1, fd2);
+  ```
+- **支持与不支持**：支持比较 `KCMP_FILE(0)`、`VM(1)`、`FILES(2)`、`FS(3)`、`SIGHAND(4)`、`IO(5)` 与 `SYSVSEM(6)`（相等返 `0`，指针顺序返 `1`/`2`）；**不支持 `KCMP_EPOLL_TFD(7)`（返 `-EOPNOTSUPP`）**。
+
+## `sched_setattr`
+
+- **编号与原型**：RV64 / LA64 `274`（[kernel/sched/policy.c](../../kernel/sched/policy.c) 与 [kernel/sched/scheduling.c](../../kernel/sched/scheduling.c)）
+  ```c
+  long ret = syscall(SYS_sched_setattr, pid, &attr, 0U);
+  ```
+- **支持与不支持**：支持全部普通与实时策略及 **`SCHED_DEADLINE(6)`** EDF 准入控制（需 `CAP_SYS_NICE`，带宽过载 `-EBUSY`）；支持 `RESET_ON_FORK(1)`、`KEEP_POLICY(8)`、`KEEP_PARAMS(16)`；**`RECLAIM`/`DL_OVERRUN`/`UTIL_CLAMP_*` 与 `SCHED_EXT(7)` 返回 `-ENOTSUP`**。
+
+## `sched_getattr`
+
+- **编号与原型**：RV64 / LA64 `275`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c)）
+  ```c
+  long ret = syscall(SYS_sched_getattr, pid, &attr, sizeof(attr), 0U);
+  ```
+- **支持范围**：向 `attr` 输出当前 56 字节完整调度属性（`size` 须 `>= 48` 且 `flags == 0`）。
+
+## `execveat`
+
+- **编号与原型**：RV64 / LA64 `281`（[kernel/exec.c](../../kernel/exec.c)）
+  ```c
+  int execveat(int dirfd, const char *pathname, char *const argv[],
+               char *const envp[], int flags);
+  ```
+- **支持范围**：按 `dirfd` 或直接对描述符自身执行程序；`flags` 支持 `AT_EMPTY_PATH(0x1000)` 与 `AT_SYMLINK_NOFOLLOW(0x100)`（其它位返 `-EINVAL`）。
+
+## `pidfd_send_signal`
+
+- **编号与原型**：RV64 / LA64 `424`（[kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 364–383 行）
+  ```c
+  long ret = syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0U);
+  ```
+- **支持范围**：支持 `pidfd`、`/proc/<pid>` 目录 FD 与 `PIDFD_SELF_THREAD(-10000)`/`PIDFD_SELF_THREAD_GROUP(-10001)`；`flags` 支持 `0` 或互斥单一的 `PIDFD_SIGNAL_THREAD(1)`/`THREAD_GROUP(2)`/`PIDGP(4)`；校验 `info->si_signo == sig` 及禁止伪造正码跨发。
+
+## `pidfd_open`
+
+- **编号与原型**：RV64 / LA64 `434`（[kernel/sched/pidfd.c](../../kernel/sched/pidfd.c) 第 194–356 行）
+  ```c
+  long pidfd = syscall(SYS_pidfd_open, pid, 0U /* 或 PIDFD_NONBLOCK | PIDFD_THREAD */);
+  ```
+- **支持范围**：`pid > 0`，`flags` 支持 `PIDFD_THREAD(0200)`（允许指向非组长线程）与 `PIDFD_NONBLOCK(04000)`；始终置 `FD_CLOEXEC`。
+
+## `clone3`
+
+- **编号与原型**：RV64 / LA64 `435`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 468–535 行）
+  ```c
+  /* 无标准 C 库包装，通过 syscall(2) 直接提交 struct clone_args */
+  struct clone_args args = { .flags = CLONE_PIDFD, .pidfd = (uintptr_t)&pidfd, .exit_signal = SIGCHLD };
+  long pid = syscall(SYS_clone3, &args, sizeof(args));
+  ```
+- **支持与不支持**：支持 `size` 在 `[64, PAGE_SIZE]` 并检查尾部全零，另支持 `CLONE_CLEAR_SIGHAND`、`CLONE_INTO_CGROUP`（`size >= 88`）与 `set_tid` 多层 PID 注入；同样**不支持 `CLONE_PARENT`/`NEWUSER`/`NEWCGROUP`/`NEWTIME`**，且禁在 `flags` 低 8 位带退出信号或 `CLONE_DETACHED`。
+
+## `pidfd_getfd`
+
+- **编号与原型**：RV64 / LA64 `438`（[kernel/sched/pidfd.c](../../kernel/sched/pidfd.c)）
+  ```c
+  long newfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0U);
+  ```
+- **支持范围**：`flags` 须为 `0`；校验 ptrace 权限后复制 `pidfd` 目标进程打开文件描述至调用者表，新 FD 默认置 `FD_CLOEXEC`。

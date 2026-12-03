@@ -1,103 +1,177 @@
 # 信号投递与处理
 
-[系统调用总表](../syscalls.md)
+本页说明 BoarOS 在信号发送、阻塞掩码控制、信号动作注册、备用信号栈与用户态上下文恢复方面的 12 个系统调用（编号分布于 `129..139` 与 `240`）。
 
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
+BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 字节，覆盖 `1..64` 号信号，其中 `1..31` 为传统不可排队标准信号，`32..64` 为按 `RLIMIT_SIGPENDING` 排队的实时信号），所有相关系统调用的 `sigsetsize` 参数在 64 位 ABI 下**必须严格等于 `8`**，否则返回 `-EINVAL`。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，详见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。信号投递与内核栈帧构造规则另见 [系统调用索引](../syscalls.md) 与 [信号模块说明](../modules/kernel-signal.md)。
 
-实现与验证入口见[子系统说明](../modules/kernel-signal.md)。该子系统的一项专题测试可用 `make test-signal-wait-abi-riscv` 运行。
+---
 
-## kill
+## `kill`
 
-`syscall(SYS_kill, pid, sig)`
+- **编号与原型**：RV64 / LA64 `129`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 415–468 行及 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 1877–2071 行）
+  ```c
+  int kill(pid_t pid, int sig);
+  ```
+- **参数与宏解析**：
+  - `pid`：目标进程选择规约：
+    - `pid > 0`：发送给当前活动 PID 命名空间内 PID 等于 `pid` 的进程（线程组）。
+    - `pid == 0`：广播发送给与调用者同属一个进程组（PGID）的所有当前可见进程。
+    - `pid == -1`：广播发送给当前活动 PID 命名空间内除调用进程与 `PID 1`（`init`）以外的全部存活进程。
+    - `pid < -1`：发送给进程组号等于 `-pid` 的全部进程（若 `pid == INT32_MIN` 则越界失败）。
+  - `sig`：信号编号 `0..64`。传 `0`（空信号）不入队任何信号，仅验证目标是否存在与调用者是否具备发送权限（相同真实/保存用户 ID 或具备 `CAP_KILL`；`SIGCONT` 允许同一会话内跨用户发送）。
+- **BoarOS 支持范围与限制**：
+  - 超出 `0..64` 返回 `-EINVAL`；目标不存在返回 `-ESRCH`；所有匹配目标均因权限不足被拒时返回 `-EPERM`。向同组广播时至少有一个权限允许的目标即成功返回 `0`。
 
-原始参数为 `pid_t pid, int sig`。
+## `tkill`
 
-向 pid 选定的进程或进程组发送信号。sig 为 0 时只做目标和权限检查。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L704) · [Linux kill(2)](https://man7.org/linux/man-pages/man2/kill.2.html)
+- **编号与原型**：RV64 / LA64 `130`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 415–468 行）
+  ```c
+  long ret = syscall(SYS_tkill, tid, sig);
+  ```
+- **参数与宏解析**：
+  - `tid`：目标线程 ID（必须 `tid > 0`）。
+  - `sig`：`0..64`。
+- **BoarOS 支持范围与限制**：
+  - 这是早期的单线程定向信号接口（新代码推荐使用带进程组校验的 `tgkill`）。`tid <= 0` 或 `sig < 0 || sig > 64` 返回 `-EINVAL`；不存在返 `-ESRCH`；无权发送返 `-EPERM`。
 
-## tkill
+## `tgkill`
 
-`syscall(SYS_tkill, tid, sig)`
+- **编号与原型**：RV64 / LA64 `131`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 415–468 行）
+  ```c
+  long ret = syscall(SYS_tgkill, tgid, tid, sig);
+  ```
+- **参数与宏解析**：
+  - `tgid`：目标线程所在线程组 ID（即进程 PID，须 `> 0`）。
+  - `tid`：目标线程自身的 TID（须 `> 0`）。
+  - `sig`：`0..64`。
+- **BoarOS 支持范围与限制**：
+  - 内核强制校验 `tid` 必须隶属于 `tgid` 线程组（防止 TID 回收复用误发给别的进程）；任意 ID `<= 0` 或 `sig > 64` 返回 `-EINVAL`。`glibc`/`musl` 的 `pthread_kill`、`raise`、`abort` 底层均通过本接口投递信号。
 
-原始参数为 `pid_t pid, int sig`。
+## `sigaltstack`
 
-向编号为 tid 的线程定向发送信号。权限检查和信号编号校验仍适用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L704) · [Linux tkill(2)](https://man7.org/linux/man-pages/man2/tkill.2.html)
+- **编号与原型**：RV64 / LA64 `132`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 71–92 行及 [kernel/signal_stack.c](../../kernel/signal_stack.c) 第 20–80 行）
+  ```c
+  int sigaltstack(const stack_t *ss, stack_t *old_ss);
+  ```
+- **参数与宏解析**：
+  - `ss`（可空）：要安装的新备用信号栈描述（`{ void *ss_sp; int ss_flags; size_t ss_size; }`）。
+  - `old_ss`（可空）：返回此前配置的备用栈与当前状态标记：
+    - `SS_ONSTACK(1)`（输出只读）：表示调用者当前正处于备用信号栈中执行。
+    - `SS_DISABLE(2)`：停用备用栈（安装时置此标志可忽略 `ss_sp` 与 `ss_size`）。
+    - `SS_AUTODISARM(0x80000000)`：进入信号处理器时自动清零/解除当前备用栈（便于结合用户态协程切换 `swapcontext` 使用）。
+- **BoarOS 支持范围与限制**：
+  - 当正在备用栈上执行时尝试替换配置返回 `-EPERM`；含除 `SS_DISABLE`/`SS_AUTODISARM` 以外的模式位返回 `-EINVAL`；启用状态下 `ss_size` 小于架构最小约束（**RV64 `MINSIGSTKSZ = 2048` 字节，LA64 `MINSIGSTKSZ = 4096` 字节**）时返回 `-ENOMEM`。
 
-## tgkill
+## `rt_sigsuspend`
 
-`syscall(SYS_tgkill, tgid, tid, sig)`
+- **编号与原型**：RV64 / LA64 `133`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 304–334 行及 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 2267–2303 行）
+  ```c
+  int rt_sigsuspend(const sigset_t *mask, size_t sigsetsize);
+  ```
+- **参数与宏解析**：
+  - `mask`：休眠期间临时生效的新信号阻塞集（内核静默剔除不可阻塞的 `SIGKILL(9)` 与 `SIGSTOP(19)`）。
+  - `sigsetsize`：必须等于 `8`。
+- **BoarOS 支持范围与限制**：
+  - 原子安装临时掩码并让当前线程进入可中断休眠，直至任一未阻塞信号投递或进程终止；若该信号触发用户态处理器，`sigreturn` 帧返回时自动恢复原信号掩码（若仅因未安装处理器的事件唤醒但未打断框架则由内核路径直接还原），正常信号中断始终返回 **`-EINTR`**。
 
-原始参数为 `pid_t tgid, pid_t pid, int sig`。
+## `rt_sigaction`
 
-向指定线程组内的 tid 定向发送信号，线程需同时匹配两个编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L704) · [Linux tgkill(2)](https://man7.org/linux/man-pages/man2/tgkill.2.html)
+- **编号与原型**：RV64 / LA64 `134`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 94–143 行及 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 622–705 行）
+  ```c
+  /* 内核 raw ABI 使用不含 sa_restorer 的 24 字节布局；区别于 C 库 sigaction(2) */
+  long ret = syscall(SYS_rt_sigaction, signum, &kact, &koldact, 8UL);
+  ```
+- **参数与宏解析**：
+  - `signum`：`1..64`（禁止修改 `SIGKILL(9)` 与 `SIGSTOP(19)`）。
+  - 内核态结构布局（`24` 字节）：`{ uint64_t handler; uint64_t flags; uint64_t mask; }`，其中 `handler` 可设为 `SIG_DFL(0)`、`SIG_IGN(1)` 或用户态处理函数地址。
+  - **支持的 `sa_flags` 标志**：
+    - `SA_NOCLDSTOP(0x1)`：子进程被停止/继续时不向父进程发送 `SIGCHLD`。
+    - `SA_NOCLDWAIT(0x2)`：子进程退出后直接收割不留僵尸进程（等待调用返回 `-ECHILD`）。
+    - `SA_SIGINFO(0x4)`：表明处理器期望三参数 `(sig, siginfo_t *, ucontext_t *)` 签名。
+    - `SA_ONSTACK(0x08000000)`：若已启用则切换至 `sigaltstack` 执行处理器。
+    - `SA_RESTART(0x10000000)`：对可重启系统调用返回 `-ERESTARTSYS` 时自动重启。
+    - `SA_NODEFER(0x40000000)`：执行处理器期间不自动把当前信号加入阻塞掩码。
+    - `SA_RESETHAND(0x80000000)`：触发一次后将处理器复位为 `SIG_DFL`（并忽略当前次 `SA_NODEFER` 外掩码保留规则）。
+- **BoarOS 支持范围与限制**：
+  - 在 RV64 与 LA64 原生 ABI 下，**内核固定采用内部 vDSO（虚拟动态共享对象，Virtual Dynamic Shared Object）内的 `sigreturn` 跳板作为返回地址，不接收 `sa_restorer` 字段**；投递信号时无论是否显式携带 `SA_SIGINFO` 均完整填充三参数用户信号帧（[arch/riscv/signal.c](../../arch/riscv/signal.c)、[arch/loongarch/signal.c](../../arch/loongarch/signal.c)）。未知 `sa_flags` 位会被原样保存并返回，不予报错拒绝。试图安装 `SIGKILL`/`SIGSTOP` 处理器或 `sigsetsize != 8` 返回 `-EINVAL`。
 
-## sigaltstack
+## `rt_sigprocmask`
 
-`syscall(SYS_sigaltstack, &new_stack, &old_stack)`
+- **编号与原型**：RV64 / LA64 `135`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 145–186 行）
+  ```c
+  int rt_sigprocmask(int how, const sigset_t *set, sigset_t *oldset, size_t sigsetsize);
+  ```
+- **参数与宏解析**：
+  - `how`（仅当 `set != NULL` 时校验）：
+    - `SIG_BLOCK(0)`：将 `*set` 并入当前阻塞集（`blocked |= *set`）。
+    - `SIG_UNBLOCK(1)`：从当前阻塞集移除 `*set`（`blocked &= ~*set`）。
+    - `SIG_SETMASK(2)`：将阻塞集直接替换为 `*set`（`blocked = *set`）。
+  - `set`（可空）：新操作位图，传入 `NULL` 时仅将当前阻塞集拷贝至 `oldset` 而不改动掩码。
+  - `oldset`（可空）：接收修改前的阻塞信号位图。
+  - `sigsetsize`：必须等于 `8`。
+- **BoarOS 支持范围与限制**：
+  - 自动剥离 `SIGKILL`/`SIGSTOP`；解除阻塞后立即检查本线程与线程组共享待决信号，并按需重新路由或唤醒等待执行的 POSIX 定时器通知。无效 `how` 或 `sigsetsize != 8` 返回 `-EINVAL`。
 
-原始参数为 `const struct sigaltstack *uss, struct sigaltstack *uoss`。
+## `rt_sigpending`
 
-设置或查询备用信号栈。stack_t 给出地址、大小和标志，任一指针可为空以省略相应动作。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L713) · [Linux sigaltstack(2)](https://man7.org/linux/man-pages/man2/sigaltstack.2.html)
+- **编号与原型**：RV64 / LA64 `136`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 188–216 行）
+  ```c
+  int rt_sigpending(sigset_t *set, size_t sigsetsize);
+  ```
+- **参数与宏解析**：
+  - `set`：输出当前挂起且被阻塞的信号集合：`((thread_pending | group_pending) & blocked)`。
+  - `sigsetsize`：必须等于 `8`。
+- **BoarOS 支持范围与限制**：
+  - 完整合并当前线程与共享线程组的挂起信号集；指针无效返 `-EFAULT`。
 
-## rt_sigsuspend
+## `rt_sigtimedwait`
 
-`syscall(SYS_rt_sigsuspend, mask, sizeof(uint64_t))`
+- **编号与原型**：RV64 / LA64 `137`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 218–302 行）
+  ```c
+  int rt_sigtimedwait(const sigset_t *uthese, siginfo_t *uinfo,
+                      const struct __kernel_timespec *uts, size_t sigsetsize);
+  ```
+- **参数与宏解析**：
+  - `uthese`：欲同步接收并消费的信号集合（`SIGKILL`/`SIGSTOP` 自动忽略）。
+  - `uinfo`（可空）：若非空，输出命中信号的完整 `128` 字节 `siginfo_t`。
+  - `uts`（可空）：等待相对单调时间上限：传 `NULL` 表示无限阻塞等待（即 POSIX `sigwaitinfo` 语义）；传 `{0, 0}` 表示非阻塞立即轮询。
+  - `sigsetsize`：必须等于 `8`。
+- **BoarOS 支持范围与限制**：
+  - 成功取走一个挂起信号并返回其正整数信号编号；若超时未到信号则返回 `-EAGAIN`；等待期间若被未阻塞信号或 `ptrace` 唤醒中断则返回 `-EINTR`；`uts->tv_sec < 0` 或 `tv_nsec >= 10^9` 返回 `-EINVAL`。
 
-原始参数为 `sigset_t *unewset, size_t sigsetsize`。
+## `rt_sigqueueinfo`
 
-临时替换当前线程的信号掩码并休眠。mask 指向内核位集合，信号处理后恢复原掩码。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L747) · [Linux rt_sigsuspend(2)](https://man7.org/linux/man-pages/man2/rt_sigsuspend.2.html)
+- **编号与原型**：RV64 / LA64 `138`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 349–413 行）
+  ```c
+  long ret = syscall(SYS_rt_sigqueueinfo, pid, sig, &uinfo);
+  ```
+- **参数与宏解析**：
+  - `pid`：目标进程 PID（`<= 0` 返回 `-ESRCH`）。
+  - `sig`：`0..64`（`sig == 0` 只查存在与权限）。
+  - `uinfo`：用户提交的 `128` 字节 `siginfo_t`，包含载荷 `si_value` 与 `si_code`。
+- **BoarOS 支持范围与限制**：
+  - **严格仿效 Linux 安全校验**：导入前 48 字节并检查已知 `si_code` 尾零规范（否则 `-E2BIG`）；当发往非本线程时，若 `si_code >= 0`（伪造内核/POSIX.1b 特殊码）或等于 `SI_TKILL(-6)`，一律拒绝并返回 **`-EPERM`**（用户态通常应设 `SI_QUEUE(-1)`）。实时信号（`32..64`）受 `RLIMIT_SIGPENDING` 队列上限控制，满额时对非零用户码返 `-EAGAIN`。
 
-## rt_sigaction
+## `rt_sigreturn`
 
-`syscall(SYS_rt_sigaction, signum, &act, &oldact, sizeof(uint64_t))`
+- **编号与原型**：RV64 / LA64 `139`（实现于 [arch/riscv/signal.c](../../arch/riscv/signal.c) 第 242–298 行及 [arch/loongarch/signal.c](../../arch/loongarch/signal.c) 第 129–184 行）
+  ```c
+  /* 无显式参数；从当前用户态栈指针 sp 恢复被信号打断的帧 */
+  int rt_sigreturn(void);
+  ```
+- **核心语义**：
+  - 仅应由信号返回跳板在信号处理器退出后执行，负责恢复全部通用寄存器、浮点及向量扩展上下文（RV64 `Vector` 扩展记录；LA64 FPU/`LSX`/`LASX` 扩展记录）、被保存的信号阻塞掩码与备用栈状态，并清除被中断调用的重启标记。
+- **BoarOS 支持范围与限制**：
+  - 遵循 Linux 容错行为：信号帧内附带非法 `sigaltstack` 配置时予以忽略而不报错，但若用户栈上的帧结构不可读取、魔数/长度损坏或指针越界，内核立即以 `SIGSEGV`（`11`）终止整个线程组。
 
-原始参数为 `int, const struct sigaction *, struct sigaction *, size_t`。
+## `rt_tgsigqueueinfo`
 
-设置或查询指定信号的处理方式。act 和 oldact 可分别省略，第四槽是内核信号集的字节数。原始结构随架构布局。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L721) · [Linux rt_sigaction(2)](https://man7.org/linux/man-pages/man2/rt_sigaction.2.html)
-
-## rt_sigprocmask
-
-`syscall(SYS_rt_sigprocmask, SIG_BLOCK, &set, &oldset, sizeof(uint64_t))`
-
-原始参数为 `int how, sigset_t *set, sigset_t *oset, size_t sigsetsize`。
-
-将 set 加入当前线程的阻塞掩码。SIG_UNBLOCK 移除指定信号，SIG_SETMASK 替换整个集合。oldset 可接收旧掩码。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L728) · [Linux rt_sigprocmask(2)](https://man7.org/linux/man-pages/man2/rt_sigprocmask.2.html)
-
-## rt_sigpending
-
-`syscall(SYS_rt_sigpending, &set, sizeof(uint64_t))`
-
-原始参数为 `sigset_t *set, size_t sigsetsize`。
-
-读取等待交付的信号与当前阻塞掩码的交集，写入内核布局的信号集合。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L735) · [Linux rt_sigpending(2)](https://man7.org/linux/man-pages/man2/rt_sigpending.2.html)
-
-## rt_sigtimedwait
-
-`syscall(SYS_rt_sigtimedwait, &set, &info, &timeout, sizeof(uint64_t))`
-
-原始参数为 `const sigset_t *uthese, siginfo_t *uinfo, const struct __kernel_timespec *uts, size_t sigsetsize`。
-
-同步等待集合中的信号。info 可接收来源，timeout 为相对时长或空指针，返回已取出的信号编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L742) · [Linux rt_sigtimedwait(2)](https://man7.org/linux/man-pages/man2/rt_sigtimedwait.2.html)
-
-## rt_sigqueueinfo
-
-`syscall(SYS_rt_sigqueueinfo, pid, sig, &info)`
-
-原始参数为 `pid_t pid, int sig, siginfo_t *uinfo`。
-
-向目标进程投递信号并携带 siginfo，按发送者身份和可用信息类型检查。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L717) · [Linux rt_sigqueueinfo(2)](https://man7.org/linux/man-pages/man2/rt_sigqueueinfo.2.html)
-
-## rt_sigreturn
-
-`syscall(SYS_rt_sigreturn)`
-
-该入口只接收调用编号。
-
-从用户信号帧恢复寄存器、信号掩码和执行位置，通常由 C 库或内核提供的信号返回代码调用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L754) · [Linux rt_sigreturn(2)](https://man7.org/linux/man-pages/man2/rt_sigreturn.2.html)
-
-## rt_tgsigqueueinfo
-
-`syscall(SYS_rt_tgsigqueueinfo, tgid, tid, sig, &info)`
-
-原始参数为 `pid_t tgid, pid_t pid, int sig, siginfo_t *uinfo`。
-
-向指定线程组中的指定线程投递带 siginfo 的信号，线程需匹配两个身份编号。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L717) · [Linux rt_tgsigqueueinfo(2)](https://man7.org/linux/man-pages/man2/rt_tgsigqueueinfo.2.html)
+- **编号与原型**：RV64 / LA64 `240`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 364–413 行）
+  ```c
+  long ret = syscall(SYS_rt_tgsigqueueinfo, tgid, tid, sig, &uinfo);
+  ```
+- **参数与宏解析**：
+  - `tgid` / `tid`：联合标识目标进程与特定线程（两者必须均 `> 0`，否则 `-EINVAL`）。
+  - `sig`、`uinfo`：同 `rt_sigqueueinfo`，向指定线程投递带附加载荷的信号（`libc` 的 `pthread_sigqueue` 依赖本调用）。
+- **BoarOS 支持范围与限制**：
+  - 检验 `(tgid, tid)` 匹配、发送权限、`si_code` 合法性（禁止伪造内核码跨线程投递）及实时信号队列上限，完全对齐 Linux ABI。

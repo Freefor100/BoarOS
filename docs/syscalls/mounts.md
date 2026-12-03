@@ -1,150 +1,229 @@
 # 挂载与命名空间
 
-[系统调用总表](../syscalls.md)
+本页说明 BoarOS 在挂载管理、新式挂载应用程序二进制接口（Application Binary Interface，ABI）及命名空间隔离（Namespace）方面的 14 个系统调用，包括传统 `mount`/`umount2`/`pivot_root`、新式挂载上下文系列（`fsopen`/`fsconfig`/`fsmount`/`move_mount`/`open_tree`/`fspick`/`mount_setattr`）、挂载自省（`statmount`/`listmount`）与线程级隔离原语（`unshare`/`setns`）。
 
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
+相关内核设计见 [系统调用索引](../syscalls.md)、[VFS 与 ext4](../modules/vfs-ext4.md) 及 [PID 命名空间](../modules/pid-namespace.md)。下文 `-EINVAL`、`-EOPNOTSUPP` 等负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
 
-实现与验证入口见[子系统说明](../modules/vfs-ext4.md)。该子系统的一项专题测试可用 `make test-remount-host` 运行。
+### 全局挂载与文件系统支持范围
 
-## umount2
+1. **已支持挂载的 15 种文件系统类型**（定义于 [fs/mount_context.c](../../fs/mount_context.c) 第 31–39 行）：
+   - 块设备文件系统（须提供块设备节点 `source`）：`ext4`、`ext3`、`ext2`、`vfat`（FAT32）。
+   - 虚拟与伪文件系统：`devtmpfs`、`tmpfs`、`devpts`、`proc`、`mqueue`、`bpf`、`tracefs`、`sysfs`、`cgroup2`、`overlay`（OverlayFS）、`hugetlbfs`。
+   - 传入其他文件系统名时，在 `mount` / `fsopen` 中返回 `-ENODEV`。
+2. **命名空间支持矩阵**：已实现挂载（`CLONE_NEWNS`）、主机名（`CLONE_NEWUTS`）、IPC（`CLONE_NEWIPC`）、进程号（`CLONE_NEWPID`）与网络（`CLONE_NEWNET`）共 **5 类命名空间**；**尚未实现**用户命名空间（`CLONE_NEWUSER`）、控制组命名空间（`CLONE_NEWCGROUP`）与时间命名空间（`CLONE_NEWTIME`）。
 
-`syscall(SYS_umount2, target, MNT_DETACH)`
+---
 
-原始参数为 `char *name, int flags`。
+## `umount2`
 
-卸载 target 所在的挂载。MNT_DETACH 立即从挂载树摘除连接，仍由已有引用保有对象。flags 为 0 时执行普通卸载，MNT_EXPIRE 选择过期协议。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux umount2(2)](https://man7.org/linux/man-pages/man2/umount2.2.html)
+- **编号与原型**：RV64 / LA64 `39`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+  ```c
+  int umount2(const char *target, int flags);
+  ```
+- **参数与宏解析**：
+  - `target`：待卸载挂载点的路径（不能超出 `KERNEL_FS_PATH_MAX = 4096`）。
+  - `flags`：
+    - `0`：立即常规卸载；若仍被打开文件或子挂载占用则返回 `-EBUSY`（对根挂载点不带标志卸载会按只读重新挂载）。
+    - `MNT_FORCE`（`1`）：强制卸载（当前独立使用返回 `-ENOTSUP`）。
+    - `MNT_DETACH`（`2`）：懒惰卸载（立即从命名空间路径树剥离，待最后引用关闭后销毁）。
+    - `MNT_EXPIRE`（`4`）：标记挂载为过期（首次标记，再次无忙访问时卸载；禁止与 `MNT_FORCE`/`MNT_DETACH` 合用或用于根挂载，违者 `-EINVAL`）。
+    - `UMOUNT_NOFOLLOW`（`8`）：解析 `target` 末级分量时不跟随符号链接。
+- **BoarOS 支持范围与限制**：
+  - 需具备 `CAP_SYS_ADMIN` 能力（否则 `-EPERM`）；支持 `MNT_DETACH`、`MNT_EXPIRE`、`UMOUNT_NOFOLLOW`；仅传 `MNT_FORCE` 未配合 `MNT_EXPIRE` 或含其他未知标志位时返回 `-ENOTSUP`；`target` 非挂载根或不在当前挂载命名空间返回 `-EINVAL`。
 
-## mount
+## `mount`
 
-`syscall(SYS_mount, source, target, filesystemtype, mountflags, data)`
+- **编号与原型**：RV64 / LA64 `40`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+  ```c
+  int mount(const char *source, const char *target,
+            const char *filesystemtype, unsigned long mountflags, const void *data);
+  ```
+- **参数与宏解析**：
+  - `source`：源设备路径、源挂载点路径或标识名称（绑定/移动挂载时必须非空）。
+  - `target`：目标挂载点目录路径（或改变传播属性的目标挂载根）。
+  - `filesystemtype`：文件系统名字符串（传 `NULL` 在 `MS_BIND`、`MS_MOVE`、`MS_REMOUNT` 或传播修改时可省略）。
+  - `mountflags`：按位掩码：
+    - 行为标志：`MS_REMOUNT(32)`（重挂改变标志与选项）、`MS_BIND(4096)`（绑定挂载，支持将 `/proc/<pid>/ns/*` 绑定保留）、`MS_MOVE(8192)`（原子迁移挂载子树）、`MS_REC(16384)`（递归绑定或递归变更传播，单独新建挂载传之返 `-ENOTSUP`）。
+    - 传播类型标志（互斥）：`MS_UNBINDABLE(1<<17)`、`MS_PRIVATE(1<<18)`、`MS_SLAVE(1<<19)`、`MS_SHARED(1<<20)`（合称 `0x1e0000`）。
+    - 挂载点语义标志：`MS_RDONLY(1)`、`MS_NOSUID(2)`、`MS_NODEV(4)`、`MS_NOEXEC(8)`、`MS_SYNCHRONOUS(16)`、`MS_DIRSYNC(128)`、`MS_NOSYMFOLLOW(256)`、`MS_NOATIME(1024)`、`MS_NODIRATIME(2048)`、`MS_SILENT(32768)`、`MS_RELATIME(1<<21)`、`MS_STRICTATIME(1<<24)`。
+  - `data`：以逗号分隔的挂载选项字符串（`overlay` 最长按 `KERNEL_MOUNT_OPTIONS_MAX` 导入，其余常规文件系统上限 `256` 字节）。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`（`-EPERM`）。支持 `mount_types[]` 全部 15 种文件系统、`overlay` 选项解析与 `devtmpfs` 自动初始化 loop 驱动。
+  - **不支持的旧/未实现标志**：`MS_MANDLOCK(64)`、`MS_POSIXACL(1<<16)`、`MS_KERNMOUNT(1<<22)`、`MS_I_VERSION(1<<23)`、`MS_LAZYTIME(1<<25)` 等返回 `-ENOTSUP`；绑定或迁移非当前命名空间挂载返 `-EINVAL`；覆盖相同数据源根挂载返 `-EBUSY`。
 
-原始参数为 `char *dev_name, char *dir_name, char *type, unsigned long flags, void *data`。
+## `pivot_root`
 
-将 source 作为 filesystemtype 文件系统连接到 target。mountflags 选择只读、绑定、移动、重新挂载等行为，data 由文件系统解释。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux mount(2)](https://man7.org/linux/man-pages/man2/mount.2.html)
+- **编号与原型**：RV64 / LA64 `41`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+  ```c
+  long ret = syscall(SYS_pivot_root, new_root, put_old);
+  ```
+- **参数与宏解析**：
+  - `new_root`：将成为当前挂载命名空间新根的挂载根目录路径。
+  - `put_old`：位于 `new_root` 内部用于承接原根挂载点的已存在目录。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`（`-EPERM`）；要求两路径均为目录（否则 `-ENOTDIR`）且同处当前挂载命名空间内，违背拓扑包含条件返回 `-EINVAL`。
 
-## pivot_root
+## `unshare`
 
-`syscall(SYS_pivot_root, new_root, put_old)`
+- **编号与原型**：RV64 / LA64 `97`（实现于 [kernel/sched/process.c](../../kernel/sched/process.c) 第 3623–3675 行）
+  ```c
+  int unshare(int flags);
+  ```
+- **参数与宏解析**：
+  - `flags` 决定将调用线程从哪些共享内核资源剥离：
+    - `CLONE_FS(0x200)`：独立工作目录/根目录/umask 上下文。
+    - `CLONE_FILES(0x400)`：复制并独占打开文件描述符表。
+    - `CLONE_SYSVSEM(0x40000)`：独立 System V 信号量 `undo` 组。
+    - `CLONE_THREAD(0x10000)`：仅允许与 `CLONE_NEWPID` 合用且当前线程组仅有 1 个成员（符合固定 Linux `ksys_unshare` 约束，单独使用返 `-EINVAL`）。
+    - `CLONE_NEWNS(0x20000)`：创建新挂载命名空间（自动触发 `CLONE_FS`）。
+    - `CLONE_NEWUTS(0x04000000)`：创建新 UTS（主机名/域名）命名空间。
+    - `CLONE_NEWIPC(0x08000000)`：创建新 IPC 命名空间（自动隔离 POSIX 消息队列与 SysV IPC）。
+    - `CLONE_NEWPID(0x20000000)`：为**后续创建的子进程**设置新 PID 命名空间（调用者自身 PID 不变，嵌套深度上限受 `KERNEL_PID_NAMESPACE_MAX_DEPTH` 限制，满返 `-ENOSPC`）。
+    - `CLONE_NEWNET(0x40000000)`：创建新网络命名空间。
+- **BoarOS 支持范围与限制**：
+  - 任何命名空间标志都需要 `CAP_SYS_ADMIN`（否则 `-EPERM`）。**不支持** `CLONE_NEWUSER(0x10000000)`、`CLONE_NEWCGROUP(0x02000000)`、`CLONE_NEWTIME(0x80)` 等未列标志，均返回 `-EINVAL`。
 
-原始参数为 `const char *new_root, const char *put_old`。
+## `setns`
 
-把 new_root 指定的挂载作为新根，并把旧根移到新根下的 put_old。调用者需具备管理挂载的能力。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux pivot_root(2)](https://man7.org/linux/man-pages/man2/pivot_root.2.html)
+- **编号与原型**：RV64 / LA64 `268`（实现于 [kernel/sched/process.c](../../kernel/sched/process.c) 第 3676–3712 行）
+  ```c
+  int setns(int fd, int nstype);
+  ```
+- **参数与宏解析**：
+  - `fd`：指向 `/proc/<pid>/ns/*` 命名空间文件的描述符，或由 `pidfd_open(434)` 获得的进程描述符 `pidfd`。
+  - `nstype`：目标命名空间位掩码：`CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWNET`；当 `fd` 为单命名空间文件时 `nstype` 可传 `0`（自动匹配）或必须与之相等；当 `fd` 为 `pidfd` 时 `nstype` **不可为 `0`**，且可多选合并切换。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`；涉及 `CLONE_NEWNS` 时还要求 `CAP_SYS_CHROOT`（否则 `-EPERM`）。禁止使用 `O_PATH` 打开的命名空间文件（`-EINVAL`）。`CLONE_NEWUSER`/`NEWCGROUP`/`NEWTIME` 返回 `-EINVAL`；目标线程已退出时 `pidfd` 返 `-ESRCH`。
 
-## unshare
+## `open_tree`
 
-`syscall(SYS_unshare, CLONE_NEWUTS)`
+- **编号与原型**：RV64 / LA64 `428`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+  ```c
+  long fd = syscall(SYS_open_tree, AT_FDCWD, pathname, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+  ```
+- **参数与宏解析**：
+  - `dfd`、`filename`：定位目标路径或挂载根的目录描述符与相对路径。
+  - `flags`：
+    - `OPEN_TREE_CLONE(1)`：克隆子树为未连接的匿名挂载树；不设则打开原有树引用。
+    - `OPEN_TREE_NAMESPACE(2)`：将克隆出的挂载树封装进独立的新挂载命名空间（与 `OPEN_TREE_CLONE` 互斥，同设返 `-EINVAL`）。
+    - `OPEN_TREE_CLOEXEC(02000000)`：对返回的新 FD 置 `FD_CLOEXEC`。
+    - 路径解析标准 `AT_*` 标志：`AT_EMPTY_PATH(0x1000)`、`AT_NO_AUTOMOUNT(0x800)`、`AT_SYMLINK_NOFOLLOW(0x100)`、`AT_RECURSIVE(0x8000)`（后者须与 `OPEN_TREE_CLONE` 或 `OPEN_TREE_NAMESPACE` 合用，否则 `-EINVAL`）。
+- **BoarOS 支持范围与限制**：
+  - 使用 `OPEN_TREE_CLONE` 或 `OPEN_TREE_NAMESPACE` 时需要 `CAP_SYS_ADMIN`（`-EPERM`），且源位置须属于当前命名空间或已分离的同源匿名树（否则 `-EINVAL`）。其余未知位返回 `-EINVAL`。
 
-原始参数为 `unsigned long unshare_flags`。
+## `move_mount`
 
-让调用线程获得某类独立资源或命名空间。本例复制主机名空间，成功后通过新对象解析主机名。flags 可选择其它已接入的命名空间类型和解除共享的资源。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L393) · [Linux unshare(2)](https://man7.org/linux/man-pages/man2/unshare.2.html)
+- **编号与原型**：RV64 / LA64 `429`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+  ```c
+  long ret = syscall(SYS_move_mount, mntfd, "", AT_FDCWD, target_dir, MOVE_MOUNT_F_EMPTY_PATH);
+  ```
+- **参数与宏解析**：
+  - `from_dfd`/`from_pathname`：源挂载树或 `open_tree`/`fsmount` 返回的匿名树 FD。
+  - `to_dfd`/`to_pathname`：目标挂载目录位置。
+  - `flags`（合法掩码 `0x377`）：
+    - `MOVE_MOUNT_F_SYMLINKS(0x1)` / `F_AUTOMOUNTS(0x2)` / `F_EMPTY_PATH(0x4)`：源路径符号链接、自动挂载、空路径支持。
+    - `MOVE_MOUNT_T_SYMLINKS(0x10)` / `T_AUTOMOUNTS(0x20)` / `T_EMPTY_PATH(0x40)`：目标路径对应标志。
+    - `MOVE_MOUNT_SET_GROUP(0x100)`：复制共享传播组而非移动挂载本身。
+    - `MOVE_MOUNT_BENEATH(0x200)`：挂载到目标顶部现有挂载点的**下方**（与 `MOVE_MOUNT_SET_GROUP` 互斥，同时设置返 `-EINVAL`）。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`；不允许处于已退休或正在退出的命名空间中的挂载操作（`-EINVAL`）。
 
-## setns
+## `fsopen`
 
-`syscall(SYS_setns, fd, CLONE_NEWUTS)`
+- **编号与原型**：RV64 / LA64 `430`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 495–505 行）
+  ```c
+  long fsfd = syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
+  ```
+- **参数与宏解析**：
+  - `fs_name`：目标文件系统类型名（须在 15 种支持列表内，否则 `-ENODEV`）。
+  - `flags`：仅支持 `0` 或 `FSOPEN_CLOEXEC(1)`，其它值返 `-EINVAL`。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`；返回用于后续 `fsconfig` / `fsmount` 的上下文描述符，最大类型名长度以 `BOAROS_PAGE_SIZE` 为限。
 
-原始参数为 `int fd, int nstype`。
+## `fsconfig`
 
-按 fd 选择命名空间并切换调用线程归属。对命名空间描述符，第二参数可用类型限制目标，也可传 0。对进程描述符，第二参数指定要加入的命名空间类型。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L396) · [Linux setns(2)](https://man7.org/linux/man-pages/man2/setns.2.html)
+- **编号与原型**：RV64 / LA64 `431`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 434–472 行及 [fs/mount_context.c](../../fs/mount_context.c) 第 397–475 行）
+  ```c
+  long ret = syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "source", "/dev/vdb3", 0);
+  long ok  = syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
+  ```
+- **参数与宏解析**：
+  - `fd`：`fsopen` 或 `fspick` 打开的上下文描述符。
+  - `cmd`：配置命令：
+    - `FSCONFIG_SET_FLAG(0)`：设置无值布尔标志（`key` 必非空，`value=NULL, aux=0`）。
+    - `FSCONFIG_SET_STRING(1)`：设置键值字符串（如 `key="source"`、`value="/dev/vdb3"`，`aux=0`）。
+    - `FSCONFIG_SET_BINARY(2)`、`FSCONFIG_SET_PATH(3)`、`FSCONFIG_SET_PATH_EMPTY(4)`、`FSCONFIG_SET_FD(5)`：设置二进制块（`0 < aux <= 1 MiB`）、路径或描述符参数。
+    - `FSCONFIG_CMD_CREATE(6)` / `FSCONFIG_CMD_CREATE_EXCL(8)`：提交新建挂载实例（`key=value=NULL, aux=0`）。
+    - `FSCONFIG_CMD_RECONFIGURE(7)`：对 `fspick` 打开的实例应用重新配置。
+- **BoarOS 支持范围与限制**：
+  - **前端/后端差异**：系统调用前端按 Linux ABI 校验命令 `0..8` 的参数格式（未知命令返 `-EOPNOTSUPP`）；但在当前上下文后端（[mount_context.c](../../fs/mount_context.c) 第 416 行）中，通用属性（`ro`/`rw`/`sync`/`async`/`dirsync`）、`source` 以及各具体文件系统的参数仅接受 `FSCONFIG_SET_FLAG(0)` 与 `FSCONFIG_SET_STRING(1)`，因此调用 `SET_BINARY(2)`、`SET_PATH(3)`、`SET_PATH_EMPTY(4)`、`SET_FD(5)` 会返回 **`-EINVAL`**。另仅 `proc` 文件系统支持在重配置阶段更改选项。
 
-## open_tree
+## `fsmount`
 
-`syscall(SYS_open_tree, dirfd, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`
+- **编号与原型**：RV64 / LA64 `432`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 480–492 行）
+  ```c
+  long mntfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID);
+  ```
+- **参数与宏解析**：
+  - `fs_fd`：经 `fsconfig(..., FSCONFIG_CMD_CREATE)` 提交成功、处于就绪态的上下文 FD。
+  - `flags`：支持 `0`、`FSMOUNT_CLOEXEC(1)`、`FSMOUNT_NAMESPACE(2)`（创建于独立新挂载命名空间）及其组合；其它位返 `-EINVAL`。
+  - `attr_flags`：新挂载的属性位（允许掩码 `0xff | 0x200000`）：
+    - `MOUNT_ATTR_RDONLY(1)`、`NOSUID(2)`、`NODEV(4)`、`NOEXEC(8)`、`NODIRATIME(0x80)`、`NOSYMFOLLOW(0x200000)`；
+    - 访问时间策略位 `0x70` 仅限 `0`（`RELATIME`）、`0x10`（`NOATIME`）、`0x20`（`STRICTATIME`），其余组合返 `-EINVAL`。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`；同一个创建完成的 `fs_fd` 仅可实例化一次（状态机 `phase == 1 -> 2`，重复调用返 `-EBUSY`）。注意：`flags` 的 **`FSMOUNT_NAMESPACE(0x02)`** 是固定参考 Linux 定义的命名空间创建标志（将新挂载装入独立新挂载命名空间），而非过时测试中的非法标志。
 
-原始参数为 `int dfd, const char *path, unsigned flags`。
+## `fspick`
 
-按目录相对路径取得挂载树描述符。OPEN_TREE_CLONE 创建未连接的树，OPEN_TREE_CLOEXEC 设置执行关闭。递归和空路径由相应标志选择。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux open_tree(2)](https://man7.org/linux/man-pages/man2/open_tree.2.html)
+- **编号与原型**：RV64 / LA64 `433`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 507–518 行）
+  ```c
+  long fsfd = syscall(SYS_fspick, AT_FDCWD, "/mnt", FSPICK_CLOEXEC);
+  ```
+- **参数与宏解析**：
+  - `flags`（`0..15`）：支持 `FSPICK_CLOEXEC(1)`、`FSPICK_SYMLINK_NOFOLLOW(2)`、`FSPICK_NO_AUTOMOUNT(4)`、`FSPICK_EMPTY_PATH(8)`；未知位返 `-EINVAL`。
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`；路径必须指向挂载根本身（否则 `-EINVAL`），返回可配合 `fsconfig(..., FSCONFIG_CMD_RECONFIGURE)` 使用的配置句柄。
 
-## move_mount
+## `mount_setattr`
 
-`syscall(SYS_move_mount, from_fd, "", to_dfd, to_path, MOVE_MOUNT_F_EMPTY_PATH)`
+- **编号与原型**：RV64 / LA64 `442`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 277–303、395–398 行）
+  ```c
+  long ret = syscall(SYS_mount_setattr, AT_FDCWD, "/mnt", AT_RECURSIVE, &attr, sizeof(attr));
+  ```
+- **参数与宏解析**：
+  - `flags`：支持 `AT_SYMLINK_NOFOLLOW(0x100)`、`AT_NO_AUTOMOUNT(0x800)`、`AT_EMPTY_PATH(0x1000)`、`AT_RECURSIVE(0x8000)`。
+  - `uattr`（`usize >= 32` 且 `<= 4096`，超过 32 字节的尾部须全零否则 `-E2BIG`）：
+    ```c
+    struct mount_attr {
+        uint64_t attr_set;    /* 要开启的 MOUNT_ATTR_* 位 */
+        uint64_t attr_clr;    /* 要清除的 MOUNT_ATTR_* 位 */
+        uint64_t propagation; /* 0 或单一 MS_SHARED/SLAVE/PRIVATE/UNBINDABLE */
+        uint64_t userns_fd;   /* ID 映射用户命名空间 FD（暂不支持） */
+    };
+    ```
+- **BoarOS 支持范围与限制**：
+  - 需 `CAP_SYS_ADMIN`；`attr_set`/`attr_clr` 支持 `MOUNT_ATTR_RDONLY(1)`、`NOSUID(2)`、`NODEV(4)`、`NOEXEC(8)`、`__ATIME(0x70)`（清除旧 atime 策略时必须完整包含 `0x70` 掩码）、`NODIRATIME(0x80)`、`NOSYMFOLLOW(0x200000)`。若设置或清除 **`MOUNT_ATTR_IDMAP(0x100000)`**（映射挂载属主）则直接返回 **`-EOPNOTSUPP`**。
 
-原始参数为 `int from_dfd, const char *from_path, int to_dfd, const char *to_path, unsigned int ms_flags`。
+## `statmount`
 
-把挂载树移到 to_dfd 下的 to_path。示例使用空源路径并由 from_fd 直接指定树，MOVE_MOUNT_F_EMPTY_PATH 允许这种写法。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux move_mount(2)](https://man7.org/linux/man-pages/man2/move_mount.2.html)
+- **编号与原型**：RV64 / LA64 `457`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 538–815 行）
+  ```c
+  long ret = syscall(SYS_statmount, &req, buf, bufsize, 0U /* 或 STATMOUNT_BY_FD */);
+  ```
+- **参数与宏解析**：
+  - `req`（`size` 24..4096 字节，带尾零检查）：可通过唯一 `mnt_id`（`> KERNEL_VFS_MOUNT_UNIQUE_ID_BASE`）指定挂载，或配合 `flags = STATMOUNT_BY_FD(1)` 通过 `req->mnt_fd` 查询；`req->param` 为欲查询的 `STATMOUNT_*` 位图掩码。
+- **BoarOS 支持范围与限制**：
+  - **已实现输出字段**：`STATMOUNT_SB_BASIC(1)`、`STATMOUNT_MNT_BASIC(2)`、`STATMOUNT_PROPAGATE_FROM(4)`、`STATMOUNT_MNT_ROOT(8)`、`STATMOUNT_MNT_POINT(16)`、`STATMOUNT_FS_TYPE(32)`、`STATMOUNT_MNT_NS_ID(64)`、`STATMOUNT_SB_SOURCE(512)`、`STATMOUNT_SUPPORTED_MASK(4096)`。
+  - **暂不支持字段**（不会置入返回 `stx.mask`，仅请求 `MNT_OPTS`/`FS_SUBTYPE`/`OPT_ARRAY`/`OPT_SEC_ARRAY`/`MNT_UIDMAP`/`MNT_GIDMAP` 且缓冲区恰好等于 512 字节时不扩写字符串）：若用户按另一命名空间数字 ID 查询（`mnt_ns_id != 当前`），返回 `-EOPNOTSUPP`。缓冲区不足容纳请求字符串返 `-EOVERFLOW`。
 
-## fsopen
+## `listmount`
 
-`syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC)`
-
-原始参数为 `const char *fs_name, unsigned int flags`。
-
-为指定名称的文件系统准备配置上下文，返回上下文描述符。FSOPEN_CLOEXEC 设置执行关闭标志。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux fsopen(2)](https://man7.org/linux/man-pages/man2/fsopen.2.html)
-
-## fsconfig
-
-`syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0)`
-
-原始参数为 `int fs_fd, unsigned int cmd, const char *key, const void *value, int aux`。
-
-向文件系统上下文发出命令。本例用 FSCONFIG_CMD_CREATE 完成实例创建，后三个参数为占位。设置配置项时由命令决定 `key`、`value` 和 `aux` 的含义。设置 tmpfs 容量可以调用 `syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "size", "64m", 0)`。`FSCONFIG_SET_FLAG` 只接收参数名。`FSCONFIG_SET_PATH` 接收路径并用 `aux` 指定解析相对路径的目录描述符。`FSCONFIG_SET_FD` 通过 `aux` 指定已有描述符。具体可配置键取决于文件系统。`FSCONFIG_CMD_CREATE_EXCL` 要求取得独立实例，`FSCONFIG_CMD_RECONFIGURE` 将配置应用到已选挂载。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux fsconfig(2)](https://man7.org/linux/man-pages/man2/fsconfig.2.html)
-
-## fsmount
-
-`int fsmount(int fsfd, unsigned int flags, unsigned int attr_flags)`。两架构编号都是 432。调用者先用 `fsopen()` 取得文件系统上下文，并用 `fsconfig()` 请求建立文件系统实例。具备系统管理能力 `CAP_SYS_ADMIN` 的调用者可通过 `fsmount()` 从该上下文创建挂载。下面的函数返回一个尚未连接到挂载树的只读 tmpfs 挂载描述符，调用者可以用 `move_mount()` 挂接它，也可以关闭描述符来释放引用。
-
-```c
-#define _GNU_SOURCE
-#include <errno.h>
-#include <linux/mount.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-static int open_readonly_tmpfs_mount(void)
-{
-    int fsfd = syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
-    if (fsfd == -1)
-        return -1;
-    int mountfd = -1;
-    if (syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0)
-        mountfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, MOUNT_ATTR_RDONLY);
-    int saved_errno = errno;
-    close(fsfd);
-    if (mountfd == -1)
-        errno = saved_errno;
-    return mountfd;
-}
-```
-
-| 参数 | 取值与效果 |
-| --- | --- |
-| `fsfd` | 已建立实例的文件系统上下文描述符。`FSCONFIG_CMD_CREATE` 将上下文推进到可以创建挂载的阶段。 |
-| `flags` | 传 `0` 创建挂载描述符。`FSMOUNT_CLOEXEC`（`0x01`）为返回的描述符设置执行关闭。`FSMOUNT_NAMESPACE`（`0x02`）把树放进新建挂载命名空间并返回该命名空间的描述符。两位可以组合。 |
-| `attr_flags` | `MOUNT_ATTR_RDONLY` 把该视图设为只读。`MOUNT_ATTR_NOSUID`、`MOUNT_ATTR_NODEV`、`MOUNT_ATTR_NOEXEC`、`MOUNT_ATTR_NOSYMFOLLOW` 分别抑制文件特权位、设备节点访问、程序执行和符号链接跟随。`MOUNT_ATTR_NOATIME` 和 `MOUNT_ATTR_STRICTATIME` 互斥。`MOUNT_ATTR_NODIRATIME` 单独控制目录访问时间。传 `0` 使用默认相对访问时间策略。 |
-
-未知的标志或非法属性组合返回 `EINVAL`。权限不足返回 `EPERM`。无效描述符返回 `EBADF`，对象类型错误返回 `EINVAL`。已经被使用的配置上下文返回 `EBUSY`。创建时一旦上下文进入已使用阶段，后续描述符安装失败也会释放本次新建的对象，应用应重新建立上下文后再试。
-
-用新版常量时，例子中的 `FSMOUNT_CLOEXEC` 可改为 `FSMOUNT_CLOEXEC | FSMOUNT_NAMESPACE`，此时返回的是命名空间描述符，可传给 `setns(nsfd, CLONE_NEWNS)`。这个变化只来自第二个参数。第三个参数的 `MOUNT_ATTR_RDONLY` 仍然作用于挂载视图。
-
-[BoarOS 参数检查](../../kernel/syscall/mount.c#L475) · [挂载对象的发布](../../fs/mount_context.c#L476) · [VFAT 测试中的挂载上下文](../../tests/userland/fat32.c#L264) · [Linux fsmount(2)](https://man7.org/linux/man-pages/man2/fsmount.2.html) · [参考 Linux 的新标志](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/include/uapi/linux/mount.h#L113)
-
-## fspick
-
-`syscall(SYS_fspick, dirfd, path, FSPICK_CLOEXEC)`
-
-原始参数为 `int dfd, const char *path, unsigned int flags`。
-
-以路径所在的挂载根为对象打开重配置上下文。FSPICK_CLOEXEC 设置描述符的执行关闭标志。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux fspick(2)](https://man7.org/linux/man-pages/man2/fspick.2.html)
-
-## mount_setattr
-
-`syscall(SYS_mount_setattr, dirfd, path, AT_RECURSIVE, &attr, sizeof(attr))`
-
-原始参数为 `int dfd, const char *path, unsigned int flags, struct mount_attr *uattr, size_t usize`。
-
-改变 path 处的挂载属性。attr_set 和 attr_clr 分别设置和清除属性，propagation 选择传播方式。AT_RECURSIVE 将请求应用于子挂载。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L399) · [Linux mount_setattr(2)](https://man7.org/linux/man-pages/man2/mount_setattr.2.html)
-
-## statmount
-
-`syscall(SYS_statmount, &req, buf, bufsize, 0U)`
-
-原始参数为 `const struct mnt_id_req *req, struct statmount *buf, size_t bufsize, unsigned int flags`。
-
-查询 req 选定的挂载对象和字段。req 是带尺寸及标识的 struct mnt_id_req，buf 接收 struct statmount 和尾部字符串，bufsize 为容量。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L405) · [Linux statmount(2)](https://man7.org/linux/man-pages/man2/statmount.2.html)
-
-## listmount
-
-`syscall(SYS_listmount, &req, ids, nr_ids, 0U)`
-
-原始参数为 `const struct mnt_id_req *req, u64 *mnt_ids, size_t nr_mnt_ids, unsigned int flags`。
-
-枚举 req 选定挂载树中的挂载标识。ids 是 64 位标识数组，nr_ids 是容量，返回实际写入的标识数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L408) · [Linux listmount(2)](https://man7.org/linux/man-pages/man2/listmount.2.html)
+- **编号与原型**：RV64 / LA64 `458`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 909–952 行）
+  ```c
+  long count = syscall(SYS_listmount, &req, ids, nr_ids, 0U /* 或 LISTMOUNT_REVERSE */);
+  ```
+- **参数与宏解析**：
+  - `req->mnt_id`：起始参考挂载唯一 ID（传 `LSMT_ROOT = UINT64_MAX` 表示从根挂载开始枚举）；`req->param`：分页游标（上一次结果最后一个 ID）。
+  - `flags`：仅支持 `0` 或 `LISTMOUNT_REVERSE(1)`（按 ID 降序返回），其余返 `-EINVAL`。
+- **BoarOS 支持范围与限制**：
+  - 单次请求 `nr_mnt_ids` 上限 **`1,000,000`**（超过返回 `-EOVERFLOW`）。可通过 `req->mnt_ns_fd` 查询已打开挂载命名空间，但若只传跨命名空间数值 ID `req->mnt_ns_id`（不同于当前）则返回 `-EOPNOTSUPP`。

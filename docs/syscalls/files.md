@@ -1,641 +1,673 @@
 # 文件、路径与读写
 
-[系统调用总表](../syscalls.md)
+本页说明 BoarOS 在路径解析、描述符管理、普通/向量与零拷贝 I/O、文件元数据（`stat`/`statx`/`statfs`）、扩展属性（`xattr`）、`fcntl`/`ioctl` 多路控制、内存文件 `memfd_create` 与缓存页统计 `cachestat` 方面的 **79 个**系统调用。
 
-调用示例使用 C 库的 `syscall()`。调用者在包含 `<unistd.h>` 和 `<sys/syscall.h>` 后用 `SYS_*` 指定系统调用号，结构体和标志使用各接口对应的用户态头文件。示例中的变量由调用者准备。原始陷入的负错误码经 C 库的 `syscall()` 转换为 −1 并写入 `errno`。内核与 C 库的同名高级包装语义有差别时，在对应条目内单独说明。 [Linux syscall(2)](https://man7.org/linux/man-pages/man2/syscall.2.html)
+### 全局约束与架构快路径
 
-实现与验证入口见[子系统说明](../modules/kernel-files.md)。该子系统的一项专题测试可用 `make test-selected-abi-riscv` 运行。
+- **快路径**：`read(63)`、`write(64)` 与 `lseek(62)` 走 [kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 946–951 行的系统调用分派快路径。
+- **核心上限**：进程描述符表初始容量 `32`，上限受 **`RLIMIT_NOFILE` 内核硬封顶 `1024`**（[fs/files/private.h](../../fs/files/private.h) 第 40–41 行）；最大路径长 `KERNEL_FS_PATH_MAX = 4096`；单次内核读写截断上限为页对齐的 `INT32_MAX`（`KERNEL_FILES_MAX_RW_COUNT`），`readv`/`writev` 类操作每次最大 `1024` 段（越界返 `-EINVAL`）。
+- **旧编号说明**：BoarOS 继续保留 `renameat(38)`（标记为 `BoarOS 旧入口`）；磁盘配额 `quotactl(60)` 尚未接入（返 `-ENOSYS`）。
 
-## setxattr
+> **调用约定提示**：下文错误码如 `-EINVAL`、`-EOPNOTSUPP` 均指内核陷入指令在返回值寄存器中返回的负值；经由标准 C 库 `syscall(2)` 调用时，C 库统一将其转换为返回 `-1` 并设置线程局部 `errno`；具名 C 库函数则按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，少数如 `posix_fadvise(2)` 直接返回正错误号），详见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)。
 
-`syscall(SYS_setxattr, path, name, value, size, flags)`
+---
 
-原始参数为 `const char *path, const char *name, const void *value, size_t size, int flags`。
+## `setxattr`
 
-在路径指向的文件上设置扩展属性。将 `value` 指向的 `size` 字节写到属性 `name`。三个设置入口共有的 `flags` 可以是 0、`XATTR_CREATE` 或 `XATTR_REPLACE`。0 允许新建与覆盖，`XATTR_CREATE` 在属性已存在时返回 `EEXIST`，`XATTR_REPLACE` 在属性缺失时返回 `ENODATA`。列表和读取接口允许以 `size=0` 查询所需空间。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux setxattr(2)](https://man7.org/linux/man-pages/man2/setxattr.2.html)
+- **编号与原型**：RV64 / LA64 `5`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 1787–1815 行与 [fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  int setxattr(const char *path, const char *name, const void *value, size_t size, int flags);
+  ```
+- **参数与支持范围**：设置路径对应文件的扩展属性 `name`（最大 `255` 字节）与值（最大 `65536` 字节）；`flags` 仅允许 `0`、`XATTR_CREATE(1，已存在返 -EEXIST)` 与 `XATTR_REPLACE(2，不存在返 -ENODATA)`，其它位 `-EINVAL`；属性名越界返 `-ERANGE`，值超 `64 KiB` 返 `-E2BIG`；无后端扩展属性节点对象（如管道/套接字）返 `-EOPNOTSUPP`。
 
-## lsetxattr
+## `lsetxattr`
 
-`syscall(SYS_lsetxattr, path, name, value, size, flags)`
+- **编号与原型**：RV64 / LA64 `6`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  int lsetxattr(const char *path, const char *name, const void *value, size_t size, int flags);
+  ```
+- **支持范围**：语义同 `setxattr`，但不跟随末级符号链接，作用于符号链接节点本身。
 
-原始参数为 `const char *path, const char *name, const void *value, size_t size, int flags`。
+## `fsetxattr`
 
-设置路径末级符号链接本身的扩展属性。name 指定属性名，value 和 size 指定属性内容。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux lsetxattr(2)](https://man7.org/linux/man-pages/man2/lsetxattr.2.html)
+- **编号与原型**：RV64 / LA64 `7`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags);
+  ```
+- **支持范围**：语义同 `setxattr`，按已打开文件描述符 `fd` 操作；拒绝 `O_PATH` 描述符（`-EBADF`）。
 
-## fsetxattr
+## `getxattr`
 
-`syscall(SYS_fsetxattr, fd, name, value, size, flags)`
+- **编号与原型**：RV64 / LA64 `8`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  ssize_t getxattr(const char *path, const char *name, void *value, size_t size);
+  ```
+- **支持范围**：读取属性 `name` 的内容；当 `size == 0` 时仅返回属性值所需字节长度；缓冲不足返 `-ERANGE`。
 
-原始参数为 `int fd, const char *name, const void *value, size_t size, int flags`。
+## `lgetxattr`
 
-在已打开的 fd 所引用的对象上设置扩展属性，将 value 指向的 size 字节写入属性 name。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux fsetxattr(2)](https://man7.org/linux/man-pages/man2/fsetxattr.2.html)
+- **编号与原型**：RV64 / LA64 `9`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  ssize_t lgetxattr(const char *path, const char *name, void *value, size_t size);
+  ```
+- **支持范围**：不跟随末级符号链接读取符号链接本身的扩展属性。
 
-## getxattr
+## `fgetxattr`
 
-`syscall(SYS_getxattr, path, name, value, size)`
+- **编号与原型**：RV64 / LA64 `10`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  ssize_t fgetxattr(int fd, const char *name, void *value, size_t size);
+  ```
+- **支持范围**：按打开描述符 `fd` 读取扩展属性；`O_PATH` 返 `-EBADF`。
 
-原始参数为 `const char *path, const char *name, void *value, size_t size`。
+## `listxattr`
 
-将路径所指对象的扩展属性 name 读入 value。size 为缓冲区容量，返回属性字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux getxattr(2)](https://man7.org/linux/man-pages/man2/getxattr.2.html)
+- **编号与原型**：RV64 / LA64 `11`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  ssize_t listxattr(const char *path, char *list, size_t size);
+  ```
+- **支持范围**：以连续 `\0` 分隔格式输出对象全部扩展属性键名（`size == 0` 返回总字节数；无底层数据节点如管道/套接字返 `0`）。
 
-## lgetxattr
+## `llistxattr`
 
-`syscall(SYS_lgetxattr, path, name, value, size)`
+- **编号与原型**：RV64 / LA64 `12`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  ssize_t llistxattr(const char *path, char *list, size_t size);
+  ```
+- **支持范围**：不跟随末级符号链接枚举扩展属性键名列表。
 
-原始参数为 `const char *path, const char *name, void *value, size_t size`。
+## `flistxattr`
 
-读取路径末级符号链接本身的属性 name。value 指向输出缓冲区，size 为容量。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux lgetxattr(2)](https://man7.org/linux/man-pages/man2/lgetxattr.2.html)
+- **编号与原型**：RV64 / LA64 `13`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  ssize_t flistxattr(int fd, char *list, size_t size);
+  ```
+- **支持范围**：按描述符 `fd` 枚举扩展属性键名；`O_PATH` 返 `-EBADF`。
 
-## fgetxattr
+## `removexattr`
 
-`syscall(SYS_fgetxattr, fd, name, value, size)`
+- **编号与原型**：RV64 / LA64 `14`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  int removexattr(const char *path, const char *name);
+  ```
+- **支持范围**：删除路径目标上的扩展属性 `name`。
 
-原始参数为 `int fd, const char *name, void *value, size_t size`。
+## `lremovexattr`
 
-读取 fd 所引用对象的属性 name。value 指向输出缓冲区，size 为容量。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux fgetxattr(2)](https://man7.org/linux/man-pages/man2/fgetxattr.2.html)
+- **编号与原型**：RV64 / LA64 `15`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  int lremovexattr(const char *path, const char *name);
+  ```
+- **支持范围**：不跟随末级符号链接删除扩展属性。
 
-## listxattr
-
-`syscall(SYS_listxattr, path, list, size)`
-
-原始参数为 `const char *path, char *list, size_t size`。
-
-把路径所指对象的属性名写为连续的以 NUL 结尾的字符串，list 是输出缓冲区，size 是容量。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux listxattr(2)](https://man7.org/linux/man-pages/man2/listxattr.2.html)
-
-## llistxattr
-
-`syscall(SYS_llistxattr, path, list, size)`
-
-原始参数为 `const char *path, char *list, size_t size`。
-
-枚举路径末级符号链接本身的属性名。list 接收连续的以 NUL 结尾的字符串，size 为容量。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux llistxattr(2)](https://man7.org/linux/man-pages/man2/llistxattr.2.html)
-
-## flistxattr
-
-`syscall(SYS_flistxattr, fd, list, size)`
-
-原始参数为 `int fd, char *list, size_t size`。
-
-枚举 fd 所引用对象的属性名。list 接收连续的以 NUL 结尾的字符串，size 为容量。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux flistxattr(2)](https://man7.org/linux/man-pages/man2/flistxattr.2.html)
-
-## removexattr
-
-`syscall(SYS_removexattr, path, name)`
-
-原始参数为 `const char *path, const char *name`。
-
-删除路径所指对象的扩展属性 name。属性不存在时返回 ENODATA。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux removexattr(2)](https://man7.org/linux/man-pages/man2/removexattr.2.html)
-
-## lremovexattr
-
-`syscall(SYS_lremovexattr, path, name)`
-
-原始参数为 `const char *path, const char *name`。
-
-删除末级符号链接本身的扩展属性 name。属性不存在时返回 ENODATA。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux lremovexattr(2)](https://man7.org/linux/man-pages/man2/lremovexattr.2.html)
-
-## fremovexattr
-
-`syscall(SYS_fremovexattr, fd, name)`
-
-原始参数为 `int fd, const char *name`。
-
-删除 fd 所引用对象的扩展属性 name。属性不存在时返回 ENODATA。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L332) · [Linux fremovexattr(2)](https://man7.org/linux/man-pages/man2/fremovexattr.2.html)
-
-## getcwd
-
-`syscall(SYS_getcwd, buf, size)`
-
-原始参数为 `char *buf, unsigned long size`。
-
-把调用进程的当前工作目录写入 buf。size 包含末尾 NUL 的空间，原始调用返回写入的字节数。空间不足返回 ERANGE。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L443) · [Linux getcwd(2)](https://man7.org/linux/man-pages/man2/getcwd.2.html)
-
-## dup
-
-`syscall(SYS_dup, oldfd)`
-
-原始参数为 `unsigned int fildes`。
-
-为 oldfd 的打开文件分配最小可用的新描述符。两个描述符共享文件偏移和文件状态，返回新描述符。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L368) · [Linux dup(2)](https://man7.org/linux/man-pages/man2/dup.2.html)
-
-## dup3
-
-`syscall(SYS_dup3, oldfd, newfd, O_CLOEXEC)`
-
-原始参数为 `unsigned int oldfd, unsigned int newfd, int flags`。
-
-将 oldfd 的打开文件复制到指定的 newfd。O_CLOEXEC 设置新描述符的执行关闭标志，也可传 0。两个编号相同时返回 EINVAL。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L373) · [Linux dup3(2)](https://man7.org/linux/man-pages/man2/dup3.2.html)
-
-## fcntl
-
-`syscall(SYS_fcntl, fd, F_GETFL, 0)`
-
-原始参数为 `unsigned int fd, unsigned int cmd, unsigned long arg`。
-
-按 cmd 操作描述符或打开文件对象。本例查询 fd 的访问模式和状态标志，第三个参数为占位。锁命令接收 struct flock 指针，复制命令接收新描述符的下界。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L378) · [Linux fcntl(2)](https://man7.org/linux/man-pages/man2/fcntl.2.html)
-
-## ioctl
-
-`syscall(SYS_ioctl, fd, FIONREAD, &bytes)`
-
-原始参数为 `unsigned int fd, unsigned int cmd, unsigned long arg`。
-
-向 fd 所引用对象提交控制命令。本例用 FIONREAD 将当前可读字节数写入 int 输出参数 bytes。命令选择参数的布局和输入输出方向，具体命令由对象实现。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L383) · [Linux ioctl(2)](https://man7.org/linux/man-pages/man2/ioctl.2.html)
-
-## flock
-
-`syscall(SYS_flock, fd, LOCK_EX | LOCK_NB)`
-
-原始参数为 `unsigned int fd, unsigned int cmd`。
-
-尝试给打开文件取得排他协作锁。LOCK_NB 使竞争时立即返回 EWOULDBLOCK。LOCK_SH 申请共享锁，LOCK_UN 释放锁。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L227) · [Linux flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html)
-
-## mknodat
-
-`syscall(SYS_mknodat, dirfd, pathname, mode, dev)`
-
-原始参数为 `int dfd, const char *filename, umode_t mode, unsigned dev`。
-
-在 dirfd 指定目录下建立 pathname。mode 同时给出文件类型和权限位，创建设备节点时 dev 编码主次设备号并检查创建设备节点的权限。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L459) · [Linux mknodat(2)](https://man7.org/linux/man-pages/man2/mknodat.2.html)
-
-## mkdirat
-
-`syscall(SYS_mkdirat, dirfd, pathname, mode)`
-
-原始参数为 `int dfd, const char *pathname, umode_t mode`。
-
-创建目录。pathname 为绝对路径或以 dirfd 为基准的相对路径，mode 给出请求权限，创建掩码参与最终权限计算。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L462) · [Linux mkdirat(2)](https://man7.org/linux/man-pages/man2/mkdirat.2.html)
-
-## unlinkat
-
-`syscall(SYS_unlinkat, dirfd, pathname, AT_REMOVEDIR)`
-
-原始参数为 `int dfd, const char *pathname, int flag`。
-
-从目录中移除 pathname 指定的名称。AT_REMOVEDIR 选择删除空目录，传 0 选择删除非目录项。其它硬链接及已打开引用各自保有对象。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L467) · [Linux unlinkat(2)](https://man7.org/linux/man-pages/man2/unlinkat.2.html)
-
-## symlinkat
-
-`syscall(SYS_symlinkat, target, newdirfd, linkpath)`
-
-原始参数为 `const char *oldname, int newdfd, const char *newname`。
-
-在 newdirfd 指定目录下建立 linkpath，把 target 字符串写成链接内容。目标可以稍后创建。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L472) · [Linux symlinkat(2)](https://man7.org/linux/man-pages/man2/symlinkat.2.html)
-
-## linkat
-
-`syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, 0)`
-
-原始参数为 `int olddfd, const char *oldname, int newdfd, const char *newname, int flags`。
-
-给 oldpath 指向的对象建立 newpath 硬链接，两个相对路径各自使用对应目录描述符。AT_SYMLINK_FOLLOW 跟随源路径末级符号链接，传 0 使用链接本身。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L451) · [Linux linkat(2)](https://man7.org/linux/man-pages/man2/linkat.2.html)
-
-## renameat
-
-`syscall(38L, olddirfd, oldpath, newdirfd, newpath)`
-
-固定参考 Linux 原生表使用 `renameat2`。BoarOS 的旧编号可直接传给 `syscall()`。
-
-原始参数为 `int olddfd, const char *oldname, int newdfd, const char *newname`。
-
-在同一文件系统内移动名称。四个路径参数与 renameat2 相同，旧编号等效于 renameat2 的 flags 为 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L454) · [Linux renameat(2)](https://man7.org/linux/man-pages/man2/renameat.2.html)
-
-## statfs
-
-`syscall(SYS_statfs, path, &buf)`
-
-原始参数为 `const char *path, struct statfs *buf`。
-
-查询 path 所在的文件系统，向 struct statfs 输出文件系统类型、块大小和用量等信息。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L438) · [Linux statfs(2)](https://man7.org/linux/man-pages/man2/statfs.2.html)
-
-## fstatfs
-
-`syscall(SYS_fstatfs, fd, &buf)`
-
-原始参数为 `unsigned int fd, struct statfs *buf`。
-
-查询 fd 所属文件系统，向 struct statfs 输出类型、块大小、用量和挂载属性。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L438) · [Linux fstatfs(2)](https://man7.org/linux/man-pages/man2/fstatfs.2.html)
-
-## truncate
-
-`syscall(SYS_truncate, path, length)`
-
-原始参数为 `const char *path, long length`。
-
-将 path 指向的普通文件调整为 length 字节。缩短后读不到原尾部，扩展部分读取为零。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L477) · [Linux truncate(2)](https://man7.org/linux/man-pages/man2/truncate.2.html)
-
-## ftruncate
-
-`syscall(SYS_ftruncate, fd, length)`
-
-原始参数为 `unsigned int fd, off_t length`。
-
-把可写 fd 对应文件的长度调整为 length 字节。文件位置继续由打开文件对象保存。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L483) · [Linux ftruncate(2)](https://man7.org/linux/man-pages/man2/ftruncate.2.html)
-
-## fallocate
-
-`syscall(SYS_fallocate, fd, FALLOC_FL_KEEP_SIZE, offset, len)`
-
-原始参数为 `int fd, int mode, loff_t offset, loff_t len`。
-
-为 fd 从 offset 起的 len 字节预留空间，FALLOC_FL_KEEP_SIZE 保持逻辑文件长度。打洞、清零等模式根据文件系统实现处理。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L480) · [Linux fallocate(2)](https://man7.org/linux/man-pages/man2/fallocate.2.html)
-
-## faccessat
-
-`syscall(SYS_faccessat, dirfd, path, R_OK)`
-
-原始参数为 `int dfd, const char *filename, int mode`。
-
-检查调用者能否读取 path 指向的对象。R_OK 请求读权限，W_OK 和 X_OK 分别请求写和执行权限，F_OK 查询名称是否存在。使用真实身份。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L585) · [Linux faccessat(2)](https://man7.org/linux/man-pages/man2/faccessat.2.html)
-
-## chdir
-
-`syscall(SYS_chdir, path)`
-
-原始参数为 `const char *filename`。
-
-把进程的当前工作目录切换为 path。路径必须解析到可搜索目录。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L446) · [Linux chdir(2)](https://man7.org/linux/man-pages/man2/chdir.2.html)
-
-## fchdir
-
-`syscall(SYS_fchdir, fd)`
-
-原始参数为 `unsigned int fd`。
-
-通过已打开的目录描述符设置当前工作目录，检查目标类型和搜索权限。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L446) · [Linux fchdir(2)](https://man7.org/linux/man-pages/man2/fchdir.2.html)
-
-## chroot
-
-`syscall(SYS_chroot, path)`
-
-原始参数为 `const char *filename`。
-
-把调用进程的路径解析根切换为 path 指定的目录，检查 CAP_SYS_CHROOT 能力。当前工作目录由独立接口设置。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L446) · [Linux chroot(2)](https://man7.org/linux/man-pages/man2/chroot.2.html)
-
-## fchmod
-
-`syscall(SYS_fchmod, fd, mode)`
-
-原始参数为 `unsigned int fd, umode_t mode`。
-
-改变 fd 指向对象的权限位，按所有者身份和相应能力检查。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L426) · [Linux fchmod(2)](https://man7.org/linux/man-pages/man2/fchmod.2.html)
-
-## fchmodat
-
-`syscall(SYS_fchmodat, dirfd, path, mode)`
-
-原始参数为 `int dfd, const char *filename, umode_t mode`。
-
-改变 dirfd 下 path 指向对象的权限位。原始调用传三个参数，带路径标志的调用使用 fchmodat2。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L426) · [Linux fchmodat(2)](https://man7.org/linux/man-pages/man2/fchmodat.2.html)
-
-## fchownat
-
-`syscall(SYS_fchownat, dirfd, path, owner, group, flags)`
-
-原始参数为 `int dfd, const char *filename, uid_t user, gid_t group, int flag`。
-
-修改对象的所有者和组，owner 或 group 为对应无符号类型的 −1 时保留该字段。flags 影响末级符号链接解析。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L421) · [Linux fchownat(2)](https://man7.org/linux/man-pages/man2/fchownat.2.html)
-
-## fchown
-
-`syscall(SYS_fchown, fd, owner, group)`
-
-原始参数为 `unsigned int fd, uid_t user, gid_t group`。
-
-修改 fd 指向对象的所有者和组。owner 或 group 为对应无符号类型的 −1 时保留该字段。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L421) · [Linux fchown(2)](https://man7.org/linux/man-pages/man2/fchown.2.html)
-
-## openat
-
-`syscall(SYS_openat, dirfd, path, O_CREAT | O_WRONLY | O_CLOEXEC, 0644)`
-
-原始参数为 `int dfd, const char *filename, int flags, umode_t mode`。
-
-解析路径并取得打开文件描述符。O_CREAT 允许创建，O_WRONLY 请求只写，O_CLOEXEC 使新描述符在成功执行新程序时关闭。0644 是八进制请求权限，创建时受 umask 约束。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L503) · [Linux openat(2)](https://man7.org/linux/man-pages/man2/openat.2.html)
-
-## close
-
-`syscall(SYS_close, fd)`
-
-原始参数为 `unsigned int fd`。
-
-从描述符表移除 fd。其它描述符或内核操作仍持有引用时，对象继续存活。无效 fd 返回 EBADF。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L518) · [Linux close(2)](https://man7.org/linux/man-pages/man2/close.2.html)
-
-## pipe2
-
-`syscall(SYS_pipe2, pipefd, O_NONBLOCK | O_CLOEXEC)`
-
-原始参数为 `int *fildes, int flags`。
-
-创建管道，将读端和写端按顺序写入 int pipefd[2]。O_NONBLOCK 设置非阻塞状态，O_CLOEXEC 设置执行关闭标志。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L388) · [Linux pipe2(2)](https://man7.org/linux/man-pages/man2/pipe2.2.html)
-
-## getdents64
-
-`syscall(SYS_getdents64, fd, buf, count)`
-
-原始参数为 `unsigned int fd, struct linux_dirent64 *dirent, unsigned int count`。
-
-从目录 fd 当前枚举位置读取变长 linux_dirent64 记录。count 为缓冲区字节数，返回实际占用字节数，枚举结束返回 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L567) · [Linux getdents64(2)](https://man7.org/linux/man-pages/man2/getdents64.2.html)
-
-## lseek
-
-`syscall(SYS_lseek, fd, offset, SEEK_SET)`
-
-原始参数为 `unsigned int fd, off_t offset, unsigned int whence`。
-
-调整 fd 的共享文件位置。offset 为有符号字节偏移，SEEK_SET 相对文件起点，SEEK_CUR 相对当前位置，SEEK_END 相对文件长度。成功返回绝对偏移。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L950) · [Linux lseek(2)](https://man7.org/linux/man-pages/man2/lseek.2.html)
-
-## read
-
-`syscall(SYS_read, fd, buf, count)`
-
-原始参数为 `unsigned int fd, char *buf, size_t count`。
-
-向 buf 写入从 fd 读取的最多 count 字节，成功返回实际字节数。普通文件到达末尾时返回 0，部分进展以短读取返回。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L946) · [Linux read(2)](https://man7.org/linux/man-pages/man2/read.2.html)
-
-## write
-
-`syscall(SYS_write, fd, buf, count)`
-
-原始参数为 `unsigned int fd, const char *buf, size_t count`。
-
-从 buf 向 fd 写入最多 count 字节，返回已接受的字节数。普通文件更新相应偏移。已经完成的前缀可以先于故障以短写返回。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L948) · [Linux write(2)](https://man7.org/linux/man-pages/man2/write.2.html)
-
-## readv
-
-`syscall(SYS_readv, fd, iov, iovcnt)`
-
-原始参数为 `unsigned long fd, const struct iovec *vec, unsigned long vlen`。
-
-按顺序向 iov 数组描述的各缓冲区读取。iovcnt 是元素个数，返回整个数组实际读入的字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L528) · [Linux readv(2)](https://man7.org/linux/man-pages/man2/readv.2.html)
-
-## writev
-
-`syscall(SYS_writev, fd, iov, iovcnt)`
-
-原始参数为 `unsigned long fd, const struct iovec *vec, unsigned long vlen`。
-
-按顺序写入 iov 数组描述的各缓冲区。iovcnt 是元素个数，返回实际写入的总字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L562) · [Linux writev(2)](https://man7.org/linux/man-pages/man2/writev.2.html)
-
-## pread64
-
-`syscall(SYS_pread64, fd, buf, count, pos)`
-
-原始参数为 `unsigned int fd, char *buf, size_t count, loff_t pos`。
-
-从 fd 的 pos 字节处读取最多 count 字节到 buf。保留打开文件的共享位置。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L533) · [Linux pread64(2)](https://man7.org/linux/man-pages/man2/pread64.2.html)
-
-## pwrite64
-
-`syscall(SYS_pwrite64, fd, buf, count, pos)`
-
-原始参数为 `unsigned int fd, const char *buf, size_t count, loff_t pos`。
-
-向 fd 的 pos 字节处写入 buf 中的最多 count 字节，保留共享位置。带追加状态的打开文件按实现的追加规则处理。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L538) · [Linux pwrite64(2)](https://man7.org/linux/man-pages/man2/pwrite64.2.html)
-
-## preadv
-
-`syscall(SYS_preadv, fd, iov, iovcnt, pos, 0UL)`
-
-原始参数为 `unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h`。
-
-从显式偏移 pos 开始向 iov 数组读取。原始 64 位入口保留第五个参数槽，示例传 0。共享位置继续由其它操作使用。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L543) · [Linux preadv(2)](https://man7.org/linux/man-pages/man2/preadv.2.html)
-
-## pwritev
-
-`syscall(SYS_pwritev, fd, iov, iovcnt, pos, 0UL)`
-
-原始参数为 `unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h`。
-
-从显式偏移 pos 开始向 fd 写入 iov 数组中的内容。原始 64 位入口保留第五个槽，示例传 0。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L543) · [Linux pwritev(2)](https://man7.org/linux/man-pages/man2/pwritev.2.html)
-
-## sendfile
-
-`syscall(SYS_sendfile, out_fd, in_fd, &offset, count)`
-
-原始参数为 `int out_fd, int in_fd, loff_t *offset, size_t count`。
-
-在内核里从 in_fd 向 out_fd 传输最多 count 字节。offset 指向输入端偏移并在成功传输后推进，传空指针则使用输入端共享位置。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L554) · [Linux sendfile(2)](https://man7.org/linux/man-pages/man2/sendfile.2.html)
-
-## vmsplice
-
-`syscall(SYS_vmsplice, fd, iov, nr_segs, SPLICE_F_NONBLOCK)`
-
-原始参数为 `int fd, const struct iovec *iov, unsigned long nr_segs, unsigned int flags`。
-
-在用户向量与管道 fd 之间传输，方向由 fd 的读端或写端决定。nr_segs 是向量个数，SPLICE_F_NONBLOCK 请求非阻塞操作。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L548) · [Linux vmsplice(2)](https://man7.org/linux/man-pages/man2/vmsplice.2.html)
-
-## splice
-
-`syscall(SYS_splice, fd_in, off_in, fd_out, off_out, len, flags)`
-
-原始参数为 `int fd_in, loff_t *off_in, int fd_out, loff_t *off_out, size_t len, unsigned int flags`。
-
-在描述符间移动最多 len 字节，至少一端为管道。普通文件的显式偏移指针接收更新值，管道端偏移须为空。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L548) · [Linux splice(2)](https://man7.org/linux/man-pages/man2/splice.2.html)
-
-## tee
-
-`syscall(SYS_tee, fd_in, fd_out, len, SPLICE_F_NONBLOCK)`
-
-原始参数为 `int fdin, int fdout, size_t len, unsigned int flags`。
-
-把输入管道的最多 len 字节复制到输出管道，输入内容继续留在原管道。返回实际复制的字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L548) · [Linux tee(2)](https://man7.org/linux/man-pages/man2/tee.2.html)
-
-## readlinkat
-
-`syscall(SYS_readlinkat, dirfd, path, buf, bufsiz)`
-
-原始参数为 `int dfd, const char *path, char *buf, int bufsiz`。
-
-把末级符号链接的内容写入 buf，最多 bufsiz 字节，返回实际长度。输出直接按返回长度处理。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L591) · [Linux readlinkat(2)](https://man7.org/linux/man-pages/man2/readlinkat.2.html)
-
-## newfstatat
-
-`syscall(SYS_newfstatat, dirfd, path, &buf, AT_SYMLINK_NOFOLLOW)`
-
-原始参数为 `int dfd, const char *filename, struct stat *statbuf, int flag`。
-
-查询目录相对路径的文件属性。AT_SYMLINK_NOFOLLOW 查询末级符号链接本身，buf 指向 struct stat。C 库公开名称为 fstatat。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L580) · [Linux newfstatat(2)](https://man7.org/linux/man-pages/man2/newfstatat.2.html)
-
-## fstat
-
-`syscall(SYS_fstat, fd, &buf)`
-
-原始参数为 `unsigned int fd, struct stat *statbuf`。
-
-查询 fd 引用对象的文件属性，并填写 struct stat。无效 fd 返回 EBADF。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L625) · [Linux fstat(2)](https://man7.org/linux/man-pages/man2/fstat.2.html)
-
-## sync
-
-`syscall(SYS_sync)`
-
-该入口只接收调用编号。
-
-请求同步各挂载文件系统的待写入数据和元数据。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L488) · [Linux sync(2)](https://man7.org/linux/man-pages/man2/sync.2.html)
-
-## fsync
-
-`syscall(SYS_fsync, fd)`
-
-原始参数为 `unsigned int fd`。
-
-同步文件内容以及该文件所需的元数据，等待文件系统持久化完成。成功返回 0，失败返回对应错误。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L492) · [Linux fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)
-
-## fdatasync
-
-`syscall(SYS_fdatasync, fd)`
-
-原始参数为 `unsigned int fd`。
-
-同步文件数据和读取它所必需的元数据，例如文件长度。成功返回 0，失败返回对应错误。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L492) · [Linux fdatasync(2)](https://man7.org/linux/man-pages/man2/fdatasync.2.html)
-
-## sync_file_range
-
-`syscall(SYS_sync_file_range, fd, offset, length, SYNC_FILE_RANGE_WRITE)`
-
-原始参数为 `int fd, loff_t offset, loff_t nbytes, unsigned int flags`。
-
-对 fd 指定的字节范围发起写回。长度 0 表示到文件末尾。WAIT_BEFORE 和 WAIT_AFTER 分别选择等待此前写回和本次提交的写回。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L889) · [Linux sync_file_range(2)](https://man7.org/linux/man-pages/man2/sync_file_range.2.html)
-
-## utimensat
-
-`syscall(SYS_utimensat, dirfd, path, times, flags)`
-
-原始参数为 `int dfd, const char *filename, struct __kernel_timespec *utimes, int flags`。
-
-设置访问时间和修改时间。times 是两个按此顺序的 timespec 元素，秒和纳秒分别写入 tv_sec、tv_nsec。UTIME_NOW 和 UTIME_OMIT 分别选择当前时间与保留字段。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L411) · [Linux utimensat(2)](https://man7.org/linux/man-pages/man2/utimensat.2.html)
-
-## umask
-
-`syscall(SYS_umask, 0022)`
-
-原始参数为 `int mask`。
-
-以八进制 0022 设置文件创建权限掩码，清除组和其它用户的写权限请求，返回原掩码。调用进程共享文件系统上下文时也共享这个掩码。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L417) · [Linux umask(2)](https://man7.org/linux/man-pages/man2/umask.2.html)
-
-## readahead
-
-`syscall(SYS_readahead, fd, offset, count)`
-
-原始参数为 `int fd, loff_t offset, size_t count`。
-
-提示内核准备从 offset 起最多 count 字节的文件内容，由页缓存预读执行者处理，共享文件位置保持原值。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L551) · [Linux readahead(2)](https://man7.org/linux/man-pages/man2/readahead.2.html)
-
-## fadvise64
-
-`syscall(SYS_fadvise64, fd, offset, len, POSIX_FADV_WILLNEED)`
-
-原始参数为 `int fd, int64_t offset, int64_t len, int advice`。
-
-建议内核预读 fd 中从 offset 开始的 len 字节。len 为 0 时延伸至文件末尾。`POSIX_FADV_NORMAL` 恢复默认策略，`POSIX_FADV_RANDOM` 抑制推测预读，`POSIX_FADV_SEQUENTIAL` 提高预读窗口上限，`POSIX_FADV_NOREUSE` 跳过缓存访问热度提升。`POSIX_FADV_DONTNEED` 提交范围写回后回收可回收的干净页。策略保存于打开文件对象，显式预读和回收作用于索引节点的缓存。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L551) · [Linux fadvise64(2)](https://man7.org/linux/man-pages/man2/fadvise64.2.html)
-
-## name_to_handle_at
-
-`syscall(SYS_name_to_handle_at, dirfd, path, handle, &mount_id, flags)`
-
-原始参数为 `int dfd, const char *name, struct file_handle *handle, void *mnt_id, int flag`。
-
-取得路径对象的文件句柄及其挂载标识。handle 的 handle_bytes 入参给出容量，空间不足时内核回写所需大小。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L498) · [Linux name_to_handle_at(2)](https://man7.org/linux/man-pages/man2/name_to_handle_at.2.html)
-
-## open_by_handle_at
-
-`syscall(SYS_open_by_handle_at, mount_fd, handle, O_RDONLY)`
-
-原始参数为 `int mountdirfd, struct file_handle *handle, int flags`。
-
-以 mount_fd 选定的挂载实例解析文件句柄，成功返回打开的描述符。按权限及文件句柄有效性检查，失效句柄返回 ESTALE。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L498) · [Linux open_by_handle_at(2)](https://man7.org/linux/man-pages/man2/open_by_handle_at.2.html)
-
-## syncfs
-
-`syscall(SYS_syncfs, fd)`
-
-原始参数为 `int fd`。
-
-同步 fd 所属的文件系统，成功返回 0。其它挂载通过各自的实例进行同步。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L488) · [Linux syncfs(2)](https://man7.org/linux/man-pages/man2/syncfs.2.html)
-
-## renameat2
-
-`syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, RENAME_NOREPLACE)`
-
-原始参数为 `int olddfd, const char *oldname, int newdfd, const char *newname, unsigned int flags`。
-
-在同一文件系统内移动名称。RENAME_NOREPLACE 要求目标不存在，目标存在时返回 EEXIST。RENAME_EXCHANGE 交换两个现有名称。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L454) · [Linux renameat2(2)](https://man7.org/linux/man-pages/man2/renameat2.2.html)
-
-## memfd_create
-
-`syscall(SYS_memfd_create, name, MFD_CLOEXEC | MFD_ALLOW_SEALING)`
-
-原始参数为 `const char *uname_ptr, unsigned int flags`。
-
-创建匿名内存文件并返回描述符。name 用作可见名称，MFD_ALLOW_SEALING 允许随后设置文件封印。MFD_HUGETLB 选择大页后备。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L510) · [Linux memfd_create(2)](https://man7.org/linux/man-pages/man2/memfd_create.2.html)
-
-## copy_file_range
-
-`syscall(SYS_copy_file_range, fd_in, off_in, fd_out, off_out, len, 0U)`
-
-原始参数为 `int fd_in, loff_t *off_in, int fd_out, loff_t *off_out, size_t len, unsigned int flags`。
-
-在支持的两个普通文件间复制最多 len 字节。各偏移指针可为空以使用共享位置，flags 为 0，返回实际复制的字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L231) · [Linux copy_file_range(2)](https://man7.org/linux/man-pages/man2/copy_file_range.2.html)
-
-## preadv2
-
-`syscall(SYS_preadv2, fd, iov, iovcnt, pos, 0UL, RWF_NOWAIT)`
-
-原始参数为 `unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h, rwf_t flags`。
-
-通过第六个参数指定本次读取的标志。pos 为 −1 时使用并推进共享位置。`RWF_NOWAIT` 用于可报告页缓存状态的缓冲文件读取。遇到需等待的文件偏移锁、缓存页或用户页时，返回已读前缀，无进展时返回 `EAGAIN`。直接输入输出等不适用的对象返回 `EOPNOTSUPP`。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L543) · [Linux preadv2(2)](https://man7.org/linux/man-pages/man2/preadv2.2.html)
-
-## pwritev2
-
-`syscall(SYS_pwritev2, fd, iov, iovcnt, pos, 0UL, RWF_DSYNC)`
-
-原始参数为 `unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h, rwf_t flags`。
-
-通过第六个参数指定本次写入的标志。pos 为 −1 时使用并推进共享位置。`RWF_DSYNC` 要求同步本次实际接纳的数据范围。`RWF_SYNC` 同步完整的本次写入，`RWF_APPEND` 请求追加，`RWF_NOAPPEND` 清除当前请求的普通追加状态。两者同时设置返回 `EINVAL`。`RWF_NOSIGNAL` 抑制本次断管信号。当前写入入口对 `RWF_NOWAIT`、`RWF_ATOMIC` 和 `RWF_DONTCACHE` 返回 `EOPNOTSUPP`。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L543) · [Linux pwritev2(2)](https://man7.org/linux/man-pages/man2/pwritev2.2.html)
-
-## statx
-
-`syscall(SYS_statx, AT_FDCWD, path, 0, STATX_BASIC_STATS, &stx)`
-
-原始参数为 `int dfd, const char *path, unsigned flags, unsigned mask, struct statx *buffer`。
-
-查询路径属性。AT_FDCWD 让相对路径从当前工作目录解析，第三个参数 0 选择默认查找和同步方式，STATX_BASIC_STATS 请求基础属性。`struct statx` 的 `stx_mask` 标明实际填写的字段。`STATX_DIOALIGN` 请求直接输入输出的内存和文件偏移对齐单位，以字节回填到 `stx_dio_mem_align` 和 `stx_dio_offset_align`，适用对象由文件系统与块设备提供。`AT_EMPTY_PATH` 允许从 `dirfd` 直接取对象，`AT_SYMLINK_NOFOLLOW` 查询末级链接本身。无效输出地址返回 `EFAULT`。 [文件系统与对齐语义](../modules/vfs-ext4.md#44-高级文件语义直接-io稀疏文件acl-与文件句柄) [BoarOS 分派](../../kernel/syscall/dispatch.c#L577) · [Linux statx(2)](https://man7.org/linux/man-pages/man2/statx.2.html)
-
-## close_range
-
-`syscall(SYS_close_range, first, last, CLOSE_RANGE_CLOEXEC)`
-
-原始参数为 `unsigned int fd, unsigned int max_fd, unsigned int flags`。
-
-以两个包含边界的无符号描述符编号指定区间。传 0 关闭区间中的描述符，CLOSE_RANGE_CLOEXEC 改为设置执行关闭标志，CLOSE_RANGE_UNSHARE 请求先解除文件表共享。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L229) · [Linux close_range(2)](https://man7.org/linux/man-pages/man2/close_range.2.html)
-
-## openat2
-
-`syscall(SYS_openat2, dirfd, path, &how, sizeof(how))`
-
-原始参数为 `int dfd, const char *filename, struct open_how *how, size_t size`。
-
-用 struct open_how 打开路径。flags 指定打开标志，mode 指定创建权限，resolve 限制路径解析。size 提供结构体的字节数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L503) · [Linux openat2(2)](https://man7.org/linux/man-pages/man2/openat2.2.html)
-
-## faccessat2
-
-`syscall(SYS_faccessat2, dirfd, path, R_OK, AT_EACCESS)`
-
-原始参数为 `int dfd, const char *filename, int mode, int flags`。
-
-在 dirfd 下按路径检查读权限。AT_EACCESS 指定使用有效身份，flags 为 0 时使用真实身份。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L585) · [Linux faccessat2(2)](https://man7.org/linux/man-pages/man2/faccessat2.2.html)
-
-## cachestat
-
-`syscall(SYS_cachestat, fd, &range, &stats, 0U)`
-
-原始参数为 `unsigned int fd, struct cachestat_range *cstat_range, struct cachestat *cstat, unsigned int flags`。
-
-统计文件字节区间内的缓存页。range 提供 off 和 len，stats 接收缓存页、脏页、写回页及已回收页的计数。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L898) · [Linux cachestat(2)](https://man7.org/linux/man-pages/man2/cachestat.2.html)
-
-## fchmodat2
-
-`syscall(SYS_fchmodat2, dirfd, path, mode, AT_SYMLINK_NOFOLLOW)`
-
-原始参数为 `int dfd, const char *filename, umode_t mode, unsigned int flags`。
-
-设定路径对象的权限位。第四个参数 AT_SYMLINK_NOFOLLOW 选择末级符号链接本身，各对象的支持情况由文件系统决定。 [BoarOS 分派](../../kernel/syscall/dispatch.c#L426) · [Linux fchmodat(2)](https://man7.org/linux/man-pages/man2/fchmodat.2.html)
+## `fremovexattr`
+
+- **编号与原型**：RV64 / LA64 `16`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+  ```c
+  int fremovexattr(int fd, const char *name);
+  ```
+- **支持范围**：按描述符删除扩展属性；拒绝 `O_PATH`（`-EBADF`）。
+
+## `getcwd`
+
+- **编号与原型**：RV64 / LA64 `17`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 1645–1670 行与 [fs/files/path.c](../../fs/files/path.c) 第 1409–1443 行）
+  ```c
+  long getcwd(char *buf, unsigned long size);
+  ```
+- **支持范围**：读取当前工作目录绝对路径到 `buf`（返回含 `\0` 长度，最大 `4096`）；处于 `chroot`/`pivot_root` 外部时前缀 `"(unreachable)"`；缓冲区太小返 `-ERANGE`。
+
+## `dup`
+
+- **编号与原型**：RV64 / LA64 `23`（[fs/files/table.c](../../fs/files/table.c) 第 1060–1061 行）
+  ```c
+  int dup(int oldfd);
+  ```
+- **支持范围**：分配最小可用空闲 FD 指向相同打开文件描述，新 FD 默认清除 `FD_CLOEXEC`；越限返 `-EMFILE`。
+
+## `dup3`
+
+- **编号与原型**：RV64 / LA64 `24`（[fs/files/table.c](../../fs/files/table.c) 第 1257–1276 行）
+  ```c
+  int dup3(int oldfd, int newfd, int flags);
+  ```
+- **支持范围**：原子复制并（若打开）关闭原有 `newfd`；`flags` 仅支持 `0` 或 `O_CLOEXEC(02000000)`，`oldfd == newfd` 或未知位返 `-EINVAL`，`newfd` 超 `RLIMIT_NOFILE` 返 `-EBADF`。
+
+## `fcntl`
+
+- **编号与原型**：RV64 / LA64 `25`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 988–1028 行与 [fs/files/table.c](../../fs/files/table.c) 第 1315–1409 行）
+  ```c
+  int fcntl(int fd, int cmd, ... /* arg */);
+  ```
+- **支持命令范围**：
+  - `F_DUPFD(0)` / `F_DUPFD_CLOEXEC(1030)`、`F_GETFD(1)` / `F_SETFD(2)`、`F_GETFL(3)` / `F_SETFL(4)`（新增 `O_DIRECT` 须满足对齐条件）。
+  - 锁：`F_GETLK(5)` / `F_SETLK(6)` / `F_SETLKW(7)` 及 `F_OFD_GETLK(36)` / `F_OFD_SETLK(37)` / `F_OFD_SETLKW(38)`（OFD 要求 `l_pid == 0`，死锁检测链长上限 `10`）。
+  - 异步与租约：`F_SETOWN(8)`、`GETOWN(9)`、`SETSIG(10)`、`GETSIG(11)`、`SETOWN_EX(15)`、`GETOWN_EX(16)`、`F_SETLEASE(1024)`、`GETLEASE(1025)`。
+  - 密封与管道：`F_ADD_SEALS(1033)`/`GET_SEALS(1034)`（仅 `tmpfs`/`hugetlbfs` 可写 `MFD_ALLOW_SEALING` 文件）及 `F_SETPIPE_SZ(1031)`/`GETPIPE_SZ(1032)`（非特权封顶 `1 MiB`）。
+  - **限制**：`O_PATH` 仅允许 `GETFD`/`SETFD`/`GETFL`/`DUPFD*`（其余 `-EBADF`）；其它未列 `cmd` 返 `-EINVAL`。
+
+## `ioctl`
+
+- **编号与原型**：RV64 / LA64 `29`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 1076–1345 行与 [fs/files/table.c](../../fs/files/table.c) 第 36–141 行）
+  ```c
+  int ioctl(int fd, unsigned long request, ... /* arg */);
+  ```
+- **支持命令家族**：`FIONBIO`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_GET/SETFLAGS`(`IMMUTABLE|APPEND|NODUMP`)；命名空间 `NS_GET_*`；网络接口及默认路由 `SIOC*`；块设备 `BLK*`（`BLKDISCARD/ZEROOUT` 返 `-EOPNOTSUPP`）；`/dev/loop*` 与 `/dev/loop-control`；TTY/PTY `TC*`/`TIOC*`；`/dev/random`(`RNDGETENTCNT`/`RNDADDENTROPY`)；RTC(`RTC_RD/SET_TIME`/`ALM`/`AIE/UIE`/`WKALM`)；Seccomp 监听通知；Perf FD 与 `inotify`/`fanotify` 的 `FIONREAD`。其余返 `-ENOTTY`/`-ENOTSUP`。
+
+## `flock`
+
+- **编号与原型**：RV64 / LA64 `32`（[fs/files/flock.c](../../fs/files/flock.c) 第 17–37 行）
+  ```c
+  int flock(int fd, int operation);
+  ```
+- **支持范围**：支持 `LOCK_SH(1)`、`LOCK_EX(2)`、`LOCK_UN(8)` 与 `LOCK_NB(4)`；历史标志 `LOCK_MAND(32)` 作为空操作返回 `0`；其它位返 `-EINVAL`。
+
+## `mknodat`
+
+- **编号与原型**：RV64 / LA64 `33`（[fs/files/path.c](../../fs/files/path.c) 第 1304 行与 [fs/vfs.c](../../fs/vfs.c) 第 6166–6202 行）
+  ```c
+  int mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev);
+  ```
+- **支持范围**：支持创建常规文件（`0`/`S_IFREG`）、字符/块设备（`S_IFCHR`/`S_IFBLK`，需 `CAP_MKNOD`）、命名管道（`S_IFIFO`）与套接字节点（`S_IFSOCK`）；禁止 `S_IFDIR`（`-EPERM`），不支持的文件系统返 `-ENOTSUP`。
+
+## `mkdirat`
+
+- **编号与原型**：RV64 / LA64 `34`
+  ```c
+  int mkdirat(int dirfd, const char *pathname, mode_t mode);
+  ```
+- **支持范围**：结合进程 `umask` 创建新目录。
+
+## `unlinkat`
+
+- **编号与原型**：RV64 / LA64 `35`（[fs/files/path.c](../../fs/files/path.c) 第 1325 行）
+  ```c
+  int unlinkat(int dirfd, const char *pathname, int flags);
+  ```
+- **支持范围**：`flags` 仅允许 `0`（移除非目录名称）或 `AT_REMOVEDIR(0x200)`（移除空目录），其它位返 `-EINVAL`。
+
+## `symlinkat`
+
+- **编号与原型**：RV64 / LA64 `36`
+  ```c
+  int symlinkat(const char *target, int newdirfd, const char *linkpath);
+  ```
+- **支持范围**：在 `newdirfd` 下创建内容为 `target` 的符号链接。
+
+## `linkat`
+
+- **编号与原型**：RV64 / LA64 `37`（[fs/files/path.c](../../fs/files/path.c) 第 1461–1516 行）
+  ```c
+  int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags);
+  ```
+- **支持范围**：`flags` 支持 `AT_SYMLINK_FOLLOW(0x400)` 与 `AT_EMPTY_PATH(0x1000)`（空路径需 `CAP_DAC_READ_SEARCH` 或同属主）；支持在 `tmpfs`/`ext4` 将非 `O_EXCL` 的 `O_TMPFILE` 链接入目录。
+
+## `renameat`
+
+- **编号与原型**：RV64 / LA64 `38`（`BoarOS 旧入口`）
+  ```c
+  int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
+  ```
+- **支持范围**：在同一挂载内原子移动或覆盖目录项，等价于 `flags = 0` 的 `renameat2`。
+
+## `statfs`
+
+- **编号与原型**：RV64 / LA64 `43`（[include/kernel/files.h](../../include/kernel/files.h) 第 129–137 行）
+  ```c
+  int statfs(const char *path, struct statfs *buf);
+  ```
+- **支持范围**：按路径填充 120 字节 RV64/asm-generic `struct statfs`（含类型魔数、块大小、容量与挂载标志）。
+
+## `fstatfs`
+
+- **编号与原型**：RV64 / LA64 `44`
+  ```c
+  int fstatfs(int fd, struct statfs *buf);
+  ```
+- **支持范围**：语义同 `statfs`，按已打开文件描述符查询所属文件系统。
+
+## `truncate`
+
+- **编号与原型**：RV64 / LA64 `45`（[fs/files/io.c](../../fs/files/io.c) 第 3168 行）
+  ```c
+  int truncate(const char *path, off_t length);
+  ```
+- **支持范围**：按写权限将常规文件调整为 `length` 字节（负长度 `-EINVAL`）。
+
+## `ftruncate`
+
+- **编号与原型**：RV64 / LA64 `46`
+  ```c
+  int ftruncate(int fd, off_t length);
+  ```
+- **支持范围**：按可写 `fd` 将文件调整为 `length` 字节，遵循密封与只读校验。
+
+## `fallocate`
+
+- **编号与原型**：RV64 / LA64 `47`（[fs/open_file.c](../../fs/open_file.c) 第 68–99 行、[fs/vfs.c](../../fs/vfs.c) 第 5599–5691 行、[fs/ext4_backend.c](../../fs/ext4_backend.c) 第 4033–4042、4365–4368 行、[third_party/lwext4/src/ext4.c](../../third_party/lwext4/src/ext4.c) 第 5144–5240 行与 [fs/tmpfs.c](../../fs/tmpfs.c) 第 728–783 行）
+  ```c
+  int fallocate(int fd, int mode, off_t offset, off_t len);
+  /* 原始陷入示例 */
+  long ret = syscall(SYS_fallocate, fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, offset, len);
+  ```
+- **通用前置检查**：仅限可写常规文件（管道 `-ESPIPE`、目录 `-EISDIR`、`O_PATH` 或只读 FD `-EBADF`、`offset < 0 || len <= 0` `-EINVAL`、`offset + len` 溢出 `-EFBIG`）。VFS 顶层允许的 5 种模式为 `0`（普通预分配并按需扩展 EOF）、`FALLOC_FL_KEEP_SIZE(1)`（预分配但保持逻辑文件长度）、`FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE(3)`（打洞释放数据块）、`FALLOC_FL_ZERO_RANGE(0x10)`（清零区间并按需扩展 EOF）与 `FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE(0x11)`；其余模式（如 `COLLAPSE_RANGE`、`INSERT_RANGE`、不带 `KEEP_SIZE` 的 `PUNCH_HOLE`）一律返回 `-EOPNOTSUPP`。
+- **按文件系统与操作模式的支持矩阵**：
+  | 文件系统 | 普通预分配（`0` / `KEEP_SIZE`） | 打洞（`KEEP_SIZE \| PUNCH_HOLE`） | 区间清零（`ZERO_RANGE` / `ZERO_RANGE \| KEEP_SIZE`） | 备注 |
+  | :--- | :--- | :--- | :--- | :--- |
+  | **`ext4`**（extent 树文件） | 支持 | 支持 | 支持（`fallocate_zero_range = true`） | 由 `ext4_backend_fallocate` 调用 lwext4 `ext4_fallocate`；不带 `EXT4_INODE_FLAG_EXTENTS` 的旧间接块文件（如传统 `ext2`/`ext3`）返 `-EOPNOTSUPP` |
+  | **`tmpfs`** | 支持 | 支持 | 不支持（`-EOPNOTSUPP`） | `fallocate_inode` 仅实现预分配与打洞 |
+  | **`hugetlbfs`** | 支持 | 支持 | 不支持（`-EOPNOTSUPP`） | `huge_fallocate` 按大页粒度预分配或释放整大页/清零边界 |
+  | **`overlay`** | 委托上层 | 委托上层 | 委托上层 | 先执行 `copy_up` 复制到可写上层，再按上层文件系统能力处理 |
+  | **`vfat` 等其余文件系统** | 不支持（`-EOPNOTSUPP`） | 不支持（`-EOPNOTSUPP`） | 不支持（`-EOPNOTSUPP`） | 未注册 `.fallocate` 回调 |
+
+## `faccessat`
+
+- **编号与原型**：RV64 / LA64 `48`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 925 行）
+  ```c
+  int faccessat(int dirfd, const char *pathname, int mode);
+  ```
+- **支持范围**：以调用者真实 UID/GID 检查权限（固定 `flags = 0`）；`mode` 支持 `F_OK(0)` 与 `R_OK(4)`/`W_OK(2)`/`X_OK(1)` 组合。
+
+## `chdir`
+
+- **编号与原型**：RV64 / LA64 `49`
+  ```c
+  int chdir(const char *path);
+  ```
+- **支持范围**：切换工作目录，校验目标为目录且具备搜索执行权。
+
+## `fchdir`
+
+- **编号与原型**：RV64 / LA64 `50`
+  ```c
+  int fchdir(int fd);
+  ```
+- **支持范围**：按已打开目录描述符切换工作目录。
+
+## `chroot`
+
+- **编号与原型**：RV64 / LA64 `51`
+  ```c
+  int chroot(const char *path);
+  ```
+- **支持范围**：需 **`CAP_SYS_CHROOT`**（`-EPERM`），切换当前文件系统上下文解析根目录。
+
+## `fchmod`
+
+- **编号与原型**：RV64 / LA64 `52`
+  ```c
+  int fchmod(int fd, mode_t mode);
+  ```
+- **支持范围**：校验属主或 `CAP_FOWNER` 后更新权限模式位。
+
+## `fchmodat`
+
+- **编号与原型**：RV64 / LA64 `53`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 94 行）
+  ```c
+  int fchmodat(int dirfd, const char *pathname, mode_t mode);
+  ```
+- **支持范围**：固定 `flags = 0` 跟随符号链接修改目标权限位。
+
+## `fchownat`
+
+- **编号与原型**：RV64 / LA64 `54`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 227–264 行）
+  ```c
+  int fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags);
+  ```
+- **支持范围**：传 `(uid_t)-1` 或 `(gid_t)-1` 保留原值；`flags` 支持 `AT_SYMLINK_NOFOLLOW(0x100)` 与 `AT_EMPTY_PATH(0x1000)`（其它 `-EINVAL`）。
+
+## `fchown`
+
+- **编号与原型**：RV64 / LA64 `55`
+  ```c
+  int fchown(int fd, uid_t owner, gid_t group);
+  ```
+- **支持范围**：按描述符修改文件属主与属组。
+
+## `openat`
+
+- **编号与原型**：RV64 / LA64 `56`（[fs/files/path.c](../../fs/files/path.c) 第 27–100、405–546 行）
+  ```c
+  int openat(int dirfd, const char *pathname, int flags, ... /* mode_t mode */);
+  ```
+- **支持与限制**：支持 `O_RDONLY/WRONLY/RDWR` 及 `CREAT/EXCL/NOCTTY/TRUNC/APPEND/NONBLOCK/DSYNC/SYNC/DIRECTORY/NOFOLLOW/NOATIME/CLOEXEC/LARGEFILE/PATH/TMPFILE`。**`O_TMPFILE` 仅支持 `tmpfs`/`hugetlbfs`/`ext4`**（其余 `-EOPNOTSUPP`）；**`O_DIRECT` 仅支持块设备及 `ext4`/`vfat`**（其余 `-EINVAL`）。带 `O_PATH` 时按传统行为屏蔽其余多余标志。
+
+## `close`
+
+- **编号与原型**：RV64 / LA64 `57`（[fs/files/table.c](../../fs/files/table.c) 第 1436–1440 行）
+  ```c
+  int close(int fd);
+  ```
+- **支持范围**：从描述符表释放 `fd`，在最后一个引用归零时同步关闭底层对象。
+
+## `pipe2`
+
+- **编号与原型**：RV64 / LA64 `59`（[fs/files/table.c](../../fs/files/table.c) 第 1133 行）
+  ```c
+  int pipe2(int pipefd[2], int flags);
+  ```
+- **支持范围**：`flags` 仅支持 `0`、`O_CLOEXEC(02000000)` 与 `O_NONBLOCK(04000)`（其余 `-EINVAL`），`pipefd[0]` 为读端、`[1]` 为写端。
+
+## `getdents64`
+
+- **编号与原型**：RV64 / LA64 `61`
+  ```c
+  ssize_t getdents64(int fd, void *dirp, size_t count);
+  /* 原始陷入示例 */
+  long n = syscall(SYS_getdents64, dirfd, buf, sizeof(buf));
+  ```
+- **支持范围**：读取 8 字节对齐的变长 `struct linux_dirent64` 目录项记录流。
+
+## `lseek`
+
+- **编号与原型**：RV64 / LA64 `62`（快路径，[fs/files/io.c](../../fs/files/io.c) 第 2984–3168 行）
+  ```c
+  off_t lseek(int fd, off_t offset, int whence);
+  ```
+- **支持范围**：支持 `SEEK_SET(0)`、`SEEK_CUR(1)`、`SEEK_END(2)`、`SEEK_DATA(3)` 与 `SEEK_HOLE(4)`；`whence > 4` 返 `-EINVAL`，不可定位描述符返 `-ESPIPE`。
+
+## `read`
+
+- **编号与原型**：RV64 / LA64 `63`（快路径）
+  ```c
+  ssize_t read(int fd, void *buf, size_t count);
+  ```
+- **支持范围**：按当前文件偏移读取最多 `count`（截断至页对齐 `INT32_MAX`）字节并推进偏移。
+
+## `write`
+
+- **编号与原型**：RV64 / LA64 `64`（快路径）
+  ```c
+  ssize_t write(int fd, const void *buf, size_t count);
+  ```
+- **支持范围**：按当前偏移（或 `O_APPEND` 末尾）写入最多 `count` 字节并推进偏移。
+
+## `readv`
+
+- **编号与原型**：RV64 / LA64 `65`
+  ```c
+  ssize_t readv(int fd, const struct iovec *iov, int iovcnt);
+  ```
+- **支持范围**：顺序散布读取至最多 `1024` 个缓冲区段并推进偏移。
+
+## `writev`
+
+- **编号与原型**：RV64 / LA64 `66`
+  ```c
+  ssize_t writev(int fd, const struct iovec *iov, int iovcnt);
+  ```
+- **支持范围**：顺序聚集写入最多 `1024` 个缓冲区段并推进偏移。
+
+## `pread64`
+
+- **编号与原型**：RV64 / LA64 `67`
+  ```c
+  ssize_t pread64(int fd, void *buf, size_t count, off_t offset);
+  ```
+- **支持范围**：从显式非负 `offset` 读取（`-EINVAL` 若 `< 0`），不改动共享文件偏移。
+
+## `pwrite64`
+
+- **编号与原型**：RV64 / LA64 `68`
+  ```c
+  ssize_t pwrite64(int fd, const void *buf, size_t count, off_t offset);
+  ```
+- **支持范围**：向显式非负 `offset` 写入而不改动共享文件偏移；带 `O_APPEND` 时依 Linux 规则忽略偏移追加至末尾。
+
+## `preadv`
+
+- **编号与原型**：RV64 / LA64 `69`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 599–640 行）
+  ```c
+  ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset);
+  ```
+- **支持范围**：要求 `offset >= 0`（否则 `-EINVAL`）与 `iovcnt <= 1024`，不更新共享文件偏移。
+
+## `pwritev`
+
+- **编号与原型**：RV64 / LA64 `70`
+  ```c
+  ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset);
+  ```
+- **支持范围**：要求 `offset >= 0`，按向量写入而不更新共享文件偏移。
+
+## `sendfile`
+
+- **编号与原型**：RV64 / LA64 `71`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 330–590 行）
+  ```c
+  ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count);
+  ```
+- **支持范围**：`in_fd` 必须为常规文件（管道/套接字配非空 `offset` 返 `-ESPIPE`），`out_fd` 支持常规文件、套接字、管道与可写设备（禁用 `O_APPEND`）；可选读改 `*offset`。
+
+## `vmsplice`
+
+- **编号与原型**：RV64 / LA64 `75`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 718–1204 行）
+  ```c
+  ssize_t vmsplice(int fd, const struct iovec *iov, size_t nr_segs, unsigned int flags);
+  ```
+- **支持范围**：`fd` 必须为管道（否则 `-EBADF`），`nr_segs <= 1024`；支持 `SPLICE_F_MOVE(1)`、`NONBLOCK(2)`、`MORE(4)` 与 `GIFT(8)`（`GIFT` 合法接纳而不作零拷贝页赠予）。
+
+## `splice`
+
+- **编号与原型**：RV64 / LA64 `76`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 718–1204 行）
+  ```c
+  ssize_t splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
+                 size_t len, unsigned int flags);
+  ```
+- **支持范围**：至少一端必须为管道且两端非同管道；管道端偏移必为 `NULL`（`-ESPIPE`）。另一端支持常规文件、生成虚拟文件、块设备、套接字及 `null`/`zero`/`full`/`random`/`urandom` 字符设备；禁设 `O_APPEND` 输出。
+
+## `tee`
+
+- **编号与原型**：RV64 / LA64 `77`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 718–1204 行）
+  ```c
+  ssize_t tee(int fd_in, int fd_out, size_t len, unsigned int flags);
+  ```
+- **支持范围**：两个不同的匿名/命名管道间无消费复制至多 `len` 字节；允许 `SPLICE_F_*` 全部 4 位掩码。
+
+## `readlinkat`
+
+- **编号与原型**：RV64 / LA64 `78`（[include/kernel/files.h](../../include/kernel/files.h) 第 292–300 行）
+  ```c
+  ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz);
+  ```
+- **支持范围**：读取符号链接目标内容写入 `buf`（最多 `bufsiz` 字节，**不自动补 `\0`**）；非符号链接返 `-EINVAL`。
+
+## `newfstatat`
+
+- **编号与原型**：RV64 / LA64 `79`（[fs/files/path.c](../../fs/files/path.c) 第 905–1149 行）
+  ```c
+  int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags);
+  ```
+- **支持范围**：写入 `128` 字节 `struct stat`；`flags` 支持 `AT_SYMLINK_NOFOLLOW(0x100)`、`AT_EMPTY_PATH(0x1000)` 与 `AT_NO_AUTOMOUNT(0x800)`。
+
+## `fstat`
+
+- **编号与原型**：RV64 / LA64 `80`
+  ```c
+  int fstat(int fd, struct stat *statbuf);
+  ```
+- **支持范围**：查询打开文件描述元数据填充 `128` 字节 `struct stat`。
+
+## `sync`
+
+- **编号与原型**：RV64 / LA64 `81`
+  ```c
+  void sync(void);
+  ```
+- **支持范围**：将所有已挂载文件系统的脏数据页和元数据刷写至存储设备。
+
+## `fsync`
+
+- **编号与原型**：RV64 / LA64 `82`
+  ```c
+  int fsync(int fd);
+  ```
+- **支持范围**：同步文件全部脏页及关联元数据并等待设备落盘完成。
+
+## `fdatasync`
+
+- **编号与原型**：RV64 / LA64 `83`
+  ```c
+  int fdatasync(int fd);
+  ```
+- **支持范围**：仅刷新文件数据及读取数据所需关键元数据。
+
+## `sync_file_range`
+
+- **编号与原型**：RV64 / LA64 `84`（[fs/files/io.c](../../fs/files/io.c) 第 480–511 行与 [fs/vfs.c](../../fs/vfs.c) 第 7479–7503 行）
+  ```c
+  int sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int flags);
+  ```
+- **支持与限制**：支持 `SYNC_FILE_RANGE_WAIT_BEFORE(1)`、`WRITE(2)` 与 `WAIT_AFTER(4)`（其它位或负偏移 `-EINVAL`）；常规文件执行区间写回，块设备与消息队列返回 `0`，目录及生成虚拟文件返 `-ESPIPE`。
+
+## `utimensat`
+
+- **编号与原型**：RV64 / LA64 `88`
+  ```c
+  int utimensat(int dirfd, const char *pathname,
+                const struct timespec times[2], int flags);
+  ```
+- **支持范围**：纳秒精度更新访问与修改时间（支持 `UTIME_NOW`、`UTIME_OMIT`、`times == NULL`、`pathname == NULL` 直接更新 `dirfd`，及 `AT_SYMLINK_NOFOLLOW`）。
+
+## `umask`
+
+- **编号与原型**：RV64 / LA64 `166`
+  ```c
+  mode_t umask(mode_t mask);
+  ```
+- **支持范围**：将当前上下文的文件创建权限掩码置为 `mask & 0777` 并返回此前掩码值。
+
+## `readahead`
+
+- **编号与原型**：RV64 / LA64 `213`（[fs/open_file.c](../../fs/open_file.c) 第 216–266 行）
+  ```c
+  ssize_t readahead(int fd, off_t offset, size_t count);
+  ```
+- **支持范围**：要求可读（否则 `-EBADF`）的常规文件（否则 `-EINVAL`），触发从 `offset` 起 `count` 字节页面预读（同 `POSIX_FADV_WILLNEED`）。
+
+## `fadvise64`
+
+- **编号与原型**：RV64 / LA64 `223`（[fs/open_file.c](../../fs/open_file.c) 第 216–266 行）
+  ```c
+  int posix_fadvise(int fd, off_t offset, off_t len, int advice);
+  ```
+- **支持范围**：`advice` 仅允许 `0..5`（`POSIX_FADV_NORMAL`、`RANDOM`、`SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`NOREUSE`），其余值返 `-EINVAL`；对非普通文件/memfd/生成虚拟文件视作空操作返回 `0`。注意：内核陷入返回 `-errno`（`syscall(SYS_fadvise64, ...)` 返回 `-1` 并置 `errno`），而具名 C 库函数 `posix_fadvise()` 按 POSIX 约定在失败时直接返回正错误号而不修改 `errno`。
+
+## `name_to_handle_at`
+
+- **编号与原型**：RV64 / LA64 `264`（[fs/files/path.c](../../fs/files/path.c) 第 548–697 行）
+  ```c
+  int name_to_handle_at(int dirfd, const char *pathname,
+                        struct file_handle *handle, int *mount_id, int flags);
+  ```
+- **支持与限制**：支持 `AT_HANDLE_MNT_ID_UNIQUE(1)`、`AT_HANDLE_FID(0x200)`、`AT_SYMLINK_FOLLOW(0x400)` 与 `AT_EMPTY_PATH(0x1000)`；**`AT_HANDLE_CONNECTABLE(2)` 返回 `-EOPNOTSUPP`**（且禁与 `FID`/`EMPTY_PATH` 混用返 `-EINVAL`）。固定载荷尺寸，缓冲最大 `128` 字节。
+
+## `open_by_handle_at`
+
+- **编号与原型**：RV64 / LA64 `265`（[fs/files/path.c](../../fs/files/path.c) 第 548–697 行）
+  ```c
+  int open_by_handle_at(int mount_fd, struct file_handle *handle, int flags);
+  ```
+- **支持范围**：需 **`CAP_DAC_READ_SEARCH`**（`-EPERM`）；`mount_fd == AT_FDCWD` 使用当前工作目录所属挂载，拒绝 `O_PATH` 形态 `mount_fd`（`-EBADF`）。
+
+## `syncfs`
+
+- **编号与原型**：RV64 / LA64 `267`
+  ```c
+  int syncfs(int fd);
+  ```
+- **支持范围**：刷新 `fd` 所属整个挂载文件系统实例的全部脏数据与元数据。
+
+## `renameat2`
+
+- **编号与原型**：RV64 / LA64 `276`（[fs/files/path.c](../../fs/files/path.c) 第 1522–1559 行）
+  ```c
+  int renameat2(int olddirfd, const char *oldpath,
+                int newdirfd, const char *newpath, unsigned int flags);
+  ```
+- **支持与限制**：`flags` 支持 `0`、`RENAME_NOREPLACE(1)` 与 `RENAME_EXCHANGE(2)`（两者互斥）；**`RENAME_WHITEOUT(4)` 返回 `-ENOTSUP`**，其余未知位返 `-EINVAL`。
+
+## `memfd_create`
+
+- **编号与原型**：RV64 / LA64 `279`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 24–47 行与 [fs/tmpfs.c](../../fs/tmpfs.c) 第 1037–1082 行）
+  ```c
+  int memfd_create(const char *name, unsigned int flags);
+  ```
+- **支持范围**：名称最多 `249` 字节；支持 `MFD_CLOEXEC(1)`、`ALLOW_SEALING(2)`、`HUGETLB(4)`（仅 `0` 或当前架构默认大页阶，否则 `-ENODEV`）、`NOEXEC_SEAL(8)` 与 `EXEC(16)`（后两者同设 `-EINVAL`）。
+
+## `copy_file_range`
+
+- **编号与原型**：RV64 / LA64 `285`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 592–716 行）
+  ```c
+  ssize_t copy_file_range(int fd_in, off_t *off_in,
+                          int fd_out, off_t *off_out, size_t len, unsigned int flags);
+  ```
+- **支持范围**：`flags` 须为 `0`；仅限同一文件系统/实例的常规文件间拷贝（跨实例返 `-EXDEV`，同文件重迭区间返 `-EINVAL`，禁 `O_APPEND` 输出）。
+
+## `preadv2`
+
+- **编号与原型**：RV64 / LA64 `286`（[fs/files/io.c](../../fs/files/io.c) 第 1457–1542、3595–3606 行）
+  ```c
+  ssize_t preadv2(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags);
+  ```
+- **支持与限制**：`offset >= -1`（`-1` 用共享偏移）；`flags` 支持 `RWF_HIPRI(1)`（空操作）、`DSYNC(2)`、`SYNC(4)`、`NOWAIT(8，仅限开启页缓存报告的普通缓冲读)`、`APPEND(0x10)`、`NOAPPEND(0x20)`（互斥 `-EINVAL`）与 `NOSIGNAL(0x100)`；**`RWF_ATOMIC(0x40)`、`DONTCACHE(0x80)` 及未知位返 `-EOPNOTSUPP`**。
+
+## `pwritev2`
+
+- **编号与原型**：RV64 / LA64 `287`（[fs/files/io.c](../../fs/files/io.c) 第 2397–2412、3595–3606 行）
+  ```c
+  ssize_t pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags);
+  ```
+- **支持与限制**：`offset >= -1`；支持 `HIPRI`/`DSYNC`/`SYNC`/`APPEND`/`NOAPPEND`/`NOSIGNAL`；写路径**不支持 `RWF_NOWAIT(8)`、`ATOMIC` 与 `DONTCACHE`，返回 `-EOPNOTSUPP`**。
+
+## `statx`
+
+- **编号与原型**：RV64 / LA64 `291`（[fs/files/path.c](../../fs/files/path.c) 第 905–1149 行与 [fs/vfs.c](../../fs/vfs.c) 第 5136 行）
+  ```c
+  int statx(int dirfd, const char *pathname, int flags,
+            unsigned int mask, struct statx *statxbuf);
+  ```
+- **支持范围**：`flags` 支持 `AT_SYMLINK_NOFOLLOW`、`EMPTY_PATH`、`NO_AUTOMOUNT` 与 `STATX_FORCE_SYNC`/`DONT_SYNC`（互斥）；禁止 `STATX__RESERVED(0x80000000)`；输出 `STATX_BASIC_STATS`、`STATX_BTIME`、`MNT_ID`、`MNT_ID_UNIQUE` 与直接 I/O 对齐字段 `STATX_DIOALIGN`。
+
+## `close_range`
+
+- **编号与原型**：RV64 / LA64 `436`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 2372–2391 行）
+  ```c
+  int close_range(unsigned int first, unsigned int last, unsigned int flags);
+  ```
+- **支持范围**：支持 `flags = 0`、`CLOSE_RANGE_UNSHARE(2)` 与 `CLOSE_RANGE_CLOEXEC(4)`；`first > last` 或含未知位返 `-EINVAL`。
+
+## `openat2`
+
+- **编号与原型**：RV64 / LA64 `437`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 135–147 行与 [fs/files/path.c](../../fs/files/path.c) 第 48–100 行）
+  ```c
+  /* 标准 C 库通常无直接封装，需通过 syscall(2) 调用 */
+  struct open_how how = { .flags = O_RDONLY | O_CLOEXEC, .mode = 0, .resolve = RESOLVE_BENEATH };
+  long fd = syscall(SYS_openat2, dirfd, pathname, &how, sizeof(how));
+  ```
+- **支持与限制**：`size` 须在 `[24, PAGE_SIZE]` 并执行尾零校验（超限/非零 `-E2BIG`）；除支持 `openat` 标志（不含隐式放宽 `O_PATH`）及 `OPENAT2_REGULAR` 外，`how->resolve` 支持 `RESOLVE_NO_XDEV(1)`、`NO_MAGICLINKS(2)`、`NO_SYMLINKS(4)`、`BENEATH(8)` 与 `IN_ROOT(16)`；**`RESOLVE_CACHED(32)` 固定返回 `-EAGAIN`**，`O_EMPTYPATH` 返 `-ENOTSUP`。
+
+## `faccessat2`
+
+- **编号与原型**：RV64 / LA64 `439`（[fs/files/path.c](../../fs/files/path.c) 第 1154–1223 行）
+  ```c
+  int faccessat2(int dirfd, const char *pathname, int mode, int flags);
+  ```
+- **支持范围**：`mode` 支持 `F_OK`/`R_OK`/`W_OK`/`X_OK`；`flags` 支持 `AT_EACCESS(0x200)`（按有效 UID/GID 校验）、`AT_SYMLINK_NOFOLLOW(0x100)` 与 `AT_EMPTY_PATH(0x1000)`。
+
+## `cachestat`
+
+- **编号与原型**：RV64 / LA64 `451`（[fs/files/io.c](../../fs/files/io.c) 第 1601–1636 行）
+  ```c
+  /* 标准 C 库通常无直接封装，需通过 syscall(2) 调用 */
+  struct cachestat_range range = { .off = 0, .len = 4096 };
+  struct cachestat cs;
+  long ret = syscall(SYS_cachestat, fd, &range, &cs, 0U);
+  ```
+- **支持范围**：`flags` 须为 `0`；目标须具备可报告页缓存接口（否则 `-EOPNOTSUPP`）并持有写打开或允许 `mincore` 权限（否则 `-EPERM`），写入 `nr_cache`、`nr_dirty`、`nr_writeback`、`nr_evicted` 与 `nr_recently_evicted`。
+
+## `fchmodat2`
+
+- **编号与原型**：RV64 / LA64 `452`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 134–207 行）
+  ```c
+  int fchmodat2(int dirfd, const char *pathname, mode_t mode, int flags);
+  ```
+- **支持范围**：`flags` 支持 `0`、`AT_SYMLINK_NOFOLLOW(0x100)` 与 `AT_EMPTY_PATH(0x1000)`；若命中符号链接按 Linux ABI 返回 **`-EOPNOTSUPP`**。
