@@ -2215,12 +2215,10 @@ static int tcp_fragmented_prefix(struct kernel_uaccess_iov_cursor cursor,uint64_
 
 static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
     struct kernel_files *files,struct kernel_mm *mm,
-    struct kernel_open_file_description *description,
+    struct kernel_open_file_description *description,struct kernel_socket *socket,
     const struct kernel_uaccess_iovec *iov,size_t iov_count,uint64_t count,
     uint32_t flags,int64_t *linux_result)
 {
-    struct kernel_open_file_description *borrowed=description;
-    struct kernel_socket *socket=kernel_open_file_socket(description);
     struct kernel_socket_write_request request={0};
     struct kernel_task_io_buffer buffer={0};
     struct kernel_uaccess_iov_cursor cursor={iov,iov_count,0,0};
@@ -2293,8 +2291,8 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
         }
         if (result==-KERNEL_EAGAIN && !(flags&KERNEL_SOCKET_MSG_DONTWAIT)) {
             uint64_t now=target?kernel_time_monotonic_ns():0;
-            result=target && now>=target?-KERNEL_EAGAIN:kernel_socket_wait_ready(
-                kernel_open_file_socket(borrowed),KERNEL_POLLOUT,target,flags);
+            result=target && now>=target?-KERNEL_EAGAIN:
+                kernel_socket_wait_ready(socket,KERNEL_POLLOUT,target,flags);
             if (!result) continue;
             if (total && result==-KERNEL_ERESTARTSYS) kernel_signal_clear_syscall_restart(kernel_task_current());
         }
@@ -2375,7 +2373,7 @@ static enum kernel_files_status write_socket_pinned(
         *linux_result=kernel_socket_write_datagram(&description,mm,iov,iov_count,
             count,flags,0,message);
     else if (kernel_socket_is_tcp(socket))
-        status=tcp_write_request(files,mm,description,iov,iov_count,count,flags,linux_result);
+        status=tcp_write_request(files,mm,description,socket,iov,iov_count,count,flags,linux_result);
     else
         status=unix_write_request(files,mm,description,socket,iov,iov_count,count,
             flags,linux_result,message);
@@ -2397,7 +2395,7 @@ static enum kernel_files_status write_request(
     const enum kernel_open_file_kind kind = description->kind;
     if (kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
         if (rwf&KERNEL_RWF_NOSIGNAL) socket_flags|=KERNEL_SOCKET_MSG_NOSIGNAL;
-        return write_socket_pinned(files,mm,description,kernel_open_file_socket(description),
+        return write_socket_pinned(files,mm,description,description->socket,
             iov,iov_count,count,socket_flags,linux_result,socket_message);
     }
     struct write_options options={.flags=kernel_open_file_flags(description),
@@ -2463,15 +2461,15 @@ static enum kernel_files_status write_request(
 
 enum kernel_files_status kernel_files_socket_iov_io(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **owner,
+    struct kernel_open_file_description **owner, struct kernel_socket *socket,
     const struct kernel_uaccess_iovec *iov, size_t iov_count, uint64_t count,
     uint32_t flags, int writing, struct kernel_socket_address *peer,
     uint32_t *message_size, int64_t *linux_result, struct kernel_socket_message *socket_message)
 {
-    if (!kernel_files_is_live(files) || mm == 0 || owner == 0 || *owner == 0 || linux_result == 0)
+    if (!kernel_files_is_live(files) || mm == 0 || owner == 0 || *owner == 0 ||
+        socket == 0 || linux_result == 0)
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    struct kernel_socket *socket = kernel_open_file_socket(*owner);
-    if (!socket) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    if (BOAROS_LOCK_DEBUG && kernel_open_file_socket(*owner) != socket) __builtin_trap();
     if (count > KERNEL_FILES_MAX_RW_COUNT) count = KERNEL_FILES_MAX_RW_COUNT;
     if (writing) {
         KERNEL_FILES_NOTE(files, write_calls, 1);
@@ -2489,11 +2487,12 @@ enum kernel_files_status kernel_files_socket_iov_io(
 }
 enum kernel_files_status kernel_files_socket_io(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **owner, uint64_t user_buffer,
+    struct kernel_open_file_description **owner, struct kernel_socket *socket, uint64_t user_buffer,
     uint64_t count, uint32_t flags, int writing, int64_t *linux_result)
 {
     const struct kernel_uaccess_iovec iov = {user_buffer, count};
-    return kernel_files_socket_iov_io(files, mm, owner, &iov, 1, count, flags, writing, 0, 0, linux_result, NULL);
+    return kernel_files_socket_iov_io(files, mm, owner, socket, &iov, 1, count, flags,
+        writing, 0, 0, linux_result, NULL);
 }
 
 static void account_write(struct kernel_files *files, int64_t result)

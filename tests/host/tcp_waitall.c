@@ -35,7 +35,7 @@ static void *waitall_receive(void *arg)
     assert(!kernel_files_pin(call->files,1,&pin,&error) && !error);
     struct kernel_socket_message message={.flags=call->flags};
     struct kernel_uaccess_iovec iov[2]={{call->address,1},{call->address+1,3}};
-    assert(!kernel_files_socket_iov_io(call->files,&mm,&pin,iov,2,4,
+    assert(!kernel_files_socket_iov_io(call->files,&mm,&pin,kernel_open_file_socket(pin),iov,2,4,
         call->flags|KERNEL_SOCKET_IO_MESSAGE,0,NULL,NULL,&call->result,&message));
     assert(pin && !kernel_open_file_release(&pin) && !message.control);
     waitall_reader=0;mm_test_finish();__atomic_store_n(&waitall_done,1,__ATOMIC_RELEASE);return NULL;

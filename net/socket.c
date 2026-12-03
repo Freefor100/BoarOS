@@ -702,7 +702,8 @@ static struct udp_wire_borrows {
 } udp_wire_copies[BOAROS_MAX_CPUS];
 #endif
 static unsigned loopback_pending, nic_blocked, protocol_depth, service_cursor, capacity_cursor;
-static unsigned loopback_notification_deferred;
+enum { PROTOCOL_RX_LOOPBACK = 1U, PROTOCOL_RX_VETH = 2U };
+static unsigned protocol_rx_notification_deferred;
 static unsigned socket_work_notification_deferred;
 static unsigned receive_pool_inline;
 #if BOAROS_COST_DIAGNOSTICS
@@ -962,8 +963,10 @@ void kernel_socket_protocol_leave(struct kernel_socket_protocol_scope *scope)
     struct kernel_io_context *owner=protocol_current_owner();
     if (protocol_depth != 1 || owner != kernel_io_context_current() ||
         !owner->allocation_depth) __builtin_trap();
-    int publish_work = loopback_notification_deferred && (loopback_pending || kernel_veth_pending());
-    loopback_notification_deferred = 0;
+    unsigned rx = protocol_rx_notification_deferred;
+    protocol_rx_notification_deferred = 0;
+    int publish_work = ((rx & PROTOCOL_RX_LOOPBACK) && loopback_pending) ||
+                       ((rx & PROTOCOL_RX_VETH) && kernel_veth_pending());
     if (socket_work_notification_deferred)
         publish_work |= take_deferred_socket_work();
     protocol_depth = 0;
@@ -1248,7 +1251,7 @@ static void protocol_work_ready(void)
      * publish work that survives that turn, including packets sent by timers. */
     if (!boaros_lwip_parallel_enabled() &&
         protocol_current_owner()==kernel_io_context_current()) {
-        loopback_notification_deferred=1;
+        protocol_rx_notification_deferred|=PROTOCOL_RX_LOOPBACK;
         return;
     }
     socket_work_ready();
@@ -1257,7 +1260,7 @@ void kernel_socket_veth_ready(void)
 {
     if(!boaros_lwip_parallel_enabled() &&
        protocol_current_owner()==kernel_io_context_current())
-        loopback_notification_deferred=1;
+        protocol_rx_notification_deferred|=PROTOCOL_RX_VETH;
     else socket_work_ready();
 }
 static void protocol_capacity(int pool)
@@ -3840,8 +3843,8 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     kernel_raw_lock_init(&child->endpoint_lock,KERNEL_RAW_RANK_OBJECT-1);
     { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(listener));
       socket_filter_inherit_locked(child,listener);
-      child->receive_timeout_ns=listener->receive_timeout_ns;
-      child->send_timeout_ns=listener->send_timeout_ns;
+      child->receive_timeout_ns=kernel_socket_receive_timeout(listener);
+      child->send_timeout_ns=kernel_socket_send_timeout(listener);
       child->ipv4_control=listener->ipv4_control;
       child->oobinline=listener->oobinline; }
     child->listener = listener; child->pending_ready = 1;
@@ -4227,7 +4230,8 @@ static __attribute__((noinline)) int try_retire_received(struct kernel_socket *s
     if (assist_pool) receive_pool_inline = 1;
     retire_received(socket);
 #if !defined(BOAROS_ARCH_LOONGARCH)
-    if (scope.outer && socket->tcp_loopback && loopback_notification_deferred) {
+    if (scope.outer && socket->tcp_loopback &&
+        (protocol_rx_notification_deferred & PROTOCOL_RX_LOOPBACK)) {
         /* Finish the window update this scope put on the empty queue. */
         struct kernel_socket_service_result result={0};
         service_loopback(&result,4);
@@ -5377,7 +5381,7 @@ int kernel_socket_reserve_read(struct kernel_socket *socket,
     old_status.owner=0;
     if (request == 0 || request->socket != 0 ||
         pin_owner == 0 || *pin_owner == 0 ||
-        kernel_open_file_socket(*pin_owner) != socket)
+        (BOAROS_LOCK_DEBUG && kernel_open_file_socket(*pin_owner) != socket))
         __builtin_trap();
 retry:
     socket_state_acquire_lock(&old_status,socket_endpoint_lock(socket));
@@ -8881,34 +8885,27 @@ void kernel_socket_save_error(struct kernel_socket *socket, int error)
     socket->pending_error=error;
     socket_state_release(&scope);
 }
+
+/* Each operation takes one deadline setting from its pinned socket.
+ * No queue or other endpoint state is published with either setting. */
 void kernel_socket_set_send_timeout(struct kernel_socket *socket, uint64_t nanoseconds)
 {
-    SOCKET_ENDPOINT(scope,socket);
-    socket->send_timeout_ns = nanoseconds;
-    socket_state_release(&scope);
+    __atomic_store_n(&socket->send_timeout_ns,nanoseconds,__ATOMIC_RELAXED);
 }
 uint64_t kernel_socket_send_timeout(struct kernel_socket *socket)
 {
-    SOCKET_ENDPOINT(scope,socket);
-    uint64_t timeout = socket->send_timeout_ns;
-    socket_state_release(&scope);
-    return timeout;
+    return __atomic_load_n(&socket->send_timeout_ns,__ATOMIC_RELAXED);
 }
 
 void kernel_socket_set_receive_timeout(struct kernel_socket *socket,
                                        uint64_t nanoseconds)
 {
-    SOCKET_ENDPOINT(scope,socket);
-    socket->receive_timeout_ns = nanoseconds;
-    socket_state_release(&scope);
+    __atomic_store_n(&socket->receive_timeout_ns,nanoseconds,__ATOMIC_RELAXED);
 }
 
 uint64_t kernel_socket_receive_timeout(struct kernel_socket *socket)
 {
-    SOCKET_ENDPOINT(scope,socket);
-    uint64_t timeout = socket->receive_timeout_ns;
-    socket_state_release(&scope);
-    return timeout;
+    return __atomic_load_n(&socket->receive_timeout_ns,__ATOMIC_RELAXED);
 }
 
 static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)

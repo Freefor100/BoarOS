@@ -471,7 +471,7 @@ static void stream_copy_owner(void *argument)
     struct kernel_open_file_description *pin = 0;
     int64_t result;
     check(kernel_files_pin(&operation_files, send_copy_fd, &pin, &result) == KERNEL_FILES_STATUS_OK && !result, 311);
-    check(kernel_files_socket_io(&operation_files, &sync_mm, &pin, OP_USER, 3,
+    check(kernel_files_socket_io(&operation_files, &sync_mm, &pin, kernel_open_file_socket(pin), OP_USER, 3,
         KERNEL_SOCKET_MSG_NOSIGNAL, 1, &result) == KERNEL_FILES_STATUS_OK &&
         result == (send_copy_mode == 0 ? 3 : send_copy_mode == 1 ? -KERNEL_EPIPE : -KERNEL_EFAULT), 312);
     check(!kernel_cpu_current()->current->socket_write_request && kernel_open_file_release(&pin) == KERNEL_OPEN_FILE_STATUS_OK, 313);
