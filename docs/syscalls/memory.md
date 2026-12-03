@@ -223,3 +223,21 @@
   long idx = syscall(SYS_futex_waitv, &w, 1U, 0U, &abs_ts, CLOCK_MONOTONIC);
   ```
 - **支持范围与限制**：允许同时等待 `1..128` 项（`flags` 须为 `0`，可选 `CLOCK_REALTIME(0)` 或 `CLOCK_MONOTONIC(1)` 绝对超时）。每一项 `struct futex_waitv` 必须以 `FUTEX_32(2)` 指定 32 位字宽（`__reserved == 0`），并可按需附加 **`FUTEX_PRIVATE_FLAG(0x80)`**：**内核同时支持共享（不置 `FUTEX_PRIVATE_FLAG`）与私有（置 `FUTEX_PRIVATE_FLAG`）的 32 位等待**；非 32 位字宽或未定义位返回 `-EINVAL`，NUMA/MPOL 扩展位（`0x0c`）返回 **`-EOPNOTSUPP`**。
+
+## `futex_wake`
+
+RISC-V 和 LoongArch 的编号均为 `454`。应用调用 `syscall(SYS_futex_wake, uaddr, mask, nr, flags)`，唤醒登记掩码与 `mask` 相交的等待者，并获得实际唤醒数。内核先校验地址对应的等待键，`nr == 0` 时返回 0。地址需按 4 字节对齐，掩码须为非零的 32 位值。
+
+## `futex_wait`
+
+RISC-V 和 LoongArch 的编号均为 `455`。应用调用 `syscall(SYS_futex_wait, uaddr, val, mask, flags, timeout, clockid)`。内核将 32 位字的比较与等待登记作为同一次操作，值不匹配时返回 `-EAGAIN`。应用可以传入 `CLOCK_MONOTONIC` 或 `CLOCK_REALTIME` 的绝对期限，超时返回 `-ETIMEDOUT`。`timeout` 为空时无需指定时钟。信号中断可使调用返回 `-EINTR`。信号处理程序设有 `SA_RESTART` 时，内核重启调用并重新比较用户字。地址需按 4 字节对齐，期望值须能用 32 位表示，掩码须为非零的 32 位值。
+
+## `futex_requeue`
+
+RISC-V 和 LoongArch 的编号均为 `456`。应用调用 `syscall(SYS_futex_requeue, waiters, 0, nr_wake, nr_requeue)`，`waiters` 指向两项 `struct futex_waitv`，分别描述源与目标。两项的标志必须一致，保留字段必须为零。源字当前值须等于第一项的 `val`，否则返回 `-EAGAIN`。操作成功时返回实际唤醒与转移的等待者总数，两个数量参数均须非负。
+
+三个入口均支持 `FUTEX2_SIZE_U32`（值 2），以及可选的 `FUTEX2_PRIVATE`（值 `0x80`）。未指定私有标志时，等待键可由多个进程共享。其余字宽和未知标志返回 `-EINVAL`。
+
+非统一内存访问（Non-Uniform Memory Access，NUMA）扩展 `FUTEX2_NUMA` 使用两个相邻的 32 位字段，地址须按 8 字节对齐。第一个字段是要比较的值，第二个字段是节点编号。BoarOS 当前只有节点 0。第二个字段为 `-1` 时，内核回写 0。节点字段已是 0 时只需读取，其他编号返回 `-EINVAL`。读取失败或需要回写且地址不可写时返回 `-EFAULT`。`futex_requeue` 依次处理源、目标的节点字段，两个描述符必须使用相同标志。
+
+内存放置策略标志 `FUTEX2_MPOL` 按当前单节点、地址无显式内存放置策略的模型处理。单独使用时沿用普通等待键和 4 字节对齐。与 `FUTEX2_NUMA` 合用时，未指定节点的字段仍按节点 0 处理。私有显式节点等待与普通私有等待使用不同的匹配范围。

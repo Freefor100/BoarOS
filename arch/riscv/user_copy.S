@@ -250,6 +250,27 @@ riscv_uaccess_fixups_start:
     copy riscv_copy_to_user,1
     copy riscv_copy_from_user,0
 
+    .section .text.riscv_try_load_user_u32,"ax",@progbits
+    .balign 4
+    .globl riscv_try_load_user_u32
+    .type riscv_try_load_user_u32,@function
+riscv_try_load_user_u32:
+    li t6,SUM
+    csrs sstatus,t6
+.Lload_user_u32:
+    lw t0,0(a0)
+    csrc sstatus,t6
+    fence r,rw
+    sw t0,0(a1)
+    li a0,1
+    ret
+.Lload_user_u32_fault:
+    /* riscv_uaccess_fault clears SUM in the recovered status. */
+    li a0,0
+    ret
+    recover .Lload_user_u32,.Lload_user_u32_fault
+    .size riscv_try_load_user_u32,.-riscv_try_load_user_u32
+
     .section .text.riscv_try_copy_sized16_to_user,"ax",@progbits
     .balign 4
     .globl riscv_try_copy_sized16_to_user

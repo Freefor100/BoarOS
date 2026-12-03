@@ -1,0 +1,16 @@
+futex2.wait.deadlines
+futex2.wait.invalid
+futex2.private.compare-access
+futex2.wake.invalid
+futex2.requeue.invalid
+futex2.requeue.copy-boundary
+futex2.requeue.wake
+futex2.wake.no-consume
+futex2.wait.signal
+futex2.wake.queue-lengths
+futex2.numa.node
+futex2.mpol.default
+futex2.numa.permissions
+futex2.numa.requeue-order
+futex2.numa.shared
+futex2.numa.private

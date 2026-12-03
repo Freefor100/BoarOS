@@ -19,7 +19,7 @@
 
 **BoarOS** 是一个面向 **RISC-V 64** 和 **LoongArch 64** 的宏内核操作系统。调度、虚拟内存、文件系统和网络协议栈都在内核空间中运行。BoarOS 以兼容 Linux 应用二进制接口（Application Binary Interface，ABI）为目标，使应用可以按 Linux 规定的系统调用编号、参数布局和返回规则访问内核。内核主体用 GNU C11 编写，启动、异常入口和上下文切换等架构相关代码使用汇编。核心代码约 **14.6 万行**。
 
-BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmetric Multiprocessing，SMP）**，接入 **286 个（RISC-V）／282 个（LoongArch）** 系统调用编号。编号、参数和支持范围见[系统调用覆盖与语义索引](docs/syscalls.md)。客体机可执行基于 `musl` 或 `glibc` 的静态与动态链接程序，验证程序包括 **BusyBox、Lua、`strace`、原版 `bpftool` 和 `bpftrace`**。C 工具链可在客体机内离线完成预处理、编译、汇编、链接和执行。
+BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmetric Multiprocessing，SMP）**，接入 **289 个（RISC-V）／285 个（LoongArch）** 系统调用编号。编号、参数和支持范围见[系统调用覆盖与语义索引](docs/syscalls.md)。客体机可执行基于 `musl` 或 `glibc` 的静态与动态链接程序，验证程序包括 **BusyBox、Lua、`strace`、原版 `bpftool` 和 `bpftrace`**。C 工具链可在客体机内离线完成预处理、编译、汇编、链接和执行。
 
 两种架构均已运行 **Git、SQLite、DuckDB、RocksDB、PostgreSQL 和 NGINX**。验证场景包括 Git 工作树扫描、数据库事务与检查点、磁盘临时文件排序、后台文件归并和反向代理。 [真实应用验证与性能对照](docs/performance.md#六真实应用的性能对照)
 

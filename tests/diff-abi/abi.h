@@ -88,6 +88,7 @@ void abi_shared_file_mapping_cases(void);
 void abi_shared_file_truncate_cases(void);
 void abi_futex_shared_cases(void);
 void abi_futex_bitset_cases(void);
+void abi_futex2_cases(void);
 void abi_file_lock_cases(void);
 void abi_access_cases(void);
 void abi_faccessat2_cases(void);

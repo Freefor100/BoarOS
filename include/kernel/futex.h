@@ -9,6 +9,13 @@ struct kernel_mm;
 struct kernel_memory_object;
 struct kernel_vfs_node;
 struct kernel_hugetlb_map;
+struct kernel_syscall_request;
+
+enum {
+    LINUX_SYSCALL_FUTEX_WAKE = 454,
+    LINUX_SYSCALL_FUTEX_WAIT = 455,
+    LINUX_SYSCALL_FUTEX_REQUEUE = 456,
+};
 
 enum kernel_futex_key_kind {
     KERNEL_FUTEX_KEY_PRIVATE = 0,
@@ -39,6 +46,8 @@ int64_t kernel_futex(struct kernel_task *task, uint64_t address,
                      uint32_t bitset,
                      enum kernel_scheduler_status *status);
 int64_t kernel_futex_waitv(struct kernel_task *,uint64_t,unsigned,unsigned,uint64_t,int,enum kernel_scheduler_status *);
+int64_t kernel_futex2(struct kernel_task *, const struct kernel_syscall_request *,
+                      enum kernel_scheduler_status *);
 int64_t kernel_futex_restart_timed(
     struct kernel_task *task, uint64_t address, uint32_t operation,
     uint32_t value, uint64_t deadline_ns, uint32_t bitset,

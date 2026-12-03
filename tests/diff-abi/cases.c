@@ -273,6 +273,8 @@ void abi_main(const unsigned long *initial_stack)
     abi_boundary_cases();
 #elif defined(ABI_SCHED_HANDOFF_ONLY)
     abi_sched_handoff_cases();
+#elif defined(ABI_FUTEX2_ONLY)
+    abi_futex2_cases();
 #else
 #ifndef ABI_PATH_ONLY
     abi_itimer_cases();

@@ -160,11 +160,13 @@ enum kernel_scheduler_status __wrap_kernel_wait_node_bind_locked(struct kernel_w
     if(token->task->futex_request)futex_queue=queue;
     return result;
 }
-enum kernel_memory_object_status __real_kernel_memory_object_prepare_page(struct kernel_memory_object *, uint64_t, uint64_t *, int *);
-enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_page(struct kernel_memory_object *object,
-    uint64_t index, uint64_t *page, int *created)
+enum kernel_memory_object_status __real_kernel_memory_object_prepare_fault(
+    struct kernel_memory_object *, uint64_t, uint64_t *, int *, int *);
+enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_fault(
+    struct kernel_memory_object *object, uint64_t index, uint64_t *page, int *created, int *pending)
 {
-    enum kernel_memory_object_status result = __real_kernel_memory_object_prepare_page(object, index, page, created);
+    enum kernel_memory_object_status result = __real_kernel_memory_object_prepare_fault(
+        object, index, page, created, pending);
     if (object == cold_object && kernel_cpu_current()->hardware_id == 2 &&
         __atomic_exchange_n(&remap_arm, 0, __ATOMIC_ACQ_REL)) {
         assert(!result && !kernel_io_context_current()->locks && !kernel_io_context_current()->user_pins);

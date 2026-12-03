@@ -652,6 +652,12 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
             (uint32_t)request->arguments[1],(uint32_t)request->arguments[2],
             request->arguments[3],(int32_t)request->arguments[4],&futex_status);
         if(futex_status)return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    } else if (request->number >= LINUX_SYSCALL_FUTEX_WAKE &&
+               request->number <= LINUX_SYSCALL_FUTEX_REQUEUE) {
+        enum kernel_scheduler_status futex_status;
+        decoded.action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded.value = kernel_futex2(caller, request, &futex_status);
+        if (futex_status) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 98U) {
         enum kernel_scheduler_status futex_status;
         decoded.action = KERNEL_SYSCALL_ACTION_RETURN;

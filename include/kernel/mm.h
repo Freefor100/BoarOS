@@ -360,6 +360,14 @@ enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *,uint64_t,int,ui
  * caller先结束桶操作，再沿prepare_futex准备并重试；失败不修改value。 */
 enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *, uint64_t, uint32_t *);
 
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+/* With IRQs masked, try a resident shared key and optionally read its word.
+ * Success owns the backing reference. A waiter must publish without sleeping
+ * or drop the key and reacquire both key and word through the ordinary path. */
+enum kernel_mm_status kernel_mm_try_resident_shared_futex(struct kernel_mm *,
+    uint64_t, struct kernel_futex_key *, uint32_t *);
+#endif
+
 /* Unique for the lifetime of the kernel, including after MM page reuse. */
 enum kernel_mm_status kernel_mm_futex_id(
     const struct kernel_mm *mm, uint64_t *identity);

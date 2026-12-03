@@ -7,6 +7,23 @@ test-diff-abi-host:
 build-diff-abi-linux:
 	python3 tests/diff-abi/harness.py --build-linux
 
+FUTEX2_LINUX_LA ?=
+build/diff-abi/futex2-rv: $(DIFF_ABI_SOURCES) tests/diff-abi/abi.h tests/riscv/user_elf.ld tests/diff-abi/Makefile.inc
+	@mkdir -p $(@D)
+	$(CC) $(ARCH_FLAGS) -DABI_FUTEX2_ONLY -Wno-unused-function -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static -Wl,--build-id=none -Wl,-T,tests/riscv/user_elf.ld -Wl,--defsym,__global_pointer\$$=0 -o $@ $(DIFF_ABI_SOURCES)
+build/loongarch/futex2-la: $(DIFF_ABI_SOURCES) tests/diff-abi/abi.h tests/common/user.ld tests/diff-abi/Makefile.inc
+	@mkdir -p $(@D)
+	$(LA_CC) $(LA_FLAGS) -DABI_FUTEX2_ONLY -Wno-unused-function -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-z,max-page-size=16384 -Wl,-T,tests/common/user.ld -o $@ $(DIFF_ABI_SOURCES)
+.PHONY: test-futex2-riscv test-futex2-loongarch
+test-futex2-riscv: $(KERNEL_RV) build/diff-abi/futex2-rv
+	python3 -B tests/diff-abi/harness.py --arch riscv --kernel $(KERNEL_RV) --program build/diff-abi/futex2-rv --case-manifest tests/diff-abi/futex2-cases.txt --timeout 60 --output build/futex2-rv
+test-futex2-loongarch: $(KERNEL_LA) build/loongarch/futex2-la \
+    $(if $(filter build/qemu-la-rtc/qemu-system-loongarch64,$(QEMU_LOONGARCH64)),prepare-la-tools) \
+    $(if $(FUTEX2_LINUX_LA),,prepare-la-linux-platform)
+	python3 -B tests/diff-abi/harness.py --arch loongarch --kernel $(KERNEL_LA) --qemu "$(QEMU_LOONGARCH64)" \
+	    $(if $(FUTEX2_LINUX_LA),--linux-kernel "$(FUTEX2_LINUX_LA)") \
+	    --program build/loongarch/futex2-la --case-manifest tests/diff-abi/futex2-cases.txt --timeout 60 --output build/futex2-la
+
 # Focused path ABI uses the same record and syscall implementation.
 build/diff-abi/path-rv: $(DIFF_ABI_SOURCES) tests/diff-abi/abi.h tests/riscv/user_elf.ld
 	@mkdir -p $(@D)
