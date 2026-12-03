@@ -4,6 +4,8 @@
 #include <string.h>
 #if defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/mmu.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mmu.h>
 #else
 #include <arch/riscv/sv39.h>
 #include <arch/riscv/mmu_context.h>

@@ -27,7 +27,21 @@
 
 ---
 
-## 三、真实硬件开发板移植计划
+## 三、虚拟平台移植
+
+### AArch64 QEMU virt
+
+在单核 Cortex-A57 配置上，启动代码从异常级别（Exception Level，EL）1 直接进入内核，或从 EL2 切换到 EL1。启动页表将执行位置切换到高半区。内核通过设备树划定可用内存和保留区间，初始化共用的物理页分配器，然后安装正式页表并撤掉低地址的启动恒等映射。内核经通用中断控制器第二版（Generic Interrupt Controller version 2，GICv2）接收物理定时器中断。
+
+内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。
+
+- `make kernel-aarch64` 用 `aarch64-linux-gnu-gcc` 生成 `build/aarch64/Image`。可用 `AARCH64_CROSS_COMPILE` 指定工具链前缀。
+- `make run-aarch64` 用 `qemu-system-aarch64` 启动镜像并输出串口日志。`make test-aarch64-boot` 分别检查 512 MiB 下的 EL1 入口和 1 GiB 下的 EL2 入口。
+- `make test-aarch64-user` 将同一个静态可执行与可链接格式（Executable and Linkable Format，ELF）程序装入两个独立地址空间。两项任务交替进入 EL0，并在独立内核栈之间切换。程序分别验证高位用户栈、低地址映射复用、高半区内核隔离、系统调用陷入现场，以及浮点与单指令多数据（Single Instruction, Multiple Data，SIMD）现场。测试在同一用户页表保持使用时依次将一个页面改为只读、禁止访问、恢复、解除映射并重新映射，检查实际访问异常、读回值和页帧归还。
+
+AArch64 已提供基础页映射、页表项快照、权限变更和解除映射接口。用户态专项镜像直接调用这些接口。后续工作是接入共用虚拟内存管理、系统调用分派与调度，再接通 VirtIO 块设备和 ext4 根文件系统。首个 Linux 程序验收目标是用单核镜像从 ext4 启动原版静态 BusyBox shell。
+
+## 四、真实硬件开发板移植计划
 
 当前内核的完整验证均在 **QEMU `virt`** 虚拟平台上完成。下一阶段将面向两款真实硬件开发板独立推进实板验收：
 

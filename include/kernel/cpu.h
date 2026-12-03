@@ -104,6 +104,9 @@ struct kernel_cpu {
 #endif
     struct kernel_cpu_statistics statistics;
     unsigned bpf_trace_pending;
+#if defined(BOAROS_ARCH_AARCH64)
+    struct aarch64_fpsimd_state *fpsimd_owner;
+#endif
 };
 #if BOAROS_COST_DIAGNOSTICS
 _Static_assert(offsetof(struct kernel_cpu, cost) == 32, "cost assembly CPU prefix");

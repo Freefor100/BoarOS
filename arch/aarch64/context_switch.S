@@ -1,0 +1,34 @@
+#include <arch/aarch64/switch.h>
+
+    .text
+    .global aarch64_kernel_context_switch
+    .type aarch64_kernel_context_switch, %function
+aarch64_kernel_context_switch:
+    /* The scheduler owns interrupt masking and CPU-local state. */
+    mov     x2, sp
+    stp     x2, x30, [x0, #AARCH64_SWITCH_SP]
+    stp     x19, x20, [x0, #(AARCH64_SWITCH_SAVED + 0)]
+    stp     x21, x22, [x0, #(AARCH64_SWITCH_SAVED + 16)]
+    stp     x23, x24, [x0, #(AARCH64_SWITCH_SAVED + 32)]
+    stp     x25, x26, [x0, #(AARCH64_SWITCH_SAVED + 48)]
+    stp     x27, x28, [x0, #(AARCH64_SWITCH_SAVED + 64)]
+    str     x29, [x0, #(AARCH64_SWITCH_SAVED + 80)]
+
+    ldp     x2, x30, [x1, #AARCH64_SWITCH_SP]
+    ldp     x19, x20, [x1, #(AARCH64_SWITCH_SAVED + 0)]
+    ldp     x21, x22, [x1, #(AARCH64_SWITCH_SAVED + 16)]
+    ldp     x23, x24, [x1, #(AARCH64_SWITCH_SAVED + 32)]
+    ldp     x25, x26, [x1, #(AARCH64_SWITCH_SAVED + 48)]
+    ldp     x27, x28, [x1, #(AARCH64_SWITCH_SAVED + 64)]
+    ldr     x29, [x1, #(AARCH64_SWITCH_SAVED + 80)]
+    mov     sp, x2
+    ret
+    .size aarch64_kernel_context_switch, . - aarch64_kernel_context_switch
+
+    .global aarch64_kernel_context_start
+    .type aarch64_kernel_context_start, %function
+aarch64_kernel_context_start:
+    mov     x0, x20
+    blr     x19
+    brk     #0
+    .size aarch64_kernel_context_start, . - aarch64_kernel_context_start

@@ -654,8 +654,8 @@ static enum dtb_status discover_virtio_mmio(
     return DTB_STATUS_INVALID;
 }
 
-enum dtb_status dtb_read_boot_info(const void *dtb,
-                                   struct dtb_boot_info *info)
+static enum dtb_status read_boot_info(const void *dtb, struct dtb_boot_info *info,
+                                      int discover_devices)
 {
     const unsigned char *blob = dtb;
     const unsigned char *structure;
@@ -1068,7 +1068,7 @@ enum dtb_status dtb_read_boot_info(const void *dtb,
                 return DTB_STATUS_NOT_FOUND;
             }
 
-            {
+            if (discover_devices) {
                 enum dtb_status status = discover_virtio_mmio(
                     structure,
                     structure_size,
@@ -1089,6 +1089,16 @@ enum dtb_status dtb_read_boot_info(const void *dtb,
     }
 
     return DTB_STATUS_INVALID;
+}
+
+enum dtb_status dtb_read_boot_info(const void *dtb, struct dtb_boot_info *info)
+{
+    return read_boot_info(dtb, info, 1);
+}
+
+enum dtb_status dtb_read_memory_info(const void *dtb, struct dtb_boot_info *info)
+{
+    return read_boot_info(dtb, info, 0);
 }
 
 /* IRQ discovery follows validated FDT structure, in two passes so provider

@@ -71,6 +71,8 @@ enum dtb_status dtb_read_irq_info(const void *dtb, uint64_t boot_hart,
 
 enum dtb_status dtb_read_boot_info(const void *dtb,
                                    struct dtb_boot_info *info);
+/* Parse RAM, reservations and boot metadata before platform device discovery. */
+enum dtb_status dtb_read_memory_info(const void *dtb, struct dtb_boot_info *info);
 
 /* 独立快照：boot hart 为逻辑0，其余可用hart排序；失败不发布。 */
 enum dtb_status dtb_read_cpu_info(const void *dtb, uint64_t boot_hart,

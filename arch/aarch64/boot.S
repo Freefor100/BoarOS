@@ -1,0 +1,173 @@
+    .section .text.boot, "ax", %progbits
+    .global _start
+    .type _start, %function
+_start:
+    /* Linux arm64 Image header. Firmware passes the physical DTB in x0. */
+    b       .Lboot
+    nop
+    .quad   AARCH64_TEXT_OFFSET
+    .quad   __image_size
+    .quad   2                       // little endian, 4 KiB granule
+    .quad   0, 0, 0
+    .word   0x644d5241
+    .word   0
+
+.Lboot:
+    msr     daifset, #15
+    mrs     x1, CurrentEL
+    lsr     x4, x1, #2
+    cmp     x1, #(2 << 2)
+    b.eq    .Lfrom_el2
+    cmp     x1, #(1 << 2)
+    b.eq    .Lel1
+    b       .Lhalt
+
+.Lfrom_el2:
+    mov     x1, #(1 << 31)           // HCR_EL2.RW: EL1 uses AArch64
+    msr     hcr_el2, x1
+    msr     cntvoff_el2, xzr
+    mov     x1, #3                   // allow EL1 physical counter and timer
+    msr     cnthctl_el2, x1
+    mov     x1, #0x33ff              // No EL2 trap for EL1/EL0 FP or SIMD use
+    msr     cptr_el2, x1
+    ldr     x1, =0x30d00800          // SCTLR_EL1 RES1 bits, MMU and caches off
+    msr     sctlr_el1, x1
+    adr     x1, .Lel1
+    msr     elr_el2, x1
+    mov     x1, #0x3c5              // EL1h with all exception masks set
+    msr     spsr_el2, x1
+    eret
+
+.Lel1:
+    msr     spsel, #1
+    /* Temporary identity and high aliases let execution move to the linked
+     * kernel before the permanent, permission-checked tables are built. */
+    adrp    x1, .Lboot_root
+    mov     x2, x1
+    add     x3, x1, #4096
+.Lclear_root:
+    stp     xzr, xzr, [x2], #16
+    cmp     x2, x3
+    b.lo    .Lclear_root
+
+    ldr     x2, =0x0060000000000401 // EL1 Device, no execute
+    str     x2, [x1]
+    ldr     x2, =0x0040000040000705 // First RAM block, EL1 executable
+    str     x2, [x1, #8]
+    ldr     x2, =0x0060000080000705 // Remaining bootstrap RAM aliases, NX
+    add     x3, x1, #16
+    add     x5, x1, #4096
+    mov     x6, #(1 << 30)
+.Lmap_boot_ram:
+    str     x2, [x3], #8
+    add     x2, x2, x6
+    cmp     x3, x5
+    b.lo    .Lmap_boot_ram
+
+    mrs     x2, id_aa64mmfr0_el1
+    and     x2, x2, #15
+    cmp     x2, #5                  // Descriptors use at most 48-bit PA
+    mov     x3, #5
+    csel    x2, x2, x3, ls
+    ldr     x3, =0xb5193519          // 39-bit, 4 KiB, WBWA, inner shareable
+    orr     x2, x3, x2, lsl #32
+    mov     x3, #0xff04             // Attr0 Device-nGnRE, Attr1 Normal WBWA
+    dsb     sy
+    msr     mair_el1, x3
+    msr     tcr_el1, x2
+    msr     ttbr0_el1, x1
+    msr     ttbr1_el1, x1
+    isb
+    tlbi    vmalle1
+    dsb     ish
+    isb
+    mrs     x2, sctlr_el1
+    bic     x2, x2, #(1 << 19)      // The temporary RAM block is writable
+    orr     x2, x2, #1              // M
+    orr     x2, x2, #(1 << 2)       // C
+    orr     x2, x2, #(1 << 12)      // I
+    msr     sctlr_el1, x2
+    isb
+    ldr     x1, =.Lkernel_high
+    br      x1
+.Lhalt:
+    wfi
+    b       .Lhalt
+    .size _start, . - _start
+    .ltorg
+
+    .section .boot.tables, "aw", %nobits
+    .balign 4096
+.Lboot_root:
+    .space 4096
+
+    .section .text.entry, "ax", %progbits
+.Lkernel_high:
+    adrp    x1, __boot_stack_top
+    add     sp, x1, :lo12:__boot_stack_top
+    adrp    x1, __bss_start
+    add     x1, x1, :lo12:__bss_start
+    adrp    x2, __bss_end
+    add     x2, x2, :lo12:__bss_end
+.Lzero:
+    cmp     x1, x2
+    b.hs    .Lready
+    stp     xzr, xzr, [x1], #16
+    b       .Lzero
+.Lready:
+    adr     x1, .Lvectors
+    msr     vbar_el1, x1
+    isb
+    mov     x1, x4
+    bl      aarch64_kernel_main
+    brk     #0
+
+    .balign 2048
+.Lvectors:
+.macro  exception_vector target
+    b       \target
+    .balign 128
+.endm
+    .rept 2
+        exception_vector .Lboot_exception
+        exception_vector .Lirq
+        exception_vector .Lboot_exception
+        exception_vector .Lboot_exception
+    .endr
+    exception_vector aarch64_user_sync
+    exception_vector .Lirq
+    exception_vector .Lboot_exception
+    exception_vector .Lboot_exception
+    .rept 4
+        exception_vector .Lboot_exception
+    .endr
+.Lirq:
+    sub     sp, sp, #160
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x30, [sp, #144]
+    bl      aarch64_virt_handle_irq
+    ldp     x0, x1, [sp, #0]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldp     x18, x30, [sp, #144]
+    add     sp, sp, #160
+    eret
+.Lboot_exception:
+    mrs     x0, esr_el1
+    mrs     x1, elr_el1
+    mrs     x2, far_el1
+    b       aarch64_boot_exception

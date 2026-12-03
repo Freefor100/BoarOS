@@ -1076,6 +1076,15 @@ test-offline-project-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-offline-c
 test-offline-project-tmpfs-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-offline-c-toolchain
 	python3 -B tests/userland/offline-c.py --project lua --kernel $(KERNEL_RV) --program $(OFFLINE_PROJECT_RV) --toolchain-tree build/offline-c/alpine-tree --timeout 900 --tmpfs --performance
 
+.PHONY: test-aarch64-boot
+test-aarch64-boot: $(AARCH64_BUILD)/Image
+	python3 -B tests/aarch64/boot.py --kernel $< --qemu "$(QEMU_AARCH64)"
+
+.PHONY: test-aarch64-user
+test-aarch64-user:
+	$(MAKE) AARCH64_USER_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-test kernel-aarch64
+	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)"
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py

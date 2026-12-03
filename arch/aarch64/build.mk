@@ -1,0 +1,60 @@
+AARCH64_CROSS_COMPILE ?= aarch64-linux-gnu-
+AARCH64_CC := $(AARCH64_CROSS_COMPILE)gcc
+AARCH64_OBJCOPY := $(AARCH64_CROSS_COMPILE)objcopy
+AARCH64_BUILD ?= build/aarch64
+AARCH64_USER_TEST ?= 0
+QEMU_AARCH64 ?= qemu-system-aarch64
+
+AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12
+AARCH64_ARCH_FLAGS := -march=armv8-a -mgeneral-regs-only -mno-outline-atomics -mstrict-align
+AARCH64_CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
+    -ffunction-sections -fdata-sections -fstack-usage -Wall -Wextra -Werror
+AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/context.c platform/aarch64_virt.c \
+    kernel/dtb.c kernel/boot_memory.c kernel/physical_page.c $(CPU_C_SOURCES) lib/string.c
+AARCH64_OBJECTS := $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SOURCES:.c=.o) arch/aarch64/boot.o \
+    arch/aarch64/user.o arch/aarch64/context_switch.o)
+ifeq ($(AARCH64_USER_TEST),1)
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_USER_TEST=1
+AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,tests/aarch64/user.o tests/aarch64/user_blob.o \
+    kernel/elf64.o kernel/read_source.o)
+
+$(AARCH64_BUILD)/user.elf: tests/aarch64/user_program.S tests/aarch64/user_program.ld arch/aarch64/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -nostdlib -static -no-pie \
+	    -T tests/aarch64/user_program.ld -Wl,-z,max-page-size=4096,--build-id=none -o $@ $<
+
+$(AARCH64_BUILD)/tests/aarch64/user_blob.o: tests/aarch64/user_blob.S $(AARCH64_BUILD)/user.elf
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -DAARCH64_TEST_ELF='"$(word 2,$^)"' -c -o $@ $<
+endif
+
+$(AARCH64_BUILD)/build-config: force-cost-config arch/aarch64/build.mk
+	@mkdir -p $(@D)
+	@{ printf '%s\n' $(call build-quote,$(AARCH64_CC)) $(call build-quote,$(AARCH64_OBJCOPY)) \
+	    $(call build-quote,$(AARCH64_CPPFLAGS) $(AARCH64_ARCH_FLAGS) $(AARCH64_CFLAGS)); \
+	    $(AARCH64_CC) --version; $(AARCH64_OBJCOPY) --version; sha256sum arch/aarch64/build.mk; } > $@.tmp
+	@cmp -s $@ $@.tmp && rm $@.tmp || mv $@.tmp $@
+
+$(AARCH64_BUILD)/%.o: %.c $(AARCH64_BUILD)/build-config
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_CPPFLAGS) $(AARCH64_ARCH_FLAGS) $(AARCH64_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(AARCH64_BUILD)/%.o: %.S $(AARCH64_BUILD)/build-config
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_CPPFLAGS) $(AARCH64_ARCH_FLAGS) -g -MMD -MP -c -o $@ $<
+
+$(AARCH64_BUILD)/kernel.elf: $(AARCH64_OBJECTS) arch/aarch64/linker.ld
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -nostdlib -static -no-pie \
+	    -T arch/aarch64/linker.ld -Wl,--build-id=none,--gc-sections -o $@ $(AARCH64_OBJECTS)
+
+$(AARCH64_BUILD)/Image: $(AARCH64_BUILD)/kernel.elf
+	$(AARCH64_OBJCOPY) -O binary $< $@
+
+.PHONY: kernel-aarch64 run-aarch64
+kernel-aarch64: $(AARCH64_BUILD)/Image
+
+run-aarch64: $(AARCH64_BUILD)/Image
+	$(QEMU_AARCH64) -machine virt,gic-version=2 -cpu cortex-a57 -smp 1 -m $(QEMU_MEMORY) \
+	    -kernel $< -nographic -no-reboot -nic none
+
+-include $(AARCH64_OBJECTS:.o=.d)

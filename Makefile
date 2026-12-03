@@ -648,6 +648,7 @@ kernel-rv-smp:
 	$(MAKE) SMP=1 SMP_TEST=0 COST_DIAGNOSTICS=0 all
 
 include arch/loongarch/build.mk
+include arch/aarch64/build.mk
 include vdso/build.mk
 
 # ===== BEGIN QEMU BOOT TARGETS =====

@@ -1,0 +1,135 @@
+#include <arch/aarch64/user.h>
+
+    .equ KERNEL_FRAME_POINTER, 96
+    .equ KERNEL_FRAME_TLS, 104
+    .equ KERNEL_FRAME_DAIF, 112
+    .equ KERNEL_FRAME_SIZE, 128
+
+    .text
+    .global aarch64_user_enter
+    .type aarch64_user_enter, %function
+aarch64_user_enter:
+    mrs     x2, daif
+    msr     daifset, #15
+    sub     sp, sp, #KERNEL_FRAME_SIZE
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    mrs     x3, tpidr_el0
+    stp     x0, x3, [sp, #KERNEL_FRAME_POINTER]
+    str     x2, [sp, #KERNEL_FRAME_DAIF]
+
+    ldp     x1, x2, [x0, #AARCH64_USER_FRAME_SP]
+    ldp     x3, x4, [x0, #AARCH64_USER_FRAME_PSTATE]
+    msr     sp_el0, x1
+    msr     elr_el1, x2
+    msr     spsr_el1, x3
+    msr     tpidr_el0, x4
+    ldp     x2, x3, [x0, #16]
+    ldp     x4, x5, [x0, #32]
+    ldp     x6, x7, [x0, #48]
+    ldp     x8, x9, [x0, #64]
+    ldp     x10, x11, [x0, #80]
+    ldp     x12, x13, [x0, #96]
+    ldp     x14, x15, [x0, #112]
+    ldp     x16, x17, [x0, #128]
+    ldp     x18, x19, [x0, #144]
+    ldp     x20, x21, [x0, #160]
+    ldp     x22, x23, [x0, #176]
+    ldp     x24, x25, [x0, #192]
+    ldp     x26, x27, [x0, #208]
+    ldp     x28, x29, [x0, #224]
+    ldr     x30, [x0, #240]
+    ldp     x0, x1, [x0]
+    eret
+    .size aarch64_user_enter, . - aarch64_user_enter
+
+    .global aarch64_user_sync
+    .type aarch64_user_sync, %function
+aarch64_user_sync:
+    stp     x0, x1, [sp, #-16]!
+    ldr     x0, [sp, #(KERNEL_FRAME_POINTER + 16)]
+    stp     x2, x3, [x0, #16]
+    stp     x4, x5, [x0, #32]
+    stp     x6, x7, [x0, #48]
+    stp     x8, x9, [x0, #64]
+    stp     x10, x11, [x0, #80]
+    stp     x12, x13, [x0, #96]
+    stp     x14, x15, [x0, #112]
+    stp     x16, x17, [x0, #128]
+    stp     x18, x19, [x0, #144]
+    stp     x20, x21, [x0, #160]
+    stp     x22, x23, [x0, #176]
+    stp     x24, x25, [x0, #192]
+    stp     x26, x27, [x0, #208]
+    stp     x28, x29, [x0, #224]
+    str     x30, [x0, #240]
+    ldp     x1, x2, [sp], #16
+    stp     x1, x2, [x0]
+    mrs     x1, sp_el0
+    mrs     x2, elr_el1
+    stp     x1, x2, [x0, #AARCH64_USER_FRAME_SP]
+    mrs     x1, spsr_el1
+    mrs     x2, tpidr_el0
+    stp     x1, x2, [x0, #AARCH64_USER_FRAME_PSTATE]
+    mrs     x1, esr_el1
+    mrs     x2, far_el1
+    stp     x1, x2, [x0, #AARCH64_USER_FRAME_ESR]
+
+    ldr     x2, [sp, #KERNEL_FRAME_DAIF]
+    ldr     x3, [sp, #KERNEL_FRAME_TLS]
+    msr     tpidr_el0, x3
+    ldp     x19, x20, [sp, #0]
+    ldp     x21, x22, [sp, #16]
+    ldp     x23, x24, [sp, #32]
+    ldp     x25, x26, [sp, #48]
+    ldp     x27, x28, [sp, #64]
+    ldp     x29, x30, [sp, #80]
+    add     sp, sp, #KERNEL_FRAME_SIZE
+    msr     daif, x2
+    ret
+    .size aarch64_user_sync, . - aarch64_user_sync
+
+    .macro fpsimd_vectors op
+    \op     q0,  q1,  [x0, #0]
+    \op     q2,  q3,  [x0, #32]
+    \op     q4,  q5,  [x0, #64]
+    \op     q6,  q7,  [x0, #96]
+    \op     q8,  q9,  [x0, #128]
+    \op     q10, q11, [x0, #160]
+    \op     q12, q13, [x0, #192]
+    \op     q14, q15, [x0, #224]
+    \op     q16, q17, [x0, #256]
+    \op     q18, q19, [x0, #288]
+    \op     q20, q21, [x0, #320]
+    \op     q22, q23, [x0, #352]
+    \op     q24, q25, [x0, #384]
+    \op     q26, q27, [x0, #416]
+    \op     q28, q29, [x0, #448]
+    \op     q30, q31, [x0, #480]
+    .endm
+
+    .global aarch64_fpsimd_save
+    .type aarch64_fpsimd_save, %function
+aarch64_fpsimd_save:
+    fpsimd_vectors stp
+    mrs     x1, fpcr
+    mrs     x2, fpsr
+    str     x1, [x0, #512]
+    str     x2, [x0, #520]
+    ret
+    .size aarch64_fpsimd_save, . - aarch64_fpsimd_save
+
+    .global aarch64_fpsimd_restore
+    .type aarch64_fpsimd_restore, %function
+aarch64_fpsimd_restore:
+    fpsimd_vectors ldp
+    ldr     x1, [x0, #512]
+    ldr     x2, [x0, #520]
+    msr     fpcr, x1
+    msr     fpsr, x2
+    ret
+    .size aarch64_fpsimd_restore, . - aarch64_fpsimd_restore

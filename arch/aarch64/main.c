@@ -1,0 +1,112 @@
+#include <arch/context.h>
+#include <arch/aarch64/mmu.h>
+#include <kernel/boot_memory.h>
+#include <kernel/console.h>
+#include <kernel/cpu.h>
+#include <kernel/physical_page.h>
+#include <platform/aarch64_virt.h>
+
+extern unsigned char __kernel_image_start[], __kernel_end[];
+#ifdef BOAROS_AARCH64_USER_TEST
+int aarch64_test_user(struct physical_page_allocator *);
+#endif
+
+static struct kernel_cpu boot_cpu;
+static struct dtb_boot_info boot_info;
+static struct boot_memory_layout boot_layout;
+static struct physical_page_allocator page_allocator;
+
+static void print_hex(uint64_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    aarch64_virt_puts("0x");
+    for (unsigned bits = 64; bits; bits -= 4)
+        kernel_console_putc(digits[(value >> (bits - 4)) & 15]);
+}
+
+static _Noreturn void halt(void)
+{
+    for (;;) arch_cpu_wait();
+}
+
+static _Noreturn void boot_fail(const char *stage, unsigned status)
+{
+    aarch64_virt_puts("AArch64 boot failed at ");
+    aarch64_virt_puts(stage);
+    aarch64_virt_puts(" status=");
+    print_hex(status);
+    kernel_console_putc('\n');
+    halt();
+}
+
+_Noreturn void aarch64_boot_exception(uint64_t syndrome, uint64_t pc, uint64_t address)
+{
+    aarch64_virt_console_init();
+    aarch64_virt_puts("AArch64 boot exception: ESR=");
+    print_hex(syndrome);
+    aarch64_virt_puts(" ELR=");
+    print_hex(pc);
+    aarch64_virt_puts(" FAR=");
+    print_hex(address);
+    kernel_console_putc('\n');
+    halt();
+}
+
+static void *boot_page_access(uint64_t address)
+{
+    return aarch64_direct_pointer(address);
+}
+
+_Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
+{
+    aarch64_virt_console_init();
+    aarch64_virt_puts("BoarOS: AArch64 QEMU virt, entry EL");
+    kernel_console_putc((char)('0' + entry_el));
+    kernel_console_putc('\n');
+
+    uint64_t affinity, timer_frequency;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timer_frequency));
+    kernel_cpu_initialize(&boot_cpu, affinity, 0);
+    arch_current_cpu_set(&boot_cpu);
+    if (!timer_frequency) boot_fail("counter frequency", 0);
+
+    const void *dtb = aarch64_direct_pointer(dtb_address);
+    enum dtb_status dtb_status = dtb_read_memory_info(dtb, &boot_info);
+    if (dtb_status != DTB_STATUS_OK) boot_fail("device tree", dtb_status);
+    enum boot_memory_status memory_status = boot_memory_build(&boot_info,
+        aarch64_direct_physical(__kernel_image_start), aarch64_direct_physical(__kernel_end),
+        dtb_address, &boot_layout);
+    if (memory_status != BOOT_MEMORY_STATUS_OK) boot_fail("memory reservations", memory_status);
+
+    enum physical_page_status page_status = physical_page_allocator_init(&page_allocator, &boot_layout);
+    if (page_status == PHYSICAL_PAGE_STATUS_OK)
+        page_status = physical_page_allocator_bind_access(&page_allocator, boot_page_access);
+    if (page_status == PHYSICAL_PAGE_STATUS_OK)
+        page_status = physical_page_allocator_finalize(&page_allocator);
+    if (page_status != PHYSICAL_PAGE_STATUS_OK) boot_fail("physical page allocator", page_status);
+    static const uintptr_t devices[] = {
+        AARCH64_VIRT_GIC_DIST_BASE, AARCH64_VIRT_GIC_CPU_BASE, AARCH64_VIRT_UART_BASE,
+    };
+    if (!aarch64_boot_mmu_enable(&page_allocator, &boot_info,
+                                devices, sizeof(devices) / sizeof(devices[0])))
+        boot_fail("kernel page tables", 0);
+
+    aarch64_virt_irq_init();
+    if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("physical timer interrupt", 0);
+    uint64_t coprocessor_access;
+    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(coprocessor_access));
+    coprocessor_access |= UINT64_C(3) << 20;
+    __asm__ volatile("msr cpacr_el1, %0\n\tisb" :: "r"(coprocessor_access) : "memory");
+
+    aarch64_virt_puts("AArch64 boot memory ready: MMU on, counter Hz=");
+    print_hex(timer_frequency);
+    aarch64_virt_puts(" free pages=");
+    print_hex(physical_page_available(&page_allocator));
+    kernel_console_putc('\n');
+    aarch64_virt_puts("AArch64 physical timer interrupt received\n");
+#ifdef BOAROS_AARCH64_USER_TEST
+    if (!aarch64_test_user(&page_allocator)) boot_fail("user execution", 0);
+#endif
+    halt();
+}

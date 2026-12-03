@@ -7,6 +7,10 @@
 struct arch_switch_context {
     uint64_t ra, sp, tp, fp, s[9];
 } __attribute__((aligned(16)));
+#elif defined(BOAROS_ARCH_AARCH64)
+struct arch_switch_context {
+    uint64_t sp, lr, x19_x29[11];
+} __attribute__((aligned(16)));
 #else
 struct riscv_switch_context {
     uint64_t ra, sp, tp, s[12];

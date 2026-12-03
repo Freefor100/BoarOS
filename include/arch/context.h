@@ -2,6 +2,8 @@
 #define BOAROS_ARCH_CONTEXT_H
 #if defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/context.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/context.h>
 #else
 #include <arch/riscv/context.h>
 #define ARCH_INTERRUPT_ENABLE_MASK RISCV_SSTATUS_SIE

@@ -1,0 +1,43 @@
+#ifndef BOAROS_ARCH_AARCH64_USER_H
+#define BOAROS_ARCH_AARCH64_USER_H
+
+#define AARCH64_USER_FRAME_SP 248
+#define AARCH64_USER_FRAME_PC 256
+#define AARCH64_USER_FRAME_PSTATE 264
+#define AARCH64_USER_FRAME_TLS 272
+#define AARCH64_USER_FRAME_ESR 280
+#define AARCH64_USER_FRAME_FAR 288
+
+#ifndef __ASSEMBLER__
+#include <kernel/syscall.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct aarch64_user_frame {
+    uint64_t x[31];
+    uint64_t sp, pc, pstate, tls, esr, far;
+};
+
+struct aarch64_fpsimd_state {
+    uint64_t vector[32][2];
+    uint64_t fpcr, fpsr;
+} __attribute__((aligned(16)));
+
+_Static_assert(offsetof(struct aarch64_fpsimd_state, fpcr) == 512, "FPSIMD registers");
+_Static_assert(offsetof(struct aarch64_fpsimd_state, fpsr) == 520, "FPSIMD status");
+
+_Static_assert(offsetof(struct aarch64_user_frame, sp) == AARCH64_USER_FRAME_SP, "user SP");
+_Static_assert(offsetof(struct aarch64_user_frame, pc) == AARCH64_USER_FRAME_PC, "user PC");
+_Static_assert(offsetof(struct aarch64_user_frame, pstate) == AARCH64_USER_FRAME_PSTATE, "user PSTATE");
+_Static_assert(offsetof(struct aarch64_user_frame, tls) == AARCH64_USER_FRAME_TLS, "user TLS");
+_Static_assert(offsetof(struct aarch64_user_frame, esr) == AARCH64_USER_FRAME_ESR, "user ESR");
+_Static_assert(offsetof(struct aarch64_user_frame, far) == AARCH64_USER_FRAME_FAR, "user FAR");
+
+/* Enter EL0 with a trusted integer frame. The next synchronous exception
+ * updates the same frame and returns on the original kernel stack. */
+void aarch64_user_resume(struct aarch64_user_frame *, uint64_t root,
+                         struct aarch64_fpsimd_state *);
+void aarch64_user_forget_fpsimd(struct aarch64_fpsimd_state *);
+int aarch64_user_syscall_request(const struct aarch64_user_frame *, struct kernel_syscall_request *);
+#endif
+#endif

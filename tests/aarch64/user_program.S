@@ -1,0 +1,95 @@
+    .text
+    .global _start
+_start:
+    mrs     x4, tpidr_el0
+    cmp     x4, #0x234
+    b.ne    .Lbad
+    umov    w4, v0.b[0]
+    cbnz    w4, .Lbad
+    mrs     x4, fpcr
+    cbnz    x4, .Lbad
+    mrs     x4, fpsr
+    cbnz    x4, .Lbad
+    dup     v0.16b, w6
+    dup     v31.16b, w6
+    and     x27, x6, #3
+    lsl     x27, x27, #22
+    msr     fpcr, x27
+    and     x26, x6, #0x1f
+    msr     fpsr, x26
+    ldr     x4, [x9]                 // user mapping at the former kernel address
+    cmp     x4, x6
+    b.ne    .Lbad
+    adr     x19, .Ldata
+    ldp     x0, x1, [x19]
+    cmp     x0, #0x123
+    b.ne    .Lbad
+    cbnz    x1, .Lbad
+    mov     x28, #0x456
+    str     x28, [x19, #8]
+    stp     x19, x28, [sp, #-16]!
+    mov     x8, #0x10
+    mov     x1, #1
+    mov     x2, #2
+    mov     x3, #3
+    mov     x4, #4
+    mov     x5, #5
+    svc     #0
+    cmp     x0, #0x567
+    b.ne    .Lbad
+    ldp     x1, x2, [sp], #16
+    cmp     x1, x19
+    b.ne    .Lbad
+    cmp     x2, x28
+    b.ne    .Lbad
+    ldr     x2, [x19, #8]
+    cmp     x2, #0x456
+    b.ne    .Lbad
+    umov    w4, v0.b[0]
+    cmp     w4, w6
+    b.ne    .Lbad
+    umov    w4, v31.b[15]
+    cmp     w4, w6
+    b.ne    .Lbad
+    mrs     x4, fpcr
+    cmp     x4, x27
+    b.ne    .Lbad
+    mrs     x4, fpsr
+    cmp     x4, x26
+    b.ne    .Lbad
+
+    adr     x3, _start
+    str     w0, [x3]                 // the text page is read-only at EL0
+    ldr     x0, [x7]                 // high kernel text is inaccessible at EL0
+    sub     x3, sp, #1, lsl #12
+    ldr     x0, [x3, #-8]            // guard page below the user stack
+    adr     x4, .Lafter_execute
+    br      x19                     // user data is non-executable
+.Lafter_execute:
+    mov     x8, #0x30
+    svc     #0
+    ldr     x4, [x9]                 // warm the active root's translation
+    cmp     x4, x6
+    b.ne    .Lbad
+    mov     x8, #0x31
+    svc     #0
+    str     xzr, [x9]                // an EL1 update made this page read-only
+    ldr     x4, [x9]                 // faults with no access, then succeeds on retry
+    cmp     x4, x6
+    b.ne    .Lbad
+    mov     x8, #0x32
+    svc     #0
+    ldr     x4, [x9]                 // EL1 unmapped the page
+    cbnz    x4, .Lbad                // retry sees the newly zeroed frame
+    mov     x8, #0x33
+    svc     #0
+.Lbad:
+    brk     #0
+
+    .data
+    .balign 8
+.Ldata:
+    .quad   0x123
+    .bss
+    .balign 8
+    .space  8
