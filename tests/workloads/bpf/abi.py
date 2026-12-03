@@ -18,7 +18,8 @@ from guest import run_guest
 
 WORKLOADS={'bpf_abi':'BPF ABI PASS','bpf_socket':'BPF SOCKET PASS',
            'bpf_trace':'BPF TRACE PASS','bpf_test_run':'BPF_TEST_RUN: PASS',
-           'bpf_mmap':'BPF MMAP PASS'}
+           'bpf_mmap':'BPF MMAP PASS','bpf_sampling':'BPF SAMPLING PASS',
+           'bpf_perf_metadata':'BPF PERF METADATA PASS'}
 SUPERVISOR=r'''
 #define _GNU_SOURCE
 #include <errno.h>
@@ -63,7 +64,8 @@ def execute(args):
  if reference and (args.only!='boaros' or reference['arch']!=args.arch):raise RuntimeError('reference input requires same-architecture BoarOS-only replay')
  for name in args.workload or WORKLOADS:
   source=output/(name+'.c');shutil.copyfile(ROOT/'tests/workloads/resource'/(name+'.c'),source);program=output/name
-  command=[compiler,*flags,str(source),'-o',str(program)]
+  command=[compiler,*flags,*(['-fno-omit-frame-pointer'] if name=='bpf_sampling' else []),
+           str(source),'-o',str(program)]
   if reference:
    original=reference['programs'][name]
    if sha(source)!=original['source_sha256']:raise RuntimeError('source differs from fixed-Linux input: '+name)

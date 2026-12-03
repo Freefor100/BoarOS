@@ -19,25 +19,19 @@ static struct kernel_mutex initialize_mutex;
 static unsigned initialize_mutex_ready;
 int kernel_bpf_initialize(struct kernel_heap *heap)
 {
-    extern const unsigned char __boaros_btf_start[] __attribute__((weak));
-    extern const unsigned char __boaros_btf_end[] __attribute__((weak));
     if(bpf_btf_kernel())return 0;
     {
         KERNEL_RAW_SCOPE(guard,&objects_lock);
         if(!initialize_mutex_ready){
-            /* sysfs creation holds mount topology (rank 18). The immutable
-             * kernel BTF is constructed before any object is published. */
             kernel_mutex_init(&initialize_mutex,19,(uintptr_t)&initialize_mutex);
             initialize_mutex_ready=1;
         }
     }
     KERNEL_LOCK_SCOPE(lock);kernel_mutex_lock(&initialize_mutex,&lock);
     if(bpf_btf_kernel())return 0;
-    if(!__boaros_btf_start || !__boaros_btf_end ||
-        (uintptr_t)__boaros_btf_end<=(uintptr_t)__boaros_btf_start)return -KERNEL_ENODATA;
-    size_t size=(size_t)(__boaros_btf_end-__boaros_btf_start);
-    if(size>UINT32_MAX)return -KERNEL_E2BIG;
-    return bpf_btf_kernel_initialize(heap,__boaros_btf_start,(uint32_t)size);
+    uint32_t size;
+    const void *image=kernel_bpf_kernel_btf(&size);
+    return image?bpf_btf_kernel_initialize(heap,image,size):-KERNEL_ENODATA;
 }
 int kernel_bpf_shutdown(struct kernel_heap *heap)
 {
@@ -183,6 +177,8 @@ void bpf_object_put(struct bpf_object *object)
     }
     case BPF_OBJECT_MAP:{
         struct bpf_map_object *map=(void *)object;
+        if(map->user_references)__builtin_trap();
+        if(map->slots)kernel_heap_release(object->heap,map->slots);
         if(map->storage)bpf_map_put(map->storage);
         if(map->btf)bpf_object_put(&map->btf->object);
         break;
@@ -212,6 +208,97 @@ void kernel_bpf_program_get(struct kernel_bpf_program *program)
 {bpf_object_get(&program->object);}
 void kernel_bpf_program_put(struct kernel_bpf_program *program)
 {if(program)bpf_object_put(&program->object);}
+static struct bpf_map_object *fd_array(struct bpf_object *object)
+{
+    if(object->kind!=BPF_OBJECT_MAP)return NULL;
+    struct bpf_map_object *map=(void *)object;
+    return bpf_map_type_fd_array(bpf_map_spec(map->storage)->type)?map:NULL;
+}
+void bpf_object_user_get(struct bpf_object *object)
+{
+    struct bpf_map_object *map=fd_array(object);
+    if(map){
+        KERNEL_RAW_SCOPE(guard,&map->slots_lock);
+        if (++map->user_references==0)__builtin_trap();
+    }
+    bpf_object_get(object);
+}
+void bpf_object_user_put(struct bpf_object *object)
+{
+    struct bpf_map_object *map=fd_array(object);
+    if(map){
+        struct bpf_object **slots=NULL;
+        {
+            KERNEL_RAW_SCOPE(guard,&map->slots_lock);
+            if (!map->user_references)__builtin_trap();
+            if (--map->user_references==0) {
+                slots=map->slots;
+                map->slots=NULL;
+            }
+        }
+        if(slots){
+            uint32_t count=bpf_map_spec(map->storage)->max_entries;
+            for(uint32_t i=0;i<count;i++)if(slots[i])bpf_object_put(slots[i]);
+            kernel_heap_release(object->heap,slots);
+        }
+    }
+    bpf_object_put(object);
+}
+int bpf_program_array_type(struct bpf_map_object *map,uint32_t type)
+{
+    KERNEL_RAW_SCOPE(guard,&map->slots_lock);
+    if(map->program_type && map->program_type!=type)return -KERNEL_EINVAL;
+    map->program_type=type;
+    return 0;
+}
+struct bpf_object *bpf_array_slot_get(struct bpf_map_object *map,uint32_t index)
+{
+    if(index>=bpf_map_spec(map->storage)->max_entries)return NULL;
+    KERNEL_RAW_SCOPE(guard,&map->slots_lock);
+    struct bpf_object *object=map->slots?map->slots[index]:NULL;
+    if(object)bpf_object_get(object);
+    return object;
+}
+/* A successful update transfers the caller's reference to the slot. */
+int bpf_array_slot_change(struct bpf_map_object *map,uint32_t index,struct bpf_object *value)
+{
+    const struct bpf_map_spec *spec=bpf_map_spec(map->storage);
+    if(index>=spec->max_entries)return -KERNEL_E2BIG;
+    struct bpf_object **candidate=NULL;
+    struct bpf_object *old=NULL;
+    int error=0;
+    KERNEL_RAW_SCOPE(guard,&map->slots_lock);
+    if(value && !map->slots && !bpf_map_is_frozen(map->storage)){
+        kernel_raw_lock_release(&guard);
+        if(kernel_heap_allocate_zeroed(map->object.heap,spec->max_entries,
+            sizeof(*candidate),(void **)&candidate))return -KERNEL_ENOMEM;
+        kernel_raw_lock_acquire(&map->slots_lock,&guard);
+    }
+    if(bpf_map_is_frozen(map->storage))error=-KERNEL_EPERM;
+    else if(!value){
+        if(!map->slots || !map->slots[index])error=-KERNEL_ENOENT;
+        else {
+            old=map->slots[index];
+            map->slots[index]=NULL;
+        }
+    }else{
+        if(spec->type==BPF_STORAGE_PROG_ARRAY){
+            struct kernel_bpf_program *program=(void *)value;
+            if(map->program_type && map->program_type!=program->type)
+                error=-KERNEL_EINVAL;
+            else map->program_type=program->type;
+        }
+        if(!error){
+            if(!map->slots){map->slots=candidate;candidate=NULL;}
+            old=map->slots[index];
+            map->slots[index]=value;
+        }
+    }
+    kernel_raw_lock_release(&guard);
+    if(candidate)kernel_heap_release(map->object.heap,candidate);
+    if(old)bpf_object_put(old);
+    return error;
+}
 uint32_t kernel_bpf_program_classic(const struct kernel_bpf_program *program,
     const struct kernel_bpf_classic_insn **instructions)
 {
@@ -232,7 +319,7 @@ static void release_file(void *instance)
 {
     struct bpf_object *object=instance;
     if(object->kind==BPF_OBJECT_PERF)bpf_perf_close_file((void *)object);
-    bpf_object_put(object);
+    bpf_object_user_put(object);
 }
 static enum kernel_files_status read_file(void *instance,struct kernel_task *task,
     struct kernel_files *files,struct kernel_open_file_description **owner,void **iov_owner,
@@ -257,6 +344,7 @@ static uint32_t poll_file(void *instance,uint32_t flags,uint32_t requested,
 {
     (void)flags;struct bpf_object *object=instance;
     if(queue)*queue=NULL;
+    if(object->kind==BPF_OBJECT_PERF)return bpf_perf_poll((void *)object,requested,queue);
     if(object->kind!=BPF_OBJECT_MAP)return 0;
     struct bpf_map *map=((struct bpf_map_object *)object)->storage;
     struct kernel_wait_queue *wait=bpf_map_wait_queue(map);
@@ -300,10 +388,9 @@ int kernel_bpf_program_fd(struct kernel_files *files,int32_t fd,uint32_t type,
     if(program->type!=type){bpf_object_put(o);return -KERNEL_EINVAL;}
     *out=program;return 0;
 }
-struct bpf_map_object *bpf_map_fd(struct kernel_files *files,int32_t fd,unsigned access,int *error)
+struct bpf_map_object *bpf_map_file(const struct kernel_open_file_description *file,
+    unsigned access,int *error)
 {
-    KERNEL_FILES_PIN_SCOPE(pin);
-    struct kernel_open_file_description *file=kernel_files_hold_fd(files,fd,&pin);
     struct bpf_object *object=bpf_object_from_file(file);
     *error=!file?-KERNEL_EBADF:!object || object->kind!=BPF_OBJECT_MAP?-KERNEL_EINVAL:0;
     if(!*error){
@@ -314,6 +401,11 @@ struct bpf_map_object *bpf_map_fd(struct kernel_files *files,int32_t fd,unsigned
     }
     if(*error)return NULL;
     bpf_object_get(object);return (void *)object;
+}
+struct bpf_map_object *bpf_map_fd(struct kernel_files *files,int32_t fd,unsigned access,int *error)
+{
+    KERNEL_FILES_PIN_SCOPE(pin);
+    return bpf_map_file(kernel_files_hold_fd(files,fd,&pin),access,error);
 }
 int bpf_object_file(struct kernel_heap *heap,struct bpf_object *object,uint32_t flags,
     struct kernel_open_file_description **out)
@@ -326,7 +418,7 @@ int bpf_object_file(struct kernel_heap *heap,struct bpf_object *object,uint32_t 
     file->device_instance=object;
     file->open_flags=flags;file->credentials=kernel_credentials_get(kernel_credentials_current());
     kernel_mutex_init(&file->offset_lock,10,(uintptr_t)file);
-    bpf_object_get(object);*out=file;return 0;
+    bpf_object_user_get(object);*out=file;return 0;
 }
 int bpf_object_install_prepared(struct kernel_files *files,struct bpf_object *object,
     uint32_t flags,uint32_t fd_flags,int (*prepare)(struct bpf_object *))
@@ -369,6 +461,10 @@ int kernel_bpf_mmap_begin(struct kernel_open_file_description *file,uint64_t off
     uint64_t length,int writable,struct kernel_lock_guard *guard,uint64_t **write_bytes)
 {
     struct bpf_object *object=bpf_object_from_file(file);
+    if(object && object->kind==BPF_OBJECT_PERF){
+        *write_bytes=NULL;
+        return bpf_perf_mmap_begin((void *)object,offset,length,guard);
+    }
     if(!object || object->kind!=BPF_OBJECT_MAP)return -KERNEL_ENODEV;
     struct bpf_map_object *map=(void *)object;
     kernel_mutex_lock(&map->mapping_lock,guard);
@@ -381,6 +477,8 @@ int kernel_bpf_mmap_page(struct kernel_open_file_description *file,uint64_t offs
     int writable,uint64_t *physical)
 {
     struct bpf_object *object=bpf_object_from_file(file);
+    if(object && object->kind==BPF_OBJECT_PERF)
+        return bpf_perf_mmap_page((void *)object,offset,physical);
     if(!object || object->kind!=BPF_OBJECT_MAP)return -KERNEL_ENODEV;
     return bpf_map_page_get(((struct bpf_map_object *)object)->storage,offset,writable,physical);
 }

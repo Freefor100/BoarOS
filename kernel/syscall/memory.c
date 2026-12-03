@@ -5,6 +5,7 @@
 
 #include <kernel/errno.h>
 #include <kernel/bpf.h>
+#include <kernel/perf_metadata.h>
 #include <kernel/sync.h>
 #include <kernel/mm.h>
 #include <kernel/files.h>
@@ -192,6 +193,10 @@ enum kernel_syscall_status syscall_handle_mmap(
             mm_permissions_from_linux(protections),
             mm_flags,
             &mapped_address);
+        if (!status && __builtin_expect(kernel_bpf_events_active(
+                (protections & LINUX_PROT_EXEC)?KERNEL_PERF_MMAP_EXEC:KERNEL_PERF_MMAP_DATA),0))
+            kernel_perf_mmap_event(caller,mapped_address,(mapped_length+BOAROS_PAGE_MASK)&~BOAROS_PAGE_MASK,
+                0,mm_permissions_from_linux(protections),flags,NULL);
     } else {
         task_status = kernel_task_files_borrow(caller, &files);
         if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
@@ -267,6 +272,12 @@ enum kernel_syscall_status syscall_handle_mmap(
              * A later PTE refault does not create another file access. */
             if (kind==KERNEL_OPEN_FILE_KIND_REGULAR)
                 kernel_vfs_file_accessed((struct kernel_vfs_file *)source,kernel_open_file_flags(file));
+            struct kernel_open_file_description *perf_file=NULL;
+            if (__builtin_expect(kernel_bpf_events_active(
+                    (protections & LINUX_PROT_EXEC)?KERNEL_PERF_MMAP_EXEC:KERNEL_PERF_MMAP_DATA),0)) {
+                if (kernel_open_file_acquire(file)) __builtin_trap();
+                perf_file=file;
+            }
             if (kind==KERNEL_OPEN_FILE_KIND_ZERO) {
                 if ((mm_flags&KERNEL_MM_MAP_SHARED) && access_mode==0U)
                     mm_flags|=KERNEL_MM_MAP_NO_MAYWRITE;
@@ -303,6 +314,7 @@ enum kernel_syscall_status syscall_handle_mmap(
                         request->arguments[5],length,&mapping,&object.mapping_bytes);
                 }
                 if (error) {
+                    if (perf_file) (void)kernel_open_file_release(&perf_file);
                     if (kernel_open_file_release(&file)) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
                     decoded->value=error; return KERNEL_SYSCALL_STATUS_OK;
                 }
@@ -312,6 +324,7 @@ enum kernel_syscall_status syscall_handle_mmap(
             } else {
                 error=kernel_open_file_mapping_backing(&file);
                 if (error) {
+                    if (perf_file) (void)kernel_open_file_release(&perf_file);
                     if (kernel_open_file_release(&file)) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
                     decoded->value=error;
                     return KERNEL_SYSCALL_STATUS_OK;
@@ -325,6 +338,13 @@ enum kernel_syscall_status syscall_handle_mmap(
                 mm_permissions_from_linux(protections),
                 mm_flags,
                     &mapped_address);
+            }
+            if (perf_file) {
+                if (!status) kernel_perf_mmap_event(caller,mapped_address,
+                    (mapped_length+BOAROS_PAGE_MASK)&~BOAROS_PAGE_MASK,request->arguments[5],
+                    mm_permissions_from_linux(protections),flags|(huge_file?LINUX_MAP_HUGETLB:0),
+                    perf_file);
+                (void)kernel_open_file_release(&perf_file);
             }
             if (file &&
                 kernel_open_file_release(&file) !=

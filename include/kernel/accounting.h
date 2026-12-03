@@ -34,6 +34,8 @@ int kernel_task_getrusage(struct kernel_task *, int32_t who, struct kernel_linux
 int kernel_task_cpu_clock(struct kernel_task *, int32_t clock, int resolution, uint64_t *);
 int kernel_task_perf_clock_authorize(const struct kernel_task *caller,
     const struct kernel_task *target, int perfmon);
+int kernel_task_perf_clock_authorize_locked(const struct kernel_task *caller,
+    const struct kernel_task *target, int perfmon);
 /* Caller owns a task storage borrow, including after exit. */
 uint64_t kernel_task_scheduled_ns(const struct kernel_task *);
 /* I/O在实际发起/首次弄脏时记给原调用者，背景执行沿现有account_task借用。 */

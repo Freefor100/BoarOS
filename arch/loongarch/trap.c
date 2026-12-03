@@ -165,6 +165,12 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
         kernel_cpu_interrupt_handled();
         uint64_t elapsed;
         if (la_timer_interrupt(&elapsed)!=ARCH_TIMER_STATUS_OK) la_virt_fatal("timer interrupt");
+        uint32_t bpf_work=kernel_bpf_events_active(KERNEL_BPF_PERF_SAMPLE|KERNEL_BPF_DEFERRED_MASK);
+        if (__builtin_expect(bpf_work!=0,0)) {
+            struct kernel_cpu *cpu=kernel_cpu_current();
+            if(cpu->bpf_trace_pending)kernel_bpf_trace_drain(cpu);
+            if(bpf_work&KERNEL_BPF_PERF_SAMPLE)kernel_bpf_perf_sample(frame,user);
+        }
 #if BOAROS_MAX_CPUS > 1
         la_smp_timer_seen();
 #endif

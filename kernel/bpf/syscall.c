@@ -6,6 +6,7 @@
 #include <kernel/task.h>
 #include <kernel/uaccess.h>
 #include <string.h>
+#include "../../fs/files/private.h"
 
 static unsigned unprivileged_disabled=2;
 int kernel_bpf_unprivileged_get(void)
@@ -53,15 +54,20 @@ static int map_create(struct kernel_files *files,union bpf_attribute *a)
         a->map.token_fd || a->map.exclusive_hash || a->map.exclusive_hash_size)
         return -KERNEL_EINVAL;
     int privileged_map=bpf_map_type_sequence(a->map.type) ||
-        a->map.type==BPF_STORAGE_LRU_HASH || a->map.type==BPF_STORAGE_LRU_PERCPU_HASH;
+        a->map.type==BPF_STORAGE_LRU_HASH || a->map.type==BPF_STORAGE_LRU_PERCPU_HASH ||
+        a->map.type==BPF_STORAGE_STACK_TRACE;
     if((privileged_map || kernel_bpf_unprivileged_get()) && !privileged(KERNEL_CAP_BPF))
         return -KERNEL_EPERM;
     struct bpf_map_object *map=NULL;
     if(kernel_heap_allocate_zeroed(files->heap,1,sizeof(*map),(void **)&map))return -KERNEL_ENOMEM;
     bpf_object_initialize(&map->object,files->heap,BPF_OBJECT_MAP);
     kernel_mutex_init(&map->mapping_lock,12,(uintptr_t)map);
+    int fd_array=bpf_map_type_fd_array(a->map.type);
+    if(fd_array)
+        kernel_raw_lock_init(&map->slots_lock,KERNEL_RAW_RANK_CACHE_INDEX);
     memcpy(map->object.name,a->map.name,16);
     if(a->map.key_type || a->map.value_type){
+        if(fd_array || a->map.type==BPF_STORAGE_STACK_TRACE){error=-KERNEL_EINVAL;goto done;}
         map->btf=(void *)bpf_object_fd(files,(int32_t)a->map.btf_fd,BPF_OBJECT_BTF,&error);
         if(!map->btf)goto done;
         if(map->btf->kernel){error=-KERNEL_EACCES;goto done;}
@@ -76,11 +82,51 @@ static int map_create(struct kernel_files *files,union bpf_attribute *a)
     struct bpf_map_spec spec={a->map.type,a->map.key_size,a->map.value_size,
         a->map.max_entries,a->map.flags};
     error=bpf_map_create(files->heap,files->heap->page_allocator,&spec,&map->storage);
+    if(!error && fd_array && kernel_heap_allocate_zeroed(files->heap,spec.max_entries,
+        sizeof(*map->slots),(void **)&map->slots))error=-KERNEL_ENOMEM;
     if(!error)error=bpf_object_publish(&map->object);
     if(!error)error=bpf_object_install(files,&map->object,
         a->map.flags&8?0:a->map.flags&16?1:2,1);
 done:
     bpf_object_put(&map->object);return error;
+}
+static int array_element(struct bpf_map_object *map,struct kernel_files *files,
+    struct kernel_mm *mm,unsigned command,const union bpf_attribute *a)
+{
+    const struct bpf_map_spec *spec=bpf_map_spec(map->storage);
+    uint32_t index=UINT32_MAX;
+    int error=0;
+    if(a->element.key || command!=BPF_MAP_GET_NEXT_KEY){
+        error=bpf_user_copy(mm,a->element.key,&index,sizeof(index),1);
+        if(error)return error;
+    }
+    if(command==BPF_MAP_GET_NEXT_KEY) {
+        if(index>=spec->max_entries)index=0;
+        else if(++index==spec->max_entries)return -KERNEL_ENOENT;
+        return bpf_user_copy(mm,a->element.value,&index,sizeof(index),0);
+    }
+    if(command==BPF_MAP_DELETE_ELEM)return bpf_array_slot_change(map,index,NULL);
+    if(command==BPF_MAP_LOOKUP_ELEM){
+        if(a->element.flags)return -KERNEL_EINVAL;
+        if(spec->type!=BPF_STORAGE_PROG_ARRAY)return -KERNEL_EOPNOTSUPP;
+        struct bpf_object *object=bpf_array_slot_get(map,index);
+        if(!object)return -KERNEL_ENOENT;
+        uint32_t id=object->id;
+        bpf_object_put(object);
+        return bpf_user_copy(mm,a->element.value,&id,sizeof(id),0);
+    }
+    if(command!=BPF_MAP_UPDATE_ELEM)return -KERNEL_EOPNOTSUPP;
+    uint32_t fd;
+    error=bpf_user_copy(mm,a->element.value,&fd,sizeof(fd),1);
+    if(error)return error;
+    if(a->element.flags)return -KERNEL_EINVAL;
+    if(index>=spec->max_entries)return -KERNEL_E2BIG;
+    struct bpf_object *object=bpf_object_fd(files,(int32_t)fd,
+        spec->type==BPF_STORAGE_PROG_ARRAY?BPF_OBJECT_PROGRAM:BPF_OBJECT_PERF,&error);
+    if(!object)return error;
+    error=bpf_array_slot_change(map,index,object);
+    if(error)bpf_object_put(object);
+    return error;
 }
 static int64_t map_element(struct kernel_files *files,struct kernel_mm *mm,
     unsigned command,union bpf_attribute *a)
@@ -95,15 +141,31 @@ static int64_t map_element(struct kernel_files *files,struct kernel_mm *mm,
         return -KERNEL_EINVAL;
     unsigned rights=command==BPF_MAP_LOOKUP_ELEM || command==BPF_MAP_GET_NEXT_KEY?BPF_FD_READ:
         command==BPF_MAP_LOOKUP_AND_DELETE_ELEM?BPF_FD_READ|BPF_FD_WRITE:BPF_FD_WRITE;
-    struct bpf_map_object *map=bpf_map_fd(files,(int32_t)a->element.fd,rights,&error);
+    KERNEL_FILES_PIN_SCOPE(pin);
+    struct kernel_open_file_description *file=kernel_files_hold_fd(files,(int32_t)a->element.fd,&pin);
+    struct bpf_map_object *map=bpf_map_file(file,rights,&error);
     if(!map)return error;
+    const struct bpf_map_spec *spec=bpf_map_spec(map->storage);
+    int fd_array=bpf_map_type_fd_array(spec->type);
+    if(!fd_array)kernel_files_pin_guard_release(&pin);
     if(command==BPF_MAP_FREEZE){
         KERNEL_LOCK_SCOPE(lock);kernel_mutex_lock(&map->mapping_lock,&lock);
-        error=__atomic_load_n(&map->writable_bytes,__ATOMIC_ACQUIRE)?-KERNEL_EBUSY:
-            bpf_map_freeze(map->storage);
+        if(fd_array){
+            KERNEL_RAW_SCOPE(guard,&map->slots_lock);
+            error=bpf_map_freeze(map->storage);
+        }else
+            error=__atomic_load_n(&map->writable_bytes,__ATOMIC_ACQUIRE)?-KERNEL_EBUSY:
+                bpf_map_freeze(map->storage);
         goto done;
     }
-    const struct bpf_map_spec *spec=bpf_map_spec(map->storage);
+    if(fd_array){
+        error=array_element(map,files,mm,command,a);
+        goto done;
+    }
+    if(spec->type==BPF_STORAGE_STACK_TRACE &&
+        (command==BPF_MAP_UPDATE_ELEM || command==BPF_MAP_LOOKUP_AND_DELETE_ELEM)){
+        error=-KERNEL_EINVAL;goto done;
+    }
     size_t value_size=bpf_map_user_value_size(map->storage);
     size_t key_size=spec->key_size;
     if(!key_size && (!bpf_map_type_sequence(spec->type) || a->element.key)){
@@ -156,6 +218,9 @@ static int64_t map_batch(struct kernel_files *files,struct kernel_mm *mm,
     uint32_t count=a->batch.count,completed=0;
     unsigned char *buffer=NULL;
     if(!key_size){error=-KERNEL_EINVAL;goto done;}
+    if(bpf_map_type_fd_array(spec->type) || spec->type==BPF_STORAGE_STACK_TRACE){
+        error=-KERNEL_EOPNOTSUPP;goto done;
+    }
     if(a->batch.element_flags){error=-KERNEL_EINVAL;goto done;}
     if(!count){error=0;goto done;}
     /* Linux reports the empty prefix before importing inputs or changing

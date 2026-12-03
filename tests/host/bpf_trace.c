@@ -33,6 +33,12 @@ void *sync_test_cpu(void){return &cpu;}
 void kernel_preempt_disable(void){cpu.preempt_depth++;}
 void kernel_preempt_enable(void){assert(cpu.preempt_depth);cpu.preempt_depth--;}
 unsigned kernel_cpu_get_boot_count(void){return 2;}
+uint64_t kernel_time_raw_ns(void){return 0;}
+void kernel_rwlock_init(struct kernel_rwlock *lock,uint32_t rank,uintptr_t key)
+{(void)lock;(void)rank;(void)key;}
+enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t n,void **out)
+{return kernel_heap_allocate_zeroed(h,1,n,out);}
+void bpf_perf_ring_destroy(struct bpf_perf *event){assert(!event->ring);}
 void kernel_raw_lock_init(struct kernel_raw_lock *l,uint32_t rank)
 {l->rank=rank;l->initialized=KERNEL_RAW_INITIALIZED;}
 void kernel_raw_lock_acquire(struct kernel_raw_lock *l,struct kernel_raw_guard *g)

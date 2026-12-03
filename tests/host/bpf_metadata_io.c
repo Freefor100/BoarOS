@@ -11,6 +11,8 @@ const void *kernel_bpf_kernel_btf(uint32_t *size){*size=sizeof(btf_image);return
 struct bpf_object;
 void bpf_object_get(struct bpf_object *o){(void)o;__builtin_trap();}
 void bpf_object_put(struct bpf_object *o){(void)o;__builtin_trap();}
+void bpf_object_user_get(struct bpf_object *o){bpf_object_get(o);}
+void bpf_object_user_put(struct bpf_object *o){bpf_object_put(o);}
 struct kernel_cpu *riscv_smp_cpu(unsigned cpu){return cpu?0:kernel_cpu_current();}
 static void read_file(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
     const char *path,const void *expected,size_t size)
@@ -76,6 +78,7 @@ int main(int argc,char **argv)
     struct kernel_vfs_mount *sysfs=0,*tracefs=0;
     assert(!kernel_sysfs_mount(&heap,0,&sysfs));assert(!kernel_tracefs_mount(&heap,0,&tracefs));
     read_file(&heap,sysfs,"/kernel/btf/vmlinux",btf_image,sizeof(btf_image));
+    read_file(&heap,sysfs,"/bus/event_source/devices/software/type","1\n",2);
     read_file(&heap,tracefs,"/events/raw_syscalls/sys_enter/id","1\n",2);
     puts("PASS metadata actual files read/pread/EOF and user copy");
     mappings(&heap,sysfs);

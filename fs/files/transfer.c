@@ -410,8 +410,9 @@ static int64_t sendfile_pinned(struct kernel_files *files, struct kernel_mm *mm,
         }
         staging = datagram_staging;
     }
-    uint64_t timeout = output->kind == KERNEL_OPEN_FILE_KIND_SOCKET && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)
-        ? kernel_socket_send_timeout(kernel_open_file_socket(output)) : 0;
+    struct kernel_socket *socket=kernel_open_file_socket(output);
+    uint64_t timeout = socket && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)
+        ? kernel_socket_send_timeout(socket) : 0;
     uint64_t deadline = 0;
     if (timeout != 0U) {
         uint64_t now = kernel_time_monotonic_ns();
@@ -419,7 +420,7 @@ static int64_t sendfile_pinned(struct kernel_files *files, struct kernel_mm *mm,
     }
     struct kernel_socket_write_request request = {0};
     struct kernel_socket_write_request *stream =
-        kernel_socket_is_tcp(kernel_open_file_socket(output)) ? &request : NULL;
+        kernel_socket_is_tcp(socket) ? &request : NULL;
     if (stream && direct && count > BOAROS_PAGE_SIZE && source_size - start > BOAROS_PAGE_SIZE &&
         !kernel_open_file_memory_backed(input)) {
         kernel_socket_stream_begin(stream, output_owner);

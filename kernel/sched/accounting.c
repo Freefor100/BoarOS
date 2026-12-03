@@ -179,16 +179,22 @@ void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *
     accounting_write_end(cpu);
 }
 
-int kernel_task_perf_clock_authorize(const struct kernel_task *caller,
+int kernel_task_perf_clock_authorize_locked(const struct kernel_task *caller,
     const struct kernel_task *target, int perfmon)
 {
-    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    if (!target->accounted || target->retirement || !target->arch.user_mode ||
+    if (!target->accounted || target->retirement || target->proc_exiting || !target->arch.user_mode ||
         target->state==KERNEL_THREAD_STATE_EXITED ||
         target->state==KERNEL_THREAD_STATE_ZOMBIE ||
         target->state==KERNEL_THREAD_STATE_GROUP_DEAD) return -KERNEL_ESRCH;
     return perfmon || kernel_credentials_may_access_locked(caller,target,0)
         ? 0 : -KERNEL_EACCES;
+}
+
+int kernel_task_perf_clock_authorize(const struct kernel_task *caller,
+    const struct kernel_task *target, int perfmon)
+{
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    return kernel_task_perf_clock_authorize_locked(caller,target,perfmon);
 }
 
 /* A task's last CPU retains its accounting owner through the old-stack

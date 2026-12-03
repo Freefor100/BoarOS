@@ -212,4 +212,12 @@ void bpf_btf_kernel_retire(void)
     if(b)bpf_object_put(&b->object);
 }
 const void *kernel_bpf_kernel_btf(uint32_t *size)
-{struct bpf_btf *b=bpf_btf_kernel();*size=b?b->size:0;return b?b->data:NULL;}
+{
+    extern const unsigned char __boaros_btf_start[] __attribute__((weak));
+    extern const unsigned char __boaros_btf_end[] __attribute__((weak));
+    uintptr_t start=(uintptr_t)__boaros_btf_start,end=(uintptr_t)__boaros_btf_end;
+    *size=0;
+    if(!start || end<=start || end-start>UINT32_MAX)return NULL;
+    *size=(uint32_t)(end-start);
+    return __boaros_btf_start;
+}

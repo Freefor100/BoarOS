@@ -1373,6 +1373,10 @@ uint64_t scheduler_deadline_locked(struct kernel_cpu *cpu)
 
 void scheduler_arm_timer(uint64_t deadline)
 {
+    if(__builtin_expect(kernel_bpf_events_active(KERNEL_BPF_PERF_SAMPLE),0)){
+        uint64_t sample=kernel_bpf_perf_next_event();
+        if(sample && (!deadline || sample<deadline))deadline=sample;
+    }
     enum arch_timer_status status = arch_timer_set_scheduler_deadline(deadline);
     if (status != ARCH_TIMER_STATUS_OK && status != ARCH_TIMER_STATUS_NOT_STARTED) __builtin_trap();
 }
@@ -1660,6 +1664,20 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
     /* 调用者保持IRQ关闭；CPU借用在切换前结束，不跨睡眠或恢复点。 */
     struct kernel_cpu *cpu = kernel_cpu_current();
     uint64_t deadline;
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    /* With IRQs masked on UP, the running task and empty queue stay owned
+     * through accounting and the external-deadline snapshot. */
+    if (voluntary && !scheduler.runqueue.count && !scheduler.runqueue.dl_throttled &&
+        !cpu->preempt_depth && cpu->current!=cpu->idle && !cpu->current->scheduling.priority &&
+        !cpu->current->sched_deadline && !cpu->rotate_other && !kernel_cpu_schedule_requested(cpu)) {
+        account_cpu(cpu,kernel_time_raw_ns());
+        struct kernel_sched_policy *policy=&cpu->current->scheduling;
+        if(policy->fair_slice_used>=kernel_sched_fair_slice(policy))policy->fair_slice_used=0;
+        deadline=event_deadline_locked(cpu,0);
+        if(deadline!=cpu->timer_deadline)scheduler_arm_timer(deadline);
+        return KERNEL_SCHEDULER_STATUS_OK;
+    }
+#endif
 #if BOAROS_USER_SMP
     struct kernel_task *old=cpu->current,*local;
     if (check_queues && BOAROS_LOCK_DEBUG && !cpu->preempt_depth && !old->idle)
@@ -1752,7 +1770,8 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
         kernel_run_set_release(&runs);
 #endif
         kernel_raw_lock_release(&guard);
-        scheduler_arm_timer(deadline);
+        if (deadline != cpu->timer_deadline)
+            scheduler_arm_timer(deadline);
         return KERNEL_SCHEDULER_STATUS_OK;
     }
     if (current != cpu->idle) {

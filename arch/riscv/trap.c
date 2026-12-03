@@ -331,6 +331,12 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
         if (status != RISCV_TIMER_STATUS_OK) {
             riscv_timer_fatal(frame, status);
         }
+        uint32_t bpf_work=kernel_bpf_events_active(KERNEL_BPF_PERF_SAMPLE|KERNEL_BPF_DEFERRED_MASK);
+        if (__builtin_expect(bpf_work!=0,0)) {
+            struct kernel_cpu *cpu=kernel_cpu_current();
+            if(cpu->bpf_trace_pending)kernel_bpf_trace_drain(cpu);
+            if(bpf_work&KERNEL_BPF_PERF_SAMPLE)kernel_bpf_perf_sample(frame,(int)from_user);
+        }
         if (elapsed_ticks) {
 #if BOAROS_MAX_CPUS > 1
             riscv_smp_timer_seen();
@@ -433,7 +439,6 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
 void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
 {
     uint64_t live_status;
-
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) {
         if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
             if (__atomic_load_n(&kernel_task_current()->ptrace, __ATOMIC_ACQUIRE))

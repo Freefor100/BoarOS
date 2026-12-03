@@ -395,8 +395,10 @@ static uint32_t trace_block_device(const struct virtio_block_device *device)
     return ((encoded&0xfff00U)<<12)|(encoded&255U)|((encoded>>12)&~255U);
 }
 static void trace_block_completion(const struct virtio_block_device *device,
-    const struct block_request *request)
+    struct block_request *request)
 {
+    uint64_t trace_id=request->trace_id;
+    if(trace_id)request->trace_id=0;
     if(!kernel_bpf_event_active(KERNEL_TRACE_BLOCK_COMPLETE))return;
     int error;
     switch(request->result){
@@ -410,7 +412,7 @@ static void trace_block_completion(const struct virtio_block_device *device,
         .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,.error=error,
         .rwbs={trace_block_operation(request)},
         .cmd=(1U<<16)|offsetof(struct kernel_trace_block_complete,cmd_text),
-        .event_ns=kernel_time_monotonic_ns(),.request_id=request->trace_id,
+        .event_ns=kernel_time_monotonic_ns(),.request_id=trace_id,
     };
     kernel_bpf_trace_capture(KERNEL_TRACE_BLOCK_COMPLETE,&record);
 }
@@ -914,7 +916,6 @@ static void enqueue_request(struct virtio_block_device *device, struct block_req
     r->data_length = data_length; r->bounce_used = bounce;
     uint64_t publish_now = time_now();
     r->deadline = publish_now + device->timeout_ticks;
-    r->trace_id=0;
     account_inflight(device);
     device->statistics.requests++;
 #if BOAROS_COST_DIAGNOSTICS
@@ -991,11 +992,14 @@ static void trace_block_publish(void *context,uint16_t previous)
     int issue=kernel_bpf_event_active(KERNEL_TRACE_BLOCK_ISSUE);
     const struct kernel_task *actor=arch_current_thread_get();
     uint16_t published=device->queue.published_available;
+    uint16_t count=(uint16_t)(published-previous);
+    if(!count)return;
+    uint64_t generation=__atomic_fetch_add(&request_generation,count,__ATOMIC_RELAXED);
     uint64_t timestamp=issue?kernel_time_monotonic_ns():0;
     for(;previous!=published;previous++){
         uint16_t descriptor=device->queue.available->ring[previous&device->queue.index_mask];
         struct block_request *request=device->queue.owners[descriptor].token;
-        request->trace_id=__atomic_add_fetch(&request_generation,1,__ATOMIC_RELAXED);
+        request->trace_id=++generation;
         if(!issue)continue;
         struct kernel_trace_block_issue record={
             .dev=trace_block_device(device),.sector=request->header.sector,.bytes=request->data_length,

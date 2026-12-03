@@ -1117,7 +1117,7 @@ static enum kernel_syscall_status socket_message_pinned(
     uint32_t message_size=0;
     if (error_queue) *result=socket_receive_ipv4_error(socket,mm,snapshot.view,snapshot.count,count,
         &call->message,header.name?&address:NULL,&message_size);
-    else status=kernel_files_socket_iov_io(files,mm,file,snapshot.view,snapshot.count,count,
+    else status=kernel_files_socket_iov_io(files,mm,file,socket,snapshot.view,snapshot.count,count,
             flags|KERNEL_SOCKET_IO_MESSAGE,writing,!writing && header.name?&address:0,
             &message_size,result,&call->message);
     if (status || writing) goto out;
@@ -1342,7 +1342,7 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
     }
     const struct kernel_uaccess_iovec iov = {request->arguments[1],range_size};
     uint32_t message_size = 0;
-    if (kernel_files_socket_iov_io(files,mm,file_owner,&iov,1,iov.length,
+    if (kernel_files_socket_iov_io(files,mm,file_owner,socket,&iov,1,iov.length,
             flags | KERNEL_SOCKET_IO_MESSAGE,0,
             user_address ? &peer_address : NULL,&message_size,&result,
             (flags & KERNEL_SOCKET_MSG_PEEK)?&data_call.message:NULL) != KERNEL_FILES_STATUS_OK)
@@ -1440,7 +1440,7 @@ static enum kernel_syscall_status socket_control_or_send_owned(
             const struct kernel_uaccess_iovec iov = {request->arguments[1], range_size};
             if (kernel_open_file_flags(*file_owner) & LINUX_SOCK_NONBLOCK) flags |= KERNEL_SOCKET_MSG_DONTWAIT;
             result = kernel_socket_write_datagram(file_owner, mm, &iov, 1, iov.length, flags, destination, NULL);
-        } else if (kernel_files_socket_io(files, mm, file_owner, request->arguments[1],
+        } else if (kernel_files_socket_io(files, mm, file_owner, socket, request->arguments[1],
                     range_size, flags, 1, &result) != KERNEL_FILES_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         break;

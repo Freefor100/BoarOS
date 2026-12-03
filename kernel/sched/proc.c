@@ -10,6 +10,7 @@
 #include <kernel/proc_task.h>
 #include <kernel/pidfd.h>
 #include <kernel/bpf.h>
+#include <kernel/perf_metadata.h>
 #include <kernel/mqueue.h>
 #include "../../fs/open_file_internal.h"
 #include <kernel/fs_context.h>
@@ -94,10 +95,35 @@ void kernel_task_comm_get(struct kernel_task *task, char name[16])
     memcpy(name, task->comm, sizeof(task->comm));
 }
 
-void kernel_task_comm_set(struct kernel_task *task, const char name[16])
+static __attribute__((noinline)) void comm_event(struct kernel_task *task,
+    struct kernel_raw_guard *guard, int exec)
+{
+    struct kernel_perf_identity identity={0};
+    char name[16];
+    scheduler_task_get_locked(task);
+    kernel_perf_identity_capture_locked(&identity,task);
+    memcpy(name,task->comm,sizeof(name));
+    kernel_raw_lock_release(guard);
+    if(identity.tid)kernel_perf_comm_event(&identity,name,exec);
+    kernel_perf_identity_release(&identity);
+    scheduler_task_put(task);
+}
+
+static void comm_set(struct kernel_task *task, const char name[16], int exec)
 {
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     comm_assign(task, name);
+    if(__builtin_expect(kernel_bpf_events_active(KERNEL_PERF_COMM),0))comm_event(task,&guard,exec);
+}
+
+void kernel_task_comm_set(struct kernel_task *task, const char name[16])
+{
+    comm_set(task,name,0);
+}
+
+void kernel_task_comm_exec(struct kernel_task *task, const char name[16])
+{
+    comm_set(task,name,1);
 }
 
 int kernel_proc_comm(kernel_pid_t pid, uint64_t identity, int thread,
@@ -113,6 +139,7 @@ int kernel_proc_comm(kernel_pid_t pid, uint64_t identity, int thread,
         struct kernel_task *caller = kernel_task_current();
         if (!caller || caller->group_leader != task->group_leader) return -KERNEL_EINVAL;
         comm_assign(task, name);
+        if(__builtin_expect(kernel_bpf_events_active(KERNEL_PERF_COMM),0))comm_event(task,&guard,0);
     } else memcpy(name, task->comm, sizeof(task->comm));
     return 0;
 }

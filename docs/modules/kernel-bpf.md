@@ -13,7 +13,7 @@ RISC-V 64 与 LoongArch 64 共用程序校验器、每核解释器、数据映�
 | `kernel/bpf/syscall.c`、`objects.c` | `bpf(280)` 系统调用入口、对象引用计数与全局 ID 索引、冻结（Freeze）与权限校验 |
 | `kernel/bpf/verify.c`、`classic.c` | eBPF 路径敏感静态校验器、常量折叠、经典 cBPF DAG 校验与指令翻译 |
 | `kernel/bpf/vm.c`、`runtime.c`、`program.c` | 统一 eBPF 字节码解释器、每核预分配无锁执行工作区、辅助函数（Helper）与 `PROG_TEST_RUN` |
-| `kernel/bpf/maps.c`、`ringbuf.c` | 数组、哈希表、队列、栈与共享环形缓冲 |
+| `kernel/bpf/maps.c`、`ringbuf.c`、`perf_ring.c` | 数组、哈希表、队列、栈、调用栈索引与两种共享环形缓冲 |
 | `kernel/bpf/btf.c`、`tools/embed-btf.py` | BTF v1 解析、类型环路校验、映射/程序绑定以及内核 ELF 的内嵌 `vmlinux` BTF 管线 |
 | `kernel/bpf/trace.c`、`fs/bpffs.c` | `perf_event_open(241)` 跟踪点绑定、软件 CPU 时钟计数器与 `bpffs` 对象持久化挂载 |
 
@@ -57,6 +57,9 @@ flowchart LR
 | --- | --- |
 | `HASH`（1）、`PERCPU_HASH`（5） | 支持原子查询并删除，以及按键批量操作。已被解释器借用的旧值在执行结束后回收。 |
 | `ARRAY`（2）、`PERCPU_ARRAY`（6） | 数字索引的固定长度数组。普通 `ARRAY` 支持 `BPF_F_MMAPABLE`。 |
+| `PROG_ARRAY`（3） | 用户态用程序文件描述符替换槽位，查询返回程序编号。最后一个文件或固定路径引用关闭后清空槽位，解除程序与映射之间的循环引用。 |
+| `PERF_EVENT_ARRAY`（4） | 把事件文件描述符放入按处理器编号索引的槽位，程序用 `bpf_perf_event_output()` 将数据写入对应事件的采样环。 |
+| `STACK_TRACE`（7） | 保存程序采集的用户调用地址序列。支持跳帧、按哈希值比较和冲突时复用编号。 |
 | `LRU_HASH`（9）、`LRU_PERCPU_HASH`（10） | 增加最近最少使用（Least Recently Used，LRU）淘汰。程序查询更新热度，用户查询与枚举保留原顺序。每核版本的值各核独立，淘汰顺序由同一映射共享。 |
 | `QUEUE`（22）、`STACK`（23） | 分别按先进先出和后进先出读取。用户态用 `LOOKUP_ELEM` 查看、用 `LOOKUP_AND_DELETE_ELEM` 取出。满时可用 `BPF_EXIST` 丢弃最早写入的元素，为新元素腾出位置。 |
 | `RINGBUF`（27） | 消费者位置、生产者位置及两段连续的虚拟地址映射共享物理页。`bpf_ringbuf_reserve()` 返回当前解释器的临时载荷空间，提交时把载荷复制到共享页，然后发布记录。用户态从映射直接消费。 |
@@ -73,7 +76,7 @@ flowchart LR
 1. 编译内核生成带完整 DWARF 调试信息的 ELF；
 2. 由离线构建或系统安装的 `pahole` 从本次编译出的 BoarOS 内核 ELF 直接提取生成真实二进制 BTF；
 3. `tools/embed-btf.py` 将其嵌入最终内核段 `__boaros_btf_start..__boaros_btf_end`；
-4. 运行时通过 `sysfs` 以只读共享页暴露于 `/sys/kernel/btf/vmlinux`，同时 `BPF_BTF_LOAD`（上限 16 MiB）支持校验加载用户态 BTF（检查 19 类类型定义、值依赖图无环性与位域边界）并绑定至 Map 和程序。
+4. `sysfs` 挂载登记内核映像中的只读数据，在首次打开 `/sys/kernel/btf/vmlinux` 时准备可共享映射的文件页。运行时类型索引由 BPF 对象接口按需解析。用户可用 `BPF_BTF_LOAD` 加载并校验类型数据，上限 16 MiB。
 
 ### 4.2 套接字过滤、跟踪点与线程软件时钟
 
@@ -81,9 +84,22 @@ flowchart LR
 - **系统调用。** 格式化的 `raw_syscalls:sys_enter` 提供调用号与六个参数，`sys_exit` 提供调用号和返回值。原始跟踪程序用 `BPF_RAW_TRACEPOINT_OPEN` 按 `sys_enter` 或 `sys_exit` 挂接。它读取两个 64 位参数槽，第一个指向当次寄存器快照，第二个在入口为调用号、在出口为返回值。快照只在当次程序执行期间有效。
 - **调度。** `sched_wakeup` 在已阻塞任务加入可运行队列时记录任务和目标核。`sched_switch` 在调度器实际交接时记录离开和进入运行的任务。按线程编号和发生时间配对，可以测量唤醒到被调度的时间。
 - **块设备。** VirtIO 驱动在发布可用描述符环后记录 `block_rq_issue`，回收设备完成项或复位结束在途请求时记录 `block_rq_complete`。记录包含设备、扇区范围、操作类型与请求代次，完成记录额外包含错误码。两端使用 `event_ns` 和 `request_id` 配对。同一槽位多次复用会产生不同代次。探针开启之前已提交的请求可能只有完成记录，其代次为零。
-- **格式化事件挂接。** 跟踪文件系统 `tracefs` 的 `events/<类别>/<事件>/id` 和 `format` 描述事件编号与实际字段。用 `perf_event_open(241)` 打开事件，再用 `PERF_EVENT_IOC_SET_BPF` 或 `BPF_LINK_CREATE` 挂接。持锁路径只记录快照，程序在原核释放保护后执行。分析调度或设备延迟时读取 `event_ns`，它保留了事件发生时刻。`/sys/kernel/tracing/dropped_events` 给出每核暂存区溢出的累计丢失总数。
+- **格式化事件挂接。** 跟踪文件系统 `tracefs` 的 `events/<类别>/<事件>/id` 和 `format` 描述事件编号与实际字段。用 `perf_event_open(241)` 打开事件，再用 `PERF_EVENT_IOC_SET_BPF` 或 `BPF_LINK_CREATE` 挂接。持锁路径只记录快照。原核在系统调用返回、任务切换或时钟中断等安全点归还保护并交付记录。分析延迟时读取记录中的 `event_ns`。最后一个调度或块设备事件对象释放后归还暂存页。
 - **按需运行统计。** 具备 `CAP_SYS_ADMIN` 的调用者可用 `BPF_ENABLE_STATS` 返回一个统计文件描述符。只要仍有统计对象存活，解释器就累加各核的运行次数和耗时。最后一个对象释放后停止计量，已累计数据可继续从程序信息读取。
 - **单线程软件 CPU 时钟计数器**：`perf_event_open(241)` 同时支持 `PERF_TYPE_SOFTWARE` + `PERF_COUNT_SW_CPU_CLOCK`（`cpu = -1`），利用调度器实际运行权交接记录的线程累计调度纳秒数（`kernel_task_scheduled_ns`），支持启停、清零、`PERF_FORMAT_ID` 读取及跨核迁移跟随，线程退出后仍可读出最终累计值。
+
+### 4.3 尾调用与软件采样
+
+- **尾调用。** `bpf_tail_call(ctx, map, index)` 从程序数组借用目标程序。成功后以同一个事件上下文转入目标，原程序结束。空槽和越界继续执行原程序。单次程序调用最多完成 33 次尾调用，每次跳转都归还前一个程序的映射借用。
+- **调用栈。** `bpf_get_stackid()` 返回用户调用地址在栈映射中的编号，`bpf_get_stack()` 把地址序列复制到程序指定的缓冲区。栈展开使用采样现场或系统调用陷入时的寄存器，在保留帧指针的程序中继续沿栈帧读取。栈页无法直接访问时保留已取得的地址。内核采样提供发生时的指令地址。
+- **软件事件源发现。** `perf` 枚举 `/sys/bus/event_source/devices/`，跟随 `software` 链接并读取 `type` 文件中的事件类型 `1`。工具把 `cpu-clock` 解析为这一类型下的配置值 `0`，再把类型、配置值、采样周期与目标传给 `perf_event_open()`。
+- **软件时钟采样。** 向 `perf_event_open()` 提供周期或频率后，可挂接 `BPF_PROG_TYPE_PERF_EVENT` 程序并映射采样环。每条记录可包含指令地址、线程编号、处理器编号、时间和用户调用链。采样环满时累计丢失数量，空间恢复后写入丢失记录。首批范围为单事件，覆盖按核和按线程采样。原版 `bpftrace` 的 `profile:hz` 可消费这些事件。
+- **进程与映射记录。** 软件事件可请求 `COMM`、`FORK`、`EXIT` 和 `MMAP`／`MMAP2`，并将记录与指令采样写入同一个环。创建线程时先提交 `FORK`，再允许子线程运行。进程名变更和成功执行新程序会产生 `COMM`。映射记录来自成功的 `mmap()` 和已提交的执行映像，包含地址、长度、文件偏移和路径。`MMAP2` 还包含设备号、索引节点编号、保护位及映射类型。线程编号按事件开启者的进程编号命名空间转换。按线程附着的事件在目标退出或执行不可由其所有者转储的新程序时终止，已有记录与计数可继续读取。`PERF_COUNT_SW_DUMMY` 可单独收集这些记录。当前范围为手动开启的独立事件、索引节点形式的映射标识以及进程和映射变更。
+- **使用原版 `perf` 附着单个运行中的进程。** `perf record --no-inherit --no-bpf-event --no-buildid --no-buildid-mmap -e cpu-clock:u -p PID` 采集用户态指令地址，`perf script -F comm,pid,ip,dso` 用进程与映射信息显示进程名、进程编号、指令地址和所属程序文件。映射与线程变更由相应事件掩码控制。只有启用订阅时，相关生产者才取得身份引用并构造记录。
+
+### 4.4 停用路径的验收
+
+普通套接字先判断有无过滤程序，再决定是否构造过滤用报文描述。通用锁释放与恢复抢占只处理锁和调度状态。性能对照使用同源裁去 BPF 专用判断的内核，并保留普通协议、调度与安全过滤机制。对照时关闭所有事件、程序和运行统计，报告系统调用、真实任务切换、网络往返、块读取与挂载各自的耗时和内核态时间。启用状态单独核对每事件的程序执行次数、登记锁操作和丢失数量。
 
 ---
 
@@ -95,7 +111,7 @@ flowchart LR
 | 项目 | 当前实现规则 |
 | :--- | :--- |
 | **特权与开关** | 加载特权程序与 Map 检查 `CAP_BPF`，跟踪检查 `CAP_PERFMON`（同时兼容 `CAP_SYS_ADMIN`）；`/proc/sys/kernel/unprivileged_bpf_disabled` 默认值 `2`，特权用户可在 `0`/`2` 间切换，置 `1` 后不可逆关闭。 |
-| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT` 以及供工具能力探测使用的 `KPROBE` 加载；尚未接入即时编译（Just-In-Time compilation，JIT）、`XDP`/`TC`、硬件性能监控单元（PMU）以及真实 `kprobe`/`uprobe`/`fentry` 挂载。 |
+| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`，以及供工具能力探测使用的 `KPROBE` 加载。后续包括即时编译（Just-In-Time compilation，JIT）、硬件性能监控单元（Performance Monitoring Unit，PMU）和动态探针。 |
 | **内置 Helper 集合** | 映射查找、更新、删除及队列／栈操作，单调／启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
 
 ### 定向验证入口

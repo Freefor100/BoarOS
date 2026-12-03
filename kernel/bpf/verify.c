@@ -251,6 +251,9 @@ static void aliases(struct state*s,uint32_t id,int null,int dead)
 }
 static int helper_call(struct verifier*v,struct state*s,uint32_t id)
 {
+    if (id==12)
+        for (unsigned i=0;i<64;i++)
+            if (s->reservations[i])return fail(v,"tail call with a live ringbuf reservation");
     struct kernel_bpf_vm_helper h={0};
     int err=v->env->helper?v->env->helper(v->env->opaque,id,&h):-KERNEL_ENOENT;
     if(err) {
@@ -518,7 +521,8 @@ int kernel_bpf_verify(const struct kernel_bpf_insn*insns,uint32_t count,
     if(!env||!env->alloc||!env->free||!insns||!count)return -KERNEL_EINVAL;
     struct verifier v={.env=env,.insns=insns,.count=count,.errno_value=-KERNEL_EACCES};
     if(count>KERNEL_BPF_COMPLEXITY_LIMIT)return -KERNEL_E2BIG;
-    if(!(env->program_type==1||env->program_type==2||env->program_type==5||env->program_type==17))return -KERNEL_EINVAL;
+    if(!(env->program_type==1||env->program_type==2||env->program_type==5||
+         env->program_type==7||env->program_type==17))return -KERNEL_EINVAL;
     v.continuation=env->alloc(env->opaque,count);
     if(!v.continuation)return -KERNEL_ENOMEM;
     clear(v.continuation,count);

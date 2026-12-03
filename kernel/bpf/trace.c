@@ -3,6 +3,7 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/files.h>
+#include <kernel/perf_metadata.h>
 #include <kernel/task.h>
 #include <kernel/trace_events.h>
 #include <kernel/uaccess.h>
@@ -10,6 +11,12 @@
 #if defined(__riscv) || defined(__loongarch__)
 #include <kernel/task_state.h>
 #include <arch/task.h>
+#include <arch/timer.h>
+#include <arch/smp.h>
+#include <kernel/scheduler.h>
+#include <kernel/fs_context.h>
+#include <kernel/open_file.h>
+#include <kernel/wait_internal.h>
 #endif
 #include <string.h>
 
@@ -28,22 +35,37 @@ static struct trace_slot trace_slots[KERNEL_TRACE_COUNT];
 uint32_t kernel_bpf_trace_mask;
 static uint32_t raw_trace_mask;
 static unsigned trace_running[BOAROS_MAX_CPUS];
+static struct bpf_perf *samplers;
+static struct bpf_perf *metadata_first, *metadata_last;
+static uint64_t metadata_generation;
+static unsigned metadata_users[4];
+static unsigned sampler_tasks;
+#if defined(__riscv) || defined(__loongarch__)
+static int trace_pending_get(struct kernel_heap *heap);
+static void trace_pending_put(struct kernel_heap *heap);
+static struct bpf_perf *tracked_tasks;
+#endif
 
 static void publish_generation(struct trace_slot *slot,uint64_t generation)
 { __atomic_store_n(&slot->generation,generation,__ATOMIC_RELEASE); }
 static void trace_activate(unsigned id)
 { __atomic_fetch_or(&kernel_bpf_trace_mask,1U<<id,__ATOMIC_RELEASE); }
-static void trace_deactivate_if_empty(unsigned id)
+static void trace_refresh(unsigned id)
 {
     struct trace_slot *slot=&trace_slots[id];
-    if(!slot->first && !slot->raw)
-        __atomic_fetch_and(&kernel_bpf_trace_mask,~(1U<<id),__ATOMIC_RELEASE);
+    if(slot->raw){trace_activate(id);return;}
+    for(struct bpf_perf *event=slot->first;event;event=event->next)
+        if(event->enabled || event->program){trace_activate(id);return;}
+    __atomic_fetch_and(&kernel_bpf_trace_mask,~(1U<<id),__ATOMIC_RELEASE);
 }
 enum { PERF_TYPE_SOFTWARE=1, PERF_TYPE_TRACEPOINT=2 };
-enum { PERF_COUNT_SW_CPU_CLOCK=0, PERF_FORMAT_ID=4, PERF_FLAG_FD_CLOEXEC=8 };
+enum { PERF_COUNT_SW_CPU_CLOCK=0, PERF_COUNT_SW_TASK_CLOCK=1, PERF_COUNT_SW_DUMMY=9,
+    PERF_COUNT_SW_BPF_OUTPUT=10, PERF_FORMAT_ID=4, PERF_FORMAT_LOST=16,
+    PERF_FLAG_FD_CLOEXEC=8 };
 enum {
     PERF_ATTR_DISABLED=1, PERF_ATTR_EXCLUDE_USER=1U<<4,
-    PERF_ATTR_EXCLUDE_KERNEL=1U<<5, PERF_ATTR_EXCLUDE_HV=1U<<6,
+    PERF_ATTR_EXCLUDE_KERNEL=1U<<5, PERF_ATTR_EXCLUDE_HV=1U<<6, PERF_ATTR_FREQ=1U<<10,
+    PERF_ATTR_EXCLUDE_GUEST=1U<<20, PERF_ATTR_KSYMBOL=1U<<29,
 };
 struct perf_attribute {
     uint32_t type,size;
@@ -84,6 +106,106 @@ wrong_size:
     error=bpf_user_copy(mm,address+4,&size,4,0);
     return error?error:-KERNEL_E2BIG;
 }
+static void sampler_update(struct bpf_perf *event,int enabled)
+{
+    if(!event->sample_period)return;
+    uint64_t now=0;
+    if(enabled>0)now=event->target_task?kernel_task_scheduled_ns(event->target_task):kernel_time_raw_ns();
+    KERNEL_RAW_SCOPE(guard,&trace_lock);
+    if(enabled>=0 && enabled!=__atomic_load_n(&event->enabled,__ATOMIC_ACQUIRE))return;
+    enabled=enabled>0;
+    if(enabled==event->sample_linked)return;
+    if(enabled){
+        event->sample_due=now+event->sample_period;
+        event->sample_next=samplers;
+        samplers=event;
+        event->sample_linked=1;
+        if(event->target_task)__atomic_add_fetch(&sampler_tasks,1U,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&kernel_bpf_trace_mask,KERNEL_BPF_PERF_SAMPLE,__ATOMIC_RELEASE);
+    }else{
+        struct bpf_perf **link=&samplers;
+        while(*link!=event)link=&(*link)->sample_next;
+        *link=event->sample_next;
+        event->sample_linked=0;
+        if(event->target_task)__atomic_sub_fetch(&sampler_tasks,1U,__ATOMIC_RELAXED);
+        if(!samplers)__atomic_fetch_and(&kernel_bpf_trace_mask,~KERNEL_BPF_PERF_SAMPLE,__ATOMIC_RELEASE);
+    }
+}
+static void sampler_kick(void)
+{
+#if defined(__riscv) || defined(__loongarch__)
+    kernel_scheduler_deadline_changed();
+#if BOAROS_MAX_CPUS > 1
+    struct kernel_cpu *local=kernel_cpu_current();
+    for(unsigned i=0;i<kernel_cpu_get_boot_count();i++){
+        struct kernel_cpu *remote=arch_smp_cpu(i);
+        if(remote && remote!=local && kernel_cpu_online(remote))
+            kernel_cpu_notify(remote,ARCH_IPI_DEADLINE);
+    }
+#endif
+#endif
+}
+
+static void metadata_update(struct bpf_perf *event, int enabled)
+{
+    if(!event->metadata_mask)return;
+    KERNEL_RAW_SCOPE(guard,&trace_lock);
+    if(enabled>=0 && enabled!=__atomic_load_n(&event->enabled,__ATOMIC_ACQUIRE))return;
+    int linked=event->metadata_generation!=0;
+    if((enabled>0)==linked)return;
+    if(enabled>0){
+        if(++metadata_generation==0)__builtin_trap();
+        event->metadata_generation=metadata_generation;
+        if(metadata_last)metadata_last->metadata_next=event;
+        else metadata_first=event;
+        metadata_last=event;
+    }else{
+        struct bpf_perf *previous=NULL;
+        struct bpf_perf **link=&metadata_first;
+        while(*link!=event){previous=*link;link=&previous->metadata_next;}
+        *link=event->metadata_next;
+        if(metadata_last==event)metadata_last=previous;
+        event->metadata_next=NULL;
+        event->metadata_generation=0;
+    }
+    uint32_t changed=0;
+    for(unsigned i=0;i<4;i++){
+        uint32_t bit=KERNEL_PERF_COMM<<i;
+        if(!(event->metadata_mask&bit))continue;
+        if(enabled>0?metadata_users[i]++==0:--metadata_users[i]==0)changed|=bit;
+    }
+    if(enabled>0)__atomic_fetch_or(&kernel_bpf_trace_mask,changed,__ATOMIC_RELEASE);
+    else __atomic_fetch_and(&kernel_bpf_trace_mask,~changed,__ATOMIC_RELEASE);
+}
+
+#if defined(__riscv) || defined(__loongarch__)
+static int track_task_event(struct kernel_task *actor,struct bpf_perf *event,int perfmon)
+{
+    KERNEL_RAW_SCOPE(guard,&trace_lock);
+    KERNEL_RAW_SCOPE(identity,&kernel_wait_domain);
+    /* Serialize admission with the exec path's removal of old monitoring. */
+    int error=kernel_task_perf_clock_authorize_locked(actor,event->target_task,perfmon);
+    if(error)return error;
+    event->target_next=tracked_tasks;
+    tracked_tasks=event;
+    event->target_tracked=1;
+    __atomic_fetch_or(&kernel_bpf_trace_mask,KERNEL_PERF_TRACKED_TASK,__ATOMIC_RELEASE);
+    return 0;
+}
+
+static void untrack_task_event_locked(struct bpf_perf *event)
+{
+    if(!event->target_tracked)return;
+    struct bpf_perf **link=&tracked_tasks;
+    while(*link!=event)link=&(*link)->target_next;
+    *link=event->target_next;
+    event->target_next=NULL;
+    event->target_tracked=0;
+    if(!tracked_tasks)
+        __atomic_fetch_and(&kernel_bpf_trace_mask,~KERNEL_PERF_TRACKED_TASK,__ATOMIC_RELEASE);
+}
+#endif
+
 int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
     int32_t pid,int32_t cpu,int32_t group,uint64_t flags)
 {
@@ -95,9 +217,12 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
     if(error)return error;
     const struct kernel_credentials *credentials=kernel_credentials_current();
     int software=a.type==PERF_TYPE_SOFTWARE;
+    int output=software && a.config==PERF_COUNT_SW_BPF_OUTPUT;
+    int dummy=software && a.config==PERF_COUNT_SW_DUMMY;
+    int sample=software && !output && !dummy && a.period!=0;
     int perfmon=kernel_credentials_capable(credentials,KERNEL_CAP_PERFMON) ||
         kernel_credentials_capable(credentials,KERNEL_CAP_SYS_ADMIN);
-    if(!perfmon && (!software || !(a.flags&PERF_ATTR_EXCLUDE_KERNEL)))return -KERNEL_EACCES;
+    if(!perfmon && (!software || output || cpu>=0 || !(a.flags&PERF_ATTR_EXCLUDE_KERNEL)))return -KERNEL_EACCES;
     if(a.period>>63)return -KERNEL_EINVAL;
     if(flags&7)return -KERNEL_EOPNOTSUPP;
     if(group!=-1){
@@ -121,20 +246,38 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
         error=-KERNEL_ENODEV;goto target_error;
     }
     if(software) {
-        if(a.config!=PERF_COUNT_SW_CPU_CLOCK){error=-KERNEL_ENOENT;goto target_error;}
-        if(cpu!=-1){error=-KERNEL_EOPNOTSUPP;goto target_error;}
+        if(a.config!=PERF_COUNT_SW_CPU_CLOCK && a.config!=PERF_COUNT_SW_TASK_CLOCK && !dummy && !output){
+            error=-KERNEL_ENOENT;goto target_error;
+        }
+        if((!sample && !output && !dummy && cpu!=-1) || (output && (cpu<0 || pid!=-1))){
+            error=-KERNEL_EOPNOTSUPP;goto target_error;
+        }
     } else if(a.type!=PERF_TYPE_TRACEPOINT ||
         (a.config>=KERNEL_TRACE_COUNT || !kernel_trace_size((unsigned)a.config))){
         error=-KERNEL_ENOENT;goto target_error;
     }
-    /* RAW/period=1/wakeup=1 is the standard libbpf tracepoint attach
-     * configuration. BPF output goes to its map ring; no perf sample mmap is
-     * advertised. Other PMU, inherited, sample and clock options are absent. */
+    /* libbpf uses RAW/period=1/wakeup=1 for formatted tracepoint attachments.
+     * Software sampling and BPF output use the perf mmap ring. */
     uint64_t allowed_flags=PERF_ATTR_DISABLED;
-    if(software)allowed_flags|=PERF_ATTR_EXCLUDE_USER|PERF_ATTR_EXCLUDE_KERNEL|PERF_ATTR_EXCLUDE_HV;
-    if((a.flags&~allowed_flags) || a.period>(software?0U:1U) ||
-        (a.sample_type&~(software?UINT64_C(0):UINT64_C(1)<<10)) ||
-        (a.read_format&~(uint64_t)PERF_FORMAT_ID) || a.wakeup>(software?0U:1U) || a.bp_type ||
+    if(software)allowed_flags|=PERF_ATTR_EXCLUDE_USER|PERF_ATTR_EXCLUDE_KERNEL|
+        PERF_ATTR_EXCLUDE_HV|PERF_ATTR_EXCLUDE_GUEST;
+    if(sample)allowed_flags|=PERF_ATTR_FREQ;
+    uint64_t metadata_flags=BPF_PERF_ATTR_MMAP|BPF_PERF_ATTR_COMM|BPF_PERF_ATTR_TASK|
+        BPF_PERF_ATTR_MMAP_DATA|BPF_PERF_ATTR_MMAP2|BPF_PERF_ATTR_COMM_EXEC;
+    /* The interpreted kernel has no runtime-published code symbols. */
+    if(software && !output)allowed_flags|=metadata_flags|BPF_PERF_ATTR_SAMPLE_ID_ALL|PERF_ATTR_KSYMBOL;
+    uint64_t supported=BPF_PERF_IP|BPF_PERF_TID|BPF_PERF_TIME|BPF_PERF_CALLCHAIN|
+        BPF_PERF_ID|BPF_PERF_CPU|BPF_PERF_PERIOD|BPF_PERF_STREAM_ID|BPF_PERF_IDENTIFIER;
+    uint64_t id_bits=BPF_PERF_TID|BPF_PERF_TIME|BPF_PERF_ID|BPF_PERF_STREAM_ID|
+        BPF_PERF_CPU|BPF_PERF_IDENTIFIER;
+    /* perf retries optional attr features after a kernel EINVAL. */
+    if(a.flags&~allowed_flags){error=-KERNEL_EINVAL;goto target_error;}
+    if((!sample && a.period>1) ||
+        (a.sample_type&~(sample?supported:output || !software?BPF_PERF_RAW:
+            a.flags&BPF_PERF_ATTR_SAMPLE_ID_ALL?id_bits:0)) ||
+        (output && a.sample_type!=BPF_PERF_RAW) ||
+        (a.read_format&~(uint64_t)(PERF_FORMAT_ID|PERF_FORMAT_LOST)) ||
+        (!sample && !output && a.wakeup>1U) || a.bp_type ||
         a.config1 || a.config2 || a.branch_type || a.regs_user || a.stack_user ||
         a.clock || a.regs_intr || a.aux_watermark || a.max_stack || a.aux_size ||
         a.aux_action || a.signal_data || a.config3 || a.config4){
@@ -148,11 +291,46 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
     event->pid=pid;event->cpu=cpu;event->event=(uint32_t)a.config;
     event->target_task=target;event->read_format=a.read_format;event->enabled=!(a.flags&PERF_ATTR_DISABLED);
     event->cpu_clock=software;
+    event->raw_output=output;
+    event->dummy=dummy;
+    event->sample_type=a.sample_type;
+    event->sample_flags=a.flags;
+    event->wakeup_events=a.wakeup;
+#if defined(__riscv) || defined(__loongarch__)
+    if(sample || (a.flags&metadata_flags))
+        event->metadata_namespace=kernel_task_identity_get_current(KERNEL_PID_TID);
+    if(!software && a.config>=KERNEL_TRACE_SCHED_WAKEUP){
+        error=trace_pending_get(files->heap);
+        if(error){bpf_object_put(&event->object);return error;}
+        event->pending_owner=1;
+    }
+#endif
     if(software) {
         kernel_raw_lock_init(&event->clock_lock,KERNEL_RAW_RANK_OBJECT);
-        if(event->enabled)event->clock_start=kernel_task_scheduled_ns(target);
+        kernel_mutex_init(&event->mapping_lock,12,(uintptr_t)event);
+        if(a.flags&BPF_PERF_ATTR_COMM)event->metadata_mask|=KERNEL_PERF_COMM;
+        if(a.flags&(BPF_PERF_ATTR_MMAP|BPF_PERF_ATTR_MMAP2))event->metadata_mask|=KERNEL_PERF_MMAP_EXEC;
+        if(a.flags&BPF_PERF_ATTR_MMAP_DATA)event->metadata_mask|=KERNEL_PERF_MMAP_DATA;
+        if(event->metadata_mask || (a.flags&BPF_PERF_ATTR_TASK))event->metadata_mask|=KERNEL_PERF_TASK;
+        if(event->enabled && !output && !dummy)
+            event->clock_start=target?kernel_task_scheduled_ns(target):kernel_time_raw_ns();
+        if(sample){
+            if(a.flags&PERF_ATTR_FREQ){
+                if(a.period>100000U){bpf_object_put(&event->object);return -KERNEL_EINVAL;}
+                a.period=UINT64_C(1000000000)/a.period;
+            }
+            if(a.period<10000U){bpf_object_put(&event->object);return -KERNEL_EINVAL;}
+            if(kernel_heap_allocate(files->heap,BPF_PERF_SAMPLE_WORDS*sizeof(uint64_t),
+                (void **)&event->sample_words)){
+                bpf_object_put(&event->object);return -KERNEL_ENOMEM;
+            }
+            event->sample_period=a.period;
+        }
     }
     error=bpf_object_publish(&event->object);
+#if defined(__riscv) || defined(__loongarch__)
+    if(!error && software && target)error=track_task_event(task,event,perfmon);
+#endif
     if(!error && !software){
         KERNEL_RAW_SCOPE(lock,&trace_lock);
         struct trace_slot *slot=&trace_slots[event->event];
@@ -163,9 +341,13 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
         slot->last=event;
         event->registered=1;
         publish_generation(slot,event->registered_at);
-        trace_activate(event->event);
+        trace_refresh(event->event);
     }
     if(!error)error=bpf_object_install(files,&event->object,2,(flags&PERF_FLAG_FD_CLOEXEC)?1:0);
+    if(error>=0 && event->enabled){
+        metadata_update(event,1);
+        if(sample){sampler_update(event,1);sampler_kick();}
+    }
     bpf_object_put(&event->object);return error;
 target_error:
     if(target)kernel_task_lookup_put(target);
@@ -174,7 +356,18 @@ target_error:
 void bpf_perf_destroy(struct bpf_perf *event)
 {
     if(event->cpu_clock) {
-        kernel_task_lookup_put(event->target_task);
+        metadata_update(event,-1);
+        sampler_update(event,-1);
+#if defined(__riscv) || defined(__loongarch__)
+        if(event->target_task){
+            KERNEL_RAW_SCOPE(guard,&trace_lock);
+            untrack_task_event_locked(event);
+        }
+        if(event->metadata_namespace)kernel_task_identity_put(event->metadata_namespace);
+#endif
+        if(event->target_task)kernel_task_lookup_put(event->target_task);
+        bpf_perf_ring_destroy(event);
+        if(event->sample_words)kernel_heap_release(event->object.heap,event->sample_words);
         return;
     }
     struct kernel_bpf_program *program;
@@ -187,43 +380,56 @@ void bpf_perf_destroy(struct bpf_perf *event)
             else __atomic_store_n(&slot->first,event->next,__ATOMIC_RELEASE);
             if(event->next)event->next->previous=event->previous;else slot->last=event->previous;
             event->registered=0;
-            trace_deactivate_if_empty(event->event);
+            trace_refresh(event->event);
         }
         program=event->program;event->program=NULL;event->enabled=0;
     }
     kernel_bpf_program_put(program);
     if(event->target_task)kernel_task_lookup_put(event->target_task);
+#if defined(__riscv) || defined(__loongarch__)
+    if(event->pending_owner)trace_pending_put(event->object.heap);
+#endif
 }
 void bpf_perf_close_file(struct bpf_perf *event)
 {
-    if(event->cpu_clock)return;
+    if(event->cpu_clock && !event->sample_period && !event->metadata_mask)return;
     struct kernel_bpf_program *program=NULL;
     {
         KERNEL_RAW_SCOPE(lock,&trace_lock);
         event->file_closed=1;
         if(!event->link){
-            event->enabled=0;program=event->program;event->program=NULL;
+            __atomic_store_n(&event->enabled,0,__ATOMIC_RELAXED);
+            program=event->program;event->program=NULL;
         }
+        if(!event->cpu_clock)trace_refresh(event->event);
     }
+    if(event->sample_period && !__atomic_load_n(&event->enabled,__ATOMIC_RELAXED))
+        sampler_update(event,0);
+    metadata_update(event,0);
     kernel_bpf_program_put(program);
 }
 static int attach(struct bpf_perf *event,struct kernel_bpf_program *program,struct bpf_link *link)
 {
-    if(event->cpu_clock)return -KERNEL_EINVAL;
-    int error=bpf_program_trace_context(program,event->event);
+    int error=event->cpu_clock?
+        (!event->sample_period || program->type!=BPF_PERF_EVENT?-KERNEL_EINVAL:0):
+        bpf_program_trace_context(program,event->event);
     if(error)return error;
     KERNEL_RAW_SCOPE(lock,&trace_lock);
-    if(event->file_closed)return -KERNEL_ENODEV;
+    if(event->file_closed || __atomic_load_n(&event->target_retired,__ATOMIC_RELAXED))
+        return -KERNEL_ENODEV;
     if(event->program)return -KERNEL_EEXIST;
     unsigned count=0;
     struct trace_slot *slot=&trace_slots[event->event];
-    for(struct bpf_perf *p=slot->first;p;p=p->next)
+    for(struct bpf_perf *p=event->cpu_clock?NULL:slot->first;p;p=p->next)
         if(p->program)count++;
     if(count>=64)return -KERNEL_E2BIG; /* Linux BPF_TRACE_MAX_PROGS */
     kernel_bpf_program_get(program);event->program=program;event->link=link;
     event->cookie=link?link->cookie:0;
-    event->attached_at=slot->generation+1;
-    publish_generation(slot,event->attached_at);
+    if(!event->cpu_clock){
+        event->attached_at=slot->generation+1;
+        publish_generation(slot,event->attached_at);
+        trace_activate(event->event);
+    }
     if(link)link->detached=0;
     return 0;
 }
@@ -231,14 +437,16 @@ static int attach(struct bpf_perf *event,struct kernel_bpf_program *program,stru
 static void cpu_clock_control(struct bpf_perf *event,uint64_t command)
 {
     KERNEL_RAW_SCOPE(lock,&event->clock_lock);
-    if(command==0x2400 && !event->enabled) {
-        event->clock_start=kernel_task_scheduled_ns(event->target_task);
-        event->enabled=1;
+    uint64_t now=event->raw_output || event->dummy?0:event->target_task?
+        kernel_task_scheduled_ns(event->target_task):kernel_time_raw_ns();
+    if(command==0x2400 && !event->enabled && !event->target_retired) {
+        event->clock_start=now;
+        __atomic_store_n(&event->enabled,1,__ATOMIC_RELAXED);
     } else if(command==0x2401 && event->enabled) {
-        event->count+=kernel_task_scheduled_ns(event->target_task)-event->clock_start;
-        event->enabled=0;
+        event->count+=now-event->clock_start;
+        __atomic_store_n(&event->enabled,0,__ATOMIC_RELAXED);
     } else if(command==0x2403) {
-        if(event->enabled)event->clock_start=kernel_task_scheduled_ns(event->target_task);
+        if(event->enabled)event->clock_start=now;
         event->count=0;
     }
 }
@@ -247,9 +455,9 @@ int bpf_perf_ioctl(struct bpf_perf *event,struct kernel_task *task,struct kernel
     uint64_t command,uint64_t argument)
 {
     if(command==UINT64_C(0x40042408)){
-        if(event->cpu_clock)return -KERNEL_EINVAL;
         struct kernel_bpf_program *program;
-        int error=kernel_bpf_program_fd(files,(int32_t)argument,BPF_TRACEPOINT,&program);
+        int error=kernel_bpf_program_fd(files,(int32_t)argument,
+            event->cpu_clock?BPF_PERF_EVENT:BPF_TRACEPOINT,&program);
         if(error)return error;
         error=attach(event,program,NULL);kernel_bpf_program_put(program);return error;
     }
@@ -263,23 +471,37 @@ int bpf_perf_ioctl(struct bpf_perf *event,struct kernel_task *task,struct kernel
         if(argument&~UINT64_C(1))return -KERNEL_EINVAL;
         if(event->cpu_clock) {
             cpu_clock_control(event,command);
+            if(command!=0x2403)metadata_update(event,command==0x2400);
+            if(event->sample_period && command!=0x2403) {
+                sampler_update(event,command==0x2400);
+                sampler_kick();
+            }
             return 0;
         }
         KERNEL_RAW_SCOPE(lock,&trace_lock);
-        if(command==0x2403)event->count=0;else event->enabled=command==0x2400;
+        if(command==0x2403)event->count=0;
+        else {
+            event->enabled=command==0x2400;
+            trace_refresh(event->event);
+        }
         return 0;
     }
     return -KERNEL_ENOTTY;
 }
 int bpf_perf_read(struct bpf_perf *event,void *buffer,size_t capacity,size_t *length)
 {
-    uint64_t values[2];size_t size=event->read_format&PERF_FORMAT_ID?16:8;
+    uint64_t values[3];unsigned count=1;
+    if(event->read_format&PERF_FORMAT_ID)values[count++]=event->object.id;
+    size_t size=(count+!!(event->read_format&PERF_FORMAT_LOST))*sizeof(values[0]);
     if(capacity<size)return -KERNEL_ENOSPC;
     {
         KERNEL_RAW_SCOPE(lock,event->cpu_clock?&event->clock_lock:&trace_lock);
-        values[0]=event->count;values[1]=event->object.id;
-        if(event->cpu_clock && event->enabled)
-            values[0]+=kernel_task_scheduled_ns(event->target_task)-event->clock_start;
+        values[0]=event->count;
+        if(event->read_format&PERF_FORMAT_LOST)values[count]=event->lost;
+        if(event->cpu_clock && event->enabled && !event->raw_output && !event->dummy){
+            uint64_t now=event->target_task?kernel_task_scheduled_ns(event->target_task):kernel_time_raw_ns();
+            values[0]+=now-event->clock_start;
+        }
     }
     memcpy(buffer,values,size);*length=size;return 0;
 }
@@ -289,10 +511,11 @@ int64_t bpf_link_create(struct kernel_files *files,union bpf_attribute *a)
     for(size_t i=BPF_END(union bpf_attribute,link.cookie);i<sizeof(*a);i++)
         if(((const unsigned char *)a)[i])return -KERNEL_EINVAL;
     int error;struct kernel_bpf_program *program;
-    error=kernel_bpf_program_fd(files,(int32_t)a->link.program_fd,BPF_TRACEPOINT,&program);
-    if(error)return error;
     struct bpf_perf *event=(void *)bpf_object_fd(files,(int32_t)a->link.target_fd,BPF_OBJECT_PERF,&error);
-    if(!event){kernel_bpf_program_put(program);return error;}
+    if(!event)return error;
+    error=kernel_bpf_program_fd(files,(int32_t)a->link.program_fd,
+        event->cpu_clock?BPF_PERF_EVENT:BPF_TRACEPOINT,&program);
+    if(error){bpf_object_put(&event->object);return error;}
     struct bpf_link *link=NULL;
     if(kernel_heap_allocate_zeroed(files->heap,1,sizeof(*link),(void **)&link)){
         bpf_object_put(&event->object);kernel_bpf_program_put(program);return -KERNEL_ENOMEM;
@@ -357,10 +580,10 @@ out:
 int bpf_link_detach(struct bpf_link *link)
 {
     struct kernel_bpf_program *program=NULL;
+    struct bpf_perf *event=link->event;
     {
         KERNEL_RAW_SCOPE(lock,&trace_lock);
         if(link->detached)return 0;
-        struct bpf_perf *event=link->event;
         if(!event){
             struct bpf_link **cursor=&trace_slots[link->trace_event].raw;
             while(*cursor!=link)cursor=&(*cursor)->trace_next;
@@ -368,26 +591,284 @@ int bpf_link_detach(struct bpf_link *link)
             link->detached=1;
             if(!trace_slots[link->trace_event].raw)
                 __atomic_fetch_and(&raw_trace_mask,~(1U<<link->trace_event),__ATOMIC_RELEASE);
-            trace_deactivate_if_empty(link->trace_event);
+            trace_refresh(link->trace_event);
             return 0;
         }
         if(event->link!=link || event->program!=link->program)__builtin_trap();
         event->link=NULL;program=event->program;event->program=NULL;event->cookie=0;
         link->detached=1;
-        if(event->file_closed)event->enabled=0;
+        if(event->file_closed)__atomic_store_n(&event->enabled,0,__ATOMIC_RELAXED);
+        if(!event->cpu_clock)trace_refresh(event->event);
     }
+    if(event->sample_period && !__atomic_load_n(&event->enabled,__ATOMIC_RELAXED))
+        sampler_update(event,0);
     kernel_bpf_program_put(program);return 0;
 }
-static int event_get(struct bpf_perf *event)
+static int perf_event_try_get(struct bpf_perf *event)
 {
-    uint32_t old=__atomic_load_n(&event->object.references,__ATOMIC_RELAXED);
-    while(old){
-        if(old==UINT32_MAX)__builtin_trap();
-        if(__atomic_compare_exchange_n(&event->object.references,&old,old+1,1,
+    uint32_t refs=__atomic_load_n(&event->object.references,__ATOMIC_RELAXED);
+    while(refs){
+        if(refs==UINT32_MAX)__builtin_trap();
+        if(__atomic_compare_exchange_n(&event->object.references,&refs,refs+1,1,
             __ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return 1;
     }
     return 0;
 }
+
+#if defined(__riscv) || defined(__loongarch__)
+/* Linux record misc extensions share bit 13, with meaning set by type. */
+#define PERF_MISC_USER 2U
+#define PERF_MISC_EXTENSION (1U<<13)
+
+void kernel_perf_retire_task(const struct kernel_task *task)
+{
+    for(;;){
+        struct bpf_perf *event;
+        int borrowed;
+        {
+            KERNEL_RAW_SCOPE(guard,&trace_lock);
+            for(event=tracked_tasks;event && event->target_task!=task;event=event->target_next){}
+            if(!event)return;
+            borrowed=perf_event_try_get(event);
+            untrack_task_event_locked(event);
+        }
+        if(!borrowed)continue;
+        {
+            KERNEL_RAW_SCOPE(guard,&event->clock_lock);
+            __atomic_store_n(&event->target_retired,1,__ATOMIC_RELAXED);
+            if(event->enabled && !event->dummy)
+                event->count+=kernel_task_scheduled_ns(task)-event->clock_start;
+            __atomic_store_n(&event->enabled,0,__ATOMIC_RELAXED);
+        }
+        metadata_update(event,0);
+        sampler_update(event,0);
+        bpf_object_put(&event->object);
+    }
+}
+
+void kernel_perf_identity_capture_locked(struct kernel_perf_identity *id,
+    const struct kernel_task *task)
+{
+    if(!task)return;
+    *id=(struct kernel_perf_identity){task,task->identities[KERNEL_PID_TGID].identity,
+        task->identities[KERNEL_PID_TID].identity};
+    if(id->pid)kernel_pid_get(id->pid);
+    if(id->tid)kernel_pid_get(id->tid);
+}
+
+void kernel_perf_identity_release(struct kernel_perf_identity *id)
+{
+    if(id->pid)kernel_task_identity_put(id->pid);
+    if(id->tid)kernel_task_identity_put(id->tid);
+}
+
+struct perf_mapping_record {
+    uint32_t pid,tid;
+    uint64_t address,length,offset;
+    uint32_t major,minor;
+    uint64_t inode,generation;
+    uint32_t prot,flags;
+};
+_Static_assert(sizeof(struct perf_mapping_record)==64,"PERF_RECORD_MMAP2 payload");
+
+struct perf_metadata_record {
+    struct kernel_perf_identity subject,parent;
+    uint32_t interest,type;
+    unsigned cpu;
+    uint64_t time,generation;
+    const char *name;
+    int exec;
+    struct perf_mapping_record mapping;
+};
+
+static void prepare_metadata(struct perf_metadata_record *record)
+{
+#if BOAROS_MAX_CPUS > 1
+    record->cpu=kernel_cpu_current()->logical_id;
+#endif
+    record->time=kernel_time_raw_ns();
+    KERNEL_RAW_SCOPE(guard,&trace_lock);
+    record->generation=metadata_generation;
+}
+
+static void output_metadata(struct bpf_perf *event,struct perf_metadata_record *record,size_t length)
+{
+    const struct kernel_pid_registry *ns=event->metadata_namespace->registry;
+    uint32_t pid=(uint32_t)kernel_pid_number_in(record->subject.pid,ns);
+    uint32_t tid=(uint32_t)kernel_pid_number_in(record->subject.tid,ns);
+    struct bpf_perf_record_id identity={pid,tid,record->cpu,record->time};
+    if(record->type==BPF_PERF_RECORD_FORK || record->type==BPF_PERF_RECORD_EXIT){
+        uint32_t ppid=(uint32_t)kernel_pid_number_in(record->parent.pid,ns);
+        uint32_t ptid=(uint32_t)kernel_pid_number_in(record->parent.tid,ns);
+        struct { uint32_t pid,ppid,tid,ptid; uint64_t time; } task={
+            pid,ppid,tid,record->type==BPF_PERF_RECORD_FORK?ptid:ppid,record->time};
+        if(record->type==BPF_PERF_RECORD_FORK){identity.pid=ppid;identity.tid=ptid;}
+        (void)bpf_perf_metadata_output(event,record->type,0,&task,sizeof(task),NULL,0,&identity);
+    }else if(record->type==BPF_PERF_RECORD_COMM){
+        uint32_t comm[2]={pid,tid};
+        uint16_t misc=record->exec && (event->sample_flags&BPF_PERF_ATTR_COMM_EXEC)?
+            PERF_MISC_EXTENSION:0;
+        (void)bpf_perf_metadata_output(event,record->type,misc,comm,sizeof(comm),
+            record->name,length,&identity);
+    }else{
+        struct perf_mapping_record *mapping=&record->mapping;
+        mapping->pid=pid;mapping->tid=tid;
+        int mmap2=!!(event->sample_flags&BPF_PERF_ATTR_MMAP2);
+        uint32_t type=mmap2?BPF_PERF_RECORD_MMAP2:BPF_PERF_RECORD_MMAP;
+        uint16_t misc=PERF_MISC_USER;
+        if(record->interest==KERNEL_PERF_MMAP_DATA)misc|=PERF_MISC_EXTENSION;
+        (void)bpf_perf_metadata_output(event,type,misc,mapping,
+            mmap2?sizeof(*mapping):offsetof(struct perf_mapping_record,major),
+            record->name,length,&identity);
+    }
+}
+
+static void deliver_metadata(struct perf_metadata_record *record)
+{
+    size_t length=record->name?strlen(record->name)+1U:0;
+    uint64_t cursor=0;
+    for(;;){
+        struct bpf_perf *batch[8];
+        unsigned count=0;
+        {
+            KERNEL_RAW_SCOPE(guard,&trace_lock);
+            for(struct bpf_perf *event=metadata_first;event;event=event->metadata_next){
+                uint64_t generation=event->metadata_generation;
+                if(generation<=cursor)continue;
+                if(generation>record->generation)break;
+                cursor=generation;
+                if(!(event->metadata_mask&record->interest) ||
+                    (event->cpu>=0 && (unsigned)event->cpu!=record->cpu) ||
+                    (event->target_task && event->target_task!=record->subject.task &&
+                        (record->type!=BPF_PERF_RECORD_FORK || event->target_task!=record->parent.task)) ||
+                    !__atomic_load_n(&event->ring,__ATOMIC_ACQUIRE) || !perf_event_try_get(event))continue;
+                batch[count++]=event;
+                if(count==sizeof(batch)/sizeof(batch[0]))break;
+            }
+        }
+        for(unsigned i=0;i<count;i++){
+            output_metadata(batch[i],record,length);
+            bpf_object_put(&batch[i]->object);
+        }
+        if(count<sizeof(batch)/sizeof(batch[0]))return;
+    }
+}
+
+void kernel_perf_task_event(int fork,const struct kernel_task *task,const struct kernel_task *parent)
+{
+    struct perf_metadata_record record={.interest=KERNEL_PERF_TASK,
+        .type=fork?BPF_PERF_RECORD_FORK:BPF_PERF_RECORD_EXIT};
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        kernel_perf_identity_capture_locked(&record.subject,task);
+        kernel_perf_identity_capture_locked(&record.parent,fork?parent:task->parent);
+    }
+    prepare_metadata(&record);
+    deliver_metadata(&record);
+    kernel_perf_identity_release(&record.subject);
+    kernel_perf_identity_release(&record.parent);
+}
+
+void kernel_perf_comm_event(const struct kernel_perf_identity *id,const char name[16],int exec)
+{
+    struct perf_metadata_record record={.subject=*id,.interest=KERNEL_PERF_COMM,
+        .type=BPF_PERF_RECORD_COMM,.name=name,.exec=exec};
+    prepare_metadata(&record);
+    deliver_metadata(&record);
+}
+
+static void record_mapping(struct kernel_task *task,struct kernel_mm_proc_map *row)
+{
+    uint32_t interest=(row->permissions&KERNEL_MM_EXECUTE)?KERNEL_PERF_MMAP_EXEC:KERNEL_PERF_MMAP_DATA;
+    if(!kernel_bpf_events_active(interest))return;
+    struct perf_metadata_record record={.interest=interest,.type=BPF_PERF_RECORD_MMAP,
+        .mapping={.address=row->start,.length=row->end-row->start,.offset=row->offset,
+            .prot=row->permissions&(KERNEL_MM_READ|KERNEL_MM_WRITE|KERNEL_MM_EXECUTE),
+            .flags=(row->shared?1U:2U)|((row->flags&KERNEL_VMA_LOCKED)?0x2000U:0)}};
+    if(row->kind==KERNEL_VMA_KIND_HUGETLB_SHARED || row->kind==KERNEL_VMA_KIND_HUGETLB_PRIVATE)
+        record.mapping.flags|=0x40000U;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        kernel_perf_identity_capture_locked(&record.subject,task);
+    }
+    prepare_metadata(&record);
+    struct kernel_heap *heap=task->files.heap;
+    char *path_name=NULL;
+    if(row->file){
+        struct kernel_vfs_stat stat={0};
+        struct kernel_vfs_path *path=kernel_open_file_path(row->file);
+        if(path){
+            const struct kernel_vfs_file *file=kernel_open_file_vfs_borrow(row->file);
+            if(file && !kernel_vfs_fstat(file,&stat)){
+                struct kernel_vfs_handle handle={0};
+                kernel_vfs_encode_handle(path,&handle);
+                record.mapping.generation=handle.generation;
+            }
+            const struct kernel_fs_context *fs=NULL;
+            record.name="//enomem";
+            if(!kernel_task_fs_context_borrow(task,&fs) &&
+                !kernel_heap_allocate(heap,KERNEL_FS_PATH_MAX,(void **)&path_name)){
+                KERNEL_FS_PATHS(paths,fs);
+                record.name=kernel_vfs_path_link_string(path,paths.root,path_name,KERNEL_FS_PATH_MAX)?
+                    "//toolong":path_name;
+            }
+        }else{
+            (void)kernel_open_file_pseudo_stat(row->file,&stat);
+            switch(kernel_open_file_kind(row->file)){
+            case KERNEL_OPEN_FILE_KIND_BPF:record.name=kernel_bpf_fd_name(row->file);break;
+            case KERNEL_OPEN_FILE_KIND_SECRETMEM:record.name="/secretmem (deleted)";break;
+            case KERNEL_OPEN_FILE_KIND_IO_URING:record.name="anon_inode:[io_uring]";break;
+            default:break;
+            }
+        }
+        record.mapping.major=(uint32_t)(((stat.dev>>8)&0xfff)|((stat.dev>>32)&0xfffff000));
+        record.mapping.minor=(uint32_t)((stat.dev&0xff)|((stat.dev>>12)&0xffffff00));
+        record.mapping.inode=stat.ino;
+    }
+    if(!record.name){
+        switch(row->role){
+        case KERNEL_VMA_ROLE_VDSO:record.name="[vdso]";break;
+        case KERNEL_VMA_ROLE_VVAR:record.name="[vvar]";break;
+        case KERNEL_VMA_ROLE_STACK:record.name="[stack]";break;
+        case KERNEL_VMA_ROLE_HEAP:record.name="[heap]";break;
+        default:record.name="//anon";break;
+        }
+    }
+    deliver_metadata(&record);
+    if(path_name)kernel_heap_release(heap,path_name);
+    kernel_perf_identity_release(&record.subject);
+}
+
+void kernel_perf_mmap_event(struct kernel_task *task,uint64_t address,uint64_t length,
+    uint64_t offset,unsigned permissions,unsigned mapping_flags,struct kernel_open_file_description *file)
+{
+    struct kernel_mm_proc_map map={.start=address,.end=address+length,.offset=offset,
+        .permissions=permissions,.shared=(mapping_flags&3U)==1U,.file=file};
+    if(mapping_flags&0x2000U)map.flags|=KERNEL_VMA_LOCKED;
+    if(mapping_flags&0x40000U)map.kind=KERNEL_VMA_KIND_HUGETLB_PRIVATE;
+    record_mapping(task,&map);
+}
+
+void kernel_perf_exec_maps(struct kernel_task *task,const struct kernel_mm *mm)
+{
+    struct kernel_mm_proc_map *rows=NULL;
+    uint32_t count;
+    struct kernel_heap *heap=task->files.heap;
+    if(kernel_mm_proc_maps_snapshot(mm,heap,&rows,&count))return;
+    for(uint32_t i=0;i<count;i++){
+        record_mapping(task,&rows[i]);
+        if(rows[i].file)(void)kernel_open_file_release(&rows[i].file);
+    }
+    if(rows)kernel_heap_release(heap,rows);
+}
+#endif
+
+struct trace_invocation {
+    struct kernel_bpf_program *program;
+    uint64_t cookie;
+    struct bpf_perf *event;
+};
+#define TRACE_RUN_BATCH 8U
 static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint32_t size,
     uint64_t generation,int recursive)
 {
@@ -398,7 +879,7 @@ static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint3
     unsigned cpu=0;
 #endif
     struct trace_slot *slot=&trace_slots[type];
-    struct bpf_perf *event=NULL;
+    struct bpf_perf *event;
     uint64_t last=0;
     uint32_t accepted=1;
     if(recursive || __atomic_exchange_n(&trace_running[cpu],1,__ATOMIC_RELAXED)){
@@ -410,30 +891,26 @@ static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint3
         kernel_preempt_enable();
         return;
     }
+    struct trace_invocation batch[TRACE_RUN_BATCH];
     for(;;){
-        struct bpf_perf *next;
-        struct kernel_bpf_program *program=NULL;
-        uint64_t cookie=0;
+        unsigned count=0;
         {
             KERNEL_RAW_SCOPE(lock,&trace_lock);
-            next=event && event->registered?event->next:slot->first;
-            while(next && next->registered_at<=generation){
-                if(next->registered_at>last && next->program && next->attached_at<=generation &&
-                    event_get(next))break;
-                next=next->next;
-            }
-            if(next && next->registered_at>generation)next=NULL;
-            if(next){
-                last=next->registered_at;
-                program=next->program;cookie=next->cookie;
-                kernel_bpf_program_get(program);
+            for(event=slot->first;event && event->registered_at<=generation;event=event->next){
+                if(event->registered_at<=last || !event->program || event->attached_at>generation ||
+                    !perf_event_try_get(event))continue;
+                kernel_bpf_program_get(event->program);
+                last=event->registered_at;
+                batch[count++]=(struct trace_invocation){event->program,event->cookie,event};
+                if(count==TRACE_RUN_BATCH)break;
             }
         }
-        if(event)bpf_object_put(&event->object);
-        event=next;
-        if(!event)break;
-        accepted&=(uint32_t)bpf_runtime_run(program,task,context,size,NULL,cookie);
-        kernel_bpf_program_put(program);
+        for(unsigned i=0;i<count;i++){
+            accepted&=(uint32_t)bpf_runtime_run(batch[i].program,task,context,size,NULL,batch[i].cookie);
+            kernel_bpf_program_put(batch[i].program);
+            bpf_object_put(&batch[i].event->object);
+        }
+        if(count<TRACE_RUN_BATCH)break;
     }
     /* The shared event programs run independently of the per-open counter
      * filter. Their combined return value qualifies the perf event. */
@@ -462,8 +939,6 @@ static void raw_syscall(struct kernel_task *task,unsigned id,uint64_t value,uint
     unsigned pc_advance,uint64_t generation)
 {
     struct trace_slot *slot=&trace_slots[id];
-    struct kernel_bpf_program *program;
-    uint64_t cookie;
     uint64_t previous=0;
     const struct arch_trap_frame *frame=(const void *)(task->stack_high-sizeof(*frame));
 #if defined(BOAROS_ARCH_LOONGARCH)
@@ -486,22 +961,25 @@ static void raw_syscall(struct kernel_task *task,unsigned id,uint64_t value,uint
     regs.gprs[9]=id==KERNEL_TRACE_SYS_EXIT?value:(uint64_t)-KERNEL_ENOSYS;
 #endif
     uint64_t args[]={ (uintptr_t)&regs,value };
+    struct trace_invocation batch[TRACE_RUN_BATCH];
     for(;;){
-        program=NULL;
+        unsigned count=0;
         {
             KERNEL_RAW_SCOPE(lock,&trace_lock);
-            for(struct bpf_link *link=slot->raw;link;link=link->trace_next)
-                if(link->attached_at<=generation && (!previous || link->attached_at<previous) &&
-                    __atomic_load_n(&link->object.references,__ATOMIC_RELAXED)){
-                    previous=link->attached_at;
-                    program=link->program;cookie=link->cookie;
-                    kernel_bpf_program_get(program);
-                    break;
-                }
+            for(struct bpf_link *link=slot->raw;link;link=link->trace_next){
+                if(link->attached_at>generation || (previous && link->attached_at>=previous) ||
+                    !__atomic_load_n(&link->object.references,__ATOMIC_RELAXED))continue;
+                kernel_bpf_program_get(link->program);
+                previous=link->attached_at;
+                batch[count++]=(struct trace_invocation){.program=link->program,.cookie=link->cookie};
+                if(count==TRACE_RUN_BATCH)break;
+            }
         }
-        if(!program)break;
-        bpf_runtime_run_raw(program,task,args,sizeof(regs),cookie);
-        kernel_bpf_program_put(program);
+        for(unsigned i=0;i<count;i++){
+            bpf_runtime_run_raw(batch[i].program,task,args,sizeof(regs),batch[i].cookie);
+            kernel_bpf_program_put(batch[i].program);
+        }
+        if(count<TRACE_RUN_BATCH)break;
     }
 }
 #endif
@@ -533,6 +1011,10 @@ void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,u
 #endif
 {
     struct trace_slot *slot=&trace_slots[KERNEL_TRACE_SYS_EXIT];
+#if defined(__riscv) || defined(__loongarch__)
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    if(cpu->bpf_trace_pending)kernel_bpf_trace_drain(cpu);
+#endif
     if(!(__atomic_load_n(&kernel_bpf_trace_mask,__ATOMIC_ACQUIRE)&(1U<<KERNEL_TRACE_SYS_EXIT)))return;
     uint64_t generation=__atomic_load_n(&slot->generation,__ATOMIC_ACQUIRE);
 #if defined(__riscv) || defined(__loongarch__)
@@ -563,10 +1045,64 @@ struct trace_record {
 };
 #define TRACE_PENDING_CAPACITY 64U
 static struct trace_pending {
+    struct kernel_raw_lock lock;
     unsigned head,count;
     uint64_t dropped;
-    struct trace_record records[TRACE_PENDING_CAPACITY];
-} pending_records[BOAROS_MAX_CPUS];
+    struct trace_record *records;
+} pending_records[BOAROS_MAX_CPUS]={
+    [0 ... BOAROS_MAX_CPUS-1]={
+        .lock={.rank=KERNEL_RAW_RANK_WAIT_QUEUE+1,.initialized=KERNEL_RAW_INITIALIZED}
+    }
+};
+static struct trace_record *pending_storage;
+static struct kernel_heap *pending_heap;
+static unsigned pending_users;
+
+static int trace_pending_get(struct kernel_heap *heap)
+{
+    struct trace_record *candidate=NULL;
+    unsigned cpus=kernel_cpu_get_boot_count();
+    KERNEL_RAW_SCOPE(control,&trace_lock);
+    if(!pending_storage){
+        kernel_raw_lock_release(&control);
+        if(kernel_heap_allocate(heap,cpus*TRACE_PENDING_CAPACITY*sizeof(*candidate),(void **)&candidate))
+            return -KERNEL_ENOMEM;
+        kernel_raw_lock_acquire(&trace_lock,&control);
+    }
+    if(!pending_storage){
+        pending_storage=candidate;
+        pending_heap=heap;
+        candidate=NULL;
+        for(unsigned i=0;i<cpus;i++){
+            struct trace_pending *pending=&pending_records[i];
+            KERNEL_RAW_SCOPE(queue,&pending->lock);
+            pending->records=pending_storage+i*TRACE_PENDING_CAPACITY;
+        }
+    }
+    if(pending_heap!=heap)__builtin_trap();
+    if(++pending_users==0)__builtin_trap();
+    kernel_raw_lock_release(&control);
+    if(candidate)kernel_heap_release(heap,candidate);
+    return 0;
+}
+
+static void trace_pending_put(struct kernel_heap *heap)
+{
+    KERNEL_RAW_SCOPE(control,&trace_lock);
+    if(!pending_users || pending_heap!=heap)__builtin_trap();
+    if(--pending_users)return;
+    for(unsigned i=0;i<kernel_cpu_get_boot_count();i++){
+        struct trace_pending *pending=&pending_records[i];
+        KERNEL_RAW_SCOPE(queue,&pending->lock);
+        pending->records=NULL;
+        pending->head=pending->count=0;
+    }
+    struct trace_record *storage=pending_storage;
+    pending_storage=NULL;
+    pending_heap=NULL;
+    kernel_raw_lock_release(&control);
+    kernel_heap_release(heap,storage);
+}
 
 static unsigned trace_cpu(const struct kernel_cpu *cpu)
 {
@@ -598,16 +1134,19 @@ void kernel_bpf_trace_capture(unsigned id,void *record)
 
     /* The running stack owns actor until the next handoff. The outer
      * exclusion ends and drains these records before another stack can run. */
-    if(pending->count==TRACE_PENDING_CAPACITY){
-        __atomic_fetch_add(&pending->dropped,1,__ATOMIC_RELAXED);
-    }else{
-        unsigned tail=(pending->head+pending->count)%TRACE_PENDING_CAPACITY;
-        struct trace_record *item=&pending->records[tail];
-        item->actor=actor;item->generation=generation;
-        item->recursive=__atomic_load_n(&trace_running[index],__ATOMIC_RELAXED);
-        memcpy(&item->payload,record,kernel_trace_size(id));
-        pending->count++;
-        cpu->bpf_trace_pending=1;
+    {
+        KERNEL_RAW_SCOPE(queue,&pending->lock);
+        if(pending->records && pending->count==TRACE_PENDING_CAPACITY){
+            __atomic_fetch_add(&pending->dropped,1,__ATOMIC_RELAXED);
+        }else if(pending->records){
+            unsigned tail=(pending->head+pending->count)%TRACE_PENDING_CAPACITY;
+            struct trace_record *item=&pending->records[tail];
+            item->actor=actor;item->generation=generation;
+            item->recursive=__atomic_load_n(&trace_running[index],__ATOMIC_RELAXED);
+            memcpy(&item->payload,record,kernel_trace_size(id));
+            pending->count++;
+            cpu->bpf_trace_pending=1;
+        }
     }
     if(!cpu->preempt_depth)kernel_bpf_trace_drain(cpu);
     arch_interrupt_restore(irq);
@@ -617,15 +1156,19 @@ void kernel_bpf_trace_drain(struct kernel_cpu *cpu)
     if(!cpu->bpf_trace_pending || cpu->preempt_depth)return;
     struct trace_pending *pending=&pending_records[trace_cpu(cpu)];
     kernel_preempt_disable();
-    while(pending->count){
-        struct trace_record item=pending->records[pending->head];
-        pending->head=(pending->head+1)%TRACE_PENDING_CAPACITY;
-        pending->count--;
+    for(;;){
+        struct trace_record item;
+        {
+            KERNEL_RAW_SCOPE(queue,&pending->lock);
+            if(!pending->count){cpu->bpf_trace_pending=0;break;}
+            item=pending->records[pending->head];
+            pending->head=(pending->head+1)%TRACE_PENDING_CAPACITY;
+            pending->count--;
+        }
         unsigned id=item.payload.entry.type;
         trace_run(item.actor,id,&item.payload,(uint32_t)kernel_trace_size(id),
             item.generation,item.recursive);
     }
-    cpu->bpf_trace_pending=0;
     kernel_preempt_enable();
 }
 
@@ -667,5 +1210,87 @@ void kernel_bpf_sched_switch(const struct kernel_task *previous,const struct ker
     memcpy(event.prev_comm,previous->comm,sizeof(event.prev_comm));
     memcpy(event.next_comm,next->comm,sizeof(event.next_comm));
     kernel_bpf_trace_capture(KERNEL_TRACE_SCHED_SWITCH,&event);
+}
+#endif
+
+#if defined(__riscv) || defined(__loongarch__)
+static int sampler_matches(const struct bpf_perf *event,const struct kernel_task *task,unsigned cpu)
+{
+    return (event->cpu<0 || (unsigned)event->cpu==cpu) &&
+        (!event->target_task || event->target_task==task);
+}
+static unsigned sample_cpu_number(const struct kernel_cpu *cpu)
+{
+#if BOAROS_MAX_CPUS > 1
+    return cpu->logical_id;
+#else
+    (void)cpu;
+    return 0;
+#endif
+}
+
+uint64_t kernel_bpf_perf_next_event(void)
+{
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    struct kernel_task *task=cpu->current;
+    uint64_t scheduled=task && !task->idle && __atomic_load_n(&sampler_tasks,__ATOMIC_RELAXED)?
+        kernel_task_scheduled_ns(task):0;
+    uint64_t raw=kernel_time_raw_ns(),delay=UINT64_MAX;
+    {
+        KERNEL_RAW_SCOPE(guard,&trace_lock);
+        for(struct bpf_perf *event=samplers;event;event=event->sample_next){
+            if(!sampler_matches(event,task,sample_cpu_number(cpu)))continue;
+            uint64_t now=event->target_task?scheduled:raw;
+            uint64_t until=event->sample_due>now?event->sample_due-now:1;
+            if(until<delay)delay=until;
+        }
+    }
+    if(delay==UINT64_MAX)return 0;
+    uint64_t deadline;
+    enum kernel_time_status status=kernel_time_deadline_from_raw(raw+delay,&deadline);
+    if(status==KERNEL_TIME_STATUS_DEADLINE_PASSED)return arch_time_read()+1U;
+    return status==KERNEL_TIME_STATUS_OK?deadline:0;
+}
+
+
+void kernel_bpf_perf_sample(const void *frame,int user)
+{
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    struct kernel_task *task=cpu->current;
+    uint64_t scheduled=task && !task->idle && __atomic_load_n(&sampler_tasks,__ATOMIC_RELAXED)?
+        kernel_task_scheduled_ns(task):0;
+    uint64_t raw=kernel_time_raw_ns();
+    uint32_t last=0;
+    for(;;){
+        struct bpf_perf *ready=NULL;
+        struct kernel_bpf_program *program=NULL;
+        uint64_t cookie=0;
+        int skipped=0;
+        {
+            KERNEL_RAW_SCOPE(guard,&trace_lock);
+            for(struct bpf_perf *event=samplers;event;event=event->sample_next){
+                if(event->object.id<=last || (ready && event->object.id>=ready->object.id) ||
+                    !sampler_matches(event,task,sample_cpu_number(cpu)))continue;
+                uint64_t now=event->target_task?scheduled:raw;
+                if(event->sample_due<=now)ready=event;
+            }
+            if(!ready)break;
+            last=ready->object.id;
+            uint64_t now=ready->target_task?scheduled:raw;
+            uint64_t elapsed=(now-ready->sample_due)%ready->sample_period;
+            ready->sample_due=now+ready->sample_period-elapsed;
+            if((ready->sample_flags&(user?PERF_ATTR_EXCLUDE_USER:PERF_ATTR_EXCLUDE_KERNEL)) ||
+                !perf_event_try_get(ready))skipped=1;
+            else if(ready->program){
+                program=ready->program;
+                cookie=ready->cookie;
+                kernel_bpf_program_get(program);
+            }
+        }
+        if(skipped)continue;
+        bpf_runtime_perf_sample(ready,program,task,frame,user,raw,cookie);
+        kernel_bpf_program_put(program);
+        bpf_object_put(&ready->object);
+    }
 }
 #endif

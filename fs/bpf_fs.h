@@ -7,6 +7,7 @@ struct bpf_fs_entry {
     const void *data;
     size_t size;
     uint32_t mode;
+    uint8_t image_backed;
 };
 struct bpf_fs_attribute {
     uint64_t parent;

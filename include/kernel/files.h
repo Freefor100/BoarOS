@@ -335,19 +335,20 @@ enum kernel_files_status kernel_files_pipe2(
     int64_t *linux_result);
 
 struct kernel_uaccess_iovec;
+struct kernel_socket;
 struct kernel_socket_address;
 struct kernel_socket_message;
-/* Descriptors are an immutable, numerically validated request view. Page
- * permissions and faults are checked when payload is actually copied/pinned. */
+/* The caller obtains socket from the pinned description. Page permissions
+ * are checked when the validated vector ranges are copied or pinned. */
 enum kernel_files_status kernel_files_socket_iov_io(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **owner,
+    struct kernel_open_file_description **owner, struct kernel_socket *socket,
     const struct kernel_uaccess_iovec *iov, size_t iov_count, uint64_t count,
     uint32_t flags, int writing, struct kernel_socket_address *peer,
     uint32_t *message_size, int64_t *linux_result, struct kernel_socket_message *);
 enum kernel_files_status kernel_files_socket_io(
     struct kernel_files *files, struct kernel_mm *mm,
-    struct kernel_open_file_description **owner, uint64_t user_buffer,
+    struct kernel_open_file_description **owner, struct kernel_socket *socket, uint64_t user_buffer,
     uint64_t count, uint32_t flags, int writing, int64_t *linux_result);
 
 enum kernel_files_status kernel_files_read(
