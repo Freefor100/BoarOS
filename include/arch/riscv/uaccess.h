@@ -6,6 +6,8 @@ struct riscv_trap_frame;
 struct riscv_uaccess_result { size_t remaining; uintptr_t cause; };
 struct riscv_uaccess_result riscv_copy_to_user(void *,const void *,size_t);
 struct riscv_uaccess_result riscv_copy_from_user(void *,const void *,size_t);
+/* Acquire-load one aligned local user word. Returns zero on a recovered fault. */
+int riscv_try_load_user_u32(const uint32_t *, uint32_t *);
 int riscv_try_copy_sized16_to_user(void *, uint32_t *, const void *);
 /* Copy one full page between distinct, page-aligned kernel mappings. */
 void riscv_copy_page(void *,const void *);

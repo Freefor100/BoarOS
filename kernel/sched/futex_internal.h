@@ -17,6 +17,35 @@
 #define FUTEX_OWNER_DIED UINT32_C(0x40000000)
 #define FUTEX_TID_MASK UINT32_C(0x3fffffff)
 #define ROBUST_LIST_LIMIT 2048U
+enum { FUTEX2_NUMA = 4U, FUTEX2_MPOL = 8U, FUTEX_NUMA_KEY = 1U << 16 };
+
+struct futex_waitv_user {
+    uint64_t value, address;
+    uint32_t flags, reserved;
+};
+_Static_assert(sizeof(struct futex_waitv_user) == 24, "native waitv ABI");
+
+static inline int futex2_validate_flags(uint32_t flags, uint64_t value)
+{
+    if ((flags & ~UINT32_C(0x8f)) || (flags & 3U) != 2U || value > UINT32_MAX)
+        return -KERNEL_EINVAL;
+    return 0;
+}
+
+static inline int futex2_validate_waiter(const struct futex_waitv_user *item)
+{
+    if (item->reserved) return -KERNEL_EINVAL;
+    return futex2_validate_flags(item->flags, item->value);
+}
+
+static inline int futex2_read_waiter(struct kernel_task *task, uint64_t address,
+                                    struct futex_waitv_user *item)
+{
+    size_t copied;
+    if (kernel_copy_from_user(&task->mm, item, address, sizeof(*item), &copied) ||
+        copied != sizeof(*item)) return -KERNEL_EFAULT;
+    return futex2_validate_waiter(item);
+}
 
 enum futex_entry_kind { FUTEX_ENTRY_WAIT, FUTEX_ENTRY_VECTOR, FUTEX_ENTRY_REQUEUE_PI };
 struct kernel_futex_entry {
@@ -74,7 +103,7 @@ static inline void futex_key_hold(const struct kernel_futex_key *key)
         kernel_hugetlb_map_acquire(key->hugetlb_map);
 }
 
-static inline int64_t futex_prepare(struct kernel_task *task,
+static inline int64_t futex_prepare_mm(struct kernel_task *task,
     const uint64_t *addresses, unsigned count, uint32_t operation,
     unsigned pin_index, uint32_t access, struct kernel_futex_key *keys,
     struct kernel_mm_user_pin *pin, enum kernel_scheduler_status *status)
@@ -91,6 +120,21 @@ static inline int64_t futex_prepare(struct kernel_task *task,
     if (result != KERNEL_MM_STATUS_OK)
         *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     return 0;
+}
+
+int64_t futex_prepare_numa(struct kernel_task *, const uint64_t *, unsigned,
+    uint32_t, unsigned, uint32_t, struct kernel_futex_key *, struct kernel_mm_user_pin *,
+    enum kernel_scheduler_status *);
+
+static inline int64_t futex_prepare(struct kernel_task *task,
+    const uint64_t *addresses, unsigned count, uint32_t operation,
+    unsigned pin_index, uint32_t access, struct kernel_futex_key *keys,
+    struct kernel_mm_user_pin *pin, enum kernel_scheduler_status *status)
+{
+    if (__builtin_expect(operation & FUTEX_NUMA_KEY, 0))
+        return futex_prepare_numa(task, addresses, count, operation, pin_index,
+                                  access, keys, pin, status);
+    return futex_prepare_mm(task, addresses, count, operation, pin_index, access, keys, pin, status);
 }
 
 static inline int futex_key_equal(const struct kernel_futex_key *left,

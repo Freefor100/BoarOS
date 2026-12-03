@@ -2,9 +2,6 @@
 #include <kernel/heap.h>
 #include <kernel/time.h>
 
-struct futex_waitv_user {uint64_t value,address;uint32_t flags,reserved;};
-_Static_assert(sizeof(struct futex_waitv_user)==24,"native waitv ABI");
-
 static void release_keys(struct kernel_futex_request *request)
 {
     for(unsigned i=0;i<request->count;i++)futex_key_release(&request->entries[i].key);
@@ -37,12 +34,14 @@ int64_t kernel_futex_waitv(struct kernel_task *task,uint64_t address,unsigned co
     {KERNEL_RAW_SCOPE(g,&kernel_wait_domain);if(task->futex_request)__builtin_trap();task->futex_request=&request;}
     int64_t result=0;
     for(unsigned i=0;i<count;i++) {
-        struct futex_waitv_user item;size_t copied;
+        struct futex_waitv_user item;
         uint64_t at=address+(uint64_t)i*sizeof(item);
-        if(at<address || kernel_copy_from_user(&task->mm,&item,at,sizeof(item),&copied) || copied!=sizeof(item)) {result=-KERNEL_EFAULT;goto out;}
-        if(item.reserved || (item.flags&~UINT32_C(0x8f)) || (item.flags&3)!=2 || item.value>UINT32_MAX) {result=-KERNEL_EINVAL;goto out;}
-        /* NUMA/MPOL是已知扩展，当前只提供32位PRIVATE/shared等待。 */
-        if(item.flags&12) {result=-KERNEL_EOPNOTSUPP;goto out;}
+        result=at<address ? -KERNEL_EFAULT : futex2_read_waiter(task,at,&item);
+        if(result)goto out;
+        if (item.flags & (FUTEX2_NUMA | FUTEX2_MPOL)) {
+            result = -KERNEL_EOPNOTSUPP;
+            goto out;
+        }
         request.entries[i]=(struct kernel_futex_entry){.node={.task=task},.kind=FUTEX_ENTRY_VECTOR,
             .vector=&request,.address=item.address,.expected=(uint32_t)item.value,
             .operation=item.flags&FUTEX_PRIVATE,.bitset=FUTEX_BITSET_MATCH_ANY};

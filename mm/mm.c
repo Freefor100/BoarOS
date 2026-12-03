@@ -4197,7 +4197,6 @@ uint32_t kernel_mm_remove_user(struct kernel_mm *mm)
 enum kernel_mm_status kernel_mm_futex_id(
     const struct kernel_mm *mm, uint64_t *identity)
 {
-    KERNEL_NO_RECLAIM_IO;
     struct kernel_mm_record *record;
     enum kernel_mm_status status;
 
@@ -9833,6 +9832,23 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
     return 0;
 }
 
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+static inline int futex_resident_base_page(struct kernel_mm_record *record,
+    uint64_t address, uint64_t *physical)
+{
+#if defined(__riscv)
+    return riscv_sv39_user_accessible_page(&record->space, address, KERNEL_MM_READ, physical);
+#elif defined(__loongarch__)
+    return arch_mmu_user_base_page(&record->space, address, KERNEL_MM_READ, physical);
+#else
+    (void)record;
+    (void)address;
+    (void)physical;
+    return 0;
+#endif
+}
+#endif
+
 enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t address,
     uint32_t *value)
 {
@@ -9843,6 +9859,27 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
     if (status) return status;
     KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
     if (pin_admission_closed(record) == 1) return KERNEL_MM_STATUS_CONFLICT;
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    if (!record->has_secret_mappings) {
+#if defined(__riscv)
+        /* The raw guard masks interrupts. On UP the active translation and
+         * the metadata's page refer to the same mapping for this whole load. */
+        if (address >= BOAROS_PAGE_SIZE && address < ARCH_MMU_USER_LIMIT &&
+            kernel_cpu_current()->active_mm_record == record &&
+            riscv_try_load_user_u32((const uint32_t *)(uintptr_t)address, value))
+            return KERNEL_MM_STATUS_OK;
+#elif defined(__loongarch__)
+        uint64_t physical;
+        void *page;
+        if (futex_resident_base_page(record, address, &physical) &&
+            mm_map_owned_fast(mm->allocator, physical, &page)) {
+            *value = __atomic_load_n((const uint32_t *)((const unsigned char *)page +
+                (address & BOAROS_PAGE_MASK)), __ATOMIC_ACQUIRE);
+            return KERNEL_MM_STATUS_OK;
+        }
+#endif
+    }
+#endif
     struct kernel_mm_mapping mapping;
     status = lookup_user_mapping(record, address, KERNEL_MM_READ, &mapping);
     if (status == KERNEL_MM_STATUS_NOT_MAPPED || status == KERNEL_MM_STATUS_ACCESS)
@@ -9898,35 +9935,70 @@ enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *mm,uint64_t addr
         KERNEL_MM_STATUS_CONFLICT:status;
 }
 
-enum kernel_mm_status kernel_mm_prepare_futex(struct kernel_mm *mm,
-    const uint64_t *addresses, unsigned count, int shared, unsigned pin_index,
+static void futex_key_from_vma(const struct kernel_mm_record *record,
+    const struct kernel_vma *vma, uint64_t address, struct kernel_futex_key *key)
+{
+    *key = (struct kernel_futex_key){ .identity = record->futex_id, .offset = address };
+    if (vma->kind == KERNEL_VMA_KIND_FILE_SHARED) {
+        struct kernel_vfs_node *node = kernel_open_file_node(vma->backing);
+        if (!node || kernel_vfs_node_acquire(node)) __builtin_trap();
+        key->kind = KERNEL_FUTEX_KEY_SHARED_FILE;
+        key->file_node = node;
+        key->identity = (uintptr_t)node;
+    } else if (vma->kind == KERNEL_VMA_KIND_ANON_SHARED || vma->kind == KERNEL_VMA_KIND_SYSV_SHM) {
+        struct kernel_memory_object *object = vma->backing;
+        if (!object || kernel_memory_object_acquire(object)) __builtin_trap();
+        key->kind = KERNEL_FUTEX_KEY_SHARED_MEMORY;
+        key->shared_object = object;
+        key->identity = (uintptr_t)object;
+    } else if (vma->kind == KERNEL_VMA_KIND_HUGETLB_SHARED) {
+        struct kernel_hugetlb_map *map = vma->backing;
+        kernel_hugetlb_map_acquire(map);
+        key->kind = KERNEL_FUTEX_KEY_SHARED_HUGETLB;
+        key->hugetlb_map = map;
+        key->identity = (uintptr_t)map;
+    }
+    if (key->kind != KERNEL_FUTEX_KEY_PRIVATE)
+        key->offset = vma->backing_offset + address - vma->start;
+}
+
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+enum kernel_mm_status kernel_mm_try_resident_shared_futex(struct kernel_mm *mm,
+    uint64_t address, struct kernel_futex_key *key, uint32_t *value)
+{
+    struct kernel_mm_record *record;
+    if (arch_interrupt_is_enabled() || !mm || mm->state != KERNEL_MM_LIVE ||
+        resolve_record(mm, &record) || record->stage != KERNEL_MM_RECORD_LIVE ||
+        kernel_rwlock_busy_locked(&record->operations, 1) || pin_admission_closed(record) ||
+        (__atomic_load_n(&record->cache_gate_progress, __ATOMIC_RELAXED) & MM_CACHE_RETRY_QUEUED))
+        return KERNEL_MM_STATUS_CONFLICT;
+    /* On UP the masked interrupts and idle mapping gate keep the VMA and
+     * page table stable through the load and backing reference acquisition. */
+    if (address & 3U) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
+    if (address >= ARCH_MMU_USER_LIMIT) return KERNEL_MM_STATUS_NOT_MAPPED;
+    struct kernel_vma vma;
+    uint64_t physical;
+    if (!record->vmas || kernel_vma_set_lookup(record->vmas, address, &vma))
+        return KERNEL_MM_STATUS_NOT_MAPPED;
+    if (vma.kind == KERNEL_VMA_KIND_OBJECT_SHARED) return KERNEL_MM_STATUS_ACCESS;
+    if (!futex_resident_base_page(record, address, &physical)) return KERNEL_MM_STATUS_CONFLICT;
+    if (value) {
+        void *page;
+        if ((record->has_secret_mappings && kernel_secretmem_page_protected(physical)) ||
+            !mm_map_owned_fast(mm->allocator, physical, &page))
+            return KERNEL_MM_STATUS_CONFLICT;
+        *value = __atomic_load_n((const uint32_t *)((const unsigned char *)page +
+            (address & BOAROS_PAGE_MASK)), __ATOMIC_ACQUIRE);
+    }
+    futex_key_from_vma(record, &vma, address, key);
+    return KERNEL_MM_STATUS_OK;
+}
+#endif
+
+static __attribute__((noinline)) enum kernel_mm_status prepare_shared_futex(
+    struct kernel_mm *mm, const uint64_t *addresses, unsigned count, unsigned pin_index,
     uint32_t access, struct kernel_futex_key *keys, struct kernel_mm_user_pin *pin)
 {
-    if (!addresses || !keys || !count || count > 2 ||
-        (access && (!pin || pin_index >= count ||
-         (access != KERNEL_MM_READ && access != KERNEL_MM_WRITE))))
-        return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-    if (access && pin->registration) __builtin_trap();
-    if (!shared) {
-        uint64_t identity;
-        enum kernel_mm_status status = kernel_mm_futex_id(mm, &identity);
-        if (status) return status;
-        for (unsigned i = 0; i < count; i++) {
-            if (addresses[i] & 3U) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-            if (addresses[i] >= ARCH_MMU_USER_LIMIT) return KERNEL_MM_STATUS_NOT_MAPPED;
-        }
-        /* private身份只依赖存活MM和VA。驻留页沿共同pin协议取得实际owner，
-         * 不等待与身份无关的映射gate；缺页/COW仍在发布pin和key前完成。 */
-        if (access) {
-            status=kernel_mm_pin_user_page(mm,addresses[pin_index],access,pin);
-            if (status==KERNEL_MM_STATUS_NOT_MAPPED || status==KERNEL_MM_STATUS_ACCESS)
-                status=kernel_mm_resolve_user_pin(mm,addresses[pin_index],access,pin);
-            if (status) return status;
-        }
-        for (unsigned i = 0; i < count; i++)
-            keys[i] = (struct kernel_futex_key){ .identity = identity, .offset = addresses[i] };
-        return KERNEL_MM_STATUS_OK;
-    }
     for (;;) {
         MM_OPERATION(mm);
         struct kernel_mm_record *record = operation.record;
@@ -9989,33 +10061,49 @@ enum kernel_mm_status kernel_mm_prepare_futex(struct kernel_mm *mm,
             if (status) return status;
             continue;
         }
-        for (unsigned i = 0; i < count; i++) {
-            struct kernel_futex_key *key = &keys[i];
-            struct kernel_vma *vma = &vmas[i];
-            *key = (struct kernel_futex_key){ .identity = record->futex_id,
-                                             .offset = addresses[i] };
-            if (vma->kind == KERNEL_VMA_KIND_FILE_SHARED) {
-                struct kernel_vfs_node *node = kernel_open_file_node(vma->backing);
-                if (!node || kernel_vfs_node_acquire(node)) __builtin_trap();
-                key->kind = KERNEL_FUTEX_KEY_SHARED_FILE;
-                key->file_node = node; key->identity = (uintptr_t)node;
-            } else if (vma->kind == KERNEL_VMA_KIND_ANON_SHARED ||
-                       vma->kind == KERNEL_VMA_KIND_SYSV_SHM) {
-                struct kernel_memory_object *object = vma->backing;
-                if (!object || kernel_memory_object_acquire(object)) __builtin_trap();
-                key->kind = KERNEL_FUTEX_KEY_SHARED_MEMORY;
-                key->shared_object = object; key->identity = (uintptr_t)object;
-            } else if (vma->kind==KERNEL_VMA_KIND_HUGETLB_SHARED) {
-                struct kernel_hugetlb_map *map=vma->backing;
-                kernel_hugetlb_map_acquire(map);
-                key->kind=KERNEL_FUTEX_KEY_SHARED_HUGETLB;
-                key->hugetlb_map=map;key->identity=(uintptr_t)map;
-            }
-            if (key->kind != KERNEL_FUTEX_KEY_PRIVATE)
-                key->offset = vma->backing_offset + addresses[i] - vma->start;
-        }
+        for (unsigned i = 0; i < count; i++)
+            futex_key_from_vma(record, &vmas[i], addresses[i], &keys[i]);
         return KERNEL_MM_STATUS_OK;
     }
+}
+
+enum kernel_mm_status kernel_mm_prepare_futex(struct kernel_mm *mm,
+    const uint64_t *addresses, unsigned count, int shared, unsigned pin_index,
+    uint32_t access, struct kernel_futex_key *keys, struct kernel_mm_user_pin *pin)
+{
+    if (!addresses || !keys || !count || count > 2 ||
+        (access && (!pin || pin_index >= count ||
+         (access != KERNEL_MM_READ && access != KERNEL_MM_WRITE))))
+        return KERNEL_MM_STATUS_INVALID_ARGUMENT;
+    if (access && pin->registration) __builtin_trap();
+    if (shared) {
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+        if (count == 1 && !access) {
+            enum kernel_mm_status status = kernel_mm_try_resident_shared_futex(mm, addresses[0], keys, NULL);
+            if (status != KERNEL_MM_STATUS_CONFLICT) return status;
+        }
+#endif
+        return prepare_shared_futex(mm, addresses, count, pin_index, access, keys, pin);
+    }
+
+    uint64_t identity;
+    enum kernel_mm_status status = kernel_mm_futex_id(mm, &identity);
+    if (status) return status;
+    for (unsigned i = 0; i < count; i++) {
+        if (addresses[i] & 3U) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
+        if (addresses[i] >= ARCH_MMU_USER_LIMIT) return KERNEL_MM_STATUS_NOT_MAPPED;
+    }
+    /* private身份只依赖存活MM和VA。驻留页沿共同pin协议取得实际owner，
+     * 不等待与身份无关的映射gate；缺页/COW仍在发布pin和key前完成。 */
+    if (access) {
+        status = kernel_mm_pin_user_page(mm, addresses[pin_index], access, pin);
+        if (status == KERNEL_MM_STATUS_NOT_MAPPED || status == KERNEL_MM_STATUS_ACCESS)
+            status = kernel_mm_resolve_user_pin(mm, addresses[pin_index], access, pin);
+        if (status) return status;
+    }
+    for (unsigned i = 0; i < count; i++)
+        keys[i] = (struct kernel_futex_key){ .identity = identity, .offset = addresses[i] };
+    return KERNEL_MM_STATUS_OK;
 }
 
 /* A resolution is charged only to the executing task's own MM. Population

@@ -11,7 +11,7 @@
 | 无编号 | 参考 Linux 的该架构原生表未分配此系统调用号；用户态 C 库（glibc / musl）通常自动改用通用替代接口（例如 LoongArch 上用 `prlimit64` 替代 `getrlimit`/`setrlimit`）。 |
 | BoarOS 旧入口 | BoarOS 继续保留旧编号 `renameat(38)`；当前固定版本的 Linux 原生表默认使用 `renameat2(276)`。 |
 
-**已接入系统调用总数：RISC-V 64 为 286 个，LoongArch 64 为 282 个**（均包含 BoarOS 保留的 `renameat(38)`）。同一个复合系统调用（如 `fcntl`、`ioctl`、`prctl`、`bpf`、`futex` 等）不论包含多少子命令只按 1 个编号计入；计数涵盖陷入快路径（RV64 `getpid`/`prctl` 定时器松弛与内核共用快路径 `read`/`write`/`lseek`/`172..178`/`prctl`/`io_uring_*`）及共用分派器 `dispatch_operation()`。RISC-V 额外接入的 4 个编号为 `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)` 与 `riscv_flush_icache(259)`。
+**已接入系统调用总数为 RISC-V 64 的 289 个和 LoongArch 64 的 285 个**，均包含 BoarOS 保留的 `renameat(38)`。同一个复合系统调用按 1 个编号计入。统计涵盖架构陷入快路径、公共快路径及共用分派器 `dispatch_operation()`。RISC-V 额外接入的 4 个编号为 `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)` 与 `riscv_flush_icache(259)`。
 
 编号与语义对照基于仓库固定的 Linux 源码快照（`common,64` 与各架构原生表），并可结合内核文档进一步查阅：
 [固定参考版本](../references/sources.tsv) · [Linux 编号表](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl) · [Linux man-pages](https://www.kernel.org/doc/man-pages/) · [Linux 用户空间接口文档](https://docs.kernel.org/userspace-api/index.html) · [BoarOS 系统调用分派机制](modules/kernel-syscall.md) · [ABI 与行为验证](verification.md)
@@ -176,6 +176,9 @@
 | [`rseq`](syscalls/memory.md#rseq) | 293，部分支持 | 293，部分支持 | 为当前线程注册或注销固定 `32` 字节对齐的 `struct rseq` 可重启临界区（提供 `cpu_id`/`cpu_id_start` 更新与 `rseq_cs` 中止校验）；不支持大于 32 字节的可扩展版本。 |
 | [`memfd_secret`](syscalls/memory.md#memfd_secret) | 447，部分支持 | 447，部分支持 | 创建移出内核直接映射区的秘密内存描述符（`flags` 仅支持 `0` 或 `O_CLOEXEC(02000000)`，误传 `FD_CLOEXEC(1)` 返 `-EINVAL`；页面仅允许 `MAP_SHARED` 映射并计入 `RLIMIT_MEMLOCK`）；内核直映隔离未开启时返回 `-ENOSYS`。 |
 | [`futex_waitv`](syscalls/memory.md#futex_waitv) | 449，部分支持 | 449，部分支持 | 同时等待 `1..128` 个 `32` 位字（`FUTEX_32`，支持进程间共享及按需附加 `FUTEX_PRIVATE_FLAG` 的私有等待，支持可选 `CLOCK_REALTIME`/`MONOTONIC` 绝对超时）；不支持 NUMA `WAITV_MPOL` 位（`-EOPNOTSUPP`）。 |
+| [`futex_wake`](syscalls/memory.md#futex_wake) | 454，部分支持 | 454，部分支持 | 按掩码唤醒指定 32 位字的等待者。唤醒数为零时只校验等待键。 |
+| [`futex_wait`](syscalls/memory.md#futex_wait) | 455，部分支持 | 455，部分支持 | 32 位字等于期望值时登记掩码并等待，可设置单调时钟或实时时钟的绝对期限。 |
+| [`futex_requeue`](syscalls/memory.md#futex_requeue) | 456，部分支持 | 456，部分支持 | 比较源 32 位字，唤醒指定数量的等待者，将后续等待者移到目标字的队列。 |
 
 ---
 
@@ -429,9 +432,6 @@
 | `process_mrelease` | 448，尚未接入 | 448，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L391) |
 | `set_mempolicy_home_node` | 450，尚未接入 | 450，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L393) |
 | `map_shadow_stack` | 453，尚未接入 | 453，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L396) |
-| `futex_wake` | 454，尚未接入 | 454，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L397) |
-| `futex_wait` | 455，尚未接入 | 455，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L398) |
-| `futex_requeue` | 456，尚未接入 | 456，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L399) |
 | `lsm_get_self_attr` | 459，尚未接入 | 459，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L402) |
 | `lsm_set_self_attr` | 460，尚未接入 | 460，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L403) |
 | `lsm_list_modules` | 461，尚未接入 | 461，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L404) |

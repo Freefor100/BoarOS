@@ -5,6 +5,7 @@
 #include <kernel/errno.h>
 #include <kernel/futex.h>
 #include <kernel/mm.h>
+#include <kernel/syscall.h>
 #include <kernel/page.h>
 #include <kernel/memory_object.h>
 #include <kernel/time.h>
@@ -16,6 +17,7 @@
 
 struct futex_bucket futex_buckets[FUTEX_BUCKETS];
 struct kernel_wait_queue futex_wait_queues[FUTEX_WAIT_QUEUES];
+enum { FUTEX_WAKE_SHORT_QUEUE = 16 };
 
 /* 桶表在任务与secondary发布前初始化，热路径只取得实际桶资格。 */
 void kernel_futex_init(void)
@@ -96,14 +98,14 @@ static int64_t futex_wake(const struct kernel_futex_key *source,
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if (futex_pi_conflict_locked(bucket,source))return -KERNEL_EINVAL;
     }
-    /* Registration and requeue both take this bucket's operation lock.
-     * An empty source stays empty until this operation returns. */
+    /* The operation guard or the IRQ-off UP path excludes registration and
+     * requeue while we examine the source queue. */
     if (!kernel_wait_queue_registrations(queue)) {
         if (moved_count) *moved_count=0;
         return 0;
     }
     if (!target) {
-        struct kernel_wait_token tokens[16];
+        struct kernel_wait_token tokens[FUTEX_WAKE_SHORT_QUEUE];
         int short_scan=0;
         {
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
@@ -114,7 +116,7 @@ static int64_t futex_wake(const struct kernel_futex_key *source,
             KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
 #endif
             /* 短链一次摘队；每个真实task借用覆盖锁外通知与owner的finish。 */
-            if (queue->registrations <= 16) {
+            if (queue->registrations <= FUTEX_WAKE_SHORT_QUEUE) {
                 short_scan=1;
                 struct kernel_wait_node *node=queue->head;
                 while (node && woken<count) {
@@ -235,68 +237,154 @@ static int futex_atomic_op(uint32_t *word, uint32_t encoded)
     }
 }
 
+/* Called with local interrupts masked. On UP an idle operation lock can
+ * neither become busy nor admit a waiter until this caller can sleep. */
+static inline int futex_up_bucket_idle(unsigned slot)
+{
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    return !kernel_rwlock_busy_locked(&futex_slot_bucket(slot)->operation.lock, 1);
+#else
+    (void)slot;
+    return 0;
+#endif
+}
+
+static int futex_numa_node(struct kernel_mm *mm, uint64_t address)
+{
+    if (address & 7U) return -KERNEL_EINVAL;
+    if (kernel_user_range_check(address, 2 * sizeof(uint32_t))) return -KERNEL_EFAULT;
+
+    /* The supported platforms have only node 0. With no VMA policy, MPOL
+     * leaves the node unspecified; NUMA then uses the caller's node. */
+    uint64_t field = address + sizeof(uint32_t);
+    uint32_t node;
+    struct kernel_mm_user_pin pin = {0};
+    if (kernel_mm_try_futex_read(mm, field, &node)) {
+        if (kernel_mm_resolve_user_pin(mm, field, KERNEL_MM_READ, &pin)) return -KERNEL_EFAULT;
+        const uint32_t *word = (const void *)((const unsigned char *)pin.page + (field & BOAROS_PAGE_MASK));
+        node = __atomic_load_n(word, __ATOMIC_RELAXED);
+        kernel_mm_unpin_user_page(&pin);
+    }
+    if (node != UINT32_MAX) return node ? -KERNEL_EINVAL : 0;
+
+    enum kernel_mm_status pinned = kernel_mm_pin_user_page(mm, field, KERNEL_MM_WRITE, &pin);
+    if (pinned == KERNEL_MM_STATUS_NOT_MAPPED || pinned == KERNEL_MM_STATUS_ACCESS)
+        pinned = kernel_mm_resolve_user_pin(mm, field, KERNEL_MM_WRITE, &pin);
+    if (pinned) return -KERNEL_EFAULT;
+    uint32_t *word = (void *)((unsigned char *)pin.page + (field & BOAROS_PAGE_MASK));
+    __atomic_store_n(word, 0U, __ATOMIC_RELAXED);
+    kernel_mm_unpin_user_page(&pin);
+    return 0;
+}
+
+int64_t futex_prepare_numa(struct kernel_task *task, const uint64_t *addresses,
+    unsigned count, uint32_t operation, unsigned pin_index, uint32_t access,
+    struct kernel_futex_key *keys, struct kernel_mm_user_pin *pin,
+    enum kernel_scheduler_status *status)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        int64_t result = futex_numa_node(&task->mm, addresses[i]);
+        if (!result)
+            result = futex_prepare_mm(task, &addresses[i], 1, operation, 0,
+                                      count == 1 ? access : 0, &keys[i], pin, status);
+        if (result || *status) {
+            while (i) futex_key_release(&keys[--i]);
+            return result;
+        }
+        /* Linux directs explicit private node keys to the global table.
+         * Keep that partition distinct from ordinary private waiters.
+         * The byte offset of a private key is always word aligned. */
+        if (operation & FUTEX_PRIVATE) keys[i].offset |= 1U;
+    }
+
+    if (count == 1 || !access ||
+        !kernel_mm_try_futex_pin(&task->mm, addresses[pin_index], 1, access, &keys[pin_index], pin))
+        return 0;
+    /* A shared mapping changed or the read needs a fault. No backing
+     * reference survives into the common two-address preparation. */
+    futex_key_release(&keys[1]);
+    futex_key_release(&keys[0]);
+    return futex_prepare_mm(task, addresses, count, operation, pin_index, access,
+                            keys, pin, status);
+}
+
 static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
-    uint32_t operation, uint32_t value, int has_timeout, uint64_t deadline_ns,
+    uint32_t operation, uint32_t value, int legacy, int has_timeout, uint64_t deadline_ns,
     uint32_t bitset, enum kernel_scheduler_status *status)
 {
     struct kernel_futex_key key;
     struct kernel_mm_user_pin pin = {0};
-    struct kernel_lock_guard guards[2] = {0};
-    unsigned resolved[2];
+    struct kernel_lock_guard guard = {0};
     int realtime = (operation & FUTEX_CLOCK_REALTIME) != 0;
     int private = (operation & FUTEX_PRIVATE) != 0;
-    int64_t result = futex_prepare(task, &address, 1, operation, 0,
-                                    private ? 0 : KERNEL_MM_READ, &key, &pin, status);
-    if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
+    unsigned slot = 0;
     uint32_t actual;
-    for (;;) {
-        futex_lock_buckets(&key, 1, resolved, guards);
-        if (!private) {
-            uint32_t *word = (uint32_t *)((unsigned char *)pin.page + (address & BOAROS_PAGE_MASK));
-            actual = __atomic_load_n(word, __ATOMIC_ACQUIRE);
-            break;
-        }
-        /* 私有key不借用后备对象；MM短读内完成比较值的导入，桶资格
-         * 保持到登记结束。没有逃逸的用户指针，也就无需另持物理页pin。 */
-        enum kernel_mm_status read = kernel_mm_try_futex_read(&task->mm, address, &actual);
-        if (read == KERNEL_MM_STATUS_OK) break;
-        futex_unlock_buckets(guards);
-        if (read != KERNEL_MM_STATUS_CONFLICT) {
-            futex_key_release(&key);
-            *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-            return 0;
-        }
-        /* 缺页、权限/COW和关闭许可沿既有可睡眠准备，在桶外处理。 */
-        result = futex_prepare(task, &address, 1, operation, 0, KERNEL_MM_READ,
-                               &key, &pin, status);
+    int shared_ready = 0;
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    if (!private && !(operation & FUTEX_NUMA_KEY) &&
+        !kernel_mm_try_resident_shared_futex(&task->mm, address, &key, &actual)) {
+        slot = futex_slot(&key);
+        shared_ready = futex_up_bucket_idle(slot);
+        if (!shared_ready) futex_key_release(&key);
+    }
+#endif
+    if (!shared_ready) {
+        int64_t result = futex_prepare(task, &address, 1, operation, 0,
+                                       private ? 0 : KERNEL_MM_READ, &key, &pin, status);
         if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
-        kernel_mm_unpin_user_page(&pin);
+        slot = futex_slot(&key);
+        struct futex_bucket *bucket = futex_slot_bucket(slot);
+        for (;;) {
+            int idle = private && futex_up_bucket_idle(slot);
+            if (!idle) kernel_mutex_lock(&bucket->operation, &guard);
+            if (!private) {
+                uint32_t *word = (uint32_t *)((unsigned char *)pin.page + (address & BOAROS_PAGE_MASK));
+                actual = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+                break;
+            }
+            enum kernel_mm_status read = kernel_mm_try_futex_read(&task->mm, address, &actual);
+            if (read == KERNEL_MM_STATUS_OK) break;
+            if (!idle) kernel_lock_release(&guard);
+            if (read != KERNEL_MM_STATUS_CONFLICT) {
+                futex_key_release(&key);
+                *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+                return 0;
+            }
+            /* Fault and pin admission may sleep; restart the comparison. */
+            struct kernel_futex_key resolved;
+            result = futex_prepare_mm(task, &address, 1, operation, 0, KERNEL_MM_READ,
+                                      &resolved, &pin, status);
+            if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
+            kernel_mm_unpin_user_page(&pin);
+        }
     }
     if (actual != value) {
-        futex_unlock_buckets(guards);
+        if (guard.lock) kernel_lock_release(&guard);
         if (pin.registration) kernel_mm_unpin_user_page(&pin);
         futex_key_release(&key);
         return -KERNEL_EAGAIN;
     }
+    /* On UP, no scheduling point separates a read at an idle bucket from
+     * node publication. Other callers still hold the operation guard. */
     struct kernel_futex_entry entry={.node={.task=task},.key=key,.bitset=bitset};
     struct kernel_futex_request request={.task=task,.entries=&entry,.count=1};
     if(task->futex_request)__builtin_trap();
     task->futex_request=&request;
-    uint64_t effective = has_timeout ?
+    uint64_t effective = has_timeout && legacy ?
         kernel_time_slack_deadline(realtime ? KERNEL_TIME_REALTIME : KERNEL_TIME_MONOTONIC,
-                                   deadline_ns, kernel_task_timerslack_get(task)) : 0;
+                                   deadline_ns, kernel_task_timerslack_get(task)) : deadline_ns;
     *status=has_timeout && realtime ?
         kernel_wait_prepare_realtime(0,effective,1,&request.token) :
         has_timeout ? kernel_wait_prepare_monotonic(0,effective,1,&request.token) :
         kernel_wait_prepare(0,0,1,&request.token);
     if(!*status) {
         entry.priority=futex_wait_priority(task);
-        struct kernel_wait_queue *queue=futex_slot_queue(resolved[0]);
-        KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
+        struct kernel_wait_queue *queue=futex_slot_queue(slot);
+        KERNEL_IRQ_LOCK_SCOPE(queue_guard,&queue->lock);
         futex_bind_entry_locked(queue,&entry,&request.token);
     }
     /* token登记后不再取得任何可睡眠锁；先放桶锁再归还pin，MM编辑可排空它。 */
-    futex_unlock_buckets(guards);
+    if (guard.lock) kernel_lock_release(&guard);
     if (pin.registration) kernel_mm_unpin_user_page(&pin);
     if (*status != KERNEL_SCHEDULER_STATUS_OK) {
         kernel_futex_request_release(&request);
@@ -310,11 +398,152 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     if (*status != KERNEL_SCHEDULER_STATUS_OK || woken) return 0;
     if (reason == KERNEL_WAIT_TIMEOUT) return -KERNEL_ETIMEDOUT;
     if (reason == KERNEL_WAIT_SIGNALLED) {
-        if (has_timeout) kernel_signal_note_futex_timed_restart(task, address,
+        if (legacy && has_timeout) kernel_signal_note_futex_timed_restart(task, address,
             operation, value, deadline_ns, bitset);
         return -KERNEL_ERESTARTSYS;
     }
     return 0;
+}
+
+static int64_t futex_read_timeout(struct kernel_task *task, uint64_t timeout,
+    uint64_t *deadline_ns, enum kernel_scheduler_status *status)
+{
+    struct { int64_t seconds, nanoseconds; } duration;
+    size_t copied;
+    enum kernel_uaccess_status access = kernel_copy_from_user(&task->mm, &duration,
+        timeout, sizeof(duration), &copied);
+    if (access != KERNEL_UACCESS_STATUS_OK && access != KERNEL_UACCESS_STATUS_FAULT) {
+        *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+        return 0;
+    }
+    if (access != KERNEL_UACCESS_STATUS_OK || copied != sizeof(duration))
+        return -KERNEL_EFAULT;
+    if (duration.seconds < 0 || duration.nanoseconds < 0 ||
+        duration.nanoseconds >= 1000000000) return -KERNEL_EINVAL;
+    __uint128_t ns = (__uint128_t)(uint64_t)duration.seconds * 1000000000U +
+        (uint64_t)duration.nanoseconds;
+    *deadline_ns = ns > INT64_MAX ? INT64_MAX : (uint64_t)ns;
+    return 0;
+}
+
+static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
+    uint32_t operation, uint32_t count, uint32_t mask, enum kernel_scheduler_status *status)
+{
+    struct kernel_futex_key key;
+    int64_t result = futex_prepare(task, &address, 1, operation, 0, 0, &key, 0, status);
+    if (result || *status) return result;
+
+    if (count) {
+        unsigned slot = futex_slot(&key);
+        struct futex_bucket *bucket = futex_slot_bucket(slot);
+        if (futex_up_bucket_idle(slot) &&
+            !__atomic_load_n(&bucket->pi_states, __ATOMIC_RELAXED)) {
+            uint32_t queued = kernel_wait_queue_registrations(futex_slot_queue(slot));
+            if (queued <= FUTEX_WAKE_SHORT_QUEUE) {
+                /* This scan and its notifications never schedule. The idle
+                 * bucket stays exclusive on UP until the scan is complete. */
+                if (queued) result = futex_wake(&key, count, 0, 0, mask, 0, slot, 0);
+                futex_key_release(&key);
+                return result;
+            }
+        }
+        struct kernel_lock_guard guard = {0};
+        struct kernel_cpu_notification_batch notifications;
+        kernel_mutex_lock(&bucket->operation, &guard);
+        kernel_cpu_notification_batch_begin(&notifications);
+        result = futex_wake(&key, count, 0, 0, mask, 0, slot, 0);
+        kernel_lock_release(&guard);
+        kernel_cpu_notification_batch_end(&notifications);
+    }
+    futex_key_release(&key);
+    return result;
+}
+
+static int64_t futex_update_pair(struct kernel_task *task, uint64_t address,
+    uint64_t address2, uint32_t operation, uint32_t command, uint32_t wake_count,
+    uint32_t second_count, uint32_t value, enum kernel_scheduler_status *status)
+{
+    uint64_t addresses[2] = {address, address2};
+    struct kernel_futex_key keys[2];
+    struct kernel_mm_user_pin pin = {0};
+    struct kernel_lock_guard guards[2] = {0};
+    unsigned resolved[2];
+    uint32_t access = command == 4U ? KERNEL_MM_READ : command == 5U ? KERNEL_MM_WRITE : 0;
+    int private_compare = command == 4U && (operation & FUTEX_PRIVATE);
+    int wake_op = command == 5U;
+    int unknown_op = wake_op && ((value >> 28) & 7U) > 4U;
+    /* 私有键只依赖地址空间与地址，无法执行的操作无需先访问用户字。 */
+    if (unknown_op && (operation & FUTEX_PRIVATE)) access = 0;
+    unsigned pin_index = wake_op ? 1 : 0;
+    int64_t result = futex_prepare(task, addresses, 2, operation, pin_index,
+                                   private_compare ? 0 : access, keys, &pin, status);
+    if (result || *status) return result;
+
+    int have_buckets = 0;
+    int compared = 0;
+    uint32_t moved = 0;
+    if (private_compare) {
+        int idle = futex_up_bucket_idle(futex_slot(&keys[0])) &&
+                   futex_up_bucket_idle(futex_slot(&keys[1]));
+        if (!idle) {
+            futex_lock_buckets(keys, 2, resolved, guards);
+            have_buckets = 1;
+        }
+        uint32_t actual;
+        if (kernel_mm_try_futex_read(&task->mm, address, &actual) == KERNEL_MM_STATUS_OK) {
+            if (actual != value) {
+                if (have_buckets) futex_unlock_buckets(guards);
+                return -KERNEL_EAGAIN;
+            }
+            compared = 1;
+        } else {
+            /* Slow user access can fault. Prepare both keys and borrow the
+             * source page on the existing path outside the futex locks. */
+            if (have_buckets) futex_unlock_buckets(guards);
+            have_buckets = 0;
+            struct kernel_futex_key resolved_key;
+            result = futex_prepare_mm(task, &address, 1, operation, 0,
+                                      access, &resolved_key, &pin, status);
+            if (result || *status) return result;
+        }
+    }
+    if (!have_buckets) futex_lock_buckets(keys, 2, resolved, guards);
+
+    uint32_t *word = pin.registration ? (uint32_t *)((unsigned char *)pin.page +
+                                       (addresses[pin_index] & BOAROS_PAGE_MASK)) : 0;
+    if (command == 4U && !compared && __atomic_load_n(word, __ATOMIC_ACQUIRE) != value) {
+        futex_unlock_buckets(guards);
+        result = -KERNEL_EAGAIN;
+        goto release;
+    }
+
+    struct kernel_cpu_notification_batch notifications;
+    kernel_cpu_notification_batch_begin(&notifications);
+    if (wake_op) {
+        int comparison = unknown_op ? -KERNEL_ENOSYS : futex_atomic_op(word, value);
+        if (comparison < 0) result = comparison;
+        else {
+            result = futex_wake(&keys[0], futex_wake_count(wake_count), 0, 0,
+                                FUTEX_BITSET_MATCH_ANY, 0, resolved[0], 0);
+            if (result >= 0 && comparison) {
+                int64_t second = futex_wake(&keys[1], futex_wake_count(second_count), 0, 0,
+                    FUTEX_BITSET_MATCH_ANY, 0, resolved[1], 0);
+                result = second < 0 ? second : result + second;
+            }
+        }
+    } else result = futex_wake(&keys[0], wake_count, second_count, &keys[1],
+                               FUTEX_BITSET_MATCH_ANY, &moved, resolved[0], resolved[1]);
+    futex_unlock_buckets(guards);
+    kernel_cpu_notification_batch_end(&notifications);
+release:
+    if (pin.registration) kernel_mm_unpin_user_page(&pin);
+    while (moved--) {
+        struct kernel_futex_key retired = keys[0];
+        futex_key_release(&retired);
+    }
+    futex_key_release(&keys[1]);
+    futex_key_release(&keys[0]);
+    return result;
 }
 
 int64_t kernel_futex(struct kernel_task *task, uint64_t address,
@@ -326,8 +555,6 @@ int64_t kernel_futex(struct kernel_task *task, uint64_t address,
     uint32_t command = operation & ~(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
     uint64_t deadline_ns = 0U;
     int64_t result;
-    size_t copied = 0U;
-    enum kernel_uaccess_status access;
 
     *status = KERNEL_SCHEDULER_STATUS_OK;
     if (task != kernel_cpu_current()->current || arch_interrupt_is_enabled()) {
@@ -344,34 +571,14 @@ int64_t kernel_futex(struct kernel_task *task, uint64_t address,
         return -KERNEL_ENOSYS;
     if ((command == 0U || command == FUTEX_WAIT_BITSET) &&
         timeout_or_count != 0U) {
-        struct { int64_t seconds, nanoseconds; } duration;
-        uint64_t now;
-        __uint128_t nanoseconds;
-
-        access = kernel_copy_from_user(&task->mm, &duration,
-                                        timeout_or_count, sizeof(duration),
-                                        &copied);
-        if (access != KERNEL_UACCESS_STATUS_OK &&
-            access != KERNEL_UACCESS_STATUS_FAULT) {
-            *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-            return 0;
-        }
-        if (access != KERNEL_UACCESS_STATUS_OK || copied != sizeof(duration))
-            return -KERNEL_EFAULT;
-        if (duration.seconds < 0 || duration.nanoseconds < 0 ||
-            duration.nanoseconds >= 1000000000) return -KERNEL_EINVAL;
-        nanoseconds = (__uint128_t)(uint64_t)duration.seconds * 1000000000U +
-                (uint64_t)duration.nanoseconds;
-        if (nanoseconds > INT64_MAX) nanoseconds = INT64_MAX;
-        if (command == FUTEX_WAIT_BITSET) {
-            /* Keep the original wall deadline for clock changes and restart. */
-            deadline_ns = (uint64_t)nanoseconds;
-        } else {
-            now = kernel_time_monotonic_ns();
+        result = futex_read_timeout(task, timeout_or_count, &deadline_ns, status);
+        if (result || *status) return result;
+        if (command == 0U) {
+            uint64_t now = kernel_time_monotonic_ns();
             deadline_ns = now >= INT64_MAX ||
-                          nanoseconds > (uint64_t)INT64_MAX - now
+                          deadline_ns > (uint64_t)INT64_MAX - now
                               ? INT64_MAX
-                              : now + (uint64_t)nanoseconds;
+                              : now + deadline_ns;
         }
     }
     if ((operation & FUTEX_CLOCK_REALTIME) != 0U &&
@@ -385,64 +592,102 @@ int64_t kernel_futex(struct kernel_task *task, uint64_t address,
     if ((address & 3U) != 0U) return -KERNEL_EINVAL;
     if (kernel_user_range_check(address, sizeof(uint32_t)) != KERNEL_UACCESS_STATUS_OK)
         return -KERNEL_EFAULT;
-    if (command == 1U || requeue || command == 5U || command == FUTEX_WAKE_BITSET) {
-        uint64_t addresses[2] = {address, address2};
-        unsigned count = requeue || command == 5U ? 2 : 1;
-        struct kernel_futex_key keys[2];
-        struct kernel_mm_user_pin pin = {0};
-        struct kernel_lock_guard guards[2] = {0};
-        unsigned resolved[2];
-        uint32_t pin_access = command == 4U ? KERNEL_MM_READ :
-                              command == 5U ? KERNEL_MM_WRITE : 0;
-        /* private key不访问映射；未知op先报ENOSYS，不用无关fault覆盖它。 */
-        if (command == 5U && ((bitset >> 28) & 7U) > 4U && (operation & FUTEX_PRIVATE))
-            pin_access = 0;
-        unsigned pin_index = command == 5U ? 1 : 0;
-        result = futex_prepare(task, addresses, count, operation, pin_index,
-                                pin_access, keys, &pin, status);
-        if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
-        futex_lock_buckets(keys, count, resolved, guards);
-        struct kernel_cpu_notification_batch notifications;
-        kernel_cpu_notification_batch_begin(&notifications);
-        uint32_t moved = 0;
-        uint32_t *word = pin_access ? (uint32_t *)((unsigned char *)pin.page +
-                                     (addresses[pin_index] & BOAROS_PAGE_MASK)) : 0;
-        if (command == 4U && __atomic_load_n(word, __ATOMIC_ACQUIRE) != bitset)
-            result = -KERNEL_EAGAIN;
-        else if (command == 5U) {
-            int comparison = ((bitset >> 28) & 7U) > 4U ? -KERNEL_ENOSYS :
-                             futex_atomic_op(word, bitset);
-            if (comparison < 0) result = comparison;
-            else {
-                result = futex_wake(&keys[0], futex_wake_count(value), 0, 0,
-                                    FUTEX_BITSET_MATCH_ANY, 0, resolved[0], 0);
-                if (result>=0 && comparison) {
-                    int64_t second=futex_wake(&keys[1],futex_wake_count(second_count),
-                        0,0,FUTEX_BITSET_MATCH_ANY,0,resolved[1],0);
-                    result=second<0?second:result+second;
-                }
-            }
-        } else result = futex_wake(&keys[0], requeue ? value : futex_wake_count(value),
-            requeue ? second_count : 0, requeue ? &keys[1] : 0,
-            command == FUTEX_WAKE_BITSET ? bitset : FUTEX_BITSET_MATCH_ANY, &moved,
-            resolved[0], requeue ? resolved[1] : 0);
-        futex_unlock_buckets(guards);
-        /* READY已发布；归还全部桶资格后再发IPI，远端不必等发送者退出SBI。 */
-        kernel_cpu_notification_batch_end(&notifications);
-        if (pin_access) kernel_mm_unpin_user_page(&pin);
-        while (moved--) {
-            struct kernel_futex_key retired = keys[0];
-            futex_key_release(&retired);
-        }
-        if (count == 2) futex_key_release(&keys[1]);
-        futex_key_release(&keys[0]);
-        return result;
-    }
-    return futex_wait_until(task, address, operation, value,
+    if (command == 1U || command == FUTEX_WAKE_BITSET)
+        return futex_wake_word(task, address, operation, futex_wake_count(value),
+            command == FUTEX_WAKE_BITSET ? bitset : FUTEX_BITSET_MATCH_ANY, status);
+    if (requeue || command == 5U)
+        return futex_update_pair(task, address, address2, operation, command,
+                                 value, second_count, bitset, status);
+    return futex_wait_until(task, address, operation, value, 1,
                             timeout_or_count != 0U, deadline_ns,
                             command == FUTEX_WAIT_BITSET
                                 ? bitset : FUTEX_BITSET_MATCH_ANY,
                             status);
+}
+
+static inline uint32_t futex2_operation(uint32_t flags)
+{
+    /* No per-VMA policy is installed on BoarOS's single memory node.
+     * MPOL alone keeps the default key, just as Linux without a VMA policy. */
+    return (flags & FUTEX_PRIVATE) | ((flags & FUTEX2_NUMA) ? FUTEX_NUMA_KEY : 0);
+}
+
+static int64_t futex2_requeue(struct kernel_task *task, const uint64_t *args,
+    enum kernel_scheduler_status *status)
+{
+    if (!args[0] || (uint32_t)args[1]) return -KERNEL_EINVAL;
+    struct futex_waitv_user source, target;
+    if (sizeof(source) + sizeof(target) <= BOAROS_PAGE_SIZE - (args[0] & BOAROS_PAGE_MASK)) {
+        struct futex_waitv_user pair[2];
+        size_t copied;
+        if (kernel_copy_from_user(&task->mm, pair, args[0], sizeof(pair), &copied) ||
+            copied != sizeof(pair)) return -KERNEL_EFAULT;
+        source = pair[0];
+        target = pair[1];
+        int error = futex2_validate_waiter(&source);
+        if (!error) error = futex2_validate_waiter(&target);
+        if (error) return error;
+    } else {
+        /* Preserve the order of validation and faults when the pair spans pages. */
+        int error = futex2_read_waiter(task, args[0], &source);
+        if (error) return error;
+        error = futex2_read_waiter(task, args[0] + sizeof(source), &target);
+        if (error) return error;
+    }
+    if (source.flags != target.flags) return -KERNEL_EINVAL;
+    if ((int32_t)args[2] < 0 || (int32_t)args[3] < 0) return -KERNEL_EINVAL;
+
+    return futex_update_pair(task, source.address, target.address, futex2_operation(source.flags),
+        4U, (uint32_t)args[2], (uint32_t)args[3], (uint32_t)source.value, status);
+}
+
+int64_t kernel_futex2(struct kernel_task *task, const struct kernel_syscall_request *request,
+    enum kernel_scheduler_status *status)
+{
+    *status = KERNEL_SCHEDULER_STATUS_OK;
+    if (task != kernel_cpu_current()->current || arch_interrupt_is_enabled()) {
+        *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+        return 0;
+    }
+
+    const uint64_t *args = request->arguments;
+    if (request->number == LINUX_SYSCALL_FUTEX_REQUEUE)
+        return futex2_requeue(task, args, status);
+
+    int wait = request->number == LINUX_SYSCALL_FUTEX_WAIT;
+    uint64_t mask = args[wait ? 2 : 1];
+    uint32_t flags = (uint32_t)args[3];
+    int error = futex2_validate_flags(flags, mask);
+    if (error) return error;
+    if (wait && args[1] > UINT32_MAX) return -KERNEL_EINVAL;
+    uint32_t operation = futex2_operation(flags);
+    uint64_t address = args[0];
+    if (!wait) {
+        if (!mask) return -KERNEL_EINVAL;
+        uint32_t count = (uint32_t)args[2];
+        return futex_wake_word(task, address, operation,
+            count ? futex_wake_count(count) : 0, (uint32_t)mask, status);
+    }
+
+    uint64_t timeout = args[4];
+    uint64_t deadline_ns = 0;
+    int32_t clock = (int32_t)args[5];
+    if (timeout) {
+        if (clock != 0 && clock != 1) return -KERNEL_EINVAL;
+        int64_t result = futex_read_timeout(task, timeout, &deadline_ns, status);
+        if (result || *status) return result;
+    }
+
+    if (!mask) return -KERNEL_EINVAL;
+    if (!(operation & FUTEX_NUMA_KEY)) {
+        if (address & 3U) return -KERNEL_EINVAL;
+        if (kernel_user_range_check(address, sizeof(uint32_t)) != KERNEL_UACCESS_STATUS_OK)
+            return -KERNEL_EFAULT;
+    }
+
+    if (timeout && clock == 0) operation |= FUTEX_CLOCK_REALTIME;
+    return futex_wait_until(task, address, operation, (uint32_t)args[1], 0,
+        timeout != 0, deadline_ns, (uint32_t)mask, status);
 }
 
 int64_t kernel_futex_restart_timed(
@@ -466,7 +711,7 @@ int64_t kernel_futex_restart_timed(
         *status = KERNEL_SCHEDULER_STATUS_INVALID_STATE;
         return 0;
     }
-    return futex_wait_until(task, address, operation, value, 1,
+    return futex_wait_until(task, address, operation, value, 1, 1,
                             deadline_ns, bitset, status);
 }
 
