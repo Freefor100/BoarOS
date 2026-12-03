@@ -10,6 +10,7 @@
 #include <kernel/ipc_namespace.h>
 #include <kernel/uts.h>
 #include <kernel/proc_task.h>
+#include <kernel/perf_metadata.h>
 #include <kernel/posix_timer.h>
 #include <kernel/credentials.h>
 #include <kernel/keys.h>
@@ -1176,7 +1177,7 @@ enum kernel_scheduler_status arch_process_clone_current(
     }
     struct kernel_pid *trace_child __attribute__((cleanup(kernel_task_identity_end))) = NULL;
     unsigned trace_event=0;
-    int rejected;
+    int rejected,perf_fork=0;
     for (;;) {
         /* A CLONE_FILES child can inspect the descriptor as soon as queued.
          * File-table rank precedes the scheduler rank. */
@@ -1255,7 +1256,8 @@ enum kernel_scheduler_status arch_process_clone_current(
         }
         if(!thread_clone && child->limits->values[KERNEL_RLIMIT_CPU].current!=KERNEL_RLIM_INFINITY)
             scheduler_cpu_timer_update_locked(child,0);
-        if (flags & LINUX_CLONE_PARENT_SETTID) {
+        perf_fork=kernel_bpf_events_active(KERNEL_PERF_TASK)!=0;
+        if ((flags & LINUX_CLONE_PARENT_SETTID) || perf_fork) {
             /* The user store may fault or sleep. PID, pidfd and group links
              * commit together; only this caller can first enqueue a NEW child. */
             child->state = KERNEL_THREAD_STATE_NEW;
@@ -1270,9 +1272,13 @@ enum kernel_scheduler_status arch_process_clone_current(
         (void)kernel_mm_remove_user(&child->mm);
         return finish_clone_failure(child, rejected, linux_result, KERNEL_SCHEDULER_STATUS_OK);
     }
-    if (flags & LINUX_CLONE_PARENT_SETTID) {
-        size_t copied;
-        (void)kernel_copy_to_user(&parent->mm, parent_tid, &parent_visible_tid, sizeof(parent_visible_tid), &copied);
+    if (__builtin_expect(perf_fork,0))kernel_perf_task_event(1,child,parent);
+    if ((flags & LINUX_CLONE_PARENT_SETTID) || perf_fork) {
+        if (flags & LINUX_CLONE_PARENT_SETTID) {
+            size_t copied;
+            (void)kernel_copy_to_user(&parent->mm, parent_tid, &parent_visible_tid,
+                sizeof(parent_visible_tid), &copied);
+        }
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         if (child->state != KERNEL_THREAD_STATE_NEW) __builtin_trap();
         scheduler_change_load_state(child, KERNEL_THREAD_STATE_READY);
@@ -2984,6 +2990,11 @@ static void kernel_thread_finish(
     if (current->arch.user_mode) ptrace_begin_exit(current,user_wait_status(completion));
     current->rseq = (struct kernel_rseq){0};
     process_begin_exit(current, completion);
+    uint32_t perf=kernel_bpf_events_active(KERNEL_PERF_TASK|KERNEL_PERF_TRACKED_TASK);
+    if (__builtin_expect(perf,0) && current->arch.user_mode) {
+        if (perf&KERNEL_PERF_TASK)kernel_perf_task_event(0,current,NULL);
+        if (perf&KERNEL_PERF_TRACKED_TASK)kernel_perf_retire_task(current);
+    }
     /* Undo is visible before publishing exit or waking a child-TID joiner. */
     if (current->arch.user_mode) kernel_sem_exit(current);
     if (current->arch.user_mode) kernel_signal_task_exit(current);

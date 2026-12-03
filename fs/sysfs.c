@@ -68,6 +68,7 @@ static int huge_store(struct kernel_heap *heap,const char *data,size_t length)
 }
 
 enum {
+    SYSFS_ROOT=1,SYSFS_DEVICES=2,
     SYSFS_BLOCK=16,SYSFS_DEV=17,SYSFS_DEV_BLOCK=18,SYSFS_CLASS=19,SYSFS_CLASS_BLOCK=20,
 };
 enum sysfs_block_kind {
@@ -77,6 +78,27 @@ enum sysfs_block_kind {
 };
 #define SYS_KIND_BITS 5U
 #define SYS_KIND_MASK ((1U<<SYS_KIND_BITS)-1U)
+/* The last kind identifies software PMU nodes instead of block generations. */
+#define SYS_PMU_INODE(index) (BPF_METADATA_DYNAMIC|((uint64_t)(index)<<SYS_KIND_BITS)|SYS_KIND_MASK)
+enum sysfs_pmu_index {
+    SYS_PMU_BUS, SYS_PMU_SOURCE, SYS_PMU_DEVICES, SYS_PMU_LINK,
+    SYS_PMU_SOFTWARE, SYS_PMU_TYPE,
+};
+static const struct sysfs_pmu_entry {
+    uint64_t parent;
+    uint32_t mode;
+    const char *name;
+    const char *text;
+} pmu_entries[] = {
+    [SYS_PMU_BUS] = {SYSFS_ROOT, KERNEL_VFS_S_IFDIR|0555, "bus", NULL},
+    [SYS_PMU_SOURCE] = {SYS_PMU_INODE(SYS_PMU_BUS), KERNEL_VFS_S_IFDIR|0555, "event_source", NULL},
+    [SYS_PMU_DEVICES] = {SYS_PMU_INODE(SYS_PMU_SOURCE), KERNEL_VFS_S_IFDIR|0555, "devices", NULL},
+    [SYS_PMU_LINK] = {SYS_PMU_INODE(SYS_PMU_DEVICES), KERNEL_VFS_S_IFLNK|0777,
+        "software", "../../../devices/software"},
+    [SYS_PMU_SOFTWARE] = {SYSFS_DEVICES, KERNEL_VFS_S_IFDIR|0555, "software", NULL},
+    [SYS_PMU_TYPE] = {SYS_PMU_INODE(SYS_PMU_SOFTWARE), KERNEL_VFS_S_IFREG|0444, "type", "1\n"},
+};
+
 struct sysfs_block_entry {
     const char *name;
     enum sysfs_block_kind kind;
@@ -99,6 +121,35 @@ static uint64_t sys_block_inode(uint64_t generation,enum sysfs_block_kind kind)
 static uint64_t sys_generation(uint64_t inode)
 {
     return (inode&~BPF_METADATA_DYNAMIC)>>SYS_KIND_BITS;
+}
+
+static const struct sysfs_pmu_entry *sys_pmu_metadata(uint64_t inode)
+{
+    uint64_t index=sys_generation(inode);
+    return index<sizeof(pmu_entries)/sizeof(*pmu_entries)?&pmu_entries[index]:NULL;
+}
+
+static bool sys_pmu_inode(uint64_t inode)
+{
+    return (inode&(BPF_METADATA_DYNAMIC|SYS_KIND_MASK))==(BPF_METADATA_DYNAMIC|SYS_KIND_MASK);
+}
+
+static int sys_pmu_lookup(uint64_t parent,const char *name,size_t length,uint64_t *inode,uint32_t *mode)
+{
+    if (sys_pmu_inode(parent)) {
+        const struct sysfs_pmu_entry *directory=sys_pmu_metadata(parent);
+        if (!directory) return -KERNEL_ENOENT;
+        if ((directory->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) return -KERNEL_ENOTDIR;
+    }
+    for (unsigned i=0;i<sizeof(pmu_entries)/sizeof(*pmu_entries);i++) {
+        const struct sysfs_pmu_entry *entry=&pmu_entries[i];
+        if (entry->parent==parent && strlen(entry->name)==length && !memcmp(entry->name,name,length)) {
+            *inode=SYS_PMU_INODE(i);
+            *mode=entry->mode;
+            return 0;
+        }
+    }
+    return -KERNEL_ENOENT;
 }
 
 static uint32_t sys_kind_mode(enum sysfs_block_kind kind)
@@ -146,6 +197,8 @@ static bool present(const struct sysfs_block_entry *entry,const struct kernel_bl
 
 static int sys_lookup(uint64_t parent,const char *name,size_t length,uint64_t *inode,uint32_t *mode)
 {
+    if (parent==SYSFS_ROOT || parent==SYSFS_DEVICES || sys_pmu_inode(parent))
+        return sys_pmu_lookup(parent,name,length,inode,mode);
     struct kernel_block_identity_snapshot device;
     enum sysfs_block_kind kind=SYS_DISK;
     if (parent==SYSFS_DEV_BLOCK) {
@@ -194,9 +247,33 @@ static int emit_entry(uint64_t cookie,uint64_t node,uint32_t mode,const char *te
     return 1;
 }
 
+static int sys_pmu_entry(uint64_t directory,uint64_t position,uint64_t *next,uint64_t *inode,
+    uint8_t *type,char *name,size_t size)
+{
+    if (sys_pmu_inode(directory)) {
+        const struct sysfs_pmu_entry *parent=sys_pmu_metadata(directory);
+        if (!parent) return -KERNEL_ENOENT;
+        if ((parent->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) return -KERNEL_ENOTDIR;
+        if (position<2)
+            return emit_entry(position+1,position?parent->parent:directory,KERNEL_VFS_S_IFDIR,
+                position?"..":".",position+1,next,inode,type,name,size);
+    }
+    for (unsigned i=0;i<sizeof(pmu_entries)/sizeof(*pmu_entries);i++) {
+        const struct sysfs_pmu_entry *entry=&pmu_entries[i];
+        /* Root and devices enumerate built-in entries before the PMU children. */
+        uint64_t cookie=(UINT64_C(1)<<32)+i;
+        if (entry->parent==directory && position<=cookie)
+            return emit_entry(cookie+1,SYS_PMU_INODE(i),entry->mode,entry->name,strlen(entry->name),
+                next,inode,type,name,size);
+    }
+    return 0;
+}
+
 static int sys_entry(uint64_t directory,uint64_t position,uint64_t *next,uint64_t *inode,
     uint8_t *type,char *name,size_t size)
 {
+    if (directory==SYSFS_ROOT || directory==SYSFS_DEVICES || sys_pmu_inode(directory))
+        return sys_pmu_entry(directory,position,next,inode,type,name,size);
     uint64_t generation=0;
     bool whole_disk=directory==SYSFS_BLOCK;
     enum sysfs_block_kind entry_kind=directory==SYSFS_DEV_BLOCK?SYS_DEV_LINK:
@@ -254,10 +331,17 @@ static int sys_entry(uint64_t directory,uint64_t position,uint64_t *next,uint64_
 
 static int sys_stat(uint64_t inode,struct kernel_vfs_stat *stat)
 {
-    struct kernel_block_identity_snapshot device;
-    int error=kernel_block_identity_get(sys_generation(inode),&device);
-    if (error) return error;
-    uint32_t mode=sys_kind_mode(inode&SYS_KIND_MASK);
+    uint32_t mode;
+    if (sys_pmu_inode(inode)) {
+        const struct sysfs_pmu_entry *entry=sys_pmu_metadata(inode);
+        if (!entry) return -KERNEL_ENOENT;
+        mode=entry->mode;
+    } else {
+        struct kernel_block_identity_snapshot device;
+        int error=kernel_block_identity_get(sys_generation(inode),&device);
+        if (error) return error;
+        mode=sys_kind_mode(inode&SYS_KIND_MASK);
+    }
     unsigned type=mode&KERNEL_VFS_S_IFMT;
     *stat=(struct kernel_vfs_stat){.ino=inode,.mode=mode,.blksize=BOAROS_PAGE_SIZE,
         .nlink=type==KERNEL_VFS_S_IFDIR?2:1,.size=type==KERNEL_VFS_S_IFREG?BOAROS_PAGE_SIZE:0};
@@ -266,6 +350,15 @@ static int sys_stat(uint64_t inode,struct kernel_vfs_stat *stat)
 
 static int sys_readlink(uint64_t inode,char *user,size_t capacity,size_t *length)
 {
+    if (sys_pmu_inode(inode)) {
+        const struct sysfs_pmu_entry *entry=sys_pmu_metadata(inode);
+        if (!entry) return -KERNEL_ENOENT;
+        if ((entry->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFLNK) return -KERNEL_EINVAL;
+        size_t size=strlen(entry->text);
+        *length=size<capacity?size:capacity;
+        memcpy(user,entry->text,*length);
+        return 0;
+    }
     struct kernel_block_identity_snapshot disk;
     int error=kernel_block_identity_get(sys_generation(inode),&disk);
     if (error) return error;
@@ -287,6 +380,15 @@ static int sys_readlink(uint64_t inode,char *user,size_t capacity,size_t *length
 
 static int sys_snapshot(uint64_t inode,struct kernel_heap *heap,char **out,size_t *length)
 {
+    if (sys_pmu_inode(inode)) {
+        const struct sysfs_pmu_entry *entry=sys_pmu_metadata(inode);
+        if (!entry) return -KERNEL_ENOENT;
+        if ((entry->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG) return -KERNEL_EINVAL;
+        *length=strlen(entry->text);
+        if (kernel_heap_allocate(heap,*length,(void **)out)) return -KERNEL_ENOMEM;
+        memcpy(*out,entry->text,*length);
+        return 0;
+    }
     struct kernel_block_identity_snapshot disk;
     int error=kernel_block_identity_get(sys_generation(inode),&disk);
     if (error) return error;
@@ -322,13 +424,12 @@ static int sys_snapshot(uint64_t inode,struct kernel_heap *heap,char **out,size_
     return 0;
 }
 
-static const struct bpf_fs_dynamic sys_blocks={
+static const struct bpf_fs_dynamic sys_dynamic={
     .lookup=sys_lookup,.entry=sys_entry,.stat=sys_stat,.snapshot=sys_snapshot,.readlink=sys_readlink,
 };
 
 int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs_mount **out)
 {
-    int result=kernel_bpf_initialize(heap);if(result)return result;
     char possible[32],online[BOAROS_MAX_CPUS*12+2];char *p=number(possible,0),*o=online;
     unsigned count=kernel_cpu_get_boot_count();
     if(count>1){*p++='-';p=number(p,count-1);}*p++='\n';
@@ -346,12 +447,12 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
     char *huge_end=number(huge_name+sizeof("hugepages-")-1,ARCH_MMU_HUGE_SIZE/1024);
     memcpy(huge_end,"kB",sizeof("kB"));
     enum { SYSFS_MM_INODE=13, SYSFS_HUGEPAGES_INODE, SYSFS_HUGE_SIZE_INODE };
-#define DIR(p,n) {p,n,0,0,KERNEL_VFS_S_IFDIR|0555}
-#define FILE(p,n,d,s) {p,n,d,s,KERNEL_VFS_S_IFREG|0444}
+#define DIR(p,n) {p,n,0,0,KERNEL_VFS_S_IFDIR|0555,0}
+#define FILE(p,n,d,s) {p,n,d,s,KERNEL_VFS_S_IFREG|0444,0}
     const struct bpf_fs_entry entries[]={
-        DIR(1,"devices"),DIR(2,"system"),DIR(3,"cpu"),
+        DIR(SYSFS_ROOT,"devices"),DIR(SYSFS_DEVICES,"system"),DIR(3,"cpu"),
         FILE(4,"possible",possible,(size_t)(p-possible)),FILE(4,"online",online,(size_t)(o-online)),
-        DIR(1,"kernel"),DIR(7,"btf"),{8,"vmlinux",btf,size,KERNEL_VFS_S_IFREG|0444},
+        DIR(1,"kernel"),DIR(7,"btf"),{8,"vmlinux",btf,size,KERNEL_VFS_S_IFREG|0444,1},
         DIR(1,"fs"),DIR(10,"bpf"),DIR(7,"tracing"),
         DIR(7,"mm"),DIR(SYSFS_MM_INODE,"hugepages"),DIR(SYSFS_HUGEPAGES_INODE,huge_name),
         DIR(1,"block"),DIR(1,"dev"),DIR(SYSFS_DEV,"block"),DIR(1,"class"),
@@ -368,5 +469,5 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
 #undef FILE
     size_t base_count=sizeof(entries)/sizeof(entries[0]);
     return bpf_metadata_mount_dynamic(heap,flags,0x62656572,entries,base_count,
-        attributes,sizeof(attributes)/sizeof(attributes[0]),&sys_blocks,out);
+        attributes,sizeof(attributes)/sizeof(attributes[0]),&sys_dynamic,out);
 }

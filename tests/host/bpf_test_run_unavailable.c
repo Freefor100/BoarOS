@@ -3,6 +3,10 @@
 #define EXCLUDED(name) void name(void) { __builtin_trap(); }
 char __kernel_start[1],__kernel_end[1];
 EXCLUDED(bpf_map_borrow_begin)
+EXCLUDED(bpf_array_slot_get)
+EXCLUDED(bpf_map_stack_id)
+EXCLUDED(bpf_program_array_type)
+EXCLUDED(bpf_perf_output)
 EXCLUDED(bpf_map_borrow_end)
 EXCLUDED(bpf_map_delete)
 EXCLUDED(bpf_map_lookup_borrowed)

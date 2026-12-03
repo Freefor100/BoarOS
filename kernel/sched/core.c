@@ -573,6 +573,8 @@ enum kernel_scheduler_status scheduler_switch_claimed(
     struct kernel_task *previous, struct kernel_task *next)
 {
     kernel_assert_can_block();
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    if(__builtin_expect(cpu->bpf_trace_pending,0))kernel_bpf_trace_drain(cpu);
     if(__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SCHED_SWITCH),0))
         kernel_bpf_sched_switch(previous,next);
     enum kernel_scheduler_status status = activate_thread_address_space(next);
@@ -1589,10 +1591,14 @@ enum kernel_scheduler_status kernel_scheduler_on_tick(uint64_t elapsed_ticks)
 
 enum kernel_scheduler_status kernel_scheduler_yield_current(void)
 {
-    kernel_assert_can_block();
+    int interrupts_enabled = arch_interrupt_is_enabled();
+    if (interrupts_enabled)
+        kernel_assert_can_block();
+    else
+        kernel_assert_can_block_local();
     if (scheduler.initialized != KERNEL_SCHEDULER_INITIALIZED)
         return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
-    if (arch_interrupt_is_enabled()) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    if (interrupts_enabled) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     if (scheduler_failure() != KERNEL_SCHEDULER_STATUS_OK) return scheduler_failure();
     enum kernel_scheduler_status status = check_running_on_cpu(kernel_cpu_current());
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;

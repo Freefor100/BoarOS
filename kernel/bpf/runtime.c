@@ -8,6 +8,7 @@
 #include <kernel/task_state.h>
 #include <kernel/time.h>
 #include <kernel/trace_events.h>
+#include <kernel/uaccess.h>
 #include <arch/task.h>
 #include <string.h>
 
@@ -18,11 +19,15 @@ struct execution {
     struct kernel_bpf_program *program;
     struct kernel_task *task;
     const struct kernel_bpf_packet *packet;
+    const struct arch_trap_frame *user_frame;
     void *context;
     uintptr_t registers;
     size_t registers_size;
     uint64_t cookie;
     uint32_t context_size,busy;
+    uint64_t reservations_in_use;
+    unsigned tail_count;
+    struct kernel_bpf_program *tail_target;
     struct run_reservation reservations[64];
     unsigned char arena[];
 };
@@ -96,6 +101,12 @@ static int context_access(void *opaque,int32_t offset,uint32_t size,int write,
         if(end>p->max_context_size)p->max_context_size=end;
         return 0;
     }
+    if(p->type==BPF_PERF_EVENT){
+        if(write || offset<0 || (size!=1 && size!=2 && size!=4 && size!=8) ||
+            (uint32_t)offset%size || (uint32_t)offset>sizeof(struct bpf_perf_context)-size)
+            return -KERNEL_EACCES;
+        return 0;
+    }
     /* SOCKET_FILTER has no direct data/data_end access. Its cb fields are
      * private to this packet invocation; other supported metadata is read-only. */
     if(offset<0 || size!=4 || offset%4 || offset>68 || (write && (offset<48 || offset>=68)))
@@ -111,6 +122,10 @@ static int helper_prototype(void *opaque,uint32_t id,struct kernel_bpf_vm_helper
 {
     struct kernel_bpf_program *p=opaque;*h=(struct kernel_bpf_vm_helper){0};
     switch(id){
+    case 12:
+        h->map_arg=2;h->map_types=UINT64_C(1)<<BPF_STORAGE_PROG_ARRAY;
+        h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);h->args[1]=ARG(KERNEL_BPF_ARG_MAP);
+        h->args[2]=ARG(KERNEL_BPF_ARG_SCALAR);return 0;
     case 1:case 2:case 3:
         h->map_arg=1;h->map_types=DATA_MAPS;h->args[0]=ARG(KERNEL_BPF_ARG_MAP);
         h->args[1]=ARG(KERNEL_BPF_ARG_MAP_KEY);
@@ -127,6 +142,24 @@ static int helper_prototype(void *opaque,uint32_t id,struct kernel_bpf_vm_helper
         if(p->type!=BPF_SOCKET_FILTER)return -KERNEL_EACCES;
         h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);h->args[1]=ARG(KERNEL_BPF_ARG_SCALAR);
         h->args[2]=SIZED(KERNEL_BPF_ARG_MEM_WRITE,4);h->args[3]=ARG(KERNEL_BPF_ARG_CONST);return 0;
+    case 27:
+        if(p->type!=BPF_RAW_TRACEPOINT && p->type!=BPF_TRACEPOINT && p->type!=BPF_PERF_EVENT)
+            return -KERNEL_EACCES;
+        h->map_arg=2;h->map_types=UINT64_C(1)<<BPF_STORAGE_STACK_TRACE;
+        h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);h->args[1]=ARG(KERNEL_BPF_ARG_MAP);
+        h->args[2]=ARG(KERNEL_BPF_ARG_SCALAR);return 0;
+    case 25:
+        if(!p->gpl || p->type==BPF_SOCKET_FILTER)return -KERNEL_EACCES;
+        h->map_arg=2;h->map_types=UINT64_C(1)<<BPF_STORAGE_PERF_EVENT_ARRAY;
+        h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);h->args[1]=ARG(KERNEL_BPF_ARG_MAP);
+        h->args[2]=ARG(KERNEL_BPF_ARG_SCALAR);
+        h->args[3]=SIZED(KERNEL_BPF_ARG_MEM_READ,5);h->args[4]=ARG(KERNEL_BPF_ARG_CONST);
+        return 0;
+    case 67:
+        if(p->type!=BPF_RAW_TRACEPOINT && p->type!=BPF_TRACEPOINT && p->type!=BPF_PERF_EVENT)
+            return -KERNEL_EACCES;
+        h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);h->args[1]=SIZED(KERNEL_BPF_ARG_MEM_WRITE,3);
+        h->args[2]=ARG(KERNEL_BPF_ARG_CONST);h->args[3]=ARG(KERNEL_BPF_ARG_SCALAR);return 0;
     case 4:case 112:case 113:case 114:case 115:
         if(p->type==BPF_SOCKET_FILTER || !p->gpl)return -KERNEL_EACCES;
         h->args[0]=SIZED(KERNEL_BPF_ARG_MEM_WRITE,2);h->args[1]=ARG(KERNEL_BPF_ARG_CONST);
@@ -171,22 +204,47 @@ int bpf_program_trace_context(struct kernel_bpf_program *p,uint32_t event)
 }
 int bpf_runtime_prepare(struct kernel_bpf_program *p)
 {
-    uint32_t arena=0;int reserve=0;
-    for(uint32_t pc=0;pc<p->count;pc++)if(p->instructions[pc].code==0x85 &&
-        !p->instructions[pc].src_reg && p->instructions[pc].imm==131)reserve=1;
-    if(reserve)for(uint32_t i=0;i<p->map_count;i++){
+    uint32_t arena=0;int reserve=0,stack_id=0;
+    for(uint32_t pc=0;pc<p->count;pc++){
+        const struct kernel_bpf_insn *insn=&p->instructions[pc];
+        if(insn->code!=0x85 || insn->src_reg)continue;
+        reserve|=insn->imm==131;
+        stack_id|=insn->imm==27;
+    }
+    for(uint32_t i=0;i<p->map_count;i++){
         const struct bpf_map_spec *spec=bpf_map_spec(p->maps[i]->storage);
-        if(spec->type==BPF_STORAGE_RINGBUF && arena<spec->max_entries)arena=spec->max_entries;
+        if(reserve && spec->type==BPF_STORAGE_RINGBUF && arena<spec->max_entries)
+            arena=spec->max_entries;
+        if(bpf_map_type_retires_values(spec->type))p->borrowed_map_count++;
+    }
+    if(p->borrowed_map_count){
+        if(kernel_heap_allocate(p->object.heap,p->borrowed_map_count*sizeof(*p->borrowed_maps),
+            (void **)&p->borrowed_maps))return -KERNEL_ENOMEM;
+        unsigned next=0;
+        for(uint32_t i=0;i<p->map_count;i++){
+            struct bpf_map *map=p->maps[i]->storage;
+            if(bpf_map_type_retires_values(bpf_map_spec(map)->type))
+                p->borrowed_maps[next++]=map;
+        }
     }
     p->execution_cpus=kernel_cpu_get_boot_count();p->arena_size=arena;
-    p->execution_stride=(sizeof(struct execution)+(size_t)arena+15)&~(size_t)15;
+    p->execution_stride=(sizeof(struct execution)+(size_t)arena+
+        (stack_id?BPF_STACK_DEPTH_MAX*sizeof(uint64_t):0)+15)&~(size_t)15;
     if(!p->execution_cpus || p->execution_stride>SIZE_MAX/p->execution_cpus)return -KERNEL_ENOMEM;
     if(kernel_heap_allocate_zeroed(p->object.heap,p->execution_cpus,p->execution_stride,&p->execution))
         return -KERNEL_ENOMEM;
+    for(uint32_t i=0;i<p->map_count;i++){
+        struct bpf_map_object *map=p->maps[i];
+        if(bpf_map_spec(map->storage)->type==BPF_STORAGE_PROG_ARRAY){
+            int error=bpf_program_array_type(map,p->type);
+            if(error)return error;
+        }
+    }
     p->prepared=1;return 0;
 }
 void bpf_runtime_release(struct kernel_bpf_program *p)
 {
+    if(p->borrowed_maps)kernel_heap_release(p->object.heap,p->borrowed_maps);
     if(p->execution){
         for(unsigned i=0;i<p->execution_cpus;i++)
             if(((struct execution *)((char *)p->execution+i*p->execution_stride))->busy)__builtin_trap();
@@ -254,13 +312,51 @@ static unsigned current_cpu(void)
     return 0;
 #endif
 }
+static uint32_t walk_user_stack(struct kernel_task *task,const struct arch_trap_frame *frame,
+    void *output,uint32_t capacity,unsigned skip)
+{
+#if defined(__riscv) || defined(__loongarch__)
+    if(!capacity || !frame || !task)return 0;
+    struct kernel_mm *mm;
+    if(kernel_task_mm_borrow_mutable(task,&mm))return 0;
+    uint64_t pc=arch_frame_pc(frame),fp,sp,first_return=0;
+#if defined(__loongarch__)
+    fp=frame->regs[22];sp=frame->regs[3];
+    const uint64_t alignment=15;
+#else
+    fp=frame->s0;sp=frame->sp;first_return=frame->ra;
+    const uint64_t alignment=7;
+#endif
+    uint32_t written=0;
+    while(pc && written<capacity){
+        if(skip)skip--;
+        else {
+            memcpy((unsigned char *)output+written*sizeof(pc),&pc,sizeof(pc));
+            written++;
+        }
+        uint64_t record[2];
+        if((fp&alignment) || fp<sizeof(record) || fp<sp || fp==0 ||
+            kernel_copy_from_user_nofault(mm,record,fp-sizeof(record),sizeof(record))!=sizeof(record))
+            break;
+        pc=first_return?first_return:record[1];
+        first_return=0;
+        sp=fp;
+        fp=record[0]>fp?record[0]:0;
+    }
+    return written;
+#else
+    (void)task;(void)frame;(void)output;(void)capacity;(void)skip;
+    return 0;
+#endif
+}
 static uint64_t reserve_record(struct execution *e,struct bpf_map *map,uint32_t size,uint64_t flags)
 {
-    unsigned slot=64;uint32_t at=0,extent=(size+7U)&~7U;
+    uint32_t at=0,extent=(size+7U)&~7U;
     if(size>UINT32_MAX-7U || extent>e->program->arena_size)return 0;
     if(!extent)extent=8;
-    for(unsigned i=0;i<64;i++)if(!e->reservations[i].active){slot=i;break;}
-    if(slot==64)__builtin_trap();
+    if(e->reservations_in_use==UINT64_MAX)__builtin_trap();
+    unsigned slot=0;
+    while (e->reservations_in_use&(UINT64_C(1)<<slot))slot++;
     for(;;){
         uint32_t next=e->program->arena_size;struct run_reservation *nearest=NULL;
         for(unsigned i=0;i<64;i++)if(e->reservations[i].active && e->reservations[i].offset>=at &&
@@ -272,7 +368,9 @@ static uint64_t reserve_record(struct execution *e,struct bpf_map *map,uint32_t 
     }
     struct run_reservation *r=&e->reservations[slot];
     if(bpf_ring_reserve(bpf_map_ring(map),size,flags,e->arena+at,extent,&r->ring))return 0;
-    r->offset=at;r->extent=extent;r->active=1;return (uintptr_t)r->ring.data;
+    r->offset=at;r->extent=extent;r->active=1;
+    e->reservations_in_use|=UINT64_C(1)<<slot;
+    return (uintptr_t)r->ring.data;
 }
 static uint64_t run_helper(void *opaque,uint32_t id,const uint64_t args[5])
 {
@@ -304,6 +402,40 @@ static uint64_t run_helper(void *opaque,uint32_t id,const uint64_t args[5])
         if(!e->packet || e->packet->read(e->packet->object,(uint32_t)args[1],out,size)){
             memset(out,0,size);return (uint64_t)-KERNEL_EFAULT;}
         return 0;}
+    case 25:{
+        struct bpf_map_object *output=(void *)(uintptr_t)args[1];
+        if(args[2]>UINT32_MAX)return (uint64_t)-KERNEL_EINVAL;
+        uint32_t index=(uint32_t)args[2];
+        if(index==UINT32_MAX)index=cpu;
+        if(index>=bpf_map_spec(output->storage)->max_entries)return (uint64_t)-KERNEL_E2BIG;
+        struct bpf_perf *event=(void *)bpf_array_slot_get(output,index);
+        if(!event)return (uint64_t)-KERNEL_ENOENT;
+        int status=event->raw_output?bpf_perf_output(event,cpu,0,NULL,0,
+            (const void *)(uintptr_t)args[3],(uint32_t)args[4],NULL):-KERNEL_EINVAL;
+        bpf_object_put(&event->object);
+        return (uint64_t)(int64_t)status;
+    }
+    case 27:{
+        uint64_t flags=args[2];
+        if(flags&~UINT64_C(2047))return (uint64_t)-KERNEL_EINVAL;
+        if(!(flags&(1U<<8)))return (uint64_t)-KERNEL_EOPNOTSUPP;
+        struct bpf_map_object *stack=(void *)(uintptr_t)args[1];
+        uint64_t *frames=(void *)(e->arena+e->program->arena_size);
+        uint32_t capacity=bpf_map_spec(stack->storage)->value_size/8;
+        uint32_t count=walk_user_stack(e->task,e->user_frame,frames,capacity,(uint8_t)flags);
+        return (uint64_t)(int64_t)(count?bpf_map_stack_id(stack->storage,frames,count,flags):-KERNEL_EFAULT);
+    }
+    case 67:{
+        void *buffer=(void *)(uintptr_t)args[1];uint32_t length=(uint32_t)args[2];
+        uint64_t flags=args[3];
+        if(length)memset(buffer,0,length);
+        if(flags&~UINT64_C(511) || length%8)return (uint64_t)-KERNEL_EINVAL;
+        if(!(flags&(1U<<8)))return (uint64_t)-KERNEL_EOPNOTSUPP;
+        uint32_t capacity=length/8;
+        if(capacity>BPF_STACK_DEPTH_MAX)capacity=BPF_STACK_DEPTH_MAX;
+        uint32_t count=walk_user_stack(e->task,e->user_frame,buffer,capacity,(uint8_t)flags);
+        return (uint64_t)(int64_t)(count?(int)(count*8):-KERNEL_EFAULT);
+    }
     case 4:case 112:case 113:case 114:case 115:
         return (uint64_t)(int64_t)probe_copy(e,(void *)(uintptr_t)args[0],args[2],(uint32_t)args[1],
             id==112 || id==114,id==114 || id==115);
@@ -320,7 +452,9 @@ static uint64_t run_helper(void *opaque,uint32_t id,const uint64_t args[5])
         for(unsigned i=0;i<64;i++)if(e->reservations[i].active &&
             (uintptr_t)e->reservations[i].ring.data==args[0]){
             int result=bpf_ring_submit(&e->reservations[i].ring,args[1],id==133);
-            e->reservations[i].active=0;return (uint64_t)(int64_t)result;
+            e->reservations[i].active=0;
+            e->reservations_in_use&=~(UINT64_C(1)<<i);
+            return (uint64_t)(int64_t)result;
         }
         __builtin_trap();
     case 134:return bpf_ring_query(bpf_map_ring(map->storage),args[1]);
@@ -377,45 +511,144 @@ static int ancillary(void *opaque,uint32_t selector,uint32_t a,uint32_t x,uint32
     }
     return 0;
 }
-static uint64_t run_program(struct kernel_bpf_program *p,struct kernel_task *task,void *context,
-    uint32_t context_size,const struct kernel_bpf_packet *packet,uint64_t cookie,size_t registers_size)
+static int tail_call(void *opaque,const uint64_t args[5])
 {
-    if(!p->prepared)__builtin_trap();
-    kernel_preempt_disable();unsigned cpu=current_cpu();
-    if(cpu>=p->execution_cpus)__builtin_trap();
-    struct execution *e=(void *)((char *)p->execution+(size_t)cpu*p->execution_stride);
-    if(__atomic_load_n(&e->busy,__ATOMIC_RELAXED)){
-        __atomic_fetch_add(&p->recursion_misses,1,__ATOMIC_RELAXED);
-        kernel_preempt_enable();
+    struct execution *e=opaque;
+    if(e->tail_count==KERNEL_BPF_TAIL_CALL_LIMIT)return 0;
+    struct bpf_map_object *map=(void *)(uintptr_t)args[1];
+    struct kernel_bpf_program *target=(void *)bpf_array_slot_get(map,(uint32_t)args[2]);
+    if(!target)return 0;
+    if(target->max_context_size>e->context_size || target->type!=e->program->type){
+        kernel_bpf_program_put(target);
         return 0;
     }
-    __atomic_store_n(&e->busy,1,__ATOMIC_RELAXED);
-    e->program=p;e->task=task;e->packet=packet;e->context=context;e->context_size=context_size;
-    e->cookie=cookie;
-    e->registers_size=registers_size;
-    if(registers_size)e->registers=*(const uint64_t *)context;
-    for(uint32_t i=0;i<p->map_count;i++)bpf_map_borrow_begin(p->maps[i]->storage);
-    struct kernel_bpf_vm_run run={.opaque=e,.context=context,.context_size=context_size,
-        .helper=run_helper,.packet=packet_read,.packet_length=packet_length,.ancillary=ancillary};
-    unsigned stats=__atomic_load_n(&bpf_stats_users,__ATOMIC_ACQUIRE);
-    uint64_t result=0,before=stats?kernel_time_monotonic_ns():0;
-    if(kernel_bpf_vm_execute(p->instructions,p->count,&p->environment,&run,&e->vm,&result))__builtin_trap();
-    if(stats){
-        __atomic_store_n(&e->stats.time,e->stats.time+kernel_time_monotonic_ns()-before,__ATOMIC_RELAXED);
-        __atomic_store_n(&e->stats.count,e->stats.count+1,__ATOMIC_RELAXED);
+    e->tail_target=target;
+    return 1;
+}
+static uint64_t run_program(struct kernel_bpf_program *p,struct kernel_task *task,void *context,
+    uint32_t context_size,const struct kernel_bpf_packet *packet,uint64_t cookie,
+    size_t registers_size,const struct arch_trap_frame *user_frame)
+{
+    kernel_preempt_disable();
+    unsigned cpu=current_cpu();
+    struct kernel_bpf_program *owned=NULL;
+    struct bpf_cpu_stats *stats=NULL;
+    uint64_t result=0,before=0;
+    unsigned tail_count=0;
+    for(;;){
+        if(!p->prepared || cpu>=p->execution_cpus)__builtin_trap();
+        struct execution *e=(void *)((char *)p->execution+(size_t)cpu*p->execution_stride);
+        if(__atomic_load_n(&e->busy,__ATOMIC_RELAXED)){
+            __atomic_fetch_add(&p->recursion_misses,1,__ATOMIC_RELAXED);
+            result=0;
+            break;
+        }
+        __atomic_store_n(&e->busy,1,__ATOMIC_RELAXED);
+        e->program=p;e->task=task;e->packet=packet;e->context=context;e->context_size=context_size;
+        e->user_frame=user_frame;e->cookie=cookie;e->registers_size=registers_size;
+        if(registers_size)e->registers=*(const uint64_t *)context;
+        e->tail_target=NULL;e->tail_count=tail_count;
+        for(uint32_t i=0;i<p->borrowed_map_count;i++)bpf_map_borrow_begin(p->borrowed_maps[i]);
+        struct kernel_bpf_vm_run run={.opaque=e,.context=context,.context_size=context_size,
+            .helper=run_helper,.tail_call=tail_call,.packet=packet_read,
+            .packet_length=packet_length,.ancillary=ancillary};
+        if(!tail_count && __atomic_load_n(&bpf_stats_users,__ATOMIC_ACQUIRE)){
+            stats=&e->stats;
+            before=kernel_time_monotonic_ns();
+        }
+        int status=kernel_bpf_vm_execute(p->instructions,p->count,&p->environment,&run,&e->vm,&result);
+        if(status && status!=KERNEL_BPF_VM_TAIL_CALL)__builtin_trap();
+        if(e->reservations_in_use)__builtin_trap();
+        for(uint32_t i=0;i<p->borrowed_map_count;i++)bpf_map_borrow_end(p->borrowed_maps[i]);
+        struct kernel_bpf_program *next=e->tail_target;
+        e->task=NULL;e->packet=NULL;e->context=NULL;
+        __atomic_store_n(&e->busy,0,__ATOMIC_RELAXED);
+        if(!next)break;
+        kernel_bpf_program_put(owned);
+        p=owned=next;
+        tail_count++;
     }
-    for(unsigned i=0;i<64;i++)if(e->reservations[i].active)__builtin_trap();
-    for(uint32_t i=0;i<p->map_count;i++)bpf_map_borrow_end(p->maps[i]->storage);
-    e->task=NULL;e->packet=NULL;e->context=NULL;
-    __atomic_store_n(&e->busy,0,__ATOMIC_RELAXED);
-    kernel_preempt_enable();return result;
+    if(stats){
+        __atomic_fetch_add(&stats->time,kernel_time_monotonic_ns()-before,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&stats->count,1,__ATOMIC_RELAXED);
+    }
+    kernel_bpf_program_put(owned);
+    kernel_preempt_enable();
+    return result;
+}
+static const struct arch_trap_frame *syscall_user_frame(struct kernel_task *task)
+{
+#if defined(__riscv) || defined(__loongarch__)
+    return task && arch_current_thread_get()==task?
+        (const void *)(task->stack_high-sizeof(struct arch_trap_frame)):NULL;
+#else
+    (void)task;
+    return NULL;
+#endif
 }
 uint64_t bpf_runtime_run(struct kernel_bpf_program *p,struct kernel_task *task,void *context,
     uint32_t context_size,const struct kernel_bpf_packet *packet,uint64_t cookie)
-{ return run_program(p,task,context,context_size,packet,cookie,0); }
+{
+    const struct arch_trap_frame *frame=NULL;
+    if(p->type==BPF_TRACEPOINT && context_size>=sizeof(struct kernel_trace_entry)){
+        unsigned type=((const struct kernel_trace_entry *)context)->type;
+        if(type==KERNEL_TRACE_SYS_ENTER || type==KERNEL_TRACE_SYS_EXIT)
+            frame=syscall_user_frame(task);
+    }
+    return run_program(p,task,context,context_size,packet,cookie,0,frame);
+}
 uint64_t bpf_runtime_run_raw(struct kernel_bpf_program *p,struct kernel_task *task,uint64_t args[2],
     size_t registers_size,uint64_t cookie)
-{ return run_program(p,task,args,2*sizeof(*args),NULL,cookie,registers_size); }
+{
+    return run_program(p,task,args,2*sizeof(*args),NULL,cookie,registers_size,syscall_user_frame(task));
+}
+#if defined(__riscv) || defined(__loongarch__)
+void bpf_runtime_perf_sample(struct bpf_perf *event,struct kernel_bpf_program *program,
+    struct kernel_task *task,const void *saved_frame,int user,uint64_t time,uint64_t cookie)
+{
+    const struct arch_trap_frame *frame=saved_frame;
+    uint64_t pc=arch_frame_pc(frame);
+    uint64_t *words=event->sample_words;
+    if(program){
+        struct bpf_perf_context *context=(void *)words;
+        *context=(struct bpf_perf_context){.pc=pc,.period=event->sample_period};
+        memcpy(context->regs,frame,sizeof(context->regs));
+#if defined(__loongarch__)
+        context->bad_address=frame->badv;
+#endif
+        if(!run_program(program,task,context,sizeof(*context),NULL,cookie,0,
+            user?frame:NULL))return;
+    }
+    if(!__atomic_load_n(&event->ring,__ATOMIC_ACQUIRE))return;
+    uint64_t type=event->sample_type;
+    unsigned count=0,cpu=current_cpu();
+    struct bpf_perf_record_id identity={.cpu=cpu,.time=time};
+    if(type&BPF_PERF_IDENTIFIER)words[count++]=event->object.id;
+    if(type&BPF_PERF_IP)words[count++]=pc;
+    if(type&BPF_PERF_TID){
+        if(task && !task->idle){
+            const struct kernel_pid_registry *ns=event->metadata_namespace->registry;
+            identity.pid=(uint32_t)kernel_pid_number_in(task->identities[KERNEL_PID_TGID].identity,ns);
+            identity.tid=(uint32_t)kernel_pid_number_in(task->identities[KERNEL_PID_TID].identity,ns);
+        }
+        words[count++]=identity.pid|((uint64_t)identity.tid<<32);
+    }
+    if(type&BPF_PERF_TIME)words[count++]=time;
+    if(type&BPF_PERF_ID)words[count++]=event->object.id;
+    if(type&BPF_PERF_STREAM_ID)words[count++]=event->object.id;
+    if(type&BPF_PERF_CPU)words[count++]=cpu;
+    if(type&BPF_PERF_PERIOD)words[count++]=event->sample_period;
+    if(type&BPF_PERF_CALLCHAIN){
+        unsigned length=count++;
+        words[count++]=(uint64_t)(user?-512:-128); /* PERF_CONTEXT_USER/KERNEL */
+        uint32_t frames=user?walk_user_stack(task,frame,words+count,BPF_STACK_DEPTH_MAX,0):0;
+        if(!frames){words[count]=pc;frames=1;}
+        count+=frames;
+        words[length]=frames+1U;
+    }
+    (void)bpf_perf_output(event,cpu,user?2:1,words,count,NULL,0,&identity);
+}
+#endif
 void bpf_runtime_packet_context(struct bpf_skb_context *context,const struct kernel_bpf_packet *packet)
 {
     *context=(struct bpf_skb_context){.length=packet->length,.packet_type=packet->packet_type,

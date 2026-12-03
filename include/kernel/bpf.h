@@ -47,14 +47,34 @@ uint32_t kernel_bpf_filter(struct kernel_bpf_program *,
 
 #if defined(__riscv) || defined(__loongarch__)
 extern uint32_t kernel_bpf_trace_mask;
+#define KERNEL_BPF_PERF_SAMPLE (1U<<31)
+#define KERNEL_BPF_DEFERRED_MASK ((1U<<KERNEL_TRACE_SCHED_WAKEUP)| \
+    (1U<<KERNEL_TRACE_SCHED_SWITCH)|(1U<<KERNEL_TRACE_BLOCK_ISSUE)| \
+    (1U<<KERNEL_TRACE_BLOCK_COMPLETE))
+/* This test admits work only. The slow path acquires the subscription or
+ * generation independently before accessing any published object. */
 static inline uint32_t kernel_bpf_events_active(uint32_t mask)
-{ return __atomic_load_n(&kernel_bpf_trace_mask,__ATOMIC_ACQUIRE)&mask; }
+{
+    uint32_t active;
+#if defined(__loongarch__)
+    __asm__ volatile("pcalau12i %0, %%pc_hi20(kernel_bpf_trace_mask)\n\t"
+                     "ld.w %0, %0, %%pc_lo12(kernel_bpf_trace_mask)"
+                     : "=&r"(active) : "m"(kernel_bpf_trace_mask));
+#else
+    __asm__ volatile("1: auipc %0, %%pcrel_hi(kernel_bpf_trace_mask)\n\t"
+                     "lw %0, %%pcrel_lo(1b)(%0)"
+                     : "=&r"(active) : "m"(kernel_bpf_trace_mask));
+#endif
+    return active&mask;
+}
 static inline int kernel_bpf_event_active(unsigned id)
 { return kernel_bpf_events_active(1U<<id)!=0; }
 static inline int kernel_bpf_trace_active(void)
 { return kernel_bpf_events_active((1U<<KERNEL_TRACE_SYS_ENTER)|(1U<<KERNEL_TRACE_SYS_EXIT))!=0; }
 void kernel_bpf_trace_capture(unsigned id,void *record);
 void kernel_bpf_trace_drain(struct kernel_cpu *);
+void kernel_bpf_perf_sample(const void *frame,int from_user);
+uint64_t kernel_bpf_perf_next_event(void);
 uint64_t kernel_bpf_trace_dropped(void);
 void kernel_bpf_sched_wakeup(const struct kernel_task *,unsigned target_cpu);
 void kernel_bpf_sched_switch(const struct kernel_task *,const struct kernel_task *);
@@ -71,7 +91,7 @@ static inline void kernel_bpf_trace_enter(struct kernel_task *task, uint64_t nr,
 static inline void kernel_bpf_trace_exit_pc(struct kernel_task *task,uint64_t nr,int64_t result,
     uint64_t original,unsigned pc_advance)
 {
-    if (__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SYS_EXIT), 0))
+    if (__builtin_expect(kernel_bpf_events_active((1U<<KERNEL_TRACE_SYS_EXIT)|KERNEL_BPF_DEFERRED_MASK), 0))
         kernel_bpf_trace_exit_slow(task,nr,result,original,pc_advance);
 }
 static inline void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,
@@ -86,6 +106,9 @@ static inline uint32_t kernel_bpf_events_active(uint32_t mask){(void)mask;return
 static inline int kernel_bpf_event_active(unsigned id){(void)id;return 0;}
 static inline void kernel_bpf_trace_capture(unsigned id,void *record){(void)id;(void)record;}
 static inline void kernel_bpf_trace_drain(struct kernel_cpu *cpu){(void)cpu;}
+#define KERNEL_BPF_PERF_SAMPLE (1U<<31)
+#define KERNEL_BPF_DEFERRED_MASK 0U
+static inline uint64_t kernel_bpf_perf_next_event(void){return 0;}
 static inline uint64_t kernel_bpf_trace_dropped(void){return 0;}
 static inline void kernel_bpf_sched_wakeup(const struct kernel_task *t,unsigned n){(void)t;(void)n;}
 static inline void kernel_bpf_sched_switch(const struct kernel_task *a,const struct kernel_task *b)

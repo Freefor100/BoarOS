@@ -200,7 +200,10 @@ int kernel_bpf_vm_execute(const struct kernel_bpf_insn *insns,uint32_t count,
                 }
                 uint64_t args[5];
                 for(unsigned j=0;j<5;j++)args[j]=r[j+1];
-                r[0]=run->helper(run->opaque,(uint32_t)i->imm,args);
+                if (i->imm==12 && run->tail_call) {
+                    if (run->tail_call(run->opaque,args))return KERNEL_BPF_VM_TAIL_CALL;
+                    r[0]=0;
+                } else r[0]=run->helper(run->opaque,(uint32_t)i->imm,args);
                 for(unsigned j=1;j<=5;j++)r[j]=0;
             } else if(op==0x90) {
                 if(!depth){*result=r[0];return 0;}

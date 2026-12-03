@@ -1,6 +1,5 @@
 #include <kernel/cpu.h>
 #include <kernel/raw_lock.h>
-#include <kernel/bpf.h>
 
 #if BOAROS_MAX_CPUS > 1
 static unsigned boot_count;
@@ -83,8 +82,6 @@ void kernel_preempt_enable(void)
         (cpu->raw_locks->previous_depth == UINT32_MAX ||
          cpu->preempt_depth <= cpu->raw_locks->previous_depth + 1U))) __builtin_trap();
     cpu->preempt_depth--;
-    if(__builtin_expect(cpu->bpf_trace_pending,0) && !cpu->preempt_depth)
-        kernel_bpf_trace_drain(cpu);
     /* 不在任意调用栈发起切换；待调度请求由既有安全返回/tick点消费。 */
     arch_interrupt_restore(irq);
 }

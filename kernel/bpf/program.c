@@ -113,7 +113,8 @@ int64_t bpf_program_load(struct kernel_task *task,struct kernel_files *files,
         kernel_credentials_capable(credentials,KERNEL_CAP_SYS_ADMIN);
     if(!cap && kernel_bpf_unprivileged_get())return -KERNEL_EPERM;
     if(a->program.type!=BPF_SOCKET_FILTER && a->program.type!=BPF_TRACEPOINT &&
-        a->program.type!=BPF_RAW_TRACEPOINT && a->program.type!=BPF_KPROBE)return -KERNEL_EINVAL;
+        a->program.type!=BPF_RAW_TRACEPOINT && a->program.type!=BPF_KPROBE &&
+        a->program.type!=BPF_PERF_EVENT)return -KERNEL_EINVAL;
     if(a->program.type!=BPF_SOCKET_FILTER && (!cap ||
         !(kernel_credentials_capable(credentials,KERNEL_CAP_PERFMON) ||
         kernel_credentials_capable(credentials,KERNEL_CAP_SYS_ADMIN))))return -KERNEL_EPERM;

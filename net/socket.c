@@ -379,15 +379,27 @@ struct kernel_netlink_cookie {
 /* A socket reference protects the pointer; an invocation takes its own program
  * reference so replacement never waits for packet execution under state locks. */
 static int socket_filter_attached(const struct kernel_socket *socket)
-{ return __atomic_load_n(&socket->filter,__ATOMIC_ACQUIRE)!=NULL; }
-
-struct kernel_bpf_program *kernel_socket_filter_get(struct kernel_socket *socket)
 {
-    if (!socket_filter_attached(socket)) return NULL;
+#if defined(__loongarch__)
+    uintptr_t filter;
+    __asm__ volatile("ld.d %0, %1" : "=r"(filter) : "m"(socket->filter));
+    return filter!=0;
+#else
+    return __atomic_load_n(&socket->filter,__ATOMIC_RELAXED)!=NULL;
+#endif
+}
+
+static __attribute__((noinline)) struct kernel_bpf_program *
+socket_filter_get_attached(struct kernel_socket *socket)
+{
     SOCKET_ENDPOINT(state,socket);
     struct kernel_bpf_program *program=socket->filter;
     if(program)kernel_bpf_program_get(program);
     return program;
+}
+struct kernel_bpf_program *kernel_socket_filter_get(struct kernel_socket *socket)
+{
+    return socket_filter_attached(socket)?socket_filter_get_attached(socket):NULL;
 }
 int kernel_socket_filter_locked(struct kernel_socket *socket)
 { SOCKET_ENDPOINT(state,socket);return socket->filter_locked; }
@@ -408,10 +420,9 @@ int kernel_socket_filter_set(struct kernel_socket *socket,struct kernel_bpf_prog
     if(old)kernel_bpf_program_put(old);
     return 0;
 }
-static uint32_t socket_filter_run(struct kernel_socket *socket,const struct kernel_bpf_packet *packet)
+static uint32_t socket_filter_run(struct kernel_bpf_program *program,
+                                  const struct kernel_bpf_packet *packet)
 {
-    struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
-    if(!program)return UINT32_MAX;
     uint32_t result=kernel_bpf_filter(program,packet);
     kernel_bpf_program_put(program);
     return result;
@@ -443,12 +454,10 @@ static int socket_filter_read(void *object,int64_t offset,void *buffer,uint32_t 
     if(offset<0 || (uint64_t)offset+length>view->packet->tot_len)return -1;
     return pbuf_copy_partial(view->packet,out,(u16_t)length,(u16_t)offset)==length?0:-1;
 }
-static int socket_ingress_filter(struct kernel_socket *socket,struct pbuf *p,struct netif *input,
-    int ipv6,const void *network,uint16_t network_length,uint16_t header)
+static __attribute__((noinline)) int socket_ingress_filter_run(
+    struct kernel_bpf_program *program,struct pbuf *p,struct netif *input,int ipv6,
+    const void *network,uint16_t network_length,uint16_t header)
 {
-    if(!socket)return 1;
-    struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
-    if (!program) return 1;
     struct socket_filter_packet view={p,network,network_length};
     uint16_t index=netif_get_index(input);
     struct kernel_bpf_packet packet={.object=&view,.length=p->tot_len,
@@ -463,6 +472,13 @@ static int socket_ingress_filter(struct kernel_socket *socket,struct pbuf *p,str
     if(length<header)length=header;
     if(length<p->tot_len)pbuf_realloc(p,(u16_t)length);
     return 1;
+}
+static int socket_ingress_filter(struct kernel_socket *socket,struct pbuf *p,struct netif *input,
+    int ipv6,const void *network,uint16_t network_length,uint16_t header)
+{
+    if(!socket)return 1;
+    struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
+    return program?socket_ingress_filter_run(program,p,input,ipv6,network,network_length,header):1;
 }
 
 static void socket_ipv4_members_release(struct kernel_socket *);
@@ -3184,18 +3200,21 @@ static void packet_tap(struct netif *interface,struct packet_frame *view,unsigne
         if (socket->packet_protocol!=PACKET_ETH_ALL &&
             (type==PACKET_OUTGOING || socket->packet_protocol!=protocol)) continue;
         view->start=socket->type==SOCKET_RAW ? 0 : PACKET_ETH_HEADER;
-        uint32_t length=view->length-view->start;
-        struct kernel_bpf_packet filter={
-            .object=view,.length=length,.protocol=protocol,.packet_type=type,
-            .ifindex=index,.ingress_ifindex=type==PACKET_OUTGOING ? 0 : index,
-            .hardware_type=hardware,.network_offset=PACKET_ETH_HEADER-view->start,
-            .link_offset=-(int32_t)view->start,.payload_offset=PACKET_ETH_HEADER-view->start,
-            .read=packet_frame_read
-        };
-        uint32_t kept=socket_filter_run(socket,&filter);
-        if (!kept) continue;
-        uint32_t original_length=length;
-        if (kept<length) length=kept;
+        uint32_t original_length=view->length-view->start;
+        uint32_t length=original_length;
+        struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
+        if (program) {
+            struct kernel_bpf_packet filter={
+                .object=view,.length=length,.protocol=protocol,.packet_type=type,
+                .ifindex=index,.ingress_ifindex=type==PACKET_OUTGOING ? 0 : index,
+                .hardware_type=hardware,.network_offset=PACKET_ETH_HEADER-view->start,
+                .link_offset=-(int32_t)view->start,.payload_offset=PACKET_ETH_HEADER-view->start,
+                .read=packet_frame_read
+            };
+            uint32_t kept=socket_filter_run(program,&filter);
+            if (!kept) continue;
+            if (kept<length) length=kept;
+        }
         struct kernel_socket_address address={
             .family=KERNEL_SOCKET_AF_PACKET,.port=protocol,.scope=index,.link_type=hardware,
             .link_packet_type=(uint8_t)type,.link_length=6,.link_size=20
@@ -3472,14 +3491,19 @@ static int socket_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struc
                 ip6_addr_zoneless_eq(&m->group,ip6_current_dest_addr()))member=1;
     } else member=broadcast || ipv4_multicast_accept(socket,input,ip4_current_dest_addr());
     if(!member)return 1;
-    struct socket_filter_packet view={p,network,network_length};
-    struct kernel_bpf_packet filter={.object=&view,.length=p->tot_len,.protocol=ipv6?0x86dd:0x0800,
-        .ifindex=netif_get_index(input),.ingress_ifindex=netif_get_index(input),
-        .packet_type=broadcast ? PACKET_BROADCAST : PACKET_MULTICAST,
-        .hardware_type=input->hwaddr_len?1:772,.payload_offset=8,
-        .network_offset=network_length?-(int32_t)network_length:INT32_MIN,
-        .link_offset=INT32_MIN,.read=socket_filter_read};
-    uint32_t kept=socket_filter_run(socket,&filter);
+    uint32_t kept=p->tot_len;
+    struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
+    if (program) {
+        struct socket_filter_packet view={p,network,network_length};
+        unsigned interface_index=netif_get_index(input);
+        struct kernel_bpf_packet filter={.object=&view,.length=kept,.protocol=ipv6?0x86dd:0x0800,
+            .ifindex=interface_index,.ingress_ifindex=interface_index,
+            .packet_type=broadcast ? PACKET_BROADCAST : PACKET_MULTICAST,
+            .hardware_type=input->hwaddr_len?1:772,.payload_offset=8,
+            .network_offset=network_length?-(int32_t)network_length:INT32_MIN,
+            .link_offset=INT32_MIN,.read=socket_filter_read};
+        kept=socket_filter_run(program,&filter);
+    }
     if(!kept)return 1;
     if(kept<8)kept=8;
     if(kept>p->tot_len)kept=p->tot_len;
@@ -3511,15 +3535,20 @@ static u8_t raw_received(void *context,struct raw_pcb *pcb,struct pbuf *input,
     struct netif *interface=ip_current_input_netif();
     if(ip4_addr_ismulticast(ip4_current_dest_addr()) &&
         !ipv4_multicast_accept(socket,interface,ip4_current_dest_addr()))return 0;
-    struct socket_filter_packet view={.packet=input};
-    struct kernel_bpf_packet filter={.object=&view,.length=input->tot_len,
-        .protocol=0x0800,.ifindex=netif_get_index(interface),
-        .ingress_ifindex=netif_get_index(interface),
-        .packet_type=(input->flags&PBUF_FLAG_LLBCAST)?1:(input->flags&PBUF_FLAG_LLMCAST)?2:0,
-        .hardware_type=interface->hwaddr_len?1:772,
-        .payload_offset=ip_current_header_tot_len()+8U,.network_offset=0,
-        .link_offset=INT32_MIN,.read=socket_filter_read};
-    uint32_t kept=socket_filter_run(socket,&filter);
+    uint32_t kept=input->tot_len;
+    struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
+    if (program) {
+        struct socket_filter_packet view={.packet=input};
+        unsigned interface_index=netif_get_index(interface);
+        struct kernel_bpf_packet filter={.object=&view,.length=kept,
+            .protocol=0x0800,.ifindex=interface_index,
+            .ingress_ifindex=interface_index,
+            .packet_type=(input->flags&PBUF_FLAG_LLBCAST)?1:(input->flags&PBUF_FLAG_LLMCAST)?2:0,
+            .hardware_type=interface->hwaddr_len?1:772,
+            .payload_offset=ip_current_header_tot_len()+8U,.network_offset=0,
+            .link_offset=INT32_MIN,.read=socket_filter_read};
+        kept=socket_filter_run(program,&filter);
+    }
     if(!kept)return 0;
     if(kept>input->tot_len)kept=input->tot_len;
     uint32_t charge=kept?kept:1U;
@@ -6567,11 +6596,14 @@ static __attribute__((noinline)) int socket_finish_packet(
     uint32_t flags=request->flags;
     int result=0;
     if(kernel_socket_preserves_messages(socket)) {
-        struct kernel_bpf_packet view={.object=packet,.length=packet->length,
-            .network_offset=0,.link_offset=0,.read=unix_filter_read};
-        uint32_t kept=socket_filter_run(request->unix_destination,&view);
-        if(!kept) {clear_write_request(request);return (int)count;}
-        if(kept<packet->length)packet->length=kept;
+        struct kernel_bpf_program *program=kernel_socket_filter_get(request->unix_destination);
+        if (program) {
+            struct kernel_bpf_packet view={.object=packet,.length=packet->length,
+                .network_offset=0,.link_offset=0,.read=unix_filter_read};
+            uint32_t kept=socket_filter_run(program,&view);
+            if(!kept) {clear_write_request(request);return (int)count;}
+            if(kept<packet->length)packet->length=kept;
+        }
         result=unix_reserve_receive(request,flags);if(result)return result;
     }
     result=unix_publish_packet(request,(uint32_t)count,control);

@@ -18,6 +18,7 @@ struct bpf_inode {
     char name[256];
     struct bpf_object *object;
     struct kernel_memory_object *memory;
+    const void *image;
     uint64_t attribute_key, attribute_generation;
     int (*attribute_snapshot)(uint64_t, uint64_t, struct kernel_heap *, char **, size_t *);
     int (*attribute_store)(struct kernel_heap *, const char *, size_t);
@@ -39,33 +40,47 @@ static struct bpf_inode *child(struct bpf_fs *f,uint64_t parent,const char *name
 static int allocate(struct kernel_heap *h,size_t size,void **out)
 {return kernel_heap_allocate_zeroed(h,1,size,out)?-KERNEL_ENOMEM:0;}
 static void destroy_inode(struct bpf_fs *f,struct bpf_inode *n)
-{if(n->object)bpf_object_put(n->object);if(n->memory)kernel_memory_object_release(&n->memory);kernel_heap_release(f->instance.heap,n);}
+{if(n->object)bpf_object_user_put(n->object);if(n->memory)kernel_memory_object_release(&n->memory);kernel_heap_release(f->instance.heap,n);}
 static struct kernel_vfs_timespec now(void)
 {uint64_t n=kernel_time_realtime_ns();return (struct kernel_vfs_timespec){n/1000000000,n%1000000000};}
+static int metadata_pages(struct kernel_heap *heap,const void *data,size_t size,
+    struct kernel_memory_object **memory)
+{
+    enum kernel_memory_object_status status=kernel_memory_object_create(heap,
+        heap->page_allocator,memory);
+    if (status)
+        return status==KERNEL_MEMORY_OBJECT_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
+    for (size_t offset=0;offset<size;) {
+        uint64_t physical;
+        int created;
+        status=kernel_memory_object_get_page(*memory,offset>>BOAROS_PAGE_SHIFT,&physical,&created);
+        if(status) {
+            kernel_memory_object_release(memory);
+            return status==KERNEL_MEMORY_OBJECT_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
+        }
+        void *page;
+        if(!created || physical_page_resolve(heap->page_allocator,physical,&page))__builtin_trap();
+        size_t length=size-offset;
+        if(length>BOAROS_PAGE_SIZE)length=BOAROS_PAGE_SIZE;
+        memcpy(page,(const unsigned char *)data+offset,length);
+        if(physical_page_release(heap->page_allocator,physical))__builtin_trap();
+        offset+=length;
+    }
+    return 0;
+}
+
 static int add_node(struct bpf_fs *f,uint64_t parent,const char *name,uint32_t mode,
-    struct bpf_object *object,const void *data,size_t size,const struct bpf_fs_attribute *attribute)
+    struct bpf_object *object,const void *data,size_t size,const struct bpf_fs_attribute *attribute,
+    int image_backed)
 {
     size_t length=strlen(name);if(length>255)return -KERNEL_ENAMETOOLONG;
     if(child(f,parent,name,length))return -KERNEL_EEXIST;
     if(f->next_inode==UINT64_MAX)return -KERNEL_EOVERFLOW;
     struct bpf_inode *n=0;int r=allocate(f->instance.heap,sizeof(*n),(void **)&n);if(r)return r;
-    if (!object && !attribute && (mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG) {
-        enum kernel_memory_object_status status=kernel_memory_object_create(
-            f->instance.heap,f->instance.heap->page_allocator,&n->memory);
-        if(status)r=status==KERNEL_MEMORY_OBJECT_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
-        /* The inode owns allocator pages, not image/heap fragments. Ordinary
-         * reads and mmap borrow this same initialized source through the OFD. */
-        for(size_t offset=0;!r && offset<size;) {
-            uint64_t physical;int created;
-            status=kernel_memory_object_get_page(n->memory,offset>>BOAROS_PAGE_SHIFT,&physical,&created);
-            if(status){r=status==KERNEL_MEMORY_OBJECT_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;break;}
-            void *page;
-            if(!created || physical_page_resolve(f->instance.heap->page_allocator,physical,&page))__builtin_trap();
-            size_t length=size-offset;if(length>BOAROS_PAGE_SIZE)length=BOAROS_PAGE_SIZE;
-            memcpy(page,(const unsigned char *)data+offset,length);
-            if(physical_page_release(f->instance.heap->page_allocator,physical))__builtin_trap();
-            offset+=length;
-        }
+    if (image_backed)
+        n->image=data;
+    else if (!object && !attribute && (mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG) {
+        r=metadata_pages(f->instance.heap,data,size,&n->memory);
         if(r){destroy_inode(f,n);return r;}
     }
     struct kernel_vfs_timespec time=now();const struct kernel_credentials *c=kernel_credentials_current();
@@ -79,14 +94,14 @@ static int add_node(struct bpf_fs *f,uint64_t parent,const char *name,uint32_t m
         n->attribute_snapshot = attribute->snapshot;
         n->attribute_store = attribute->store;
     }
-    if(object)bpf_object_get(object);
+    if(object)bpf_object_user_get(object);
     struct bpf_inode *p=inode(f,parent);
     if(p && p!=n){if((mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)p->stat.nlink++;p->stat.mtime=p->stat.ctime=time;}
     n->next=f->entries;f->entries=n;return 0;
 }
 static int add(struct bpf_fs *f,uint64_t parent,const char *name,uint32_t mode,
     struct bpf_object *object,const void *data,size_t size)
-{ return add_node(f,parent,name,mode,object,data,size,NULL); }
+{ return add_node(f,parent,name,mode,object,data,size,NULL,0); }
 static int error(struct kernel_vfs_instance *i){(void)i;return 0;}
 static int root(struct kernel_vfs_instance *i,uint64_t *id,uint32_t *mode)
 {*id=1;*mode=inode(fs(i),1)->stat.mode;return 0;}
@@ -119,10 +134,21 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
     }
     struct bpf_inode *n=inode(f,id);
     if(!n)return -KERNEL_ENOENT;
+    struct kernel_memory_object *memory=__atomic_load_n(&n->memory,__ATOMIC_ACQUIRE);
+    if (n->image && !memory) {
+        int error=metadata_pages(i->heap,n->image,n->stat.size,&memory);
+        if(error)return error;
+        struct kernel_memory_object *expected=NULL;
+        if(!__atomic_compare_exchange_n(&n->memory,&expected,memory,0,
+            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            kernel_memory_object_release(&memory);
+            memory=expected;
+        }
+    }
     struct kernel_vfs_node *node=0;int r=allocate(i->heap,sizeof(*node),(void **)&node);if(r)return r;
     node->inode=id;node->backend_data=n;node->mode=n->stat.mode;node->uid=n->stat.uid;node->gid=n->stat.gid;
-    node->size=n->stat.size;node->max_size=n->stat.size;node->memory=n->memory;
-    if(n->memory)node->file_seals=KERNEL_SEAL_SEAL|KERNEL_SEAL_SHRINK|KERNEL_SEAL_GROW|KERNEL_SEAL_WRITE;
+    node->size=n->stat.size;node->max_size=n->stat.size;node->memory=memory;
+    if(memory)node->file_seals=KERNEL_SEAL_SEAL|KERNEL_SEAL_SHRINK|KERNEL_SEAL_GROW|KERNEL_SEAL_WRITE;
     if(n->object)node->generated_control=KERNEL_VFS_CONTROL_READ|KERNEL_VFS_CONTROL_WRITE;
     if(n->attribute_store)node->generated_control=KERNEL_VFS_CONTROL_WRITE;
     KERNEL_RAW_SCOPE(guard,&fs(i)->lock);n->references++;
@@ -334,10 +360,12 @@ int bpf_metadata_mount_dynamic(struct kernel_heap *h,uint64_t flags,uint64_t mag
     kernel_raw_lock_init(&f->instance.error_lock,KERNEL_RAW_RANK_OBJECT);kernel_raw_lock_init(&f->lock,KERNEL_RAW_RANK_OBJECT);
     f->mount.private_data=&f->instance;f->mount.id=kernel_vfs_allocate_mount_id();f->mount.state=VFS_MOUNT_STATE_LIVE;
     r=add(f,1,"",KERNEL_VFS_S_IFDIR|(magic==BPF_FS_MAGIC?01777:0555),0,0,0);
-    for(size_t j=0;!r&&j<count;j++)r=add(f,entries[j].parent,entries[j].name,entries[j].mode,0,entries[j].data,entries[j].size);
+    for(size_t j=0;!r&&j<count;j++)
+        r=add_node(f,entries[j].parent,entries[j].name,entries[j].mode,0,
+            entries[j].data,entries[j].size,NULL,entries[j].image_backed);
     for (size_t j = 0; !r && j < attributes; j++)
         r = add_node(f, attrs[j].parent, attrs[j].name,
-            KERNEL_VFS_S_IFREG | (attrs[j].store ? 0644 : 0444), NULL, NULL, 0, &attrs[j]);
+            KERNEL_VFS_S_IFREG | (attrs[j].store ? 0644 : 0444), NULL, NULL, 0, &attrs[j],0);
     if(r){unmount(&f->mount);return r;}
     kernel_vfs_mount_initialize(&f->mount);*out=&f->mount;return 0;
 }

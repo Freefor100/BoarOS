@@ -6,6 +6,8 @@
 #define KERNEL_BPF_STACK_SIZE 512u
 #define KERNEL_BPF_MAX_FRAMES 16u
 #define KERNEL_BPF_COMPLEXITY_LIMIT 1000000u
+#define KERNEL_BPF_TAIL_CALL_LIMIT 33U
+#define KERNEL_BPF_VM_TAIL_CALL 1
 #define KERNEL_BPF_CLASSIC_MAX_INSNS 4096u
 #define KERNEL_BPF_VM_CLASSIC 1u
 #define KERNEL_BPF_MAP_READONLY 1u
@@ -98,6 +100,7 @@ struct kernel_bpf_vm_run {
      * materialize native pointers despite their 32-bit UAPI field width). */
     uint64_t (*context_read)(void *, int32_t offset, uint32_t size);
     uint64_t (*helper)(void *, uint32_t id, const uint64_t args[5]);
+    int (*tail_call)(void *,const uint64_t args[5]);
     /* Big-endian wire value. Negative ancillary offsets retain Linux's SKF_AD
      * encoding. Return nonzero on OOB: ABS/IND then returns zero, as Linux does. */
     int (*packet)(void *, int64_t offset, uint32_t size, uint32_t *value);

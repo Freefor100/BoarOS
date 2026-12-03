@@ -5,6 +5,8 @@
 #include <kernel/exec.h>
 #include <kernel/credentials.h>
 #include <kernel/ptrace.h>
+#include <kernel/bpf.h>
+#include <kernel/perf_metadata.h>
 #include <kernel/proc_task.h>
 #include <kernel/futex.h>
 #include <kernel/files.h>
@@ -144,6 +146,11 @@ enum kernel_scheduler_status kernel_scheduler_exec_commit(void)
     if (files_status != KERNEL_FILES_STATUS_OK &&
         files_status != KERNEL_FILES_STATUS_CLEANUP_REQUIRED)
         kernel_user_thread_exit(KERNEL_THREAD_EXIT_USER_FAULT,UINT64_C(0x45584543),files_status);
+    if(__builtin_expect(kernel_bpf_events_active(KERNEL_BPF_DEFERRED_MASK),0)){
+        uintptr_t trace_irq=arch_interrupt_save();
+        kernel_bpf_trace_drain(kernel_cpu_current());
+        arch_interrupt_restore(trace_irq);
+    }
     if (kernel_mm_activate(&transaction->image.mm, scheduler.kernel_context) != KERNEL_MM_STATUS_OK) {
         kernel_user_thread_exit(KERNEL_THREAD_EXIT_USER_FAULT,UINT64_C(0x45584543),KERNEL_MM_STATUS_ADDRESS_SPACE);
     }
@@ -177,12 +184,17 @@ enum kernel_scheduler_status kernel_scheduler_exec_commit(void)
     }
     kernel_credentials_put(previous);
     kernel_exec_security_put(previous_security);
-    kernel_task_comm_set(thread, transaction->comm);
+    kernel_task_comm_exec(thread, transaction->comm);
+    if(__builtin_expect(kernel_bpf_events_active(KERNEL_PERF_TRACKED_TASK),0) &&
+        kernel_exec_security_dumpable(thread->exec_security)!=1)
+        kernel_perf_retire_task(thread);
     arch_thread_set_mm(&thread->arch, new_context);
     arch_process_prepare_exec(thread,
                           transaction->image.entry,
                           transaction->image.stack_pointer,
                           transaction->image.thread_pointer);
+    if(__builtin_expect(kernel_bpf_events_active(KERNEL_PERF_MMAP),0))
+        kernel_perf_exec_maps(thread,&thread->mm);
     kernel_signal_reset_on_exec(thread);
     __atomic_store_n(&transaction->state,KERNEL_EXEC_TRANSACTION_COMMITTED_CLEANUP,__ATOMIC_RELEASE);
     (void)kernel_wait_queue_wake_all(&thread->child_exit_queue);

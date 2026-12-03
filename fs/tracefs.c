@@ -127,8 +127,8 @@ int kernel_tracefs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_v
     if(kernel_heap_allocate(heap,sizeof(*work),(void **)&work))return -KERNEL_ENOMEM;
     static const char *const classes[]={"raw_syscalls","sched","block"};
     unsigned count=0;
-#define DIR(p,n) ((struct bpf_fs_entry){p,n,0,0,KERNEL_VFS_S_IFDIR|0555})
-#define FILE(p,n,d,s) ((struct bpf_fs_entry){p,n,d,s,KERNEL_VFS_S_IFREG|0444})
+#define DIR(p,n) ((struct bpf_fs_entry){p,n,0,0,KERNEL_VFS_S_IFDIR|0555,0})
+#define FILE(p,n,d,s) ((struct bpf_fs_entry){p,n,d,s,KERNEL_VFS_S_IFREG|0444,0})
     work->entries[count++]=FILE(1,"available_events",work->available,0);
     work->entries[count++]=DIR(1,"events");
     for(unsigned c=0;c<3;c++)work->entries[count++]=DIR(3,classes[c]);

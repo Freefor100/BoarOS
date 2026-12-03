@@ -25,6 +25,7 @@ void kernel_heap_release(struct kernel_heap *h,void *p){assert(h==&heap && alloc
 struct bpf_object *bpf_object_fd(struct kernel_files *f,int32_t fd,unsigned kind,int *error)
 {assert(f==&files && fd==7 && kind==BPF_OBJECT_PROGRAM);program.object.references++;*error=0;return &program.object;}
 void bpf_object_put(struct bpf_object *o){assert(o==&program.object && o->references>1);o->references--;}
+void kernel_bpf_program_put(struct kernel_bpf_program *p){assert(!p);}
 int bpf_user_copy(struct kernel_mm *mm,uint64_t a,void *p,size_t n,int from)
 {
     (void)mm;

@@ -301,7 +301,7 @@ COMMON_C_SOURCES := \
 	kernel/seccomp.c kernel/seccomp_notify.c kernel/sched/seccomp.c kernel/bpf/vm.c kernel/bpf/verify.c kernel/bpf/classic.c \
 	kernel/bpf/maps.c kernel/bpf/ringbuf.c kernel/bpf/objects.c \
 	kernel/bpf/syscall.c kernel/bpf/program.c kernel/bpf/runtime.c \
-	kernel/bpf/btf.c kernel/bpf/trace.c kernel/bpf/info.c \
+	kernel/bpf/btf.c kernel/bpf/trace.c kernel/bpf/perf_ring.c kernel/bpf/info.c \
 	kernel/elf_image.c \
 	kernel/exec_image.c \
 	mm/hugetlb.c mm/mm.c mm/userfaultfd.c \

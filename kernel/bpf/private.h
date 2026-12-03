@@ -33,6 +33,9 @@ struct bpf_map_object {
     uint32_t key_type,value_type,vmlinux_type;
     uint64_t writable_bytes;
     struct kernel_mutex mapping_lock;
+    struct kernel_raw_lock slots_lock;
+    struct bpf_object **slots;
+    uint32_t user_references,program_type;
 };
 struct bpf_program_binding {
     uint32_t pc;
@@ -45,11 +48,12 @@ struct kernel_bpf_program {
     struct kernel_bpf_classic_insn *classic;
     struct bpf_program_binding *bindings;
     struct bpf_map_object **maps;
+    struct bpf_map **borrowed_maps;
     struct bpf_btf *btf;
     struct kernel_bpf_vm_env environment;
     uint64_t loaded_at,recursion_misses;
     uint32_t type,count,classic_count,binding_count;
-    uint32_t map_count,max_context_size;
+    uint32_t map_count,borrowed_map_count,max_context_size;
     uint8_t gpl,prepared;
     unsigned char tag[8];
     char *verification_log;
@@ -85,9 +89,58 @@ struct bpf_perf {
     int32_t pid,cpu;
     uint32_t event;
     uint8_t enabled,registered,file_closed;
-    uint8_t cpu_clock;
+    uint8_t cpu_clock,sample_linked,raw_output,pending_owner;
     struct kernel_raw_lock clock_lock;
     uint64_t clock_start;
+    struct kernel_mutex mapping_lock;
+    struct bpf_perf_ring *ring;
+    struct bpf_perf *sample_next, *metadata_next, *target_next;
+    struct kernel_pid *metadata_namespace;
+    uint64_t metadata_generation, lost;
+    uint32_t metadata_mask;
+    uint8_t dummy, target_tracked, target_retired;
+    uint64_t sample_period,sample_type,sample_flags,sample_due;
+    uint32_t wakeup_events;
+    uint64_t *sample_words;
+};
+#define BPF_PERF_SAMPLE_WORDS (BPF_STACK_DEPTH_MAX+12U)
+enum {
+    BPF_PERF_IP=1U<<0, BPF_PERF_TID=1U<<1, BPF_PERF_TIME=1U<<2,
+    BPF_PERF_CALLCHAIN=1U<<5, BPF_PERF_ID=1U<<6, BPF_PERF_CPU=1U<<7,
+    BPF_PERF_PERIOD=1U<<8, BPF_PERF_STREAM_ID=1U<<9, BPF_PERF_RAW=1U<<10,
+    BPF_PERF_IDENTIFIER=1U<<16
+};
+enum {
+    BPF_PERF_ATTR_MMAP=1U<<8, BPF_PERF_ATTR_COMM=1U<<9, BPF_PERF_ATTR_TASK=1U<<13,
+    BPF_PERF_ATTR_MMAP_DATA=1U<<17, BPF_PERF_ATTR_SAMPLE_ID_ALL=1U<<18,
+    BPF_PERF_ATTR_MMAP2=1U<<23, BPF_PERF_ATTR_COMM_EXEC=1U<<24,
+};
+enum {
+    BPF_PERF_RECORD_MMAP=1, BPF_PERF_RECORD_LOST=2, BPF_PERF_RECORD_COMM=3,
+    BPF_PERF_RECORD_EXIT=4, BPF_PERF_RECORD_FORK=7, BPF_PERF_RECORD_SAMPLE=9,
+    BPF_PERF_RECORD_MMAP2=10,
+};
+struct bpf_perf_record_id {
+    uint32_t pid, tid, cpu;
+    uint64_t time;
+};
+int bpf_perf_mmap_begin(struct bpf_perf *,uint64_t,uint64_t,struct kernel_lock_guard *);
+int bpf_perf_mmap_page(struct bpf_perf *,uint64_t,uint64_t *);
+uint32_t bpf_perf_poll(struct bpf_perf *,uint32_t,struct kernel_wait_queue **);
+void bpf_perf_ring_destroy(struct bpf_perf *);
+int bpf_perf_output(struct bpf_perf *,unsigned,uint16_t,const uint64_t *,unsigned,
+    const void *,uint32_t,const struct bpf_perf_record_id *);
+int bpf_perf_metadata_output(struct bpf_perf *, uint32_t, uint16_t,
+    const void *, size_t, const char *, size_t, const struct bpf_perf_record_id *);
+void bpf_runtime_perf_sample(struct bpf_perf *,struct kernel_bpf_program *,
+    struct kernel_task *,const void *,int,uint64_t,uint64_t);
+struct bpf_perf_context {
+#if defined(__loongarch__)
+    uint64_t regs[32],original,pc,bad_address,reserved[10];
+#else
+    uint64_t pc,regs[31];
+#endif
+    uint64_t period,address;
 };
 struct bpf_link {
     struct bpf_object object;
@@ -102,12 +155,19 @@ void bpf_object_initialize(struct bpf_object *, struct kernel_heap *, unsigned k
 int bpf_object_publish(struct bpf_object *);
 void bpf_object_get(struct bpf_object *);
 void bpf_object_put(struct bpf_object *);
+void bpf_object_user_get(struct bpf_object *);
+void bpf_object_user_put(struct bpf_object *);
 struct bpf_object *bpf_object_by_id(unsigned kind,uint32_t);
 int bpf_object_next_id(unsigned kind,uint32_t,uint32_t *);
 struct bpf_object *bpf_object_from_file(const struct kernel_open_file_description *);
 struct bpf_object *bpf_object_fd(struct kernel_files *,int32_t,unsigned kind,int *error);
 enum {BPF_FD_READ=1,BPF_FD_WRITE=2};
 struct bpf_map_object *bpf_map_fd(struct kernel_files *,int32_t,unsigned access,int *error);
+struct bpf_map_object *bpf_map_file(const struct kernel_open_file_description *,
+    unsigned access,int *error);
+struct bpf_object *bpf_array_slot_get(struct bpf_map_object *,uint32_t);
+int bpf_array_slot_change(struct bpf_map_object *,uint32_t,struct bpf_object *);
+int bpf_program_array_type(struct bpf_map_object *,uint32_t);
 int bpf_object_install(struct kernel_files *,struct bpf_object *,uint32_t flags,uint32_t fd_flags);
 int bpf_object_install_prepared(struct kernel_files *,struct bpf_object *,uint32_t,uint32_t,
     int (*prepare)(struct bpf_object *));

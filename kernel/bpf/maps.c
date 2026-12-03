@@ -11,6 +11,7 @@
 #define F_MMAPABLE (1U << 10)
 #define ACCESS_FLAGS (F_RDONLY | F_WRONLY | F_RDONLY_PROG | F_WRONLY_PROG)
 struct bpf_entry { struct bpf_entry *next; unsigned char bytes[]; };
+struct bpf_stack_entry { uint32_t hash,depth; };
 struct bpf_lru_entry { struct bpf_entry *older,*newer; };
 struct bpf_map {
     struct bpf_map_spec spec;
@@ -126,29 +127,37 @@ int bpf_map_create(struct kernel_heap *heap, struct physical_page_allocator *pag
     if (!heap || !pages || !s || !out || !s->max_entries) return -KERNEL_EINVAL;
     int array=s->type==BPF_STORAGE_ARRAY || s->type==BPF_STORAGE_PERCPU_ARRAY;
     int lru=s->type==BPF_STORAGE_LRU_HASH || s->type==BPF_STORAGE_LRU_PERCPU_HASH;
-    int hash=lru || s->type==BPF_STORAGE_HASH || s->type==BPF_STORAGE_PERCPU_HASH;
+    int stack=s->type==BPF_STORAGE_STACK_TRACE;
+    int hash=stack || lru || s->type==BPF_STORAGE_HASH || s->type==BPF_STORAGE_PERCPU_HASH;
     int ring=s->type==BPF_STORAGE_RINGBUF;
     int sequence=bpf_map_type_sequence(s->type);
+    int fd_array=bpf_map_type_fd_array(s->type);
     int pc=s->type==BPF_STORAGE_PERCPU_ARRAY || s->type==BPF_STORAGE_PERCPU_HASH ||
         s->type==BPF_STORAGE_LRU_PERCPU_HASH;
     unsigned allowed=ring ? 0 : ACCESS_FLAGS | (s->type==BPF_STORAGE_ARRAY ? F_MMAPABLE : 0);
-    if ((!array && !hash && !ring && !sequence) || (s->map_flags & ~allowed) ||
+    if ((!array && !hash && !ring && !sequence && !fd_array) || (s->map_flags & ~allowed) ||
         ((s->map_flags & (F_RDONLY|F_WRONLY))==(F_RDONLY|F_WRONLY)) ||
         ((s->map_flags & (F_RDONLY_PROG|F_WRONLY_PROG))==(F_RDONLY_PROG|F_WRONLY_PROG))) return -KERNEL_EINVAL;
     if (ring ? (s->key_size || s->value_size || (s->max_entries & (s->max_entries-1U)) ||
                (s->max_entries & (BOAROS_PAGE_SIZE-1U))) :
         (!s->value_size || (sequence ? s->key_size!=0 :
             !s->key_size || (array && s->key_size!=4)))) return -KERNEL_EINVAL;
+    if (fd_array && (s->key_size!=4 || s->value_size!=4 ||
+        (s->map_flags&~(F_RDONLY|F_WRONLY)))) return -KERNEL_EINVAL;
+    if (stack && (s->key_size!=4 || s->value_size%8 ||
+        s->value_size/8>BPF_STACK_DEPTH_MAX ||
+        (s->map_flags&~(F_RDONLY|F_WRONLY))))return -KERNEL_EINVAL;
     if (!ring && (s->key_size>BOAROS_PAGE_SIZE || s->value_size>UINT32_MAX-7U)) return -KERNEL_E2BIG;
     struct bpf_map *m=0;
     if (kernel_heap_allocate_zeroed(heap,1,sizeof *m,(void **)&m)) return -KERNEL_ENOMEM;
     m->heap=heap; m->pages=pages; m->spec=*s; m->references=1;
     m->cpus=kernel_cpu_get_boot_count(); m->stride=align8(s->value_size);
     m->key_bytes=align8(s->key_size);
-    m->key_offset=lru?sizeof(struct bpf_lru_entry):0;
+    m->key_offset=lru?sizeof(struct bpf_lru_entry):stack?sizeof(struct bpf_stack_entry):0;
     m->value_bytes=m->stride*(pc ? m->cpus : 1U);
     kernel_raw_lock_init(&m->lock,KERNEL_RAW_RANK_OBJECT);
     int err=-KERNEL_ENOMEM;
+    if (fd_array) { *out=m; return 0; }
     if (ring) { err=bpf_ring_create(heap,pages,s->max_entries,&m->ring); if (err) goto fail; }
     else if (array || sequence) {
         if (m->value_bytes && s->max_entries>SIZE_MAX/m->value_bytes) goto fail;
@@ -178,6 +187,33 @@ int bpf_map_create(struct kernel_heap *heap, struct physical_page_allocator *pag
     }
     *out=m; return 0;
 fail: bpf_map_put(m); return err;
+}
+int bpf_map_stack_id(struct bpf_map *m,const uint64_t *frames,uint32_t depth,uint64_t flags)
+{
+    if(m->spec.type!=BPF_STORAGE_STACK_TRACE || !depth || depth>m->spec.value_size/8)
+        return -KERNEL_EINVAL;
+    const unsigned char *bytes=(const void *)frames;
+    uint32_t hash=2166136261U;
+    for(size_t i=0;i<depth*sizeof(*frames);i++)hash=(hash^bytes[i])*16777619U;
+    uint32_t id=hash&(m->bucket_count-1U);
+    KERNEL_RAW_SCOPE(guard,&m->lock);
+    struct bpf_entry **slot=find_entry(m,&id),*entry=*slot;
+    if(entry){
+        struct bpf_stack_entry *stack=(void *)entry->bytes;
+        if(stack->hash==hash && ((flags&(1U<<9)) ||
+            (stack->depth==depth && !memcmp(entry_value(m,entry),frames,depth*8U))))
+            return (int)id;
+        if(!(flags&(1U<<10)))return -KERNEL_EEXIST;
+    }else{
+        if(m->count==m->spec.max_entries || !m->free)return -KERNEL_ENOMEM;
+        entry=m->free;m->free=entry->next;entry->next=NULL;
+        memcpy(entry_key(m,entry),&id,sizeof(id));*slot=entry;m->count++;
+    }
+    *(struct bpf_stack_entry *)entry->bytes=(struct bpf_stack_entry){hash,depth};
+    unsigned char *value=entry_value(m,entry);
+    memcpy(value,frames,depth*8U);
+    memset(value+depth*8U,0,m->spec.value_size-depth*8U);
+    return (int)id;
 }
 int bpf_map_freeze(struct bpf_map *m)
 {
@@ -332,7 +368,12 @@ void bpf_map_borrow_end(struct bpf_map *m)
 }
 void *bpf_map_lookup_borrowed(struct bpf_map *m,const void *key,unsigned cpu)
 {
-    if (m->ring || is_sequence(m) || !key || cpu>=m->cpus) return 0;
+    if (m->ring || is_sequence(m) || bpf_map_type_fd_array(m->spec.type) ||
+        !key || cpu>=m->cpus) return 0;
+    if (is_array(m)) {
+        void *value=lookup_locked(m,key,0);
+        return value && is_percpu(m) ? (unsigned char *)value+cpu*m->stride : value;
+    }
     KERNEL_RAW_SCOPE(g,&m->lock);
     if (!m->borrowers) __builtin_trap();
     void *p=lookup_locked(m,key,1);

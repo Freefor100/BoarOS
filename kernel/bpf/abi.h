@@ -17,7 +17,7 @@ enum bpf_command {
     BPF_LINK_GET_FD_BY_ID, BPF_LINK_GET_NEXT_ID, BPF_ENABLE_STATS,
     BPF_ITER_CREATE, BPF_LINK_DETACH, BPF_PROG_BIND_MAP,
 };
-enum { BPF_SOCKET_FILTER=1, BPF_KPROBE=2, BPF_TRACEPOINT=5, BPF_RAW_TRACEPOINT=17 };
+enum { BPF_SOCKET_FILTER=1, BPF_KPROBE=2, BPF_TRACEPOINT=5, BPF_PERF_EVENT=7, BPF_RAW_TRACEPOINT=17 };
 union bpf_attribute {
     struct {
         uint32_t type,key_size,value_size,max_entries,flags,inner_fd,numa;

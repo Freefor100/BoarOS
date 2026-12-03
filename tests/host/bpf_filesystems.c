@@ -23,6 +23,8 @@ static unsigned char kernel_btf_bytes[]={0x9f,0xeb,1,0,24,0,0,0};
 const void *kernel_bpf_kernel_btf(uint32_t *size){*size=sizeof(kernel_btf_bytes);return kernel_btf_bytes;}
 void bpf_object_get(struct bpf_object *o){assert(o->references);o->references++;}
 void bpf_object_put(struct bpf_object *o){assert(o->references);o->references--;}
+void bpf_object_user_get(struct bpf_object *o){bpf_object_get(o);}
+void bpf_object_user_put(struct bpf_object *o){bpf_object_put(o);}
 struct kernel_cpu *riscv_smp_cpu(unsigned logical){return logical?0:kernel_cpu_current();}
 int kernel_bpffs_pin_inode(struct kernel_vfs_instance *,uint64_t,const char *,struct bpf_object *,uint32_t);
 static void read_text(struct kernel_vfs_mount *m,uint64_t parent,const char *name,const char *expected)
@@ -62,6 +64,52 @@ static void pins(void)
     assert(kernel_bpffs_pin_inode(instance(m),1,"ro",&object,0)==-KERNEL_EROFS);
     assert(ops(m)->mkdir(m,1,"ro",0755,0)==-KERNEL_EROFS);assert(!ops(m)->unmount(m));
 }
+
+static void software_pmu(struct kernel_vfs_mount *m, uint64_t dev, uint64_t system)
+{
+    uint64_t bus = find(m, 1, "bus", NULL);
+    uint64_t source = find(m, bus, "event_source", NULL);
+    uint64_t devices = find(m, source, "devices", NULL);
+    uint64_t link = find(m, devices, "software", NULL);
+    uint64_t software = find(m, dev, "software", NULL);
+    uint64_t type = find(m, software, "type", NULL);
+    struct kernel_vfs_file f = {0};
+    uint64_t pos = 0;
+
+    open_id(m, dev, &f);
+    assert(expect_entry(&f, &pos, ".", dev) == 4);
+    assert(expect_entry(&f, &pos, "..", 1) == 4);
+    assert(expect_entry(&f, &pos, "system", system) == 4);
+    assert(expect_entry(&f, &pos, "software", software) == 4);
+    expect_end(&f, pos);
+    close_file(&f);
+
+    open_id(m, devices, &f);
+    pos = 0;
+    assert(expect_entry(&f, &pos, ".", devices) == 4);
+    assert(expect_entry(&f, &pos, "..", source) == 4);
+    assert(expect_entry(&f, &pos, "software", link) == 10);
+    expect_end(&f, pos);
+    close_file(&f);
+
+    open_id(m, link, &f);
+    char target[64];
+    size_t n;
+    const char expected[] = "../../../devices/software";
+    assert(!ops(m)->readlink(f.private_data, target, sizeof(target), &n));
+    assert(n == sizeof(expected) - 1 && !memcmp(target, expected, n));
+    close_file(&f);
+
+    open_id(m, type, &f);
+    struct kernel_vfs_stat st;
+    assert(!ops(m)->stat(&f, &st) && st.mode == (KERNEL_VFS_S_IFREG | 0444));
+    char *data = NULL;
+    assert(!ops(m)->snapshot(f.private_data, &heap, NULL, NULL, &data, &n));
+    assert(n == 2 && !memcmp(data, "1\n", n));
+    kernel_heap_release(&heap, data);
+    close_file(&f);
+}
+
 static void metadata(void)
 {
     struct kernel_vfs_mount *m=0;
@@ -100,6 +148,7 @@ static void metadata(void)
     m=0;assert(!kernel_sysfs_mount(&heap,0,&m));
     uint64_t dev=find(m,1,"devices",0),system=find(m,dev,"system",0),cpu=find(m,system,"cpu",0);
     read_text(m,cpu,"possible","0-1\n");read_text(m,cpu,"online","0\n");
+    software_pmu(m,dev,system);
     uint64_t k=find(m,1,"kernel",0),btf=find(m,k,"btf",0);open_id(m,find(m,btf,"vmlinux",0),&f);
     unsigned char bytes[20];assert(!ops(m)->pread(f.private_data,1,bytes,sizeof(bytes),&n));
     assert(n==sizeof(kernel_btf_bytes)-1&&!memcmp(bytes,kernel_btf_bytes+1,n));
