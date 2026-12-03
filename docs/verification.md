@@ -34,25 +34,22 @@ BoarOS 用同一用户程序对照 Linux 应用二进制接口（Application Bin
 
 ---
 
-## 一、四层验证金字塔总览
+## 一、验证方法
 
-```mermaid
-flowchart BT
-    L1["第一层：宿主确定性并发与故障注入（tests/host/）<br/>直接编译真实内核模块 · 精确线程握手复现竞态 · 内存耗尽与 I/O 错误注入"]
-    L2["第二层：双架构客机与多核组合验证（tests/riscv/ · tests/loongarch/ · tests/smp/）<br/>真实 Sv39 / LA464 页表与硬件异常 · 1～8 核调度与跨核 TLB · 持久化与磁盘校验"]
-    L3["第三层：同 ELF 上游 Linux 差分 ABI 验证（tests/diff-abi/）<br/>同一原始系统调用程序与同一磁盘镜像分别在 Linux 与 BoarOS 运行 · 主清单 1,744 项逐字段严格比对"]
-    L4["第四层：真实生态应用、离线自编译与上游系统工具（tests/userland/ · tests/workloads/）<br/>229 项真实程序矩阵 · 客体内离线 GCC 完整编译链 · 原版 bpftool / bpftrace / strace 7.3"]
-
-    L1 --> L2 --> L3 --> L4
-```
+| 验证方法 | 观察对象 |
+| --- | --- |
+| 宿主并发与故障注入 | 用握手控制并发执行顺序，在指定操作注入错误，检查资源归还和恢复。 |
+| 双架构客机 | 分别启动 RISC-V 和 LoongArch，检查架构相关的异常、中断、页表及多核执行。 |
+| Linux 专题对照 | 在相同的可执行与可链接格式（Executable and Linkable Format，ELF）程序和磁盘输入下，比较两套内核的返回值与状态。 |
+| 真实用户程序 | 运行现有工具、数据库与编译器，检查内核能力怎样组合成应用行为。 |
 
 并发专项通过显式握手让各线程停在指定位置，例如让写者在旧版本尚未写回时再次写入。资源专项记录运行前后的物理页、内核对象或描述符引用数，检查所操作对象是否归还。存储验证使用独立的磁盘镜像副本，正常退出时检查文件系统一致性，恢复专项继续检查选定中断点之后可恢复的数据和元数据。
 
 ---
 
-## 二、分层验证详解
+## 二、各类验证怎样运行
 
-### 第一层：宿主确定性并发交错与故障注入
+### 宿主并发与故障注入
 
 许多关键的内核缺陷（例如物理内存耗尽时的半成品回滚、磁盘写入中途返回硬件错误、两颗核同时撤销与固定同一物理页）在普通用户态程序里极难稳定触发。
 
@@ -60,34 +57,20 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 - **精确故障注入**：在任意一次页分配、堆分配、磁盘块读写或用户拷贝中精确注入失败，验证内核是否完整回滚、不泄漏任何引用且不破坏原有有效状态。
 - **确定性并发交错**：利用宿主机多线程与显式屏障握手，稳定覆盖 `futex` 重排、共享映射并发打洞（`MADV_REMOVE`）、ext4 多目录并发创建与单方事务中止、锁序审计（开启 `LOCK_DEBUG=1`）以及四组“单核/多核 × 锁调试开关”矩阵。
 
-### 第二层：双架构真实客机与多核组合测试
+### 双架构客机与多核组合测试
 
 宿主测试无法替代真实处理器的内存管理单元（Memory Management Unit，MMU）、异常陷入、指令缓存同步与虚拟外设直接内存访问（Direct Memory Access，DMA）。
 
-- **双架构独立验收**：`tests/riscv/` 与 `tests/loongarch/` 分别在真实 QEMU `virt` 上验证 4 KiB / 2 MiB（Sv39）与 16 KiB / 32 MiB（LA464）页表、写时复制、原生大页、浮点与向量寄存器上下文切换、PCI/MMIO 外设中断以及异常恢复，绝不用单一架构的通过结果替代另一架构。
+- **双架构独立验收**：`tests/riscv/` 与 `tests/loongarch/` 分别在真实 QEMU `virt` 上验证 4 KiB / 2 MiB（Sv39）与 16 KiB / 32 MiB（LA464）页表、写时复制、原生大页、浮点与向量寄存器上下文切换、PCI/MMIO 外设中断以及异常恢复，两种架构分别记录结果。
 - **多核受控与压力组合**：`tests/smp/` 在 1～8 核与 512 MiB / 1 GiB 内存配置下验证从核启停、每核就绪队列与实时/公平负载均衡、跨核 TLB 失效与页退休，并通过真实组合压力测试同时运行共享内存回收、管道/`futex` 取消、SQLite 日志/WAL 事务与重启恢复。
 
-### 第三层：同 ELF 上游 Linux 差分 ABI 验证
+### Linux 专题对照
 
-兼容 Linux 接口最怕“照着文档理解写偏了细节”。BoarOS 在 `tests/diff-abi/` 中建立了一套全自动的**差分验证框架（Differential ABI Harness）**：
+每个专题有独立程序和结果清单。执行器从同一个磁盘模板为 BoarOS 和参考 Linux 各创建一张运行盘，再启动同一程序。程序记录返回值、错误码、文件内容或退出状态。执行器按清单提取记录并比较，同时检查退出状态和磁盘一致性。参考 Linux 版本见仓库固定资料。
 
-```mermaid
-flowchart LR
-    ELF["同一个无 libc 原始系统调用 ELF（/init）<br/>+ 同一份 ext4 磁盘镜像副本"]
-    Linux["固定版本的上游参考 Linux 内核<br/>（同一 QEMU 机型、核数与内存）"]
-    Boar["BoarOS 生产内核<br/>（同一 QEMU 机型、核数与内存）"]
-    Norm["协议规范化提取<br/>（返回值 / errno / 文件大小 / 偏移 / 退出状态 / 载荷哈希）"]
-    Diff["严格逐条 Diff + 资源归还与 e2fsck 核对"]
+例如，`make test-selected-abi-riscv` 用跨页无效缓冲区检查定位向量写入已经完成的前缀。`make test-sigreturn-boundary-riscv` 检查信号处理结束时恢复的执行状态。各主题的入口和输出见[专题对照指南](modules/differential-abi.md)。接口语义见[系统调用索引](syscalls.md)。
 
-    ELF --> Linux --> Norm
-    ELF --> Boar --> Norm
-    Norm --> Diff
-```
-
-- **覆盖规模**：主清单 `tests/diff-abi/cases.txt` 累计覆盖 **1,744 项** 系统调用行为记录（另有 26 份专题聚焦清单），涵盖文件读写与部分拷贝前缀（含跨页无效指针边界）、文件截断与稀疏空洞、纳秒级时间戳与 `relatime` 策略、符号链接与命名空间改名、记录锁与打开文件锁、信号投递与恢复、进程组/会话/作业控制、调度策略与实时带宽限流、资源限额与统计、凭据与能力集、以及双栈 TCP/UDP 套接字等。
-- **防误判设计**：所有参考输入（上游 Linux commit、内核配置、测试源码与工具链）均通过哈希清单固定（见 `references/sources.tsv`）；比较器本身也配有反向自测（刻意制造错误返回值、乱序、缺失或超时），确保验证框架绝不会将不完整运行误判为通过。详见 [Linux 双架构 ABI 对照](modules/differential-abi.md)。
-
-### 第四层：真实用户态程序矩阵、离线自编译与上游系统工具
+### 真实程序、离线编译与上游工具
 
 通过单点系统调用测试后，最终试金石是运行未经修改的真实 Linux 软件生态：
 
@@ -108,7 +91,7 @@ flowchart LR
 | **宿主并发与故障注入** | `make test-sync-host` / `make test-wait-host` / `make test-mm-pin-host` / `make test-ext4-backend-parallel-host` / `make test-bpf-host` | 锁序与并发交错、页固定借用、多核目录并行、eBPF 校验与 BTF 解析 |
 | **双架构基础与驱动** | `make test-riscv` / `make test-loongarch` | RISC-V 64 与 LoongArch 64 核心子系统与驱动回归 |
 | **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
-| **Linux 差分 ABI** | `make test-diff-abi-riscv` | 同 ELF 与参考 Linux 的 1,744 项系统调用严格差分 |
+| **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界 |
 | **真实程序与离线编译** | `make test-offline-c-riscv` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序矩阵 |
 
 更多测试目录组织方式见 [测试目录说明](../tests/README.md)；各模块的定向测试入口收束在对应子系统文档末尾。

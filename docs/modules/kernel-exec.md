@@ -110,7 +110,6 @@ $$\text{budget} = \max\left(128\ \text{KiB},\ \min\left(\frac{\text{RLIMIT\_STAC
 ```sh
 # 主线进程替换、根盘初始化与 glibc 静态/动态/PIE 验收
 make test-root-init-riscv
-make test-root-init-riscv
 make test-glibc-riscv
 make test-riscv
 
@@ -119,9 +118,9 @@ python3 tests/userland/run.py --workload exec_capacity --arch riscv --cpus 1 --m
 python3 tests/userland/run.py --workload exec_capacity --arch loongarch --cpus 1 --memory 512M --only boaros
 python3 tests/tools/test-init-config.py
 
-# execveat 与双侧 Linux 差分（含脚本嵌套、CLOEXEC、noexec、set-ID 与 CLONE_FS）
+# 执行接口和装载边界检查
 python3 tests/userland/run.py --workload execveat --arch riscv --cpus 1 --memory 512M --kernel <kernel> --output <dir>
-make test-diff-abi-riscv
+make test-elf-boundary-riscv
 
 # 凭据与文件能力宿主反例及 ext4 扩展属性样本测试
 sh tests/host/credentials.sh

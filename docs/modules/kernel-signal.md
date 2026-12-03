@@ -71,7 +71,7 @@ sequenceDiagram
 <details>
 <summary>展开查看：定向验证入口</summary>
 
-- **同 ELF Linux 信号与返回帧差分**：`tests/diff-abi/signals.c`、`tests/diff-abi/sigreturn.c`、`make test-diff-abi-riscv`。
+- **Linux 信号专题对照**：`make test-signal-wait-abi-riscv` 检查信号等待，`make test-sigreturn-boundary-riscv` 检查返回帧。
 - **专用栈、自动重启与浮点/向量信号现场**：`tests/workloads/signal/`、`tests/userland/riscv-vector.py`。
 - **多核并发信号与组停止**：`make test-user-smp-riscv`、`make test-user-smp-composition-riscv`。
 

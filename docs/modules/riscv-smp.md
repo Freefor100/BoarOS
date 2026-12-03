@@ -100,6 +100,7 @@ make test-user-smp-rt-host
 
 # 真实多核客机验证（调度、运行时、公平/实时均衡、多子系统压力组合）
 make test-user-smp-riscv INIT_CONFIG=config/init.json
+# 运行定位向量读写、映射和套接字专题，再检查实际程序及线程运行环境
 make test-user-smp-runtime-riscv INIT_CONFIG=config/init.json
 make test-user-smp-fair-riscv
 make test-user-smp-rt-riscv

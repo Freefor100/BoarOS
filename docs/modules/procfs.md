@@ -112,8 +112,8 @@ flowchart LR
 make test-proc-index-host
 make test-proc-maps-host
 
-# RISC-V / LoongArch 差分 ABI 与定向用户态测试
-make test-diff-abi-riscv
+# RISC-V 的 procfs 系统调用专题对照
+make build/diff-abi/proc-rv
 python3 -B tests/diff-abi/harness.py --kernel kernel-rv --program build/diff-abi/proc-rv \
   --case-manifest tests/diff-abi/proc-cases.txt
 ```

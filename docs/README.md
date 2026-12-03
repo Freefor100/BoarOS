@@ -18,6 +18,8 @@
 
 ## 核心支柱文档
 
+[系统调用覆盖与语义索引](syscalls.md)按名称和编号查询两架构的接入范围，以及每项的调用、返回和验证。
+
 | 文档 | 核心主题 |
 | :--- | :--- |
 | **[评测分支主页](../README.md)** | 双架构交付、评测镜像与本地运行入口 |
@@ -95,7 +97,7 @@
 
 ## 专题剖析、验证与实验工具
 
-- **[Linux 双架构 ABI 差分验证](modules/differential-abi.md)**：同 ELF 对比参考 Linux 的 1,744 项主清单系统调用差分框架与规范化协议。
+- **[Linux 双架构 ABI 差分验证](modules/differential-abi.md)**：在固定 Linux 和 BoarOS 上运行同一专题程序，比较返回值、错误和状态。
 - **[用户程序构建与离线自编译环境](modules/program-environment.md)**：完整上游应用（BusyBox、musl/glibc、Alpine 离线编译器）的构建与核验流程。
 - **[epoll 对象与事件通知机制](learning/epoll-subsystem.md)**：监听对象登记身份、环形嵌套图检查与事件通知关系。
 - **[epoll 事件交付与并发取消](learning/epoll-delivery.md)**：用户空间结果拷贝提交、并发扫描与对象生命周期协调。

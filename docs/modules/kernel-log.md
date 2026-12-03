@@ -84,9 +84,9 @@ flowchart LR
 # 宿主单测（环形覆盖、512 项上限、双游标隔离、并发消费读与页故障边界）
 make test-log-host
 
-# 客户机系统调用与同 ELF Linux 差分（含 BusyBox dmesg / -r / -c / -n 行为）
+# 客机环境与用户态日志行为
 make test-environment-riscv
-make test-diff-abi-riscv
+make test-userland-riscv
 ```
 
 </details>

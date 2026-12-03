@@ -1,6 +1,6 @@
 # Linux 系统调用统一分派与通用系统接口
 
-系统调用是用户空间程序向操作系统内核请求服务的受控入口。RISC-V 64 的 `ECALL` 使用 `a7` 传递调用号、`a0..a5` 传递参数，LoongArch 64 的 `SYSCALL` 使用 `$a7`（`regs[11]`）传递调用号。两种架构的陷入入口将请求封装为 `struct kernel_syscall_request`，交给 `kernel/syscall/` 的共享分派器处理。当前接入 **RISC-V 286 个**、**LoongArch 282 个** Linux 系统调用编号。
+系统调用是用户空间程序向操作系统内核请求服务的受控入口。RISC-V 64 的 `ECALL` 使用 `a7` 传递调用号、`a0..a5` 传递参数，LoongArch 64 的 `SYSCALL` 使用 `$a7`（`regs[11]`）传递调用号。两种架构的陷入入口将通用请求封装为 `struct kernel_syscall_request`，交给 `kernel/syscall/` 的共享分派器处理。RISC-V 的 `getpid` 可在陷入入口完成身份查询和返回。RISC-V 接入 **286 个**、LoongArch 接入 **282 个**编号，包括旧号 `renameat(38)`。参数、支持范围和参考 Linux 编号见[系统调用覆盖与语义索引](../syscalls.md)。
 
 ---
 
@@ -122,7 +122,7 @@ flowchart LR
 
 ### 定向验证入口
 
-- **全量同 ELF Linux 差分验证**：`make test-diff-abi-riscv`（主清单 1,744 项系统调用行为对照）。
+- `make test-selected-abi-riscv` 对照定位向量读写、文件锁、映射及套接字参数边界。专用入口见 [Linux 专题对照](differential-abi.md)。
 - **新增接口族对照消费者**：`python3 tests/userland/api8.py`、`tests/userland/seccomp.py`、`tests/userland/native_aio.c`。
 - **边界与参数错误序专项**：`make test-abi-boundary-riscv`、`make test-abi-boundary-loongarch`。
 
