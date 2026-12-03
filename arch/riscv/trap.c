@@ -137,6 +137,22 @@ static int user_page_fault_access(uint64_t scause, uint32_t *access)
     }
 }
 
+#if !BOAROS_COST_DIAGNOSTICS
+static __attribute__((noinline)) void riscv_trace_getpid_enter(struct kernel_task *,
+    const struct riscv_trap_frame *);
+
+static inline void riscv_return_scalar_syscall(struct kernel_task *caller,
+    struct riscv_trap_frame *frame,uint64_t number,int64_t value)
+{
+    if (__builtin_expect(kernel_bpf_events_active(
+            (1U<<KERNEL_TRACE_SYS_EXIT)|KERNEL_BPF_DEFERRED_MASK),0))
+        kernel_bpf_trace_exit_slow(caller,number,value,frame->a0,4);
+    frame->a0=(uint64_t)value;
+    frame->sepc+=4;
+    if (caller->ptrace) kernel_ptrace_syscall_exit(caller,frame,number);
+}
+#endif
+
 void riscv_trap_dispatch(struct riscv_trap_frame *frame)
 {
 #if BOAROS_COST_DIAGNOSTICS
@@ -167,23 +183,24 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
              (option - LINUX_PR_SET_TIMERSLACK <= LINUX_PR_GET_TIMERSLACK - LINUX_PR_SET_TIMERSLACK));
         if (__builtin_expect(fast_meta != 0, 0) && !tracer &&
                              frame->sepc <= UINT64_MAX - 4 &&
-                             !__atomic_load_n(&caller->seccomp_mode, __ATOMIC_RELAXED) &&
-                             !kernel_bpf_trace_active()) {
-            int64_t value;
+                             !__atomic_load_n(&caller->seccomp_mode, __ATOMIC_RELAXED)) {
             if (number == LINUX_SYSCALL_GETPID) {
+                if (__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SYS_ENTER),0))
+                    riscv_trace_getpid_enter(caller,frame);
                 kernel_pid_t pid;
                 if (kernel_task_user_tgid(caller, &pid) != KERNEL_TASK_STATUS_OK) riscv_trap_fatal(frame);
-                value = pid;
-            } else if (option == LINUX_PR_SET_TIMERSLACK) {
-                kernel_task_timerslack_set(caller, frame->a1);
-                value = 0;
-            } else value = (int64_t)kernel_task_timerslack_get(caller);
-            kernel_bpf_trace_exit(caller, number, value,frame->a0);
-            frame->a0 = (uint64_t)value;
-            frame->sepc += 4;
-            if (caller->ptrace) kernel_ptrace_syscall_exit(caller, frame, number);
+                riscv_return_scalar_syscall(caller,frame,LINUX_SYSCALL_GETPID,pid);
+                return;
+            }
+            if (__builtin_expect(kernel_bpf_trace_active(),0)) goto dispatch_syscall;
+            int64_t value=0;
+            if (option == LINUX_PR_SET_TIMERSLACK)
+                kernel_task_timerslack_set(caller,frame->a1);
+            else value=(int64_t)kernel_task_timerslack_get(caller);
+            riscv_return_scalar_syscall(caller,frame,LINUX_SYSCALL_PRCTL,value);
             return;
         }
+dispatch_syscall: ;
 #endif
         struct kernel_syscall_request request = {
             .number = frame->a7,
@@ -499,3 +516,12 @@ void riscv_bpf_first_return(struct riscv_trap_frame *frame)
     if(frame->a7==220 || frame->a7==435)
         kernel_bpf_trace_exit_pc(kernel_task_current(),frame->a7,0,kernel_task_current()->clone_arg0,0);
 }
+
+#if !BOAROS_COST_DIAGNOSTICS
+static void riscv_trace_getpid_enter(struct kernel_task *caller,
+    const struct riscv_trap_frame *frame)
+{
+    const uint64_t arguments[6]={frame->a0,frame->a1,frame->a2,frame->a3,frame->a4,frame->a5};
+    kernel_bpf_trace_enter_slow(caller,LINUX_SYSCALL_GETPID,arguments);
+}
+#endif

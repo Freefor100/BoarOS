@@ -82,6 +82,7 @@ extern uint32_t bpf_stats_users;
 struct bpf_perf {
     struct bpf_object object;
     struct bpf_perf *next,*previous;
+    struct bpf_perf *trace_program_next;
     struct kernel_bpf_program *program;
     struct kernel_task *target_task;
     struct bpf_link *link; /* weak; protected by trace lock */

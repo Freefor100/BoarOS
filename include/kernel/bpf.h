@@ -55,17 +55,15 @@ extern uint32_t kernel_bpf_trace_mask;
  * generation independently before accessing any published object. */
 static inline uint32_t kernel_bpf_events_active(uint32_t mask)
 {
-    uint32_t active;
 #if defined(__loongarch__)
+    uint32_t active;
     __asm__ volatile("pcalau12i %0, %%pc_hi20(kernel_bpf_trace_mask)\n\t"
                      "ld.w %0, %0, %%pc_lo12(kernel_bpf_trace_mask)"
                      : "=&r"(active) : "m"(kernel_bpf_trace_mask));
-#else
-    __asm__ volatile("1: auipc %0, %%pcrel_hi(kernel_bpf_trace_mask)\n\t"
-                     "lw %0, %%pcrel_lo(1b)(%0)"
-                     : "=&r"(active) : "m"(kernel_bpf_trace_mask));
-#endif
     return active&mask;
+#else
+    return __atomic_load_n(&kernel_bpf_trace_mask,__ATOMIC_RELAXED)&mask;
+#endif
 }
 static inline int kernel_bpf_event_active(unsigned id)
 { return kernel_bpf_events_active(1U<<id)!=0; }
