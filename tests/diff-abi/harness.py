@@ -186,7 +186,7 @@ def run(args):
         shutil.copyfile(args.kernel, kernel_snapshot)
         shutil.copyfile(args.program, program_snapshot)
         manifest_snapshot = directory / 'cases.txt'
-        shutil.copyfile(getattr(args, 'case_manifest', None) or HERE / 'cases.txt', manifest_snapshot)
+        shutil.copyfile(args.case_manifest, manifest_snapshot)
         metadata.update(boaros_sha256=digest(kernel_snapshot),
                         program_sha256=digest(program_snapshot),
                         case_manifest_sha256=digest(manifest_snapshot))
@@ -232,7 +232,9 @@ def run(args):
                 run_logged(command, logfile, args.timeout)
                 raw = logfile.read_text(errors='replace')
                 result = normalize(raw, expected)
-                if platform == 'boaros' and not profile.root_success(raw,42):
+                if platform == 'boaros' and not (
+                    profile.root_success(raw, 42) or profile.root_poweroff_success(raw)
+                ):
                     raise RuntimeError('BoarOS did not report successful full resource cleanup')
                 if platform == 'boaros':
                     run_logged(['e2fsck','-fn',str(target)],directory / (name + '-fsck.log'))
@@ -278,13 +280,14 @@ def main():
     args = parser.parse_args()
     profile=PROFILES[args.arch]
     args.kernel=args.kernel or ROOT/profile.kernel
-    args.program=args.program or (BUILD/'cases-rv' if args.arch=='riscv' else ROOT/'build/loongarch/diff-abi-cases')
     if args.arch=='loongarch' and not args.output:args.output=ROOT/'build/loongarch/diff-abi-run'
     if args.cache_key:
         print(identity(args.linux_config)[0])
     elif args.build_linux:
         print(linux_build(args.linux_config)[0])
     else:
+        if args.program is None or args.case_manifest is None:
+            parser.error('a comparison requires --program and --case-manifest')
         run(args)
 
 if __name__ == '__main__':

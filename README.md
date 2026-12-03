@@ -8,7 +8,7 @@
   <a href="docs/modules/riscv-boot.md"><img src="https://img.shields.io/badge/RISC--V-64--bit%20Sv39-0369A1?style=for-the-badge&logo=riscv&logoColor=white" alt="RISC-V 64"></a>
   <a href="docs/modules/loongarch-boot.md"><img src="https://img.shields.io/badge/LoongArch-64--bit%20LA464-9F1239?style=for-the-badge" alt="LoongArch 64"></a>
   <a href="docs/design.md"><img src="https://img.shields.io/badge/Kernel-Monolithic-059669?style=for-the-badge" alt="Monolithic Kernel"></a>
-  <a href="docs/modules/kernel-syscall.md"><img src="https://img.shields.io/badge/Compatibility-Linux%20ABI-D97706?style=for-the-badge&logo=linux&logoColor=white" alt="Linux ABI Compatible"></a>
+  <a href="docs/syscalls.md"><img src="https://img.shields.io/badge/Compatibility-Linux%20ABI-D97706?style=for-the-badge&logo=linux&logoColor=white" alt="Linux ABI Compatible"></a>
   <a href="docs/modules/riscv-smp.md"><img src="https://img.shields.io/badge/SMP-1~8%20Cores-6D28D9?style=for-the-badge" alt="SMP 1~8 Cores"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0-475569?style=for-the-badge" alt="License"></a>
 </p>
@@ -19,7 +19,7 @@
 
 **BoarOS** 是一个面向 **RISC-V 64** 和 **LoongArch 64** 的宏内核操作系统。调度、虚拟内存、文件系统和网络协议栈都在内核空间中运行。BoarOS 以兼容 Linux 应用二进制接口（Application Binary Interface，ABI）为目标，使应用可以按 Linux 规定的系统调用编号、参数布局和返回规则访问内核。内核主体用 GNU C11 编写，启动、异常入口和上下文切换等架构相关代码使用汇编。核心代码约 **14.6 万行**。
 
-BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmetric Multiprocessing，SMP）**，接入 **286 个（RISC-V）／282 个（LoongArch）** Linux 系统调用编号。客体机可执行基于 `musl` 或 `glibc` 的静态与动态链接程序，验证程序包括 **BusyBox、Lua、`strace`、原版 `bpftool` 和 `bpftrace`**。C 工具链可在客体机内离线完成预处理、编译、汇编、链接和执行。
+BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmetric Multiprocessing，SMP）**，接入 **286 个（RISC-V）／282 个（LoongArch）** 系统调用编号。编号、参数和支持范围见[系统调用覆盖与语义索引](docs/syscalls.md)。客体机可执行基于 `musl` 或 `glibc` 的静态与动态链接程序，验证程序包括 **BusyBox、Lua、`strace`、原版 `bpftool` 和 `bpftrace`**。C 工具链可在客体机内离线完成预处理、编译、汇编、链接和执行。
 
 两种架构均已运行 **Git、SQLite、DuckDB、RocksDB、PostgreSQL 和 NGINX**。验证场景包括 Git 工作树扫描、数据库事务与检查点、磁盘临时文件排序、后台文件归并和反向代理。 [真实应用验证与性能对照](docs/performance.md#六真实应用的性能对照)
 
@@ -31,7 +31,7 @@ BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmet
 > **推荐阅读路线**
 > - 了解内核全局架构与多核并发模型：[系统总体架构设计](docs/design.md)
 > - 了解性能瓶颈归因方法与核心数据路径优化：[性能工程与关键优化](docs/performance.md)
-> - 查阅系统调用的实现和对应测试：[接口行为与验证](docs/verification.md)
+> - 按名称或编号查阅[系统调用覆盖与语义索引](docs/syscalls.md)。代表性接口的行为检查见[接口行为与验证](docs/verification.md)。
 > - 全国大学生计算机系统能力大赛（OSComp）的评测构建与赛题适配见 `oscomp-compat` 分支。VisionFive 2 和龙芯 2K1000LA 的移植计划见[演进路线](docs/goals.md)。
 
 ---
@@ -44,7 +44,7 @@ BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmet
 | **多核并发** | 每核维护自己的就绪队列，也就是可以运行、正在等候调度的任务。共享地址空间中不相交的区间可以并发处理，ext4 按目录协调部分操作。TCP 连接按源地址、源端口、目的地址和目的端口分配给处理器核。 |
 | **性能观测** | 启用 `COST_DIAGNOSTICS` 可分别观察执行时间、锁等待、请求排队、设备等待和唤醒后等候运行的时间。用这些指标可以追查批量发布页表项、合并确认报文（Acknowledgment，ACK）、批量提交设备请求等操作的成本。 |
 | **Linux 接口与 eBPF** | 支持可写叠加文件系统（OverlayFS）、文件访问通知（`fanotify`）、挂载命名空间、原生大页及共享内存报文接收环（`TPACKET_V3`）。eBPF 允许用户程序将经过校验的小段代码交给内核执行，用于过滤报文和观察系统事件。内核从调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 与 `bpftrace` 使用。 |
-| **验证范围** | 宿主测试覆盖并发与故障注入。Linux 差分测试使用相同的可执行与可链接格式（Executable and Linkable Format，ELF）程序，主清单含 1,744 项。客体测试覆盖 229 个用户程序和离线编译，并使用上游工具验证接口行为。 |
+| **验证范围** | 宿主测试覆盖并发与故障注入。专题测试用同一个程序对照 Linux 的返回值、输出数据和可观察状态。客体测试覆盖 229 个用户程序和离线编译，并使用上游工具验证接口行为。 |
 
 ### 三个系统调用实例
 
@@ -217,7 +217,7 @@ BoarOS/
 ├── include/         # 内核公共头文件、架构抽象契约与 Linux UAPI 兼容定义
 ├── lib/             # 独立内核基础库函数
 ├── third_party/     # 第三方开源组件源码（lwext4、lwIP、离线 pahole/elfutils 归档）
-├── tests/           # 四层验证套件（宿主并发测试、双架构启动测试、Linux 差分测试、性能实验）
+├── tests/           # 宿主并发、双架构启动、Linux 专题对照与性能实验
 ├── tools/           # 根盘制作、BTF 嵌入、工具链构建脚本
 └── docs/            # 系统架构设计、性能优化、验证体系与全子系统技术手册
 ```
@@ -230,7 +230,7 @@ BoarOS/
 | :--- | :--- |
 | **[系统总体架构设计](docs/design.md)** | 双架构解耦设计、两级分层锁序模型、多核执行分工、对象生命周期与持久化契约 |
 | **[性能工程与关键优化](docs/performance.md)** | 内核成本归因、数据路径设计，以及数据库、文件读写和网络的 Linux 对照案例 |
-| **[正确性保证与验证体系](docs/verification.md)** | 宿主并发与故障注入、同 ELF Linux 差分验证（1,744 项）、229 真实程序与离线自编译 |
+| **[正确性保证与验证体系](docs/verification.md)** | 宿主故障注入、双架构客机验证、Linux 专题对照与真实应用运行 |
 | **[完整文档中心](docs/README.md)** | 全仓库 60+ 篇子系统技术手册、机制专题与参考文档的分类索引 |
 | **[工具链与环境指南](docs/toolchain.md)** | RISC-V / LoongArch 交叉编译环境、QEMU 模拟器与 Docker 镜像配置 |
 | **[演进路线与待完成项](docs/goals.md)** | 当前边界说明、多核扩展规划、功能缺口与实板移植路线 |

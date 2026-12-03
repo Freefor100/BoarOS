@@ -118,9 +118,9 @@ make test-files-partial-write-riscv
 make test-lwext4-host test-lwext4-metadata-host
 sh tests/host/lwext4-metadata.sh ownership
 
-# 用户态与同 ELF Linux 差分回归（含 utimensat、write maxbytes、pread 越界等全字段时间区间比对）
+# 客机用户程序与 ext4 时间戳测试
 make test-userland-riscv
-make test-diff-abi-riscv
+make test-ext4-timestamps-host
 ```
 
 在真实用户态差分对比中，测试不把时间戳归零比对，而是保留全部时间字段及操作前后 `CLOCK_REALTIME`（并在区间起始前留出 50 ms 窗口以兼容 Linux `current_time()` 粗粒度时钟特性），严格校验变更字段落入合法区间且相等/抑制关系与 Linux 一致；磁盘镜像测试最后均经独立 `e2fsck -fn` 校验格式完整性。

@@ -109,9 +109,8 @@ make test-memory-object-concurrency-host
 make test-tmpfs-host
 make test-file-mapping-concurrency-host
 
-# RISC-V 完整内核与差分 ABI / 真实用户态验证
+# RISC-V 上的映射、文件和用户程序验证
 make test-vma-riscv test-files-riscv
-make test-diff-abi-riscv
 make test-userland-riscv
 make test-fifo-riscv
 make test-offline-c-tmpfs-riscv

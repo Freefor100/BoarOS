@@ -112,6 +112,6 @@ flowchart LR
 
 - **宿主大页与锁页回归**：`tests/host/shm-hugetlb.sh`（覆盖高阶物理页、多附加、`SHM_REMAP`、`fork`、`IPC_RMID`、只读权限、`SHM_NORESERVE` 与配额回收）、`tests/host/shm-lock.sh`。
 - **用户态大页与查询测试**：`tests/userland/hugetlb.py`、`tests/workloads/resource/shm_query.c`。配置限额、描述符寿命和跨块分配使用 `tests/userland/api8.py --program shm_limits`。
-- **Linux 差分 ABI 与真实用户态验证**：`make test-diff-abi-riscv`（`tests/diff-abi/shm.c`）、`make test-userland-riscv`（`tests/userland/sysv_shm.h`）、`make test-stack-usage`。
+- **共享内存和 procfs 验证**：`make test-userland-riscv` 运行共享内存用例（`tests/userland/sysv_shm.h`），`make test-proc-sysvipc-host` 检查命名空间中的统计输出。
 
 </details>

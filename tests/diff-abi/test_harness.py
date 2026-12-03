@@ -35,6 +35,8 @@ class ProtocolTests(unittest.TestCase):
             kernel, program = base / 'kernel', base / 'program'
             kernel.write_bytes(b'original-kernel')
             program.write_bytes(b'original-program')
+            manifest = base / 'selected.txt'
+            manifest.write_text('result\n')
             def failing_build():
                 self.assertEqual((base / 'build/run/boaros-kernel').read_bytes(), b'original-kernel')
                 self.assertEqual((base / 'build/run/cases-rv').read_bytes(), b'original-program')
@@ -43,7 +45,7 @@ class ProtocolTests(unittest.TestCase):
                 raise RuntimeError('build failed')
             with patch.object(harness, 'BUILD', base / 'build'), patch.object(harness, 'linux_build', failing_build):
                 with self.assertRaisesRegex(RuntimeError, 'build failed'):
-                    harness.run(SimpleNamespace(kernel=kernel, program=program, timeout=1))
+                    harness.run(SimpleNamespace(kernel=kernel, program=program, case_manifest=manifest, timeout=1))
             metadata = json.loads((base / 'build/run/metadata.json').read_text())
             self.assertEqual(metadata['boaros_sha256'], harness.digest(base / 'build/run/boaros-kernel'))
             self.assertNotEqual(metadata['boaros_sha256'], harness.digest(kernel))
@@ -66,8 +68,10 @@ class ProtocolTests(unittest.TestCase):
                     calls.append(argv)
                     good=GOOD
                     if corrupt_last and len(calls)==4:good=good.replace('616263','616264')
-                    if len(calls)>2:
+                    if len(calls)==3:
                         good+='LA root owners released\nLA PID 1 exited reason=0x0000000000000001 status=0x000000000000002a\n'
+                    if len(calls)==4:
+                        good+='LA root owners released; pages=0x100 heap-live=0\nBoarOS: root owners released; reboot action=poweroff command=\n'
                     path.write_text(good)
                 args=SimpleNamespace(arch='loongarch',memory=['512M','1G'],kernel=kernel,program=program,
                     linux_kernel=linux,case_manifest=manifest,output=base/'run',timeout=1,qemu=str(qemu))

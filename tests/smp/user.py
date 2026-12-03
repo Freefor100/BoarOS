@@ -35,9 +35,11 @@ def validate(text, cpus, boaros, dynamic=False):
     validate_execution(text,cpus,boaros,require_parallel=True)
     return rows
 
-def validate_execution(text,cpus,boaros,require_parallel=False):
+def validate_execution(text,cpus,boaros,require_parallel=False,allow_poweroff=False):
     if boaros:
-        if not harness.PROFILES['riscv'].root_success(text,42):
+        profile=harness.PROFILES['riscv']
+        if not (profile.root_success(text,42) or
+                (allow_poweroff and profile.root_poweroff_success(text))):
             raise RuntimeError('PID1/heap/root closure missing')
         samples=re.findall(r'USER SMP hart=(0x[0-9a-f]+) traps=(0x[0-9a-f]+) returns=(0x[0-9a-f]+) local-irqs=(0x[0-9a-f]+) syscalls=(0x[0-9a-f]+)',text)
         if len(samples)!=cpus or len({row[0] for row in samples})!=cpus:
@@ -148,7 +150,8 @@ def main():
                     elif expected is None:rows=validate(text,cpus,target=='boaros',dynamic=bool(args.loader))
                     else:
                         rows=harness.normalize(text,expected)
-                        validate_execution(text,cpus,target=='boaros',require_parallel=args.require_parallel)
+                        validate_execution(text,cpus,target=='boaros',
+                                           require_parallel=args.require_parallel,allow_poweroff=True)
                         (folder/f'{target}.normalized').write_text(''.join(rows))
                     if reference is None:reference=rows
                     elif rows!=reference:
