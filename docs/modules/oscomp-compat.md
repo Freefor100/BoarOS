@@ -1,6 +1,6 @@
 # OSComp 双架构评测环境适配
 
-`oscomp-compat` 分支在通用 BoarOS 内核之上，构建了一套面向 RISC-V 64 与 LoongArch 64 双架构的离线交付与自动化评测适配层，覆盖初赛镜像（`pre-20250615`）与决赛公开镜像（`final-2026`）的启动引导、双盘管理、启动熵注入、单项测例监督以及官方判分采集。所有已知发布盘、C 标准库与判分脚本问题详见 [OSComp 测例与环境问题](../learning/oscomp-test-issues.md)。
+初赛和决赛各有自己的发布盘和启动入口。本页说明 BoarOS 如何准备辅助盘、引导用户程序、提供运行依赖及读取判分结果。各评测组实际执行的命令和结果含义见 [OSComp 评测说明](../learning/oscomp-test-issues.md)。
 
 ---
 
@@ -18,9 +18,9 @@
 - 决赛判分仓库检出 `final-2026` 分支至 `references/oscomp-testsuits/`；
 - 如镜像位于其他目录，可通过运行参数 `--images-dir` 指定。
 
-### 原盘只读保护与构建配置隔离
+### 宿主模板、客机运行盘与构建配置
 
-- **绝不就地修改原始发布盘**：普通本地诊断从原盘复制出可写运行副本；官方初赛本地复现入口 `make test-oscomp-pre`（`tests/oscomp/pre.py`）以只读方式挂载原盘，并为每台虚拟机创建独立的 **QEMU 写时复制镜像（QEMU Copy-On-Write version 2，QCOW2）** 承载运行期间的脏块写入，同时完全沿用原框架的构建流程、测试顺序与判分逻辑。
+- **运行盘**。原始发布盘作为宿主机模板。普通本地诊断使用可写副本。`make test-oscomp-pre` 使用原盘作为只读后备，为每台虚拟机创建独立的 QEMU 写时复制镜像（QEMU Copy-On-Write version 2，QCOW2）。客机写入运行盘的账户和测试数据留在该可写层。
 - **双架构独立构建配置**：默认 `make all` 离线生成 `kernel-rv`、`kernel-la`、`disk.img` 与 `disk-la.img`。RISC-V 与 LoongArch 分别独立生成各自的原始系统调用监督器（`case`）、启动配置 `init.json` 与内嵌头文件。`INIT_CONFIG_RV` 与 `INIT_CONFIG_LA` 可分别独立覆盖单侧启动配置；显式传入公共变量 `INIT_CONFIG=config/init.json` 时同时覆盖双侧以恢复通用测试配置。执行多次不同配置的测试时，应先构建并复制出独立的内核与构建清单再运行，避免后续构建覆盖仍在使用的内核产物。
 
 ---
@@ -45,7 +45,7 @@
 - **`e2fsprogs 1.47.2`**：使用官方容器内置的 RISC-V / LoongArch `musl` 交叉编译器生成静态 ELF 可执行文件（LP64D 调用约定，LoongArch 装载段满足 16 KiB 页对齐）；宿主侧制盘用的 `mke2fs` 与 `e2fsck` 由同一份源码构建。仅施加最小移植补丁 `tests/oscomp/e2fsprogs-boaros-uname.patch`，让 `is_before_linux_ver()` 将 UTS 版本字符串 `#1 BoarOS` 识别为未知 Linux 年代，避免 `mke2fs` 把内核发布号误判为早期 Linux 而生成 `revision 0` 镜像（真实 Linux 仍走原有版本判断）。客户机内 `/bin/mke2fs`、`mkfs.ext2`、`mkfs.ext3`、`mkfs.ext4` 均链接至上游原版二进制并使用原版 `mke2fs.conf`。
 - 初赛客机的 `/bin/debugfs` 指向工具分区中的静态 `debugfs`。该程序与 `mke2fs` 使用同一份 `e2fsprogs` 源码，由 `fanotify22` 用来修改已卸载测试分区的元数据。命令行解析使用 `getopt_long()`，使静态 musl 版本也能识别设备名之后的 `-R` 选项。
 - **`GNU Coreutils 9.5` 与 `Dash 0.5.12`**：离线交叉编译 `stat` 与 `df`（仅在执行 `df01.sh` 时优先放入 `PATH`），并为 LoongArch 交叉编译 `Dash` 作为部分脚本解释器。FAT32 分区由固定容器内的 `dosfstools 4.2`（`/usr/sbin/mkfs.fat`）创建。
-- **确定性缓存复用**：工具与模板盘缓存存放在 `build/tools/oscomp-local/`（可通过 `OSCOMP_LOCAL_CACHE` 重定向）。复用前校验编译器、C 库、源码、编译参数与工具哈希；若当前宿主机缺少对应交叉工具链，本地准备脚本会以 `--pull=never --network none` 及宿主 UID/GID 自动拉起固定容器执行同一准备逻辑。`make prune-build` 默认保留该工具缓存。
+- **确定性缓存复用**：工具与模板盘缓存存放在 `build/tools/oscomp-local/`（可通过 `OSCOMP_LOCAL_CACHE` 重定向）。复用前校验编译器、C 库、源码、编译参数与工具哈希；若当前宿主机缺少对应交叉工具链，本地准备脚本会以 `--pull=never --network none` 及宿主 UID/GID 自动拉起固定容器执行同一准备逻辑。
 
 ### 2.3 一次性启动熵注入协议（`tests/oscomp/seed.c`）
 
@@ -96,16 +96,16 @@ LoongArch 手动启动改为 `--arch loongarch` 与独立输出目录，QEMU 使
    - glibc 组的 LTP 程序先在发布盘的 `/glibc/lib` 查找共享库，再到只读工具分区 `/boaros-tools` 查找本架构的 `libgcc_s.so.1`。这个库来自官方编译容器的 glibc 目标工具链，为线程退出和取消提供栈展开函数。
    - 对 `basic/run-all.sh` 仅补齐执行权限（原发布镜像为 `0644`）；
    - 对 `lmbench` 在 `/code/lmbench_src/bin/build/lmbench_all` 建立指向当前 C 库原二进制的链接；
-   - 进入 `ltp` 组前，仅在可写根盘缺少 `nobody` 账户时向 `/etc/passwd` 追加 `nobody:x:65534:65534:nobody:/:/bin/false`，并确保 `$LTPROOT/testcases/bin` 排在 `/$libc` 之前，避免与同名 Lua 驱动脚本 `test.sh` 冲突。
+   - 进入 `ltp` 组前，在客机可写根盘的 `/etc/passwd` 补齐缺少的 `root` 和 `nobody`。若 `/etc/group` 缺失，则创建含 `root`、`daemon` 和 `nogroup` 的组表。脚本也确保 `$LTPROOT/testcases/bin` 排在 `/$libc` 之前，避免与同名 Lua 驱动脚本 `test.sh` 冲突。
    - `/dev/vdb3` 的挂载与卸载由各原测试程序自行完成；针对 `df01.sh` 使用的预置外部分区，适配后的 `ltp-device.sh` 释放入口先按设备号核查当前挂载表，确认已卸载后结束租用，真实回环设备则继续交由上游 `tst_device` 处理。
 
 ### 3.2 最小化临时脚本适配与单项监督器（`tests/oscomp/case.c`）
 
-- **`libctest` 解释器适配（`libctest-hook.sh`）**：原盘 `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!/bin/sh` 声明行，LoongArch `musl` BusyBox 在参考 Linux 上也会拒绝直接执行。适配脚本仅在 `/tmp` 临时外层脚本副本中将这两行改写为由当前 C 库自带的 `busybox sh` 显式调用，内层脚本、测例参数与判分逻辑一字不改；若模板形状发生变化导致匹配次数不等于 1，则直接返回 `125` 报错。启用状态与脚本哈希均记入报告的 `script_adaptations` 字段。
+- **`libctest` 解释器适配（`libctest-hook.sh`）**：原盘 `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!/bin/sh` 声明行，LoongArch `musl` BusyBox 在参考 Linux 上也会拒绝直接执行。适配脚本仅在 `/tmp` 临时外层脚本副本中将这两行改写为由当前 C 库自带的 `busybox sh` 显式调用，内层脚本、测例参数与判分逻辑一字不改；适配要求恰好找到一处调用位置。其它匹配数量返回 `125`。启用状态与脚本哈希均记入报告的 `script_adaptations` 字段。
 - **LTP 单项监督器（`case.c`）**：`ltp-hook.sh` 在临时脚本副本的单项执行点接入静态无库监督程序 `case`。其运行机制如下：
   1. **进程组隔离与信号范围**。监督器以自身的进程标识符（Process ID，PID）建立测试进程组。子进程通过 `fork` 继承该组，在管道上等到监督器回到原进程组后才执行测例。因此，测试进程组标识符（Process Group ID，PGID）等于监督器的 PID，而直接子进程可以用 `setsid()` 建立自己的会话。超时时，监督器向原测试进程组发送信号，并单独向尚未回收的直接子进程发送同一信号。自行离开测试组的其他后代超出本次监督范围，由首个用户进程退出时的系统清理处理。
   2. **轮询、超时与测量口径**。监督器用 `wait4(child, &status, WNOHANG, NULL)` 检查直接子进程是否已经退出。未检测到退出时，`nanosleep` 请求休眠 **20 毫秒**。这是轮询间隔，实际发现退出还受监督器何时恢复运行影响。`BOAROS-CASE START` 到 `END` 的 `elapsed_ms` 是监督器按单调时钟测得的经过时间，包含启动、发现退出和清理的时间。默认单项限时为 **120 秒**（`BOAROS_LTP_CASE_TIMEOUT`）。监督器发现超时时先发送 `SIGTERM`，**2 秒**宽限后如果直接子进程仍未退出，再发送 `SIGKILL`。回收直接子进程后，监督器也会向原测试组发送 `SIGKILL` 以清理该组的残留进程。超时返回 **124**，准备或计时错误返回 **125**。
-  3. **跳过表过滤**：通过共享 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 跳过无参直接调用缺少外部控制器/输入的辅助程序以及按时间预算排除的单项，输出跳过原因并返回 125（逐项依据见 [OSComp 测例与环境问题](../learning/oscomp-test-issues.md)）；诊断时另可通过 `--diagnostic-exclude` 显式记录 `EXCLUDE`。脚本语法兼容 LoongArch BusyBox `hush` 的实际子集。
+  3. **跳过表过滤**：通过共享 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 跳过无参直接调用缺少外部控制器/输入的辅助程序以及按时间预算排除的单项，输出跳过原因并返回 125（逐项依据见 [OSComp 评测说明](../learning/oscomp-test-issues.md)）；诊断时另可通过 `--diagnostic-exclude` 显式记录 `EXCLUDE`。脚本语法兼容 LoongArch BusyBox `hush` 的实际子集。
   4. **单项配置**。[`ltp-case.sh`](../../tests/oscomp/ltp-case.sh) 在专项选择原版 `keyctl02` 时生成两行配置，用 `KCONFIG_PATH` 指定文件，告知测例 `CONFIG_PREEMPT_RT` 与 `CONFIG_PREEMPT_RT_FULL` 均未启用。变量随该次测例进程退出。正式流程的时间预算跳过表包含此项。
 
 ---

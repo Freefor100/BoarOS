@@ -24,7 +24,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 | `disk.img` | RISC-V 64 | 2,304 MiB MBR 辅助盘（工具分区 + FAT32 分区 + 2 GiB LTP 格式化分区 + 一次性启动熵种子） |
 | `disk-la.img` | LoongArch 64 | 对应 LoongArch 64 架构的 2,304 MiB MBR 辅助盘 |
 
-在官方评测流程中，两张辅助盘由评测框架作为第二块虚拟磁盘挂载到虚拟机内；原始测试镜像（根盘）保持原样不被修改。
+评测框架按架构把辅助盘作为第二块虚拟磁盘接入客机。原始发布盘是宿主机的模板。本地初赛入口为每次运行创建可写层，客机启动脚本在运行中的根盘补齐权限测例所用的账户和组。
 
 ---
 
@@ -43,5 +43,6 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 ## 专题文档索引
 
 - **双盘布局、熵注入、监督器与初/决赛运行入口**：[OSComp 评测环境适配](docs/modules/oscomp-compat.md)
-- **发布镜像、C 运行库、系统调用 ABI 与判分问题归因**：[OSComp 测例与环境问题](docs/learning/oscomp-test-issues.md)
+- **按评测组查阅命令、断言和判分**：[OSComp 评测说明](docs/learning/oscomp-test-issues.md)
+- **按名称或编号查看已接入的接口**：[系统调用覆盖与语义索引](docs/syscalls.md)
 - **通用内核设计、开发环境与交互式启动**：参见 [main 分支文档](https://github.com/Freefor100/BoarOS/tree/main)
