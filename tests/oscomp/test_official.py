@@ -161,6 +161,10 @@ class OfficialFlowTests(unittest.TestCase):
             'fork14': 'evaluation-time-budget-low-score',
             'mallocstress': 'evaluation-time-budget-low-score',
             'mmapstress01': 'evaluation-time-budget-low-score',
+            'dio_read': 'evaluation-time-budget-low-score',
+            'fallocate04': 'evaluation-time-budget-low-score',
+            'fallocate05': 'evaluation-time-budget-low-score',
+            'fanotify05': 'evaluation-time-budget-low-score',
             'swapon01': 'kernel-no-swap-backend',
             'swapon02': 'kernel-no-swap-backend',
             'swapon03': 'kernel-no-swap-backend',
@@ -181,7 +185,7 @@ class OfficialFlowTests(unittest.TestCase):
                     self.assertIn('reason=' + reason + ' ', result.stderr)
 
     def test_unlisted_case_keeps_native_exit_and_output(self):
-        for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02', 'swapoff01', 'swapoff02'):
+        for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02', 'swapoff01', 'swapoff02', 'execveat03'):
             with self.subTest(name=name):
                 program = Path(self.temp.name) / name
                 program.write_text('#!/bin/sh\necho real-result\nexit 7\n')
