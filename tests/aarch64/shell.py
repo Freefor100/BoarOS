@@ -53,10 +53,12 @@ def add_rng_probe(image, probe, directory):
     mode.unlink()
 
 
-def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
+def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check, pci_network):
     machine = "virt,gic-version=2"
     if entry_level == 2:
         machine += ",virtualization=on"
+        if pci_network:
+            machine += ",highmem-ecam=off"
     label = f"el{entry_level}-{memory}M"
     if cpus > 1:
         label += f"-{cpus}cpu"
@@ -65,19 +67,30 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
     shutil.copyfile(disk, image)
     if rng_probe:
         add_rng_probe(image, rng_probe, directory)
+    block = "virtio-blk-pci,drive=root,addr=1,disable-legacy=on" if pci_network else "virtio-blk-device,drive=root"
     command = [
         qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", str(cpus),
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
         "-serial", "stdio", "-monitor", "none", "-no-reboot",
         "-global", "virtio-mmio.force-legacy=off",
         "-drive", f"if=none,id=root,format=raw,file={image}",
-        "-device", "virtio-blk-device,drive=root",
+        "-device", block,
     ]
+    # Slots 1, 5 and 9 route pin A to the same level-triggered interrupt.
+    if pci_network:
+        net = ("igb,netdev=net,addr=5" if pci_network == "igb" else
+               "virtio-net-pci,netdev=net,addr=5,disable-legacy=on")
+        rng = "virtio-rng-pci,rng=entropy,addr=9,disable-legacy=on"
+    else:
+        net = "virtio-net-device,netdev=net,bus=virtio-mmio-bus.10"
+        rng = "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5"
     command += (["-netdev", "user,id=net,net=10.77.0.0/24,host=10.77.0.1",
-                 "-device", "virtio-net-device,netdev=net,bus=virtio-mmio-bus.10",
+                 "-device", net,
                  "-object", "rng-random,id=entropy,filename=/dev/urandom",
-                 "-device", "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5"]
+                 "-device", rng]
                 if rng_probe else ["-nic", "none"])
+    if pci_network:
+        log.with_suffix(".command.txt").write_text("\n".join(command) + "\n")
     output = bytearray()
     server = http_server() if rng_probe else nullcontext()
     try:
@@ -110,6 +123,7 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
                 expect(f"BoarOS: AArch64 QEMU virt, entry EL{entry_level}".encode())
                 if cpus > 1:
                     expect(f"AArch64 SMP online={cpus}\r\n".encode())
+                if smp_check:
                     expect(rb"AArch64 SMP remote workers, wakeups and translation replacement passed")
                 expect(rb"AArch64 ext4 root mounted and PID 1 started")
                 expect(rb"Please press Enter to activate this console\.")
@@ -124,11 +138,22 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
                 send(b"echo '" + PROOF + b"' >/aarch64-proof; cat /aarch64-proof")
                 expect(rb"\n" + re.escape(PROOF) + rb"\r+\n")
                 expect(rb"/ # ")
+                if pci_network:
+                    btf = hashlib.sha256((kernel.parent / "btf/vmlinux.btf").read_bytes()).hexdigest()
+                    send(b"busybox mkdir -p /sys && busybox mount -t sysfs sysfs /sys && "
+                         b"busybox sha256sum /sys/kernel/btf/vmlinux && busybox umount /sys")
+                    expect(rb"\n" + btf.encode() + rb"  /sys/kernel/btf/vmlinux\r+\n")
+                    expect(rb"/ # ")
                 if rng_probe:
                     send(b"/rng-probe; echo RNG_STATUS=$?")
                     expect(rb"\nrng: ready\r+\n")
                     expect(rb"RNG_STATUS=42\r+\n")
                     expect(rb"/ # ")
+                    if pci_network == "igb":
+                        send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
+                             b"&& echo PCI_LINK_READY && break; busybox sleep 1; done")
+                        expect(rb"\nPCI_LINK_READY\r+\n")
+                        expect(rb"/ # ")
                     send(f"busybox wget -qO /net-proof http://10.77.0.1:{port}/payload && "
                          "busybox sha256sum /net-proof".encode())
                     expect(rb"\n" + hashlib.sha256(PAYLOAD).hexdigest().encode() + rb"  /net-proof\r+\n")
@@ -159,10 +184,17 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
         rng = re.search(rb"AArch64 VirtIO RNG bytes=(0x[0-9a-f]+)\r+\n"
                         rb"AArch64 VirtIO RNG errors=(0x[0-9a-f]+)\r+\n"
                         rb"AArch64 VirtIO RNG timeouts=(0x[0-9a-f]+)", output)
-        if not (net and min(int(net[1]), int(net[2])) > 0 and int(net[3]) == 0 and
-                irq and int(irq[1], 16) > 0 and rng and int(rng[1], 16) >= 32 and
+        if pci_network == "igb":
+            network_active = b"BoarOS: eth0 ready transport=igb RX/TX=32 IRQ=1" in output
+        else:
+            network_active = net and min(int(net[1]), int(net[2])) > 0 and int(net[3]) == 0 and irq and int(irq[1], 16) > 0
+        if not (network_active and rng and int(rng[1], 16) >= 32 and
                 int(rng[2], 16) == int(rng[3], 16) == 0):
-            raise SystemExit(f"AArch64 {label}: incomplete VirtIO device activity. See {log}")
+            raise SystemExit(f"AArch64 {label}: incomplete network or RNG device activity. See {log}")
+    if pci_network:
+        irqs = re.search(rb"AArch64 PCI interrupts=(0x[0-9a-f]+)", output)
+        if not irqs or not int(irqs[1], 16):
+            raise SystemExit(f"AArch64 {label}: missing PCI interrupt delivery. See {log}")
     stored = subprocess.run(["debugfs", "-R", "cat /aarch64-proof", str(image)],
                             capture_output=True, check=True)
     if stored.stdout != PROOF + b"\n":
@@ -175,9 +207,11 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
     image.unlink()
     checks = "BusyBox, procfs, root persistence and poweroff"
     if rng_probe:
-        checks += ", VirtIO net and RNG"
-    if cpus > 1:
+        checks += ", network and RNG" if pci_network else ", VirtIO net and RNG"
+    if smp_check:
         checks += ", remote workers, address invalidation and CPU teardown"
+    if pci_network:
+        checks += f", PCI {pci_network} and {'low' if entry_level == 2 else 'high'} ECAM"
     print(f"AArch64 {label}: {checks} PASS")
 
 
@@ -189,12 +223,19 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--rng-probe", type=Path)
     parser.add_argument("--smp-check", action="store_true")
+    parser.add_argument("--smp-kernel", type=Path)
+    parser.add_argument("--pci-network", choices=("virtio", "igb"))
     args = parser.parse_args()
     directory = args.output or args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
-    directory.mkdir(exist_ok=True)
-    profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else ((512, 1, 1), (1024, 2, 1))
+    directory.mkdir(parents=True, exist_ok=True)
+    if args.pci_network and (not args.smp_kernel or not args.rng_probe or args.smp_check):
+        parser.error("PCI profiles require --smp-kernel and --rng-probe")
+    profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else (
+        (512, 1, 1), (1024, 2, 2 if args.pci_network else 1))
     for memory, entry_level, cpus in profiles:
-        verify(args.qemu, args.kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus)
+        kernel = args.smp_kernel if args.pci_network and cpus > 1 else args.kernel
+        verify(args.qemu, kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus,
+               args.smp_check, args.pci_network)
 
 
 if __name__ == "__main__":

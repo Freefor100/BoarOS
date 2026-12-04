@@ -3,27 +3,34 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'tests/diff-abi')]
-from arch_profiles import PROFILES
+from arch_profiles import PROFILES, aarch64_pci_root_success
 import harness
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--arch', choices=PROFILES, default='riscv')
+parser.add_argument('--arch', choices=(*PROFILES, 'aarch64'), default='riscv')
 parser.add_argument('--cpus', type=int, default=1)
 parser.add_argument('--kernel', type=Path, required=True)
 parser.add_argument('--program', type=Path, required=True)
 parser.add_argument('--qemu')
+parser.add_argument('--pci-root', action='store_true', help='use AArch64 VirtIO PCI for the root disk')
 parser.add_argument('--uring', action='store_true')
 parser.add_argument('--fs-batch', action='store_true',
                     help='exercise cold reads and journal writeback on the NVMe namespace')
 args = parser.parse_args()
-profile = PROFILES[args.arch]
-qemu = args.qemu or os.environ.get(
-    'QEMU_RISCV64' if args.arch == 'riscv' else 'QEMU_LOONGARCH64', profile.qemu)
+profile = PROFILES.get(args.arch)
+if args.pci_root and profile:
+    parser.error('--pci-root is an AArch64 profile option')
+if profile:
+    qemu = args.qemu or os.environ.get(
+        'QEMU_RISCV64' if args.arch == 'riscv' else 'QEMU_LOONGARCH64', profile.qemu)
+else:
+    qemu = args.qemu or 'qemu-system-aarch64'
 
 (ROOT / 'build').mkdir(exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix='nvme-', dir=ROOT / 'build'))
@@ -34,11 +41,20 @@ with disk.open('wb') as stream:
 if args.fs_batch:
     harness.run_logged(['mkfs.ext4', '-qF', str(disk)], work / 'mkfs.log', timeout=30)
 
-command = profile.boot(qemu, args.kernel.resolve(), '512M')
-command[command.index('-smp') + 1] = str(args.cpus)
+if profile:
+    command = profile.boot(qemu, args.kernel.resolve(), '512M')
+    command[command.index('-smp') + 1] = str(args.cpus)
+    block = profile.block('modern')
+else:
+    machine = 'virt,gic-version=2' + (',virtualization=on' if args.cpus > 1 else '')
+    command = [qemu, '-machine', machine, '-cpu', 'cortex-a57', '-smp', str(args.cpus),
+               '-m', '1G' if args.cpus > 1 else '512M', '-kernel', str(args.kernel.resolve()),
+               '-nographic', '-no-reboot', '-global', 'virtio-mmio.force-legacy=off']
+    block = ('virtio-blk-pci,drive=root,addr=7,disable-legacy=on' if args.pci_root else
+             'virtio-blk-device,drive=root')
 command += ['-net', 'none',
             '-drive', f'file={root},if=none,format=raw,id=root',
-            '-device', profile.block('modern'),
+            '-device', block,
             '-drive', f'file={disk},if=none,format=raw,id=nv0',
             '-device', 'nvme,drive=nv0,serial=boaros,addr=3']
 if args.arch == 'riscv':
@@ -46,14 +62,15 @@ if args.arch == 'riscv':
 if args.fs_batch:
     command += ['-trace', f'enable=pci_nvme_mmio_doorbell_sq,file={work / "doorbells.log"}']
 log = work / 'guest.log'
+(work / 'command.txt').write_text('\n'.join(command) + '\n')
 harness.run_logged(command, log, timeout=45)
 output = log.read_text()
-if ('NVME ALL PASS' not in output or not profile.root_success(output, 0)
+root_success = profile.root_success(output, 0) if profile else aarch64_pci_root_success(output, args.cpus)
+if ('NVME ALL PASS' not in output or not root_success
         or (args.uring and 'NVME URING PASS' not in output)):
     raise RuntimeError(f'incomplete NVMe test or root cleanup: {log}')
 
 if args.fs_batch:
-    import re
     tails = [int(value) for value in re.findall(r'sqid 1 new_tail (\d+)', (work / 'doorbells.log').read_text())]
     if not any((tail - previous) % 32 > 1 for previous, tail in zip([0] + tails, tails)):
         raise RuntimeError(f'NVMe filesystem run never batched a submission: {work / "doorbells.log"}')

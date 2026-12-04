@@ -11,7 +11,7 @@
 | `include/kernel/virtio_transport.h`、`drivers/virtio/transport.c` | 传输层公共状态机：设备复位确认、特性位协商、状态位推进、队列注册与设备配置区安全读取 |
 | `include/kernel/virtio_split_queue.h`、`drivers/virtio/split_queue.c` | 分裂虚拟队列（Split Virtqueue）：描述符链校验、可用环分阶段发布、设备通知抑制、完成环收割与故障快照 |
 | `include/kernel/virtio_mmio.h`、`drivers/virtio/mmio.c` | 内存映射 I/O（Memory-Mapped I/O，MMIO）适配器：支持传统版（v1 Legacy）与现代版（v2 Modern），用于 RISC-V `virt` 平台 |
-| `include/kernel/virtio_pci.h`、`drivers/virtio/pci.c` | 外设组件互连（Peripheral Component Interconnect，PCI）适配器：支持现代 PCI 能力解析、基址寄存器（BAR）分配与共享中断线，用于 LoongArch `virt` 平台 |
+| `include/kernel/virtio_pci.h`、`drivers/virtio/pci.c` | 外设组件互连（Peripheral Component Interconnect，PCI）适配器。LoongArch 和 AArch64 的 QEMU `virt` 平台共用现代 PCI 能力解析、基址寄存器（Base Address Register，BAR）分配与共享中断接口 |
 
 ```mermaid
 flowchart TD
@@ -141,6 +141,8 @@ sequenceDiagram
 | `VIRTIO_EMPTY` / `VIRTIO_FULL` | 完成环为空 / 可用队列已满（或 PCI 槽位无匹配设备） |
 
 ### PCI 失败所有权与销毁顺序
+
+AArch64 从设备树获取增强型配置访问机制（Enhanced Configuration Access Mechanism，ECAM）的地址和低地址内存窗口，在启动页表中将两者映射为设备内存。平台按根总线设备槽和中断引脚计算路由。每条引脚中断可挂接多个设备，通用中断控制器（Generic Interrupt Controller，GIC）收到中断后调用该线上的设备处理函数，由各驱动确认自己的完成状态。最后一个设备退出时，平台屏蔽该中断线并交还绑定。
 
 - 初始化在分配并映射 BAR 后、开启 Bus-Master 前先执行 `virtio_transport_reset()` 确认残留 DMA 已停；若此时复位失败，函数返回错误但**保留 `pci_function` 与 BAR 所有权**，不恢复可能仍有 DMA 活动的旧配置，留待后续显式重试销毁。
 - 正常销毁顺序必须先由业务核心排空/归还所有 DMA 缓冲区与业务对象并注销中断，再由 `virtio_pci_transport_destroy()` 再次确认设备复位并调用 `pci_function_restore()` 恢复原始 BAR 与命令寄存器。

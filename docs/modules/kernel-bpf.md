@@ -72,6 +72,8 @@ flowchart LR
 
 ### 4.1 由 BoarOS 自身构建自动生成的 BTF
 
+RISC-V、LoongArch 和 AArch64 的根盘内核都嵌入本次构建的类型数据。AArch64 的 `make test-pci-aarch64` 在客户机内对 `/sys/kernel/btf/vmlinux` 计算摘要，并与当前内核构建生成的文件核对。
+
 构建工具从当前内核的调试信息生成类型数据，步骤如下。
 1. 编译内核生成带完整 DWARF 调试信息的 ELF；
 2. 由离线构建或系统安装的 `pahole` 从本次编译出的 BoarOS 内核 ELF 直接提取生成真实二进制 BTF；

@@ -55,6 +55,9 @@ struct dtb_boot_info {
     uint8_t rng_seed[DTB_RNG_SEED_SIZE];
     uint32_t rng_seed_size;
     uint8_t qemu_virt_pci;
+#if defined(BOAROS_ARCH_AARCH64)
+    struct dtb_memory_range pci_ecam, pci_memory;
+#endif
 };
 
 struct dtb_uart_info {

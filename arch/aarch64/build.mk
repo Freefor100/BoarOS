@@ -19,6 +19,7 @@ AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 \
 AARCH64_ARCH_FLAGS := -march=armv8-a -mgeneral-regs-only -mno-outline-atomics -mstrict-align
 AARCH64_CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
     -ffunction-sections -fdata-sections -fstack-usage -Wall -Wextra -Werror
+AARCH64_LDFLAGS := -nostdlib -static -no-pie -T arch/aarch64/linker.ld -Wl,--build-id=none,--gc-sections
 AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/context.c platform/aarch64_virt.c \
     platform/aarch64_uart.c \
     kernel/dtb.c kernel/boot_memory.c kernel/physical_page.c $(CPU_C_SOURCES) lib/string.c
@@ -55,12 +56,20 @@ endif
 ifeq ($(filter 1,$(AARCH64_USER_TEST) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
 AARCH64_ROOT := 1
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_ROOT=1
-AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,platform/aarch64_root.o platform/aarch64_virtio.o)
+AARCH64_CFLAGS += -gdwarf-4 -gstrict-dwarf
+AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,platform/aarch64_root.o platform/aarch64_virtio.o \
+    platform/aarch64_pci.o drivers/virtio/pci.o drivers/virtio/pci_block.o drivers/virtio/pci_net.o drivers/virtio/pci_rng.o)
 
 $(AARCH64_BUILD)/generated/init-config.h: force-init-config $(INIT_CONFIG) tools/init-config.py
 	python3 tools/init-config.py $(INIT_CONFIG) $@
 $(AARCH64_BUILD)/platform/aarch64_root.o: $(AARCH64_BUILD)/generated/init-config.h
 $(AARCH64_BUILD)/platform/aarch64_root.o: AARCH64_CPPFLAGS += -I$(AARCH64_BUILD)/generated
+
+AARCH64_BTF_BASE := $(AARCH64_BUILD)/btf/kernel-base.elf
+AARCH64_BTF_DATA := $(AARCH64_BUILD)/btf/vmlinux.btf
+AARCH64_BTF_SOURCE := $(AARCH64_BUILD)/btf/vmlinux.S
+AARCH64_BTF_OBJECT := $(AARCH64_BUILD)/btf/vmlinux.o
+AARCH64_BTF_LINK := -Wl,--undefined=__boaros_btf_start
 endif
 
 ifneq ($(filter 1,$(AARCH64_ROOT) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
@@ -108,9 +117,24 @@ $(AARCH64_BUILD)/%.o: %.S $(AARCH64_BUILD)/build-config
 	@mkdir -p $(@D)
 	$(AARCH64_CC) $(AARCH64_CPPFLAGS) $(AARCH64_ARCH_FLAGS) -g -MMD -MP -c -o $@ $<
 
-$(AARCH64_BUILD)/kernel.elf: $(AARCH64_OBJECTS) arch/aarch64/linker.ld
-	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -nostdlib -static -no-pie \
-	    -T arch/aarch64/linker.ld -Wl,--build-id=none,--gc-sections -o $@ $(AARCH64_OBJECTS)
+ifeq ($(AARCH64_ROOT),1)
+$(AARCH64_BTF_BASE): $(AARCH64_OBJECTS) arch/aarch64/linker.ld
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) $(AARCH64_LDFLAGS) -o $@ $(AARCH64_OBJECTS)
+$(AARCH64_BTF_DATA): $(AARCH64_BTF_BASE) $(PAHOLE_DEP)
+	@rm -f $@.tmp
+	$(PAHOLE) --btf_encode_detached=$@.tmp $<
+	@test -s $@.tmp
+	mv $@.tmp $@
+$(AARCH64_BTF_SOURCE): $(AARCH64_BTF_DATA) tools/embed-btf.py
+	python3 -B tools/embed-btf.py $< $@
+$(AARCH64_BTF_OBJECT): $(AARCH64_BTF_SOURCE) $(AARCH64_BTF_DATA)
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -c $< -o $@
+endif
+
+$(AARCH64_BUILD)/kernel.elf: $(AARCH64_OBJECTS) $(AARCH64_BTF_OBJECT) arch/aarch64/linker.ld
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) $(AARCH64_LDFLAGS) $(AARCH64_BTF_LINK) -o $@ \
+	    $(AARCH64_OBJECTS) $(AARCH64_BTF_OBJECT)
 
 $(AARCH64_BUILD)/Image: $(AARCH64_BUILD)/kernel.elf
 	$(AARCH64_OBJCOPY) -O binary $< $@

@@ -89,6 +89,8 @@ AArch64 的 PL011 串口支持 `termios2` 线路配置，伪终端和原版 Busy
 
 AArch64 将 PL031 比较中断接入实时时钟（Real-Time Clock，RTC）设备。`make test-rtc-aarch64` 验证闹钟、秒更新和设备释放，详见[时间子系统](modules/kernel-time.md)。
 
+AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripheral Component Interconnect Express，PCIe）VirtIO 磁盘启动。存在内存映射输入输出（Memory-Mapped I/O，MMIO）VirtIO 根盘时仍优先使用它，并登记附加的 PCIe 磁盘和分区。网卡支持 VirtIO 与 Intel 82576，随机数设备支持 VirtIO。`make test-pci-aarch64` 覆盖高、低配置窗口和共享中断，`make test-nvme-aarch64` 验证附加控制器的读写与持久化，`make test-fat32-user-aarch64` 验证附加磁盘的分区和文件系统。
+
 更广的原版应用、设备和系统调用对照仍待扩大。
 
 ## 四、真实硬件开发板移植计划

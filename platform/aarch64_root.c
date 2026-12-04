@@ -14,6 +14,7 @@
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
 #include <kernel/hugetlb.h>
+#include <kernel/igb.h>
 #include <kernel/io_uring.h>
 #include <kernel/ipc_namespace.h>
 #include <kernel/keys.h>
@@ -21,6 +22,7 @@
 #include <kernel/mqueue.h>
 #include <kernel/msg.h>
 #include <kernel/network.h>
+#include <kernel/nvme.h>
 #include <kernel/open_file.h>
 #include <kernel/process_acct.h>
 #include <kernel/random.h>
@@ -33,8 +35,10 @@
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/vfs.h>
-#include <kernel/virtio_net.h>
-#include <kernel/virtio_rng.h>
+#include <kernel/virtio_pci_block.h>
+#include <kernel/virtio_pci_net.h>
+#include <kernel/virtio_pci_rng.h>
+#include <platform/aarch64_pci.h>
 #include <platform/aarch64_virt.h>
 #include <platform/aarch64_virtio.h>
 #include "../fs/cgroup_internal.h"
@@ -45,12 +49,17 @@ extern unsigned char __boot_stack_bottom[], __boot_stack_top[];
 int aarch64_test_smp(struct physical_page_allocator *, uint32_t frequency);
 #endif
 
+enum { ROOT_PCI_DISKS = 8, VIRTIO_NET = 1, VIRTIO_BLOCK = 2, VIRTIO_RNG = 4 };
+
 static struct {
     struct kernel_heap heap;
     struct virtio_block_device device;
-    struct virtio_net_device net;
-    struct virtio_rng_device rng;
+    struct virtio_pci_block pci_disks[ROOT_PCI_DISKS];
+    struct kernel_block_device partitions[1 + ROOT_PCI_DISKS][KERNEL_BLOCK_GPT_PARTITIONS];
+    struct virtio_pci_net net;
+    struct virtio_pci_rng rng;
     struct kernel_network *network;
+    struct kernel_igb_rx *igb;
     struct kernel_vfs_mount *mount;
     struct kernel_open_file_description *executable_file, *interpreter_file;
     struct kernel_elf64_source *executable, *interpreter;
@@ -58,12 +67,17 @@ static struct {
     struct kernel_files files;
     struct kernel_fs_context fs;
     uint32_t frequency, block_irq;
-    unsigned entry_level;
+    unsigned entry_level, mmio_disk, pci_disks_started;
 } root;
 
 static int heap_physical(const void *pointer, uint64_t *physical)
 {
     return arch_direct_map_va_to_pa((uintptr_t)pointer, 1, physical) == ARCH_DIRECT_MAP_STATUS_OK;
+}
+
+static int block_dma(const void *pointer, uint64_t size, uint64_t *physical)
+{
+    return arch_direct_map_va_to_pa((uintptr_t)pointer, size, physical) == ARCH_DIRECT_MAP_STATUS_OK;
 }
 
 static void log_status(const char *message, uint64_t status)
@@ -138,6 +152,15 @@ static int prepare_init(void)
     return 0;
 }
 
+static int unregister_disk(struct kernel_block_device *disk, unsigned index)
+{
+    for (unsigned part = 0; part < KERNEL_BLOCK_GPT_PARTITIONS; ++part) {
+        struct kernel_block_device *device = &root.partitions[index][part];
+        if (device->registered && kernel_block_unregister(device)) return -KERNEL_EBUSY;
+    }
+    return disk->registered && kernel_block_unregister(disk) ? -KERNEL_EBUSY : 0;
+}
+
 static int release_root(void)
 {
     if ((root.files.state == KERNEL_FILES_LIVE || root.files.state == KERNEL_FILES_CLEANUP) &&
@@ -154,17 +177,23 @@ static int release_root(void)
     if (error) return error;
     error = kernel_network_stop(&root.network);
     if (error) return error;
-    if (root.net.transport.context) {
-        error = virtio_net_stop(&root.net);
+    if (root.igb) {
+        error = kernel_igb_rx_stop(root.igb);
+        if (!error) error = kernel_igb_rx_destroy(root.igb);
         if (error) return error;
-        log_status("AArch64 VirtIO net interrupts=", root.net.statistics.interrupts);
+        root.igb = NULL;
     }
-    if (root.rng.transport.context) {
-        error = virtio_rng_stop(&root.rng);
+    if (root.net.device.transport.context || root.net.pci.function.host) {
+        error = virtio_pci_net_stop(&root.net);
         if (error) return error;
-        log_status("AArch64 VirtIO RNG bytes=", root.rng.bytes);
-        log_status("AArch64 VirtIO RNG errors=", root.rng.errors);
-        log_status("AArch64 VirtIO RNG timeouts=", root.rng.timeouts);
+        log_status("AArch64 VirtIO net interrupts=", root.net.device.statistics.interrupts);
+    }
+    if (root.rng.device.transport.context || root.rng.pci.function.host) {
+        error = virtio_pci_rng_stop(&root.rng);
+        if (error) return error;
+        log_status("AArch64 VirtIO RNG bytes=", root.rng.device.bytes);
+        log_status("AArch64 VirtIO RNG errors=", root.rng.device.errors);
+        log_status("AArch64 VirtIO RNG timeouts=", root.rng.device.timeouts);
     }
     kernel_process_acct_shutdown();
     error = kernel_vfs_disk_cleanup_pending();
@@ -175,14 +204,27 @@ static int release_root(void)
         if (error) return error;
         root.mount = NULL;
     }
-    if (root.device.block.registered && kernel_block_unregister(&root.device.block)) return -KERNEL_EBUSY;
+    error = kernel_nvme_bus_stop();
+    if (error) return error;
+    while (root.pci_disks_started) {
+        unsigned slot = root.pci_disks_started - 1;
+        struct virtio_pci_block *pci = &root.pci_disks[slot];
+        error = unregister_disk(&pci->device.block, root.mmio_disk + slot);
+        if (error) return error;
+        if (virtio_pci_block_destroy(pci)) return -KERNEL_EIO;
+        root.pci_disks_started--;
+    }
+    if (root.mmio_disk && unregister_disk(&root.device.block, 0)) return -KERNEL_EBUSY;
     if (root.device.state && virtio_block_destroy(&root.device)) return -KERNEL_EIO;
+    struct pci_host *host = aarch64_virt_pci_host();
+    if ((host && pci_host_claimed(host)) || !aarch64_virt_pci_irqs_idle()) return -KERNEL_EBUSY;
     error = aarch64_virt_tty_stop();
     if (error) return error;
     if (kernel_mqueue_shutdown() || kernel_ipc_initial_shutdown() || kernel_bpf_shutdown(&root.heap) ||
         kernel_cgroup_shutdown(&root.heap) || kernel_keys_shutdown(&root.heap) ||
         kernel_hstate_shutdown(root.heap.page_allocator)) return -KERNEL_EBUSY;
     kernel_rtc_shutdown();
+    log_status("AArch64 PCI interrupts=", aarch64_virt_pci_interrupts());
     log_status("AArch64 PL031 alarm interrupts=", aarch64_virt_rtc_stop());
     return 0;
 }
@@ -198,14 +240,62 @@ static void wait_cleanup(int retry)
 static int start_devices(const struct dtb_boot_info *info)
 {
     struct physical_page_allocator *allocator = root.heap.page_allocator;
-    int error = aarch64_virtio_start_rng(&root.rng, info, allocator, root.frequency);
-    if (!error) error = aarch64_virtio_init_net(&root.net, info, allocator, root.frequency);
-    if (!error) error = kernel_network_start(&root.network, &root.heap,
-        root.net.configured ? &root.net : NULL, root.frequency);
+    struct pci_host *host = aarch64_virt_pci_host();
+    int error = aarch64_virtio_start_rng(&root.rng.device, info, allocator, root.frequency);
+    if (error) return error;
+    int bdf = root.rng.device.transport.context ? -1 : aarch64_virt_pci_find_virtio(VIRTIO_RNG, 0);
+    if (bdf >= 0) {
+        error = virtio_pci_rng_start(&root.rng, host, bdf, allocator, root.frequency);
+        if (error) return error;
+    }
+    error = aarch64_virtio_init_net(&root.net.device, info, allocator, root.frequency);
+    if (error) return error;
+    bdf = root.net.device.configured ? -1 : aarch64_virt_pci_find_virtio(VIRTIO_NET, 0);
+    if (bdf >= 0) {
+        error = virtio_pci_net_start(&root.net, host, bdf, allocator, root.frequency);
+        if (error) return error;
+    }
+    if (host && !root.net.device.configured) {
+        error = kernel_igb_open_optional(&root.igb, host, &root.heap, allocator, root.frequency);
+        if (error) return error;
+    }
+    error = root.igb ? kernel_network_igb_start(&root.network, &root.heap, root.igb, root.frequency) :
+        kernel_network_start(&root.network, &root.heap, root.net.device.configured ? &root.net.device : NULL,
+                             root.frequency);
+    if (!error && host) error = kernel_nvme_bus_start(host, &root.heap, allocator, root.frequency);
 #if BOAROS_USER_SMP
     if (!error) error = kernel_socket_start_tcp_owners();
 #endif
     return error;
+}
+
+static int register_disk(struct virtio_block_device *disk, unsigned index, uint32_t irq)
+{
+    if (kernel_block_register(&disk->block, KERNEL_BLOCK_DEVICE_NUMBER(index)) ||
+        !virtio_block_enable_irq(disk, irq)) return -KERNEL_EIO;
+    return kernel_block_scan_partitions(&disk->block, root.partitions[index]);
+}
+
+static int start_disks(void)
+{
+    if (root.mmio_disk) {
+        int error = register_disk(&root.device, 0, root.block_irq);
+        if (error) return error;
+    }
+    struct pci_host *host = aarch64_virt_pci_host();
+    for (int bdf = aarch64_virt_pci_find_virtio(VIRTIO_BLOCK, 0); bdf >= 0;
+         bdf = aarch64_virt_pci_find_virtio(VIRTIO_BLOCK, (unsigned)bdf + 1)) {
+        unsigned slot = root.pci_disks_started;
+        if (slot == ROOT_PCI_DISKS) return -KERNEL_ENOSPC;
+        struct virtio_pci_block *disk = &root.pci_disks[slot];
+        enum virtio_block_status status = virtio_pci_block_init(disk, host, bdf,
+            root.heap.page_allocator, block_dma, root.frequency);
+        if (disk->pci.function.host) root.pci_disks_started++;
+        if (status) return status == VIRTIO_BLOCK_DRIVER_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+        int error = register_disk(&disk->device, root.mmio_disk + slot, disk->pci.irq);
+        if (error) return error;
+    }
+    return 0;
 }
 
 static void root_service(void *boot_info)
@@ -225,11 +315,10 @@ static void root_service(void *boot_info)
     aarch64_virt_puts("AArch64 SMP remote workers, wakeups and translation replacement passed\n");
 #endif
 
-    int error = 0;
-    if (kernel_block_register(&root.device.block, KERNEL_BLOCK_DEVICE_NUMBER(0)) ||
-        !virtio_block_enable_irq(&root.device, root.block_irq)) error = -KERNEL_EIO;
+    int error = start_disks();
+    struct kernel_block_device *disk = root.mmio_disk ? &root.device.block : &root.pci_disks[0].device.block;
     if (!error) error = kernel_vfs_disk_create(&root.heap, KERNEL_BLOCK_DEVICE_NUMBER(0),
-        kernel_block_read_only(&root.device.block), "/dev/block/252:0", "ext4", NULL, &root.mount);
+        kernel_block_read_only(disk), "/dev/block/252:0", "ext4", NULL, &root.mount);
     if (!error) error = aarch64_virt_tty_start(&root.heap, root.frequency);
     if (!error) error = start_devices(boot_info);
     if (!error) error = prepare_init();
@@ -312,13 +401,18 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     int smp = aarch64_smp_start(frequency, entry_level);
     if (smp) return 0x100 + smp;
 #endif
+    aarch64_virt_pci_init(info);
     enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
         frequency, &root.block_irq);
     if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {
-        aarch64_virt_puts("AArch64 no VirtIO root disk attached\n");
-        return 0;
+        if (aarch64_virt_pci_find_virtio(VIRTIO_BLOCK, 0) < 0) {
+            aarch64_virt_puts("AArch64 no VirtIO root disk attached\n");
+            return 0;
+        }
+    } else {
+        if (disk) return 0x10 + disk;
+        root.mmio_disk = 1;
     }
-    if (disk) return 0x10 + disk;
     root.frequency = frequency;
     root.entry_level = entry_level;
     if (kernel_random_initialize(info->rng_seed, info->rng_seed_size) ||

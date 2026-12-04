@@ -154,6 +154,12 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     for (size_t i = 0; i < device_count; i++)
         if (!map_range(allocator, root, devices[i], devices[i] + BOAROS_PAGE_SIZE, PTE_DEVICE_DATA))
             return 0;
+    if (info->pci_ecam.size &&
+        (!map_range(allocator, root, info->pci_ecam.base,
+                    info->pci_ecam.base + info->pci_ecam.size, PTE_DEVICE_DATA) ||
+         !map_range(allocator, root, info->pci_memory.base,
+                    info->pci_memory.base + info->pci_memory.size, PTE_DEVICE_DATA)))
+        return 0;
 
     /* Several consecutive VirtIO transports may occupy one physical page. */
     uint64_t mapped_end = 0;

@@ -402,6 +402,35 @@ static enum dtb_status insert_virtio_mmio(
     return DTB_STATUS_OK;
 }
 
+#if defined(BOAROS_ARCH_AARCH64)
+static enum dtb_status discover_arm_pci(const struct dtb_discovery_node *node,
+    uint32_t parent_cells, uint64_t ecam, uint64_t size, struct dtb_boot_info *info)
+{
+    const uint64_t bus_bytes = UINT64_C(1) << 20;
+    const unsigned tuple_bytes = 7 * 4;
+    const uint64_t low_limit = UINT64_C(1) << 32;
+    if (info->pci_ecam.size || !ecam || (ecam | size) % bus_bytes || size > 256 * bus_bytes ||
+        !node->ranges_seen || node->child_address_cells != 3 || parent_cells != 2 ||
+        node->child_size_cells != 2 || node->ranges_length % tuple_bytes)
+        return DTB_STATUS_UNSUPPORTED;
+
+    /* QEMU virt exposes memory BARs through an identity-mapped 32-bit aperture. */
+    for (uint32_t offset = 0; offset < node->ranges_length; offset += tuple_bytes) {
+        const unsigned char *range = node->ranges + offset;
+        if ((read_be32(range) & 0x03000000U) != 0x02000000U) continue;
+        uint64_t child = read_cells(range + 4, 2);
+        uint64_t parent = read_cells(range + 12, 2);
+        uint64_t length = read_cells(range + 20, 2);
+        if (!child || child != parent || child >= low_limit || !length || length > low_limit - child)
+            return DTB_STATUS_UNSUPPORTED;
+        info->pci_ecam = (struct dtb_memory_range){ecam, size};
+        info->pci_memory = (struct dtb_memory_range){parent, length};
+        return DTB_STATUS_OK;
+    }
+    return DTB_STATUS_UNSUPPORTED;
+}
+#endif
+
 static enum dtb_status finish_discovery_node(
     struct dtb_discovery_node *nodes,
     uint32_t depth,
@@ -461,10 +490,14 @@ static enum dtb_status finish_discovery_node(
 
     if (node->compatible_virtio_mmio)
         return insert_virtio_mmio(info, address, size);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (depth == 2U) return discover_arm_pci(node, address_cells, address, size, info);
+#else
     /* These apertures and legacy interrupt swizzles are QEMU virt board
      * wiring. Other ECAM hosts require their individual device-tree setup. */
     if (address == RISCV_VIRT_PCI_ECAM_BASE && size == RISCV_VIRT_PCI_ECAM_SIZE)
         info->qemu_virt_pci = 1;
+#endif
     return DTB_STATUS_OK;
 }
 

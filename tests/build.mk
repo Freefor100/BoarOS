@@ -1201,6 +1201,41 @@ AARCH64_ABI := $(AARCH64_BUILD)/abi-validation
 AARCH64_ABI_LINUX := $(AARCH64_BUILD)/abi-linux
 AARCH64_ABI_ARGS = --linux-build "$(AARCH64_ABI_LINUX)" --cross "$(AARCH64_CROSS_COMPILE)"
 
+AARCH64_PCI := $(AARCH64_BUILD)/pci-validation
+$(AARCH64_PCI)/nvme-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 $< -o $@
+$(AARCH64_PCI)/nvme-fs-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_FS_TEST=1 $< -o $@
+$(AARCH64_PCI)/fat32-probe: tests/userland/fat32.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $< -o $@
+
+.PHONY: test-pci-aarch64 test-nvme-aarch64 test-fat32-user-aarch64
+test-pci-aarch64: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_BUILD)/devices-test/rng-probe \
+    prepare-aarch64-user-smp-test
+	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
+	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
+	    --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --output $(AARCH64_PCI)/virtio
+	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
+	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
+	    --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network igb --output $(AARCH64_PCI)/igb
+
+test-nvme-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe prepare-aarch64-user-smp-test
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
+	    --program $(AARCH64_PCI)/nvme-probe --uring
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --cpus 2 --pci-root --program $(AARCH64_PCI)/nvme-probe --uring
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --cpus 2 --pci-root --program $(AARCH64_PCI)/nvme-fs-probe --fs-batch
+
+test-fat32-user-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/fat32-probe prepare-aarch64-user-smp-test
+	python3 -B tests/userland/fat32-user.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
+	    --gpt --program $(AARCH64_PCI)/fat32-probe --output $(AARCH64_PCI)/fat32-1cpu
+	python3 -B tests/userland/fat32-user.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gpt --cpus 2 --program $(AARCH64_PCI)/fat32-probe --output $(AARCH64_PCI)/fat32-2cpu
+
 $(AARCH64_ABI)/futex2: ABI_SELECTION := FUTEX2
 $(AARCH64_ABI)/futex2: tests/diff-abi/futex_shared.c
 $(AARCH64_ABI)/selected: ABI_SELECTION := SELECTED
