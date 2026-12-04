@@ -16,10 +16,15 @@ enum {
     UART_DIVISOR_FRAC = 0x28, UART_LINE_CONTROL = 0x2c, UART_CONTROL = 0x30,
     UART_INTERRUPT_MASK = 0x38, UART_MASKED_STATUS = 0x40, UART_INTERRUPT_CLEAR = 0x44,
     UART_BUSY = 1U << 3, UART_RX_EMPTY = 1U << 4, UART_TX_FULL = 1U << 5,
-    UART_8BIT = 3U << 5, UART_FIFO = 1U << 4, UART_ENABLE = 1U,
+    UART_PARITY = 1U << 1, UART_EVEN_PARITY = 1U << 2, UART_TWO_STOP_BITS = 1U << 3,
+    UART_FIFO = 1U << 4, UART_8BIT = 3U << 5, UART_STICK_PARITY = 1U << 7,
+    UART_ENABLE = 1U,
     UART_TX_ENABLE = 1U << 8, UART_RX_ENABLE = 1U << 9,
+    UART_DTR = 1U << 10, UART_RTS = 1U << 11,
+    UART_RTS_FLOW = 1U << 14, UART_CTS_FLOW = 1U << 15,
     UART_RX_IRQ = 1U << 4, UART_TX_IRQ = 1U << 5, UART_RX_TIMEOUT = 1U << 6,
     UART_INPUT_IRQS = UART_RX_IRQ | UART_RX_TIMEOUT,
+    UART_CLOCK_HZ = 24000000, UART_DEFAULT_BAUD = 115200,
 };
 
 static volatile uint32_t *const uart = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_UART_BASE);
@@ -121,16 +126,47 @@ static int drained(void *owner)
     return !(uart[UART_FLAGS / 4] & UART_BUSY);
 }
 
-static int configure(void *owner, struct kernel_tty_termios *settings)
+static int configure_line(struct aarch64_uart_port *port, uint32_t flags, uint32_t rate)
 {
-    struct aarch64_uart_port *port = owner;
-    /* The virtual console always uses 115200 baud, eight data bits and no parity. */
-    const uint32_t line_mask = 0xd00f137f; /* Baud, framing and hardware flow control. */
-    const uint32_t line = 0x1002 | 0x30; /* B115200 | CS8 */
-    settings->cflag = (settings->cflag & ~line_mask) | line;
-    port->receiver = (settings->cflag & 0x80) != 0;
+    /* Rounded six-bit fractional divisor, checked before touching the device. */
+    if (rate > UART_CLOCK_HZ / 16) return -KERNEL_EINVAL;
+    uint32_t divisor = rate ? (4 * UART_CLOCK_HZ + rate / 2) / rate : 0;
+    if (divisor >> 6 > UINT16_MAX) return -KERNEL_EINVAL;
+
+    uint32_t line = UART_FIFO | ((flags & 0x30U) << 1); /* CSIZE */
+    if (flags & 0x40U) line |= UART_TWO_STOP_BITS; /* CSTOPB */
+    if (flags & 0x100U) { /* PARENB */
+        line |= UART_PARITY;
+        if (!(flags & 0x200U)) line |= UART_EVEN_PARITY; /* PARODD */
+        if (flags & 0x40000000U) line |= UART_STICK_PARITY; /* CMSPAR */
+    }
+    uintptr_t irq = arch_interrupt_save();
+    port->receiver = (flags & 0x80U) != 0; /* CREAD */
+    uint32_t control = UART_ENABLE | UART_TX_ENABLE;
+    if (port->receiver) control |= UART_RX_ENABLE;
+    if (rate) {
+        uart[UART_DIVISOR_FRAC / 4] = divisor & 63;
+        uart[UART_DIVISOR_INT / 4] = divisor >> 6;
+        control |= UART_DTR | UART_RTS;
+        if (flags & 0x80000000U) control |= UART_RTS_FLOW | UART_CTS_FLOW; /* CRTSCTS */
+    }
+    /* Writing the line control register latches both divisor registers. */
+    uart[UART_LINE_CONTROL / 4] = line;
+    uart[UART_CONTROL / 4] = control;
     uart[UART_INTERRUPT_MASK / 4] = (uart[UART_INTERRUPT_MASK / 4] & UART_TX_IRQ) | input_mask(port);
+    arch_interrupt_restore(irq);
     return 0;
+}
+
+static int configure_initial(void *owner, struct kernel_tty_termios *settings)
+{
+    /* kernel_tty_create starts the console at B115200. Later setters use configure2. */
+    return configure_line(owner, settings->cflag, UART_DEFAULT_BAUD);
+}
+
+static int configure2(void *owner, struct kernel_tty_termios2 *settings)
+{
+    return configure_line(owner, settings->basic.cflag, settings->ospeed);
 }
 
 static void serial_worker(void *owner)
@@ -176,7 +212,8 @@ static void serial_worker(void *owner)
 int aarch64_virt_tty_start(struct kernel_heap *heap, uint32_t frequency)
 {
     static const struct kernel_tty_transport transport = {
-        .transmit = transmit, .drained = drained, .configure = configure, .kick = wake,
+        .transmit = transmit, .drained = drained, .configure = configure_initial,
+        .configure2 = configure2, .kick = wake,
     };
     uintptr_t irq = arch_interrupt_save();
     serial.frequency = frequency;

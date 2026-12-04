@@ -85,6 +85,8 @@ VirtIO 网卡和随机数设备使用与块设备相同的槽位发现和中断�
 - `make test-futex2-aarch64` 对照 16 条记录，覆盖 `futex_wake`（454，按掩码唤醒）、`futex_wait`（455，等待指定的同步字值）和 `futex_requeue`（456，唤醒部分等待者并将其余等待者转移到另一队列），包括信号中断、超时及单节点下的非一致性内存访问（Non-Uniform Memory Access，NUMA）标志行为。用户传入首个未映射页内的超时指针时，内核返回 `EFAULT`，即用户地址不可访问。
 - `make test-abi-boundary-aarch64` 对照 20 条记录，覆盖系统调用参数、范围和用户缓冲区边界。`make test-abi-selected-aarch64` 对照 128 条记录，覆盖文件读写与文件锁、进程查询、套接字和内存映射等接口。
 
+AArch64 的 PL011 串口支持 `termios2` 线路配置，伪终端和原版 BusyBox 录制回放使用上述两套单核与双核配置对照。复现入口见[终端子系统验证](modules/kernel-tty.md#定向验证命令)。
+
 更广的原版应用、设备和系统调用对照仍待扩大。
 
 ## 四、真实硬件开发板移植计划

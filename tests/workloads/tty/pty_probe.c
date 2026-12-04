@@ -44,7 +44,7 @@
 #endif
 
 struct pair { int master, slave; unsigned number; char path[128]; };
-/* 不使用libc扩展termios；固定RV64/LA64 asm-generic分别为36/44字节。 */
+/* The asm-generic kernel structures are 36 and 44 bytes. */
 struct raw_termios {
     uint32_t iflag, oflag, cflag, lflag;
     uint8_t line, cc[19];
@@ -596,9 +596,15 @@ static void termios2_endpoint(int fd, int serial)
     exact(syscall(SYS_ioctl, fd, (unsigned long)RAW_TCSETSW2, &request), 0, "termios2 BOTHER drain set");
     got = get_termios2(fd);
     exact(got.ospeed, request.ospeed, "BOTHER output metadata");
-    exact(got.ispeed, serial ? request.ospeed : request.ispeed, "transport input clock contract");
-    exact(got.basic.cflag & RAW_CBAUD, serial ? 13 : RAW_BOTHER, "output baud encoding");
-    exact(got.basic.cflag & RAW_CIBAUD, serial ? (13U << 16) : (RAW_BOTHER << 16), "input baud encoding");
+#if defined(__aarch64__)
+    /* PL011 programs one divisor from ospeed and preserves both requested codes. */
+    int recodes_baud = 0;
+#else
+    int recodes_baud = serial;
+#endif
+    exact(got.ispeed, recodes_baud ? request.ospeed : request.ispeed, "input baud metadata");
+    exact(got.basic.cflag & RAW_CBAUD, recodes_baud ? 13 : RAW_BOTHER, "output baud encoding");
+    exact(got.basic.cflag & RAW_CIBAUD, recodes_baud ? (13U << 16) : (RAW_BOTHER << 16), "input baud encoding");
     errno = 0;
     error_is(syscall(SYS_ioctl, fd, (unsigned long)RAW_TCGETS2, (void *)1), EFAULT, "TCGETS2 bad destination");
     errno = 0;
@@ -614,14 +620,48 @@ static void termios2_endpoint(int fd, int serial)
     exact(syscall(SYS_ioctl, fd, 0x5401UL, &old), 0, "old36 after restore");
     truth(!memcmp(&old, &original.basic, sizeof(old)), "old36 remains unchanged");
 }
+#if defined(__aarch64__)
+static void pl011_line(int serial)
+{
+    struct raw_termios2 original = get_termios2(serial), request = original;
+    const uint32_t frame = CSIZE | CSTOPB | PARENB | PARODD | CMSPAR | CRTSCTS;
+    request.basic.cflag &= ~(RAW_CBAUD | RAW_CIBAUD | frame);
+    request.basic.cflag |= RAW_BOTHER | CS7 | PARENB | CSTOPB;
+    request.ispeed = request.ospeed = 12345;
+    exact(syscall(SYS_ioctl, serial, (unsigned long)RAW_TCSETSW2, &request), 0, "PL011 numeric speed and frame");
+    struct raw_termios2 got = get_termios2(serial);
+    exact(got.ospeed, 12345, "PL011 numeric output speed");
+    exact(got.ispeed, 12345, "PL011 implicit input speed");
+    exact(got.basic.cflag & frame, CS7 | PARENB | CSTOPB, "PL011 seven bits even parity two stops");
+
+    request.basic.cflag &= ~RAW_CBAUD;
+    exact(syscall(SYS_ioctl, serial, (unsigned long)RAW_TCSETS2, &request), 0, "PL011 B0");
+    got = get_termios2(serial);
+    exact(syscall(SYS_ioctl, serial, (unsigned long)RAW_TCSETSF2, &original), 0, "PL011 restore after B0");
+    exact(got.ospeed, 0, "PL011 B0 output speed");
+    exact(got.ispeed, 0, "PL011 B0 input speed");
+    got = get_termios2(serial);
+    truth(!memcmp(&got, &original, sizeof(got)), "PL011 restores complete line settings");
+    record("pl011-termios2-numeric-frame-b0", 1);
+}
+#endif
 static void termios2_cases(void)
 {
     struct pair p = pair_new(); termios2_endpoint(p.master, 0);
     struct raw_termios2 master = get_termios2(p.master), slave = get_termios2(p.slave);
     truth(!memcmp(&master, &slave, sizeof(master)), "master termios2 aliases slave");
     pair_close(&p);
-    int serial = open("/dev/ttyS0", O_RDWR | O_NOCTTY); truth(serial >= 0, "serial termios2 open");
-    termios2_endpoint(serial, 1); exact(close(serial), 0, "serial termios2 close");
+#if defined(__aarch64__)
+    const char *serial_path = "/dev/console";
+#else
+    const char *serial_path = "/dev/ttyS0";
+#endif
+    int serial = open(serial_path, O_RDWR | O_NOCTTY); truth(serial >= 0, "serial termios2 open");
+    termios2_endpoint(serial, 1);
+#if defined(__aarch64__)
+    pl011_line(serial);
+#endif
+    exact(close(serial), 0, "serial termios2 close");
     record("pty-serial-termios2-44byte-speeds-fault-restore", 1);
 }
 static void libc_api(void)

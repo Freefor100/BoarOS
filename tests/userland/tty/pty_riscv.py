@@ -23,6 +23,11 @@ PROFILES = serial_tty.PROFILES
 
 
 def compile_static(args, source, destination):
+    if args.arch == 'aarch64':
+        compiler = args.musl / 'bin/musl-gcc'
+        command(str(compiler), *PROFILES['riscv'].musl_flags(compiler), '-mno-outline-atomics',
+                '-static', '-O2', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(destination))
+        return
     compiler = ROOT / ('build/riscv/musl-root/bin/musl-gcc' if args.arch == 'riscv'
                        else 'build/loongarch/musl-root/bin/musl-gcc')
     environment = os.environ.copy()
@@ -41,6 +46,17 @@ def build(directory, args):
 
 
 def glibc_program(directory, args):
+    if args.arch == 'aarch64':
+        compiler = args.cross + 'gcc'
+        program = directory / 'glibc-api'
+        interpreter = '/lib/ld-linux-aarch64.so.1'
+        runtime = {command(compiler, '-print-file-name=' + name, capture_output=True, text=True).stdout.strip()
+                   for name in ('ld-linux-aarch64.so.1', 'libc.so.6')}
+        command(compiler, '-O2', '-Wall', '-Wextra', '-Werror', '-no-pie',
+                '-Wl,--dynamic-linker=' + interpreter, str(ROOT / 'tests/workloads/tty/pty_probe.c'),
+                '-o', str(program))
+        return program, {'compiler': digest(shutil.which(compiler)), 'interpreter': interpreter,
+                         'runtime': {path: digest(path) for path in sorted(runtime)}}
     sys.path.insert(0, str(ROOT / 'tests/userland/glibc'))
     from profiles import checked_inputs
     inputs = checked_inputs(args.arch)
@@ -72,10 +88,13 @@ def fixture(directory, program, args):
             shutil.copy2(path, library / Path(path).name)
         (directory / 'glibc-inputs.json').write_text(json.dumps(inputs, indent=2) + '\n')
     (tree / 'pty-case').write_text(f'{args.case} {args.pairs} {args.bytes}\n')
-    busybox = ROOT / ('build/program-environment/full-busybox/source/busybox/busybox' if args.arch == 'riscv' else 'build/loongarch/busybox-source/busybox/busybox')
-    shutil.copy2(busybox, tree / 'busybox')
-    for applet in ('sh', 'script', 'scriptreplay', 'stty', 'cat', 'sleep', 'printf', 'true', 'false'):
-        (tree / 'bin' / applet).symlink_to('/busybox')
+    busybox = args.busybox
+    if args.arch != 'aarch64' and not busybox:
+        busybox = ROOT / ('build/program-environment/full-busybox/source/busybox/busybox' if args.arch == 'riscv' else 'build/loongarch/busybox-source/busybox/busybox')
+    if busybox:
+        shutil.copy2(busybox, tree / 'busybox')
+        for applet in ('sh', 'script', 'scriptreplay', 'stty', 'cat', 'sleep', 'printf', 'true', 'false'):
+            (tree / 'bin' / applet).symlink_to('/busybox')
     image = directory / 'fixture.img'
     with image.open('wb') as stream:
         stream.truncate(64 * 1024 * 1024)
@@ -139,7 +158,18 @@ def script_artifacts(directory, work, disk):
         if total != size: raise AssertionError('original timing does not cover full typescript')
 
 
-def recording_reboot(args, work, disk, invocation, kernel):
+def root_success(args, text, cpus):
+    if args.arch != 'aarch64':
+        return PROFILES[args.arch].root_success(text.decode(errors='replace'), 42)
+    return (re.search(rb'AArch64 PID 1 exited, reason=0x0*1\r?\nAArch64 PID 1 exit status=0x0*2a\r?\n', text)
+            and f'BoarOS: AArch64 QEMU virt, entry EL{cpus}\r\n'.encode() in text
+            and b'AArch64 root and device owners released' in text
+            and b'AArch64 root cleanup failed' not in text
+            and (cpus == 1 or (f'AArch64 SMP online={cpus}\r\n'.encode() in text and
+                              b'AArch64 secondary CPUs parked' in text)))
+
+
+def recording_reboot(args, work, disk, invocation, kernel, cpus):
     # The guest selected this check; host journal tools have not touched its disk.
     reboot = work / 'recording-reboot'; reboot.mkdir()
     image = reboot / 'root.img'; original_hash = digest(disk); shutil.copy2(disk, image)
@@ -164,8 +194,7 @@ def recording_reboot(args, work, disk, invocation, kernel):
     if records != expected or not re.search(rb'PTY_PROBE_PASS records=1\r?\n', text):
         raise AssertionError('recording reboot did not execute the complete guest check')
     if work.name.startswith('boaros-'):
-        match = re.search(rb'exited status=0x([0-9a-f]+) .*heap-live=0x0; shutting down', text)
-        if not PROFILES[args.arch].root_success(text.decode(errors='replace'), 42):
+        if not root_success(args, text, cpus):
             raise AssertionError('recording reboot actual BoarOS status/heap cleanup')
         guest_status = 42
     else:
@@ -197,28 +226,45 @@ def linux_image(argument):
 
 
 def run(args):
-    base = ROOT / ('build/riscv' if args.arch == 'riscv' else 'build/loongarch'); base.mkdir(parents=True, exist_ok=True)
+    base = args.output or ROOT / 'build' / args.arch
+    base.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix='pty-run.', dir=base))
     print('PTY artifacts:', directory, flush=True)
     program = build(directory, args)
     image = fixture(directory, program, args)
     variants = []
     if args.only != 'boaros':
-        reference, reference_identity = (linux_image(args.linux_kernel) if args.arch == 'riscv' else
-            (args.linux_kernel or PROFILES[args.arch].linux_kernel(), json.loads((PROFILES[args.arch].linux_kernel().parent / 'boaros-identity.json').read_text())))
+        if args.arch == 'aarch64':
+            sys.path.insert(0, str(ROOT / 'tests/aarch64'))
+            from abi import linux_reference
+            reference, reference_identity = linux_reference(args.linux_build, args.cross)
+        elif args.arch == 'riscv':
+            reference, reference_identity = linux_image(args.linux_kernel)
+        else:
+            reference, reference_identity = (args.linux_kernel or PROFILES[args.arch].linux_kernel(),
+                json.loads((PROFILES[args.arch].linux_kernel().parent / 'boaros-identity.json').read_text()))
         variants.append(('linux', reference, reference_identity))
-    if args.only != 'linux': variants.append(('boaros', args.kernel, None))
+    if args.only != 'linux':
+        if args.arch != 'aarch64' or '512M' in args.memory:
+            variants.append(('boaros', args.kernel, None))
+        if args.arch == 'aarch64' and '1G' in args.memory:
+            variants.append(('boaros-smp', args.smp_kernel, None))
     prepared = []
     # Freeze every kernel and input before the first startup.
     for name, kernel, reference_identity in variants:
         snapshot = directory / (name + '-kernel'); shutil.copy2(kernel, snapshot)
         prepared.append((name, snapshot, reference_identity))
     identity = {'case': args.case, 'program': digest(program), 'fixture': digest(image),
-                'source': digest(ROOT / 'tests/workloads/tty/pty_probe.c'), 'linux_config': digest(HERE / 'pty-linux.config'),
-                'busybox': digest(directory / 'tree/busybox'),
+                'source': digest(ROOT / 'tests/workloads/tty/pty_probe.c'),
                 'kernels': {name: digest(kernel) for name, kernel, _ in prepared},
                 'transport': args.transport, 'pairs': args.pairs, 'bytes': args.bytes,
                 'arch': args.arch, 'memory': args.memory, 'replicas': args.replicas, 'status': 'prepared'}
+    if args.arch == 'aarch64':
+        identity['linux_reference'] = next((info for name, _, info in prepared if name == 'linux'), None)
+    else:
+        identity['linux_config'] = digest(HERE / 'pty-linux.config')
+    if (directory / 'tree/busybox').is_file():
+        identity['busybox'] = digest(directory / 'tree/busybox')
     identity['qemu'] = command(args.qemu, '--version', capture_output=True, text=True).stdout.splitlines()[0]
     identity['qemu_sha256'] = digest(shutil.which(args.qemu))
     if args.case == 'libc': identity['glibc_api'] = digest(directory / 'glibc-api')
@@ -228,20 +274,32 @@ def run(args):
         print('PTY prepared program:', program, flush=True)
         return
     observed = {}; reboot_observed = {}
+    run_disks = []
     for name, kernel, _reference_identity in prepared:
         for memory, replica in ((memory, replica) for memory in args.memory for replica in range(args.replicas)):
+            cpus = 2 if args.arch == 'aarch64' and memory == '1G' else 1
+            if name.startswith('boaros') and (name == 'boaros-smp') != (cpus > 1):
+                continue
+            platform = 'linux' if name == 'linux' else 'boaros'
             work = directory / f'{name}-{memory}-{replica}'; work.mkdir()
             disk = work / 'root.img'; shutil.copy2(image, disk)
-            invocation = [args.qemu, '-machine', 'virt', '-kernel', str(kernel),
-                          '-m', memory, '-smp', '1', '-display', 'none', '-monitor', 'none',
+            run_disks.append(disk)
+            machine = 'virt'
+            if args.arch == 'aarch64':
+                machine += ',gic-version=2' + (',virtualization=on' if cpus > 1 else '')
+            block = ('virtio-blk-device,drive=root' if args.arch == 'aarch64'
+                     else PROFILES[args.arch].block(args.transport))
+            invocation = [args.qemu, '-machine', machine, '-kernel', str(kernel),
+                          '-m', memory, '-smp', str(cpus), '-display', 'none', '-monitor', 'none',
                           '-serial', 'stdio', '-net', 'none', '-no-reboot', '-drive',
-                          f'file={disk},if=none,format=raw,id=root', '-device',
-                          PROFILES[args.arch].block(args.transport)]
+                          f'file={disk},if=none,format=raw,id=root', '-device', block]
             if args.arch == 'loongarch': invocation += ['-cpu', 'la464']
+            elif args.arch == 'aarch64': invocation += ['-cpu', 'cortex-a57', '-global', 'virtio-mmio.force-legacy=off']
             else: invocation += ['-bios', 'default', '-global',
                           'virtio-mmio.force-legacy=' + ('true' if args.transport == 'legacy' else 'false')]
             if name == 'linux':
-                invocation += ['-append', 'root=/dev/vda rw rootwait console=ttyS0 init=/init loglevel=0 panic=-1']
+                console, loglevel = ('ttyAMA0', 7) if args.arch == 'aarch64' else ('ttyS0', 0)
+                invocation += ['-append', f'root=/dev/vda rw rootwait console={console} init=/init loglevel={loglevel} panic=-1']
             (work / 'argv.json').write_text(json.dumps(invocation, indent=2) + '\n')
             serial = Serial(invocation, work)
             try:
@@ -257,15 +315,21 @@ def run(args):
                 raise AssertionError(f'{name} invalid PTY observations')
             count = int(re.search(rb'PTY_PROBE_PASS records=([0-9]+)', text).group(1))
             if len(records) != count: raise AssertionError('incomplete PTY record stream')
-            if name == 'boaros' and not PROFILES[args.arch].root_success(text.decode(errors='replace'), 42):
+            if platform == 'boaros' and not root_success(args, text, cpus):
                 raise AssertionError('BoarOS PTY task/heap cleanup incomplete')
+            if args.arch == 'aarch64' and platform == 'linux':
+                if not re.search(rb'Brought up \d+ nodes?, ' + str(cpus).encode() + rb' CPUs?\b', text):
+                    raise AssertionError('Linux did not bring up the requested CPUs')
+                if not re.search(rb'Attempted to kill init! exitcode=0x0*2a00', text):
+                    raise AssertionError('Linux did not report the expected completed init status')
             if args.case == 'script':
                 if name == 'linux' and not re.search(rb'Attempted to kill init! exitcode=0x0*2a00', text):
                     raise AssertionError('original script coordinator Linux actual status is not42')
-                reboot_records = recording_reboot(args, work, disk, invocation, kernel)
-                if name in reboot_observed and reboot_observed[name] != reboot_records:
+                reboot_records = recording_reboot(args, work, disk, invocation, kernel, cpus)
+                run_disks.append(work / 'recording-reboot/root.img')
+                if platform in reboot_observed and reboot_observed[platform] != reboot_records:
                     raise AssertionError('recording reboot replicas differ')
-                reboot_observed[name] = reboot_records
+                reboot_observed[platform] = reboot_records
                 script_artifacts(directory, work, disk)
             if args.case == 'performance':
                 timing = re.findall(rb'(?m)^PTY_TIMING pairs=([0-9]+) bytes_each_direction=([0-9]+) elapsed_ns=([0-9]+)\r?$', text)
@@ -283,9 +347,12 @@ def run(args):
             timings = re.findall(rb'(?m)^(?:PTY_(?:TIMING|DURABLE|PROGRESS|CPU|MEMORY|SCRIPT_ADOPTED)|ROOT (?:DRAIN|HEAP) FIXTURE)[^\r\n]*', text)
             (work / 'records.txt').write_bytes(b'\n'.join(records) + b'\n')
             (work / 'timings.txt').write_bytes(b'\n'.join(timings) + b'\n')
-            if name in observed and observed[name] != records:
+            if platform in observed and observed[platform] != records:
                 raise AssertionError('independent PTY replicas differ')
-            observed[name] = records
+            observed[platform] = records
+            if args.arch == 'aarch64' and platform == 'boaros':
+                with (work / 'fsck.log').open('w') as fsck:
+                    command('e2fsck', '-fn', str(disk), stdout=fsck, stderr=subprocess.STDOUT)
             print(name, memory, replica, 'PTY PASS', count, 'records', flush=True)
     if 'linux' in observed and 'boaros' in observed and observed['linux'] != observed['boaros']:
         raise AssertionError(f'PTY differential mismatch: {observed}')
@@ -293,16 +360,25 @@ def run(args):
         raise AssertionError('recording reboot Linux/BoarOS differential mismatch')
     identity['status'] = 'passed'
     (directory / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
+    if args.arch == 'aarch64':
+        for disk in [image, *run_disks]:
+            disk.unlink()
 
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('--case', choices=('red', 'core', 'libc', 'script', 'recording-check', 'performance'), default='core')
     parser.add_argument('--only', choices=('both', 'linux', 'boaros'), default='both')
-    parser.add_argument('--arch', choices=tuple(PROFILES), default='riscv')
+    parser.add_argument('--arch', choices=(*PROFILES, 'aarch64'), default='riscv')
     parser.add_argument('--memory', choices=('512M', '1G'), action='append')
     parser.add_argument('--kernel', type=Path)
+    parser.add_argument('--smp-kernel', type=Path)
     parser.add_argument('--linux-kernel', type=Path)
+    parser.add_argument('--linux-build', type=Path, default=ROOT / 'build/aarch64/abi-linux')
+    parser.add_argument('--musl', type=Path, default=ROOT / 'build/aarch64/dynamic-runtime/root')
+    parser.add_argument('--cross', default='aarch64-linux-gnu-')
+    parser.add_argument('--busybox', type=Path)
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--program', type=Path)
     parser.add_argument('--qemu')
     parser.add_argument('--transport', choices=('modern', 'legacy'), default='modern')
@@ -312,10 +388,16 @@ def main():
     parser.add_argument('--timeout', type=int, default=180)
     parser.add_argument('--prepare-only', action='store_true')
     args = parser.parse_args()
-    profile = PROFILES[args.arch]
-    args.kernel = args.kernel or ROOT / profile.kernel; args.qemu = args.qemu or profile.qemu
-    args.memory = args.memory or (['512M', '1G'] if args.arch == 'loongarch' else ['512M'])
-    if args.arch == 'loongarch' and args.transport == 'legacy': parser.error('LA uses modern PCI')
+    if args.arch == 'aarch64':
+        args.kernel = args.kernel or ROOT / 'build/aarch64/Image'
+        args.smp_kernel = args.smp_kernel or ROOT / 'build/aarch64/user-smp-check/kernel/Image'
+        args.qemu = args.qemu or 'qemu-system-aarch64'
+        if args.case == 'script' and not args.busybox: parser.error('AArch64 script case requires --busybox')
+    else:
+        profile = PROFILES[args.arch]
+        args.kernel = args.kernel or ROOT / profile.kernel; args.qemu = args.qemu or profile.qemu
+    args.memory = args.memory or (['512M'] if args.arch == 'riscv' else ['512M', '1G'])
+    if args.arch != 'riscv' and args.transport == 'legacy': parser.error('this architecture uses modern VirtIO')
     if args.replicas < 1 or args.bytes < 1: parser.error('positive replicas and byte count required')
     run(args)
 

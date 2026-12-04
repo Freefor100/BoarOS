@@ -59,7 +59,8 @@ def linux_reference(directory, cross, prepare=False):
         subprocess.run(command + ['allnoconfig'], env=env, check=True, stdout=out, stderr=subprocess.STDOUT)
     required = {'CONFIG_ARM64_4K_PAGES=y', 'CONFIG_ARM64_VA_BITS=39', 'CONFIG_SMP=y', 'CONFIG_NR_CPUS=8',
                 '# CONFIG_NUMA is not set', 'CONFIG_FUTEX=y', 'CONFIG_FILE_LOCKING=y',
-                'CONFIG_SERIAL_AMBA_PL011_CONSOLE=y', 'CONFIG_EXT4_FS=y', 'CONFIG_VIRTIO_MMIO=y'}
+                'CONFIG_SERIAL_AMBA_PL011_CONSOLE=y', 'CONFIG_UNIX98_PTYS=y',
+                'CONFIG_EXT4_FS=y', 'CONFIG_VIRTIO_MMIO=y'}
     if missing := required - set(config.read_text().splitlines()):
         raise RuntimeError(f'Linux configuration missing {sorted(missing)}')
     jobs = os.environ.get('DIFF_JOBS', str(min(os.cpu_count() or 1, 12)))

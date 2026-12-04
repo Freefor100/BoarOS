@@ -1231,6 +1231,34 @@ test-futex2-aarch64 test-abi-boundary-aarch64 test-abi-selected-aarch64: $(AARCH
 	    --program $(AARCH64_ABI)/$(AARCH64_ABI_CASE) --manifest tests/diff-abi/$(AARCH64_ABI_CASE)-cases.txt \
 	    --output $(AARCH64_ABI)
 
+AARCH64_PTY := $(AARCH64_BUILD)/pty-validation
+AARCH64_PTY_BUSYBOX := $(AARCH64_PTY)/busybox-source
+AARCH64_PTY_ARGS = --arch aarch64 $(AARCH64_ABI_ARGS) --musl "$(AARCH64_MUSL_ROOT)" --qemu "$(QEMU_AARCH64)" \
+    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+    --output $(AARCH64_PTY)
+
+$(AARCH64_PTY_BUSYBOX)/busybox: tests/aarch64/pty-busybox.config references/sources.tsv tests/build.mk
+	@mkdir -p $(@D)
+	@revision=$$(awk -F '\t' '$$2 == "oscomp-testsuits" {print $$5}' references/sources.tsv); \
+	    test -n "$$revision" && git -C references/oscomp-testsuits cat-file -e "$$revision:busybox" && \
+	    git -C references/oscomp-testsuits archive "$$revision:busybox" | tar -x -C $(@D)
+	$(MAKE) -C $(@D) CROSS_COMPILE=$(AARCH64_CROSS_COMPILE) allnoconfig > $(AARCH64_PTY)/busybox-config.log 2>&1
+	cp $(@D)/.config $(AARCH64_PTY)/busybox-base.config
+	KCONFIG_CONFIG=$(abspath $(@D)/.config) sh references/linux/scripts/kconfig/merge_config.sh -m \
+	    $(AARCH64_PTY)/busybox-base.config $< > $(AARCH64_PTY)/busybox-merge.log
+	yes '' 2>/dev/null | $(MAKE) -C $(@D) CROSS_COMPILE=$(AARCH64_CROSS_COMPILE) oldconfig >> $(AARCH64_PTY)/busybox-config.log 2>&1
+	@while IFS= read -r setting; do rg -qFx "$$setting" $(@D)/.config || { printf 'BusyBox missing %s\n' "$$setting"; exit 1; }; done < $<
+	$(MAKE) -C $(@D) CROSS_COMPILE=$(AARCH64_CROSS_COMPILE) busybox > $(AARCH64_PTY)/busybox-build.log 2>&1
+
+.PHONY: test-pty-aarch64 test-pty-apps-aarch64
+test-pty-aarch64 test-pty-apps-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_MUSL_STAMP) \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+test-pty-aarch64:
+	python3 -B tests/userland/tty/pty_riscv.py $(AARCH64_PTY_ARGS) --case core
+test-pty-apps-aarch64: $(AARCH64_PTY_BUSYBOX)/busybox
+	python3 -B tests/userland/tty/pty_riscv.py $(AARCH64_PTY_ARGS) --case libc
+	python3 -B tests/userland/tty/pty_riscv.py $(AARCH64_PTY_ARGS) --case script --busybox $(AARCH64_PTY_BUSYBOX)/busybox
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py
