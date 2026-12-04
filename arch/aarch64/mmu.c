@@ -932,15 +932,16 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
     KERNEL_IRQ_SCOPE(irq);
     int active = arch_mmu_current_context() == space->root_address;
     uint64_t previous = *slot;
-    if (leaf_executable(replacement) && (!leaf_executable(previous) ||
-        ((previous ^ replacement) & PTE_ADDRESS_MASK)))
+    int frame_changed = ((previous ^ replacement) & PTE_ADDRESS_MASK) != 0;
+    if (leaf_executable(replacement) && (!leaf_executable(previous) || frame_changed))
         arch_mmu_clean_user_code_alias(aarch64_direct_pointer(replacement & PTE_ADDRESS_MASK),
             user_leaf_size(order));
     account_leaf_change(space, previous, replacement, order);
-    if (active && (previous & PTE_VALID) && ((previous ^ replacement) & PTE_ADDRESS_MASK)) {
-        /* Break a live descriptor before installing its replacement. */
+    if ((BOAROS_MAX_CPUS > 1 || active) && (previous & replacement & PTE_VALID) && frame_changed) {
+        /* A remote memory writer can replace a leaf while another CPU uses
+         * this root. Withdraw the entire old mapping before publishing. */
         *slot = 0;
-        aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
+        aarch64_user_sync_translations(address, user_leaf_size(order));
         *slot = replacement;
         __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
     } else {

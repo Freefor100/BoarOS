@@ -1291,6 +1291,17 @@ test-aarch64-user-features: $(AARCH64_ABI)/user-features $(AARCH64_BUILD)/Image 
 	        --output $(AARCH64_ABI); \
 	done
 
+$(AARCH64_ABI)/remote-cow: tests/aarch64/remote_cow.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics $< -o $@
+
+.PHONY: test-aarch64-remote-cow
+test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" \
+	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	    --program $(AARCH64_ABI)/remote-cow --manifest tests/aarch64/remote-cow-cases.txt --output $(AARCH64_ABI)
+
 AARCH64_PTY := $(AARCH64_BUILD)/pty-validation
 AARCH64_PTY_BUSYBOX := $(AARCH64_PTY)/busybox-source
 AARCH64_PTY_ARGS = --arch aarch64 $(AARCH64_ABI_ARGS) --musl "$(AARCH64_MUSL_ROOT)" --qemu "$(QEMU_AARCH64)" \

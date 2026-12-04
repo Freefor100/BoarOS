@@ -1,0 +1,2 @@
+remote-cow.base
+remote-cow.huge
