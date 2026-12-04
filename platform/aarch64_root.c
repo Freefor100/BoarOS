@@ -148,7 +148,10 @@ static int release_root(void)
         (root.executable && kernel_elf64_source_release(&root.executable)) ||
         (root.interpreter_file && kernel_open_file_release(&root.interpreter_file)) ||
         (root.executable_file && kernel_open_file_release(&root.executable_file))) return -KERNEL_EIO;
-    int error = kernel_network_stop(&root.network);
+    /* Drain user output before shutdown diagnostics use the raw UART. */
+    int error = aarch64_virt_tty_drain();
+    if (error) return error;
+    error = kernel_network_stop(&root.network);
     if (error) return error;
     if (root.net.transport.context) {
         error = virtio_net_stop(&root.net);
@@ -231,6 +234,7 @@ static void root_service(void *boot_info)
     int stopping = error != 0;
     enum kernel_reboot_action action = KERNEL_REBOOT_NONE;
     unsigned attempts = 0;
+    struct kernel_thread_completion init = {0};
     for (;;) {
         struct kernel_thread_completion completion;
         enum kernel_scheduler_status status;
@@ -239,8 +243,7 @@ static void root_service(void *boot_info)
             status = kernel_scheduler_reap_one(&completion);
             if (status == KERNEL_SCHEDULER_STATUS_OK && completion.kind == KERNEL_THREAD_KIND_USER &&
                 completion.tid == 1) {
-                log_status("AArch64 PID 1 exited, reason=", completion.reason);
-                log_status("AArch64 PID 1 exit status=", completion.status);
+                init = completion;
                 stopping = 1;
             }
         } while (status == KERNEL_SCHEDULER_STATUS_OK ||
@@ -253,6 +256,10 @@ static void root_service(void *boot_info)
         if (stopping && !pending && !deferred) {
             int cleanup = release_root();
             if (!cleanup) {
+                if (init.tid) {
+                    log_status("AArch64 PID 1 exited, reason=", init.reason);
+                    log_status("AArch64 PID 1 exit status=", init.status);
+                }
 #if BOAROS_MAX_CPUS > 1
                 int stopped = aarch64_smp_stop();
                 if (stopped) {

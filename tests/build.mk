@@ -1197,6 +1197,40 @@ test-aarch64-dynamic-busybox: $(AARCH64_BUILD)/Image $(AARCH64_DYNAMIC)/busybox-
 	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)" \
 	    --output $(AARCH64_DYNAMIC)/busybox-test
 
+AARCH64_ABI := $(AARCH64_BUILD)/abi-validation
+AARCH64_ABI_LINUX := $(AARCH64_BUILD)/abi-linux
+AARCH64_ABI_ARGS = --linux-build "$(AARCH64_ABI_LINUX)" --cross "$(AARCH64_CROSS_COMPILE)"
+
+$(AARCH64_ABI)/futex2: ABI_SELECTION := FUTEX2
+$(AARCH64_ABI)/futex2: tests/diff-abi/futex_shared.c
+$(AARCH64_ABI)/selected: ABI_SELECTION := SELECTED
+$(AARCH64_ABI)/selected: tests/diff-abi/selected.c
+$(AARCH64_ABI)/boundary: ABI_SELECTION := BOUNDARY
+$(AARCH64_ABI)/boundary: tests/diff-abi/boundaries.c
+$(AARCH64_ABI)/futex2 $(AARCH64_ABI)/selected $(AARCH64_ABI)/boundary: tests/diff-abi/start.S \
+    tests/diff-abi/cases.c tests/diff-abi/abi.h tests/common/raw_syscall.h tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -march=armv8-a -mno-outline-atomics -DABI_$(ABI_SELECTION)_ONLY -Wno-unused-function -O2 -Wall -Wextra -Werror \
+	    -ffreestanding -fno-builtin -fno-stack-protector -ffunction-sections -fdata-sections -nostdlib -static -no-pie \
+	    -Wl,--build-id=none,--gc-sections,-z,max-page-size=4096 -o $@ $(filter %.c %.S,$^)
+
+.PHONY: prepare-aarch64-abi-linux test-futex2-aarch64 test-abi-boundary-aarch64 test-abi-selected-aarch64
+prepare-aarch64-abi-linux:
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --prepare-linux
+
+test-futex2-aarch64: $(AARCH64_ABI)/futex2 tests/diff-abi/futex2-cases.txt
+test-abi-boundary-aarch64: $(AARCH64_ABI)/boundary tests/diff-abi/boundary-cases.txt
+test-abi-selected-aarch64: $(AARCH64_ABI)/selected tests/diff-abi/selected-cases.txt
+test-futex2-aarch64: private AARCH64_ABI_CASE := futex2
+test-abi-boundary-aarch64: private AARCH64_ABI_CASE := boundary
+test-abi-selected-aarch64: private AARCH64_ABI_CASE := selected
+test-futex2-aarch64 test-abi-boundary-aarch64 test-abi-selected-aarch64: $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" \
+	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	    --program $(AARCH64_ABI)/$(AARCH64_ABI_CASE) --manifest tests/diff-abi/$(AARCH64_ABI_CASE)-cases.txt \
+	    --output $(AARCH64_ABI)
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py

@@ -794,9 +794,11 @@ enum arch_mmu_status arch_mmu_user_leaf_probe_slot(const struct arch_mmu_user_sp
 {
     if (slot) *slot = NULL;
     if (missing) *missing = 0;
-    enum arch_mmu_status status = user_address_status(space, address);
-    if (status) return status;
-    if (!leaf) return ARCH_MMU_STATUS_INVALID;
+    if (!space || !leaf || address >= AARCH64_USER_TOP) return ARCH_MMU_STATUS_INVALID;
+    if (!user_space_live(space)) return ARCH_MMU_STATUS_STATE;
+    /* The null page is in the user range but is never mapped. A lookup
+     * must report an access fault, while mapping it remains invalid. */
+    if (address < BOAROS_PAGE_SIZE) return ARCH_MMU_STATUS_NOT_MAPPED;
     uint32_t order;
     uint64_t *entry_slot = lookup_user_leaf(space, address, missing, &order);
     if (!entry_slot || !*entry_slot) return ARCH_MMU_STATUS_NOT_MAPPED;

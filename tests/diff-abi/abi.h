@@ -12,6 +12,22 @@
 #define ABI_STRING_(x) #x
 #define ABI_STRING(x) ABI_STRING_(x)
 
+#if defined(__aarch64__)
+#define ABI_O_DIRECTORY 0x4000
+#define ABI_O_NOFOLLOW 0x8000
+#else
+#define ABI_O_DIRECTORY 0x10000
+#define ABI_O_NOFOLLOW 0x20000
+#endif
+
+struct abi_signal_action {
+    unsigned long handler, flags;
+#if defined(__aarch64__)
+    unsigned long restorer;
+#endif
+    unsigned long mask;
+};
+
 typedef unsigned long usize;
 struct abi_iovec { void *base; usize length; };
 struct abi_stat {

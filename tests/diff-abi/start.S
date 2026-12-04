@@ -8,6 +8,13 @@ _start:
     li.w $a7, 93
     syscall 0
 1:  b 1b
+#elif defined(__aarch64__)
+    mov x0, sp
+    bl abi_main
+    mov x0, #99
+    mov x8, #93
+    svc #0
+1:  b 1b
 #else
 .option push
 .option norelax
@@ -41,6 +48,22 @@ abi_clone_entry:
     syscall 0
 1:  b 1b
 2:  jr $ra
+#elif defined(__aarch64__)
+    sub x1, x1, #16
+    stp x3, x4, [x1]
+    mov x4, x2
+    mov x2, #0
+    mov x3, #0
+    mov x8, #220
+    svc #0
+    cbnz x0, 2f
+    ldp x9, x0, [sp]
+    blr x9
+    mov x0, #0
+    mov x8, #93
+    svc #0
+1:  b 1b
+2:  ret
 #else
     addi a1, a1, -16
     sd a3, 0(a1)
@@ -60,4 +83,8 @@ abi_clone_entry:
 1:  j 1b
 2:  ret
 
+#endif
+
+#if defined(__aarch64__)
+.section .note.GNU-stack,"",@progbits
 #endif

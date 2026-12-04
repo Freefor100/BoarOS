@@ -37,7 +37,7 @@ static void scalar_ranges(void)
 
 static void setfl_preserves_flags(void)
 {
-    const long flags[] = {0x101000, 0x1000, 0x10000, 0x20000};
+    const long flags[] = {0x101000, 0x1000, ABI_O_DIRECTORY, ABI_O_NOFOLLOW};
     const char *ids[] = {"boundary.setfl-sync", "boundary.setfl-dsync",
         "boundary.setfl-directory", "boundary.setfl-nofollow"};
     for (unsigned i = 0; i < 4; i++) {

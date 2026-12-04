@@ -78,7 +78,14 @@ VirtIO 网卡和随机数设备使用与块设备相同的槽位发现和中断�
 
 `make test-aarch64-dynamic` 用仓库固定的 musl 1.2.5 和交叉工具链配套的 glibc 分别运行 14 个共用用例。位置无关可执行文件（Position-Independent Executable，PIE）覆盖 2、4、8 核，固定装载地址的 `ET_EXEC` 覆盖双核。测试先核对解释器路径，再检查 `dlopen` 装入的共享库是否为不同线程保留独立的 TLS 初值、修改结果和地址。`make test-aarch64-dynamic-busybox` 在 EL1 和 EL2 下使用 Alpine 发布的 AArch64 动态 BusyBox 启动根盘，验证串口命令、`/proc`、根盘持久化和关机。
 
-补充应用验证中，原版 `strace` 7.3 记录了 BusyBox 的 `execve`、`openat` 和 `sendfile` 及退出状态。动态 SQLite 3.53.4 在写前日志（Write-Ahead Logging，WAL）模式下提交和回滚事务，虚拟机关机后重新启动，查询结果和完整性检查均符合预期。更广的原版应用、设备和系统调用对照仍待扩大。
+补充应用验证中，原版 `strace` 7.3 记录了 BusyBox 的 `execve`、`openat` 和 `sendfile` 及退出状态。动态 SQLite 3.53.4 在写前日志（Write-Ahead Logging，WAL）模式下提交和回滚事务，虚拟机关机后重新启动，查询结果和完整性检查均符合预期。
+
+系统调用对照使用同一个 AArch64 用户程序和相同内容的初始根盘，分别在 BoarOS 与 `references/sources.tsv` 固定的 Linux 版本上运行。两套测试配置为单核 EL1、512 MiB 和双核 EL2、1 GiB，页大小均为 4 KiB。每套配置逐条比较系统调用返回值、错误码和用户可见结果。
+
+- `make test-futex2-aarch64` 对照 16 条记录，覆盖 `futex_wake`（454，按掩码唤醒）、`futex_wait`（455，等待指定的同步字值）和 `futex_requeue`（456，唤醒部分等待者并将其余等待者转移到另一队列），包括信号中断、超时及单节点下的非一致性内存访问（Non-Uniform Memory Access，NUMA）标志行为。用户传入首个未映射页内的超时指针时，内核返回 `EFAULT`，即用户地址不可访问。
+- `make test-abi-boundary-aarch64` 对照 20 条记录，覆盖系统调用参数、范围和用户缓冲区边界。`make test-abi-selected-aarch64` 对照 128 条记录，覆盖文件读写与文件锁、进程查询、套接字和内存映射等接口。
+
+更广的原版应用、设备和系统调用对照仍待扩大。
 
 ## 四、真实硬件开发板移植计划
 

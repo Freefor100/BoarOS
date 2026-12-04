@@ -202,21 +202,34 @@ int aarch64_virt_tty_start(struct kernel_heap *heap, uint32_t frequency)
     return error;
 }
 
-int aarch64_virt_tty_stop(void)
+int aarch64_virt_tty_drain(void)
 {
     if (!serial.tty) return 0;
     uintptr_t irq = arch_interrupt_save();
+    int first_shutdown = !serial.stop_deadline;
     serial.stop_deadline = arch_time_read() + serial.frequency;
-    kernel_tty_shutdown(serial.tty);
+    if (first_shutdown) kernel_tty_shutdown(serial.tty);
     uart[UART_INTERRUPT_MASK / 4] &= UART_TX_IRQ;
-    if (!serial.worker.task && kernel_thread_create_joinable(serial_worker, &serial, &serial.worker)) {
-        arch_interrupt_restore(irq);
-        return -KERNEL_ENOMEM;
+    if (serial.worker.task || kernel_tty_output_pending(serial.tty) || !drained(&serial)) {
+        if (!serial.worker.task && kernel_thread_create_joinable(serial_worker, &serial, &serial.worker)) {
+            arch_interrupt_restore(irq);
+            return -KERNEL_ENOMEM;
+        }
+        wake(&serial);
+        kernel_thread_join(&serial.worker);
     }
-    wake(&serial);
-    kernel_thread_join(&serial.worker);
     uart[UART_INTERRUPT_MASK / 4] = 0;
-    int error = kernel_tty_destroy(&serial.tty);
+    int error = kernel_tty_output_pending(serial.tty) || !drained(&serial) ? -KERNEL_EBUSY : 0;
+    arch_interrupt_restore(irq);
+    return error;
+}
+
+int aarch64_virt_tty_stop(void)
+{
+    int error = aarch64_virt_tty_drain();
+    if (error || !serial.tty) return error;
+    uintptr_t irq = arch_interrupt_save();
+    error = kernel_tty_destroy(&serial.tty);
     if (!error) {
         aarch64_virt_unregister_spi(AARCH64_VIRT_UART_IRQ, &serial);
         serial.active = 0;

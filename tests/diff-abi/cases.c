@@ -181,6 +181,9 @@ static void identity_cases(void)
 
 void abi_main(const unsigned long *initial_stack)
 {
+#if defined(__aarch64__) && (defined(ABI_FUTEX2_ONLY) || defined(ABI_SELECTED_ONLY) || defined(ABI_BOUNDARY_ONLY))
+    (void)initial_stack;
+#else
     abi_session_exec_probe(initial_stack);
     abi_script_probe(initial_stack);
     if (initial_stack[0] >= 2) {
@@ -225,6 +228,7 @@ void abi_main(const unsigned long *initial_stack)
             argument[index] <= '3' && !argument[index + 1])
             abi_file_lock_exec_probe((unsigned)(argument[index] - '0'));
     }
+#endif
     text("ABI BEGIN 1"); flush();
 #if defined(ABI_FACCESSAT2_ONLY)
     abi_faccessat2_cases();
