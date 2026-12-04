@@ -16,6 +16,7 @@ struct physical_page_allocator;
 #define AARCH64_VIRT_VIRTIO_SLOTS 32U
 #define AARCH64_VIRT_VIRTIO_IRQ_BASE 48U
 #define AARCH64_VIRT_UART_IRQ 33U
+#define AARCH64_VIRT_RTC_IRQ 34U
 
 void aarch64_virt_console_init(void);
 void aarch64_virt_puts(const char *message);
@@ -33,6 +34,7 @@ void aarch64_virt_unregister_spi(uint32_t source, void *owner);
 int aarch64_virt_tty_start(struct kernel_heap *heap, uint32_t frequency);
 int aarch64_virt_tty_drain(void);
 int aarch64_virt_tty_stop(void);
+uint64_t aarch64_virt_rtc_stop(void);
 int aarch64_virt_timer_check(uint64_t frequency);
 int aarch64_virt_root_boot(const struct dtb_boot_info *, struct physical_page_allocator *,
                           uint32_t frequency, unsigned entry_level);

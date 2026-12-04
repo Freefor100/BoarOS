@@ -87,6 +87,8 @@ VirtIO 网卡和随机数设备使用与块设备相同的槽位发现和中断�
 
 AArch64 的 PL011 串口支持 `termios2` 线路配置，伪终端和原版 BusyBox 录制回放使用上述两套单核与双核配置对照。复现入口见[终端子系统验证](modules/kernel-tty.md#定向验证命令)。
 
+AArch64 将 PL031 比较中断接入实时时钟（Real-Time Clock，RTC）设备。`make test-rtc-aarch64` 验证闹钟、秒更新和设备释放，详见[时间子系统](modules/kernel-time.md)。
+
 更广的原版应用、设备和系统调用对照仍待扩大。
 
 ## 四、真实硬件开发板移植计划

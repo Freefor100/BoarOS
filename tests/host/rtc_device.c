@@ -10,8 +10,11 @@
 #include <stdio.h>
 
 static uint64_t clock_ns;
+static uint64_t hardware_deadline;
 static int missing,fault,privileged;
 static struct kernel_credentials credentials;
+static void (*alarm_handler)(void *);
+static void *alarm_owner;
 
 enum riscv_virt_rtc_status riscv_virt_rtc_read_ns(uint64_t *p)
 {
@@ -27,8 +30,15 @@ int riscv_virt_rtc_set_time(uint64_t ns,unsigned year,unsigned month,unsigned da
     return 0;
 }
 int riscv_virt_rtc_register_alarm(void (*handler)(void *),void *owner)
-{ (void)handler;(void)owner;return 0; }
-void riscv_virt_rtc_arm_alarm(uint64_t ns) { (void)ns;assert(0); }
+{ alarm_handler=handler;alarm_owner=owner;return 1; }
+int riscv_virt_rtc_arm_alarm(uint64_t ns)
+{
+    assert(alarm_handler);
+    hardware_deadline=0;
+    if(ns && ns<=clock_ns)return 0;
+    hardware_deadline=ns;
+    return 1;
+}
 
 void kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_raw_guard *guard)
 { assert(!lock->word);lock->word=1;guard->lock=lock; }
@@ -119,5 +129,25 @@ int main(void)
     assert(!kernel_rtc_device.read(0,0,KERNEL_FILES_O_NONBLOCK,&narrow,sizeof(narrow),&count));
     assert(narrow==(1<<8|0xa0) && count==sizeof(narrow));
     kernel_rtc_device.release(0);
-    puts("PASS RTC epoch, permissions, register write, event coalescing and close");
+
+    kernel_rtc_attach();
+    assert(!kernel_rtc_device.open(0,0,0,0,0));
+    assert(!control(0x7003,0));
+    assert(!kernel_rtc_next_tick && hardware_deadline==clock_ns+1000000000);
+    clock_ns=hardware_deadline;
+    alarm_handler(alarm_owner);
+    assert(!kernel_rtc_device.read(0,0,KERNEL_FILES_O_NONBLOCK,&event,sizeof(event),&count));
+    assert(event==(1<<8|0x90) && hardware_deadline==clock_ns+1000000000);
+
+    assert(!control(0x80247009,t));
+    assert(!control(0x40247007,t) && !control(0x7001,0));
+    assert(!hardware_deadline && kernel_rtc_next_tick==clock_ns);
+    kernel_rtc_expire(clock_ns);
+    assert(!kernel_rtc_device.read(0,0,KERNEL_FILES_O_NONBLOCK,&event,sizeof(event),&count));
+    assert(event==(1<<8|0xa0) && !kernel_rtc_next_tick && hardware_deadline==clock_ns+1000000000);
+
+    kernel_rtc_device.release(0);
+    kernel_rtc_shutdown();
+    assert(!hardware_deadline && !kernel_rtc_next_tick);
+    puts("PASS RTC epoch, permissions, events, hardware-to-timer handoff and shutdown");
 }

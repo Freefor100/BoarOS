@@ -1,0 +1,8 @@
+rtc.boot-wall-and-exclusive-open
+rtc.fault-and-invalid-date
+rtc.counter-range
+rtc.set-device-leaves-system-wall
+rtc.two-alarms-mixed-device-utc-rollover
+rtc.second-update
+rtc.already-due-alarm
+rtc.alarm-disabled

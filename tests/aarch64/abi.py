@@ -60,6 +60,7 @@ def linux_reference(directory, cross, prepare=False):
     required = {'CONFIG_ARM64_4K_PAGES=y', 'CONFIG_ARM64_VA_BITS=39', 'CONFIG_SMP=y', 'CONFIG_NR_CPUS=8',
                 '# CONFIG_NUMA is not set', 'CONFIG_FUTEX=y', 'CONFIG_FILE_LOCKING=y',
                 'CONFIG_SERIAL_AMBA_PL011_CONSOLE=y', 'CONFIG_UNIX98_PTYS=y',
+                'CONFIG_RTC_DRV_PL031=y', 'CONFIG_RTC_HCTOSYS=y', 'CONFIG_RTC_INTF_DEV=y',
                 'CONFIG_EXT4_FS=y', 'CONFIG_VIRTIO_MMIO=y'}
     if missing := required - set(config.read_text().splitlines()):
         raise RuntimeError(f'Linux configuration missing {sorted(missing)}')
@@ -70,15 +71,17 @@ def linux_reference(directory, cross, prepare=False):
     return image, saved
 
 
-def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log):
+def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs):
     machine = 'virt,gic-version=2' + (',virtualization=on' if entry == 2 else '')
     command = [qemu, '-machine', machine, '-cpu', 'cortex-a57', '-smp', str(cpus), '-m', memory,
                '-kernel', str(kernel), '-nographic', '-no-reboot', '-nic', 'none',
                '-global', 'virtio-mmio.force-legacy=off', '-object', 'rng-random,id=entropy,filename=/dev/urandom',
                '-device', 'virtio-rng-device,rng=entropy', '-drive', f'file={disk},if=none,format=raw,id=root',
                '-device', 'virtio-blk-device,drive=root']
+    if rtc:
+        command += ['-rtc', rtc]
     if linux:
-        command += ['-append', 'root=/dev/vda rw rootwait console=ttyAMA0 init=/init loglevel=7 panic=0']
+        command += ['-append', 'root=/dev/vda rw rootwait console=ttyAMA0 init=/init loglevel=7 panic=-1']
     log.with_suffix('.command.json').write_text(json.dumps(command, indent=2) + '\n')
     harness.run_logged(command, log, timeout=45)
     output = log.read_text(errors='replace')
@@ -96,6 +99,10 @@ def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log):
                 (cpus > 1 and (f'AArch64 SMP online={cpus}\n' not in output or
                                'AArch64 secondary CPUs parked' not in output))):
             raise RuntimeError(f'BoarOS did not finish a normal poweroff: {log}')
+        if minimum_rtc_irqs:
+            irqs = re.findall(r'AArch64 PL031 alarm interrupts=(0x[\da-f]+)', output)
+            if len(irqs) != 1 or int(irqs[0], 16) < minimum_rtc_irqs:
+                raise RuntimeError(f'BoarOS did not service the expected PL031 interrupts: {log}')
         harness.run_logged(['e2fsck', '-fn', str(disk)], log.with_suffix('.fsck.log'))
     return output
 
@@ -126,7 +133,8 @@ def compare_profiles(args, linux, identity):
             shutil.copyfile(seed, disk)
             log = profile / (platform + '.log')
             try:
-                output = run_guest(args.qemu, work / kernel, disk, cpus, memory, entry, platform == 'linux', log)
+                output = run_guest(args.qemu, work / kernel, disk, cpus, memory, entry, platform == 'linux', log,
+                                   rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs)
                 normalized[platform] = harness.normalize(output, expected)
                 log.with_suffix('.normalized').write_text(''.join(normalized[platform]))
             except (RuntimeError, ValueError, OSError) as error:
@@ -152,6 +160,8 @@ def main():
     parser.add_argument('--cross', default='aarch64-linux-gnu-')
     parser.add_argument('--prepare-linux', action='store_true')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
+    parser.add_argument('--rtc', help='QEMU real-time clock options')
+    parser.add_argument('--minimum-rtc-irqs', type=int, default=0)
     for name in ('kernel', 'smp-kernel', 'program', 'manifest', 'output'):
         parser.add_argument('--' + name, type=Path)
     args = parser.parse_args()

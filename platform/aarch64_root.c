@@ -25,6 +25,7 @@
 #include <kernel/process_acct.h>
 #include <kernel/random.h>
 #include <kernel/reboot.h>
+#include <kernel/rtc.h>
 #include <kernel/scheduler.h>
 #include <kernel/sem.h>
 #include <kernel/shm.h>
@@ -181,6 +182,8 @@ static int release_root(void)
     if (kernel_mqueue_shutdown() || kernel_ipc_initial_shutdown() || kernel_bpf_shutdown(&root.heap) ||
         kernel_cgroup_shutdown(&root.heap) || kernel_keys_shutdown(&root.heap) ||
         kernel_hstate_shutdown(root.heap.page_allocator)) return -KERNEL_EBUSY;
+    kernel_rtc_shutdown();
+    log_status("AArch64 PL031 alarm interrupts=", aarch64_virt_rtc_stop());
     return 0;
 }
 
@@ -211,6 +214,7 @@ static void root_service(void *boot_info)
     kernel_scheduler_register_cleanup();
     arch_interrupt_restore(irq);
     kernel_reboot_enable();
+    kernel_rtc_attach();
 
 #ifdef BOAROS_AARCH64_SMP_TEST
     int test_result = aarch64_test_smp(root.heap.page_allocator, root.frequency);

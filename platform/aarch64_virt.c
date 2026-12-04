@@ -1,6 +1,7 @@
 #include <arch/context.h>
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/smp.h>
+#include <arch/bus.h>
 #include <arch/platform_io.h>
 #include <arch/timer.h>
 #include <kernel/console.h>
@@ -10,13 +11,23 @@
 
 #include <stdint.h>
 
-enum { RTC_DATA = 0x00, RTC_LOAD = 0x08 };
+enum {
+    RTC_DATA = 0x00, RTC_MATCH = 0x04, RTC_LOAD = 0x08,
+    RTC_IRQ_MASK = 0x10, RTC_IRQ_STATUS = 0x18, RTC_IRQ_CLEAR = 0x1c,
+    RTC_ALARM_IRQ = 1,
+};
+#define RTC_SECOND_NS UINT64_C(1000000000)
 static volatile uint32_t *const rtc = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_RTC_BASE);
+static struct rtc_alarm_binding {
+    void (*handler)(void *);
+    void *owner;
+    uint64_t interrupts;
+} rtc_alarm;
 
 int arch_rtc_read_ns(uint64_t *value)
 {
     if (!value) return 1;
-    *value = (uint64_t)rtc[RTC_DATA / 4] * UINT64_C(1000000000);
+    *value = (uint64_t)rtc[RTC_DATA / 4] * RTC_SECOND_NS;
     return ARCH_RTC_STATUS_OK;
 }
 
@@ -29,10 +40,65 @@ int arch_rtc_set_time(uint64_t ns, unsigned year, unsigned month, unsigned day,
     (void)hour;
     (void)minute;
     (void)second;
-    uint64_t seconds = ns / UINT64_C(1000000000);
-    if (seconds > UINT32_MAX) return 1;
+    uint64_t seconds = ns / RTC_SECOND_NS;
+    if (seconds > ARCH_RTC_MAX_SECONDS) return 1;
     rtc[RTC_LOAD / 4] = (uint32_t)seconds;
+    arch_io_barrier();
     return ARCH_RTC_STATUS_OK;
+}
+
+static void rtc_disarm(void)
+{
+    rtc[RTC_IRQ_MASK / 4] = 0;
+    rtc[RTC_IRQ_CLEAR / 4] = RTC_ALARM_IRQ;
+    arch_io_barrier();
+}
+
+static void rtc_alarm_interrupt(void *owner)
+{
+    struct rtc_alarm_binding *alarm = owner;
+    if (!(rtc[RTC_IRQ_STATUS / 4] & RTC_ALARM_IRQ)) return;
+    rtc_disarm();
+    alarm->interrupts++;
+    alarm->handler(alarm->owner);
+}
+
+int arch_rtc_register_alarm(void (*handler)(void *), void *owner)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    if (!handler || !owner || rtc_alarm.handler) return 0;
+    rtc_disarm();
+    if (!aarch64_virt_register_spi(AARCH64_VIRT_RTC_IRQ, 0, rtc_alarm_interrupt, &rtc_alarm)) return 0;
+    rtc_alarm.handler = handler;
+    rtc_alarm.owner = owner;
+    return 1;
+}
+
+int arch_rtc_arm_alarm(uint64_t ns)
+{
+    rtc_disarm();
+    if (!ns) return 1;
+    uint64_t seconds = ns / RTC_SECOND_NS;
+    if (seconds > ARCH_RTC_MAX_SECONDS || seconds <= rtc[RTC_DATA / 4]) return 0;
+    rtc[RTC_MATCH / 4] = (uint32_t)seconds;
+    rtc[RTC_IRQ_MASK / 4] = RTC_ALARM_IRQ;
+    arch_io_barrier();
+    if (rtc[RTC_DATA / 4] < seconds || (rtc[RTC_IRQ_STATUS / 4] & RTC_ALARM_IRQ)) return 1;
+    /* A deadline crossed while programming may miss the comparison until wraparound. */
+    rtc_disarm();
+    return 0;
+}
+
+uint64_t aarch64_virt_rtc_stop(void)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    if (rtc_alarm.handler) {
+        rtc_disarm();
+        aarch64_virt_unregister_spi(AARCH64_VIRT_RTC_IRQ, &rtc_alarm);
+        rtc_alarm.handler = 0;
+        rtc_alarm.owner = 0;
+    }
+    return rtc_alarm.interrupts;
 }
 
 enum {

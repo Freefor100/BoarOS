@@ -68,7 +68,7 @@ int riscv_virt_rtc_register_alarm(void (*handler)(void *),void *owner)
     return rtc_present && riscv_plic_register(11,handler,owner);
 }
 
-void riscv_virt_rtc_arm_alarm(uint64_t ns)
+int riscv_virt_rtc_arm_alarm(uint64_t ns)
 {
     volatile uint32_t *base=(volatile uint32_t *)VIRT_RTC_MMIO_KERNEL_BASE;
     base[0x14/4]=1; /* Clear previous alarm and pending interrupt. */
@@ -79,4 +79,5 @@ void riscv_virt_rtc_arm_alarm(uint64_t ns)
     }
     base[0x10/4]=!!ns;
     arch_io_barrier();
+    return 1;
 }
