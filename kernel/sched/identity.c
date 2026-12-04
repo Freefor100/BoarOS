@@ -411,11 +411,14 @@ void kernel_task_identity_retain(struct kernel_pid *id)
 
 void kernel_task_identity_put(struct kernel_pid *id)
 {
+    bool collect;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         kernel_pid_put(id);
+        collect = scheduler.identities.retired || scheduler.identities.retired_namespaces ||
+            scheduler.pid_shutdowns;
     }
-    process_identity_collect();
+    if (collect) process_identity_collect();
 }
 
 int kernel_task_identity_get(int32_t pid, struct kernel_pid **owner)

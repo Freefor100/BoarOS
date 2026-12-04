@@ -1144,6 +1144,7 @@ int kernel_open_file_io_requires_cpu0(const struct kernel_open_file_description 
     return cache && kernel_page_cache_needs_cpu0(cache);
 }
 
+#if BOAROS_MAX_CPUS > 1
 struct close_call {
     struct kernel_open_file_description **owner;
     enum kernel_open_file_status status;
@@ -1177,6 +1178,7 @@ static int close_is_local(const struct kernel_open_file_description *file)
         !file->file.private_data && !file->device_opened && !kernel_open_file_has_epoll_watches(file) &&
         !file->record_locks && !file->generated_ready;
 }
+#endif
 static enum kernel_open_file_status finish_close(struct kernel_open_file_description **owner,
     int first, int local)
 {
@@ -1190,7 +1192,14 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
         if (file->notify_opened)
             kernel_vfs_notify_close(&file->file,(__atomic_load_n(&file->open_flags,__ATOMIC_RELAXED)&3U) ?
                 VFS_NOTIFY_CLOSE_WRITE : VFS_NOTIFY_CLOSE_NOWRITE,&file->notify_backing);
-        reset_read_prediction(file);release_record_locks(file);
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+        /* The drained description has no reader left to reset. An issued
+         * request holds its own cache owner and still needs cancellation. */
+        if (file->readahead_cookie)
+            kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),
+                file->readahead_cookie);
+#endif
+        release_record_locks(file);
         kernel_flock_release(&file->flock_owner);
         kernel_flock_destroy(&file->flock_identity);
     }
@@ -1293,19 +1302,19 @@ enum kernel_open_file_status kernel_open_file_release(
     if (!file->heap) return KERNEL_OPEN_FILE_STATUS_STATE;
     uint32_t references=__atomic_load_n(&file->references,__ATOMIC_ACQUIRE);
     int unix_file=file->kind==KERNEL_OPEN_FILE_KIND_SOCKET && kernel_socket_is_unix(file->socket);
-    int local=0;
+    int local=1;
     for (;;) {
         if (references==UINT32_MAX) return KERNEL_OPEN_FILE_STATUS_STATE;
+#if BOAROS_MAX_CPUS > 1
         if (references<=1) {
             local=close_is_local(file);
-            struct kernel_page_cache *cache=kernel_vfs_file_page_cache(&file->file);
-            if (!local && cache && kernel_page_cache_needs_cpu0(cache)) {
-                struct close_call call={owner,KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED};
-                return kernel_page_cache_run_cpu0(cache,close_cpu0,&call) ?
-                    KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED : call.status;
-            }
-#if BOAROS_MAX_CPUS > 1
             if (!local) {
+                struct kernel_page_cache *cache=kernel_vfs_file_page_cache(&file->file);
+                if (cache && kernel_page_cache_needs_cpu0(cache)) {
+                    struct close_call call={owner,KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED};
+                    return kernel_page_cache_run_cpu0(cache,close_cpu0,&call) ?
+                        KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED : call.status;
+                }
                 struct kernel_task *task=kernel_task_current();
                 const struct kernel_mm *bound=NULL;
                 int user=kernel_task_has_user_context(task);
@@ -1322,8 +1331,8 @@ enum kernel_open_file_status kernel_open_file_release(
                 }
 #endif
             }
-#endif
         }
+#endif
         if (!references) break;
         if (__atomic_compare_exchange_n(&file->references,&references,references-1,
             1,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) break;

@@ -6496,7 +6496,7 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
 	/* A writeback window can be shorter than the device batch when it
 	 * reaches a dirty-prefix boundary. Submit these fresh extents before
 	 * publication as well, so their pages do not force an aged commit. */
-	prewrite_fresh = prewrite_fresh || blocks >= (64U * 1024U) / block_size ||
+	prewrite_fresh = prewrite_fresh || fresh_try || blocks >= (64U * 1024U) / block_size ||
 	    (kernel_io_context_current()->background_reclaim && file->fsize >= 64U * 1024U);
 #endif
 	bool prewrite = prewrite_fresh && !kernel_io_context_current()->defer_range_data &&
@@ -6565,6 +6565,10 @@ Retry:
         if (fresh_ordered && fs->bdev->bdif->write_phase_bytes > byte_limit &&
             blocks > byte_limit / block_size) {
             byte_limit = fs->bdev->bdif->write_phase_bytes;
+            /* The device splits this stream into individual requests. An
+             * in-place cache borrow can populate two requests before waiting
+             * without keeping extra stable versions in the journal. */
+            if (fresh_try) byte_limit *= 2;
             capacity = EXT4_WRITE_PHASE_SPANS;
         }
         if (blocks < capacity) capacity = (unsigned)blocks;
@@ -6652,9 +6656,8 @@ Retry:
                     }
                 }
                 uint64_t needed = (mapping_end - 1) / block_size - logical_block + 1;
-                uint32_t maximum = fresh_ordered ?
-                    (UINT32_C(524288) / block_size) :
-                    (EXT4_WRITE_BATCH_BYTES - (direct ? direct->bytes : 0)) / block_size;
+                uint32_t maximum = (direct ? direct->byte_limit - direct->bytes :
+                    (fresh_ordered ? UINT32_C(524288) : EXT4_WRITE_BATCH_BYTES)) / block_size;
                 if (needed < maximum) maximum = needed;
                 uint32_t overwritten = 0;
                 if (!offset && (journal || (direct && !synchronous))) {

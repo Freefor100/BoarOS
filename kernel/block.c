@@ -306,11 +306,12 @@ enum kernel_block_status kernel_block_buffer_write(struct kernel_block_write_win
     return KERNEL_BLOCK_STATUS_OK;
 }
 
-void kernel_block_note_writeback(struct kernel_block_device *device)
+uint64_t kernel_block_note_writeback(struct kernel_block_device *device)
 {
     struct kernel_block_device *disk = physical(device);
-    if (!__atomic_add_fetch(&disk->writeback_epoch, 1, __ATOMIC_RELEASE))
-        __builtin_trap();
+    uint64_t epoch=__atomic_add_fetch(&disk->writeback_epoch, 1, __ATOMIC_RELEASE);
+    if (!epoch) __builtin_trap();
+    return epoch;
 }
 
 uint64_t kernel_block_writeback_epoch(struct kernel_block_device *device)

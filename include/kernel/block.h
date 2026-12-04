@@ -214,7 +214,7 @@ void kernel_block_usage(struct kernel_block_device *, uint32_t *references, uint
 /* Whole-device capacity only; published partition extents are immutable. */
 enum kernel_block_status kernel_block_set_capacity(struct kernel_block_device *, uint64_t bytes);
 /* Register completed buffered writes and snapshot their device-wide frontier. */
-void kernel_block_note_writeback(struct kernel_block_device *);
+uint64_t kernel_block_note_writeback(struct kernel_block_device *);
 uint64_t kernel_block_writeback_epoch(struct kernel_block_device *);
 enum kernel_block_status kernel_block_flush_through(struct kernel_block_device *, uint64_t epoch);
 int kernel_block_set_read_only(struct kernel_block_device *, int read_only);
