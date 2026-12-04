@@ -281,10 +281,17 @@ static void summary_change(const struct fan_mark *mark, uint32_t old, uint32_t o
     }
 }
 
+static unsigned mark_slot(unsigned type)
+{
+    if (type == FAN_MARK_MOUNT) return 1;
+    return type == FAN_MARK_FILESYSTEM ? 2 : 0;
+}
+
 static void unlink_mark(struct fan_mark *mark)
 {
     summary_change(mark, mark_interest(mark), parent_interest(mark), 0, 0);
     RB_REMOVE(fan_marks, &marks, mark);
+    mark->key.instance->fanotify_scope_count[mark_slot(mark->key.type)]--;
     *mark->group_previous = mark->group_next;
     if (mark->group_next) mark->group_next->group_previous = mark->group_previous;
     for (struct fan_fdinfo_cursor *cursor = mark->group->fdinfo; cursor; cursor = cursor->next)
@@ -350,12 +357,6 @@ static void retire_mount(struct kernel_vfs_mount *mount)
 static void retire_instance(struct kernel_vfs_instance *instance)
 {
     retire_marks((struct fan_key){.instance = instance}, true, false);
-}
-
-static unsigned mark_slot(unsigned type)
-{
-    if (type == FAN_MARK_MOUNT) return 1;
-    return type == FAN_MARK_FILESYSTEM ? 2 : 0;
 }
 
 static void clear_group_marks(struct fan_group *group, unsigned slot)
@@ -715,9 +716,13 @@ static struct fan_group *select_group(struct fan_key *keys, unsigned count,
     struct fan_mark *selected[4];
     struct fan_group *group = NULL;
     for (unsigned i = 0; i < count; i++) {
-        keys[i].serial = *after + 1;
-        struct fan_mark *mark = first_mark(keys[i]);
-        if (!match_object(mark, keys[i]) || mark->key.serial > limit) mark = NULL;
+        struct fan_key *key = &keys[i];
+        struct fan_mark *mark = NULL;
+        if (key->instance->fanotify_scope_count[mark_slot(key->type)]) {
+            key->serial = *after + 1;
+            mark = first_mark(*key);
+            if (!match_object(mark, *key) || mark->key.serial > limit) mark = NULL;
+        }
         selected[i] = mark;
         if (mark && (!group || mark->key.serial < group->serial)) group = mark->group;
     }
@@ -864,7 +869,7 @@ static void dispatch_delivery(struct fan_delivery *delivery, struct fan_key *key
     unsigned count, unsigned parent_keys, uint32_t event)
 {
     uint64_t after = 0, limit = __atomic_load_n(&last_group, __ATOMIC_RELAXED);
-    for (;;) {
+    while (after < limit) {
         uint32_t mask = 0;
         uint64_t fsid = 0;
         unsigned matched;
@@ -1678,12 +1683,14 @@ static int update_mark(struct fan_group *group, struct fan_key key, unsigned fla
                     mark->key = key;
                     mark->group = group;
                     mark->fsid = fsid;
-                    struct fan_mark **list = &group->marks[mark_slot(key.type)];
+                    unsigned slot = mark_slot(key.type);
+                    struct fan_mark **list = &group->marks[slot];
                     mark->group_next = *list;
                     mark->group_previous = list;
                     if (*list) (*list)->group_previous = &mark->group_next;
                     *list = mark;
                     RB_INSERT(fan_marks, &marks, mark);
+                    key.instance->fanotify_scope_count[slot]++;
                     if (!key.instance->fanotify_marks++) {
                         __atomic_store_n(&key.instance->fanotify_ops, &fan_ops, __ATOMIC_RELEASE);
 #if defined(__riscv) || defined(__loongarch__)

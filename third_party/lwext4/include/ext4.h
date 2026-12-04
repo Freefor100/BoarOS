@@ -208,6 +208,7 @@ int ext4_mount_setup_inode_observer(const char *mount_point,
 #define EXT4_TIME_ATIME 1U
 #define EXT4_TIME_MTIME 2U
 #define EXT4_TIME_CTIME 4U
+#define EXT4_TIME_KEEP_DIRECTORY_MAPPING 64U /* Existing-leaf insertion only changes times. */
 #define EXT4_TIME_RELATIME 8U
 /* A prior read found expired relatime. The writer still rechecks. */
 #define EXT4_TIME_RELATIME_CHECKED 16U

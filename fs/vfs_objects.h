@@ -65,6 +65,7 @@ struct kernel_vfs_instance {
     const struct kernel_vfs_notify_ops *notify_ops;
     unsigned notify_marks; /* Protected by the active notification backend. */
     unsigned fanotify_marks; /* Protected by the fanotify mark index. */
+    unsigned fanotify_scope_count[3];
     const struct kernel_fanotify_ops *fanotify_ops;
     uint32_t fanotify_interest, fanotify_parent_interest;
     unsigned fanotify_interest_count[32], fanotify_parent_count[32];
@@ -146,6 +147,7 @@ struct kernel_vfs_dentry {
     struct kernel_raw_lock names_lock;
     uint32_t names_published; /* Saturates when a miss can no longer be reused. */
     struct kernel_vfs_dentry *children, *lookup_hint;
+    uint32_t name_hash;
     uint8_t index_height;
     char initial_name[];
 };
