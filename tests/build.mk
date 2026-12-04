@@ -1103,6 +1103,17 @@ test-aarch64-block:
 test-aarch64-shell: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
 	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)"
 
+$(AARCH64_BUILD)/devices-test/rng-probe: tests/userland/rng.c
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -O2 -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
+
+.PHONY: test-aarch64-devices test-aarch64-rng
+test-aarch64-devices: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_BUILD)/devices-test/rng-probe
+	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --rng-probe $(word 3,$^) --qemu "$(QEMU_AARCH64)"
+
+test-aarch64-rng: $(AARCH64_BUILD)/Image $(AARCH64_BUILD)/devices-test/rng-probe
+	python3 -B tests/aarch64/rng-lifecycle.py --kernel $< --program $(word 2,$^) --qemu "$(QEMU_AARCH64)"
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py

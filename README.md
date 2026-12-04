@@ -23,7 +23,7 @@ BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmet
 
 两种架构均已运行 **Git、SQLite、DuckDB、RocksDB、PostgreSQL 和 NGINX**。验证场景包括 Git 工作树扫描、数据库事务与检查点、磁盘临时文件排序、后台文件归并和反向代理。 [真实应用验证与性能对照](docs/performance.md#六真实应用的性能对照)
 
-AArch64 在单核 QEMU `virt` 上可从 VirtIO ext4 根盘启动原版静态 BusyBox，支持通过串口执行命令、读取 `/proc`、写入根盘和关机。各项验证范围见[虚拟平台移植进度](docs/goals.md#aarch64-qemu-virt)。
+AArch64 在单核 QEMU `virt` 上可从 VirtIO ext4 根盘启动原版静态 BusyBox，支持串口命令、读取 `/proc`、写入根盘和关机，也已接入 VirtIO 网卡与随机数设备。各项验证范围见[虚拟平台移植进度](docs/goals.md#aarch64-qemu-virt)。
 
 接口兼容性体现在应用能观察到的结果。例如，`brk()` 读取或调整堆的末端地址，返回完整的 64 位地址。默认的 `getrandom()` 等待内核收集足够的可信随机材料，再由密码学生成器提供随机字节。对于同一台机器上的传输控制协议（Transmission Control Protocol，TCP）通信，两端仍由协议栈维护连接和可靠字节流，内核可以直接交付报文，省去网卡收发。 [系统调用、随机数与本机通信](docs/design.md#六linux-abi-兼容性与边界约定)
 

@@ -687,9 +687,11 @@ shell-loongarch: $(KERNEL_LA) $(ROOTFS_DIR)/loongarch64.img
 
 shell-aarch64: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
 	$(QEMU_AARCH64) -machine virt,gic-version=2 -cpu cortex-a57 -smp 1 -m $(QEMU_MEMORY) \
-		-kernel $< -nographic -no-reboot -nic none -global virtio-mmio.force-legacy=off \
+		-kernel $< -nographic -no-reboot -global virtio-mmio.force-legacy=off \
 		-drive "file=$(ROOTFS_DIR)/aarch64.img,format=raw,if=none,id=root" \
-		-device virtio-blk-device,drive=root
+		-device virtio-blk-device,drive=root \
+		-netdev user,id=net,net=10.77.0.0/24,host=10.77.0.1 -device virtio-net-device,netdev=net \
+		-object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy
 
 # Diskless boots expose early kernel diagnostics. The debug target pauses
 # the guest and starts the debugger stub on port 1234.

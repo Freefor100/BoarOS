@@ -2,19 +2,58 @@
 """Verify the default AArch64 image boots and shuts down a BusyBox root disk."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import re
 import selectors
 import shutil
 import subprocess
+from threading import Thread
 import time
 
 
 PROOF = b"BoarOS AArch64 persistent root write"
+PAYLOAD = bytes(range(256)) * 256
 
 
-def verify(qemu, kernel, disk, memory, entry_level, directory):
+@contextmanager
+def http_server():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            if self.path != "/payload":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(PAYLOAD)))
+            self.end_headers()
+            self.wfile.write(PAYLOAD)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def add_rng_probe(image, probe, directory):
+    mode = directory / "rng-mode"
+    mode.write_bytes(b"n")
+    subprocess.run(["debugfs", "-w", "-f", "-", str(image)], text=True,
+                   input=f'write "{probe}" /rng-probe\nset_inode_field /rng-probe mode 0100755\n'
+                         f'write "{mode}" /mode\n', capture_output=True, check=True)
+    mode.unlink()
+
+
+def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe):
     machine = "virt,gic-version=2"
     if entry_level == 2:
         machine += ",virtualization=on"
@@ -22,17 +61,26 @@ def verify(qemu, kernel, disk, memory, entry_level, directory):
     image = directory / f"{label}.img"
     log = directory / f"{label}.log"
     shutil.copyfile(disk, image)
+    if rng_probe:
+        add_rng_probe(image, rng_probe, directory)
     command = [
         qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", "1",
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
-        "-serial", "stdio", "-monitor", "none", "-no-reboot", "-nic", "none",
+        "-serial", "stdio", "-monitor", "none", "-no-reboot",
         "-global", "virtio-mmio.force-legacy=off",
         "-drive", f"if=none,id=root,format=raw,file={image}",
         "-device", "virtio-blk-device,drive=root",
     ]
+    command += (["-netdev", "user,id=net,net=10.77.0.0/24,host=10.77.0.1",
+                 "-device", "virtio-net-device,netdev=net,bus=virtio-mmio-bus.10",
+                 "-object", "rng-random,id=entropy,filename=/dev/urandom",
+                 "-device", "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5"]
+                if rng_probe else ["-nic", "none"])
     output = bytearray()
+    server = http_server() if rng_probe else nullcontext()
     try:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        with server as port, \
+                subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as guest, selectors.DefaultSelector() as ready:
             ready.register(guest.stdout, selectors.EVENT_READ)
             cursor = 0
@@ -69,6 +117,15 @@ def verify(qemu, kernel, disk, memory, entry_level, directory):
                 send(b"echo '" + PROOF + b"' >/aarch64-proof; cat /aarch64-proof")
                 expect(rb"\n" + re.escape(PROOF) + rb"\r+\n")
                 expect(rb"/ # ")
+                if rng_probe:
+                    send(b"/rng-probe; echo RNG_STATUS=$?")
+                    expect(rb"\nrng: ready\r+\n")
+                    expect(rb"RNG_STATUS=42\r+\n")
+                    expect(rb"/ # ")
+                    send(f"busybox wget -qO /net-proof http://10.77.0.1:{port}/payload && "
+                         "busybox sha256sum /net-proof".encode())
+                    expect(rb"\n" + hashlib.sha256(PAYLOAD).hexdigest().encode() + rb"  /net-proof\r+\n")
+                    expect(rb"/ # ")
                 send(b"poweroff -f")
                 expect(rb"AArch64 root and device owners released")
                 if guest.wait(timeout=5):
@@ -87,6 +144,16 @@ def verify(qemu, kernel, disk, memory, entry_level, directory):
     finally:
         log.write_bytes(output)
 
+    if rng_probe:
+        net = re.search(rb"BoarOS: network final rx=(\d+) tx=(\d+).* errors=(\d+)", output)
+        irq = re.search(rb"AArch64 VirtIO net interrupts=(0x[0-9a-f]+)", output)
+        rng = re.search(rb"AArch64 VirtIO RNG bytes=(0x[0-9a-f]+)\r+\n"
+                        rb"AArch64 VirtIO RNG errors=(0x[0-9a-f]+)\r+\n"
+                        rb"AArch64 VirtIO RNG timeouts=(0x[0-9a-f]+)", output)
+        if not (net and min(int(net[1]), int(net[2])) > 0 and int(net[3]) == 0 and
+                irq and int(irq[1], 16) > 0 and rng and int(rng[1], 16) >= 32 and
+                int(rng[2], 16) == int(rng[3], 16) == 0):
+            raise SystemExit(f"AArch64 {label}: incomplete VirtIO device activity. See {log}")
     stored = subprocess.run(["debugfs", "-R", "cat /aarch64-proof", str(image)],
                             capture_output=True, check=True)
     if stored.stdout != PROOF + b"\n":
@@ -97,7 +164,10 @@ def verify(qemu, kernel, disk, memory, entry_level, directory):
         log.with_suffix(".fsck.log").write_bytes(fsck.stdout)
         raise SystemExit(f"AArch64 {label}: ext4 check failed. See {log.with_suffix('.fsck.log')}")
     image.unlink()
-    print(f"AArch64 {label}: BusyBox, procfs, root persistence and poweroff PASS")
+    checks = "BusyBox, procfs, root persistence and poweroff"
+    if rng_probe:
+        checks += ", VirtIO net and RNG"
+    print(f"AArch64 {label}: {checks} PASS")
 
 
 def main():
@@ -105,11 +175,12 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--disk", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
+    parser.add_argument("--rng-probe", type=Path)
     args = parser.parse_args()
-    directory = args.kernel.parent / "shell-test"
+    directory = args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
     directory.mkdir(exist_ok=True)
     for memory, entry_level in ((512, 1), (1024, 2)):
-        verify(args.qemu, args.kernel, args.disk, memory, entry_level, directory)
+        verify(args.qemu, args.kernel, args.disk, memory, entry_level, directory, args.rng_probe)
 
 
 if __name__ == "__main__":

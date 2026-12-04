@@ -18,6 +18,7 @@
 #include <kernel/loop.h>
 #include <kernel/mqueue.h>
 #include <kernel/msg.h>
+#include <kernel/network.h>
 #include <kernel/open_file.h>
 #include <kernel/process_acct.h>
 #include <kernel/random.h>
@@ -28,6 +29,8 @@
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/vfs.h>
+#include <kernel/virtio_net.h>
+#include <kernel/virtio_rng.h>
 #include <platform/aarch64_virt.h>
 #include <platform/aarch64_virtio.h>
 #include "../fs/cgroup_internal.h"
@@ -38,6 +41,9 @@ extern unsigned char __boot_stack_bottom[], __boot_stack_top[];
 static struct {
     struct kernel_heap heap;
     struct virtio_block_device device;
+    struct virtio_net_device net;
+    struct virtio_rng_device rng;
+    struct kernel_network *network;
     struct kernel_vfs_mount *mount;
     struct kernel_open_file_description *executable_file, *interpreter_file;
     struct kernel_elf64_source *executable, *interpreter;
@@ -139,8 +145,22 @@ static int release_root(void)
         (root.executable && kernel_elf64_source_release(&root.executable)) ||
         (root.interpreter_file && kernel_open_file_release(&root.interpreter_file)) ||
         (root.executable_file && kernel_open_file_release(&root.executable_file))) return -KERNEL_EIO;
+    int error = kernel_network_stop(&root.network);
+    if (error) return error;
+    if (root.net.transport.context) {
+        error = virtio_net_stop(&root.net);
+        if (error) return error;
+        log_status("AArch64 VirtIO net interrupts=", root.net.statistics.interrupts);
+    }
+    if (root.rng.transport.context) {
+        error = virtio_rng_stop(&root.rng);
+        if (error) return error;
+        log_status("AArch64 VirtIO RNG bytes=", root.rng.bytes);
+        log_status("AArch64 VirtIO RNG errors=", root.rng.errors);
+        log_status("AArch64 VirtIO RNG timeouts=", root.rng.timeouts);
+    }
     kernel_process_acct_shutdown();
-    int error = kernel_vfs_disk_cleanup_pending();
+    error = kernel_vfs_disk_cleanup_pending();
     if (error) return error;
     if (root.mount) {
         error = kernel_loop_shutdown_mounts(root.mount);
@@ -166,9 +186,18 @@ static void wait_cleanup(int retry)
     arch_interrupt_restore(irq);
 }
 
-static void root_service(void *unused)
+static int start_devices(const struct dtb_boot_info *info)
 {
-    (void)unused;
+    struct physical_page_allocator *allocator = root.heap.page_allocator;
+    int error = aarch64_virtio_start_rng(&root.rng, info, allocator, root.frequency);
+    if (!error) error = aarch64_virtio_init_net(&root.net, info, allocator, root.frequency);
+    if (!error) error = kernel_network_start(&root.network, &root.heap,
+        root.net.configured ? &root.net : NULL, root.frequency);
+    return error;
+}
+
+static void root_service(void *boot_info)
+{
     uintptr_t irq = arch_interrupt_save();
     kernel_scheduler_register_cleanup();
     arch_interrupt_restore(irq);
@@ -178,8 +207,9 @@ static void root_service(void *unused)
     if (kernel_block_register(&root.device.block, KERNEL_BLOCK_DEVICE_NUMBER(0)) ||
         !virtio_block_enable_irq(&root.device, root.block_irq)) error = -KERNEL_EIO;
     if (!error) error = kernel_vfs_disk_create(&root.heap, KERNEL_BLOCK_DEVICE_NUMBER(0),
-        0, "/dev/block/252:0", "ext4", NULL, &root.mount);
+        kernel_block_read_only(&root.device.block), "/dev/block/252:0", "ext4", NULL, &root.mount);
     if (!error) error = aarch64_virt_tty_start(&root.heap, root.frequency);
+    if (!error) error = start_devices(boot_info);
     if (!error) error = prepare_init();
     if (error) log_status("AArch64 root boot failed, errno=", (uint64_t)(int64_t)error);
     else aarch64_virt_puts("AArch64 ext4 root mounted and PID 1 started\n");
@@ -247,7 +277,7 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
         kernel_shm_init(&root.heap, allocator) || kernel_sem_init(&root.heap) ||
         kernel_msg_init(&root.heap) || kernel_mqueue_init(&root.heap)) return 2;
     if (aarch64_timer_start(frequency, KERNEL_TICKS_PER_SECOND) ||
-        kernel_thread_create(root_service, NULL)) return 3;
+        kernel_thread_create(root_service, (void *)info)) return 3;
     arch_interrupt_restore(ARCH_INTERRUPT_ENABLE_MASK);
     return 0;
 }
