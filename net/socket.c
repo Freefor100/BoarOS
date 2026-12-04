@@ -8810,10 +8810,6 @@ int kernel_socket_ipv4_membership(struct kernel_socket *socket,uint32_t group_ad
     if(count>=kernel_netns_igmp_limit(socket->net_namespace,KERNEL_IGMP_MEMBERSHIPS)) {
         result=-KERNEL_ENOBUFS;goto out;
     }
-    struct igmp_group *existing=igmp_lookfor_group(n,&group);
-    if(existing && existing->use==UINT16_MAX && !ipv4_all_hosts(&group)) {
-        result=-KERNEL_ENOBUFS;goto out;
-    }
     struct socket_ipv4_member *m=NULL;
     if(kernel_heap_allocate_zeroed(socket->heap,1,sizeof(*m),(void **)&m)!=KERNEL_HEAP_STATUS_OK) {
         result=-KERNEL_ENOBUFS;goto out;

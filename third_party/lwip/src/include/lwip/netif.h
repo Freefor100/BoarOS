@@ -274,6 +274,10 @@ struct boaros_link_defer {
 struct igmp_group {
   /** next link */
   struct igmp_group *next;
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  struct igmp_group *previous;
+  struct igmp_group *hash_next;
+#endif
   /** multicast address */
   ip4_addr_t         group_address;
   /** signifies we were the last person to report */
@@ -422,7 +426,9 @@ struct netif {
   netif_igmp_mac_filter_fn igmp_mac_filter;
 #ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
   struct igmp_group boaros_igmp_all_hosts;
+  struct igmp_group **boaros_igmp_index;
   u32_t boaros_interface_key;
+  u16_t boaros_igmp_group_count;
   u16_t boaros_igmp_v1_timer;
   u8_t boaros_igmp_all, boaros_igmp_force;
 #endif
