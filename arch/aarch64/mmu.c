@@ -1007,9 +1007,10 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
         arch_mmu_clean_user_code_alias(aarch64_direct_pointer(replacement & PTE_ADDRESS_MASK),
             user_leaf_size(order));
     account_leaf_change(space, previous, replacement, order);
-    if ((BOAROS_MAX_CPUS > 1 || active) && (previous & replacement & PTE_VALID) && frame_changed) {
-        /* A remote memory writer can replace a leaf while another CPU uses
-         * this root. Withdraw the entire old mapping before publishing. */
+    if ((BOAROS_MAX_CPUS > 1 || active || space->asid != AARCH64_SHARED_ASID) &&
+        (previous & replacement & PTE_VALID) && frame_changed) {
+        /* An exclusive tag can retain old translations after the local CPU
+         * has left this root, even in a uniprocessor build. */
         *slot = 0;
         aarch64_user_sync_translations(space, address, user_leaf_size(order));
         *slot = replacement;
