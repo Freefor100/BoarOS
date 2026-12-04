@@ -841,14 +841,14 @@ enum kernel_files_status kernel_files_readlinkat(
         return KERNEL_FILES_STATUS_STATE;
     }
     if (result == 0) {
-        size_t capacity = (size_t)size < KERNEL_FS_PATH_MAX ? (size_t)size :
-                          KERNEL_FS_PATH_MAX;
         result = buffer[0] ?
-            kernel_vfs_readlink_at(lookup_start, fs_paths.root, buffer, buffer, capacity, &bytes_read) :
-            kernel_vfs_path_readlink(lookup_start, buffer, capacity, &bytes_read);
+            kernel_vfs_readlink_at(lookup_start, fs_paths.root, buffer, buffer,
+                                   KERNEL_FS_PATH_MAX, &bytes_read) :
+            kernel_vfs_path_readlink(lookup_start, buffer, KERNEL_FS_PATH_MAX, &bytes_read);
         if (!length && result == -KERNEL_EINVAL) result = -KERNEL_ENOENT;
     }
     if (result == 0) {
+        if (bytes_read > (size_t)size) bytes_read = (size_t)size;
         access_status = kernel_copy_to_user(mm, user_buffer, buffer,
                                             bytes_read, &copied);
         if (access_status == KERNEL_UACCESS_STATUS_FAULT)

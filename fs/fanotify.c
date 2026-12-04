@@ -121,6 +121,7 @@ struct fan_event {
     uint64_t fsid;
     struct kernel_vfs_handle handle;
     uint16_t info_bytes;
+    uint32_t merge_key;
 };
 
 struct fan_error_event {
@@ -567,7 +568,7 @@ static void encode_info(struct fan_event *event, const struct fan_info *info, un
     }
 }
 
-static unsigned event_bucket(const struct fan_event *event)
+static uint32_t event_key(const struct fan_event *event)
 {
     uint64_t key = (uintptr_t)event->sender >> 6;
     if (event->path) key ^= ((uintptr_t)event->path->dentry >> 4) ^ (uintptr_t)event->path->file.mount;
@@ -576,15 +577,15 @@ static unsigned event_bucket(const struct fan_event *event)
         if (event->mask != FAN_FS_ERROR) key ^= event->handle.inode ^ event->handle.generation;
     }
     key ^= key >> 17;
-    return (unsigned)key & (FAN_HASH_BUCKETS - 1);
+    return (uint32_t)key;
 }
 
-static bool merge_event(struct fan_event *old, const struct fan_event *event,
+static bool merge_event(struct fan_event *old, const struct fan_event *event, uint32_t key,
                         const struct fan_info *info, unsigned count)
 {
     unsigned remaining = FAN_MERGE_LIMIT;
     for (; old && remaining; old = old->hash_next, remaining--) {
-        if (old->sender != event->sender) continue;
+        if (old->merge_key != key || old->sender != event->sender) continue;
         if (event->mask == FAN_FS_ERROR) {
             if (old->mask != FAN_FS_ERROR || old->fsid != event->fsid) continue;
             struct fan_error_info *error =
@@ -638,11 +639,12 @@ static struct fan_event *take_reserved_error(struct fan_group *group)
 static void queue_records(struct fan_group *group, const struct fan_event *identity,
                           const struct fan_info *info, unsigned count)
 {
-    unsigned bucket = event_bucket(identity);
+    uint32_t key = event_key(identity);
+    unsigned bucket = key & (FAN_HASH_BUCKETS - 1);
     uint64_t revision;
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
-        if (group->closed || merge_event(group->merge[bucket], identity, info, count) ||
+        if (group->closed || merge_event(group->merge[bucket], identity, key, info, count) ||
             (group->queued >= FAN_MAX_EVENTS && !(group->init_flags & FAN_UNLIMITED_QUEUE) &&
              group->overflow_queued))
             return;
@@ -653,6 +655,7 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
     if (candidate || !kernel_heap_allocate_nosleep(group->heap, sizeof(*candidate) + identity->info_bytes,
                                                   (void **)&candidate)) {
         *candidate = *identity;
+        candidate->merge_key = key;
         if (count) encode_info(candidate, info, count);
         else if (identity->mask == FAN_FS_ERROR)
             memcpy(candidate + 1, identity + 1, identity->info_bytes);
@@ -669,7 +672,7 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
         if (!group->closed && (revision == group->merge_revision ||
-            !merge_event(group->merge[bucket], identity, info, count))) {
+            !merge_event(group->merge[bucket], identity, key, info, count))) {
             if (candidate && (group->queued < FAN_MAX_EVENTS ||
                 (group->init_flags & FAN_UNLIMITED_QUEUE))) {
                 struct fan_event **slot = &group->merge[bucket];

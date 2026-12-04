@@ -1403,16 +1403,18 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
         result = -KERNEL_ENOENT;
         goto Finish;
     }
-    char *text = 0;
-    enum kernel_heap_status allocation = kernel_heap_allocate(node->instance->heap,
-        KERNEL_FS_PATH_MAX, (void **)&text);
-    if (allocation != KERNEL_HEAP_STATUS_OK) {
-        result = allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM
-                                                        : -KERNEL_EIO;
-        goto Finish;
+    char *text = buffer;
+    if (size < KERNEL_FS_PATH_MAX) {
+        enum kernel_heap_status allocation = kernel_heap_allocate(node->instance->heap,
+            KERNEL_FS_PATH_MAX, (void **)&text);
+        if (allocation != KERNEL_HEAP_STATUS_OK) {
+            result = allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+            goto Finish;
+        }
     }
     {
-    KERNEL_FS_PATHS(paths, fs);
+    struct kernel_fs_paths paths __attribute__((cleanup(kernel_fs_paths_release))) =
+        kernel_fs_context_path_snapshot(fs, false);
     int mq_deleted=0;
     if(kernel_mqueue_fs_is_mount(kernel_vfs_path_mount(path))){
         struct kernel_vfs_stat stat;
@@ -1428,12 +1430,13 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
             if(length+11>KERNEL_FS_PATH_MAX)result=-KERNEL_ENAMETOOLONG;
             else{memcpy(text+length," (deleted)",11);length+=10;}
         }
-        if(result){kernel_heap_release(node->instance->heap,text);goto Finish;}
-        if (length > size) length = size;
-        memcpy(buffer, text, length);
-        *count = length;
+        if (!result) {
+            if (length > size) length = size;
+            if (text != buffer) memcpy(buffer, text, length);
+            *count = length;
+        }
     }
-    kernel_heap_release(node->instance->heap, text);
+    if (text != buffer) kernel_heap_release(node->instance->heap, text);
     }
 Finish:
     if (kernel_vfs_path_release(&path)) __builtin_trap();
