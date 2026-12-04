@@ -290,6 +290,13 @@ static void mount_views(struct kernel_vfs_mount *mount)
 }
 void kernel_page_cache_put_batch(struct kernel_page_cache *cache,struct kernel_page_cache_read_page *pages,size_t count)
 { (void)cache;(void)pages;(void)count;__builtin_trap(); }
+int kernel_page_cache_writeback_mount(struct kernel_page_cache *cache,
+    struct kernel_vfs_node **nodes,size_t count)
+{
+    (void)nodes;
+    assert(!cache && !count);
+    return 0;
+}
 static _Thread_local unsigned delayed_constructor;
 static unsigned constructor_entered,constructor_release,constructor_done,publish_during_snapshot;
 static unsigned publish_sync_calls[3];

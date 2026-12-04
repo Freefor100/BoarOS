@@ -2893,11 +2893,12 @@ static void dentry_cache_trim(struct kernel_vfs_instance *instance,size_t keep)
 static struct kernel_vfs_dentry *find_child_name(struct kernel_vfs_dentry *parent,
     const char *name,size_t length)
 {
+    struct kernel_vfs_dentry *path=parent->children;
+    if (!path) return NULL;
     struct kernel_vfs_dentry *hint=__atomic_load_n(&parent->lookup_hint,__ATOMIC_RELAXED);
     if (hint && !strncmp(name,hint->name,length) && !hint->name[length])
         return hint;
     uint32_t hash=dentry_name_hash(name,length);
-    struct kernel_vfs_dentry *path=parent->children;
     while (path) {
         int order;
         if (hash != path->name_hash) order=hash < path->name_hash ? -1 : 1;
@@ -3169,6 +3170,7 @@ struct path_component_span {
     size_t begin, end, next;
     uint32_t missing;
     struct kernel_vfs_dentry *cached_leaf;
+    bool mount_edge;
 };
 
 /* The caller owns entry only when it has no path yet. Allocate outside
@@ -3243,8 +3245,24 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
             !instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC)) break;
         struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,count);
         if (!child || (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR ||
-            __atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE) ||
             child==mount->root_dentry || child==walk->root->dentry) break;
+        if (__atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE)) {
+            /* The prefix already checked search permission on this name.
+             * Capture a single mount crossing under the same state lock. */
+            struct kernel_vfs_path *edge=find_location(mount,child);
+            struct kernel_vfs_mount *mounted=edge ? edge->mounted_here : NULL;
+            struct kernel_vfs_path *root=mounted ? mounted->root_path : NULL;
+            if (root && !root->mounted_here &&
+                !((struct kernel_vfs_instance *)mounted->private_data)->quiescing &&
+                !kernel_vfs_path_acquire(root)) {
+                part->end=end;
+                part->next=cursor;
+                part->mount_edge=true;
+                *leaf=root;
+                return NULL;
+            }
+            break;
+        }
         if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
             __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
         parent=child;
@@ -3660,6 +3678,12 @@ static int resolve_object(struct kernel_vfs_path *start,
             bool existing_directory=false;
             struct kernel_vfs_dentry *prefix=cached_path_prefix(walk,current,pending,length,&part,
                 &existing_directory,&next);
+            if (part.mount_edge) {
+                clear_mount_expiry(current->file.mount);
+                end=part.end;
+                cursor=part.next;
+                goto HaveComponent;
+            }
             if (next || part.cached_leaf) {
                 struct kernel_vfs_mount *mount=current->file.mount;
                 result=finish_cached_child(mount,part.cached_leaf,&next,false,true,walk->resolve);
@@ -3995,8 +4019,18 @@ static struct kernel_vfs_path *location_index_remove(struct kernel_vfs_path *roo
 }
 static struct kernel_vfs_path *find_location(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *entry)
 {
+    bool regular=(entry->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG;
+    if (regular && entry->location_hint && entry->location_hint->file.mount==mount)
+        return entry->location_hint;
     struct kernel_vfs_path *path=mount->path_index;
-    while (path) {int order=location_key_compare(entry,path);if (!order) return path;path=order<0 ? path->index_left : path->index_right;}
+    while (path) {
+        int order=location_key_compare(entry,path);
+        if (!order) {
+            if (regular) entry->location_hint=path;
+            return path;
+        }
+        path=order<0 ? path->index_left : path->index_right;
+    }
     return NULL;
 }
 static int dentry_acquire(struct kernel_vfs_dentry *entry)
@@ -4092,6 +4126,8 @@ static void bind_indexed_path_locked(struct kernel_vfs_path *path,
 {
     if (kernel_vfs_mount_view_acquire_locked(mount)) __builtin_trap();
     path_init(path, mount, entry, false, false);
+    if ((entry->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG)
+        entry->location_hint=path;
     path->next = mount->paths;
     path->previous = &mount->paths;
     if (path->next) path->next->previous = &path->next;
@@ -4286,6 +4322,8 @@ static int path_release(struct kernel_vfs_path **owner, bool keep_location, bool
             if (keep_location && kernel_vfs_mount_view_acquire_locked(path->file.mount)) __builtin_trap();
             return 0;
         }
+        if ((entry->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG && entry->location_hint==path)
+            entry->location_hint=NULL;
         path->file.mount->path_index=location_index_remove(path->file.mount->path_index,path);
         *path->previous=path->next;
         if (path->next) path->next->previous=path->previous;

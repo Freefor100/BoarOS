@@ -55,6 +55,8 @@ enum kernel_files_status kernel_files_install_pair_reserved(
     struct kernel_files_fd_reservation *, struct kernel_files_fd_reservation *,
     uint32_t flags, struct kernel_open_file_description **,
     struct kernel_open_file_description **);
+void kernel_files_install_reserved(struct kernel_files_fd_reservation *,
+    uint32_t flags, struct kernel_open_file_description **);
 enum kernel_files_status kernel_files_install_owned_locked(
     struct kernel_files *, uint32_t, uint32_t, struct kernel_open_file_description **);
 int kernel_files_receive_replace(struct kernel_files *,struct kernel_open_file_description **,
