@@ -17,5 +17,7 @@ void aarch64_kernel_context_switch(struct arch_switch_context *,
                                    const struct arch_switch_context *);
 void aarch64_kernel_context_prepare(struct arch_switch_context *, uintptr_t,
                                     void (*)(void *), void *);
+/* The scheduler disables interrupts until the incoming stack owns execution. */
+void arch_context_switch(struct arch_switch_context *, const struct arch_switch_context *);
 #endif
 #endif

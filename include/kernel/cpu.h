@@ -106,6 +106,7 @@ struct kernel_cpu {
     unsigned bpf_trace_pending;
 #if defined(BOAROS_ARCH_AARCH64)
     struct aarch64_fpsimd_state *fpsimd_owner;
+    struct kernel_task *executing_task;
 #endif
 };
 #if BOAROS_COST_DIAGNOSTICS

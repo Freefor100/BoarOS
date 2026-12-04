@@ -44,7 +44,11 @@ _Static_assert(ARCH_MMU_HUGE_SIZE == UINT64_C(1) << LEVEL2_SHIFT,
 
 extern unsigned char __kernel_start[], __kernel_text_end[], __kernel_rodata_end[];
 extern unsigned char __kernel_end[];
-static uint64_t kernel_root;
+static struct arch_mmu_page_table kernel_table;
+static struct physical_page_allocator *kernel_window_allocator;
+static struct kernel_raw_lock kernel_window_lock = {
+    .rank = KERNEL_RAW_RANK_MM, .initialized = KERNEL_RAW_INITIALIZED,
+};
 
 static uint64_t *table_address(uint64_t descriptor)
 {
@@ -144,8 +148,108 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     control &= ~(UINT64_C(1) << 19); /* WXN */
     control |= (1U << 12) | (1U << 2) | 1U; /* I, C, M */
     __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(control) : "memory");
-    kernel_root = root;
+    kernel_table = (struct arch_mmu_page_table){
+        .allocator = allocator, .root_address = root, .state = ARCH_MMU_STATE_ACTIVE,
+    };
     return 1;
+}
+
+const struct arch_mmu_page_table *aarch64_kernel_page_table(void)
+{
+    return kernel_table.state == ARCH_MMU_STATE_ACTIVE ? &kernel_table : NULL;
+}
+
+enum arch_mmu_status aarch64_kernel_stack_window_init(struct physical_page_allocator *allocator)
+{
+    const unsigned root_index = (AARCH64_KERNEL_STACK_WINDOW_BASE - AARCH64_DIRECT_BASE) >> LEVEL1_SHIFT;
+    const unsigned tables = AARCH64_KERNEL_STACK_WINDOW_SIZE / ARCH_MMU_HUGE_SIZE;
+    if (!allocator || allocator != kernel_table.allocator || kernel_window_allocator ||
+        table_address(kernel_table.root_address)[root_index])
+        return ARCH_MMU_STATUS_STATE;
+    uint64_t directory = allocate_table(allocator);
+    if (!directory) return ARCH_MMU_STATUS_NO_MEMORY;
+    uint64_t *middle = table_address(directory);
+    for (unsigned i = 0; i < tables; ++i) {
+        uint64_t frames = allocate_table(allocator);
+        if (!frames) {
+            while (i) release_page(allocator, middle[--i]);
+            release_page(allocator, directory);
+            return ARCH_MMU_STATUS_NO_MEMORY;
+        }
+        middle[i] = frames | PTE_TABLE_PAGE;
+    }
+    __asm__ volatile("dsb ishst" ::: "memory");
+    table_address(kernel_table.root_address)[root_index] = directory | PTE_TABLE_PAGE;
+    __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
+    kernel_window_allocator = allocator;
+    return ARCH_MMU_STATUS_OK;
+}
+
+int arch_mmu_kernel_window_active(void)
+{
+    return kernel_window_allocator != NULL;
+}
+
+static uint64_t *kernel_stack_leaf(uint64_t address)
+{
+    uint64_t offset = address - AARCH64_DIRECT_BASE;
+    uint64_t middle = table_address(kernel_table.root_address)[offset >> LEVEL1_SHIFT];
+    uint64_t table = table_address(middle)[(offset >> LEVEL2_SHIFT) & (TABLE_ENTRIES - 1U)];
+    return &table_address(table)[(offset >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
+}
+
+static int kernel_stack_range_valid(struct physical_page_allocator *allocator,
+                                    uint64_t address, unsigned count)
+{
+    uint64_t relative = address - AARCH64_KERNEL_STACK_WINDOW_BASE;
+    return kernel_window_allocator && allocator == kernel_window_allocator &&
+        count == KERNEL_STACK_PAGES && relative >= BOAROS_PAGE_SIZE &&
+        relative <= AARCH64_KERNEL_STACK_WINDOW_SIZE - KERNEL_STACK_BYTES &&
+        relative % AARCH64_KERNEL_STACK_SLOT_SIZE == BOAROS_PAGE_SIZE;
+}
+
+static void sync_kernel_stack(uint64_t address, unsigned count)
+{
+    __asm__ volatile("dsb ishst" ::: "memory");
+    for (unsigned i = 0; i < count; ++i, address += BOAROS_PAGE_SIZE) {
+        uint64_t operand = (address >> BOAROS_PAGE_SHIFT) & ((UINT64_C(1) << 44) - 1);
+        __asm__ volatile("tlbi vaae1, %0" :: "r"(operand) : "memory");
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
+enum arch_mmu_status arch_mmu_kernel_window_map_pages(struct physical_page_allocator *allocator,
+    uint64_t address, uint64_t physical, unsigned count)
+{
+    if (!kernel_stack_range_valid(allocator, address, count) ||
+        (physical & ~PTE_ADDRESS_MASK) || !physical_page_owned_order(allocator, physical, KERNEL_STACK_ORDER))
+        return ARCH_MMU_STATUS_INVALID;
+    KERNEL_RAW_SCOPE(guard, &kernel_window_lock);
+    uint64_t *slots[KERNEL_STACK_PAGES];
+    for (unsigned i = 0; i < count; ++i) {
+        slots[i] = kernel_stack_leaf(address + i * BOAROS_PAGE_SIZE);
+        if (*slots[i]) return ARCH_MMU_STATUS_CONFLICT;
+    }
+    for (unsigned i = 0; i < count; ++i)
+        *slots[i] = (physical + i * BOAROS_PAGE_SIZE) | PTE_NORMAL_DATA | PTE_ACCESSED | PTE_TABLE_PAGE;
+    sync_kernel_stack(address, count);
+    return ARCH_MMU_STATUS_OK;
+}
+
+enum arch_mmu_status arch_mmu_kernel_window_unmap_pages(struct physical_page_allocator *allocator,
+    uint64_t address, unsigned count)
+{
+    if (!kernel_stack_range_valid(allocator, address, count)) return ARCH_MMU_STATUS_INVALID;
+    KERNEL_RAW_SCOPE(guard, &kernel_window_lock);
+    uint64_t *slots[KERNEL_STACK_PAGES];
+    for (unsigned i = 0; i < count; ++i) {
+        slots[i] = kernel_stack_leaf(address + i * BOAROS_PAGE_SIZE);
+        if (!*slots[i]) return ARCH_MMU_STATUS_NOT_MAPPED;
+    }
+    for (unsigned i = 0; i < count; ++i)
+        *slots[i] = 0;
+    sync_kernel_stack(address, count);
+    return ARCH_MMU_STATUS_OK;
 }
 
 static int user_space_live(const struct arch_mmu_user_space *space)
@@ -162,7 +266,7 @@ static enum arch_mmu_status init_user_space(struct arch_mmu_user_space *space,
                                            struct physical_page_allocator *allocator)
 {
     if (!space || !allocator) return ARCH_MMU_STATUS_INVALID;
-    if (!kernel_root || !user_space_empty(space)) return ARCH_MMU_STATUS_STATE;
+    if (allocator != kernel_table.allocator || !user_space_empty(space)) return ARCH_MMU_STATUS_STATE;
     uint64_t root = allocate_table(allocator);
     if (!root) return ARCH_MMU_STATUS_NO_MEMORY;
     *space = (struct arch_mmu_user_space){
@@ -171,10 +275,18 @@ static enum arch_mmu_status init_user_space(struct arch_mmu_user_space *space,
     return ARCH_MMU_STATUS_OK;
 }
 
+enum arch_mmu_status arch_mmu_user_space_init(struct arch_mmu_user_space *space,
+    struct physical_page_allocator *allocator, const struct arch_mmu_page_table *kernel)
+{
+    if (!kernel || kernel != &kernel_table || kernel->state != ARCH_MMU_STATE_ACTIVE)
+        return ARCH_MMU_STATUS_INVALID;
+    return init_user_space(space, allocator);
+}
+
 int aarch64_user_space_create(struct physical_page_allocator *allocator,
                               struct arch_mmu_user_space *space)
 {
-    return init_user_space(space, allocator) == ARCH_MMU_STATUS_OK;
+    return arch_mmu_user_space_init(space, allocator, aarch64_kernel_page_table()) == ARCH_MMU_STATUS_OK;
 }
 
 enum arch_mmu_status arch_mmu_user_space_context(const struct arch_mmu_user_space *space, uint64_t *root)
@@ -204,7 +316,8 @@ uint64_t arch_mmu_current_context(void)
 
 enum arch_mmu_status arch_mmu_switch_context(uint64_t root)
 {
-    if (!root || (root & ~PTE_ADDRESS_MASK) || root == kernel_root) return ARCH_MMU_STATUS_INVALID;
+    if (!root || (root & ~PTE_ADDRESS_MASK) || root == kernel_table.root_address)
+        return ARCH_MMU_STATUS_INVALID;
     KERNEL_IRQ_SCOPE(irq);
     if (root != arch_mmu_current_context()) {
         /* Both user roots use ASID 0. Keep the global TTBR1 translations. */
@@ -688,6 +801,38 @@ enum arch_mmu_status arch_mmu_user_lookup(const struct arch_mmu_user_space *spac
         .physical_address = leaf.physical_address + (address - leaf.virtual_address),
         .permissions = leaf.permissions,
     };
+    return ARCH_MMU_STATUS_OK;
+}
+
+enum arch_mmu_status arch_mmu_user_space_populate(struct arch_mmu_user_space *space,
+    uint64_t address, const void *source, size_t size)
+{
+    if (!user_space_live(space) || arch_mmu_current_context() == space->root_address)
+        return ARCH_MMU_STATUS_STATE;
+    if ((!source && size) || address > AARCH64_USER_TOP || size > AARCH64_USER_TOP - address)
+        return ARCH_MMU_STATUS_INVALID;
+
+    const unsigned char *bytes = source;
+    int instructions = 0;
+    while (size) {
+        struct kernel_mm_leaf leaf;
+        enum arch_mmu_status status = arch_mmu_user_leaf_snapshot(space, address, &leaf);
+        if (status) return status;
+        if (!leaf.permissions) return ARCH_MMU_STATUS_NOT_MAPPED;
+        uint64_t offset = address - leaf.virtual_address;
+        size_t chunk = kernel_mm_leaf_size(&leaf) - offset;
+        if (chunk > size) chunk = size;
+        void *alias = aarch64_direct_pointer(leaf.physical_address + offset);
+        memcpy(alias, bytes, chunk);
+        if (leaf.permissions & ARCH_MMU_EXECUTE) {
+            arch_mmu_clean_user_code_alias(alias, chunk);
+            instructions = 1;
+        }
+        bytes += chunk;
+        address += chunk;
+        size -= chunk;
+    }
+    if (instructions) arch_mmu_sync_instructions();
     return ARCH_MMU_STATUS_OK;
 }
 

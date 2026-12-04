@@ -2,6 +2,8 @@
 #define BOAROS_ARCH_TIMER_H
 #if defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/timer.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/timer.h>
 #else
 #include <arch/riscv/timer.h>
 #define arch_time_read riscv_time_read

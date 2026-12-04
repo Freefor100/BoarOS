@@ -10,6 +10,9 @@ _start:
     cbnz    x4, .Lbad
     mrs     x4, fpsr
     cbnz    x4, .Lbad
+    bl      .Lnext_text_page
+    cmp     x4, #0x321
+    b.ne    .Lbad
     dup     v0.16b, w6
     dup     v31.16b, w6
     and     x27, x6, #3
@@ -157,6 +160,11 @@ _start:
     svc     #0
 .Lbad:
     brk     #0
+
+    .balign 4096
+.Lnext_text_page:
+    mov     x4, #0x321
+    ret
 
     .data
     .balign 8

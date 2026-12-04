@@ -9,6 +9,24 @@ void aarch64_user_enter(struct aarch64_user_frame *);
 void aarch64_fpsimd_save(struct aarch64_fpsimd_state *);
 void aarch64_fpsimd_restore(const struct aarch64_fpsimd_state *);
 
+void *arch_current_thread_get(void)
+{
+    return kernel_cpu_current()->executing_task;
+}
+
+void arch_current_thread_set(void *thread)
+{
+    kernel_cpu_current()->executing_task = thread;
+}
+
+void arch_context_switch(struct arch_switch_context *previous, const struct arch_switch_context *next)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    previous->tp = (uintptr_t)cpu->executing_task;
+    cpu->executing_task = (void *)(uintptr_t)next->tp;
+    aarch64_kernel_context_switch(previous, next);
+}
+
 void aarch64_kernel_context_prepare(struct arch_switch_context *context, uintptr_t top,
                                     void (*entry)(void *), void *arg)
 {

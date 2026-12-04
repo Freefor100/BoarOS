@@ -4,6 +4,7 @@
 #include <kernel/mm_leaf.h>
 #include <kernel/mm_prepare.h>
 #include <kernel/mm_retire.h>
+#include <kernel/stack.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -14,6 +15,9 @@ struct kernel_raw_rwlock;
 #define AARCH64_VA_BITS 39U
 #define AARCH64_USER_TOP (UINT64_C(1) << AARCH64_VA_BITS)
 #define AARCH64_DIRECT_BASE (~(AARCH64_USER_TOP - 1U))
+#define AARCH64_KERNEL_STACK_WINDOW_BASE UINT64_C(0xffffffffc0000000)
+#define AARCH64_KERNEL_STACK_WINDOW_SIZE UINT64_C(0x10000000)
+#define AARCH64_KERNEL_STACK_SLOT_SIZE (KERNEL_STACK_BYTES + BOAROS_PAGE_SIZE)
 
 static inline void *aarch64_direct_pointer(uint64_t physical)
 { return (void *)(uintptr_t)(AARCH64_DIRECT_BASE | physical); }
@@ -46,6 +50,13 @@ enum arch_mmu_user_space_state {
     ARCH_MMU_USER_SPACE_DESTROYED,
 };
 
+enum arch_mmu_page_table_state { ARCH_MMU_STATE_EMPTY, ARCH_MMU_STATE_ACTIVE };
+struct arch_mmu_page_table {
+    struct physical_page_allocator *allocator;
+    uint64_t root_address;
+    enum arch_mmu_page_table_state state;
+};
+
 enum { ARCH_MMU_FORK_PRIVATE, ARCH_MMU_FORK_SHARED, ARCH_MMU_FORK_SKIP };
 
 struct arch_mmu_user_space {
@@ -67,6 +78,18 @@ struct arch_mmu_mapping {
 
 int aarch64_boot_mmu_enable(struct physical_page_allocator *,
                             const struct dtb_boot_info *, const uintptr_t *, size_t);
+const struct arch_mmu_page_table *aarch64_kernel_page_table(void);
+enum arch_mmu_status arch_mmu_user_space_init(struct arch_mmu_user_space *,
+    struct physical_page_allocator *, const struct arch_mmu_page_table *);
+/* Populate an unpublished mapping through its kernel alias. */
+enum arch_mmu_status arch_mmu_user_space_populate(struct arch_mmu_user_space *,
+    uint64_t address, const void *bytes, size_t size);
+enum arch_mmu_status aarch64_kernel_stack_window_init(struct physical_page_allocator *);
+int arch_mmu_kernel_window_active(void);
+enum arch_mmu_status arch_mmu_kernel_window_map_pages(struct physical_page_allocator *,
+    uint64_t address, uint64_t physical, unsigned count);
+enum arch_mmu_status arch_mmu_kernel_window_unmap_pages(struct physical_page_allocator *,
+    uint64_t address, unsigned count);
 int aarch64_user_space_create(struct physical_page_allocator *, struct arch_mmu_user_space *);
 enum arch_mmu_status arch_mmu_user_space_context(const struct arch_mmu_user_space *, uint64_t *root);
 enum arch_mmu_status arch_mmu_user_space_move(struct arch_mmu_user_space *destination,

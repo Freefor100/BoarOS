@@ -91,6 +91,8 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     if (!aarch64_boot_mmu_enable(&page_allocator, &boot_info,
                                 devices, sizeof(devices) / sizeof(devices[0])))
         boot_fail("kernel page tables", 0);
+    enum arch_mmu_status stack_status = aarch64_kernel_stack_window_init(&page_allocator);
+    if (stack_status != ARCH_MMU_STATUS_OK) boot_fail("kernel stack window", stack_status);
 
     aarch64_virt_irq_init();
     if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("physical timer interrupt", 0);

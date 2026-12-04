@@ -2,6 +2,7 @@
 #include <arch/aarch64/switch.h>
 #include <arch/aarch64/user.h>
 #include <arch/context.h>
+#include <arch/elf.h>
 #include <kernel/elf64.h>
 #include <kernel/mm_leaf.h>
 #include <kernel/page.h>
@@ -40,17 +41,13 @@ static int load_image(struct arch_mmu_user_space *space, const struct kernel_elf
         if ((permissions & ARCH_MMU_EXECUTE) &&
             image->header.entry >= base && image->header.entry - base < segment.file_size)
             contains_entry = 1;
-        for (uint64_t offset = 0; offset < segment.memory_size; offset += BOAROS_PAGE_SIZE) {
-            void *page = map_zeroed_page(space, base + offset, permissions);
-            if (!page) return 0;
-            if (offset < segment.file_size) {
-                size_t bytes = segment.file_size - offset;
-                if (bytes > BOAROS_PAGE_SIZE) bytes = BOAROS_PAGE_SIZE;
-                if (kernel_read_source_read_exact(&image->source, segment.offset + offset, page, bytes))
-                    return 0;
-            }
-            if (permissions & ARCH_MMU_EXECUTE) aarch64_user_sync_code(page, BOAROS_PAGE_SIZE);
-        }
+        for (uint64_t offset = 0; offset < segment.memory_size; offset += BOAROS_PAGE_SIZE)
+            if (arch_mmu_user_map_zeroed_page(space, base + offset, permissions)) return 0;
+        if (segment.offset > image->source.size || segment.file_size > image->source.size - segment.offset)
+            return 0;
+        if (segment.file_size && arch_mmu_user_space_populate(space, base,
+                aarch64_test_elf_start + segment.offset, segment.file_size))
+            return 0;
     }
     if (!contains_entry ||
         !map_zeroed_page(space, stack_top - BOAROS_PAGE_SIZE, ARCH_MMU_READ | ARCH_MMU_WRITE))
@@ -684,7 +681,7 @@ struct user_test {
     struct aarch64_fpsimd_state fpsimd;
     struct arch_switch_context worker;
     struct arch_switch_context *boot;
-    uint64_t stack, entry;
+    uint64_t stack, stack_alias, entry;
     int exchanged, passed;
 };
 
@@ -692,12 +689,12 @@ static void run_on_kernel_stack(void *arg)
 {
     struct user_test *test = arg;
     uintptr_t sp = arch_current_stack();
-    uintptr_t stack = (uintptr_t)aarch64_direct_pointer(test->stack);
+    uintptr_t stack = test->stack_alias;
     volatile uint64_t cookie = test->stack;
-    if (sp >= stack && sp < stack + BOAROS_PAGE_SIZE)
+    if (arch_current_thread_get() == test && sp >= stack && sp < stack + KERNEL_STACK_BYTES)
         test->exchanged = exchange(&test->space, &test->frame, &test->fpsimd);
-    aarch64_kernel_context_switch(&test->worker, test->boot);
-    test->passed = test->exchanged && cookie == test->stack &&
+    arch_context_switch(&test->worker, test->boot);
+    test->passed = test->exchanged && cookie == test->stack && arch_current_thread_get() == test &&
         check_faults(&test->space, &test->frame, &test->fpsimd, test->entry);
     if (test->passed) {
         uint64_t previous = arch_mmu_current_context();
@@ -708,17 +705,38 @@ static void run_on_kernel_stack(void *arg)
             check_written_code(&test->space, &test->frame, &test->fpsimd);
         if (arch_mmu_switch_context(previous)) __builtin_trap();
     }
-    aarch64_kernel_context_switch(&test->worker, test->boot);
+    arch_context_switch(&test->worker, test->boot);
     __builtin_trap();
+}
+
+static uint64_t kernel_read_translation(uint64_t address)
+{
+    uint64_t result;
+    __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+                     : "=r"(result) : "r"(address) : "memory");
+    return result;
 }
 
 static int prepare_worker(struct user_test *test, struct physical_page_allocator *allocator,
                           const struct kernel_elf64_image *image, struct arch_switch_context *boot,
-                          unsigned seed)
+                          unsigned seed, unsigned slot)
 {
     if (!aarch64_user_space_create(allocator, &test->space) ||
         !load_image(&test->space, image, &test->frame) ||
-        physical_page_allocate(allocator, &test->stack) != PHYSICAL_PAGE_STATUS_OK)
+        physical_page_allocate_order(allocator, KERNEL_STACK_ORDER, &test->stack) != PHYSICAL_PAGE_STATUS_OK)
+        return 0;
+    uint64_t guard = AARCH64_KERNEL_STACK_WINDOW_BASE + slot * AARCH64_KERNEL_STACK_SLOT_SIZE;
+    uint64_t stack = guard + BOAROS_PAGE_SIZE;
+    if (!arch_mmu_kernel_window_active() ||
+        arch_mmu_kernel_window_map_pages(allocator, stack, test->stack, KERNEL_STACK_PAGES))
+        return 0;
+    test->stack_alias = stack;
+    if (!(kernel_read_translation(guard) & 1) ||
+        arch_mmu_kernel_window_map_pages(allocator, stack, test->stack, KERNEL_STACK_PAGES) !=
+            ARCH_MMU_STATUS_CONFLICT ||
+        (kernel_read_translation(stack) & UINT64_C(0x0000fffffffff001)) != test->stack ||
+        (kernel_read_translation(stack + KERNEL_STACK_BYTES - BOAROS_PAGE_SIZE) &
+            UINT64_C(0x0000fffffffff001)) != test->stack + KERNEL_STACK_BYTES - BOAROS_PAGE_SIZE)
         return 0;
     test->boot = boot;
     test->entry = image->header.entry;
@@ -730,8 +748,9 @@ static int prepare_worker(struct user_test *test, struct physical_page_allocator
     test->frame.x[7] = (uintptr_t)__kernel_start;
     test->frame.x[9] = former_alias;
     aarch64_kernel_context_prepare(&test->worker,
-                                   (uintptr_t)aarch64_direct_pointer(test->stack) + BOAROS_PAGE_SIZE,
+                                   stack + KERNEL_STACK_BYTES,
                                    run_on_kernel_stack, test);
+    test->worker.tp = (uintptr_t)test;
     return 1;
 }
 
@@ -739,7 +758,10 @@ static void release_worker(struct user_test *test, struct physical_page_allocato
 {
     aarch64_user_forget_fpsimd(&test->fpsimd);
     if (test->space.root_address && arch_mmu_user_space_destroy(&test->space)) __builtin_trap();
-    if (test->stack && physical_page_release(allocator, test->stack) != PHYSICAL_PAGE_STATUS_OK)
+    if (test->stack_alias &&
+        (arch_mmu_kernel_window_unmap_pages(allocator, test->stack_alias, KERNEL_STACK_PAGES) ||
+        !(kernel_read_translation(test->stack_alias) & 1))) __builtin_trap();
+    if (test->stack && physical_page_release_order(allocator, test->stack, KERNEL_STACK_ORDER))
         __builtin_trap();
 }
 
@@ -749,19 +771,19 @@ int aarch64_test_user(struct physical_page_allocator *allocator)
     struct kernel_elf64_image image;
     size_t size = aarch64_test_elf_end - aarch64_test_elf_start;
     if (kernel_read_source_from_memory(aarch64_test_elf_start, size, &source) ||
-        kernel_elf64_open(&source, &image) || image.header.machine != KERNEL_ELF64_MACHINE_AARCH64 ||
+        kernel_elf64_open(&source, &image) || image.header.machine != ARCH_ELF_MACHINE ||
         image.header.type != KERNEL_ELF64_TYPE_EXECUTABLE) return 0;
     if (!check_sparse_retirement(allocator)) return 0;
 
     struct user_test first = {0}, second = {0};
     struct arch_switch_context boot;
     uint64_t pages = physical_page_available(allocator);
-    if (prepare_worker(&first, allocator, &image, &boot, 0x61) &&
-        prepare_worker(&second, allocator, &image, &boot, 0x72)) {
-        aarch64_kernel_context_switch(&boot, &first.worker);
-        aarch64_kernel_context_switch(&boot, &second.worker);
-        aarch64_kernel_context_switch(&boot, &first.worker);
-        aarch64_kernel_context_switch(&boot, &second.worker);
+    if (prepare_worker(&first, allocator, &image, &boot, 0x61, 0) &&
+        prepare_worker(&second, allocator, &image, &boot, 0x72, 102)) {
+        arch_context_switch(&boot, &first.worker);
+        arch_context_switch(&boot, &second.worker);
+        arch_context_switch(&boot, &first.worker);
+        arch_context_switch(&boot, &second.worker);
     }
     release_worker(&second, allocator);
     release_worker(&first, allocator);

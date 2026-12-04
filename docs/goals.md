@@ -33,7 +33,7 @@
 
 在单核 Cortex-A57 配置上，启动代码从异常级别（Exception Level，EL）1 直接进入内核，或从 EL2 切换到 EL1。启动页表将执行位置切换到高半区。内核通过设备树划定可用内存和保留区间，初始化共用的物理页分配器，然后安装正式页表并撤掉低地址的启动恒等映射。内核经通用中断控制器第二版（Generic Interrupt Controller version 2，GICv2）接收物理定时器中断。
 
-内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。
+内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。内核栈窗口为每个 16 KiB 栈保留一个未映射的 4 KiB 保护页。栈拆除后先失效窗口的地址转换，再由调用者归还物理页。
 
 - `make kernel-aarch64` 用 `aarch64-linux-gnu-gcc` 生成 `build/aarch64/Image`。可用 `AARCH64_CROSS_COMPILE` 指定工具链前缀。
 - `make run-aarch64` 用 `qemu-system-aarch64` 启动镜像并输出串口日志。`make test-aarch64-boot` 分别检查 512 MiB 下的 EL1 入口和 1 GiB 下的 EL2 入口。
@@ -49,7 +49,7 @@ AArch64 页表后端使用共用的准备和回收结构。调用者先准备数
 
 共用虚拟内存管理已接入 AArch64 单核地址转换失效和指令缓存同步。发布新代码前，内核通过写入代码时使用的虚拟地址清理相应的数据缓存，再在用户任务继续执行前同步指令缓存。专项程序验证内核改写同一地址的指令后重新执行得到新值，也验证用户映射可按应用请求同时授予写入和执行权限。
 
-`make test-aarch64-user` 会交叉编译共用虚拟内存管理模块，专项镜像运行时仍直接调用页表后端。后续需将共用缺页处理和进程复制接入正式用户态执行路径，并接入系统调用分派、调度及 VirtIO 块设备。首个 Linux 程序验收目标是用单核镜像从 ext4 启动原版静态 BusyBox shell。
+`make test-aarch64-user` 会交叉编译共用虚拟内存管理模块和程序装载模块。专项镜像通过共用装载接口创建地址空间并复制程序段，测试代码跨两页执行，并在带保护页的内核栈之间切换。后续需将共用缺页处理和进程复制接入正式用户态执行路径，并接入系统调用分派、调度及 VirtIO 块设备。首个 Linux 程序验收目标是用单核镜像从 ext4 启动原版静态 BusyBox shell。
 
 ## 四、真实硬件开发板移植计划
 

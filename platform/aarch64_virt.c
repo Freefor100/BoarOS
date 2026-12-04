@@ -1,5 +1,6 @@
 #include <arch/context.h>
 #include <arch/aarch64/mmu.h>
+#include <arch/timer.h>
 #include <kernel/console.h>
 #include <kernel/cpu.h>
 #include <platform/aarch64_virt.h>
@@ -53,6 +54,7 @@ enum {
 static volatile uint32_t *const distributor = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_DIST_BASE);
 static volatile uint32_t *const cpu_interface = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_CPU_BASE);
 static unsigned timer_interrupts;
+static int timer_ready;
 
 void aarch64_virt_irq_init(void)
 {
@@ -68,6 +70,7 @@ void aarch64_virt_irq_init(void)
     distributor[GICD_CONTROL / 4] = 1;
     cpu_interface[GICC_CONTROL / 4] = 1;
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+    timer_ready = 1;
 }
 
 void aarch64_virt_handle_irq(void)
@@ -84,25 +87,32 @@ void aarch64_virt_handle_irq(void)
     cpu_interface[GICC_END / 4] = acknowledged;
 }
 
-static uint64_t physical_counter(void)
+enum arch_timer_status arch_timer_set_scheduler_deadline(uint64_t deadline)
 {
-    uint64_t value;
-    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(value));
-    return value;
+    if (!timer_ready) return ARCH_TIMER_STATUS_NOT_STARTED;
+    if (deadline) {
+        __asm__ volatile("msr cntp_cval_el0, %0\n\tmsr cntp_ctl_el0, %1\n\tisb"
+                         :: "r"(deadline), "r"(UINT64_C(1)) : "memory");
+    } else {
+        __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+    }
+    return ARCH_TIMER_STATUS_OK;
 }
 
 int aarch64_virt_timer_check(uint64_t frequency)
 {
     unsigned before = __atomic_load_n(&timer_interrupts, __ATOMIC_RELAXED);
-    uint64_t start = physical_counter();
+    uint64_t start = arch_time_read_ordered();
     uint64_t deadline = start + frequency / 1000U;
-    __asm__ volatile("msr cntp_cval_el0, %0\n\tmsr cntp_ctl_el0, %1\n\tisb\n\t"
-                     "msr daifclr, #2" :: "r"(deadline), "r"(UINT64_C(1)) : "memory");
+    if (arch_timer_set_scheduler_deadline(deadline)) return 0;
+    uintptr_t irq = arch_interrupt_save();
+    arch_interrupt_restore(irq | ARCH_INTERRUPT_ENABLE_MASK);
 
     while (__atomic_load_n(&timer_interrupts, __ATOMIC_RELAXED) == before &&
-           physical_counter() - start < frequency / 10U) {}
+           arch_time_read_ordered() - start < frequency / 10U) {}
 
     (void)arch_interrupt_save();
-    __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+    (void)arch_timer_set_scheduler_deadline(0);
+    arch_interrupt_restore(irq);
     return __atomic_load_n(&timer_interrupts, __ATOMIC_RELAXED) == before + 1;
 }
