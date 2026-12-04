@@ -281,6 +281,54 @@ static void invalid_tables(void)
     assert(!kernel_block_unregister(&p[0]) && !kernel_block_unregister(&p[1]));
     assert(!kernel_block_unregister(&d));
 }
+static void raw_write_window_case(struct kernel_block_device *disk, struct kernel_block_device *partition,
+    struct kernel_block_device *sibling)
+{
+    _Alignas(struct kernel_block_write_window)
+    unsigned char storage[sizeof(struct kernel_block_write_window) + 2048];
+    struct kernel_block_write_window *window = (void *)storage;
+    *window = (struct kernel_block_write_window){.device=partition, .capacity=2048};
+    unsigned char data[512], out[512];
+    memset(data, 0x97, sizeof(data));
+    unsigned submitted = writes;
+    assert(!kernel_block_buffer_write(window, 0, data, sizeof(data)));
+    assert(!kernel_block_buffer_write(window, 512, data, sizeof(data)));
+    assert(writes == submitted && window->size == 1024);
+    assert(!kernel_block_read_at(sibling, 0, out, sizeof(out)) && writes == submitted);
+    assert(!kernel_block_read_at(disk, partition->start_bytes + 512, out, sizeof(out)));
+    submitted++;
+    assert(!memcmp(out, data, sizeof(out)) && writes == submitted && !disk->raw_window);
+
+    assert(!kernel_block_buffer_write(window, 1024, data, sizeof(data)));
+    fail_offset = partition->start_bytes + 1024;
+    assert(kernel_block_zero_range(partition, 1024, 512, 0) == KERNEL_BLOCK_STATUS_IO);
+    assert(window->size == 512 && disk->raw_window == window && writes == submitted);
+    assert(kernel_block_flush_raw(partition) == KERNEL_BLOCK_STATUS_IO && disk->raw_window == window);
+    assert(kernel_block_set_read_only(partition, 1) == -KERNEL_EIO);
+    uint64_t capacity = disk->capacity_bytes;
+    assert(kernel_block_set_capacity(disk, 512) == KERNEL_BLOCK_STATUS_IO);
+    assert(disk->capacity_bytes == capacity);
+    fail_offset = UINT64_MAX;
+    assert(!kernel_block_zero_range(partition, 1024, 512, 0));
+    assert(writes == submitted && !disk->raw_window && !window->size);
+
+    assert(!kernel_block_buffer_write(window, 1536, data, sizeof(data)));
+    unsigned flushed = flushes;
+    kernel_block_sync_buffered();
+    submitted++;
+    flushed++;
+    assert(writes == submitted && flushes == flushed && !disk->raw_window);
+    assert(!kernel_block_read_at(partition, 1536, out, sizeof(out)) && !memcmp(out, data, sizeof(out)));
+    assert(!kernel_block_buffer_write(window, 2048, data, sizeof(data)));
+    fail_offset = partition->start_bytes + 2048;
+    assert(kernel_block_drain_window(window, 1) == KERNEL_BLOCK_STATUS_IO);
+    assert(!disk->raw_window && !window->size && writes == submitted);
+    fail_offset = UINT64_MAX;
+    assert(kernel_block_flush_raw(disk) == KERNEL_BLOCK_STATUS_IO);
+    assert(!kernel_block_flush_raw(disk));
+    assert(flushes == flushed + 2);
+}
+
 int main(void)
 {
 #if BOAROS_MAX_CPUS > 1
@@ -343,6 +391,8 @@ int main(void)
     assert(kernel_block_write_at(&p[0],0,data,1)==KERNEL_BLOCK_STATUS_READ_ONLY);
     assert(!kernel_block_set_read_only(&p[0],0) && kernel_block_read_only(&p[0]));
     assert(!kernel_block_flush(&p[0]) && flushes==1);
+    assert(!kernel_block_set_read_only(&d,0));
+    raw_write_window_case(&d,&p[0],&p[2]);
     assert(kernel_block_unregister(&d)==-KERNEL_EBUSY);
     assert(!kernel_block_unregister(&p[0]) && !kernel_block_unregister(&p[2]));
     assert(!d.references && !kernel_block_unregister(&d));

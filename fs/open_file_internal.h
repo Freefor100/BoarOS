@@ -11,6 +11,7 @@ struct kernel_epoll_item;
 struct kernel_record_lock;
 struct kernel_char_device;
 struct kernel_block_device;
+struct kernel_block_write_window;
 struct kernel_async_io;
 struct kernel_namespace;
 struct kernel_mm_pagemap;
@@ -65,6 +66,7 @@ struct kernel_open_file_description {
     struct kernel_epoll_item *ep_items;
     struct kernel_record_lock *record_locks;
     struct kernel_block_device *block;
+    struct kernel_block_write_window *block_window;
     const struct kernel_char_device *device;
     void *device_instance;
     uint8_t device_opened;

@@ -7,6 +7,7 @@ struct kernel_mm;
 struct kernel_uaccess_iovec;
 int kernel_block_file_open(struct kernel_open_file_description *, uint64_t number, uint32_t flags);
 void kernel_block_file_close(struct kernel_open_file_description *);
+int kernel_block_file_flush_writes(struct kernel_open_file_description *);
 int kernel_block_file_sync(struct kernel_open_file_description *);
 int kernel_block_file_fallocate(struct kernel_open_file_description *, unsigned, uint64_t, uint64_t);
 int kernel_block_file_pwrite(struct kernel_open_file_description *, uint64_t, const void *, size_t,

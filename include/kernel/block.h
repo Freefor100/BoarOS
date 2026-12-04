@@ -24,6 +24,7 @@ struct kernel_block_device;
 struct kernel_files;
 struct kernel_open_file_description;
 struct kernel_mm;
+struct kernel_block_write_window;
 
 enum kernel_block_cache_mode {
     KERNEL_BLOCK_CACHE_UNKNOWN = 0,
@@ -95,6 +96,7 @@ struct kernel_block_device {
     kernel_block_write_phase_fn write_phase;
     kernel_block_zero_fn zero;
     uint32_t write_phase_bytes; /* Preferred write window, zero for the default. */
+    uint32_t raw_window_bytes; /* Maximum buffer supported by one backend write. */
     uint64_t capacity_bytes;
     uint32_t logical_block_size;
     kernel_block_flush_fn flush;
@@ -117,6 +119,9 @@ struct kernel_block_device {
     uint32_t registered, registering;
     uint64_t devtmpfs_inode; /* Owned by the device-node publisher. */
     struct kernel_rwlock transfer_lock;
+    struct kernel_block_write_window *raw_window; /* Physical-offset data, protected by transfer_lock. */
+    enum kernel_block_status raw_write_error; /* Dirty data lost during implicit close. */
+    uint32_t raw_needs_flush;
     struct kernel_block_device *pressure_parent;
     uint8_t virtual_backing;
     uint64_t registration_generation;
@@ -207,7 +212,7 @@ void kernel_block_close(struct kernel_block_device *, const void *owner, uint32_
 int kernel_block_claimed(struct kernel_block_device *);
 void kernel_block_usage(struct kernel_block_device *, uint32_t *references, uint32_t *opens);
 /* Whole-device capacity only; published partition extents are immutable. */
-void kernel_block_set_capacity(struct kernel_block_device *, uint64_t bytes);
+enum kernel_block_status kernel_block_set_capacity(struct kernel_block_device *, uint64_t bytes);
 /* Register completed buffered writes and snapshot their device-wide frontier. */
 void kernel_block_note_writeback(struct kernel_block_device *);
 uint64_t kernel_block_writeback_epoch(struct kernel_block_device *);
@@ -236,8 +241,21 @@ void kernel_block_release_claim(struct kernel_block_device *device,
 /* Complete all prior writes at the device's persistence boundary. A missing
  * callback is sufficient only for a declared write-through device. */
 enum kernel_block_status kernel_block_flush(struct kernel_block_device *device);
+enum kernel_block_status kernel_block_flush_raw(struct kernel_block_device *device);
 enum kernel_block_status kernel_block_zero_range(struct kernel_block_device *device,
     uint64_t offset, uint64_t size, int keep_size);
+
+struct kernel_block_write_window {
+    struct kernel_block_device *device; /* Borrowed from the exclusive open file description. */
+    uint64_t offset;
+    uint32_t size, capacity;
+    unsigned char data[];
+};
+size_t kernel_block_raw_window_bytes(struct kernel_block_device *device);
+enum kernel_block_status kernel_block_buffer_write(struct kernel_block_write_window *,
+    uint64_t offset, const void *data, size_t size);
+enum kernel_block_status kernel_block_drain_window(struct kernel_block_write_window *, int closing);
+void kernel_block_sync_buffered(void);
 
 enum kernel_block_status kernel_block_read_at(
     struct kernel_block_device *device,
@@ -281,7 +299,7 @@ enum kernel_block_status kernel_block_write_phase(struct kernel_block_device *de
  * transfer owner. A successful admission still drains published I/O. */
 enum kernel_block_status kernel_block_try_write_phase(struct kernel_block_device *device,
     kernel_block_phase_next_fn next, const void *next_context, const void *first);
-void kernel_block_wait_write_phase(struct kernel_block_device *device);
+enum kernel_block_status kernel_block_wait_write_phase(struct kernel_block_device *device);
 
 /* Preflight all spans before I/O. Disk ranges may overlap, but mutable outputs
  * must be disjoint from each other and these descriptors. Every span reports
