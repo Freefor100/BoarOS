@@ -1339,12 +1339,16 @@ static void dirty_batch_return(struct kernel_page_cache_record *r,struct kernel_
     }
 }
 #endif
+enum { BACKGROUND_SCAN_PAGES = 64 };
+
 static size_t dirty_batch(struct kernel_page_cache_record *r,struct kernel_page_cache_entry **batch,
-    int all,uint64_t expire_through)
+    int all,uint64_t expire_through, size_t mapped_capacity)
 {
     size_t count=0;unsigned scanned=0;
-    size_t capacity=r->writeback_capacity<BOAROS_PAGE_CACHE_WRITEBACK_PAGES?r->writeback_capacity:BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
-    while (r->dirty_cursor && r->dirty_remaining && scanned<64 && count<capacity) {
+    size_t snapshot_capacity=r->writeback_capacity<BOAROS_PAGE_CACHE_WRITEBACK_PAGES ?
+        r->writeback_capacity : BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
+    size_t capacity=snapshot_capacity;
+    while (r->dirty_cursor && r->dirty_remaining && scanned<BACKGROUND_SCAN_PAGES && count<capacity) {
         struct kernel_page_cache_dirty *dirty=r->dirty_cursor;
         if (!dirty->count || RB_EMPTY(&dirty->tree)) __builtin_trap();
         struct kernel_page_cache_entry key={.page_index=r->dirty_scan_index};
@@ -1369,7 +1373,15 @@ static size_t dirty_batch(struct kernel_page_cache_record *r,struct kernel_page_
             r->dirty_cursor=dirty->queue_next;r->dirty_scan_index=0;scanned++;
             continue;
         }
-        while (entry && r->dirty_remaining && scanned<64 && count<capacity) {
+        if (!count) {
+            capacity=snapshot_capacity;
+            if (mapped_capacity > capacity && entry->node->instance->ops->writeback_mapped) {
+                size_t device_pages=2U * (entry->node->instance->writeback_window_bytes / BOAROS_PAGE_SIZE);
+                if (device_pages > capacity)
+                    capacity=device_pages < mapped_capacity ? device_pages : mapped_capacity;
+            }
+        }
+        while (entry && r->dirty_remaining && scanned<BACKGROUND_SCAN_PAGES && count<capacity) {
             r->dirty_scan_index=entry->page_index+1;
             r->dirty_remaining--;scanned++;r->statistics.worker_scanned++;
             if (!entry_loading(entry) && !entry->writeback) {
@@ -5103,12 +5115,22 @@ struct writeback_workspace {
     struct file_write_span *spans;
     struct kernel_page_cache_entry **selected;
     uint8_t *owners;
+    size_t capacity;
+};
+
+/* Mapped writeback borrows the original pages. A batch can populate more
+ * than one device request without reserving more private versions. */
+enum {
+    BACKGROUND_DEVICE_PAGES = (1024U * 1024U) / BOAROS_PAGE_SIZE,
+    BACKGROUND_MAPPED_PAGES = BACKGROUND_DEVICE_PAGES < BACKGROUND_SCAN_PAGES ?
+        BACKGROUND_DEVICE_PAGES : BACKGROUND_SCAN_PAGES,
 };
 
 static struct writeback_workspace writeback_storage_view(struct writeback_storage *storage)
 {
     return (struct writeback_workspace){.prepared=storage->prepared, .spans=storage->spans,
-        .selected=storage->selected, .owners=storage->owners};
+        .selected=storage->selected, .owners=storage->owners,
+        .capacity=BOAROS_PAGE_CACHE_WRITEBACK_PAGES};
 }
 
 #if BOAROS_USER_SMP
@@ -5133,6 +5155,7 @@ static int writeback_workspace_init(struct kernel_page_cache *cache,struct write
     work->spans=(void *)(work->prepared+count);
     work->selected=(void *)(work->spans+count);
     work->owners=(void *)(work->selected+count);
+    work->capacity=count;
     return 0;
 }
 static void writeback_workspace_release(struct kernel_page_cache *cache,struct writeback_workspace *work)
@@ -5633,6 +5656,9 @@ struct write_admission_request {
     int caller_writeback, independent_batch, advanced, space_pressure;
     int result;
 };
+static int write_background_mapped(struct kernel_page_cache *cache,
+    struct kernel_page_cache_entry **entries, size_t count, struct file_write_span *spans);
+
 static void write_admission_window(void *argument)
 {
     struct write_admission_request *request=argument;
@@ -5689,8 +5715,12 @@ static void write_admission_window(void *argument)
         }
     }
     if (count) {
-        size_t used;
-        int error=writeback_run(cache,selected,count,UINT64_MAX,&used,workspace,0);
+        size_t used=count;
+        int error=-KERNEL_EOPNOTSUPP;
+        if (workspace && request->space_pressure)
+            error=write_background_mapped(cache,selected,count,workspace->spans);
+        if (error==-KERNEL_EOPNOTSUPP)
+            error=writeback_run(cache,selected,count,UINT64_MAX,&used,workspace,0);
         request->advanced=!error && used!=0;
         /* 写回已把错误记在实际inode；不能把A的空间/I/O错误归给B的覆盖写。
          * 失败队首仍保留脏owner，但移到队尾，让后面的可回收数据取得进展。 */
@@ -5751,8 +5781,9 @@ static int write_admission(struct kernel_page_cache *cache,struct kernel_vfs_nod
     int can_help=!executor && domain && domain->device &&
         physical_page_available(cache->allocator)>=r->high &&
         node->instance->ops->file_operation_execution==KERNEL_VFS_EXECUTION_CALLER;
-    int caller_writeback=can_help && domain_bytes(domain)>=domain_limit(domain,0) &&
-        __atomic_load_n(&r->group->domain_count,__ATOMIC_RELAXED)>1;
+    int caller_writeback=can_help && (space_pressure ||
+        (domain_bytes(domain)>=domain_limit(domain,0) &&
+         __atomic_load_n(&r->group->domain_count,__ATOMIC_RELAXED)>1));
     struct write_admission_request request={.cache=cache,.node=node,.caller_writeback=caller_writeback,
         .space_pressure=space_pressure};
 #if BOAROS_MAX_CPUS > 1
@@ -7294,8 +7325,18 @@ static void write_dirty_batch(struct kernel_page_cache *cache,
     struct kernel_page_cache_record *r=cache->record;
     size_t used=count;
     int result=write_background_mapped(cache,batch,count,workspace->spans);
-    if (result == -KERNEL_EOPNOTSUPP)
-        result=writeback_run(cache,batch,count,UINT64_MAX,&used,workspace,1);
+    if (result == -KERNEL_EOPNOTSUPP) {
+        size_t capacity=r->writeback_capacity<BOAROS_PAGE_CACHE_WRITEBACK_PAGES ?
+            r->writeback_capacity : BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
+        result=0;
+        used=0;
+        while (used<count && !result) {
+            size_t remaining=count-used, completed;
+            size_t chunk=remaining<capacity ? remaining : capacity;
+            result=writeback_run(cache,batch+used,chunk,UINT64_MAX,&completed,workspace,1);
+            used+=completed;
+        }
+    }
     {
         CACHE_SCOPE(guard,cache);
         if (!result) r->statistics.worker_written+=used;
@@ -7375,13 +7416,13 @@ static void cache_background(struct kernel_page_cache *cache)
     { CACHE_SCOPE(guard,cache); dirty_round_begin(r); }
     int interrupted = 0;
     for (;;) {
-        struct kernel_page_cache_entry *batch[BOAROS_PAGE_CACHE_WRITEBACK_PAGES];
+        struct kernel_page_cache_entry **batch=r->writeback_workspace->selected;
         size_t count;
         {
             CACHE_SCOPE(guard,cache);
             if (r->stopping) break;
             count = dirty_batch(r,batch,force || physical_page_available(cache->allocator)<=r->low,
-                expire_through);
+                expire_through,r->writeback_workspace->capacity);
 #if BOAROS_MAX_CPUS > 1
             if (count) kernel_vfs_node_dirty_pages(batch[0]->node)->batch_state=DIRTY_BATCH_OWNED;
 #endif
@@ -7593,7 +7634,15 @@ int kernel_page_cache_start_executor(struct kernel_page_cache *cache)
     struct kernel_page_cache_record *r = cache->record;
     if (kernel_heap_allocate(cache->heap,sizeof(*r->writeback_workspace),
         (void **)&r->writeback_workspace)) return -KERNEL_ENOMEM;
-    if (writeback_workspace_init(cache,r->writeback_workspace,BOAROS_PAGE_CACHE_WRITEBACK_PAGES)) {
+    size_t workspace_pages=BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
+#if !BOAROS_USER_SMP
+    if (workspace_pages < BACKGROUND_MAPPED_PAGES) workspace_pages=BACKGROUND_MAPPED_PAGES;
+#endif
+    int workspace_error=writeback_workspace_init(cache,r->writeback_workspace,workspace_pages);
+    if (workspace_error && workspace_pages > BOAROS_PAGE_CACHE_WRITEBACK_PAGES)
+        workspace_error=writeback_workspace_init(cache,r->writeback_workspace,
+            BOAROS_PAGE_CACHE_WRITEBACK_PAGES);
+    if (workspace_error) {
         kernel_heap_release(cache->heap,r->writeback_workspace);
         r->writeback_workspace=NULL; return -KERNEL_ENOMEM;
     }

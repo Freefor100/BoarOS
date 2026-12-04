@@ -1166,7 +1166,12 @@ static int block_read_batch(struct ext4_blockdev *device,
 static int block_flush(struct ext4_blockdev *device)
 {
     struct lwext4_mount_adapter *adapter = device->bdif->p_user;
-    switch (kernel_block_flush(adapter->block)) {
+    struct kernel_block_device *block=adapter->block;
+    struct kernel_block_device *disk=block->parent ? block->parent : block;
+    /* The journal calls after this stage's writes complete. A concurrent
+     * successful fence can satisfy this stage once it covers its epoch. */
+    uint64_t epoch=kernel_block_note_writeback(block);
+    switch (kernel_block_flush_through(disk, epoch)) {
     case KERNEL_BLOCK_STATUS_OK: return EOK;
     case KERNEL_BLOCK_STATUS_NO_MEMORY: return ENOMEM;
     case KERNEL_BLOCK_STATUS_UNSUPPORTED: return ENOTSUP;

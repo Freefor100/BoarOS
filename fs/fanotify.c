@@ -37,6 +37,7 @@ enum {
     FAN_INFO_OLD_DFID_NAME = 10, FAN_INFO_NEW_DFID_NAME = 12,
     FAN_MAX_GROUPS = 128, FAN_MAX_MARKS = 8192, FAN_MAX_EVENTS = 16384,
     FAN_FS_ERROR_RESERVE = 32, FAN_HASH_BUCKETS = 256, FAN_MERGE_LIMIT = 128,
+    FAN_WIDE_BUCKETS = 2048, FAN_WIDE_TRIGGER = 4 * FAN_HASH_BUCKETS,
     LINUX_O_CLOEXEC = 02000000, LINUX_O_NONBLOCK = 04000,
     FAN_CLASS_CONTENT = 4, FAN_CLASS_PRE_CONTENT = 8,
     FAN_ALLOW = 1, FAN_DENY = 2,
@@ -173,6 +174,8 @@ struct fan_group {
     struct kernel_wait_queue ready;
     struct fan_event *first, **tail;
     struct fan_event *merge[FAN_HASH_BUCKETS];
+    struct fan_event **wide_merge;
+    unsigned wide_retry;
     uint64_t merge_revision;
     struct fan_event overflow;
     struct fan_error_event *error_reserve;
@@ -382,6 +385,7 @@ static void group_put(struct fan_group *group)
         group->account->fanotify_groups--;
     }
     if (group->error_reserve) kernel_heap_release(group->heap, group->error_reserve);
+    if (group->wide_merge) kernel_heap_release(group->heap, group->wide_merge);
     kernel_uid_account_put(group->account);
     kernel_heap_release(group->heap, group);
 }
@@ -583,10 +587,9 @@ static uint32_t event_key(const struct fan_event *event)
 }
 
 static bool merge_event(struct fan_event *old, const struct fan_event *event, uint32_t key,
-                        const struct fan_info *info, unsigned count)
+                        const struct fan_info *info, unsigned count, unsigned *remaining)
 {
-    unsigned remaining = FAN_MERGE_LIMIT;
-    for (; old && remaining; old = old->hash_next, remaining--) {
+    for (; old && *remaining; old = old->hash_next, --*remaining) {
         if (old->merge_key != key || old->sender != event->sender) continue;
         if (event->mask == FAN_FS_ERROR) {
             if (old->mask != FAN_FS_ERROR || old->fsid != event->fsid) continue;
@@ -608,6 +611,16 @@ static bool merge_event(struct fan_event *old, const struct fan_event *event, ui
         return true;
     }
     return false;
+}
+
+static bool merge_queued_event(struct fan_group *group, const struct fan_event *event,
+                               uint32_t key, const struct fan_info *info, unsigned count)
+{
+    unsigned remaining = FAN_MERGE_LIMIT;
+    if (group->wide_merge && merge_event(group->wide_merge[key & (FAN_WIDE_BUCKETS - 1)],
+                                        event, key, info, count, &remaining)) return true;
+    return merge_event(group->merge[key & (FAN_HASH_BUCKETS - 1)],
+                       event, key, info, count, &remaining);
 }
 
 /* Insertion transfers the event owner. Waking readers is outside queue_lock. */
@@ -642,16 +655,27 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
                           const struct fan_info *info, unsigned count)
 {
     uint32_t key = event_key(identity);
-    unsigned bucket = key & (FAN_HASH_BUCKETS - 1);
     uint64_t revision;
+    bool grow = false;
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
-        if (group->closed || merge_event(group->merge[bucket], identity, key, info, count) ||
+        if (group->closed || merge_queued_event(group, identity, key, info, count) ||
             (group->queued >= FAN_MAX_EVENTS && !(group->init_flags & FAN_UNLIMITED_QUEUE) &&
              group->overflow_queued))
             return;
         revision = group->merge_revision;
+        if (!group->wide_merge && group->queued >= FAN_WIDE_TRIGGER &&
+            group->queued >= group->wide_retry) {
+            group->wide_retry = group->queued <= UINT32_MAX - FAN_WIDE_TRIGGER ?
+                group->queued + FAN_WIDE_TRIGGER : UINT32_MAX;
+            grow = true;
+        }
     }
+
+    struct fan_event **wide = NULL;
+    if (grow && !kernel_heap_allocate_nosleep(group->heap,
+            FAN_WIDE_BUCKETS * sizeof(*wide), (void **)&wide))
+        memset(wide, 0, FAN_WIDE_BUCKETS * sizeof(*wide));
 
     struct fan_event *candidate = identity->mask == FAN_FS_ERROR ? take_reserved_error(group) : NULL;
     if (candidate || !kernel_heap_allocate_nosleep(group->heap, sizeof(*candidate) + identity->info_bytes,
@@ -673,11 +697,19 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
     struct kernel_wait_cursor wake = {0};
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
+        /* New events use the wider index. Older records drain from their
+         * original buckets, so publication never walks a full queue. */
+        if (wide && !group->wide_merge && !group->closed) {
+            group->wide_merge = wide;
+            wide = NULL;
+        }
         if (!group->closed && (revision == group->merge_revision ||
-            !merge_event(group->merge[bucket], identity, key, info, count))) {
+            !merge_queued_event(group, identity, key, info, count))) {
             if (candidate && (group->queued < FAN_MAX_EVENTS ||
                 (group->init_flags & FAN_UNLIMITED_QUEUE))) {
-                struct fan_event **slot = &group->merge[bucket];
+                struct fan_event **slot = group->wide_merge ?
+                    &group->wide_merge[key & (FAN_WIDE_BUCKETS - 1)] :
+                    &group->merge[key & (FAN_HASH_BUCKETS - 1)];
                 candidate->hash_next = *slot;
                 candidate->hash_previous = slot;
                 if (*slot) (*slot)->hash_previous = &candidate->hash_next;
@@ -692,6 +724,7 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
             }
         }
     }
+    if (wide) kernel_heap_release(group->heap, wide);
     if (wake.queue) kernel_wait_cursor_wake(&wake, 1);
     if (candidate) event_destroy(group, candidate);
 }

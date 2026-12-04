@@ -22,22 +22,26 @@ static inline __attribute__((always_inline)) void *copy_forward(
         memory_word *words_out = (memory_word *)(void *)output;
         const memory_word *words_in = (const memory_word *)(const void *)input;
 #if defined(__loongarch__)
-        /* 大块复制先读入八个字再写回，缩短源地址和目标地址交替切换的次数。 */
+        /* Alternate source and destination only once per eight words. Two
+         * of those groups share loop control on bulk copies. */
         if (size >= 4096U) {
-            while (size >= 8U * width) {
-                memory_word a=words_in[0], b=words_in[1];
-                memory_word c=words_in[2], d=words_in[3];
-                memory_word e=words_in[4], f=words_in[5];
-                memory_word g=words_in[6], h=words_in[7];
-                __asm__ volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d),
-                    "+r"(e), "+r"(f), "+r"(g), "+r"(h) : : "memory");
-                words_out[0]=a; words_out[1]=b;
-                words_out[2]=c; words_out[3]=d;
-                words_out[4]=e; words_out[5]=f;
-                words_out[6]=g; words_out[7]=h;
-                words_out += 8;
-                words_in += 8;
-                size -= 8U * width;
+            while (size >= 16U * width) {
+#pragma GCC unroll 2
+                for (unsigned i = 0; i < 16; i += 8) {
+                    memory_word a=words_in[i], b=words_in[i+1];
+                    memory_word c=words_in[i+2], d=words_in[i+3];
+                    memory_word e=words_in[i+4], f=words_in[i+5];
+                    memory_word g=words_in[i+6], h=words_in[i+7];
+                    __asm__ volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d),
+                        "+r"(e), "+r"(f), "+r"(g), "+r"(h) : : "memory");
+                    words_out[i]=a; words_out[i+1]=b;
+                    words_out[i+2]=c; words_out[i+3]=d;
+                    words_out[i+4]=e; words_out[i+5]=f;
+                    words_out[i+6]=g; words_out[i+7]=h;
+                }
+                words_out += 16;
+                words_in += 16;
+                size -= 16U * width;
             }
         }
 #endif
@@ -189,6 +193,16 @@ void *memset(void *destination, int value, size_t size)
     if (size == 0U) return destination;
     memory_word pattern = (UINTPTR_MAX / UINT8_MAX) * byte;
     memory_word *words = (memory_word *)(void *)bytes;
+#if defined(__loongarch__)
+    if (size >= 1024U) {
+        while (size >= 16U * width) {
+#pragma GCC unroll 16
+            for (unsigned i = 0; i < 16; i++) words[i] = pattern;
+            words += 16;
+            size -= 16U * width;
+        }
+    }
+#endif
     while (size >= 4U * width) {
         words[0] = pattern;
         words[1] = pattern;

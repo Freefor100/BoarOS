@@ -391,11 +391,17 @@ static void overflow_and_sender_identity(void)
         queue_notification(group, &a);
     }
     assert(group->queued == FAN_MAX_EVENTS && sender_a.references == FAN_MAX_EVENTS);
-    const struct fan_event *last = group->merge[event_key(&a) & (FAN_HASH_BUCKETS - 1)];
+    const struct fan_event *last = group->first;
+    while (last && last->next) last = last->next;
     assert(last && last->handle.inode == FAN_MAX_EVENTS);
     a.mask = VFS_NOTIFY_CLOSE_NOWRITE;
     queue_notification(group, &a);
     assert(last->mask == (VFS_NOTIFY_OPEN | VFS_NOTIFY_CLOSE_NOWRITE));
+    a.handle.inode = 1;
+    queue_notification(group, &a);
+    assert(group->first->handle.inode == 1 &&
+        group->first->mask == (VFS_NOTIFY_OPEN | VFS_NOTIFY_CLOSE_NOWRITE));
+    a.handle.inode = FAN_MAX_EVENTS;
     a.sender = &sender_b;
     queue_notification(group, &a);
     queue_notification(group, &a);
