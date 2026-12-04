@@ -21,7 +21,7 @@ def boot(qemu, image, memory, entry_level, log, user):
     ]
     marker = b"AArch64 physical timer interrupt received\r\n"
     if user:
-        marker = b"AArch64 EL0 ELF, split roots, live mapping changes, syscall frame, stack and FP/SIMD passed\r\n"
+        marker = b"AArch64 EL0 ELF, live mapping changes, prepared pages, copy-on-write and retirement passed\r\n"
     output = bytearray()
     deadline = time.monotonic() + 15
     with subprocess.Popen(command, stdin=subprocess.DEVNULL,

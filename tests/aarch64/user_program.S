@@ -83,6 +83,14 @@ _start:
     cbnz    x4, .Lbad                // retry sees the newly zeroed frame
     mov     x8, #0x33
     svc     #0
+    ldr     x4, [x10]                // warm the shared, read-only translation
+    cmp     x4, x11
+    b.ne    .Lbad
+    mov     x8, #0x34
+    svc     #0
+    str     x6, [x10]                // retry on the private copy
+    mov     x8, #0x35
+    svc     #0
 .Lbad:
     brk     #0
 

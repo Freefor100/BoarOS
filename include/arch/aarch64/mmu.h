@@ -1,12 +1,13 @@
 #ifndef BOAROS_ARCH_AARCH64_MMU_H
 #define BOAROS_ARCH_AARCH64_MMU_H
 
-#include <kernel/page.h>
+#include <kernel/mm_leaf.h>
+#include <kernel/mm_prepare.h>
+#include <kernel/mm_retire.h>
 #include <stddef.h>
 #include <stdint.h>
 
 struct dtb_boot_info;
-struct kernel_mm_leaf;
 struct physical_page_allocator;
 
 #define AARCH64_VA_BITS 39U
@@ -32,6 +33,7 @@ enum arch_mmu_status {
     ARCH_MMU_STATUS_CONFLICT,
     ARCH_MMU_STATUS_STATE,
     ARCH_MMU_STATUS_NOT_MAPPED,
+    ARCH_MMU_STATUS_NEED_TABLES,
 };
 
 struct arch_mmu_user_space {
@@ -53,12 +55,33 @@ enum arch_mmu_status arch_mmu_user_map_zeroed_page(
     struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
 enum arch_mmu_status arch_mmu_user_leaf_snapshot(
     const struct arch_mmu_user_space *, uint64_t address, struct kernel_mm_leaf *);
-/* Zero permissions retain ownership behind a faulting descriptor. Unmap
- * invalidates the translation before releasing the leaf. Intermediate
- * tables remain owned by the address space until destruction. */
+/* A returned slot borrows the caller's page-table protection. Missing bits
+ * describe the required middle and leaf tables even when no leaf exists. */
+enum arch_mmu_status arch_mmu_user_leaf_probe_slot(const struct arch_mmu_user_space *,
+    uint64_t address, struct kernel_mm_leaf *, unsigned *missing_tables, uint64_t **slot);
+enum arch_mmu_status arch_mmu_user_leaf_probe(const struct arch_mmu_user_space *,
+    uint64_t address, struct kernel_mm_leaf *, unsigned *missing_tables);
+/* Consume the data owner and exactly the prepared parents that are published.
+ * Failures transfer neither. The caller synchronizes live translations. */
+enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t physical, uint32_t permissions, int flags,
+    struct kernel_mm_leaf_preparation *);
+/* Zero permissions retain ownership behind a faulting descriptor. */
 enum arch_mmu_status arch_mmu_user_protect_resident_page(
     struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
-enum arch_mmu_status aarch64_user_page_unmap(struct arch_mmu_user_space *, uint64_t address);
+/* A live replacement invalidates the old translation before installing the
+ * new leaf and moves the old owner to the batch. An in-place upgrade requires
+ * a sole, non-file-backed owner. */
+enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t cookie, uint64_t replacement, uint32_t permissions,
+    struct kernel_mm_retirement *);
+/* Continue the bounded walk on OK. NOT_MAPPED means that the range is done
+ * and may accompany a nonempty retirement batch. Synchronize before release. */
+enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *,
+    uint64_t start, uint64_t end, struct kernel_mm_detach_cursor *,
+    struct kernel_mm_retirement *, void (*before_detach)(void *, uint64_t, uint64_t), void *);
+/* Pass UINT64_MAX for size when a parent table was detached. */
+void aarch64_user_sync_translations(uint64_t address, uint64_t size);
 uint64_t arch_mmu_current_context(void);
 enum arch_mmu_status arch_mmu_switch_context(uint64_t root);
 void aarch64_user_sync_code(void *, size_t);
