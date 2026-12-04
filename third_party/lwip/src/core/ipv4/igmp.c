@@ -93,6 +93,9 @@ Steve Reynolds
 #include "lwip/netif.h"
 #include "lwip/stats.h"
 #include "lwip/prot/igmp.h"
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+#include "boaros_lwip.h"
+#endif
 
 #include <string.h>
 
@@ -118,6 +121,58 @@ igmp_report_type(const struct netif *netif)
 
 static ip4_addr_t     allsystems;
 static ip4_addr_t     allrouters;
+
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+/* Keep the list for timers and general queries. Large memberships also use
+ * an address index owned by the interface and protected by the IP core lock. */
+#define IGMP_INDEX_BUCKETS 512U
+#define IGMP_INDEX_START 32U
+#define IGMP_INDEX_STOP 16U
+
+static unsigned
+igmp_bucket(const ip4_addr_t *address)
+{
+  u32_t hash = ip4_addr_get_u32(address);
+  hash ^= hash >> 16;
+  hash *= 0x7feb352dU;
+  return (hash ^ (hash >> 15)) & (IGMP_INDEX_BUCKETS - 1U);
+}
+
+static void
+igmp_index_insert(struct igmp_group **index, struct igmp_group *group)
+{
+  unsigned bucket = igmp_bucket(&group->group_address);
+  group->hash_next = index[bucket];
+  index[bucket] = group;
+}
+
+static void
+igmp_index_added(struct netif *netif, struct igmp_group *group)
+{
+  unsigned count = ++netif->boaros_igmp_group_count;
+  struct igmp_group **index = netif->boaros_igmp_index;
+  if (index != NULL) {
+    igmp_index_insert(index, group);
+  } else if (count % IGMP_INDEX_START == 0) {
+    /* Memberships remain usable if the optional index cannot be allocated. */
+    size_t bytes = IGMP_INDEX_BUCKETS * sizeof(*index);
+    index = boaros_lwip_object_allocate(bytes);
+    if (index == NULL) return;
+    memset(index, 0, bytes);
+    for (struct igmp_group *entry = netif_igmp_data(netif); entry != NULL; entry = entry->next)
+      igmp_index_insert(index, entry);
+    netif->boaros_igmp_index = index;
+  }
+}
+
+static void
+igmp_index_release(struct netif *netif)
+{
+  struct igmp_group **index = netif->boaros_igmp_index;
+  netif->boaros_igmp_index = NULL;
+  if (index != NULL) boaros_lwip_object_release(index);
+}
+#endif
 
 /**
  * Initialize the IGMP module
@@ -174,6 +229,10 @@ igmp_stop(struct netif *netif)
   struct igmp_group *group = netif_igmp_data(netif);
 
   netif_set_client_data(netif, LWIP_NETIF_CLIENT_DATA_INDEX_IGMP, NULL);
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  igmp_index_release(netif);
+  netif->boaros_igmp_group_count = 0;
+#endif
 
   while (group != NULL) {
     struct igmp_group *next = group->next; /* avoid use-after-free below */
@@ -232,6 +291,15 @@ igmp_report_groups(struct netif *netif)
 struct igmp_group *
 igmp_lookfor_group(struct netif *ifp, const ip4_addr_t *addr)
 {
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  if (ifp->boaros_igmp_index != NULL) {
+    for (struct igmp_group *group = ifp->boaros_igmp_index[igmp_bucket(addr)];
+         group != NULL; group = group->hash_next) {
+      if (ip4_addr_eq(&group->group_address, addr)) return group;
+    }
+    return NULL;
+  }
+#endif
   struct igmp_group *group = netif_igmp_data(ifp);
 
   while (group != NULL) {
@@ -294,8 +362,15 @@ igmp_lookup_group(struct netif *ifp, const ip4_addr_t *addr)
       LWIP_ASSERT("igmp_lookup_group: all except first group must not be allsystems",
                   (ip4_addr_eq(addr, &allsystems) == 0));
       group->next = list_head->next;
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+      if (group->next != NULL) group->next->previous = group;
+#endif
       list_head->next = group;
     }
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+    group->previous = list_head;
+    igmp_index_added(ifp, group);
+#endif
   }
 
   LWIP_DEBUGF(IGMP_DEBUG, ("igmp_lookup_group: %sallocated a new group with address ", (group ? "" : "impossible to ")));
@@ -314,6 +389,21 @@ igmp_lookup_group(struct netif *ifp, const ip4_addr_t *addr)
 static err_t
 igmp_remove_group(struct netif *netif, struct igmp_group *group)
 {
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  group->previous->next = group->next;
+  if (group->next != NULL) group->next->previous = group->previous;
+  unsigned count = --netif->boaros_igmp_group_count;
+  if (netif->boaros_igmp_index != NULL) {
+    if (count <= IGMP_INDEX_STOP) {
+      igmp_index_release(netif);
+    } else {
+      struct igmp_group **link = &netif->boaros_igmp_index[igmp_bucket(&group->group_address)];
+      while (*link != group) link = &(*link)->hash_next;
+      *link = group->hash_next;
+    }
+  }
+  return ERR_OK;
+#else
   err_t err = ERR_OK;
   struct igmp_group *tmp_group;
 
@@ -330,6 +420,7 @@ igmp_remove_group(struct netif *netif, struct igmp_group *group)
   }
 
   return err;
+#endif
 }
 
 /**
@@ -523,6 +614,7 @@ igmp_joingroup_netif(struct netif *netif, const ip4_addr_t *groupaddr)
   group = igmp_lookup_group(netif, groupaddr);
 
   if (group != NULL) {
+    if (group->use == UINT16_MAX) return ERR_MEM;
     /* This should create a new group, check the state to make sure */
     if (group->group_state != IGMP_GROUP_NON_MEMBER) {
       LWIP_DEBUGF(IGMP_DEBUG, ("igmp_joingroup_netif: join to group not in state IGMP_GROUP_NON_MEMBER\n"));
