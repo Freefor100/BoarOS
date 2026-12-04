@@ -6182,7 +6182,8 @@ uint64_t kernel_vfs_file_inode(const struct kernel_vfs_file *file)
 int kernel_vfs_namespace_requires_cpu0(const struct kernel_vfs_mount *mount)
 {
     const struct kernel_vfs_instance *instance = mount ? mount->private_data : 0;
-    return instance && instance->ops->namespace_execution == KERNEL_VFS_EXECUTION_CPU0;
+    return instance && (instance->ops->namespace_execution == KERNEL_VFS_EXECUTION_CPU0 ||
+                        instance->namespace_cpu0_backing);
 }
 
 int kernel_vfs_file_metadata_requires_cpu0(const struct kernel_vfs_file *file)

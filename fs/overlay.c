@@ -1157,11 +1157,13 @@ int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct ke
         error=kernel_vfs_path_acquire(layers->lower[i]);
         if (error) goto fail;
         m->lowers[i]=layers->lower[i];
+        m->instance.namespace_cpu0_backing |= kernel_vfs_namespace_requires_cpu0(layers->lower[i]->file.mount);
     }
     if (up) {
         error=kernel_vfs_path_acquire(up);
         if (error) goto fail;
         m->upper=up;
+        m->instance.namespace_cpu0_backing |= kernel_vfs_namespace_requires_cpu0(up->file.mount);
         error=kernel_vfs_path_acquire(work);
         if (error) goto fail;
         m->work=work;
