@@ -327,6 +327,24 @@ static struct kernel_task *find_resource_owner(kernel_pid_t pid, uint64_t identi
     return find_proc_task(pid, identity & ~KERNEL_PROC_THREAD_TARGET, role, true);
 }
 
+/* Current owns its file table while running with local interrupts excluded.
+ * Match the exact identity, including its generation and registry role. */
+#if BOAROS_MAX_CPUS == 1
+static bool proc_current_files(kernel_pid_t pid, uint64_t identity)
+{
+    struct kernel_task *task = kernel_task_current();
+    enum kernel_pid_role role = (identity & KERNEL_PROC_THREAD_TARGET) ?
+        KERNEL_PID_TID : KERNEL_PID_TGID;
+    if (!task || (role == KERNEL_PID_TGID && task != task->group_leader))
+        return false;
+    struct kernel_pid *id = process_identity(task, role);
+    return id && kernel_pid_number_in(id, &scheduler.identities) == pid &&
+        id->generation == (identity & ~KERNEL_PROC_THREAD_TARGET) &&
+        task->accounted && !task->retirement && !task->proc_exiting && proc_visible(task) &&
+        kernel_files_is_live(&task->files);
+}
+#endif
+
 int kernel_proc_thread_resources_live(kernel_pid_t tid, uint64_t identity)
 {
     KERNEL_IRQ_SCOPE(proc_irq);
@@ -804,6 +822,10 @@ int kernel_proc_next_fd(kernel_pid_t pid, uint64_t identity,
     if (pid <= 0 || !identity || !fd || after < -1)
         return -KERNEL_EINVAL;
     KERNEL_IRQ_SCOPE(proc_irq);
+#if BOAROS_MAX_CPUS == 1
+    if (proc_current_files(pid, identity))
+        return kernel_files_next_open_fd(&kernel_task_current()->files, after, fd);
+#endif
     SCHEDULER_TASK_BORROW(task, find_resource_owner(pid, identity));
     PROC_ACCESS(task);
     int result = task && kernel_files_is_live(&task->files)
@@ -843,6 +865,17 @@ int kernel_proc_fd_path_acquire(kernel_pid_t pid, uint64_t identity,
     if (pid <= 0 || !identity || fd < 0 || !owner || *owner)
         return -KERNEL_EINVAL;
     KERNEL_IRQ_SCOPE(proc_irq);
+#if BOAROS_MAX_CPUS == 1
+    if (proc_current_files(pid, identity)) {
+        KERNEL_FILES_PIN_SCOPE(fd_guard);
+        struct kernel_open_file_description *file = kernel_files_hold_fd(
+            &kernel_task_current()->files, fd, &fd_guard);
+        struct kernel_vfs_path *path = file ? kernel_open_file_path(file) : NULL;
+        if (!path || kernel_vfs_path_acquire(path)) return -KERNEL_ENOENT;
+        *owner = path;
+        return 0;
+    }
+#endif
     SCHEDULER_TASK_BORROW(task, find_resource_owner(pid, identity));
     PROC_ACCESS(task);
     KERNEL_FILES_PIN_SCOPE(fd_guard);

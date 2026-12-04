@@ -391,7 +391,7 @@ static void overflow_and_sender_identity(void)
         queue_notification(group, &a);
     }
     assert(group->queued == FAN_MAX_EVENTS && sender_a.references == FAN_MAX_EVENTS);
-    const struct fan_event *last = group->merge[event_bucket(&a)];
+    const struct fan_event *last = group->merge[event_key(&a) & (FAN_HASH_BUCKETS - 1)];
     assert(last && last->handle.inode == FAN_MAX_EVENTS);
     a.mask = VFS_NOTIFY_CLOSE_NOWRITE;
     queue_notification(group, &a);

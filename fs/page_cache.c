@@ -4722,41 +4722,31 @@ static __attribute__((noinline)) bool copy_hot_write(struct kernel_page_cache *c
     if (length > cursor->iov->length - cursor->offset ||
         length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK))
         return false;
-    bool copied = false;
-    {
-        KERNEL_LOCK_SCOPE(io);
-        kernel_vfs_node_lock(node, &io, 1);
-        {
-            CACHE_SCOPE(guard, cache);
-            struct kernel_page_cache_entry *entry = index_find(node, offset >> BOAROS_PAGE_SHIFT);
-            if (entry && read_entry_ready(entry)) {
-                struct kernel_page_cache_write_borrow writer = {0};
-                size_t start=offset&BOAROS_PAGE_MASK;
-                {
-                    KERNEL_IRQ_SCOPE(irq);
-                    const void *bytes=kernel_mm_ready_cache_address(source->mm,address,KERNEL_MM_READ,
-                        entry->physical_address);
-                    if (bytes && writer_begin(entry,&writer)) {
-                        source->data=bytes;
-                        kernel_vfs_write_source_copy(source,entry->data+start,length);
-                        kernel_vfs_write_source_advance(source,length);
-                        COST_ADD(USER_RESOLUTIONS,1); COST_IO_ADD(4,1);
-                        copied=true;
-                    }
-                }
-                if (copied) {
-                    dirty_mark(entry,start,start+length);
-                    writer_end_locked(&writer);
-                }
-            }
-        }
-        if (copied) {
-            if (offset + length > old_size) kernel_vfs_node_written(node, offset + length);
-            if (last && ticket->owner && node->instance->ops->finish_full_reservation)
-                node->instance->ops->finish_full_reservation(ticket);
-        }
-    }
-    return copied;
+
+    /* Space admission already ran. On UP, an idle inode and cache remain
+     * available through the bounded, fault-free copy and publication. */
+    KERNEL_IRQ_SCOPE(irq);
+    if (kernel_rwlock_busy_locked(&node->io_lock, 1) ||
+        kernel_rwlock_busy_locked(&cache->record->metadata.lock, 1))
+        return false;
+    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, offset >> BOAROS_PAGE_SHIFT);
+    if (!entry || entry->writeback || entry->retry_blocked ||
+        entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK ||
+        entry_retired(entry) || entry->writes)
+        return false;
+    const void *bytes = kernel_mm_ready_cache_address(source->mm, address, KERNEL_MM_READ,
+        entry->physical_address);
+    if (!bytes) return false;
+    size_t start = offset & BOAROS_PAGE_MASK;
+    source->data = bytes;
+    kernel_vfs_write_source_copy(source, entry->data + start, length);
+    kernel_vfs_write_source_advance(source, length);
+    dirty_mark(entry, start, start + length);
+    if (offset + length > old_size) kernel_vfs_node_written(node, offset + length);
+    if (last && ticket->owner && node->instance->ops->finish_full_reservation)
+        node->instance->ops->finish_full_reservation(ticket);
+    COST_ADD(USER_RESOLUTIONS,1); COST_IO_ADD(4,1);
+    return true;
 }
 #endif
 
@@ -4829,7 +4819,10 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
         /* 外层文件写操作门固定逻辑尺寸，取得写入来源前不重复占用inode。 */
         uint64_t old_size=kernel_vfs_node_size(node);
 #if BOAROS_MAX_CPUS == 1
-        if (count <= 1024U && source->mm && source->user.count == 1 && !source->user.index &&
+        bool in_page_append = BOAROS_PAGE_SIZE > 4096U && count == 4096U &&
+            offset == old_size && start && !(start & (4096U - 1U));
+        if ((count <= 1024U || in_page_append) && source->mm &&
+            source->user.count == 1 && !source->user.index &&
             offset <= old_size && (start || offset < old_size) &&
             copy_hot_write(cache, node, offset, old_size, source, count, ticket, count == ready)) {
             offset += count;

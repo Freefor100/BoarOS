@@ -68,7 +68,15 @@ static void legacy(const char *name)
     struct stat actual, expected;
     CHECK(event.fd >= 0 && fcntl(event.fd, F_GETFD) == FD_CLOEXEC);
     CHECK(!fstat(event.fd, &actual) && !stat(name, &expected) && actual.st_ino == expected.st_ino);
+    char fd_path[64], target[128];
+    CHECK(snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", event.fd) > 0);
+    size_t length = strlen(name);
+    CHECK(readlink(fd_path, target, sizeof(target)) == (ssize_t)length &&
+          !memcmp(target, name, length));
+    memset(target, '!', sizeof(target));
+    CHECK(readlink(fd_path, target, 5) == 5 && !memcmp(target, name, 5) && target[5] == '!');
     CHECK(read(event.fd, &payload, 1) == 1 && payload == 'A' && !close(event.fd));
+    CHECK(readlink(fd_path, target, sizeof(target)) == -1 && errno == ENOENT);
     empty(group);
 
     /* A failed copy consumes the event but returns the unused descriptor. */
