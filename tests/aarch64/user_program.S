@@ -104,6 +104,31 @@ _start:
     b.ne    .Lbad
     mov     x8, #0x38
     svc     #0
+    ldr     x4, [x14]                // initial read within a 2 MiB block
+    cmp     x4, x6
+    b.ne    .Lbad
+    mov     x8, #0x39
+    svc     #0
+    cbnz    x12, .Lhuge_child
+    str     xzr, [x14]               // block write protection, then private replacement
+    mov     x8, #0x3a
+    svc     #0
+    ldr     x4, [x14]                // faults while the block is withdrawn
+    cbnz    x4, .Lbad                // retries after the block is split into base pages
+    ldr     x4, [x15]
+    cmp     x4, x6
+    b.ne    .Lbad
+    str     xzr, [x15]
+    mov     x8, #0x3b
+    svc     #0
+    ldr     x4, [x14]                // this base page was removed independently
+    b       .Lbad
+.Lhuge_child:
+    ldr     x4, [x14]
+    cmp     x4, x6
+    b.ne    .Lbad
+    mov     x8, #0x3c
+    svc     #0
     b       .Lbad
 .Lchild:
     ldr     x4, [x10]                // the child still reads the pre-fork value

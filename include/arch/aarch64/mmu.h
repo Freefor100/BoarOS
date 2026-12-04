@@ -21,6 +21,8 @@ static inline void *aarch64_direct_pointer(uint64_t physical)
 static inline uint64_t aarch64_direct_physical(const void *alias)
 { return (uintptr_t)alias - AARCH64_DIRECT_BASE; }
 #define ARCH_MMU_PAGE_SIZE BOAROS_PAGE_SIZE
+#define ARCH_MMU_HUGE_ORDER 9U
+#define ARCH_MMU_HUGE_SIZE (UINT64_C(1) << (BOAROS_PAGE_SHIFT + ARCH_MMU_HUGE_ORDER))
 #define ARCH_MMU_USER_LIMIT AARCH64_USER_TOP
 #define ARCH_MMU_READ 1U
 #define ARCH_MMU_WRITE 2U
@@ -109,6 +111,9 @@ enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *,
 enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space *,
     uint64_t address, uint64_t physical, uint32_t permissions, int flags,
     struct kernel_mm_leaf_preparation *);
+enum arch_mmu_status arch_mmu_user_map_prepared_order(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t physical, uint32_t permissions, int flags, uint32_t order,
+    struct kernel_mm_leaf_preparation *);
 /* A window covers up to 32 base pages in one leaf table. The packed vector
  * transfers one reference per published bit; a busy required slot commits
  * none of the window. The caller synchronizes live translations. */
@@ -133,6 +138,9 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *,
  * a sole, non-file-backed owner. */
 enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *,
     uint64_t address, uint64_t cookie, uint64_t replacement, uint32_t permissions,
+    struct kernel_mm_retirement *);
+enum arch_mmu_status arch_mmu_user_cow_commit_order(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t cookie, uint64_t replacement, uint32_t permissions, uint32_t order,
     struct kernel_mm_retirement *);
 enum arch_mmu_status arch_mmu_user_cow_snapshot(struct arch_mmu_user_space *,
     uint64_t address, uint64_t *cookie, uint64_t *physical);
@@ -160,6 +168,11 @@ enum arch_mmu_status arch_mmu_user_space_fork_commit(struct arch_mmu_user_space 
 enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *,
     uint64_t start, uint64_t end, struct kernel_mm_detach_cursor *,
     struct kernel_mm_retirement *, void (*before_detach)(void *, uint64_t, uint64_t), void *);
+/* Withdraw and invalidate the block before replacing it with the initialized
+ * base-page table. The caller prepares the new physical owners. */
+uint64_t arch_mmu_user_thp_base_entry(uint64_t physical, const struct kernel_mm_leaf *);
+void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *, const struct kernel_mm_leaf *,
+    uint64_t table);
 /* Pass UINT64_MAX for size when a parent table was detached. */
 void aarch64_user_sync_translations(uint64_t address, uint64_t size);
 uint64_t arch_mmu_current_context(void);

@@ -497,6 +497,133 @@ out:
     return !arch_mmu_user_space_destroy(&space) && passed && physical_page_available(allocator) == pages;
 }
 
+static int check_block_split(struct arch_mmu_user_space *space, struct aarch64_user_frame *frame,
+    struct aarch64_fpsimd_state *fpsimd, uint64_t base, uint64_t physical)
+{
+    struct physical_page_allocator *allocator = space->allocator;
+    uint64_t end = base + ARCH_MMU_HUGE_SIZE, cursor = base, table;
+    uint32_t no_access = 0, block_pages = 1U << ARCH_MMU_HUGE_ORDER;
+    uint32_t resident = space->leaf_pages, protected = space->protected_pages;
+    struct kernel_mm_leaf original, leaf;
+    if (arch_mmu_user_leaf_snapshot(space, frame->x[14], &original) ||
+        original.physical_address != physical || original.order != ARCH_MMU_HUGE_ORDER ||
+        arch_mmu_user_protect_batch(space, &cursor, base, end, uniform_protection, &no_access) ||
+        cursor != end || space->leaf_pages != resident - block_pages ||
+        space->protected_pages != protected + block_pages ||
+        arch_mmu_user_leaf_snapshot(space, frame->x[14], &leaf) ||
+        leaf.permissions || leaf.physical_address != physical ||
+        physical_page_allocate(allocator, &table))
+        return 0;
+    aarch64_user_sync_translations(base, ARCH_MMU_HUGE_SIZE);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!data_abort(frame, frame->x[14], 6) || !page_fault(frame, frame->x[14], ARCH_MMU_READ))
+        return 0;
+
+    uint64_t *entries = aarch64_direct_pointer(table);
+    for (unsigned i = 0; i < block_pages; ++i)
+        entries[i] = arch_mmu_user_thp_base_entry(physical + (uint64_t)i * BOAROS_PAGE_SIZE, &original);
+    physical_page_mark_thp(allocator, physical);
+    physical_page_split_thp(allocator, physical, original.order);
+    arch_mmu_user_thp_install_split(space, &original, table);
+    aarch64_user_sync_translations(base, ARCH_MMU_HUGE_SIZE);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!is_syscall(frame, 0x3b) || space->leaf_pages != resident || space->protected_pages != protected ||
+        arch_mmu_user_leaf_snapshot(space, frame->x[14], &leaf) || leaf.order ||
+        leaf.physical_address != physical + 3 * BOAROS_PAGE_SIZE ||
+        *(uint64_t *)aarch64_direct_pointer(physical + frame->x[15] - base))
+        return 0;
+    struct kernel_mm_detach_cursor detach = {0};
+    struct kernel_mm_retirement retired = {0};
+    uint64_t address = frame->x[14] & ~BOAROS_PAGE_MASK;
+    if (arch_mmu_user_detach_range(space, address, address + BOAROS_PAGE_SIZE, &detach,
+            &retired, NULL, NULL) != ARCH_MMU_STATUS_NOT_MAPPED ||
+        retired.count != 1 || retired.nonleaf || retired.compound)
+        return 0;
+    aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!data_abort(frame, frame->x[14], 7)) return 0;
+    kernel_mm_retirement_release(allocator, &retired);
+    return check_retirement_batches(space, base, end, 0, block_pages - 1);
+}
+
+static int check_user_block(struct arch_mmu_user_space *space, struct aarch64_user_frame *frame,
+                            struct aarch64_fpsimd_state *fpsimd)
+{
+    uint64_t base = UINT64_C(1) << 38, end = base + ARCH_MMU_HUGE_SIZE;
+    const uint32_t read_write = ARCH_MMU_READ | ARCH_MMU_WRITE, order = ARCH_MMU_HUGE_ORDER;
+    struct physical_page_allocator *allocator = space->allocator;
+    uint64_t available = physical_page_available(allocator);
+    uint64_t original, replacement, offset = 3 * BOAROS_PAGE_SIZE + 8;
+    uint64_t last = ARCH_MMU_HUGE_SIZE - BOAROS_PAGE_SIZE + 8;
+    struct kernel_mm_leaf_preparation prepared = KERNEL_MM_LEAF_PREPARATION_INIT;
+    struct kernel_mm_leaf leaf;
+    struct arch_mmu_mapping mapping;
+    unsigned missing, empty;
+    if (arch_mmu_user_leaf_missing_order(space, base, order, &missing) || missing != 1 ||
+        physical_page_allocate_order_nosleep(allocator, order, &original))
+        return 0;
+    void *bytes = aarch64_direct_pointer(original);
+    memset(bytes, 0, ARCH_MMU_HUGE_SIZE);
+    *(uint64_t *)((char *)bytes + offset) = frame->x[6];
+    *(uint64_t *)((char *)bytes + last) = frame->x[6];
+    if (arch_mmu_user_map_prepared_order(space, base, original, read_write, 0, order, &prepared) !=
+            ARCH_MMU_STATUS_NEED_TABLES || prepared.table_mask != 1 ||
+        !allocate_table_candidates(allocator, &prepared, 1) ||
+        arch_mmu_user_map_prepared_order(space, base, original, read_write, 0, order, &prepared) ||
+        prepared.tables[0] != KERNEL_MM_NO_PAGE ||
+        arch_mmu_user_empty_window(space, base + BOAROS_PAGE_SIZE, 32, &empty) || empty ||
+        arch_mmu_user_lookup(space, base + offset, &mapping) || mapping.physical_address != original + offset ||
+        arch_mmu_user_leaf_missing(space, base + BOAROS_PAGE_SIZE, &missing) != ARCH_MMU_STATUS_CONFLICT)
+        return 0;
+    struct kernel_mm_detach_cursor detach = {0};
+    struct kernel_mm_retirement retired = {0};
+    if (arch_mmu_user_detach_range(space, base, base + BOAROS_PAGE_SIZE, &detach,
+            &retired, NULL, NULL) != ARCH_MMU_STATUS_INVALID || retired.count)
+        return 0;
+
+    frame->x[14] = base + offset;
+    frame->x[15] = base + last;
+    aarch64_user_sync_translations(base, ARCH_MMU_HUGE_SIZE);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    struct arch_mmu_user_space peer = {0};
+    struct kernel_raw_rwlock metadata;
+    kernel_raw_rwlock_init(&metadata, KERNEL_RAW_RANK_MM);
+    int changed = 0;
+    if (!is_syscall(frame, 0x39) ||
+        arch_mmu_user_space_fork_prepare(&peer, space, fork_policy, NULL, &base) ||
+        arch_mmu_user_space_fork_commit(space, &peer, &metadata, fork_policy, &base, &changed) || !changed ||
+        arch_mmu_user_leaf_snapshot(space, frame->x[14], &leaf) || !leaf.cow || leaf.order != order)
+        return 0;
+    aarch64_user_sync_translations(base, ARCH_MMU_HUGE_SIZE);
+    struct aarch64_user_frame child = *frame;
+    child.x[12] = 1;
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!data_abort(frame, frame->x[14], 0x40 | 0x0e) ||
+        arch_mmu_user_cow_commit_order(space, base, leaf.cookie, KERNEL_MM_NO_PAGE,
+            read_write, order, &retired) != ARCH_MMU_STATUS_CONFLICT ||
+        physical_page_allocate_order_nosleep(allocator, order, &replacement))
+        return 0;
+    memcpy(aarch64_direct_pointer(replacement), bytes, ARCH_MMU_HUGE_SIZE);
+    if (arch_mmu_user_cow_commit_order(space, base, leaf.cookie, replacement, read_write, order, &retired) ||
+        retired.count != 1 || !retired.compound || retired.orders[0] != order || retired.pages[0] != original)
+        return 0;
+    kernel_mm_retirement_release(allocator, &retired);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    struct aarch64_fpsimd_state child_fpsimd = {0};
+    aarch64_user_resume(&child, peer.root_address, &child_fpsimd);
+    aarch64_user_forget_fpsimd(&child_fpsimd);
+    if (!is_syscall(frame, 0x3a) || !is_syscall(&child, 0x3c)) return 0;
+
+    /* The surviving peer returns its compound owner and empty middle table. */
+    if (arch_mmu_user_detach_range(&peer, base, end, &detach, &retired, NULL, NULL) !=
+            ARCH_MMU_STATUS_NOT_MAPPED || retired.count != 2 || !retired.compound || !retired.nonleaf ||
+        retired.pages[0] != original || retired.orders[0] != order) return 0;
+    aarch64_user_sync_translations(0, UINT64_MAX);
+    kernel_mm_retirement_release(allocator, &retired);
+    return !arch_mmu_user_space_destroy(&peer) && check_block_split(space, frame, fpsimd, base, replacement) &&
+        physical_page_available(allocator) == available;
+}
+
 struct user_test {
     struct arch_mmu_user_space space;
     struct aarch64_user_frame frame;
@@ -522,7 +649,8 @@ static void run_on_kernel_stack(void *arg)
         uint64_t previous = arch_mmu_current_context();
         if (arch_mmu_switch_context(test->space.root_address)) __builtin_trap();
         test->passed = check_live_leaf(&test->space, &test->frame, &test->fpsimd) &&
-            check_copy_on_write(&test->space, &test->frame, &test->fpsimd);
+            check_copy_on_write(&test->space, &test->frame, &test->fpsimd) &&
+            check_user_block(&test->space, &test->frame, &test->fpsimd);
         if (arch_mmu_switch_context(previous)) __builtin_trap();
     }
     aarch64_kernel_context_switch(&test->worker, test->boot);
@@ -584,6 +712,6 @@ int aarch64_test_user(struct physical_page_allocator *allocator)
     release_worker(&first, allocator);
     if (!first.passed || !second.passed || pages != physical_page_available(allocator)) return 0;
 
-    aarch64_virt_puts("AArch64 EL0 ELF, demand paging, fork copy-on-write and retirement passed\n");
+    aarch64_virt_puts("AArch64 EL0 ELF, demand paging, fork copy-on-write, block splitting and retirement passed\n");
     return 1;
 }
