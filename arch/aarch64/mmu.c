@@ -1,4 +1,5 @@
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/smp.h>
 #include <arch/bus.h>
 #include <kernel/irq.h>
 #include <kernel/mm_leaf.h>
@@ -409,13 +410,16 @@ void arch_mmu_sync_instruction_cpus(uint32_t targets)
 {
     check_sync_targets(targets);
     arch_mmu_sync_instructions();
+#if BOAROS_MAX_CPUS > 1
+    aarch64_smp_sync_instruction_contexts(targets);
+#endif
 }
 
 void arch_mmu_sync_user(uint32_t targets, uint64_t address, uint64_t size, int instructions)
 {
     check_sync_targets(targets);
     aarch64_user_sync_translations(address, size);
-    if (instructions) arch_mmu_sync_instructions();
+    if (instructions) arch_mmu_sync_instruction_cpus(targets);
 }
 
 static uint64_t cache_type(void)

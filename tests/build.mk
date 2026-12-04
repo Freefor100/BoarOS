@@ -1119,6 +1119,20 @@ test-aarch64-smp: $(ROOTFS_DIR)/aarch64.img
 	$(MAKE) AARCH64_CPUS=8 AARCH64_SMP_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/smp-test kernel-aarch64
 	python3 -B tests/aarch64/shell.py --smp-check --kernel $(AARCH64_BUILD)/smp-test/Image --disk $< --qemu "$(QEMU_AARCH64)"
 
+$(AARCH64_BUILD)/user-smp-check/user-suite: tests/userland/user_smp.c tests/aarch64/user_smp_probe.S tests/userland/user_smp_many.h
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -O2 -pthread -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $(wordlist 1,2,$^)
+
+$(AARCH64_BUILD)/user-smp-check/code-sync: tests/aarch64/code_sync.c
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -O2 -pthread -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
+
+.PHONY: test-aarch64-user-smp
+test-aarch64-user-smp: $(AARCH64_BUILD)/user-smp-check/user-suite $(AARCH64_BUILD)/user-smp-check/code-sync
+	$(MAKE) AARCH64_CPUS=8 AARCH64_USER_SMP=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-smp-check/kernel kernel-aarch64
+	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $< \
+	    --code-sync $(word 2,$^) --qemu "$(QEMU_AARCH64)"
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py

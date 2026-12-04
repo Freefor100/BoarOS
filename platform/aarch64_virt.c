@@ -41,7 +41,7 @@ enum {
     GICD_CONFIGURATION = 0xc00, GICD_SGI = 0xf00,
     GICC_CONTROL = 0x00, GICC_PRIORITY_MASK = 0x04,
     GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10, GICC_RUNNING_PRIORITY = 0x14,
-    RESCHEDULE_IRQ = 1, PHYSICAL_TIMER_IRQ = 30, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
+    PHYSICAL_TIMER_IRQ = 30, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
 };
 
 static volatile uint32_t *const distributor = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_DIST_BASE);
@@ -83,7 +83,7 @@ void aarch64_virt_local_irq_init(void)
     struct local_interrupts *local = local_interrupts();
     uint32_t mask = UINT32_C(1) << PHYSICAL_TIMER_IRQ;
 #if BOAROS_MAX_CPUS > 1
-    mask |= UINT32_C(1) << RESCHEDULE_IRQ;
+    mask |= (UINT32_C(1) << AARCH64_SGI_SCHEDULER) | (UINT32_C(1) << AARCH64_SGI_CONTEXT_SYNC);
 #endif
     __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
     cpu_interface[GICC_CONTROL / 4] = 0;
@@ -91,7 +91,10 @@ void aarch64_virt_local_irq_init(void)
     distributor[GICD_PENDING_CLEAR / 4] = mask;
     volatile uint8_t *bytes = (volatile uint8_t *)distributor;
     bytes[GICD_PRIORITY + PHYSICAL_TIMER_IRQ] = 0x80;
-    bytes[GICD_PRIORITY + RESCHEDULE_IRQ] = 0x80;
+#if BOAROS_MAX_CPUS > 1
+    bytes[GICD_PRIORITY + AARCH64_SGI_SCHEDULER] = 0x80;
+    bytes[GICD_PRIORITY + AARCH64_SGI_CONTEXT_SYNC] = 0x80;
+#endif
     local->target = bytes[GICD_TARGETS];
     cpu_interface[GICC_PRIORITY_MASK / 4] = 0xff;
     distributor[GICD_ENABLE_SET / 4] = mask;
@@ -122,13 +125,13 @@ unsigned aarch64_virt_local_timer_interrupts(void)
     return __atomic_load_n(&local_interrupts()->timer_interrupts, __ATOMIC_RELAXED);
 }
 
-void aarch64_virt_send_ipi(unsigned logical)
+void aarch64_virt_send_ipi(unsigned logical, enum aarch64_virt_sgi sgi)
 {
     uint8_t target = local_irqs[logical].target;
     if (!target || (target & (target - 1U))) __builtin_trap();
     /* Shared events must be visible before the GIC delivers the notification. */
     __asm__ volatile("dsb ishst" ::: "memory");
-    distributor[GICD_SGI / 4] = ((uint32_t)target << 16) | RESCHEDULE_IRQ;
+    distributor[GICD_SGI / 4] = ((uint32_t)target << 16) | sgi;
 }
 #endif
 
@@ -219,7 +222,13 @@ void aarch64_virt_handle_irq(int from_user)
     __asm__ volatile("dsb sy" ::: "memory");
     cpu_interface[GICC_END / 4] = acknowledged;
 #if BOAROS_MAX_CPUS > 1
-    if (source == RESCHEDULE_IRQ) {
+    if (source == AARCH64_SGI_CONTEXT_SYNC) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        kernel_cpu_interrupt_handled();
+        aarch64_smp_receive_context_sync();
+        return;
+    }
+    if (source == AARCH64_SGI_SCHEDULER) {
         __asm__ volatile("dsb sy" ::: "memory");
         aarch64_smp_receive_ipi();
         aarch64_dispatch_device_irq();

@@ -28,6 +28,7 @@
 #include <kernel/scheduler.h>
 #include <kernel/sem.h>
 #include <kernel/shm.h>
+#include <kernel/socket.h>
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/vfs.h>
@@ -195,6 +196,9 @@ static int start_devices(const struct dtb_boot_info *info)
     if (!error) error = aarch64_virtio_init_net(&root.net, info, allocator, root.frequency);
     if (!error) error = kernel_network_start(&root.network, &root.heap,
         root.net.configured ? &root.net : NULL, root.frequency);
+#if BOAROS_USER_SMP
+    if (!error) error = kernel_socket_start_tcp_owners();
+#endif
     return error;
 }
 
@@ -255,6 +259,19 @@ static void root_service(void *boot_info)
                     log_status("AArch64 SMP stop failed, status=", stopped);
                     finish_machine(KERNEL_REBOOT_HALT);
                 }
+#if BOAROS_USER_SMP
+                for (unsigned i = 0; i < kernel_cpu_get_boot_count(); ++i) {
+                    const struct kernel_cpu *cpu = aarch64_smp_cpu(i);
+                    char label[] = "AArch64 user CPU 0\n";
+                    label[sizeof(label) - 3] = '0' + i;
+                    aarch64_virt_puts(label);
+                    log_status("  traps=", cpu->user_traps);
+                    log_status("  returns=", cpu->user_returns);
+                    log_status("  local IRQs=", cpu->user_local_interrupts);
+                    log_status("  syscalls=", cpu->syscall_dispatches);
+                    log_status("  instruction requests=", cpu->rfence_requests);
+                }
+#endif
 #endif
                 aarch64_virt_puts("AArch64 root and device owners released\n");
                 finish_machine(action);

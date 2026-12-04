@@ -3,6 +3,7 @@ AARCH64_CC := $(AARCH64_CROSS_COMPILE)gcc
 AARCH64_OBJCOPY := $(AARCH64_CROSS_COMPILE)objcopy
 AARCH64_LD := $(AARCH64_CROSS_COMPILE)ld
 AARCH64_CPUS ?= 1
+AARCH64_USER_SMP ?= $(if $(filter-out 1,$(AARCH64_CPUS)),1,0)
 ifneq ($(filter $(AARCH64_CPUS),1 2 4 8),$(AARCH64_CPUS))
 $(error AARCH64_CPUS must be 1, 2, 4 or 8)
 endif
@@ -13,7 +14,8 @@ AARCH64_BLOCK_TEST ?= 0
 AARCH64_SMP_TEST ?= 0
 QEMU_AARCH64 ?= qemu-system-aarch64
 
-AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 -DBOAROS_MAX_CPUS=$(AARCH64_CPUS)
+AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 \
+    -DBOAROS_MAX_CPUS=$(AARCH64_CPUS) -DBOAROS_USER_SMP=$(AARCH64_USER_SMP)
 AARCH64_ARCH_FLAGS := -march=armv8-a -mgeneral-regs-only -mno-outline-atomics -mstrict-align
 AARCH64_CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
     -ffunction-sections -fdata-sections -fstack-usage -Wall -Wextra -Werror

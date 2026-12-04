@@ -13,6 +13,8 @@ int aarch64_smp_discover(const void *dtb);
 int aarch64_smp_start(uint32_t frequency, unsigned entry_level);
 int aarch64_smp_stop(void);
 void aarch64_smp_receive_ipi(void);
+void aarch64_smp_receive_context_sync(void);
+void aarch64_smp_sync_instruction_contexts(uint32_t targets);
 struct kernel_cpu *aarch64_smp_cpu(unsigned logical);
 #endif
 

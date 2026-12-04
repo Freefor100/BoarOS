@@ -41,6 +41,9 @@ void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user)
 
 static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_frame *frame)
 {
+#if BOAROS_USER_SMP
+    kernel_cpu_current()->syscall_dispatches++;
+#endif
     if (task->ptrace && !kernel_ptrace_syscall_enter(task, frame)) return;
     struct kernel_syscall_request request;
     struct kernel_syscall_result result;
@@ -146,15 +149,36 @@ _Noreturn void aarch64_scheduler_user_start(void)
     for (;;) {
         if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
             if (task->ptrace) kernel_ptrace_user_return(task, frame);
-            if (kernel_task_prepare_user_return()) aarch64_signal_prepare_return(task, frame);
-            if (task->rseq.pending && kernel_rseq_resume(task, &frame->user.pc)) continue;
+            for (;;) {
+                if (kernel_task_prepare_user_return()) {
+                    aarch64_signal_prepare_return(task, frame);
+#if BOAROS_USER_SMP
+                    if (kernel_scheduler_user_service_active()) kernel_scheduler_leave_user_service();
+#endif
+                }
+                if (task->ptrace) kernel_ptrace_user_return(task, frame);
+                if (task->rseq.pending && kernel_rseq_resume(task, &frame->user.pc)) continue;
+#if BOAROS_USER_SMP
+                if (kernel_scheduler_user_return_pending()) continue;
+#endif
+                break;
+            }
         }
+#if BOAROS_USER_SMP
+        kernel_cpu_current()->user_returns++;
+#endif
         kernel_cpu_account_user_return();
         aarch64_user_resume(&frame->user, arch_thread_mm(&task->arch), task->fpu.image);
         kernel_cpu_account_user_trap_begin();
-        if (frame->user.esr == (uint64_t)AARCH64_USER_IRQ_SYNDROME)
+#if BOAROS_USER_SMP
+        kernel_cpu_current()->user_traps++;
+#endif
+        if (frame->user.esr == (uint64_t)AARCH64_USER_IRQ_SYNDROME) {
+#if BOAROS_USER_SMP
+            kernel_cpu_current()->user_local_interrupts++;
+#endif
             aarch64_virt_handle_irq(1);
-        else
+        } else
             dispatch_user_exception(task, frame);
     }
 }

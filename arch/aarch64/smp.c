@@ -34,6 +34,12 @@ static unsigned char stacks[BOAROS_MAX_CPUS - 1][KERNEL_STACK_BYTES]
 static uint32_t frequency;
 extern unsigned char __secondary_entry_high[];
 
+/* One outstanding request per sender. An inbox bit selects that sender;
+ * a pending target bit prevents the sender from reusing the request. */
+static struct context_sync {
+    unsigned incoming, pending;
+} __attribute__((aligned(64))) instruction_sync[BOAROS_MAX_CPUS];
+
 int aarch64_smp_discover(const void *dtb)
 {
     if (dtb_read_cpu_info(dtb, kernel_cpu_current()->hardware_id, &topology) ||
@@ -56,7 +62,7 @@ void kernel_cpu_flush_notifications(void)
     while (targets) {
         unsigned logical = __builtin_ctz(targets);
         targets &= targets - 1U;
-        aarch64_virt_send_ipi(logical);
+        aarch64_virt_send_ipi(logical, AARCH64_SGI_SCHEDULER);
         source->ipi_sent++;
     }
 }
@@ -74,6 +80,51 @@ void kernel_cpu_notify(struct kernel_cpu *target, unsigned events)
         else source->outbound |= 1U << target->logical_id;
     }
     if (!source->raw_locks && source->outbound) kernel_cpu_flush_notifications();
+    arch_interrupt_restore(irq);
+}
+
+void aarch64_smp_receive_context_sync(void)
+{
+    unsigned self = kernel_cpu_current()->logical_id;
+    unsigned sources = __atomic_exchange_n(&instruction_sync[self].incoming, 0, __ATOMIC_ACQUIRE);
+    if (!sources) return;
+    __asm__ volatile("isb" ::: "memory");
+    while (sources) {
+        unsigned source = __builtin_ctz(sources);
+        sources &= sources - 1U;
+        if (!(__atomic_fetch_and(&instruction_sync[source].pending, ~(1U << self), __ATOMIC_RELEASE) &
+              (1U << self))) __builtin_trap();
+    }
+}
+
+void aarch64_smp_sync_instruction_contexts(uint32_t targets)
+{
+    uintptr_t irq = arch_interrupt_save();
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    unsigned self = cpu->logical_id;
+    targets &= ~(1U << self);
+    if (targets) {
+        unsigned *pending = &instruction_sync[self].pending;
+        if (cpu->raw_locks || __atomic_load_n(pending, __ATOMIC_RELAXED)) __builtin_trap();
+        __atomic_store_n(pending, targets, __ATOMIC_RELAXED);
+        while (targets) {
+            unsigned target = __builtin_ctz(targets);
+            targets &= targets - 1U;
+            if (!cpus[target] || !kernel_cpu_online(cpus[target])) __builtin_trap();
+            __atomic_fetch_or(&instruction_sync[target].incoming, 1U << self, __ATOMIC_RELEASE);
+            /* The sender waits synchronously. Do not defer this SGI in a
+             * scheduler notification batch. */
+            aarch64_virt_send_ipi(target, AARCH64_SGI_CONTEXT_SYNC);
+            cpu->rfence_requests++;
+        }
+        uint64_t deadline = arch_time_read() + (uint64_t)frequency * 5;
+        while (__atomic_load_n(pending, __ATOMIC_ACQUIRE)) {
+            /* Service peer requests even with IRQs masked for this wait. */
+            aarch64_smp_receive_context_sync();
+            if ((int64_t)(arch_time_read() - deadline) >= 0) __builtin_trap();
+        }
+        aarch64_smp_receive_context_sync();
+    }
     arch_interrupt_restore(irq);
 }
 
