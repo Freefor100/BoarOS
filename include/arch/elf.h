@@ -6,9 +6,9 @@
 uint64_t la_user_hwcap(void);
 #define ARCH_ELF_HWCAP la_user_hwcap()
 #elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
 #define ARCH_ELF_MACHINE KERNEL_ELF64_MACHINE_AARCH64
-/* The AArch64 entry path enables floating point and Advanced SIMD. */
-#define ARCH_ELF_HWCAP (UINT64_C(1) | (UINT64_C(1) << 1))
+#define ARCH_ELF_HWCAP aarch64_user_hwcap()
 #define ARCH_ELF_AUX_EXTRA 1
 #define ARCH_ELF_MINSIGSTKSZ 5120U
 #else

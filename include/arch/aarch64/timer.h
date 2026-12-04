@@ -13,14 +13,14 @@ enum arch_timer_status {
 static inline uint64_t arch_time_read(void)
 {
     uint64_t value;
-    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(value));
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(value));
     return value;
 }
 
 static inline uint64_t arch_time_read_ordered(void)
 {
     uint64_t value;
-    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(value) :: "memory");
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value) :: "memory");
     return value;
 }
 

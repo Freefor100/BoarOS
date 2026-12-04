@@ -1,4 +1,5 @@
 #include <arch/context.h>
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/smp.h>
 #include <kernel/boot_memory.h>
@@ -24,6 +25,7 @@ static struct kernel_cpu boot_cpu;
 static struct dtb_boot_info boot_info;
 static struct boot_memory_layout boot_layout;
 static struct physical_page_allocator page_allocator;
+static uint64_t user_hwcap;
 
 static void print_hex(uint64_t value)
 {
@@ -68,13 +70,46 @@ static void *boot_page_access(uint64_t address)
 
 void aarch64_enable_user_features(void)
 {
+    const uint64_t cache_access = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
+                                  (UINT64_C(1) << 15) | /* SCTLR_EL1.UCT */
+                                  (UINT64_C(1) << 26);  /* SCTLR_EL1.UCI */
+    const uint64_t kernel_timer_access = (UINT64_C(1) << 0) | /* CNTKCTL_EL1.EL0PCTEN */
+                                         (UINT64_C(1) << 8) | /* CNTKCTL_EL1.EL0VTEN */
+                                         (UINT64_C(1) << 9);  /* CNTKCTL_EL1.EL0PTEN */
     uint64_t access;
     __asm__ volatile("mrs %0, cpacr_el1" : "=r"(access));
     access |= UINT64_C(3) << 20;
-    __asm__ volatile("msr cpacr_el1, %0\n\tisb" :: "r"(access) : "memory");
+    __asm__ volatile("msr cpacr_el1, %0" :: "r"(access) : "memory");
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(access));
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"(access | cache_access) : "memory");
     __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
-    access |= 1U; /* EL0PCTEN allows the vDSO to read the physical counter. */
+    /* Permit EL0 reads of the virtual counter, reserving timer programming to EL1. */
+    access = (access & ~kernel_timer_access) | (UINT64_C(1) << 1); /* EL0VCTEN */
     __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(access) : "memory");
+
+    uint64_t isar0;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    unsigned aes = (isar0 >> 4) & 15;
+    uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
+    if (aes >= 1) caps |= AARCH64_HWCAP_AES;
+    if (aes >= 2) caps |= AARCH64_HWCAP_PMULL;
+    if ((isar0 >> 8) & 15) caps |= AARCH64_HWCAP_SHA1;
+    if ((isar0 >> 12) & 15) caps |= AARCH64_HWCAP_SHA2;
+    if ((isar0 >> 16) & 15) caps |= AARCH64_HWCAP_CRC32;
+    if (((isar0 >> 20) & 15) >= 2) caps |= AARCH64_HWCAP_ATOMICS;
+    /* Every secondary contributes before any user image is built. */
+#if BOAROS_MAX_CPUS > 1
+    if (kernel_cpu_current()->logical_id) {
+        __atomic_fetch_and(&user_hwcap, caps, __ATOMIC_RELAXED);
+        return;
+    }
+#endif
+    __atomic_store_n(&user_hwcap, caps, __ATOMIC_RELAXED);
+}
+
+uint64_t aarch64_user_hwcap(void)
+{
+    return __atomic_load_n(&user_hwcap, __ATOMIC_RELAXED);
 }
 
 _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
@@ -124,7 +159,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     if (stack_status != ARCH_MMU_STATUS_OK) boot_fail("kernel stack window", stack_status);
 
     aarch64_virt_irq_init();
-    if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("physical timer interrupt", 0);
+    if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("virtual timer interrupt", 0);
     aarch64_enable_user_features();
 
     aarch64_virt_puts("AArch64 boot memory ready: MMU on, counter Hz=");
@@ -132,7 +167,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     aarch64_virt_puts(" free pages=");
     print_hex(physical_page_available(&page_allocator));
     kernel_console_putc('\n');
-    aarch64_virt_puts("AArch64 physical timer interrupt received\n");
+    aarch64_virt_puts("AArch64 virtual timer interrupt received\n");
 #ifdef BOAROS_AARCH64_USER_TEST
     if (!aarch64_test_user(&page_allocator)) boot_fail("user execution", 0);
 #endif

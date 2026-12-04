@@ -19,7 +19,7 @@ static inline uint64_t counter(void)
 #ifdef __riscv
     __asm__ volatile("fence rw,i\n\trdtime %0\n\tfence i,r" : "=r"(result) : : "memory");
 #elif defined(__aarch64__)
-    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(result) :: "memory");
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(result) :: "memory");
 #else
     __asm__ volatile("dbar 0\n\trdtime.d %0, $zero\n\tdbar 0" : "=r"(result) : : "memory");
 #endif

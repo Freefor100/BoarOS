@@ -20,7 +20,7 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk):
         "-m", f"{memory}M", "-kernel", str(image),
         "-nographic", "-no-reboot", "-nic", "none",
     ]
-    timer = b"AArch64 physical timer interrupt received\r\n"
+    timer = b"AArch64 virtual timer interrupt received\r\n"
     marker = b"AArch64 no VirtIO root disk attached\r\n"
     if user:
         marker = b"AArch64 EL0 ELF, demand paging, fork copy-on-write, block splitting and retirement passed\r\n"

@@ -18,6 +18,4 @@ void aarch64_smp_sync_instruction_contexts(uint32_t targets);
 struct kernel_cpu *aarch64_smp_cpu(unsigned logical);
 #endif
 
-void aarch64_enable_user_features(void);
-
 #endif

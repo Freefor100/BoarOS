@@ -1,6 +1,7 @@
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/psci.h>
 #include <arch/aarch64/smp.h>
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/smp_boot.h>
 #include <arch/timer.h>
 #include <kernel/dtb.h>

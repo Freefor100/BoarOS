@@ -107,7 +107,7 @@ enum {
     GICD_CONFIGURATION = 0xc00, GICD_SGI = 0xf00,
     GICC_CONTROL = 0x00, GICC_PRIORITY_MASK = 0x04,
     GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10, GICC_RUNNING_PRIORITY = 0x14,
-    PHYSICAL_TIMER_IRQ = 30, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
+    VIRTUAL_TIMER_IRQ = 27, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
 };
 
 static volatile uint32_t *const distributor = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_DIST_BASE);
@@ -147,16 +147,16 @@ static
 void aarch64_virt_local_irq_init(void)
 {
     struct local_interrupts *local = local_interrupts();
-    uint32_t mask = UINT32_C(1) << PHYSICAL_TIMER_IRQ;
+    uint32_t mask = UINT32_C(1) << VIRTUAL_TIMER_IRQ;
 #if BOAROS_MAX_CPUS > 1
     mask |= (UINT32_C(1) << AARCH64_SGI_SCHEDULER) | (UINT32_C(1) << AARCH64_SGI_CONTEXT_SYNC);
 #endif
-    __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+    __asm__ volatile("msr cntv_ctl_el0, xzr\n\tisb" ::: "memory");
     cpu_interface[GICC_CONTROL / 4] = 0;
     distributor[GICD_ENABLE_CLEAR / 4] = mask;
     distributor[GICD_PENDING_CLEAR / 4] = mask;
     volatile uint8_t *bytes = (volatile uint8_t *)distributor;
-    bytes[GICD_PRIORITY + PHYSICAL_TIMER_IRQ] = 0x80;
+    bytes[GICD_PRIORITY + VIRTUAL_TIMER_IRQ] = 0x80;
 #if BOAROS_MAX_CPUS > 1
     bytes[GICD_PRIORITY + AARCH64_SGI_SCHEDULER] = 0x80;
     bytes[GICD_PRIORITY + AARCH64_SGI_CONTEXT_SYNC] = 0x80;
@@ -180,7 +180,7 @@ void aarch64_virt_irq_init(void)
 #if BOAROS_MAX_CPUS > 1
 void aarch64_virt_local_irq_stop(void)
 {
-    __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+    __asm__ volatile("msr cntv_ctl_el0, xzr\n\tisb" ::: "memory");
     cpu_interface[GICC_CONTROL / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     local_interrupts()->ready = 0;
@@ -250,10 +250,10 @@ static void program_next_timer(struct local_interrupts *local, uint64_t schedule
         next = scheduler_deadline;
     if (next == local->programmed_deadline) return;
     if (next) {
-        __asm__ volatile("msr cntp_cval_el0, %0\n\tmsr cntp_ctl_el0, %1\n\tisb"
+        __asm__ volatile("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb"
                          :: "r"(next), "r"(UINT64_C(1)) : "memory");
     } else {
-        __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+        __asm__ volatile("msr cntv_ctl_el0, xzr\n\tisb" ::: "memory");
     }
     local->programmed_deadline = next;
 }
@@ -268,7 +268,7 @@ void aarch64_virt_handle_irq(int from_user)
     int scheduler_due = 0;
     const unsigned slot = source - GIC_SPI_BASE;
     int device_handled = slot < sizeof(spis) / sizeof(spis[0]) && spis[slot].handler;
-    if (source == PHYSICAL_TIMER_IRQ) {
+    if (source == VIRTUAL_TIMER_IRQ) {
         struct kernel_cpu *cpu = kernel_cpu_current();
         now = arch_time_read_ordered();
         if (deadline_reached(now, local->tick_deadline)) {

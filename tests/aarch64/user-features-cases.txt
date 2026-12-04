@@ -1,0 +1,11 @@
+features.hwcap
+features.cpuinfo
+features.ctr
+features.virtual-counter
+features.physical-counter
+features.zero-block
+features.clean-data
+features.invalidate-instructions
+features.generated-code
+features.vdso-clock
+features.optional-instructions

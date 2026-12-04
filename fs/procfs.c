@@ -12,7 +12,9 @@
 
 #include <arch/context.h>
 #include <arch/smp.h>
-#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#elif !defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/riscv/hwprobe.h>
 #endif
 #include <kernel/errno.h>
@@ -2669,11 +2671,19 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
     const size_t record_max = 2U * 20U + sizeof("processor\t\t: \nglobal_id\t\t: \n\n") +
         sizeof(isa);
 #elif defined(BOAROS_ARCH_AARCH64)
-    static const char features[] = "Features\t: fp asimd\nCPU architecture: 8\n";
+    static const struct { unsigned bit; const char *name; } features[] = {
+        {AARCH64_HWCAP_FP, " fp"}, {AARCH64_HWCAP_ASIMD, " asimd"},
+        {AARCH64_HWCAP_AES, " aes"}, {AARCH64_HWCAP_PMULL, " pmull"},
+        {AARCH64_HWCAP_SHA1, " sha1"}, {AARCH64_HWCAP_SHA2, " sha2"},
+        {AARCH64_HWCAP_CRC32, " crc32"}, {AARCH64_HWCAP_ATOMICS, " atomics"},
+    };
+    static const char feature_label[] = "Features\t:";
+    static const char architecture[] = "\nCPU architecture: 8\n";
     static const struct { const char *label; unsigned shift, width; } fields[] = {
         {"CPU implementer\t: 0x", 24, 2}, {"CPU variant\t: 0x", 20, 1}, {"CPU part\t: 0x", 4, 3},
     };
     const size_t record_max = 256;
+    uint64_t caps = aarch64_user_hwcap();
     uint64_t midr;
     __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
 #else
@@ -2706,8 +2716,16 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         used += sizeof(isa) - 1U;
 #elif defined(BOAROS_ARCH_AARCH64)
         used += append_number_line(data + used, "processor\t: ", i, "\n");
-        memcpy(data + used, features, sizeof(features) - 1U);
-        used += sizeof(features) - 1U;
+        memcpy(data + used, feature_label, sizeof(feature_label) - 1U);
+        used += sizeof(feature_label) - 1U;
+        for (unsigned feature = 0; feature < sizeof(features) / sizeof(features[0]); ++feature) {
+            if (!(caps & features[feature].bit)) continue;
+            size_t bytes = strlen(features[feature].name);
+            memcpy(data + used, features[feature].name, bytes);
+            used += bytes;
+        }
+        memcpy(data + used, architecture, sizeof(architecture) - 1U);
+        used += sizeof(architecture) - 1U;
         for (unsigned field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
             size_t bytes = strlen(fields[field].label);
             unsigned width = fields[field].width;

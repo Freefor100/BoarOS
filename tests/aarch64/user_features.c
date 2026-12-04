@@ -1,0 +1,276 @@
+#define _GNU_SOURCE
+#include <asm/hwcap.h>
+#include <elf.h>
+#include <errno.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(test) do { \
+    if (!(test)) { fprintf(stderr, "AArch64 user features line %d: %s\n", __LINE__, #test); exit(1); } \
+} while (0)
+
+#define CHECKED_HWCAP (HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL | \
+                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS)
+
+static unsigned records;
+static unsigned long caps;
+static cpu_set_t allowed;
+
+static void record(const char *name, unsigned long value)
+{
+    printf("ABI features.%s 0 0 %lu 0 0 -\n", name, value);
+    ++records;
+}
+
+static void execute(const char *name, void (*operation)(void), int expected_signal)
+{
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            cpu_set_t single;
+            CPU_ZERO(&single);
+            CPU_SET(cpu, &single);
+            CHECK(sched_setaffinity(0, sizeof(single), &single) == 0);
+            CHECK(sched_getcpu() == cpu);
+            operation();
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        if (expected_signal ? (!WIFSIGNALED(status) || WTERMSIG(status) != expected_signal) :
+                              (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+            fprintf(stderr, "AArch64 %s CPU %d wait status %#x\n", name, cpu, status);
+            exit(1);
+        }
+    }
+    record(name, expected_signal);
+}
+
+static void cache_type(void)
+{
+    uint64_t value;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(value));
+    CHECK((value & 15) >= 2);
+}
+
+static uint64_t virtual_counter(void)
+{
+    uint64_t value;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value) :: "memory");
+    return value;
+}
+
+static void counter_progress(void)
+{
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    CHECK(frequency >= 1000);
+    uint64_t first = virtual_counter();
+    const struct timespec delay = {.tv_nsec = 3000000};
+    CHECK(nanosleep(&delay, NULL) == 0);
+    CHECK(virtual_counter() - first >= frequency * 3 / 1000);
+}
+
+static void physical_counter(void)
+{
+    uint64_t value;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(value));
+}
+
+static uint32_t *writable_page(int flags)
+{
+    uint32_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | flags,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED);
+    page[0] = 0x52800540U; /* mov w0, #42 */
+    page[1] = 0xd65f03c0U; /* ret */
+    return page;
+}
+
+static void zero_cache_block(void)
+{
+    uint32_t *page = writable_page(0);
+    __asm__ volatile("dc zva, %0\n\tdsb ish" :: "r"(page) : "memory");
+    CHECK(page[0] == 0);
+}
+
+static void clean_data_cache(void)
+{
+    uint32_t *page = writable_page(0);
+    __asm__ volatile("dc cvau, %0\n\tdsb ish" :: "r"(page) : "memory");
+}
+
+static void invalidate_instruction_cache(void)
+{
+    uint32_t *page = writable_page(PROT_EXEC);
+    __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(page) : "memory");
+}
+
+static void generated_code(void)
+{
+    uint32_t *page = writable_page(PROT_EXEC);
+    int (*code)(void) = (void *)page;
+    __builtin___clear_cache((char *)page, (char *)(page + 2));
+    CHECK(code() == 42);
+    page[0] = 0x52800920U; /* mov w0, #73 */
+    __builtin___clear_cache((char *)page, (char *)(page + 2));
+    CHECK(code() == 73);
+}
+
+static int (*clock_symbol(void))(clockid_t, struct timespec *)
+{
+    uintptr_t base = getauxval(AT_SYSINFO_EHDR);
+    CHECK(base);
+    const Elf64_Ehdr *image = (const void *)base;
+    const Elf64_Phdr *ph = (const void *)(base + image->e_phoff);
+    const Elf64_Dyn *dyn = NULL;
+    const Elf64_Sym *symbols = NULL;
+    const char *names = NULL;
+    const uint32_t *hash = NULL;
+    for (unsigned i = 0; i < image->e_phnum; ++i)
+        if (ph[i].p_type == PT_DYNAMIC) dyn = (const void *)(base + ph[i].p_vaddr);
+    CHECK(dyn);
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+        if (dyn->d_tag == DT_SYMTAB) symbols = (const void *)(base + dyn->d_un.d_ptr);
+        if (dyn->d_tag == DT_STRTAB) names = (const void *)(base + dyn->d_un.d_ptr);
+        if (dyn->d_tag == DT_HASH) hash = (const void *)(base + dyn->d_un.d_ptr);
+    }
+    CHECK(symbols && names && hash);
+    for (uint32_t i = 1; i < hash[1]; ++i)
+        if (!strcmp(names + symbols[i].st_name, "__kernel_clock_gettime"))
+            return (void *)(base + symbols[i].st_value);
+    CHECK(!"missing AArch64 vDSO clock function");
+    return NULL;
+}
+
+static int64_t ns(struct timespec time)
+{
+    return time.tv_sec * INT64_C(1000000000) + time.tv_nsec;
+}
+
+static void vdso_clock(void)
+{
+    int (*get)(clockid_t, struct timespec *) = clock_symbol();
+    const clockid_t clocks[] = {CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME};
+    for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
+        struct timespec before, between, after;
+        CHECK(syscall(SYS_clock_gettime, clocks[i], &before) == 0);
+        CHECK(get(clocks[i], &between) == 0);
+        CHECK(syscall(SYS_clock_gettime, clocks[i], &after) == 0);
+        CHECK(ns(before) <= ns(between) && ns(between) <= ns(after));
+    }
+}
+
+static void optional_instructions(void)
+{
+    if (caps & HWCAP_AES) {
+        uint64_t result;
+        __asm__ volatile(".arch_extension aes\n\tmovi v0.16b, #0\n\taese v0.16b, v0.16b\n\tfmov %0, d0"
+                         : "=r"(result) :: "v0");
+        CHECK(result == UINT64_C(0x6363636363636363));
+    }
+    if (caps & HWCAP_PMULL) {
+        uint64_t result;
+        __asm__ volatile(".arch_extension aes\n\tfmov d0, %1\n\tfmov d1, %2\n\t"
+                         "pmull v0.1q, v0.1d, v1.1d\n\tfmov %0, d0"
+                         : "=r"(result) : "r"(UINT64_C(2)), "r"(UINT64_C(3)) : "v0", "v1");
+        CHECK(result == 6);
+    }
+    if (caps & HWCAP_SHA1) {
+        uint32_t result;
+        __asm__ volatile(".arch_extension sha2\n\tmovi v0.16b, #0\n\tsha1h s0, s0\n\tfmov %w0, s0"
+                         : "=r"(result) :: "v0");
+        CHECK(result == 0);
+    }
+    if (caps & HWCAP_SHA2) {
+        uint64_t result;
+        __asm__ volatile(".arch_extension sha2\n\tmovi v0.16b, #0\n\tsha256h q0, q0, v0.4s\n\tfmov %0, d0"
+                         : "=r"(result) :: "v0");
+        CHECK(result == 0);
+    }
+    if (caps & HWCAP_CRC32) {
+        uint32_t result;
+        __asm__ volatile(".arch_extension crc\n\tcrc32x %w0, wzr, xzr" : "=r"(result));
+        CHECK(result == 0);
+    }
+    if (caps & HWCAP_ATOMICS) {
+        uint64_t counter = 4, previous;
+        __asm__ volatile(".arch_extension lse\n\tldaddal %2, %0, [%3]"
+                         : "=&r"(previous), "+m"(counter) : "r"(UINT64_C(3)), "r"(&counter) : "memory");
+        CHECK(previous == 4 && counter == 7);
+    }
+}
+
+static void cpuinfo(void)
+{
+    static const struct { unsigned long bit; const char *name; } features[] = {
+        {HWCAP_FP, "fp"}, {HWCAP_ASIMD, "asimd"}, {HWCAP_AES, "aes"}, {HWCAP_PMULL, "pmull"},
+        {HWCAP_SHA1, "sha1"}, {HWCAP_SHA2, "sha2"}, {HWCAP_CRC32, "crc32"}, {HWCAP_ATOMICS, "atomics"},
+    };
+    CHECK(mkdir("/proc", 0755) == 0 || errno == EEXIST);
+    CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0);
+    FILE *file = fopen("/proc/cpuinfo", "r");
+    CHECK(file);
+    unsigned count = 0;
+    char *line = NULL;
+    size_t size = 0;
+    while (getline(&line, &size, file) > 0) {
+        if (strncmp(line, "Features", 8)) continue;
+        char *values = strchr(line, ':');
+        CHECK(values);
+        unsigned long bits = 0;
+        char *cursor;
+        for (char *word = strtok_r(values + 1, " \t\n", &cursor); word;
+             word = strtok_r(NULL, " \t\n", &cursor)) {
+            for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i)
+                if (!strcmp(word, features[i].name)) bits |= features[i].bit;
+        }
+        CHECK(bits == caps);
+        ++count;
+    }
+    free(line);
+    CHECK(!ferror(file) && fclose(file) == 0 && umount("/proc") == 0);
+    CHECK(count == (unsigned)CPU_COUNT(&allowed));
+    record("cpuinfo", 0);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    CHECK(sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0);
+    unsigned long reported = getauxval(AT_HWCAP);
+    caps = reported & CHECKED_HWCAP;
+    CHECK((caps & (HWCAP_FP | HWCAP_ASIMD)) == (HWCAP_FP | HWCAP_ASIMD));
+    printf("AArch64 AT_HWCAP=%#lx\n", reported);
+    puts("ABI BEGIN 1");
+    record("hwcap", caps);
+    cpuinfo();
+    execute("ctr", cache_type, 0);
+    execute("virtual-counter", counter_progress, 0);
+    execute("physical-counter", physical_counter, SIGILL);
+    execute("zero-block", zero_cache_block, 0);
+    execute("clean-data", clean_data_cache, 0);
+    execute("invalidate-instructions", invalidate_instruction_cache, 0);
+    execute("generated-code", generated_code, 0);
+    execute("vdso-clock", vdso_clock, 0);
+    execute("optional-instructions", optional_instructions, 0);
+    sync();
+    printf("ABI END %u\n", records);
+    CHECK(reboot(RB_POWER_OFF) == 0);
+    return 0;
+}

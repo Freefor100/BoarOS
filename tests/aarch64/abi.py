@@ -71,9 +71,9 @@ def linux_reference(directory, cross, prepare=False):
     return image, saved
 
 
-def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs):
+def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs, cpu='cortex-a57'):
     machine = 'virt,gic-version=2' + (',virtualization=on' if entry == 2 else '')
-    command = [qemu, '-machine', machine, '-cpu', 'cortex-a57', '-smp', str(cpus), '-m', memory,
+    command = [qemu, '-machine', machine, '-cpu', cpu, '-smp', str(cpus), '-m', memory,
                '-kernel', str(kernel), '-nographic', '-no-reboot', '-nic', 'none',
                '-global', 'virtio-mmio.force-legacy=off', '-object', 'rng-random,id=entropy,filename=/dev/urandom',
                '-device', 'virtio-rng-device,rng=entropy', '-drive', f'file={disk},if=none,format=raw,id=root',
@@ -117,6 +117,7 @@ def compare_profiles(args, linux, identity):
     seed = harness.fixture(work, work / 'program')
     metadata = {'linux_identity': identity, 'qemu': harness.output([args.qemu, '--version']),
                 'qemu_sha256': harness.digest(shutil.which(args.qemu) or args.qemu),
+                'cpu': args.cpu,
                 'fixture_sha256': harness.digest(seed),
                 'inputs': {name: harness.digest(work / name) for name in inputs}}
     (work / 'inputs.json').write_text(json.dumps(metadata, indent=2) + '\n')
@@ -134,7 +135,7 @@ def compare_profiles(args, linux, identity):
             log = profile / (platform + '.log')
             try:
                 output = run_guest(args.qemu, work / kernel, disk, cpus, memory, entry, platform == 'linux', log,
-                                   rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs)
+                                   rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs, cpu=args.cpu)
                 normalized[platform] = harness.normalize(output, expected)
                 log.with_suffix('.normalized').write_text(''.join(normalized[platform]))
             except (RuntimeError, ValueError, OSError) as error:
@@ -160,6 +161,7 @@ def main():
     parser.add_argument('--cross', default='aarch64-linux-gnu-')
     parser.add_argument('--prepare-linux', action='store_true')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
+    parser.add_argument('--cpu', default='cortex-a57', help='QEMU CPU model for both kernels')
     parser.add_argument('--rtc', help='QEMU real-time clock options')
     parser.add_argument('--minimum-rtc-irqs', type=int, default=0)
     for name in ('kernel', 'smp-kernel', 'program', 'manifest', 'output'):

@@ -1277,6 +1277,20 @@ test-rtc-aarch64: $(AARCH64_ABI)/rtc $(AARCH64_BUILD)/Image prepare-aarch64-user
 	    --program $(AARCH64_ABI)/rtc --manifest tests/aarch64/rtc-cases.txt --output $(AARCH64_ABI) \
 	    --rtc base=2026-12-31T23:59:58,clock=vm --minimum-rtc-irqs 3
 
+$(AARCH64_ABI)/user-features: tests/aarch64/user_features.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics $< -o $@
+
+.PHONY: test-aarch64-user-features
+test-aarch64-user-features: $(AARCH64_ABI)/user-features $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in cortex-a57 max; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/user-features --manifest tests/aarch64/user-features-cases.txt \
+	        --output $(AARCH64_ABI); \
+	done
+
 AARCH64_PTY := $(AARCH64_BUILD)/pty-validation
 AARCH64_PTY_BUSYBOX := $(AARCH64_PTY)/busybox-source
 AARCH64_PTY_ARGS = --arch aarch64 $(AARCH64_ABI_ARGS) --musl "$(AARCH64_MUSL_ROOT)" --qemu "$(QEMU_AARCH64)" \
