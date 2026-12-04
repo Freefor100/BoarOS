@@ -13,6 +13,7 @@ AARCH64_ARCH_FLAGS := -march=armv8-a -mgeneral-regs-only -mno-outline-atomics -m
 AARCH64_CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
     -ffunction-sections -fdata-sections -fstack-usage -Wall -Wextra -Werror
 AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/context.c platform/aarch64_virt.c \
+    platform/aarch64_uart.c \
     kernel/dtb.c kernel/boot_memory.c kernel/physical_page.c $(CPU_C_SOURCES) lib/string.c
 AARCH64_OBJECTS := $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SOURCES:.c=.o) arch/aarch64/boot.o \
     arch/aarch64/user.o arch/aarch64/context_switch.o)
@@ -31,7 +32,18 @@ $(AARCH64_BUILD)/tests/aarch64/user_blob.o: tests/aarch64/user_blob.S $(AARCH64_
 	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -DAARCH64_TEST_ELF='"$(word 2,$^)"' -c -o $@ $<
 endif
 
-ifneq ($(filter 1,$(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
+ifeq ($(filter 1,$(AARCH64_USER_TEST) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
+AARCH64_ROOT := 1
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_ROOT=1
+AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,platform/aarch64_root.o platform/aarch64_virtio.o)
+
+$(AARCH64_BUILD)/generated/init-config.h: force-init-config $(INIT_CONFIG) tools/init-config.py
+	python3 tools/init-config.py $(INIT_CONFIG) $@
+$(AARCH64_BUILD)/platform/aarch64_root.o: $(AARCH64_BUILD)/generated/init-config.h
+$(AARCH64_BUILD)/platform/aarch64_root.o: AARCH64_CPPFLAGS += -I$(AARCH64_BUILD)/generated
+endif
+
+ifneq ($(filter 1,$(AARCH64_ROOT) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHEDULER=1 -DBOAROS_UTS_MACHINE=\"aarch64\" \
     $(LWEXT4_CPPFLAGS) $(LWIP_CPPFLAGS)
 AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES) mm/secretmem.c,$(COMMON_C_SOURCES)) \

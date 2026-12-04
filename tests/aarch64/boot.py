@@ -20,7 +20,8 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk):
         "-m", f"{memory}M", "-kernel", str(image),
         "-nographic", "-no-reboot", "-nic", "none",
     ]
-    marker = b"AArch64 physical timer interrupt received\r\n"
+    timer = b"AArch64 physical timer interrupt received\r\n"
+    marker = b"AArch64 no VirtIO root disk attached\r\n"
     if user:
         marker = b"AArch64 EL0 ELF, demand paging, fork copy-on-write, block splitting and retirement passed\r\n"
     if scheduler:
@@ -62,7 +63,7 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk):
 
     entry = f"BoarOS: AArch64 QEMU virt, entry EL{entry_level}\r\n".encode()
     stats = re.search(rb"MMU on, counter Hz=(0x[\da-f]+) free pages=(0x[\da-f]+)", output)
-    if entry not in output or marker not in output or stats is None:
+    if entry not in output or timer not in output or marker not in output or stats is None:
         raise SystemExit(f"AArch64 EL{entry_level}, {memory} MiB boot failed. See {log}")
     frequency, pages = (int(value, 16) for value in stats.groups())
     if not frequency or not memory * 128 < pages < memory * 256:

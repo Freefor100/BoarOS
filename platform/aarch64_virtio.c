@@ -12,13 +12,14 @@ static int dma_address(const void *pointer, uint64_t size, uint64_t *physical)
 static int register_irq(void *context, uint32_t source, void (*handler)(void *), void *owner)
 {
     (void)context;
-    return aarch64_virt_register_virtio_irq(source, handler, owner);
+    /* QEMU virt's VirtIO transports use rising-edge interrupts. */
+    return aarch64_virt_register_spi(source, 1, handler, owner);
 }
 
 static void unregister_irq(void *context, uint32_t source, void *owner)
 {
     (void)context;
-    aarch64_virt_unregister_virtio_irq(source, owner);
+    aarch64_virt_unregister_spi(source, owner);
 }
 
 enum virtio_block_status aarch64_virtio_find_block(struct virtio_block_device *device,

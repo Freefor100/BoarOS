@@ -1,0 +1,253 @@
+#include <arch/context.h>
+#include <arch/elf.h>
+#include <arch/mmu.h>
+#include <arch/platform_io.h>
+#include <arch/task.h>
+#include <arch/timer.h>
+#include <kernel/bpf.h>
+#include <kernel/dtb.h>
+#include <kernel/elf_image.h>
+#include <kernel/errno.h>
+#include <kernel/files.h>
+#include <kernel/fs_context.h>
+#include <kernel/heap.h>
+#include <kernel/hugetlb.h>
+#include <kernel/io_uring.h>
+#include <kernel/ipc_namespace.h>
+#include <kernel/keys.h>
+#include <kernel/loop.h>
+#include <kernel/mqueue.h>
+#include <kernel/msg.h>
+#include <kernel/open_file.h>
+#include <kernel/process_acct.h>
+#include <kernel/random.h>
+#include <kernel/reboot.h>
+#include <kernel/scheduler.h>
+#include <kernel/sem.h>
+#include <kernel/shm.h>
+#include <kernel/tick.h>
+#include <kernel/time.h>
+#include <kernel/vfs.h>
+#include <platform/aarch64_virt.h>
+#include <platform/aarch64_virtio.h>
+#include "../fs/cgroup_internal.h"
+#include "init-config.h"
+
+extern unsigned char __boot_stack_bottom[], __boot_stack_top[];
+
+static struct {
+    struct kernel_heap heap;
+    struct virtio_block_device device;
+    struct kernel_vfs_mount *mount;
+    struct kernel_open_file_description *executable_file, *interpreter_file;
+    struct kernel_elf64_source *executable, *interpreter;
+    struct kernel_exec_image image;
+    struct kernel_files files;
+    struct kernel_fs_context fs;
+    uint32_t frequency, block_irq;
+    unsigned entry_level;
+} root;
+
+static int heap_physical(const void *pointer, uint64_t *physical)
+{
+    return arch_direct_map_va_to_pa((uintptr_t)pointer, 1, physical) == ARCH_DIRECT_MAP_STATUS_OK;
+}
+
+static void log_status(const char *message, uint64_t status)
+{
+    static const char digits[] = "0123456789abcdef";
+    char encoded[19] = "0x0000000000000000";
+    for (unsigned i = 0; i < 16; ++i) encoded[17 - i] = digits[(status >> (4 * i)) & 15];
+    aarch64_virt_puts(message);
+    aarch64_virt_puts(encoded);
+    aarch64_virt_puts("\n");
+}
+
+static _Noreturn void finish_machine(enum kernel_reboot_action action)
+{
+    (void)arch_interrupt_save();
+    if (action != KERNEL_REBOOT_HALT) {
+        /* QEMU virt uses HVC without virtualization and SMC with EL2 enabled. */
+        register uint64_t function __asm__("x0") =
+            action == KERNEL_REBOOT_RESTART ? UINT64_C(0x84000009) : UINT64_C(0x84000008);
+        if (root.entry_level == 2) __asm__ volatile("smc #0" : "+r"(function) :: "memory");
+        else __asm__ volatile("hvc #0" : "+r"(function) :: "memory");
+        log_status("AArch64 firmware shutdown returned ", function);
+    }
+    for (;;) arch_cpu_wait();
+}
+
+static int prepare_init(void)
+{
+    int error = 0;
+    if (kernel_fs_context_create(&root.fs, root.mount, &root.heap)) return -KERNEL_ENOMEM;
+    KERNEL_FS_PATHS(paths, &root.fs);
+    enum kernel_open_file_status file = kernel_open_file_create_executable(&root.heap,
+        root.mount, init_path, &root.executable_file, &error);
+    if (file) return file == KERNEL_OPEN_FILE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    if (error) return error;
+    enum kernel_elf64_source_status source = kernel_elf64_source_create(&root.heap,
+        &root.executable_file, BOAROS_PAGE_SIZE, ARCH_ELF_MACHINE, &root.executable);
+    if (source) return source == KERNEL_ELF64_SOURCE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM :
+        source == KERNEL_ELF64_SOURCE_STATUS_IO ? -KERNEL_EIO : -KERNEL_ENOEXEC;
+    const char *interpreter = kernel_elf64_source_interpreter(root.executable, NULL);
+    if (interpreter) {
+        const struct kernel_vfs_open_request open = {
+            .flags = KERNEL_VFS_OPEN_FOLLOW | KERNEL_VFS_OPEN_EXECUTABLE,
+        };
+        file = kernel_open_file_create_at(&root.heap, paths.cwd, paths.root, interpreter, &open,
+            &root.interpreter_file, NULL, &error);
+        if (file) return file == KERNEL_OPEN_FILE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+        if (error) return error;
+        source = kernel_elf64_source_create_interpreter(&root.heap, &root.interpreter_file,
+            BOAROS_PAGE_SIZE, ARCH_ELF_MACHINE, &root.interpreter);
+        if (source) return source == KERNEL_ELF64_SOURCE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM :
+            source == KERNEL_ELF64_SOURCE_STATUS_IO ? -KERNEL_EIO : -KERNEL_ELIBBAD;
+        if (kernel_elf64_source_interpreter(root.interpreter, NULL)) return -KERNEL_ELIBBAD;
+    }
+    const struct kernel_exec_image_request request = {
+        .executable_source = root.executable, .interpreter_source = root.interpreter,
+        .executable = {init_path, sizeof(init_path) - 1},
+        .arguments = init_arguments, .argument_count = INIT_ARGUMENTS_COUNT,
+        .environment = init_environment, .environment_count = INIT_ENVIRONMENT_COUNT,
+    };
+    int64_t result = 0;
+    if (kernel_exec_image_prepare(&request, &root.heap, &root.image, &result))
+        return result ? (int)result : -KERNEL_EIO;
+    /* The image holds its own references before PID 1 becomes runnable. */
+    if ((root.interpreter && kernel_elf64_source_release(&root.interpreter)) ||
+        kernel_elf64_source_release(&root.executable)) return -KERNEL_EIO;
+    if (kernel_files_create(&root.files, &root.heap)) return -KERNEL_ENOMEM;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (kernel_files_open_boot_console(&root.files, paths.root, i, &result)) return -KERNEL_EIO;
+        if (result) return (int)result;
+    }
+    enum kernel_scheduler_status created = kernel_user_thread_create(&root.image.mm,
+        &root.files, &root.fs, root.image.entry, root.image.stack_pointer, root.image.thread_pointer);
+    if (created) return created == KERNEL_SCHEDULER_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    return 0;
+}
+
+static int release_root(void)
+{
+    if ((root.files.state == KERNEL_FILES_LIVE || root.files.state == KERNEL_FILES_CLEANUP) &&
+        kernel_files_release(&root.files)) return -KERNEL_EIO;
+    if ((root.fs.state == KERNEL_FS_CONTEXT_LIVE || root.fs.state == KERNEL_FS_CONTEXT_CLEANUP) &&
+        kernel_fs_context_release(&root.fs)) return -KERNEL_EIO;
+    if (kernel_exec_image_cleanup(&root.heap, &root.image) ||
+        (root.interpreter && kernel_elf64_source_release(&root.interpreter)) ||
+        (root.executable && kernel_elf64_source_release(&root.executable)) ||
+        (root.interpreter_file && kernel_open_file_release(&root.interpreter_file)) ||
+        (root.executable_file && kernel_open_file_release(&root.executable_file))) return -KERNEL_EIO;
+    kernel_process_acct_shutdown();
+    int error = kernel_vfs_disk_cleanup_pending();
+    if (error) return error;
+    if (root.mount) {
+        error = kernel_loop_shutdown_mounts(root.mount);
+        if (!error) error = kernel_vfs_unmount(root.mount);
+        if (error) return error;
+        root.mount = NULL;
+    }
+    if (root.device.block.registered && kernel_block_unregister(&root.device.block)) return -KERNEL_EBUSY;
+    if (root.device.state && virtio_block_destroy(&root.device)) return -KERNEL_EIO;
+    error = aarch64_virt_tty_stop();
+    if (error) return error;
+    if (kernel_mqueue_shutdown() || kernel_ipc_initial_shutdown() || kernel_bpf_shutdown(&root.heap) ||
+        kernel_cgroup_shutdown(&root.heap) || kernel_keys_shutdown(&root.heap) ||
+        kernel_hstate_shutdown(root.heap.page_allocator)) return -KERNEL_EBUSY;
+    return 0;
+}
+
+static void wait_cleanup(int retry)
+{
+    uintptr_t irq = arch_interrupt_save();
+    uint64_t deadline = retry ? arch_time_read() + root.frequency / 100 : 0;
+    kernel_scheduler_wait_cleanup(deadline);
+    arch_interrupt_restore(irq);
+}
+
+static void root_service(void *unused)
+{
+    (void)unused;
+    uintptr_t irq = arch_interrupt_save();
+    kernel_scheduler_register_cleanup();
+    arch_interrupt_restore(irq);
+    kernel_reboot_enable();
+
+    int error = 0;
+    if (kernel_block_register(&root.device.block, KERNEL_BLOCK_DEVICE_NUMBER(0)) ||
+        !virtio_block_enable_irq(&root.device, root.block_irq)) error = -KERNEL_EIO;
+    if (!error) error = kernel_vfs_disk_create(&root.heap, KERNEL_BLOCK_DEVICE_NUMBER(0),
+        0, "/dev/block/252:0", "ext4", NULL, &root.mount);
+    if (!error) error = aarch64_virt_tty_start(&root.heap, root.frequency);
+    if (!error) error = prepare_init();
+    if (error) log_status("AArch64 root boot failed, errno=", (uint64_t)(int64_t)error);
+    else aarch64_virt_puts("AArch64 ext4 root mounted and PID 1 started\n");
+    int stopping = error != 0;
+    enum kernel_reboot_action action = KERNEL_REBOOT_NONE;
+    unsigned attempts = 0;
+    for (;;) {
+        struct kernel_thread_completion completion;
+        enum kernel_scheduler_status status;
+        irq = arch_interrupt_save();
+        do {
+            status = kernel_scheduler_reap_one(&completion);
+            if (status == KERNEL_SCHEDULER_STATUS_OK && completion.kind == KERNEL_THREAD_KIND_USER &&
+                completion.tid == 1) {
+                log_status("AArch64 PID 1 exited, reason=", completion.reason);
+                log_status("AArch64 PID 1 exit status=", completion.status);
+                stopping = 1;
+            }
+        } while (status == KERNEL_SCHEDULER_STATUS_OK ||
+                 (status == KERNEL_SCHEDULER_STATUS_EMPTY && kernel_scheduler_reap_pending()));
+        action = kernel_reboot_action_requested();
+        stopping |= action != KERNEL_REBOOT_NONE;
+        int pending = stopping && kernel_scheduler_stop_users();
+        arch_interrupt_restore(irq);
+        int deferred = kernel_io_uring_mm_cleanup_pending() ? kernel_io_uring_mm_cleanup() : 0;
+        if (stopping && !pending && !deferred) {
+            int cleanup = release_root();
+            if (!cleanup) {
+                aarch64_virt_puts("AArch64 root and device owners released\n");
+                finish_machine(action);
+            }
+            log_status("AArch64 root cleanup failed, errno=", (uint64_t)(int64_t)cleanup);
+            if (++attempts == 3) finish_machine(KERNEL_REBOOT_HALT);
+            wait_cleanup(1);
+            continue;
+        }
+        if (status != KERNEL_SCHEDULER_STATUS_EMPTY && status != KERNEL_SCHEDULER_STATUS_BUSY &&
+            status != KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP) {
+            log_status("AArch64 root reaper failed, status=", status);
+            finish_machine(KERNEL_REBOOT_HALT);
+        }
+        wait_cleanup(status == KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP || deferred);
+    }
+}
+
+int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_page_allocator *allocator,
+                          uint32_t frequency, unsigned entry_level)
+{
+    uint64_t realtime;
+    int rtc = arch_rtc_read_ns(&realtime);
+    if (kernel_time_init(frequency, rtc ? NULL : &realtime) ||
+        kernel_scheduler_init(allocator, (uintptr_t)__boot_stack_bottom, (uintptr_t)__boot_stack_top)) return 1;
+    enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
+        frequency, &root.block_irq);
+    if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {
+        aarch64_virt_puts("AArch64 no VirtIO root disk attached\n");
+        return 0;
+    }
+    if (disk) return 0x10 + disk;
+    root.frequency = frequency;
+    root.entry_level = entry_level;
+    if (kernel_random_initialize(info->rng_seed, info->rng_seed_size) ||
+        kernel_heap_init(&root.heap, allocator, heap_physical) ||
+        kernel_exec_image_bind(allocator, aarch64_kernel_page_table()) ||
+        kernel_shm_init(&root.heap, allocator) || kernel_sem_init(&root.heap) ||
+        kernel_msg_init(&root.heap) || kernel_mqueue_init(&root.heap)) return 2;
+    if (aarch64_timer_start(frequency, KERNEL_TICKS_PER_SECOND) ||
+        kernel_thread_create(root_service, NULL)) return 3;
+    arch_interrupt_restore(ARCH_INTERRUPT_ENABLE_MASK);
+    return 0;
+}

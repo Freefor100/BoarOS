@@ -660,14 +660,15 @@ include vdso/build.mk
 # firmware image. ROOTFS_DIR holds the writable disks for interactive boots.
 ROOTFS_DIR ?= build/rootfs
 QEMU_RISCV_FIRMWARE ?= default
-.PHONY: rootfs-riscv rootfs-loongarch shell-riscv shell-loongarch
+.PHONY: rootfs-riscv rootfs-loongarch rootfs-aarch64 shell-riscv shell-loongarch shell-aarch64
 .PHONY: run-riscv debug-riscv run-loongarch run-smp-riscv run-user-smp-riscv
 
 # Build each root disk on demand and keep guest files across boots.
 rootfs-riscv: $(ROOTFS_DIR)/riscv64.img
 rootfs-loongarch: $(ROOTFS_DIR)/loongarch64.img
+rootfs-aarch64: $(ROOTFS_DIR)/aarch64.img
 
-$(ROOTFS_DIR)/riscv64.img $(ROOTFS_DIR)/loongarch64.img: $(ROOTFS_DIR)/%.img:
+$(ROOTFS_DIR)/riscv64.img $(ROOTFS_DIR)/loongarch64.img $(ROOTFS_DIR)/aarch64.img: $(ROOTFS_DIR)/%.img:
 	python3 -B tools/mkrootfs.py $* "$@"
 
 # Interactive boots attach the ext4 disk through each platform's VirtIO
@@ -683,6 +684,12 @@ shell-loongarch: $(KERNEL_LA) $(ROOTFS_DIR)/loongarch64.img
 		-m $(QEMU_MEMORY) -smp 1 -nographic -no-reboot -nic none \
 		-drive "file=$(ROOTFS_DIR)/loongarch64.img,format=raw,if=none,id=root" \
 		-device virtio-blk-pci,drive=root,disable-legacy=on
+
+shell-aarch64: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
+	$(QEMU_AARCH64) -machine virt,gic-version=2 -cpu cortex-a57 -smp 1 -m $(QEMU_MEMORY) \
+		-kernel $< -nographic -no-reboot -nic none -global virtio-mmio.force-legacy=off \
+		-drive "file=$(ROOTFS_DIR)/aarch64.img,format=raw,if=none,id=root" \
+		-device virtio-blk-device,drive=root
 
 # Diskless boots expose early kernel diagnostics. The debug target pauses
 # the guest and starts the debugger stub on port 1234.

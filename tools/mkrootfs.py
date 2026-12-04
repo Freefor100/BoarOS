@@ -11,13 +11,18 @@ import tempfile
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-PACKAGE = "busybox-static-1.37.0-r30.apk"
+PACKAGES = {
+    "riscv64": "busybox-static-1.37.0-r30.apk",
+    "loongarch64": "busybox-static-1.37.0-r30.apk",
+    "aarch64": "busybox-static-1.37.0-r31.apk",
+}
 
 
 def build_image(arch, output):
     if output.is_file():
         return
-    key = f"alpine/v3.23/main/{arch}/{PACKAGE}"
+    package_name = PACKAGES[arch]
+    key = f"alpine/v3.23/main/{arch}/{package_name}"
     manifest = REPOSITORY / "references/sources.tsv"
     for line in manifest.read_text().splitlines():
         if line.startswith(f"file\t{key}\t"):
@@ -29,7 +34,7 @@ def build_image(arch, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".rootfs-", dir=output.parent) as temporary:
         work = Path(temporary)
-        package = work / PACKAGE
+        package = work / package_name
         subprocess.run(["curl", "-fsSL", url, "-o", package], check=True)
         if hashlib.sha256(package.read_bytes()).hexdigest() != checksum:
             raise ValueError(f"package checksum mismatch: {url}")
@@ -72,7 +77,7 @@ def build_image(arch, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arch", choices=("riscv64", "loongarch64"))
+    parser.add_argument("arch", choices=PACKAGES)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     try:

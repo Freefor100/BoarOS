@@ -1099,6 +1099,10 @@ test-aarch64-block:
 	    kernel-aarch64 $(AARCH64_BUILD)/block-test/disk-init.elf
 	python3 -B tests/aarch64/boot.py --block --kernel $(AARCH64_BUILD)/block-test/Image --qemu "$(QEMU_AARCH64)"
 
+.PHONY: test-aarch64-shell
+test-aarch64-shell: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
+	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)"
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py

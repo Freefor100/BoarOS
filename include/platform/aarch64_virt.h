@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+struct kernel_heap;
+struct dtb_boot_info;
+struct physical_page_allocator;
+
 #define AARCH64_VIRT_GIC_DIST_BASE 0x08000000UL
 #define AARCH64_VIRT_GIC_CPU_BASE  0x08010000UL
 #define AARCH64_VIRT_UART_BASE 0x09000000UL
@@ -11,13 +15,18 @@
 #define AARCH64_VIRT_VIRTIO_STRIDE 0x200UL
 #define AARCH64_VIRT_VIRTIO_SLOTS 32U
 #define AARCH64_VIRT_VIRTIO_IRQ_BASE 48U
+#define AARCH64_VIRT_UART_IRQ 33U
 
 void aarch64_virt_console_init(void);
 void aarch64_virt_puts(const char *message);
 void aarch64_virt_irq_init(void);
 void aarch64_virt_handle_irq(int from_user);
-int aarch64_virt_register_virtio_irq(uint32_t source, void (*handler)(void *), void *owner);
-void aarch64_virt_unregister_virtio_irq(uint32_t source, void *owner);
+int aarch64_virt_register_spi(uint32_t source, int edge, void (*handler)(void *), void *owner);
+void aarch64_virt_unregister_spi(uint32_t source, void *owner);
+int aarch64_virt_tty_start(struct kernel_heap *heap, uint32_t frequency);
+int aarch64_virt_tty_stop(void);
 int aarch64_virt_timer_check(uint64_t frequency);
+int aarch64_virt_root_boot(const struct dtb_boot_info *, struct physical_page_allocator *,
+                          uint32_t frequency, unsigned entry_level);
 
 #endif

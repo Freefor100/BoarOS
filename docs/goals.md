@@ -36,7 +36,8 @@
 内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。内核栈窗口为每个 16 KiB 栈保留一个未映射的 4 KiB 保护页。栈拆除后先失效窗口的地址转换，再由调用者归还物理页。
 
 - `make kernel-aarch64` 用 `aarch64-linux-gnu-gcc` 生成 `build/aarch64/Image`。可用 `AARCH64_CROSS_COMPILE` 指定工具链前缀。
-- `make run-aarch64` 用 `qemu-system-aarch64` 启动镜像并输出串口日志。`make test-aarch64-boot` 分别检查 512 MiB 下的 EL1 入口和 1 GiB 下的 EL2 入口。
+- `make run-aarch64` 无盘启动并输出串口日志。`make shell-aarch64` 挂载 `build/rootfs/aarch64.img`，通过串口进入 BusyBox 命令行。首次构建根盘时从 Alpine 下载固定版本的静态 BusyBox 并校验摘要。
+- `make test-aarch64-boot` 分别检查 512 MiB 下的 EL1 入口和 1 GiB 下的 EL2 入口，包括无根盘时的启动结果。
 - `make test-aarch64-user` 将同一个静态可执行与可链接格式（Executable and Linkable Format，ELF）程序装入两个独立地址空间。两项任务交替进入 EL0，并在独立内核栈之间切换。程序验证高位用户栈、低地址映射复用、高半区内核隔离、系统调用陷入现场，以及浮点与单指令多数据（Single Instruction, Multiple Data，SIMD）现场。专项程序触发读缺页，测试代码装页后重试原指令。页表复制提交后，父侧写入触发写时复制，子侧仍读到复制前的值。测试还检查复制准备失败时的回收、权限撤销、解除映射后的访问和稀疏范围拆除。
 
 AArch64 页表后端使用共用的准备和回收结构。调用者先准备数据页及缺失的页表，发布成功后，页表接管实际使用的页帧。范围拆除分批摘除页表项，数据页和空页表由调用者在失效旧地址转换后归还。页表复制分准备和提交两阶段。准备阶段根据映射策略在子页表内保留共享映射、建立写时复制映射或跳过映射。提交阶段将仍与子地址空间共用的私有页改为只读，由调用者在子任务运行前同步父页表的地址转换。写时复制可按页表项快照替换共享页，也可在匿名页只剩一个引用时原地恢复写权限。
@@ -57,7 +58,11 @@ AArch64 页表后端使用共用的准备和回收结构。调用者先准备数
 
 `make test-aarch64-block` 从设备树发现 VirtIO 内存映射输入输出（Memory-Mapped Input/Output，MMIO）窗口，按 QEMU `virt` 的槽位分配绑定设备中断。块设备驱动提交请求后可阻塞当前任务。设备完成请求时，中断处理程序回收已用队列项并唤醒等待任务。专项镜像在 EL1 和 EL2 启动配置下分别占用第 0 和第 31 个槽位，验证扇区写入、刷新、读回和中断唤醒。
 
-专项镜像挂载 ext4 根文件系统，通过共用程序装载器从盘上启动 `/init`。用户程序核对启动参数，用 `openat`、`read` 和 `close` 打开、读取并关闭 `/identity`，随后用 `exit` 报告退出状态。测试回收进程后卸载文件系统。正式镜像的下一项验收是直接从 ext4 根盘启动原版静态 BusyBox shell。
+块设备专项镜像通过共用程序装载器从 ext4 启动 `/init`。用户程序核对启动参数，用 `openat`、`read` 和 `close` 打开、读取并关闭 `/identity`，随后用 `exit` 报告退出状态。测试回收进程后卸载文件系统。
+
+默认镜像将第一个 VirtIO 块设备挂载为可写 ext4 根文件系统，启动页缓存和日志工作线程，再为 1 号进程打开串口的标准输入、输出和错误流，并装载 `/init`。PL011 通用异步收发器（Universal Asynchronous Receiver/Transmitter，UART）以 115200 波特、8 个数据位、无校验和 1 个停止位运行。串口中断将接收字节交给内核工作线程，由共用终端层处理行输入和输出。
+
+`make test-aarch64-shell` 在两种异常级别的启动配置下打开原版静态 BusyBox 命令行，运行 `uname -m`，读取 `/proc/1/comm`，写入并读回根盘文件，再执行 `poweroff -f`。内核停止用户进程，卸载 ext4 并释放设备后，通过电源状态协调接口（Power State Coordination Interface，PSCI）关机。宿主机随后检查文件内容和 ext4 一致性。AArch64 仍需接入多核、虚拟网卡和随机数设备，并用原版应用和系统调用测试扩大验证范围。
 
 ## 四、真实硬件开发板移植计划
 

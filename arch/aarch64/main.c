@@ -137,5 +137,9 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     if (disk_status) boot_fail("VirtIO block and ext4", disk_status);
     aarch64_virt_puts("AArch64 VirtIO block IRQ, read/write, flush and ext4 init passed\n");
 #endif
+#ifdef BOAROS_AARCH64_ROOT
+    int root_status = aarch64_virt_root_boot(&boot_info, &page_allocator, timer_frequency, entry_el);
+    if (root_status) boot_fail("root boot setup", root_status);
+#endif
     halt();
 }

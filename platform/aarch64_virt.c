@@ -9,52 +9,6 @@
 
 #include <stdint.h>
 
-enum {
-    UART_DATA = 0x00, UART_FLAGS = 0x18, UART_DIVISOR_INT = 0x24,
-    UART_DIVISOR_FRAC = 0x28, UART_LINE_CONTROL = 0x2c, UART_CONTROL = 0x30,
-    UART_INTERRUPT_MASK = 0x38, UART_INTERRUPT_CLEAR = 0x44,
-    UART_BUSY = 1U << 3, UART_RX_EMPTY = 1U << 4, UART_TX_FULL = 1U << 5,
-    UART_8BIT = 3U << 5, UART_FIFO = 1U << 4, UART_ENABLE = 1U,
-    UART_TX_ENABLE = 1U << 8, UART_RX_ENABLE = 1U << 9,
-};
-
-static volatile uint32_t *const uart = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_UART_BASE);
-
-void aarch64_virt_console_init(void)
-{
-    while (uart[UART_FLAGS / 4] & UART_BUSY) {}
-    uart[UART_CONTROL / 4] = 0;
-    uart[UART_INTERRUPT_MASK / 4] = 0;
-    uart[UART_INTERRUPT_CLEAR / 4] = 0x7ff;
-    /* QEMU virt supplies a 24 MHz UART clock. Set 115200 baud, 8N1. */
-    uart[UART_DIVISOR_INT / 4] = 13;
-    uart[UART_DIVISOR_FRAC / 4] = 1;
-    uart[UART_LINE_CONTROL / 4] = UART_8BIT | UART_FIFO;
-    uart[UART_CONTROL / 4] = UART_ENABLE | UART_TX_ENABLE | UART_RX_ENABLE;
-}
-
-void kernel_console_putc(char character)
-{
-    if (character == '\n') kernel_console_putc('\r');
-    while (uart[UART_FLAGS / 4] & UART_TX_FULL) {}
-    uart[UART_DATA / 4] = (unsigned char)character;
-}
-
-void aarch64_virt_puts(const char *message)
-{
-    while (*message) kernel_console_putc(*message++);
-}
-
-unsigned arch_uart_rx_ready(void)
-{
-    return !(uart[UART_FLAGS / 4] & UART_RX_EMPTY);
-}
-
-char arch_uart_getc(void)
-{
-    return (char)uart[UART_DATA / 4];
-}
-
 enum { RTC_DATA = 0x00, RTC_LOAD = 0x08 };
 static volatile uint32_t *const rtc = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_RTC_BASE);
 
@@ -86,7 +40,7 @@ enum {
     GICD_CONFIGURATION = 0xc00,
     GICC_CONTROL = 0x00, GICC_PRIORITY_MASK = 0x04,
     GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10, GICC_RUNNING_PRIORITY = 0x14,
-    PHYSICAL_TIMER_IRQ = 30, GIC_SPURIOUS_FIRST = 1020,
+    PHYSICAL_TIMER_IRQ = 30, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
 };
 
 static volatile uint32_t *const distributor = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_DIST_BASE);
@@ -94,10 +48,10 @@ static volatile uint32_t *const cpu_interface = (volatile uint32_t *)(AARCH64_DI
 static unsigned timer_interrupts;
 static int timer_ready;
 static uint64_t tick_period, tick_deadline, programmed_deadline;
-static struct virtio_irq_binding {
+static struct spi_binding {
     void (*handler)(void *);
     void *owner;
-} virtio_irqs[AARCH64_VIRT_VIRTIO_SLOTS];
+} spis[AARCH64_VIRT_VIRTIO_IRQ_BASE + AARCH64_VIRT_VIRTIO_SLOTS - GIC_SPI_BASE];
 
 #if defined(BOAROS_AARCH64_SCHEDULER)
 void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user);
@@ -126,14 +80,14 @@ void aarch64_virt_irq_init(void)
     timer_ready = 1;
 }
 
-int aarch64_virt_register_virtio_irq(uint32_t source, void (*handler)(void *), void *owner)
+int aarch64_virt_register_spi(uint32_t source, int edge, void (*handler)(void *), void *owner)
 {
-    const unsigned slot = source - AARCH64_VIRT_VIRTIO_IRQ_BASE;
-    if (!timer_ready || !handler || !owner || slot >= AARCH64_VIRT_VIRTIO_SLOTS) return 0;
+    const unsigned slot = source - GIC_SPI_BASE;
+    if (!timer_ready || !handler || !owner || slot >= sizeof(spis) / sizeof(spis[0])) return 0;
     unsigned implemented = ((distributor[GICD_TYPE / 4] & 31U) + 1) * 32;
     if (source >= implemented) return 0;
     KERNEL_IRQ_SCOPE(irq);
-    if (virtio_irqs[slot].handler) return 0;
+    if (spis[slot].handler) return 0;
     uint32_t bit = UINT32_C(1) << (source % 32);
     distributor[GICD_ENABLE_CLEAR / 4 + source / 32] = bit;
     distributor[GICD_PENDING_CLEAR / 4 + source / 32] = bit;
@@ -142,26 +96,25 @@ int aarch64_virt_register_virtio_irq(uint32_t source, void (*handler)(void *), v
     bytes[GICD_TARGETS + source] = bytes[GICD_TARGETS]; /* This single CPU's target mask. */
     unsigned shift = 2 * (source % 16);
     unsigned config = GICD_CONFIGURATION / 4 + source / 16;
-    /* The QEMU virt transports declare rising-edge SPIs. */
-    distributor[config] = (distributor[config] & ~(3U << shift)) | (2U << shift);
-    virtio_irqs[slot] = (struct virtio_irq_binding){handler, owner};
+    distributor[config] = (distributor[config] & ~(3U << shift)) | ((edge ? 2U : 0U) << shift);
+    spis[slot] = (struct spi_binding){handler, owner};
     __asm__ volatile("dsb sy" ::: "memory");
     distributor[GICD_ENABLE_SET / 4 + source / 32] = bit;
     __asm__ volatile("dsb sy" ::: "memory");
     return 1;
 }
 
-void aarch64_virt_unregister_virtio_irq(uint32_t source, void *owner)
+void aarch64_virt_unregister_spi(uint32_t source, void *owner)
 {
-    const unsigned slot = source - AARCH64_VIRT_VIRTIO_IRQ_BASE;
+    const unsigned slot = source - GIC_SPI_BASE;
     KERNEL_IRQ_SCOPE(irq);
-    if (slot >= AARCH64_VIRT_VIRTIO_SLOTS || !owner || virtio_irqs[slot].owner != owner)
+    if (slot >= sizeof(spis) / sizeof(spis[0]) || !owner || spis[slot].owner != owner)
         __builtin_trap();
     uint32_t bit = UINT32_C(1) << (source % 32);
     distributor[GICD_ENABLE_CLEAR / 4 + source / 32] = bit;
     distributor[GICD_PENDING_CLEAR / 4 + source / 32] = bit;
     __asm__ volatile("dsb sy" ::: "memory");
-    virtio_irqs[slot] = (struct virtio_irq_binding){0};
+    spis[slot] = (struct spi_binding){0};
 }
 
 static int deadline_reached(uint64_t now, uint64_t deadline)
@@ -191,8 +144,8 @@ void aarch64_virt_handle_irq(int from_user)
     if (source >= GIC_SPURIOUS_FIRST) return;
     uint64_t now = 0, elapsed = 0;
     int scheduler_due = 0;
-    const unsigned slot = source - AARCH64_VIRT_VIRTIO_IRQ_BASE;
-    int device_handled = slot < AARCH64_VIRT_VIRTIO_SLOTS && virtio_irqs[slot].handler;
+    const unsigned slot = source - GIC_SPI_BASE;
+    int device_handled = slot < sizeof(spis) / sizeof(spis[0]) && spis[slot].handler;
     if (source == PHYSICAL_TIMER_IRQ) {
         struct kernel_cpu *cpu = kernel_cpu_current();
         now = arch_time_read_ordered();
@@ -208,7 +161,7 @@ void aarch64_virt_handle_irq(int from_user)
         kernel_cpu_interrupt_handled();
     } else if (device_handled) {
         kernel_cpu_interrupt_handled();
-        virtio_irqs[slot].handler(virtio_irqs[slot].owner);
+        spis[slot].handler(spis[slot].owner);
     }
     __asm__ volatile("dsb sy" ::: "memory");
     cpu_interface[GICC_END / 4] = acknowledged;
