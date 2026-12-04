@@ -146,7 +146,7 @@ struct ext4_delalloc_chunk;
 RB_HEAD(ext4_delalloc_tree, ext4_delalloc_chunk);
 struct ext4_delalloc {
     struct ext4_delalloc_tree tree;
-    struct ext4_delalloc_chunk *retired;
+    struct ext4_delalloc_chunk *recent, *retired;
     uint64_t blocks;
     /* One confirmed allocated interval below the accepted inode size.
      * The inode writer owns it, as it owns the reservation tree. */

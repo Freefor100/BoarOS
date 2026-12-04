@@ -4357,6 +4357,7 @@ static void initialize_backend(void)
     ops->file_operation_execution = KERNEL_VFS_EXECUTION_CALLER;
     ops->namespace_execution = KERNEL_VFS_EXECUTION_CALLER;
     ops->owns_dentry_names = true;
+    ops->exchange_support = KERNEL_VFS_EXCHANGE_NATIVE;
     ops->export = &ext4_export;
     ops->error = ext4_backend_error;
     ops->root = ext4_backend_root;
@@ -4445,6 +4446,7 @@ static void initialize_backend(void)
     ops->direct_write_limit = ext4_backend_direct_limit;
     ext2_backend = ext4_backend;
     ext2_backend.type = "ext2";
+    ext2_backend.exchange_support = KERNEL_VFS_EXCHANGE_LAYER;
     ext2_backend.abort_mount = NULL;
     ext2_backend.pread_batch = ext4_backend_pread_batch;
     ext3_backend = ext4_backend;

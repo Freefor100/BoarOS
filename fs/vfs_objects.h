@@ -179,6 +179,12 @@ struct kernel_vfs_data_range {
     struct kernel_vfs_node *node;
     uint64_t start, end;
 };
+enum kernel_vfs_exchange_support {
+    KERNEL_VFS_EXCHANGE_NONE,
+    KERNEL_VFS_EXCHANGE_NATIVE,
+    KERNEL_VFS_EXCHANGE_LAYER,
+};
+
 /* 回调返回负 errno；close_node 只释放私有 handle，不等待设备。
  * 后端分配的 node 必须位于同一堆对象首部，发布后由通用层回收。 */
 struct kernel_vfs_backend {
@@ -188,6 +194,7 @@ struct kernel_vfs_backend {
     /* Existing positive dentries are authoritative: all name changes use VFS
      * parent qualification and update its index before releasing it. */
     bool owns_dentry_names;
+    enum kernel_vfs_exchange_support exchange_support;
     /* Control writes authorize with the OFD opener, not current credentials. */
     bool control_open_credentials;
     int (*check_domain)(const struct kernel_vfs_node *, const struct kernel_heap *,

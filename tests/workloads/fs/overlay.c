@@ -419,8 +419,73 @@ static void replace_with_backup(void)
     puts("OVERLAY CASE hardlink-copy-up-replace PASS");
 }
 
-int main(void)
+static void alternate_upper(const char *type, const char *device)
 {
+    const char *backing = ROOT "/backing";
+    const char *upper = ROOT "/backing/upper";
+    const char *work = ROOT "/backing/work";
+    const char *options = "lowerdir=" LOWER ",upperdir=" ROOT "/backing/upper,workdir=" ROOT "/backing/work";
+    CHECK(!mkdir(ROOT, 0755) || errno == EEXIST);
+    CHECK(!mkdir(LOWER, 0755) && !mkdir(VIEW, 0755) && !mkdir(backing, 0755));
+    create_file(LOWER "/original", "lower");
+    CHECK(!setxattr(LOWER "/original", "user.copyup", "value", 5, XATTR_CREATE));
+    CHECK(!mkdir(LOWER "/directory", 0755));
+    create_file(LOWER "/directory/child", "hidden");
+    CHECK(!mount(device, backing, type, 0, NULL));
+    CHECK(!mkdir(upper, 0755) && !mkdir(work, 0755));
+    CHECK(!mount("overlay", VIEW, "overlay", 0, options));
+    CHECK(!link(VIEW "/original", VIEW "/alias"));
+    int old = open(VIEW "/original", O_RDWR);
+    CHECK(old >= 0 && pwrite(old, "Upper", 5, 0) == 5 && !fsync(old));
+    char attribute[5];
+    CHECK(fgetxattr(old, "user.copyup", attribute, sizeof(attribute)) == 5 &&
+          !memcmp(attribute, "value", sizeof(attribute)));
+    check_file(VIEW "/alias", "Upper");
+    CHECK(!unlink(VIEW "/original"));
+    missing(VIEW "/original");
+    check_bytes(old, "Upper");
+    CHECK(!close(old));
+    struct stat marker;
+    CHECK(!lstat(ROOT "/backing/upper/original", &marker) &&
+          S_ISCHR(marker.st_mode) && marker.st_rdev == makedev(0, 0));
+    CHECK(!unlink(VIEW "/directory/child") && !rmdir(VIEW "/directory"));
+    CHECK(!mkdir(VIEW "/directory", 0710));
+    missing(VIEW "/directory/child");
+    CHECK(!umount(VIEW));
+    if (!strcmp(type, "ext2")) {
+        CHECK(!umount(backing) && !mount(device, backing, type, 0, NULL));
+    }
+    CHECK(!mount("overlay", VIEW, "overlay", 0, options));
+    missing(VIEW "/original");
+    missing(VIEW "/directory/child");
+    check_file(VIEW "/alias", "Upper");
+    check_file(LOWER "/original", "lower");
+    if (!strcmp(type, "tmpfs")) {
+        CHECK(!mkdir(ROOT "/backing/a", 0755) && !mkdir(ROOT "/backing/b", 0755));
+        CHECK(!mkdir(ROOT "/backing/a/dir", 0755));
+        create_file(ROOT "/backing/b/file", "regular");
+        struct stat parent, via_child;
+        CHECK(!syscall(SYS_renameat2, AT_FDCWD, ROOT "/backing/a/dir",
+                       AT_FDCWD, ROOT "/backing/b/file", RENAME_EXCHANGE));
+        check_file(ROOT "/backing/a/dir", "regular");
+        CHECK(!stat(ROOT "/backing/b", &parent) &&
+              !stat(ROOT "/backing/b/file/..", &via_child) && parent.st_ino == via_child.st_ino);
+        CHECK(!mkdir(ROOT "/backing/b/file/child", 0755));
+        CHECK(syscall(SYS_renameat2, AT_FDCWD, ROOT "/backing/b/file",
+                      AT_FDCWD, ROOT "/backing/b/file/child", RENAME_EXCHANGE) == -1 && errno == EINVAL);
+    }
+    CHECK(!umount(VIEW) && !umount(backing));
+    CHECK(!unlink(LOWER "/directory/child") && !rmdir(LOWER "/directory") &&
+          !unlink(LOWER "/original") && !rmdir(LOWER) && !rmdir(VIEW) && !rmdir(backing));
+    printf("OVERLAY CASE upper=%s copy-up hardlink whiteout opaque remount PASS\n", type);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3) {
+        alternate_upper(argv[1], argv[2]);
+        return 0;
+    }
     populate();
     CHECK(!mount("overlay", VIEW, "overlay", 0, OPTIONS));
     struct statfs status;

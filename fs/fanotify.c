@@ -172,6 +172,7 @@ struct fan_group {
     struct kernel_wait_queue ready;
     struct fan_event *first, **tail;
     struct fan_event *merge[FAN_HASH_BUCKETS];
+    uint64_t merge_revision;
     struct fan_event overflow;
     struct fan_error_event *error_reserve;
     uint32_t error_reserve_free;
@@ -426,6 +427,7 @@ static void unlink_queued_event(struct fan_group *group, struct fan_event **link
         if (event->hash_previous) {
             *event->hash_previous = event->hash_next;
             if (event->hash_next) event->hash_next->hash_previous = event->hash_previous;
+            ++group->merge_revision;
         }
         group->queued--;
     }
@@ -577,12 +579,11 @@ static unsigned event_bucket(const struct fan_event *event)
     return (unsigned)key & (FAN_HASH_BUCKETS - 1);
 }
 
-static bool merge_event(struct fan_group *group, const struct fan_event *event,
+static bool merge_event(struct fan_event *old, const struct fan_event *event,
                         const struct fan_info *info, unsigned count)
 {
     unsigned remaining = FAN_MERGE_LIMIT;
-    for (struct fan_event *old = group->merge[event_bucket(event)]; old && remaining;
-         old = old->hash_next, remaining--) {
+    for (; old && remaining; old = old->hash_next, remaining--) {
         if (old->sender != event->sender) continue;
         if (event->mask == FAN_FS_ERROR) {
             if (old->mask != FAN_FS_ERROR || old->fsid != event->fsid) continue;
@@ -637,9 +638,15 @@ static struct fan_event *take_reserved_error(struct fan_group *group)
 static void queue_records(struct fan_group *group, const struct fan_event *identity,
                           const struct fan_info *info, unsigned count)
 {
+    unsigned bucket = event_bucket(identity);
+    uint64_t revision;
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
-        if (group->closed || merge_event(group, identity, info, count)) return;
+        if (group->closed || merge_event(group->merge[bucket], identity, info, count) ||
+            (group->queued >= FAN_MAX_EVENTS && !(group->init_flags & FAN_UNLIMITED_QUEUE) &&
+             group->overflow_queued))
+            return;
+        revision = group->merge_revision;
     }
 
     struct fan_event *candidate = identity->mask == FAN_FS_ERROR ? take_reserved_error(group) : NULL;
@@ -661,14 +668,16 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
     struct kernel_wait_cursor wake = {0};
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
-        if (!group->closed && !merge_event(group, identity, info, count)) {
+        if (!group->closed && (revision == group->merge_revision ||
+            !merge_event(group->merge[bucket], identity, info, count))) {
             if (candidate && (group->queued < FAN_MAX_EVENTS ||
                 (group->init_flags & FAN_UNLIMITED_QUEUE))) {
-                struct fan_event **slot = &group->merge[event_bucket(candidate)];
+                struct fan_event **slot = &group->merge[bucket];
                 candidate->hash_next = *slot;
                 candidate->hash_previous = slot;
                 if (*slot) (*slot)->hash_previous = &candidate->hash_next;
                 *slot = candidate;
+                ++group->merge_revision;
                 group->queued++;
                 append_event(group, candidate, &wake);
                 candidate = NULL;

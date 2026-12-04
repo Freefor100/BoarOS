@@ -585,6 +585,17 @@ static int link_inode(struct kernel_vfs_instance *instance,uint64_t source,uint6
 { return link_common(instance,source,parent,name,0); }
 static int link_tmpfile(struct kernel_vfs_instance *instance,uint64_t source,uint64_t parent,const char *name)
 { return link_common(instance,source,parent,name,1); }
+
+static int check_directory_move(struct tmp_mount *m, struct tmp_inode *moving, struct tmp_inode *parent)
+{
+    for (;;) {
+        if (parent == moving) return -KERNEL_EINVAL;
+        if (parent->number == 1) return 0;
+        parent = inode(m, parent->parent);
+        if (!parent) __builtin_trap();
+    }
+}
+
 static int rename_inode(struct kernel_vfs_instance *instance, uint64_t old_parent, const char *old_name,
                           uint64_t new_parent, const char *new_name, unsigned flags,
                           struct kernel_vfs_rename_result *result)
@@ -600,15 +611,36 @@ static int rename_inode(struct kernel_vfs_instance *instance, uint64_t old_paren
     if (dest && dest->inode == old->inode) return 0;
     struct tmp_inode *i = old->inode;
     int dir = (i->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR;
+    if (flags & 2U) {
+        if (!dest) return -KERNEL_ENOENT;
+        struct tmp_inode *other = dest->inode;
+        int other_dir = (other->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR;
+        int error = dir ? check_directory_move(m, i, np) : 0;
+        if (!error && other_dir) error = check_directory_move(m, other, op);
+        if (error) return error;
+        if (op != np && dir != other_dir && (dir ? np : op)->links == UINT32_MAX)
+            return -KERNEL_EMLINK;
+        old->inode = other;
+        dest->inode = i;
+        if (op != np) {
+            if (dir) i->parent = new_parent;
+            if (other_dir) other->parent = old_parent;
+            op->links = op->links - dir + other_dir;
+            np->links = np->links - other_dir + dir;
+        }
+        struct kernel_vfs_timespec time = now();
+        i->ctime = other->ctime = op->mtime = op->ctime = np->mtime = np->ctime = time;
+        result->changed = 1;
+        return 0;
+    }
     if (dest) {
         int dd = (dest->inode->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR;
         if (dir != dd) return dir ? -KERNEL_ENOTDIR : -KERNEL_EISDIR;
         if (dd && !empty(dest->inode)) return -KERNEL_ENOTEMPTY;
     }
-    if (dir) for (struct tmp_inode *p = np;; p = inode(m,p->parent)) {
-        if (!p) __builtin_trap();
-        if (p == i) return -KERNEL_EINVAL;
-        if (p->number == 1) break;
+    if (dir) {
+        int error = check_directory_move(m, i, np);
+        if (error) return error;
     }
     struct tmp_entry *replacement = 0;
     /* 先预留新名字，之后的目录项与 link count 提交不再分配。 */
@@ -973,7 +1005,7 @@ static int unmount(struct kernel_vfs_mount *mount)
 }
 static const struct kernel_vfs_backend tmp_ops = {
     .type="tmpfs",
-    .owns_dentry_names=true, .export=&tmp_export,
+    .owns_dentry_names=true, .exchange_support=KERNEL_VFS_EXCHANGE_NATIVE, .export=&tmp_export,
     .check_domain=kernel_tmpfs_check_domain,
     .error=error, .root=root, .lookup=lookup, .open=open_inode, .close_node=close_node,
     .create=create, .tmpfile=tmpfile_inode, .link_tmpfile=link_tmpfile, .mkdir=mkdir, .symlink=symlink, .mknod=mknod_node, .readlink=readlink,

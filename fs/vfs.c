@@ -6658,7 +6658,8 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
         goto Finish;
     }
     struct kernel_vfs_instance *adapter = source_parent->file.mount->private_data;
-    if (exchange && strcmp(adapter->ops->type,"ext4") && strcmp(adapter->ops->type,"ext3")) {
+    if (exchange && (adapter->ops->exchange_support==KERNEL_VFS_EXCHANGE_NONE ||
+        (components && adapter->ops->exchange_support==KERNEL_VFS_EXCHANGE_LAYER))) {
         result=-KERNEL_EOPNOTSUPP;goto Finish;
     }
     if (old_special) { result = -KERNEL_EBUSY; goto Finish; }

@@ -15,6 +15,8 @@ static struct kernel_uid_account account;
 static struct kernel_pid sender_a, sender_b;
 static unsigned allocations, wakes;
 static bool fail_heap_allocation;
+static struct fan_group *merge_race_group;
+static const struct fan_event *merge_race_event;
 static unsigned path_references, reserved, installed, discarded;
 static unsigned pidfd_reserved, pidfd_installed, pidfd_discarded;
 static int fd_error, pidfd_error;
@@ -39,6 +41,11 @@ void kernel_heap_release(struct kernel_heap *h, void *p)
 enum kernel_heap_status kernel_heap_allocate_nosleep(struct kernel_heap *h, size_t size, void **out)
 {
     assert(h == &heap && !cpu.raw_locks);
+    if (merge_race_group) {
+        struct fan_group *group = merge_race_group;
+        merge_race_group = NULL;
+        queue_notification(group, merge_race_event);
+    }
     if (fail_heap_allocation) {
         *out = NULL;
         return KERNEL_HEAP_STATUS_EMPTY;
@@ -394,8 +401,29 @@ static void overflow_and_sender_identity(void)
     queue_notification(group, &a);
     assert(group->overflow_queued && !sender_b.references);
     assert(group->tail == &group->overflow.next && !group->overflow.next);
+    a.sender = &sender_a;
+    a.mask = VFS_NOTIFY_ACCESS;
+    queue_notification(group, &a);
+    assert(group->queued == FAN_MAX_EVENTS &&
+           last->mask == (VFS_NOTIFY_OPEN | VFS_NOTIFY_CLOSE_NOWRITE | VFS_NOTIFY_ACCESS));
     release_group(group);
     assert(!allocations && !sender_a.references && !sender_b.references && !account.fanotify_groups);
+}
+
+static void merge_during_event_preparation(void)
+{
+    struct fan_group *group = group_create();
+    struct fan_event open = {.sender = &sender_a, .handle_type = 1, .fsid = 42,
+                             .handle.inode = 9, .mask = VFS_NOTIFY_OPEN};
+    struct fan_event close = open;
+    close.mask = VFS_NOTIFY_CLOSE_NOWRITE;
+    merge_race_group = group;
+    merge_race_event = &close;
+    queue_notification(group, &open);
+    assert(group->queued == 1 && sender_a.references == 1 &&
+           group->first->mask == (VFS_NOTIFY_OPEN | VFS_NOTIFY_CLOSE_NOWRITE));
+    release_group(group);
+    assert(!allocations && !sender_a.references && !account.fanotify_groups);
 }
 
 static void parent_ignore_and_unlimited_queue(void)
@@ -594,6 +622,7 @@ int main(void)
     mark_conversion();
     rename_records();
     overflow_and_sender_identity();
+    merge_during_event_preparation();
     parent_ignore_and_unlimited_queue();
     read_legacy();
     report_sender_identity();

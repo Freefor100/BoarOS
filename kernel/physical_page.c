@@ -2213,7 +2213,13 @@ uint64_t physical_page_available(
     if (!allocator_initialized(allocator)) {
         return 0U;
     }
+#if BOAROS_MAX_CPUS == 1
+    /* The allocator's writers all exclude local interrupts. Only the
+     * counter is observed here; no allocator lists are traversed. */
+    KERNEL_IRQ_SCOPE(guard);
+#else
     KERNEL_RAW_SCOPE(guard, (struct kernel_raw_lock *)&allocator->lock);
+#endif
     return allocator->available_pages;
 }
 

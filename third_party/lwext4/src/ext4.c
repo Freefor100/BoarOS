@@ -200,8 +200,19 @@ static unsigned delalloc_count(uint64_t mask)
 { unsigned n=0;for (;mask;mask&=mask-1)n++;return n; }
 static struct ext4_delalloc_chunk *delalloc_find(struct ext4_delalloc *da, uint32_t key)
 {
+    if (da->recent && da->recent->key == key) return da->recent;
     struct ext4_delalloc_chunk find={.key=key};
-    return RB_FIND(ext4_delalloc_tree,&da->tree,&find);
+    return da->recent=RB_FIND(ext4_delalloc_tree,&da->tree,&find);
+}
+
+/* The inode writer protects the index and its lookup hint. STATE protects
+ * the retired list shared with the worker that frees detached chunks. */
+static void delalloc_retire_chunk(struct ext4_delalloc *da, struct ext4_delalloc_chunk *chunk)
+{
+    if (da->recent == chunk) da->recent = NULL;
+    RB_REMOVE(ext4_delalloc_tree, &da->tree, chunk);
+    chunk->next = __atomic_load_n(&da->retired, __ATOMIC_RELAXED);
+    __atomic_store_n(&da->retired, chunk, __ATOMIC_RELAXED);
 }
 /* STATE owns the reservation index and aggregate counters. Empty nodes retire
  * here; the actual free is outside STATE and all transaction publication. */
@@ -222,11 +233,7 @@ static uint64_t delalloc_range(struct ext4_delalloc *da,uint64_t first,uint64_t 
         chunk->known_holes&=~covered;
         if (clear) {
             chunk->mask&=~mask;chunk->accepted&=~mask;
-            if (!chunk->mask && !chunk->borrowers) {
-                RB_REMOVE(ext4_delalloc_tree,&da->tree,chunk);
-                chunk->next=__atomic_load_n(&da->retired,__ATOMIC_RELAXED);
-                __atomic_store_n(&da->retired,chunk,__ATOMIC_RELAXED);
-            }
+            if (!chunk->mask && !chunk->borrowers) delalloc_retire_chunk(da, chunk);
         }
         chunk=next;
     }
@@ -3624,7 +3631,7 @@ static int ext4_link_child_mode(const char *mount_point, uint32_t source_inode,
     }
     if (fs->read_only) { r = EROFS; goto Unlock; }
     bool nojournal = !fs->jbd_journal;
-    if (nojournal && (fs->ext2_format || ext4_sb_feature_com(&fs->sb, EXT4_FCOM_HAS_JOURNAL))) {
+    if (nojournal && ((tmpfile && fs->ext2_format) || ext4_sb_feature_com(&fs->sb, EXT4_FCOM_HAS_JOURNAL))) {
         r = ENOTSUP; goto Unlock;
     }
     r = ext4_trans_start(mp);
@@ -3800,8 +3807,7 @@ int ext4_rename_child(const char *mount_point,
 	    !ext4_rename_name_valid(old_name, old_len) ||
 	    !ext4_rename_name_valid(new_name, new_len)) { r = EINVAL; goto Unlock; }
 	if (fs->read_only) { r = EROFS; goto Unlock; }
-	if (nojournal && ((fs->ext2_format && exchange) ||
-	    ext4_sb_feature_com(sb, EXT4_FCOM_HAS_JOURNAL))) { r = ENOTSUP; goto Unlock; }
+	if (nojournal && ext4_sb_feature_com(sb, EXT4_FCOM_HAS_JOURNAL)) { r = ENOTSUP; goto Unlock; }
 	r = ext4_trans_start(mp);
 	if (r != EOK) goto Unlock;
 	/* Without per-object resources the caller's serial qualification spans
@@ -4907,8 +4913,10 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
             if (range.count) {
                 struct ext4_delalloc_chunk *chunk=existing;
                 if (!chunk) {
-                    if (!candidate)__builtin_trap();
-                    chunk=candidate;candidate=NULL;RB_INSERT(ext4_delalloc_tree,&file->delalloc->tree,chunk);
+                    chunk = candidate;
+                    candidate = NULL;
+                    RB_INSERT(ext4_delalloc_tree, &da->tree, chunk);
+                    da->recent = chunk;
                 }
                 chunk->known_holes|=holes;
                 chunk->mask|=missing;
@@ -4995,9 +5003,7 @@ void ext4_file_finish_reservation(ext4_file *file,struct file_write_reservation 
                 /* A separate worker may drain the retired list without the
                  * inode writer. Serialize the retirement, not the charge. */
                 EXT4_STATE_SCOPE(state,fs);
-                RB_REMOVE(ext4_delalloc_tree,&file->delalloc->tree,chunk);
-                chunk->next=__atomic_load_n(&file->delalloc->retired,__ATOMIC_RELAXED);
-                __atomic_store_n(&file->delalloc->retired,chunk,__ATOMIC_RELAXED);
+                delalloc_retire_chunk(file->delalloc, chunk);
             }
         }
         if (change!=ticket) ext4_free(change);
