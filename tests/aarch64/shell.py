@@ -186,10 +186,11 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--disk", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--rng-probe", type=Path)
     parser.add_argument("--smp-check", action="store_true")
     args = parser.parse_args()
-    directory = args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
+    directory = args.output or args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
     directory.mkdir(exist_ok=True)
     profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else ((512, 1, 1), (1024, 2, 1))
     for memory, entry_level, cpus in profiles:

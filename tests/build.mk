@@ -1127,11 +1127,75 @@ $(AARCH64_BUILD)/user-smp-check/code-sync: tests/aarch64/code_sync.c
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -O2 -pthread -static -no-pie -Wl,-z,max-page-size=4096 -o $@ $<
 
-.PHONY: test-aarch64-user-smp
-test-aarch64-user-smp: $(AARCH64_BUILD)/user-smp-check/user-suite $(AARCH64_BUILD)/user-smp-check/code-sync
+.PHONY: prepare-aarch64-user-smp-test test-aarch64-user-smp
+prepare-aarch64-user-smp-test:
 	$(MAKE) AARCH64_CPUS=8 AARCH64_USER_SMP=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-smp-check/kernel kernel-aarch64
+
+test-aarch64-user-smp: $(AARCH64_BUILD)/user-smp-check/user-suite $(AARCH64_BUILD)/user-smp-check/code-sync prepare-aarch64-user-smp-test
 	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $< \
 	    --code-sync $(word 2,$^) --qemu "$(QEMU_AARCH64)"
+
+AARCH64_DYNAMIC := $(AARCH64_BUILD)/dynamic-runtime
+AARCH64_MUSL_ROOT := $(abspath $(AARCH64_DYNAMIC)/root)
+AARCH64_MUSL_STAMP := $(AARCH64_MUSL_ROOT)/.shared-built
+AARCH64_MUSL_OPTION = $(shell $(AARCH64_CC) -fno-link-libatomic -E -x c /dev/null >/dev/null 2>&1 && printf '%s' -fno-link-libatomic)
+AARCH64_MUSL_CC = $(AARCH64_MUSL_ROOT)/bin/musl-gcc -mno-outline-atomics $(AARCH64_MUSL_OPTION)
+AARCH64_DYNAMIC_SOURCES := tests/userland/user_smp.c tests/aarch64/user_smp_probe.S tests/userland/user_smp_many.h
+AARCH64_DYNAMIC_LD := -Wl,-z,max-page-size=4096
+
+$(AARCH64_MUSL_STAMP): $(MUSL_TARBALL)
+	@mkdir -p $(AARCH64_DYNAMIC)/source $(AARCH64_DYNAMIC)/build
+	tar -C $(AARCH64_DYNAMIC)/source -xzf $<
+	cd $(AARCH64_DYNAMIC)/build && CC=$(AARCH64_CC) AR=$(AARCH64_CROSS_COMPILE)ar \
+	    RANLIB=$(AARCH64_CROSS_COMPILE)ranlib LDFLAGS=$(AARCH64_DYNAMIC_LD) \
+	    ../source/musl-1.2.5/configure --target=aarch64-linux-musl --prefix="$(AARCH64_MUSL_ROOT)" \
+	    --syslibdir="$(AARCH64_MUSL_ROOT)/lib" --enable-shared --enable-gcc-wrapper
+	$(MAKE) -C $(AARCH64_DYNAMIC)/build
+	$(MAKE) -C $(AARCH64_DYNAMIC)/build install
+	touch $@
+
+$(AARCH64_DYNAMIC)/musl/libboaros-tls.so: tests/userland/tls_dso.c $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -O2 -fPIC -shared $(AARCH64_DYNAMIC_LD) -Wl,-soname,libboaros-tls.so -o $@ $<
+
+$(AARCH64_DYNAMIC)/glibc/libboaros-tls.so: tests/userland/tls_dso.c
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -O2 -fPIC -shared $(AARCH64_DYNAMIC_LD) -Wl,-soname,libboaros-tls.so -o $@ $<
+
+$(AARCH64_DYNAMIC)/musl/user-suite $(AARCH64_DYNAMIC)/glibc/user-suite: AARCH64_DYNAMIC_TYPE := -fPIE -pie
+$(AARCH64_DYNAMIC)/musl/user-exec $(AARCH64_DYNAMIC)/glibc/user-exec: AARCH64_DYNAMIC_TYPE := -fno-pie -no-pie
+
+$(AARCH64_DYNAMIC)/musl/user-suite $(AARCH64_DYNAMIC)/musl/user-exec: $(AARCH64_DYNAMIC_SOURCES) $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -DBOAROS_SMP_DYNAMIC=1 -O2 -pthread $(AARCH64_DYNAMIC_TYPE) \
+	    $(AARCH64_DYNAMIC_LD) -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 -o $@ $(wordlist 1,2,$^) -ldl
+
+$(AARCH64_DYNAMIC)/glibc/user-suite $(AARCH64_DYNAMIC)/glibc/user-exec: $(AARCH64_DYNAMIC_SOURCES)
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -DBOAROS_SMP_DYNAMIC=1 -DBOAROS_SMP_DYNAMIC_CASE='"dynamic-glibc-dlopen-tls"' \
+	    -O2 -pthread $(AARCH64_DYNAMIC_TYPE) $(AARCH64_DYNAMIC_LD) -o $@ $(wordlist 1,2,$^) -ldl
+
+.PHONY: test-aarch64-dynamic
+test-aarch64-dynamic: prepare-aarch64-user-smp-test $(addprefix $(AARCH64_DYNAMIC)/musl/,user-suite user-exec libboaros-tls.so) \
+    $(addprefix $(AARCH64_DYNAMIC)/glibc/,user-suite user-exec libboaros-tls.so)
+	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --runtime musl --program $(AARCH64_DYNAMIC)/musl/user-suite --exec-program $(AARCH64_DYNAMIC)/musl/user-exec \
+	    --library "ld-musl-aarch64.so.1=$(AARCH64_MUSL_ROOT)/lib/libc.so" \
+	    --library "libboaros-tls.so=$(AARCH64_DYNAMIC)/musl/libboaros-tls.so"
+	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --runtime glibc --program $(AARCH64_DYNAMIC)/glibc/user-suite --exec-program $(AARCH64_DYNAMIC)/glibc/user-exec \
+	    $(foreach lib,ld-linux-aarch64.so.1 libc.so.6 libgcc_s.so.1,--library "$(lib)=$(shell $(AARCH64_CC) -print-file-name=$(lib))") \
+	    --library "libboaros-tls.so=$(AARCH64_DYNAMIC)/glibc/libboaros-tls.so"
+
+$(AARCH64_DYNAMIC)/busybox-root.img: $(AARCH64_MUSL_STAMP) tools/mkrootfs.py references/sources.tsv
+	rm -f -- "$@.pending"
+	python3 -B tools/mkrootfs.py aarch64 "$@.pending" --dynamic-musl-loader "$(AARCH64_MUSL_ROOT)/lib/libc.so"
+	mv -- "$@.pending" "$@"
+
+.PHONY: test-aarch64-dynamic-busybox
+test-aarch64-dynamic-busybox: $(AARCH64_BUILD)/Image $(AARCH64_DYNAMIC)/busybox-root.img
+	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)" \
+	    --output $(AARCH64_DYNAMIC)/busybox-test
 
 .PHONY: test-uart-host
 test-uart-host:

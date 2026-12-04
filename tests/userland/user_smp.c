@@ -2,6 +2,9 @@
 #include <assert.h>
 #ifdef BOAROS_SMP_DYNAMIC
 #include <dlfcn.h>
+#ifndef BOAROS_SMP_DYNAMIC_CASE
+#define BOAROS_SMP_DYNAMIC_CASE "dynamic-musl-dlopen-tls"
+#endif
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -392,7 +395,7 @@ static void dynamic_tls(void)
     uintptr_t own=(uintptr_t)dso_address(), other=0; pthread_t thread;
     CHECK(!pthread_create(&thread,0,dso_thread,&other) && !pthread_join(thread,0));
     CHECK(other && own!=other && dso_get()==710 && !dlclose(module));
-    record("dynamic-musl-dlopen-tls");
+    record(BOAROS_SMP_DYNAMIC_CASE);
 }
 #endif
 struct namespace_shared { pthread_barrier_t changed, observed; };

@@ -23,9 +23,9 @@ CASES=('process-affinity-overlap','pthread-tls-registers-nested-signal',
 
 DYNAMIC_CASE="dynamic-musl-dlopen-tls"
 
-def results(text, cpus, dynamic=False):
+def results(text, cpus, dynamic=False, dynamic_case=DYNAMIC_CASE):
     rows=[line[line.index('USER-SMP '):] for line in text.replace('\r','').splitlines() if 'USER-SMP ' in line]
-    cases=CASES+((DYNAMIC_CASE,) if dynamic else ())
+    cases=CASES+((dynamic_case,) if dynamic else ())
     expected=[f'USER-SMP BEGIN cpus={cpus}',*[f'USER-SMP CASE {name} OK' for name in cases],f'USER-SMP END {len(cases)}']
     if rows!=expected: raise RuntimeError(f'incomplete or failed user SMP stream: {rows}')
     return rows
