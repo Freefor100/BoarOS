@@ -36,7 +36,7 @@ enum {
     FAN_INFO_PIDFD = 4, FAN_NOPIDFD = -1, FAN_EPIDFD = -2,
     FAN_INFO_OLD_DFID_NAME = 10, FAN_INFO_NEW_DFID_NAME = 12,
     FAN_MAX_GROUPS = 128, FAN_MAX_MARKS = 8192, FAN_MAX_EVENTS = 16384,
-    FAN_FS_ERROR_RESERVE = 32, FAN_HASH_BUCKETS = 128, FAN_MERGE_LIMIT = 128,
+    FAN_FS_ERROR_RESERVE = 32, FAN_HASH_BUCKETS = 256, FAN_MERGE_LIMIT = 128,
     LINUX_O_CLOEXEC = 02000000, LINUX_O_NONBLOCK = 04000,
     FAN_CLASS_CONTENT = 4, FAN_CLASS_PRE_CONTENT = 8,
     FAN_ALLOW = 1, FAN_DENY = 2,
@@ -576,8 +576,9 @@ static uint32_t event_key(const struct fan_event *event)
         key ^= event->fsid;
         if (event->mask != FAN_FS_ERROR) key ^= event->handle.inode ^ event->handle.generation;
     }
-    key ^= key >> 17;
-    return (uint32_t)key;
+    /* Dentries are regularly spaced within slabs. Mix high address bits
+     * into the bucket selector even when consecutive addresses share lows. */
+    return (uint32_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
 }
 
 static bool merge_event(struct fan_event *old, const struct fan_event *event, uint32_t key,

@@ -2527,7 +2527,8 @@ enum kernel_files_status kernel_files_write(
         return KERNEL_FILES_STATUS_OK;
     }
 #if BOAROS_MAX_CPUS == 1
-    uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U) |
+    uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U &&
+                                  !(BOAROS_PAGE_SIZE > 4096U && count == 4096U)) |
                          (uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
                          (uint64_t)(description->block != NULL) |
                          (uint64_t)(description->device != NULL);

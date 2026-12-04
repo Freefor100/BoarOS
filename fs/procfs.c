@@ -1280,17 +1280,38 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
     return 1;
 }
 
-static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
-                         size_t size, size_t *count)
+static int proc_lookup_readlink(struct kernel_vfs_instance *instance, uint64_t directory,
+                                const char *path, size_t length, uint64_t *inode)
+{
+    static const char prefix[] = "self/fd/";
+    const size_t start = sizeof(prefix) - 1;
+    int fd;
+    if (directory != PROC_ROOT_INODE || length <= start ||
+        memcmp(path, prefix, start) || proc_parse_fd(path + start, length - start, &fd))
+        return -KERNEL_ENOTSUP;
+    struct procfs_mount *proc = instance->backend_data;
+    kernel_pid_t pid;
+    uint64_t generation;
+    if (kernel_proc_view_self_group(proc->pid_view, &pid, &generation))
+        return -KERNEL_ENOTSUP;
+    /* The caller's own PID directory is searchable and proc_permission()
+     * allows same-group search of its fd directory even after a drop in IDs.
+     * Rendering still resolves the descriptor against the live file table. */
+    *inode = proc_pid_inode_fd(pid, generation, PROC_PID_FD_LINK_KIND, (uint16_t)fd);
+    return 0;
+}
+
+static int proc_readlink_inode(struct kernel_vfs_instance *instance, uint64_t inode,
+                               char *buffer, size_t size, size_t *count)
 {
     if (!buffer || !count) return -KERNEL_EINVAL;
-    if (node->inode == PROC_SELF_INODE || node->inode == PROC_THREAD_SELF_INODE) {
+    if (inode == PROC_SELF_INODE || inode == PROC_THREAD_SELF_INODE) {
         kernel_pid_t tgid, tid;
-        if (kernel_proc_view_self(((struct procfs_mount *)node->instance->backend_data)->pid_view,
+        if (kernel_proc_view_self(((struct procfs_mount *)instance->backend_data)->pid_view,
             &tgid, &tid)) return -KERNEL_ENOENT;
         char digits[56];
         size_t length = decimal(digits, (uint32_t)tgid);
-        if (node->inode == PROC_THREAD_SELF_INODE) {
+        if (inode == PROC_THREAD_SELF_INODE) {
             memcpy(digits + length, "/task/", 6U);
             length += 6U;
             length += decimal(digits + length, (uint32_t)tid);
@@ -1300,7 +1321,7 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
         *count = length;
         return 0;
     }
-    if (node->inode == PROC_MOUNTS_INODE) {
+    if (inode == PROC_MOUNTS_INODE) {
         static const char target[] = "self/mounts";
         size_t length = sizeof(target) - 1U;
         if (length > size) length = size;
@@ -1309,11 +1330,11 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
         return 0;
     }
     struct kernel_vfs_path *path = 0;
-    uint8_t kind = proc_inode_kind(node->inode);
+    uint8_t kind = proc_inode_kind(inode);
     if (proc_namespace_type(kind)) {
         struct kernel_namespace *ns=0;
-        int error=kernel_proc_namespace_handle(proc_inode_pid(node->inode),
-            proc_resource_identity(node->inode),proc_namespace_type(kind),&ns);
+        int error=kernel_proc_namespace_handle(proc_inode_pid(inode),
+            proc_resource_identity(inode),proc_namespace_type(kind),&ns);
         if (error) return error;
         char text[32];memcpy(text,proc_namespace_name(kind),3);memcpy(text+3,":[",2);
         size_t length=5+decimal(text+5,ns->id);
@@ -1330,12 +1351,12 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
     if (!path_kind && kind != PROC_PID_FD_LINK_KIND) return -KERNEL_EINVAL;
     int result;
     if (kind == PROC_PID_FD_LINK_KIND) {
-        result = kernel_proc_fd_path_acquire(proc_inode_pid(node->inode),
-            proc_resource_identity(node->inode), proc_inode_fd(node->inode), &path);
+        result = kernel_proc_fd_path_acquire(proc_inode_pid(inode),
+            proc_resource_identity(inode), proc_inode_fd(inode), &path);
         if (result) {
             struct kernel_proc_fd_pseudo pseudo = {0};
-            result = kernel_proc_fd_pseudo_snapshot(proc_inode_pid(node->inode),
-                proc_resource_identity(node->inode), proc_inode_fd(node->inode),
+            result = kernel_proc_fd_pseudo_snapshot(proc_inode_pid(inode),
+                proc_resource_identity(inode), proc_inode_fd(inode),
                 &pseudo);
             if (result) return result;
             if(pseudo.kind==KERNEL_OPEN_FILE_KIND_MQUEUE || pseudo.kind==KERNEL_OPEN_FILE_KIND_BPF){
@@ -1394,8 +1415,8 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
             }
             return result;
         }
-    } else result = kernel_proc_process_path_acquire(proc_inode_pid(node->inode),
-        proc_resource_identity(node->inode), path_kind, 0, &path);
+    } else result = kernel_proc_process_path_acquire(proc_inode_pid(inode),
+        proc_resource_identity(inode), path_kind, 0, &path);
     if (result) return result;
     const struct kernel_fs_context *fs = 0;
     if (kernel_task_fs_context_borrow(kernel_task_current(), &fs) !=
@@ -1405,7 +1426,7 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
     }
     char *text = buffer;
     if (size < KERNEL_FS_PATH_MAX) {
-        enum kernel_heap_status allocation = kernel_heap_allocate(node->instance->heap,
+        enum kernel_heap_status allocation = kernel_heap_allocate(instance->heap,
             KERNEL_FS_PATH_MAX, (void **)&text);
         if (allocation != KERNEL_HEAP_STATUS_OK) {
             result = allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
@@ -1436,11 +1457,16 @@ static int proc_readlink(struct kernel_vfs_node *node, char *buffer,
             *count = length;
         }
     }
-    if (text != buffer) kernel_heap_release(node->instance->heap, text);
+    if (text != buffer) kernel_heap_release(instance->heap, text);
     }
 Finish:
     if (kernel_vfs_path_release(&path)) __builtin_trap();
     return result;
+}
+
+static int proc_readlink(struct kernel_vfs_node *node, char *buffer, size_t size, size_t *count)
+{
+    return proc_readlink_inode(node->instance, node->inode, buffer, size, count);
 }
 
 static int proc_follow_link(struct kernel_vfs_node *node, unsigned resolve,
@@ -3028,6 +3054,8 @@ static void initialize_backend(void)
     ops->root = proc_root;
     ops->lookup = proc_lookup;
     ops->readlink = proc_readlink;
+    ops->readlink_inode = proc_readlink_inode;
+    ops->lookup_readlink = proc_lookup_readlink;
     ops->follow_link = proc_follow_link;
     ops->reopen_link = proc_reopen_link;
     ops->stat_link = proc_stat_link;

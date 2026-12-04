@@ -229,6 +229,10 @@ struct kernel_vfs_backend {
      * spellings (VFAT long/short names). They share one canonical path owner. */
     int (*entry_name)(struct kernel_vfs_instance *, uint64_t inode, char *, size_t);
     int (*readlink)(struct kernel_vfs_node *node, char *buffer, size_t size, size_t *count);
+    int (*readlink_inode)(struct kernel_vfs_instance *, uint64_t inode,
+                          char *buffer, size_t size, size_t *count);
+    int (*lookup_readlink)(struct kernel_vfs_instance *, uint64_t directory,
+                           const char *path, size_t length, uint64_t *inode);
     /* Object links resolve to a pinned path without a pathname relookup. */
     int (*follow_link)(struct kernel_vfs_node *node, unsigned resolve,
                        struct kernel_vfs_path **owner);
@@ -278,7 +282,7 @@ struct kernel_vfs_backend {
     /* Optional UP fast-path readiness check (IRQs off, inode locks idle):
      * backend healthy, killpriv/timestamps require no work, and range is
      * already mapped or accepted in the tail reservation. */
-    bool (*write_resident_ready)(struct kernel_vfs_node *, uint64_t, size_t);
+    bool (*prepare_resident_write)(struct kernel_vfs_node *, uint64_t, size_t);
     void (*finish_reservation)(struct kernel_vfs_node *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);
     /* Accept while inode qualification still protects this mapping generation. */
     void (*accept_reservation)(struct kernel_vfs_node *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);

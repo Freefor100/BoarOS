@@ -682,8 +682,12 @@ static void namespace_views_case(void)
     kernel_proc_view_retain(mount_view);assert(a->references==retained_refs+1);
     kernel_proc_view_release(mount_view);assert(a->references==retained_refs);
     assert(!kernel_proc_view_self(mount_view,&tgid,&tid) && tgid==1 && tid==1);
+    active->current=&worker;
+    assert(!kernel_proc_view_self_group(mount_view,&canonical,&generation) &&
+        canonical==inner.tid && generation==process_identity_generation(&inner));
     active->current=&sibling; /* inherited mount does not adopt the reader */
     assert(kernel_proc_view_self(mount_view,&tgid,&tid)==-KERNEL_ENOENT);
+    assert(kernel_proc_view_self_group(mount_view,&canonical,&generation)==-KERNEL_ENOENT);
     assert(!kernel_proc_view_lookup(mount_view,1,0,0,0,&canonical,&generation) && canonical==inner.tid);
     strcpy(inner.comm,"inner");strcpy(sibling.comm,"sibling");char comm[16]={0};
     assert(!kernel_proc_comm(canonical,generation,0,comm,0) && !strcmp(comm,"inner"));

@@ -107,6 +107,18 @@ static void append_ready_source(void)
     }
     CHECK(pread(fd, output, page, (off_t)(4 * page)) == 33);
     CHECK(!memcmp(output, input + page - 33, 33));
+    CHECK(!ftruncate(fd, 0) && !fcntl(fd, F_SETFL, 0) && lseek(fd, 0, SEEK_SET) == 0);
+    for (unsigned i = 0; i < 8; i++)
+        CHECK(write(fd, input + (i & 1U) * 512, 4096) == 4096);
+    CHECK(!mprotect(input + page, page, PROT_NONE));
+    CHECK(write(fd, input + page, 4096) == -1 && errno == EFAULT);
+    CHECK(!mprotect(input + page, page, PROT_READ));
+    CHECK(lseek(fd, 0, SEEK_CUR) == 8 * 4096 && !fsync(fd));
+    CHECK(!posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED));
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK(pread(fd, output, 4096, (off_t)i * 4096) == 4096);
+        CHECK(!memcmp(output, input + (i & 1U) * 512, 4096));
+    }
     CHECK(!close(fd) && !unlink(path) && !munmap(input, 2 * page));
     free(output);
     puts("APPEND READY SOURCE PASS full, skewed, short and invalid");

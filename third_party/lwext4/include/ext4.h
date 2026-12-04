@@ -619,6 +619,10 @@ int ext4_file_reserve_write(ext4_file *, uint64_t, size_t, size_t *, struct file
 bool ext4_file_overwrite_mapped(const ext4_file *, uint64_t offset, size_t length);
 /* Query a checked range while holding the inode I/O writer. */
 bool ext4_file_extend_reserved(const ext4_file *, uint64_t offset, size_t length);
+#if BOAROS_MAX_CPUS == 1
+/* Caller excludes the inode and serial filesystem writers until data is copied. */
+bool ext4_file_accept_resident_block(ext4_file *, uint64_t offset);
+#endif
 void ext4_file_accept_reservation(ext4_file *, struct file_write_reservation *, uint64_t start, uint64_t accepted_end);
 void ext4_finish_full_reservation(struct file_write_reservation *);
 /* Finishing holds the adapter inode I/O writer, excluding concurrent mapping

@@ -73,6 +73,7 @@ struct kernel_pid_registry *kernel_proc_view_acquire(void);
 void kernel_proc_view_retain(struct kernel_pid_registry *);
 void kernel_proc_view_release(struct kernel_pid_registry *);
 int kernel_proc_view_self(struct kernel_pid_registry *, kernel_pid_t *, kernel_pid_t *);
+int kernel_proc_view_self_group(struct kernel_pid_registry *, kernel_pid_t *, uint64_t *);
 int kernel_proc_view_lookup(struct kernel_pid_registry *, kernel_pid_t number,
     kernel_pid_t group, uint64_t group_generation, int thread,
     kernel_pid_t *canonical, uint64_t *generation);
