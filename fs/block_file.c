@@ -38,16 +38,17 @@ static int block_write_aligned(struct kernel_block_device *device, uint64_t offs
 static struct kernel_block_write_window *block_write_window(struct kernel_open_file_description *file,
     uint32_t flags)
 {
-    if (!(__atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) & BLOCK_OPEN_EXCLUSIVE) ||
-        (flags & (KERNEL_FILES_O_DIRECT | KERNEL_FILES_O_DSYNC)))
-        return NULL;
+    if (flags & (KERNEL_FILES_O_DIRECT | KERNEL_FILES_O_DSYNC)) return NULL;
     struct kernel_block_write_window *window = __atomic_load_n(&file->block_window, __ATOMIC_ACQUIRE);
     if (window) return window;
     size_t bytes = kernel_block_raw_window_bytes(file->block);
-    if (bytes <= sizeof(*window) + kernel_block_logical_size(file->block) ||
+    if (bytes <= sizeof(*window) + kernel_block_logical_size(file->block)) return NULL;
+    int exclusive = !!(__atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) & BLOCK_OPEN_EXCLUSIVE);
+    if ((!exclusive && kernel_block_claimed(file->block)) ||
         kernel_heap_allocate(file->heap, bytes, (void **)&window))
         return NULL;
-    *window = (struct kernel_block_write_window){.device=file->block, .capacity=bytes - sizeof(*window)};
+    *window = (struct kernel_block_write_window){.device=file->block, .capacity=bytes - sizeof(*window),
+        .exclusive=exclusive};
     struct kernel_block_write_window *other = NULL;
     if (__atomic_compare_exchange_n(&file->block_window, &other, window, 0,
             __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return window;

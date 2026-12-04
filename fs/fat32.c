@@ -1403,6 +1403,60 @@ static const struct kernel_vfs_backend fat_ops = {
     .prepare_unmount = prepare_unmount, .remount = remount, .unmount = unmount,
 };
 
+static int scan_fats(struct fat_mount *m, unsigned media_id, uint32_t *state)
+{
+    bool compare = m->mirrored && m->fats > 1;
+    size_t sector = m->sector_size, window = FAT_TRANSFER_BYTES / 2;
+    uint8_t *storage = NULL;
+    for (;;) {
+        size_t bytes = window > sector ? window * (compare ? 2 : 1) : compare ? sector : 0;
+        if (!bytes) break;
+        enum kernel_heap_status status = kernel_heap_allocate(m->instance.heap, bytes, (void **)&storage);
+        if (status == KERNEL_HEAP_STATUS_OK) break;
+        if (status != KERNEL_HEAP_STATUS_EMPTY) return -KERNEL_EIO;
+        if (window == sector) return -KERNEL_ENOMEM;
+        window /= 2;
+    }
+    uint8_t *active = window > sector ? storage : m->sector;
+    uint8_t *mirror = compare ? (window > sector ? storage + window : storage) : NULL;
+    uint64_t start = m->fat_start + m->active_fat * m->fat_bytes;
+    uint64_t entries_bytes = (m->cluster_count + 2ULL) * 4;
+    uint64_t scan_bytes = compare ? m->fat_bytes : ((entries_bytes + sector - 1) & ~(sector - 1ULL));
+    int result = 0;
+    for (uint64_t at = 0; at < scan_bytes;) {
+        size_t count = scan_bytes - at < window ? (size_t)(scan_bytes - at) : window;
+        result = bytes(m, start + at, active, count, 0);
+        if (result) break;
+        if (!at) {
+            uint32_t media = le32(active) & 0x0fffffffU;
+            *state = le32(active + 4) & 0x0fffffffU;
+            if ((media & 0x0fffff00U) != 0x0fffff00U || (media & 255U) != media_id ||
+                *state != 0x0fffffffU) {
+                result = -KERNEL_EUCLEAN;
+                break;
+            }
+        }
+        if (mirror) {
+            result = bytes(m, start + m->fat_bytes + at, mirror, count, 0);
+            if (result) break;
+            if (memcmp(active, mirror, count)) { result = -KERNEL_EUCLEAN; break; }
+        }
+        uint64_t end = at + count < entries_bytes ? at + count : entries_bytes;
+        for (uint64_t entry = at ? at : 8; entry < end; entry += 4) {
+            uint32_t value = le32(active + (entry - at)) & 0x0fffffffU;
+            if (!value) m->free_clusters++;
+            else if (value < 0x0ffffff8U && value != 0x0ffffff7U && !valid_cluster(m, value)) {
+                result = -KERNEL_EUCLEAN;
+                break;
+            }
+        }
+        if (result) break;
+        at += count;
+    }
+    dispose(m, storage);
+    return result;
+}
+
 int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_device *block,
     struct kernel_heap *heap, struct kernel_page_cache *cache, int read_only,
     const struct kernel_vfat_options *options)
@@ -1419,7 +1473,7 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
     m->handle_epoch = kernel_time_realtime_ns();
     mount->private_data=&m->instance;mount->id=kernel_vfs_allocate_mount_id();mount->state=VFS_MOUNT_STATE_CLEANUP;
     kernel_vfs_mount_initialize(mount);m->instance.device_id=block->device_number;m->mount=&m->instance.backend_mount;
-    int r=kernel_block_claim(block,m->mount);
+    int r=kernel_block_claim_filesystem(block,m->mount);
     if (r) {mount->private_data=NULL;mount->id=mount->state=0;dispose(m,m);return r;}
     uint8_t boot[512];
     r=block_error(kernel_block_read_at(block,0,boot,sizeof(boot)));if (r) goto invalid;
@@ -1446,33 +1500,11 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
     r = alloc(m, bps, (void **)&m->sector);
     if (!r) r = alloc(m, bps, (void **)&m->zeros);
     if (r) goto invalid;
-    uint32_t state, media;
-    r = fat_get(m, 0, &media); if (!r) r = fat_get(m, 1, &state);
+    uint32_t state;
+    r = scan_fats(m, boot[21], &state);
     if (r) goto invalid;
-    if ((media & 0x0fffff00) != 0x0fffff00 || (media & 255) != boot[21] ||
-        (state & 0x03ffffff) != 0x03ffffff || (state & 0x0c000000) != 0x0c000000) {
-        r = -KERNEL_EUCLEAN; goto invalid;
-    }
-    if (m->mirrored && fats > 1) {
-        uint8_t *other = 0; r = alloc(m, bps, (void **)&other); if (r) goto invalid;
-        for (uint64_t at = 0; !r && at < m->fat_bytes; at += bps) {
-            r = sector_read(m, m->fat_start + at, m->sector);
-            if (!r) r = sector_read(m, m->fat_start + m->fat_bytes + at, other);
-            if (!r && memcmp(m->sector, other, bps)) r = -KERNEL_EUCLEAN;
-        }
-        dispose(m, other); m->sector_at = UINT64_MAX;
-        if (r) goto invalid;
-    }
-    /* FSInfo is a hint. Count the actual bitmap-equivalent FAT once, with one
-     * sector buffer, so a stale hint never creates false ENOSPC or free space. */
+    /* FSInfo supplies an allocation hint; the count comes from scan_fats. */
     m->next_free = 2;
-    for (uint32_t c = 2; c < m->cluster_count + 2; c++) {
-        uint32_t value; r = fat_get(m, c, &value); if (r) goto invalid;
-        if (!value) m->free_clusters++;
-        else if (value < 0x0ffffff8 && value != 0x0ffffff7 && !valid_cluster(m, value)) {
-            r = -KERNEL_EUCLEAN; goto invalid;
-        }
-    }
     unsigned info = le16(boot + 48), backup = le16(boot + 50);
     if (info && info < reserved) {
         r = sector_read(m, (uint64_t)info * bps, m->sector); m->sector_at = UINT64_MAX;
