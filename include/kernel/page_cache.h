@@ -257,7 +257,7 @@ unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_
 /* The returned data is valid for the lifetime of the physical-page reference. */
 enum kernel_page_cache_status kernel_page_cache_lookup_nowait(
     struct kernel_page_cache *, const struct kernel_vfs_file *,
-    uint64_t position,uint64_t *address,size_t *valid,int no_reuse,bool request_cold,const void **data);
+    uint64_t position,uint64_t *address,size_t *valid,int no_reuse,size_t prefetch,const void **data);
 /* 只借用当前已完成页；装入、resize或截断中的条目返回BUSY。 */
 int kernel_page_cache_resident(struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t index);
 /* Search a backend hole or unwritten run without loading pages. End is the

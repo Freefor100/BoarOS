@@ -945,7 +945,7 @@ static int64_t read_ready_file(struct kernel_files *files, struct kernel_mm *mm,
         const void *page;
         size_t offset = position & BOAROS_PAGE_MASK;
         enum kernel_page_cache_status status = kernel_page_cache_lookup_nowait(cache,
-            &file->file,position,&physical,&valid,no_reuse,nowait,&page);
+            &file->file,position,&physical,&valid,no_reuse,nowait ? request-total : 0,&page);
         if (status == KERNEL_PAGE_CACHE_STATUS_OUT_OF_RANGE) break;
         if (status) {
             error = -KERNEL_EAGAIN;
