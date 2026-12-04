@@ -1088,6 +1088,11 @@ test-aarch64-user: $(AARCH64_SHARED_USER_CHECK_OBJECTS)
 
 -include $(AARCH64_SHARED_USER_CHECK_OBJECTS:.o=.d)
 
+.PHONY: test-aarch64-scheduler
+test-aarch64-scheduler:
+	$(MAKE) AARCH64_SCHED_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/scheduler-test kernel-aarch64
+	python3 -B tests/aarch64/boot.py --scheduler --kernel $(AARCH64_BUILD)/scheduler-test/Image --qemu "$(QEMU_AARCH64)"
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py

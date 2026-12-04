@@ -175,7 +175,7 @@ bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *, ui
     const struct kernel_mm_copy_source_page *, unsigned count);
 #endif
 
-#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
+#if defined(__riscv) || BOAROS_MAX_CPUS == 1
 #define KERNEL_MM_COPY_READY_PAGES 16U
 #endif
 #if defined(__riscv)

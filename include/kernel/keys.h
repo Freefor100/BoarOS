@@ -15,7 +15,7 @@ enum kernel_key_quota {
 unsigned kernel_keys_quota_get(enum kernel_key_quota quota);
 int kernel_keys_quota_set(enum kernel_key_quota quota, unsigned limit);
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
 void kernel_keys_credentials_get(struct kernel_credentials *);
 void kernel_keys_credentials_put(const struct kernel_credentials *);
 void kernel_keys_credentials_fork(struct kernel_credentials *, int thread);

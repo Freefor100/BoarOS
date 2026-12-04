@@ -1,4 +1,5 @@
 #include <arch/aarch64/mmu.h>
+#include <arch/bus.h>
 #include <kernel/irq.h>
 #include <kernel/mm_leaf.h>
 #include <kernel/page.h>
@@ -53,6 +54,15 @@ static struct kernel_raw_lock kernel_window_lock = {
 static uint64_t *table_address(uint64_t descriptor)
 {
     return aarch64_direct_pointer(descriptor & PTE_ADDRESS_MASK);
+}
+
+int arch_dma_image_address(uint64_t address, uint64_t size, uint64_t *physical)
+{
+    uint64_t end = (uintptr_t)__kernel_end;
+    if (!physical || !size || address < (uintptr_t)__kernel_start || address >= end ||
+        size > end - address) return 0;
+    *physical = aarch64_direct_physical((void *)(uintptr_t)address);
+    return 1;
 }
 
 static void release_page(struct physical_page_allocator *allocator, uint64_t address)

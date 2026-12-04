@@ -22,3 +22,4 @@ endef
 
 $(eval $(call vdso_build,$(BUILD_DIR),$(CC),$(ARCH_FLAGS),12,$(RV_VDSO_LD),4096,riscv))
 $(eval $(call vdso_build,$(LA_BUILD),$(LA_CC),$(LA_FLAGS),14,$(LA_VDSO_LD),16384,loongarch))
+$(eval $(call vdso_build,$(AARCH64_BUILD),$(AARCH64_CC),$(AARCH64_ARCH_FLAGS),12,$(AARCH64_LD),4096,aarch64))

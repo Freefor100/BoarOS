@@ -32,3 +32,15 @@ aarch64_kernel_context_start:
     blr     x19
     brk     #0
     .size aarch64_kernel_context_start, . - aarch64_kernel_context_start
+
+    .section .text.aarch64_scheduler_kernel_start, "ax", %progbits
+    .global aarch64_scheduler_kernel_start
+    .type aarch64_scheduler_kernel_start, %function
+aarch64_scheduler_kernel_start:
+    bl      kernel_scheduler_switch_finish
+    msr     daifclr, #2
+    mov     x0, x20
+    blr     x19
+    msr     daifset, #3
+    b       kernel_thread_exit
+    .size aarch64_scheduler_kernel_start, . - aarch64_scheduler_kernel_start

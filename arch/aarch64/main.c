@@ -4,6 +4,10 @@
 #include <kernel/console.h>
 #include <kernel/cpu.h>
 #include <kernel/physical_page.h>
+#if defined(BOAROS_AARCH64_SCHED_TEST)
+#include <kernel/scheduler.h>
+int aarch64_test_scheduler(struct physical_page_allocator *, uint32_t frequency);
+#endif
 #include <platform/aarch64_virt.h>
 
 extern unsigned char __kernel_image_start[], __kernel_end[];
@@ -11,7 +15,9 @@ extern unsigned char __kernel_image_start[], __kernel_end[];
 int aarch64_test_user(struct physical_page_allocator *);
 #endif
 
+#if !defined(BOAROS_AARCH64_SCHED_TEST)
 static struct kernel_cpu boot_cpu;
+#endif
 static struct dtb_boot_info boot_info;
 static struct boot_memory_layout boot_layout;
 static struct physical_page_allocator page_allocator;
@@ -67,8 +73,12 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     uint64_t affinity, timer_frequency;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timer_frequency));
+#if defined(BOAROS_AARCH64_SCHED_TEST)
+    kernel_cpu_boot_initialize(affinity);
+#else
     kernel_cpu_initialize(&boot_cpu, affinity, 0);
     arch_current_cpu_set(&boot_cpu);
+#endif
     if (!timer_frequency) boot_fail("counter frequency", 0);
 
     const void *dtb = aarch64_direct_pointer(dtb_address);
@@ -100,6 +110,10 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     __asm__ volatile("mrs %0, cpacr_el1" : "=r"(coprocessor_access));
     coprocessor_access |= UINT64_C(3) << 20;
     __asm__ volatile("msr cpacr_el1, %0\n\tisb" :: "r"(coprocessor_access) : "memory");
+    uint64_t counter_access;
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(counter_access));
+    counter_access |= 1U; /* EL0PCTEN allows the vDSO to read the physical counter. */
+    __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(counter_access) : "memory");
 
     aarch64_virt_puts("AArch64 boot memory ready: MMU on, counter Hz=");
     print_hex(timer_frequency);
@@ -109,6 +123,11 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     aarch64_virt_puts("AArch64 physical timer interrupt received\n");
 #ifdef BOAROS_AARCH64_USER_TEST
     if (!aarch64_test_user(&page_allocator)) boot_fail("user execution", 0);
+#endif
+#ifdef BOAROS_AARCH64_SCHED_TEST
+    int scheduler_status = aarch64_test_scheduler(&page_allocator, timer_frequency);
+    if (scheduler_status) boot_fail("scheduler", scheduler_status);
+    aarch64_virt_puts("AArch64 common scheduler, demand paging and MM fork passed\n");
 #endif
     halt();
 }

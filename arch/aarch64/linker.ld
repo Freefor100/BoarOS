@@ -37,6 +37,7 @@ SECTIONS
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
         __bss_end = .;
+        __boot_stack_bottom = .;
         . += 16384;
         __boot_stack_top = .;
     } :data

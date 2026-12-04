@@ -629,10 +629,13 @@ $(BUILD_DIR)/generated/link-config: force-cost-config Makefile
 NET_IPV4 ?= 0x0a4d0002
 NET_NETMASK ?= 0xffffff00
 force-net-config:
-$(BUILD_DIR)/generated/net-config.h: force-net-config
-	@mkdir -p $(dir $@)
-	@printf '#define BOAROS_NET_IPV4 %sU\n#define BOAROS_NET_NETMASK %sU\n' '$(NET_IPV4)' '$(NET_NETMASK)' > $@.tmp
-	@cmp -s $@ $@.tmp && rm $@.tmp || mv $@.tmp $@
+define build_net_config
+$(1)/generated/net-config.h: force-net-config
+	@mkdir -p $$(dir $$@)
+	@printf '#define BOAROS_NET_IPV4 %sU\n#define BOAROS_NET_NETMASK %sU\n' '$(NET_IPV4)' '$(NET_NETMASK)' > $$@.tmp
+	@cmp -s $$@ $$@.tmp && rm $$@.tmp || mv $$@.tmp $$@
+endef
+$(eval $(call build_net_config,$(BUILD_DIR)))
 $(BUILD_DIR)/net/ethernet.o: $(BUILD_DIR)/generated/net-config.h
 $(BUILD_DIR)/net/ethernet.o: CPPFLAGS += -I$(BUILD_DIR)/generated
 

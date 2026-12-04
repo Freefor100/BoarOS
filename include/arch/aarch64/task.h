@@ -1,0 +1,51 @@
+#ifndef BOAROS_ARCH_AARCH64_TASK_H
+#define BOAROS_ARCH_AARCH64_TASK_H
+
+#include <arch/aarch64/mmu.h>
+#include <arch/aarch64/switch.h>
+#include <arch/aarch64/user.h>
+
+#define ARCH_KERNEL_STACK_WINDOW_BASE AARCH64_KERNEL_STACK_WINDOW_BASE
+#define ARCH_KERNEL_STACK_WINDOW_SIZE AARCH64_KERNEL_STACK_WINDOW_SIZE
+#define ARCH_KERNEL_STACK_SLOT_SIZE AARCH64_KERNEL_STACK_SLOT_SIZE
+#define ARCH_TRAP_FRAME_SIZE 832
+#define ARCH_DIRECT_MAP_STATUS_OK 0
+
+struct arch_fpu_state { struct aarch64_fpsimd_state *image; };
+
+struct arch_thread_state {
+    uintptr_t kernel_sp, user_sp;
+    uint64_t user_mode, page_root;
+};
+
+struct arch_trap_frame {
+    struct aarch64_user_frame user;
+    uintptr_t task;
+    /* Only user tasks reserve this space on their owned kernel stack. */
+    struct aarch64_fpsimd_state fpsimd;
+} __attribute__((aligned(16)));
+
+_Static_assert(sizeof(struct arch_trap_frame) == ARCH_TRAP_FRAME_SIZE, "AArch64 task trap frame");
+
+enum arch_context_status { ARCH_CONTEXT_STATUS_OK, ARCH_CONTEXT_STATUS_INVALID_ARGUMENT };
+
+enum arch_context_status arch_context_init(struct arch_switch_context *, uintptr_t stack,
+    void (*entry)(void *), void *argument, void *task);
+enum arch_context_status arch_context_init_user(struct arch_switch_context *, uintptr_t frame, void *task);
+void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *next);
+void arch_process_prepare_initial(struct kernel_task *, uintptr_t entry, uintptr_t stack, uintptr_t tls);
+void arch_process_prepare_exec(struct kernel_task *, uintptr_t entry, uintptr_t stack, uintptr_t tls);
+enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *, struct kernel_task *,
+    const struct arch_trap_frame *, uint64_t stack, int set_tls, uint64_t tls);
+int arch_direct_map_va_to_pa(uint64_t address, uint64_t size, uint64_t *physical);
+
+static inline uint64_t arch_thread_mm(const struct arch_thread_state *thread)
+{ return thread->page_root; }
+static inline void arch_thread_set_mm(struct arch_thread_state *thread, uint64_t root)
+{ thread->page_root = root; }
+static inline uintptr_t arch_frame_pc(const struct arch_trap_frame *frame)
+{ return frame->user.pc; }
+static inline uintptr_t arch_frame_task(const struct arch_trap_frame *frame)
+{ return frame->task; }
+
+#endif

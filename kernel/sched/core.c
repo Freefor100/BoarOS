@@ -80,12 +80,17 @@ void kernel_cpu_secondary_attach(struct kernel_cpu *cpu, uintptr_t low, uintptr_
 }
 #endif
 
+#ifdef ARCH_TASK_CPU_OFFSET
 _Static_assert(offsetof(struct kernel_task, cpu) == ARCH_TASK_CPU_OFFSET,
                "current CPU lookup must preserve the architecture prefix");
+#endif
 void kernel_cpu_boot_initialize(uint64_t hardware_id)
 {
     kernel_cpu_initialize(&boot_cpu, hardware_id, &bootstrap_task.io_context);
     bootstrap_task.cpu = &boot_cpu;
+#if defined(BOAROS_ARCH_AARCH64)
+    arch_current_cpu_set(&boot_cpu);
+#endif
     arch_current_thread_set(&bootstrap_task);
     kernel_wait_domain_init();
     kernel_futex_init();

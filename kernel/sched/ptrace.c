@@ -227,6 +227,8 @@ static void syscall_stop(struct kernel_task *t,unsigned op,struct arch_trap_fram
         if (op==1) {
 #if defined(BOAROS_ARCH_LOONGARCH)
             s->original_arg=frame->regs[4];
+#elif defined(BOAROS_ARCH_AARCH64)
+            s->original_arg=frame->user.x[0];
 #else
             s->original_arg=frame->a0;
 #endif
@@ -238,6 +240,8 @@ static void syscall_stop(struct kernel_task *t,unsigned op,struct arch_trap_fram
 #if defined(BOAROS_ARCH_LOONGARCH)
         original_nr=frame->regs[11];
         frame->era+=4;
+#elif defined(BOAROS_ARCH_AARCH64)
+        original_nr=frame->user.x[8];
 #else
         original_nr=frame->a7;
         frame->sepc+=4;
@@ -250,6 +254,9 @@ static void syscall_stop(struct kernel_task *t,unsigned op,struct arch_trap_fram
         kernel_signal_retire_replaced_restart(t,original_nr,frame->regs[11]);
         frame->era-=4;
         frame->regs[4]=t->ptrace->original_arg;
+#elif defined(BOAROS_ARCH_AARCH64)
+        kernel_signal_retire_replaced_restart(t,original_nr,frame->user.x[8]);
+        frame->user.x[0]=t->ptrace->original_arg;
 #else
         kernel_signal_retire_replaced_restart(t,original_nr,frame->a7);
         frame->sepc-=4;
@@ -267,6 +274,8 @@ int kernel_ptrace_seccomp(struct kernel_task *t,struct kernel_syscall_request *r
 #if defined(BOAROS_ARCH_LOONGARCH)
     frame->era+=4;
     frame->regs[4]=(uint64_t)-KERNEL_ENOSYS;
+#elif defined(BOAROS_ARCH_AARCH64)
+    frame->user.x[0]=(uint64_t)-KERNEL_ENOSYS;
 #else
     frame->sepc+=4;
     frame->a0=(uint64_t)-KERNEL_ENOSYS;
@@ -285,6 +294,8 @@ int kernel_ptrace_seccomp(struct kernel_task *t,struct kernel_syscall_request *r
 #if defined(BOAROS_ARCH_LOONGARCH)
     frame->era-=4;
     if ((int32_t)request->number>=0) frame->regs[4]=request->arguments[0];
+#elif defined(BOAROS_ARCH_AARCH64)
+    if ((int32_t)request->number>=0) frame->user.x[0]=request->arguments[0];
 #else
     frame->sepc-=4;
     if ((int32_t)request->number>=0) frame->a0=request->arguments[0];

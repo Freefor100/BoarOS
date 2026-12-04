@@ -5,6 +5,8 @@
 #include <kernel/mm_backend.h>
 #if defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/task.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/task.h>
 #else
 #include <arch/riscv/fpu.h>
 #include <arch/riscv/thread.h>

@@ -1,0 +1,92 @@
+#include <arch/task.h>
+#include <kernel/cpu.h>
+#include <kernel/irq.h>
+#include <kernel/task_state.h>
+
+void aarch64_scheduler_kernel_start(void);
+void aarch64_scheduler_user_start(void);
+void aarch64_fpsimd_save(struct aarch64_fpsimd_state *);
+void aarch64_fpsimd_restore(const struct aarch64_fpsimd_state *);
+
+enum arch_context_status arch_context_init(struct arch_switch_context *context, uintptr_t stack,
+    void (*entry)(void *), void *argument, void *task)
+{
+    if (!context || !stack || (stack & 15) || !entry || !task)
+        return ARCH_CONTEXT_STATUS_INVALID_ARGUMENT;
+    *context = (struct arch_switch_context){
+        .sp = stack, .lr = (uintptr_t)aarch64_scheduler_kernel_start, .tp = (uintptr_t)task,
+        .x19_x29 = {(uintptr_t)entry, (uintptr_t)argument},
+    };
+    return ARCH_CONTEXT_STATUS_OK;
+}
+
+enum arch_context_status arch_context_init_user(struct arch_switch_context *context,
+                                                uintptr_t frame, void *task)
+{
+    if (!context || !frame || (frame & 15) || !task) return ARCH_CONTEXT_STATUS_INVALID_ARGUMENT;
+    *context = (struct arch_switch_context){
+        .sp = frame, .lr = (uintptr_t)aarch64_scheduler_user_start, .tp = (uintptr_t)task,
+    };
+    return ARCH_CONTEXT_STATUS_OK;
+}
+
+void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *next)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (previous && previous->image && cpu->fpsimd_owner == previous->image)
+        aarch64_fpsimd_save(previous->image);
+    if (next->image) aarch64_fpsimd_restore(next->image);
+    cpu->fpsimd_owner = next->image;
+}
+
+static struct arch_trap_frame *task_frame(struct kernel_task *task)
+{
+    return (void *)(task->stack_high - ARCH_TRAP_FRAME_SIZE);
+}
+
+void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uintptr_t stack, uintptr_t tls)
+{
+    struct arch_trap_frame *frame = task_frame(task);
+    *frame = (struct arch_trap_frame){
+        .user = {.pc = entry, .sp = stack, .tls = tls},
+        .task = (uintptr_t)task,
+    };
+    task->fpu.image = &frame->fpsimd;
+}
+
+void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintptr_t stack, uintptr_t tls)
+{
+    aarch64_user_forget_fpsimd(task->fpu.image);
+    arch_process_prepare_initial(task, entry, stack, tls);
+}
+
+enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *child,
+    struct kernel_task *parent, const struct arch_trap_frame *original,
+    uint64_t stack, int set_tls, uint64_t tls)
+{
+    struct arch_trap_frame *frame = task_frame(child);
+    if ((uintptr_t)frame < child->stack_low) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (parent->fpu.image && kernel_cpu_current()->fpsimd_owner == parent->fpu.image)
+            aarch64_fpsimd_save(parent->fpu.image);
+        *frame = *original;
+    }
+    child->fpu.image = &frame->fpsimd;
+    frame->task = (uintptr_t)child;
+    frame->user.x[0] = 0;
+    frame->user.esr = frame->user.far = 0;
+    child->clone_arg0 = original->user.x[0];
+    if (stack) frame->user.sp = stack;
+    if (set_tls) frame->user.tls = tls;
+    return arch_context_init_user(&child->context, (uintptr_t)frame, child) == ARCH_CONTEXT_STATUS_OK ?
+        KERNEL_SCHEDULER_STATUS_OK : KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+}
+
+int arch_direct_map_va_to_pa(uint64_t address, uint64_t size, uint64_t *physical)
+{
+    if (!physical || !size || address < AARCH64_DIRECT_BASE || address >= AARCH64_KERNEL_STACK_WINDOW_BASE ||
+        size > AARCH64_KERNEL_STACK_WINDOW_BASE - address) return 1;
+    *physical = address - AARCH64_DIRECT_BASE;
+    return ARCH_DIRECT_MAP_STATUS_OK;
+}
