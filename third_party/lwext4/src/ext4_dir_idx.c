@@ -782,50 +782,62 @@ static int ext4_dir_dx_next_block(struct ext4_inode_ref *inode_ref,
 	return ENOENT;
 }
 
+static int ext4_dir_dx_read_path(struct ext4_inode_ref *inode, size_t name_len,
+    const char *name, struct ext4_hash_info *hinfo, struct ext4_dir_idx_block *path,
+    struct ext4_dir_idx_block **leaf)
+{
+    struct ext4_fs *fs = inode->fs;
+    ext4_fsblk_t root_address;
+    int result = ext4_fs_get_inode_dblk_idx(inode, 0, &root_address, false);
+    if (result) return result;
+    struct ext4_block root;
+    result = ext4_block_get(fs->bdev, &root, root_address);
+    if (result) return result;
+    path[0].b = root;
+    *leaf = path;
+    if (!ext4_dir_dx_block_verify(inode, &root)) return EUCLEAN;
+    if (ext4_dir_hinfo_init(hinfo, &root, &fs->sb, name_len, name))
+        return EXT4_ERR_BAD_DX_DIR;
+    return ext4_dir_dx_get_leaf(hinfo, inode, &root, leaf, path, false);
+}
+
+static int ext4_dir_dx_put_path(struct ext4_fs *fs, struct ext4_dir_idx_block *path,
+    struct ext4_dir_idx_block *leaf, int result)
+{
+    if (leaf) for (; path <= leaf; path++) {
+        int release = ext4_block_set(fs->bdev, &path->b);
+        if (!result) result = release;
+    }
+    return result;
+}
+
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+int ext4_dir_dx_insert_checked(struct ext4_inode_ref *parent,
+    struct ext4_inode_ref *child, const char *name, uint32_t name_len,
+    struct jbd_trans *trans)
+{
+    struct ext4_hash_info hinfo;
+    struct ext4_dir_idx_block path[2], *leaf = NULL;
+    int result = ext4_dir_dx_read_path(parent, name_len, name, &hinfo, path, &leaf);
+    ext4_fsblk_t address;
+    if (!result) result = ext4_fs_get_inode_dblk_idx(parent,
+        ext4_dir_dx_entry_get_block(leaf->position), &address, false);
+    result = ext4_dir_dx_put_path(parent->fs, path, leaf, result);
+    if (result) return result;
+    return ext4_dir_insert_checked_leaf(parent, address, child, name, name_len, trans);
+}
+#endif
+
 int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 			   struct ext4_inode_ref *inode_ref, size_t name_len,
 			   const char *name, bool write)
 {
-	/* Load direct block 0 (index root) */
-	ext4_fsblk_t root_block_addr;
-	int rc2;
-	int rc;
-	rc = ext4_fs_get_inode_dblk_idx(inode_ref,  0, &root_block_addr, false);
-	if (rc != EOK)
-		return rc;
-
-	struct ext4_fs *fs = inode_ref->fs;
-
-	struct ext4_block root_block;
-	rc = ext4_block_get(fs->bdev, &root_block, root_block_addr);
-	if (rc != EOK)
-		return rc;
-
-	if (!ext4_dir_dx_block_verify(inode_ref, &root_block)) {
-		ext4_block_set(fs->bdev, &root_block);
-		return EUCLEAN;
-	}
-
-	/* Initialize hash info (compute hash value) */
-	struct ext4_hash_info hinfo;
-	rc = ext4_dir_hinfo_init(&hinfo, &root_block, &fs->sb, name_len, name);
-	if (rc != EOK) {
-		ext4_block_set(fs->bdev, &root_block);
-		return EXT4_ERR_BAD_DX_DIR;
-	}
-
-	/*
-	 * Hardcoded number 2 means maximum height of index tree,
-	 * specified in the Linux driver.
-	 */
-	struct ext4_dir_idx_block dx_blocks[2];
-	struct ext4_dir_idx_block *dx_block;
-	struct ext4_dir_idx_block *tmp;
-
-	rc = ext4_dir_dx_get_leaf(&hinfo, inode_ref, &root_block, &dx_block,
-				  dx_blocks, false);
-	if (rc != EOK)
-		goto cleanup;
+    int rc2;
+    struct ext4_fs *fs = inode_ref->fs;
+    struct ext4_hash_info hinfo;
+    struct ext4_dir_idx_block dx_blocks[2], *dx_block = NULL;
+    int rc = ext4_dir_dx_read_path(inode_ref, name_len, name, &hinfo, dx_blocks, &dx_block);
+    if (rc) goto cleanup;
 
 	do {
 		/* Load leaf block */
@@ -873,17 +885,7 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 	rc = ENOENT;
 
 cleanup:
-	/* The whole path must be released (preventing memory leak) */
-	tmp = dx_blocks;
-
-	while (tmp <= dx_block) {
-		rc2 = ext4_block_set(fs->bdev, &tmp->b);
-		if (rc == EOK && rc2 != EOK)
-			rc = rc2;
-		++tmp;
-	}
-
-	return rc;
+    return ext4_dir_dx_put_path(fs, dx_blocks, dx_block, rc);
 }
 
 /**@brief  Compare function used to pass in quicksort implementation.

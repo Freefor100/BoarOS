@@ -736,6 +736,11 @@ struct vfs_walk_stat {
     struct kernel_vfs_statx_extra *extra;
 };
 
+struct vfs_walk_readlink {
+    char *buffer;
+    size_t size, *count;
+};
+
 static void statx_mount_info(struct kernel_vfs_mount *mount,
     struct kernel_vfs_stat *stat,struct kernel_vfs_statx_extra *extra)
 {
@@ -762,10 +767,12 @@ struct vfs_path_walk {
     struct kernel_vfs_path **pathless_link;
     struct kernel_vfs_path *create_parent;
     const struct vfs_walk_stat *stat;
+    const struct vfs_walk_readlink *readlink;
     uint32_t missing_observed;
     unsigned final_write, resolve;
     bool cached_prefix;
     bool mkdir;
+    bool readlink_terminal;
     uint64_t topology_generation;
 };
 static void path_walk_release(struct vfs_path_walk *walk)
@@ -779,6 +786,18 @@ static void path_walk_release(struct vfs_path_walk *walk)
     walk->service.entered=0;
     walk->mount=NULL;
     walk->directory=NULL;
+}
+
+static int readlink_walk_inode(struct vfs_path_walk *walk, struct kernel_vfs_mount *mount,
+                               uint64_t inode)
+{
+    struct kernel_vfs_instance *instance = mount->private_data;
+    const struct vfs_walk_readlink *link = walk->readlink;
+    kernel_lock_scope_release(&walk->guard);
+    kernel_lock_scope_release(&walk->mutation);
+    int result = instance->ops->readlink_inode(instance, inode, link->buffer, link->size, link->count);
+    if (!result) clear_mount_expiry(mount);
+    return result;
 }
 static int sync_directory_change(struct vfs_path_walk *walk, struct kernel_vfs_mount *mount)
 {
@@ -3357,6 +3376,14 @@ static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_d
         if (retired) dentry_release(&retired);
     }
     if (!entry) {
+        if (walk && walk->readlink && walk->readlink_terminal &&
+            instance->ops->readlink_inode && (mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFLNK &&
+            !__atomic_load_n(&mount->paths_closing, __ATOMIC_ACQUIRE)) {
+            /* Lookup established the name and found no published mountpoint.
+             * The walk keeps the mount alive while the generated link reads
+             * its live target outside the directory qualification. */
+            return readlink_walk_inode(walk, mount, inode);
+        }
         if (stat_leaf) {
             result=instance->ops->stat_inode(mount,directory,inode,stat_node,
                 node_publications,query->stat);
@@ -3552,12 +3579,38 @@ static int resolve_object(struct kernel_vfs_path *start,
         end = cursor;
         component_length = end - begin;
         suffix = end<length;
+        walk->readlink_terminal = !suffix;
         while (cursor<length && pending[cursor] == '/') cursor++;
         trailing_only = cursor==length;
         result=path_walk_select_mode(walk,current,
             walk->final_write && (!suffix || trailing_only),
             current==&components[0] || current==&components[1]);
         if (result) goto Finish;
+        if (walk->readlink && suffix && !trailing_only &&
+            current->dentry == current->file.mount->root_dentry) {
+            struct kernel_vfs_mount *mount = current->file.mount;
+            struct kernel_vfs_instance *instance = mount->private_data;
+            if (instance->ops->lookup_readlink) {
+                bool unobstructed;
+                {
+                    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+                    unobstructed = !mount->child_mounts && !mount->nosymfollow;
+                }
+                if (unobstructed) {
+                    struct kernel_vfs_node *directory = current->file.private_data;
+                    uint64_t inode;
+                    result = inode_permission(directory, KERNEL_VFS_MAY_EXEC, 1, false);
+                    if (result) goto Finish;
+                    result = instance->ops->lookup_readlink(instance, directory->inode,
+                        pending + begin, length - begin, &inode);
+                    if (result != -KERNEL_ENOTSUP) {
+                        if (!result) result = readlink_walk_inode(walk, mount, inode);
+                        goto Finish;
+                    }
+                    result = 0;
+                }
+            }
+        }
         /* open(O_CREAT)拒绝最后的斜杠；此前父路径的错误仍先返回。 */
         if (suffix && trailing_only && follow_trailing_final==VFS_TRAILING_CREATE) {
             result=-KERNEL_EISDIR;
@@ -4484,6 +4537,22 @@ int kernel_vfs_fanotify_open(struct kernel_vfs_path **owner, bool take_path,
     struct kernel_vfs_node *node = path->file.private_data;
     struct kernel_vfs_mount *mount = path->file.mount;
     struct kernel_vfs_instance *instance = node->instance;
+#if BOAROS_MAX_CPUS == 1
+    if (take_path && !path->transient && (path->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG &&
+        instance->ops->owns_dentry_names && instance->ops->access_cached) {
+        KERNEL_IRQ_SCOPE(irq);
+        if (!kernel_rwlock_busy_locked(&instance->namespace_lock.lock, 1) &&
+            !kernel_rwlock_busy_locked(&node->io_lock, 1)) {
+            int error = path_open_locked(path, file, owner, true);
+            if (!error) {
+                file->notify_suppressed = 1;
+                *vfs_closed = 0;
+                clear_mount_expiry(mount);
+            }
+            return error;
+        }
+    }
+#endif
     KERNEL_SERVICE_SCOPE_IF(service, kernel_vfs_namespace_requires_cpu0(mount));
     KERNEL_LOCK_SCOPE(namespace_guard);
     namespace_node_lock(node, &namespace_guard, 0);
@@ -5495,7 +5564,7 @@ bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *file, str
     const struct kernel_vfs_backend *ops = instance->ops;
     const struct kernel_vfs_instance *mount_instance = mount->private_data;
     uint64_t state_bad = (uint64_t)(ops->copy_up != NULL) |
-                         (uint64_t)(ops->write_resident_ready == NULL) |
+                         (uint64_t)(ops->prepare_resident_write == NULL) |
                          (uint64_t)(mount_instance == NULL) |
                          (uint64_t)(mount->read_only != 0) |
                          (uint64_t)(kernel_rwlock_busy_locked(&node->write_operation.lock, 1) != 0) |
@@ -5511,8 +5580,6 @@ bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *file, str
     if (__builtin_expect(mount_limit_bad != 0U, 0)) return false;
     if (__builtin_expect(fsize_limit != UINT64_MAX, 0) &&
         (offset >= fsize_limit || count > fsize_limit - offset))
-        return false;
-    if (__builtin_expect(!ops->write_resident_ready(node, offset, count), 0))
         return false;
     if (__builtin_expect(!kernel_page_cache_try_write_resident_user_irqs_off(instance->page_cache, node, offset,
             mm, user_buffer, count, notify_dirty_out), 0))
@@ -6542,9 +6609,16 @@ int kernel_vfs_readlink_at(struct kernel_vfs_path *start,
     struct kernel_vfs_path terminal;
     terminal.references=0;
     struct kernel_vfs_path *resolved = 0;
-    if (!buffer || !bytes_read || !size) return -KERNEL_EINVAL;
-    int result = path_resolve(start,root,path,path ? strlen(path) : 0,0,&resolved,NULL,&terminal,NULL);
-    if (!result) {
+    if (!path || !buffer || !bytes_read || !size) return -KERNEL_EINVAL;
+    const struct vfs_walk_readlink link = {buffer, size, bytes_read};
+    VFS_PATH_WALK(walk,start,root);
+    walk.terminal = &terminal;
+    walk.readlink = &link;
+    walk.cached_prefix = true;
+    int result = resolve_object(start, root, path, strlen(path), 0, 0, 0, VFS_TRAILING_FOLLOW,
+                                &resolved, NULL, &walk);
+    path_walk_release(&walk);
+    if (!result && resolved) {
         result = kernel_vfs_path_readlink(resolved, buffer, size, bytes_read);
         (void)kernel_vfs_path_release(&resolved);
     }

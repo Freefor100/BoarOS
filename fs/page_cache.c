@@ -4629,9 +4629,11 @@ bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache
     uint64_t address, size_t length, bool *notify_dirty)
 {
     size_t start = offset & BOAROS_PAGE_MASK;
+    bool block_append = BOAROS_PAGE_SIZE > 4096U && length == 4096U &&
+        start && !(start & 4095U) && offset == node->size;
     uint64_t bad_arg = (uint64_t)(cache == NULL) |
                        (uint64_t)(length == 0U) |
-                       (uint64_t)(length > 1024U) |
+                       (uint64_t)(length > 1024U && !block_append) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - start) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK));
     if (__builtin_expect(bad_arg != 0U, 0)) return false;
@@ -4662,6 +4664,10 @@ bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache
 
     const void *bytes = kernel_mm_ready_cache_address(mm, address, KERNEL_MM_READ, entry->physical_address);
     if (__builtin_expect(!bytes, 0)) return false;
+    /* Both pages are ready, so the backend can charge exactly the space
+     * consumed by the immediate copy. */
+    if (__builtin_expect(!node->instance->ops->prepare_resident_write(node, offset, length), 0))
+        return false;
     memmove(entry->data + start, bytes, length);
     bool newly_dirty = dirty_mark_entry(entry, start, start + length, true);
     *notify_dirty = !domain || usage + (newly_dirty ? BOAROS_PAGE_SIZE : 0) >= background_limit(high);
@@ -7399,7 +7405,7 @@ static void cache_background(struct kernel_page_cache *cache)
                 break;
             }
         }
-        cache_yield();
+        writeback_mount_pause();
     }
     uint64_t available=physical_page_available(cache->allocator);
     if (available<r->high) (void)kernel_page_cache_reclaim(cache,r->high-available);

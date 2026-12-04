@@ -249,6 +249,18 @@ static int proc_view_entry(struct kernel_pid *id, kernel_pid_t group,
     return 0;
 }
 
+int kernel_proc_view_self_group(struct kernel_pid_registry *view, kernel_pid_t *canonical,
+    uint64_t *generation)
+{
+    KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+    struct kernel_task *task = kernel_task_current();
+    struct kernel_pid *group = process_identity(task, KERNEL_PID_TGID);
+    if (!kernel_pid_number_in(group, view) ||
+        !kernel_pid_number_in(process_identity(task, KERNEL_PID_TID), view))
+        return -KERNEL_ENOENT;
+    return proc_view_entry(group, 0, 0, 0, canonical, generation);
+}
+
 int kernel_proc_view_lookup(struct kernel_pid_registry *view, kernel_pid_t number,
     kernel_pid_t group, uint64_t group_generation, int thread,
     kernel_pid_t *canonical, uint64_t *generation)

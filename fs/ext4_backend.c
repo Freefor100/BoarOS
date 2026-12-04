@@ -4086,7 +4086,7 @@ static bool ext4_backend_overwrite_mapped(struct kernel_vfs_node *node, uint64_t
 static bool ext4_backend_extend_reserved(struct kernel_vfs_node *node, uint64_t offset, size_t length)
 { return ext4_file_extend_reserved(lwext4_node_file(node), offset, length); }
 #if BOAROS_MAX_CPUS == 1
-static bool ext4_backend_write_resident_ready(struct kernel_vfs_node *node, uint64_t offset, size_t length)
+static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, uint64_t offset, size_t length)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
     struct lwext4_node *ext = (struct lwext4_node *)node;
@@ -4122,6 +4122,12 @@ static bool ext4_backend_write_resident_ready(struct kernel_vfs_node *node, uint
             return false;
     }
     uint64_t current_size = node->size;
+    if (length > 1024U) {
+        /* An incumbent filesystem writer or waiter keeps its qualification. */
+        return offset == current_size && fs->bdev->lg_bsize == 4096U &&
+            !kernel_rwlock_busy_locked(&adapter->backend_lock.serial, 1) &&
+            ext4_file_accept_resident_block(file, offset);
+    }
     if (__builtin_expect((((uint64_t)(offset > current_size) |
                            (uint64_t)(length > current_size - offset)) == 0U), 1)) {
         const struct ext4_delalloc *da = &ext->delalloc;
@@ -4374,7 +4380,7 @@ static void initialize_backend(void)
     ops->overwrite_mapped = ext4_backend_overwrite_mapped;
     ops->extend_reserved = ext4_backend_extend_reserved;
 #if BOAROS_MAX_CPUS == 1
-    ops->write_resident_ready = ext4_backend_write_resident_ready;
+    ops->prepare_resident_write = ext4_backend_prepare_resident_write;
 #endif
     ops->finish_reservation = ext4_backend_finish_reservation;
     ops->finish_full_reservation = ext4_finish_full_reservation;

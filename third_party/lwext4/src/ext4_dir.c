@@ -456,11 +456,6 @@ int ext4_dir_init_child(struct ext4_inode_ref *dir, struct ext4_inode_ref *paren
 	return result ? result : release;
 }
 
-#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
-static int insert_checked_linear_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t lba,
-	struct ext4_inode_ref *child, const char *name, uint32_t name_len, struct jbd_trans *trans);
-#endif
-
 static int directory_parent_write(struct ext4_inode_ref *parent, bool *read_parent)
 {
 	if (!read_parent || !*read_parent) return EOK;
@@ -483,6 +478,14 @@ int ext4_dir_add_entry_with_read_parent(struct ext4_inode_ref *parent, const cha
 	/* Index adding (if allowed) */
 	if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+        if (read_parent && *read_parent &&
+            ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+            r = ext4_dir_dx_insert_checked(parent, child, name, name_len, ext4_current_trans(fs));
+            if (r != ENOSPC && r != ENOTSUP)
+                return r == EXT4_ERR_BAD_DX_DIR ? EUCLEAN : r;
+        }
+#endif
 		r = directory_parent_write(parent, read_parent);
 		if (r) return r;
 		r = ext4_dir_dx_add_entry(parent, child, name, name_len);
@@ -513,7 +516,7 @@ int ext4_dir_add_entry_with_read_parent(struct ext4_inode_ref *parent, const cha
 
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
 		if (checked_write) {
-			r = insert_checked_linear_leaf(parent, fblock, child, name, name_len, trans);
+			r = ext4_dir_insert_checked_leaf(parent, fblock, child, name, name_len, trans);
 			if (r == ENOSPC && !can_promote) continue;
 			if (r != ENOTSUP && r != ENOSPC) return r;
 		}
@@ -818,7 +821,7 @@ static const uint32_t directory_crc_suffix[128] = {
 	0x4362e151U, 0xfe70ba71U,
 };
 
-static int insert_checked_linear_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t lba,
+int ext4_dir_insert_checked_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t lba,
 	struct ext4_inode_ref *child, const char *name, uint32_t name_len, struct jbd_trans *trans)
 {
 	struct ext4_fs *fs = parent->fs;

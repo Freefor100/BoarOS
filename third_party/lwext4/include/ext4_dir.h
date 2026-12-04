@@ -250,10 +250,16 @@ void ext4_dir_write_entry(struct ext4_sblock *sb, struct ext4_dir_en *en,
  */
 int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		       uint32_t name_len, struct ext4_inode_ref *child);
-/* A linear insertion needs only the parent mapping until it grows or
- * promotes the directory. Upgrade the caller's ref before either change. */
+/* An insertion in an existing leaf can borrow the parent read-only.
+ * Directory growth and index changes require a writable parent. */
 int ext4_dir_add_entry_with_read_parent(struct ext4_inode_ref *parent, const char *name,
     uint32_t name_len, struct ext4_inode_ref *child, bool *read_parent);
+
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+struct jbd_trans;
+int ext4_dir_insert_checked_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t block,
+    struct ext4_inode_ref *child, const char *name, uint32_t name_len, struct jbd_trans *trans);
+#endif
 
 /**@brief Find directory entry with passed name.
  * @param result Result structure to be returned if entry found

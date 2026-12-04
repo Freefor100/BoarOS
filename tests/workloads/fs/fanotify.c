@@ -75,6 +75,9 @@ static void legacy(const char *name)
           !memcmp(target, name, length));
     memset(target, '!', sizeof(target));
     CHECK(readlink(fd_path, target, 5) == 5 && !memcmp(target, name, 5) && target[5] == '!');
+    int link = open(fd_path, O_PATH | O_NOFOLLOW);
+    CHECK(link >= 0 && readlinkat(link, "", target, sizeof(target)) == (ssize_t)length &&
+          !memcmp(target, name, length) && !close(link));
     CHECK(read(event.fd, &payload, 1) == 1 && payload == 'A' && !close(event.fd));
     CHECK(readlink(fd_path, target, sizeof(target)) == -1 && errno == ENOENT);
     empty(group);

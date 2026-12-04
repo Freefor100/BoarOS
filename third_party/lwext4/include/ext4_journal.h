@@ -231,6 +231,7 @@ struct jbd_journal {
 	uint32_t alloc_trans_id;
 
 	uint32_t block_size;
+	uint32_t metadata_group_bytes;
 	uint32_t tags_per_descriptor, entries_per_revoke;
 
 	TAILQ_HEAD(jbd_cp_queue, jbd_trans) cp_queue;

@@ -3967,8 +3967,10 @@ bool jbd_journal_checkpoint_ready(const struct jbd_journal *journal)
 	const struct jbd_trans *last = TAILQ_LAST(&journal->cp_queue, jbd_cp_queue);
 	uint32_t end = last->start_iblock + last->alloc_blocks;
 	wrap(&journal->jbd_fs->sb, end);
+	uint32_t batch_bytes = journal->metadata_group_bytes ? journal->metadata_group_bytes :
+	    JBD_CHECKPOINT_BATCH_BYTES;
 	if ((uint64_t)jbd_log_used_blocks(journal, end) * journal->block_size >=
-	    JBD_CHECKPOINT_BATCH_BYTES) return true;
+	    batch_bytes) return true;
 	struct jbd_memory_stats memory;
 	jbd_memory_snapshot(journal->memory, &memory);
     if (memory.used - memory.cached <= memory.limit / 2) return false;
@@ -4471,6 +4473,14 @@ int jbd_journal_group_init(struct jbd_journal *journal, size_t limit)
     if (!journal->log_map || !journal->commit_image || !journal->checkpoint_image) __builtin_trap();
     if (limit && jbd_memory_used(journal) > limit) return ENOMEM;
     jbd_memory_set_limit(journal, limit);
+    /* Metadata-only groups do not pin data pages. Keep their preferred
+     * batch within one eighth of the device log and retention budgets. */
+    uint64_t log_bytes = (uint64_t)(jbd_get32(&journal->jbd_fs->sb, maxlen) - journal->first) *
+        journal->block_size;
+    uint64_t batch = log_bytes / 8;
+    if (limit && batch > limit / 8) batch = limit / 8;
+    if (batch > 1024U * 1024U) batch = 1024U * 1024U;
+    journal->metadata_group_bytes = batch < 256U * 1024U ? 256U * 1024U : (uint32_t)batch;
     journal->grouped = true;
     jbd_memory_set_grouped(journal, true);
     return EOK;

@@ -1086,7 +1086,7 @@ static int ext4_touch_create_parent(struct ext4_mountpoint *mp,
         return EOK;
     }
 
-    /* A regular child in an existing linear leaf touches only these times.
+    /* A regular child in an existing leaf touches only these times.
      * Check and checksum one record without taking a private table image. */
     struct {
         struct ext4_inode inode;
@@ -1666,6 +1666,14 @@ static uint64_t ext4_group_join_deadline(const struct ext4_mountpoint *mp)
 	return deadline;
 }
 
+static bool ext4_group_bytes_due(const struct jbd_journal *journal)
+{
+    const struct jbd_trans *running = journal->running;
+    uint32_t limit = !running->ordered_count && journal->metadata_group_bytes ?
+        journal->metadata_group_bytes : 256U * 1024U;
+    return (uint64_t)running->reserved_logs * journal->block_size >= limit;
+}
+
 __unused
 static bool ext4_group_due(struct ext4_mountpoint *mp, bool force)
 {
@@ -1681,7 +1689,7 @@ static bool ext4_group_due(struct ext4_mountpoint *mp, bool force)
 		!journal->committing && TAILQ_EMPTY(&journal->sealed_queue) &&
 		now >= ext4_group_join_deadline(mp);
 	return force || sync_due ||
-		(uint64_t)running->reserved_logs * journal->block_size >= 256 * 1024 ||
+		ext4_group_bytes_due(journal) ||
 		now >= ext4_group_age_deadline(running);
 }
 
@@ -1694,7 +1702,7 @@ static int ext4_group_freeze(struct ext4_mountpoint *mp, bool force)
     struct jbd_journal *journal = mp->fs.jbd_journal;
     struct jbd_trans *running = journal->running;
     uint64_t now = mp->journal_runtime.now_ns(mp->journal_runtime.context);
-    bool bytes = (uint64_t)running->reserved_logs * journal->block_size >= 256 * 1024;
+    bool bytes = ext4_group_bytes_due(journal);
     bool age = now >= ext4_group_age_deadline(running);
     bool target = journal->seal_target >= running->sequence;
 #endif
@@ -4774,6 +4782,30 @@ bool ext4_file_extend_reserved(const ext4_file *file, uint64_t offset, size_t le
     return chunk && (chunk->accepted & (UINT64_C(1) << (logical & 63)));
 }
 
+#if BOAROS_MAX_CPUS == 1
+bool ext4_file_accept_resident_block(ext4_file *file, uint64_t offset)
+{
+    struct ext4_delalloc *da = file->delalloc;
+    if (!da) return false;
+    uint64_t logical = offset >> 12;
+    struct ext4_delalloc_chunk *chunk = delalloc_find(da, logical >> 6);
+    if (!chunk) return false;
+    uint64_t bit = UINT64_C(1) << (logical & 63);
+    if (chunk->accepted & bit) return true;
+    if (!(chunk->known_holes & bit) && !da->fresh_extent) return false;
+    if (!(chunk->mask & bit)) {
+        struct ext4_fs *fs = &file->mp->fs;
+        if (unreserved_blocks(fs) < 1U + EXT4_EXTENT_MAX_DEPTH) return false;
+        fs->delayed_blocks++;
+        fs->delayed_extent_blocks += EXT4_EXTENT_MAX_DEPTH;
+        __atomic_fetch_add(&da->blocks, 1, __ATOMIC_RELAXED);
+        chunk->mask |= bit;
+    }
+    chunk->accepted |= bit;
+    return true;
+}
+#endif
+
 int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t *ready,
     struct file_write_reservation *ticket)
 {
@@ -6460,7 +6492,10 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
         kernel_io_context_current()->defer_range_data;
 	bool prewrite_fresh = file->mp->journal_runtime.prewrite_fresh;
 #if BOAROS_MAX_CPUS == 1
-	prewrite_fresh = prewrite_fresh || blocks >= (128U * 1024U) / block_size;
+	/* A writeback window can be shorter than the device batch when it
+	 * reaches a dirty-prefix boundary. Submit these fresh extents before
+	 * publication as well, so their pages do not force an aged commit. */
+	prewrite_fresh = prewrite_fresh || blocks >= (64U * 1024U) / block_size;
 #endif
 	bool prewrite = prewrite_fresh && !kernel_io_context_current()->defer_range_data &&
 	    journal && journal->grouped && outer &&
