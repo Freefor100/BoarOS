@@ -81,8 +81,9 @@ int arch_rtc_set_time(uint64_t ns, unsigned year, unsigned month, unsigned day,
 }
 
 enum {
-    GICD_CONTROL = 0x000, GICD_ENABLE_SET = 0x100, GICD_ENABLE_CLEAR = 0x180,
-    GICD_PENDING_CLEAR = 0x280, GICD_PRIORITY = 0x400,
+    GICD_CONTROL = 0x000, GICD_TYPE = 0x004, GICD_ENABLE_SET = 0x100, GICD_ENABLE_CLEAR = 0x180,
+    GICD_PENDING_CLEAR = 0x280, GICD_PRIORITY = 0x400, GICD_TARGETS = 0x800,
+    GICD_CONFIGURATION = 0xc00,
     GICC_CONTROL = 0x00, GICC_PRIORITY_MASK = 0x04,
     GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10, GICC_RUNNING_PRIORITY = 0x14,
     PHYSICAL_TIMER_IRQ = 30, GIC_SPURIOUS_FIRST = 1020,
@@ -93,9 +94,14 @@ static volatile uint32_t *const cpu_interface = (volatile uint32_t *)(AARCH64_DI
 static unsigned timer_interrupts;
 static int timer_ready;
 static uint64_t tick_period, tick_deadline, programmed_deadline;
+static struct virtio_irq_binding {
+    void (*handler)(void *);
+    void *owner;
+} virtio_irqs[AARCH64_VIRT_VIRTIO_SLOTS];
 
-#if defined(BOAROS_AARCH64_SCHED_TEST)
+#if defined(BOAROS_AARCH64_SCHEDULER)
 void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user);
+void aarch64_dispatch_device_irq(void);
 #endif
 
 int arch_external_interrupt_active(void)
@@ -118,6 +124,44 @@ void aarch64_virt_irq_init(void)
     cpu_interface[GICC_CONTROL / 4] = 1;
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
     timer_ready = 1;
+}
+
+int aarch64_virt_register_virtio_irq(uint32_t source, void (*handler)(void *), void *owner)
+{
+    const unsigned slot = source - AARCH64_VIRT_VIRTIO_IRQ_BASE;
+    if (!timer_ready || !handler || !owner || slot >= AARCH64_VIRT_VIRTIO_SLOTS) return 0;
+    unsigned implemented = ((distributor[GICD_TYPE / 4] & 31U) + 1) * 32;
+    if (source >= implemented) return 0;
+    KERNEL_IRQ_SCOPE(irq);
+    if (virtio_irqs[slot].handler) return 0;
+    uint32_t bit = UINT32_C(1) << (source % 32);
+    distributor[GICD_ENABLE_CLEAR / 4 + source / 32] = bit;
+    distributor[GICD_PENDING_CLEAR / 4 + source / 32] = bit;
+    volatile uint8_t *bytes = (volatile uint8_t *)distributor;
+    bytes[GICD_PRIORITY + source] = 0x80;
+    bytes[GICD_TARGETS + source] = bytes[GICD_TARGETS]; /* This single CPU's target mask. */
+    unsigned shift = 2 * (source % 16);
+    unsigned config = GICD_CONFIGURATION / 4 + source / 16;
+    /* The QEMU virt transports declare rising-edge SPIs. */
+    distributor[config] = (distributor[config] & ~(3U << shift)) | (2U << shift);
+    virtio_irqs[slot] = (struct virtio_irq_binding){handler, owner};
+    __asm__ volatile("dsb sy" ::: "memory");
+    distributor[GICD_ENABLE_SET / 4 + source / 32] = bit;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 1;
+}
+
+void aarch64_virt_unregister_virtio_irq(uint32_t source, void *owner)
+{
+    const unsigned slot = source - AARCH64_VIRT_VIRTIO_IRQ_BASE;
+    KERNEL_IRQ_SCOPE(irq);
+    if (slot >= AARCH64_VIRT_VIRTIO_SLOTS || !owner || virtio_irqs[slot].owner != owner)
+        __builtin_trap();
+    uint32_t bit = UINT32_C(1) << (source % 32);
+    distributor[GICD_ENABLE_CLEAR / 4 + source / 32] = bit;
+    distributor[GICD_PENDING_CLEAR / 4 + source / 32] = bit;
+    __asm__ volatile("dsb sy" ::: "memory");
+    virtio_irqs[slot] = (struct virtio_irq_binding){0};
 }
 
 static int deadline_reached(uint64_t now, uint64_t deadline)
@@ -147,6 +191,8 @@ void aarch64_virt_handle_irq(int from_user)
     if (source >= GIC_SPURIOUS_FIRST) return;
     uint64_t now = 0, elapsed = 0;
     int scheduler_due = 0;
+    const unsigned slot = source - AARCH64_VIRT_VIRTIO_IRQ_BASE;
+    int device_handled = slot < AARCH64_VIRT_VIRTIO_SLOTS && virtio_irqs[slot].handler;
     if (source == PHYSICAL_TIMER_IRQ) {
         struct kernel_cpu *cpu = kernel_cpu_current();
         now = arch_time_read_ordered();
@@ -160,14 +206,20 @@ void aarch64_virt_handle_irq(int from_user)
         program_next_timer(cpu->timer_deadline);
         __atomic_fetch_add(&timer_interrupts, 1U, __ATOMIC_RELAXED);
         kernel_cpu_interrupt_handled();
+    } else if (device_handled) {
+        kernel_cpu_interrupt_handled();
+        virtio_irqs[slot].handler(virtio_irqs[slot].owner);
     }
     __asm__ volatile("dsb sy" ::: "memory");
     cpu_interface[GICC_END / 4] = acknowledged;
-#if defined(BOAROS_AARCH64_SCHED_TEST)
+#if defined(BOAROS_AARCH64_SCHEDULER)
     if (tick_period && (elapsed || scheduler_due)) {
         /* The run queue may select a different stack. Finish the GIC first. */
         __asm__ volatile("dsb sy" ::: "memory");
         aarch64_dispatch_timer(now, elapsed, from_user);
+    } else if (tick_period && device_handled) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        aarch64_dispatch_device_irq();
     }
 #else
     (void)from_user;

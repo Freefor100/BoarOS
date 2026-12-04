@@ -5,6 +5,7 @@ AARCH64_LD := $(AARCH64_CROSS_COMPILE)ld
 AARCH64_BUILD ?= build/aarch64
 AARCH64_USER_TEST ?= 0
 AARCH64_SCHED_TEST ?= 0
+AARCH64_BLOCK_TEST ?= 0
 QEMU_AARCH64 ?= qemu-system-aarch64
 
 AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 -DBOAROS_MAX_CPUS=1
@@ -30,19 +31,34 @@ $(AARCH64_BUILD)/tests/aarch64/user_blob.o: tests/aarch64/user_blob.S $(AARCH64_
 	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -DAARCH64_TEST_ELF='"$(word 2,$^)"' -c -o $@ $<
 endif
 
-ifeq ($(AARCH64_SCHED_TEST),1)
-AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHED_TEST=1 -DBOAROS_UTS_MACHINE=\"aarch64\" \
+ifneq ($(filter 1,$(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHEDULER=1 -DBOAROS_UTS_MACHINE=\"aarch64\" \
     $(LWEXT4_CPPFLAGS) $(LWIP_CPPFLAGS)
 AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES) mm/secretmem.c,$(COMMON_C_SOURCES)) \
-    arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c tests/aarch64/scheduler.c
+    arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SCHED_SOURCES:.c=.o) \
-    arch/aarch64/signal_trampoline.o tests/aarch64/scheduled_program.o)
+    arch/aarch64/signal_trampoline.o)
 
 $(eval $(call build_net_config,$(AARCH64_BUILD)))
 $(AARCH64_BUILD)/net/ethernet.o: $(AARCH64_BUILD)/generated/net-config.h
 $(AARCH64_BUILD)/net/ethernet.o: AARCH64_CPPFLAGS += -I$(AARCH64_BUILD)/generated
 $(addprefix $(AARCH64_BUILD)/,$(LWEXT4_SOURCES:.c=.o)): AARCH64_CFLAGS += \
     -Wno-unused-but-set-variable -Wno-stringop-truncation
+endif
+
+ifeq ($(AARCH64_SCHED_TEST),1)
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHED_TEST=1
+AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,tests/aarch64/scheduler.o tests/aarch64/scheduled_program.o)
+endif
+
+ifeq ($(AARCH64_BLOCK_TEST),1)
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_BLOCK_TEST=1
+AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,platform/aarch64_virtio.o tests/aarch64/block.o)
+
+$(AARCH64_BUILD)/disk-init.elf: tests/aarch64/disk_program.S arch/aarch64/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_ARCH_FLAGS) -nostdlib -static -no-pie \
+	    -Wl,-z,max-page-size=4096,--build-id=none -o $@ $<
 endif
 
 $(AARCH64_BUILD)/build-config: force-cost-config arch/aarch64/build.mk

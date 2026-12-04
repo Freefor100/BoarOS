@@ -7,7 +7,12 @@
 
 #define DTB_MAX_RESERVED_RANGES 16U
 #define DTB_MAX_MEMORY_RANGES 16U
+#if defined(BOAROS_ARCH_AARCH64)
+/* QEMU Arm virt advertises all 32 transports, including empty slots. */
+#define DTB_MAX_VIRTIO_MMIO_RANGES 32U
+#else
 #define DTB_MAX_VIRTIO_MMIO_RANGES 16U
+#endif
 #define DTB_MAX_CPUS 8U
 #define DTB_CPU_MMU_SVVPTC UINT32_C(1)
 #define DTB_CPU_ISA_V UINT32_C(2)

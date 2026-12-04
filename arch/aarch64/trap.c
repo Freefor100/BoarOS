@@ -13,6 +13,11 @@
 #include <kernel/time.h>
 #include <platform/aarch64_virt.h>
 
+void aarch64_dispatch_device_irq(void)
+{
+    kernel_scheduler_prepare_idle_return();
+}
+
 void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user)
 {
     struct kernel_cpu_account_scope accounting __attribute__((cleanup(kernel_cpu_account_trap_end)));

@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import subprocess
 import time
 
 
-def boot(qemu, image, memory, entry_level, log, user, scheduler):
+def boot(qemu, image, memory, entry_level, log, user, scheduler, disk):
     machine = "virt,gic-version=2"
     if entry_level == 2:
         machine += ",virtualization=on"
@@ -24,6 +25,14 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler):
         marker = b"AArch64 EL0 ELF, demand paging, fork copy-on-write, block splitting and retirement passed\r\n"
     if scheduler:
         marker = b"AArch64 scheduled user tasks, timed wakeup and timer preemption passed\r\n"
+    if disk:
+        slot = 0 if entry_level == 1 else 31
+        command += [
+            "-global", "virtio-mmio.force-legacy=off",
+            "-drive", f"if=none,id=fixture,format=raw,file={disk}",
+            "-device", f"virtio-blk-device,drive=fixture,bus=virtio-mmio-bus.{slot}",
+        ]
+        marker = b"AArch64 VirtIO block IRQ, read/write, flush and ext4 init passed\r\n"
     output = bytearray()
     deadline = time.monotonic() + 15
     with subprocess.Popen(command, stdin=subprocess.DEVNULL,
@@ -63,7 +72,25 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler):
         checks += " and EL0 execution"
     if scheduler:
         checks += ", timed wakeup and user preemption"
+    if disk:
+        checks += ", VirtIO slot, block IRQ and ext4 /init"
     print(f"AArch64 EL{entry_level}, {memory} MiB, {pages} free pages, {checks}: PASS")
+
+
+def ext4_fixture(directory):
+    root = directory / "ext4-fixture"
+    root.mkdir(exist_ok=True)
+    (root / "identity").write_text("BoarOS AArch64 ext4 probe\n", encoding="ascii")
+    shutil.copyfile(directory / "disk-init.elf", root / "init")
+    (root / "init").chmod(0o755)
+    disk = directory / "ext4-fixture.img"
+    with disk.open("wb") as image:
+        image.truncate(16 * 1024 * 1024)
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(root), str(disk)], check=True)
+    # Reserve a tail sector for testing raw writes, outside the filesystem.
+    with disk.open("r+b") as image:
+        image.truncate(17 * 1024 * 1024)
+    return disk
 
 
 def main():
@@ -73,10 +100,18 @@ def main():
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--user", action="store_true")
     check.add_argument("--scheduler", action="store_true")
+    check.add_argument("--block", action="store_true")
     args = parser.parse_args()
+    disk = ext4_fixture(args.kernel.parent) if args.block else None
     for memory, entry_level in ((512, 1), (1024, 2)):
         log = args.kernel.with_name(f"boot-el{entry_level}-{memory}M.log")
-        boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler)
+        run_disk = None
+        if disk:
+            run_disk = args.kernel.with_name(f"ext4-el{entry_level}-{memory}M.img")
+            shutil.copyfile(disk, run_disk)
+        boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler, run_disk)
+        if run_disk:
+            run_disk.unlink()
 
 
 if __name__ == "__main__":

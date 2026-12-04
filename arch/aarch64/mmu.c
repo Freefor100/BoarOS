@@ -146,6 +146,21 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
         if (!map_range(allocator, root, devices[i], devices[i] + BOAROS_PAGE_SIZE, PTE_DEVICE_DATA))
             return 0;
 
+    /* Several consecutive VirtIO transports may occupy one physical page. */
+    uint64_t mapped_end = 0;
+    for (unsigned i = 0; i < info->virtio_mmio_count; ++i) {
+        const struct dtb_memory_range *range = &info->virtio_mmio[i];
+        if (!range->size || range->base >= AARCH64_USER_TOP ||
+            range->size > AARCH64_USER_TOP - range->base) return 0;
+        uint64_t start = range->base & ~BOAROS_PAGE_MASK;
+        uint64_t end = (range->base + range->size + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK;
+        if (start < mapped_end) start = mapped_end;
+        if (start < end) {
+            if (!map_range(allocator, root, start, end, PTE_DEVICE_DATA)) return 0;
+            mapped_end = end;
+        }
+    }
+
     /* Execution and the stack are already high. Install the protected
      * kernel map and drop the temporary identity map before entering EL0. */
     __asm__ volatile("dsb ishst\n\tmsr ttbr1_el1, %0\n\tmsr ttbr0_el1, %1\n\tisb\n\t"

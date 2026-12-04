@@ -5,8 +5,10 @@
 #include <kernel/cpu.h>
 #include <kernel/physical_page.h>
 #if defined(BOAROS_AARCH64_SCHED_TEST)
-#include <kernel/scheduler.h>
 int aarch64_test_scheduler(struct physical_page_allocator *, uint32_t frequency);
+#endif
+#if defined(BOAROS_AARCH64_BLOCK_TEST)
+int aarch64_test_block(struct physical_page_allocator *, const struct dtb_boot_info *, uint32_t frequency);
 #endif
 #include <platform/aarch64_virt.h>
 
@@ -15,7 +17,7 @@ extern unsigned char __kernel_image_start[], __kernel_end[];
 int aarch64_test_user(struct physical_page_allocator *);
 #endif
 
-#if !defined(BOAROS_AARCH64_SCHED_TEST)
+#if !defined(BOAROS_AARCH64_SCHEDULER)
 static struct kernel_cpu boot_cpu;
 #endif
 static struct dtb_boot_info boot_info;
@@ -73,7 +75,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     uint64_t affinity, timer_frequency;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timer_frequency));
-#if defined(BOAROS_AARCH64_SCHED_TEST)
+#if defined(BOAROS_AARCH64_SCHEDULER)
     kernel_cpu_boot_initialize(affinity);
 #else
     kernel_cpu_initialize(&boot_cpu, affinity, 0);
@@ -82,7 +84,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     if (!timer_frequency) boot_fail("counter frequency", 0);
 
     const void *dtb = aarch64_direct_pointer(dtb_address);
-    enum dtb_status dtb_status = dtb_read_memory_info(dtb, &boot_info);
+    enum dtb_status dtb_status = dtb_read_boot_info(dtb, &boot_info);
     if (dtb_status != DTB_STATUS_OK) boot_fail("device tree", dtb_status);
     enum boot_memory_status memory_status = boot_memory_build(&boot_info,
         aarch64_direct_physical(__kernel_image_start), aarch64_direct_physical(__kernel_end),
@@ -129,6 +131,11 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     int scheduler_status = aarch64_test_scheduler(&page_allocator, timer_frequency);
     if (scheduler_status) boot_fail("scheduler", scheduler_status);
     aarch64_virt_puts("AArch64 scheduled user tasks, timed wakeup and timer preemption passed\n");
+#endif
+#ifdef BOAROS_AARCH64_BLOCK_TEST
+    int disk_status = aarch64_test_block(&page_allocator, &boot_info, timer_frequency);
+    if (disk_status) boot_fail("VirtIO block and ext4", disk_status);
+    aarch64_virt_puts("AArch64 VirtIO block IRQ, read/write, flush and ext4 init passed\n");
 #endif
     halt();
 }

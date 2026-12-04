@@ -1093,6 +1093,12 @@ test-aarch64-scheduler:
 	$(MAKE) AARCH64_SCHED_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/scheduler-test kernel-aarch64
 	python3 -B tests/aarch64/boot.py --scheduler --kernel $(AARCH64_BUILD)/scheduler-test/Image --qemu "$(QEMU_AARCH64)"
 
+.PHONY: test-aarch64-block
+test-aarch64-block:
+	$(MAKE) AARCH64_BLOCK_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/block-test \
+	    kernel-aarch64 $(AARCH64_BUILD)/block-test/disk-init.elf
+	python3 -B tests/aarch64/boot.py --block --kernel $(AARCH64_BUILD)/block-test/Image --qemu "$(QEMU_AARCH64)"
+
 .PHONY: test-uart-host
 test-uart-host:
 	python3 -B tests/host/dtb_uart_test.py
