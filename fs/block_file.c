@@ -9,6 +9,8 @@
 #include <kernel/loop.h>
 #include <kernel/uaccess.h>
 
+#define BLOCK_OPEN_EXCLUSIVE 0200U
+
 static int block_error(enum kernel_block_status status)
 {
     switch (status) {
@@ -22,7 +24,7 @@ static int block_error(enum kernel_block_status status)
     }
 }
 
-static int direct_block_write(struct kernel_block_device *device, uint64_t offset,
+static int block_write_aligned(struct kernel_block_device *device, uint64_t offset,
     const void *buffer, size_t size, size_t *completed)
 {
     int error = block_error(kernel_block_write_at(device, offset, buffer, size));
@@ -52,6 +54,26 @@ void kernel_block_file_close(struct kernel_open_file_description *file)
 }
 int kernel_block_file_sync(struct kernel_open_file_description *file)
 { KERNEL_SERVICE_SCOPE(service); return block_error(kernel_block_flush(file->block)); }
+
+int kernel_block_file_fallocate(struct kernel_open_file_description *file,
+    unsigned mode, uint64_t offset, uint64_t length)
+{
+    if ((mode & ~KERNEL_VFS_FALLOC_KEEP_SIZE) != KERNEL_VFS_FALLOC_ZERO_RANGE)
+        return -KERNEL_EOPNOTSUPP;
+    KERNEL_SERVICE_SCOPE(service);
+    struct kernel_block_device *device = file->block;
+    /* Exclude a live filesystem and new mounts while the range bypasses
+     * filesystem writeback. An exclusive open already owns the claim. */
+    int claim = !(file->open_flags & BLOCK_OPEN_EXCLUSIVE);
+    int result = claim ? kernel_block_claim(device, file) : 0;
+    if (result) return result;
+    result = block_error(kernel_block_zero_range(device, offset, length,
+        mode & KERNEL_VFS_FALLOC_KEEP_SIZE));
+    if (claim) kernel_block_release_claim(device, file);
+    if (!result && (kernel_open_file_flags(file) & KERNEL_FILES_O_DSYNC))
+        result = kernel_block_file_sync(file);
+    return result;
+}
 
 /* The OFD owns the device. Each backend request borrows only kernel memory;
  * user faults cannot leave DMA pointed at a user page or a freed staging area. */
@@ -91,8 +113,9 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
         }
     }
     unsigned char *buffer = 0;
+    const size_t window = count < BOAROS_PAGE_SIZE ? (size_t)count : BOAROS_PAGE_SIZE;
     enum kernel_heap_status allocation = kernel_heap_allocate(file->heap,
-        BOAROS_PAGE_SIZE + (direct ? 0 : sector), (void **)&buffer);
+        window + (direct ? 0 : sector), (void **)&buffer);
     if (allocation) {
         if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_FILES_STATUS_STATE;
         *result = -KERNEL_ENOMEM; return 0;
@@ -101,10 +124,10 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
     uint64_t total = 0;
     int error = 0;
     while (total < count) {
-        size_t amount = count - total < BOAROS_PAGE_SIZE ? count - total : BOAROS_PAGE_SIZE;
+        size_t amount = count - total < window ? count - total : window;
+        size_t within = direct ? 0 : (offset + total) % sector;
         /* Keep an unaligned head or tail separate from the full sectors. */
         if (!direct) {
-            size_t within = (offset + total) % sector;
             if (within) {
                 size_t boundary = sector - within;
                 if (amount > boundary) amount = boundary;
@@ -121,17 +144,17 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
              * The bounded staging buffer is not a cache and retains no user
              * mapping or DMA ownership after the synchronous request. */
             size_t accepted = direct ? copied - copied % sector : copied;
-            if (accepted && direct) {
-                error = direct_block_write(device, offset + total, buffer, accepted, &completed);
+            if (accepted && (direct || (!within && accepted % sector == 0))) {
+                error = block_write_aligned(device, offset + total, buffer, accepted, &completed);
             } else if (accepted) error = block_error(kernel_block_write_bytes(device, offset + total,
-                buffer, accepted, buffer + BOAROS_PAGE_SIZE, sector, &completed));
+                buffer, accepted, buffer + window, sector, &completed));
             total += completed;
         } else {
-            if (direct) {
+            if (direct || (!within && amount % sector == 0)) {
                 error = block_error(kernel_block_read_at(device, offset + total, buffer, amount));
                 if (!error) completed = amount;
             } else error = block_error(kernel_block_read_bytes(device, offset + total, buffer,
-                amount, buffer + BOAROS_PAGE_SIZE, sector, &completed));
+                amount, buffer + window, sector, &completed));
             if (completed) {
                 access = kernel_copy_to_user_iov(mm, &cursor, buffer, completed, &copied);
                 total += copied;
@@ -185,7 +208,7 @@ int kernel_block_file_pwrite(struct kernel_open_file_description *file, uint64_t
     size_t sector = kernel_block_logical_size(file->block);
     if (status_flags & KERNEL_FILES_O_DIRECT) {
         if (!sector || offset % sector || size % sector) return -KERNEL_EINVAL;
-        return direct_block_write(file->block, offset, buffer, size, completed);
+        return block_write_aligned(file->block, offset, buffer, size, completed);
     }
     enum kernel_heap_status allocation = kernel_heap_allocate(file->heap, sector, &scratch);
     if (allocation) return allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
@@ -228,7 +251,7 @@ int64_t kernel_block_file_ioctl(struct kernel_files *files, struct kernel_open_f
         if (transfer(mm, argument, &integer, sizeof(integer), 1)) return -KERNEL_EFAULT;
         if (integer < 512 || integer > BOAROS_PAGE_SIZE || (integer & (integer - 1)) ||
             integer < kernel_block_logical_size(device)) return -KERNEL_EINVAL;
-        int claim = !(file->open_flags & 0200U);
+        int claim = !(file->open_flags & BLOCK_OPEN_EXCLUSIVE);
         int error = claim ? kernel_block_claim(device, file) : 0;
         if (error) return error;
         error = kernel_block_file_sync(file);
@@ -241,7 +264,13 @@ int64_t kernel_block_file_ioctl(struct kernel_files *files, struct kernel_open_f
         int error = kernel_vfs_sync_block_device(device);
         return error ? error : kernel_block_file_sync(file);
     }
-    case 0x1277: case 0x127d: case 0x127f: /* DISCARD, SECURE_DISCARD, ZEROOUT */
+    case 0x127f: { /* BLKZEROOUT: byte offset and length. */
+        if (!kernel_open_file_writable(file)) return -KERNEL_EBADF;
+        uint64_t range[2];
+        if (transfer(mm, argument, range, sizeof(range), 1)) return -KERNEL_EFAULT;
+        return kernel_block_file_fallocate(file, KERNEL_VFS_FALLOC_ZERO_RANGE, range[0], range[1]);
+    }
+    case 0x1277: case 0x127d: /* DISCARD, SECURE_DISCARD */
         return -KERNEL_EOPNOTSUPP;
     default:
         return device->ioctl ? device->ioctl(device, files, owner, mm, command, argument) : -KERNEL_ENOTTY;

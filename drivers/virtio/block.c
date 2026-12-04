@@ -32,10 +32,14 @@
 #define VIRTIO_BLOCK_FEATURE_SEG_MAX (UINT32_C(1) << 2)
 #define VIRTIO_BLOCK_FEATURE_RO (UINT32_C(1) << 5)
 #define VIRTIO_BLOCK_FEATURE_FLUSH (UINT32_C(1) << 9)
+#define VIRTIO_BLOCK_FEATURE_WRITE_ZEROES (UINT32_C(1) << 14)
+#define VIRTIO_BLOCK_CONFIG_MAX_WRITE_ZEROES_SECTORS 48U
+#define VIRTIO_BLOCK_CONFIG_MAX_WRITE_ZEROES_SEG 52U
 
 #define VIRTIO_BLOCK_REQUEST_IN 0U
 #define VIRTIO_BLOCK_REQUEST_OUT 1U
 #define VIRTIO_BLOCK_REQUEST_FLUSH 4U
+#define VIRTIO_BLOCK_REQUEST_WRITE_ZEROES 13U
 #define VIRTIO_BLOCK_STATUS_OK 0U
 #define VIRTIO_BLOCK_STATUS_IO_ERROR 1U
 #define VIRTIO_BLOCK_TRANSFER_BYTES (128U * 1024U)
@@ -67,6 +71,13 @@ struct virtio_block_request_header {
     uint64_t sector;
 } __attribute__((packed));
 
+struct virtio_block_zero_range {
+    uint64_t sector;
+    uint32_t sectors;
+    uint32_t flags;
+};
+_Static_assert(sizeof(struct virtio_block_zero_range) == 16, "invalid zero range payload");
+
 struct block_request {
     struct virtio_block_request_header header;
     volatile unsigned char status;
@@ -81,7 +92,10 @@ struct block_request {
     uint32_t batch_members;
     int bounce_used;
     uint64_t trace_id;
-    unsigned char bounce[VIRTIO_BLOCK_SECTOR_SIZE];
+    union {
+        unsigned char bounce[VIRTIO_BLOCK_SECTOR_SIZE];
+        struct virtio_block_zero_range zero_range;
+    };
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t publish_time;
     struct kernel_cost_tag cost_tag;
@@ -305,6 +319,7 @@ static enum virtio_block_status negotiate_features(
     enum virtio_status status = virtio_transport_begin(&device->transport,
         VIRTIO_BLOCK_FEATURE_RO | VIRTIO_BLOCK_FEATURE_FLUSH |
         VIRTIO_BLOCK_FEATURE_SIZE_MAX | VIRTIO_BLOCK_FEATURE_SEG_MAX |
+        VIRTIO_BLOCK_FEATURE_WRITE_ZEROES |
         VIRTIO_FEATURE_INDIRECT_DESC, 0, &features);
     if (status != VIRTIO_OK) return status == VIRTIO_UNSUPPORTED ?
         VIRTIO_BLOCK_DRIVER_STATUS_UNSUPPORTED : VIRTIO_BLOCK_DRIVER_STATUS_DEVICE;
@@ -324,7 +339,19 @@ static int read_segment_limits(struct virtio_block_device *device)
             virtio_transport_config_read(&device->transport, 8, 4, &size) != VIRTIO_OK) return 0;
         if ((device->transport.features & VIRTIO_BLOCK_FEATURE_SEG_MAX) &&
             virtio_transport_config_read(&device->transport, 12, 4, &count) != VIRTIO_OK) return 0;
+        uint32_t zero_sectors=0, zero_segments=0;
+        if (device->transport.features & VIRTIO_BLOCK_FEATURE_WRITE_ZEROES) {
+            if (virtio_transport_config_read(&device->transport,
+                    VIRTIO_BLOCK_CONFIG_MAX_WRITE_ZEROES_SECTORS, 4, &zero_sectors) != VIRTIO_OK ||
+                virtio_transport_config_read(&device->transport,
+                    VIRTIO_BLOCK_CONFIG_MAX_WRITE_ZEROES_SEG, 4, &zero_segments) != VIRTIO_OK)
+                zero_segments=0;
+        }
         if (!legacy_transport(device) && generation != reg_read(device, VIRTIO_REG_CONFIG_GENERATION)) continue;
+        if (zero_segments) {
+            const uint32_t max = UINT32_MAX / VIRTIO_BLOCK_SECTOR_SIZE;
+            device->max_zero_sectors = zero_sectors < max ? zero_sectors : max;
+        }
         /* direct 与 bounce 都传完整扇区；不足一扇区的上限无法承载 RMW。 */
         size &= ~(VIRTIO_BLOCK_SECTOR_SIZE - 1U);
         if (!size || !count) return 0;
@@ -386,8 +413,14 @@ static char trace_block_operation(const struct block_request *request)
     switch(request->header.type){
     case VIRTIO_BLOCK_REQUEST_IN:return 'R';
     case VIRTIO_BLOCK_REQUEST_OUT:return 'W';
+    case VIRTIO_BLOCK_REQUEST_WRITE_ZEROES:return 'Z';
     default:return 'F';
     }
+}
+static uint64_t trace_block_sector(const struct block_request *request)
+{
+    return request->header.type == VIRTIO_BLOCK_REQUEST_WRITE_ZEROES ?
+        request->zero_range.sector : request->header.sector;
 }
 static uint32_t trace_block_device(const struct virtio_block_device *device)
 {
@@ -408,7 +441,7 @@ static void trace_block_completion(const struct virtio_block_device *device,
     default:error=-KERNEL_EIO;break;
     }
     struct kernel_trace_block_complete record={
-        .dev=trace_block_device(device),.sector=request->header.sector,
+        .dev=trace_block_device(device),.sector=trace_block_sector(request),
         .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,.error=error,
         .rwbs={trace_block_operation(request)},
         .cmd=(1U<<16)|offsetof(struct kernel_trace_block_complete,cmd_text),
@@ -913,6 +946,8 @@ static void enqueue_request(struct virtio_block_device *device, struct block_req
     int flushing = type == VIRTIO_BLOCK_REQUEST_FLUSH;
     r->header = (struct virtio_block_request_header){type, 0, sector};
     r->status = UINT8_MAX; r->state = 2;
+    if (type == VIRTIO_BLOCK_REQUEST_WRITE_ZEROES)
+        data_length = r->zero_range.sectors * VIRTIO_BLOCK_SECTOR_SIZE;
     r->data_length = data_length; r->bounce_used = bounce;
     uint64_t publish_now = time_now();
     r->deadline = publish_now + device->timeout_ticks;
@@ -1002,7 +1037,7 @@ static void trace_block_publish(void *context,uint16_t previous)
         request->trace_id=++generation;
         if(!issue)continue;
         struct kernel_trace_block_issue record={
-            .dev=trace_block_device(device),.sector=request->header.sector,.bytes=request->data_length,
+            .dev=trace_block_device(device),.sector=trace_block_sector(request),.bytes=request->data_length,
             .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,
             .rwbs={trace_block_operation(request)},
             .cmd=(1U<<16)|offsetof(struct kernel_trace_block_issue,cmd_text),
@@ -1194,6 +1229,30 @@ static enum kernel_block_status virtio_block_flush(void *context)
     enum kernel_block_status result = device->block.cache_mode == KERNEL_BLOCK_CACHE_WRITETHROUGH
         ? KERNEL_BLOCK_STATUS_OK : submit_request(device, r, VIRTIO_BLOCK_REQUEST_FLUSH, 0, 0, 0, 0);
     release_request(device, r); end_call(device, BLOCK_CALL_FLUSH); return result;
+}
+
+static enum kernel_block_status virtio_block_zero(void *context, uint64_t offset, uint64_t size)
+{
+    struct virtio_block_device *device = context;
+    if (!begin_call(device, BLOCK_CALL_WRITE)) return KERNEL_BLOCK_STATUS_IO;
+    struct block_request *request = reserve_request(device);
+    enum kernel_block_status result = KERNEL_BLOCK_STATUS_IO;
+    if (request) {
+        uint64_t sector = offset / VIRTIO_BLOCK_SECTOR_SIZE;
+        uint64_t remaining = size / VIRTIO_BLOCK_SECTOR_SIZE;
+        uint64_t address = request_physical(device, request) + offsetof(struct block_request, zero_range);
+        do {
+            uint32_t count = remaining < device->max_zero_sectors ? remaining : device->max_zero_sectors;
+            request->zero_range = (struct virtio_block_zero_range){.sector=sector, .sectors=count};
+            result = submit_request(device, request, VIRTIO_BLOCK_REQUEST_WRITE_ZEROES,
+                0, address, sizeof(request->zero_range), 0);
+            sector += count;
+            remaining -= count;
+        } while (remaining && result == KERNEL_BLOCK_STATUS_OK);
+        release_request(device, request);
+    }
+    end_call(device, BLOCK_CALL_WRITE);
+    return result;
 }
 
 static enum kernel_block_status transfer_read(struct virtio_block_device *device, struct block_request *r,
@@ -2214,6 +2273,7 @@ enum virtio_block_status virtio_block_init(
     result.block.write_batch = result.read_only != 0U ? 0 : virtio_block_write_batch;
     result.block.write_batch_prio = result.read_only != 0U ? 0 : virtio_block_write_batch_prio;
     result.block.write_phase = result.read_only != 0U ? 0 : virtio_block_write_phase;
+    if (!result.read_only && result.max_zero_sectors) result.block.zero = virtio_block_zero;
     result.block.flush = virtio_block_flush;
     result.block.flush_allows_reads = 1;
     result.block.capacity_bytes =

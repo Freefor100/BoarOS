@@ -32,6 +32,8 @@ enum kernel_block_cache_mode {
 };
 
 typedef enum kernel_block_status (*kernel_block_flush_fn)(void *context);
+typedef enum kernel_block_status (*kernel_block_zero_fn)(void *context,
+    uint64_t offset, uint64_t size);
 
 typedef enum kernel_block_status (*kernel_block_read_fn)(
     void *context,
@@ -91,6 +93,7 @@ struct kernel_block_device {
     kernel_block_write_batch_prio_fn write_batch_prio;
     kernel_block_read_batch_fn read_batch;
     kernel_block_write_phase_fn write_phase;
+    kernel_block_zero_fn zero;
     uint32_t write_phase_bytes; /* Preferred write window, zero for the default. */
     uint64_t capacity_bytes;
     uint32_t logical_block_size;
@@ -233,6 +236,8 @@ void kernel_block_release_claim(struct kernel_block_device *device,
 /* Complete all prior writes at the device's persistence boundary. A missing
  * callback is sufficient only for a declared write-through device. */
 enum kernel_block_status kernel_block_flush(struct kernel_block_device *device);
+enum kernel_block_status kernel_block_zero_range(struct kernel_block_device *device,
+    uint64_t offset, uint64_t size, int keep_size);
 
 enum kernel_block_status kernel_block_read_at(
     struct kernel_block_device *device,

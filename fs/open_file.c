@@ -74,7 +74,10 @@ int kernel_open_file_fallocate(struct kernel_open_file_description *file,
     if (file->kind==KERNEL_OPEN_FILE_KIND_PATH || !(file->open_flags&3U)) return -KERNEL_EBADF;
     if (file->kind==KERNEL_OPEN_FILE_KIND_PIPE) return -KERNEL_ESPIPE;
     if (file->kind==KERNEL_OPEN_FILE_KIND_DIRECTORY) return -KERNEL_EISDIR;
-    if (file->kind==KERNEL_OPEN_FILE_KIND_BLOCK) return -KERNEL_EOPNOTSUPP;
+    if (file->kind==KERNEL_OPEN_FILE_KIND_BLOCK) {
+        if (length>INT64_MAX-offset) return -KERNEL_EFBIG;
+        return kernel_block_file_fallocate(file,mode,offset,length);
+    }
     if (file->kind!=KERNEL_OPEN_FILE_KIND_REGULAR) return -KERNEL_ENODEV;
     if (length>INT64_MAX-offset) return -KERNEL_EFBIG;
     int result;
