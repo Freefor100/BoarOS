@@ -92,6 +92,14 @@ enum arch_mmu_status arch_mmu_user_leaf_probe(const struct arch_mmu_user_space *
     uint64_t address, struct kernel_mm_leaf *, unsigned *missing_tables);
 enum arch_mmu_status arch_mmu_user_leaf_missing(struct arch_mmu_user_space *,
     uint64_t address, unsigned *missing_tables);
+enum arch_mmu_status arch_mmu_user_leaf_missing_order(struct arch_mmu_user_space *,
+    uint64_t address, uint32_t order, unsigned *missing_tables);
+/* The caller keeps both virtual addresses stable and invalidates them before
+ * retiring source tables. Preparing empty destination tables can be retried. */
+enum arch_mmu_status arch_mmu_user_prepare_move(struct arch_mmu_user_space *,
+    uint64_t address, uint32_t order, struct kernel_mm_leaf_preparation *);
+enum arch_mmu_status arch_mmu_user_move_leaf(struct arch_mmu_user_space *,
+    uint64_t from, uint64_t to, uint32_t order);
 enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *,
     uint64_t *cursor, uint64_t end, uint64_t *address);
 enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *,
@@ -101,6 +109,15 @@ enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *,
 enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space *,
     uint64_t address, uint64_t physical, uint32_t permissions, int flags,
     struct kernel_mm_leaf_preparation *);
+/* A window covers up to 32 base pages in one leaf table. The packed vector
+ * transfers one reference per published bit; a busy required slot commits
+ * none of the window. The caller synchronizes live translations. */
+enum arch_mmu_status arch_mmu_user_empty_window(const struct arch_mmu_user_space *,
+    uint64_t address, unsigned count, unsigned *empty);
+unsigned arch_mmu_user_map_owned_window(struct arch_mmu_user_space *, uint64_t address,
+    unsigned pages, const uint64_t *physical, uint32_t permissions, int flags);
+unsigned arch_mmu_user_map_required_window(struct arch_mmu_user_space *, uint64_t address,
+    unsigned pages, const uint64_t *physical, uint32_t permissions, int flags, unsigned required_slot);
 /* Zero permissions retain ownership behind a faulting descriptor. */
 enum arch_mmu_status arch_mmu_user_protect_resident_page(
     struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
@@ -117,6 +134,16 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *,
 enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *,
     uint64_t address, uint64_t cookie, uint64_t replacement, uint32_t permissions,
     struct kernel_mm_retirement *);
+enum arch_mmu_status arch_mmu_user_cow_snapshot(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t *cookie, uint64_t *physical);
+/* Borrow the slot under the same metadata writer that found the sole
+ * reference. Synchronize the permission change before resuming EL0. */
+enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *,
+    uint64_t *slot, uint64_t cookie, uint32_t permissions);
+/* The caller owns the replacement page and keeps the slot stable. */
+enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
+    uint32_t permissions, struct kernel_mm_retirement *);
 /* Mark only the descriptor. The caller synchronizes the live translation. */
 enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *, uint64_t address);
 /* The caller stabilizes the parent tree and owns an unpublished child. Failed

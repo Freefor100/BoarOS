@@ -121,6 +121,16 @@ static inline void arch_mmu_sync_user(uint32_t targets, uint64_t address,
 }
 #endif
 
+#if !defined(BOAROS_ARCH_AARCH64)
+static inline enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(
+    struct arch_mmu_user_space *space, uint64_t address, uint64_t *slot, uint64_t cookie,
+    uint64_t replacement, uint32_t permissions, struct kernel_mm_retirement *retired)
+{
+    (void)address;
+    return arch_mmu_user_cow_replace_prepared(space, slot, cookie, replacement, permissions, retired);
+}
+#endif
+
 static inline void arch_zero_owned_memory(void *pointer, size_t bytes)
 {
 #if defined(__riscv)

@@ -7835,7 +7835,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
     unsigned required = include_demand ? 1U << demand_slot : 0;
     int revalidate = include_demand && operation->shared;
     unsigned selected=0,slots=KERNEL_PAGE_CACHE_READY_WINDOW;
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
     uint64_t *empty_slots = NULL;
 #endif
     {
@@ -7845,7 +7845,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
         if (shared && record->resident_capacity-record->resident_count<slots)
             slots=record->resident_capacity-record->resident_count;
         if (!slots) return end;
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
         if (include_demand && !revalidate && !shared) {
             if (riscv_sv39_user_empty_window_slot(&record->space, first, window_pages,
                     &selected, &empty_slots) || !empty_slots) return end;
@@ -7891,7 +7891,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
             uint32_t permissions = backend_permissions_from_mm(
                 user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE);
             int flags = shared ? 0 : KERNEL_MM_LEAF_COW | (source ? 0 : KERNEL_MM_LEAF_FILE);
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
             if (empty_slots) {
                 riscv_sv39_user_publish_empty_window(&record->space, empty_slots,
                     prepared_mask, refs, permissions, flags);
@@ -8258,7 +8258,7 @@ prepare_file_tables:
             if (track_resident && !cookie && record->resident_count == record->resident_capacity)
                 backend = ARCH_MMU_STATUS_CONFLICT;
             else if (continuous_cow)
-                backend = arch_mmu_user_cow_replace_prepared(&record->space, cow_slot, cookie,
+                backend = arch_mmu_user_cow_replace_prepared_at(&record->space, address, cow_slot, cookie,
                     replacement, backend_permissions_from_mm(vma->permissions), &batch);
             else if (cookie)
                 backend = arch_mmu_user_cow_commit(&record->space, address, cookie, replacement,
@@ -8674,7 +8674,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 if (arch_mmu_user_cow_upgrade(&record->space,cow_slot,cookie,
                     backend_permissions_from_mm(vma->permissions)) != ARCH_MMU_STATUS_OK)
                     __builtin_trap();
-#if BOAROS_MAX_CPUS == 1 && !defined(BOAROS_ARCH_LOONGARCH)
+#if BOAROS_MAX_CPUS == 1 && !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
                 /* A private page that outlived its fork sibling can regain
                  * write access in place. Do not bypass write tracking on
                  * lazy-free pages or faults serviced by a userspace manager. */
@@ -8900,7 +8900,7 @@ prepare_memory_tables:
                 uint32_t permissions = backend_permissions_from_mm(vma->permissions);
                 /* A continuously held writer keeps the leaf table alive. */
                 if (continuous_gate && !operation->shared && !force)
-                    backend = arch_mmu_user_cow_replace_prepared(&record->space, cow_slot,
+                    backend = arch_mmu_user_cow_replace_prepared_at(&record->space, address, cow_slot,
                         cookie, replacement, permissions, &batch);
                 else
                     backend = arch_mmu_user_cow_commit(&record->space, address, cookie,
@@ -8909,7 +8909,7 @@ prepare_memory_tables:
 #if !defined(BOAROS_ARCH_LOONGARCH)
                 if (window.mask && current_view && anonymous_fault_view_current(record,
                     window.first,window.end,view))
-                    window.installed = riscv_sv39_user_map_required_window(&record->space,
+                    window.installed = arch_mmu_user_map_required_window(&record->space,
                         window.first,window.mask,window.pages,backend_permissions_from_mm(zero_alias ?
                             user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE :
                             vma->permissions),zero_alias,window.demand);
@@ -9608,7 +9608,7 @@ static __attribute__((noinline)) int try_shared_anonymous_read_fault(struct mm_o
     if (kernel_vma_set_generation(record->vmas) != view->generation) return 0;
     {
         KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
         uint64_t *leaf;
         if (riscv_sv39_user_empty_window_slot(&record->space, first, slots, &selected, &leaf) || !leaf)
             return 0;

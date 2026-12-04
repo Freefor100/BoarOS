@@ -88,9 +88,21 @@ _start:
     b.ne    .Lbad
     mov     x8, #0x34
     svc     #0
+    ldr     x4, [x10, #8192]         // two pages inserted in one batch
+    cmp     x4, x11
+    b.ne    .Lbad
+    ldr     x4, [x10, #16384]
+    cmp     x4, x6
+    b.ne    .Lbad
     cbnz    x12, .Lchild
     str     x6, [x10]                // retry on the private copy
     mov     x8, #0x35
+    svc     #0
+    ldr     x4, [x10]                // source address faults after relocation
+    ldr     x4, [x13]                // destination still reads the same frame
+    cmp     x4, x6
+    b.ne    .Lbad
+    mov     x8, #0x38
     svc     #0
     b       .Lbad
 .Lchild:
@@ -98,6 +110,9 @@ _start:
     cmp     x4, x11
     b.ne    .Lbad
     mov     x8, #0x36
+    svc     #0
+    str     xzr, [x10]               // sole owner regains write access in place
+    mov     x8, #0x37
     svc     #0
 .Lbad:
     brk     #0
