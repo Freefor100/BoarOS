@@ -4034,10 +4034,13 @@ static int ext4_backend_fallocate(struct kernel_vfs_node *node, unsigned mode,
     uint64_t offset, uint64_t length, uint64_t *actual, int *changed)
 {
     bool committed;
-    int result = ext4_fallocate(lwext4_node_file(node), mode, offset, length, &committed, kernel_vfs_write_mode(node->mode,node->gid));
-    *actual = ext4_fsize(lwext4_node_file(node));
+    ext4_file *file = lwext4_node_file(node);
+    /* VFS completed killpriv under the write-operation lock that also
+     * excludes mode and capability changes across the cache handoff. */
+    int result = ext4_fallocate(file, mode, offset, length, &committed,
+        EXT4_FALLOC_PRIVILEGES_PREPARED);
+    *actual = ext4_fsize(file);
     *changed = committed;
-    if (committed) {node->mode=kernel_vfs_write_mode(node->mode,node->gid);((struct lwext4_node *)node)->capability_absent=1;}
     return lwext4_error(result);
 }
 static int ext4_backend_prepare_write(struct kernel_vfs_node *node,uint64_t offset,

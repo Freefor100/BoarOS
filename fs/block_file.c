@@ -102,11 +102,16 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
     int error = 0;
     while (total < count) {
         size_t amount = count - total < BOAROS_PAGE_SIZE ? count - total : BOAROS_PAGE_SIZE;
-        /* Buffered RMW keeps sector-granular completion. Direct requests
-         * batch a full page and retain only earlier completed requests when
-         * the backend cannot report a partial completion for this batch. */
-        size_t boundary = sector - (offset + total) % sector;
-        if (!direct && amount > boundary) amount = boundary;
+        /* Keep an unaligned head or tail separate from the full sectors. */
+        if (!direct) {
+            size_t within = (offset + total) % sector;
+            if (within) {
+                size_t boundary = sector - within;
+                if (amount > boundary) amount = boundary;
+            } else if (amount >= sector) {
+                amount -= amount % sector;
+            }
+        }
         size_t copied = 0, completed = 0;
         enum kernel_uaccess_status access = KERNEL_UACCESS_STATUS_OK;
         if (writing) {

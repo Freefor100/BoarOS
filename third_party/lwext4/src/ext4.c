@@ -5194,11 +5194,14 @@ Retry:
     /* A nonjournal failure may retain a prefix. Journal abort restores every
      * modified bitmap, extent and boundary data version together. */
     *changed = true;
-    r = ext4_xattr_remove(&ref, 6, "capability", 10);
-    if (r == ENODATA) r = EOK;
-    if (r != EOK) goto Put;
-    if (privilege_mode!=UINT32_MAX) {
-        ext4_inode_set_mode(sb,ref.inode,privilege_mode);ref.dirty=true;
+    if (privilege_mode != EXT4_FALLOC_PRIVILEGES_PREPARED) {
+        r = ext4_xattr_remove(&ref, 6, "capability", 10);
+        if (r == ENODATA) r = EOK;
+        if (r != EOK) goto Put;
+        if (privilege_mode != UINT32_MAX) {
+            ext4_inode_set_mode(sb, ref.inode, privilege_mode);
+            ref.dirty = true;
+        }
     }
     if (punch && offset >= size) goto Touch;
     if (punch) {

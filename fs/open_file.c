@@ -498,8 +498,8 @@ int kernel_open_file_mapping_noexec(const struct kernel_open_file_description *f
     return view->noexec;
 }
 
-int kernel_files_open_fanotify_event(struct kernel_files *files, struct kernel_vfs_path *path,
-    unsigned flags, struct kernel_open_file_description **owner)
+int kernel_files_open_fanotify_event(struct kernel_files *files, struct kernel_vfs_path **path,
+    bool take_path, unsigned flags, struct kernel_open_file_description **owner)
 {
     struct kernel_heap *heap = files->heap;
     struct kernel_open_file_description *file;
@@ -515,7 +515,7 @@ int kernel_files_open_fanotify_event(struct kernel_files *files, struct kernel_v
      * pathname resolution. The event group's privilege and mark permissions
      * qualify passing the resulting descriptor to its reader. The request
      * owns this description even if a later qualification blocks. */
-    int error = kernel_vfs_fanotify_open(path, &file->file, &file->vfs_closed);
+    int error = kernel_vfs_fanotify_open(path, take_path, &file->file, &file->vfs_closed);
     if (error) return error;
     if ((file->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR)
         file->kind = KERNEL_OPEN_FILE_KIND_DIRECTORY;
