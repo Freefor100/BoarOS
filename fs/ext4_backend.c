@@ -3694,9 +3694,21 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
 }
 
 #if BOAROS_MAX_CPUS == 1
+static void ext4_independent_completed(void *context,unsigned index,const struct block_read_span *result)
+{
+    struct file_read_workspace *work=context;
+    if (result->status) return;
+    unsigned owner=work->owners[index];
+    struct file_read_span *span=&work->completion_spans[owner];
+    span->completed=result->completed;
+    span->error=0;
+    work->completion_emitted|=UINT32_C(1)<<owner;
+    work->completion->complete(work->completion->context,owner,span);
+}
+
 static void ext4_backend_pread_independent(struct kernel_vfs_node *const *nodes,
     struct file_read_span *spans,struct kernel_file_mapping_state *const *loans,
-    unsigned count,struct file_read_workspace *work)
+    unsigned count,struct file_read_workspace *work,const struct file_read_completion *completion)
 {
     struct lwext4_mount_adapter *adapter=lwext4_instance(nodes[0]->instance);
     unsigned pending=0;
@@ -3715,11 +3727,19 @@ static void ext4_backend_pread_independent(struct kernel_vfs_node *const *nodes,
     /* All prepared mappings are pinned, so submit the independent sectors
      * together without retaining the mount lock across DMA. */
     if (pending) {
-        ext4_blockdev_read_batch(&adapter->device,work->reads,pending,NULL);
+        work->completion_spans=spans;
+        work->completion=completion;
+        work->completion_emitted=0;
+        const struct block_read_completion early={ext4_independent_completed,work};
+        ext4_blockdev_read_batch(&adapter->device,work->reads,pending,&early);
         for (unsigned i=0;i<pending;i++) {
-            struct file_read_span *span=&spans[work->owners[i]];
+            unsigned owner=work->owners[i];
+            if (work->completion_emitted&(UINT32_C(1)<<owner)) continue;
+            struct file_read_span *span=&spans[owner];
             span->error=lwext4_error(work->reads[i].status);
             span->completed=work->reads[i].completed;
+            if (pending<count && !span->error)
+                completion->complete(completion->context,owner,span);
         }
     }
     for (unsigned i=0;i<count;i++) if (!(submitted&(UINT32_C(1)<<i)))

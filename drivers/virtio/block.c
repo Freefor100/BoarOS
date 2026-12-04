@@ -55,6 +55,7 @@
 
 #define VIRTIO_QUEUE_DESC_OFFSET 0U
 #define VIRTIO_REQUEST_HEADER_OFFSET 2048U
+#define VIRTIO_QUEUE_ALLOCATION_ORDER 1U
 #define VIRTIO_LEGACY_QUEUE_USED_OFFSET BOAROS_PAGE_SIZE
 #define VIRTIO_LEGACY_REQUEST_HEADER_OFFSET (2U * BOAROS_PAGE_SIZE)
 #define VIRTIO_LEGACY_QUEUE_ALLOCATION_ORDER 2U
@@ -138,7 +139,8 @@ _Static_assert(BOAROS_PAGE_SIZE % VIRTIO_BLOCK_INDIRECT_TABLE_BYTES == 0 &&
 _Static_assert(sizeof(struct block_request) <= REQUEST_STRIDE, "request slot overflow");
 _Static_assert((((16U * VIRTIO_QUEUE_SIZE + 6U + 2U * VIRTIO_QUEUE_SIZE + 15U) & ~15U) +
     6U + 8U * VIRTIO_QUEUE_SIZE) <= VIRTIO_REQUEST_HEADER_OFFSET, "modern ring overlaps requests");
-_Static_assert(VIRTIO_REQUEST_HEADER_OFFSET + REQUEST_SLOTS * REQUEST_STRIDE <= 8192, "modern queue overflow");
+_Static_assert(VIRTIO_REQUEST_HEADER_OFFSET + REQUEST_SLOTS * REQUEST_STRIDE <=
+    (BOAROS_PAGE_SIZE << VIRTIO_QUEUE_ALLOCATION_ORDER), "modern queue overflow");
 _Static_assert(VIRTIO_LEGACY_REQUEST_HEADER_OFFSET + REQUEST_SLOTS * REQUEST_STRIDE <= (4U * BOAROS_PAGE_SIZE), "legacy queue overflow");
 
 static int legacy_transport(const struct virtio_block_device *device)
@@ -157,6 +159,11 @@ static uint32_t request_header_offset(const struct virtio_block_device *device)
 { return legacy_transport(device) ? VIRTIO_LEGACY_REQUEST_HEADER_OFFSET : VIRTIO_REQUEST_HEADER_OFFSET; }
 static unsigned slot_count(const struct virtio_block_device *device)
 { unsigned n = device->queue_size / 3; return n < REQUEST_SLOTS ? n : REQUEST_SLOTS; }
+static unsigned batch_slot_count(const struct virtio_block_device *device)
+{
+    unsigned slots=slot_count(device);
+    return slots<VIRTIO_BLOCK_BATCH_SLOTS?slots:VIRTIO_BLOCK_BATCH_SLOTS;
+}
 static struct block_request *request_at(struct virtio_block_device *device, unsigned index)
 { return (void *)((unsigned char *)device->queue_memory + request_header_offset(device) + index * REQUEST_STRIDE); }
 static unsigned request_index(struct virtio_block_device *device, struct block_request *request)
@@ -219,7 +226,7 @@ static unsigned occupied_count(uint64_t bits)
 }
 #define SLOT_CHANGE(d) capacity_change(&(d)->statistics.slots,slot_count(d),slot_count(d)-occupied_count((d)->free_slots))
 #define DESCRIPTOR_CHANGE(d) capacity_change(&(d)->statistics.descriptors,(d)->queue_size,occupied_count((d)->queue.claimed))
-#define WORKSPACE_CHANGE(d) capacity_change(&(d)->statistics.workspaces,slot_count(d),occupied_count((d)->batch_claimed))
+#define WORKSPACE_CHANGE(d) capacity_change(&(d)->statistics.workspaces,batch_slot_count(d),occupied_count((d)->batch_claimed))
 #else
 #define SLOT_CHANGE(d) ((void)0)
 #define DESCRIPTOR_CHANGE(d) ((void)0)
@@ -2020,11 +2027,12 @@ static enum kernel_block_status transfer_batch(struct virtio_block_device *devic
     enum kernel_block_priority priority)
 {
     KERNEL_IRQ_LOCK_SCOPE(guard,&device->metadata);
-    unsigned slot = REQUEST_SLOTS;
+    unsigned slots=batch_slot_count(device);
+    unsigned slot=slots;
     while (device_live(device)) {
-        for (slot = 0; slot < slot_count(device); slot++)
+        for (slot = 0; slot < slots; slot++)
             if (!(device->batch_claimed & (1U << slot))) break;
-        if (slot < slot_count(device)) { device->batch_claimed |= 1U << slot; WORKSPACE_CHANGE(device); break; }
+        if (slot < slots) { device->batch_claimed |= 1U << slot; WORKSPACE_CHANGE(device); break; }
         if (!device->irq_source) __builtin_trap();
         wait_for_progress(device, &device->workspaces, 0,NULL,0,NULL,NULL,&guard);
     }
@@ -2181,7 +2189,8 @@ enum virtio_block_status virtio_block_init(
     kernel_raw_lock_init(&result.metadata,KERNEL_RAW_RANK_OBJECT);
     result.page_allocator=page_allocator;result.dma_address=dma_address;result.transport=*transport;
     result.transport_version=transport->version;
-    result.queue_allocation_order=legacy_transport(&result) ? VIRTIO_LEGACY_QUEUE_ALLOCATION_ORDER : 1U;
+    result.queue_allocation_order=legacy_transport(&result) ?
+        VIRTIO_LEGACY_QUEUE_ALLOCATION_ORDER : VIRTIO_QUEUE_ALLOCATION_ORDER;
     result.timeout_ticks=(uint64_t)timebase_frequency*30;
 #if BOAROS_COST_DIAGNOSTICS
     result.statistics_start=time_now();result.statistics_last=result.statistics_start;
@@ -2239,7 +2248,7 @@ enum virtio_block_status virtio_block_init(
         BOAROS_PAGE_SIZE) != VIRTIO_OK)
         return init_failure(&result, VIRTIO_BLOCK_DRIVER_STATUS_UNSUPPORTED, 1, 1);
 
-    unsigned pool_pages = (slot_count(&result) * VIRTIO_BLOCK_BATCH_WORKSPACE_BYTES + BOAROS_PAGE_SIZE - 1U) / BOAROS_PAGE_SIZE;
+    unsigned pool_pages = (batch_slot_count(&result) * VIRTIO_BLOCK_BATCH_WORKSPACE_BYTES + BOAROS_PAGE_SIZE - 1U) / BOAROS_PAGE_SIZE;
     status = allocate_pool(&result, result.batch_physical, result.batch_memory, pool_pages);
     if (status != VIRTIO_BLOCK_DRIVER_STATUS_OK) return init_failure(&result, status, 1, 1);
     if (result.max_indirect_segments) {
