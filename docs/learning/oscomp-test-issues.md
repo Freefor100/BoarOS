@@ -4,7 +4,7 @@
 
 兼容机制（第二硬盘布局、环境初始化、`case` 监督器与正式评测脚本）的架构说明见 [OSComp 兼容层说明](../modules/oscomp-compat.md)。
 
-- **按评测组快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-标签差异) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例问题](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（148 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明)
+- **按评测组快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-标签差异) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例问题](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（151 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明)
 
 ---
 
@@ -311,7 +311,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 由于判分脚本 [judge_ltp-glibc.py](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py) 与 `judge_ltp-musl.py` 在匹配到 `FAIL LTP CASE <name> : <ret>` 后仅按前面 `Summary:` 中的 `passed` 数值结算得分，[ltp-case.sh](../../tests/oscomp/ltp-case.sh) 在启动前对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) **按名单跳过**一批确定不产出有效得分或会阻塞队列的测例（包括旧 ABI 失效项、无 `Summary:` 的耗时旧框架/基准项、必须由父控方介入否则卡死的项以及低性价比超时项；前文提及的 `mremap05`、`tst_cgctl` 等快速退出且不阻塞队列的旧框架与辅件项未列入该名单，仍会正常执行并计 `0` 分）。
 
-当前 `ltp-skips.tsv` 共记录 **148** 项跳过条目，按精确跳过原因归类统计如下：
+当前 `ltp-skips.tsv` 共记录 **151** 项跳过条目，按精确跳过原因归类统计如下：
 
 | 问题大类 | `ltp-skips.tsv` 原因标识（`reason`） | 项数 | 核心原因说明 |
 | :--- | :--- | ---: | :--- |
@@ -327,8 +327,9 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | **纯数据/构建缺失（2 项）** | `scheduler-input-data-not-executable` | 1 | `sched_datafile` 系 1.2 MB 纯字符数据，非可执行文件 |
 | | `published-without-libaio` | 1 | 发布盘未链接 `libaio`，导致测试直接退出且无 `Summary:` |
 | **低性价比超时项（13 项）** | `evaluation-time-budget-low-score`（12）、`evaluation-time-budget`（1） | 13 | 单核 QEMU 下耗时 `>= 60` 秒却最多换来 `1~2` 点原始分，按本地初赛 3600 秒时间预算性价比过低 |
+| **交换空间激活（3 项）** | `kernel-no-swap-backend` | 3 | 两架构发布盘中的 `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的 `swapon(path, flags)`。交换空间后端接入后可恢复这三项。 |
 
-跳过表共 148 项。其余 LTP 测例各有 **90 秒**的监督上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。降低单项上限可以让后续测例更早开始，同时会提前终止需要 90 秒以上才能完成的测例。 [单测例监督器](../../tests/oscomp/case.c)
+跳过表共 151 项。其余 LTP 测例各有 **90 秒**的监督上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。降低单项上限可以让后续测例更早开始，同时会提前终止需要 90 秒以上才能完成的测例。 [单测例监督器](../../tests/oscomp/case.c)
 
 ---
 
