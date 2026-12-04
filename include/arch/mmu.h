@@ -122,6 +122,25 @@ static inline void arch_mmu_sync_user(uint32_t targets, uint64_t address,
 #endif
 
 #if !defined(BOAROS_ARCH_AARCH64)
+static inline void arch_mmu_sync_user_space(const struct arch_mmu_user_space *space,
+    uint32_t targets, uint64_t address, uint64_t size, int instructions)
+{
+    (void)space;
+    arch_mmu_sync_user(targets, address, size, instructions);
+}
+
+static inline void arch_mmu_flush_space_address(const struct arch_mmu_user_space *space, uint64_t address)
+{
+    (void)space;
+    arch_mmu_flush_address(address);
+}
+
+static inline void arch_mmu_flush_space_all(const struct arch_mmu_user_space *space)
+{
+    (void)space;
+    arch_mmu_flush_all();
+}
+
 /* Other current backends publish kernel-written instructions through their
  * instruction fence. AArch64 also needs the writer's data-cache alias. */
 static inline void arch_mmu_clean_user_code_alias(const void *alias, size_t size)

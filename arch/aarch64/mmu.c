@@ -15,6 +15,9 @@ enum {
     TABLE_ENTRIES = 1U << TABLE_BITS,
     USER_LEAF_EDIT_BATCH = 16,
     USER_TLB_ADDRESS_LIMIT = 16,
+    ASID_WORD_BITS = 64,
+    ASID_WORDS = (1U << 16) / ASID_WORD_BITS,
+    ASID_GROUPS = ASID_WORDS / ASID_WORD_BITS,
     PTE_VALID = 1U,
     PTE_BLOCK = PTE_VALID,
     PTE_TABLE_PAGE = 3U,
@@ -36,9 +39,11 @@ enum {
 #define PTE_NORMAL_RODATA (PTE_NORMAL_DATA | PTE_READ_ONLY)
 #define PTE_DEVICE_DATA (PTE_PXN | PTE_UXN)
 #define PTE_ADDRESS_MASK UINT64_C(0x0000fffffffff000)
+#define TTBR_ASID_MASK (UINT64_C(0xffff) << AARCH64_ASID_SHIFT)
+#define TTBR_CONTEXT_MASK (PTE_ADDRESS_MASK | TTBR_ASID_MASK)
 
-/* Live page-table changes need an inner-shareable invalidation. Switching
- * one CPU's TTBR0 still invalidates its local ASID 0 only. */
+/* Live page-table changes and tag retirement cover every CPU, including
+ * CPUs caching this tag after switching to a different address space. */
 #if BOAROS_MAX_CPUS > 1
 #define AARCH64_TLBI_DOMAIN "is"
 #else
@@ -55,10 +60,59 @@ _Static_assert(ARCH_MMU_HUGE_SIZE == UINT64_C(1) << LEVEL2_SHIFT,
 extern unsigned char __kernel_start[], __kernel_text_end[], __kernel_rodata_end[];
 extern unsigned char __kernel_end[];
 static struct arch_mmu_page_table kernel_table;
+static uint64_t idle_user_root;
 static struct physical_page_allocator *kernel_window_allocator;
 static struct kernel_raw_lock kernel_window_lock = {
     .rank = KERNEL_RAW_RANK_MM, .initialized = KERNEL_RAW_INITIALIZED,
 };
+static struct kernel_raw_lock asid_lock = {
+    .rank = KERNEL_RAW_RANK_MM, .initialized = KERNEL_RAW_INITIALIZED,
+};
+/* First use takes the next unused tag. A two-level summary locates a
+ * returned tag without scanning the bitmap while holding the lock. */
+static uint64_t recycled_asids[ASID_WORDS], recycled_words[ASID_GROUPS];
+static uint32_t recycled_groups;
+static unsigned next_asid = AARCH64_SHARED_ASID + 1, asid_limit;
+
+static unsigned local_asid_limit(void)
+{
+    uint64_t tcr;
+    __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
+    return (tcr & (UINT64_C(1) << 36)) ? 1U << 16 : 1U << 8;
+}
+
+void aarch64_mmu_check_secondary_asids(void)
+{
+    if (local_asid_limit() != asid_limit) __builtin_trap();
+}
+
+static unsigned allocate_asid(void)
+{
+    KERNEL_RAW_SCOPE(guard, &asid_lock);
+    if (!recycled_groups) return next_asid < asid_limit ? next_asid++ : AARCH64_SHARED_ASID;
+    unsigned group = __builtin_ctz(recycled_groups);
+    unsigned word_bit = __builtin_ctzll(recycled_words[group]);
+    unsigned word = group * ASID_WORD_BITS + word_bit;
+    unsigned bit = __builtin_ctzll(recycled_asids[word]);
+    recycled_asids[word] &= ~(UINT64_C(1) << bit);
+    if (!recycled_asids[word]) {
+        recycled_words[group] &= ~(UINT64_C(1) << word_bit);
+        if (!recycled_words[group]) recycled_groups &= ~(1U << group);
+    }
+    return word * ASID_WORD_BITS + bit;
+}
+
+static void recycle_asid(unsigned asid)
+{
+    unsigned word = asid / ASID_WORD_BITS;
+    unsigned group = word / ASID_WORD_BITS;
+    uint64_t bit = UINT64_C(1) << (asid % ASID_WORD_BITS);
+    KERNEL_RAW_SCOPE(guard, &asid_lock);
+    if (recycled_asids[word] & bit) __builtin_trap();
+    recycled_asids[word] |= bit;
+    recycled_words[group] |= UINT64_C(1) << (word % ASID_WORD_BITS);
+    recycled_groups |= 1U << group;
+}
 
 static uint64_t *table_address(uint64_t descriptor)
 {
@@ -188,6 +242,8 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     control &= ~(UINT64_C(1) << 19); /* WXN */
     control |= (1U << 12) | (1U << 2) | 1U; /* I, C, M */
     __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(control) : "memory");
+    idle_user_root = empty_user_root;
+    asid_limit = local_asid_limit();
     kernel_table = (struct arch_mmu_page_table){
         .allocator = allocator, .root_address = root, .state = ARCH_MMU_STATE_ACTIVE,
     };
@@ -311,6 +367,7 @@ static enum arch_mmu_status init_user_space(struct arch_mmu_user_space *space,
     if (!root) return ARCH_MMU_STATUS_NO_MEMORY;
     *space = (struct arch_mmu_user_space){
         .allocator = allocator, .root_address = root, .state = ARCH_MMU_USER_SPACE_LIVE,
+        .asid = allocate_asid(),
     };
     return ARCH_MMU_STATUS_OK;
 }
@@ -329,11 +386,16 @@ int aarch64_user_space_create(struct physical_page_allocator *allocator,
     return arch_mmu_user_space_init(space, allocator, aarch64_kernel_page_table()) == ARCH_MMU_STATUS_OK;
 }
 
-enum arch_mmu_status arch_mmu_user_space_context(const struct arch_mmu_user_space *space, uint64_t *root)
+static uint64_t user_space_context(const struct arch_mmu_user_space *space)
 {
-    if (!space || !root) return ARCH_MMU_STATUS_INVALID;
+    return space->root_address | ((uint64_t)space->asid << AARCH64_ASID_SHIFT);
+}
+
+enum arch_mmu_status arch_mmu_user_space_context(const struct arch_mmu_user_space *space, uint64_t *context)
+{
+    if (!space || !context) return ARCH_MMU_STATUS_INVALID;
     if (!user_space_live(space)) return ARCH_MMU_STATUS_STATE;
-    *root = space->root_address;
+    *context = user_space_context(space);
     return ARCH_MMU_STATUS_OK;
 }
 
@@ -349,25 +411,32 @@ enum arch_mmu_status arch_mmu_user_space_move(struct arch_mmu_user_space *destin
 
 uint64_t arch_mmu_current_context(void)
 {
-    uint64_t root;
-    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(root));
-    return root & PTE_ADDRESS_MASK;
+    uint64_t context;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(context));
+    return context & TTBR_CONTEXT_MASK;
 }
 
-enum arch_mmu_status arch_mmu_switch_context(uint64_t root)
+enum arch_mmu_status arch_mmu_switch_context(uint64_t context)
 {
-    if (!root || (root & ~PTE_ADDRESS_MASK) || root == kernel_table.root_address)
+    uint64_t root = context & PTE_ADDRESS_MASK;
+    uint64_t asid = context >> AARCH64_ASID_SHIFT;
+    if (!root || root == kernel_table.root_address || (context & ~TTBR_CONTEXT_MASK) ||
+        asid >= asid_limit || ((root == idle_user_root) != (asid == 0)))
         return ARCH_MMU_STATUS_INVALID;
     KERNEL_IRQ_SCOPE(irq);
-    if (root != arch_mmu_current_context()) {
-        /* Both user roots use ASID 0. Keep the global TTBR1 translations. */
-        __asm__ volatile("dsb ishst\n\tmsr ttbr0_el1, %0\n\tisb\n\t"
-                         "tlbi aside1, xzr\n\tdsb ish\n\tisb" :: "r"(root) : "memory");
+    if (context != arch_mmu_current_context()) {
+        __asm__ volatile("dsb ishst\n\tmsr ttbr0_el1, %0\n\tisb" :: "r"(context) : "memory");
+        if (asid == AARCH64_SHARED_ASID) {
+            /* Only exhausted pools can reuse an ASID on this CPU without
+             * retiring its former owner first. The empty root owns tag 0. */
+            uint64_t tag = (uint64_t)AARCH64_SHARED_ASID << AARCH64_ASID_SHIFT;
+            __asm__ volatile("tlbi aside1, %0\n\tdsb ish\n\tisb" :: "r"(tag) : "memory");
+        }
     }
     return ARCH_MMU_STATUS_OK;
 }
 
-void aarch64_user_sync_translations(uint64_t address, uint64_t size)
+static void sync_translations(uint64_t tag, uint64_t address, uint64_t size)
 {
     if (!size) return;
     if (size != UINT64_MAX && (address >= AARCH64_USER_TOP ||
@@ -375,14 +444,19 @@ void aarch64_user_sync_translations(uint64_t address, uint64_t size)
         __builtin_trap();
     __asm__ volatile("dsb ishst" ::: "memory");
     if (size > USER_TLB_ADDRESS_LIMIT * BOAROS_PAGE_SIZE) {
-        __asm__ volatile("tlbi aside1" AARCH64_TLBI_DOMAIN ", xzr" ::: "memory");
+        __asm__ volatile("tlbi aside1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(tag) : "memory");
     } else {
         for (uint64_t end = address + size; address < end; address += BOAROS_PAGE_SIZE) {
-            uint64_t operand = address >> BOAROS_PAGE_SHIFT;
+            uint64_t operand = tag | (address >> BOAROS_PAGE_SHIFT);
             __asm__ volatile("tlbi vae1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(operand) : "memory");
         }
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
+void aarch64_user_sync_translations(const struct arch_mmu_user_space *space, uint64_t address, uint64_t size)
+{
+    sync_translations((uint64_t)space->asid << AARCH64_ASID_SHIFT, address, size);
 }
 
 void aarch64_user_note_protection_sync(struct arch_mmu_user_space *space, uint64_t size)
@@ -391,14 +465,9 @@ void aarch64_user_note_protection_sync(struct arch_mmu_user_space *space, uint64
     else space->protect_address_flushes += size >> BOAROS_PAGE_SHIFT;
 }
 
-void arch_mmu_flush_address(uint64_t address)
-{
-    aarch64_user_sync_translations(address & ~BOAROS_PAGE_MASK, BOAROS_PAGE_SIZE);
-}
-
 void arch_mmu_flush_all(void)
 {
-    aarch64_user_sync_translations(0, UINT64_MAX);
+    sync_translations(arch_mmu_current_context() & TTBR_ASID_MASK, 0, UINT64_MAX);
 }
 
 int arch_mmu_new_translation_needs_sync(void)
@@ -421,10 +490,11 @@ void arch_mmu_sync_instruction_cpus(uint32_t targets)
 #endif
 }
 
-void arch_mmu_sync_user(uint32_t targets, uint64_t address, uint64_t size, int instructions)
+void arch_mmu_sync_user_space(const struct arch_mmu_user_space *space, uint32_t targets,
+    uint64_t address, uint64_t size, int instructions)
 {
     check_sync_targets(targets);
-    aarch64_user_sync_translations(address, size);
+    aarch64_user_sync_translations(space, address, size);
     if (instructions) arch_mmu_sync_instruction_cpus(targets);
 }
 
@@ -626,8 +696,8 @@ enum arch_mmu_status arch_mmu_user_map_owned_page(struct arch_mmu_user_space *sp
     }
     if (!status) {
         KERNEL_IRQ_SCOPE(irq);
-        if (arch_mmu_current_context() == space->root_address)
-            arch_mmu_sync_user(0, address, BOAROS_PAGE_SIZE, permissions & ARCH_MMU_EXECUTE);
+        if (arch_mmu_current_context() == user_space_context(space))
+            arch_mmu_sync_user_space(space, 0, address, BOAROS_PAGE_SIZE, permissions & ARCH_MMU_EXECUTE);
     }
 
 release:
@@ -852,7 +922,7 @@ enum arch_mmu_status arch_mmu_user_lookup(const struct arch_mmu_user_space *spac
 enum arch_mmu_status arch_mmu_user_space_populate(struct arch_mmu_user_space *space,
     uint64_t address, const void *source, size_t size)
 {
-    if (!user_space_live(space) || arch_mmu_current_context() == space->root_address)
+    if (!user_space_live(space) || arch_mmu_current_context() == user_space_context(space))
         return ARCH_MMU_STATUS_STATE;
     if ((!source && size) || address > AARCH64_USER_TOP || size > AARCH64_USER_TOP - address)
         return ARCH_MMU_STATUS_INVALID;
@@ -930,7 +1000,7 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
                               uint64_t *slot, uint64_t replacement, uint32_t order)
 {
     KERNEL_IRQ_SCOPE(irq);
-    int active = arch_mmu_current_context() == space->root_address;
+    int active = arch_mmu_current_context() == user_space_context(space);
     uint64_t previous = *slot;
     int frame_changed = ((previous ^ replacement) & PTE_ADDRESS_MASK) != 0;
     if (leaf_executable(replacement) && (!leaf_executable(previous) || frame_changed))
@@ -941,12 +1011,12 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
         /* A remote memory writer can replace a leaf while another CPU uses
          * this root. Withdraw the entire old mapping before publishing. */
         *slot = 0;
-        aarch64_user_sync_translations(address, user_leaf_size(order));
+        aarch64_user_sync_translations(space, address, user_leaf_size(order));
         *slot = replacement;
         __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
     } else {
         __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
-        if (active) aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
+        if (active) arch_mmu_flush_space_address(space, address);
     }
 }
 
@@ -1403,9 +1473,13 @@ static void destroy_user_table(struct physical_page_allocator *allocator, uint64
 enum arch_mmu_status arch_mmu_user_space_destroy(struct arch_mmu_user_space *space)
 {
     if (!space) return ARCH_MMU_STATUS_INVALID;
-    if (!user_space_live(space) || arch_mmu_current_context() == space->root_address)
+    if (!user_space_live(space) || arch_mmu_current_context() == user_space_context(space))
         return ARCH_MMU_STATUS_STATE;
+    /* The callers have switched away, but any CPU can still cache this
+     * tag. Finish invalidation before freeing the tables or reusing it. */
+    arch_mmu_flush_space_all(space);
     destroy_user_table(space->allocator, space->root_address, LEVEL1_SHIFT);
+    if (space->asid != AARCH64_SHARED_ASID) recycle_asid(space->asid);
     *space = (struct arch_mmu_user_space){.state = ARCH_MMU_USER_SPACE_DESTROYED};
     return ARCH_MMU_STATUS_OK;
 }

@@ -152,6 +152,7 @@ _Noreturn void aarch64_secondary_main(struct secondary_boot *boot)
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
     if (!cpu->logical_id || cpu->logical_id >= topology.count || cpu != boot->cpu ||
         (affinity & AARCH64_MPIDR_AFFINITY) != cpu->hardware_id) __builtin_trap();
+    aarch64_mmu_check_secondary_asids();
     aarch64_enable_user_features();
     kernel_cpu_secondary_attach(cpu, boot->stack_low, boot->stack_high);
     aarch64_virt_local_irq_init();

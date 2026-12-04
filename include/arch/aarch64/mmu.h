@@ -69,6 +69,7 @@ struct arch_mmu_user_space {
     uint64_t protect_address_flushes;
     uint64_t protect_global_flushes;
     enum arch_mmu_user_space_state state;
+    uint16_t asid;
 };
 
 struct arch_mmu_mapping {
@@ -200,12 +201,27 @@ uint64_t arch_mmu_user_thp_base_entry(uint64_t physical, const struct kernel_mm_
 void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *, const struct kernel_mm_leaf *,
     uint64_t table);
 /* Pass UINT64_MAX for size when a parent table was detached. */
-void aarch64_user_sync_translations(uint64_t address, uint64_t size);
+void aarch64_user_sync_translations(const struct arch_mmu_user_space *, uint64_t address, uint64_t size);
 void aarch64_user_note_protection_sync(struct arch_mmu_user_space *, uint64_t size);
-void arch_mmu_flush_address(uint64_t address);
 void arch_mmu_flush_all(void);
 int arch_mmu_new_translation_needs_sync(void);
-void arch_mmu_sync_user(uint32_t targets, uint64_t address, uint64_t size, int instructions);
+void arch_mmu_sync_user_space(const struct arch_mmu_user_space *, uint32_t targets,
+    uint64_t address, uint64_t size, int instructions);
+void aarch64_mmu_check_secondary_asids(void);
+/* TTBR0 tag 0 belongs to the empty kernel root, tag 1 is shared on exhaustion. */
+enum { AARCH64_ASID_SHIFT = 48, AARCH64_SHARED_ASID = 1 };
+static inline int aarch64_context_is_tagged(uint64_t context)
+{
+    return (context >> AARCH64_ASID_SHIFT) > AARCH64_SHARED_ASID;
+}
+static inline void arch_mmu_flush_space_address(const struct arch_mmu_user_space *space, uint64_t address)
+{
+    aarch64_user_sync_translations(space, address & ~BOAROS_PAGE_MASK, BOAROS_PAGE_SIZE);
+}
+static inline void arch_mmu_flush_space_all(const struct arch_mmu_user_space *space)
+{
+    aarch64_user_sync_translations(space, 0, UINT64_MAX);
+}
 void arch_mmu_sync_instruction_cpus(uint32_t targets);
 void arch_mmu_sync_instructions(void);
 void arch_mmu_clean_user_code_alias(const void *alias, size_t size);

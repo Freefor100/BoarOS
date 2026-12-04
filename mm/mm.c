@@ -1163,7 +1163,7 @@ static void truncate_file_residents(void *owner, struct kernel_vfs_node *node,
         { KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
           mm_generation_advance(&record->instruction_generation);
           targets = mm_sync_targets(record,0); }
-        arch_mmu_sync_user(targets, 0, UINT64_MAX, 1);
+        arch_mmu_sync_user_space(&record->space, targets, 0, UINT64_MAX, 1);
     }
     struct mm_file_resident *retired=record->retired_file_residents;
     record->retired_file_residents=0;
@@ -2548,11 +2548,11 @@ static uint32_t note_fault_change_locked(struct kernel_mm_record *record,
 #endif
     return note_tlb_change_locked(record, batch, instructions);
 }
-static void sync_tlb_change(uint32_t targets, uint64_t address,
+static void sync_tlb_change(const struct kernel_mm_record *record, uint32_t targets, uint64_t address,
     uint64_t size, int instructions)
 {
     COST_SCOPE(sync_cost, MM_SYNC_TICKS);
-    arch_mmu_sync_user(targets, address, size, instructions);
+    arch_mmu_sync_user_space(&record->space, targets, address, size, instructions);
 }
 
 static void retirement_complete(struct kernel_mm_record *record, unsigned batches)
@@ -2566,7 +2566,7 @@ static void finish_tlb_change(struct kernel_mm_record *record,
     struct kernel_mm_retirement *batch, uint32_t targets, uint64_t address,
     uint64_t size, int instructions)
 {
-    sync_tlb_change(targets, address, size, instructions);
+    sync_tlb_change(record, targets, address, size, instructions);
     if (batch->count) {
         _Static_assert(KERNEL_MM_RETIRE_CAPACITY <= PHYSICAL_PAGE_REFERENCE_BATCH_MAX,
                        "one allocator guard per retirement batch");
@@ -2585,7 +2585,7 @@ static void finish_fault_change(struct kernel_mm_record *record,
         int translations=arch_mmu_new_translation_needs_sync();
         if (!translations && !instructions) return;
         kernel_preempt_disable();
-        if (translations) arch_mmu_sync_user(0,address,size,0);
+        if (translations) arch_mmu_sync_user_space(&record->space,0,address,size,0);
         if (instructions) arch_mmu_sync_instruction_cpus(targets);
         kernel_preempt_enable();
         return;
@@ -2605,12 +2605,13 @@ static void mm_operation_release(struct mm_operation *operation)
         {
             COST_SCOPE(sync_cost, MM_SYNC_TICKS);
 #if defined(BOAROS_ARCH_LOONGARCH)
-            arch_mmu_sync_user(operation->sync_targets,operation->sync_start,
+            arch_mmu_sync_user_space(&operation->record->space,operation->sync_targets,operation->sync_start,
                 operation->sync_end-operation->sync_start,0);
 #else
             if (operation->sync_targets) __builtin_trap();
             if (arch_mmu_new_translation_needs_sync())
-                arch_mmu_sync_user(0,operation->sync_start,operation->sync_end-operation->sync_start,0);
+                arch_mmu_sync_user_space(&operation->record->space,0,operation->sync_start,
+                    operation->sync_end-operation->sync_start,0);
 #endif
         }
         operation->sync_start = operation->sync_end = 0;
@@ -4491,7 +4492,7 @@ static enum kernel_mm_status unmap_space_range_mode(
             if (count == capacity) break;
         }
         if (count) {
-            sync_tlb_change(targets, nonleaf ? 0 : residents.first,
+            sync_tlb_change(record, targets, nonleaf ? 0 : residents.first,
                 nonleaf ? UINT64_MAX : last_end - residents.first, 0);
             for (unsigned i = 0; i < count; i++)
                 kernel_mm_retirement_release(record->space.allocator, &batches[i]);
@@ -6043,6 +6044,10 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
 {
 #if defined(BOAROS_ARCH_LOONGARCH) && BOAROS_MAX_CPUS > 1
     (void)borrow_kernel_root;
+#elif defined(BOAROS_ARCH_AARCH64)
+    /* A kernel-only task uses the empty TTBR0. The last user can then
+     * retire its tag once active_cpus is empty, even on another CPU. */
+    borrow_kernel_root = 0;
 #endif
     /* 在整个本地交接期间不允许被抢占；这里不分配、不进固件、无两个MM锁嵌套。 */
     uintptr_t irq = arch_interrupt_save();
@@ -6089,6 +6094,15 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
 #if defined(__riscv)
         if (tagged) riscv_sv39_switch_user_context(context, record->futex_id, generation, logical);
         else
+#elif defined(BOAROS_ARCH_AARCH64)
+        if (aarch64_context_is_tagged(context)) {
+#if BOAROS_COST_DIAGNOSTICS
+            if (arch_mmu_current_context() != context) COST_ADD(MM_ACTIVATE_TLB_TAGGED_SWITCHES, 1);
+#endif
+            /* Page-table writers invalidate this tag with an inner-shareable
+             * broadcast, including while this CPU is using another root. */
+            if (arch_mmu_switch_context(context) != ARCH_MMU_STATUS_OK) __builtin_trap();
+        } else
 #endif
         {
             int changed = arch_mmu_current_context() != context;
@@ -7721,7 +7735,7 @@ static enum kernel_mm_status cached_write_fault(struct mm_operation *operation,
 #else
     /* The physical page is unchanged and write permission only increases.
      * A hart retaining a read-only entry fences locally if its store faults. */
-    sync_tlb_change(0,address,BOAROS_PAGE_SIZE,0);
+    sync_tlb_change(record,0,address,BOAROS_PAGE_SIZE,0);
 #endif
     kernel_page_cache_write_end(&permit);
     status=KERNEL_MM_STATUS_OK;
@@ -7780,7 +7794,7 @@ static enum kernel_mm_status secret_object_fault(struct mm_operation *operation,
     }
     if (status == KERNEL_MM_STATUS_OK) {
         if (!(leaf.permissions & access)) return KERNEL_MM_STATUS_ACCESS;
-        arch_mmu_flush_address(address);
+        arch_mmu_flush_space_address(&record->space, address);
         return KERNEL_MM_STATUS_OK;
     }
     if (status != KERNEL_MM_STATUS_NOT_MAPPED) return status;
@@ -8127,7 +8141,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
             kernel_raw_lock_release(&guard);
 #if !defined(BOAROS_ARCH_LOONGARCH)
             if ((leaf.permissions & KERNEL_MM_WRITE) && !force && !operation->populate && !operation->fault_pin) {
-                arch_mmu_flush_address(address);
+                arch_mmu_flush_space_address(&record->space, address);
                 goto finish;
             }
 #endif
@@ -8137,7 +8151,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
         if (status == KERNEL_MM_STATUS_OK && ((leaf.permissions & access) || (force && access == KERNEL_MM_READ))) {
             kernel_raw_lock_release(&guard);
             if (!operation->populate && !operation->population_next) {
-                arch_mmu_flush_all();
+                arch_mmu_flush_space_all(&record->space);
                 if (vma->permissions & KERNEL_MM_EXECUTE) arch_mmu_sync_instructions();
             }
             goto finish;
@@ -8555,7 +8569,7 @@ static __attribute__((noinline)) int userfault_resume_resident_trap(struct kerne
      * which completes local translation and instruction sync under the
      * writer gate. On SMP the faulting task may resume on a different CPU. */
     if (BOAROS_MAX_CPUS > 1) {
-        arch_mmu_flush_all();
+        arch_mmu_flush_space_all(&record->space);
         if (view->vma.permissions & KERNEL_MM_EXECUTE) arch_mmu_sync_instructions();
     }
     return 1;
@@ -8660,7 +8674,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
             if (!operation->populate) {
                 /* Another CPU may have published this leaf or its parents
                  * after the hardware fault cached an invalid translation. */
-                arch_mmu_flush_all();
+                arch_mmu_flush_space_all(&record->space);
                 if (vma->permissions & KERNEL_MM_EXECUTE) arch_mmu_sync_instructions();
             }
             return KERNEL_MM_STATUS_OK;
@@ -8716,7 +8730,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 /* The PTE still refers to the same page. Remote read-only
                  * translations can retry through the already-writable case. */
                 if (batch.count) __builtin_trap();
-                sync_tlb_change(0, address, BOAROS_PAGE_SIZE, 0);
+                sync_tlb_change(record, 0, address, BOAROS_PAGE_SIZE, 0);
 #endif
                 return KERNEL_MM_STATUS_OK;
             }
@@ -9301,7 +9315,7 @@ static enum kernel_mm_status huge_fault(struct mm_operation *operation,uint64_t 
                     enum kernel_mm_status pinned=pin_mapping(operation->mm,record,address,access,operation->fault_pin,0,force);
                     if (pinned) return pinned;
                 }
-                arch_mmu_flush_all();
+                arch_mmu_flush_space_all(&record->space);
                 return KERNEL_MM_STATUS_OK;
             }
             if (v->kind!=KERNEL_VMA_KIND_HUGETLB_PRIVATE || access!=KERNEL_MM_WRITE)
@@ -9565,7 +9579,7 @@ static enum kernel_mm_status transparent_fault(struct mm_operation *operation,ui
                 if (operation->fault_pin)
                     return pin_mapping(operation->mm,record,address,access,operation->fault_pin,0,force);
                 kernel_raw_lock_release(&guard);
-                arch_mmu_flush_all();
+                arch_mmu_flush_space_all(&record->space);
                 if (vma->permissions&KERNEL_MM_EXECUTE) arch_mmu_sync_instructions();
                 return KERNEL_MM_STATUS_OK;
             }
@@ -9850,7 +9864,7 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
             { KERNEL_RAW_WRITE_SCOPE(raw,&record->metadata);
               mm_generation_advance(&record->instruction_generation);
               targets=mm_sync_targets(record,0); }
-            arch_mmu_sync_user(targets,current & ~BOAROS_PAGE_MASK,BOAROS_PAGE_SIZE,1);
+            arch_mmu_sync_user_space(&record->space,targets,current & ~BOAROS_PAGE_MASK,BOAROS_PAGE_SIZE,1);
         }
     }
     return 0;
@@ -10300,7 +10314,7 @@ enum kernel_mm_status kernel_mm_copy_local_secret(struct kernel_mm *mm,uint64_t 
                     return KERNEL_MM_STATUS_ACCESS;
                 /* PTE revocation holds the writer side. Copy a bounded range
                  * through the caller's own page table without exporting an alias. */
-                arch_mmu_flush_address(current);
+                arch_mmu_flush_space_address(&record->space, current);
                 size_t count = length - *copied < 1024 ? length - *copied : 1024;
                 unsigned char *user = (void *)(uintptr_t)current;
                 unsigned char *bytes = (unsigned char *)buffer + *copied;

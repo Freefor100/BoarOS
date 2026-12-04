@@ -79,12 +79,16 @@ _start:
 
 .Lenable_boot_mmu:
     mrs     x2, id_aa64mmfr0_el1
+    ubfx    x5, x2, #4, #4         // ASIDBits
     and     x2, x2, #15
     cmp     x2, #5                  // Descriptors use at most 48-bit PA
     mov     x3, #5
     csel    x2, x2, x3, ls
     ldr     x3, =0xb5193519          // 39-bit, 4 KiB, WBWA, inner shareable
     orr     x2, x3, x2, lsl #32
+    cmp     x5, #2                  // A1=0: ASID comes from TTBR0_EL1
+    cset    x5, eq
+    orr     x2, x2, x5, lsl #36     // TCR_EL1.AS: 16 bits if implemented
     mov     x3, #0xff04             // Attr0 Device-nGnRE, Attr1 Normal WBWA
     dsb     sy
     msr     mair_el1, x3
