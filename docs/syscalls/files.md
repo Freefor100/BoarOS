@@ -331,6 +331,7 @@
   int openat(int dirfd, const char *pathname, int flags, ... /* mode_t mode */);
   ```
 - **支持与限制**：支持 `O_RDONLY/WRONLY/RDWR` 及 `CREAT/EXCL/NOCTTY/TRUNC/APPEND/NONBLOCK/DSYNC/SYNC/DIRECTORY/NOFOLLOW/NOATIME/CLOEXEC/LARGEFILE/PATH/TMPFILE`。**`O_TMPFILE` 仅支持 `tmpfs`/`hugetlbfs`/`ext4`**（其余 `-EOPNOTSUPP`）；**`O_DIRECT` 仅支持块设备及 `ext4`/`vfat`**（其余 `-EINVAL`）。带 `O_PATH` 时按传统行为屏蔽其余多余标志。
+- AArch64 的 `openat`、`openat2` 和 `fcntl` 使用 Linux arm64 的文件标志位。`O_DIRECTORY`、`O_NOFOLLOW`、`O_DIRECT`、`O_LARGEFILE` 分别占第 14、15、16、17 位，`O_TMPFILE` 包含本架构的 `O_DIRECTORY` 位。
 
 ## `close`
 

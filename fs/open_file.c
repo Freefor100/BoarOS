@@ -613,7 +613,7 @@ int kernel_open_file_create_memfd(struct kernel_heap *heap,const char *name,uint
      * without a persistent writer lease; execveat can use that same FD. */
     initialize_path_description(file,heap);
     file->kind=KERNEL_OPEN_FILE_KIND_REGULAR;
-    file->open_flags=0100002U; /* O_RDWR | O_LARGEFILE */
+    file->open_flags=2U | KERNEL_FILES_O_LARGEFILE; /* O_RDWR */
     *owner=file;
     return 0;
 }

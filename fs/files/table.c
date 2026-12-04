@@ -30,7 +30,6 @@
 #define LINUX_O_APPEND UINT64_C(00002000)
 #define LINUX_O_ACCMODE UINT64_C(00000003)
 #define LINUX_O_NONBLOCK UINT64_C(00004000)
-#define LINUX_O_LARGEFILE UINT64_C(00100000)
 #define LINUX_O_CLOEXEC UINT64_C(02000000)
 
 static int namespace_ioctl(struct kernel_files *files,struct kernel_namespace *ns,
