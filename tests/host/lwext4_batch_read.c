@@ -426,12 +426,22 @@ int main(int argc,char **argv)
     CHECK(ext4_fs_get_inode_ref_read(dev.fs,file.inode,&mapping)==EOK);
     bool extents=ext4_inode_has_flag(mapping.inode,EXT4_INODE_FLAG_EXTENTS);
     CHECK(ext4_fs_put_inode_ref(&mapping)==EOK);
-    if (extents) {
+    if (!extents) {
         struct ext4_read_extent_cache hint={0};
-        spans[0]=(struct file_read_span){0,out[0],sizeof(out[0]),0,0};
+        struct block_read_span disk_read;
+        struct file_read_span page={12*4096,out,dev.lg_bsize,0,0};
+        clear(&dev);
+        CHECK(ext4_file_plan_disk_read(&file,&page,&hint,1,&disk_read));
+        CHECK(disk_read.offset==dev.part_offset+tail*dev.lg_bsize &&
+            disk_read.buffer==out && disk_read.size==dev.lg_bsize);
+    } else {
+        struct ext4_read_extent_cache hint={0};
+        spans[0]=(struct file_read_span){dev.lg_bsize,out[0],sizeof(out[0]),0,0};
         CHECK(ext4_fpread_cached_batch(&file,spans,1,&read_workspace,UINT64_MAX,NULL,
-            EXT4_PREAD_DETACH_LAST,&hint,1)==EOK);
-        CHECK(hint.epoch==1 && hint.count==1 && hint.accepted_eof==65536+123 && out[0][0]==1);
+            0,&hint,1)==EOK);
+        CHECK(hint.epoch==1 && hint.count==1 && hint.accepted_eof==65536+123 &&
+            hint.runs[0].first==0 && out[0][0]==expected(dev.lg_bsize));
+        spans[0].offset=0;
         CHECK(ext4_fpread_cached_batch(&file,spans,1,&read_workspace,UINT64_MAX,NULL,
             EXT4_PREAD_DETACH_LAST,&hint,1)==EOK && out[0][0]==1);
         /* A new lease epoch must discard even a previously accepted mapping. */
@@ -441,6 +451,21 @@ int main(int argc,char **argv)
             EXT4_PREAD_DETACH_LAST,&hint,2)==EOK);
         CHECK(hint.epoch==2 && hint.runs[0].block<dev.lg_bcnt &&
             hint.accepted_eof==65536+123 && spans[0].completed==4096 && out[0][0]==1);
+        struct block_read_span disk_read;
+        struct file_read_span page={0,out,dev.lg_bsize,0,0};
+        clear(&dev);
+        CHECK(ext4_file_plan_disk_read(&file,&page,&hint,2,&disk_read));
+        CHECK(disk_read.offset==dev.part_offset+hint.runs[0].block*dev.lg_bsize &&
+            disk_read.buffer==out && disk_read.size==dev.lg_bsize);
+        CHECK(ext4_block_get(&dev,&cached,hint.runs[0].block)==EOK);
+        cached.buf->journal_pending=1;
+        CHECK(!ext4_file_plan_disk_read(&file,&page,&hint,2,&disk_read));
+        cached.buf->journal_pending=0;
+        CHECK(ext4_block_set(&dev,&cached)==EOK);
+        page.offset=8*4096;
+        CHECK(!ext4_file_plan_disk_read(&file,&page,&hint,2,&disk_read));
+        page.offset=65536;
+        CHECK(!ext4_file_plan_disk_read(&file,&page,&hint,2,&disk_read));
     }
     directory_batches(&dev);
     CHECK(ext4_fclose(&file)==EOK && ext4_umount("/")==EOK && ext4_device_unregister("batch")==EOK);

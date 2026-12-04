@@ -254,10 +254,10 @@ unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_
     const void **data, unsigned count);
 #endif
 
-/* A successful lookup also returns an owned physical-page reference. */
+/* The returned data is valid for the lifetime of the physical-page reference. */
 enum kernel_page_cache_status kernel_page_cache_lookup_nowait(
     struct kernel_page_cache *, const struct kernel_vfs_file *,
-    uint64_t index, uint64_t *address, size_t *valid, int no_reuse);
+    uint64_t position,uint64_t *address,size_t *valid,int no_reuse,bool request_cold,const void **data);
 /* 只借用当前已完成页；装入、resize或截断中的条目返回BUSY。 */
 int kernel_page_cache_resident(struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t index);
 /* Search a backend hole or unwritten run without loading pages. End is the
@@ -387,6 +387,8 @@ struct kernel_page_cache_prediction { uint64_t cookie,end; };
  * not a promise that an active request has loaded its complete range. */
 struct kernel_page_cache_prediction kernel_page_cache_readahead(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node,uint64_t first,unsigned pages,uint64_t cookie);
+void kernel_page_cache_prefetch_explicit(struct kernel_page_cache *,
+    struct kernel_vfs_node *,uint64_t first,unsigned pages);
 void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_t cookie);
 #endif
 
@@ -394,6 +396,10 @@ void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_
  * Its cleanup task starts the background threads once joining is possible. */
 int kernel_page_cache_start_executor(struct kernel_page_cache *cache);
 int kernel_page_cache_start_background(struct kernel_page_cache *cache);
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+/* Mount owner opts in before starting the cache workers. */
+void kernel_page_cache_enable_read_overlap(struct kernel_page_cache *cache);
+#endif
 int kernel_page_cache_start_worker(struct kernel_page_cache *cache);
 void kernel_page_cache_stop_worker(struct kernel_page_cache *cache);
 

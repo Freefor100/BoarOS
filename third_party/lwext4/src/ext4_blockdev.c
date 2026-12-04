@@ -146,12 +146,15 @@ int ext4_block_fini(struct ext4_blockdev *bdev)
 	if (!bdev->bdif->ph_refctr)
 		return EOK;
 
-	bdev->bdif->ph_refctr--;
-	if (bdev->bdif->ph_refctr)
+	if (bdev->bdif->ph_refctr > 1) {
+		bdev->bdif->ph_refctr--;
 		return EOK;
+	}
 
-	/*Low level block fini*/
-	return bdev->bdif->close(bdev);
+	int result = bdev->bdif->close(bdev);
+	if (result == EOK)
+		bdev->bdif->ph_refctr = 0;
+	return result;
 }
 
 static void ext4_block_end_write(struct ext4_bcache *bc, struct ext4_buf *buf, int error,

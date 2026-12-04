@@ -997,6 +997,7 @@ static int can_reclaim_clean(const struct kernel_vfs_instance *instance,
 static uint64_t reclaim_instances(struct physical_page_allocator *allocator,uint64_t target_pages,
     unsigned sources,unsigned pressure)
 {
+    bool count_released=target_pages!=UINT64_MAX || pressure;
     struct kernel_vfs_instance *current=NULL;
     size_t remaining=0;
     {
@@ -1012,7 +1013,7 @@ static uint64_t reclaim_instances(struct physical_page_allocator *allocator,uint
     }
     uint64_t released=0;
     while (current && remaining--) {
-        uint64_t before=physical_page_available(allocator);
+        uint64_t before=count_released?physical_page_available(allocator):0;
         if ((sources&RECLAIM_DATA) && current->page_cache)
             kernel_page_cache_drop_clean(current->page_cache);
         if (sources&RECLAIM_METADATA) {
@@ -1036,8 +1037,10 @@ static uint64_t reclaim_instances(struct physical_page_allocator *allocator,uint
             }
             if (current->ops->reclaim_clean) current->ops->reclaim_clean(current);
         }
-        uint64_t after=physical_page_available(allocator);
-        if (after>before) released+=after-before;
+        if (count_released) {
+            uint64_t after=physical_page_available(allocator);
+            if (after>before) released+=after-before;
+        }
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         /* The current owner keeps its registry links alive. Borrow the next
          * eligible instance before returning this owner; never keep a raw

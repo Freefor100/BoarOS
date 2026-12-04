@@ -173,7 +173,12 @@ static inline uint64_t unreserved_blocks(struct ext4_fs *fs)
 {
     uint64_t free=ext4_sb_get_free_blocks_cnt(&fs->sb);
     uint64_t reserved=fs->reserved_blocks+fs->delayed_blocks+fs->delayed_extent_blocks;
-    if (reserved>free) __builtin_trap();
+    /* A legacy writeback may have allocated blocks for credits it will
+     * retire after data completion. Other requests cannot spend them. */
+    if (reserved>free) {
+        if (fs->ext2_format) return 0;
+        __builtin_trap();
+    }
     return free-reserved;
 }
 
@@ -421,8 +426,16 @@ uint32_t ext4_fs_available_inodes(struct ext4_fs *fs)
 
 static uint32_t reserve_block_range(struct ext4_fs *fs,uint32_t count,bool exact)
 {
-    if (!fs->jbd_journal)return count;
+    if (!fs->jbd_journal && !fs->ext2_format) return count;
     struct ext4_operation *operation=ext4_current_operation(fs);
+    if (!fs->jbd_journal) {
+        EXT4_SPACE_READ_SCOPE(space,fs);
+        uint64_t held=fs->delayed_blocks+fs->delayed_extent_blocks;
+        if (operation) held-=operation->delalloc_credit*(1U+EXT4_EXTENT_MAX_DEPTH);
+        uint64_t free=ext4_sb_get_free_blocks_cnt(&fs->sb);
+        uint64_t available=free>held?free-held:0;
+        return count<=available ? count : exact ? 0 : (uint32_t)available;
+    }
     if (!operation)__builtin_trap();
     EXT4_SPACE_SCOPE(space,fs);
     uint64_t *consumed=&operation->delalloc_used;
@@ -1383,11 +1396,15 @@ static int ext4_umount_locked(const char *mount_point)
     int nojournal_error=__atomic_load_n(&mp->fs.nojournal_error,__ATOMIC_ACQUIRE);
     if (nojournal_error) return nojournal_error;
 	int r = EOK;
+	bool journal_stable = mp->fs.jbd_journal && !mp->journal_stopped;
 	if (mp->fs.jbd_journal && !mp->journal_stopped)
 		r = ext4_orphan_recover(mount_point);
 	if (r != EOK) return r;
 	r = ext4_journal_stop(mount_point);
 	if (r != EOK) return r;
+	/* Journal stop has made the clean primary and empty log durable.
+	 * Preserve the final barrier if the cache still has home writes. */
+	journal_stable = journal_stable && SLIST_EMPTY(&mp->bc.dirty_list);
 	/* A failed write retains the mounted cache, device binding and inode
 	 * owner. Only the successful final teardown makes the mount reusable. */
 	r = ext4_block_cache_flush(mp->fs.bdev);
@@ -1404,7 +1421,7 @@ static int ext4_umount_locked(const char *mount_point)
 	}
 	r = ext4_fs_fini(&mp->fs);
 	if (r != EOK) return r;
-	if (!mp->fs.read_only) {
+	if (!mp->fs.read_only && !journal_stable) {
 		r = ext4_blockdev_flush(mp->fs.bdev);
         if (r != EOK) {
             if (!ext4_sb_feature_com(&mp->fs.sb,EXT4_FCOM_HAS_JOURNAL)) {
@@ -1517,10 +1534,8 @@ static struct ext4_mountpoint *ext4_get_mount(const char *path)
 }
 
 __unused
-static int __ext4_journal_start(const char *mount_point)
+static int __ext4_journal_start(struct ext4_mountpoint *mp, bool defer_activation)
 {
-	struct ext4_mountpoint *mp = ext4_get_mount(mount_point);
-	if (!mp) return ENOENT;
 	if (mp->fs.read_only || !ext4_sb_feature_com(ext4_fs_super(&mp->fs),
 						EXT4_FCOM_HAS_JOURNAL)) return EOK;
 	if (mp->fs.jbd_fs)
@@ -1529,7 +1544,8 @@ static int __ext4_journal_start(const char *mount_point)
 	int r = jbd_get_fs(&mp->fs, &mp->jbd_fs);
 	if (r != EOK) return r;
 	mp->fs.jbd_fs = &mp->jbd_fs;
-	r = jbd_journal_start(&mp->jbd_fs, &mp->jbd_journal);
+	r = defer_activation ? jbd_journal_start_clean(&mp->jbd_fs, &mp->jbd_journal) :
+		jbd_journal_start(&mp->jbd_fs, &mp->jbd_journal);
 	if (r != EOK) {
 		if (jbd_journal_error(&mp->jbd_journal)) {
 			mp->fs.jbd_journal = &mp->jbd_journal;
@@ -1597,9 +1613,10 @@ static int __ext4_recover(const char *mount_point)
 		if (r != EOK) goto Finish;
 		mp->fs.jbd_fs = jbd_fs;
 		mp->journal_stopped = true;
+		bool may_replay = jbd_fs->sb.start != 0;
 		r = jbd_recover(jbd_fs);
 		/* Replay may have restored only a prefix before reporting an error. */
-		ext4_fs_reset_inode_locations(&mp->fs);
+		if (may_replay) ext4_fs_reset_inode_locations(&mp->fs);
 		int cleanup = jbd_put_fs(jbd_fs);
 		if (cleanup == EOK) {
 			mp->fs.jbd_fs = NULL;
@@ -1831,6 +1848,11 @@ static int __ext4_trans_start(struct ext4_mountpoint *mp, bool wait)
         operation->depth++;
         return EOK;
     }
+    if (__builtin_expect(journal->activation_pending, 0)) {
+        if (!wait) return EAGAIN;
+        int result = jbd_journal_activate(journal);
+        if (result != EOK) return result;
+    }
     if (!journal->grouped) {
         bool reuse;
         {
@@ -2028,24 +2050,24 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
     return result;
 }
 
-static int ext4_journal_start_locked(const char *mount_point __unused)
-{
-	int r = EOK;
-#if CONFIG_JOURNALING_ENABLE
-	r = __ext4_journal_start(mount_point);
-#endif
-	return r;
-}
-
-int ext4_journal_start(const char *mount_point __unused)
+static int ext4_journal_start_mode(const char *mount_point, bool defer_activation __unused)
 {
 	struct ext4_mountpoint *mp = ext4_get_mount(mount_point);
 	if (!mp) return ENOENT;
 	EXT4_MP_LOCK(mp);
-	int result = ext4_journal_start_locked(mount_point);
+	int r = EOK;
+#if CONFIG_JOURNALING_ENABLE
+	r = __ext4_journal_start(mp, defer_activation);
+#endif
 	EXT4_MP_UNLOCK(mp);
-	return result;
+	return r;
 }
+
+int ext4_journal_start(const char *mount_point)
+{ return ext4_journal_start_mode(mount_point, false); }
+
+int ext4_journal_start_clean(const char *mount_point)
+{ return ext4_journal_start_mode(mount_point, true); }
 
 int ext4_journal_group_enable(const char *mount_point,
 	const struct ext4_journal_runtime *runtime, size_t memory_limit)
@@ -2058,7 +2080,7 @@ int ext4_journal_group_enable(const char *mount_point,
 	if (!runtime || !runtime->now_ns || !memory_limit) r = EINVAL;
 	{
 	EXT4_STATE_SCOPE(state, &mp->fs);
-	if (r == EOK && (journal->grouped || mp->fs.active_operations)) r = EBUSY;
+	if (r == EOK && (journal->group_armed || mp->fs.active_operations)) r = EBUSY;
 	}
 	if (r == EOK) r = jbd_journal_purge_cp_trans(journal, true, false);
 	if (r == EOK) {
@@ -2080,6 +2102,11 @@ static int ext4_journal_group_run(const char *mount_point, bool force,
 	if (!mp) return ENOENT;
 	EXT4_MP_LOCK(mp);
 	struct jbd_journal *journal = mp->fs.jbd_journal;
+	if (journal && journal->activation_pending && journal->group_armed) {
+		int result = jbd_journal_error(journal);
+		EXT4_MP_UNLOCK(mp);
+		return result;
+	}
 	int r;
 	enum jbd_journal_stage selected;
 	{
@@ -2137,6 +2164,11 @@ static int ext4_journal_wait_reclaim(const char *mount_point, bool drain, bool m
     if (!mp) return ENOENT;
     EXT4_MP_LOCK(mp);
     struct jbd_journal *journal = mp->fs.jbd_journal;
+    if (journal && journal->activation_pending && journal->group_armed) {
+        int result = jbd_journal_error(journal);
+        EXT4_MP_UNLOCK(mp);
+        return result;
+    }
     int r;
     struct jbd_journal_reclaim goal = {0};
     {
@@ -2170,6 +2202,11 @@ int ext4_journal_group_progress(const char *mount_point, struct ext4_journal_pro
 	if (!mp || !progress) return EINVAL;
 	EXT4_MP_LOCK(mp);
 	struct jbd_journal *journal = mp->fs.jbd_journal;
+	if (journal && journal->activation_pending && journal->group_armed) {
+		*progress = (struct ext4_journal_progress){.error = jbd_journal_error(journal)};
+		EXT4_MP_UNLOCK(mp);
+		return EOK;
+	}
 	int r;
 	{
 	EXT4_STATE_READ_SCOPE(state, &mp->fs);
@@ -4812,7 +4849,8 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
 {
     *ready=0;
     if (ticket->owner || ticket->next) __builtin_trap();
-    if (!file->delalloc || !file->mp->fs.jbd_journal)return ENOTSUP;
+    if (!file->delalloc || (!file->mp->fs.jbd_journal && !file->mp->fs.ext2_format))
+        return ENOTSUP;
     if (file->mp->fs.read_only)return EROFS;
     if (offset>file->fmax || length>file->fmax-offset)return EFBIG;
     struct ext4_fs *fs=&file->mp->fs;
@@ -4831,10 +4869,12 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
      * On that inode, the I/O writer and space-counter guard suffice until a
      * mapping change invalidates this fact through delalloc_range(). */
     bool fresh_extent=stable_mapping && __atomic_load_n(&da->fresh_extent,__ATOMIC_RELAXED);
-    bool locked=!stable_mapping;
+    /* Legacy allocation changes the live bitmap. Its writeback owner
+     * spends existing credits under the same mount serialization. */
+    bool locked=!stable_mapping || fs->ext2_format;
     if (locked) EXT4_MP_LOCK(file->mp);
     struct ext4_inode_ref ref;
-    bool have_ref=false;
+    bool have_ref=false, extent=false;
     int r=EOK;
     while (!r && *ready<length) {
         uint64_t position=offset+*ready,logical=position/block;
@@ -4868,15 +4908,16 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
                 r=ext4_fs_get_inode_ref_read(fs,file->inode,&ref);
                 if (r)break;
                 have_ref=true;
-                if (!ext4_inode_has_flag(ref.inode,EXT4_INODE_FLAG_EXTENTS)) {r=ENOTSUP;break;}
+                extent=ext4_inode_has_flag(ref.inode,EXT4_INODE_FLAG_EXTENTS);
             }
             unsigned query=maximum;
-            if (stable_mapping) {
+            if (stable_mapping && extent) {
                 uint64_t last=file->fmax/block+(file->fmax%block!=0);
                 uint64_t available=last-logical;
                 query=available>UINT32_MAX?UINT32_MAX:(unsigned)available;
             }
-            r=ext4_extent_get_range(&ref,logical,query,false,&range);
+            r=extent ? ext4_extent_get_range(&ref,logical,query,false,&range) :
+                ext4_fs_get_inode_dblk_range(&ref,logical,query,false,&range);
             if (!r && range.count>query)__builtin_trap();
             if (!r && stable_mapping && range.count) {
                 if (!range.block) {
@@ -5072,8 +5113,10 @@ int ext4_file_prepare_write(ext4_file *file,uint64_t offset,size_t length,size_t
         bool extent=ext4_inode_has_flag(ref.inode,EXT4_INODE_FLAG_EXTENTS);
         uint64_t eof_blocks=(ext4_inode_get_size(ext4_fs_super(fs),ref.inode)+block-1)/block;
         r=ext4_fs_get_inode_dblk_range(&ref,logical,maximum,false,&range);
-        int cleanup=ext4_fs_put_inode_ref(&ref);
-        if (!r) r=cleanup;
+        /* The ext2 backend owns the inode for the whole call. Its cache
+         * reference can also publish the allocation under the write scope. */
+        bool reuse_inode=fs->ext2_format && !journal && !r && !range.block;
+        if (!reuse_inode) r=ext4_result(r,ext4_fs_put_inode_ref(&ref));
         if (r) break;
         if (!range.block) {
 Retry:
@@ -5094,8 +5137,12 @@ Retry:
             }
             if (r) break;
             r=ext4_trans_start_mode(file->mp,true,extent && !journal);
-            if (r) break;
-            r=ext4_fs_get_inode_ref(fs,file->inode,&ref);
+            if (r) {
+                if (reuse_inode) ext4_fs_put_inode_ref(&ref);
+                break;
+            }
+            if (!reuse_inode) r=ext4_fs_get_inode_ref(fs,file->inode,&ref);
+            reuse_inode=false;
             if (!r) {
                 if (journal && (uint64_t)logical+maximum>eof_blocks) {
                     r=ext4_orphan_add(&ref);
@@ -5116,8 +5163,7 @@ Retry:
                         }
                     }
                 }
-                cleanup=ext4_fs_put_inode_ref(&ref);
-                if (!r) r=cleanup;
+                r=ext4_result(r,ext4_fs_put_inode_ref(&ref));
             }
             r=ext4_trans_finish(file->mp,r);
             if (r==EAGAIN && !ext4_operation_depth(fs) && ext4_operation_resource_retry(fs)) {
@@ -5855,7 +5901,14 @@ static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const
     if (error) return error;
     /* Appends and unmapped writeback can make a hole or unwritten range
      * readable without closing the mapping. Cache only initialized blocks. */
-    if (range->block && !range->unwritten) {
+    uint64_t eof_blocks=ext4_inode_get_size(ext4_fs_super(ref->fs),ref->inode)/
+        ext4_sb_get_block_size(ext4_fs_super(ref->fs));
+    if (range->block && !range->unwritten && logical<eof_blocks) {
+        uint32_t first=logical-range->extent_prefix;
+        ext4_fsblk_t block=range->block-range->extent_prefix;
+        uint32_t count=range->count;
+        if (count>eof_blocks-logical) count=eof_blocks-logical;
+        count+=range->extent_prefix;
         KERNEL_IRQ_SCOPE(irq);
         if (cache->epoch != plan->epoch) {
             cache->epoch = plan->epoch;
@@ -5864,11 +5917,8 @@ static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const
         }
         unsigned slot = 0;
         for (; slot < cache->count; slot++)
-            if ((uint64_t)cache->runs[slot].first + cache->runs[slot].count ==
-                    (uint64_t)logical + range->count &&
-                cache->runs[slot].block + cache->runs[slot].count == range->block + range->count) {
-                /* A concurrent reader may have filled a longer suffix. */
-                if (cache->runs[slot].first <= logical) goto clip;
+            if (cache->runs[slot].first==first && cache->runs[slot].block==block) {
+                if (cache->runs[slot].count>=count) goto clip;
                 break;
             }
         if (slot == cache->count) {
@@ -5878,9 +5928,9 @@ static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const
                 cache->replacement = (slot + 1) % (sizeof(cache->runs)/sizeof(cache->runs[0]));
             }
         }
-        cache->runs[slot].first = logical;
-        cache->runs[slot].block = range->block;
-        cache->runs[slot].count = range->count;
+        cache->runs[slot].first = first;
+        cache->runs[slot].block = block;
+        cache->runs[slot].count = count;
     }
 clip:
     if (range->count > maximum) range->count = maximum;
@@ -5913,6 +5963,39 @@ static void ext4_read_remember_eof(const struct ext4_file_read_plan *plan, uint6
         cache->count = cache->replacement = 0;
     }
     if (cache->accepted_eof < eof) cache->accepted_eof = eof;
+}
+
+bool ext4_file_plan_disk_read(const ext4_file *file,const struct file_read_span *span,
+    struct ext4_read_extent_cache *cache,uint64_t epoch,struct block_read_span *read)
+{
+    struct ext4_fs *fs=&file->mp->fs;
+    unsigned block_size=fs->bdev->lg_bsize;
+    if (span->offset%block_size || span->size%block_size ||
+        span->offset>file->fmax || span->size>file->fmax-span->offset)
+        return false;
+    struct ext4_file_read_plan plan={.cache=cache,.epoch=epoch};
+    struct ext4_inode_ref ref={0};
+    uint64_t size=ext4_read_cached_eof(&plan,span,1);
+    if (!size) {
+        if (ext4_fs_get_inode_ref_read(fs,file->inode,&ref)) return false;
+        size=ext4_inode_get_size(ext4_fs_super(fs),ref.inode);
+        if (size<=file->fmax) ext4_read_remember_eof(&plan,size);
+    }
+    uint32_t blocks=span->size/block_size;
+    struct ext4_inode_block_range range={0};
+    int error=0;
+    if (size<=file->fmax && span->offset<size && span->size<=size-span->offset)
+        error=ext4_read_planned_range(&plan,file,&ref,span->offset/block_size,blocks,&range);
+    if (ref.inode) {
+        int put=ext4_fs_put_inode_ref(&ref);
+        if (!error) error=put;
+    }
+    if (error || !range.block || range.unwritten || range.count!=blocks ||
+        jbd_journal_next_data(fs,range.block)<range.block+blocks ||
+        ext4_bcache_next_lba(fs->bdev->bc,range.block)<range.block+blocks)
+        return false;
+    *read=(struct block_read_span){fs->bdev->part_offset+range.block*block_size,span->buffer,span->size,0,EIO};
+    return true;
 }
 
 struct ext4_snapshot_read {
@@ -6542,7 +6625,7 @@ Retry:
 	saved_size = ext4_inode_get_size(ext4_fs_super(fs), ref.inode);
     if (fresh_try && (spans[0].offset < saved_size || saved_size % block_size)) r = ENOTSUP;
     if (batch && batch->completion && write_end < saved_size) batch->completion=NULL;
-    if (!r && file->delalloc && journal) {
+    if (!r && file->delalloc && (journal || fs->ext2_format)) {
         EXT4_STATE_SCOPE(state,fs);
         /* 在同一次预留遍历中清除即将修改的映射知识；abort 后重新查询。 */
         uint64_t credit=delalloc_spans(file->delalloc,spans,count,block_size,false);
@@ -6749,6 +6832,23 @@ Retry:
     int direct_result = journal && r ? r : ext4_direct_write_flush(&ref, file, direct, &range, range_next, wait);
     if (!r) r = direct_result;
     ext4_free(direct);
+    if (fs->ext2_format && file->delalloc) {
+        struct ext4_operation *operation=ext4_current_operation(fs);
+        if (operation->delalloc_credit) {
+            EXT4_SPACE_SCOPE(space,fs);
+            uint64_t completed=0;
+            /* Keep the accepted dirty suffix reserved after a short or
+             * failed writeback. Only device-completed blocks spend credit. */
+            for (unsigned i=0;i<count;i++) {
+                const struct file_write_span *span=&spans[i];
+                if (span->written)
+                    completed+=delalloc_range(file->delalloc,span->offset/block_size,
+                        (span->offset+span->written+block_size-1)/block_size,true);
+            }
+            release_delayed_blocks(fs,completed,completed*EXT4_EXTENT_MAX_DEPTH);
+            operation->delalloc_credit=0;
+        }
+    }
     if (data_trans) {
         data_trans->source_controls = NULL;
         jbd_source_return_controls(&source_controls);

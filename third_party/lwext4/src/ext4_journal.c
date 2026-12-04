@@ -1524,9 +1524,16 @@ static int jbd_prepare_session_storage(struct jbd_journal *journal)
     if (bytes / sizeof(*journal->log_map) != blocks) return ENOMEM;
     journal->log_map = jbd_alloc(journal, bytes);
     if (!journal->log_map) return ENOMEM;
-    for (uint32_t i = 0; i < blocks; i++) {
-        int result = jbd_inode_bmap(journal->jbd_fs, i, &journal->log_map[i]);
+    for (uint32_t i = 0; i < blocks;) {
+        struct ext4_inode_block_range range;
+        int result=ext4_fs_get_inode_dblk_range(&journal->jbd_fs->inode_ref,
+            i,blocks-i,false,&range);
         if (result) return result;
+        if (!range.count || range.count>blocks-i || !range.block || range.unwritten)
+            return EUCLEAN;
+        for (uint32_t n=0;n<range.count;n++)
+            journal->log_map[i+n]=range.block+n;
+        i+=range.count;
     }
     journal->commit_image = jbd_image_alloc(journal);
     journal->checkpoint_image = jbd_image_alloc(journal);
@@ -1539,8 +1546,51 @@ static int jbd_prepare_session_storage(struct jbd_journal *journal)
     return EOK;
 }
 
-int jbd_journal_start(struct jbd_fs *jbd_fs,
-		      struct jbd_journal *journal)
+static int jbd_open_log(struct jbd_journal *journal)
+{
+	struct jbd_fs *jbd_fs = journal->jbd_fs;
+	journal->start = journal->first;
+	jbd_journal_write_sb(journal);
+	int result = jbd_write_sb(jbd_fs);
+	if (result != EOK) {
+		__atomic_store_n(&journal->error, result, __ATOMIC_RELEASE);
+		return result;
+	}
+	/* The journal header and first transaction share the precommit barrier. */
+	result = jbd_journal_update_super(journal, true);
+	if (result == EOK)
+		return jbd_journal_purge_cp_trans(journal, true, false);
+	if (!jbd_journal_error(journal)) {
+		/* No commit was submitted. Restore the empty log before retry. */
+		journal->start = 0;
+		jbd_journal_write_sb(journal);
+		int cleanup = jbd_write_sb(jbd_fs);
+		if (cleanup == EOK) cleanup = ext4_blockdev_flush(jbd_fs->bdev);
+		if (cleanup != EOK) {
+			result = cleanup;
+			__atomic_store_n(&journal->error, result, __ATOMIC_RELEASE);
+		}
+	}
+	return result;
+}
+
+int jbd_journal_activate(struct jbd_journal *journal)
+{
+	/* Until the first transaction, the serial backend writer excludes both
+	 * a second activation and the mount workers' stage selection. */
+	int result = jbd_open_log(journal);
+	if (result == EOK) {
+		if (journal->group_armed) {
+			jbd_memory_set_grouped(journal, true);
+			journal->grouped = true;
+		}
+		journal->activation_pending = false;
+	}
+	return result;
+}
+
+static int jbd_journal_start_mode(struct jbd_fs *jbd_fs,
+		      struct jbd_journal *journal, bool defer_activation)
 {
 	int r;
 	struct ext4_fs *fs = jbd_fs->inode_ref.fs;
@@ -1592,37 +1642,29 @@ int jbd_journal_start(struct jbd_fs *jbd_fs,
 	/* From this point the mount owns a live journal, including on failure. */
 	jbd_fs->bdev->journal = journal;
 	fs->journaled_session = true;
-	jbd_journal_write_sb(journal);
-	r = jbd_write_sb(jbd_fs);
-	if (r == EOK)
-		r = ext4_blockdev_flush(jbd_fs->bdev);
-	if (r != EOK) {
-		__atomic_store_n(&journal->error,r,__ATOMIC_RELEASE);
-		return r;
+	uint16_t state = ext4_get16(&fs->sb, state);
+	if (defer_activation && (state & EXT4_SUPERBLOCK_STATE_VALID_FS) &&
+	    !(state & EXT4_SUPERBLOCK_STATE_ERROR_FS) &&
+	    !ext4_sb_feature_incom(&fs->sb, EXT4_FINCOM_RECOVER) &&
+	    !ext4_get32(&fs->sb, last_orphan) &&
+	    !ext4_sb_feature_ro_com(&fs->sb, EXT4_FRO_COM_ORPHAN_PRESENT)) {
+		journal->activation_pending = true;
+		return EOK;
 	}
-	r = jbd_journal_update_super(journal, true);
-	if (r == EOK)
-		r = jbd_journal_purge_cp_trans(journal, true, false);
-	else if (!jbd_journal_error(journal)) {
-		/* A resource failure submitted no commit. Close the empty log so
-		 * a later start can retry without an artificial recovery owner. */
-		journal->start = 0;
-		jbd_journal_write_sb(journal);
-		int cleanup = jbd_write_sb(jbd_fs);
-		if (cleanup == EOK)
-			cleanup = ext4_blockdev_flush(jbd_fs->bdev);
-		if (cleanup != EOK) {
-			r = cleanup;
-			__atomic_store_n(&journal->error,cleanup,__ATOMIC_RELEASE);
-		}
-        else {
-            jbd_fs->bdev->journal = NULL;
-            jbd_release_session_storage(journal);
-            jbd_memory_stop(journal);
-        }
+	r = jbd_open_log(journal);
+	if (r != EOK && !jbd_journal_error(journal)) {
+		jbd_fs->bdev->journal = NULL;
+		jbd_release_session_storage(journal);
+		jbd_memory_stop(journal);
 	}
 	return r;
 }
+
+int jbd_journal_start(struct jbd_fs *jbd_fs, struct jbd_journal *journal)
+{ return jbd_journal_start_mode(jbd_fs, journal, false); }
+
+int jbd_journal_start_clean(struct jbd_fs *jbd_fs, struct jbd_journal *journal)
+{ return jbd_journal_start_mode(jbd_fs, journal, true); }
 
 static void jbd_trans_end_write(struct ext4_bcache *bc __unused,
 			  struct ext4_buf *buf __unused,
@@ -1672,8 +1714,8 @@ static int jbd_journal_flush_trans(struct jbd_trans *trans)
 	return EOK;
 }
 
-int jbd_journal_purge_cp_trans(struct jbd_journal *journal,
-			      bool flush, bool once)
+static int jbd_checkpoint_transactions(struct jbd_journal *journal,
+			      bool flush, bool once, bool closing)
 {
 	struct jbd_trans *trans;
 	int r;
@@ -1692,8 +1734,12 @@ int jbd_journal_purge_cp_trans(struct jbd_journal *journal,
 		if (r != EOK)
 			goto Error;
 		uint32_t old_start = journal->start, old_id = journal->trans_id;
-		journal->start = trans->start_iblock + trans->alloc_blocks;
-		wrap(&journal->jbd_fs->sb, journal->start);
+		if (closing && !TAILQ_NEXT(trans,trans_node))
+			journal->start = 0;
+		else {
+			journal->start = trans->start_iblock + trans->alloc_blocks;
+			wrap(&journal->jbd_fs->sb, journal->start);
+		}
 		journal->trans_id = trans->trans_id + 1;
 		jbd_journal_write_sb(journal);
 		r = jbd_write_sb(journal->jbd_fs);
@@ -1716,6 +1762,9 @@ Error:
 	return r;
 }
 
+int jbd_journal_purge_cp_trans(struct jbd_journal *journal,bool flush,bool once)
+{ return jbd_checkpoint_transactions(journal,flush,once,false); }
+
 int jbd_journal_sync(struct jbd_journal *journal, uint32_t trans_id)
 {
 	if (jbd_journal_error(journal))
@@ -1734,19 +1783,27 @@ int jbd_journal_stop(struct jbd_journal *journal)
 		return EROFS;
 	if (jbd_journal_error(journal))
 		return jbd_journal_error(journal);
+	if (journal->activation_pending) {
+		jbd_fs->bdev->journal = NULL;
+		jbd_release_session_storage(journal);
+		jbd_memory_stop(journal);
+		return EOK;
+	}
 	r = jbd_journal_update_super(journal, false);
 	if (r != EOK)
 		return r;
 	/* The clean primary is stable before its recovery image is reclaimed. */
-	r = jbd_journal_purge_cp_trans(journal, true, false);
+	r = jbd_checkpoint_transactions(journal,true,false,true);
 	if (r != EOK)
 		return r;
 
-	journal->start = 0;
-	jbd_journal_write_sb(journal);
-	r = jbd_write_sb(journal->jbd_fs);
-	if (r == EOK)
-		r = ext4_blockdev_flush(jbd_fs->bdev);
+	if (journal->start) {
+		journal->start = 0;
+		jbd_journal_write_sb(journal);
+		r = jbd_write_sb(jbd_fs);
+		if (r == EOK)
+			r = ext4_blockdev_flush(jbd_fs->bdev);
+	}
 	if (r != EOK)
 		__atomic_store_n(&journal->error,r,__ATOMIC_RELEASE);
     else {
@@ -4481,8 +4538,11 @@ int jbd_journal_group_init(struct jbd_journal *journal, size_t limit)
     if (limit && batch > limit / 8) batch = limit / 8;
     if (batch > 1024U * 1024U) batch = 1024U * 1024U;
     journal->metadata_group_bytes = batch < 256U * 1024U ? 256U * 1024U : (uint32_t)batch;
-    journal->grouped = true;
-    jbd_memory_set_grouped(journal, true);
+    journal->group_armed = true;
+    if (!journal->activation_pending) {
+        journal->grouped = true;
+        jbd_memory_set_grouped(journal, true);
+    }
     return EOK;
 }
 
@@ -4494,6 +4554,7 @@ void jbd_journal_group_fini(struct jbd_journal *journal)
         !RB_EMPTY(&journal->quarantine_index[0]) || !RB_EMPTY(&journal->quarantine_index[1]) ||
         journal->quarantined_blocks || journal->quarantined_inodes) __builtin_trap();
 	journal->grouped = false;
+	journal->group_armed = false;
     jbd_memory_set_grouped(journal, false);
 	jbd_trim_cache(journal, 0);
 }

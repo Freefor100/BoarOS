@@ -2359,6 +2359,7 @@ struct mm_operation {
     const struct kernel_mm *mm;
     struct kernel_lock_guard guard;
     unsigned shared, populate;
+    uint64_t population_next;
     enum kernel_userfault_origin fault_origin;
     struct kernel_mm_user_pin *fault_pin;
 #if BOAROS_MAX_CPUS > 1
@@ -7938,6 +7939,13 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
                 (vma->permissions & KERNEL_MM_EXECUTE) != 0);
     }
     kernel_lock_scope_release(&vmas);
+    if (operation->population_next == address+BOAROS_PAGE_SIZE && installed) {
+        unsigned mask=installed;
+        if (!include_demand) mask|=1U<<demand_slot;
+        unsigned slot=demand_slot;
+        while (slot<window_pages && (mask&(1U<<slot))) slot++;
+        operation->population_next=first+(uint64_t)slot*BOAROS_PAGE_SIZE;
+    }
     if (!shared && installed == ready) return end;
     unsigned demand_bit = demand && installed ?
         1U << ((demand->address - first) >> BOAROS_PAGE_SHIFT) : 0;
@@ -8114,7 +8122,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
         }
         if (status == KERNEL_MM_STATUS_OK && ((leaf.permissions & access) || (force && access == KERNEL_MM_READ))) {
             kernel_raw_lock_release(&guard);
-            if (!operation->populate) {
+            if (!operation->populate && !operation->population_next) {
                 arch_mmu_flush_all();
                 if (vma->permissions & KERNEL_MM_EXECUTE) arch_mmu_sync_instructions();
             }
@@ -10582,6 +10590,7 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
             (user_effective_permissions(vma->permissions) & KERNEL_MM_READ) ? KERNEL_MM_READ : KERNEL_MM_EXECUTE;
         if ((access & (access - 1)) || (access & ~KERNEL_VMA_ALL_PERMISSIONS))
             return -KERNEL_EFAULT;
+        operation.population_next=start+BOAROS_PAGE_SIZE;
         status = dispatch_fault(&operation, start, access, &view, 0);
         if (status==KERNEL_MM_STATUS_CONFLICT && !current_pins(mm) &&
             (!(vma->flags&KERNEL_VMA_THP_TRACKED) || !kernel_io_context_current()->user_pins)) {
@@ -10594,10 +10603,21 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
             return status == KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM :
                 status == KERNEL_MM_STATUS_ACCESS ? -KERNEL_EINVAL : -KERNEL_EFAULT;
         }
-        if (task) kernel_task_account_fault(task, kernel_task_read_bytes(task) != block_reads);
-        start=huge_vma(vma) ? (start & ~(ARCH_MMU_HUGE_SIZE-1))+ARCH_MMU_HUGE_SIZE : start+BOAROS_PAGE_SIZE;
+        uint64_t next=huge_vma(vma) ?
+            (start & ~(ARCH_MMU_HUGE_SIZE-1))+ARCH_MMU_HUGE_SIZE : operation.population_next;
+        unsigned completed=1;
+        if (!huge_vma(vma)) {
+            if (next>end) next=end;
+            completed=(next-start+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
+        }
+        if (task) {
+            kernel_task_account_fault(task, kernel_task_read_bytes(task) != block_reads);
+            for (unsigned i=1;i<completed;i++) kernel_task_account_fault(task,0);
+        }
+        start=next;
         /* 有界借用允许已排队的VMA writer推进，不逐页排入FIFO。 */
-        if (++pages == KERNEL_MM_RETIRE_CAPACITY || start >= vma->end) {
+        pages+=completed;
+        if (pages >= KERNEL_MM_RETIRE_CAPACITY || start >= vma->end) {
             mm_operation_end(&operation); pages = 0;
         }
         block_reads = task ? kernel_task_read_bytes(task) : 0U;

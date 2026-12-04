@@ -357,7 +357,8 @@ static int prepare_journal_mount(struct lwext4_mount_adapter *adapter)
         if (result == EOK) result = ext4_recover(adapter->mount_point);
         if (result == EOK) result = ext4_orphan_validate(fs);
         if (result == EOK) {
-            result = ext4_journal_start(adapter->mount_point);
+            result = !adapter->instance.read_only && kernel_cpu_get_boot_count() == 1 ?
+                ext4_journal_start_clean(adapter->mount_point) : ext4_journal_start(adapter->mount_point);
             /* A failed start may retain recovery storage. Its physical owner
              * exists before the first I/O and stays charged through cleanup. */
             if (fs->jbd_journal && fs->jbd_journal->memory) {
@@ -406,7 +407,7 @@ union ext4_name_chunk {
 };
 struct ext4_name_cache {
     uint64_t epochs[EXT4_NAME_EPOCHS];
-    unsigned chunks, victim;
+    unsigned chunks, allocated, victim;
     union ext4_name_chunk *table[EXT4_NAME_CHUNKS];
 };
 _Static_assert(sizeof(union ext4_name_chunk)==16384,"ext4 name cache allocation unit");
@@ -432,10 +433,11 @@ static void ext4_name_cache_reclaim(struct lwext4_mount_adapter *adapter)
     union ext4_name_chunk *discard=NULL;
     {
         TIMESTAMP_SCOPE(guard,adapter);
-        for (unsigned i=0;i<cache->chunks;i++) {
+        for (unsigned i=0;i<cache->chunks && cache->allocated;i++) {
             union ext4_name_chunk *chunk=cache->table[i];
             if (!chunk) continue;
             cache->table[i]=NULL;
+            cache->allocated--;
             chunk->next=discard;
             discard=chunk;
         }
@@ -492,7 +494,11 @@ static void ext4_name_remember(struct lwext4_mount_adapter *adapter,uint32_t par
         {
             TIMESTAMP_SCOPE(guard,adapter);
             if (epoch!=ext4_name_epoch(cache,parent)) break;
-            if (!*slot && candidate) { *slot=candidate;candidate=NULL; }
+            if (!*slot && candidate) {
+                *slot=candidate;
+                candidate=NULL;
+                cache->allocated++;
+            }
             if (*slot) {
                 struct ext4_cached_name *set=(*slot)->sets[bucket%EXT4_NAME_SETS];
                 struct ext4_cached_name *entry=NULL;
@@ -1413,13 +1419,9 @@ static int ext4_backend_prepare_unmount(struct kernel_vfs_mount *mount)
         if (result != EOK) {
             return lwext4_error(result);
         }
+        /* The backend makes its last write durable before closing the block
+         * interface. Device unregister only releases in-memory ownership. */
         adapter->mounted = 0U;
-        adapter->unmount_sync_pending = !adapter->instance.read_only;
-    }
-    if (adapter->unmount_sync_pending) {
-        if (kernel_block_flush(adapter->block) != KERNEL_BLOCK_STATUS_OK)
-            return -KERNEL_EIO;
-        adapter->unmount_sync_pending = 0;
     }
     if (adapter->registered) {
         result = ext4_device_unregister(adapter->device_name);
@@ -2115,6 +2117,11 @@ static int mount_ext_filesystem(struct kernel_vfs_mount *mount,
     }
 
     adapter->superblock = superblock;
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    if (format==EXT4_DISK_EXT4 && adapter->device.fs->jbd_journal &&
+        ext4_sb_feature_incom(superblock,EXT4_FINCOM_EXTENTS))
+        kernel_page_cache_enable_read_overlap(page_cache);
+#endif
     ext4_name_cache_init(adapter);
     adapter->instance.writeback_block_size = ext4_sb_get_block_size(superblock);
     adapter->instance.writeback_window_bytes = adapter->interface.write_phase_bytes;
@@ -2907,7 +2914,7 @@ static int ext4_backend_create_common(struct kernel_vfs_mount *mount,
     if (!request.access_size)
         ((struct lwext4_node *)node)->access_acl_absent_epoch=1;
     ((struct lwext4_node *)node)->delalloc.fresh_extent=type==KERNEL_VFS_S_IFREG &&
-        ext4_inode_has_flag(&initial,EXT4_INODE_FLAG_EXTENTS);
+        (adapter->device.fs->ext2_format || ext4_inode_has_flag(&initial,EXT4_INODE_FLAG_EXTENTS));
     node->detached_read = adapter->device.fs->jbd_journal &&
         ((struct lwext4_node *)node)->delalloc.fresh_extent;
     node->unlinked = path == NULL;
@@ -3672,7 +3679,9 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
     if (live->open_snapshot.readonly_epoch && adapter->instance.read_only)
         result=ext4_fpread_snapshot_batch(lwext4_node_file(node),spans,count,workspace,progress.size,
             completion?&forward:NULL,flags,&live->open_snapshot);
-    else if ((flags & EXT4_PREAD_DETACH_LAST) && !kernel_file_mapping_epoch(node, &epoch))
+    else if (node->detached_read && (read_loan || kernel_lock_held(&node->io_lock,0)) &&
+             !ext4_current_operation(adapter->device.fs) &&
+             !kernel_file_mapping_epoch(node, &epoch))
         result = ext4_fpread_cached_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
             completion ? &forward : NULL, flags, &live->read_extents, epoch);
     else
@@ -3683,6 +3692,40 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
         file_read_result(&progress, &spans[i], !(progress.completed & (UINT32_C(1) << i)));
     return result ? ext4_node_io_error(node, result) : 0;
 }
+
+#if BOAROS_MAX_CPUS == 1
+static void ext4_backend_pread_independent(struct kernel_vfs_node *const *nodes,
+    struct file_read_span *spans,struct kernel_file_mapping_state *const *loans,
+    unsigned count,struct file_read_workspace *work)
+{
+    struct lwext4_mount_adapter *adapter=lwext4_instance(nodes[0]->instance);
+    unsigned pending=0;
+    uint32_t submitted=0;
+    adapter->locks.read_lock(adapter->locks.context);
+    for (unsigned i=0;i<count;i++) {
+        struct lwext4_node *live=(struct lwext4_node *)nodes[i];
+        uint64_t epoch;
+        if (kernel_file_mapping_epoch(nodes[i],&epoch) ||
+            !ext4_file_plan_disk_read(&live->file,&spans[i],&live->read_extents,epoch,&work->reads[pending]))
+            continue;
+        work->owners[pending++]=i;
+        submitted|=UINT32_C(1)<<i;
+    }
+    adapter->locks.unlock(adapter->locks.context);
+    /* All prepared mappings are pinned, so submit the independent sectors
+     * together without retaining the mount lock across DMA. */
+    if (pending) {
+        ext4_blockdev_read_batch(&adapter->device,work->reads,pending,NULL);
+        for (unsigned i=0;i<pending;i++) {
+            struct file_read_span *span=&spans[work->owners[i]];
+            span->error=lwext4_error(work->reads[i].status);
+            span->completed=work->reads[i].completed;
+        }
+    }
+    for (unsigned i=0;i<count;i++) if (!(submitted&(UINT32_C(1)<<i)))
+        (void)ext4_backend_pread_batch(nodes[i],&spans[i],1,NULL,NULL,loans[i]);
+}
+#endif
 
 static int ext4_backend_writeback_mapped(struct kernel_vfs_node *node,
     struct file_write_span *spans, size_t count, bool try_only)
@@ -4062,13 +4105,20 @@ static int ext4_backend_fallocate(struct kernel_vfs_node *node, unsigned mode,
     *changed = committed;
     return lwext4_error(result);
 }
+enum { EXT4_COMPLETE_REQUIRED=1, EXT4_COMPLETE_IF_SHORT=2 };
+
 static int ext4_backend_prepare_write(struct kernel_vfs_node *node,uint64_t offset,
     size_t length,size_t *ready,int *complete)
 {
     bool needed;
     int result=ext4_file_prepare_write(lwext4_node_file(node),offset,length,ready,&needed);
-    if (needed && !lwext4_instance(node->instance)->device.fs->jbd_journal)
-        ((struct lwext4_node *)node)->write_completion=1;
+    struct ext4_fs *fs=lwext4_instance(node->instance)->device.fs;
+    if (needed && !fs->jbd_journal) {
+        struct lwext4_node *file=(struct lwext4_node *)node;
+        bool prepared_append=fs->ext2_format && !result && !file->write_completion &&
+            offset==kernel_vfs_node_size(node);
+        file->write_completion=prepared_append?EXT4_COMPLETE_IF_SHORT:EXT4_COMPLETE_REQUIRED;
+    }
     *complete=needed;
     return lwext4_error(result);
 }
@@ -4078,13 +4128,13 @@ static int ext4_backend_reserve_write(struct kernel_vfs_node *node,uint64_t offs
     *complete=0;
     int result=ext4_file_reserve_write(lwext4_node_file(node),offset,length,ready,ticket);
     if (result==ENOTSUP)return ext4_backend_prepare_write(node,offset,length,ready,complete);
-    if (result==ENOSPC && !*ready && !ticket->space_pressure && offset>=node->size) {
-        struct ext4_fs *fs=lwext4_instance(node->instance)->device.fs;
+    struct ext4_fs *fs=lwext4_instance(node->instance)->device.fs;
+    if (result==ENOSPC && !*ready && !ticket->space_pressure &&
+        (fs->ext2_format || offset>=node->size)) {
         uint64_t free=ext4_fs_available_blocks(fs);
         if (free && free<=EXT4_EXTENT_MAX_DEPTH) {
-            /* With only a few blocks left, try the actual tree insertion
-             * before accepting an append. Orphan cleanup owns any unwritten
-             * tail left by a short copy or a bad user buffer. */
+            /* With only a few blocks left, try the actual mapping. The
+             * conservative tree-growth credit can be larger than this write needs. */
             size_t extent=free*fs->bdev->lg_bsize-offset%fs->bdev->lg_bsize;
             if (extent>length) extent=length;
             int error=ext4_backend_prepare_write(node,offset,extent,ready,complete);
@@ -4173,6 +4223,17 @@ static int ext4_backend_complete_write(struct kernel_vfs_node *node)
     int result=ext4_file_complete_write(lwext4_node_file(node));
     if (!result) ((struct lwext4_node *)node)->write_completion=0;
     return lwext4_error(result);
+}
+static bool ext4_backend_accept_prepared_append(struct kernel_vfs_node *node)
+{
+    struct lwext4_node *file=(struct lwext4_node *)node;
+    KERNEL_LOCK_SCOPE(io);
+    kernel_vfs_node_lock(node,&io,1);
+    if (file->write_completion!=EXT4_COMPLETE_IF_SHORT) return false;
+    /* The accepted EOF covers every allocated block. The dirty pages keep
+     * the inode alive and writeback advances the on-disk length. */
+    file->write_completion=0;
+    return true;
 }
 static struct kernel_block_device *ext4_backend_block_device(struct kernel_vfs_instance *instance)
 { return lwext4_instance(instance)->block; }
@@ -4400,11 +4461,13 @@ static void initialize_backend(void)
     ops->extend_reserved = ext4_backend_extend_reserved;
 #if BOAROS_MAX_CPUS == 1
     ops->prepare_resident_write = ext4_backend_prepare_resident_write;
+    ops->pread_independent = ext4_backend_pread_independent;
 #endif
     ops->finish_reservation = ext4_backend_finish_reservation;
     ops->finish_full_reservation = ext4_finish_full_reservation;
     ops->accept_reservation = ext4_backend_accept_reservation;
     ops->complete_write = ext4_backend_complete_write;
+    ops->accept_prepared_append = ext4_backend_accept_prepared_append;
     ops->block_device = ext4_backend_block_device;
     ops->close_node = ext4_backend_close_node;
     ops->writeback_allowed = ext4_backend_writeback_allowed;

@@ -341,6 +341,19 @@ static void forward_seek_prediction(struct kernel_open_file_description *file,st
     puts("PASS small forward seek retains the read stream; backward seek cancels it");
 }
 
+static void explicit_window(struct kernel_open_file_description *file,struct kernel_page_cache *cache)
+{
+    const unsigned pages=BOAROS_PAGE_CACHE_READAHEAD_PAGES+2U;
+    cold_stream(file,cache);
+    struct kernel_page_cache_statistics before=readahead_stats(cache);
+    assert(!kernel_open_file_advise(file,0,pages*BOAROS_PAGE_SIZE,3,1));
+    assert(!kernel_open_file_advise(file,1,pages*BOAROS_PAGE_SIZE-1,3,0));
+    assert(readahead_stats(cache).readahead_loaded==before.readahead_loaded+pages);
+    for (unsigned i=0;i<pages;i++) cached_page(file,i);
+    assert(!kernel_open_file_offset(file));
+    puts("PASS explicit advice prepares a larger window once and preserves the file offset");
+}
+
 int main(int argc,char **argv)
 {
     assert(argc==2);setvbuf(stdout,NULL,_IONBF,0);mm_test_attach(0);mm_test_activate_task();
@@ -365,6 +378,7 @@ int main(int argc,char **argv)
     forward_seek_prediction(file,&cache);
     positioned_read_ahead(file,&cache);
     initial_read_ahead(file,&cache);
+    explicit_window(file,&cache);
     kernel_page_cache_stop_worker(&cache);
     assert(!kernel_open_file_release(&file) && !kernel_vfs_unmount(&mount));
     assert(!kernel_page_cache_destroy(&cache) && !kernel_block_unregister(&disk));

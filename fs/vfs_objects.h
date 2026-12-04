@@ -278,6 +278,7 @@ struct kernel_vfs_backend {
     int (*prepare_write)(struct kernel_vfs_node *node, uint64_t offset,
         size_t length, size_t *ready, int *complete);
     int (*complete_write)(struct kernel_vfs_node *node);
+    bool (*accept_prepared_append)(struct kernel_vfs_node *node);
     /* Delayed admission borrows prepared blocks until the actual copied
      * prefix is known; overlapping sources share acceptance and lifetime. */
     int (*reserve_write)(struct kernel_vfs_node *, uint64_t, size_t, size_t *, int *, struct file_write_reservation *);
@@ -414,6 +415,10 @@ struct kernel_vfs_backend {
     int (*pread_batch)(struct kernel_vfs_node *node,
         struct file_read_span *spans, size_t count, struct file_read_workspace *workspace,
         const struct file_read_completion *completion, const struct kernel_file_mapping_state *read_loan);
+    /* Each loading page and its backing loan belong to this batch until
+     * completion. All nodes share the same filesystem instance. */
+    void (*pread_independent)(struct kernel_vfs_node *const *, struct file_read_span *,
+        struct kernel_file_mapping_state *const *, unsigned, struct file_read_workspace *);
     void (*memory_written)(struct kernel_vfs_node *node, uint64_t end);
     int (*writeback)(struct kernel_vfs_node *node,
         struct file_write_span *spans, size_t count, struct file_writeback_wait *);

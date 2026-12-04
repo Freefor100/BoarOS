@@ -245,7 +245,8 @@ static int write_data(struct ext4_blockdev *bdev, uint64_t lba,
 		? ext4_block_get_noread(bdev, &block, lba) : ext4_block_get(bdev, &block, lba);
 	if (r) return r;
 	ext4_block_payload_write(block.payload);
-	if (initialize) memset(block.data, 0, bdev->lg_bsize);
+	if (initialize && (offset || length != bdev->lg_bsize))
+		memset(block.data, 0, bdev->lg_bsize);
 	if (data) memcpy(block.data + offset, data, length);
 	else memset(block.data + offset, 0, length);
 	ext4_bcache_set_dirty(block.buf);

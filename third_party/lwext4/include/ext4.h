@@ -358,6 +358,8 @@ int ext4_remount(const char *mount_point, bool read_only);
  *
  * @return  Standard error code. */
 int ext4_journal_start(const char *mount_point);
+/* A clean mount may defer activation when its backend remains serial. */
+int ext4_journal_start_clean(const char *mount_point);
 
 /**@brief   Stops journaling. Journaling start/stop functions are transparent
  *          and might be used on filesystems without journaling support.
@@ -684,6 +686,11 @@ struct ext4_read_extent_cache {
 int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
     struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion,
     unsigned flags, struct ext4_read_extent_cache *cache, uint64_t epoch);
+
+/* The mount read scope and a loading page with a backing loan stabilize the
+ * mapping. A successful plan describes a full read with no newer cached data. */
+bool ext4_file_plan_disk_read(const ext4_file *, const struct file_read_span *,
+    struct ext4_read_extent_cache *, uint64_t epoch, struct block_read_span *);
 
 struct ext4_open_inode_snapshot {
     struct ext4_inode inode;

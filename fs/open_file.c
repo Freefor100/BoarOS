@@ -253,8 +253,13 @@ int kernel_open_file_advise(struct kernel_open_file_description *file,int64_t of
         if (end>size) end=size;
         if (start<end) {
             uint64_t first=start>>BOAROS_PAGE_SHIFT,pages=((end-1)>>BOAROS_PAGE_SHIFT)-first+1;
-            if (pages>BOAROS_PAGE_CACHE_READAHEAD_PAGES) pages=BOAROS_PAGE_CACHE_READAHEAD_PAGES;
-            (void)kernel_page_cache_readahead(cache,node,first,(unsigned)pages,0);
+            if (pages>BOAROS_PAGE_CACHE_READAHEAD_PAGES) {
+                unsigned window=KERNEL_PAGE_CACHE_STREAM_PAGES-first%KERNEL_PAGE_CACHE_STREAM_PAGES;
+                if (pages>window) pages=window;
+                kernel_page_cache_prefetch_explicit(cache,node,first,(unsigned)pages);
+            } else {
+                (void)kernel_page_cache_readahead(cache,node,first,(unsigned)pages,0);
+            }
         }
 #endif
         return 0;

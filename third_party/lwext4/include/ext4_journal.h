@@ -206,6 +206,7 @@ struct jbd_journal {
 	unsigned ordered_trees;
 	uint64_t checkpoint_target;
 	bool grouped;
+	bool activation_pending, group_armed;
 	/* Transaction lists own each range until abort or safe reuse. The
 	 * block/inode indexes borrow the same nodes across accept and sealing. */
 	RB_HEAD(jbd_quarantine_tree, jbd_quarantine) quarantine_index[2];
@@ -259,6 +260,8 @@ int jbd_recover(struct jbd_fs *jbd_fs);
  * the caller must not release jbd_fs or its mount storage on that path. */
 int jbd_journal_start(struct jbd_fs *jbd_fs,
 		      struct jbd_journal *journal);
+int jbd_journal_start_clean(struct jbd_fs *jbd_fs, struct jbd_journal *journal);
+int jbd_journal_activate(struct jbd_journal *journal);
 int jbd_journal_stop(struct jbd_journal *journal);
 int jbd_journal_new_trans(struct jbd_journal *journal, struct jbd_trans **out);
 int jbd_trans_set_block_dirty(struct jbd_trans *trans,

@@ -126,7 +126,13 @@ static void contiguous_transfers(struct kernel_vfs_mount *mount)
     size_t done;
     memset(data,0x31,sizeof(data));
     assert(!kernel_vfs_create(mount,"/batch.bin",0600,&file));
+    struct kernel_vfs_statfs layout;
+    assert(!kernel_vfs_mount_statfs(mount,&layout));
+    unsigned allocation_writes=writes;
     assert(!kernel_vfs_pwrite(&file,0,data,sizeof(data),&done) && done==sizeof(data));
+    /* This device has no zero offload. The payload may still need one
+     * write per cluster, while both FAT mirrors amortize their writes. */
+    assert(writes-allocation_writes<=sizeof(data)/layout.block_size+8);
     sync_file(&file);
     struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
     const struct kernel_vfs_backend *ops=node->instance->ops;
@@ -340,6 +346,11 @@ int main(int argc, char **argv)
     unsigned char data[32768], zero[32768]={0};
     for (unsigned j=0;j<sizeof(data);j++) data[j]=(j*37U+19U)%251;
     assert(!kernel_vfs_pwrite(&file, 0, data, sizeof(data), &done) && done==sizeof(data));
+    struct kernel_page_cache_range_statistics dirty;
+    kernel_page_cache_range_statistics(&cache,kernel_vfs_file_node(&file),
+        0,sizeof(data)/BOAROS_PAGE_SIZE-1,&dirty);
+    assert(dirty.dirty);
+    contents(&file,0,data,sizeof(data));
     sync_file(&file); contents(&file, 0, data, sizeof(data));
     assert(!kernel_vfs_rename_at(root, root, root, "/目录/Long Unicode 文件😀.txt", "/Moved Name.txt", 0));
     assert(!kernel_vfs_open(&mount, "/moved name.TXT", &same));

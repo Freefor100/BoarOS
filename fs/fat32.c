@@ -16,7 +16,6 @@ struct fat_inode {
     uint64_t id, entry, parent, first_slot;
     uint32_t first, tail, clusters, size, mode, handles;
     uint32_t cursor, cursor_index;
-    uint64_t prepared_end;
     uint64_t direct_limit; /* Linux FAT mmu_private: initialized allocation frontier. */
     uint8_t slots, linked, measured, times_dirty, attribute_read_only;
     struct kernel_vfs_timespec atime, mtime, ctime;
@@ -34,12 +33,16 @@ struct fat_mount {
     struct fat_entry_tree entries;
     struct fat_inode *retired_inodes;
     uint64_t next_id, fat_start, data_start, fat_bytes, sector_at;
+    uint64_t fat_cached_at[2];
     uint64_t handle_epoch;
     uint32_t sectors, sector_size, cluster_size, cluster_count, root_cluster;
     uint32_t free_clusters, next_free, fsinfo, backup_boot;
+    uint32_t recorded_free, recorded_next;
     unsigned fats, active_fat, mirrored;
+    size_t zero_bytes;
+    bool pending_flush;
     int error, prepared;
-    uint8_t *sector, *zeros;
+    uint8_t *sector, *fat_sectors, *zeros;
 };
 static int id_compare(const struct fat_inode *a, const struct fat_inode *b)
 { return (a->id > b->id) - (a->id < b->id); }
@@ -139,6 +142,7 @@ static int sector_read(struct fat_mount *m, uint64_t at, void *buffer)
 static int sector_write(struct fat_mount *m, uint64_t at, const void *buffer)
 {
     int r = fail(m, block_error(kernel_block_write_at(m->block, at, buffer, m->sector_size)));
+    if (!r) m->pending_flush = true;
     if (r || (at == m->sector_at && buffer != m->sector)) m->sector_at = UINT64_MAX;
     return r;
 }
@@ -157,8 +161,10 @@ static int bytes(struct fat_mount *m, uint64_t at, void *buffer, size_t size, in
                 m->sector_at = base;
             }
             if (write) {
-                memcpy(m->sector + start, buffer, n);
-                r = sector_write(m, base, m->sector);
+                if (memcmp(m->sector + start, buffer, n)) {
+                    memcpy(m->sector + start, buffer, n);
+                    r = sector_write(m, base, m->sector);
+                }
             } else memcpy(buffer, m->sector + start, n);
         } else {
             n = size & ~((size_t)m->sector_size - 1);
@@ -169,6 +175,7 @@ static int bytes(struct fat_mount *m, uint64_t at, void *buffer, size_t size, in
              * old image even on error: the device may have written a prefix. */
             if (write && m->sector_at >= at && m->sector_at - at < n)
                 m->sector_at = UINT64_MAX;
+            if (write && !r) m->pending_flush = true;
         }
         if (r) return r;
         at += n; buffer = (uint8_t *)buffer + n; size -= n;
@@ -179,27 +186,69 @@ static int valid_cluster(struct fat_mount *m, uint32_t c)
 { return c >= 2 && c - 2 < m->cluster_count; }
 static uint64_t cluster_at(struct fat_mount *m, uint32_t c)
 { return m->data_start + (uint64_t)(c - 2) * m->cluster_size; }
-static int fat_get(struct fat_mount *m, uint32_t c, uint32_t *value)
+
+static int fat_sector(struct fat_mount *m,unsigned copy,uint32_t cluster,uint8_t **entry)
 {
-    uint8_t p[4];
-    if (c >= m->cluster_count + 2) return fail(m, -KERNEL_EUCLEAN);
-    int r = bytes(m, m->fat_start + (uint64_t)m->active_fat * m->fat_bytes + c * 4ULL, p, 4, 0);
-    if (!r) *value = le32(p) & 0x0fffffff;
-    return r;
-}
-static int fat_set(struct fat_mount *m, uint32_t c, uint32_t value)
-{
-    for (unsigned j = 0; j < m->fats; j++) {
-        if (!m->mirrored && j != m->active_fat) continue;
-        uint64_t at = m->fat_start + j * m->fat_bytes + c * 4ULL;
-        uint8_t p[4]; int r = bytes(m, at, p, 4, 0);
-        if (r) return r;
-        put32(p, (le32(p) & 0xf0000000) | value);
-        r = bytes(m, at, p, 4, 1);
-        if (r) return r;
+    uint64_t offset=cluster*4ULL;
+    size_t in=offset&(m->sector_size-1U);
+    uint64_t sector=m->fat_start+copy*m->fat_bytes+offset-in;
+    uint8_t *buffer=m->fat_sectors+(size_t)copy*m->sector_size;
+    if (m->fat_cached_at[copy]!=sector) {
+        int result=sector_read(m,sector,buffer);
+        m->fat_cached_at[copy]=result?UINT64_MAX:sector;
+        if (result) return result;
     }
+    *entry=buffer+in;
     return 0;
 }
+
+static int fat_get(struct fat_mount *m, uint32_t c, uint32_t *value)
+{
+    uint8_t *entry;
+    if (c >= m->cluster_count + 2) return fail(m, -KERNEL_EUCLEAN);
+    int r = fat_sector(m,m->active_fat,c,&entry);
+    if (!r) *value = le32(entry) & 0x0fffffff;
+    return r;
+}
+static int fat_set_run(struct fat_mount *m,uint32_t first,unsigned length,uint32_t value,
+    bool chain)
+{
+    uint8_t *entries[2]={0};
+    for (unsigned j = 0; j < m->fats; j++) {
+        if (!m->mirrored && j != m->active_fat) continue;
+        int r=fat_sector(m,j,first,&entries[j]);
+        if (r) return r;
+    }
+    struct kernel_block_span spans[2];
+    unsigned count=0;
+    for (unsigned j=0;j<m->fats;j++) {
+        uint8_t *entry=entries[j];
+        if (!entry) continue;
+        bool changed=false;
+        for (unsigned i=0;i<length;i++,entry+=4) {
+            uint32_t previous=le32(entry);
+            uint32_t next=chain && i+1<length ? first+i+1 : value;
+            uint32_t updated=(previous&0xf0000000U)|next;
+            if (updated!=previous) {
+                put32(entry,updated);
+                changed=true;
+            }
+        }
+        if (!changed) continue;
+        spans[count++]=(struct kernel_block_span){m->fat_cached_at[j],
+            m->fat_sectors+(size_t)j*m->sector_size,m->sector_size};
+    }
+    if (!count) return 0;
+    int result=fail(m,block_error(count==1 ?
+        kernel_block_write_at(m->block,spans[0].offset,spans[0].buffer,spans[0].size) :
+        kernel_block_write_batch(m->block,spans,count)));
+    if (result) m->fat_cached_at[0]=m->fat_cached_at[1]=UINT64_MAX;
+    else m->pending_flush=true;
+    return result;
+}
+static int fat_set(struct fat_mount *m,uint32_t cluster,uint32_t value)
+{ return fat_set_run(m,cluster,1,value,false); }
+
 static int next_cluster(struct fat_mount *m, uint32_t c, uint32_t *next)
 {
     uint32_t v; int r = fat_get(m, c, &v);
@@ -235,22 +284,67 @@ static int cluster_index(struct fat_mount *m, struct fat_inode *i, uint32_t inde
     if (!c) return fail(m, -KERNEL_EUCLEAN);
     i->cursor = c; i->cursor_index = index; *out = c; return 0;
 }
-static int allocate_cluster(struct fat_mount *m, uint32_t *out)
+static int clear_new_clusters(struct fat_mount *m,uint32_t first,unsigned count)
 {
+    uint64_t offset=cluster_at(m,first);
+    size_t size=(size_t)count*m->cluster_size;
+    enum kernel_block_status status=kernel_block_zero_range(m->block,offset,size,0);
+    if (status!=KERNEL_BLOCK_STATUS_UNSUPPORTED) {
+        if (m->sector_at>=offset && m->sector_at-offset<size) m->sector_at=UINT64_MAX;
+        if (!status) m->pending_flush=true;
+        return fail(m,block_error(status));
+    }
+    struct kernel_block_span spans[8];
+    while (size) {
+        if (size<=m->zero_bytes) return bytes(m,offset,m->zeros,size,1);
+        uint64_t start=offset;
+        unsigned nr=0;
+        do {
+            size_t length=size<m->zero_bytes?size:m->zero_bytes;
+            spans[nr++]=(struct kernel_block_span){offset,m->zeros,length};
+            size-=length;
+            offset+=length;
+        } while (size && nr<sizeof(spans)/sizeof(spans[0]));
+        status=kernel_block_write_batch(m->block,spans,nr);
+        if (m->sector_at>=start && m->sector_at<offset) m->sector_at=UINT64_MAX;
+        if (status) return fail(m,block_error(status));
+        m->pending_flush=true;
+    }
+    return 0;
+}
+
+static int allocate_run(struct fat_mount *m,uint32_t requested,uint32_t *first,unsigned *count)
+{
+    if (!m->free_clusters) return -KERNEL_ENOSPC;
+    unsigned transfer=FAT_TRANSFER_BYTES/m->cluster_size;
+    if (!transfer) transfer=1;
+    if (requested>transfer) requested=transfer;
+    unsigned per_sector=m->sector_size/sizeof(uint32_t);
     uint32_t c = m->next_free;
     if (!valid_cluster(m, c)) c = 2;
     for (uint32_t n = 0; n < m->cluster_count; n++) {
         uint32_t value; int r = fat_get(m, c, &value); if (r) return r;
         if (!value) {
-            /* A new chain never exposes another file's old bytes. Publish the
-             * FAT link only after every sector of this cluster was cleared. */
-            for (uint32_t at = 0; at < m->cluster_size; at += m->sector_size) {
-                r = sector_write(m, cluster_at(m, c) + at, m->zeros);
+            unsigned limit=per_sector-c%per_sector;
+            if (limit>requested) limit=requested;
+            unsigned length=1;
+            while (length<limit && valid_cluster(m,c+length)) {
+                r=fat_get(m,c+length,&value);
                 if (r) return r;
+                if (value) break;
+                length++;
             }
-            r = fat_set(m, c, 0x0fffffff); if (r) return r;
-            if (!m->free_clusters) return fail(m, -KERNEL_EUCLEAN);
-            m->free_clusters--; m->next_free = c + 1; *out = c; return 0;
+            if (m->free_clusters<length) return fail(m,-KERNEL_EUCLEAN);
+            /* Initialize data before publishing the new chain. Only then
+             * may the old tail acquire its link to the new first cluster. */
+            r=clear_new_clusters(m,c,length);
+            if (!r) r=fat_set_run(m,c,length,0x0fffffff,true);
+            if (r) return r;
+            m->free_clusters-=length;
+            m->next_free=c+length;
+            *first=c;
+            *count=length;
+            return 0;
         }
         if (++c == m->cluster_count + 2) c = 2;
     }
@@ -260,23 +354,41 @@ static int grow_chain(struct fat_mount *m, struct fat_inode *i, uint32_t count)
 {
     int r = measure(m, i); if (r) return r;
     while (i->clusters < count) {
-        uint32_t c; r = allocate_cluster(m, &c); if (r) return r;
+        uint32_t c;
+        unsigned added;
+        r=allocate_run(m,count-i->clusters,&c,&added);
+        if (r) return r;
         if (i->tail) {
             r = fat_set(m, i->tail, c);
             if (r) return r;
         } else i->first = c;
-        i->tail = c; i->clusters++;
+        i->tail=c+added-1;
+        i->clusters+=added;
     }
     return 0;
 }
 static int free_chain(struct fat_mount *m, uint32_t c)
 {
-    for (uint32_t n = 0; c; n++) {
-        if (n >= m->cluster_count) return fail(m, -KERNEL_EUCLEAN);
-        uint32_t next; int r = next_cluster(m, c, &next); if (r) return r;
-        r = fat_set(m, c, 0); if (r) return r;
-        m->free_clusters++; if (c < m->next_free) m->next_free = c;
-        c = next;
+    uint32_t remaining=m->cluster_count;
+    const unsigned entries=m->sector_size/sizeof(uint32_t);
+    while (c) {
+        unsigned limit=entries-c%entries;
+        if (limit>remaining) limit=remaining;
+        if (!limit) return fail(m,-KERNEL_EUCLEAN);
+        unsigned length=0;
+        uint32_t next;
+        do {
+            int result=next_cluster(m,c+length,&next);
+            if (result) return result;
+            length++;
+        } while (length<limit && next==c+length);
+        /* All links in the run have been read before either mirror changes. */
+        int result=fat_set_run(m,c,length,0,false);
+        if (result) return result;
+        m->free_clusters+=length;
+        if (c<m->next_free) m->next_free=c;
+        remaining-=length;
+        c=next;
     }
     return 0;
 }
@@ -292,31 +404,44 @@ static int trim_chain(struct fat_mount *m, struct fat_inode *i, uint32_t count)
     i->clusters = count; i->tail = tail; i->cursor = 0;
     return free_chain(m, rest);
 }
+static int chain_fragment(struct fat_mount *m,struct fat_inode *i,uint64_t at,
+    size_t count,uint64_t *disk,size_t *length)
+{
+    *length=0;
+    uint32_t c;
+    int result=cluster_index(m,i,at/m->cluster_size,&c);
+    if (result) return result;
+    size_t in=at%m->cluster_size,n=m->cluster_size-in;
+    if (count>FAT_TRANSFER_BYTES) count=FAT_TRANSFER_BYTES;
+    if (n>count) n=count;
+    uint32_t last=c;
+    while (n<count && (in+n)%m->cluster_size==0) {
+        uint32_t next;
+        result=cluster_index(m,i,(at+n)/m->cluster_size,&next);
+        if (result || next!=last+1) break;
+        size_t take=m->cluster_size;
+        if (take>count-n) take=count-n;
+        n+=take;
+        last=next;
+    }
+    *disk=cluster_at(m,c)+in;
+    *length=n;
+    return result;
+}
+
 static int chain_bytes(struct fat_mount *m, struct fat_inode *i, uint64_t at,
     void *buffer, size_t count, int write, size_t *done)
 {
-    *done = 0;
-    while (*done < count) {
-        uint32_t c; int r = cluster_index(m, i, at / m->cluster_size, &c);
+    *done=0;
+    while (*done<count) {
+        uint64_t disk;
+        size_t length;
+        int mapping_error=chain_fragment(m,i,at,count-*done,&disk,&length);
+        if (!length) return mapping_error;
+        int r=bytes(m,disk,(uint8_t *)buffer+*done,length,write);
         if (r) return r;
-        size_t in = at % m->cluster_size, n = m->cluster_size - in;
-        if (n > count - *done) n = count - *done;
-        if (n > FAT_TRANSFER_BYTES) n = FAT_TRANSFER_BYTES;
-        uint32_t last = c;
-        int mapping_error = 0;
-        while (n < count - *done && n < FAT_TRANSFER_BYTES &&
-               (in + n) % m->cluster_size == 0) {
-            uint32_t next;
-            mapping_error = cluster_index(m, i, (at + n) / m->cluster_size, &next);
-            if (mapping_error || next != last + 1) break;
-            size_t take = m->cluster_size;
-            if (take > count - *done - n) take = count - *done - n;
-            if (take > FAT_TRANSFER_BYTES - n) take = FAT_TRANSFER_BYTES - n;
-            n += take; last = next;
-        }
-        r = bytes(m, cluster_at(m, c) + in, (uint8_t *)buffer + *done, n, write);
-        if (r) return r;
-        at += n; *done += n;
+        at+=length;
+        *done+=length;
         /* A corrupt next link does not erase the already validated prefix. */
         if (mapping_error) return mapping_error;
     }
@@ -325,7 +450,7 @@ static int chain_bytes(struct fat_mount *m, struct fat_inode *i, uint64_t at,
 static int zero_range(struct fat_mount *m, struct fat_inode *i, uint64_t from, uint64_t end)
 {
     while (from < end) {
-        size_t n = end - from < m->sector_size ? end - from : m->sector_size, done;
+        size_t n = end - from < m->zero_bytes ? end - from : m->zero_bytes, done;
         int r = chain_bytes(m, i, from, m->zeros, n, 1, &done);
         if (r) return r;
         from += done;
@@ -1027,11 +1152,13 @@ static int pread_inode(struct kernel_vfs_node *node, uint64_t offset, void *buff
     struct fat_mount *m = fm(node->instance); struct fat_inode *i = fi(node); *read = 0;
     KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata, &g);
     int r = fat_error(node->instance); if (r) return r;
-    if (offset >= i->size) return 0;
-    if (size > i->size - offset) size = i->size - offset;
+    uint64_t length=kernel_vfs_node_size(node);
+    if (offset>=length) return 0;
+    if (size>length-offset) size=length-offset;
     return chain_bytes(m, i, offset, buffer, size, 0, read);
 }
-static int prepare_write(struct kernel_vfs_node *node, uint64_t offset, size_t size, size_t *ready, int *complete)
+static int reserve_write(struct kernel_vfs_node *node,uint64_t offset,size_t size,
+    size_t *ready,int *complete,struct file_write_reservation *ticket)
 {
     struct fat_mount *m = fm(node->instance); struct fat_inode *i = fi(node);
     KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata, &g);
@@ -1041,7 +1168,8 @@ static int prepare_write(struct kernel_vfs_node *node, uint64_t offset, size_t s
     uint64_t end = offset + size, before = node->size;
     if (!size) return 0;
     r = measure(m, i); if (r) return r;
-    if (end > before) { *complete = 1; i->prepared_end=end; }
+    if (end>before) ticket->owner=i;
+    uint32_t first=i->first;
     r = grow_chain(m, i, (end + m->cluster_size - 1) / m->cluster_size);
     if (r && r != -KERNEL_ENOSPC) return r;
     uint64_t available = (uint64_t)i->clusters * m->cluster_size;
@@ -1053,7 +1181,7 @@ static int prepare_write(struct kernel_vfs_node *node, uint64_t offset, size_t s
     }
     if (*ready && offset + *ready > i->direct_limit)
         i->direct_limit = (offset + *ready + m->sector_size - 1) & ~((uint64_t)m->sector_size - 1);
-    int stored = store_inode(m, i);
+    int stored = first==i->first?0:store_inode(m,i);
     return stored ? stored : r;
 }
 static int writeback(struct kernel_vfs_node *node, struct file_write_span *spans, size_t count,
@@ -1064,37 +1192,79 @@ static int writeback(struct kernel_vfs_node *node, struct file_write_span *spans
     KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata, &g);
     int r = fat_error(node->instance);
     for (size_t j = 0; j < count; j++) spans[j].written = 0;
-    for (size_t j = 0; !r && j < count; j++) {
-        struct file_write_span *s = spans + j;
-        if (s->offset > UINT32_MAX || s->size > UINT32_MAX - s->offset) return -KERNEL_EFBIG;
-        r = chain_bytes(m, i, s->offset, (void *)s->buffer, s->size, 1, &s->written);
-        if (s->written && s->offset + s->written > i->size) i->size = s->offset + s->written;
+    for (size_t first=0;!r && first<count;) {
+        struct kernel_block_span batch[8];
+        unsigned n=0;
+        while (n<sizeof(batch)/sizeof(batch[0]) && first+n<count) {
+            const struct file_write_span *span=&spans[first+n];
+            uint64_t offset;
+            size_t length;
+            if (!span->size || span->offset>UINT32_MAX || span->size>UINT32_MAX-span->offset ||
+                ((span->offset|span->size)&(m->sector_size-1)) ||
+                chain_fragment(m,i,span->offset,span->size,&offset,&length) || length!=span->size)
+                break;
+            batch[n++]=(struct kernel_block_span){offset,span->buffer,length};
+        }
+        if (n>1) {
+            for (unsigned j=0;j<n;j++)
+                if (m->sector_at>=batch[j].offset && m->sector_at-batch[j].offset<batch[j].size)
+                    m->sector_at=UINT64_MAX;
+            r=fail(m,block_error(kernel_block_write_batch(m->block,batch,n)));
+            if (!r) {
+                m->pending_flush=true;
+                for (unsigned j=0;j<n;j++) spans[first+j].written=batch[j].size;
+            }
+        } else {
+            struct file_write_span *span=&spans[first];
+            if (span->offset>UINT32_MAX || span->size>UINT32_MAX-span->offset) return -KERNEL_EFBIG;
+            if (n) {
+                r=bytes(m,batch[0].offset,(void *)span->buffer,batch[0].size,1);
+                if (!r) span->written=span->size;
+            } else r=chain_bytes(m,i,span->offset,(void *)span->buffer,span->size,1,&span->written);
+            n=1;
+        }
+        for (unsigned j=0;j<n;j++) {
+            const struct file_write_span *span=&spans[first+j];
+            if (span->written && span->offset+span->written>i->size)
+                i->size=span->offset+span->written;
+        }
+        first+=n;
     }
     if (!r) r = store_inode(m, i);
     return r;
 }
-static int complete_write(struct kernel_vfs_node *node)
+static void finish_reservation(struct kernel_vfs_node *node,struct file_write_reservation *ticket,
+    uint64_t start,uint64_t end)
 {
-    int r = kernel_page_cache_writeback(node->instance->page_cache, node);
-    if (r) return r;
-    KERNEL_LOCK_SCOPE(io); kernel_vfs_node_lock(node, &io, 1);
+    (void)start;(void)end;
     struct fat_mount *m = fm(node->instance); struct fat_inode *i = fi(node);
     KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata, &g);
-    r = fat_error(node->instance); if (r) return r;
-    i->size = node->size;
-    if (i->prepared_end>i->size) i->direct_limit=i->size;
-    i->prepared_end=0;
-    r = trim_chain(m, i, ((uint64_t)i->size + m->cluster_size - 1) / m->cluster_size);
-    return r ? r : store_inode(m, i);
+    ticket->owner=NULL;
+    if (fat_error(node->instance)) return;
+    uint64_t size=kernel_vfs_node_size(node);
+    uint64_t direct_limit=(size+m->sector_size-1)&~((uint64_t)m->sector_size-1);
+    if (i->direct_limit>direct_limit) i->direct_limit=direct_limit;
+    uint32_t keep=(size+m->cluster_size-1)/m->cluster_size;
+    if (keep>=i->clusters) return;
+    if (!keep) {
+        uint32_t first=i->first;
+        i->first=0;
+        int error=store_inode(m,i);
+        i->first=first;
+        if (error) { fail(m,-KERNEL_EIO);return; }
+    }
+    /* Accepted bytes still belong to the dirty cache. The writeback path
+     * advances the directory entry's length after writing their data. */
+    if (trim_chain(m,i,keep)) fail(m,-KERNEL_EIO);
 }
 static int truncate_inode(struct kernel_vfs_node *node, uint64_t size, uint64_t *actual, int *changed)
 {
     struct fat_mount *m = fm(node->instance); struct fat_inode *i = fi(node);
     KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata, &g);
-    *actual = i->size; *changed = 0;
+    *actual = kernel_vfs_node_size(node); *changed = 0;
     int r = fat_error(node->instance); if (r) return r;
     if (size > UINT32_MAX) return -KERNEL_EFBIG;
-    uint32_t old = i->size, needed = (size + m->cluster_size - 1) / m->cluster_size;
+    uint32_t old = *actual, disk_size=i->size, needed = (size + m->cluster_size - 1) / m->cluster_size;
     r = grow_chain(m, i, needed);
     if (r) {
         if (r == -KERNEL_ENOSPC) {
@@ -1107,13 +1277,14 @@ static int truncate_inode(struct kernel_vfs_node *node, uint64_t size, uint64_t 
     if (size < old && size % m->cluster_size) {
         r = zero_range(m, i, size, (size / m->cluster_size + 1) * m->cluster_size); if (r) return r;
     }
-    i->size = size; i->mtime = i->ctime = now();
+    i->size = size>old || size<disk_size ? size : disk_size;
+    i->mtime = i->ctime = now();
     /* Publish the smaller EOF before releasing clusters. On an error the VFS
      * must retain this committed size and invalidate the same cache suffix. */
     uint32_t first = i->first;
     if (!size) i->first = 0;
     r = store_inode(m, i);
-    if (r) { i->first = first; i->size = old; return r; }
+    if (r) { i->first = first; i->size = disk_size; return r; }
     *actual = size; *changed = 1; i->direct_limit = size;
     i->first = first;
     return trim_chain(m, i, needed);
@@ -1243,18 +1414,29 @@ static int set_owner(struct kernel_vfs_file *file, uint32_t uid, uint32_t gid)
     return (uid == node->uid || uid == UINT32_MAX) && (gid == node->gid || gid == UINT32_MAX)
         ? 0 : -KERNEL_EPERM;
 }
+static int flush_device(struct fat_mount *m)
+{
+    if (!m->pending_flush) return 0;
+    int result=fail(m,block_error(kernel_block_flush(m->block)));
+    if (!result) m->pending_flush=false;
+    return result;
+}
+
 static int flush_locked(struct fat_mount *m)
 {
     if (m->error) return m->error;
     collect_retired(m);
-    if (!m->instance.read_only && m->fsinfo) {
+    if (!m->instance.read_only && m->fsinfo &&
+        (m->recorded_free!=m->free_clusters || m->recorded_next!=m->next_free)) {
         uint8_t values[8]; put32(values, m->free_clusters); put32(values + 4, m->next_free);
         int r = bytes(m, (uint64_t)m->fsinfo * m->sector_size + 488, values, 8, 1);
         if (!r && m->backup_boot)
             r = bytes(m, (uint64_t)(m->backup_boot + m->fsinfo) * m->sector_size + 488, values, 8, 1);
         if (r) return r;
+        m->recorded_free=m->free_clusters;
+        m->recorded_next=m->next_free;
     }
-    return fail(m, block_error(kernel_block_flush(m->block)));
+    return flush_device(m);
 }
 static int flush(struct kernel_vfs_instance *instance)
 {
@@ -1304,7 +1486,7 @@ static int remount(struct kernel_vfs_mount *mount, int read_only)
     uint32_t state;
     r=fat_get(m,1,&state);
     if (!r) r=fat_set(m,1,read_only ? state|0x08000000U : state&~0x08000000U);
-    if (!r) r=fail(m,block_error(kernel_block_flush(m->block)));
+    if (!r) r=flush_device(m);
     if ((read_only && !r) || (!read_only && r)) {
         kernel_page_cache_unbind_writeback(&m->instance.writeback);
         if (kernel_page_cache_bind_writeback(m->instance.page_cache,m->block,0,&m->instance.writeback)) __builtin_trap();
@@ -1348,7 +1530,7 @@ static int prepare_unmount(struct kernel_vfs_mount *mount)
     if (!m->instance.read_only) {
         uint32_t state; r = fat_get(m, 1, &state);
         if (!r) r = fat_set(m, 1, state | 0x08000000);
-        if (!r) r = fail(m, block_error(kernel_block_flush(m->block)));
+        if (!r) r=flush_device(m);
         if (r) return r;
     }
     for (struct kernel_vfs_node *node=m->instance.nodes;node;node=node->next) {
@@ -1375,7 +1557,7 @@ static int unmount(struct kernel_vfs_mount *mount)
         dispose(m, i);
     }
     mount->private_data = 0; mount->state = VFS_MOUNT_STATE_EMPTY; mount->id = 0;
-    dispose(m, m->sector); dispose(m, m->zeros); dispose(m, m);
+    dispose(m, m->sector); dispose(m, m->fat_sectors); dispose(m, m->zeros); dispose(m, m);
     return 0;
 }
 static int check_domain(const struct kernel_vfs_node *node, const struct kernel_heap *heap,
@@ -1394,7 +1576,7 @@ static const struct kernel_vfs_backend fat_ops = {
     .create = create, .mkdir = mkdir_inode, .mknod = mknod_inode, .unlink = unlink_file, .rmdir = rmdir_inode,
     .rename = rename_inode, .release_unlinked = release_unlinked, .dir_entry = dir_entry,
     .direct_alignment=direct_alignment, .direct_write_limit=direct_write_limit,
-    .pread = pread_inode, .prepare_write = prepare_write, .complete_write = complete_write,
+    .pread = pread_inode, .reserve_write = reserve_write, .finish_reservation = finish_reservation,
     .writeback = writeback, .truncate = truncate_inode, .block_device = block_device,
     .writeback_allowed = writeback_allowed, .stat = stat_inode, .statfs = statfs,
     .accessed = accessed, .modified = modified, .set_times = set_times, .set_mode = set_mode, .set_owner = set_owner,
@@ -1406,7 +1588,7 @@ static const struct kernel_vfs_backend fat_ops = {
 static int scan_fats(struct fat_mount *m, unsigned media_id, uint32_t *state)
 {
     bool compare = m->mirrored && m->fats > 1;
-    size_t sector = m->sector_size, window = FAT_TRANSFER_BYTES / 2;
+    size_t sector=m->sector_size,window=FAT_TRANSFER_BYTES;
     uint8_t *storage = NULL;
     for (;;) {
         size_t bytes = window > sector ? window * (compare ? 2 : 1) : compare ? sector : 0;
@@ -1425,7 +1607,15 @@ static int scan_fats(struct fat_mount *m, unsigned media_id, uint32_t *state)
     int result = 0;
     for (uint64_t at = 0; at < scan_bytes;) {
         size_t count = scan_bytes - at < window ? (size_t)(scan_bytes - at) : window;
-        result = bytes(m, start + at, active, count, 0);
+        if (mirror) {
+            struct block_read_span spans[2]={
+                {.offset=start+at,.buffer=active,.size=count},
+                {.offset=start+m->fat_bytes+at,.buffer=mirror,.size=count},
+            };
+            result=block_error(kernel_block_read_batch(m->block,spans,2,NULL));
+            if (!result && (spans[0].completed!=count || spans[1].completed!=count))
+                result=-KERNEL_EIO;
+        } else result=bytes(m,start+at,active,count,0);
         if (result) break;
         if (!at) {
             uint32_t media = le32(active) & 0x0fffffffU;
@@ -1436,19 +1626,30 @@ static int scan_fats(struct fat_mount *m, unsigned media_id, uint32_t *state)
                 break;
             }
         }
-        if (mirror) {
-            result = bytes(m, start + m->fat_bytes + at, mirror, count, 0);
-            if (result) break;
-            if (memcmp(active, mirror, count)) { result = -KERNEL_EUCLEAN; break; }
-        }
+        if (mirror && memcmp(active,mirror,count)) { result=-KERNEL_EUCLEAN;break; }
         uint64_t end = at + count < entries_bytes ? at + count : entries_bytes;
-        for (uint64_t entry = at ? at : 8; entry < end; entry += 4) {
-            uint32_t value = le32(active + (entry - at)) & 0x0fffffffU;
-            if (!value) m->free_clusters++;
-            else if (value < 0x0ffffff8U && value != 0x0ffffff7U && !valid_cluster(m, value)) {
-                result = -KERNEL_EUCLEAN;
-                break;
+        for (uint64_t entry=at?at:8;entry<end;) {
+            const uint8_t *p=active+(entry-at);
+            unsigned length=end-entry<32?end-entry:32;
+            if (length==32) {
+                uint64_t a,b,c,d;
+                memcpy(&a,p,8);memcpy(&b,p+8,8);memcpy(&c,p+16,8);memcpy(&d,p+24,8);
+                if (!(a|b|c|d)) {
+                    m->free_clusters+=8;
+                    entry+=32;
+                    continue;
+                }
             }
+            for (unsigned i=0;i<length;i+=4) {
+                uint32_t value=le32(p+i)&0x0fffffffU;
+                if (!value) m->free_clusters++;
+                else if (value<0x0ffffff8U && value!=0x0ffffff7U && !valid_cluster(m,value)) {
+                    result=-KERNEL_EUCLEAN;
+                    break;
+                }
+            }
+            if (result) break;
+            entry+=length;
         }
         if (result) break;
         at += count;
@@ -1478,6 +1679,7 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
     uint8_t boot[512];
     r=block_error(kernel_block_read_at(block,0,boot,sizeof(boot)));if (r) goto invalid;
     m->sector_at = UINT64_MAX; m->next_id = 2;
+    m->fat_cached_at[0]=m->fat_cached_at[1]=UINT64_MAX;
     unsigned bps = le16(boot + 11), spc = boot[13], reserved = le16(boot + 14);
     unsigned fats = boot[16]; uint32_t sectors = le32(boot + 32), fat_sectors = le32(boot + 36);
     uint16_t flags = le16(boot + 40);
@@ -1498,7 +1700,9 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
         r = -KERNEL_EINVAL; goto invalid;
     }
     r = alloc(m, bps, (void **)&m->sector);
-    if (!r) r = alloc(m, bps, (void **)&m->zeros);
+    if (!r) r=alloc(m,bps*fats,(void **)&m->fat_sectors);
+    m->zero_bytes=m->cluster_size<FAT_TRANSFER_BYTES?m->cluster_size:FAT_TRANSFER_BYTES;
+    if (!r) r = alloc(m, m->zero_bytes, (void **)&m->zeros);
     if (r) goto invalid;
     uint32_t state;
     r = scan_fats(m, boot[21], &state);
@@ -1511,6 +1715,8 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
         if (r) goto invalid;
         if (le32(m->sector) == 0x41615252 && le32(m->sector + 484) == 0x61417272 && le32(m->sector + 508) == 0xaa550000) {
             m->fsinfo = info;
+            m->recorded_free=le32(m->sector+488);
+            m->recorded_next=le32(m->sector+492);
             uint32_t hint = le32(m->sector + 492); if (valid_cluster(m, hint)) m->next_free = hint;
             if (backup && backup != 0xffff && backup + info < reserved) m->backup_boot = backup;
         }
@@ -1531,7 +1737,7 @@ int kernel_vfs_mount_fat32(struct kernel_vfs_mount *mount, struct kernel_block_d
 
     if (!read_only) {
         r = fat_set(m, 1, state & ~0x08000000U);
-        if (!r) r = fail(m, block_error(kernel_block_flush(block)));
+        if (!r) r=flush_device(m);
         if (r) return r; /* The failing mount still owns uncertain media I/O. */
     }
     mount->state = VFS_MOUNT_STATE_LIVE;m->instance.backend_mount.state=VFS_MOUNT_STATE_LIVE;
@@ -1544,6 +1750,6 @@ invalid:
     }
     kernel_block_release_claim(block,&m->instance.backend_mount);
     mount->private_data=NULL;mount->id=mount->state=0;
-    dispose(m, m->sector); dispose(m, m->zeros); dispose(m, m);
+    dispose(m, m->sector); dispose(m, m->fat_sectors); dispose(m, m->zeros); dispose(m, m);
     return r;
 }
