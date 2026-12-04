@@ -641,6 +641,7 @@ struct lwext4_staged_inode {
     uint64_t file_size, file_position;
     unsigned fields;
     bool restore_file;
+    bool keep_directory_mapping;
 };
 
 /* Caller holds the timestamp qualification. */
@@ -694,7 +695,9 @@ static bool inode_changed(void *context,uint32_t inode)
         if (__atomic_fetch_add(&cache->epochs[inode%EXT4_NAME_EPOCHS],1,__ATOMIC_RELEASE)==UINT64_MAX)
             __builtin_trap();
     }
-    return stage_inode(context,NULL,inode)!=NULL;
+    struct lwext4_staged_inode *record = stage_inode(context,NULL,inode);
+    if (record) record->keep_directory_mapping=false;
+    return record!=NULL;
 }
 
 static int track_nested_file(void *context, ext4_file *file)
@@ -717,6 +720,7 @@ static void time_stage(void *context,void *owner,uint32_t inode,unsigned fields,
 {
     struct lwext4_mount_adapter *adapter=context;
     struct lwext4_staged_inode *record=stage_inode(adapter,owner,inode);
+    if (record) record->keep_directory_mapping = !!(fields & EXT4_TIME_KEEP_DIRECTORY_MAPPING);
     if (record && (record->node->node.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG) {
         TIMESTAMP_SCOPE(times,adapter);
         for (unsigned i=0;i<3;i++) if (fields&(1U<<i)) {
@@ -746,7 +750,17 @@ static void time_finish(void *context, void *staged_inodes, bool accepted)
             TIMESTAMP_SCOPE(times, adapter);
             /* Invalidate even after abort: nonjournal failures may have an
              * accepted prefix. No candidate attributes are ever published. */
+            struct lwext4_directory_mapping *mapping = node->directory_mapping;
+            bool reuse = accepted && record->keep_directory_mapping && mapping &&
+                mapping->epoch == node->metadata_epoch;
             advance_metadata_epoch(node);
+            if (reuse) {
+                /* A new name makes previous misses stale. The same inode
+                 * image still describes the directory block mapping. */
+                mapping->misses[0].length = mapping->misses[1].length = 0;
+                __atomic_store_n(&mapping->recent_misses, 0, __ATOMIC_RELAXED);
+                mapping->epoch = node->metadata_epoch;
+            }
             unsigned changed=0;
             for (unsigned i = 0; i < 3; i++) {
                 if (!accepted || !(record->fields & (1U << i)) ||

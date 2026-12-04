@@ -2763,11 +2763,27 @@ static struct kernel_vfs_dentry *path_balance(struct kernel_vfs_dentry *node)
     }
     return node;
 }
+static uint32_t dentry_name_hash(const char *name, size_t length)
+{
+    uint32_t hash = UINT32_C(2166136261);
+    for (size_t i = 0; i < length; i++)
+        hash = (hash ^ (uint8_t)name[i]) * UINT32_C(16777619);
+    return hash;
+}
+
+static int dentry_name_order(const struct kernel_vfs_dentry *left,
+                             const struct kernel_vfs_dentry *right)
+{
+    if (left->name_hash != right->name_hash)
+        return left->name_hash < right->name_hash ? -1 : 1;
+    return strcmp(left->name, right->name);
+}
+
 static struct kernel_vfs_dentry *path_index_insert(struct kernel_vfs_dentry *root,
                                                  struct kernel_vfs_dentry *node)
 {
     if (!root) { node->index_height = 1; return node; }
-    int order=strcmp(node->name,root->name);
+    int order=dentry_name_order(node,root);
     if (order < 0) root->index_left = path_index_insert(root->index_left, node);
     else if (order > 0) root->index_right = path_index_insert(root->index_right, node);
     else __builtin_trap();
@@ -2784,7 +2800,7 @@ static struct kernel_vfs_dentry *path_index_remove(struct kernel_vfs_dentry *roo
                                                  struct kernel_vfs_dentry *node)
 {
     if (!root) return 0;
-    int order=strcmp(node->name,root->name);
+    int order=dentry_name_order(node,root);
     if (order < 0) root->index_left = path_index_remove(root->index_left, node);
     else if (order > 0) root->index_right = path_index_remove(root->index_right, node);
     else {
@@ -2880,10 +2896,15 @@ static struct kernel_vfs_dentry *find_child_name(struct kernel_vfs_dentry *paren
     struct kernel_vfs_dentry *hint=__atomic_load_n(&parent->lookup_hint,__ATOMIC_RELAXED);
     if (hint && !strncmp(name,hint->name,length) && !hint->name[length])
         return hint;
+    uint32_t hash=dentry_name_hash(name,length);
     struct kernel_vfs_dentry *path=parent->children;
     while (path) {
-        int order=strncmp(name,path->name,length);
-        if (!order && path->name[length]) order=-1;
+        int order;
+        if (hash != path->name_hash) order=hash < path->name_hash ? -1 : 1;
+        else {
+            order=strncmp(name,path->name,length);
+            if (!order && path->name[length]) order=-1;
+        }
         if (!order) {
             __atomic_store_n(&parent->lookup_hint,path,__ATOMIC_RELAXED);
             return path;
@@ -2911,10 +2932,12 @@ static struct kernel_vfs_dentry *find_path(struct kernel_vfs_instance *instance,
 static inline bool name_still_missing(const struct kernel_vfs_dentry *parent,uint32_t observed)
 { return observed!=UINT32_MAX && observed==parent->names_published; }
 
-static void index_path(struct kernel_vfs_instance *instance,struct kernel_vfs_dentry *path)
+static void index_path(struct kernel_vfs_instance *instance,struct kernel_vfs_dentry *path,
+                       size_t name_length)
 {
     struct kernel_vfs_dentry *parent=path->parent;
     if (parent) {
+        path->name_hash=dentry_name_hash(path->name,name_length);
         KERNEL_TASK_LOCK_SCOPE(names,&parent->names_lock);
         parent->children=path_index_insert(parent->children,path);
         if (parent->names_published!=UINT32_MAX) parent->names_published++;
@@ -2985,7 +3008,7 @@ static int register_path(struct kernel_vfs_dentry **owner,size_t name_length,uin
             path->previous = &adapter->paths;
             if (path->next) path->next->previous = &path->next;
             adapter->paths = path;
-            index_path(adapter,path);
+            index_path(adapter,path,name_length);
             if (adapter->ops->owns_dentry_names && !adapter->quiescing && adapter->mount_views &&
                 path->parent && ((path->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR ||
                     (path->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG ||
@@ -4486,14 +4509,17 @@ static int path_open_checked(struct kernel_vfs_path **owner,
     const struct kernel_vfs_backend *ops=node->instance->ops;
 #if BOAROS_MAX_CPUS == 1
     if ((path->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG && !path->transient &&
-        request->access == KERNEL_VFS_MAY_READ && !(request->flags & KERNEL_VFS_OPEN_NOATIME) &&
+        request->access && !(request->flags & KERNEL_VFS_OPEN_NOATIME) &&
         ops->owns_dentry_names && ops->access_cached && !ops->permission && !ops->prepare_access) {
         const struct kernel_credentials *cred = kernel_credentials_current();
         KERNEL_IRQ_SCOPE(irq);
         /* The owned path and an idle inode let permission and open counts
          * be committed together on the only processor. */
-        if (!kernel_rwlock_busy_locked(&node->io_lock, 1) &&
-            ops->access_cached(node, cred, KERNEL_VFS_MAY_READ))
+        bool writable = !(request->access & KERNEL_VFS_MAY_WRITE) ||
+            (!kernel_vfs_mount_is_readonly(path->file.mount) &&
+             !(kernel_vfs_node_attributes(node) & KERNEL_VFS_INODE_PROTECTED));
+        if (writable && !kernel_rwlock_busy_locked(&node->io_lock, 1) &&
+            ops->access_cached(node, cred, request->access))
             return path_open_locked(path, file, owner, true);
     }
 #endif
@@ -4950,18 +4976,8 @@ int kernel_vfs_open_executable(struct kernel_vfs_mount *mount,
     return vfs_open_resolved(mount,path,file,KERNEL_VFS_OPEN_FOLLOW | KERNEL_VFS_OPEN_EXECUTABLE);
 }
 
-int kernel_vfs_file_acquire_write(struct kernel_vfs_file *file)
+static int file_enroll_writer(struct kernel_vfs_file *file, struct kernel_vfs_node *node)
 {
-    struct kernel_vfs_node *node;
-
-    if (file == 0 || file->state != VFS_FILE_STATE_LIVE ||
-        file->private_data == 0) {
-        return -KERNEL_EINVAL;
-    }
-    node = file->private_data;
-    VFS_MUTATION_SCOPE(mutation,file->mount);
-    KERNEL_LOCK_SCOPE(node_guard);
-    kernel_vfs_node_lock(node, &node_guard, 1);
     if (node->instance != 0 && kernel_vfs_mount_is_readonly(file->mount)) {
         return -KERNEL_EROFS;
     }
@@ -4979,6 +4995,26 @@ int kernel_vfs_file_acquire_write(struct kernel_vfs_file *file)
         file->write_lease = 1U;
     }
     return 0;
+}
+
+int kernel_vfs_file_acquire_write(struct kernel_vfs_file *file)
+{
+    if (!file || file->state != VFS_FILE_STATE_LIVE || !file->private_data)
+        return -KERNEL_EINVAL;
+    struct kernel_vfs_node *node = file->private_data;
+#if BOAROS_MAX_CPUS == 1
+    if ((file->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG) {
+        struct kernel_vfs_instance *instance = file->mount->private_data;
+        KERNEL_IRQ_SCOPE(irq);
+        if (!kernel_rwlock_busy_locked(&instance->reconfiguration, 0) &&
+            !kernel_rwlock_busy_locked(&node->io_lock, 1))
+            return file_enroll_writer(file, node);
+    }
+#endif
+    VFS_MUTATION_SCOPE(mutation,file->mount);
+    KERNEL_LOCK_SCOPE(node_guard);
+    kernel_vfs_node_lock(node, &node_guard, 1);
+    return file_enroll_writer(file, node);
 }
 
 /* Kernel-side writes can operate on a borrowed read handle rather than an
@@ -6876,8 +6912,8 @@ LookupNames:
             if (from->parent!=parent) path_topology_changed();
             from->name=new_name;
             to->name=exchange_name;
-            index_path(adapter,from);
-            index_path(adapter,to);
+            index_path(adapter,from,strlen(new_name));
+            index_path(adapter,to,strlen(exchange_name));
         }
         new_name=exchange_name=NULL;
         if (from_name!=from->initial_name) release_path(source->heap,from_name);
@@ -6905,7 +6941,7 @@ LookupNames:
     if (old_parent!=new_parent->dentry) path_topology_changed();
     if (dentry_acquire(new_parent->dentry)) __builtin_trap();
     source->dentry->name = new_name;
-    index_path(adapter,source->dentry);
+    index_path(adapter,source->dentry,strlen(new_name));
     kernel_task_lock_release(&irq);
     notify_move_pair(adapter,source_parent,new_parent,source,old_component,missing);
     if (target && target!=source)

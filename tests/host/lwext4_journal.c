@@ -337,6 +337,30 @@ static void write_deferred_prewrite(struct ext4_blockdev *dev)
     check_prewrite_cache(dev, &file, input, length);
     CHECK(ext4_fpread(&file, 0, output, length, &got) == EOK && got == length);
     CHECK(memcmp(input, output, length) == 0);
+
+    memset(output, 0, block);
+    memset(output, 0x69, 19);
+    struct resource_source tail = {.data = output};
+    struct file_write_span partial = {.offset = length, .buffer = output, .size = 19,
+        .source = {.context = &tail, .bytes = block, .retain = resource_retain, .release = resource_release},
+        .source_buffer = output, .source_size = block};
+    dev->bdif->bwrite_batch = unexpected_prewrite;
+    dev->bdif->bwrite_batch_try_phase = defer_prewrite;
+    kernel_io_context_current()->background_reclaim = 1;
+    wait = (struct file_writeback_wait){0};
+    accepted = journal->accepted_sequence;
+    CHECK(ext4_fpwrite_batch_wait(&file, &partial, 1, &wait) == EAGAIN && wait.device_phase);
+    CHECK(!partial.written && !tail.references && file.fsize == length &&
+        journal->accepted_sequence == accepted);
+    dev->bdif->bwrite_batch_try_phase = write_checked_prewrite;
+    CHECK(ext4_fpwrite_batch_wait(&file, &partial, 1, &wait) == EOK && partial.written == 19);
+    CHECK(!tail.references && !journal->running->ordered_count && file.fsize == length + 19);
+    kernel_io_context_current()->background_reclaim = 0;
+    dev->bdif->bwrite_batch = NULL;
+    dev->bdif->bwrite_batch_try_phase = NULL;
+    CHECK(ext4_journal_group_commit("/", true) == EOK);
+    CHECK(ext4_fpread(&file, length, input, block, &got) == EOK && got == 19);
+    CHECK(!memcmp(input, output, 19));
 #endif
     free(input); free(output);
     CHECK(ext4_fclose(&file) == EOK && ext4_journal_stop("/") == EOK);

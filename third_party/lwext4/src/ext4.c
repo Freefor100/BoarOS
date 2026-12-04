@@ -1018,7 +1018,8 @@ static void ext4_publish_times(struct ext4_mountpoint *mp,
         offsetof(struct ext4_inode, modification_time), offsetof(struct ext4_inode, change_inode_time)};
     static const size_t extra[3] = {offsetof(struct ext4_inode, atime_extra),
         offsetof(struct ext4_inode, mtime_extra), offsetof(struct ext4_inode, ctime_extra)};
-    fields &= EXT4_TIME_ATIME | EXT4_TIME_MTIME | EXT4_TIME_CTIME;
+    fields &= EXT4_TIME_ATIME | EXT4_TIME_MTIME | EXT4_TIME_CTIME |
+        EXT4_TIME_KEEP_DIRECTORY_MAPPING;
     if (!fields || !mp->inode_observer.store) return;
     struct ext4_timestamp values[3];
     for (unsigned i = 0; i < 3; i++) if (fields & (1U << i))
@@ -1099,11 +1100,11 @@ static int ext4_touch_create_parent(struct ext4_mountpoint *mp,
     updated.inode = &bytes.inode;
     unsigned stored = ext4_store_current_times(mp, &updated, fields);
     if (!updated.dirty) {
-        ext4_publish_times(mp, parent, stored, NULL);
+        ext4_publish_times(mp, parent, stored | EXT4_TIME_KEEP_DIRECTORY_MAPPING, NULL);
         return EOK;
     }
     if (jbd_trans_stage_parent_times(ext4_current_trans(parent->fs), parent, updated.inode)) {
-        ext4_publish_times(mp, &updated, stored, NULL);
+        ext4_publish_times(mp, &updated, stored | EXT4_TIME_KEEP_DIRECTORY_MAPPING, NULL);
         return EOK;
     }
     int result = ext4_fs_inode_ref_write(parent);
@@ -1112,7 +1113,7 @@ static int ext4_touch_create_parent(struct ext4_mountpoint *mp,
      * finishes. A private table image can also contain the new child's slot. */
     memcpy(parent->inode, &bytes, size);
     parent->dirty = true;
-    ext4_publish_times(mp, parent, stored, NULL);
+    ext4_publish_times(mp, parent, stored | EXT4_TIME_KEEP_DIRECTORY_MAPPING, NULL);
     return EOK;
 }
 
@@ -6495,7 +6496,8 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
 	/* A writeback window can be shorter than the device batch when it
 	 * reaches a dirty-prefix boundary. Submit these fresh extents before
 	 * publication as well, so their pages do not force an aged commit. */
-	prewrite_fresh = prewrite_fresh || blocks >= (64U * 1024U) / block_size;
+	prewrite_fresh = prewrite_fresh || blocks >= (64U * 1024U) / block_size ||
+	    (kernel_io_context_current()->background_reclaim && file->fsize >= 64U * 1024U);
 #endif
 	bool prewrite = prewrite_fresh && !kernel_io_context_current()->defer_range_data &&
 	    journal && journal->grouped && outer &&
@@ -6556,7 +6558,8 @@ Retry:
     }
     struct ext4_direct_write_batch *direct = NULL;
     bool fresh_ordered = prewrite && (source_count || fresh_try) && spans[0].offset >= saved_size;
-    if (!r && (!journal || fresh_ordered) && blocks > 1 && (source_count || synchronous || fresh_try)) {
+    if (!r && ((!journal && blocks > 1) || fresh_ordered) &&
+        (source_count || synchronous || fresh_try)) {
         size_t byte_limit = EXT4_WRITE_BATCH_BYTES;
         unsigned capacity = EXT4_BLOCK_BATCH_MAX;
         if (fresh_ordered && fs->bdev->bdif->write_phase_bytes > byte_limit &&
@@ -6578,6 +6581,7 @@ Retry:
     struct ext4_inode_block_range range = {0};
     ext4_lblk_t range_next = 0;
     uint64_t mapping_end = 0;
+    bool full_tail = false;
     unsigned source_index = 0;
     struct jbd_trans *data_trans = remember_absent ? ext4_current_trans(fs) : NULL;
     struct jbd_source_controls source_controls = {0};
@@ -6633,10 +6637,18 @@ Retry:
                  * map may need several queries without rescanning later spans. */
                 if (file->fpos >= mapping_end) {
                     mapping_end = span->offset + span->size;
+                    const struct file_write_span *last = span;
                     for (unsigned j = i + 1; j < count && !(mapping_end % block_size); j++) {
                         if (!spans[j].size) continue;
                         if (spans[j].offset != mapping_end) break;
                         mapping_end += spans[j].size;
+                        last = &spans[j];
+                    }
+                    size_t tail = mapping_end % block_size;
+                    full_tail = false;
+                    if (fresh_ordered && tail && last->source_buffer) {
+                        size_t before = (uintptr_t)last->buffer - (uintptr_t)last->source_buffer;
+                        full_tail = last->source_size - before - last->size >= block_size - tail;
                     }
                 }
                 uint64_t needed = (mapping_end - 1) / block_size - logical_block + 1;
@@ -6646,7 +6658,7 @@ Retry:
                 if (needed < maximum) maximum = needed;
                 uint32_t overwritten = 0;
                 if (!offset && (journal || (direct && !synchronous))) {
-                    uint64_t complete = (mapping_end - file->fpos) / block_size;
+                    uint64_t complete = (mapping_end - file->fpos) / block_size + full_tail;
                     overwritten = complete < maximum ? complete : maximum;
                 }
                 r = overwritten ?
@@ -6676,7 +6688,10 @@ Retry:
              * prevents reuse of an old journal incarnation. The private extent
              * remains hidden through the write, and the journal's precommit
              * flush orders these device-completed bytes before the commit. */
-            bool queued = direct && (!journal || (allocated && !offset && length == block_size)) &&
+            /* A cache snapshot can supply the full initialized block even
+             * when the logical append ends partway through it. Publish the
+             * actual logical length only after the complete block is written. */
+            bool queued = direct && (!journal || (allocated && !offset)) &&
                 !data_offset && data_length == block_size &&
                 (range.unwritten || span->source.retain || synchronous || fresh_try);
             /* A live cache page cannot become a retained ordered record. An
