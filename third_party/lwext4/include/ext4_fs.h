@@ -398,6 +398,7 @@ struct ext4_inode_block_range {
     uint32_t count;
     bool unwritten;
     bool allocated;
+    uint16_t extent_prefix; /* Blocks before the requested offset in this extent. */
 };
 int ext4_fs_get_inode_dblk_range(struct ext4_inode_ref *inode_ref,
     ext4_lblk_t iblock, uint32_t max_blocks, bool create,

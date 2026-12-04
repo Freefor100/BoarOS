@@ -890,9 +890,48 @@ static enum kernel_files_status read_device_zeros(
     return KERNEL_FILES_STATUS_OK;
 }
 
+static enum kernel_mm_status copy_nowait_read(struct kernel_mm *mm,uint64_t address,
+    const void *source,size_t size,uint64_t source_page)
+{
+#if BOAROS_MAX_CPUS == 1
+    if (size<=4096U) {
+        KERNEL_IRQ_SCOPE(irq);
+        void *destination=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,source_page);
+        if (destination) {
+            memmove(destination,source,size);
+            return KERNEL_MM_STATUS_OK;
+        }
+    }
+#if BOAROS_PAGE_SIZE > 4096
+    else {
+        /* The vector cursor bounds this span to one destination page.
+         * Keep its mapping stable without masking interrupts for the copy. */
+        kernel_preempt_disable();
+        void *destination;
+        {
+            KERNEL_IRQ_SCOPE(irq);
+            destination=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,source_page);
+        }
+        if (destination) memmove(destination,source,size);
+        kernel_preempt_enable();
+        if (destination) return KERNEL_MM_STATUS_OK;
+    }
+#endif
+#else
+    (void)source_page;
+#endif
+    struct kernel_mm_user_pin pin={0};
+    enum kernel_mm_status status=kernel_mm_try_pin_ready_user_write(mm,address,&pin);
+    if (!status) {
+        memmove((unsigned char *)pin.page+(address&BOAROS_PAGE_MASK),source,size);
+        kernel_mm_unpin_user_page(&pin);
+    }
+    return status;
+}
+
 static int64_t read_ready_file(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *file, struct kernel_uaccess_iov_cursor *cursor,
-    uint64_t request, uint64_t position, bool advance)
+    uint64_t request, uint64_t position, bool advance, bool nowait)
 {
     struct kernel_vfs_node *node = kernel_open_file_node(file);
     struct kernel_page_cache *cache = kernel_vfs_file_page_cache(&file->file);
@@ -903,17 +942,16 @@ static int64_t read_ready_file(struct kernel_files *files, struct kernel_mm *mm,
     while (!error && total < request && position < kernel_vfs_node_size(node)) {
         uint64_t physical;
         size_t valid;
+        const void *page;
         size_t offset = position & BOAROS_PAGE_MASK;
         enum kernel_page_cache_status status = kernel_page_cache_lookup_nowait(cache,
-            &file->file, position >> BOAROS_PAGE_SHIFT, &physical, &valid, no_reuse);
+            &file->file,position,&physical,&valid,no_reuse,nowait,&page);
         if (status == KERNEL_PAGE_CACHE_STATUS_OUT_OF_RANGE) break;
         if (status) {
             error = -KERNEL_EAGAIN;
             break;
         }
         if (offset < valid) {
-            void *page;
-            if (physical_page_map_owned(cache->allocator, physical, &page)) __builtin_trap();
             size_t remaining = valid - offset;
             if (remaining > request - total) remaining = request - total;
             const unsigned char *source = (const unsigned char *)page + offset;
@@ -922,15 +960,12 @@ static int64_t read_ready_file(struct kernel_files *files, struct kernel_mm *mm,
                 uint64_t address;
                 size_t chunk = kernel_uaccess_iov_span(cursor, remaining, &address);
                 if (!chunk) __builtin_trap();
-                struct kernel_mm_user_pin pin = {0};
-                enum kernel_mm_status pinned = kernel_mm_try_pin_ready_user_write(mm, address, &pin);
+                enum kernel_mm_status pinned=copy_nowait_read(mm,address,source,chunk,physical);
                 if (pinned) {
                     error = pinned == KERNEL_MM_STATUS_NOT_MAPPED ||
                         pinned == KERNEL_MM_STATUS_ACCESS ? -KERNEL_EFAULT : -KERNEL_EAGAIN;
                     break;
                 }
-                memcpy((unsigned char *)pin.page + (address & BOAROS_PAGE_MASK), source, chunk);
-                kernel_mm_unpin_user_page(&pin);
                 cursor->offset += chunk;
                 position += chunk;
                 total += chunk;
@@ -1498,24 +1533,27 @@ static enum kernel_files_status readv_request(
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
     }
+    enum kernel_open_file_kind kind=kernel_open_file_kind(description);
     KERNEL_SERVICE_SCOPE_IF(service, !(description->device && description->device->stateless_io) &&
-        description->kind != KERNEL_OPEN_FILE_KIND_INOTIFY && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_REGULAR && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_SOCKET && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_PIPE && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_EVENTFD && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_TIMERFD && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_SIGNALFD && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_MQUEUE);
-    if (description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE) {
+        kind!=KERNEL_OPEN_FILE_KIND_INOTIFY && kind!=KERNEL_OPEN_FILE_KIND_REGULAR &&
+        kind!=KERNEL_OPEN_FILE_KIND_SOCKET && kind!=KERNEL_OPEN_FILE_KIND_PIPE &&
+        kind!=KERNEL_OPEN_FILE_KIND_EVENTFD && kind!=KERNEL_OPEN_FILE_KIND_TIMERFD &&
+        kind!=KERNEL_OPEN_FILE_KIND_SIGNALFD && kind!=KERNEL_OPEN_FILE_KIND_MQUEUE);
+    if (kind==KERNEL_OPEN_FILE_KIND_NAMESPACE) {
         *linux_result=(kernel_open_file_flags(description)&010000000U)?-KERNEL_EBADF:-KERNEL_EINVAL;
         status=KERNEL_FILES_STATUS_OK;
         goto out;
     }
-    if (kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_EPOLL ||
-        kernel_open_file_kind(description)==KERNEL_OPEN_FILE_KIND_PIDFD) {
-        *linux_result = positioned && kernel_open_file_kind(description)!=KERNEL_OPEN_FILE_KIND_PIDFD
+    if (kind==KERNEL_OPEN_FILE_KIND_EPOLL || kind==KERNEL_OPEN_FILE_KIND_PIDFD) {
+        *linux_result = positioned && kind!=KERNEL_OPEN_FILE_KIND_PIDFD
             ? -KERNEL_ESPIPE : -KERNEL_EINVAL;
         status = KERNEL_FILES_STATUS_OK;
         goto out;
     }
     if (positioned && ((description->device && !description->device->positioned) ||
-        (kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_EVENTFD || kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_TIMERFD || kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_SIGNALFD) ||
-        kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_PIPE ||
-        kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_SOCKET)) {
+        kind==KERNEL_OPEN_FILE_KIND_EVENTFD || kind==KERNEL_OPEN_FILE_KIND_TIMERFD ||
+        kind==KERNEL_OPEN_FILE_KIND_SIGNALFD || kind==KERNEL_OPEN_FILE_KIND_PIPE ||
+        kind==KERNEL_OPEN_FILE_KIND_SOCKET)) {
         *linux_result = -KERNEL_ESPIPE;
         goto out;
     }
@@ -1540,8 +1578,7 @@ static enum kernel_files_status readv_request(
     bool nowait = (flags & KERNEL_RWF_NOWAIT) &&
         !(kernel_open_file_flags(description) & KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(description));
-    if (!positioned && (description->kind==KERNEL_OPEN_FILE_KIND_REGULAR ||
-        description->kind==KERNEL_OPEN_FILE_KIND_GENERATED)) {
+    if (!positioned && (kind==KERNEL_OPEN_FILE_KIND_REGULAR || kind==KERNEL_OPEN_FILE_KIND_GENERATED)) {
         if (nowait) {
             if (!kernel_mutex_try_lock(&description->offset_lock, &offset_guard)) {
                 *linux_result = -KERNEL_EAGAIN;
@@ -1571,7 +1608,7 @@ static enum kernel_files_status readv_request(
         struct kernel_uaccess_iov_cursor cursor = {snapshot.view, snapshot.count, 0, 0};
         uint64_t position = positioned ? (uint64_t)offset : kernel_open_file_offset(description);
         *linux_result = read_ready_file(files, mm, description, &cursor, snapshot.total,
-            position, !positioned);
+            position, !positioned, true);
     } else if (positioned) {
         status = pread_iov_pinned(files, mm, &description, snapshot.view, snapshot.count,
                                   snapshot.total, offset, POSITIONED_READ_VECTOR, linux_result);
@@ -3553,7 +3590,7 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
 #endif
         {
             struct kernel_uaccess_iov_cursor cursor={iov,elements,0,0};
-            result=read_ready_file(files,mm,file,&cursor,count,position,offset<0);
+            result=read_ready_file(files,mm,file,&cursor,count,position,offset<0,nowait);
         }
     } else if (writing) {
         status=write_request(files,mm,file,iov,elements,count,offset>=0,position,&result,

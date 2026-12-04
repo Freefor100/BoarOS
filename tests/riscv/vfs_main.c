@@ -415,19 +415,21 @@ static void run_proc_shutdown_regression(struct kernel_vfs_mount *root_mount,
 }
 
 static uint32_t fail_orphan_free_calls;
-static struct lwext4_mount_adapter *unmount_barrier_owner;
 static kernel_block_flush_fn unmount_original_flush;
-static unsigned unmount_barrier_failures, unmount_flush_calls;
+static int (*unmount_original_close)(struct ext4_blockdev *);
+static unsigned unmount_close_failures, unmount_flush_calls;
 static enum kernel_block_status unmount_test_flush(void *context)
 {
     unmount_flush_calls++;
-    /* 注入元数据 teardown 之后的最终持久化屏障，检查容器仍有真实 owner。 */
-    if (unmount_barrier_owner && !unmount_barrier_owner->mounted &&
-        unmount_barrier_failures) {
-        unmount_barrier_failures--;
-        return KERNEL_BLOCK_STATUS_IO;
-    }
     return unmount_original_flush(context);
+}
+static int unmount_test_close(struct ext4_blockdev *device)
+{
+    if (unmount_close_failures) {
+        unmount_close_failures--;
+        return EIO;
+    }
+    return unmount_original_close(device);
 }
 
 static void run_prepare_unmount_regression(struct kernel_vfs_mount *mount,
@@ -445,21 +447,22 @@ static void run_prepare_unmount_regression(struct kernel_vfs_mount *mount,
     if (kernel_vfs_path_acquire(root)) fail_vfs(132U, 0, -1);
     unmount_original_flush = block->flush;
     if (!unmount_original_flush) fail_vfs(133U, 0, -1);
-    unmount_barrier_owner = adapter;
-    unmount_barrier_failures = 1U;
+    unmount_original_close=adapter->interface.close;
+    unmount_close_failures=1U;
     block->flush = unmount_test_flush;
+    adapter->interface.close=unmount_test_close;
     int result = kernel_vfs_mount_prepare_detach(mount, root);
-    if (result != -KERNEL_EIO || unmount_barrier_failures ||
+    if (result != -KERNEL_EIO || unmount_close_failures || !unmount_flush_calls ||
         mount->private_data != adapter || mount->root_path != root ||
         covered->mounted_here != mount || block->claim_owner != &adapter->instance.backend_mount ||
-        !adapter->instance.quiescing || !adapter->unmount_sync_pending ||
+        !adapter->instance.quiescing || !adapter->mounted ||
         kernel_vfs_path_lookup(root, "init", 4U, &unavailable) != -KERNEL_EIO)
         fail_vfs(134U, -KERNEL_EIO, result);
     if (kernel_vfs_mount_prepare_detach(mount, root) ||
         kernel_vfs_mount_detach(mount, root) || covered->mounted_here ||
         mount->parent || !adapter->unmount_prepared || block->claim_owner != &adapter->instance.backend_mount)
         fail_vfs(135U, 0, -1);
-    unmount_barrier_owner = 0;
+    adapter->interface.close=unmount_original_close;
     unsigned calls = unmount_flush_calls;
     if (kernel_vfs_path_release(&root) || kernel_vfs_unmount(mount) ||
         unmount_flush_calls != calls || block->claim_owner ||

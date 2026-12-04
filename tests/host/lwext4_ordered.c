@@ -67,7 +67,8 @@ int main(int argc, char **argv)
     struct ext4_blockdev dev = { .bdif=&iface,.part_size=disk.device.capacity_bytes };
     CHECK(ext4_device_register(&dev,"ordered") == EOK);
     CHECK(ext4_mount("ordered","/",false) == EOK);
-    if (!strcmp(argv[2],"lifecycle") || !strcmp(argv[2],"recover-lifecycle")) {
+    bool idle_lifecycle = !strcmp(argv[2],"idle-lifecycle");
+    if (idle_lifecycle || !strcmp(argv[2],"lifecycle") || !strcmp(argv[2],"recover-lifecycle")) {
         struct jbd_fs lifecycle_fs;
         struct jbd_journal lifecycle_journal;
         CHECK(jbd_get_fs(dev.fs,&lifecycle_fs) == EOK);
@@ -79,8 +80,19 @@ int main(int argc, char **argv)
             if (argc > 3) cut=(unsigned)strtoul(argv[3],NULL,10);
             if (argc > 4) reorder=(unsigned)strtoul(argv[4],NULL,10);
         }
-        CHECK(jbd_journal_start(&lifecycle_fs,&lifecycle_journal) == EOK);
+        if (lifecycle) {
+            CHECK(jbd_journal_start_clean(&lifecycle_fs,&lifecycle_journal) == EOK);
+            CHECK(lifecycle_journal.activation_pending && event == 0);
+            CHECK(jbd_journal_group_init(&lifecycle_journal,1024*1024) == EOK);
+            CHECK(lifecycle_journal.group_armed && !lifecycle_journal.grouped);
+            if (!idle_lifecycle) {
+                CHECK(jbd_journal_activate(&lifecycle_journal) == EOK);
+                CHECK(lifecycle_journal.grouped && !lifecycle_journal.activation_pending);
+                jbd_journal_group_fini(&lifecycle_journal);
+            }
+        } else CHECK(jbd_journal_start(&lifecycle_fs,&lifecycle_journal) == EOK);
         CHECK(jbd_journal_stop(&lifecycle_journal) == EOK);
+        if (idle_lifecycle) CHECK(event == 0);
         CHECK(!(ext4_get32(&dev.fs->sb,features_incompatible)&EXT4_FINCOM_RECOVER));
         CHECK(ext4_sb_check(&dev.fs->sb));
         CHECK(fault_block_crash(&disk) == 0);

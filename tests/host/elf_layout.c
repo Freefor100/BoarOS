@@ -47,6 +47,9 @@ void kernel_page_cache_put_batch(struct kernel_page_cache *cache,
 struct kernel_page_cache_prediction kernel_page_cache_readahead(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node,uint64_t first,unsigned count,uint64_t cookie)
 { (void)cache;(void)node;(void)first;(void)count;(void)cookie;abort(); }
+void kernel_page_cache_prefetch_explicit(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node,uint64_t first,unsigned count)
+{ (void)cache;(void)node;(void)first;(void)count;abort(); }
 int __real_kernel_vfs_close(struct kernel_vfs_file *file);
 int __wrap_kernel_vfs_close(struct kernel_vfs_file *file)
 {

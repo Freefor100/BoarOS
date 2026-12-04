@@ -43,7 +43,6 @@ struct lwext4_mount_adapter {
     uint8_t registered;
     uint8_t mounted;
     uint8_t heap_bound;
-    uint8_t unmount_sync_pending;
     uint8_t recovery_pending;
     uint8_t unmount_prepared;
     bool forced_read_only; /* Instance reconfiguration protects forced remount state. */

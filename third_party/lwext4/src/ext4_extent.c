@@ -941,6 +941,7 @@ static int extent_lookup_range(struct ext4_inode_ref *ref,ext4_lblk_t logical,
         if (IN_RANGE(logical,first,length)) {
             range->block=ext4_ext_pblock(at.extent)+logical-first;
             range->count=length-(logical-first);
+            range->extent_prefix=logical-first;
             range->unwritten=ext4_ext_is_unwritten(at.extent);
             if (range->count>maximum) range->count=maximum;
             goto Out;

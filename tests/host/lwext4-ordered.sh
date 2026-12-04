@@ -34,6 +34,8 @@ for blocksize in 1024 4096; do
 truncate -s 32M "$work/lifecycle-base.img"
 mkfs.ext4 -q -F -b "$blocksize" "$work/lifecycle-base.img"
 cp "$work/lifecycle-base.img" "$work/lifecycle.img"
+timeout 30 "$work/probe" "$work/lifecycle.img" idle-lifecycle >/dev/null
+cmp "$work/lifecycle-base.img" "$work/lifecycle.img"
 total=$(timeout 30 "$work/probe" "$work/lifecycle.img" lifecycle)
 for reorder in 0 1; do
     event=1

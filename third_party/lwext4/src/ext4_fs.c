@@ -1844,7 +1844,11 @@ static int ext4_fs_indirect_range(struct ext4_inode_ref *ref,
                     if (r) goto out;
                     have_goal = true;
                 }
+                struct ext4_operation *operation = ext4_current_operation(fs);
+                enum ext4_extent_allocation allocation = operation ? operation->extent_allocation : EXT4_ALLOC_DATA;
+                if (operation) operation->extent_allocation = EXT4_ALLOC_DELAYED_EXTENT_METADATA;
                 r = ext4_balloc_alloc_block(ref, goal, &block);
+                if (operation) operation->extent_allocation = allocation;
                 if (r) goto out;
                 addresses[at] = block;
                 new_blocks[at] = true;
