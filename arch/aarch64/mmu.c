@@ -12,6 +12,7 @@ enum {
     TABLE_BITS = 9,
     TABLE_ENTRIES = 1U << TABLE_BITS,
     USER_LEAF_EDIT_BATCH = 16,
+    USER_TLB_ADDRESS_LIMIT = 16,
     PTE_VALID = 1U,
     PTE_BLOCK = PTE_VALID,
     PTE_TABLE_PAGE = 3U,
@@ -138,7 +139,10 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
                      :: "r"(root), "r"(empty_user_root) : "memory");
     uint64_t control;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
-    control |= (1U << 19) | (1U << 12) | (1U << 2) | 1U; /* WXN, I, C, M */
+    /* Kernel writable mappings have PXN. User execute access comes from
+     * each user descriptor, including a Linux mapping that requests W+X. */
+    control &= ~(UINT64_C(1) << 19); /* WXN */
+    control |= (1U << 12) | (1U << 2) | 1U; /* I, C, M */
     __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(control) : "memory");
     kernel_root = root;
     return 1;
@@ -217,7 +221,7 @@ void aarch64_user_sync_translations(uint64_t address, uint64_t size)
         size > AARCH64_USER_TOP - address || ((address | size) & BOAROS_PAGE_MASK)))
         __builtin_trap();
     __asm__ volatile("dsb ishst" ::: "memory");
-    if (size > 16 * BOAROS_PAGE_SIZE) {
+    if (size > USER_TLB_ADDRESS_LIMIT * BOAROS_PAGE_SIZE) {
         __asm__ volatile("tlbi aside1, xzr" ::: "memory");
     } else {
         for (uint64_t end = address + size; address < end; address += BOAROS_PAGE_SIZE) {
@@ -228,12 +232,67 @@ void aarch64_user_sync_translations(uint64_t address, uint64_t size)
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
 
+void aarch64_user_note_protection_sync(struct arch_mmu_user_space *space, uint64_t size)
+{
+    if (size > USER_TLB_ADDRESS_LIMIT * BOAROS_PAGE_SIZE) ++space->protect_global_flushes;
+    else space->protect_address_flushes += size >> BOAROS_PAGE_SHIFT;
+}
+
+void arch_mmu_flush_address(uint64_t address)
+{
+    aarch64_user_sync_translations(address & ~BOAROS_PAGE_MASK, BOAROS_PAGE_SIZE);
+}
+
+void arch_mmu_flush_all(void)
+{
+    aarch64_user_sync_translations(0, UINT64_MAX);
+}
+
+int arch_mmu_new_translation_needs_sync(void)
+{
+    /* Include the publication barrier even for invalid-to-valid updates. */
+    return 1;
+}
+
+static void check_local_sync_targets(uint32_t targets)
+{
+    if (targets & ~UINT32_C(1)) __builtin_trap();
+}
+
+void arch_mmu_sync_instruction_cpus(uint32_t targets)
+{
+    check_local_sync_targets(targets);
+    arch_mmu_sync_instructions();
+}
+
+void arch_mmu_sync_user(uint32_t targets, uint64_t address, uint64_t size, int instructions)
+{
+    check_local_sync_targets(targets);
+    aarch64_user_sync_translations(address, size);
+    if (instructions) arch_mmu_sync_instructions();
+}
+
+static uint64_t cache_type(void)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return ctr;
+}
+
+static void clean_code_lines(const void *alias, size_t size, uint64_t ctr)
+{
+    if (ctr & (UINT64_C(1) << 28)) return; /* IDC */
+    uintptr_t line_bytes = UINT64_C(4) << ((ctr >> 16) & 15);
+    uintptr_t start = (uintptr_t)alias;
+    for (uintptr_t at = start & ~(line_bytes - 1); at < start + size; at += line_bytes)
+        __asm__ volatile("dc cvau, %0" :: "r"(at) : "memory");
+}
+
 static int valid_user_permissions(uint32_t permissions)
 {
     if (!permissions) return 1;
-    return (permissions & ARCH_MMU_READ) &&
-        !(permissions & ~(ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE | ARCH_MMU_USER)) &&
-        (permissions & (ARCH_MMU_WRITE | ARCH_MMU_EXECUTE)) != (ARCH_MMU_WRITE | ARCH_MMU_EXECUTE);
+    const uint32_t accesses = ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE;
+    return (permissions & accesses) && !(permissions & ~(accesses | ARCH_MMU_USER));
 }
 
 static int valid_leaf_flags(int flags)
@@ -278,6 +337,11 @@ static uint32_t leaf_permissions(uint64_t entry)
     if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
     if (!(entry & PTE_UXN)) permissions |= ARCH_MMU_EXECUTE;
     return permissions;
+}
+
+static int leaf_executable(uint64_t entry)
+{
+    return (entry & (PTE_VALID | PTE_UXN)) == PTE_VALID;
 }
 
 static void account_leaf_change(struct arch_mmu_user_space *space,
@@ -349,6 +413,8 @@ static enum arch_mmu_status install_prepared_leaf(struct arch_mmu_user_space *sp
     uint64_t *middle_slot = &table_address(middle_address)[middle_index];
     uint64_t *leaf_slot = order ? middle_slot : &table_address(leaf_address)[leaf_index];
     if (*leaf_slot) return ARCH_MMU_STATUS_CONFLICT;
+    if (leaf_executable(entry))
+        arch_mmu_clean_user_code_alias(aarch64_direct_pointer(physical), user_leaf_size(order));
     /* Prepare each child before exposing its parent to the hardware walker. */
     *leaf_slot = entry;
     if (missing & 2U) {
@@ -405,7 +471,7 @@ enum arch_mmu_status arch_mmu_user_map_owned_page(struct arch_mmu_user_space *sp
     if (!status) {
         KERNEL_IRQ_SCOPE(irq);
         if (arch_mmu_current_context() == space->root_address)
-            aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
+            arch_mmu_sync_user(0, address, BOAROS_PAGE_SIZE, permissions & ARCH_MMU_EXECUTE);
     }
 
 release:
@@ -484,7 +550,19 @@ static unsigned map_owned_window(struct arch_mmu_user_space *space, uint64_t add
     uint64_t attributes = user_leaf(0, permissions, flags, 0);
     unsigned installed = 0, count = 0;
     /* Publish the caller's initialized data before a walker can use it. */
-    __asm__ volatile("dsb ishst" ::: "memory");
+    if (permissions & ARCH_MMU_EXECUTE) {
+        uint64_t ctr = cache_type();
+        const uint64_t *frames = physical;
+        for (unsigned bits = pages; bits; bits &= bits - 1) {
+            uint64_t frame = *frames++;
+            if (slot[__builtin_ctz(bits)]) continue;
+            if (frame & ~PTE_ADDRESS_MASK) __builtin_trap();
+            clean_code_lines(aarch64_direct_pointer(frame), BOAROS_PAGE_SIZE, ctr);
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
+    } else {
+        __asm__ volatile("dsb ishst" ::: "memory");
+    }
     for (unsigned bits = pages; bits; bits &= bits - 1) {
         unsigned index = __builtin_ctz(bits);
         uint64_t frame = *physical++;
@@ -664,6 +742,10 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
     KERNEL_IRQ_SCOPE(irq);
     int active = arch_mmu_current_context() == space->root_address;
     uint64_t previous = *slot;
+    if (leaf_executable(replacement) && (!leaf_executable(previous) ||
+        ((previous ^ replacement) & PTE_ADDRESS_MASK)))
+        arch_mmu_clean_user_code_alias(aarch64_direct_pointer(replacement & PTE_ADDRESS_MASK),
+            user_leaf_size(order));
     account_leaf_change(space, previous, replacement, order);
     if (active && (previous & PTE_VALID) && ((previous ^ replacement) & PTE_ADDRESS_MASK)) {
         /* Break a live descriptor before installing its replacement. */
@@ -685,10 +767,13 @@ static int protect_user_leaf(struct arch_mmu_user_space *space, uint64_t *slot,
                 (previous & PTE_FILE ? KERNEL_MM_LEAF_FILE : 0);
     uint64_t replacement = user_leaf(previous & PTE_ADDRESS_MASK, permissions, flags, order);
     if (previous == replacement) return 0;
+    int newly_executable = leaf_executable(replacement) && !leaf_executable(previous);
+    if (newly_executable)
+        arch_mmu_clean_user_code_alias(aarch64_direct_pointer(previous & PTE_ADDRESS_MASK), user_leaf_size(order));
     /* The frame and memory type stay fixed, including across PROT_NONE. */
     __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
     account_leaf_change(space, previous, replacement, order);
-    return 1;
+    return newly_executable;
 }
 
 enum arch_mmu_status arch_mmu_user_protect_resident_page(struct arch_mmu_user_space *space,
@@ -702,9 +787,7 @@ enum arch_mmu_status arch_mmu_user_protect_resident_page(struct arch_mmu_user_sp
     ++space->protect_visits;
     if (!slot || !*slot) return ARCH_MMU_STATUS_NOT_MAPPED;
     KERNEL_IRQ_SCOPE(irq);
-    if (protect_user_leaf(space, slot, permissions, 0) &&
-        arch_mmu_current_context() == space->root_address)
-        aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
+    if (protect_user_leaf(space, slot, permissions, 0)) arch_mmu_sync_instructions();
     return ARCH_MMU_STATUS_OK;
 }
 
@@ -742,6 +825,8 @@ enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *space
     if (status) return status;
     if (cookie & PTE_FILE) return ARCH_MMU_STATUS_CONFLICT;
     uint64_t replacement = user_leaf(cookie & PTE_ADDRESS_MASK, permissions, 0, 0);
+    if (leaf_executable(replacement) && !leaf_executable(cookie))
+        aarch64_user_sync_code(aarch64_direct_pointer(cookie & PTE_ADDRESS_MASK), BOAROS_PAGE_SIZE);
     __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
     account_leaf_change(space, cookie, replacement, 0);
     return ARCH_MMU_STATUS_OK;
@@ -904,23 +989,25 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *spa
         uint32_t access = permissions(context, address);
         if (!valid_user_permissions(access)) return ARCH_MMU_STATUS_INVALID;
         ++space->protect_visits;
-        protect_user_leaf(space, slot, access, order);
+        if (protect_user_leaf(space, slot, access, order)) arch_mmu_sync_instructions();
         return ARCH_MMU_STATUS_OK;
     }
     uint64_t limit = table_limit(address, LEVEL2_SHIFT, address + USER_LEAF_EDIT_BATCH * BOAROS_PAGE_SIZE);
     if (limit > end) limit = end;
+    int newly_executable = 0;
     for (; address < limit; address += BOAROS_PAGE_SIZE, ++slot) {
         ++space->protect_visits;
         if (!*slot) continue;
         uint32_t access = permissions(context, address);
         if (!valid_user_permissions(access)) {
-            *cursor = address;
-            return ARCH_MMU_STATUS_INVALID;
+            status = ARCH_MMU_STATUS_INVALID;
+            break;
         }
-        protect_user_leaf(space, slot, access, 0);
+        newly_executable |= protect_user_leaf(space, slot, access, 0);
     }
+    if (newly_executable) arch_mmu_sync_instructions();
     *cursor = address;
-    return ARCH_MMU_STATUS_OK;
+    return status;
 }
 
 /* The child is unpublished. Populate each destination table in one walk. */
@@ -1132,15 +1219,25 @@ enum arch_mmu_status arch_mmu_user_space_destroy(struct arch_mmu_user_space *spa
     return ARCH_MMU_STATUS_OK;
 }
 
+void arch_mmu_clean_user_code_alias(const void *alias, size_t size)
+{
+    if (!size) return;
+    clean_code_lines(alias, size, cache_type());
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+
+void arch_mmu_sync_instructions(void)
+{
+    /* The user fetch uses a different virtual address than the kernel alias. */
+    if (cache_type() & (UINT64_C(1) << 29)) /* DIC */
+        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+    else
+        __asm__ volatile("dsb ish\n\tic iallu\n\tdsb ish\n\tisb" ::: "memory");
+}
+
 void aarch64_user_sync_code(void *alias, size_t size)
 {
     if (!size) return;
-    uint64_t ctr;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t line_bytes = UINT64_C(4) << ((ctr >> 16) & 15);
-    uintptr_t start = (uintptr_t)alias;
-    for (uintptr_t at = start & ~(line_bytes - 1); at < start + size; at += line_bytes)
-        __asm__ volatile("dc cvau, %0" :: "r"(at) : "memory");
-    /* The user fetch uses a different virtual address than the kernel alias. */
-    __asm__ volatile("dsb ish\n\tic iallu\n\tdsb ish\n\tisb" ::: "memory");
+    arch_mmu_clean_user_code_alias(alias, size);
+    arch_mmu_sync_instructions();
 }

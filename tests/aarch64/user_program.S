@@ -122,6 +122,22 @@ _start:
     mov     x8, #0x3b
     svc     #0
     ldr     x4, [x14]                // this base page was removed independently
+    blr     x16                     // kernel-written code made executable
+    cmp     w0, #11
+    b.ne    .Lbad
+    mov     x8, #0x3d
+    svc     #0
+    str     w17, [x16]               // a user mapping can request both W and X
+    blr     x16                     // kernel updated the instruction at the same address
+    cmp     w0, #22
+    b.ne    .Lbad
+    mov     x8, #0x3e
+    svc     #0
+    blr     x18                     // execute a page installed by the batch mapper
+    cmp     w0, #33
+    b.ne    .Lbad
+    mov     x8, #0x3f
+    svc     #0
     b       .Lbad
 .Lhuge_child:
     ldr     x4, [x14]

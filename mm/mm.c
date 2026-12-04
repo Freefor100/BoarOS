@@ -1153,6 +1153,7 @@ static void truncate_file_residents(void *owner, struct kernel_vfs_node *node,
                     PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
             size_t tail = (size_t)(size & BOAROS_PAGE_MASK);
             memset(bytes + tail, 0, BOAROS_PAGE_SIZE - tail);
+            arch_mmu_clean_user_code_alias(bytes + tail, BOAROS_PAGE_SIZE - tail);
             cleared = 1;
         }
         link = &page->next;
@@ -5611,6 +5612,17 @@ static uint32_t protection_for_batch_entry(void *context, uint64_t address)
         protection_for_leaf(protection->record, address, protection->permissions));
 }
 
+static uint32_t note_protection_change_locked(struct kernel_mm_record *record,
+    const struct kernel_mm_retirement *batch, uint64_t size, int instructions)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    aarch64_user_note_protection_sync(&record->space, size);
+#else
+    (void)size;
+#endif
+    return note_tlb_change_locked(record, batch, instructions);
+}
+
 static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
     const struct kernel_vma_edit *edit)
 {
@@ -5630,7 +5642,7 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
             backend_permissions_from_mm(leaf_permissions));
         if (status==ARCH_MMU_STATUS_NOT_MAPPED) return KERNEL_MM_STATUS_OK;
         if (status) __builtin_trap();
-        targets=note_tlb_change_locked(record,&batch,instructions);
+        targets=note_protection_change_locked(record,&batch,end-address,instructions);
     } else {
         uint64_t cursor = address;
         struct leaf_protection protection = {record, normalized};
@@ -5645,7 +5657,7 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
         }
         if (!touched) return KERNEL_MM_STATUS_OK;
         KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
-        targets=note_tlb_change_locked(record,&batch,instructions);
+        targets=note_protection_change_locked(record,&batch,end-address,instructions);
     }
     finish_tlb_change(record,&batch,targets,address,end-address,instructions);
     return KERNEL_MM_STATUS_OK;
@@ -5700,6 +5712,8 @@ static enum kernel_mm_status split_thp_leaf(struct kernel_mm_record *record,
             void *destination;
             if (physical_page_map_owned(allocator,table[i],&destination)) __builtin_trap();
             memcpy(destination,(char *)source+(uint64_t)i*BOAROS_PAGE_SIZE,BOAROS_PAGE_SIZE);
+            if (leaf->permissions & ARCH_MMU_EXECUTE)
+                arch_mmu_clean_user_code_alias(destination, BOAROS_PAGE_SIZE);
         }
     }
     for (unsigned i=0;i<pages;i++) table[i]=arch_mmu_user_thp_base_entry(table[i],leaf);
@@ -9822,8 +9836,10 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
         }
         if (status) return status==KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EFAULT;
         unsigned char *page=(unsigned char *)pin.page+(current & BOAROS_PAGE_MASK);
-        if (writing) memcpy(page,(unsigned char *)buffer+*copied,chunk);
-        else memcpy((unsigned char *)buffer+*copied,page,chunk);
+        if (writing) {
+            memcpy(page,(unsigned char *)buffer+*copied,chunk);
+            arch_mmu_clean_user_code_alias(page, chunk);
+        } else memcpy((unsigned char *)buffer+*copied,page,chunk);
         kernel_mm_unpin_user_page(&pin);
         *copied+=chunk;
         if (writing) {

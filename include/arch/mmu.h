@@ -122,6 +122,14 @@ static inline void arch_mmu_sync_user(uint32_t targets, uint64_t address,
 #endif
 
 #if !defined(BOAROS_ARCH_AARCH64)
+/* Other current backends publish kernel-written instructions through their
+ * instruction fence. AArch64 also needs the writer's data-cache alias. */
+static inline void arch_mmu_clean_user_code_alias(const void *alias, size_t size)
+{
+    (void)alias;
+    (void)size;
+}
+
 static inline enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(
     struct arch_mmu_user_space *space, uint64_t address, uint64_t *slot, uint64_t cookie,
     uint64_t replacement, uint32_t permissions, struct kernel_mm_retirement *retired)

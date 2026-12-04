@@ -1081,9 +1081,11 @@ test-aarch64-boot: $(AARCH64_BUILD)/Image
 	python3 -B tests/aarch64/boot.py --kernel $< --qemu "$(QEMU_AARCH64)"
 
 .PHONY: test-aarch64-user
-test-aarch64-user:
+test-aarch64-user: $(AARCH64_BUILD)/mm/mm.o
 	$(MAKE) AARCH64_USER_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-test kernel-aarch64
 	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)"
+
+-include $(AARCH64_BUILD)/mm/mm.d
 
 .PHONY: test-uart-host
 test-uart-host:

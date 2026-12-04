@@ -55,6 +55,8 @@ struct arch_mmu_user_space {
     uint32_t protected_pages;
     uint32_t peak_resident_pages;
     uint64_t protect_visits;
+    uint64_t protect_address_flushes;
+    uint64_t protect_global_flushes;
     enum arch_mmu_user_space_state state;
 };
 
@@ -123,7 +125,8 @@ unsigned arch_mmu_user_map_owned_window(struct arch_mmu_user_space *, uint64_t a
     unsigned pages, const uint64_t *physical, uint32_t permissions, int flags);
 unsigned arch_mmu_user_map_required_window(struct arch_mmu_user_space *, uint64_t address,
     unsigned pages, const uint64_t *physical, uint32_t permissions, int flags, unsigned required_slot);
-/* Zero permissions retain ownership behind a faulting descriptor. */
+/* Zero permissions retain ownership behind a faulting descriptor.
+ * The caller synchronizes translations after modifying permissions. */
 enum arch_mmu_status arch_mmu_user_protect_resident_page(
     struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
 enum arch_mmu_status arch_mmu_user_protect_owned_page(
@@ -175,6 +178,14 @@ void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *, const struct 
     uint64_t table);
 /* Pass UINT64_MAX for size when a parent table was detached. */
 void aarch64_user_sync_translations(uint64_t address, uint64_t size);
+void aarch64_user_note_protection_sync(struct arch_mmu_user_space *, uint64_t size);
+void arch_mmu_flush_address(uint64_t address);
+void arch_mmu_flush_all(void);
+int arch_mmu_new_translation_needs_sync(void);
+void arch_mmu_sync_user(uint32_t targets, uint64_t address, uint64_t size, int instructions);
+void arch_mmu_sync_instruction_cpus(uint32_t targets);
+void arch_mmu_sync_instructions(void);
+void arch_mmu_clean_user_code_alias(const void *alias, size_t size);
 uint64_t arch_mmu_current_context(void);
 enum arch_mmu_status arch_mmu_switch_context(uint64_t root);
 void aarch64_user_sync_code(void *, size_t);

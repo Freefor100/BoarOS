@@ -168,9 +168,11 @@ static int check_live_leaf(struct arch_mmu_user_space *space, struct aarch64_use
         arch_mmu_user_leaf_snapshot(space, address, &current) ||
         current.permissions || current.physical_address != first.physical_address)
         return 0;
+    arch_mmu_flush_address(address);
     aarch64_user_resume(frame, space->root_address, fpsimd);
     if (!data_abort(frame, address, 7) || arch_mmu_user_protect_resident_page(space, address, read_write))
         return 0;
+    arch_mmu_flush_address(address);
     aarch64_user_resume(frame, space->root_address, fpsimd);
     if (!is_syscall(frame, 0x32)) return 0;
 
@@ -542,6 +544,7 @@ static int check_block_split(struct arch_mmu_user_space *space, struct aarch64_u
     aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
     aarch64_user_resume(frame, space->root_address, fpsimd);
     if (!data_abort(frame, frame->x[14], 7)) return 0;
+    frame->pc += 4;
     kernel_mm_retirement_release(allocator, &retired);
     return check_retirement_batches(space, base, end, 0, block_pages - 1);
 }
@@ -624,6 +627,57 @@ static int check_user_block(struct arch_mmu_user_space *space, struct aarch64_us
         physical_page_available(allocator) == available;
 }
 
+static int check_written_code(struct arch_mmu_user_space *space, struct aarch64_user_frame *frame,
+                               struct aarch64_fpsimd_state *fpsimd)
+{
+    const uint64_t address = UINT64_C(3) << 36;
+    const uint32_t rwx = ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE;
+    uint64_t before = physical_page_available(space->allocator);
+    uint32_t *code = map_zeroed_page(space, address, ARCH_MMU_READ | ARCH_MMU_WRITE);
+    if (!code) return 0;
+    code[0] = 0x52800000U | (11U << 5); /* mov w0, #11 */
+    code[1] = 0xd65f03c0U;            /* ret */
+    if (arch_mmu_user_protect_resident_page(space, address, ARCH_MMU_EXECUTE)) return 0;
+    frame->x[16] = address;
+    struct arch_mmu_mapping mapping;
+    if (arch_mmu_user_lookup(space, address, &mapping) ||
+        mapping.permissions != (ARCH_MMU_READ | ARCH_MMU_EXECUTE | ARCH_MMU_USER))
+        return 0;
+    arch_mmu_sync_user(0, address, BOAROS_PAGE_SIZE, 1);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!is_syscall(frame, 0x3d) || arch_mmu_user_protect_resident_page(space, address, rwx)) return 0;
+
+    uint32_t replacement = 0x52800000U | (22U << 5); /* mov w0, #22 */
+    code[0] = replacement;
+    frame->x[17] = replacement;
+    arch_mmu_clean_user_code_alias(code, sizeof(code[0]));
+    arch_mmu_sync_user(1, address, BOAROS_PAGE_SIZE, 1);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!is_syscall(frame, 0x3e) || code[0] != replacement || frame->x[0] != 22) return 0;
+
+    uint64_t page;
+    if (physical_page_allocate(space->allocator, &page)) return 0;
+    uint32_t *later = aarch64_direct_pointer(page);
+    memset(later, 0, BOAROS_PAGE_SIZE);
+    later[0] = 0x52800000U | (33U << 5); /* mov w0, #33 */
+    later[1] = code[1];
+    if (arch_mmu_user_map_required_window(space, address, 2, &page, ARCH_MMU_EXECUTE, 0, 1) != 2)
+        return 0;
+    frame->x[18] = address + BOAROS_PAGE_SIZE;
+    arch_mmu_sync_user(0, address, 2 * BOAROS_PAGE_SIZE, 1);
+    aarch64_user_resume(frame, space->root_address, fpsimd);
+    if (!is_syscall(frame, 0x3f) || frame->x[0] != 33) return 0;
+
+    struct kernel_mm_detach_cursor detach = {0};
+    struct kernel_mm_retirement retired = {0};
+    if (arch_mmu_user_detach_range(space, address, address + 2 * BOAROS_PAGE_SIZE, &detach,
+            &retired, NULL, NULL) != ARCH_MMU_STATUS_NOT_MAPPED || retired.count != 4)
+        return 0;
+    arch_mmu_flush_all();
+    kernel_mm_retirement_release(space->allocator, &retired);
+    return physical_page_available(space->allocator) == before;
+}
+
 struct user_test {
     struct arch_mmu_user_space space;
     struct aarch64_user_frame frame;
@@ -650,7 +704,8 @@ static void run_on_kernel_stack(void *arg)
         if (arch_mmu_switch_context(test->space.root_address)) __builtin_trap();
         test->passed = check_live_leaf(&test->space, &test->frame, &test->fpsimd) &&
             check_copy_on_write(&test->space, &test->frame, &test->fpsimd) &&
-            check_user_block(&test->space, &test->frame, &test->fpsimd);
+            check_user_block(&test->space, &test->frame, &test->fpsimd) &&
+            check_written_code(&test->space, &test->frame, &test->fpsimd);
         if (arch_mmu_switch_context(previous)) __builtin_trap();
     }
     aarch64_kernel_context_switch(&test->worker, test->boot);
