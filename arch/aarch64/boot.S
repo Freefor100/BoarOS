@@ -10,6 +10,18 @@
     msr     cnthctl_el2, x1
     mov     x1, #0x33ff              // No EL2 trap for EL1/EL0 FP or SIMD use
     msr     cptr_el2, x1
+    mrs     x1, id_aa64pfr0_el1
+    ubfx    x1, x1, #24, #4         // GIC CPU interface system registers
+    cbz     x1, .Lno_gic_sysregs\@
+    mrs     x1, icc_sre_el2
+    orr     x1, x1, #1              // SRE
+    orr     x1, x1, #8              // Enable: allow EL1 access
+    msr     icc_sre_el2, x1
+    isb
+    mrs     x1, icc_sre_el2
+    tbz     x1, #0, .Lno_gic_sysregs\@
+    msr     ich_hcr_el2, xzr        // Disable the virtual CPU interface
+.Lno_gic_sysregs\@:
     ldr     x1, =0x30d00800          // SCTLR_EL1 RES1 bits, MMU and caches off
     msr     sctlr_el1, x1
     adr     x1, \continuation

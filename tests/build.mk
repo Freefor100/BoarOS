@@ -1076,32 +1076,38 @@ test-offline-project-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-offline-c
 test-offline-project-tmpfs-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-offline-c-toolchain
 	python3 -B tests/userland/offline-c.py --project lua --kernel $(KERNEL_RV) --program $(OFFLINE_PROJECT_RV) --toolchain-tree build/offline-c/alpine-tree --timeout 900 --tmpfs --performance
 
-.PHONY: test-aarch64-boot
+AARCH64_GIC_ARGS := --gic-version $(AARCH64_GIC_VERSION)
+
+.PHONY: test-aarch64-gicv3 test-aarch64-boot
+test-aarch64-gicv3:
+	$(MAKE) AARCH64_GIC_VERSION=3 test-aarch64-boot test-aarch64-scheduler test-aarch64-block \
+	    test-aarch64-user-smp test-pci-aarch64 test-rtc-aarch64
+
 test-aarch64-boot: $(AARCH64_BUILD)/Image
-	python3 -B tests/aarch64/boot.py --kernel $< --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/boot.py --kernel $< --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 .PHONY: test-aarch64-user
 AARCH64_SHARED_USER_CHECK_OBJECTS := $(addprefix $(AARCH64_BUILD)/,mm/mm.o kernel/elf_image.o kernel/exec_image.o)
 test-aarch64-user: $(AARCH64_SHARED_USER_CHECK_OBJECTS)
 	$(MAKE) AARCH64_USER_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-test kernel-aarch64
-	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 -include $(AARCH64_SHARED_USER_CHECK_OBJECTS:.o=.d)
 
 .PHONY: test-aarch64-scheduler
 test-aarch64-scheduler:
 	$(MAKE) AARCH64_SCHED_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/scheduler-test kernel-aarch64
-	python3 -B tests/aarch64/boot.py --scheduler --kernel $(AARCH64_BUILD)/scheduler-test/Image --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/boot.py --scheduler --kernel $(AARCH64_BUILD)/scheduler-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 .PHONY: test-aarch64-block
 test-aarch64-block:
 	$(MAKE) AARCH64_BLOCK_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/block-test \
 	    kernel-aarch64 $(AARCH64_BUILD)/block-test/disk-init.elf
-	python3 -B tests/aarch64/boot.py --block --kernel $(AARCH64_BUILD)/block-test/Image --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/boot.py --block --kernel $(AARCH64_BUILD)/block-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 .PHONY: test-aarch64-shell
 test-aarch64-shell: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
-	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 $(AARCH64_BUILD)/devices-test/rng-probe: tests/userland/rng.c
 	@mkdir -p $(@D)
@@ -1109,7 +1115,7 @@ $(AARCH64_BUILD)/devices-test/rng-probe: tests/userland/rng.c
 
 .PHONY: test-aarch64-devices test-aarch64-rng
 test-aarch64-devices: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_BUILD)/devices-test/rng-probe
-	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --rng-probe $(word 3,$^) --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --rng-probe $(word 3,$^) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 test-aarch64-rng: $(AARCH64_BUILD)/Image $(AARCH64_BUILD)/devices-test/rng-probe
 	python3 -B tests/aarch64/rng-lifecycle.py --kernel $< --program $(word 2,$^) --qemu "$(QEMU_AARCH64)"
@@ -1117,7 +1123,7 @@ test-aarch64-rng: $(AARCH64_BUILD)/Image $(AARCH64_BUILD)/devices-test/rng-probe
 .PHONY: test-aarch64-smp
 test-aarch64-smp: $(ROOTFS_DIR)/aarch64.img
 	$(MAKE) AARCH64_CPUS=8 AARCH64_SMP_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/smp-test kernel-aarch64
-	python3 -B tests/aarch64/shell.py --smp-check --kernel $(AARCH64_BUILD)/smp-test/Image --disk $< --qemu "$(QEMU_AARCH64)"
+	python3 -B tests/aarch64/shell.py --smp-check --kernel $(AARCH64_BUILD)/smp-test/Image --disk $< --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 $(AARCH64_BUILD)/user-smp-check/user-suite: tests/userland/user_smp.c tests/aarch64/user_smp_probe.S tests/userland/user_smp_many.h
 	@mkdir -p $(@D)
@@ -1133,7 +1139,7 @@ prepare-aarch64-user-smp-test:
 
 test-aarch64-user-smp: $(AARCH64_BUILD)/user-smp-check/user-suite $(AARCH64_BUILD)/user-smp-check/code-sync prepare-aarch64-user-smp-test
 	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $< \
-	    --code-sync $(word 2,$^) --qemu "$(QEMU_AARCH64)"
+	    --code-sync $(word 2,$^) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 AARCH64_DYNAMIC := $(AARCH64_BUILD)/dynamic-runtime
 AARCH64_MUSL_ROOT := $(abspath $(AARCH64_DYNAMIC)/root)
@@ -1179,11 +1185,11 @@ $(AARCH64_DYNAMIC)/glibc/user-suite $(AARCH64_DYNAMIC)/glibc/user-exec: $(AARCH6
 test-aarch64-dynamic: prepare-aarch64-user-smp-test $(addprefix $(AARCH64_DYNAMIC)/musl/,user-suite user-exec libboaros-tls.so) \
     $(addprefix $(AARCH64_DYNAMIC)/glibc/,user-suite user-exec libboaros-tls.so)
 	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --runtime musl --program $(AARCH64_DYNAMIC)/musl/user-suite --exec-program $(AARCH64_DYNAMIC)/musl/user-exec \
+	    $(AARCH64_GIC_ARGS) --runtime musl --program $(AARCH64_DYNAMIC)/musl/user-suite --exec-program $(AARCH64_DYNAMIC)/musl/user-exec \
 	    --library "ld-musl-aarch64.so.1=$(AARCH64_MUSL_ROOT)/lib/libc.so" \
 	    --library "libboaros-tls.so=$(AARCH64_DYNAMIC)/musl/libboaros-tls.so"
 	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --runtime glibc --program $(AARCH64_DYNAMIC)/glibc/user-suite --exec-program $(AARCH64_DYNAMIC)/glibc/user-exec \
+	    $(AARCH64_GIC_ARGS) --runtime glibc --program $(AARCH64_DYNAMIC)/glibc/user-suite --exec-program $(AARCH64_DYNAMIC)/glibc/user-exec \
 	    $(foreach lib,ld-linux-aarch64.so.1 libc.so.6 libgcc_s.so.1,--library "$(lib)=$(shell $(AARCH64_CC) -print-file-name=$(lib))") \
 	    --library "libboaros-tls.so=$(AARCH64_DYNAMIC)/glibc/libboaros-tls.so"
 
@@ -1194,7 +1200,7 @@ $(AARCH64_DYNAMIC)/busybox-root.img: $(AARCH64_MUSL_STAMP) tools/mkrootfs.py ref
 
 .PHONY: test-aarch64-dynamic-busybox
 test-aarch64-dynamic-busybox: $(AARCH64_BUILD)/Image $(AARCH64_DYNAMIC)/busybox-root.img
-	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)" \
+	python3 -B tests/aarch64/shell.py --kernel $< --disk $(word 2,$^) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) \
 	    --output $(AARCH64_DYNAMIC)/busybox-test
 
 AARCH64_ABI := $(AARCH64_BUILD)/abi-validation
@@ -1217,10 +1223,10 @@ test-pci-aarch64: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_BUI
     prepare-aarch64-user-smp-test
 	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
 	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
-	    --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --output $(AARCH64_PCI)/virtio
+	    $(AARCH64_GIC_ARGS) --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --output $(AARCH64_PCI)/virtio
 	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
 	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
-	    --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network igb --output $(AARCH64_PCI)/igb
+	    $(AARCH64_GIC_ARGS) --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network igb --output $(AARCH64_PCI)/igb
 
 test-nvme-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
@@ -1261,7 +1267,7 @@ test-abi-boundary-aarch64: private AARCH64_ABI_CASE := boundary
 test-abi-selected-aarch64: private AARCH64_ABI_CASE := selected
 test-futex2-aarch64 test-abi-boundary-aarch64 test-abi-selected-aarch64: $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
-	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" \
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) \
 	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
 	    --program $(AARCH64_ABI)/$(AARCH64_ABI_CASE) --manifest tests/diff-abi/$(AARCH64_ABI_CASE)-cases.txt \
 	    --output $(AARCH64_ABI)
@@ -1272,7 +1278,7 @@ $(AARCH64_ABI)/rtc: tests/aarch64/rtc.c tests/build.mk
 
 .PHONY: test-rtc-aarch64
 test-rtc-aarch64: $(AARCH64_ABI)/rtc $(AARCH64_BUILD)/Image prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
-	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" \
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) \
 	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
 	    --program $(AARCH64_ABI)/rtc --manifest tests/aarch64/rtc-cases.txt --output $(AARCH64_ABI) \
 	    --rtc base=2026-12-31T23:59:58,clock=vm --minimum-rtc-irqs 3
@@ -1285,7 +1291,7 @@ $(AARCH64_ABI)/user-features: tests/aarch64/user_features.c tests/build.mk
 test-aarch64-user-features: $(AARCH64_ABI)/user-features $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
 	@set -e; for cpu in cortex-a57 max; do \
-	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" --cpu "$$cpu" \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
 	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
 	        --program $(AARCH64_ABI)/user-features --manifest tests/aarch64/user-features-cases.txt \
 	        --output $(AARCH64_ABI); \
@@ -1298,7 +1304,7 @@ $(AARCH64_ABI)/remote-cow: tests/aarch64/remote_cow.c tests/build.mk
 .PHONY: test-aarch64-remote-cow
 test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
-	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" \
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) \
 	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
 	    --program $(AARCH64_ABI)/remote-cow --manifest tests/aarch64/remote-cow-cases.txt --output $(AARCH64_ABI)
 

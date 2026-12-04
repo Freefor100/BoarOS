@@ -134,6 +134,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     const void *dtb = aarch64_direct_pointer(dtb_address);
     enum dtb_status dtb_status = dtb_read_boot_info(dtb, &boot_info);
     if (dtb_status != DTB_STATUS_OK) boot_fail("device tree", dtb_status);
+    if (!boot_info.gic.version) boot_fail("interrupt controller device tree", 0);
 #if BOAROS_MAX_CPUS > 1
     if (aarch64_smp_discover(dtb)) boot_fail("CPU topology", 0);
 #endif
@@ -149,8 +150,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
         page_status = physical_page_allocator_finalize(&page_allocator);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) boot_fail("physical page allocator", page_status);
     static const uintptr_t devices[] = {
-        AARCH64_VIRT_GIC_DIST_BASE, AARCH64_VIRT_GIC_CPU_BASE, AARCH64_VIRT_UART_BASE,
-        AARCH64_VIRT_RTC_BASE,
+        AARCH64_VIRT_UART_BASE, AARCH64_VIRT_RTC_BASE,
     };
     if (!aarch64_boot_mmu_enable(&page_allocator, &boot_info,
                                 devices, sizeof(devices) / sizeof(devices[0])))
@@ -158,7 +158,10 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     enum arch_mmu_status stack_status = aarch64_kernel_stack_window_init(&page_allocator);
     if (stack_status != ARCH_MMU_STATUS_OK) boot_fail("kernel stack window", stack_status);
 
-    aarch64_virt_irq_init();
+    if (!aarch64_virt_irq_init(&boot_info.gic)) boot_fail("interrupt controller", boot_info.gic.version);
+    aarch64_virt_puts("AArch64 GICv");
+    kernel_console_putc((char)('0' + boot_info.gic.version));
+    kernel_console_putc('\n');
     if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("virtual timer interrupt", 0);
     aarch64_enable_user_features();
 

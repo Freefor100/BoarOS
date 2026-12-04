@@ -31,13 +31,16 @@
 
 ### AArch64 QEMU virt
 
-在 Cortex-A57 配置上，启动代码从异常级别（Exception Level，EL）1 直接进入内核，或从 EL2 切换到 EL1。启动页表将执行位置切换到高半区。内核通过设备树划定可用内存和保留区间，初始化共用的物理页分配器，然后安装正式页表并撤掉低地址的启动恒等映射。内核经通用中断控制器第二版（Generic Interrupt Controller version 2，GICv2）接收虚拟定时器中断。
+在 Cortex-A57 配置上，启动代码从异常级别（Exception Level，EL）1 直接进入内核，或从 EL2 切换到 EL1。启动页表将执行位置切换到高半区。内核通过设备树划定可用内存和保留区间，初始化共用的物理页分配器，然后安装正式页表并撤掉低地址的启动恒等映射。
+
+内核从设备树识别通用中断控制器（Generic Interrupt Controller，GIC）的版本和寄存器范围。第二版（GICv2）使用内存映射的处理器接口。第三版（GICv3）依据处理器亲和标识定位每核重分发器，使用处理器系统寄存器收发中断。两种控制器均接入每核虚拟定时器、调度与指令同步的跨核中断，以及串口、实时时钟、VirtIO 和外围组件互连（Peripheral Component Interconnect，PCI）设备中断。PCI 设备目前使用传统引脚中断（INTx），共享外设中断由启动核处理。第三版的中断转换服务（Interrupt Translation Service，ITS）尚待接入。
 
 内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。内核栈窗口为每个 16 KiB 栈保留一个未映射的 4 KiB 保护页。栈拆除后先失效窗口的地址转换，再由调用者归还物理页。
 
 - `make kernel-aarch64` 用 `aarch64-linux-gnu-gcc` 生成 `build/aarch64/Image`。可用 `AARCH64_CROSS_COMPILE` 指定工具链前缀。
 - `make run-aarch64` 无盘启动并输出串口日志。`make shell-aarch64` 挂载 `build/rootfs/aarch64.img`，接入 VirtIO 网卡和随机数设备，通过串口进入 BusyBox 命令行。首次构建根盘时从 Alpine 下载固定版本的静态 BusyBox 并校验摘要。
 - `make test-aarch64-boot` 分别检查 512 MiB 下的 EL1 入口和 1 GiB 下的 EL2 入口，包括无根盘时的启动结果。
+- `make test-aarch64-gicv3` 在 1、2、4、8 核配置上验证两种启动入口、定时和跨核调度、磁盘与网卡、关机回收及实时时钟对照。`make run-aarch64 AARCH64_GIC_VERSION=3` 和 `make shell-aarch64 AARCH64_GIC_VERSION=3` 可直接选择 GICv3，默认使用 GICv2。
 - `make test-aarch64-user` 将同一个静态可执行与可链接格式（Executable and Linkable Format，ELF）程序装入两个独立地址空间。两项任务交替进入 EL0，并在独立内核栈之间切换。程序验证高位用户栈、低地址映射复用、高半区内核隔离、系统调用陷入现场，以及浮点与单指令多数据（Single Instruction, Multiple Data，SIMD）现场。专项程序触发读缺页，测试代码装页后重试原指令。页表复制提交后，父侧写入触发写时复制，子侧仍读到复制前的值。测试还检查复制准备失败时的回收、权限撤销、解除映射后的访问和稀疏范围拆除。
 
 AArch64 页表后端使用共用的准备和回收结构。调用者先准备数据页及缺失的页表，发布成功后，页表接管实际使用的页帧。范围拆除分批摘除页表项，数据页和空页表由调用者在失效旧地址转换后归还。页表复制分准备和提交两阶段。准备阶段根据映射策略在子页表内保留共享映射、建立写时复制映射或跳过映射。提交阶段将仍与子地址空间共用的私有页改为只读，由调用者在子任务运行前同步父页表的地址转换。写时复制可按页表项快照替换共享页，也可在匿名页只剩一个引用时原地恢复写权限。

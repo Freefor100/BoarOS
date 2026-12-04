@@ -251,6 +251,12 @@ struct dtb_discovery_node {
     uint8_t compatible_virtio_mmio;
     uint8_t compatible_pci_ecam;
     uint8_t status_seen;
+#if defined(BOAROS_ARCH_AARCH64)
+    const unsigned char *redistributor_stride;
+    const unsigned char *redistributor_count;
+    uint8_t irq_controller;
+    uint8_t gic_version;
+#endif
 };
 
 static int string_list_contains(const unsigned char *value,
@@ -403,6 +409,46 @@ static enum dtb_status insert_virtio_mmio(
 }
 
 #if defined(BOAROS_ARCH_AARCH64)
+static enum dtb_status discover_arm_gic(const struct dtb_discovery_node *node,
+    unsigned address_cells, unsigned size_cells, struct dtb_arm_gic *gic)
+{
+    const unsigned tuple_bytes = (address_cells + size_cells) * 4U;
+    if (!node->irq_controller || gic->version || node->reg_length % tuple_bytes)
+        return DTB_STATUS_INVALID;
+
+    uint32_t regions = 0;
+    uint64_t stride = 0;
+    if (node->gic_version == 3) {
+        regions = node->redistributor_count ? read_be32(node->redistributor_count) : 1;
+        if (!regions) return DTB_STATUS_INVALID;
+        if (regions > DTB_ARM_GIC_MAX_REDISTRIBUTOR_REGIONS) return DTB_STATUS_UNSUPPORTED;
+        if (node->redistributor_stride) {
+            stride = read_cells(node->redistributor_stride, 2);
+            if (stride < 0x20000 || (stride & 0xffffU)) return DTB_STATUS_INVALID;
+        }
+    }
+
+    const unsigned required = regions ? 1U + regions : 2U;
+    if (node->reg_length / tuple_bytes < required) return DTB_STATUS_INVALID;
+    for (unsigned i = 0; i < required; ++i) {
+        const unsigned char *tuple = node->reg + i * tuple_bytes;
+        uint64_t base = read_cells(tuple, address_cells);
+        uint64_t size = read_cells(tuple + address_cells * 4U, size_cells);
+        uint64_t minimum = regions ? (i ? 0x20000U : 0x10000U) : 0x1000U;
+        uint64_t alignment = regions ? 0x10000U : 0x1000U;
+        if (size < minimum || ((base | size) & (alignment - 1)) || size > UINT64_MAX - base)
+            return DTB_STATUS_INVALID;
+        struct dtb_memory_range range = {base, size};
+        if (!i) gic->distributor = range;
+        else if (regions) gic->redistributors[i - 1] = range;
+        else gic->cpu_interface = range;
+    }
+    gic->redistributor_count = regions;
+    gic->redistributor_stride = stride;
+    gic->version = node->gic_version;
+    return DTB_STATUS_OK;
+}
+
 static enum dtb_status discover_arm_pci(const struct dtb_discovery_node *node,
     uint32_t parent_cells, uint64_t ecam, uint64_t size, struct dtb_boot_info *info)
 {
@@ -446,8 +492,11 @@ static enum dtb_status finish_discovery_node(
     uint64_t size;
     uint32_t bus_index;
 
-    if ((!node->compatible_virtio_mmio && !node->compatible_pci_ecam) ||
-        !node->enabled) {
+    int recognized = node->compatible_virtio_mmio || node->compatible_pci_ecam;
+#if defined(BOAROS_ARCH_AARCH64)
+    recognized |= node->gic_version != 0;
+#endif
+    if (!node->enabled || !recognized) {
         return DTB_STATUS_OK;
     }
     if (depth < 2U || !node->reg_seen || node->reg == 0) {
@@ -461,6 +510,12 @@ static enum dtb_status finish_discovery_node(
         size_cells == 0U || size_cells > 2U) {
         return DTB_STATUS_UNSUPPORTED;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (node->gic_version) {
+        if (depth != 2U) return DTB_STATUS_UNSUPPORTED;
+        return discover_arm_gic(node, address_cells, size_cells, &info->gic);
+    }
+#endif
     tuple_cells = address_cells + size_cells;
     tuple_size = tuple_cells * 4U;
     if (node->reg_length != tuple_size) {
@@ -568,6 +623,12 @@ static enum dtb_status discover_virtio_mmio(
             node.compatible_virtio_mmio = 0U;
             node.compatible_pci_ecam = 0U;
             node.status_seen = 0U;
+#if defined(BOAROS_ARCH_AARCH64)
+            node.redistributor_stride = NULL;
+            node.redistributor_count = NULL;
+            node.irq_controller = 0;
+            node.gic_version = 0;
+#endif
             nodes[depth] = node;
             depth++;
             position = next_position;
@@ -663,6 +724,23 @@ static enum dtb_status discover_virtio_mmio(
                 if (!string_list_contains(value, length, "pci-host-ecam-generic", &compatible))
                     return DTB_STATUS_INVALID;
                 node->compatible_pci_ecam = (uint8_t)compatible;
+#if defined(BOAROS_ARCH_AARCH64)
+                if (!string_list_contains(value, length, "arm,cortex-a15-gic", &compatible))
+                    return DTB_STATUS_INVALID;
+                if (compatible) node->gic_version = 2;
+                if (!string_list_contains(value, length, "arm,gic-v3", &compatible))
+                    return DTB_STATUS_INVALID;
+                if (compatible) node->gic_version = 3;
+            } else if (bytes_equal_string(name, name_length, "interrupt-controller")) {
+                if (node->irq_controller || length) return DTB_STATUS_INVALID;
+                node->irq_controller = 1;
+            } else if (bytes_equal_string(name, name_length, "#redistributor-regions")) {
+                if (node->redistributor_count || length != 4) return DTB_STATUS_INVALID;
+                node->redistributor_count = value;
+            } else if (bytes_equal_string(name, name_length, "redistributor-stride")) {
+                if (node->redistributor_stride || length != 8) return DTB_STATUS_INVALID;
+                node->redistributor_stride = value;
+#endif
             } else if (bytes_equal_string(name, name_length, "status")) {
                 int available;
 

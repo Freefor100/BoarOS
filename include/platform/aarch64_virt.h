@@ -5,10 +5,9 @@
 
 struct kernel_heap;
 struct dtb_boot_info;
+struct dtb_arm_gic;
 struct physical_page_allocator;
 
-#define AARCH64_VIRT_GIC_DIST_BASE 0x08000000UL
-#define AARCH64_VIRT_GIC_CPU_BASE  0x08010000UL
 #define AARCH64_VIRT_UART_BASE 0x09000000UL
 #define AARCH64_VIRT_RTC_BASE  0x09010000UL
 #define AARCH64_VIRT_VIRTIO_BASE 0x0a000000UL
@@ -20,9 +19,9 @@ struct physical_page_allocator;
 
 void aarch64_virt_console_init(void);
 void aarch64_virt_puts(const char *message);
-void aarch64_virt_irq_init(void);
+int aarch64_virt_irq_init(const struct dtb_arm_gic *);
 #if BOAROS_MAX_CPUS > 1
-void aarch64_virt_local_irq_init(void);
+int aarch64_virt_local_irq_init(void);
 void aarch64_virt_local_irq_stop(void);
 unsigned aarch64_virt_local_timer_interrupts(void);
 enum aarch64_virt_sgi { AARCH64_SGI_SCHEDULER = 1, AARCH64_SGI_CONTEXT_SYNC = 2 };

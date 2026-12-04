@@ -177,6 +177,14 @@ static int map_range(struct physical_page_allocator *allocator, uint64_t root,
     return 1;
 }
 
+static int map_gic_registers(struct physical_page_allocator *allocator, uint64_t root,
+                             const struct dtb_memory_range *range)
+{
+    return range->size && range->base < AARCH64_USER_TOP &&
+        range->size <= AARCH64_USER_TOP - range->base &&
+        map_range(allocator, root, range->base, range->base + range->size, PTE_DEVICE_DATA);
+}
+
 int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
                             const struct dtb_boot_info *info, const uintptr_t *devices,
                             size_t device_count)
@@ -208,6 +216,10 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     for (size_t i = 0; i < device_count; i++)
         if (!map_range(allocator, root, devices[i], devices[i] + BOAROS_PAGE_SIZE, PTE_DEVICE_DATA))
             return 0;
+    if (!map_gic_registers(allocator, root, &info->gic.distributor)) return 0;
+    if (info->gic.version == 2 && !map_gic_registers(allocator, root, &info->gic.cpu_interface)) return 0;
+    for (unsigned i = 0; i < info->gic.redistributor_count; ++i)
+        if (!map_gic_registers(allocator, root, &info->gic.redistributors[i])) return 0;
     if (info->pci_ecam.size &&
         (!map_range(allocator, root, info->pci_ecam.base,
                     info->pci_ecam.base + info->pci_ecam.size, PTE_DEVICE_DATA) ||

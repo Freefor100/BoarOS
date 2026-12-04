@@ -155,7 +155,7 @@ _Noreturn void aarch64_secondary_main(struct secondary_boot *boot)
     aarch64_mmu_check_secondary_asids();
     aarch64_enable_user_features();
     kernel_cpu_secondary_attach(cpu, boot->stack_low, boot->stack_high);
-    aarch64_virt_local_irq_init();
+    if (!aarch64_virt_local_irq_init()) __builtin_trap();
     if (aarch64_timer_start(frequency, KERNEL_TICKS_PER_SECOND)) __builtin_trap();
     __atomic_store_n(&boot->attached, 1, __ATOMIC_RELEASE);
     arch_interrupt_restore(ARCH_INTERRUPT_ENABLE_MASK);

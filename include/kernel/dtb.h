@@ -42,6 +42,18 @@ struct dtb_memory_range {
     uint64_t size;
 };
 
+#if defined(BOAROS_ARCH_AARCH64)
+/* QEMU virt can place a second redistributor region above low MMIO. */
+#define DTB_ARM_GIC_MAX_REDISTRIBUTOR_REGIONS 2U
+struct dtb_arm_gic {
+    struct dtb_memory_range distributor, cpu_interface;
+    struct dtb_memory_range redistributors[DTB_ARM_GIC_MAX_REDISTRIBUTOR_REGIONS];
+    uint64_t redistributor_stride;
+    uint32_t redistributor_count;
+    uint8_t version;
+};
+#endif
+
 struct dtb_boot_info {
     struct dtb_memory_range memory;
     uint32_t memory_count;
@@ -57,6 +69,7 @@ struct dtb_boot_info {
     uint8_t qemu_virt_pci;
 #if defined(BOAROS_ARCH_AARCH64)
     struct dtb_memory_range pci_ecam, pci_memory;
+    struct dtb_arm_gic gic;
 #endif
 };
 

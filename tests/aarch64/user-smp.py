@@ -19,7 +19,7 @@ CPU_RECORD = re.compile(
 INTERPRETERS = {'musl': '/lib/ld-musl-aarch64.so.1', 'glibc': '/lib/ld-linux-aarch64.so.1'}
 
 
-def run(qemu, kernel, program, work, cpus, memory, entry, code_sync=False, runtime=None, libraries=()):
+def run(qemu, kernel, program, work, cpus, memory, entry, gic_version, code_sync=False, runtime=None, libraries=()):
     work.mkdir()
     tree = work / 'tree'
     tree.mkdir()
@@ -38,7 +38,7 @@ def run(qemu, kernel, program, work, cpus, memory, entry, code_sync=False, runti
         stream.truncate(64 * 1024 * 1024)
     subprocess.run(['mkfs.ext4', '-q', '-F', '-b', '4096', '-d', str(tree), str(disk)], check=True)
     shutil.rmtree(tree)
-    machine = 'virt,gic-version=2' + (',virtualization=on' if entry == 2 else '')
+    machine = f'virt,gic-version={gic_version}' + (',virtualization=on' if entry == 2 else '')
     command = [qemu, '-machine', machine, '-cpu', 'cortex-a57', '-smp', str(cpus), '-m', memory,
                '-kernel', str(kernel), '-nographic', '-no-reboot', '-nic', 'none',
                '-global', 'virtio-mmio.force-legacy=off',
@@ -49,7 +49,8 @@ def run(qemu, kernel, program, work, cpus, memory, entry, code_sync=False, runti
             subprocess.run(command, check=True, timeout=90, stdin=subprocess.DEVNULL,
                            stdout=out, stderr=subprocess.STDOUT)
         output = log.read_text(errors='replace')
-        if f'entry EL{entry}' not in output or f'AArch64 SMP online={cpus}\n' not in output or \
+        if f'entry EL{entry}' not in output or f'AArch64 GICv{gic_version}\n' not in output or \
+                f'AArch64 SMP online={cpus}\n' not in output or \
                 'AArch64 secondary CPUs parked\n' not in output or 'AArch64 root and device owners released\n' not in output:
             raise RuntimeError('CPU topology or root shutdown markers missing')
         if (' FAIL' in output or 'AArch64 boot exception:' in output or 'AArch64 root boot failed' in output or
@@ -116,6 +117,7 @@ def main():
     parser.add_argument('--exec-program', type=Path)
     parser.add_argument('--library', action='append', default=[])
     parser.add_argument('--qemu', required=True)
+    parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     args = parser.parse_args()
     if args.runtime:
         try:
@@ -129,15 +131,15 @@ def main():
         if args.library or args.exec_program:
             parser.error('--library and --exec-program require --runtime')
         libraries = ()
-    output = Path(tempfile.mkdtemp(prefix='run-', dir=args.program.parent))
+    output = Path(tempfile.mkdtemp(prefix=f'run-gicv{args.gic_version}-', dir=args.program.parent))
     print(f'AArch64 user-SMP logs: {output}', flush=True)
     for cpus, memory, entry in ((2, '512M', 1), (4, '1G', 2), (8, '1G', 1)):
-        run(args.qemu, args.kernel, args.program, output / f'{cpus}cpu-el{entry}', cpus, memory, entry,
+        run(args.qemu, args.kernel, args.program, output / f'{cpus}cpu-el{entry}', cpus, memory, entry, args.gic_version,
             runtime=args.runtime, libraries=libraries)
     if args.code_sync:
-        run(args.qemu, args.kernel, args.code_sync, output / 'code-sync', 2, '512M', 2, code_sync=True)
+        run(args.qemu, args.kernel, args.code_sync, output / 'code-sync', 2, '512M', 2, args.gic_version, code_sync=True)
     if args.exec_program:
-        run(args.qemu, args.kernel, args.exec_program, output / 'non-pie-2cpu-el2', 2, '512M', 2,
+        run(args.qemu, args.kernel, args.exec_program, output / 'non-pie-2cpu-el2', 2, '512M', 2, args.gic_version,
             runtime=args.runtime, libraries=libraries)
 
 

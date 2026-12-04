@@ -72,8 +72,9 @@ def linux_reference(directory, cross, prepare=False):
     return image, saved
 
 
-def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs, cpu='cortex-a57'):
-    machine = 'virt,gic-version=2' + (',virtualization=on' if entry == 2 else '')
+def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs,
+              cpu='cortex-a57', gic_version=2):
+    machine = f'virt,gic-version={gic_version}' + (',virtualization=on' if entry == 2 else '')
     command = [qemu, '-machine', machine, '-cpu', cpu, '-smp', str(cpus), '-m', memory,
                '-kernel', str(kernel), '-nographic', '-no-reboot', '-nic', 'none',
                '-global', 'virtio-mmio.force-legacy=off', '-object', 'rng-random,id=entropy,filename=/dev/urandom',
@@ -96,7 +97,7 @@ def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minim
                            r'AArch64 PID 1 exit status=(0x[\da-f]+)', output)
         if (len(exits) != 1 or tuple(int(value, 16) for value in exits[0]) not in ((1, 0), (1, 42), (4, 9)) or
                 'AArch64 root and device owners released' not in output or 'AArch64 boot exception' in output or
-                f'entry EL{entry}' not in output or
+                f'entry EL{entry}' not in output or f'AArch64 GICv{gic_version}\n' not in output or
                 (cpus > 1 and (f'AArch64 SMP online={cpus}\n' not in output or
                                'AArch64 secondary CPUs parked' not in output))):
             raise RuntimeError(f'BoarOS did not finish a normal poweroff: {log}')
@@ -118,7 +119,7 @@ def compare_profiles(args, linux, identity):
     seed = harness.fixture(work, work / 'program')
     metadata = {'linux_identity': identity, 'qemu': harness.output([args.qemu, '--version']),
                 'qemu_sha256': harness.digest(shutil.which(args.qemu) or args.qemu),
-                'cpu': args.cpu,
+                'cpu': args.cpu, 'gic_version': args.gic_version,
                 'fixture_sha256': harness.digest(seed),
                 'inputs': {name: harness.digest(work / name) for name in inputs}}
     (work / 'inputs.json').write_text(json.dumps(metadata, indent=2) + '\n')
@@ -136,7 +137,8 @@ def compare_profiles(args, linux, identity):
             log = profile / (platform + '.log')
             try:
                 output = run_guest(args.qemu, work / kernel, disk, cpus, memory, entry, platform == 'linux', log,
-                                   rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs, cpu=args.cpu)
+                                   rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs, cpu=args.cpu,
+                                   gic_version=args.gic_version)
                 normalized[platform] = harness.normalize(output, expected)
                 log.with_suffix('.normalized').write_text(''.join(normalized[platform]))
             except (RuntimeError, ValueError, OSError) as error:
@@ -162,6 +164,7 @@ def main():
     parser.add_argument('--cross', default='aarch64-linux-gnu-')
     parser.add_argument('--prepare-linux', action='store_true')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
+    parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     parser.add_argument('--cpu', default='cortex-a57', help='QEMU CPU model for both kernels')
     parser.add_argument('--rtc', help='QEMU real-time clock options')
     parser.add_argument('--minimum-rtc-irqs', type=int, default=0)

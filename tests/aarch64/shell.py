@@ -53,8 +53,8 @@ def add_rng_probe(image, probe, directory):
     mode.unlink()
 
 
-def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check, pci_network):
-    machine = "virt,gic-version=2"
+def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check, pci_network, gic_version):
+    machine = f"virt,gic-version={gic_version}"
     if entry_level == 2:
         machine += ",virtualization=on"
         if pci_network:
@@ -121,6 +121,7 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
 
             try:
                 expect(f"BoarOS: AArch64 QEMU virt, entry EL{entry_level}".encode())
+                expect(f"AArch64 GICv{gic_version}\r\n".encode())
                 if cpus > 1:
                     expect(f"AArch64 SMP online={cpus}\r\n".encode())
                 if smp_check:
@@ -220,6 +221,7 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--disk", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
+    parser.add_argument("--gic-version", type=int, choices=(2, 3), default=2)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--rng-probe", type=Path)
     parser.add_argument("--smp-check", action="store_true")
@@ -227,6 +229,8 @@ def main():
     parser.add_argument("--pci-network", choices=("virtio", "igb"))
     args = parser.parse_args()
     directory = args.output or args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
+    if args.gic_version != 2:
+        directory /= f'gicv{args.gic_version}'
     directory.mkdir(parents=True, exist_ok=True)
     if args.pci_network and (not args.smp_kernel or not args.rng_probe or args.smp_check):
         parser.error("PCI profiles require --smp-kernel and --rng-probe")
@@ -235,7 +239,7 @@ def main():
     for memory, entry_level, cpus in profiles:
         kernel = args.smp_kernel if args.pci_network and cpus > 1 else args.kernel
         verify(args.qemu, kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus,
-               args.smp_check, args.pci_network)
+               args.smp_check, args.pci_network, args.gic_version)
 
 
 if __name__ == "__main__":
