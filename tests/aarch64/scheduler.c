@@ -1,6 +1,7 @@
 #include <arch/context.h>
 #include <arch/elf.h>
 #include <arch/mmu.h>
+#include <arch/timer.h>
 #include <arch/aarch64/user.h>
 #include <kernel/files.h>
 #include <kernel/fs_context.h>
@@ -10,6 +11,7 @@
 #include <kernel/physical_page.h>
 #include <kernel/scheduler.h>
 #include <kernel/task.h>
+#include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/tmpfs.h>
 #include <kernel/vfs.h>
@@ -133,7 +135,13 @@ static int check_scheduled_user(struct physical_page_allocator *allocator)
         if (status) return 0x20 + status;
         struct kernel_thread_completion completion;
         status = kernel_scheduler_reap_one(&completion);
-        if (status == KERNEL_SCHEDULER_STATUS_EMPTY) continue;
+        if (status == KERNEL_SCHEDULER_STATUS_EMPTY) {
+            /* A timer can dispatch the sleeping user's stack from idle. */
+            arch_interrupt_restore(ARCH_INTERRUPT_ENABLE_MASK);
+            arch_cpu_wait();
+            (void)arch_interrupt_save();
+            continue;
+        }
         if (status) return 0x30 + status;
         if (completion.kind != KERNEL_THREAD_KIND_USER || completion.reason != KERNEL_THREAD_EXIT_SYSCALL)
             return 0x40 + completion.reason;
@@ -169,6 +177,7 @@ int aarch64_test_scheduler(struct physical_page_allocator *allocator, uint32_t f
     if (mm) return 0x400 + mm;
     physical_page_drain_base_spares(allocator);
     if (physical_page_available(allocator) != available) return 6;
+    if (aarch64_timer_start(frequency, KERNEL_TICKS_PER_SECOND)) return 8;
     int user = check_scheduled_user(allocator);
     if (user) return 0x600 + user;
     physical_page_drain_base_spares(allocator);

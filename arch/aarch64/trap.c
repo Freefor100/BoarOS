@@ -2,12 +2,30 @@
 #include <arch/task.h>
 #include <kernel/accounting.h>
 #include <kernel/bpf.h>
+#include <kernel/console.h>
 #include <kernel/cpu.h>
 #include <kernel/errno.h>
 #include <kernel/ptrace.h>
 #include <kernel/rseq.h>
 #include <kernel/signal.h>
 #include <kernel/task_state.h>
+#include <kernel/tick.h>
+#include <kernel/time.h>
+#include <platform/aarch64_virt.h>
+
+void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user)
+{
+    struct kernel_cpu_account_scope accounting __attribute__((cleanup(kernel_cpu_account_trap_end)));
+    kernel_cpu_account_trap_begin(&accounting, 0, 1);
+    if (elapsed) {
+        kernel_tick_advance(elapsed);
+        kernel_time_update_coarse();
+        kernel_scheduler_charge_ticks(elapsed, from_user);
+        kernel_console_poll_input();
+    }
+    if (kernel_scheduler_expire_deadlines(now) || kernel_scheduler_on_tick(elapsed))
+        __builtin_trap();
+}
 
 static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_frame *frame)
 {
@@ -122,6 +140,9 @@ _Noreturn void aarch64_scheduler_user_start(void)
         kernel_cpu_account_user_return();
         aarch64_user_resume(&frame->user, arch_thread_mm(&task->arch), task->fpu.image);
         kernel_cpu_account_user_trap_begin();
-        dispatch_user_exception(task, frame);
+        if (frame->user.esr == (uint64_t)AARCH64_USER_IRQ_SYNDROME)
+            aarch64_virt_handle_irq(1);
+        else
+            dispatch_user_exception(task, frame);
     }
 }

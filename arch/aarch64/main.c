@@ -128,7 +128,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 #ifdef BOAROS_AARCH64_SCHED_TEST
     int scheduler_status = aarch64_test_scheduler(&page_allocator, timer_frequency);
     if (scheduler_status) boot_fail("scheduler", scheduler_status);
-    aarch64_virt_puts("AArch64 scheduled user tasks, demand paging, syscalls and signal return passed\n");
+    aarch64_virt_puts("AArch64 scheduled user tasks, timed wakeup and timer preemption passed\n");
 #endif
     halt();
 }

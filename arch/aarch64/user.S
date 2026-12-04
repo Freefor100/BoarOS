@@ -52,6 +52,22 @@ aarch64_user_enter:
 aarch64_user_sync:
     stp     x0, x1, [sp, #-16]!
     ldr     x0, [sp, #(KERNEL_FRAME_POINTER + 16)]
+    mrs     x1, esr_el1
+    str     x1, [x0, #AARCH64_USER_FRAME_ESR]
+    mrs     x1, far_el1
+    str     x1, [x0, #AARCH64_USER_FRAME_FAR]
+    b       .Lsave_user_frame
+    .size aarch64_user_sync, . - aarch64_user_sync
+
+    .global aarch64_user_irq
+    .type aarch64_user_irq, %function
+aarch64_user_irq:
+    stp     x0, x1, [sp, #-16]!
+    ldr     x0, [sp, #(KERNEL_FRAME_POINTER + 16)]
+    mov     x1, #AARCH64_USER_IRQ_SYNDROME
+    str     x1, [x0, #AARCH64_USER_FRAME_ESR]
+    str     xzr, [x0, #AARCH64_USER_FRAME_FAR]
+.Lsave_user_frame:
     stp     x2, x3, [x0, #16]
     stp     x4, x5, [x0, #32]
     stp     x6, x7, [x0, #48]
@@ -75,10 +91,6 @@ aarch64_user_sync:
     mrs     x1, spsr_el1
     mrs     x2, tpidr_el0
     stp     x1, x2, [x0, #AARCH64_USER_FRAME_PSTATE]
-    mrs     x1, esr_el1
-    mrs     x2, far_el1
-    stp     x1, x2, [x0, #AARCH64_USER_FRAME_ESR]
-
     ldr     x2, [sp, #KERNEL_FRAME_DAIF]
     ldr     x3, [sp, #KERNEL_FRAME_TLS]
     msr     tpidr_el0, x3
@@ -91,7 +103,7 @@ aarch64_user_sync:
     add     sp, sp, #KERNEL_FRAME_SIZE
     msr     daif, x2
     ret
-    .size aarch64_user_sync, . - aarch64_user_sync
+    .size aarch64_user_irq, . - aarch64_user_irq
 
     .macro fpsimd_vectors op
     \op     q0,  q1,  [x0, #0]

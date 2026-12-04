@@ -7,6 +7,8 @@
 #define AARCH64_USER_FRAME_TLS 272
 #define AARCH64_USER_FRAME_ESR 280
 #define AARCH64_USER_FRAME_FAR 288
+/* Software event marker. Hardware never reports an all-ones ESR_EL1. */
+#define AARCH64_USER_IRQ_SYNDROME (-1)
 
 #ifndef __ASSEMBLER__
 #include <kernel/syscall.h>
@@ -33,7 +35,7 @@ _Static_assert(offsetof(struct aarch64_user_frame, tls) == AARCH64_USER_FRAME_TL
 _Static_assert(offsetof(struct aarch64_user_frame, esr) == AARCH64_USER_FRAME_ESR, "user ESR");
 _Static_assert(offsetof(struct aarch64_user_frame, far) == AARCH64_USER_FRAME_FAR, "user FAR");
 
-/* Enter EL0 with a trusted integer frame. The next synchronous exception
+/* Enter EL0 with a trusted integer frame. The next exception or IRQ
  * updates the same frame and returns on the original kernel stack. */
 void aarch64_user_resume(struct aarch64_user_frame *, uint64_t root,
                          struct aarch64_fpsimd_state *);

@@ -3,7 +3,12 @@
 
 #include <stdint.h>
 
-enum arch_timer_status { ARCH_TIMER_STATUS_OK, ARCH_TIMER_STATUS_NOT_STARTED };
+enum arch_timer_status {
+    ARCH_TIMER_STATUS_OK,
+    ARCH_TIMER_STATUS_NOT_STARTED,
+    ARCH_TIMER_STATUS_INVALID_FREQUENCY,
+    ARCH_TIMER_STATUS_ALREADY_STARTED,
+};
 
 static inline uint64_t arch_time_read(void)
 {
@@ -20,5 +25,6 @@ static inline uint64_t arch_time_read_ordered(void)
 }
 
 enum arch_timer_status arch_timer_set_scheduler_deadline(uint64_t deadline);
+enum arch_timer_status aarch64_timer_start(uint32_t frequency, uint32_t ticks_per_second);
 
 #endif

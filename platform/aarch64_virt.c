@@ -4,6 +4,7 @@
 #include <arch/timer.h>
 #include <kernel/console.h>
 #include <kernel/cpu.h>
+#include <kernel/irq.h>
 #include <platform/aarch64_virt.h>
 
 #include <stdint.h>
@@ -91,6 +92,11 @@ static volatile uint32_t *const distributor = (volatile uint32_t *)(AARCH64_DIRE
 static volatile uint32_t *const cpu_interface = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_CPU_BASE);
 static unsigned timer_interrupts;
 static int timer_ready;
+static uint64_t tick_period, tick_deadline, programmed_deadline;
+
+#if defined(BOAROS_AARCH64_SCHED_TEST)
+void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user);
+#endif
 
 int arch_external_interrupt_active(void)
 {
@@ -114,29 +120,78 @@ void aarch64_virt_irq_init(void)
     timer_ready = 1;
 }
 
-void aarch64_virt_handle_irq(void)
+static int deadline_reached(uint64_t now, uint64_t deadline)
+{
+    return deadline && (int64_t)(now - deadline) >= 0;
+}
+
+static void program_next_timer(uint64_t scheduler_deadline)
+{
+    uint64_t next = tick_deadline;
+    if (scheduler_deadline && (!next || (int64_t)(scheduler_deadline - next) < 0))
+        next = scheduler_deadline;
+    if (next == programmed_deadline) return;
+    if (next) {
+        __asm__ volatile("msr cntp_cval_el0, %0\n\tmsr cntp_ctl_el0, %1\n\tisb"
+                         :: "r"(next), "r"(UINT64_C(1)) : "memory");
+    } else {
+        __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+    }
+    programmed_deadline = next;
+}
+
+void aarch64_virt_handle_irq(int from_user)
 {
     uint32_t acknowledged = cpu_interface[GICC_ACKNOWLEDGE / 4];
     uint32_t source = acknowledged & 0x3ffU;
     if (source >= GIC_SPURIOUS_FIRST) return;
+    uint64_t now = 0, elapsed = 0;
+    int scheduler_due = 0;
     if (source == PHYSICAL_TIMER_IRQ) {
-        __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+        struct kernel_cpu *cpu = kernel_cpu_current();
+        now = arch_time_read_ordered();
+        if (deadline_reached(now, tick_deadline)) {
+            elapsed = 1 + (now - tick_deadline) / tick_period;
+            tick_deadline += elapsed * tick_period;
+        }
+        scheduler_due = deadline_reached(now, cpu->timer_deadline);
+        if (scheduler_due) cpu->timer_deadline = 0;
+        /* Lower the level-triggered source before completing the GIC interrupt. */
+        program_next_timer(cpu->timer_deadline);
         __atomic_fetch_add(&timer_interrupts, 1U, __ATOMIC_RELAXED);
         kernel_cpu_interrupt_handled();
     }
     __asm__ volatile("dsb sy" ::: "memory");
     cpu_interface[GICC_END / 4] = acknowledged;
+#if defined(BOAROS_AARCH64_SCHED_TEST)
+    if (tick_period && (elapsed || scheduler_due)) {
+        /* The run queue may select a different stack. Finish the GIC first. */
+        __asm__ volatile("dsb sy" ::: "memory");
+        aarch64_dispatch_timer(now, elapsed, from_user);
+    }
+#else
+    (void)from_user;
+#endif
 }
 
 enum arch_timer_status arch_timer_set_scheduler_deadline(uint64_t deadline)
 {
     if (!timer_ready) return ARCH_TIMER_STATUS_NOT_STARTED;
-    if (deadline) {
-        __asm__ volatile("msr cntp_cval_el0, %0\n\tmsr cntp_ctl_el0, %1\n\tisb"
-                         :: "r"(deadline), "r"(UINT64_C(1)) : "memory");
-    } else {
-        __asm__ volatile("msr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
-    }
+    KERNEL_IRQ_SCOPE(irq);
+    kernel_cpu_current()->timer_deadline = deadline;
+    program_next_timer(deadline);
+    return ARCH_TIMER_STATUS_OK;
+}
+
+enum arch_timer_status aarch64_timer_start(uint32_t frequency, uint32_t ticks_per_second)
+{
+    if (!ticks_per_second || frequency < ticks_per_second) return ARCH_TIMER_STATUS_INVALID_FREQUENCY;
+    KERNEL_IRQ_SCOPE(irq);
+    if (!timer_ready) return ARCH_TIMER_STATUS_NOT_STARTED;
+    if (tick_period) return ARCH_TIMER_STATUS_ALREADY_STARTED;
+    tick_period = frequency / ticks_per_second;
+    tick_deadline = arch_time_read_ordered() + tick_period;
+    program_next_timer(kernel_cpu_current()->timer_deadline);
     return ARCH_TIMER_STATUS_OK;
 }
 

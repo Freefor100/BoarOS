@@ -11,6 +11,7 @@
 void aarch64_virt_console_init(void);
 void aarch64_virt_puts(const char *message);
 void aarch64_virt_irq_init(void);
+void aarch64_virt_handle_irq(int from_user);
 int aarch64_virt_timer_check(uint64_t frequency);
 
 #endif

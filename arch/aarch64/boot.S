@@ -135,14 +135,14 @@ _start:
         exception_vector .Lboot_exception
     .endr
     exception_vector aarch64_user_sync
-    exception_vector .Lirq
+    exception_vector aarch64_user_irq
     exception_vector .Lboot_exception
     exception_vector .Lboot_exception
     .rept 4
         exception_vector .Lboot_exception
     .endr
 .Lirq:
-    sub     sp, sp, #160
+    sub     sp, sp, #176
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
     stp     x4, x5, [sp, #32]
@@ -153,7 +153,15 @@ _start:
     stp     x14, x15, [sp, #112]
     stp     x16, x17, [sp, #128]
     stp     x18, x30, [sp, #144]
+    /* A scheduler switch can run another exception before this stack returns. */
+    mrs     x0, elr_el1
+    mrs     x1, spsr_el1
+    stp     x0, x1, [sp, #160]
+    mov     w0, wzr
     bl      aarch64_virt_handle_irq
+    ldp     x0, x1, [sp, #160]
+    msr     elr_el1, x0
+    msr     spsr_el1, x1
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
     ldp     x4, x5, [sp, #32]
@@ -164,7 +172,7 @@ _start:
     ldp     x14, x15, [sp, #112]
     ldp     x16, x17, [sp, #128]
     ldp     x18, x30, [sp, #144]
-    add     sp, sp, #160
+    add     sp, sp, #176
     eret
 .Lboot_exception:
     mrs     x0, esr_el1
