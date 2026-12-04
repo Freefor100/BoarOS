@@ -609,6 +609,21 @@ enum kernel_files_status kernel_files_find_free_fd(
     }
 }
 
+static void publish_fd_locked(struct kernel_files_record *record,
+    struct kernel_file_slot *slot,uint32_t flags,struct kernel_open_file_description **owner)
+{
+    /* close_range(CLOEXEC) may update a reservation before its owner
+     * publishes the description. Keep that flag on the installed slot. */
+    flags |= slot->flags & KERNEL_FILES_FD_CLOEXEC;
+    slot->description = *owner;
+    slot->flags = flags;
+    record->statistics.current_open_fds++;
+    if (record->statistics.current_open_fds > record->statistics.peak_open_fds)
+        record->statistics.peak_open_fds = record->statistics.current_open_fds;
+    if (flags & KERNEL_FILES_FD_CLOEXEC) record->statistics.close_on_exec_fds++;
+    *owner = NULL;
+}
+
 enum kernel_files_status kernel_files_install_owned_locked(
     struct kernel_files *files,
     uint32_t fd,
@@ -635,23 +650,22 @@ enum kernel_files_status kernel_files_install_owned_locked(
         return KERNEL_FILES_STATUS_STATE;
     }
 
-    /* close_range(CLOEXEC) can mark a claimed slot while its opener is
-     * still allocating/copying. Installation preserves that published bit. */
     if (!slot->flags) occupy_fd_locked(files->record, fd);
-    fd_flags |= slot->flags & KERNEL_FILES_FD_CLOEXEC;
-    slot->description = *owner;
-    slot->flags = fd_flags;
-    files->record->statistics.current_open_fds++;
-    if (files->record->statistics.current_open_fds >
-        files->record->statistics.peak_open_fds) {
-        files->record->statistics.peak_open_fds =
-            files->record->statistics.current_open_fds;
-    }
-    if ((fd_flags & KERNEL_FILES_FD_CLOEXEC) != 0U) {
-        files->record->statistics.close_on_exec_fds++;
-    }
-    *owner = 0;
+    publish_fd_locked(files->record, slot, fd_flags, owner);
     return KERNEL_FILES_STATUS_OK;
+}
+
+void kernel_files_install_reserved(struct kernel_files_fd_reservation *reservation,
+    uint32_t flags, struct kernel_open_file_description **owner)
+{
+    struct kernel_files *files=reservation->files;
+    KERNEL_FILES_SCOPE(guard, files);
+    struct kernel_files_record *record=files->record;
+    struct kernel_file_slot *slot=&record->slots[reservation->fd];
+    if ((slot->flags & ~KERNEL_FILES_FD_CLOEXEC)!=KERNEL_FILES_FD_RESERVED)
+        __builtin_trap();
+    publish_fd_locked(record, slot, flags, owner);
+    reservation->files=NULL;
 }
 
 enum kernel_files_status kernel_files_install_new_owned_at(
@@ -1019,12 +1033,15 @@ static enum kernel_files_status release_detached(
     /* FD摘除才撤通知；瞬时OFD借用的归还不会关闭登记。 */
     if(description->kind==KERNEL_OPEN_FILE_KIND_MQUEUE)
         kernel_mqueue_close_fd(description,closing);
-    struct kernel_vfs_node *node = kernel_open_file_node(description);
-    int has_locks=node && __atomic_load_n(&files->record->record_locks,__ATOMIC_ACQUIRE);
-    KERNEL_SERVICE_SCOPE_IF(service, has_locks);
-    if (has_locks)
-        kernel_record_lock_release(kernel_vfs_node_record_locks(node),
-                                   &files->record->record_locks, files->heap);
+    KERNEL_SERVICE_SCOPE_IF(service, 0);
+    if (__atomic_load_n(&files->record->record_locks,__ATOMIC_ACQUIRE)) {
+        struct kernel_vfs_node *node = kernel_open_file_node(description);
+        if (node) {
+            kernel_service_scope_begin(&service);
+            kernel_record_lock_release(kernel_vfs_node_record_locks(node),
+                                       &files->record->record_locks, files->heap);
+        }
+    }
     enum kernel_open_file_status status = kernel_open_file_release(&description);
     if (status == KERNEL_OPEN_FILE_STATUS_OK) return KERNEL_FILES_STATUS_OK;
     if (status != KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED || !description)
@@ -1431,7 +1448,9 @@ static enum kernel_files_status close_fd(
     }
     *linux_result = description->kind == KERNEL_OPEN_FILE_KIND_BLOCK ?
         kernel_block_file_flush_writes(description) : 0;
-    return release_detached(files, description, 1, kernel_task_current());
+    struct kernel_task *closing=description->kind==KERNEL_OPEN_FILE_KIND_MQUEUE ?
+        kernel_task_current() : NULL;
+    return release_detached(files, description, 1, closing);
 }
 
 enum kernel_files_status kernel_files_close(

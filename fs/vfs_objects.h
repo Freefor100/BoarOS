@@ -146,7 +146,12 @@ struct kernel_vfs_dentry {
      * final retirement. A cache-hit reader can obtain a reference here. */
     struct kernel_raw_lock names_lock;
     uint32_t names_published; /* Saturates when a miss can no longer be reused. */
-    struct kernel_vfs_dentry *children, *lookup_hint;
+    struct kernel_vfs_dentry *children;
+    union {
+        struct kernel_vfs_dentry *lookup_hint;
+        /* Regular dentries have no children. VFS state protects this hint. */
+        struct kernel_vfs_path *location_hint;
+    };
     uint32_t name_hash;
     uint8_t index_height;
     char initial_name[];

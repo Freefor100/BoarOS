@@ -375,16 +375,7 @@ Finish_open:
         return KERNEL_FILES_STATUS_OK;
     }
     uint32_t fd = reservation->fd;
-    enum kernel_files_status files_status = kernel_files_install_new_owned_at(files,
-                                                     fd,
-                                                     fd_flags,
-                                                     &description);
-    if (files_status != KERNEL_FILES_STATUS_OK) {
-        kernel_files_queue_description(files, description);
-        (void)kernel_files_drain_file_cleanup(files);
-        return files_status;
-    }
-    reservation->files=NULL;
+    kernel_files_install_reserved(reservation, fd_flags, &description);
     *linux_result = fd;
     return KERNEL_FILES_STATUS_OK;
 }
