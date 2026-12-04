@@ -36,6 +36,14 @@ enum {
 #define PTE_DEVICE_DATA (PTE_PXN | PTE_UXN)
 #define PTE_ADDRESS_MASK UINT64_C(0x0000fffffffff000)
 
+/* Live page-table changes need an inner-shareable invalidation. Switching
+ * one CPU's TTBR0 still invalidates its local ASID 0 only. */
+#if BOAROS_MAX_CPUS > 1
+#define AARCH64_TLBI_DOMAIN "is"
+#else
+#define AARCH64_TLBI_DOMAIN ""
+#endif
+
 _Static_assert(BOAROS_PAGE_SIZE == TABLE_ENTRIES * sizeof(uint64_t),
                "AArch64 needs 4 KiB translation tables");
 _Static_assert(AARCH64_VA_BITS == LEVEL1_SHIFT + TABLE_BITS,
@@ -238,7 +246,7 @@ static void sync_kernel_stack(uint64_t address, unsigned count)
     __asm__ volatile("dsb ishst" ::: "memory");
     for (unsigned i = 0; i < count; ++i, address += BOAROS_PAGE_SIZE) {
         uint64_t operand = (address >> BOAROS_PAGE_SHIFT) & ((UINT64_C(1) << 44) - 1);
-        __asm__ volatile("tlbi vaae1, %0" :: "r"(operand) : "memory");
+        __asm__ volatile("tlbi vaae1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(operand) : "memory");
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
@@ -360,11 +368,11 @@ void aarch64_user_sync_translations(uint64_t address, uint64_t size)
         __builtin_trap();
     __asm__ volatile("dsb ishst" ::: "memory");
     if (size > USER_TLB_ADDRESS_LIMIT * BOAROS_PAGE_SIZE) {
-        __asm__ volatile("tlbi aside1, xzr" ::: "memory");
+        __asm__ volatile("tlbi aside1" AARCH64_TLBI_DOMAIN ", xzr" ::: "memory");
     } else {
         for (uint64_t end = address + size; address < end; address += BOAROS_PAGE_SIZE) {
             uint64_t operand = address >> BOAROS_PAGE_SHIFT;
-            __asm__ volatile("tlbi vae1, %0" :: "r"(operand) : "memory");
+            __asm__ volatile("tlbi vae1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(operand) : "memory");
         }
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
@@ -392,20 +400,20 @@ int arch_mmu_new_translation_needs_sync(void)
     return 1;
 }
 
-static void check_local_sync_targets(uint32_t targets)
+static void check_sync_targets(uint32_t targets)
 {
-    if (targets & ~UINT32_C(1)) __builtin_trap();
+    if (targets & ~((UINT32_C(1) << BOAROS_MAX_CPUS) - 1)) __builtin_trap();
 }
 
 void arch_mmu_sync_instruction_cpus(uint32_t targets)
 {
-    check_local_sync_targets(targets);
+    check_sync_targets(targets);
     arch_mmu_sync_instructions();
 }
 
 void arch_mmu_sync_user(uint32_t targets, uint64_t address, uint64_t size, int instructions)
 {
-    check_local_sync_targets(targets);
+    check_sync_targets(targets);
     aarch64_user_sync_translations(address, size);
     if (instructions) arch_mmu_sync_instructions();
 }
@@ -1402,7 +1410,11 @@ void arch_mmu_sync_instructions(void)
     if (cache_type() & (UINT64_C(1) << 29)) /* DIC */
         __asm__ volatile("dsb ish\n\tisb" ::: "memory");
     else
+#if BOAROS_MAX_CPUS > 1
+        __asm__ volatile("dsb ish\n\tic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+#else
         __asm__ volatile("dsb ish\n\tic iallu\n\tdsb ish\n\tisb" ::: "memory");
+#endif
 }
 
 void aarch64_user_sync_code(void *alias, size_t size)

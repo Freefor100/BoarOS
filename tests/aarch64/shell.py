@@ -53,18 +53,20 @@ def add_rng_probe(image, probe, directory):
     mode.unlink()
 
 
-def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe):
+def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus):
     machine = "virt,gic-version=2"
     if entry_level == 2:
         machine += ",virtualization=on"
     label = f"el{entry_level}-{memory}M"
+    if cpus > 1:
+        label += f"-{cpus}cpu"
     image = directory / f"{label}.img"
     log = directory / f"{label}.log"
     shutil.copyfile(disk, image)
     if rng_probe:
         add_rng_probe(image, rng_probe, directory)
     command = [
-        qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", "1",
+        qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", str(cpus),
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
         "-serial", "stdio", "-monitor", "none", "-no-reboot",
         "-global", "virtio-mmio.force-legacy=off",
@@ -96,6 +98,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe):
                     if not chunk:
                         raise RuntimeError(f"QEMU exited waiting for {pattern!r}")
                     output.extend(chunk)
+                    if re.search(rb"AArch64 (?:boot (?:failed|exception)|(?:root|SMP) [^\r\n]*failed)", output):
+                        raise RuntimeError(f"guest error waiting for {pattern!r}")
                 cursor += match.end()
 
             def send(line):
@@ -104,6 +108,9 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe):
 
             try:
                 expect(f"BoarOS: AArch64 QEMU virt, entry EL{entry_level}".encode())
+                if cpus > 1:
+                    expect(f"AArch64 SMP online={cpus}\r\n".encode())
+                    expect(rb"AArch64 SMP remote workers, wakeups and translation replacement passed")
                 expect(rb"AArch64 ext4 root mounted and PID 1 started")
                 expect(rb"Please press Enter to activate this console\.")
                 send(b"")
@@ -127,6 +134,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe):
                     expect(rb"\n" + hashlib.sha256(PAYLOAD).hexdigest().encode() + rb"  /net-proof\r+\n")
                     expect(rb"/ # ")
                 send(b"poweroff -f")
+                if cpus > 1:
+                    expect(rb"AArch64 secondary CPUs parked")
                 expect(rb"AArch64 root and device owners released")
                 if guest.wait(timeout=5):
                     raise RuntimeError("QEMU poweroff failed")
@@ -167,6 +176,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe):
     checks = "BusyBox, procfs, root persistence and poweroff"
     if rng_probe:
         checks += ", VirtIO net and RNG"
+    if cpus > 1:
+        checks += ", remote workers, address invalidation and CPU teardown"
     print(f"AArch64 {label}: {checks} PASS")
 
 
@@ -176,11 +187,13 @@ def main():
     parser.add_argument("--disk", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--rng-probe", type=Path)
+    parser.add_argument("--smp-check", action="store_true")
     args = parser.parse_args()
     directory = args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
     directory.mkdir(exist_ok=True)
-    for memory, entry_level in ((512, 1), (1024, 2)):
-        verify(args.qemu, args.kernel, args.disk, memory, entry_level, directory, args.rng_probe)
+    profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else ((512, 1, 1), (1024, 2, 1))
+    for memory, entry_level, cpus in profiles:
+        verify(args.qemu, args.kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus)
 
 
 if __name__ == "__main__":

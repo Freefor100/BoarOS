@@ -16,6 +16,7 @@ SECTIONS
     . = 0x40000000 + AARCH64_TEXT_OFFSET;
     __image_phys_start = .;
     .boot : { KEEP(*(.text.boot)) } :boot
+    PROVIDE(__secondary_entry_high = aarch64_secondary_entry + AARCH64_KERNEL_BASE);
     .boot_tables ALIGN(4096) (NOLOAD) : {
         KEEP(*(.boot.tables))
     } :NONE

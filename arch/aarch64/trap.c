@@ -22,13 +22,20 @@ void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user)
 {
     struct kernel_cpu_account_scope accounting __attribute__((cleanup(kernel_cpu_account_trap_end)));
     kernel_cpu_account_trap_begin(&accounting, 0, 1);
+#if BOAROS_MAX_CPUS > 1
+    const int boot_cpu = kernel_cpu_current()->logical_id == 0;
+#else
+    const int boot_cpu = 1;
+#endif
     if (elapsed) {
-        kernel_tick_advance(elapsed);
-        kernel_time_update_coarse();
+        if (boot_cpu) {
+            kernel_tick_advance(elapsed);
+            kernel_time_update_coarse();
+            kernel_console_poll_input();
+        }
         kernel_scheduler_charge_ticks(elapsed, from_user);
-        kernel_console_poll_input();
     }
-    if (kernel_scheduler_expire_deadlines(now) || kernel_scheduler_on_tick(elapsed))
+    if ((boot_cpu && kernel_scheduler_expire_deadlines(now)) || kernel_scheduler_on_tick(elapsed))
         __builtin_trap();
 }
 

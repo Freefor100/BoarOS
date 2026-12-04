@@ -1,4 +1,6 @@
 #include <arch/context.h>
+#include <arch/aarch64/psci.h>
+#include <arch/aarch64/smp.h>
 #include <arch/elf.h>
 #include <arch/mmu.h>
 #include <arch/platform_io.h>
@@ -37,6 +39,9 @@
 #include "init-config.h"
 
 extern unsigned char __boot_stack_bottom[], __boot_stack_top[];
+#ifdef BOAROS_AARCH64_SMP_TEST
+int aarch64_test_smp(struct physical_page_allocator *, uint32_t frequency);
+#endif
 
 static struct {
     struct kernel_heap heap;
@@ -73,12 +78,9 @@ static _Noreturn void finish_machine(enum kernel_reboot_action action)
 {
     (void)arch_interrupt_save();
     if (action != KERNEL_REBOOT_HALT) {
-        /* QEMU virt uses HVC without virtualization and SMC with EL2 enabled. */
-        register uint64_t function __asm__("x0") =
-            action == KERNEL_REBOOT_RESTART ? UINT64_C(0x84000009) : UINT64_C(0x84000008);
-        if (root.entry_level == 2) __asm__ volatile("smc #0" : "+r"(function) :: "memory");
-        else __asm__ volatile("hvc #0" : "+r"(function) :: "memory");
-        log_status("AArch64 firmware shutdown returned ", function);
+        uint32_t function = action == KERNEL_REBOOT_RESTART ? AARCH64_PSCI_SYSTEM_RESET : AARCH64_PSCI_SYSTEM_OFF;
+        int64_t result = aarch64_psci_call(root.entry_level, function, 0, 0, 0);
+        log_status("AArch64 firmware shutdown returned ", (uint64_t)result);
     }
     for (;;) arch_cpu_wait();
 }
@@ -203,6 +205,15 @@ static void root_service(void *boot_info)
     arch_interrupt_restore(irq);
     kernel_reboot_enable();
 
+#ifdef BOAROS_AARCH64_SMP_TEST
+    int test_result = aarch64_test_smp(root.heap.page_allocator, root.frequency);
+    if (test_result) {
+        log_status("AArch64 SMP worker test failed, status=", test_result);
+        finish_machine(KERNEL_REBOOT_HALT);
+    }
+    aarch64_virt_puts("AArch64 SMP remote workers, wakeups and translation replacement passed\n");
+#endif
+
     int error = 0;
     if (kernel_block_register(&root.device.block, KERNEL_BLOCK_DEVICE_NUMBER(0)) ||
         !virtio_block_enable_irq(&root.device, root.block_irq)) error = -KERNEL_EIO;
@@ -238,6 +249,13 @@ static void root_service(void *boot_info)
         if (stopping && !pending && !deferred) {
             int cleanup = release_root();
             if (!cleanup) {
+#if BOAROS_MAX_CPUS > 1
+                int stopped = aarch64_smp_stop();
+                if (stopped) {
+                    log_status("AArch64 SMP stop failed, status=", stopped);
+                    finish_machine(KERNEL_REBOOT_HALT);
+                }
+#endif
                 aarch64_virt_puts("AArch64 root and device owners released\n");
                 finish_machine(action);
             }
@@ -262,6 +280,10 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     int rtc = arch_rtc_read_ns(&realtime);
     if (kernel_time_init(frequency, rtc ? NULL : &realtime) ||
         kernel_scheduler_init(allocator, (uintptr_t)__boot_stack_bottom, (uintptr_t)__boot_stack_top)) return 1;
+#if BOAROS_MAX_CPUS > 1
+    int smp = aarch64_smp_start(frequency, entry_level);
+    if (smp) return 0x100 + smp;
+#endif
     enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
         frequency, &root.block_irq);
     if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {

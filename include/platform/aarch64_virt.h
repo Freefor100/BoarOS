@@ -20,6 +20,12 @@ struct physical_page_allocator;
 void aarch64_virt_console_init(void);
 void aarch64_virt_puts(const char *message);
 void aarch64_virt_irq_init(void);
+#if BOAROS_MAX_CPUS > 1
+void aarch64_virt_local_irq_init(void);
+void aarch64_virt_local_irq_stop(void);
+unsigned aarch64_virt_local_timer_interrupts(void);
+void aarch64_virt_send_ipi(unsigned logical);
+#endif
 void aarch64_virt_handle_irq(int from_user);
 int aarch64_virt_register_spi(uint32_t source, int edge, void (*handler)(void *), void *owner);
 void aarch64_virt_unregister_spi(uint32_t source, void *owner);

@@ -2,13 +2,18 @@ AARCH64_CROSS_COMPILE ?= aarch64-linux-gnu-
 AARCH64_CC := $(AARCH64_CROSS_COMPILE)gcc
 AARCH64_OBJCOPY := $(AARCH64_CROSS_COMPILE)objcopy
 AARCH64_LD := $(AARCH64_CROSS_COMPILE)ld
-AARCH64_BUILD ?= build/aarch64
+AARCH64_CPUS ?= 1
+ifneq ($(filter $(AARCH64_CPUS),1 2 4 8),$(AARCH64_CPUS))
+$(error AARCH64_CPUS must be 1, 2, 4 or 8)
+endif
+AARCH64_BUILD ?= build/aarch64$(if $(filter-out 1,$(AARCH64_CPUS)),-smp$(AARCH64_CPUS))
 AARCH64_USER_TEST ?= 0
 AARCH64_SCHED_TEST ?= 0
 AARCH64_BLOCK_TEST ?= 0
+AARCH64_SMP_TEST ?= 0
 QEMU_AARCH64 ?= qemu-system-aarch64
 
-AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 -DBOAROS_MAX_CPUS=1
+AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 -DBOAROS_MAX_CPUS=$(AARCH64_CPUS)
 AARCH64_ARCH_FLAGS := -march=armv8-a -mgeneral-regs-only -mno-outline-atomics -mstrict-align
 AARCH64_CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
     -ffunction-sections -fdata-sections -fstack-usage -Wall -Wextra -Werror
@@ -17,6 +22,19 @@ AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/context.c
     kernel/dtb.c kernel/boot_memory.c kernel/physical_page.c $(CPU_C_SOURCES) lib/string.c
 AARCH64_OBJECTS := $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SOURCES:.c=.o) arch/aarch64/boot.o \
     arch/aarch64/user.o arch/aarch64/context_switch.o)
+ifneq ($(AARCH64_CPUS),1)
+ifneq ($(filter 1,$(AARCH64_USER_TEST) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
+$(error The AArch64 user, scheduler and block probes require AARCH64_CPUS=1)
+endif
+AARCH64_OBJECTS += $(AARCH64_BUILD)/arch/aarch64/smp.o
+endif
+ifeq ($(AARCH64_SMP_TEST),1)
+ifeq ($(AARCH64_CPUS),1)
+$(error AARCH64_SMP_TEST requires multiple CPUs)
+endif
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SMP_TEST=1
+AARCH64_OBJECTS += $(AARCH64_BUILD)/tests/aarch64/smp.o
+endif
 ifeq ($(AARCH64_USER_TEST),1)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_USER_TEST=1
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,tests/aarch64/user.o tests/aarch64/user_blob.o \
@@ -99,7 +117,7 @@ $(AARCH64_BUILD)/Image: $(AARCH64_BUILD)/kernel.elf
 kernel-aarch64: $(AARCH64_BUILD)/Image
 
 run-aarch64: $(AARCH64_BUILD)/Image
-	$(QEMU_AARCH64) -machine virt,gic-version=2 -cpu cortex-a57 -smp 1 -m $(QEMU_MEMORY) \
+	$(QEMU_AARCH64) -machine virt,gic-version=2 -cpu cortex-a57 -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
 	    -kernel $< -nographic -no-reboot -nic none
 
 -include $(AARCH64_OBJECTS:.o=.d)

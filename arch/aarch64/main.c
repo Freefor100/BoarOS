@@ -1,5 +1,6 @@
 #include <arch/context.h>
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/smp.h>
 #include <kernel/boot_memory.h>
 #include <kernel/console.h>
 #include <kernel/cpu.h>
@@ -65,6 +66,17 @@ static void *boot_page_access(uint64_t address)
     return aarch64_direct_pointer(address);
 }
 
+void aarch64_enable_user_features(void)
+{
+    uint64_t access;
+    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(access));
+    access |= UINT64_C(3) << 20;
+    __asm__ volatile("msr cpacr_el1, %0\n\tisb" :: "r"(access) : "memory");
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
+    access |= 1U; /* EL0PCTEN allows the vDSO to read the physical counter. */
+    __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(access) : "memory");
+}
+
 _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 {
     aarch64_virt_console_init();
@@ -74,6 +86,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 
     uint64_t affinity, timer_frequency;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(affinity));
+    affinity &= AARCH64_MPIDR_AFFINITY;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timer_frequency));
 #if defined(BOAROS_AARCH64_SCHEDULER)
     kernel_cpu_boot_initialize(affinity);
@@ -86,6 +99,9 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     const void *dtb = aarch64_direct_pointer(dtb_address);
     enum dtb_status dtb_status = dtb_read_boot_info(dtb, &boot_info);
     if (dtb_status != DTB_STATUS_OK) boot_fail("device tree", dtb_status);
+#if BOAROS_MAX_CPUS > 1
+    if (aarch64_smp_discover(dtb)) boot_fail("CPU topology", 0);
+#endif
     enum boot_memory_status memory_status = boot_memory_build(&boot_info,
         aarch64_direct_physical(__kernel_image_start), aarch64_direct_physical(__kernel_end),
         dtb_address, &boot_layout);
@@ -109,14 +125,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 
     aarch64_virt_irq_init();
     if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("physical timer interrupt", 0);
-    uint64_t coprocessor_access;
-    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(coprocessor_access));
-    coprocessor_access |= UINT64_C(3) << 20;
-    __asm__ volatile("msr cpacr_el1, %0\n\tisb" :: "r"(coprocessor_access) : "memory");
-    uint64_t counter_access;
-    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(counter_access));
-    counter_access |= 1U; /* EL0PCTEN allows the vDSO to read the physical counter. */
-    __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(counter_access) : "memory");
+    aarch64_enable_user_features();
 
     aarch64_virt_puts("AArch64 boot memory ready: MMU on, counter Hz=");
     print_hex(timer_frequency);

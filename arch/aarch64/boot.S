@@ -1,3 +1,24 @@
+#if BOAROS_MAX_CPUS > 1
+#include <arch/aarch64/smp_boot.h>
+#endif
+
+    .macro lower_to_el1 continuation
+    mov     x1, #(1 << 31)           // HCR_EL2.RW: EL1 uses AArch64
+    msr     hcr_el2, x1
+    msr     cntvoff_el2, xzr
+    mov     x1, #3                   // allow EL1 physical counter and timer
+    msr     cnthctl_el2, x1
+    mov     x1, #0x33ff              // No EL2 trap for EL1/EL0 FP or SIMD use
+    msr     cptr_el2, x1
+    ldr     x1, =0x30d00800          // SCTLR_EL1 RES1 bits, MMU and caches off
+    msr     sctlr_el1, x1
+    adr     x1, \continuation
+    msr     elr_el2, x1
+    mov     x1, #0x3c5              // EL1h with all exception masks set
+    msr     spsr_el2, x1
+    eret
+    .endm
+
     .section .text.boot, "ax", %progbits
     .global _start
     .type _start, %function
@@ -23,20 +44,7 @@ _start:
     b       .Lhalt
 
 .Lfrom_el2:
-    mov     x1, #(1 << 31)           // HCR_EL2.RW: EL1 uses AArch64
-    msr     hcr_el2, x1
-    msr     cntvoff_el2, xzr
-    mov     x1, #3                   // allow EL1 physical counter and timer
-    msr     cnthctl_el2, x1
-    mov     x1, #0x33ff              // No EL2 trap for EL1/EL0 FP or SIMD use
-    msr     cptr_el2, x1
-    ldr     x1, =0x30d00800          // SCTLR_EL1 RES1 bits, MMU and caches off
-    msr     sctlr_el1, x1
-    adr     x1, .Lel1
-    msr     elr_el2, x1
-    mov     x1, #0x3c5              // EL1h with all exception masks set
-    msr     spsr_el2, x1
-    eret
+    lower_to_el1 .Lel1
 
 .Lel1:
     msr     spsel, #1
@@ -64,6 +72,12 @@ _start:
     cmp     x3, x5
     b.lo    .Lmap_boot_ram
 
+    bl      .Lenable_boot_mmu
+    ldr     x1, =.Lkernel_high
+    br      x1
+    .size _start, . - _start
+
+.Lenable_boot_mmu:
     mrs     x2, id_aa64mmfr0_el1
     and     x2, x2, #15
     cmp     x2, #5                  // Descriptors use at most 48-bit PA
@@ -88,12 +102,34 @@ _start:
     orr     x2, x2, #(1 << 12)      // I
     msr     sctlr_el1, x2
     isb
-    ldr     x1, =.Lkernel_high
-    br      x1
+    ret
 .Lhalt:
     wfi
     b       .Lhalt
-    .size _start, . - _start
+
+#if BOAROS_MAX_CPUS > 1
+    .balign 16
+    .global aarch64_secondary_entry
+    .type aarch64_secondary_entry, %function
+aarch64_secondary_entry:
+    // PSCI supplies the physical boot descriptor in x0.
+    msr     daifset, #15
+    mrs     x1, CurrentEL
+    cmp     x1, #(2 << 2)
+    b.eq    .Lsecondary_el2
+    cmp     x1, #(1 << 2)
+    b.ne    .Lhalt
+    b       .Lsecondary_el1
+.Lsecondary_el2:
+    lower_to_el1 .Lsecondary_el1
+.Lsecondary_el1:
+    msr     spsel, #1
+    adrp    x1, .Lboot_root
+    bl      .Lenable_boot_mmu
+    ldr     x1, =.Lsecondary_high
+    br      x1
+    .size aarch64_secondary_entry, . - aarch64_secondary_entry
+#endif
     .ltorg
 
     .section .boot.tables, "aw", %nobits
@@ -121,6 +157,28 @@ _start:
     mov     x1, x4
     bl      aarch64_kernel_main
     brk     #0
+
+#if BOAROS_MAX_CPUS > 1
+.Lsecondary_high:
+    orr     x0, x0, #0xffffff8000000000
+    ldr     x1, [x0, #AARCH64_SMP_STACK_HIGH]
+    mov     sp, x1
+    ldr     x1, [x0, #AARCH64_SMP_CPU]
+    msr     tpidr_el1, x1
+    ldp     x1, x2, [x0, #AARCH64_SMP_KERNEL_ROOT]
+    dsb     ishst
+    msr     ttbr1_el1, x1
+    msr     ttbr0_el1, x2
+    isb
+    tlbi    vmalle1
+    dsb     ish
+    isb
+    adr     x1, .Lvectors
+    msr     vbar_el1, x1
+    isb
+    bl      aarch64_secondary_main
+    brk     #0
+#endif
 
     .balign 2048
 .Lvectors:
