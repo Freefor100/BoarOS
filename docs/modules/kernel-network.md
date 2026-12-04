@@ -20,7 +20,7 @@ BoarOS 的网络子系统基于 `lwIP`（`STABLE-2_2_1_RELEASE`，`NO_SYS=1`）�
 
 | 地址族 | 套接字类型与核心能力 |
 | :--- | :--- |
-| **`AF_INET`（IPv4）** | `SOCK_STREAM`（TCP）、`SOCK_DGRAM`（用户数据报协议，User Datagram Protocol，UDP）、`SOCK_RAW`（`IPPROTO_ICMP` 原始报文，需 `CAP_NET_RAW`）。支持广播控制（`SO_BROADCAST`）、设备绑定（`SO_BINDTODEVICE`）、IGMPv2 任意源组播（`IP_ADD_MEMBERSHIP` / `MCAST_JOIN_GROUP`，每套接字上限 20 组）与 IPv4 分片重组 |
+| **`AF_INET`（IPv4）** | `SOCK_STREAM`（TCP）、`SOCK_DGRAM`（用户数据报协议，User Datagram Protocol，UDP）、`SOCK_RAW`（`IPPROTO_ICMP` 和 `IPPROTO_IGMP` 原始报文，需 `CAP_NET_RAW`）。支持广播控制（`SO_BROADCAST`）、设备绑定（`SO_BINDTODEVICE`）、IPv4 任意源组播（`IP_ADD_MEMBERSHIP` / `MCAST_JOIN_GROUP`，每套接字默认上限 20 组）与 IPv4 分片重组 |
 | **`AF_INET6`（IPv6）** | `SOCK_STREAM`（TCP）、`SOCK_DGRAM`（UDP）、双栈通配监听与 `IPV6_V6ONLY`；支持链路本地地址、静态 IPv6（2 槽）、无状态地址自动配置（SLAAC）、默认路由与 MLDv1 组播（每套接字上限 32 组，全局上限 48 组以保留邻居发现槽位） |
 | **`AF_UNIX`（本地域）** | `SOCK_STREAM`、`SOCK_DGRAM`、`SOCK_SEQPACKET`；支持路径名绑定与抽象命名空间（允许含零字节，64 桶散列）、对端凭据（`SO_PEERCRED`/`SO_PASSCRED`）以及经辅助数据传递文件描述符（`SCM_RIGHTS`，内置标记-清除环路垃圾回收器防止相互持有引发泄漏） |
 | **`AF_PACKET`（链路层）** | `SOCK_RAW`（含以太网头）与 `SOCK_DGRAM`（剥离或自动构造以太网头），支持 `ETH_P_ALL` 抓包、套接字过滤与 **`TPACKET_V3`** 共享内存接收环（单环上限 64 MiB） |
@@ -43,6 +43,10 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 | `shutdown(210)` | 互联网和本地域套接字的读、写、读写关闭。`AF_PACKET`、`AF_NETLINK` 返回 `EOPNOTSUPP`。 |
 | `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 支持 `MSG_WAITALL` 及其与 `MSG_PEEK` 的组合。 |
 | `recvmmsg(243)`、`sendmmsg(269)` | 整批共用打开文件描述引用，逐条导入、处理与回写长度。接收支持 `MSG_WAITFORONE` 和超时回写。发送每批最多提交 1024 条。 |
+
+IPv4 组播使用因特网组管理协议（Internet Group Management Protocol，IGMP）。`/proc/sys/net/ipv4/igmp_max_memberships` 按网络命名空间设置每个套接字可加入的组数，`igmp_max_msf` 限制 `IP_MSFILTER` 写入的本地收包过滤地址数。接口通过 `conf/<接口名>/force_igmp_version` 选择 IGMP 版本，也可以用 `conf/all/force_igmp_version` 设置整个网络命名空间的策略。当前支持 IGMPv1/v2 报告，未接入 IGMPv3 报告。发送 IGMP 原始报文时，`setsockopt(fd, IPPROTO_IP, IP_OPTIONS, {0x94, 0x04, 0x00, 0x00}, 4)` 为 IPv4 头加入路由器提醒选项（Router Alert），以便路由器识别并检查该报文。
+
+用户数据报协议控制块与实际加入的 IGMP 组按需从内核堆取得，各自最多同时保留 8192 个。接口固有的全主机组随接口创建和释放。`/sys/class/net/<接口名>/address` 与 `mtu` 显示当前网络命名空间中接口的硬件地址和最大传输单元（Maximum Transmission Unit，MTU）。接口移走或删除后，旧属性句柄不会转到新接口。
 
 套接字描述符同样接入 `read/write`、向量输入输出、`poll`、`pselect6`、`epoll`、异步信号通知和 `ioctl`。设备配置支持查询和修改接口地址、掩码、状态、最大传输单元，以及管理 IPv4 默认网关。普通文件可通过 `sendfile` 发送到流式套接字，管道可通过 `splice` 与支持的流式套接字传输。链路层接收环通过 `mmap` 交给应用。`io_uring` 支持套接字创建、监听、绑定、连接、接收连接、关闭方向和单次收发，也支持独立网卡队列上的接收零拷贝。
 

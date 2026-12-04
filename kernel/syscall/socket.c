@@ -40,6 +40,7 @@
 #define LINUX_IPPROTO_TCP 6
 #define LINUX_IPPROTO_UDP 17
 #define LINUX_IPPROTO_ICMP 1
+#define LINUX_IPPROTO_IGMP 2
 #define LINUX_IPPROTO_MAX 263
 #define LINUX_SOCKADDR_STORAGE_SIZE 128
 #define LINUX_SOCKADDR_UN_SIZE 110
@@ -444,6 +445,25 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
         name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL : name == 14 ? KERNEL_SOCKET_IPV4_MTU :
         name == 34 ? KERNEL_SOCKET_IPV4_MULTICAST_LOOP :
         name == 49 ? KERNEL_SOCKET_IPV4_MULTICAST_ALL : KERNEL_SOCKET_MULTICAST_TTL;
+    if (name == 4 && !get) { /* IP_OPTIONS */
+        uint8_t option[4];
+        if (length==0) return kernel_socket_ipv4_router_alert(socket,0);
+        if (length!=sizeof(option)) return -KERNEL_ENOPROTOOPT;
+        if (kernel_copy_from_user(mm,option,request->arguments[3],sizeof(option),&copied)!=KERNEL_UACCESS_STATUS_OK ||
+            copied!=sizeof(option)) return -KERNEL_EFAULT;
+        if (option[0]!=0x94 || option[1]!=4 || option[2] || option[3]) return -KERNEL_ENOPROTOOPT;
+        return kernel_socket_ipv4_router_alert(socket,1);
+    }
+    if (name == 41) { /* IP_MSFILTER */
+        struct { uint32_t group,address,mode,count; } filter;
+        if (get) return -KERNEL_ENOPROTOOPT;
+        if (length<(int32_t)sizeof(filter)) return -KERNEL_EINVAL;
+        if (kernel_copy_from_user(mm,&filter,request->arguments[3],sizeof(filter),&copied)!=KERNEL_UACCESS_STATUS_OK ||
+            copied!=sizeof(filter)) return -KERNEL_EFAULT;
+        if (filter.count>((unsigned)length-sizeof(filter))/sizeof(uint32_t)) return -KERNEL_EINVAL;
+        return kernel_socket_ipv4_source_filter(socket,filter.group,filter.address,filter.mode,filter.count,
+            mm,request->arguments[3]+sizeof(filter));
+    }
     if (name == 35 || name == 36 || name == 42 || name == 45) {
         int family=kernel_socket_family(socket);
         if (get || (family!=LINUX_AF_INET && family!=LINUX_AF_INET6)) return -KERNEL_ENOPROTOOPT;
@@ -670,8 +690,8 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     }
     if (level == LINUX_SOL_SOCKET && name == 25)
         return device_sockopt(socket, mm, request, get, length);
-    if (level == 0 && (name == 2 || name == 3 || name == 8 || (name >= 10 && name <= 12) ||
-            name == 14 || (name >= 32 && name <= 36) || name == 42 || name == 45 || name == 49))
+    if (level == 0 && ((name >= 2 && name <= 4) || name == 8 || (name >= 10 && name <= 12) ||
+            name == 14 || (name >= 32 && name <= 36) || name == 41 || name == 42 || name == 45 || name == 49))
         return ipv4_sockopt(socket, mm, request, get, length);
     if(level==LINUX_SOL_SOCKET && (name==26 || name==27 || name==44 || name==50)) {
         /* Classic-program import/export holds separate heap/program owners
@@ -771,7 +791,8 @@ static int socket_creation_error(int family, int type, int protocol)
         return -KERNEL_EPROTONOSUPPORT;
     }
     if (family == LINUX_AF_INET && base_type == LINUX_SOCK_RAW) {
-        if (protocol != LINUX_IPPROTO_ICMP) return -KERNEL_EPROTONOSUPPORT;
+        if (protocol != LINUX_IPPROTO_ICMP && protocol != LINUX_IPPROTO_IGMP)
+            return -KERNEL_EPROTONOSUPPORT;
         return kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_NET_RAW) ?
             0 : -KERNEL_EPERM;
     }

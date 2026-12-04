@@ -833,6 +833,7 @@ static int network_start(struct kernel_network **owner, struct kernel_heap *heap
     }
     *owner = n;
     kernel_wait_queue_init(&n->progress);
+    boaros_lwip_object_bind_heap(heap);
     struct kernel_socket_protocol_scope saved; kernel_socket_protocol_enter(&saved);
     kernel_socket_network_initialize();
     if (device || igb) {

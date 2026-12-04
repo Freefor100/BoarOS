@@ -240,13 +240,22 @@ memp_init(void)
 #endif /* MEMP_OVERFLOW_CHECK >= 2 */
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
   STATS_STORE(memp[MEMP_TCP_PCB]->avail, BOAROS_LWIP_TCP_PCB_LIMIT);
+  STATS_STORE(memp[MEMP_UDP_PCB]->avail, BOAROS_LWIP_UDP_PCB_LIMIT);
+  STATS_STORE(memp[MEMP_IGMP_GROUP]->avail, BOAROS_LWIP_IGMP_GROUP_LIMIT);
 #endif
 }
 
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
-_Static_assert(MEMP_STATS && BOAROS_LWIP_TCP_PCB_LIMIT <= UINT16_MAX,
-               "TCP PCB quota must fit the pool counters");
-static unsigned tcp_pcb_pending;
+_Static_assert(MEMP_STATS && BOAROS_LWIP_TCP_PCB_LIMIT <= UINT16_MAX &&
+               BOAROS_LWIP_UDP_PCB_LIMIT <= UINT16_MAX &&
+               BOAROS_LWIP_IGMP_GROUP_LIMIT <= UINT16_MAX,
+               "protocol object quotas must fit the pool counters");
+static const uint16_t object_limits[MEMP_MAX] = {
+  [MEMP_TCP_PCB] = BOAROS_LWIP_TCP_PCB_LIMIT,
+  [MEMP_UDP_PCB] = BOAROS_LWIP_UDP_PCB_LIMIT,
+  [MEMP_IGMP_GROUP] = BOAROS_LWIP_IGMP_GROUP_LIMIT
+};
+static unsigned object_pending[MEMP_MAX];
 
 #ifdef BOAROS_LWIP_SHARED_MEMORY
 #define MEMP_POOL_PROTECT(pool, level) ((level) = boaros_lwip_pool_lock((pool)))
@@ -257,43 +266,44 @@ static unsigned tcp_pcb_pending;
 #endif
 
 static struct memp *
-tcp_pcb_allocate(void)
+protocol_object_allocate(memp_t type)
 {
+  const struct memp_desc *pool = memp_pools[type];
   SYS_ARCH_DECL_PROTECT(level);
-  MEMP_POOL_PROTECT(MEMP_TCP_PCB, level);
-  if (MEMP_STATS_GET(used, MEMP_TCP_PCB) + tcp_pcb_pending >= BOAROS_LWIP_TCP_PCB_LIMIT) {
-    STATS_INC(memp[MEMP_TCP_PCB]->err);
-    MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
+  MEMP_POOL_PROTECT(type, level);
+  if (MEMP_STATS_GET(used, type) + object_pending[type] >= object_limits[type]) {
+    STATS_INC(memp[type]->err);
+    MEMP_POOL_UNPROTECT(type, level);
     return NULL;
   }
-  /* Hold the quota without holding the shared lwIP memory lock in the
-   * backing heap. Concurrent protocol owners must count pending attempts. */
-  ++tcp_pcb_pending;
-  MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
-  struct memp *storage = boaros_lwip_tcp_pcb_allocate(
-    MEMP_SIZE + MEMP_ALIGN_SIZE(sizeof(struct tcp_pcb)));
-  MEMP_POOL_PROTECT(MEMP_TCP_PCB, level);
-  --tcp_pcb_pending;
+  ++object_pending[type];
+  MEMP_POOL_UNPROTECT(type, level);
+
+  /* Allocation can take the kernel heap lock. Charge the in-flight attempt
+   * before leaving the pool lock so independent protocol owners share the quota. */
+  struct memp *storage = boaros_lwip_object_allocate(MEMP_SIZE + MEMP_ALIGN_SIZE(pool->size));
+  MEMP_POOL_PROTECT(type, level);
+  --object_pending[type];
   if (storage) {
-    mem_size_t used = MEMP_STATS_GET(used, MEMP_TCP_PCB) + 1U;
-    STATS_STORE(memp[MEMP_TCP_PCB]->used, used);
-    if (used > MEMP_STATS_GET(max, MEMP_TCP_PCB))
-      STATS_STORE(memp[MEMP_TCP_PCB]->max, used);
+    mem_size_t used = MEMP_STATS_GET(used, type) + 1U;
+    STATS_STORE(memp[type]->used, used);
+    if (used > MEMP_STATS_GET(max, type))
+      STATS_STORE(memp[type]->max, used);
   } else {
-    STATS_INC(memp[MEMP_TCP_PCB]->err);
+    STATS_INC(memp[type]->err);
   }
-  MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
+  MEMP_POOL_UNPROTECT(type, level);
   return storage;
 }
 
 static void
-tcp_pcb_release(struct memp *storage)
+protocol_object_release(memp_t type, struct memp *storage)
 {
   SYS_ARCH_DECL_PROTECT(level);
-  boaros_lwip_tcp_pcb_release(storage);
-  MEMP_POOL_PROTECT(MEMP_TCP_PCB, level);
-  MEMP_STATS_DEC(used, MEMP_TCP_PCB);
-  MEMP_POOL_UNPROTECT(MEMP_TCP_PCB, level);
+  boaros_lwip_object_release(storage);
+  MEMP_POOL_PROTECT(type, level);
+  MEMP_STATS_DEC(used, type);
+  MEMP_POOL_UNPROTECT(type, level);
 }
 #endif
 
@@ -413,8 +423,8 @@ memp_malloc_fn(memp_t type, const char *file, const int line)
   LWIP_ERROR("memp_malloc: type < MEMP_MAX", (type < MEMP_MAX), return NULL;);
 
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
-  if (type == MEMP_TCP_PCB) {
-    struct memp *storage = tcp_pcb_allocate();
+  if (object_limits[type]) {
+    struct memp *storage = protocol_object_allocate(type);
     if (!storage) return NULL;
 #if MEMP_OVERFLOW_CHECK
     storage->file = file;
@@ -518,12 +528,12 @@ memp_free(memp_t type, void *mem)
   }
 
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
-  if (type == MEMP_TCP_PCB) {
+  if (object_limits[type]) {
     struct memp *storage = (struct memp *)((u8_t *)mem - MEMP_SIZE);
 #if MEMP_OVERFLOW_CHECK
     memp_overflow_check_element(storage, memp_pools[type]);
 #endif
-    tcp_pcb_release(storage);
+    protocol_object_release(type, storage);
     return;
   }
 #endif

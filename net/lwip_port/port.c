@@ -438,15 +438,15 @@ void boaros_lwip_capacity_available(int pool)
 
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 /* File tables and the network share the root heap. It outlives detached
- * TCP endpoints and the owners draining them during network shutdown. */
-static struct kernel_heap *tcp_pcb_heap;
+ * protocol objects and the owners draining them during network shutdown. */
+static struct kernel_heap *protocol_object_heap;
 #endif
 
-void boaros_lwip_tcp_pcb_bind_heap(struct kernel_heap *heap)
+void boaros_lwip_object_bind_heap(struct kernel_heap *heap)
 {
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    struct kernel_heap *bound = __atomic_load_n(&tcp_pcb_heap, __ATOMIC_ACQUIRE);
-    if (!bound && __atomic_compare_exchange_n(&tcp_pcb_heap, &bound, heap, 0,
+    struct kernel_heap *bound = __atomic_load_n(&protocol_object_heap, __ATOMIC_ACQUIRE);
+    if (!bound && __atomic_compare_exchange_n(&protocol_object_heap, &bound, heap, 0,
             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     if (bound != heap) __builtin_trap();
 #else
@@ -454,10 +454,10 @@ void boaros_lwip_tcp_pcb_bind_heap(struct kernel_heap *heap)
 #endif
 }
 
-void *boaros_lwip_tcp_pcb_allocate(size_t size)
+void *boaros_lwip_object_allocate(size_t size)
 {
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    struct kernel_heap *heap = __atomic_load_n(&tcp_pcb_heap, __ATOMIC_ACQUIRE);
+    struct kernel_heap *heap = __atomic_load_n(&protocol_object_heap, __ATOMIC_ACQUIRE);
     void *allocation;
     if (!heap) return NULL;
     enum kernel_heap_status status = kernel_heap_allocate_nosleep(heap, size, &allocation);
@@ -469,10 +469,10 @@ void *boaros_lwip_tcp_pcb_allocate(size_t size)
 #endif
 }
 
-void boaros_lwip_tcp_pcb_release(void *allocation)
+void boaros_lwip_object_release(void *allocation)
 {
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    kernel_heap_release(__atomic_load_n(&tcp_pcb_heap, __ATOMIC_ACQUIRE), allocation);
+    kernel_heap_release(__atomic_load_n(&protocol_object_heap, __ATOMIC_ACQUIRE), allocation);
 #else
     free(allocation);
 #endif

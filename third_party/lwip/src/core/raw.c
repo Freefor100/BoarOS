@@ -465,6 +465,10 @@ raw_sendto_if_src(struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
     return err;
   }
 
+#if IP_OPTIONS_SEND
+  int router_alert = IP_IS_V4(dst_ip) && (pcb->flags & RAW_FLAGS_ROUTER_ALERT);
+  if (router_alert) header_size += 4;
+#endif
   /* packet too large to add an IP header without causing an overflow? */
   if ((u16_t)(p->tot_len + header_size) < p->tot_len) {
     return ERR_MEM;
@@ -533,6 +537,13 @@ raw_sendto_if_src(struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_ip,
 #endif /* LWIP_MULTICAST_TX_OPTIONS */
 
   NETIF_SET_HINTS(netif, &pcb->netif_hints);
+#if IP_OPTIONS_SEND
+  if (router_alert) {
+    u8_t option[4] = {0x94, 4, 0, 0};
+    err = ip4_output_if_opt(q, ip_2_ip4(src_ip), ip_2_ip4(dst_ip), ttl, pcb->tos,
+                           pcb->protocol, netif, option, sizeof(option));
+  } else
+#endif
   err = ip_output_if(q, src_ip, dst_ip, ttl, pcb->tos, pcb->protocol, netif);
   NETIF_RESET_HINTS(netif);
 

@@ -299,7 +299,7 @@
 | [`inotify_init1`](syscalls/events.md#inotify_init1) | 26，已接入 | 26，已接入 | 创建文件目录变动监视实例；支持 `IN_NONBLOCK` 与 `IN_CLOEXEC`（每真实 UID 上限 `128` 组）。 |
 | [`inotify_add_watch`](syscalls/events.md#inotify_add_watch) | 27，已接入 | 27，已接入 | 在指定 `inotify` 实例内监控路径（支持完整标准 `IN_*` 事件掩码与 `IN_ONLYDIR/DONT_FOLLOW/EXCL_UNLINK/MASK_CREATE/MASK_ADD/ONESHOT`，`FIONREAD` 可查积压字节数）。 |
 | [`inotify_rm_watch`](syscalls/events.md#inotify_rm_watch) | 28，已接入 | 28，已接入 | 从实例移除监视句柄 `wd` 并入队 `IN_IGNORED` 结束通知。 |
-| [`pselect6`](syscalls/events.md#pselect6) | 72，部分支持 | 72，部分支持 | 多路等待位图（限制 `0 <= nfds <= 1024`，匹配内核描述符上限）；支持 `sigset_argpack`（8 字节掩码）与单调时钟剩余时间写回（尊重 `STICKY_TIMEOUTS` 人格）。 |
+| [`pselect6`](syscalls/events.md#pselect6) | 72，部分支持 | 72，部分支持 | 多路等待位图（限制 `0 <= nfds <= 8192`，匹配内核描述符上限）；支持 `sigset_argpack`（8 字节掩码）与单调时钟剩余时间写回（尊重 `STICKY_TIMEOUTS` 人格）。 |
 | [`ppoll`](syscalls/events.md#ppoll) | 73，已接入 | 73，已接入 | 多路等待 `struct pollfd` 数组（上限 `1024` 项），支持可选 8 字节临时信号掩码与剩余时间写回。 |
 | [`signalfd4`](syscalls/events.md#signalfd4) | 74，已接入 | 74，已接入 | 创建或更新接收指定信号（`128` 字节 `signalfd_siginfo`）的描述符；支持 `SFD_NONBLOCK`/`SFD_CLOEXEC` 创建（修改已有 `ufd` 仅替换监听信号集）。 |
 | [`perf_event_open`](syscalls/events.md#perf_event_open) | 241，部分支持 | 241，部分支持 | 支持软件时钟/占位/`BPF_OUTPUT` 及 `6` 个内核跟踪点（`sys_enter/exit`、`sched_wakeup/switch`、`block_rq_issue/complete`）；硬件 PMU/断点返 `-ENOENT`，`group_fd` 须为 `-1`；支持 `read`/`mmap`/`poll`/`ioctl`。 |

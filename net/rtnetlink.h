@@ -245,6 +245,7 @@ static int route_address_control(struct kernel_net_namespace *ns,
         switch(a.type) {
         case 1:status=route_u32(&a,&address);break; /* IFA_ADDRESS */
         case 2:status=route_u32(&a,&local);break; /* IFA_LOCAL */
+        case 3:status=route_ifname(&a,u.label);break; /* IFA_LABEL */
         case 4:status=route_u32(&a,&u.broadcast);u.has_broadcast=true;break; /* IFA_BROADCAST */
         case 8:status=route_u32(&a,&flags);break; /* IFA_FLAGS */
         default:return -KERNEL_EOPNOTSUPP;
@@ -364,6 +365,7 @@ static int route_entry(struct route_output *out,const struct route_header *reque
     if(!s->address)return 0;
     if(kind==1 && !s->default_route)return 0;
     unsigned local=kind==2 || (kind==0 && s->hardware_type==772);
+    if(!local && !(s->flags&1))return 0;
     if(kind==2 && s->hardware_type==772)return 0;
     uint32_t table=local?255:254;
     struct { uint8_t family,dst,src,tos,table,protocol,scope,type; uint32_t flags; } info=

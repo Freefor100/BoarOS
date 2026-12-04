@@ -1,3 +1,4 @@
+#include <kernel/net_namespace.h>
 #include "bpf_fs.h"
 #include <arch/mmu.h>
 #include <kernel/block.h>
@@ -69,12 +70,13 @@ static int huge_store(struct kernel_heap *heap,const char *data,size_t length)
 
 enum {
     SYSFS_ROOT=1,SYSFS_DEVICES=2,
-    SYSFS_BLOCK=16,SYSFS_DEV=17,SYSFS_DEV_BLOCK=18,SYSFS_CLASS=19,SYSFS_CLASS_BLOCK=20,
+    SYSFS_BLOCK=16,SYSFS_DEV=17,SYSFS_DEV_BLOCK=18,SYSFS_CLASS=19,SYSFS_CLASS_BLOCK=20,SYSFS_CLASS_NET=21,
 };
 enum sysfs_block_kind {
     SYS_DISK, SYS_QUEUE, SYS_CLASS_LINK, SYS_DEV_LINK,
     SYS_DEV_NUMBER, SYS_SIZE, SYS_RO, SYS_PARTITION, SYS_START, SYS_UEVENT,
     SYS_STAT, SYS_LOGICAL_SIZE, SYS_DMA_ALIGNMENT,
+    SYS_NET_INTERFACE, SYS_NET_ADDRESS, SYS_NET_MTU,
 };
 #define SYS_KIND_BITS 5U
 #define SYS_KIND_MASK ((1U<<SYS_KIND_BITS)-1U)
@@ -195,10 +197,39 @@ static bool present(const struct sysfs_block_entry *entry,const struct kernel_bl
     return true;
 }
 
+static bool sys_net_inode(uint64_t inode)
+{
+    unsigned kind=inode&SYS_KIND_MASK;
+    return (inode&BPF_METADATA_DYNAMIC) && kind>=SYS_NET_INTERFACE && kind<=SYS_NET_MTU;
+}
+
+static uint32_t sys_net_mode(unsigned kind)
+{ return kind==SYS_NET_INTERFACE ? KERNEL_VFS_S_IFDIR|0555 : KERNEL_VFS_S_IFREG|0444; }
+
 static int sys_lookup(uint64_t parent,const char *name,size_t length,uint64_t *inode,uint32_t *mode)
 {
     if (parent==SYSFS_ROOT || parent==SYSFS_DEVICES || sys_pmu_inode(parent))
         return sys_pmu_lookup(parent,name,length,inode,mode);
+    if (parent==SYSFS_CLASS_NET) {
+        unsigned key=kernel_netns_interface_find_key(name,length);
+        if (!key) return -KERNEL_ENOENT;
+        *inode=sys_block_inode(key,SYS_NET_INTERFACE);
+        *mode=sys_net_mode(SYS_NET_INTERFACE);
+        return 0;
+    }
+    if (sys_net_inode(parent)) {
+        if ((parent&SYS_KIND_MASK)!=SYS_NET_INTERFACE) return -KERNEL_ENOTDIR;
+        unsigned key=(unsigned)sys_generation(parent),mtu;
+        uint8_t mac[6];
+        if (kernel_netns_interface_metadata(key,&mtu,mac)) return -KERNEL_ENOENT;
+        unsigned kind;
+        if (length==7 && !memcmp(name,"address",7)) kind=SYS_NET_ADDRESS;
+        else if (length==3 && !memcmp(name,"mtu",3)) kind=SYS_NET_MTU;
+        else return -KERNEL_ENOENT;
+        *inode=sys_block_inode(key,kind);
+        *mode=sys_net_mode(kind);
+        return 0;
+    }
     struct kernel_block_identity_snapshot device;
     enum sysfs_block_kind kind=SYS_DISK;
     if (parent==SYSFS_DEV_BLOCK) {
@@ -274,6 +305,23 @@ static int sys_entry(uint64_t directory,uint64_t position,uint64_t *next,uint64_
 {
     if (directory==SYSFS_ROOT || directory==SYSFS_DEVICES || sys_pmu_inode(directory))
         return sys_pmu_entry(directory,position,next,inode,type,name,size);
+    if (directory==SYSFS_CLASS_NET || sys_net_inode(directory)) {
+        if (position<2) return emit_entry(position+1,position ?
+            (directory==SYSFS_CLASS_NET ? SYSFS_CLASS : SYSFS_CLASS_NET) : directory,
+            KERNEL_VFS_S_IFDIR,position ? ".." : ".",position+1,next,inode,type,name,size);
+        if (directory==SYSFS_CLASS_NET) {
+            if (position-2>=KERNEL_NET_INTERFACE_KEY_LIMIT) return 0;
+            char entry[16];
+            unsigned key=kernel_netns_interface_next_key((unsigned)(position-2),entry);
+            return key ? emit_entry(key+2,sys_block_inode(key,SYS_NET_INTERFACE),sys_net_mode(SYS_NET_INTERFACE),
+                entry,strlen(entry),next,inode,type,name,size) : 0;
+        }
+        if ((directory&SYS_KIND_MASK)!=SYS_NET_INTERFACE) return -KERNEL_ENOTDIR;
+        if (position>3) return 0;
+        unsigned kind=position==2 ? SYS_NET_ADDRESS : SYS_NET_MTU;
+        return emit_entry(position+1,sys_block_inode(sys_generation(directory),kind),sys_net_mode(kind),
+            position==2 ? "address" : "mtu",position==2 ? 7 : 3,next,inode,type,name,size);
+    }
     uint64_t generation=0;
     bool whole_disk=directory==SYSFS_BLOCK;
     enum sysfs_block_kind entry_kind=directory==SYSFS_DEV_BLOCK?SYS_DEV_LINK:
@@ -336,6 +384,12 @@ static int sys_stat(uint64_t inode,struct kernel_vfs_stat *stat)
         const struct sysfs_pmu_entry *entry=sys_pmu_metadata(inode);
         if (!entry) return -KERNEL_ENOENT;
         mode=entry->mode;
+    } else if (sys_net_inode(inode)) {
+        unsigned mtu;
+        uint8_t mac[6];
+        int error=kernel_netns_interface_metadata((unsigned)sys_generation(inode),&mtu,mac);
+        if (error) return error;
+        mode=sys_net_mode(inode&SYS_KIND_MASK);
     } else {
         struct kernel_block_identity_snapshot device;
         int error=kernel_block_identity_get(sys_generation(inode),&device);
@@ -387,6 +441,27 @@ static int sys_snapshot(uint64_t inode,struct kernel_heap *heap,char **out,size_
         *length=strlen(entry->text);
         if (kernel_heap_allocate(heap,*length,(void **)out)) return -KERNEL_ENOMEM;
         memcpy(*out,entry->text,*length);
+        return 0;
+    }
+    if (sys_net_inode(inode)) {
+        unsigned kind=inode&SYS_KIND_MASK,mtu;
+        uint8_t mac[6];
+        int error=kernel_netns_interface_metadata((unsigned)sys_generation(inode),&mtu,mac);
+        if (error) return error;
+        char text[21],*end=text;
+        if (kind==SYS_NET_MTU) end=number(end,mtu);
+        else if (kind==SYS_NET_ADDRESS) {
+            static const char hex[]="0123456789abcdef";
+            for (unsigned i=0;i<6;i++) {
+                if (i) *end++=':';
+                *end++=hex[mac[i]>>4];
+                *end++=hex[mac[i]&15];
+            }
+        } else return -KERNEL_EISDIR;
+        *end++='\n';
+        *length=(size_t)(end-text);
+        if (kernel_heap_allocate(heap,*length,(void **)out)) return -KERNEL_ENOMEM;
+        memcpy(*out,text,*length);
         return 0;
     }
     struct kernel_block_identity_snapshot disk;
@@ -456,7 +531,7 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
         DIR(1,"fs"),DIR(10,"bpf"),DIR(7,"tracing"),
         DIR(7,"mm"),DIR(SYSFS_MM_INODE,"hugepages"),DIR(SYSFS_HUGEPAGES_INODE,huge_name),
         DIR(1,"block"),DIR(1,"dev"),DIR(SYSFS_DEV,"block"),DIR(1,"class"),
-        DIR(SYSFS_CLASS,"block"),
+        DIR(SYSFS_CLASS,"block"),DIR(SYSFS_CLASS,"net"),
     };
     const struct bpf_fs_attribute attributes[]={
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="nr_hugepages",.key=HUGE_TOTAL,

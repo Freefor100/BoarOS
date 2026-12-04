@@ -53,7 +53,8 @@
 #define LWIP_AUTOIP 0
 #define LWIP_IGMP 1
 #define LWIP_LOOPIF_MULTICAST 1
-#define MEMP_NUM_IGMP_GROUP 64
+#define MEMP_NUM_IGMP_GROUP 0
+#define BOAROS_LWIP_IGMP_GROUP_LIMIT 8192U
 #define LWIP_ARP 1
 #define LWIP_ETHERNET 1
 #define LWIP_SUPPORT_CUSTOM_PBUF 1
@@ -111,7 +112,8 @@
 #define MEM_SIZE (256U * 1024U * BOAROS_LWIP_MEM_SCALE)
 #define MEM_LIBC_MALLOC 0
 #define MEMP_MEM_MALLOC 0
-#define MEMP_NUM_UDP_PCB 16
+#define MEMP_NUM_UDP_PCB 0
+#define BOAROS_LWIP_UDP_PCB_LIMIT 8192U
 #define MEMP_NUM_TCP_PCB 0
 /* Charge full PCBs from creation through final disposal, including TIME_WAIT.
  * At today's 512-byte heap class, 2048 slots permit up to 1 MiB of object storage. */
