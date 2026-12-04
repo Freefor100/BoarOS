@@ -1,7 +1,7 @@
 #ifndef BOAROS_ARCH_PLATFORM_IO_H
 #define BOAROS_ARCH_PLATFORM_IO_H
 #include <stdint.h>
-#if defined(BOAROS_ARCH_LOONGARCH)
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
 unsigned arch_uart_rx_ready(void);
 char arch_uart_getc(void);
 int arch_external_interrupt_active(void);

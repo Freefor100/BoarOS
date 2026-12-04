@@ -9,6 +9,8 @@ uint64_t la_user_hwcap(void);
 #define ARCH_ELF_MACHINE KERNEL_ELF64_MACHINE_AARCH64
 /* The AArch64 entry path enables floating point and Advanced SIMD. */
 #define ARCH_ELF_HWCAP (UINT64_C(1) | (UINT64_C(1) << 1))
+#define ARCH_ELF_AUX_EXTRA 1
+#define ARCH_ELF_MINSIGSTKSZ 5120U
 #else
 #define ARCH_ELF_MACHINE KERNEL_ELF64_MACHINE_RISCV
 #if defined(__riscv)

@@ -1,0 +1,127 @@
+#include <arch/aarch64/signal.h>
+#include <arch/task.h>
+#include <kernel/accounting.h>
+#include <kernel/bpf.h>
+#include <kernel/cpu.h>
+#include <kernel/errno.h>
+#include <kernel/ptrace.h>
+#include <kernel/rseq.h>
+#include <kernel/signal.h>
+#include <kernel/task_state.h>
+
+static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_frame *frame)
+{
+    if (task->ptrace && !kernel_ptrace_syscall_enter(task, frame)) return;
+    struct kernel_syscall_request request;
+    struct kernel_syscall_result result;
+    if (!aarch64_user_syscall_request(&frame->user, &request) ||
+        kernel_syscall_dispatch(task, &request, &result) != KERNEL_SYSCALL_STATUS_OK)
+        __builtin_trap();
+    uint64_t *a = request.arguments;
+    switch (result.action) {
+    case KERNEL_SYSCALL_ACTION_RETURN:
+    case KERNEL_SYSCALL_ACTION_RETURN_FINAL:
+        break;
+    case KERNEL_SYSCALL_ACTION_EXIT:
+        kernel_user_thread_exit(KERNEL_THREAD_EXIT_SYSCALL, result.value, 0);
+    case KERNEL_SYSCALL_ACTION_EXIT_GROUP:
+        kernel_user_group_exit(KERNEL_THREAD_EXIT_SYSCALL, result.value, 0);
+        __builtin_unreachable();
+    case KERNEL_SYSCALL_ACTION_YIELD:
+        if (kernel_scheduler_yield_current()) __builtin_trap();
+        result.value = 0;
+        break;
+    case KERNEL_SYSCALL_ACTION_CLONE:
+        if (arch_process_clone_current(frame, a[0], a[1], a[2], a[3], a[4],
+                a[2], NULL, 0, -1, &result.value)) __builtin_trap();
+        break;
+    case KERNEL_SYSCALL_ACTION_CLONE3:
+        if (kernel_clone3_current(frame, task, &request, &result.value)) __builtin_trap();
+        break;
+    case KERNEL_SYSCALL_ACTION_WAIT4:
+        if (kernel_scheduler_wait4_current((int32_t)a[0], a[1], a[2], a[3], &result.value))
+            __builtin_trap();
+        break;
+    case KERNEL_SYSCALL_ACTION_WAITID:
+        if (kernel_scheduler_waitid_current((int32_t)a[0], (int32_t)a[1], a[2],
+                (uint32_t)a[3], a[4], &result.value)) __builtin_trap();
+        break;
+    case KERNEL_SYSCALL_ACTION_EXEC:
+        if (kernel_scheduler_exec_commit()) __builtin_trap();
+        kernel_bpf_trace_exit(task, request.number, 0, a[0]);
+        if (task->ptrace) kernel_ptrace_syscall_exit(task, frame, request.number);
+        return;
+    case KERNEL_SYSCALL_ACTION_SIGNAL_RETURN:
+        aarch64_signal_restore(task, frame);
+        kernel_bpf_trace_exit(task, request.number, (int64_t)frame->user.x[0], a[0]);
+        if (task->ptrace) kernel_ptrace_syscall_exit(task, frame, request.number);
+        return;
+    default:
+        __builtin_trap();
+    }
+    kernel_bpf_trace_exit(task, request.number, result.value, a[0]);
+    uint64_t original_x0 = frame->user.x[0];
+    frame->user.x[0] = result.value;
+    if (task->ptrace) kernel_ptrace_syscall_exit(task, frame, request.number);
+    if (result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value == -KERNEL_ERESTARTSYS &&
+        (int64_t)frame->user.x[0] == -KERNEL_ERESTARTSYS) {
+        /* ELR already points beyond SVC. Preserve arguments and retry at SVC. */
+        frame->user.pc -= 4;
+        frame->user.x[0] = original_x0;
+        kernel_signal_note_syscall_restart(task);
+    }
+}
+
+static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_frame *frame)
+{
+    unsigned exception = (frame->user.esr >> 26) & 0x3f;
+    if (exception == 0x15) {
+        dispatch_user_syscall(task, frame);
+        return;
+    }
+
+    uint64_t address;
+    uint32_t access;
+    if (aarch64_user_fault_request(&frame->user, &address, &access)) {
+        enum kernel_mm_status status = kernel_scheduler_resolve_current_user_fault(address, access);
+        if (status == KERNEL_MM_STATUS_OK) return;
+        if (status == KERNEL_MM_STATUS_NO_MEMORY)
+            kernel_user_thread_exit(KERNEL_THREAD_EXIT_RESOURCE, KERNEL_THREAD_RESOURCE_NO_MEMORY, address);
+        if (status == KERNEL_MM_STATUS_BUS_FAULT)
+            kernel_signal_force_fault(task, 7, 2, address);
+        else if (status == KERNEL_MM_STATUS_NOT_MAPPED || status == KERNEL_MM_STATUS_ACCESS ||
+                 status == KERNEL_MM_STATUS_ADDRESS_SPACE)
+            kernel_signal_force_fault(task, 11, status == KERNEL_MM_STATUS_NOT_MAPPED ? 1 : 2, address);
+        else
+            __builtin_trap();
+        return;
+    }
+    if (exception == 0x20 || exception == 0x24)
+        kernel_signal_force_fault(task, 11, 1, frame->user.far);
+    else if (exception == 0x22 || exception == 0x26)
+        kernel_signal_force_fault(task, 7, 1, frame->user.far);
+    else if (exception == 0x3c)
+        kernel_signal_force_fault(task, 5, 1, frame->user.pc);
+    else
+        kernel_signal_force_fault(task, 4, 1, frame->user.pc);
+}
+
+_Noreturn void aarch64_scheduler_user_start(void)
+{
+    kernel_scheduler_switch_finish();
+    struct kernel_task *task = kernel_task_current();
+    if (!task || !task->arch.user_mode || arch_interrupt_is_enabled()) __builtin_trap();
+    struct arch_trap_frame *frame = (void *)(task->stack_high - ARCH_TRAP_FRAME_SIZE);
+    if (frame->task != (uintptr_t)task) __builtin_trap();
+    for (;;) {
+        if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
+            if (task->ptrace) kernel_ptrace_user_return(task, frame);
+            if (kernel_task_prepare_user_return()) aarch64_signal_prepare_return(task, frame);
+            if (task->rseq.pending && kernel_rseq_resume(task, &frame->user.pc)) continue;
+        }
+        kernel_cpu_account_user_return();
+        aarch64_user_resume(&frame->user, arch_thread_mm(&task->arch), task->fpu.image);
+        kernel_cpu_account_user_trap_begin();
+        dispatch_user_exception(task, frame);
+    }
+}

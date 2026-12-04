@@ -1,5 +1,6 @@
 #include <arch/context.h>
 #include <arch/aarch64/mmu.h>
+#include <arch/platform_io.h>
 #include <arch/timer.h>
 #include <kernel/console.h>
 #include <kernel/cpu.h>
@@ -11,7 +12,7 @@ enum {
     UART_DATA = 0x00, UART_FLAGS = 0x18, UART_DIVISOR_INT = 0x24,
     UART_DIVISOR_FRAC = 0x28, UART_LINE_CONTROL = 0x2c, UART_CONTROL = 0x30,
     UART_INTERRUPT_MASK = 0x38, UART_INTERRUPT_CLEAR = 0x44,
-    UART_BUSY = 1U << 3, UART_TX_FULL = 1U << 5,
+    UART_BUSY = 1U << 3, UART_RX_EMPTY = 1U << 4, UART_TX_FULL = 1U << 5,
     UART_8BIT = 3U << 5, UART_FIFO = 1U << 4, UART_ENABLE = 1U,
     UART_TX_ENABLE = 1U << 8, UART_RX_ENABLE = 1U << 9,
 };
@@ -43,11 +44,46 @@ void aarch64_virt_puts(const char *message)
     while (*message) kernel_console_putc(*message++);
 }
 
+unsigned arch_uart_rx_ready(void)
+{
+    return !(uart[UART_FLAGS / 4] & UART_RX_EMPTY);
+}
+
+char arch_uart_getc(void)
+{
+    return (char)uart[UART_DATA / 4];
+}
+
+enum { RTC_DATA = 0x00, RTC_LOAD = 0x08 };
+static volatile uint32_t *const rtc = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_RTC_BASE);
+
+int arch_rtc_read_ns(uint64_t *value)
+{
+    if (!value) return 1;
+    *value = (uint64_t)rtc[RTC_DATA / 4] * UINT64_C(1000000000);
+    return ARCH_RTC_STATUS_OK;
+}
+
+int arch_rtc_set_time(uint64_t ns, unsigned year, unsigned month, unsigned day,
+    unsigned hour, unsigned minute, unsigned second)
+{
+    (void)year;
+    (void)month;
+    (void)day;
+    (void)hour;
+    (void)minute;
+    (void)second;
+    uint64_t seconds = ns / UINT64_C(1000000000);
+    if (seconds > UINT32_MAX) return 1;
+    rtc[RTC_LOAD / 4] = (uint32_t)seconds;
+    return ARCH_RTC_STATUS_OK;
+}
+
 enum {
     GICD_CONTROL = 0x000, GICD_ENABLE_SET = 0x100, GICD_ENABLE_CLEAR = 0x180,
     GICD_PENDING_CLEAR = 0x280, GICD_PRIORITY = 0x400,
     GICC_CONTROL = 0x00, GICC_PRIORITY_MASK = 0x04,
-    GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10,
+    GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10, GICC_RUNNING_PRIORITY = 0x14,
     PHYSICAL_TIMER_IRQ = 30, GIC_SPURIOUS_FIRST = 1020,
 };
 
@@ -55,6 +91,11 @@ static volatile uint32_t *const distributor = (volatile uint32_t *)(AARCH64_DIRE
 static volatile uint32_t *const cpu_interface = (volatile uint32_t *)(AARCH64_DIRECT_BASE | AARCH64_VIRT_GIC_CPU_BASE);
 static unsigned timer_interrupts;
 static int timer_ready;
+
+int arch_external_interrupt_active(void)
+{
+    return timer_ready && (cpu_interface[GICC_RUNNING_PRIORITY / 4] & 0xffU) != 0xffU;
+}
 
 void aarch64_virt_irq_init(void)
 {

@@ -97,6 +97,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     if (page_status != PHYSICAL_PAGE_STATUS_OK) boot_fail("physical page allocator", page_status);
     static const uintptr_t devices[] = {
         AARCH64_VIRT_GIC_DIST_BASE, AARCH64_VIRT_GIC_CPU_BASE, AARCH64_VIRT_UART_BASE,
+        AARCH64_VIRT_RTC_BASE,
     };
     if (!aarch64_boot_mmu_enable(&page_allocator, &boot_info,
                                 devices, sizeof(devices) / sizeof(devices[0])))
@@ -127,7 +128,7 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 #ifdef BOAROS_AARCH64_SCHED_TEST
     int scheduler_status = aarch64_test_scheduler(&page_allocator, timer_frequency);
     if (scheduler_status) boot_fail("scheduler", scheduler_status);
-    aarch64_virt_puts("AArch64 common scheduler, demand paging and MM fork passed\n");
+    aarch64_virt_puts("AArch64 scheduled user tasks, demand paging, syscalls and signal return passed\n");
 #endif
     halt();
 }

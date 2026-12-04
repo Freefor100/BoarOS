@@ -12,7 +12,7 @@
 
 #include <arch/context.h>
 #include <arch/smp.h>
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
 #include <arch/riscv/hwprobe.h>
 #endif
 #include <kernel/errno.h>
@@ -2618,7 +2618,7 @@ static int proc_io_snapshot(struct kernel_vfs_node *node, struct kernel_heap *he
     return 0;
 }
 
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
 static size_t proc_cpuinfo_riscv_isa(char *text, const char *label, uint64_t extensions)
 {
     static const struct {
@@ -2668,6 +2668,14 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
     static const char isa[] = "ISA\t\t\t: loongarch64\n";
     const size_t record_max = 2U * 20U + sizeof("processor\t\t: \nglobal_id\t\t: \n\n") +
         sizeof(isa);
+#elif defined(BOAROS_ARCH_AARCH64)
+    static const char features[] = "Features\t: fp asimd\nCPU architecture: 8\n";
+    static const struct { const char *label; unsigned shift, width; } fields[] = {
+        {"CPU implementer\t: 0x", 24, 2}, {"CPU variant\t: 0x", 20, 1}, {"CPU part\t: 0x", 4, 3},
+    };
+    const size_t record_max = 256;
+    uint64_t midr;
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
 #else
     static const char mmu[] = "mmu\t\t: sv39\n";
     static const char *const id_labels[] = {"mvendorid\t: 0x", "marchid\t\t: 0x", "mimpid\t\t: 0x"};
@@ -2696,6 +2704,19 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         used += append_number_line(data + used, "global_id\t\t: ", online[i]->hardware_id, "\n");
         memcpy(data + used, isa, sizeof(isa) - 1U);
         used += sizeof(isa) - 1U;
+#elif defined(BOAROS_ARCH_AARCH64)
+        used += append_number_line(data + used, "processor\t: ", i, "\n");
+        memcpy(data + used, features, sizeof(features) - 1U);
+        used += sizeof(features) - 1U;
+        for (unsigned field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+            size_t bytes = strlen(fields[field].label);
+            unsigned width = fields[field].width;
+            memcpy(data + used, fields[field].label, bytes);
+            used += bytes;
+            used += proc_hex(data + used, (midr >> fields[field].shift) & ((1U << (4 * width)) - 1), width);
+            data[used++] = '\n';
+        }
+        used += append_number_line(data + used, "CPU revision\t: ", midr & 15U, "\n");
 #else
         const struct riscv_hwprobe_cpu_info *info = riscv_hwprobe_get_cpu_info(i);
         used += append_number_line(data + used, "processor\t: ", i, "\n");

@@ -95,6 +95,9 @@ struct kernel_signal_action {
     uint64_t handler;
     uint64_t flags;
     uint64_t mask;
+#if defined(BOAROS_ARCH_AARCH64)
+    uint64_t restorer;
+#endif
 };
 
 struct kernel_signal_table {

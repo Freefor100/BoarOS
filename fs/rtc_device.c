@@ -88,7 +88,7 @@ static void program_locked(uint64_t now)
 {
     uint64_t when=alarm_enabled ? (alarm_time ? alarm_time : 1) : 0;
     if(update_time && (!when || update_time<when))when=update_time;
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
     if(hardware_alarm) {
         riscv_virt_rtc_arm_alarm(when);
         return;
@@ -145,12 +145,12 @@ static void rtc_deliver(uint64_t tick)
 }
 
 void kernel_rtc_expire(uint64_t tick) { rtc_deliver(tick); }
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
 static void rtc_interrupt(void *owner) { (void)owner;rtc_deliver(0); }
 #endif
 void kernel_rtc_attach(void)
 {
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
     hardware_alarm=riscv_virt_rtc_register_alarm(rtc_interrupt,&rtc_events);
 #endif
 }

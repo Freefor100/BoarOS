@@ -34,9 +34,9 @@ ifeq ($(AARCH64_SCHED_TEST),1)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHED_TEST=1 -DBOAROS_UTS_MACHINE=\"aarch64\" \
     $(LWEXT4_CPPFLAGS) $(LWIP_CPPFLAGS)
 AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES) mm/secretmem.c,$(COMMON_C_SOURCES)) \
-    arch/aarch64/task.c arch/aarch64/ptrace.c tests/aarch64/scheduler.c
+    arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c tests/aarch64/scheduler.c
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SCHED_SOURCES:.c=.o) \
-    arch/aarch64/signal_trampoline.o)
+    arch/aarch64/signal_trampoline.o tests/aarch64/scheduled_program.o)
 
 $(eval $(call build_net_config,$(AARCH64_BUILD)))
 $(AARCH64_BUILD)/net/ethernet.o: $(AARCH64_BUILD)/generated/net-config.h

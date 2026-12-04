@@ -23,7 +23,7 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler):
     if user:
         marker = b"AArch64 EL0 ELF, demand paging, fork copy-on-write, block splitting and retirement passed\r\n"
     if scheduler:
-        marker = b"AArch64 common scheduler, demand paging and MM fork passed\r\n"
+        marker = b"AArch64 scheduled user tasks, demand paging, syscalls and signal return passed\r\n"
     output = bytearray()
     deadline = time.monotonic() + 15
     with subprocess.Popen(command, stdin=subprocess.DEVNULL,
@@ -62,7 +62,7 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler):
     if user:
         checks += " and EL0 execution"
     if scheduler:
-        checks += ", common scheduler and user memory"
+        checks += ", scheduled user tasks and syscalls"
     print(f"AArch64 EL{entry_level}, {memory} MiB, {pages} free pages, {checks}: PASS")
 
 

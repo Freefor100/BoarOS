@@ -622,9 +622,20 @@ static int signal_action_ignores(uint32_t sig, const struct kernel_linux_sigacti
 static void signal_install_action_locked(struct kernel_signal_action *entry,
     const struct kernel_linux_sigaction *action, struct kernel_linux_sigaction *old)
 {
-    if (old) *old = (struct kernel_linux_sigaction){entry->handler,entry->flags,entry->mask};
-    *entry = (struct kernel_signal_action){action->handler,action->flags,
-                                           action->mask & ~SIGNAL_MASK_KILL_STOP};
+    if (old) {
+        *old = (struct kernel_linux_sigaction){
+            .handler = entry->handler, .flags = entry->flags, .mask = entry->mask,
+#if defined(BOAROS_ARCH_AARCH64)
+            .restorer = entry->restorer,
+#endif
+        };
+    }
+    *entry = (struct kernel_signal_action){
+        .handler = action->handler, .flags = action->flags, .mask = action->mask & ~SIGNAL_MASK_KILL_STOP,
+#if defined(BOAROS_ARCH_AARCH64)
+        .restorer = action->restorer,
+#endif
+    };
 }
 
 int kernel_signal_try_set_private_action(struct kernel_task *task, uint32_t sig,
@@ -667,6 +678,9 @@ enum kernel_signal_status kernel_signal_get_action(
     action->handler = entry == 0 ? KERNEL_SIGNAL_DFL : entry->handler;
     action->flags = entry == 0 ? 0U : entry->flags;
     action->mask = entry == 0 ? 0U : entry->mask;
+#if defined(BOAROS_ARCH_AARCH64)
+    action->restorer = entry == 0 ? 0U : entry->restorer;
+#endif
     return KERNEL_SIGNAL_STATUS_OK;
 }
 
@@ -2397,6 +2411,9 @@ static uint64_t signal_commit_handler_locked(struct kernel_task *task,uint32_t s
 {
     delivery->handler=action->handler;
     delivery->flags=action->flags;
+#if defined(BOAROS_ARCH_AARCH64)
+    delivery->restorer=action->restorer;
+#endif
     delivery->restore_mask=task->signal_restore_mask ? task->signal_saved_mask : task->signal_blocked;
     task->signal_restore_mask=0;
     uint64_t retarget=signal_set_blocked_locked(task,task->signal_blocked | action->mask |

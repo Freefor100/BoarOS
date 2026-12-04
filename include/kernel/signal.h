@@ -94,16 +94,19 @@ uint64_t kernel_signal_pending_count_locked(const struct kernel_task *);
 #define LINUX_SA_NOCLDSTOP UINT64_C(0x00000001)
 #define LINUX_SA_NOCLDWAIT UINT64_C(0x00000002)
 #define LINUX_SA_SIGINFO UINT64_C(0x00000004)
+#define LINUX_SA_RESTORER UINT64_C(0x04000000)
 #define LINUX_SA_ONSTACK UINT64_C(0x08000000)
 #define LINUX_SA_RESTART UINT64_C(0x10000000)
 #define LINUX_SA_NODEFER UINT64_C(0x40000000)
 #define LINUX_SA_RESETHAND UINT64_C(0x80000000)
 
-/* Linux RV64/LA64 rt_sigaction layout. The syscall consumes one 64-bit mask,
- * not libc's larger sigset_t or its userspace struct sigaction layout. */
+/* Linux rt_sigaction consumes one 64-bit mask. */
 struct kernel_linux_sigaction {
     uint64_t handler;
     uint64_t flags;
+#if defined(BOAROS_ARCH_AARCH64)
+    uint64_t restorer;
+#endif
     uint64_t mask;
 };
 
@@ -139,6 +142,9 @@ struct kernel_signal_delivery {
     struct kernel_signal_wait_info info;
     uint64_t handler;
     uint64_t flags;
+#if defined(BOAROS_ARCH_AARCH64)
+    uint64_t restorer;
+#endif
     uint64_t restore_mask;
     uint32_t exit_reason;
     uint64_t exit_status;
