@@ -58,3 +58,26 @@ int aarch64_user_syscall_request(const struct aarch64_user_frame *frame,
     };
     return 1;
 }
+
+int aarch64_user_fault_request(const struct aarch64_user_frame *frame, uint64_t *address, uint32_t *access)
+{
+    if (!frame || !address || !access || (frame->pstate & 15) || frame->far >= ARCH_MMU_USER_LIMIT)
+        return 0;
+
+    enum {
+        LOWER_INSTRUCTION_ABORT = 0x20, LOWER_DATA_ABORT = 0x24,
+        TRANSLATION_FAULT = 0x04, PERMISSION_FAULT = 0x0c,
+        WRITE = 1U << 6, STAGE1_WALK = 1U << 7, FAR_INVALID = 1U << 10,
+    };
+    unsigned exception_class = (frame->esr >> 26) & 0x3f;
+    unsigned fault_type = frame->esr & 0x3c;
+    if ((exception_class != LOWER_INSTRUCTION_ABORT && exception_class != LOWER_DATA_ABORT) ||
+        (fault_type != TRANSLATION_FAULT && fault_type != PERMISSION_FAULT) ||
+        (frame->esr & (STAGE1_WALK | FAR_INVALID)))
+        return 0;
+
+    *address = frame->far;
+    if (exception_class == LOWER_INSTRUCTION_ABORT) *access = ARCH_MMU_EXECUTE;
+    else *access = (frame->esr & WRITE) ? ARCH_MMU_WRITE : ARCH_MMU_READ;
+    return 1;
+}

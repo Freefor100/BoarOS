@@ -39,5 +39,8 @@ void aarch64_user_resume(struct aarch64_user_frame *, uint64_t root,
                          struct aarch64_fpsimd_state *);
 void aarch64_user_forget_fpsimd(struct aarch64_fpsimd_state *);
 int aarch64_user_syscall_request(const struct aarch64_user_frame *, struct kernel_syscall_request *);
+/* Lower-EL translation or permission fault with a valid fault address.
+ * Returns one of ARCH_MMU_READ, ARCH_MMU_WRITE and ARCH_MMU_EXECUTE in access. */
+int aarch64_user_fault_request(const struct aarch64_user_frame *, uint64_t *address, uint32_t *access);
 #endif
 #endif

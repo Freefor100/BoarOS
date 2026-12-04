@@ -9,6 +9,7 @@
 
 struct dtb_boot_info;
 struct physical_page_allocator;
+struct kernel_raw_rwlock;
 
 #define AARCH64_VA_BITS 39U
 #define AARCH64_USER_TOP (UINT64_C(1) << AARCH64_VA_BITS)
@@ -36,14 +37,27 @@ enum arch_mmu_status {
     ARCH_MMU_STATUS_NEED_TABLES,
 };
 
+enum arch_mmu_user_space_state {
+    ARCH_MMU_USER_SPACE_EMPTY,
+    ARCH_MMU_USER_SPACE_LIVE,
+    ARCH_MMU_USER_SPACE_MOVED,
+    ARCH_MMU_USER_SPACE_DESTROYED,
+};
+
+enum { ARCH_MMU_FORK_PRIVATE, ARCH_MMU_FORK_SHARED, ARCH_MMU_FORK_SKIP };
+
 struct arch_mmu_user_space {
     struct physical_page_allocator *allocator;
     uint64_t root_address;
+    enum arch_mmu_user_space_state state;
 };
 
 int aarch64_boot_mmu_enable(struct physical_page_allocator *,
                             const struct dtb_boot_info *, const uintptr_t *, size_t);
 int aarch64_user_space_create(struct physical_page_allocator *, struct arch_mmu_user_space *);
+enum arch_mmu_status arch_mmu_user_space_context(const struct arch_mmu_user_space *, uint64_t *root);
+enum arch_mmu_status arch_mmu_user_space_move(struct arch_mmu_user_space *destination,
+    struct arch_mmu_user_space *source);
 enum arch_mmu_status arch_mmu_user_space_destroy(struct arch_mmu_user_space *);
 
 /* A successful map consumes one base-page owner. A snapshot is a borrow.
@@ -61,6 +75,12 @@ enum arch_mmu_status arch_mmu_user_leaf_probe_slot(const struct arch_mmu_user_sp
     uint64_t address, struct kernel_mm_leaf *, unsigned *missing_tables, uint64_t **slot);
 enum arch_mmu_status arch_mmu_user_leaf_probe(const struct arch_mmu_user_space *,
     uint64_t address, struct kernel_mm_leaf *, unsigned *missing_tables);
+enum arch_mmu_status arch_mmu_user_leaf_missing(struct arch_mmu_user_space *,
+    uint64_t address, unsigned *missing_tables);
+enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *,
+    uint64_t *cursor, uint64_t end, uint64_t *address);
+enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t *physical, int *cow);
 /* Consume the data owner and exactly the prepared parents that are published.
  * Failures transfer neither. The caller synchronizes live translations. */
 enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space *,
@@ -75,6 +95,17 @@ enum arch_mmu_status arch_mmu_user_protect_resident_page(
 enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *,
     uint64_t address, uint64_t cookie, uint64_t replacement, uint32_t permissions,
     struct kernel_mm_retirement *);
+/* Mark only the descriptor. The caller synchronizes the live translation. */
+enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *, uint64_t address);
+/* The caller stabilizes the parent tree and owns an unpublished child. Failed
+ * preparation can leave a live child for the caller to destroy. Commit makes
+ * shared private leaves read-only; synchronize before publishing the child. */
+enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *child,
+    struct arch_mmu_user_space *parent, int (*policy)(void *, uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *);
+enum arch_mmu_status arch_mmu_user_space_fork_commit(struct arch_mmu_user_space *parent,
+    struct arch_mmu_user_space *child, struct kernel_raw_rwlock *, int (*policy)(void *, uint64_t),
+    void *, int *changed);
 /* Continue the bounded walk on OK. NOT_MAPPED means that the range is done
  * and may accompany a nonempty retirement batch. Synchronize before release. */
 enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *,
