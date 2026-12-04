@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_LTP_CASE_TIMEOUT = 120
+DEFAULT_LTP_CASE_TIMEOUT = 90
 
 def write_profile(profile, output):
     output.parent.mkdir(parents=True, exist_ok=True)

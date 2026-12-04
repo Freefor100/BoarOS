@@ -4,7 +4,7 @@
 
 兼容机制（第二硬盘布局、环境初始化、`case` 监督器与正式评测脚本）的架构说明见 [OSComp 兼容层说明](../modules/oscomp-compat.md)。
 
-- **按评测组快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-标签差异) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf`](#13-iperf-官方六项测试命令与流量路径) · [`LTP` 测例问题](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（148 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明)
+- **按评测组快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-标签差异) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例问题](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（148 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明)
 
 ---
 
@@ -69,6 +69,87 @@
   /* param->sched_priority = 1（实时优先级范围 1..99；普通分时策略必须为 0） */
   ```
 - **LA64 `linux-sched.so` 预加载说明**：LA64 发布盘中 musl 的 `sched_setparam` / `sched_setscheduler` / `sched_getscheduler` / `sched_getparam` 四个库函数直接返回 `ENOSYS` 而未陷入内核；因此 [prepare.py](../../tests/oscomp/prepare.py) 与 [init.sh](../../tests/oscomp/init.sh) 仅在 LA64 的 musl 子环境中通过 `LD_PRELOAD=/boaros-tools/linux-sched.so`（[sched_compat.c](../../tests/oscomp/sched_compat.c)）把这四个调用改由 `syscall()` 转发到内核 `118..121` 号系统调用，RV64 不挂载该库。
+
+---
+
+### 1.5 lmbench 测量内容与采样设置
+
+初赛用 glibc 和 musl 两种 C 库各运行一组 lmbench，测量常见内核操作的延迟和数据传输速率。两组都排在 Linux 测试项目（Linux Test Project，LTP）之前，共用同一虚拟机的评测预算。下表按发布脚本顺序列出 24 条测量命令。每行以 `./lmbench_all` 加上表中的子命令和参数执行。`-P 1` 指定一个采样工作进程，管道和上下文切换等测项仍会创建完成操作所需的子进程。 [初赛启动脚本](../../tests/oscomp/init.sh) · [发布脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/lmbench/lmbench_testcode.sh)
+
+#### 基础操作延迟
+
+脚本在前三项完成后创建 `/var/tmp`，再用 `touch /var/tmp/lmbench` 准备第 4 至 6 项使用的文件。
+
+| 顺序 | 子命令及参数 | 执行内容与测量目的 |
+| ---: | --- | --- |
+| 1 | `lat_syscall -P 1 null` | 反复调用 `getppid()` 取得父进程的进程标识符，测一次简单系统调用的延迟。 |
+| 2 | `lat_syscall -P 1 read` | 每次从已打开的 `/dev/zero` 读取一个字节，测单字节设备读取的延迟。 |
+| 3 | `lat_syscall -P 1 write` | 每次向已打开的 `/dev/null` 写入一个字节，测单字节设备写入的延迟。 |
+| 4 | `lat_syscall -P 1 stat /var/tmp/lmbench` | 每次按路径调用 `stat()`，测路径查找和文件属性查询的合计延迟。 |
+| 5 | `lat_syscall -P 1 fstat /var/tmp/lmbench` | 先打开文件，再反复对同一文件描述符调用 `fstat()`，测按描述符查询属性的延迟。 |
+| 6 | `lat_syscall -P 1 open /var/tmp/lmbench` | 每次以只读方式打开文件，随后关闭描述符，测一次打开和关闭的合计延迟。 |
+| 7 | `lat_select -n 100 -P 1 file` | 用 `dup()` 得到指向同一临时文件的 100 个描述符，并放入待检查的写就绪集合。以零超时调用 `select()`，检查集合中编号小于 100 的描述符是否可写，测一次就绪检查的延迟。 |
+| 8 | `lat_sig -P 1 install` | 反复用 `sigaction()` 安装 `SIGUSR1` 的信号处理函数，测一次安装的延迟。 |
+| 9 | `lat_sig -P 1 catch` | 先测 `kill(pid, 0)`，其中 `pid` 是当前进程号，参数 0 表示只做目标和权限检查。再测 `kill(pid, SIGUSR1)`，由当前进程执行空的信号处理函数。按每次操作的耗时相减，估算信号交付与处理的额外延迟。 |
+| 10 | `lat_sig -P 1 prot lat_sig` | 先重复第 9 项的两场信号对照，再尝试写入文件 `lat_sig` 的只读映射来触发内存保护异常。从异常处理耗时中扣除估算的信号交付与处理延迟。 |
+| 11 | `lat_pipe -P 1` | 两个进程用两条管道传递数据。一方发出一个字节，另一方读到后回送一个字节，测一次完整往返的延迟。 |
+| 12 | `lat_proc -P 1 fork` | 父进程调用 `fork()`，子进程随后退出。父进程等待并回收子进程，测创建到回收的延迟。 |
+| 13 | `lat_proc -P 1 exec` | 父进程创建子进程，子进程用 `execve()` 直接启动 `/tmp/hello`。父进程等待并回收子进程，测直接启动程序的延迟。发布盘输入的实际执行情况见本节末尾。 |
+| 14 | `lat_proc -P 1 shell` | 脚本先用 `cp hello /tmp` 准备输入。父进程创建子进程，子进程通过 `/bin/sh -c /tmp/hello` 执行命令，父进程等待并回收子进程，测经过命令解释器启动程序的延迟。 |
+
+#### 文件准备与虚拟内存
+
+| 顺序 | 子命令及参数 | 执行内容与测量目的 |
+| ---: | --- | --- |
+| 15 | `lmdd label="File /var/tmp/XXX write bandwidth:" of=/var/tmp/XXX move=1m fsync=1 print=3` | 写入 1 MiB 到 `/var/tmp/XXX`，再调用一次 `fsync()`。统计包含同步的写入速率，以千字节每秒输出。同一文件供后续映射和读取测项使用。 |
+| 16 | `lat_pagefault -P 1 /var/tmp/XXX` | 按随机顺序访问映射中的各页，每次遍历后撤销并重新建立映射。扣除单独测得的重建映射开销，再按访问页数折算缺页处理延迟。 |
+| 17 | `lat_mmap -P 1 512k /var/tmp/XXX` | 反复建立 512 KiB 共享映射，写入映射开头的一小段，再撤销映射，测这一组操作的延迟。 |
+
+#### 文件创建与删除
+
+| 顺序 | 子命令及参数 | 执行内容与测量目的 |
+| ---: | --- | --- |
+| 18 | `lat_fs /var/tmp` | 在 `/var/tmp` 分别测 0、1、4、10 KiB 文件。每种大小分开测创建和删除，共八场，输出每秒可完成的创建次数与删除次数。 |
+
+#### 数据传输带宽
+
+| 顺序 | 子命令及参数 | 执行内容与测量目的 |
+| ---: | --- | --- |
+| 19 | `bw_pipe -P 1` | 一个进程向管道连续写入数据，另一个进程持续读取，测管道的连续传输速率。 |
+| 20 | `bw_file_rd -P 1 512k io_only /var/tmp/XXX` | 复用已打开的文件，每轮把文件位置移回开头并读取 512 KiB，测复用文件描述符时的读取速率。 |
+| 21 | `bw_file_rd -P 1 512k open2close /var/tmp/XXX` | 每轮重新打开文件、读取 512 KiB，再关闭文件，测计入打开和关闭后的读取速率。 |
+| 22 | `bw_mmap_rd -P 1 512k mmap_only /var/tmp/XXX` | 复用已建立的文件映射，每轮遍历 512 KiB 映射区域，测复用映射时的数据读取速率。 |
+| 23 | `bw_mmap_rd -P 1 512k open2close /var/tmp/XXX` | 每轮打开文件、建立映射、遍历 512 KiB、关闭文件并撤销映射，测计入这些操作后的读取速率。 |
+
+#### 上下文切换
+
+| 顺序 | 子命令及参数 | 执行内容与测量目的 |
+| ---: | --- | --- |
+| 24 | `lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96` | 先测管道传递和内存访问的基准开销，再按八种进程数分别测量。进程沿管道组成的环依次传递令牌，每个进程访问 32 KiB 工作集。把一整轮耗时折算到一次交接，再扣除基准开销，估算上下文切换延迟。 |
+
+#### 采样阶段与耗时
+
+**计时框架分三步。**
+
+1. **选择采样窗口。** 发布脚本启动各子程序，每个子程序由 lmbench 的计时库调用 `compute_enough()`，按 **5、10、50、100 毫秒**的顺序检查候选窗口。
+
+   - **先找与候选窗口接近的迭代次数。** 设候选窗口为 `W`，循环次数为 `N`。第一次从 10,000 次循环开始。每轮连续读取 10 次指针，每次读取的地址由上一次的结果给出。对给定的 `N` 连续执行 10 次测量，取最短耗时 `T`。当 `T` 严格落在 `0.98 × W` 和 `1.02 × W` 之间时，使用当前 `N` 继续做比例检查。若 `T` 少于 1 毫秒，下一次把 `N` 放大 10 倍。其他情况下按 `N × W ÷ T + 1` 重新计算并截断为整数。最多检查 10 轮，仍找不到符合条件的次数就试下一档窗口。
+   - **再检查耗时是否按工作量同比增加。** 对找到的 `N` 重新计时，得到基准耗时 `T₀`。随后依次选用 **1.015、1.02、1.035** 三个倍数。每次把循环次数设为 `N × 倍数`，取整数后实测，同时把 `T₀ × 倍数` 截断为整数微秒，作为预期耗时。每组仍执行 10 次测量并取最短值。用「实测与预期耗时之差的绝对值 ÷ 预期耗时」计算相对误差，**每个倍数都须在 0.25% 以内**。例如基准耗时为 10,000 微秒，按 1.02 倍测试时预期为 10,200 微秒。若实测为 10,221 微秒，相对误差约为 0.206%，这一次检查通过。
+   - **三次比例检查都通过时，立即选用当前候选窗口。** 任一比例检查超出误差范围，就停止这一档并试下一档。四档均未通过时采用 1 秒。显式传入 `ENOUGH=10000` 会直接选用 10,000 微秒，跳过整个窗口试测过程。 [窗口选择源码](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lib_timing.c#L1435-L1559)
+
+2. **校准计时开销。** 框架分别估算采一个样本的固定计时成本，以及每次循环的控制成本。这两个结果在子程序首次初始化计时时得到，供后续样本复用。
+
+   - **读取时钟的成本。** `t_overhead()` 在基准窗口不超过 50 毫秒时，在循环内反复调用 `gettimeofday(&tv, NULL)`。框架测 11 组，在「总耗时 ÷ 调用次数」最小的一组取比值，以整数微秒保存，作为每个正式样本扣除一次的固定计时开销。基准窗口超过 50 毫秒时默认取零。环境变量 `TIMING_O` 可以直接指定该值。
+   - **循环控制的成本。** `l_overhead()` 分别测两种循环。第一种每轮解引用一次指针，第二种每轮连续解引用两次。两种各测 11 组，各组先扣除固定计时开销，再除以实际迭代次数，取每种循环最低的单轮耗时。设第一种为 `A`，第二种为 `B`，循环控制开销为 `C`，一次指针解引用耗时为 `D`。框架按 `A = C + D`、`B = C + 2 × D` 估算，得出 `C = 2 × A − B`，低于零时按零处理。例如两种循环的单轮耗时分别为 40 和 70 纳秒，估算的循环控制开销就是 10 纳秒。环境变量 `LOOP_O` 可以用微秒直接指定这个值。
+   - **从正式样本扣除。** 一轮执行 `N` 次被测操作时，框架从整轮实测时间里扣除「一次固定计时开销 + `N × C`」，结果低于零时按零计。初赛的 10 毫秒配置仍执行两种校准，`-N 3` 控制的是后续的正式采样轮数。 [开销校准源码](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lib_timing.c#L1300-L1430) · [正式样本扣除规则](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lib_timing.c#L669-L680)
+
+3. **采集正式样本。** 每个样本重复执行被测操作，框架调整迭代次数，使每轮耗时接近目标窗口。默认每场采 11 轮。以第 24 项 `lat_ctx` 的九场测量为例，若自动窗口退到 1 秒，正式采样目标合计约为 99 秒。10 毫秒窗口配合 `-N 3` 时，目标合计约为 0.27 秒。启动、校准、准备和回收时间另外计算。 [正式采样源码](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lib_timing.c#L659-L742) · [上下文切换场次](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lat_ctx.c#L96-L123)
+
+兼容启动脚本在 lmbench 组导出 `ENOUGH=10000`，并为 24 条命令中的 22 条加上 `-N 3`。例如 `ENOUGH=10000 ./lmbench_all lat_syscall -N 3 -P 1 null` 启动一组工作进程，采集三个样本，每个样本内执行多次 `getppid()`。实际窗口取基准窗口与子项自身下限的较大值。管道往返和管道带宽仍分别使用 1 秒和 2 秒下限，glibc 与 musl 两组的正式采样目标合计从 66 秒降至 18 秒。发布版 `lat_fs` 从第一个参数槽读取目录，在目录前加 `-N 3` 会读错路径，因此保留 `lat_fs /var/tmp` 和 11 轮。它同样采用 10 毫秒基准窗口。`lmdd` 仍执行一次固定工作量的写入与同步。短窗口和少量样本缩减了整组时间，也让结果更容易受偶发调度延迟影响。 [兼容启动脚本](../../tests/oscomp/init.sh) · [计时常量](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/bench.h) · [`lat_fs` 参数解析](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lat_fs.c)
+
+**耗时口径。** 本地单核对照从 glibc 组进入计到 musl 组结束。使用上述配置时，RISC-V 耗时 46.1 秒，LoongArch 耗时 44.2 秒。同一批原配置的两台虚拟机在本地 240 秒诊断上限到达时仍处于 glibc 延迟阶段。平台串口日志能确认两组均已结束，且随后进入 LTP。首个 LTP 测例的 `monotonic_ms` 记录的是从虚拟机启动到该测例开始的累计时间，涵盖此前的所有测试组。单独计算 lmbench 的平台用时，需要它自己的进入和退出时间戳。 [单测例计时代码](../../tests/oscomp/case.c)
+
+进程执行项有一处发布输入需要留意。脚本先运行 `lat_proc -P 1 exec`，再把 `hello` 复制到 `/tmp/hello`。发布盘的 `hello` 是一行没有指定解释器的文本命令。`lat_proc` 直接调用 `execve("/tmp/hello", argv, NULL)`，父进程只等待子进程退出，执行失败时同样会打印耗时。核对进程执行项时应结合程序实际输出与子进程执行结果。 [发布脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/lmbench/lmbench_testcode.sh) · [`lat_proc` 执行与等待](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lat_proc.c)
 
 ---
 
@@ -151,7 +232,7 @@
    - `creat07_child`：仅限 `creat07` 派生并在共享 `LTP_IPC_PATH` 环境变量指向的共享内存完成 IPC 同步的子进程，单独启动调用 `tst_reinit()` 必定报错。
    - 这些辅件（如 `tst_cgctl`、`getrusage03_child`、`creat07_child`）以及 `acct02`、`mincore01` 等在缺少前置上下文时会极快报错退出（无 `Summary:`、计 `0` 分，也不会阻塞队列，因此**不在** [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 中）。
 4. **必须由外部控制进程发信号、喂标准输入或无终止上限压测的测例（在 `ltp-skips.tsv` 中跳过）**：
-   - 部分测试（如 `racer_*`、`iogen`、`mmapstress06`/`07`/`09`、需要外部向进程发 `SIGUSR1` / `SIGINT` / 终止信号才能结束的 `controller-*` 类、`freezer` 无边界压测、需要 `stdin` 读取指令的管道测例）在单独无参数执行时要么无限循环直至被 `case` 监督器在 `120` 秒处强制 `SIGTERM`/`SIGKILL` 杀掉，要么立刻因 `EOF` 报错且没有任何 `Summary:` 得分。
+   - 部分测试（如 `racer_*`、`iogen`、`mmapstress06`/`07`/`09`、需要外部向进程发送信号的 `controller-*`、无边界的 `freezer` 压测和依赖标准输入的管道测例）依赖上游执行器提供参数、控制进程或输入。单独无参运行时，有些会一直等待，直到监督器在 90 秒时开始终止，有些会在读到输入结束后报错，来不及输出计分所需的 `Summary:`。
    - 因此，BoarOS 通过 [ltp-hook.sh](../../tests/oscomp/ltp-hook.sh) 与 [ltp-case.sh](../../tests/oscomp/ltp-case.sh) 对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 跳过此类确定无法计分的项目（详见第 6 节统计清单）。
 
 ---
@@ -247,7 +328,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | | `published-without-libaio` | 1 | 发布盘未链接 `libaio`，导致测试直接退出且无 `Summary:` |
 | **低性价比超时项（13 项）** | `evaluation-time-budget-low-score`（12）、`evaluation-time-budget`（1） | 13 | 单核 QEMU 下耗时 `>= 60` 秒却最多换来 `1~2` 点原始分，按本地初赛 3600 秒时间预算性价比过低 |
 
-> 上述细分项精确加和为 `64 + (26 + 5 + 2) + (9 + 6 + 12 + 5 + 4) + (1 + 1) + (12 + 1) = 148` 项。对于所有长耗时但在 120 秒上限内的其余用例，则由 [case.c](../../tests/oscomp/case.c) 以 `120` 秒独立超时及 `2` 秒 `SIGTERM -> SIGKILL` 宽限期兜底，防止拖垮整个评测队列。
+跳过表共 148 项。其余 LTP 测例各有 **90 秒**的监督上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。降低单项上限可以让后续测例更早开始，同时会提前终止需要 90 秒以上才能完成的测例。 [单测例监督器](../../tests/oscomp/case.c)
 
 ---
 

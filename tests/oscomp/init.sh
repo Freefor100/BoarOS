@@ -28,7 +28,7 @@ export HOME=/ TERM=vt100
 # BOAROS_LOCAL_DISKS
 # BOAROS_CASE_PAYLOAD
 groups=${BOAROS_EVAL_GROUPS:-'basic busybox cyclictest iozone iperf libcbench libctest lmbench lua netperf ltp'}
-export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-120}
+export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-90}
 case " $groups " in
     *' ltp '*)
         # 权限测例通过 C 库从可写根盘查询 root 和 nobody。
@@ -87,7 +87,7 @@ for group in $groups; do
                     /$libc/busybox sh /tmp/boaros-libctest-$libc.sh
                     result=$?
                 fi
-                     elif [ "$group" = iozone ]; then
+            elif [ "$group" = iozone ]; then
                 # RR 时间片是系统参数，本组结束时恢复原值。
                 rr_path=/proc/sys/kernel/sched_rr_timeslice_ms
                 old_rr_ms=$($BB cat "$rr_path") || exit 125
@@ -97,6 +97,18 @@ for group in $groups; do
                 result=$?
                 printf '%s\n' "$old_rr_ms" > "$rr_path" || exit 125
                 trap - EXIT
+            elif [ "$group" = lmbench ]; then
+                export ENOUGH=10000
+                lmbench_script=/tmp/boaros-lmbench-$libc.sh
+                # lat_fs 从固定参数槽读取目录，lmdd 按固定字节数运行。
+                if $BB sed -E \
+                    's@^(\./lmbench_all[[:blank:]]+(lat_(syscall|select|sig|pipe|proc|pagefault|mmap|ctx)|bw_(pipe|file_rd|mmap_rd)))([[:blank:]]|$)@\1 -N 3\5@' \
+                    ./lmbench_testcode.sh > "$lmbench_script"; then
+                    /$libc/busybox sh "$lmbench_script"
+                    result=$?
+                else
+                    result=125
+                fi
             else
                 /$libc/busybox sh ./${group}_testcode.sh
                 result=$?

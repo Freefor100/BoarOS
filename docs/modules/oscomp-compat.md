@@ -95,7 +95,7 @@ LoongArch 手动启动改为 `--arch loongarch` 与独立输出目录，QEMU 使
 4. **测试组遍历与环境隔离**：默认按 `basic`、`busybox`、`cyclictest`、`iozone`、`iperf`、`libcbench`、`libctest`、`lmbench`、`lua`、`netperf`、`ltp` 顺序运行，每组均先 `glibc` 后 `musl`，分别设置独立工作目录与 `LD_LIBRARY_PATH`。
    - glibc 组的 LTP 程序先在发布盘的 `/glibc/lib` 查找共享库，再到只读工具分区 `/boaros-tools` 查找本架构的 `libgcc_s.so.1`。这个库来自官方编译容器的 glibc 目标工具链，为线程退出和取消提供栈展开函数。
    - 对 `basic/run-all.sh` 仅补齐执行权限（原发布镜像为 `0644`）；
-   - 对 `lmbench` 在 `/code/lmbench_src/bin/build/lmbench_all` 建立指向当前 C 库原二进制的链接；
+   - 对 `lmbench` 在 `/code/lmbench_src/bin/build/lmbench_all` 建立指向当前 C 库原二进制的链接。启动脚本为两组设置 10 毫秒基准窗口，并为适用测项指定三轮采样。各子项的最低窗口和参数限制见 [lmbench 测量内容与采样设置](../learning/oscomp-test-issues.md#15-lmbench-测量内容与采样设置)。
    - 进入 `ltp` 组前，在客机可写根盘的 `/etc/passwd` 补齐缺少的 `root` 和 `nobody`。若 `/etc/group` 缺失，则创建含 `root`、`daemon` 和 `nogroup` 的组表。脚本也确保 `$LTPROOT/testcases/bin` 排在 `/$libc` 之前，避免与同名 Lua 驱动脚本 `test.sh` 冲突。
    - `/dev/vdb3` 的挂载与卸载由各原测试程序自行完成；针对 `df01.sh` 使用的预置外部分区，适配后的 `ltp-device.sh` 释放入口先按设备号核查当前挂载表，确认已卸载后结束租用，真实回环设备则继续交由上游 `tst_device` 处理。
 
@@ -104,7 +104,7 @@ LoongArch 手动启动改为 `--arch loongarch` 与独立输出目录，QEMU 使
 - **`libctest` 解释器适配（`libctest-hook.sh`）**：原盘 `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!/bin/sh` 声明行，LoongArch `musl` BusyBox 在参考 Linux 上也会拒绝直接执行。适配脚本仅在 `/tmp` 临时外层脚本副本中将这两行改写为由当前 C 库自带的 `busybox sh` 显式调用，内层脚本、测例参数与判分逻辑一字不改；适配要求恰好找到一处调用位置。其它匹配数量返回 `125`。启用状态与脚本哈希均记入报告的 `script_adaptations` 字段。
 - **LTP 单项监督器（`case.c`）**：`ltp-hook.sh` 在临时脚本副本的单项执行点接入静态无库监督程序 `case`。其运行机制如下：
   1. **进程组隔离与信号范围**。监督器以自身的进程标识符（Process ID，PID）建立测试进程组。子进程通过 `fork` 继承该组，在管道上等到监督器回到原进程组后才执行测例。因此，测试进程组标识符（Process Group ID，PGID）等于监督器的 PID，而直接子进程可以用 `setsid()` 建立自己的会话。超时时，监督器向原测试进程组发送信号，并单独向尚未回收的直接子进程发送同一信号。自行离开测试组的其他后代超出本次监督范围，由首个用户进程退出时的系统清理处理。
-  2. **轮询、超时与测量口径**。监督器用 `wait4(child, &status, WNOHANG, NULL)` 检查直接子进程是否已经退出。未检测到退出时，`nanosleep` 请求休眠 **20 毫秒**。这是轮询间隔，实际发现退出还受监督器何时恢复运行影响。`BOAROS-CASE START` 到 `END` 的 `elapsed_ms` 是监督器按单调时钟测得的经过时间，包含启动、发现退出和清理的时间。默认单项限时为 **120 秒**（`BOAROS_LTP_CASE_TIMEOUT`）。监督器发现超时时先发送 `SIGTERM`，**2 秒**宽限后如果直接子进程仍未退出，再发送 `SIGKILL`。回收直接子进程后，监督器也会向原测试组发送 `SIGKILL` 以清理该组的残留进程。超时返回 **124**，准备或计时错误返回 **125**。
+  2. **轮询、超时与测量口径**。监督器用 `wait4(child, &status, WNOHANG, NULL)` 检查直接子进程是否已经退出。未检测到退出时，`nanosleep` 请求休眠 **20 毫秒**。这是轮询间隔，实际发现退出还受监督器何时恢复运行影响。`BOAROS-CASE START` 到 `END` 的 `elapsed_ms` 是监督器按单调时钟测得的经过时间，包含启动、发现退出和清理的时间。默认单项限时为 **90 秒**（`BOAROS_LTP_CASE_TIMEOUT`）。监督器发现超时时先发送 `SIGTERM`，**2 秒**宽限后如果直接子进程仍未退出，再发送 `SIGKILL`。回收直接子进程后，监督器也会向原测试组发送 `SIGKILL` 以清理该组的残留进程。超时返回 **124**，准备或计时错误返回 **125**。
   3. **跳过表过滤**：通过共享 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 跳过无参直接调用缺少外部控制器/输入的辅助程序以及按时间预算排除的单项，输出跳过原因并返回 125（逐项依据见 [OSComp 官方测例问题与兼容说明](../learning/oscomp-test-issues.md)）；诊断时另可通过 `--diagnostic-exclude` 显式记录 `EXCLUDE`。脚本语法兼容 LoongArch BusyBox `hush` 的实际子集。
   4. **单项配置**。[`ltp-case.sh`](../../tests/oscomp/ltp-case.sh) 在专项选择原版 `keyctl02` 时生成两行配置，用 `KCONFIG_PATH` 指定文件，告知测例 `CONFIG_PREEMPT_RT` 与 `CONFIG_PREEMPT_RT_FULL` 均未启用。变量随该次测例进程退出。正式流程的时间预算跳过表包含此项。
 
@@ -161,7 +161,7 @@ python3 -B tests/oscomp/run.py --arch loongarch --groups ltp \
 
 ### 报告采集与状态判读要点
 
-- **官方容器快照语义**：`make test-oscomp-pre` 通过 `git archive HEAD` 打包已提交代码进入容器，工作区未提交的临时修改不会被混入官方容器评测。官方框架配置为每台虚拟机单核、1 GiB 内存、**3,600 秒**单机总时限（单项 120 秒监督在客户机内部生效，切换测试组不会重置整机 3,600 秒时限）。
+- **官方容器快照语义**：`make test-oscomp-pre` 通过 `git archive HEAD` 打包已提交代码进入容器，工作区未提交的临时修改不会被混入官方容器评测。本地固定的初赛框架配置为每台虚拟机单核、1 GiB 内存、**3,600 秒**单机总时限。客户机内的 **90 秒** LTP 监督上限从每个测例开始计时，整机预算从虚拟机启动起连续计时。
 - **分维度核对结束证据**：汇总报告同时记录上游原始判分、各测试组状态、单项退出码、脚本适配信息以及虚拟机生命周期停止原因（`qemu-exit`、`total-budget-timeout`、`guest-boot-error`、`kernel-runtime-error` 或 `unknown-lifecycle`）。测试组外层退出码为 0 或串口出现 `BOAROS-EVAL COMPLETE` 仅表示脚本完成了遍历，还需结合内核关机收口标记与资源释放检查确认客户机完整退出。
 - **离线重算报告**：若报告采集逻辑更新，无需重跑虚拟机，可直接执行以下命令从既有运行目录的固定输入身份、原始串口与生命周期采样重建报告：
 
