@@ -44,6 +44,12 @@ if [ "$name" = df01.sh ]; then
         exec "$runner" -i "$limit" /boaros-tools/dash "$file"
     fi
 fi
+case "${BOAROS_EVAL_ARCH:-}:$name" in
+    loongarch:mcast-group-multiple-socket.sh|loongarch:mcast-group-same-group.sh)
+        # LTP 的计时函数通过变量名读取调用者的局部变量。
+        exec "$runner" -i "$limit" /boaros-tools/dash "$file"
+        ;;
+esac
 if [ "$name" = keyctl02 ]; then
     # 上游用这两项判断是否要给实时内核的线程回收留出额外时间。
     KCONFIG_PATH="${TMPDIR:-/tmp}/boaros-keyctl02-kconfig"

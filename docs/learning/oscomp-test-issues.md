@@ -297,13 +297,23 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 2. **缺少 `ext2`/`ext3`/`ext4` 制盘与调试工具（影响 `mkfs01`、`fanotify22` 等）**：
    - 问题：磁盘不含 `mke2fs`、`mkfs.ext2/3/4` 及 `debugfs`；其中 `fanotify22` 使用 `debugfs -w` 故意损坏镜像结构触发文件系统错误事件并通过 `fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID, ...)` + `fanotify_mark(..., FAN_MARK_FILESYSTEM, FAN_FS_ERROR, ...)` 监听 `FAN_FS_ERROR`（文件系统错误通知）。
    - 补齐：`local_disks.py` 交叉静态编译了 `e2fsprogs 1.47.2` 的 `mke2fs`、`mke2fs.conf`、`debugfs`，[prepare.py](../../tests/oscomp/prepare.py) 在 `/bin/` 建立对应工具及 `mkfs.ext2/3/4` 软链接并设置 `MKE2FS_CONFIG=/boaros-tools/mke2fs.conf`。
-3. **LA64 `df01.sh` 的 Dash 适配与通用缺失工具**：
-   - **LA64 `df01.sh` 的 `dash` 适配**：仅当用例为 `df01.sh` 且评测架构为 LoongArch（`BOAROS_EVAL_ARCH=loongarch`）时，[ltp-case.sh](../../tests/oscomp/ltp-case.sh) 第 38–46 行改用 `/boaros-tools/dash`（Dash 0.5.12）运行该脚本。原因是 LoongArch 发布盘内的 BusyBox **`hush`** 在执行 `tst_test.sh` 的 `_tst_multiply_timeout sec` 时，无法按变量名读取调用者的局部变量 `sec`。
+3. **LoongArch 的脚本解释器与通用缺失工具**：
+   - **Shell 怎样运行测例**。初赛测试盘使用 BusyBox 提供 `/bin/sh` 以及 `ip`、`sysctl` 等命令。BusyBox 在同一个可执行文件中提供这些工具，执行 `busybox sh` 时启动 Shell，执行 `busybox ip` 时运行网络配置工具。LoongArch 测试盘的 Shell 是 BusyBox 的 `hush`。
+   - **为什么会立刻报超时**。Linux 测试项目（Linux Test Project，LTP）的 `tst_test.sh` 先把默认限时 300 秒存入局部变量 `sec`，然后调用 `_tst_multiply_timeout sec`。参数 `sec` 是变量名。函数里的 `eval "local timeout=\$$1"` 展开为 `local timeout=$sec`，应当从调用它的函数中读到 300，再按 `LTP_TIMEOUT_MUL` 计算限时并写回 `sec`。LoongArch 测试盘的 `hush` 执行这段代码时，`timeout` 为空，后续日志显示限时为 `0h 0m 0s`。LTP 的计时辅助程序收到 `0` 秒就会立即尝试向测例进程组发送终止信号 `SIGTERM`。
+   - **适配范围**。LoongArch 的 `df01.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh` 由 `/boaros-tools/dash`（Dash 0.5.12）解释。原版 LTP 计时函数在默认配置下仍得到 300 秒，初赛对单个测例设置的 90 秒外层监督上限也继续生效。 [脚本启动入口](../../tests/oscomp/ltp-case.sh)
    - **`libgcc_s.so.1`**：放入 `/boaros-tools/libgcc_s.so.1` 供动态链接或测试加载补齐展开库依赖。
    - **仍缺且未注入的工具**：测试盘同时缺少 `quotacheck`（影响 `quota_remount_test01`、`quotactl01`/`06`，且内核未配置磁盘配额系统）、`ldd`（影响 `ldd01.sh`）、`cut` 与 `locale`（导致通过 `check_envval` 检查依赖命令存在性的测试直接退出并返回 `TCONF`）。
 4. **共享测试块设备 `$LTP_DEV` 与环境变量**：
    - [prepare.py](../../tests/oscomp/prepare.py) 与 [inputs.json](../../tests/oscomp/inputs.json) 通过内核驱动和设备节点将第三分区（**2 GiB** ext4 分区 `/dev/vdb3`，`scratch_bytes = 2147483648`、`size_mib = 2048`）导出为 `LTP_DEV=/dev/vdb3`、`LTP_DEV_FS_TYPE=ext4`，并在 `/dev/vda2` 链接第二分区 `/dev/vdb2` 满足依赖特定设备名测试需求。
    - 每个需用到 `$LTP_DEV` 的测试结束后，若测试内部未清理挂载，[ltp-device.sh](../../tests/oscomp/ltp-device.sh) 负责在下次测试前安全卸载并释放占用，防止后续测例收到 `-EBUSY`（`-16`）。
+
+### 5.3 IPv4 组播脚本的驱动登记和工具接口
+
+初赛启动脚本将已编入内核的 `veth` 登记到 `/lib/modules/$(uname -r)/modules.builtin`。`mcast-group-multiple-socket.sh` 的驱动检查从这个文件查找 `veth`。 [初赛启动脚本](../../tests/oscomp/init.sh)
+
+测试盘的 BusyBox `ip` 会略过 `ip link add name <接口> type veth peer name <对端>` 中的对端名称。兼容工具将两个名称一并交给内核创建接口。BusyBox 的 `sysctl` 也缺少 `-b` 选项，兼容工具按脚本期待的格式返回参数值，供脚本在清理时恢复原设置。 [命令适配](../../tests/oscomp/ltp-net-tools.sh)
+
+`mcast-group-multiple-socket.sh` 在 `ulimit -n 4000` 失败后会提前进入清理。组播辅助进程尚未启动时，清理函数把空字符串传给 `pkill -SIGHUP -f`，从而匹配到评测进程。文件描述符额度、组播资源和网络配置均已接通，该项继续由正式流程执行。紧随其后的 `mcast-group-same-group.sh` 复用相同接口，重新配置后检查同一组的多套接字加入和退出。 [IPv4 组播实现](../modules/kernel-network.md)
 
 ---
 
@@ -347,7 +357,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 ### 7.2 CAgent（并发编程助手智能体评测任务）
 
-- **测例行为与版本要求**：`cagent_testcode.sh` 依次检验工作环境与 10 个并发编程/构建子任务；其中进程与动态运行时探针检查 `uname(160)` 或 `/proc/sys/kernel/osrelease` 返回的版本信息（[final-2026-init.sh](../../tests/oscomp/final-2026-init.sh) 启动脚本配合标准 rootfs 启动，内核发布串为 `6.7.0-boaros`）。
+- **测例行为与版本要求**。`cagent_testcode.sh` 依次检查运行环境与 10 个并发编程和构建子任务。其中的进程和运行时探针通过 `uname()`（系统调用编号 160）或 `/proc/sys/kernel/osrelease` 查询内核版本。BoarOS 的 `uname -r` 显示 `6.7.0-boaros`。 [决赛启动脚本](../../tests/oscomp/final-2026-init.sh)
 - **官方权重与文档小笔误**：
   - [judge_cagent-glibc.py](https://github.com/oscomp/testsuits-for-oskernel/blob/b5ec6ef8497e1818cbdec3b54bb722f036e57972/judge/judge_cagent-glibc.py) 第 9–20、41–56 行定义 10 个子任务：4 个 `Easy`（每个 `13.5` 分，限时 20 秒）、5 个 `Medium`（每个 `20.0` 分，限时 25–30 秒）与 1 个 `Hard`（`27.0` 分，限时 35 秒）；基础分为 `4×13.5 + 5×20.0 + 27.0 = 181.0` 分。
   - 若任务成功完成且耗时严格小于一半超时上限（`0 < elapsed_ms < timeout_ms / 2`），额外获得 `10%` 耗时奖励（`weight * 0.1`），即全满分总计 `199.1` 分（注：上游 `README.md` 第 33、55 行文字手算误将 Hard 含奖励写作 `30.6` 与总分 `200`，实际以判分脚本 `27.0 + 2.7 = 29.7`、总分 `199.1` 为准）。

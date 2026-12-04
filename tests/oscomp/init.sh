@@ -31,6 +31,14 @@ groups=${BOAROS_EVAL_GROUPS:-'basic busybox cyclictest iozone iperf libcbench li
 export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-90}
 case " $groups " in
     *' ltp '*)
+        $BB ln -sf /boaros-tools/ltp-net-tools.sh /bin/ip
+        $BB ln -sf /boaros-tools/ltp-net-tools.sh /bin/sysctl
+        modules_dir=/lib/modules/$($BB uname -r)
+        $BB mkdir -p "$modules_dir"
+        : >> "$modules_dir/modules.dep"
+        if ! $BB grep -Fxq 'kernel/drivers/net/veth.ko' "$modules_dir/modules.builtin" 2>/dev/null; then
+            printf '%s\n' 'kernel/drivers/net/veth.ko' >> "$modules_dir/modules.builtin"
+        fi
         # 权限测例通过 C 库从可写根盘查询 root 和 nobody。
         $BB mkdir -p /etc
         root_entry='root:x:0:0:root:/root:/bin/sh'

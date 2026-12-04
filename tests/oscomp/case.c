@@ -18,6 +18,8 @@
 #define NR_WAIT SYS_wait4
 #define NR_KILL SYS_kill
 #define NR_EXIT SYS_exit_group
+#define NR_SOCKET SYS_socket
+#define NR_SENDTO SYS_sendto
 #else
 #include "../common/raw_syscall.h"
 #define NR_WRITE 64
@@ -34,6 +36,8 @@
 #define NR_WAIT 260
 #define NR_KILL 129
 #define NR_EXIT 94
+#define NR_SOCKET 198
+#define NR_SENDTO 206
 #endif
 
 static long call(long number, long x, long y, long z, long u, long v, long w)
@@ -207,8 +211,61 @@ static int run(int argc, char **argv, char **envp, int interpret)
     return status & 127 ? 128 + (status & 127) : (status >> 8) & 255;
 }
 
+/* RTM_NEWLINK with LINKINFO/INFO_DATA/VETH_INFO_PEER and both interface names. */
+static unsigned name_size(const char *name)
+{
+    unsigned length=0;
+    while (length<16 && name[length]) length++;
+    return length && length<16 ? length+1 : 0;
+}
+
+static unsigned append_route_attribute(unsigned char *request,unsigned at,unsigned type,
+    const char *value,unsigned length)
+{
+    unsigned size=4+length;
+    request[at]=(unsigned char)size;
+    request[at+1]=(unsigned char)(size>>8);
+    request[at+2]=(unsigned char)type;
+    request[at+3]=(unsigned char)(type>>8);
+    if (value) for (unsigned i=0;i<length;i++) request[at+4+i]=(unsigned char)value[i];
+    return at+((size+3)&~3U);
+}
+
+static int create_veth(const char *left,const char *right)
+{
+    unsigned left_length=name_size(left),right_length=name_size(right);
+    if (!left_length || !right_length) return 2;
+    unsigned char request[128];
+    volatile unsigned char *zero=request;
+    for (unsigned i=0;i<sizeof(request);i++) zero[i]=0;
+    request[4]=16; /* RTM_NEWLINK */
+    request[6]=5; request[7]=6; /* REQUEST | ACK | CREATE | EXCL */
+    request[8]=1; /* Sequence number */
+    unsigned link=append_route_attribute(request,32,3,left,left_length);
+    unsigned data=append_route_attribute(request,link+4,1,"veth",5);
+    unsigned peer=data+4;
+    unsigned end=append_route_attribute(request,peer+20,3,right,right_length);
+    append_route_attribute(request,peer,1,0,end-peer-4);
+    append_route_attribute(request,data,2,0,end-data-4);
+    append_route_attribute(request,link,18,0,end-link-4);
+    request[0]=(unsigned char)end;
+
+    long fd=call(NR_SOCKET,16,2,0,0,0,0); /* AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE */
+    if (fd<0) return setup_error("veth-socket",fd);
+    long result=call(NR_SENDTO,fd,(long)request,end,0,0,0);
+    if (result>=0) {
+        struct { unsigned length; unsigned short type,flags; unsigned sequence,port; int error; } ack;
+        do { result=call(NR_READ,fd,(long)&ack,sizeof(ack),0,0,0); } while (result==-4);
+        if (result>=0) result=result==(long)sizeof(ack) && ack.type==2 && ack.sequence==1 ? ack.error : -71;
+    }
+    call(NR_CLOSE,fd,0,0,0,0,0);
+    return result ? setup_error("veth-create",result) : 0;
+}
+
 static int timed_run(int argc, char **argv, char **envp)
 {
+    if (argc==4 && argv[1][0]=='-' && argv[1][1]=='v' && !argv[1][2])
+        return create_veth(argv[2],argv[3]);
     /* -i selects a script interpreter while preserving the logged script name. */
     int interpret = argc > 1 && argv[1][0] == '-' && argv[1][1] == 'i' && !argv[1][2];
     if (interpret) { argc--; argv++; }
