@@ -1243,7 +1243,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
                 return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
             file->vfs_closed = 1U;
         }
-#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
         else if (file->kind == KERNEL_OPEN_FILE_KIND_IO_URING) {
             if (kernel_io_uring_release_file(file)) return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
             file->vfs_closed = 1;
