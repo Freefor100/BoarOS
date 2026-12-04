@@ -34,6 +34,27 @@ static int block_write_aligned(struct kernel_block_device *device, uint64_t offs
     }
     return error;
 }
+
+static struct kernel_block_write_window *block_write_window(struct kernel_open_file_description *file,
+    uint32_t flags)
+{
+    if (!(__atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) & BLOCK_OPEN_EXCLUSIVE) ||
+        (flags & (KERNEL_FILES_O_DIRECT | KERNEL_FILES_O_DSYNC)))
+        return NULL;
+    struct kernel_block_write_window *window = __atomic_load_n(&file->block_window, __ATOMIC_ACQUIRE);
+    if (window) return window;
+    size_t bytes = kernel_block_raw_window_bytes(file->block);
+    if (bytes <= sizeof(*window) + kernel_block_logical_size(file->block) ||
+        kernel_heap_allocate(file->heap, bytes, (void **)&window))
+        return NULL;
+    *window = (struct kernel_block_write_window){.device=file->block, .capacity=bytes - sizeof(*window)};
+    struct kernel_block_write_window *other = NULL;
+    if (__atomic_compare_exchange_n(&file->block_window, &other, window, 0,
+            __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return window;
+    kernel_heap_release(file->heap, window);
+    return other;
+}
+
 int kernel_block_file_open(struct kernel_open_file_description *file, uint64_t number, uint32_t flags)
 {
     int initialized = kernel_loop_initialize(file->heap);
@@ -49,11 +70,23 @@ void kernel_block_file_close(struct kernel_open_file_description *file)
 {
     if (!file->block) return;
     struct kernel_block_device *device = file->block;
+    if (file->block_window) {
+        kernel_block_drain_window(file->block_window, 1);
+        kernel_heap_release(file->heap, file->block_window);
+        file->block_window = NULL;
+    }
     file->block = 0;
     kernel_block_close(device, file, file->open_flags);
 }
+int kernel_block_file_flush_writes(struct kernel_open_file_description *file)
+{
+    struct kernel_block_write_window *window = __atomic_load_n(&file->block_window, __ATOMIC_ACQUIRE);
+    if (!window) return 0;
+    KERNEL_SERVICE_SCOPE(service);
+    return block_error(kernel_block_drain_window(window, 0));
+}
 int kernel_block_file_sync(struct kernel_open_file_description *file)
-{ KERNEL_SERVICE_SCOPE(service); return block_error(kernel_block_flush(file->block)); }
+{ KERNEL_SERVICE_SCOPE(service); return block_error(kernel_block_flush_raw(file->block)); }
 
 int kernel_block_file_fallocate(struct kernel_open_file_description *file,
     unsigned mode, uint64_t offset, uint64_t length)
@@ -120,6 +153,7 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
         if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_FILES_STATUS_STATE;
         *result = -KERNEL_ENOMEM; return 0;
     }
+    struct kernel_block_write_window *write_window = writing ? block_write_window(file, flags) : NULL;
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
     uint64_t total = 0;
     int error = 0;
@@ -145,7 +179,15 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
              * mapping or DMA ownership after the synchronous request. */
             size_t accepted = direct ? copied - copied % sector : copied;
             if (accepted && (direct || (!within && accepted % sector == 0))) {
-                error = block_write_aligned(device, offset + total, buffer, accepted, &completed);
+                enum kernel_block_status pending = write_window ?
+                    kernel_block_buffer_write(write_window, offset + total, buffer, accepted) :
+                    KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+                if (pending == KERNEL_BLOCK_STATUS_NOT_SUBMITTED)
+                    error = block_write_aligned(device, offset + total, buffer, accepted, &completed);
+                else if (!pending) {
+                    completed = accepted;
+                    kernel_task_account_write(accepted);
+                } else error = block_error(pending);
             } else if (accepted) error = block_error(kernel_block_write_bytes(device, offset + total,
                 buffer, accepted, buffer + window, sector, &completed));
             total += completed;

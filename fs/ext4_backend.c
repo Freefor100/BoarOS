@@ -3700,7 +3700,7 @@ static int ext4_backend_wait_writeback(struct kernel_vfs_instance *instance,
 {
     struct lwext4_mount_adapter *adapter=lwext4_instance(instance);
     if (wait->device_phase) {
-        kernel_block_wait_write_phase(adapter->block);
+        if (kernel_block_wait_write_phase(adapter->block)) return -KERNEL_EIO;
         return lwext4_error(mount_error(adapter));
     }
     return lwext4_error(journal_wait(adapter, wait->sequence, wait->kind));

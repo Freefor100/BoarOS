@@ -126,6 +126,9 @@ static int write_needs_rmw(struct kernel_block_device *device,uint64_t offset,si
 
 static uint64_t capacity(const struct kernel_block_device *device)
 { return __atomic_load_n(&device->capacity_bytes, __ATOMIC_ACQUIRE); }
+
+size_t kernel_block_raw_window_bytes(struct kernel_block_device *device)
+{ return physical(device)->raw_window_bytes; }
 /* Registry updates never sleep. IRQ masking also excludes same-hart preemption;
  * the atomic word protects dynamic device publication across harts. */
 static unsigned char registry_busy;
@@ -214,6 +217,94 @@ static void block_request_put(struct kernel_block_device **device)
     kernel_block_get_device(device); \
     struct kernel_block_device *request_owner __attribute__((cleanup(block_request_put))) = device
 
+/* The exclusive transfer guard keeps the buffer stable through device
+ * completion. On error the owner retains the full range for retry. */
+static enum kernel_block_status drain_raw_window(struct kernel_block_device *disk)
+{
+    struct kernel_block_write_window *window = disk->raw_window;
+    enum kernel_block_status status = write_backend(window->device, window->offset,
+        window->data, window->size);
+    if (!status) {
+        window->size = 0;
+        disk->raw_window = NULL;
+    }
+    return status;
+}
+
+enum kernel_block_status kernel_block_drain_window(struct kernel_block_write_window *window, int closing)
+{
+    struct kernel_block_device *disk = physical(window->device);
+    KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&disk->transfer_lock, &transfer);
+    if (disk->raw_window != window) return KERNEL_BLOCK_STATUS_OK;
+    enum kernel_block_status status = drain_raw_window(disk);
+    if (status && closing) {
+        __atomic_store_n(&disk->raw_write_error, status, __ATOMIC_RELAXED);
+        disk->raw_window = NULL;
+        window->size = 0;
+    }
+    return status;
+}
+
+static inline int raw_window_overlaps(struct kernel_block_device *device,
+    uint64_t offset, uint64_t size)
+{
+    const struct kernel_block_write_window *window = physical(device)->raw_window;
+    if (!window || !size || offset > UINT64_MAX - device->start_bytes) return 0;
+    uint64_t start = device->start_bytes + offset;
+    uint64_t dirty = window->device->start_bytes + window->offset;
+    return start <= dirty ? dirty - start < size : start - dirty < window->size;
+}
+
+/* Retain the caller's guard through its operation. A disjoint request never
+ * waits on dirty data in another partition. */
+static enum kernel_block_status drain_raw_overlap_locked(struct kernel_block_device *device,
+    uint64_t offset, uint64_t size, struct kernel_lock_guard *guard)
+{
+    struct kernel_block_device *disk = physical(device);
+    if (!guard->write) {
+        kernel_lock_release(guard);
+        kernel_rwlock_write(&disk->transfer_lock, guard);
+        if (!raw_window_overlaps(device, offset, size)) return KERNEL_BLOCK_STATUS_OK;
+    }
+    return drain_raw_window(disk);
+}
+
+static inline enum kernel_block_status drain_raw_overlap(struct kernel_block_device *device,
+    uint64_t offset, uint64_t size, struct kernel_lock_guard *guard)
+{
+    return raw_window_overlaps(device, offset, size) ?
+        drain_raw_overlap_locked(device, offset, size, guard) : KERNEL_BLOCK_STATUS_OK;
+}
+
+enum kernel_block_status kernel_block_buffer_write(struct kernel_block_write_window *window,
+    uint64_t offset, const void *data, size_t size)
+{
+    struct kernel_block_device *device = window->device, *disk = physical(device);
+    KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&disk->transfer_lock, &transfer);
+    const uint64_t limit = capacity(device);
+    if (offset > limit || size > limit - offset) return KERNEL_BLOCK_STATUS_OUT_OF_RANGE;
+    if (kernel_block_read_only(device)) return KERNEL_BLOCK_STATUS_READ_ONLY;
+    if (!size || size > window->capacity || write_needs_rmw(device, offset, size))
+        return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+    size_t index = 0;
+    if (disk->raw_window) {
+        if (disk->raw_window == window && offset >= window->offset &&
+            offset - window->offset <= window->size &&
+            size <= window->capacity - (offset - window->offset)) {
+            index = offset - window->offset;
+        } else {
+            enum kernel_block_status status = drain_raw_window(disk);
+            if (status) return status;
+        }
+    }
+    if (!window->size) window->offset = offset;
+    memcpy(window->data + index, data, size);
+    if (index + size > window->size) window->size = index + size;
+    disk->raw_window = window;
+    __atomic_store_n(&disk->raw_needs_flush, 1, __ATOMIC_RELAXED);
+    return KERNEL_BLOCK_STATUS_OK;
+}
+
 void kernel_block_note_writeback(struct kernel_block_device *device)
 {
     struct kernel_block_device *disk = physical(device);
@@ -245,6 +336,9 @@ enum kernel_block_status kernel_block_flush_through(struct kernel_block_device *
     else kernel_rwlock_write(&disk->transfer_lock, &transfer);
     if (target && __atomic_load_n(&disk->flushed_writeback_epoch, __ATOMIC_RELAXED) >= target)
         return KERNEL_BLOCK_STATUS_OK;
+    struct kernel_block_device *view = target ? device : disk;
+    enum kernel_block_status pending = drain_raw_overlap(view, 0, capacity(view), &transfer);
+    if (pending) return pending;
     uint64_t completed = kernel_block_writeback_epoch(disk);
     enum kernel_block_status result;
     if (disk->flush != 0) {
@@ -256,13 +350,24 @@ enum kernel_block_status kernel_block_flush_through(struct kernel_block_device *
         result = disk->cache_mode == KERNEL_BLOCK_CACHE_WRITETHROUGH
             ? KERNEL_BLOCK_STATUS_OK : KERNEL_BLOCK_STATUS_UNSUPPORTED;
     }
-    if (result == KERNEL_BLOCK_STATUS_OK)
+    if (result == KERNEL_BLOCK_STATUS_OK) {
         __atomic_store_n(&disk->flushed_writeback_epoch, completed, __ATOMIC_RELEASE);
+        if (!disk->raw_window && __atomic_load_n(&disk->raw_needs_flush, __ATOMIC_RELAXED))
+            __atomic_store_n(&disk->raw_needs_flush, 0, __ATOMIC_RELAXED);
+    }
     return result;
 }
 
 enum kernel_block_status kernel_block_flush(struct kernel_block_device *device)
 { return kernel_block_flush_through(device, 0); }
+
+enum kernel_block_status kernel_block_flush_raw(struct kernel_block_device *device)
+{
+    enum kernel_block_status status = kernel_block_flush(device);
+    if (status) return status;
+    return __atomic_exchange_n(&physical(device)->raw_write_error,
+        KERNEL_BLOCK_STATUS_OK, __ATOMIC_RELAXED);
+}
 
 enum kernel_block_status kernel_block_zero_range(struct kernel_block_device *device,
     uint64_t offset, uint64_t size, int keep_size)
@@ -282,10 +387,27 @@ enum kernel_block_status kernel_block_zero_range(struct kernel_block_device *dev
     if (offset % device->logical_block_size || size % device->logical_block_size ||
         absolute % disk->logical_block_size || size % disk->logical_block_size)
         return KERNEL_BLOCK_STATUS_INVALID;
+    struct kernel_block_write_window *covered = NULL;
+    if (raw_window_overlaps(device, offset, size)) {
+        struct kernel_block_write_window *window = disk->raw_window;
+        uint64_t dirty = window->device->start_bytes + window->offset;
+        if (dirty >= absolute && dirty - absolute <= size && window->size <= size - (dirty - absolute))
+            covered = window;
+        else {
+            enum kernel_block_status status = drain_raw_window(disk);
+            if (status) return status;
+        }
+    }
     uint64_t started = block_io_begin(device);
     enum kernel_block_status result = disk->zero(disk->context, absolute, size);
     block_io_end(device, BLOCK_IO_WRITE, started, result ? 0 : size);
-    if (result == KERNEL_BLOCK_STATUS_OK) kernel_task_account_write(size);
+    if (result == KERNEL_BLOCK_STATUS_OK) {
+        if (covered) {
+            covered->size = 0;
+            disk->raw_window = NULL;
+        }
+        kernel_task_account_write(size);
+    }
     return result;
 }
 
@@ -302,6 +424,8 @@ enum kernel_block_status kernel_block_read_at(
     BLOCK_REQUEST(device);
     struct kernel_block_device *disk = physical(device);
     KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_read(&disk->transfer_lock, &transfer);
+    enum kernel_block_status pending = drain_raw_overlap(device, offset, size, &transfer);
+    if (pending) return pending;
     const uint64_t limit = capacity(device);
     if (offset > limit ||
         (uint64_t)size > limit - offset) {
@@ -335,6 +459,8 @@ enum kernel_block_status kernel_block_write_at(
         kernel_lock_release(&transfer);
         kernel_rwlock_write(&disk->transfer_lock,&transfer);
     }
+    enum kernel_block_status pending = drain_raw_overlap(device, offset, size, &transfer);
+    if (pending) return pending;
     const uint64_t limit = capacity(device);
     if (offset > limit ||
         (uint64_t)size > limit - offset) {
@@ -405,6 +531,8 @@ enum kernel_block_status kernel_block_write_batch_prio(
         kernel_lock_release(&transfer);
         kernel_rwlock_write(&disk->transfer_lock,&transfer);
     }
+    enum kernel_block_status pending = drain_raw_overlap(device, 0, capacity(device), &transfer);
+    if (pending) return pending;
     const uint64_t limit = capacity(device);
     int nonempty = 0;
     uint64_t first=UINT64_MAX,last=0,submitted=0;
@@ -568,7 +696,12 @@ static enum kernel_block_status write_phase(struct kernel_block_device *device,
         if (try_only) {
             if (!kernel_rwlock_try_read(&disk->transfer_lock, &transfer))
                 return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
-        } else kernel_rwlock_read(&disk->transfer_lock, &transfer);
+            if (raw_window_overlaps(device, 0, limit)) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+        } else {
+            kernel_rwlock_read(&disk->transfer_lock, &transfer);
+            enum kernel_block_status pending = drain_raw_overlap(device, 0, limit, &transfer);
+            if (pending) return pending;
+        }
         uint64_t started = block_io_begin(device);
         const struct translated_phase phase = { next, next_context, device->start_bytes };
         enum kernel_block_status result = device->start_bytes ?
@@ -590,11 +723,12 @@ enum kernel_block_status kernel_block_try_write_phase(struct kernel_block_device
 
 /* A failed try-write owns no device I/O. Wait for the same two admission
  * qualifications with file-system and page-cache ownership released. */
-void kernel_block_wait_write_phase(struct kernel_block_device *device)
+enum kernel_block_status kernel_block_wait_write_phase(struct kernel_block_device *device)
 {
     struct kernel_block_device *disk=physical(device);
     KERNEL_LOCK_SCOPE(io); kernel_rwlock_read(&disk->phase_barrier, &io);
     KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_read(&disk->transfer_lock, &transfer);
+    return drain_raw_overlap(device, 0, capacity(device), &transfer);
 }
 
 struct translated_completion {
@@ -654,10 +788,12 @@ enum kernel_block_status kernel_block_read_batch(struct kernel_block_device *dev
     BLOCK_REQUEST(device);
     struct kernel_block_device *disk = physical(device);
     KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_read(&disk->transfer_lock, &transfer);
-    const uint64_t limit = capacity(device);
     for (size_t i = 0; i < count; i++) {
         spans[i].completed = 0; spans[i].status = KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
     }
+    enum kernel_block_status pending = drain_raw_overlap(device, 0, capacity(device), &transfer);
+    if (pending) return pending;
+    const uint64_t limit = capacity(device);
     uint64_t submitted=0;
     uintptr_t first = UINTPTR_MAX, last = 0;
     for (size_t i = 0; i < count; i++) {
@@ -708,6 +844,29 @@ enum kernel_block_status kernel_block_read_batch(struct kernel_block_device *dev
 static struct kernel_block_device *registered_devices;
 static kernel_block_devnode_fn devnode_publisher;
 static uint64_t registration_generation;
+
+void kernel_block_sync_buffered(void)
+{
+    uintptr_t irq = registry_lock();
+    uint64_t limit = registration_generation, cursor = 0;
+    for (;;) {
+        struct kernel_block_device *next = NULL;
+        for (struct kernel_block_device *device = registered_devices; device; device = device->registry_next) {
+            uint64_t id = device->registration_generation;
+            if (device->registered && !device->parent && id > cursor && id <= limit &&
+                (!next || id < next->registration_generation) &&
+                __atomic_load_n(&device->raw_needs_flush, __ATOMIC_RELAXED)) next = device;
+        }
+        if (!next) { registry_unlock(irq); return; }
+        cursor = next->registration_generation;
+        if (next->references == UINT32_MAX) __builtin_trap();
+        next->references++;
+        registry_unlock(irq);
+        (void)kernel_block_flush(next);
+        kernel_block_put(next);
+        irq = registry_lock();
+    }
+}
 
 static void block_identity(const struct kernel_block_device *device,
     struct kernel_block_identity_snapshot *out)
@@ -939,6 +1098,19 @@ int kernel_block_unregister(struct kernel_block_device *device)
         /* Stop new opens while retaining the name reservation. An existing
          * open, partition or mount already prevented us from entering here. */
         device->registered = 0;
+        if (!device->parent && (__atomic_load_n(&device->raw_needs_flush, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&device->raw_write_error, __ATOMIC_RELAXED))) {
+            device->registering = 1;
+            registry_unlock(irq);
+            enum kernel_block_status status = kernel_block_flush_raw(device);
+            irq = registry_lock();
+            device->registering = 0;
+            if (status) {
+                device->registered = 1;
+                registry_unlock(irq);
+                return -KERNEL_EIO;
+            }
+        }
         kernel_block_devnode_fn publish = devnode_publisher;
         if (publish) {
             device->registering = 1;
@@ -1065,16 +1237,16 @@ void kernel_block_close(struct kernel_block_device *device, const void *owner, u
     registry_unlock(irq);
     finish_notification(device, notify);
 }
-void kernel_block_set_capacity(struct kernel_block_device *device, uint64_t bytes)
+enum kernel_block_status kernel_block_set_capacity(struct kernel_block_device *device, uint64_t bytes)
 {
     if (device->parent) __builtin_trap();
-    kernel_block_get_device(device);
-    {
-        KERNEL_LOCK_SCOPE(io); kernel_rwlock_write(&device->phase_barrier, &io);
-        KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&device->transfer_lock, &transfer);
-        __atomic_store_n(&device->capacity_bytes, bytes, __ATOMIC_RELEASE);
-    }
-    kernel_block_put(device);
+    BLOCK_REQUEST(device);
+    KERNEL_LOCK_SCOPE(io); kernel_rwlock_write(&device->phase_barrier, &io);
+    KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&device->transfer_lock, &transfer);
+    enum kernel_block_status pending = drain_raw_overlap(device, 0, capacity(device), &transfer);
+    if (pending) return pending;
+    __atomic_store_n(&device->capacity_bytes, bytes, __ATOMIC_RELEASE);
+    return KERNEL_BLOCK_STATUS_OK;
 }
 int kernel_block_read_only(const struct kernel_block_device *device)
 {
@@ -1091,6 +1263,7 @@ int kernel_block_set_read_only(struct kernel_block_device *device, int read_only
     struct kernel_block_device *disk = physical(device);
     KERNEL_LOCK_SCOPE(io); kernel_rwlock_write(&disk->phase_barrier, &io);
     KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&disk->transfer_lock, &transfer);
+    if (read_only && drain_raw_overlap(device, 0, capacity(device), &transfer)) return -KERNEL_EIO;
     __atomic_store_n(&device->read_only, !!read_only, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1105,6 +1278,8 @@ static enum kernel_block_status byte_io(struct kernel_block_device *device,
     struct kernel_block_device *disk = physical(device);
     KERNEL_LOCK_SCOPE(transfer); if (writing) kernel_rwlock_write(&disk->transfer_lock, &transfer);
     else kernel_rwlock_read(&disk->transfer_lock, &transfer);
+    enum kernel_block_status pending = drain_raw_overlap(device, 0, capacity(device), &transfer);
+    if (pending) return pending;
     const uint64_t limit = capacity(device);
     if (offset > limit || size > limit - offset)
         return KERNEL_BLOCK_STATUS_OUT_OF_RANGE;
@@ -1321,6 +1496,7 @@ int kernel_block_scan_gpt(struct kernel_block_device *disk,
     BLOCK_REQUEST(disk);
     KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&disk->transfer_lock, &transfer);
     uint64_t bytes = capacity(disk);
+    if (drain_raw_overlap(disk, 0, bytes, &transfer)) return -KERNEL_EIO;
     if (bytes < 68 * 512 || bytes % 512) return -KERNEL_EINVAL;
     uint64_t end = bytes / 512 - 1;
     unsigned char sector[512];

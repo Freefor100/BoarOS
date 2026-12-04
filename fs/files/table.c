@@ -1429,7 +1429,8 @@ static enum kernel_files_status close_fd(
         }
         clear_fd_slot_locked(record, slot, (uint32_t)fd);
     }
-    *linux_result = 0;
+    *linux_result = description->kind == KERNEL_OPEN_FILE_KIND_BLOCK ?
+        kernel_block_file_flush_writes(description) : 0;
     return release_detached(files, description, 1, kernel_task_current());
 }
 

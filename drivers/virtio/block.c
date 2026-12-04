@@ -2273,6 +2273,9 @@ enum virtio_block_status virtio_block_init(
     result.block.write_batch = result.read_only != 0U ? 0 : virtio_block_write_batch;
     result.block.write_batch_prio = result.read_only != 0U ? 0 : virtio_block_write_batch_prio;
     result.block.write_phase = result.read_only != 0U ? 0 : virtio_block_write_phase;
+    if (!result.read_only)
+        result.block.raw_window_bytes = result.max_segment_size < VIRTIO_BLOCK_TRANSFER_BYTES ?
+            result.max_segment_size : VIRTIO_BLOCK_TRANSFER_BYTES;
     if (!result.read_only && result.max_zero_sectors) result.block.zero = virtio_block_zero;
     result.block.flush = virtio_block_flush;
     result.block.flush_allows_reads = 1;
@@ -2371,6 +2374,8 @@ enum virtio_block_status virtio_block_destroy(
     device->block.write_batch_prio = 0;
     device->block.write_phase = 0;
     device->block.write_phase_bytes = 0;
+    device->block.raw_window_bytes = 0;
+    device->block.zero = 0;
     device->block.flush = 0;
     device->block.cache_mode = KERNEL_BLOCK_CACHE_UNKNOWN;
     device->block.capacity_bytes = 0U;

@@ -492,6 +492,7 @@ enum kernel_syscall_status syscall_handle_sync(
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         KERNEL_FS_PATHS(paths, fs);
         kernel_vfs_sync_all(paths.root);
+        kernel_block_sync_buffered();
     }
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value = result;
