@@ -31,14 +31,16 @@ if [ "${1:-all}" = ext2 ]; then
         mkfs.ext2 -q -F -b "$size" "$work/test.img"
         timeout 30 "$work/probe" "$work/test.img" ext2-namespace
         check_fs "$work/test.img"
-        cp "$work/test.img" "$work/io.img"
-        writes=$(timeout 30 "$work/probe" "$work/io.img" ext2-io 0)
-        [ "$writes" -gt 1 ]
-        check_fs "$work/io.img"
-        for write in 1 "$writes"; do
+        for operation in ext2-io ext2-exchange-io; do
             cp "$work/test.img" "$work/io.img"
-            timeout 30 "$work/probe" "$work/io.img" ext2-io "$write"
-            timeout 30 "$work/probe" "$work/io.img" ext2-dirty
+            writes=$(timeout 30 "$work/probe" "$work/io.img" "$operation" 0)
+            [ "$writes" -gt 1 ]
+            check_fs "$work/io.img"
+            for write in 1 "$writes"; do
+                cp "$work/test.img" "$work/io.img"
+                timeout 30 "$work/probe" "$work/io.img" "$operation" "$write"
+                timeout 30 "$work/probe" "$work/io.img" ext2-dirty
+            done
         done
         truncate -s 2M "$work/full.img"
         mkfs.ext2 -q -F -b "$size" "$work/full.img"

@@ -301,55 +301,30 @@ static int proc_group_visible(struct kernel_task *leader)
     return leader->accounted && !leader->retirement && proc_visible(leader);
 }
 
-static struct kernel_task *find_member(kernel_pid_t pid, uint64_t identity)
-{
-    struct kernel_task *leader;
-    {
-        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        leader = process_find_identity(pid, KERNEL_PID_TGID);
-        if (!leader || process_identity_generation(leader) != identity ||
-            !leader->accounted || leader->retirement) return 0;
-        scheduler_task_get_locked(leader);
-    }
-    int visible = proc_group_visible(leader);
-    {
-        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        visible = visible && leader->accounted && !leader->retirement &&
-                  process_find_identity(pid, KERNEL_PID_TGID) == leader &&
-                  process_identity_generation(leader) == identity;
-    }
-    if (!visible) { scheduler_task_put(leader); return 0; }
-    return leader;
-}
-
-static struct kernel_task *find_thread(kernel_pid_t tid, uint64_t identity);
-
-static struct kernel_task *find_resource_owner(kernel_pid_t pid,
-                                                uint64_t identity)
-{
-    int thread = !!(identity & KERNEL_PROC_THREAD_TARGET);
-    identity &= ~KERNEL_PROC_THREAD_TARGET;
-    struct kernel_task *leader = thread ? find_thread(pid, identity) :
-        find_member(pid, identity);
-    int departing;
-    {
-        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        departing = leader && (leader->retirement || leader->proc_exiting);
-    }
-    if (departing) { scheduler_task_put(leader); return 0; }
-    return leader;
-}
-
-
-static struct kernel_task *find_thread(kernel_pid_t tid, uint64_t identity)
+static struct kernel_task *find_proc_task(kernel_pid_t pid, uint64_t generation,
+                                            enum kernel_pid_role role, bool resource)
 {
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-    struct kernel_task *task = process_find_identity(tid, KERNEL_PID_TID);
-    struct kernel_pid *id = process_identity(task, KERNEL_PID_TID);
-    if (!task || !id || id->generation != identity || !task->accounted ||
-        task->retirement || !proc_visible(task)) return 0;
+    struct kernel_task *task = process_find_identity(pid, role);
+    struct kernel_pid *id = task ? process_identity(task, role) : NULL;
+    if (!id || id->generation != generation || !task->accounted ||
+        task->retirement || (resource && task->proc_exiting) || !proc_visible(task))
+        return NULL;
     scheduler_task_get_locked(task);
     return task;
+}
+
+static struct kernel_task *find_member(kernel_pid_t pid, uint64_t identity)
+{ return find_proc_task(pid, identity, KERNEL_PID_TGID, false); }
+
+static struct kernel_task *find_thread(kernel_pid_t tid, uint64_t identity)
+{ return find_proc_task(tid, identity, KERNEL_PID_TID, false); }
+
+static struct kernel_task *find_resource_owner(kernel_pid_t pid, uint64_t identity)
+{
+    enum kernel_pid_role role = (identity & KERNEL_PROC_THREAD_TARGET) ?
+        KERNEL_PID_TID : KERNEL_PID_TGID;
+    return find_proc_task(pid, identity & ~KERNEL_PROC_THREAD_TARGET, role, true);
 }
 
 int kernel_proc_thread_resources_live(kernel_pid_t tid, uint64_t identity)

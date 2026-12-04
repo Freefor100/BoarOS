@@ -728,10 +728,22 @@ static void ext2_namespace(struct ext4_fs *fs)
 
     CHECK(ext4_create_child("/", from, "dir", 0040755,
         0, NULL, NULL, NULL, uid, gid) == EOK);
+    uint32_t source = inode("/to/target");
+    CHECK(ext4_link_child("/", source, from, "alias", 5) == EOK);
+    CHECK(links(fs, source) == 2 && inode("/from/alias") == source);
+    CHECK(rename_entry(from, "dir", to, "target", EXT4_RENAME_EXCHANGE, &out) == EOK);
+    CHECK(out.changed && dotdot(fs, directory("/to/target")) == to);
+    CHECK(links(fs, from) == 2 && links(fs, to) == 3);
+    content("/from/dir", "source");
+    CHECK(rename_entry(from, "dir", to, "target", EXT4_RENAME_EXCHANGE, &out) == EOK);
+    CHECK(out.changed && dotdot(fs, directory("/from/dir")) == from);
+    CHECK(links(fs, from) == 3 && links(fs, to) == 2);
+    bool last = false;
+    CHECK(ext4_unlink_child("/", from, "alias", false, &orphan, &last) == EOK && !last);
+    CHECK(links(fs, source) == 1);
     CHECK(rename_entry(from, "dir", to, "moved", 0, &out) == EOK);
     CHECK(dotdot(fs, directory("/to/moved")) == to);
     CHECK(links(fs, from) == 2 && links(fs, to) == 3);
-    bool last = false;
     CHECK(ext4_unlink_child("/", to, "moved", true, &orphan, &last) == EOK && last);
     CHECK(ext4_orphan_free("/", orphan) == EOK);
     CHECK(links(fs, to) == 2);
@@ -743,6 +755,10 @@ static void ext2_namespace(struct ext4_fs *fs)
         0, NULL, NULL, NULL, uid, gid) == EROFS);
     CHECK(ext4_remount("/", false) == EOK);
     CHECK(ext4_create_child("/", to, "read-write", 0100644,
+        0, NULL, NULL, NULL, uid, gid) == EOK);
+    CHECK(ext4_create_child("/", from, "exchange-directory", 0040755,
+        0, NULL, NULL, NULL, uid, gid) == EOK);
+    CHECK(ext4_create_child("/", to, "exchange-marker", 0020000,
         0, NULL, NULL, NULL, uid, gid) == EOK);
     CHECK(write_batches > 0);
     puts("PASS ext2 namespace, open overwritten inode and last-reference reclaim");
@@ -776,15 +792,20 @@ static void nojournal_full(struct ext4_fs *fs)
         fs->ext2_format ? "ext2" : "ext4");
 }
 
-static void ext2_failed_create(struct ext4_fs *fs, unsigned index)
+static void ext2_publish(struct ext4_fs *fs, unsigned index, bool exchange)
 {
     uint32_t root = EXT4_INODE_ROOT_INDEX;
     unsigned long long writes = disk.writes, flushes = disk.flushes;
     if (index) disk.fail_write = disk.writes + index;
-    int result = ext4_create_child("/", root, "created", 0100644,
-        0, NULL, NULL, NULL, 0, 0);
+    struct ext4_rename_result out = {0};
+    int result = exchange ?
+        rename_entry(directory("/from"), "exchange-directory", directory("/to"),
+                     "exchange-marker", EXT4_RENAME_EXCHANGE, &out) :
+        ext4_create_child("/", root, "created", 0100644, 0, NULL, NULL, NULL, 0, 0);
     if (!index) {
         CHECK(result == EOK && disk.flushes == flushes);
+        if (exchange)
+            CHECK(out.changed && dotdot(fs, directory("/to/exchange-marker")) == directory("/to"));
         printf("%llu\n", (unsigned long long)disk.writes - writes);
         return;
     }
@@ -844,10 +865,10 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[2], "ext2-namespace")) ext2_namespace(dev.fs);
     else if (!strcmp(argv[2], "ext2-full") || !strcmp(argv[2], "nojournal-full"))
         nojournal_full(dev.fs);
-    else if (!strcmp(argv[2], "ext2-io")) {
+    else if (!strcmp(argv[2], "ext2-io") || !strcmp(argv[2], "ext2-exchange-io")) {
         CHECK(argc == 4);
         unsigned index = strtoul(argv[3], NULL, 10);
-        ext2_failed_create(dev.fs, index);
+        ext2_publish(dev.fs, index, !strcmp(argv[2], "ext2-exchange-io"));
         if (index) return 0;
     }
     else if (!strcmp(argv[2], "exchange")) exchange_entries(dev.fs);

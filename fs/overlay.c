@@ -1129,7 +1129,8 @@ int kernel_overlay_mount(struct kernel_heap *heap,uint64_t flags,const struct ke
         if (!is_dir(up) || !is_dir(work)) return -KERNEL_ENOTDIR;
         if (work->file.mount!=up->file.mount) return -KERNEL_EINVAL;
         struct kernel_vfs_instance *instance=up->file.mount->private_data;
-        if (strcmp(instance->ops->type,"ext4") && strcmp(instance->ops->type,"ext3"))
+        if (!instance->ops->exchange_support || !instance->ops->xattr ||
+            !instance->ops->mknod || !instance->ops->export)
             return -KERNEL_EOPNOTSUPP;
         if (kernel_vfs_mount_is_readonly(up->file.mount)) return -KERNEL_EROFS;
     }
