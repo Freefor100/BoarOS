@@ -1,5 +1,6 @@
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/signal.h>
+#include <arch/aarch64/sve.h>
 #include <arch/task.h>
 #include <kernel/cpu.h>
 #include <kernel/errno.h>
@@ -10,7 +11,11 @@
 #include <kernel/vdso.h>
 #include <string.h>
 
-enum { FPSIMD_MAGIC = 0x46508001, ESR_MAGIC = 0x45535201, SIGNAL_RECORD_BYTES = 4096 };
+enum {
+    FPSIMD_MAGIC = 0x46508001, ESR_MAGIC = 0x45535201,
+    SVE_MAGIC = 0x53564501, EXTRA_MAGIC = 0x45585401,
+    SIGNAL_RECORD_BYTES = 4096, RECORD_ALIGN = 16,
+};
 struct signal_record { uint32_t magic, size; };
 struct fpsimd_record {
     struct signal_record header;
@@ -18,6 +23,15 @@ struct fpsimd_record {
     uint64_t vector[32][2];
 };
 struct esr_record { struct signal_record header; uint64_t syndrome; };
+struct sve_record {
+    struct signal_record header;
+    uint16_t vl, flags, reserved[2];
+};
+struct extra_record {
+    struct signal_record header;
+    uint64_t datap;
+    uint32_t size, reserved[3];
+};
 
 /* Linux AArch64 ucontext up to the reserved extension area. */
 struct signal_prefix {
@@ -32,14 +46,22 @@ struct signal_frame_data {
     struct signal_prefix prefix;
     struct fpsimd_record fpsimd;
     struct esr_record esr;
-    uint64_t end[2];
 };
 struct signal_backtrace { uint64_t fp, lr; };
 _Static_assert(offsetof(struct signal_prefix, fault_address) == 304, "arm64 signal mcontext");
 _Static_assert(sizeof(struct signal_prefix) == 592, "arm64 signal reserved area");
 _Static_assert(sizeof(struct fpsimd_record) == 528, "arm64 signal FP record");
+_Static_assert(sizeof(struct sve_record) == RECORD_ALIGN, "arm64 SVE record header");
+_Static_assert(sizeof(struct extra_record) == 32, "arm64 extra record");
 
-void aarch64_fpsimd_save(struct aarch64_fpsimd_state *);
+uint64_t aarch64_user_minsigstksz(void)
+{
+    unsigned vl = aarch64_sve_max_vl();
+    uint64_t extended = sizeof(struct signal_frame_data) + sizeof(struct extra_record) +
+        sizeof(struct sve_record) + aarch64_sve_aligned_size(vl) + 3 * RECORD_ALIGN +
+        sizeof(struct signal_backtrace);
+    return extended > 5120U ? extended : 5120U;
+}
 
 static _Noreturn void bad_signal_frame(void)
 {
@@ -74,10 +96,19 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     }
     uint64_t old_sp = frame->user.sp;
     uint64_t top = kernel_signal_stack_prepare(task, old_sp, delivery->flags, &data.prefix.stack) & ~15UL;
-    const uint64_t reserved = sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES;
-    if (top < reserved + sizeof(struct signal_backtrace)) bad_signal_frame();
+    unsigned exception = frame->user.esr >> 26;
+    int with_esr = delivery->info.code > 0 && (delivery->info.signal == 7 || delivery->info.signal == 11) &&
+        (exception == 0x20 || exception == 0x24);
+    size_t fixed = offsetof(struct signal_frame_data, esr) + (with_esr ? sizeof(data.esr) : 0);
+    unsigned vl = task->fpu.sve_vl;
+    size_t sve_size = vl ? sizeof(struct sve_record) +
+        (task->fpu.sve_live ? aarch64_sve_aligned_size(vl) : 0) : 0;
+    size_t frame_size = sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES;
+    int extended = fixed + sve_size + RECORD_ALIGN > frame_size;
+    if (extended) frame_size = fixed + sizeof(struct extra_record) + sve_size + 2 * RECORD_ALIGN;
+    if (top < frame_size + sizeof(struct signal_backtrace)) bad_signal_frame();
     uint64_t backtrace = top - sizeof(struct signal_backtrace);
-    uint64_t sp = backtrace - reserved;
+    uint64_t sp = backtrace - frame_size;
     if (!kernel_signal_stack_frame_valid(&data.prefix.stack, old_sp, delivery->flags, sp, top))
         bad_signal_frame();
 
@@ -89,20 +120,43 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     data.prefix.sp = old_sp;
     data.prefix.pc = frame->user.pc;
     data.prefix.pstate = frame->user.pstate & aarch64_user_pstate_mask();
-    if (kernel_cpu_current()->fpsimd_owner == task->fpu.image)
-        aarch64_fpsimd_save(task->fpu.image);
+    aarch64_task_fp_save(&task->fpu);
+    if (task->fpu.sve_live) aarch64_sve_sync_low_lanes(&task->fpu, 0);
     data.fpsimd.header = (struct signal_record){FPSIMD_MAGIC, sizeof(data.fpsimd)};
     data.fpsimd.fpcr = task->fpu.image->fpcr;
     data.fpsimd.fpsr = task->fpu.image->fpsr;
     memcpy(data.fpsimd.vector, task->fpu.image->vector, sizeof(data.fpsimd.vector));
-    unsigned exception = frame->user.esr >> 26;
-    if (delivery->info.code > 0 && (delivery->info.signal == 7 || delivery->info.signal == 11) &&
-        (exception == 0x20 || exception == 0x24)) {
+    if (with_esr) {
         data.esr.header = (struct signal_record){ESR_MAGIC, sizeof(data.esr)};
         data.esr.syndrome = frame->user.esr;
     }
     struct signal_backtrace record = {frame->user.x[29], frame->user.x[30]};
-    write_frame(mm, sp, &data, sizeof(data));
+    write_frame(mm, sp, &data, fixed);
+    static const unsigned char zeros[2 * RECORD_ALIGN];
+    uint64_t cursor = sp + fixed;
+    if (extended) {
+        struct extra_record extra = {
+            .header = {EXTRA_MAGIC, sizeof(extra)},
+            .datap = cursor + sizeof(extra) + RECORD_ALIGN,
+            .size = sve_size + RECORD_ALIGN,
+        };
+        write_frame(mm, cursor, &extra, sizeof(extra));
+        write_frame(mm, cursor + sizeof(extra), zeros, RECORD_ALIGN);
+        cursor = extra.datap;
+    }
+    size_t pad = 0;
+    if (sve_size) {
+        struct sve_record sve = { .header = {SVE_MAGIC, sve_size}, .vl = vl };
+        write_frame(mm, cursor, &sve, sizeof(sve));
+        cursor += sizeof(sve);
+        if (task->fpu.sve_live) {
+            size_t payload = aarch64_sve_payload_size(vl);
+            write_frame(mm, cursor, aarch64_sve_data(&task->fpu), payload);
+            cursor += payload;
+            pad = aarch64_sve_aligned_size(vl) - payload;
+        }
+    }
+    write_frame(mm, cursor, zeros, pad + RECORD_ALIGN);
     write_frame(mm, backtrace, &record, sizeof(record));
     frame->user.x[0] = delivery->info.signal;
     if (delivery->flags & LINUX_SA_SIGINFO) {
@@ -147,24 +201,58 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
     if (prefix.pstate & ~aarch64_user_pstate_mask()) bad_signal_frame();
 
     struct fpsimd_record fp;
-    int fp_found = 0, esr_found = 0;
-    const uint64_t base = sp + sizeof(prefix);
+    int fp_found = 0, esr_found = 0, extended = 0;
+    uint64_t sve_at = 0;
+    size_t sve_size = 0;
+    uint64_t base = sp + sizeof(prefix);
+    size_t limit = SIGNAL_RECORD_BYTES;
     unsigned offset = 0;
     for (;;) {
         struct signal_record record;
-        if (offset > SIGNAL_RECORD_BYTES - 16) bad_signal_frame();
+        if (offset > limit - RECORD_ALIGN) bad_signal_frame();
         read_frame(mm, base + offset, &record, sizeof(record));
         if (!record.magic && !record.size) break;
-        if (!record.size || (record.size & 15U) || record.size > SIGNAL_RECORD_BYTES - offset)
+        if (!record.size || (record.size & 15U) || record.size > limit - offset)
             bad_signal_frame();
-        if (record.magic == FPSIMD_MAGIC && record.size == sizeof(fp) && !fp_found) {
+        if (record.magic == FPSIMD_MAGIC && record.size == sizeof(fp) && !fp_found && !extended) {
             read_frame(mm, base + offset, &fp, sizeof(fp));
             if (fp.header.magic != FPSIMD_MAGIC || fp.header.size != sizeof(fp)) bad_signal_frame();
             fp_found = 1;
-        } else if (record.magic == ESR_MAGIC && record.size == sizeof(struct esr_record) && !esr_found)
+        } else if (record.magic == ESR_MAGIC && record.size == sizeof(struct esr_record) && !esr_found && !extended)
             esr_found = 1;
-        else bad_signal_frame();
+        else if (record.magic == SVE_MAGIC && !sve_at && task->fpu.sve_vl) {
+            sve_at = base + offset;
+            sve_size = record.size;
+        } else if (record.magic == EXTRA_MAGIC && !extended && task->fpu.sve_vl &&
+                   record.size == sizeof(struct extra_record) && limit - offset - record.size >= RECORD_ALIGN) {
+            struct extra_record extra;
+            struct signal_record end;
+            read_frame(mm, base + offset, &extra, sizeof(extra));
+            read_frame(mm, base + offset + record.size, &end, sizeof(end));
+            uint64_t next = base + offset + record.size + RECORD_ALIGN;
+            if (end.magic || end.size || extra.datap != next || (extra.size & 15U) || extra.size < RECORD_ALIGN ||
+                extra.size > sizeof(struct sve_record) + aarch64_sve_aligned_size(task->fpu.sve_vl) + RECORD_ALIGN ||
+                next >= ARCH_MMU_USER_LIMIT || extra.size > ARCH_MMU_USER_LIMIT - next) bad_signal_frame();
+            base = next;
+            limit = extra.size;
+            offset = 0;
+            extended = 1;
+            continue;
+        } else bad_signal_frame();
         offset += record.size;
+    }
+    int sve_live = 0;
+    if (sve_at) {
+        struct sve_record sve;
+        read_frame(mm, sve_at, &sve, sizeof(sve));
+        if (sve.header.magic != SVE_MAGIC || sve.header.size != sve_size ||
+            sve.vl != task->fpu.sve_vl || sve.flags) bad_signal_frame();
+        sve_live = sve_size != sizeof(sve);
+        if (sve_live) {
+            if (sve_size < sizeof(sve) + aarch64_sve_aligned_size(sve.vl) || aarch64_sve_reserve(task))
+                bad_signal_frame();
+            read_frame(mm, sve_at + sizeof(sve), aarch64_sve_data(&task->fpu), aarch64_sve_payload_size(sve.vl));
+        }
     }
     if (!fp_found || kernel_signal_update_blocked(task, LINUX_SIG_SETMASK, &prefix.mask[0], NULL))
         bad_signal_frame();
@@ -178,4 +266,6 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
     memcpy(task->fpu.image->vector, fp.vector, sizeof(fp.vector));
     task->fpu.image->fpsr = fp.fpsr;
     task->fpu.image->fpcr = fp.fpcr;
+    task->fpu.sve_live = sve_live;
+    if (sve_live) aarch64_sve_sync_low_lanes(&task->fpu, 1);
 }

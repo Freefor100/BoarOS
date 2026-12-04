@@ -1,5 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/sve.h>
 #endif
 #include "../../fs/cgroup_internal.h"
 #include "private.h"
@@ -242,6 +244,8 @@ void scheduler_task_collect(void)
          * with the container; queue quiescence and page disposal stay outside raw. */
 #if defined(__riscv)
         riscv_vector_release(task);
+#elif defined(BOAROS_ARCH_AARCH64)
+        aarch64_sve_release(&task->fpu);
 #endif
         if (task->cgroup) {
             kernel_cgroup_put(task->cgroup);

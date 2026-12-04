@@ -58,6 +58,7 @@ def linux_reference(directory, cross, prepare=False):
     with (directory / 'configure.log').open('w') as out:
         subprocess.run(command + ['allnoconfig'], env=env, check=True, stdout=out, stderr=subprocess.STDOUT)
     required = {'CONFIG_ARM64_4K_PAGES=y', 'CONFIG_ARM64_VA_BITS=39', 'CONFIG_SMP=y', 'CONFIG_NR_CPUS=8',
+                'CONFIG_ARM64_SVE=y', 'CONFIG_COREDUMP=y', 'CONFIG_ELF_CORE=y', 'CONFIG_RSEQ=y',
                 '# CONFIG_NUMA is not set', 'CONFIG_FUTEX=y', 'CONFIG_FILE_LOCKING=y',
                 'CONFIG_SERIAL_AMBA_PL011_CONSOLE=y', 'CONFIG_UNIX98_PTYS=y',
                 'CONFIG_RTC_DRV_PL031=y', 'CONFIG_RTC_HCTOSYS=y', 'CONFIG_RTC_INTF_DEV=y',

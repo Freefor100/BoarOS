@@ -14,6 +14,7 @@
 #include <arch/smp.h>
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/sve.h>
 #elif !defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/riscv/hwprobe.h>
 #endif
@@ -94,8 +95,13 @@
 #define PROC_DISKSTATS_INODE (PROC_STAT_INODE + 1U)
 #define PROC_VERSION_INODE (PROC_DISKSTATS_INODE + 1U)
 #define PROC_TAINTED_INODE (PROC_VERSION_INODE + 1U)
+#define PROC_ABI_INODE (PROC_TAINTED_INODE + 1U)
+#define PROC_SVE_DEFAULT_INODE (PROC_ABI_INODE + 1U)
 #define PROC_TAINT_MASK ((1U << 20) - 1U)
 static uint32_t kernel_taint_flags;
+#if defined(BOAROS_ARCH_AARCH64)
+static const char proc_sve_default_name[] = "sve_default_vector_length";
+#endif
 
 static const char *const proc_key_quota_names[KERNEL_KEY_QUOTA_COUNT] = {
     [KERNEL_KEY_QUOTA_MAXKEYS] = "maxkeys",
@@ -497,10 +503,22 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         if (length==6U && !memcmp(name,"kernel",6U)) *inode=PROC_KERNEL_INODE;
         else if (length==2U && !memcmp(name,"fs",2U)) *inode=PROC_FS_INODE;
         else if (length==2U && !memcmp(name,"vm",2U)) *inode=PROC_VM_INODE;
+#if defined(BOAROS_ARCH_AARCH64)
+        else if (length == 3 && !memcmp(name, "abi", 3) && aarch64_sve_max_vl()) *inode = PROC_ABI_INODE;
+#endif
         else return -KERNEL_ENOENT;
         *mode = KERNEL_VFS_S_IFDIR | 0555U;
         return 0;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (parent == PROC_ABI_INODE) {
+        if (length != sizeof(proc_sve_default_name) - 1 || memcmp(name, proc_sve_default_name, length))
+            return -KERNEL_ENOENT;
+        *inode = PROC_SVE_DEFAULT_INODE;
+        *mode = KERNEL_VFS_S_IFREG | 0644U;
+        return 0;
+    }
+#endif
     if (parent==PROC_FS_INODE) {
         if (length==6 && !memcmp(name,"aio-nr",6)) *inode=PROC_AIO_NR_INODE;
         else if (length==10 && !memcmp(name,"aio-max-nr",10)) *inode=PROC_AIO_MAX_NR_INODE;
@@ -807,6 +825,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_FS_INODE && inode != PROC_AIO_NR_INODE && inode != PROC_AIO_MAX_NR_INODE &&
          inode != PROC_LEASE_BREAK_TIME_INODE && inode != PROC_PIPE_MAX_SIZE_INODE &&
          inode != PROC_KERNEL_INODE && inode != PROC_VM_INODE &&
+         inode != PROC_ABI_INODE && inode != PROC_SVE_DEFAULT_INODE &&
          inode != PROC_KEYS_INODE && !proc_is_key_quota(inode) && !proc_is_shm_limit(inode) &&
          inode != PROC_NR_HUGEPAGES_INODE && inode != PROC_RT_PERIOD_INODE &&
          inode != PROC_RT_RUNTIME_INODE && inode != PROC_RR_TIMESLICE_INODE && inode != PROC_PID_MAX_INODE &&
@@ -848,7 +867,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           !(inode >= (UINT64_C(1)<<30U) && proc_inode_kind(inode)==PROC_PID_FDINFO_KIND))) ||
         ((inode == PROC_ROOT_INODE || inode == PROC_SYSVIPC_INODE || inode == PROC_NET_INODE ||
           inode == PROC_SYS_INODE || inode == PROC_KERNEL_INODE || inode == PROC_VM_INODE || inode == PROC_FS_INODE ||
-          inode == PROC_KEYS_INODE) &&
+          inode == PROC_KEYS_INODE || inode == PROC_ABI_INODE) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) ||
         ((inode == PROC_SELF_INODE || inode == PROC_THREAD_SELF_INODE || inode == PROC_MOUNTS_INODE) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFLNK) ||
@@ -865,7 +884,8 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           inode == PROC_PID_MAX_INODE || inode == PROC_NR_HUGEPAGES_INODE || inode == PROC_SYSVIPC_SHM_INODE ||
           inode == PROC_SYSVIPC_SEM_INODE || inode == PROC_SYSVIPC_MSG_INODE ||
           inode == PROC_NET_ROUTE_INODE || inode == PROC_HOSTNAME_INODE ||
-          inode == PROC_DOMAINNAME_INODE || proc_is_key_quota(inode) || proc_is_shm_limit(inode)) &&
+          inode == PROC_DOMAINNAME_INODE || inode == PROC_SVE_DEFAULT_INODE ||
+          proc_is_key_quota(inode) || proc_is_shm_limit(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG))
         return -KERNEL_EINVAL;
     if (inode >= (UINT64_C(1) << 30U)) {
@@ -889,6 +909,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               inode==PROC_UNPRIVILEGED_BPF_INODE || inode==PROC_NR_HUGEPAGES_INODE || inode==PROC_AIO_MAX_NR_INODE ||
                               inode==PROC_LEASE_BREAK_TIME_INODE || inode==PROC_PIPE_MAX_SIZE_INODE ||
                               inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
+                              inode == PROC_SVE_DEFAULT_INODE ||
                               proc_is_key_quota(inode) || proc_is_shm_limit(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
     if (inode==PROC_AIO_NR_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
@@ -945,6 +966,7 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
         node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
         node->inode == PROC_DROP_CACHES_INODE || node->inode == PROC_TAINTED_INODE ||
+        node->inode == PROC_SVE_DEFAULT_INODE ||
         proc_is_key_quota(node->inode) ||
         proc_is_shm_limit(node->inode)) {
         /* sysctl table permissions use effective UID and grant no DAC bypass. */
@@ -1060,6 +1082,21 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         *type = position < 2U ? 4U : 8U;
         return 1;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (directory == PROC_ABI_INODE || (directory == PROC_SYS_INODE && position == 5 && aarch64_sve_max_vl())) {
+        static const char *const entries[] = {".", "..", proc_sve_default_name};
+        static const uint64_t ids[] = {PROC_ABI_INODE, PROC_SYS_INODE, PROC_SVE_DEFAULT_INODE};
+        if (directory == PROC_ABI_INODE && position >= 3) return 0;
+        const char *entry = directory == PROC_SYS_INODE ? "abi" : entries[position];
+        size_t length = strlen(entry) + 1U;
+        if (name_size < length) return -KERNEL_ERANGE;
+        memcpy(name, entry, length);
+        *next_position = position + 1U;
+        *inode = directory == PROC_SYS_INODE ? PROC_ABI_INODE : ids[position];
+        *type = directory == PROC_SYS_INODE || position < 2 ? 4U : 8U;
+        return 1;
+    }
+#endif
     if (directory==PROC_VM_INODE || directory==PROC_FS_INODE || directory==PROC_SYS_INODE) {
         static const char *const sys[] = {".","..","kernel","vm","fs"};
         static const uint64_t sys_ids[] = {PROC_SYS_INODE,PROC_ROOT_INODE,PROC_KERNEL_INODE,PROC_VM_INODE,PROC_FS_INODE};
@@ -1777,6 +1814,10 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             value = (int64_t)(kernel_sched_rr_slice_ns() / UINT64_C(1000000));
         else if (node->inode == PROC_UNPRIVILEGED_BPF_INODE)
             value = kernel_bpf_unprivileged_get();
+#if defined(BOAROS_ARCH_AARCH64)
+        else if (node->inode == PROC_SVE_DEFAULT_INODE)
+            value = aarch64_sve_default_vl();
+#endif
         else {
             int64_t period, runtime;
             kernel_scheduler_rt_bandwidth_get(&period, &runtime);
@@ -1852,6 +1893,10 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
     } else if (node->inode==PROC_NR_HUGEPAGES_INODE) {
         if (negative) return -KERNEL_EINVAL;
         result=kernel_hstate_set_default_pool(node->instance->heap,value);
+#if defined(BOAROS_ARCH_AARCH64)
+    } else if (node->inode == PROC_SVE_DEFAULT_INODE) {
+        result = aarch64_sve_set_default_vl((int)(negative ? -(int64_t)value : (int64_t)value));
+#endif
     } else if(node->inode==PROC_UNPRIVILEGED_BPF_INODE)
         result=negative || value>2?-KERNEL_EINVAL:kernel_bpf_unprivileged_set((unsigned)value);
     else if (node->inode == PROC_RR_TIMESLICE_INODE)
@@ -2677,6 +2722,7 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         {AARCH64_HWCAP_SHA1, " sha1"}, {AARCH64_HWCAP_SHA2, " sha2"},
         {AARCH64_HWCAP_CRC32, " crc32"}, {AARCH64_HWCAP_ATOMICS, " atomics"},
         {AARCH64_HWCAP_CPUID, " cpuid"},
+        {AARCH64_HWCAP_SVE, " sve"},
     };
     static const char feature_label[] = "Features\t:";
     static const char architecture[] = "\nCPU architecture: 8\n";

@@ -38,6 +38,14 @@ void aarch64_kernel_context_prepare(struct arch_switch_context *context, uintptr
     };
 }
 
+void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root)
+{
+    uint64_t previous = arch_mmu_current_context();
+    if (arch_mmu_switch_context(root)) __builtin_trap();
+    aarch64_user_enter(frame);
+    if (arch_mmu_switch_context(previous)) __builtin_trap();
+}
+
 void aarch64_user_resume(struct aarch64_user_frame *frame, uint64_t root,
                          struct aarch64_fpsimd_state *state)
 {
@@ -51,10 +59,7 @@ void aarch64_user_resume(struct aarch64_user_frame *frame, uint64_t root,
         aarch64_fpsimd_restore(state);
         cpu->fpsimd_owner = state;
     }
-    uint64_t previous = arch_mmu_current_context();
-    if (arch_mmu_switch_context(root)) __builtin_trap();
-    aarch64_user_enter(frame);
-    if (arch_mmu_switch_context(previous)) __builtin_trap();
+    aarch64_user_enter_context(frame, root);
 }
 
 void aarch64_user_forget_fpsimd(struct aarch64_fpsimd_state *state)

@@ -1,5 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/sve.h>
 #endif
 #include <kernel/credentials.h>
 #include <kernel/seccomp.h>
@@ -52,6 +54,12 @@ enum kernel_syscall_status syscall_handle_prctl(
     if(option==69 || option==70) {
         decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value=riscv_vector_control(caller,option,request->arguments[1]);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+#elif defined(BOAROS_ARCH_AARCH64)
+    if (option == AARCH64_PR_SVE_SET_VL || option == AARCH64_PR_SVE_GET_VL) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_sve_prctl(caller, option, request->arguments[1]);
         return KERNEL_SYSCALL_STATUS_OK;
     }
 #endif

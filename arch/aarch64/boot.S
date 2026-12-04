@@ -11,6 +11,14 @@
     mov     x1, #0x33ff              // No EL2 trap for EL1/EL0 FP or SIMD use
     msr     cptr_el2, x1
     mrs     x1, id_aa64pfr0_el1
+    ubfx    x2, x1, #32, #4        // SVE
+    cbz     x2, .Lno_sve_el2\@
+    mrs     x2, cptr_el2
+    bic     x2, x2, #(1 << 8)      // TZ: allow EL1 SVE
+    msr     cptr_el2, x2
+    mov     x2, #15
+    msr     S3_4_C1_C2_0, x2       // ZCR_EL2.LEN: leave the full range to EL1
+.Lno_sve_el2\@:
     ubfx    x1, x1, #24, #4         // GIC CPU interface system registers
     cbz     x1, .Lno_gic_sysregs\@
     mrs     x1, icc_sre_el2

@@ -1,5 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/sve.h>
 #endif
 #include "private.h"
 #include "ptrace_internal.h"
@@ -523,6 +525,8 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
 {
 #if defined(__riscv)
     if(note==RISCV_VECTOR_NOTE)return riscv_vector_ptrace(caller,t,address,writing);
+#elif defined(BOAROS_ARCH_AARCH64)
+    if (note == AARCH64_NT_ARM_SVE) return aarch64_sve_ptrace(caller, t, address, writing);
 #endif
     struct {uint64_t base,length;} iov;
     int error=copy_word_range(caller,&iov,address,sizeof(iov),1);

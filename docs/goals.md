@@ -69,6 +69,10 @@ AArch64 页表后端使用共用的准备和回收结构。调用者先准备数
 
 支持分支目标识别（Branch Target Identification，BTI）的处理器执行间接分支时可能设置处理器状态（Process State，PSTATE）的分支类型字段 `BTYPE`。当所有在线核都支持该字段时，内核在信号帧中保存并允许恢复它，信号返回仍校验特权状态位。`make test-aarch64-user-features` 在每个在线核读取整个标识寄存器窗口，并检查允许与拒绝的结果、信号处理后的继续执行，以及读入零寄存器时栈指针保持原值。
 
+可伸缩向量扩展（Scalable Vector Extension，SVE）使用在线处理器共同支持的向量长度。线程用 `PR_SVE_GET_VL` 查询当前长度，用 `PR_SVE_SET_VL` 设置长度及其执行新程序时的继承方式。`/proc/sys/abi/sve_default_vector_length` 控制以后执行新程序时采用的默认长度。内核在首次使用时为线程分配向量现场，切换线程或处理器时保存并恢复向量、谓词和首次故障寄存器（First Fault Register，FFR）。普通系统调用保留与浮点及向量寄存器 `V0` 至 `V31` 共享的低 128 位，清除其余向量位和谓词状态。
+
+信号帧通过 `sve_context` 保存长度及现场，需要更大空间时通过 `extra_context` 指向扩展区。调试器通过 `NT_ARM_SVE` 读取和修改线程现场，核心转储也为每个线程保存这一记录。`make test-aarch64-sve` 对照 Linux 验证向量长度上限为 64 字节和 256 字节的两套 QEMU 处理器配置。`make shell-aarch64 AARCH64_CPU=max` 可交互运行支持 SVE 的系统。可伸缩向量扩展第二版（SVE2）和可伸缩矩阵扩展（Scalable Matrix Extension，SME）的能力位及对应接口尚待接入。
+
 `make test-aarch64-block` 从设备树发现 VirtIO 内存映射输入输出（Memory-Mapped Input/Output，MMIO）窗口，按 QEMU `virt` 的槽位分配绑定设备中断。块设备驱动提交请求后可阻塞当前任务。设备完成请求时，中断处理程序回收已用队列项并唤醒等待任务。专项镜像在 EL1 和 EL2 启动配置下分别占用第 0 和第 31 个槽位，验证扇区写入、刷新、读回和中断唤醒。
 
 块设备专项镜像通过共用程序装载器从 ext4 启动 `/init`。用户程序核对启动参数，用 `openat`、`read` 和 `close` 打开、读取并关闭 `/identity`，随后用 `exit` 报告退出状态。测试回收进程后卸载文件系统。

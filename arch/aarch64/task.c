@@ -1,4 +1,5 @@
 #include <arch/task.h>
+#include <arch/aarch64/sve.h>
 #include <kernel/cpu.h>
 #include <kernel/irq.h>
 #include <kernel/task_state.h>
@@ -30,12 +31,20 @@ enum arch_context_status arch_context_init_user(struct arch_switch_context *cont
     return ARCH_CONTEXT_STATUS_OK;
 }
 
+void aarch64_task_fp_save(struct arch_fpu_state *fpu)
+{
+    if (!fpu || !fpu->image || kernel_cpu_current()->fpsimd_owner != fpu->image) return;
+    if (fpu->sve_live) aarch64_sve_save(fpu);
+    else aarch64_fpsimd_save(fpu->image);
+}
+
 void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *next)
 {
+    aarch64_task_fp_save(previous);
+    if (next->sve_live) aarch64_sve_restore(next);
+    else if (next->image) aarch64_fpsimd_restore(next->image);
     struct kernel_cpu *cpu = kernel_cpu_current();
-    if (previous && previous->image && cpu->fpsimd_owner == previous->image)
-        aarch64_fpsimd_save(previous->image);
-    if (next->image) aarch64_fpsimd_restore(next->image);
+    if (cpu->sve_user_access != next->sve_live) aarch64_sve_set_access(next->sve_live);
     cpu->fpsimd_owner = next->image;
 }
 
@@ -52,12 +61,14 @@ void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uin
         .task = (uintptr_t)task,
     };
     task->fpu.image = &frame->fpsimd;
+    aarch64_sve_init(&task->fpu);
 }
 
 void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintptr_t stack, uintptr_t tls)
 {
     aarch64_user_forget_fpsimd(task->fpu.image);
     arch_process_prepare_initial(task, entry, stack, tls);
+    aarch64_sve_exec(&task->fpu);
 }
 
 enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *child,
@@ -68,11 +79,13 @@ enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *chil
     if ((uintptr_t)frame < child->stack_low) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     {
         KERNEL_IRQ_SCOPE(irq);
-        if (parent->fpu.image && kernel_cpu_current()->fpsimd_owner == parent->fpu.image)
-            aarch64_fpsimd_save(parent->fpu.image);
+        aarch64_task_fp_save(&parent->fpu);
         *frame = *original;
     }
     child->fpu.image = &frame->fpsimd;
+    child->fpu.sve_vl = parent->fpu.sve_vl;
+    child->fpu.sve_onexec = parent->fpu.sve_onexec;
+    child->fpu.sve_inherit = parent->fpu.sve_inherit;
     frame->task = (uintptr_t)child;
     frame->user.x[0] = 0;
     frame->user.esr = frame->user.far = 0;

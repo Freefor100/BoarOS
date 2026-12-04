@@ -13,6 +13,7 @@ AARCH64_SCHED_TEST ?= 0
 AARCH64_BLOCK_TEST ?= 0
 AARCH64_SMP_TEST ?= 0
 QEMU_AARCH64 ?= qemu-system-aarch64
+AARCH64_CPU ?= cortex-a57
 AARCH64_GIC_VERSION ?= 2
 
 AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 \
@@ -77,9 +78,9 @@ ifneq ($(filter 1,$(AARCH64_ROOT) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHEDULER=1 -DBOAROS_UTS_MACHINE=\"aarch64\" \
     $(LWEXT4_CPPFLAGS) $(LWIP_CPPFLAGS)
 AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES) mm/secretmem.c,$(COMMON_C_SOURCES)) \
-    arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c
+    arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c arch/aarch64/sve.c
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SCHED_SOURCES:.c=.o) \
-    arch/aarch64/signal_trampoline.o)
+    arch/aarch64/signal_trampoline.o arch/aarch64/sve_regs.o)
 
 $(eval $(call build_net_config,$(AARCH64_BUILD)))
 $(AARCH64_BUILD)/net/ethernet.o: $(AARCH64_BUILD)/generated/net-config.h
@@ -144,7 +145,7 @@ $(AARCH64_BUILD)/Image: $(AARCH64_BUILD)/kernel.elf
 kernel-aarch64: $(AARCH64_BUILD)/Image
 
 run-aarch64: $(AARCH64_BUILD)/Image
-	$(QEMU_AARCH64) -machine virt,gic-version=$(AARCH64_GIC_VERSION) -cpu cortex-a57 -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
+	$(QEMU_AARCH64) -machine virt,gic-version=$(AARCH64_GIC_VERSION) -cpu "$(AARCH64_CPU)" -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
 	    -kernel $< -nographic -no-reboot -nic none
 
 -include $(AARCH64_OBJECTS:.o=.d)

@@ -1,4 +1,5 @@
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/sve.h>
 #include <arch/aarch64/user.h>
 #include <kernel/cpu.h>
 
@@ -40,6 +41,8 @@ void aarch64_enable_user_features(void)
     uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     caps |= AARCH64_HWCAP_CPUID;
+    aarch64_sve_discover_cpu(logical);
+    if (aarch64_sve_max_vl()) caps |= AARCH64_HWCAP_SVE;
 #endif
     if (aes >= 1) caps |= AARCH64_HWCAP_AES;
     if (aes >= 2) caps |= AARCH64_HWCAP_PMULL;
@@ -108,6 +111,7 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
     switch (crm * 8 + op2) {
     case 4 * 8: /* ID_AA64PFR0_EL1: AArch64 EL0/EL1, baseline FP/AdvSIMD. */
         *value = 0x11;
+        if (aarch64_user_hwcap() & AARCH64_HWCAP_SVE) *value |= UINT64_C(1) << 32;
         break;
     case 5 * 8: /* ID_AA64DFR0_EL1: architectural base DebugVer, other fields hidden. */
         *value = 6;

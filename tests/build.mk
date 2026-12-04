@@ -1301,6 +1301,19 @@ $(AARCH64_ABI)/remote-cow: tests/aarch64/remote_cow.c tests/build.mk
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics $< -o $@
 
+$(AARCH64_ABI)/sve: tests/aarch64/sve.c tests/aarch64/sve_probe.S tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics -pthread $(wordlist 1,2,$^) -o $@
+
+.PHONY: test-aarch64-sve
+test-aarch64-sve: $(AARCH64_ABI)/sve $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in max,sve-max-vq=4 max; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/sve --manifest tests/aarch64/sve-cases.txt --output $(AARCH64_ABI); \
+	done
+
 .PHONY: test-aarch64-remote-cow
 test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux

@@ -24,7 +24,7 @@
 } while (0)
 
 #define CHECKED_HWCAP (HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL | \
-                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_CPUID)
+                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_CPUID | HWCAP_SVE)
 
 static unsigned records;
 static unsigned long caps;
@@ -293,6 +293,7 @@ static void cpuinfo(void)
         {HWCAP_FP, "fp"}, {HWCAP_ASIMD, "asimd"}, {HWCAP_AES, "aes"}, {HWCAP_PMULL, "pmull"},
         {HWCAP_SHA1, "sha1"}, {HWCAP_SHA2, "sha2"}, {HWCAP_CRC32, "crc32"}, {HWCAP_ATOMICS, "atomics"},
         {HWCAP_CPUID, "cpuid"},
+        {HWCAP_SVE, "sve"},
     };
     CHECK(mkdir("/proc", 0755) == 0 || errno == EEXIST);
     CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0);

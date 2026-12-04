@@ -1,5 +1,6 @@
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/signal.h>
+#include <arch/aarch64/sve.h>
 #include <arch/task.h>
 #include <kernel/accounting.h>
 #include <kernel/bpf.h>
@@ -141,9 +142,11 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
 {
     unsigned exception = (frame->user.esr >> 26) & 0x3f;
     if (exception == 0x15) {
+        if (task->fpu.sve_live) aarch64_sve_syscall(&task->fpu);
         dispatch_user_syscall(task, frame);
         return;
     }
+    if (exception == 0x19 && aarch64_sve_first_use(task)) return;
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
 
     uint64_t address;
@@ -201,7 +204,9 @@ _Noreturn void aarch64_scheduler_user_start(void)
         kernel_cpu_current()->user_returns++;
 #endif
         kernel_cpu_account_user_return();
-        aarch64_user_resume(&frame->user, arch_thread_mm(&task->arch), task->fpu.image);
+        if (kernel_cpu_current()->fpsimd_owner != task->fpu.image)
+            arch_fpu_switch(NULL, &task->fpu);
+        aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch));
         kernel_cpu_account_user_trap_begin();
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_traps++;

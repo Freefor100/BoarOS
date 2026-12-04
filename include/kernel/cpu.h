@@ -107,6 +107,8 @@ struct kernel_cpu {
 #if defined(BOAROS_ARCH_AARCH64)
     struct aarch64_fpsimd_state *fpsimd_owner;
     struct kernel_task *executing_task;
+    uint16_t sve_vl;
+    uint8_t sve_user_access;
 #endif
 };
 #if BOAROS_COST_DIAGNOSTICS

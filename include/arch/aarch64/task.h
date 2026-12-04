@@ -11,7 +11,13 @@
 #define ARCH_TRAP_FRAME_SIZE 832
 #define ARCH_DIRECT_MAP_STATUS_OK 0
 
-struct arch_fpu_state { struct aarch64_fpsimd_state *image; };
+struct aarch64_sve_buffer;
+struct arch_fpu_state {
+    struct aarch64_fpsimd_state *image;
+    struct aarch64_sve_buffer *sve;
+    uint16_t sve_vl, sve_onexec;
+    uint8_t sve_live, sve_inherit;
+};
 
 struct arch_thread_state {
     uintptr_t kernel_sp, user_sp;
@@ -33,6 +39,7 @@ enum arch_context_status arch_context_init(struct arch_switch_context *, uintptr
     void (*entry)(void *), void *argument, void *task);
 enum arch_context_status arch_context_init_user(struct arch_switch_context *, uintptr_t frame, void *task);
 void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *next);
+void aarch64_task_fp_save(struct arch_fpu_state *);
 void arch_process_prepare_initial(struct kernel_task *, uintptr_t entry, uintptr_t stack, uintptr_t tls);
 void arch_process_prepare_exec(struct kernel_task *, uintptr_t entry, uintptr_t stack, uintptr_t tls);
 enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *, struct kernel_task *,

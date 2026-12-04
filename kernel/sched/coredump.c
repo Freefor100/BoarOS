@@ -1,6 +1,9 @@
 #include "private.h"
 #include "ptrace_internal.h"
 #include <arch/elf.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/sve.h>
+#endif
 #include <kernel/credentials.h>
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
@@ -37,8 +40,24 @@ struct process_core_session {
     uint32_t count, arrived;
     unsigned signal;
     size_t notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    size_t sve_slots_size;
+#endif
     unsigned char notes[];
 };
+
+#if defined(BOAROS_ARCH_AARCH64)
+struct core_sve_slot { void *regs; size_t size; };
+#endif
+
+static unsigned char *core_status_notes(struct process_core_session *session)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    return session->notes + session->sve_slots_size;
+#else
+    return session->notes;
+#endif
+}
 
 static size_t core_note(struct kernel_task *task,unsigned signal,unsigned char *note)
 {
@@ -66,6 +85,29 @@ static size_t core_note(struct kernel_task *task,unsigned signal,unsigned char *
     return 20+descsize;
 }
 
+static void core_capture(struct process_core_session *session, struct kernel_task *task, unsigned slot)
+{
+    core_note(task, session->signal, core_status_notes(session) + slot * session->notesize);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->sve_slots_size) {
+        struct core_sve_slot *sve = (void *)session->notes;
+        sve[slot].size = aarch64_sve_core_regset(task, session->owner->files.heap, &sve[slot].regs);
+    }
+#endif
+}
+
+static void core_dispose(struct kernel_heap *heap, struct process_core_session *session)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->sve_slots_size) {
+        struct core_sve_slot *sve = (void *)session->notes;
+        for (unsigned slot = 0; slot < session->count; ++slot)
+            if (sve[slot].regs) kernel_heap_release(heap, sve[slot].regs);
+    }
+#endif
+    kernel_heap_release(heap, session);
+}
+
 static int core_pending(struct kernel_task *leader,struct process_core_session *session)
 {
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -86,7 +128,7 @@ void process_core_rendezvous(struct kernel_task *task)
         /* Exit and all MM service run on the service CPU. The session cannot
          * disappear while this nonblocking register copy is in progress. */
     }
-    core_note(task,session->signal,session->notes+slot*session->notesize);
+    core_capture(session, task, slot);
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         session->arrived++;
@@ -127,11 +169,18 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
         count=leader->group_members;
     }
     size_t notesize=20+((sizeof(struct core_status)+arch_ptrace_regset_size(1)+4+7)&~(size_t)7);
-    if (!count || count>(SIZE_MAX-sizeof(*session))/notesize ||
-        kernel_heap_allocate_zeroed(task->files.heap,1,sizeof(*session)+count*notesize,(void **)&session)) return 0;
+    size_t stride = notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_sve_max_vl()) stride += sizeof(struct core_sve_slot);
+#endif
+    if (!count || count>(SIZE_MAX-sizeof(*session))/stride ||
+        kernel_heap_allocate_zeroed(task->files.heap,1,sizeof(*session)+count*stride,(void **)&session)) return 0;
     kernel_wait_queue_init(&session->arrivals);
     session->owner=task;session->count=count;session->signal=signal;session->notesize=notesize;
-    core_note(task,signal,session->notes);session->arrived=1;
+#if defined(BOAROS_ARCH_AARCH64)
+    session->sve_slots_size = count * (stride - notesize);
+#endif
+    core_capture(session, task, 0);session->arrived=1;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if (leader->group_exiting || leader->group_execing || task->terminate_requested ||
@@ -165,7 +214,7 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
 failed:
     core_release(leader,session,0);
 reject:
-    kernel_heap_release(task->files.heap,session);
+    core_dispose(task->files.heap, session);
     return 0;
 }
 
@@ -177,6 +226,43 @@ static int core_write(struct kernel_vfs_file *file,uint64_t *offset,
     int error=kernel_vfs_pwrite(file,*offset,data,size,&done);
     *offset+=done;
     return !error && done==size;
+}
+
+#if defined(BOAROS_ARCH_AARCH64)
+struct core_sve_header { uint32_t nh[3]; char name[8]; };
+#endif
+
+static size_t core_total_notes_size(const struct process_core_session *session)
+{
+    size_t size = session->count * session->notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->sve_slots_size) {
+        const struct core_sve_slot *sve = (const void *)session->notes;
+        for (unsigned i = 0; i < session->count; ++i)
+            if (sve[i].size) size += sizeof(struct core_sve_header) + sve[i].size;
+    }
+#endif
+    return size;
+}
+
+static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
+                            struct process_core_session *session, uint64_t limit)
+{
+    unsigned char *notes = core_status_notes(session);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->sve_slots_size) {
+        const struct core_sve_slot *sve = (const void *)session->notes;
+        for (unsigned i = 0; i < session->count; ++i) {
+            if (!core_write(file, offset, notes + i * session->notesize, session->notesize, limit)) return 0;
+            if (!sve[i].size) continue;
+            struct core_sve_header header = { .nh = {6, sve[i].size, AARCH64_NT_ARM_SVE}, .name = "LINUX" };
+            if (!core_write(file, offset, &header, sizeof(header), limit) ||
+                !core_write(file, offset, sve[i].regs, sve[i].size, limit)) return 0;
+        }
+        return 1;
+    }
+#endif
+    return core_write(file, offset, notes, session->count * session->notesize, limit);
 }
 
 /* Snapshot each decision once: neither a racing proc write nor inode metadata
@@ -236,7 +322,7 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
         maps[i].dump_size=core_map_size(&task->mm,&maps[i],filter);
         if (maps[i].dump_size==UINT64_MAX) goto out;
     }
-    size_t notesize=session->count*session->notesize;
+    size_t notesize=core_total_notes_size(session);
     struct core_header header={.ident={0x7f,'E','L','F',2,1,1},.type=4,
         .machine=ARCH_ELF_MACHINE,.version=1,.phoff=64,.ehsize=64,
         .phentsize=56,.phnum=(uint16_t)(count+1)};
@@ -273,7 +359,7 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
         if (!core_write(&file,&offset,&ph,sizeof(ph),limit)) goto out;
         next+=bytes;
     }
-    if (!core_write(&file,&offset,session->notes,notesize,limit)) goto out;
+    if (!core_write_notes(&file, &offset, session, limit)) goto out;
     dumped=1;offset=dataoff;
     for (uint32_t i=0;i<count;i++) {
         struct kernel_mm_proc_map *map=&maps[i];
@@ -311,6 +397,6 @@ out:
     }
     if (remote_locked) kernel_mm_core_end(&task->mm);
     core_release(task->group_leader,session,dumped);
-    kernel_heap_release(heap,session);
+    core_dispose(heap, session);
     return dumped;
 }

@@ -10,7 +10,11 @@ uint64_t la_user_hwcap(void);
 #define ARCH_ELF_MACHINE KERNEL_ELF64_MACHINE_AARCH64
 #define ARCH_ELF_HWCAP aarch64_user_hwcap()
 #define ARCH_ELF_AUX_EXTRA 1
+#if defined(BOAROS_AARCH64_SCHEDULER)
+#define ARCH_ELF_MINSIGSTKSZ aarch64_user_minsigstksz()
+#else
 #define ARCH_ELF_MINSIGSTKSZ 5120U
+#endif
 #else
 #define ARCH_ELF_MACHINE KERNEL_ELF64_MACHINE_RISCV
 #if defined(__riscv)
