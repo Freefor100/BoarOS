@@ -275,6 +275,12 @@ static void corrupt_mounts(struct kernel_vfs_mount *mount,struct kernel_block_de
     memcpy(bad,saved,4); bad[0]^=0x80; assert(pwrite(fd,bad,4,other)==4);
     assert(kernel_vfs_mount_fat32(mount,block,heap,cache,0,NULL)==-KERNEL_EUCLEAN && !mount->private_data && !kernel_block_claimed(block));
     assert(pwrite(fd,saved,4,other)==4);
+    uint64_t end = (word(boot + 14) + 2ULL * dword(boot + 36)) * word(boot + 11);
+    assert(pread(fd,saved,4,end-4)==4);
+    memcpy(bad,saved,4); bad[3]^=1;
+    assert(pwrite(fd,bad,4,end-4)==4);
+    assert(kernel_vfs_mount_fat32(mount,block,heap,cache,0,NULL)==-KERNEL_EUCLEAN && !mount->private_data && !kernel_block_claimed(block));
+    assert(pwrite(fd,saved,4,end-4)==4);
 }
 int main(int argc, char **argv)
 {
@@ -293,7 +299,9 @@ int main(int argc, char **argv)
     struct kernel_page_cache cache = {0}; struct kernel_vfs_mount mount = {0};
     assert(!kernel_page_cache_init(&cache, &heap, &pages));
     corrupt_mounts(&mount,&block,&heap,&cache);
+    largest_read = 0;
     assert(!kernel_vfs_mount_fat32(&mount, &block, &heap, &cache, 0,NULL));
+    assert(largest_read > 512);
     struct kernel_vfs_file file={0}, same={0}; size_t done;
     if(argc==3 && !strcmp(argv[2],"fault")) {
         assert(!kernel_vfs_create(&mount,"/fault",0666,&file) && !kernel_vfs_ftruncate(&file,4096));

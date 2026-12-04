@@ -286,6 +286,7 @@ enum kernel_block_status kernel_block_buffer_write(struct kernel_block_write_win
     if (kernel_block_read_only(device)) return KERNEL_BLOCK_STATUS_READ_ONLY;
     if (!size || size > window->capacity || write_needs_rmw(device, offset, size))
         return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+    if (!window->exclusive && kernel_block_claimed(device)) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
     size_t index = 0;
     if (disk->raw_window) {
         if (disk->raw_window == window && offset >= window->offset &&
@@ -1157,6 +1158,24 @@ int kernel_block_claim(struct kernel_block_device *device, const void *owner)
     }
     registry_unlock(irq);
     return error;
+}
+
+int kernel_block_claim_filesystem(struct kernel_block_device *device, const void *owner)
+{
+    int error = kernel_block_claim(device, owner);
+    if (error) return error;
+    struct kernel_block_device *disk = physical(device);
+    if (!disk->raw_window_bytes) return 0;
+    enum kernel_block_status pending;
+    {
+        /* A raw writer checks the claim under this guard before accepting
+         * data; drain anything it accepted before the claim was published. */
+        KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&disk->transfer_lock, &transfer);
+        pending = drain_raw_overlap(device, 0, capacity(device), &transfer);
+    }
+    if (!pending) return 0;
+    kernel_block_release_claim(device, owner);
+    return -KERNEL_EIO;
 }
 
 void kernel_block_release_claim(struct kernel_block_device *device,

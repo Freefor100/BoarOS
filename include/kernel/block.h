@@ -235,6 +235,7 @@ enum kernel_block_status kernel_block_read_bytes(struct kernel_block_device *,
 enum kernel_block_status kernel_block_write_bytes(struct kernel_block_device *,
     uint64_t, const void *, size_t, void *scratch, size_t scratch_size, size_t *completed);
 int kernel_block_claim(struct kernel_block_device *device, const void *owner);
+int kernel_block_claim_filesystem(struct kernel_block_device *device, const void *owner);
 void kernel_block_release_claim(struct kernel_block_device *device,
                                 const void *owner);
 
@@ -246,9 +247,10 @@ enum kernel_block_status kernel_block_zero_range(struct kernel_block_device *dev
     uint64_t offset, uint64_t size, int keep_size);
 
 struct kernel_block_write_window {
-    struct kernel_block_device *device; /* Borrowed from the exclusive open file description. */
+    struct kernel_block_device *device; /* Borrowed from the open file description. */
     uint64_t offset;
     uint32_t size, capacity;
+    uint8_t exclusive;
     unsigned char data[];
 };
 size_t kernel_block_raw_window_bytes(struct kernel_block_device *device);

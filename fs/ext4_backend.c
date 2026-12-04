@@ -1952,7 +1952,7 @@ static int mount_ext_filesystem(struct kernel_vfs_mount *mount,
     mount->id=kernel_vfs_allocate_mount_id();
     kernel_vfs_mount_initialize(mount);
     adapter->instance.device_id=block->device_number?block->device_number:adapter->instance.backend_mount.id;
-    result = kernel_block_claim(block, &adapter->instance.backend_mount);
+    result = kernel_block_claim_filesystem(block, &adapter->instance.backend_mount);
     if (result) { (void)cleanup_mount(mount); return result; }
     adapter->block_claimed = 1U;
     read_only = read_only || kernel_block_read_only(block);
