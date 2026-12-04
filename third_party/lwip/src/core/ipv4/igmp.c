@@ -104,6 +104,18 @@ static void   igmp_delaying_member(struct igmp_group *group, u8_t maxresp);
 static err_t  igmp_ip_output_if(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest, struct netif *netif);
 static void   igmp_send(struct netif *netif, struct igmp_group *group, u8_t type);
 
+static u8_t
+igmp_report_type(const struct netif *netif)
+{
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  if (netif->boaros_igmp_force == 1 || netif->boaros_igmp_all == 1 || netif->boaros_igmp_v1_timer)
+    return IGMP_V1_MEMB_REPORT;
+#else
+  LWIP_UNUSED_ARG(netif);
+#endif
+  return IGMP_V2_MEMB_REPORT;
+}
+
 static ip4_addr_t     allsystems;
 static ip4_addr_t     allrouters;
 
@@ -174,8 +186,11 @@ igmp_stop(struct netif *netif)
       netif->igmp_mac_filter(netif, &(group->group_address), NETIF_DEL_MAC_FILTER);
     }
 
-    /* free group */
-    memp_free(MEMP_IGMP_GROUP, group);
+    /* The all-hosts group follows the interface itself. */
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+    if (group != &netif->boaros_igmp_all_hosts)
+#endif
+      memp_free(MEMP_IGMP_GROUP, group);
 
     /* move to "next" */
     group = next;
@@ -254,7 +269,12 @@ igmp_lookup_group(struct netif *ifp, const ip4_addr_t *addr)
   }
 
   /* Group doesn't exist yet, create a new one */
-  group = (struct igmp_group *)memp_malloc(MEMP_IGMP_GROUP);
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  if (list_head == NULL && ip4_addr_eq(addr, &allsystems))
+    group = &ifp->boaros_igmp_all_hosts;
+  else
+#endif
+    group = (struct igmp_group *)memp_malloc(MEMP_IGMP_GROUP);
   if (group != NULL) {
     ip4_addr_set(&(group->group_address), addr);
     group->timer              = 0; /* Not running */
@@ -372,7 +392,10 @@ igmp_input(struct pbuf *p, struct netif *inp, const ip4_addr_t *dest)
 
         if (igmp->igmp_maxresp == 0) {
           IGMP_STATS_INC(igmp.rx_v1);
-          LWIP_DEBUGF(IGMP_DEBUG, ("igmp_input: got an all hosts query with time== 0 - this is V1 and not implemented - treat as v2\n"));
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+          /* Older-version querier present interval, in IGMP_TMR_INTERVAL units. */
+          inp->boaros_igmp_v1_timer = 400000U / IGMP_TMR_INTERVAL;
+#endif
           igmp->igmp_maxresp = IGMP_V1_DELAYING_MEMBER_TMR;
         } else {
           IGMP_STATS_INC(igmp.rx_general);
@@ -416,6 +439,7 @@ igmp_input(struct pbuf *p, struct netif *inp, const ip4_addr_t *dest)
         }
       }
       break;
+    case IGMP_V1_MEMB_REPORT:
     case IGMP_V2_MEMB_REPORT:
       LWIP_DEBUGF(IGMP_DEBUG, ("igmp_input: IGMP_V2_MEMB_REPORT\n"));
       IGMP_STATS_INC(igmp.rx_report);
@@ -517,7 +541,7 @@ igmp_joingroup_netif(struct netif *netif, const ip4_addr_t *groupaddr)
       }
 
       IGMP_STATS_INC(igmp.tx_join);
-      igmp_send(netif, group, IGMP_V2_MEMB_REPORT);
+      igmp_send(netif, group, igmp_report_type(netif));
 
       igmp_start_timer(group, IGMP_JOIN_DELAYING_MEMBER_TMR);
 
@@ -606,7 +630,7 @@ igmp_leavegroup_netif(struct netif *netif, const ip4_addr_t *groupaddr)
       igmp_remove_group(netif, group);
 
       /* If we are the last reporter for this group */
-      if (group->last_reporter_flag) {
+      if (group->last_reporter_flag && igmp_report_type(netif) != IGMP_V1_MEMB_REPORT) {
         LWIP_DEBUGF(IGMP_DEBUG, ("igmp_leavegroup_netif: sending leaving group\n"));
         IGMP_STATS_INC(igmp.tx_leave);
         igmp_send(netif, group, IGMP_LEAVE_GROUP);
@@ -644,6 +668,9 @@ igmp_tmr(void)
 
   NETIF_FOREACH(netif) {
     struct igmp_group *group = netif_igmp_data(netif);
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+    if (netif->boaros_igmp_v1_timer) netif->boaros_igmp_v1_timer--;
+#endif
 
     while (group != NULL) {
       if (group->timer > 0) {
@@ -677,7 +704,7 @@ igmp_timeout(struct netif *netif, struct igmp_group *group)
     group->group_state = IGMP_GROUP_IDLE_MEMBER;
 
     IGMP_STATS_INC(igmp.tx_report);
-    igmp_send(netif, group, IGMP_V2_MEMB_REPORT);
+    igmp_send(netif, group, igmp_report_type(netif));
   }
 }
 
@@ -771,7 +798,7 @@ igmp_send(struct netif *netif, struct igmp_group *group, u8_t type)
                 (p->len >= sizeof(struct igmp_msg)));
     ip4_addr_copy(src, *netif_ip4_addr(netif));
 
-    if (type == IGMP_V2_MEMB_REPORT) {
+    if (type == IGMP_V2_MEMB_REPORT || type == IGMP_V1_MEMB_REPORT) {
       dest = &(group->group_address);
       ip4_addr_copy(igmp->igmp_group_address, group->group_address);
       group->last_reporter_flag = 1; /* Remember we were the last to report */
@@ -782,7 +809,7 @@ igmp_send(struct netif *netif, struct igmp_group *group, u8_t type)
       }
     }
 
-    if ((type == IGMP_V2_MEMB_REPORT) || (type == IGMP_LEAVE_GROUP)) {
+    if ((type == IGMP_V2_MEMB_REPORT) || (type == IGMP_V1_MEMB_REPORT) || (type == IGMP_LEAVE_GROUP)) {
       igmp->igmp_msgtype  = type;
       igmp->igmp_maxresp  = 0;
       igmp->igmp_checksum = 0;

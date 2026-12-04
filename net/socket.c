@@ -156,8 +156,13 @@ struct socket_ipv6_member {
     uint8_t index;
     uint8_t active; /* Owns a reference in the current IPv6 netif generation. */
 };
+struct socket_ipv4_source_filter {
+    unsigned count, include;
+    uint32_t addresses[];
+};
 struct socket_ipv4_member {
     struct socket_ipv4_member *next;
+    struct socket_ipv4_source_filter *filter;
     ip4_addr_t group;
     uint32_t address;
     uint8_t index;
@@ -3358,12 +3363,17 @@ static struct socket_packet *udp_packet_allocate(struct kernel_socket *socket)
 }
 
 static int ipv4_multicast_accept(const struct kernel_socket *socket,struct netif *input,
-    const ip4_addr_t *group)
+    const ip4_addr_t *group,const ip_addr_t *source)
 {
-    if (socket->ipv4_multicast_all) return 1;
-    for (const struct socket_ipv4_member *m=socket->ipv4_members;m;m=m->next)
-        if (m->index==netif_get_index(input) && ip4_addr_eq(&m->group,group)) return 1;
-    return 0;
+    for (const struct socket_ipv4_member *m=socket->ipv4_members;m;m=m->next) {
+        if (m->index!=netif_get_index(input) || !ip4_addr_eq(&m->group,group)) continue;
+        if (!m->filter) return 1;
+        uint32_t address=ip4_addr_get_u32(ip_2_ip4(source));
+        for (unsigned i=0;i<m->filter->count;i++)
+            if (m->filter->addresses[i]==address) return m->filter->include;
+        return !m->filter->include;
+    }
+    return socket->ipv4_multicast_all;
 }
 
 static int udp_receive_fits_locked(const struct kernel_socket *socket, uint32_t charge)
@@ -3492,7 +3502,7 @@ static int socket_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struc
         for(struct socket_ipv6_member *m=socket->ipv6_members;!member && m;m=m->next)
             if(m->active && m->index==netif_get_index(input) &&
                 ip6_addr_zoneless_eq(&m->group,ip6_current_dest_addr()))member=1;
-    } else member=broadcast || ipv4_multicast_accept(socket,input,ip4_current_dest_addr());
+    } else member=broadcast || ipv4_multicast_accept(socket,input,ip4_current_dest_addr(),ip_current_src_addr());
     if(!member)return 1;
     uint32_t kept=p->tot_len;
     struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
@@ -3537,7 +3547,7 @@ static u8_t raw_received(void *context,struct raw_pcb *pcb,struct pbuf *input,
     (void)pcb;
     struct netif *interface=ip_current_input_netif();
     if(ip4_addr_ismulticast(ip4_current_dest_addr()) &&
-        !ipv4_multicast_accept(socket,interface,ip4_current_dest_addr()))return 0;
+        !ipv4_multicast_accept(socket,interface,ip4_current_dest_addr(),peer))return 0;
     uint32_t kept=input->tot_len;
     struct kernel_bpf_program *program=kernel_socket_filter_get(socket);
     if (program) {
@@ -3942,7 +3952,7 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     if (heap == 0 || owner == 0 || *owner != 0 ||
         (type != SOCKET_DGRAM && type != SOCKET_STREAM &&
          !(type == SOCKET_RAW && (family == KERNEL_SOCKET_AF_NETLINK || family == KERNEL_SOCKET_AF_PACKET ||
-             (family==KERNEL_SOCKET_AF_INET && protocol==1))) &&
+             (family==KERNEL_SOCKET_AF_INET && (protocol==1 || protocol==2)))) &&
          !(type == SOCKET_SEQPACKET && family == KERNEL_SOCKET_AF_UNIX)) ||
         ((family == KERNEL_SOCKET_AF_NETLINK || family == KERNEL_SOCKET_AF_PACKET) &&
          type != SOCKET_RAW && type != SOCKET_DGRAM) ||
@@ -3990,6 +4000,7 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         *owner=socket;return 0;
     }
     socket->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
+    boaros_lwip_object_bind_heap(heap);
     kernel_socket_protocol_enter(&old_status);
     kernel_socket_network_initialize();
     socket->heap = heap;
@@ -4010,7 +4021,6 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
                                       IPADDR_TYPE_V4 : IPADDR_TYPE_ANY);
         if (socket->udp != 0) {socket->udp->ttl=64;udp_set_multicast_ttl(socket->udp,1);udp_recv(socket->udp, udp_received, socket);}
     } else {
-        boaros_lwip_tcp_pcb_bind_heap(heap);
         socket->tcp = tcp_new_ip_type(family == KERNEL_SOCKET_AF_INET ?
                                       IPADDR_TYPE_V4 : IPADDR_TYPE_ANY);
         if (socket->tcp != 0) {
@@ -8691,6 +8701,7 @@ static void ipv4_member_drop(struct kernel_socket *socket, struct socket_ipv4_me
 {
     struct netif *n=netif_get_by_index(member->index);
     if(n && !ipv4_all_hosts(&member->group)) (void)igmp_leavegroup_netif(n,&member->group);
+    if (member->filter) kernel_heap_release(socket->heap,member->filter);
     kernel_heap_release(socket->heap,member);
 }
 
@@ -8701,6 +8712,63 @@ static void socket_ipv4_members_release(struct kernel_socket *socket)
         socket->ipv4_members=member->next;
         ipv4_member_drop(socket,member);
     }
+}
+
+int kernel_socket_ipv4_router_alert(struct kernel_socket *socket,int enable)
+{
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    int result=0;
+    if (!socket->raw || socket->raw->protocol!=2) result=-KERNEL_ENOPROTOOPT;
+    else if (enable) raw_set_flags(socket->raw,RAW_FLAGS_ROUTER_ALERT);
+    else raw_clear_flags(socket->raw,RAW_FLAGS_ROUTER_ALERT);
+    kernel_socket_protocol_leave(&scope);
+    return result;
+}
+
+int kernel_socket_ipv4_source_filter(struct kernel_socket *socket,uint32_t group_address,uint32_t address,
+    uint32_t mode,uint32_t count,struct kernel_mm *mm,uint64_t user)
+{
+    ip4_addr_t group={group_address};
+    if (!socket->udp) return -KERNEL_ENOPROTOOPT;
+    if (mode>1 || !ip4_addr_ismulticast(&group)) return -KERNEL_EINVAL;
+    if (count>BOAROS_LWIP_IGMP_GROUP_LIMIT) return -KERNEL_ENOBUFS;
+    if (mode && !count) return kernel_socket_ipv4_membership(socket,group_address,address,0,1);
+    struct socket_ipv4_source_filter *filter;
+    size_t bytes=(size_t)count*sizeof(uint32_t);
+    if (kernel_heap_allocate(socket->heap,sizeof(*filter)+bytes,(void **)&filter)!=KERNEL_HEAP_STATUS_OK)
+        return -KERNEL_ENOBUFS;
+    size_t copied=0;
+    if (bytes && (kernel_copy_from_user(mm,filter->addresses,user,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes)) {
+        kernel_heap_release(socket->heap,filter);
+        return -KERNEL_EFAULT;
+    }
+    filter->count=count;
+    filter->include=mode;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    int result=-KERNEL_EADDRNOTAVAIL;
+    if (count>kernel_netns_igmp_limit(socket->net_namespace,KERNEL_IGMP_SOURCE_LIMIT)) result=-KERNEL_ENOBUFS;
+    else {
+        struct netif *interface=NULL;
+        if (!address) interface=ipv4_multicast_route(socket->netns_tag,&group);
+        else for (struct netif *n=netif_list;n;n=n->next)
+            if (n->boaros_netns==socket->netns_tag && ip4_addr_get_u32(netif_ip4_addr(n))==address) {
+                interface=n;break;
+            }
+        if (!interface) result=-KERNEL_ENODEV;
+        else for (struct socket_ipv4_member *m=socket->ipv4_members;m;m=m->next)
+            if (m->index==netif_get_index(interface) && ip4_addr_eq(&m->group,&group)) {
+                struct socket_ipv4_source_filter *previous=m->filter;
+                m->filter=filter;
+                filter=previous;
+                result=0;
+                break;
+            }
+    }
+    kernel_socket_protocol_leave(&scope);
+    if (filter) kernel_heap_release(socket->heap,filter);
+    return result;
 }
 
 int kernel_socket_ipv4_membership(struct kernel_socket *socket,uint32_t group_address,
@@ -8739,9 +8807,11 @@ int kernel_socket_ipv4_membership(struct kernel_socket *socket,uint32_t group_ad
         goto out;
     }
     if(remove) {result=-KERNEL_EADDRNOTAVAIL;goto out;}
-    if(count==20) {result=-KERNEL_ENOBUFS;goto out;}
+    if(count>=kernel_netns_igmp_limit(socket->net_namespace,KERNEL_IGMP_MEMBERSHIPS)) {
+        result=-KERNEL_ENOBUFS;goto out;
+    }
     struct igmp_group *existing=igmp_lookfor_group(n,&group);
-    if(existing && existing->use==UINT8_MAX && !ipv4_all_hosts(&group)) {
+    if(existing && existing->use==UINT16_MAX && !ipv4_all_hosts(&group)) {
         result=-KERNEL_ENOBUFS;goto out;
     }
     struct socket_ipv4_member *m=NULL;
@@ -8778,7 +8848,9 @@ static void socket_netif_removed(struct netif *n)
         while(*ipv4) {
             struct socket_ipv4_member *m=*ipv4;
             if(m->index!=netif_get_index(n)){ipv4=&m->next;continue;}
-            *ipv4=m->next;kernel_heap_release(s->heap,m);
+            *ipv4=m->next;
+            if (m->filter) kernel_heap_release(s->heap,m->filter);
+            kernel_heap_release(s->heap,m);
         }
         struct socket_ipv6_member **link=&s->ipv6_members;
         while(*link) {

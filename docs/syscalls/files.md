@@ -5,7 +5,7 @@
 ### 全局约束与架构快路径
 
 - **快路径**：`read(63)`、`write(64)` 与 `lseek(62)` 走 [kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 946–951 行的系统调用分派快路径。
-- **核心上限**：进程描述符表初始容量 `32`，上限受 **`RLIMIT_NOFILE` 内核硬封顶 `1024`**（[fs/files/private.h](../../fs/files/private.h) 第 40–41 行）；最大路径长 `KERNEL_FS_PATH_MAX = 4096`；单次内核读写截断上限为页对齐的 `INT32_MAX`（`KERNEL_FILES_MAX_RW_COUNT`），`readv`/`writev` 类操作每次最大 `1024` 段（越界返 `-EINVAL`）。
+- **核心上限**：进程描述符表初始容量 `32`，随使用增长。`RLIMIT_NOFILE` 默认软限额为 `1024`，默认硬限额和内核上限均为 `8192`（[限额定义](../../include/kernel/rlimit.h)）；最大路径长 `KERNEL_FS_PATH_MAX = 4096`；单次内核读写截断上限为页对齐的 `INT32_MAX`（`KERNEL_FILES_MAX_RW_COUNT`），`readv`/`writev` 类操作每次最大 `1024` 段（越界返 `-EINVAL`）。
 - **旧编号说明**：BoarOS 继续保留 `renameat(38)`（标记为 `BoarOS 旧入口`）；磁盘配额 `quotactl(60)` 尚未接入（返 `-ENOSYS`）。
 
 > **调用约定提示**：下文错误码如 `-EINVAL`、`-EOPNOTSUPP` 均指内核陷入指令在返回值寄存器中返回的负值；经由标准 C 库 `syscall(2)` 调用时，C 库统一将其转换为返回 `-1` 并设置线程局部 `errno`；具名 C 库函数则按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，少数如 `posix_fadvise(2)` 直接返回正错误号），详见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)。

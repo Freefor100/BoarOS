@@ -1,5 +1,6 @@
 #include "net_namespace_internal.h"
 #include <kernel/errno.h>
+#include <kernel/credentials.h>
 #include <kernel/heap.h>
 #include <kernel/network.h>
 #include <kernel/socket.h>
@@ -41,6 +42,7 @@ struct kernel_net_namespace {
     struct kernel_ipv4_route_update routes[KERNEL_IPV4_ROUTE_MAX];
     struct ipv4_route_cache_entry route_cache[IPV4_ROUTE_CACHE_SIZE];
     unsigned route_count;
+    unsigned igmp_memberships, igmp_sources, igmp_version;
 };
 
 struct veth_end {
@@ -56,7 +58,8 @@ struct veth_end {
 };
 
 static struct kernel_net_namespace initial={
-    .base={.references=1,.type=KERNEL_NS_NET,.id=KERNEL_NS_INITIAL_NET_ID}
+    .base={.references=1,.type=KERNEL_NS_NET,.id=KERNEL_NS_INITIAL_NET_ID},
+    .igmp_memberships=20,.igmp_sources=10
 };
 static struct kernel_net_namespace *net_namespaces;
 static struct veth_end *veth_ready;
@@ -123,6 +126,108 @@ static struct netif *find_interface(uint64_t tag,const char *name)
     for(struct netif *n=netif_list;n;n=n->next)
         if(n->boaros_netns==tag && !strcmp(name,kernel_netns_interface_name(n)))return n;
     return NULL;
+}
+
+/* Network protocol ownership protects controls and their interface identities. */
+static unsigned last_interface_key;
+static unsigned interface_key(struct netif *n)
+{
+    if (!n->boaros_interface_key && last_interface_key+1 < KERNEL_NET_INTERFACE_KEY_LIMIT)
+        n->boaros_interface_key=++last_interface_key;
+    return n->boaros_interface_key;
+}
+
+unsigned kernel_netns_interface_find_key(const char *name,size_t length)
+{
+    if (length >= 16) return 0;
+    char terminated[16];
+    memcpy(terminated,name,length);
+    terminated[length]=0;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *n=find_interface(kernel_netns_tag(kernel_netns_current()),terminated);
+    unsigned key=n ? interface_key(n) : 0;
+    kernel_socket_protocol_leave(&scope);
+    return key;
+}
+
+unsigned kernel_netns_interface_next_key(unsigned after,char name[16])
+{
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    uint64_t tag=kernel_netns_tag(kernel_netns_current());
+    struct netif *next=NULL;
+    unsigned key=0;
+    for (struct netif *n=netif_list;n;n=n->next) {
+        if (n->boaros_netns!=tag) continue;
+        unsigned candidate=interface_key(n);
+        if (candidate>after && (!next || candidate<key)) { next=n; key=candidate; }
+    }
+    if (next) {
+        const char *entry=kernel_netns_interface_name(next);
+        memcpy(name,entry,strlen(entry)+1);
+    }
+    kernel_socket_protocol_leave(&scope);
+    return key;
+}
+
+static struct netif *interface_by_key(uint64_t tag,unsigned key)
+{
+    for (struct netif *n=netif_list;n;n=n->next)
+        if (n->boaros_netns==tag && n->boaros_interface_key==key) return n;
+    return NULL;
+}
+
+int kernel_netns_interface_metadata(unsigned key,unsigned *mtu,uint8_t mac[6])
+{
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *n=interface_by_key(kernel_netns_tag(kernel_netns_current()),key);
+    if (n) {
+        *mtu=n->mtu;
+        memset(mac,0,6);
+        if (n->hwaddr_len==6) memcpy(mac,n->hwaddr,6);
+    }
+    int result=n ? 0 : -KERNEL_ENOENT;
+    kernel_socket_protocol_leave(&scope);
+    return result;
+}
+
+unsigned kernel_netns_igmp_limit(const struct kernel_net_namespace *ns,enum kernel_igmp_control control)
+{
+    if (!ns) ns=&initial;
+    return control==KERNEL_IGMP_MEMBERSHIPS ? ns->igmp_memberships : ns->igmp_sources;
+}
+
+int kernel_netns_igmp_control(enum kernel_igmp_control control,unsigned key,int write,unsigned *value)
+{
+    if (write && !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN))
+        return -KERNEL_EPERM;
+    if (write && control==KERNEL_IGMP_VERSION && *value>2)
+        return *value==3 ? -KERNEL_EOPNOTSUPP : -KERNEL_EINVAL;
+    struct kernel_net_namespace *ns=kernel_netns_current();
+    uint64_t tag=kernel_netns_tag(ns);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    int result=0;
+    if (key) {
+        struct netif *n=interface_by_key(tag,key);
+        if (!n) result=-KERNEL_ENOENT;
+        else if (write) n->boaros_igmp_force=(uint8_t)*value;
+        else *value=n->boaros_igmp_force;
+    } else if (control==KERNEL_IGMP_VERSION) {
+        if (write) {
+            ns->igmp_version=*value;
+            for (struct netif *n=netif_list;n;n=n->next)
+                if(n->boaros_netns==tag)n->boaros_igmp_all=(uint8_t)*value;
+        } else *value=ns->igmp_version;
+    } else {
+        unsigned *slot=control==KERNEL_IGMP_MEMBERSHIPS ? &ns->igmp_memberships : &ns->igmp_sources;
+        if (write) *slot=*value;
+        else *value=*slot;
+    }
+    kernel_socket_protocol_leave(&scope);
+    return result;
 }
 
 static struct netif *select_interface(uint64_t tag,const struct kernel_link_update *a)
@@ -248,9 +353,12 @@ int kernel_netns_create(struct kernel_heap *heap,struct kernel_net_namespace **o
 {
     struct kernel_net_namespace *ns;
     if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ns),(void **)&ns))return -KERNEL_ENOMEM;
+    boaros_lwip_object_bind_heap(heap);
     kernel_socket_network_initialize();
     kernel_namespace_init(&ns->base,KERNEL_NS_NET,heap,destroy_namespace);
     ns->loop.boaros_netns=ns->base.id;
+    ns->igmp_memberships=20;
+    ns->igmp_sources=10;
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
     int added=interface_count(0,1)<UINT8_MAX && boaros_netif_add_loopback(&ns->loop);
@@ -346,6 +454,10 @@ static int attach_veth(struct veth_end *end,uint64_t tag)
     n->boaros_netns=tag;
     struct kernel_net_namespace *ns=find_netns(tag);
     n->boaros_route_namespace=ns && ns->route_count ? ns : NULL;
+    n->boaros_igmp_all=ns ? (uint8_t)ns->igmp_version : 0;
+    n->boaros_interface_key=0;
+    n->boaros_igmp_force=0;
+    n->boaros_igmp_v1_timer=0;
     return netif_add(n,&empty,&empty,&empty,end,veth_init,veth_input)!=NULL;
 }
 void kernel_veth_carrier_changed(struct netif *interface)
@@ -362,7 +474,9 @@ void kernel_veth_carrier_changed(struct netif *interface)
 }
 static int valid_attrs(const struct kernel_link_update *a)
 {
-    if(a->requested_index || (a->change&~1U))return -KERNEL_EOPNOTSUPP;
+    /* Whole-word ifi_change masks also include read-only flags. Only IFF_UP
+     * currently changes interface state; reject requests to enable other flags. */
+    if(a->requested_index || (a->flags&a->change&~1U))return -KERNEL_EOPNOTSUPP;
     if(a->mtu && (a->mtu<68 || a->mtu>UINT16_MAX-14))return -KERNEL_EINVAL;
     if(a->has_mac && ((a->mac[0]&1) ||
         !(a->mac[0]|a->mac[1]|a->mac[2]|a->mac[3]|a->mac[4]|a->mac[5])))return -KERNEL_EADDRNOTAVAIL;
@@ -518,6 +632,7 @@ int kernel_net_ipv4_address_change(struct kernel_net_namespace *ns,
     struct netif *n=kernel_netns_interface(kernel_netns_tag(ns),a->index);
     int error=0;
     if(!n)error=-KERNEL_ENODEV;
+    else if(a->label[0] && strcmp(a->label,kernel_netns_interface_name(n)))error=-KERNEL_EOPNOTSUPP;
     else {
         uint32_t old=netif_ip4_addr(n)->addr,mask=network_mask(a->prefix);
         if(add && old && !(flags&IPV4_ROUTE_REPLACE))

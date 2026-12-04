@@ -20,6 +20,7 @@ struct kernel_ipv4_address_update {
     uint32_t index, address, broadcast;
     uint8_t prefix, scope, flags;
     bool has_broadcast;
+    char label[16];
 };
 
 /* Addresses retain their network byte representation. */

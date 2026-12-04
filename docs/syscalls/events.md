@@ -116,7 +116,7 @@
   int pselect6(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
                const struct __kernel_timespec *timeout, const void *sigmask_argpack);
   ```
-- **支持范围与限制**：**`nfds` 限制在 `0..1024`**（与 `RLIMIT_NOFILE` 最大封顶 `1024` 一致，越界返 `-EINVAL`）；第 6 参按 `16` 字节 `{ sigmask_ptr, sigsetsize }` 解包，非空指针下 `sigsetsize` 须为 `8`。携带正数 `timeout` 时**每次返回均写回剩余时间**（除非开启 `STICKY_TIMEOUTS` 人格）；信号中断返 `-EINTR`。
+- **支持范围与限制**：**`nfds` 限制在 `0..8192`**（与 `RLIMIT_NOFILE` 的内核上限一致，越界返 `-EINVAL`）。超过用户态 C 库固定 `fd_set` 大小的位图须由调用者按 `nfds` 分配；第 6 参按 `16` 字节 `{ sigmask_ptr, sigsetsize }` 解包，非空指针下 `sigsetsize` 须为 `8`。携带正数 `timeout` 时**每次返回均写回剩余时间**（除非开启 `STICKY_TIMEOUTS` 人格）；信号中断返 `-EINTR`。
 
 ## `ppoll`
 

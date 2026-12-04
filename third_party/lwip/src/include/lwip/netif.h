@@ -270,6 +270,23 @@ struct boaros_link_defer {
   boaros_link_submit_fn submit;
 };
 
+#if LWIP_IPV4 && LWIP_IGMP
+struct igmp_group {
+  /** next link */
+  struct igmp_group *next;
+  /** multicast address */
+  ip4_addr_t         group_address;
+  /** signifies we were the last person to report */
+  u8_t               last_reporter_flag;
+  /** current state of the group */
+  u8_t               group_state;
+  /** timer for reporting, negative is OFF */
+  u16_t              timer;
+  /** counter of simultaneous uses */
+  u16_t              use;
+};
+#endif
+
 /** Generic data structure used for all lwIP network interfaces.
  *  The following fields should be filled in by the initialization
  *  function for the device driver: hwaddr_len, hwaddr[], mtu, flags */
@@ -403,6 +420,12 @@ struct netif {
   /** This function could be called to add or delete an entry in the multicast
       filter table of the ethernet MAC.*/
   netif_igmp_mac_filter_fn igmp_mac_filter;
+#ifdef BOAROS_LWIP_IGMP_GROUP_LIMIT
+  struct igmp_group boaros_igmp_all_hosts;
+  u32_t boaros_interface_key;
+  u16_t boaros_igmp_v1_timer;
+  u8_t boaros_igmp_all, boaros_igmp_force;
+#endif
 #endif /* LWIP_IPV4 && LWIP_IGMP */
 #if LWIP_IPV6 && LWIP_IPV6_MLD
   /** This function could be called to add or delete an entry in the IPv6 multicast

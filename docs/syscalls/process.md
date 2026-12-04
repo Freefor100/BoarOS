@@ -254,7 +254,7 @@
   ```c
   int setrlimit(int resource, const struct rlimit *rlim);
   ```
-- **支持范围与限制**：设置当前线程组 `0..15` 号资源软硬限额（`rlim_cur > rlim_max` 返 `-EINVAL`，提升硬限额需 `CAP_SYS_RESOURCE`；其中 `RLIMIT_NOFILE(7)` 不可突破内核封顶 **`1024`**，否则 `-EPERM`）。
+- **支持范围与限制**：设置当前线程组 `0..15` 号资源软硬限额（`rlim_cur > rlim_max` 返 `-EINVAL`，提升硬限额需 `CAP_SYS_RESOURCE`；其中 `RLIMIT_NOFILE(7)` 默认软限额为 `1024`，默认硬限额及内核上限为 `8192`。请求的硬限额超过 `8192` 时返回 `-EPERM`）。
 
 ## `getrusage`
 
