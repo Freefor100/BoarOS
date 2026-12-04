@@ -39,6 +39,14 @@ static enum kernel_block_status rd(void *c, uint64_t o, void *b, size_t n)
 static enum kernel_block_status wr(void *c, uint64_t o, const void *b, size_t n)
 { (void)c; assert(o + n <= sizeof(disk)); if (o == fail_offset) return KERNEL_BLOCK_STATUS_IO; memcpy(disk + o, b, n); writes++; return 0; }
 static enum kernel_block_status flush(void *c) { (void)c; flushes++; return 0; }
+static enum kernel_block_status zero(void *c, uint64_t offset, uint64_t size)
+{
+    (void)c;
+    assert(offset + size <= sizeof(disk));
+    if (offset == fail_offset) return KERNEL_BLOCK_STATUS_IO;
+    memset(disk + offset, 0, size);
+    return KERNEL_BLOCK_STATUS_OK;
+}
 static void le32(unsigned char *p, unsigned n)
 { for(unsigned i=0;i<4;i++) p[i]=(unsigned char)(n>>(i*8)); }
 static void entry(unsigned slot, unsigned start, unsigned size)
@@ -307,8 +315,26 @@ int main(void)
     io_batches(&d,&p[0]);
     partition_batch_boundaries(&d,&p[2]);
     serialized_io(&d,&p[0]);
+    uint64_t last = p[0].capacity_bytes - 512;
+    size_t physical = p[0].start_bytes + last;
+    memset(disk + physical - 1, 0x6a, 514);
+    assert(kernel_block_zero_range(&p[0], last, 512, 0) == KERNEL_BLOCK_STATUS_UNSUPPORTED);
+    d.zero = zero;
+    assert(kernel_block_zero_range(&p[0], last, 1024, 0) == KERNEL_BLOCK_STATUS_INVALID);
+    assert(kernel_block_zero_range(&p[0], last + 1, 511, 0) == KERNEL_BLOCK_STATUS_INVALID);
+    assert(kernel_block_zero_range(&p[0], last, 0, 0) == KERNEL_BLOCK_STATUS_INVALID);
+    fail_offset = physical;
+    assert(kernel_block_zero_range(&p[0], last, 512, 0) == KERNEL_BLOCK_STATUS_IO);
+    assert(disk[physical] == 0x6a);
+    fail_offset = UINT64_MAX;
+    uint64_t account = block_test_write_bytes;
+    assert(!kernel_block_zero_range(&p[0], last, 1024, 1));
+    assert(block_test_write_bytes - account == 512);
+    for (size_t i = 0; i < 512; i++) assert(!disk[physical + i]);
+    assert(disk[physical - 1] == 0x6a && disk[physical + 512] == 0x6a);
     assert(!kernel_block_set_read_only(&p[0],1));
     assert(kernel_block_read_only(&p[0]) && !kernel_block_read_only(&d) && !kernel_block_read_only(&p[2]));
+    assert(kernel_block_zero_range(&p[0], last, 512, 0) == KERNEL_BLOCK_STATUS_READ_ONLY);
     assert(!kernel_block_set_read_only(&p[0],0));
     d.write=0; assert(kernel_block_read_only(&p[0])); d.write=wr;
     assert(kernel_block_read_at(&p[0],UINT64_MAX,data,1)==KERNEL_BLOCK_STATUS_OUT_OF_RANGE);

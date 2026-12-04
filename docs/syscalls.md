@@ -72,7 +72,7 @@
 | [`fstatfs`](syscalls/files.md#fstatfs) | 44，已接入 | 44，已接入 | 与 `statfs` 相同，按 `fd` 查询所属文件系统统计信息。 |
 | [`truncate`](syscalls/files.md#truncate) | 45，已接入 | 45，已接入 | 将 `path` 指向的常规文件截断或零扩展至 `length` 字节，遵循写入权限、追加保护与密封检查。 |
 | [`ftruncate`](syscalls/files.md#ftruncate) | 46，已接入 | 46，已接入 | 按可写 `fd` 将文件调整为 `length` 字节，支持常规文件与符合条件的对象。 |
-| [`fallocate`](syscalls/files.md#fallocate) | 47，部分支持 | 47，部分支持 | 仅限可写常规文件；`ext4`（extent 文件）支持 `0`、`KEEP_SIZE`、`KEEP_SIZE \| PUNCH_HOLE`、`ZERO_RANGE` 与 `ZERO_RANGE \| KEEP_SIZE`；`tmpfs`/`hugetlbfs` 支持前三种（`ZERO_RANGE` 返 `-EOPNOTSUPP`）；`overlay` 经 copy-up 委托上层；`vfat` 及非 extent 文件返 `-EOPNOTSUPP`。 |
+| [`fallocate`](syscalls/files.md#fallocate) | 47，部分支持 | 47，部分支持 | `ext4` 的区段文件支持预分配、打洞和清零，`tmpfs` 与 `hugetlbfs` 支持预分配和打洞，`overlay` 委托上层。支持设备清零命令的裸块设备接受 `ZERO_RANGE` 及 `ZERO_RANGE \| KEEP_SIZE`。 |
 | [`faccessat`](syscalls/files.md#faccessat) | 48，已接入 | 48，已接入 | 使用真实 UID/GID 检查对 `dirfd` 相对路径的访问权（`mode` 支持 `F_OK`、`R_OK`、`W_OK`、`X_OK` 位组合，固定 `flags = 0`）。 |
 | [`chdir`](syscalls/files.md#chdir) | 49，已接入 | 49，已接入 | 将进程当前工作目录切换至 `path` 指定的目录，检查目标为目录及执行（搜索）权限。 |
 | [`fchdir`](syscalls/files.md#fchdir) | 50，已接入 | 50，已接入 | 通过已打开目录描述符 `fd` 切换工作目录。 |

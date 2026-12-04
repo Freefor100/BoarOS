@@ -264,6 +264,31 @@ enum kernel_block_status kernel_block_flush_through(struct kernel_block_device *
 enum kernel_block_status kernel_block_flush(struct kernel_block_device *device)
 { return kernel_block_flush_through(device, 0); }
 
+enum kernel_block_status kernel_block_zero_range(struct kernel_block_device *device,
+    uint64_t offset, uint64_t size, int keep_size)
+{
+    struct kernel_block_device *disk = physical(device);
+    if (!disk->zero) return KERNEL_BLOCK_STATUS_UNSUPPORTED;
+    BLOCK_REQUEST(device);
+    KERNEL_LOCK_SCOPE(transfer); kernel_rwlock_write(&disk->transfer_lock, &transfer);
+    if (kernel_block_read_only(device)) return KERNEL_BLOCK_STATUS_READ_ONLY;
+    uint64_t limit = capacity(device);
+    if (offset >= limit || !size) return KERNEL_BLOCK_STATUS_INVALID;
+    if (size > limit - offset) {
+        if (!keep_size) return KERNEL_BLOCK_STATUS_INVALID;
+        size = limit - offset;
+    }
+    uint64_t absolute = device->start_bytes + offset;
+    if (offset % device->logical_block_size || size % device->logical_block_size ||
+        absolute % disk->logical_block_size || size % disk->logical_block_size)
+        return KERNEL_BLOCK_STATUS_INVALID;
+    uint64_t started = block_io_begin(device);
+    enum kernel_block_status result = disk->zero(disk->context, absolute, size);
+    block_io_end(device, BLOCK_IO_WRITE, started, result ? 0 : size);
+    if (result == KERNEL_BLOCK_STATUS_OK) kernel_task_account_write(size);
+    return result;
+}
+
 enum kernel_block_status kernel_block_read_at(
     struct kernel_block_device *device,
     uint64_t offset,

@@ -151,7 +151,7 @@
   ```c
   int ioctl(int fd, unsigned long request, ... /* arg */);
   ```
-- **支持命令家族**：`FIONBIO`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_GET/SETFLAGS`(`IMMUTABLE|APPEND|NODUMP`)；命名空间 `NS_GET_*`；网络接口及默认路由 `SIOC*`；块设备 `BLK*`（`BLKDISCARD/ZEROOUT` 返 `-EOPNOTSUPP`）；`/dev/loop*` 与 `/dev/loop-control`；TTY/PTY `TC*`/`TIOC*`；`/dev/random`(`RNDGETENTCNT`/`RNDADDENTROPY`)；RTC(`RTC_RD/SET_TIME`/`ALM`/`AIE/UIE`/`WKALM`)；Seccomp 监听通知；Perf FD 与 `inotify`/`fanotify` 的 `FIONREAD`。其余返 `-ENOTTY`/`-ENOTSUP`。
+- **支持命令家族**：`FIONBIO`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_GET/SETFLAGS`(`IMMUTABLE|APPEND|NODUMP`)；命名空间 `NS_GET_*`；网络接口及默认路由 `SIOC*`；块设备 `BLK*`，其中 `ioctl(fd, BLKZEROOUT, range)` 通过 `uint64_t range[2]` 接收字节偏移和长度，由设备执行清零；`/dev/loop*` 与 `/dev/loop-control`；TTY/PTY `TC*`/`TIOC*`；`/dev/random`(`RNDGETENTCNT`/`RNDADDENTROPY`)；RTC(`RTC_RD/SET_TIME`/`ALM`/`AIE/UIE`/`WKALM`)；Seccomp 监听通知；Perf FD 与 `inotify`/`fanotify` 的 `FIONREAD`。`BLKDISCARD` 返回 `-EOPNOTSUPP`，其余未接入命令返回 `-ENOTTY`/`-ENOTSUP`。
 
 ## `flock`
 
@@ -249,7 +249,8 @@
   /* 原始陷入示例 */
   long ret = syscall(SYS_fallocate, fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, offset, len);
   ```
-- **通用前置检查**：仅限可写常规文件（管道 `-ESPIPE`、目录 `-EISDIR`、`O_PATH` 或只读 FD `-EBADF`、`offset < 0 || len <= 0` `-EINVAL`、`offset + len` 溢出 `-EFBIG`）。VFS 顶层允许的 5 种模式为 `0`（普通预分配并按需扩展 EOF）、`FALLOC_FL_KEEP_SIZE(1)`（预分配但保持逻辑文件长度）、`FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE(3)`（打洞释放数据块）、`FALLOC_FL_ZERO_RANGE(0x10)`（清零区间并按需扩展 EOF）与 `FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE(0x11)`；其余模式（如 `COLLAPSE_RANGE`、`INSERT_RANGE`、不带 `KEEP_SIZE` 的 `PUNCH_HOLE`）一律返回 `-EOPNOTSUPP`。
+- **通用前置检查**：要求以可写方式打开常规文件或块设备。管道返回 `-ESPIPE`，目录返回 `-EISDIR`，`O_PATH` 或只读描述符返回 `-EBADF`，负偏移或非正长度返回 `-EINVAL`，`offset + len` 溢出返回 `-EFBIG`。常规文件允许的 5 种模式为 `0`（普通预分配并按需扩展文件）、`FALLOC_FL_KEEP_SIZE(1)`（预分配并保持文件长度）、`FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE(3)`（打洞释放数据块）、`FALLOC_FL_ZERO_RANGE(0x10)`（清零区间并按需扩展文件）和 `FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE(0x11)`（清零区间并保持文件长度）。其余模式返回 `-EOPNOTSUPP`。
+- **块设备范围清零**：`fallocate(fd, FALLOC_FL_ZERO_RANGE, offset, len)` 将扇区对齐的区间交给设备清零。追加 `FALLOC_FL_KEEP_SIZE` 可把区间末尾裁到设备容量。块层在已挂载设备上返回 `-EBUSY`，后端缺少清零能力时返回 `-EOPNOTSUPP`。实现见 [块设备文件](../../fs/block_file.c) 和 [VirtIO 块设备驱动](../../drivers/virtio/block.c)。
 - **按文件系统与操作模式的支持矩阵**：
   | 文件系统 | 普通预分配（`0` / `KEEP_SIZE`） | 打洞（`KEEP_SIZE \| PUNCH_HOLE`） | 区间清零（`ZERO_RANGE` / `ZERO_RANGE \| KEEP_SIZE`） | 备注 |
   | :--- | :--- | :--- | :--- | :--- |
