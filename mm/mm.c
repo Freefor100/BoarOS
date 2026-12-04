@@ -9846,7 +9846,7 @@ static inline int futex_resident_base_page(struct kernel_mm_record *record,
 {
 #if defined(__riscv)
     return riscv_sv39_user_accessible_page(&record->space, address, KERNEL_MM_READ, physical);
-#elif defined(__loongarch__)
+#elif defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
     return arch_mmu_user_base_page(&record->space, address, KERNEL_MM_READ, physical);
 #else
     (void)record;
@@ -10187,7 +10187,7 @@ void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address,
     if (__builtin_expect(closed_bits != 0U, 0)) return NULL;
 
     uint64_t physical;
-#if defined(__loongarch__)
+#if defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
     if (__builtin_expect(!arch_mmu_user_base_page(&record->space,address,access,&physical), 0)) return NULL;
 #else
     if (__builtin_expect(!riscv_sv39_user_accessible_page(&record->space,address,access,&physical), 0)) return NULL;

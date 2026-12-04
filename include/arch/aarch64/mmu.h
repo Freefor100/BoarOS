@@ -49,7 +49,16 @@ enum { ARCH_MMU_FORK_PRIVATE, ARCH_MMU_FORK_SHARED, ARCH_MMU_FORK_SKIP };
 struct arch_mmu_user_space {
     struct physical_page_allocator *allocator;
     uint64_t root_address;
+    uint32_t leaf_pages;
+    uint32_t protected_pages;
+    uint32_t peak_resident_pages;
+    uint64_t protect_visits;
     enum arch_mmu_user_space_state state;
+};
+
+struct arch_mmu_mapping {
+    uint64_t physical_address;
+    uint32_t permissions;
 };
 
 int aarch64_boot_mmu_enable(struct physical_page_allocator *,
@@ -69,6 +78,12 @@ enum arch_mmu_status arch_mmu_user_map_zeroed_page(
     struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
 enum arch_mmu_status arch_mmu_user_leaf_snapshot(
     const struct arch_mmu_user_space *, uint64_t address, struct kernel_mm_leaf *);
+/* Lookup returns the physical byte address of an accessible leaf. The
+ * base-page helper returns a frame without acquiring another reference. */
+enum arch_mmu_status arch_mmu_user_lookup(const struct arch_mmu_user_space *,
+    uint64_t address, struct arch_mmu_mapping *);
+int arch_mmu_user_base_page(const struct arch_mmu_user_space *, uint64_t address,
+    uint32_t access, uint64_t *physical);
 /* A returned slot borrows the caller's page-table protection. Missing bits
  * describe the required middle and leaf tables even when no leaf exists. */
 enum arch_mmu_status arch_mmu_user_leaf_probe_slot(const struct arch_mmu_user_space *,
@@ -89,6 +104,13 @@ enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space 
 /* Zero permissions retain ownership behind a faulting descriptor. */
 enum arch_mmu_status arch_mmu_user_protect_resident_page(
     struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
+enum arch_mmu_status arch_mmu_user_protect_owned_page(
+    struct arch_mmu_user_space *, uint64_t address, uint32_t permissions);
+/* The caller holds page-table protection and invalidates the resulting range.
+ * Resume at cursor after dropping the protection between batches. */
+enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *,
+    uint64_t *cursor, uint64_t start, uint64_t end,
+    uint32_t (*permissions)(void *, uint64_t), void *);
 /* A live replacement invalidates the old translation before installing the
  * new leaf and moves the old owner to the batch. An in-place upgrade requires
  * a sole, non-file-backed owner. */

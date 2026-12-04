@@ -11,6 +11,7 @@ enum {
     LEVEL2_SHIFT = 21,
     TABLE_BITS = 9,
     TABLE_ENTRIES = 1U << TABLE_BITS,
+    USER_LEAF_EDIT_BATCH = 16,
     PTE_BLOCK = 1U,
     PTE_TABLE_PAGE = 3U,
     PTE_NORMAL = 1U << 2,
@@ -245,6 +246,34 @@ static uint64_t user_leaf(uint64_t physical, uint32_t permissions, int flags)
     return entry | attributes;
 }
 
+static uint32_t leaf_permissions(uint64_t entry)
+{
+    if (!(entry & PTE_TABLE_PAGE)) return 0;
+    uint32_t permissions = ARCH_MMU_USER | ARCH_MMU_READ;
+    if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
+    if (!(entry & PTE_UXN)) permissions |= ARCH_MMU_EXECUTE;
+    return permissions;
+}
+
+static void account_leaf_change(struct arch_mmu_user_space *space,
+                                uint64_t previous, uint64_t replacement)
+{
+    uint64_t changed = previous ^ replacement;
+    if (!(changed & (PTE_TABLE_PAGE | PTE_PROT_NONE))) return;
+    if (changed & PTE_TABLE_PAGE) {
+        if (replacement & PTE_TABLE_PAGE) ++space->leaf_pages;
+        else --space->leaf_pages;
+    }
+    if (changed & PTE_PROT_NONE) {
+        if (replacement & PTE_PROT_NONE) ++space->protected_pages;
+        else --space->protected_pages;
+    }
+    if (!previous) {
+        uint32_t resident = space->leaf_pages + space->protected_pages;
+        if (resident > space->peak_resident_pages) space->peak_resident_pages = resident;
+    }
+}
+
 static enum arch_mmu_status user_address_status(const struct arch_mmu_user_space *space,
                                                 uint64_t address)
 {
@@ -291,6 +320,7 @@ enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space 
     if (*leaf_slot) return ARCH_MMU_STATUS_CONFLICT;
     /* Prepare each child before exposing its parent to the hardware walker. */
     *leaf_slot = user_leaf(physical, permissions, flags);
+    account_leaf_change(space, 0, *leaf_slot);
     if (missing & 2U) {
         if (!(missing & 1U)) __asm__ volatile("dsb ishst" ::: "memory");
         table_address(middle_address)[middle_index] = leaf_address | PTE_TABLE_PAGE;
@@ -376,17 +406,11 @@ enum arch_mmu_status arch_mmu_user_leaf_probe_slot(const struct arch_mmu_user_sp
     uint64_t *entry_slot = lookup_user_slot(space, address, missing);
     if (!entry_slot || !*entry_slot) return ARCH_MMU_STATUS_NOT_MAPPED;
     uint64_t entry = *entry_slot;
-    uint32_t permissions = 0;
-    if (entry & PTE_TABLE_PAGE) {
-        permissions = ARCH_MMU_USER | ARCH_MMU_READ;
-        if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
-        if (!(entry & PTE_UXN)) permissions |= ARCH_MMU_EXECUTE;
-    }
     *leaf = (struct kernel_mm_leaf){
         .virtual_address = address & ~BOAROS_PAGE_MASK,
         .physical_address = entry & PTE_ADDRESS_MASK,
         .cookie = entry,
-        .permissions = permissions,
+        .permissions = leaf_permissions(entry),
         .cow = !!(entry & PTE_COW),
         .file_backed = !!(entry & PTE_FILE),
     };
@@ -404,6 +428,34 @@ enum arch_mmu_status arch_mmu_user_leaf_snapshot(const struct arch_mmu_user_spac
     uint64_t address, struct kernel_mm_leaf *leaf)
 {
     return arch_mmu_user_leaf_probe_slot(space, address, leaf, NULL, NULL);
+}
+
+enum arch_mmu_status arch_mmu_user_lookup(const struct arch_mmu_user_space *space,
+    uint64_t address, struct arch_mmu_mapping *mapping)
+{
+    if (!mapping) return ARCH_MMU_STATUS_INVALID;
+    struct kernel_mm_leaf leaf;
+    enum arch_mmu_status status = arch_mmu_user_leaf_snapshot(space, address, &leaf);
+    if (status) return status;
+    if (!leaf.permissions) return ARCH_MMU_STATUS_NOT_MAPPED;
+    *mapping = (struct arch_mmu_mapping){
+        .physical_address = leaf.physical_address + (address & BOAROS_PAGE_MASK),
+        .permissions = leaf.permissions,
+    };
+    return ARCH_MMU_STATUS_OK;
+}
+
+int arch_mmu_user_base_page(const struct arch_mmu_user_space *space,
+    uint64_t address, uint32_t access, uint64_t *physical)
+{
+    if (user_address_status(space, address) || !physical || !access ||
+        (access & ~(ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE))) return 0;
+    const uint64_t *slot = lookup_user_slot(space, address, NULL);
+    if (!slot) return 0;
+    uint64_t entry = *slot;
+    if ((leaf_permissions(entry) & access) != access) return 0;
+    *physical = entry & PTE_ADDRESS_MASK;
+    return 1;
 }
 
 enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *space,
@@ -440,6 +492,7 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
 {
     KERNEL_IRQ_SCOPE(irq);
     int active = arch_mmu_current_context() == space->root_address;
+    account_leaf_change(space, *slot, replacement);
     if (active && (*slot & PTE_TABLE_PAGE)) {
         /* Break a live descriptor before installing its replacement. */
         *slot = 0;
@@ -447,6 +500,19 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
     }
     *slot = replacement;
     if (active) __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
+}
+
+static int protect_user_leaf(struct arch_mmu_user_space *space, uint64_t *slot, uint32_t permissions)
+{
+    uint64_t previous = *slot;
+    int flags = (previous & PTE_COW ? KERNEL_MM_LEAF_COW : 0) |
+                (previous & PTE_FILE ? KERNEL_MM_LEAF_FILE : 0);
+    uint64_t replacement = user_leaf(previous & PTE_ADDRESS_MASK, permissions, flags);
+    if (previous == replacement) return 0;
+    /* The frame and memory type stay fixed, including across PROT_NONE. */
+    __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
+    account_leaf_change(space, previous, replacement);
+    return 1;
 }
 
 enum arch_mmu_status arch_mmu_user_protect_resident_page(struct arch_mmu_user_space *space,
@@ -457,13 +523,19 @@ enum arch_mmu_status arch_mmu_user_protect_resident_page(struct arch_mmu_user_sp
     if ((address & BOAROS_PAGE_MASK) || !valid_user_permissions(permissions))
         return ARCH_MMU_STATUS_INVALID;
     uint64_t *slot = lookup_user_slot(space, address, NULL);
+    ++space->protect_visits;
     if (!slot || !*slot) return ARCH_MMU_STATUS_NOT_MAPPED;
-    uint64_t previous = *slot;
-    int flags = (previous & PTE_COW ? KERNEL_MM_LEAF_COW : 0) |
-                (previous & PTE_FILE ? KERNEL_MM_LEAF_FILE : 0);
-    uint64_t replacement = user_leaf(previous & PTE_ADDRESS_MASK, permissions, flags);
-    if (previous != replacement) replace_user_leaf(space, address, slot, replacement);
+    KERNEL_IRQ_SCOPE(irq);
+    if (protect_user_leaf(space, slot, permissions) && arch_mmu_current_context() == space->root_address)
+        aarch64_user_sync_translations(address, BOAROS_PAGE_SIZE);
     return ARCH_MMU_STATUS_OK;
+}
+
+enum arch_mmu_status arch_mmu_user_protect_owned_page(struct arch_mmu_user_space *space,
+    uint64_t address, uint32_t permissions)
+{
+    enum arch_mmu_status status = arch_mmu_user_protect_resident_page(space, address, permissions);
+    return status == ARCH_MMU_STATUS_NOT_MAPPED ? ARCH_MMU_STATUS_OK : status;
 }
 
 enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *space,
@@ -510,7 +582,7 @@ static uint64_t table_limit(uint64_t address, unsigned shift, uint64_t end)
 }
 
 static enum arch_mmu_status next_owned_leaf(const struct arch_mmu_user_space *space,
-    uint64_t *cursor, uint64_t end, uint64_t *address, const uint64_t **slot)
+    uint64_t *cursor, uint64_t end, uint64_t *address, uint64_t **slot)
 {
     if (!user_space_live(space) || !cursor || !address || *cursor > end || end > AARCH64_USER_TOP ||
         ((*cursor | end) & BOAROS_PAGE_MASK)) return ARCH_MMU_STATUS_INVALID;
@@ -527,7 +599,7 @@ static enum arch_mmu_status next_owned_leaf(const struct arch_mmu_user_space *sp
             at = next;
             continue;
         }
-        const uint64_t *entry = &table_address(leaf)[(at >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
+        uint64_t *entry = &table_address(leaf)[(at >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
         for (; at < next; at += BOAROS_PAGE_SIZE, ++entry) {
             if (!*entry) continue;
             *address = at;
@@ -544,6 +616,31 @@ enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *space,
     uint64_t *cursor, uint64_t end, uint64_t *address)
 {
     return next_owned_leaf(space, cursor, end, address, NULL);
+}
+
+enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *space,
+    uint64_t *cursor, uint64_t start, uint64_t end,
+    uint32_t (*permissions)(void *, uint64_t), void *context)
+{
+    if (!cursor || *cursor < start || (start & BOAROS_PAGE_MASK) || !permissions)
+        return ARCH_MMU_STATUS_INVALID;
+    uint64_t address, *slot;
+    enum arch_mmu_status status = next_owned_leaf(space, cursor, end, &address, &slot);
+    if (status) return status;
+    uint64_t limit = table_limit(address, LEVEL2_SHIFT, address + USER_LEAF_EDIT_BATCH * BOAROS_PAGE_SIZE);
+    if (limit > end) limit = end;
+    for (; address < limit; address += BOAROS_PAGE_SIZE, ++slot) {
+        ++space->protect_visits;
+        if (!*slot) continue;
+        uint32_t access = permissions(context, address);
+        if (!valid_user_permissions(access)) {
+            *cursor = address;
+            return ARCH_MMU_STATUS_INVALID;
+        }
+        protect_user_leaf(space, slot, access);
+    }
+    *cursor = address;
+    return ARCH_MMU_STATUS_OK;
 }
 
 /* The child is unpublished. Populate each destination table in one walk. */
@@ -570,7 +667,7 @@ enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space
     if (status) return status;
 
     uint64_t cursor = 0, address;
-    const uint64_t *source;
+    uint64_t *source;
     while (!(status = next_owned_leaf(parent, &cursor, AARCH64_USER_TOP, &address, &source))) {
         uint64_t end = table_limit(address, LEVEL2_SHIFT, AARCH64_USER_TOP);
         uint64_t *target = NULL;
@@ -590,6 +687,7 @@ enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space
             uint64_t physical = entry & PTE_ADDRESS_MASK;
             if (physical_page_acquire(child->allocator, physical)) return ARCH_MMU_STATUS_STATE;
             target[i] = entry;
+            account_leaf_change(child, 0, entry);
             if (copy_pinned && (entry & PTE_COW)) {
                 status = copy_pinned(context, address, physical, entry);
                 if (status) return status;
@@ -609,10 +707,10 @@ enum arch_mmu_status arch_mmu_user_space_fork_commit(struct arch_mmu_user_space 
         return ARCH_MMU_STATUS_STATE;
 
     uint64_t cursor = 0, address;
-    const uint64_t *source;
+    uint64_t *source;
     enum arch_mmu_status status;
     while (!(status = next_owned_leaf(child, &cursor, AARCH64_USER_TOP, &address, &source))) {
-        uint64_t end = table_limit(address, LEVEL2_SHIFT, address + 16 * BOAROS_PAGE_SIZE);
+        uint64_t end = table_limit(address, LEVEL2_SHIFT, address + USER_LEAF_EDIT_BATCH * BOAROS_PAGE_SIZE);
         uint64_t *target = NULL;
         KERNEL_RAW_WRITE_SCOPE(guard, metadata);
         for (unsigned i = 0; address < end; address += BOAROS_PAGE_SIZE, ++i) {
@@ -677,6 +775,7 @@ enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *spac
                 if (entry && (!cursor->file_only || (entry & PTE_FILE))) {
                     uint64_t physical = entry & PTE_ADDRESS_MASK;
                     if (before_detach) before_detach(owner, address, physical);
+                    account_leaf_change(space, entry, 0);
                     *slot = 0;
                     kernel_mm_retirement_add(retired, physical, 0);
                 }

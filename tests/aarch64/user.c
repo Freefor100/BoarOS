@@ -124,27 +124,47 @@ static int data_abort(const struct aarch64_user_frame *frame, uint64_t address, 
     return (frame->esr >> 26) == 0x24 && (frame->esr & 0x7f) == cause && frame->far == address;
 }
 
+static uint32_t uniform_protection(void *context, uint64_t address)
+{
+    (void)address;
+    return *(const uint32_t *)context;
+}
+
 static int check_live_leaf(struct arch_mmu_user_space *space, struct aarch64_user_frame *frame,
                            struct aarch64_fpsimd_state *fpsimd)
 {
     const uint32_t read_write = ARCH_MMU_READ | ARCH_MMU_WRITE;
     uint64_t address = frame->x[9];
     struct kernel_mm_leaf first, current;
+    struct arch_mmu_mapping mapping;
     if (arch_mmu_user_space_destroy(space) != ARCH_MMU_STATUS_STATE ||
         arch_mmu_user_leaf_snapshot(space, address + 7, &first) ||
-        first.virtual_address != address || first.permissions != (read_write | ARCH_MMU_USER))
+        first.virtual_address != address || first.permissions != (read_write | ARCH_MMU_USER) ||
+        arch_mmu_user_lookup(space, address + 7, &mapping) ||
+        mapping.physical_address != first.physical_address + 7 || mapping.permissions != first.permissions)
         return 0;
 
     /* Keep this root installed from the warm read through all updates. */
     aarch64_user_resume(frame, space->root_address, fpsimd);
-    if (!is_syscall(frame, 0x31) || arch_mmu_user_protect_resident_page(space, address, ARCH_MMU_READ))
+    uint64_t start = address - BOAROS_PAGE_SIZE, end = address + 2 * BOAROS_PAGE_SIZE;
+    uint64_t at = start, physical;
+    uint32_t read_only = ARCH_MMU_READ;
+    if (!is_syscall(frame, 0x31) ||
+        arch_mmu_user_protect_batch(space, &at, start, end, uniform_protection, &read_only) ||
+        at != end ||
+        arch_mmu_user_protect_batch(space, &at, start, end, uniform_protection, &read_only) !=
+            ARCH_MMU_STATUS_NOT_MAPPED ||
+        !arch_mmu_user_base_page(space, address + 7, ARCH_MMU_READ, &physical) ||
+        physical != first.physical_address || arch_mmu_user_base_page(space, address, ARCH_MMU_WRITE, &physical))
         return 0;
+    aarch64_user_sync_translations(start, end - start);
     aarch64_user_resume(frame, space->root_address, fpsimd);
     if (!data_abort(frame, address, 0x40 | 0x0f) || !page_fault(frame, address, ARCH_MMU_WRITE))
         return 0;
     frame->pc += 4;
 
     if (arch_mmu_user_protect_resident_page(space, address, 0) ||
+        arch_mmu_user_lookup(space, address, &mapping) != ARCH_MMU_STATUS_NOT_MAPPED ||
         arch_mmu_user_leaf_snapshot(space, address, &current) ||
         current.permissions || current.physical_address != first.physical_address)
         return 0;
@@ -375,12 +395,29 @@ static int check_sparse_retirement(struct physical_page_allocator *allocator)
         if (physical_page_release(allocator, file_page)) __builtin_trap();
         goto out;
     }
+
+    uint32_t no_access = 0;
+    uint64_t cursor = start;
+    if (space.leaf_pages != 23 || space.protected_pages != 1 || space.peak_resident_pages != 24 ||
+        arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) ||
+        cursor != start + 16 * BOAROS_PAGE_SIZE || space.leaf_pages != 7 || space.protected_pages != 17 ||
+        arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) ||
+        cursor != boundary || space.leaf_pages != 3 || space.protected_pages != 21 ||
+        arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) ||
+        cursor != boundary + 16 * BOAROS_PAGE_SIZE || space.leaf_pages != 1 || space.protected_pages != 23 ||
+        arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) ||
+        cursor != end || space.protected_pages != 23 || space.protect_visits != 37 ||
+        arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) !=
+            ARCH_MMU_STATUS_NOT_MAPPED)
+        goto out;
     struct kernel_mm_leaf retained;
     passed = check_retirement_batches(&space, start, end, 1, 1) &&
         arch_mmu_user_leaf_snapshot(&space, file_address, &retained) == ARCH_MMU_STATUS_NOT_MAPPED &&
         check_retirement_batches(&space, start, end, 0, 22) &&
         arch_mmu_user_leaf_snapshot(&space, neighbor, &retained) == ARCH_MMU_STATUS_OK &&
-        arch_mmu_user_leaf_snapshot(&space, 2 * boundary, &retained) == ARCH_MMU_STATUS_NOT_MAPPED;
+        retained.permissions == (read_write | ARCH_MMU_USER) &&
+        arch_mmu_user_leaf_snapshot(&space, 2 * boundary, &retained) == ARCH_MMU_STATUS_NOT_MAPPED &&
+        space.leaf_pages == 1 && !space.protected_pages && space.peak_resident_pages == 24;
 out:
     return !arch_mmu_user_space_destroy(&space) && passed && physical_page_available(allocator) == pages;
 }
