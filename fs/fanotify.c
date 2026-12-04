@@ -1271,8 +1271,8 @@ static int output_event(struct kernel_fanotify_read *read, struct kernel_mm *mm,
         if (kernel_files_find_free_fd(read->files, &fd, &error)) return -KERNEL_EIO;
         if (error) return error;
         read->reservation = (struct kernel_files_fd_reservation){read->files, fd};
-        error = kernel_files_open_fanotify_event(read->files, event->path,
-            group->event_flags, &read->opened);
+        error = kernel_files_open_fanotify_event(read->files, &event->path,
+            !permission_of(event), group->event_flags, &read->opened);
         if (error) return error;
         record.metadata.fd = (int32_t)fd;
     } else if (event->handle_type) {
@@ -1372,6 +1372,7 @@ static int64_t read_records(struct kernel_fanotify_read *read,
             read->event = NULL;
             if (result < 0) return done && result != -KERNEL_EFAULT ? (int64_t)done : result;
             done += (unsigned)result;
+            if (done == bytes) return (int64_t)done;
         } else {
             enum kernel_wait_wake_reason reason;
             enum kernel_scheduler_status status = kernel_wait_park(&token, &reason);

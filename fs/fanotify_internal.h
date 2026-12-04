@@ -36,9 +36,11 @@ int kernel_vfs_fanotify_encode_handle(const struct kernel_vfs_file *,
                                     struct kernel_vfs_handle *);
 int kernel_vfs_fanotify_acquire_path(const struct kernel_vfs_path *,
                                     struct kernel_vfs_path **);
-int kernel_vfs_fanotify_open(struct kernel_vfs_path *, struct kernel_vfs_file *,
-                             uint8_t *vfs_closed);
-int kernel_files_open_fanotify_event(struct kernel_files *, struct kernel_vfs_path *,
-                                    unsigned flags, struct kernel_open_file_description **);
+/* With take_path, successful VFS open transfers the queued path to the file. */
+int kernel_vfs_fanotify_open(struct kernel_vfs_path **, bool take_path,
+                            struct kernel_vfs_file *, uint8_t *vfs_closed);
+int kernel_files_open_fanotify_event(struct kernel_files *, struct kernel_vfs_path **,
+                                    bool take_path, unsigned flags,
+                                    struct kernel_open_file_description **);
 
 #endif

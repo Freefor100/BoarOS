@@ -4475,11 +4475,12 @@ int kernel_vfs_path_open(struct kernel_vfs_path *path,struct kernel_vfs_file *fi
     return path_open_locked(path,file,NULL,false);
 }
 
-int kernel_vfs_fanotify_open(struct kernel_vfs_path *path, struct kernel_vfs_file *file,
-                             uint8_t *vfs_closed)
+int kernel_vfs_fanotify_open(struct kernel_vfs_path **owner, bool take_path,
+                            struct kernel_vfs_file *file, uint8_t *vfs_closed)
 {
     /* A queued path already owns this dentry and node. Complete the
      * sleepable qualifications before taking the new file's references. */
+    struct kernel_vfs_path *path = *owner;
     struct kernel_vfs_node *node = path->file.private_data;
     struct kernel_vfs_mount *mount = path->file.mount;
     struct kernel_vfs_instance *instance = node->instance;
@@ -4493,22 +4494,28 @@ int kernel_vfs_fanotify_open(struct kernel_vfs_path *path, struct kernel_vfs_fil
     kernel_vfs_node_lock(node, &inode_guard, 1);
     if (node->open_files == UINT32_MAX || instance->external_files == UINT32_MAX)
         return -KERNEL_EOVERFLOW;
-    result = kernel_vfs_path_acquire(path);
-    if (result) return result;
+    if (!take_path) {
+        result = kernel_vfs_path_acquire(path);
+        if (result) return result;
+    }
     result = kernel_vfs_node_acquire(node);
     if (result) {
-        (void)kernel_vfs_path_release(&path);
+        if (!take_path) (void)kernel_vfs_path_release(&path);
         return result;
     }
     result = vfs_open_owned_node(mount, node, file, true, true);
     if (result) {
         if (kernel_vfs_node_release(&node)) __builtin_trap();
-        (void)kernel_vfs_path_release(&path);
+        if (!take_path) (void)kernel_vfs_path_release(&path);
         return result;
     }
     file->path = path;
     file->notify_suppressed = 1;
     *vfs_closed = 0;
+    if (take_path) {
+        *owner = NULL;
+        clear_mount_expiry(mount);
+    }
     return 0;
 }
 

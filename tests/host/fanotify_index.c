@@ -9,6 +9,7 @@
 
 _Thread_local uintptr_t sync_test_irq = 2;
 static _Thread_local struct kernel_cpu cpu = {.initialized = KERNEL_CPU_INITIALIZED};
+static _Thread_local struct kernel_io_context io_context;
 static struct kernel_heap heap;
 static struct kernel_uid_account account;
 static struct kernel_pid sender_a, sender_b;
@@ -20,9 +21,11 @@ static int fd_error, pidfd_error;
 static uint64_t fault_address;
 static struct kernel_vfs_dentry watched;
 static struct kernel_open_file_description legacy_file, watch_file, pidfd_file;
+static struct kernel_vfs_path *legacy_path;
 
 void *sync_test_cpu(void) { return &cpu; }
 void *sync_test_current_task(void) { return NULL; }
+struct kernel_io_context *kernel_io_context_current(void) { return &io_context; }
 void kernel_cpu_flush_notifications(void) { assert(!cpu.outbound); }
 void kernel_assert_can_block(void) { assert(!cpu.raw_locks); }
 void kernel_preempt_disable(void) { assert(!cpu.raw_locks); cpu.preempt_depth++; }
@@ -133,7 +136,7 @@ enum kernel_files_status kernel_files_find_free_fd(struct kernel_files *files, u
     }
     return KERNEL_FILES_STATUS_OK;
 }
-void kernel_files_cancel_reservation(struct kernel_files_fd_reservation *reservation)
+void kernel_files_cancel_reserved_fd(struct kernel_files_fd_reservation *reservation)
 {
     if (!reservation->files) return;
     assert(!cpu.raw_locks && reservation->fd == 9 && reserved == 1);
@@ -166,11 +169,15 @@ void kernel_pidfd_install_prepared_locked(struct kernel_pidfd_prepared *prepared
     pidfd_reserved--;
     *prepared = (struct kernel_pidfd_prepared){0};
 }
-int kernel_files_open_fanotify_event(struct kernel_files *files, struct kernel_vfs_path *path,
-    unsigned flags, struct kernel_open_file_description **file)
+int kernel_files_open_fanotify_event(struct kernel_files *files, struct kernel_vfs_path **path,
+    bool take_path, unsigned flags, struct kernel_open_file_description **file)
 {
     (void)files;
-    assert(!cpu.raw_locks && path->dentry == &watched && path_references && flags == LINUX_O_CLOEXEC);
+    assert(!cpu.raw_locks && (*path)->dentry == &watched && path_references && !legacy_path &&
+           flags == LINUX_O_CLOEXEC);
+    legacy_path = *path;
+    if (take_path) *path = NULL;
+    else path_references++;
     *file = &legacy_file;
     return 0;
 }
@@ -182,6 +189,10 @@ enum kernel_files_status kernel_files_install_owned_locked(struct kernel_files *
            reserved == 1 && *file == &legacy_file);
     reserved--;
     installed++;
+    /* The fixture consumes the installed file immediately. */
+    assert(legacy_path && path_references);
+    legacy_path = NULL;
+    path_references--;
     *file = NULL;
     return KERNEL_FILES_STATUS_OK;
 }
@@ -193,6 +204,7 @@ enum kernel_files_status kernel_files_release_uninstalled_description(struct ker
     if (*file == &watch_file) release_group(watch_file.device_instance);
     else {
         assert(*file == &legacy_file);
+        if (legacy_path) assert(!kernel_vfs_path_release(&legacy_path));
         discarded++;
     }
     *file = NULL;

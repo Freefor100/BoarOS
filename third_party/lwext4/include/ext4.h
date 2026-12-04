@@ -601,7 +601,10 @@ int ext4_ftruncate_prune_tail(ext4_file *file, uint64_t size, uint32_t privilege
 #define EXT4_FALLOC_KEEP_SIZE 1U
 #define EXT4_FALLOC_PUNCH_HOLE 2U
 #define EXT4_FALLOC_ZERO_RANGE 0x10U
-/* changed reports committed mapping/data changes even on a partial failure. */
+#define EXT4_FALLOC_PRIVILEGES_PREPARED (UINT32_MAX - 1U)
+/* changed reports committed mapping/data changes even on a partial failure.
+ * PRIVILEGES_PREPARED requires the caller to have completed privilege removal
+ * and to exclude changes to the file mode and capabilities until return. */
 int ext4_fallocate(ext4_file *file, unsigned mode, uint64_t offset,
                    uint64_t length, bool *changed, uint32_t privilege_mode);
 /* Prepare storage without publishing EOF or file bytes. A committed prefix
