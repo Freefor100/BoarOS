@@ -169,7 +169,8 @@ void kernel_writeback_domain_memory(void *context,size_t bytes,bool acquiring)
 }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-enum { READAHEAD_JOBS = 8 };
+enum { READAHEAD_DEFAULT_JOBS = 8,
+       READAHEAD_JOBS = BOAROS_MAX_CPUS == 1 ? KERNEL_PAGE_CACHE_READ_BATCH_MAX : READAHEAD_DEFAULT_JOBS };
 struct readahead_job {
     struct kernel_vfs_node *node;
     uint64_t cookie, first;
@@ -247,7 +248,7 @@ struct kernel_page_cache_record {
     struct kernel_thread_join readahead_companion;
     bool readahead_overlap;
 #endif
-    unsigned readahead_pending;
+    unsigned readahead_slots, readahead_pending;
     struct kernel_wait_queue readahead_work;
     uint64_t readahead_cookie;
     int readahead_started;
@@ -1738,6 +1739,9 @@ static enum kernel_page_cache_status cache_init(
         return KERNEL_PAGE_CACHE_STATUS_NO_MEMORY;
     }
     kernel_wait_queue_init(&record->work);
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    record->readahead_slots=READAHEAD_DEFAULT_JOBS;
+#endif
     kernel_wait_queue_init(&record->range_progress);
     kernel_wait_queue_init(&record->range_slots);
     record->reads_tail=&record->reads_head;
@@ -2425,7 +2429,7 @@ static inline void cache_read_guard_acquire(struct cache_read_guard *guard,
 static __attribute__((always_inline)) inline enum kernel_page_cache_status lookup_ready(
     struct kernel_page_cache *cache, const struct kernel_vfs_file *file,
     uint64_t index, size_t start, uint64_t *address, size_t *valid, int no_reuse, int nowait,
-    bool request_cold,const void **data)
+    size_t prefetch,const void **data)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
     if (!cache_live(cache) || !address || !valid || !node)
@@ -2449,9 +2453,17 @@ static __attribute__((always_inline)) inline enum kernel_page_cache_status looku
     struct kernel_page_cache_entry *entry=index_find_scalar(cache,node,index);
     if (!entry) {
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_MAX_CPUS == 1
-        if (request_cold) (void)publish_readahead_locked(cache,node,index,1,0,true,true);
+        if (prefetch) {
+            struct kernel_page_cache_prediction queued=
+                publish_readahead_locked(cache,node,index,1,0,true,true);
+            /* When this read crosses a page boundary, let the same disk
+             * batch carry its next page instead of waiting for another call. */
+            if (queued.cookie && prefetch>BOAROS_PAGE_SIZE-start && node->detached_read &&
+                node->instance->ops->pread_independent && !index_find(node,index+1))
+                (void)publish_readahead_locked(cache,node,index+1,1,0,true,true);
+        }
 #else
-        (void)request_cold;
+        (void)prefetch;
 #endif
         return KERNEL_PAGE_CACHE_STATUS_NOT_FOUND;
     }
@@ -2468,7 +2480,7 @@ static __attribute__((always_inline)) inline enum kernel_page_cache_status looku
             size_t end=bytes<entry->valid_end?bytes:entry->valid_end;
             bool ready=start>=entry->valid_begin && start<end;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-            if (request_cold && !ready)
+            if (prefetch && !ready)
                 (void)publish_readahead_locked(cache,node,index,1,0,true,true);
 #endif
             if (ready) {
@@ -2504,13 +2516,13 @@ enum kernel_page_cache_status kernel_page_cache_lookup_ready(
 
 enum kernel_page_cache_status kernel_page_cache_lookup_nowait(
     struct kernel_page_cache *cache, const struct kernel_vfs_file *file,
-    uint64_t position,uint64_t *address,size_t *valid,int no_reuse,bool request_cold,const void **data)
+    uint64_t position,uint64_t *address,size_t *valid,int no_reuse,size_t prefetch,const void **data)
 {
     uint64_t index=position>>BOAROS_PAGE_SHIFT;
     enum kernel_page_cache_status status=lookup_ready(cache,file,index,position&BOAROS_PAGE_MASK,
-        address,valid,no_reuse,1,request_cold,data);
+        address,valid,no_reuse,1,prefetch,data);
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_MAX_CPUS > 1
-    if (request_cold && status==KERNEL_PAGE_CACHE_STATUS_NOT_FOUND) {
+    if (prefetch && status==KERNEL_PAGE_CACHE_STATUS_NOT_FOUND) {
         KERNEL_LOCK_SCOPE(publish);
         if (kernel_mutex_try_lock(&cache->record->metadata,&publish))
             (void)publish_readahead_locked(cache,kernel_vfs_file_node(file),index,1,0,true,false);
@@ -2825,7 +2837,7 @@ static void readahead_cancel_node(struct kernel_page_cache *cache, struct kernel
 {
     CACHE_SCOPE(cancel, cache);
     struct kernel_page_cache_record *r = cache->record;
-    for (unsigned i = 0; i < READAHEAD_JOBS; i++) {
+    for (unsigned i = 0; i < r->readahead_slots; i++) {
         struct readahead_job *job = &r->readahead_jobs[i];
         if (job->node && (!node || job->node == node)) job->cancelled = 1;
     }
@@ -2837,7 +2849,7 @@ void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_
     if (!cache_live(cache) || !cookie) return;
     CACHE_SCOPE(cancel, cache);
     struct kernel_page_cache_record *r = cache->record;
-    for (unsigned i = 0; i < READAHEAD_JOBS; i++) {
+    for (unsigned i = 0; i < r->readahead_slots; i++) {
         struct readahead_job *job = &r->readahead_jobs[i];
         if (job->node && job->cookie == cookie) job->cancelled = 1;
     }
@@ -2852,11 +2864,11 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
     struct kernel_page_cache_record *r=cache->record;
     /* Nonblocking callers only want to initiate I/O when a slot is free.
      * The result of rediscovering an existing job would be discarded. */
-    if (nonblocking && r->readahead_pending==READAHEAD_JOBS) return none;
+    if (nonblocking && r->readahead_pending==r->readahead_slots) return none;
     uint64_t size=kernel_vfs_node_size(node);
     if (!r->readahead_started || r->stopping || physical_page_available(cache->allocator)<=r->low ||
         (first<<BOAROS_PAGE_SHIFT)>=size) {
-        for (unsigned i=0;i<READAHEAD_JOBS;i++)
+        for (unsigned i=0;i<r->readahead_slots;i++)
             if (cookie && r->readahead_jobs[i].node && r->readahead_jobs[i].cookie==cookie)
                 r->readahead_jobs[i].cancelled=1;
         if (cookie && r->readahead_started) cache_wake(&r->readahead_work);
@@ -2865,7 +2877,7 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
     uint64_t remaining=((size-1)>>BOAROS_PAGE_SHIFT)+1-first;
     if (pages>remaining) pages=(unsigned)remaining;
     struct readahead_job *available=NULL;
-    for (unsigned i=0;i<READAHEAD_JOBS;i++) {
+    for (unsigned i=0;i<r->readahead_slots;i++) {
         struct readahead_job *job=&r->readahead_jobs[i];
         if (!job->node) {if (!available) available=job;continue;}
         if (nonblocking && job->from_nonblocking_read && job->node==node && !job->cancelled &&
@@ -2890,7 +2902,7 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
         }
         if (resident==pages) return (struct kernel_page_cache_prediction){0,first+pages};
     }
-    if (!available) return none;
+    if (!available || (!nonblocking && r->readahead_pending>=READAHEAD_DEFAULT_JOBS)) return none;
     if (kernel_vfs_node_acquire(node)) __builtin_trap();
     if (!++r->readahead_cookie) __builtin_trap();
     *available=(struct readahead_job){.node=node,.first=first,.pages=pages,
@@ -3247,6 +3259,10 @@ static bool prepare_independent_read(struct kernel_page_cache *cache,
 static bool readahead_independent(struct kernel_page_cache *cache,struct readahead_job *first)
 {
     struct kernel_page_cache_record *r=cache->record;
+    uint64_t available=physical_page_available(cache->allocator);
+    if (available<=r->low) return false;
+    uint64_t limit=available-r->low;
+    if (limit>r->readahead_slots) limit=r->readahead_slots;
     struct kernel_vfs_instance *instance=first->node->instance;
     union foreground_workspace *lease=foreground_workspace_take(cache);
     if (!lease) return false;
@@ -3256,11 +3272,11 @@ static bool readahead_independent(struct kernel_page_cache *cache,struct readahe
         return false;
     }
     unsigned count=1;
-    while (count<READAHEAD_JOBS) {
+    while (count<limit) {
         struct readahead_job *next=NULL;
         {
             CACHE_SCOPE(select,cache);
-            for (unsigned i=0;i<READAHEAD_JOBS;i++) {
+            for (unsigned i=0;i<r->readahead_slots;i++) {
                 struct readahead_job *job=&r->readahead_jobs[i];
                 if (job->node && !job->active && (!next || job->cookie<next->cookie))
                     next=job;
@@ -3278,9 +3294,10 @@ static bool readahead_independent(struct kernel_page_cache *cache,struct readahe
     }
     instance->ops->pread_independent(work->nodes,work->spans,work->loans,count,&work->backend);
     unsigned failed=0;
-    {
+    for (unsigned first=0;first<count;first+=READ_INDEX_BATCH) {
         CACHE_READ_SCOPE(complete,cache,true);
-        for (unsigned i=0;i<count;i++) {
+        unsigned end=count-first>READ_INDEX_BATCH ? first+READ_INDEX_BATCH : count;
+        for (unsigned i=first;i<end;i++) {
             struct kernel_page_cache_entry *entry=work->entries[i];
             enum kernel_page_cache_status status=read_page_result(&work->spans[i],BOAROS_PAGE_SIZE);
             __atomic_store_n(&entry->load_status,status,__ATOMIC_RELAXED);
@@ -3289,12 +3306,14 @@ static bool readahead_independent(struct kernel_page_cache *cache,struct readahe
             if (status && !entry_users(entry) && !entry_retired(entry)) remove_entry(cache,entry);
             failed+=status!=0;
         }
-        note_read_misses(cache,count);
-        r->statistics.readahead_batches++;
-        if (count>r->statistics.readahead_peak_pages) r->statistics.readahead_peak_pages=count;
-        r->statistics.readahead_failed+=failed;
-        r->statistics.readahead_loaded+=count-failed;
-        r->statistics.readahead_completed+=count;
+        if (end==count) {
+            note_read_misses(cache,count);
+            r->statistics.readahead_batches++;
+            if (count>r->statistics.readahead_peak_pages) r->statistics.readahead_peak_pages=count;
+            r->statistics.readahead_failed+=failed;
+            r->statistics.readahead_loaded+=count-failed;
+            r->statistics.readahead_completed+=count;
+        }
     }
     for (unsigned i=0;i<count;i++) kernel_file_mapping_return_read(work->loans[i]);
     for (unsigned i=0;i<count;i++) if (kernel_vfs_node_release(&work->nodes[i])) __builtin_trap();
@@ -3321,7 +3340,7 @@ static void readahead_worker(void *argument)
         {
             CACHE_SCOPE(select, cache);
             stop = r->stopping;
-            for (unsigned i = 0; i < READAHEAD_JOBS; i++) {
+            for (unsigned i = 0; i < r->readahead_slots; i++) {
                 struct readahead_job *job = &r->readahead_jobs[i];
                 if (stop && job->node) job->cancelled = 1;
                 if (job->node && !job->active && (!next || job->cookie < next->cookie)) next = job;
@@ -7984,7 +8003,9 @@ int kernel_page_cache_start_executor(struct kernel_page_cache *cache)
 #if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
 void kernel_page_cache_enable_read_overlap(struct kernel_page_cache *cache)
 {
-    if (cache_live(cache)) cache->record->readahead_overlap=true;
+    if (!cache_live(cache)) return;
+    cache->record->readahead_overlap=true;
+    cache->record->readahead_slots=READAHEAD_JOBS;
 }
 #endif
 
