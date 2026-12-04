@@ -1,3 +1,4 @@
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/signal.h>
 #include <arch/task.h>
 #include <kernel/accounting.h>
@@ -105,6 +106,37 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
     }
 }
 
+static int emulate_user_mrs(struct kernel_task *task, struct aarch64_user_frame *frame, unsigned exception)
+{
+    unsigned crm, op2, rt;
+    if (exception == 0x18) {
+        /* FEAT_IDST reports Op0, Op1, CRn and direction in the syndrome.
+         * Only accept MRS S3_0_C0_Cm_op2, never writes or other sysregs. */
+        const unsigned mask = (3U << 20) | (7U << 14) | (15U << 10) | 1U;
+        if ((frame->esr & mask) != ((3U << 20) | 1U)) return 0;
+        crm = (frame->esr >> 1) & 15U;
+        op2 = (frame->esr >> 17) & 7U;
+        rt = (frame->esr >> 5) & 31U;
+    } else {
+        uint32_t instruction;
+        enum kernel_mm_status status = kernel_mm_try_read_user_instruction(&task->mm, frame->pc, &instruction);
+        /* An editor temporarily closed pin admission. Leave PC unchanged
+         * so the instruction can retry after the edit. */
+        if (status == KERNEL_MM_STATUS_CONFLICT) return 1;
+        if (status || (instruction & 0xfffff000U) != 0xd5380000U) return 0;
+        crm = (instruction >> 8) & 15U;
+        op2 = (instruction >> 5) & 7U;
+        rt = instruction & 31U;
+    }
+
+    uint64_t value;
+    if (!aarch64_user_id_register(crm, op2, &value)) return 0;
+    if (rt != 31) frame->x[rt] = value; /* Rt == 31 is XZR, not SP. */
+    frame->pc += sizeof(uint32_t);
+    frame->pstate &= ~(uint64_t)AARCH64_PSTATE_BTYPE;
+    return 1;
+}
+
 static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_frame *frame)
 {
     unsigned exception = (frame->user.esr >> 26) & 0x3f;
@@ -112,6 +144,7 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
         dispatch_user_syscall(task, frame);
         return;
     }
+    if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
 
     uint64_t address;
     uint32_t access;

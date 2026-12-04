@@ -2676,6 +2676,7 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         {AARCH64_HWCAP_AES, " aes"}, {AARCH64_HWCAP_PMULL, " pmull"},
         {AARCH64_HWCAP_SHA1, " sha1"}, {AARCH64_HWCAP_SHA2, " sha2"},
         {AARCH64_HWCAP_CRC32, " crc32"}, {AARCH64_HWCAP_ATOMICS, " atomics"},
+        {AARCH64_HWCAP_CPUID, " cpuid"},
     };
     static const char feature_label[] = "Features\t:";
     static const char architecture[] = "\nCPU architecture: 8\n";
@@ -2684,8 +2685,6 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
     };
     const size_t record_max = 256;
     uint64_t caps = aarch64_user_hwcap();
-    uint64_t midr;
-    __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
 #else
     static const char mmu[] = "mmu\t\t: sv39\n";
     static const char *const id_labels[] = {"mvendorid\t: 0x", "marchid\t\t: 0x", "mimpid\t\t: 0x"};
@@ -2715,6 +2714,7 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         memcpy(data + used, isa, sizeof(isa) - 1U);
         used += sizeof(isa) - 1U;
 #elif defined(BOAROS_ARCH_AARCH64)
+        uint32_t midr = aarch64_cpu_midr(i);
         used += append_number_line(data + used, "processor\t: ", i, "\n");
         memcpy(data + used, feature_label, sizeof(feature_label) - 1U);
         used += sizeof(feature_label) - 1U;

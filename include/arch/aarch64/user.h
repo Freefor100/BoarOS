@@ -9,6 +9,8 @@
 #define AARCH64_USER_FRAME_FAR 288
 /* Software event marker. Hardware never reports an all-ones ESR_EL1. */
 #define AARCH64_USER_IRQ_SYNDROME (-1)
+#define AARCH64_PSTATE_BTYPE 0xc00U
+#define AARCH64_PSTATE_NZCV  0xf0000000U
 
 #ifndef __ASSEMBLER__
 #include <kernel/syscall.h>

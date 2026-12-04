@@ -1,3 +1,4 @@
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/signal.h>
 #include <arch/task.h>
 #include <kernel/cpu.h>
@@ -87,7 +88,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     memcpy(data.prefix.registers, frame->user.x, sizeof(frame->user.x));
     data.prefix.sp = old_sp;
     data.prefix.pc = frame->user.pc;
-    data.prefix.pstate = frame->user.pstate;
+    data.prefix.pstate = frame->user.pstate & aarch64_user_pstate_mask();
     if (kernel_cpu_current()->fpsimd_owner == task->fpu.image)
         aarch64_fpsimd_save(task->fpu.image);
     data.fpsimd.header = (struct signal_record){FPSIMD_MAGIC, sizeof(data.fpsimd)};
@@ -112,6 +113,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     frame->user.x[30] = restorer;
     frame->user.sp = sp;
     frame->user.pc = delivery->handler;
+    frame->user.pstate = data.prefix.pstate;
     kernel_signal_stack_delivered(task);
 }
 
@@ -142,7 +144,7 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         kernel_task_mm_borrow_mutable(task, &mm)) bad_signal_frame();
     struct signal_prefix prefix;
     read_frame(mm, sp, &prefix, sizeof(prefix));
-    if (prefix.pstate & ~UINT64_C(0xf0000000)) bad_signal_frame();
+    if (prefix.pstate & ~aarch64_user_pstate_mask()) bad_signal_frame();
 
     struct fpsimd_record fp;
     int fp_found = 0, esr_found = 0;

@@ -1,5 +1,6 @@
 features.hwcap
 features.cpuinfo
+features.cpuid-registers
 features.ctr
 features.virtual-counter
 features.physical-counter

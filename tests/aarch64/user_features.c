@@ -16,6 +16,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define CHECK(test) do { \
@@ -23,7 +24,7 @@
 } while (0)
 
 #define CHECKED_HWCAP (HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL | \
-                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS)
+                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_CPUID)
 
 static unsigned records;
 static unsigned long caps;
@@ -216,11 +217,82 @@ static void optional_instructions(void)
     }
 }
 
+static volatile sig_atomic_t cpu_id_faults, cpu_id_branch_types;
+
+static void skip_illegal_cpu_id(int signal, siginfo_t *info, void *state)
+{
+    ucontext_t *context = state;
+    if (signal != SIGILL || info->si_code != ILL_ILLOPC ||
+        (uintptr_t)info->si_addr != context->uc_mcontext.pc) _exit(117);
+    ++cpu_id_faults;
+    cpu_id_branch_types |= (context->uc_mcontext.pstate >> 10) & 3U;
+    context->uc_mcontext.pc += sizeof(uint32_t);
+}
+
+static void cpu_id_registers(void)
+{
+    /* Test the entire S3_0_C0_Cm_op2 window, then a write and three
+     * reads outside the ID register bank. Each callable has its own RET. */
+    static const uint32_t forbidden[] = {
+        0xd5180600U, /* msr ID_AA64ISAR0_EL1, x0 */
+        0xd5382000U, /* mrs x0, TTBR0_EL1 */
+        0xd5390000U, /* mrs x0, S3_1_C0_C0_0 */
+        0xd5380800U, /* mrs x0, S3_0_C0_C8_0 */
+    };
+    enum { REG_COUNT = 64, INSN_COUNT = REG_COUNT + sizeof(forbidden) / sizeof(forbidden[0]) };
+    struct sigaction action = {.sa_sigaction = skip_illegal_cpu_id, .sa_flags = SA_SIGINFO};
+    CHECK(sigemptyset(&action.sa_mask) == 0 && sigaction(SIGILL, &action, NULL) == 0);
+    uint32_t *instructions = writable_page(0);
+    for (unsigned i = 0; i < INSN_COUNT; ++i) {
+        instructions[2 * i] = i < REG_COUNT ? (0xd5380000U | (i << 5)) : forbidden[i - REG_COUNT];
+        instructions[2 * i + 1] = 0xd65f03c0U;
+    }
+    __builtin___clear_cache((char *)instructions, (char *)(instructions + 2 * INSN_COUNT));
+    CHECK(mprotect(instructions, 4096, PROT_READ | PROT_EXEC) == 0);
+
+    uint64_t values[INSN_COUNT];
+    for (unsigned i = 0; i < INSN_COUNT; ++i) {
+        uint64_t (*read_register)(void) = (void *)(instructions + 2 * i);
+        sig_atomic_t before = cpu_id_faults;
+        values[i] = read_register();
+        int allowed_register = (i >= 16 && i < REG_COUNT) || i == 0 || i == 5 || i == 6;
+        CHECK(cpu_id_faults - before == !allowed_register);
+    }
+    CHECK(values[0] != 0 && (values[0] >> 32) == 0);
+    CHECK(values[5] == UINT64_C(0x80000000) && values[6] == 0);
+    CHECK(values[63] == 0);
+
+    uint64_t isar0 = values[6 * 8];
+    unsigned aes = (isar0 >> 4) & 15;
+    CHECK((aes >= 1) == !!(caps & HWCAP_AES) && (aes >= 2) == !!(caps & HWCAP_PMULL));
+    CHECK(!!((isar0 >> 8) & 15) == !!(caps & HWCAP_SHA1));
+    CHECK(!!((isar0 >> 12) & 15) == !!(caps & HWCAP_SHA2));
+    CHECK((((isar0 >> 12) & 15) >= 2) == !!(getauxval(AT_HWCAP) & HWCAP_SHA512));
+    CHECK(!!((isar0 >> 16) & 15) == !!(caps & HWCAP_CRC32));
+    CHECK((((isar0 >> 20) & 15) >= 2) == !!(caps & HWCAP_ATOMICS));
+    CHECK(((isar0 >> 56) & 15) == 0); /* Privileged TLB instructions stay masked. */
+    uint64_t pfr0 = values[4 * 8];
+    uint64_t visible_pfr0 = (UINT64_C(15) << 48) | (UINT64_C(15) << 32) | (UINT64_C(255) << 16);
+    CHECK((pfr0 & ~visible_pfr0) == 0x11);
+    CHECK(((pfr0 >> 16) & 15) != 15 && ((pfr0 >> 20) & 15) != 15);
+    CHECK(!!((pfr0 >> 32) & 15) == !!(getauxval(AT_HWCAP) & HWCAP_SVE));
+    CHECK(values[5 * 8] == 6);
+    CHECK((values[7 * 8] & ~(UINT64_C(15) << 60)) == UINT64_C(0x111ff000000));
+
+    uint64_t before, after;
+    __asm__ volatile("mov %0, sp\n\tmrs xzr, midr_el1\n\tmov %1, sp" : "=&r"(before), "=r"(after));
+    CHECK(before == after);
+    printf("AArch64 CPUID MIDR=%#lx PFR0=%#lx ISAR0=%#lx signal BTYPE=%u\n",
+           values[0], pfr0, isar0, (unsigned)cpu_id_branch_types);
+    CHECK(munmap(instructions, 4096) == 0);
+}
+
 static void cpuinfo(void)
 {
     static const struct { unsigned long bit; const char *name; } features[] = {
         {HWCAP_FP, "fp"}, {HWCAP_ASIMD, "asimd"}, {HWCAP_AES, "aes"}, {HWCAP_PMULL, "pmull"},
         {HWCAP_SHA1, "sha1"}, {HWCAP_SHA2, "sha2"}, {HWCAP_CRC32, "crc32"}, {HWCAP_ATOMICS, "atomics"},
+        {HWCAP_CPUID, "cpuid"},
     };
     CHECK(mkdir("/proc", 0755) == 0 || errno == EEXIST);
     CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0);
@@ -255,11 +327,12 @@ int main(void)
     CHECK(sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0);
     unsigned long reported = getauxval(AT_HWCAP);
     caps = reported & CHECKED_HWCAP;
-    CHECK((caps & (HWCAP_FP | HWCAP_ASIMD)) == (HWCAP_FP | HWCAP_ASIMD));
+    CHECK((caps & (HWCAP_FP | HWCAP_ASIMD | HWCAP_CPUID)) == (HWCAP_FP | HWCAP_ASIMD | HWCAP_CPUID));
     printf("AArch64 AT_HWCAP=%#lx\n", reported);
     puts("ABI BEGIN 1");
     record("hwcap", caps);
     cpuinfo();
+    execute("cpuid-registers", cpu_id_registers, 0);
     execute("ctr", cache_type, 0);
     execute("virtual-counter", counter_progress, 0);
     execute("physical-counter", physical_counter, SIGILL);

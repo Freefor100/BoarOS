@@ -1,0 +1,127 @@
+#include <arch/aarch64/features.h>
+#include <arch/aarch64/user.h>
+#include <kernel/cpu.h>
+
+static uint64_t user_hwcap;
+static uint64_t user_pstate_mask;
+static uint32_t cpu_midr[BOAROS_MAX_CPUS];
+
+void aarch64_enable_user_features(void)
+{
+    const uint64_t cache_access = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
+                                  (UINT64_C(1) << 15) | /* SCTLR_EL1.UCT */
+                                  (UINT64_C(1) << 26);  /* SCTLR_EL1.UCI */
+    const uint64_t kernel_timer_access = (UINT64_C(1) << 0) | /* CNTKCTL_EL1.EL0PCTEN */
+                                         (UINT64_C(1) << 8) | /* CNTKCTL_EL1.EL0VTEN */
+                                         (UINT64_C(1) << 9);  /* CNTKCTL_EL1.EL0PTEN */
+    uint64_t access;
+    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(access));
+    access |= UINT64_C(3) << 20;
+    __asm__ volatile("msr cpacr_el1, %0" :: "r"(access) : "memory");
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(access));
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"(access | cache_access) : "memory");
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
+    /* Permit EL0 reads of the virtual counter, reserving timer programming to EL1. */
+    access = (access & ~kernel_timer_access) | (UINT64_C(1) << 1); /* EL0VCTEN */
+    __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(access) : "memory");
+
+    uint64_t isar0, pfr1, midr;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1\n\tmrs %1, id_aa64pfr1_el1\n\tmrs %2, midr_el1"
+                     : "=r"(isar0), "=r"(pfr1), "=r"(midr));
+    uint64_t pstate = AARCH64_PSTATE_NZCV;
+    /* FEAT_BTI supplies PSTATE.BTYPE even when no user page is guarded. */
+    if (pfr1 & 15U) pstate |= AARCH64_PSTATE_BTYPE;
+    unsigned logical = 0;
+#if BOAROS_MAX_CPUS > 1
+    logical = kernel_cpu_current()->logical_id;
+#endif
+    cpu_midr[logical] = midr;
+    unsigned aes = (isar0 >> 4) & 15;
+    uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    caps |= AARCH64_HWCAP_CPUID;
+#endif
+    if (aes >= 1) caps |= AARCH64_HWCAP_AES;
+    if (aes >= 2) caps |= AARCH64_HWCAP_PMULL;
+    if ((isar0 >> 8) & 15) caps |= AARCH64_HWCAP_SHA1;
+    if ((isar0 >> 12) & 15) caps |= AARCH64_HWCAP_SHA2;
+    if ((isar0 >> 16) & 15) caps |= AARCH64_HWCAP_CRC32;
+    if (((isar0 >> 20) & 15) >= 2) caps |= AARCH64_HWCAP_ATOMICS;
+    /* Every secondary contributes before any user image is built. */
+#if BOAROS_MAX_CPUS > 1
+    if (logical) {
+        __atomic_fetch_and(&user_hwcap, caps, __ATOMIC_RELAXED);
+        __atomic_fetch_and(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
+        return;
+    }
+#endif
+    __atomic_store_n(&user_hwcap, caps, __ATOMIC_RELAXED);
+    __atomic_store_n(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
+}
+
+uint64_t aarch64_user_hwcap(void)
+{
+    return __atomic_load_n(&user_hwcap, __ATOMIC_RELAXED);
+}
+
+uint64_t aarch64_user_pstate_mask(void)
+{
+    return __atomic_load_n(&user_pstate_mask, __ATOMIC_RELAXED);
+}
+
+uint32_t aarch64_cpu_midr(unsigned logical)
+{
+    return cpu_midr[logical];
+}
+
+static uint64_t user_isar0(void)
+{
+    uint64_t caps = aarch64_user_hwcap();
+    return ((caps & AARCH64_HWCAP_PMULL) ? 2U << 4 : (caps & AARCH64_HWCAP_AES) ? 1U << 4 : 0U) |
+        ((caps & AARCH64_HWCAP_SHA1) ? 1U << 8 : 0U) |
+        ((caps & AARCH64_HWCAP_SHA2) ? 1U << 12 : 0U) |
+        ((caps & AARCH64_HWCAP_CRC32) ? 1U << 16 : 0U) |
+        ((caps & AARCH64_HWCAP_ATOMICS) ? 2U << 20 : 0U);
+}
+
+int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
+{
+    /* Linux's native ID-register window is S3_0_C0_Cm_op2. CRm 0
+     * whitelists identification registers independently from feature IDs. */
+    if (crm == 0) {
+        switch (op2) {
+        case 0: /* MIDR_EL1 is local to the CPU executing the instruction. */
+            __asm__ volatile("mrs %0, midr_el1" : "=r"(*value));
+            return 1;
+        case 5: /* MPIDR_EL1 exposes the architecturally required bit only. */
+            *value = UINT64_C(1) << 31;
+            return 1;
+        case 6: /* REVIDR_EL1 is implementation-defined and reads as zero. */
+            *value = 0;
+            return 1;
+        default:
+            return 0;
+        }
+    }
+    if (crm < 2 || crm > 7) return 0;
+
+    switch (crm * 8 + op2) {
+    case 4 * 8: /* ID_AA64PFR0_EL1: AArch64 EL0/EL1, baseline FP/AdvSIMD. */
+        *value = 0x11;
+        break;
+    case 5 * 8: /* ID_AA64DFR0_EL1: architectural base DebugVer, other fields hidden. */
+        *value = 6;
+        break;
+    case 6 * 8: /* ID_AA64ISAR0_EL1: common, supported instruction levels. */
+        *value = user_isar0();
+        break;
+    case 7 * 8: /* ID_AA64MMFR0_EL1: hidden granule fields use not-implemented encodings. */
+        *value = UINT64_C(0x111ff000000);
+        break;
+    default:
+        /* Reserved and unimplemented features, including AArch32, are RAZ. */
+        *value = 0;
+        break;
+    }
+    return 1;
+}

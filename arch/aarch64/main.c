@@ -25,7 +25,6 @@ static struct kernel_cpu boot_cpu;
 static struct dtb_boot_info boot_info;
 static struct boot_memory_layout boot_layout;
 static struct physical_page_allocator page_allocator;
-static uint64_t user_hwcap;
 
 static void print_hex(uint64_t value)
 {
@@ -66,50 +65,6 @@ _Noreturn void aarch64_boot_exception(uint64_t syndrome, uint64_t pc, uint64_t a
 static void *boot_page_access(uint64_t address)
 {
     return aarch64_direct_pointer(address);
-}
-
-void aarch64_enable_user_features(void)
-{
-    const uint64_t cache_access = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
-                                  (UINT64_C(1) << 15) | /* SCTLR_EL1.UCT */
-                                  (UINT64_C(1) << 26);  /* SCTLR_EL1.UCI */
-    const uint64_t kernel_timer_access = (UINT64_C(1) << 0) | /* CNTKCTL_EL1.EL0PCTEN */
-                                         (UINT64_C(1) << 8) | /* CNTKCTL_EL1.EL0VTEN */
-                                         (UINT64_C(1) << 9);  /* CNTKCTL_EL1.EL0PTEN */
-    uint64_t access;
-    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(access));
-    access |= UINT64_C(3) << 20;
-    __asm__ volatile("msr cpacr_el1, %0" :: "r"(access) : "memory");
-    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(access));
-    __asm__ volatile("msr sctlr_el1, %0" :: "r"(access | cache_access) : "memory");
-    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
-    /* Permit EL0 reads of the virtual counter, reserving timer programming to EL1. */
-    access = (access & ~kernel_timer_access) | (UINT64_C(1) << 1); /* EL0VCTEN */
-    __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(access) : "memory");
-
-    uint64_t isar0;
-    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
-    unsigned aes = (isar0 >> 4) & 15;
-    uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
-    if (aes >= 1) caps |= AARCH64_HWCAP_AES;
-    if (aes >= 2) caps |= AARCH64_HWCAP_PMULL;
-    if ((isar0 >> 8) & 15) caps |= AARCH64_HWCAP_SHA1;
-    if ((isar0 >> 12) & 15) caps |= AARCH64_HWCAP_SHA2;
-    if ((isar0 >> 16) & 15) caps |= AARCH64_HWCAP_CRC32;
-    if (((isar0 >> 20) & 15) >= 2) caps |= AARCH64_HWCAP_ATOMICS;
-    /* Every secondary contributes before any user image is built. */
-#if BOAROS_MAX_CPUS > 1
-    if (kernel_cpu_current()->logical_id) {
-        __atomic_fetch_and(&user_hwcap, caps, __ATOMIC_RELAXED);
-        return;
-    }
-#endif
-    __atomic_store_n(&user_hwcap, caps, __ATOMIC_RELAXED);
-}
-
-uint64_t aarch64_user_hwcap(void)
-{
-    return __atomic_load_n(&user_hwcap, __ATOMIC_RELAXED);
 }
 
 _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)

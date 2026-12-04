@@ -17,11 +17,9 @@
 #include <kernel/errno.h>
 #include <kernel/signal.h>
 #include <kernel/console.h>
-#include <kernel/uaccess.h>
 #include <kernel/cost.h>
 #include <platform/loongarch_pci.h>
 #include <arch/loongarch/smp.h>
-#include <string.h>
 void la_trap_entry(void);
 void la_kernel_stack_overflow(uint64_t sp)
 {
@@ -38,15 +36,10 @@ static void fault(uint32_t signal, int32_t code, uint64_t address)
 { kernel_signal_force_fault(kernel_task_current(),signal,code,address); }
 static int read_instruction(struct kernel_mm *mm,uint64_t pc,uint32_t *instruction)
 {
-    struct kernel_mm_user_pin pin={0};
-    if((pc&3) || kernel_user_range_check(pc,sizeof(*instruction))!=KERNEL_UACCESS_STATUS_OK)return 0;
-    /* Resident-only EXEC qualification neither faults nor grants data READ. */
-    enum kernel_mm_status status=kernel_mm_try_pin_user_page(mm,pc,KERNEL_MM_EXECUTE,&pin);
+    enum kernel_mm_status status=kernel_mm_try_read_user_instruction(mm,pc,instruction);
     if(status==KERNEL_MM_STATUS_NOT_MAPPED || status==KERNEL_MM_STATUS_ACCESS ||
         status==KERNEL_MM_STATUS_CONFLICT)return 0;
     if(status!=KERNEL_MM_STATUS_OK)la_virt_fatal("instruction MM owner");
-    memcpy(instruction,(unsigned char *)pin.page+(pc&BOAROS_PAGE_MASK),sizeof(*instruction));
-    kernel_mm_unpin_user_page(&pin);
     return 1;
 }
 void la_trap_dispatch(struct arch_trap_frame *frame)

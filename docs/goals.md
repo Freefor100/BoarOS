@@ -65,6 +65,10 @@ AArch64 页表后端使用共用的准备和回收结构。调用者先准备数
 
 用户程序可读取缓存类型寄存器 `CTR_EL0`，用 `DC ZVA` 清零缓存块，并按 Arm 规定使用 `DC CVAU`、`IC IVAU` 和屏障发布生成的代码。程序启动时，硬件能力位 `AT_HWCAP` 和 `/proc/cpuinfo` 的 `Features` 字段都报告各在线核共同具备的已支持能力。`make test-aarch64-user-features` 在 QEMU 的 `cortex-a57` 和 `max` 上对照固定版本 Linux。每个模型分别运行单核和双核配置，检查各核的用户指令、计数器权限、生成代码改写、vDSO 结果及已公布的可选指令。
 
+`AT_HWCAP` 的处理器标识查询能力位 `HWCAP_CPUID` 允许用户程序执行读取系统寄存器指令 `MRS`，查询 Linux 规定的标识和特性寄存器。`MIDR_EL1` 返回执行该指令的处理器标识，`MPIDR_EL1` 屏蔽物理拓扑，`REVIDR_EL1` 返回零。指令能力字段根据各在线核共同具备且内核已接入的能力生成。特权字段和内核尚未接入的扩展按不可用值报告。内核优先从异常综合寄存器（Exception Syndrome Register，ESR）解出操作数。旧处理器只报告未定义指令异常时，内核从常驻可执行映射读取指令。范围外的读取和写入会收到非法指令信号 `SIGILL`。
+
+支持分支目标识别（Branch Target Identification，BTI）的处理器执行间接分支时可能设置处理器状态（Process State，PSTATE）的分支类型字段 `BTYPE`。当所有在线核都支持该字段时，内核在信号帧中保存并允许恢复它，信号返回仍校验特权状态位。`make test-aarch64-user-features` 在每个在线核读取整个标识寄存器窗口，并检查允许与拒绝的结果、信号处理后的继续执行，以及读入零寄存器时栈指针保持原值。
+
 `make test-aarch64-block` 从设备树发现 VirtIO 内存映射输入输出（Memory-Mapped Input/Output，MMIO）窗口，按 QEMU `virt` 的槽位分配绑定设备中断。块设备驱动提交请求后可阻塞当前任务。设备完成请求时，中断处理程序回收已用队列项并唤醒等待任务。专项镜像在 EL1 和 EL2 启动配置下分别占用第 0 和第 31 个槽位，验证扇区写入、刷新、读回和中断唤醒。
 
 块设备专项镜像通过共用程序装载器从 ext4 启动 `/init`。用户程序核对启动参数，用 `openat`、`read` 和 `close` 打开、读取并关闭 `/identity`，随后用 `exit` 报告退出状态。测试回收进程后卸载文件系统。

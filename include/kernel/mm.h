@@ -136,6 +136,9 @@ enum kernel_mm_status kernel_mm_pin_user_page(
  * no page is faulted in and no MM editor is waited for. */
 enum kernel_mm_status kernel_mm_try_pin_user_page(const struct kernel_mm *,
     uint64_t address,uint32_t access,struct kernel_mm_user_pin *);
+/* Fetch one aligned instruction from a resident executable mapping. */
+enum kernel_mm_status kernel_mm_try_read_user_instruction(const struct kernel_mm *,
+    uint64_t pc, uint32_t *instruction);
 /* Resident writable RAM only. ACCESS/NOT_MAPPED prove an invalid destination;
  * CONFLICT means that fault handling or a blocking owner would be needed. */
 enum kernel_mm_status kernel_mm_try_pin_ready_user_write(const struct kernel_mm *,

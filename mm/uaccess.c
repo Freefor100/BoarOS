@@ -181,6 +181,19 @@ size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     return 0;
 }
 
+enum kernel_mm_status kernel_mm_try_read_user_instruction(const struct kernel_mm *mm,
+    uint64_t pc, uint32_t *instruction)
+{
+    if ((pc & 3U) || kernel_user_range_check(pc, sizeof(*instruction)))
+        return KERNEL_MM_STATUS_NOT_MAPPED;
+    struct kernel_mm_user_pin pin = {0};
+    enum kernel_mm_status status = kernel_mm_try_pin_user_page(mm, pc, KERNEL_MM_EXECUTE, &pin);
+    if (status) return status;
+    memcpy(instruction, (unsigned char *)pin.page + (pc & BOAROS_PAGE_MASK), sizeof(*instruction));
+    kernel_mm_unpin_user_page(&pin);
+    return KERNEL_MM_STATUS_OK;
+}
+
 int kernel_user_check_zero_tail(struct kernel_mm *mm, uint64_t address,
     size_t known, size_t size)
 {
