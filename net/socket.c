@@ -10377,7 +10377,7 @@ int kernel_socket_interface_set_mtu(const struct kernel_net_namespace *ns, const
                 boaros_lwip_ipv4_path_changed();
 #endif
                 n->mtu=next;
-                if (!loop) {
+                if (!loop && !kernel_veth_is_interface(n)) {
                     /* Configuration changes invalidate both queued ND packets
                      * and destination PMTU, including a later MTU increase. */
                     if(next<1280)nd6_cleanup_netif(n);else nd6_invalidate_netif_routes(n);
