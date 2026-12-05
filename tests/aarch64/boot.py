@@ -11,10 +11,12 @@ import subprocess
 import time
 
 
-def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu):
+def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu, mte):
     machine = f"virt,gic-version={gic_version}"
     if entry_level == 2:
         machine += ",virtualization=on"
+    if mte:
+        machine += ",mte=on"
     command = [
         qemu, "-machine", machine, "-cpu", cpu, "-smp", "1",
         "-m", f"{memory}M", "-kernel", str(image),
@@ -66,12 +68,16 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_versi
     controller = f"AArch64 GICv{gic_version}\r\n".encode()
     if entry not in output or controller not in output or timer not in output or marker not in output or stats is None:
         raise SystemExit(f"AArch64 EL{entry_level}, {memory} MiB boot failed. See {log}")
+    if mte and b"AArch64 MTE allocation tags, aliases, COW, compound split and reuse passed\r\n" not in output:
+        raise SystemExit(f"AArch64 EL{entry_level} allocation-tag checks missing. See {log}")
     frequency, pages = (int(value, 16) for value in stats.groups())
     if not frequency or not memory * 128 < pages < memory * 256:
         raise SystemExit(f"AArch64 boot memory accounting failed. See {log}")
     checks = "timer IRQ"
     if user:
         checks += " and EL0 execution"
+    if mte:
+        checks += ", hardware allocation tags and ownership"
     if scheduler:
         checks += ", timed wakeup and user preemption"
     if disk:
@@ -100,24 +106,29 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--cpu", default="cortex-a57")
+    parser.add_argument("--mte", action="store_true", help="enable and verify the allocation-tag backend")
     parser.add_argument("--gic-version", type=int, choices=(2, 3), default=2)
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--user", action="store_true")
     check.add_argument("--scheduler", action="store_true")
     check.add_argument("--block", action="store_true")
     args = parser.parse_args()
+    if args.mte and not args.user:
+        parser.error("--mte requires --user")
     disk = ext4_fixture(args.kernel.parent) if args.block else None
     for memory, entry_level in ((512, 1), (1024, 2)):
         suffix = '' if args.gic_version == 2 else f'-gicv{args.gic_version}'
         if args.cpu != 'cortex-a57':
             suffix += '-' + args.cpu
+        if args.mte:
+            suffix += '-mte'
         log = args.kernel.with_name(f"boot-el{entry_level}-{memory}M{suffix}.log")
         run_disk = None
         if disk:
             run_disk = args.kernel.with_name(f"ext4-el{entry_level}-{memory}M{suffix}.img")
             shutil.copyfile(disk, run_disk)
         boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler, run_disk,
-             args.gic_version, args.cpu)
+             args.gic_version, args.cpu, args.mte)
         if run_disk:
             run_disk.unlink()
 

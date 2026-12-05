@@ -16,6 +16,12 @@
 .Lallow_pauth_el2\@:
     orr     x1, x1, #(3 << 40)      // HCR_EL2.APK and API
 .Lno_pauth_el2\@:
+    mrs     x2, id_aa64pfr1_el1
+    ubfx    x2, x2, #8, #4         // MTE
+    cmp     x2, #2
+    b.lo    .Lno_mte_el2\@
+    orr     x1, x1, #(1 << 56)     // HCR_EL2.ATA: EL1 tag access
+.Lno_mte_el2\@:
     msr     hcr_el2, x1
     mrs     x2, id_aa64dfr0_el1
     ubfx    x2, x2, #8, #4          // PMUVer
@@ -134,7 +140,7 @@ _start:
     cset    x5, eq
     orr     x2, x2, x5, lsl #36     // TCR_EL1.AS: 16 bits if implemented
     orr     x2, x2, #(1 << 37)     // TCR_EL1.TBI0: ignore top byte in user translations
-    mov     x3, #0xff04             // Attr0 Device-nGnRE, Attr1 Normal WBWA
+    ldr     x3, =0xf0ff04           // Device-nGnRE, Normal WBWA, Normal-Tagged
     dsb     sy
     msr     mair_el1, x3
     msr     tcr_el1, x2

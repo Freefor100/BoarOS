@@ -15,6 +15,7 @@
 
 extern unsigned char aarch64_test_elf_start[], aarch64_test_elf_end[];
 extern unsigned char __kernel_image_start[], __kernel_start[];
+int aarch64_test_mte_pages(struct physical_page_allocator *);
 
 static const uint64_t stack_top = AARCH64_USER_TOP - BOAROS_PAGE_SIZE;
 
@@ -959,7 +960,7 @@ int aarch64_test_user(struct physical_page_allocator *allocator)
         kernel_elf64_open(&source, &image) || image.header.machine != ARCH_ELF_MACHINE ||
         image.header.type != KERNEL_ELF64_TYPE_EXECUTABLE) return 0;
     if (!check_asid_reuse(allocator) || !check_sparse_retirement(allocator) || !check_tlbi_range(allocator) ||
-        !check_native_user_copy(allocator))
+        !check_native_user_copy(allocator) || !aarch64_test_mte_pages(allocator))
         return 0;
 
     struct user_test first = {0}, second = {0};

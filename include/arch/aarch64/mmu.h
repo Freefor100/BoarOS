@@ -42,6 +42,7 @@ static inline uint64_t aarch64_direct_physical(const void *alias)
 #define ARCH_MMU_EXECUTE 4U
 #define ARCH_MMU_USER 8U
 #define ARCH_MMU_BTI 16U
+#define ARCH_MMU_MTE 32U
 
 enum arch_mmu_status {
     ARCH_MMU_STATUS_OK,

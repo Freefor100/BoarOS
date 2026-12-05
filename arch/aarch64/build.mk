@@ -22,7 +22,7 @@ AARCH64_ARCH_FLAGS := -march=armv8-a -mgeneral-regs-only -mno-outline-atomics -m
 AARCH64_CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
     -ffunction-sections -fdata-sections -fstack-usage -Wall -Wextra -Werror
 AARCH64_LDFLAGS := -nostdlib -static -no-pie -T arch/aarch64/linker.ld -Wl,--build-id=none,--gc-sections
-AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/context.c arch/aarch64/features.c platform/aarch64_virt.c \
+AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/mte.c arch/aarch64/context.c arch/aarch64/features.c platform/aarch64_virt.c \
     platform/aarch64_uart.c \
     kernel/dtb.c kernel/boot_memory.c kernel/physical_page.c $(CPU_C_SOURCES) lib/string.c
 AARCH64_OBJECTS := $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SOURCES:.c=.o) arch/aarch64/boot.o \
@@ -43,7 +43,7 @@ endif
 ifeq ($(AARCH64_USER_TEST),1)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_USER_TEST=1
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,tests/aarch64/user.o tests/aarch64/user_blob.o \
-    kernel/elf64.o kernel/read_source.o)
+    tests/aarch64/mte_pages.o kernel/elf64.o kernel/read_source.o)
 
 $(AARCH64_BUILD)/user.elf: tests/aarch64/user_program.S tests/aarch64/user_program.ld arch/aarch64/build.mk
 	@mkdir -p $(@D)
