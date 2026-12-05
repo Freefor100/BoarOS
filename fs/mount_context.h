@@ -9,6 +9,7 @@ struct kernel_namespace;
 struct kernel_pid_registry;
 struct kernel_mount_parameters {
     struct kernel_namespace *ipc_namespace;
+    struct kernel_namespace *cgroup_namespace;
     struct kernel_pid_registry *pid_view;
     struct kernel_overlay_layers overlay;
     char type[64],source[KERNEL_FS_PATH_MAX],options[KERNEL_MOUNT_OPTIONS_MAX];

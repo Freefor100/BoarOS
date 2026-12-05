@@ -20,6 +20,9 @@ static struct kernel_namespace initial_net={
 };
 struct kernel_net_namespace *kernel_netns_initial(void)
 { return (struct kernel_net_namespace *)&initial_net; }
+static struct kernel_namespace initial_cgroup={.references=1,.type=KERNEL_NS_CGROUP,.id=4026531835};
+struct kernel_namespace *kernel_cgroup_namespace_initial(void)
+{ return &initial_cgroup; }
 static unsigned namespace_change;
 static struct kernel_credentials namespace_credentials;
 static uint64_t bitmap[2];
@@ -274,6 +277,8 @@ static void namespace_handles_case(void)
             kernel_namespace_put(owners[KERNEL_NS_SLOT_NET]);
             assert(owners[KERNEL_NS_SLOT_USER]==kernel_userns_initial());
             kernel_namespace_put(owners[KERNEL_NS_SLOT_USER]);
+            assert(owners[KERNEL_NS_SLOT_CGROUP]==&initial_cgroup && initial_cgroup.references==2);
+            kernel_namespace_put(owners[KERNEL_NS_SLOT_CGROUP]);
             struct kernel_namespace *thread=0;
             assert(!kernel_proc_namespace_handle(3,ids[2].generation|KERNEL_PROC_THREAD_TARGET,KERNEL_NS_UTS,&thread));
             assert(thread==&namespaces[2][1]);kernel_namespace_put(thread);
@@ -288,6 +293,7 @@ static void namespace_handles_case(void)
         }
         for(unsigned i=0;i<3;i++)assert(namespaces[1][i].references==1);
         assert(initial_net.references==1);
+        assert(initial_cgroup.references==1);
         borrows_returned();tasks[1].credentials=kernel_credentials_initial();active->current=0;
     }
     namespace_change=0;

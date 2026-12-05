@@ -10,7 +10,7 @@
    - 块设备文件系统（须提供块设备节点 `source`）：`ext4`、`ext3`、`ext2`、`vfat`（FAT32）。
    - 虚拟与伪文件系统：`devtmpfs`、`tmpfs`、`devpts`、`proc`、`mqueue`、`bpf`、`tracefs`、`sysfs`、`cgroup2`、`overlay`（OverlayFS）、`hugetlbfs`。
    - 传入其他文件系统名时，在 `mount` / `fsopen` 中返回 `-ENODEV`。
-2. **命名空间支持矩阵**：已实现挂载（`CLONE_NEWNS`）、主机名（`CLONE_NEWUTS`）、IPC（`CLONE_NEWIPC`）、进程号（`CLONE_NEWPID`）、网络（`CLONE_NEWNET`）和用户（`CLONE_NEWUSER`）命名空间。控制组与时间命名空间待接入。
+2. **命名空间支持矩阵**：已实现挂载（`CLONE_NEWNS`）、主机名（`CLONE_NEWUTS`）、IPC（`CLONE_NEWIPC`）、进程号（`CLONE_NEWPID`）、网络（`CLONE_NEWNET`）、用户（`CLONE_NEWUSER`）和[控制组（`CLONE_NEWCGROUP`）](../modules/kernel-scheduler.md#55-控制组命名空间与子树委派)命名空间。时间命名空间待接入。
 
 ---
 
@@ -82,6 +82,7 @@
     - `CLONE_NEWPID(0x20000000)`：为**后续创建的子进程**设置新 PID 命名空间（调用者自身 PID 不变，嵌套深度上限受 `KERNEL_PID_NAMESPACE_MAX_DEPTH` 限制，满返 `-ENOSPC`）。
     - `CLONE_NEWNET(0x40000000)`：创建新网络命名空间。
     - `CLONE_NEWUSER(0x10000000)`：创建子用户命名空间，切换调用线程的凭据视图并独立持有工作目录与根目录上下文。
+    - `CLONE_NEWCGROUP(0x02000000)`：创建控制组命名空间，将调用线程当前所在的控制组固定为新视图的根。
 - **BoarOS 支持范围与限制**：
   - 普通用户可在单线程状态下创建子用户命名空间。创建者的有效用户和组标识须在父空间有映射，进程的根目录须位于当前挂载命名空间的根。其他命名空间的创建要求所属用户命名空间中的 `CAP_SYS_ADMIN`。
 
@@ -93,7 +94,7 @@
   ```
 - **参数与宏解析**：
   - `fd`：指向 `/proc/<pid>/ns/*` 命名空间文件的描述符，或由 `pidfd_open(434)` 获得的进程描述符 `pidfd`。
-  - `nstype`：目标命名空间位掩码：`CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWNET`、`CLONE_NEWUSER`；当 `fd` 为单命名空间文件时 `nstype` 可传 `0`（自动匹配）或必须与之相等；当 `fd` 为 `pidfd` 时 `nstype` **不可为 `0`**，且可多选合并切换。
+  - `nstype` 指定目标命名空间，可选 `CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWNET`、`CLONE_NEWUSER` 和 `CLONE_NEWCGROUP`。传入单命名空间描述符时，填该类型或填 `0` 以自动匹配。传入进程描述符时，填一个或多个类型的按位或。
 - **BoarOS 支持范围与限制**：
   - 加入用户命名空间要求在目标空间具备 `CAP_SYS_ADMIN`、调用者为单线程、文件系统上下文独占。其他命名空间的能力检查以目标对象的所属用户命名空间为准，加入挂载命名空间还检查调用者空间的 `CAP_SYS_CHROOT`。以 `O_PATH` 打开的命名空间文件返回 `-EINVAL`，已退出的进程描述符返回 `-ESRCH`。
 
@@ -109,6 +110,7 @@
 
 - `mount("tmpfs", target, "tmpfs", 0, "mode=0750,uid=0,gid=0")` 创建独立的临时文件系统。根目录的用户和组通过挂载者的身份映射转换，未映射的编号返回 `EINVAL`。新挂载接口可通过 `fsopen("tmpfs", 0)` 建立上下文，再调用 `fsconfig(..., FSCONFIG_CMD_CREATE, ...)`、`fsmount(...)` 和 `move_mount(...)`。
 - `mount("proc", target, "proc", 0, NULL)` 以调用者所在的进程标识符（Process Identifier，PID）命名空间确定进程目录的可见范围。通过 `fsopen("proc", 0)` 创建的上下文在打开时记录该范围。调用者须在目标 PID 命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。子用户命名空间新建完整视图时，已有完整 `proc` 根须处于可见状态，且已有挂载锁定的只读和访问时间属性须延续。`subset=pid` 将新视图限制在进程相关条目。
+- `mount("none", target, "cgroup2", 0, NULL)` 以当前控制组命名空间的根挂载控制组子树。调用者须分别在挂载命名空间和控制组命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。
 - 复制到权限较低的用户命名空间时，继承的共享挂载改为单向接收上游传播。继承的子挂载锁定其连接，单独卸载或移动返回 `EINVAL`。复制时已有的只读、禁止使用设备文件、禁止执行和禁止通过文件获得特权属性，以及访问时间策略均受保护。重挂载或 `mount_setattr()` 尝试解除这些限制时返回 `EPERM`。递归绑定保留受锁定的子挂载。
 
 ## `open_tree`
@@ -172,7 +174,7 @@
     - `FSCONFIG_CMD_CREATE(6)` / `FSCONFIG_CMD_CREATE_EXCL(8)`：提交新建挂载实例（`key=value=NULL, aux=0`）。
     - `FSCONFIG_CMD_RECONFIGURE(7)`：对 `fspick` 打开的实例应用重新配置。
 - **BoarOS 支持范围与限制**：
-  - **前端/后端差异**：系统调用前端按 Linux ABI 校验命令 `0..8` 的参数格式（未知命令返 `-EOPNOTSUPP`）；但在当前上下文后端（[mount_context.c](../../fs/mount_context.c) 第 416 行）中，通用属性（`ro`/`rw`/`sync`/`async`/`dirsync`）、`source` 以及各具体文件系统的参数仅接受 `FSCONFIG_SET_FLAG(0)` 与 `FSCONFIG_SET_STRING(1)`，因此调用 `SET_BINARY(2)`、`SET_PATH(3)`、`SET_PATH_EMPTY(4)`、`SET_FD(5)` 会返回 **`-EINVAL`**。另仅 `proc` 文件系统支持在重配置阶段更改选项。
+  - **前端/后端差异**：系统调用前端按 Linux ABI 校验命令 `0..8` 的参数格式（未知命令返 `-EOPNOTSUPP`）；但在当前上下文后端（[mount_context.c](../../fs/mount_context.c) 第 416 行）中，通用属性（`ro`/`rw`/`sync`/`async`/`dirsync`）、`source` 以及各具体文件系统的参数仅接受 `FSCONFIG_SET_FLAG(0)` 与 `FSCONFIG_SET_STRING(1)`，因此调用 `SET_BINARY(2)`、`SET_PATH(3)`、`SET_PATH_EMPTY(4)`、`SET_FD(5)` 会返回 **`-EINVAL`**。重配置阶段可更改 `proc` 的视图选项和 `cgroup2` 的 `nsdelegate` 选项。
 
 ## `fsmount`
 

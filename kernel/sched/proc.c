@@ -1,6 +1,7 @@
 #include <kernel/credentials.h>
 #include "private.h"
 #include "../../fs/files/private.h"
+#include "../../fs/cgroup_internal.h"
 
 #include <arch/context.h>
 #include <kernel/errno.h>
@@ -788,6 +789,8 @@ int kernel_proc_namespaces_handle(kernel_pid_t pid,uint64_t identity,uint32_t ma
             if(mask&KERNEL_NS_MNT)snapshot[KERNEL_NS_SLOT_MNT]=kernel_namespace_get(kernel_mount_namespace_base(mounts.namespace));
             if(mask&KERNEL_NS_UTS)snapshot[KERNEL_NS_SLOT_UTS]=kernel_namespace_get(task->uts_namespace);
             if(mask&KERNEL_NS_IPC)snapshot[KERNEL_NS_SLOT_IPC]=kernel_namespace_get(task->ipc_namespace);
+            if(mask&KERNEL_NS_CGROUP)snapshot[KERNEL_NS_SLOT_CGROUP]=kernel_namespace_get(
+                task->cgroup_namespace?:kernel_cgroup_namespace_initial());
             if(mask&KERNEL_NS_USER) {
                 struct kernel_namespace *user=kernel_credentials_task_locked(task)->user_namespace;
                 snapshot[KERNEL_NS_SLOT_USER]=kernel_namespace_get(user?:kernel_userns_initial());
@@ -958,7 +961,7 @@ int kernel_proc_fd_pseudo_snapshot(kernel_pid_t pid, uint64_t identity,
             const char *prefix=ns->type==KERNEL_NS_MNT ? "mnt:[" :
                 ns->type==KERNEL_NS_UTS ? "uts:[" : ns->type==KERNEL_NS_IPC ? "ipc:[" :
                 ns->type==KERNEL_NS_PID ? "pid:[" : ns->type==KERNEL_NS_NET ? "net:[" :
-                ns->type==KERNEL_NS_USER ? "user:[" : NULL;
+                ns->type==KERNEL_NS_USER ? "user:[" : ns->type==KERNEL_NS_CGROUP ? "cgroup:[" : NULL;
             if(!prefix)__builtin_trap();
             strcpy(snapshot->name,prefix);
         }

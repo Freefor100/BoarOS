@@ -317,7 +317,7 @@ struct kernel_task {
     struct kernel_sched_runqueue *fair_queue;
     uint64_t fair_runtime_seen;
     uint64_t fair_sleep_floor; /* Queue virtual time before blocking, plus one. */
-    struct kernel_namespace *uts_namespace, *ipc_namespace;
+    struct kernel_namespace *uts_namespace, *ipc_namespace, *cgroup_namespace;
     struct kernel_net_namespace *net_namespace;
     struct kernel_ptrace_state *ptrace;
     struct kernel_remote_memory_request *remote_memory_request;

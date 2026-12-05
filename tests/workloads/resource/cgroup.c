@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <sched.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -8,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/prctl.h>
@@ -150,8 +153,124 @@ static void *exec_after_leader(void *unused)
     contents_at(fd,"cgroup",b,sizeof(b));CHECK(!close(fd));CHECK(!strcmp(b,"0::/boaros-test/a\n"));
     char *args[]={"cgroup","exec-child",0};execv("/proc/thread-self/exe",args);CHECK(0);return 0;
 }
+
+static void write_error_at(int dirfd,const char *name,const char *value,int error)
+{
+    int fd=openat(dirfd,name,O_WRONLY);
+    CHECK(fd>=0);
+    CHECK(write(fd,value,strlen(value))==-1 && errno==error);
+    CHECK(!close(fd));
+}
+
+static void delegate_file(int dirfd,const char *name)
+{ CHECK(!fchownat(dirfd,name,1000,1000,0)); }
+
+static void namespace_child(int delegated,int sibling)
+{
+    CHECK(!setgroups(0,NULL) && !setgid(1000) && !setuid(1000));
+    CHECK(!prctl(PR_SET_DUMPABLE,1,0,0,0));
+    CHECK(!unshare(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWCGROUP));
+    put_at(AT_FDCWD,"/proc/self/uid_map","0 1000 1\n");
+    put_at(AT_FDCWD,"/proc/self/setgroups","deny\n");
+    put_at(AT_FDCWD,"/proc/self/gid_map","0 1000 1\n");
+    CHECK(geteuid()==0);
+    int nsfd=open("/proc/self/ns/cgroup",O_RDONLY);
+    CHECK(nsfd>=0 && ioctl(nsfd,0xb703)==CLONE_NEWCGROUP);
+    location("0::/\n");
+
+    CHECK(!mount("none","/tmp/cg-ns-view","cgroup2",0,0));
+    int view=open("/tmp/cg-ns-view",O_DIRECTORY|O_RDONLY);
+    CHECK(view>=0);
+    struct stat visible,original;
+    CHECK(!fstat(view,&visible) && !fstat(delegated,&original) && visible.st_ino==original.st_ino);
+    CHECK(fstatat(view,"../cg-ns-view/sibling",&visible,0)==-1 && errno==ENOENT);
+    CHECK(mount("none","/tmp/cg-ns-global","cgroup2",0,0)==-1 && errno==EBUSY);
+    write_error_at(view,"pids.max","max",EPERM);
+    write_error_at(sibling,"cgroup.procs","0",ENOENT);
+    char outside_pid[32];
+    snprintf(outside_pid,sizeof(outside_pid),"%ld",(long)getppid());
+    write_error_at(view,"cgroup.procs",outside_pid,ENOENT);
+    CHECK(into(sibling)==-1 && errno==ENOENT);
+
+    CHECK(!mkdirat(view,"leaf",0755));
+    int leaf=openat(view,"leaf",O_DIRECTORY|O_RDONLY);
+    CHECK(leaf>=0);
+    put_at(leaf,"cgroup.procs","0");
+    location("0::/leaf\n");
+    put_at(view,"cgroup.subtree_control","+pids");
+    put_at(leaf,"pids.max","max");
+
+    int fsfd=syscall(SYS_fsopen,"cgroup2",0);
+    CHECK(fsfd>=0);
+    CHECK(!unshare(CLONE_NEWCGROUP));
+    location("0::/\n");
+    CHECK(!syscall(SYS_fsconfig,fsfd,6,NULL,NULL,0));
+    int mounted=syscall(SYS_fsmount,fsfd,0,0);
+    CHECK(mounted>=0);
+    CHECK(!syscall(SYS_move_mount,mounted,"",AT_FDCWD,"/tmp/cg-ns-new",4));
+    CHECK(!close(mounted) && !close(fsfd));
+    CHECK(!stat("/tmp/cg-ns-new/leaf",&visible));
+    CHECK(!setns(nsfd,CLONE_NEWCGROUP));
+    location("0::/leaf\n");
+
+    int hold[2];CHECK(!pipe(hold));
+    pid_t child=fork();CHECK(child>=0);
+    if(!child) {
+        char byte;
+        CHECK(!close(hold[1]) && read(hold[0],&byte,1)==0);
+        _exit(0);
+    }
+    CHECK(fork()==-1 && errno==EAGAIN);
+    CHECK(!close(hold[0]) && !close(hold[1]));
+    wait_ok(child);
+    char events[64];
+    contents_at(view,"pids.events.local",events,sizeof(events));
+    CHECK(!strcmp(events,"max 1\n"));
+    CHECK(!close(nsfd) && !close(leaf) && !close(view));
+    CHECK(!umount("/tmp/cg-ns-new") && !umount("/tmp/cg-ns-view"));
+    puts("CGROUP NS PASS subtree mount, opened context, delegation and ancestor limit");
+}
+
+static int cgroup_namespace_case(void)
+{
+    CHECK(!unshare(CLONE_NEWNS));
+    CHECK(!mount(NULL,"/",NULL,MS_PRIVATE|MS_REC,NULL));
+    CHECK(!mkdir("/tmp/cg-ns-global",0755));
+    CHECK(!mkdir("/tmp/cg-ns-view",0755));
+    CHECK(!mkdir("/tmp/cg-ns-new",0755));
+    CHECK(!mount("none","/tmp/cg-ns-global","cgroup2",0,"nsdelegate"));
+    int global=open("/tmp/cg-ns-global",O_RDONLY|O_DIRECTORY);
+    CHECK(global>=0);
+    put_at(global,"cgroup.subtree_control","+pids");
+    CHECK(!mkdirat(global,"delegated",0755) && !mkdirat(global,"sibling",0755));
+    int delegated=openat(global,"delegated",O_RDONLY|O_DIRECTORY);
+    int sibling=openat(global,"sibling",O_RDONLY|O_DIRECTORY);
+    CHECK(delegated>=0 && sibling>=0);
+    put_at(delegated,"pids.max","2");
+    delegate_file(global,"delegated");
+    delegate_file(delegated,"cgroup.procs");
+    delegate_file(delegated,"cgroup.subtree_control");
+    delegate_file(delegated,"pids.max");
+    CHECK(!fchmodat(global,"cgroup.procs",0666,0) && !fchmodat(sibling,"cgroup.procs",0666,0));
+
+    struct args a={.flags=UINT64_C(0x200000000)|CLONE_NEWCGROUP,.signal=SIGCHLD,.cgroup=(unsigned)delegated};
+    pid_t child=syscall(SYS_clone3,&a,sizeof(a));CHECK(child>=0);
+    if(!child){location("0::/\n");namespace_child(delegated,sibling);_exit(0);}
+    wait_ok(child);
+    CHECK(!fchmodat(global,"cgroup.procs",0644,0));
+    CHECK(!unlinkat(delegated,"leaf",AT_REMOVEDIR));
+    CHECK(!close(delegated) && !close(sibling));
+    CHECK(!unlinkat(global,"delegated",AT_REMOVEDIR) && !unlinkat(global,"sibling",AT_REMOVEDIR));
+    put_at(global,"cgroup.subtree_control","-pids");
+    CHECK(!close(global) && !umount("/tmp/cg-ns-global"));
+    CHECK(!rmdir("/tmp/cg-ns-global") && !rmdir("/tmp/cg-ns-view") && !rmdir("/tmp/cg-ns-new"));
+    puts("CGROUP NS COMPLETE");
+    return 0;
+}
+
 int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"namespace"))return cgroup_namespace_case();
     if (argc==2 && !strcmp(argv[1],"exec-child")) {location("0::/boaros-test/a\n");return 0;}
     mkdir("/proc",0755);if (mount("proc","/proc","proc",0,0)&&errno!=EBUSY)CHECK(0);
     mkdir("/tmp",01777);CHECK(!mkdir(base,0755));CHECK(!mount("none",base,"cgroup2",0,0));

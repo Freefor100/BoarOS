@@ -7,6 +7,12 @@
 static struct kernel_cgroup *membership(const struct kernel_task *task)
 { return task->cgroup ? task->cgroup : kernel_cgroup_root(); }
 
+struct kernel_namespace *kernel_cgroup_namespace_current(void)
+{
+    const struct kernel_task *task=kernel_task_current();
+    return task?task->cgroup_namespace:NULL;
+}
+
 static int live(const struct kernel_task *task)
 {
     return task->accounted && task->arch.user_mode && task->group_leader &&
@@ -18,7 +24,7 @@ static struct kernel_task *representative(struct kernel_task *, int);
 /* A domain hierarchy cannot split a thread group. The wait-domain transaction
  * also orders ordinary forks against migration, without adding a clone lock. */
 int kernel_cgroup_move(struct kernel_cgroup *destination, int32_t tid, int thread,
-    const struct kernel_credentials *credentials)
+    const struct kernel_credentials *credentials,const struct kernel_namespace *ns)
 {
     struct kernel_cgroup *old = 0;
     unsigned released = 0;
@@ -32,7 +38,7 @@ int kernel_cgroup_move(struct kernel_cgroup *destination, int32_t tid, int threa
          * thread remains alive. Exiting tasks retain their original cgroup. */
         struct kernel_cgroup *source = membership(task);
         struct kernel_cgroup *shared=NULL;
-        int error = kernel_cgroup_migration_permission(source,destination,credentials,&shared);
+        int error = kernel_cgroup_migration_permission(source,destination,credentials,ns,&shared);
         if (error) return error;
         if (thread && source != destination) return -KERNEL_EOPNOTSUPP;
         task = representative(task,thread);
@@ -149,6 +155,7 @@ int kernel_proc_cgroup(int32_t pid, uint64_t identity, int thread,
     size_t begin = 4100;
     data[4100] = '\n'; data[4101] = 0;
     int error = 0;
+    struct kernel_cgroup *root=kernel_cgroup_namespace_root(kernel_cgroup_namespace_current());
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         struct kernel_task *task = process_find_identity(pid,thread ? KERNEL_PID_TID : KERNEL_PID_TGID);
@@ -157,12 +164,25 @@ int kernel_proc_cgroup(int32_t pid, uint64_t identity, int thread,
         else {
             struct kernel_cgroup *group = membership(task);
             if (!group->linked) {begin-=10;memcpy(data+begin," (deleted)",10);}
-            if (!group->parent) data[--begin] = '/';
-            for (; group->parent; group = group->parent) {
+            struct kernel_cgroup *common=root;
+            if (root->parent) {
+                common=group;
+                struct kernel_cgroup *ancestor=root;
+                while(common!=ancestor) {
+                    common=common?common->parent:root;
+                    ancestor=ancestor?ancestor->parent:group;
+                }
+            }
+            for (; group!=common; group=group->parent) {
                 size_t count = strlen(group->name);
                 if (begin < count + 4) { error = -KERNEL_ENAMETOOLONG; break; }
                 begin -= count; memcpy(data+begin,group->name,count); data[--begin] = '/';
             }
+            for (; root!=common && !error; root=root->parent) {
+                if(begin<6){error=-KERNEL_ENAMETOOLONG;break;}
+                begin-=3;memcpy(data+begin,"/..",3);
+            }
+            if(begin==4100 || data[begin]!='/')data[--begin]='/';
         }
     }
     if (error) { kernel_heap_release(heap,data); return error; }

@@ -15,9 +15,14 @@
 #include "pipe_internal.h"
 #include "vfs_internal.h"
 #include "vfs_objects.h"
+#include "cgroup_internal.h"
 #include "char_device_internal.h"
 #include "files/epoll_internal.h"
 #include "files/private.h"
+
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_cgroup_namespace_current
+#endif
 
 #include <arch/context.h>
 #include <arch/platform_io.h>
@@ -441,6 +446,8 @@ static int initialize_generated_path(struct kernel_open_file_description *file, 
 {
     if (file->kind != KERNEL_OPEN_FILE_KIND_PATH && kernel_vfs_file_generated(&file->file)) {
         file->kind = KERNEL_OPEN_FILE_KIND_GENERATED;
+        if (kernel_vfs_file_control_open_credentials(&file->file))
+            file->cgroup_namespace=kernel_namespace_get(kernel_cgroup_namespace_current());
         int error = kernel_procfs_shm_limits_open(&file->file, &file->proc_shm_limits);
         if (error || file->proc_shm_limits) return error;
         error = kernel_procfs_user_map_open(&file->file, &file->proc_user_map);
@@ -1288,6 +1295,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
     }
     if(file->ipc_proc_namespace)kernel_proc_view_release(file->ipc_proc_pid_view);
     kernel_namespace_put(file->ipc_proc_namespace);
+    kernel_namespace_put(file->cgroup_namespace);
     kernel_ipc_shm_limits_put(file->proc_shm_limits);
     kernel_namespace_put(file->proc_user_map);
     if (file->proc_page_stream == KERNEL_PROC_PAGE_STREAM_PAGEMAP) {
@@ -1395,7 +1403,8 @@ int kernel_open_file_control(const struct kernel_open_file_description *file, in
     uint64_t *offset, char *buffer, size_t size, size_t *count)
 {
     struct kernel_userns_file user_map = {file->proc_user_map,file->credentials};
-    void *context=file->proc_user_map?(void *)&user_map:(void *)file->proc_shm_limits;
+    void *context=file->proc_user_map?(void *)&user_map:file->proc_shm_limits?
+        (void *)file->proc_shm_limits:(void *)file->cgroup_namespace;
     return kernel_vfs_file_control(&file->file, context, write, offset, buffer, size, count);
 }
 

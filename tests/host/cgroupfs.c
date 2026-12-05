@@ -11,8 +11,9 @@
 static int32_t moved;
 static int moved_thread;
 static struct kernel_cgroup *moved_group;
-int kernel_cgroup_move(struct kernel_cgroup *g,int32_t tid,int thread,const struct kernel_credentials *c)
-{assert(c);if(!g->linked)return -KERNEL_ENODEV;moved=tid;moved_thread=thread;moved_group=g;return 0;}
+struct kernel_namespace *kernel_cgroup_namespace_current(void){return NULL;}
+int kernel_cgroup_move(struct kernel_cgroup *g,int32_t tid,int thread,const struct kernel_credentials *c,const struct kernel_namespace *ns)
+{assert(c && !ns);if(!g->linked)return -KERNEL_ENODEV;moved=tid;moved_thread=thread;moved_group=g;return 0;}
 int kernel_cgroup_members_snapshot(struct kernel_cgroup *g,int threads,struct kernel_heap *h,char **data,size_t *size)
 {(void)g;(void)threads;*size=5;if(kernel_heap_allocate(h,*size,(void **)data))return -KERNEL_ENOMEM;memcpy(*data,"4\n87\n",5);return 0;}
 int kernel_cgroup_populated(struct kernel_cgroup *g){return !!g->members;}
@@ -143,8 +144,8 @@ static void cases(void)
     struct kernel_credentials delegate={.fsuid=123,.fsgid=456};
     assert(!ops(alias)->permission(n,&delegate,2));
     {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        assert(!kernel_cgroup_permission(g,g,&delegate));
-        assert(kernel_cgroup_permission(NULL,g,&delegate)==-KERNEL_EACCES);
+        assert(!kernel_cgroup_permission(g,g,&delegate,NULL));
+        assert(kernel_cgroup_permission(NULL,g,&delegate,NULL)==-KERNEL_EACCES);
         g->members++;}
     assert(ops(alias)->rmdir(alias,root,"one")==-KERNEL_EBUSY);
     {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);g->members--;}

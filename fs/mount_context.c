@@ -254,18 +254,74 @@ static int mount_overlay(const struct kernel_fs_context *fs,const struct kernel_
     return error;
 }
 
+static int mount_cgroup_tree(const struct kernel_fs_context *fs,const struct kernel_mount_parameters *p,
+    const struct kernel_namespace *ns,struct kernel_vfs_path **owner)
+{
+    bool delegate;
+    int error=kernel_cgroup_parse_options(p->options,&delegate);
+    if(error)return error;
+    uint64_t origin=kernel_fs_context_namespace_id(fs);
+    error=kernel_vfs_reuse_cgroup_tree(fs->heap,origin,owner);
+    if(error==1) {
+        struct kernel_vfs_mount *mount=NULL;
+        error=kernel_cgroup_mount(fs->heap,p->flags&1U,&mount);
+        if(error)return error;
+        error=kernel_vfs_mount_set_source(mount,p->source);
+        if(!error)error=kernel_vfs_detach_created_mount(mount,fs->heap,origin,owner);
+        if(error && kernel_vfs_unmount(mount))__builtin_trap();
+    }
+    if(error)return error;
+    struct kernel_vfs_mount *mount=kernel_vfs_path_mount(*owner);
+    mount->inherited_locks=0;
+    mount->read_only=!!(p->flags&1U);
+    mount_creation_flags(mount,p->flags);
+    error=kernel_vfs_change_propagation(*owner,UINT64_C(262144),0);
+    struct kernel_cgroup *selected=kernel_cgroup_namespace_root(ns);
+    if(!error && selected!=kernel_cgroup_root()) {
+        char *name=NULL;
+        if(kernel_heap_allocate(fs->heap,KERNEL_FS_PATH_MAX,(void **)&name))error=-KERNEL_ENOMEM;
+        else {
+            error=kernel_cgroup_mount_path(ns,name,KERNEL_FS_PATH_MAX);
+            struct kernel_vfs_path *group=NULL,*tree=NULL;
+            if(!error) {
+                const struct kernel_credentials *old=kernel_credentials_override(kernel_credentials_initial());
+                error=kernel_vfs_path_resolve(*owner,*owner,name,1,&group);
+                kernel_credentials_override(old);
+            }
+            if(!error && ((struct kernel_vfs_node *)group->file.private_data)->backend_data!=selected)
+                error=-KERNEL_ENOENT;
+            if(!error)error=kernel_vfs_clone_tree(group,0,&tree);
+            if(group && kernel_vfs_path_release(&group))__builtin_trap();
+            if(!error) {
+                kernel_vfs_path_mount(tree)->detached_origin=origin;
+                kernel_mount_discard(owner);
+                *owner=tree;
+            }
+            kernel_heap_release(fs->heap,name);
+        }
+    }
+    if(error)kernel_mount_discard(owner);
+    else kernel_cgroup_apply_options(delegate);
+    return error;
+}
+
 int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_mount_parameters *p,
     const struct kernel_credentials *creator,int exclusive,struct kernel_vfs_path **owner)
 {
     const struct mount_type *type = find_mount_type(p->type);
     if (!type) return -KERNEL_ENODEV;
     bool tmpfs=!strcmp(p->type,"tmpfs"),proc=!strcmp(p->type,"proc");
+    bool cgroup=!strcmp(p->type,"cgroup2");
+    const struct kernel_namespace *cg=p->cgroup_namespace;
+    if(cgroup && !cg)cg=kernel_cgroup_namespace_current();
     struct kernel_pid_registry *local_view __attribute__((cleanup(release_proc_mount_view)))=NULL;
     struct kernel_pid_registry *view=p->pid_view;
     if (proc && !view) view=local_view=kernel_proc_view_acquire();
-    struct kernel_namespace *user=tmpfs?creator->user_namespace:proc && view?view->user_owner:NULL;
+    struct kernel_namespace *user=tmpfs?creator->user_namespace:proc && view?view->user_owner:
+        cg?cg->user_owner:NULL;
     if (!kernel_userns_capable(kernel_credentials_current(),user,KERNEL_CAP_SYS_ADMIN)) return -KERNEL_EPERM;
     KERNEL_LOCK_SCOPE(topology);kernel_vfs_mount_topology_lock(&topology);
+    if(cgroup)return mount_cgroup_tree(fs,p,cg,owner);
     if (!strcmp(p->type,"overlay")) return mount_overlay(fs,p,creator,owner);
     bool disk = type->block;
     uint64_t device=0;
@@ -327,23 +383,9 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
             return error;
         }
     }
-    if(!strcmp(p->type,"cgroup2")) {
-        int reused=kernel_vfs_reuse_cgroup_tree(fs->heap,
-            kernel_fs_context_namespace_id(fs),owner);
-        if(reused<0)return reused;
-        if(!reused){
-            struct kernel_vfs_mount *mount=kernel_vfs_path_mount(*owner);
-            mount->read_only = !!(p->flags & 1U);
-            mount_creation_flags(mount, p->flags);
-            int error=kernel_vfs_change_propagation(*owner,UINT64_C(262144),0);
-            if(error)kernel_mount_discard(owner);
-            return error;
-        }
-    }
     struct kernel_vfs_mount *mount=NULL;
     const struct kernel_credentials *previous=kernel_credentials_override(creator);
     int error=disk?kernel_vfs_disk_create(fs->heap,device,p->flags&1U,p->source,p->type,fat?&fat_options:NULL,&mount):
-        !strcmp(p->type,"cgroup2")?kernel_cgroup_mount(fs->heap,p->flags&1U,&mount):
         !strcmp(p->type,"bpf")?kernel_bpffs_mount(fs->heap,p->flags&1U,&mount):
         !strcmp(p->type,"tracefs")?kernel_tracefs_mount(fs->heap,p->flags&1U,&mount):
         !strcmp(p->type,"sysfs")?kernel_sysfs_mount(fs->heap,p->flags&1U,&mount):
@@ -370,6 +412,7 @@ static void context_release(void *object)
 {
     struct mount_context *ctx=object;
     kernel_mount_discard(&ctx->root);
+    kernel_namespace_put(ctx->parameters.cgroup_namespace);
     overlay_release_layers(ctx->heap,&ctx->parameters.overlay);
     kernel_credentials_put(ctx->creator);
     if(ctx->parameters.ipc_namespace)kernel_namespace_put(ctx->parameters.ipc_namespace);
@@ -401,6 +444,9 @@ int kernel_mount_context_open(const struct kernel_fs_context *fs,const char *typ
         ctx->parameters.ipc_namespace=kernel_namespace_get(kernel_task_ipc_namespace());
     if(type&&!strcmp(type,"proc")&&!root)
         ctx->parameters.pid_view=kernel_proc_view_acquire();
+    if(type&&!strcmp(type,"cgroup2")&&!root)
+        ctx->parameters.cgroup_namespace=kernel_namespace_get(
+            kernel_cgroup_namespace_current()?:kernel_cgroup_namespace_initial());
     if(root) {
         int error=kernel_vfs_clone_tree(root,0,&ctx->root);
         if(!error)error=kernel_vfs_change_propagation(ctx->root,UINT64_C(262144),0);
@@ -437,7 +483,8 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
         memcpy(p->source,value,n+1);ctx->source_set=1;return 0;
     }
     bool proc=!strcmp(p->type,"proc");
-    if((ctx->phase==2 && !proc) || command>1)return -KERNEL_EINVAL;
+    bool cgroup=!strcmp(p->type,"cgroup2");
+    if((ctx->phase==2 && !proc && !cgroup) || command>1)return -KERNEL_EINVAL;
     if (!strcmp(p->type,"overlay")) {
         if (command!=1) return -KERNEL_EINVAL;
         KERNEL_FS_PATHS(paths,fs);
@@ -447,7 +494,8 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
     const char *scalar=command==0?NULL:value;
     struct kernel_vfat_options fat_options;
     uint64_t proc_options=KERNEL_PROC_MOUNT_DEFAULT;
-    int error=tmpfs?kernel_tmpfs_check_mount_parameter(ctx->heap,key,scalar):
+    int error=cgroup?(command==0 && !strcmp(key,"nsdelegate")?0:-KERNEL_EINVAL):
+        tmpfs?kernel_tmpfs_check_mount_parameter(ctx->heap,key,scalar):
         devpts?kernel_devpts_check_mount_parameter(key,scalar):
         proc?kernel_procfs_option(&proc_options,key,strlen(key),scalar,scalar?strlen(scalar):0):
         !strcmp(p->type,"vfat")?kernel_vfat_option(&fat_options,key,strlen(key),scalar,scalar?strlen(scalar):0):
@@ -504,7 +552,9 @@ int kernel_mount_context_mount(struct kernel_open_file_description *file,const s
     KERNEL_LOCK_SCOPE(guard);kernel_mutex_lock(&ctx->lock,&guard);
     if(!ctx->root)return -KERNEL_EINVAL;
     if(ctx->phase!=1)return -KERNEL_EBUSY;
-    if(!kernel_mount_may_reconfigure(kernel_vfs_path_mount(ctx->root)))return -KERNEL_EPERM;
+    const struct kernel_namespace *cg=ctx->parameters.cgroup_namespace;
+    if(cg?!kernel_userns_capable(kernel_credentials_current(),cg->user_owner,KERNEL_CAP_SYS_ADMIN):
+        !kernel_mount_may_reconfigure(kernel_vfs_path_mount(ctx->root)))return -KERNEL_EPERM;
     struct kernel_vfs_path *root=NULL;
     int error=kernel_vfs_clone_tree(ctx->root,0,&root);
     if(error)return error;

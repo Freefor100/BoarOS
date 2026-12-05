@@ -53,6 +53,7 @@ struct kernel_open_file_description {
     };
     uint32_t open_flags;
     uint32_t references;
+    struct kernel_namespace *cgroup_namespace; /* Delegation scope at control-file open. */
     struct kernel_async_io *async_io; /* On demand; shared by all OFD aliases. */
     uint8_t kind;
     uint8_t vfs_closed;
