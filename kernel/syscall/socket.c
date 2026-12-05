@@ -461,8 +461,25 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
         if (kernel_copy_from_user(mm,&filter,request->arguments[3],sizeof(filter),&copied)!=KERNEL_UACCESS_STATUS_OK ||
             copied!=sizeof(filter)) return -KERNEL_EFAULT;
         if (filter.count>((unsigned)length-sizeof(filter))/sizeof(uint32_t)) return -KERNEL_EINVAL;
-        return kernel_socket_ipv4_source_filter(socket,filter.group,filter.address,filter.mode,filter.count,
+        return kernel_socket_ipv4_source_filter(socket,filter.group,filter.address,false,filter.mode,filter.count,
             mm,request->arguments[3]+sizeof(filter));
+    }
+    if (name == 48) { /* MCAST_MSFILTER, native 64-bit group_filter */
+        struct {
+            uint32_t index, pad;
+            struct kernel_ipv4_filter_address group;
+            uint32_t mode,count;
+        } filter;
+        _Static_assert(sizeof(filter)==144,"Linux group_filter header");
+        if (get) return -KERNEL_ENOPROTOOPT;
+        if (length<(int32_t)sizeof(filter)) return -KERNEL_EINVAL;
+        if (kernel_copy_from_user(mm,&filter,request->arguments[3],sizeof(filter),&copied)!=KERNEL_UACCESS_STATUS_OK ||
+            copied!=sizeof(filter)) return -KERNEL_EFAULT;
+        if (filter.count>=(UINT32_MAX/sizeof(filter.group))) return -KERNEL_ENOBUFS;
+        if (filter.count>((unsigned)length-sizeof(filter))/sizeof(filter.group)) return -KERNEL_EINVAL;
+        if (filter.group.family!=LINUX_AF_INET) return -KERNEL_EADDRNOTAVAIL;
+        return kernel_socket_ipv4_source_filter(socket,filter.group.address,filter.index,true,filter.mode,
+            filter.count,mm,request->arguments[3]+sizeof(filter));
     }
     if (name == 35 || name == 36 || name == 42 || name == 45) {
         int family=kernel_socket_family(socket);
@@ -691,7 +708,7 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     if (level == LINUX_SOL_SOCKET && name == 25)
         return device_sockopt(socket, mm, request, get, length);
     if (level == 0 && ((name >= 2 && name <= 4) || name == 8 || (name >= 10 && name <= 12) ||
-            name == 14 || (name >= 32 && name <= 36) || name == 41 || name == 42 || name == 45 || name == 49))
+            name == 14 || (name >= 32 && name <= 36) || name == 41 || name == 42 || name == 45 || name == 48 || name == 49))
         return ipv4_sockopt(socket, mm, request, get, length);
     if(level==LINUX_SOL_SOCKET && (name==26 || name==27 || name==44 || name==50)) {
         /* Classic-program import/export holds separate heap/program owners

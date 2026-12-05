@@ -536,6 +536,13 @@ static void private_action_install(void)
     puts("private signal action installs locally; shared action stays on serial path");
 }
 
+static unsigned real_timer_reprograms;
+void kernel_posix_timer_changed(void)
+{
+    assert(!kernel_cpu_current()->raw_locks);
+    real_timer_reprograms++;
+}
+
 static void real_timer_order(void)
 {
     struct kernel_task first = {0}, second = {0};
@@ -544,15 +551,19 @@ static void real_timer_order(void)
     uint64_t old, interval;
     uint64_t now = kernel_time_monotonic_ns();
     kernel_signal_timer_set(&first,0,800000,900000,&old,&interval);
+    assert(real_timer_reprograms==1 && signal_real_timer_deadline()==now+800000);
     assert(!old && !interval && real_timer_next_ns == now + 800000);
     kernel_signal_timer_set(&second,0,400000,500000,&old,&interval);
+    assert(real_timer_reprograms==2 && signal_real_timer_deadline()==now+400000);
     assert(!old && !interval && real_timer_next_ns == now + 400000 &&
            real_timer_owner(real_timer_first) == &second);
     kernel_signal_timer_get(&first,0,&old,&interval);
     assert(old == 800000 && interval == 900000);
     kernel_signal_timer_set(&second,0,0,0,&old,&interval);
+    assert(signal_real_timer_deadline()==now+800000);
     assert(old == 400000 && interval == 500000 && real_timer_next_ns == now + 800000);
     kernel_signal_timer_set(&first,0,0,0,&old,&interval);
+    assert(!signal_real_timer_deadline());
     assert(old == 800000 && interval == 900000 && !real_timer_next_ns &&
            !real_timer_first && !real_timers);
 

@@ -8,6 +8,13 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sched.h>
+
+struct seccomp_listener;
+void seccomp_listener_drop_filter(struct seccomp_listener *listener)
+{
+    (void)listener;
+    __builtin_trap();
+}
 #include <string.h>
 
 struct kernel_scheduler scheduler;

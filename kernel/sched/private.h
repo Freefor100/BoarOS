@@ -277,6 +277,8 @@ uint64_t scheduler_deadline_locked(struct kernel_cpu *cpu);
 uint64_t scheduler_cpu_execution_ns(struct kernel_cpu *,const struct kernel_task *);
 void scheduler_fair_account(struct kernel_task *,uint64_t total_ns);
 void scheduler_arm_timer(uint64_t deadline);
+uint64_t signal_real_timer_deadline(void);
+void signal_real_timer_reindex_locked(void);
 void scheduler_rearm_timer(void);
 /* IRQ关闭；CPU/current借用只覆盖决策，架构切换后不得继续使用缓存值。 */
 enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntary, int check_queues);

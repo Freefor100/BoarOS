@@ -104,15 +104,34 @@
 #define PROC_IGMP_MEMBERSHIPS_INODE (PROC_SYS_IPV4_ALL_INODE + 1U)
 #define PROC_IGMP_SOURCE_LIMIT_INODE (PROC_IGMP_MEMBERSHIPS_INODE + 1U)
 #define PROC_IGMP_ALL_VERSION_INODE (PROC_IGMP_SOURCE_LIMIT_INODE + 1U)
+#define PROC_SYS_NET_CORE_INODE (PROC_IGMP_ALL_VERSION_INODE + 1U)
+#define PROC_RMEM_MAX_INODE (PROC_SYS_NET_CORE_INODE + 1U)
+#define PROC_WMEM_MAX_INODE (PROC_RMEM_MAX_INODE + 1U)
+/* Non-initial network namespaces expose the same values with read-only entries. */
+#define PROC_RMEM_MAX_RO_INODE (PROC_WMEM_MAX_INODE + 1U)
+#define PROC_WMEM_MAX_RO_INODE (PROC_RMEM_MAX_RO_INODE + 1U)
 #define PROC_IGMP_INTERFACE_INODE ((uint64_t)KERNEL_NET_INTERFACE_KEY_LIMIT)
 #define PROC_IGMP_VERSION_INODE (2U * PROC_IGMP_INTERFACE_INODE)
 
 static int proc_igmp_interface(uint64_t inode)
 { return inode > PROC_IGMP_INTERFACE_INODE && inode < PROC_IGMP_VERSION_INODE; }
 
-static int proc_igmp_directory(uint64_t inode)
+static int proc_socket_buffer_value(uint64_t inode)
 {
-    return (inode >= PROC_SYS_NET_INODE && inode <= PROC_SYS_IPV4_ALL_INODE) || proc_igmp_interface(inode);
+    return inode>=PROC_RMEM_MAX_INODE && inode<=PROC_WMEM_MAX_RO_INODE;
+}
+
+static uint64_t proc_net_entry_inode(uint64_t directory,uint64_t inode)
+{
+    if (proc_igmp_interface(directory)) return PROC_IGMP_VERSION_INODE+(directory-PROC_IGMP_INTERFACE_INODE);
+    if (directory==PROC_SYS_NET_CORE_INODE && kernel_netns_current()!=kernel_netns_initial())
+        return inode+(PROC_RMEM_MAX_RO_INODE-PROC_RMEM_MAX_INODE);
+    return inode;
+}
+
+static int proc_net_control_directory(uint64_t inode)
+{
+    return (inode >= PROC_SYS_NET_INODE && inode <= PROC_SYS_IPV4_ALL_INODE) || proc_igmp_interface(inode) || inode==PROC_SYS_NET_CORE_INODE;
 }
 
 static int proc_igmp_value(uint64_t inode)
@@ -498,7 +517,11 @@ static int proc_root(struct kernel_vfs_instance *instance,
     return 0;
 }
 
+static const struct proc_root_entry core_net_entries[] = {
+    {"rmem_max", PROC_RMEM_MAX_INODE, 8}, {"wmem_max", PROC_WMEM_MAX_INODE, 8},
+};
 static const struct proc_root_entry igmp_net_entries[] = {
+    {"core", PROC_SYS_NET_CORE_INODE, 4},
     {"ipv4", PROC_SYS_IPV4_INODE, 4},
 };
 static const struct proc_root_entry igmp_ipv4_entries[] = {
@@ -511,12 +534,17 @@ static const struct proc_root_entry igmp_conf_entries[] = {
 };
 static const struct proc_root_entry igmp_version_entry = {"force_igmp_version", PROC_IGMP_ALL_VERSION_INODE, 8};
 
-static const struct proc_root_entry *proc_igmp_entries(uint64_t directory,uint64_t *parent,size_t *count)
+static const struct proc_root_entry *proc_net_control_entries(uint64_t directory,uint64_t *parent,size_t *count)
 {
     if (directory==PROC_SYS_NET_INODE) {
         *parent=PROC_SYS_INODE;
         *count=sizeof(igmp_net_entries)/sizeof(igmp_net_entries[0]);
         return igmp_net_entries;
+    }
+    if (directory==PROC_SYS_NET_CORE_INODE) {
+        *parent=PROC_SYS_NET_INODE;
+        *count=sizeof(core_net_entries)/sizeof(core_net_entries[0]);
+        return core_net_entries;
     }
     if (directory==PROC_SYS_IPV4_INODE) {
         *parent=PROC_SYS_NET_INODE;
@@ -533,16 +561,16 @@ static const struct proc_root_entry *proc_igmp_entries(uint64_t directory,uint64
     return &igmp_version_entry;
 }
 
-static int proc_igmp_lookup(uint64_t directory,const char *name,size_t length,uint64_t *inode,uint32_t *mode)
+static int proc_net_control_lookup(uint64_t directory,const char *name,size_t length,uint64_t *inode,uint32_t *mode)
 {
     uint64_t parent;
     size_t count;
-    const struct proc_root_entry *entries=proc_igmp_entries(directory,&parent,&count);
+    const struct proc_root_entry *entries=proc_net_control_entries(directory,&parent,&count);
     for (size_t i=0;i<count;i++) {
         if (strlen(entries[i].name)!=length || memcmp(entries[i].name,name,length)) continue;
-        *inode=proc_igmp_interface(directory) ?
-            PROC_IGMP_VERSION_INODE+(directory-PROC_IGMP_INTERFACE_INODE) : entries[i].inode;
+        *inode=proc_net_entry_inode(directory,entries[i].inode);
         *mode=entries[i].type==4 ? KERNEL_VFS_S_IFDIR|0555U : KERNEL_VFS_S_IFREG|0644U;
+        if (*inode==PROC_RMEM_MAX_RO_INODE || *inode==PROC_WMEM_MAX_RO_INODE) *mode &= ~0222U;
         return 0;
     }
     if (directory==PROC_SYS_IPV4_CONF_INODE) {
@@ -556,20 +584,19 @@ static int proc_igmp_lookup(uint64_t directory,const char *name,size_t length,ui
     return -KERNEL_ENOENT;
 }
 
-static int proc_igmp_readdir(uint64_t directory,uint64_t position,char *name,size_t name_size,
+static int proc_net_control_readdir(uint64_t directory,uint64_t position,char *name,size_t name_size,
                              uint64_t *next_position,uint64_t *inode,uint8_t *type)
 {
     uint64_t parent;
     size_t count;
-    const struct proc_root_entry *entries=proc_igmp_entries(directory,&parent,&count);
+    const struct proc_root_entry *entries=proc_net_control_entries(directory,&parent,&count);
     struct proc_root_entry entry;
     char interface[16];
     *next_position=position+1;
     if (position<2) entry=(struct proc_root_entry){position ? ".." : ".",position ? parent : directory,4};
     else if (position-2<count) {
         entry=entries[position-2];
-        if (proc_igmp_interface(directory))
-            entry.inode=PROC_IGMP_VERSION_INODE+(directory-PROC_IGMP_INTERFACE_INODE);
+        entry.inode=proc_net_entry_inode(directory,entry.inode);
     } else {
         if (directory!=PROC_SYS_IPV4_CONF_INODE || position-3>=KERNEL_NET_INTERFACE_KEY_LIMIT) return 0;
         unsigned key=kernel_netns_interface_next_key((unsigned)(position-3),interface);
@@ -610,7 +637,7 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         *mode = KERNEL_VFS_S_IFREG | 0444U;
         return 0;
     }
-    if (proc_igmp_directory(parent)) return proc_igmp_lookup(parent,name,length,inode,mode);
+    if (proc_net_control_directory(parent)) return proc_net_control_lookup(parent,name,length,inode,mode);
     if (parent == PROC_SYS_INODE) {
         if (length==6U && !memcmp(name,"kernel",6U)) *inode=PROC_KERNEL_INODE;
         else if (length==2U && !memcmp(name,"fs",2U)) *inode=PROC_FS_INODE;
@@ -947,7 +974,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_SYSVIPC_INODE && inode != PROC_SYSVIPC_SHM_INODE &&
          inode != PROC_SYSVIPC_SEM_INODE && inode != PROC_SYSVIPC_MSG_INODE &&
          inode != PROC_NET_INODE && inode != PROC_NET_ROUTE_INODE &&
-         !proc_igmp_directory(inode) && !proc_igmp_value(inode) &&
+         !proc_net_control_directory(inode) && !proc_igmp_value(inode) && !proc_socket_buffer_value(inode) &&
 #if BOAROS_COST_DIAGNOSTICS
          inode != PROC_COST_INODE && inode != PROC_COST_CONTROL_INODE &&
          inode != PROC_NETWORK_STATS_INODE && inode != PROC_MEMORY_STATS_INODE &&
@@ -981,7 +1008,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           !(inode >= (UINT64_C(1)<<30U) && proc_inode_kind(inode)==PROC_PID_FDINFO_KIND))) ||
         ((inode == PROC_ROOT_INODE || inode == PROC_SYSVIPC_INODE || inode == PROC_NET_INODE ||
           inode == PROC_SYS_INODE || inode == PROC_KERNEL_INODE || inode == PROC_VM_INODE || inode == PROC_FS_INODE ||
-          inode == PROC_KEYS_INODE || inode == PROC_ABI_INODE || proc_igmp_directory(inode)) &&
+          inode == PROC_KEYS_INODE || inode == PROC_ABI_INODE || proc_net_control_directory(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) ||
         ((inode == PROC_SELF_INODE || inode == PROC_THREAD_SELF_INODE || inode == PROC_MOUNTS_INODE) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFLNK) ||
@@ -999,7 +1026,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           inode == PROC_SYSVIPC_SEM_INODE || inode == PROC_SYSVIPC_MSG_INODE ||
           inode == PROC_NET_ROUTE_INODE || inode == PROC_HOSTNAME_INODE ||
           inode == PROC_DOMAINNAME_INODE || inode == PROC_SVE_DEFAULT_INODE ||
-          proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_igmp_value(inode)) &&
+          proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_igmp_value(inode) || proc_socket_buffer_value(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG))
         return -KERNEL_EINVAL;
     if (inode >= (UINT64_C(1) << 30U)) {
@@ -1024,7 +1051,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               inode==PROC_LEASE_BREAK_TIME_INODE || inode==PROC_PIPE_MAX_SIZE_INODE ||
                               inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
                               inode == PROC_SVE_DEFAULT_INODE ||
-                              proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_igmp_value(inode))
+                              proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_igmp_value(inode) || proc_socket_buffer_value(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
     if (inode==PROC_AIO_NR_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
     if (inode==PROC_TAINTED_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ|KERNEL_VFS_CONTROL_WRITE;
@@ -1080,12 +1107,16 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
         node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
         node->inode == PROC_DROP_CACHES_INODE || node->inode == PROC_TAINTED_INODE ||
-        node->inode == PROC_SVE_DEFAULT_INODE || proc_igmp_value(node->inode) ||
+        node->inode == PROC_SVE_DEFAULT_INODE || proc_igmp_value(node->inode) || proc_socket_buffer_value(node->inode) ||
         proc_is_key_quota(node->inode) ||
         proc_is_shm_limit(node->inode)) {
         /* sysctl table permissions use effective UID and grant no DAC bypass. */
         if (node->inode==PROC_DROP_CACHES_INODE)
             return mask & ~(cred->euid==0 ? 2U : 0U) & 7U ? -KERNEL_EACCES : 0;
+        if (proc_socket_buffer_value(node->inode)) {
+            unsigned shift=cred->euid==0 || kernel_credentials_capable(cred,KERNEL_CAP_NET_ADMIN) ? 6U : 0U;
+            return mask & ~(node->mode>>shift) & 7U ? -KERNEL_EACCES : 0;
+        }
         unsigned granted = cred->euid == 0 && node->inode != PROC_AIO_NR_INODE ? 6U : 4U;
         return mask & ~granted & 7U ? -KERNEL_EACCES : 0;
     }
@@ -1211,8 +1242,8 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         return 1;
     }
 #endif
-    if (proc_igmp_directory(directory))
-        return proc_igmp_readdir(directory,position,name,name_size,next_position,inode,type);
+    if (proc_net_control_directory(directory))
+        return proc_net_control_readdir(directory,position,name,name_size,next_position,inode,type);
     if (directory==PROC_VM_INODE || directory==PROC_FS_INODE || directory==PROC_SYS_INODE) {
         static const char *const sys[] = {".","..","kernel","vm","fs","net"};
         static const uint64_t sys_ids[] = {PROC_SYS_INODE,PROC_ROOT_INODE,PROC_KERNEL_INODE,PROC_VM_INODE,PROC_FS_INODE,PROC_SYS_NET_INODE};
@@ -1887,10 +1918,7 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         *offset+=*count;
         return 0;
     }
-    if (proc_igmp_value(node->inode)) {
-        enum kernel_igmp_control control=node->inode==PROC_IGMP_MEMBERSHIPS_INODE ? KERNEL_IGMP_MEMBERSHIPS :
-            node->inode==PROC_IGMP_SOURCE_LIMIT_INODE ? KERNEL_IGMP_SOURCE_LIMIT : KERNEL_IGMP_VERSION;
-        unsigned key=node->inode>PROC_IGMP_VERSION_INODE ? (unsigned)(node->inode-PROC_IGMP_VERSION_INODE) : 0;
+    if (proc_igmp_value(node->inode) || proc_socket_buffer_value(node->inode)) {
         unsigned value=0;
         if (write) {
             uint64_t input;
@@ -1899,7 +1927,18 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             if (result || input>INT32_MAX) return -KERNEL_EINVAL;
             value=(unsigned)input;
         }
-        int result=kernel_netns_igmp_control(control,key,write,&value);
+        int result=0;
+        if (proc_socket_buffer_value(node->inode)) {
+            int sending=node->inode==PROC_WMEM_MAX_INODE || node->inode==PROC_WMEM_MAX_RO_INODE;
+            if (!write) value=kernel_socket_buffer_max(sending);
+            else if (node->inode>=PROC_RMEM_MAX_RO_INODE) return -KERNEL_EACCES;
+            else result=kernel_set_socket_buffer_max(sending,value);
+        } else {
+            enum kernel_igmp_control control=node->inode==PROC_IGMP_MEMBERSHIPS_INODE ? KERNEL_IGMP_MEMBERSHIPS :
+                node->inode==PROC_IGMP_SOURCE_LIMIT_INODE ? KERNEL_IGMP_SOURCE_LIMIT : KERNEL_IGMP_VERSION;
+            unsigned key=node->inode>PROC_IGMP_VERSION_INODE ? (unsigned)(node->inode-PROC_IGMP_VERSION_INODE) : 0;
+            result=kernel_netns_igmp_control(control,key,write,&value);
+        }
         if (result) return result;
         if (write) *count=size;
         else {

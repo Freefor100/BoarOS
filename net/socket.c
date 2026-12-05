@@ -6628,33 +6628,45 @@ static __attribute__((noinline)) int socket_finish_packet(
 static int netlink_send(struct kernel_socket_write_request *request)
 {
     struct kernel_socket *socket=request->socket;
-    struct route_workspace *workspace;
+    struct socket_packet *input=request->packet;
+    struct route_workspace *workspace=NULL;
     struct socket_packet *packet=NULL;
-    const size_t snapshot_offset=(sizeof(*packet)+ROUTE_RESPONSE_MAX+
-        _Alignof(struct route_workspace)-1)&~(size_t)(_Alignof(struct route_workspace)-1);
-    KERNEL_NO_RECLAIM_IO;
-    enum kernel_heap_status status=kernel_heap_allocate_zeroed(socket->heap,1,
-        snapshot_offset+sizeof(*workspace),(void **)&packet);
-    if(status!=KERNEL_HEAP_STATUS_OK) {
-        if(status!=KERNEL_HEAP_STATUS_EMPTY)__builtin_trap();
-        return -KERNEL_ENOMEM;
+    _Alignas(struct route_header) unsigned char ack[128];
+    struct route_output out={.data=ack,.capacity=sizeof(ack),.port=socket->netlink_port};
+    const size_t size=request->payload_size;
+    struct route_header h;
+    bool small=false;
+    if (size>=sizeof(h) && size<=sizeof(ack)-sizeof(h)-sizeof(int32_t)) {
+        memcpy(&h,input->data,sizeof(h));
+        small=h.length>=sizeof(h) && h.length<=size && size<=route_align(h.length) &&
+            route_is_control(h.type);
     }
-    workspace=(void *)((unsigned char *)packet+snapshot_offset);
-    struct route_output out={.data=packet->data,.capacity=ROUTE_RESPONSE_MAX,.port=socket->netlink_port};
+    KERNEL_NO_RECLAIM_IO;
+    void *scratch=NULL;
+    if (!small) {
+        enum kernel_heap_status status=kernel_heap_allocate(socket->heap,
+            ROUTE_RESPONSE_MAX+sizeof(*workspace),&scratch);
+        if (status) {
+            if (status!=KERNEL_HEAP_STATUS_EMPTY) __builtin_trap();
+            return -KERNEL_ENOMEM;
+        }
+        out.data=scratch;
+        out.capacity=ROUTE_RESPONSE_MAX;
+        workspace=(void *)(out.data+ROUTE_RESPONSE_MAX);
+    }
     struct kernel_net_namespace *ns=socket->net_namespace?socket->net_namespace:kernel_netns_initial();
-    int result=route_encode(&out,((struct socket_packet *)request->packet)->data,request->payload_size,
-        ns,kernel_task_current(),socket->netlink_admin,workspace);
+    int result=route_encode(&out,input->data,size,
+        ns,kernel_task_current(),socket->heap,socket->netlink_admin,workspace);
     if(!result && out.used) {
         /* Queue only exact-sized storage: quota tracks the allocation, not
          * a small payload retained in the maximum-size encoding workspace. */
-        struct socket_packet *exact=NULL;
-        status=kernel_heap_allocate_zeroed(socket->heap,1,sizeof(*exact)+out.used,(void **)&exact);
+        enum kernel_heap_status status=kernel_heap_allocate_zeroed(socket->heap,1,sizeof(*packet)+out.used,(void **)&packet);
         if(status!=KERNEL_HEAP_STATUS_OK) {
             if(status!=KERNEL_HEAP_STATUS_EMPTY)__builtin_trap();
-            kernel_heap_release(socket->heap,packet);return -KERNEL_ENOMEM;
+            if(scratch)kernel_heap_release(socket->heap,scratch);
+            return -KERNEL_ENOMEM;
         }
-        __builtin_memcpy(exact->data,packet->data,out.used);
-        kernel_heap_release(socket->heap,packet);packet=exact;
+        __builtin_memcpy(packet->data,out.data,out.used);
         packet->length=(uint32_t)out.used;
         packet->address.family=KERNEL_SOCKET_AF_NETLINK;
         uint32_t charge=packet_charge(packet->length);
@@ -6665,6 +6677,7 @@ static int netlink_send(struct kernel_socket_write_request *request)
             packet_publish_locked(socket,packet,packet->length);packet=NULL;
         }
     }
+    if(scratch)kernel_heap_release(socket->heap,scratch);
     if(packet)kernel_heap_release(socket->heap,packet);
     return result?result:(int)request->payload_size;
 }
@@ -8264,11 +8277,14 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
         if (tcp) socket_protocol_enter(&protocol,socket);
         uint32_t limit = force && value<0 ? 0U : (uint32_t)value;
         uint32_t minimum = send ? 4608U : 2304U;
-        /* UNIX按Linux倍增/下限和4MiB配置上限；INET保留现有协议预算。 */
-        uint32_t maximum=force ? INT32_MAX/2U :
-            socket->domain!=KERNEL_SOCKET_DOMAIN_INET ? (4U<<20) :
-            (tcp ? (256U * 1024U) : 32768U);
-        if (!force && !send && kernel_socket_is_udp(socket)) maximum=UDP_RECEIVE_LIMIT/2U;
+        uint32_t maximum=INT32_MAX/2U;
+        if (!force) {
+            uint32_t ceiling=kernel_socket_buffer_max(send);
+            if (socket->domain==KERNEL_SOCKET_DOMAIN_INET)
+                maximum=tcp ? 256U*1024U : (!send && kernel_socket_is_udp(socket) ?
+                    UDP_RECEIVE_LIMIT/2U : 32768U);
+            if (maximum>ceiling) maximum=ceiling;
+        }
         if(limit>maximum)limit=maximum;
         limit *= 2;
         if (limit < minimum) limit = minimum;
@@ -8726,20 +8742,35 @@ int kernel_socket_ipv4_router_alert(struct kernel_socket *socket,int enable)
     return result;
 }
 
-int kernel_socket_ipv4_source_filter(struct kernel_socket *socket,uint32_t group_address,uint32_t address,
+int kernel_socket_ipv4_source_filter(struct kernel_socket *socket,uint32_t group_address,uint32_t selector,
+    bool indexed,
     uint32_t mode,uint32_t count,struct kernel_mm *mm,uint64_t user)
 {
     ip4_addr_t group={group_address};
     if (!socket->udp) return -KERNEL_ENOPROTOOPT;
     if (mode>1 || !ip4_addr_ismulticast(&group)) return -KERNEL_EINVAL;
     if (count>BOAROS_LWIP_IGMP_GROUP_LIMIT) return -KERNEL_ENOBUFS;
-    if (mode && !count) return kernel_socket_ipv4_membership(socket,group_address,address,0,1);
+    if (mode && !count) return kernel_socket_ipv4_membership(socket,group_address,indexed ? 0 : selector,indexed ? selector : 0,1);
     struct socket_ipv4_source_filter *filter;
     size_t bytes=(size_t)count*sizeof(uint32_t);
     if (kernel_heap_allocate(socket->heap,sizeof(*filter)+bytes,(void **)&filter)!=KERNEL_HEAP_STATUS_OK)
         return -KERNEL_ENOBUFS;
     size_t copied=0;
-    if (bytes && (kernel_copy_from_user(mm,filter->addresses,user,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes)) {
+    if (indexed) {
+        for (unsigned i=0;i<count;i++) {
+            struct kernel_ipv4_filter_address source;
+            if (kernel_copy_from_user(mm,&source,user+i*sizeof(source),sizeof(source),&copied)!=KERNEL_UACCESS_STATUS_OK ||
+                copied!=sizeof(source)) {
+                kernel_heap_release(socket->heap,filter);
+                return -KERNEL_EFAULT;
+            }
+            if (source.family!=KERNEL_SOCKET_AF_INET) {
+                kernel_heap_release(socket->heap,filter);
+                return -KERNEL_EADDRNOTAVAIL;
+            }
+            filter->addresses[i]=source.address;
+        }
+    } else if (bytes && (kernel_copy_from_user(mm,filter->addresses,user,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes)) {
         kernel_heap_release(socket->heap,filter);
         return -KERNEL_EFAULT;
     }
@@ -8751,9 +8782,10 @@ int kernel_socket_ipv4_source_filter(struct kernel_socket *socket,uint32_t group
     if (count>kernel_netns_igmp_limit(socket->net_namespace,KERNEL_IGMP_SOURCE_LIMIT)) result=-KERNEL_ENOBUFS;
     else {
         struct netif *interface=NULL;
-        if (!address) interface=ipv4_multicast_route(socket->netns_tag,&group);
+        if (!selector) interface=ipv4_multicast_route(socket->netns_tag,&group);
+        else if (indexed) interface=kernel_netns_interface(socket->netns_tag,selector);
         else for (struct netif *n=netif_list;n;n=n->next)
-            if (n->boaros_netns==socket->netns_tag && ip4_addr_get_u32(netif_ip4_addr(n))==address) {
+            if (n->boaros_netns==socket->netns_tag && ip4_addr_get_u32(netif_ip4_addr(n))==selector) {
                 interface=n;break;
             }
         if (!interface) result=-KERNEL_ENODEV;

@@ -397,7 +397,7 @@ enum kernel_scheduler_status kernel_scheduler_expire_deadlines(uint64_t now)
     event=kernel_posix_timer_deadline();
     if(event&&(int64_t)(now-event)>=0)kernel_posix_timer_expire(now);
     kernel_socket_expire_timers();
-    kernel_signal_timer_expire();
+    kernel_signal_timer_expire(now);
     return KERNEL_SCHEDULER_STATUS_OK;
 }
 enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_queue *queue,
@@ -484,6 +484,7 @@ int kernel_scheduler_set_realtime(uint64_t ns)
 {
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
     if (kernel_time_set_realtime(ns)!=KERNEL_TIME_STATUS_OK) return -KERNEL_EINVAL;
+    signal_real_timer_reindex_locked();
     reindex_clock_waits_locked(0);
     return 0;
 }
@@ -492,6 +493,8 @@ int kernel_scheduler_adjust_time(struct kernel_timex *tx,enum kernel_clock_chang
 {
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
     int result=kernel_time_adjust(tx,change);
+    if (result>=0 && (*change & (KERNEL_CLOCK_RATE|KERNEL_CLOCK_STEP)))
+        signal_real_timer_reindex_locked();
     if (result >= 0 && *change != KERNEL_CLOCK_UNCHANGED)
         reindex_clock_waits_locked(*change == KERNEL_CLOCK_TAI_OFFSET ?
                                    kernel_time_deadline_from_tai : 0);

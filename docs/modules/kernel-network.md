@@ -44,7 +44,7 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 | `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 支持 `MSG_WAITALL` 及其与 `MSG_PEEK` 的组合。 |
 | `recvmmsg(243)`、`sendmmsg(269)` | 整批共用打开文件描述引用，逐条导入、处理与回写长度。接收支持 `MSG_WAITFORONE` 和超时回写。发送每批最多提交 1024 条。 |
 
-IPv4 组播使用因特网组管理协议（Internet Group Management Protocol，IGMP）。`/proc/sys/net/ipv4/igmp_max_memberships` 按网络命名空间设置每个套接字可加入的组数，`igmp_max_msf` 限制 `IP_MSFILTER` 写入的本地收包过滤地址数。接口通过 `conf/<接口名>/force_igmp_version` 选择 IGMP 版本，也可以用 `conf/all/force_igmp_version` 设置整个网络命名空间的策略。当前支持 IGMPv1/v2 报告，未接入 IGMPv3 报告。发送 IGMP 原始报文时，`setsockopt(fd, IPPROTO_IP, IP_OPTIONS, {0x94, 0x04, 0x00, 0x00}, 4)` 为 IPv4 头加入路由器提醒选项（Router Alert），以便路由器识别并检查该报文。
+IPv4 组播使用因特网组管理协议（Internet Group Management Protocol，IGMP）。`/proc/sys/net/ipv4/igmp_max_memberships` 按网络命名空间设置每个套接字可加入的组数，`igmp_max_msf` 限制每个成员关系的本地收包过滤地址数。`setsockopt(fd, IPPROTO_IP, IP_MSFILTER, filter, length)` 通过 `struct ip_msfilter` 中的接口地址指定成员关系。`setsockopt(fd, IPPROTO_IP, MCAST_MSFILTER, filter, length)` 通过 `struct group_filter` 中的接口索引指定成员关系。参数 `length` 包含结构头和后续来源地址列表的总字节数，过滤模式决定只接收列表中的来源还是排除这些来源。两种设置共用同一套接字的接收过滤规则。接口通过 `conf/<接口名>/force_igmp_version` 选择 IGMP 版本，也可以用 `conf/all/force_igmp_version` 设置整个网络命名空间的策略。当前支持 IGMPv1/v2 报告，未接入 IGMPv3 报告。发送 IGMP 原始报文时，`setsockopt(fd, IPPROTO_IP, IP_OPTIONS, {0x94, 0x04, 0x00, 0x00}, 4)` 为 IPv4 头加入路由器提醒选项（Router Alert），以便路由器识别并检查该报文。
 
 用户数据报协议控制块与实际加入的 IGMP 组按需从内核堆取得，各自最多同时保留 8192 个。接口固有的全主机组随接口创建和释放。`/sys/class/net/<接口名>/address` 与 `mtu` 显示当前网络命名空间中接口的硬件地址和最大传输单元（Maximum Transmission Unit，MTU）。接口移走或删除后，旧属性句柄不会转到新接口。
 
@@ -69,6 +69,8 @@ IPv4 组播使用因特网组管理协议（Internet Group Management Protocol�
 `SO_REUSEPORT` 允许 IPv4 和 IPv6 的 TCP、UDP 套接字共享本地绑定。参与者先启用选项，再执行 `bind()`。相互冲突的活动套接字必须属于同一用户，内核以创建套接字时的文件系统用户身份判断。同组单播流量以源和目的地址及端口选择一个成员。UDP 已关联的对端优先匹配，TCP 已建立的连接保留自己的协议控制块，只有新连接选择监听成员。组成员身份随绑定或监听发布，关闭选项修改当前选项值，套接字关闭时才摘除成员。UDP 广播仍分别交付给符合地址、接口和对端约束的接收者。
 
 IPv4 UDP 设置 `IP_RECVERR` 后，套接字按需建立发送错误队列。队列受接收缓冲额度限制，最多保留 64 条记录。收到互联网控制消息协议（ICMP）错误时，内核用原包引用中的地址、端口及近期发送记录识别对应套接字。超过报文大小上限而在本地拒绝的发送也可登记错误。`recvmsg(MSG_ERRQUEUE)` 取出一条记录，返回错误报文所引用的原始正文、原目的地址，以及 `IP_RECVERR` 辅助数据中的 `sock_extended_err` 和报错方地址。正文空间不足时设置 `MSG_TRUNC`，辅助数据空间不足时设置 `MSG_CTRUNC`。错误队列为空时返回 `EAGAIN`。异步错误状态可用 `SO_ERROR` 读取并清除，已排队的记录由错误队列接收、关闭选项或最后一次关闭处理。
+
+普通套接字通过 `setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes))` 请求接收额度，发送端对应 `SO_SNDBUF`。初始网络命名空间通过 `/proc/sys/net/core/rmem_max` 和 `wmem_max` 配置用户请求的上限，初值均为 4 MiB。子网络命名空间可读取这两个值。内核对请求应用系统和协议上限，再将额度加倍，用于计算排队数据及管理开销。调整上限影响后续设置。
 
 `SO_RCVBUFFORCE` 与 `SO_RCVBUF` 共用接收额度的实际更新过程。内核将特权请求裁剪到可安全乘二的范围，再应用接收缓冲下限，应用通过 `getsockopt(SO_RCVBUF)` 读取生效额度。UDP 用它限制接收队列的接纳，TCP 同步更新接收策略，保留已经通告给对端的窗口。这个设置调整接纳上限，缓冲区仍随报文按需取得。
 

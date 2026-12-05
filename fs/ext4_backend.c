@@ -1336,7 +1336,18 @@ static int ext4_backend_prepare_unmount(struct kernel_vfs_mount *mount)
     }
     result = writeback_mount_times(adapter, true, false);
     if (result != EOK) return lwext4_error(result);
-    if (!kernel_vfs_nodes_internal_idle(&adapter->instance)) return -KERNEL_EBUSY;
+    if (!kernel_vfs_nodes_internal_idle(&adapter->instance)) {
+        /* Timestamp writeback and journal completion can still own inode pins
+         * after the last open file has closed. Let the current group finish
+         * before taking exclusive service access and checking for other users. */
+        if (adapter->journal_started && adapter->device.fs->jbd_journal) {
+            result=ext4_journal_group_drain(adapter->mount_point);
+            if (result!=EOK) return lwext4_error(result);
+        }
+        KERNEL_LOCK_SCOPE(service);
+        kernel_rwlock_write(&adapter->journal_service,&service);
+        if (!kernel_vfs_nodes_internal_idle(&adapter->instance)) return -KERNEL_EBUSY;
+    }
     orphan_link = &adapter->orphans;
     while (*orphan_link != 0) {
         struct lwext4_orphan *orphan = *orphan_link;

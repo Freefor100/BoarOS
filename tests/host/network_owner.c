@@ -908,7 +908,7 @@ static void ipv4_route_output(void)
     unsigned index=netif_get_index(&interface);
     struct kernel_ipv4_route_update route={.destination=remote.addr,.gateway=gateway.addr,
         .index=index,.prefix=32};
-    CHECK(!kernel_net_ipv4_route_change(ns,&route,IPV4_ROUTE_CREATE,1));
+    CHECK(!kernel_net_ipv4_route_change(ns,&route,IPV4_ROUTE_CREATE,1,&test_heap));
     unsigned before=route_index_lookups;
     CHECK(boaros_netns_ip4_route(0,&remote)==&interface);
     CHECK(route_index_lookups==before+1);
@@ -926,16 +926,34 @@ static void ipv4_route_output(void)
     CHECK(boaros_netns_ip4_route(0,&remote)==&interface);
     IP4_ADDR(&gateway,10,77,0,3);
     route.gateway=gateway.addr;
-    CHECK(!kernel_net_ipv4_route_change(ns,&route,IPV4_ROUTE_REPLACE,1));
+    CHECK(!kernel_net_ipv4_route_change(ns,&route,IPV4_ROUTE_REPLACE,1,&test_heap));
     CHECK(etharp_output(&interface,packet,&remote)==ERR_OK);
     CHECK(route_frame[12]==8 && route_frame[13]==6 && !memcmp(route_frame+38,&gateway.addr,4));
     boaros_ipv4_path_resolve(&cached,&interface,&local,&remote,0,BOAROS_IPV4_PMTUDISC_WANT,IP_PROTO_UDP);
     CHECK(!cached.generation);
 
+    struct kernel_ipv4_route_update extra=route;
+    unsigned starting_allocations=heap_live;
+    for (unsigned i=1;i<KERNEL_IPV4_ROUTE_MAX;i++) {
+        extra.destination=lwip_htonl(0x0a800000U+i);
+        if (i==16) {
+            heap_fail_after=1;
+            CHECK(kernel_net_ipv4_route_change(ns,&extra,IPV4_ROUTE_CREATE,1,&test_heap)==-KERNEL_ENOMEM);
+            CHECK(!heap_fail_after && heap_live==starting_allocations);
+        }
+        CHECK(!kernel_net_ipv4_route_change(ns,&extra,IPV4_ROUTE_CREATE,1,&test_heap));
+    }
+    extra.destination=lwip_htonl(0x0a900000U);
+    CHECK(kernel_net_ipv4_route_change(ns,&extra,IPV4_ROUTE_CREATE,1,&test_heap)==-KERNEL_ENOSPC);
+    for (unsigned i=1;i<KERNEL_IPV4_ROUTE_MAX;i++) {
+        extra.destination=lwip_htonl(0x0a800000U+i);
+        CHECK(!kernel_net_ipv4_route_change(ns,&extra,0,0,&test_heap));
+    }
     pbuf_free(packet);
     netif_remove(&interface);
     CHECK(!netif_get_by_index((u8_t)index) && !boaros_netns_ip4_route(0,&remote));
-    CHECK(!kernel_net_ipv4_route_change(ns,&route,0,0));
+    CHECK(!kernel_net_ipv4_route_change(ns,&route,0,0,&test_heap));
+    CHECK(!ns->route_heap);
     puts("PASS IPv4 route and ARP share selection, then refresh after link, route and interface changes");
 }
 static void tcp_ephemeral_ports(void)
@@ -4554,6 +4572,13 @@ static void tcp_buffer_limits(void)
 {
     struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
     connected_pair(&listener,&client,&server);
+    unsigned saved_max=kernel_socket_buffer_max(1);
+    CHECK(kernel_set_socket_buffer_max(1,1)==-KERNEL_EINVAL);
+    CHECK(!kernel_set_socket_buffer_max(1,8192));
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_SNDBUF,65536));
+    int capped=0;
+    CHECK(!kernel_socket_get_option(client,KERNEL_SOCKET_SNDBUF,&capped) && capped==16384);
+    CHECK(!kernel_set_socket_buffer_max(1,saved_max));
     CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_SNDBUF,128*1024));
     /* Protocol credit follows getsockopt and admissions before the next ACK. */
     int limit=0;
@@ -6899,6 +6924,13 @@ static void ipv4_igmp(void)
     CHECK(captured_size>=message+8 && captured[message]==0x16 &&
         !memcmp(captured+message+4,&group.addr,4));
     CHECK(igmp_lookfor_group(n,&group)->use==1);
+    struct kernel_ipv4_filter_address source={.family=KERNEL_SOCKET_AF_INET,.address=lwip_htonl(0x0a4d0063)};
+    CHECK(!kernel_socket_ipv4_source_filter(a,group.addr,index,true,1,1,NULL,(uintptr_t)&source));
+    inject_ipv4_group(n,&group,19300,0);
+    CHECK(!a->rx_bytes && !b->rx_bytes);
+    source.family=KERNEL_SOCKET_AF_INET6;
+    CHECK(kernel_socket_ipv4_source_filter(a,group.addr,index,true,1,1,NULL,(uintptr_t)&source)==-KERNEL_EADDRNOTAVAIL);
+    CHECK(!kernel_socket_ipv4_source_filter(a,group.addr,index,true,0,0,NULL,0));
     unsigned checksum_errors=STATS_GET(udp.chkerr);
     inject_ipv4_group(n,&group,19316,1); /* Same bucket, no matching local port. */
     CHECK(STATS_GET(udp.chkerr)==checksum_errors && !a->rx_bytes && !b->rx_bytes);

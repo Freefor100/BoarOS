@@ -53,12 +53,12 @@ sequenceDiagram
 
 | 请求类型 | 支持模式与地址族 | 导出的真实内核状态 |
 | :--- | :--- | :--- |
-| **`RTM_GETLINK`（18）** | 全量 Dump；按接口索引 `ifi_index` 或名称 `IFLA_IFNAME` 点查询<br/>接受 `AF_UNSPEC`、`AF_INET`、`AF_INET6`、`AF_PACKET` | 接口名、接口索引、硬件类型（回环 `772` / 以太网 `1`）、MAC 地址、广播地址、MTU（回环逻辑 `65536`）、标志（`UP`/`RUNNING`/`LOWER_UP`）、运行状态（`operstate`）；内核无流量整形队列（qdisc），固定导出 `noqueue` 与 `txqlen = 0`，不伪造统计计数 |
+| **`RTM_GETLINK`（18）** | 全量 Dump；按接口索引 `ifi_index` 或名称 `IFLA_IFNAME` 点查询<br/>接受 `AF_UNSPEC`、`AF_INET`、`AF_INET6`、`AF_PACKET` | 接口名、接口索引、硬件类型（回环 `772` / 以太网 `1`）、MAC 地址、广播地址、MTU（回环逻辑 `65536`）、标志（`UP`/`RUNNING`/`LOWER_UP`）、运行状态（`operstate`）；内核无流量整形队列（qdisc），通过 Netlink 和设备查询 `ioctl(fd, SIOCGIFTXQLEN, &ifr)` 报告发送队列长度为零，队列类型为 `noqueue`，不伪造统计计数 |
 | **`RTM_GETADDR`（22）** | 仅全量 Dump（非 Dump 返回 `NLMSG_ERROR(-EOPNOTSUPP)`）<br/>接受 `AF_UNSPEC`、`AF_INET`、`AF_INET6` | **IPv4**：单接口地址、掩码前缀长度、接口标签与非回环广播地址<br/>**IPv6**：最多 5 槽（槽 0 为回环/链路本地地址，槽 1~4 为 2 个静态与 2 个无状态自动配置 SLAAC 地址），导出真实前缀、标志（`tentative`/`dadfailed`/`deprecated`；动态地址不标 `PERMANENT`）及 `IFA_CACHEINFO`（首选/有效寿命与创建/更新时间戳） |
 | **`RTM_GETROUTE`（26）** | 全量 Dump（`UNSPEC`/`INET`/`INET6`）+ **IPv4 点查询（`ip route get`）** | **IPv4**：直连子网、本机地址、默认网关和主表中的显式路由<br/>**IPv6**：链路本地与静态地址、直连前缀、默认网关，以及从路由通告学到的前缀和默认路由器 |
 | **`RTM_NEWLINK`、`RTM_DELLINK`、`RTM_SETLINK`** | 创建和删除 veth，配置接口属性 | 从任一端删除时同时删除配对接口。接口两端可以放在不同命名空间，目标通过进程标识或命名空间文件描述符指定 |
 | **`RTM_NEWADDR`、`RTM_DELADDR`** | IPv4 接口地址 | 设置或删除接口的主 IPv4 地址及子网前缀 |
-| **`RTM_NEWROUTE`、`RTM_DELROUTE`** | IPv4 主表中的单路径路由 | 配置目的前缀、出接口或下一跳及路由度量。每个网络命名空间最多保存 16 条显式路由 |
+| **`RTM_NEWROUTE`、`RTM_DELROUTE`** | IPv4 主表中的单路径路由 | 配置目的前缀、出接口或下一跳及路由度量。每个网络命名空间内置 16 条显式路由的位置，加入第 17 条时扩展到 128 条。删除最后一条时归还扩展表 |
 
 > 仅自动配置（A-only）而未标记在链（On-link）的 IPv6 SLAAC 地址只导出 `local /128` 路由，不虚构直连 `/64` 路由；处于试探态（`tentative`）或地址冲突（`dadfailed`）的 IPv6 地址不生成可用路由。
 
@@ -76,7 +76,7 @@ sequenceDiagram
 
 1. **查询快照**。在协议域内一次复制套接字所属命名空间的接口和相应路由。连续查询可以共用快照，同一数据报内发生管理操作后重新采样。接口快照上限为 16 个。回复队列只保存编码结果。
 2. **显式上限、绝不静默截断**：单次请求上限 **`4096 B`**（超限返回 `-EMSGSIZE`），单次编码工作区上限 **`ROUTE_RESPONSE_MAX = 16384 B`**（接口数或回复超出上限直接返回 `-ENOBUFS`，绝不输出残缺却看似成功的 Dump）。
-3. **精确计费与原子交付**：编码完成后，内核立刻将实际生成的 `out.used` 字节拷贝到精确大小的 `socket_packet` 中并释放临时 16 KiB 工作区，随后按真实包体积向 `socket->record_memory` 计费（受 `socket->rx_limit` 约束，且与 POSIX MQ 通知配额独立）。一次发送产生的全部回复消息（含 `MULTI` 与 `DONE`）以单个数据报原子入队，避免多进程并发共享同一套接字时消息交错；关闭套接字时逐包按实际大小归还配额。
+3. **精确计费与原子交付**：单条短管理请求用 128 字节的局部缓冲区编码确认消息，查询和复合请求按需分配回复工作区。编码完成后，内核按实际回复长度分配 `socket_packet`，复制内容并归还工作区，随后按真实包体积向 `socket->record_memory` 计费（受 `socket->rx_limit` 约束，且与 POSIX MQ 通知配额独立）。一次发送产生的全部回复消息（含 `MULTI` 与 `DONE`）以单个数据报原子入队，避免多进程并发共享同一套接字时消息交错；关闭套接字时逐包按实际大小归还配额。
 
 ---
 

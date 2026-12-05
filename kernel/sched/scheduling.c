@@ -1292,7 +1292,11 @@ static uint64_t event_deadline_locked(struct kernel_cpu *cpu,uint64_t deadline)
 #if BOAROS_MAX_CPUS > 1
     if (!cpu->logical_id)
 #endif
+    {
+        event=signal_real_timer_deadline();
+        if (event && (!deadline || event<deadline)) deadline=event;
         event=kernel_timer_fd_deadline();
+    }
     if (event && (!deadline || event<deadline)) deadline=event;
     event=kernel_posix_timer_deadline();
     if(event&&(!deadline||event<deadline))deadline=event;
