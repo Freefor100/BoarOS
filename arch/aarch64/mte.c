@@ -5,6 +5,9 @@
 #include <kernel/page.h>
 #include <kernel/task_state.h>
 
+_Static_assert(AARCH64_MTE_TAGS_PER_PAGE * AARCH64_MTE_GRANULE == BOAROS_PAGE_SIZE,
+               "allocation tags per base page");
+
 int aarch64_cpu_has_mte_storage(void)
 {
     uint64_t pfr1;
@@ -41,6 +44,47 @@ void aarch64_mte_copy_tags(uint64_t destination, uint64_t source, uint64_t size)
             : "=&r"(tags) : "r"(from + offset), "r"(to + offset) : "memory");
     }
     __asm__ volatile("dsb ishst" ::: "memory");
+}
+
+void aarch64_mte_transfer_tags(void *address, unsigned char *tags, size_t count, int writing)
+{
+    unsigned char *granule = address;
+    if (writing) {
+        for (size_t i = 0; i < count; ++i, granule += AARCH64_MTE_GRANULE) {
+            uint64_t tag = (uint64_t)(tags[i] & 15U) << 56;
+            __asm__ volatile(".arch_extension memtag\n\tstg %0, [%1]"
+                :: "r"(tag), "r"(granule) : "memory");
+        }
+        __asm__ volatile("dsb ishst" ::: "memory");
+    } else {
+        for (size_t i = 0; i < count; ++i, granule += AARCH64_MTE_GRANULE) {
+            uint64_t tagged;
+            __asm__ volatile(".arch_extension memtag\n\tldg %0, [%1]"
+                : "=r"(tagged) : "r"(granule) : "memory");
+            tags[i] = (tagged >> 56) & 15U;
+        }
+    }
+}
+
+int aarch64_mte_pack_page(const void *address, uint64_t *tags)
+{
+    uint64_t step = tag_block_size();
+    const unsigned char *page = address;
+    uint64_t nonzero = 0;
+    /* LDGM places tags according to their offsets in a 256-byte group,
+     * even on CPUs that transfer a smaller block per instruction. */
+    for (size_t offset = 0; offset < BOAROS_PAGE_SIZE; offset += 256) {
+        uint64_t packed = 0;
+        for (size_t part = 0; part < 256; part += step) {
+            uint64_t block;
+            __asm__ volatile(".arch_extension memtag\n\tldgm %0, [%1]"
+                : "=r"(block) : "r"(page + offset + part) : "memory");
+            packed |= block;
+        }
+        *tags++ = packed;
+        nonzero |= packed;
+    }
+    return nonzero != 0;
 }
 
 enum { GCR_RRND = 1U << 16, GCR_EXCLUDE_ALL = 0xffff };

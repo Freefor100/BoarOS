@@ -27,6 +27,9 @@
 #include <kernel/vfs.h>
 #include <kernel/tmpfs.h>
 #include <arch/elf.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#endif
 #if defined(__riscv)
 #include <arch/riscv/direct_map.h>
 #endif
@@ -2904,9 +2907,9 @@ static __attribute__((always_inline)) inline void register_user_pin(const struct
 enum { PIN_WRITE_NO_FILE_ALIAS = 2 };
 
 /* PTE、resident索引与权限许可由同一短读资格固定；实际页acquire不能移出。 */
-static __attribute__((always_inline)) inline enum kernel_mm_status pin_mapping(const struct kernel_mm *mm,
+static __attribute__((always_inline)) inline enum kernel_mm_status pin_mapping_required(const struct kernel_mm *mm,
     struct kernel_mm_record *record, uint64_t address, uint32_t access,
-    struct kernel_mm_user_pin *pin, int cache_write, int force)
+    struct kernel_mm_user_pin *pin, int cache_write, int force, uint32_t required)
 {
     struct kernel_mm_mapping mapping;
     void *pointer;
@@ -2915,6 +2918,7 @@ static __attribute__((always_inline)) inline enum kernel_mm_status pin_mapping(c
         struct kernel_vma vma;
         if (!record->vmas || kernel_vma_set_lookup(record->vmas,address,&vma))
             return KERNEL_MM_STATUS_NOT_MAPPED;
+        if ((vma.permissions & required) != required) return KERNEL_MM_STATUS_PAGE_ACCESS;
         if (!remote_access_allowed(&vma,access,1)) return KERNEL_MM_STATUS_ACCESS;
         status=remote_lookup_record(record,address,&mapping);
         if (!status && access == KERNEL_MM_WRITE) {
@@ -2946,6 +2950,13 @@ static __attribute__((always_inline)) inline enum kernel_mm_status pin_mapping(c
     }
     register_user_pin(mm,record,physical,mapping.order,pointer,access,pin);
     return KERNEL_MM_STATUS_OK;
+}
+
+static inline enum kernel_mm_status pin_mapping(const struct kernel_mm *mm,
+    struct kernel_mm_record *record, uint64_t address, uint32_t access,
+    struct kernel_mm_user_pin *pin, int cache_write, int force)
+{
+    return pin_mapping_required(mm, record, address, access, pin, cache_write, force, 0);
 }
 
 /* The publishing private fault already validated its VMA and PTE under raw.
@@ -9848,6 +9859,64 @@ void kernel_mm_core_remote_end(struct kernel_mm *mm)
     if (!old || (old&MM_CORE_ACTIVE)) __builtin_trap();
 }
 
+static enum kernel_mm_status pin_forced_remote(struct kernel_mm *mm, uint64_t address,
+    uint32_t access, struct kernel_mm_user_pin *pin, struct mm_operation *operation, uint32_t required)
+{
+    for (;;) {
+        enum kernel_mm_status status = resolve_user_fault(mm, address, access, 1, NULL,
+                                                         KERNEL_USERFAULT_INTERNAL);
+        if (status) return status;
+        status = mm_operation_begin(mm, operation);
+        if (status) return status;
+        {
+            KERNEL_RAW_READ_SCOPE(raw, &operation->record->metadata);
+            if (pin_admission_closed(operation->record)) status = KERNEL_MM_STATUS_CONFLICT;
+            else status = pin_mapping_required(mm, operation->record, address, access, pin,
+                                               access == KERNEL_MM_WRITE, 1, required);
+        }
+        if (!status) return status;
+        mm_operation_end(operation);
+        if (status != KERNEL_MM_STATUS_ACCESS && status != KERNEL_MM_STATUS_NOT_MAPPED &&
+            status != KERNEL_MM_STATUS_CONFLICT) return status;
+    }
+}
+
+#if defined(BOAROS_ARCH_AARCH64)
+int kernel_mm_remote_mte_tags(struct kernel_mm *mm, uint64_t address, unsigned char *tags,
+                             size_t count, int writing)
+{
+    address = arch_mmu_untag_address(address);
+    size_t offset = address & BOAROS_PAGE_MASK;
+    if (address < BOAROS_PAGE_SIZE || address >= ARCH_MMU_USER_LIMIT ||
+        count > (BOAROS_PAGE_SIZE - offset) / AARCH64_MTE_GRANULE) return -KERNEL_EIO;
+    struct kernel_mm_user_pin pin = {0};
+    struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0};
+    if (pin_forced_remote(mm, address, writing ? KERNEL_MM_WRITE : KERNEL_MM_READ,
+                          &pin, &operation, KERNEL_MM_MTE)) return -KERNEL_EIO;
+    int ready = aarch64_physical_mte_tags_ready(mm->allocator, pin.owner_address, pin.order);
+    if (ready && count) aarch64_mte_transfer_tags((unsigned char *)pin.page + offset, tags, count, writing);
+    kernel_mm_unpin_user_page(&pin);
+    return ready ? 0 : -KERNEL_EIO;
+}
+
+int kernel_mm_core_mte_tags(struct kernel_mm *mm, uint64_t address, uint64_t *tags)
+{
+    struct kernel_mm_user_pin pin = {0};
+    struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0};
+    if (mm_operation_begin(mm, &operation)) return 0;
+    {
+        KERNEL_RAW_READ_SCOPE(raw, &operation.record->metadata);
+        if (pin_admission_closed(operation.record) ||
+            pin_mapping_required(mm, operation.record, address, KERNEL_MM_READ, &pin, 0, 1,
+                                 KERNEL_MM_MTE)) return 0;
+    }
+    int nonzero = aarch64_physical_mte_tags_ready(mm->allocator, pin.owner_address, pin.order) &&
+                  aarch64_mte_pack_page(pin.page, tags);
+    kernel_mm_unpin_user_page(&pin);
+    return nonzero;
+}
+#endif
+
 /* Both debugger and process_vm use the existing fault and actual-page borrow.
  * No source pin survives into a destination fault; executable bytes are
  * published only after the data stores and before returning to userland. */
@@ -9867,25 +9936,13 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
         struct kernel_mm_user_pin pin={0};
         struct mm_operation operation __attribute__((cleanup(mm_operation_end)))={0};
         enum kernel_mm_status status;
-        for (;;) {
-            if (force) {
-                status=resolve_user_fault(mm,current,access,1,NULL,KERNEL_USERFAULT_INTERNAL);
-                if (status) break;
-                status=mm_operation_begin(mm,&operation);
-                if (status) break;
-                {
-                    KERNEL_RAW_READ_SCOPE(raw,&operation.record->metadata);
-                    if (pin_admission_closed(operation.record)) status=KERNEL_MM_STATUS_CONFLICT;
-                    else status=pin_mapping(mm,operation.record,current,access,&pin,writing,1);
-                }
-            } else status=kernel_mm_pin_user_page(mm,current,access,&pin);
-            if (!status) break;
-            mm_operation_end(&operation);
-            if (status!=KERNEL_MM_STATUS_ACCESS && status!=KERNEL_MM_STATUS_NOT_MAPPED &&
-                status!=KERNEL_MM_STATUS_CONFLICT) break;
-            status=resolve_user_fault(mm,current,access,force,NULL,KERNEL_USERFAULT_INTERNAL);
-            if (status) break;
-        }
+        if (force) status = pin_forced_remote(mm, current, access, &pin, &operation, 0);
+        else do {
+            status = kernel_mm_pin_user_page(mm, current, access, &pin);
+            if (status != KERNEL_MM_STATUS_ACCESS && status != KERNEL_MM_STATUS_NOT_MAPPED &&
+                status != KERNEL_MM_STATUS_CONFLICT) break;
+            status = resolve_user_fault(mm, current, access, 0, NULL, KERNEL_USERFAULT_INTERNAL);
+        } while (!status);
         if (status) return status==KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EFAULT;
         unsigned char *page=(unsigned char *)pin.page+(current & BOAROS_PAGE_MASK);
         if (writing) {

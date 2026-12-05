@@ -3,6 +3,7 @@
 #include <arch/elf.h>
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/mte.h>
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
@@ -343,6 +344,55 @@ static uint64_t core_map_size(struct kernel_mm *mm,struct kernel_mm_proc_map *ma
     return 0;
 }
 
+#if defined(BOAROS_ARCH_AARCH64)
+static int core_write_mte_headers(struct kernel_vfs_file *file, uint64_t *offset, uint64_t next,
+                                  const struct kernel_mm_proc_map *maps, uint32_t count, uint64_t limit)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct kernel_mm_proc_map *map = &maps[i];
+        if (!(map->permissions & KERNEL_MM_MTE)) continue;
+        uint64_t bytes = (map->dump_size / BOAROS_PAGE_SIZE) * AARCH64_MTE_PACKED_PAGE;
+        struct kernel_elf64_program_header header = {
+            .type = AARCH64_PT_MEMTAG_MTE, .offset = next, .virtual_address = map->start,
+            .file_size = bytes, .memory_size = map->end - map->start,
+        };
+        if (bytes > UINT64_MAX - next || !core_write(file, offset, &header, sizeof(header), limit))
+            return 0;
+        next += bytes;
+    }
+    return 1;
+}
+
+static int core_write_mte_pages(struct kernel_vfs_file *file, uint64_t *offset, struct kernel_mm *mm,
+                                const struct kernel_mm_proc_map *maps, uint32_t count,
+                                uint64_t *scratch, uint64_t limit)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct kernel_mm_proc_map *map = &maps[i];
+        if (!(map->permissions & KERNEL_MM_MTE)) continue;
+        uint64_t end = map->start + map->dump_size;
+        for (uint64_t address = map->start; address < end;) {
+            uint64_t pages = (end - address) / BOAROS_PAGE_SIZE;
+            if (pages > BOAROS_PAGE_SIZE / AARCH64_MTE_PACKED_PAGE)
+                pages = BOAROS_PAGE_SIZE / AARCH64_MTE_PACKED_PAGE;
+            if (*offset > limit) return 0;
+            uint64_t available = (limit - *offset) / AARCH64_MTE_PACKED_PAGE;
+            if (pages > available) pages = available;
+            if (!pages) return 0;
+            size_t bytes = pages * AARCH64_MTE_PACKED_PAGE;
+            memset(scratch, 0, bytes);
+            int nonzero = 0;
+            for (size_t page = 0; page < pages; ++page, address += BOAROS_PAGE_SIZE)
+                nonzero |= kernel_mm_core_mte_tags(mm, address,
+                    scratch + page * (AARCH64_MTE_PACKED_PAGE / sizeof(*scratch)));
+            if (!nonzero) *offset += bytes;
+            else if (!core_write(file, offset, scratch, bytes, limit)) return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
 int process_core_dump(struct kernel_task *task,unsigned signal)
 {
     struct kernel_rlimit64 core, fsize;
@@ -366,15 +416,27 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
     if (!remote_locked || kernel_mm_proc_maps_snapshot(&task->mm,heap,&maps,&count)) goto out;
     if (count>=65534 || kernel_task_io_buffer_acquire(&scratch,task->mm.allocator)) goto out;
     unsigned filter=kernel_mm_coredump_filter_get(&task->mm);
+    uint32_t phnum = count + 1;
+#if defined(BOAROS_ARCH_AARCH64)
+    unsigned tagged_maps = 0;
+    int mte = (aarch64_user_hwcap2() & AARCH64_HWCAP2_MTE) != 0;
+#endif
     for (uint32_t i=0;i<count;i++) {
         maps[i].dump_size=core_map_size(&task->mm,&maps[i],filter);
         if (maps[i].dump_size==UINT64_MAX) goto out;
+#if defined(BOAROS_ARCH_AARCH64)
+        if (mte && (maps[i].permissions & KERNEL_MM_MTE)) ++tagged_maps;
+#endif
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    phnum += tagged_maps;
+#endif
+    if (phnum >= UINT16_MAX) goto out;
     size_t notesize=core_total_notes_size(session);
     struct core_header header={.ident={0x7f,'E','L','F',2,1,1},.type=4,
         .machine=ARCH_ELF_MACHINE,.version=1,.phoff=64,.ehsize=64,
-        .phentsize=56,.phnum=(uint16_t)(count+1)};
-    uint64_t noteoff=64+(uint64_t)(count+1)*56;
+        .phentsize=56,.phnum=(uint16_t)phnum};
+    uint64_t noteoff=64+(uint64_t)phnum*56;
     uint64_t dataoff=(noteoff+notesize+BOAROS_PAGE_SIZE-1)&~(uint64_t)(BOAROS_PAGE_SIZE-1);
     if (dataoff>limit) goto out;
     paths=kernel_fs_context_snapshot(&task->fs);
@@ -407,6 +469,9 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
         if (!core_write(&file,&offset,&ph,sizeof(ph),limit)) goto out;
         next+=bytes;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (tagged_maps && !core_write_mte_headers(&file, &offset, next, maps, count, limit)) goto out;
+#endif
     if (!core_write_notes(&file, &offset, session, limit)) goto out;
     dumped=1;offset=dataoff;
     for (uint32_t i=0;i<count;i++) {
@@ -432,6 +497,10 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
             else if (!core_write(&file,&offset,scratch.data,BOAROS_PAGE_SIZE,limit)) goto out;
         }
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (tagged_maps && !core_write_mte_pages(&file, &offset, &task->mm, maps, count, scratch.data, limit))
+        goto out;
+#endif
 out:
     kernel_fs_paths_release(&paths);
     if (opened) {

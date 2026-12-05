@@ -5,3 +5,5 @@ mte.async-fault-and-combined-mode
 mte.sync-native-user-copy
 mte.sticky-mapping-cow-and-refault
 mte.backing-and-shared-tags
+mte.ptrace-allocation-tags
+mte.core-allocation-tags

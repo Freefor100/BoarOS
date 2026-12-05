@@ -857,11 +857,16 @@ void aarch64_physical_prepare_mte_tags(struct physical_page_allocator *a, uint64
     replace_page_state_bits(page, PAGE_STATE_MTE_MASK, PAGE_STATE_MTE_READY);
 }
 
+int aarch64_physical_mte_tags_ready(struct physical_page_allocator *a, uint64_t physical, unsigned order)
+{
+    const struct physical_page_metadata *page = allocated_tag_metadata(a, physical, order);
+    return (__atomic_load_n(&page->cache_state, __ATOMIC_ACQUIRE) & PAGE_STATE_MTE_READY) != 0;
+}
+
 int aarch64_physical_copy_mte_tags(struct physical_page_allocator *a, uint64_t destination,
                                    uint64_t source, unsigned order)
 {
-    struct physical_page_metadata *original = allocated_tag_metadata(a, source, order);
-    if (!(__atomic_load_n(&original->cache_state, __ATOMIC_ACQUIRE) & PAGE_STATE_MTE_READY)) return 0;
+    if (!aarch64_physical_mte_tags_ready(a, source, order)) return 0;
     KERNEL_IRQ_SCOPE(irq);
     struct physical_page_metadata *copy = allocated_tag_metadata(a, destination, order);
     if (!begin_tag_preparation(copy)) __builtin_trap();

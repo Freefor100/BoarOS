@@ -1,6 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
 #elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
 #endif
@@ -572,6 +573,15 @@ static int64_t syscall_info(struct kernel_task *caller,struct kernel_task *t,uin
     return error?error:(int64_t)actual;
 }
 
+int kernel_ptrace_memory_allowed(struct kernel_task *target)
+{
+    /* The stopped-access owner excludes resumption and MM replacement.
+     * Revalidate dumpability using the credentials captured at attach. */
+    KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+    return kernel_exec_security_dumpable(target->exec_security) == 1 ||
+           kernel_credentials_capable(target->ptrace->credentials, KERNEL_CAP_SYS_PTRACE);
+}
+
 static int64_t stopped_request(struct kernel_task *caller,struct kernel_task *t,
     uint64_t request,uint64_t addr,uint64_t data)
 {
@@ -614,16 +624,14 @@ static int64_t stopped_request(struct kernel_task *caller,struct kernel_task *t,
         int result=arch_ptrace_user(t,addr,&word,&s->original_arg,request==POKEUSER);
         return result || request==POKEUSER ? result : copy_word_range(caller,&word,data,8,0);
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    case AARCH64_PTRACE_PEEKMTETAGS: case AARCH64_PTRACE_POKEMTETAGS:
+        return aarch64_mte_ptrace(caller, t, addr, data, request == AARCH64_PTRACE_POKEMTETAGS);
+#endif
     case PEEKTEXT: case PEEKDATA: case POKETEXT: case POKEDATA: {
         int writing=request==POKETEXT || request==POKEDATA;
         size_t copied=0;
-        /* The attach credentials must still authorize access after exec.
-         * A stopped-access owner excludes resumption and MM replacement. */
-        {
-            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            if (kernel_exec_security_dumpable(t->exec_security)!=1 &&
-                !kernel_credentials_capable(s->credentials,KERNEL_CAP_SYS_PTRACE)) return -KERNEL_EIO;
-        }
+        if (!kernel_ptrace_memory_allowed(t)) return -KERNEL_EIO;
         int err=kernel_mm_remote_transfer(&t->mm,addr,&word,8,writing,1,&copied);
         if (err || copied!=8) return -KERNEL_EIO;
         return writing?0:copy_word_range(caller,&word,data,8,0);

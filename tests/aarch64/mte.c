@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <asm/hwcap.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -8,10 +9,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -30,6 +34,13 @@
 #endif
 #ifndef SA_EXPOSE_TAGBITS
 #define SA_EXPOSE_TAGBITS 0x800
+#endif
+#ifndef PTRACE_PEEKMTETAGS
+#define PTRACE_PEEKMTETAGS 33
+#define PTRACE_POKEMTETAGS 34
+#endif
+#ifndef PT_AARCH64_MEMTAG_MTE
+#define PT_AARCH64_MEMTAG_MTE 0x70000002U
 #endif
 
 static unsigned records;
@@ -232,6 +243,132 @@ static void check_backings(void)
     record("backing-and-shared-tags", 1);
 }
 
+static void check_ptrace(int available)
+{
+    const int rw = PROT_READ | PROT_WRITE;
+    unsigned char *mapping = mmap(NULL, 3 * page, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapping != MAP_FAILED);
+    if (available) {
+        CHECK(mprotect(mapping, 2 * page, rw | PROT_MTE) == 0);
+        set_tag(mapping + page - 16, 3);
+        set_tag(mapping + page, 12);
+        set_tag(mapping + 2 * page - 16, 5);
+        CHECK(mprotect(mapping, page, PROT_READ) == 0);
+    }
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0 && raise(SIGSTOP) == 0);
+        if (available) {
+            CHECK(get_tag(mapping + page - 16) == 7 && get_tag(mapping + page) == 13);
+            CHECK(get_tag(mapping + 2 * page - 16) == 9);
+            CHECK(munmap(mapping, 3 * page) == 0);
+        }
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+    unsigned char tags[3] = {0};
+    struct iovec iov = {tags, sizeof(tags)};
+    if (available) {
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping + page - 9, &iov) == 0);
+        CHECK(iov.iov_len == 3 && tags[0] == 3 && tags[1] == 12 && tags[2] == 0);
+        tags[0] = 0xf7;
+        tags[1] = 0x8d;
+        iov.iov_len = 2;
+        CHECK(ptrace(PTRACE_POKEMTETAGS, child, mapping + page - 9, &iov) == 0 && iov.iov_len == 2);
+        tags[0] = 0;
+        tags[1] = 0xff;
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping + 2 * page - 16, &iov) == 0);
+        CHECK(iov.iov_len == 1 && tags[0] == 5 && tags[1] == 0xff);
+        iov.iov_len = 2;
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping + 2 * page, &iov) == -1 && errno == EIO &&
+              iov.iov_len == 2);
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, (void *)16, &iov) == -1 && errno == EIO);
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping, (void *)16) == -1 && errno == EFAULT);
+        iov.iov_len = 0;
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping, &iov) == -1 && errno == EFAULT);
+        unsigned char *buffer = mmap(NULL, 2 * page, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(buffer != MAP_FAILED && mprotect(buffer + page, page, PROT_NONE) == 0);
+        iov = (struct iovec){buffer + page - 1, 2};
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping + page - 16, &iov) == 0);
+        CHECK(iov.iov_len == 1 && buffer[page - 1] == 7);
+        iov = (struct iovec){buffer + page, 1};
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping, &iov) == -1 && errno == EFAULT);
+        CHECK(ptrace(PTRACE_POKEMTETAGS, child, mapping, &iov) == -1 && errno == EFAULT);
+        CHECK(ptrace(PTRACE_POKEMTETAGS, child, mapping + 2 * page, &iov) == -1 && errno == EIO);
+        buffer[page - 1] = 9;
+        iov = (struct iovec){buffer + page - 1, 2};
+        CHECK(ptrace(PTRACE_POKEMTETAGS, child, mapping + 2 * page - 16, &iov) == 0 && iov.iov_len == 1);
+        CHECK(munmap(buffer, 2 * page) == 0);
+        CHECK(get_tag(mapping + page - 16) == 3 && get_tag(mapping + page) == 12 &&
+              get_tag(mapping + 2 * page - 16) == 5);
+    } else {
+        CHECK(ptrace(PTRACE_PEEKMTETAGS, child, mapping, &iov) == -1 && errno == EIO);
+        CHECK(ptrace(PTRACE_POKEMTETAGS, child, mapping, &iov) == -1 && errno == EIO);
+    }
+    CHECK(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(munmap(mapping, 3 * page) == 0);
+    record("ptrace-allocation-tags", available);
+}
+
+static void check_core(int available)
+{
+    unsigned char *mapping = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE | PROT_MTE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapping != MAP_FAILED);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        const struct rlimit limit = {.rlim_cur = 16U << 20, .rlim_max = 16U << 20};
+        CHECK(setrlimit(RLIMIT_CORE, &limit) == 0);
+        CHECK(madvise(mapping + 3 * page, page, MADV_DONTDUMP) == 0);
+        if (available) {
+            set_tag(mapping, 5);
+            set_tag(mapping + 16, 10);
+            set_tag(mapping + 256, 12);
+            set_tag(mapping + page - 16, 3);
+            set_tag(mapping + page, 8);
+            set_tag(mapping + 3 * page, 7);
+        } else *mapping = 1;
+        CHECK(raise(SIGTRAP) == 0);
+        _exit(1);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+          WTERMSIG(status) == SIGTRAP && WCOREDUMP(status));
+    int fd = open("/core", O_RDONLY);
+    Elf64_Ehdr elf;
+    CHECK(fd >= 0 && pread(fd, &elf, sizeof(elf), 0) == sizeof(elf) && elf.e_type == ET_CORE &&
+          elf.e_machine == EM_AARCH64 && elf.e_phentsize == sizeof(Elf64_Phdr));
+    unsigned found = 0;
+    Elf64_Phdr load_segment = {0};
+    for (unsigned i = 0; i < elf.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        CHECK(pread(fd, &ph, sizeof(ph), elf.e_phoff + i * sizeof(ph)) == sizeof(ph));
+        if (ph.p_type == PT_LOAD && ph.p_vaddr == (uintptr_t)mapping) load_segment = ph;
+        if (ph.p_type != PT_AARCH64_MEMTAG_MTE) continue;
+        CHECK(available && ph.p_flags == 0 && ph.p_paddr == 0 && ph.p_align == 0);
+        if (ph.p_vaddr == (uintptr_t)mapping) {
+            unsigned char bytes[384];
+            const unsigned char expected[384] = {[0] = 0xa5, [8] = 12, [127] = 0x30, [128] = 8};
+            CHECK(ph.p_memsz == 3 * page && ph.p_filesz == sizeof(bytes) &&
+                  load_segment.p_memsz == ph.p_memsz && load_segment.p_filesz == ph.p_filesz * 32 &&
+                  ph.p_offset >= load_segment.p_offset + load_segment.p_filesz);
+            CHECK(pread(fd, bytes, sizeof(bytes), ph.p_offset) == sizeof(bytes));
+            CHECK(memcmp(bytes, expected, sizeof(bytes)) == 0);
+            found |= 1;
+        } else if (ph.p_vaddr == (uintptr_t)mapping + 3 * page) {
+            CHECK(ph.p_memsz == page && ph.p_filesz == 0);
+            found |= 2;
+        } else CHECK(0);
+    }
+    CHECK(found == (available ? 3U : 0U));
+    CHECK(close(fd) == 0 && unlink("/core") == 0 && munmap(mapping, 4 * page) == 0);
+    record("core-allocation-tags", available);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && argv[1][0] == 'a') {
@@ -262,6 +399,8 @@ int main(int argc, char **argv)
         record("backing-and-shared-tags", 0);
     }
     CHECK(munmap(mapping, page) == 0);
+    check_ptrace(available);
+    check_core(available);
     printf("ABI END %u\n", records);
     sync();
     CHECK(reboot(RB_POWER_OFF) == 0);

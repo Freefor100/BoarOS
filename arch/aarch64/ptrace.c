@@ -1,5 +1,6 @@
 #include "../../kernel/sched/ptrace_internal.h"
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/mte.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
 #include <kernel/errno.h>
@@ -119,6 +120,58 @@ int aarch64_tagged_addr_ptrace(struct kernel_task *caller, struct kernel_task *t
     address += sizeof(iov.base);
     uint64_t remaining = sizeof(iov.length);
     return write_ptrace_piece(&caller->mm, &address, &remaining, &iov.length, sizeof(iov.length));
+}
+
+int aarch64_mte_ptrace(struct kernel_task *caller, struct kernel_task *target,
+                      uint64_t address, uint64_t iovec, int writing)
+{
+    if (!(aarch64_user_hwcap2() & AARCH64_HWCAP2_MTE)) return -KERNEL_EIO;
+    struct { uint64_t base, length; } iov;
+    if (read_ptrace_bytes(&caller->mm, iovec, &iov, sizeof(iov))) return -KERNEL_EFAULT;
+    if (!kernel_ptrace_memory_allowed(target)) return -KERNEL_EPERM;
+    if (!iov.length || kernel_user_range_check(iov.base, iov.length)) return -KERNEL_EFAULT;
+
+    address &= ~(uint64_t)(AARCH64_MTE_GRANULE - 1);
+    size_t transferred = 0;
+    unsigned char tags[AARCH64_MTE_TAGS_PER_PAGE];
+    while (transferred < iov.length) {
+        size_t chunk = (BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK)) / AARCH64_MTE_GRANULE;
+        if (chunk > iov.length - transferred) chunk = iov.length - transferred;
+        size_t copied = 0;
+        if (writing) {
+            uint64_t source = iov.base + transferred;
+            copied = kernel_copy_from_user_nofault(&caller->mm, tags, source, chunk);
+            if (copied != chunk) {
+                /* Match target-first errors before resolving a tracer fault,
+                 * then return its pin so the two MM operations cannot nest. */
+                int error = kernel_mm_remote_mte_tags(&target->mm, address, NULL, 0, 1);
+                if (error) {
+                    if (!transferred) return error;
+                    break;
+                }
+                size_t extra = 0;
+                (void)kernel_copy_from_user(&caller->mm, tags + copied, source + copied,
+                                            chunk - copied, &extra);
+                copied += extra;
+                if (!copied) break;
+            }
+        }
+        int error = kernel_mm_remote_mte_tags(&target->mm, address, tags,
+                                             writing ? copied : chunk, writing);
+        if (error) {
+            if (!transferred) return error;
+            break;
+        }
+        if (!writing)
+            (void)kernel_copy_to_user(&caller->mm, iov.base + transferred, tags, chunk, &copied);
+        transferred += copied;
+        if (copied != chunk) break;
+        address += chunk * AARCH64_MTE_GRANULE;
+    }
+    if (!transferred) return -KERNEL_EFAULT;
+    iovec += sizeof(iov.base);
+    uint64_t remaining = sizeof(transferred);
+    return write_ptrace_piece(&caller->mm, &iovec, &remaining, &transferred, sizeof(transferred));
 }
 
 static int transfer_pauth_keys(struct kernel_mm *mm, struct aarch64_pauth_state *state,

@@ -210,6 +210,13 @@ unsigned kernel_mm_copy_to_missing_anon_pages(struct kernel_mm *, uint64_t first
  * COW without changing VMA/PTE permissions. Errors retain the true prefix. */
 int kernel_mm_remote_transfer(struct kernel_mm *, uint64_t address, void *buffer,
     size_t length, int writing, int force, size_t *copied);
+#if defined(BOAROS_ARCH_AARCH64)
+/* One base page of a stopped target. A zero count validates the location. */
+int kernel_mm_remote_mte_tags(struct kernel_mm *, uint64_t address, unsigned char *tags,
+                             size_t count, int writing);
+/* The core writer owns a frozen MM. Missing or uninitialized pages have zero tags. */
+int kernel_mm_core_mte_tags(struct kernel_mm *, uint64_t address, uint64_t *tags);
+#endif
 
 /* Fatal-exit caller has stopped every MM user. Fail rather than overlap an
  * existing remote writer; subsequent ptrace/process_vm writes are rejected. */
