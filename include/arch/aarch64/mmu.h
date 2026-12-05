@@ -1,6 +1,9 @@
 #ifndef BOAROS_ARCH_AARCH64_MMU_H
 #define BOAROS_ARCH_AARCH64_MMU_H
 
+#define AARCH64_VA_BITS 39
+
+#ifndef __ASSEMBLER__
 #include <kernel/mm_leaf.h>
 #include <kernel/mm_prepare.h>
 #include <kernel/mm_retire.h>
@@ -12,7 +15,6 @@ struct dtb_boot_info;
 struct physical_page_allocator;
 struct kernel_raw_rwlock;
 
-#define AARCH64_VA_BITS 39U
 #define AARCH64_USER_TOP (UINT64_C(1) << AARCH64_VA_BITS)
 #define AARCH64_DIRECT_BASE (~(AARCH64_USER_TOP - 1U))
 #define AARCH64_KERNEL_STACK_WINDOW_BASE UINT64_C(0xffffffffc0000000)
@@ -229,4 +231,5 @@ uint64_t arch_mmu_current_context(void);
 enum arch_mmu_status arch_mmu_switch_context(uint64_t root);
 void aarch64_user_sync_code(void *, size_t);
 
+#endif /* !__ASSEMBLER__ */
 #endif

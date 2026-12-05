@@ -78,8 +78,7 @@ static inline int local_user_mm(const struct kernel_mm *mm)
 static enum kernel_uaccess_status resolve_copy_fault(struct kernel_mm *mm,
     uint64_t address,uint32_t access,uintptr_t cause)
 {
-    /* Access faults cannot be repaired by republishing an already valid PTE. */
-    if (cause!=13 && cause!=15) return KERNEL_UACCESS_STATUS_FAULT;
+    if (!arch_uaccess_fault_retryable(cause)) return KERNEL_UACCESS_STATUS_FAULT;
     return access_status(kernel_mm_resolve_user_fault(mm,address,access));
 }
 
@@ -275,7 +274,7 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
 #if ARCH_UACCESS_NATIVE
     if (local_user_mm(mm)) {
         kernel_uaccess_write_cursor_finish(cursor);
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 && defined(__riscv)
         /* Whole-page copies can alternate between two translations at the
          * same index. QEMU's direct-mapped table uses at least six index bits. */
         const uint64_t index_mask=63U*BOAROS_PAGE_SIZE;

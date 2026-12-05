@@ -14,4 +14,9 @@ void riscv_copy_page(void *,const void *);
 /* A successful string keeps the terminating NUL in remaining. */
 struct riscv_uaccess_result riscv_copy_string_from_user(char *,const char *,size_t);
 int riscv_uaccess_fault(struct riscv_trap_frame *);
+
+static inline int riscv_uaccess_fault_retryable(uintptr_t cause)
+{
+    return cause == 13 || cause == 15; /* Load or store page fault. */
+}
 #endif

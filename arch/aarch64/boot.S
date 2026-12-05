@@ -121,6 +121,7 @@ _start:
     isb
     mrs     x2, sctlr_el1
     bic     x2, x2, #(1 << 19)      // The temporary RAM block is writable
+    bic     x2, x2, #(1 << 1)       // Allow unaligned accesses to Normal memory
     orr     x2, x2, #1              // M
     orr     x2, x2, #(1 << 2)       // C
     orr     x2, x2, #(1 << 12)      // I
@@ -210,12 +211,14 @@ aarch64_secondary_entry:
     b       \target
     .balign 128
 .endm
-    .rept 2
-        exception_vector .Lboot_exception
-        exception_vector .Lirq
-        exception_vector .Lboot_exception
-        exception_vector .Lboot_exception
-    .endr
+    exception_vector .Lboot_exception
+    exception_vector .Lirq
+    exception_vector .Lboot_exception
+    exception_vector .Lboot_exception
+    exception_vector aarch64_kernel_sync
+    exception_vector .Lirq
+    exception_vector .Lboot_exception
+    exception_vector .Lboot_exception
     exception_vector aarch64_user_sync
     exception_vector aarch64_user_irq
     exception_vector .Lboot_exception

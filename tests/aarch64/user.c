@@ -1,5 +1,6 @@
 #include <arch/mmu.h>
 #include <arch/aarch64/switch.h>
+#include <arch/aarch64/uaccess.h>
 #include <arch/aarch64/user.h>
 #include <arch/context.h>
 #include <arch/elf.h>
@@ -851,6 +852,56 @@ static int check_tlbi_range(struct physical_page_allocator *allocator)
         physical_page_available(allocator) == pages;
 }
 
+static int check_native_user_copy(struct physical_page_allocator *allocator)
+{
+    const uint64_t address = 0x40000, end = address + BOAROS_PAGE_SIZE;
+    const unsigned prefixes[] = {1, 7, 8, 16, 24, 25, 32};
+    struct arch_mmu_user_space space = {0};
+    uint64_t pages = physical_page_available(allocator);
+    uint64_t previous = arch_mmu_current_context();
+    if (!aarch64_user_space_create(allocator, &space)) return 0;
+    unsigned char *page = map_zeroed_page(&space, address, ARCH_MMU_READ | ARCH_MMU_WRITE);
+    if (!page || arch_mmu_switch_context(test_context(&space))) return 0;
+    unsigned char *limit = page + BOAROS_PAGE_SIZE;
+    _Alignas(8) unsigned char storage[48];
+    unsigned char *buffer = storage + 1; /* Unaligned kernel operand. */
+
+    for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        unsigned prefix = prefixes[i];
+        void *user = (void *)(uintptr_t)(end - prefix);
+        memset(limit - 40, 0x12, 40);
+        memset(buffer, 0x34, 40);
+        struct aarch64_uaccess_result result = aarch64_copy_from_user(buffer, user, 40);
+        if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != 40 - prefix)
+            return 0;
+        for (unsigned j = 0; j < 40; ++j)
+            if (buffer[j] != (j < prefix ? 0x12 : 0x34)) return 0;
+
+        memset(buffer, 0x56, 40);
+        result = aarch64_copy_to_user(user, buffer, 40);
+        if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != 40 - prefix)
+            return 0;
+        for (unsigned j = 0; j < 40; ++j)
+            if ((limit - 40)[j] != (j < 40 - prefix ? 0x12 : 0x56)) return 0;
+    }
+
+    memset(limit - 24, 'x', 24);
+    const char *string = (const char *)(uintptr_t)(end - 24);
+    struct aarch64_uaccess_result result = aarch64_copy_string_from_user((char *)buffer, string, 40);
+    if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != 16 ||
+        memcmp(buffer, limit - 24, 24)) return 0;
+    limit[-1] = 0;
+    result = aarch64_copy_string_from_user((char *)buffer, string, 40);
+    if (result.cause || result.remaining != 17 || memcmp(buffer, limit - 24, 24)) return 0;
+
+    if (arch_mmu_user_protect_resident_page(&space, address, ARCH_MMU_READ)) return 0;
+    arch_mmu_flush_space_address(&space, address);
+    result = aarch64_copy_to_user((void *)(uintptr_t)address, buffer, 8);
+    if ((result.cause & 0x3fU) != 15 || result.remaining != 8) return 0;
+    return !arch_mmu_switch_context(previous) && !arch_mmu_user_space_destroy(&space) &&
+        physical_page_available(allocator) == pages;
+}
+
 static int prepare_worker(struct user_test *test, struct physical_page_allocator *allocator,
                           const struct kernel_elf64_image *image, struct arch_switch_context *boot,
                           unsigned seed, unsigned slot)
@@ -907,7 +958,8 @@ int aarch64_test_user(struct physical_page_allocator *allocator)
     if (kernel_read_source_from_memory(aarch64_test_elf_start, size, &source) ||
         kernel_elf64_open(&source, &image) || image.header.machine != ARCH_ELF_MACHINE ||
         image.header.type != KERNEL_ELF64_TYPE_EXECUTABLE) return 0;
-    if (!check_asid_reuse(allocator) || !check_sparse_retirement(allocator) || !check_tlbi_range(allocator))
+    if (!check_asid_reuse(allocator) || !check_sparse_retirement(allocator) || !check_tlbi_range(allocator) ||
+        !check_native_user_copy(allocator))
         return 0;
 
     struct user_test first = {0}, second = {0};

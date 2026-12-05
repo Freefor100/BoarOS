@@ -26,7 +26,7 @@ AARCH64_SOURCES := arch/aarch64/main.c arch/aarch64/mmu.c arch/aarch64/context.c
     platform/aarch64_uart.c \
     kernel/dtb.c kernel/boot_memory.c kernel/physical_page.c $(CPU_C_SOURCES) lib/string.c
 AARCH64_OBJECTS := $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SOURCES:.c=.o) arch/aarch64/boot.o \
-    arch/aarch64/user.o arch/aarch64/context_switch.o)
+    arch/aarch64/user.o arch/aarch64/context_switch.o arch/aarch64/user_copy.o)
 ifneq ($(AARCH64_CPUS),1)
 ifneq ($(filter 1,$(AARCH64_USER_TEST) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
 $(error The AArch64 user, scheduler and block probes require AARCH64_CPUS=1)
