@@ -42,7 +42,9 @@ void kernel_namespace_put(struct kernel_namespace *ns)
     if (!old) __builtin_trap();
     if (old!=1) return;
     if (!ns->destroy) __builtin_trap(); /* Initial namespaces retain a boot owner. */
+    struct kernel_namespace *owner = ns->user_owner;
     ns->destroy(ns);
+    kernel_namespace_put(owner);
 }
 
 static void namespace_file_release(void *instance)

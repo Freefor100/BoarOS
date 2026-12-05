@@ -75,6 +75,8 @@ struct kernel_namespace *kernel_task_ipc_namespace(void){return &ipc;}
 int kernel_procfs_ipc_file(const struct kernel_vfs_file *f){(void)f;return 1;}
 int kernel_procfs_shm_limits_open(const struct kernel_vfs_file *f, struct kernel_shm_limits **owner)
 { (void)f; assert(!*owner); return 0; }
+int kernel_procfs_user_map_open(const struct kernel_vfs_file *f, struct kernel_namespace **owner)
+{ (void)f; assert(!*owner); return 0; }
 void kernel_ipc_shm_limits_put(struct kernel_shm_limits *limits) { assert(!limits); }
 int kernel_procfs_kpageflags_file(const struct kernel_vfs_file *f){(void)f;return 0;}
 int kernel_procfs_pagemap_open(const struct kernel_vfs_file *f, struct kernel_heap *heap,

@@ -4,6 +4,7 @@
 #include <kernel/task.h>
 #include <kernel/task_state.h>
 #include <kernel/credentials.h>
+#include <kernel/namespace.h>
 #include <kernel/uaccess.h>
 
 #include <stddef.h>
@@ -133,7 +134,7 @@ enum kernel_syscall_status syscall_handle_capset(struct kernel_task *caller,
     struct kernel_credentials *candidate=kernel_credentials_clone(caller->files.heap,old);
     if(!candidate){decoded->value=-KERNEL_ENOMEM;return KERNEL_SYSCALL_STATUS_OK;}
     decoded->value=-KERNEL_EPERM;
-    if((!kernel_credentials_capable(old,KERNEL_CAP_SETPCAP)&&(inheritable&~(old->inheritable|old->permitted)))||
+    if((!kernel_userns_capable(old,old->user_namespace,KERNEL_CAP_SETPCAP)&&(inheritable&~(old->inheritable|old->permitted)))||
        (inheritable&~(old->inheritable|old->bounding))||
        (permitted&~old->permitted)||(effective&~permitted)){
         kernel_credentials_put(candidate);return KERNEL_SYSCALL_STATUS_OK;

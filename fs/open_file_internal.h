@@ -81,6 +81,7 @@ struct kernel_open_file_description {
     const struct kernel_credentials *credentials;
     struct kernel_namespace *ipc_proc_namespace; /* /proc/sysvipc discovery owner from open. */
     struct kernel_shm_limits *proc_shm_limits;
+    struct kernel_namespace *proc_user_map;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     uint64_t read_end,readahead_cookie,readahead_end; /* Last field is a page boundary. */
     uint64_t positioned_read_header;

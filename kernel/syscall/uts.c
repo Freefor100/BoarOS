@@ -1,6 +1,7 @@
 #include "private.h"
 
 #include <kernel/credentials.h>
+#include <kernel/namespace.h>
 #include <kernel/errno.h>
 #include <kernel/task.h>
 #include <kernel/uaccess.h>
@@ -58,7 +59,8 @@ enum kernel_syscall_status syscall_handle_uts(
     }
     if (request->number != 161U && request->number != 162U)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    if (!kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_SYS_ADMIN)) {
+    if (!kernel_userns_capable(kernel_credentials_current(),
+        kernel_task_uts_namespace()->user_owner, KERNEL_CAP_SYS_ADMIN)) {
         decoded->value = -KERNEL_EPERM;
         return KERNEL_SYSCALL_STATUS_OK;
     }

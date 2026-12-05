@@ -381,6 +381,12 @@ const struct kernel_credentials *kernel_credentials_current(void)
 {
     return &model_credentials;
 }
+uint32_t kernel_credentials_visible_id(const struct kernel_credentials *cred,uint32_t id,int group)
+{ (void)cred; (void)group; return id; }
+const struct kernel_credentials *kernel_open_file_credentials(const struct kernel_open_file_description *file)
+{ (void)file; return &model_credentials; }
+uint64_t kernel_open_file_pseudo_identity(const struct kernel_open_file_description *file)
+{ return (uintptr_t)file; }
 /* The host boundary has one published process identity and one UID account.
  * Ancillary snapshots borrow them with the same reference ownership as tasks. */
 int kernel_task_identity_get(int32_t pid,struct kernel_pid **owner)

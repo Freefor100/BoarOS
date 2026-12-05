@@ -1,4 +1,5 @@
 #include <kernel/credentials.h>
+#include <kernel/namespace.h>
 #include <kernel/pidfd.h>
 #include <kernel/ptrace.h>
 #include <arch/task.h>
@@ -1412,7 +1413,7 @@ int kernel_signal_permitted_locked(struct kernel_task *caller,struct kernel_task
     const struct kernel_credentials *from=kernel_credentials_task_locked(caller),
         *to=kernel_credentials_task_locked(target);
     if(from->uid==to->uid || from->uid==to->suid || from->euid==to->uid || from->euid==to->suid ||
-        kernel_credentials_capable(from,KERNEL_CAP_KILL))return 1;
+        kernel_userns_capable(from,to->user_namespace,KERNEL_CAP_KILL))return 1;
     return sig==SIGNAL_CONTINUE &&
         process_identity(caller,KERNEL_PID_SID)==process_identity(target,KERNEL_PID_SID);
 }

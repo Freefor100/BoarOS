@@ -8,7 +8,7 @@
   - `AF_UNIX(1)`：`SOCK_STREAM(1)`、`DGRAM(2)`、`SEQPACKET(5)`（`protocol = 0` 或 `1`；支持路径/抽象名/自动绑定）。
   - `AF_INET(2)`：`STREAM`（TCP）、`DGRAM`（UDP）、`RAW(3)`（**仅支持 `IPPROTO_ICMP(1)`** 且需 `CAP_NET_RAW`）。
   - `AF_INET6(10)`：`STREAM`（TCP）、`DGRAM`（UDP）；**不支持 `AF_INET6` `SOCK_RAW`**。
-  - `AF_NETLINK(16)`：`RAW`/`DGRAM` 且 `protocol == 0`（**仅 `NETLINK_ROUTE`**，`bind` 多播组 `!= 0` 返 `-EOPNOTSUPP`）。
+  - `AF_NETLINK(16)`：`RAW`/`DGRAM`，协议为 `NETLINK_ROUTE(0)` 或 `NETLINK_SOCK_DIAG(4)`。后者提供 IPv4、IPv6 TCP 和 UDP 的批量诊断查询。`bind` 多播组 `!= 0` 返回 `-EOPNOTSUPP`。
   - `AF_PACKET(17)`：`RAW`/`DGRAM`（需 `CAP_NET_RAW`），支持 v3 捕获环与 `mmap`（`connect`/`listen`/`accept`/`getpeername`/`shutdown` 返 `-EOPNOTSUPP`）。
 - **传输标志（`msg_flags`）**：支持 `MSG_DONTWAIT(0x40)`、`MSG_NOSIGNAL(0x4000)`、`MSG_PEEK(0x2)`、`MSG_TRUNC(0x20)`、`MSG_CMSG_CLOEXEC(0x40000000)`、`MSG_CTRUNC(0x8)`、`MSG_MORE(0x8000)`（UDP/TCP/`SEQPACKET`/IPv4 RAW）、`MSG_EOR(0x80)`（`SEQPACKET` 与 `sendmmsg`）、`MSG_WAITALL(0x100)`（TCP/`SEQPACKET`/`NETLINK`）、`MSG_ERRQUEUE(0x2000)`（仅 IPv4 UDP）与 `MSG_WAITFORONE(0x10000)`（`recvmmsg`）；**不支持 `MSG_OOB(0x1)`**（TCP 接收返 `-EINVAL`/`-ENOTCONN`，其余协议返 `-EOPNOTSUPP`）。
 

@@ -1,4 +1,5 @@
 #include <kernel/credentials.h>
+#include <kernel/namespace.h>
 #include "private.h"
 
 #include <kernel/accounting.h>
@@ -104,6 +105,18 @@ enum kernel_syscall_status syscall_handle_chown(
     struct kernel_task *caller, const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded, int by_fd)
 {
+    const struct kernel_credentials *cred=kernel_credentials_current();
+    uint32_t uid=(uint32_t)request->arguments[by_fd?1:2],gid=(uint32_t)request->arguments[by_fd?2:3];
+    if (cred->user_namespace) {
+        uint32_t user=kernel_userns_id_down(cred->user_namespace,0,uid,1);
+        uint32_t group=kernel_userns_id_down(cred->user_namespace,1,gid,1);
+        if ((uid!=UINT32_MAX && user==UINT32_MAX)||(gid!=UINT32_MAX && group==UINT32_MAX)) {
+            decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
+            decoded->value=-KERNEL_EINVAL;
+            return KERNEL_SYSCALL_STATUS_OK;
+        }
+        uid=user;gid=group;
+    }
     struct kernel_files *files;
     enum kernel_task_status task_status = kernel_task_files_borrow(caller, &files);
     if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
@@ -114,8 +127,7 @@ enum kernel_syscall_status syscall_handle_chown(
     if (task_status != KERNEL_TASK_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     int64_t value;
     enum kernel_files_status status;
-    if (by_fd) status = kernel_files_fchown(files, (int32_t)request->arguments[0],
-            (uint32_t)request->arguments[1], (uint32_t)request->arguments[2], &value);
+    if (by_fd) status = kernel_files_fchown(files, (int32_t)request->arguments[0],uid,gid,&value);
     else {
         const struct kernel_fs_context *fs;
         struct kernel_mm *mm;
@@ -123,8 +135,7 @@ enum kernel_syscall_status syscall_handle_chown(
             kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         status = kernel_files_fchownat(files, fs, mm, (int32_t)request->arguments[0],
-            request->arguments[1], (uint32_t)request->arguments[2],
-            (uint32_t)request->arguments[3], (uint32_t)request->arguments[4], &value);
+            request->arguments[1], uid,gid,(uint32_t)request->arguments[4], &value);
     }
     if (status != KERNEL_FILES_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;

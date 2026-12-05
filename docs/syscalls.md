@@ -133,8 +133,8 @@
 | [`umount2`](syscalls/mounts.md#umount2) | 39，已接入 | 39，已接入 | 卸载指定挂载点，需 `CAP_SYS_ADMIN`；`flags` 支持 `MNT_DETACH(2)`、`MNT_EXPIRE(4)`、`UMOUNT_NOFOLLOW(8)`，单独传 `MNT_FORCE(1)`（未配 `MNT_EXPIRE`）返回 `-ENOTSUP`。 |
 | [`mount`](syscalls/mounts.md#mount) | 40，部分支持 | 40，部分支持 | 需 `CAP_SYS_ADMIN`；支持 `MS_BIND`、`MS_MOVE`、`MS_REMOUNT`、`MS_REC`、传播属性（`SHARED/SLAVE/PRIVATE/UNBINDABLE`）及 15 种内置文件系统（`ext4/3/2`、`vfat`、`tmpfs`、`devtmpfs`、`proc`、`sysfs`、`devpts`、`mqueue`、`bpf`、`tracefs`、`cgroup2`、`overlay`、`hugetlbfs`）；`MS_MANDLOCK`/`POSIXACL`/`LAZYTIME`/`I_VERSION` 返回 `-ENOTSUP`。 |
 | [`pivot_root`](syscalls/mounts.md#pivot_root) | 41，已接入 | 41，已接入 | 需 `CAP_SYS_ADMIN`；将当前命名空间根挂载移入 `put_old` 并切换 `new_root` 为新根。 |
-| [`unshare`](syscalls/mounts.md#unshare) | 97，部分支持 | 97，部分支持 | 脱离共享上下文并创建新命名空间（需 `CAP_SYS_ADMIN`）；支持 `CLONE_FS`、`CLONE_FILES`、`CLONE_SYSVSEM`、`CLONE_NEWNS`、`NEWUTS`、`NEWIPC`、`NEWPID`（配合仅 1 成员线程组的 `CLONE_THREAD`）、`NEWNET`；未实现 `CLONE_NEWUSER`/`NEWCGROUP`/`NEWTIME`（返回 `-EINVAL`）。 |
-| [`setns`](syscalls/mounts.md#setns) | 268，部分支持 | 268，部分支持 | 按 `/proc/<pid>/ns/*` 描述符或 `pidfd` 切换 `mnt`/`uts`/`ipc`/`pid`（影响后续子进程）/`net` 命名空间，需 `CAP_SYS_ADMIN`（切换 `mnt` 另需 `CAP_SYS_CHROOT`）；未实现 user/cgroup/time 命名空间。 |
+| [`unshare`](syscalls/mounts.md#unshare) | 97，部分支持 | 97，部分支持 | 脱离共享上下文或创建命名空间。用户命名空间通过 `CLONE_NEWUSER` 建立，其他命名空间的创建要求其所属用户命名空间中的 `CAP_SYS_ADMIN`。支持挂载、主机名、进程间通信、进程标识和网络命名空间。 |
+| [`setns`](syscalls/mounts.md#setns) | 268，部分支持 | 268，部分支持 | 按 `/proc/<pid>/ns/*` 描述符或进程描述符切换挂载、主机名、进程间通信、进程标识、网络和用户命名空间。能力检查使用目标用户命名空间。 |
 | [`open_tree`](syscalls/mounts.md#open_tree) | 428，部分支持 | 428，部分支持 | 打开挂载树或克隆为匿名/独立挂载命名空间树；支持 `OPEN_TREE_CLONE`、`OPEN_TREE_NAMESPACE`（`flags & 3` 需 `CAP_SYS_ADMIN`）、`OPEN_TREE_CLOEXEC` 及标准 `AT_*` 路径标志。 |
 | [`move_mount`](syscalls/mounts.md#move_mount) | 429，部分支持 | 429，部分支持 | 将现有或通过 `open_tree`/`fsmount` 创建的匿名挂载树移动挂接到目标目录，支持全部 `MOVE_MOUNT_*` 标志与 `MOVE_MOUNT_BENEATH`/`SET_GROUP`，需 `CAP_SYS_ADMIN`。 |
 | [`fsopen`](syscalls/mounts.md#fsopen) | 430，已接入 | 430，已接入 | 为支持的 `fs_name` 创建挂载配置上下文描述符（需 `CAP_SYS_ADMIN`），`flags` 支持 `0` 或 `FSOPEN_CLOEXEC`。 |
@@ -223,7 +223,7 @@
 | [`getpid`](syscalls/process.md#getpid) | 172，已接入 | 172，已接入 | 快路径查询调用线程所在线程组在活动 PID 命名空间内的 TGID。 |
 | [`getppid`](syscalls/process.md#getppid) | 173，已接入 | 173，已接入 | 快路径查询父进程在当前命名空间内可见的 TGID（跨界不可见返回 `0`）。 |
 | [`gettid`](syscalls/process.md#gettid) | 178，已接入 | 178，已接入 | 快路径查询调用线程自身在活动命名空间内的线程 ID。 |
-| [`clone`](syscalls/process.md#clone) | 220，部分支持 | 220，部分支持 | 创建线程或进程；支持线程模式、`FORK`/`VFORK` 进程模式及 `PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND`/已实现的命名空间；不支持 `CLONE_PARENT`/`NEWUSER`/`NEWCGROUP`/`NEWTIME`（RV64 与 LA64 第 4/5 槽位 `tls`/`ctid` 顺序互换）。 |
+| [`clone`](syscalls/process.md#clone) | 220，部分支持 | 220，部分支持 | 创建线程或进程；支持线程模式、`FORK`/`VFORK` 进程模式及 `PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND`/已实现的命名空间；不支持 `CLONE_PARENT`/`NEWCGROUP`/`NEWTIME`（RV64 与 LA64 第 4/5 槽位 `tls`/`ctid` 顺序互换）。 |
 | [`execve`](syscalls/process.md#execve) | 221，已接入 | 221，已接入 | 加载 ELF64 可执行文件或 `#!` 解释器脚本（含动态链接器 `PT_INTERP`），处理 setuid/setgid、文件能力、`no_new_privs` 与参数栈上限 `RLIMIT_STACK`。 |
 | [`wait4`](syscalls/process.md#wait4) | 260，已接入 | 260，已接入 | 等待任意、同组、指定组或指定子进程结束/停止/恢复，返回状态字与可选 `struct rusage`；支持 `WNOHANG`/`WUNTRACED`/`WCONTINUED`/`__WNOTHREAD`/`__WALL`/`__WCLONE`。 |
 | [`prlimit64`](syscalls/process.md#prlimit64) | 261，已接入 | 261，已接入 | 两架构通用原子读取/修改任意权限允许进程的 64 位资源限额（支持资源 `0..15`，`NOFILE` 上限 `1024`）。 |
@@ -233,7 +233,7 @@
 | [`execveat`](syscalls/process.md#execveat) | 281，已接入 | 281，已接入 | 按 `dirfd` 相对路径或 `fd` 本身执行新映像，支持 `AT_EMPTY_PATH` 与 `AT_SYMLINK_NOFOLLOW`；继承 `O_CLOEXEC` 或路径模式检查规则。 |
 | [`pidfd_send_signal`](syscalls/process.md#pidfd_send_signal) | 424，已接入 | 424，已接入 | 通过 `pidfd`、`/proc/<pid>` 目录描述符或 `PIDFD_SELF_THREAD`/`PIDFD_SELF_THREAD_GROUP` 发送信号及 `siginfo_t`；支持 `PIDFD_SIGNAL_THREAD`/`THREAD_GROUP`/`PIDGP` 范围标志。 |
 | [`pidfd_open`](syscalls/process.md#pidfd_open) | 434，已接入 | 434，已接入 | 打开目标任务描述符（带 `FD_CLOEXEC`），`flags` 支持 `PIDFD_THREAD`（目标可为非主线程）与 `PIDFD_NONBLOCK`。 |
-| [`clone3`](syscalls/process.md#clone3) | 435，部分支持 | 435，部分支持 | 通过可扩展 `struct clone_args` 与尾零检查创建任务，另支持 `set_tid` 多层 PID 注入与 `CLONE_INTO_CGROUP`；同样不支持 `CLONE_PARENT`/`NEWUSER`/`NEWCGROUP`/`NEWTIME`。 |
+| [`clone3`](syscalls/process.md#clone3) | 435，部分支持 | 435，部分支持 | 通过可扩展 `struct clone_args` 与尾零检查创建任务，另支持 `set_tid` 多层 PID 注入与 `CLONE_INTO_CGROUP`；同样不支持 `CLONE_PARENT`/`NEWCGROUP`/`NEWTIME`。 |
 | [`pidfd_getfd`](syscalls/process.md#pidfd_getfd) | 438，已接入 | 438，已接入 | 经 Ptrace 权限校验后从 `pidfd` 指向进程复制目标 `targetfd` 至当前进程描述符表并置 `FD_CLOEXEC`（`flags` 必须为 `0`）。 |
 
 ---
@@ -342,7 +342,7 @@
 
 | 系统调用 | RISC-V | LoongArch | 支持范围与核心语义 |
 | :--- | :--- | :--- | :--- |
-| [`socket`](syscalls/network.md#socket) | 198，部分支持 | 198，部分支持 | 创建套接字（支持 `SOCK_NONBLOCK`/`SOCK_CLOEXEC`）；地址族支持 `AF_UNIX`（流/报/顺序包）、`AF_INET`（TCP/UDP/ICMP RAW）、`AF_INET6`（TCP/UDP）、`AF_NETLINK`（仅 `NETLINK_ROUTE`）与 `AF_PACKET`（需 `CAP_NET_RAW`）。 |
+| [`socket`](syscalls/network.md#socket) | 198，部分支持 | 198，部分支持 | 创建套接字（支持 `SOCK_NONBLOCK`/`SOCK_CLOEXEC`）；地址族支持 `AF_UNIX`（流/报/顺序包）、`AF_INET`（TCP/UDP/ICMP RAW）、`AF_INET6`（TCP/UDP）、`AF_NETLINK`（`NETLINK_ROUTE` 与 `NETLINK_SOCK_DIAG`）与 `AF_PACKET`（需 `CAP_NET_RAW`）。 |
 | [`socketpair`](syscalls/network.md#socketpair) | 199，部分支持 | 199，部分支持 | 创建已互联的匿名双向套接字对写入 `sv[2]`；仅支持 `AF_UNIX` 下的 `SOCK_STREAM`、`SOCK_DGRAM` 与 `SOCK_SEQPACKET`，其余合法地址族按 Linux 语义返 `-EOPNOTSUPP`。 |
 | [`bind`](syscalls/network.md#bind) | 200，已接入 | 200，已接入 | 为套接字绑定地址：`AF_UNIX`（路径、抽象名与 2 字节自动绑定）、`AF_INET`/`AF_INET6`、`AF_NETLINK`（单播 PID）及 `AF_PACKET`（网卡索引与协议）。 |
 | [`listen`](syscalls/network.md#listen) | 201，已接入 | 201，已接入 | 将流/顺序包套接字置入被动监听状态并设定连接队列上限（`AF_UNIX` 截断为 `4096`，lwIP TCP 截断为 `255`）。 |

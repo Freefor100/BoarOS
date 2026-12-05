@@ -365,7 +365,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
 }
 #endif
 
-static uint64_t next_socket_proc_identity = 1U;
+static uint32_t next_socket_proc_identity = 1U;
 
 /* Linux anon_inode_getfile users share one inode across descriptor kinds.
  * Sockets, pipes and pidfs/mqueue objects each have their own real inode. */
@@ -443,6 +443,8 @@ static int initialize_generated_path(struct kernel_open_file_description *file, 
         file->kind = KERNEL_OPEN_FILE_KIND_GENERATED;
         int error = kernel_procfs_shm_limits_open(&file->file, &file->proc_shm_limits);
         if (error || file->proc_shm_limits) return error;
+        error = kernel_procfs_user_map_open(&file->file, &file->proc_user_map);
+        if (error || file->proc_user_map) return error;
         if (kernel_procfs_kpageflags_file(&file->file))
             file->proc_page_stream = KERNEL_PROC_PAGE_STREAM_FLAGS;
         else {
@@ -943,12 +945,11 @@ enum kernel_open_file_status kernel_open_file_create_socket(
     file->file.mode = KERNEL_VFS_S_IFSOCK | UINT32_C(0000777);
     file->open_flags = flags;
     file->socket = socket;
-    if (socket) kernel_socket_attach_file(socket, file);
-    uintptr_t irq = arch_interrupt_save();
-    if (!next_socket_proc_identity) __builtin_trap();
-    file->proc_identity = next_socket_proc_identity++;
-    arch_interrupt_restore(irq);
+    do {
+        file->proc_identity = __atomic_fetch_add(&next_socket_proc_identity,1,__ATOMIC_RELAXED);
+    } while (!file->proc_identity);
     file->credentials = kernel_credentials_get(kernel_credentials_current());
+    if (socket) kernel_socket_attach_file(socket, file);
     *owner = file;
     return KERNEL_OPEN_FILE_STATUS_OK;
 }
@@ -1288,6 +1289,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
     if(file->ipc_proc_namespace)kernel_proc_view_release(file->ipc_proc_pid_view);
     kernel_namespace_put(file->ipc_proc_namespace);
     kernel_ipc_shm_limits_put(file->proc_shm_limits);
+    kernel_namespace_put(file->proc_user_map);
     if (file->proc_page_stream == KERNEL_PROC_PAGE_STREAM_PAGEMAP) {
         kernel_mm_pagemap_put(file->proc_pagemap);
         kernel_heap_release(file->heap, file->proc_pagemap);
@@ -1380,6 +1382,7 @@ uint64_t kernel_open_file_size(
 
 int kernel_open_file_control_permission(const struct kernel_open_file_description *file, int write)
 {
+    if (file->proc_user_map) return 0;
     if (file->proc_shm_limits) {
         uint64_t ignored;
         int result = kernel_ipc_shm_limit_read(file->proc_shm_limits, KERNEL_SHM_LIMIT_MAX, &ignored);
@@ -1391,7 +1394,9 @@ int kernel_open_file_control_permission(const struct kernel_open_file_descriptio
 int kernel_open_file_control(const struct kernel_open_file_description *file, int write,
     uint64_t *offset, char *buffer, size_t size, size_t *count)
 {
-    return kernel_vfs_file_control(&file->file, file->proc_shm_limits, write, offset, buffer, size, count);
+    struct kernel_userns_file user_map = {file->proc_user_map,file->credentials};
+    void *context=file->proc_user_map?(void *)&user_map:(void *)file->proc_shm_limits;
+    return kernel_vfs_file_control(&file->file, context, write, offset, buffer, size, count);
 }
 
 int kernel_open_file_generate(struct kernel_open_file_description *file)

@@ -950,8 +950,10 @@ enum kernel_exec_status kernel_execveat_prepare(
     if (path_result) return finish_prepare_failure(task,transaction,path_result,linux_result);
     transaction->exec_security=kernel_exec_security_create(transaction->heap,transaction->dumpable);
     if(!transaction->exec_security) return finish_prepare_failure(task,transaction,-KERNEL_ENOMEM,linux_result);
-    image_request.uid=transaction->credentials->uid; image_request.euid=transaction->credentials->euid;
-    image_request.gid=transaction->credentials->gid; image_request.egid=transaction->credentials->egid;
+    image_request.uid=kernel_credentials_visible_id(transaction->credentials,transaction->credentials->uid,0);
+    image_request.euid=kernel_credentials_visible_id(transaction->credentials,transaction->credentials->euid,0);
+    image_request.gid=kernel_credentials_visible_id(transaction->credentials,transaction->credentials->gid,1);
+    image_request.egid=kernel_credentials_visible_id(transaction->credentials,transaction->credentials->egid,1);
     image_request.secureexec=transaction->secureexec;
     transaction->personality = task->personality;
     /* Linux clears these flags when set-ID mode is honored, even when its ID

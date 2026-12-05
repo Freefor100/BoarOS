@@ -194,6 +194,8 @@ void kernel_socket_protocol_snapshot(uint64_t values[KERNEL_SOCKET_PROTOCOL_VALU
 #define KERNEL_SOCKET_AF_INET 2U
 #define KERNEL_SOCKET_AF_INET6 10U
 #define KERNEL_SOCKET_AF_NETLINK 16U
+#define KERNEL_SOCKET_NETLINK_ROUTE 0U
+#define KERNEL_SOCKET_NETLINK_SOCK_DIAG 4U
 #define KERNEL_SOCKET_AF_PACKET 17U
 struct netif;
 struct pbuf;

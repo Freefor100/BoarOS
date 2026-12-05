@@ -1472,7 +1472,7 @@ test-proc-maps-host:
 test-proc-index-host:
 	@mkdir -p build/host
 	@set -e; for shift in 12 14; do \
-	cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -DBOAROS_MAX_CPUS=2 -DBOAROS_LOCK_DEBUG=1 -ffunction-sections -fdata-sections -DBOAROS_PAGE_SHIFT=$$shift -Itests/host/sync -idirafter include tests/host/proc_index.c kernel/credentials.c kernel/sched/identity.c kernel/pid.c kernel/cpu.c kernel/raw_lock.c tests/host/sync/notifications.c -Wl,--gc-sections -o build/host/proc-index-$$shift; \
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -DBOAROS_MAX_CPUS=2 -DBOAROS_LOCK_DEBUG=1 -ffunction-sections -fdata-sections -DBOAROS_PAGE_SHIFT=$$shift -Itests/host/sync -idirafter include tests/host/proc_index.c kernel/credentials.c kernel/user_namespace.c kernel/sched/identity.c kernel/pid.c kernel/cpu.c kernel/raw_lock.c tests/host/sync/notifications.c -Wl,--gc-sections -o build/host/proc-index-$$shift; \
 	build/host/proc-index-$$shift; build/host/proc-index-$$shift snapshot; build/host/proc-index-$$shift remote-mm; build/host/proc-index-$$shift comm; done
 
 test-sched-concurrency-host:
@@ -1851,7 +1851,7 @@ test-pid-namespace-lifecycle-host:
 	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -DBOAROS_MAX_CPUS=4 \
 		-DBOAROS_PAGE_SHIFT=$$shift -ffunction-sections -fdata-sections \
 		-Itests/host/sync -idirafter include -fsanitize=address,undefined \
-		tests/host/pid-namespace-lifecycle.c kernel/sched/lifetime.c kernel/sched/identity.c kernel/sched/process.c kernel/pid.c kernel/namespace.c kernel/credentials.c kernel/uts.c kernel/ipc_namespace.c -DBOAROS_UTS_MACHINE=\"host\" \
+		tests/host/pid-namespace-lifecycle.c kernel/sched/lifetime.c kernel/sched/identity.c kernel/sched/process.c kernel/pid.c kernel/namespace.c kernel/user_namespace.c kernel/credentials.c kernel/uts.c kernel/ipc_namespace.c -DBOAROS_UTS_MACHINE=\"host\" \
 		kernel/cpu.c kernel/raw_lock.c tests/host/sync/notifications.c \
 		-Wl,--gc-sections -o build/host/pid-namespace-lifecycle-$$shift; \
 	build/host/pid-namespace-lifecycle-$$shift; done
