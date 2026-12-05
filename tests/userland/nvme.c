@@ -20,6 +20,13 @@
 #define SYS_RING_ENTER 426
 #endif
 
+#ifdef BOAR_NVME_QUEUE_TEST
+#include <sched.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#endif
+
 static unsigned char data[16384] __attribute__((aligned(16384)));
 static unsigned char result[16384] __attribute__((aligned(16384)));
 
@@ -134,6 +141,60 @@ static int check_commands(int block)
     puts("NVME URING PASS");
     return 0;
 }
+
+#ifdef BOAR_NVME_QUEUE_TEST
+static int queue_worker(unsigned cpu)
+{
+    cpu_set_t affinity;
+    CPU_ZERO(&affinity);
+    CPU_SET(cpu, &affinity);
+    CHECK(!sched_setaffinity(0, sizeof(affinity), &affinity));
+    unsigned running;
+    CHECK(!syscall(SYS_getcpu, &running, NULL, NULL) && running == cpu);
+    struct rings ring = {0};
+    CHECK(!ring_setup(&ring));
+    int fd = open("/dev/ng0n1", O_RDWR);
+    CHECK(fd >= 0);
+    for (unsigned block = 0; block < 64; ++block) {
+        unsigned char pattern = (unsigned char)(1 + 17 * cpu + 3 * block);
+        memset(data, pattern, 4096);
+        struct nvme_uring_cmd command = {
+            .opcode = 1, .nsid = 1, .cdw10 = 8192 + (cpu * 64 + block) * 8,
+            .cdw12 = 7, .data_len = 4096, .addr = (uintptr_t)data,
+        };
+        CHECK(!ring_command(&ring, fd, NVME_URING_CMD_IO, &command));
+        command.opcode = 2;
+        command.addr = (uintptr_t)result;
+        CHECK(!ring_command(&ring, fd, NVME_URING_CMD_IO, &command));
+        CHECK(!memcmp(data, result, 4096));
+    }
+    const struct nvme_uring_cmd flush = {.nsid = 1};
+    CHECK(!ring_command(&ring, fd, NVME_URING_CMD_IO, &flush));
+    CHECK(!close(fd) && !close(ring.fd));
+    printf("NVME QUEUE CPU %u PASS\n", cpu);
+    return 0;
+}
+
+static int check_cpu_queues(void)
+{
+    cpu_set_t affinity;
+    CHECK(!sched_getaffinity(0, sizeof(affinity), &affinity));
+    CHECK(!fflush(stdout));
+    unsigned count = 0;
+    for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &affinity)) continue;
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) exit(queue_worker(cpu));
+        ++count;
+    }
+    while (count--) {
+        int status;
+        CHECK(wait(&status) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    return 0;
+}
+#endif
 #endif
 
 int main(void)
@@ -179,6 +240,9 @@ int main(void)
     CHECK(!fsync(fd));
 #ifdef BOAR_NVME_URING_TEST
     CHECK(!check_commands(fd) && !fsync(fd));
+#endif
+#ifdef BOAR_NVME_QUEUE_TEST
+    CHECK(!check_cpu_queues());
 #endif
     CHECK(!close(fd));
 #endif

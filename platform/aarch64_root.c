@@ -411,8 +411,7 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     int smp = aarch64_smp_start(frequency, entry_level);
     if (smp) return 0x100 + smp;
 #endif
-    aarch64_virt_pci_init(info);
-    aarch64_its_configure(info, allocator);
+    aarch64_virt_pci_init(info, allocator);
     enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
         frequency, &root.block_irq);
     if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {

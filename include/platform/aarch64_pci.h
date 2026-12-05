@@ -4,9 +4,10 @@
 #include <stdint.h>
 
 struct dtb_boot_info;
+struct physical_page_allocator;
 struct pci_host;
 
-void aarch64_virt_pci_init(const struct dtb_boot_info *);
+void aarch64_virt_pci_init(const struct dtb_boot_info *, struct physical_page_allocator *);
 struct pci_host *aarch64_virt_pci_host(void);
 int aarch64_virt_pci_find_virtio(uint32_t id, unsigned first);
 uint64_t aarch64_virt_pci_interrupts(void);

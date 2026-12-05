@@ -20,8 +20,11 @@ parser.add_argument('--program', type=Path, required=True)
 parser.add_argument('--qemu')
 parser.add_argument('--pci-root', action='store_true', help='use AArch64 VirtIO PCI for the root disk')
 parser.add_argument('--gic-version', choices=(2, 3), type=int, default=2)
-parser.add_argument('--msix-cpu', type=int, help='require ITS interrupt delivery only on this CPU')
+parser.add_argument('--msix', action='store_true', help='require NVMe ITS interrupt delivery')
 parser.add_argument('--msi-off', action='store_true', help='disable MSI and require NVMe pin interrupt delivery')
+parser.add_argument('--max-io-queues', type=int, help='limit the emulated controller I/O queue pairs')
+parser.add_argument('--msix-vectors', type=int, help='limit the emulated controller MSI-X table')
+parser.add_argument('--queue-test', action='store_true', help='verify I/O and persistence from all guest CPUs')
 parser.add_argument('--uring', action='store_true')
 parser.add_argument('--fs-batch', action='store_true',
                     help='exercise cold reads and journal writeback on the NVMe namespace')
@@ -29,10 +32,14 @@ args = parser.parse_args()
 profile = PROFILES.get(args.arch)
 if args.pci_root and profile:
     parser.error('--pci-root is an AArch64 profile option')
-if (args.msix_cpu is not None or args.msi_off) and (profile or args.gic_version != 3):
+if (args.msix or args.msi_off) and (profile or args.gic_version != 3):
     parser.error('NVMe message interrupt checks require AArch64 GICv3')
-if args.msix_cpu is not None and (args.msi_off or not 0 <= args.msix_cpu < args.cpus):
-    parser.error('invalid MSI-X target CPU')
+if args.msix and args.msi_off:
+    parser.error('cannot require MSI-X with message interrupts disabled')
+if args.queue_test and (not args.msix or args.fs_batch):
+    parser.error('per-CPU queue checks require the raw MSI-X workload')
+if any(value is not None and value < 1 for value in (args.max_io_queues, args.msix_vectors)):
+    parser.error('controller limits must be positive')
 if args.msi_off and args.pci_root:
     parser.error('the pin interrupt check requires a non-PCI root disk')
 if profile:
@@ -65,21 +72,36 @@ else:
                '-nographic', '-no-reboot', '-global', 'virtio-mmio.force-legacy=off']
     block = ('virtio-blk-pci,drive=root,addr=7,disable-legacy=on' if args.pci_root else
              'virtio-blk-device,drive=root')
+nvme = 'nvme,drive=nv0,serial=boaros,addr=3'
+if args.max_io_queues is not None:
+    nvme += f',max_ioqpairs={args.max_io_queues}'
+if args.msix_vectors is not None:
+    nvme += f',msix_qsize={args.msix_vectors}'
 command += ['-net', 'none',
             '-drive', f'file={root},if=none,format=raw,id=root',
             '-device', block,
             '-drive', f'file={disk},if=none,format=raw,id=nv0',
-            '-device', 'nvme,drive=nv0,serial=boaros,addr=3']
+            '-device', nvme]
 if args.arch == 'riscv':
     command += ['-global', 'virtio-mmio.force-legacy=false']
+events = []
+if args.msix:
+    events.append('pci_nvme_create_cq')
+if args.queue_test:
+    events.append('pci_nvme_io_cmd')
 if args.fs_batch:
-    command += ['-trace', f'enable=pci_nvme_mmio_doorbell_sq,file={work / "doorbells.log"}']
+    events.append('pci_nvme_mmio_doorbell_sq')
+trace = work / 'queues.log'
+if events:
+    trace_events = work / 'trace-events'
+    trace_events.write_text('\n'.join(events) + '\n')
+    command += ['-trace', f'events={trace_events},file={trace}']
 log = work / 'guest.log'
 (work / 'command.txt').write_text('\n'.join(command) + '\n')
 harness.run_logged(command, log, timeout=45)
 output = log.read_text()
 root_success = (profile.root_success(output, 0) if profile else
-                aarch64_pci_root_success(output, args.cpus, require_pin_irq=args.msix_cpu is None))
+                aarch64_pci_root_success(output, args.cpus, require_pin_irq=not args.msix))
 if ('NVME ALL PASS' not in output or not root_success
         or (args.uring and 'NVME URING PASS' not in output)):
     raise RuntimeError(f'incomplete NVMe test or root cleanup: {log}')
@@ -87,21 +109,46 @@ if ('NVME ALL PASS' not in output or not root_success
 its = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.findall(
     r'AArch64 ITS BDF (0x[0-9a-f]+) event=(\d+) CPU (\d+) interrupts=(0x[0-9a-f]+)', output)
     if int(count, 16)}
-if args.msix_cpu is not None:
-    expected = {(0x18, 0): args.msix_cpu}
+if args.msix:
+    traces = trace.read_text()
+    queues = min(args.cpus, args.max_io_queues or args.cpus,
+                 max(1, args.msix_vectors - 1) if args.msix_vectors else args.cpus)
+    shared = args.msix_vectors == 1
+    created = {int(queue): int(vector) for queue, vector in re.findall(r'cqid=(\d+),.*vector=(\d+).*ien=1', traces)}
+    if created != {i: 0 if shared else i for i in range(1, queues + 1)}:
+        raise RuntimeError(f'wrong NVMe queue/vector assignment {created}: {trace}')
+    expected = {(0x18, 0): 0 if not shared or args.pci_root else 1 % args.cpus}
     if args.pci_root:
         expected[0x38, 0] = 1 % args.cpus
+    if not shared:
+        data_irqs = {(0x18, i): i - 1 for i in range(1, queues + 1)}
+        if not data_irqs.keys() & its.keys():
+            raise RuntimeError(f'no NVMe I/O message interrupts: {log}')
+        if args.queue_test:
+            expected.update(data_irqs)
+        else:
+            expected.update({route: cpu for route, cpu in data_irqs.items() if route in its})
     if its != expected:
         raise RuntimeError(f'expected PCI message interrupts {expected}, got {its}: {log}')
+    if args.queue_test:
+        workers = {int(cpu) for cpu in re.findall(r'^NVME QUEUE CPU (\d+) PASS$', output, re.M)}
+        activity = {int(queue) for queue in re.findall(r' sqid (\d+) opc ', traces)}
+        if workers != set(range(args.cpus)) or activity != set(created):
+            raise RuntimeError(f'missing per-CPU NVMe queue activity: {log}')
 if args.msi_off:
     pin = re.search(r'AArch64 PCI interrupts=(0x[0-9a-f]+)', output)
     if its or not pin or not int(pin.group(1), 16):
         raise RuntimeError(f'expected NVMe pin interrupts with MSI disabled: {log}')
 
 if args.fs_batch:
-    tails = [int(value) for value in re.findall(r'sqid 1 new_tail (\d+)', (work / 'doorbells.log').read_text())]
-    if not any((tail - previous) % 32 > 1 for previous, tail in zip([0] + tails, tails)):
-        raise RuntimeError(f'NVMe filesystem run never batched a submission: {work / "doorbells.log"}')
+    last_tail = {}
+    batched = False
+    for queue, tail in re.findall(r'sqid ([1-9]\d*) new_tail (\d+)', trace.read_text()):
+        tail = int(tail)
+        batched |= (tail - last_tail.get(queue, 0)) % 32 > 1
+        last_tail[queue] = tail
+    if not batched:
+        raise RuntimeError(f'NVMe filesystem run never batched a submission: {trace}')
     harness.run_logged(['e2fsck', '-fn', str(disk)], work / 'nvme-fsck.log', timeout=30)
 else:
     with disk.open('rb') as stream:
@@ -114,6 +161,13 @@ else:
             stream.seek(4096 * 512)
             if stream.read(1024) != b'\x2b' * 1024:
                 raise RuntimeError(f'wrong persisted command data: {disk}')
+        if args.queue_test:
+            stream.seek(4 * 1024 * 1024)
+            for cpu in range(args.cpus):
+                for block in range(64):
+                    expected = bytes([(1 + 17 * cpu + 3 * block) & 0xff]) * 4096
+                    if stream.read(4096) != expected:
+                        raise RuntimeError(f'wrong persisted data for CPU {cpu}, block {block}: {disk}')
 harness.run_logged(['e2fsck', '-fn', str(root)], work / 'fsck.log', timeout=30)
 root.unlink()
 disk.unlink()

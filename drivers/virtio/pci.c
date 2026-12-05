@@ -109,14 +109,13 @@ static int irq_register(void *context,uint32_t source,void (*handler)(void *),vo
     struct virtio_pci_transport *p = context;
     struct pci_host *host = p->function.host;
     if (source != p->irq || !handler || !owner || p->handler) return 0;
-    const struct pci_msix_request request = {
-        .handlers = {msix_queue_interrupt, msix_config_interrupt}, .owner = p,
-        .count = p->transport.device_id == VIRTIO_PCI_NET ? 2 : 1,
-        .boot_cpu = p->transport.device_id == VIRTIO_PCI_RNG,
+    const struct pci_msix_request requests[] = {
+        {msix_queue_interrupt, p, p->transport.device_id == VIRTIO_PCI_RNG ? 0 : PCI_MSIX_CPU_AUTO},
+        {msix_config_interrupt, p, PCI_MSIX_CPU_AUTO},
     };
     p->handler = handler;
     p->irq_owner = owner;
-    if (pci_msix_enable(&p->function, &p->msix, &request)) {
+    if (pci_msix_enable(&p->function, &p->msix, requests, p->transport.device_id == VIRTIO_PCI_NET ? 2 : 1)) {
         if (map_queue_vectors(p)) {
             host->write(host->context, p->function.bdf, 4, 2, (p->function.command | 0x406U) & ~1U);
             return 1;

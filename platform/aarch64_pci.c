@@ -113,7 +113,7 @@ static void unregister_interrupt(void *context, uint32_t source, void *owner)
     __builtin_trap();
 }
 
-void aarch64_virt_pci_init(const struct dtb_boot_info *info)
+void aarch64_virt_pci_init(const struct dtb_boot_info *info, struct physical_page_allocator *allocator)
 {
     if (!info->pci_ecam.size) return;
     ecam = info->pci_ecam;
@@ -121,9 +121,12 @@ void aarch64_virt_pci_init(const struct dtb_boot_info *info)
         .read = config_read, .write = config_write, .map = map_resource,
         .interrupt_source = interrupt_source, .register_irq = register_interrupt,
         .unregister_irq = unregister_interrupt,
-        .map_msi = aarch64_its_map, .unmap_msi = aarch64_its_unmap,
         .memory_base = info->pci_memory.base, .memory_size = info->pci_memory.size,
     };
+    if (aarch64_its_configure(info, allocator)) {
+        host.map_msi = aarch64_its_map;
+        host.unmap_msi = aarch64_its_unmap;
+    }
 }
 
 struct pci_host *aarch64_virt_pci_host(void)

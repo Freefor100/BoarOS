@@ -171,11 +171,11 @@ static void register_interrupts(struct kernel_igb_rx *rx)
 {
     const struct pci_function *function = &rx->function;
     struct pci_host *host = function->host;
-    const struct pci_msix_request request = {
-        .handlers = {[IGB_QUEUE_VECTOR] = queue_interrupt, [IGB_LINK_VECTOR] = link_interrupt},
-        .owner = rx, .count = 2,
+    const struct pci_msix_request requests[] = {
+        [IGB_QUEUE_VECTOR] = {queue_interrupt, rx, PCI_MSIX_CPU_AUTO},
+        [IGB_LINK_VECTOR] = {link_interrupt, rx, PCI_MSIX_CPU_AUTO},
     };
-    rx->irq = pci_msix_enable(function, &rx->msix, &request);
+    rx->irq = pci_msix_enable(function, &rx->msix, requests, 2);
     if (rx->irq) {
         unsigned queue = IGB_IVAR_VALID | IGB_QUEUE_VECTOR;
         write_register(rx, IGB_GPIE, IGB_GPIE_MSIX_MODE | IGB_GPIE_PBA | IGB_GPIE_NSICR);

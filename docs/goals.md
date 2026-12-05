@@ -35,7 +35,9 @@
 
 内核从设备树识别通用中断控制器（Generic Interrupt Controller，GIC）的版本和寄存器范围。第二版（GICv2）使用内存映射的处理器接口。第三版（GICv3）依据处理器亲和标识定位每核重分发器，使用处理器系统寄存器收发中断。两种控制器均接入每核虚拟定时器、调度与指令同步的跨核中断，以及串口、实时时钟、VirtIO 和外围组件互连（Peripheral Component Interconnect，PCI）设备中断。共享的传统引脚中断（INTx）由启动核处理。
 
-在 GICv3 配置下，如果设备树把 PCI 请求者标识映射到中断转换服务（Interrupt Translation Service，ITS），内核优先为 VirtIO PCI 设备、Intel 82576 网卡和非易失性存储器高速接口（NVM Express，NVMe）控制器启用扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）。VirtIO 磁盘和随机数设备各使用一个队列向量。VirtIO 和 Intel 82576 网卡的收发队列分别共用各自的一个向量，链路状态变化使用独立向量。Intel 82576 的零拷贝接收队列也使用该网卡的收发向量。NVMe 的管理队列和数据队列共用一个向量。磁盘和网卡从次级核开始在已上线的处理器间按设备轮流分配，同一设备的向量由同一个核处理。随机数设备的队列和工作线程由启动核处理。单核配置的设备统一使用启动核。
+在 GICv3 配置下，如果设备树把 PCI 请求者标识映射到中断转换服务（Interrupt Translation Service，ITS），内核优先为 VirtIO PCI 设备、Intel 82576 网卡和非易失性存储器高速接口（NVM Express，NVMe）控制器启用扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）。VirtIO 磁盘和随机数设备各使用一个队列向量。VirtIO 和 Intel 82576 网卡的收发队列分别共用各自的一个向量，链路状态变化使用独立向量。Intel 82576 的零拷贝接收队列也使用该网卡的收发向量。VirtIO 磁盘和网卡从次级核开始在已上线的处理器间按设备轮流分配，同一设备的向量由同一个核处理。随机数设备的队列和工作线程由启动核处理。单核配置的设备统一使用启动核。
+
+NVMe 驱动根据控制器的队列配额、向量数和在线处理器数建立最多八对数据提交与完成队列。管理完成队列使用向量 0，由启动核处理。每条数据完成队列使用自己的向量，由对应的处理器执行完成处理。驱动按提交请求时的执行核选择数据队列。在控制器只提供一个向量时，管理队列和一条数据队列共用它。传统引脚模式也使用一条数据队列。详细的使用范围见[原生 NVMe 块设备](modules/vfs-ext4.md#原生-nvme-块设备)。
 
 VirtIO 驱动配置队列和配置变化向量后读回确认，设备复位后重新配置这些向量。Intel 82576 发出消息后会自动清除对应的扩展中断原因，队列中断处理程序可直接唤醒工作线程。链路中断处理程序单独读取并清除链路变化原因。停止设备时，驱动屏蔽设备中断源并确认设备已停止访问内存。内核随后撤销消息映射，等待目标核完成已进入的中断处理，再归还向量和驱动资源。无 ITS 或设备无法配置所需向量时，驱动使用可用的传统引脚。
 
@@ -110,7 +112,7 @@ AArch64 的 PL011 串口支持 `termios2` 线路配置，伪终端和原版 Busy
 
 AArch64 将 PL031 比较中断接入实时时钟（Real-Time Clock，RTC）设备。`make test-rtc-aarch64` 验证闹钟、秒更新和设备释放，详见[时间子系统](modules/kernel-time.md)。
 
-AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripheral Component Interconnect Express，PCIe）VirtIO 磁盘启动。存在内存映射输入输出（Memory-Mapped I/O，MMIO）VirtIO 根盘时仍优先使用它，并登记附加的 PCIe 磁盘和分区。网卡支持 VirtIO 与 Intel 82576，随机数设备支持 VirtIO。`make test-pci-aarch64` 覆盖高、低配置窗口和共享引脚中断。`make test-aarch64-virtio-msix` 与 `make test-aarch64-igb-msix` 分别在 GICv3 的 1、2、4 核配置核对磁盘、网卡和随机数设备的消息中断及其执行核，并通过 QEMU 管理接口切换链路状态，验证网卡的独立通知。`make test-aarch64-igb-zcrx` 在双核上比对 QEMU 的直接内存访问（Direct Memory Access，DMA）记录和应用登记的物理页，核实第二接收队列把数据直接写入应用页，并验证接收取消、页面复用和关机回收。`make test-nvme-aarch64` 验证附加控制器的读写与持久化，`make test-aarch64-nvme-msix` 验证 NVMe 与 VirtIO 根盘各自的中断分配、持久化与关机回收，以及关闭消息中断后的引脚中断路径。`make test-fat32-user-aarch64` 验证附加磁盘的分区和文件系统。
+AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripheral Component Interconnect Express，PCIe）VirtIO 磁盘启动。存在内存映射输入输出（Memory-Mapped I/O，MMIO）VirtIO 根盘时仍优先使用它，并登记附加的 PCIe 磁盘和分区。网卡支持 VirtIO 与 Intel 82576，随机数设备支持 VirtIO。`make test-pci-aarch64` 覆盖高、低配置窗口和共享引脚中断。`make test-aarch64-virtio-msix` 与 `make test-aarch64-igb-msix` 分别在 GICv3 的 1、2、4 核配置核对磁盘、网卡和随机数设备的消息中断及其执行核，并通过 QEMU 管理接口切换链路状态，验证网卡的独立通知。`make test-aarch64-igb-zcrx` 在双核上比对 QEMU 的直接内存访问（Direct Memory Access，DMA）记录和应用登记的物理页，核实第二接收队列把数据直接写入应用页，并验证接收取消、页面复用和关机回收。`make test-nvme-aarch64` 验证附加控制器的读写与持久化。`make test-aarch64-nvme-msix` 在 1、2、4、8 核配置核对 NVMe 队列和中断的分配，验证数据持久化、关机回收、队列或向量受限及关闭消息中断时的行为。`make test-fat32-user-aarch64` 验证附加磁盘的分区和文件系统。
 
 更广的原版应用、设备和系统调用对照仍待扩大。
 

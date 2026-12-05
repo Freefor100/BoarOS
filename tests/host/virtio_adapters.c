@@ -1,6 +1,7 @@
 #include <kernel/virtio_mmio.h>
 #include <kernel/virtio_pci.h>
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 static _Alignas(16) unsigned char config[256],bar[16384];
@@ -34,10 +35,10 @@ static void cap(unsigned pos,unsigned next,unsigned type,unsigned offset,unsigne
 static unsigned active_msi;
 static bool reject_second_msi;
 static void msix_interrupt(void *owner) { assert(owner == bar); }
-static uint32_t map_msi(void *context, uint16_t bdf, unsigned event, bool boot_cpu,
+static uint32_t map_msi(void *context, uint16_t bdf, unsigned event, int cpu,
     void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
 {
-    assert(context == config && bdf == 8 && event < 2 && !boot_cpu);
+    assert(context == config && bdf == 8 && event < 2 && cpu == (event ? 2 : PCI_MSIX_CPU_AUTO));
     assert(handler == msix_interrupt && owner == bar && !(active_msi & (1U << event)));
     if (event == 1 && reject_second_msi) return 0;
     active_msi |= 1U << event;
@@ -67,14 +68,14 @@ static void test_msix(struct pci_host *host)
     const uint32_t original[] = {4, 5, 6, 1, 8, 9, 10, 1};
     memcpy(table, original, sizeof(original));
     struct pci_msix state = {0};
-    const struct pci_msix_request request = {
-        .handlers = {msix_interrupt, msix_interrupt}, .owner = bar, .count = 2,
+    const struct pci_msix_request requests[] = {
+        {msix_interrupt, bar, PCI_MSIX_CPU_AUTO}, {msix_interrupt, bar, 2},
     };
     reject_second_msi = true;
-    assert(!pci_msix_enable(&function, &state, &request) && !active_msi && !state.count);
+    assert(!pci_msix_enable(&function, &state, requests, 2) && !active_msi && !state.count);
     assert(cfg_read(config, 8, 0x42, 2) == 1 && !memcmp(table, original, sizeof(original)));
     reject_second_msi = false;
-    assert(pci_msix_enable(&function, &state, &request) == 80 && active_msi == 3 && state.count == 2);
+    assert(pci_msix_enable(&function, &state, requests, 2) == 80 && active_msi == 3 && state.count == 2);
     const uint32_t mapped[] = {0x34567890, 0x12, 32, 0, 0x34567890, 0x12, 33, 0};
     assert(cfg_read(config, 8, 0x42, 2) == 0x8001 && !memcmp(table, mapped, sizeof(mapped)));
     pci_msix_disable(&function, &state);

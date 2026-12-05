@@ -2,6 +2,7 @@
 #include <arch/bus.h>
 #include <arch/timer.h>
 #include <kernel/block.h>
+#include <kernel/cpu.h>
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
@@ -24,7 +25,8 @@ enum {
     NVME_CC = 0x14, NVME_CSTS = 0x1c, NVME_AQA = 0x24,
     NVME_ASQ = 0x28, NVME_ACQ = 0x30, NVME_DOORBELL = 0x1000,
     ADMIN_CREATE_SQ = 1, ADMIN_GET_LOG = 2, ADMIN_CREATE_CQ = 5,
-    ADMIN_IDENTIFY = 6, ADMIN_GET_FEATURE = 10,
+    ADMIN_IDENTIFY = 6, ADMIN_SET_FEATURE = 9, ADMIN_GET_FEATURE = 10,
+    NVME_FEATURE_QUEUES = 7, NVME_QUEUE_CONTIGUOUS = 1, NVME_CQ_INTERRUPT_ENABLE = 2,
     NVM_FLUSH = 0, NVM_WRITE = 1, NVM_READ = 2, NVM_COMPARE = 5,
     NVME_PAGE = 4096, NVME_DEPTH = 32, NVME_PRP_LIST = 256, NVME_BATCH = 8,
     NVME_MAX_BYTES = 128 * 1024, NVME_MAX_NAMESPACES = 64,
@@ -74,7 +76,10 @@ struct nvme_slot {
     enum nvme_slot_state state;
 };
 
+struct nvme_controller;
+
 struct nvme_queue {
+    struct nvme_controller *controller;
     struct nvme_dma submission, completion, prps;
     struct kernel_wait_queue available;
     struct nvme_slot slots[NVME_DEPTH];
@@ -82,7 +87,6 @@ struct nvme_queue {
     unsigned id, head, tail, depth, phase, in_use;
 };
 
-struct nvme_controller;
 struct nvme_namespace;
 
 struct nvme_target {
@@ -111,10 +115,10 @@ struct nvme_controller {
     struct pci_function function;
     struct kernel_raw_lock lock;
     volatile uint8_t *registers;
-    struct nvme_queue admin, io;
+    struct nvme_queue admin, *io;
     struct nvme_target target;
     uint64_t reset_ticks;
-    unsigned index;
+    unsigned index, io_count;
     uint32_t irq, stride, max_transfer, timebase;
     struct pci_msix msix;
     enum nvme_state state;
@@ -177,6 +181,7 @@ static int dma_resize(struct nvme_controller *c, struct nvme_dma *dma, unsigned 
 static int queue_init(struct nvme_controller *c, struct nvme_queue *q, unsigned id,
     unsigned depth)
 {
+    q->controller = c;
     q->id = id;
     q->depth = depth;
     q->phase = 1;
@@ -259,7 +264,7 @@ static void fail_locked(struct nvme_controller *c, enum nvme_state state)
 {
     c->state = state;
     fail_queue(&c->admin);
-    fail_queue(&c->io);
+    for (unsigned i = 0; i < c->io_count; ++i) fail_queue(&c->io[i]);
 }
 
 static void mask_pin_interrupt(struct nvme_controller *c)
@@ -268,15 +273,25 @@ static void mask_pin_interrupt(struct nvme_controller *c)
     if (!c->msix.count) reg_write(c, NVME_INTMS, UINT32_MAX);
 }
 
-static void interrupt(void *owner)
+static void service_interrupt(struct nvme_controller *c, struct nvme_queue *queue)
 {
-    struct nvme_controller *c = owner;
     KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
     if (c->state != NVME_READY) return;
-    if (!collect(c, &c->admin) || !collect(c, &c->io)) {
+    bool valid = queue ? collect(c, queue) :
+        collect(c, &c->admin) && (!c->io_count || collect(c, c->io));
+    if (!valid) {
         mask_pin_interrupt(c);
         fail_locked(c, NVME_DEAD);
     }
+}
+
+static void shared_interrupt(void *owner)
+{ service_interrupt(owner, NULL); }
+
+static void queue_interrupt(void *owner)
+{
+    struct nvme_queue *queue = owner;
+    service_interrupt(queue->controller, queue);
 }
 
 static int wait_ready(struct nvme_controller *c, bool ready)
@@ -467,18 +482,30 @@ static enum kernel_block_status block_status(int status)
     return KERNEL_BLOCK_STATUS_IO;
 }
 
+static struct nvme_queue *io_queue(struct nvme_controller *c)
+{
+#if BOAROS_MAX_CPUS > 1
+    if (c->io_count > 1) {
+        unsigned cpu = kernel_cpu_current()->logical_id;
+        return &c->io[cpu < c->io_count ? cpu : cpu % c->io_count];
+    }
+#endif
+    return c->io;
+}
+
 static enum kernel_block_status rw_namespace(struct nvme_namespace *ns,
     uint64_t offset, void *buffer, size_t bytes, uint8_t opcode)
 {
     unsigned sector = ns->block.logical_block_size;
     if (offset % sector || bytes % sector) return KERNEL_BLOCK_STATUS_INVALID;
     struct nvme_controller *c = ns->controller;
+    struct nvme_queue *queue = io_queue(c);
     while (bytes) {
         unsigned chunk = bytes > c->max_transfer ? c->max_transfer : (unsigned)bytes;
         uint64_t lba = offset / sector;
         struct nvme_command op = { .opcode = opcode, .nsid = ns->nsid,
             .dword = {(uint32_t)lba, (uint32_t)(lba >> 32), chunk / sector - 1} };
-        enum kernel_block_status status = block_status(execute(c, &c->io, &op, buffer, chunk,
+        enum kernel_block_status status = block_status(execute(c, queue, &op, buffer, chunk,
             opcode != NVM_READ, 0, NULL));
         if (status) return status;
         offset += chunk;
@@ -501,7 +528,7 @@ static enum kernel_block_status flush_namespace(void *context)
     struct nvme_namespace *ns = context;
     struct nvme_controller *c = ns->controller;
     struct nvme_command op = { .opcode = NVM_FLUSH, .nsid = ns->nsid };
-    return block_status(execute(c, &c->io, &op, NULL, 0, false, 0, NULL));
+    return block_status(execute(c, io_queue(c), &op, NULL, 0, false, 0, NULL));
 }
 
 /* Device slots stay owned until the full published prefix settles. Do not
@@ -510,7 +537,7 @@ static unsigned block_batch(struct nvme_namespace *ns, const struct kernel_block
     unsigned wanted, bool writing, enum kernel_block_status *statuses)
 {
     struct nvme_controller *c = ns->controller;
-    struct nvme_queue *q = &c->io;
+    struct nvme_queue *q = io_queue(c);
     uint64_t limit = command_deadline(c, 0);
     unsigned cids[NVME_BATCH];
     int reserved = reserve_slots(c, q, limit, cids, wanted);
@@ -686,21 +713,62 @@ out:
     return error;
 }
 
-static int create_io_queue(struct nvme_controller *c)
+static int create_io_queue(struct nvme_controller *c, struct nvme_queue *queue)
 {
-    unsigned depth = c->io.depth - 1;
+    unsigned attributes = ((queue->depth - 1) << 16) | queue->id;
+    unsigned cq_flags = NVME_QUEUE_CONTIGUOUS;
+    if (c->irq) cq_flags |= NVME_CQ_INTERRUPT_ENABLE;
+    if (c->msix.count > 1) cq_flags |= queue->id << 16;
     struct nvme_command create_cq = {
-        .opcode = ADMIN_CREATE_CQ, .prp1 = c->io.completion.physical,
-        .dword = { (depth << 16) | 1, c->irq ? 3 : 1 },
+        .opcode = ADMIN_CREATE_CQ, .prp1 = queue->completion.physical,
+        .dword = { attributes, cq_flags },
     };
     int error = execute(c, &c->admin, &create_cq, NULL, 0, false, 0, NULL);
     if (error) return error > 0 ? -KERNEL_EIO : error;
     struct nvme_command create_sq = {
-        .opcode = ADMIN_CREATE_SQ, .prp1 = c->io.submission.physical,
-        .dword = { (depth << 16) | 1, (1U << 16) | 1 },
+        .opcode = ADMIN_CREATE_SQ, .prp1 = queue->submission.physical,
+        .dword = { attributes, (queue->id << 16) | NVME_QUEUE_CONTIGUOUS },
     };
     error = execute(c, &c->admin, &create_sq, NULL, 0, false, 0, NULL);
     return error > 0 ? -KERNEL_EIO : error;
+}
+
+static int negotiate_io_queues(struct nvme_controller *c, unsigned requested)
+{
+    if (requested == 1) return 1;
+    unsigned zero_based = requested - 1;
+    struct nvme_command command = {
+        .opcode = ADMIN_SET_FEATURE,
+        .dword = { NVME_FEATURE_QUEUES, zero_based | (zero_based << 16) },
+    };
+    uint64_t result;
+    int error = execute(c, &c->admin, &command, NULL, 0, false, 0, &result);
+    if (error) return error < 0 ? error : 1;
+    unsigned submission = (result & 0xffffU) + 1;
+    unsigned completion = ((result >> 16) & 0xffffU) + 1;
+    if (requested > submission) requested = submission;
+    return requested < completion ? (int)requested : (int)completion;
+}
+
+static unsigned register_interrupts(struct nvme_controller *c, unsigned io_count, unsigned vectors)
+{
+    struct pci_function *function = &c->function;
+    struct pci_host *host = function->host;
+    struct pci_msix_request requests[PCI_MSIX_MAX_VECTORS] = {{queue_interrupt, &c->admin, 0}};
+    for (unsigned i = 0; i < io_count; ++i)
+        requests[i + 1] = (struct pci_msix_request){queue_interrupt, &c->io[i], (int)i};
+    while (vectors > 1 && io_count) {
+        c->irq = pci_msix_enable(function, &c->msix, requests, io_count + 1);
+        if (c->irq) return io_count;
+        --io_count;
+    }
+    const struct pci_msix_request shared = {shared_interrupt, c, PCI_MSIX_CPU_AUTO};
+    if (vectors) c->irq = pci_msix_enable(function, &c->msix, &shared, 1);
+    if (!c->irq && host->interrupt_source && host->register_irq && host->unregister_irq) {
+        uint32_t source = host->interrupt_source(host->context, function->bdf, function->interrupt_pin);
+        if (source && host->register_irq(host->context, source, shared_interrupt, c)) c->irq = source;
+    }
+    return 1;
 }
 
 static int initialize(struct nvme_controller *c)
@@ -725,16 +793,10 @@ static int initialize(struct nvme_controller *c)
     int error = stop_controller(c);
     if (error) return error;
     error = queue_init(c, &c->admin, 0, depth);
-    if (!error) error = queue_init(c, &c->io, 1, depth);
     if (error) return error;
-    const struct pci_msix_request msix = {.handlers = {interrupt}, .owner = c, .count = 1};
-    c->irq = pci_msix_enable(function, &c->msix, &msix);
-    if (!c->irq && host->interrupt_source && host->register_irq && host->unregister_irq) {
-        uint32_t source = host->interrupt_source(host->context, function->bdf, function->interrupt_pin);
-        if (source && host->register_irq(host->context, source, interrupt, c)) c->irq = source;
-    }
-    unsigned command = (function->command | 6) & ~0x401U;
-    if (c->msix.count) command |= 0x400U;
+    /* Poll the admin queue during Number of Queues negotiation. Keep pin
+     * delivery disabled until the chosen completion handlers are installed. */
+    unsigned command = (function->command | 0x406U) & ~1U;
     host->write(host->context, function->bdf, 4, 2, command);
     reg_write(c, NVME_AQA, ((depth - 1) << 16) | (depth - 1));
     reg_write64(c, NVME_ASQ, c->admin.submission.physical);
@@ -746,9 +808,48 @@ static int initialize(struct nvme_controller *c)
         KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
         c->state = NVME_READY;
     }
-    if (c->irq && !c->msix.count) reg_write(c, NVME_INTMC, 1);
-    error = create_io_queue(c);
-    return error ? error : discover_namespaces(c);
+
+    unsigned vectors = pci_msix_capacity(function);
+    unsigned requested = vectors >= 2 ? kernel_cpu_get_boot_count() : 1;
+    if (vectors >= 2 && requested >= vectors) requested = vectors - 1;
+    if (requested >= PCI_MSIX_MAX_VECTORS) requested = PCI_MSIX_MAX_VECTORS - 1;
+    uint64_t last_doorbell = (function->bars[0].size - NVME_DOORBELL - 4) / c->stride;
+    uint64_t capacity = (last_doorbell - 1) / 2;
+    if (requested > capacity) requested = (unsigned)capacity;
+    int granted = negotiate_io_queues(c, requested);
+    if (granted < 0) return granted;
+    if (kernel_heap_allocate_zeroed(c->heap, granted, sizeof(*c->io), (void **)&c->io)) {
+        if (granted == 1 || kernel_heap_allocate_zeroed(c->heap, 1, sizeof(*c->io), (void **)&c->io))
+            return -KERNEL_ENOMEM;
+        granted = 1;
+    }
+    for (unsigned i = 0; i < (unsigned)granted; ++i) {
+        error = queue_init(c, &c->io[i], i + 1, depth);
+        if (error) {
+            queue_destroy(c, &c->io[i]);
+            if (!i) return error;
+            break;
+        }
+        ++c->io_count;
+    }
+    unsigned allocated = c->io_count;
+    unsigned routed = register_interrupts(c, allocated, vectors);
+    if (routed != allocated) {
+        {
+            KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
+            c->io_count = routed;
+        }
+        for (unsigned i = routed; i < allocated; ++i) queue_destroy(c, &c->io[i]);
+    }
+    if (c->irq && !c->msix.count) {
+        host->write(host->context, function->bdf, 4, 2, command & ~0x400U);
+        reg_write(c, NVME_INTMC, 1);
+    }
+    for (unsigned i = 0; i < c->io_count; ++i) {
+        error = create_io_queue(c, &c->io[i]);
+        if (error) return error;
+    }
+    return discover_namespaces(c);
 }
 
 static int destroy(struct nvme_controller *c)
@@ -764,7 +865,9 @@ static int destroy(struct nvme_controller *c)
     }
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-        if (c->admin.in_use || c->io.in_use || c->state == NVME_RESETTING) return -KERNEL_EBUSY;
+        if (c->admin.in_use || c->state == NVME_RESETTING) return -KERNEL_EBUSY;
+        for (unsigned i = 0; i < c->io_count; ++i)
+            if (c->io[i].in_use) return -KERNEL_EBUSY;
         c->state = NVME_STOPPED;
     }
     if (c->registers) {
@@ -777,7 +880,10 @@ static int destroy(struct nvme_controller *c)
         else host->unregister_irq(host->context, c->irq, c);
         c->irq = 0;
     }
-    queue_destroy(c, &c->io);
+    for (unsigned i = 0; i < c->io_count; ++i) queue_destroy(c, &c->io[i]);
+    if (c->io) kernel_heap_release(c->heap, c->io);
+    c->io = NULL;
+    c->io_count = 0;
     queue_destroy(c, &c->admin);
     if (c->function.assigned && pci_function_restore(&c->function)) return -KERNEL_EIO;
     return 0;
@@ -1016,7 +1122,7 @@ int kernel_nvme_uring_command(struct kernel_open_file_description *file,
         return -KERNEL_EROFS;
 
     struct nvme_controller *c = target->controller;
-    struct nvme_queue *q = admin ? &c->admin : &c->io;
+    struct nvme_queue *q = admin ? &c->admin : io_queue(c);
     struct kernel_uaccess_iovec scalar = {op.address, op.length};
     struct kernel_uaccess_iov_snapshot vectors = {0};
     const struct kernel_uaccess_iovec *parts = &scalar;

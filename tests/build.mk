@@ -1246,6 +1246,10 @@ test-aarch64-igb-zcrx: $(AARCH64_PCI)/igb-zcrx prepare-aarch64-user-smp-test
 	python3 -B tests/userland/igb-zcrx.py --arch aarch64 --cpus 2 --qemu "$(QEMU_AARCH64)" \
 	    --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $<
 
+$(AARCH64_PCI)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1 $< -o $@
+
 test-nvme-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
 	    --program $(AARCH64_PCI)/nvme-probe --uring
@@ -1254,11 +1258,20 @@ test-nvme-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PC
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
 	    --cpus 2 --pci-root --program $(AARCH64_PCI)/nvme-fs-probe --fs-batch
 
-test-aarch64-nvme-msix: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe prepare-aarch64-user-smp-test
+test-aarch64-nvme-msix: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe \
+    $(AARCH64_PCI)/nvme-queue-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --msix-cpu 0 --program $(AARCH64_PCI)/nvme-probe --uring
+	    --gic-version 3 --msix --program $(AARCH64_PCI)/nvme-probe --uring
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --cpus 2 --msix-cpu 0 --pci-root --program $(AARCH64_PCI)/nvme-fs-probe --fs-batch
+	    --gic-version 3 --cpus 2 --msix --pci-root --program $(AARCH64_PCI)/nvme-fs-probe --fs-batch
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 4 --msix --program $(AARCH64_PCI)/nvme-queue-probe --uring --queue-test
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 8 --msix --program $(AARCH64_PCI)/nvme-queue-probe --uring --queue-test
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 2 --msix --max-io-queues 1 --program $(AARCH64_PCI)/nvme-probe --uring
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 2 --msix --msix-vectors 1 --program $(AARCH64_PCI)/nvme-probe --uring
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --msi-off --program $(AARCH64_PCI)/nvme-probe --uring
 

@@ -3,9 +3,11 @@
 #include <arch/timer.h>
 #include <kernel/dtb.h>
 #include <kernel/irq.h>
+#include <kernel/pci.h>
 #include <kernel/physical_page.h>
 #include <platform/aarch64_its.h>
 #include <platform/aarch64_virt.h>
+#include <stdbool.h>
 #include <string.h>
 
 enum {
@@ -18,7 +20,7 @@ enum {
     RD_CTLR = 0, RD_TYPER = 8, RD_PROPBASER = 0x70, RD_PENDBASER = 0x78,
     RD_LPIS = 1, RD_RWP = 1U << 3,
     LPI_ID_BITS = 14, LPI_GROUP1 = 0x82, LPI_ENABLE = 1,
-    PCI_REQUESTERS = 256, ITS_VECTORS = 64, ITT_SLOT_BYTES = 256, ITS_EVENTS = 2,
+    PCI_REQUESTERS = 256, ITS_VECTORS = 64, ITT_SLOT_BYTES = 256, ITS_EVENT_BITS = 4,
     PENDING_ORDER = 4, ITT_ORDER = 2, COMMAND_BYTES = 32,
 };
 
@@ -43,7 +45,8 @@ static struct its_state {
         uint64_t pending, target, interrupts;
     } collections[BOAROS_MAX_CPUS];
     struct its_device {
-        uint8_t events, table_slot, cpu;
+        uint16_t events;
+        uint8_t table_slot, cpu;
     } devices[PCI_REQUESTERS];
     struct its_route {
         void (*handler)(void *);
@@ -57,6 +60,8 @@ static struct its_state {
 struct its_command { uint64_t word[4]; };
 _Static_assert(sizeof(struct its_command) == COMMAND_BYTES, "ITS command queue stride");
 _Static_assert((BOAROS_PAGE_SIZE << ITT_ORDER) == ITS_VECTORS * ITT_SLOT_BYTES, "ITS table capacity");
+_Static_assert((1U << ITS_EVENT_BITS) * 16U <= ITT_SLOT_BYTES, "largest ITS translation entries");
+_Static_assert(PCI_MSIX_MAX_VECTORS <= (1U << ITS_EVENT_BITS), "PCI events fit in ITS table");
 
 static inline volatile uint64_t *reg64(volatile uint8_t *base, unsigned offset)
 {
@@ -209,33 +214,36 @@ static int start_collection(unsigned cpu)
     return 1;
 }
 
-void aarch64_its_configure(const struct dtb_boot_info *info, struct physical_page_allocator *allocator)
+int aarch64_its_configure(const struct dtb_boot_info *info, struct physical_page_allocator *allocator)
 {
-    if (!info->gic.its.size || info->gic.its_phandle != info->pci_msi_phandle) return;
+    if (!info->gic.its.size || info->gic.its_phandle != info->pci_msi_phandle) return 0;
     its.allocator = allocator;
     its.physical = info->gic.its.base;
     its.registers = aarch64_direct_pointer(its.physical);
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(its.frequency));
     its.next_cpu = kernel_cpu_get_boot_count() > 1 ? 1 : 0;
+    return 1;
 }
 
-uint32_t aarch64_its_map(void *context, uint16_t requester, unsigned event, bool boot_cpu,
+uint32_t aarch64_its_map(void *context, uint16_t requester, unsigned event, int requested_cpu,
     void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
 {
     (void)context;
-    if (!its.registers || requester >= PCI_REQUESTERS || event >= ITS_EVENTS ||
+    if (!its.registers || requester >= PCI_REQUESTERS || event >= PCI_MSIX_MAX_VECTORS ||
         !handler || !owner || its.used_routes == UINT64_MAX) return 0;
+    if (requested_cpu != PCI_MSIX_CPU_AUTO && (unsigned)requested_cpu >= kernel_cpu_get_boot_count()) return 0;
     struct its_device *device = &its.devices[requester];
     if (device->events & (1U << event)) return 0;
 
     bool new_device = !device->events;
-    unsigned cpu = new_device ? (boot_cpu ? 0 : its.next_cpu) : device->cpu;
+    unsigned cpu = requested_cpu != PCI_MSIX_CPU_AUTO ? (unsigned)requested_cpu :
+        new_device ? its.next_cpu : device->cpu;
     if (!start_its() || !start_collection(cpu)) return 0;
     if (new_device) {
         device->table_slot = __builtin_ctzll(~its.used_tables);
         device->cpu = cpu;
         its.used_tables |= UINT64_C(1) << device->table_slot;
-        if (!boot_cpu) its.next_cpu = (cpu + 1) % kernel_cpu_get_boot_count();
+        if (requested_cpu == PCI_MSIX_CPU_AUTO) its.next_cpu = (cpu + 1) % kernel_cpu_get_boot_count();
     }
     unsigned slot = __builtin_ctzll(~its.used_routes);
     struct its_route *route = &its.routes[slot];
@@ -253,8 +261,7 @@ uint32_t aarch64_its_map(void *context, uint16_t requester, unsigned event, bool
     uint64_t target = its.collections[cpu].target;
     uint64_t irq = AARCH64_LPI_FIRST + slot;
     const struct its_command commands[] = {
-        /* Size zero is a two-entry event translation table. */
-        {{request_id | ITS_MAPD, 0, ITS_VALID | table}},
+        {{request_id | ITS_MAPD, ITS_EVENT_BITS - 1, ITS_VALID | table}},
         {{request_id | ITS_MAPTI, (irq << 32) | event, cpu}},
         {{request_id | ITS_INV, event}},
         {{ITS_SYNC, 0, target}},
