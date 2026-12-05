@@ -4,6 +4,7 @@
 #include <arch/context.h>
 #include <arch/elf.h>
 #include <kernel/elf64.h>
+#include <kernel/memory_cgroup.h>
 #include <kernel/mm_leaf.h>
 #include <kernel/page.h>
 #include <kernel/physical_page.h>
@@ -15,6 +16,19 @@ extern unsigned char aarch64_test_elf_start[], aarch64_test_elf_end[];
 extern unsigned char __kernel_image_start[], __kernel_start[];
 
 static const uint64_t stack_top = AARCH64_USER_TOP - BOAROS_PAGE_SIZE;
+
+/* The standalone page-table test never attaches pages to a memory cgroup. */
+struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *group)
+{
+    if (group) __builtin_trap();
+    return NULL;
+}
+
+void kernel_cgroup_memory_release(struct kernel_cgroup *group, uint64_t pages)
+{
+    (void)pages;
+    if (group) __builtin_trap();
+}
 
 static void *map_zeroed_page(struct arch_mmu_user_space *space, uint64_t at, uint32_t permissions)
 {
