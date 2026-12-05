@@ -346,7 +346,7 @@ static void fair_sleep_credit_case(uint64_t credit)
 }
 
 static void fair_park_order_case(int nice, int policy, uint64_t gap, uint64_t waited,
-    int choose_oldest)
+    int crowded, int choose_oldest)
 {
     setup(KERNEL_SCHED_OTHER, 0, 0);
     struct kernel_sched_runqueue *queue = &scheduler.runqueue;
@@ -361,6 +361,15 @@ static void fair_park_order_case(int nice, int policy, uint64_t gap, uint64_t wa
     new_peer = (struct kernel_task){.state=KERNEL_THREAD_STATE_READY,
         .scheduling={.policy=policy, .nice=nice}, .fair_queue=queue, .accounted=1};
     ready_append(&new_peer);
+    static struct kernel_task competitors[8];
+    if (crowded) {
+        for (unsigned i=0;i<sizeof(competitors)/sizeof(competitors[0]);i++) {
+            struct kernel_task *task=&competitors[i];
+            *task=(struct kernel_task){.accounted=1,.state=KERNEL_THREAD_STATE_READY,.fair_queue=queue};
+            task->ready_node.fair.key=gap+i+1;
+            ready_append(task);
+        }
+    }
     assert(kernel_sched_pick(queue, 1)->owner == &new_peer);
     running.state = KERNEL_THREAD_STATE_BLOCKED;
     {
@@ -485,11 +494,16 @@ int main(int argc,char **argv)
     fair_handoff_case(1, 0, KERNEL_SCHED_BATCH, -100000, 0);
     fair_sleep_credit_case(0);
     fair_sleep_credit_case(KERNEL_SCHED_WAKE_NS / 2);
-    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 2, 1);
-    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 4, 0);
-    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS + 1, KERNEL_SCHED_WAKE_NS + 1, 0);
-    fair_park_order_case(5, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS, 0);
-    fair_park_order_case(0, KERNEL_SCHED_BATCH, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS, 0);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 2, 0, 1);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS / 4, 0, 0);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS + 1, KERNEL_SCHED_WAKE_NS + 1, 0, 0);
+    fair_park_order_case(5, KERNEL_SCHED_OTHER, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS, 0, 0);
+    fair_park_order_case(0, KERNEL_SCHED_BATCH, KERNEL_SCHED_WAKE_NS / 2, KERNEL_SCHED_WAKE_NS, 0, 0);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, 2*KERNEL_SCHED_WAKE_NS, KERNEL_SCHED_FAIR_NS, 1, 1);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, 2*KERNEL_SCHED_WAKE_NS, KERNEL_SCHED_FAIR_NS-1, 1, 0);
+    fair_park_order_case(0, KERNEL_SCHED_OTHER, KERNEL_SCHED_FAIR_NS+1, KERNEL_SCHED_FAIR_NS, 1, 0);
+    fair_park_order_case(5, KERNEL_SCHED_OTHER, 2*KERNEL_SCHED_WAKE_NS, KERNEL_SCHED_FAIR_NS, 1, 0);
+    fair_park_order_case(0, KERNEL_SCHED_BATCH, 2*KERNEL_SCHED_WAKE_NS, KERNEL_SCHED_FAIR_NS, 1, 0);
     puts("wake preemption: short equal-weight execution, sub-ms slice, higher weight and a crowded queue");
     setup(KERNEL_SCHED_OTHER,0,0);
     running.scheduling.fair_slice_ns=100000;running.scheduling.fair_slice_used=5000000;

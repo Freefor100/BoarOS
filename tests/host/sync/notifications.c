@@ -47,6 +47,7 @@ __attribute__((weak)) void kernel_pidfd_notification_end(struct kernel_pid **id)
 /* Scheduler/ordinary-signal fixtures publish no POSIX objects. Native timer
  * ownership has its own fixture linked with the actual timer implementation. */
 __attribute__((weak)) uint64_t kernel_posix_timer_deadline(void) { return 0; }
+__attribute__((weak)) void kernel_posix_timer_changed(void) { abort(); }
 __attribute__((weak)) uint64_t signal_real_timer_deadline(void) { return 0; }
 __attribute__((weak)) void signal_real_timer_reindex_locked(void) {}
 __attribute__((weak)) void kernel_posix_timer_expire(uint64_t now) { (void)now;abort(); }
