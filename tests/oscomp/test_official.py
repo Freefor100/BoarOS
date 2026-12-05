@@ -151,6 +151,7 @@ class OfficialFlowTests(unittest.TestCase):
             'epoll-ltp': 'evaluation-no-score-without-summary',
             'openfile': 'evaluation-no-score-without-summary',
             'mc_member.sh': 'evaluation-no-score-without-summary',
+            'mmap2': 'evaluation-no-score-without-summary',
             'mmstress': 'evaluation-no-score-without-summary',
             'hackbench': 'evaluation-benchmark-without-score',
             'semop05': 'evaluation-no-score-without-summary',
@@ -207,7 +208,8 @@ class OfficialFlowTests(unittest.TestCase):
                         self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_unlisted_case_keeps_native_exit_and_output(self):
-        for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02', 'swapoff01', 'swapoff02', 'execveat03'):
+        for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02',
+                     'swapoff01', 'swapoff02', 'execveat03', 'mmap20'):
             with self.subTest(name=name):
                 program = Path(self.temp.name) / name
                 program.write_text('#!/bin/sh\necho real-result\nexit 7\n')

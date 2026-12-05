@@ -67,6 +67,7 @@ umount2_01	testcases/kernel/syscalls/umount2/umount2_01.c	evaluation-no-score-wi
 
 # Published legacy or benchmark output contributes no raw score.
 mc_member.sh	testcases/network/multicast/mc_member/mc_member.sh	evaluation-no-score-without-summary
+mmap2	testcases/kernel/mem/mtest06/mmap2.c	evaluation-no-score-without-summary
 mmstress	testcases/kernel/mem/mtest05/mmstress.c	evaluation-no-score-without-summary
 ebizzy	utils/benchmark/ebizzy-0.3/ebizzy.c	evaluation-benchmark-without-score
 epoll-ltp	testcases/kernel/syscalls/epoll/epoll-ltp.c	evaluation-no-score-without-summary
