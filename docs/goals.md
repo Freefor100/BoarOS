@@ -21,7 +21,7 @@
 | 子系统领域 | 待补齐的特性清单 |
 | :--- | :--- |
 | **文件系统与存储** | 挂载用户身份映射（ID-mapped mounts）、同步挂载属性、延迟时间戳更新（`lazytime`）、强制卸载（`MNT_FORCE`）、叠加文件系统（OverlayFS）的跨层目录重命名、`fanotify` 文件范围预访问通知，以及 `RWF_NOWAIT` 的直接输入输出和写入。 |
-| **内存与容器隔离** | 交换空间（Swap）、透明大页（Transparent Huge Pages，THP）的后台合并和文件后备、用户命名空间内的挂载授权和继承限制，以及控制组第二版（cgroup v2）的内存与处理器时间控制器。现有[任务数控制器](modules/kernel-scheduler.md#54-控制组第二版的任务数限制)按组限制线程数。 |
+| **内存与容器隔离** | 交换空间（Swap）、透明大页（Transparent Huge Pages，THP）的后台合并和文件后备，以及控制组第二版（cgroup v2）的内存与处理器时间控制器。用户命名空间已支持[挂载临时文件系统、进程文件系统及继承挂载锁定](syscalls/mounts.md#用户命名空间内的挂载)。现有[任务数控制器](modules/kernel-scheduler.md#54-控制组第二版的任务数限制)按组限制线程数。 |
 | **网络与 eBPF 扩展** | IPv6 报文分片重组、组播侦听发现协议第二版（Multicast Listener Discovery version 2，MLDv2）、虚拟以太网的 IPv6 配置、每接口多个 IPv4 地址和策略路由。扩展伯克利数据包过滤器（extended Berkeley Packet Filter，eBPF）还需补齐部分挂载点及双架构即时编译（Just-In-Time，JIT）后端。 |
 | **异步输入输出深化** | 将共享输入输出环的异步执行从普通文件扩展到更多操作。补齐提交轮询、直接输入输出完成轮询及常规套接字的多次完成。扩展独立接收队列之外的网卡与分流方式。 |
 

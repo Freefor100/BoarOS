@@ -12,6 +12,8 @@
 #include <kernel/devpts.h>
 #include <kernel/procfs.h>
 #include <kernel/proc_task.h>
+#include <kernel/pid.h>
+#include <kernel/namespace.h>
 #include <kernel/mqueue.h>
 #include <kernel/ipc_namespace.h>
 #include <kernel/bpf.h>
@@ -47,6 +49,23 @@ static const struct mount_type *find_mount_type(const char *name)
 
 int kernel_mount_type_supported(const char *type)
 { return find_mount_type(type) != NULL; }
+
+static struct kernel_namespace *mount_user_owner(const struct kernel_fs_context *fs)
+{ return kernel_mount_namespace_base(fs->namespace)->user_owner; }
+
+bool kernel_mount_may_change(const struct kernel_fs_context *fs)
+{ return kernel_userns_capable(kernel_credentials_current(),mount_user_owner(fs),KERNEL_CAP_SYS_ADMIN); }
+
+bool kernel_mount_may_reconfigure(const struct kernel_vfs_mount *mount)
+{
+    const struct kernel_vfs_instance *instance=mount->private_data;
+    return kernel_userns_capable(kernel_credentials_current(),instance->user_owner,KERNEL_CAP_SYS_ADMIN);
+}
+
+static void release_proc_mount_view(struct kernel_pid_registry **view)
+{
+    if (*view) kernel_proc_view_release(*view);
+}
 
 const char *kernel_mount_registered_type(size_t index, int *block)
 {
@@ -240,6 +259,12 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
 {
     const struct mount_type *type = find_mount_type(p->type);
     if (!type) return -KERNEL_ENODEV;
+    bool tmpfs=!strcmp(p->type,"tmpfs"),proc=!strcmp(p->type,"proc");
+    struct kernel_pid_registry *local_view __attribute__((cleanup(release_proc_mount_view)))=NULL;
+    struct kernel_pid_registry *view=p->pid_view;
+    if (proc && !view) view=local_view=kernel_proc_view_acquire();
+    struct kernel_namespace *user=tmpfs?creator->user_namespace:proc && view?view->user_owner:NULL;
+    if (!kernel_userns_capable(kernel_credentials_current(),user,KERNEL_CAP_SYS_ADMIN)) return -KERNEL_EPERM;
     KERNEL_LOCK_SCOPE(topology);kernel_vfs_mount_topology_lock(&topology);
     if (!strcmp(p->type,"overlay")) return mount_overlay(fs,p,creator,owner);
     bool disk = type->block;
@@ -259,7 +284,9 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
         if(error)return error;
     }
     if (!strcmp(p->type, "devtmpfs")) {
-        int error = kernel_devtmpfs_mount(fs->heap, p->options, owner);
+        int error = kernel_loop_initialize(fs->heap);
+        if (error) return error;
+        error = kernel_devtmpfs_mount(fs->heap, p->options, owner);
         if (error) return error;
         struct kernel_vfs_mount *mount = kernel_vfs_path_mount(*owner);
         mount->detached_origin = kernel_fs_context_namespace_id(fs);
@@ -324,10 +351,11 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
         !strcmp(p->type,"mqueue")?kernel_mqueue_fs_create(fs->heap,p->flags&1U,p->ipc_namespace?p->ipc_namespace:kernel_task_ipc_namespace(),&mount):
         !strcmp(p->type,"tmpfs")?kernel_tmpfs_create(fs->heap,p->flags&1U,p->options,&mount):
         hugetlbfs?kernel_hugetlbfs_create(fs->heap,p->flags&1U,p->options,&mount):
-        kernel_procfs_create_in(fs->heap,p->flags&1U,p->pid_view,p->options,&mount);
+        kernel_procfs_create_in(fs->heap,p->flags&1U,view,p->options,&mount);
     kernel_credentials_override(previous);
 
     if(error)return error;
+    ((struct kernel_vfs_instance *)mount->private_data)->user_owner=kernel_namespace_get(user);
     mount_creation_flags(mount, p->flags);
     mount_creation_super_flags(mount, p->flags);
     if (!disk) error=kernel_vfs_mount_set_source(mount,p->source);
@@ -359,10 +387,6 @@ int kernel_mount_context_open(const struct kernel_fs_context *fs,const char *typ
     struct kernel_open_file_description **owner)
 {
     struct kernel_heap *heap=fs->heap;
-    if (type && !strcmp(type, "devtmpfs")) {
-        int error = kernel_loop_initialize(heap);
-        if (error) return error;
-    }
     struct mount_context *ctx=NULL;
     struct kernel_open_file_description *file=NULL;
     if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ctx),(void **)&ctx))return -KERNEL_ENOMEM;
@@ -456,7 +480,6 @@ int kernel_mount_context_configure(struct kernel_open_file_description *file,con
     KERNEL_LOCK_SCOPE(guard);kernel_mutex_lock(&ctx->lock,&guard);
     if(command==6 || command==8) {
         if(ctx->phase!=0)return -KERNEL_EBUSY;
-        if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))return -KERNEL_EPERM;
         int error=kernel_mount_create(fs,&ctx->parameters,ctx->creator,command==8,&ctx->root);
         overlay_release_layers(ctx->heap,&ctx->parameters.overlay);
         ctx->phase=error?3:1;return error;
@@ -464,7 +487,7 @@ int kernel_mount_context_configure(struct kernel_open_file_description *file,con
     if(command==7) {
         if(ctx->phase!=2)return -KERNEL_EBUSY;
         int error;
-        if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
+        if(!kernel_mount_may_reconfigure(kernel_vfs_path_mount(ctx->root)))error=-KERNEL_EPERM;
         else error=kernel_vfs_mount_reconfigure(ctx->root,ctx->parameters.flags,ctx->parameters.mask,ctx->parameters.options);
         if(error)ctx->phase=3;
         else {ctx->parameters.flags=ctx->parameters.mask=0;ctx->source_set=0;ctx->parameters.options[0]=ctx->parameters.source[0]=0;}
@@ -481,6 +504,7 @@ int kernel_mount_context_mount(struct kernel_open_file_description *file,const s
     KERNEL_LOCK_SCOPE(guard);kernel_mutex_lock(&ctx->lock,&guard);
     if(!ctx->root)return -KERNEL_EINVAL;
     if(ctx->phase!=1)return -KERNEL_EBUSY;
+    if(!kernel_mount_may_reconfigure(kernel_vfs_path_mount(ctx->root)))return -KERNEL_EPERM;
     struct kernel_vfs_path *root=NULL;
     int error=kernel_vfs_clone_tree(ctx->root,0,&root);
     if(error)return error;
@@ -490,6 +514,11 @@ int kernel_mount_context_mount(struct kernel_open_file_description *file,const s
     mount->nodev=!!(attributes&4U);mount->noexec=!!(attributes&8U);
     mount->nosymfollow=!!(attributes&VFS_MOUNT_ATTR_NOSYMFOLLOW);
     mount->atime_policy=((attributes&0x70U)==0x20U?VFS_ATIME_STRICT:attributes&0x10U?VFS_ATIME_NONE:0)|(attributes&0x80U?VFS_ATIME_NODIR:0);
+    if (mount_user_owner(fs) && kernel_procfs_is_mount(mount) &&
+        !kernel_vfs_proc_mount_visible(kernel_fs_context_mount_root(fs),mount)) {
+        kernel_mount_discard(&root);
+        return -KERNEL_EPERM;
+    }
     ctx->phase=2;ctx->parameters.flags=ctx->parameters.mask=0;
     ctx->source_set=0;ctx->parameters.options[0]=ctx->parameters.source[0]=0;
     if(flags&2U)error=kernel_mount_namespace_take_tree(&root,fs->heap,owner);

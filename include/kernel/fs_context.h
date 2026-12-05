@@ -56,11 +56,11 @@ enum kernel_fs_context_status kernel_fs_context_fork(
     struct kernel_fs_context *destination,
     const struct kernel_fs_context *source);
 int kernel_fs_context_fork_mount_namespace(struct kernel_fs_context *,
-    const struct kernel_fs_context *);
+    const struct kernel_fs_context *,struct kernel_namespace *user_owner);
 int kernel_fs_context_shared(const struct kernel_fs_context *);
 /* Empty candidate on success means the existing FS context is exclusive. */
 int kernel_fs_context_prepare_unshare(struct kernel_fs_context *,
-    const struct kernel_fs_context *,int new_mount_namespace);
+    const struct kernel_fs_context *,int new_mount_namespace,struct kernel_namespace *user_owner);
 
 /* A proc reader owns both the namespace tree and its process-relative root. */
 struct kernel_fs_mounts {

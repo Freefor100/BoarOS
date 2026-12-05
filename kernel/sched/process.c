@@ -1033,10 +1033,8 @@ enum kernel_scheduler_status arch_process_clone_current(
         }
         if (flags & LINUX_CLONE_NEWNS) {
             KERNEL_SERVICE_SCOPE(mount_service);
-            int error=kernel_fs_context_fork_mount_namespace(&child->fs,&parent->fs);
-            if (!error && child->credentials->user_namespace)
-                kernel_mount_namespace_base(child->fs.namespace)->user_owner=
-                    kernel_namespace_get(child->credentials->user_namespace);
+            int error=kernel_fs_context_fork_mount_namespace(&child->fs,&parent->fs,
+                child->credentials->user_namespace);
             if (error) return finish_clone_failure(child,error,linux_result,KERNEL_SCHEDULER_STATUS_OK);
             fs_status=KERNEL_FS_CONTEXT_STATUS_OK;
         } else fs_status = (flags & LINUX_CLONE_FS) != 0U
@@ -3691,9 +3689,7 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
         enum kernel_fs_context_status status=kernel_fs_context_fork(&fs,&task->fs);
         if(status)error=status==KERNEL_FS_CONTEXT_STATUS_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EINVAL;
     } else if(!error && (flags&(LINUX_CLONE_FS|KERNEL_NS_MNT)))
-        error=kernel_fs_context_prepare_unshare(&fs,&task->fs,!!(flags&KERNEL_NS_MNT));
-    if(!error && user && (flags&KERNEL_NS_MNT))
-        kernel_mount_namespace_base(fs.namespace)->user_owner=kernel_namespace_get(user);
+        error=kernel_fs_context_prepare_unshare(&fs,&task->fs,!!(flags&KERNEL_NS_MNT),user);
     if(!error && denied)error=-KERNEL_EPERM;
     if(!error && (flags&KERNEL_NS_UTS))error=kernel_uts_clone(task->uts_namespace,task->files.heap,&uts);
     if(!error && (flags&KERNEL_NS_IPC))error=kernel_ipc_namespace_create(task->files.heap,&ipc);

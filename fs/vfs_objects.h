@@ -29,6 +29,7 @@ struct kernel_vfs_instance {
     struct kernel_mutex namespace_lock;
     struct kernel_rwlock reconfiguration; /* Namespace mutation/new writer versus live remount. */
     struct kernel_heap *heap;
+    struct kernel_namespace *user_owner;
     struct kernel_page_cache *page_cache;
     size_t writeback_block_size; /* Zero means no block alignment requirement. */
     uint32_t writeback_window_bytes; /* Preferred write phase size from the device. */
