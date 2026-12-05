@@ -275,6 +275,8 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 ```
 - `uthese` 为等待并消费的信号掩码集合（`sigsetsize` 在 64 位架构必须等于 `8` 字节；`SIGKILL(9)` 与 `SIGSTOP(19)` 按 POSIX 规则不可阻塞也不可消费）；`uinfo` 非空时写入 128 字节 `siginfo_t`；`uts == NULL` 等价于 `sigwaitinfo()` 无限等待，非空时按相对单调时长超时（超时置 `errno = EAGAIN`，非法时间字段置 `errno = EINVAL`）。
 
+发布盘中的 `sigwaitinfo01` 和 `sigtimedwait01` 都把空信号集交给 C 库，且在第一项测试中以无限等待方式调用。子进程发送 `SIGUSR1`，父进程执行信号处理函数，测例期待 C 库随后以 `EINTR` 返回。musl 的 `sigtimedwait()` 收到 `EINTR` 后再次等待，`sigwaitinfo()` 也使用这层封装。空信号集没有可以消费的信号，重复等待直到测例框架发出 30 秒超时。两种架构上的 Linux 和 BoarOS 使用发布盘原版 musl 程序均复现，glibc 对应项目分别通过 9 条和 11 条断言。现有评测继续执行这两个文件。 [LTP 信号等待公共代码](https://github.com/linux-test-project/ltp/blob/20240524/libs/libltpsigwait/sigwait.c) [musl 信号等待封装](https://github.com/ifduyue/musl/blob/v1.2.5/src/signal/sigtimedwait.c)
+
 ---
 
 ## 5. 测试盘缺环境、账户或工具——BoarOS 兼容环境补齐清单
@@ -315,13 +317,17 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 `mcast-group-multiple-socket.sh` 在 `ulimit -n 4000` 失败后会提前进入清理。组播辅助进程尚未启动时，清理函数把空字符串传给 `pkill -SIGHUP -f`，从而匹配到评测进程。文件描述符额度、组播资源和网络配置均已接通，该项继续由正式流程执行。紧随其后的 `mcast-group-same-group.sh` 复用相同接口，重新配置后检查同一组的多套接字加入和退出。 [IPv4 组播实现](../modules/kernel-network.md)
 
+`mc_commo.sh` 通过 `netstat -ng` 检查接口的组播成员。参数 `-n` 要求以数字形式显示地址，`-g` 选择组播成员表。发布盘里的 BusyBox `netstat` 支持 `-n`，缺少 `-g`。脚本的辅助查询还使用了同一份 BusyBox `ps` 缺少的 `-w`。BoarOS 和 Linux 使用同一发布盘都报参数错误，组播成员检查随后失败，脚本以状态 1 退出且无计分摘要。初赛归为发布盘工具问题。 [测例源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/network/multicast/mc_commo/mc_commo.sh)
+
 ---
 
 ## 6. LTP 跳过表与分类统计
 
 由于判分脚本 [judge_ltp-glibc.py](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py) 与 `judge_ltp-musl.py` 在匹配到 `FAIL LTP CASE <name> : <ret>` 后仅按前面 `Summary:` 中的 `passed` 数值结算得分，[ltp-case.sh](../../tests/oscomp/ltp-case.sh) 在启动前对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) **按名单跳过**一批确定不产出有效得分或会阻塞队列的测例（包括旧 ABI 失效项、无 `Summary:` 的耗时旧框架/基准项、必须由父控方介入否则卡死的项以及低性价比超时项；前文提及的 `mremap05`、`tst_cgctl` 等快速退出且不阻塞队列的旧框架与辅件项未列入该名单，仍会正常执行并计 `0` 分）。
 
-当前 `ltp-skips.tsv` 共记录 **190** 项跳过条目。下表按原因归类。
+普通测例因为耗时长而进入跳过表前，先用同一发布程序和相同的设备、文件系统及工作量对照 Linux。若差距来自 BoarOS，先修复并复测，再用修复后的耗时和得分评估。固定时长的压力负载及入口、工具、摘要缺失等情况按实际原因记录。
+
+当前 `ltp-skips.tsv` 共记录 **188** 项跳过条目。下表按原因归类。
 
 | 问题大类 | `ltp-skips.tsv` 原因标识（`reason`） | 项数 | 核心原因说明 |
 | :--- | :--- | ---: | :--- |
@@ -336,9 +342,9 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | | `iogen-structured-stdin-required`（1）、`upstream-pipeline-stdin-required`（1）、`pipeline-stdin-and-EOF-required`（1）、`evaluation-unbounded-stress-without-summary`（1） | 4 | 必须从管道读取结构化请求与文件结束符（`EOF`）才能完成，或属于无 `Summary:` 的无上限压测 |
 | **纯数据/构建缺失（2 项）** | `scheduler-input-data-not-executable` | 1 | `sched_datafile` 系 1.2 MB 纯字符数据，非可执行文件 |
 | | `published-without-libaio` | 1 | 发布盘未链接 `libaio`，导致测试直接退出且无 `Summary:` |
-| **执行时间预算（31 项）** | `evaluation-time-budget-low-score`（29）、`evaluation-time-budget`（1）、`evaluation-time-budget-zero-score`（1） | 31 | 以每个 C 库组约 50 分钟安排预算，依据单核运行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及各得 1 原始分的 `dio_read` 和 `mcast-pktfld02.sh`。 |
+| **执行时间预算（29 项）** | `evaluation-time-budget-low-score`（27）、`evaluation-time-budget`（1）、`evaluation-time-budget-zero-score`（1） | 以每个 C 库组约 50 分钟安排预算，依据单核运行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及各得 1 原始分的 `dio_read` 和 `mcast-pktfld02.sh`。 |
 | **发布盘工具与执行目录（13 项）** | `published-nfs-tools-missing` | 11 | 对应的网络文件系统（Network File System，NFS）脚本在服务端工具 `exportfs` 或状态查询工具 `nfsstat` 的检查处结束，摘要通过数为零。 |
-| | `published-netstat-no-multicast` | 1 | `mc_commo.sh` 用 `netstat -ng` 查询组播成员，发布盘的 BusyBox `netstat` 缺少 `-g`。Linux 使用同一发布盘也在这一步失败，脚本没有输出计分摘要。 |
+| | `published-netstat-no-multicast` | 1 | `mc_commo.sh` 依赖发布盘 BusyBox 未提供的组播查询选项，详见第 5.3 节。 |
 | | `evaluation-missing-relative-helper` | 1 | `memcg_test_4.sh` 用相对路径 `./memcg_test_4` 启动辅助程序。评测从 C 库组目录运行脚本，该路径下找不到程序。Linux 使用相同的目录和发布盘也会失败，脚本没有输出计分摘要。 |
 | **交换空间激活（3 项）** | `kernel-no-swap-backend` | 3 | 两架构发布盘中的 `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的 `swapon(path, flags)`。交换空间后端接入后可恢复这三项。 |
 
@@ -350,6 +356,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | `mmap2` | 无参数时只执行一轮，创建并同步 128 MiB 文件，再共享映射、改写、同步和解除映射。程序完成后直接以状态 0 退出，缺少判分器读取的 `Summary:`，原始分为 0。初赛按文件名跳过此项。 |
 | `mmstress` | 对并发缺页、内存映射及进程创建和退出执行六项压力检查。`tst_resm(TPASS, ...)` 逐项报告通过，最后调用旧版 `tst_exit()`，没有判分器读取的 `Summary:`。六项全部通过且进程以 0 退出时，原始分仍为 0。正式初赛跳过此项。 |
 | `mcast-pktfld02.sh` | 逐个为 20 个组播组准备接收套接字和后台发送进程。每个发送进程运行 10 秒，脚本启动完最后一组后再等待 10 秒，然后清理。发送阶段有重叠，整项还包括接口配置、端口查询和进程启动。通过时输出 `Summary:` 和 `passed 1`。初赛跳过此项，把约半分钟留给后续测例。 |
+| `mcast-queryfld01.sh` 至 `mcast-queryfld06.sh` | 先建立组播成员，再持续 10 秒发送组播查询。六项覆盖通用查询、指定组的查询和指定组与来源的查询，并分别使用单套接字和多套接字。Linux 对照六项均输出 2 条通过断言。初赛按固定时长的网络压力负载规划预算。 |
 
 每组开始时，兼容脚本读取一次跳过表并生成按完整文件名匹配的 Shell 分支。原遍历循环仍逐项输出开始与结束标记，文件名由 Shell 从路径中直接提取。启动原生程序时，监督器优先直接执行文件。需要解释器时继续走 Shell 路径。进程文件描述符（Process File Descriptor，pidfd）在子进程退出时触发等待返回，等待同时受单项期限约束。 [启动脚本](../../tests/oscomp/ltp-hook.sh) [监督器](../../tests/oscomp/case.c)
 
