@@ -158,10 +158,10 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
         if (status == KERNEL_MM_STATUS_NO_MEMORY)
             kernel_user_thread_exit(KERNEL_THREAD_EXIT_RESOURCE, KERNEL_THREAD_RESOURCE_NO_MEMORY, address);
         if (status == KERNEL_MM_STATUS_BUS_FAULT)
-            kernel_signal_force_fault(task, 7, 2, address);
+            kernel_signal_force_fault(task, 7, 2, frame->user.far);
         else if (status == KERNEL_MM_STATUS_NOT_MAPPED || status == KERNEL_MM_STATUS_ACCESS ||
                  status == KERNEL_MM_STATUS_ADDRESS_SPACE)
-            kernel_signal_force_fault(task, 11, status == KERNEL_MM_STATUS_NOT_MAPPED ? 1 : 2, address);
+            kernel_signal_force_fault(task, 11, status == KERNEL_MM_STATUS_NOT_MAPPED ? 1 : 2, frame->user.far);
         else
             __builtin_trap();
         return;

@@ -405,7 +405,7 @@ enum kernel_syscall_status syscall_handle_munmap(
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     status = kernel_mm_munmap(mm,
-                              request->arguments[0],
+                              arch_mmu_untag_address(request->arguments[0]),
                               request->arguments[1]);
     if (status != KERNEL_MM_STATUS_OK &&
         status != KERNEL_MM_STATUS_INVALID_ARGUMENT &&
@@ -429,7 +429,7 @@ enum kernel_syscall_status syscall_handle_mremap(
     if (kernel_task_mm_borrow_mutable(caller, &mm) !=
         KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    int result = kernel_mm_mremap(mm, request->arguments[0],
+    int result = kernel_mm_mremap(mm, arch_mmu_untag_address(request->arguments[0]),
         request->arguments[1], request->arguments[2], request->arguments[3],
         request->arguments[4], &address);
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
@@ -457,7 +457,7 @@ enum kernel_syscall_status syscall_handle_mprotect(
     }
     status = ((protections & LINUX_PROT_GROWSDOWN) ?
         kernel_mm_mprotect_growdown : kernel_mm_mprotect_personality)(mm,
-                                request->arguments[0],
+                                arch_mmu_untag_address(request->arguments[0]),
                                 request->arguments[1],
                                 mm_permissions_from_linux(protections),
                                 !!(caller->personality & KERNEL_PERSONALITY_READ_IMPLIES_EXEC));
@@ -490,7 +490,7 @@ enum kernel_syscall_status syscall_handle_msync(
     if (kernel_task_mm_borrow_mutable(caller, &mm) !=
         KERNEL_TASK_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = kernel_mm_msync(mm, request->arguments[0],
+    decoded->value = kernel_mm_msync(mm, arch_mmu_untag_address(request->arguments[0]),
         request->arguments[1], (uint32_t)request->arguments[2]);
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -502,7 +502,7 @@ enum kernel_syscall_status syscall_handle_madvise(struct kernel_task *caller,
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = kernel_mm_madvise(mm, request->arguments[0], request->arguments[1],
+    decoded->value = kernel_mm_madvise(mm, arch_mmu_untag_address(request->arguments[0]), request->arguments[1],
         (int32_t)request->arguments[2]);
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -516,9 +516,9 @@ enum kernel_syscall_status syscall_handle_mlock(struct kernel_task *caller,
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     uint64_t address = request->arguments[0], length = request->arguments[1];
     switch (request->number) {
-    case 228: decoded->value = kernel_mm_mlock(mm, address, length, 0); break;
-    case 284: decoded->value = kernel_mm_mlock(mm, address, length, (uint32_t)request->arguments[2]); break;
-    case 229: decoded->value = kernel_mm_munlock(mm, address, length); break;
+    case 228: decoded->value = kernel_mm_mlock(mm, arch_mmu_untag_address(address), length, 0); break;
+    case 284: decoded->value = kernel_mm_mlock(mm, arch_mmu_untag_address(address), length, (uint32_t)request->arguments[2]); break;
+    case 229: decoded->value = kernel_mm_munlock(mm, arch_mmu_untag_address(address), length); break;
     case 230: decoded->value = kernel_mm_mlockall(mm, (uint32_t)address); break;
     case 231: decoded->value = kernel_mm_munlockall(mm); break;
     default: return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
@@ -530,7 +530,8 @@ enum kernel_syscall_status syscall_handle_mincore(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
 {
     struct kernel_mm *mm;
-    uint64_t address = request->arguments[0], length = request->arguments[1], destination = request->arguments[2];
+    uint64_t address = arch_mmu_untag_address(request->arguments[0]);
+    uint64_t length = request->arguments[1], destination = request->arguments[2];
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value = -KERNEL_EINVAL;
     if (address & BOAROS_PAGE_MASK) return KERNEL_SYSCALL_STATUS_OK;

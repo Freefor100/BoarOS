@@ -133,6 +133,7 @@ _start:
     cmp     x5, #2                  // A1=0: ASID comes from TTBR0_EL1
     cset    x5, eq
     orr     x2, x2, x5, lsl #36     // TCR_EL1.AS: 16 bits if implemented
+    orr     x2, x2, #(1 << 37)     // TCR_EL1.TBI0: ignore top byte in user translations
     mov     x3, #0xff04             // Attr0 Device-nGnRE, Attr1 Normal WBWA
     dsb     sy
     msr     mair_el1, x3

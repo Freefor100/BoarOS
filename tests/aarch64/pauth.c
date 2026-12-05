@@ -235,9 +235,11 @@ static void check_ptrace(int remote_cpu)
     struct iovec iov = {masks, sizeof(masks)};
     if (keys & ADDRESS_KEYS) {
         CHECK(ptrace(PTRACE_GETREGSET, child, NT_ARM_PAC_MASK, &iov) == 0 && iov.iov_len == 16);
-        CHECK(masks[0] == masks[1] && (masks[0] & UINT64_C(0x007fff8000000000)) == UINT64_C(0x007fff8000000000));
-        uint64_t sample = 0x4000, signed_pointer = pointer_code(0, sample, 7, 0);
+        CHECK(masks[0] == masks[1] && masks[0] == UINT64_C(0x007fff8000000000));
+        const uint64_t sample = UINT64_C(0xa900000000004000);
+        uint64_t signed_pointer = pointer_code(0, sample, 7, 0);
         CHECK(((signed_pointer ^ sample) & ~masks[1]) == 0);
+        CHECK(pointer_code(0, signed_pointer, 7, 1) == sample);
         CHECK(ptrace(PTRACE_SETREGSET, child, NT_ARM_PAC_MASK, &iov) == -1 && errno == EOPNOTSUPP);
         uint64_t enabled = UINT64_MAX;
         iov = (struct iovec){&enabled, sizeof(enabled)};

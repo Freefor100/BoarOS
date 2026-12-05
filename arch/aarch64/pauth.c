@@ -52,8 +52,8 @@ uint64_t aarch64_pauth_user_id(unsigned register_index)
 
 uint64_t aarch64_pauth_user_mask(void)
 {
-    /* TBI0 is off, so the high byte also carries authentication bits. */
-    return (UINT64_MAX << AARCH64_VA_BITS) & ~(UINT64_C(1) << 55);
+    /* TBI0 preserves the top byte, and bit 55 selects the user half. */
+    return (UINT64_C(1) << 55) - (UINT64_C(1) << AARCH64_VA_BITS);
 }
 
 static unsigned supported_keys(uint64_t caps)

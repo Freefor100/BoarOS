@@ -6,6 +6,12 @@
 
 ---
 
+## AArch64 带标签地址
+
+处理器配置了最高字节忽略（Top Byte Ignore，TBI），用户态访存可以在地址的第 63 至 56 位携带标签。`mprotect`、`munmap`、`madvise`、`msync`、`mincore`、`mlock`、`mlock2`、`munlock` 以及 `mremap` 的源地址也接受带标签的地址，内核按去掉标签的地址处理现有映射。`brk` 的新堆顶、`mmap` 的固定地址和 `mremap` 的固定目的地址须用无标签地址。`mincore` 的结果缓冲区仍按普通用户缓冲区校验。
+
+带标签的系统调用缓冲区由 Linux 的线程级带标签地址应用二进制接口（Application Binary Interface，ABI）控制。BoarOS 当前仍使用默认关闭的缓冲区访问规则，`PR_SET_TAGGED_ADDR_CTRL`、`PR_GET_TAGGED_ADDR_CTRL` 和内存标记扩展（Memory Tagging Extension，MTE）尚待接入。
+
 ## `futex`
 
 - **编号与原型**：RV64 / LA64 `98`（[kernel/sched/futex.c](../../kernel/sched/futex.c) 第 320–471 行与 [kernel/sched/futex_pi.c](../../kernel/sched/futex_pi.c) 第 362–688 行）

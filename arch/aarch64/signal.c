@@ -115,7 +115,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     kernel_signal_encode_info(data.prefix.info, &delivery->info);
     data.prefix.mask[0] = delivery->restore_mask;
     if (delivery->info.code > 0 && (delivery->info.signal == 7 || delivery->info.signal == 11))
-        data.prefix.fault_address = delivery->info.address;
+        data.prefix.fault_address = aarch64_untag_address(delivery->info.address);
     memcpy(data.prefix.registers, frame->user.x, sizeof(frame->user.x));
     data.prefix.sp = old_sp;
     data.prefix.pc = frame->user.pc;
@@ -187,6 +187,11 @@ void aarch64_signal_prepare_return(struct kernel_task *task, struct arch_trap_fr
     }
     if (selected == KERNEL_SIGNAL_SELECT_HANDLER) {
         if (task->rseq.address) kernel_rseq_signal(task, &frame->user.pc, delivery.info.signal);
+        unsigned signal = delivery.info.signal;
+        if (!(delivery.flags & LINUX_SA_EXPOSE_TAGBITS) && delivery.info.code > 0 &&
+            (signal == 4 || signal == 7 || signal == 8 || signal == 11 ||
+             (signal == 5 && delivery.info.code != 1)))
+            delivery.info.address = aarch64_untag_address(delivery.info.address);
         build_signal_frame(task, frame, &delivery);
     }
 }

@@ -1,0 +1,7 @@
+tagged.load-store-and-demand-fault
+tagged.copy-on-write-fault
+tagged.existing-address-space-ranges
+tagged.permission-fault-and-tag-visibility
+tagged.unmapped-fault-and-tag-visibility
+tagged.relocation-source-and-untagged-destinations
+tagged.default-user-copy-policy

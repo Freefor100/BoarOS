@@ -21,6 +21,13 @@ struct kernel_raw_rwlock;
 #define AARCH64_KERNEL_STACK_WINDOW_SIZE UINT64_C(0x10000000)
 #define AARCH64_KERNEL_STACK_SLOT_SIZE (KERNEL_STACK_BYTES + BOAROS_PAGE_SIZE)
 
+static inline uint64_t aarch64_untag_address(uint64_t address)
+{
+    /* Preserve TTBR1 addresses, including malformed values that must fail
+     * user-range checks. Only the TTBR0 top byte is ignored in hardware. */
+    return address & (uint64_t)((int64_t)(address << 8) >> 8);
+}
+
 static inline void *aarch64_direct_pointer(uint64_t physical)
 { return (void *)(uintptr_t)(AARCH64_DIRECT_BASE | physical); }
 

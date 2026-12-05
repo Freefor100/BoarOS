@@ -122,6 +122,11 @@ enum kernel_syscall_status syscall_handle_rt_sigaction(
         if (copy_status != KERNEL_UACCESS_STATUS_OK) {
             return signal_copy_error(copy_status, decoded);
         }
+#if defined(BOAROS_ARCH_AARCH64)
+        action.flags &= LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
+            LINUX_SA_EXPOSE_TAGBITS | LINUX_SA_RESTORER | LINUX_SA_ONSTACK | LINUX_SA_RESTART |
+            LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
+#endif
     }
     if (input != 0U) {
         if (kernel_signal_try_set_private_action(caller, sig, &action, &old_action)) {

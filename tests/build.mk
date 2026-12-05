@@ -1388,6 +1388,19 @@ $(AARCH64_ABI)/secretmem: tests/aarch64/secretmem.c tests/build.mk
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $< -o $@
 
+$(AARCH64_ABI)/tagged: tests/aarch64/tagged.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $< -o $@
+
+.PHONY: test-aarch64-tagged
+test-aarch64-tagged: $(AARCH64_ABI)/tagged $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in cortex-a57 max; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/tagged --manifest tests/aarch64/tagged-cases.txt --output $(AARCH64_ABI); \
+	done
+
 .PHONY: test-aarch64-secretmem
 test-aarch64-secretmem: $(AARCH64_ABI)/secretmem $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux

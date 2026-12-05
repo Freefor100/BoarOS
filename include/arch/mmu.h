@@ -158,6 +158,15 @@ static inline enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(
 }
 #endif
 
+static inline uint64_t arch_mmu_untag_address(uint64_t address)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    return aarch64_untag_address(address);
+#else
+    return address;
+#endif
+}
+
 static inline void arch_zero_owned_memory(void *pointer, size_t bytes)
 {
 #if defined(__riscv)

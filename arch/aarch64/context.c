@@ -84,7 +84,7 @@ int aarch64_user_syscall_request(const struct aarch64_user_frame *frame,
 
 int aarch64_user_fault_request(const struct aarch64_user_frame *frame, uint64_t *address, uint32_t *access)
 {
-    if (!frame || !address || !access || (frame->pstate & 15) || frame->far >= ARCH_MMU_USER_LIMIT)
+    if (!frame || !address || !access || (frame->pstate & 15))
         return 0;
 
     enum {
@@ -99,7 +99,9 @@ int aarch64_user_fault_request(const struct aarch64_user_frame *frame, uint64_t 
         (frame->esr & (STAGE1_WALK | FAR_INVALID)))
         return 0;
 
-    *address = frame->far;
+    uint64_t fault_address = aarch64_untag_address(frame->far);
+    if (fault_address >= ARCH_MMU_USER_LIMIT) return 0;
+    *address = fault_address;
     if (exception_class == LOWER_INSTRUCTION_ABORT) *access = ARCH_MMU_EXECUTE;
     else *access = (frame->esr & WRITE) ? ARCH_MMU_WRITE : ARCH_MMU_READ;
     return 1;
