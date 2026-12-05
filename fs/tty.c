@@ -1383,6 +1383,8 @@ device_writev(void *opaque, struct kernel_task *caller, struct kernel_files *fil
               struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, size_t iov_count,
               uint64_t count, uint32_t flags, int64_t *result)
 {
+    /* Scalar writes can call this device operation without a service scope. */
+    KERNEL_SERVICE_SCOPE(service);
     struct kernel_tty_request r;
     begin_request(&r, opaque, caller);
     handoff(&r, files, owner, vectors);
