@@ -215,6 +215,8 @@ etharp_tmr(void)
 {
   int i;
 
+  boaros_ipv4_redirect_expire();
+
   LWIP_DEBUGF(ETHARP_DEBUG, ("etharp_timer\n"));
   /* remove expired entries from the ARP table */
   for (i = 0; i < ARP_TABLE_SIZE; ++i) {
@@ -872,7 +874,10 @@ etharp_output(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr)
     netif_addr_idx_t i;
     /* outside local network? if so, this can neither be a global broadcast nor
        a subnet broadcast. */
-    if (netif->boaros_route_namespace && boaros_netns_next_hop(netif,ipaddr,&configured_hop)) {
+    if (q->flags & PBUF_FLAG_BOAROS_DONTROUTE) {
+      dst_addr = ipaddr;
+    } else if ((netif->boaros_route_namespace || netif->boaros_ipv4_redirects) &&
+               boaros_netns_next_hop(netif,ipaddr,&configured_hop)) {
       dst_addr=&configured_hop;
     } else if (!ip4_addr_net_eq(ipaddr, netif_ip4_addr(netif), netif_ip4_netmask(netif)) &&
         !ip4_addr_islinklocal(ipaddr)) {

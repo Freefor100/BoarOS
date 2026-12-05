@@ -101,6 +101,12 @@ struct ip_pcb {
 struct netif *boaros_netns_ip_route(uint64_t, const ip_addr_t *, const ip_addr_t *);
 struct netif *boaros_netns_ip4_route(uint64_t, const ip4_addr_t *);
 int boaros_netns_next_hop(struct netif *,const ip4_addr_t *,ip4_addr_t *);
+struct netif *boaros_netns_ip4_onlink(uint64_t,const ip4_addr_t *);
+void boaros_ipv4_redirect_expire(void);
+void boaros_ipv4_redirect_clear(struct netif *);
+void boaros_ipv4_redirect_init(struct netif *);
+void boaros_ipv4_redirect_update(struct netif *, const ip4_addr_t *destination,
+                                const ip4_addr_t *sender, const ip4_addr_t *gateway);
 
 #if LWIP_VLAN_PCP
 #define pcb_has_tci(pcb) ((pcb)->netif_hints.tci >= 0)
@@ -123,7 +129,8 @@ int boaros_netns_next_hop(struct netif *,const ip4_addr_t *,ip4_addr_t *);
 #define SOF_SHARED_BIND  0x40U  /* an explicit TCP bind may have been shared */
 
 /* These flags are inherited (e.g. from a listen-pcb to a connection-pcb): */
-#define SOF_INHERITED   (SOF_REUSEADDR|SOF_REUSEPORT|SOF_KEEPALIVE)
+#define SOF_DONTROUTE    0x80U
+#define SOF_INHERITED   (SOF_REUSEADDR|SOF_REUSEPORT|SOF_KEEPALIVE|SOF_DONTROUTE)
 
 /** Global variables of this module, kept in a struct for efficient access using base+index. */
 struct ip_globals

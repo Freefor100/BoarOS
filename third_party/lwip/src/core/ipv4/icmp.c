@@ -263,12 +263,15 @@ icmp_input(struct pbuf *p, struct netif *inp)
     case ICMP_DUR:
     case ICMP_TE:
     case ICMP_PP:
+    case ICMP_RD:
       if (type == ICMP_DUR) {
         MIB2_STATS_INC(mib2.icmpindestunreachs);
       } else if (type == ICMP_TE) {
         MIB2_STATS_INC(mib2.icmpintimeexcds);
-      } else {
+      } else if (type == ICMP_PP) {
         MIB2_STATS_INC(mib2.icmpinparmprobs);
+      } else {
+        MIB2_STATS_INC(mib2.icmpinredirects);
       }
 #if CHECKSUM_CHECK_ICMP
       IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_ICMP) {

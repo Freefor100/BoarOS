@@ -1625,7 +1625,9 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
     netif = netif_get_by_index(pcb->netif_idx);
   } else {
     /* check if we have a route to the remote host */
-    netif = boaros_netns_ip_route(pcb->boaros_netns, local_ip, &remote_ip);
+    netif = IP_IS_V4(&remote_ip) && ip_get_option(pcb, SOF_DONTROUTE) ?
+        boaros_netns_ip4_onlink(pcb->boaros_netns, ip_2_ip4(&remote_ip)) :
+        boaros_netns_ip_route(pcb->boaros_netns, local_ip, &remote_ip);
   }
   if (netif == NULL || netif->boaros_netns != pcb->boaros_netns) {
     /* Don't even try to send a SYN packet if we have no route since that will fail. */

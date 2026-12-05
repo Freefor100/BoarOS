@@ -145,6 +145,7 @@ boaros_ipv4_cached_mtu(struct netif *netif, const ip4_addr_t *destination, int *
 void
 boaros_ipv4_pmtu_clear(struct netif *netif)
 {
+  if (netif->boaros_ipv4_redirects) boaros_ipv4_redirect_clear(netif);
   if (!netif->boaros_ipv4_pmtu_count) return;
   for (unsigned i = 0; i < LWIP_ARRAYSIZE(ip4_pmtu); ++i)
     if (ip4_pmtu[i].interface == netif) ip4_pmtu[i].interface = NULL;
@@ -1052,7 +1053,8 @@ boaros_ipv4_path_resolve(struct boaros_ipv4_path *path, struct netif *netif,
   }
   ip4_addr_t next_hop;
   const ip4_addr_t *neighbor = dst;
-  if (netif->boaros_route_namespace && boaros_netns_next_hop(netif, dst, &next_hop)) {
+  if ((netif->boaros_route_namespace || netif->boaros_ipv4_redirects) &&
+      boaros_netns_next_hop(netif, dst, &next_hop)) {
     neighbor = &next_hop;
   } else if (!ip4_addr_net_eq(dst, src, netif_ip4_netmask(netif))) {
     return;

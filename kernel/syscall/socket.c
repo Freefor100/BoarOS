@@ -310,6 +310,7 @@ static int socket_option(int level, int name, enum kernel_socket_option *option)
         case 2: *option = KERNEL_SOCKET_REUSEADDR; return 0;
         case 3: *option = KERNEL_SOCKET_TYPE; return 0;
         case 4: *option = KERNEL_SOCKET_ERROR; return 0;
+        case 5: *option = KERNEL_SOCKET_DONTROUTE; return 0;
         case 6: *option = KERNEL_SOCKET_BROADCAST; return 0;
         case 7: *option = KERNEL_SOCKET_SNDBUF; return 0;
         case 8: *option = KERNEL_SOCKET_RCVBUF; return 0;

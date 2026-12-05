@@ -33,6 +33,15 @@ unsigned kernel_netns_igmp_limit(const struct kernel_net_namespace *, enum kerne
 unsigned kernel_netns_interface_find_key(const char *, size_t);
 unsigned kernel_netns_interface_next_key(unsigned key, char name[16]);
 int kernel_netns_interface_metadata(unsigned key, unsigned *mtu, uint8_t mac[6]);
+enum kernel_ipv4_redirect_control {
+    KERNEL_IPV4_ACCEPT_REDIRECTS,
+    KERNEL_IPV4_SECURE_REDIRECTS,
+    KERNEL_IPV4_SHARED_MEDIA,
+    KERNEL_IPV4_REDIRECT_CONTROL_COUNT,
+};
+#define KERNEL_IPV4_REDIRECT_DEFAULT  UINT32_MAX
+int kernel_netns_ipv4_redirect_control(enum kernel_ipv4_redirect_control, unsigned key,
+                                       int write, unsigned *value);
 int kernel_netns_igmp_control(enum kernel_igmp_control, unsigned key, int write, unsigned *value);
 unsigned kernel_socket_buffer_max(int sending);
 int kernel_set_socket_buffer_max(int sending,unsigned value);

@@ -425,6 +425,10 @@ netif_add(struct netif *netif,
   netif_set_addr(netif, ipaddr, netmask, gw);
 #endif /* LWIP_IPV4 */
 
+#if LWIP_IPV4
+  boaros_ipv4_redirect_init(netif);
+#endif
+
   /* call user specified initialization function for netif */
   if (init(netif) != ERR_OK) {
     return NULL;
