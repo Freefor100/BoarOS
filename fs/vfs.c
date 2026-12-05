@@ -16,6 +16,7 @@
 #include <kernel/irq.h>
 #include <kernel/errno.h>
 #include <kernel/process_acct.h>
+#include <kernel/namespace.h>
 #include <kernel/procfs.h>
 
 /* Also linked by VFS test binaries without the scheduler accounting owner. */
@@ -28,6 +29,11 @@
 #pragma weak kernel_procfs_mount_policy
 #pragma weak kernel_procfs_parse_options
 #pragma weak kernel_procfs_publish_policy
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_mount_namespace_base
+#pragma weak kernel_namespace_put
+#pragma weak kernel_userns_can_see
+#endif
 #include <kernel/file_mapping.h>
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
@@ -538,9 +544,11 @@ int kernel_vfs_exec_metadata(struct kernel_vfs_file *file,struct kernel_vfs_exec
     const struct kernel_vfs_file *data=kernel_vfs_data_file(file);
     struct kernel_vfs_node *node=data->private_data;
     KERNEL_LOCK_SCOPE(io);kernel_vfs_node_lock(node,&io,0);
+    const struct kernel_credentials *cred=kernel_credentials_current();
     *out=(struct kernel_vfs_exec_metadata){.mode=node->mode,.uid=node->uid,.gid=node->gid,
-        .nosuid=file->mount->nosuid,
-        .readable=!node_dac_permission(node,kernel_credentials_current(),4U)};
+        .nosuid=file->mount->nosuid || (node->instance->user_owner &&
+            !kernel_userns_can_see(node->instance->user_owner,cred->user_namespace)),
+        .readable=!node_dac_permission(node,cred,4U)};
     return read_filecap && !out->nosuid && node->instance->ops->exec_metadata
         ? node->instance->ops->exec_metadata(node,out) : 0;
 }
@@ -1427,9 +1435,11 @@ static int release_instance_owned(struct kernel_vfs_instance *instance)
     if (fanotify) fanotify->retire_instance(instance);
     struct kernel_heap *heap=instance->heap;
     char *source=instance->owned_source_name;
+    struct kernel_namespace *user_owner=instance->user_owner;
     int result=instance->ops->unmount(&instance->backend_mount);
     if (!result) {
         if (source) kernel_heap_release(heap,source);
+        if (user_owner) kernel_namespace_put(user_owner);
         if (release) release(storage);
         return 0;
     }
@@ -1778,6 +1788,40 @@ static uint64_t next_propagation_group=1,propagation_visit;
 #define PROP_UNBINDABLE UINT64_C(131072)
 #define CLONE_PROP_SLAVE 1U
 #define CLONE_PROP_SHARED 2U
+#define CLONE_LESS_PRIVILEGED 4U
+
+enum {
+    MOUNT_LOCK_RDONLY = 1U, MOUNT_LOCK_NOSUID = 2U,
+    MOUNT_LOCK_NODEV = 4U, MOUNT_LOCK_NOEXEC = 8U,
+    MOUNT_LOCK_ATIME = 16U, MOUNT_LOCK_EDGE = 32U,
+};
+
+static void lock_inherited_view(struct kernel_vfs_mount *mount, bool edge)
+{
+    if (kernel_vfs_mount_is_readonly(mount)) mount->read_only=1;
+    mount->inherited_locks |= MOUNT_LOCK_ATIME |
+        (mount->read_only ? MOUNT_LOCK_RDONLY : 0) |
+        (mount->nosuid ? MOUNT_LOCK_NOSUID : 0) |
+        (mount->nodev ? MOUNT_LOCK_NODEV : 0) |
+        (mount->noexec ? MOUNT_LOCK_NOEXEC : 0) |
+        (edge ? MOUNT_LOCK_EDGE : 0);
+}
+
+/* Mount topology and state protect the root's weak namespace pointer. */
+static struct kernel_namespace *mount_tree_user_owner(struct kernel_vfs_mount *mount)
+{
+    while (mount->parent) mount=mount->parent;
+    struct kernel_mount_namespace *ns=mount->namespace_owner;
+    return ns?kernel_mount_namespace_base(ns)->user_owner:NULL;
+}
+
+static bool mount_attributes_locked(const struct kernel_vfs_mount *mount,
+    uint64_t cleared, uint8_t atime)
+{
+    unsigned locked=mount->inherited_locks;
+    return (cleared & locked & 15U) ||
+        ((locked & MOUNT_LOCK_ATIME) && atime!=mount->atime_policy);
+}
 
 static void propagation_unmaster(struct kernel_vfs_mount *m)
 {
@@ -1830,7 +1874,8 @@ static void propagation_forget(struct kernel_vfs_mount *m)
 }
 static void propagation_copy(struct kernel_vfs_mount *source,struct kernel_vfs_mount *copy,unsigned flags)
 {
-    if (flags&CLONE_PROP_SLAVE) {
+    if ((flags&CLONE_PROP_SLAVE) ||
+        ((flags&CLONE_LESS_PRIVILEGED) && source->propagation_group)) {
         propagation_master(copy,source);
         if(flags&CLONE_PROP_SHARED)propagation_share(copy,NULL);
     } else {
@@ -1884,6 +1929,13 @@ static int mount_attribute_order(const void *a,const void *b)
     uintptr_t y=(uintptr_t)((const struct mount_attribute_entry *)b)->instance;
     return (x>y)-(x<y);
 }
+static uint8_t mount_attribute_atime(uint8_t atime,uint64_t set,uint64_t clear)
+{
+    if(clear&0x70U)atime=(atime&VFS_ATIME_NODIR)|
+        ((set&0x70U)==0x10U?VFS_ATIME_NONE:(set&0x70U)==0x20U?VFS_ATIME_STRICT:0);
+    if((set|clear)&0x80U)atime=(atime&~VFS_ATIME_NODIR)|((set&0x80U)?VFS_ATIME_NODIR:0);
+    return atime;
+}
 int kernel_vfs_set_mount_attributes(struct kernel_vfs_path *root,uint64_t set,uint64_t clear,
     uint64_t propagation,int recursive)
 {
@@ -1906,6 +1958,9 @@ int kernel_vfs_set_mount_attributes(struct kernel_vfs_path *root,uint64_t set,ui
         for(size_t i=0;i<count;i++) {
             struct kernel_vfs_mount *m=entries[i].mount;
             if(m->retired || m->namespace_retiring){error=-KERNEL_EINVAL;break;}
+            if(mount_attributes_locked(m,clear&~set,mount_attribute_atime(m->atime_policy,set,clear))){
+                error=-KERNEL_EPERM;break;
+            }
             if(entries[i].instance->quiescing){error=-KERNEL_EIO;break;}
             if((set&1U) && !m->read_only && m->write_openers){error=-KERNEL_EBUSY;break;}
         }
@@ -1920,10 +1975,7 @@ int kernel_vfs_set_mount_attributes(struct kernel_vfs_path *root,uint64_t set,ui
             if((set|clear)&8U)m->noexec=!!(set&8U);
             if ((set | clear) & VFS_MOUNT_ATTR_NOSYMFOLLOW)
                 __atomic_store_n(&m->nosymfollow, !!(set & VFS_MOUNT_ATTR_NOSYMFOLLOW), __ATOMIC_RELAXED);
-            if(clear&0x70U)m->atime_policy=(m->atime_policy&VFS_ATIME_NODIR)|
-                ((set&0x70U)==0x10U?VFS_ATIME_NONE:(set&0x70U)==0x20U?VFS_ATIME_STRICT:0);
-            if((set|clear)&0x80U)m->atime_policy=(m->atime_policy&~VFS_ATIME_NODIR)|
-                ((set&0x80U)?VFS_ATIME_NODIR:0);
+            m->atime_policy=mount_attribute_atime(m->atime_policy,set,clear);
         }
     }
     for(size_t i=count;i--;)kernel_lock_scope_release(&entries[i].guard);
@@ -1949,6 +2001,8 @@ static int clone_one_view(struct kernel_vfs_mount *source,struct kernel_vfs_dent
         mount->read_only=source->read_only;mount->nosuid=source->nosuid;mount->nodev=source->nodev;
         mount->noexec=source->noexec;mount->silent=source->silent;mount->atime_policy=source->atime_policy;mount->source_name=instance->backend_mount.source_name;
         mount->nosymfollow=source->nosymfollow;
+        mount->inherited_locks=source->inherited_locks;
+        if (flags&CLONE_LESS_PRIVILEGED) lock_inherited_view(mount,false);
     }
     mount->propagation_staged=1;
     propagation_copy(source,mount,flags);
@@ -1977,13 +2031,19 @@ static int clone_mount_view(struct kernel_vfs_mount *source,struct kernel_vfs_de
 {
     struct kernel_vfs_mount *copy_root=NULL;
     int result=clone_one_view(source,root,flags,&copy_root);if (result) return result;
+    if (!paths) copy_root->inherited_locks&=~MOUNT_LOCK_EDGE;
     struct kernel_vfs_mount *cursor=recursive ? source->first_child : NULL,*parent_copy=copy_root;
     result=remap_cloned_paths(source,copy_root,paths,remapped);
     while (cursor && !result) {
+        if (!paths && cursor->unbindable && (cursor->inherited_locks&MOUNT_LOCK_EDGE) &&
+            dentry_below(cursor->covered_path->dentry,cursor->parent==source ? root : cursor->parent->root_dentry)) {
+            result=-KERNEL_EPERM;break;
+        }
         if ((paths || !cursor->unbindable) && (paths ||
             dentry_below(cursor->covered_path->dentry,cursor->parent==source ? root : cursor->parent->root_dentry))) {
             struct kernel_vfs_mount *copy=NULL;
             result=clone_one_view(cursor,cursor->root_dentry,flags,&copy);if (result) break;
+            if (flags&CLONE_LESS_PRIVILEGED) copy->inherited_locks|=MOUNT_LOCK_EDGE;
             struct kernel_vfs_path *covered=NULL;
             result=path_wrap(parent_copy,cursor->covered_path->dentry,&covered);
             if (!result) result=mount_attach_one(copy,covered);
@@ -2151,6 +2211,7 @@ static int mount_attach_propagated(struct kernel_vfs_mount *origin,struct kernel
             }
         }
         if(!error) {
+            struct kernel_namespace *origin_user=mount_tree_user_owner(covered->file.mount);
             if(moving) {
                 old_root=origin->root_path;old_covered=origin->covered_path;
                 if(origin->parent)unpublish_mount_edge(origin);
@@ -2159,8 +2220,13 @@ static int mount_attach_propagated(struct kernel_vfs_mount *origin,struct kernel
             for(size_t i=0;i<targets.count;i++) {
                 struct propagation_target *t=&targets.items[i];
                 if(!t->tree || !propagation_active(t->parent))continue;
+                if (i && mount_tree_user_owner(t->covered->file.mount)!=origin_user)
+                    for (struct kernel_vfs_mount *m=t->tree;m;m=kernel_vfs_mount_next(m,t->tree))
+                        lock_inherited_view(m,m!=t->tree);
                 struct kernel_vfs_path *overmount_root=NULL;
                 if(t->overmount_point) {
+                    t->tree->inherited_locks|=t->overmount->inherited_locks&MOUNT_LOCK_EDGE;
+                    t->overmount->inherited_locks&=~MOUNT_LOCK_EDGE;
                     overmount_root=t->overmount->root_path;t->old_covered=t->overmount->covered_path;
                     unpublish_mount_edge(t->overmount);
                 }
@@ -2251,10 +2317,38 @@ int kernel_vfs_reuse_cgroup_tree(struct kernel_heap *heap,
     }
     return 1;
 }
+static bool locked_mount_below(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *root)
+{
+    for (struct kernel_vfs_mount *child=mount->first_child;child;child=child->next_sibling)
+        if ((child->inherited_locks&MOUNT_LOCK_EDGE) && dentry_below(child->covered_path->dentry,root))
+            return true;
+    return false;
+}
+
+bool kernel_vfs_proc_mount_visible(struct kernel_vfs_mount *top,struct kernel_vfs_mount *candidate)
+{
+    KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
+    if (kernel_procfs_mount_policy(candidate)&KERNEL_PROC_MOUNT_PIDONLY) return true;
+    for (struct kernel_vfs_mount *mount=top;mount;mount=kernel_vfs_mount_next(mount,top)) {
+        struct kernel_vfs_instance *instance=mount->private_data;
+        if (!kernel_procfs_is_mount(mount) || mount->root_dentry!=instance->root_name ||
+            (kernel_procfs_mount_policy(mount)&KERNEL_PROC_MOUNT_PIDONLY)) continue;
+        bool readonly=instance->read_only || (mount->inherited_locks&MOUNT_LOCK_RDONLY);
+        bool atime=mount->inherited_locks&MOUNT_LOCK_ATIME;
+        if ((readonly && !kernel_vfs_mount_is_readonly(candidate)) ||
+            (atime && mount->atime_policy!=candidate->atime_policy) ||
+            locked_mount_below(mount,mount->root_dentry)) continue;
+        candidate->inherited_locks|=(readonly?MOUNT_LOCK_RDONLY:0)|(atime?MOUNT_LOCK_ATIME:0);
+        return true;
+    }
+    return false;
+}
+
 int kernel_vfs_clone_tree(struct kernel_vfs_path *source,int recursive,struct kernel_vfs_path **owner)
 {
     KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
     if(source->file.mount->unbindable)return -KERNEL_EINVAL;
+    if (!recursive && locked_mount_below(source->file.mount,source->dentry)) return -KERNEL_EINVAL;
     struct kernel_vfs_mount *tree=NULL;
     int error=clone_mount_view(source->file.mount,source->dentry,recursive,0,&tree,NULL,NULL);
     if(error)return error;
@@ -2278,6 +2372,7 @@ int kernel_vfs_bind_mount(struct kernel_vfs_path *source,struct kernel_vfs_path 
     KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
     if (instance->quiescing) return -KERNEL_EIO;
     if (source->file.mount->unbindable) return -KERNEL_EINVAL;
+    if (!recursive && locked_mount_below(source->file.mount,source->dentry)) return -KERNEL_EINVAL;
     struct kernel_vfs_mount *mount=NULL;
     int result=clone_mount_view(source->file.mount,source->dentry,recursive,0,&mount,NULL,NULL);
     if (!result) result=kernel_vfs_mount_attach(mount,target);
@@ -2285,12 +2380,14 @@ int kernel_vfs_bind_mount(struct kernel_vfs_path *source,struct kernel_vfs_path 
     return result;
 }
 int kernel_vfs_copy_mount_tree(struct kernel_vfs_mount *top,
-    struct kernel_vfs_path *const source[3],struct kernel_vfs_path *destination[3])
+    struct kernel_vfs_path *const source[3],struct kernel_vfs_path *destination[3],
+    bool less_privileged)
 {
     KERNEL_SERVICE_SCOPE(service);
     KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
     struct kernel_vfs_mount *copy=NULL;
-    int result=clone_mount_view(top,top->root_dentry,1,0,&copy,source,destination);
+    int result=clone_mount_view(top,top->root_dentry,1,less_privileged?CLONE_LESS_PRIVILEGED:0,
+        &copy,source,destination);
     if (result) return result;
     if (!destination[0]) __builtin_trap();
     /* chroot/cwd may retain a path from a detached or foreign mount. */
@@ -2428,7 +2525,8 @@ int kernel_vfs_umount(struct kernel_vfs_path *root,unsigned flags)
     if(!root || !root->references || (flags && flags!=KERNEL_VFS_MNT_DETACH &&
         flags!=KERNEL_VFS_MNT_EXPIRE))return -KERNEL_EINVAL;
     struct kernel_vfs_mount *origin=root->file.mount;
-    if(!origin->parent || origin->root_path!=root)return -KERNEL_EINVAL;
+    if(!origin->parent || origin->root_path!=root ||
+       (origin->inherited_locks&MOUNT_LOCK_EDGE))return -KERNEL_EINVAL;
     if(flags==KERNEL_VFS_MNT_EXPIRE) {
         if(!mount_view_idle(origin,root))return -KERNEL_EBUSY;
         if(!__atomic_exchange_n(&origin->expiry_mark,1U,__ATOMIC_RELAXED))return -KERNEL_EAGAIN;
@@ -2605,7 +2703,8 @@ int kernel_vfs_pivot_root(const struct kernel_fs_context *fs,struct kernel_vfs_p
     if(c->propagation_group || (b->parent && b->parent->propagation_group) ||
        (a->parent && a->parent->propagation_group))return -KERNEL_EINVAL;
     if(a==b || a==c)return -KERNEL_EBUSY;
-    if(!kernel_vfs_path_is_mount_root(old) || !kernel_vfs_path_is_mount_root(next) || !b->parent)
+    if(!kernel_vfs_path_is_mount_root(old) || !kernel_vfs_path_is_mount_root(next) || !b->parent ||
+       (b->inherited_locks&MOUNT_LOCK_EDGE))
         return -KERNEL_EINVAL;
     int own_root=!a->root_path,error=0;
     struct kernel_vfs_path *old_root=own_root?old:a->root_path,*next_root=b->root_path,*ex_cover=b->covered_path;
@@ -2620,6 +2719,8 @@ int kernel_vfs_pivot_root(const struct kernel_fs_context *fs,struct kernel_vfs_p
         else if(put_old->dentry->mountpoints==UINT32_MAX || c->child_mounts==UINT32_MAX)error=-KERNEL_EOVERFLOW;
         if(!error) {
             struct kernel_vfs_path *root_cover=a->covered_path;
+            b->inherited_locks|=a->inherited_locks&MOUNT_LOCK_EDGE;
+            a->inherited_locks&=~MOUNT_LOCK_EDGE;
             unpublish_mount_edge(b);
             if(a->parent){unpublish_mount_edge(a);publish_mount_edge(b,root_cover,next_root);}
             else b->root_path=next_root;
@@ -2652,7 +2753,7 @@ int kernel_vfs_move_mount(struct kernel_vfs_path *source,struct kernel_vfs_path 
            (!mount->propagation_group && !mount->master))return -KERNEL_EINVAL;
         propagation_copy(mount,to,0);return 0;
     }
-    if(flags&~0x200U)return -KERNEL_EINVAL;
+    if((flags&~0x200U) || (mount->inherited_locks&MOUNT_LOCK_EDGE))return -KERNEL_EINVAL;
     if (((source->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR) !=
         ((target->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)) return -KERNEL_EINVAL;
 
@@ -7475,6 +7576,9 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
         if ((original^proc_policy)&KERNEL_PROC_MOUNT_PIDONLY) return -KERNEL_EINVAL;
     }
     int read_only=(mask&1U)?!!(flags&1U):instance->read_only, result=0;
+    if (mask==UINT64_MAX &&
+        mount_attributes_locked(mount,~flags,
+            kernel_vfs_atime_policy(flags,mount->atime_policy,1))) return -KERNEL_EPERM;
     if (flags & 4096U) {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         if (read_only && !mount->read_only && mount->write_openers) return -KERNEL_EBUSY;

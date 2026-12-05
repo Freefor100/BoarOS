@@ -72,7 +72,7 @@ struct kernel_vfs_mount {
     struct kernel_vfs_mount *instance_next, **instance_previous;
     struct kernel_vfs_mount *namespace_retirement_next;
     uint8_t atime_policy; /* 0=relatime; NOATIME/STRICT/NODIR are per-view. */
-    uint8_t nosymfollow;
+    uint8_t nosymfollow, inherited_locks;
     uint8_t unbindable,namespace_retiring,propagation_staged,detached_tree,external_owner;
     uint8_t paths_closing;
     uint32_t expiry_mark;
@@ -92,7 +92,9 @@ int kernel_vfs_change_propagation(struct kernel_vfs_path *,uint64_t type,int rec
 int kernel_vfs_mount_contains(struct kernel_vfs_mount *, const struct kernel_vfs_path *);
 int kernel_vfs_mount_reachable(struct kernel_vfs_mount *,const struct kernel_vfs_path *root);
 int kernel_vfs_copy_mount_tree(struct kernel_vfs_mount *top,
-    struct kernel_vfs_path *const source[3], struct kernel_vfs_path *destination[3]);
+    struct kernel_vfs_path *const source[3], struct kernel_vfs_path *destination[3],
+    bool less_privileged);
+bool kernel_vfs_proc_mount_visible(struct kernel_vfs_mount *top,struct kernel_vfs_mount *candidate);
 /* Consume the private tree owner; detach at the existing lock-free reap point. */
 void kernel_vfs_retire_mount_tree(struct kernel_vfs_mount *);
 /* Transfer the attached source view and its children; existing owners retain

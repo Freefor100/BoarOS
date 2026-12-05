@@ -29,7 +29,8 @@
     - `MNT_EXPIRE`（`4`）：标记挂载为过期（首次标记，再次无忙访问时卸载；禁止与 `MNT_FORCE`/`MNT_DETACH` 合用或用于根挂载，违者 `-EINVAL`）。
     - `UMOUNT_NOFOLLOW`（`8`）：解析 `target` 末级分量时不跟随符号链接。
 - **BoarOS 支持范围与限制**：
-  - 需具备 `CAP_SYS_ADMIN` 能力（否则 `-EPERM`）；支持 `MNT_DETACH`、`MNT_EXPIRE`、`UMOUNT_NOFOLLOW`；仅传 `MNT_FORCE` 未配合 `MNT_EXPIRE` 或含其他未知标志位时返回 `-ENOTSUP`；`target` 非挂载根或不在当前挂载命名空间返回 `-EINVAL`。
+  - 调用者须在当前挂载命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。目标为锁定的继承挂载时，普通卸载和 `MNT_DETACH` 均返回 `EINVAL`。目标须是当前挂载命名空间中的挂载根。
+  - 支持 `MNT_DETACH`、`MNT_EXPIRE` 和 `UMOUNT_NOFOLLOW`。单独使用 `MNT_FORCE` 或传入未支持的标志返回 `ENOTSUP`。
 
 ## `mount`
 
@@ -48,7 +49,7 @@
     - 挂载点语义标志：`MS_RDONLY(1)`、`MS_NOSUID(2)`、`MS_NODEV(4)`、`MS_NOEXEC(8)`、`MS_SYNCHRONOUS(16)`、`MS_DIRSYNC(128)`、`MS_NOSYMFOLLOW(256)`、`MS_NOATIME(1024)`、`MS_NODIRATIME(2048)`、`MS_SILENT(32768)`、`MS_RELATIME(1<<21)`、`MS_STRICTATIME(1<<24)`。
   - `data`：以逗号分隔的挂载选项字符串（`overlay` 最长按 `KERNEL_MOUNT_OPTIONS_MAX` 导入，其余常规文件系统上限 `256` 字节）。
 - **BoarOS 支持范围与限制**：
-  - 需 `CAP_SYS_ADMIN`（`-EPERM`）。支持 `mount_types[]` 全部 15 种文件系统、`overlay` 选项解析与 `devtmpfs` 自动初始化 loop 驱动。
+  - 调用者须在当前挂载命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。初始用户命名空间的管理员可创建表中全部 15 种文件系统。子用户命名空间可创建 `tmpfs`，也可在拥有目标进程标识符命名空间且符合可见性条件时创建 `proc`。详细条件见[用户命名空间内的挂载](#用户命名空间内的挂载)。
   - **不支持的旧/未实现标志**：`MS_MANDLOCK(64)`、`MS_POSIXACL(1<<16)`、`MS_KERNMOUNT(1<<22)`、`MS_I_VERSION(1<<23)`、`MS_LAZYTIME(1<<25)` 等返回 `-ENOTSUP`；绑定或迁移非当前命名空间挂载返 `-EINVAL`；覆盖相同数据源根挂载返 `-EBUSY`。
 
 ## `pivot_root`
@@ -61,7 +62,7 @@
   - `new_root`：将成为当前挂载命名空间新根的挂载根目录路径。
   - `put_old`：位于 `new_root` 内部用于承接原根挂载点的已存在目录。
 - **BoarOS 支持范围与限制**：
-  - 需 `CAP_SYS_ADMIN`（`-EPERM`）；要求两路径均为目录（否则 `-ENOTDIR`）且同处当前挂载命名空间内，违背拓扑包含条件返回 `-EINVAL`。
+  - 调用者须在当前挂载命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。两条路径须为目录且同处当前挂载命名空间。若新根位于一个连接被锁定的继承挂载上，返回 `EINVAL`。
 
 ## `unshare`
 
@@ -101,6 +102,14 @@
 用户标识符（User Identifier，UID）和组标识符（Group Identifier，GID）在内核中使用全局编号。用户命名空间的 `uid_map` 与 `gid_map` 每行接受三个十进制整数，依次为子空间起始编号、父空间起始编号、连续编号数。例如向 `/proc/self/uid_map` 写入 `0 1000 1`，会把父空间中的 UID 1000 映射成子空间中的 UID 0。命令查询的编号按调用者的视图转换。发布映射前，查询未映射的编号得到 65534。
 
 映射一次提交，校验编号范围、重叠和父空间中是否已有对应编号。写入权限由打开文件时的凭据和目标命名空间确定。普通创建者可映射自己的有效 UID。映射自己的有效 GID 前，先向 `/proc/self/setgroups` 写入 `deny`。该约束向子空间继承，禁止撤回。映射父空间 UID 0 还要检查设置文件能力的权限。全局管理员操作使用初始用户命名空间的权限，已接入对象的局部操作使用对象所属用户命名空间的权限。
+
+## 用户命名空间内的挂载
+
+`unshare(CLONE_NEWUSER | CLONE_NEWNS)` 让新的用户命名空间拥有复制后的挂载树。挂载、卸载、移动挂载及修改挂载属性时，内核检查调用者在这个所有者空间中的 `CAP_SYS_ADMIN`。创建文件系统和重配置整个文件系统实例时，内核还检查该实例所属用户命名空间。只修改视图属性的 `mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | flags, NULL)` 使用挂载树权限及该视图的属性锁。
+
+- `mount("tmpfs", target, "tmpfs", 0, "mode=0750,uid=0,gid=0")` 创建独立的临时文件系统。根目录的用户和组通过挂载者的身份映射转换，未映射的编号返回 `EINVAL`。新挂载接口可通过 `fsopen("tmpfs", 0)` 建立上下文，再调用 `fsconfig(..., FSCONFIG_CMD_CREATE, ...)`、`fsmount(...)` 和 `move_mount(...)`。
+- `mount("proc", target, "proc", 0, NULL)` 以调用者所在的进程标识符（Process Identifier，PID）命名空间确定进程目录的可见范围。通过 `fsopen("proc", 0)` 创建的上下文在打开时记录该范围。调用者须在目标 PID 命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。子用户命名空间新建完整视图时，已有完整 `proc` 根须处于可见状态，且已有挂载锁定的只读和访问时间属性须延续。`subset=pid` 将新视图限制在进程相关条目。
+- 复制到权限较低的用户命名空间时，继承的共享挂载改为单向接收上游传播。继承的子挂载锁定其连接，单独卸载或移动返回 `EINVAL`。复制时已有的只读、禁止使用设备文件、禁止执行和禁止通过文件获得特权属性，以及访问时间策略均受保护。重挂载或 `mount_setattr()` 尝试解除这些限制时返回 `EPERM`。递归绑定保留受锁定的子挂载。
 
 ## `open_tree`
 
@@ -145,7 +154,7 @@
   - `fs_name`：目标文件系统类型名（须在 15 种支持列表内，否则 `-ENODEV`）。
   - `flags`：仅支持 `0` 或 `FSOPEN_CLOEXEC(1)`，其它值返 `-EINVAL`。
 - **BoarOS 支持范围与限制**：
-  - 需 `CAP_SYS_ADMIN`；返回用于后续 `fsconfig` / `fsmount` 的上下文描述符，最大类型名长度以 `BOAROS_PAGE_SIZE` 为限。
+  - 调用者须在当前挂载命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。返回的上下文描述符用于后续 `fsconfig` 和 `fsmount`。具体文件系统的创建权限在提交创建命令时检查。
 
 ## `fsconfig`
 
@@ -178,7 +187,7 @@
     - `MOUNT_ATTR_RDONLY(1)`、`NOSUID(2)`、`NODEV(4)`、`NOEXEC(8)`、`NODIRATIME(0x80)`、`NOSYMFOLLOW(0x200000)`；
     - 访问时间策略位 `0x70` 仅限 `0`（`RELATIME`）、`0x10`（`NOATIME`）、`0x20`（`STRICTATIME`），其余组合返 `-EINVAL`。
 - **BoarOS 支持范围与限制**：
-  - 需 `CAP_SYS_ADMIN`；同一个创建完成的 `fs_fd` 仅可实例化一次（状态机 `phase == 1 -> 2`，重复调用返 `-EBUSY`）。注意：`flags` 的 **`FSMOUNT_NAMESPACE(0x02)`** 是固定参考 Linux 定义的命名空间创建标志（将新挂载装入独立新挂载命名空间），而非过时测试中的非法标志。
+  - 普通调用检查挂载命名空间及文件系统实例的管理权限。`FSMOUNT_NAMESPACE` 将新挂载装入独立的挂载命名空间，目前由初始用户命名空间的管理员使用。已经创建的上下文成功生成挂载描述符后，重复调用返回 `EBUSY`。
 
 ## `fspick`
 
@@ -189,7 +198,7 @@
 - **参数与宏解析**：
   - `flags`（`0..15`）：支持 `FSPICK_CLOEXEC(1)`、`FSPICK_SYMLINK_NOFOLLOW(2)`、`FSPICK_NO_AUTOMOUNT(4)`、`FSPICK_EMPTY_PATH(8)`；未知位返 `-EINVAL`。
 - **BoarOS 支持范围与限制**：
-  - 需 `CAP_SYS_ADMIN`；路径必须指向挂载根本身（否则 `-EINVAL`），返回可配合 `fsconfig(..., FSCONFIG_CMD_RECONFIGURE)` 使用的配置句柄。
+  - 调用者须在当前挂载命名空间的所属用户命名空间中具备 `CAP_SYS_ADMIN`。路径须指向该命名空间内的挂载根。使用返回的上下文执行 `fsconfig(fd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0)` 时，还需具备文件系统实例的管理权限。
 
 ## `mount_setattr`
 

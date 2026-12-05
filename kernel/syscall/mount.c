@@ -115,17 +115,14 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
     result = kernel_vfs_path_resolve(fs_paths.cwd,
               fs_paths.root, target, 1, &covered);
     if (result) goto Finish;
-    if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN)) {result=-KERNEL_EPERM;goto Finish;}
+    if(!kernel_mount_may_change(fs)) {result=-KERNEL_EPERM;goto Finish;}
     if(flags & ~(LINUX_MS_RDONLY|LINUX_MS_NOSUID|LINUX_MS_NODEV|LINUX_MS_NOEXEC|VFS_MS_SYNC_FLAGS|VFS_MS_NOSYMFOLLOW|LINUX_MS_SILENT|LINUX_MS_REMOUNT|LINUX_MS_BIND|LINUX_MS_MOVE|LINUX_MS_REC|UINT64_C(1966080)|UINT64_C(1024)|2048U|2097152U|16777216U)) {result=-KERNEL_ENOTSUP;goto Finish;}
-    if (!(flags & (LINUX_MS_BIND | LINUX_MS_MOVE | LINUX_MS_REMOUNT)) && !strcmp(type, "devtmpfs")) {
-        result = kernel_loop_initialize(fs->heap);
-        if (result) goto Finish;
-    }
     kernel_vfs_mount_topology_lock(&topology);
     struct kernel_vfs_mount *top=kernel_fs_context_mount_root(fs);
     if (!kernel_vfs_mount_contains(top,covered)) {result=-KERNEL_EINVAL;goto Finish;}
     if (flags & LINUX_MS_REMOUNT) {
-        result=kernel_vfs_remount(covered,flags,options);
+        result=(flags&LINUX_MS_BIND) || kernel_mount_may_reconfigure(kernel_vfs_path_mount(covered))?
+            kernel_vfs_remount(covered,flags,options):-KERNEL_EPERM;
         goto Finish;
     }
     if (flags & LINUX_MS_BIND) {
@@ -168,6 +165,10 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
     if(!kernel_mount_type_supported(type)){result=-KERNEL_ENODEV;goto Finish;}
     storage->parameters.flags=flags;
     result=kernel_mount_create(fs,&storage->parameters,kernel_credentials_current(),0,&created);
+    if (!result && !strcmp(type,"proc") &&
+        kernel_mount_namespace_base(fs->namespace)->user_owner &&
+        !kernel_vfs_proc_mount_visible(top,kernel_vfs_path_mount(created)))
+        result=-KERNEL_EPERM;
     if (!result && kernel_vfs_path_is_mount_root(covered) &&
         created->file.mount->private_data==covered->file.mount->private_data)
         result=-KERNEL_EBUSY;
@@ -208,7 +209,7 @@ static __attribute__((noinline)) int unmount_filesystem(struct kernel_mm *mm,
     result = kernel_vfs_path_resolve(fs_paths.cwd,
              fs_paths.root, target, !(flags & UMOUNT_NOFOLLOW_FLAG), &root);
     if (result) goto Finish;
-    if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN)) {result=-KERNEL_EPERM;goto Finish;}
+    if(!kernel_mount_may_change(fs)) {result=-KERNEL_EPERM;goto Finish;}
     kernel_process_acct_lock(&accounting);
     kernel_vfs_mount_topology_lock(&topology);
     if (!kernel_vfs_mount_contains(kernel_fs_context_mount_root(fs),root)) {
@@ -226,6 +227,7 @@ static __attribute__((noinline)) int unmount_filesystem(struct kernel_mm *mm,
         goto Finish;
     }
     if (!flags && mount==kernel_vfs_path_mount(fs_paths.root)) {
+        if (!kernel_mount_may_reconfigure(mount)) {result=-KERNEL_EPERM;goto Finish;}
         uint64_t flags=1U|(mount->nosuid?2U:0U)|(mount->nodev?4U:0U)|
             (mount->noexec?8U:0U)|(mount->nosymfollow?VFS_MS_NOSYMFOLLOW:0U)|(mount->silent?32768U:0U) |
             kernel_vfs_super_sync_flags(mount->private_data);
@@ -339,16 +341,18 @@ static int mount_api(struct kernel_task *caller,struct kernel_mm *mm,
         if((flags&3U)==3U)return -KERNEL_EINVAL;
     }
     if(nr==429) {
-        if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))return -KERNEL_EPERM;
+        if(!kernel_mount_may_change(fs))return -KERNEL_EPERM;
         if(flags&~0x377U || (flags&0x300U)==0x300U)return -KERNEL_EINVAL;
     }
     if(nr==442) {
         int error=import_mount_attributes(mm,request,&attr);
         if(error)return error;
         if(!attr.set && !attr.clear && !attr.propagation)return 0;
+        if(!kernel_mount_may_change(fs))return -KERNEL_EPERM;
     }
     if(nr==428 && (flags&3U) &&
-       !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))return -KERNEL_EPERM;
+       ((flags&2U)?!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN):
+           !kernel_mount_may_change(fs)))return -KERNEL_EPERM;
     /* These owners span lookup and publication. Reuse the existing pathname
      * allocation for their storage instead of retaining a deep stack frame. */
     struct mount_api_context *call __attribute__((cleanup(mount_api_finish)))=NULL;
@@ -412,7 +416,7 @@ static int mount_api(struct kernel_task *caller,struct kernel_mm *mm,
         if(!error)error=import_string(mm,names,KERNEL_FS_PATH_MAX,request->arguments[1]);
         if(!error)error=mount_api_path(files,&call->paths,KERNEL_FS_AT_FDCWD,names,0,1,&call->target,&call->target_fd);
         if(!error && !((kernel_vfs_path_mode(call->target)&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR))error=-KERNEL_ENOTDIR;
-        if(!error && !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
+        if(!error && !kernel_mount_may_change(fs))error=-KERNEL_EPERM;
         if(!error && (!source_here || !kernel_vfs_mount_contains(top,call->target)))error=-KERNEL_EINVAL;
         if(!error)error=kernel_vfs_pivot_root(fs,call->source,call->target);
     }
@@ -479,7 +483,8 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
     unsigned flags=(unsigned)request->arguments[request->number==430?1:request->number==432?1:2];
     if(request->number==432){
         if(flags&~3U)return -KERNEL_EINVAL;
-        if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))return -KERNEL_EPERM;
+        if((flags&2U)?!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN):
+            !kernel_mount_may_change(fs))return -KERNEL_EPERM;
         unsigned attrs=(unsigned)request->arguments[2];
         if(attrs&~(0xffU|VFS_MOUNT_ATTR_NOSYMFOLLOW))return -KERNEL_EINVAL;
         if((attrs&0x70U)!=0 && (attrs&0x70U)!=0x10U && (attrs&0x70U)!=0x20U)return -KERNEL_EINVAL;
@@ -490,7 +495,7 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
         int error=kernel_mount_context_mount(file,fs,flags,attrs,&result);
         return error?error:install_context_file(files,&result,flags&1U);
     }
-    if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))return -KERNEL_EPERM;
+    if(!kernel_mount_may_change(fs))return -KERNEL_EPERM;
     if(flags&~(request->number==430?1U:15U))return -KERNEL_EINVAL;
     if(request->number==430){
         char *type=NULL;
@@ -512,6 +517,7 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
     error=mount_api_path(files,&call->paths,(int32_t)request->arguments[0],call->name,flags&8U,!(flags&2U),&call->source,&call->source_fd);
     if(error)return error;
     if(!kernel_vfs_path_is_mount_root(call->source))return -KERNEL_EINVAL;
+    if(!kernel_vfs_mount_contains(kernel_fs_context_mount_root(fs),call->source))return -KERNEL_EINVAL;
     struct kernel_open_file_description *file=NULL;
     error=kernel_mount_context_open(fs,NULL,call->source,&file);
     return error?error:install_context_file(files,&file,flags&1U);

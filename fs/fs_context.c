@@ -202,7 +202,8 @@ enum kernel_fs_context_status kernel_fs_context_acquire(
 
 static enum kernel_fs_context_status fork_context(
     struct kernel_fs_context *destination,
-    const struct kernel_fs_context *source, int copy_namespace, int *copy_error)
+    const struct kernel_fs_context *source, int copy_namespace,
+    struct kernel_namespace *user_owner, int *copy_error)
 {
     if (destination == 0 || source == 0 || destination == source) {
         return KERNEL_FS_CONTEXT_STATUS_INVALID_ARGUMENT;
@@ -232,9 +233,12 @@ static enum kernel_fs_context_status fork_context(
         struct kernel_mount_namespace *copy=mount_namespace_create(heap);
         if (copy) {
             struct kernel_vfs_path *original[3]={ns->top,paths.root,paths.cwd},*cloned[3]={0};
-            int result=kernel_vfs_copy_mount_tree(kernel_vfs_path_mount(ns->top),original,cloned);
+            copy->base.user_owner=kernel_namespace_get(user_owner);
+            int result=kernel_vfs_copy_mount_tree(kernel_vfs_path_mount(ns->top),original,cloned,
+                ns->base.user_owner!=user_owner);
             if (result) {
                 *copy_error=result;
+                kernel_namespace_put(copy->base.user_owner);
                 kernel_heap_release(heap,copy);
             } else {
                 copy->top=cloned[0];copy->copied_tree=1;
@@ -251,13 +255,13 @@ static enum kernel_fs_context_status fork_context(
 
 enum kernel_fs_context_status kernel_fs_context_fork(struct kernel_fs_context *destination,
     const struct kernel_fs_context *source)
-{ return fork_context(destination,source,0,NULL); }
+{ return fork_context(destination,source,0,NULL,NULL); }
 
 int kernel_fs_context_fork_mount_namespace(struct kernel_fs_context *destination,
-    const struct kernel_fs_context *source)
+    const struct kernel_fs_context *source,struct kernel_namespace *user_owner)
 {
     int error=0;
-    enum kernel_fs_context_status status=fork_context(destination,source,1,&error);
+    enum kernel_fs_context_status status=fork_context(destination,source,1,user_owner,&error);
     return error?error:!status?0:status==KERNEL_FS_CONTEXT_STATUS_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EINVAL;
 }
 
@@ -287,11 +291,11 @@ void kernel_fs_context_exchange_paths_namespace(struct kernel_fs_context *fs,
 }
 
 int kernel_fs_context_prepare_unshare(struct kernel_fs_context *next,
-    const struct kernel_fs_context *fs,int new_mount_namespace)
+    const struct kernel_fs_context *fs,int new_mount_namespace,struct kernel_namespace *user_owner)
 {
     if (!next || !empty_context(next)) return -KERNEL_EINVAL;
     int result;
-    if (new_mount_namespace) result=kernel_fs_context_fork_mount_namespace(next,fs);
+    if (new_mount_namespace) result=kernel_fs_context_fork_mount_namespace(next,fs,user_owner);
     else {
         {
             KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);

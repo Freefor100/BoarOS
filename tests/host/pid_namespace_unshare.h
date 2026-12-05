@@ -49,8 +49,9 @@ enum kernel_fs_context_status kernel_fs_context_fork(struct kernel_fs_context *t
     if(kernel_heap_allocate_zeroed(&scheduler.identity_heap,1,1,&record))return KERNEL_FS_CONTEXT_STATUS_NO_MEMORY;
     to->record=record;to->state=KERNEL_FS_CONTEXT_LIVE;return 0;
 }
-int kernel_fs_context_prepare_unshare(struct kernel_fs_context *to,const struct kernel_fs_context *from,int mount)
+int kernel_fs_context_prepare_unshare(struct kernel_fs_context *to,const struct kernel_fs_context *from,int mount,struct kernel_namespace *user_owner)
 {
+    (void)user_owner;
     if(mount)mount_copies++;
     else if(!shared_fs)return 0;
     return kernel_fs_context_fork(to,from)?-KERNEL_ENOMEM:0;

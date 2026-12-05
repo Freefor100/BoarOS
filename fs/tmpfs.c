@@ -13,9 +13,14 @@
 #include <kernel/page.h>
 #include <kernel/errno.h>
 #include <kernel/time.h>
+#include <kernel/namespace.h>
 #include <arch/mmu.h>
 #include "../third_party/lwext4/include/misc/tree.h"
 #include <string.h>
+
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_userns_id_down
+#endif
 
 /* Fixed Linux mm/shmem.c BOGO_DIRENT_SIZE: includes . and .. in i_size. */
 #define TMPFS_DIRENT_SIZE 20U
@@ -1177,15 +1182,31 @@ static size_t memory_number(const char *p, size_t n, uint64_t *value)
     *value = v;
     return j;
 }
+struct tmpfs_mount_options {
+    size_t pages;
+    uint64_t inodes;
+    uint32_t mode,uid,gid;
+};
+
 static int parse_mount_parameter(uint64_t total,const char *key,size_t keylen,
-    const char *value,size_t length,size_t *pages,uint64_t *inodes,uint32_t *mode)
+    const char *value,size_t length,struct tmpfs_mount_options *options)
 {
     if(!value)return -KERNEL_EINVAL;
     uint64_t v;
     if(keylen==4&&!memcmp(key,"mode",4)){
         int error=number(value,length,8,&v);
         if(error||v>UINT32_MAX)return -KERNEL_EINVAL;
-        *mode=(uint32_t)v&07777;return 0;
+        options->mode=(uint32_t)v&07777;return 0;
+    }
+    if(keylen==3 && (!memcmp(key,"uid",3) || !memcmp(key,"gid",3))){
+        if(number(value,length,10,&v) || v>=UINT32_MAX)return -KERNEL_EINVAL;
+        bool group=key[0]=='g';
+        const struct kernel_namespace *ns=kernel_credentials_current()->user_namespace;
+        uint32_t id=ns?kernel_userns_id_down(ns,group,(uint32_t)v,1):(uint32_t)v;
+        if(id==UINT32_MAX)return -KERNEL_EINVAL;
+        if(group)options->gid=id;
+        else options->uid=id;
+        return 0;
     }
     size_t consumed=memory_number(value,length,&v);
     int size=keylen==4&&!memcmp(key,"size",4);
@@ -1193,19 +1214,19 @@ static int parse_mount_parameter(uint64_t total,const char *key,size_t keylen,
         v=((v<<BOAROS_PAGE_SHIFT)*total)/100;consumed++;
     }
     if(!length||consumed!=length)return -KERNEL_EINVAL;
-    if(size)*pages=(v+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
-    else if(keylen==9&&!memcmp(key,"nr_blocks",9)&&v<=INT64_MAX)*pages=v;
-    else if(keylen==9&&!memcmp(key,"nr_inodes",9)&&v<=UINT64_MAX/TMPFS_INODE_SPACE)*inodes=v;
+    if(size)options->pages=(v+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
+    else if(keylen==9&&!memcmp(key,"nr_blocks",9)&&v<=INT64_MAX)options->pages=v;
+    else if(keylen==9&&!memcmp(key,"nr_inodes",9)&&v<=UINT64_MAX/TMPFS_INODE_SPACE)options->inodes=v;
     else return -KERNEL_EINVAL;
     return 0;
 }
-static int parse_mount_options(uint64_t total,const char *options,size_t *pages,uint64_t *inodes,uint32_t *mode)
+static int parse_mount_options(uint64_t total,const char *options,struct tmpfs_mount_options *result)
 {
     for(const char *p=options?options:"";*p;){
         const char *end=p;while(*end&&*end!=',')end++;
         const char *eq=p;while(eq<end&&*eq!='=')eq++;
         if(eq==end)return -KERNEL_EINVAL;
-        int error=parse_mount_parameter(total,p,(size_t)(eq-p),eq+1,(size_t)(end-eq-1),pages,inodes,mode);
+        int error=parse_mount_parameter(total,p,(size_t)(eq-p),eq+1,(size_t)(end-eq-1),result);
         if(error)return error;
         p=*end?end+1:end;
     }
@@ -1213,9 +1234,9 @@ static int parse_mount_options(uint64_t total,const char *options,size_t *pages,
 }
 int kernel_tmpfs_check_mount_parameter(struct kernel_heap *heap,const char *key,const char *value)
 {
-    size_t pages=0;uint64_t inodes=0;uint32_t mode=0;
+    struct tmpfs_mount_options options={0};
     return parse_mount_parameter(physical_page_total(heap->page_allocator),key,strlen(key),
-        value,value?strlen(value):0,&pages,&inodes,&mode);
+        value,value?strlen(value):0,&options);
 }
 
 struct huge_mount_options {
@@ -1337,8 +1358,12 @@ static int ramfs_create(struct kernel_heap *heap,uint64_t flags,const char *opti
         m->inode_limit=parameters.inodes;
     } else {
         uint64_t total=physical_page_total(heap->page_allocator);
-        m->pages.limit=total/2;m->inode_limit=m->pages.limit;
-        r=parse_mount_options(total,options,&m->pages.limit,&m->inode_limit,&mode);
+        struct tmpfs_mount_options parameters={
+            .pages=total/2,.inodes=total/2,.uid=uid,.gid=gid,.mode=mode,
+        };
+        r=parse_mount_options(total,options,&parameters);
+        m->pages.limit=parameters.pages;m->inode_limit=parameters.inodes;
+        uid=parameters.uid;gid=parameters.gid;mode=parameters.mode;
     }
     if(r) {dispose(m,m);return r;}
     struct tmp_inode *i=0; r=allocate(m,sizeof(*i),(void **)&i);
@@ -1517,11 +1542,9 @@ static int devtmpfs_initialize(struct kernel_heap *heap)
 int kernel_devtmpfs_mount(struct kernel_heap *heap, const char *options, struct kernel_vfs_path **owner)
 {
     if (options && *options) {
-        size_t pages = 0;
-        uint64_t inodes = 0;
-        uint32_t mode = 0;
+        struct tmpfs_mount_options parameters={0};
         int error = parse_mount_options(physical_page_total(heap->page_allocator),
-            options, &pages, &inodes, &mode);
+            options, &parameters);
         if (error) return error;
     }
     KERNEL_SERVICE_SCOPE(service);

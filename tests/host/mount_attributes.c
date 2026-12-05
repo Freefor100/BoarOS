@@ -882,15 +882,15 @@ static void namespace_uts(struct kernel_vfs_mount *mount)
     struct kernel_fs_context fs={0},candidate={0};
     assert(!kernel_fs_context_create(&fs,mount,&heap));
     allocation_calls=0;allocation_fail_at=1;
-    assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0)&&
+    assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)&&
         candidate.state==KERNEL_FS_CONTEXT_EMPTY&&!allocation_calls);
     allocation_fail_at=0;
     struct kernel_fs_context shared={0};assert(!kernel_fs_context_acquire(&shared,&fs));
     allocation_calls=0;allocation_fail_at=1;
-    assert(kernel_fs_context_prepare_unshare(&candidate,&fs,0)==-KERNEL_ENOMEM&&
+    assert(kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)==-KERNEL_ENOMEM&&
         candidate.state==KERNEL_FS_CONTEXT_EMPTY&&kernel_fs_context_is_live(&shared));
     allocation_fail_at=0;
-    assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0)&&kernel_fs_context_is_live(&candidate));
+    assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)&&kernel_fs_context_is_live(&candidate));
     struct kernel_fs_context previous={0};
     kernel_fs_context_exchange(&fs,&candidate,&previous);
     assert(kernel_fs_context_is_live(&previous)&&candidate.state==KERNEL_FS_CONTEXT_MOVED);
@@ -912,7 +912,7 @@ static void namespace_shared_fs(struct kernel_vfs_mount *mount)
 {
     struct kernel_fs_context fs={0},peer={0},target={0},candidate={0},old={0};
     assert(!kernel_fs_context_create(&fs,mount,&heap)&&!kernel_fs_context_acquire(&peer,&fs));
-    assert(!kernel_fs_context_fork_mount_namespace(&target,&fs));
+    assert(!kernel_fs_context_fork_mount_namespace(&target,&fs,NULL));
     uint64_t original=kernel_fs_context_namespace_id(&fs),selected=kernel_fs_context_namespace_id(&target);
     assert(original!=selected);
     struct kernel_fs_mounts target_mounts=kernel_fs_context_mounts_snapshot(&target);
@@ -931,7 +931,7 @@ static void namespace_shared_fs(struct kernel_vfs_mount *mount)
     assert(current.root==next.root&&current.cwd==next.cwd&&current.umask==0071);
     assert(shared.root==current.root&&shared.cwd==current.cwd&&shared.umask==0071);
     assert(replaced.root==before.root&&replaced.cwd==before.cwd&&kernel_fs_context_namespace_id(&old)==original);
-    struct kernel_fs_context foreign={0};assert(!kernel_fs_context_fork_mount_namespace(&foreign,&peer));
+    struct kernel_fs_context foreign={0};assert(!kernel_fs_context_fork_mount_namespace(&foreign,&peer,NULL));
     struct kernel_fs_paths foreign_paths=kernel_fs_context_snapshot(&foreign);
     assert(foreign_paths.root==shared.root&&foreign_paths.cwd==shared.cwd);
     assert(kernel_fs_context_namespace_id(&foreign)!=original&&kernel_fs_context_namespace_id(&foreign)!=selected);
