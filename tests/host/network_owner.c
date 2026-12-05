@@ -7021,6 +7021,18 @@ static void packet_tap_contract(void)
     CHECK(raw->packets_head->next && !cooked->packets_head->next);
     frame[14]=0xff;
     CHECK(raw->packets_head->data[14]==0xab && cooked->packets_head->data[0]==0xab);
+    /* A chained receive buffer can split the destination address itself. */
+    memset(frame,0xff,6);
+    struct pbuf *head=pbuf_alloc(PBUF_RAW,3,PBUF_RAM);
+    struct pbuf *tail=pbuf_alloc(PBUF_RAW,sizeof(frame)-3,PBUF_RAM);
+    CHECK(head && tail);
+    CHECK(pbuf_take(head,frame,3)==ERR_OK && pbuf_take(tail,frame+3,sizeof(frame)-3)==ERR_OK);
+    pbuf_cat(head,tail);
+    kernel_socket_packet_ethernet(n,head,NULL,head->tot_len,0);
+    pbuf_free(head);
+    CHECK(raw->packets_tail->address.link_packet_type==PACKET_BROADCAST &&
+        raw->packets_tail->address.port==0x88b5 &&
+        !memcmp(raw->packets_tail->data,frame,sizeof(frame)));
     struct kernel_socket_protocol_scope protocol;kernel_socket_protocol_enter(&protocol);
     kernel_socket_packet_detach(n);
     netif_remove(n);

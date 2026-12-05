@@ -3193,12 +3193,9 @@ static int packet_frame_read(void *object,int64_t offset,void *buffer,uint32_t l
     return 0;
 }
 
-static void packet_tap(struct netif *interface,struct packet_frame *view,unsigned type,
-    struct kernel_socket *sender)
+static void packet_tap(struct netif *interface,struct packet_frame *view,
+    const unsigned char *header,unsigned type,struct kernel_socket *sender)
 {
-    unsigned char header[PACKET_ETH_HEADER];
-    view->start=0;
-    if (packet_frame_read(view,0,header,sizeof(header))) return;
     uint16_t protocol=(uint16_t)header[12]<<8|header[13];
     uint32_t index=kernel_netns_interface_index(interface);
     uint16_t hardware=view->prefix || !interface->hwaddr_len ? 772 : 1;
@@ -3281,15 +3278,18 @@ static void packet_capture_ethernet(struct netif *interface,const struct pbuf *p
 {
     KERNEL_NO_RECLAIM_IO;
     struct packet_frame view={.pbuf=pbuf,.bytes=bytes,.length=size};
+    unsigned char scratch[PACKET_ETH_HEADER];
+    const unsigned char *header=pbuf ?
+        pbuf_get_contiguous(pbuf,scratch,sizeof(scratch),sizeof(scratch),0) : bytes;
+    if (!header) return;
     unsigned type=PACKET_OUTGOING;
     if (!outgoing) {
-        const unsigned char *dest=bytes;
         static const unsigned char broadcast[6]={255,255,255,255,255,255};
-        type=!__builtin_memcmp(dest,broadcast,6) ? PACKET_BROADCAST :
-            (dest[0]&1U) ? PACKET_MULTICAST :
-            __builtin_memcmp(dest,interface->hwaddr,6) ? PACKET_OTHERHOST : PACKET_HOST;
+        type=!__builtin_memcmp(header,broadcast,6) ? PACKET_BROADCAST :
+            (header[0]&1U) ? PACKET_MULTICAST :
+            __builtin_memcmp(header,interface->hwaddr,6) ? PACKET_OTHERHOST : PACKET_HOST;
     }
-    packet_tap(interface,&view,type,NULL);
+    packet_tap(interface,&view,header,type,NULL);
 }
 
 void kernel_socket_packet_ethernet(struct netif *interface,const struct pbuf *pbuf,
@@ -3324,8 +3324,8 @@ void kernel_socket_packet_loopback(struct netif *interface,const struct pbuf *pb
     struct netif *loop=kernel_netns_interface(interface->boaros_netns,1);
     if (loop) interface=loop;
     struct packet_frame view={.pbuf=pbuf,.prefix=header,.length=pbuf->tot_len+sizeof(header)};
-    packet_tap(interface,&view,PACKET_OUTGOING,NULL);
-    packet_tap(interface,&view,PACKET_HOST,NULL);
+    packet_tap(interface,&view,header,PACKET_OUTGOING,NULL);
+    packet_tap(interface,&view,header,PACKET_HOST,NULL);
     kernel_socket_protocol_leave(&protocol);
 }
 
@@ -6709,8 +6709,8 @@ static int packet_send_frame(struct kernel_socket_write_request *request)
     if (!result) {
         KERNEL_NO_RECLAIM_IO;
         struct packet_frame view={.bytes=packet->data,.length=bytes};
-        packet_tap(interface,&view,PACKET_OUTGOING,socket);
-        if (interface==loop) packet_tap(interface,&view,PACKET_HOST,NULL);
+        packet_tap(interface,&view,packet->data,PACKET_OUTGOING,socket);
+        if (interface==loop) packet_tap(interface,&view,packet->data,PACKET_HOST,NULL);
         result=(int)packet->length;
     }
     if (payload && (result<0 || ip_input(payload,interface)!=ERR_OK)) pbuf_free(payload);
