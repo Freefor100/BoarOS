@@ -94,6 +94,7 @@ struct kernel_pid_registry {
     struct kernel_task *shutdown_reaper; /* Weak task owner until final TGID detach. */
     struct kernel_pid_registry *shutdown_next;
     struct kernel_heap *heap; /* Non-NULL only for scheduler-owned heap storage. */
+    struct kernel_namespace *user_owner;
     uint64_t namespace_id;
     struct kernel_process_acct *accounting; /* Owned by the accounting control lock. */
     struct kernel_pid *child_reaper; /* Weak: the TGID role owns the identity. */

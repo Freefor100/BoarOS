@@ -313,7 +313,7 @@
   /* LA64: */ long pid = syscall(SYS_clone, flags, stack, parent_tid, child_tid, tls);
   /* 对照标准 C 库回调式封装：int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...); */
   ```
-- **调用层与支持范围**：标准 C 库 `clone()` 的第 1 参数是子任务入口函数 `fn`，由 C 库在子任务切换新栈后调用 `fn(arg)`；直接经 `syscall(SYS_clone, ...)` 陷入内核时，父任务得到子任务 PID、子任务从同一位置继续执行并得到 `0`。支持线程模式（`VM | SIGHAND | THREAD`）、`FORK`/`VFORK` 进程模式、可选 `FS`/`FILES`/`PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND` 及已实现的 5 种命名空间。**不支持 `CLONE_PARENT`、`NEWUSER`、`NEWCGROUP`（返回 `-ENOTSUP`）与 `CLONE_NEWTIME`（返 `-EINVAL`）**；禁止同设 `PARENT_SETTID | PIDFD`。
+- **调用层与支持范围**：标准 C 库 `clone()` 的第 1 参数是子任务入口函数 `fn`，由 C 库在子任务切换新栈后调用 `fn(arg)`；直接经 `syscall(SYS_clone, ...)` 陷入内核时，父任务得到子任务 PID、子任务从同一位置继续执行并得到 `0`。支持线程模式（`VM | SIGHAND | THREAD`）、`FORK`/`VFORK` 进程模式、可选 `FS`/`FILES`/`PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND` 和命名空间标志（含 `CLONE_NEWUSER`）。`CLONE_PARENT`、`CLONE_NEWCGROUP` 及 `CLONE_NEWTIME` 尚待接入；禁止同设 `PARENT_SETTID | PIDFD`。
 
 ## `execve`
 
@@ -397,7 +397,7 @@
   struct clone_args args = { .flags = CLONE_PIDFD, .pidfd = (uintptr_t)&pidfd, .exit_signal = SIGCHLD };
   long pid = syscall(SYS_clone3, &args, sizeof(args));
   ```
-- **支持与不支持**：支持 `size` 在 `[64, PAGE_SIZE]` 并检查尾部全零，另支持 `CLONE_CLEAR_SIGHAND`、`CLONE_INTO_CGROUP`（`size >= 88`）与 `set_tid` 多层 PID 注入；同样**不支持 `CLONE_PARENT`/`NEWUSER`/`NEWCGROUP`/`NEWTIME`**，且禁在 `flags` 低 8 位带退出信号或 `CLONE_DETACHED`。
+- **支持与不支持**：支持 `size` 在 `[64, PAGE_SIZE]` 并检查尾部全零，另支持 `CLONE_CLEAR_SIGHAND`、`CLONE_INTO_CGROUP`（`size >= 88`）与 `set_tid` 多层 PID 注入；同样**不支持 `CLONE_PARENT`/`NEWCGROUP`/`NEWTIME`**，且禁在 `flags` 低 8 位带退出信号或 `CLONE_DETACHED`。
 
 ## `pidfd_getfd`
 

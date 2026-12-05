@@ -8,6 +8,7 @@ struct kernel_heap;
 struct kernel_task;
 struct kernel_exec_security;
 struct kernel_key;
+struct kernel_namespace;
 
 #define KERNEL_CAP_LAST_CAP 40U
 #define KERNEL_CAP_VALID_MASK ((UINT64_C(1) << 41) - 1)
@@ -62,6 +63,7 @@ struct kernel_credentials {
     uint64_t effective,permitted,inheritable,bounding,ambient;
     uint32_t securebits;
     struct kernel_uid_account *account;
+    struct kernel_namespace *user_namespace;
     struct kernel_key *thread_keyring, *process_keyring, *session_keyring;
     uint8_t request_key_default;
 };
@@ -83,6 +85,7 @@ void kernel_credentials_publish(struct kernel_task *,struct kernel_credentials *
 int kernel_credentials_set_account(struct kernel_credentials *,uint32_t uid);
 int kernel_credentials_capable(const struct kernel_credentials *,unsigned capability);
 int kernel_credentials_in_group(const struct kernel_credentials *,uint32_t gid);
+uint32_t kernel_credentials_visible_id(const struct kernel_credentials *,uint32_t,int);
 
 struct kernel_uid_account *kernel_uid_account_get(struct kernel_heap *,uint32_t uid);
 struct kernel_uid_account *kernel_uid_account_get_locked(struct kernel_uid_account *);

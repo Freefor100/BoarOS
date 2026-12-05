@@ -271,7 +271,8 @@ struct kernel_socket {
     uint32_t gc_inflight;
     unsigned gc_mark, passcred;
     uint32_t netlink_references, record_memory, netlink_port;
-    uint8_t netlink_admin;
+    uint32_t diagnostic_inode, diagnostic_uid;
+    uint8_t netlink_admin, netlink_protocol;
     struct kernel_socket *netlink_next;
     struct kernel_socket *packet_next, **packet_previous;
     struct socket_packet_options *packet_options;
@@ -1548,6 +1549,12 @@ static int control_clone(struct kernel_socket_control *source,struct kernel_sock
 }
 void kernel_socket_attach_file(struct kernel_socket *socket,struct kernel_open_file_description *file)
 {
+    if (socket->domain==KERNEL_SOCKET_DOMAIN_INET) {
+        const struct kernel_credentials *cred=kernel_open_file_credentials(file);
+        socket->diagnostic_uid=cred->fsuid;
+        __atomic_store_n(&socket->diagnostic_inode,(uint32_t)kernel_open_file_pseudo_identity(file),__ATOMIC_RELEASE);
+        return;
+    }
     if(!kernel_socket_is_unix(socket))return;
     KERNEL_LOCK_SCOPE(guard);rights_acquire(&guard);
     SOCKET_STATE(state);
@@ -4016,8 +4023,10 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
             socket->packet_options=options;
         }
         socket->netlink_references=1;
-        if(family==KERNEL_SOCKET_AF_NETLINK)
+        if(family==KERNEL_SOCKET_AF_NETLINK) {
+            socket->netlink_protocol=(uint8_t)protocol;
             socket->netlink_admin=kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN);
+        }
         socket->rx_limit=socket->tx_limit=212992;
         socket->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
         kernel_wait_queue_init(&socket->wait);kernel_wait_queue_init(&socket->async_events);
@@ -4387,7 +4396,8 @@ static int netlink_bind(struct kernel_socket *socket,uint32_t port,int automatic
     for(;;) {
         int used=!selected;
         for(struct kernel_socket *p=netlink_ports;p;p=p->netlink_next)
-            if(p->netns_tag==socket->netns_tag && p->netlink_port==selected) {used=1;break;}
+            if(p->netns_tag==socket->netns_tag && p->netlink_protocol==socket->netlink_protocol &&
+               p->netlink_port==selected) {used=1;break;}
         if(!used)break;
         if(port)return -KERNEL_EADDRINUSE;
         selected=netlink_next_port++;
@@ -6655,6 +6665,153 @@ static __attribute__((noinline)) int socket_finish_packet(
 }
 
 #define ROUTE_RESPONSE_MAX 16384U
+
+/* Linux inet_diag wire layout. Reuse the route socket's Netlink framing and
+ * its reply queue, with a distinct protocol and port space. */
+enum { SOCK_DIAG_BY_FAMILY=20, DIAG_TCP=6, DIAG_UDP=17, DIAG_TCP_INFO=2 };
+struct diag_socket_id {
+    uint16_t source_port, destination_port;
+    uint8_t source[16], destination[16];
+    uint32_t interface, cookie[2];
+};
+struct diag_request {
+    uint8_t family, protocol, extensions, pad;
+    uint32_t states;
+    struct diag_socket_id id;
+};
+struct diag_message {
+    uint8_t family, state, timer, retransmits;
+    struct diag_socket_id id;
+    uint32_t expires, receive_queue, write_queue, uid, inode;
+};
+_Static_assert(sizeof(struct diag_request)==56 && sizeof(struct diag_message)==72,"inet_diag ABI");
+
+static uint8_t linux_tcp_state(enum tcp_state state)
+{
+    static const uint8_t states[]={7,10,2,3,1,4,5,8,9,11,6};
+    return (unsigned)state<sizeof(states) ? states[state] : 7;
+}
+static void tcp_info_snapshot(const struct tcp_pcb *,struct kernel_socket_tcp_info *);
+
+/* The caller owns the registry and, on SMP, the PCB owner. The endpoint
+ * guard protects fields updated by user receive and accept paths. */
+static int diag_socket_snapshot(struct kernel_socket *s, const struct diag_request *req,
+    struct diag_message *msg,struct kernel_socket_tcp_info *tcp_info)
+{
+    SOCKET_ENDPOINT(state,s);
+    const struct tcp_pcb *tcp=s->tcp;
+    const struct udp_pcb *udp=s->udp;
+    uint32_t inode=__atomic_load_n(&s->diagnostic_inode,__ATOMIC_ACQUIRE);
+    if (s->destroying || !inode || (!tcp && !udp)) return 0;
+    uint8_t linux_state=tcp ? linux_tcp_state(tcp->state) : s->connected ? 1 : 7;
+    if (!(req->states & (1U<<linux_state))) return 0;
+    struct kernel_socket_address local,remote={0};
+    if (tcp) {
+        address_export(s,&tcp->local_ip,tcp->local_port,&local);
+        if (!s->listening) address_export(s,&tcp->remote_ip,tcp->remote_port,&remote);
+    } else {
+        if (!udp->local_port) return 0; /* The UDP diagnostic table contains bound sockets. */
+        address_export(s,&udp->local_ip,udp->local_port,&local);
+        if (s->connected) address_export(s,&udp->remote_ip,udp->remote_port,&remote);
+    }
+    uint16_t source_port=lwip_htons(local.port),destination_port=lwip_htons(remote.port);
+    if ((req->id.source_port && source_port!=req->id.source_port) ||
+        (req->id.destination_port && destination_port!=req->id.destination_port) ||
+        (req->id.interface && req->id.interface!=s->bound_device)) return 0;
+    *msg=(struct diag_message){.family=s->family,.state=linux_state,
+        .id={.source_port=source_port,.destination_port=destination_port,
+            .interface=s->bound_device,.cookie={inode,0}},
+        .uid=s->diagnostic_uid,.inode=inode};
+    memcpy(msg->id.source,local.bytes,sizeof(msg->id.source));
+    memcpy(msg->id.destination,remote.bytes,sizeof(msg->id.destination));
+    if (tcp && s->listening) {
+        msg->receive_queue=s->pending_live;
+        msg->write_queue=((const struct tcp_pcb_listen *)tcp)->backlog;
+    } else if (tcp) {
+        msg->receive_queue=s->rx_bytes;
+        msg->write_queue=tcp->snd_lbb-tcp->lastack;
+        msg->retransmits=tcp->boaros_rto_retries;
+    } else {
+        msg->receive_queue=s->record_memory;
+        msg->write_queue=s->tx_reserved;
+    }
+    socket_state_release(&state);
+    if (tcp_info) {
+        tcp_info_snapshot(tcp,tcp_info);
+        if (s->listening) {
+            tcp_info->unacked=msg->receive_queue;
+            tcp_info->sacked=msg->write_queue;
+        }
+    }
+    return 1;
+}
+
+static int diag_request_encode(struct route_output *out,const struct route_header *header,
+    const unsigned char *payload,size_t size,uint64_t network_tag,const struct kernel_credentials *reader)
+{
+    struct diag_request req;
+    if (header->type!=SOCK_DIAG_BY_FAMILY)
+        return route_error(out,header,payload,size,-KERNEL_EOPNOTSUPP);
+    if (size<sizeof(req)) return route_error(out,header,payload,size,-KERNEL_EINVAL);
+    memcpy(&req,payload,sizeof(req));
+    if (req.family!=KERNEL_SOCKET_AF_INET && req.family!=KERNEL_SOCKET_AF_INET6)
+        return route_error(out,header,payload,size,-KERNEL_EAFNOSUPPORT);
+    if (req.protocol!=DIAG_TCP && req.protocol!=DIAG_UDP)
+        return route_error(out,header,payload,size,-KERNEL_ENOENT);
+    if (size!=sizeof(req) || (header->flags&ROUTE_F_DUMP)!=ROUTE_F_DUMP)
+        return route_error(out,header,payload,size,-KERNEL_EOPNOTSUPP);
+
+    struct kernel_socket_protocol_scope base;
+    kernel_socket_protocol_enter(&base);
+    int error=0;
+    for (struct kernel_socket *s=inet_sockets;s;s=s->inet_next) {
+        if (s->netns_tag!=network_tag || s->family!=req.family ||
+            s->type!=(req.protocol==DIAG_TCP ? SOCKET_STREAM : SOCKET_DGRAM)) continue;
+        struct diag_message info;
+        struct kernel_socket_tcp_info tcp_info;
+        struct kernel_socket_tcp_info *extra=req.protocol==DIAG_TCP && (req.extensions&(1U<<(DIAG_TCP_INFO-1))) ?
+            &tcp_info : NULL;
+#if BOAROS_USER_SMP
+        struct kernel_socket_protocol_scope remote;
+        unsigned cpu=tcp_socket_cpu(s);
+        if (cpu) tcp_control_enter(&base,&remote,cpu);
+#endif
+        int matches=diag_socket_snapshot(s,&req,&info,extra);
+#if BOAROS_USER_SMP
+        if (cpu) tcp_control_leave(&base,&remote);
+#endif
+        if (!matches) continue;
+        info.uid=kernel_credentials_visible_id(reader,info.uid,0);
+        struct route_header *reply=route_message(out,SOCK_DIAG_BY_FAMILY,2,header->sequence,&info,sizeof(info));
+        if (!reply || (extra && route_attribute(out,reply,DIAG_TCP_INFO,extra,sizeof(*extra)))) {
+            error=-KERNEL_ENOBUFS;
+            break;
+        }
+    }
+    kernel_socket_protocol_leave(&base);
+    if (error) return error;
+    return route_message(out,3,2,header->sequence,(int32_t[]){0},4) ? 0 : -KERNEL_ENOBUFS;
+}
+
+static int diag_encode(struct route_output *out,const unsigned char *data,size_t size,uint64_t network_tag,
+    const struct kernel_credentials *reader)
+{
+    while (size>=sizeof(struct route_header)) {
+        struct route_header h;
+        memcpy(&h,data,sizeof(h));
+        if (h.length<sizeof(h) || h.length>size) break;
+        if (h.flags&ROUTE_F_REQUEST) {
+            int error=diag_request_encode(out,&h,data+sizeof(h),h.length-sizeof(h),network_tag,reader);
+            if (error) return error;
+        }
+        size_t step=route_align(h.length);
+        if (step>size) break;
+        data+=step;
+        size-=step;
+    }
+    return 0;
+}
+
 static int netlink_send(struct kernel_socket_write_request *request)
 {
     struct kernel_socket *socket=request->socket;
@@ -6666,27 +6823,47 @@ static int netlink_send(struct kernel_socket_write_request *request)
     const size_t size=request->payload_size;
     struct route_header h;
     bool small=false;
-    if (size>=sizeof(h) && size<=sizeof(ack)-sizeof(h)-sizeof(int32_t)) {
+    int diagnostic=socket->netlink_protocol==KERNEL_SOCKET_NETLINK_SOCK_DIAG;
+    if (!diagnostic && size>=sizeof(h) && size<=sizeof(ack)-sizeof(h)-sizeof(int32_t)) {
         memcpy(&h,input->data,sizeof(h));
         small=h.length>=sizeof(h) && h.length<=size && size<=route_align(h.length) &&
             route_is_control(h.type);
     }
     KERNEL_NO_RECLAIM_IO;
     void *scratch=NULL;
-    if (!small) {
-        enum kernel_heap_status status=kernel_heap_allocate(socket->heap,
-            ROUTE_RESPONSE_MAX+sizeof(*workspace),&scratch);
-        if (status) {
-            if (status!=KERNEL_HEAP_STATUS_EMPTY) __builtin_trap();
-            return -KERNEL_ENOMEM;
-        }
-        out.data=scratch;
-        out.capacity=ROUTE_RESPONSE_MAX;
-        workspace=(void *)(out.data+ROUTE_RESPONSE_MAX);
+    size_t capacity=ROUTE_RESPONSE_MAX, limit=capacity;
+    if (diagnostic) {
+        SOCKET_ENDPOINT(state,socket);
+        if (socket->rx_limit<=packet_charge(0)) return -KERNEL_ENOBUFS;
+        limit=socket->rx_limit-packet_charge(0);
+        if (capacity>limit) capacity=limit;
     }
-    struct kernel_net_namespace *ns=socket->net_namespace?socket->net_namespace:kernel_netns_initial();
-    int result=route_encode(&out,input->data,size,
-        ns,kernel_task_current(),socket->heap,socket->netlink_admin,workspace);
+    int result;
+    for (;;) {
+        if (!small) {
+            enum kernel_heap_status status=kernel_heap_allocate(socket->heap,
+                capacity+(diagnostic ? 0 : sizeof(*workspace)),&scratch);
+            if (status) {
+                if (status!=KERNEL_HEAP_STATUS_EMPTY) __builtin_trap();
+                return -KERNEL_ENOMEM;
+            }
+            out.data=scratch;
+            out.capacity=capacity;
+            out.used=0;
+            if (!diagnostic) workspace=(void *)(out.data+capacity);
+        }
+        if (!diagnostic) {
+            struct kernel_net_namespace *ns=socket->net_namespace?socket->net_namespace:kernel_netns_initial();
+            result=route_encode(&out,input->data,size,ns,kernel_task_current(),socket->heap,
+                socket->netlink_admin,workspace);
+            break;
+        }
+        result=diag_encode(&out,input->data,size,socket->netns_tag,
+            kernel_open_file_credentials(request->pin));
+        if (result!=-KERNEL_ENOBUFS || capacity==limit) break;
+        kernel_heap_release(socket->heap,scratch);
+        capacity=capacity>limit/2U ? limit : capacity*2U;
+    }
     if(!result && out.used) {
         /* Queue only exact-sized storage: quota tracks the allocation, not
          * a small payload retained in the maximum-size encoding workspace. */
@@ -8500,10 +8677,8 @@ int kernel_socket_set_option(struct kernel_socket *socket,
  * are sampled on query/retirement, never by walking queues on normal packets. */
 static void tcp_info_snapshot(const struct tcp_pcb *pcb, struct kernel_socket_tcp_info *info)
 {
-    static const uint8_t states[]={7,10,2,3,1,4,5,8,9,11,6};
     *info=(struct kernel_socket_tcp_info){.pacing_rate=UINT64_MAX,.max_pacing_rate=UINT64_MAX};
-    if((unsigned)pcb->state>=sizeof(states))__builtin_trap();
-    info->state=states[pcb->state];
+    info->state=linux_tcp_state(pcb->state);
     if(pcb->state==LISTEN)return;
     info->ca_state=(pcb->flags&TF_RTO)?4:(pcb->flags&TF_INFR)?3:pcb->dupacks?1:0;
     info->retransmits=pcb->boaros_rto_retries;

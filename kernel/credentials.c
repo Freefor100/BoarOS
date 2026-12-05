@@ -1,4 +1,5 @@
 #include <kernel/credentials.h>
+#include <kernel/namespace.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/io_context.h>
@@ -7,6 +8,16 @@
 #include <kernel/task_state.h>
 #include <kernel/wait_internal.h>
 #include <string.h>
+
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+/* Host fixtures with only initial credentials can omit the namespace service. */
+#pragma weak kernel_namespace_get
+#pragma weak kernel_namespace_put
+#pragma weak kernel_userns_id_up
+__attribute__((weak)) int kernel_userns_capable(const struct kernel_credentials *cred,
+    const struct kernel_namespace *target,unsigned cap)
+{ return !target && kernel_credentials_capable(cred,cap); }
+#endif
 
 #define ACCOUNT_BUCKETS 64U
 static struct kernel_uid_account root_account={.references=1};
@@ -214,12 +225,20 @@ int kernel_credentials_in_group(const struct kernel_credentials *cred,uint32_t g
     return 0;
 }
 int kernel_credentials_capable(const struct kernel_credentials *cred,unsigned cap)
-{return cap<=KERNEL_CAP_LAST_CAP&&!!(cred->effective&(UINT64_C(1)<<cap));}
+{return !cred->user_namespace&&cap<=KERNEL_CAP_LAST_CAP&&!!(cred->effective&(UINT64_C(1)<<cap));}
+
+uint32_t kernel_credentials_visible_id(const struct kernel_credentials *cred,uint32_t id,int group)
+{
+    if (!cred->user_namespace) return id;
+    uint32_t visible=kernel_userns_id_up(cred->user_namespace,group,id);
+    return visible==UINT32_MAX?65534U:visible;
+}
 struct kernel_credentials *kernel_credentials_clone(struct kernel_heap *heap,const struct kernel_credentials *old)
 {
     struct kernel_credentials *candidate=0;
     if(!heap||kernel_heap_allocate(heap,sizeof(*candidate),(void **)&candidate)!=KERNEL_HEAP_STATUS_OK)return 0;
     *candidate=*old;candidate->heap=heap;candidate->references=1;
+    if (candidate->user_namespace) kernel_namespace_get(candidate->user_namespace);
     if(candidate->groups){uint32_t before=__atomic_fetch_add(&candidate->groups->references,1,__ATOMIC_RELAXED);if(!before||before==UINT32_MAX)__builtin_trap();}
     {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);kernel_uid_account_get_locked(candidate->account);}
     kernel_keys_credentials_get(candidate);
@@ -242,6 +261,7 @@ void kernel_credentials_put(const struct kernel_credentials *cred)
     kernel_keys_credentials_put(cred);
     kernel_credential_groups_put(cred->groups);
     kernel_uid_account_put(cred->account);
+    if (cred->user_namespace) kernel_namespace_put(cred->user_namespace);
     kernel_heap_release(cred->heap,(void *)cred);
 }
 void kernel_credentials_publish(struct kernel_task *task,struct kernel_credentials *candidate)

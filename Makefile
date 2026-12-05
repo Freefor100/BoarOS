@@ -430,6 +430,7 @@ COMMON_C_SOURCES := \
 	kernel/time.c \
 	kernel/uts.c \
 	kernel/namespace.c \
+	kernel/user_namespace.c \
 	kernel/ipc_namespace.c \
 	kernel/reboot.c \
 	kernel/cost.c \

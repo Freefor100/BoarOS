@@ -860,8 +860,9 @@ static void fill_linux_vfs_stat(struct kernel_linux_stat *stat,
     stat->st_ino = vfs_stat->ino;
     stat->st_mode = vfs_stat->mode;
     stat->st_nlink = vfs_stat->nlink;
-    stat->st_uid = vfs_stat->uid;
-    stat->st_gid = vfs_stat->gid;
+    const struct kernel_credentials *cred=kernel_credentials_current();
+    stat->st_uid = kernel_credentials_visible_id(cred,vfs_stat->uid,0);
+    stat->st_gid = kernel_credentials_visible_id(cred,vfs_stat->gid,1);
     stat->st_rdev = vfs_stat->rdev;
     stat->st_size = (int64_t)vfs_stat->size;
     stat->st_blksize = (int32_t)vfs_stat->blksize;
@@ -934,7 +935,10 @@ static int copy_stat_to_user(struct kernel_mm *mm,
         struct linux_statx *stat=&output.extended;
         stat->attributes=source->attributes;stat->attributes_mask=source->attributes_mask;
         stat->mask=0x7ff;stat->blksize=source->blksize;
-        stat->nlink=source->nlink;stat->uid=source->uid;stat->gid=source->gid;
+        const struct kernel_credentials *cred=kernel_credentials_current();
+        stat->nlink=source->nlink;
+        stat->uid=kernel_credentials_visible_id(cred,source->uid,0);
+        stat->gid=kernel_credentials_visible_id(cred,source->gid,1);
         stat->mode=source->mode;stat->ino=source->ino;stat->size=source->size;stat->blocks=source->blocks;
         stat->atime=(struct linux_statx_timestamp){source->atime.seconds,source->atime.nanoseconds,0};
         stat->btime=(struct linux_statx_timestamp){0};

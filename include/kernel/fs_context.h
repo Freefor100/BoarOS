@@ -57,6 +57,7 @@ enum kernel_fs_context_status kernel_fs_context_fork(
     const struct kernel_fs_context *source);
 int kernel_fs_context_fork_mount_namespace(struct kernel_fs_context *,
     const struct kernel_fs_context *);
+int kernel_fs_context_shared(const struct kernel_fs_context *);
 /* Empty candidate on success means the existing FS context is exclusive. */
 int kernel_fs_context_prepare_unshare(struct kernel_fs_context *,
     const struct kernel_fs_context *,int new_mount_namespace);

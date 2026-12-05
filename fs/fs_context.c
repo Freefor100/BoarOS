@@ -304,6 +304,12 @@ int kernel_fs_context_prepare_unshare(struct kernel_fs_context *next,
     return result;
 }
 
+int kernel_fs_context_shared(const struct kernel_fs_context *fs)
+{
+    KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+    return kernel_fs_context_is_live(fs) && fs->record->references!=1;
+}
+
 int kernel_fs_context_prepare_namespace(struct kernel_fs_context *next,
     const struct kernel_fs_context *fs,struct kernel_mount_namespace *ns,int allow_shared)
 {

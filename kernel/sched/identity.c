@@ -2,6 +2,7 @@
 #include <kernel/errno.h>
 #include <kernel/socket_task.h>
 #include <kernel/namespace.h>
+#include <kernel/credentials.h>
 
 static void identity_domain_owned(void)
 {
@@ -35,7 +36,10 @@ void process_identity_collect(void)
         }
         if (!id && !space) break;
         if (id) kernel_heap_release(&scheduler.identity_heap, id);
-        if (space && space->heap) kernel_heap_release(space->heap, space);
+        if (space && space->heap) {
+            if(space->user_owner)kernel_namespace_put(space->user_owner);
+            kernel_heap_release(space->heap, space);
+        }
     }
     if (notify) kernel_scheduler_notify_cleanup();
 }
@@ -111,6 +115,7 @@ int process_pid_namespace_snapshot(struct kernel_pid_registry *space,
         .references = 1, .type = KERNEL_NS_PID,
         .id = space->parent ? space->namespace_id : KERNEL_NS_INITIAL_PID_ID,
         .heap = heap, .destroy = pid_namespace_snapshot_destroy,
+        .user_owner=space->user_owner?kernel_namespace_get(space->user_owner):NULL,
     };
     if (!snapshot->base.id) __builtin_trap();
     *owner = &snapshot->base;
@@ -356,6 +361,8 @@ enum kernel_pid_status process_identity_create_new_namespace(struct kernel_task 
         process_identity_collect();
         return KERNEL_PID_STATUS_NO_MEMORY;
     }
+    struct kernel_namespace *user=kernel_credentials_task_locked(task)->user_namespace;
+    if(user)space->user_owner=kernel_namespace_get(user);
     return reserve_identity(task, 0, space, requests, count, may_set_tid);
 }
 

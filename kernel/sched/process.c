@@ -755,8 +755,9 @@ int process_clone_admit(struct kernel_task *child, struct kernel_task *parent, u
 {
     int error = kernel_nproc_acquire(child, parent);
     if (error) return error;
-    if ((flags & KERNEL_NS_ALL) &&
-        !kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_SYS_ADMIN))
+    const struct kernel_credentials *cred = flags & KERNEL_NS_USER ? child->credentials : kernel_credentials_current();
+    if ((flags & (KERNEL_NS_ALL & ~KERNEL_NS_USER)) &&
+        !kernel_userns_capable(cred, cred->user_namespace, KERNEL_CAP_SYS_ADMIN))
         return -KERNEL_EPERM;
     return 0;
 }
@@ -778,7 +779,19 @@ static int clone_namespaces(struct kernel_task *child,struct kernel_task *parent
     else if(!result && parent->net_namespace)
         child->net_namespace=(struct kernel_net_namespace *)kernel_namespace_get(
             kernel_netns_base(parent->net_namespace));
+    struct kernel_namespace *user = child->credentials->user_namespace;
+    if ((flags&KERNEL_NS_UTS) && child->uts_namespace) child->uts_namespace->user_owner=kernel_namespace_get(user);
+    if ((flags&KERNEL_NS_IPC) && child->ipc_namespace) child->ipc_namespace->user_owner=kernel_namespace_get(user);
+    if ((flags&KERNEL_NS_NET) && child->net_namespace) kernel_netns_base(child->net_namespace)->user_owner=kernel_namespace_get(user);
     return result;
+}
+
+static int userns_chrooted(const struct kernel_task *task)
+{
+    struct kernel_fs_mounts mounts=kernel_fs_context_mounts_snapshot(&task->fs);
+    int different=mounts.root!=mounts.top;
+    kernel_fs_mounts_release(&mounts);
+    return different;
 }
 
 static int release_clone_resources(struct kernel_task *thread)
@@ -950,6 +963,11 @@ enum kernel_scheduler_status arch_process_clone_current(
     }
     if (!child->credentials)
         return finish_clone_failure(child,-KERNEL_ENOMEM,linux_result,KERNEL_SCHEDULER_STATUS_OK);
+    if (flags&KERNEL_NS_USER) {
+        int error=userns_chrooted(parent)?-KERNEL_EPERM:
+            kernel_userns_create((struct kernel_credentials *)child->credentials);
+        if (error) return finish_clone_failure(child,error,linux_result,KERNEL_SCHEDULER_STATUS_OK);
+    }
     int admitted=process_clone_admit(child,parent,flags);
     if(admitted)return finish_clone_failure(child,admitted,linux_result,KERNEL_SCHEDULER_STATUS_OK);
     child->limits=thread_clone?kernel_resource_limits_get(parent->limits):
@@ -1016,6 +1034,9 @@ enum kernel_scheduler_status arch_process_clone_current(
         if (flags & LINUX_CLONE_NEWNS) {
             KERNEL_SERVICE_SCOPE(mount_service);
             int error=kernel_fs_context_fork_mount_namespace(&child->fs,&parent->fs);
+            if (!error && child->credentials->user_namespace)
+                kernel_mount_namespace_base(child->fs.namespace)->user_owner=
+                    kernel_namespace_get(child->credentials->user_namespace);
             if (error) return finish_clone_failure(child,error,linux_result,KERNEL_SCHEDULER_STATUS_OK);
             fs_status=KERNEL_FS_CONTEXT_STATUS_OK;
         } else fs_status = (flags & LINUX_CLONE_FS) != 0U
@@ -3588,10 +3609,11 @@ enum kernel_task_status kernel_task_fs_context_borrow(
 static void install_namespaces(struct kernel_task *task,struct kernel_fs_context *fs,
     struct kernel_namespace **uts,struct kernel_namespace **ipc,struct kernel_namespace **net,
     struct kernel_pid_registry *pid,
-    int detach_sem,int shared_paths,int fresh_pid)
+    int detach_sem,int shared_paths,int fresh_pid,struct kernel_credentials *user_cred)
 {
     struct kernel_fs_context previous={0};
     struct kernel_namespace *old_uts=0,*old_ipc=0,*old_net=0;
+    const struct kernel_credentials *old_cred=NULL;
     if(detach_sem)kernel_sem_exit(task);
     {
         KERNEL_RAW_SCOPE(access,&task->files_access);
@@ -3600,6 +3622,11 @@ static void install_namespaces(struct kernel_task *task,struct kernel_fs_context
             else kernel_fs_context_exchange(&task->fs,fs,&previous);
         }
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        if (user_cred) {
+            old_cred=kernel_credentials_task_locked(task);
+            kernel_credentials_changed_locked(task,old_cred,user_cred);
+            task->credentials=user_cred;
+        }
         if(fresh_pid) {
             /* The caller just created this child of its active namespace;
              * transfer the only reference, without a redundant get/put. */
@@ -3618,6 +3645,7 @@ static void install_namespaces(struct kernel_task *task,struct kernel_fs_context
     }
     if(previous.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&previous))__builtin_trap();
     kernel_namespace_put(old_uts);kernel_namespace_put(old_ipc);kernel_namespace_put(old_net);
+    kernel_credentials_put(old_cred);
     if(pid && !fresh_pid)process_identity_collect();
 }
 int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
@@ -3625,14 +3653,22 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
     const uint64_t namespaces=KERNEL_NS_ALL;
     if(flags&~(LINUX_CLONE_FS|LINUX_CLONE_FILES|LINUX_CLONE_THREAD|namespaces|LINUX_CLONE_SYSVSEM))return -KERNEL_EINVAL;
     if(!flags)return 0;
+    struct kernel_credentials *user_cred=NULL;
+    const struct kernel_credentials *current=kernel_credentials_task_locked(task);
+    if (flags&KERNEL_NS_USER) {
+        {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+         if(task->group_leader->group_members!=1)return -KERNEL_EINVAL;}
+        if(userns_chrooted(task))return -KERNEL_EPERM;
+        flags|=LINUX_CLONE_FS;
+    }
     /* In the pinned Linux ksys_unshare NEWPID alone does not imply THREAD. */
     if(flags&LINUX_CLONE_THREAD) {
-        if(!(flags&KERNEL_NS_PID))return -KERNEL_EINVAL; /* No standalone thread unshare. */
+        if(!(flags&(KERNEL_NS_PID|KERNEL_NS_USER)))return -KERNEL_EINVAL; /* No standalone thread unshare. */
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if(task->group_leader->group_members!=1)return -KERNEL_EINVAL;
     }
-    int denied=(flags&namespaces) &&
-        !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN);
+    int denied=(flags&(namespaces&~KERNEL_NS_USER)) && !(flags&KERNEL_NS_USER) &&
+        !kernel_userns_capable(current,current->user_namespace,KERNEL_CAP_SYS_ADMIN);
     KERNEL_SERVICE_SCOPE_IF(service,flags&LINUX_CLONE_FILES);
     if(flags&LINUX_CLONE_FILES) {
         if(finish_files_change(task))return -KERNEL_EIO;
@@ -3644,33 +3680,46 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
     struct kernel_fs_context fs={0};struct kernel_namespace *uts=0,*ipc=0;
     struct kernel_net_namespace *net=NULL;
     struct kernel_pid_registry *pid=NULL;int error=0;
+    if (flags&KERNEL_NS_USER) {
+        user_cred=kernel_credentials_clone(task->files.heap,current);
+        error=user_cred?kernel_userns_create(user_cred):-KERNEL_ENOMEM;
+    }
+    struct kernel_namespace *user=user_cred?user_cred->user_namespace:current->user_namespace;
     /* NEWNS copies even exclusive FS state before the namespace privilege
      * check. On denial prepare only the FS record, never the mount tree. */
-    if(denied && (flags&KERNEL_NS_MNT)) {
+    if(!error && denied && (flags&KERNEL_NS_MNT)) {
         enum kernel_fs_context_status status=kernel_fs_context_fork(&fs,&task->fs);
         if(status)error=status==KERNEL_FS_CONTEXT_STATUS_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EINVAL;
-    } else if(flags&(LINUX_CLONE_FS|KERNEL_NS_MNT))
+    } else if(!error && (flags&(LINUX_CLONE_FS|KERNEL_NS_MNT)))
         error=kernel_fs_context_prepare_unshare(&fs,&task->fs,!!(flags&KERNEL_NS_MNT));
+    if(!error && user && (flags&KERNEL_NS_MNT))
+        kernel_mount_namespace_base(fs.namespace)->user_owner=kernel_namespace_get(user);
     if(!error && denied)error=-KERNEL_EPERM;
     if(!error && (flags&KERNEL_NS_UTS))error=kernel_uts_clone(task->uts_namespace,task->files.heap,&uts);
     if(!error && (flags&KERNEL_NS_IPC))error=kernel_ipc_namespace_create(task->files.heap,&ipc);
     if(!error && (flags&KERNEL_NS_NET))error=kernel_netns_create(task->files.heap,&net);
+    if(uts)uts->user_owner=kernel_namespace_get(user);
+    if(ipc)ipc->user_owner=kernel_namespace_get(user);
+    if(net)kernel_netns_base(net)->user_owner=kernel_namespace_get(user);
     if(!error && (flags&KERNEL_NS_PID)) {
         /* The running caller owns its active identity throughout unshare. */
         struct kernel_pid_registry *active=process_pid_active(task);
         if(!active || task->pid_for_children)error=-KERNEL_EINVAL;
         else if(active->depth==KERNEL_PID_NAMESPACE_MAX_DEPTH)error=-KERNEL_ENOSPC;
         else error=process_pid_namespace_create(active,&scheduler.identity_heap,&pid);
+        if(pid && user)pid->user_owner=kernel_namespace_get(user);
     }
     struct kernel_namespace *net_base=kernel_netns_base(net);
     if(!error) {
         install_namespaces(task,&fs,&uts,&ipc,&net_base,pid,
-            !!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL);
+            !!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL,user_cred);
+        user_cred=NULL;
         if((flags&LINUX_CLONE_FILES) && task->files_change)publish_files_change(task);
     }
     if(flags&LINUX_CLONE_FILES)(void)finish_files_change(task);
     if(fs.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&fs))__builtin_trap();
     kernel_namespace_put(uts);kernel_namespace_put(ipc);kernel_namespace_put(net_base);
+    kernel_credentials_put(user_cred);
     return error;
 }
 int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
@@ -3687,14 +3736,38 @@ int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
         next[kernel_namespace_slot(mask)]=kernel_namespace_get(direct);
     } else if(file->kind!=KERNEL_OPEN_FILE_KIND_PIDFD || !mask || (mask&~all))return -KERNEL_EINVAL;
     const struct kernel_credentials *cred=kernel_credentials_current();
-    if(!kernel_credentials_capable(cred,KERNEL_CAP_SYS_ADMIN) ||
-        ((mask&KERNEL_NS_MNT) && !kernel_credentials_capable(cred,KERNEL_CAP_SYS_CHROOT)))error=-KERNEL_EPERM;
+    if(!direct && !(mask&KERNEL_NS_USER) &&
+       !kernel_userns_capable(cred,cred->user_namespace,KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
     if(!error && !direct) {
         struct kernel_pid *id __attribute__((cleanup(kernel_task_identity_end)))=kernel_pidfd_identity_ref(file);
         error=id?kernel_proc_namespaces_identity_handle(id,mask,next):-KERNEL_ESRCH;
         if(error==-KERNEL_ENOENT)error=-KERNEL_ESRCH;
         else if(error==-KERNEL_EACCES)error=-KERNEL_EPERM;
     }
+    struct kernel_credentials *user_cred=NULL;
+    struct kernel_namespace *user=next[KERNEL_NS_SLOT_USER];
+    if(!error && user) {
+        if(user==(cred->user_namespace?:kernel_userns_initial()))error=-KERNEL_EINVAL;
+        else if(!kernel_userns_capable(cred,user,KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
+        else {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if(task->group_leader->group_members!=1)error=-KERNEL_EINVAL;
+        }
+        if(!error && kernel_fs_context_shared(&task->fs))error=-KERNEL_EINVAL;
+        if(!error) {
+            user_cred=kernel_credentials_clone(task->files.heap,cred);
+            if(!user_cred)error=-KERNEL_ENOMEM;
+            else kernel_userns_enter(user_cred,user);
+        }
+    }
+    const struct kernel_credentials *effective=user_cred?:cred;
+    for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT && !error;++i) {
+        if(i==KERNEL_NS_SLOT_USER || !next[i])continue;
+        if(!kernel_userns_capable(effective,next[i]->user_owner,KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
+    }
+    if(!error && (mask&KERNEL_NS_MNT) &&
+       (!kernel_userns_capable(effective,effective->user_namespace,KERNEL_CAP_SYS_ADMIN) ||
+        !kernel_userns_capable(effective,effective->user_namespace,KERNEL_CAP_SYS_CHROOT)))error=-KERNEL_EPERM;
     struct kernel_pid_registry *pid=process_pid_namespace_registry(next[KERNEL_NS_SLOT_PID]);
     if(!error && (mask&KERNEL_NS_PID)) {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -3704,8 +3777,12 @@ int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
     int shared_paths=(mask&KERNEL_NS_MNT) && (mask&~KERNEL_NS_MNT);
     if(!error && next[KERNEL_NS_SLOT_MNT])error=kernel_fs_context_prepare_namespace(&fs,&task->fs,
         (struct kernel_mount_namespace *)next[KERNEL_NS_SLOT_MNT],shared_paths);
-    if(!error)install_namespaces(task,&fs,&next[KERNEL_NS_SLOT_UTS],&next[KERNEL_NS_SLOT_IPC],
-        &next[KERNEL_NS_SLOT_NET],pid,!!(mask&KERNEL_NS_IPC),shared_paths,0);
+    if(!error) {
+        install_namespaces(task,&fs,&next[KERNEL_NS_SLOT_UTS],&next[KERNEL_NS_SLOT_IPC],
+            &next[KERNEL_NS_SLOT_NET],pid,!!(mask&KERNEL_NS_IPC),shared_paths,0,user_cred);
+        user_cred=NULL;
+    }
+    kernel_credentials_put(user_cred);
     if(fs.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&fs))__builtin_trap();
     for(unsigned i=0;i<KERNEL_NS_SLOT_COUNT;i++)kernel_namespace_put(next[i]);
     return error;
@@ -3767,7 +3844,8 @@ void kernel_credentials_changed_locked(struct kernel_task *task,
     kernel_nproc_credentials_changed_locked(task,old,replacement);
     if (old->euid != replacement->euid || old->egid != replacement->egid ||
         old->fsuid != replacement->fsuid || old->fsgid != replacement->fsgid ||
-        (replacement->permitted & ~old->permitted)) {
+        (replacement->user_namespace==old->user_namespace &&
+         (replacement->permitted & ~old->permitted))) {
         task->parent_death_signal = 0;
         if (task->exec_security) kernel_exec_security_set_dumpable(task->exec_security, 0);
     }

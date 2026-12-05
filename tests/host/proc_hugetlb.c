@@ -24,6 +24,9 @@ int kernel_proc_coredump_filter(kernel_pid_t p,uint64_t i,int t,unsigned *v,int 
 {(void)p;(void)i;(void)t;(void)v;(void)w;abort();}
 #endif
 /* Other generated controls are outside the large-page fixture. */
+int kernel_userns_control(struct kernel_namespace *ns,enum kernel_userns_control kind,int write,
+    const struct kernel_credentials *opener,uint64_t *offset,char *data,size_t capacity,size_t *count)
+{ (void)ns; (void)kind; (void)write; (void)opener; (void)offset; (void)data; (void)capacity; (void)count; abort(); }
 int kernel_proc_timerslack(kernel_pid_t p, uint64_t i, uint64_t *v, int w)
 { (void)p; (void)i; (void)v; (void)w; abort(); }
 unsigned kernel_keys_quota_get(enum kernel_key_quota q) { (void)q; abort(); }

@@ -5,6 +5,17 @@
 
 /* Use real UTS, IPC and PID owners, and model network and file-system creation. */
 static unsigned undo_exits,shared_fs,mount_copies;
+enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *heap,size_t n,void **p)
+{return kernel_heap_allocate_zeroed(heap,1,n,p);}
+void kernel_nproc_credentials_changed_locked(struct kernel_task *task,
+    const struct kernel_credentials *old,const struct kernel_credentials *next)
+{(void)task;assert(old->account==next->account);}
+struct kernel_fs_mounts kernel_fs_context_mounts_snapshot(const struct kernel_fs_context *fs)
+{(void)fs;return (struct kernel_fs_mounts){0};}
+void kernel_fs_mounts_release(struct kernel_fs_mounts *mounts)
+{assert(!mounts->namespace && !mounts->root && !mounts->top);}
+struct kernel_namespace *kernel_mount_namespace_base(struct kernel_mount_namespace *ns)
+{return (struct kernel_namespace *)ns;}
 void scheduler_dl_exit_locked(struct kernel_task *task)
 {(void)task;assert(0);}
 int kernel_files_is_shared(const struct kernel_files *files)
@@ -52,7 +63,7 @@ enum kernel_fs_context_status kernel_fs_context_release(struct kernel_fs_context
 {assert(fs->record);kernel_heap_release(&scheduler.identity_heap,fs->record);*fs=(struct kernel_fs_context){0};return 0;}
 static void unshare_case(struct kernel_task *parent)
 {
-    const uint64_t flags=KERNEL_NS_ALL;
+    const uint64_t flags=KERNEL_NS_ALL&~KERNEL_NS_USER;
     unsigned live=allocations,refs=scheduler.identities.references;
     struct kernel_credentials denied={0};
     scheduler.initialized=KERNEL_SCHEDULER_INITIALIZED;

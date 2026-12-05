@@ -272,6 +272,8 @@ static void namespace_handles_case(void)
             kernel_namespace_put(owners[3]);
             assert(owners[KERNEL_NS_SLOT_NET]==&initial_net && initial_net.references==2);
             kernel_namespace_put(owners[KERNEL_NS_SLOT_NET]);
+            assert(owners[KERNEL_NS_SLOT_USER]==kernel_userns_initial());
+            kernel_namespace_put(owners[KERNEL_NS_SLOT_USER]);
             struct kernel_namespace *thread=0;
             assert(!kernel_proc_namespace_handle(3,ids[2].generation|KERNEL_PROC_THREAD_TARGET,KERNEL_NS_UTS,&thread));
             assert(thread==&namespaces[2][1]);kernel_namespace_put(thread);

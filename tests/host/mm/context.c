@@ -16,6 +16,9 @@ __attribute__((weak)) int kernel_procfs_ipc_file(const struct kernel_vfs_file *f
 __attribute__((weak)) int kernel_procfs_shm_limits_open(const struct kernel_vfs_file *file,
     struct kernel_shm_limits **owner)
 { (void)file; (void)owner; return 0; }
+__attribute__((weak)) int kernel_procfs_user_map_open(const struct kernel_vfs_file *file,
+    struct kernel_namespace **owner)
+{ (void)file; (void)owner; return 0; }
 __attribute__((weak)) void kernel_ipc_shm_limits_put(struct kernel_shm_limits *limits)
 { assert(!limits); }
 __attribute__((weak)) int kernel_ipc_shm_limit_read(const struct kernel_shm_limits *limits,

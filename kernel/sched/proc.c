@@ -31,12 +31,13 @@ int kernel_credentials_may_access_locked(const struct kernel_task *caller,const 
     const struct kernel_credentials *from=caller==kernel_task_current()?
         kernel_credentials_current():kernel_credentials_task_locked(caller),
         *to=kernel_credentials_task_locked(target);
-    if(kernel_credentials_capable(from,KERNEL_CAP_SYS_PTRACE))return 1;
+    if(kernel_userns_capable(from,to->user_namespace,KERNEL_CAP_SYS_PTRACE))return 1;
     uint32_t uid=fscreds?from->fsuid:from->uid,gid=fscreds?from->fsgid:from->gid;
     uint64_t caps=fscreds?from->effective:from->permitted;
     return uid==to->uid && uid==to->euid && uid==to->suid &&
         gid==to->gid && gid==to->egid && gid==to->sgid &&
-        kernel_exec_security_dumpable(target->exec_security)==1 && !(to->permitted&~caps);
+        kernel_exec_security_dumpable(target->exec_security)==1 &&
+        from->user_namespace==to->user_namespace && !(to->permitted&~caps);
 }
 
 int kernel_proc_may_inspect(kernel_pid_t pid,uint64_t generation,int thread)
@@ -699,7 +700,24 @@ int kernel_proc_inode_owner(kernel_pid_t pid,uint64_t identity,int thread,uint32
     if(!id || id->generation!=identity || !task->accounted || task->retirement)return -KERNEL_ENOENT;
     const struct kernel_credentials *cred=kernel_credentials_task_locked(task);
     int dumpable=mode==(KERNEL_VFS_S_IFDIR|0555U) || kernel_exec_security_dumpable(task->exec_security)==1;
-    *uid=dumpable?cred->euid:0;*gid=dumpable?cred->egid:0;return 0;
+    if(dumpable) { *uid=cred->euid;*gid=cred->egid; }
+    else {
+        uint32_t u=kernel_userns_id_down(cred->user_namespace,0,0,1);
+        uint32_t g=kernel_userns_id_down(cred->user_namespace,1,0,1);
+        *uid=u==UINT32_MAX?0:u;*gid=g==UINT32_MAX?0:g;
+    }
+    return 0;
+}
+
+int kernel_proc_userns_pin(int32_t pid,uint64_t identity,struct kernel_namespace **owner)
+{
+    KERNEL_IRQ_SCOPE(proc_irq);
+    SCHEDULER_TASK_BORROW(task,find_resource_owner(pid,identity));
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    if(!task || !proc_resource_matches_locked(task,pid,identity))return -KERNEL_ENOENT;
+    struct kernel_namespace *ns=kernel_credentials_task_locked(task)->user_namespace;
+    *owner=kernel_namespace_get(ns?:kernel_userns_initial());
+    return 0;
 }
 
 int kernel_proc_process_path_acquire(kernel_pid_t pid, uint64_t identity,
@@ -770,6 +788,10 @@ int kernel_proc_namespaces_handle(kernel_pid_t pid,uint64_t identity,uint32_t ma
             if(mask&KERNEL_NS_MNT)snapshot[KERNEL_NS_SLOT_MNT]=kernel_namespace_get(kernel_mount_namespace_base(mounts.namespace));
             if(mask&KERNEL_NS_UTS)snapshot[KERNEL_NS_SLOT_UTS]=kernel_namespace_get(task->uts_namespace);
             if(mask&KERNEL_NS_IPC)snapshot[KERNEL_NS_SLOT_IPC]=kernel_namespace_get(task->ipc_namespace);
+            if(mask&KERNEL_NS_USER) {
+                struct kernel_namespace *user=kernel_credentials_task_locked(task)->user_namespace;
+                snapshot[KERNEL_NS_SLOT_USER]=kernel_namespace_get(user?:kernel_userns_initial());
+            }
             if(mask&KERNEL_NS_NET) {
                 struct kernel_net_namespace *ns=task->net_namespace?task->net_namespace:kernel_netns_initial();
                 snapshot[KERNEL_NS_SLOT_NET]=kernel_namespace_get(kernel_netns_base(ns));
@@ -935,9 +957,10 @@ int kernel_proc_fd_pseudo_snapshot(kernel_pid_t pid, uint64_t identity,
             if(!ns)__builtin_trap();
             const char *prefix=ns->type==KERNEL_NS_MNT ? "mnt:[" :
                 ns->type==KERNEL_NS_UTS ? "uts:[" : ns->type==KERNEL_NS_IPC ? "ipc:[" :
-                ns->type==KERNEL_NS_PID ? "pid:[" : ns->type==KERNEL_NS_NET ? "net:[" : NULL;
+                ns->type==KERNEL_NS_PID ? "pid:[" : ns->type==KERNEL_NS_NET ? "net:[" :
+                ns->type==KERNEL_NS_USER ? "user:[" : NULL;
             if(!prefix)__builtin_trap();
-            memcpy(snapshot->name,prefix,6);
+            strcpy(snapshot->name,prefix);
         }
     }
     return result;

@@ -10,7 +10,7 @@
    - 块设备文件系统（须提供块设备节点 `source`）：`ext4`、`ext3`、`ext2`、`vfat`（FAT32）。
    - 虚拟与伪文件系统：`devtmpfs`、`tmpfs`、`devpts`、`proc`、`mqueue`、`bpf`、`tracefs`、`sysfs`、`cgroup2`、`overlay`（OverlayFS）、`hugetlbfs`。
    - 传入其他文件系统名时，在 `mount` / `fsopen` 中返回 `-ENODEV`。
-2. **命名空间支持矩阵**：已实现挂载（`CLONE_NEWNS`）、主机名（`CLONE_NEWUTS`）、IPC（`CLONE_NEWIPC`）、进程号（`CLONE_NEWPID`）与网络（`CLONE_NEWNET`）共 **5 类命名空间**；**尚未实现**用户命名空间（`CLONE_NEWUSER`）、控制组命名空间（`CLONE_NEWCGROUP`）与时间命名空间（`CLONE_NEWTIME`）。
+2. **命名空间支持矩阵**：已实现挂载（`CLONE_NEWNS`）、主机名（`CLONE_NEWUTS`）、IPC（`CLONE_NEWIPC`）、进程号（`CLONE_NEWPID`）、网络（`CLONE_NEWNET`）和用户（`CLONE_NEWUSER`）命名空间。控制组与时间命名空间待接入。
 
 ---
 
@@ -74,14 +74,15 @@
     - `CLONE_FS(0x200)`：独立工作目录/根目录/umask 上下文。
     - `CLONE_FILES(0x400)`：复制并独占打开文件描述符表。
     - `CLONE_SYSVSEM(0x40000)`：独立 System V 信号量 `undo` 组。
-    - `CLONE_THREAD(0x10000)`：仅允许与 `CLONE_NEWPID` 合用且当前线程组仅有 1 个成员（符合固定 Linux `ksys_unshare` 约束，单独使用返 `-EINVAL`）。
+    - `CLONE_THREAD(0x10000)`：允许与 `CLONE_NEWPID` 或 `CLONE_NEWUSER` 合用，当前线程组须只有 1 个成员（符合固定 Linux `ksys_unshare` 约束，单独使用返 `-EINVAL`）。
     - `CLONE_NEWNS(0x20000)`：创建新挂载命名空间（自动触发 `CLONE_FS`）。
     - `CLONE_NEWUTS(0x04000000)`：创建新 UTS（主机名/域名）命名空间。
     - `CLONE_NEWIPC(0x08000000)`：创建新 IPC 命名空间（自动隔离 POSIX 消息队列与 SysV IPC）。
     - `CLONE_NEWPID(0x20000000)`：为**后续创建的子进程**设置新 PID 命名空间（调用者自身 PID 不变，嵌套深度上限受 `KERNEL_PID_NAMESPACE_MAX_DEPTH` 限制，满返 `-ENOSPC`）。
     - `CLONE_NEWNET(0x40000000)`：创建新网络命名空间。
+    - `CLONE_NEWUSER(0x10000000)`：创建子用户命名空间，切换调用线程的凭据视图并独立持有工作目录与根目录上下文。
 - **BoarOS 支持范围与限制**：
-  - 任何命名空间标志都需要 `CAP_SYS_ADMIN`（否则 `-EPERM`）。**不支持** `CLONE_NEWUSER(0x10000000)`、`CLONE_NEWCGROUP(0x02000000)`、`CLONE_NEWTIME(0x80)` 等未列标志，均返回 `-EINVAL`。
+  - 普通用户可在单线程状态下创建子用户命名空间。创建者的有效用户和组标识须在父空间有映射，进程的根目录须位于当前挂载命名空间的根。其他命名空间的创建要求所属用户命名空间中的 `CAP_SYS_ADMIN`。
 
 ## `setns`
 
@@ -91,9 +92,15 @@
   ```
 - **参数与宏解析**：
   - `fd`：指向 `/proc/<pid>/ns/*` 命名空间文件的描述符，或由 `pidfd_open(434)` 获得的进程描述符 `pidfd`。
-  - `nstype`：目标命名空间位掩码：`CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWNET`；当 `fd` 为单命名空间文件时 `nstype` 可传 `0`（自动匹配）或必须与之相等；当 `fd` 为 `pidfd` 时 `nstype` **不可为 `0`**，且可多选合并切换。
+  - `nstype`：目标命名空间位掩码：`CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWNET`、`CLONE_NEWUSER`；当 `fd` 为单命名空间文件时 `nstype` 可传 `0`（自动匹配）或必须与之相等；当 `fd` 为 `pidfd` 时 `nstype` **不可为 `0`**，且可多选合并切换。
 - **BoarOS 支持范围与限制**：
-  - 需 `CAP_SYS_ADMIN`；涉及 `CLONE_NEWNS` 时还要求 `CAP_SYS_CHROOT`（否则 `-EPERM`）。禁止使用 `O_PATH` 打开的命名空间文件（`-EINVAL`）。`CLONE_NEWUSER`/`NEWCGROUP`/`NEWTIME` 返回 `-EINVAL`；目标线程已退出时 `pidfd` 返 `-ESRCH`。
+  - 加入用户命名空间要求在目标空间具备 `CAP_SYS_ADMIN`、调用者为单线程、文件系统上下文独占。其他命名空间的能力检查以目标对象的所属用户命名空间为准，加入挂载命名空间还检查调用者空间的 `CAP_SYS_CHROOT`。以 `O_PATH` 打开的命名空间文件返回 `-EINVAL`，已退出的进程描述符返回 `-ESRCH`。
+
+## 用户命名空间的身份映射
+
+用户标识符（User Identifier，UID）和组标识符（Group Identifier，GID）在内核中使用全局编号。用户命名空间的 `uid_map` 与 `gid_map` 每行接受三个十进制整数，依次为子空间起始编号、父空间起始编号、连续编号数。例如向 `/proc/self/uid_map` 写入 `0 1000 1`，会把父空间中的 UID 1000 映射成子空间中的 UID 0。命令查询的编号按调用者的视图转换。发布映射前，查询未映射的编号得到 65534。
+
+映射一次提交，校验编号范围、重叠和父空间中是否已有对应编号。写入权限由打开文件时的凭据和目标命名空间确定。普通创建者可映射自己的有效 UID。映射自己的有效 GID 前，先向 `/proc/self/setgroups` 写入 `deny`。该约束向子空间继承，禁止撤回。映射父空间 UID 0 还要检查设置文件能力的权限。全局管理员操作使用初始用户命名空间的权限，已接入对象的局部操作使用对象所属用户命名空间的权限。
 
 ## `open_tree`
 

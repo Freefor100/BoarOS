@@ -85,7 +85,7 @@ flowchart LR
 - **对象链接（`exe`、`cwd`、`root`、`fd/`、`ns/`）**：
   - `exe`、`cwd`、`root` 在路径跟随时直接返回活 VFS 路径引用，即使原文件已被 `unlink` 仍可经链接重新打开原对象，`readlink` 仅用于展示并在已删除时追加 `(deleted)`。
   - `fd/` 按活文件表枚举 0 ～ 1023；普通文件与命名/匿名管道链接重新打开会建立独立 OFD（或新管道端点），套接字、`epoll`、`pidfd` 与 `fsopen`/`fspick` 配置描述符（`anon_inode:[fscontext]`）支持 `readlink` 但重新打开返回 `-ENXIO`。
-  - `ns/{mnt,uts,ipc,pid,pid_for_children,net}` 打开后返回真实的命名空间文件描述符。该描述符保活打开时取得的命名空间，进程随后切换命名空间或退出都不改变其指向。工具可用 `NS_GET_NSTYPE` 查询类型。对非用户命名空间调用 `NS_GET_OWNER_UID` 返回 `EINVAL`，对以 `O_PATH` 打开的描述符调用该命令返回 `EBADF`。
+  - `ns/{mnt,uts,ipc,pid,pid_for_children,net,user}` 打开后返回真实的命名空间文件描述符。该描述符保活打开时取得的命名空间，进程随后切换命名空间或退出都不改变其指向。工具可用 `NS_GET_NSTYPE` 查询类型，`NS_GET_USERNS` 打开所属用户命名空间。进程目录的 `uid_map`、`gid_map` 和 `setgroups` 在打开时取得实际用户命名空间的引用。对非用户命名空间调用 `NS_GET_OWNER_UID` 返回 `EINVAL`，对以 `O_PATH` 打开的描述符调用该命令返回 `EBADF`。
   - `/proc/self/ns/net` 观察进程目录对应任务的网络命名空间，`/proc/thread-self/ns/net` 观察调用线程当前的网络命名空间。用进程文件描述符调用 `setns()` 可以一次取得目标的多类命名空间，所有准备完成后才交换调用线程的引用。将命名空间链接绑定挂载到现有文件时，命名空间文件系统（namespace filesystem，nsfs）的挂载实例持有同一对象。原进程退出后仍能用这个文件进入对应命名空间，已打开的描述符也可在挂载摘除后继续使用。
 
 ### 4.2 逐页内存观测（`pagemap` 与 `kpageflags`）

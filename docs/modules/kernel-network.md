@@ -24,7 +24,7 @@ BoarOS 的网络子系统基于 `lwIP`（`STABLE-2_2_1_RELEASE`，`NO_SYS=1`）�
 | **`AF_INET6`（IPv6）** | `SOCK_STREAM`（TCP）、`SOCK_DGRAM`（UDP）、双栈通配监听与 `IPV6_V6ONLY`；支持链路本地地址、静态 IPv6（2 槽）、无状态地址自动配置（SLAAC）、默认路由与 MLDv1 组播（每套接字上限 32 组，全局上限 48 组以保留邻居发现槽位） |
 | **`AF_UNIX`（本地域）** | `SOCK_STREAM`、`SOCK_DGRAM`、`SOCK_SEQPACKET`；支持路径名绑定与抽象命名空间（允许含零字节，64 桶散列）、对端凭据（`SO_PEERCRED`/`SO_PASSCRED`）以及经辅助数据传递文件描述符（`SCM_RIGHTS`，内置标记-清除环路垃圾回收器防止相互持有引发泄漏） |
 | **`AF_PACKET`（链路层）** | `SOCK_RAW`（含以太网头）与 `SOCK_DGRAM`（剥离或自动构造以太网头），支持 `ETH_P_ALL` 抓包、套接字过滤与 **`TPACKET_V3`** 共享内存接收环（单环上限 64 MiB） |
-| **`AF_NETLINK`** | `NETLINK_ROUTE` 接口、地址与路由查询，虚拟以太网接口对及 IPv4 配置，可移植操作系统接口（Portable Operating System Interface，POSIX）消息队列异步线程通知（`mq_notify(SIGEV_THREAD)`） |
+| **`AF_NETLINK`** | `NETLINK_ROUTE` 接口、地址与路由管理，`NETLINK_SOCK_DIAG` 查询同一网络命名空间的 TCP 和 UDP 套接字，以及可移植操作系统接口（Portable Operating System Interface，POSIX）消息队列的异步线程通知（`mq_notify(SIGEV_THREAD)`） |
 
 ### 套接字系统调用与参数范围
 
@@ -34,7 +34,7 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 | :--- | :--- |
 | `socket(198)` | 上表五个地址族，支持 `SOCK_NONBLOCK`、`SOCK_CLOEXEC`。IPv4 原始套接字限定互联网控制消息协议（Internet Control Message Protocol，ICMP），网络原始报文和链路层套接字检查 `CAP_NET_RAW`。 |
 | `socketpair(199)` | 本地域流、数据报、有序分组，两个文件描述符共同发布。 |
-| `bind(200)` | IPv4、IPv6 地址和端口，本地域路径与抽象地址，链路层接口与协议，`NETLINK_ROUTE` 端口。 |
+| `bind(200)` | IPv4、IPv6 地址和端口，本地域路径与抽象地址，链路层接口与协议，以及按协议和网络命名空间分配的 Netlink 端口。 |
 | `listen(201)`、`accept(202)`、`accept4(242)` | 互联网 TCP 及本地域流和有序分组。支持监听队列、对端地址和非阻塞接收连接。`accept4` 可设置新描述符的 `SOCK_NONBLOCK`、`SOCK_CLOEXEC`。 |
 | `connect(203)` | TCP 主动握手及异步完成，本地域连接，UDP 对端选择和 `AF_UNSPEC` 解除关联。 |
 | `getsockname(204)`、`getpeername(205)` | 返回当前本地或已建立的对端地址，按调用方空间截断并返回完整长度。 |
@@ -43,6 +43,12 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 | `shutdown(210)` | 互联网和本地域套接字的读、写、读写关闭。`AF_PACKET`、`AF_NETLINK` 返回 `EOPNOTSUPP`。 |
 | `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 支持 `MSG_WAITALL` 及其与 `MSG_PEEK` 的组合。 |
 | `recvmmsg(243)`、`sendmmsg(269)` | 整批共用打开文件描述引用，逐条导入、处理与回写长度。接收支持 `MSG_WAITFORONE` 和超时回写。发送每批最多提交 1024 条。 |
+
+### 套接字诊断
+
+`socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG)` 创建诊断套接字。`SOCK_DIAG_BY_FAMILY` 批量请求列出该套接字创建时所在网络命名空间的 IPv4 或 IPv6 TCP、UDP 端点，可按连接状态和端口筛选。内核持有相应协议资格时读取地址、端口和队列状态。响应包含端点的用户标识和索引节点编号，用 `NLMSG_DONE` 标记结束。批量回复受诊断套接字的接收额度约束。带诊断筛选字节码的请求、单连接查询和关闭连接请求返回 `EOPNOTSUPP`。
+
+原版 `ss -ltnp` 读取 TCP 监听地址、端口和监听队列，再将索引节点编号与它有权限读取的 `/proc/<pid>/fd/` 中的 `socket:[编号]` 关联，显示持有文件描述符的进程。同一个套接字经 `dup()` 或传递后继续使用同一编号。
 
 ### IPv4 直连发送与重定向
 

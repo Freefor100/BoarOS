@@ -1,5 +1,6 @@
 #include "private.h"
 #include <kernel/credentials.h>
+#include <kernel/namespace.h>
 #include <kernel/errno.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
@@ -16,17 +17,18 @@
 static void uid_fixup(struct kernel_credentials *candidate,const struct kernel_credentials *old,int filesystem)
 {
     if(old->securebits&KERNEL_SECBIT_NO_SETUID_FIXUP)return;
+    uint32_t root=old->user_namespace?kernel_userns_id_down(old->user_namespace,0,0,1):0;
     if(filesystem){
-        if(!old->fsuid&&candidate->fsuid)candidate->effective&=~CAP_FS_SET;
-        if(old->fsuid&&!candidate->fsuid)candidate->effective|=candidate->permitted&CAP_FS_SET;
+        if(old->fsuid==root&&candidate->fsuid!=root)candidate->effective&=~CAP_FS_SET;
+        if(old->fsuid!=root&&candidate->fsuid==root)candidate->effective|=candidate->permitted&CAP_FS_SET;
         return;
     }
-    if((!old->uid||!old->euid||!old->suid)&&candidate->uid&&candidate->euid&&candidate->suid){
+    if((old->uid==root||old->euid==root||old->suid==root)&&candidate->uid!=root&&candidate->euid!=root&&candidate->suid!=root){
         if(!(old->securebits&KERNEL_SECBIT_KEEP_CAPS)){candidate->permitted=0;candidate->effective=0;}
         candidate->ambient=0;
     }
-    if(!old->euid&&candidate->euid)candidate->effective=0;
-    if(old->euid&&!candidate->euid)candidate->effective=candidate->permitted;
+    if(old->euid==root&&candidate->euid!=root)candidate->effective=0;
+    if(old->euid!=root&&candidate->euid==root)candidate->effective=candidate->permitted;
 }
 static int is_id(uint32_t id,uint32_t a,uint32_t b,uint32_t c)
 {return id==a||id==b||id==c;}
@@ -43,20 +45,30 @@ static int64_t set_ids(struct kernel_task *task,unsigned operation,uint32_t a,ui
     uint32_t r=group?old->gid:old->uid,e=group?old->egid:old->euid,
         s=group?old->sgid:old->suid,f=group?old->fsgid:old->fsuid;
     unsigned cap=group?KERNEL_CAP_SETGID:KERNEL_CAP_SETUID;
-    int privileged=kernel_credentials_capable(old,cap);
+    int privileged=kernel_userns_capable(old,old->user_namespace,cap);
+    if (old->user_namespace) {
+        uint32_t ids[] = {a,b,c};
+        unsigned input=single||filesystem?1U:re?2U:3U;
+        for (unsigned i=0;i<input;++i) if (ids[i]!=NO_ID) {
+            ids[i]=kernel_userns_id_down(old->user_namespace,group,ids[i],1);
+            if (ids[i]==NO_ID) return filesystem?(int64_t)kernel_credentials_visible_id(old,f,group):-KERNEL_EINVAL;
+        }
+        a=ids[0]; b=ids[1]; c=ids[2];
+    }
+    uint32_t visible_fs=kernel_credentials_visible_id(old,f,group);
     if(single&&a==NO_ID)return -KERNEL_EINVAL;
-    if(filesystem&&a==NO_ID)return f;
+    if(filesystem&&a==NO_ID)return visible_fs;
     if(!single&&!re&&!filesystem){
         if((a==NO_ID||a==r)&&(b==NO_ID||(b==e&&b==f))&&(c==NO_ID||c==s))return 0;
         if(!privileged&&((a!=NO_ID&&!is_id(a,r,e,s))||(b!=NO_ID&&!is_id(b,r,e,s))||(c!=NO_ID&&!is_id(c,r,e,s))))
             return -KERNEL_EPERM;
     }
     struct kernel_credentials *candidate=kernel_credentials_clone(task->files.heap,old);
-    if(!candidate)return filesystem?(int64_t)f:-KERNEL_ENOMEM;
+    if(!candidate)return filesystem?(int64_t)visible_fs:-KERNEL_ENOMEM;
     if(filesystem){
-        if((!is_id(a,r,e,s)&&a!=f&&!privileged)||a==f){kernel_credentials_put(candidate);return f;}
+        if((!is_id(a,r,e,s)&&a!=f&&!privileged)||a==f){kernel_credentials_put(candidate);return visible_fs;}
         if(group)candidate->fsgid=a;else{candidate->fsuid=a;uid_fixup(candidate,old,1);}
-        kernel_credentials_publish(task,candidate);return f;
+        kernel_credentials_publish(task,candidate);return visible_fs;
     }
     if(single){
         if(privileged)r=s=a;
@@ -103,10 +115,12 @@ static int64_t groups_call(struct kernel_task *caller,struct kernel_mm *mm,
         uint32_t count=old->groups?old->groups->count:0;
         if(!size)return count;
         if((uint32_t)size<count)return -KERNEL_EINVAL;
-        for(uint32_t i=0;i<count;i++)if(copy_out_id(mm,address+(uint64_t)i*4,old->groups->ids[i]))return -KERNEL_EFAULT;
+        for(uint32_t i=0;i<count;i++)if(copy_out_id(mm,address+(uint64_t)i*4,
+            kernel_credentials_visible_id(old,old->groups->ids[i],1)))return -KERNEL_EFAULT;
         return count;
     }
-    if(!kernel_credentials_capable(old,KERNEL_CAP_SETGID))return -KERNEL_EPERM;
+    if(!kernel_userns_capable(old,old->user_namespace,KERNEL_CAP_SETGID)||
+       !kernel_userns_allows_setgroups(old->user_namespace))return -KERNEL_EPERM;
     if((uint32_t)size>KERNEL_GROUPS_MAX)return -KERNEL_EINVAL;
     struct kernel_credential_groups *groups=kernel_credential_groups_allocate(caller->files.heap,(uint32_t)size);
     if(!groups)return -KERNEL_ENOMEM;
@@ -115,6 +129,7 @@ static int64_t groups_call(struct kernel_task *caller,struct kernel_mm *mm,
         if(kernel_copy_from_user(mm,&groups->ids[i],address+(uint64_t)i*4,4,&copied)!=KERNEL_UACCESS_STATUS_OK||copied!=4){
             kernel_credential_groups_put(groups);return -KERNEL_EFAULT;
         }
+        groups->ids[i]=kernel_userns_id_down(old->user_namespace,1,groups->ids[i],1);
         if(groups->ids[i]==NO_ID){kernel_credential_groups_put(groups);return -KERNEL_EINVAL;}
     }
     kernel_credential_groups_sort(groups);
@@ -131,10 +146,10 @@ enum kernel_syscall_status syscall_handle_credentials(struct kernel_task *caller
     const struct kernel_credentials *cred=kernel_credentials_task_locked(caller);
     unsigned op=(unsigned)request->number;
     switch(op){
-    case 174:decoded->value=cred->uid;break;
-    case 175:decoded->value=cred->euid;break;
-    case 176:decoded->value=cred->gid;break;
-    case 177:decoded->value=cred->egid;break;
+    case 174:decoded->value=kernel_credentials_visible_id(cred,cred->uid,0);break;
+    case 175:decoded->value=kernel_credentials_visible_id(cred,cred->euid,0);break;
+    case 176:decoded->value=kernel_credentials_visible_id(cred,cred->gid,1);break;
+    case 177:decoded->value=kernel_credentials_visible_id(cred,cred->egid,1);break;
     case 143:case 144:case 145:case 146:case 147:case 149:case 151:case 152:
         decoded->value=set_ids(caller,op,(uint32_t)request->arguments[0],(uint32_t)request->arguments[1],(uint32_t)request->arguments[2]);break;
     case 148:case 150:case 158:case 159:{
@@ -143,7 +158,8 @@ enum kernel_syscall_status syscall_handle_credentials(struct kernel_task *caller
         if(op==158||op==159){decoded->value=groups_call(caller,mm,request);break;}
         uint32_t values[3]={op==148?cred->uid:cred->gid,op==148?cred->euid:cred->egid,op==148?cred->suid:cred->sgid};
         decoded->value=0;
-        for(unsigned i=0;i<3;i++)if(copy_out_id(mm,request->arguments[i],values[i])){decoded->value=-KERNEL_EFAULT;break;}
+        for(unsigned i=0;i<3;i++)if(copy_out_id(mm,request->arguments[i],
+            kernel_credentials_visible_id(cred,values[i],op==150))){decoded->value=-KERNEL_EFAULT;break;}
         break;
     }
     default:return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
@@ -173,7 +189,7 @@ enum kernel_syscall_status syscall_handle_prctl_credentials(struct kernel_task *
         if(a<=KERNEL_CAP_LAST_CAP)decoded->value=!!(old->bounding&(UINT64_C(1)<<a));
         return KERNEL_SYSCALL_STATUS_OK;
     case 24:
-        if(!kernel_credentials_capable(old,KERNEL_CAP_SETPCAP)){decoded->value=-KERNEL_EPERM;return KERNEL_SYSCALL_STATUS_OK;}
+        if(!kernel_userns_capable(old,old->user_namespace,KERNEL_CAP_SETPCAP)){decoded->value=-KERNEL_EPERM;return KERNEL_SYSCALL_STATUS_OK;}
         if(a>KERNEL_CAP_LAST_CAP)return KERNEL_SYSCALL_STATUS_OK;
         break;
     case 27:decoded->value=old->securebits;return KERNEL_SYSCALL_STATUS_OK;
@@ -181,7 +197,7 @@ enum kernel_syscall_status syscall_handle_prctl_credentials(struct kernel_task *
         const uint64_t locks=UINT64_C(0xaaa),all=UINT64_C(0xfff),unpriv=UINT64_C(0xf00);
         uint64_t changed=old->securebits^a;
         if((((old->securebits&locks)>>1)&changed)||(old->securebits&locks&~a)||(a&~all)||
-            (!kernel_credentials_capable(old,KERNEL_CAP_SETPCAP)&&(!changed||(changed&~unpriv)))){
+            (!kernel_userns_capable(old,old->user_namespace,KERNEL_CAP_SETPCAP)&&(!changed||(changed&~unpriv)))){
             decoded->value=-KERNEL_EPERM;return KERNEL_SYSCALL_STATUS_OK;
         }
         break;

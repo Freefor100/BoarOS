@@ -10,6 +10,7 @@
 #include <kernel/tmpfs.h>
 #include <kernel/task.h>
 #include <kernel/namespace.h>
+#include <kernel/credentials.h>
 #include "../vfs_internal.h"
 #include "../char_device_internal.h"
 #include "../block_file_internal.h"
@@ -33,12 +34,20 @@
 #define LINUX_O_CLOEXEC UINT64_C(02000000)
 
 static int namespace_ioctl(struct kernel_files *files,struct kernel_namespace *ns,
-    uint32_t command,uint64_t argument)
+    struct kernel_mm *mm,uint32_t command,uint64_t argument)
 {
     switch (command) {
+    case 0xb701U: /* NS_GET_USERNS */
     case 0xb702U: { /* NS_GET_PARENT */
         struct kernel_namespace *parent = NULL;
-        int error = kernel_pidns_parent(ns, &parent);
+        int error=0;
+        if (command==0xb701U || ns->type==KERNEL_NS_USER) {
+            struct kernel_namespace *user=ns->user_owner;
+            if (!user && ns->type!=KERNEL_NS_USER) user=kernel_userns_initial();
+            if (!user || !kernel_userns_can_see(kernel_credentials_current()->user_namespace,user))
+                return -KERNEL_EPERM;
+            parent=kernel_namespace_get(user);
+        } else error=kernel_pidns_parent(ns,&parent);
         if (error) return error;
         uint32_t fd;
         if (kernel_files_find_free_fd(files, &fd, &error)) __builtin_trap();
@@ -58,7 +67,12 @@ static int namespace_ioctl(struct kernel_files *files,struct kernel_namespace *n
         return error;
     }
     case 0xb703U: return ns->type; /* NS_GET_NSTYPE */
-    case 0xb704U: return -KERNEL_EINVAL; /* NS_GET_OWNER_UID requires a user namespace. */
+    case 0xb704U: { /* NS_GET_OWNER_UID */
+        if(ns->type!=KERNEL_NS_USER)return -KERNEL_EINVAL;
+        uint32_t uid=kernel_credentials_visible_id(kernel_credentials_current(),kernel_userns_owner_uid(ns),0);
+        size_t copied=0;
+        return kernel_copy_to_user(mm,argument,&uid,sizeof(uid),&copied) || copied!=sizeof(uid)?-KERNEL_EFAULT:0;
+    }
     case 0x8004b706U: return kernel_pidns_translate(ns, (int32_t)argument, 1, 0);
     case 0x8004b707U: return kernel_pidns_translate(ns, (int32_t)argument, 1, 1);
     case 0x8004b708U: return kernel_pidns_translate(ns, (int32_t)argument, 0, 0);
@@ -125,7 +139,7 @@ enum kernel_files_status kernel_files_ioctl(
         struct kernel_namespace *ns=(description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE ||
             ((command>>8)&0xffU)==0xb7U) ? kernel_namespace_file(description) : NULL;
         if(ns)*linux_result=(kernel_open_file_flags(description)&010000000U) ? -KERNEL_EBADF :
-            namespace_ioctl(files,ns,command,argument);
+            namespace_ioctl(files,ns,mm,command,argument);
         else *linux_result = description->block ? kernel_block_file_ioctl(files, &description, mm, command, argument) :
         description->device && description->device->ioctl
         ? description->device->ioctl(description->device_instance, kernel_task_current(), files, &description, mm, command, argument) : -KERNEL_ENOTTY;

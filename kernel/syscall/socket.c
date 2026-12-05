@@ -796,7 +796,8 @@ static int socket_creation_error(int family, int type, int protocol)
     }
     if(family==LINUX_AF_NETLINK) {
         if(base_type!=LINUX_SOCK_RAW && base_type!=LINUX_SOCK_DGRAM)return -KERNEL_ESOCKTNOSUPPORT;
-        return protocol==0?0:-KERNEL_EPROTONOSUPPORT;
+        return protocol==KERNEL_SOCKET_NETLINK_ROUTE || protocol==KERNEL_SOCKET_NETLINK_SOCK_DIAG ?
+            0 : -KERNEL_EPROTONOSUPPORT;
     }
     if (family == LINUX_AF_UNIX) {
         if (protocol != 0 && protocol != LINUX_AF_UNIX) {

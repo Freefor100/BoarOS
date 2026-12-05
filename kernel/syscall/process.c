@@ -375,6 +375,7 @@ void syscall_decode_clone(const struct kernel_syscall_request *request,
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     if ((flags & ~LINUX_CLONE_KNOWN_FLAGS) != 0U ||
+        ((flags & KERNEL_NS_USER) && (flags & (LINUX_CLONE_FS | LINUX_CLONE_THREAD | UINT64_C(0x8000)))) ||
         ((flags & KERNEL_NS_PID) && (flags & LINUX_CLONE_THREAD)) ||
         ((flags & LINUX_CLONE_NEWNS) && (flags & (LINUX_CLONE_FS | UINT64_C(0x10000)))) ||
         ((flags & UINT64_C(0x401000)) == UINT64_C(0x401000)) ||
