@@ -168,6 +168,8 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     frame->user.sp = sp;
     frame->user.pc = delivery->handler;
     frame->user.pstate = data.prefix.pstate;
+    if (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI)
+        frame->user.pstate = (data.prefix.pstate & ~(uint64_t)AARCH64_PSTATE_BTYPE) | AARCH64_PSTATE_BTYPE_CALL;
     kernel_signal_stack_delivered(task);
 }
 

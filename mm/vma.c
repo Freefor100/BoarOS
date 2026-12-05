@@ -1019,7 +1019,7 @@ enum kernel_vma_status kernel_vma_set_prepare_mprotect(
         COST_ADD(VMA_COVERAGE, 1);
         COST_ADD(VMA_PERMISSION, 1);
         uint64_t finish = vma->end < end ? vma->end : end;
-        if (permissions & ~vma->maximum_permissions)
+        if (permissions & KERNEL_VMA_ALL_PERMISSIONS & ~vma->maximum_permissions)
             return KERNEL_VMA_STATUS_ACCESS;
         if (vma->permissions == permissions) { start = finish; continue; }
         uint64_t bytes = finish - start;

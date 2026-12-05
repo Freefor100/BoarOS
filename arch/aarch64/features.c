@@ -41,9 +41,15 @@ static uint64_t sve_hwcap2(void)
 
 void aarch64_enable_user_features(void)
 {
-    const uint64_t cache_access = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
-                                  (UINT64_C(1) << 15) | /* SCTLR_EL1.UCT */
-                                  (UINT64_C(1) << 26);  /* SCTLR_EL1.UCI */
+    uint64_t isar0, pfr1, midr;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1\n\tmrs %1, id_aa64pfr1_el1\n\tmrs %2, midr_el1"
+                     : "=r"(isar0), "=r"(pfr1), "=r"(midr));
+    uint64_t user_control = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
+                            (UINT64_C(1) << 15) | /* SCTLR_EL1.UCT */
+                            (UINT64_C(1) << 26);  /* SCTLR_EL1.UCI */
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    if (pfr1 & 15U) user_control |= UINT64_C(1) << 35; /* SCTLR_EL1.BT0 */
+#endif
     const uint64_t kernel_timer_access = (UINT64_C(1) << 0) | /* CNTKCTL_EL1.EL0PCTEN */
                                          (UINT64_C(1) << 8) | /* CNTKCTL_EL1.EL0VTEN */
                                          (UINT64_C(1) << 9);  /* CNTKCTL_EL1.EL0PTEN */
@@ -52,15 +58,12 @@ void aarch64_enable_user_features(void)
     access |= UINT64_C(3) << 20;
     __asm__ volatile("msr cpacr_el1, %0" :: "r"(access) : "memory");
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(access));
-    __asm__ volatile("msr sctlr_el1, %0" :: "r"(access | cache_access) : "memory");
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"(access | user_control) : "memory");
     __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
     /* Permit EL0 reads of the virtual counter, reserving timer programming to EL1. */
     access = (access & ~kernel_timer_access) | (UINT64_C(1) << 1); /* EL0VCTEN */
     __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(access) : "memory");
 
-    uint64_t isar0, pfr1, midr;
-    __asm__ volatile("mrs %0, id_aa64isar0_el1\n\tmrs %1, id_aa64pfr1_el1\n\tmrs %2, midr_el1"
-                     : "=r"(isar0), "=r"(pfr1), "=r"(midr));
     uint64_t pstate = AARCH64_PSTATE_NZCV;
     /* FEAT_BTI supplies PSTATE.BTYPE even when no user page is guarded. */
     if (pfr1 & 15U) pstate |= AARCH64_PSTATE_BTYPE;
@@ -74,10 +77,11 @@ void aarch64_enable_user_features(void)
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
+    if (pfr1 & 15U) caps2 |= AARCH64_HWCAP2_BTI;
     aarch64_sve_discover_cpu(logical);
     if (aarch64_sve_max_vl()) {
         caps |= AARCH64_HWCAP_SVE;
-        caps2 = sve_hwcap2();
+        caps2 |= sve_hwcap2();
     }
 #endif
     if (aes >= 1) caps |= AARCH64_HWCAP_AES;
@@ -168,6 +172,9 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
     case 4 * 8: /* ID_AA64PFR0_EL1: AArch64 EL0/EL1, baseline FP/AdvSIMD. */
         *value = 0x11;
         if (aarch64_user_hwcap() & AARCH64_HWCAP_SVE) *value |= UINT64_C(1) << 32;
+        break;
+    case 4 * 8 + 1: /* ID_AA64PFR1_EL1.BT */
+        *value = (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI) != 0;
         break;
     case 4 * 8 + 4: /* ID_AA64ZFR0_EL1 */
         *value = user_zfr0();

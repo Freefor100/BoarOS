@@ -332,6 +332,7 @@ static void cpu_id_registers(void)
     CHECK((pfr0 & ~visible_pfr0) == 0x11);
     CHECK(((pfr0 >> 16) & 15) != 15 && ((pfr0 >> 20) & 15) != 15);
     CHECK(!!((pfr0 >> 32) & 15) == !!(getauxval(AT_HWCAP) & HWCAP_SVE));
+    CHECK(!!(values[4 * 8 + 1] & 15) == !!(caps2 & HWCAP2_BTI));
     uint64_t zfr0 = values[4 * 8 + 4];
     for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i) {
         const struct sve_feature *feature = &sve_features[i];
@@ -371,6 +372,7 @@ static void cpuinfo(void)
         char *cursor;
         for (char *word = strtok_r(values + 1, " \t\n", &cursor); word;
              word = strtok_r(NULL, " \t\n", &cursor)) {
+            if (!strcmp(word, "bti")) bits2 |= HWCAP2_BTI;
             for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i)
                 if (!strcmp(word, features[i].name)) bits |= features[i].bit;
             for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i)
@@ -398,10 +400,11 @@ int main(void)
     for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i)
         caps2 |= reported2 & sve_features[i].bit;
     CHECK(!caps2 || (caps & HWCAP_SVE));
+    caps2 |= reported2 & HWCAP2_BTI;
     printf("AArch64 AT_HWCAP=%#lx AT_HWCAP2=%#lx\n", reported, reported2);
     puts("ABI BEGIN 1");
     record("hwcap", caps);
-    record("sve-hwcap2", caps2);
+    record("sve-hwcap2", caps2 & ~HWCAP2_BTI);
     cpuinfo();
     execute("cpuid-registers", cpu_id_registers, 0);
     execute("ctr", cache_type, 0);

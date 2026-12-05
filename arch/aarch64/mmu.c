@@ -33,6 +33,7 @@ enum {
     PTE_NOT_GLOBAL = 1U << 11,
 };
 
+#define PTE_GP (UINT64_C(1) << 50)
 #define PTE_PXN (UINT64_C(1) << 53)
 #define PTE_UXN (UINT64_C(1) << 54)
 #define PTE_PROT_NONE (UINT64_C(1) << 55)
@@ -574,7 +575,7 @@ static int valid_user_permissions(uint32_t permissions)
 {
     if (!permissions) return 1;
     const uint32_t accesses = ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE;
-    return (permissions & accesses) && !(permissions & ~(accesses | ARCH_MMU_USER));
+    return (permissions & accesses) && !(permissions & ~(accesses | ARCH_MMU_USER | ARCH_MMU_BTI));
 }
 
 static int valid_leaf_flags(int flags)
@@ -609,6 +610,7 @@ static uint64_t user_leaf(uint64_t physical, uint32_t permissions, int flags, ui
         PTE_NOT_GLOBAL | PTE_PXN | (order ? PTE_BLOCK : PTE_TABLE_PAGE);
     if (!(permissions & ARCH_MMU_WRITE) || (flags & KERNEL_MM_LEAF_COW)) attributes |= PTE_READ_ONLY;
     if (!(permissions & ARCH_MMU_EXECUTE)) attributes |= PTE_UXN;
+    if (permissions & ARCH_MMU_BTI) attributes |= PTE_GP;
     return entry | attributes;
 }
 
@@ -618,6 +620,7 @@ static uint32_t leaf_permissions(uint64_t entry)
     uint32_t permissions = ARCH_MMU_USER | ARCH_MMU_READ;
     if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
     if (!(entry & PTE_UXN)) permissions |= ARCH_MMU_EXECUTE;
+    if (entry & PTE_GP) permissions |= ARCH_MMU_BTI;
     return permissions;
 }
 

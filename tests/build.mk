@@ -1355,6 +1355,31 @@ $(AARCH64_ABI)/pauth: tests/aarch64/pauth.c tests/build.mk
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics \
 	    -mbranch-protection=none -pthread $< -o $@
 
+AARCH64_BTI := $(AARCH64_ABI)/bti-fixtures
+AARCH64_BTI_BINARIES := $(addprefix $(AARCH64_BTI)/,guarded guarded-main bti-ld-plain plain-main bti-ld-guarded)
+$(AARCH64_BTI)/guarded: private BTI_LINK := -no-pie -static -DBTI_PROPERTY=1
+$(AARCH64_BTI)/guarded-main: private BTI_LINK := -pie -DBTI_PROPERTY=1 -Wl,--dynamic-linker=/bti-ld-plain
+$(AARCH64_BTI)/plain-main: private BTI_LINK := -pie -Wl,--dynamic-linker=/bti-ld-guarded
+$(AARCH64_BTI)/bti-ld-plain: private BTI_LINK := -shared -DBTI_JUMP_TO_ENTRY=1
+$(AARCH64_BTI)/bti-ld-guarded: private BTI_LINK := -shared -DBTI_PROPERTY=1
+$(AARCH64_BTI_BINARIES): tests/aarch64/bti_exec.S tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -march=armv8-a -nostdlib $(BTI_LINK) -Wl,-e,_start,-z,max-page-size=4096 $< -o $@
+
+$(AARCH64_ABI)/bti: tests/aarch64/bti.c tests/aarch64/bti_assets.S $(AARCH64_BTI_BINARIES) tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics \
+	    -mbranch-protection=none -Wa,-I,$(AARCH64_BTI) $(wordlist 1,2,$^) -o $@
+
+.PHONY: test-aarch64-bti
+test-aarch64-bti: $(AARCH64_ABI)/bti $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in cortex-a57 max; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/bti --manifest tests/aarch64/bti-cases.txt --output $(AARCH64_ABI); \
+	done
+
 .PHONY: test-aarch64-pauth
 test-aarch64-pauth: $(AARCH64_ABI)/pauth $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux

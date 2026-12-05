@@ -26,6 +26,8 @@
 #define KERNEL_ELF_STACK_RANDOM_BITS 18U
 #define KERNEL_ELF_LAYOUT_RANDOM_BITS 24U
 #define KERNEL_ELF_CLKTCK UINT64_C(100)
+#define GNU_PROPERTY_AARCH64_FEATURE_1_AND UINT32_C(0xc0000000)
+#define GNU_PROPERTY_AARCH64_FEATURE_1_BTI UINT32_C(1)
 
 struct kernel_elf_layout {
     uint64_t main_bias;
@@ -882,6 +884,20 @@ enum kernel_elf_image_status kernel_elf_image_build(
     } else {
         interpreter_header = 0;
     }
+    uint32_t execute_attributes = 0;
+#if defined(BOAROS_ARCH_AARCH64)
+    /* A dynamic linker guards the other objects it loads. The kernel reads
+     * the property only for the object it will enter itself. */
+    const struct kernel_elf64_source *entry_source = request->interpreter_source ?
+        request->interpreter_source : request->executable_source;
+    uint32_t features;
+    enum kernel_elf64_source_status property = kernel_elf64_source_gnu_property_u32(
+        entry_source, GNU_PROPERTY_AARCH64_FEATURE_1_AND, &features);
+    if (property == KERNEL_ELF64_SOURCE_STATUS_IO) return KERNEL_ELF_IMAGE_STATUS_IO;
+    if (property != KERNEL_ELF64_SOURCE_STATUS_OK) return KERNEL_ELF_IMAGE_STATUS_MALFORMED;
+    if ((features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) && (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI))
+        execute_attributes = KERNEL_MM_BTI;
+#endif
     /* RV64 IALIGN is two bytes; a dynamic linker may later use AT_ENTRY. */
     if ((main_header->entry & UINT64_C(1)) != 0U ||
         (interpreter_header != 0 &&
@@ -1104,12 +1120,13 @@ enum kernel_elf_image_status kernel_elf_image_build(
     if (mm_status == KERNEL_MM_STATUS_OK) {
         mm_status = kernel_mm_map_elf_source(&image->mm,
                                              request->executable_source,
-                                             layout.main_bias);
+                                             layout.main_bias,
+                                             request->interpreter_source ? 0 : execute_attributes);
     }
     if (mm_status == KERNEL_MM_STATUS_OK && request->interpreter_source != 0) {
         mm_status = kernel_mm_map_elf_source(&image->mm,
                                              request->interpreter_source,
-                                             layout.interpreter_bias);
+                                             layout.interpreter_bias, execute_attributes);
     }
     if (mm_status == KERNEL_MM_STATUS_OK) {
         mm_status = kernel_mm_mmap_base_initialize(&image->mm,

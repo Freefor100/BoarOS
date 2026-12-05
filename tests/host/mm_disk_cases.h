@@ -446,7 +446,7 @@ static void disk_fault_batch_case(struct kernel_heap *heap,
     }
     struct kernel_elf64_source *source=NULL;
     assert(!kernel_elf64_source_create(heap,&file,BOAROS_PAGE_SIZE,KERNEL_ELF64_MACHINE_RISCV,&source) && !file);
-    assert(!kernel_mm_map_elf_source(&mm,source,0));
+    assert(!kernel_mm_map_elf_source(&mm,source,0,0));
     struct kernel_mm_mapping mapping;
     assert(kernel_mm_lookup(&mm,0x40000,&mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     assert(!kernel_mm_resolve_user_fault(&mm,0x40000+BOAROS_PAGE_SIZE,KERNEL_MM_READ));

@@ -2,6 +2,9 @@
 #include <kernel/io_uring.h>
 #include <kernel/secretmem.h>
 #include <arch/mmu.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#endif
 
 #include <kernel/errno.h>
 #include <kernel/bpf.h>
@@ -24,6 +27,7 @@
 #define LINUX_PROT_READ UINT64_C(0x1)
 #define LINUX_PROT_WRITE UINT64_C(0x2)
 #define LINUX_PROT_EXEC UINT64_C(0x4)
+#define LINUX_PROT_BTI UINT64_C(0x10)
 #define LINUX_PROT_GROWSDOWN UINT64_C(0x01000000)
 #define LINUX_MAP_PRIVATE UINT64_C(0x2)
 #define LINUX_MAP_SHARED UINT64_C(0x1)
@@ -71,6 +75,15 @@ enum kernel_syscall_status syscall_handle_brk(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
+static int valid_linux_user_protections(uint64_t protections, uint64_t additional)
+{
+    uint64_t unsupported = protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC | additional);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (unsupported == LINUX_PROT_BTI) return (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI) != 0;
+#endif
+    return unsupported == 0;
+}
+
 static uint32_t mm_permissions_from_linux(uint64_t protections)
 {
     uint32_t permissions = 0U;
@@ -84,6 +97,9 @@ static uint32_t mm_permissions_from_linux(uint64_t protections)
     if ((protections & LINUX_PROT_EXEC) != 0U) {
         permissions |= KERNEL_MM_EXECUTE;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (protections & LINUX_PROT_BTI) permissions |= KERNEL_MM_BTI;
+#endif
     return permissions;
 }
 
@@ -125,8 +141,12 @@ enum kernel_syscall_status syscall_handle_mmap(
     enum kernel_task_status task_status;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    if ((protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE |
-                         LINUX_PROT_EXEC)) != 0U ||
+#if defined(BOAROS_ARCH_AARCH64)
+    /* Linux mmap ignores BTI on unsupported CPUs; mprotect rejects it. */
+    if ((protections & LINUX_PROT_BTI) && !(aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI))
+        protections &= ~LINUX_PROT_BTI;
+#endif
+    if (!valid_linux_user_protections(protections, 0) ||
         ((flags & LINUX_MAP_FIXED) != 0U &&
          (flags & LINUX_MAP_FIXED_NOREPLACE) != 0U) ||
         (request->arguments[5] & BOAROS_PAGE_MASK) != 0U) {
@@ -427,8 +447,7 @@ enum kernel_syscall_status syscall_handle_mprotect(
     enum kernel_mm_status status;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    if ((protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE |
-                         LINUX_PROT_EXEC | LINUX_PROT_GROWSDOWN)) != 0U) {
+    if (!valid_linux_user_protections(protections, LINUX_PROT_GROWSDOWN)) {
         decoded->value = -KERNEL_EINVAL;
         return KERNEL_SYSCALL_STATUS_OK;
     }

@@ -22,6 +22,7 @@ struct kernel_futex_key;
 #define KERNEL_MM_WRITE (UINT32_C(1) << 1U)
 #define KERNEL_MM_EXECUTE (UINT32_C(1) << 2U)
 #define KERNEL_MM_USER (UINT32_C(1) << 3U)
+#define KERNEL_MM_BTI (UINT32_C(1) << 4U) /* AArch64 mapping attribute. */
 
 /* Architecture-neutral placement policy used by anonymous mmap. */
 #define KERNEL_MM_MAP_FIXED (UINT32_C(1) << 0U)
@@ -259,11 +260,12 @@ enum kernel_mm_status kernel_mm_vma_insert_anon(
     enum kernel_vma_role role,
     enum kernel_vma_fault_policy fault_policy);
 
-/* Maps normalized PT_LOAD runs and keeps one source reference in this MM. */
+/* Maps normalized PT_LOAD runs and keeps one source reference in this MM.
+ * Execute attributes only apply to executable runs. */
 enum kernel_mm_status kernel_mm_map_elf_source(
     struct kernel_mm *mm,
     struct kernel_elf64_source *source,
-    uint64_t load_bias);
+    uint64_t load_bias, uint32_t execute_attributes);
 
 /* The main executable is a distinct MM owner, independent of PT_INTERP. */
 enum kernel_mm_status kernel_mm_set_executable(

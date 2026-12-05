@@ -3618,7 +3618,7 @@ static uint32_t mm_permissions_from_elf_flags(uint32_t flags)
 enum kernel_mm_status kernel_mm_map_elf_source(
     struct kernel_mm *mm,
     struct kernel_elf64_source *source,
-    uint64_t load_bias)
+    uint64_t load_bias, uint32_t execute_attributes)
 {
     KERNEL_NO_RECLAIM_IO;
     struct kernel_mm_record *record;
@@ -3703,11 +3703,13 @@ enum kernel_mm_status kernel_mm_map_elf_source(
     for (index = 0U; index < run_count; index++) {
         const struct kernel_elf64_source_run *run =
             kernel_elf64_source_run_at(source, index);
+        uint32_t permissions = mm_permissions_from_elf_flags(run->flags);
+        if (permissions & KERNEL_MM_EXECUTE) permissions |= execute_attributes;
         struct kernel_vma vma = {
             .start = load_bias + run->start,
             .end = load_bias + run->end,
             .backing_offset = run->start,
-            .permissions = mm_permissions_from_elf_flags(run->flags),
+            .permissions = permissions,
             .maximum_permissions = KERNEL_VMA_ALL_PERMISSIONS,
             .kind = KERNEL_VMA_KIND_ELF_PRIVATE,
             .role = KERNEL_VMA_ROLE_ELF,
@@ -4369,6 +4371,9 @@ static int normalize_user_permissions(uint32_t permissions,
 {
     uint32_t known = KERNEL_MM_READ | KERNEL_MM_WRITE |
                      KERNEL_MM_EXECUTE;
+#if defined(BOAROS_ARCH_AARCH64)
+    known |= KERNEL_MM_BTI;
+#endif
 
     if ((permissions & ~known) != 0U) {
         return 0;
@@ -5941,6 +5946,9 @@ static uint32_t backend_permissions_from_mm(uint32_t permissions)
     if ((permissions & KERNEL_MM_EXECUTE) != 0U) {
         result |= ARCH_MMU_EXECUTE;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (result && (permissions & KERNEL_MM_BTI)) result |= ARCH_MMU_BTI;
+#endif
     return result;
 }
 

@@ -1,0 +1,5 @@
+bti.capability
+bti.mappings
+bti.huge
+bti.elf
+bti.malformed
