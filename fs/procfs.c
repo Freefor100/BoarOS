@@ -112,6 +112,7 @@
 #define PROC_REDIRECT_INODE(control) ((3U + (control)) * PROC_IGMP_INTERFACE_INODE)
 #define PROC_IPV4_TAG_INODE PROC_REDIRECT_INODE(KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
 #define PROC_IPV4_TAG_DEFAULT_INODE (PROC_REDIRECT_DEFAULT_INODE + KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
+#define PROC_KEY_USERS_INODE (PROC_IPV4_TAG_DEFAULT_INODE + 1U)
 
 static int proc_ipv4_tag_value(uint64_t inode)
 {
@@ -209,6 +210,7 @@ static const struct proc_root_entry {
     {"cpuinfo", PROC_CPUINFO_INODE, 8},
     {"stat", PROC_STAT_INODE, 8}, {"diskstats", PROC_DISKSTATS_INODE, 8},
     {"version", PROC_VERSION_INODE, 8},
+    {"key-users", PROC_KEY_USERS_INODE, 8},
 #if BOAROS_COST_DIAGNOSTICS
     {"boaros_cost", PROC_COST_INODE, 8}, {"boaros_cost_control", PROC_COST_CONTROL_INODE, 8},
     {"boaros_net_stats", PROC_NETWORK_STATS_INODE, 8}, {"boaros_mem_stats", PROC_MEMORY_STATS_INODE, 8},
@@ -907,6 +909,11 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         *mode = KERNEL_VFS_S_IFREG | 0444U;
         return 0;
     }
+    if (length == 9U && !memcmp(name, "key-users", length)) {
+        *inode = PROC_KEY_USERS_INODE;
+        *mode = KERNEL_VFS_S_IFREG | 0444U;
+        return 0;
+    }
     if (length == 4U && !memcmp(name, "stat", length)) {
         *inode = PROC_STAT_INODE;
         *mode = KERNEL_VFS_S_IFREG | 0444U;
@@ -978,6 +985,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
     struct kernel_vfs_node *node = 0;
     (void)path;
     if ((inode != PROC_ROOT_INODE && inode != PROC_MEMINFO_INODE && inode != PROC_CPUINFO_INODE &&
+         inode != PROC_KEY_USERS_INODE &&
          inode != PROC_STAT_INODE && inode != PROC_DISKSTATS_INODE &&
          inode != PROC_VERSION_INODE && inode != PROC_TAINTED_INODE &&
          inode != PROC_KPAGEFLAGS_INODE &&
@@ -1037,6 +1045,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          (mode & KERNEL_VFS_S_IFMT) !=
             (proc_kind_mode(proc_inode_kind(inode)) & KERNEL_VFS_S_IFMT)) ||
         ((inode == PROC_MEMINFO_INODE || inode == PROC_CPUINFO_INODE ||
+          inode == PROC_KEY_USERS_INODE ||
           inode == PROC_STAT_INODE || inode == PROC_DISKSTATS_INODE ||
           inode == PROC_VERSION_INODE || inode == PROC_TAINTED_INODE ||
           inode == PROC_KPAGEFLAGS_INODE || inode == PROC_UPTIME_INODE ||
@@ -2652,7 +2661,7 @@ Finish:
     return error;
 }
 
-static size_t proc_ipc_column(char *text, uint64_t value, unsigned width,
+static size_t proc_number_column(char *text, uint64_t value, unsigned width,
                               unsigned base, unsigned spaces, int negative)
 {
     char digits[24];
@@ -2683,9 +2692,9 @@ static size_t proc_ipc_row(uint64_t inode, struct kernel_namespace *ns,struct ke
         ? &row.msg.msg_perm : inode == PROC_SYSVIPC_SEM_INODE ? &row.sem.sem_perm : &row.shm.shm_perm;
     size_t used = 0;
 #define IPC_COLUMN(value, width, base, spaces) \
-    (used += proc_ipc_column(line + used, (uint64_t)(value), width, base, spaces, 0))
+    (used += proc_number_column(line + used, (uint64_t)(value), width, base, spaces, 0))
     int64_t key = permission->key;
-    used += proc_ipc_column(line, (uint64_t)(key < 0 ? -key : key), 10, 10, 0, key < 0);
+    used += proc_number_column(line, (uint64_t)(key < 0 ? -key : key), 10, 10, 0, key < 0);
     IPC_COLUMN((uint32_t)id, 10, 10, 1);
     IPC_COLUMN(permission->mode, 4, 8, 2);
     if (inode == PROC_SYSVIPC_MSG_INODE) {
@@ -3106,6 +3115,61 @@ static int proc_diskstats_snapshot(struct kernel_heap *heap, char **buffer, size
     return error;
 }
 
+static size_t proc_key_user_row(char *line, const struct kernel_key_user_stats *row)
+{
+    size_t length = proc_number_column(line, row->uid, 5, 10, 0, 0);
+    line[length++] = ':';
+    length += proc_number_column(line + length, row->references, 5, 10, 1, 0);
+    /* The key service publishes each referenced key already instantiated and charged. */
+    const uint64_t values[] = {row->keys, row->keys, row->keys, row->max_keys, row->bytes, row->max_bytes};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+        line[length++] = i % 2U ? '/' : ' ';
+        length += decimal(line + length, values[i]);
+    }
+    line[length++] = '\n';
+    return length;
+}
+
+static int proc_key_users_snapshot(struct kernel_heap *heap, char **buffer, size_t *length)
+{
+    size_t capacity = 512, used = 0;
+    char *data = NULL;
+    enum kernel_heap_status status = kernel_heap_allocate(heap, capacity, (void **)&data);
+    if (status) return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    struct kernel_key_user_stats rows[8];
+    uint64_t cursor = 0;
+    size_t count;
+    while ((count = kernel_keys_user_stats_from(cursor, rows, sizeof(rows) / sizeof(rows[0])))) {
+        for (size_t i = 0; i < count; ++i) {
+            char line[112];
+            size_t bytes = proc_key_user_row(line, &rows[i]);
+            if (capacity - used <= bytes) {
+                char *replacement = NULL;
+                if (capacity > SIZE_MAX / 2U) {
+                    kernel_heap_release(heap, data);
+                    return -KERNEL_EOVERFLOW;
+                }
+                status = kernel_heap_allocate(heap, capacity * 2U, (void **)&replacement);
+                if (status) {
+                    kernel_heap_release(heap, data);
+                    return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+                }
+                memcpy(replacement, data, used);
+                kernel_heap_release(heap, data);
+                data = replacement;
+                capacity *= 2U;
+            }
+            memcpy(data + used, line, bytes);
+            used += bytes;
+        }
+        cursor = (uint64_t)rows[count - 1].uid + 1U;
+    }
+    data[used] = 0;
+    *buffer = data;
+    *length = used;
+    return 0;
+}
+
 static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
                          struct kernel_namespace *ipc_namespace,struct kernel_pid_registry *ipc_pid_view,char **buffer, size_t *length)
 {
@@ -3138,6 +3202,8 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         return proc_diskstats_snapshot(heap, buffer, length);
     if (node->inode == PROC_CPUINFO_INODE)
         return proc_cpuinfo_snapshot(heap, buffer, length);
+    if (node->inode == PROC_KEY_USERS_INODE)
+        return proc_key_users_snapshot(heap, buffer, length);
     if(node->inode>=(UINT64_C(1)<<30U) && proc_inode_kind(node->inode)==PROC_PID_FDINFO_KIND)
         return proc_fdinfo_snapshot(node,heap,buffer,length);
     if (node->inode == PROC_SYSVIPC_SHM_INODE || node->inode == PROC_SYSVIPC_SEM_INODE ||
