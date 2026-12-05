@@ -52,6 +52,8 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 
 新网关的链路层地址尚未解析时，内核先发送地址解析协议（Address Resolution Protocol，ARP）查询。新网关成为有效邻居后，后续符合条件的重定向可为该目的地址记录 300 秒的下一跳。下一跳变更会使已解析的发送路径失效，随后发出的数据帧使用新的链路层目的地址。路由变更、接口退役和到期会清理相应记录。[Linux IPv4 网络配置](https://docs.kernel.org/networking/ip-sysctl.html#ip-variables)
 
+`/proc/sys/net/ipv4/conf/<接口名>/tag` 保存接口的有符号 32 位路由类别值。每个网络命名空间分别保存 `conf/all/tag` 和 `conf/default/tag`。新接口采用所在命名空间的默认值。管理员修改 `default/tag` 时，尚未单独设置 `tag` 的已有接口也采用新值。接口迁入另一命名空间后，采用目标命名空间的默认值。目前路由选择以目的地址、路由和接口为依据。
+
 ### IPv4 组播
 
 IPv4 组播使用因特网组管理协议（Internet Group Management Protocol，IGMP）。`/proc/sys/net/ipv4/igmp_max_memberships` 按网络命名空间设置每个套接字可加入的组数，`igmp_max_msf` 限制每个成员关系的本地收包过滤地址数。`setsockopt(fd, IPPROTO_IP, IP_MSFILTER, filter, length)` 通过 `struct ip_msfilter` 中的接口地址指定成员关系。`setsockopt(fd, IPPROTO_IP, MCAST_MSFILTER, filter, length)` 通过 `struct group_filter` 中的接口索引指定成员关系。参数 `length` 包含结构头和后续来源地址列表的总字节数，过滤模式决定只接收列表中的来源还是排除这些来源。两种设置共用同一套接字的接收过滤规则。接口通过 `conf/<接口名>/force_igmp_version` 选择 IGMP 版本，也可以用 `conf/all/force_igmp_version` 设置整个网络命名空间的策略。当前支持 IGMPv1/v2 报告，未接入 IGMPv3 报告。发送 IGMP 原始报文时，`setsockopt(fd, IPPROTO_IP, IP_OPTIONS, {0x94, 0x04, 0x00, 0x00}, 4)` 为 IPv4 头加入路由器提醒选项（Router Alert），以便路由器识别并检查该报文。

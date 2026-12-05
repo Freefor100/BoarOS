@@ -55,6 +55,7 @@ struct kernel_net_namespace {
     struct ipv4_route_cache_entry route_cache[IPV4_ROUTE_CACHE_SIZE];
     unsigned route_count;
     unsigned igmp_memberships, igmp_sources, igmp_version;
+    int32_t tag_all, tag_default;
     uint8_t redirect_all, redirect_default;
 };
 
@@ -296,10 +297,42 @@ void boaros_ipv4_redirect_expire(void)
     if (previous!=redirect_count) boaros_lwip_ipv4_path_changed();
 }
 
-void boaros_ipv4_redirect_init(struct netif *interface)
+void boaros_ipv4_devconf_init(struct netif *interface)
 {
     struct kernel_net_namespace *ns=find_netns(interface->boaros_netns);
     interface->boaros_ipv4_redirect_policy=ns ? ns->redirect_default : IPV4_REDIRECT_POLICY_DEFAULT;
+    interface->boaros_ipv4_tag=ns ? ns->tag_default : 0;
+    interface->boaros_ipv4_tag_set=0;
+}
+
+int kernel_netns_ipv4_tag_control(unsigned key,int write,int32_t *value)
+{
+    if (write && kernel_credentials_current()->euid!=0) return -KERNEL_EACCES;
+    struct kernel_net_namespace *ns=kernel_netns_current();
+    uint64_t tag=kernel_netns_tag(ns);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    int error=0;
+    if (key==KERNEL_IPV4_CONF_DEFAULT) {
+        if (write) {
+            ns->tag_default=*value;
+            for (struct netif *n=netif_list;n;n=n->next)
+                if (n->boaros_netns==tag && !n->boaros_ipv4_tag_set)
+                    n->boaros_ipv4_tag=*value;
+        } else *value=ns->tag_default;
+    } else if (!key) {
+        if (write) ns->tag_all=*value;
+        else *value=ns->tag_all;
+    } else {
+        struct netif *n=interface_by_key(tag,key);
+        if (!n) error=-KERNEL_ENOENT;
+        else if (write) {
+            n->boaros_ipv4_tag=*value;
+            n->boaros_ipv4_tag_set=1;
+        } else *value=n->boaros_ipv4_tag;
+    }
+    kernel_socket_protocol_leave(&scope);
+    return error;
 }
 
 int kernel_netns_ipv4_redirect_control(enum kernel_ipv4_redirect_control control,
@@ -314,7 +347,7 @@ int kernel_netns_ipv4_redirect_control(enum kernel_ipv4_redirect_control control
     kernel_socket_protocol_enter(&scope);
     struct netif *interface=NULL;
     uint8_t *policy=&ns->redirect_all;
-    if (key==KERNEL_IPV4_REDIRECT_DEFAULT) policy=&ns->redirect_default;
+    if (key==KERNEL_IPV4_CONF_DEFAULT) policy=&ns->redirect_default;
     else if (key) {
         interface=interface_by_key(kernel_netns_tag(ns),key);
         policy=interface ? &interface->boaros_ipv4_redirect_policy : NULL;

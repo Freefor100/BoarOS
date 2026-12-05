@@ -426,7 +426,7 @@ netif_add(struct netif *netif,
 #endif /* LWIP_IPV4 */
 
 #if LWIP_IPV4
-  boaros_ipv4_redirect_init(netif);
+  boaros_ipv4_devconf_init(netif);
 #endif
 
   /* call user specified initialization function for netif */
