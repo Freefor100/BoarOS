@@ -329,6 +329,27 @@ static int pbuf_pressure(void)
     return 0;
 }
 
+#ifndef BOAROS_TEST_UPSTREAM_REASS
+static int receive_pool_reserve(void)
+{
+    unsigned heap_frees=0;
+    CHECK(input(fragment(0,8,1,17,0x4201,&heap_frees),&interface_a)==NULL);
+    ip_reass_tmr();
+    for (unsigned i=0;i<=IP_REASS_MAX_POOL_PBUFS;i++) {
+        struct pbuf *wire=fragment(i*8,8,1,17,0x4202,NULL);
+        struct pbuf *pool=pbuf_clone(PBUF_RAW,PBUF_POOL,wire);
+        CHECK(pool);
+        pbuf_free(wire);
+        CHECK(input(pool,&interface_a)==NULL);
+    }
+    CHECK(MEMP_STATS_GET(used,MEMP_PBUF_POOL)==IP_REASS_MAX_POOL_PBUFS);
+    CHECK(!heap_frees);
+    ip4_reass_cleanup_netif(&interface_a);
+    CHECK(!MEMP_STATS_GET(used,MEMP_PBUF_POOL) && heap_frees==1);
+    return 0;
+}
+#endif
+
 static int object_pressure(void)
 {
     unsigned frees[MEMP_NUM_REASSDATA + 1] = {0};
@@ -424,7 +445,7 @@ static int cleanup_external_reference(void)
 }
 
 struct capture {
-    struct pbuf *packets[45];
+    struct pbuf *packets[125];
     unsigned count;
     unsigned frees;
     int hold_tx;
@@ -436,7 +457,7 @@ static err_t capture_wire(struct netif *netif, struct pbuf *p,
     struct capture *capture = netif->state;
     struct pbuf *wire;
     (void)destination;
-    if (capture->count >= 45) {
+    if (capture->count >= sizeof(capture->packets)/sizeof(capture->packets[0])) {
         abort();
     }
     if (capture->hold_tx) {
@@ -472,18 +493,18 @@ static int maximum_datagram(int reverse)
     for (unsigned i = 28; i < 65535; ++i) {
         bytes[i] = (unsigned char)(i % 251);
     }
-    transmit.mtu = 1500;
+    transmit.mtu = 552;
     transmit.output = capture_wire;
     transmit.state = &capture;
     CHECK(ip4_frag(source, &transmit, NULL) == ERR_OK);
-    CHECK(capture.count == 45);
-    CHECK(capture.packets[0]->tot_len == 1500);
-    CHECK(capture.packets[44]->tot_len == 415);
+    CHECK(capture.count == 125);
+    CHECK(capture.packets[0]->tot_len == 548);
+    CHECK(capture.packets[124]->tot_len == 63);
     CHECK(lwip_stats.memp[MEMP_FRAG_PBUF]->used == 0);
-    for (unsigned i = 0; i < 45; ++i) {
-        unsigned index = reverse ? 44 - i : i;
+    for (unsigned i = 0; i < capture.count; ++i) {
+        unsigned index = reverse ? capture.count - 1 - i : i;
         result = input(capture.packets[index], &interface_a);
-        if (i < 44) {
+        if (i + 1 < capture.count) {
             CHECK(result == NULL && capture.frees == 0);
         }
     }
@@ -498,7 +519,7 @@ static int maximum_datagram(int reverse)
     }
     pbuf_free(result);
     pbuf_free(source);
-    CHECK(capture.frees == 45 && source_frees == 1);
+    CHECK(capture.frees == capture.count && source_frees == 1);
     return 0;
 }
 
@@ -540,6 +561,9 @@ static const struct test_case cases[] = {
     {"fragment_beyond_final", fragment_beyond_final},
     {"missing_fragment_timeout", missing_fragment_timeout},
     {"pbuf_pressure", pbuf_pressure}, {"object_pressure", object_pressure},
+#ifndef BOAROS_TEST_UPSTREAM_REASS
+    {"receive_pool_reserve", receive_pool_reserve},
+#endif
     {"duplicate_at_capacity", duplicate_at_capacity},
     {"overlap_at_capacity", overlap_at_capacity},
     {"cleanup_interface", cleanup_interface},

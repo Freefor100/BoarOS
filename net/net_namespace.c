@@ -17,7 +17,8 @@
 #include "lwip/pbuf.h"
 #include "netif/ethernet.h"
 
-#define VETH_QUEUE 32U
+#define VETH_INLINE_QUEUE 32U
+#define VETH_BURST_QUEUE 256U
 #define NETNS_INTERFACES 16U
 #define IPV4_ROUTE_REPLACE 0x100U
 #define IPV4_ROUTE_EXCLUSIVE 0x200U
@@ -52,10 +53,12 @@ struct veth_end {
     struct kernel_heap *heap;
     struct veth_end *peer;
     struct veth_end *ready_next, **ready_previous;
-    struct pbuf *frames[VETH_QUEUE];
+    struct pbuf *inline_frames[VETH_INLINE_QUEUE];
+    struct pbuf **frames;
     uint32_t broadcast;
+    uint16_t head, count, queue_mask;
     uint8_t mac[6];
-    uint8_t head, count, address_scope, has_broadcast;
+    uint8_t address_scope, has_broadcast;
     char name[16];
 };
 
@@ -278,9 +281,15 @@ static void discard_ingress(struct veth_end *end)
     unqueue(end);
     while(end->count) {
         pbuf_free(end->frames[end->head]);
-        end->head=(end->head+1)%VETH_QUEUE;
+        end->head=(end->head+1)&end->queue_mask;
         end->count--;
     }
+    if (end->frames!=end->inline_frames) {
+        kernel_heap_release(end->heap,end->frames);
+        end->frames=end->inline_frames;
+        end->queue_mask=VETH_INLINE_QUEUE-1U;
+    }
+    end->head=0;
 }
 static void flush_loopback(struct netif *n)
 {
@@ -403,38 +412,56 @@ static err_t veth_input(struct pbuf *packet,struct netif *n)
     return ethernet_input(packet,n);
 }
 
-static err_t enqueue_wire(struct netif *n,struct pbuf *packet)
+/* Called under protocol ownership. Retain the larger ring until link
+ * teardown so successive bursts can reuse it without allocating. */
+static err_t reserve_wire_slot(struct netif *n,struct veth_end *peer)
 {
-    struct veth_end *end=veth(n),*peer=end->peer;
     if(!netif_is_link_up(n) || !peer || !netif_is_up(&peer->interface))return ERR_IF;
-    if(peer->count==VETH_QUEUE)return ERR_MEM;
+    if (peer->count<=peer->queue_mask) return ERR_OK;
+    if (peer->queue_mask==VETH_BURST_QUEUE-1U) return ERR_MEM;
+    struct pbuf **frames;
+    if (kernel_heap_allocate_nosleep(peer->heap,VETH_BURST_QUEUE*sizeof(*frames),(void **)&frames))
+        return ERR_MEM;
+    for (unsigned i=0;i<peer->count;i++)
+        frames[i]=peer->frames[(peer->head+i)&peer->queue_mask];
+    peer->frames=frames;
+    peer->head=0;
+    peer->queue_mask=VETH_BURST_QUEUE-1U;
+    return ERR_OK;
+}
+
+static void enqueue_wire(struct veth_end *peer,struct pbuf *packet)
+{
     int wake=!veth_ready;
-    peer->frames[(peer->head+peer->count)%VETH_QUEUE]=packet;
+    peer->frames[(peer->head+peer->count)&peer->queue_mask]=packet;
     peer->count++;
     queue_end(peer);
     if(wake)kernel_socket_veth_ready();
-    return ERR_OK;
 }
 static err_t veth_output(struct netif *n,struct pbuf *packet)
 {
     struct veth_end *peer=veth(n)->peer;
-    if(!netif_is_link_up(n) || !peer || !netif_is_up(&peer->interface))return ERR_IF;
-    if(peer->count==VETH_QUEUE)return ERR_MEM;
+    err_t error=reserve_wire_slot(n,peer);
+    if(error)return error;
     struct pbuf *copy=pbuf_clone(PBUF_RAW,PBUF_RAM,packet);
     if(!copy)return ERR_MEM;
-    err_t error=enqueue_wire(n,copy);
-    if(error)pbuf_free(copy);
-    else kernel_socket_packet_ethernet(n,packet,NULL,packet->tot_len,1);
-    return error;
+    enqueue_wire(peer,copy);
+    kernel_socket_packet_ethernet(n,packet,NULL,packet->tot_len,1);
+    return ERR_OK;
 }
 int kernel_veth_raw_frame(struct netif *n,const void *frame,uint16_t size)
 {
+    struct veth_end *peer=veth(n)->peer;
+    err_t error=reserve_wire_slot(n,peer);
+    if(error)return error==ERR_MEM ? -KERNEL_EAGAIN : -KERNEL_ENETDOWN;
     struct pbuf *p=pbuf_alloc(PBUF_RAW,size,PBUF_RAM);
     if(!p)return -KERNEL_ENOMEM;
-    err_t error=pbuf_take(p,frame,size);
-    if(!error)error=enqueue_wire(n,p);
-    if(error)pbuf_free(p);
-    return error==ERR_MEM ? -KERNEL_EAGAIN : error ? -KERNEL_ENETDOWN : 0;
+    if(pbuf_take(p,frame,size)!=ERR_OK) {
+        pbuf_free(p);
+        return -KERNEL_ENETDOWN;
+    }
+    enqueue_wire(peer,p);
+    return 0;
 }
 int kernel_veth_pending(void) { return veth_ready!=NULL; }
 unsigned kernel_veth_poll(unsigned budget)
@@ -444,7 +471,7 @@ unsigned kernel_veth_poll(unsigned budget)
         struct veth_end *end=veth_ready;
         struct netif *n=&end->interface;
         struct pbuf *p=end->frames[end->head];
-        end->head=(end->head+1)%VETH_QUEUE;
+        end->head=(end->head+1)&end->queue_mask;
         unqueue(end);
         if(--end->count)queue_end(end);
         kernel_socket_packet_ethernet(n,p,NULL,p->tot_len,0);
@@ -491,6 +518,8 @@ void kernel_veth_carrier_changed(struct netif *interface)
         netif_set_link_up(interface);netif_set_link_up(peer);
     } else {
         discard_ingress(end);discard_ingress(end->peer);
+        etharp_cleanup_netif(interface);etharp_cleanup_netif(peer);
+        ip4_reass_cleanup_netif(interface);ip4_reass_cleanup_netif(peer);
         netif_set_link_down(interface);netif_set_link_down(peer);
     }
 }
@@ -530,6 +559,8 @@ static int reserve_end(struct kernel_heap *heap,struct veth_end **out)
 {
     if(kernel_heap_allocate_zeroed(heap,1,sizeof(**out),(void **)out))return -KERNEL_ENOMEM;
     (*out)->heap=heap;
+    (*out)->frames=(*out)->inline_frames;
+    (*out)->queue_mask=VETH_INLINE_QUEUE-1U;
     return 0;
 }
 static void update_end(struct veth_end *end,const struct kernel_link_update *a)
