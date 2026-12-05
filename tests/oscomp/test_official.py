@@ -152,7 +152,8 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         target = root / 'adapted.sh'
         source.write_text('#!/bin/sh\nfile=$1\n    "$file"\n'
                           'echo "FAIL LTP CASE $(basename "$file") : $?"\n')
-        names = ('sigwaitinfo01', 'sigtimedwait01', 'openfile')
+        musl_only = ('sigwaitinfo01', 'sigtimedwait01')
+        names = (*musl_only, 'openfile', 'copy_file_range01', 'dio_read', 'fallocate04')
         for libc in ('glibc', 'musl'):
             shell = root / libc / 'busybox'
             shell.parent.mkdir()
@@ -164,7 +165,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
                 program = root / name
                 program.write_text('#!/bin/sh\necho WORKLOAD-RAN\n')
                 program.chmod(0o755)
-                skip = libc == 'musl' or name == 'openfile'
+                skip = name == 'openfile' or (libc == 'musl' and name in musl_only)
                 env = {**os.environ, 'BOAROS_CASE_SHELL': str(shell),
                        'BOAROS_LTP_CASE_TIMEOUT': '3'}
                 commands = (
@@ -220,12 +221,9 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             'getresuid01_16': 'architecture-no-legacy-16bit-id-syscall',
             'proc01': 'evaluation-no-score-without-summary',
             'keyctl02': 'evaluation-time-budget-low-score',
-            'copy_file_range01': 'evaluation-time-budget-low-score',
             'fork14': 'evaluation-time-budget-low-score',
             'mallocstress': 'evaluation-time-budget-low-score',
             'mmapstress01': 'evaluation-time-budget-low-score',
-            'dio_read': 'evaluation-time-budget-low-score',
-            'fallocate04': 'evaluation-time-budget-low-score',
             'fallocate05': 'evaluation-time-budget-low-score',
             'fanotify05': 'evaluation-time-budget-low-score',
             'mcast-pktfld02.sh': 'evaluation-time-budget-low-score',

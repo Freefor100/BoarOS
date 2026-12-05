@@ -327,7 +327,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 普通测例因为耗时长而进入跳过表前，先用同一发布程序和相同的设备、文件系统及工作量对照 Linux。若差距来自 BoarOS，先修复并复测，再用修复后的耗时和得分评估。固定时长的压力负载及入口、工具、摘要缺失等情况按实际原因记录。
 
-当前 `ltp-skips.tsv` 共记录 **190 个测例名**。前三列记录完整文件名、上游路径和跳过原因。可选第四列指定 C 库，留空时适用所有组。两架构的 glibc 组各适用 188 条规则，musl 组各适用 190 条。实际跳过数还取决于各盘收录的程序。 [完整规则表](../../tests/oscomp/ltp-skips.tsv)
+当前 `ltp-skips.tsv` 共记录 **187 个测例名**。前三列记录完整文件名、上游路径和跳过原因。可选第四列指定 C 库，留空时适用所有组。两架构的 glibc 组各适用 185 条规则，musl 组各适用 187 条。实际跳过数还取决于各盘收录的程序。 [完整规则表](../../tests/oscomp/ltp-skips.tsv)
 
 | 入表的直接原因 | 项数 | 范围 |
 | :--- | ---: | :--- |
@@ -335,7 +335,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | 发布盘和 C 库环境 | 15 | 11 个网络文件系统（Network File System，NFS）测例缺 `exportfs` 或 `nfsstat`。另有 `mc_commo.sh` 依赖 BusyBox 缺少的选项、`io_setup01` 发布构建缺少 `libaio`、两项信号测例依赖 glibc 返回 `EINTR` 的行为。信号两项的规则仅适用于 musl。 |
 | 压力或大量重复的回归负载 | 24 | 含下方列出的存储、内存、进程、并发回归和网络压力用例。部分用例按设定时长持续施压，部分按大量操作次数或资源规模推进。 |
 | 固定采样时长 | 1 | `gettimeofday02` 按设定时长重复采样时钟，只结算一项通过断言。 |
-| 普通测例的执行预算 | 5 | `copy_file_range01`、`dio_read`、`fallocate04`、`fallocate05` 和 `fanotify05`。这些规则依据平台执行预算设置，需结合相同工作量下的 Linux 对照复核。 |
+| 普通测例的执行预算 | 2 | `fallocate05` 和 `fanotify05` 继续按平台执行预算处理。`copy_file_range01`、`dio_read` 和 `fallocate04` 已恢复执行。 |
 | 缺计分摘要 | 41 | 34 个旧格式测例和辅助脚本、5 个只输出旧格式结果的浮点程序、2 个基准程序。包括 `openfile`、`mc_member.sh`、`mmap2`、`mmstress`、`sched_stress.sh`、`ebizzy` 和 `hackbench`。程序可能执行成功，判分器仍以可识别的摘要为准。 |
 | 旧应用二进制接口（Application Binary Interface，ABI） | 64 | RISC-V 与 LoongArch 的原生 64 位系统调用表省略了 16 位身份接口。这些程序使用旧入口。通过 C 库调用现行接口的 `getegid02_16` 继续执行。 |
 | 内核功能缺口 | 3 | `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的后端。 |

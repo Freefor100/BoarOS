@@ -94,15 +94,12 @@ mmap3	testcases/kernel/mem/mtest06/mmap3.c	evaluation-time-budget-low-score
 starvation	testcases/kernel/sched/cfs-scheduler/starvation.c	evaluation-time-budget-low-score
 
 # At most two raw points per configuration for repeated or long workloads.
-copy_file_range01	testcases/kernel/syscalls/copy_file_range/copy_file_range01.c	evaluation-time-budget-low-score
 fork14	testcases/kernel/syscalls/fork/fork14.c	evaluation-time-budget-low-score
 keyctl02	testcases/kernel/syscalls/keyctl/keyctl02.c	evaluation-time-budget-low-score
 mallocstress	testcases/kernel/mem/mtest07/mallocstress.c	evaluation-time-budget-low-score
 mmapstress01	testcases/kernel/mem/mmapstress/mmapstress01.c	evaluation-time-budget-low-score
 
 # Long-running workloads with low raw scores on the platform.
-dio_read	testcases/kernel/io/ltp-aiodio/dio_read.c	evaluation-time-budget-low-score
-fallocate04	testcases/kernel/syscalls/fallocate/fallocate04.c	evaluation-time-budget-low-score
 fallocate05	testcases/kernel/syscalls/fallocate/fallocate05.c	evaluation-time-budget-low-score
 fanotify05	testcases/kernel/syscalls/fanotify/fanotify05.c	evaluation-time-budget-low-score
 mcast-pktfld02.sh	testcases/network/stress/multicast/packet-flood/mcast-pktfld02.sh	evaluation-time-budget-low-score
