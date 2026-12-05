@@ -152,6 +152,9 @@ tcp_route(const struct tcp_pcb *pcb, const ip_addr_t *src, const ip_addr_t *dst)
     struct netif *netif = netif_get_by_index(pcb->netif_idx);
     return netif && netif->boaros_netns == pcb->boaros_netns ? netif : NULL;
   }
+  if (pcb && IP_IS_V4(dst) && ip_get_option(pcb, SOF_DONTROUTE)) {
+    return boaros_netns_ip4_onlink(pcb->boaros_netns, ip_2_ip4(dst));
+  }
   return boaros_netns_ip_route(pcb ? pcb->boaros_netns : 0, src, dst);
 }
 
@@ -189,7 +192,7 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
     ip_addr_copy(pcb->local_ip, *source);
   }
   pcb->boaros_path4.generation = 0;
-  if ((
+  if (!ip_get_option(pcb, SOF_DONTROUTE) && (
 #ifdef BOAROS_LWIP_TCP_CONTEXT
        pcb->boaros_owner ||
 #endif
@@ -264,6 +267,8 @@ tcp_ip_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,
   if (pcb) {
     NETIF_SET_HINTS(netif, LWIP_CONST_CAST(struct netif_hint*, &(pcb->netif_hints)));
     p->boaros_ipv4_tx_mode = pcb->boaros_ipv4_mtu_discover + 1;
+    if (ip_get_option(pcb, SOF_DONTROUTE)) p->flags |= PBUF_FLAG_BOAROS_DONTROUTE;
+    else p->flags &= (u8_t)~PBUF_FLAG_BOAROS_DONTROUTE;
   }
   err_t result = ip_output_if(p, src, dst, pcb ? pcb->ttl : TCP_TTL,
                               pcb ? pcb->tos : 0, IP_PROTO_TCP, netif);

@@ -15,6 +15,7 @@
 #include "lwip/nd6.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
+#include "lwip/sys.h"
 #include "netif/ethernet.h"
 
 #define VETH_INLINE_QUEUE 32U
@@ -24,6 +25,14 @@
 #define IPV4_ROUTE_EXCLUSIVE 0x200U
 #define IPV4_ROUTE_CREATE 0x400U
 #define IPV4_ROUTE_CACHE_SIZE 8U
+#define IPV4_REDIRECT_LIFETIME_MS 300000U
+#define IPV4_REDIRECT_POLICY_DEFAULT ((1U << KERNEL_IPV4_REDIRECT_CONTROL_COUNT)-1U)
+
+struct ipv4_redirect {
+    struct netif *interface;
+    ip4_addr_t destination, gateway;
+    uint32_t expires;
+};
 
 struct ipv4_route_selection {
     struct netif *interface;
@@ -46,6 +55,7 @@ struct kernel_net_namespace {
     struct ipv4_route_cache_entry route_cache[IPV4_ROUTE_CACHE_SIZE];
     unsigned route_count;
     unsigned igmp_memberships, igmp_sources, igmp_version;
+    uint8_t redirect_all, redirect_default;
 };
 
 struct veth_end {
@@ -65,9 +75,12 @@ struct veth_end {
 static struct kernel_net_namespace initial={
     .base={.references=1,.type=KERNEL_NS_NET,.id=KERNEL_NS_INITIAL_NET_ID},
     .routes=initial.inline_routes,
-    .igmp_memberships=20,.igmp_sources=10
+    .igmp_memberships=20,.igmp_sources=10,
+    .redirect_all=IPV4_REDIRECT_POLICY_DEFAULT,.redirect_default=IPV4_REDIRECT_POLICY_DEFAULT
 };
 static struct kernel_net_namespace *net_namespaces;
+static struct ipv4_redirect redirects[KERNEL_IPV4_REDIRECT_MAX];
+static unsigned redirect_count;
 static unsigned socket_buffer_max[2]={4U<<20,4U<<20};
 
 unsigned kernel_socket_buffer_max(int sending)
@@ -249,6 +262,74 @@ int kernel_netns_igmp_control(enum kernel_igmp_control control,unsigned key,int 
     return result;
 }
 
+static void redirect_remove(struct ipv4_redirect *entry)
+{
+    entry->interface->boaros_ipv4_redirects--;
+    entry->interface=NULL;
+    redirect_count--;
+}
+
+void boaros_ipv4_redirect_clear(struct netif *interface)
+{
+    if (!interface->boaros_ipv4_redirects) return;
+    for (unsigned i=0;i<KERNEL_IPV4_REDIRECT_MAX;i++)
+        if (redirects[i].interface==interface) redirect_remove(&redirects[i]);
+    boaros_lwip_ipv4_path_changed();
+}
+
+static void redirect_clear_namespace(const struct kernel_net_namespace *ns)
+{
+    if (!redirect_count) return;
+    uint64_t tag=kernel_netns_tag(ns);
+    for (struct netif *n=netif_list;n;n=n->next)
+        if (n->boaros_netns==tag) boaros_ipv4_redirect_clear(n);
+}
+
+void boaros_ipv4_redirect_expire(void)
+{
+    if (!redirect_count) return;
+    uint32_t now=sys_now();
+    unsigned previous=redirect_count;
+    for (unsigned i=0;i<KERNEL_IPV4_REDIRECT_MAX;i++)
+        if (redirects[i].interface && (int32_t)(now-redirects[i].expires)>=0)
+            redirect_remove(&redirects[i]);
+    if (previous!=redirect_count) boaros_lwip_ipv4_path_changed();
+}
+
+void boaros_ipv4_redirect_init(struct netif *interface)
+{
+    struct kernel_net_namespace *ns=find_netns(interface->boaros_netns);
+    interface->boaros_ipv4_redirect_policy=ns ? ns->redirect_default : IPV4_REDIRECT_POLICY_DEFAULT;
+}
+
+int kernel_netns_ipv4_redirect_control(enum kernel_ipv4_redirect_control control,
+    unsigned key,int write,unsigned *value)
+{
+    if ((unsigned)control>=KERNEL_IPV4_REDIRECT_CONTROL_COUNT || (write && *value>1))
+        return -KERNEL_EINVAL;
+    if (write && !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN))
+        return -KERNEL_EPERM;
+    struct kernel_net_namespace *ns=kernel_netns_current();
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *interface=NULL;
+    uint8_t *policy=&ns->redirect_all;
+    if (key==KERNEL_IPV4_REDIRECT_DEFAULT) policy=&ns->redirect_default;
+    else if (key) {
+        interface=interface_by_key(kernel_netns_tag(ns),key);
+        policy=interface ? &interface->boaros_ipv4_redirect_policy : NULL;
+    }
+    int result=0;
+    if (!policy) result=-KERNEL_ENOENT;
+    else {
+        unsigned mask=1U<<control;
+        if (!write) *value=!!(*policy&mask);
+        else *policy=(uint8_t)((*policy&~mask)|(*value ? mask : 0));
+    }
+    kernel_socket_protocol_leave(&scope);
+    return result;
+}
+
 static struct netif *select_interface(uint64_t tag,const struct kernel_link_update *a)
 { return a->index ? kernel_netns_interface(tag,a->index) : find_interface(tag,a->name); }
 
@@ -304,6 +385,7 @@ static void flush_loopback(struct netif *n)
 }
 static void routes_publish(struct kernel_net_namespace *ns)
 {
+    redirect_clear_namespace(ns);
     uint64_t tag=kernel_netns_tag(ns);
     for(struct netif *n=netif_list;n;n=n->next)
         if(n->boaros_netns==tag)n->boaros_route_namespace=ns->route_count ? ns : NULL;
@@ -390,6 +472,7 @@ int kernel_netns_create(struct kernel_heap *heap,struct kernel_net_namespace **o
     ns->loop.boaros_netns=ns->base.id;
     ns->igmp_memberships=20;
     ns->igmp_sources=10;
+    ns->redirect_all=ns->redirect_default=IPV4_REDIRECT_POLICY_DEFAULT;
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
     int added=interface_count(0,1)<UINT8_MAX && boaros_netif_add_loopback(&ns->loop);
@@ -718,7 +801,7 @@ static struct netif *route_interface(struct kernel_net_namespace *ns,unsigned in
     return interface && interface->boaros_netns==tag ? interface : NULL;
 }
 
-static struct ipv4_route_selection route_select(struct kernel_net_namespace *ns,const ip4_addr_t *dest)
+static struct ipv4_route_selection route_select(struct kernel_net_namespace *ns,const ip4_addr_t *dest,int direct)
 {
     uint64_t tag=kernel_netns_tag(ns);
     struct ipv4_route_selection chosen={0};
@@ -737,7 +820,7 @@ static struct ipv4_route_selection route_select(struct kernel_net_namespace *ns,
     unsigned minimum=chosen.interface ? longest+1 : 0;
     for(unsigned i=0;i<ns->route_count;i++) {
         const struct kernel_ipv4_route_update *r=&ns->routes[i];
-        if(r->prefix<minimum || (dest->addr&network_mask(r->prefix))!=r->destination ||
+        if((direct && r->gateway) || r->prefix<minimum || (dest->addr&network_mask(r->prefix))!=r->destination ||
            (chosen.route && r->prefix==longest && r->metric>=chosen.route->metric))
             continue;
         struct netif *interface=route_interface(ns,r->index);
@@ -745,7 +828,7 @@ static struct ipv4_route_selection route_select(struct kernel_net_namespace *ns,
         chosen=(struct ipv4_route_selection){interface,r};
         minimum=longest=r->prefix;
     }
-    if(!chosen.interface && !tag && usable_route(netif_default))chosen.interface=netif_default;
+    if(!chosen.interface && !tag && !direct && usable_route(netif_default))chosen.interface=netif_default;
     return chosen;
 }
 
@@ -759,7 +842,7 @@ static struct ipv4_route_selection route_cached(struct kernel_net_namespace *ns,
     struct ipv4_route_cache_entry *entry=&ns->route_cache[hash&(IPV4_ROUTE_CACHE_SIZE-1)];
     uint64_t generation=boaros_lwip_ipv4_path_generation();
     if(entry->generation!=generation || entry->destination!=key) {
-        entry->result=route_select(ns,dest);
+        entry->result=route_select(ns,dest,0);
         entry->destination=key;
         entry->generation=generation;
     }
@@ -780,8 +863,31 @@ struct netif *boaros_netns_ip_route(uint64_t tag,const ip_addr_t *source,const i
     struct kernel_net_namespace *ns=find_netns(tag);
     return ns && netif_is_up(&ns->loop) && ip6_addr_isloopback(ip_2_ip6(dest)) ? &ns->loop : NULL;
 }
+struct netif *boaros_netns_ip4_onlink(uint64_t tag,const ip4_addr_t *destination)
+{
+    struct kernel_net_namespace *ns=find_netns(tag);
+    return ns ? route_select(ns,destination,1).interface : NULL;
+}
+
+static const struct ipv4_redirect *redirect_find(const struct netif *interface,const ip4_addr_t *destination)
+{
+    if (!interface->boaros_ipv4_redirects) return NULL;
+    uint32_t now=sys_now();
+    for (unsigned i=0;i<KERNEL_IPV4_REDIRECT_MAX;i++) {
+        const struct ipv4_redirect *entry=&redirects[i];
+        if (entry->interface==interface && ip4_addr_eq(destination,&entry->destination) &&
+            (int32_t)(entry->expires-now)>0) return entry;
+    }
+    return NULL;
+}
+
 int boaros_netns_next_hop(struct netif *n,const ip4_addr_t *dest,ip4_addr_t *next)
 {
+    const struct ipv4_redirect *entry=redirect_find(n,dest);
+    if (entry) {
+        *next=entry->gateway;
+        return 1;
+    }
     struct kernel_net_namespace *ns=n->boaros_route_namespace;
     if(!ns)return 0;
     struct ipv4_route_selection result=route_cached(ns,dest);
@@ -789,6 +895,95 @@ int boaros_netns_next_hop(struct netif *n,const ip4_addr_t *dest,ip4_addr_t *nex
     next->addr=result.route->gateway ? result.route->gateway : dest->addr;
     return 1;
 }
+
+static int redirect_unicast(struct netif *interface,const ip4_addr_t *address)
+{
+    return ip4_addr1(address)!=0 && !ip4_addr_isloopback(address) &&
+        !ip4_addr_ismulticast(address) && !ip4_addr_isbroadcast(address,interface);
+}
+
+void boaros_ipv4_redirect_update(struct netif *interface,const ip4_addr_t *destination,
+    const ip4_addr_t *sender,const ip4_addr_t *gateway)
+{
+    struct kernel_net_namespace *ns=find_netns(interface->boaros_netns);
+    if (!ns || interface->output!=etharp_output || !usable_route(interface) ||
+        !redirect_unicast(interface,destination) || !redirect_unicast(interface,gateway) ||
+        !redirect_unicast(interface,sender) || ip4_addr_eq(gateway,sender)) return;
+    unsigned policy=interface->boaros_ipv4_redirect_policy | ns->redirect_all;
+    if (!(policy & (1U<<KERNEL_IPV4_ACCEPT_REDIRECTS))) return;
+
+    struct ipv4_route_selection route=route_cached(ns,destination);
+    if (route.interface!=interface) return;
+    const struct ipv4_redirect *learned=redirect_find(interface,destination);
+    ip4_addr_t previous;
+    if (learned) previous=learned->gateway;
+    else if (route.route) previous.addr=route.route->gateway;
+    else if (ip4_addr_net_eq(destination,netif_ip4_addr(interface),netif_ip4_netmask(interface))) return;
+    else previous=*netif_ip4_gw(interface);
+    if (ip4_addr_isany(&previous) || !ip4_addr_eq(sender,&previous)) return;
+
+    for (struct netif *n=netif_list;n;n=n->next)
+        if (n->boaros_netns==interface->boaros_netns && ip4_addr_eq(gateway,netif_ip4_addr(n))) return;
+
+    /* Shared-media hosts permit a unicast neighbor learned on this link.
+     * On other links both routers must be on the receiving subnet. */
+    if (!(policy & (1U<<KERNEL_IPV4_SHARED_MEDIA))) {
+        const ip4_addr_t *local=netif_ip4_addr(interface), *mask=netif_ip4_netmask(interface);
+        if (!ip4_addr_net_eq(gateway,local,mask) || !ip4_addr_net_eq(sender,local,mask)) return;
+        if (policy & (1U<<KERNEL_IPV4_SECURE_REDIRECTS)) {
+            int known=ip4_addr_eq(gateway,netif_ip4_gw(interface));
+            unsigned index=kernel_netns_interface_index(interface);
+            for (unsigned i=0;!known && i<ns->route_count;i++)
+                known=ns->routes[i].index==index && ns->routes[i].gateway==gateway->addr;
+            if (!known) return;
+        }
+    }
+
+    struct eth_addr *hardware;
+    const ip4_addr_t *neighbor;
+    if (etharp_find_addr(interface,gateway,&hardware,&neighbor)<0) {
+        (void)etharp_query(interface,gateway,NULL);
+        return;
+    }
+
+    struct ipv4_redirect *slot=NULL;
+    for (unsigned i=0;i<KERNEL_IPV4_REDIRECT_MAX;i++) {
+        struct ipv4_redirect *entry=&redirects[i];
+        if (entry->interface==interface && ip4_addr_eq(destination,&entry->destination)) {
+            slot=entry;
+            break;
+        }
+        if (!slot || (slot->interface && (!entry->interface ||
+            (int32_t)(entry->expires-slot->expires)<0))) slot=entry;
+    }
+    if (!slot->interface) {
+        redirect_count++;
+        interface->boaros_ipv4_redirects++;
+    } else if (slot->interface!=interface) {
+        slot->interface->boaros_ipv4_redirects--;
+        interface->boaros_ipv4_redirects++;
+    }
+    *slot=(struct ipv4_redirect){interface,*destination,*gateway,sys_now()+IPV4_REDIRECT_LIFETIME_MS};
+    boaros_lwip_ipv4_path_changed();
+}
+
+size_t kernel_netns_redirects_locked(const struct kernel_net_namespace *ns,
+    struct kernel_ipv4_redirect_snapshot *out)
+{
+    if (!redirect_count) return 0;
+    uint32_t now=sys_now();
+    uint64_t tag=kernel_netns_tag(ns);
+    size_t count=0;
+    for (unsigned i=0;i<KERNEL_IPV4_REDIRECT_MAX;i++) {
+        const struct ipv4_redirect *entry=&redirects[i];
+        if (!entry->interface || entry->interface->boaros_netns!=tag ||
+            (int32_t)(entry->expires-now)<=0) continue;
+        out[count++]=(struct kernel_ipv4_redirect_snapshot){entry->destination.addr,entry->gateway.addr,
+            kernel_netns_interface_index(entry->interface)};
+    }
+    return count;
+}
+
 size_t kernel_netns_routes_locked(const struct kernel_net_namespace *ns,
     struct kernel_ipv4_route_update *out)
 {

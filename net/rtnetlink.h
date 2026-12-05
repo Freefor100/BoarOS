@@ -6,6 +6,7 @@
 #include <kernel/credentials.h>
 #include <kernel/net_namespace.h>
 #include "link_control.h"
+#include "net_namespace_internal.h"
 
 enum {
     ROUTE_NEWLINK=16, ROUTE_DELLINK, ROUTE_GETLINK, ROUTE_SETLINK,
@@ -24,7 +25,8 @@ struct route_output { unsigned char *data; size_t used, capacity; uint32_t port;
 struct route_workspace {
     struct kernel_socket_interface interfaces[ROUTE_SNAPSHOT_MAX];
     struct kernel_ipv4_route_update routes[KERNEL_IPV4_ROUTE_MAX];
-    size_t count, route_count;
+    struct kernel_ipv4_redirect_snapshot redirects[KERNEL_IPV4_REDIRECT_MAX];
+    size_t count, route_count, redirect_count;
 };
 static int route_snapshot(struct kernel_net_namespace *,struct route_workspace *,int include_ipv4_routes);
 static size_t route_align(size_t n) { return (n+3U)&~(size_t)3U; }
@@ -561,6 +563,15 @@ static int route_lookup(struct route_output *out,const struct route_header *h,
     if(!local && source_bytes[0]==127 && selected->hardware_type!=772)
         return route_error(out,h,p,size,-KERNEL_EINVAL);
     uint32_t index=local && loop?loop->index:selected->index;
+    if (!local && gateway) {
+        for (size_t i=0;i<workspace->redirect_count;i++) {
+            const struct kernel_ipv4_redirect_snapshot *entry=&workspace->redirects[i];
+            if (entry->index==index && entry->destination==dst) {
+                gateway=entry->gateway;
+                break;
+            }
+        }
+    }
     uint32_t preferred=src?src:routed && routed->source?routed->source:selected->address;
     uint32_t table=(local && (flags&0x1000U))?255:254;
     unsigned char info[12]={2,32,src?32:0,0,table,0,0,local?2:1,0,2,0,local?128:0};

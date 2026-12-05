@@ -39,10 +39,20 @@ RISC-V 和 LoongArch 共用以下 18 个 Linux 套接字系统调用编号。用
 | `connect(203)` | TCP 主动握手及异步完成，本地域连接，UDP 对端选择和 `AF_UNSPEC` 解除关联。 |
 | `getsockname(204)`、`getpeername(205)` | 返回当前本地或已建立的对端地址，按调用方空间截断并返回完整长度。 |
 | `sendto(206)`、`recvfrom(207)` | 流和数据报的普通收发、非阻塞与超时。`MSG_DONTWAIT`、`MSG_NOSIGNAL`、读取窥视及数据报截断按操作适用。`MSG_MORE` 可暂缓 TCP 输出或拼接 UDP 报文。 |
-| `setsockopt(208)`、`getsockopt(209)` | 通用选项包括缓冲额度、超时、广播、`SO_REUSEADDR`、`SO_REUSEPORT`、错误、类型、设备绑定与过滤。`SO_SNDBUFFORCE` 和 `SO_RCVBUFFORCE` 允许有 `CAP_NET_ADMIN` 的调用者越过普通缓冲上限。TCP 覆盖 `TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`、保活参数和 `TCP_INFO`。IPv4 覆盖组播、`IP_TTL`、`IP_PKTINFO`、`IP_RECVTTL`、`IP_MTU_DISCOVER`、`IP_MTU`、UDP 的 `IP_RECVERR` 以及原始套接字的 `IP_HDRINCL`。IPv6 覆盖双栈控制和组播。链路层覆盖接收环选项。 |
+| `setsockopt(208)`、`getsockopt(209)` | 通用选项包括缓冲额度、超时、广播、`SO_DONTROUTE`、`SO_REUSEADDR`、`SO_REUSEPORT`、错误、类型、设备绑定与过滤。`SO_SNDBUFFORCE` 和 `SO_RCVBUFFORCE` 允许有 `CAP_NET_ADMIN` 的调用者越过普通缓冲上限。TCP 覆盖 `TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`、保活参数和 `TCP_INFO`。IPv4 覆盖组播、`IP_TTL`、`IP_PKTINFO`、`IP_RECVTTL`、`IP_MTU_DISCOVER`、`IP_MTU`、UDP 的 `IP_RECVERR` 以及原始套接字的 `IP_HDRINCL`。IPv6 覆盖双栈控制和组播。链路层覆盖接收环选项。 |
 | `shutdown(210)` | 互联网和本地域套接字的读、写、读写关闭。`AF_PACKET`、`AF_NETLINK` 返回 `EOPNOTSUPP`。 |
 | `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 支持 `MSG_WAITALL` 及其与 `MSG_PEEK` 的组合。 |
 | `recvmmsg(243)`、`sendmmsg(269)` | 整批共用打开文件描述引用，逐条导入、处理与回写长度。接收支持 `MSG_WAITFORONE` 和超时回写。发送每批最多提交 1024 条。 |
+
+### IPv4 直连发送与重定向
+
+应用调用 `setsockopt(fd, SOL_SOCKET, SO_DONTROUTE, &enabled, sizeof(enabled))` 设置套接字选项，`enabled` 是整数。非零值要求 IPv4 发送使用链路范围的路由，跳过需要网关的路由。没有合适接口时，网络系统调用返回 `ENETUNREACH`（网络不可达）。通过 `SO_BINDTODEVICE` 指定出接口后，发送在该接口上直接解析目的地址的链路层地址。链路层套接字（`AF_PACKET`）也保存该选项，发送以应用指定的接口和帧为准。
+
+主机接收因特网控制报文协议（Internet Control Message Protocol，ICMP）的 IPv4 重定向时，先验证校验和及报文引用的本机通信，再核对发送者是否为该目的地址当前的下一跳。接口与网络命名空间中 `conf/all` 的 `accept_redirects` 有一处启用，即允许继续校验。有效的 `shared_media` 允许同一链路上已解析的单播邻居作为新网关。关闭 `shared_media` 后，两个网关都须位于接收接口的直连子网，启用 `secure_redirects` 时新网关还须是该接口已配置的下一跳。三项策略都在 `/proc/sys/net/ipv4/conf/` 下提供 `all`、`default` 和接口项，`default` 为新接口提供初始值。
+
+新网关的链路层地址尚未解析时，内核先发送地址解析协议（Address Resolution Protocol，ARP）查询。新网关成为有效邻居后，后续符合条件的重定向可为该目的地址记录 300 秒的下一跳。下一跳变更会使已解析的发送路径失效，随后发出的数据帧使用新的链路层目的地址。路由变更、接口退役和到期会清理相应记录。[Linux IPv4 网络配置](https://docs.kernel.org/networking/ip-sysctl.html#ip-variables)
+
+### IPv4 组播
 
 IPv4 组播使用因特网组管理协议（Internet Group Management Protocol，IGMP）。`/proc/sys/net/ipv4/igmp_max_memberships` 按网络命名空间设置每个套接字可加入的组数，`igmp_max_msf` 限制每个成员关系的本地收包过滤地址数。`setsockopt(fd, IPPROTO_IP, IP_MSFILTER, filter, length)` 通过 `struct ip_msfilter` 中的接口地址指定成员关系。`setsockopt(fd, IPPROTO_IP, MCAST_MSFILTER, filter, length)` 通过 `struct group_filter` 中的接口索引指定成员关系。参数 `length` 包含结构头和后续来源地址列表的总字节数，过滤模式决定只接收列表中的来源还是排除这些来源。两种设置共用同一套接字的接收过滤规则。接口通过 `conf/<接口名>/force_igmp_version` 选择 IGMP 版本，也可以用 `conf/all/force_igmp_version` 设置整个网络命名空间的策略。当前支持 IGMPv1/v2 报告，未接入 IGMPv3 报告。发送 IGMP 原始报文时，`setsockopt(fd, IPPROTO_IP, IP_OPTIONS, {0x94, 0x04, 0x00, 0x00}, 4)` 为 IPv4 头加入路由器提醒选项（Router Alert），以便路由器识别并检查该报文。
 

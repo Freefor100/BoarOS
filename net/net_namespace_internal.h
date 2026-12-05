@@ -14,6 +14,10 @@ unsigned kernel_netns_interface_index(const struct netif *);
 unsigned kernel_netns_interface_peer(const struct netif *);
 unsigned kernel_netns_interface_ipv4_scope(const struct netif *);
 unsigned kernel_netns_interface_ipv4_broadcast(const struct netif *);
+#define KERNEL_IPV4_REDIRECT_MAX 32U
+struct kernel_ipv4_redirect_snapshot { uint32_t destination, gateway, index; };
+size_t kernel_netns_redirects_locked(const struct kernel_net_namespace *,
+    struct kernel_ipv4_redirect_snapshot *);
 size_t kernel_netns_routes_locked(const struct kernel_net_namespace *,
     struct kernel_ipv4_route_update *);
 int kernel_veth_pending(void);

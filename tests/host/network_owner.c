@@ -956,6 +956,139 @@ static void ipv4_route_output(void)
     CHECK(!ns->route_heap);
     puts("PASS IPv4 route and ARP share selection, then refresh after link, route and interface changes");
 }
+static void test_arp_reply(struct netif *netif, const ip4_addr_t *peer, unsigned char last)
+{
+    struct pbuf *packet = pbuf_alloc(PBUF_RAW, SIZEOF_ETHARP_HDR, PBUF_RAM);
+    CHECK(packet);
+    struct etharp_hdr *header = packet->payload;
+    *header = (struct etharp_hdr){
+        .hwtype = PP_HTONS(LWIP_IANA_HWTYPE_ETHERNET), .proto = PP_HTONS(ETHTYPE_IP),
+        .hwlen = ETH_HWADDR_LEN, .protolen = sizeof(ip4_addr_t), .opcode = PP_HTONS(ARP_REPLY),
+        .shwaddr = {{2, 0, 0, 0, 0, last}}
+    };
+    IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&header->sipaddr, peer);
+    IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&header->dipaddr, netif_ip4_addr(netif));
+    etharp_input(packet, netif);
+}
+
+static void redirect_policy(enum kernel_ipv4_redirect_control control,unsigned key,unsigned value)
+{
+    CHECK(!kernel_netns_ipv4_redirect_control(control,key,1,&value));
+}
+
+static void redirect_feedback(struct netif *interface,const struct kernel_socket *socket,
+    const ip4_addr_t *sender,const ip4_addr_t *gateway,int valid_checksum)
+{
+    enum { SIZE=2*IP_HLEN+sizeof(struct icmp_hdr)+sizeof(struct udp_hdr) };
+    struct pbuf *p=pbuf_alloc(PBUF_RAW,SIZE,PBUF_RAM);
+    CHECK(p);
+    memset(p->payload,0,SIZE);
+    struct ip_hdr *outer=p->payload;
+    struct icmp_hdr *icmp=(void *)(outer+1);
+    struct ip_hdr *quote=(void *)(icmp+1);
+    struct udp_hdr *transport=(void *)(quote+1);
+    ip4_addr_copy(outer->src,*sender);
+    ip4_addr_copy(outer->dest,*netif_ip4_addr(interface));
+    IPH_VHL_SET(outer,4,5);
+    IPH_LEN_SET(outer,lwip_htons(SIZE));
+    IPH_TTL_SET(outer,64);
+    IPH_PROTO_SET(outer,IP_PROTO_ICMP);
+    IPH_CHKSUM_SET(outer,inet_chksum(outer,IP_HLEN));
+
+    icmp->type=ICMP_RD;
+    icmp->code=1;
+    icmp->data=gateway->addr;
+    IPH_VHL_SET(quote,4,5);
+    IPH_LEN_SET(quote,lwip_htons(IP_HLEN+sizeof(*transport)+1));
+    IPH_PROTO_SET(quote,IP_PROTO_UDP);
+    ip4_addr_copy(quote->src,*ip_2_ip4(&socket->udp->local_ip));
+    ip4_addr_copy(quote->dest,*ip_2_ip4(&socket->udp->remote_ip));
+    transport->src=lwip_htons(socket->udp->local_port);
+    transport->dest=lwip_htons(socket->udp->remote_port);
+    transport->len=lwip_htons(sizeof(*transport)+1);
+    icmp->chksum=inet_chksum(icmp,SIZE-IP_HLEN);
+    if (!valid_checksum) icmp->chksum^=1;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    CHECK(ip4_input(p,interface)==ERR_OK);
+    kernel_socket_protocol_leave(&scope);
+}
+
+static void redirect_check_output(struct kernel_socket *sender,unsigned char neighbor)
+{
+    CHECK(write_buffer(sender,"x",1,0)==1);
+    CHECK(route_frame_size>=34 && route_frame[12]==8 && route_frame[13]==0 && route_frame[5]==neighbor);
+}
+
+static void ipv4_redirect_output(void)
+{
+    kernel_socket_network_initialize();
+    struct netif interface={0};
+    ip4_addr_t local,mask,router,alternate,other;
+    IP4_ADDR(&local,10,77,0,2);
+    IP4_ADDR(&mask,255,255,255,0);
+    IP4_ADDR(&router,10,77,0,1);
+    IP4_ADDR(&alternate,10,77,0,3);
+    IP4_ADDR(&other,10,77,0,4);
+    CHECK(netif_add(&interface,&local,&mask,&router,NULL,route_interface_init,ip_input));
+    netif_set_up(&interface);
+    netif_set_link_up(&interface);
+    netif_set_default(&interface);
+    interface.boaros_link_submit=route_link_submit;
+    test_arp_reply(&interface,&router,1);
+    test_arp_reply(&interface,&other,4);
+    unsigned key=interface_key(&interface);
+    CHECK(key);
+
+    struct kernel_socket_address remote={.family=KERNEL_SOCKET_AF_INET,.bytes={192,0,2,1},.port=23000};
+    struct kernel_socket *sender=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&sender));
+    CHECK(!kernel_socket_connect(sender,&remote,0));
+
+    redirect_policy(KERNEL_IPV4_ACCEPT_REDIRECTS,0,0);
+    redirect_policy(KERNEL_IPV4_ACCEPT_REDIRECTS,key,0);
+    test_arp_reply(&interface,&alternate,3);
+    redirect_check_output(sender,1);
+    redirect_feedback(&interface,sender,&router,&alternate,1);
+    redirect_check_output(sender,1);
+
+    redirect_policy(KERNEL_IPV4_ACCEPT_REDIRECTS,key,1);
+    redirect_policy(KERNEL_IPV4_SHARED_MEDIA,0,0);
+    redirect_policy(KERNEL_IPV4_SHARED_MEDIA,key,0);
+    redirect_feedback(&interface,sender,&router,&alternate,1);
+    redirect_check_output(sender,1);
+
+    redirect_policy(KERNEL_IPV4_SECURE_REDIRECTS,0,0);
+    redirect_policy(KERNEL_IPV4_SECURE_REDIRECTS,key,0);
+    redirect_feedback(&interface,sender,&other,&alternate,1);
+    redirect_check_output(sender,1);
+    redirect_feedback(&interface,sender,&router,&alternate,0);
+    redirect_check_output(sender,1);
+
+    redirect_feedback(&interface,sender,&router,&alternate,1);
+    redirect_check_output(sender,3);
+    struct kernel_ipv4_redirect_snapshot snapshot[KERNEL_IPV4_REDIRECT_MAX];
+    CHECK(kernel_netns_redirects_locked(kernel_netns_initial(),snapshot)==1 &&
+          snapshot[0].gateway==alternate.addr);
+    redirect_feedback(&interface,sender,&router,&other,1);
+    redirect_check_output(sender,3);
+    clock_ns+=(uint64_t)IPV4_REDIRECT_LIFETIME_MS*1000000;
+    boaros_ipv4_redirect_expire();
+    redirect_check_output(sender,1);
+
+    int value=-1;
+    CHECK(!kernel_socket_set_option(sender,KERNEL_SOCKET_DONTROUTE,1));
+    CHECK(!kernel_socket_get_option(sender,KERNEL_SOCKET_DONTROUTE,&value) && value==1);
+    CHECK(write_buffer(sender,"x",1,0)==-KERNEL_ENETUNREACH);
+    memcpy(remote.bytes,&other.addr,4);
+    CHECK(!kernel_socket_connect(sender,&remote,0));
+    redirect_check_output(sender,4);
+    CHECK(!kernel_socket_set_option(sender,KERNEL_SOCKET_DONTROUTE,0));
+    kernel_socket_destroy(sender);
+    netif_remove(&interface);
+    puts("PASS IPv4 redirects select the actual Ethernet next hop; policy, sender and checksum gate acceptance");
+}
+
 static void tcp_ephemeral_ports(void)
 {
     static const struct {uint32_t seed;uint16_t occupied,want;} cases[]={
@@ -1891,21 +2024,6 @@ static err_t count_physical_acks(void *context, struct tcp_pcb *pcb, u16_t credi
     physically_acked_callbacks++;
     physically_acked_bytes += credit;
     return tcp_data_sent(context,pcb,credit);
-}
-
-static void test_arp_reply(struct netif *netif, const ip4_addr_t *peer, unsigned char last)
-{
-    struct pbuf *packet = pbuf_alloc(PBUF_RAW, SIZEOF_ETHARP_HDR, PBUF_RAM);
-    CHECK(packet);
-    struct etharp_hdr *header = packet->payload;
-    *header = (struct etharp_hdr){
-        .hwtype = PP_HTONS(LWIP_IANA_HWTYPE_ETHERNET), .proto = PP_HTONS(ETHTYPE_IP),
-        .hwlen = ETH_HWADDR_LEN, .protolen = sizeof(ip4_addr_t), .opcode = PP_HTONS(ARP_REPLY),
-        .shwaddr = {{2, 0, 0, 0, 0, last}}
-    };
-    IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&header->sipaddr, peer);
-    IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&header->dipaddr, netif_ip4_addr(netif));
-    etharp_input(packet, netif);
 }
 
 static void tcp_resolved_output_contract(int serial)
@@ -8034,6 +8152,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "unix-seq-records")) unix_seqpacket_records();
     else if (!strcmp(argv[1], "veth-ipv4-fragments")) veth_ipv4_fragments();
     else if (!strcmp(argv[1], "ipv4-route")) ipv4_route_output();
+    else if (!strcmp(argv[1], "ipv4-redirect")) ipv4_redirect_output();
     else if (!strcmp(argv[1], "internet-checksum")) internet_checksum();
     else if (!strcmp(argv[1], "tcp-close-capacity-retry")) {
         tcp_close_capacity_retry(0);

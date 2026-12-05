@@ -181,6 +181,8 @@ typedef enum {
 #define PBUF_FLAG_LLMCAST   0x10U
 /** indicates this pbuf includes a TCP FIN flag */
 #define PBUF_FLAG_TCP_FIN   0x20U
+/* Send directly to the IPv4 destination on the selected interface. */
+#define PBUF_FLAG_BOAROS_DONTROUTE 0x40U
 #if BOAROS_USER_SMP
 /** Ethernet ingress had another completed frame waiting when this was picked up. */
 #define PBUF_FLAG_BOAROS_RX_BACKLOG 0x80U

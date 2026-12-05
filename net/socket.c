@@ -226,7 +226,7 @@ struct kernel_socket {
     struct kernel_socket_tcp_info retired_info;
     uint32_t retired_info_ms;
     uint8_t nodelay, cork;
-    uint8_t broadcast, ipv4_ttl, multicast_ttl, oobinline;
+    uint8_t broadcast, ipv4_ttl, multicast_ttl, oobinline, dont_route;
     uint8_t ipv4_multicast_loop, ipv4_multicast_all, ipv4_control, ipv4_hdrincl, ipv4_mtu_discover;
     struct socket_ipv4_member *ipv4_members;
     uint8_t ipv6_multicast_index, ipv6_multicast_hops, ipv6_multicast_loop, ipv6_multicast_all;
@@ -2147,6 +2147,8 @@ static int socket_ip_route(struct kernel_socket *socket,const ip_addr_t *remote,
             if(n->boaros_netns==socket->netns_tag && n->hwaddr_len && netif_is_up(n) && netif_is_link_up(n) &&
                !ip4_addr_isany_val(*netif_ip4_addr(n)) &&
                (!interface || netif_get_index(n)<netif_get_index(interface)))interface=n;
+    } else if (IP_IS_V4(remote) && ip_get_option(pcb,SOF_DONTROUTE)) {
+        interface=boaros_netns_ip4_onlink(socket->netns_tag,ip_2_ip4(remote));
     } else interface=boaros_netns_ip_route(socket->netns_tag,local,remote);
     if(!interface || interface->boaros_netns!=socket->netns_tag || !netif_is_up(interface) || !netif_is_link_up(interface))return -KERNEL_ENETUNREACH;
     if(IP_IS_V4(remote) && ip_addr_isbroadcast(remote,interface) && !socket->broadcast)
@@ -2326,8 +2328,12 @@ static int socket_ipv4_learn_mtu(const struct ip_pcb *pcb,const ip_addr_t *local
     return 1;
 }
 
-static void socket_tcp4_pmtu(struct netif *,const ip_addr_t *,const ip_addr_t *,
-                             const uint16_t [2],uint32_t,uint16_t);
+struct socket_ipv4_redirect {
+    ip4_addr_t sender, gateway;
+};
+
+static void socket_tcp4_feedback(struct netif *,const ip_addr_t *,const ip_addr_t *,
+    const uint16_t [2],uint32_t,uint16_t,const struct socket_ipv4_redirect *);
 
 static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
 {
@@ -2358,17 +2364,25 @@ static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
     int pmtu=type==ICMP_DUR && icmp.code==ICMP_DUR_FRAG;
     uint16_t mtu=pmtu?(uint16_t)lwip_ntohl(icmp.data):0;
     ip_addr_t local_ip, remote_ip;
-    if (pmtu) {
+    struct socket_ipv4_redirect redirect;
+    int redirected=type==ICMP_RD;
+    if (redirected) {
+        if ((icmp.code & 7)>3) return;
+        redirect=(struct socket_ipv4_redirect){*ip4_current_src_addr(),{icmp.data}};
+    }
+    if (pmtu || redirected) {
         ip_addr_set_ip4_u32_val(local_ip,local);
         ip_addr_set_ip4_u32_val(remote_ip,destination.addr);
     }
     if (IPH_PROTO(&inner)!=IP_PROTO_UDP) {
-        if (!pmtu || !(fragments & IP_DF)) return;
+        if (!redirected && (!pmtu || !(fragments & IP_DF))) return;
         if (IPH_PROTO(&inner)==IP_PROTO_TCP) {
             uint32_t seq;
             const uint16_t ports[]={lwip_ntohs(udp.src),lwip_ntohs(udp.dest)};
             __builtin_memcpy(&seq,&udp.len,sizeof(seq));
-            socket_tcp4_pmtu(input,&local_ip,&remote_ip,ports,lwip_ntohl(seq),mtu);
+            socket_tcp4_feedback(input,&local_ip,&remote_ip,ports,lwip_ntohl(seq),mtu,
+                                 redirected?&redirect:NULL);
+            if (redirected) return;
         }
         for (struct kernel_socket *entry=inet_sockets;entry;entry=entry->inet_next) {
             const struct raw_pcb *raw=entry->raw;
@@ -2376,6 +2390,11 @@ static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
                 (raw->netif_idx && raw->netif_idx!=netif_get_index(input)) ||
                 ((raw->flags & RAW_FLAGS_CONNECTED) && !ip_addr_eq(&raw->remote_ip,&remote_ip)) ||
                 (!ip_addr_isany(&raw->local_ip) && !ip_addr_eq(&raw->local_ip,&local_ip))) continue;
+            if (redirected) {
+                if (ip_get_option(raw,SOF_DONTROUTE)) continue;
+                boaros_ipv4_redirect_update(input,&destination,&redirect.sender,&redirect.gateway);
+                break;
+            }
             if (socket_ipv4_learn_mtu((const struct ip_pcb *)raw,&local_ip,&remote_ip,mtu,0))
                 break;
         }
@@ -2383,6 +2402,18 @@ static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
     }
     unsigned udp_len=lwip_ntohs(udp.len);
     if (udp_len<sizeof(udp) || !udp.src || !udp.dest) return;
+
+    const struct boaros_lwip_udp4_wire wire={.source=inner.src.addr,.destination=destination.addr,
+        .source_port=udp.src,.destination_port=udp.dest,.id=IPH_ID(&inner),
+        .length=udp.len,.checksum=udp.chksum};
+    uint8_t output_ifindex=0;
+    if (redirected) {
+        const struct udp_pcb *pcb=boaros_lwip_udp4_error_target(input,&wire,0,1,&output_ifindex);
+        if (pcb && pcb->recv==udp_received && !ip_get_option(pcb,SOF_DONTROUTE) &&
+            (!output_ifindex || output_ifindex==netif_get_index(input)))
+            boaros_ipv4_redirect_update(input,&destination,&redirect.sender,&redirect.gateway);
+        return;
+    }
 
     int error,hard=0;
     uint32_t info=0;
@@ -2400,10 +2431,6 @@ static void socket_icmp4_error(struct pbuf *p,struct netif *input,uint8_t type)
         error=KERNEL_EHOSTUNREACH;
     }
 
-    const struct boaros_lwip_udp4_wire wire={.source=inner.src.addr,.destination=destination.addr,
-        .source_port=udp.src,.destination_port=udp.dest,.id=IPH_ID(&inner),
-        .length=udp.len,.checksum=udp.chksum};
-    uint8_t output_ifindex=0;
     struct udp_pcb *pcb=boaros_lwip_udp4_error_target(input,&wire,hard,pmtu,&output_ifindex);
     if (!pcb || pcb->recv!=udp_received) return;
     struct kernel_socket *socket=pcb->recv_arg;
@@ -3039,9 +3066,9 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
 }
 #endif
 
-static void socket_tcp4_learn_mtu(struct tcp_pcb *pcb,int bucketed,const struct netif *input,
-                                  const ip_addr_t *local,const ip_addr_t *remote,
-                                  const uint16_t ports[2],uint32_t seq,uint16_t mtu)
+static void socket_tcp4_feedback_owner(struct tcp_pcb *pcb,int bucketed,struct netif *input,
+    const ip_addr_t *local,const ip_addr_t *remote,const uint16_t ports[2],uint32_t seq,
+    uint16_t mtu,const struct socket_ipv4_redirect *redirect)
 {
     for (;pcb;) {
         if (pcb->boaros_netns==input->boaros_netns && pcb->state!=TIME_WAIT && pcb->local_port==ports[0] && pcb->remote_port==ports[1] &&
@@ -3049,7 +3076,9 @@ static void socket_tcp4_learn_mtu(struct tcp_pcb *pcb,int bucketed,const struct 
             (!pcb->netif_idx || pcb->netif_idx==netif_get_index(input)) &&
             TCP_SEQ_BETWEEN(seq,pcb->lastack,pcb->snd_nxt)) {
             BOAROS_LWIP_IP_SCOPE(ip);
-            socket_ipv4_learn_mtu((const struct ip_pcb *)pcb,local,remote,mtu,0);
+            if (!redirect) socket_ipv4_learn_mtu((const struct ip_pcb *)pcb,local,remote,mtu,0);
+            else if (!ip_get_option(pcb,SOF_DONTROUTE))
+                boaros_ipv4_redirect_update(input,ip_2_ip4(remote),&redirect->sender,&redirect->gateway);
             return;
         }
 #if BOAROS_USER_SMP
@@ -3061,8 +3090,8 @@ static void socket_tcp4_learn_mtu(struct tcp_pcb *pcb,int bucketed,const struct 
     }
 }
 
-static void socket_tcp4_pmtu(struct netif *input,const ip_addr_t *local,const ip_addr_t *remote,
-                             const uint16_t ports[2],uint32_t seq,uint16_t mtu)
+static void socket_tcp4_feedback(struct netif *input,const ip_addr_t *local,const ip_addr_t *remote,
+    const uint16_t ports[2],uint32_t seq,uint16_t mtu,const struct socket_ipv4_redirect *redirect)
 {
 #if BOAROS_USER_SMP
     uint8_t bucket;
@@ -3076,13 +3105,13 @@ static void socket_tcp4_pmtu(struct netif *input,const ip_addr_t *local,const ip
         /* The default protocol lock pins the interface and excludes promotion.
          * Re-lookup the tuple under its actual TCP owner before using its seq. */
         (void)tcp_owner_lock(&scope,owner,0);
-        socket_tcp4_learn_mtu(owner->input_buckets[bucket],1,input,local,remote,ports,seq,mtu);
+        socket_tcp4_feedback_owner(owner->input_buckets[bucket],1,input,local,remote,ports,seq,mtu,redirect);
         kernel_socket_protocol_leave(&scope);
         boaros_lwip_ip_lock(ip);
         return;
     }
 #endif
-    socket_tcp4_learn_mtu(tcp_active_pcbs,0,input,local,remote,ports,seq,mtu);
+    socket_tcp4_feedback_owner(tcp_active_pcbs,0,input,local,remote,ports,seq,mtu,redirect);
 }
 
 static int port_conflict(struct kernel_socket *socket, const ip_addr_t *ip,
@@ -3878,6 +3907,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->nodelay = listener->nodelay;
     child->cork = listener->cork;
     child->broadcast=listener->broadcast;child->ipv4_ttl=listener->ipv4_ttl;
+    child->dont_route=listener->dont_route;
     child->multicast_ttl=listener->multicast_ttl;child->bound_device=pcb->netif_idx;
     child->ipv4_multicast_loop=listener->ipv4_multicast_loop;
     child->ipv4_multicast_all=listener->ipv4_multicast_all;
@@ -7358,6 +7388,7 @@ static void udp4_remember_path(struct kernel_socket *socket, struct netif *inter
     const ip_addr_t *src,const ip_addr_t *dst,uint16_t port)
 {
     struct udp_pcb *pcb=socket->udp;
+    if(ip_get_option(pcb,SOF_DONTROUTE)) return;
     const struct boaros_udp4_path *current=&pcb->boaros_path4;
     if (current->ip.generation==boaros_lwip_ipv4_path_generation() &&
         current->ip.interface==interface && current->remote_port==port &&
@@ -7570,8 +7601,11 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
                     BOAROS_LOOPBACK_TRANSFER_INLINE:BOAROS_LOOPBACK_TRANSFER;
             }
         }
-        if (IP_IS_V4(&remote))
+        if (IP_IS_V4(&remote)) {
             payload->boaros_ipv4_tx_mode=pcb->boaros_ipv4_mtu_discover+1;
+            if (ip_get_option(pcb,SOF_DONTROUTE)) payload->flags|=PBUF_FLAG_BOAROS_DONTROUTE;
+            else payload->flags&=~PBUF_FLAG_BOAROS_DONTROUTE;
+        }
         if (socket->raw) {
             failure = request->flags & SOCKET_RAW_HDRINCL ? raw_hdrincl_send_owned(socket,payload,&remote,route,source) :
                 lwip_error(raw_sendto_if_src(socket->raw,payload,&remote,route,source));
@@ -8346,6 +8380,21 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
         }
         break;
     }
+    case KERNEL_SOCKET_DONTROUTE:
+        { SOCKET_ENDPOINT(state,socket); socket->dont_route=value!=0; }
+        if (pcb) {
+            {
+#if BOAROS_USER_SMP
+                struct kernel_raw_guard udp_guard __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+                if (socket->udp) kernel_raw_rwlock_write_acquire(&boaros_lwip_udp_index_lock,&udp_guard);
+#endif
+                if (value) ip_set_option(pcb,SOF_DONTROUTE);
+                else ip_reset_option(pcb,SOF_DONTROUTE);
+            }
+            if (socket->tcp && !socket->listening) socket->tcp->boaros_path4.generation=0;
+            udp4_forget_path(socket);
+        }
+        break;
     case KERNEL_SOCKET_BROADCAST:
         {SOCKET_ENDPOINT(state,socket);socket->broadcast=value!=0;}
         if(pcb) {
@@ -8572,6 +8621,7 @@ int kernel_socket_get_option(struct kernel_socket *socket,
     case KERNEL_SOCKET_REUSEADDR: *value = socket->reuseaddr; break;
     case KERNEL_SOCKET_REUSEPORT: *value = socket->reuseport; break;
     case KERNEL_SOCKET_KEEPALIVE: *value = socket->keepalive; break;
+    case KERNEL_SOCKET_DONTROUTE: *value=socket->dont_route;break;
     case KERNEL_SOCKET_BROADCAST: *value=socket->broadcast;break;
     case KERNEL_SOCKET_IPV4_MTU_DISCOVER:
         if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) result=-KERNEL_ENOPROTOOPT;
@@ -10190,13 +10240,16 @@ static int route_snapshot(struct kernel_net_namespace *ns,struct route_workspace
     uint64_t tag=kernel_netns_tag(ns);
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     int error=0;
-    ws->count=0;ws->route_count=0;
+    ws->count=0;ws->route_count=0;ws->redirect_count=0;
     for(struct netif *n=netif_list;n;n=n->next) {
         if(n->boaros_netns!=tag)continue;
         if(ws->count==ROUTE_SNAPSHOT_MAX) {error=-KERNEL_ENOBUFS;break;}
         interface_snapshot(n,&ws->interfaces[ws->count++]);
     }
-    if(!error && include_ipv4_routes)ws->route_count=kernel_netns_routes_locked(ns,ws->routes);
+    if (!error && include_ipv4_routes) {
+        ws->route_count=kernel_netns_routes_locked(ns,ws->routes);
+        ws->redirect_count=kernel_netns_redirects_locked(ns,ws->redirects);
+    }
     kernel_socket_protocol_leave(&scope);return error;
 }
 
