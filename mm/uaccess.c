@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 
-enum kernel_uaccess_status kernel_user_range_check(
+static inline enum kernel_uaccess_status user_range_check(
     uint64_t user_address,
     size_t size)
 {
@@ -28,6 +28,16 @@ enum kernel_uaccess_status kernel_user_range_check(
         return KERNEL_UACCESS_STATUS_FAULT;
     }
     return KERNEL_UACCESS_STATUS_OK;
+}
+
+enum kernel_uaccess_status kernel_user_range_check(uint64_t address, size_t size)
+{
+    enum kernel_uaccess_status status = user_range_check(address, size);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (__builtin_expect(status == KERNEL_UACCESS_STATUS_FAULT, 0))
+        return user_range_check(kernel_user_access_address(address), size);
+#endif
+    return status;
 }
 
 static inline enum kernel_uaccess_status access_status(enum kernel_mm_status status)
@@ -44,7 +54,10 @@ static inline enum kernel_uaccess_status access_status(enum kernel_mm_status sta
 static inline enum kernel_uaccess_status pin_user_prefix(
     struct kernel_mm *mm,uint64_t address,uint64_t second,uint32_t access,
     struct kernel_mm_user_pin *pin,unsigned *count)
-{ return access_status(kernel_uaccess_pin_resolved(mm,address,second,access,pin,count)); }
+{
+    return access_status(kernel_uaccess_pin_resolved(mm, kernel_user_access_address(address),
+        kernel_user_access_address(second), access, pin, count));
+}
 
 #if defined(__loongarch__)
 static inline int copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
@@ -165,7 +178,8 @@ size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     uint64_t user_source, size_t size)
 {
 #if ARCH_UACCESS_NATIVE
-    if (local_user_mm(mm) && !kernel_user_range_check(user_source,size)) {
+    user_source = kernel_user_access_address(user_source);
+    if (local_user_mm(mm) && !user_range_check(user_source,size)) {
         struct arch_uaccess_result result =
             arch_copy_from_user(destination,(const void *)(uintptr_t)user_source,size);
         if (result.remaining>size) __builtin_trap();
@@ -264,7 +278,8 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_OK;
     }
-    if (kernel_user_range_check(user_destination, size) !=
+    user_destination = kernel_user_access_address(user_destination);
+    if (user_range_check(user_destination, size) !=
         KERNEL_UACCESS_STATUS_OK) {
         kernel_uaccess_write_cursor_finish(cursor);
         *bytes_copied = 0U;
@@ -385,7 +400,8 @@ enum kernel_uaccess_status kernel_copy_to_user(
      * fault resolver still handles an absent or protected destination. */
     int native = local_user_mm(mm);
     if (native && size && kernel_source && bytes_copied) {
-        if (kernel_user_range_check(user_destination,size)) {
+        user_destination = kernel_user_access_address(user_destination);
+        if (user_range_check(user_destination,size)) {
             *bytes_copied = 0;
             return KERNEL_UACCESS_STATUS_FAULT;
         }
@@ -398,7 +414,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
      * last byte. Batched callers keep using the reusable write cursor. */
     if (size && size <= first && mm && kernel_source && bytes_copied) {
         *bytes_copied = 0;
-        if (kernel_user_range_check(user_destination, size))
+        if (user_range_check(user_destination, size))
             return KERNEL_UACCESS_STATUS_FAULT;
         const size_t direct_limit = BOAROS_MAX_CPUS == 1 ? 1024U : KERNEL_MM_SHORT_COPY_BYTES;
         if (size<=direct_limit && copy_ready_short(mm,user_destination,
@@ -453,7 +469,8 @@ enum kernel_uaccess_status kernel_copy_from_user(
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_OK;
     }
-    if (kernel_user_range_check(user_source, size) !=
+    user_source = kernel_user_access_address(user_source);
+    if (user_range_check(user_source, size) !=
         KERNEL_UACCESS_STATUS_OK) {
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_FAULT;
@@ -557,6 +574,7 @@ enum kernel_uaccess_status kernel_copy_string_from_user(
         return KERNEL_UACCESS_STATUS_INVALID_ARGUMENT;
     }
     *string_length = 0U;
+    user_source = kernel_user_access_address(user_source);
     if (user_source >= ARCH_MMU_USER_LIMIT) {
         return KERNEL_UACCESS_STATUS_FAULT;
     }

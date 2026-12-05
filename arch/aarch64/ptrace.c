@@ -1,6 +1,7 @@
 #include "../../kernel/sched/ptrace_internal.h"
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/irq.h>
@@ -96,6 +97,28 @@ static int write_ptrace_piece(struct kernel_mm *mm, uint64_t *address, uint64_t 
     *address += length;
     *remaining -= length;
     return 0;
+}
+
+int aarch64_tagged_addr_ptrace(struct kernel_task *caller, struct kernel_task *target,
+                              uint64_t address, int writing)
+{
+    struct { uint64_t base, length; } iov;
+    int error = read_ptrace_bytes(&caller->mm, address, &iov, sizeof(iov));
+    if (error) return error;
+    if (iov.length % sizeof(uint64_t)) return -KERNEL_EINVAL;
+    if (iov.length > sizeof(uint64_t)) iov.length = sizeof(uint64_t);
+    uint64_t control = target->arch.tagged_addr_enabled;
+    if (writing) {
+        if (iov.length) error = read_ptrace_bytes(&caller->mm, iov.base, &control, iov.length);
+        if (!error) error = aarch64_set_tagged_addr_ctrl(target, control);
+    } else {
+        uint64_t remaining = iov.length;
+        error = write_ptrace_piece(&caller->mm, &iov.base, &remaining, &control, sizeof(control));
+    }
+    if (error) return error;
+    address += sizeof(iov.base);
+    uint64_t remaining = sizeof(iov.length);
+    return write_ptrace_piece(&caller->mm, &address, &remaining, &iov.length, sizeof(iov.length));
 }
 
 static int transfer_pauth_keys(struct kernel_mm *mm, struct aarch64_pauth_state *state,

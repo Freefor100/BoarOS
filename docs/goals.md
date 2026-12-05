@@ -71,6 +71,8 @@ AArch64 页表后端使用共用的准备和回收结构。调用者先准备数
 
 AArch64 启动时在各核配置最高字节忽略（Top Byte Ignore，TBI），允许用户态指令用最高字节带标签的指针访问低地址空间。缺页处理使用去掉标签的地址查询映射和完成写时复制。向应用交付缺页信号时，`siginfo.si_addr` 默认清除标签，设置 `SA_EXPOSE_TAGBITS` 后保留标签，`ucontext` 中的 `fault_address` 始终使用去掉标签的地址。用户态指针认证报告的地址掩码也避开这个字节。`make test-aarch64-tagged` 在 Cortex-A57 和 `max` 的单核、双核配置下对照 Linux，包括地址空间操作和默认的缓冲区访问规则。详见[AArch64 带标签地址](syscalls/memory.md#aarch64-带标签地址)。
 
+线程可用 `PR_SET_TAGGED_ADDR_CTRL` 启用带标签的系统调用缓冲区。普通拷贝、向量读写、跨进程拷贝和异步输入输出复用既有权限检查与缺页处理。调试器和核心转储记录线程的启用状态。`make test-aarch64-tagged` 也验证线程继承、执行新程序后的重置、全局启用限制、备用信号栈和 `userfaultfd` 的地址约束。
+
 `memfd_secret(447)` 使用共用的秘密内存文件对象、缺页处理和回收流程。AArch64 启动时为物理页分配器管理的内存建立 4 KiB 直映页表项。首次装入秘密页时，内核只撤销该页的直映，并在相关处理器完成地址转换失效后发布用户页表项。`make test-aarch64-secretmem` 在单核和双核上对照 Linux。`make test-aarch64-smp` 还验证各核对同一个直映地址的旧转换被撤销、相邻页仍能访问，以及归还时直映恢复。细节见[秘密内存](modules/kernel-mm.md#秘密内存memfd_secret)。
 
 `make test-aarch64-scheduler` 链接共用调度、虚拟内存和系统调用分派。两项内核任务经共用调度器创建、交替让出处理器、退出并回收。共用调度器启动的用户任务实际触发读缺页，并通过 `getpid`、`clone`、`wait4` 和 `exit` 验证系统调用收发及父子写时复制。用户程序也会向自身投递信号，经用户态虚拟动态共享对象（virtual Dynamic Shared Object，vDSO）的 `rt_sigreturn` 恢复被中断的通用寄存器和浮点、向量现场。测试结束后核对物理页全部归还。

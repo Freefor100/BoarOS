@@ -287,6 +287,8 @@ int kernel_io_uring_zcrx_register(struct kernel_heap *heap,struct kernel_mm *mm,
     reg.entries = rounded;
     error = copy_in(mm,&memory,reg.area_ptr,sizeof(memory));
     if (error) return error;
+    memory.address = kernel_user_access_address(memory.address);
+    region.address = kernel_user_access_address(region.address);
     if (!memory.length || ((memory.address | memory.length) & BOAROS_PAGE_MASK) || memory.token ||
         memory.reserved[0] || memory.reserved[1] || (memory.flags & ~1U)) return -KERNEL_EINVAL;
     if (memory.flags) return -KERNEL_EOPNOTSUPP;

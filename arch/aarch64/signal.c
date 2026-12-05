@@ -200,8 +200,9 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
 {
     struct kernel_mm *mm;
     const uint64_t sp = frame->user.sp;
-    if (sp & 15U || sp >= ARCH_MMU_USER_LIMIT ||
-        ARCH_MMU_USER_LIMIT - sp < sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES ||
+    uint64_t frame_address = kernel_user_access_address(sp);
+    if (frame_address & 15U || frame_address >= ARCH_MMU_USER_LIMIT ||
+        ARCH_MMU_USER_LIMIT - frame_address < sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES ||
         kernel_task_mm_borrow_mutable(task, &mm)) bad_signal_frame();
     struct signal_prefix prefix;
     read_frame(mm, sp, &prefix, sizeof(prefix));
@@ -237,9 +238,10 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
             read_frame(mm, base + offset, &extra, sizeof(extra));
             read_frame(mm, base + offset + record.size, &end, sizeof(end));
             uint64_t next = base + offset + record.size + RECORD_ALIGN;
+            uint64_t next_address = kernel_user_access_address(next);
             if (end.magic || end.size || extra.datap != next || (extra.size & 15U) || extra.size < RECORD_ALIGN ||
                 extra.size > sizeof(struct sve_record) + aarch64_sve_aligned_size(task->fpu.sve_vl) + RECORD_ALIGN ||
-                next >= ARCH_MMU_USER_LIMIT || extra.size > ARCH_MMU_USER_LIMIT - next) bad_signal_frame();
+                next_address >= ARCH_MMU_USER_LIMIT || extra.size > ARCH_MMU_USER_LIMIT - next_address) bad_signal_frame();
             base = next;
             limit = extra.size;
             offset = 0;

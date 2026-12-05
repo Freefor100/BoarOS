@@ -1390,7 +1390,7 @@ $(AARCH64_ABI)/secretmem: tests/aarch64/secretmem.c tests/build.mk
 
 $(AARCH64_ABI)/tagged: tests/aarch64/tagged.c tests/build.mk
 	@mkdir -p $(@D)
-	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $< -o $@
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -pthread $< -o $@
 
 .PHONY: test-aarch64-tagged
 test-aarch64-tagged: $(AARCH64_ABI)/tagged $(AARCH64_BUILD)/Image \

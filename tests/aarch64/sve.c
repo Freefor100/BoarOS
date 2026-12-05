@@ -271,7 +271,10 @@ static void run_ptrace(void)
     record("ptrace", 0);
 }
 
-enum { CORE_SVE = 1, CORE_PAC_MASK = 2, CORE_PAC_ENABLED = 4, CORE_PACA_KEYS = 8, CORE_PACG_KEYS = 16 };
+enum {
+    CORE_SVE = 1, CORE_PAC_MASK = 2, CORE_PAC_ENABLED = 4, CORE_PACA_KEYS = 8, CORE_PACG_KEYS = 16,
+    CORE_TAGGED_ADDR_CTRL = 32,
+};
 
 struct core_keys { uint64_t address[8], generic[2]; };
 
@@ -314,6 +317,12 @@ static unsigned core_features(int fd, const Elf64_Phdr *segment, const struct co
             CHECK(note.n_descsz == size && pread(fd, words, size, offset + name_size) == (ssize_t)size);
             CHECK(!memcmp(words, address ? keys->address : keys->generic, size));
             found |= address ? CORE_PACA_KEYS : CORE_PACG_KEYS;
+        } else if (note.n_type == NT_ARM_TAGGED_ADDR_CTRL) {
+            uint64_t control;
+            CHECK(note.n_descsz == sizeof(control));
+            CHECK(pread(fd, &control, sizeof(control), offset + name_size) == sizeof(control));
+            CHECK(control == PR_TAGGED_ADDR_ENABLE);
+            found |= CORE_TAGGED_ADDR_CTRL;
         }
         offset += name_size + desc_size;
     }
@@ -326,6 +335,7 @@ static void run_core(void)
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
+        CHECK(prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0UL, 0UL, 0UL) == 0);
         if (pauth) CHECK(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0 && raise(SIGSTOP) == 0);
         const struct rlimit limit = {.rlim_cur = 16U << 20, .rlim_max = 16U << 20};
         CHECK(setrlimit(RLIMIT_CORE, &limit) == 0 && signal(SIGTRAP, SIG_DFL) != SIG_ERR);
@@ -337,7 +347,7 @@ static void run_core(void)
     }
     int status;
     struct core_keys keys = {0};
-    unsigned expected = CORE_SVE;
+    unsigned expected = CORE_SVE | CORE_TAGGED_ADDR_CTRL;
     if (pauth) {
         CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
         if (pauth & HWCAP_PACA) {

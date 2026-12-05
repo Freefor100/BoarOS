@@ -2,6 +2,7 @@
 #include <arch/riscv/vector.h>
 #elif defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
 #endif
 #include "private.h"
 #include "ptrace_internal.h"
@@ -527,6 +528,7 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
     if(note==RISCV_VECTOR_NOTE)return riscv_vector_ptrace(caller,t,address,writing);
 #elif defined(BOAROS_ARCH_AARCH64)
     if (note == AARCH64_NT_ARM_SVE) return aarch64_sve_ptrace(caller, t, address, writing);
+    if (note == AARCH64_NT_ARM_TAGGED_ADDR_CTRL) return aarch64_tagged_addr_ptrace(caller, t, address, writing);
     if (note == AARCH64_NT_ARM_PAC_MASK || note == AARCH64_NT_ARM_PAC_ENABLED_KEYS ||
         note == AARCH64_NT_ARM_PACA_KEYS || note == AARCH64_NT_ARM_PACG_KEYS)
         return aarch64_pauth_ptrace(caller, t, note, address, writing);

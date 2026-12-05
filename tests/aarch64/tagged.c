@@ -1,13 +1,26 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <linux/futex.h>
+#include <linux/io_uring.h>
+#include <linux/userfaultfd.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -158,8 +171,241 @@ static void relocations_and_copy_default(void)
     record("default-user-copy-policy");
 }
 
-int main(void)
+static void expect_child(pid_t child)
 {
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static long control(unsigned option, uint64_t value)
+{
+    return prctl(option, value, 0UL, 0UL, 0UL);
+}
+
+static void *thread_policy(void *unused)
+{
+    (void)unused;
+    CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == PR_TAGGED_ADDR_ENABLE);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, 0) == 0);
+    struct stat data;
+    CHECK(stat(tag("/init"), &data) == -1 && errno == EFAULT);
+    return NULL;
+}
+
+static void opt_in(void)
+{
+    CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == 0);
+    CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 1) == -1 && errno == EINVAL);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, UINT64_C(1) << 32) == -1 && errno == EINVAL);
+    CHECK(prctl(PR_SET_TAGGED_ADDR_CTRL, 1UL, 0UL, 1UL, 0UL) == -1 && errno == EINVAL);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE) == 0);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, thread_policy, NULL) == 0 && pthread_join(thread, NULL) == 0);
+    CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == PR_TAGGED_ADDR_ENABLE);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == PR_TAGGED_ADDR_ENABLE);
+        execl(tag("/init"), "/init", "after-exec", NULL);
+        _exit(1);
+    }
+    expect_child(child);
+    record("opt-in-thread-fork-exec");
+}
+
+static void ptrace_control(void)
+{
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(control(PR_SET_TAGGED_ADDR_CTRL, 0) == 0);
+        CHECK(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0 && raise(SIGSTOP) == 0);
+        struct stat data;
+        CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == PR_TAGGED_ADDR_ENABLE);
+        CHECK(stat(tag("/init"), tag(&data)) == 0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+    uint64_t words[2] = {UINT64_MAX, UINT64_MAX};
+    struct iovec iov = {tag(&words[0]), sizeof(words)};
+    CHECK(ptrace(PTRACE_GETREGSET, child, NT_ARM_TAGGED_ADDR_CTRL, tag(&iov)) == 0);
+    CHECK(iov.iov_len == sizeof(words[0]) && words[0] == 0 && words[1] == UINT64_MAX);
+    words[0] = 2;
+    CHECK(ptrace(PTRACE_SETREGSET, child, NT_ARM_TAGGED_ADDR_CTRL, &iov) == -1 && errno == EINVAL);
+    words[0] = PR_TAGGED_ADDR_ENABLE;
+    CHECK(ptrace(PTRACE_SETREGSET, child, NT_ARM_TAGGED_ADDR_CTRL, &iov) == 0);
+    CHECK(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    expect_child(child);
+    record("ptrace-thread-control");
+}
+
+static void global_policy(void)
+{
+    const char *name = "/proc/sys/abi/tagged_addr_disabled";
+    CHECK(mkdir("/proc", 0755) == 0 || errno == EEXIST);
+    CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0);
+    int fd = open(tag(name), O_RDWR);
+    char state[2];
+    CHECK(fd >= 0 && read(fd, state, sizeof(state)) == sizeof(state) && state[0] == '0');
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "2\n", 2) == -1 && errno == EINVAL);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "1\n", 2) == 2);
+    CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == PR_TAGGED_ADDR_ENABLE);
+    struct stat data;
+    CHECK(stat(tag("/init"), tag(&data)) == 0);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, 0) == 0);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE) == -1 && errno == EINVAL);
+    CHECK(stat(tag("/init"), &data) == -1 && errno == EFAULT);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "0\n", 2) == 2 && close(fd) == 0);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE) == 0);
+    record("global-opt-in-gate");
+}
+
+static void buffer_operations(void)
+{
+    char *buffer = map_private(2 * page);
+    char *cross_page = buffer + page - 1;
+    int ends[2];
+    CHECK(pipe(ends) == 0 && write(ends[1], tag("abc"), 3) == 3);
+    CHECK(read(ends[0], tag(cross_page), 3) == 3 && !memcmp(cross_page, "abc", 3));
+    struct iovec vector[2] = {{tag(cross_page), 1}, {tag(cross_page + 1), 2}};
+    CHECK(writev(ends[1], tag(vector), 2) == 3);
+    memset(cross_page, 0, 3);
+    CHECK(readv(ends[0], tag(vector), 2) == 3 && !memcmp(cross_page, "abc", 3));
+    CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
+    int fd = open(tag("/tagged-data"), O_CREAT | O_TRUNC | O_RDWR, 0600);
+    CHECK(fd >= 0 && pwrite(fd, tag(cross_page), 3, 0) == 3);
+    memset(cross_page, 0, 3);
+    CHECK(pread(fd, tag(cross_page), 3, 0) == 3 && !memcmp(cross_page, "abc", 3));
+    CHECK(close(fd) == 0 && unlink(tag("/tagged-data")) == 0);
+    CHECK(munmap(buffer, 2 * page) == 0);
+    record("tagged-buffers-and-vectors");
+}
+
+static volatile uintptr_t handler_sp;
+
+static void on_altstack(int signal)
+{
+    if (signal != SIGUSR1) _exit(1);
+    uintptr_t sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    handler_sp = sp;
+}
+
+static void alternate_stack(void)
+{
+    size_t length = 16 * page;
+    void *stack = map_private(length);
+    stack_t alternate = {.ss_sp = tag(stack), .ss_size = length};
+    struct sigaction action = {.sa_handler = on_altstack, .sa_flags = SA_ONSTACK};
+    CHECK(sigaltstack(tag(&alternate), NULL) == 0 && sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGUSR1, tag(&action), NULL) == 0 && raise(SIGUSR1) == 0);
+    CHECK(handler_sp >= (uintptr_t)tag(stack) && handler_sp - (uintptr_t)tag(stack) < length);
+    alternate = (stack_t){.ss_flags = SS_DISABLE};
+    CHECK(sigaltstack(tag(&alternate), NULL) == 0 && munmap(stack, length) == 0);
+    record("tagged-alternate-stack-and-return");
+}
+
+static void remote_and_futex(void)
+{
+    unsigned *remote = map_private(page);
+    *remote = 19;
+    CHECK(syscall(SYS_futex, tag(remote), FUTEX_WAIT_PRIVATE, 18, NULL, NULL, 0) == -1 && errno == EAGAIN);
+    CHECK(syscall(SYS_futex, tag(remote), FUTEX_WAIT, 18, NULL, NULL, 0) == -1 && errno == EAGAIN);
+    record("tagged-futex-value-access");
+
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char byte;
+        CHECK(close(ends[1]) == 0 && read(ends[0], &byte, 1) == 1 && *remote == 22);
+        _exit(0);
+    }
+    CHECK(close(ends[0]) == 0);
+    unsigned value = 0;
+    struct iovec local = {tag(&value), sizeof(value)}, target = {tag(remote), sizeof(*remote)};
+    CHECK(process_vm_readv(child, tag(&local), 1, tag(&target), 1, 0) == sizeof(value) && value == 19);
+    value = 22;
+    CHECK(process_vm_writev(child, tag(&local), 1, tag(&target), 1, 0) == sizeof(value));
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, 0) == 0);
+    CHECK(process_vm_readv(child, &local, 1, &target, 1, 0) == -1 && errno == EFAULT);
+    local.iov_base = &value;
+    CHECK(process_vm_readv(child, &local, 1, &target, 1, 0) == sizeof(value) && value == 22);
+    CHECK(control(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE) == 0);
+    CHECK(write(ends[1], "x", 1) == 1 && close(ends[1]) == 0);
+    expect_child(child);
+    CHECK(*remote == 19 && munmap(remote, page) == 0);
+    record("tagged-remote-vectors");
+}
+
+static void queued_buffers(void)
+{
+    struct io_uring_params params = {0};
+    int ring = syscall(SYS_io_uring_setup, 2, tag(&params));
+    CHECK(ring >= 0 && (params.features & IORING_FEAT_SINGLE_MMAP));
+    size_t sq_size = params.sq_off.array + params.sq_entries * sizeof(unsigned);
+    size_t cq_size = params.cq_off.cqes + params.cq_entries * sizeof(struct io_uring_cqe);
+    size_t length = sq_size > cq_size ? sq_size : cq_size;
+    char *queues = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, ring, IORING_OFF_SQ_RING);
+    size_t sqe_length = params.sq_entries * sizeof(struct io_uring_sqe);
+    struct io_uring_sqe *sqes = mmap(NULL, sqe_length, PROT_READ | PROT_WRITE, MAP_SHARED, ring, IORING_OFF_SQES);
+    CHECK(queues != MAP_FAILED && sqes != MAP_FAILED);
+    unsigned *tail = (void *)(queues + params.sq_off.tail);
+    unsigned *array = (void *)(queues + params.sq_off.array);
+    struct io_uring_cqe *cqes = (void *)(queues + params.cq_off.cqes);
+    unsigned *cq_tail = (void *)(queues + params.cq_off.tail);
+
+    int fd = open("/init", O_RDONLY);
+    char *buffer = map_private(page);
+    struct iovec iov = {tag(buffer), page};
+    CHECK(fd >= 0 && syscall(SYS_io_uring_register, ring, IORING_REGISTER_BUFFERS, tag(&iov), 1) == 0);
+    sqes[0] = (struct io_uring_sqe){.opcode = IORING_OP_READ, .flags = IOSQE_ASYNC, .fd = fd,
+        .addr = (uintptr_t)tag(buffer), .len = 4, .user_data = 1};
+    sqes[1] = (struct io_uring_sqe){.opcode = IORING_OP_READ_FIXED, .flags = IOSQE_ASYNC, .fd = fd,
+        .addr = (uintptr_t)tag(buffer + 16), .len = 4, .user_data = 2};
+    array[0] = 0;
+    array[1] = 1;
+    __atomic_store_n(tail, 2, __ATOMIC_RELEASE);
+    CHECK(syscall(SYS_io_uring_enter, ring, 2, 2, IORING_ENTER_GETEVENTS, NULL, 0) == 2);
+    CHECK(__atomic_load_n(cq_tail, __ATOMIC_ACQUIRE) == 2 && cqes[0].res == 4 && cqes[1].res == 4);
+    CHECK(!memcmp(buffer, ELFMAG, SELFMAG) && !memcmp(buffer + 16, ELFMAG, SELFMAG));
+    CHECK(close(fd) == 0 && close(ring) == 0);
+    CHECK(munmap(queues, length) == 0 && munmap(sqes, sqe_length) == 0 && munmap(buffer, page) == 0);
+    record("async-and-registered-buffers");
+}
+
+static void fault_range_exceptions(void)
+{
+    void *source = map_private(page), *destination = map_private(page);
+    store(source, 0x32);
+    int fd = syscall(SYS_userfaultfd, O_CLOEXEC | UFFD_USER_MODE_ONLY);
+    struct uffdio_api api = {.api = UFFD_API};
+    CHECK(fd >= 0 && ioctl(fd, UFFDIO_API, tag(&api)) == 0);
+    struct uffdio_register request = {.range = {(uintptr_t)tag(destination), page}, .mode = UFFDIO_REGISTER_MODE_MISSING};
+    CHECK(ioctl(fd, UFFDIO_REGISTER, tag(&request)) == -1 && errno == EINVAL);
+    request.range.start = (uintptr_t)destination;
+    CHECK(ioctl(fd, UFFDIO_REGISTER, tag(&request)) == 0);
+    struct uffdio_copy copy = {.dst = (uintptr_t)tag(destination), .src = (uintptr_t)tag(source), .len = page};
+    CHECK(ioctl(fd, UFFDIO_COPY, tag(&copy)) == -1 && errno == EINVAL);
+    copy.dst = (uintptr_t)destination;
+    CHECK(ioctl(fd, UFFDIO_COPY, tag(&copy)) == -1 && errno == EINVAL);
+    copy.src = (uintptr_t)source;
+    CHECK(ioctl(fd, UFFDIO_COPY, tag(&copy)) == 0 && copy.copy == (long long)page && load(destination) == 0x32);
+    CHECK(close(fd) == 0 && munmap(source, page) == 0 && munmap(destination, page) == 0);
+    record("userfaultfd-address-exceptions");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "after-exec")) {
+        struct stat data;
+        CHECK(control(PR_GET_TAGGED_ADDR_CTRL, 0) == 0);
+        CHECK(stat(tag("/init"), &data) == -1 && errno == EFAULT);
+        return 0;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
     puts("ABI BEGIN 1");
     page = (size_t)sysconf(_SC_PAGESIZE);
@@ -168,6 +414,14 @@ int main(void)
     direct_access(mapping);
     address_space_operations(mapping);
     relocations_and_copy_default();
+    opt_in();
+    ptrace_control();
+    global_policy();
+    buffer_operations();
+    alternate_stack();
+    remote_and_futex();
+    queued_buffers();
+    fault_range_exceptions();
     sync();
     printf("ABI END %u\n", records);
     CHECK(reboot(RB_POWER_OFF) == 0);

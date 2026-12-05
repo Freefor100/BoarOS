@@ -5,6 +5,7 @@
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
 #endif
 #include <kernel/credentials.h>
 #include <kernel/fs_context.h>
@@ -59,6 +60,7 @@ struct core_arm_slot {
     void *sve;
     size_t sve_size;
     uint64_t pauth_enabled;
+    uint64_t tagged_addr_enabled;
     struct aarch64_pauth_key pauth_keys[AARCH64_PAC_KEY_COUNT];
 };
 #endif
@@ -104,6 +106,7 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
 #if defined(BOAROS_ARCH_AARCH64)
     if (session->arm_slots_size) {
         struct core_arm_slot *arm = (void *)session->notes;
+        arm[slot].tagged_addr_enabled = task->arch.tagged_addr_enabled;
         arm[slot].sve_size = aarch64_sve_core_regset(task, session->owner->files.heap, &arm[slot].sve);
         if (session->pauth_caps) {
             arm[slot].pauth_enabled = task->arch.pauth.enabled;
@@ -191,7 +194,7 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
     size_t stride = notesize;
 #if defined(BOAROS_ARCH_AARCH64)
     uint64_t pauth_caps = aarch64_user_hwcap() & (AARCH64_HWCAP_PACA | AARCH64_HWCAP_PACG);
-    if (aarch64_sve_max_vl() || pauth_caps) stride += sizeof(struct core_arm_slot);
+    stride += sizeof(struct core_arm_slot);
 #endif
     if (!count || count>(SIZE_MAX-sizeof(*session))/stride ||
         kernel_heap_allocate_zeroed(task->files.heap,1,sizeof(*session)+count*stride,(void **)&session)) return 0;
@@ -267,6 +270,7 @@ static size_t core_total_notes_size(const struct process_core_session *session)
 #if defined(BOAROS_ARCH_AARCH64)
     if (session->arm_slots_size) {
         const struct core_arm_slot *arm = (const void *)session->notes;
+        size += session->count * (sizeof(struct core_arm_note_header) + sizeof(arm[0].tagged_addr_enabled));
         for (unsigned i = 0; i < session->count; ++i)
             if (arm[i].sve_size) size += sizeof(struct core_arm_note_header) + arm[i].sve_size;
         if (session->pauth_caps & AARCH64_HWCAP_PACA)
@@ -300,6 +304,8 @@ static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
             if ((session->pauth_caps & AARCH64_HWCAP_PACG) &&
                 !core_write_arm_note(file, offset, AARCH64_NT_ARM_PACG_KEYS,
                     &arm[i].pauth_keys[AARCH64_PAC_ADDRESS_KEY_COUNT], sizeof(arm[i].pauth_keys[0]), limit)) return 0;
+            if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TAGGED_ADDR_CTRL,
+                    &arm[i].tagged_addr_enabled, sizeof(arm[i].tagged_addr_enabled), limit)) return 0;
         }
         return 1;
     }

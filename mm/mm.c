@@ -9841,6 +9841,7 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
     void *buffer, size_t length, int writing, int force, size_t *copied)
 {
     if (!mm || !copied || (length && !buffer)) return -KERNEL_EINVAL;
+    address = arch_mmu_untag_address(address);
     *copied=0;
     uint32_t access=writing?KERNEL_MM_WRITE:KERNEL_MM_READ;
     while (*copied < length) {
@@ -9913,6 +9914,7 @@ static inline int futex_resident_base_page(struct kernel_mm_record *record,
 enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t address,
     uint32_t *value)
 {
+    address = kernel_user_access_address(address);
     if (!mm || !value || (address & 3U)) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if (mm->state != KERNEL_MM_LIVE) return KERNEL_MM_STATUS_STATE;
     struct kernel_mm_record *record;
@@ -9962,6 +9964,8 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
 enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *mm,uint64_t address,
     int shared,uint32_t access,const struct kernel_futex_key *key,struct kernel_mm_user_pin *pin)
 {
+    uint64_t raw_address = address;
+    address = kernel_user_access_address(address);
     struct kernel_mm_record *record;
     enum kernel_mm_status status=resolve_record(mm,&record);
     if(status)return status;
@@ -9973,7 +9977,7 @@ enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *mm,uint64_t addr
         if(!kernel_rwlock_try_read(&record->vma_lock,&vma_guard))return KERNEL_MM_STATUS_CONFLICT;
         if(!record->vmas || kernel_vma_set_lookup(record->vmas,address,&vma))return KERNEL_MM_STATUS_CONFLICT;
         if (vma.kind==KERNEL_VMA_KIND_OBJECT_SHARED) return KERNEL_MM_STATUS_ACCESS;
-        struct kernel_futex_key actual={.identity=record->futex_id,.offset=address};
+        struct kernel_futex_key actual={.identity=record->futex_id,.offset=raw_address};
         if(vma.kind==KERNEL_VMA_KIND_FILE_SHARED) {
             actual.kind=KERNEL_FUTEX_KEY_SHARED_FILE;
             actual.identity=(uintptr_t)kernel_open_file_node(vma.backing);
@@ -9997,9 +10001,9 @@ enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *mm,uint64_t addr
 }
 
 static void futex_key_from_vma(const struct kernel_mm_record *record,
-    const struct kernel_vma *vma, uint64_t address, struct kernel_futex_key *key)
+    const struct kernel_vma *vma, uint64_t address, uint64_t raw_address, struct kernel_futex_key *key)
 {
-    *key = (struct kernel_futex_key){ .identity = record->futex_id, .offset = address };
+    *key = (struct kernel_futex_key){ .identity = record->futex_id, .offset = raw_address };
     if (vma->kind == KERNEL_VMA_KIND_FILE_SHARED) {
         struct kernel_vfs_node *node = kernel_open_file_node(vma->backing);
         if (!node || kernel_vfs_node_acquire(node)) __builtin_trap();
@@ -10027,6 +10031,8 @@ static void futex_key_from_vma(const struct kernel_mm_record *record,
 enum kernel_mm_status kernel_mm_try_resident_shared_futex(struct kernel_mm *mm,
     uint64_t address, struct kernel_futex_key *key, uint32_t *value)
 {
+    uint64_t raw_address = address;
+    address = kernel_user_access_address(address);
     struct kernel_mm_record *record;
     if (arch_interrupt_is_enabled() || !mm || mm->state != KERNEL_MM_LIVE ||
         resolve_record(mm, &record) || record->stage != KERNEL_MM_RECORD_LIVE ||
@@ -10051,7 +10057,7 @@ enum kernel_mm_status kernel_mm_try_resident_shared_futex(struct kernel_mm *mm,
         *value = __atomic_load_n((const uint32_t *)((const unsigned char *)page +
             (address & BOAROS_PAGE_MASK)), __ATOMIC_ACQUIRE);
     }
-    futex_key_from_vma(record, &vma, address, key);
+    futex_key_from_vma(record, &vma, address, raw_address, key);
     return KERNEL_MM_STATUS_OK;
 }
 #endif
@@ -10060,6 +10066,14 @@ static __attribute__((noinline)) enum kernel_mm_status prepare_shared_futex(
     struct kernel_mm *mm, const uint64_t *addresses, unsigned count, unsigned pin_index,
     uint32_t access, struct kernel_futex_key *keys, struct kernel_mm_user_pin *pin)
 {
+    const uint64_t *raw_addresses = addresses;
+#if defined(BOAROS_ARCH_AARCH64)
+    uint64_t canonical[2];
+    if (__builtin_expect((addresses[0] | (count == 2 ? addresses[1] : 0)) >> 56, 0)) {
+        for (unsigned i = 0; i < count; i++) canonical[i] = kernel_user_access_address(addresses[i]);
+        addresses = canonical;
+    }
+#endif
     for (;;) {
         MM_OPERATION(mm);
         struct kernel_mm_record *record = operation.record;
@@ -10122,8 +10136,10 @@ static __attribute__((noinline)) enum kernel_mm_status prepare_shared_futex(
             if (status) return status;
             continue;
         }
+        /* Linux keeps the original VA for keys tied to an MM. Keys tied
+         * to shared backing derive the offset from the canonical mapping. */
         for (unsigned i = 0; i < count; i++)
-            futex_key_from_vma(record, &vmas[i], addresses[i], &keys[i]);
+            futex_key_from_vma(record, &vmas[i], addresses[i], raw_addresses[i], &keys[i]);
         return KERNEL_MM_STATUS_OK;
     }
 }
@@ -10152,14 +10168,15 @@ enum kernel_mm_status kernel_mm_prepare_futex(struct kernel_mm *mm,
     if (status) return status;
     for (unsigned i = 0; i < count; i++) {
         if (addresses[i] & 3U) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-        if (addresses[i] >= ARCH_MMU_USER_LIMIT) return KERNEL_MM_STATUS_NOT_MAPPED;
+        if (kernel_user_access_address(addresses[i]) >= ARCH_MMU_USER_LIMIT) return KERNEL_MM_STATUS_NOT_MAPPED;
     }
     /* private身份只依赖存活MM和VA。驻留页沿共同pin协议取得实际owner，
      * 不等待与身份无关的映射gate；缺页/COW仍在发布pin和key前完成。 */
     if (access) {
-        status = kernel_mm_pin_user_page(mm, addresses[pin_index], access, pin);
+        uint64_t address = kernel_user_access_address(addresses[pin_index]);
+        status = kernel_mm_pin_user_page(mm, address, access, pin);
         if (status == KERNEL_MM_STATUS_NOT_MAPPED || status == KERNEL_MM_STATUS_ACCESS)
-            status = kernel_mm_resolve_user_pin(mm, addresses[pin_index], access, pin);
+            status = kernel_mm_resolve_user_pin(mm, address, access, pin);
         if (status) return status;
     }
     for (unsigned i = 0; i < count; i++)

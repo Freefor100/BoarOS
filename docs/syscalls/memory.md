@@ -10,7 +10,9 @@
 
 处理器配置了最高字节忽略（Top Byte Ignore，TBI），用户态访存可以在地址的第 63 至 56 位携带标签。`mprotect`、`munmap`、`madvise`、`msync`、`mincore`、`mlock`、`mlock2`、`munlock` 以及 `mremap` 的源地址也接受带标签的地址，内核按去掉标签的地址处理现有映射。`brk` 的新堆顶、`mmap` 的固定地址和 `mremap` 的固定目的地址须用无标签地址。`mincore` 的结果缓冲区仍按普通用户缓冲区校验。
 
-带标签的系统调用缓冲区由 Linux 的线程级带标签地址应用二进制接口（Application Binary Interface，ABI）控制。BoarOS 当前仍使用默认关闭的缓冲区访问规则，`PR_SET_TAGGED_ADDR_CTRL`、`PR_GET_TAGGED_ADDR_CTRL` 和内存标记扩展（Memory Tagging Extension，MTE）尚待接入。
+系统调用缓冲区的标签由线程级应用二进制接口（Application Binary Interface，ABI）控制。线程可用 `prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0, 0, 0)` 启用，用 `PR_GET_TAGGED_ADDR_CTRL` 查询。新线程和子进程继承调用线程当时的设置，执行新程序后恢复关闭。`/proc/sys/abi/tagged_addr_disabled` 设为 `1` 时禁止再次启用，已启用的线程仍可继续使用。调试器可通过 `NT_ARM_TAGGED_ADDR_CTRL` 读取和恢复该设置，核心转储也保存相同状态。
+
+线程启用后，内核在访问缓冲区时检查去掉标签后的地址。异步输入输出在导入缓冲区时完成检查，文件工作线程可直接使用已导入的地址。`process_vm_readv` 和 `process_vm_writev` 按调用线程的设置校验本地向量，远端向量按目标地址空间的无标签地址解析。`userfaultfd` 接受带标签的 `ioctl` 参数结构指针。结构中的故障范围与 `UFFDIO_COPY` 的源、目标地址须用无标签值。内存标记扩展（Memory Tagging Extension，MTE）尚待接入。
 
 ## `futex`
 

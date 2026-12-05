@@ -5,3 +5,12 @@ tagged.permission-fault-and-tag-visibility
 tagged.unmapped-fault-and-tag-visibility
 tagged.relocation-source-and-untagged-destinations
 tagged.default-user-copy-policy
+tagged.opt-in-thread-fork-exec
+tagged.ptrace-thread-control
+tagged.global-opt-in-gate
+tagged.tagged-buffers-and-vectors
+tagged.tagged-alternate-stack-and-return
+tagged.tagged-futex-value-access
+tagged.tagged-remote-vectors
+tagged.async-and-registered-buffers
+tagged.userfaultfd-address-exceptions

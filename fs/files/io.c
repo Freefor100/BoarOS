@@ -1335,6 +1335,7 @@ enum kernel_files_status kernel_files_read(
     uint64_t count,
     int64_t *linux_result)
 {
+    user_buffer = kernel_user_access_address(user_buffer);
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
@@ -1846,7 +1847,7 @@ enum kernel_files_status kernel_files_pread(
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
     }
-    struct kernel_uaccess_iovec iov = {user_buffer, count};
+    struct kernel_uaccess_iovec iov = {kernel_user_access_address(user_buffer), count};
     status = pread_iov_pinned(files, mm, &description, &iov, 1,
                               count, offset, POSITIONED_READ_SCALAR, linux_result);
     if (!status && *linux_result>0 && description)
@@ -2545,6 +2546,7 @@ enum kernel_files_status kernel_files_write(
     struct kernel_files *files, struct kernel_mm *mm, int64_t fd,
     uint64_t user_buffer, uint64_t count, int64_t *linux_result)
 {
+    user_buffer = kernel_user_access_address(user_buffer);
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
@@ -2659,6 +2661,7 @@ enum kernel_files_status kernel_files_pwrite(
     uint64_t user_buffer, uint64_t count, int64_t offset,
     int64_t *linux_result)
 {
+    user_buffer = kernel_user_access_address(user_buffer);
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
@@ -2972,6 +2975,7 @@ int kernel_files_aio_rw(struct kernel_files *files,struct kernel_mm *mm,
     struct kernel_open_file_description **owner,unsigned op,uint64_t buf,
     uint64_t count,int64_t offset,uint32_t flags,int64_t *result,struct kernel_aio_direct **deferred)
 {
+    buf = kernel_user_access_address(buf);
     struct kernel_open_file_description *file=*owner;
     int writing=op==1 || op==8, vector=op==7 || op==8;
     if (writing ? !kernel_files_description_writable(file) : !kernel_open_file_readable(file))
@@ -3411,6 +3415,7 @@ int64_t kernel_files_uring_rw(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description **owner, unsigned op, uint64_t buffer,
     uint64_t count, int64_t offset, uint32_t flags)
 {
+    buffer = kernel_user_access_address(buffer);
     struct kernel_open_file_description *file = *owner;
     int writing = op == 1 || op == 8, vector = op == 7 || op == 8;
     if (file->kind == KERNEL_OPEN_FILE_KIND_PATH ||
