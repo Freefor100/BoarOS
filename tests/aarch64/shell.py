@@ -75,8 +75,9 @@ def set_link(monitor, up):
 def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check,
            pci_network, gic_version, pci_msix):
     machine = f"virt,gic-version={gic_version}"
-    if pci_network == "virtio" and gic_version == 3 and not pci_msix:
-        machine += ",msi=off"
+    if pci_network and gic_version == 3 and not pci_msix:
+        # igb requires message capability to realize. BoarOS uses pins on this profile.
+        machine += ",msi=gicv2m" if pci_network == "igb" else ",msi=off"
     if entry_level == 2:
         machine += ",virtualization=on"
         if pci_network:
@@ -91,8 +92,6 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
     if rng_probe:
         add_rng_probe(image, rng_probe, directory)
     block = "virtio-blk-pci,drive=root,addr=1,disable-legacy=on" if pci_network else "virtio-blk-device,drive=root"
-    if pci_network == "igb":
-        block += ",vectors=0"
     command = [
         qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", str(cpus),
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
@@ -106,9 +105,6 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         net = ("igb,netdev=net,addr=5" if pci_network == "igb" else
                "virtio-net-pci,netdev=net,addr=5,disable-legacy=on")
         rng = "virtio-rng-pci,rng=entropy,addr=9,disable-legacy=on"
-        if pci_network == "igb":
-            # The model requires a message-capable host even when the driver uses pins.
-            rng += ",vectors=0"
     else:
         net = "virtio-net-device,netdev=net,bus=virtio-mmio-bus.10"
         rng = "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5"
@@ -180,6 +176,11 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                     expect(rb"\nrng: ready\r+\n")
                     expect(rb"RNG_STATUS=42\r+\n")
                     expect(rb"/ # ")
+                    if pci_network == "igb" or pci_msix:
+                        send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
+                             b"&& { echo PCI_LINK_READY; break; }; busybox sleep 1; done")
+                        expect(rb"\nPCI_LINK_READY\r+\n")
+                        expect(rb"/ # ")
                     if pci_msix:
                         set_link(monitor, False)
                         send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
@@ -190,11 +191,6 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                         send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
                              b"&& { echo PCI_LINK_UP; break; }; busybox sleep 1; done")
                         expect(rb"\nPCI_LINK_UP\r+\n")
-                        expect(rb"/ # ")
-                    if pci_network == "igb":
-                        send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
-                             b"&& echo PCI_LINK_READY && break; busybox sleep 1; done")
-                        expect(rb"\nPCI_LINK_READY\r+\n")
                         expect(rb"/ # ")
                     send(f"busybox wget -qO /net-proof http://10.77.0.1:{port}/payload && "
                          "busybox sha256sum /net-proof".encode())
@@ -289,8 +285,8 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     if args.pci_network and (not args.smp_kernel or not args.rng_probe or args.smp_check):
         parser.error("PCI profiles require --smp-kernel and --rng-probe")
-    if args.pci_msix and (args.pci_network != "virtio" or args.gic_version != 3):
-        parser.error("MSI-X profile requires the VirtIO PCI devices and GICv3")
+    if args.pci_msix and (not args.pci_network or args.gic_version != 3):
+        parser.error("MSI-X profiles require the PCI devices and GICv3")
     profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else (
         (512, 1, 1), (1024, 2, 2 if args.pci_network else 1))
     if args.pci_msix:

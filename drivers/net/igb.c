@@ -13,6 +13,9 @@
 enum {
     IGB_CTRL = 0x0000, IGB_STATUS = 0x0008, IGB_MDIC = 0x20,
     IGB_ICR = 0x00c0, IGB_IMS = 0x00d0, IGB_IMC = 0x00d8,
+    IGB_GPIE = 0x1514, IGB_EIMS = 0x1524, IGB_EIMC = 0x1528,
+    IGB_EIAC = 0x152c, IGB_EIAM = 0x1530, IGB_EICR = 0x1580,
+    IGB_IVAR0 = 0x1700, IGB_IVAR1 = 0x1704, IGB_IVAR_MISC = 0x1740,
     IGB_RCTL = 0x0100, IGB_TCTL = 0x0400, IGB_RFCTL = 0x5008,
     IGB_MTA = 0x5200, IGB_RAL0 = 0x5400, IGB_RAH0 = 0x5404,
     IGB_RAL1 = 0x5408, IGB_RAH1 = 0x540c, IGB_MRQC = 0x5818, IGB_VTCTL = 0x581c,
@@ -36,6 +39,9 @@ enum {
     IGB_LINK_UP = 1U << 1,
     IGB_ICR_LINK_CHANGE = 1U << 2, IGB_ICR_RX_DONE = 1U << 7, IGB_ICR_TX_DONE = 1,
     IGB_INTERRUPT_MASK = IGB_ICR_LINK_CHANGE | IGB_ICR_RX_DONE | IGB_ICR_TX_DONE,
+    IGB_IVAR_VALID = 1U << 7, IGB_GPIE_NSICR = 1U, IGB_GPIE_MSIX_MODE = 1U << 4,
+    IGB_GPIE_PBA = 1U << 31, IGB_QUEUE_VECTOR = 0, IGB_LINK_VECTOR = 1,
+    IGB_MSIX_MASK = (1U << IGB_QUEUE_VECTOR) | (1U << IGB_LINK_VECTOR),
     IGB_TX_BASE = 0xe000, IGB_TDBAL = 0, IGB_TDBAH = 4, IGB_TDLEN = 8,
     IGB_TDH = 16, IGB_TDT = 24, IGB_TXDCTL = 40, IGB_TX_QUEUE_EN = 1U << 25,
     IGB_ADVTXD_DATA = 0x00300000, IGB_ADVTXD_EOP = 1U << 24,
@@ -87,6 +93,7 @@ struct kernel_igb_rx {
     uint64_t tx_dma_base;
     uint8_t *tx_buffers;
     uint32_t timebase, irq;
+    struct pci_msix msix;
     unsigned dma_order, tx_dma_order;
     unsigned tx_head, tx_tail, tx_published;
     bool tx_reserving;
@@ -115,9 +122,15 @@ static int wait_register(const struct kernel_igb_rx *rx, unsigned offset, uint32
     return -KERNEL_ETIMEDOUT;
 }
 
+static void mask_interrupts(const struct kernel_igb_rx *rx)
+{
+    if (rx->msix.count) write_register(rx, IGB_EIMC, IGB_MSIX_MASK);
+    write_register(rx, IGB_IMC, UINT32_MAX);
+}
+
 static int reset(const struct kernel_igb_rx *rx)
 {
-    write_register(rx, IGB_IMC, UINT32_MAX);
+    mask_interrupts(rx);
     uint32_t control = read_register(rx, IGB_CTRL);
     if (control == UINT32_MAX) return -KERNEL_EIO;
     write_register(rx, IGB_CTRL, control | IGB_CTRL_RESET);
@@ -130,21 +143,72 @@ static void set_bus_master(const struct kernel_igb_rx *rx, int enabled)
     struct pci_host *host = function->host;
     host->write(host->context, function->bdf, 4, 2,
         (function->command & ~0x407U) | 2U |
-        (enabled ? 4U : 0U) | (rx->irq && enabled ? 0U : 0x400U));
+        (enabled ? 4U : 0U) | (rx->irq && enabled && !rx->msix.count ? 0U : 0x400U));
     arch_io_barrier();
 }
 
-static void interrupt(void *owner)
+static void pin_interrupt(void *owner)
 {
     struct kernel_igb_rx *rx = owner;
     if (read_register(rx, IGB_ICR) & IGB_INTERRUPT_MASK)
         (void)kernel_wait_queue_wake_all(&rx->progress);
 }
 
+static void queue_interrupt(void *owner)
+{
+    struct kernel_igb_rx *rx = owner;
+    (void)kernel_wait_queue_wake_all(&rx->progress);
+}
+
+static void link_interrupt(void *owner)
+{
+    struct kernel_igb_rx *rx = owner;
+    if (read_register(rx, IGB_ICR) & IGB_ICR_LINK_CHANGE)
+        (void)kernel_wait_queue_wake_all(&rx->progress);
+}
+
+static void register_interrupts(struct kernel_igb_rx *rx)
+{
+    const struct pci_function *function = &rx->function;
+    struct pci_host *host = function->host;
+    const struct pci_msix_request request = {
+        .handlers = {[IGB_QUEUE_VECTOR] = queue_interrupt, [IGB_LINK_VECTOR] = link_interrupt},
+        .owner = rx, .count = 2,
+    };
+    rx->irq = pci_msix_enable(function, &rx->msix, &request);
+    if (rx->irq) {
+        unsigned queue = IGB_IVAR_VALID | IGB_QUEUE_VECTOR;
+        write_register(rx, IGB_GPIE, IGB_GPIE_MSIX_MODE | IGB_GPIE_PBA | IGB_GPIE_NSICR);
+        write_register(rx, IGB_IVAR0, queue | (queue << 8)); /* RX0 and TX0. */
+        write_register(rx, IGB_IVAR1, queue); /* RX1 uses the same worker as RX0. */
+        write_register(rx, IGB_IVAR_MISC, (IGB_IVAR_VALID | IGB_LINK_VECTOR) << 8);
+        write_register(rx, IGB_EIAM, 0);
+        write_register(rx, IGB_EIAC, IGB_MSIX_MASK);
+        return;
+    }
+    unsigned source = host->interrupt_source ?
+        host->interrupt_source(host->context, function->bdf, function->interrupt_pin) : 0;
+    if (source && host->register_irq && host->unregister_irq &&
+        host->register_irq(host->context, source, pin_interrupt, rx)) rx->irq = source;
+}
+
+static void enable_interrupts(const struct kernel_igb_rx *rx)
+{
+    if (rx->msix.count) {
+        write_register(rx, IGB_EICR, IGB_MSIX_MASK);
+        (void)read_register(rx, IGB_ICR);
+        write_register(rx, IGB_EIMS, IGB_MSIX_MASK);
+        write_register(rx, IGB_IMS, IGB_ICR_LINK_CHANGE);
+    } else if (rx->irq) {
+        write_register(rx, IGB_IMS, IGB_INTERRUPT_MASK);
+    }
+}
+
 static void release_storage(struct kernel_igb_rx *rx)
 {
     struct pci_host *host = rx->function.host;
-    if (rx->irq) host->unregister_irq(host->context, rx->irq, rx);
+    if (rx->msix.count) pci_msix_disable(&rx->function, &rx->msix);
+    else if (rx->irq) host->unregister_irq(host->context, rx->irq, rx);
     if (kernel_wait_queue_close(&rx->progress) || kernel_wait_queue_destroy(&rx->progress))
         __builtin_trap();
     if (rx->tx_dma_base &&
@@ -245,17 +309,14 @@ int kernel_igb_rx_open(struct kernel_igb_rx **out, struct pci_host *host, uint16
     write_register(rx, IGB_TX_BASE + IGB_TDLEN, tx_ring_bytes);
     write_register(rx, IGB_TX_BASE + IGB_TDH, 0);
     write_register(rx, IGB_TX_BASE + IGB_TDT, 0);
-    unsigned source = host->interrupt_source ?
-        host->interrupt_source(host->context, bdf, probe.interrupt_pin) : 0;
-    if (source && host->register_irq && host->unregister_irq &&
-        host->register_irq(host->context, source, interrupt, rx)) rx->irq = source;
+    register_interrupts(rx);
     set_bus_master(rx, 1);
     write_register(rx, IGB_RX_BASE + IGB_RXDCTL, IGB_RX_QUEUE_EN);
     rx->queues[0].state = IGB_QUEUE_ON;
     write_register(rx, IGB_RCTL, IGB_RCTL_SECRC | IGB_RCTL_BAM | IGB_RCTL_MPE | IGB_RCTL_EN);
     write_register(rx, IGB_TX_BASE + IGB_TXDCTL, IGB_TX_QUEUE_EN);
     write_register(rx, IGB_TCTL, IGB_TCTL_EN | IGB_TCTL_PSP);
-    if (rx->irq) write_register(rx, IGB_IMS, IGB_INTERRUPT_MASK);
+    enable_interrupts(rx);
     rx->state = IGB_READY;
     *out = rx;
     return 0;
@@ -537,7 +598,7 @@ int kernel_igb_rx_stop(struct kernel_igb_rx *rx)
             rx->queues[1].state == IGB_QUEUE_STOPPING) return -KERNEL_EBUSY;
         rx->state = IGB_STOPPING;
     }
-    write_register(rx, IGB_IMC, UINT32_MAX);
+    mask_interrupts(rx);
     write_register(rx, IGB_RCTL, 0);
     write_register(rx, IGB_RX_BASE + IGB_RXDCTL, 0);
     write_register(rx, rx_base(1) + IGB_RXDCTL, 0);

@@ -13,7 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'tests/diff-abi')]
-from arch_profiles import PROFILES
+from arch_profiles import PROFILES, aarch64_pci_root_success
 import harness
 
 PEER_MAC = bytes.fromhex('525400010203')
@@ -145,7 +145,7 @@ def transfer(peer):
 
 
 def run(args):
-    profile = PROFILES[args.arch]
+    profile = PROFILES.get(args.arch)
     work = Path(tempfile.mkdtemp(prefix='igb-zcrx-', dir=ROOT / 'build'))
     root = harness.fixture(work, args.program.resolve())
     log, trace = work / 'guest.log', work / 'dma.trace'
@@ -153,14 +153,22 @@ def run(args):
         listener.bind(('127.0.0.1', 0))
         listener.listen()
         listener.settimeout(5)
-        qemu = args.qemu or os.environ.get(
-            'QEMU_RISCV64' if args.arch == 'riscv' else 'QEMU_LOONGARCH64', profile.qemu)
-        command = profile.boot(qemu, args.kernel.resolve(), '512M')
-        command[command.index('-smp') + 1] = str(args.cpus)
-        if args.arch == 'riscv':
+        if profile:
+            qemu = args.qemu or os.environ.get(
+                'QEMU_RISCV64' if args.arch == 'riscv' else 'QEMU_LOONGARCH64', profile.qemu)
+            command = profile.boot(qemu, args.kernel.resolve(), '512M')
+            command[command.index('-smp') + 1] = str(args.cpus)
+            block = profile.block('modern')
+        else:
+            qemu = args.qemu or 'qemu-system-aarch64'
+            command = [qemu, '-machine', 'virt,gic-version=3', '-cpu', 'cortex-a57',
+                       '-smp', str(args.cpus), '-m', '512M', '-kernel', str(args.kernel.resolve()),
+                       '-nographic', '-no-reboot']
+            block = 'virtio-blk-device,drive=root'
+        if args.arch != 'loongarch':
             command += ['-global', 'virtio-mmio.force-legacy=false']
         command += ['-drive', f'file={root},if=none,format=raw,id=root',
-                    '-device', profile.block('modern'), '-netdev',
+                    '-device', block, '-netdev',
                     f'socket,id=peer,connect=127.0.0.1:{listener.getsockname()[1]}',
                     '-device', 'igb,addr=4,netdev=peer,mac=52:54:00:12:34:56',
                     '-trace', f'enable=igb_rx_desc_buff_write,file={trace}']
@@ -182,8 +190,14 @@ def run(args):
                 if guest.poll() is None:
                     guest.kill()
     output = log.read_text()
-    if 'ZCRX NETWORK PASS' not in output or not profile.root_success(output, 0):
+    root_ok = (profile.root_success(output, 0) if profile else
+               aarch64_pci_root_success(output, args.cpus, require_pin_irq=False))
+    if 'ZCRX NETWORK PASS' not in output or not root_ok:
         raise RuntimeError(f'guest did not complete resource cleanup: {log}')
+    if not profile:
+        route = re.search(r'AArch64 ITS BDF 0x0020 event=0 CPU (\d+) interrupts=(0x[0-9a-f]+)', output)
+        if not route or int(route[1]) != 1 % args.cpus or not int(route[2], 16):
+            raise RuntimeError(f'82576 receive queue interrupt not delivered through ITS: {log}')
     physical = {int(p, 16) for p in re.findall(r'^ZCRX PAGE ([0-9a-f]+)', output, re.M)}
     if len(physical) != 32:
         raise RuntimeError(f'guest did not report the registered user pages: {log}')
@@ -200,7 +214,7 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arch', choices=PROFILES, default='riscv')
+    parser.add_argument('--arch', choices=(*PROFILES, 'aarch64'), default='riscv')
     parser.add_argument('--cpus', type=int, default=1)
     parser.add_argument('--qemu')
     parser.add_argument('--kernel', type=Path, required=True)
