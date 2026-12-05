@@ -206,7 +206,8 @@ static void ready_wait_remove(struct kernel_sched_runqueue *queue,struct kernel_
 #endif
 }
 
-static struct kernel_task *ready_wait_head(struct kernel_cpu *cpu,const struct kernel_task *normal)
+static struct kernel_task *ready_wait_head(struct kernel_cpu *cpu,const struct kernel_task *normal,
+    int parked)
 {
     if (!normal || normal->scheduling.priority || normal->scheduling.policy==KERNEL_SCHED_IDLE)
         return 0;
@@ -217,8 +218,19 @@ static struct kernel_task *ready_wait_head(struct kernel_cpu *cpu,const struct k
     if (cpu->user_reservations.rt_first) return 0;
 #endif
     struct kernel_sched_runqueue *queue=cpu_queue(cpu);
-    return ready_wait_short_queue(queue) ?
-        queue->ready_wait_first[normal->scheduling.nice-KERNEL_SCHED_NICE_MIN] : 0;
+    int short_queue=ready_wait_short_queue(queue);
+    if (!short_queue && (!parked || !ready_wait_fair(normal))) return 0;
+    struct kernel_task *oldest=queue->ready_wait_first[normal->scheduling.nice-KERNEL_SCHED_NICE_MIN];
+    if (!short_queue && oldest) {
+        /* A blocking task is already yielding the CPU. Let a same-weight
+         * peer that waited a full slice bypass recurring short sleepers. */
+        uint64_t now=cpu->rt_bandwidth.last_account_ns;
+        uint64_t age_floor=KERNEL_SCHED_FAIR_NS-READY_WAIT_NS;
+        if (oldest->ready_wait_deadline>now || now-oldest->ready_wait_deadline<age_floor ||
+            oldest->ready_node.fair.key-normal->ready_node.fair.key>KERNEL_SCHED_FAIR_NS)
+            return 0;
+    }
+    return oldest;
 }
 
 /* At least one short execution interval separates age-driven switches when
@@ -1265,8 +1277,8 @@ struct kernel_task *scheduler_select_next_locked(struct kernel_cpu *cpu,
         scheduler_user_reservation_release_locked(previous);
 #endif
     struct kernel_task *next=ready_allowed?ready_best_locked():0;
-    return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next),
-        previous->state==KERNEL_THREAD_STATE_BLOCKED));
+    int parked=previous->state==KERNEL_THREAD_STATE_BLOCKED;
+    return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next,parked),parked));
 }
 
 /* External deadlines remain actionable even while a CPU cannot switch its
@@ -1332,7 +1344,7 @@ static uint64_t scheduler_deadline_with_wait_locked(struct kernel_cpu *cpu,uint6
             if (ready_wait_short_queue(cpu_queue(cpu)) && ready_wait_fair(cpu->current) &&
                 cpu_queue(cpu)->ready_wait_first[cpu->current->scheduling.nice-KERNEL_SCHED_NICE_MIN]) {
                 struct kernel_sched_node *first=kernel_sched_pick(cpu_queue(cpu),0);
-                struct kernel_task *oldest=ready_wait_head(cpu,first?first->owner:0);
+                struct kernel_task *oldest=ready_wait_head(cpu,first?first->owner:0,0);
                 if (oldest && oldest->scheduling.nice==cpu->current->scheduling.nice) {
                     waiting=ready_wait_delay(cpu,oldest);
                     if (!waiting) waiting=1;
@@ -1590,9 +1602,9 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     struct kernel_sched_node *head=kernel_sched_pick(&cpu->runqueue,1);
     account_cpu(cpu,kernel_time_raw_ns());
     struct kernel_task *normal=head?head->owner:0;
-    struct kernel_task *oldest=ready_wait_head(cpu,normal);
-    struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,
-        blocked && current->state==KERNEL_THREAD_STATE_BLOCKED);
+    int parked=blocked && current->state==KERNEL_THREAD_STATE_BLOCKED;
+    struct kernel_task *oldest=ready_wait_head(cpu,normal,parked);
+    struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,parked);
     if (blocked) {
         /* 唤醒在选择后继前到达时，当前栈仍归自己，无需切走再取回。 */
         if (current->wait.ready_pending && current->state==KERNEL_THREAD_STATE_READY) {
@@ -1741,7 +1753,7 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
     }
 #endif
     struct kernel_task *next = ready_best_locked();
-    struct kernel_task *oldest=ready_wait_head(cpu,next);
+    struct kernel_task *oldest=ready_wait_head(cpu,next,0);
     int higher = next && (ready_wait_preempts(cpu,oldest) || current == cpu->idle ||
                          next->scheduling.priority > current->scheduling.priority ||
                          fair_preempts(next,current,cpu_queue(cpu)));
