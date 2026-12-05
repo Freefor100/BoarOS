@@ -115,10 +115,27 @@ def run_logged(command, cwd, log, environment=None):
 
 def build_ltp_tools(cache, arch, target, environment, host):
     recipes = {
-        'coreutils': (['--disable-nls', '--disable-acl', '--disable-libcap',
-                       '--without-gmp', '--without-openssl', '--without-selinux'],
-                      ['src/stat', 'src/df']),
+        'file': (['--disable-shared', '--disable-zlib', '--disable-bzlib', '--disable-xzlib',
+                  '--disable-zstdlib', '--disable-lzlib', '--disable-libseccomp'],
+                 ['src/file'] if host else ['src/file', 'magic/magic.mgc']),
     }
+    if host:
+        recipes.update({
+            'coreutils': (['--disable-nls', '--disable-acl', '--disable-libcap',
+                       '--without-gmp', '--without-openssl', '--without-selinux'],
+                       ['src/stat', 'src/df', 'src/date']),
+            'binutils': (['--disable-gas', '--disable-ld', '--disable-gold', '--disable-gprof',
+                          '--disable-gprofng', '--disable-gdb', '--disable-sim', '--disable-nls',
+                          '--disable-werror', '--disable-shared', '--without-zstd'],
+                         ['binutils/ar', 'binutils/nm-new', 'binutils/readelf']),
+            'gawk': (['--disable-extensions', '--disable-nls', '--without-readline', '--without-mpfr'],
+                     ['gawk']),
+            'shadow': (['--disable-nls', '--disable-shared', '--disable-man', '--disable-logind',
+                        '--disable-subordinate-ids', '--without-libpam', '--without-audit',
+                        '--without-selinux', '--without-acl', '--without-attr', '--without-nscd',
+                        '--without-sssd', '--without-libbsd'],
+                       ['src/useradd', 'src/userdel', 'src/groupdel']),
+        })
     if arch == 'loongarch':
         recipes['dash'] = ([], ['src/dash'])
     for package, (options, programs) in recipes.items():
@@ -126,15 +143,18 @@ def build_ltp_tools(cache, arch, target, environment, host):
         archive = ROOT / facts['archive']
         source = cache / facts['source']
         build = target / facts['source']
-        products = [target / Path(program).name for program in programs]
+        product_names = {'nm-new': 'nm', 'gawk': 'awk'}
+        products = [target / product_names.get(Path(program).name, Path(program).name)
+                    for program in programs]
         identity = {'archive': sha(archive), 'cc': sha(environment['CC']),
                     'cflags': environment['CFLAGS'], 'ldflags': environment['LDFLAGS'],
                     'options': [*host, *options]}
         stamp = build / 'identity.json'
         if stamp.is_file() and json.loads(stamp.read_text()) == identity and all(
                 product.is_file() for product in products):
-            for product in products:
-                verify_target(product, arch)
+            if host:
+                for product in products:
+                    verify_target(product, arch)
             continue
         with locked(cache / 'source.lock'):
             if not source.is_dir():
@@ -156,11 +176,30 @@ def build_ltp_tools(cache, arch, target, environment, host):
             run_logged(['make', '-j8', '-f', 'Makefile', '-f', 'ltp-headers.mk', 'ltp-headers'],
                        build, log, tool_env)
             run_logged(['make', '-j8', *programs], build, log, tool_env)
+        elif package == 'binutils':
+            run_logged(['make', '-j8', 'configure-binutils', 'all-libiberty', 'all-bfd',
+                       'all-libctf', 'all-libsframe'], build, log, tool_env)
+            run_logged(['make', '-C', 'binutils', '-j8', 'ar', 'nm-new', 'readelf',
+                       'LDFLAGS=' + environment['LDFLAGS'] + ' -all-static'], build, log, tool_env)
+        elif package == 'file':
+            options = ['pkgdatadir=/boaros-tools',
+                       'LDFLAGS=' + environment['LDFLAGS'] + ' -all-static'] if host else []
+            run_logged(['make', '-C', 'src', '-j8', *options], build, log, tool_env)
+            if not host:
+                run_logged(['make', '-C', 'magic', 'magic.mgc'], build, log, tool_env)
+        elif package == 'shadow':
+            run_logged(['make', '-C', 'lib', '-j8'], build, log, tool_env)
+            run_logged(['make', '-C', 'src', '-j8', 'useradd', 'userdel', 'groupdel',
+                       'LDFLAGS=' + environment['LDFLAGS'] + ' -all-static'], build, log, tool_env)
+        elif package == 'gawk':
+            run_logged(['make', '-C', 'support', '-j8'], build, log, tool_env)
+            run_logged(['make', '-j8', 'gawk'], build, log, tool_env)
         else:
             run_logged(['make', '-j8'], build, log, tool_env)
         for program, product in zip(programs, products):
             shutil.copy2(build / program, product)
-            verify_target(product, arch)
+            if host:
+                verify_target(product, arch)
         stamp.write_text(json.dumps(identity) + '\n')
 
 
@@ -190,8 +229,7 @@ def build_tools(cache, arch):
             environment.update({name.upper(): prefix + name for name in ('ar', 'ranlib', 'ld', 'strip', 'nm', 'objcopy', 'objdump')})
         environment.update(CC=str(cc), CFLAGS=' '.join(flags), LDFLAGS=' '.join(link + flags),
                            BUILD_CC='/usr/bin/cc', PKG_CONFIG='false')
-        if arch != 'host':
-            build_ltp_tools(cache, arch, target, environment, host)
+        build_ltp_tools(cache, arch, target, environment, host)
         options = ['--enable-libuuid', '--enable-libblkid', '--disable-nls',
                    '--disable-elf-shlibs', '--disable-uuidd', '--disable-fuse2fs',
                    '--without-libarchive', '--without-pthread', '--disable-rpath', *host]
@@ -276,7 +314,7 @@ def prepare_assets(cache, arch):
     if template.is_file() and template.stat().st_size == facts['bytes'] and stamp.is_file():
         previous = json.loads(stamp.read_text()).get('inputs', {})
         recorded = previous.get('files', {})
-        if previous.get('builder') == sha(Path(__file__)) and all(
+        if previous.get('builder') == sha(Path(__file__)) and previous.get('manifest') == sha(HERE / 'inputs.json') and all(
                 recorded.get(name) == sha(path) for name, path in payload_files(arch).items()
                 if path.parent == HERE or path.is_file()):
             with template.open('rb') as stream:
@@ -300,8 +338,12 @@ def prepare_assets(cache, arch):
     host, target = build_tools(cache, 'host'), build_tools(cache, arch)
     files = payload_files(arch)
     files['libgcc_s.so.1'] = libgcc_s
-    for name in ('mke2fs', 'mke2fs.conf', 'debugfs', 'seed', 'stat', 'df'):
+    for name in ('mke2fs', 'mke2fs.conf', 'debugfs', 'seed', 'stat', 'df',
+                 'ar', 'nm', 'readelf', 'file', 'useradd', 'userdel', 'groupdel'):
         files[name] = target / name
+    files['magic.mgc'] = host / 'magic.mgc'
+    for name in ('date', 'awk'):
+        files['archive-support/' + name] = target / name
     if arch == 'loongarch':
         files['dash'] = target / 'dash'
     version = subprocess.run([fat, '--help'], capture_output=True, text=True).stdout
@@ -309,7 +351,8 @@ def prepare_assets(cache, arch):
         raise RuntimeError('fixed dosfstools version required: ' + version)
     facts = INPUTS['local_disk']
     identity = {'geometry': facts, 'files': {name: sha(path) for name, path in files.items()},
-                'builder': sha(Path(__file__)), 'mke2fs': sha(host / 'mke2fs'), 'mkfs.fat': sha(fat)}
+                'builder': sha(Path(__file__)), 'manifest': sha(HERE / 'inputs.json'),
+                'mke2fs': sha(host / 'mke2fs'), 'mkfs.fat': sha(fat)}
     template = target / 'delivery-template.img'
     with locked(cache / (arch + '.lock')):
         stamp = target / 'delivery-template.json'
@@ -324,8 +367,10 @@ def prepare_assets(cache, arch):
         with tempfile.TemporaryDirectory(prefix='delivery-', dir=target) as temporary:
             work = Path(temporary); tree = work / 'tools'; tree.mkdir()
             for name, path in files.items():
-                shutil.copy2(path, tree / name)
-                (tree / name).chmod(0o644 if name.endswith(('.conf', '.tsv')) else 0o755)
+                destination = tree / name
+                destination.parent.mkdir(exist_ok=True)
+                shutil.copy2(path, destination)
+                destination.chmod(0o644 if name.endswith(('.conf', '.tsv', '.mgc')) else 0o755)
             for name in ('mkfs.ext2', 'mkfs.ext3', 'mkfs.ext4'): (tree / name).symlink_to('mke2fs')
             fresh = work / 'disk.img'
             with fresh.open('wb') as stream:

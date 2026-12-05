@@ -132,6 +132,7 @@ class LocalDiskTests(unittest.TestCase):
             with (target / 'delivery-template.img').open('wb') as stream:
                 stream.truncate(disks.INPUTS['local_disk']['bytes'])
             inputs = {'builder': disks.sha(Path(disks.__file__)),
+                      'manifest': disks.sha(disks.HERE / 'inputs.json'),
                       'files': {'ltp-skips.tsv': disks.sha(policy)}}
             (target / 'delivery-template.json').write_text(json.dumps({'inputs': inputs}))
             with patch.object(disks, 'payload_files', return_value={'ltp-skips.tsv': policy}), \

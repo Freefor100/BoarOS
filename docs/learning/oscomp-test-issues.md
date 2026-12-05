@@ -293,6 +293,8 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 ### 5.2 缺失工具、缺失共享库与精简版 BusyBox 命令能力不足
 
+`ar01.sh` 和 `nm01.sh` 使用 GNU Binutils 2.43.1 的 `ar` 和 `nm`。前者用 GNU `date` 解析 `next day` 来检查归档成员的时间戳更新，后者用 GNU awk 的 `gensub()` 和词边界表达式比较两种符号表格式。`file01.sh` 用 `readelf` 查询 `/bin/sh` 的字节序，再用 `file` 5.45 和格式识别数据库识别样本。`add_key05` 使用 Shadow 4.16.0 的 `useradd`、`userdel` 和 `groupdel` 在当前可写根盘上创建、清理临时账户，并读取 `/proc/key-users` 核对该账户的密钥额度。两种架构的命令均由工具盘交付，各测例通过自己的命令搜索路径访问工具。 [工具构建](../../tests/oscomp/local_disks.py) · [启动入口](../../tests/oscomp/ltp-case.sh)
+
 1. **BusyBox `stat` / `df` 缺少 GNU 参数（以 `df01.sh` 为代表）**：
    - 问题：LTP 脚本 `df01.sh` 调用 `stat -f $TST_MNTPOINT --printf=%c/%d/%b/%f/%s` 读取文件系统总块数、空闲块数和块大小（对应 `statfs` 系统调用），随后遍历调用 `df` 的 `-a`、`-i`（inode 统计）、`-k`、`-t`（指定类型）、`-T`（打印文件系统类型）、`-v`、`-h`、`-H`、`-m`、`--version`、`-x`（排除类型）、`-P`（POSIX 格式输出）。测试盘自带 BusyBox 的 `stat` 不支持 `--printf`，`df` 也缺少 `-T`、`-x`、`-P` 等多个参数，导致脚本误报文件系统的空间统计全错。
    - 补齐：[local_disks.py](../../tests/oscomp/local_disks.py) 静态编译了 Coreutils 9.5 的 `stat` 与 `df` 放入 `/boaros-tools`，[ltp-case.sh](../../tests/oscomp/ltp-case.sh) 运行时将 `/boaros-tools` 置于 `PATH` 最前方优先命中完整工具。
@@ -302,7 +304,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 3. **LoongArch 的脚本解释器与通用缺失工具**：
    - **Shell 怎样运行测例**。初赛测试盘使用 BusyBox 提供 `/bin/sh` 以及 `ip`、`sysctl` 等命令。BusyBox 在同一个可执行文件中提供这些工具，执行 `busybox sh` 时启动 Shell，执行 `busybox ip` 时运行网络配置工具。LoongArch 测试盘的 Shell 是 BusyBox 的 `hush`。
    - **为什么会立刻报超时**。Linux 测试项目（Linux Test Project，LTP）的 `tst_test.sh` 先把默认限时 300 秒存入局部变量 `sec`，然后调用 `_tst_multiply_timeout sec`。参数 `sec` 是变量名。函数里的 `eval "local timeout=\$$1"` 展开为 `local timeout=$sec`，应当从调用它的函数中读到 300，再按 `LTP_TIMEOUT_MUL` 计算限时并写回 `sec`。LoongArch 测试盘的 `hush` 执行这段代码时，`timeout` 为空，后续日志显示限时为 `0h 0m 0s`。LTP 的计时辅助程序收到 `0` 秒就会立即尝试向测例进程组发送终止信号 `SIGTERM`。
-   - **适配范围**。LoongArch 的 `df01.sh`、`arping01.sh`、`route-redirect.sh`、`if-route-addlarge.sh`、`if-updown.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh` 由 `/boaros-tools/dash` 解释。该文件是交叉静态编译的 Dash 0.5.12，由评测工具分区随内核一起交付。glibc 和 musl 两组共用同一个 Dash。两组的测例遍历仍分别由 `/glibc/busybox sh` 和 `/musl/busybox sh` 执行，脚本中调用的 `ping` 等命令也按原路径查找。RISC-V 由监督器启动对应 C 库组的 BusyBox 来执行脚本。这两个接口脚本的首行是 `#!/bin/sh`，实际解释器由启动时安装的 BusyBox `/bin/sh` 提供。原版 LTP 计时函数通过 Dash 得到默认的 300 秒内部限时，初赛监督器独立执行 90 秒单项限时。 [脚本启动入口](../../tests/oscomp/ltp-case.sh)
+   - **适配范围**。LoongArch 的 `ar01.sh`、`nm01.sh`、`file01.sh`、`df01.sh`、`arping01.sh`、`route-redirect.sh`、`if-route-addlarge.sh`、`if-updown.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh` 由 `/boaros-tools/dash` 解释。该文件是交叉静态编译的 Dash 0.5.12，由评测工具分区随内核一起交付。glibc 和 musl 两组共用同一个 Dash。两组的测例遍历仍分别由 `/glibc/busybox sh` 和 `/musl/busybox sh` 执行，脚本中调用的 `ping` 等命令也按原路径查找。RISC-V 由监督器启动对应 C 库组的 BusyBox 来执行脚本。这两个接口脚本的首行是 `#!/bin/sh`，实际解释器由启动时安装的 BusyBox `/bin/sh` 提供。原版 LTP 计时函数通过 Dash 得到默认的 300 秒内部限时，初赛监督器独立执行 90 秒单项限时。 [脚本启动入口](../../tests/oscomp/ltp-case.sh)
    - **`libgcc_s.so.1`**：放入 `/boaros-tools/libgcc_s.so.1` 供动态链接或测试加载补齐展开库依赖。
    - **仍缺且未注入的工具**：测试盘同时缺少 `quotacheck`（影响 `quota_remount_test01`、`quotactl01`/`06`，且内核未配置磁盘配额系统）、`ldd`（影响 `ldd01.sh`）、`cut` 与 `locale`（导致通过 `check_envval` 检查依赖命令存在性的测试直接退出并返回 `TCONF`）。
 4. **共享测试块设备 `$LTP_DEV` 与环境变量**：

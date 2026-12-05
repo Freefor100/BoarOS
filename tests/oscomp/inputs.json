@@ -69,6 +69,26 @@
     "archive": "third_party/sources/dash-0.5.12.tar.gz",
     "url": "https://deb.debian.org/debian/pool/main/d/dash/dash_0.5.12.orig.tar.gz"
   },
+  "binutils": {
+    "source": "binutils-2.43.1",
+    "archive": "third_party/sources/binutils-2.43.1.tar.xz",
+    "url": "https://ftp.gnu.org/gnu/binutils/binutils-2.43.1.tar.xz"
+  },
+  "file": {
+    "source": "file-5.45",
+    "archive": "third_party/sources/file-5.45.tar.gz",
+    "url": "https://astron.com/pub/file/file-5.45.tar.gz"
+  },
+  "gawk": {
+    "source": "gawk-5.3.1",
+    "archive": "third_party/sources/gawk-5.3.1.tar.xz",
+    "url": "https://ftp.gnu.org/gnu/gawk/gawk-5.3.1.tar.xz"
+  },
+  "shadow": {
+    "source": "shadow-4.16.0",
+    "archive": "third_party/sources/shadow-4.16.0.tar.xz",
+    "url": "https://github.com/shadow-maint/shadow/releases/download/4.16.0/shadow-4.16.0.tar.xz"
+  },
   "architectures": {
     "riscv": {
       "elf_machine": 243,
