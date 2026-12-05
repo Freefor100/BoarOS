@@ -118,7 +118,7 @@ sequenceDiagram
 
 | 设备模块 | 接入形态 | 队列配置 | 详细文档 |
 | :--- | :--- | :--- | :--- |
-| **VirtIO 块设备** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 单队列（最多 64 描述符、8 请求槽），支持散列-聚集（SG）与分阶段写入 | [VirtIO 块设备与通用块层](riscv-virtio-block.md) |
+| **VirtIO 块设备** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 单队列最多 64 个描述符。4 KiB 基页最多 8 个在途请求，16 KiB 基页最多 16 个。支持散列-聚集（SG）与分阶段写入。 | [VirtIO 块设备与通用块层](riscv-virtio-block.md) |
 | **VirtIO 网卡** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 双队列（RX/TX 各 32 描述符、64 槽池），支持间接表零拷贝发送与接收借用 | [VirtIO 网卡与以太网数据路径](riscv-virtio-net.md) |
 | **VirtIO 随机数** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 单队列（1 描述符、64 字节数据区），独立内核线程周期性为熵池补种 | [VirtIO 硬件随机数与熵源初始化](riscv-virtio-rng.md) |
 

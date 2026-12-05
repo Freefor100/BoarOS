@@ -324,7 +324,13 @@ int kernel_socket_set_bound_device(struct kernel_socket *, const char *name);
 int kernel_socket_get_bound_device(struct kernel_socket *, char name[16], uint32_t *length);
 /* address is network order; index zero selects by address or clears selection. */
 int kernel_socket_ipv4_router_alert(struct kernel_socket *, int enable);
-int kernel_socket_ipv4_source_filter(struct kernel_socket *, uint32_t group, uint32_t address,
+struct kernel_ipv4_filter_address {
+    uint16_t family, port;
+    uint32_t address;
+    uint8_t padding[120];
+};
+int kernel_socket_ipv4_source_filter(struct kernel_socket *, uint32_t group, uint32_t interface,
+    bool indexed,
     uint32_t mode, uint32_t count, struct kernel_mm *, uint64_t user);
 int kernel_socket_ipv4_membership(struct kernel_socket *, uint32_t group, uint32_t address,
     uint32_t index, int remove);

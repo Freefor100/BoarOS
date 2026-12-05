@@ -34,5 +34,7 @@ unsigned kernel_netns_interface_find_key(const char *, size_t);
 unsigned kernel_netns_interface_next_key(unsigned key, char name[16]);
 int kernel_netns_interface_metadata(unsigned key, unsigned *mtu, uint8_t mac[6]);
 int kernel_netns_igmp_control(enum kernel_igmp_control, unsigned key, int write, unsigned *value);
+unsigned kernel_socket_buffer_max(int sending);
+int kernel_set_socket_buffer_max(int sending,unsigned value);
 
 #endif

@@ -4,7 +4,7 @@
 
 兼容机制（第二硬盘布局、环境初始化、`case` 监督器与正式评测脚本）的架构说明见 [OSComp 兼容层说明](../modules/oscomp-compat.md)。
 
-- **按评测组快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-标签差异) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例问题](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（155 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明)
+- **按评测组快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-标签差异) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例问题](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（158 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明)
 
 ---
 
@@ -40,7 +40,7 @@
 | `ltp` | 匹配 `RUN LTP CASE <name>`、`Summary:` 与 `FAIL LTP CASE <name> : <ret>` | **结束标记 `FAIL LTP CASE <name> : <ret>` 触发该项结算（缺少结束标记时结果表不录入该项），分值取自前面 `Summary:` 中的 `passed`，退出码 `<ret>` 不参与算分**；原始分上限 `10000`，按对数公式换算 | [ltp-case.sh](../../tests/oscomp/ltp-case.sh)、[ltp-hook.sh](../../tests/oscomp/ltp-hook.sh)、[ltp-device.sh](../../tests/oscomp/ltp-device.sh)、[ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) |
 | `buildstorm` / `cagent` | `final-2026` 独立阶段镜像 | `BuildStorm` 按工具链/编译通过与耗时评分；`CAgent` 按 10 题基分与提前完成奖励评分 | [final-2026-init.sh](../../tests/oscomp/final-2026-init.sh) 与 [final.py](../../tests/oscomp/final.py) |
 
-关于 LTP（Linux 测试项目，Linux Test Project）的最终对数映射规则（见 [LTP_SCORING.md](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/LTP_SCORING.md)）：原始通过总数经 `min(raw, 10000)` 截断后，按 `500 * log10(1 + 9 * raw / 10000)` 换算为赛道得分。这也解释了为什么**没有 `Summary:` 输出**或**耗费超过 60 秒却仅产生 1~2 点原始分**的测例需要从运行序列中跳过，从而将单核有限时间预算集中在有效计分项上。
+关于 LTP（Linux 测试项目，Linux Test Project）的最终对数映射规则（见 [LTP_SCORING.md](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/LTP_SCORING.md)）：原始通过总数经 `min(raw, 10000)` 截断后，按 `500 * log10(1 + 9 * raw / 10000)` 换算为赛道得分。这也解释了为什么**没有 `Summary:` 输出**或**耗时较长而仅产生 1～2 点原始分**的测例需要从运行序列中跳过，从而将单核有限时间预算集中在有效计分项上。
 
 ### 1.3 `iperf` 官方六项测试命令与流量路径
 
@@ -300,7 +300,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 3. **LoongArch 的脚本解释器与通用缺失工具**：
    - **Shell 怎样运行测例**。初赛测试盘使用 BusyBox 提供 `/bin/sh` 以及 `ip`、`sysctl` 等命令。BusyBox 在同一个可执行文件中提供这些工具，执行 `busybox sh` 时启动 Shell，执行 `busybox ip` 时运行网络配置工具。LoongArch 测试盘的 Shell 是 BusyBox 的 `hush`。
    - **为什么会立刻报超时**。Linux 测试项目（Linux Test Project，LTP）的 `tst_test.sh` 先把默认限时 300 秒存入局部变量 `sec`，然后调用 `_tst_multiply_timeout sec`。参数 `sec` 是变量名。函数里的 `eval "local timeout=\$$1"` 展开为 `local timeout=$sec`，应当从调用它的函数中读到 300，再按 `LTP_TIMEOUT_MUL` 计算限时并写回 `sec`。LoongArch 测试盘的 `hush` 执行这段代码时，`timeout` 为空，后续日志显示限时为 `0h 0m 0s`。LTP 的计时辅助程序收到 `0` 秒就会立即尝试向测例进程组发送终止信号 `SIGTERM`。
-   - **适配范围**。LoongArch 的 `df01.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh` 由 `/boaros-tools/dash`（Dash 0.5.12）解释。原版 LTP 计时函数在默认配置下仍得到 300 秒，初赛对单个测例设置的 90 秒外层监督上限也继续生效。 [脚本启动入口](../../tests/oscomp/ltp-case.sh)
+   - **适配范围**。LoongArch 的 `df01.sh`、`arping01.sh`、`route-redirect.sh`、`if-route-addlarge.sh`、`if-updown.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh` 由 `/boaros-tools/dash` 解释。该文件是交叉静态编译的 Dash 0.5.12，由评测工具分区随内核一起交付。glibc 和 musl 两组共用同一个 Dash。两组的测例遍历仍分别由 `/glibc/busybox sh` 和 `/musl/busybox sh` 执行，脚本中调用的 `ping` 等命令也按原路径查找。RISC-V 由监督器启动对应 C 库组的 BusyBox 来执行脚本。这两个接口脚本的首行是 `#!/bin/sh`，实际解释器由启动时安装的 BusyBox `/bin/sh` 提供。原版 LTP 计时函数通过 Dash 得到默认的 300 秒内部限时，初赛监督器独立执行 90 秒单项限时。 [脚本启动入口](../../tests/oscomp/ltp-case.sh)
    - **`libgcc_s.so.1`**：放入 `/boaros-tools/libgcc_s.so.1` 供动态链接或测试加载补齐展开库依赖。
    - **仍缺且未注入的工具**：测试盘同时缺少 `quotacheck`（影响 `quota_remount_test01`、`quotactl01`/`06`，且内核未配置磁盘配额系统）、`ldd`（影响 `ldd01.sh`）、`cut` 与 `locale`（导致通过 `check_envval` 检查依赖命令存在性的测试直接退出并返回 `TCONF`）。
 4. **共享测试块设备 `$LTP_DEV` 与环境变量**：
@@ -321,12 +321,12 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 由于判分脚本 [judge_ltp-glibc.py](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py) 与 `judge_ltp-musl.py` 在匹配到 `FAIL LTP CASE <name> : <ret>` 后仅按前面 `Summary:` 中的 `passed` 数值结算得分，[ltp-case.sh](../../tests/oscomp/ltp-case.sh) 在启动前对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) **按名单跳过**一批确定不产出有效得分或会阻塞队列的测例（包括旧 ABI 失效项、无 `Summary:` 的耗时旧框架/基准项、必须由父控方介入否则卡死的项以及低性价比超时项；前文提及的 `mremap05`、`tst_cgctl` 等快速退出且不阻塞队列的旧框架与辅件项未列入该名单，仍会正常执行并计 `0` 分）。
 
-当前 `ltp-skips.tsv` 共记录 **155** 项跳过条目。下表按原因归类。
+当前 `ltp-skips.tsv` 共记录 **158** 项跳过条目。下表按原因归类。
 
 | 问题大类 | `ltp-skips.tsv` 原因标识（`reason`） | 项数 | 核心原因说明 |
 | :--- | :--- | ---: | :--- |
 | **旧 ABI（64 项）** | `architecture-no-legacy-16bit-id-syscall` | 64 | RV64/LA64 原生无 16 位 `uid`/`gid` 系统调用，调用触发 `ENOSYS` 返回 `TCONF` 不加分（保留调用 libc 接口的 `getegid02_16`） |
-| **无 `Summary:` 输出（33 项）** | `evaluation-no-score-without-summary` | 26 | 采用老式 `tst_resm`/`tst_exit` 或仅输出旧格式日志、无 `Summary:` 的耗时或辅助项（实际表内包含 `proc01`、`openfile`、`mknod07`、`recvfrom01`、`linkat02`、`fcntl14`、`fcntl14_64`、`ftest01`/`03`/`04`/`05`/`07`/`08`、`epoll-ltp`、`semop05`、`umount2_01`、`nptl01`、`open12`、`rename11`/`14`/`renameat01`、`sendmsg02`、`inode02`、`kill02`、`lchown03`、`mknodat02`） |
+| **无 `Summary:` 输出（35 项）** | `evaluation-no-score-without-summary` | 28 | 采用老式 `tst_resm`/`tst_exit` 或仅输出旧格式日志、无 `Summary:` 的耗时或辅助项（实际表内包含 `mc_member.sh`、`mmstress`、`proc01`、`openfile`、`mknod07`、`recvfrom01`、`linkat02`、`fcntl14`、`fcntl14_64`、`ftest01`/`03`/`04`/`05`/`07`/`08`、`epoll-ltp`、`semop05`、`umount2_01`、`nptl01`、`open12`、`rename11`/`14`/`renameat01`、`sendmsg02`、`inode02`、`kill02`、`lchown03`、`mknodat02`） |
 | | `published-float-no-score` | 5 | `float_*` 浮点测试仅打印旧结果汇总，无 `Summary:` 且包含超长循环 |
 | | `evaluation-benchmark-without-score` | 2 | 基准对比程序（如 `ebizzy` 等），不输出 LTP `Summary:` |
 | **缺少控制器/标准输入/阻塞挂死（36 项）** | `unbounded-racer-worker-requires-controller` | 9 | `fs_racer` 并发竞争工作子程序，缺少主控脚本终止指令会无限运行 |
@@ -336,10 +336,18 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | | `iogen-structured-stdin-required`（1）、`upstream-pipeline-stdin-required`（1）、`pipeline-stdin-and-EOF-required`（1）、`evaluation-unbounded-stress-without-summary`（1） | 4 | 必须从管道读取结构化请求与文件结束符（`EOF`）才能完成，或属于无 `Summary:` 的无上限压测 |
 | **纯数据/构建缺失（2 项）** | `scheduler-input-data-not-executable` | 1 | `sched_datafile` 系 1.2 MB 纯字符数据，非可执行文件 |
 | | `published-without-libaio` | 1 | 发布盘未链接 `libaio`，导致测试直接退出且无 `Summary:` |
-| **耗时较长的低分项（17 项）** | `evaluation-time-budget-low-score`（16）、`evaluation-time-budget`（1） | 17 | 根据单核初赛执行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及得 1 原始分的 `dio_read`。 |
+| **执行时间预算（18 项）** | `evaluation-time-budget-low-score`（17）、`evaluation-time-budget`（1） | 18 | 根据单核初赛执行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及各得 1 原始分的 `dio_read` 和 `mcast-pktfld02.sh`。 |
 | **交换空间激活（3 项）** | `kernel-no-swap-backend` | 3 | 两架构发布盘中的 `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的 `swapon(path, flags)`。交换空间后端接入后可恢复这三项。 |
 
-其余 LTP 测例各有 **90 秒**的监督上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。降低单项上限可以让后续测例更早开始，同时会提前终止需要 90 秒以上才能完成的测例。 [单测例监督器](../../tests/oscomp/case.c)
+| 测例 | 工作内容、报告和初赛处理 |
+| :--- | :--- |
+| `if-updown.sh` | 将接口关闭后重新开启 100 次，每 5 次执行 `ping -I <接口名> -c 500 -s 56 -i 0.01 <对端地址>`。每次发送 500 个带 56 字节数据的回显请求，相邻请求间隔 10 毫秒。20 场检查的发包间隔合计约 99.8 秒，已经超过单项 90 秒上限。收到终止信号后，脚本可以在清理时打印部分摘要，判分器据此计入已经通过的检查。初赛执行此项，并计入超时前已通过的检查。 |
+| `if-route-addlarge.sh` | 逐条加入 100 条路由，每加入 5 条检查一次连通性，期间运行后台传输控制协议（Transmission Control Protocol，TCP）流量。和 `if-updown.sh` 一样，20 场检查的发包间隔就超过单项上限。脚本收到终止信号后可以打印已完成检查的摘要。初赛执行此项。LoongArch 的两个 C 库组均使用工具分区中的 Dash 解释脚本。 |
+| `mc_member.sh` | 检查接收进程退出后的组播成员状态。每轮针对 20 个组播地址各启动两个辅助进程，启动后各等待 5 秒，轮末再等待 60 秒。默认两轮的显式等待共需 520 秒。脚本的旧版 `tst_exit` 清理后直接退出，判分器读取的 `Summary:` 缺失，原始分为 0。正式初赛跳过此项。 |
+| `mmstress` | 对并发缺页、内存映射及进程创建和退出执行六项压力检查。`tst_resm(TPASS, ...)` 逐项报告通过，最后调用旧版 `tst_exit()`，没有判分器读取的 `Summary:`。六项全部通过且进程以 0 退出时，原始分仍为 0。正式初赛跳过此项。 |
+| `mcast-pktfld02.sh` | 逐个为 20 个组播组准备接收套接字和后台发送进程。每个发送进程运行 10 秒，脚本启动完最后一组后再等待 10 秒，然后清理。发送阶段有重叠，整项还包括接口配置、端口查询和进程启动。通过时输出 `Summary:` 和 `passed 1`。初赛跳过此项，把约半分钟留给后续测例。 |
+
+监督器对每个实际启动的 LTP 测例设置 **90 秒**上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。两个接口脚本共用 Linux 测试项目的 Shell 框架。框架收到 `SIGTERM` 后记录一项 `broken`，执行清理并打印 `Summary:`。判分器收到测例结束标记后，按已输出的 `passed` 数量结算。脚本须在宽限期内完成摘要输出。 [单测例监督器](../../tests/oscomp/case.c)
 
 ---
 

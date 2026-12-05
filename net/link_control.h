@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct kernel_net_namespace;
+struct kernel_heap;
 
 /* Name selects an existing link when index is zero. new_name applies at
  * creation and on rename, including after a namespace move. */
@@ -29,7 +30,7 @@ struct kernel_ipv4_route_update {
     uint8_t prefix, scope, protocol;
 };
 
-#define KERNEL_IPV4_ROUTE_MAX 16U
+#define KERNEL_IPV4_ROUTE_MAX 128U
 
 int kernel_veth_create(struct kernel_net_namespace *,
     const struct kernel_link_update *local, const struct kernel_link_update *peer);
@@ -38,6 +39,6 @@ int kernel_net_link_delete(struct kernel_net_namespace *, const struct kernel_li
 int kernel_net_ipv4_address_change(struct kernel_net_namespace *,
     const struct kernel_ipv4_address_update *, unsigned nl_flags, int add);
 int kernel_net_ipv4_route_change(struct kernel_net_namespace *,
-    const struct kernel_ipv4_route_update *, unsigned nl_flags, int add);
+    const struct kernel_ipv4_route_update *, unsigned nl_flags, int add,struct kernel_heap *);
 
 #endif

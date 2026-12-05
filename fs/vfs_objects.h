@@ -418,7 +418,8 @@ struct kernel_vfs_backend {
     /* Each loading page and its backing loan belong to this batch until
      * completion. All nodes share the same filesystem instance. */
     void (*pread_independent)(struct kernel_vfs_node *const *, struct file_read_span *,
-        struct kernel_file_mapping_state *const *, unsigned, struct file_read_workspace *);
+        struct kernel_file_mapping_state *const *, unsigned, struct file_read_workspace *,
+        const struct file_read_completion *);
     void (*memory_written)(struct kernel_vfs_node *node, uint64_t end);
     int (*writeback)(struct kernel_vfs_node *node,
         struct file_write_span *spans, size_t count, struct file_writeback_wait *);

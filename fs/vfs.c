@@ -7918,6 +7918,7 @@ int kernel_vfs_mount_statfs(struct kernel_vfs_mount *mount,
     if (!result) {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         stat->flags=(stat->flags & ~UINT64_C(1)) | (kernel_vfs_mount_is_readonly(mount) ? 1U : 0U);
+        stat->flags|=VFS_ST_VALID;
         if (mount->nosuid) stat->flags |= 2U;
         if (mount->nodev) stat->flags |= 4U;
         if (mount->noexec) stat->flags |= 8U;

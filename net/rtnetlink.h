@@ -261,7 +261,7 @@ static int route_address_control(struct kernel_net_namespace *ns,
     return kernel_net_ipv4_address_change(ns,&u,h->flags,h->type==ROUTE_NEWADDR);
 }
 
-static int route_route_control(struct kernel_net_namespace *ns,
+static int route_route_control(struct kernel_net_namespace *ns,struct kernel_heap *heap,
     const struct route_header *h,const unsigned char *payload,size_t size)
 {
     if(size<12)return -KERNEL_EINVAL;
@@ -291,17 +291,17 @@ static int route_route_control(struct kernel_net_namespace *ns,
     if(status)return status;
     if(table && table!=254)return -KERNEL_EOPNOTSUPP;
     if(u.index>INT32_MAX || (add && !u.index && !u.gateway))return -KERNEL_EINVAL;
-    return kernel_net_ipv4_route_change(ns,&u,h->flags,add);
+    return kernel_net_ipv4_route_change(ns,&u,h->flags,add,heap);
 }
 
-static int route_control(struct kernel_net_namespace *ns,struct kernel_task *caller,int opener_admin,
+static int route_control(struct kernel_net_namespace *ns,struct kernel_task *caller,struct kernel_heap *heap,int opener_admin,
     const struct route_header *h,const unsigned char *payload,size_t size)
 {
     if(!opener_admin || !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN))
         return -KERNEL_EPERM;
     if(h->type<=ROUTE_SETLINK)return route_link_control(ns,caller,h,payload,size);
     if(h->type<=ROUTE_DELADDR)return route_address_control(ns,h,payload,size);
-    return route_route_control(ns,h,payload,size);
+    return route_route_control(ns,heap,h,payload,size);
 }
 static int route_link(struct route_output *out,const struct route_header *request,
     const struct kernel_socket_interface *s,int dump)
@@ -634,8 +634,14 @@ static int route_request(struct route_output *out,const struct route_header *h,
     if(dump)return route_message(out,3,2,h->sequence,(int32_t[]){0},4)?0:-KERNEL_ENOBUFS;
     return (h->flags&4)?route_error(out,h,payload,size,0):0;
 }
+static bool route_is_control(uint16_t type)
+{
+    return type==ROUTE_NEWLINK || type==ROUTE_DELLINK || type==ROUTE_SETLINK ||
+        type==ROUTE_NEWADDR || type==ROUTE_DELADDR || type==ROUTE_NEWROUTE || type==ROUTE_DELROUTE;
+}
+
 static int route_encode(struct route_output *out,const void *data,size_t size,
-    struct kernel_net_namespace *ns,struct kernel_task *caller,int opener_admin,
+    struct kernel_net_namespace *ns,struct kernel_task *caller,struct kernel_heap *heap,int opener_admin,
     struct route_workspace *workspace)
 {
     size_t offset=0;
@@ -646,11 +652,9 @@ static int route_encode(struct route_output *out,const void *data,size_t size,
         const unsigned char *payload=(const unsigned char *)data+offset+sizeof(h);
         size_t length=h.length-sizeof(h);
         if(h.flags&ROUTE_F_REQUEST) {
-            int control=(h.type==ROUTE_NEWLINK || h.type==ROUTE_DELLINK || h.type==ROUTE_SETLINK ||
-                h.type==ROUTE_NEWADDR || h.type==ROUTE_DELADDR || h.type==ROUTE_NEWROUTE || h.type==ROUTE_DELROUTE);
             int error;
-            if(control) {
-                error=route_control(ns,caller,opener_admin,&h,payload,length);
+            if(route_is_control(h.type)) {
+                error=route_control(ns,caller,heap,opener_admin,&h,payload,length);
                 if(error || (h.flags&ROUTE_F_ACK))error=route_error(out,&h,payload,length,error);
                 snapshot=0;
             } else {

@@ -66,6 +66,8 @@ sendmsg02	testcases/kernel/syscalls/sendmsg/sendmsg02.c	evaluation-no-score-with
 umount2_01	testcases/kernel/syscalls/umount2/umount2_01.c	evaluation-no-score-without-summary
 
 # Published legacy or benchmark output contributes no raw score.
+mc_member.sh	testcases/network/multicast/mc_member/mc_member.sh	evaluation-no-score-without-summary
+mmstress	testcases/kernel/mem/mtest05/mmstress.c	evaluation-no-score-without-summary
 ebizzy	utils/benchmark/ebizzy-0.3/ebizzy.c	evaluation-benchmark-without-score
 epoll-ltp	testcases/kernel/syscalls/epoll/epoll-ltp.c	evaluation-no-score-without-summary
 openfile	testcases/kernel/fs/openfile/openfile.c	evaluation-no-score-without-summary
@@ -102,6 +104,7 @@ dio_read	testcases/kernel/io/ltp-aiodio/dio_read.c	evaluation-time-budget-low-sc
 fallocate04	testcases/kernel/syscalls/fallocate/fallocate04.c	evaluation-time-budget-low-score
 fallocate05	testcases/kernel/syscalls/fallocate/fallocate05.c	evaluation-time-budget-low-score
 fanotify05	testcases/kernel/syscalls/fanotify/fanotify05.c	evaluation-time-budget-low-score
+mcast-pktfld02.sh	testcases/network/stress/multicast/packet-flood/mcast-pktfld02.sh	evaluation-time-budget-low-score
 
 # Swap activation requires a swap backend.
 swapon01	testcases/kernel/syscalls/swapon/swapon01.c	kernel-no-swap-backend

@@ -2,6 +2,7 @@
 #include <kernel/pidfd.h>
 #include <kernel/ptrace.h>
 #include <arch/task.h>
+#include <arch/timer.h>
 #include "private.h"
 #include "../signal_pending.h"
 #include <kernel/posix_timer.h>
@@ -74,6 +75,7 @@ static struct kernel_avl_node *real_timers, *real_timer_first;
 static unsigned real_timer_count;
 static uint64_t real_timer_arm_sequence;
 static uint64_t real_timer_next_ns;
+static uint64_t real_timer_deadline;
 
 static struct kernel_task *real_timer_owner(const struct kernel_avl_node *node)
 {
@@ -86,10 +88,33 @@ static int real_timer_before(const struct kernel_avl_node *a, const struct kerne
         real_timer_owner(a)->real_timer_order < real_timer_owner(b)->real_timer_order);
 }
 
-static void real_timer_publish_locked(void)
+uint64_t signal_real_timer_deadline(void)
+{
+    return __atomic_load_n(&real_timer_deadline,__ATOMIC_ACQUIRE);
+}
+
+void signal_real_timer_reindex_locked(void)
+{
+    uint64_t ticks=0;
+    if (real_timer_first) {
+        enum kernel_time_status status=kernel_time_deadline_from_monotonic(real_timer_first->key,&ticks);
+        if (status==KERNEL_TIME_STATUS_DEADLINE_PASSED) {
+            ticks=arch_time_read()+1U;
+            if (!ticks) ticks=1;
+        }
+        else if (status!=KERNEL_TIME_STATUS_OK) __builtin_trap();
+    }
+    __atomic_store_n(&real_timer_deadline,ticks,__ATOMIC_RELEASE);
+}
+
+static bool real_timer_publish_locked(void)
 {
     uint64_t deadline = real_timer_first ? real_timer_first->key : 0;
+    uint64_t previous=__atomic_load_n(&real_timer_next_ns,__ATOMIC_RELAXED);
+    if (deadline==previous) return false;
+    signal_real_timer_reindex_locked();
     __atomic_store_n(&real_timer_next_ns, deadline, __ATOMIC_RELEASE);
+    return deadline && (!previous || deadline<previous);
 }
 /* PID-derived identities occupy the low generation range. */
 static uint64_t unshared_signal_identity = UINT64_C(1) << 63U;
@@ -199,7 +224,10 @@ static void real_timer_rearm(struct kernel_task *leader)
     deadline = advance > (UINT64_MAX - deadline) / interval ? UINT64_MAX : deadline + advance * interval;
     leader->real_timer_node.key = deadline;
     real_timer_insert(leader);
-    real_timer_publish_locked();
+    if (real_timer_publish_locked()) {
+        kernel_raw_lock_release(&guard);
+        kernel_posix_timer_changed();
+    }
 }
 
 static uint64_t real_timer_snapshot_locked(const struct kernel_task *leader,
@@ -271,7 +299,10 @@ void kernel_signal_timer_set(struct kernel_task *task, uint32_t which,
     leader->real_timer_interval = value ? interval : 0;
     if (value && !stays)
         real_timer_insert(leader);
-    real_timer_publish_locked();
+    if (real_timer_publish_locked()) {
+        kernel_raw_lock_release(&guard);
+        kernel_posix_timer_changed();
+    }
 }
 
 void kernel_signal_timer_adopt(struct kernel_task *task, struct kernel_task *old_leader)
@@ -1820,11 +1851,17 @@ void signal_cpu_timer_notify(struct kernel_task *leader,unsigned fired)
         signal_send_one(leader,26U+i,0,1,128,0,0,0)!=KERNEL_SIGNAL_STATUS_OK)__builtin_trap();
     if((fired&4U)&&signal_send_one(leader,24U,0,1,128,0,0,0)!=KERNEL_SIGNAL_STATUS_OK)__builtin_trap();
 }
-void kernel_signal_timer_expire(void)
+void kernel_signal_timer_expire(uint64_t now_ticks)
 {
     uint64_t earliest = __atomic_load_n(&real_timer_next_ns,__ATOMIC_ACQUIRE);
     if (earliest) {
         uint64_t now=kernel_time_monotonic_ns();
+        uint64_t deadline=signal_real_timer_deadline();
+        if (earliest>now && deadline && (int64_t)(now_ticks-deadline)>=0) {
+            /* A rounded or half-range hardware deadline may precede the target. */
+            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+            signal_real_timer_reindex_locked();
+        }
         while (earliest <= now) {
             SCHEDULER_TASK_BORROW(leader,0);
             {

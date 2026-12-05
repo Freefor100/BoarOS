@@ -45,6 +45,8 @@ if [ "$name" = df01.sh ]; then
     fi
 fi
 case "${BOAROS_EVAL_ARCH:-}:$name" in
+    loongarch:arping01.sh|loongarch:route-redirect.sh|\
+    loongarch:if-route-addlarge.sh|loongarch:if-updown.sh|\
     loongarch:mcast-group-multiple-socket.sh|loongarch:mcast-group-same-group.sh)
         # LTP 的计时函数通过变量名读取调用者的局部变量。
         exec "$runner" -i "$limit" /boaros-tools/dash "$file"

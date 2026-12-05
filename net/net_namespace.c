@@ -39,7 +39,9 @@ struct kernel_net_namespace {
     struct kernel_namespace base;
     struct kernel_net_namespace *next;
     struct netif loop;
-    struct kernel_ipv4_route_update routes[KERNEL_IPV4_ROUTE_MAX];
+    struct kernel_ipv4_route_update inline_routes[16];
+    struct kernel_ipv4_route_update *routes;
+    struct kernel_heap *route_heap;
     struct ipv4_route_cache_entry route_cache[IPV4_ROUTE_CACHE_SIZE];
     unsigned route_count;
     unsigned igmp_memberships, igmp_sources, igmp_version;
@@ -59,9 +61,23 @@ struct veth_end {
 
 static struct kernel_net_namespace initial={
     .base={.references=1,.type=KERNEL_NS_NET,.id=KERNEL_NS_INITIAL_NET_ID},
+    .routes=initial.inline_routes,
     .igmp_memberships=20,.igmp_sources=10
 };
 static struct kernel_net_namespace *net_namespaces;
+static unsigned socket_buffer_max[2]={4U<<20,4U<<20};
+
+unsigned kernel_socket_buffer_max(int sending)
+{
+    return __atomic_load_n(&socket_buffer_max[!!sending],__ATOMIC_RELAXED);
+}
+
+int kernel_set_socket_buffer_max(int sending,unsigned value)
+{
+    if (value<(sending?4608U:2304U) || value>INT32_MAX) return -KERNEL_EINVAL;
+    __atomic_store_n(&socket_buffer_max[!!sending],value,__ATOMIC_RELAXED);
+    return 0;
+}
 static struct veth_end *veth_ready;
 static struct veth_end **veth_ready_tail=&veth_ready;
 
@@ -283,6 +299,11 @@ static void routes_publish(struct kernel_net_namespace *ns)
     for(struct netif *n=netif_list;n;n=n->next)
         if(n->boaros_netns==tag)n->boaros_route_namespace=ns->route_count ? ns : NULL;
     boaros_lwip_ipv4_path_changed();
+    if (!ns->route_count && ns->route_heap) {
+        kernel_heap_release(ns->route_heap,ns->routes);
+        ns->routes=ns->inline_routes;
+        ns->route_heap=NULL;
+    }
 }
 static void routes_remove_interface(struct netif *n)
 {
@@ -356,6 +377,7 @@ int kernel_netns_create(struct kernel_heap *heap,struct kernel_net_namespace **o
     boaros_lwip_object_bind_heap(heap);
     kernel_socket_network_initialize();
     kernel_namespace_init(&ns->base,KERNEL_NS_NET,heap,destroy_namespace);
+    ns->routes=ns->inline_routes;
     ns->loop.boaros_netns=ns->base.id;
     ns->igmp_memberships=20;
     ns->igmp_sources=10;
@@ -744,7 +766,7 @@ size_t kernel_netns_routes_locked(const struct kernel_net_namespace *ns,
 }
 
 int kernel_net_ipv4_route_change(struct kernel_net_namespace *ns,
-    const struct kernel_ipv4_route_update *a,unsigned flags,int add)
+    const struct kernel_ipv4_route_update *a,unsigned flags,int add,struct kernel_heap *heap)
 {
     if(a->prefix>32 || (a->destination & ~network_mask(a->prefix)))return -KERNEL_EINVAL;
     struct kernel_socket_protocol_scope scope;
@@ -781,6 +803,17 @@ int kernel_net_ipv4_route_change(struct kernel_net_namespace *ns,
             error=-KERNEL_ENETUNREACH;
         else {
             updated.index=kernel_netns_interface_index(n);
+            if (found<0 && ns->routes==ns->inline_routes &&
+                ns->route_count==sizeof(ns->inline_routes)/sizeof(ns->inline_routes[0])) {
+                struct kernel_ipv4_route_update *routes;
+                if (kernel_heap_allocate_nosleep(heap,KERNEL_IPV4_ROUTE_MAX*sizeof(*routes),(void **)&routes)) {
+                    kernel_socket_protocol_leave(&scope);
+                    return -KERNEL_ENOMEM;
+                }
+                memcpy(routes,ns->inline_routes,sizeof(ns->inline_routes));
+                ns->routes=routes;
+                ns->route_heap=heap;
+            }
             if(found<0)found=(int)ns->route_count++;
             ns->routes[found]=updated;
         }

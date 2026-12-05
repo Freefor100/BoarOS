@@ -1092,6 +1092,7 @@ static int interface_ioctl_command(uint32_t command)
     case 0x8922: /* SIOCSIFMTU */
     case 0x8927: /* SIOCGIFHWADDR */
     case 0x8933: /* SIOCGIFINDEX */
+    case 0x8942: /* SIOCGIFTXQLEN */
         return 1;
     default:
         return 0;
@@ -1264,6 +1265,10 @@ static int64_t interface_request_ioctl(const struct kernel_net_namespace *ns,str
         break;
     case 0x8933:
         interface.data.value = (int32_t)snapshot.index;
+        break;
+    case 0x8942:
+        /* As in RTM_GETLINK, the interface submits directly to the driver. */
+        interface.data.value = 0;
         break;
     default:
         return -KERNEL_ENOTTY;

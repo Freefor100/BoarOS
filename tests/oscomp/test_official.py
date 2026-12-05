@@ -150,6 +150,8 @@ class OfficialFlowTests(unittest.TestCase):
             'ebizzy': 'evaluation-benchmark-without-score',
             'epoll-ltp': 'evaluation-no-score-without-summary',
             'openfile': 'evaluation-no-score-without-summary',
+            'mc_member.sh': 'evaluation-no-score-without-summary',
+            'mmstress': 'evaluation-no-score-without-summary',
             'hackbench': 'evaluation-benchmark-without-score',
             'semop05': 'evaluation-no-score-without-summary',
             'linkat02': 'evaluation-no-score-without-summary',
@@ -165,6 +167,7 @@ class OfficialFlowTests(unittest.TestCase):
             'fallocate04': 'evaluation-time-budget-low-score',
             'fallocate05': 'evaluation-time-budget-low-score',
             'fanotify05': 'evaluation-time-budget-low-score',
+            'mcast-pktfld02.sh': 'evaluation-time-budget-low-score',
             'swapon01': 'kernel-no-swap-backend',
             'swapon02': 'kernel-no-swap-backend',
             'swapon03': 'kernel-no-swap-backend',
@@ -183,6 +186,25 @@ class OfficialFlowTests(unittest.TestCase):
                     self.assertEqual(result.stdout, '')
                     self.assertIn('BOAROS-CASE SKIP', result.stderr)
                     self.assertIn('reason=' + reason + ' ', result.stderr)
+
+    def test_interface_scripts_use_dash_on_loongarch(self):
+        runner = Path(self.temp.name) / 'record-shell-arguments'
+        runner.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        runner.chmod(0o755)
+        for arch in ('riscv', 'loongarch'):
+            for libc in ('glibc', 'musl'):
+                for name in ('if-route-addlarge.sh', 'if-updown.sh'):
+                    with self.subTest(arch=arch, libc=libc, name=name):
+                        shell = f'/{libc}/busybox'
+                        script = f'/{libc}/ltp/testcases/bin/{name}'
+                        result = subprocess.run(['sh', str(HERE / 'ltp-case.sh'), str(runner),
+                            str(HERE / 'ltp-skips.tsv'), '90', shell, script],
+                            env=dict(os.environ, BOAROS_EVAL_ARCH=arch),
+                            capture_output=True, text=True, timeout=5)
+                        expected = ['-i', '90', '/boaros-tools/dash', script] if arch == 'loongarch' else [
+                            '90', shell, script]
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_unlisted_case_keeps_native_exit_and_output(self):
         for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02', 'swapoff01', 'swapoff02', 'execveat03'):
