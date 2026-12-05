@@ -180,12 +180,38 @@ static void uid_put(struct key_uid *account)
     kernel_heap_release(account->heap, account);
 }
 
+static unsigned quota_limit(uint32_t uid, enum kernel_key_quota regular,
+    enum kernel_key_quota root)
+{
+    return key_quota_limits[uid ? regular : root];
+}
+
+size_t kernel_keys_user_stats_from(uint64_t first_uid, struct kernel_key_user_stats *rows,
+    size_t capacity)
+{
+    KERNEL_LOCK_SCOPE(guard);
+    lock_keys(&guard);
+    struct kernel_avl_node *node = first_uid ? kernel_avl_after(quotas, first_uid - 1) :
+                                             kernel_avl_first(quotas);
+    size_t count = 0;
+    while (node && count < capacity) {
+        const struct key_uid *account = CONTAINER(node, struct key_uid, uid);
+        uint32_t uid = (uint32_t)node->key;
+        rows[count++] = (struct kernel_key_user_stats){
+            .uid = uid, .references = account->refs, .keys = account->count, .bytes = account->bytes,
+            .max_keys = quota_limit(uid, KERNEL_KEY_QUOTA_MAXKEYS, KERNEL_KEY_QUOTA_ROOT_MAXKEYS),
+            .max_bytes = quota_limit(uid, KERNEL_KEY_QUOTA_MAXBYTES, KERNEL_KEY_QUOTA_ROOT_MAXBYTES),
+        };
+        node = kernel_avl_after(quotas, uid);
+    }
+    return count;
+}
+
 static int quota_check(const struct key_uid *account, size_t added, unsigned count)
 {
-    unsigned max_keys = key_quota_limits[account->uid.key ? KERNEL_KEY_QUOTA_MAXKEYS :
-        KERNEL_KEY_QUOTA_ROOT_MAXKEYS];
-    size_t max_bytes = key_quota_limits[account->uid.key ? KERNEL_KEY_QUOTA_MAXBYTES :
-        KERNEL_KEY_QUOTA_ROOT_MAXBYTES];
+    uint32_t uid = (uint32_t)account->uid.key;
+    unsigned max_keys = quota_limit(uid, KERNEL_KEY_QUOTA_MAXKEYS, KERNEL_KEY_QUOTA_ROOT_MAXKEYS);
+    size_t max_bytes = quota_limit(uid, KERNEL_KEY_QUOTA_MAXBYTES, KERNEL_KEY_QUOTA_ROOT_MAXBYTES);
     if ((count && account->count >= max_keys) || added > max_bytes ||
         account->bytes > max_bytes - added)
         return -KERNEL_EDQUOT;

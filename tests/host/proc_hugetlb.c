@@ -28,6 +28,8 @@ int kernel_proc_timerslack(kernel_pid_t p, uint64_t i, uint64_t *v, int w)
 { (void)p; (void)i; (void)v; (void)w; abort(); }
 unsigned kernel_keys_quota_get(enum kernel_key_quota q) { (void)q; abort(); }
 int kernel_keys_quota_set(enum kernel_key_quota q, unsigned v) { (void)q; (void)v; abort(); }
+size_t kernel_keys_user_stats_from(uint64_t first, struct kernel_key_user_stats *rows, size_t count)
+{ (void)first; (void)rows; (void)count; abort(); }
 uint64_t kernel_aio_quota(int maximum) { (void)maximum; abort(); }
 void kernel_aio_set_max(uint64_t maximum) { (void)maximum; abort(); }
 unsigned kernel_vfs_cache_pressure(void) { abort(); }

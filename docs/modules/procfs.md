@@ -22,6 +22,7 @@
 | `/proc/sys/kernel/*` | 控制文件（`0644`；`pid_max` 为 `0444`） | `sched_rt_period_us`、`sched_rt_runtime_us`、`sched_rr_timeslice_ms`、`pid_max`、`unprivileged_bpf_disabled`、`hostname`、`domainname` |
 | `/proc/sys/kernel/{shmmax,shmall,shmmni}` | 控制文件（`0644`） | 当前进程间通信命名空间的 System V 共享内存单段字节数、总基础页面数与段数上限。打开的文件描述符保留原配置，命名空间销毁后访问返回 `ENOENT`。 |
 | `/proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes}` | 控制文件（`0644`） | 按真实用户标识执行的密钥数量和计费字节上限，分别配置普通用户和用户标识为 0 的账户。 |
+| `/proc/key-users` | 只读快照（`0444`） | 按用户标识列出账户引用数、密钥总数与已实例化数、计入额度的密钥数和字节数及各自上限。数据分批从密钥服务的额度账本复制，格式化在锁外完成。 |
 | `/proc/sys/vm/*` | 控制文件（`0644`；`drop_caches` 为 `0200`） | `nr_hugepages`、`drop_caches`（1 回收干净页缓存、2 回收目录项与后端元数据、3 两者皆回收）、`vfs_cache_pressure`（默认 100，设为 0 停用自动元数据回收） |
 | `/proc/sys/fs/*` | 控制文件（`aio-nr` `0444`、`aio-max-nr` `0644`） | 异步 I/O 全局在途请求计数与上限控制 |
 | `/proc/<pid>/*` | 进程目录与子项 | `stat`（前 41 个标准字段）、`status`、`comm`、`maps`、`io`、`pagemap`、`mounts`、`mountinfo`、`cgroup`、`coredump_filter`、对象链接 `exe`/`cwd`/`root`、目录 `fd/`、`fdinfo/`、`ns/`、`task/` |

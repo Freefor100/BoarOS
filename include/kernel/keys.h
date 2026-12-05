@@ -1,6 +1,9 @@
 #ifndef BOAROS_KERNEL_KEYS_H
 #define BOAROS_KERNEL_KEYS_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 struct kernel_credentials;
 struct kernel_heap;
 
@@ -14,6 +17,13 @@ enum kernel_key_quota {
 
 unsigned kernel_keys_quota_get(enum kernel_key_quota quota);
 int kernel_keys_quota_set(enum kernel_key_quota quota, unsigned limit);
+
+struct kernel_key_user_stats {
+    size_t bytes;
+    uint32_t uid, references, keys, max_keys, max_bytes;
+};
+
+size_t kernel_keys_user_stats_from(uint64_t first_uid, struct kernel_key_user_stats *, size_t);
 
 #if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
 void kernel_keys_credentials_get(struct kernel_credentials *);
