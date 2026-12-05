@@ -81,7 +81,7 @@ for group in $groups; do
                 # LTP 的 test.sh 必须先于 libc 根目录的同名 Lua 驱动脚本。
                 export PATH=/bin:$LTPROOT/testcases/bin:/$libc:.
                 export BOAROS_CASE_SHELL=/$libc/busybox
-                if ! $BB sh /tmp/boaros-ltp-hook.sh ./ltp_testcode.sh /tmp/boaros-ltp-$libc.sh; then
+                if ! $BB sh /tmp/boaros-ltp-hook.sh ./ltp_testcode.sh /tmp/boaros-ltp-$libc.sh                     /tmp/boaros-ltp-case.sh /tmp/boaros-ltp-skips.tsv; then
                     result=125
                 else
                     /$libc/busybox sh /tmp/boaros-ltp-$libc.sh

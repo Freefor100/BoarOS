@@ -109,18 +109,40 @@ class OfficialFlowTests(unittest.TestCase):
             return  # 已由宿主reaper归还；不存在与zombie都不能继续执行。
         self.assertEqual(state, 'Z')
 
-    def test_hook_changes_only_the_official_execution_line(self):
+    def test_daemonized_descendant_is_reaped_after_success(self):
+        root = Path(self.temp.name)
+        ready = root / 'detached-pid'
+        case = root / 'detached-session'
+        case.write_text("""#!/bin/sh
+setsid sh -c 'echo $$ >"$1"; while :; do sleep 1; done' daemon "$1" &
+while [ ! -s "$1" ]; do sleep 0.01; done
+""")
+        case.chmod(0o755)
+        result = subprocess.run([str(self.binary), '-r', '3', '/bin/sh', str(case), str(ready)],
+                                text=True, capture_output=True, timeout=6)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(ready.exists(), result.stderr)
+        self.assertFalse(Path('/proc', ready.read_text().strip()).exists())
+
+    def test_hook_preserves_case_order_and_report_markers(self):
         original = '#!/bin/bash\nfor file in ltp/testcases/bin/*; do\n    "$file"\n    ret=$?\n    echo "FAIL LTP CASE $(basename "$file") : $ret"\ndone\n'
         source = Path(self.temp.name) / 'official.sh'
         target = Path(self.temp.name) / 'adapted.sh'
         source.write_text(original)
-        subprocess.run(['sh', str(HERE / 'ltp-hook.sh'), str(source), str(target)], check=True)
-        hook = '    sh /tmp/boaros-ltp-case.sh /tmp/boaros-case /tmp/boaros-ltp-skips.tsv "$BOAROS_LTP_CASE_TIMEOUT" "$BOAROS_CASE_SHELL" "$file"'
-        self.assertEqual(target.read_text().replace(hook, '    "$file"'), original)
+        command = ['sh', str(HERE / 'ltp-hook.sh'), str(source), str(target),
+                   str(HERE / 'ltp-case.sh'), str(HERE / 'ltp-skips.tsv')]
+        subprocess.run(command, check=True)
+        generated = target.read_text()
+        hook = '    boaros_ltp_dispatch "$file"'
+        loop = generated[generated.index('for file in ltp/testcases/bin/*; do'):]
+        restored_loop = loop.replace(hook, '    "$file"').replace('${file##*/}', '$(basename "$file")')
+        self.assertEqual(generated.splitlines()[0] + '\n' + restored_loop, original)
+        self.assertIn("boaros_ltp_report_skip", generated)
+        subprocess.run(['sh', '-n', str(target)], check=True)
         for malformed in (original.replace('    "$file"', '    echo "$file"'),
                           original + '    "$file"\n'):
             source.write_text(malformed)
-            result = subprocess.run(['sh', str(HERE / 'ltp-hook.sh'), str(source), str(target)], capture_output=True)
+            result = subprocess.run(command, capture_output=True)
             self.assertEqual(result.returncode, 125)
 
     def test_confirmed_controller_helper_is_skipped_without_success(self):
@@ -192,18 +214,23 @@ class OfficialFlowTests(unittest.TestCase):
         runner = Path(self.temp.name) / 'record-shell-arguments'
         runner.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
         runner.chmod(0o755)
+        allow = Path(self.temp.name) / 'no-skips.tsv'
+        allow.write_text('')
         for arch in ('riscv', 'loongarch'):
             for libc in ('glibc', 'musl'):
-                for name in ('if-route-addlarge.sh', 'if-updown.sh'):
+                for name in ('if-route-addlarge.sh', 'if-updown.sh',
+                             'route-redirect.sh', 'mcast-group-multiple-socket.sh'):
                     with self.subTest(arch=arch, libc=libc, name=name):
                         shell = f'/{libc}/busybox'
                         script = f'/{libc}/ltp/testcases/bin/{name}'
                         result = subprocess.run(['sh', str(HERE / 'ltp-case.sh'), str(runner),
-                            str(HERE / 'ltp-skips.tsv'), '90', shell, script],
+                            str(allow), '90', shell, script],
                             env=dict(os.environ, BOAROS_EVAL_ARCH=arch),
                             capture_output=True, text=True, timeout=5)
                         expected = ['-i', '90', '/boaros-tools/dash', script] if arch == 'loongarch' else [
                             '90', shell, script]
+                        if name in ('route-redirect.sh', 'mcast-group-multiple-socket.sh'):
+                            expected.insert(0, '-r')
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout.splitlines(), expected)
 

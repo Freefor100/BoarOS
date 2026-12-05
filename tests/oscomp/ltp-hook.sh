@@ -1,9 +1,38 @@
 #!/bin/sh
 set -e
-if [ "$#" -ne 2 ]; then exit 125; fi
+if [ "$#" -ne 4 ]; then exit 125; fi
 count=$(grep -c '^[[:space:]]*"\$file"[[:space:]]*$' "$1" || :)
 if [ "$count" != 1 ]; then
     echo 'BOAROS-EVAL LTP script shape changed; refusing to replace the flow' >&2
     exit 125
 fi
-sed 's@^[[:space:]]*"\$file"[[:space:]]*$@    sh /tmp/boaros-ltp-case.sh /tmp/boaros-case /tmp/boaros-ltp-skips.tsv "$BOAROS_LTP_CASE_TIMEOUT" "$BOAROS_CASE_SHELL" "$file"@' "$1" > "$2"
+{
+    sed -n '1p' "$1"
+    sed '1d; /^# Standalone case command$/,$d' "$3"
+    cat <<'DISPATCH'
+boaros_ltp_dispatch()
+{
+    if [ -n "${BOAROS_DIAGNOSTIC_EXCLUDE:-}" ] && boaros_ltp_excluded "$1"; then
+        return 125
+    fi
+    case "${1##*/}" in
+DISPATCH
+    awk -F '\t' '
+        function quote(value) {
+            gsub(/\047/, "\047\\\\\047\047", value)
+            return "\047" value "\047"
+        }
+        NF && $1 !~ /^#/ {
+            printf "        %s) boaros_ltp_report_skip \"$1\" %s %s; return 125 ;;\n",
+                quote($1), quote($2), quote($3)
+        }
+    ' "$4"
+    cat <<'DISPATCH'
+    esac
+    boaros_ltp_run /tmp/boaros-case "$BOAROS_LTP_CASE_TIMEOUT" "$BOAROS_CASE_SHELL" "$1"
+}
+DISPATCH
+    sed -e '1d' \
+        -e 's@^[[:space:]]*"\$file"[[:space:]]*$@    boaros_ltp_dispatch "$file"@' \
+        -e 's@$(basename "\$file")@${file##*/}@g' "$1"
+} >"$2"

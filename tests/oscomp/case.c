@@ -16,6 +16,12 @@
 #define NR_FORK SYS_fork
 #define NR_EXEC SYS_execve
 #define NR_WAIT SYS_wait4
+#define NR_PIDFD_OPEN 434
+#define NR_PPOLL SYS_ppoll
+#define NR_PRCTL SYS_prctl
+#define NR_OPENAT SYS_openat
+#define NR_GETDENTS SYS_getdents64
+#define NR_PIDFD_SIGNAL 424
 #define NR_KILL SYS_kill
 #define NR_EXIT SYS_exit_group
 #define NR_SOCKET SYS_socket
@@ -34,6 +40,12 @@
 #define NR_FORK 220
 #define NR_EXEC 221
 #define NR_WAIT 260
+#define NR_PIDFD_OPEN 434
+#define NR_PPOLL 73
+#define NR_PRCTL 167
+#define NR_OPENAT 56
+#define NR_GETDENTS 61
+#define NR_PIDFD_SIGNAL 424
 #define NR_KILL 129
 #define NR_EXIT 94
 #define NR_SOCKET 198
@@ -95,7 +107,82 @@ static void stop_group(long group, long child, int signal)
     if (child > 0) call(NR_KILL, child, signal, 0, 0, 0, 0);
 }
 
-static int run(int argc, char **argv, char **envp, int interpret)
+static long proc_parent(long proc, const char *name)
+{
+    char path[32], stat[512];
+    unsigned length = 0;
+    while (length < 20 && name[length] >= '0' && name[length] <= '9') {
+        path[length] = name[length];
+        length++;
+    }
+    if (!length || name[length]) return 0;
+    const char suffix[] = "/stat";
+    for (unsigned i = 0; i < sizeof(suffix); i++) path[length + i] = suffix[i];
+    long fd = call(NR_OPENAT, proc, (long)path, 0, 0, 0, 0);
+    if (fd < 0) return 0;
+    long count = call(NR_READ, fd, (long)stat, sizeof(stat), 0, 0, 0);
+    call(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+    long end = count;
+    while (end > 0 && stat[end - 1] != ')') end--;
+    if (end <= 0 || end + 3 >= count) return 0;
+    /* stat 的 comm 可包含空格和右括号。最后一个右括号后依次为状态、父进程号。 */
+    long parent = 0;
+    for (long pos = end + 3; pos < count && stat[pos] >= '0' && stat[pos] <= '9'; pos++)
+        parent = parent * 10 + stat[pos] - '0';
+    return parent;
+}
+
+static void kill_adopted_children(long owner)
+{
+    long proc = call(NR_OPENAT, -100, (long)"/proc", 0, 0, 0, 0);
+    if (proc < 0) return;
+    struct proc_dirent {
+        unsigned long ino, offset;
+        unsigned short size;
+        unsigned char kind;
+        char name[];
+    };
+    union { unsigned long alignment; char bytes[4096]; } records;
+    for (;;) {
+        long size = call(NR_GETDENTS, proc, (long)records.bytes, sizeof(records), 0, 0, 0);
+        if (size <= 0) break;
+        for (long pos = 0; pos < size;) {
+            const struct proc_dirent *entry = (const void *)(records.bytes + pos);
+            pos += entry->size;
+            if (proc_parent(proc, entry->name) != owner) continue;
+            long pid = 0;
+            for (const char *c = entry->name; *c; c++) pid = pid * 10 + *c - '0';
+            long pidfd = call(NR_PIDFD_OPEN, pid, 0, 0, 0, 0, 0);
+            if (pidfd < 0) continue;
+            if (proc_parent(proc, entry->name) == owner)
+                call(NR_PIDFD_SIGNAL, pidfd, 9, 0, 0, 0, 0);
+            call(NR_CLOSE, pidfd, 0, 0, 0, 0, 0);
+        }
+    }
+    call(NR_CLOSE, proc, 0, 0, 0, 0, 0);
+}
+
+static void reap_adopted_children(long owner)
+{
+    /* 普通测例只走一次返回 ECHILD 的 wait4。只有存活的后代才需要查询 /proc。 */
+    long deadline = 0;
+    for (;;) {
+        long reaped = call(NR_WAIT, -1, 0, 1, 0, 0, 0);
+        if (reaped > 0 || reaped == -4) continue;
+        if (reaped < 0) return;
+        long time = now();
+        if (!deadline && time >= 0) deadline = time + 2000;
+        if (time < 0 || time >= deadline) {
+            message("BOAROS-CASE CLEANUP-ERROR adopted child did not exit\n");
+            return;
+        }
+        kill_adopted_children(owner);
+        long delay[2] = {0, 1000000};
+        call(NR_SLEEP, (long)delay, 0, 0, 0, 0, 0);
+    }
+}
+
+static int run(int argc, char **argv, char **envp, int interpret, int reap_descendants)
 {
     if (argc < 4 || argc > 27) return setup_error("arguments", argc);
     long limit = 0;
@@ -110,6 +197,10 @@ static int run(int argc, char **argv, char **envp, int interpret)
     long original_group = call(NR_PGID, 0, 0, 0, 0, 0, 0);
     int ready[2];
     if (group <= 0 || original_group <= 0) return setup_error("identity", original_group);
+    if (reap_descendants) {
+        long subreaper = call(NR_PRCTL, 36, 1, 0, 0, 0, 0);
+        if (subreaper < 0) return setup_error("subreaper", subreaper);
+    }
     long pipe_result = call(NR_PIPE, (long)ready, 0, 0, 0, 0, 0);
     if (pipe_result < 0) return setup_error("pipe", pipe_result);
     long group_result = call(NR_SETPGID, 0, group, 0, 0, 0, 0);
@@ -136,6 +227,8 @@ static int run(int argc, char **argv, char **envp, int interpret)
             call(NR_EXIT, 125, 0, 0, 0, 0, 0);
             for (;;) {}
         }
+        /* 原生程序直接执行。脚本兼容和执行失败的提示由原来的 Shell 路径处理。 */
+        if (!interpret) call(NR_EXEC, (long)argv[3], (long)(argv + 3), (long)envp, 0, 0, 0);
         char *arguments[32];
         arguments[0] = argv[2];
         unsigned base = 1;
@@ -166,17 +259,21 @@ static int run(int argc, char **argv, char **envp, int interpret)
     }
     call(NR_CLOSE, ready[1], 0, 0, 0, 0, 0);
     int status = 0, expired = 0, killed = 0, clock_failed = 0;
+    long deadline = limit ? start + limit * 1000 : 0;
     long grace = 0, deadline_elapsed = -1;
+    long pidfd = deadline && !setup_failed ? call(NR_PIDFD_OPEN, child, 0, 0, 0, 0, 0) : -1;
+    struct { int fd; short events, revents; } exit_poll = {(int)pidfd, 1, 0};
     for (;;) {
-        long waited = call(NR_WAIT, child, (long)&status, 1, 0, 0, 0);
+        long waited = call(NR_WAIT, child, (long)&status, deadline && !killed ? 1 : 0, 0, 0, 0);
         if (waited == child) break;
         if (waited == -4) continue;
         if (waited < 0) {
+            if (pidfd >= 0) call(NR_CLOSE, pidfd, 0, 0, 0, 0, 0);
             message("BOAROS-CASE WAIT-ERROR errno="); number(-waited); message("\n");
             return 125;
         }
         long time = now();
-        if (!expired && (time < 0 || (limit && time - start >= limit * 1000))) {
+        if (!expired && (time < 0 || time >= deadline)) {
             expired = 1;
             clock_failed = time < 0;
             if (time >= start) deadline_elapsed = time - start;
@@ -186,15 +283,26 @@ static int run(int argc, char **argv, char **envp, int interpret)
             stop_group(group, child, clock_failed ? 9 : 15);
             grace = time + 2000;
         }
-        if (expired && !killed && (time < 0 || time >= grace)) {
+        if (expired && (time < 0 || time >= grace)) {
             stop_group(group, child, 9);
             killed = 1;
+            continue;
+        }
+        if (pidfd >= 0) {
+            long remaining = (expired ? grace : deadline) - time;
+            long timeout[2] = {remaining / 1000, (remaining % 1000) * 1000000};
+            long ready = call(NR_PPOLL, (long)&exit_poll, 1, (long)timeout, 0, 0, 0);
+            if (ready >= 0 || ready == -4) continue;
+            call(NR_CLOSE, pidfd, 0, 0, 0, 0, 0);
+            pidfd = -1;
         }
         long delay[2] = {0, 20000000};
         call(NR_SLEEP, (long)delay, 0, 0, 0, 0, 0);
     }
+    if (pidfd >= 0) call(NR_CLOSE, pidfd, 0, 0, 0, 0, 0);
     /* 直接子进程已回收，此处向测试进程组发送清理信号。 */
     if (!setup_failed) stop_group(group, 0, 9);
+    if (reap_descendants) reap_adopted_children(group);
     if (setup_failed) return 125;
     if (expired) {
         message("BOAROS-CASE TIMEOUT-END wait_status="); number(status);
@@ -266,14 +374,19 @@ static int timed_run(int argc, char **argv, char **envp)
 {
     if (argc==4 && argv[1][0]=='-' && argv[1][1]=='v' && !argv[1][2])
         return create_veth(argv[2],argv[3]);
-    /* -i selects a script interpreter while preserving the logged script name. */
-    int interpret = argc > 1 && argv[1][0] == '-' && argv[1][1] == 'i' && !argv[1][2];
-    if (interpret) { argc--; argv++; }
+    int interpret = 0, reap_descendants = 0;
+    while (argc > 1 && argv[1][0] == '-' && argv[1][1] && !argv[1][2]) {
+        if (argv[1][1] == 'i') interpret = 1;
+        else if (argv[1][1] == 'r') reap_descendants = 1;
+        else break;
+        argc--;
+        argv++;
+    }
     const char *program = argc > 3 ? argv[3] : "invalid-arguments";
     long start = now();
     message("BOAROS-CASE START command="); message(program);
     message(" monotonic_ms="); number(start); message("\n");
-    int result = run(argc, argv, envp, interpret);
+    int result = run(argc, argv, envp, interpret, reap_descendants);
     long end = now();
     message("BOAROS-CASE END command="); message(program);
     message(" status="); number(result);

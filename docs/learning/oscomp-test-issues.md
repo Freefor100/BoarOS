@@ -321,12 +321,12 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 由于判分脚本 [judge_ltp-glibc.py](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py) 与 `judge_ltp-musl.py` 在匹配到 `FAIL LTP CASE <name> : <ret>` 后仅按前面 `Summary:` 中的 `passed` 数值结算得分，[ltp-case.sh](../../tests/oscomp/ltp-case.sh) 在启动前对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) **按名单跳过**一批确定不产出有效得分或会阻塞队列的测例（包括旧 ABI 失效项、无 `Summary:` 的耗时旧框架/基准项、必须由父控方介入否则卡死的项以及低性价比超时项；前文提及的 `mremap05`、`tst_cgctl` 等快速退出且不阻塞队列的旧框架与辅件项未列入该名单，仍会正常执行并计 `0` 分）。
 
-当前 `ltp-skips.tsv` 共记录 **159** 项跳过条目。下表按原因归类。
+当前 `ltp-skips.tsv` 共记录 **190** 项跳过条目。下表按原因归类。
 
 | 问题大类 | `ltp-skips.tsv` 原因标识（`reason`） | 项数 | 核心原因说明 |
 | :--- | :--- | ---: | :--- |
 | **旧 ABI（64 项）** | `architecture-no-legacy-16bit-id-syscall` | 64 | RV64/LA64 原生无 16 位 `uid`/`gid` 系统调用，调用触发 `ENOSYS` 返回 `TCONF` 不加分（保留调用 libc 接口的 `getegid02_16`） |
-| **无 `Summary:` 输出（36 项）** | `evaluation-no-score-without-summary` | 29 | 采用老式 `tst_resm`/`tst_exit` 或仅输出旧格式日志、无 `Summary:` 的耗时或辅助项（实际表内包含 `mc_member.sh`、`mmap2`、`mmstress`、`proc01`、`openfile`、`mknod07`、`recvfrom01`、`linkat02`、`fcntl14`、`fcntl14_64`、`ftest01`/`03`/`04`/`05`/`07`/`08`、`epoll-ltp`、`semop05`、`umount2_01`、`nptl01`、`open12`、`rename11`/`14`/`renameat01`、`sendmsg02`、`inode02`、`kill02`、`lchown03`、`mknodat02`） |
+| **无 `Summary:` 输出（41 项）** | `evaluation-no-score-without-summary` | 34 | 采用老式 `tst_resm`/`tst_exit` 或仅输出旧格式日志、无 `Summary:` 的耗时或辅助项（实际表内包含 `mc_member.sh`、`mmap2`、`mmstress`、`proc01`、`openfile`、`mknod07`、`recvfrom01`、`linkat02`、`fcntl14`、`fcntl14_64`、`ftest01`/`03`/`04`/`05`/`07`/`08`、`epoll-ltp`、`semop05`、`umount2_01`、`nptl01`、`open12`、`rename11`/`14`/`renameat01`、`sendmsg02`、`inode02`、`kill02`、`lchown03`、`mknodat02`） |
 | | `published-float-no-score` | 5 | `float_*` 浮点测试仅打印旧结果汇总，无 `Summary:` 且包含超长循环 |
 | | `evaluation-benchmark-without-score` | 2 | 基准对比程序（如 `ebizzy` 等），不输出 LTP `Summary:` |
 | **缺少控制器/标准输入/阻塞挂死（36 项）** | `unbounded-racer-worker-requires-controller` | 9 | `fs_racer` 并发竞争工作子程序，缺少主控脚本终止指令会无限运行 |
@@ -336,19 +336,26 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | | `iogen-structured-stdin-required`（1）、`upstream-pipeline-stdin-required`（1）、`pipeline-stdin-and-EOF-required`（1）、`evaluation-unbounded-stress-without-summary`（1） | 4 | 必须从管道读取结构化请求与文件结束符（`EOF`）才能完成，或属于无 `Summary:` 的无上限压测 |
 | **纯数据/构建缺失（2 项）** | `scheduler-input-data-not-executable` | 1 | `sched_datafile` 系 1.2 MB 纯字符数据，非可执行文件 |
 | | `published-without-libaio` | 1 | 发布盘未链接 `libaio`，导致测试直接退出且无 `Summary:` |
-| **执行时间预算（18 项）** | `evaluation-time-budget-low-score`（17）、`evaluation-time-budget`（1） | 18 | 根据单核初赛执行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及各得 1 原始分的 `dio_read` 和 `mcast-pktfld02.sh`。 |
+| **执行时间预算（31 项）** | `evaluation-time-budget-low-score`（29）、`evaluation-time-budget`（1）、`evaluation-time-budget-zero-score`（1） | 31 | 以每个 C 库组约 50 分钟安排预算，依据单核运行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及各得 1 原始分的 `dio_read` 和 `mcast-pktfld02.sh`。 |
+| **发布盘工具与执行目录（13 项）** | `published-nfs-tools-missing` | 11 | 对应的网络文件系统（Network File System，NFS）脚本在服务端工具 `exportfs` 或状态查询工具 `nfsstat` 的检查处结束，摘要通过数为零。 |
+| | `published-netstat-no-multicast` | 1 | `mc_commo.sh` 用 `netstat -ng` 查询组播成员，发布盘的 BusyBox `netstat` 缺少 `-g`。Linux 使用同一发布盘也在这一步失败，脚本没有输出计分摘要。 |
+| | `evaluation-missing-relative-helper` | 1 | `memcg_test_4.sh` 用相对路径 `./memcg_test_4` 启动辅助程序。评测从 C 库组目录运行脚本，该路径下找不到程序。Linux 使用相同的目录和发布盘也会失败，脚本没有输出计分摘要。 |
 | **交换空间激活（3 项）** | `kernel-no-swap-backend` | 3 | 两架构发布盘中的 `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的 `swapon(path, flags)`。交换空间后端接入后可恢复这三项。 |
 
 | 测例 | 工作内容、报告和初赛处理 |
 | :--- | :--- |
-| `if-updown.sh` | 将接口关闭后重新开启 100 次，每 5 次执行 `ping -I <接口名> -c 500 -s 56 -i 0.01 <对端地址>`。每次发送 500 个带 56 字节数据的回显请求，相邻请求间隔 10 毫秒。20 场检查的发包间隔合计约 99.8 秒，已经超过单项 90 秒上限。收到终止信号后，脚本可以在清理时打印部分摘要，判分器据此计入已经通过的检查。初赛执行此项，并计入超时前已通过的检查。 |
-| `if-route-addlarge.sh` | 逐条加入 100 条路由，每加入 5 条检查一次连通性，期间运行后台传输控制协议（Transmission Control Protocol，TCP）流量。和 `if-updown.sh` 一样，20 场检查的发包间隔就超过单项上限。脚本收到终止信号后可以打印已完成检查的摘要。初赛执行此项。LoongArch 的两个 C 库组均使用工具分区中的 Dash 解释脚本。 |
+| `if-updown.sh` | 将接口关闭后重新开启 100 次，每 5 次执行 `ping -I <接口名> -c 500 -s 56 -i 0.01 <对端地址>`。每次发送 500 个带 56 字节数据的回显请求，相邻请求间隔 10 毫秒。20 场检查的发包间隔合计约 99.8 秒，已经超过单项 90 秒上限。收到终止信号后，脚本可以在清理时打印部分摘要，判分器据此计入已经通过的检查。Linux 对照同样达到 90 秒上限。初赛跳过此项。 |
+| `if-route-addlarge.sh` | 逐条加入 100 条路由，每加入 5 条检查一次连通性，期间运行后台传输控制协议（Transmission Control Protocol，TCP）流量。和 `if-updown.sh` 一样，20 场检查的发包间隔就超过单项上限。脚本收到终止信号后可以打印已完成检查的摘要。Linux 对照同样达到 90 秒上限。若单独复查，LoongArch 使用工具分区中的 Dash 解释脚本。初赛跳过此项。 |
 | `mc_member.sh` | 检查接收进程退出后的组播成员状态。每轮针对 20 个组播地址各启动两个辅助进程，启动后各等待 5 秒，轮末再等待 60 秒。默认两轮的显式等待共需 520 秒。脚本的旧版 `tst_exit` 清理后直接退出，判分器读取的 `Summary:` 缺失，原始分为 0。正式初赛跳过此项。 |
 | `mmap2` | 无参数时只执行一轮，创建并同步 128 MiB 文件，再共享映射、改写、同步和解除映射。程序完成后直接以状态 0 退出，缺少判分器读取的 `Summary:`，原始分为 0。初赛按文件名跳过此项。 |
 | `mmstress` | 对并发缺页、内存映射及进程创建和退出执行六项压力检查。`tst_resm(TPASS, ...)` 逐项报告通过，最后调用旧版 `tst_exit()`，没有判分器读取的 `Summary:`。六项全部通过且进程以 0 退出时，原始分仍为 0。正式初赛跳过此项。 |
 | `mcast-pktfld02.sh` | 逐个为 20 个组播组准备接收套接字和后台发送进程。每个发送进程运行 10 秒，脚本启动完最后一组后再等待 10 秒，然后清理。发送阶段有重叠，整项还包括接口配置、端口查询和进程启动。通过时输出 `Summary:` 和 `passed 1`。初赛跳过此项，把约半分钟留给后续测例。 |
 
-监督器对每个实际启动的 LTP 测例设置 **90 秒**上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。两个接口脚本共用 Linux 测试项目的 Shell 框架。框架收到 `SIGTERM` 后记录一项 `broken`，执行清理并打印 `Summary:`。判分器收到测例结束标记后，按已输出的 `passed` 数量结算。脚本须在宽限期内完成摘要输出。 [单测例监督器](../../tests/oscomp/case.c)
+每组开始时，兼容脚本读取一次跳过表并生成按完整文件名匹配的 Shell 分支。原遍历循环仍逐项输出开始与结束标记，文件名由 Shell 从路径中直接提取。启动原生程序时，监督器优先直接执行文件。需要解释器时继续走 Shell 路径。进程文件描述符（Process File Descriptor，pidfd）在子进程退出时触发等待返回，等待同时受单项期限约束。 [启动脚本](../../tests/oscomp/ltp-hook.sh) [监督器](../../tests/oscomp/case.c)
+
+组播脚本调用 `ns-mcast_join` 创建守护进程。该程序创建新的会话，随后循环等待挂断信号。脚本提前结束时，单独清理原进程组无法回收这些进程，残留进程会占用下一项测例所在的处理器。对启动这类守护进程的网络脚本，监督器开启子收割者（child subreaper）资格，在脚本结束后接管孤儿后代。等待接口发现仍有后代时，监督器查询这些进程的父进程身份，用进程文件描述符结束并回收它们。 [单项执行规则](../../tests/oscomp/ltp-case.sh)
+
+监督器对每个实际启动的 LTP 测例设置 **90 秒**上限。到期仍在运行时，监督器先发终止信号 `SIGTERM`，给测例 **2 秒**退出宽限，必要时再发强制终止信号 `SIGKILL`。`if-updown.sh` 和 `if-route-addlarge.sh` 共用 Linux 测试项目的 Shell 框架。框架收到 `SIGTERM` 后记录一项 `broken`，执行清理并打印 `Summary:`。判分器收到测例结束标记后，按已输出的 `passed` 数量结算。脚本须在宽限期内完成摘要输出。 [单测例监督器](../../tests/oscomp/case.c)
 
 ---
 

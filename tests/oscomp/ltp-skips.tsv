@@ -177,3 +177,48 @@ setreuid07_16	testcases/kernel/syscalls/setreuid/setreuid07.c	architecture-no-le
 setuid01_16	testcases/kernel/syscalls/setuid/setuid01.c	architecture-no-legacy-16bit-id-syscall
 setuid03_16	testcases/kernel/syscalls/setuid/setuid03.c	architecture-no-legacy-16bit-id-syscall
 setuid04_16	testcases/kernel/syscalls/setuid/setuid04.c	architecture-no-legacy-16bit-id-syscall
+
+# 直接执行的旧框架程序以断言行结束，缺少判分摘要。
+diotest6	testcases/kernel/io/direct_io/diotest6.c	evaluation-no-score-without-summary
+mem02	testcases/kernel/mem/mem/mem02.c	evaluation-no-score-without-summary
+nfs_lib.sh	testcases/network/nfs/nfs_stress/nfs_lib.sh	evaluation-no-score-without-summary
+
+# 发布盘缺少网络文件系统服务端或状态查询工具。
+nfs01.sh	testcases/network/nfs/nfs_stress/nfs01.sh	published-nfs-tools-missing
+nfs02.sh	testcases/network/nfs/nfs_stress/nfs02.sh	published-nfs-tools-missing
+nfs03.sh	testcases/network/nfs/nfs_stress/nfs03.sh	published-nfs-tools-missing
+nfs04.sh	testcases/network/nfs/nfs_stress/nfs04.sh	published-nfs-tools-missing
+nfs05.sh	testcases/network/nfs/nfs_stress/nfs05.sh	published-nfs-tools-missing
+nfs06.sh	testcases/network/nfs/nfs_stress/nfs06.sh	published-nfs-tools-missing
+nfs07.sh	testcases/network/nfs/nfs_stress/nfs07.sh	published-nfs-tools-missing
+nfs08.sh	testcases/network/nfs/nfs_stress/nfs08.sh	published-nfs-tools-missing
+nfs09.sh	testcases/network/nfs/nfs_stress/nfs09.sh	published-nfs-tools-missing
+nfslock01.sh	testcases/network/nfs/nfslock01/nfslock01.sh	published-nfs-tools-missing
+nfsstat01.sh	testcases/network/nfs/nfsstat01/nfsstat01.sh	published-nfs-tools-missing
+
+# 发布盘工具或单项工作目录缺少脚本需要的入口。
+mc_commo.sh	testcases/network/multicast/mc_commo/mc_commo.sh	published-netstat-no-multicast
+memcg_test_4.sh	testcases/kernel/controllers/memcg/regression/memcg_test_4.sh	evaluation-missing-relative-helper
+
+# 原版按固定时长发包、等待或采样，序列内得分比低。
+gettimeofday02	testcases/kernel/syscalls/gettimeofday/gettimeofday02.c	evaluation-time-budget-low-score
+if-mtu-change.sh	testcases/network/stress/interface/if-mtu-change.sh	evaluation-time-budget-low-score
+if-route-addlarge.sh	testcases/network/stress/interface/if-route-addlarge.sh	evaluation-time-budget-low-score
+if-updown.sh	testcases/network/stress/interface/if-updown.sh	evaluation-time-budget-low-score
+mcast-queryfld01.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld01.sh	evaluation-time-budget-low-score
+mcast-queryfld02.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld02.sh	evaluation-time-budget-low-score
+mcast-queryfld03.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld03.sh	evaluation-time-budget-low-score
+mcast-queryfld04.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld04.sh	evaluation-time-budget-low-score
+mcast-queryfld05.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld05.sh	evaluation-time-budget-low-score
+mcast-queryfld06.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld06.sh	evaluation-time-budget-low-score
+
+# 长轮测频繁耗尽单项时限，保留独立复查所用的发布盘程序。
+preadv203	testcases/kernel/syscalls/preadv2/preadv203.c	evaluation-time-budget-low-score
+preadv203_64	testcases/kernel/syscalls/preadv2/preadv203.c	evaluation-time-budget-low-score
+
+# 调度基准只输出旧式结果。
+run_sched_cliserv.sh	testcases/kernel/sched/clisrv/run_sched_cliserv.sh	evaluation-no-score-without-summary
+sched_stress.sh	testcases/kernel/sched/sched_stress/sched_stress.sh	evaluation-no-score-without-summary
+
+# 默认压力运行时间超过单项预算，实测到时仍为零分。
+timerfd_settime02	testcases/kernel/syscalls/timerfd/timerfd_settime02.c	evaluation-time-budget-zero-score
