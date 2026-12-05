@@ -12,6 +12,7 @@ static int32_t moved;
 static int moved_thread;
 static struct kernel_cgroup *moved_group;
 struct kernel_namespace *kernel_cgroup_namespace_current(void){return NULL;}
+void kernel_cgroup_cpu_changed_locked(void){}
 int kernel_cgroup_move(struct kernel_cgroup *g,int32_t tid,int thread,const struct kernel_credentials *c,const struct kernel_namespace *ns)
 {assert(c && !ns);if(!g->linked)return -KERNEL_ENODEV;moved=tid;moved_thread=thread;moved_group=g;return 0;}
 int kernel_cgroup_members_snapshot(struct kernel_cgroup *g,int threads,struct kernel_heap *h,char **data,size_t *size)
@@ -43,7 +44,7 @@ static void pids(struct kernel_vfs_mount *m,uint64_t root,uint64_t dir,struct ke
 {
     struct kernel_vfs_file root_control={0},control={0},limit={0},child_dir={0};
     absent(m,root,"pids.max");absent(m,dir,"pids.max");
-    text(m,root,"cgroup.controllers","pids\n");
+    text(m,root,"cgroup.controllers","pids cpu memory\n");
     open_id(m,find(m,root,"cgroup.subtree_control",NULL),&root_control);
     open_id(m,find(m,dir,"cgroup.subtree_control",NULL),&control);
     assert(write_file(&control,"+pids")==-KERNEL_ENOENT);
@@ -130,7 +131,7 @@ static void cases(void)
     assert(write_file(&procs,"0x")==-KERNEL_EINVAL);
     assert(write_file(&procs,"999999999999999999999999999")==-KERNEL_EINVAL);
     struct kernel_vfs_file c={0};open_id(m,find(m,dir,"cgroup.subtree_control",NULL),&c);
-    assert(write_file(&c,"+cpu")==-KERNEL_EINVAL);
+    assert(write_file(&c,"+cpu")==-KERNEL_ENOENT);
     assert(write_file(&c,"+nosuch")==-KERNEL_EINVAL);assert(write_file(&c,"cpu")==-KERNEL_EINVAL);
     assert(!write_file(&c," \n"));close_file(&c);
     open_id(m,find(m,dir,"cgroup.type",NULL),&c);assert(write_file(&c,"threaded")==-KERNEL_EOPNOTSUPP);close_file(&c);

@@ -11,6 +11,10 @@ void *sync_test_cpu(void){return &cpu;}
 void kernel_cpu_flush_notifications(void){assert(!cpu.outbound);}
 void *sync_test_current_task(void){return cpu.current;}
 struct kernel_task *kernel_task_current(void){return cpu.current;}
+uint64_t scheduler_cpu_execution_ns(struct kernel_cpu *cpu,const struct kernel_task *task)
+{(void)cpu;(void)task;assert(0);return 0;}
+void scheduler_fair_account(struct kernel_task *task,uint64_t total)
+{(void)task;(void)total;assert(0);}
 static struct kernel_cgroup root={.refs=1,.linked=1},destination={.refs=1,.linked=1,.parent=&root};
 static struct kernel_heap heap;
 static struct kernel_credentials opener;

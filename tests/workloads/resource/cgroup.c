@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { dprintf(2,"CGROUP FAIL line=%d errno=%d %s\n",__LINE__,errno,#x); exit(1); } } while (0)
 struct args { uint64_t flags,pidfd,ctid,ptid,signal,stack,stack_size,tls,set_tid,set_tid_size,cgroup; };
@@ -268,9 +269,157 @@ static int cgroup_namespace_case(void)
     return 0;
 }
 
+
+static uint64_t ns_clock(clockid_t clock)
+{
+    struct timespec now;
+    CHECK(!clock_gettime(clock,&now));
+    return (uint64_t)now.tv_sec*1000000000+now.tv_nsec;
+}
+
+static unsigned long long limit_value(int dirfd,const char *name)
+{
+    char text[64];
+    contents_at(dirfd,name,text,sizeof(text));
+    return strtoull(text,NULL,10);
+}
+
+static pid_t spend_cpu(int group,int start_read,uint64_t *result)
+{
+    pid_t pid=fork();CHECK(pid>=0);
+    if(pid)return pid;
+    put_at(group,"cgroup.procs","0");
+    char byte;CHECK(read(start_read,&byte,1)==1);
+    uint64_t start=ns_clock(CLOCK_PROCESS_CPUTIME_ID);
+    uint64_t end=ns_clock(CLOCK_MONOTONIC)+750000000;
+    while(ns_clock(CLOCK_MONOTONIC)<end)
+        for(unsigned i=0;i<2000;i++)__asm__ volatile("" ::: "memory");
+    *result=ns_clock(CLOCK_PROCESS_CPUTIME_ID)-start;
+    _exit(0);
+}
+
+static void run_cpu_groups(int light,int heavy,int quota,const cpu_set_t *available)
+{
+    uint64_t *runtime=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    CHECK(runtime!=MAP_FAILED);
+    int gate[2];CHECK(!pipe(gate));
+    pid_t first=spend_cpu(light,gate[0],runtime);
+    pid_t second=spend_cpu(heavy,gate[0],runtime+1);
+    pid_t third=spend_cpu(heavy,gate[0],runtime+2);
+    CHECK(write(gate[1],"abc",3)==3);
+    wait_ok(first);wait_ok(second);wait_ok(third);
+    uint64_t aggregate=runtime[1]+runtime[2];
+    printf("CGROUP CPU weight %llu / %llu ns\n",(unsigned long long)runtime[0],(unsigned long long)aggregate);
+    CHECK(runtime[0]>40000000 && aggregate>runtime[0]*2 && aggregate<runtime[0]*5);
+    pid_t limited=spend_cpu(quota,gate[0],runtime);
+    uint64_t wall=ns_clock(CLOCK_MONOTONIC);
+    CHECK(write(gate[1],"a",1)==1);
+    wait_ok(limited);
+    wall=ns_clock(CLOCK_MONOTONIC)-wall;
+    printf("CGROUP CPU inherited quota %llu ns over %llu ns\n",
+        (unsigned long long)runtime[0],(unsigned long long)wall);
+    CHECK(runtime[0]*100>wall*12 && runtime[0]*100<wall*31);
+    if(CPU_ISSET(1,available)) {
+        cpu_set_t cpu;CPU_ZERO(&cpu);CPU_SET(1,&cpu);
+        CHECK(!sched_setaffinity(0,sizeof(cpu),&cpu));
+        second=spend_cpu(quota,gate[0],runtime+1);
+        CPU_ZERO(&cpu);CPU_SET(0,&cpu);
+        CHECK(!sched_setaffinity(0,sizeof(cpu),&cpu));
+        first=spend_cpu(quota,gate[0],runtime);
+        wall=ns_clock(CLOCK_MONOTONIC);
+        CHECK(write(gate[1],"ab",2)==2);
+        wait_ok(first);wait_ok(second);
+        wall=ns_clock(CLOCK_MONOTONIC)-wall;
+        aggregate=runtime[0]+runtime[1];
+        printf("CGROUP CPU two-core quota %llu ns over %llu ns\n",
+            (unsigned long long)aggregate,(unsigned long long)wall);
+        CHECK(runtime[0]>0 && runtime[1]>0 && aggregate*100>wall*12 && aggregate*100<wall*31);
+    }
+    CHECK(!close(gate[0]) && !close(gate[1]) && !munmap(runtime,4096));
+}
+
+static void run_memory_groups(int parent,int leaf)
+{
+    int control[2],progress[2];CHECK(!pipe(control) && !pipe(progress));
+    size_t bytes=2U<<20;
+    pid_t child=fork();CHECK(child>=0);
+    if(!child) {
+        CHECK(!close(control[1]) && !close(progress[0]));
+        put_at(leaf,"cgroup.procs","0");
+        unsigned char *area=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        CHECK(area!=MAP_FAILED);
+        CHECK(!madvise(area,bytes,MADV_NOHUGEPAGE));
+        CHECK(!madvise(area,bytes,MADV_POPULATE_WRITE));
+        int file=open("/tmp/cg-res-pages",O_CREAT|O_TRUNC|O_RDWR,0600);
+        CHECK(file>=0 && !unlink("/tmp/cg-res-pages"));
+        CHECK(write(file,area,256U<<10)==256U<<10);
+        CHECK(write(progress[1],"a",1)==1);
+        char byte;CHECK(read(control[0],&byte,1)==1);
+        size_t excessive=12U<<20;
+        void *more=mmap(NULL,excessive,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        CHECK(more!=MAP_FAILED);
+        CHECK(!madvise(more,excessive,MADV_NOHUGEPAGE));
+        CHECK(madvise(more,excessive,MADV_POPULATE_WRITE)==-1 && errno==ENOMEM);
+        CHECK(!close(file) && !munmap(more,excessive) && !munmap(area,bytes));
+        _exit(0);
+    }
+    CHECK(!close(control[0]) && !close(progress[1]));
+    char byte;CHECK(read(progress[0],&byte,1)==1);
+    uint64_t outside=limit_value(parent,"memory.current"),inside=limit_value(leaf,"memory.current");
+    printf("CGROUP MEMORY resident ancestor %llu leaf %llu\n",
+        (unsigned long long)outside,(unsigned long long)inside);
+    CHECK(outside>=inside && inside>=bytes+(256U<<10) && outside<=8U<<20);
+    CHECK(write(control[1],"a",1)==1);
+    int status;CHECK(waitpid(child,&status,0)==child);
+    CHECK((WIFEXITED(status) && WEXITSTATUS(status)==0) ||
+           (WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL));
+    uint64_t remaining=limit_value(parent,"memory.current");
+    printf("CGROUP MEMORY remaining %llu\n",(unsigned long long)remaining);
+    CHECK(remaining<bytes);
+    CHECK(!close(control[1]) && !close(progress[0]));
+}
+
+static int cgroup_resource_case(void)
+{
+    cpu_set_t available;CHECK(!sched_getaffinity(0,sizeof(available),&available));
+    cpu_set_t cpu;CPU_ZERO(&cpu);CPU_SET(0,&cpu);
+    CHECK(!sched_setaffinity(0,sizeof(cpu),&cpu));
+    CHECK(!unshare(CLONE_NEWNS));
+    CHECK(!mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL));
+    CHECK(!mkdir("/tmp/cg-res",0755) && !mount("none","/tmp/cg-res","cgroup2",0,NULL));
+    int top=open("/tmp/cg-res",O_RDONLY|O_DIRECTORY);CHECK(top>=0);
+    put_at(top,"cgroup.subtree_control","+cpu +memory");
+    const char *const names[]={"light","heavy","outer"};
+    int groups[3];
+    for(unsigned i=0;i<3;i++) {
+        CHECK(!mkdirat(top,names[i],0755));
+        groups[i]=openat(top,names[i],O_RDONLY|O_DIRECTORY);
+        CHECK(groups[i]>=0);
+    }
+    put_at(groups[1],"cpu.weight","300");
+    put_at(groups[2],"cpu.max","20000 100000");
+    put_at(groups[2],"memory.max","8388608");
+    put_at(groups[2],"cgroup.subtree_control","+cpu +memory");
+    CHECK(!mkdirat(groups[2],"leaf",0755));
+    int leaf=openat(groups[2],"leaf",O_RDONLY|O_DIRECTORY);CHECK(leaf>=0);
+    put_at(leaf,"cpu.max","max");
+    put_at(leaf,"memory.max","max");
+    char limit[64];contents_at(groups[2],"cpu.max",limit,sizeof(limit));
+    CHECK(!strcmp(limit,"20000 100000\n"));
+    run_cpu_groups(groups[0],groups[1],leaf,&available);
+    run_memory_groups(groups[2],leaf);
+    CHECK(!close(leaf) && !unlinkat(groups[2],"leaf",AT_REMOVEDIR));
+    for(unsigned i=0;i<3;i++)CHECK(!close(groups[i]) && !unlinkat(top,names[i],AT_REMOVEDIR));
+    put_at(top,"cgroup.subtree_control","-memory -cpu");
+    CHECK(!close(top) && !umount("/tmp/cg-res") && !rmdir("/tmp/cg-res"));
+    puts("CGROUP RESOURCES COMPLETE");
+    return 0;
+}
+
 int main(int argc,char **argv)
 {
     if(argc==2 && !strcmp(argv[1],"namespace"))return cgroup_namespace_case();
+    if(argc==2 && !strcmp(argv[1],"resources"))return cgroup_resource_case();
     if (argc==2 && !strcmp(argv[1],"exec-child")) {location("0::/boaros-test/a\n");return 0;}
     mkdir("/proc",0755);if (mount("proc","/proc","proc",0,0)&&errno!=EBUSY)CHECK(0);
     mkdir("/tmp",01777);CHECK(!mkdir(base,0755));CHECK(!mount("none",base,"cgroup2",0,0));

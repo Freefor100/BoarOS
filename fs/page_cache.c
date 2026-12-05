@@ -1,3 +1,4 @@
+#include <kernel/memory_cgroup.h>
 #include "vfs_objects.h"
 #include "write_source.h"
 #include <misc/tree.h>
@@ -175,6 +176,7 @@ enum { READAHEAD_DEFAULT_JOBS = 8,
 _Static_assert(READAHEAD_JOBS <= 32, "readahead slots must fit their bitmap");
 struct readahead_job {
     struct kernel_vfs_node *node;
+    struct kernel_cgroup *memory_owner;
     uint64_t cookie, first;
     unsigned pages;
     bool active, cancelled, from_nonblocking_read;
@@ -2665,7 +2667,7 @@ enum cache_page_fill { CACHE_PAGE_FILL_CONTENT, CACHE_PAGE_FILL_ZERO, CACHE_PAGE
 
 static enum kernel_page_cache_status allocate_entry(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node,uint64_t index,enum cache_page_fill fill,
-    struct kernel_page_cache_entry **output)
+    struct kernel_page_cache_entry **output,struct kernel_cgroup *memory_owner)
 {
     struct kernel_page_cache_entry *entry;
     enum kernel_page_cache_status status=allocate_entry_header(cache,node,index,&entry);
@@ -2678,6 +2680,9 @@ static enum kernel_page_cache_status allocate_entry(struct kernel_page_cache *ca
     if (!supplied && physical_page_allocate(cache->allocator,&entry->physical_address))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_NO_MEMORY);
     entry->page_references_owned=1;
+    if (memory_owner?kernel_cgroup_memory_charge_owner(cache->allocator,&entry->physical_address,1,memory_owner,0):
+        kernel_memory_charge_pages(cache->allocator,&entry->physical_address,1,0))
+        return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_NO_MEMORY);
     if (physical_page_map_owned(cache->allocator,entry->physical_address,(void **)&entry->data))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_STATE);
     if (fill==CACHE_PAGE_FILL_ZERO) memset(entry->data,0,BOAROS_PAGE_SIZE);
@@ -2938,6 +2943,7 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
     if (kernel_vfs_node_acquire(node)) __builtin_trap();
     if (!++r->readahead_cookie) __builtin_trap();
     *available=(struct readahead_job){.node=node,.first=first,.pages=pages,
+        .memory_owner=kernel_memory_owner_acquire(),
         .cookie=r->readahead_cookie,.from_nonblocking_read=nonblocking,.previous=r->readahead_tail};
     if (r->readahead_tail) r->readahead_jobs[r->readahead_tail-1].next=slot+1;
     else r->readahead_head=slot+1;
@@ -3023,6 +3029,11 @@ static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct re
     struct stream_read *work=&lease->stream;
     uint64_t physical;
     if (physical_page_try_contiguous(cache->allocator,order,&physical)) {
+        foreground_workspace_put(cache,lease);
+        return skipped;
+    }
+    if(job->memory_owner && kernel_cgroup_memory_charge_owner(cache->allocator,&physical,pages,job->memory_owner,1)) {
+        for(unsigned i=0;i<pages;i++)physical_page_release(cache->allocator,physical+(uint64_t)i*BOAROS_PAGE_SIZE);
         foreground_workspace_put(cache,lease);
         return skipped;
     }
@@ -3153,7 +3164,7 @@ static void readahead_load(struct kernel_page_cache *cache, struct readahead_job
 #endif
         if (existing) continue;
         struct kernel_page_cache_entry *entry=NULL;
-        if (allocate_entry(cache, plan->node, index, CACHE_PAGE_FILL_CONTENT, &entry)) break;
+        if (allocate_entry(cache, plan->node, index, CACHE_PAGE_FILL_CONTENT, &entry,plan->memory_owner)) break;
         entries[candidates] = entry;
         spans[candidates++] = (struct file_read_span){index << BOAROS_PAGE_SHIFT, entry->data, BOAROS_PAGE_SIZE, 0, 0};
     }
@@ -3232,21 +3243,24 @@ void kernel_page_cache_prefetch_explicit(struct kernel_page_cache *cache,
     }
     /* The open file supplies the inode reference. Reuse the bounded loader
      * in the requester, including its mapping exclusion and pressure check. */
-    struct readahead_job job={.node=node,.first=first,.pages=pages};
+    struct readahead_job job={.node=node,.first=first,.pages=pages,.memory_owner=kernel_memory_owner_acquire()};
     readahead_run(cache,&job,job);
+    if(job.memory_owner)kernel_cgroup_put(job.memory_owner);
 }
 
 static void retire_readahead_job(struct kernel_page_cache *cache,struct readahead_job *job)
 {
     struct kernel_vfs_node *node;
+    struct kernel_cgroup *owner;
     struct kernel_page_cache_record *r=cache->record;
     {
         CACHE_SCOPE(complete,cache);
-        node=job->node;
+        node=job->node;owner=job->memory_owner;
         if (job->cancelled) r->statistics.readahead_cancelled++;
         readahead_remove(r,job);
     }
     if (kernel_vfs_node_release(&node)) __builtin_trap();
+    if(owner)kernel_cgroup_put(owner);
     { CACHE_SCOPE(finished,cache); r->statistics.readahead_completed++; }
 }
 
@@ -3264,7 +3278,7 @@ static unsigned claim_independent_reads(struct kernel_page_cache *cache,
         struct readahead_job *job=&r->readahead_jobs[slot-1];
         slot=job->next;
         if (job->active && job!=first) continue;
-        if (job->cancelled || !job->from_nonblocking_read || job->pages!=1 ||
+        if (job->cancelled || job->memory_owner || !job->from_nonblocking_read || job->pages!=1 ||
             job->node->instance!=instance || !job->node->detached_read ||
             job->first>=kernel_vfs_node_size(job->node)/BOAROS_PAGE_SIZE ||
             index_find(job->node,job->first)) break;
@@ -3409,7 +3423,7 @@ static void readahead_worker(void *argument)
                 plan = *next;
                 cancelled = next->cancelled;
 #if BOAROS_MAX_CPUS == 1
-                can_batch=!cancelled && plan.from_nonblocking_read && plan.pages==1 &&
+                can_batch=!cancelled && !plan.memory_owner && plan.from_nonblocking_read && plan.pages==1 &&
                     plan.node->detached_read && r->readahead_pending>1 &&
                     plan.node->instance->ops->pread_independent;
 #endif
@@ -3854,7 +3868,9 @@ Prepare:
                 status=KERNEL_PAGE_CACHE_STATUS_NO_MEMORY;
             if (!status) {
                 entry->page_references_owned=1;
-                if (physical_page_map_owned(cache->allocator,entry->physical_address,(void **)&entry->data))
+                if (kernel_memory_charge_pages(cache->allocator,&entry->physical_address,1,0))
+                    status=KERNEL_PAGE_CACHE_STATUS_NO_MEMORY;
+                else if (physical_page_map_owned(cache->allocator,entry->physical_address,(void **)&entry->data))
                     status=KERNEL_PAGE_CACHE_STATUS_STATE;
             }
         }
@@ -4545,11 +4561,11 @@ static enum kernel_page_cache_status prepare_write_entry(struct kernel_page_cach
         *entry=NULL;
     }
     if (missing && (whole || (index<<BOAROS_PAGE_SHIFT)>=kernel_vfs_node_size(node))) {
-        return allocate_entry(cache,node,index,whole ? CACHE_PAGE_FILL_CONTENT : CACHE_PAGE_FILL_ZERO,candidate);
+        return allocate_entry(cache,node,index,whole ? CACHE_PAGE_FILL_CONTENT : CACHE_PAGE_FILL_ZERO,candidate,NULL);
     }
 #if BOAROS_PAGE_SIZE > 4096
     if (missing && can_start_partial_write(node,offset,count)) {
-        enum kernel_page_cache_status status=allocate_entry(cache,node,index,CACHE_PAGE_FILL_CONTENT,candidate);
+        enum kernel_page_cache_status status=allocate_entry(cache,node,index,CACHE_PAGE_FILL_CONTENT,candidate,NULL);
         if (!status) (*candidate)->load_status=CACHE_LOAD_PARTIAL;
         return status;
     }
@@ -4771,6 +4787,10 @@ static __attribute__((noinline)) size_t copy_cached_append_batch(
     uint64_t pages[KERNEL_MM_USER_READ_BATCH];
     uint64_t first = offset >> BOAROS_PAGE_SHIFT;
     unsigned owned = physical_page_allocate_batch(cache->allocator, pages, count);
+    if (owned && kernel_memory_charge_pages(cache->allocator,pages,owned,0)) {
+        physical_page_release_batch(cache->allocator,pages,owned);
+        owned=0;
+    }
     unsigned headers = owned ? kernel_heap_allocate_zeroed_batch_nosleep(
         cache->heap, owned, sizeof(struct kernel_page_cache_entry), entries) : 0;
     unsigned built = 0;
@@ -5227,7 +5247,7 @@ PrepareTarget:
         if (whole && offset==old_size) {
             /* 新的完整 EOF 页不需要旧内容。先填私有页，发布时再查
              * 索引和容量，避免每页为同一个未命中先取得一次缓存锁。 */
-            status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,CACHE_PAGE_FILL_APPEND,&candidate);
+            status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,CACHE_PAGE_FILL_APPEND,&candidate,NULL);
         } else
             status=prepare_write_entry(cache,file,node,offset,count,
                 whole,&entry,&candidate,&address);

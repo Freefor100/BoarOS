@@ -1,3 +1,4 @@
+#include <kernel/memory_cgroup.h>
 #include <kernel/aio.h>
 #include <kernel/vdso.h>
 #include <kernel/mm_backend.h>
@@ -7311,6 +7312,11 @@ static enum kernel_mm_status allocate_private_page(struct physical_page_allocato
     enum physical_page_status status = physical_page_allocate(allocator, address);
     if (status == PHYSICAL_PAGE_STATUS_EMPTY) return KERNEL_MM_STATUS_NO_MEMORY;
     if (status != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
+    if (kernel_memory_charge_pages(allocator,address,1,0)) {
+        physical_page_release(allocator,*address);
+        *address=KERNEL_MM_NO_PAGE;
+        return KERNEL_MM_STATUS_NO_MEMORY;
+    }
     return map_private_page(allocator, address, pointer);
 }
 
@@ -7319,6 +7325,11 @@ static enum kernel_mm_status try_allocate_fault_page(struct physical_page_alloca
 {
     COST_SCOPE(allocate_cost, MM_PAGE_ALLOC_TICKS);
     if (!physical_page_try_base(allocator, address)) return KERNEL_MM_STATUS_NO_MEMORY;
+    if (kernel_memory_charge_pages(allocator,address,1,0)) {
+        physical_page_release(allocator,*address);
+        *address=KERNEL_MM_NO_PAGE;
+        return KERNEL_MM_STATUS_NO_MEMORY;
+    }
     return map_private_page(allocator, address, pointer);
 }
 
@@ -8492,7 +8503,7 @@ static __attribute__((noinline)) int allocate_anonymous_write_window(
     unsigned count = 0;
     for (unsigned bits = window->mask; bits; bits &= bits-1) ++count;
     unsigned prepared = physical_page_allocate_batch(allocator, window->pages, count);
-    if (prepared != count) {
+    if (prepared != count || kernel_memory_charge_pages(allocator,window->pages,prepared,0)) {
         physical_page_release_batch(allocator, window->pages, prepared);
         return 0;
     }
@@ -9496,6 +9507,10 @@ static int allocate_thp_candidate(struct kernel_mm_record *record,unsigned missi
 {
     struct physical_page_allocator *allocator=record->space.allocator;
     if (physical_page_allocate_order_nosleep(allocator,ARCH_MMU_HUGE_ORDER,physical)) return 0;
+    if(kernel_memory_charge_pages(allocator,physical,1,ARCH_MMU_HUGE_ORDER)) {
+        physical_page_release_order(allocator,*physical,ARCH_MMU_HUGE_ORDER);
+        return 0;
+    }
     if (missing && physical_page_allocate_order_nosleep(allocator,0,&tables->tables[0])) {
         physical_page_release_order(allocator,*physical,ARCH_MMU_HUGE_ORDER);
         return 0;

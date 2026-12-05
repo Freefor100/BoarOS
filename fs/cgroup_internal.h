@@ -1,13 +1,17 @@
 #ifndef BOAROS_FS_CGROUP_INTERNAL_H
 #define BOAROS_FS_CGROUP_INTERNAL_H
 #include <kernel/vfs.h>
+#include <kernel/raw_lock.h>
+#include <kernel/cpu.h>
+#include <kernel/cpu_config.h>
 #include <stdint.h>
 struct kernel_heap;
 struct kernel_credentials;
 struct kernel_open_file_description;
 struct kernel_namespace;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 12
+#define KERNEL_CGROUP_FILES 16
+enum { CGROUP_PIDS=1U, CGROUP_CPU=2U, CGROUP_MEMORY=4U };
 /* Topology, attributes, node aliases and membership are synchronized with
  * kernel_wait_domain; get is
  * safe under that lock, final put must run outside it. NULL task membership
@@ -20,7 +24,14 @@ struct kernel_cgroup {
     uint64_t members, id;
     uint64_t dying_members;
     uint64_t pids_inode, pids_current, pids_peak, pids_limit, pids_events, pids_events_local;
-    unsigned linked, registered, pids_subtree;
+    uint64_t cpu_inode,memory_inode;
+    unsigned linked, registered, subtree;
+    struct kernel_raw_lock cpu_bandwidth;
+    uint64_t cpu_quota,cpu_period,cpu_start,cpu_used;
+    uint64_t cpu_vruntime[BOAROS_MAX_CPUS],cpu_child_clock[BOAROS_MAX_CPUS];
+    uint32_t cpu_weight;
+    uint64_t memory_pages,memory_limit;
+    struct kernel_cgroup *retired_next;
     struct kernel_vfs_stat stat[KERNEL_CGROUP_FILES];
     char name[256];
 };
@@ -52,6 +63,38 @@ void kernel_cgroup_pids_move_locked(struct kernel_cgroup *,struct kernel_cgroup 
 int kernel_cgroup_file(const struct kernel_vfs_file *);
 int kernel_cgroup_shutdown(struct kernel_heap *);
 int kernel_cgroup_mount(struct kernel_heap *,uint64_t,struct kernel_vfs_mount **);
+extern unsigned kernel_cgroup_active_mask;
+void kernel_cgroup_cpu_changed_locked(void);
+void kernel_cgroup_memory_release(struct kernel_cgroup *,uint64_t);
+int kernel_cgroup_memory_charge(struct physical_page_allocator *,const uint64_t *,unsigned,unsigned);
+bool kernel_cgroup_memory_pending(void);
+void kernel_cgroup_memory_drain(void);
+struct kernel_cpu;
+struct kernel_task;
+void kernel_cgroup_cpu_charge(struct kernel_task *,uint64_t);
+uint64_t kernel_cgroup_cpu_throttled(const struct kernel_task *,uint64_t);
+uint64_t kernel_cgroup_cpu_delay(const struct kernel_task *,uint64_t);
+int kernel_cgroup_cpu_compare(const struct kernel_task *,const struct kernel_task *,unsigned);
+void kernel_cgroup_cpu_pick(const struct kernel_task *,unsigned);
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_cgroup_active_mask
+#pragma weak kernel_cgroup_cpu_changed_locked
+#endif
+static inline bool kernel_cgroup_cpu_active(void)
+{
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+    if(!&kernel_cgroup_active_mask)return false;
+#endif
+    return (__atomic_load_n(&kernel_cgroup_active_mask,__ATOMIC_ACQUIRE)&CGROUP_CPU)!=0;
+}
+static inline unsigned kernel_cgroup_cpu_number(const struct kernel_cpu *cpu)
+{
+#if BOAROS_MAX_CPUS > 1
+    return cpu->logical_id;
+#else
+    (void)cpu;return 0;
+#endif
+}
 /* Scheduler supplies these operations; they do not expose tasks to VFS. */
 int kernel_cgroup_move(struct kernel_cgroup *,int32_t,int,const struct kernel_credentials *,const struct kernel_namespace *);
 int kernel_cgroup_members_snapshot(struct kernel_cgroup *,int,struct kernel_heap *,char **,size_t *);

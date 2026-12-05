@@ -5,6 +5,10 @@
 #include <kernel/irq.h>
 #include <kernel/accounting.h>
 #include <kernel/credentials.h>
+#include "../../fs/cgroup_internal.h"
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_cgroup_cpu_charge
+#endif
 
 enum { ACCOUNT_KERNEL, ACCOUNT_USER, ACCOUNT_INTERRUPT, ACCOUNT_NICE };
 
@@ -129,6 +133,7 @@ void scheduler_fair_account(struct kernel_task *task,uint64_t total)
         return;
     }
     if(task->scheduling.policy==KERNEL_SCHED_FIFO||task->scheduling.policy==KERNEL_SCHED_RR)return;
+    if (task->cgroup && kernel_cgroup_cpu_active())kernel_cgroup_cpu_charge(task,delta);
     uint64_t advance=kernel_sched_fair_delta(&task->scheduling,delta);
     if(advance>UINT64_MAX-task->ready_node.fair.key)__builtin_trap();
     task->ready_node.fair.key+=advance;
