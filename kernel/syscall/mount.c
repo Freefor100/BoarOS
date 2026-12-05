@@ -118,6 +118,10 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
     if (result) goto Finish;
     if(!kernel_mount_may_change(fs)) {result=-KERNEL_EPERM;goto Finish;}
     if(flags & ~(LINUX_MS_RDONLY|LINUX_MS_NOSUID|LINUX_MS_NODEV|LINUX_MS_NOEXEC|VFS_MS_SYNC_FLAGS|VFS_MS_NOSYMFOLLOW|LINUX_MS_SILENT|LINUX_MS_REMOUNT|LINUX_MS_BIND|LINUX_MS_MOVE|LINUX_MS_REC|UINT64_C(1966080)|UINT64_C(1024)|2048U|2097152U|16777216U)) {result=-KERNEL_ENOTSUP;goto Finish;}
+    if (!(flags & (LINUX_MS_REMOUNT|LINUX_MS_BIND|LINUX_MS_MOVE|LINUX_MS_REC|UINT64_C(1966080)))) {
+        result=kernel_mount_prepare(fs,type);
+        if (result) goto Finish;
+    }
     kernel_vfs_mount_topology_lock(&topology);
     struct kernel_vfs_mount *top=kernel_fs_context_mount_root(fs);
     if (!kernel_vfs_mount_contains(top,covered)) {result=-KERNEL_EINVAL;goto Finish;}
