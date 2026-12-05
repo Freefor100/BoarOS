@@ -44,7 +44,7 @@ boaros_ltp_run()
     case "$name" in
         mcast-*.sh|route-redirect.sh) set -- -r "$@" ;;
     esac
-    if [ "$name" = keyctl02 ]; then
+    if [ "$name" = keyctl02 ] && [ -z "${KCONFIG_PATH:-}" ]; then
         local kconfig="${TMPDIR:-/tmp}/boaros-keyctl02-kconfig"
         printf '%s\n' '# CONFIG_PREEMPT_RT is not set' \
             '# CONFIG_PREEMPT_RT_FULL is not set' >"$kconfig" || return 125

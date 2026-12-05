@@ -223,14 +223,14 @@
    - **`proc01`**：LTP `runtest/fs` 指定以 `proc01 -m 128` 启动，将读取 `/proc` 下每个文件/目录时的最大字节读取与测试上限控制在 128 MiB 以内；无参数运行时会逐个读取虚拟文件导致卡死或耗尽时间。
    - **`openfile`（补充辨析：可无参运行，跳过原因为无 `Summary:`）**：上游源码 `pre-20250615:ltp-full-20240524/testcases/kernel/fs/openfile/openfile.c` 第 55 行将默认值设为 `numthreads = 10, numfiles = 10`，命令行选项 `-f <文件数>` 与 `-t <线程数>` 仅用于覆盖默认值，因此该程序**可以无参正常运行**；其在 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 第 71 行被跳过的实际原因是采用旧框架 `tst_resm` 编译、发布程序不输出可计分的 `Summary:`（原因标为 `evaluation-no-score-without-summary`）。
    - **`ebizzy`**：内存并发分配压测基准，缺少 `-t <线程数> -S <秒数>` 参数时与上游基准表语义偏离且本就不输出 LTP `Summary:`。
-   - **`mknod07` / `recvfrom01` / `mincore01` / `acct02`**：分别依赖命令行目标文件参数、同包对端辅助通信环境或无参数时触发默认失败退出；同时 **LTP 脚本对任意参数退出都不区分 `argc` 报错，且 `acct02` 等需配套进程记账辅助条件**。
+   - **`mknod07` / `recvfrom01` / `mincore01`**：这些程序依赖目标文件参数或配套进程。评测脚本无参数启动时，程序可能在准备阶段报错退出。
 2. **被错标为可执行文件的纯文本数据文件 — `sched_datafile`**：
    - `sched_datafile` 由 LTP `testcases/kernel/sched/cfs-scheduler/Makefile` 调用 `tools/make-file.sh "$@" 1200010` 生成，本质是一个包含 `1,200,010` 个 `'A'` 字符的**纯数据文件**（供 `sched_stress.sh` 当作输入读取），并非 ELF 可执行文件或 `#!` 脚本，只因构建目录统一设置了 `0755` 权限而被 `ltp_testcode.sh` 误当成测试用例尝试 `execve`。BoarOS 在 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 中直接跳过该项（原因标为 `scheduler-input-data-not-executable`）。
 3. **只读工具/子进程辅件（单独调用直接缺参数或缺共享 IPC 路径退出）**：
    - `tst_cgctl`：cgroup（控制组，Control Group）Shell 辅助工具，需要命令行子命令（`require` / `cleanup`）。
    - `getrusage03_child`：仅限 `getrusage03` 用 `execve` 启动的子进程，第 21–22 行检查 `argc <= 2` 即打印 `argc is %d, expected more than two` 并失败返回。
    - `creat07_child`：仅限 `creat07` 派生并在共享 `LTP_IPC_PATH` 环境变量指向的共享内存完成 IPC 同步的子进程，单独启动调用 `tst_reinit()` 必定报错。
-   - 这些辅件（如 `tst_cgctl`、`getrusage03_child`、`creat07_child`）以及 `acct02`、`mincore01` 等在缺少前置上下文时会极快报错退出（无 `Summary:`、计 `0` 分，也不会阻塞队列，因此**不在** [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 中）。
+   - 这些辅件（如 `tst_cgctl`、`getrusage03_child`、`creat07_child`）独立启动时缺少前置上下文，很快退出且没有计分摘要，因此继续执行。
 4. **必须由外部控制进程发信号、喂标准输入或无终止上限压测的测例（在 `ltp-skips.tsv` 中跳过）**：
    - 部分测试（如 `racer_*`、`iogen`、`mmapstress06`/`07`/`09`、需要外部向进程发送信号的 `controller-*`、无边界的 `freezer` 压测和依赖标准输入的管道测例）依赖上游执行器提供参数、控制进程或输入。单独无参运行时，有些会一直等待，直到监督器在 90 秒时开始终止，有些会在读到输入结束后报错，来不及输出计分所需的 `Summary:`。
    - 因此，BoarOS 通过 [ltp-hook.sh](../../tests/oscomp/ltp-hook.sh) 与 [ltp-case.sh](../../tests/oscomp/ltp-case.sh) 对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 跳过此类确定无法计分的项目（详见第 6 节统计清单）。
@@ -246,7 +246,7 @@
 | 测例名 | 缺失的构建依赖 | 编译结果与运行时输出 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `acl1` | POSIX ACL（访问控制列表，Access Control List）开发库 `libacl` | `#ifndef HAVE_LIBACL` 分支输出 `The acl library was missing upon compilation.` 并返回 `TCONF` | `0` 分，非内核缺陷 |
-| `io_setup01` | 异步 I/O 库 `libaio` | `pre-20250615:ltp-full-20240524/testcases/kernel/syscalls/io_setup/io_setup01.c` 第 401 行依赖 `#ifdef HAVE_LIBAIO`；发布盘未链接 `libaio`，编译后直接输出配置跳过且无有效计分，因此在 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 第 82 行标记 `published-without-libaio` 跳过该单项 | BoarOS 内核已实现 `io_setup(0)`~`io_pgetevents(292)` 原生 AIO 接口 |
+| `io_setup01` | 异步输入输出（Asynchronous Input/Output，AIO）库 `libaio` | 制盘时，LTP 的 `configure` 检查目标平台的 `libaio.h` 和库中的 `io_setup` 符号。缺少依赖时，`HAVE_LIBAIO` 条件分支把程序编译成配置跳过入口，兼容分支以 `published-without-libaio` 跳过该项。 | 恢复此项需要用目标平台的开发库重新编译原程序。直接调用同一内核接口的 `io_setup02` 随 LTP 组运行。 |
 | `pthread_cancel` 相关测例 | GCC 栈展开库 `libgcc_s.so.1` | 评测盘 `/glibc/lib/` 下完全缺少 `libgcc_s.so.1`；glibc 实现 `pthread_cancel` 时需 `dlopen("libgcc_s.so.1")` 调用 `_Unwind_Resume`，失败后运行终止报错 `File not found` | BoarOS 兼容环境挂载的 `/boaros-tools`（`/dev/vdb1`）提供了 `libgcc_s.so.1` 并在运行时链接补齐（见第 5 节） |
 
 ### 4.2 架构原生 ABI 与 `libc-test` 入口脚本
@@ -309,7 +309,11 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
    - [prepare.py](../../tests/oscomp/prepare.py) 与 [inputs.json](../../tests/oscomp/inputs.json) 通过内核驱动和设备节点将第三分区（**2 GiB** ext4 分区 `/dev/vdb3`，`scratch_bytes = 2147483648`、`size_mib = 2048`）导出为 `LTP_DEV=/dev/vdb3`、`LTP_DEV_FS_TYPE=ext4`，并在 `/dev/vda2` 链接第二分区 `/dev/vdb2` 满足依赖特定设备名测试需求。
    - 每个需用到 `$LTP_DEV` 的测试结束后，若测试内部未清理挂载，[ltp-device.sh](../../tests/oscomp/ltp-device.sh) 负责在下次测试前安全卸载并释放占用，防止后续测例收到 `-EBUSY`（`-16`）。
 
-### 5.3 IPv4 组播脚本的驱动登记和工具接口
+### 5.3 内核配置查询
+
+初赛启动脚本在每个 LTP 组内设置 `KCONFIG_PATH=/boaros-tools/ltp-kconfig`。LTP 用该文件查询运行测例所需的功能，例如 `eventfd` 事件计数、进程退出记账、原生异步输入输出、进程号命名空间和原生大页。工具分区以只读方式挂载，glibc 和 musl 读取同一份配置。配置声明采用 Linux 测试框架识别的名字，取值来自 BoarOS 的实际实现。测例读到所需功能未启用时，仍按原程序的配置检查流程退出。 [启动脚本](../../tests/oscomp/init.sh) · [功能配置](../../tests/oscomp/ltp-kconfig)
+
+### 5.4 IPv4 组播脚本的驱动登记和工具接口
 
 初赛启动脚本将已编入内核的 `veth` 登记到 `/lib/modules/$(uname -r)/modules.builtin`。`mcast-group-multiple-socket.sh` 的驱动检查从这个文件查找 `veth`。 [初赛启动脚本](../../tests/oscomp/init.sh)
 
@@ -327,22 +331,22 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 普通测例因为耗时长而进入跳过表前，先用同一发布程序和相同的设备、文件系统及工作量对照 Linux。若差距来自 BoarOS，先修复并复测，再用修复后的耗时和得分评估。固定时长的压力负载及入口、工具、摘要缺失等情况按实际原因记录。
 
-当前 `ltp-skips.tsv` 共记录 **187 个测例名**。前三列记录完整文件名、上游路径和跳过原因。可选第四列指定 C 库，留空时适用所有组。两架构的 glibc 组各适用 185 条规则，musl 组各适用 187 条。实际跳过数还取决于各盘收录的程序。 [完整规则表](../../tests/oscomp/ltp-skips.tsv)
+当前 `ltp-skips.tsv` 共记录 **188 个测例名**。前三列记录完整文件名、上游路径和跳过原因。可选第四列指定 C 库，留空时适用所有组。两架构的 glibc 组各适用 186 条规则，musl 组各适用 188 条。实际跳过数还取决于各盘收录的程序。 [完整规则表](../../tests/oscomp/ltp-skips.tsv)
 
 | 入表的直接原因 | 项数 | 范围 |
 | :--- | ---: | :--- |
 | 调用方式或工作目录 | 37 | `fs_racer_*.sh` 等 9 个工作脚本需要主控程序。另有 6 个控制组脚本需停止信号、12 个工作程序需父控、客户端或信号、5 个压力子程序需主控终止、3 个入口需管道输入。其余两项是被直接执行的输入文件 `sched_datafile` 和从 C 库目录找不到相对路径辅助程序的 `memcg_test_4.sh`。 |
 | 发布盘和 C 库环境 | 15 | 11 个网络文件系统（Network File System，NFS）测例缺 `exportfs` 或 `nfsstat`。另有 `mc_commo.sh` 依赖 BusyBox 缺少的选项、`io_setup01` 发布构建缺少 `libaio`、两项信号测例依赖 glibc 返回 `EINTR` 的行为。信号两项的规则仅适用于 musl。 |
-| 压力或大量重复的回归负载 | 24 | 含下方列出的存储、内存、进程、并发回归和网络压力用例。部分用例按设定时长持续施压，部分按大量操作次数或资源规模推进。 |
+| 压力或大量重复的回归负载 | 25 | 含下方列出的存储、内存、进程、并发回归和网络压力用例。部分用例按设定时长持续施压，部分按大量操作次数或资源规模推进。 |
 | 固定采样时长 | 1 | `gettimeofday02` 按设定时长重复采样时钟，只结算一项通过断言。 |
 | 普通测例的执行预算 | 2 | `fallocate05` 和 `fanotify05` 继续按平台执行预算处理。`copy_file_range01`、`dio_read` 和 `fallocate04` 已恢复执行。 |
 | 缺计分摘要 | 41 | 34 个旧格式测例和辅助脚本、5 个只输出旧格式结果的浮点程序、2 个基准程序。包括 `openfile`、`mc_member.sh`、`mmap2`、`mmstress`、`sched_stress.sh`、`ebizzy` 和 `hackbench`。程序可能执行成功，判分器仍以可识别的摘要为准。 |
 | 旧应用二进制接口（Application Binary Interface，ABI） | 64 | RISC-V 与 LoongArch 的原生 64 位系统调用表省略了 16 位身份接口。这些程序使用旧入口。通过 C 库调用现行接口的 `getegid02_16` 继续执行。 |
 | 内核功能缺口 | 3 | `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的后端。 |
 
-压力类的 24 项包括以下程序。
+压力类的 25 项包括以下程序。
 
-- 存储与内存 8 项。反复写满文件系统的 `fs_fill`，并行执行直接读写的 `dio_append`、`dio_sparse`，反复映射或分配内存的 `mmap1`、`mmap3`、`mallocstress`、`mmapstress01`，以及共享内存压力程序 `shm_test`。`fs_fill` 要等待写入触发空间不足，原版允许的 300 秒运行上限超过初赛单项预算。
+- 存储与内存 9 项。反复写满文件系统的 `fs_fill`，并行执行直接读写的 `dio_append`、`dio_sparse`、`dio_truncate`，反复映射或分配内存的 `mmap1`、`mmap3`、`mallocstress`、`mmapstress01`，以及共享内存压力程序 `shm_test`。`fs_fill` 要等待写入触发空间不足，原版允许的 300 秒运行上限超过初赛单项预算。`dio_truncate` 让多个子进程并发读取，父进程反复通过 `O_DIRECT` 写入并截断文件，两种内核的原版测例均在监督期限内未完成。
 - 调度、进程和并发回归 6 项。`inotify09`、`starvation`、`fork14`、`keyctl02`、`cve-2016-7117`、`timerfd_settime02`。它们使用长循环、大规模映射或并发压力验证回归。
 - 网络压力 10 项。`if-mtu-change.sh`、`if-route-addlarge.sh`、`if-updown.sh`、`mcast-queryfld01.sh` 至 `mcast-queryfld06.sh`、`mcast-pktfld02.sh`。前三项在 Linux 上同样触及 90 秒监督期限。`mcast-queryfld` 每项持续发送 10 秒的组播查询。
 

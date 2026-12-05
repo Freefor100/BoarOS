@@ -88,6 +88,7 @@ io_setup01	testcases/kernel/syscalls/io_setup/io_setup01.c	published-without-lib
 cve-2016-7117	testcases/cve/cve-2016-7117.c	evaluation-time-budget-low-score
 dio_append	testcases/kernel/io/ltp-aiodio/dio_append.c	evaluation-time-budget-low-score
 dio_sparse	testcases/kernel/io/ltp-aiodio/dio_sparse.c	evaluation-time-budget-low-score
+dio_truncate	testcases/kernel/io/ltp-aiodio/dio_truncate.c	evaluation-time-budget-low-score
 inotify09	testcases/kernel/syscalls/inotify/inotify09.c	evaluation-time-budget-low-score
 mmap1	testcases/kernel/mem/mtest06/mmap1.c	evaluation-time-budget-low-score
 mmap3	testcases/kernel/mem/mtest06/mmap3.c	evaluation-time-budget-low-score

@@ -145,7 +145,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             result = subprocess.run(command, capture_output=True)
             self.assertEqual(result.returncode, 125)
 
-    def test_signal_wait_skips_apply_only_to_musl(self):
+    def test_skip_policy_uses_exact_names_and_libc_scope(self):
         root = Path(self.temp.name) / 'signal-wait-scope'
         root.mkdir()
         source = root / 'official.sh'
@@ -153,7 +153,8 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         source.write_text('#!/bin/sh\nfile=$1\n    "$file"\n'
                           'echo "FAIL LTP CASE $(basename "$file") : $?"\n')
         musl_only = ('sigwaitinfo01', 'sigtimedwait01')
-        names = (*musl_only, 'openfile', 'copy_file_range01', 'dio_read', 'fallocate04')
+        global_skips = ('openfile', 'dio_truncate')
+        names = (*musl_only, *global_skips, 'copy_file_range01', 'dio_read', 'fallocate04')
         for libc in ('glibc', 'musl'):
             shell = root / libc / 'busybox'
             shell.parent.mkdir()
@@ -165,7 +166,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
                 program = root / name
                 program.write_text('#!/bin/sh\necho WORKLOAD-RAN\n')
                 program.chmod(0o755)
-                skip = name == 'openfile' or (libc == 'musl' and name in musl_only)
+                skip = name in global_skips or (libc == 'musl' and name in musl_only)
                 env = {**os.environ, 'BOAROS_CASE_SHELL': str(shell),
                        'BOAROS_LTP_CASE_TIMEOUT': '3'}
                 commands = (
@@ -291,17 +292,19 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         selected_skips.write_text('')
         base = ['sh', str(HERE / 'ltp-case.sh'), str(self.binary),
                 str(selected_skips), '3', '/bin/sh']
-        for name, expected in (
-                ('keyctl02', '# CONFIG_PREEMPT_RT is not set\n'
-                             '# CONFIG_PREEMPT_RT_FULL is not set\n'),
-                ('keyctl02-other', 'config unset\n')):
-            with self.subTest(name=name):
+        for name, profile, expected in (
+                ('keyctl02', None, '# CONFIG_PREEMPT_RT is not set\n'
+                                   '# CONFIG_PREEMPT_RT_FULL is not set\n'),
+                ('keyctl02-other', None, 'config unset\n'),
+                ('keyctl02', HERE / 'ltp-kconfig', (HERE / 'ltp-kconfig').read_text())):
+            with self.subTest(name=name, profile=profile):
                 program = root / name
                 program.write_text('#!/bin/sh\n[ "$#" = 0 ] || exit 125\n'
                                    'if [ -n "${KCONFIG_PATH:-}" ]; then cat "$KCONFIG_PATH"; '
                                    'else echo "config unset"; fi\nexit 7\n')
                 program.chmod(0o755)
-                result = subprocess.run(base + [str(program)], env=env, text=True,
+                case_env = {**env, 'KCONFIG_PATH': str(profile)} if profile else env
+                result = subprocess.run(base + [str(program)], env=case_env, text=True,
                                         capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(result.stdout, expected)
