@@ -9,6 +9,9 @@
 #include <kernel/dtb.h>
 #include <kernel/irq.h>
 #include <platform/aarch64_virt.h>
+#ifdef BOAROS_AARCH64_ROOT
+#include <platform/aarch64_its.h>
+#endif
 
 #include <stdint.h>
 
@@ -140,6 +143,11 @@ static struct local_interrupts *local_interrupts(void)
 #else
     return &local_irqs[0];
 #endif
+}
+
+volatile uint32_t *aarch64_virt_redistributor(unsigned logical)
+{
+    return logical < BOAROS_MAX_CPUS ? local_irqs[logical].redistributor : 0;
 }
 
 #if defined(BOAROS_AARCH64_SCHEDULER)
@@ -430,6 +438,12 @@ void aarch64_virt_handle_irq(int from_user)
         kernel_cpu_interrupt_handled();
         spis[slot].handler(spis[slot].owner);
     }
+#ifdef BOAROS_AARCH64_ROOT
+    else if (source >= AARCH64_LPI_FIRST && aarch64_its_handle(source)) {
+        kernel_cpu_interrupt_handled();
+        device_handled = 1;
+    }
+#endif
     __asm__ volatile("dsb sy" ::: "memory");
     if (v3) __asm__ volatile("msr icc_eoir1_el1, %0\n\tisb" :: "r"((uint64_t)source) : "memory");
     else cpu_interface[GICC_END / 4] = (uint32_t)acknowledged;

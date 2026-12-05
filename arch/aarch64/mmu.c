@@ -220,6 +220,8 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     if (info->gic.version == 2 && !map_gic_registers(allocator, root, &info->gic.cpu_interface)) return 0;
     for (unsigned i = 0; i < info->gic.redistributor_count; ++i)
         if (!map_gic_registers(allocator, root, &info->gic.redistributors[i])) return 0;
+    if (info->gic.its.size && info->gic.its_phandle == info->pci_msi_phandle &&
+        !map_gic_registers(allocator, root, &info->gic.its)) return 0;
     if (info->pci_ecam.size &&
         (!map_range(allocator, root, info->pci_ecam.base,
                     info->pci_ecam.base + info->pci_ecam.size, PTE_DEVICE_DATA) ||

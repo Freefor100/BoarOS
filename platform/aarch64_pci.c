@@ -3,6 +3,7 @@
 #include <kernel/dtb.h>
 #include <kernel/irq.h>
 #include <kernel/virtio_pci.h>
+#include <platform/aarch64_its.h>
 #include <platform/aarch64_pci.h>
 #include <platform/aarch64_virt.h>
 
@@ -120,6 +121,7 @@ void aarch64_virt_pci_init(const struct dtb_boot_info *info)
         .read = config_read, .write = config_write, .map = map_resource,
         .interrupt_source = interrupt_source, .register_irq = register_interrupt,
         .unregister_irq = unregister_interrupt,
+        .map_msi = aarch64_its_map, .unmap_msi = aarch64_its_unmap,
         .memory_base = info->pci_memory.base, .memory_size = info->pci_memory.size,
     };
 }

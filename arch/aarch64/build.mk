@@ -60,7 +60,7 @@ AARCH64_ROOT := 1
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_ROOT=1
 AARCH64_CFLAGS += -gdwarf-4 -gstrict-dwarf
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,platform/aarch64_root.o platform/aarch64_virtio.o \
-    platform/aarch64_pci.o drivers/virtio/pci.o drivers/virtio/pci_block.o drivers/virtio/pci_net.o drivers/virtio/pci_rng.o)
+    platform/aarch64_pci.o platform/aarch64_its.o drivers/virtio/pci.o drivers/virtio/pci_block.o drivers/virtio/pci_net.o drivers/virtio/pci_rng.o)
 
 $(AARCH64_BUILD)/generated/init-config.h: force-init-config $(INIT_CONFIG) tools/init-config.py
 	python3 tools/init-config.py $(INIT_CONFIG) $@

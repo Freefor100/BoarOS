@@ -254,8 +254,11 @@ struct dtb_discovery_node {
 #if defined(BOAROS_ARCH_AARCH64)
     const unsigned char *redistributor_stride;
     const unsigned char *redistributor_count;
+    const unsigned char *msi_map;
+    uint32_t msi_map_length, msi_map_mask, phandle;
     uint8_t irq_controller;
     uint8_t gic_version;
+    uint8_t its, msi_controller;
 #endif
 };
 
@@ -471,6 +474,11 @@ static enum dtb_status discover_arm_pci(const struct dtb_discovery_node *node,
             return DTB_STATUS_UNSUPPORTED;
         info->pci_ecam = (struct dtb_memory_range){ecam, size};
         info->pci_memory = (struct dtb_memory_range){parent, length};
+        /* virt maps the PCI requester ID unchanged to the MSI controller. */
+        if (node->msi_map_length == 16 && node->msi_map_mask == UINT32_MAX &&
+            !read_be32(node->msi_map) && !read_be32(node->msi_map + 8) &&
+            read_be32(node->msi_map + 12) == 0x10000U)
+            info->pci_msi_phandle = read_be32(node->msi_map + 4);
         return DTB_STATUS_OK;
     }
     return DTB_STATUS_UNSUPPORTED;
@@ -494,7 +502,7 @@ static enum dtb_status finish_discovery_node(
 
     int recognized = node->compatible_virtio_mmio || node->compatible_pci_ecam;
 #if defined(BOAROS_ARCH_AARCH64)
-    recognized |= node->gic_version != 0;
+    recognized |= node->gic_version != 0 || node->its;
 #endif
     if (!node->enabled || !recognized) {
         return DTB_STATUS_OK;
@@ -546,6 +554,14 @@ static enum dtb_status finish_discovery_node(
     if (node->compatible_virtio_mmio)
         return insert_virtio_mmio(info, address, size);
 #if defined(BOAROS_ARCH_AARCH64)
+    if (node->its) {
+        if (depth == 3 && parent->gic_version == 3 && node->msi_controller &&
+            node->phandle && !info->gic.its.size && size >= 0x20000 && !((address | size) & 0xffffU)) {
+            info->gic.its = (struct dtb_memory_range){address, size};
+            info->gic.its_phandle = node->phandle;
+        }
+        return DTB_STATUS_OK;
+    }
     if (depth == 2U) return discover_arm_pci(node, address_cells, address, size, info);
 #else
     /* These apertures and legacy interrupt swizzles are QEMU virt board
@@ -626,8 +642,14 @@ static enum dtb_status discover_virtio_mmio(
 #if defined(BOAROS_ARCH_AARCH64)
             node.redistributor_stride = NULL;
             node.redistributor_count = NULL;
+            node.msi_map = NULL;
+            node.msi_map_length = 0;
+            node.msi_map_mask = UINT32_MAX;
+            node.phandle = 0;
             node.irq_controller = 0;
             node.gic_version = 0;
+            node.its = 0;
+            node.msi_controller = 0;
 #endif
             nodes[depth] = node;
             depth++;
@@ -731,6 +753,22 @@ static enum dtb_status discover_virtio_mmio(
                 if (!string_list_contains(value, length, "arm,gic-v3", &compatible))
                     return DTB_STATUS_INVALID;
                 if (compatible) node->gic_version = 3;
+                if (!string_list_contains(value, length, "arm,gic-v3-its", &compatible))
+                    return DTB_STATUS_INVALID;
+                node->its = (uint8_t)compatible;
+            } else if (bytes_equal_string(name, name_length, "phandle")) {
+                if (node->phandle || length != 4) return DTB_STATUS_INVALID;
+                node->phandle = read_be32(value);
+            } else if (bytes_equal_string(name, name_length, "msi-controller")) {
+                if (node->msi_controller || length) return DTB_STATUS_INVALID;
+                node->msi_controller = 1;
+            } else if (bytes_equal_string(name, name_length, "msi-map")) {
+                if (node->msi_map) return DTB_STATUS_INVALID;
+                node->msi_map = value;
+                node->msi_map_length = length;
+            } else if (bytes_equal_string(name, name_length, "msi-map-mask")) {
+                if (length != 4) return DTB_STATUS_INVALID;
+                node->msi_map_mask = read_be32(value);
             } else if (bytes_equal_string(name, name_length, "interrupt-controller")) {
                 if (node->irq_controller || length) return DTB_STATUS_INVALID;
                 node->irq_controller = 1;

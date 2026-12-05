@@ -116,6 +116,7 @@ struct nvme_controller {
     uint64_t reset_ticks;
     unsigned index;
     uint32_t irq, stride, max_transfer, timebase;
+    struct pci_msix msix;
     enum nvme_state state;
 };
 
@@ -261,13 +262,19 @@ static void fail_locked(struct nvme_controller *c, enum nvme_state state)
     fail_queue(&c->io);
 }
 
+static void mask_pin_interrupt(struct nvme_controller *c)
+{
+    /* INTMS and INTMC do not control MSI-X vectors. */
+    if (!c->msix.irq) reg_write(c, NVME_INTMS, UINT32_MAX);
+}
+
 static void interrupt(void *owner)
 {
     struct nvme_controller *c = owner;
     KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
     if (c->state != NVME_READY) return;
     if (!collect(c, &c->admin) || !collect(c, &c->io)) {
-        reg_write(c, NVME_INTMS, UINT32_MAX);
+        mask_pin_interrupt(c);
         fail_locked(c, NVME_DEAD);
     }
 }
@@ -286,7 +293,7 @@ static int wait_ready(struct nvme_controller *c, bool ready)
 
 static int stop_controller(struct nvme_controller *c)
 {
-    reg_write(c, NVME_INTMS, UINT32_MAX);
+    mask_pin_interrupt(c);
     uint32_t config = reg_read(c, NVME_CC);
     if (config == UINT32_MAX) return -KERNEL_ENODEV;
     if (config & 1) reg_write(c, NVME_CC, config & ~1U);
@@ -390,7 +397,7 @@ static int wait_slot_locked(struct nvme_controller *c, struct nvme_queue *q,
     struct nvme_slot *slot = &q->slots[cid];
     for (;;) {
         if (c->state == NVME_READY && !collect(c, q)) {
-            reg_write(c, NVME_INTMS, UINT32_MAX);
+            mask_pin_interrupt(c);
             fail_locked(c, NVME_DEAD);
         }
         if (slot->state == SLOT_COMPLETED) break;
@@ -720,11 +727,14 @@ static int initialize(struct nvme_controller *c)
     error = queue_init(c, &c->admin, 0, depth);
     if (!error) error = queue_init(c, &c->io, 1, depth);
     if (error) return error;
-    uint32_t source = host->interrupt_source ?
-        host->interrupt_source(host->context, function->bdf, function->interrupt_pin) : 0;
-    if (source && host->register_irq && host->unregister_irq &&
-        host->register_irq(host->context, source, interrupt, c)) c->irq = source;
-    host->write(host->context, function->bdf, 4, 2, (function->command | 6) & ~0x401U);
+    c->irq = pci_msix_enable(function, &c->msix, interrupt, c);
+    if (!c->irq && host->interrupt_source && host->register_irq && host->unregister_irq) {
+        uint32_t source = host->interrupt_source(host->context, function->bdf, function->interrupt_pin);
+        if (source && host->register_irq(host->context, source, interrupt, c)) c->irq = source;
+    }
+    unsigned command = (function->command | 6) & ~0x401U;
+    if (c->msix.irq) command |= 0x400U;
+    host->write(host->context, function->bdf, 4, 2, command);
     reg_write(c, NVME_AQA, ((depth - 1) << 16) | (depth - 1));
     reg_write64(c, NVME_ASQ, c->admin.submission.physical);
     reg_write64(c, NVME_ACQ, c->admin.completion.physical);
@@ -735,7 +745,7 @@ static int initialize(struct nvme_controller *c)
         KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
         c->state = NVME_READY;
     }
-    if (c->irq) reg_write(c, NVME_INTMC, 1);
+    if (c->irq && !c->msix.irq) reg_write(c, NVME_INTMC, 1);
     error = create_io_queue(c);
     return error ? error : discover_namespaces(c);
 }
@@ -762,7 +772,8 @@ static int destroy(struct nvme_controller *c)
     }
     struct pci_host *host = c->function.host;
     if (c->irq) {
-        host->unregister_irq(host->context, c->irq, c);
+        if (c->msix.irq) pci_msix_disable(&c->function, &c->msix, c);
+        else host->unregister_irq(host->context, c->irq, c);
         c->irq = 0;
     }
     queue_destroy(c, &c->io);

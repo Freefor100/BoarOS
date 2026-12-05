@@ -28,6 +28,7 @@ enum aarch64_virt_sgi { AARCH64_SGI_SCHEDULER = 1, AARCH64_SGI_CONTEXT_SYNC = 2 
 void aarch64_virt_send_ipi(unsigned logical, enum aarch64_virt_sgi);
 #endif
 void aarch64_virt_handle_irq(int from_user);
+volatile uint32_t *aarch64_virt_redistributor(unsigned logical);
 int aarch64_virt_register_spi(uint32_t source, int edge, void (*handler)(void *), void *owner);
 void aarch64_virt_unregister_spi(uint32_t source, void *owner);
 int aarch64_virt_tty_start(struct kernel_heap *heap, uint32_t frequency);

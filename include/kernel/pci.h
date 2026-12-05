@@ -13,6 +13,8 @@ struct pci_host {
     uint32_t (*interrupt_source)(void *,uint16_t,uint8_t);
     int (*register_irq)(void *,uint32_t,void (*)(void *),void *);
     void (*unregister_irq)(void *,uint32_t,void *);
+    uint32_t (*map_msi)(void *,uint16_t,void (*)(void *),void *,uint64_t *,uint32_t *);
+    void (*unmap_msi)(void *,uint32_t,void *);
     uint64_t memory_base,memory_size;
     struct { uint64_t address,size;const void *owner; } claims[PCI_MAX_CLAIMS];
 };
@@ -25,6 +27,12 @@ struct pci_function {
     uint8_t header_type,interrupt_pin,assigned;
 };
 struct pci_cap_region { uint32_t offset,length;uint8_t bar; };
+struct pci_msix {
+    volatile uint32_t *entry;
+    uint32_t saved_entry[4];
+    uint32_t irq;
+    uint16_t capability, original_control;
+};
 struct pci_virtio_caps {
     struct pci_cap_region common,notify,isr,device;
     uint32_t notify_multiplier;
@@ -35,5 +43,9 @@ enum pci_status pci_virtio_capabilities(const struct pci_function *,struct pci_v
 enum pci_status pci_function_assign(struct pci_function *);
 /* Caller must first reset device/stop DMA and unregister its interrupt owner. */
 enum pci_status pci_function_restore(struct pci_function *);
+/* Borrows vector zero while the caller owns the function and has stopped DMA. */
+uint32_t pci_msix_enable(const struct pci_function *,struct pci_msix *,void (*)(void *),void *);
+/* The caller stops the device before masking and withdrawing the vector. */
+void pci_msix_disable(const struct pci_function *,struct pci_msix *,void *);
 unsigned pci_host_claimed(const struct pci_host *);
 #endif

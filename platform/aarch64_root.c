@@ -38,6 +38,7 @@
 #include <kernel/virtio_pci_block.h>
 #include <kernel/virtio_pci_net.h>
 #include <kernel/virtio_pci_rng.h>
+#include <platform/aarch64_its.h>
 #include <platform/aarch64_pci.h>
 #include <platform/aarch64_virt.h>
 #include <platform/aarch64_virtio.h>
@@ -218,6 +219,15 @@ static int release_root(void)
     if (root.device.state && virtio_block_destroy(&root.device)) return -KERNEL_EIO;
     struct pci_host *host = aarch64_virt_pci_host();
     if ((host && pci_host_claimed(host)) || !aarch64_virt_pci_irqs_idle()) return -KERNEL_EBUSY;
+    if (!aarch64_its_stop()) return -KERNEL_EBUSY;
+    for (unsigned cpu = 0; cpu < kernel_cpu_get_boot_count(); ++cpu) {
+        uint64_t count = aarch64_its_interrupts(cpu);
+        if (count) {
+            char label[] = "AArch64 ITS CPU 0 interrupts=";
+            label[sizeof("AArch64 ITS CPU ") - 1] = '0' + cpu;
+            log_status(label, count);
+        }
+    }
     error = aarch64_virt_tty_stop();
     if (error) return error;
     if (kernel_mqueue_shutdown() || kernel_ipc_initial_shutdown() || kernel_bpf_shutdown(&root.heap) ||
@@ -402,6 +412,7 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     if (smp) return 0x100 + smp;
 #endif
     aarch64_virt_pci_init(info);
+    aarch64_its_configure(info, allocator);
     enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
         frequency, &root.block_irq);
     if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {

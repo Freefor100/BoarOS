@@ -64,10 +64,10 @@ PROFILES={
         'loongarch64-unknown-linux-gnu-gcc',('-mabi=lp64s','-msoft-float','-mno-lsx','-mno-lasx'),'kernel-la')}
 
 
-def aarch64_pci_root_success(text, cpus):
+def aarch64_pci_root_success(text, cpus, *, require_pin_irq=True):
     text = text.replace('\r', '')
     irq = re.search(r'^AArch64 PCI interrupts=(0x[\da-f]+)$', text, re.MULTILINE)
-    return bool(irq and int(irq[1], 16) > 0 and
+    return bool((not require_pin_irq or irq and int(irq[1], 16) > 0) and
                 re.search(r'^AArch64 PID 1 exited, reason=0x0*1\nAArch64 PID 1 exit status=0x0+\n',
                           text, re.MULTILINE) and
                 'AArch64 root and device owners released' in text and

@@ -19,6 +19,9 @@ parser.add_argument('--kernel', type=Path, required=True)
 parser.add_argument('--program', type=Path, required=True)
 parser.add_argument('--qemu')
 parser.add_argument('--pci-root', action='store_true', help='use AArch64 VirtIO PCI for the root disk')
+parser.add_argument('--gic-version', choices=(2, 3), type=int, default=2)
+parser.add_argument('--msix-cpu', type=int, help='require ITS interrupt delivery only on this CPU')
+parser.add_argument('--msi-off', action='store_true', help='disable MSI and require NVMe pin interrupt delivery')
 parser.add_argument('--uring', action='store_true')
 parser.add_argument('--fs-batch', action='store_true',
                     help='exercise cold reads and journal writeback on the NVMe namespace')
@@ -26,6 +29,12 @@ args = parser.parse_args()
 profile = PROFILES.get(args.arch)
 if args.pci_root and profile:
     parser.error('--pci-root is an AArch64 profile option')
+if (args.msix_cpu is not None or args.msi_off) and (profile or args.gic_version != 3):
+    parser.error('NVMe message interrupt checks require AArch64 GICv3')
+if args.msix_cpu is not None and (args.msi_off or not 0 <= args.msix_cpu < args.cpus):
+    parser.error('invalid MSI-X target CPU')
+if args.msi_off and args.pci_root:
+    parser.error('the pin interrupt check requires a non-PCI root disk')
 if profile:
     qemu = args.qemu or os.environ.get(
         'QEMU_RISCV64' if args.arch == 'riscv' else 'QEMU_LOONGARCH64', profile.qemu)
@@ -46,7 +55,11 @@ if profile:
     command[command.index('-smp') + 1] = str(args.cpus)
     block = profile.block('modern')
 else:
-    machine = 'virt,gic-version=2' + (',virtualization=on' if args.cpus > 1 else '')
+    machine = f'virt,gic-version={args.gic_version}'
+    if args.cpus > 1:
+        machine += ',virtualization=on'
+    if args.msi_off:
+        machine += ',msi=off'
     command = [qemu, '-machine', machine, '-cpu', 'cortex-a57', '-smp', str(args.cpus),
                '-m', '1G' if args.cpus > 1 else '512M', '-kernel', str(args.kernel.resolve()),
                '-nographic', '-no-reboot', '-global', 'virtio-mmio.force-legacy=off']
@@ -65,10 +78,21 @@ log = work / 'guest.log'
 (work / 'command.txt').write_text('\n'.join(command) + '\n')
 harness.run_logged(command, log, timeout=45)
 output = log.read_text()
-root_success = profile.root_success(output, 0) if profile else aarch64_pci_root_success(output, args.cpus)
+root_success = (profile.root_success(output, 0) if profile else
+                aarch64_pci_root_success(output, args.cpus,
+                                         require_pin_irq=args.pci_root or args.msix_cpu is None))
 if ('NVME ALL PASS' not in output or not root_success
         or (args.uring and 'NVME URING PASS' not in output)):
     raise RuntimeError(f'incomplete NVMe test or root cleanup: {log}')
+
+its = {int(cpu): int(count, 16) for cpu, count in
+       re.findall(r'AArch64 ITS CPU (\d+) interrupts=(0x[0-9a-f]+)', output)}
+if args.msix_cpu is not None and (set(its) != {args.msix_cpu} or not its[args.msix_cpu]):
+    raise RuntimeError(f'expected NVMe ITS interrupts on CPU {args.msix_cpu}: {log}')
+if args.msi_off:
+    pin = re.search(r'AArch64 PCI interrupts=(0x[0-9a-f]+)', output)
+    if its or not pin or not int(pin.group(1), 16):
+        raise RuntimeError(f'expected NVMe pin interrupts with MSI disabled: {log}')
 
 if args.fs_batch:
     tails = [int(value) for value in re.findall(r'sqid 1 new_tail (\d+)', (work / 'doorbells.log').read_text())]

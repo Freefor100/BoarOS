@@ -33,7 +33,9 @@
 
 在 Cortex-A57 配置上，启动代码从异常级别（Exception Level，EL）1 直接进入内核，或从 EL2 切换到 EL1。启动页表将执行位置切换到高半区。内核通过设备树划定可用内存和保留区间，初始化共用的物理页分配器，然后安装正式页表并撤掉低地址的启动恒等映射。
 
-内核从设备树识别通用中断控制器（Generic Interrupt Controller，GIC）的版本和寄存器范围。第二版（GICv2）使用内存映射的处理器接口。第三版（GICv3）依据处理器亲和标识定位每核重分发器，使用处理器系统寄存器收发中断。两种控制器均接入每核虚拟定时器、调度与指令同步的跨核中断，以及串口、实时时钟、VirtIO 和外围组件互连（Peripheral Component Interconnect，PCI）设备中断。PCI 设备目前使用传统引脚中断（INTx），共享外设中断由启动核处理。第三版的中断转换服务（Interrupt Translation Service，ITS）尚待接入。
+内核从设备树识别通用中断控制器（Generic Interrupt Controller，GIC）的版本和寄存器范围。第二版（GICv2）使用内存映射的处理器接口。第三版（GICv3）依据处理器亲和标识定位每核重分发器，使用处理器系统寄存器收发中断。两种控制器均接入每核虚拟定时器、调度与指令同步的跨核中断，以及串口、实时时钟、VirtIO 和外围组件互连（Peripheral Component Interconnect，PCI）设备中断。共享的传统引脚中断（INTx）由启动核处理。
+
+在 GICv3 配置下，如果设备树把 PCI 请求者标识映射到中断转换服务（Interrupt Translation Service，ITS），非易失性存储器高速接口（NVM Express，NVMe）驱动优先为每个控制器启用一个扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）向量。控制器的管理队列和数据队列共用该向量。内核从次级核开始在已上线的处理器间轮流分配控制器的完成中断，单核配置使用启动核。停止控制器后，驱动屏蔽向量，内核撤销消息映射并等待目标核完成已进入的中断处理，再归还向量。无 ITS 或设备无法配置向量时，驱动沿用引脚中断。VirtIO 和 Intel 82576 仍使用引脚中断。
 
 内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。内核栈窗口为每个 16 KiB 栈保留一个未映射的 4 KiB 保护页。栈拆除后先失效窗口的地址转换，再由调用者归还物理页。
 
@@ -106,7 +108,7 @@ AArch64 的 PL011 串口支持 `termios2` 线路配置，伪终端和原版 Busy
 
 AArch64 将 PL031 比较中断接入实时时钟（Real-Time Clock，RTC）设备。`make test-rtc-aarch64` 验证闹钟、秒更新和设备释放，详见[时间子系统](modules/kernel-time.md)。
 
-AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripheral Component Interconnect Express，PCIe）VirtIO 磁盘启动。存在内存映射输入输出（Memory-Mapped I/O，MMIO）VirtIO 根盘时仍优先使用它，并登记附加的 PCIe 磁盘和分区。网卡支持 VirtIO 与 Intel 82576，随机数设备支持 VirtIO。`make test-pci-aarch64` 覆盖高、低配置窗口和共享中断，`make test-nvme-aarch64` 验证附加控制器的读写与持久化，`make test-fat32-user-aarch64` 验证附加磁盘的分区和文件系统。
+AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripheral Component Interconnect Express，PCIe）VirtIO 磁盘启动。存在内存映射输入输出（Memory-Mapped I/O，MMIO）VirtIO 根盘时仍优先使用它，并登记附加的 PCIe 磁盘和分区。网卡支持 VirtIO 与 Intel 82576，随机数设备支持 VirtIO。`make test-pci-aarch64` 覆盖高、低配置窗口和共享中断，`make test-nvme-aarch64` 验证附加控制器的读写与持久化，`make test-aarch64-nvme-msix` 验证 GICv3 单核和双核上实际处理消息中断的处理器、持久化与关机回收，以及关闭消息中断后的引脚中断路径。`make test-fat32-user-aarch64` 验证附加磁盘的分区和文件系统。
 
 更广的原版应用、设备和系统调用对照仍待扩大。
 
