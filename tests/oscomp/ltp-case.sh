@@ -59,7 +59,13 @@ boaros_ltp_run()
 [ -r "$2" ] || exit 125
 if boaros_ltp_excluded "$5"; then exit 125; fi
 # 正式流程在生成测例脚本时编译跳过表。独立执行单项可直接传入表文件。
-skip=$(awk -F '\t' -v "name=${5##*/}" 'substr($0,1,length(name)+1) == (name FS) && $1 !~ /^#/ {
+case "$4" in
+    */glibc/busybox) libc=glibc ;;
+    */musl/busybox) libc=musl ;;
+    *) libc= ;;
+esac
+skip=$(awk -F '\t' -v "name=${5##*/}" -v libc="$libc" '
+substr($0,1,length(name)+1) == (name FS) && $1 !~ /^#/ && ($4 == "" || $4 == libc) {
     printf "reason=%s source=%s", $3, $2
     exit
 }' "$2") || exit 125

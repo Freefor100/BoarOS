@@ -1,7 +1,7 @@
 # ltp-full-20240524; fixed pre-2025 source in references/oscomp-testsuits.
 # Policy for the official flat, no-argument enumeration; reasons are per entry.
 # See docs/learning/oscomp-test-issues.md for invocation contracts and budget choices.
-# name	source	reason
+# name	source	reason	libc（可空，适用所有组）
 cgroup_fj_proc	testcases/kernel/controllers/cgroup_fj/cgroup_fj_proc.c	controller-SIGUSR1-required
 cgroup_regression_3_1.sh	testcases/kernel/controllers/cgroup/cgroup_regression_3_1.sh	controller-stop-signal-required
 cgroup_regression_3_2.sh	testcases/kernel/controllers/cgroup/cgroup_regression_3_2.sh	controller-stop-signal-required
@@ -199,6 +199,10 @@ nfsstat01.sh	testcases/network/nfs/nfsstat01/nfsstat01.sh	published-nfs-tools-mi
 # 发布盘工具或单项工作目录缺少脚本需要的入口。
 mc_commo.sh	testcases/network/multicast/mc_commo/mc_commo.sh	published-netstat-no-multicast
 memcg_test_4.sh	testcases/kernel/controllers/memcg/regression/memcg_test_4.sh	evaluation-missing-relative-helper
+
+# musl 封装重试空信号集等待的 EINTR，触发测例自身的 30 秒超时。
+sigwaitinfo01	testcases/kernel/syscalls/sigwaitinfo/sigwaitinfo01.c	published-musl-sigwait-retries-eintr	musl
+sigtimedwait01	testcases/kernel/syscalls/sigtimedwait/sigtimedwait01.c	published-musl-sigwait-retries-eintr	musl
 
 # 原版按固定时长发包、等待或采样，序列内得分比低。
 gettimeofday02	testcases/kernel/syscalls/gettimeofday/gettimeofday02.c	evaluation-time-budget-low-score

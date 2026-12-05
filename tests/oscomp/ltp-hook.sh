@@ -1,6 +1,7 @@
 #!/bin/sh
 set -e
-if [ "$#" -ne 4 ]; then exit 125; fi
+if [ "$#" -ne 5 ]; then exit 125; fi
+case "$5" in glibc|musl) ;; *) exit 125 ;; esac
 count=$(grep -c '^[[:space:]]*"\$file"[[:space:]]*$' "$1" || :)
 if [ "$count" != 1 ]; then
     echo 'BOAROS-EVAL LTP script shape changed; refusing to replace the flow' >&2
@@ -17,12 +18,12 @@ boaros_ltp_dispatch()
     fi
     case "${1##*/}" in
 DISPATCH
-    awk -F '\t' '
+    awk -F '\t' -v libc="$5" '
         function quote(value) {
             gsub(/\047/, "\047\\\\\047\047", value)
             return "\047" value "\047"
         }
-        NF && $1 !~ /^#/ {
+        NF && $1 !~ /^#/ && ($4 == "" || $4 == libc) {
             printf "        %s) boaros_ltp_report_skip \"$1\" %s %s; return 125 ;;\n",
                 quote($1), quote($2), quote($3)
         }

@@ -275,7 +275,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 ```
 - `uthese` 为等待并消费的信号掩码集合（`sigsetsize` 在 64 位架构必须等于 `8` 字节；`SIGKILL(9)` 与 `SIGSTOP(19)` 按 POSIX 规则不可阻塞也不可消费）；`uinfo` 非空时写入 128 字节 `siginfo_t`；`uts == NULL` 等价于 `sigwaitinfo()` 无限等待，非空时按相对单调时长超时（超时置 `errno = EAGAIN`，非法时间字段置 `errno = EINVAL`）。
 
-发布盘中的 `sigwaitinfo01` 和 `sigtimedwait01` 都把空信号集交给 C 库，且在第一项测试中以无限等待方式调用。子进程发送 `SIGUSR1`，父进程执行信号处理函数，测例期待 C 库随后以 `EINTR` 返回。musl 的 `sigtimedwait()` 收到 `EINTR` 后再次等待，`sigwaitinfo()` 也使用这层封装。空信号集没有可以消费的信号，重复等待直到测例框架发出 30 秒超时。两种架构上的 Linux 和 BoarOS 使用发布盘原版 musl 程序均复现，glibc 对应项目分别通过 9 条和 11 条断言。现有评测继续执行这两个文件。 [LTP 信号等待公共代码](https://github.com/linux-test-project/ltp/blob/20240524/libs/libltpsigwait/sigwait.c) [musl 信号等待封装](https://github.com/ifduyue/musl/blob/v1.2.5/src/signal/sigtimedwait.c)
+发布盘中的 `sigwaitinfo01` 和 `sigtimedwait01` 都把空信号集交给 C 库，且在第一项测试中以无限等待方式调用。子进程发送 `SIGUSR1`，父进程执行信号处理函数，测例期待 C 库随后以 `EINTR` 返回。musl 的 `sigtimedwait()` 收到 `EINTR` 后再次等待，`sigwaitinfo()` 也使用这层封装。空信号集没有可以消费的信号，重复等待直到测例框架发出 30 秒超时。两种架构上的 Linux 和 BoarOS 使用发布盘原版 musl 程序均复现，glibc 对应项目分别通过 9 条和 11 条断言。RISC-V 和 LoongArch 的 musl 组跳过这两项，两架构的 glibc 组继续运行原版测例。 [LTP 信号等待公共代码](https://github.com/linux-test-project/ltp/blob/20240524/libs/libltpsigwait/sigwait.c) [musl 信号等待封装](https://github.com/ifduyue/musl/blob/v1.2.5/src/signal/sigtimedwait.c)
 
 ---
 
@@ -327,26 +327,24 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 普通测例因为耗时长而进入跳过表前，先用同一发布程序和相同的设备、文件系统及工作量对照 Linux。若差距来自 BoarOS，先修复并复测，再用修复后的耗时和得分评估。固定时长的压力负载及入口、工具、摘要缺失等情况按实际原因记录。
 
-当前 `ltp-skips.tsv` 共记录 **188** 项跳过条目。下表按原因归类。
+当前 `ltp-skips.tsv` 共记录 **190 个测例名**。前三列记录完整文件名、上游路径和跳过原因。可选第四列指定 C 库，留空时适用所有组。两架构的 glibc 组各适用 188 条规则，musl 组各适用 190 条。实际跳过数还取决于各盘收录的程序。 [完整规则表](../../tests/oscomp/ltp-skips.tsv)
 
-| 问题大类 | `ltp-skips.tsv` 原因标识（`reason`） | 项数 | 核心原因说明 |
-| :--- | :--- | ---: | :--- |
-| **旧 ABI（64 项）** | `architecture-no-legacy-16bit-id-syscall` | 64 | RV64/LA64 原生无 16 位 `uid`/`gid` 系统调用，调用触发 `ENOSYS` 返回 `TCONF` 不加分（保留调用 libc 接口的 `getegid02_16`） |
-| **无 `Summary:` 输出（41 项）** | `evaluation-no-score-without-summary` | 34 | 采用老式 `tst_resm`/`tst_exit` 或仅输出旧格式日志、无 `Summary:` 的耗时或辅助项（实际表内包含 `mc_member.sh`、`mmap2`、`mmstress`、`proc01`、`openfile`、`mknod07`、`recvfrom01`、`linkat02`、`fcntl14`、`fcntl14_64`、`ftest01`/`03`/`04`/`05`/`07`/`08`、`epoll-ltp`、`semop05`、`umount2_01`、`nptl01`、`open12`、`rename11`/`14`/`renameat01`、`sendmsg02`、`inode02`、`kill02`、`lchown03`、`mknodat02`） |
-| | `published-float-no-score` | 5 | `float_*` 浮点测试仅打印旧结果汇总，无 `Summary:` 且包含超长循环 |
-| | `evaluation-benchmark-without-score` | 2 | 基准对比程序（如 `ebizzy` 等），不输出 LTP `Summary:` |
-| **缺少控制器/标准输入/阻塞挂死（36 项）** | `unbounded-racer-worker-requires-controller` | 9 | `fs_racer` 并发竞争工作子程序，缺少主控脚本终止指令会无限运行 |
-| | `controller-stop-signal-required` | 6 | 需父控向其发送停止信号才能正常输出结束并退出 |
-| | `controller-SIGUSR1-required`（2）、`controller-FIFO-and-signals-required`（2）、`controller-SIGUSR1-and-kill-required`（2）、`controller-client-and-termination-required`（2）、`controller-SIGUSR1-and-SIGINT-required`（1）、`controller-server-duration-and-concurrency-required`（1）、`controller-kill-required`（1）、`controller-stdin-start-token-required`（1） | 12 | 需外部控制端通过 `SIGUSR1`、`SIGINT`、`SIGKILL`、命名管道（FIFO）、启动口令或客户端连接协同结束 |
-| | `unbounded-hotplug-workload`（3）、`unbounded-controller-fork-workload`（1）、`unbounded-freezer-workload`（1） | 5 | 热插拔、主控无限 `fork` 或控制组（cgroup）`freezer` 无终止上限压测 |
-| | `iogen-structured-stdin-required`（1）、`upstream-pipeline-stdin-required`（1）、`pipeline-stdin-and-EOF-required`（1）、`evaluation-unbounded-stress-without-summary`（1） | 4 | 必须从管道读取结构化请求与文件结束符（`EOF`）才能完成，或属于无 `Summary:` 的无上限压测 |
-| **纯数据/构建缺失（2 项）** | `scheduler-input-data-not-executable` | 1 | `sched_datafile` 系 1.2 MB 纯字符数据，非可执行文件 |
-| | `published-without-libaio` | 1 | 发布盘未链接 `libaio`，导致测试直接退出且无 `Summary:` |
-| **执行时间预算（29 项）** | `evaluation-time-budget-low-score`（27）、`evaluation-time-budget`（1）、`evaluation-time-budget-zero-score`（1） | 以每个 C 库组约 50 分钟安排预算，依据单核运行的耗时、原始分和超时情况取舍。包括遍历多种文件系统的 `fallocate04`、`fallocate05`，产生大量文件通知的 `fanotify05`，以及各得 1 原始分的 `dio_read` 和 `mcast-pktfld02.sh`。 |
-| **发布盘工具与执行目录（13 项）** | `published-nfs-tools-missing` | 11 | 对应的网络文件系统（Network File System，NFS）脚本在服务端工具 `exportfs` 或状态查询工具 `nfsstat` 的检查处结束，摘要通过数为零。 |
-| | `published-netstat-no-multicast` | 1 | `mc_commo.sh` 依赖发布盘 BusyBox 未提供的组播查询选项，详见第 5.3 节。 |
-| | `evaluation-missing-relative-helper` | 1 | `memcg_test_4.sh` 用相对路径 `./memcg_test_4` 启动辅助程序。评测从 C 库组目录运行脚本，该路径下找不到程序。Linux 使用相同的目录和发布盘也会失败，脚本没有输出计分摘要。 |
-| **交换空间激活（3 项）** | `kernel-no-swap-backend` | 3 | 两架构发布盘中的 `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的 `swapon(path, flags)`。交换空间后端接入后可恢复这三项。 |
+| 入表的直接原因 | 项数 | 范围 |
+| :--- | ---: | :--- |
+| 调用方式或工作目录 | 37 | `fs_racer_*.sh` 等 9 个工作脚本需要主控程序。另有 6 个控制组脚本需停止信号、12 个工作程序需父控、客户端或信号、5 个压力子程序需主控终止、3 个入口需管道输入。其余两项是被直接执行的输入文件 `sched_datafile` 和从 C 库目录找不到相对路径辅助程序的 `memcg_test_4.sh`。 |
+| 发布盘和 C 库环境 | 15 | 11 个网络文件系统（Network File System，NFS）测例缺 `exportfs` 或 `nfsstat`。另有 `mc_commo.sh` 依赖 BusyBox 缺少的选项、`io_setup01` 发布构建缺少 `libaio`、两项信号测例依赖 glibc 返回 `EINTR` 的行为。信号两项的规则仅适用于 musl。 |
+| 压力或大量重复的回归负载 | 24 | 含下方列出的存储、内存、进程、并发回归和网络压力用例。部分用例按设定时长持续施压，部分按大量操作次数或资源规模推进。 |
+| 固定采样时长 | 1 | `gettimeofday02` 按设定时长重复采样时钟，只结算一项通过断言。 |
+| 普通测例的执行预算 | 5 | `copy_file_range01`、`dio_read`、`fallocate04`、`fallocate05` 和 `fanotify05`。这些规则依据平台执行预算设置，需结合相同工作量下的 Linux 对照复核。 |
+| 缺计分摘要 | 41 | 34 个旧格式测例和辅助脚本、5 个只输出旧格式结果的浮点程序、2 个基准程序。包括 `openfile`、`mc_member.sh`、`mmap2`、`mmstress`、`sched_stress.sh`、`ebizzy` 和 `hackbench`。程序可能执行成功，判分器仍以可识别的摘要为准。 |
+| 旧应用二进制接口（Application Binary Interface，ABI） | 64 | RISC-V 与 LoongArch 的原生 64 位系统调用表省略了 16 位身份接口。这些程序使用旧入口。通过 C 库调用现行接口的 `getegid02_16` 继续执行。 |
+| 内核功能缺口 | 3 | `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的后端。 |
+
+压力类的 24 项包括以下程序。
+
+- 存储与内存 8 项。反复写满文件系统的 `fs_fill`，并行执行直接读写的 `dio_append`、`dio_sparse`，反复映射或分配内存的 `mmap1`、`mmap3`、`mallocstress`、`mmapstress01`，以及共享内存压力程序 `shm_test`。`fs_fill` 要等待写入触发空间不足，原版允许的 300 秒运行上限超过初赛单项预算。
+- 调度、进程和并发回归 6 项。`inotify09`、`starvation`、`fork14`、`keyctl02`、`cve-2016-7117`、`timerfd_settime02`。它们使用长循环、大规模映射或并发压力验证回归。
+- 网络压力 10 项。`if-mtu-change.sh`、`if-route-addlarge.sh`、`if-updown.sh`、`mcast-queryfld01.sh` 至 `mcast-queryfld06.sh`、`mcast-pktfld02.sh`。前三项在 Linux 上同样触及 90 秒监督期限。`mcast-queryfld` 每项持续发送 10 秒的组播查询。
 
 | 测例 | 工作内容、报告和初赛处理 |
 | :--- | :--- |
@@ -358,7 +356,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 | `mcast-pktfld02.sh` | 逐个为 20 个组播组准备接收套接字和后台发送进程。每个发送进程运行 10 秒，脚本启动完最后一组后再等待 10 秒，然后清理。发送阶段有重叠，整项还包括接口配置、端口查询和进程启动。通过时输出 `Summary:` 和 `passed 1`。初赛跳过此项，把约半分钟留给后续测例。 |
 | `mcast-queryfld01.sh` 至 `mcast-queryfld06.sh` | 先建立组播成员，再持续 10 秒发送组播查询。六项覆盖通用查询、指定组的查询和指定组与来源的查询，并分别使用单套接字和多套接字。Linux 对照六项均输出 2 条通过断言。初赛按固定时长的网络压力负载规划预算。 |
 
-每组开始时，兼容脚本读取一次跳过表并生成按完整文件名匹配的 Shell 分支。原遍历循环仍逐项输出开始与结束标记，文件名由 Shell 从路径中直接提取。启动原生程序时，监督器优先直接执行文件。需要解释器时继续走 Shell 路径。进程文件描述符（Process File Descriptor，pidfd）在子进程退出时触发等待返回，等待同时受单项期限约束。 [启动脚本](../../tests/oscomp/ltp-hook.sh) [监督器](../../tests/oscomp/case.c)
+每组开始时，兼容脚本一次性按当前 C 库筛选跳过表，生成按完整文件名匹配的 Shell 分支。原遍历循环仍逐项输出开始与结束标记，文件名由 Shell 从路径中直接提取。启动原生程序时，监督器优先直接执行文件。需要解释器时继续走 Shell 路径。进程文件描述符（Process File Descriptor，pidfd）在子进程退出时触发等待返回，等待同时受单项期限约束。 [启动脚本](../../tests/oscomp/ltp-hook.sh) [监督器](../../tests/oscomp/case.c)
 
 组播脚本调用 `ns-mcast_join` 创建守护进程。该程序创建新的会话，随后循环等待挂断信号。脚本提前结束时，单独清理原进程组无法回收这些进程，残留进程会占用下一项测例所在的处理器。对启动这类守护进程的网络脚本，监督器开启子收割者（child subreaper）资格，在脚本结束后接管孤儿后代。等待接口发现仍有后代时，监督器查询这些进程的父进程身份，用进程文件描述符结束并回收它们。 [单项执行规则](../../tests/oscomp/ltp-case.sh)
 

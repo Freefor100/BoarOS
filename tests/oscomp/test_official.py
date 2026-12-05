@@ -130,7 +130,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         target = Path(self.temp.name) / 'adapted.sh'
         source.write_text(original)
         command = ['sh', str(HERE / 'ltp-hook.sh'), str(source), str(target),
-                   str(HERE / 'ltp-case.sh'), str(HERE / 'ltp-skips.tsv')]
+                   str(HERE / 'ltp-case.sh'), str(HERE / 'ltp-skips.tsv'), 'glibc']
         subprocess.run(command, check=True)
         generated = target.read_text()
         hook = '    boaros_ltp_dispatch "$file"'
@@ -144,6 +144,44 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             source.write_text(malformed)
             result = subprocess.run(command, capture_output=True)
             self.assertEqual(result.returncode, 125)
+
+    def test_signal_wait_skips_apply_only_to_musl(self):
+        root = Path(self.temp.name) / 'signal-wait-scope'
+        root.mkdir()
+        source = root / 'official.sh'
+        target = root / 'adapted.sh'
+        source.write_text('#!/bin/sh\nfile=$1\n    "$file"\n'
+                          'echo "FAIL LTP CASE $(basename "$file") : $?"\n')
+        names = ('sigwaitinfo01', 'sigtimedwait01', 'openfile')
+        for libc in ('glibc', 'musl'):
+            shell = root / libc / 'busybox'
+            shell.parent.mkdir()
+            shell.symlink_to('/bin/sh')
+            subprocess.run(['sh', str(HERE / 'ltp-hook.sh'), str(source), str(target),
+                            str(HERE / 'ltp-case.sh'), str(HERE / 'ltp-skips.tsv'), libc], check=True)
+            target.write_text(target.read_text().replace('/tmp/boaros-case', str(self.binary)))
+            for name in names:
+                program = root / name
+                program.write_text('#!/bin/sh\necho WORKLOAD-RAN\n')
+                program.chmod(0o755)
+                skip = libc == 'musl' or name == 'openfile'
+                env = {**os.environ, 'BOAROS_CASE_SHELL': str(shell),
+                       'BOAROS_LTP_CASE_TIMEOUT': '3'}
+                commands = (
+                    ['sh', str(target), str(program)],
+                    ['sh', str(HERE / 'ltp-case.sh'), str(self.binary), str(HERE / 'ltp-skips.tsv'),
+                     '3', str(shell), str(program)],
+                )
+                for command in commands:
+                    with self.subTest(libc=libc, name=name, script=command[1]):
+                        run = subprocess.run(command, capture_output=True, text=True, timeout=5, env=env)
+                        self.assertEqual('BOAROS-CASE SKIP' in run.stderr, skip, run.stderr)
+                        self.assertEqual('WORKLOAD-RAN' in run.stdout, not skip, run.stdout)
+                        status = 125 if skip else 0
+                        if command == commands[0]:
+                            self.assertIn(f'FAIL LTP CASE {name} : {status}', run.stdout)
+                        else:
+                            self.assertEqual(run.returncode, status)
 
     def test_confirmed_controller_helper_is_skipped_without_success(self):
         helpers = (('cgroup_fj_proc', 'controller-SIGUSR1-required'),
