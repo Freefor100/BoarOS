@@ -32,6 +32,8 @@
 #pragma weak kernel_procfs_publish_policy
 #pragma weak kernel_cgroup_parse_options
 #pragma weak kernel_cgroup_apply_options
+#pragma weak kernel_cgroup_memory_pending
+#pragma weak kernel_cgroup_memory_drain
 #if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 #pragma weak kernel_mount_namespace_base
 #pragma weak kernel_namespace_put
@@ -1474,7 +1476,9 @@ static int drain_instances(int retry_failed)
 {
     if (!__atomic_load_n(&retired_mount_trees,__ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&retired_instances,__ATOMIC_ACQUIRE) &&
-        (!retry_failed || !__atomic_load_n(&pending_instances,__ATOMIC_ACQUIRE))) return 0;
+        (!retry_failed || !__atomic_load_n(&pending_instances,__ATOMIC_ACQUIRE)) &&
+        !(kernel_cgroup_memory_pending && kernel_cgroup_memory_pending()) &&
+        !__atomic_load_n(&kernel_vfs_reap_pending,__ATOMIC_RELAXED)) return 0;
     /* 返回用户或退出清理的调用者已经归还 VFS 资格和用户页借用。 */
     struct kernel_io_context *io=kernel_io_context_current();
     if (io->locks || io->user_pins || io->cache_writes || kernel_cpu_current()->raw_locks) __builtin_trap();
@@ -1516,8 +1520,18 @@ static int drain_instances(int retry_failed)
     }
     return first;
 }
-int kernel_vfs_reap_mounts(void) {return drain_instances(0);}
-int kernel_vfs_cleanup_pending(void) {return drain_instances(1);}
+int kernel_vfs_reap_mounts(void)
+{
+    int error=drain_instances(0);
+    if(kernel_cgroup_memory_drain)kernel_cgroup_memory_drain();
+    return error;
+}
+int kernel_vfs_cleanup_pending(void)
+{
+    int error=drain_instances(1);
+    if(kernel_cgroup_memory_drain)kernel_cgroup_memory_drain();
+    return error;
+}
 static int mount_release(struct kernel_vfs_mount *mount,struct kernel_vfs_instance **cleanup_owner)
 {
     uint32_t references=mount_references(mount);

@@ -41,6 +41,7 @@ struct kernel_sched_runqueue {
     uint32_t dl_reserved;
     struct kernel_task *ready_wait_first[KERNEL_SCHED_NICE_LEVELS];
     uint64_t min_vruntime;
+    uint64_t cgroup_refill;
 #if BOAROS_USER_SMP
     uint64_t fair_weight;
 #endif

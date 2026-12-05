@@ -10,6 +10,13 @@
 #include <kernel/irq.h>
 #include <kernel/time.h>
 #include <kernel/tick.h>
+#include "../../fs/cgroup_internal.h"
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_cgroup_cpu_throttled
+#pragma weak kernel_cgroup_cpu_delay
+#pragma weak kernel_cgroup_cpu_compare
+#pragma weak kernel_cgroup_cpu_pick
+#endif
 
 #define DL_BW_ONE (1U<<20)
 #if BOAROS_USER_SMP
@@ -154,7 +161,7 @@ static int ready_wait_short_queue(const struct kernel_sched_runqueue *queue)
 {
     /* A round of extra preemptions should fit in one ordinary quantum.
      * On a saturated queue use weighted scheduling for the whole round. */
-    return queue->count<KERNEL_SCHED_FAIR_NS/KERNEL_SCHED_WAKE_NS;
+    return !kernel_cgroup_cpu_active() && queue->count<KERNEL_SCHED_FAIR_NS/KERNEL_SCHED_WAKE_NS;
 }
 
 static int ready_wait_fair(const struct kernel_task *task)
@@ -290,6 +297,10 @@ static int fair_preempts(const struct kernel_task *task,const struct kernel_task
     if(!task || !current || task->scheduling.priority || current->scheduling.priority)return 0;
     if(current->idle)return 1;
     if(current->scheduling.policy==KERNEL_SCHED_IDLE && task->scheduling.policy!=KERNEL_SCHED_IDLE)return 1;
+    if(kernel_cgroup_cpu_active()) {
+        int order=kernel_cgroup_cpu_compare(task,current,kernel_cgroup_cpu_number(current->cpu));
+        if(order)return order<0 && current->scheduling.fair_slice_used>=KERNEL_SCHED_WAKE_NS;
+    }
 #if BOAROS_MAX_CPUS == 1
     if ((task->wait.ready_flags & SCHED_READY_HANDOFF) &&
         task->ready_node.fair.key <= current->ready_node.fair.key &&
@@ -821,6 +832,7 @@ static int ready_allowed_on(struct kernel_cpu *cpu, struct kernel_task *task)
 #if BOAROS_USER_SMP
     if (user_reserved_out_locked(cpu,task)) return 0;
 #endif
+    if(kernel_cgroup_cpu_active() && kernel_cgroup_cpu_throttled(task,kernel_time_raw_ns()))return 0;
     return 1;
 }
 
@@ -1009,13 +1021,40 @@ static struct kernel_task *ready_pull_locked(struct kernel_cpu *cpu,int busy,uns
 }
 #endif
 
+static void note_cgroup_refill(struct kernel_sched_runqueue *queue,uint64_t until)
+{
+    if(until && (!queue->cgroup_refill || until<queue->cgroup_refill))queue->cgroup_refill=until;
+}
+
+static struct kernel_sched_node *cgroup_ready_pick(struct kernel_cpu *cpu,
+    struct kernel_sched_runqueue *queue,struct kernel_sched_node *first,uint64_t now)
+{
+    queue->cgroup_refill=0;
+    if(first && first->priority)return first;
+    struct kernel_sched_node *best=NULL;
+    for(struct kernel_avl_node *n=kernel_avl_first(queue->fair_root);n;
+        n=kernel_avl_next(queue->fair_root,n)) {
+        struct kernel_sched_node *fair=(struct kernel_sched_node *)n;
+        const struct kernel_task *task=fair->owner;
+        uint64_t until=kernel_cgroup_cpu_throttled(task,now);
+        if(until){note_cgroup_refill(queue,until);continue;}
+#if BOAROS_USER_SMP
+        if(user_reserved_out_locked(cpu,fair->owner))continue;
+#endif
+        if(!best || kernel_cgroup_cpu_compare(task,best->owner,kernel_cgroup_cpu_number(cpu))<0)best=fair;
+    }
+    return best;
+}
+
 struct kernel_task *ready_best_locked(void)
 {
     KERNEL_RUN_SET(runs);
     struct kernel_cpu *cpu=kernel_cpu_current();
     int eligible=rt_eligible(cpu);
-    struct kernel_sched_node *node=kernel_sched_pick(cpu_queue(cpu),eligible);
+    struct kernel_sched_runqueue *queue=cpu_queue(cpu);
+    struct kernel_sched_node *node=kernel_sched_pick(queue,eligible);
     if(node && node->priority==KERNEL_SCHED_DL_READY)return node->owner;
+    if(kernel_cgroup_cpu_active())node=cgroup_ready_pick(cpu,queue,node,kernel_time_raw_ns());
 #if BOAROS_USER_SMP
     if (!cpu->logical_id) {
         struct kernel_sched_node *service=kernel_sched_pick(&scheduler.rt_services,eligible);
@@ -1238,6 +1277,7 @@ static struct kernel_task *claim_next_locked(struct kernel_cpu *cpu,
     if (!next->idle) {
         ready_remove_owned(next);
         fair_place(next,cpu);
+        if(kernel_cgroup_cpu_active())kernel_cgroup_cpu_pick(next,kernel_cgroup_cpu_number(cpu));
         next->scheduling.fair_slice_used=0;
 #if BOAROS_USER_SMP
         if (!next->user_service && next->reservation_cpu==cpu)
@@ -1363,6 +1403,13 @@ static uint64_t scheduler_deadline_with_wait_locked(struct kernel_cpu *cpu,uint6
     }
 #endif
     struct kernel_sched_runqueue *queue=cpu_queue(cpu);
+    if(kernel_cgroup_cpu_active()) {
+        uint64_t now=cpu->rt_bandwidth.last_account_ns;
+        uint64_t quota=kernel_cgroup_cpu_delay(cpu->current,now);
+        if(quota && (!delay || quota<delay))delay=quota;
+        if(queue->cgroup_refill>now && (!delay || queue->cgroup_refill-now<delay))
+            delay=queue->cgroup_refill-now;
+    }
     if(cpu->current && cpu->current->sched_deadline) {
         uint64_t remaining=cpu->current->sched_deadline->remaining;
         if(remaining && (!delay || remaining<delay))delay=remaining;
@@ -1492,7 +1539,8 @@ static __attribute__((noinline)) int try_pull_ordinary(struct kernel_cpu *cpu,
             } else node=kernel_sched_fair_pick_cpu(&source->runqueue,cpu->logical_id);
             if (node) {
                 next=node->owner;
-                if (!scheduler_local_task(next,cpu)) return -1;
+                if (!scheduler_local_task(next,cpu) ||
+                    (kernel_cgroup_cpu_active() && kernel_cgroup_cpu_throttled(next,kernel_time_raw_ns())))return -1;
             }
             if (next) {
                 account_cpu(cpu,kernel_time_raw_ns());
@@ -1600,14 +1648,21 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     if (!local_queue_eligible(cpu,current,blocked)) return 0;
     if (remote_rt_ready(cpu)) return 0;
     struct kernel_sched_node *head=kernel_sched_pick(&cpu->runqueue,1);
-    account_cpu(cpu,kernel_time_raw_ns());
+    uint64_t now=kernel_time_raw_ns(),refill=0;
+    account_cpu(cpu,now);
+    bool grouped=kernel_cgroup_cpu_active();
+    if(grouped) {
+        head=cgroup_ready_pick(cpu,&cpu->runqueue,head,now);
+        refill=kernel_cgroup_cpu_throttled(current,now);
+        note_cgroup_refill(&cpu->runqueue,refill);
+    }
     struct kernel_task *normal=head?head->owner:0;
     int parked=blocked && current->state==KERNEL_THREAD_STATE_BLOCKED;
     struct kernel_task *oldest=ready_wait_head(cpu,normal,parked);
     struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,parked);
     if (blocked) {
         /* 唤醒在选择后继前到达时，当前栈仍归自己，无需切走再取回。 */
-        if (current->wait.ready_pending && current->state==KERNEL_THREAD_STATE_READY) {
+        if (!refill && current->wait.ready_pending && current->state==KERNEL_THREAD_STATE_READY) {
             current->wait.ready_pending=0;
             current->fair_sleep_floor=0;
             __atomic_store_n(&current->state,KERNEL_THREAD_STATE_RUNNING,__ATOMIC_RELAXED);
@@ -1622,9 +1677,11 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
         int age_due=age_candidate && !waiting;
         int expired=current->scheduling.fair_slice_used>=kernel_sched_fair_slice(&current->scheduling);
         if(expired)current->scheduling.fair_slice_used=0;
-        int due=head && current->ready_node.fair.key>=head->fair.key;
-        if (head && (current->idle || voluntary || ((rotate||expired)&&due) ||
-                     age_due || fair_preempts(normal,current,&cpu->runqueue))) {
+        int order=grouped && head && !current->idle?
+            kernel_cgroup_cpu_compare(normal,current,cpu->logical_id):0;
+        int due=head && (order?order<0:current->ready_node.fair.key>=head->fair.key);
+        if (refill || (head && (current->idle || voluntary || ((rotate||expired)&&due) ||
+                     age_due || fair_preempts(normal,current,&cpu->runqueue)))) {
             if (current->idle) cpu->idle_context_saved=1;
             else {
                 if (current->wait.ready_pending) __builtin_trap();
@@ -1683,7 +1740,7 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     /* With IRQs masked on UP, the running task and empty queue stay owned
      * through accounting and the external-deadline snapshot. */
-    if (voluntary && !scheduler.runqueue.count && !scheduler.runqueue.dl_throttled &&
+    if (voluntary && !kernel_cgroup_cpu_active() && !scheduler.runqueue.count && !scheduler.runqueue.dl_throttled &&
         !cpu->preempt_depth && cpu->current!=cpu->idle && !cpu->current->scheduling.priority &&
         !cpu->current->sched_deadline && !cpu->rotate_other && !kernel_cpu_schedule_requested(cpu)) {
         account_cpu(cpu,kernel_time_raw_ns());
@@ -1740,6 +1797,9 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
     }
 #endif
     int throttled = is_rt(current) && !rt_eligible(cpu);
+    uint64_t group_refill=kernel_cgroup_cpu_active()?
+        kernel_cgroup_cpu_throttled(current,kernel_time_raw_ns()):0;
+    if(group_refill)throttled=1;
     if(current->sched_deadline && !__atomic_load_n(&current->terminate_requested,__ATOMIC_RELAXED)) {
         if(voluntary)current->sched_deadline->remaining=0;
         throttled=!current->sched_deadline->remaining;
@@ -1761,8 +1821,11 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
         higher=next->sched_deadline->absolute<current->sched_deadline->absolute;
     int fair_expired=!current->scheduling.priority && current->scheduling.fair_slice_used>=kernel_sched_fair_slice(&current->scheduling);
     if(fair_expired)current->scheduling.fair_slice_used=0;
+    int group_order=kernel_cgroup_cpu_active() && next && !current->idle &&
+        !current->scheduling.priority && !next->scheduling.priority?
+        kernel_cgroup_cpu_compare(next,current,kernel_cgroup_cpu_number(cpu)):0;
     int rotate=voluntary||expired||((rotate_other||fair_expired)&&!current->scheduling.priority&&next&&
-        current->ready_node.fair.key>=next->ready_node.fair.key);
+        (group_order?group_order<0:current->ready_node.fair.key>=next->ready_node.fair.key));
     /* 当前任务尚未入队；yield/片尾只可轮转同级，不能把低优先级当成替代者。 */
     int same_priority = next && next->scheduling.priority == current->scheduling.priority;
     int disallowed = 0;
@@ -1803,6 +1866,8 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
 #endif
     } else cpu->idle_context_saved = 1U;
     selected = claim_next_locked(cpu,current,ready_wait_pick(cpu,next,oldest,0));
+    /* The old stack still owns its READY task until switch completion. */
+    if(group_refill)note_cgroup_refill(cpu_queue(cpu),group_refill);
     deadline = scheduler_deadline_locked(cpu);
     }
     if (!selected) __builtin_trap();

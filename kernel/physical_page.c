@@ -1,3 +1,4 @@
+#include <kernel/memory_cgroup.h>
 #include <kernel/cost.h>
 #include <kernel/irq.h>
 #include <kernel/console.h>
@@ -35,6 +36,7 @@ enum physical_page_state {
     PHYSICAL_PAGE_STATE_INTERNAL,
 };
 
+/* Allocated heads use the free-list words for an optional memory owner. */
 struct physical_page_metadata {
     uint32_t next;
     uint32_t previous;
@@ -745,6 +747,33 @@ static void mark_head(struct physical_page_allocator *a, uint32_t page, unsigned
     page_written(work);
 }
 
+#define PAGE_STATE_CGROUP (1U<<14)
+
+static struct kernel_cgroup *page_cgroup_owner(const struct physical_page_metadata *m)
+{
+    if (!(m->cache_state&PAGE_STATE_CGROUP)) return NULL;
+    return (struct kernel_cgroup *)(uintptr_t)((uint64_t)m->previous<<32|m->next);
+}
+
+static void set_cgroup_owner(struct physical_page_metadata *m,struct kernel_cgroup *owner)
+{
+    uint64_t pointer=(uintptr_t)owner;
+    m->next=(uint32_t)pointer;m->previous=(uint32_t)(pointer>>32);
+    m->cache_state|=PAGE_STATE_CGROUP;
+}
+
+void physical_page_set_cgroup_owner(struct physical_page_allocator *allocator,
+    uint64_t address,struct kernel_cgroup *owner)
+{
+    PAGE_METADATA_SCOPE(work,allocator);
+    uint32_t index;
+    if(!page_lookup_work(allocator,address,NULL,&index,&work))__builtin_trap();
+    struct physical_page_metadata *m=&allocator->metadata[index];
+    if(m->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || !m->reference_count ||
+       (m->cache_state&PAGE_STATE_CGROUP))__builtin_trap();
+    set_cgroup_owner(m,owner);
+}
+
 static int head_valid(const struct physical_page_allocator *a, const struct buddy_owner *owner,
                       struct page_work *work)
 {
@@ -754,7 +783,8 @@ static int head_valid(const struct physical_page_allocator *a, const struct budd
         return 0;
     if (owner->state == BUDDY_FREE)
         return m->state == PHYSICAL_PAGE_STATE_FREE_HEAD && !m->reference_count && !m->cache_state;
-    if (m->next != PHYSICAL_PAGE_INDEX_NONE || m->previous != PHYSICAL_PAGE_INDEX_NONE)
+    if (!(m->cache_state&PAGE_STATE_CGROUP) &&
+        (m->next != PHYSICAL_PAGE_INDEX_NONE || m->previous != PHYSICAL_PAGE_INDEX_NONE))
         return 0;
     if (owner->state == BUDDY_INTERNAL)
         return m->state == PHYSICAL_PAGE_STATE_INTERNAL && !m->reference_count && !m->cache_state;
@@ -777,7 +807,8 @@ void physical_page_publish_cache_state(struct physical_page_allocator *allocator
     if (!page_lookup(allocator,address,NULL,&index)) __builtin_trap();
     struct physical_page_metadata *page=&allocator->metadata[index];
     if (page->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || page->order) __builtin_trap();
-    uint16_t flags=(dirty ? PAGE_FLAG_DIRTY : 0) | (writeback ? PAGE_FLAG_WRITEBACK : 0);
+    uint16_t flags=(page->cache_state&PAGE_STATE_CGROUP) |
+        (dirty ? PAGE_FLAG_DIRTY : 0) | (writeback ? PAGE_FLAG_WRITEBACK : 0);
     __atomic_store_n(&page->cache_state,flags,__ATOMIC_RELAXED);
 }
 
@@ -805,7 +836,7 @@ unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
         struct buddy_owner owner;
         if (!owner_walk(allocator,root,index,&owner,NULL)) __builtin_trap();
         if (owner.state==BUDDY_ALLOCATED) {
-            uint16_t flags=__atomic_load_n(&allocator->metadata[owner.first].cache_state,__ATOMIC_RELAXED);
+            uint16_t flags=__atomic_load_n(&allocator->metadata[owner.first].cache_state,__ATOMIC_RELAXED)&~PAGE_STATE_CGROUP;
             if (!owner.order && owner.first==index) output[i]=flags;
             else if (flags&PAGE_STATE_THP) output[i]=PAGE_FLAG_THP |
                 (owner.first==index ? PAGE_FLAG_COMPOUND_HEAD : PAGE_FLAG_COMPOUND_TAIL);
@@ -1380,20 +1411,21 @@ static void reclaim_hooks_release(struct physical_page_reclaim_hooks *hooks)
  * count do not change: ownership changes from one extent to its base pages. */
 static void split_allocated_pages(struct physical_page_allocator *a,
     const struct physical_page_root *root, uint64_t node, uint32_t page,
-    unsigned order, struct page_work *work)
+    unsigned order, struct page_work *work,struct kernel_cgroup *charge)
 {
     if (!order) {
         tree_set(a, root, node, BUDDY_ALLOCATED, work);
         mark_head(a, page, 0, PHYSICAL_PAGE_STATE_ALLOCATED_HEAD, work);
+        if(charge)set_cgroup_owner(&a->metadata[page],kernel_cgroup_get(charge));
         return;
     }
     if (tree_get(a, root, 2*node+1, work) != BUDDY_INACTIVE ||
         tree_get(a, root, 2*node+2, work) != BUDDY_INACTIVE)
         __builtin_trap();
     tree_set(a, root, node, BUDDY_SPLIT, work);
-    split_allocated_pages(a, root, 2*node+1, page, order-1, work);
+    split_allocated_pages(a, root, 2*node+1, page, order-1, work,charge);
     split_allocated_pages(a, root, 2*node+2,
-        page+(uint32_t)order_page_count(order-1), order-1, work);
+        page+(uint32_t)order_page_count(order-1), order-1, work,charge);
 }
 
 void physical_page_mark_thp(struct physical_page_allocator *a,uint64_t address)
@@ -1401,9 +1433,10 @@ void physical_page_mark_thp(struct physical_page_allocator *a,uint64_t address)
     PAGE_METADATA_SCOPE(work,a);
     uint32_t index;
     if (!page_lookup_work(a,address,0,&index,&work) || !a->metadata[index].order ||
-        a->metadata[index].state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || a->metadata[index].cache_state)
+        a->metadata[index].state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD ||
+        (a->metadata[index].cache_state&~PAGE_STATE_CGROUP))
         __builtin_trap();
-    a->metadata[index].cache_state=PAGE_STATE_THP;
+    a->metadata[index].cache_state|=PAGE_STATE_THP;
     __atomic_fetch_add(&a->transparent_huge_pages,order_page_count(a->metadata[index].order),__ATOMIC_RELAXED);
 }
 
@@ -1428,9 +1461,10 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
         if (!page_lookup_work(a,address+offset*BOAROS_PAGE_SIZE,0,&index,&work) ||
             !owner_find(a,index,&owner,&work) || owner.first!=index ||
             owner.state!=BUDDY_ALLOCATED || a->metadata[index].reference_count!=1 ||
-            (offset==0 && (owner.order!=order || a->metadata[index].cache_state!=PAGE_STATE_THP)))
+            (offset==0 && (owner.order!=order || !(a->metadata[index].cache_state&PAGE_STATE_THP))))
             __builtin_trap();
         if (!offset) __atomic_fetch_sub(&a->transparent_huge_pages,pages,__ATOMIC_RELAXED);
+        struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[index]);
         /* Both subtrees remain valid, independently owned allocations at
          * every unlock. Work on at most sixteen base pages per critical section. */
         while (owner.order>group_order) {
@@ -1442,10 +1476,15 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
             tree_set(a,owner.root,left+1,BUDDY_ALLOCATED,&work);
             mark_head(a,index,next_order,PHYSICAL_PAGE_STATE_ALLOCATED_HEAD,&work);
             mark_head(a,right_page,next_order,PHYSICAL_PAGE_STATE_ALLOCATED_HEAD,&work);
+            if(charge) {
+                set_cgroup_owner(&a->metadata[index],charge);
+                set_cgroup_owner(&a->metadata[right_page],kernel_cgroup_get(charge));
+            }
             owner.node=left;
             owner.order=next_order;
         }
-        split_allocated_pages(a,owner.root,owner.node,index,owner.order,&work);
+        split_allocated_pages(a,owner.root,owner.node,index,owner.order,&work,charge);
+        if(charge)kernel_cgroup_memory_release(charge,0);
     }
 }
 
@@ -1469,7 +1508,7 @@ static unsigned allocate_base_batch_locked(struct physical_page_allocator *a,
             if (status != PHYSICAL_PAGE_STATUS_EMPTY) __builtin_trap();
             break;
         }
-        if (order) split_allocated_pages(a, owner.root, owner.node, owner.first, order, work);
+        if (order) split_allocated_pages(a, owner.root, owner.node, owner.first, order, work,NULL);
         unsigned pages = 1U << order;
         for (unsigned i=0; i<pages; i++) addresses[completed++] = base + (uint64_t)i * BOAROS_PAGE_SIZE;
     }
@@ -1551,7 +1590,7 @@ static enum physical_page_status allocate_contiguous(
             owner.order!=order || owner.state!=BUDDY_ALLOCATED ||
             a->metadata[page].reference_count!=1)
             __builtin_trap();
-        split_allocated_pages(a,owner.root,owner.node,page,order,&work);
+        split_allocated_pages(a,owner.root,owner.node,page,order,&work,NULL);
     }
     *address=base;
     return PHYSICAL_PAGE_STATUS_OK;
@@ -1715,6 +1754,8 @@ static __attribute__((noinline)) uint32_t physical_page_release_owner(struct phy
     if (a->available_pages > a->total_pages ||
         pages > a->total_pages - a->available_pages)
         physical_page_release_fatal(a, address, order, "available-count", address);
+    struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[page]);
+    if(charge)kernel_cgroup_memory_release(charge,pages);
     tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
     mark_head(a, page, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
     while (owner.order < owner.root->order)

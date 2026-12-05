@@ -12,13 +12,16 @@
 enum {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_EVENTS_LOCAL,
+    CG_CPU_MAX, CG_CPU_WEIGHT, CG_MEMORY_CURRENT, CG_MEMORY_MAX,
 };
+#define CGROUP_CONTROLLERS (CGROUP_PIDS|CGROUP_CPU|CGROUP_MEMORY)
 #define CG_PIDS_UNLIMITED UINT64_C(4194305)
 static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threads",
     "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events",
-    "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local"};
+    "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local",
+    "cpu.max", "cpu.weight", "memory.current", "memory.max"};
 static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
-    0644,0444,0444,0444,0444};
+    0644,0444,0444,0444,0444,0644,0644,0444,0644};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
 struct cgroup_namespace {
     struct kernel_namespace base;
@@ -29,6 +32,7 @@ static struct cgroup_namespace initial_namespace={
     .root=&root_group,
 };
 static bool nsdelegate;
+static struct kernel_cgroup *retired_memory_groups;
 static struct kernel_cgroup *groups=&root_group;
 static uint64_t next_id=2,device_id;
 static unsigned initialized;
@@ -37,6 +41,7 @@ struct cgroup_node { struct kernel_vfs_node node; struct cgroup_node *next; };
 struct cgroup_mount { struct kernel_vfs_mount mount; struct kernel_vfs_instance instance; };
 static struct kernel_vfs_backend cgroup_ops;
 struct kernel_cgroup *kernel_cgroup_root(void){return &root_group;}
+unsigned kernel_cgroup_active_mask;
 struct kernel_namespace *kernel_cgroup_namespace_initial(void)
 { return &initial_namespace.base; }
 struct kernel_cgroup *kernel_cgroup_namespace_root(const struct kernel_namespace *ns)
@@ -107,32 +112,68 @@ struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *g)
     if(g && g!=&root_group && __atomic_fetch_add(&g->refs,1,__ATOMIC_RELAXED)==UINT32_MAX)__builtin_trap();
     return g;
 }
+static struct kernel_cgroup *free_group(struct kernel_cgroup *g)
+{
+    if(g->linked || g->members || g->dying_members || g->children || g->nodes || g->memory_pages)
+        __builtin_trap();
+    struct kernel_cgroup *p=g->parent;
+    if(g->registered) {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        struct kernel_cgroup **link=&groups;
+        while(*link!=g)link=&(*link)->all_next;
+        *link=g->all_next;
+    }
+    __atomic_fetch_sub(&allocated_groups,1,__ATOMIC_RELAXED);
+    kernel_heap_release(g->heap,g);
+    return p;
+}
 void kernel_cgroup_put(struct kernel_cgroup *g)
 {
-    while(g && g!=&root_group) {
-        if(__atomic_fetch_sub(&g->refs,1,__ATOMIC_ACQ_REL)!=1)return;
-        if(g->linked || g->members || g->dying_members || g->children || g->nodes)__builtin_trap();
-        struct kernel_cgroup *p=g->parent;
-        if(g->registered) {
-            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            struct kernel_cgroup **link=&groups;
-            while(*link!=g)link=&(*link)->all_next;
-            *link=g->all_next;
-        }
-        __atomic_fetch_sub(&allocated_groups,1,__ATOMIC_RELAXED);
-        kernel_heap_release(g->heap,g);g=p;
+    while(g && g!=&root_group && __atomic_fetch_sub(&g->refs,1,__ATOMIC_ACQ_REL)==1)
+        g=free_group(g);
+}
+
+extern uint32_t kernel_vfs_reap_pending;
+void kernel_cgroup_memory_release(struct kernel_cgroup *g,uint64_t pages)
+{
+    if(pages)for(struct kernel_cgroup *p=g;p->parent;p=p->parent)
+        __atomic_fetch_sub(&p->memory_pages,pages,__ATOMIC_RELAXED);
+    if(__atomic_fetch_sub(&g->refs,1,__ATOMIC_ACQ_REL)!=1)return;
+    struct kernel_cgroup *first=__atomic_load_n(&retired_memory_groups,__ATOMIC_RELAXED);
+    do g->retired_next=first;
+    while(!__atomic_compare_exchange_n(&retired_memory_groups,&first,g,1,__ATOMIC_RELEASE,__ATOMIC_RELAXED));
+    __atomic_store_n(&kernel_vfs_reap_pending,1,__ATOMIC_RELEASE);
+}
+
+bool kernel_cgroup_memory_pending(void)
+{return __atomic_load_n(&retired_memory_groups,__ATOMIC_ACQUIRE)!=NULL;}
+
+void kernel_cgroup_memory_drain(void)
+{
+    if(!kernel_cgroup_memory_pending())return;
+    struct kernel_cgroup *list=__atomic_exchange_n(&retired_memory_groups,NULL,__ATOMIC_ACQUIRE);
+    while(list) {
+        struct kernel_cgroup *next=list->retired_next;
+        kernel_cgroup_put(free_group(list));
+        list=next;
     }
 }
 static struct kernel_vfs_timespec now(void)
 {uint64_t t=kernel_time_realtime_ns();return (struct kernel_vfs_timespec){t/1000000000,t%1000000000};}
 static unsigned kind(uint64_t id){return id&15;}
+static unsigned controller(unsigned k)
+{return k<CG_PIDS_MAX?0:k<CG_CPU_MAX?CGROUP_PIDS:k<CG_MEMORY_CURRENT?CGROUP_CPU:CGROUP_MEMORY;}
+static uint64_t *controller_inode(struct kernel_cgroup *g,unsigned bit)
+{return bit==CGROUP_PIDS?&g->pids_inode:bit==CGROUP_CPU?&g->cpu_inode:&g->memory_inode;}
+static unsigned controllers(const struct kernel_cgroup *g)
+{return (g->pids_inode?CGROUP_PIDS:0)|(g->cpu_inode?CGROUP_CPU:0)|(g->memory_inode?CGROUP_MEMORY:0);}
 static uint64_t ino(const struct kernel_cgroup *g,unsigned k)
-{return ((k>=CG_PIDS_MAX?g->pids_inode:g->id)<<4)|k;}
+{return ((k<CG_PIDS_MAX?g->id:k<CG_CPU_MAX?g->pids_inode:k<CG_MEMORY_CURRENT?g->cpu_inode:g->memory_inode)<<4)|k;}
 /* Callers hold wait_domain: no object allocation, disposal or uaccess here. */
 static struct kernel_cgroup *find(uint64_t id)
 {for(struct kernel_cgroup *g=groups;g;g=g->all_next)if(g->id==id)return g;return NULL;}
-static struct kernel_cgroup *find_pids(uint64_t id)
-{for(struct kernel_cgroup *g=groups;g;g=g->all_next)if(g->pids_inode==id)return g;return NULL;}
+static struct kernel_cgroup *find_control(uint64_t id,unsigned bit)
+{for(struct kernel_cgroup *g=groups;g;g=g->all_next)if(*controller_inode(g,bit)==id)return g;return NULL;}
 static struct kernel_cgroup *child(struct kernel_cgroup *p,const char *s,size_t n)
 {for(struct kernel_cgroup *g=p->children;g;g=g->next)if(strlen(g->name)==n&&!memcmp(g->name,s,n))return g;return NULL;}
 static void set_stat(struct kernel_cgroup *g,unsigned k,uint32_t uid,uint32_t gid,
@@ -146,7 +187,7 @@ static void initialize_stat(struct kernel_cgroup *g,uint32_t uid,uint32_t gid,st
 {for(unsigned k=0;k<CG_PIDS_MAX;k++)set_stat(g,k,uid,gid,time);}
 static int available(const struct kernel_cgroup *g,unsigned k)
 {
-    return k<KERNEL_CGROUP_FILES && (k>=CG_PIDS_MAX ? !!g->pids_inode :
+    return k<KERNEL_CGROUP_FILES && (k>=CG_PIDS_MAX ? !!(controllers(g)&controller(k)) :
         (g!=&root_group || (k!=CG_EVENTS && k!=CG_TYPE)));
 }
 static int node_live(const struct kernel_vfs_node *n,const struct kernel_cgroup *g)
@@ -154,15 +195,22 @@ static int node_live(const struct kernel_vfs_node *n,const struct kernel_cgroup 
     unsigned k=kind(n->inode);
     return g->linked && available(g,k) && n->inode==ino(g,k);
 }
-static void pids_files_enable(struct kernel_cgroup *g,const struct kernel_credentials *owner,
-    struct kernel_vfs_timespec time)
+static void enable_controller(struct kernel_cgroup *g,unsigned bit,
+    const struct kernel_credentials *owner,struct kernel_vfs_timespec time)
 {
-    g->pids_inode=next_id++;
-    g->pids_limit=CG_PIDS_UNLIMITED;
-    g->pids_peak=g->pids_current;
-    g->pids_events=g->pids_events_local=0;
+    if(bit==CGROUP_PIDS) {
+        g->pids_limit=CG_PIDS_UNLIMITED;
+        g->pids_peak=g->pids_current;
+        g->pids_events=g->pids_events_local=0;
+    } else if(bit==CGROUP_CPU) {
+        KERNEL_RAW_SCOPE(guard,&g->cpu_bandwidth);
+        g->cpu_quota=UINT64_MAX;g->cpu_period=100000000;
+        g->cpu_used=g->cpu_start=0;
+        __atomic_store_n(&g->cpu_weight,100,__ATOMIC_RELAXED);
+    } else __atomic_store_n(&g->memory_limit,UINT64_MAX,__ATOMIC_RELAXED);
+    __atomic_store_n(controller_inode(g,bit),next_id++,__ATOMIC_RELEASE);
     for(unsigned k=CG_PIDS_MAX;k<KERNEL_CGROUP_FILES;k++)
-        set_stat(g,k,owner->fsuid,owner->fsgid,time);
+        if(controller(k)==bit)set_stat(g,k,owner->fsuid,owner->fsgid,time);
 }
 static int dac(struct kernel_cgroup *g,unsigned k,const struct kernel_credentials *c,unsigned access)
 {struct kernel_vfs_stat *s=&g->stat[k];return kernel_vfs_dac_permission(s->mode,s->uid,s->gid,access,c);}
@@ -193,7 +241,7 @@ int kernel_cgroup_migration_permission(struct kernel_cgroup *src,struct kernel_c
 static int domain_valid(const struct kernel_cgroup *g)
 {
     for(g=g->parent;g && g->parent;g=g->parent)
-        if(g->pids_subtree && g->members)return 0;
+        if(g->subtree && g->members)return 0;
     return 1;
 }
 static int has_populated_child(const struct kernel_cgroup *g)
@@ -208,14 +256,15 @@ static int has_populated_child(const struct kernel_cgroup *g)
 }
 int kernel_cgroup_domain_locked(const struct kernel_cgroup *g)
 {
-    if(!root_group.pids_subtree || !g->parent)return 0;
+    if(!root_group.subtree || !g->parent)return 0;
     if(!domain_valid(g))return -KERNEL_EOPNOTSUPP;
-    if(g->pids_subtree && has_populated_child(g))return -KERNEL_EBUSY;
+    if((g->subtree&(CGROUP_CPU|CGROUP_MEMORY)) ||
+       ((g->subtree&CGROUP_PIDS) && has_populated_child(g)))return -KERNEL_EBUSY;
     return 0;
 }
 int kernel_cgroup_pids_check_locked(struct kernel_cgroup *g)
 {
-    if(!root_group.pids_subtree)return 0;
+    if(!(root_group.subtree&CGROUP_PIDS))return 0;
     for(;g->parent;g=g->parent) {
         if(!g->pids_inode || g->pids_current<g->pids_limit)continue;
         g->pids_events_local++;
@@ -241,7 +290,7 @@ static void pids_remove(struct kernel_cgroup *g,struct kernel_cgroup *end,unsign
 void kernel_cgroup_task_add_locked(struct kernel_cgroup *g)
 {
     g->members++;
-    if(root_group.pids_subtree)pids_add(g,&root_group,1);
+    if(root_group.subtree&CGROUP_PIDS)pids_add(g,&root_group,1);
 }
 void kernel_cgroup_task_depart_locked(struct kernel_cgroup *g)
 {
@@ -253,12 +302,12 @@ void kernel_cgroup_task_release_locked(struct kernel_cgroup *g)
 {
     if(!g->dying_members)__builtin_trap();
     g->dying_members--;
-    if(root_group.pids_subtree)pids_remove(g,&root_group,1);
+    if(root_group.subtree&CGROUP_PIDS)pids_remove(g,&root_group,1);
 }
 void kernel_cgroup_pids_move_locked(struct kernel_cgroup *src,struct kernel_cgroup *dst,
     struct kernel_cgroup *parent,unsigned count)
 {
-    if(!root_group.pids_subtree || !count)return;
+    if(!(root_group.subtree&CGROUP_PIDS) || !count)return;
     if(!src)src=&root_group;
     if(!dst)dst=&root_group;
     if(!parent)parent=common_parent(src,dst);
@@ -309,12 +358,12 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
     struct kernel_vfs_node *n=&cn->node;int r=0;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);unsigned k=kind(id);
-        struct kernel_cgroup *g=k>=CG_PIDS_MAX?find_pids(id>>4):find(id>>4);
+        struct kernel_cgroup *g=k>=CG_PIDS_MAX?find_control(id>>4,controller(k)):find(id>>4);
         if(!g || !g->linked || !available(g,k))r=-KERNEL_ENOENT;
         else {
             n->inode=id;n->backend_data=kernel_cgroup_get(g);n->mode=g->stat[k].mode;n->uid=g->stat[k].uid;n->gid=g->stat[k].gid;
             if(k){
-                if(k<CG_PIDS_MAX || k==CG_PIDS_MAX)n->generated_control=KERNEL_VFS_CONTROL_WRITE;
+                if(modes[k]&0222)n->generated_control=KERNEL_VFS_CONTROL_WRITE;
                 if(k!=CG_PROCS && k!=CG_THREADS)n->generated_control|=KERNEL_VFS_CONTROL_READ;
                 n->max_size=UINT64_MAX;}
             cn->next=g->nodes;g->nodes=cn;
@@ -339,18 +388,20 @@ static int mkdir_inode(struct kernel_vfs_mount *m,uint64_t parent,const char *na
     struct kernel_vfs_instance *i=m->private_data;struct kernel_cgroup *g=NULL;
     if(kernel_heap_allocate_zeroed(i->heap,1,sizeof(*g),(void **)&g))return -KERNEL_ENOMEM;
     g->heap=i->heap;g->refs=1;memcpy(g->name,name,length+1);
+    kernel_raw_lock_init(&g->cpu_bandwidth,KERNEL_RAW_RANK_RUNQUEUE+1);
     struct kernel_vfs_timespec time=now();const struct kernel_credentials *c=kernel_credentials_current();int r=0;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>4);
         if(!p || !p->linked)r=-KERNEL_ENOENT;
         else if(child(p,name,length))r=-KERNEL_EEXIST;
-        else if(next_id+p->pids_subtree>=UINT64_MAX/16)r=-KERNEL_ENOSPC;
+        else if(next_id+3>=UINT64_MAX/16)r=-KERNEL_ENOSPC;
         else {
             for(unsigned k=1;k<KERNEL_CGROUP_FILES;k++)
                 if(available(p,k) && !strcmp(names[k],name)){r=-KERNEL_EEXIST;break;}
             if(!r){g->id=next_id++;g->parent=kernel_cgroup_get(p);g->linked=g->registered=1;
                 initialize_stat(g,c->fsuid,c->fsgid,time);g->stat[0].mode=KERNEL_VFS_S_IFDIR|(mode&0777&~umask);
-                if(p->pids_subtree)pids_files_enable(g,c,time);
+                for(unsigned bit=CGROUP_PIDS;bit<=CGROUP_MEMORY;bit<<=1)
+                    if(p->subtree&bit)enable_controller(g,bit,c,time);
                 __atomic_fetch_add(&allocated_groups,1,__ATOMIC_RELAXED);
                 g->next=p->children;p->children=g;g->all_next=groups;groups=g;
                 p->stat[0].nlink++;p->stat[0].mtime=p->stat[0].ctime=time;}
@@ -459,16 +510,23 @@ static int parse_number(const char *text,size_t length,uint64_t *number)
     if(negative && value)return -KERNEL_EINVAL;
     *number=value;return 0;
 }
-static int parse_subtree(const char *text,size_t length,int *enable)
+static const char *const controller_names[]={"pids","cpu","memory"};
+static int parse_subtree(const char *text,size_t length,unsigned *enabled,unsigned *disabled)
 {
     size_t position=0;
     while(position<length) {
-        if(text[position]==' '){position++;continue;}
+        if(whitespace(text[position])){position++;continue;}
         size_t end=position;
-        while(end<length && text[end]!=' ')end++;
-        if(end-position!=5 || (text[position]!='+' && text[position]!='-') ||
-            memcmp(text+position+1,"pids",4))return -KERNEL_EINVAL;
-        *enable=text[position]=='+';
+        while(end<length && !whitespace(text[end]))end++;
+        char action=text[position++];
+        if(action!='+' && action!='-')return -KERNEL_EINVAL;
+        unsigned bit=0;
+        for(unsigned i=0;i<3;i++)
+            if(strlen(controller_names[i])==end-position &&
+               !memcmp(text+position,controller_names[i],end-position))bit=1U<<i;
+        if(!bit)return -KERNEL_EINVAL;
+        if(action=='+'){*enabled|=bit;*disabled&=~bit;}
+        else {*disabled|=bit;*enabled&=~bit;}
         position=end;
     }
     return 0;
@@ -481,31 +539,94 @@ static void recount_pids(void)
     for(struct kernel_cgroup *g=groups;g->parent;g=g->all_next)
         if(g->parent->parent)g->parent->pids_current+=g->pids_current;
 }
-static int set_subtree_locked(struct kernel_cgroup *g,int enable,const struct kernel_credentials *owner,
-    struct kernel_vfs_timespec time)
+static int set_subtree_locked(struct kernel_cgroup *g,unsigned enable,unsigned disable,
+    const struct kernel_credentials *owner,struct kernel_vfs_timespec time)
 {
     if(!g->linked)return -KERNEL_ENODEV;
-    if(enable<0 || (unsigned)enable==g->pids_subtree)return 0;
-    if(enable) {
-        if(g->parent && !g->pids_inode)return -KERNEL_ENOENT;
-        if(!domain_valid(g))return -KERNEL_EOPNOTSUPP;
-        if(g->parent && g->members && has_populated_child(g))return -KERNEL_EBUSY;
-        uint64_t needed=0;
-        for(struct kernel_cgroup *c=g->children;c;c=c->next) {
-            needed++;
-            for(struct kernel_cgroup *d=c->children;d;d=d->next)
-                for(unsigned k=CG_PIDS_MAX;k<KERNEL_CGROUP_FILES;k++)
-                    if(!strcmp(d->name,names[k]))return -KERNEL_EEXIST;
-        }
-        if(needed>=UINT64_MAX/16-next_id)return -KERNEL_ENOSPC;
-        if(!g->parent)recount_pids();
-        for(struct kernel_cgroup *c=g->children;c;c=c->next)pids_files_enable(c,owner,time);
-    } else {
-        for(struct kernel_cgroup *c=g->children;c;c=c->next)
-            if(c->pids_subtree)return -KERNEL_EBUSY;
-        for(struct kernel_cgroup *c=g->children;c;c=c->next)c->pids_inode=0;
+    enable&=~g->subtree;disable&=g->subtree;
+    if(!enable && !disable)return 0;
+    if(g->parent && (enable&~controllers(g)))return -KERNEL_ENOENT;
+    if(enable && !domain_valid(g))return -KERNEL_EOPNOTSUPP;
+    if(g->parent && g->members &&
+       ((enable&(CGROUP_CPU|CGROUP_MEMORY)) || (enable && has_populated_child(g))))return -KERNEL_EBUSY;
+    uint64_t needed=0;
+    for(struct kernel_cgroup *c=g->children;c;c=c->next) {
+        if(c->subtree&disable)return -KERNEL_EBUSY;
+        needed+=!!(enable&CGROUP_PIDS)+!!(enable&CGROUP_CPU)+!!(enable&CGROUP_MEMORY);
+        for(struct kernel_cgroup *d=c->children;enable && d;d=d->next)
+            for(unsigned k=CG_PIDS_MAX;k<KERNEL_CGROUP_FILES;k++)
+                if((enable&controller(k)) && !strcmp(d->name,names[k]))return -KERNEL_EEXIST;
     }
-    g->pids_subtree=enable;
+    if(needed>=UINT64_MAX/16-next_id)return -KERNEL_ENOSPC;
+    if(!g->parent && (enable&CGROUP_PIDS))recount_pids();
+    for(struct kernel_cgroup *c=g->children;c;c=c->next)
+        for(unsigned bit=CGROUP_PIDS;bit<=CGROUP_MEMORY;bit<<=1) {
+            if(enable&bit)enable_controller(c,bit,owner,time);
+            if(disable&bit)__atomic_store_n(controller_inode(c,bit),0,__ATOMIC_RELEASE);
+        }
+    __atomic_store_n(&g->subtree,(g->subtree|enable)&~disable,__ATOMIC_RELEASE);
+    if(!g->parent)__atomic_store_n(&kernel_cgroup_active_mask,g->subtree,__ATOMIC_RELEASE);
+    if((enable|disable)&CGROUP_CPU)kernel_cgroup_cpu_changed_locked();
+    return 0;
+}
+
+static const char *controller_list(unsigned mask,char buffer[24])
+{
+    size_t used=0;
+    for(unsigned i=0;i<3;i++)if(mask&(1U<<i)) {
+        if(used)buffer[used++]=' ';
+        size_t len=strlen(controller_names[i]);
+        memcpy(buffer+used,controller_names[i],len);used+=len;
+    }
+    if(used)buffer[used++]='\n';
+    buffer[used]=0;
+    return buffer;
+}
+
+static int cpu_configuration(struct kernel_cgroup *g,unsigned k,const char *text,size_t length)
+{
+    if(k==CG_CPU_WEIGHT) {
+        uint64_t weight;
+        int error=parse_number(text,length,&weight);
+        if(error)return error;
+        if(weight<1 || weight>10000)return -KERNEL_ERANGE;
+        __atomic_store_n(&g->cpu_weight,(uint32_t)weight,__ATOMIC_RELAXED);
+        return 0;
+    }
+    size_t count=0;
+    while(count<length && !whitespace(text[count]))count++;
+    uint64_t quota=UINT64_MAX,period=0;
+    if(count!=3 || memcmp(text,"max",3)) {
+        if(parse_number(text,count,&quota) || quota<1000 || quota>UINT64_MAX/1000)return -KERNEL_EINVAL;
+        quota*=1000;
+    }
+    size_t pos=count;while(pos<length && whitespace(text[pos]))pos++;
+    if(pos<length && (parse_number(text+pos,length-pos,&period) || period<1000 || period>1000000))
+        return -KERNEL_EINVAL;
+    KERNEL_RAW_SCOPE(guard,&g->cpu_bandwidth);
+    g->cpu_quota=quota;
+    if(period)g->cpu_period=period*1000;
+    g->cpu_used=g->cpu_start=0;
+    return 0;
+}
+static int memory_limit_value(const char *text,size_t length,uint64_t *pages)
+{
+    if(length==3 && !memcmp(text,"max",3)){*pages=UINT64_MAX;return 0;}
+    if(!length)return -KERNEL_EINVAL;
+    unsigned shift=0;
+    switch(text[length-1]) {
+    case 'k':case 'K':shift=10;break;
+    case 'm':case 'M':shift=20;break;
+    case 'g':case 'G':shift=30;break;
+    case 't':case 'T':shift=40;break;
+    case 'p':case 'P':shift=50;break;
+    case 'e':case 'E':shift=60;break;
+    }
+    uint64_t bytes;
+    int error=parse_number(text,length-!!shift,&bytes);
+    if(error)return error;
+    if(bytes>UINT64_MAX>>shift)return -KERNEL_ERANGE;
+    *pages=(bytes<<shift)>>BOAROS_PAGE_SHIFT;
     return 0;
 }
 static const char *decimal(uint64_t number,const char *prefix,char buffer[32])
@@ -532,12 +653,13 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             if(parse_number(bytes+begin,end-begin,&pid) || pid>INT32_MAX)return -KERNEL_EINVAL;
             int r=kernel_cgroup_move(g,(int32_t)pid,k==CG_THREADS,kernel_credentials_current(),ns);if(r)return r;
         }else if(k==CG_SUBTREE){
-            int enable=-1,r=parse_subtree(bytes+begin,end-begin,&enable);
+            unsigned enable=0,disable=0;
+            int r=parse_subtree(bytes+begin,end-begin,&enable,&disable);
             if(r)return r;
             struct kernel_vfs_timespec time=now();
             const struct kernel_credentials *owner=kernel_credentials_current();
             KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            r=set_subtree_locked(g,enable,owner,time);if(r)return r;
+            r=set_subtree_locked(g,enable,disable,owner,time);if(r)return r;
         }else if(k==CG_PIDS_MAX) {
             uint64_t max=CG_PIDS_UNLIMITED;
             if(end-begin!=3 || memcmp(bytes+begin,"max",3)) {
@@ -547,32 +669,68 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
             if(!node_live(n,g))return -KERNEL_ENODEV;
             g->pids_limit=max;
+        }else if(k==CG_CPU_MAX || k==CG_CPU_WEIGHT) {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if(!node_live(n,g))return -KERNEL_ENODEV;
+            int error=cpu_configuration(g,k,bytes+begin,end-begin);
+            if(error)return error;
+            kernel_cgroup_cpu_changed_locked();
+        }else if(k==CG_MEMORY_MAX) {
+            uint64_t max;
+            int error=memory_limit_value(bytes+begin,end-begin,&max);
+            if(error)return error;
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if(!node_live(n,g))return -KERNEL_ENODEV;
+            __atomic_store_n(&g->memory_limit,max,__ATOMIC_RELEASE);
         }else if(k==CG_TYPE){return end-begin==8&&!memcmp(bytes+begin,"threaded",8)?-KERNEL_EOPNOTSUPP:-KERNEL_EINVAL;}
         else return -KERNEL_EACCES;
         *count=size;*offset+=size;return 0;
     }
     if(k==CG_PROCS || k==CG_THREADS)return -KERNEL_EINVAL;
     const char *text="";
-    uint64_t value=0;
+    uint64_t value=0,period=0;
+    char list[24];
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if(!node_live(n,g))return -KERNEL_ENODEV;
         switch(k) {
-        case CG_CONTROLLERS:if(!g->parent || g->pids_inode)text="pids\n";break;
-        case CG_SUBTREE:if(g->pids_subtree)text="pids\n";break;
+        case CG_CONTROLLERS:text=controller_list(!g->parent?CGROUP_CONTROLLERS:controllers(g),list);break;
+        case CG_SUBTREE:text=controller_list(g->subtree,list);break;
         case CG_TYPE:text=!domain_valid(g)?"domain invalid\n":
-            g->members && g->pids_subtree?"domain threaded\n":"domain\n";break;
+            g->members && g->subtree?"domain threaded\n":"domain\n";break;
         case CG_PIDS_MAX:value=g->pids_limit;break;
         case CG_PIDS_CURRENT:value=g->pids_current;break;
         case CG_PIDS_PEAK:value=g->pids_peak;break;
         case CG_PIDS_EVENTS:value=g->pids_events;break;
         case CG_PIDS_EVENTS_LOCAL:value=g->pids_events_local;break;
+        case CG_CPU_MAX: {
+            KERNEL_RAW_SCOPE(bandwidth,&g->cpu_bandwidth);
+            value=g->cpu_quota==UINT64_MAX?UINT64_MAX:g->cpu_quota/1000;
+            period=g->cpu_period/1000;
+            break;
+        }
+        case CG_CPU_WEIGHT:value=__atomic_load_n(&g->cpu_weight,__ATOMIC_RELAXED);break;
+        case CG_MEMORY_CURRENT:value=__atomic_load_n(&g->memory_pages,__ATOMIC_RELAXED)<<BOAROS_PAGE_SHIFT;break;
+        case CG_MEMORY_MAX:
+            value=__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
+            if(value!=UINT64_MAX)value<<=BOAROS_PAGE_SHIFT;
+            break;
         }
     }
-    char number[32];
+    char number[32],limits[48];
     if(k==CG_EVENTS)text=kernel_cgroup_populated(g)?"populated 1\nfrozen 0\n":"populated 0\nfrozen 0\n";
-    else if(k>=CG_PIDS_MAX)text=(k==CG_PIDS_MAX && value==CG_PIDS_UNLIMITED)?"max\n":
-        decimal(value,k>=CG_PIDS_EVENTS?"max ":"",number);
+    else if(k==CG_CPU_MAX) {
+        char quota[32];
+        const char *first=value==UINT64_MAX?"max ":decimal(value,"",quota);
+        size_t space=strlen(first);
+        if(value!=UINT64_MAX)quota[sizeof(quota)-2]=' ';
+        text=decimal(period,"",number);
+        memcpy(limits,first,space);strcpy(limits+space,text);text=limits;
+    } else if(k>=CG_PIDS_MAX) {
+        bool unlimited=(k==CG_PIDS_MAX && value==CG_PIDS_UNLIMITED) ||
+            (k==CG_MEMORY_MAX && value==UINT64_MAX);
+        text=unlimited?"max\n":decimal(value,k==CG_PIDS_EVENTS || k==CG_PIDS_EVENTS_LOCAL?"max ":"",number);
+    }
     copy_part(*offset,0,text,strlen(text),bytes,size,count);
     *offset+=*count;return 0;
 }
@@ -622,6 +780,7 @@ int kernel_cgroup_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vf
  * before changing anything; detached groups also count until their final put. */
 int kernel_cgroup_shutdown(struct kernel_heap *heap)
 {
+    kernel_cgroup_memory_drain();
     struct kernel_cgroup *release;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -641,7 +800,9 @@ int kernel_cgroup_shutdown(struct kernel_heap *heap)
             if(g==&root_group)continue;
             g->linked=g->registered=0;g->children=NULL;g->next=NULL;
         }
-        groups=&root_group;root_group.children=NULL;root_group.all_next=NULL;root_group.pids_subtree=0;
+        groups=&root_group;root_group.children=NULL;root_group.all_next=NULL;
+        __atomic_store_n(&root_group.subtree,0,__ATOMIC_RELEASE);
+        __atomic_store_n(&kernel_cgroup_active_mask,0,__ATOMIC_RELEASE);
         memset(root_group.stat,0,sizeof(root_group.stat));
         initialized=0;device_id=0;next_id=2;
     }

@@ -1,3 +1,4 @@
+#include <kernel/memory_cgroup.h>
 #include <arch/mmu.h>
 #include <kernel/heap.h>
 #include <kernel/page.h>
@@ -235,6 +236,12 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
         return page_status == PHYSICAL_PAGE_STATUS_EMPTY
                    ? KERNEL_MEMORY_OBJECT_NO_MEMORY
                    : KERNEL_MEMORY_OBJECT_STATE;
+    }
+    if (kernel_memory_charge_pages(object->allocator,&page->physical_address,1,0)) {
+        if (pin) physical_page_release(object->allocator,page->physical_address);
+        physical_page_release(object->allocator,page->physical_address);
+        kernel_heap_release(object->heap,page);
+        return KERNEL_MEMORY_OBJECT_NO_MEMORY;
     }
     if (physical_page_map_owned(object->allocator, page->physical_address,
                                 &bytes) != PHYSICAL_PAGE_STATUS_OK)

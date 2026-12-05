@@ -3,6 +3,8 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/task.h>
+#include <kernel/time.h>
+#include <kernel/memory_cgroup.h>
 
 static struct kernel_cgroup *membership(const struct kernel_task *task)
 { return task->cgroup ? task->cgroup : kernel_cgroup_root(); }
@@ -21,6 +23,188 @@ static int live(const struct kernel_task *task)
 
 static struct kernel_task *representative(struct kernel_task *, int);
 
+static struct kernel_cgroup *memory_group(const struct kernel_task *task)
+{
+    if(!task || !task->arch.user_mode)return NULL;
+    struct kernel_cgroup *owner=task->cgroup;
+    while(owner && owner->parent && !owner->memory_inode)owner=owner->parent;
+    return owner && owner->parent?owner:NULL;
+}
+
+static int reserve_memory_locked(struct kernel_cgroup *owner,uint64_t pages,unsigned references)
+{
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
+        uint64_t used=__atomic_load_n(&g->memory_pages,__ATOMIC_RELAXED);
+        uint64_t limit=__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
+        if(used>=limit || pages>limit-used)return -KERNEL_ENOMEM;
+    }
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+        __atomic_fetch_add(&g->memory_pages,pages,__ATOMIC_RELAXED);
+    if(__atomic_fetch_add(&owner->refs,references,__ATOMIC_RELAXED)>UINT32_MAX-references)
+        __builtin_trap();
+    return 0;
+}
+
+struct kernel_cgroup *kernel_cgroup_memory_owner(void)
+{
+    struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
+    if(!kernel_raw_lock_owned(&kernel_wait_domain))kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
+    return kernel_cgroup_get(memory_group(kernel_task_current()));
+}
+
+int kernel_cgroup_memory_charge_owner(struct physical_page_allocator *allocator,const uint64_t *addresses,
+    unsigned count,struct kernel_cgroup *owner,int contiguous)
+{
+    if(!owner || !count)return 0;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        while(owner->parent && (!owner->linked || !owner->memory_inode))owner=owner->parent;
+        if(!owner->parent)return 0;
+        int result=reserve_memory_locked(owner,count,count);
+        if(result)return result;
+    }
+    for(unsigned i=0;i<count;i++) {
+        uint64_t physical=contiguous?*addresses+((uint64_t)i<<BOAROS_PAGE_SHIFT):addresses[i];
+        physical_page_set_cgroup_owner(allocator,physical,owner);
+    }
+    return 0;
+}
+
+int kernel_cgroup_memory_charge(struct physical_page_allocator *allocator,const uint64_t *addresses,
+    unsigned count,unsigned order)
+{
+    if(!count)return 0;
+    struct kernel_cgroup *owner;
+    {
+        struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
+        if(!kernel_raw_lock_owned(&kernel_wait_domain))kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
+        owner=memory_group(kernel_task_current());
+        if(!owner)return 0;
+        int result=reserve_memory_locked(owner,(uint64_t)count<<order,count);
+        if(result)return result;
+    }
+    for(unsigned i=0;i<count;i++)physical_page_set_cgroup_owner(allocator,addresses[i],owner);
+    return 0;
+}
+
+static bool fair_group_task(const struct kernel_task *task)
+{return task && !task->idle && !task->scheduling.priority && !task->sched_deadline;}
+
+void kernel_cgroup_cpu_changed_locked(void)
+{
+    for(struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next)
+        kernel_cpu_request_schedule(cpu);
+}
+
+static struct kernel_cgroup *cpu_group(const struct kernel_task *task)
+{
+    struct kernel_cgroup *g=membership(task);
+    while(g->parent && !__atomic_load_n(&g->cpu_inode,__ATOMIC_ACQUIRE))g=g->parent;
+    return g;
+}
+
+static uint64_t cpu_refill(struct kernel_cgroup *g,uint64_t now)
+{
+    if(now>=g->cpu_start && now-g->cpu_start>=g->cpu_period) {
+        g->cpu_start=now-(now%g->cpu_period);
+        g->cpu_used=0;
+    }
+    return g->cpu_start+g->cpu_period;
+}
+
+static uint64_t cpu_entity_key(struct kernel_cgroup *g,unsigned cpu)
+{
+    uint64_t key=g->cpu_vruntime[cpu],min=g->parent->cpu_child_clock[cpu];
+    return key<min?min:key;
+}
+
+void kernel_cgroup_cpu_charge(struct kernel_task *task,uint64_t ns)
+{
+    if(!ns || !fair_group_task(task) || !task->cgroup || !kernel_cgroup_cpu_active())return;
+    unsigned cpu=kernel_cgroup_cpu_number(task->cpu);
+    uint64_t now=0;
+    for(struct kernel_cgroup *g=cpu_group(task);g->parent;g=g->parent) {
+        uint64_t key=cpu_entity_key(g,cpu);
+        uint32_t weight=__atomic_load_n(&g->cpu_weight,__ATOMIC_RELAXED);
+        g->cpu_vruntime[cpu]=key+(ns*100)/weight;
+        KERNEL_RAW_SCOPE(guard,&g->cpu_bandwidth);
+        if(g->cpu_quota==UINT64_MAX)continue;
+        if(!now)now=kernel_time_raw_ns();
+        cpu_refill(g,now);
+        uint64_t spent=now>=g->cpu_start?now-g->cpu_start:0;
+        if(ns<spent)spent=ns;
+        g->cpu_used+=spent;
+    }
+}
+
+uint64_t kernel_cgroup_cpu_throttled(const struct kernel_task *task,uint64_t now)
+{
+    if(!fair_group_task(task) || !task->cgroup ||
+       __atomic_load_n(&task->terminate_requested,__ATOMIC_RELAXED))return 0;
+    uint64_t latest=0;
+    for(struct kernel_cgroup *g=cpu_group(task);g->parent;g=g->parent) {
+        KERNEL_RAW_SCOPE(guard,&g->cpu_bandwidth);
+        if(g->cpu_quota==UINT64_MAX)continue;
+        uint64_t end=cpu_refill(g,now);
+        if(g->cpu_used>=g->cpu_quota && latest<end)latest=end;
+    }
+    return latest;
+}
+
+uint64_t kernel_cgroup_cpu_delay(const struct kernel_task *task,uint64_t now)
+{
+    if(!fair_group_task(task) || !task->cgroup)return 0;
+    uint64_t delay=0;
+    for(struct kernel_cgroup *g=cpu_group(task);g->parent;g=g->parent) {
+        KERNEL_RAW_SCOPE(guard,&g->cpu_bandwidth);
+        if(g->cpu_quota==UINT64_MAX)continue;
+        uint64_t end=cpu_refill(g,now);
+        uint64_t left=g->cpu_used<g->cpu_quota?g->cpu_quota-g->cpu_used:1;
+#if BOAROS_MAX_CPUS > 1
+        /* Bound the simultaneously executing siblings' unposted run time. */
+        left/=BOAROS_MAX_CPUS;
+        if(left<100000)left=100000;
+        if(left>1000000)left=1000000;
+#endif
+        if(end-now<left)left=end-now;
+        if(!delay || left<delay)delay=left;
+    }
+    return delay;
+}
+
+/* Compare siblings at the first fork in the hierarchy. Within one leaf the
+ * ordinary picker keeps the nice-weighted task order. */
+int kernel_cgroup_cpu_compare(const struct kernel_task *a,const struct kernel_task *b,unsigned cpu)
+{
+    struct kernel_cgroup *x=cpu_group(a),*y=cpu_group(b);
+    if(x==y)return 0;
+    struct kernel_cgroup *common=x,*other=y;
+    while(common!=other) {
+        common=common?common->parent:y;
+        other=other?other->parent:x;
+    }
+    while(x!=common && x->parent!=common)x=x->parent;
+    while(y!=common && y->parent!=common)y=y->parent;
+    uint64_t one=x==common?a->ready_node.fair.key:cpu_entity_key(x,cpu);
+    uint64_t two=y==common?b->ready_node.fair.key:cpu_entity_key(y,cpu);
+    return one<two?-1:one>two?1:0;
+}
+
+void kernel_cgroup_cpu_pick(const struct kernel_task *task,unsigned cpu)
+{
+    if(!fair_group_task(task))return;
+    struct kernel_cgroup *g=cpu_group(task);
+    if(!g->parent) {
+        if(g->cpu_child_clock[cpu]<task->ready_node.fair.key)
+            g->cpu_child_clock[cpu]=task->ready_node.fair.key;
+        return;
+    }
+    for(;g->parent;g=g->parent) {
+        uint64_t key=cpu_entity_key(g,cpu);
+        if(g->parent->cpu_child_clock[cpu]<key)g->parent->cpu_child_clock[cpu]=key;
+    }
+}
+
 /* A domain hierarchy cannot split a thread group. The wait-domain transaction
  * also orders ordinary forks against migration, without adding a clone lock. */
 int kernel_cgroup_move(struct kernel_cgroup *destination, int32_t tid, int thread,
@@ -30,6 +214,7 @@ int kernel_cgroup_move(struct kernel_cgroup *destination, int32_t tid, int threa
     unsigned released = 0;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        KERNEL_RUN_SET(runs);
         if (!destination->linked) return -KERNEL_ENODEV;
         struct kernel_task *task = tid ? process_find_identity_in(tid,KERNEL_PID_TID,process_pid_active(kernel_task_current())) : kernel_task_current();
         if (!task || !task->accounted || task->retirement || !task->group_leader) return -KERNEL_ESRCH;
@@ -52,6 +237,8 @@ int kernel_cgroup_move(struct kernel_cgroup *destination, int32_t tid, int threa
         do {
             if (live(member)) {
                 if (member->cgroup != old) __builtin_trap();
+                if(kernel_cgroup_cpu_active() && member->wait.on_cpu && member->cpu)
+                    scheduler_fair_account(member,scheduler_cpu_execution_ns(member->cpu,member));
                 if (old) { if (!old->members) __builtin_trap(); old->members--; released++; }
                 member->cgroup = destination->parent ? kernel_cgroup_get(destination) : NULL;
                 if (member->cgroup) member->cgroup->members++;
