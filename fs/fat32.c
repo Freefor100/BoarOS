@@ -211,7 +211,7 @@ static int fat_get(struct fat_mount *m, uint32_t c, uint32_t *value)
     return r;
 }
 static int fat_set_run(struct fat_mount *m,uint32_t first,unsigned length,uint32_t value,
-    bool chain)
+    bool chain,uint32_t prefix_tail)
 {
     uint8_t *entries[2]={0};
     for (unsigned j = 0; j < m->fats; j++) {
@@ -225,6 +225,13 @@ static int fat_set_run(struct fat_mount *m,uint32_t first,unsigned length,uint32
         uint8_t *entry=entries[j];
         if (!entry) continue;
         bool changed=false;
+        if (prefix_tail) {
+            uint8_t *tail=m->fat_sectors+(size_t)j*m->sector_size+
+                ((size_t)prefix_tail*4U & (m->sector_size-1U));
+            uint32_t previous=le32(tail);
+            uint32_t updated=(previous&0xf0000000U)|first;
+            if (updated!=previous) { put32(tail,updated); changed=true; }
+        }
         for (unsigned i=0;i<length;i++,entry+=4) {
             uint32_t previous=le32(entry);
             uint32_t next=chain && i+1<length ? first+i+1 : value;
@@ -247,7 +254,7 @@ static int fat_set_run(struct fat_mount *m,uint32_t first,unsigned length,uint32
     return result;
 }
 static int fat_set(struct fat_mount *m,uint32_t cluster,uint32_t value)
-{ return fat_set_run(m,cluster,1,value,false); }
+{ return fat_set_run(m,cluster,1,value,false,0); }
 
 static int next_cluster(struct fat_mount *m, uint32_t c, uint32_t *next)
 {
@@ -313,7 +320,7 @@ static int clear_new_clusters(struct fat_mount *m,uint32_t first,unsigned count)
     return 0;
 }
 
-static int allocate_run(struct fat_mount *m,uint32_t requested,uint32_t *first,unsigned *count)
+static int grow_run(struct fat_mount *m,struct fat_inode *inode,uint32_t requested)
 {
     if (!m->free_clusters) return -KERNEL_ENOSPC;
     unsigned transfer=FAT_TRANSFER_BYTES/m->cluster_size;
@@ -337,13 +344,20 @@ static int allocate_run(struct fat_mount *m,uint32_t requested,uint32_t *first,u
             if (m->free_clusters<length) return fail(m,-KERNEL_EUCLEAN);
             /* Initialize data before publishing the new chain. Only then
              * may the old tail acquire its link to the new first cluster. */
+            uint32_t tail=inode->tail;
+            uint32_t same_sector_tail=tail/per_sector==c/per_sector ? tail : 0;
             r=clear_new_clusters(m,c,length);
-            if (!r) r=fat_set_run(m,c,length,0x0fffffff,true);
+            if (!r) r=fat_set_run(m,c,length,0x0fffffff,true,same_sector_tail);
             if (r) return r;
             m->free_clusters-=length;
             m->next_free=c+length;
-            *first=c;
-            *count=length;
+            if (tail && !same_sector_tail) {
+                r=fat_set(m,tail,c);
+                if (r) return r;
+            }
+            if (!tail) inode->first=c;
+            inode->tail=c+length-1;
+            inode->clusters+=length;
             return 0;
         }
         if (++c == m->cluster_count + 2) c = 2;
@@ -354,16 +368,8 @@ static int grow_chain(struct fat_mount *m, struct fat_inode *i, uint32_t count)
 {
     int r = measure(m, i); if (r) return r;
     while (i->clusters < count) {
-        uint32_t c;
-        unsigned added;
-        r=allocate_run(m,count-i->clusters,&c,&added);
+        r=grow_run(m,i,count-i->clusters);
         if (r) return r;
-        if (i->tail) {
-            r = fat_set(m, i->tail, c);
-            if (r) return r;
-        } else i->first = c;
-        i->tail=c+added-1;
-        i->clusters+=added;
     }
     return 0;
 }
@@ -383,7 +389,7 @@ static int free_chain(struct fat_mount *m, uint32_t c)
             length++;
         } while (length<limit && next==c+length);
         /* All links in the run have been read before either mirror changes. */
-        int result=fat_set_run(m,c,length,0,false);
+        int result=fat_set_run(m,c,length,0,false,0);
         if (result) return result;
         m->free_clusters+=length;
         if (c<m->next_free) m->next_free=c;
@@ -1265,15 +1271,23 @@ static int truncate_inode(struct kernel_vfs_node *node, uint64_t size, uint64_t 
     int r = fat_error(node->instance); if (r) return r;
     if (size > UINT32_MAX) return -KERNEL_EFBIG;
     uint32_t old = *actual, disk_size=i->size, needed = (size + m->cluster_size - 1) / m->cluster_size;
+    r = measure(m, i); if (r) return r;
+    uint32_t previous_clusters = i->clusters;
     r = grow_chain(m, i, needed);
     if (r) {
         if (r == -KERNEL_ENOSPC) {
-            int rollback = trim_chain(m, i, ((uint64_t)old + m->cluster_size - 1) / m->cluster_size);
+            int rollback = trim_chain(m, i, previous_clusters);
             if (rollback) return rollback;
         }
         return r;
     }
-    if (size > old) { r = zero_range(m, i, old, size); if (r) return r; }
+    /* Allocation initializes every new cluster before linking it. Only the
+     * range between the old EOF and the end of the old chain may need zeroing. */
+    uint64_t old_chain_end = (uint64_t)previous_clusters * m->cluster_size;
+    if (size > old && old < old_chain_end) {
+        r = zero_range(m, i, old, size < old_chain_end ? size : old_chain_end);
+        if (r) return r;
+    }
     if (size < old && size % m->cluster_size) {
         r = zero_range(m, i, size, (size / m->cluster_size + 1) * m->cluster_size); if (r) return r;
     }

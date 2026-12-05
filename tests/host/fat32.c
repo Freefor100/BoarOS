@@ -133,6 +133,18 @@ static void contiguous_transfers(struct kernel_vfs_mount *mount)
     /* This device has no zero offload. The payload may still need one
      * write per cluster, while both FAT mirrors amortize their writes. */
     assert(writes-allocation_writes<=sizeof(data)/layout.block_size+8);
+    struct kernel_vfs_file appends={0};
+    assert(!kernel_vfs_create(mount,"/appends.bin",0600,&appends));
+    unsigned append_start=writes;
+    for (unsigned i=0;i<16;i++)
+        assert(!kernel_vfs_pwrite(&appends,(uint64_t)i*layout.block_size,data,
+            layout.block_size,&done) && done==layout.block_size);
+    /* Each cluster needs one initialization write and one update per mirror.
+     * Allow the directory entry write and one link across a sector boundary. */
+    assert(writes-append_start<=16*3+3);
+    sync_file(&appends);
+    contents(&appends,15*layout.block_size,data,layout.block_size);
+    assert(!kernel_vfs_unlink(mount,"/appends.bin") && !kernel_vfs_close(&appends));
     sync_file(&file);
     struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
     const struct kernel_vfs_backend *ops=node->instance->ops;
@@ -248,7 +260,12 @@ static void disk_full(struct kernel_vfs_mount *mount)
     assert(!kernel_vfs_mount_statfs(mount,&before));
     assert(kernel_vfs_ftruncate(&big,before.free_blocks*before.block_size+1)==-KERNEL_ENOSPC);
     assert(!kernel_vfs_mount_statfs(mount,&after) && after.free_blocks==before.free_blocks);
-    assert(!kernel_vfs_ftruncate(&big,(before.free_blocks-2)*before.block_size));
+    uint64_t allocated=(before.free_blocks-2)*before.block_size;
+    assert(!kernel_vfs_ftruncate(&big,allocated));
+    struct kernel_vfs_stat stat;
+    assert(!kernel_vfs_fstat(&big,&stat) && stat.size==allocated);
+    const unsigned char zero[512]={0};
+    contents(&big,0,zero,sizeof(zero)); contents(&big,allocated-sizeof(zero),zero,sizeof(zero));
     unsigned char data[32768]; memset(data,0x53,sizeof(data)); size_t done;
     assert(!kernel_vfs_pwrite(&small,0,data,sizeof(data),&done) && done==2*before.block_size);
     size_t prefix=done;
