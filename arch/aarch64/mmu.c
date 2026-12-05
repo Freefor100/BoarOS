@@ -161,7 +161,7 @@ static uint64_t allocate_table(struct physical_page_allocator *allocator)
 }
 
 static int map_range(struct physical_page_allocator *allocator, uint64_t root,
-                     uint64_t start, uint64_t end, uint64_t attributes)
+                     uint64_t start, uint64_t end, uint64_t attributes, unsigned largest_shift)
 {
     if (end <= start || end > AARCH64_USER_TOP || ((start | end) & BOAROS_PAGE_MASK))
         return 0;
@@ -173,12 +173,23 @@ static int map_range(struct physical_page_allocator *allocator, uint64_t root,
         for (;;) {
             unsigned index = (start >> shift) & (TABLE_ENTRIES - 1U);
             size = UINT64_C(1) << shift;
-            if (!(start & (size - 1U)) && end - start >= size && !table[index]) {
-                table[index] = start | attributes | PTE_ACCESSED |
-                    (shift == BOAROS_PAGE_SHIFT ? PTE_TABLE_PAGE : PTE_BLOCK);
+            if (shift == BOAROS_PAGE_SHIFT) {
+                unsigned count = TABLE_ENTRIES - index;
+                uint64_t pages = (end - start) >> BOAROS_PAGE_SHIFT;
+                if (pages < count) count = pages;
+                for (unsigned i = 0; i < count; i++) {
+                    if (table[index + i]) return 0;
+                    table[index + i] = (start + (uint64_t)i * BOAROS_PAGE_SIZE) |
+                        attributes | PTE_ACCESSED | PTE_TABLE_PAGE;
+                }
+                size = (uint64_t)count * BOAROS_PAGE_SIZE;
                 break;
             }
-            if (shift == BOAROS_PAGE_SHIFT) return 0;
+            if (shift <= largest_shift && !(start & (size - 1U)) &&
+                end - start >= size && !table[index]) {
+                table[index] = start | attributes | PTE_ACCESSED | PTE_BLOCK;
+                break;
+            }
             if (!table[index]) {
                 uint64_t child = allocate_table(allocator);
                 if (!child) return 0;
@@ -194,12 +205,34 @@ static int map_range(struct physical_page_allocator *allocator, uint64_t root,
     return 1;
 }
 
+static int map_writable_ram(struct physical_page_allocator *allocator, uint64_t root,
+                            uint64_t start, uint64_t end)
+{
+    /* Each managed frame can lose its direct alias independently. Keep its
+     * leaf level fixed from boot so a live split cannot fault adjacent RAM. */
+    for (unsigned i = 0; i < allocator->range_count && start < end; i++) {
+        const struct physical_page_range *range = &allocator->ranges[i];
+        if (range->end <= start) continue;
+        if (range->base >= end) break;
+        if (start < range->base) {
+            if (!map_range(allocator, root, start, range->base, PTE_NORMAL_DATA, LEVEL1_SHIFT))
+                return 0;
+            start = range->base;
+        }
+        uint64_t limit = range->end < end ? range->end : end;
+        if (!map_range(allocator, root, start, limit, PTE_NORMAL_DATA, BOAROS_PAGE_SHIFT))
+            return 0;
+        start = limit;
+    }
+    return start == end || map_range(allocator, root, start, end, PTE_NORMAL_DATA, LEVEL1_SHIFT);
+}
+
 static int map_gic_registers(struct physical_page_allocator *allocator, uint64_t root,
                              const struct dtb_memory_range *range)
 {
     return range->size && range->base < AARCH64_USER_TOP &&
         range->size <= AARCH64_USER_TOP - range->base &&
-        map_range(allocator, root, range->base, range->base + range->size, PTE_DEVICE_DATA);
+        map_range(allocator, root, range->base, range->base + range->size, PTE_DEVICE_DATA, LEVEL1_SHIFT);
 }
 
 int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
@@ -219,19 +252,20 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
         uint64_t start = info->memories[i].base;
         uint64_t end = start + info->memories[i].size;
         if (start <= image && image_end <= end) {
-            if ((start < image && !map_range(allocator, root, start, image, PTE_NORMAL_DATA)) ||
-                !map_range(allocator, root, image, text_end, PTE_NORMAL_CODE) ||
+            if ((start < image && !map_writable_ram(allocator, root, start, image)) ||
+                !map_range(allocator, root, image, text_end, PTE_NORMAL_CODE, LEVEL1_SHIFT) ||
                 (text_end < rodata_end &&
-                 !map_range(allocator, root, text_end, rodata_end, PTE_NORMAL_RODATA)))
+                 !map_range(allocator, root, text_end, rodata_end, PTE_NORMAL_RODATA, LEVEL1_SHIFT)))
                 return 0;
             start = rodata_end;
             mapped_image = 1;
         }
-        if (start < end && !map_range(allocator, root, start, end, PTE_NORMAL_DATA)) return 0;
+        if (start < end && !map_writable_ram(allocator, root, start, end)) return 0;
     }
     if (!mapped_image) return 0;
     for (size_t i = 0; i < device_count; i++)
-        if (!map_range(allocator, root, devices[i], devices[i] + BOAROS_PAGE_SIZE, PTE_DEVICE_DATA))
+        if (!map_range(allocator, root, devices[i], devices[i] + BOAROS_PAGE_SIZE,
+                       PTE_DEVICE_DATA, LEVEL1_SHIFT))
             return 0;
     if (!map_gic_registers(allocator, root, &info->gic.distributor)) return 0;
     if (info->gic.version == 2 && !map_gic_registers(allocator, root, &info->gic.cpu_interface)) return 0;
@@ -241,9 +275,9 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
         !map_gic_registers(allocator, root, &info->gic.its)) return 0;
     if (info->pci_ecam.size &&
         (!map_range(allocator, root, info->pci_ecam.base,
-                    info->pci_ecam.base + info->pci_ecam.size, PTE_DEVICE_DATA) ||
+                    info->pci_ecam.base + info->pci_ecam.size, PTE_DEVICE_DATA, LEVEL1_SHIFT) ||
          !map_range(allocator, root, info->pci_memory.base,
-                    info->pci_memory.base + info->pci_memory.size, PTE_DEVICE_DATA)))
+                    info->pci_memory.base + info->pci_memory.size, PTE_DEVICE_DATA, LEVEL1_SHIFT)))
         return 0;
 
     /* Several consecutive VirtIO transports may occupy one physical page. */
@@ -256,7 +290,7 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
         uint64_t end = (range->base + range->size + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK;
         if (start < mapped_end) start = mapped_end;
         if (start < end) {
-            if (!map_range(allocator, root, start, end, PTE_DEVICE_DATA)) return 0;
+            if (!map_range(allocator, root, start, end, PTE_DEVICE_DATA, LEVEL1_SHIFT)) return 0;
             mapped_end = end;
         }
     }
@@ -336,7 +370,7 @@ static int kernel_stack_range_valid(struct physical_page_allocator *allocator,
         relative % AARCH64_KERNEL_STACK_SLOT_SIZE == BOAROS_PAGE_SIZE;
 }
 
-static void sync_kernel_stack(uint64_t address, unsigned count)
+static void sync_kernel_translations(uint64_t address, unsigned count)
 {
     __asm__ volatile("dsb ishst" ::: "memory");
     for (unsigned i = 0; i < count; ++i, address += BOAROS_PAGE_SIZE) {
@@ -344,6 +378,53 @@ static void sync_kernel_stack(uint64_t address, unsigned count)
         __asm__ volatile("tlbi vaae1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(operand) : "memory");
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
+int arch_mmu_secret_page_supported(void)
+{
+    return kernel_table.state == ARCH_MMU_STATE_ACTIVE;
+}
+
+static enum arch_mmu_status set_secret_direct_page(struct physical_page_allocator *allocator,
+                                                  uint64_t physical, int protect)
+{
+    if (!allocator || allocator != kernel_table.allocator || !arch_mmu_secret_page_supported())
+        return ARCH_MMU_STATUS_STATE;
+    if (physical >= AARCH64_USER_TOP || (physical & BOAROS_PAGE_MASK)) return ARCH_MMU_STATUS_INVALID;
+
+    uint64_t entry = table_address(kernel_table.root_address)[physical >> LEVEL1_SHIFT];
+    if ((entry & PTE_TABLE_PAGE) != PTE_TABLE_PAGE) return ARCH_MMU_STATUS_NOT_MAPPED;
+    entry = table_address(entry)[(physical >> LEVEL2_SHIFT) & (TABLE_ENTRIES - 1U)];
+    if ((entry & PTE_TABLE_PAGE) != PTE_TABLE_PAGE) return ARCH_MMU_STATUS_NOT_MAPPED;
+
+    uint64_t *slot = &table_address(entry)[(physical >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
+    const uint64_t direct = physical | PTE_NORMAL_DATA | PTE_ACCESSED | PTE_TABLE_PAGE;
+    const uint64_t excluded = direct & ~PTE_VALID;
+    uint64_t expected = protect ? direct : excluded;
+    if (!__atomic_compare_exchange_n(slot, &expected, protect ? excluded : direct, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return ARCH_MMU_STATUS_CONFLICT;
+
+    if (protect) {
+        /* Fault publication must follow invalidation of every global alias. */
+        sync_kernel_translations((uintptr_t)aarch64_direct_pointer(physical), 1);
+    } else {
+        /* The previous invalid descriptor could not be cached as a translation. */
+        __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
+    }
+    return ARCH_MMU_STATUS_OK;
+}
+
+enum arch_mmu_status arch_mmu_secret_page_protect(struct physical_page_allocator *allocator,
+                                                 uint64_t physical)
+{
+    return set_secret_direct_page(allocator, physical, 1);
+}
+
+enum arch_mmu_status arch_mmu_secret_page_restore(struct physical_page_allocator *allocator,
+                                                 uint64_t physical)
+{
+    return set_secret_direct_page(allocator, physical, 0);
 }
 
 enum arch_mmu_status arch_mmu_kernel_window_map_pages(struct physical_page_allocator *allocator,
@@ -360,7 +441,7 @@ enum arch_mmu_status arch_mmu_kernel_window_map_pages(struct physical_page_alloc
     }
     for (unsigned i = 0; i < count; ++i)
         *slots[i] = (physical + i * BOAROS_PAGE_SIZE) | PTE_NORMAL_DATA | PTE_ACCESSED | PTE_TABLE_PAGE;
-    sync_kernel_stack(address, count);
+    sync_kernel_translations(address, count);
     return ARCH_MMU_STATUS_OK;
 }
 
@@ -376,7 +457,7 @@ enum arch_mmu_status arch_mmu_kernel_window_unmap_pages(struct physical_page_all
     }
     for (unsigned i = 0; i < count; ++i)
         *slots[i] = 0;
-    sync_kernel_stack(address, count);
+    sync_kernel_translations(address, count);
     return ARCH_MMU_STATUS_OK;
 }
 

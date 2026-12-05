@@ -90,6 +90,9 @@ enum arch_mmu_status arch_mmu_user_space_populate(struct arch_mmu_user_space *,
     uint64_t address, const void *bytes, size_t size);
 enum arch_mmu_status aarch64_kernel_stack_window_init(struct physical_page_allocator *);
 int arch_mmu_kernel_window_active(void);
+int arch_mmu_secret_page_supported(void);
+enum arch_mmu_status arch_mmu_secret_page_protect(struct physical_page_allocator *, uint64_t);
+enum arch_mmu_status arch_mmu_secret_page_restore(struct physical_page_allocator *, uint64_t);
 enum arch_mmu_status arch_mmu_kernel_window_map_pages(struct physical_page_allocator *,
     uint64_t address, uint64_t physical, unsigned count);
 enum arch_mmu_status arch_mmu_kernel_window_unmap_pages(struct physical_page_allocator *,

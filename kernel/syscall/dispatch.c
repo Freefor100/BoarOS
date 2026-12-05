@@ -908,12 +908,8 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         if (syscall_handle_adjtimex(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 447U) {
-#if defined(BOAROS_ARCH_AARCH64)
-        decoded.value = -KERNEL_ENOSYS;
-#else
         if (syscall_handle_memfd_secret(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-#endif
     } else if (request->number <= 4U || request->number == 292U) {
         if (syscall_handle_native_aio(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;

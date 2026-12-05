@@ -77,7 +77,7 @@ endif
 ifneq ($(filter 1,$(AARCH64_ROOT) $(AARCH64_SCHED_TEST) $(AARCH64_BLOCK_TEST)),)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHEDULER=1 -DBOAROS_UTS_MACHINE=\"aarch64\" \
     $(LWEXT4_CPPFLAGS) $(LWIP_CPPFLAGS)
-AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES) mm/secretmem.c,$(COMMON_C_SOURCES)) \
+AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES),$(COMMON_C_SOURCES)) \
     arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c arch/aarch64/sve.c \
     arch/aarch64/pauth.c arch/aarch64/pmu.c
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SCHED_SOURCES:.c=.o) \

@@ -207,7 +207,7 @@
 
 ## `memfd_secret`
 
-- **编号与原型**：RV64 / LA64 `447`（[mm/secretmem.c](../../mm/secretmem.c) 第 143–194 行）
+- RISC-V、LoongArch 和 AArch64 的调用号均为 `447`。共用入口见 [mm/secretmem.c](../../mm/secretmem.c)。
   ```c
   /* 无标准 C 库包装；flags 接收文件打开标志 O_CLOEXEC(02000000)，而非描述符标志 FD_CLOEXEC(1) */
   long fd = syscall(SYS_memfd_secret, O_CLOEXEC);
