@@ -115,6 +115,14 @@
 #define PROC_IGMP_INTERFACE_INODE ((uint64_t)KERNEL_NET_INTERFACE_KEY_LIMIT)
 #define PROC_IGMP_VERSION_INODE (2U * PROC_IGMP_INTERFACE_INODE)
 #define PROC_REDIRECT_INODE(control) ((3U + (control)) * PROC_IGMP_INTERFACE_INODE)
+#define PROC_IPV4_TAG_INODE PROC_REDIRECT_INODE(KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
+#define PROC_IPV4_TAG_DEFAULT_INODE (PROC_REDIRECT_DEFAULT_INODE + KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
+
+static int proc_ipv4_tag_value(uint64_t inode)
+{
+    return inode==PROC_IPV4_TAG_DEFAULT_INODE ||
+           (inode>=PROC_IPV4_TAG_INODE && inode<PROC_IPV4_TAG_INODE+PROC_IGMP_INTERFACE_INODE);
+}
 
 static int proc_redirect_value(uint64_t inode)
 {
@@ -137,6 +145,9 @@ static uint64_t proc_net_entry_inode(uint64_t directory,uint64_t inode)
         if (proc_igmp_interface(directory)) return inode+(directory-PROC_IGMP_INTERFACE_INODE);
         if (directory==PROC_SYS_IPV4_DEFAULT_INODE)
             return PROC_REDIRECT_DEFAULT_INODE+(inode-PROC_REDIRECT_INODE(0))/PROC_IGMP_INTERFACE_INODE;
+    } else if (inode==PROC_IPV4_TAG_INODE) {
+        if (proc_igmp_interface(directory)) return inode+(directory-PROC_IGMP_INTERFACE_INODE);
+        if (directory==PROC_SYS_IPV4_DEFAULT_INODE) return PROC_IPV4_TAG_DEFAULT_INODE;
     } else if (inode==PROC_IGMP_ALL_VERSION_INODE && proc_igmp_interface(directory))
         return PROC_IGMP_VERSION_INODE+(directory-PROC_IGMP_INTERFACE_INODE);
     if (directory==PROC_SYS_NET_CORE_INODE && kernel_netns_current()!=kernel_netns_initial())
@@ -158,7 +169,8 @@ static int proc_igmp_value(uint64_t inode)
 
 static int proc_net_control_value(uint64_t inode)
 {
-    return proc_igmp_value(inode) || proc_socket_buffer_value(inode) || proc_redirect_value(inode);
+    return proc_igmp_value(inode) || proc_socket_buffer_value(inode) ||
+           proc_redirect_value(inode) || proc_ipv4_tag_value(inode);
 }
 
 #define PROC_TAINT_MASK ((1U << 20) - 1U)
@@ -558,6 +570,7 @@ static const struct proc_root_entry ipv4_conf_values[] = {
     {"accept_redirects", PROC_REDIRECT_INODE(KERNEL_IPV4_ACCEPT_REDIRECTS), 8},
     {"secure_redirects", PROC_REDIRECT_INODE(KERNEL_IPV4_SECURE_REDIRECTS), 8},
     {"shared_media", PROC_REDIRECT_INODE(KERNEL_IPV4_SHARED_MEDIA), 8},
+    {"tag", PROC_IPV4_TAG_INODE, 8},
     {"force_igmp_version", PROC_IGMP_ALL_VERSION_INODE, 8},
 };
 
@@ -1948,16 +1961,32 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         return 0;
     }
     if (proc_net_control_value(node->inode)) {
+        int tag_control=proc_ipv4_tag_value(node->inode);
         unsigned value=0;
+        int32_t tag=0;
         if (write) {
             uint64_t input;
-            if (*offset || size>21) return -KERNEL_EINVAL;
-            int result=proc_parse_unsigned(buffer,size,0,&input);
-            if (result || input>INT32_MAX) return -KERNEL_EINVAL;
-            value=(unsigned)input;
+            if (*offset) return -KERNEL_EINVAL;
+            const char *number=buffer;
+            size_t length=size;
+            int negative=0;
+            if (tag_control) {
+                while (length && proc_space(*number)) { number++; length--; }
+                while (length && proc_space(number[length-1])) length--;
+                if (length && *number=='-') { negative=1; number++; length--; }
+                if (!length || proc_digit(*number)>=10) return -KERNEL_EINVAL;
+            }
+            if (length>21 || proc_parse_unsigned(number,length,0,&input) ||
+                input>(uint64_t)INT32_MAX+negative) return -KERNEL_EINVAL;
+            if (tag_control) tag=(int32_t)(negative ? -(int64_t)input : (int64_t)input);
+            else value=(unsigned)input;
         }
         int result=0;
-        if (proc_socket_buffer_value(node->inode)) {
+        if (tag_control) {
+            unsigned key=node->inode==PROC_IPV4_TAG_DEFAULT_INODE ? KERNEL_IPV4_CONF_DEFAULT :
+                         (unsigned)(node->inode-PROC_IPV4_TAG_INODE);
+            result=kernel_netns_ipv4_tag_control(key,write,&tag);
+        } else if (proc_socket_buffer_value(node->inode)) {
             int sending=node->inode==PROC_WMEM_MAX_INODE || node->inode==PROC_WMEM_MAX_RO_INODE;
             if (!write) value=kernel_socket_buffer_max(sending);
             else if (node->inode>=PROC_RMEM_MAX_RO_INODE) return -KERNEL_EACCES;
@@ -1967,7 +1996,7 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             unsigned control, key;
             if (node->inode<PROC_REDIRECT_INODE(0)) {
                 control=(unsigned)(node->inode-PROC_REDIRECT_DEFAULT_INODE);
-                key=KERNEL_IPV4_REDIRECT_DEFAULT;
+                key=KERNEL_IPV4_CONF_DEFAULT;
             } else {
                 control=(unsigned)(encoded/PROC_IGMP_INTERFACE_INODE);
                 key=(unsigned)(encoded%PROC_IGMP_INTERFACE_INODE);
@@ -1983,7 +2012,10 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         if (write) *count=size;
         else {
             char text[16];
-            size_t length=decimal(text,value);
+            size_t length=0;
+            if (tag<0) text[length++]='-';
+            if (tag_control) value=(unsigned)(tag<0 ? -(int64_t)tag : tag);
+            length+=decimal(text+length,value);
             text[length++]='\n';
             if (*offset>=length) return 0;
             length-=(size_t)*offset;

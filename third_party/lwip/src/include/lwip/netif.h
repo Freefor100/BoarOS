@@ -302,7 +302,9 @@ struct netif {
   uint64_t boaros_netns;
   void *boaros_virtual;
   struct kernel_net_namespace *boaros_route_namespace;
+  s32_t boaros_ipv4_tag;
   u8_t boaros_ipv4_redirect_policy, boaros_ipv4_redirects;
+  u8_t boaros_ipv4_tag_set;
 
 #if LWIP_IPV4
   /** IP address configuration in network byte order */

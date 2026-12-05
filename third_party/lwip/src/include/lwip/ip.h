@@ -104,7 +104,7 @@ int boaros_netns_next_hop(struct netif *,const ip4_addr_t *,ip4_addr_t *);
 struct netif *boaros_netns_ip4_onlink(uint64_t,const ip4_addr_t *);
 void boaros_ipv4_redirect_expire(void);
 void boaros_ipv4_redirect_clear(struct netif *);
-void boaros_ipv4_redirect_init(struct netif *);
+void boaros_ipv4_devconf_init(struct netif *);
 void boaros_ipv4_redirect_update(struct netif *, const ip4_addr_t *destination,
                                 const ip4_addr_t *sender, const ip4_addr_t *gateway);
 

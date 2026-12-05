@@ -39,9 +39,10 @@ enum kernel_ipv4_redirect_control {
     KERNEL_IPV4_SHARED_MEDIA,
     KERNEL_IPV4_REDIRECT_CONTROL_COUNT,
 };
-#define KERNEL_IPV4_REDIRECT_DEFAULT  UINT32_MAX
+#define KERNEL_IPV4_CONF_DEFAULT UINT32_MAX
 int kernel_netns_ipv4_redirect_control(enum kernel_ipv4_redirect_control, unsigned key,
                                        int write, unsigned *value);
+int kernel_netns_ipv4_tag_control(unsigned key, int write, int32_t *value);
 int kernel_netns_igmp_control(enum kernel_igmp_control, unsigned key, int write, unsigned *value);
 unsigned kernel_socket_buffer_max(int sending);
 int kernel_set_socket_buffer_max(int sending,unsigned value);

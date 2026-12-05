@@ -13,6 +13,6 @@ int boaros_netns_next_hop(struct netif *n,const ip4_addr_t *dst,ip4_addr_t *hop)
 struct netif *boaros_netns_ip4_onlink(uint64_t tag,const ip4_addr_t *dst)
 { if(tag)__builtin_trap();return ip4_route(dst); }
 
-void boaros_ipv4_redirect_init(struct netif *n) { (void)n; }
+void boaros_ipv4_devconf_init(struct netif *n) { (void)n; }
 void boaros_ipv4_redirect_clear(struct netif *n) { (void)n; }
 void boaros_ipv4_redirect_expire(void) {}
