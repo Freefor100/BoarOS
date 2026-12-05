@@ -4,6 +4,7 @@
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/irq.h>
+#include <kernel/random.h>
 #include <kernel/task_state.h>
 #include <kernel/uaccess.h>
 #include <string.h>
@@ -97,12 +98,41 @@ static int write_ptrace_piece(struct kernel_mm *mm, uint64_t *address, uint64_t 
     return 0;
 }
 
+static int transfer_pauth_keys(struct kernel_mm *mm, struct aarch64_pauth_state *state,
+                              unsigned note, uint64_t base, uint64_t *length, int writing)
+{
+    int generic = note == AARCH64_NT_ARM_PACG_KEYS;
+    uint64_t capability = generic ? AARCH64_HWCAP_PACG : AARCH64_HWCAP_PACA;
+    size_t key_size = sizeof(struct aarch64_pauth_key);
+    if (*length % key_size || !(aarch64_user_hwcap() & capability)) return -KERNEL_EINVAL;
+    unsigned first = generic ? AARCH64_PAC_ADDRESS_KEY_COUNT : 0;
+    size_t size = (generic ? 1U : AARCH64_PAC_ADDRESS_KEY_COUNT) * key_size;
+    if (*length > size) *length = size;
+    if (!*length) return 0;
+    if (!writing) {
+        uint64_t remaining = *length;
+        return write_ptrace_piece(mm, &base, &remaining, &state->keys[first], size);
+    }
+
+    /* A tracer fault must leave the complete stopped register set intact. */
+    struct aarch64_pauth_key pending[AARCH64_PAC_ADDRESS_KEY_COUNT];
+    int error = read_ptrace_bytes(mm, base, pending, *length);
+    if (!error) aarch64_pauth_replace_keys(state, first, pending, *length / key_size);
+    kernel_random_erase(pending, sizeof(pending));
+    return error;
+}
+
 int aarch64_pauth_ptrace(struct kernel_task *caller, struct kernel_task *target, unsigned note,
                         uint64_t address, int writing)
 {
     struct { uint64_t base, length; } iov;
     int error = read_ptrace_bytes(&caller->mm, address, &iov, sizeof(iov));
     if (error) return error;
+    if (note == AARCH64_NT_ARM_PACA_KEYS || note == AARCH64_NT_ARM_PACG_KEYS) {
+        error = transfer_pauth_keys(&caller->mm, &target->arch.pauth, note, iov.base, &iov.length, writing);
+        if (error) return error;
+        goto write_length;
+    }
     if (iov.length & 7U) return -KERNEL_EINVAL;
     int masks = note == AARCH64_NT_ARM_PAC_MASK;
     if (writing && masks) return -KERNEL_EOPNOTSUPP;
@@ -122,6 +152,7 @@ int aarch64_pauth_ptrace(struct kernel_task *caller, struct kernel_task *target,
         error = write_ptrace_piece(&caller->mm, &iov.base, &remaining, data, size);
         if (error) return error;
     }
+write_length:;
     uint64_t remaining = sizeof(iov.length);
     address += sizeof(iov.base);
     return write_ptrace_piece(&caller->mm, &address, &remaining, &iov.length, sizeof(iov.length));

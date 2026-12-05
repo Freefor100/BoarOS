@@ -5,6 +5,9 @@
 #include <kernel/errno.h>
 #include <kernel/irq.h>
 #include <kernel/random.h>
+#include <string.h>
+
+_Static_assert(sizeof(struct aarch64_pauth_key) == 16, "Linux AArch64 PAC key layout");
 
 /* Each secondary contributes before the boot CPU starts the next one. */
 static uint64_t user_isar1, user_isar2;
@@ -66,6 +69,13 @@ static uint64_t allocate_generation(void)
     return generation;
 }
 
+void aarch64_pauth_replace_keys(struct aarch64_pauth_state *state, unsigned first,
+                               const struct aarch64_pauth_key *keys, size_t count)
+{
+    memcpy(&state->keys[first], keys, count * sizeof(*keys));
+    state->generation = allocate_generation();
+}
+
 void aarch64_pauth_init(struct aarch64_pauth_state *state)
 {
     unsigned supported = supported_keys(aarch64_user_hwcap());
@@ -105,7 +115,7 @@ void aarch64_pauth_install(const struct aarch64_pauth_state *state)
             INSTALL_KEY(3, "S3_0_C2_C2_2", "S3_0_C2_C2_3"); /* APDBKey */
         }
         if (caps & AARCH64_HWCAP_PACG)
-            INSTALL_KEY(4, "S3_0_C2_C3_0", "S3_0_C2_C3_1"); /* APGAKey */
+            INSTALL_KEY(AARCH64_PAC_ADDRESS_KEY_COUNT, "S3_0_C2_C3_0", "S3_0_C2_C3_1"); /* APGAKey */
 #undef INSTALL_KEY
         cpu->pauth_generation = state->generation;
     }

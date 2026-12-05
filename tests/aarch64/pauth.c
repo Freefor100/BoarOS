@@ -8,7 +8,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/reboot.h>
@@ -160,12 +162,70 @@ static void *thread_test(void *argument)
     return NULL;
 }
 
-static void check_ptrace(void)
+struct auth_key { uint64_t low, high; };
+
+static void checkpoint_keys(pid_t child, unsigned note, unsigned supported,
+                            struct auth_key *saved, unsigned count)
+{
+    struct auth_key observed[5];
+    size_t size = count * sizeof(*saved);
+    struct iovec iov = {observed, sizeof(observed)};
+    if (!supported) {
+        CHECK(ptrace(PTRACE_GETREGSET, child, note, &iov) == -1 && errno == EINVAL);
+        CHECK(ptrace(PTRACE_SETREGSET, child, note, &iov) == -1 && errno == EINVAL);
+        return;
+    }
+    CHECK(ptrace(PTRACE_GETREGSET, child, note, &iov) == 0 && iov.iov_len == size);
+    memcpy(saved, observed, size);
+    iov.iov_len = sizeof(uint64_t);
+    CHECK(ptrace(PTRACE_GETREGSET, child, note, &iov) == -1 && errno == EINVAL);
+    CHECK(ptrace(PTRACE_SETREGSET, child, note, &iov) == -1 && errno == EINVAL);
+
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapping != MAP_FAILED && mprotect(mapping + page, page, PROT_NONE) == 0);
+    memset(mapping + page - 8, 0x4a, 8);
+    iov = (struct iovec){mapping + page - 8, sizeof(*saved)};
+    CHECK(ptrace(PTRACE_SETREGSET, child, note, &iov) == -1 && errno == EFAULT);
+    CHECK(munmap(mapping, 2 * page) == 0);
+    iov = (struct iovec){observed, size};
+    CHECK(ptrace(PTRACE_GETREGSET, child, note, &iov) == 0 && !memcmp(saved, observed, size));
+
+    struct auth_key new_key = {saved[0].low ^ UINT64_C(0xe41cdbc952bd2e69),
+                               saved[0].high ^ UINT64_C(0xefbef233a681c387)};
+    iov = (struct iovec){&new_key, sizeof(new_key)};
+    CHECK(ptrace(PTRACE_SETREGSET, child, note, &iov) == 0 && iov.iov_len == sizeof(new_key));
+    iov = (struct iovec){observed, size};
+    CHECK(ptrace(PTRACE_GETREGSET, child, note, &iov) == 0 && !memcmp(observed, &new_key, sizeof(new_key)));
+    CHECK(!memcmp(observed + 1, saved + 1, size - sizeof(new_key)));
+}
+
+static void restore_keys(pid_t child, unsigned note, struct auth_key *saved, unsigned count)
+{
+    struct iovec iov = {saved, count * sizeof(*saved)};
+    CHECK(ptrace(PTRACE_SETREGSET, child, note, &iov) == 0);
+}
+
+static void check_ptrace(int remote_cpu)
 {
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
+        uint64_t original = digest(keys);
+        uint64_t original_address = digest(keys & PR_PAC_APIAKEY);
+        uint64_t original_generic = digest(keys & GENERIC_KEY);
+        unsigned unchanged = keys & ~(PR_PAC_APIAKEY | GENERIC_KEY);
+        uint64_t original_unchanged = digest(unchanged);
         CHECK(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0 && raise(SIGSTOP) == 0);
+        if (keys & ADDRESS_KEYS) CHECK(digest(PR_PAC_APIAKEY) != original_address);
+        if (keys & GENERIC_KEY) CHECK(digest(GENERIC_KEY) != original_generic);
+        CHECK(digest(unchanged) == original_unchanged);
+        if (keys & ADDRESS_KEYS) CHECK(control(PR_PAC_GET_ENABLED_KEYS, 0, 0) == ADDRESS_KEYS);
+        CHECK(raise(SIGSTOP) == 0);
+        CHECK(digest(keys) == original);
+        pin(remote_cpu);
+        CHECK(digest(keys) == original);
+        CHECK(raise(SIGSTOP) == 0);
         if (keys & ADDRESS_KEYS) CHECK(control(PR_PAC_GET_ENABLED_KEYS, 0, 0) == PR_PAC_APIBKEY);
         _exit(0);
     }
@@ -182,10 +242,22 @@ static void check_ptrace(void)
         uint64_t enabled = UINT64_MAX;
         iov = (struct iovec){&enabled, sizeof(enabled)};
         CHECK(ptrace(PTRACE_GETREGSET, child, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0 && enabled == ADDRESS_KEYS);
-        enabled = PR_PAC_APIBKEY;
-        CHECK(ptrace(PTRACE_SETREGSET, child, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0);
     } else {
         CHECK(ptrace(PTRACE_GETREGSET, child, NT_ARM_PAC_MASK, &iov) == -1 && errno == EINVAL);
+    }
+    struct auth_key address[4], generic;
+    checkpoint_keys(child, NT_ARM_PACA_KEYS, keys & ADDRESS_KEYS, address, 4);
+    checkpoint_keys(child, NT_ARM_PACG_KEYS, keys & GENERIC_KEY, &generic, 1);
+    CHECK(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+    if (keys & ADDRESS_KEYS) restore_keys(child, NT_ARM_PACA_KEYS, address, 4);
+    if (keys & GENERIC_KEY) restore_keys(child, NT_ARM_PACG_KEYS, &generic, 1);
+    CHECK(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+    if (keys & ADDRESS_KEYS) {
+        uint64_t enabled = PR_PAC_APIBKEY;
+        iov = (struct iovec){&enabled, sizeof(enabled)};
+        CHECK(ptrace(PTRACE_SETREGSET, child, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0);
     }
     CHECK(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
     expect_exit(child);
@@ -203,6 +275,7 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     puts("ABI BEGIN 1");
+    int remote_cpu = 0;
     record("capabilities", keys);
     CHECK(signed_stack(3) == 4);
     if (keys) {
@@ -232,7 +305,8 @@ int main(int argc, char **argv)
         cpu_set_t allowed;
         CHECK(sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_ISSET(0, &allowed));
         pin(0);
-        struct thread_test test = {signal_digest, CPU_ISSET(1, &allowed) ? 1 : 0};
+        remote_cpu = CPU_ISSET(1, &allowed) ? 1 : 0;
+        struct thread_test test = {signal_digest, remote_cpu};
         pthread_t thread;
         CHECK(pthread_create(&thread, NULL, thread_test, &test) == 0);
         CHECK(pthread_join(thread, NULL) == 0 && digest(keys) == signal_digest);
@@ -257,8 +331,9 @@ int main(int argc, char **argv)
         record("controls", 0);
         record("lifetime", 0);
     }
-    check_ptrace();
+    check_ptrace(remote_cpu);
     record("ptrace", !!(keys & ADDRESS_KEYS));
+    record("checkpoint-keys", keys);
     record("fault", (keys & ADDRESS_KEYS) ? check_auth_fault() : 0);
     printf("ABI END %u\n", records);
     sync();

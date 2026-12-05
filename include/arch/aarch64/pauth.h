@@ -7,6 +7,7 @@
 #define AARCH64_ISAR2_PAUTH_GENERIC 0x0f00
 
 #ifndef __ASSEMBLER__
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
@@ -15,13 +16,18 @@ enum {
     AARCH64_PR_PAC_GET_ENABLED_KEYS = 61,
     AARCH64_PAC_ADDRESS_KEYS = 0x0f,
     AARCH64_PAC_GENERIC_KEY = 0x10,
+    AARCH64_PAC_ADDRESS_KEY_COUNT = 4,
+    AARCH64_PAC_KEY_COUNT = 5,
     AARCH64_NT_ARM_PAC_MASK = 0x406,
+    AARCH64_NT_ARM_PACA_KEYS = 0x407,
+    AARCH64_NT_ARM_PACG_KEYS = 0x408,
     AARCH64_NT_ARM_PAC_ENABLED_KEYS = 0x40a,
 };
 
 struct kernel_task;
+struct aarch64_pauth_key { uint64_t low, high; };
 struct aarch64_pauth_state {
-    struct { uint64_t low, high; } keys[5];
+    struct aarch64_pauth_key keys[AARCH64_PAC_KEY_COUNT];
     uint64_t generation;
     unsigned enabled;
 };
@@ -30,6 +36,9 @@ uint64_t aarch64_pauth_discover_cpu(unsigned logical);
 uint64_t aarch64_pauth_user_id(unsigned register_index);
 uint64_t aarch64_pauth_user_mask(void);
 void aarch64_pauth_init(struct aarch64_pauth_state *);
+/* The caller holds stopped-register ownership. The next dispatch installs the new keys. */
+void aarch64_pauth_replace_keys(struct aarch64_pauth_state *, unsigned first,
+                               const struct aarch64_pauth_key *, size_t count);
 /* The caller holds local interrupt exclusion through the register update. */
 void aarch64_pauth_install(const struct aarch64_pauth_state *);
 static inline void aarch64_pauth_switch(const struct aarch64_pauth_state *state)
