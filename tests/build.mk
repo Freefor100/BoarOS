@@ -1091,6 +1091,7 @@ AARCH64_SHARED_USER_CHECK_OBJECTS := $(addprefix $(AARCH64_BUILD)/,mm/mm.o kerne
 test-aarch64-user: $(AARCH64_SHARED_USER_CHECK_OBJECTS)
 	$(MAKE) AARCH64_USER_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-test kernel-aarch64
 	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
+	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max
 
 -include $(AARCH64_SHARED_USER_CHECK_OBJECTS:.o=.d)
 
@@ -1365,9 +1366,12 @@ test-aarch64-sve: $(AARCH64_ABI)/sve $(AARCH64_BUILD)/Image \
 .PHONY: test-aarch64-remote-cow
 test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
-	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) \
-	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
-	    --program $(AARCH64_ABI)/remote-cow --manifest tests/aarch64/remote-cow-cases.txt --output $(AARCH64_ABI)
+	@set -e; for cpu in cortex-a57 max; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/remote-cow --manifest tests/aarch64/remote-cow-cases.txt \
+	        --output $(AARCH64_ABI); \
+	done
 
 AARCH64_PTY := $(AARCH64_BUILD)/pty-validation
 AARCH64_PTY_BUSYBOX := $(AARCH64_PTY)/busybox-source

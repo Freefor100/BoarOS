@@ -207,7 +207,7 @@ void arch_mmu_flush_all(void);
 int arch_mmu_new_translation_needs_sync(void);
 void arch_mmu_sync_user_space(const struct arch_mmu_user_space *, uint32_t targets,
     uint64_t address, uint64_t size, int instructions);
-void aarch64_mmu_check_secondary_asids(void);
+void aarch64_mmu_check_secondary(void);
 /* TTBR0 tag 0 belongs to the empty kernel root, tag 1 is shared on exhaustion. */
 enum { AARCH64_ASID_SHIFT = 48, AARCH64_SHARED_ASID = 1 };
 static inline int aarch64_context_is_tagged(uint64_t context)

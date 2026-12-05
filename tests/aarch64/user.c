@@ -804,6 +804,53 @@ static int check_asid_reuse(struct physical_page_allocator *allocator)
     return 1;
 }
 
+static int check_tlbi_range(struct physical_page_allocator *allocator)
+{
+    const uint64_t code_address = 0x20000;
+    const uint64_t start = (UINT64_C(1) << 38) + ARCH_MMU_HUGE_SIZE - BOAROS_PAGE_SIZE;
+    const uint64_t end = start + 31 * BOAROS_PAGE_SIZE;
+    const uint64_t points[] = {start - BOAROS_PAGE_SIZE, start, end - 2 * BOAROS_PAGE_SIZE,
+                               end - BOAROS_PAGE_SIZE, end};
+    struct arch_mmu_user_space space = {0};
+    struct aarch64_fpsimd_state fpsimd = {0};
+    uint64_t pages = physical_page_available(allocator);
+    uint64_t previous = arch_mmu_current_context();
+    if (!aarch64_user_space_create(allocator, &space)) return 0;
+    uint32_t *code = map_zeroed_page(&space, code_address, ARCH_MMU_READ | ARCH_MMU_WRITE);
+    if (!code) return 0;
+    code[0] = 0xb9000020; /* str w0, [x1] */
+    code[1] = 0xd4000001; /* svc #0 */
+    if (arch_mmu_user_protect_resident_page(&space, code_address, ARCH_MMU_READ | ARCH_MMU_EXECUTE))
+        return 0;
+    arch_mmu_clean_user_code_alias(code, 2 * sizeof(*code));
+    arch_mmu_sync_instructions();
+    if (arch_mmu_switch_context(test_context(&space))) return 0;
+
+    for (unsigned i = 0; i < sizeof(points) / sizeof(points[0]); ++i) {
+        if (!map_zeroed_page(&space, points[i], ARCH_MMU_READ | ARCH_MMU_WRITE)) return 0;
+        struct aarch64_user_frame frame = { .pc = code_address, .sp = stack_top };
+        frame.x[1] = points[i];
+        aarch64_user_resume(&frame, test_context(&space), &fpsimd);
+        if (!is_syscall(&frame, 0)) return 0;
+    }
+
+    for (unsigned i = 1; i < 4; ++i)
+        if (arch_mmu_user_protect_resident_page(&space, points[i], ARCH_MMU_READ)) return 0;
+    aarch64_user_sync_translations(&space, start, end - start);
+
+    for (unsigned i = 0; i < sizeof(points) / sizeof(points[0]); ++i) {
+        struct aarch64_user_frame frame = { .pc = code_address, .sp = stack_top };
+        frame.x[1] = points[i];
+        aarch64_user_resume(&frame, test_context(&space), &fpsimd);
+        if (points[i] >= start && points[i] < end) {
+            if (!data_abort(&frame, points[i], 0x40 | 0x0f)) return 0;
+        } else if (!is_syscall(&frame, 0)) return 0;
+    }
+    aarch64_user_forget_fpsimd(&fpsimd);
+    return !arch_mmu_switch_context(previous) && !arch_mmu_user_space_destroy(&space) &&
+        physical_page_available(allocator) == pages;
+}
+
 static int prepare_worker(struct user_test *test, struct physical_page_allocator *allocator,
                           const struct kernel_elf64_image *image, struct arch_switch_context *boot,
                           unsigned seed, unsigned slot)
@@ -860,7 +907,8 @@ int aarch64_test_user(struct physical_page_allocator *allocator)
     if (kernel_read_source_from_memory(aarch64_test_elf_start, size, &source) ||
         kernel_elf64_open(&source, &image) || image.header.machine != ARCH_ELF_MACHINE ||
         image.header.type != KERNEL_ELF64_TYPE_EXECUTABLE) return 0;
-    if (!check_asid_reuse(allocator) || !check_sparse_retirement(allocator)) return 0;
+    if (!check_asid_reuse(allocator) || !check_sparse_retirement(allocator) || !check_tlbi_range(allocator))
+        return 0;
 
     struct user_test first = {0}, second = {0};
     struct arch_switch_context boot;

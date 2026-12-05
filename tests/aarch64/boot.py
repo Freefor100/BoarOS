@@ -11,12 +11,12 @@ import subprocess
 import time
 
 
-def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version):
+def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu):
     machine = f"virt,gic-version={gic_version}"
     if entry_level == 2:
         machine += ",virtualization=on"
     command = [
-        qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", "1",
+        qemu, "-machine", machine, "-cpu", cpu, "-smp", "1",
         "-m", f"{memory}M", "-kernel", str(image),
         "-nographic", "-no-reboot", "-nic", "none",
     ]
@@ -76,7 +76,7 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_versi
         checks += ", timed wakeup and user preemption"
     if disk:
         checks += ", VirtIO slot, block IRQ and ext4 /init"
-    print(f"AArch64 EL{entry_level}, {memory} MiB, {pages} free pages, {checks}: PASS")
+    print(f"AArch64 {cpu}, EL{entry_level}, {memory} MiB, {pages} free pages, {checks}: PASS")
 
 
 def ext4_fixture(directory):
@@ -99,6 +99,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
+    parser.add_argument("--cpu", default="cortex-a57")
     parser.add_argument("--gic-version", type=int, choices=(2, 3), default=2)
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--user", action="store_true")
@@ -108,12 +109,15 @@ def main():
     disk = ext4_fixture(args.kernel.parent) if args.block else None
     for memory, entry_level in ((512, 1), (1024, 2)):
         suffix = '' if args.gic_version == 2 else f'-gicv{args.gic_version}'
+        if args.cpu != 'cortex-a57':
+            suffix += '-' + args.cpu
         log = args.kernel.with_name(f"boot-el{entry_level}-{memory}M{suffix}.log")
         run_disk = None
         if disk:
             run_disk = args.kernel.with_name(f"ext4-el{entry_level}-{memory}M{suffix}.img")
             shutil.copyfile(disk, run_disk)
-        boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler, run_disk, args.gic_version)
+        boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler, run_disk,
+             args.gic_version, args.cpu)
         if run_disk:
             run_disk.unlink()
 

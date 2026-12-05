@@ -11,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,7 +26,9 @@ static void pin(int cpu)
     CPU_ZERO(&choice);
     CPU_SET(cpu, &choice);
     CHECK(sched_setaffinity(0, sizeof(choice), &choice) == 0);
-    CHECK(sched_getcpu() == cpu);
+    /* CLONE_VM without libc thread setup shares the parent's TLS. */
+    unsigned running;
+    CHECK(syscall(SYS_getcpu, &running, NULL, NULL) == 0 && running == (unsigned)cpu);
 }
 
 static void huge_pool(char size)
@@ -90,6 +93,53 @@ static void replace_remote(int target_cpu, size_t size, int flags, int stopped)
     CHECK(munmap(page, size) == 0 && munmap(stage, 4096) == 0);
 }
 
+struct range_probe {
+    atomic_uint stage;
+    volatile unsigned char *first, *last, *target;
+    int cpu;
+};
+
+static int write_protected_range(void *arg)
+{
+    struct range_probe *probe = arg;
+    pin(probe->cpu);
+    *probe->target = 19;
+    atomic_store_explicit(&probe->stage, 1, memory_order_release);
+    while (atomic_load_explicit(&probe->stage, memory_order_acquire) == 1) {
+        CHECK(*probe->target == 19);
+        if (!probe->cpu) CHECK(sched_yield() == 0);
+    }
+    *probe->first = 23;
+    *probe->last = 29;
+    atomic_store_explicit(&probe->stage, 3, memory_order_release);
+    *probe->target = 31;
+    return 1;
+}
+
+static void protect_remote_range(int target_cpu, unsigned pages, unsigned target_page)
+{
+    const size_t page_size = 4096, stack_size = 64 * 1024;
+    size_t length = (pages + 2U) * page_size;
+    unsigned char *mapping = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapping != MAP_FAILED && stack != MAP_FAILED);
+    struct range_probe probe = {.first = mapping, .last = mapping + length - 1,
+        .target = mapping + (target_page + 1U) * page_size, .cpu = target_cpu};
+    pid_t child = clone(write_protected_range, stack + stack_size, CLONE_VM | SIGCHLD, &probe);
+    CHECK(child >= 0);
+    int status;
+    while (!atomic_load_explicit(&probe.stage, memory_order_acquire)) {
+        CHECK(waitpid(child, &status, WNOHANG) == 0);
+        CHECK(sched_yield() == 0);
+    }
+    CHECK(mprotect(mapping + page_size, pages * page_size, PROT_READ) == 0);
+    atomic_store_explicit(&probe.stage, 2, memory_order_release);
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    CHECK(atomic_load_explicit(&probe.stage, memory_order_acquire) == 3);
+    CHECK(*probe.first == 23 && *probe.last == 29 && *probe.target == 19);
+    CHECK(munmap(mapping, length) == 0 && munmap(stack, stack_size) == 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -111,8 +161,11 @@ int main(void)
     huge_pool('0');
     CHECK(umount("/proc") == 0);
     puts("ABI remote-cow.huge-stopped 0 0 0 0 0 -");
+    protect_remote_range(target_cpu, 32, 0);
+    protect_remote_range(target_cpu, 31, 30);
+    puts("ABI remote-cow.protect-range 0 0 0 0 0 -");
     sync();
-    puts("ABI END 4");
+    puts("ABI END 5");
     CHECK(reboot(RB_POWER_OFF) == 0);
     return 0;
 }

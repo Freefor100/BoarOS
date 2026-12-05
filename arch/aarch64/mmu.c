@@ -15,6 +15,10 @@ enum {
     TABLE_ENTRIES = 1U << TABLE_BITS,
     USER_LEAF_EDIT_BATCH = 16,
     USER_TLB_ADDRESS_LIMIT = 16,
+    /* QEMU can turn a large range operation into a full emulated TLB flush. */
+    USER_TLB_RANGE_LIMIT = 32,
+    TLB_RANGE_GRANULE_SHIFT = 46,
+    TLB_RANGE_NUM_SHIFT = 39,
     ASID_WORD_BITS = 64,
     ASID_WORDS = (1U << 16) / ASID_WORD_BITS,
     ASID_GROUPS = ASID_WORDS / ASID_WORD_BITS,
@@ -46,8 +50,10 @@ enum {
  * CPUs caching this tag after switching to a different address space. */
 #if BOAROS_MAX_CPUS > 1
 #define AARCH64_TLBI_DOMAIN "is"
+#define AARCH64_TLBI_RANGE "sys #0, c8, c2, #1, " /* RVAE1IS */
 #else
 #define AARCH64_TLBI_DOMAIN ""
+#define AARCH64_TLBI_RANGE "sys #0, c8, c6, #1, " /* RVAE1 */
 #endif
 
 _Static_assert(BOAROS_PAGE_SIZE == TABLE_ENTRIES * sizeof(uint64_t),
@@ -73,6 +79,7 @@ static struct kernel_raw_lock asid_lock = {
 static uint64_t recycled_asids[ASID_WORDS], recycled_words[ASID_GROUPS];
 static uint32_t recycled_groups;
 static unsigned next_asid = AARCH64_SHARED_ASID + 1, asid_limit;
+static unsigned tlbi_range_available;
 
 static unsigned local_asid_limit(void)
 {
@@ -81,9 +88,18 @@ static unsigned local_asid_limit(void)
     return (tcr & (UINT64_C(1) << 36)) ? 1U << 16 : 1U << 8;
 }
 
-void aarch64_mmu_check_secondary_asids(void)
+static unsigned local_tlbi_range_available(void)
+{
+    uint64_t isar0;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    return ((isar0 >> 56) & 15U) >= 2; /* ID_AA64ISAR0_EL1.TLB */
+}
+
+void aarch64_mmu_check_secondary(void)
 {
     if (local_asid_limit() != asid_limit) __builtin_trap();
+    if (!local_tlbi_range_available())
+        __atomic_store_n(&tlbi_range_available, 0, __ATOMIC_RELAXED);
 }
 
 static unsigned allocate_asid(void)
@@ -258,6 +274,7 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(control) : "memory");
     idle_user_root = empty_user_root;
     asid_limit = local_asid_limit();
+    __atomic_store_n(&tlbi_range_available, local_tlbi_range_available(), __ATOMIC_RELAXED);
     kernel_table = (struct arch_mmu_page_table){
         .allocator = allocator, .root_address = root, .state = ARCH_MMU_STATE_ACTIVE,
     };
@@ -450,6 +467,29 @@ enum arch_mmu_status arch_mmu_switch_context(uint64_t context)
     return ARCH_MMU_STATUS_OK;
 }
 
+static int use_tlbi_range(uint64_t pages)
+{
+    return pages > USER_TLB_ADDRESS_LIMIT && pages <= USER_TLB_RANGE_LIMIT &&
+        __atomic_load_n(&tlbi_range_available, __ATOMIC_RELAXED);
+}
+
+static inline void invalidate_address(uint64_t tag, uint64_t page)
+{
+    uint64_t operand = tag | page;
+    __asm__ volatile("tlbi vae1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(operand) : "memory");
+}
+
+static void invalidate_range(uint64_t tag, uint64_t page, uint64_t pages)
+{
+    /* TG=01 selects 4 KiB, SCALE=0 covers two pages per group, and
+     * TTL=00 includes cached walks at any level. */
+    uint64_t groups = pages / 2;
+    uint64_t operand = tag | (UINT64_C(1) << TLB_RANGE_GRANULE_SHIFT) |
+        ((groups - 1U) << TLB_RANGE_NUM_SHIFT) | page;
+    __asm__ volatile(AARCH64_TLBI_RANGE "%0" :: "r"(operand) : "memory");
+    if (pages & 1U) invalidate_address(tag, page + pages - 1U);
+}
+
 static void sync_translations(uint64_t tag, uint64_t address, uint64_t size)
 {
     if (!size) return;
@@ -457,13 +497,14 @@ static void sync_translations(uint64_t tag, uint64_t address, uint64_t size)
         size > AARCH64_USER_TOP - address || ((address | size) & BOAROS_PAGE_MASK)))
         __builtin_trap();
     __asm__ volatile("dsb ishst" ::: "memory");
-    if (size > USER_TLB_ADDRESS_LIMIT * BOAROS_PAGE_SIZE) {
-        __asm__ volatile("tlbi aside1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(tag) : "memory");
+    uint64_t pages = size >> BOAROS_PAGE_SHIFT;
+    uint64_t page = address >> BOAROS_PAGE_SHIFT;
+    if (pages <= USER_TLB_ADDRESS_LIMIT) {
+        for (uint64_t end = page + pages; page < end; ++page) invalidate_address(tag, page);
+    } else if (use_tlbi_range(pages)) {
+        invalidate_range(tag, page, pages);
     } else {
-        for (uint64_t end = address + size; address < end; address += BOAROS_PAGE_SIZE) {
-            uint64_t operand = tag | (address >> BOAROS_PAGE_SHIFT);
-            __asm__ volatile("tlbi vae1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(operand) : "memory");
-        }
+        __asm__ volatile("tlbi aside1" AARCH64_TLBI_DOMAIN ", %0" :: "r"(tag) : "memory");
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
@@ -475,8 +516,9 @@ void aarch64_user_sync_translations(const struct arch_mmu_user_space *space, uin
 
 void aarch64_user_note_protection_sync(struct arch_mmu_user_space *space, uint64_t size)
 {
-    if (size > USER_TLB_ADDRESS_LIMIT * BOAROS_PAGE_SIZE) ++space->protect_global_flushes;
-    else space->protect_address_flushes += size >> BOAROS_PAGE_SHIFT;
+    uint64_t pages = size >> BOAROS_PAGE_SHIFT;
+    if (pages <= USER_TLB_ADDRESS_LIMIT || use_tlbi_range(pages)) space->protect_address_flushes += pages;
+    else ++space->protect_global_flushes;
 }
 
 void arch_mmu_flush_all(void)
