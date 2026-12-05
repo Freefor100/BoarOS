@@ -25,6 +25,7 @@ parser.add_argument('--msi-off', action='store_true', help='disable MSI and requ
 parser.add_argument('--max-io-queues', type=int, help='limit the emulated controller I/O queue pairs')
 parser.add_argument('--msix-vectors', type=int, help='limit the emulated controller MSI-X table')
 parser.add_argument('--queue-test', action='store_true', help='verify I/O and persistence from all guest CPUs')
+parser.add_argument('--timeout-reset', action='store_true', help='delay completions and verify reset of two active queues')
 parser.add_argument('--uring', action='store_true')
 parser.add_argument('--fs-batch', action='store_true',
                     help='exercise cold reads and journal writeback on the NVMe namespace')
@@ -38,6 +39,8 @@ if args.msix and args.msi_off:
     parser.error('cannot require MSI-X with message interrupts disabled')
 if args.queue_test and (not args.msix or args.fs_batch):
     parser.error('per-CPU queue checks require the raw MSI-X workload')
+if args.timeout_reset and (not args.msix or args.cpus != 2 or args.queue_test or args.fs_batch or args.uring):
+    parser.error('the timeout reset check requires the two-CPU MSI-X reset probe')
 if any(value is not None and value < 1 for value in (args.max_io_queues, args.msix_vectors)):
     parser.error('controller limits must be positive')
 if args.msi_off and args.pci_root:
@@ -77,18 +80,23 @@ if args.max_io_queues is not None:
     nvme += f',max_ioqpairs={args.max_io_queues}'
 if args.msix_vectors is not None:
     nvme += f',msix_qsize={args.msix_vectors}'
+drive = f'file={disk},if=none,format=raw,id=nv0'
+if args.timeout_reset:
+    drive += ',iops_rd=1'
 command += ['-net', 'none',
             '-drive', f'file={root},if=none,format=raw,id=root',
             '-device', block,
-            '-drive', f'file={disk},if=none,format=raw,id=nv0',
+            '-drive', drive,
             '-device', nvme]
 if args.arch == 'riscv':
     command += ['-global', 'virtio-mmio.force-legacy=false']
 events = []
 if args.msix:
     events.append('pci_nvme_create_cq')
-if args.queue_test:
+if args.queue_test or args.timeout_reset:
     events.append('pci_nvme_io_cmd')
+if args.timeout_reset:
+    events.append('pci_nvme_mmio_cfg')
 if args.fs_batch:
     events.append('pci_nvme_mmio_doorbell_sq')
 trace = work / 'queues.log'
@@ -102,7 +110,8 @@ harness.run_logged(command, log, timeout=45)
 output = log.read_text()
 root_success = (profile.root_success(output, 0) if profile else
                 aarch64_pci_root_success(output, args.cpus, require_pin_irq=not args.msix))
-if ('NVME ALL PASS' not in output or not root_success
+success = 'NVME RESET PASS' if args.timeout_reset else 'NVME ALL PASS'
+if (success not in output or not root_success
         or (args.uring and 'NVME URING PASS' not in output)):
     raise RuntimeError(f'incomplete NVMe test or root cleanup: {log}')
 
@@ -140,7 +149,14 @@ if args.msi_off:
     if its or not pin or not int(pin.group(1), 16):
         raise RuntimeError(f'expected NVMe pin interrupts with MSI disabled: {log}')
 
-if args.fs_batch:
+if args.timeout_reset:
+    io = list(re.finditer(r'pci_nvme_io_cmd .* sqid (\d+) opc 0x2', traces))
+    configs = list(re.finditer(r'pci_nvme_mmio_cfg .* config=(0x[0-9a-f]+)', traces))
+    if (len(io) != 3 or int(io[0][1]) != 1 or {int(entry[1]) for entry in io[1:]} != {1, 2}
+            or len(configs) != 2 or not int(configs[0][1], 16) & 1 or int(configs[1][1], 16) & 1
+            or not configs[0].end() < io[0].start() < io[-1].end() < configs[1].start()):
+        raise RuntimeError(f'expected one reset after submissions on both data queues: {trace}')
+elif args.fs_batch:
     last_tail = {}
     batched = False
     for queue, tail in re.findall(r'sqid ([1-9]\d*) new_tail (\d+)', trace.read_text()):

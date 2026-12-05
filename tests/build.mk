@@ -1250,6 +1250,15 @@ $(AARCH64_PCI)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1 $< -o $@
 
+$(AARCH64_PCI)/nvme-reset-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_RESET_TEST=1 $< -o $@
+
+.PHONY: test-aarch64-nvme-reset
+test-aarch64-nvme-reset: $(AARCH64_PCI)/nvme-reset-probe prepare-aarch64-user-smp-test
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 2 --msix --timeout-reset --program $<
+
 test-nvme-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
 	    --program $(AARCH64_PCI)/nvme-probe --uring

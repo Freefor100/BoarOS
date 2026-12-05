@@ -80,6 +80,7 @@ struct nvme_controller;
 
 struct nvme_queue {
     struct nvme_controller *controller;
+    struct kernel_raw_lock lock;
     struct nvme_dma submission, completion, prps;
     struct kernel_wait_queue available;
     struct nvme_slot slots[NVME_DEPTH];
@@ -113,7 +114,6 @@ struct nvme_controller {
     struct kernel_heap *heap;
     struct physical_page_allocator *allocator;
     struct pci_function function;
-    struct kernel_raw_lock lock;
     volatile uint8_t *registers;
     struct nvme_queue admin, *io;
     struct nvme_target target;
@@ -182,6 +182,7 @@ static int queue_init(struct nvme_controller *c, struct nvme_queue *q, unsigned 
     unsigned depth)
 {
     q->controller = c;
+    kernel_raw_lock_init(&q->lock, KERNEL_RAW_RANK_OBJECT);
     q->id = id;
     q->depth = depth;
     q->phase = 1;
@@ -248,6 +249,7 @@ static bool collect(struct nvme_controller *c, struct nvme_queue *q)
 
 static void fail_queue(struct nvme_queue *q)
 {
+    KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
     for (unsigned i = 0; i < q->depth; i++) {
         struct nvme_slot *slot = &q->slots[i];
         if (slot->state == SLOT_SUBMITTED) {
@@ -260,11 +262,24 @@ static void fail_queue(struct nvme_queue *q)
     if (q->depth) wake(&q->available);
 }
 
-static void fail_locked(struct nvme_controller *c, enum nvme_state state)
+static enum nvme_state controller_state(const struct nvme_controller *c)
+{ return __atomic_load_n(&c->state, __ATOMIC_ACQUIRE); }
+
+static void publish_state(struct nvme_controller *c, enum nvme_state state)
+{ __atomic_store_n(&c->state, state, __ATOMIC_RELEASE); }
+
+static bool claim_reset(struct nvme_controller *c)
 {
-    c->state = state;
+    enum nvme_state expected = NVME_READY;
+    return __atomic_compare_exchange_n(&c->state, &expected, NVME_RESETTING,
+        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void fail_requests(struct nvme_controller *c, enum nvme_state state)
+{
     fail_queue(&c->admin);
     for (unsigned i = 0; i < c->io_count; ++i) fail_queue(&c->io[i]);
+    publish_state(c, state);
 }
 
 static void mask_pin_interrupt(struct nvme_controller *c)
@@ -273,26 +288,33 @@ static void mask_pin_interrupt(struct nvme_controller *c)
     if (!c->msix.count) reg_write(c, NVME_INTMS, UINT32_MAX);
 }
 
-static void service_interrupt(struct nvme_controller *c, struct nvme_queue *queue)
+static void fail_bad_completion(struct nvme_controller *c)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-    if (c->state != NVME_READY) return;
-    bool valid = queue ? collect(c, queue) :
-        collect(c, &c->admin) && (!c->io_count || collect(c, c->io));
-    if (!valid) {
-        mask_pin_interrupt(c);
-        fail_locked(c, NVME_DEAD);
+    mask_pin_interrupt(c);
+    /* No slot can be reused. DMA backing stays owned until stop succeeds. */
+    fail_requests(c, NVME_DEAD);
+}
+
+static void service_interrupt(struct nvme_queue *queue)
+{
+    struct nvme_controller *c = queue->controller;
+    bool failed;
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard, &queue->lock);
+        failed = controller_state(c) == NVME_READY && !collect(c, queue) && claim_reset(c);
     }
+    if (failed) fail_bad_completion(c);
 }
 
 static void shared_interrupt(void *owner)
-{ service_interrupt(owner, NULL); }
+{
+    struct nvme_controller *c = owner;
+    service_interrupt(&c->admin);
+    if (controller_state(c) == NVME_READY && c->io_count) service_interrupt(c->io);
+}
 
 static void queue_interrupt(void *owner)
-{
-    struct nvme_queue *queue = owner;
-    service_interrupt(queue->controller, queue);
-}
+{ service_interrupt(owner); }
 
 static int wait_ready(struct nvme_controller *c, bool ready)
 {
@@ -315,29 +337,44 @@ static int stop_controller(struct nvme_controller *c)
     return wait_ready(c, false);
 }
 
-static int wait_progress(struct nvme_controller *c, struct kernel_wait_queue *queue,
+static void finish_queue_publication(struct nvme_queue *queue)
+{
+    /* Admission is closed. Taking the queue lock waits for a producer that
+     * observed READY to finish ringing its doorbell before controller reset. */
+    KERNEL_IRQ_LOCK_SCOPE(guard, &queue->lock);
+}
+
+static void reset_timed_out_controller(struct nvme_controller *c)
+{
+    finish_queue_publication(&c->admin);
+    for (unsigned i = 0; i < c->io_count; ++i) finish_queue_publication(&c->io[i]);
+    int error = stop_controller(c);
+    fail_requests(c, error ? NVME_DEAD : NVME_STOPPED);
+}
+
+static int wait_progress(struct nvme_queue *q, struct kernel_wait_queue *queue,
     uint64_t until, kernel_irq_lock_guard *guard)
 {
     if ((int64_t)(arch_time_read_ordered() - until) >= 0) return -KERNEL_ETIMEDOUT;
-    if (kernel_scheduler_can_sleep() && c->irq) {
+    if (kernel_scheduler_can_sleep() && q->controller->irq) {
         struct kernel_wait_token token;
         enum kernel_wait_wake_reason reason;
         if (kernel_wait_prepare(queue, until, KERNEL_WAIT_BLOCK_IO, &token)) __builtin_trap();
         kernel_irq_lock_release(guard);
         if (kernel_wait_park(&token, &reason) || kernel_wait_finish(&token)) __builtin_trap();
-        kernel_irq_lock_acquire(&c->lock, guard);
+        kernel_irq_lock_acquire(&q->lock, guard);
     } else {
         kernel_irq_lock_release(guard);
-        kernel_irq_lock_acquire(&c->lock, guard);
+        kernel_irq_lock_acquire(&q->lock, guard);
     }
     return (int64_t)(arch_time_read_ordered() - until) >= 0 ? -KERNEL_ETIMEDOUT : 0;
 }
 
-static int reserve_slots(struct nvme_controller *c, struct nvme_queue *q, uint64_t until,
+static int reserve_slots(struct nvme_queue *q, uint64_t until,
     unsigned *cids, unsigned wanted)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-    while (c->state == NVME_READY) {
+    KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
+    while (controller_state(q->controller) == NVME_READY) {
         unsigned count = 0;
         uint32_t available = q->free_slots;
         while (count < wanted && q->in_use < q->depth - 1) {
@@ -351,23 +388,23 @@ static int reserve_slots(struct nvme_controller *c, struct nvme_queue *q, uint64
             cids[count++] = index;
         }
         if (count) return (int)count;
-        int error = wait_progress(c, &q->available, until, &guard);
+        int error = wait_progress(q, &q->available, until, &guard);
         if (error) return error;
     }
     return -KERNEL_EIO;
 }
 
-static int reserve_slot(struct nvme_controller *c, struct nvme_queue *q, uint64_t until,
+static int reserve_slot(struct nvme_queue *q, uint64_t until,
     unsigned *cid)
 {
-    int result = reserve_slots(c, q, until, cid, 1);
+    int result = reserve_slots(q, until, cid, 1);
     return result < 0 ? result : 0;
 }
 
-static void return_slots(struct nvme_controller *c, struct nvme_queue *q,
+static void return_slots(struct nvme_queue *q,
     const unsigned *cids, unsigned count)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
+    KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
     for (unsigned i = 0; i < count; i++) {
         unsigned cid = cids[i];
         struct nvme_slot *slot = &q->slots[cid];
@@ -379,8 +416,8 @@ static void return_slots(struct nvme_controller *c, struct nvme_queue *q,
     wake(&q->available);
 }
 
-static void return_slot(struct nvme_controller *c, struct nvme_queue *q, unsigned cid)
-{ return_slots(c, q, &cid, 1); }
+static void return_slot(struct nvme_queue *q, unsigned cid)
+{ return_slots(q, &cid, 1); }
 
 static void populate_prps(struct nvme_queue *q, struct nvme_command *command,
     unsigned cid, uint64_t address, unsigned length)
@@ -411,20 +448,21 @@ static int wait_slot_locked(struct nvme_controller *c, struct nvme_queue *q,
 {
     struct nvme_slot *slot = &q->slots[cid];
     for (;;) {
-        if (c->state == NVME_READY && !collect(c, q)) {
-            mask_pin_interrupt(c);
-            fail_locked(c, NVME_DEAD);
+        if (controller_state(c) == NVME_READY && !collect(c, q) && claim_reset(c)) {
+            kernel_irq_lock_release(guard);
+            fail_bad_completion(c);
+            kernel_irq_lock_acquire(&q->lock, guard);
         }
         if (slot->state == SLOT_COMPLETED) break;
-        if (!wait_progress(c, &slot->done, until, guard)) continue;
-        if (c->state == NVME_READY) {
+        if (!wait_progress(q, &slot->done, until, guard)) continue;
+        if (controller_state(c) == NVME_READY) {
             if (collect(c, q) && slot->state == SLOT_COMPLETED) break;
-            c->state = NVME_RESETTING;
-            kernel_irq_lock_release(guard);
-            int reset = stop_controller(c);
-            kernel_irq_lock_acquire(&c->lock, guard);
-            fail_locked(c, reset ? NVME_DEAD : NVME_STOPPED);
-            return -KERNEL_ETIMEDOUT;
+            if (claim_reset(c)) {
+                kernel_irq_lock_release(guard);
+                reset_timed_out_controller(c);
+                kernel_irq_lock_acquire(&q->lock, guard);
+                return -KERNEL_ETIMEDOUT;
+            }
         }
         /* Another timeout owner is stopping this DMA queue. Its buffers
          * remain attached to the controller even if that reset fails. */
@@ -437,8 +475,8 @@ static int wait_slot_locked(struct nvme_controller *c, struct nvme_queue *q,
 static int submit(struct nvme_controller *c, struct nvme_queue *q,
     struct nvme_command *command, unsigned cid, uint64_t until, uint64_t *result)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-    if (c->state != NVME_READY) return -KERNEL_EIO;
+    KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
+    if (controller_state(c) != NVME_READY) return -KERNEL_EIO;
     enqueue_locked(q, command, cid);
     doorbell(c, q, false);
     return wait_slot_locked(c, q, cid, until, result, &guard);
@@ -456,7 +494,7 @@ static int execute(struct nvme_controller *c, struct nvme_queue *q,
 {
     uint64_t limit = command_deadline(c, timeout_ms);
     unsigned cid;
-    int error = reserve_slot(c, q, limit, &cid);
+    int error = reserve_slot(q, limit, &cid);
     if (error) return error;
     if (size) {
         struct nvme_dma *transfer = &q->slots[cid].buffer;
@@ -469,7 +507,7 @@ static int execute(struct nvme_controller *c, struct nvme_queue *q,
     error = submit(c, q, command, cid, limit, result);
     if (!error && size && !to_device) memcpy(buffer, q->slots[cid].buffer.data, size);
 out:
-    return_slot(c, q, cid);
+    return_slot(q, cid);
     return error;
 }
 
@@ -540,7 +578,7 @@ static unsigned block_batch(struct nvme_namespace *ns, const struct kernel_block
     struct nvme_queue *q = io_queue(c);
     uint64_t limit = command_deadline(c, 0);
     unsigned cids[NVME_BATCH];
-    int reserved = reserve_slots(c, q, limit, cids, wanted);
+    int reserved = reserve_slots(q, limit, cids, wanted);
     if (reserved < 0) { statuses[0] = block_status(reserved); return 1; }
     unsigned count = (unsigned)reserved;
     struct nvme_command commands[NVME_BATCH];
@@ -561,8 +599,8 @@ static unsigned block_batch(struct nvme_namespace *ns, const struct kernel_block
     }
     bool published = false;
     if (valid) {
-        KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-        if (c->state == NVME_READY) {
+        KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
+        if (controller_state(c) == NVME_READY) {
             for (unsigned i = 0; i < valid; i++) enqueue_locked(q, &commands[i], cids[i]);
             doorbell(c, q, false);
             published = true;
@@ -572,7 +610,7 @@ static unsigned block_batch(struct nvme_namespace *ns, const struct kernel_block
         for (unsigned i = 0; i < valid; i++) {
             int result;
             {
-                KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
+                KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
                 result = wait_slot_locked(c, q, cids[i], limit, NULL, &guard);
             }
             statuses[i] = block_status(result);
@@ -580,7 +618,7 @@ static unsigned block_batch(struct nvme_namespace *ns, const struct kernel_block
                 memcpy((void *)spans[i].buffer, q->slots[cids[i]].buffer.data, spans[i].size);
         }
     }
-    return_slots(c, q, cids, count);
+    return_slots(q, cids, count);
     return !published ? 1 : valid < count ? valid + 1 : valid;
 }
 
@@ -804,10 +842,7 @@ static int initialize(struct nvme_controller *c)
     reg_write(c, NVME_CC, (4U << 20) | (6U << 16) | 1);
     error = wait_ready(c, true);
     if (error) return error;
-    {
-        KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-        c->state = NVME_READY;
-    }
+    publish_state(c, NVME_READY);
 
     unsigned vectors = pci_msix_capacity(function);
     unsigned requested = vectors >= 2 ? kernel_cpu_get_boot_count() : 1;
@@ -833,14 +868,15 @@ static int initialize(struct nvme_controller *c)
         ++c->io_count;
     }
     unsigned allocated = c->io_count;
+    /* The admin negotiation is complete. Keep IRQ handlers out until all
+     * queue lifetimes and the final routing have been published together. */
+    publish_state(c, NVME_NEW);
     unsigned routed = register_interrupts(c, allocated, vectors);
     if (routed != allocated) {
-        {
-            KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-            c->io_count = routed;
-        }
+        c->io_count = routed;
         for (unsigned i = routed; i < allocated; ++i) queue_destroy(c, &c->io[i]);
     }
+    publish_state(c, NVME_READY);
     if (c->irq && !c->msix.count) {
         host->write(host->context, function->bdf, 4, 2, command & ~0x400U);
         reg_write(c, NVME_INTMC, 1);
@@ -850,6 +886,30 @@ static int initialize(struct nvme_controller *c)
         if (error) return error;
     }
     return discover_namespaces(c);
+}
+
+static bool queue_idle(struct nvme_queue *q)
+{
+    if (!q->depth) return true;
+    KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
+    return !q->in_use;
+}
+
+static int stop_for_destroy(struct nvme_controller *c)
+{
+    enum nvme_state previous = controller_state(c);
+    if (previous == NVME_RESETTING || !__atomic_compare_exchange_n(&c->state, &previous,
+        NVME_RESETTING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -KERNEL_EBUSY;
+
+    bool idle = queue_idle(&c->admin);
+    for (unsigned i = 0; idle && i < c->io_count; ++i) idle = queue_idle(&c->io[i]);
+    if (!idle) {
+        publish_state(c, previous);
+        return -KERNEL_EBUSY;
+    }
+    int error = c->registers ? stop_controller(c) : 0;
+    publish_state(c, error ? NVME_DEAD : NVME_STOPPED);
+    return error;
 }
 
 static int destroy(struct nvme_controller *c)
@@ -863,17 +923,8 @@ static int destroy(struct nvme_controller *c)
         c->namespaces = ns->next;
         kernel_heap_release(c->heap, ns);
     }
-    {
-        KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
-        if (c->admin.in_use || c->state == NVME_RESETTING) return -KERNEL_EBUSY;
-        for (unsigned i = 0; i < c->io_count; ++i)
-            if (c->io[i].in_use) return -KERNEL_EBUSY;
-        c->state = NVME_STOPPED;
-    }
-    if (c->registers) {
-        int error = stop_controller(c);
-        if (error) return error;
-    }
+    int error = stop_for_destroy(c);
+    if (error) return error;
     struct pci_host *host = c->function.host;
     if (c->irq) {
         if (c->msix.count) pci_msix_disable(&c->function, &c->msix);
@@ -905,7 +956,6 @@ int kernel_nvme_bus_start(struct pci_host *host, struct kernel_heap *heap,
         c->function = probe;
         c->index = next_controller++;
         initialize_target(c, NULL, &c->target);
-        kernel_raw_lock_init(&c->lock, KERNEL_RAW_RANK_OBJECT);
         c->next = controllers;
         controllers = c;
         int error = initialize(c);
@@ -1146,7 +1196,7 @@ int kernel_nvme_uring_command(struct kernel_open_file_description *file,
 
     uint64_t limit = command_deadline(c, op.timeout_ms);
     unsigned cid;
-    error = reserve_slot(c, q, limit, &cid);
+    error = reserve_slot(q, limit, &cid);
     if (error) goto out;
     struct nvme_command command = { .opcode = op.opcode, .nsid = op.nsid,
         .dword2 = op.dword2, .dword3 = op.dword3 };
@@ -1164,7 +1214,7 @@ int kernel_nvme_uring_command(struct kernel_open_file_description *file,
     error = submit(c, q, &command, cid, limit, result);
     if (!error && length && !to_device) error = transfer_user(mm, parts, count, buffer->data, false);
 return_owner:
-    return_slot(c, q, cid);
+    return_slot(q, cid);
 out:
     kernel_uaccess_iov_cleanup(&vectors, c->heap);
     return error;

@@ -20,11 +20,14 @@
 #define SYS_RING_ENTER 426
 #endif
 
-#ifdef BOAR_NVME_QUEUE_TEST
+#if defined(BOAR_NVME_QUEUE_TEST) || defined(BOAR_NVME_RESET_TEST)
 #include <sched.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#endif
+#ifdef BOAR_NVME_RESET_TEST
+#include <time.h>
 #endif
 
 static unsigned char data[16384] __attribute__((aligned(16384)));
@@ -72,7 +75,7 @@ static int ring_setup(struct rings *ring)
     return 0;
 }
 
-static int ring_command(struct rings *ring, int target, unsigned command,
+static int ring_command_status(struct rings *ring, int target, unsigned command,
     const struct nvme_uring_cmd *payload)
 {
     struct io_uring_params *p = &ring->parameters;
@@ -95,12 +98,20 @@ static int ring_command(struct rings *ring, int target, unsigned command,
     index = head & *field(ring->cq, p->cq_off.ring_mask);
     struct io_uring_cqe *entry = (void *)((char *)ring->cq + p->cq_off.cqes + index * 32);
     CHECK(entry->user_data == tail + 1);
-    if (entry->res) {
+    int status = entry->res;
+    __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
+    return status;
+}
+
+static int ring_command(struct rings *ring, int target, unsigned command,
+    const struct nvme_uring_cmd *payload)
+{
+    int status = ring_command_status(ring, target, command, payload);
+    if (status) {
         fprintf(stderr, "NVME command failed operation=%#x opcode=%u result=%d\n",
-            command, payload->opcode, entry->res);
+            command, payload->opcode, status);
         return 1;
     }
-    __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -195,6 +206,62 @@ static int check_cpu_queues(void)
     return 0;
 }
 #endif
+
+#ifdef BOAR_NVME_RESET_TEST
+static int read_with_deadline(struct rings *ring, int fd, unsigned lba, unsigned timeout_ms)
+{
+    struct nvme_uring_cmd command = {
+        .opcode = 2, .nsid = 1, .cdw10 = lba, .cdw12 = 7,
+        .addr = (uintptr_t)result, .data_len = 4096, .timeout_ms = timeout_ms,
+    };
+    memset(result, 0xae, 4096);
+    return ring_command_status(ring, fd, NVME_URING_CMD_IO, &command);
+}
+
+static int check_reset(void)
+{
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(0, &mask);
+    CHECK(!sched_setaffinity(0, sizeof(mask), &mask));
+    struct rings ring = {0};
+    CHECK(!ring_setup(&ring));
+    int fd = open("/dev/ng0n1", O_RDWR);
+    /* Consume the available read with the emulated disk throttled to 1 IOPS. */
+    CHECK(fd >= 0 && !read_with_deadline(&ring, fd, 1024, 5000));
+    CHECK(!memcmp(data, result, 4096));
+    int ready[2];
+    CHECK(!pipe(ready));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CPU_ZERO(&mask);
+        CPU_SET(1, &mask);
+        CHECK(!sched_setaffinity(0, sizeof(mask), &mask));
+        struct rings peer = {0};
+        CHECK(!ring_setup(&peer));
+        CHECK(write(ready[1], "1", 1) == 1);
+        int status = read_with_deadline(&peer, fd, 2048, 5000);
+        printf("NVME PEER STATUS %d\n", status);
+        CHECK(status == -EIO);
+        CHECK(!close(peer.fd) && !close(fd));
+        return 0;
+    }
+    char byte;
+    CHECK(read(ready[0], &byte, 1) == 1);
+    const struct timespec delay = {.tv_nsec = 30 * 1000 * 1000};
+    CHECK(!nanosleep(&delay, NULL));
+    int status = read_with_deadline(&ring, fd, 3072, 125);
+    printf("NVME RESET STATUS %d\n", status);
+    CHECK(status == -ETIMEDOUT);
+    int child_status;
+    CHECK(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) && !WEXITSTATUS(child_status));
+    CHECK(read_with_deadline(&ring, fd, 4096, 5000) == -EIO);
+    CHECK(!close(ring.fd) && !close(fd) && !close(ready[0]) && !close(ready[1]));
+    puts("NVME RESET PASS");
+    return 0;
+}
+#endif
 #endif
 
 int main(void)
@@ -202,6 +269,9 @@ int main(void)
     const char *path = "/dev/nvme0n1";
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL))
         CHECK(errno == EBUSY);
+#ifdef BOAR_NVME_RESET_TEST
+    return check_reset();
+#endif
 #ifdef BOAR_NVME_FS_TEST
     if (mkdir("/mnt", 0700)) CHECK(errno == EEXIST);
     CHECK(!mount(path, "/mnt", "ext4", 0, NULL));
