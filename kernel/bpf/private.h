@@ -103,6 +103,11 @@ struct bpf_perf {
     uint64_t sample_period,sample_type,sample_flags,sample_due;
     uint32_t wakeup_events;
     uint64_t *sample_words;
+#if defined(BOAROS_ARCH_AARCH64)
+    unsigned pmu_mask;
+    uint8_t hardware, pmu_subscribed;
+    uint64_t pmu_time, pmu_time_start;
+#endif
 };
 #define BPF_PERF_SAMPLE_WORDS (BPF_STACK_DEPTH_MAX+12U)
 enum {

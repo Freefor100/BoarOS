@@ -15,6 +15,7 @@ int aarch64_smp_stop(void);
 void aarch64_smp_receive_ipi(void);
 void aarch64_smp_receive_context_sync(void);
 void aarch64_smp_sync_instruction_contexts(uint32_t targets);
+void aarch64_smp_sync_pmu_contexts(uint32_t targets);
 struct kernel_cpu *aarch64_smp_cpu(unsigned logical);
 #endif
 

@@ -22,6 +22,7 @@ void aarch64_dispatch_device_irq(void)
 
 void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user)
 {
+    aarch64_pmu_tick();
     struct kernel_cpu_account_scope accounting __attribute__((cleanup(kernel_cpu_account_trap_end)));
     kernel_cpu_account_trap_begin(&accounting, 0, 1);
 #if BOAROS_MAX_CPUS > 1

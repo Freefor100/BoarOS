@@ -1,5 +1,6 @@
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/pauth.h>
+#include <arch/aarch64/pmu.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/user.h>
 #include <kernel/cpu.h>
@@ -77,6 +78,7 @@ void aarch64_enable_user_features(void)
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
+    aarch64_pmu_discover_cpu(logical);
     if (pfr1 & 15U) caps2 |= AARCH64_HWCAP2_BTI;
     aarch64_sve_discover_cpu(logical);
     if (aarch64_sve_max_vl()) {

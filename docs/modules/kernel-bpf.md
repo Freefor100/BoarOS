@@ -104,6 +104,12 @@ RISC-V、LoongArch 和 AArch64 的根盘内核都嵌入本次构建的类型数�
 
 普通套接字先判断有无过滤程序，再决定是否构造过滤用报文描述。通用锁释放与恢复抢占只处理锁和调度状态。性能对照使用同源裁去 BPF 专用判断的内核，并保留普通协议、调度与安全过滤机制。对照时关闭所有事件、程序和运行统计，报告系统调用、真实任务切换、网络往返、块读取与挂载各自的耗时和内核态时间。启用状态单独核对每事件的程序执行次数、登记锁操作和丢失数量。
 
+### 4.5 AArch64 硬件性能计数
+
+AArch64 的硬件性能监控单元第三版（Performance Monitoring Unit version 3，PMUv3）支持通过 `perf_event_open` 计量处理器周期 `PERF_COUNT_HW_CPU_CYCLES` 和退休指令 `PERF_COUNT_HW_INSTRUCTIONS`，也支持这两项对应的原始事件编号。事件可以按线程或按处理器打开，可以分别包含或排除用户态及内核态。文件描述符支持启停、清零，以及读取计数、计量时间和事件标识。线程迁移时，旧核先累加已执行片段，新核从自己的硬件计数继续。其他核读取活动计数时，由执行核取样并确认。没有启用的事件时，计数寄存器保持停用。
+
+QEMU 的周期计数来自虚拟时钟。只有在精确 `icount` 配置下，QEMU 才公布并计量退休指令。`make test-aarch64-pmu` 同时运行默认模式、关闭性能监控单元以及精确指令计数三种配置，对照同一个用户程序在 Linux 和 BoarOS 上的结果。当前硬件接口覆盖独立计数事件，事件分组、继承、同时指定线程与处理器、硬件采样尚未接入。
+
 ---
 
 <details>
@@ -114,7 +120,7 @@ RISC-V、LoongArch 和 AArch64 的根盘内核都嵌入本次构建的类型数�
 | 项目 | 当前实现规则 |
 | :--- | :--- |
 | **特权与开关** | 加载特权程序与 Map 检查 `CAP_BPF`，跟踪检查 `CAP_PERFMON`（同时兼容 `CAP_SYS_ADMIN`）；`/proc/sys/kernel/unprivileged_bpf_disabled` 默认值 `2`，特权用户可在 `0`/`2` 间切换，置 `1` 后不可逆关闭。 |
-| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`，以及供工具能力探测使用的 `KPROBE` 加载。后续包括即时编译（Just-In-Time compilation，JIT）、硬件性能监控单元（Performance Monitoring Unit，PMU）和动态探针。 |
+| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`，以及供工具能力探测使用的 `KPROBE` 加载。后续包括即时编译（Just-In-Time compilation，JIT）、硬件采样和动态探针。 |
 | **内置 Helper 集合** | 映射查找、更新、删除及队列／栈操作，单调／启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
 
 ### 定向验证入口

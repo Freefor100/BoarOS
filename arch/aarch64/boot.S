@@ -17,6 +17,18 @@
     orr     x1, x1, #(3 << 40)      // HCR_EL2.APK and API
 .Lno_pauth_el2\@:
     msr     hcr_el2, x1
+    mrs     x2, id_aa64dfr0_el1
+    ubfx    x2, x2, #8, #4          // PMUVer
+    cbz     x2, .Lno_pmu_el2\@
+    cmp     x2, #15
+    b.eq    .Lno_pmu_el2\@
+    mrs     x2, pmcr_el0
+    ubfx    x2, x2, #11, #5         // Implemented event counters
+    mrs     x3, mdcr_el2
+    bic     x3, x3, #0x7f           // Clear HPMN, TPMCR and TPM
+    orr     x3, x3, x2              // Make all counters available to EL1
+    msr     mdcr_el2, x3
+.Lno_pmu_el2\@:
     msr     cntvoff_el2, xzr
     mov     x1, #3                   // allow EL1 physical counter and timer
     msr     cnthctl_el2, x1

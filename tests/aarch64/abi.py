@@ -74,7 +74,7 @@ def linux_reference(directory, cross, prepare=False):
 
 
 def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs,
-              cpu='cortex-a57', gic_version=2):
+              cpu='cortex-a57', gic_version=2, icount=False):
     machine = f'virt,gic-version={gic_version}' + (',virtualization=on' if entry == 2 else '')
     command = [qemu, '-machine', machine, '-cpu', cpu, '-smp', str(cpus), '-m', memory,
                '-kernel', str(kernel), '-nographic', '-no-reboot', '-nic', 'none',
@@ -83,6 +83,8 @@ def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minim
                '-device', 'virtio-blk-device,drive=root']
     if rtc:
         command += ['-rtc', rtc]
+    if icount:
+        command += ['-accel', 'tcg,thread=single', '-icount', 'shift=0,align=off,sleep=off']
     if linux:
         command += ['-append', 'root=/dev/vda rw rootwait console=ttyAMA0 init=/init loglevel=7 panic=-1']
     log.with_suffix('.command.json').write_text(json.dumps(command, indent=2) + '\n')
@@ -120,7 +122,7 @@ def compare_profiles(args, linux, identity):
     seed = harness.fixture(work, work / 'program')
     metadata = {'linux_identity': identity, 'qemu': harness.output([args.qemu, '--version']),
                 'qemu_sha256': harness.digest(shutil.which(args.qemu) or args.qemu),
-                'cpu': args.cpu, 'gic_version': args.gic_version,
+                'cpu': args.cpu, 'gic_version': args.gic_version, 'icount': args.icount,
                 'fixture_sha256': harness.digest(seed),
                 'inputs': {name: harness.digest(work / name) for name in inputs}}
     (work / 'inputs.json').write_text(json.dumps(metadata, indent=2) + '\n')
@@ -139,7 +141,7 @@ def compare_profiles(args, linux, identity):
             try:
                 output = run_guest(args.qemu, work / kernel, disk, cpus, memory, entry, platform == 'linux', log,
                                    rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs, cpu=args.cpu,
-                                   gic_version=args.gic_version)
+                                   gic_version=args.gic_version, icount=args.icount)
                 normalized[platform] = harness.normalize(output, expected)
                 log.with_suffix('.normalized').write_text(''.join(normalized[platform]))
             except (RuntimeError, ValueError, OSError) as error:
@@ -167,6 +169,7 @@ def main():
     parser.add_argument('--qemu', default='qemu-system-aarch64')
     parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     parser.add_argument('--cpu', default='cortex-a57', help='QEMU CPU model for both kernels')
+    parser.add_argument('--icount', action='store_true', help='Enable precise QEMU simulated instruction counting')
     parser.add_argument('--rtc', help='QEMU real-time clock options')
     parser.add_argument('--minimum-rtc-irqs', type=int, default=0)
     for name in ('kernel', 'smp-kernel', 'program', 'manifest', 'output'):

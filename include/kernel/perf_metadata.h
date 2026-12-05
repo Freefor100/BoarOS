@@ -45,6 +45,10 @@ static inline void kernel_perf_mmap_event(struct kernel_task *task, uint64_t add
 { (void)task; (void)addr; (void)length; (void)offset; (void)permissions; (void)flags; (void)file; }
 static inline void kernel_perf_exec_maps(struct kernel_task *task, const struct kernel_mm *mm)
 { (void)task; (void)mm; }
+#if defined(BOAROS_ARCH_AARCH64)
+void kernel_perf_retire_task(const struct kernel_task *task);
+#else
 static inline void kernel_perf_retire_task(const struct kernel_task *task) { (void)task; }
+#endif
 #endif
 #endif

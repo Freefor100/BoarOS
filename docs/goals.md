@@ -79,6 +79,8 @@ AArch64 页表后端使用共用的准备和回收结构。调用者先准备数
 
 用户态指针认证（Pointer Authentication，PAuth）分别报告地址认证和通用认证。程序首次创建或执行新程序时，内核从现有随机池生成密钥。`fork` 和 `clone` 继承调用线程当时的密钥和启用状态。`PR_PAC_RESET_KEYS` 只更新调用线程的密钥，`PR_PAC_SET_ENABLED_KEYS` 和 `PR_PAC_GET_ENABLED_KEYS` 设置和查询调用线程的地址认证状态。调度器切入用户任务时按密钥版本更新本核寄存器。执行新程序和认证控制操作也更新当前执行核，普通系统调用沿用已经装入的密钥。调试器和核心转储提供认证位掩码及地址密钥的启用状态。供检查点恢复使用的原始密钥寄存器集和内核自身的返回地址签名尚未接入。`make test-aarch64-pauth` 对照 Linux 检查能力位、真实签名指令、线程和进程继承、跨核迁移、调试器以及认证失败的信号，覆盖无认证、关闭认证、默认认证和 QARMA3 四种处理器配置。核心转储记录由 `make test-aarch64-sve` 一并核对。
 
+硬件性能监控单元第三版（Performance Monitoring Unit version 3，PMUv3）接入 `perf_event_open` 的处理器周期和退休指令计数。事件可以跟随线程迁移，也可以统计指定处理器。内核根据处理器公布的事件决定是否开放，QEMU 的退休指令事件需要精确 `icount` 模式。`make test-aarch64-pmu` 对照 Linux 核对启停、清零、时间字段、跨核读取、任务停驻和退出后的最后读数。详见[硬件性能计数](modules/kernel-bpf.md#45-aarch64-硬件性能计数)。
+
 当所有在线核都支持分支目标识别（Branch Target Identification，BTI）时，内核在 `AT_HWCAP2`、`/proc/cpuinfo` 和用户态处理器特性寄存器中报告该能力。调用者可用 `mmap` 或 `mprotect` 的 `PROT_BTI` 标记受保护映射。内核将标记传到页表，按现有跨核地址转换失效协议完成变更。处理器根据处理器状态（Process State，PSTATE）的分支类型字段 `BTYPE`，检查间接分支是否落到兼容的指令。向信号处理函数转移控制时，内核按间接函数调用设置 `BTYPE`。信号帧仍保存被中断的 `BTYPE`，供信号返回恢复。
 
 执行新程序时，内核读取 ELF 的 `PT_GNU_PROPERTY`。静态程序由内核按声明保护其可执行段。有解释器时，内核只处理解释器的声明，其他对象由解释器设置 `PROT_BTI`。旧处理器上的 `mmap` 忽略 `PROT_BTI`，`mprotect` 返回 `EINVAL`。`make test-aarch64-bti` 在 `cortex-a57` 和 `max` 上对照 Linux，覆盖匿名映射、跨核修改、2 MiB 大页、信号处理函数入口、程序和解释器加载，以及拒绝格式错误的属性记录。

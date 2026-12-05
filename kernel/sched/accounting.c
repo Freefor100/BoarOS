@@ -182,6 +182,12 @@ void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *
     cpu->accounting_dispatch_ticks=now;
     cpu->accounting_owner=next;
     accounting_write_end(cpu);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (__builtin_expect(cpu->pmu_task_mask || __atomic_load_n(&next->arch.pmu.mask, __ATOMIC_ACQUIRE), 0)) {
+        kernel_raw_lock_release(&guard);
+        aarch64_pmu_refresh();
+    }
+#endif
 }
 
 int kernel_task_perf_clock_authorize_locked(const struct kernel_task *caller,

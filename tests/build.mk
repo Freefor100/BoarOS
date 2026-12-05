@@ -1380,6 +1380,22 @@ test-aarch64-bti: $(AARCH64_ABI)/bti $(AARCH64_BUILD)/Image \
 	        --program $(AARCH64_ABI)/bti --manifest tests/aarch64/bti-cases.txt --output $(AARCH64_ABI); \
 	done
 
+$(AARCH64_ABI)/pmu: tests/aarch64/pmu.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics $< -o $@
+
+.PHONY: test-aarch64-pmu
+test-aarch64-pmu: $(AARCH64_ABI)/pmu $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in cortex-a57 max,pmu=off; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/pmu --manifest tests/aarch64/pmu-cases.txt --output $(AARCH64_ABI); \
+	done
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max --icount \
+	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	    --program $(AARCH64_ABI)/pmu --manifest tests/aarch64/pmu-cases.txt --output $(AARCH64_ABI)
+
 .PHONY: test-aarch64-pauth
 test-aarch64-pauth: $(AARCH64_ABI)/pauth $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux

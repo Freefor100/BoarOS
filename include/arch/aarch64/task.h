@@ -3,6 +3,7 @@
 
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/pauth.h>
+#include <arch/aarch64/pmu.h>
 #include <arch/aarch64/switch.h>
 #include <arch/aarch64/user.h>
 
@@ -24,6 +25,7 @@ struct arch_thread_state {
     uintptr_t kernel_sp, user_sp;
     uint64_t user_mode, page_root;
     struct aarch64_pauth_state pauth;
+    struct aarch64_pmu_counts pmu;
 };
 
 struct arch_trap_frame {

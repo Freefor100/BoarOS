@@ -1,4 +1,5 @@
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/pmu.h>
 #include <arch/aarch64/psci.h>
 #include <arch/aarch64/smp.h>
 #include <arch/aarch64/features.h>
@@ -38,7 +39,7 @@ extern unsigned char __secondary_entry_high[];
 /* One outstanding request per sender. An inbox bit selects that sender;
  * a pending target bit prevents the sender from reusing the request. */
 static struct context_sync {
-    unsigned incoming, pending;
+    unsigned incoming, pending, pmu;
 } __attribute__((aligned(64))) instruction_sync[BOAROS_MAX_CPUS];
 
 int aarch64_smp_discover(const void *dtb)
@@ -93,12 +94,13 @@ void aarch64_smp_receive_context_sync(void)
     while (sources) {
         unsigned source = __builtin_ctz(sources);
         sources &= sources - 1U;
+        if (instruction_sync[source].pmu) aarch64_pmu_refresh();
         if (!(__atomic_fetch_and(&instruction_sync[source].pending, ~(1U << self), __ATOMIC_RELEASE) &
               (1U << self))) __builtin_trap();
     }
 }
 
-void aarch64_smp_sync_instruction_contexts(uint32_t targets)
+static void sync_contexts(uint32_t targets, unsigned pmu)
 {
     uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *cpu = kernel_cpu_current();
@@ -107,6 +109,7 @@ void aarch64_smp_sync_instruction_contexts(uint32_t targets)
     if (targets) {
         unsigned *pending = &instruction_sync[self].pending;
         if (cpu->raw_locks || __atomic_load_n(pending, __ATOMIC_RELAXED)) __builtin_trap();
+        instruction_sync[self].pmu = pmu;
         __atomic_store_n(pending, targets, __ATOMIC_RELAXED);
         while (targets) {
             unsigned target = __builtin_ctz(targets);
@@ -127,6 +130,16 @@ void aarch64_smp_sync_instruction_contexts(uint32_t targets)
         aarch64_smp_receive_context_sync();
     }
     arch_interrupt_restore(irq);
+}
+
+void aarch64_smp_sync_instruction_contexts(uint32_t targets)
+{
+    sync_contexts(targets, 0);
+}
+
+void aarch64_smp_sync_pmu_contexts(uint32_t targets)
+{
+    sync_contexts(targets, 1);
 }
 
 void aarch64_smp_receive_ipi(void)
