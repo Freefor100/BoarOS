@@ -311,6 +311,8 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
    - [prepare.py](../../tests/oscomp/prepare.py) 与 [inputs.json](../../tests/oscomp/inputs.json) 通过内核驱动和设备节点将第三分区（**2 GiB** ext4 分区 `/dev/vdb3`，`scratch_bytes = 2147483648`、`size_mib = 2048`）导出为 `LTP_DEV=/dev/vdb3`、`LTP_DEV_FS_TYPE=ext4`，并在 `/dev/vda2` 链接第二分区 `/dev/vdb2` 满足依赖特定设备名测试需求。
    - 每个需用到 `$LTP_DEV` 的测试结束后，若测试内部未清理挂载，[ltp-device.sh](../../tests/oscomp/ltp-device.sh) 负责在下次测试前安全卸载并释放占用，防止后续测例收到 `-EBUSY`（`-16`）。
 
+`sendfile01.sh` 在对端用 `ss -ltp` 确认原版 `testsf_s` 已开始监听，并核对占用端口的进程。工具盘提供同版 iproute2 的 `ss`。它通过内核套接字诊断接口取得监听记录，通过 `/proc/<pid>/fd` 将记录关联到实际进程。glibc 和 musl 两组执行发布盘原脚本。
+
 ### 5.3 内核配置查询
 
 初赛启动脚本在每个 LTP 组内设置 `KCONFIG_PATH=/boaros-tools/ltp-kconfig`。LTP 用该文件查询运行测例所需的功能，例如 `eventfd` 事件计数、进程退出记账、原生异步输入输出、进程号命名空间和原生大页。工具分区以只读方式挂载，glibc 和 musl 读取同一份配置。配置声明采用 Linux 测试框架识别的名字，取值来自 BoarOS 的实际实现。测例读到所需功能未启用时，仍按原程序的配置检查流程退出。 [启动脚本](../../tests/oscomp/init.sh) · [功能配置](../../tests/oscomp/ltp-kconfig)

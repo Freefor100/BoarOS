@@ -32,10 +32,11 @@ boaros_ltp_run()
     case "$name" in
         ar01.sh|nm01.sh) case_path=/boaros-tools/archive-support:/boaros-tools:$case_path ;;
         file01.sh|add_key05|df01.sh) case_path=/boaros-tools:$case_path ;;
+        sendfile01.sh) case_path=/boaros-tools:$case_path ;;
     esac
     case "${BOAROS_EVAL_ARCH:-}:$name" in
         loongarch:ar01.sh|loongarch:nm01.sh|loongarch:file01.sh|\
-        loongarch:df01.sh|loongarch:arping01.sh|loongarch:route-redirect.sh|\
+        loongarch:df01.sh|loongarch:arping01.sh|loongarch:route-redirect.sh|loongarch:sendfile01.sh|\
         loongarch:if-route-addlarge.sh|loongarch:if-updown.sh|\
         loongarch:mcast-group-multiple-socket.sh|loongarch:mcast-group-same-group.sh)
             # Dash 适用于通过变量名读取调用者局部变量的 LTP 计时函数。

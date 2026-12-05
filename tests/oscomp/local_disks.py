@@ -130,6 +130,7 @@ def build_ltp_tools(cache, arch, target, environment, host):
                          ['binutils/ar', 'binutils/nm-new', 'binutils/readelf']),
             'gawk': (['--disable-extensions', '--disable-nls', '--without-readline', '--without-mpfr'],
                      ['gawk']),
+            'iproute2': ([], ['misc/ss']),
             'shadow': (['--disable-nls', '--disable-shared', '--disable-man', '--disable-logind',
                         '--disable-subordinate-ids', '--without-libpam', '--without-audit',
                         '--without-selinux', '--without-acl', '--without-attr', '--without-nscd',
@@ -149,6 +150,8 @@ def build_ltp_tools(cache, arch, target, environment, host):
         identity = {'archive': sha(archive), 'cc': sha(environment['CC']),
                     'cflags': environment['CFLAGS'], 'ldflags': environment['LDFLAGS'],
                     'options': [*host, *options]}
+        if package == 'iproute2':
+            identity['parser'] = sha(ROOT / facts['parser'])
         stamp = build / 'identity.json'
         if stamp.is_file() and json.loads(stamp.read_text()) == identity and all(
                 product.is_file() for product in products):
@@ -164,11 +167,18 @@ def build_ltp_tools(cache, arch, target, environment, host):
                     (Path(temporary) / facts['source']).replace(source)
         if build.exists():
             shutil.rmtree(build)
-        build.mkdir()
+        if package == 'iproute2':
+            shutil.copytree(source, build)
+            shutil.copy2(ROOT / facts['parser'], build / 'misc/ssfilter.tab.c')
+        else:
+            build.mkdir()
         log = build / 'build.log'
         print('Building LTP tools:', arch, package, 'log:', log, flush=True)
         tool_env = dict(environment, FORCE_UNSAFE_CONFIGURE='1', CC_FOR_BUILD='/usr/bin/cc')
-        run_logged([source / 'configure', *host, *options], build, log, tool_env)
+        if package == 'iproute2':
+            run_logged([build / 'configure'], build, log, tool_env)
+        else:
+            run_logged([source / 'configure', *host, *options], build, log, tool_env)
         if package == 'coreutils':
             # Automake generates the portability headers before its "all"
             # target. A direct executable target needs that prerequisite too.
@@ -194,6 +204,10 @@ def build_ltp_tools(cache, arch, target, environment, host):
         elif package == 'gawk':
             run_logged(['make', '-C', 'support', '-j8'], build, log, tool_env)
             run_logged(['make', '-j8', 'gawk'], build, log, tool_env)
+        elif package == 'iproute2':
+            run_logged(['make', '-j8', 'SUBDIRS=lib misc', 'TARGETS=ss', 'SHARED_LIBS=n',
+                        'CC=' + environment['CC'], 'AR=' + environment['AR'],
+                        'LDFLAGS=' + environment['LDFLAGS']], build, log, tool_env)
         else:
             run_logged(['make', '-j8'], build, log, tool_env)
         for program, product in zip(programs, products):
@@ -339,7 +353,7 @@ def prepare_assets(cache, arch):
     files = payload_files(arch)
     files['libgcc_s.so.1'] = libgcc_s
     for name in ('mke2fs', 'mke2fs.conf', 'debugfs', 'seed', 'stat', 'df',
-                 'ar', 'nm', 'readelf', 'file', 'useradd', 'userdel', 'groupdel'):
+                 'ar', 'nm', 'readelf', 'file', 'useradd', 'userdel', 'groupdel', 'ss'):
         files[name] = target / name
     files['magic.mgc'] = host / 'magic.mgc'
     for name in ('date', 'awk'):
