@@ -4,8 +4,39 @@
 #include <kernel/cpu.h>
 
 static uint64_t user_hwcap;
+static uint64_t user_hwcap2;
 static uint64_t user_pstate_mask;
 static uint32_t cpu_midr[BOAROS_MAX_CPUS];
+
+/* The levels in each ID_AA64ZFR0_EL1 field are ordered from least to most
+ * capable so the same table can decode hardware and synthesize the EL0 view. */
+static const struct sve_feature {
+    uint64_t bit;
+    unsigned shift, level;
+} sve_features[] = {
+    {AARCH64_HWCAP2_SVE2, 0, 1}, {AARCH64_HWCAP2_SVE2P1, 0, 2},
+    {AARCH64_HWCAP2_SVEAES, 4, 1}, {AARCH64_HWCAP2_SVEPMULL, 4, 2},
+    {AARCH64_HWCAP2_SVEBITPERM, 16, 1},
+    {AARCH64_HWCAP2_SVEBF16, 20, 1}, {AARCH64_HWCAP2_SVE_EBF16, 20, 2},
+    {AARCH64_HWCAP2_SVE_B16B16, 24, 1},
+    {AARCH64_HWCAP2_SVESHA3, 32, 1}, {AARCH64_HWCAP2_SVESM4, 40, 1},
+    {AARCH64_HWCAP2_SVEI8MM, 44, 1},
+    {AARCH64_HWCAP2_SVEF32MM, 52, 1}, {AARCH64_HWCAP2_SVEF64MM, 56, 1},
+};
+
+#if defined(BOAROS_AARCH64_SCHEDULER)
+static uint64_t sve_hwcap2(void)
+{
+    uint64_t id;
+    __asm__ volatile("mrs %0, S3_0_C0_C4_4" : "=r"(id)); /* ID_AA64ZFR0_EL1 */
+    uint64_t caps = 0;
+    for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i) {
+        const struct sve_feature *feature = &sve_features[i];
+        if (((id >> feature->shift) & 15U) >= feature->level) caps |= feature->bit;
+    }
+    return caps;
+}
+#endif
 
 void aarch64_enable_user_features(void)
 {
@@ -39,10 +70,14 @@ void aarch64_enable_user_features(void)
     cpu_midr[logical] = midr;
     unsigned aes = (isar0 >> 4) & 15;
     uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
+    uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     caps |= AARCH64_HWCAP_CPUID;
     aarch64_sve_discover_cpu(logical);
-    if (aarch64_sve_max_vl()) caps |= AARCH64_HWCAP_SVE;
+    if (aarch64_sve_max_vl()) {
+        caps |= AARCH64_HWCAP_SVE;
+        caps2 = sve_hwcap2();
+    }
 #endif
     if (aes >= 1) caps |= AARCH64_HWCAP_AES;
     if (aes >= 2) caps |= AARCH64_HWCAP_PMULL;
@@ -54,17 +89,24 @@ void aarch64_enable_user_features(void)
 #if BOAROS_MAX_CPUS > 1
     if (logical) {
         __atomic_fetch_and(&user_hwcap, caps, __ATOMIC_RELAXED);
+        __atomic_fetch_and(&user_hwcap2, caps2, __ATOMIC_RELAXED);
         __atomic_fetch_and(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
         return;
     }
 #endif
     __atomic_store_n(&user_hwcap, caps, __ATOMIC_RELAXED);
+    __atomic_store_n(&user_hwcap2, caps2, __ATOMIC_RELAXED);
     __atomic_store_n(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
 }
 
 uint64_t aarch64_user_hwcap(void)
 {
     return __atomic_load_n(&user_hwcap, __ATOMIC_RELAXED);
+}
+
+uint64_t aarch64_user_hwcap2(void)
+{
+    return __atomic_load_n(&user_hwcap2, __ATOMIC_RELAXED);
 }
 
 uint64_t aarch64_user_pstate_mask(void)
@@ -85,6 +127,19 @@ static uint64_t user_isar0(void)
         ((caps & AARCH64_HWCAP_SHA2) ? 1U << 12 : 0U) |
         ((caps & AARCH64_HWCAP_CRC32) ? 1U << 16 : 0U) |
         ((caps & AARCH64_HWCAP_ATOMICS) ? 2U << 20 : 0U);
+}
+
+static uint64_t user_zfr0(void)
+{
+    uint64_t caps = aarch64_user_hwcap2();
+    uint64_t id = 0;
+    for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i) {
+        const struct sve_feature *feature = &sve_features[i];
+        if (caps & feature->bit)
+            id = (id & ~(UINT64_C(15) << feature->shift)) |
+                ((uint64_t)feature->level << feature->shift);
+    }
+    return id;
 }
 
 int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
@@ -112,6 +167,9 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
     case 4 * 8: /* ID_AA64PFR0_EL1: AArch64 EL0/EL1, baseline FP/AdvSIMD. */
         *value = 0x11;
         if (aarch64_user_hwcap() & AARCH64_HWCAP_SVE) *value |= UINT64_C(1) << 32;
+        break;
+    case 4 * 8 + 4: /* ID_AA64ZFR0_EL1 */
+        *value = user_zfr0();
         break;
     case 5 * 8: /* ID_AA64DFR0_EL1: architectural base DebugVer, other fields hidden. */
         *value = 6;

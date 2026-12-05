@@ -17,8 +17,24 @@ enum {
     AARCH64_HWCAP_SVE = 1U << 22,
 };
 
+/* Linux AArch64 AT_HWCAP2 bits supported by the non-streaming SVE context. */
+#define AARCH64_HWCAP2_SVE2       (UINT64_C(1) << 1)
+#define AARCH64_HWCAP2_SVEAES     (UINT64_C(1) << 2)
+#define AARCH64_HWCAP2_SVEPMULL   (UINT64_C(1) << 3)
+#define AARCH64_HWCAP2_SVEBITPERM (UINT64_C(1) << 4)
+#define AARCH64_HWCAP2_SVESHA3    (UINT64_C(1) << 5)
+#define AARCH64_HWCAP2_SVESM4     (UINT64_C(1) << 6)
+#define AARCH64_HWCAP2_SVEI8MM    (UINT64_C(1) << 9)
+#define AARCH64_HWCAP2_SVEF32MM   (UINT64_C(1) << 10)
+#define AARCH64_HWCAP2_SVEF64MM   (UINT64_C(1) << 11)
+#define AARCH64_HWCAP2_SVEBF16    (UINT64_C(1) << 12)
+#define AARCH64_HWCAP2_SVE_EBF16  (UINT64_C(1) << 33)
+#define AARCH64_HWCAP2_SVE2P1     (UINT64_C(1) << 36)
+#define AARCH64_HWCAP2_SVE_B16B16 (UINT64_C(1) << 45)
+
 void aarch64_enable_user_features(void);
 uint64_t aarch64_user_hwcap(void);
+uint64_t aarch64_user_hwcap2(void);
 uint64_t aarch64_user_pstate_mask(void);
 uint64_t aarch64_user_minsigstksz(void);
 uint32_t aarch64_cpu_midr(unsigned logical);

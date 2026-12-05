@@ -3039,21 +3039,29 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
     const size_t record_max = 2U * 20U + sizeof("processor\t\t: \nglobal_id\t\t: \n\n") +
         sizeof(isa);
 #elif defined(BOAROS_ARCH_AARCH64)
-    static const struct { unsigned bit; const char *name; } features[] = {
-        {AARCH64_HWCAP_FP, " fp"}, {AARCH64_HWCAP_ASIMD, " asimd"},
-        {AARCH64_HWCAP_AES, " aes"}, {AARCH64_HWCAP_PMULL, " pmull"},
-        {AARCH64_HWCAP_SHA1, " sha1"}, {AARCH64_HWCAP_SHA2, " sha2"},
-        {AARCH64_HWCAP_CRC32, " crc32"}, {AARCH64_HWCAP_ATOMICS, " atomics"},
-        {AARCH64_HWCAP_CPUID, " cpuid"},
-        {AARCH64_HWCAP_SVE, " sve"},
+    static const struct { uint64_t bit; const char *name; unsigned word; } features[] = {
+        {AARCH64_HWCAP_FP, " fp", 0}, {AARCH64_HWCAP_ASIMD, " asimd", 0},
+        {AARCH64_HWCAP_AES, " aes", 0}, {AARCH64_HWCAP_PMULL, " pmull", 0},
+        {AARCH64_HWCAP_SHA1, " sha1", 0}, {AARCH64_HWCAP_SHA2, " sha2", 0},
+        {AARCH64_HWCAP_CRC32, " crc32", 0}, {AARCH64_HWCAP_ATOMICS, " atomics", 0},
+        {AARCH64_HWCAP_CPUID, " cpuid", 0}, {AARCH64_HWCAP_SVE, " sve", 0},
+        {AARCH64_HWCAP2_SVE2, " sve2", 1}, {AARCH64_HWCAP2_SVEAES, " sveaes", 1},
+        {AARCH64_HWCAP2_SVEPMULL, " svepmull", 1}, {AARCH64_HWCAP2_SVEBITPERM, " svebitperm", 1},
+        {AARCH64_HWCAP2_SVESHA3, " svesha3", 1}, {AARCH64_HWCAP2_SVESM4, " svesm4", 1},
+        {AARCH64_HWCAP2_SVEI8MM, " svei8mm", 1}, {AARCH64_HWCAP2_SVEF32MM, " svef32mm", 1},
+        {AARCH64_HWCAP2_SVEF64MM, " svef64mm", 1}, {AARCH64_HWCAP2_SVEBF16, " svebf16", 1},
+        {AARCH64_HWCAP2_SVE_EBF16, " sveebf16", 1}, {AARCH64_HWCAP2_SVE2P1, " sve2p1", 1},
+        {AARCH64_HWCAP2_SVE_B16B16, " sveb16b16", 1},
     };
     static const char feature_label[] = "Features\t:";
     static const char architecture[] = "\nCPU architecture: 8\n";
     static const struct { const char *label; unsigned shift, width; } fields[] = {
         {"CPU implementer\t: 0x", 24, 2}, {"CPU variant\t: 0x", 20, 1}, {"CPU part\t: 0x", 4, 3},
     };
-    const size_t record_max = 256;
-    uint64_t caps = aarch64_user_hwcap();
+    uint64_t caps[] = {aarch64_user_hwcap(), aarch64_user_hwcap2()};
+    size_t record_max = 256; /* Header, processor number and identification fields. */
+    for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i)
+        if (caps[features[i].word] & features[i].bit) record_max += strlen(features[i].name);
 #else
     static const char mmu[] = "mmu\t\t: sv39\n";
     static const char *const id_labels[] = {"mvendorid\t: 0x", "marchid\t\t: 0x", "mimpid\t\t: 0x"};
@@ -3088,7 +3096,7 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         memcpy(data + used, feature_label, sizeof(feature_label) - 1U);
         used += sizeof(feature_label) - 1U;
         for (unsigned feature = 0; feature < sizeof(features) / sizeof(features[0]); ++feature) {
-            if (!(caps & features[feature].bit)) continue;
+            if (!(caps[features[feature].word] & features[feature].bit)) continue;
             size_t bytes = strlen(features[feature].name);
             memcpy(data + used, features[feature].name, bytes);
             used += bytes;

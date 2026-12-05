@@ -1,3 +1,4 @@
+sve.isa-mode
 sve.max-vl
 sve.syscall
 sve.switch

@@ -1,4 +1,5 @@
 features.hwcap
+features.sve-hwcap2
 features.cpuinfo
 features.cpuid-registers
 features.ctr
@@ -10,3 +11,5 @@ features.invalidate-instructions
 features.generated-code
 features.vdso-clock
 features.optional-instructions
+features.sve2-instruction
+features.sve-optional-instructions

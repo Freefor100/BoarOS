@@ -27,8 +27,59 @@
                        HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_CPUID | HWCAP_SVE)
 
 static unsigned records;
-static unsigned long caps;
+static unsigned long caps, caps2;
 static cpu_set_t allowed;
+
+uint64_t probe_sve2(void);
+uint64_t probe_sve2p1(void);
+uint64_t probe_sve_aes(void);
+uint64_t probe_sve_pmull(void);
+uint64_t probe_sve_bitperm(void);
+uint64_t probe_sve_sha3(void);
+uint64_t probe_sve_sm4(void);
+uint64_t probe_sve_i8mm(void);
+uint64_t probe_sve_f32mm(void);
+uint64_t probe_sve_f64mm(void);
+uint64_t probe_sve_bf16(void);
+uint64_t probe_sve_ebf16(void);
+uint64_t probe_sve_b16b16(void);
+
+static const struct sve_feature {
+    unsigned long bit;
+    unsigned shift, level;
+    const char *name;
+    uint64_t (*probe)(void);
+    uint64_t expected;
+} sve_features[] = {
+    {HWCAP2_SVE2, 0, 1, "sve2", probe_sve2, 7},
+    {HWCAP2_SVE2P1, 0, 2, "sve2p1", probe_sve2p1, 1},
+    {HWCAP2_SVEAES, 4, 1, "sveaes", probe_sve_aes, UINT64_C(0x6363636363636363)},
+    {HWCAP2_SVEPMULL, 4, 2, "svepmull", probe_sve_pmull, 15},
+    {HWCAP2_SVEBITPERM, 16, 1, "svebitperm", probe_sve_bitperm, 3},
+    {HWCAP2_SVEBF16, 20, 1, "svebf16", probe_sve_bf16, 0x40000000},
+    {HWCAP2_SVE_EBF16, 20, 2, "sveebf16", probe_sve_ebf16, UINT64_C(0x200040000000)},
+    {HWCAP2_SVE_B16B16, 24, 1, "sveb16b16", probe_sve_b16b16, 0x4000},
+    {HWCAP2_SVESHA3, 32, 1, "svesha3", probe_sve_sha3, 5},
+    {HWCAP2_SVESM4, 40, 1, "svesm4", probe_sve_sm4, 0x5b5b5b5b},
+    {HWCAP2_SVEI8MM, 44, 1, "svei8mm", probe_sve_i8mm, 16},
+    {HWCAP2_SVEF32MM, 52, 1, "svef32mm", probe_sve_f32mm, 0x40800000},
+    {HWCAP2_SVEF64MM, 56, 1, "svef64mm", probe_sve_f64mm, UINT64_C(0x4010000000000000)},
+};
+
+static void sve2_instruction(void)
+{ CHECK(probe_sve2() == 7); }
+
+static void sve_optional_instructions(void)
+{
+    for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i) {
+        const struct sve_feature *feature = &sve_features[i];
+        if (!(caps2 & feature->bit)) continue;
+        uint64_t value = feature->probe();
+        if (value != feature->expected)
+            fprintf(stderr, "%s result %#lx expected %#lx\n", feature->name, value, feature->expected);
+        CHECK(value == feature->expected);
+    }
+}
 
 static void record(const char *name, unsigned long value)
 {
@@ -276,6 +327,11 @@ static void cpu_id_registers(void)
     CHECK((pfr0 & ~visible_pfr0) == 0x11);
     CHECK(((pfr0 >> 16) & 15) != 15 && ((pfr0 >> 20) & 15) != 15);
     CHECK(!!((pfr0 >> 32) & 15) == !!(getauxval(AT_HWCAP) & HWCAP_SVE));
+    uint64_t zfr0 = values[4 * 8 + 4];
+    for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i) {
+        const struct sve_feature *feature = &sve_features[i];
+        CHECK((((zfr0 >> feature->shift) & 15U) >= feature->level) == !!(caps2 & feature->bit));
+    }
     CHECK(values[5 * 8] == 6);
     CHECK((values[7 * 8] & ~(UINT64_C(15) << 60)) == UINT64_C(0x111ff000000));
 
@@ -306,14 +362,16 @@ static void cpuinfo(void)
         if (strncmp(line, "Features", 8)) continue;
         char *values = strchr(line, ':');
         CHECK(values);
-        unsigned long bits = 0;
+        unsigned long bits = 0, bits2 = 0;
         char *cursor;
         for (char *word = strtok_r(values + 1, " \t\n", &cursor); word;
              word = strtok_r(NULL, " \t\n", &cursor)) {
             for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i)
                 if (!strcmp(word, features[i].name)) bits |= features[i].bit;
+            for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i)
+                if (!strcmp(word, sve_features[i].name)) bits2 |= sve_features[i].bit;
         }
-        CHECK(bits == caps);
+        CHECK(bits == caps && bits2 == caps2);
         ++count;
     }
     free(line);
@@ -329,9 +387,16 @@ int main(void)
     unsigned long reported = getauxval(AT_HWCAP);
     caps = reported & CHECKED_HWCAP;
     CHECK((caps & (HWCAP_FP | HWCAP_ASIMD | HWCAP_CPUID)) == (HWCAP_FP | HWCAP_ASIMD | HWCAP_CPUID));
-    printf("AArch64 AT_HWCAP=%#lx\n", reported);
+    errno = 0;
+    unsigned long reported2 = getauxval(AT_HWCAP2);
+    CHECK(errno == 0);
+    for (unsigned i = 0; i < sizeof(sve_features) / sizeof(sve_features[0]); ++i)
+        caps2 |= reported2 & sve_features[i].bit;
+    CHECK(!caps2 || (caps & HWCAP_SVE));
+    printf("AArch64 AT_HWCAP=%#lx AT_HWCAP2=%#lx\n", reported, reported2);
     puts("ABI BEGIN 1");
     record("hwcap", caps);
+    record("sve-hwcap2", caps2);
     cpuinfo();
     execute("cpuid-registers", cpu_id_registers, 0);
     execute("ctr", cache_type, 0);
@@ -343,6 +408,8 @@ int main(void)
     execute("generated-code", generated_code, 0);
     execute("vdso-clock", vdso_clock, 0);
     execute("optional-instructions", optional_instructions, 0);
+    execute("sve2-instruction", sve2_instruction, caps2 & HWCAP2_SVE2 ? 0 : SIGILL);
+    execute("sve-optional-instructions", sve_optional_instructions, 0);
     sync();
     printf("ABI END %u\n", records);
     CHECK(reboot(RB_POWER_OFF) == 0);

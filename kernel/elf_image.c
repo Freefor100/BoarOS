@@ -671,6 +671,9 @@ static enum kernel_elf_image_status build_stack(
     POPULATE_AUXILIARY(8U, 0U);
     POPULATE_AUXILIARY(9U, layout->main_entry);
     POPULATE_AUXILIARY(16U, ARCH_ELF_HWCAP);
+#ifdef ARCH_ELF_HWCAP2
+    POPULATE_AUXILIARY(26U, ARCH_ELF_HWCAP2); /* AT_HWCAP2 */
+#endif
 #if ARCH_ELF_AUX_EXTRA
     POPULATE_AUXILIARY(51U, ARCH_ELF_MINSIGSTKSZ);
 #endif

@@ -37,13 +37,13 @@ struct sve_record { struct context_header head; uint16_t vl, flags, reserved[2];
 struct regset_header { uint32_t size, max_size; uint16_t vl, max_vl, flags, reserved; };
 
 unsigned long probe_sve_vl(void);
-int probe_sve_switch(atomic_uint *, unsigned value, unsigned bit);
-int probe_sve_migrate(const uint32_t *, atomic_uint *, unsigned cpu);
-void probe_sve_syscall(void *);
-unsigned probe_sve_signal(void);
+int probe_sve_switch(atomic_uint *, unsigned value, unsigned bit, unsigned features);
+int probe_sve_migrate(const uint32_t *, atomic_uint *, unsigned cpu, unsigned features);
+void probe_sve_syscall(void *, unsigned features);
+unsigned probe_sve_signal(unsigned features);
 void probe_sve_clobber(void);
 
-static unsigned records;
+static unsigned records, vector_features;
 static int default_vl, max_vl;
 static volatile sig_atomic_t signal_vl, signal_extended, signal_saved;
 
@@ -100,7 +100,7 @@ static void run_signal(void)
     struct sigaction sa = {.sa_sigaction = sigtrap_handler, .sa_flags = SA_SIGINFO};
     CHECK(sigemptyset(&sa.sa_mask) == 0 && sigaction(SIGTRAP, &sa, NULL) == 0);
     CHECK(set_vl(max_vl) == max_vl);
-    CHECK(probe_sve_signal() == 0x7a35 && signal_vl == max_vl && signal_saved);
+    CHECK(probe_sve_signal(vector_features) == 0x7a35 && signal_vl == max_vl && signal_saved);
     CHECK(signal_extended == (max_vl >= 112));
     record("signal", signal_extended);
 }
@@ -108,9 +108,9 @@ static void run_signal(void)
 static void run_syscall(void)
 {
     CHECK(set_vl(32) == 32);
-    unsigned char data[72];
+    unsigned char data[76];
     memset(data, 0xff, sizeof(data));
-    probe_sve_syscall(data);
+    probe_sve_syscall(data, vector_features);
     for (unsigned i = 0; i < sizeof(data); ++i) {
         unsigned expected = i < 16 ? 0x35 : i >= 32 && i < 48 ? 0x7a : 0;
         CHECK(data[i] == expected);
@@ -122,7 +122,7 @@ static void *switch_worker(void *arg)
 {
     CHECK(get_vl() == 32);
     CHECK(set_vl(16) == 16 && probe_sve_vl() == 16);
-    CHECK(probe_sve_switch(arg, 0x51, 2) == 0);
+    CHECK(probe_sve_switch(arg, 0x51, 2, vector_features) == 0);
     return NULL;
 }
 
@@ -136,7 +136,7 @@ static void run_switch(void)
     CPU_SET(0, &mask);
     CHECK(sched_setaffinity(0, sizeof(mask), &mask) == 0);
     CHECK(set_vl(32) == 32 && pthread_create(&worker, NULL, switch_worker, &stages) == 0);
-    CHECK(probe_sve_switch(&stages, 0x37, 1) == 0 && probe_sve_vl() == 32);
+    CHECK(probe_sve_switch(&stages, 0x37, 1, vector_features) == 0 && probe_sve_vl() == 32);
     CHECK(pthread_join(worker, NULL) == 0);
     CHECK(sched_setaffinity(0, sizeof(previous), &previous) == 0);
     record("switch", 0);
@@ -156,7 +156,7 @@ static void *migration_worker(void *arg)
     CHECK(rseq->cpu_id == 0);
     probe->tid = syscall(SYS_gettid);
     CHECK(probe->tid > 0 && set_vl(max_vl) == max_vl);
-    CHECK(probe_sve_migrate(&rseq->cpu_id, &probe->ready, probe->cpu) == 0);
+    CHECK(probe_sve_migrate(&rseq->cpu_id, &probe->ready, probe->cpu, vector_features) == 0);
     return NULL;
 }
 
@@ -240,7 +240,7 @@ static void run_ptrace(void)
     CHECK(child >= 0);
     if (!child) {
         CHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0 && raise(SIGSTOP) == 0);
-        _exit(probe_sve_signal() == 0x7b35 ? 0 : 95);
+        _exit(probe_sve_signal(vector_features) == 0x7b35 ? 0 : 95);
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
@@ -304,7 +304,7 @@ static void run_core(void)
         const struct rlimit limit = {.rlim_cur = 16U << 20, .rlim_max = 16U << 20};
         CHECK(setrlimit(RLIMIT_CORE, &limit) == 0 && signal(SIGTRAP, SIG_DFL) != SIG_ERR);
         CHECK(set_vl(32) == 32);
-        (void)probe_sve_signal();
+        (void)probe_sve_signal(vector_features);
         _exit(97);
     }
     int status;
@@ -337,6 +337,9 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(getauxval(AT_HWCAP) & HWCAP_SVE);
+    unsigned long caps2 = getauxval(AT_HWCAP2);
+    vector_features = ((caps2 & HWCAP2_SVE2) ? 1U : 0U) |
+                      ((caps2 & HWCAP2_SVE2P1) ? 2U : 0U);
     default_vl = get_vl();
     CHECK(default_vl == 64);
     errno = 0;
@@ -344,6 +347,7 @@ int main(int argc, char **argv)
     max_vl = set_vl(8192);
     CHECK((max_vl == 64 || max_vl == 256) && probe_sve_vl() == (unsigned)max_vl);
     puts("ABI BEGIN 1");
+    record("isa-mode", vector_features);
     record("max-vl", max_vl);
     run_syscall();
     run_switch();

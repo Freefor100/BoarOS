@@ -1,5 +1,14 @@
     .text
-    .arch_extension sve
+    .arch_extension sve2p1
+
+    .macro seed_sve2 features, count
+    tbz     \features, #0, 991f
+    eor3    z0.d, z0.d, z31.d, z31.d
+991:
+    tbz     \features, #1, 992f
+    whilelo pn8.b, xzr, \count, vlx2
+992:
+    .endm
 
     .global probe_sve_vl
 probe_sve_vl:
@@ -13,6 +22,8 @@ probe_sve_switch:
     setffr
     dup     z0.b, w1
     dup     z31.b, w1
+    uxtw    x11, w2
+    seed_sve2 w3, x11
 1:  ldaxr   w9, [x0]
     orr     w9, w9, w2
     stlxr   w10, w9, [x0]
@@ -22,6 +33,11 @@ probe_sve_switch:
 2:  ldar    w9, [x0]
     cmp     w9, #3
     b.ne    2b
+    tbz     w3, #1, 3f
+    cntp    x9, pn8.b, vlx2
+    cmp     w9, w2
+    b.ne    .Lbad
+3:
     lastb   w9, p0, z0.b
     cmp     w9, w1
     b.ne    .Lbad
@@ -44,11 +60,18 @@ probe_sve_migrate:
     setffr
     dup     z0.b, #0x29
     dup     z31.b, #0x67
+    mov     x11, #3
+    seed_sve2 w3, x11
     mov     w9, #1
     stlr    w9, [x1]
 1:  ldar    w9, [x0]             // rseq.cpu_id, updated on migration to userspace
     cmp     w9, w2
     b.ne    1b
+    tbz     w3, #1, 2f
+    cntp    x9, pn8.b, vlx2
+    cmp     x9, #3
+    b.ne    .Lbad
+2:
     lastb   w9, p0, z0.b
     cmp     w9, #0x29
     b.ne    .Lbad
@@ -68,6 +91,8 @@ probe_sve_syscall:
     setffr
     dup     z0.b, #0x35
     dup     z31.b, #0x7a
+    mov     x11, #3
+    seed_sve2 w1, x11
     mov     x1, x0
     mov     x8, #172             // getpid
     svc     #0
@@ -77,6 +102,7 @@ probe_sve_syscall:
     str     p0, [x1]
     rdffr   p0.b
     str     p0, [x1, #1, mul vl]
+    str     p8, [x1, #2, mul vl]
     ret
 
     .global probe_sve_signal
@@ -84,7 +110,14 @@ probe_sve_signal:
     ptrue   p0.b
     dup     z0.b, #0x35
     dup     z31.b, #0x7a
+    mov     x11, #3
+    seed_sve2 w0, x11
     brk     #0
+    tbz     w0, #1, 1f
+    cntp    x9, pn8.b, vlx2
+    cmp     x9, #3
+    b.ne    .Lbad
+1:
     lastb   w0, p0, z0.b
     lastb   w1, p0, z31.b
     orr     w0, w0, w1, lsl #8
@@ -93,6 +126,7 @@ probe_sve_signal:
     .global probe_sve_clobber
 probe_sve_clobber:
     pfalse  p0.b
+    pfalse  p8.b
     dup     z0.b, #0
     dup     z31.b, #0
     ret
