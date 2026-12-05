@@ -1,9 +1,21 @@
+#include <arch/aarch64/pauth.h>
 #if BOAROS_MAX_CPUS > 1
 #include <arch/aarch64/smp_boot.h>
 #endif
 
     .macro lower_to_el1 continuation
     mov     x1, #(1 << 31)           // HCR_EL2.RW: EL1 uses AArch64
+    mrs     x2, id_aa64isar1_el1
+    tst     x2, #AARCH64_ISAR1_PAUTH_ADDRESS
+    b.ne    .Lallow_pauth_el2\@
+    tst     x2, #AARCH64_ISAR1_PAUTH_GENERIC
+    b.ne    .Lallow_pauth_el2\@
+    mrs     x2, S3_0_C0_C6_2          // ID_AA64ISAR2_EL1
+    tst     x2, #(AARCH64_ISAR2_PAUTH_ADDRESS | AARCH64_ISAR2_PAUTH_GENERIC)
+    b.eq    .Lno_pauth_el2\@
+.Lallow_pauth_el2\@:
+    orr     x1, x1, #(3 << 40)      // HCR_EL2.APK and API
+.Lno_pauth_el2\@:
     msr     hcr_el2, x1
     msr     cntvoff_el2, xzr
     mov     x1, #3                   // allow EL1 physical counter and timer

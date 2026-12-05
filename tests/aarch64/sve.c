@@ -271,8 +271,11 @@ static void run_ptrace(void)
     record("ptrace", 0);
 }
 
-static int core_has_sve(int fd, const Elf64_Phdr *segment)
+enum { CORE_SVE = 1, CORE_PAC_MASK = 2, CORE_PAC_ENABLED = 4 };
+
+static unsigned core_features(int fd, const Elf64_Phdr *segment)
 {
+    unsigned found = 0;
     uint64_t end = segment->p_offset + segment->p_filesz;
     for (uint64_t offset = segment->p_offset; offset + sizeof(Elf64_Nhdr) <= end;) {
         Elf64_Nhdr note;
@@ -289,21 +292,36 @@ static int core_has_sve(int fd, const Elf64_Phdr *segment)
             off_t payload = offset + name_size + sizeof(header);
             CHECK(pread(fd, &low, 1, payload) == 1 && low == 0x35);
             CHECK(pread(fd, &high, 1, payload + 32 * header.vl - 1) == 1 && high == 0x7a);
-            return 1;
+            found |= CORE_SVE;
+        } else if (note.n_type == NT_ARM_PAC_MASK) {
+            uint64_t masks[2];
+            CHECK(note.n_descsz == sizeof(masks));
+            CHECK(pread(fd, masks, sizeof(masks), offset + name_size) == sizeof(masks));
+            CHECK(masks[0] == masks[1] && (masks[0] & UINT64_C(0x007fff8000000000)) == UINT64_C(0x007fff8000000000));
+            found |= CORE_PAC_MASK;
+        } else if (note.n_type == NT_ARM_PAC_ENABLED_KEYS) {
+            uint64_t enabled;
+            CHECK(note.n_descsz == sizeof(enabled));
+            CHECK(pread(fd, &enabled, sizeof(enabled), offset + name_size) == sizeof(enabled));
+            CHECK(enabled == (15U & ~PR_PAC_APDBKEY));
+            found |= CORE_PAC_ENABLED;
         }
         offset += name_size + desc_size;
     }
-    return 0;
+    return found;
 }
 
 static void run_core(void)
 {
+    int pauth = (getauxval(AT_HWCAP) & HWCAP_PACA) != 0;
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
         const struct rlimit limit = {.rlim_cur = 16U << 20, .rlim_max = 16U << 20};
         CHECK(setrlimit(RLIMIT_CORE, &limit) == 0 && signal(SIGTRAP, SIG_DFL) != SIG_ERR);
         CHECK(set_vl(32) == 32);
+        if (pauth)
+            CHECK(prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0UL, 0UL, 0UL) == 0);
         (void)probe_sve_signal(vector_features);
         _exit(97);
     }
@@ -314,13 +332,14 @@ static void run_core(void)
     Elf64_Ehdr elf;
     CHECK(fd >= 0 && pread(fd, &elf, sizeof(elf), 0) == sizeof(elf) &&
           elf.e_type == ET_CORE && elf.e_phentsize == sizeof(Elf64_Phdr));
-    int found = 0;
-    for (unsigned i = 0; i < elf.e_phnum && !found; ++i) {
+    unsigned found = 0;
+    for (unsigned i = 0; i < elf.e_phnum; ++i) {
         Elf64_Phdr segment;
         CHECK(pread(fd, &segment, sizeof(segment), elf.e_phoff + i * sizeof(segment)) == sizeof(segment));
-        if (segment.p_type == PT_NOTE) found = core_has_sve(fd, &segment);
+        if (segment.p_type == PT_NOTE) found |= core_features(fd, &segment);
     }
-    CHECK(found && close(fd) == 0 && unlink("/core") == 0);
+    CHECK(found == (CORE_SVE | (pauth ? CORE_PAC_MASK | CORE_PAC_ENABLED : 0)));
+    CHECK(close(fd) == 0 && unlink("/core") == 0);
     record("core", 0);
 }
 

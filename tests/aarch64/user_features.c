@@ -24,7 +24,8 @@
 } while (0)
 
 #define CHECKED_HWCAP (HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL | \
-                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_CPUID | HWCAP_SVE)
+                       HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS | HWCAP_CPUID | HWCAP_SVE | \
+                       HWCAP_PACA | HWCAP_PACG)
 
 static unsigned records;
 static unsigned long caps, caps2;
@@ -282,11 +283,12 @@ static void skip_illegal_cpu_id(int signal, siginfo_t *info, void *state)
 
 static void cpu_id_registers(void)
 {
-    /* Test the entire S3_0_C0_Cm_op2 window, then a write and three
-     * reads outside the ID register bank. Each callable has its own RET. */
+    /* Test the entire S3_0_C0_Cm_op2 window and reject accesses outside it.
+     * Each callable has its own RET. */
     static const uint32_t forbidden[] = {
         0xd5180600U, /* msr ID_AA64ISAR0_EL1, x0 */
         0xd5382000U, /* mrs x0, TTBR0_EL1 */
+        0xd5382100U, /* mrs x0, APIAKeyLo_EL1 */
         0xd5390000U, /* mrs x0, S3_1_C0_C0_0 */
         0xd5380800U, /* mrs x0, S3_0_C0_C8_0 */
     };
@@ -322,6 +324,9 @@ static void cpu_id_registers(void)
     CHECK(!!((isar0 >> 16) & 15) == !!(caps & HWCAP_CRC32));
     CHECK((((isar0 >> 20) & 15) >= 2) == !!(caps & HWCAP_ATOMICS));
     CHECK(((isar0 >> 56) & 15) == 0); /* Privileged TLB instructions stay masked. */
+    uint64_t isar1 = values[6 * 8 + 1], isar2 = values[6 * 8 + 2];
+    CHECK(!!((isar1 & 0xff0) | (isar2 & 0xf000)) == !!(caps & HWCAP_PACA));
+    CHECK(!!((isar1 & 0xff000000) | (isar2 & 0x0f00)) == !!(caps & HWCAP_PACG));
     uint64_t pfr0 = values[4 * 8];
     uint64_t visible_pfr0 = (UINT64_C(15) << 48) | (UINT64_C(15) << 32) | (UINT64_C(255) << 16);
     CHECK((pfr0 & ~visible_pfr0) == 0x11);
@@ -349,7 +354,7 @@ static void cpuinfo(void)
         {HWCAP_FP, "fp"}, {HWCAP_ASIMD, "asimd"}, {HWCAP_AES, "aes"}, {HWCAP_PMULL, "pmull"},
         {HWCAP_SHA1, "sha1"}, {HWCAP_SHA2, "sha2"}, {HWCAP_CRC32, "crc32"}, {HWCAP_ATOMICS, "atomics"},
         {HWCAP_CPUID, "cpuid"},
-        {HWCAP_SVE, "sve"},
+        {HWCAP_SVE, "sve"}, {HWCAP_PACA, "paca"}, {HWCAP_PACG, "pacg"},
     };
     CHECK(mkdir("/proc", 0755) == 0 || errno == EEXIST);
     CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0);

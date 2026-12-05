@@ -1350,6 +1350,20 @@ $(AARCH64_ABI)/remote-cow: tests/aarch64/remote_cow.c tests/build.mk
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics $< -o $@
 
+$(AARCH64_ABI)/pauth: tests/aarch64/pauth.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics \
+	    -mbranch-protection=none -pthread $< -o $@
+
+.PHONY: test-aarch64-pauth
+test-aarch64-pauth: $(AARCH64_ABI)/pauth $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in cortex-a57 max,pauth=off max max,pauth-qarma3=on; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $(AARCH64_ABI)/pauth --manifest tests/aarch64/pauth-cases.txt --output $(AARCH64_ABI); \
+	done
+
 $(AARCH64_ABI)/sve: tests/aarch64/sve.c tests/aarch64/sve_probe.S tests/build.mk
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -march=armv8-a -mno-outline-atomics -pthread $(wordlist 1,2,$^) -o $@

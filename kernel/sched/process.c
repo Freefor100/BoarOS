@@ -3090,6 +3090,8 @@ static void kernel_thread_finish(
     arch_fpu_switch(0, &next->fpu);
 #if defined(__riscv)
     riscv_vector_restore(next);
+#elif defined(BOAROS_ARCH_AARCH64)
+    aarch64_pauth_switch(&next->arch.pauth);
 #endif
     scheduler_cpu_time_switch(current, next);
     arch_context_switch(&kernel_cpu_current()->discard_context, &next->context);

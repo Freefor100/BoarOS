@@ -1,4 +1,5 @@
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/pauth.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/user.h>
 #include <kernel/cpu.h>
@@ -72,7 +73,7 @@ void aarch64_enable_user_features(void)
     uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
-    caps |= AARCH64_HWCAP_CPUID;
+    caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
     aarch64_sve_discover_cpu(logical);
     if (aarch64_sve_max_vl()) {
         caps |= AARCH64_HWCAP_SVE;
@@ -177,6 +178,12 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
     case 6 * 8: /* ID_AA64ISAR0_EL1: common, supported instruction levels. */
         *value = user_isar0();
         break;
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    case 6 * 8 + 1: /* ID_AA64ISAR1_EL1 */
+    case 6 * 8 + 2: /* ID_AA64ISAR2_EL1 */
+        *value = aarch64_pauth_user_id(op2);
+        break;
+#endif
     case 7 * 8: /* ID_AA64MMFR0_EL1: hidden granule fields use not-implemented encodings. */
         *value = UINT64_C(0x111ff000000);
         break;

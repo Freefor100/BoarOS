@@ -2,6 +2,7 @@
 #define BOAROS_ARCH_AARCH64_TASK_H
 
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/pauth.h>
 #include <arch/aarch64/switch.h>
 #include <arch/aarch64/user.h>
 
@@ -22,6 +23,7 @@ struct arch_fpu_state {
 struct arch_thread_state {
     uintptr_t kernel_sp, user_sp;
     uint64_t user_mode, page_root;
+    struct aarch64_pauth_state pauth;
 };
 
 struct arch_trap_frame {

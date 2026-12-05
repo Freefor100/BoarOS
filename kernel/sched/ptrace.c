@@ -527,6 +527,8 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
     if(note==RISCV_VECTOR_NOTE)return riscv_vector_ptrace(caller,t,address,writing);
 #elif defined(BOAROS_ARCH_AARCH64)
     if (note == AARCH64_NT_ARM_SVE) return aarch64_sve_ptrace(caller, t, address, writing);
+    if (note == AARCH64_NT_ARM_PAC_MASK || note == AARCH64_NT_ARM_PAC_ENABLED_KEYS)
+        return aarch64_pauth_ptrace(caller, t, note, address, writing);
 #endif
     struct {uint64_t base,length;} iov;
     int error=copy_word_range(caller,&iov,address,sizeof(iov),1);

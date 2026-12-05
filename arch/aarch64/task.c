@@ -62,6 +62,7 @@ void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uin
     };
     task->fpu.image = &frame->fpsimd;
     aarch64_sve_init(&task->fpu);
+    aarch64_pauth_init(&task->arch.pauth);
 }
 
 void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintptr_t stack, uintptr_t tls)
@@ -69,6 +70,10 @@ void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintpt
     aarch64_user_forget_fpsimd(task->fpu.image);
     arch_process_prepare_initial(task, entry, stack, tls);
     aarch64_sve_exec(&task->fpu);
+    if (task->arch.pauth.generation) {
+        KERNEL_IRQ_SCOPE(irq);
+        aarch64_pauth_install(&task->arch.pauth);
+    }
 }
 
 enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *child,
@@ -86,6 +91,7 @@ enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *chil
     child->fpu.sve_vl = parent->fpu.sve_vl;
     child->fpu.sve_onexec = parent->fpu.sve_onexec;
     child->fpu.sve_inherit = parent->fpu.sve_inherit;
+    child->arch.pauth = parent->arch.pauth;
     frame->task = (uintptr_t)child;
     frame->user.x[0] = 0;
     frame->user.esr = frame->user.far = 0;

@@ -1,6 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
 #elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/pauth.h>
 #include <arch/aarch64/sve.h>
 #endif
 #include <kernel/credentials.h>
@@ -60,6 +61,12 @@ enum kernel_syscall_status syscall_handle_prctl(
     if (option == AARCH64_PR_SVE_SET_VL || option == AARCH64_PR_SVE_GET_VL) {
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value = aarch64_sve_prctl(caller, option, request->arguments[1]);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (option == AARCH64_PR_PAC_RESET_KEYS || option == AARCH64_PR_PAC_SET_ENABLED_KEYS ||
+        option == AARCH64_PR_PAC_GET_ENABLED_KEYS) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_pauth_prctl(&caller->arch.pauth, option, request->arguments);
         return KERNEL_SYSCALL_STATUS_OK;
     }
 #endif

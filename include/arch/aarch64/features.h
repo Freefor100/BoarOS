@@ -15,6 +15,8 @@ enum {
     AARCH64_HWCAP_ATOMICS = 1U << 8,
     AARCH64_HWCAP_CPUID = 1U << 11,
     AARCH64_HWCAP_SVE = 1U << 22,
+    AARCH64_HWCAP_PACA = 1U << 30,
+    AARCH64_HWCAP_PACG = 1U << 31,
 };
 
 /* Linux AArch64 AT_HWCAP2 bits supported by the non-streaming SVE context. */

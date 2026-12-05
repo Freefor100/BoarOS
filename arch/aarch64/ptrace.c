@@ -97,6 +97,36 @@ static int write_ptrace_piece(struct kernel_mm *mm, uint64_t *address, uint64_t 
     return 0;
 }
 
+int aarch64_pauth_ptrace(struct kernel_task *caller, struct kernel_task *target, unsigned note,
+                        uint64_t address, int writing)
+{
+    struct { uint64_t base, length; } iov;
+    int error = read_ptrace_bytes(&caller->mm, address, &iov, sizeof(iov));
+    if (error) return error;
+    if (iov.length & 7U) return -KERNEL_EINVAL;
+    int masks = note == AARCH64_NT_ARM_PAC_MASK;
+    if (writing && masks) return -KERNEL_EOPNOTSUPP;
+    if (!(aarch64_user_hwcap() & AARCH64_HWCAP_PACA)) return -KERNEL_EINVAL;
+    size_t size = masks ? 16U : 8U;
+    if (iov.length > size) iov.length = size;
+
+    uint64_t mask = aarch64_pauth_user_mask();
+    uint64_t data[2] = {masks ? mask : target->arch.pauth.enabled, mask};
+    if (writing && iov.length) {
+        error = read_ptrace_bytes(&caller->mm, iov.base, data, iov.length);
+        if (error) return error;
+        if (data[0] & ~(uint64_t)AARCH64_PAC_ADDRESS_KEYS) return -KERNEL_EINVAL;
+        target->arch.pauth.enabled = (unsigned)data[0];
+    } else if (!writing) {
+        uint64_t remaining = iov.length;
+        error = write_ptrace_piece(&caller->mm, &iov.base, &remaining, data, size);
+        if (error) return error;
+    }
+    uint64_t remaining = sizeof(iov.length);
+    address += sizeof(iov.base);
+    return write_ptrace_piece(&caller->mm, &address, &remaining, &iov.length, sizeof(iov.length));
+}
+
 static struct sve_regset_header get_sve_header(const struct arch_fpu_state *fpu)
 {
     unsigned max_vl = aarch64_sve_max_vl();

@@ -2,6 +2,8 @@
 #include "ptrace_internal.h"
 #include <arch/elf.h>
 #if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#include <arch/aarch64/pauth.h>
 #include <arch/aarch64/sve.h>
 #endif
 #include <kernel/credentials.h>
@@ -39,21 +41,24 @@ struct process_core_session {
     struct kernel_wait_queue arrivals;
     uint32_t count, arrived;
     unsigned signal;
+#if defined(BOAROS_ARCH_AARCH64)
+    unsigned pauth_notes;
+#endif
     size_t notesize;
 #if defined(BOAROS_ARCH_AARCH64)
-    size_t sve_slots_size;
+    size_t arm_slots_size;
 #endif
     unsigned char notes[];
 };
 
 #if defined(BOAROS_ARCH_AARCH64)
-struct core_sve_slot { void *regs; size_t size; };
+struct core_arm_slot { void *sve; size_t sve_size; uint64_t pauth_enabled; };
 #endif
 
 static unsigned char *core_status_notes(struct process_core_session *session)
 {
 #if defined(BOAROS_ARCH_AARCH64)
-    return session->notes + session->sve_slots_size;
+    return session->notes + session->arm_slots_size;
 #else
     return session->notes;
 #endif
@@ -89,9 +94,10 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
 {
     core_note(task, session->signal, core_status_notes(session) + slot * session->notesize);
 #if defined(BOAROS_ARCH_AARCH64)
-    if (session->sve_slots_size) {
-        struct core_sve_slot *sve = (void *)session->notes;
-        sve[slot].size = aarch64_sve_core_regset(task, session->owner->files.heap, &sve[slot].regs);
+    if (session->arm_slots_size) {
+        struct core_arm_slot *arm = (void *)session->notes;
+        arm[slot].sve_size = aarch64_sve_core_regset(task, session->owner->files.heap, &arm[slot].sve);
+        arm[slot].pauth_enabled = task->arch.pauth.enabled;
     }
 #endif
 }
@@ -99,10 +105,10 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
 static void core_dispose(struct kernel_heap *heap, struct process_core_session *session)
 {
 #if defined(BOAROS_ARCH_AARCH64)
-    if (session->sve_slots_size) {
-        struct core_sve_slot *sve = (void *)session->notes;
+    if (session->arm_slots_size) {
+        struct core_arm_slot *arm = (void *)session->notes;
         for (unsigned slot = 0; slot < session->count; ++slot)
-            if (sve[slot].regs) kernel_heap_release(heap, sve[slot].regs);
+            if (arm[slot].sve) kernel_heap_release(heap, arm[slot].sve);
     }
 #endif
     kernel_heap_release(heap, session);
@@ -171,14 +177,16 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
     size_t notesize=20+((sizeof(struct core_status)+arch_ptrace_regset_size(1)+4+7)&~(size_t)7);
     size_t stride = notesize;
 #if defined(BOAROS_ARCH_AARCH64)
-    if (aarch64_sve_max_vl()) stride += sizeof(struct core_sve_slot);
+    unsigned pauth_notes = !!(aarch64_user_hwcap() & AARCH64_HWCAP_PACA);
+    if (aarch64_sve_max_vl() || pauth_notes) stride += sizeof(struct core_arm_slot);
 #endif
     if (!count || count>(SIZE_MAX-sizeof(*session))/stride ||
         kernel_heap_allocate_zeroed(task->files.heap,1,sizeof(*session)+count*stride,(void **)&session)) return 0;
     kernel_wait_queue_init(&session->arrivals);
     session->owner=task;session->count=count;session->signal=signal;session->notesize=notesize;
 #if defined(BOAROS_ARCH_AARCH64)
-    session->sve_slots_size = count * (stride - notesize);
+    session->arm_slots_size = count * (stride - notesize);
+    session->pauth_notes = pauth_notes;
 #endif
     core_capture(session, task, 0);session->arrived=1;
     {
@@ -229,17 +237,27 @@ static int core_write(struct kernel_vfs_file *file,uint64_t *offset,
 }
 
 #if defined(BOAROS_ARCH_AARCH64)
-struct core_sve_header { uint32_t nh[3]; char name[8]; };
+struct core_arm_note_header { uint32_t nh[3]; char name[8]; };
+
+static int core_write_arm_note(struct kernel_vfs_file *file, uint64_t *offset, unsigned type,
+                               const void *data, size_t size, uint64_t limit)
+{
+    struct core_arm_note_header header = { .nh = {6, size, type}, .name = "LINUX" };
+    return core_write(file, offset, &header, sizeof(header), limit) &&
+           core_write(file, offset, data, size, limit);
+}
 #endif
 
 static size_t core_total_notes_size(const struct process_core_session *session)
 {
     size_t size = session->count * session->notesize;
 #if defined(BOAROS_ARCH_AARCH64)
-    if (session->sve_slots_size) {
-        const struct core_sve_slot *sve = (const void *)session->notes;
+    if (session->arm_slots_size) {
+        const struct core_arm_slot *arm = (const void *)session->notes;
         for (unsigned i = 0; i < session->count; ++i)
-            if (sve[i].size) size += sizeof(struct core_sve_header) + sve[i].size;
+            if (arm[i].sve_size) size += sizeof(struct core_arm_note_header) + arm[i].sve_size;
+        if (session->pauth_notes)
+            size += session->count * (2 * sizeof(struct core_arm_note_header) + 3 * sizeof(uint64_t));
     }
 #endif
     return size;
@@ -250,14 +268,17 @@ static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
 {
     unsigned char *notes = core_status_notes(session);
 #if defined(BOAROS_ARCH_AARCH64)
-    if (session->sve_slots_size) {
-        const struct core_sve_slot *sve = (const void *)session->notes;
+    if (session->arm_slots_size) {
+        const struct core_arm_slot *arm = (const void *)session->notes;
+        uint64_t mask = aarch64_pauth_user_mask(), masks[2] = {mask, mask};
         for (unsigned i = 0; i < session->count; ++i) {
             if (!core_write(file, offset, notes + i * session->notesize, session->notesize, limit)) return 0;
-            if (!sve[i].size) continue;
-            struct core_sve_header header = { .nh = {6, sve[i].size, AARCH64_NT_ARM_SVE}, .name = "LINUX" };
-            if (!core_write(file, offset, &header, sizeof(header), limit) ||
-                !core_write(file, offset, sve[i].regs, sve[i].size, limit)) return 0;
+            if (arm[i].sve_size && !core_write_arm_note(file, offset, AARCH64_NT_ARM_SVE,
+                    arm[i].sve, arm[i].sve_size, limit)) return 0;
+            if (session->pauth_notes &&
+                (!core_write_arm_note(file, offset, AARCH64_NT_ARM_PAC_MASK, masks, sizeof(masks), limit) ||
+                 !core_write_arm_note(file, offset, AARCH64_NT_ARM_PAC_ENABLED_KEYS,
+                                      &arm[i].pauth_enabled, sizeof(arm[i].pauth_enabled), limit))) return 0;
         }
         return 1;
     }

@@ -171,6 +171,8 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
         kernel_signal_force_fault(task, 7, 1, frame->user.far);
     else if (exception == 0x3c)
         kernel_signal_force_fault(task, 5, 1, frame->user.pc);
+    else if (exception == 0x1c) /* FEAT_FPAC */
+        kernel_signal_force_fault(task, 4, 2, frame->user.pc);
     else
         kernel_signal_force_fault(task, 4, 1, frame->user.pc);
 }

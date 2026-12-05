@@ -1,0 +1,5 @@
+pauth.capabilities
+pauth.controls
+pauth.lifetime
+pauth.ptrace
+pauth.fault

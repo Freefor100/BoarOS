@@ -3045,6 +3045,7 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         {AARCH64_HWCAP_SHA1, " sha1", 0}, {AARCH64_HWCAP_SHA2, " sha2", 0},
         {AARCH64_HWCAP_CRC32, " crc32", 0}, {AARCH64_HWCAP_ATOMICS, " atomics", 0},
         {AARCH64_HWCAP_CPUID, " cpuid", 0}, {AARCH64_HWCAP_SVE, " sve", 0},
+        {AARCH64_HWCAP_PACA, " paca", 0}, {AARCH64_HWCAP_PACG, " pacg", 0},
         {AARCH64_HWCAP2_SVE2, " sve2", 1}, {AARCH64_HWCAP2_SVEAES, " sveaes", 1},
         {AARCH64_HWCAP2_SVEPMULL, " svepmull", 1}, {AARCH64_HWCAP2_SVEBITPERM, " svebitperm", 1},
         {AARCH64_HWCAP2_SVESHA3, " svesha3", 1}, {AARCH64_HWCAP2_SVESM4, " svesm4", 1},
