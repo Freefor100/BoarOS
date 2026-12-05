@@ -5,6 +5,7 @@
 #include "record_lock.h"
 #include "lease.h"
 #include "write_source.h"
+#include "cgroup_internal.h"
 #include <arch/context.h>
 #include <arch/mmu.h>
 
@@ -29,6 +30,8 @@
 #pragma weak kernel_procfs_mount_policy
 #pragma weak kernel_procfs_parse_options
 #pragma weak kernel_procfs_publish_policy
+#pragma weak kernel_cgroup_parse_options
+#pragma weak kernel_cgroup_apply_options
 #if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 #pragma weak kernel_mount_namespace_base
 #pragma weak kernel_namespace_put
@@ -7553,9 +7556,15 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
     if (mask != UINT64_MAX && (mask & VFS_MS_DIRSYNC)) return -KERNEL_EINVAL;
     struct kernel_vfs_mount *mount=root->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
+    bool cgroup=!(flags&4096U) && instance->ops->type && !strcmp(instance->ops->type,"cgroup2");
     bool proc_options = options && *options && kernel_procfs_is_mount &&
         kernel_procfs_is_mount(mount) && !(flags & 4096U);
-    bool abort = options && *options && !proc_options;
+    bool abort = options && *options && !proc_options && !cgroup;
+    bool delegate=false;
+    if(cgroup) {
+        int error=kernel_cgroup_parse_options(options,&delegate);
+        if(error)return error;
+    }
     if (abort) {
         if (!instance->ops->abort_mount || strcmp(options,"abort") ||
             (flags & 4096U)) return -KERNEL_ENOTSUP;
@@ -7622,6 +7631,7 @@ int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uin
         }
     }
     if (proc_options) kernel_procfs_publish_policy(mount,proc_policy);
+    if (cgroup) kernel_cgroup_apply_options(delegate);
     if (abort) instance->ops->abort_mount(instance);
     return 0;
 }

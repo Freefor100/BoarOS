@@ -61,6 +61,7 @@ static void mount_arguments_initialize(struct mount_arguments *storage)
 {
     storage->parameters.type[0]=storage->parameters.options[0]=storage->parameters.source[0]=0;
     storage->parameters.ipc_namespace=NULL;
+    storage->parameters.cgroup_namespace=NULL;
     /* Legacy mount chooses the caller view at creation, unlike fsopen's
      * retained view. Heap contents are not guaranteed to start at zero. */
     storage->parameters.pid_view=NULL;

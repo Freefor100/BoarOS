@@ -42,6 +42,21 @@ int kernel_netns_create(struct kernel_heap *heap,struct kernel_net_namespace **o
     *out=(struct kernel_net_namespace *)ns;
     return 0;
 }
+int kernel_cgroup_namespace_create(struct kernel_heap *heap,struct kernel_namespace *user,struct kernel_namespace **out)
+{
+    struct kernel_namespace *ns;
+    if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ns),(void **)&ns))return -KERNEL_ENOMEM;
+    kernel_namespace_init(ns,KERNEL_NS_CGROUP,heap,destroy_net_namespace);
+    ns->user_owner=kernel_namespace_get(user);
+    *out=ns;return 0;
+}
+void kernel_cgroup_namespace_set_root(struct kernel_namespace *ns,struct kernel_cgroup *group)
+{assert(ns->type==KERNEL_NS_CGROUP && !group);}
+struct kernel_namespace *kernel_cgroup_namespace_initial(void)
+{
+    static struct kernel_namespace initial={.references=1,.type=KERNEL_NS_CGROUP,.id=4026531835};
+    return &initial;
+}
 enum kernel_fs_context_status kernel_fs_context_fork(struct kernel_fs_context *to,const struct kernel_fs_context *from)
 {
     assert(from==&cpu.current->fs);
@@ -89,15 +104,16 @@ static void unshare_case(struct kernel_task *parent)
         assert(kernel_task_unshare_namespaces(parent,copy_flags[i])==-KERNEL_EPERM);
         assert(!mount_copies && !undo_exits && !parent->fs.record && !parent->pid_for_children &&
             parent->uts_namespace==kernel_uts_initial() && parent->ipc_namespace==kernel_ipc_initial() &&
-            !parent->net_namespace && allocations==live && scheduler.identities.references==refs);
+            !parent->net_namespace && !parent->cgroup_namespace && allocations==live && scheduler.identities.references==refs);
     }
     shared_fs=0;
     parent->credentials=NULL;
-    for(unsigned fail=1;fail<=5;fail++) {
+    for(unsigned fail=1;fail<=6;fail++) {
         fail_allocation=fail;
         assert(kernel_task_unshare_namespaces(parent,flags)==-KERNEL_ENOMEM);
         assert(!parent->fs.record && parent->uts_namespace==kernel_uts_initial() &&
-            parent->ipc_namespace==kernel_ipc_initial() && !parent->pid_for_children && !parent->net_namespace);
+            parent->ipc_namespace==kernel_ipc_initial() && !parent->pid_for_children &&
+            !parent->net_namespace && !parent->cgroup_namespace);
         assert(!undo_exits && allocations==live && scheduler.identities.references==refs);
     }
     assert(!kernel_task_unshare_namespaces(parent,flags));
@@ -105,7 +121,8 @@ static void unshare_case(struct kernel_task *parent)
     assert(target && target->parent==&scheduler.identities && !target->child_reaper &&
         process_pid_active(parent)==&scheduler.identities && parent->fs.record &&
         parent->uts_namespace!=kernel_uts_initial() && parent->ipc_namespace!=kernel_ipc_initial() &&
-        parent->net_namespace && kernel_netns_base(parent->net_namespace)->type==KERNEL_NS_NET && undo_exits==1);
+        parent->net_namespace && kernel_netns_base(parent->net_namespace)->type==KERNEL_NS_NET &&
+        parent->cgroup_namespace && parent->cgroup_namespace->type==KERNEL_NS_CGROUP && undo_exits==1);
     struct kernel_task child={0};
     unsigned after=allocations;
     struct kernel_namespace *uts=parent->uts_namespace,*ipc=parent->ipc_namespace;

@@ -40,6 +40,7 @@
 #include <kernel/bpf.h>
 #include <kernel/shm.h>
 #include <kernel/ipc_namespace.h>
+#include "cgroup_internal.h"
 #include <kernel/sem.h>
 #include <kernel/msg.h>
 #include <kernel/namespace.h>
@@ -255,6 +256,8 @@ static const struct proc_root_entry {
 #define PROC_PID_UID_MAP_KIND 33U
 #define PROC_PID_GID_MAP_KIND 34U
 #define PROC_PID_SETGROUPS_KIND 35U
+#define PROC_PID_CGROUP_NS_KIND 36U
+#define PROC_CGROUP_NS_BITS 0x20eU
 #define PROC_USER_NS_BITS 0x20cU
 #define PROC_UID_MAP_BITS 0x312U
 #define PROC_GID_MAP_BITS 0x314U
@@ -362,6 +365,7 @@ static uint32_t proc_namespace_type(uint8_t kind)
         kind==PROC_PID_PID_NS_KIND ? KERNEL_NS_PID :
         kind==PROC_PID_NET_NS_KIND ? KERNEL_NS_NET :
         kind==PROC_PID_USER_NS_KIND ? KERNEL_NS_USER :
+        kind==PROC_PID_CGROUP_NS_KIND ? KERNEL_NS_CGROUP :
         kind==PROC_PID_CHILDREN_NS_KIND ? KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN : 0;
 }
 
@@ -369,7 +373,8 @@ static const char *proc_namespace_name(uint8_t kind)
 {
     return kind==PROC_PID_MNT_NS_KIND ? "mnt" : kind==PROC_PID_UTS_NS_KIND ? "uts" :
         kind==PROC_PID_PID_NS_KIND ? "pid" : kind==PROC_PID_NET_NS_KIND ? "net" :
-           kind==PROC_PID_CHILDREN_NS_KIND ? "pid_for_children" : kind==PROC_PID_USER_NS_KIND ? "user" : "ipc";
+           kind==PROC_PID_CHILDREN_NS_KIND ? "pid_for_children" : kind==PROC_PID_USER_NS_KIND ? "user" :
+           kind==PROC_PID_CGROUP_NS_KIND ? "cgroup" : "ipc";
 }
 
 static int proc_user_map_kind(uint8_t kind)
@@ -424,6 +429,7 @@ static uint64_t proc_pid_inode(kernel_pid_t pid, uint64_t identity,
             kind==PROC_PID_UTS_NS_KIND?PROC_UTS_NS_BITS:kind==PROC_PID_IPC_NS_KIND?PROC_IPC_NS_BITS:
             kind==PROC_PID_PID_NS_KIND?PROC_PID_NS_BITS:kind==PROC_PID_CHILDREN_NS_KIND?PROC_CHILDREN_NS_BITS:
             kind==PROC_PID_NET_NS_KIND?PROC_NET_NS_BITS:
+            kind==PROC_PID_CGROUP_NS_KIND?PROC_CGROUP_NS_BITS:
             kind==PROC_PID_USER_NS_KIND?PROC_USER_NS_BITS:PROC_MOUNTINFO_BITS);
     if (kind == PROC_TID_STAT_KIND || kind == PROC_TID_STATUS_KIND)
         return proc_pid_inode_fd(pid, identity,
@@ -470,6 +476,7 @@ static uint8_t proc_inode_kind(uint64_t inode)
         if(encoded==PROC_CHILDREN_NS_BITS)return PROC_PID_CHILDREN_NS_KIND;
         if(encoded==PROC_NET_NS_BITS)return PROC_PID_NET_NS_KIND;
         if(encoded==PROC_USER_NS_BITS)return PROC_PID_USER_NS_KIND;
+        if(encoded==PROC_CGROUP_NS_BITS)return PROC_PID_CGROUP_NS_KIND;
         if(encoded==PROC_UID_MAP_BITS)return PROC_PID_UID_MAP_KIND;
         if(encoded==PROC_GID_MAP_BITS)return PROC_PID_GID_MAP_KIND;
         if(encoded==PROC_SETGROUPS_BITS)return PROC_PID_SETGROUPS_KIND;
@@ -793,8 +800,10 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         }
         if (parent_kind == PROC_PID_NS_DIR_KIND) {
             if(length!=3U && !(length==4U && !memcmp(name,"user",4)) &&
+                !(length==6U && !memcmp(name,"cgroup",6)) &&
                 !(length==16U && !memcmp(name,"pid_for_children",16)))return -KERNEL_ENOENT;
-            uint8_t kind=length==16U ? PROC_PID_CHILDREN_NS_KIND :length==4U ? PROC_PID_USER_NS_KIND :!memcmp(name,"mnt",3) ? PROC_PID_MNT_NS_KIND :
+            uint8_t kind=length==16U ? PROC_PID_CHILDREN_NS_KIND :length==4U ? PROC_PID_USER_NS_KIND :
+                length==6U ? PROC_PID_CGROUP_NS_KIND : !memcmp(name,"mnt",3) ? PROC_PID_MNT_NS_KIND :
                 !memcmp(name,"uts",3) ? PROC_PID_UTS_NS_KIND :
                 !memcmp(name,"ipc",3) ? PROC_PID_IPC_NS_KIND :
                 !memcmp(name,"net",3) ? PROC_PID_NET_NS_KIND :
@@ -1361,11 +1370,12 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
             identity != proc_inode_identity(directory)) return -KERNEL_ENOENT;
         uint8_t kind = proc_inode_kind(directory);
         if (kind==PROC_PID_NS_DIR_KIND) {
-            if (position>8U) return 0;
+            if (position>9U) return 0;
             uint8_t leaf=position==2 ? PROC_PID_MNT_NS_KIND :
                 position==3 ? PROC_PID_UTS_NS_KIND : position==4 ? PROC_PID_IPC_NS_KIND :
                 position==5 ? PROC_PID_PID_NS_KIND :
-                position==6 ? PROC_PID_CHILDREN_NS_KIND : position==7 ? PROC_PID_NET_NS_KIND : PROC_PID_USER_NS_KIND;
+                position==6 ? PROC_PID_CHILDREN_NS_KIND : position==7 ? PROC_PID_NET_NS_KIND :
+                position==8 ? PROC_PID_USER_NS_KIND : PROC_PID_CGROUP_NS_KIND;
             const char *entry=position==0?".":position==1?"..":proc_namespace_name(leaf);
             if (name_size<=strlen(entry)) return -KERNEL_ERANGE;
             strcpy(name,entry);
@@ -1574,8 +1584,8 @@ static int proc_readlink_inode(struct kernel_vfs_instance *instance, uint64_t in
         int error=kernel_proc_namespace_handle(proc_inode_pid(inode),
             proc_resource_identity(inode),proc_namespace_type(kind),&ns);
         if (error) return error;
-        char text[32];const char *type_name=proc_namespace_name(kind);
-        size_t length=kind==PROC_PID_USER_NS_KIND?4U:3U;
+        char text[32];const char *type_name=kind==PROC_PID_CHILDREN_NS_KIND?"pid":proc_namespace_name(kind);
+        size_t length=strlen(type_name);
         memcpy(text,type_name,length);memcpy(text+length,":[",2);length+=2;
         length+=decimal(text+length,ns->id);
         kernel_namespace_put(ns);
@@ -2202,14 +2212,16 @@ struct proc_mount_entry {
     uint64_t proc_policy;
     struct kernel_vfat_options fat_options;
     uint8_t unbindable,super_read_only,super_sync_flags;
-    uint8_t is_proc, is_tmpfs, is_devpts, is_fat;
+    uint8_t is_proc, is_tmpfs, is_devpts, is_fat, nsdelegate;
     uint8_t read_only,nosuid,nodev,noexec,nosymfollow,atime_policy;
 };
 
 #pragma weak kernel_vfat_mount_options
+#pragma weak kernel_cgroup_nsdelegate
 static size_t append_mount_policy(char *buffer, const struct proc_mount_entry *entry)
 {
     size_t used=0;
+    if(entry->nsdelegate){memcpy(buffer,",nsdelegate",11);used=11;}
     if (entry->is_fat) {
         const struct kernel_vfat_options *fat=&entry->fat_options;
         memcpy(buffer+used,",uid=",5);used+=5;
@@ -2303,6 +2315,7 @@ static int proc_mounts_snapshot(struct kernel_vfs_node *node,
             e->path=path;e->mount_root=mount_root;e->source=it->source_name;
             struct kernel_vfs_instance *instance=it->private_data;
             e->bpf_type=kernel_vfs_mount_type(it);
+            e->nsdelegate=e->bpf_type && !strcmp(e->bpf_type,"cgroup2") && kernel_cgroup_nsdelegate();
             e->is_proc=kernel_procfs_is_mount(it);e->is_tmpfs=kernel_tmpfs_is_mount(it);e->is_devpts=kernel_devpts_is_mount(it);
             if (e->is_proc) e->proc_policy=kernel_procfs_mount_policy(it);
             e->is_fat=kernel_vfat_mount_options && kernel_vfat_mount_options(it,&e->fat_options);

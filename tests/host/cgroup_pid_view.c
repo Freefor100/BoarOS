@@ -18,11 +18,13 @@ static unsigned allocations,fail_alloc;
 static int denied;
 static void (*allocation_hook)(void);
 struct kernel_cgroup *kernel_cgroup_root(void){return &root;}
+struct kernel_cgroup *kernel_cgroup_namespace_root(const struct kernel_namespace *ns)
+{assert(!ns);return &root;}
 struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *g){assert(g->refs);g->refs++;return g;}
 void kernel_cgroup_put(struct kernel_cgroup *g){assert(!cpu.raw_locks&&g->refs>1);g->refs--;}
 int kernel_cgroup_migration_permission(struct kernel_cgroup *from,struct kernel_cgroup *to,
-    const struct kernel_credentials *cred,struct kernel_cgroup **shared)
-{assert(cpu.raw_locks&&from&&to&&cred==&opener);*shared=&root;return denied?-KERNEL_EACCES:0;}
+    const struct kernel_credentials *cred,const struct kernel_namespace *ns,struct kernel_cgroup **shared)
+{assert(cpu.raw_locks&&from&&to&&cred==&opener&&!ns);*shared=&root;return denied?-KERNEL_EACCES:0;}
 int kernel_cgroup_domain_locked(const struct kernel_cgroup *group)
 {assert(cpu.raw_locks&&group);return 0;}
 void kernel_cgroup_pids_move_locked(struct kernel_cgroup *from,struct kernel_cgroup *to,
@@ -31,7 +33,7 @@ void kernel_cgroup_pids_move_locked(struct kernel_cgroup *from,struct kernel_cgr
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t size,void **out)
 {assert(h==&heap&&!cpu.raw_locks);if(fail_alloc)return KERNEL_HEAP_STATUS_EMPTY;*out=malloc(size);assert(*out);allocations++;if(allocation_hook){void (*hook)(void)=allocation_hook;allocation_hook=NULL;hook();}return KERNEL_HEAP_STATUS_OK;}
 void kernel_heap_release(struct kernel_heap *h,void *p){assert(h==&heap&&!cpu.raw_locks&&allocations);free(p);allocations--;}
-static void move_during_allocation(void){assert(!kernel_cgroup_move(&destination,0,0,&opener));}
+static void move_during_allocation(void){assert(!kernel_cgroup_move(&destination,0,0,&opener,NULL));}
 static void unlink_during_allocation(void){KERNEL_RAW_SCOPE(g,&kernel_wait_domain);destination.linked=0;}
 static void expect(struct kernel_cgroup *g,int threads,const char *expected)
 {
@@ -61,18 +63,18 @@ int main(void)
     scheduler.all_tasks=tasks;cpu.current=&tasks[0];
     expect(&root,0,"1\n11\n21\n");expect(&root,1,"1\n11\n21\n13\n");
     cpu.current=&tasks[1];expect(&root,0,"0\n1\n0\n");expect(&root,1,"0\n1\n0\n2\n");
-    assert(kernel_cgroup_move(&destination,21,0,&opener)==-KERNEL_ESRCH);
-    assert(kernel_cgroup_move(&destination,1,1,&opener)==-KERNEL_EOPNOTSUPP);
-    denied=1;assert(kernel_cgroup_move(&destination,1,0,&opener)==-KERNEL_EACCES&&!destination.members);denied=0;
-    assert(!kernel_cgroup_move(&destination,1,0,&opener)&&destination.members==2&&destination.refs==3);
+    assert(kernel_cgroup_move(&destination,21,0,&opener,NULL)==-KERNEL_ESRCH);
+    assert(kernel_cgroup_move(&destination,1,1,&opener,NULL)==-KERNEL_EOPNOTSUPP);
+    denied=1;assert(kernel_cgroup_move(&destination,1,0,&opener,NULL)==-KERNEL_EACCES&&!destination.members);denied=0;
+    assert(!kernel_cgroup_move(&destination,1,0,&opener,NULL)&&destination.members==2&&destination.refs==3);
     assert(!tasks[2].cgroup&&tasks[1].cgroup==&destination&&tasks[3].cgroup==&destination);
     expect(&destination,0,"1\n");expect(&destination,1,"1\n2\n");
     cpu.current=&tasks[2];expect(&destination,0,"0\n");expect(&destination,1,"0\n0\n");
     cpu.current=&tasks[1];tasks[1].proc_exiting=1;
     expect(&destination,0,"1\n");expect(&destination,1,"2\n");tasks[1].proc_exiting=0;
-    assert(!kernel_cgroup_move(&root,0,0,&opener)&&!destination.members&&destination.refs==1);
+    assert(!kernel_cgroup_move(&root,0,0,&opener,NULL)&&!destination.members&&destination.refs==1);
     allocation_hook=move_during_allocation;expect(&root,0,"0\n0\n");assert(!allocation_hook&&destination.members==2);
-    assert(!kernel_cgroup_move(&root,0,0,&opener));
+    assert(!kernel_cgroup_move(&root,0,0,&opener,NULL));
     char *data=NULL;size_t size=0;allocation_hook=unlink_during_allocation;
     assert(kernel_cgroup_members_snapshot(&destination,0,&heap,&data,&size)==-KERNEL_ENODEV&&!allocations);
     destination.linked=1;

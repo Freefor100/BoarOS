@@ -694,11 +694,12 @@ void kernel_task_namespaces_initial(struct kernel_task *task)
 void kernel_task_namespaces_release(struct kernel_task *task)
 {
     if(!task->uts_namespace && !task->ipc_namespace && !task->pid_for_children &&
-       !task->net_namespace)return;
-    struct kernel_namespace *uts,*ipc,*net;
+       !task->net_namespace && !task->cgroup_namespace)return;
+    struct kernel_namespace *uts,*ipc,*net,*cg;
     int had_pid_override;
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
       uts=task->uts_namespace;ipc=task->ipc_namespace;
+      cg=task->cgroup_namespace;task->cgroup_namespace=NULL;
       task->uts_namespace=task->ipc_namespace=0;
       net=kernel_netns_base(task->net_namespace);task->net_namespace=NULL;
       had_pid_override=task->pid_for_children!=NULL;
@@ -706,7 +707,7 @@ void kernel_task_namespaces_release(struct kernel_task *task)
           kernel_pid_registry_put(task->pid_for_children);task->pid_for_children=NULL;
       } }
     kernel_namespace_put(uts);kernel_namespace_put(ipc);
-    kernel_namespace_put(net);
+    kernel_namespace_put(net);kernel_namespace_put(cg);
     if(had_pid_override)process_identity_collect();
 }
 struct kernel_namespace *kernel_task_uts_namespace(void)
@@ -783,6 +784,10 @@ static int clone_namespaces(struct kernel_task *child,struct kernel_task *parent
     if ((flags&KERNEL_NS_UTS) && child->uts_namespace) child->uts_namespace->user_owner=kernel_namespace_get(user);
     if ((flags&KERNEL_NS_IPC) && child->ipc_namespace) child->ipc_namespace->user_owner=kernel_namespace_get(user);
     if ((flags&KERNEL_NS_NET) && child->net_namespace) kernel_netns_base(child->net_namespace)->user_owner=kernel_namespace_get(user);
+    if(!result && (flags&KERNEL_NS_CGROUP))
+        result=kernel_cgroup_namespace_create(parent->files.heap,user,&child->cgroup_namespace);
+    else if(!result && parent->cgroup_namespace)
+        child->cgroup_namespace=kernel_namespace_get(parent->cgroup_namespace);
     return result;
 }
 
@@ -1214,7 +1219,7 @@ enum kernel_scheduler_status arch_process_clone_current(
         if (destination) {
             struct kernel_cgroup *source = parent->cgroup ? parent->cgroup : kernel_cgroup_root();
             rejected = !destination->linked ? -KERNEL_ENODEV :
-                kernel_cgroup_permission(source,destination,kernel_credentials_current());
+                kernel_cgroup_permission(source,destination,kernel_credentials_current(),parent->cgroup_namespace);
             if (!rejected && thread_clone && source != destination) rejected = -KERNEL_EOPNOTSUPP;
             if (rejected) break;
         }
@@ -1236,6 +1241,8 @@ enum kernel_scheduler_status arch_process_clone_current(
             }
             continue;
         }
+        /* A new namespace gets the actual group chosen for child publication. */
+        if(flags&KERNEL_NS_CGROUP)kernel_cgroup_namespace_set_root(child->cgroup_namespace,chosen);
         /* Install group membership before making the child runnable. */
         if (chosen) {
             child->cgroup = kernel_cgroup_get(chosen);
@@ -3606,11 +3613,11 @@ enum kernel_task_status kernel_task_fs_context_borrow(
  * The access qualification gives pidfd readers one combined view. */
 static void install_namespaces(struct kernel_task *task,struct kernel_fs_context *fs,
     struct kernel_namespace **uts,struct kernel_namespace **ipc,struct kernel_namespace **net,
-    struct kernel_pid_registry *pid,
-    int detach_sem,int shared_paths,int fresh_pid,struct kernel_credentials *user_cred)
+    struct kernel_namespace **cg,struct kernel_pid_registry *pid,
+    int detach_sem,int shared_paths,int fresh_pid,int fresh_cgroup,struct kernel_credentials *user_cred)
 {
     struct kernel_fs_context previous={0};
-    struct kernel_namespace *old_uts=0,*old_ipc=0,*old_net=0;
+    struct kernel_namespace *old_uts=0,*old_ipc=0,*old_net=0,*old_cg=0;
     const struct kernel_credentials *old_cred=NULL;
     if(detach_sem)kernel_sem_exit(task);
     {
@@ -3632,6 +3639,12 @@ static void install_namespaces(struct kernel_task *task,struct kernel_fs_context
         } else if(pid && process_pid_children_install_locked(task,pid))__builtin_trap();
         if(*uts){old_uts=task->uts_namespace;task->uts_namespace=*uts;*uts=0;}
         if(*ipc){old_ipc=task->ipc_namespace;task->ipc_namespace=*ipc;*ipc=0;}
+        if(*cg) {
+            old_cg=task->cgroup_namespace;
+            if(fresh_cgroup)kernel_cgroup_namespace_set_root(*cg,task->cgroup);
+            if(*cg==kernel_cgroup_namespace_initial())task->cgroup_namespace=NULL;
+            else {task->cgroup_namespace=*cg;*cg=NULL;}
+        }
         if(*net) {
             old_net=kernel_netns_base(task->net_namespace);
             if((*net)->id==KERNEL_NS_INITIAL_NET_ID)task->net_namespace=NULL;
@@ -3642,7 +3655,7 @@ static void install_namespaces(struct kernel_task *task,struct kernel_fs_context
         }
     }
     if(previous.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&previous))__builtin_trap();
-    kernel_namespace_put(old_uts);kernel_namespace_put(old_ipc);kernel_namespace_put(old_net);
+    kernel_namespace_put(old_uts);kernel_namespace_put(old_ipc);kernel_namespace_put(old_net);kernel_namespace_put(old_cg);
     kernel_credentials_put(old_cred);
     if(pid && !fresh_pid)process_identity_collect();
 }
@@ -3675,7 +3688,7 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
             if(error)return error;
         }
     }
-    struct kernel_fs_context fs={0};struct kernel_namespace *uts=0,*ipc=0;
+    struct kernel_fs_context fs={0};struct kernel_namespace *uts=0,*ipc=0,*cg=0;
     struct kernel_net_namespace *net=NULL;
     struct kernel_pid_registry *pid=NULL;int error=0;
     if (flags&KERNEL_NS_USER) {
@@ -3694,6 +3707,7 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
     if(!error && (flags&KERNEL_NS_UTS))error=kernel_uts_clone(task->uts_namespace,task->files.heap,&uts);
     if(!error && (flags&KERNEL_NS_IPC))error=kernel_ipc_namespace_create(task->files.heap,&ipc);
     if(!error && (flags&KERNEL_NS_NET))error=kernel_netns_create(task->files.heap,&net);
+    if(!error && (flags&KERNEL_NS_CGROUP))error=kernel_cgroup_namespace_create(task->files.heap,user,&cg);
     if(uts)uts->user_owner=kernel_namespace_get(user);
     if(ipc)ipc->user_owner=kernel_namespace_get(user);
     if(net)kernel_netns_base(net)->user_owner=kernel_namespace_get(user);
@@ -3707,14 +3721,14 @@ int kernel_task_unshare_namespaces(struct kernel_task *task,uint64_t flags)
     }
     struct kernel_namespace *net_base=kernel_netns_base(net);
     if(!error) {
-        install_namespaces(task,&fs,&uts,&ipc,&net_base,pid,
-            !!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL,user_cred);
+        install_namespaces(task,&fs,&uts,&ipc,&net_base,&cg,pid,
+            !!(flags&(KERNEL_NS_IPC|LINUX_CLONE_SYSVSEM)),0,pid!=NULL,cg!=NULL,user_cred);
         user_cred=NULL;
         if((flags&LINUX_CLONE_FILES) && task->files_change)publish_files_change(task);
     }
     if(flags&LINUX_CLONE_FILES)(void)finish_files_change(task);
     if(fs.state==KERNEL_FS_CONTEXT_LIVE && kernel_fs_context_release(&fs))__builtin_trap();
-    kernel_namespace_put(uts);kernel_namespace_put(ipc);kernel_namespace_put(net_base);
+    kernel_namespace_put(uts);kernel_namespace_put(ipc);kernel_namespace_put(net_base);kernel_namespace_put(cg);
     kernel_credentials_put(user_cred);
     return error;
 }
@@ -3761,6 +3775,8 @@ int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
         if(i==KERNEL_NS_SLOT_USER || !next[i])continue;
         if(!kernel_userns_capable(effective,next[i]->user_owner,KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
     }
+    if(!error && (mask&KERNEL_NS_CGROUP) &&
+       !kernel_userns_capable(effective,effective->user_namespace,KERNEL_CAP_SYS_ADMIN))error=-KERNEL_EPERM;
     if(!error && (mask&KERNEL_NS_MNT) &&
        (!kernel_userns_capable(effective,effective->user_namespace,KERNEL_CAP_SYS_ADMIN) ||
         !kernel_userns_capable(effective,effective->user_namespace,KERNEL_CAP_SYS_CHROOT)))error=-KERNEL_EPERM;
@@ -3775,7 +3791,8 @@ int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
         (struct kernel_mount_namespace *)next[KERNEL_NS_SLOT_MNT],shared_paths);
     if(!error) {
         install_namespaces(task,&fs,&next[KERNEL_NS_SLOT_UTS],&next[KERNEL_NS_SLOT_IPC],
-            &next[KERNEL_NS_SLOT_NET],pid,!!(mask&KERNEL_NS_IPC),shared_paths,0,user_cred);
+            &next[KERNEL_NS_SLOT_NET],&next[KERNEL_NS_SLOT_CGROUP],pid,
+            !!(mask&KERNEL_NS_IPC),shared_paths,0,0,user_cred);
         user_cred=NULL;
     }
     kernel_credentials_put(user_cred);

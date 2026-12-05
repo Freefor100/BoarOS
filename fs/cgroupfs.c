@@ -3,6 +3,7 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/open_file.h>
+#include <kernel/namespace.h>
 #include <kernel/page.h>
 #include <kernel/time.h>
 #include <kernel/wait_internal.h>
@@ -19,6 +20,15 @@ static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threa
 static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
     0644,0444,0444,0444,0444};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
+struct cgroup_namespace {
+    struct kernel_namespace base;
+    struct kernel_cgroup *root;
+};
+static struct cgroup_namespace initial_namespace={
+    .base={.references=1,.type=KERNEL_NS_CGROUP,.id=UINT64_C(4026531835)},
+    .root=&root_group,
+};
+static bool nsdelegate;
 static struct kernel_cgroup *groups=&root_group;
 static uint64_t next_id=2,device_id;
 static unsigned initialized;
@@ -27,6 +37,71 @@ struct cgroup_node { struct kernel_vfs_node node; struct cgroup_node *next; };
 struct cgroup_mount { struct kernel_vfs_mount mount; struct kernel_vfs_instance instance; };
 static struct kernel_vfs_backend cgroup_ops;
 struct kernel_cgroup *kernel_cgroup_root(void){return &root_group;}
+struct kernel_namespace *kernel_cgroup_namespace_initial(void)
+{ return &initial_namespace.base; }
+struct kernel_cgroup *kernel_cgroup_namespace_root(const struct kernel_namespace *ns)
+{ return ns?((const struct cgroup_namespace *)ns)->root:&root_group; }
+
+static void cgroup_namespace_destroy(struct kernel_namespace *base)
+{
+    struct cgroup_namespace *ns=(struct cgroup_namespace *)base;
+    kernel_cgroup_put(ns->root);
+    kernel_heap_release(base->heap,ns);
+}
+
+int kernel_cgroup_namespace_create(struct kernel_heap *heap,struct kernel_namespace *user,
+    struct kernel_namespace **owner)
+{
+    struct cgroup_namespace *ns=NULL;
+    if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ns),(void **)&ns))return -KERNEL_ENOMEM;
+    kernel_namespace_init(&ns->base,KERNEL_NS_CGROUP,heap,cgroup_namespace_destroy);
+    ns->base.user_owner=kernel_namespace_get(user);
+    *owner=&ns->base;
+    return 0;
+}
+
+void kernel_cgroup_namespace_set_root(struct kernel_namespace *base,struct kernel_cgroup *group)
+{
+    struct cgroup_namespace *ns=(struct cgroup_namespace *)base;
+    ns->root=kernel_cgroup_get(group?:&root_group);
+}
+
+bool kernel_cgroup_nsdelegate(void)
+{ return __atomic_load_n(&nsdelegate,__ATOMIC_ACQUIRE); }
+
+int kernel_cgroup_parse_options(const char *options,bool *delegate)
+{
+    *delegate=false;
+    if(!options || !*options)return 0;
+    for(const char *p=options;*p;) {
+        const char *end=p;while(*end && *end!=',')end++;
+        if(end-p!=10 || memcmp(p,"nsdelegate",10))return -KERNEL_EINVAL;
+        *delegate=true;
+        p=*end?end+1:end;
+    }
+    return 0;
+}
+
+void kernel_cgroup_apply_options(bool delegate)
+{
+    if(!kernel_cgroup_namespace_current())
+        __atomic_store_n(&nsdelegate,delegate,__ATOMIC_RELEASE);
+}
+
+int kernel_cgroup_mount_path(const struct kernel_namespace *ns,char *path,size_t size)
+{
+    const struct kernel_cgroup *group=kernel_cgroup_namespace_root(ns);
+    size_t begin=size-1;path[begin]=0;
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    for(;group->parent;group=group->parent) {
+        if(!group->linked)return -KERNEL_ENOENT;
+        size_t length=strlen(group->name);
+        if(begin<=length)return -KERNEL_ENAMETOOLONG;
+        begin-=length;memcpy(path+begin,group->name,length);path[--begin]='/';
+    }
+    memmove(path,path+begin,size-begin);
+    return 0;
+}
 struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *g)
 {
     if(g && g!=&root_group && __atomic_fetch_add(&g->refs,1,__ATOMIC_RELAXED)==UINT32_MAX)__builtin_trap();
@@ -100,14 +175,20 @@ static struct kernel_cgroup *common_parent(struct kernel_cgroup *src,struct kern
     return a;
 }
 int kernel_cgroup_migration_permission(struct kernel_cgroup *src,struct kernel_cgroup *dst,
-    const struct kernel_credentials *c,struct kernel_cgroup **parent)
+    const struct kernel_credentials *c,const struct kernel_namespace *ns,struct kernel_cgroup **parent)
 {
     if(!src)src=&root_group;
     if(!dst)dst=&root_group;
     if(!dst->linked)return -KERNEL_ENODEV;
     struct kernel_cgroup *shared=common_parent(src,dst);
     if(parent)*parent=shared;
-    return dac(shared,CG_PROCS,c,2);
+    int error=dac(shared,CG_PROCS,c,2);
+    if(!error && ns && kernel_cgroup_nsdelegate()) {
+        const struct kernel_cgroup *root=kernel_cgroup_namespace_root(ns),*g=shared;
+        for(;g && g!=root;g=g->parent) {}
+        if(!g)return -KERNEL_ENOENT;
+    }
+    return error;
 }
 static int domain_valid(const struct kernel_cgroup *g)
 {
@@ -184,12 +265,13 @@ void kernel_cgroup_pids_move_locked(struct kernel_cgroup *src,struct kernel_cgro
     pids_remove(src,parent,count);
     pids_add(dst,parent,count);
 }
-int kernel_cgroup_permission(struct kernel_cgroup *src,struct kernel_cgroup *dst,const struct kernel_credentials *c)
+int kernel_cgroup_permission(struct kernel_cgroup *src,struct kernel_cgroup *dst,
+    const struct kernel_credentials *c,const struct kernel_namespace *ns)
 {
     if(!dst)dst=&root_group;
     if(!dst->linked)return -KERNEL_ENODEV;
     int error=dac(dst,CG_PROCS,c,2);
-    if(!error)error=kernel_cgroup_migration_permission(src,dst,c,NULL);
+    if(!error)error=kernel_cgroup_migration_permission(src,dst,c,ns,NULL);
     return error?error:kernel_cgroup_domain_locked(dst);
 }
 int kernel_cgroup_file(const struct kernel_vfs_file *file)
@@ -438,14 +520,17 @@ static const char *decimal(uint64_t number,const char *prefix,char buffer[32])
 }
 static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *offset,char *bytes,size_t size,size_t *count)
 {
-    (void)context;
+    const struct kernel_namespace *ns=context;
     struct kernel_cgroup *g=n->backend_data;unsigned k=kind(n->inode);*count=0;
     if(write) {
+        if(!size)return 0;
+        if(ns && kernel_cgroup_nsdelegate() && g==kernel_cgroup_namespace_root(ns) &&
+           k!=CG_PROCS && k!=CG_THREADS && k!=CG_SUBTREE)return -KERNEL_EPERM;
         size_t begin=0,end=size;while(begin<end&&whitespace(bytes[begin]))begin++;while(end>begin&&whitespace(bytes[end-1]))end--;
         if(k==CG_PROCS || k==CG_THREADS){
             uint64_t pid;
             if(parse_number(bytes+begin,end-begin,&pid) || pid>INT32_MAX)return -KERNEL_EINVAL;
-            int r=kernel_cgroup_move(g,(int32_t)pid,k==CG_THREADS,kernel_credentials_current());if(r)return r;
+            int r=kernel_cgroup_move(g,(int32_t)pid,k==CG_THREADS,kernel_credentials_current(),ns);if(r)return r;
         }else if(k==CG_SUBTREE){
             int enable=-1,r=parse_subtree(bytes+begin,end-begin,&enable);
             if(r)return r;
