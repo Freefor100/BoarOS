@@ -1,4 +1,5 @@
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/mte.h>
 #include <arch/aarch64/signal.h>
 #include <arch/aarch64/sve.h>
 #include <arch/task.h>
@@ -96,7 +97,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     }
     uint64_t old_sp = frame->user.sp;
     uint64_t top = kernel_signal_stack_prepare(task, old_sp, delivery->flags, &data.prefix.stack) & ~15UL;
-    unsigned exception = frame->user.esr >> 26;
+    unsigned exception = (frame->user.esr >> 26) & 63U;
     int with_esr = delivery->info.code > 0 && (delivery->info.signal == 7 || delivery->info.signal == 11) &&
         (exception == 0x20 || exception == 0x24);
     size_t fixed = offsetof(struct signal_frame_data, esr) + (with_esr ? sizeof(data.esr) : 0);
@@ -128,7 +129,8 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     memcpy(data.fpsimd.vector, task->fpu.image->vector, sizeof(data.fpsimd.vector));
     if (with_esr) {
         data.esr.header = (struct signal_record){ESR_MAGIC, sizeof(data.esr)};
-        data.esr.syndrome = frame->user.esr;
+        /* Some emulators sign-extend the 32-bit syndrome on MTE aborts. */
+        data.esr.syndrome = frame->user.esr >> 32 == UINT32_MAX ? (uint32_t)frame->user.esr : frame->user.esr;
     }
     struct signal_backtrace record = {frame->user.x[29], frame->user.x[30]};
     write_frame(mm, sp, &data, fixed);
@@ -167,9 +169,9 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     frame->user.x[30] = restorer;
     frame->user.sp = sp;
     frame->user.pc = delivery->handler;
-    frame->user.pstate = data.prefix.pstate;
+    frame->user.pstate = data.prefix.pstate & ~AARCH64_PSTATE_TCO;
     if (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI)
-        frame->user.pstate = (data.prefix.pstate & ~(uint64_t)AARCH64_PSTATE_BTYPE) | AARCH64_PSTATE_BTYPE_CALL;
+        frame->user.pstate = (frame->user.pstate & ~(uint64_t)AARCH64_PSTATE_BTYPE) | AARCH64_PSTATE_BTYPE_CALL;
     kernel_signal_stack_delivered(task);
 }
 

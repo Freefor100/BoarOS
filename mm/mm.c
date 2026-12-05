@@ -2969,6 +2969,7 @@ static inline enum kernel_mm_status pin_user_prefix(const struct kernel_mm *mm,
     uint64_t address,uint64_t second,uint32_t access,struct kernel_mm_user_pin *pin,
     unsigned *count,int may_wait)
 {
+    address = kernel_user_access_address(address);
     struct kernel_mm_record *record;
     if (!mm || !pin || !access ||
         (access & ~(KERNEL_MM_READ | KERNEL_MM_WRITE | KERNEL_MM_EXECUTE)))
@@ -2995,7 +2996,7 @@ retry:;
     *count=1;
     /* The metadata qualification still fixes both mappings. The first pin
      * is live, so resolving or waiting for the second would deadlock an editor. */
-    status=pin_mapping(mm,record,second,access,&pin[1],(access & KERNEL_MM_WRITE)!=0,0);
+    status=pin_mapping(mm,record,kernel_user_access_address(second),access,&pin[1],(access & KERNEL_MM_WRITE)!=0,0);
     if (!status) *count=2;
     else if (status!=KERNEL_MM_STATUS_NOT_MAPPED && status!=KERNEL_MM_STATUS_ACCESS &&
              status!=KERNEL_MM_STATUS_ADDRESS_SPACE) __builtin_trap();
@@ -3013,6 +3014,7 @@ enum kernel_mm_status kernel_mm_try_pin_user_page(const struct kernel_mm *mm,
 enum kernel_mm_status kernel_mm_try_pin_ready_user_write(const struct kernel_mm *mm,
     uint64_t address,struct kernel_mm_user_pin *pin)
 {
+    address = kernel_user_access_address(address);
     if (address < BOAROS_PAGE_SIZE || address >= ARCH_MMU_USER_LIMIT)
         return KERNEL_MM_STATUS_NOT_MAPPED;
     struct kernel_mm_record *record;
@@ -3070,6 +3072,7 @@ static inline bool mm_map_owned_fast(const struct physical_page_allocator *alloc
 static inline __attribute__((always_inline)) unsigned try_pin_user_batch(const struct kernel_mm *mm, uint64_t first,
     unsigned count, struct kernel_mm_user_pin *pins, uint32_t access)
 {
+    first = kernel_user_access_address(first);
     struct kernel_mm_record *record;
     if (mm->state != KERNEL_MM_LIVE || resolve_record(mm, &record)) return 0;
     if (count > KERNEL_MM_USER_READ_BATCH) __builtin_trap();
@@ -4372,7 +4375,7 @@ static int normalize_user_permissions(uint32_t permissions,
     uint32_t known = KERNEL_MM_READ | KERNEL_MM_WRITE |
                      KERNEL_MM_EXECUTE;
 #if defined(BOAROS_ARCH_AARCH64)
-    known |= KERNEL_MM_BTI;
+    known |= KERNEL_MM_BTI | KERNEL_MM_MTE;
 #endif
 
     if ((permissions & ~known) != 0U) {
@@ -5147,6 +5150,12 @@ static enum kernel_mm_status commit_file_mapping(
 
     record = plan.record;
     const int secret = object && object->secret;
+#if defined(BOAROS_ARCH_AARCH64)
+    int mte_file = !object && kernel_vfs_file_memory(kernel_open_file_vfs_borrow(*file));
+    if ((plan.permissions & KERNEL_MM_MTE) && !mte_file) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
+#else
+    const int mte_file = 0;
+#endif
     if (!may_map_memory(record, plan.start, plan.end, plan.permissions,
                         flags & KERNEL_MM_MAP_SHARED, flags & KERNEL_MM_MAP_FIXED, 0)) return KERNEL_MM_STATUS_NO_MEMORY;
     status = secret && !may_lock_memory(record, plan.end - plan.start) ?
@@ -5185,6 +5194,7 @@ static enum kernel_mm_status commit_file_mapping(
         .start = plan.start,
         .end = plan.end,
         .flags = mapping_lock_flags(record, flags) | (object ? KERNEL_VMA_DONTDUMP : 0) |
+            (mte_file ? KERNEL_VMA_MTE_FILE : 0) |
             (secret ? KERNEL_VMA_SECRET | KERNEL_VMA_LOCKED : 0),
         .backing_offset = file_offset,
         .permissions = plan.permissions,
@@ -5948,6 +5958,7 @@ static uint32_t backend_permissions_from_mm(uint32_t permissions)
     }
 #if defined(BOAROS_ARCH_AARCH64)
     if (result && (permissions & KERNEL_MM_BTI)) result |= ARCH_MMU_BTI;
+    if (permissions & KERNEL_MM_MTE) result |= ARCH_MMU_MTE;
 #endif
     return result;
 }
@@ -8772,6 +8783,9 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 vma->role != KERNEL_VMA_ROLE_VDSO && vma->role != KERNEL_VMA_ROLE_VVAR &&
                 access == KERNEL_MM_READ && !operation->populate && !force &&
                 !(vma->flags & KERNEL_VMA_LOCK_MASK);
+#if defined(BOAROS_ARCH_AARCH64)
+            if (vma->permissions & KERNEL_MM_MTE) zero_alias = 0;
+#endif
 #if !defined(BOAROS_ARCH_LOONGARCH)
             track_anonymous = (BOAROS_MAX_CPUS == 1 || operation->shared) &&
                 (access == KERNEL_MM_WRITE || zero_alias) && operation->fault_origin == KERNEL_USERFAULT_TRAP &&
@@ -10218,6 +10232,7 @@ enum kernel_mm_status kernel_mm_resolve_owned_user_fault(struct kernel_mm *mm,
 enum kernel_mm_status kernel_mm_resolve_user_pin(struct kernel_mm *mm,uint64_t address,
     uint32_t access,struct kernel_mm_user_pin *pin)
 {
+    address = kernel_user_access_address(address);
     if (!pin) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if (pin->registration) __builtin_trap();
     for (;;) {

@@ -23,6 +23,7 @@ struct kernel_futex_key;
 #define KERNEL_MM_EXECUTE (UINT32_C(1) << 2U)
 #define KERNEL_MM_USER (UINT32_C(1) << 3U)
 #define KERNEL_MM_BTI (UINT32_C(1) << 4U) /* AArch64 mapping attribute. */
+#define KERNEL_MM_MTE (UINT32_C(1) << 5U) /* AArch64 tagged mapping attribute. */
 
 /* Architecture-neutral placement policy used by anonymous mmap. */
 #define KERNEL_MM_MAP_FIXED (UINT32_C(1) << 0U)

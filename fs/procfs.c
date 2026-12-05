@@ -3065,7 +3065,7 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         {AARCH64_HWCAP2_SVESHA3, " svesha3", 1}, {AARCH64_HWCAP2_SVESM4, " svesm4", 1},
         {AARCH64_HWCAP2_SVEI8MM, " svei8mm", 1}, {AARCH64_HWCAP2_SVEF32MM, " svef32mm", 1},
         {AARCH64_HWCAP2_SVEF64MM, " svef64mm", 1}, {AARCH64_HWCAP2_SVEBF16, " svebf16", 1},
-        {AARCH64_HWCAP2_BTI, " bti", 1},
+        {AARCH64_HWCAP2_BTI, " bti", 1}, {AARCH64_HWCAP2_MTE, " mte", 1},
         {AARCH64_HWCAP2_SVE_EBF16, " sveebf16", 1}, {AARCH64_HWCAP2_SVE2P1, " sve2p1", 1},
         {AARCH64_HWCAP2_SVE_B16B16, " sveb16b16", 1},
     };

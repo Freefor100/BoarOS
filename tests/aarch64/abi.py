@@ -64,7 +64,7 @@ def linux_reference(directory, cross, prepare=False):
                 'CONFIG_RTC_DRV_PL031=y', 'CONFIG_RTC_HCTOSYS=y', 'CONFIG_RTC_INTF_DEV=y',
                 'CONFIG_EXT4_FS=y', 'CONFIG_VIRTIO_MMIO=y', 'CONFIG_CROSS_MEMORY_ATTACH=y',
                 'CONFIG_HUGETLBFS=y', 'CONFIG_PROC_SYSCTL=y', 'CONFIG_SECRETMEM=y',
-                'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_ARM64_TAGGED_ADDR_ABI=y',
+                'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_ARM64_TAGGED_ADDR_ABI=y', 'CONFIG_ARM64_MTE=y',
                 'CONFIG_IO_URING=y', 'CONFIG_USERFAULTFD=y'}
     if missing := required - set(config.read_text().splitlines()):
         raise RuntimeError(f'Linux configuration missing {sorted(missing)}')

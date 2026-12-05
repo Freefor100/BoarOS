@@ -107,7 +107,7 @@ int aarch64_tagged_addr_ptrace(struct kernel_task *caller, struct kernel_task *t
     if (error) return error;
     if (iov.length % sizeof(uint64_t)) return -KERNEL_EINVAL;
     if (iov.length > sizeof(uint64_t)) iov.length = sizeof(uint64_t);
-    uint64_t control = target->arch.tagged_addr_enabled;
+    uint64_t control = target->arch.tagged_addr_ctrl;
     if (writing) {
         if (iov.length) error = read_ptrace_bytes(&caller->mm, iov.base, &control, iov.length);
         if (!error) error = aarch64_set_tagged_addr_ctrl(target, control);

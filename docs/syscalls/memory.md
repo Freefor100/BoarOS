@@ -12,7 +12,15 @@
 
 系统调用缓冲区的标签由线程级应用二进制接口（Application Binary Interface，ABI）控制。线程可用 `prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0, 0, 0)` 启用，用 `PR_GET_TAGGED_ADDR_CTRL` 查询。新线程和子进程继承调用线程当时的设置，执行新程序后恢复关闭。`/proc/sys/abi/tagged_addr_disabled` 设为 `1` 时禁止再次启用，已启用的线程仍可继续使用。调试器可通过 `NT_ARM_TAGGED_ADDR_CTRL` 读取和恢复该设置，核心转储也保存相同状态。
 
-线程启用后，内核在访问缓冲区时检查去掉标签后的地址。异步输入输出在导入缓冲区时完成检查，文件工作线程可直接使用已导入的地址。`process_vm_readv` 和 `process_vm_writev` 按调用线程的设置校验本地向量，远端向量按目标地址空间的无标签地址解析。`userfaultfd` 接受带标签的 `ioctl` 参数结构指针。结构中的故障范围与 `UFFDIO_COPY` 的源、目标地址须用无标签值。内存标记扩展（Memory Tagging Extension，MTE）尚待接入。
+线程启用后，内核在访问缓冲区时检查去掉标签后的地址。异步输入输出在导入缓冲区时完成检查，文件工作线程可直接使用已导入的地址。`process_vm_readv` 和 `process_vm_writev` 按调用线程的设置校验本地向量，远端向量按目标地址空间的无标签地址解析。`userfaultfd` 接受带标签的 `ioctl` 参数结构指针。结构中的故障范围与 `UFFDIO_COPY` 的源、目标地址须用无标签值。
+
+## AArch64 内存标记扩展
+
+内存标记扩展（Memory Tagging Extension，MTE）为物理内存的每个 16 字节单元保存一个 4 位分配标签。应用可用 `getauxval(AT_HWCAP2)` 检查 `HWCAP2_MTE`。硬件可用时，应用可用 `mmap` 或 `mprotect` 的 `PROT_MTE` 在匿名映射和支持标记的内存文件映射上启用标签。首次映射时分配标签清零，共享映射共享标签，私有写时复制保留原有标签。为已有映射启用 MTE 后，后续 `mprotect` 仍会保留该属性。硬件未提供此能力时，`mmap` 忽略 `PROT_MTE`，`mprotect` 返回 `EINVAL`。
+
+`PR_SET_TAGGED_ADDR_CTRL` 接受 `PR_MTE_TCF_NONE`、`PR_MTE_TCF_SYNC` 和 `PR_MTE_TCF_ASYNC`。同步错误发送 `SIGSEGV` 和 `SEGV_MTESERR`，异步错误发送 `SIGSEGV` 和 `SEGV_MTEAERR`，后者的 `si_addr` 为零。同时请求同步与异步时，当前处理器默认选择异步。`PR_MTE_TAG_MASK` 指定 `IRG` 可以生成的标签。`fork` 和 `clone` 继承设置，`exec` 恢复默认设置。信号处理函数进入时会启用标签检查，信号返回恢复被中断时的标签检查覆盖状态。
+
+同步模式下，内核直接通过用户虚拟地址执行拷贝时使用指针的逻辑标签，检查失败返回 `EFAULT`。通过内核物理页借用或异步工作线程执行的拷贝仍按各自的访问路径工作。调试器和核心转储可以读取线程控制字，调试器也可恢复它。读取或写入目标分配标签的 `ptrace` 请求、核心转储中的分配标签段、非对称检查模式及每核模式偏好控制仍待接入。
 
 ## `futex`
 

@@ -55,8 +55,7 @@ static inline enum kernel_uaccess_status pin_user_prefix(
     struct kernel_mm *mm,uint64_t address,uint64_t second,uint32_t access,
     struct kernel_mm_user_pin *pin,unsigned *count)
 {
-    return access_status(kernel_uaccess_pin_resolved(mm, kernel_user_access_address(address),
-        kernel_user_access_address(second), access, pin, count));
+    return access_status(kernel_uaccess_pin_resolved(mm, address, second, access, pin, count));
 }
 
 #if defined(__loongarch__)
@@ -92,7 +91,7 @@ static enum kernel_uaccess_status resolve_copy_fault(struct kernel_mm *mm,
     uint64_t address,uint32_t access,uintptr_t cause)
 {
     if (!arch_uaccess_fault_retryable(cause)) return KERNEL_UACCESS_STATUS_FAULT;
-    return access_status(kernel_mm_resolve_user_fault(mm,address,access));
+    return access_status(kernel_mm_resolve_user_fault(mm,kernel_user_access_address(address),access));
 }
 
 static enum kernel_uaccess_status local_copy(struct kernel_mm *mm,uint64_t user,
@@ -130,13 +129,14 @@ static enum kernel_uaccess_status local_string(struct kernel_mm *mm,char *buffer
     uint64_t user,size_t capacity,size_t *length)
 {
     size_t copied=0;
+    uint64_t canonical = kernel_user_access_address(user);
     while (copied<capacity) {
-        uint64_t current=user+copied;
+        uint64_t current=canonical+copied;
         if (current>=ARCH_MMU_USER_LIMIT) break;
         size_t count=capacity-copied;
         if (count>ARCH_MMU_USER_LIMIT-current) count=ARCH_MMU_USER_LIMIT-current;
         struct arch_uaccess_result result=arch_copy_string_from_user(buffer+copied,
-            (const char *)(uintptr_t)current,count);
+            (const char *)(uintptr_t)(user + copied),count);
         if (result.remaining>count) __builtin_trap();
         copied+=count-result.remaining;*length=copied;
         if (!result.cause) return result.remaining ? KERNEL_UACCESS_STATUS_OK :
@@ -178,8 +178,7 @@ size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     uint64_t user_source, size_t size)
 {
 #if ARCH_UACCESS_NATIVE
-    user_source = kernel_user_access_address(user_source);
-    if (local_user_mm(mm) && !user_range_check(user_source,size)) {
+    if (local_user_mm(mm) && !kernel_user_range_check(user_source,size)) {
         struct arch_uaccess_result result =
             arch_copy_from_user(destination,(const void *)(uintptr_t)user_source,size);
         if (result.remaining>size) __builtin_trap();
@@ -278,8 +277,8 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_OK;
     }
-    user_destination = kernel_user_access_address(user_destination);
-    if (user_range_check(user_destination, size) !=
+    uint64_t canonical = kernel_user_access_address(user_destination);
+    if (user_range_check(canonical, size) !=
         KERNEL_UACCESS_STATUS_OK) {
         kernel_uaccess_write_cursor_finish(cursor);
         *bytes_copied = 0U;
@@ -313,6 +312,7 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
     }
 #endif
 
+    user_destination = canonical;
     while (copied < size) {
         unsigned char *page;
         uint64_t current = user_destination + (uint64_t)copied;
@@ -400,8 +400,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
      * fault resolver still handles an absent or protected destination. */
     int native = local_user_mm(mm);
     if (native && size && kernel_source && bytes_copied) {
-        user_destination = kernel_user_access_address(user_destination);
-        if (user_range_check(user_destination,size)) {
+        if (kernel_user_range_check(user_destination,size)) {
             *bytes_copied = 0;
             return KERNEL_UACCESS_STATUS_FAULT;
         }
@@ -469,8 +468,8 @@ enum kernel_uaccess_status kernel_copy_from_user(
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_OK;
     }
-    user_source = kernel_user_access_address(user_source);
-    if (user_range_check(user_source, size) !=
+    uint64_t canonical = kernel_user_access_address(user_source);
+    if (user_range_check(canonical, size) !=
         KERNEL_UACCESS_STATUS_OK) {
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_FAULT;
@@ -479,6 +478,7 @@ enum kernel_uaccess_status kernel_copy_from_user(
 #if ARCH_UACCESS_NATIVE
     if (local_user_mm(mm)) return local_copy(mm,user_source,kernel_destination,size,bytes_copied,0);
 #endif
+    user_source = canonical;
 #if defined(__loongarch__)
     if (size<=KERNEL_MM_SHORT_COPY_BYTES && size<=BOAROS_PAGE_SIZE-(user_source&BOAROS_PAGE_MASK) &&
         copy_ready_short(mm,user_source,kernel_destination,size,USER_COPY_IN,bytes_copied)) {
@@ -574,14 +574,15 @@ enum kernel_uaccess_status kernel_copy_string_from_user(
         return KERNEL_UACCESS_STATUS_INVALID_ARGUMENT;
     }
     *string_length = 0U;
-    user_source = kernel_user_access_address(user_source);
-    if (user_source >= ARCH_MMU_USER_LIMIT) {
+    uint64_t canonical = kernel_user_access_address(user_source);
+    if (canonical >= ARCH_MMU_USER_LIMIT) {
         return KERNEL_UACCESS_STATUS_FAULT;
     }
 
 #if ARCH_UACCESS_NATIVE
     if (local_user_mm(mm)) return local_string(mm,kernel_destination,user_source,capacity,string_length);
 #endif
+    user_source = canonical;
 #if defined(__loongarch__)
     size_t first=BOAROS_PAGE_SIZE-(user_source&BOAROS_PAGE_MASK);
     if (first>capacity) first=capacity;

@@ -188,7 +188,8 @@ aarch64_kernel_sync:
     cmp     x3, #0x25             // Data abort from EL1
     b.ne    .Lfatal
     tbnz    x0, #10, .Lfatal      // FAR not valid
-    lsr     x3, x2, #AARCH64_VA_BITS // User translation region
+    // TBI0 permits a top byte in FAR. Bits below that byte must still select TTBR0.
+    ubfx    x3, x2, #AARCH64_VA_BITS, #(56 - AARCH64_VA_BITS)
     cbnz    x3, .Lfatal
     adrp    x3, .Lfixups_start
     add     x3, x3, :lo12:.Lfixups_start

@@ -1021,7 +1021,15 @@ enum kernel_vma_status kernel_vma_set_prepare_mprotect(
         uint64_t finish = vma->end < end ? vma->end : end;
         if (permissions & KERNEL_VMA_ALL_PERMISSIONS & ~vma->maximum_permissions)
             return KERNEL_VMA_STATUS_ACCESS;
-        if (vma->permissions == permissions) { start = finish; continue; }
+        uint32_t effective = permissions;
+#if defined(BOAROS_ARCH_AARCH64)
+        if ((permissions & KERNEL_MM_MTE) && !(vma->flags & KERNEL_VMA_MTE_FILE) &&
+            vma->kind != KERNEL_VMA_KIND_ANONYMOUS && vma->kind != KERNEL_VMA_KIND_ANON_SHARED &&
+            vma->kind != KERNEL_VMA_KIND_SYSV_SHM && vma->kind != KERNEL_VMA_KIND_HUGETLB_PRIVATE &&
+            vma->kind != KERNEL_VMA_KIND_HUGETLB_SHARED) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
+        effective |= vma->permissions & KERNEL_MM_MTE;
+#endif
+        if (vma->permissions == effective) { start = finish; continue; }
         uint64_t bytes = finish - start;
         if (((vma->permissions ^ permissions) & 2U) && private_data_mapping(vma)) {
             if (permissions & 2U) {
@@ -1237,9 +1245,13 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
             COST_ADD(VMA_EDITED, 1);
             uint64_t bytes = set->entries[index].end - set->entries[index].start;
             account_bytes(&usage, &set->entries[index], bytes, 0);
-            if (edit->kind == KERNEL_VMA_EDIT_PROTECT)
-                set->entries[index].permissions = edit->permissions;
-            else set->entries[index].flags = (set->entries[index].flags & ~edit->flags_mask) | edit->flags;
+            if (edit->kind == KERNEL_VMA_EDIT_PROTECT) {
+                uint32_t permissions = edit->permissions;
+#if defined(BOAROS_ARCH_AARCH64)
+                permissions |= set->entries[index].permissions & KERNEL_MM_MTE;
+#endif
+                set->entries[index].permissions = permissions;
+            } else set->entries[index].flags = (set->entries[index].flags & ~edit->flags_mask) | edit->flags;
             account_bytes(&usage, &set->entries[index], bytes, 1);
         }
     } else {

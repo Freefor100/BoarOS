@@ -26,7 +26,8 @@ struct arch_thread_state {
     uint64_t user_mode, page_root;
     struct aarch64_pauth_state pauth;
     struct aarch64_pmu_counts pmu;
-    unsigned tagged_addr_enabled;
+    unsigned tagged_addr_ctrl;
+    unsigned mte_async_fault;
 };
 
 struct arch_trap_frame {

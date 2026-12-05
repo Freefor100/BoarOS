@@ -60,7 +60,7 @@ struct core_arm_slot {
     void *sve;
     size_t sve_size;
     uint64_t pauth_enabled;
-    uint64_t tagged_addr_enabled;
+    uint64_t tagged_addr_ctrl;
     struct aarch64_pauth_key pauth_keys[AARCH64_PAC_KEY_COUNT];
 };
 #endif
@@ -106,7 +106,7 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
 #if defined(BOAROS_ARCH_AARCH64)
     if (session->arm_slots_size) {
         struct core_arm_slot *arm = (void *)session->notes;
-        arm[slot].tagged_addr_enabled = task->arch.tagged_addr_enabled;
+        arm[slot].tagged_addr_ctrl = task->arch.tagged_addr_ctrl;
         arm[slot].sve_size = aarch64_sve_core_regset(task, session->owner->files.heap, &arm[slot].sve);
         if (session->pauth_caps) {
             arm[slot].pauth_enabled = task->arch.pauth.enabled;
@@ -270,7 +270,7 @@ static size_t core_total_notes_size(const struct process_core_session *session)
 #if defined(BOAROS_ARCH_AARCH64)
     if (session->arm_slots_size) {
         const struct core_arm_slot *arm = (const void *)session->notes;
-        size += session->count * (sizeof(struct core_arm_note_header) + sizeof(arm[0].tagged_addr_enabled));
+        size += session->count * (sizeof(struct core_arm_note_header) + sizeof(arm[0].tagged_addr_ctrl));
         for (unsigned i = 0; i < session->count; ++i)
             if (arm[i].sve_size) size += sizeof(struct core_arm_note_header) + arm[i].sve_size;
         if (session->pauth_caps & AARCH64_HWCAP_PACA)
@@ -305,7 +305,7 @@ static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
                 !core_write_arm_note(file, offset, AARCH64_NT_ARM_PACG_KEYS,
                     &arm[i].pauth_keys[AARCH64_PAC_ADDRESS_KEY_COUNT], sizeof(arm[i].pauth_keys[0]), limit)) return 0;
             if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TAGGED_ADDR_CTRL,
-                    &arm[i].tagged_addr_enabled, sizeof(arm[i].tagged_addr_enabled), limit)) return 0;
+                    &arm[i].tagged_addr_ctrl, sizeof(arm[i].tagged_addr_ctrl), limit)) return 0;
         }
         return 1;
     }

@@ -1,4 +1,5 @@
 #include <arch/task.h>
+#include <arch/aarch64/mte.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
 #include <kernel/cpu.h>
@@ -26,9 +27,15 @@ void aarch64_set_tagged_addr_disabled(unsigned disabled)
 
 int aarch64_set_tagged_addr_ctrl(struct kernel_task *task, uint64_t control)
 {
-    if ((control & ~(uint64_t)AARCH64_PR_TAGGED_ADDR_ENABLE) ||
-        (control && aarch64_tagged_addr_disabled())) return -KERNEL_EINVAL;
-    task->arch.tagged_addr_enabled = (unsigned)control;
+    uint64_t allowed = AARCH64_PR_TAGGED_ADDR_ENABLE;
+    if (aarch64_mte_storage_active()) allowed |= AARCH64_PR_MTE_TCF_MASK | AARCH64_PR_MTE_TAG_MASK;
+    if ((control & ~allowed) ||
+        ((control & AARCH64_PR_TAGGED_ADDR_ENABLE) && aarch64_tagged_addr_disabled())) return -KERNEL_EINVAL;
+    task->arch.tagged_addr_ctrl = (unsigned)control;
+    if (aarch64_mte_storage_active() && task == kernel_task_current()) {
+        KERNEL_IRQ_SCOPE(irq);
+        aarch64_mte_install_user_control((unsigned)control);
+    }
     return 0;
 }
 
@@ -37,9 +44,19 @@ uint64_t aarch64_user_access_tagged_address(uint64_t address)
     struct kernel_task *task = kernel_task_current();
     /* Kernel workers operate on user buffers acquired on behalf of another
      * thread. They do not have a userspace opt-in flag of their own. */
-    if (task && (task->arch.tagged_addr_enabled || !task->arch.user_mode))
+    if (task && ((task->arch.tagged_addr_ctrl & AARCH64_PR_TAGGED_ADDR_ENABLE) || !task->arch.user_mode))
         return aarch64_untag_address(address);
     return address;
+}
+
+uint64_t aarch64_user_buffer_tagged_address(uint64_t address)
+{
+    struct kernel_task *task = kernel_task_current();
+    if (!task || (task->arch.user_mode && !(task->arch.tagged_addr_ctrl & AARCH64_PR_TAGGED_ADDR_ENABLE)))
+        return address;
+    if (task->arch.user_mode && (task->arch.tagged_addr_ctrl & AARCH64_PR_MTE_TCF_MASK) == AARCH64_PR_MTE_TCF_SYNC)
+        return address;
+    return aarch64_untag_address(address);
 }
 
 enum arch_context_status arch_context_init(struct arch_switch_context *context, uintptr_t stack,
@@ -94,7 +111,8 @@ void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uin
         .task = (uintptr_t)task,
     };
     task->fpu.image = &frame->fpsimd;
-    task->arch.tagged_addr_enabled = 0;
+    task->arch.tagged_addr_ctrl = 0;
+    task->arch.mte_async_fault = 0;
     aarch64_sve_init(&task->fpu);
     aarch64_pauth_init(&task->arch.pauth);
 }
@@ -104,6 +122,10 @@ void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintpt
     aarch64_user_forget_fpsimd(task->fpu.image);
     arch_process_prepare_initial(task, entry, stack, tls);
     aarch64_sve_exec(&task->fpu);
+    if (aarch64_mte_storage_active()) {
+        KERNEL_IRQ_SCOPE(irq);
+        aarch64_mte_install_user_control(0);
+    }
     if (task->arch.pauth.generation) {
         KERNEL_IRQ_SCOPE(irq);
         aarch64_pauth_install(&task->arch.pauth);
@@ -126,7 +148,7 @@ enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *chil
     child->fpu.sve_onexec = parent->fpu.sve_onexec;
     child->fpu.sve_inherit = parent->fpu.sve_inherit;
     child->arch.pauth = parent->arch.pauth;
-    child->arch.tagged_addr_enabled = parent->arch.tagged_addr_enabled;
+    child->arch.tagged_addr_ctrl = parent->arch.tagged_addr_ctrl;
     frame->task = (uintptr_t)child;
     frame->user.x[0] = 0;
     frame->user.esr = frame->user.far = 0;

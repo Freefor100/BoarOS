@@ -1,6 +1,9 @@
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/mte.h>
+#include <arch/aarch64/tagged.h>
+#include <kernel/cpu.h>
 #include <kernel/page.h>
+#include <kernel/task_state.h>
 
 int aarch64_cpu_has_mte_storage(void)
 {
@@ -38,4 +41,62 @@ void aarch64_mte_copy_tags(uint64_t destination, uint64_t source, uint64_t size)
             : "=&r"(tags) : "r"(from + offset), "r"(to + offset) : "memory");
     }
     __asm__ volatile("dsb ishst" ::: "memory");
+}
+
+enum { GCR_RRND = 1U << 16, GCR_EXCLUDE_ALL = 0xffff };
+
+void aarch64_mte_initialize_user_cpu(void)
+{
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    sctlr |= UINT64_C(1) << 42; /* ATA0 */
+    uint64_t gcr = GCR_RRND | GCR_EXCLUDE_ALL;
+    __asm__ volatile("msr S3_0_C1_C0_6, %0\n\tmsr S3_0_C5_C6_1, xzr\n\t"
+                     "msr sctlr_el1, %1\n\tisb"
+                     :: "r"(gcr), "r"(sctlr) : "memory");
+}
+
+void aarch64_mte_install_user_control(unsigned control)
+{
+    if (!aarch64_mte_storage_active()) return;
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    control &= AARCH64_PR_MTE_TCF_MASK | AARCH64_PR_MTE_TAG_MASK;
+    unsigned previous = cpu->mte_user_control;
+    if (control == previous) return;
+    if ((control ^ previous) & AARCH64_PR_MTE_TCF_MASK) {
+        uint64_t sctlr;
+        /* The default CPU preference is asynchronous when both are requested. */
+        uint64_t mode = (control & AARCH64_PR_MTE_TCF_ASYNC) ? 2 : !!(control & AARCH64_PR_MTE_TCF_SYNC);
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+        sctlr = (sctlr & ~(UINT64_C(3) << 38)) | (mode << 38);
+        __asm__ volatile("msr sctlr_el1, %0" :: "r"(sctlr) : "memory");
+    }
+    if ((control ^ previous) & AARCH64_PR_MTE_TAG_MASK) {
+        uint64_t excluded = ~(control >> AARCH64_PR_MTE_TAG_SHIFT) & GCR_EXCLUDE_ALL;
+        uint64_t gcr = GCR_RRND | excluded;
+        __asm__ volatile("msr S3_0_C1_C0_6, %0" :: "r"(gcr) : "memory"); /* GCR_EL1 */
+    }
+    __asm__ volatile("isb" ::: "memory");
+    cpu->mte_user_control = control;
+}
+
+void aarch64_mte_capture_user_fault(struct kernel_task *task)
+{
+    uint64_t status;
+    /* Complete the exiting task's accesses before testing the local status.
+     * The scheduler can switch address spaces as soon as the trap dispatches. */
+    __asm__ volatile("dsb ish\n\tisb\n\tmrs %0, S3_0_C5_C6_1" : "=r"(status) :: "memory");
+    if (!(status & 1U)) return;
+    __asm__ volatile("msr S3_0_C5_C6_1, xzr" ::: "memory");
+    task->arch.mte_async_fault = 1;
+}
+
+int aarch64_mte_user_access_begin(void)
+{
+    unsigned mode = kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_MASK;
+    if (mode != AARCH64_PR_MTE_TCF_SYNC) return 0;
+    uint64_t previous;
+    __asm__ volatile(".arch_extension memtag\n\tmrs %0, tco\n\tmsr tco, #0"
+        : "=r"(previous) :: "memory");
+    return previous != 0;
 }

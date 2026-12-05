@@ -1,4 +1,6 @@
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/mte.h>
+#include <arch/aarch64/tagged.h>
 #include <arch/aarch64/signal.h>
 #include <arch/aarch64/sve.h>
 #include <arch/task.h>
@@ -149,6 +151,14 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
     }
     if (exception == 0x19 && aarch64_sve_first_use(task)) return;
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
+    if (exception == 0x24 && (frame->user.esr & 63U) == 0x11) {
+        /* For MTE2 the top nibble of FAR is unspecified. Preserve its
+         * logical tag for SA_EXPOSE_TAGBITS, and canonicalize the rest. */
+        uint64_t far = frame->user.far;
+        const uint64_t tag_mask = UINT64_C(15) << 56;
+        kernel_signal_force_fault(task, 11, 9, (aarch64_untag_address(far) & ~tag_mask) | (far & tag_mask));
+        return;
+    }
 
     uint64_t address;
     uint32_t access;
@@ -186,6 +196,10 @@ _Noreturn void aarch64_scheduler_user_start(void)
     struct arch_trap_frame *frame = (void *)(task->stack_high - ARCH_TRAP_FRAME_SIZE);
     if (frame->task != (uintptr_t)task) __builtin_trap();
     for (;;) {
+        if (__builtin_expect(task->arch.mte_async_fault, 0) && !task->signal_fault.signal) {
+            task->arch.mte_async_fault = 0;
+            kernel_signal_force_fault(task, 11, 8, 0);
+        }
         if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
             if (task->ptrace) kernel_ptrace_user_return(task, frame);
             for (;;) {
@@ -211,6 +225,8 @@ _Noreturn void aarch64_scheduler_user_start(void)
             arch_fpu_switch(NULL, &task->fpu);
         aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch));
         kernel_cpu_account_user_trap_begin();
+        if (__builtin_expect(task->arch.tagged_addr_ctrl & AARCH64_PR_MTE_TCF_ASYNC, 0))
+            aarch64_mte_capture_user_fault(task);
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_traps++;
 #endif

@@ -65,7 +65,7 @@ enum kernel_syscall_status syscall_handle_prctl(
         if (args[2] || args[3] || args[4]) decoded->value = -KERNEL_EINVAL;
         else if (option == AARCH64_PR_SET_TAGGED_ADDR_CTRL)
             decoded->value = aarch64_set_tagged_addr_ctrl(caller, args[1]);
-        else decoded->value = args[1] ? -KERNEL_EINVAL : (int64_t)caller->arch.tagged_addr_enabled;
+        else decoded->value = args[1] ? -KERNEL_EINVAL : (int64_t)caller->arch.tagged_addr_ctrl;
         return KERNEL_SYSCALL_STATUS_OK;
     }
     if (option == AARCH64_PR_SVE_SET_VL || option == AARCH64_PR_SVE_GET_VL) {

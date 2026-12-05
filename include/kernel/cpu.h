@@ -109,6 +109,7 @@ struct kernel_cpu {
     struct kernel_task *executing_task;
     uint64_t pauth_generation;
     uint32_t pauth_enabled;
+    unsigned mte_user_control;
     unsigned pmu_task_mask;
     uint16_t sve_vl;
     uint8_t sve_user_access;

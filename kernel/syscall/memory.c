@@ -28,6 +28,7 @@
 #define LINUX_PROT_WRITE UINT64_C(0x2)
 #define LINUX_PROT_EXEC UINT64_C(0x4)
 #define LINUX_PROT_BTI UINT64_C(0x10)
+#define LINUX_PROT_MTE UINT64_C(0x20)
 #define LINUX_PROT_GROWSDOWN UINT64_C(0x01000000)
 #define LINUX_MAP_PRIVATE UINT64_C(0x2)
 #define LINUX_MAP_SHARED UINT64_C(0x1)
@@ -79,7 +80,11 @@ static int valid_linux_user_protections(uint64_t protections, uint64_t additiona
 {
     uint64_t unsupported = protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC | additional);
 #if defined(BOAROS_ARCH_AARCH64)
-    if (unsupported == LINUX_PROT_BTI) return (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI) != 0;
+    if (unsupported) {
+        uint64_t caps = aarch64_user_hwcap2();
+        if (caps & AARCH64_HWCAP2_BTI) unsupported &= ~LINUX_PROT_BTI;
+        if (caps & AARCH64_HWCAP2_MTE) unsupported &= ~LINUX_PROT_MTE;
+    }
 #endif
     return unsupported == 0;
 }
@@ -99,6 +104,7 @@ static uint32_t mm_permissions_from_linux(uint64_t protections)
     }
 #if defined(BOAROS_ARCH_AARCH64)
     if (protections & LINUX_PROT_BTI) permissions |= KERNEL_MM_BTI;
+    if (protections & LINUX_PROT_MTE) permissions |= KERNEL_MM_MTE;
 #endif
     return permissions;
 }
@@ -145,6 +151,8 @@ enum kernel_syscall_status syscall_handle_mmap(
     /* Linux mmap ignores BTI on unsupported CPUs; mprotect rejects it. */
     if ((protections & LINUX_PROT_BTI) && !(aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI))
         protections &= ~LINUX_PROT_BTI;
+    if ((protections & LINUX_PROT_MTE) && !(aarch64_user_hwcap2() & AARCH64_HWCAP2_MTE))
+        protections &= ~LINUX_PROT_MTE;
 #endif
     if (!valid_linux_user_protections(protections, 0) ||
         ((flags & LINUX_MAP_FIXED) != 0U &&

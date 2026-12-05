@@ -4,6 +4,9 @@
 #include <stdint.h>
 
 struct physical_page_allocator;
+struct kernel_task;
+
+#define AARCH64_PSTATE_TCO (UINT64_C(1) << 25)
 
 int aarch64_cpu_has_mte_storage(void);
 extern unsigned aarch64_mte_ram_enabled;
@@ -11,6 +14,10 @@ static inline int aarch64_mte_storage_active(void)
 { return aarch64_mte_ram_enabled != 0; }
 void aarch64_mte_clear_tags(uint64_t physical, uint64_t size);
 void aarch64_mte_copy_tags(uint64_t destination, uint64_t source, uint64_t size);
+void aarch64_mte_initialize_user_cpu(void);
+void aarch64_mte_install_user_control(unsigned control);
+void aarch64_mte_capture_user_fault(struct kernel_task *);
+int aarch64_mte_user_access_begin(void);
 
 /* Callers hold live allocation owners. Preparation preserves an existing
  * tag store. A copy target has never been visible through a user leaf. */

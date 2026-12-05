@@ -1,5 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
 #endif
 #include "../../fs/files/private.h"
 #include "../../fs/cgroup_internal.h"
@@ -3092,6 +3094,7 @@ static void kernel_thread_finish(
     riscv_vector_restore(next);
 #elif defined(BOAROS_ARCH_AARCH64)
     aarch64_pauth_switch(&next->arch.pauth);
+    if (aarch64_mte_storage_active()) aarch64_mte_install_user_control(next->arch.tagged_addr_ctrl);
 #endif
     scheduler_cpu_time_switch(current, next);
     arch_context_switch(&kernel_cpu_current()->discard_context, &next->context);

@@ -4,6 +4,9 @@
 #endif
 #include <arch/task.h>
 #include <arch/context.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#endif
 #include <kernel/files.h>
 #include <kernel/errno.h>
 #include <kernel/irq.h>
@@ -592,6 +595,7 @@ enum kernel_scheduler_status scheduler_switch_claimed(
     riscv_vector_switch(previous,next);
 #elif defined(BOAROS_ARCH_AARCH64)
     aarch64_pauth_switch(&next->arch.pauth);
+    if (aarch64_mte_storage_active()) aarch64_mte_install_user_control(next->arch.tagged_addr_ctrl);
 #endif
     /* 新栈完成handoff；raw已释放，IRQ仍关闭，旧任务尚不能再次运行/回收。 */
     scheduler_cpu_time_switch(previous, next);
