@@ -245,6 +245,14 @@ memp_init(void)
 #endif
 }
 
+#ifdef BOAROS_LWIP_SHARED_MEMORY
+#define MEMP_POOL_PROTECT(pool, level) ((level) = boaros_lwip_pool_lock((pool)))
+#define MEMP_POOL_UNPROTECT(pool, level) boaros_lwip_pool_unlock((pool), (level))
+#else
+#define MEMP_POOL_PROTECT(pool, level) do { LWIP_UNUSED_ARG(pool); SYS_ARCH_PROTECT(level); } while (0)
+#define MEMP_POOL_UNPROTECT(pool, level) do { LWIP_UNUSED_ARG(pool); SYS_ARCH_UNPROTECT(level); } while (0)
+#endif
+
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
 _Static_assert(MEMP_STATS && BOAROS_LWIP_TCP_PCB_LIMIT <= UINT16_MAX &&
                BOAROS_LWIP_UDP_PCB_LIMIT <= UINT16_MAX &&
@@ -256,14 +264,6 @@ static const uint16_t object_limits[MEMP_MAX] = {
   [MEMP_IGMP_GROUP] = BOAROS_LWIP_IGMP_GROUP_LIMIT
 };
 static unsigned object_pending[MEMP_MAX];
-
-#ifdef BOAROS_LWIP_SHARED_MEMORY
-#define MEMP_POOL_PROTECT(pool, level) ((level) = boaros_lwip_pool_lock((pool)))
-#define MEMP_POOL_UNPROTECT(pool, level) boaros_lwip_pool_unlock((pool), (level))
-#else
-#define MEMP_POOL_PROTECT(pool, level) do { LWIP_UNUSED_ARG(pool); SYS_ARCH_PROTECT(level); } while (0)
-#define MEMP_POOL_UNPROTECT(pool, level) do { LWIP_UNUSED_ARG(pool); SYS_ARCH_UNPROTECT(level); } while (0)
-#endif
 
 static struct memp *
 protocol_object_allocate(memp_t type)

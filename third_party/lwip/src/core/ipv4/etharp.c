@@ -93,6 +93,10 @@ struct etharp_entry {
 #if ARP_QUEUEING
   /** Pointer to queue of pending outgoing packets on this ARP entry. */
   struct etharp_q_entry *q;
+  struct etharp_q_entry *q_tail;
+#if ARP_QUEUE_LEN
+  u16_t q_count;
+#endif
 #else /* ARP_QUEUEING */
   /** Pointer to a single pending outgoing packet on this ARP entry. */
   struct pbuf *q;
@@ -178,6 +182,12 @@ etharp_free_entry(int i)
     free_etharp_q(arp_table[i].q);
     arp_table[i].q = NULL;
   }
+#if ARP_QUEUEING
+  arp_table[i].q_tail = NULL;
+#if ARP_QUEUE_LEN
+  arp_table[i].q_count = 0;
+#endif
+#endif
   /* recycle entry for re-use */
 #if BOAROS_USER_SMP
   if (arp_table[i].state >= ETHARP_STATE_STABLE) {
@@ -492,6 +502,12 @@ etharp_update_arp_entry(struct netif *netif, const ip4_addr_t *ipaddr, struct et
     struct etharp_q_entry *q = arp_table[i].q;
     /* pop first item off the queue */
     arp_table[i].q = q->next;
+    if (q->next == NULL) {
+      arp_table[i].q_tail = NULL;
+    }
+#if ARP_QUEUE_LEN
+    arp_table[i].q_count--;
+#endif
     /* get the packet pointer */
     p = q->p;
     /* now queue entry can be freed */
@@ -1073,28 +1089,19 @@ etharp_query(struct netif *netif, const ip4_addr_t *ipaddr, struct pbuf *q)
       /* allocate a new arp queue entry */
       new_entry = (struct etharp_q_entry *)memp_malloc(MEMP_ARP_QUEUE);
       if (new_entry != NULL) {
-        unsigned int qlen = 0;
         new_entry->next = NULL;
         new_entry->p = p;
-        if (arp_table[i].q != NULL) {
-          /* queue was already existent, append the new entry to the end */
-          struct etharp_q_entry *r;
-          r = arp_table[i].q;
-          qlen++;
-          while (r->next != NULL) {
-            r = r->next;
-            qlen++;
-          }
-          r->next = new_entry;
+        if (arp_table[i].q_tail != NULL) {
+          arp_table[i].q_tail->next = new_entry;
         } else {
-          /* queue did not exist, first item in queue */
           arp_table[i].q = new_entry;
         }
+        arp_table[i].q_tail = new_entry;
 #if ARP_QUEUE_LEN
-        if (qlen >= ARP_QUEUE_LEN) {
-          struct etharp_q_entry *old;
-          old = arp_table[i].q;
-          arp_table[i].q = arp_table[i].q->next;
+        if (++arp_table[i].q_count > ARP_QUEUE_LEN) {
+          struct etharp_q_entry *old = arp_table[i].q;
+          arp_table[i].q = old->next;
+          arp_table[i].q_count--;
           pbuf_free(old->p);
           memp_free(MEMP_ARP_QUEUE, old);
         }

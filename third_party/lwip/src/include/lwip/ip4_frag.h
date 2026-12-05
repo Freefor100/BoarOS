@@ -60,12 +60,13 @@ extern "C" {
  */
 struct ip_reassdata {
   struct ip_reassdata *next;
-  struct pbuf *p;
+  struct pbuf *p, *tail;
   /** Borrowed input interface; its owner must clean up before removing it. */
   struct netif *netif;
   struct ip_hdr iphdr;
   /** Highest received end until LASTFRAG, then the fixed final extent. */
-  u16_t datagram_len;
+  u16_t datagram_len, received;
+  u16_t pbufs, pool_pbufs;
   u8_t flags;
   u8_t timer;
 };

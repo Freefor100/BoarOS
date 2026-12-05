@@ -55,18 +55,11 @@
 /**
  * The IP reassembly code currently has the following limitations:
  * - IP header options are not supported
- * - overlapping fragments destroy the whole datagram if
- *   IP_REASS_CHECK_OVERLAP=1 (the default); fully covered ranges are ignored
+ * - overlapping fragments destroy the whole datagram; fully covered ranges
+ *   are ignored
  *
  * @todo: work with IP header options
  */
-
-/** Setting this to 0, you can turn off checking the fragments for overlapping
- * regions. The code gets a little smaller. Only use this if you know that
- * overlapping won't occur on your network! */
-#ifndef IP_REASS_CHECK_OVERLAP
-#define IP_REASS_CHECK_OVERLAP 1
-#endif /* IP_REASS_CHECK_OVERLAP */
 
 /** Set to 0 to prevent freeing the oldest datagram when the reassembly buffer is
  * full (IP_REASS_MAX_PBUFS pbufs are enqueued). The code gets a little smaller.
@@ -78,9 +71,9 @@
 
 #define IP_REASS_FLAG_LASTFRAG 0x01
 
-#define IP_REASS_VALIDATE_TELEGRAM_FINISHED  1
-#define IP_REASS_VALIDATE_PBUF_QUEUED        0
-#define IP_REASS_VALIDATE_PBUF_DROPPED       -1
+#ifndef IP_REASS_MAX_POOL_PBUFS
+#define IP_REASS_MAX_POOL_PBUFS IP_REASS_MAX_PBUFS
+#endif
 
 /** This is a helper struct which holds the starting
  * offset and the ending offset of this fragment to
@@ -113,11 +106,11 @@ PACK_STRUCT_END
 
 /* global variables */
 static struct ip_reassdata *reassdatagrams;
-static u16_t ip_reass_pbufcount;
+static u16_t ip_reass_pbufcount, ip_reass_pool_count;
 
 /* function prototypes */
 static void ip_reass_dequeue_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev);
-static int ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev, int send_icmp);
+static void ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev, int send_icmp);
 
 /**
  * Reassembly timer base function
@@ -177,13 +170,10 @@ ip4_reass_cleanup_netif(struct netif *inp)
  * @param ipr datagram to free
  * @param prev the previous datagram in the linked list
  * @param send_icmp whether to report age/resource eviction with ICMP
- * @return the number of pbufs freed
  */
-static int
+static void
 ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev, int send_icmp)
 {
-  u16_t pbufs_freed = 0;
-  u16_t clen;
   struct pbuf *p;
   struct ip_reass_helper *iprh;
 
@@ -204,9 +194,6 @@ ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *p
       /* Then, copy the original header into it. */
       SMEMCPY(p->payload, &ipr->iphdr, IP_HLEN);
       icmp_time_exceeded(p, ICMP_TE_FRAG);
-      clen = pbuf_clen(p);
-      LWIP_ASSERT("pbufs_freed + clen <= 0xffff", pbufs_freed + clen <= 0xffff);
-      pbufs_freed = (u16_t)(pbufs_freed + clen);
       pbuf_free(p);
     }
   }
@@ -223,93 +210,49 @@ ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *p
     pcur = p;
     /* get the next pointer before freeing */
     p = iprh->next_pbuf;
-    clen = pbuf_clen(pcur);
-    LWIP_ASSERT("pbufs_freed + clen <= 0xffff", pbufs_freed + clen <= 0xffff);
-    pbufs_freed = (u16_t)(pbufs_freed + clen);
     pbuf_free(pcur);
   }
   /* Then, unchain the struct ip_reassdata from the list and free it. */
   ip_reass_dequeue_datagram(ipr, prev);
-  LWIP_ASSERT("ip_reass_pbufcount >= pbufs_freed", ip_reass_pbufcount >= pbufs_freed);
-  ip_reass_pbufcount = (u16_t)(ip_reass_pbufcount - pbufs_freed);
-
-  return pbufs_freed;
 }
 
 #if IP_REASS_FREE_OLDEST
-/**
- * Free the oldest datagram to make room for enqueueing new fragments.
- * The datagram 'fraghdr' belongs to is not freed!
- *
- * @param fraghdr IP header of the current fragment
- * @param pbufs_needed number of pbufs needed to enqueue
- *        (used for freeing other datagrams if not enough space)
- * @return the number of pbufs freed
- */
+/* Evict an older incomplete datagram without touching the one being extended. */
 static int
-ip_reass_remove_oldest_datagram(struct ip_hdr *fraghdr, struct netif *inp, int pbufs_needed)
+ip_reass_remove_oldest_datagram(struct ip_hdr *fraghdr, struct netif *inp, int need_pool)
 {
-  /* @todo Can't we simply remove the last datagram in the
-   *       linked list behind reassdatagrams?
-   */
-  struct ip_reassdata *r, *oldest, *prev, *oldest_prev;
-  int pbufs_freed = 0, pbufs_freed_current;
-  int other_datagrams;
-
-  /* Free datagrams until being allowed to enqueue 'pbufs_needed' pbufs,
-   * but don't free the datagram that 'fraghdr' belongs to! */
-  do {
-    oldest = NULL;
-    prev = NULL;
-    oldest_prev = NULL;
-    other_datagrams = 0;
-    r = reassdatagrams;
-    while (r != NULL) {
-      if (!IP_REASS_KEY_MATCH(r, fraghdr, inp)) {
-        /* Not the same datagram as fraghdr */
-        other_datagrams++;
-        if (oldest == NULL) {
-          oldest = r;
-          oldest_prev = prev;
-        } else if (r->timer <= oldest->timer) {
-          /* older than the previous oldest */
-          oldest = r;
-          oldest_prev = prev;
-        }
-      }
-      if (r->next != NULL) {
-        prev = r;
-      }
-      r = r->next;
+  struct ip_reassdata *oldest = NULL, *oldest_prev = NULL, *prev = NULL;
+  struct ip_reassdata *r;
+  for (r = reassdatagrams; r != NULL; prev = r, r = r->next) {
+    if ((!need_pool || r->pool_pbufs) && !IP_REASS_KEY_MATCH(r, fraghdr, inp) &&
+        (oldest == NULL || r->timer <= oldest->timer)) {
+      oldest = r;
+      oldest_prev = prev;
     }
-    if (oldest != NULL) {
-      pbufs_freed_current = ip_reass_free_complete_datagram(oldest, oldest_prev, 1);
-      pbufs_freed += pbufs_freed_current;
-    }
-  } while ((pbufs_freed < pbufs_needed) && (other_datagrams > 1));
-  return pbufs_freed;
+  }
+  if (oldest == NULL) {
+    return 0;
+  }
+  ip_reass_free_complete_datagram(oldest, oldest_prev, 1);
+  return 1;
 }
 #endif /* IP_REASS_FREE_OLDEST */
 
 /**
  * Enqueues a new fragment into the fragment queue
  * @param fraghdr points to the new fragments IP hdr
- * @param clen number of pbufs needed to enqueue (used for freeing other datagrams if not enough space)
  * @return A pointer to the queue location into which the fragment was enqueued
  */
 static struct ip_reassdata *
-ip_reass_enqueue_new_datagram(struct ip_hdr *fraghdr, struct netif *inp, int clen)
+ip_reass_enqueue_new_datagram(struct ip_hdr *fraghdr, struct netif *inp)
 {
   struct ip_reassdata *ipr;
-#if ! IP_REASS_FREE_OLDEST
-  LWIP_UNUSED_ARG(clen);
-#endif
 
   /* No matching previous fragment found, allocate a new reassdata struct */
   ipr = (struct ip_reassdata *)memp_malloc(MEMP_REASSDATA);
   if (ipr == NULL) {
 #if IP_REASS_FREE_OLDEST
-    if (ip_reass_remove_oldest_datagram(fraghdr, inp, clen) >= clen) {
+    if (ip_reass_remove_oldest_datagram(fraghdr, inp, 0)) {
       ipr = (struct ip_reassdata *)memp_malloc(MEMP_REASSDATA);
     }
     if (ipr == NULL)
@@ -350,407 +293,213 @@ ip_reass_dequeue_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev)
     prev->next = ipr->next;
   }
 
+  ip_reass_pbufcount -= ipr->pbufs;
+  ip_reass_pool_count -= ipr->pool_pbufs;
   /* now we can free the ip_reassdata struct */
   memp_free(MEMP_REASSDATA, ipr);
 }
 
-/**
- * Chain a new pbuf into the pbuf list that composes the datagram.  The pbuf list
- * will grow over time as  new pbufs are rx.
- * Also checks that the datagram passes basic continuity checks (if the last
- * fragment was received at least once).
- * @param ipr points to the reassembly state
- * @param new_p points to the pbuf for the current fragment
- * @param is_last is 1 if this pbuf has MF==0 (ipr->flags not updated yet)
- * @return see IP_REASS_VALIDATE_* defines
- */
+/* Append in-order arrivals directly. For a late fragment the sorted list
+ * still provides neighboring extents and detects duplicates and overlaps. */
 static int
-ip_reass_chain_frag_into_datagram_and_validate(struct ip_reassdata *ipr, struct pbuf *new_p, int is_last)
+ip_reass_position(struct ip_reassdata *ipr, u16_t offset, u16_t end,
+                  struct pbuf **previous, struct pbuf **next)
 {
-  struct ip_reass_helper *iprh, *iprh_tmp, *iprh_prev = NULL;
+  u16_t covered = offset;
+  int overlapping = 0;
   struct pbuf *q;
-  u16_t offset, len;
-  u8_t hlen;
-  struct ip_hdr *fraghdr;
-  int valid = 1;
 
-  /* Extract length and fragment offset from current fragment */
-  fraghdr = (struct ip_hdr *)new_p->payload;
-  len = lwip_ntohs(IPH_LEN(fraghdr));
-  hlen = IPH_HL_BYTES(fraghdr);
-  if (hlen > len) {
-    /* invalid datagram */
-    return IP_REASS_VALIDATE_PBUF_DROPPED;
+  if (offset >= ipr->datagram_len) {
+    *previous = ipr->tail;
+    return 1;
   }
-  len = (u16_t)(len - hlen);
-  offset = IPH_OFFSET_BYTES(fraghdr);
-
-  /* overwrite the fragment's ip header from the pbuf with our helper struct,
-   * and setup the embedded helper structure. */
-  /* make sure the struct ip_reass_helper fits into the IP header */
-  LWIP_ASSERT("sizeof(struct ip_reass_helper) <= IP_HLEN",
-              sizeof(struct ip_reass_helper) <= IP_HLEN);
-  iprh = (struct ip_reass_helper *)new_p->payload;
-  iprh->next_pbuf = NULL;
-  iprh->start = offset;
-  iprh->end = (u16_t)(offset + len);
-  if (iprh->end < offset) {
-    /* u16_t overflow, cannot handle this */
-    return IP_REASS_VALIDATE_PBUF_DROPPED;
-  }
-
-  /* Iterate through until we either get to the end of the list (append),
-   * or we find one with a larger offset (insert). */
   for (q = ipr->p; q != NULL;) {
-    iprh_tmp = (struct ip_reass_helper *)q->payload;
-    if (iprh->start < iprh_tmp->start) {
-      /* the new pbuf should be inserted before this */
-      iprh->next_pbuf = q;
-      if (iprh_prev != NULL) {
-        /* not the fragment with the lowest offset */
-#if IP_REASS_CHECK_OVERLAP
-        if ((iprh->start < iprh_prev->end) || (iprh->end > iprh_tmp->start)) {
-          /* fragment overlaps with previous or following, throw away */
-          return IP_REASS_VALIDATE_PBUF_DROPPED;
-        }
-#endif /* IP_REASS_CHECK_OVERLAP */
-        iprh_prev->next_pbuf = new_p;
-        if (iprh_prev->end != iprh->start) {
-          /* There is a fragment missing between the current
-           * and the previous fragment */
-          valid = 0;
-        }
-      } else {
-#if IP_REASS_CHECK_OVERLAP
-        if (iprh->end > iprh_tmp->start) {
-          /* fragment overlaps with following, throw away */
-          return IP_REASS_VALIDATE_PBUF_DROPPED;
-        }
-#endif /* IP_REASS_CHECK_OVERLAP */
-        /* fragment with the lowest offset */
-        ipr->p = new_p;
-      }
+    struct ip_reass_helper *queued = (struct ip_reass_helper *)q->payload;
+    if (queued->end <= offset) {
+      *previous = q;
+    } else if (queued->start >= end) {
+      *next = q;
       break;
-    } else if (iprh->start == iprh_tmp->start) {
-      /* received the same datagram twice: no need to keep the datagram */
-      return IP_REASS_VALIDATE_PBUF_DROPPED;
-#if IP_REASS_CHECK_OVERLAP
-    } else if (iprh->start < iprh_tmp->end) {
-      /* overlap: no need to keep the new datagram */
-      return IP_REASS_VALIDATE_PBUF_DROPPED;
-#endif /* IP_REASS_CHECK_OVERLAP */
     } else {
-      /* Check if the fragments received so far have no holes. */
-      if (iprh_prev != NULL) {
-        if (iprh_prev->end != iprh_tmp->start) {
-          /* There is a fragment missing between the current
-           * and the previous fragment */
-          valid = 0;
+      overlapping = 1;
+      if (queued->start <= covered) {
+        covered = queued->end;
+        if (covered >= end) {
+          return 0;
         }
       }
     }
-    q = iprh_tmp->next_pbuf;
-    iprh_prev = iprh_tmp;
+    q = queued->next_pbuf;
   }
-
-  /* If q is NULL, then we made it to the end of the list. Determine what to do now */
-  if (q == NULL) {
-    if (iprh_prev != NULL) {
-      /* this is (for now), the fragment with the highest offset:
-       * chain it to the last fragment */
-#if IP_REASS_CHECK_OVERLAP
-      LWIP_ASSERT("check fragments don't overlap", iprh_prev->end <= iprh->start);
-#endif /* IP_REASS_CHECK_OVERLAP */
-      iprh_prev->next_pbuf = new_p;
-      if (iprh_prev->end != iprh->start) {
-        valid = 0;
-      }
-    } else {
-#if IP_REASS_CHECK_OVERLAP
-      LWIP_ASSERT("no previous fragment, this must be the first fragment!",
-                  ipr->p == NULL);
-#endif /* IP_REASS_CHECK_OVERLAP */
-      /* this is the first fragment we ever received for this ip datagram */
-      ipr->p = new_p;
-    }
-  }
-
-  /* At this point, the validation part begins: */
-  /* If we already received the last fragment */
-  if (is_last || ((ipr->flags & IP_REASS_FLAG_LASTFRAG) != 0)) {
-    /* and had no holes so far */
-    if (valid) {
-      /* then check if the rest of the fragments is here */
-      /* Check if the queue starts with the first datagram */
-      if ((ipr->p == NULL) || (((struct ip_reass_helper *)ipr->p->payload)->start != 0)) {
-        valid = 0;
-      } else {
-        /* and check that there are no holes after this datagram */
-        iprh_prev = iprh;
-        q = iprh->next_pbuf;
-        while (q != NULL) {
-          iprh = (struct ip_reass_helper *)q->payload;
-          if (iprh_prev->end != iprh->start) {
-            valid = 0;
-            break;
-          }
-          iprh_prev = iprh;
-          q = iprh->next_pbuf;
-        }
-        /* if still valid, all fragments are received
-         * (because to the MF==0 already arrived */
-        if (valid) {
-          LWIP_ASSERT("sanity check", ipr->p != NULL);
-          LWIP_ASSERT("sanity check",
-                      ((struct ip_reass_helper *)ipr->p->payload) != iprh);
-          LWIP_ASSERT("validate_datagram:next_pbuf!=NULL",
-                      iprh->next_pbuf == NULL);
-        }
-      }
-    }
-    /* If valid is 0 here, there are some fragments missing in the middle
-     * (since MF == 0 has already arrived). Such datagrams simply time out if
-     * no more fragments are received... */
-    return valid ? IP_REASS_VALIDATE_TELEGRAM_FINISHED : IP_REASS_VALIDATE_PBUF_QUEUED;
-  }
-  /* If we come here, not all fragments were received, yet! */
-  return IP_REASS_VALIDATE_PBUF_QUEUED; /* not yet valid! */
+  return overlapping ? -1 : 1;
 }
 
-/**
- * Reassembles incoming IP fragments into an IP datagram.
- *
- * @param p points to a pbuf chain of the fragment
- * @param inp interface that received the fragment (borrowed until cleanup)
- * @return NULL if reassembly is incomplete, ? otherwise
- */
+/* Join the fragment chains in order. Each buffer's remaining length is
+ * adjusted once using the final extent of the datagram. */
+static struct pbuf *
+ip_reass_join(struct ip_reassdata *ipr, struct netif *inp)
+{
+  struct pbuf *head = ipr->p, *fragment = head, *tail = NULL;
+  LWIP_UNUSED_ARG(inp);
+  while (fragment != NULL) {
+    struct ip_reass_helper *range = (struct ip_reass_helper *)fragment->payload;
+    struct pbuf *next = range->next_pbuf;
+    u16_t remaining = (u16_t)(ipr->datagram_len - range->end);
+    struct pbuf *part;
+
+    if (tail != NULL) {
+      pbuf_remove_header(fragment, IP_HLEN);
+      tail->next = fragment;
+    }
+    for (part = fragment; part != NULL; part = part->next) {
+      part->tot_len = (u16_t)(part->tot_len + remaining);
+      tail = part;
+    }
+    fragment = next;
+  }
+
+  struct ip_hdr *header = (struct ip_hdr *)head->payload;
+  SMEMCPY(header, &ipr->iphdr, IP_HLEN);
+  IPH_LEN_SET(header, lwip_htons(head->tot_len));
+  IPH_OFFSET_SET(header, 0);
+  IPH_CHKSUM_SET(header, 0);
+#if CHECKSUM_GEN_IP
+  IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_GEN_IP) {
+    IPH_CHKSUM_SET(header, inet_chksum(header, IP_HLEN));
+  }
+#endif
+  return head;
+}
+
 struct pbuf *
 ip4_reass(struct pbuf *p, struct netif *inp)
 {
-  struct pbuf *r;
-  struct ip_hdr *fraghdr;
+  struct ip_hdr *fraghdr = (struct ip_hdr *)p->payload;
   struct ip_reassdata *ipr;
-  struct ip_reass_helper *iprh;
-  u16_t offset, len, clen, end;
-  u8_t hlen;
-  int valid;
-  int is_last;
+  struct pbuf *previous = NULL, *next = NULL, *part;
+  u16_t count = 0, pool_count = 0;
+  u16_t length = lwip_ntohs(IPH_LEN(fraghdr));
+  u16_t offset = IPH_OFFSET_BYTES(fraghdr);
+  int is_last = (IPH_OFFSET(fraghdr) & PP_NTOHS(IP_MF)) == 0;
+  struct ip_reass_helper *fragment;
 
   IPFRAG_STATS_INC(ip_frag.recv);
   MIB2_STATS_INC(mib2.ipreasmreqds);
-
-  fraghdr = (struct ip_hdr *)p->payload;
-
-  if (IPH_HL_BYTES(fraghdr) != IP_HLEN) {
-    LWIP_DEBUGF(IP_REASS_DEBUG, ("ip4_reass: IP options currently not supported!\n"));
-    IPFRAG_STATS_INC(ip_frag.err);
-    goto nullreturn;
+  if (IPH_HL_BYTES(fraghdr) != IP_HLEN || length <= IP_HLEN || length != p->tot_len) {
+    goto drop;
   }
-
-  offset = IPH_OFFSET_BYTES(fraghdr);
-  len = lwip_ntohs(IPH_LEN(fraghdr));
-  hlen = IPH_HL_BYTES(fraghdr);
-  if (hlen > len) {
-    /* invalid datagram */
-    goto nullreturn;
+  length -= IP_HLEN;
+  if ((u32_t)offset + length > UINT16_MAX - IP_HLEN || (!is_last && (length & 7))) {
+    goto drop;
   }
-  len = (u16_t)(len - hlen);
+  u16_t end = (u16_t)(offset + length);
 
-  /* Look for the datagram the fragment belongs to in the current datagram queue,
-   * remembering the previous in the queue for later dequeueing. */
   for (ipr = reassdatagrams; ipr != NULL; ipr = ipr->next) {
-    /* Check if the incoming fragment matches the one currently present
-       in the reassembly buffer. If so, we proceed with copying the
-       fragment into the buffer. */
     if (IP_REASS_KEY_MATCH(ipr, fraghdr, inp)) {
-      LWIP_DEBUGF(IP_REASS_DEBUG, ("ip4_reass: matching previous fragment ID=%"X16_F"\n",
-                                   lwip_ntohs(IPH_ID(fraghdr))));
       IPFRAG_STATS_INC(ip_frag.cachehit);
       break;
     }
   }
 
-  is_last = (IPH_OFFSET(fraghdr) & PP_NTOHS(IP_MF)) == 0;
-  end = (u16_t)(offset + len);
-  if ((end < offset) || (end > (0xFFFF - IP_HLEN))) {
-    goto nullreturn;
-  }
   if (ipr != NULL) {
-    struct pbuf *q;
-    u16_t covered = offset;
-#if IP_REASS_CHECK_OVERLAP
-    int overlapping = 0;
-#endif
-    /* 最终边界与重叠先验证，池满也不能留下已损坏的重组对象。 */
     if (((ipr->flags & IP_REASS_FLAG_LASTFRAG) &&
-         ((end > ipr->datagram_len) || (is_last && end != ipr->datagram_len))) ||
+         (end > ipr->datagram_len || (is_last && end != ipr->datagram_len))) ||
         (is_last && end < ipr->datagram_len)) {
       goto discard_datagram;
     }
-    for (q = ipr->p; q != NULL;) {
-      struct ip_reass_helper *queued = (struct ip_reass_helper *)q->payload;
-      if (offset < queued->end && end > queued->start) {
-#if IP_REASS_CHECK_OVERLAP
-        overlapping = 1;
-#endif
-        if (queued->start <= covered) {
-          covered = queued->end;
-          if (covered >= end) {
-            /* 连续已覆盖范围视为重复，不驱逐无关报文；final仍约束后续边界。 */
-            if (is_last) {
-              ipr->datagram_len = end;
-              ipr->flags |= IP_REASS_FLAG_LASTFRAG;
-            }
-            goto nullreturn;
-          }
-        }
-      }
-      q = queued->next_pbuf;
-    }
-#if IP_REASS_CHECK_OVERLAP
-    if (overlapping) {
+    int position = ip_reass_position(ipr, offset, end, &previous, &next);
+    if (position < 0) {
       goto discard_datagram;
     }
-#endif
+    if (position == 0) {
+      /* An already covered final fragment still defines the final extent. */
+      if (is_last) {
+        ipr->datagram_len = end;
+        ipr->flags |= IP_REASS_FLAG_LASTFRAG;
+      }
+      goto drop;
+    }
   }
 
-  /* Check the resource bound only for a new fragment that can be queued. */
-  clen = pbuf_clen(p);
-  if ((ip_reass_pbufcount + clen) > IP_REASS_MAX_PBUFS) {
+  for (part = p; part != NULL; part = part->next) {
+    count++;
+    pool_count += pbuf_match_allocsrc(part, PBUF_POOL);
+  }
+  /* Heap-backed fragments can grow without consuming the whole RX pool. */
+  if (count + (ipr ? ipr->pbufs : 0) > IP_REASS_MAX_PBUFS ||
+      pool_count + (ipr ? ipr->pool_pbufs : 0) > IP_REASS_MAX_POOL_PBUFS) {
+    goto no_space;
+  }
+  while (ip_reass_pbufcount + count > IP_REASS_MAX_PBUFS ||
+         ip_reass_pool_count + pool_count > IP_REASS_MAX_POOL_PBUFS) {
 #if IP_REASS_FREE_OLDEST
-    if (!ip_reass_remove_oldest_datagram(fraghdr, inp, clen) ||
-        ((ip_reass_pbufcount + clen) > IP_REASS_MAX_PBUFS))
-#endif /* IP_REASS_FREE_OLDEST */
-    {
-      IPFRAG_STATS_INC(ip_frag.memerr);
-      goto nullreturn;
+    if (ip_reass_remove_oldest_datagram(fraghdr, inp,
+        ip_reass_pool_count + pool_count > IP_REASS_MAX_POOL_PBUFS)) {
+      continue;
     }
+#endif
+    goto no_space;
   }
 
   if (ipr == NULL) {
-    /* Enqueue a new datagram into the datagram queue */
-    ipr = ip_reass_enqueue_new_datagram(fraghdr, inp, clen);
-    /* Bail if unable to enqueue */
+    ipr = ip_reass_enqueue_new_datagram(fraghdr, inp);
     if (ipr == NULL) {
-      goto nullreturn;
+      goto drop;
     }
+  } else if (offset == 0) {
+    SMEMCPY(&ipr->iphdr, fraghdr, IP_HLEN);
+  }
+
+  fragment = (struct ip_reass_helper *)p->payload;
+  fragment->start = offset;
+  fragment->end = end;
+  fragment->next_pbuf = next;
+  if (previous != NULL) {
+    ((struct ip_reass_helper *)previous->payload)->next_pbuf = p;
   } else {
-    if (((lwip_ntohs(IPH_OFFSET(fraghdr)) & IP_OFFMASK) == 0) &&
-        ((lwip_ntohs(IPH_OFFSET(&ipr->iphdr)) & IP_OFFMASK) != 0)) {
-      /* ipr->iphdr is not the header from the first fragment, but fraghdr is
-       * -> copy fraghdr into ipr->iphdr since we want to have the header
-       * of the first fragment (for ICMP time exceeded and later, for copying
-       * all options, if supported)*/
-      SMEMCPY(&ipr->iphdr, fraghdr, IP_HLEN);
-    }
+    ipr->p = p;
   }
-
-  /* At this point, we have either created a new entry or pointing
-   * to an existing one */
-
-  /* find the right place to insert this pbuf */
-  valid = ip_reass_chain_frag_into_datagram_and_validate(ipr, p, is_last);
-  if (valid == IP_REASS_VALIDATE_PBUF_DROPPED) {
-    goto nullreturn_ipr;
+  if (next == NULL) {
+    ipr->tail = p;
   }
-  /* if we come here, the pbuf has been enqueued */
-
-  /* Track the current number of pbufs current 'in-flight', in order to limit
-     the number of fragments that may be enqueued at any one time
-     (overflow checked by testing against IP_REASS_MAX_PBUFS) */
-  ip_reass_pbufcount = (u16_t)(ip_reass_pbufcount + clen);
+  ipr->pbufs += count;
+  ipr->pool_pbufs += pool_count;
+  ipr->received += length;
+  ip_reass_pbufcount += count;
+  ip_reass_pool_count += pool_count;
+  if (end > ipr->datagram_len) {
+    ipr->datagram_len = end;
+  }
   if (is_last) {
-    ipr->datagram_len = end;
     ipr->flags |= IP_REASS_FLAG_LASTFRAG;
-    LWIP_DEBUGF(IP_REASS_DEBUG,
-                ("ip4_reass: last fragment seen, total len %"S16_F"\n",
-                 ipr->datagram_len));
-  } else if (end > ipr->datagram_len) {
-    ipr->datagram_len = end;
   }
 
-  if (valid == IP_REASS_VALIDATE_TELEGRAM_FINISHED) {
-    struct ip_reassdata *ipr_prev;
-    /* the totally last fragment (flag more fragments = 0) was received at least
-     * once AND all fragments are received */
-    u16_t datagram_len = (u16_t)(ipr->datagram_len + IP_HLEN);
-
-    /* save the second pbuf before copying the header over the pointer */
-    r = ((struct ip_reass_helper *)ipr->p->payload)->next_pbuf;
-
-    /* copy the original ip header back to the first pbuf */
-    fraghdr = (struct ip_hdr *)(ipr->p->payload);
-    SMEMCPY(fraghdr, &ipr->iphdr, IP_HLEN);
-    IPH_LEN_SET(fraghdr, lwip_htons(datagram_len));
-    IPH_OFFSET_SET(fraghdr, 0);
-    IPH_CHKSUM_SET(fraghdr, 0);
-    /* @todo: do we need to set/calculate the correct checksum? */
-#if CHECKSUM_GEN_IP
-    IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_GEN_IP) {
-      IPH_CHKSUM_SET(fraghdr, inet_chksum(fraghdr, IP_HLEN));
+  /* Admitted ranges are disjoint and confined to the final extent. */
+  if ((ipr->flags & IP_REASS_FLAG_LASTFRAG) && ipr->received == ipr->datagram_len) {
+    struct ip_reassdata *prev = NULL, *entry;
+    p = ip_reass_join(ipr, inp);
+    for (entry = reassdatagrams; entry != ipr; entry = entry->next) {
+      prev = entry;
     }
-#endif /* CHECKSUM_GEN_IP */
-
-    p = ipr->p;
-
-    /* chain together the pbufs contained within the reass_data list. */
-    while (r != NULL) {
-      iprh = (struct ip_reass_helper *)r->payload;
-
-      /* hide the ip header for every succeeding fragment */
-      pbuf_remove_header(r, IP_HLEN);
-      pbuf_cat(p, r);
-      r = iprh->next_pbuf;
-    }
-
-    /* find the previous entry in the linked list */
-    if (ipr == reassdatagrams) {
-      ipr_prev = NULL;
-    } else {
-      for (ipr_prev = reassdatagrams; ipr_prev != NULL; ipr_prev = ipr_prev->next) {
-        if (ipr_prev->next == ipr) {
-          break;
-        }
-      }
-    }
-
-    /* release the sources allocate for the fragment queue entry */
-    ip_reass_dequeue_datagram(ipr, ipr_prev);
-
-    /* and adjust the number of pbufs currently queued for reassembly. */
-    clen = pbuf_clen(p);
-    LWIP_ASSERT("ip_reass_pbufcount >= clen", ip_reass_pbufcount >= clen);
-    ip_reass_pbufcount = (u16_t)(ip_reass_pbufcount - clen);
-
+    ip_reass_dequeue_datagram(ipr, prev);
     MIB2_STATS_INC(mib2.ipreasmoks);
-
-    /* Return the pbuf chain */
     return p;
   }
-  /* the datagram is not (yet?) reassembled completely */
-  LWIP_DEBUGF(IP_REASS_DEBUG, ("ip_reass_pbufcount: %d out\n", ip_reass_pbufcount));
   return NULL;
 
 discard_datagram:
   {
-    struct ip_reassdata *prev = NULL, *r;
-    for (r = reassdatagrams; r != ipr; r = r->next) {
-      prev = r;
+    struct ip_reassdata *prev = NULL, *entry;
+    for (entry = reassdatagrams; entry != ipr; entry = entry->next) {
+      prev = entry;
     }
     ip_reass_free_complete_datagram(ipr, prev, 0);
-    goto nullreturn;
+    goto drop;
   }
 
-nullreturn_ipr:
-  LWIP_ASSERT("ipr != NULL", ipr != NULL);
-  if (ipr->p == NULL) {
-    /* dropped pbuf after creating a new datagram entry: remove the entry, too */
-    LWIP_ASSERT("not firstalthough just enqueued", ipr == reassdatagrams);
-    ip_reass_dequeue_datagram(ipr, NULL);
-  }
-
-nullreturn:
-  LWIP_DEBUGF(IP_REASS_DEBUG, ("ip4_reass: nullreturn\n"));
+no_space:
+  IPFRAG_STATS_INC(ip_frag.memerr);
+drop:
   IPFRAG_STATS_INC(ip_frag.drop);
   pbuf_free(p);
   return NULL;

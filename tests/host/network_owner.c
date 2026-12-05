@@ -6403,6 +6403,93 @@ static void raw_drain(struct kernel_socket *socket)
         kernel_socket_finish_read(&read,0);CHECK(pin==(void *)socket);
     }
 }
+static void veth_ipv4_fragments(void)
+{
+    kernel_socket_network_initialize();
+    struct veth_end *left, *right;
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    CHECK(!reserve_end(&test_heap,&left) && !reserve_end(&test_heap,&right));
+    left->peer=right;
+    right->peer=left;
+    const unsigned char left_mac[6]={2,0,0,0,0,1}, right_mac[6]={2,0,0,0,0,2};
+    memcpy(left->mac,left_mac,6);
+    memcpy(right->mac,right_mac,6);
+    CHECK(attach_veth(left,0) && attach_veth(right,0));
+
+    ip4_addr_t source, destination, mask, gateway;
+    IP4_ADDR(&source,10,90,0,1);
+    IP4_ADDR(&destination,10,90,0,2);
+    IP4_ADDR(&mask,255,255,255,0);
+    ip4_addr_set_zero(&gateway);
+    netif_set_addr(&left->interface,&source,&mask,&gateway);
+    netif_set_addr(&right->interface,&destination,&mask,&gateway);
+    left->interface.mtu=right->interface.mtu=552;
+    netif_set_up(&left->interface);
+    netif_set_up(&right->interface);
+    kernel_veth_carrier_changed(&left->interface);
+    kernel_veth_poll(16);
+    etharp_cleanup_netif(&left->interface);
+    etharp_cleanup_netif(&right->interface);
+    kernel_socket_protocol_leave(&scope);
+
+    struct kernel_socket *raw=NULL;
+    struct kernel_socket_address local={.family=KERNEL_SOCKET_AF_INET,.bytes={10,90,0,1}};
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_RAW,1,&raw));
+    CHECK(!kernel_socket_bind(raw,&local));
+
+    kernel_socket_protocol_enter(&scope);
+    struct pbuf *request=pbuf_alloc(PBUF_IP,65515,PBUF_RAM);
+    CHECK(request);
+    unsigned char *data=request->payload;
+    memset(data,0,8);
+    data[0]=8;
+    for (unsigned i=8;i<request->len;i++) data[i]=(unsigned char)i;
+    uint16_t checksum=inet_chksum(data,request->len);
+    memcpy(data+2,&checksum,2);
+    CHECK(!ip4_output_if(request,&source,&destination,64,0,IP_PROTO_ICMP,&left->interface));
+    pbuf_free(request);
+    CHECK(MEMP_STATS_GET(used,MEMP_ARP_QUEUE)==125);
+    for (unsigned i=0;i<32 && kernel_veth_pending();i++) kernel_veth_poll(16);
+    CHECK(!kernel_veth_pending());
+    CHECK(!MEMP_STATS_GET(used,MEMP_ARP_QUEUE) && !MEMP_STATS_GET(used,MEMP_REASSDATA));
+    CHECK(raw->rx_bytes==65535 && raw->packets_head==raw->packets_tail);
+    struct pbuf *reply=raw->packets_head->payload;
+    CHECK(reply->tot_len==65535 && pbuf_get_at(reply,20)==0);
+    CHECK(!pbuf_remove_header(reply,20));
+    CHECK(!inet_chksum_pbuf(reply));
+    CHECK(!pbuf_add_header(reply,20));
+    CHECK(pbuf_get_at(reply,65534)==(unsigned char)(65514));
+
+    /* A failed ring growth preserves the occupied inline slots. */
+    netif_set_down(&left->interface);
+    kernel_veth_carrier_changed(&left->interface);
+    CHECK(left->frames==left->inline_frames && right->frames==right->inline_frames);
+    netif_set_up(&left->interface);
+    kernel_veth_carrier_changed(&left->interface);
+    kernel_veth_poll(16);
+    unsigned char frame[15]={2,0,0,0,0,2,2,0,0,0,0,1,0x88,0xb5,0};
+    for (unsigned i=0;i<VETH_INLINE_QUEUE;i++) {
+        frame[14]=(unsigned char)i;
+        CHECK(!kernel_veth_raw_frame(&left->interface,frame,sizeof(frame)));
+    }
+    heap_fail_after=1;
+    CHECK(kernel_veth_raw_frame(&left->interface,frame,sizeof(frame))==-KERNEL_EAGAIN);
+    CHECK(!heap_fail_after && right->count==VETH_INLINE_QUEUE);
+    CHECK(right->frames==right->inline_frames);
+    CHECK(!kernel_veth_raw_frame(&left->interface,frame,sizeof(frame)));
+    CHECK(right->count==VETH_INLINE_QUEUE+1U);
+    for (unsigned i=0;i<VETH_INLINE_QUEUE;i++)
+        CHECK(pbuf_get_at(right->frames[i],14)==i);
+    remove_pair(left);
+    kernel_socket_protocol_leave(&scope);
+
+    raw_drain(raw);
+    kernel_socket_destroy(raw);
+    CHECK(!heap_live && !lwip_stats.mem.used && !kernel_veth_pending());
+    puts("PASS cold-neighbor 125-fragment echo, veth ring pressure and teardown");
+}
+
 static void raw_icmp_owner(void)
 {
     kernel_socket_network_initialize();
@@ -7945,6 +8032,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "packet-ring")) packet_ring_contract();
     else if (!strcmp(argv[1], "async-events")) async_events();
     else if (!strcmp(argv[1], "unix-seq-records")) unix_seqpacket_records();
+    else if (!strcmp(argv[1], "veth-ipv4-fragments")) veth_ipv4_fragments();
     else if (!strcmp(argv[1], "ipv4-route")) ipv4_route_output();
     else if (!strcmp(argv[1], "internet-checksum")) internet_checksum();
     else if (!strcmp(argv[1], "tcp-close-capacity-retry")) {

@@ -56,10 +56,15 @@
 #define MEMP_NUM_IGMP_GROUP 0
 #define BOAROS_LWIP_IGMP_GROUP_LIMIT 8192U
 #define LWIP_ARP 1
+/* Keep a full-size IPv4 datagram fragmented at MTU 552 during resolution. */
+#define ARP_QUEUEING 1
+#define ARP_QUEUE_LEN 192
+#define MEMP_NUM_ARP_QUEUE 384
 #define LWIP_ETHERNET 1
 #define LWIP_SUPPORT_CUSTOM_PBUF 1
 #define IP_REASSEMBLY 1
-#define IP_REASS_MAX_PBUFS 48
+#define IP_REASS_MAX_PBUFS 256
+#define IP_REASS_MAX_POOL_PBUFS (PBUF_POOL_SIZE * 3 / 4)
 #define MEMP_NUM_REASSDATA 8
 #define IP_FRAG 1
 #define BOAROS_LWIP_LINUX_LOOPBACK 1
