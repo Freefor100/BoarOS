@@ -18,7 +18,7 @@ enum {
     RD_CTLR = 0, RD_TYPER = 8, RD_PROPBASER = 0x70, RD_PENDBASER = 0x78,
     RD_LPIS = 1, RD_RWP = 1U << 3,
     LPI_ID_BITS = 14, LPI_GROUP1 = 0x82, LPI_ENABLE = 1,
-    PCI_REQUESTERS = 256, ITS_VECTORS = 64, ITT_SLOT_BYTES = 256,
+    PCI_REQUESTERS = 256, ITS_VECTORS = 64, ITT_SLOT_BYTES = 256, ITS_EVENTS = 2,
     PENDING_ORDER = 4, ITT_ORDER = 2, COMMAND_BYTES = 32,
 };
 
@@ -35,19 +35,23 @@ static struct its_state {
     volatile uint8_t *registers;
     uint64_t physical, frequency;
     uint64_t command_page, device_page, collection_page, itt_pages, property_pages;
-    uint64_t used;
+    uint64_t used_routes, used_tables;
     unsigned writer, next_cpu;
     unsigned device_baser, collection_baser;
     struct its_collection {
         volatile uint8_t *registers;
         uint64_t pending, target, interrupts;
-    } __attribute__((aligned(64))) collections[BOAROS_MAX_CPUS];
+    } collections[BOAROS_MAX_CPUS];
+    struct its_device {
+        uint8_t events, table_slot, cpu;
+    } devices[PCI_REQUESTERS];
     struct its_route {
         void (*handler)(void *);
         void *owner;
+        uint64_t interrupts;
         uint16_t requester;
-        unsigned cpu;
-    } routes[ITS_VECTORS];
+        uint8_t cpu, event;
+    } __attribute__((aligned(64))) routes[ITS_VECTORS];
 } its;
 
 struct its_command { uint64_t word[4]; };
@@ -215,78 +219,108 @@ void aarch64_its_configure(const struct dtb_boot_info *info, struct physical_pag
     its.next_cpu = kernel_cpu_get_boot_count() > 1 ? 1 : 0;
 }
 
-uint32_t aarch64_its_map(void *context, uint16_t requester, void (*handler)(void *), void *owner,
-    uint64_t *address, uint32_t *data)
+uint32_t aarch64_its_map(void *context, uint16_t requester, unsigned event, bool boot_cpu,
+    void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
 {
     (void)context;
-    if (!its.registers || requester >= PCI_REQUESTERS || !handler || !owner ||
-        its.used == UINT64_MAX) return 0;
-    for (uint64_t bits = its.used; bits; bits &= bits - 1)
-        if (its.routes[__builtin_ctzll(bits)].requester == requester) return 0;
+    if (!its.registers || requester >= PCI_REQUESTERS || event >= ITS_EVENTS ||
+        !handler || !owner || its.used_routes == UINT64_MAX) return 0;
+    struct its_device *device = &its.devices[requester];
+    if (device->events & (1U << event)) return 0;
 
-    unsigned cpu = its.next_cpu;
+    bool new_device = !device->events;
+    unsigned cpu = new_device ? (boot_cpu ? 0 : its.next_cpu) : device->cpu;
     if (!start_its() || !start_collection(cpu)) return 0;
-    unsigned slot = __builtin_ctzll(~its.used);
+    if (new_device) {
+        device->table_slot = __builtin_ctzll(~its.used_tables);
+        device->cpu = cpu;
+        its.used_tables |= UINT64_C(1) << device->table_slot;
+        if (!boot_cpu) its.next_cpu = (cpu + 1) % kernel_cpu_get_boot_count();
+    }
+    unsigned slot = __builtin_ctzll(~its.used_routes);
     struct its_route *route = &its.routes[slot];
     route->owner = owner;
+    route->interrupts = 0;
     route->requester = requester;
     route->cpu = cpu;
+    route->event = event;
     __atomic_store_n(&route->handler, handler, __ATOMIC_RELEASE);
 
     uint8_t *properties = aarch64_direct_pointer(its.property_pages);
     properties[slot] = LPI_GROUP1 | LPI_ENABLE;
-    uint64_t device = (uint64_t)requester << 32;
-    uint64_t table = its.itt_pages + slot * ITT_SLOT_BYTES;
+    uint64_t request_id = (uint64_t)requester << 32;
+    uint64_t table = its.itt_pages + device->table_slot * ITT_SLOT_BYTES;
     uint64_t target = its.collections[cpu].target;
     uint64_t irq = AARCH64_LPI_FIRST + slot;
     const struct its_command commands[] = {
-        /* Size zero is a two-entry translation table. The driver uses event zero. */
-        {{device | ITS_MAPD, 0, ITS_VALID | table}},
-        {{device | ITS_MAPTI, irq << 32, cpu}},
-        {{device | ITS_INV}},
+        /* Size zero is a two-entry event translation table. */
+        {{request_id | ITS_MAPD, 0, ITS_VALID | table}},
+        {{request_id | ITS_MAPTI, (irq << 32) | event, cpu}},
+        {{request_id | ITS_INV, event}},
         {{ITS_SYNC, 0, target}},
     };
-    send_commands(commands, sizeof(commands) / sizeof(commands[0]));
-    its.used |= UINT64_C(1) << slot;
-    its.next_cpu = (cpu + 1) % kernel_cpu_get_boot_count();
+    unsigned first = new_device ? 0 : 1;
+    send_commands(commands + first, sizeof(commands) / sizeof(commands[0]) - first);
+    its.used_routes |= UINT64_C(1) << slot;
+    device->events |= 1U << event;
     *address = its.physical + ITS_TRANSLATER;
-    *data = 0;
+    *data = event;
     return (uint32_t)irq;
+}
+
+static void log_route(const struct its_route *route)
+{
+    static const char hex[] = "0123456789abcdef";
+    char line[] = "AArch64 ITS BDF 0x0000 event=0 CPU 0 interrupts=0x0000000000000000\n";
+    for (unsigned i = 0; i < 4; ++i)
+        line[sizeof("AArch64 ITS BDF 0x000") - 1 - i] = hex[(route->requester >> (i * 4)) & 15U];
+    line[sizeof("AArch64 ITS BDF 0x0000 event=") - 1] = '0' + route->event;
+    line[sizeof("AArch64 ITS BDF 0x0000 event=0 CPU ") - 1] = '0' + route->cpu;
+    for (unsigned i = 0; i < 16; ++i)
+        line[sizeof(line) - 3 - i] = hex[(route->interrupts >> (i * 4)) & 15U];
+    aarch64_virt_puts(line);
 }
 
 void aarch64_its_unmap(void *context, uint32_t irq, void *owner)
 {
     (void)context;
     unsigned slot = irq - AARCH64_LPI_FIRST;
-    if (slot >= ITS_VECTORS || !(its.used & (UINT64_C(1) << slot))) __builtin_trap();
+    if (slot >= ITS_VECTORS || !(its.used_routes & (UINT64_C(1) << slot))) __builtin_trap();
     struct its_route *route = &its.routes[slot];
     if (route->owner != owner) __builtin_trap();
     KERNEL_IRQ_SCOPE(irq_guard);
-    uint64_t device = (uint64_t)route->requester << 32;
+    uint64_t request_id = (uint64_t)route->requester << 32;
+    struct its_device *device = &its.devices[route->requester];
+    device->events &= ~(1U << route->event);
     uint64_t target = its.collections[route->cpu].target;
     uint8_t *properties = aarch64_direct_pointer(its.property_pages);
     properties[slot] = LPI_GROUP1;
     const struct its_command commands[] = {
-        {{device | ITS_INV}},
-        {{device | ITS_DISCARD}},
+        {{request_id | ITS_INV, route->event}},
+        {{request_id | ITS_DISCARD, route->event}},
         {{ITS_SYNC, 0, target}},
-        {{device | ITS_MAPD}},
+        {{request_id | ITS_MAPD}},
     };
-    send_commands(commands, sizeof(commands) / sizeof(commands[0]));
+    send_commands(commands, sizeof(commands) / sizeof(commands[0]) - !!device->events);
     __atomic_store_n(&route->handler, NULL, __ATOMIC_RELEASE);
 #if BOAROS_MAX_CPUS > 1
     /* Any already-acknowledged interrupt on the target returns before its SGI. */
     aarch64_smp_sync_instruction_contexts(1U << route->cpu);
 #endif
+    if (route->interrupts) {
+        its.collections[route->cpu].interrupts += route->interrupts;
+        log_route(route);
+    }
     route->owner = NULL;
-    its.used &= ~(UINT64_C(1) << slot);
+    its.used_routes &= ~(UINT64_C(1) << slot);
+    if (!device->events) its.used_tables &= ~(UINT64_C(1) << device->table_slot);
 }
 
 int aarch64_its_handle(uint32_t irq)
 {
     unsigned slot = irq - AARCH64_LPI_FIRST;
     if (slot >= ITS_VECTORS) return 0;
-    const struct its_route *route = &its.routes[slot];
+    struct its_route *route = &its.routes[slot];
     void (*handler)(void *) = __atomic_load_n(&route->handler, __ATOMIC_ACQUIRE);
     if (!handler) return 0;
 #if BOAROS_MAX_CPUS > 1
@@ -295,20 +329,19 @@ int aarch64_its_handle(uint32_t irq)
     unsigned cpu = 0;
 #endif
     if (cpu != route->cpu) __builtin_trap();
-    uint64_t *count = &its.collections[cpu].interrupts;
-    __atomic_store_n(count, __atomic_load_n(count, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    route->interrupts++;
     handler(route->owner);
     return 1;
 }
 
 uint64_t aarch64_its_interrupts(unsigned cpu)
 {
-    return __atomic_load_n(&its.collections[cpu].interrupts, __ATOMIC_RELAXED);
+    return its.collections[cpu].interrupts;
 }
 
 int aarch64_its_stop(void)
 {
-    if (its.used) return 0;
+    if (its.used_routes || its.used_tables) return 0;
     if (!its.command_page) return 1;
     volatile uint32_t *control = reg32(its.registers, ITS_CTLR);
     *control = 0;

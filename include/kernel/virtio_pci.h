@@ -7,9 +7,13 @@ struct virtio_pci_transport {
     struct virtio_transport transport;
     struct pci_function function;
     struct pci_virtio_caps caps;
+    struct pci_msix msix;
     volatile unsigned char *common,*notify,*isr,*config;
     volatile uint16_t *queue_notify[VIRTIO_PCI_MAX_QUEUES];
-    uint32_t irq;
+    void (*handler)(void *);
+    void *irq_owner;
+    uint32_t irq, prepared_queues;
+    uint8_t config_pending;
 };
 /* Modern and transitional identities; modern capabilities are checked at init. */
 int virtio_pci_device_matches(struct pci_host *,uint16_t,uint32_t);

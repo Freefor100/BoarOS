@@ -1,5 +1,6 @@
 #include <arch/context.h>
 #include <arch/bus.h>
+#include <kernel/irq.h>
 #include <arch/timer.h>
 #include <kernel/virtio_net.h>
 #include <kernel/page.h>
@@ -964,13 +965,17 @@ int virtio_net_quiesce(struct virtio_net_device *d)
 {
     if (!d || !d->transport.context) return 0;
     report_failure(d);
-    KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-    d->stopping = 1;
-    if (reset_locked(d)) return -KERNEL_EIO;
-    if (d->irq_registered) {
-        d->transport.ops.unregister_irq(d->transport.context, d->irq_source, d);
+    KERNEL_IRQ_SCOPE(irq);
+    int unregister;
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
+        d->stopping = 1;
+        if (reset_locked(d)) return -KERNEL_EIO;
+        unregister = d->irq_registered;
         d->irq_registered = 0;
     }
+    /* A remote completion may already be waiting for the device state lock. */
+    if (unregister) d->transport.ops.unregister_irq(d->transport.context, d->irq_source, d);
     return 0;
 }
 int virtio_net_stop(struct virtio_net_device *d)

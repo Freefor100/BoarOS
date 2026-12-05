@@ -79,16 +79,20 @@ log = work / 'guest.log'
 harness.run_logged(command, log, timeout=45)
 output = log.read_text()
 root_success = (profile.root_success(output, 0) if profile else
-                aarch64_pci_root_success(output, args.cpus,
-                                         require_pin_irq=args.pci_root or args.msix_cpu is None))
+                aarch64_pci_root_success(output, args.cpus, require_pin_irq=args.msix_cpu is None))
 if ('NVME ALL PASS' not in output or not root_success
         or (args.uring and 'NVME URING PASS' not in output)):
     raise RuntimeError(f'incomplete NVMe test or root cleanup: {log}')
 
-its = {int(cpu): int(count, 16) for cpu, count in
-       re.findall(r'AArch64 ITS CPU (\d+) interrupts=(0x[0-9a-f]+)', output)}
-if args.msix_cpu is not None and (set(its) != {args.msix_cpu} or not its[args.msix_cpu]):
-    raise RuntimeError(f'expected NVMe ITS interrupts on CPU {args.msix_cpu}: {log}')
+its = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.findall(
+    r'AArch64 ITS BDF (0x[0-9a-f]+) event=(\d+) CPU (\d+) interrupts=(0x[0-9a-f]+)', output)
+    if int(count, 16)}
+if args.msix_cpu is not None:
+    expected = {(0x18, 0): args.msix_cpu}
+    if args.pci_root:
+        expected[0x38, 0] = 1 % args.cpus
+    if its != expected:
+        raise RuntimeError(f'expected PCI message interrupts {expected}, got {its}: {log}')
 if args.msi_off:
     pin = re.search(r'AArch64 PCI interrupts=(0x[0-9a-f]+)', output)
     if its or not pin or not int(pin.group(1), 16):

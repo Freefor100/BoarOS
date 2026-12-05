@@ -30,6 +30,57 @@ static void cap(unsigned pos,unsigned next,unsigned type,unsigned offset,unsigne
     config[pos+3]=type;config[pos+4]=4;
     put(pos+8,offset,4);put(pos+12,size,4);
 }
+
+static unsigned active_msi;
+static bool reject_second_msi;
+static void msix_interrupt(void *owner) { assert(owner == bar); }
+static uint32_t map_msi(void *context, uint16_t bdf, unsigned event, bool boot_cpu,
+    void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
+{
+    assert(context == config && bdf == 8 && event < 2 && !boot_cpu);
+    assert(handler == msix_interrupt && owner == bar && !(active_msi & (1U << event)));
+    if (event == 1 && reject_second_msi) return 0;
+    active_msi |= 1U << event;
+    *address = UINT64_C(0x1234567890);
+    *data = 32 + event;
+    return 80 + event;
+}
+static void unmap_msi(void *context, uint32_t irq, void *owner)
+{
+    assert(context == config && (irq == 80 || irq == 81) && owner == bar);
+    assert(active_msi & (1U << (irq - 80)));
+    active_msi &= ~(1U << (irq - 80));
+}
+
+static void test_msix(struct pci_host *host)
+{
+    host->map_msi = map_msi;
+    host->unmap_msi = unmap_msi;
+    config[0x34] = 0x40;
+    put(0x40, 0x0011, 2);
+    put(0x42, 1, 2);
+    put(0x44, 0x3004, 4);
+    struct pci_function function = {0};
+    assert(pci_function_probe(host, 8, &function) == PCI_OK);
+    assert(pci_function_assign(&function) == PCI_OK);
+    uint32_t *table = (uint32_t *)(bar + 0x3000);
+    const uint32_t original[] = {4, 5, 6, 1, 8, 9, 10, 1};
+    memcpy(table, original, sizeof(original));
+    struct pci_msix state = {0};
+    const struct pci_msix_request request = {
+        .handlers = {msix_interrupt, msix_interrupt}, .owner = bar, .count = 2,
+    };
+    reject_second_msi = true;
+    assert(!pci_msix_enable(&function, &state, &request) && !active_msi && !state.count);
+    assert(cfg_read(config, 8, 0x42, 2) == 1 && !memcmp(table, original, sizeof(original)));
+    reject_second_msi = false;
+    assert(pci_msix_enable(&function, &state, &request) == 80 && active_msi == 3 && state.count == 2);
+    const uint32_t mapped[] = {0x34567890, 0x12, 32, 0, 0x34567890, 0x12, 33, 0};
+    assert(cfg_read(config, 8, 0x42, 2) == 0x8001 && !memcmp(table, mapped, sizeof(mapped)));
+    pci_msix_disable(&function, &state);
+    assert(!active_msi && !state.count && cfg_read(config, 8, 0x42, 2) == 1);
+    assert(!memcmp(table, original, sizeof(original)) && pci_function_restore(&function) == PCI_OK);
+}
 int main(void)
 {
     _Alignas(16) uint32_t mmio[128]={0x74726976,2,4};
@@ -85,5 +136,6 @@ int main(void)
     assert(virtio_pci_transport_initialize(&p,&host,8,4,0)==VIRTIO_EMPTY && !pci_host_claimed(&host));
     put(0x2c,0x00041af4,4);config[0x34]=0;
     assert(virtio_pci_transport_initialize(&p,&host,8,4,0)==VIRTIO_UNSUPPORTED && !pci_host_claimed(&host));
+    test_msix(&host);
     puts("VirtIO legacy/modern MMIO and PCI widths, per-queue notification, optional config and BAR owner passed");
 }

@@ -265,7 +265,7 @@ static void fail_locked(struct nvme_controller *c, enum nvme_state state)
 static void mask_pin_interrupt(struct nvme_controller *c)
 {
     /* INTMS and INTMC do not control MSI-X vectors. */
-    if (!c->msix.irq) reg_write(c, NVME_INTMS, UINT32_MAX);
+    if (!c->msix.count) reg_write(c, NVME_INTMS, UINT32_MAX);
 }
 
 static void interrupt(void *owner)
@@ -727,13 +727,14 @@ static int initialize(struct nvme_controller *c)
     error = queue_init(c, &c->admin, 0, depth);
     if (!error) error = queue_init(c, &c->io, 1, depth);
     if (error) return error;
-    c->irq = pci_msix_enable(function, &c->msix, interrupt, c);
+    const struct pci_msix_request msix = {.handlers = {interrupt}, .owner = c, .count = 1};
+    c->irq = pci_msix_enable(function, &c->msix, &msix);
     if (!c->irq && host->interrupt_source && host->register_irq && host->unregister_irq) {
         uint32_t source = host->interrupt_source(host->context, function->bdf, function->interrupt_pin);
         if (source && host->register_irq(host->context, source, interrupt, c)) c->irq = source;
     }
     unsigned command = (function->command | 6) & ~0x401U;
-    if (c->msix.irq) command |= 0x400U;
+    if (c->msix.count) command |= 0x400U;
     host->write(host->context, function->bdf, 4, 2, command);
     reg_write(c, NVME_AQA, ((depth - 1) << 16) | (depth - 1));
     reg_write64(c, NVME_ASQ, c->admin.submission.physical);
@@ -745,7 +746,7 @@ static int initialize(struct nvme_controller *c)
         KERNEL_IRQ_LOCK_SCOPE(guard, &c->lock);
         c->state = NVME_READY;
     }
-    if (c->irq && !c->msix.irq) reg_write(c, NVME_INTMC, 1);
+    if (c->irq && !c->msix.count) reg_write(c, NVME_INTMC, 1);
     error = create_io_queue(c);
     return error ? error : discover_namespaces(c);
 }
@@ -772,7 +773,7 @@ static int destroy(struct nvme_controller *c)
     }
     struct pci_host *host = c->function.host;
     if (c->irq) {
-        if (c->msix.irq) pci_msix_disable(&c->function, &c->msix, c);
+        if (c->msix.count) pci_msix_disable(&c->function, &c->msix);
         else host->unregister_irq(host->context, c->irq, c);
         c->irq = 0;
     }

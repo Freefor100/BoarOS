@@ -5,11 +5,13 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import os
 from pathlib import Path
 import re
 import selectors
 import shutil
+import socket
 import subprocess
 from threading import Thread
 import time
@@ -53,8 +55,28 @@ def add_rng_probe(image, probe, directory):
     mode.unlink()
 
 
-def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check, pci_network, gic_version):
+def set_link(monitor, up):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(str(monitor))
+        with connection.makefile("rwb") as stream:
+            if "QMP" not in json.loads(stream.readline()):
+                raise RuntimeError("missing QEMU monitor greeting")
+            for request in ({"execute": "qmp_capabilities"},
+                            {"execute": "set_link", "arguments": {"name": "net", "up": up}}):
+                stream.write(json.dumps(request).encode() + b"\n")
+                stream.flush()
+                while "event" in (reply := json.loads(stream.readline())):
+                    pass
+                if "return" not in reply:
+                    raise RuntimeError(f"QEMU monitor request failed: {reply}")
+
+
+def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check,
+           pci_network, gic_version, pci_msix):
     machine = f"virt,gic-version={gic_version}"
+    if pci_network == "virtio" and gic_version == 3 and not pci_msix:
+        machine += ",msi=off"
     if entry_level == 2:
         machine += ",virtualization=on"
         if pci_network:
@@ -64,10 +86,13 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         label += f"-{cpus}cpu"
     image = directory / f"{label}.img"
     log = directory / f"{label}.log"
+    monitor = directory / f"{label}.qmp"
     shutil.copyfile(disk, image)
     if rng_probe:
         add_rng_probe(image, rng_probe, directory)
     block = "virtio-blk-pci,drive=root,addr=1,disable-legacy=on" if pci_network else "virtio-blk-device,drive=root"
+    if pci_network == "igb":
+        block += ",vectors=0"
     command = [
         qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", str(cpus),
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
@@ -81,6 +106,9 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         net = ("igb,netdev=net,addr=5" if pci_network == "igb" else
                "virtio-net-pci,netdev=net,addr=5,disable-legacy=on")
         rng = "virtio-rng-pci,rng=entropy,addr=9,disable-legacy=on"
+        if pci_network == "igb":
+            # The model requires a message-capable host even when the driver uses pins.
+            rng += ",vectors=0"
     else:
         net = "virtio-net-device,netdev=net,bus=virtio-mmio-bus.10"
         rng = "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5"
@@ -89,6 +117,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                  "-object", "rng-random,id=entropy,filename=/dev/urandom",
                  "-device", rng]
                 if rng_probe else ["-nic", "none"])
+    if pci_msix:
+        command += ["-qmp", f"unix:{monitor},server=on,wait=off"]
     if pci_network:
         log.with_suffix(".command.txt").write_text("\n".join(command) + "\n")
     output = bytearray()
@@ -150,6 +180,17 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                     expect(rb"\nrng: ready\r+\n")
                     expect(rb"RNG_STATUS=42\r+\n")
                     expect(rb"/ # ")
+                    if pci_msix:
+                        set_link(monitor, False)
+                        send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
+                             b"|| { echo PCI_LINK_DOWN; break; }; busybox sleep 1; done")
+                        expect(rb"\nPCI_LINK_DOWN\r+\n")
+                        expect(rb"/ # ")
+                        set_link(monitor, True)
+                        send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
+                             b"&& { echo PCI_LINK_UP; break; }; busybox sleep 1; done")
+                        expect(rb"\nPCI_LINK_UP\r+\n")
+                        expect(rb"/ # ")
                     if pci_network == "igb":
                         send(b"for n in 1 2 3 4 5; do busybox ifconfig eth0 | busybox grep -q RUNNING "
                              b"&& echo PCI_LINK_READY && break; busybox sleep 1; done")
@@ -178,6 +219,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         raise SystemExit(f"AArch64 {label}: {error}. See {log}") from error
     finally:
         log.write_bytes(output)
+        if pci_msix:
+            monitor.unlink(missing_ok=True)
 
     if rng_probe:
         net = re.search(rb"BoarOS: network final rx=(\d+) tx=(\d+).* errors=(\d+)", output)
@@ -194,7 +237,16 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
             raise SystemExit(f"AArch64 {label}: incomplete network or RNG device activity. See {log}")
     if pci_network:
         irqs = re.search(rb"AArch64 PCI interrupts=(0x[0-9a-f]+)", output)
-        if not irqs or not int(irqs[1], 16):
+        if pci_msix:
+            # PCI slots 1, 5 and 9 contain block, network and entropy respectively.
+            # The entropy worker uses CPU0. The other two devices rotate from CPU1.
+            expected = {(0x08, 0): 1 % cpus, (0x28, 0): 2 % cpus, (0x28, 1): 2 % cpus, (0x48, 0): 0}
+            delivered = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.findall(
+                rb"AArch64 ITS BDF (0x[0-9a-f]+) event=(\d+) CPU (\d+) interrupts=(0x[0-9a-f]+)", output)
+                if int(count, 16)}
+            if delivered != expected or not irqs or int(irqs[1], 16):
+                raise SystemExit(f"AArch64 {label}: wrong PCI message interrupt delivery {delivered}. See {log}")
+        elif not irqs or not int(irqs[1], 16):
             raise SystemExit(f"AArch64 {label}: missing PCI interrupt delivery. See {log}")
     stored = subprocess.run(["debugfs", "-R", "cat /aarch64-proof", str(image)],
                             capture_output=True, check=True)
@@ -213,6 +265,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         checks += ", remote workers, address invalidation and CPU teardown"
     if pci_network:
         checks += f", PCI {pci_network} and {'low' if entry_level == 2 else 'high'} ECAM"
+        if pci_msix:
+            checks += ", MSI-X queue and link-change delivery"
     print(f"AArch64 {label}: {checks} PASS")
 
 
@@ -227,6 +281,7 @@ def main():
     parser.add_argument("--smp-check", action="store_true")
     parser.add_argument("--smp-kernel", type=Path)
     parser.add_argument("--pci-network", choices=("virtio", "igb"))
+    parser.add_argument("--pci-msix", action="store_true")
     args = parser.parse_args()
     directory = args.output or args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
     if args.gic_version != 2:
@@ -234,12 +289,16 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     if args.pci_network and (not args.smp_kernel or not args.rng_probe or args.smp_check):
         parser.error("PCI profiles require --smp-kernel and --rng-probe")
+    if args.pci_msix and (args.pci_network != "virtio" or args.gic_version != 3):
+        parser.error("MSI-X profile requires the VirtIO PCI devices and GICv3")
     profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else (
         (512, 1, 1), (1024, 2, 2 if args.pci_network else 1))
+    if args.pci_msix:
+        profiles += ((1024, 1, 4),)
     for memory, entry_level, cpus in profiles:
         kernel = args.smp_kernel if args.pci_network and cpus > 1 else args.kernel
         verify(args.qemu, kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus,
-               args.smp_check, args.pci_network, args.gic_version)
+               args.smp_check, args.pci_network, args.gic_version, args.pci_msix)
 
 
 if __name__ == "__main__":

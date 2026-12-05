@@ -2,6 +2,7 @@
 #define BOAROS_KERNEL_PCI_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 enum pci_status { PCI_OK,PCI_INVALID,PCI_NOT_PRESENT,PCI_UNSUPPORTED,PCI_MALFORMED,PCI_NO_RESOURCE,PCI_STATE };
 #define PCI_MAX_CLAIMS 64U
@@ -13,7 +14,7 @@ struct pci_host {
     uint32_t (*interrupt_source)(void *,uint16_t,uint8_t);
     int (*register_irq)(void *,uint32_t,void (*)(void *),void *);
     void (*unregister_irq)(void *,uint32_t,void *);
-    uint32_t (*map_msi)(void *,uint16_t,void (*)(void *),void *,uint64_t *,uint32_t *);
+    uint32_t (*map_msi)(void *,uint16_t,unsigned,bool,void (*)(void *),void *,uint64_t *,uint32_t *);
     void (*unmap_msi)(void *,uint32_t,void *);
     uint64_t memory_base,memory_size;
     struct { uint64_t address,size;const void *owner; } claims[PCI_MAX_CLAIMS];
@@ -27,11 +28,20 @@ struct pci_function {
     uint8_t header_type,interrupt_pin,assigned;
 };
 struct pci_cap_region { uint32_t offset,length;uint8_t bar; };
+#define PCI_MSIX_MAX_VECTORS 2U
+struct pci_msix_request {
+    void (*handlers[PCI_MSIX_MAX_VECTORS])(void *);
+    void *owner;
+    unsigned count;
+    bool boot_cpu;
+};
 struct pci_msix {
     volatile uint32_t *entry;
-    uint32_t saved_entry[4];
-    uint32_t irq;
+    void *owner;
+    uint32_t saved_entries[PCI_MSIX_MAX_VECTORS][4];
+    uint32_t irqs[PCI_MSIX_MAX_VECTORS];
     uint16_t capability, original_control;
+    unsigned count;
 };
 struct pci_virtio_caps {
     struct pci_cap_region common,notify,isr,device;
@@ -43,9 +53,10 @@ enum pci_status pci_virtio_capabilities(const struct pci_function *,struct pci_v
 enum pci_status pci_function_assign(struct pci_function *);
 /* Caller must first reset device/stop DMA and unregister its interrupt owner. */
 enum pci_status pci_function_restore(struct pci_function *);
-/* Borrows vector zero while the caller owns the function and has stopped DMA. */
-uint32_t pci_msix_enable(const struct pci_function *,struct pci_msix *,void (*)(void *),void *);
-/* The caller stops the device before masking and withdrawing the vector. */
-void pci_msix_disable(const struct pci_function *,struct pci_msix *,void *);
+/* Borrows the first request->count vectors before the device can issue them.
+ * Returns the first interrupt ID, or zero with no routes left installed. */
+uint32_t pci_msix_enable(const struct pci_function *,struct pci_msix *,const struct pci_msix_request *);
+/* The caller stops device notifications before masking and withdrawing the vectors. */
+void pci_msix_disable(const struct pci_function *,struct pci_msix *);
 unsigned pci_host_claimed(const struct pci_host *);
 #endif
