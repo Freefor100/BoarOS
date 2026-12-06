@@ -178,7 +178,7 @@ QEMU `virt` 可用 `iommu=smmuv3` 提供系统内存管理单元第三版（Syst
 
 启用 SMMUv3 时，VirtIO PCI 设备须提供访问平台地址转换的 `VIRTIO_F_ACCESS_PLATFORM` 功能位，QEMU 设备参数为 `iommu_platform=on`。关机时先停止设备，再撤销授权，等待 SMMUv3 确认停用后归还页表、流表和队列。`make AARCH64_IOMMU=smmuv3 run-aarch64` 可选用该控制器。`make test-aarch64-smmuv3` 检查 VirtIO 磁盘、VirtIO 与 Intel 82576 网卡、随机数设备和 NVMe 的第二阶段转换、实际读写、两类中断与关机回收。`make test-aarch64-igb-zcrx` 分别开启和关闭 SMMUv3，比对零拷贝接收地址。独立隔离用例用两台 QEMU EDU 测试设备发起真实 DMA，核对各自页面可访问，以及接入前、访问另一设备的页、撤销映射后这三种访问均被拒绝。
 
-更广的原版应用、设备和系统调用对照仍待扩大。
+`make inventory-userland-aarch64` 接入共用的 [229 项真实用户程序清单](verification.md#真实程序离线编译与上游工具)，从固定版本的源代码构建完整 BusyBox 及 musl 静态和动态 `libc-test`，在 GICv3 单核上以相同的程序和初始磁盘对照 Linux。首次完整对照通过 228 项，`busybox.environment` 发现 `dmesg` 缺少根盘启动记录。内核改为在执行 1 号进程前把根盘挂载消息写入内核日志，修复后该用例和上游 BusyBox 批量脚本均通过定向复测。原版程序清单的多核对照、客体机离线 C 编译闭环以及更广的系统调用和应用对照仍待补充。
 
 ## 四、真实硬件开发板移植计划
 

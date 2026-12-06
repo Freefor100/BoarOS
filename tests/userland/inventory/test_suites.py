@@ -50,6 +50,16 @@ class ObservationTests(unittest.TestCase):
             with self.subTest(profile=profile, arch=arch, cpus=cpus), self.assertRaises(ValueError):
                 suites.execution_configuration(profile, arch, cpus, firmware)
 
+    def test_aarch64_requires_successful_poweroff_and_device_cleanup(self):
+        profile = suites.INVENTORY_PROFILES['aarch64']
+        exited = ('AArch64 PID 1 exited, reason=0x0000000000000001\n'
+                  'AArch64 PID 1 exit status=0x0000000000000000\n')
+        cleanup = 'AArch64 root and device owners released\n'
+        self.assertTrue(profile.root_success(exited + cleanup, 0))
+        self.assertFalse(profile.root_success(exited, 0))
+        self.assertFalse(profile.root_success(cleanup, 0))
+        self.assertFalse(profile.root_success(exited.replace('0000000000000000', '0000000000000002') + cleanup, 0))
+
     def test_user_profile_requires_smp_reference_and_user_kernel(self):
         with tempfile.TemporaryDirectory() as output:
             folder = Path(output)

@@ -38,7 +38,7 @@ def linux_inputs(cross, config):
             'tools': tools}
 
 
-def linux_reference(directory, cross, prepare=False, sme=False):
+def linux_reference(directory, cross, prepare=False, sme=False, *, extra_config=None):
     directory = directory.resolve()
     metadata = directory / 'identity.json'
     image = directory / 'arch/arm64/boot/Image'
@@ -46,6 +46,8 @@ def linux_reference(directory, cross, prepare=False, sme=False):
     config_input = CONFIG.read_bytes()
     if sme:
         config_input += b'\nCONFIG_ARM64_SME=y\n'
+    extra_settings = extra_config.read_bytes() if extra_config else b''
+    config_input += extra_settings
     inputs = linux_inputs(cross, config_input)
     if metadata.is_file():
         saved = json.loads(metadata.read_text())
@@ -75,6 +77,8 @@ def linux_reference(directory, cross, prepare=False, sme=False):
                 'CONFIG_IO_URING=y', 'CONFIG_USERFAULTFD=y', 'CONFIG_ARM64_GCS=y'}
     if sme:
         required.add('CONFIG_ARM64_SME=y')
+    required.update(line for line in extra_settings.decode().splitlines()
+                    if line.startswith('CONFIG_') and line.endswith('=y'))
     if missing := required - set(config.read_text().splitlines()):
         raise RuntimeError(f'Linux configuration missing {sorted(missing)}')
     jobs = os.environ.get('DIFF_JOBS', str(min(os.cpu_count() or 1, 12)))

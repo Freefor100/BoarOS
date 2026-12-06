@@ -16,8 +16,9 @@ import re
 import shutil
 import subprocess
 import time
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
-from arch_profiles import PROFILES
+from arch_profiles import AARCH64_PROFILE, PROFILES
+
+INVENTORY_PROFILES = {**PROFILES, 'aarch64': AARCH64_PROFILE}
 
 ROOT = Path(__file__).resolve().parents[3]
 ID = re.compile(r'[A-Za-z0-9._-]+')
@@ -383,7 +384,7 @@ def run_suite(manifest, output_dir, driver_elf, linux_kernel, boaros_kernel, *,
     An interruption leaves remaining records explicitly not-run; repeat the
     same invocation to resume, or set case_ids to select independent cases.
     """
-    profile=PROFILES[arch]
+    profile=INVENTORY_PROFILES[arch]
     execution = execution_configuration(execution_profile, arch, cpus, firmware)
     validate_execution_inputs(execution_profile, boaros_kernel, linux_configuration)
     memory=memory or ('1G' if platform_config=='official' else '512M')
@@ -499,7 +500,8 @@ def run_suite(manifest, output_dir, driver_elf, linux_kernel, boaros_kernel, *,
                     if arch=='riscv':argv[argv.index('-m')+1]='1G'
                     argv+=['-device',('virtio-net-pci,netdev=net,addr=5,disable-legacy=on' if arch=='loongarch' else 'virtio-net-device,netdev=net'),'-netdev','user,id=net','-rtc','base=utc']
                 if name == 'linux':
-                    argv += ['-append', 'root=/dev/vda rw rootwait console=ttyS0 init=/init loglevel=0 panic=-1']
+                    console = 'ttyAMA0' if arch == 'aarch64' else 'ttyS0'
+                    argv += ['-append', f'root=/dev/vda rw rootwait console={console} init=/init loglevel=0 panic=-1']
                 argv = execution_command(argv, execution)
                 log = directory / (name + '.log')
                 launch_log = log
@@ -524,7 +526,9 @@ def run_suite(manifest, output_dir, driver_elf, linux_kernel, boaros_kernel, *,
                     observed['guest_status'] = 'timeout'
                 elif code != 0:
                     observed['guest_status'] = 'guest-crash'
-                elif name == 'boaros' and not profile.root_success(raw,42):
+                # AArch64 handles the suite driver's reboot by exiting PID 1
+                # with status 0. The other profiles expect the driver's fallback.
+                elif name == 'boaros' and not profile.root_success(raw, 0 if arch == 'aarch64' else 42):
                     observed['guest_status'] = 'guest-incomplete'
                 elif name == 'linux' and not reference_environment_ready(observed):
                     observed['guest_status'] = 'reference-environment-error'

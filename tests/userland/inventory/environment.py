@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare pinned RISC-V UAPI headers and build the full competition BusyBox."""
+"""Prepare pinned target UAPI headers and build the full competition BusyBox."""
 import sys
 from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[2])]
@@ -30,12 +30,12 @@ def tree_sha(directory):
     return digest.hexdigest()
 
 
-def build_environment():
+def build_environment(cross='riscv64-linux-gnu-'):
     result = os.environ.copy()
     for name in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'OBJC_INCLUDE_PATH',
                  'LIBRARY_PATH', 'GCC_EXEC_PREFIX', 'COMPILER_PATH', 'MAKEFLAGS', 'MFLAGS'):
         result.pop(name, None)
-    result.update(REALGCC='riscv64-linux-gnu-gcc', KCONFIG_NOTIMESTAMP='1',
+    result.update(REALGCC=cross+'gcc', KCONFIG_NOTIMESTAMP='1',
                   LC_ALL='C', TZ='UTC')
     return result
 
@@ -72,7 +72,7 @@ def run(argv, log, **kwargs):
                        check=True, **kwargs)
 
 
-def prepare(output=DEFAULT, uapi="runtime"):
+def prepare(output=DEFAULT, uapi="runtime", *, arch='riscv'):
     """Return reproducible environment identity; never add host libc headers."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -95,29 +95,37 @@ def prepare(output=DEFAULT, uapi="runtime"):
         output.mkdir(exist_ok=True)
     else:
         raise ValueError('unknown UAPI profile: ' + uapi)
-    compiler = ROOT / 'build/riscv/musl-root/bin/musl-gcc'
+    cross, linux_arch, compiler, target_check, flags = {
+        'riscv': ('riscv64-linux-gnu-', 'riscv', ROOT / 'build/riscv/musl-root/bin/musl-gcc',
+                  'defined(__riscv) && __riscv_xlen == 64', []),
+        'aarch64': ('aarch64-linux-gnu-', 'arm64',
+                    ROOT / 'build/aarch64/dynamic-runtime/root/bin/musl-gcc',
+                    'defined(__aarch64__)', ['-mno-outline-atomics', '-Wl,-z,max-page-size=4096']),
+    }[arch]
+    env = build_environment(cross)
     if not compiler.is_file():
         raise RuntimeError('run make prepare-program-environment to build musl before preparing the environment')
     tools = {}
-    for tool in ('make', 'gcc', 'riscv64-linux-gnu-gcc', 'riscv64-linux-gnu-ld',
-                 'riscv64-linux-gnu-ar', 'rsync'):
+    tool_names = ('make', 'gcc', cross+'gcc', cross+'ld', cross+'ar')
+    if arch == 'riscv':
+        tool_names += ('rsync',)
+    for tool in tool_names:
         executable = shutil.which(tool)
         if executable is None:
             raise RuntimeError('missing build tool: ' + tool)
         tools[tool] = {'path': executable, 'sha256': sha(executable),
                        'version': capture([executable, '--version'])}
-    flags = []
     if subprocess.run([compiler, '-fno-link-libatomic', '-E', '-x', 'c', '/dev/null'],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                      env=build_environment()).returncode == 0:
+                      env=env).returncode == 0:
         flags.append('-fno-link-libatomic')
-    identity = {'compiler_flags': flags, 'linux_revision': revision, 'source': source_identity, 'arch': 'riscv',
+    identity = {'compiler_flags': flags, 'linux_revision': revision, 'source': source_identity, 'arch': arch,
                 'compiler': str(compiler), 'compiler_sha256': sha(compiler),
                 'musl_specs_sha256': sha(compiler.parent.parent / 'lib/musl-gcc.specs'),
                 'musl_libc_sha256': sha(compiler.parent.parent / 'lib/libc.a'),
                 'musl_headers_sha256': tree_sha(compiler.parent.parent / 'include'),
                 'musl_libraries_sha256': tree_sha(compiler.parent.parent / 'lib'),
-                'build_environment': {'REALGCC': 'riscv64-linux-gnu-gcc',
+                'build_environment': {'REALGCC': cross+'gcc',
                                       'KCONFIG_NOTIMESTAMP': '1', 'LC_ALL': 'C', 'TZ': 'UTC'},
                 'builder_sha256': sha(__file__), 'tools': tools}
     include = output / 'linux-uapi/include'
@@ -135,20 +143,29 @@ def prepare(output=DEFAULT, uapi="runtime"):
         # Rebuild only from the verified archive, never a modified extraction.
         shutil.rmtree(linux, ignore_errors=True)
         run(['tar', '-xf', archive, '-C', linux.parent],
-            output / 'extract-linux-6.6.log')
+            output / 'extract-linux-6.6.log', env=env)
     # Replace only generated headers so obsolete files cannot survive a rebuild.
     shutil.rmtree(output / 'linux-uapi', ignore_errors=True)
-    argv = ['make', '-C', linux, 'O=' + str(output / 'linux-build'), 'ARCH=riscv',
-            'INSTALL_HDR_PATH=' + str(include.parent), 'headers_install']
-    run(argv, output / 'headers-install.log')
+    linux_build = output / 'linux-build'
+    argv = ['make', '-C', linux, 'O=' + str(linux_build), 'ARCH=' + linux_arch]
+    if arch == 'riscv':
+        argv += ['INSTALL_HDR_PATH=' + str(include.parent), 'headers_install']
+    else:
+        argv.append('headers')
+    run(argv, output / 'headers-install.log', env=env)
+    if arch == 'aarch64':
+        for header in (linux_build / 'usr/include').rglob('*.h'):
+            target = include / header.relative_to(linux_build / 'usr/include')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(header, target)
     if not (include / 'asm/unistd.h').is_file() or not (include / 'linux/kd.h').is_file():
-        raise RuntimeError('incomplete RISC-V UAPI export')
+        raise RuntimeError(f'incomplete {arch} UAPI export')
     probe = output / 'headers-probe.c'
     probe.write_text('#include <stdio.h>\n#include <linux/kd.h>\n#include <asm/unistd.h>\n'
-                     '#if !defined(__riscv) || __riscv_xlen != 64\n#error wrong target\n#endif\n'
+                     f'#if !({target_check})\n#error wrong target\n#endif\n'
                      'int main(void) { return __NR_read != 63; }\n')
     run([compiler, *flags, '-static', '-idirafter', include, probe, '-o', output / 'headers-probe'],
-        output / 'headers-probe.log')
+        output / 'headers-probe.log', env=env)
     result = {'identity': identity, 'include': str(include),
               'cflags': [*flags, '-idirafter', str(include)],
               'headers_sha256': tree_sha(include), 'command': list(map(str, argv)),
@@ -163,8 +180,8 @@ def config_settings(path):
             (line.startswith('# CONFIG_') and line.endswith(' is not set'))]
 
 
-def build_busybox(output=DEFAULT, jobs=2):
-    environment = prepare(output, uapi='busybox')
+def build_busybox(output=DEFAULT, jobs=2, *, arch='riscv'):
+    environment = prepare(output, uapi='busybox', arch=arch)
     output = Path(output).resolve() / 'full-busybox'
     output.mkdir(parents=True, exist_ok=True)
     (output / 'build.json').unlink(missing_ok=True)
@@ -186,12 +203,14 @@ def build_busybox(output=DEFAULT, jobs=2):
     compiler = environment['identity']['compiler']
     # Static linking is a build-environment choice. Keep every upstream applet.
     cc = compiler + ' -static ' + ' '.join(environment['cflags'])
+    gcc = environment['identity']['build_environment']['REALGCC']
+    env = build_environment(gcc.removesuffix('gcc'))
     make = ['make', '-C', busybox, 'CC=' + cc,
-            'CROSS_COMPILE=riscv64-linux-gnu-', 'HOSTCC=gcc']
-    run(make + ['oldconfig'], output / 'configure.log', input='\n' * 4096, text=True)
+            'CROSS_COMPILE=' + gcc.removesuffix('gcc'), 'HOSTCC=gcc']
+    run(make + ['oldconfig'], output / 'configure.log', input='\n' * 4096, text=True, env=env)
     if config_settings(config) != config_settings(busybox / '.config'):
         raise RuntimeError('upstream BusyBox feature configuration changed')
-    run(make + ['-j' + str(jobs)], output / 'build.log')
+    run(make + ['-j' + str(jobs)], output / 'build.log', env=env)
     shutil.copy2(busybox / '.config', output / 'competition.config')
     result = {'revision': revision, 'inputs_sha256': sha(INPUTS), 'source_archive_sha256': sha(archive),
               'upstream_config_sha256': sha(config),

@@ -23,6 +23,9 @@ class ArchitectureProfile:
         return ['-fno-link-libatomic'] if probe.returncode==0 else []
     def boot(self,qemu,kernel,memory):
         command=[qemu,'-machine','virt','-smp','1','-m',memory,'-kernel',str(kernel),'-nographic','-no-reboot']
+        if self.name == 'aarch64':
+            command[2] = 'virt,gic-version=3'
+            return command + ['-cpu', 'cortex-a57', '-global', 'virtio-mmio.force-legacy=off']
         return command+(['-cpu','la464','-global','ls7a_rtc.toy-enabled=on'] if self.name=='loongarch' else ['-bios','default'])
     def linux_kernel(self, *, noswap=False):
         if self.name=='loongarch':
@@ -54,6 +57,12 @@ class ArchitectureProfile:
         released=('LA root owners released;' in text and ' heap-live=0' in text) if self.name=='loongarch' else 'BoarOS: task stacks released=' in text
         return released and 'BoarOS: root owners released; reboot action=poweroff command=\n' in text.replace('\r','') and 'root finish failure' not in text
     def root_success(self,text,status):
+        if self.name == 'aarch64':
+            exits = re.findall(r'^AArch64 PID 1 exited, reason=(0x[\da-f]+)\n'
+                               r'AArch64 PID 1 exit status=(0x[\da-f]+)$', text, re.M)
+            return ('AArch64 root and device owners released' in text and
+                    'AArch64 boot exception' not in text and
+                    [tuple(int(value, 16) for value in row) for row in exits] == [(1, status)])
         if self.name=='loongarch':
             return f'LA PID 1 exited reason=0x0000000000000001 status=0x{status:016x}' in text and 'LA root owners released' in text
         return f'PID 1 exited status=0x{status:x} ' in text and 'heap-live=0x0' in text and 'root finish failure' not in text
@@ -62,6 +71,9 @@ PROFILES={
         ('-march=rv64imac_zicsr_zifencei','-mabi=lp64','-mcmodel=medany'),'kernel-rv'),
     'loongarch':ArchitectureProfile('loongarch',16384,'build/qemu-la-rtc/qemu-system-loongarch64',
         'loongarch64-unknown-linux-gnu-gcc',('-mabi=lp64s','-msoft-float','-mno-lsx','-mno-lasx'),'kernel-la')}
+AARCH64_PROFILE = ArchitectureProfile('aarch64', 4096, 'qemu-system-aarch64', 'aarch64-linux-gnu-gcc',
+                                      ('-mno-outline-atomics', '-Wl,-z,max-page-size=4096'),
+                                      'build/aarch64/program-inventory-kernel/Image')
 
 
 AARCH64_USER_CPU = re.compile(

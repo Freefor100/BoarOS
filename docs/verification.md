@@ -76,7 +76,9 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 通过单点系统调用测试后，最终试金石是运行未经修改的真实 Linux 软件生态：
 
 1. **229 项真实用户程序清单（`tests/userland/inventory/`）**：
-   - 覆盖静态与动态链接的 `musl` / `glibc` 应用、`libc-test`、BusyBox 完整命令集、SQLite 数据库与 Lua 解释器；在单核与多核 SMP、512 MiB 与 1 GiB 内存矩阵下与参考 Linux 对照运行。
+   - 清单包含 10 项完整 BusyBox 测试、107 项静态链接和 110 项动态链接的 musl `libc-test`，以及两个未修改的上游 `libc-test` 批量脚本。每项向 BoarOS 和固定版本的 Linux 提供同一个可执行文件与相同的初始根盘，核对退出状态、标准输出和标准错误。包含时钟或进程编号等运行数据的脚本按各自的输出要求核对。
+   - `make inventory-userland-aarch64` 默认在 QEMU `virt` 的 Cortex-A57、第三版通用中断控制器（Generic Interrupt Controller version 3，GICv3）、单核、512 MiB 配置上运行清单。结果位于 `build/aarch64/program-inventory/runs-512M/suite.json`。可用 `PAHOLE=/usr/bin/pahole` 指定已安装的宿主构建工具。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --output build/aarch64/inventory-compare --case busybox.environment --require-pass'` 复用已编译的应用并严格检查单项。对照所用的内核变化后，另选输出目录。
+   - glibc 动态程序、SQLite 与 Lua 有各自的测试入口。AArch64 多核下的内存、线程、文件和 SQLite 恢复由 `make test-user-smp-composition-aarch64` 验证。
 2. **客体内离线 C 语言自编译闭环（`make test-offline-c-riscv`）**：
    - 在 BoarOS 客体机内直接运行完整的 Alpine `riscv64` 离线编译工具链，依次完成 C 源码的 **预处理（`-E`）→ 编译（`-S`）→ 汇编（`as`）→ 静态链接 → 运行新生成的 ELF** 五个阶段；随后将 BoarOS 与参考 Linux 各自生成的 `.i`、`.s`、`.o`、最终可执行文件及运行输出逐项比对 SHA-256 哈希，并检查镜像的 `e2fsck` 状态。
 3. **真实上游系统级观测与调试工具**：
@@ -94,6 +96,6 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 | **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` / `make test-user-smp-composition-aarch64` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
 | **内核栈帧预算** | `make test-stack-usage` / `make test-stack-usage-la` / `make test-stack-usage-aarch64` | 核对编译器生成的单函数栈占用。AArch64 检查 8 核生产内核，按实际内核栈、异常帧和保留空间计算预算 |
 | **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界 |
-| **真实程序与离线编译** | `make test-offline-c-riscv` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序矩阵 |
+| **真实程序与离线编译** | `make test-offline-c-riscv` / `make inventory-userland-aarch64` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序清单 |
 
 更多测试目录组织方式见 [测试目录说明](../tests/README.md)；各模块的定向测试入口收束在对应子系统文档末尾。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build complete pinned programs, then inventory isolated RV/LA executions."""
+"""Build pinned programs, then compare isolated BoarOS and Linux executions."""
 import sys
 from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[2])]
@@ -12,7 +12,7 @@ import re
 import subprocess
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from arch_profiles import PROFILES
+from suites import INVENTORY_PROFILES
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
@@ -87,7 +87,7 @@ def validate_build(metadata, expected_revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arch',choices=tuple(PROFILES),default='riscv')
+    parser.add_argument('--arch',choices=tuple(INVENTORY_PROFILES),default='riscv')
     parser.add_argument('--memory',choices=('512M','1G'),action='append')
     parser.add_argument('--execution-profile',choices=('single','rv-user-smp'),default='single')
     parser.add_argument('--cpus',type=int,choices=(1,2),action='append')
@@ -105,14 +105,15 @@ def main():
     parser.add_argument('--timeout', type=float, default=10)
     parser.add_argument('--require-pass', action='store_true', help='also fail for program incompatibilities')
     args = parser.parse_args()
-    profile=PROFILES[args.arch]
+    profile=INVENTORY_PROFILES[args.arch]
     cpus = args.cpus or ([2,1] if args.execution_profile=='rv-user-smp' else [1])
     if len(cpus)!=len(set(cpus)):parser.error('duplicate CPU profile')
     if args.execution_profile=='rv-user-smp' and (args.arch!='riscv' or args.firmware=='default'):
         parser.error('RV user SMP requires --arch riscv and --firmware FILE')
     if args.execution_profile=='single' and cpus!=[1]:parser.error('single profile requires --cpus 1')
-    default_output=('build/riscv-user-smp/programs' if args.execution_profile=='rv-user-smp' else
-                    'build/program-inventory-full' if args.arch=='riscv' else 'build/loongarch/program-inventory')
+    default_output = ('build/riscv-user-smp/programs' if args.execution_profile == 'rv-user-smp' else
+                      'build/program-inventory-full' if args.arch == 'riscv' else
+                      f'build/{args.arch}/program-inventory')
     destination = (args.output or ROOT/default_output).resolve()
     if args.execution_profile=='rv-user-smp':
         if args.output and destination.exists() and any(destination.iterdir()):
@@ -148,19 +149,23 @@ def main():
             busybox={'revision':inputs['busybox']['revision'],'binary':str(binary),'binary_sha256':sha(binary),
                 'environment':{'identity':{'compiler_flags':list(profile.raw_flags)+['-Wl,-z,max-page-size=16384']}},
                 'static_identity_sha256':sha(ROOT/'build/loongarch/userland-identity.json')}
-        elif args.reuse_builds:
-            busybox = json.loads((ROOT / 'build/program-environment/full-busybox/build.json').read_text())
         else:
-            busybox = environment.build_busybox(jobs=args.jobs)
+            busybox_output = (ROOT / 'build/aarch64/program-environment'
+                              if args.arch == 'aarch64' else environment.DEFAULT)
+            if args.reuse_builds:
+                busybox = json.loads((busybox_output / 'full-busybox/build.json').read_text())
+            else:
+                busybox = environment.build_busybox(busybox_output, jobs=args.jobs, arch=args.arch)
         validate_build(busybox, inputs['busybox']['revision'])
         manifest = busybox_manifest(busybox, destination / 'upstream-scripts', inputs)
         if args.suite == 'libc':
             manifest['cases'] = []
         if args.suite in ('all', 'libc'):
             if args.reuse_builds:
-                libc = json.loads((ROOT / ('build/program-libc/build.json' if args.arch=='riscv' else 'build/loongarch/program-libc/build.json')).read_text())
+                libc = json.loads((ROOT / libc_build.TARGETS[args.arch][2] / 'build.json').read_text())
             else:
-                libc = libc_build.build(jobs=args.jobs,arch=args.arch,uapi_include=(None if args.arch=='riscv' else ROOT/'build/loongarch/uapi/include'))
+                uapi = ROOT / 'build/loongarch/uapi/include' if args.arch == 'loongarch' else None
+                libc = libc_build.build(jobs=args.jobs, arch=args.arch, uapi_include=uapi)
             if libc['status'] != 'built':
                 raise RuntimeError('libc-test build incomplete: ' + json.dumps(libc['failures']))
             validate_build(libc, inputs['preliminary_suite']['revision'])
@@ -179,21 +184,32 @@ def main():
         if args.build_only:
             metadata['status'] = 'built'
             return 0
-        compiler = ROOT / ('build/riscv/musl-root/bin/musl-gcc' if args.arch=='riscv' else 'build/loongarch/musl-root/bin/musl-gcc')
-        driver = destination / ('suite-driver-rv' if args.arch=='riscv' else 'suite-driver-la')
+        if args.arch == 'aarch64':
+            compiler = Path(busybox['environment']['identity']['compiler'])
+            driver = destination / 'suite-driver-aarch64'
+        else:
+            compiler = ROOT / ('build/riscv/musl-root/bin/musl-gcc' if args.arch=='riscv' else 'build/loongarch/musl-root/bin/musl-gcc')
+            driver = destination / ('suite-driver-rv' if args.arch=='riscv' else 'suite-driver-la')
         command = [str(compiler), *busybox['environment']['identity']['compiler_flags'],
                    '-static', '-O2', '-Wall', '-Wextra', '-Werror',
                    str(HERE / 'suite_driver.c'), '-o', str(driver)]
         with (destination / 'driver-build.log').open('w') as log:
             environment_variables=os.environ.copy()
             if args.arch=='loongarch':environment_variables['REALGCC']=str(ROOT/'build/loongarch/gcc-sf/root/bin/loongarch64-unknown-linux-gnusf-gcc')
+            if args.arch == 'aarch64':
+                environment_variables = environment.build_environment('aarch64-linux-gnu-')
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,env=environment_variables)
         if args.arch=='riscv':image, linux_identity = harness.linux_build(
             ROOT/'tests/smp/linux-user.config' if args.execution_profile=='rv-user-smp' else HERE/'linux.config')
-        else:
+        elif args.arch == 'loongarch':
             image=profile.linux_kernel();linux_identity=json.loads((image.parent/'boaros-identity.json').read_text())
             if linux_identity['revision']!=harness.source_info()[1] or linux_identity.get('image_sha256')!=sha(image):
                 raise RuntimeError('LA fixed Linux identity mismatch')
+        else:
+            from aarch64.abi import linux_reference
+            image, linux_identity = linux_reference(
+                ROOT / 'build/aarch64/inventory-linux', 'aarch64-linux-gnu-', prepare=True,
+                extra_config=HERE / 'linux-aarch64.config')
         kernel=args.kernel or ROOT/('build/riscv-user-smp/kernel-rv' if args.execution_profile=='rv-user-smp' else profile.kernel)
         linux_configuration=image.parents[3]/'.config' if args.arch=='riscv' else None
         suites.validate_execution_inputs(args.execution_profile,kernel,linux_configuration)

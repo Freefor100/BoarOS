@@ -1165,6 +1165,11 @@ AARCH64_MUSL_CC = $(AARCH64_MUSL_ROOT)/bin/musl-gcc -mno-outline-atomics $(AARCH
 AARCH64_DYNAMIC_SOURCES := tests/userland/user_smp.c tests/aarch64/user_smp_probe.S tests/userland/user_smp_many.h
 AARCH64_DYNAMIC_LD := -Wl,-z,max-page-size=4096
 
+.PHONY: inventory-userland-aarch64
+inventory-userland-aarch64: $(AARCH64_MUSL_STAMP) test-program-inventory-host
+	$(MAKE) AARCH64_CPUS=1 AARCH64_BUILD=build/aarch64/program-inventory-kernel kernel-aarch64
+	python3 -B tests/userland/inventory/run.py --arch aarch64 --qemu "$(QEMU_AARCH64)" $(AARCH64_INVENTORY_ARGS)
+
 $(AARCH64_MUSL_STAMP): $(MUSL_TARBALL)
 	@mkdir -p $(AARCH64_DYNAMIC)/source $(AARCH64_DYNAMIC)/build
 	tar -C $(AARCH64_DYNAMIC)/source -xzf $<

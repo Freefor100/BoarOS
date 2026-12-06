@@ -18,6 +18,17 @@ PINS = json.loads(INPUTS.read_text())
 SOURCE = ROOT / PINS['object_store']
 REVISION = PINS['preliminary_suite']['revision']
 ORIGIN = PINS['repository']
+TARGETS = {
+    'riscv': ('riscv64-linux-gnu-', 'riscv64', 'build/program-libc',
+              'build/riscv/musl-root', ()),
+    'loongarch': ('loongarch64-unknown-linux-gnu-', 'loongarch64', 'build/loongarch/program-libc',
+                  'build/loongarch/dynamic-dp-v2/root',
+                  ('-march=loongarch64', '-mabi=lp64d', '-mdouble-float',
+                   '-mno-lsx', '-mno-lasx', '-Wl,-z,max-page-size=16384')),
+    'aarch64': ('aarch64-linux-gnu-', 'aarch64', 'build/aarch64/program-libc',
+                'build/aarch64/dynamic-runtime/root',
+                ('-mno-outline-atomics', '-Wl,-z,max-page-size=4096')),
+}
 
 
 def digest(path):
@@ -30,9 +41,9 @@ def capture(argv):
 
 
 def build(output=None, jobs=2, uapi_include=None, arch="riscv"):
-    prefix='riscv64-linux-gnu-' if arch=='riscv' else 'loongarch64-unknown-linux-gnu-'
-    interpreter='/lib/ld-musl-riscv64.so.1' if arch=='riscv' else '/lib/ld-musl-loongarch64.so.1'
-    destination = Path(output or ROOT / ('build/program-libc' if arch=='riscv' else 'build/loongarch/program-libc')).resolve()
+    prefix, musl_arch, default_output, musl_root, target_flags = TARGETS[arch]
+    interpreter = f'/lib/ld-musl-{musl_arch}.so.1'
+    destination = Path(output or ROOT / default_output).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     metadata = {'arch':arch,'status': 'building', 'source': str(SOURCE), 'origin': ORIGIN,
                 'revision': REVISION, 'builder_sha256': digest(__file__),
@@ -72,7 +83,7 @@ def build(output=None, jobs=2, uapi_include=None, arch="riscv"):
         if run(['git', '-C', SOURCE, 'cat-file', '-e', REVISION + '^{commit}'], 'check-revision') != 0:
             if run(['git', '-C', SOURCE, 'fetch', '--no-tags', 'origin', REVISION], 'fetch-revision') != 0:
                 raise RuntimeError('cannot restore the exact selected revision')
-        compiler = ROOT / ('build/riscv/musl-root/bin/musl-gcc' if arch=='riscv' else 'build/loongarch/dynamic-dp-v2/root/bin/musl-gcc')
+        compiler = ROOT / musl_root / 'bin/musl-gcc'
         musl = compiler.parent.parent
         tools = [str(compiler), prefix+'gcc', prefix+'objcopy',
                  prefix+'readelf', prefix+'ld', 'make', 'tar', 'git']
@@ -104,7 +115,7 @@ def build(output=None, jobs=2, uapi_include=None, arch="riscv"):
                                'static.txt', 'dynamic.txt', 'entry.c')}
         metadata['upstream_recipe_sha256'] = digest(source_copy / 'Makefile.sub')
         metadata['upstream_runner_sha256'] = digest(source_copy / 'scripts/libctest/libctest_testcode.sh')
-        flags = [] if arch=='riscv' else ['-march=loongarch64','-mabi=lp64d','-mdouble-float','-mno-lsx','-mno-lasx','-Wl,-z,max-page-size=16384']
+        flags = list(target_flags)
         if run([compiler, '-fno-link-libatomic', '-E', '-x', 'c', '/dev/null'], 'compiler-probe') == 0:
             flags.append('-fno-link-libatomic')
         if uapi_include is not None:
@@ -193,7 +204,7 @@ def build(output=None, jobs=2, uapi_include=None, arch="riscv"):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arch', choices=('riscv','loongarch'),default='riscv')
+    parser.add_argument('--arch', choices=tuple(TARGETS), default='riscv')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--uapi-include', type=Path)
