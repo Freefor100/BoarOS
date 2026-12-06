@@ -81,9 +81,17 @@ struct virtio_block_zero_range {
 };
 _Static_assert(sizeof(struct virtio_block_zero_range) == 16, "invalid zero range payload");
 
-struct block_request {
+struct block_request_wire {
     struct virtio_block_request_header header;
     volatile unsigned char status;
+    union {
+        unsigned char bounce[VIRTIO_BLOCK_SECTOR_SIZE];
+        struct virtio_block_zero_range zero_range;
+    };
+};
+
+struct block_request {
+    struct block_request_wire wire;
     unsigned state; /* 0 free, 1 reserved, 2 submitted, 3 completed */
     enum kernel_block_status result;
     uint8_t priority;
@@ -95,10 +103,6 @@ struct block_request {
     uint32_t batch_members;
     int bounce_used;
     uint64_t trace_id;
-    union {
-        unsigned char bounce[VIRTIO_BLOCK_SECTOR_SIZE];
-        struct virtio_block_zero_range zero_range;
-    };
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t publish_time;
     struct kernel_cost_tag cost_tag;
@@ -108,6 +112,8 @@ struct block_request {
     unsigned cost_woken;
 #endif
 };
+enum { BLOCK_BOUNCE_DMA_BUFFER = 2 };
+
 struct batch_transfer {
     struct block_request *request;
     uint64_t offset;
@@ -167,13 +173,37 @@ static unsigned batch_slot_count(const struct virtio_block_device *device)
     return slots<VIRTIO_BLOCK_BATCH_SLOTS?slots:VIRTIO_BLOCK_BATCH_SLOTS;
 }
 static struct block_request *request_at(struct virtio_block_device *device, unsigned index)
-{ return (void *)((unsigned char *)device->queue_memory + request_header_offset(device) + index * REQUEST_STRIDE); }
-static unsigned request_index(struct virtio_block_device *device, struct block_request *request)
-{ return ((unsigned char *)request - (unsigned char *)request_at(device, 0)) / REQUEST_STRIDE; }
+{
+    unsigned char *base = device->private_requests.memory;
+    if (!base) base = (unsigned char *)device->queue_memory + request_header_offset(device);
+    return (void *)(base + index * REQUEST_STRIDE);
+}
+static unsigned request_index(struct virtio_block_device *device, const struct block_request *request)
+{ return ((const unsigned char *)request - (const unsigned char *)request_at(device, 0)) / REQUEST_STRIDE; }
+static struct block_request_wire *wire_request(struct virtio_block_device *device,
+                                              struct block_request *request)
+{
+    if (!device->private_requests.memory) return &request->wire;
+    return (void *)((unsigned char *)device->queue_memory + request_header_offset(device) +
+                    request_index(device, request) * REQUEST_STRIDE);
+}
 static uint64_t request_physical(struct virtio_block_device *device, struct block_request *request)
-{ return device->queue_physical_address + ((unsigned char *)request - (unsigned char *)device->queue_memory); }
+{
+    return device->queue_physical_address +
+        ((unsigned char *)wire_request(device, request) - (unsigned char *)device->queue_memory);
+}
 static uint32_t bounce_offset(struct virtio_block_device *device, struct block_request *request)
-{ return (unsigned char *)request->bounce - (unsigned char *)device->queue_memory; }
+{ return wire_request(device, request)->bounce - (unsigned char *)device->queue_memory; }
+
+static uint32_t dma_buffer_offset(struct virtio_block_device *device, const struct block_request *request)
+{ return request_index(device, request) * VIRTIO_BLOCK_TRANSFER_BYTES; }
+
+static uint32_t dma_buffer_length(const struct virtio_block_device *device, size_t pending)
+{
+    if (pending > VIRTIO_BLOCK_TRANSFER_BYTES) pending = VIRTIO_BLOCK_TRANSFER_BYTES;
+    if (pending > device->max_segment_size) pending = device->max_segment_size;
+    return (uint32_t)pending & ~(VIRTIO_BLOCK_SECTOR_SIZE - 1U);
+}
 
 static struct virtio_block_device *block_disk(struct virtio_block_device *queue)
 {
@@ -335,8 +365,55 @@ static void release_request_pools(struct virtio_block_device *device)
     release_pool(device, device->indirect_physical, device->indirect_memory, VIRTIO_BLOCK_INDIRECT_POOL_PAGES);
 }
 
+static enum virtio_block_status allocate_private_storage(struct virtio_block_device *queue,
+    struct virtio_block_allocation *storage, size_t size, bool dma)
+{
+    unsigned order = 0;
+    while (((size_t)BOAROS_PAGE_SIZE << order) < size) ++order;
+    uint64_t physical;
+    enum physical_page_status pages = physical_page_allocate_order(queue->page_allocator, order, &physical);
+    if (pages != PHYSICAL_PAGE_STATUS_OK)
+        return pages == PHYSICAL_PAGE_STATUS_EMPTY ? VIRTIO_BLOCK_DRIVER_STATUS_NO_MEMORY :
+                                                     VIRTIO_BLOCK_DRIVER_STATUS_STATE;
+    void *memory;
+    if (physical_page_resolve(queue->page_allocator, physical, &memory) == PHYSICAL_PAGE_STATUS_OK) {
+        memset(memory, 0, (size_t)BOAROS_PAGE_SIZE << order);
+        struct virtio_transport *transport = block_transport(queue);
+        if (!dma || !transport->ops.dma_map(transport->context, physical, order)) {
+            *storage = (struct virtio_block_allocation){memory, physical, order};
+            return VIRTIO_BLOCK_DRIVER_STATUS_OK;
+        }
+    }
+    if (physical_page_release_order(queue->page_allocator, physical, order) != PHYSICAL_PAGE_STATUS_OK)
+        __builtin_trap();
+    return VIRTIO_BLOCK_DRIVER_STATUS_DEVICE;
+}
+
+static void release_private_storage(struct virtio_block_device *queue,
+    struct virtio_block_allocation *storage, bool dma)
+{
+    if (!storage->memory) return;
+    struct virtio_transport *transport = block_transport(queue);
+    if (dma) transport->ops.dma_unmap(transport->context, storage->physical, storage->order);
+    if (physical_page_release_order(queue->page_allocator, storage->physical, storage->order)
+        != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
+    *storage = (struct virtio_block_allocation){0};
+}
+
 static void release_queue_storage(struct virtio_block_device *queue)
 {
+    struct virtio_transport *transport = block_transport(queue);
+    while (queue->indirect_mapped) {
+        unsigned i = --queue->indirect_mapped;
+        transport->ops.dma_unmap(transport->context, queue->indirect_physical[i], 0);
+    }
+    release_private_storage(queue, &queue->dma_buffers, true);
+    release_private_storage(queue, &queue->private_requests, false);
+    if (queue->queue_dma_mapped) {
+        transport->ops.dma_unmap(transport->context, queue->queue_physical_address,
+                                 queue->queue_allocation_order);
+        queue->queue_dma_mapped = false;
+    }
     release_request_pools(queue);
     if (queue->queue_physical_address &&
         physical_page_release_order(queue->page_allocator, queue->queue_physical_address,
@@ -476,7 +553,7 @@ static void diagnose_queue_fault(struct virtio_block_device *device,
     uint32_t pending, const struct virtio_used_element *item);
 static char trace_block_operation(const struct block_request *request)
 {
-    switch(request->header.type){
+    switch(request->wire.header.type){
     case VIRTIO_BLOCK_REQUEST_IN:return 'R';
     case VIRTIO_BLOCK_REQUEST_OUT:return 'W';
     case VIRTIO_BLOCK_REQUEST_WRITE_ZEROES:return 'Z';
@@ -485,8 +562,8 @@ static char trace_block_operation(const struct block_request *request)
 }
 static uint64_t trace_block_sector(const struct block_request *request)
 {
-    return request->header.type == VIRTIO_BLOCK_REQUEST_WRITE_ZEROES ?
-        request->zero_range.sector : request->header.sector;
+    return request->wire.header.type == VIRTIO_BLOCK_REQUEST_WRITE_ZEROES ?
+        request->wire.zero_range.sector : request->wire.header.sector;
 }
 static uint32_t trace_block_device(const struct virtio_block_device *device)
 {
@@ -614,15 +691,15 @@ static void diagnose_queue_fault(struct virtio_block_device *device,
         block_puts("\n");
     }
     for (unsigned i = 0; i < slot_count(device); i++) {
-        const struct block_request *r = request_at(device, i);
+        struct block_request *r = request_at(device, i);
         queue_fault_scalar(" slot=", i);
         queue_fault_scalar(" state=", r->state);
         queue_fault_scalar(" owner=", (uintptr_t)r->owner);
         queue_fault_scalar(" completion=", (uintptr_t)r->completion);
-        queue_fault_scalar(" status=", r->status);
-        queue_fault_scalar(" type=", r->header.type);
+        queue_fault_scalar(" status=", wire_request(device, r)->status);
+        queue_fault_scalar(" type=", r->wire.header.type);
         queue_fault_scalar(" bytes=", r->data_length);
-        queue_fault_scalar(" sector=", r->header.sector);
+        queue_fault_scalar(" sector=", r->wire.header.sector);
         queue_fault_scalar(" deadline=", r->deadline);
         block_puts("\n");
     }
@@ -680,12 +757,13 @@ snapshot:
         }
         /* modern IN 的 status 在全部数据之后；短完成并不覆盖它。合法
          * used 已结束此请求 DMA，按请求失败归还，不因此复位其他 owner。 */
-        int short_read = !legacy_transport(device) && r->header.type == VIRTIO_BLOCK_REQUEST_IN &&
+        int short_read = !legacy_transport(device) && r->wire.header.type == VIRTIO_BLOCK_REQUEST_IN &&
             completion.length != r->data_length + 1;
+        unsigned char device_status = wire_request(device, r)->status;
         r->result = short_read ? KERNEL_BLOCK_STATUS_IO :
-            r->status == VIRTIO_BLOCK_STATUS_OK ? KERNEL_BLOCK_STATUS_OK :
-            r->status == VIRTIO_BLOCK_STATUS_UNSUPPORTED ? KERNEL_BLOCK_STATUS_UNSUPPORTED : KERNEL_BLOCK_STATUS_IO;
-        if (!short_read && r->status > VIRTIO_BLOCK_STATUS_UNSUPPORTED) {
+            device_status == VIRTIO_BLOCK_STATUS_OK ? KERNEL_BLOCK_STATUS_OK :
+            device_status == VIRTIO_BLOCK_STATUS_UNSUPPORTED ? KERNEL_BLOCK_STATUS_UNSUPPORTED : KERNEL_BLOCK_STATUS_IO;
+        if (!short_read && device_status > VIRTIO_BLOCK_STATUS_UNSUPPORTED) {
             diagnose_queue_fault(device, "device-status", used_index, observed_count, pending, &item);
             fail_device(device, KERNEL_BLOCK_STATUS_IO); return;
         }
@@ -1045,10 +1123,15 @@ static void enqueue_request(struct virtio_block_device *device, struct block_req
 {
     if (r->state != 1 || r->owner != kernel_io_context_current()) __builtin_trap();
     int flushing = type == VIRTIO_BLOCK_REQUEST_FLUSH;
-    r->header = (struct virtio_block_request_header){type, 0, sector};
-    r->status = UINT8_MAX; r->state = 2;
-    if (type == VIRTIO_BLOCK_REQUEST_WRITE_ZEROES)
-        data_length = r->zero_range.sectors * VIRTIO_BLOCK_SECTOR_SIZE;
+    struct block_request_wire *wire = wire_request(device, r);
+    r->wire.header = (struct virtio_block_request_header){type, 0, sector};
+    if (wire != &r->wire) wire->header = r->wire.header;
+    wire->status = UINT8_MAX;
+    r->state = 2;
+    if (type == VIRTIO_BLOCK_REQUEST_WRITE_ZEROES) {
+        if (wire != &r->wire) wire->zero_range = r->wire.zero_range;
+        data_length = r->wire.zero_range.sectors * VIRTIO_BLOCK_SECTOR_SIZE;
+    }
     r->data_length = data_length; r->bounce_used = bounce;
     uint64_t publish_now = time_now();
     r->deadline = publish_now + device->timeout_ticks;
@@ -1110,7 +1193,7 @@ static void publish_direct_chain(struct virtio_block_device *device,
     uint32_t data_length = 0;
     struct virtio_descriptor *d = device->queue.descriptors;
     uint64_t physical = request_physical(device, r);
-    d[indices[0]] = (struct virtio_descriptor){physical, sizeof(r->header), VIRTQ_DESC_NEXT, indices[1]};
+    d[indices[0]] = (struct virtio_descriptor){physical, sizeof(r->wire.header), VIRTQ_DESC_NEXT, indices[1]};
     for (unsigned i = 0; i < count; i++) {
         if (data_length > UINT32_MAX - segments[i].length ||
             segments[i].address > UINT64_MAX - segments[i].length) __builtin_trap();
@@ -1118,7 +1201,7 @@ static void publish_direct_chain(struct virtio_block_device *device,
         d[indices[i + 1]] = (struct virtio_descriptor){segments[i].address, segments[i].length,
             VIRTQ_DESC_NEXT | (type == VIRTIO_BLOCK_REQUEST_IN ? VIRTQ_DESC_WRITE : 0), indices[i + 2]};
     }
-    d[indices[count + 1]] = (struct virtio_descriptor){physical + offsetof(struct block_request, status), 1, VIRTQ_DESC_WRITE, 0};
+    d[indices[count + 1]] = (struct virtio_descriptor){physical + offsetof(struct block_request_wire, status), 1, VIRTQ_DESC_WRITE, 0};
     enqueue_request(device,r,type,sector,indices[0],data_length,bounce,mask);
 }
 
@@ -1184,9 +1267,9 @@ static void finish_indirect_table(struct virtio_block_device *device, struct blo
     struct virtio_descriptor *table, unsigned segments)
 {
     uint64_t physical = request_physical(device, request);
-    table[0] = (struct virtio_descriptor){physical, sizeof(request->header), VIRTQ_DESC_NEXT, 1};
+    table[0] = (struct virtio_descriptor){physical, sizeof(request->wire.header), VIRTQ_DESC_NEXT, 1};
     table[segments + 1] = (struct virtio_descriptor){
-        physical + offsetof(struct block_request, status), 1, VIRTQ_DESC_WRITE, 0};
+        physical + offsetof(struct block_request_wire, status), 1, VIRTQ_DESC_WRITE, 0};
 }
 
 static void publish_indirect(struct virtio_block_device *device, struct block_request *request,
@@ -1256,9 +1339,9 @@ static enum kernel_block_status finish_request(struct virtio_block_device *devic
     if (r->cost_woken) kernel_cost_add_tag(r->cost_tag, COST_IO_COMPLETE_TO_RESUME, kernel_cost_clock() - r->cost_completed);
 #endif
     r->state = 1;
-    if (r->header.type == VIRTIO_BLOCK_REQUEST_FLUSH) device->statistics.flush_requests++;
+    if (r->wire.header.type == VIRTIO_BLOCK_REQUEST_FLUSH) device->statistics.flush_requests++;
     else {
-        if (r->header.type == VIRTIO_BLOCK_REQUEST_IN) device->statistics.sectors_read += r->data_length / 512;
+        if (r->wire.header.type == VIRTIO_BLOCK_REQUEST_IN) device->statistics.sectors_read += r->data_length / 512;
         else device->statistics.sectors_written += r->data_length / 512;
         if (r->bounce_used) device->statistics.bounce_requests++; else device->statistics.direct_requests++;
     }
@@ -1282,7 +1365,7 @@ static enum kernel_block_status wait_request_locked(struct virtio_block_device *
             collect_used_locked(device);
         }
         if (r->state!=2) break;
-        if (r->header.type == VIRTIO_BLOCK_REQUEST_FLUSH) {
+        if (r->wire.header.type == VIRTIO_BLOCK_REQUEST_FLUSH) {
             /* A host backing-file flush has no bounded completion time. Keep
              * the request and barrier until the device publishes its result. */
             r->deadline = time_now() + device->timeout_ticks;
@@ -1342,12 +1425,12 @@ static enum kernel_block_status virtio_block_zero(void *context, uint64_t offset
     if (request) {
         uint64_t sector = offset / VIRTIO_BLOCK_SECTOR_SIZE;
         uint64_t remaining = size / VIRTIO_BLOCK_SECTOR_SIZE;
-        uint64_t address = request_physical(device, request) + offsetof(struct block_request, zero_range);
+        uint64_t address = request_physical(device, request) + offsetof(struct block_request_wire, zero_range);
         do {
             uint32_t count = remaining < device->max_zero_sectors ? remaining : device->max_zero_sectors;
-            request->zero_range = (struct virtio_block_zero_range){.sector=sector, .sectors=count};
+            request->wire.zero_range = (struct virtio_block_zero_range){.sector=sector, .sectors=count};
             result = submit_request(device, request, VIRTIO_BLOCK_REQUEST_WRITE_ZEROES,
-                0, address, sizeof(request->zero_range), 0);
+                0, address, sizeof(request->wire.zero_range), 0);
             sector += count;
             remaining -= count;
         } while (remaining && result == KERNEL_BLOCK_STATUS_OK);
@@ -1377,15 +1460,16 @@ static enum kernel_block_status transfer_read(struct virtio_block_device *device
         if (sector_offset == 0U && size >= VIRTIO_BLOCK_SECTOR_SIZE) {
             size_t direct_size = size;
             const size_t maximum_direct_size = device->max_segment_size;
+            bool staged = device->dma_buffers.memory != NULL;
 
-            if (direct_size > maximum_direct_size) {
-                direct_size = maximum_direct_size;
-            }
-            direct_size &= ~(size_t)(VIRTIO_BLOCK_SECTOR_SIZE - 1U);
-            if (!device->dma_address(output,
-                                     direct_size,
-                                     &data_address)) {
-                direct_size = 0U;
+            if (staged) {
+                direct_size = dma_buffer_length(device, size);
+                data_address = device->dma_buffers.physical + dma_buffer_offset(device, r);
+            } else {
+                if (direct_size > maximum_direct_size)
+                    direct_size = maximum_direct_size;
+                direct_size &= ~(size_t)(VIRTIO_BLOCK_SECTOR_SIZE - 1U);
+                if (!device->dma_address(output, direct_size, &data_address)) direct_size = 0;
             }
             if (direct_size != 0U) {
                 enum kernel_block_status status = submit_request(
@@ -1394,11 +1478,13 @@ static enum kernel_block_status transfer_read(struct virtio_block_device *device
                     sector,
                     data_address,
                     (uint32_t)direct_size,
-                    0);
+                    staged ? BLOCK_BOUNCE_DMA_BUFFER : 0);
 
                 if (status != KERNEL_BLOCK_STATUS_OK) {
                     return status;
                 }
+                if (staged) bytes_copy(output, (unsigned char *)device->dma_buffers.memory +
+                                      dma_buffer_offset(device, r), direct_size);
                 output += direct_size;
                 offset += direct_size;
                 size -= direct_size;
@@ -1457,15 +1543,18 @@ static enum kernel_block_status transfer_write(struct virtio_block_device *devic
         if (sector_offset == 0U && size >= VIRTIO_BLOCK_SECTOR_SIZE) {
             size_t direct_size = size;
             const size_t maximum_direct_size = device->max_segment_size;
+            bool staged = device->dma_buffers.memory != NULL;
 
-            if (direct_size > maximum_direct_size) {
-                direct_size = maximum_direct_size;
-            }
-            direct_size &= ~(size_t)(VIRTIO_BLOCK_SECTOR_SIZE - 1U);
-            if (!device->dma_address(input,
-                                     direct_size,
-                                     &data_address)) {
-                direct_size = 0U;
+            if (staged) {
+                direct_size = dma_buffer_length(device, size);
+                uint32_t buffer_offset = dma_buffer_offset(device, r);
+                data_address = device->dma_buffers.physical + buffer_offset;
+                bytes_copy((unsigned char *)device->dma_buffers.memory + buffer_offset, input, direct_size);
+            } else {
+                if (direct_size > maximum_direct_size)
+                    direct_size = maximum_direct_size;
+                direct_size &= ~(size_t)(VIRTIO_BLOCK_SECTOR_SIZE - 1U);
+                if (!device->dma_address(input, direct_size, &data_address)) direct_size = 0;
             }
             if (direct_size != 0U) {
                 enum kernel_block_status status = submit_request(
@@ -1474,7 +1563,7 @@ static enum kernel_block_status transfer_write(struct virtio_block_device *devic
                     sector,
                     data_address,
                     (uint32_t)direct_size,
-                    0);
+                    staged ? BLOCK_BOUNCE_DMA_BUFFER : 0);
 
                 if (status != KERNEL_BLOCK_STATUS_OK) {
                     return status;
@@ -1568,6 +1657,14 @@ static void batch_sector_dependencies(const struct batch_transfer *parts,
     }
 }
 
+static uint32_t batch_dma_buffer_length(const struct virtio_block_device *device,
+                                        const struct batch_transfer *part)
+{
+    if (!device->dma_buffers.memory || part->modify_ready || part->offset % VIRTIO_BLOCK_SECTOR_SIZE)
+        return 0;
+    return dma_buffer_length(device, part->remaining);
+}
+
 static void publish_batch_part(struct virtio_block_device *device,
     struct batch_transfer *parts, size_t count, size_t index,
     int writing, int ordered, unsigned free, struct virtio_descriptor *scratch,
@@ -1575,6 +1672,29 @@ static void publish_batch_part(struct virtio_block_device *device,
 {
     struct batch_transfer *part = &parts[index];
     struct block_request *r = part->request;
+    uint32_t staged = batch_dma_buffer_length(device, part);
+    if (staged) {
+        struct virtio_descriptor segment = {
+            .address = device->dma_buffers.physical + dma_buffer_offset(device, r),
+            .length = staged,
+        };
+        part->copied = staged;
+        r->batch_members = UINT32_C(1) << index;
+        uint32_t type = writing ? VIRTIO_BLOCK_REQUEST_OUT : VIRTIO_BLOCK_REQUEST_IN;
+        uint64_t sector = part->offset / VIRTIO_BLOCK_SECTOR_SIZE;
+        if (free < 3 && device->max_indirect_segments) {
+            uint64_t address;
+            struct virtio_descriptor *table = request_indirect_table(device, r, &address);
+            table[1] = segment;
+            table[1].flags = VIRTQ_DESC_NEXT | (writing ? 0 : VIRTQ_DESC_WRITE);
+            table[1].next = 2;
+            finish_indirect_table(device, r, table, 1);
+            publish_indirect(device, r, type, sector, address, 3, staged, BLOCK_BOUNCE_DMA_BUFFER);
+        } else if (publish_segments(device, r, type, sector, &segment, 1, BLOCK_BOUNCE_DMA_BUFFER)
+                   != KERNEL_BLOCK_STATUS_OK)
+            __builtin_trap();
+        return;
+    }
     /* Caller checked descriptor admission under the same device lock. */
     struct virtio_descriptor *table = NULL, *segments = scratch;
     uint64_t table_address = 0;
@@ -1593,7 +1713,7 @@ static void publish_batch_part(struct virtio_block_device *device,
     uint16_t flags = VIRTQ_DESC_NEXT | (writing ? 0 : VIRTQ_DESC_WRITE);
     size_t next = index;
     uint64_t offset = part->offset;
-    if (!part->modify_ready) {
+    if (!device->dma_buffers.memory && !part->modify_ready) {
         do {
             struct batch_transfer *candidate = &parts[next];
             if ((candidate->offset + candidate->copied) % VIRTIO_BLOCK_SECTOR_SIZE ||
@@ -1633,7 +1753,7 @@ static void publish_batch_part(struct virtio_block_device *device,
         members = UINT32_C(1) << index;
         if (writing) {
             if (!part->modify_ready && (skip || part->copied < VIRTIO_BLOCK_SECTOR_SIZE)) type = VIRTIO_BLOCK_REQUEST_IN;
-            else bytes_copy(r->bounce + skip, part->buffer, part->copied);
+            else bytes_copy(wire_request(device, r)->bounce + skip, part->buffer, part->copied);
         }
         segments[0] = (struct virtio_descriptor){
             device->queue_physical_address + bounce_offset(device, r), VIRTIO_BLOCK_SECTOR_SIZE,
@@ -1744,7 +1864,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
             if (writing && result == KERNEL_BLOCK_STATUS_OK && status != KERNEL_BLOCK_STATUS_OK) result = status;
             uint32_t members = r->batch_members;
             dma_parts &= ~members;
-            if (writing && status == KERNEL_BLOCK_STATUS_OK && r->header.type == VIRTIO_BLOCK_REQUEST_IN) {
+            if (writing && status == KERNEL_BLOCK_STATUS_OK && r->wire.header.type == VIRTIO_BLOCK_REQUEST_IN) {
                 part->modify_ready = 1;
                 continue;
             }
@@ -1754,9 +1874,11 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 struct batch_transfer *member = &parts[j];
                 if (status == KERNEL_BLOCK_STATUS_OK) {
                     if (reads && r->bounce_used) {
+                        const unsigned char *data = r->bounce_used == BLOCK_BOUNCE_DMA_BUFFER ?
+                            (unsigned char *)device->dma_buffers.memory + dma_buffer_offset(device, r) :
+                            wire_request(device, r)->bounce + member->offset % VIRTIO_BLOCK_SECTOR_SIZE;
                         kernel_irq_lock_release(&guard);
-                        bytes_copy(member->buffer, r->bounce + member->offset % VIRTIO_BLOCK_SECTOR_SIZE,
-                                   member->copied);
+                        bytes_copy(member->buffer, data, member->copied);
                         kernel_irq_lock_acquire(block_metadata(device),&guard);
                     }
                     member->offset += member->copied; member->buffer += member->copied;
@@ -1839,6 +1961,23 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 part->request->completion = &workspace->done;
                 owned |= bit;
             }
+            uint32_t staging = writing && !part->copied ? batch_dma_buffer_length(device, part) : 0;
+            if (staging) {
+                /* Ownership of the reserved slot protects the buffer while
+                 * another CPU submits or processes a completion. */
+                unsigned char *buffer = (unsigned char *)device->dma_buffers.memory +
+                    dma_buffer_offset(device, part->request);
+                kernel_irq_lock_release(&guard);
+                bytes_copy(buffer, part->buffer, staging);
+                part->copied = staging;
+                kernel_irq_lock_acquire(block_metadata(device), &guard);
+                if (!device_live(device)) {
+                    result = KERNEL_BLOCK_STATUS_IO;
+                    break;
+                }
+                free = free_descriptors(device);
+                if (free < min_free) break;
+            }
             publish_batch_part(device, parts, count, i, writing, writing || ordered_reads, free,
                 workspace->segments, serialize_sectors ? predecessors : NULL, remaining_parts);
             published++;
@@ -1851,7 +1990,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 ready_mask &= ~members;
             }
         }
-        if (published && notify_requests(device) != VIRTIO_OK) __builtin_trap();
+        if (published && device_live(device) && notify_requests(device) != VIRTIO_OK) __builtin_trap();
         if (writing && result != KERNEL_BLOCK_STATUS_OK) {
             for (uint32_t requests = owned; requests; requests &= requests - 1) {
                 unsigned i = first_descriptor(requests);
@@ -1999,6 +2138,27 @@ static struct phase_write prepare_phase_write(struct virtio_block_device *device
     write.sector = offset / VIRTIO_BLOCK_SECTOR_SIZE;
     unsigned segments = 0;
     uint32_t maximum = device->block.write_phase_bytes;
+    if (device->dma_buffers.memory) {
+        uint32_t buffer_offset = dma_buffer_offset(device, request);
+        unsigned char *buffer = (unsigned char *)device->dma_buffers.memory + buffer_offset;
+        do {
+            struct kernel_block_span *span = &source->span;
+            size_t length = span->size;
+            if (length > maximum - write.bytes) length = maximum - write.bytes;
+            bytes_copy(buffer + write.bytes, span->buffer, length);
+            span->offset += length;
+            span->buffer = (const unsigned char *)span->buffer + length;
+            span->size -= length;
+            write.bytes += length;
+        } while (write.bytes < maximum && phase_source_ready(source) &&
+            source->span.offset == offset + write.bytes);
+        table[1] = (struct virtio_descriptor){device->dma_buffers.physical + buffer_offset,
+                                             write.bytes, VIRTQ_DESC_NEXT, 2};
+        finish_indirect_table(device, request, table, 1);
+        write.descriptors = 3;
+        write.bounce = BLOCK_BOUNCE_DMA_BUFFER;
+        return write;
+    }
     do {
         struct kernel_block_span *span = &source->span;
         size_t remaining = span->size;
@@ -2009,7 +2169,7 @@ static struct phase_write prepare_phase_write(struct virtio_block_device *device
         if (!length) {
             if (segments) break;
             length = VIRTIO_BLOCK_SECTOR_SIZE;
-            bytes_copy(request->bounce, span->buffer, length);
+            bytes_copy(wire_request(device, request)->bounce, span->buffer, length);
             table[1] = (struct virtio_descriptor){
                 device->queue_physical_address + bounce_offset(device, request), length, VIRTQ_DESC_NEXT, 2};
             segments = 1;
@@ -2242,7 +2402,7 @@ static enum kernel_block_status virtio_block_read_batch(void *context,
 {
     struct virtio_block_device *device = current_queue(context);
     struct virtio_descriptor segments[VIRTIO_BLOCK_INLINE_READ_SPANS];
-    unsigned used = single_read_request(device, spans, count, segments);
+    unsigned used = device->dma_buffers.memory ? 0 : single_read_request(device, spans, count, segments);
     /* Adjacent disk spans that fit one request complete together. Their
      * original boundaries still determine how much each caller receives. */
     if (used) {
@@ -2301,11 +2461,26 @@ static enum virtio_block_status initialize_queue(struct virtio_block_device *que
     queue->queue_memory = queue_memory;
     bytes_zero(queue_memory,
                (size_t)BOAROS_PAGE_SIZE << queue->queue_allocation_order);
+    struct virtio_transport *transport = block_transport(queue);
+    if (transport->dma_isolated) {
+        status = allocate_private_storage(queue, &queue->private_requests,
+                                          slot_count(queue) * REQUEST_STRIDE, false);
+        if (status != VIRTIO_BLOCK_DRIVER_STATUS_OK) return status;
+        status = allocate_private_storage(queue, &queue->dma_buffers,
+                                          slot_count(queue) * VIRTIO_BLOCK_TRANSFER_BYTES, true);
+        if (status != VIRTIO_BLOCK_DRIVER_STATUS_OK) return status;
+        if (transport->ops.dma_map(transport->context, queue->queue_physical_address,
+                                   queue->queue_allocation_order))
+            return VIRTIO_BLOCK_DRIVER_STATUS_DEVICE;
+        queue->queue_dma_mapped = true;
+        if (queue->block.write_phase_bytes)
+            queue->block.write_phase_bytes = dma_buffer_length(queue, VIRTIO_BLOCK_TRANSFER_BYTES);
+    }
 
     if (virtio_split_initialize(&queue->queue, queue_memory,
         (size_t)BOAROS_PAGE_SIZE << queue->queue_allocation_order, queue->queue_size,
         queue_avail_offset(queue), queue_used_offset(queue)) != VIRTIO_OK) __builtin_trap();
-    if (virtio_transport_queue(block_transport(queue), queue->queue_index, queue->queue_size,
+    if (virtio_transport_queue(transport, queue->queue_index, queue->queue_size,
         queue->queue_physical_address, queue_avail_offset(queue), queue_used_offset(queue),
         BOAROS_PAGE_SIZE) != VIRTIO_OK)
         return VIRTIO_BLOCK_DRIVER_STATUS_UNSUPPORTED;
@@ -2322,6 +2497,13 @@ static enum virtio_block_status initialize_queue(struct virtio_block_device *que
             release_pool(queue, queue->indirect_physical, queue->indirect_memory, VIRTIO_BLOCK_INDIRECT_POOL_PAGES);
             queue->max_indirect_segments = 0;
             queue->block.write_phase_bytes = 0;
+        } else if (transport->dma_isolated) {
+            for (unsigned i = 0; i < table_pages; ++i) {
+                memset(queue->indirect_memory[i], 0, BOAROS_PAGE_SIZE);
+                if (transport->ops.dma_map(transport->context, queue->indirect_physical[i], 0))
+                    return VIRTIO_BLOCK_DRIVER_STATUS_DEVICE;
+                ++queue->indirect_mapped;
+            }
         }
     }
 
@@ -2389,6 +2571,8 @@ enum virtio_block_status virtio_block_init(
         !page_allocator || !dma_address || !timebase_frequency)
         return VIRTIO_BLOCK_DRIVER_STATUS_INVALID;
     if (transport->version!=1 && transport->version!=2) return VIRTIO_BLOCK_DRIVER_STATUS_UNSUPPORTED;
+    if (transport->dma_isolated && (!transport->ops.dma_map || !transport->ops.dma_unmap))
+        return VIRTIO_BLOCK_DRIVER_STATUS_INVALID;
     kernel_raw_lock_init(&result.metadata,KERNEL_RAW_RANK_OBJECT);
     result.page_allocator=page_allocator;result.dma_address=dma_address;result.transport=*transport;
     result.transport_version=transport->version;

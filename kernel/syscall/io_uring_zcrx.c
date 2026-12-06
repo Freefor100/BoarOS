@@ -98,8 +98,15 @@ static void provider_set_attached(void *context,int attached)
     struct kernel_io_uring_zcrx *area = context;
     __atomic_store_n(&area->attached,(unsigned)attached,__ATOMIC_RELEASE);
 }
+static uint64_t provider_dma_frame(void *context, unsigned index)
+{
+    const struct kernel_io_uring_zcrx *area = context;
+    if (index >= area->acquired_slots) __builtin_trap();
+    return area->slots[index].pin.physical;
+}
 static const struct kernel_network_igb_zc_ops provider_ops = {
     .take = provider_take, .put = provider_put,
+    .dma_frame = provider_dma_frame,
     .set_attached = provider_set_attached,
 };
 
@@ -321,7 +328,8 @@ int kernel_io_uring_zcrx_register(struct kernel_heap *heap,struct kernel_mm *mm,
         if (!error) error = copy_out(mm,reg.region_ptr,&region,sizeof(region));
         if (!error) error = copy_out(mm,reg.area_ptr,&memory,sizeof(memory));
     }
-    if (!error) error = kernel_network_igb_zc_attach(area->ifindex,reg.rx_queue,&provider_ops,area);
+    if (!error) error = kernel_network_igb_zc_attach(area->ifindex, reg.rx_queue,
+        &provider_ops, area, area->acquired_slots);
     if (error) (void)kernel_io_uring_zcrx_release(owner);
     return error;
 }

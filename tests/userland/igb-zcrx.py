@@ -13,7 +13,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'tests/diff-abi')]
-from arch_profiles import PROFILES, aarch64_pci_root_success
+from arch_profiles import (AARCH64_SMMUV3_EVENTS, PROFILES, aarch64_pci_root_success,
+                           aarch64_verify_smmuv3)
 import harness
 
 PEER_MAC = bytes.fromhex('525400010203')
@@ -146,6 +147,8 @@ def transfer(peer):
 
 def run(args):
     profile = PROFILES.get(args.arch)
+    if args.smmuv3 and profile:
+        raise ValueError('the SMMUv3 profile requires AArch64')
     work = Path(tempfile.mkdtemp(prefix='igb-zcrx-', dir=ROOT / 'build'))
     root = harness.fixture(work, args.program.resolve())
     log, trace = work / 'guest.log', work / 'dma.trace'
@@ -161,7 +164,8 @@ def run(args):
             block = profile.block('modern')
         else:
             qemu = args.qemu or 'qemu-system-aarch64'
-            command = [qemu, '-machine', 'virt,gic-version=3', '-cpu', 'cortex-a57',
+            machine = 'virt,gic-version=3' + (',iommu=smmuv3' if args.smmuv3 else '')
+            command = [qemu, '-machine', machine, '-cpu', 'cortex-a57',
                        '-smp', str(args.cpus), '-m', '512M', '-kernel', str(args.kernel.resolve()),
                        '-nographic', '-no-reboot']
             block = 'virtio-blk-device,drive=root'
@@ -170,8 +174,13 @@ def run(args):
         command += ['-drive', f'file={root},if=none,format=raw,id=root',
                     '-device', block, '-netdev',
                     f'socket,id=peer,connect=127.0.0.1:{listener.getsockname()[1]}',
-                    '-device', 'igb,addr=4,netdev=peer,mac=52:54:00:12:34:56',
-                    '-trace', f'enable=igb_rx_desc_buff_write,file={trace}']
+                    '-device', 'igb,addr=4,netdev=peer,mac=52:54:00:12:34:56']
+        events = ['igb_rx_desc_buff_write']
+        if args.smmuv3:
+            events.extend(AARCH64_SMMUV3_EVENTS)
+        event_file = work / 'trace-events'
+        event_file.write_text('\n'.join(events) + '\n')
+        command += ['-trace', f'events={event_file},file={trace}']
         with subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT) as guest:
             try:
                 peer, _ = listener.accept()
@@ -207,6 +216,8 @@ def run(args):
             direct += 1
     if direct != TOTAL // CHUNK:
         raise RuntimeError(f'only {direct} TCP payloads directly reached registered pages: {trace}')
+    if args.smmuv3:
+        aarch64_verify_smmuv3(output, trace, {0x20}, require_doorbell=True)
     harness.run_logged(['e2fsck', '-fn', str(root)], work / 'fsck.log', timeout=30)
     root.unlink()
     print(f'PASS ZCRX {args.arch} cpus={args.cpus} direct_payloads={direct}: {log}')
@@ -217,6 +228,7 @@ if __name__ == '__main__':
     parser.add_argument('--arch', choices=(*PROFILES, 'aarch64'), default='riscv')
     parser.add_argument('--cpus', type=int, default=1)
     parser.add_argument('--qemu')
+    parser.add_argument('--smmuv3', action='store_true')
     parser.add_argument('--kernel', type=Path, required=True)
     parser.add_argument('--program', type=Path, required=True)
     run(parser.parse_args())

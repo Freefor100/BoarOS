@@ -88,6 +88,8 @@ else:
              'virtio-blk-device,drive=root')
     if args.smmuv3 and args.pci_root:
         block += ',iommu_platform=on'
+# Keep root disk routing fixed while varying the separate NVMe controller.
+block += ',num-queues=1'
 if args.multi_queue:
     command += ['-append', 'boaros.nvme_multiqueue=1']
 nvme = 'nvme,drive=nv0,serial=boaros,addr=3'
@@ -127,7 +129,8 @@ harness.run_logged(command, log, timeout=45)
 output = log.read_text()
 if args.smmuv3:
     requesters = {0x18, 0x38} if args.pci_root else {0x18}
-    aarch64_verify_smmuv3(output, trace, requesters, require_doorbell=args.msix)
+    aarch64_verify_smmuv3(output, trace, requesters, require_doorbell=args.msix,
+                          isolated_devices=len(requesters))
 root_success = (profile.root_success(output, 0) if profile else
                 aarch64_pci_root_success(output, args.cpus, require_pin_irq=not args.msix))
 success = 'NVME RESET PASS' if args.timeout_reset else 'NVME ALL PASS'

@@ -8,6 +8,7 @@
 #include <kernel/physical_page.h>
 #include <kernel/scheduler.h>
 
+#include <stdbool.h>
 #include <stdint.h>
 
 enum virtio_block_status {
@@ -58,6 +59,12 @@ struct virtio_block_statistics {
 #define VIRTIO_BLOCK_INDIRECT_POOL_PAGES \
     ((VIRTIO_BLOCK_REQUEST_SLOTS * VIRTIO_BLOCK_INDIRECT_TABLE_BYTES + BOAROS_PAGE_SIZE - 1U) / BOAROS_PAGE_SIZE)
 
+struct virtio_block_allocation {
+    void *memory;
+    uint64_t physical;
+    unsigned order;
+};
+
 struct virtio_block_device {
     struct kernel_block_device block;
     struct physical_page_allocator *page_allocator;
@@ -92,6 +99,10 @@ struct virtio_block_device {
     uint64_t extra_queue_pages;
     uint16_t queue_index, queue_count;
     unsigned extra_queue_order;
+    /* Translated PCI excludes software request ownership from device access. */
+    struct virtio_block_allocation private_requests, dma_buffers;
+    unsigned indirect_mapped;
+    bool queue_dma_mapped;
 };
 
 enum virtio_block_status virtio_block_init(struct virtio_block_device *,

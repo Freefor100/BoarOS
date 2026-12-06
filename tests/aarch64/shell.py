@@ -97,6 +97,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
     if rng_probe:
         add_rng_probe(image, rng_probe, directory)
     block = "virtio-blk-pci,drive=root,addr=1,disable-legacy=on" if pci_network else "virtio-blk-device,drive=root"
+    if pci_msix:
+        block += f",num-queues={cpus}"
     if smmuv3:
         block += ",iommu_platform=on"
     command = [
@@ -251,8 +253,17 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         irqs = re.search(rb"AArch64 PCI interrupts=(0x[0-9a-f]+)", output)
         if pci_msix:
             # PCI slots 1, 5 and 9 contain block, network and entropy respectively.
-            # The entropy worker uses CPU0. The other two devices rotate from CPU1.
-            expected = {(0x08, 0): 1 % cpus, (0x28, 0): 2 % cpus, (0x28, 1): 2 % cpus, (0x48, 0): 0}
+            # The disk specifies its targets. The network's automatic route
+            # starts at CPU1 in SMP and the entropy worker stays on CPU0.
+            expected = {(0x28, 0): 1 % cpus, (0x28, 1): 1 % cpus, (0x48, 0): 0}
+            disk_queues = {int(queue, 16): (int(requests, 16), int(count, 16))
+                for queue, requests, count in re.findall(
+                    rb"VirtIO blk disk=0xfc00 queue=(0x[0-9a-f]+) requests=(0x[0-9a-f]+) interrupts=(0x[0-9a-f]+)",
+                    output)}
+            if set(disk_queues) != set(range(cpus)) or not any(
+                    requests and count for requests, count in disk_queues.values()):
+                raise SystemExit(f"AArch64 {label}: missing disk queue activity {disk_queues}. See {log}")
+            expected.update({(0x08, queue): queue for queue, (_, count) in disk_queues.items() if count})
             delivered = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.findall(
                 rb"AArch64 ITS BDF (0x[0-9a-f]+) event=(\d+) CPU (\d+) interrupts=(0x[0-9a-f]+)", output)
                 if int(count, 16)}
@@ -261,9 +272,13 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         elif not irqs or not int(irqs[1], 16):
             raise SystemExit(f"AArch64 {label}: missing PCI interrupt delivery. See {log}")
     if smmuv3:
+        if pci_network == "virtio":
+            tx = re.search(rb" tx-sg=(\d+) tx-deferred-peak=\d+ tx-copy=(\d+)", output)
+            if not tx or int(tx[1]) or not int(tx[2]):
+                raise SystemExit(f"AArch64 {label}: network TX did not use the isolated buffer pool. See {log}")
         try:
             aarch64_verify_smmuv3(output.decode(errors="replace"), trace, {0x08, 0x28, 0x48},
-                                  require_doorbell=pci_msix)
+                                  require_doorbell=pci_msix, isolated_devices=3)
         except RuntimeError as error:
             raise SystemExit(f"AArch64 {label}: {error}. See {trace}") from error
     stored = subprocess.run(["debugfs", "-R", "cat /aarch64-proof", str(image)],

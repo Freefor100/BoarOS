@@ -46,10 +46,10 @@ struct network_igb_area {
     struct kernel_network *network;
     struct netif secondary;
     uint64_t free_buffers, physical, header_physical;
-    unsigned loans, order, header_order;
+    unsigned loans, order, header_order, provider_mapped;
     const struct kernel_network_igb_zc_ops *ops;
     void *provider;
-    bool isolated;
+    bool isolated, payload_mapped, headers_mapped;
 };
 struct kernel_network {
     struct virtio_net_device *device;
@@ -125,7 +125,7 @@ static err_t submit_link_frame(struct netif *interface, struct pbuf *p, int more
         return error ? ERR_IF : ERR_OK;
     }
     /* 零拷贝候选：整链为可 DMA 的 PBUF_RAM/POOL、段数受限且地址可换算。 */
-    if (p->tot_len != 0 && p->tot_len <= 1514) {
+    if (!n->device->transport.dma_isolated && p->tot_len != 0 && p->tot_len <= 1514) {
         struct virtio_net_tx_segment segments[VIRTIO_NET_TX_SEGMENTS];
         unsigned count = 0;
         int eligible = 1;
@@ -763,6 +763,9 @@ static void igb_worker(void *context)
 static void igb_release_area(struct network_igb_area *area)
 {
     struct kernel_network *n = area->network;
+    if (area->provider_mapped) __builtin_trap();
+    if (area->payload_mapped) kernel_igb_dma_unmap(n->igb, area->physical, area->order);
+    if (area->headers_mapped) kernel_igb_dma_unmap(n->igb, area->header_physical, area->header_order);
     if (area->physical && physical_page_release_order(n->heap->page_allocator,
         area->physical, area->order)) __builtin_trap();
     if (area->header_physical && physical_page_release_order(n->heap->page_allocator,
@@ -791,6 +794,14 @@ static int igb_prepare_area(struct kernel_network *n, struct network_igb_area **
     if (physical_page_map_owned(allocator, area->physical, &payload) ||
         physical_page_map_owned(allocator, area->header_physical, &headers))
         goto fail;
+    memset(payload, 0, (size_t)BOAROS_PAGE_SIZE << area->order);
+    memset(headers, 0, (size_t)BOAROS_PAGE_SIZE << area->header_order);
+    error = kernel_igb_dma_map(n->igb, area->physical, area->order);
+    if (error) goto fail;
+    area->payload_mapped = true;
+    error = kernel_igb_dma_map(n->igb, area->header_physical, area->header_order);
+    if (error) goto fail;
+    area->headers_mapped = true;
     for (unsigned i = 0; i < IGB_PORT_BUFFERS; i++) {
         struct network_igb_buffer *slot = &area->buffers[i];
         unsigned head = i * KERNEL_IGB_RX_HEADER;
@@ -903,18 +914,47 @@ static struct network_igb_area *igb_zc_by_index(uint32_t ifindex)
     return n->igb_zc;
 }
 
-int kernel_network_igb_zc_attach(uint32_t ifindex, unsigned queue,
+static void igb_zc_unmap_provider(struct network_igb_area *area,
     const struct kernel_network_igb_zc_ops *ops, void *provider)
 {
-    if (queue != 1 || !ops || !ops->take || !ops->put || !provider) return -KERNEL_EINVAL;
+    while (area->provider_mapped) {
+        unsigned index = --area->provider_mapped;
+        kernel_igb_dma_unmap(area->network->igb, ops->dma_frame(provider, index), 0);
+    }
+}
+
+static int igb_zc_map_provider(struct network_igb_area *area,
+    const struct kernel_network_igb_zc_ops *ops, void *provider, unsigned frames)
+{
+    struct kernel_igb_rx *device = area->network->igb;
+    if (!kernel_igb_dma_translated(device)) return 0;
+    for (unsigned index = 0; index < frames; ++index) {
+        int error = kernel_igb_dma_map(device, ops->dma_frame(provider, index), 0);
+        if (error) {
+            igb_zc_unmap_provider(area, ops, provider);
+            return error;
+        }
+        ++area->provider_mapped;
+    }
+    return 0;
+}
+
+int kernel_network_igb_zc_attach(uint32_t ifindex, unsigned queue,
+    const struct kernel_network_igb_zc_ops *ops, void *provider, unsigned frames)
+{
+    if (queue != 1 || !ops || !ops->take || !ops->put || !ops->dma_frame || !provider || !frames)
+        return -KERNEL_EINVAL;
     if (kernel_netns_tag(kernel_netns_current())) return -KERNEL_ENODEV;
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
     struct network_igb_area *area = igb_zc_by_index(ifindex);
     int error = -KERNEL_ENODEV;
     if (area) {
-        error = area->provider ? -KERNEL_EBUSY :
-            kernel_igb_zc_bind(area->network->igb, area->secondary.hwaddr);
+        error = area->provider ? -KERNEL_EBUSY : igb_zc_map_provider(area, ops, provider, frames);
+        if (!error) {
+            error = kernel_igb_zc_bind(area->network->igb, area->secondary.hwaddr);
+            if (error) igb_zc_unmap_provider(area, ops, provider);
+        }
         if (!error) {
             area->ops = ops;
             area->provider = provider;
@@ -937,6 +977,18 @@ static void igb_drain_area(struct network_igb_area *area)
         kernel_igb_rx_reap(dev, &packet, 1)) igb_return_buffer(packet.owner);
 }
 
+/* The caller has stopped the DMA queue before revoking the pinned pages. */
+static void igb_zc_release_provider(struct network_igb_area *area)
+{
+    const struct kernel_network_igb_zc_ops *ops = area->ops;
+    void *provider = area->provider;
+    igb_zc_unmap_provider(area, ops, provider);
+    area->ops = NULL;
+    area->provider = NULL;
+    igb_drain_area(area);
+    if (ops && ops->set_attached) ops->set_attached(provider, 0);
+}
+
 int kernel_network_igb_zc_detach(uint32_t ifindex, void *provider)
 {
     struct kernel_socket_protocol_scope scope;
@@ -946,12 +998,8 @@ int kernel_network_igb_zc_detach(uint32_t ifindex, void *provider)
     if (area && area->provider == provider) {
         error = kernel_igb_zc_stop(area->network->igb);
         if (!error) {
-            const struct kernel_network_igb_zc_ops *ops = area->ops;
             netif_set_link_down(&area->secondary);
-            area->ops = NULL;
-            area->provider = NULL;
-            igb_drain_area(area);
-            if (ops->set_attached) ops->set_attached(provider,0);
+            igb_zc_release_provider(area);
         }
     }
     kernel_socket_protocol_leave(&scope);
@@ -1028,7 +1076,7 @@ int kernel_network_stop(struct kernel_network **owner)
             return -KERNEL_EBUSY;
         }
         igb_drain_area(n->igb_area);
-        igb_drain_area(n->igb_zc);
+        igb_zc_release_provider(n->igb_zc);
         igb_release_area(n->igb_area);
         igb_release_area(n->igb_zc);
     }

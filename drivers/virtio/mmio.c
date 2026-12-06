@@ -41,6 +41,7 @@ enum virtio_status virtio_mmio_transport_initialize(struct virtio_transport *out
     t->context=(void *)mmio;t->version=version;t->device_id=device_id;
     t->kind=VIRTIO_TRANSPORT_MMIO;t->config_size=size-0x100;
     t->quiescent=0;t->negotiated=0;t->started=0;t->features=0;
+    t->access_platform=0;t->dma_isolated=0;
     t->ops.read=mmio_read;t->ops.write=mmio_write;t->ops.config_read=mmio_config;
     t->ops.ack_interrupt=mmio_ack;t->ops.register_irq=register_irq;
     t->ops.unregister_irq=unregister_irq;t->ops.prepare_queue=NULL;t->ops.register_queue_irqs=NULL;

@@ -1249,6 +1249,8 @@ $(AARCH64_PCI)/igb-zcrx: tests/userland/zcrx.c tests/build.mk
 test-aarch64-igb-zcrx: $(AARCH64_PCI)/igb-zcrx prepare-aarch64-user-smp-test
 	python3 -B tests/userland/igb-zcrx.py --arch aarch64 --cpus 2 --qemu "$(QEMU_AARCH64)" \
 	    --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $<
+	python3 -B tests/userland/igb-zcrx.py --arch aarch64 --cpus 2 --qemu "$(QEMU_AARCH64)" --smmuv3 \
+	    --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $<
 
 NVME_QUEUE_FLAGS := -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1
 NVME_RV_BUILD := build/riscv-user-smp4
@@ -1333,6 +1335,10 @@ test-aarch64-smmuv3: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_
 	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --pci-msix --smmuv3 \
 	    --output $(AARCH64_PCI)/smmuv3
+	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
+	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network igb --pci-msix --smmuv3 \
+	    --output $(AARCH64_PCI)/smmuv3/igb
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --cpus 2 --msix --pci-root --smmuv3 --program $(AARCH64_PCI)/nvme-probe --uring
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \

@@ -5,7 +5,7 @@ enum {
     PCI_VIRTIO_CONFIG_VECTOR = 16,
     PCI_VIRTIO_QUEUE_VECTOR = 26,
     PCI_VIRTIO_QUEUE_NOTIFY = 30,
-    VIRTIO_PCI_NET = 1, VIRTIO_PCI_RNG = 4,
+    VIRTIO_PCI_NET = 1, VIRTIO_PCI_BLOCK = 2, VIRTIO_PCI_RNG = 4,
 };
 #define PCI_VIRTIO_NO_PIN UINT32_MAX
 
@@ -225,15 +225,18 @@ enum virtio_status virtio_pci_transport_initialize(struct virtio_pci_transport *
         if (!host->map_msi || !host->unmap_msi) goto assigned;
         p->irq = PCI_VIRTIO_NO_PIN;
     }
+    int isolate = device_id == VIRTIO_PCI_BLOCK || device_id == VIRTIO_PCI_NET ||
+                  device_id == VIRTIO_PCI_RNG;
     p->transport=(struct virtio_transport){.context=p,.version=2,.device_id=device_id,
         .kind=VIRTIO_TRANSPORT_PCI,.config_size=p->caps.device.length,
         .access_platform=host->dma_translated,
+        .dma_isolated=host->dma_translated && isolate,
         .ops={pci_read,pci_write,pci_config,pci_ack,irq_register,irq_unregister,prepare_queue,
               pci_dma_map,pci_dma_unmap,register_queue_irqs}};
     /* 先确认旧queue停止，再开启bus-master；失败保留真实BAR owner。 */
     result=virtio_transport_reset(&p->transport);
     if(result!=VIRTIO_OK)return result;
-    if (pci_function_dma_attach(&p->function,device_id==VIRTIO_PCI_RNG)) return VIRTIO_STATE;
+    if (pci_function_dma_attach(&p->function,isolate)) return VIRTIO_STATE;
     host->write(host->context,bdf,4,2,(p->function.command|6)&~0x401U);
     return VIRTIO_OK;
 assigned:

@@ -465,6 +465,16 @@ static int allocate(struct virtio_net_device *d, unsigned order, uint64_t *phys,
     if (status != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
     if (physical_page_resolve(d->allocator, *phys, data) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
     memset(*data, 0, (size_t)BOAROS_PAGE_SIZE << order);
+    if (d->transport.dma_isolated) {
+        int error = d->transport.ops.dma_map(d->transport.context, *phys, order);
+        if (error) {
+            if (physical_page_release_order(d->allocator, *phys, order) != PHYSICAL_PAGE_STATUS_OK)
+                __builtin_trap();
+            *phys = 0;
+            *data = NULL;
+            return error;
+        }
+    }
     return 0;
 }
 static enum virtio_status setup_queue(struct virtio_net_device *d, unsigned q, unsigned size)
@@ -485,6 +495,8 @@ int virtio_net_init(struct virtio_net_device *d, const struct virtio_transport *
         !transport->ops.register_irq || !transport->ops.unregister_irq) return -KERNEL_EINVAL;
     if (transport->device_id != 1 || (transport->version != 1 && transport->version != 2) ||
         transport->config_size < 6) return -KERNEL_ENODEV;
+    if (transport->dma_isolated && (!transport->ops.dma_map || !transport->ops.dma_unmap))
+        return -KERNEL_EINVAL;
     kernel_raw_lock_init(&d->state, KERNEL_RAW_RANK_OBJECT);
     d->transport = *transport; d->allocator = allocator; d->frequency = frequency;
     d->irq_source = source; d->version = transport->version;
@@ -812,6 +824,7 @@ static int copy_data(const void *source, void *destination, uint32_t size)
 int virtio_net_send_segments(struct virtio_net_device *d,
     const struct virtio_net_tx_segment *segments, unsigned count, void *owner, int more)
 {
+    if (d->transport.dma_isolated) return -KERNEL_ENOTSUP;
     if (!segments || count == 0U || count > VIRTIO_NET_TX_SEGMENTS) return -KERNEL_EMSGSIZE;
     uint64_t total = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -983,6 +996,7 @@ int virtio_net_stop(struct virtio_net_device *d)
     if (!d || !d->transport.context) return 0;
     if (virtio_net_quiesce(d)) return -KERNEL_EIO;
     uint64_t queue_phys, rx_phys, tx_phys;
+    struct virtio_transport transport;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         /* DMA stop does not revoke a CPU copy, RX lease or protocol reference. */
@@ -992,9 +1006,15 @@ int virtio_net_stop(struct virtio_net_device *d)
         for (unsigned i = 0; i < VIRTIO_NET_BUFFERS; i++)
             if (d->tx_state[i] == TX_FILLING || d->tx_owner[i]) return -KERNEL_EBUSY;
         queue_phys = d->queue_phys; rx_phys = d->rx_phys; tx_phys = d->tx_phys;
+        transport = d->transport;
         d->queue_phys = d->rx_phys = d->tx_phys = 0;
         d->queues = d->rx_memory = d->tx_memory = 0;
         memset(d->split, 0, sizeof(d->split)); d->transport.context = 0;
+    }
+    if (transport.dma_isolated) {
+        if (tx_phys) transport.ops.dma_unmap(transport.context, tx_phys, d->buffer_order);
+        if (rx_phys) transport.ops.dma_unmap(transport.context, rx_phys, d->rx_buffer_order);
+        if (queue_phys) transport.ops.dma_unmap(transport.context, queue_phys, d->queue_order);
     }
     if (queue_phys && physical_page_release_order(d->allocator, queue_phys, d->queue_order) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
     if (rx_phys && physical_page_release_order(d->allocator, rx_phys, d->rx_buffer_order) != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();

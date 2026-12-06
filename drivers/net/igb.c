@@ -96,7 +96,7 @@ struct kernel_igb_rx {
     struct pci_msix msix;
     unsigned dma_order, tx_dma_order;
     unsigned tx_head, tx_tail, tx_published;
-    bool tx_reserving;
+    bool tx_reserving, rings_mapped, tx_mapped;
     uint8_t mac[6];
     enum igb_state state;
 };
@@ -211,6 +211,10 @@ static void release_storage(struct kernel_igb_rx *rx)
     else if (rx->irq) host->unregister_irq(host->context, rx->irq, rx);
     if (kernel_wait_queue_close(&rx->progress) || kernel_wait_queue_destroy(&rx->progress))
         __builtin_trap();
+    if (rx->tx_mapped)
+        pci_function_dma_unmap(&rx->function, rx->tx_dma_base, rx->tx_dma_order);
+    if (rx->rings_mapped)
+        pci_function_dma_unmap(&rx->function, rx->dma_base, rx->dma_order);
     if (rx->tx_dma_base &&
         physical_page_release_order(rx->allocator, rx->tx_dma_base, rx->tx_dma_order))
         __builtin_trap();
@@ -281,9 +285,10 @@ int kernel_igb_rx_open(struct kernel_igb_rx **out, struct pci_host *host, uint16
     rx->queues[0].ring = mapping;
     rx->queues[1].ring = (void *)((uint8_t *)mapping + rx_ring_bytes);
     rx->tx_ring = (void *)((uint8_t *)mapping + 2 * rx_ring_bytes);
-    memset(mapping, 0, control_bytes);
+    memset(mapping, 0, (size_t)BOAROS_PAGE_SIZE << rx->dma_order);
     if (physical_page_map_owned(allocator, rx->tx_dma_base, &mapping)) goto fail;
     rx->tx_buffers = mapping;
+    memset(mapping, 0, (size_t)BOAROS_PAGE_SIZE << rx->tx_dma_order);
     error = reset(rx);
     if (error) goto fail;
     write_register(rx, IGB_MDIC, IGB_MDIC_PHY1 | IGB_MDIC_WRITE | IGB_BMCR_AUTONEG_RESTART);
@@ -310,8 +315,14 @@ int kernel_igb_rx_open(struct kernel_igb_rx **out, struct pci_host *host, uint16
     write_register(rx, IGB_TX_BASE + IGB_TDH, 0);
     write_register(rx, IGB_TX_BASE + IGB_TDT, 0);
     register_interrupts(rx);
-    error = pci_function_dma_attach(&rx->function, 0);
+    error = pci_function_dma_attach(&rx->function, 1);
     if (error) goto fail;
+    error = pci_function_dma_map(&rx->function, rx->dma_base, rx->dma_order);
+    if (error) goto fail;
+    rx->rings_mapped = true;
+    error = pci_function_dma_map(&rx->function, rx->tx_dma_base, rx->tx_dma_order);
+    if (error) goto fail;
+    rx->tx_mapped = true;
     set_bus_master(rx, 1);
     write_register(rx, IGB_RX_BASE + IGB_RXDCTL, IGB_RX_QUEUE_EN);
     rx->queues[0].state = IGB_QUEUE_ON;
@@ -338,6 +349,15 @@ int kernel_igb_open_optional(struct kernel_igb_rx **out, struct pci_host *host,
     }
     return 0;
 }
+
+int kernel_igb_dma_translated(const struct kernel_igb_rx *rx)
+{ return rx->function.host->dma_translated; }
+
+int kernel_igb_dma_map(struct kernel_igb_rx *rx, uint64_t physical, unsigned order)
+{ return pci_function_dma_map(&rx->function, physical, order); }
+
+void kernel_igb_dma_unmap(struct kernel_igb_rx *rx, uint64_t physical, unsigned order)
+{ pci_function_dma_unmap(&rx->function, physical, order); }
 
 struct kernel_wait_queue *kernel_igb_progress(struct kernel_igb_rx *rx)
 { return &rx->progress; }

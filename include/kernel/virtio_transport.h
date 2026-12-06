@@ -39,7 +39,7 @@ struct virtio_transport {
     struct virtio_transport_ops ops;
     uint32_t version, device_id, kind, config_size;
     uint64_t features;
-    uint8_t quiescent, negotiated, started, access_platform;
+    uint8_t quiescent, negotiated, started, access_platform, dma_isolated;
 };
 enum virtio_status virtio_transport_reset(struct virtio_transport *);
 enum virtio_status virtio_transport_begin(struct virtio_transport *,uint64_t,uint64_t,uint64_t *);

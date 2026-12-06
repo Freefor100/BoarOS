@@ -35,7 +35,7 @@
 
 内核从设备树识别通用中断控制器（Generic Interrupt Controller，GIC）的版本和寄存器范围。第二版（GICv2）使用内存映射的处理器接口。第三版（GICv3）依据处理器亲和标识定位每核重分发器，使用处理器系统寄存器收发中断。两种控制器均接入每核虚拟定时器、调度与指令同步的跨核中断，以及串口、实时时钟、VirtIO 和外围组件互连（Peripheral Component Interconnect，PCI）设备中断。共享的传统引脚中断（INTx）由启动核处理。
 
-在 GICv3 配置下，如果设备树把 PCI 请求者标识映射到中断转换服务（Interrupt Translation Service，ITS），内核优先为 VirtIO PCI 设备、Intel 82576 网卡和非易失性存储器高速接口（NVM Express，NVMe）控制器启用扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）。VirtIO 磁盘和随机数设备各使用一个队列向量。VirtIO 和 Intel 82576 网卡的收发队列分别共用各自的一个向量，链路状态变化使用独立向量。Intel 82576 的零拷贝接收队列也使用该网卡的收发向量。VirtIO 磁盘和网卡从次级核开始在已上线的处理器间按设备轮流分配，同一设备的向量由同一个核处理。随机数设备的队列和工作线程由启动核处理。单核配置的设备统一使用启动核。
+在 GICv3 配置下，如果设备树把 PCI 请求者标识映射到中断转换服务（Interrupt Translation Service，ITS），内核优先为 VirtIO PCI 设备、Intel 82576 网卡和非易失性存储器高速接口（NVM Express，NVMe）控制器启用扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）。VirtIO 块设备在单队列下使用一个数据向量，随机数设备使用一个队列向量。现代块设备的多队列可按队列申请独立向量并分核处理。VirtIO 和 Intel 82576 网卡的收发队列分别共用各自的一个向量，链路状态变化使用独立向量。Intel 82576 的零拷贝接收队列也使用该网卡的收发向量。单队列 VirtIO 磁盘和网卡从次级核开始在已上线的处理器间按设备轮流分配，同一设备的共享向量或网卡向量由同一个核处理。随机数设备的队列和工作线程由启动核处理。单核配置的设备统一使用启动核。
 
 NVMe 默认建立一对数据提交与完成队列。启动参数 `boaros.nvme_multiqueue=1` 允许驱动根据控制器的队列配额、向量数和在线处理器数建立最多八对数据队列。管理完成队列使用向量 0，由启动核处理。各数据队列可使用独立向量，由对应的处理器执行完成处理。驱动按提交请求时的执行核选择数据队列。在控制器只提供一个向量时，管理队列和一条数据队列共用它。传统引脚模式也使用一条数据队列。详细的使用范围见[原生 NVMe 块设备](modules/vfs-ext4.md#原生-nvme-块设备)。
 
@@ -174,9 +174,9 @@ AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripher
 
 QEMU `virt` 可用 `iommu=smmuv3` 提供系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）。内核根据设备树的 `iommu-map` 将 PCI 根总线上的请求者编号对应到流编号。流表初始为空。驱动在开启总线主控前为设备发布第二阶段地址转换。设备提交的输入输出虚拟地址（I/O Virtual Address，IOVA）与物理地址相同，驱动沿用已有的缓冲区地址。GICv3 中断转换服务的消息写入页以只写权限映射。
 
-每台 NVMe 控制器和每个 PCI VirtIO 随机数设备使用独立的第二阶段页表与虚拟机标识符（Virtual Machine Identifier，VMID）。NVMe 为提交队列、完成队列、描述缓冲区地址的列表和驱动自有传输页建立映射。随机数设备仅映射自己的队列和缓冲页。驱动可以反复使用已经授权的页，释放前先停止相关设备访问，再撤销页表项并等待该 VMID 的旧地址转换失效。VirtIO 块设备、VirtIO 网卡和 Intel 82576 仍使用共享的内存映射，其专用缓冲区和零拷贝页面授权待接入。
+每台 NVMe 控制器、PCI VirtIO 块设备与随机数设备、VirtIO PCI 与 Intel 82576 网卡使用独立的第二阶段页表与虚拟机标识符（Virtual Machine Identifier，VMID）。NVMe 为提交队列、完成队列、描述缓冲区地址的列表和驱动自有传输页建立映射。VirtIO 块驱动映射队列环、设备可见请求区、间接描述符和各请求槽预分配的数据缓冲区。请求所有者、等待记录和批量工作区保持在设备无法访问的内存中。读写在调用者缓冲区与槽所属缓冲区之间复制。批量请求与日志阶段写继续利用多个在途槽，数据复制在设备元数据锁外进行。随机数设备仅映射自己的队列和缓冲页。VirtIO 网卡只映射收发队列和自己分配的收发缓冲区。接收仍可把驱动的缓冲区借给协议栈，发送把报文复制到已授权的发送槽。Intel 82576 映射自己的收发环与驱动分配的缓冲区。启用零拷贝接收队列时，驱动在启用队列前额外授权进程已固定的接收数据页，补充请求环继续由软件持有。关闭该队列时先确认硬件停止，再撤销接收页映射，最后允许应用解除固定。各驱动在释放已授权页前先停止设备访问，再撤销映射并等待本设备的旧地址转换失效。
 
-启用 SMMUv3 时，VirtIO PCI 设备须提供访问平台地址转换的 `VIRTIO_F_ACCESS_PLATFORM` 功能位，QEMU 设备参数为 `iommu_platform=on`。关机时先停止设备，再撤销授权，等待 SMMUv3 确认停用后归还页表、流表和队列。`make AARCH64_IOMMU=smmuv3 run-aarch64` 可选用该控制器。`make test-aarch64-smmuv3` 检查 VirtIO 磁盘、网卡、随机数设备和 NVMe 的第二阶段转换、实际读写、两类中断与关机回收。独立隔离用例用两台 QEMU EDU 测试设备发起真实 DMA，核对各自页面可访问，以及接入前、访问另一设备的页、撤销映射后这三种访问均被拒绝。
+启用 SMMUv3 时，VirtIO PCI 设备须提供访问平台地址转换的 `VIRTIO_F_ACCESS_PLATFORM` 功能位，QEMU 设备参数为 `iommu_platform=on`。关机时先停止设备，再撤销授权，等待 SMMUv3 确认停用后归还页表、流表和队列。`make AARCH64_IOMMU=smmuv3 run-aarch64` 可选用该控制器。`make test-aarch64-smmuv3` 检查 VirtIO 磁盘、VirtIO 与 Intel 82576 网卡、随机数设备和 NVMe 的第二阶段转换、实际读写、两类中断与关机回收。`make test-aarch64-igb-zcrx` 分别开启和关闭 SMMUv3，比对零拷贝接收地址。独立隔离用例用两台 QEMU EDU 测试设备发起真实 DMA，核对各自页面可访问，以及接入前、访问另一设备的页、撤销映射后这三种访问均被拒绝。
 
 更广的原版应用、设备和系统调用对照仍待扩大。
 

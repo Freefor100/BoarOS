@@ -95,7 +95,7 @@ AARCH64_SMMUV3_EVENTS = (
 )
 
 
-def aarch64_verify_smmuv3(text, trace, requesters, *, require_doorbell=False):
+def aarch64_verify_smmuv3(text, trace, requesters, *, require_doorbell=False, isolated_devices=1):
     if ('AArch64 SMMUv3 stage-2 PCI DMA translation enabled' not in text or
             'AArch64 SMMUv3 translation tables reclaimed' not in text):
         raise RuntimeError('SMMUv3 was not successfully started and reclaimed')
@@ -107,7 +107,7 @@ def aarch64_verify_smmuv3(text, trace, requesters, *, require_doorbell=False):
     doorbells = set()
     commands = set()
     streams = set()
-    invalidations = []
+    invalidations = {}
     with trace.open() as log:
         for line in log:
             if line.startswith(('smmuv3_translate_abort', 'smmuv3_translate_bypass',
@@ -120,7 +120,8 @@ def aarch64_verify_smmuv3(text, trace, requesters, *, require_doorbell=False):
                 streams.add(int(stream[1], 16))
             invalidation = re.match(r'smmuv3_cmdq_tlbi_s12_vmid vmid=(\d+)', line)
             if invalidation:
-                invalidations.append(int(invalidation[1]))
+                vmid = int(invalidation[1])
+                invalidations[vmid] = invalidations.get(vmid, 0) + 1
             match = success.match(line)
             if match:
                 requester, iova, physical, permissions, stage = (int(field, 0) for field in match.groups())
@@ -134,5 +135,6 @@ def aarch64_verify_smmuv3(text, trace, requesters, *, require_doorbell=False):
         raise RuntimeError(f'missing stage-2 DMA from {requesters - seen}, ITS writes from {requesters - doorbells}')
     if not {'SMMU_CMD_CFGI_STE_RANGE', 'SMMU_CMD_TLBI_NSNH_ALL', 'SMMU_CMD_SYNC'} <= commands:
         raise RuntimeError(f'missing SMMUv3 configuration/cache synchronization commands: {commands}')
-    if not requesters <= streams or len(invalidations) < 2 or 0 in invalidations:
-        raise RuntimeError('missing per-stream attach or isolated buffer map/unmap commands')
+    if (not requesters <= streams or 0 in invalidations or len(invalidations) < isolated_devices or
+            any(count < 2 for count in invalidations.values())):
+        raise RuntimeError(f'missing per-stream attach or isolated buffer map/unmap commands: {invalidations}')
