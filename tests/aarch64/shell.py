@@ -76,7 +76,7 @@ def set_link(monitor, up):
 
 
 def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check,
-           pci_network, gic_version, pci_msix, smmuv3):
+           pci_network, gic_version, pci_msix, smmuv3, cpu):
     machine = f"virt,gic-version={gic_version}"
     if smmuv3:
         machine += ",iommu=smmuv3"
@@ -90,6 +90,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
     label = f"el{entry_level}-{memory}M"
     if cpus > 1:
         label += f"-{cpus}cpu"
+    if cpu != "cortex-a57":
+        label += f"-{cpu}"
     image = directory / f"{label}.img"
     log = directory / f"{label}.log"
     monitor = directory / f"{label}.qmp"
@@ -102,7 +104,7 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
     if smmuv3:
         block += ",iommu_platform=on"
     command = [
-        qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", str(cpus),
+        qemu, "-machine", machine, "-cpu", cpu, "-smp", str(cpus),
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
         "-serial", "stdio", "-monitor", "none", "-no-reboot",
         "-global", "virtio-mmio.force-legacy=off",
@@ -169,6 +171,7 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                 if cpus > 1:
                     expect(f"AArch64 SMP online={cpus}\r\n".encode())
                 if smp_check:
+                    expect(rb"AArch64 SMP remote ASID reuse passed")
                     expect(rb"AArch64 SMP remote workers, wakeups and translation replacement passed")
                 expect(rb"AArch64 ext4 root mounted and PID 1 started")
                 expect(rb"Please press Enter to activate this console\.")
@@ -310,6 +313,7 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--disk", type=Path, required=True)
     parser.add_argument("--qemu", required=True)
+    parser.add_argument("--cpu", default="cortex-a57")
     parser.add_argument("--gic-version", type=int, choices=(2, 3), default=2)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--rng-probe", type=Path)
@@ -336,7 +340,7 @@ def main():
     for memory, entry_level, cpus in profiles:
         kernel = args.smp_kernel if args.pci_network and cpus > 1 else args.kernel
         verify(args.qemu, kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus,
-               args.smp_check, args.pci_network, args.gic_version, args.pci_msix, args.smmuv3)
+               args.smp_check, args.pci_network, args.gic_version, args.pci_msix, args.smmuv3, args.cpu)
 
 
 if __name__ == "__main__":

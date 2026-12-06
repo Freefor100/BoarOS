@@ -1139,7 +1139,7 @@ test-aarch64-rng: $(AARCH64_BUILD)/Image $(AARCH64_BUILD)/devices-test/rng-probe
 .PHONY: test-aarch64-smp
 test-aarch64-smp: $(ROOTFS_DIR)/aarch64.img
 	$(MAKE) AARCH64_CPUS=8 AARCH64_SMP_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/smp-test kernel-aarch64
-	python3 -B tests/aarch64/shell.py --smp-check --kernel $(AARCH64_BUILD)/smp-test/Image --disk $< --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
+	python3 -B tests/aarch64/shell.py --smp-check --kernel $(AARCH64_BUILD)/smp-test/Image --disk $< --qemu "$(QEMU_AARCH64)" --cpu "$(AARCH64_CPU)" $(AARCH64_GIC_ARGS)
 
 $(AARCH64_BUILD)/user-smp-check/user-suite: tests/userland/user_smp.c tests/aarch64/user_smp_probe.S tests/userland/user_smp_many.h
 	@mkdir -p $(@D)
