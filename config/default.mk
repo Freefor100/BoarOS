@@ -14,3 +14,7 @@ USER_SMP ?= 0
 # LoongArch. LA_SMP_CPUS takes effect when LA_SMP is enabled.
 LA_SMP ?= 0
 LA_SMP_CPUS ?= 2
+
+# AArch64. Multicore builds enable user scheduling on multiple CPUs by default.
+AARCH64_CPUS ?= 1
+AARCH64_USER_SMP ?= $(if $(filter-out 1,$(AARCH64_CPUS)),1,0)

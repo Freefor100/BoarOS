@@ -140,6 +140,20 @@ make AARCH64_CPUS=4 shell-aarch64
 > - 内核构建默认离线编译仓库附带的 `pahole`（缓存于 `build/tools/pahole/`）以生成内核 BTF；若宿主机已安装 `pahole`，可追加 `PAHOLE=pahole` 直接调用系统版本。
 > - 新制作的根盘启动时会把进程信息文件系统挂载到 `/proc`。看到 `Please press Enter to activate this console.` 后按回车进入 `/ #`，可执行 `ls /`、`ps`、`uname -a` 等命令，输入 `poweroff -f` 安全关机。
 
+### 构建选项与虚拟机参数
+
+[`config/default.mk`](config/default.mk) 集中列出常用默认值，按架构分段。三个架构默认构建单核内核。一次构建可在 `make` 命令行覆盖默认值。
+
+| 架构 | 构建支持四核的内核 |
+| :--- | :--- |
+| RISC-V 64 | `make SMP=1 SMP_CPUS=4 USER_SMP=1` |
+| LoongArch 64 | `make LA_SMP=1 LA_SMP_CPUS=4 kernel-la` |
+| AArch64 | `make AARCH64_CPUS=4 kernel-aarch64` |
+
+构建选项确定镜像支持的处理器数量上限，QEMU 的 `-smp` 决定虚拟机创建几颗处理器。`shell-aarch64` 使用 `AARCH64_CPUS` 同时选择内核容量和 `-smp` 的值。RISC-V 和 LoongArch 手动启动多核镜像的命令见下文。
+
+`QEMU_MEMORY` 控制虚拟机内存容量。AArch64 的 `AARCH64_CPU`、`AARCH64_GIC_VERSION`、`AARCH64_MTE` 和 `AARCH64_IOMMU` 分别选择 QEMU 呈现的处理器型号、通用中断控制器（Generic Interrupt Controller，GIC）版本、内存标记扩展（Memory Tagging Extension，MTE）和输入输出内存管理单元（Input–Output Memory Management Unit，IOMMU）。进入系统后，`zcat /proc/config.gz` 可查看当前内核的构建选项，`cat /proc/cpuinfo` 可查看在线处理器。更多字段见 [进程文件系统](docs/modules/procfs.md)。
+
 ### 在 Docker 容器中构建与启动
 
 仓库中的 [Dockerfile](Dockerfile) 用于构建开发镜像，镜像包含双架构交叉工具链、QEMU 与 `pahole`。

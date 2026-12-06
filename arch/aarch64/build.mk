@@ -2,8 +2,6 @@ AARCH64_CROSS_COMPILE ?= aarch64-linux-gnu-
 AARCH64_CC := $(AARCH64_CROSS_COMPILE)gcc
 AARCH64_OBJCOPY := $(AARCH64_CROSS_COMPILE)objcopy
 AARCH64_LD := $(AARCH64_CROSS_COMPILE)ld
-AARCH64_CPUS ?= 1
-AARCH64_USER_SMP ?= $(if $(filter-out 1,$(AARCH64_CPUS)),1,0)
 ifneq ($(filter $(AARCH64_CPUS),1 2 4 8),$(AARCH64_CPUS))
 $(error AARCH64_CPUS must be 1, 2, 4 or 8)
 endif
@@ -13,6 +11,8 @@ AARCH64_SCHED_TEST ?= 0
 AARCH64_BLOCK_TEST ?= 0
 AARCH64_SMP_TEST ?= 0
 AARCH64_SMMUV3_TEST ?= 0
+
+# Hardware presented to the guest by QEMU.
 QEMU_AARCH64 ?= qemu-system-aarch64
 AARCH64_CPU ?= cortex-a57
 AARCH64_GIC_VERSION ?= 2
