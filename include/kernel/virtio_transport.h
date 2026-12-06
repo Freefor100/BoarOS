@@ -29,6 +29,8 @@ struct virtio_transport_ops {
     int (*register_irq)(void *,uint32_t,void (*)(void *),void *);
     void (*unregister_irq)(void *,uint32_t,void *);
     enum virtio_status (*prepare_queue)(void *,uint16_t);
+    int (*dma_map)(void *,uint64_t,unsigned);
+    void (*dma_unmap)(void *,uint64_t,unsigned);
 };
 struct virtio_transport {
     void *context;

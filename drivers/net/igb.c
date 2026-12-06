@@ -310,6 +310,8 @@ int kernel_igb_rx_open(struct kernel_igb_rx **out, struct pci_host *host, uint16
     write_register(rx, IGB_TX_BASE + IGB_TDH, 0);
     write_register(rx, IGB_TX_BASE + IGB_TDT, 0);
     register_interrupts(rx);
+    error = pci_function_dma_attach(&rx->function, 0);
+    if (error) goto fail;
     set_bus_master(rx, 1);
     write_register(rx, IGB_RX_BASE + IGB_RXDCTL, IGB_RX_QUEUE_EN);
     rx->queues[0].state = IGB_QUEUE_ON;

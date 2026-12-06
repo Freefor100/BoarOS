@@ -153,6 +153,7 @@ static void doorbell(struct nvme_controller *c, struct nvme_queue *q, bool compl
 static void dma_release(struct nvme_controller *c, struct nvme_dma *dma)
 {
     if (!dma->data) return;
+    pci_function_dma_unmap(&c->function, dma->physical, dma->order);
     if (physical_page_release_order(c->allocator, dma->physical, dma->order))
         __builtin_trap();
     *dma = (struct nvme_dma){0};
@@ -172,6 +173,12 @@ static int dma_resize(struct nvme_controller *c, struct nvme_dma *dma, unsigned 
         if (physical_page_release_order(c->allocator, replacement.physical, replacement.order))
             __builtin_trap();
         return -KERNEL_EIO;
+    }
+    int error = pci_function_dma_map(&c->function, replacement.physical, replacement.order);
+    if (error) {
+        if (physical_page_release_order(c->allocator, replacement.physical, replacement.order))
+            __builtin_trap();
+        return error;
     }
     dma_release(c, dma);
     *dma = replacement;
@@ -829,6 +836,8 @@ static int initialize(struct nvme_controller *c)
         NVME_DOORBELL + 3ULL * c->stride + 4 > function->bars[0].size)
         return -KERNEL_EOPNOTSUPP;
     int error = stop_controller(c);
+    if (error) return error;
+    error = pci_function_dma_attach(function, 1);
     if (error) return error;
     error = queue_init(c, &c->admin, 0, depth);
     if (error) return error;

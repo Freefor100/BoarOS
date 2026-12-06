@@ -1,8 +1,9 @@
 #include <arch/aarch64/mmu.h>
 #include <arch/timer.h>
 #include <kernel/dtb.h>
-#include <kernel/pci.h>
+#include <kernel/errno.h>
 #include <kernel/physical_page.h>
+#include <kernel/raw_lock.h>
 #include <platform/aarch64_pci.h>
 #include <platform/aarch64_smmuv3.h>
 #include <platform/aarch64_virt.h>
@@ -20,7 +21,8 @@ enum {
     IDR0_TTENDIAN_SHIFT = 21, IDR0_TTENDIAN_LE = 2,
     IDR1_PRESET = 3U << 29, IDR5_GRAN4K = 1U << 4, IDR5_OAS_40 = 2U,
     GBPA_UPDATE = 1U << 31, GBPA_ABORT = 1U << 20,
-    CMD_CFGI_ALL = 4, CFGI_ALL_RANGE = 31, CMD_TLBI_NSNH_ALL = 0x30, CMD_SYNC = 0x46,
+    CMD_CFGI_STE = 3, CMD_CFGI_ALL = 4, CFGI_ALL_RANGE = 31,
+    CMD_TLBI_S12_VMALL = 0x28, CMD_TLBI_NSNH_ALL = 0x30, CMD_SYNC = 0x46,
     CMDQ_ORDER = 2, EVTQ_MAX_ORDER = 7,
     STREAM_BITS = 8, STREAM_TABLE_ORDER = 2,
     LEVEL1_SHIFT = 30, TABLE_INDEX_BITS = 9, TABLE_ENTRIES = 1U << TABLE_INDEX_BITS,
@@ -42,9 +44,11 @@ enum {
     (UINT64_C(1) << 51) | /* S2AA64 */ \
     ((uint64_t)(S2_PS_40_BITS | S2_WALK_ISH | S2_WALK_WB | S2_SL0_LEVEL1 | S2_T0SZ) << 32))
 #define CR1_COHERENT_TABLES_AND_QUEUES ((3U << 10) | (1U << 8) | (1U << 6) | (3U << 4) | (1U << 2) | 1U)
+#define S2_DMA_RAM (S2_MEM_WB | S2_INNER_SHAREABLE | S2_READ | S2_WRITE)
 
 struct stream_entry { uint64_t words[8]; };
 struct smmu_command { uint64_t operation, argument; };
+struct smmu_domain { uint64_t root; unsigned vmid; };
 
 _Static_assert((1U << STREAM_BITS) == AARCH64_PCI_ROOT_BUS_FUNCTIONS,
                "stream table covers the PCI root bus");
@@ -55,8 +59,13 @@ static struct {
     volatile uint8_t *registers;
     struct physical_page_allocator *allocator;
     uint64_t stream_table, translation_root, command_queue, event_queue;
+    uint64_t doorbell;
+    struct smmu_domain domains[AARCH64_PCI_ROOT_BUS_FUNCTIONS];
+    struct dtb_memory_range memories[DTB_MAX_MEMORY_RANGES];
     uint32_t timeout_ticks;
+    unsigned producer, memory_count, next_vmid, failed;
 } smmu;
+static struct kernel_raw_lock mapping_lock = {.rank = KERNEL_RAW_RANK_MM, .initialized = KERNEL_RAW_INITIALIZED};
 
 static uint32_t read32(unsigned offset)
 {
@@ -107,14 +116,14 @@ static void release_translation_table(uint64_t physical, unsigned shift)
     release_table(physical, 0);
 }
 
-static int map_aperture(uint64_t start, uint64_t size, uint64_t permissions)
+static int map_aperture(uint64_t root, uint64_t start, uint64_t size, uint64_t permissions)
 {
     const uint64_t limit = UINT64_C(1) << IO_ADDRESS_BITS;
     if (!size || ((start | size) & BOAROS_PAGE_MASK) || start >= limit || size > limit - start)
         return 0;
     const uint64_t end = start + size;
     while (start < end) {
-        uint64_t *table = aarch64_direct_pointer(smmu.translation_root);
+        uint64_t *table = aarch64_direct_pointer(root);
         unsigned shift = LEVEL1_SHIFT;
         for (;;) {
             unsigned index = (start >> shift) & (TABLE_ENTRIES - 1U);
@@ -139,17 +148,154 @@ static int map_aperture(uint64_t start, uint64_t size, uint64_t permissions)
     return 1;
 }
 
+static void enqueue(struct smmu_command command)
+{
+    struct smmu_command *commands = aarch64_direct_pointer(smmu.command_queue);
+    commands[smmu.producer & ((1U << CMDQ_ORDER) - 1)] = command;
+    smmu.producer = (smmu.producer + 1) & ((2U << CMDQ_ORDER) - 1);
+}
+
+static int sync_commands(void)
+{
+    enqueue((struct smmu_command){CMD_SYNC, 0});
+    __asm__ volatile("dsb oshst" ::: "memory");
+    write32(CMDQ_PROD, smmu.producer);
+    if (wait_register(CMDQ_CONS, UINT32_MAX, smmu.producer)) return 1;
+
+    /* A failed invalidation cannot leave a device using pages the driver
+     * is about to free. GBPA.ABORT was installed before enabling DMA. */
+    write32(CR0, 0);
+    if (!wait_register(CR0ACK, UINT32_MAX, 0)) __builtin_trap();
+    smmu.failed = 1;
+    aarch64_virt_puts("AArch64 SMMUv3 command timeout, DMA disabled\n");
+    return 0;
+}
+
+int aarch64_smmuv3_attach(void *unused, uint16_t bdf, int isolated)
+{
+    (void)unused;
+    if (bdf >= AARCH64_PCI_ROOT_BUS_FUNCTIONS) return -KERNEL_EINVAL;
+    KERNEL_RAW_SCOPE(guard, &mapping_lock);
+    if (smmu.failed) return -KERNEL_EIO;
+    struct smmu_domain *domain = &smmu.domains[bdf];
+    if (domain->root) return (domain->vmid != 0) == !!isolated ? 0 : -KERNEL_EINVAL;
+    uint64_t root = smmu.translation_root;
+    if (isolated) {
+        /* Zero is the shared VMID. Use values that fit even an 8-bit SMMU. */
+        if (smmu.next_vmid == UINT8_MAX) return -KERNEL_ENOSPC;
+        root = allocate_table(0);
+        if (!root) return -KERNEL_ENOMEM;
+        if (smmu.doorbell && !map_aperture(root, smmu.doorbell, BOAROS_PAGE_SIZE, S2_MEM_DEVICE | S2_WRITE)) {
+            release_translation_table(root, LEVEL1_SHIFT);
+            return -KERNEL_ENOMEM;
+        }
+    }
+    domain->root = root;
+    domain->vmid = isolated ? ++smmu.next_vmid : 0;
+    struct stream_entry *streams = aarch64_direct_pointer(smmu.stream_table);
+    streams[bdf].words[2] = STE_S2_CONFIG | domain->vmid;
+    streams[bdf].words[3] = root;
+    __asm__ volatile("dsb oshst" ::: "memory");
+    streams[bdf].words[0] = STE_STAGE2;
+    enqueue((struct smmu_command){CMD_CFGI_STE | ((uint64_t)bdf << 32), 1});
+    return sync_commands() ? 0 : -KERNEL_EIO;
+}
+
+static uint64_t *leaf(uint64_t root, uint64_t address, int create)
+{
+    uint64_t *table = aarch64_direct_pointer(root);
+    for (unsigned shift = LEVEL1_SHIFT; shift > BOAROS_PAGE_SHIFT; shift -= TABLE_INDEX_BITS) {
+        unsigned index = (address >> shift) & (TABLE_ENTRIES - 1U);
+        if (!table[index] && create) {
+            uint64_t child = allocate_table(0);
+            if (!child) return NULL;
+            table[index] = child | DESC_TABLE_OR_PAGE;
+        }
+        if ((table[index] & 3U) != DESC_TABLE_OR_PAGE) return NULL;
+        table = aarch64_direct_pointer(table[index] & DESC_ADDRESS);
+    }
+    return &table[(address >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
+}
+
+static uint64_t allocation_end(uint64_t physical, unsigned order)
+{
+    if (order >= IO_ADDRESS_BITS - BOAROS_PAGE_SHIFT) return 0;
+    uint64_t bytes = (uint64_t)BOAROS_PAGE_SIZE << order;
+    if (physical & (bytes - 1)) return 0;
+    for (unsigned i = 0; i < smmu.memory_count; ++i) {
+        const struct dtb_memory_range *range = &smmu.memories[i];
+        if (physical >= range->base && bytes <= range->size && physical - range->base <= range->size - bytes)
+            return physical + bytes;
+    }
+    return 0;
+}
+
+static void clear_pages(uint64_t root, uint64_t physical, uint64_t end)
+{
+    for (; physical < end; physical += BOAROS_PAGE_SIZE) {
+        uint64_t *entry = leaf(root, physical, 0);
+        if (!entry || (*entry & (DESC_ADDRESS | 3U)) != (physical | DESC_TABLE_OR_PAGE)) __builtin_trap();
+        *entry = 0;
+    }
+}
+
+static int invalidate(unsigned vmid)
+{
+    enqueue((struct smmu_command){CMD_TLBI_S12_VMALL | ((uint64_t)vmid << 32), 0});
+    return sync_commands();
+}
+
+int aarch64_smmuv3_map(void *unused, uint16_t bdf, uint64_t physical, unsigned order)
+{
+    (void)unused;
+    if (bdf >= AARCH64_PCI_ROOT_BUS_FUNCTIONS) return -KERNEL_EINVAL;
+    KERNEL_RAW_SCOPE(guard, &mapping_lock);
+    if (smmu.failed) return -KERNEL_EIO;
+    const struct smmu_domain *domain = &smmu.domains[bdf];
+    uint64_t end = allocation_end(physical, order);
+    if (!domain->root || !end) return -KERNEL_EINVAL;
+    if (!domain->vmid) return 0;
+
+    /* Prepare every table before publishing any leaf. On allocation
+     * failure the device has no access to the caller's allocation. */
+    for (uint64_t page = physical; page < end; page += BOAROS_PAGE_SIZE) {
+        uint64_t *entry = leaf(domain->root, page, 1);
+        if (!entry) return -KERNEL_ENOMEM;
+        if (*entry) return -KERNEL_EBUSY;
+    }
+    for (uint64_t page = physical; page < end; page += BOAROS_PAGE_SIZE)
+        *leaf(domain->root, page, 0) = page | S2_DMA_RAM | S2_NO_EXECUTE | S2_AF | DESC_TABLE_OR_PAGE;
+    if (invalidate(domain->vmid)) return 0;
+    clear_pages(domain->root, physical, end);
+    return -KERNEL_EIO;
+}
+
+void aarch64_smmuv3_unmap(void *unused, uint16_t bdf, uint64_t physical, unsigned order)
+{
+    (void)unused;
+    if (bdf >= AARCH64_PCI_ROOT_BUS_FUNCTIONS) __builtin_trap();
+    KERNEL_RAW_SCOPE(guard, &mapping_lock);
+    const struct smmu_domain *domain = &smmu.domains[bdf];
+    if (!domain->vmid) return;
+    uint64_t end = allocation_end(physical, order);
+    if (!end || !domain->root) __builtin_trap();
+    clear_pages(domain->root, physical, end);
+    if (!smmu.failed) (void)invalidate(domain->vmid);
+}
+
 int aarch64_smmuv3_stop(void)
 {
     if (!smmu.registers) return 1;
     write32(CR0, 0);
     if (!wait_register(CR0ACK, UINT32_MAX, 0)) return 0;
 
-    int had_fault = (read32(GERROR) ^ read32(GERRORN)) || read32(EVTQ_PROD) != read32(EVTQ_CONS);
+    int had_fault = smmu.failed || (read32(GERROR) ^ read32(GERRORN)) || read32(EVTQ_PROD) != read32(EVTQ_CONS);
     write64(STRTAB_BASE, 0);
     write64(CMDQ_BASE, 0);
     write64(EVTQ_BASE, 0);
     release_translation_table(smmu.translation_root, LEVEL1_SHIFT);
+    for (unsigned i = 0; i < AARCH64_PCI_ROOT_BUS_FUNCTIONS; ++i)
+        if (smmu.domains[i].vmid) release_translation_table(smmu.domains[i].root, LEVEL1_SHIFT);
     release_table(smmu.stream_table, STREAM_TABLE_ORDER);
     release_table(smmu.command_queue, 0);
     release_table(smmu.event_queue, 0);
@@ -161,11 +307,14 @@ int aarch64_smmuv3_stop(void)
 }
 
 int aarch64_smmuv3_start(const struct dtb_boot_info *info, struct physical_page_allocator *allocator,
-                         struct pci_host *host, uint64_t doorbell, uint32_t frequency)
+                         uint64_t doorbell, uint32_t frequency)
 {
     if (!info->pci_iommu_phandle) return 1;
     smmu.registers = aarch64_direct_pointer(info->smmuv3.base);
     smmu.allocator = allocator;
+    smmu.doorbell = doorbell & ~BOAROS_PAGE_MASK;
+    smmu.memory_count = info->memory_count;
+    memcpy(smmu.memories, info->memories, smmu.memory_count * sizeof(smmu.memories[0]));
     smmu.timeout_ticks = frequency / 10U;
     uint32_t idr0 = read32(IDR0), idr1 = read32(IDR1), idr5 = read32(IDR5);
     unsigned event_order = (idr1 >> 16) & 31U;
@@ -194,26 +343,13 @@ int aarch64_smmuv3_start(const struct dtb_boot_info *info, struct physical_page_
         goto fail;
     for (unsigned i = 0; i < info->memory_count; ++i) {
         const struct dtb_memory_range *range = &info->memories[i];
-        if (!map_aperture(range->base, range->size, S2_MEM_WB | S2_INNER_SHAREABLE | S2_READ | S2_WRITE))
+        if (!map_aperture(smmu.translation_root, range->base, range->size, S2_DMA_RAM))
             goto fail;
     }
-    if (doorbell && !map_aperture(doorbell & ~BOAROS_PAGE_MASK, BOAROS_PAGE_SIZE, S2_MEM_DEVICE | S2_WRITE))
+    if (smmu.doorbell && !map_aperture(smmu.translation_root, smmu.doorbell, BOAROS_PAGE_SIZE, S2_MEM_DEVICE | S2_WRITE))
         goto fail;
 
-    /* Existing PCI drivers supply physical buffer addresses. Every present
-     * root-bus function gets the same immutable, identity-translated aperture. */
-    struct stream_entry *streams = aarch64_direct_pointer(smmu.stream_table);
-    for (unsigned sid = 0; sid < AARCH64_PCI_ROOT_BUS_FUNCTIONS; ++sid) {
-        if (host->read(host->context, sid, 0, 2) == UINT16_MAX) continue;
-        streams[sid].words[0] = STE_STAGE2;
-        streams[sid].words[2] = STE_S2_CONFIG;
-        streams[sid].words[3] = smmu.translation_root;
-    }
-    struct smmu_command *commands = aarch64_direct_pointer(smmu.command_queue);
-    commands[0] = (struct smmu_command){CMD_CFGI_ALL, CFGI_ALL_RANGE};
-    commands[1].operation = CMD_TLBI_NSNH_ALL;
-    commands[2].operation = CMD_SYNC;
-    __asm__ volatile("dsb oshst" ::: "memory");
+    /* Initially all streams abort. Drivers attach before setting bus master. */
     write32(CR1, CR1_COHERENT_TABLES_AND_QUEUES);
     write32(CR2, 0);
     write64(STRTAB_BASE, smmu.stream_table);
@@ -226,8 +362,9 @@ int aarch64_smmuv3_start(const struct dtb_boot_info *info, struct physical_page_
     write32(EVTQ_CONS, 0);
     write32(CR0, CR0_CMDQEN | CR0_EVTQEN);
     if (!wait_register(CR0ACK, UINT32_MAX, CR0_CMDQEN | CR0_EVTQEN)) goto fail;
-    write32(CMDQ_PROD, 3);
-    if (!wait_register(CMDQ_CONS, UINT32_MAX, 3)) goto fail;
+    enqueue((struct smmu_command){CMD_CFGI_ALL, CFGI_ALL_RANGE});
+    enqueue((struct smmu_command){CMD_TLBI_NSNH_ALL, 0});
+    if (!sync_commands()) goto fail;
     write32(CR0, CR0_CMDQEN | CR0_EVTQEN | CR0_SMMUEN);
     if (!wait_register(CR0ACK, UINT32_MAX, CR0_CMDQEN | CR0_EVTQEN | CR0_SMMUEN)) goto fail;
     aarch64_virt_puts("AArch64 SMMUv3 stage-2 PCI DMA translation enabled\n");

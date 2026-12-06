@@ -160,6 +160,16 @@ static volatile unsigned char *region(struct virtio_pci_transport *p,const struc
         ((bar.address+cap->offset)&(alignment-1)))return 0;
     return p->function.host->map(p->function.host->context,bar.address+cap->offset,cap->length);
 }
+static int pci_dma_map(void *owner,uint64_t physical,unsigned order)
+{
+    struct virtio_pci_transport *p=owner;
+    return pci_function_dma_map(&p->function,physical,order);
+}
+static void pci_dma_unmap(void *owner,uint64_t physical,unsigned order)
+{
+    struct virtio_pci_transport *p=owner;
+    pci_function_dma_unmap(&p->function,physical,order);
+}
 enum virtio_status virtio_pci_transport_initialize(struct virtio_pci_transport *p,struct pci_host *host,
     uint16_t bdf,uint32_t device_id,uint32_t config_size)
 {
@@ -186,10 +196,12 @@ enum virtio_status virtio_pci_transport_initialize(struct virtio_pci_transport *
     p->transport=(struct virtio_transport){.context=p,.version=2,.device_id=device_id,
         .kind=VIRTIO_TRANSPORT_PCI,.config_size=p->caps.device.length,
         .access_platform=host->dma_translated,
-        .ops={pci_read,pci_write,pci_config,pci_ack,irq_register,irq_unregister,prepare_queue}};
+        .ops={pci_read,pci_write,pci_config,pci_ack,irq_register,irq_unregister,prepare_queue,
+              pci_dma_map,pci_dma_unmap}};
     /* 先确认旧queue停止，再开启bus-master；失败保留真实BAR owner。 */
     result=virtio_transport_reset(&p->transport);
     if(result!=VIRTIO_OK)return result;
+    if (pci_function_dma_attach(&p->function,device_id==VIRTIO_PCI_RNG)) return VIRTIO_STATE;
     host->write(host->context,bdf,4,2,(p->function.command|6)&~0x401U);
     return VIRTIO_OK;
 assigned:

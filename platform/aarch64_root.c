@@ -413,6 +413,15 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     if (smp) return 0x100 + smp;
 #endif
     if (!aarch64_virt_pci_init(info, allocator, frequency)) return 0x200;
+    root.entry_level = entry_level;
+#if BOAROS_AARCH64_SMMUV3_TEST
+    extern int aarch64_test_smmuv3(struct pci_host *, struct physical_page_allocator *, uint32_t);
+    int test = aarch64_test_smmuv3(aarch64_virt_pci_host(), allocator, frequency);
+    if (test) { log_status("AArch64 SMMUv3 test failure ", test); return 0x202; }
+    if (!aarch64_smmuv3_stop() || !aarch64_its_stop()) return 0x201;
+    aarch64_virt_puts("AArch64 SMMUv3 isolation and reclamation passed\n");
+    finish_machine(KERNEL_REBOOT_POWER_OFF);
+#endif
     enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
         frequency, &root.block_irq);
     if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {
@@ -426,7 +435,6 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
         root.mmio_disk = 1;
     }
     root.frequency = frequency;
-    root.entry_level = entry_level;
     if ((!kernel_random_available() && kernel_random_initialize(info->rng_seed, info->rng_seed_size)) ||
         kernel_heap_init(&root.heap, allocator, heap_physical) ||
         kernel_exec_image_bind(allocator, aarch64_kernel_page_table()) ||

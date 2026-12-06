@@ -172,9 +172,11 @@ AArch64 将 PL031 比较中断接入实时时钟（Real-Time Clock，RTC）设�
 
 AArch64 的 QEMU `virt` 生产内核可以从高速外围组件互连（Peripheral Component Interconnect Express，PCIe）VirtIO 磁盘启动。存在内存映射输入输出（Memory-Mapped I/O，MMIO）VirtIO 根盘时仍优先使用它，并登记附加的 PCIe 磁盘和分区。网卡支持 VirtIO 与 Intel 82576，随机数设备支持 VirtIO。`make test-pci-aarch64` 覆盖高、低配置窗口和共享引脚中断。`make test-aarch64-virtio-msix` 与 `make test-aarch64-igb-msix` 分别在 GICv3 的 1、2、4 核配置核对磁盘、网卡和随机数设备的消息中断及其执行核，并通过 QEMU 管理接口切换链路状态，验证网卡的独立通知。`make test-aarch64-igb-zcrx` 在双核上比对 QEMU 的直接内存访问（Direct Memory Access，DMA）记录和应用登记的物理页，核实第二接收队列把数据直接写入应用页，并验证接收取消、页面复用和关机回收。`make test-nvme-aarch64` 验证附加控制器的读写与持久化。`make test-aarch64-nvme-msix` 在 1、2、4、8 核配置核对 NVMe 队列和中断的分配，验证数据持久化、关机回收、队列或向量受限及关闭消息中断时的行为。`make test-fat32-user-aarch64` 验证附加磁盘的分区和文件系统。
 
-QEMU `virt` 可用 `iommu=smmuv3` 提供系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）。内核根据设备树的 `iommu-map` 将 PCI 根总线上的请求者编号对应到流编号，在设备启用总线主控前为已枚举设备发布第二阶段地址转换。设备提交的输入输出虚拟地址（I/O Virtual Address，IOVA）映射到同值物理地址，因此当前驱动沿用已有的缓冲区地址。内存可读写，GICv3 的中断转换服务只开放消息写入所用的寄存器页。设备共用固定地址空间，每设备隔离和按缓冲区授权仍待接入。
+QEMU `virt` 可用 `iommu=smmuv3` 提供系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）。内核根据设备树的 `iommu-map` 将 PCI 根总线上的请求者编号对应到流编号。流表初始为空。驱动在开启总线主控前为设备发布第二阶段地址转换。设备提交的输入输出虚拟地址（I/O Virtual Address，IOVA）与物理地址相同，驱动沿用已有的缓冲区地址。GICv3 中断转换服务的消息写入页以只写权限映射。
 
-启用 SMMUv3 时，VirtIO PCI 设备须提供访问平台地址转换的 `VIRTIO_F_ACCESS_PLATFORM` 功能位，QEMU 设备参数为 `iommu_platform=on`。内核在开始传输前使流表缓存和设备地址转换缓存失效。关机时先停止设备，等待 SMMUv3 确认停用后再归还页表、流表和队列。`make AARCH64_IOMMU=smmuv3 run-aarch64` 可选用该控制器。`make test-aarch64-smmuv3` 通过 QEMU 跟踪核对 VirtIO 磁盘、网卡、随机数设备及 NVMe 确实执行了第二阶段转换，同时检查传统引脚中断、消息中断、实际读写和关机回收。
+每台 NVMe 控制器和每个 PCI VirtIO 随机数设备使用独立的第二阶段页表与虚拟机标识符（Virtual Machine Identifier，VMID）。NVMe 为提交队列、完成队列、描述缓冲区地址的列表和驱动自有传输页建立映射。随机数设备仅映射自己的队列和缓冲页。驱动可以反复使用已经授权的页，释放前先停止相关设备访问，再撤销页表项并等待该 VMID 的旧地址转换失效。VirtIO 块设备、VirtIO 网卡和 Intel 82576 仍使用共享的内存映射，其专用缓冲区和零拷贝页面授权待接入。
+
+启用 SMMUv3 时，VirtIO PCI 设备须提供访问平台地址转换的 `VIRTIO_F_ACCESS_PLATFORM` 功能位，QEMU 设备参数为 `iommu_platform=on`。关机时先停止设备，再撤销授权，等待 SMMUv3 确认停用后归还页表、流表和队列。`make AARCH64_IOMMU=smmuv3 run-aarch64` 可选用该控制器。`make test-aarch64-smmuv3` 检查 VirtIO 磁盘、网卡、随机数设备和 NVMe 的第二阶段转换、实际读写、两类中断与关机回收。独立隔离用例用两台 QEMU EDU 测试设备发起真实 DMA，核对各自页面可访问，以及接入前、访问另一设备的页、撤销映射后这三种访问均被拒绝。
 
 更广的原版应用、设备和系统调用对照仍待扩大。
 

@@ -129,8 +129,13 @@ int aarch64_virt_pci_init(const struct dtb_boot_info *info, struct physical_page
         host.map_msi = aarch64_its_map;
         host.unmap_msi = aarch64_its_unmap;
     }
-    if (!aarch64_smmuv3_start(info, allocator, &host, aarch64_its_msi_address(), frequency)) return 0;
-    host.dma_translated = info->pci_iommu_phandle != 0;
+    if (!aarch64_smmuv3_start(info, allocator, aarch64_its_msi_address(), frequency)) return 0;
+    if (info->pci_iommu_phandle) {
+        host.dma_translated = 1;
+        host.dma_attach = aarch64_smmuv3_attach;
+        host.dma_map = aarch64_smmuv3_map;
+        host.dma_unmap = aarch64_smmuv3_unmap;
+    }
     return 1;
 }
 

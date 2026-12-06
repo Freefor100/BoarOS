@@ -15,6 +15,9 @@ struct pci_host {
     void (*unregister_irq)(void *,uint32_t,void *);
     uint32_t (*map_msi)(void *,uint16_t,unsigned,int,void (*)(void *),void *,uint64_t *,uint32_t *);
     void (*unmap_msi)(void *,uint32_t,void *);
+    int (*dma_attach)(void *,uint16_t,int isolated);
+    int (*dma_map)(void *,uint16_t,uint64_t,unsigned);
+    void (*dma_unmap)(void *,uint16_t,uint64_t,unsigned);
     uint64_t memory_base,memory_size;
     uint8_t dma_translated;
     struct { uint64_t address,size;const void *owner; } claims[PCI_MAX_CLAIMS];
@@ -27,6 +30,17 @@ struct pci_function {
     struct pci_bar bars[6];
     uint8_t header_type,interrupt_pin,assigned;
 };
+
+/* Attach before enabling bus mastering. Maps cover driver-owned allocator
+ * pages. The driver must stop every access before unmap and page release. */
+static inline int pci_function_dma_attach(const struct pci_function *f,int isolated)
+{ return f->host->dma_attach ? f->host->dma_attach(f->host->context,f->bdf,isolated) : 0; }
+static inline int pci_function_dma_map(const struct pci_function *f,uint64_t physical,unsigned order)
+{ return f->host->dma_map ? f->host->dma_map(f->host->context,f->bdf,physical,order) : 0; }
+static inline void pci_function_dma_unmap(const struct pci_function *f,uint64_t physical,unsigned order)
+{
+    if (f->host->dma_unmap) f->host->dma_unmap(f->host->context,f->bdf,physical,order);
+}
 struct pci_cap_region { uint32_t offset,length;uint8_t bar; };
 #define PCI_MSIX_MAX_VECTORS 9U
 #define PCI_MSIX_CPU_AUTO (-1)

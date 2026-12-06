@@ -12,7 +12,7 @@ struct virtio_rng_device {
     struct kernel_thread_join worker;
     struct kernel_wait_queue progress;
     uint32_t version,order,irq_source;
-    uint8_t irq_registered,started,stopping,active,configured,completed,invalid;
+    uint8_t irq_registered,started,stopping,active,configured,completed,invalid,dma_mapped;
     uint32_t response_length;
     uint64_t requests,bytes,zero_responses,errors,timeouts;
 };
