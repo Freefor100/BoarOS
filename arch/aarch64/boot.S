@@ -81,10 +81,12 @@
 2:
     msr     S3_4_C1_C2_6, x2
 .Lno_sme_el2\@:
+#endif
     mrs     x2, id_aa64mmfr1_el1
     ubfx    x2, x2, #40, #4        // HCX
     cbz     x2, .Lno_hcrx_el2\@
     mrs     x3, S3_4_C1_C2_2        // HCRX_EL2
+#if defined(BOAROS_AARCH64_SCHEDULER)
     mrs     x2, S3_0_C0_C4_2        // ID_AA64PFR2_EL1
     ubfx    x2, x2, #32, #4        // FPMR
     cbz     x2, .Lno_fpmr_el2\@
@@ -92,14 +94,31 @@
 .Lno_fpmr_el2\@:
     mrs     x2, S3_0_C0_C6_2        // ID_AA64ISAR2_EL1
     ubfx    x2, x2, #16, #4        // MOPS
-    cbz     x2, .Lset_hcrx_el2\@
+    cbz     x2, .Lno_mops_el2\@
     orr     x3, x3, #(1 << 11)      // MSCEn: allow instructions below EL2
     bic     x3, x3, #(1 << 10)      // MCE2: let EL1 handle restart exceptions
-.Lset_hcrx_el2\@:
+.Lno_mops_el2\@:
+#endif
+    mrs     x2, S3_0_C0_C7_3        // ID_AA64MMFR3_EL1
+    tst     x2, #15                 // TCRX
+    orr     x5, x3, #(1 << 14)      // TCR2En: make TCR2_EL1 accessible
+    csel    x3, x5, x3, ne
     msr     S3_4_C1_C2_2, x3
     isb
 .Lno_hcrx_el2\@:
-#endif
+    mrs     x2, S3_0_C0_C7_3        // ID_AA64MMFR3_EL1
+    tst     x2, #(15 << 8)          // S1PIE
+    b.eq    .Lpie_fgt_done\@
+    mrs     x2, id_aa64mmfr0_el1
+    ubfx    x2, x2, #56, #4         // FGT
+    cbz     x2, .Lpie_fgt_done\@
+    mrs     x2, S3_4_C1_C1_4        // HFGRTR_EL2
+    orr     x2, x2, #(3 << 57)      // Permit reads of PIR_EL1 and PIRE0_EL1
+    msr     S3_4_C1_C1_4, x2
+    mrs     x2, S3_4_C1_C1_5        // HFGWTR_EL2
+    orr     x2, x2, #(3 << 57)      // Permit writes of PIR_EL1 and PIRE0_EL1
+    msr     S3_4_C1_C1_5, x2
+.Lpie_fgt_done\@:
     ubfx    x1, x1, #24, #4         // GIC CPU interface system registers
     cbz     x1, .Lno_gic_sysregs\@
     mrs     x1, icc_sre_el2
@@ -193,6 +212,11 @@ _start:
     orr     x2, x2, #(1 << 37)     // TCR_EL1.TBI0: ignore top byte in user translations
     ldr     x3, =0xf0ff04           // Device-nGnRE, Normal WBWA, Normal-Tagged
     dsb     sy
+    mrs     x5, S3_0_C0_C7_3        // ID_AA64MMFR3_EL1
+    tst     x5, #15                 // TCRX
+    b.eq    .Lboot_tcr_ready
+    msr     S3_0_C2_C0_3, xzr      // TCR2_EL1: direct permissions for bootstrap tables
+.Lboot_tcr_ready:
     msr     mair_el1, x3
     msr     tcr_el1, x2
     msr     ttbr0_el1, x1

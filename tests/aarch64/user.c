@@ -977,6 +977,15 @@ int aarch64_test_user(struct physical_page_allocator *allocator)
     release_worker(&first, allocator);
     if (!first.passed || !second.passed || pages != physical_page_available(allocator)) return 0;
 
+    uint64_t mmfr3;
+    __asm__ volatile("mrs %0, S3_0_C0_C7_3" : "=r"(mmfr3)); /* ID_AA64MMFR3_EL1 */
+    if (mmfr3 & 15U) {
+        uint64_t tcr2;
+        __asm__ volatile("mrs %0, S3_0_C2_C0_3" : "=r"(tcr2));
+        int pie = (tcr2 & (1U << 1)) != 0;
+        if (pie != (((mmfr3 >> 8) & 15U) != 0)) return 0;
+        if (pie) aarch64_virt_puts("AArch64 stage-1 indirect permissions checked\n");
+    }
     aarch64_virt_puts("AArch64 EL0 ELF, demand paging, fork copy-on-write, block splitting and retirement passed\n");
     return 1;
 }

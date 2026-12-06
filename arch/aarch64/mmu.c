@@ -37,6 +37,7 @@ enum {
 };
 
 #define PTE_GP (UINT64_C(1) << 50)
+#define PTE_DBM (UINT64_C(1) << 51)
 #define PTE_PXN (UINT64_C(1) << 53)
 #define PTE_UXN (UINT64_C(1) << 54)
 #define PTE_PROT_NONE (UINT64_C(1) << 55)
@@ -49,6 +50,22 @@ enum {
 #define PTE_ADDRESS_MASK UINT64_C(0x0000fffffffff000)
 #define TTBR_ASID_MASK (UINT64_C(0xffff) << AARCH64_ASID_SHIFT)
 #define TTBR_CONTEXT_MASK (PTE_ADDRESS_MASK | TTBR_ASID_MASK)
+
+enum {
+    PIE_READ = 8,
+    PIE_READ_EXECUTE = 10,
+    PIE_READ_WRITE = 12,
+    PIE_READ_WRITE_EXECUTE = 14,
+    PIE_USER_CODE = 0x5,
+    PIE_USER_WRITABLE_CODE = 0x7,
+    PIE_KERNEL_CODE = 0x8,
+    PIE_KERNEL_RODATA = 0xc,
+    PIE_USER_RODATA = 0xd,
+    PIE_KERNEL_DATA = 0xe,
+    PIE_USER_DATA = 0xf,
+    TCR2_PIE = 1U << 1,
+};
+#define PIE_PERMISSIONS(index, permissions) ((uint64_t)(permissions) << (4U * (index)))
 
 /* Live page-table changes and tag retirement cover every CPU, including
  * CPUs caching this tag after switching to a different address space. */
@@ -71,6 +88,7 @@ extern unsigned char __kernel_start[], __kernel_text_end[], __kernel_rodata_end[
 extern unsigned char __kernel_end[];
 static struct arch_mmu_page_table kernel_table;
 static uint64_t managed_ram_attributes;
+static uint64_t writable_permission_index;
 unsigned aarch64_mte_ram_enabled;
 static uint64_t idle_user_root;
 static struct physical_page_allocator *kernel_window_allocator;
@@ -101,6 +119,38 @@ static unsigned local_tlbi_range_available(void)
     return ((isar0 >> 56) & 15U) >= 2; /* ID_AA64ISAR0_EL1.TLB */
 }
 
+static int local_permission_indirection_available(void)
+{
+    uint64_t mmfr3;
+    __asm__ volatile("mrs %0, S3_0_C0_C7_3" : "=r"(mmfr3)); /* ID_AA64MMFR3_EL1 */
+    return (mmfr3 & 15U) && ((mmfr3 >> 8) & 15U); /* TCRX and S1PIE */
+}
+
+static void enable_permission_indirection(void)
+{
+    /* The index uses UXN, PXN, DBM and USER, from high to low. A zero
+     * assignment denies access. EL1's own aliases must never access EL0 code
+     * as executable, and EL0 cannot access any of the kernel indices. */
+    const uint64_t user =
+        PIE_PERMISSIONS(PIE_USER_CODE, PIE_READ_EXECUTE) |
+        PIE_PERMISSIONS(PIE_USER_WRITABLE_CODE, PIE_READ_WRITE_EXECUTE) |
+        PIE_PERMISSIONS(PIE_USER_RODATA, PIE_READ) |
+        PIE_PERMISSIONS(PIE_USER_DATA, PIE_READ_WRITE);
+    const uint64_t kernel =
+        PIE_PERMISSIONS(PIE_USER_CODE, PIE_READ) |
+        PIE_PERMISSIONS(PIE_USER_WRITABLE_CODE, PIE_READ_WRITE) |
+        PIE_PERMISSIONS(PIE_KERNEL_CODE, PIE_READ_EXECUTE) |
+        PIE_PERMISSIONS(PIE_KERNEL_RODATA, PIE_READ) |
+        PIE_PERMISSIONS(PIE_USER_RODATA, PIE_READ) |
+        PIE_PERMISSIONS(PIE_KERNEL_DATA, PIE_READ_WRITE) |
+        PIE_PERMISSIONS(PIE_USER_DATA, PIE_READ_WRITE);
+    /* Only the final translation tables contain the new indices. Flush
+     * local translations obtained before switching permission schemes. */
+    __asm__ volatile("msr S3_0_C10_C2_2, %0\n\tmsr S3_0_C10_C2_3, %1\n\t"
+                     "msr S3_0_C2_C0_3, %2\n\tisb\n\ttlbi vmalle1\n\tdsb ish\n\tisb"
+                     :: "r"(user), "r"(kernel), "r"((uint64_t)TCR2_PIE) : "memory");
+}
+
 static uint64_t mte_kernel_control(uint64_t sctlr)
 {
     /* The direct map supplies tag storage with checking disabled. User tag
@@ -111,6 +161,10 @@ static uint64_t mte_kernel_control(uint64_t sctlr)
 void aarch64_mmu_check_secondary(void)
 {
     if (local_asid_limit() != asid_limit) __builtin_trap();
+    if (writable_permission_index) {
+        if (!local_permission_indirection_available()) __builtin_trap();
+        enable_permission_indirection();
+    }
     if (aarch64_mte_storage_active() != aarch64_cpu_has_mte_storage()) __builtin_trap();
     if (aarch64_mte_storage_active()) {
         uint64_t sctlr;
@@ -184,6 +238,7 @@ static int map_range(struct physical_page_allocator *allocator, uint64_t root,
     if (end <= start || end > AARCH64_USER_TOP || ((start | end) & BOAROS_PAGE_MASK))
         return 0;
 
+    if (!(attributes & PTE_READ_ONLY)) attributes |= writable_permission_index;
     while (start < end) {
         uint64_t *table = table_address(root);
         unsigned shift = LEVEL1_SHIFT;
@@ -258,7 +313,8 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
                             size_t device_count)
 {
     aarch64_mte_ram_enabled = aarch64_cpu_has_mte_storage();
-    managed_ram_attributes = PTE_NORMAL_DATA;
+    writable_permission_index = local_permission_indirection_available() ? PTE_DBM : 0;
+    managed_ram_attributes = PTE_NORMAL_DATA | writable_permission_index;
     if (aarch64_mte_storage_active())
         managed_ram_attributes = (managed_ram_attributes & ~PTE_ATTR_INDEX_MASK) | PTE_NORMAL_TAGGED;
     uint64_t root = allocate_table(allocator);
@@ -322,6 +378,7 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     __asm__ volatile("dsb ishst\n\tmsr ttbr1_el1, %0\n\tmsr ttbr0_el1, %1\n\tisb\n\t"
                      "tlbi vmalle1\n\tdsb ish\n\tisb"
                      :: "r"(root), "r"(empty_user_root) : "memory");
+    if (writable_permission_index) enable_permission_indirection();
     uint64_t control;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
     /* Kernel writable mappings have PXN. User execute access comes from
@@ -462,8 +519,9 @@ enum arch_mmu_status arch_mmu_kernel_window_map_pages(struct physical_page_alloc
         slots[i] = kernel_stack_leaf(address + i * BOAROS_PAGE_SIZE);
         if (*slots[i]) return ARCH_MMU_STATUS_CONFLICT;
     }
+    uint64_t attributes = PTE_NORMAL_DATA | writable_permission_index | PTE_ACCESSED | PTE_TABLE_PAGE;
     for (unsigned i = 0; i < count; ++i)
-        *slots[i] = (physical + i * BOAROS_PAGE_SIZE) | PTE_NORMAL_DATA | PTE_ACCESSED | PTE_TABLE_PAGE;
+        *slots[i] = (physical + i * BOAROS_PAGE_SIZE) | attributes;
     sync_kernel_translations(address, count);
     return ARCH_MMU_STATUS_OK;
 }
@@ -717,6 +775,7 @@ static uint64_t user_leaf(uint64_t physical, uint32_t permissions, int flags, ui
     uint64_t attributes = memory_type | PTE_USER | PTE_INNER_SHAREABLE | PTE_ACCESSED |
         PTE_NOT_GLOBAL | PTE_PXN | (order ? PTE_BLOCK : PTE_TABLE_PAGE);
     if (!(permissions & ARCH_MMU_WRITE) || (flags & KERNEL_MM_LEAF_COW)) attributes |= PTE_READ_ONLY;
+    else attributes |= writable_permission_index;
     if (!(permissions & ARCH_MMU_EXECUTE)) attributes |= PTE_UXN;
     if (permissions & ARCH_MMU_BTI) attributes |= PTE_GP;
     return entry | attributes;
@@ -1155,7 +1214,7 @@ enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *sp
 static uint64_t cow_descriptor(uint64_t entry)
 {
     /* Changing AP alone preserves the output address and memory attributes. */
-    return (entry & PTE_VALID) ? entry | PTE_COW | PTE_READ_ONLY : entry | PTE_COW;
+    return (entry & PTE_VALID) ? (entry & ~PTE_DBM) | PTE_COW | PTE_READ_ONLY : entry | PTE_COW;
 }
 
 enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *space, uint64_t address)
