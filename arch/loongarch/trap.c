@@ -59,8 +59,28 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
         if (__builtin_expect((((caller == NULL) | (frame->kernel_tp != (uintptr_t)caller) |
                                (kernel_cpu_current()->current != caller)) != 0), 0))
             la_virt_fatal("syscall owner");
-        if (__builtin_expect(__atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE) != NULL, 0) &&
-            !kernel_ptrace_syscall_enter(caller, frame)) return;
+        struct kernel_ptrace_state *tracer = __atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(tracer != NULL, 0) && !kernel_ptrace_syscall_enter(caller, frame))
+            return;
+#if !BOAROS_COST_DIAGNOSTICS
+        uint64_t number = frame->regs[11];
+        int identity = (number == LINUX_SYSCALL_GETPID) | (number == LINUX_SYSCALL_GETTID);
+        /* Use the full request path when an observer can alter or inspect it. */
+        if (__builtin_expect(identity, 0) && !tracer &&
+            !__atomic_load_n(&caller->seccomp_mode, __ATOMIC_RELAXED) &&
+            !kernel_bpf_trace_active()) {
+            kernel_pid_t pid;
+            enum kernel_task_status status = number == LINUX_SYSCALL_GETPID
+                ? kernel_task_user_tgid(caller, &pid) : kernel_task_user_tid(caller, &pid);
+            if (status != KERNEL_TASK_STATUS_OK) la_virt_fatal("syscall identity");
+            kernel_bpf_trace_exit(caller, number, pid, frame->regs[4]);
+            frame->regs[4] = (uint64_t)pid;
+            frame->era += 4;
+            if (__builtin_expect(caller->ptrace != NULL, 0))
+                kernel_ptrace_syscall_exit(caller, frame, number);
+            return;
+        }
+#endif
         struct kernel_syscall_request request={.number=frame->regs[11],.user_sp=frame->regs[3],.instruction_pointer=frame->era+4,
             .arguments={frame->regs[4],frame->regs[5],frame->regs[6],frame->regs[7],frame->regs[8],frame->regs[9]}};
         struct kernel_syscall_result result;
