@@ -44,7 +44,7 @@ _Static_assert(offsetof(struct aarch64_user_frame, far) == AARCH64_USER_FRAME_FA
 void aarch64_user_resume(struct aarch64_user_frame *, uint64_t root,
                          struct aarch64_fpsimd_state *);
 /* Caller has installed the FP state and masked local interrupts. */
-void aarch64_user_enter_context(struct aarch64_user_frame *, uint64_t root, unsigned single_step);
+void aarch64_user_enter_context(struct aarch64_user_frame *, uint64_t root, unsigned debug_flags);
 void aarch64_user_forget_fpsimd(struct aarch64_fpsimd_state *);
 int aarch64_user_syscall_request(const struct aarch64_user_frame *, struct kernel_syscall_request *);
 /* Lower-EL translation or permission fault with a valid fault address.

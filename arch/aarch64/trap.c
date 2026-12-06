@@ -184,6 +184,11 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
     if (exception == 0x1d && aarch64_sme_first_use(task, frame->user.esr)) return;
     if (exception == 0x27 && restart_user_mops(&frame->user)) return;
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
+    if (exception == 0x30 || exception == 0x34) { /* EL0 address breakpoint or watchpoint */
+        uint64_t address = exception == 0x30 ? frame->user.pc : frame->user.far;
+        kernel_signal_force_fault(task, 5, 4, address); /* SIGTRAP/TRAP_HWBKPT */
+        return;
+    }
     if (exception == 0x32) { /* Software-step exception taken from EL0. */
         if (aarch64_debug_single_step(&task->arch)) {
             frame->user.pstate |= AARCH64_PSTATE_SS;
@@ -265,8 +270,10 @@ _Noreturn void aarch64_scheduler_user_start(void)
         kernel_cpu_account_user_return();
         if (kernel_cpu_current()->fpsimd_owner != task->fpu.image)
             arch_fpu_switch(NULL, &task->fpu);
-        aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch),
-                                   aarch64_debug_single_step(&task->arch));
+        unsigned debug_flags = aarch64_debug_flags(&task->arch);
+        if (__builtin_expect(debug_flags & AARCH64_DEBUG_MONITOR, 0))
+            aarch64_hwdebug_prepare(task->arch.hwdebug);
+        aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch), debug_flags);
         kernel_cpu_account_user_trap_begin();
         if (__builtin_expect(kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_ASYNC, 0))
             aarch64_mte_capture_user_fault(task);

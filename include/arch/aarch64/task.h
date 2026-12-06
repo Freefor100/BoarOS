@@ -3,6 +3,7 @@
 
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/gcs.h>
+#include <arch/aarch64/hwdebug.h>
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/pmu.h>
 #include <arch/aarch64/switch.h>
@@ -35,7 +36,8 @@ struct arch_thread_state {
     struct aarch64_pmu_counts pmu;
     unsigned tagged_addr_ctrl;
     unsigned mte_async_fault;
-    unsigned single_step;
+    unsigned debug_flags;
+    struct aarch64_hwdebug *hwdebug;
 };
 
 struct arch_trap_frame {
@@ -69,8 +71,17 @@ static inline uintptr_t arch_frame_pc(const struct arch_trap_frame *frame)
 static inline uintptr_t arch_frame_task(const struct arch_trap_frame *frame)
 { return frame->task; }
 
+static inline unsigned aarch64_debug_flags(const struct arch_thread_state *thread)
+{ return __atomic_load_n(&thread->debug_flags, __ATOMIC_RELAXED); }
+
 static inline unsigned aarch64_debug_single_step(const struct arch_thread_state *thread)
-{ return __atomic_load_n(&thread->single_step, __ATOMIC_RELAXED); }
+{ return aarch64_debug_flags(thread) & AARCH64_DEBUG_STEP; }
+
+static inline void aarch64_debug_set_step(struct arch_thread_state *thread, int enable)
+{
+    if (enable) __atomic_fetch_or(&thread->debug_flags, AARCH64_DEBUG_STEP, __ATOMIC_RELAXED);
+    else __atomic_fetch_and(&thread->debug_flags, ~AARCH64_DEBUG_STEP, __ATOMIC_RELAXED);
+}
 
 static inline uint64_t aarch64_debug_step_pstate(const struct arch_thread_state *thread, uint64_t pstate)
 {

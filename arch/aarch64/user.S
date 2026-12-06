@@ -1,4 +1,5 @@
 #include <arch/aarch64/user.h>
+#include <arch/aarch64/hwdebug.h>
 
     .equ KERNEL_FRAME_POINTER, 96
     .equ KERNEL_FRAME_TLS, 104
@@ -41,14 +42,19 @@ aarch64_user_enter:
     stp     x29, x30, [sp, #80]
     mrs     x5, tpidr_el0
     stp     x0, x5, [sp, #KERNEL_FRAME_POINTER]
-    // DAIF[0] is reserved. Use it in the saved copy to remember whether this
-    // CPU must clear MDSCR_EL1.SS before restoring the kernel interrupt state.
+    // DAIF[1:0] are reserved. Remember the user debug controls in the saved
+    // copy so the exception vector clears them before restoring kernel DAIF.
     orr     x4, x4, x3
     stp     x4, x2, [sp, #KERNEL_FRAME_DAIF]
     cbz     x3, .Luser_debug_ready
     mrs     x5, mdscr_el1
-    orr     x5, x5, #1
+    and     x4, x3, #AARCH64_DEBUG_STEP
+    orr     x5, x5, x4
+    tbz     x3, #1, .Lwrite_user_debug
+    orr     x5, x5, #(1 << 15)       // MDE, enable address debug events
+.Lwrite_user_debug:
     msr     mdscr_el1, x5
+    isb
 .Luser_debug_ready:
 
     cbz     x2, .Lload_user_frame
@@ -149,12 +155,14 @@ aarch64_user_irq:
     cbz     x4, .Lrestore_kernel_daif
     hint    #29                   // AUTIASP after reinstalling the kernel key
 .Lrestore_kernel_daif:
-    tbz     x2, #0, .Luser_debug_disabled
+    tst     x2, #(AARCH64_DEBUG_STEP | AARCH64_DEBUG_MONITOR)
+    b.eq    .Luser_debug_disabled
     mrs     x5, mdscr_el1
     bic     x5, x5, #1
+    bic     x5, x5, #(1 << 15)
     msr     mdscr_el1, x5
     isb
-    bic     x2, x2, #1
+    bic     x2, x2, #(AARCH64_DEBUG_STEP | AARCH64_DEBUG_MONITOR)
 .Luser_debug_disabled:
     msr     daif, x2
     ret

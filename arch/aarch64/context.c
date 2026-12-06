@@ -7,7 +7,7 @@
 
 void aarch64_kernel_context_start(void);
 void aarch64_user_enter(struct aarch64_user_frame *, const struct aarch64_pauth_key *,
-                        const struct aarch64_pauth_key *, unsigned single_step);
+                        const struct aarch64_pauth_key *, unsigned debug_flags);
 void aarch64_fpsimd_save(struct aarch64_fpsimd_state *);
 void aarch64_fpsimd_restore(const struct aarch64_fpsimd_state *);
 
@@ -46,7 +46,7 @@ void aarch64_kernel_context_prepare(struct arch_switch_context *context, uintptr
     };
 }
 
-void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root, unsigned single_step)
+void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root, unsigned debug_flags)
 {
     uint64_t previous = arch_mmu_current_context();
     if (arch_mmu_switch_context(root)) __builtin_trap();
@@ -58,7 +58,7 @@ void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root,
         if (cpu->pauth_enabled & 1U) user_key = &cpu->user_apia;
     }
 #endif
-    aarch64_user_enter(frame, user_key, kernel_key, single_step);
+    aarch64_user_enter(frame, user_key, kernel_key, debug_flags);
     if (arch_mmu_switch_context(previous)) __builtin_trap();
 }
 

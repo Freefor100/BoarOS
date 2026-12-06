@@ -113,6 +113,8 @@ struct kernel_cpu {
     struct aarch64_pauth_key user_apia;
     unsigned mte_user_control; /* Installed TCF0 and tag mask, expressed in prctl bit positions. */
     unsigned pmu_task_mask;
+    uint64_t hwdebug_generation;
+    uint16_t hwdebug_slots[2];
     uint16_t sve_vl;
     uint8_t sve_user_access;
     uint16_t sme_vl;

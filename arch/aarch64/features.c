@@ -1,4 +1,5 @@
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/hwdebug.h>
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/pauth.h>
@@ -132,7 +133,7 @@ void aarch64_enable_user_features(void)
     uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
-    __asm__ volatile("msr osdlr_el1, xzr\n\tmsr oslar_el1, xzr\n\tmsr mdscr_el1, xzr\n\tisb" ::: "memory");
+    aarch64_hwdebug_init_cpu(logical);
     caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
     if (aarch64_mmu_gcs_available()) caps |= AARCH64_HWCAP_GCS;
     aarch64_pmu_discover_cpu(logical);

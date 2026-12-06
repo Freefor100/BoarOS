@@ -107,6 +107,8 @@ AArch64 启动时在各核配置最高字节忽略（Top Byte Ignore，TBI），
 
 `PTRACE_SINGLESTEP` 让 AArch64 跟踪者使用处理器的单步异常。跟踪者指定待恢复线程，内核在该线程实际运行的处理器上开启用户态单步，并在进入内核时关闭。`make test-aarch64-single-step` 对照 Linux 检查停止地址、信号码和寄存器，包括分支、系统调用、缺页、信号、程序替换、迁核和解除跟踪。详见[AArch64 指令单步](modules/kernel-ptrace.md#33-aarch64-指令单步)。
 
+AArch64 调试器可通过 `NT_ARM_HW_BREAK` 配置执行断点，通过 `NT_ARM_HW_WATCH` 配置数据观察点。线程迁核时，新执行核加载该线程的配置。`make test-aarch64-hwdebug` 对照 Linux 验证调试器停驻、修改槽位后继续执行、线程隔离和核心转储。详见[AArch64 硬件断点和观察点](modules/kernel-ptrace.md#34-aarch64-硬件断点和观察点)。
+
 硬件性能监控单元第三版（Performance Monitoring Unit version 3，PMUv3）接入 `perf_event_open` 的处理器周期和退休指令计数与固定周期采样。事件可以跟随线程迁移，也可以统计指定处理器。内核根据处理器公布的事件决定是否开放，QEMU 的退休指令事件需要精确 `icount` 模式。`make test-aarch64-pmu` 对照 Linux 核对启停、清零、时间字段、跨核读取、任务停驻和退出后的最后读数。采样用例还核对硬件溢出中断产生的记录、用户指令地址、迁核后的处理器编号与使用帧指针的用户调用链。详见[硬件性能计数](modules/kernel-bpf.md#45-aarch64-硬件性能计数)。
 
 当所有在线核都支持分支目标识别（Branch Target Identification，BTI）时，内核在 `AT_HWCAP2`、`/proc/cpuinfo` 和用户态处理器特性寄存器中报告该能力。调用者可用 `mmap` 或 `mprotect` 的 `PROT_BTI` 标记受保护映射。内核将标记传到页表，按现有跨核地址转换失效协议完成变更。处理器根据处理器状态（Process State，PSTATE）的分支类型字段 `BTYPE`，检查间接分支是否落到兼容的指令。向信号处理函数转移控制时，内核按间接函数调用设置 `BTYPE`。信号帧仍保存被中断的 `BTYPE`，供信号返回恢复。

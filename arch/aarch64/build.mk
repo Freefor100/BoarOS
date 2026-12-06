@@ -84,7 +84,7 @@ AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SCHEDULER=1 -DBOAROS_UTS_MACHINE=\"aarch64\
 AARCH64_CFLAGS += -mbranch-protection=pac-ret
 AARCH64_SCHED_SOURCES := $(filter-out $(AARCH64_SOURCES),$(COMMON_C_SOURCES)) \
     arch/aarch64/task.c arch/aarch64/trap.c arch/aarch64/signal.c arch/aarch64/ptrace.c arch/aarch64/sve.c \
-    arch/aarch64/sme.c arch/aarch64/pauth.c arch/aarch64/pmu.c arch/aarch64/gcs.c
+    arch/aarch64/sme.c arch/aarch64/pauth.c arch/aarch64/pmu.c arch/aarch64/gcs.c arch/aarch64/hwdebug.c
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SCHED_SOURCES:.c=.o) \
     arch/aarch64/signal_trampoline.o arch/aarch64/sve_regs.o arch/aarch64/sme_regs.o)
 

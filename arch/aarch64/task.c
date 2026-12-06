@@ -158,6 +158,7 @@ void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uin
 
 void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintptr_t stack, uintptr_t tls)
 {
+    aarch64_hwdebug_exec(task);
     aarch64_gcs_exec(task);
     aarch64_sme_exec(&task->fpu);
     aarch64_user_forget_fpsimd(task->fpu.image);

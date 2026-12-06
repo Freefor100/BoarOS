@@ -68,6 +68,7 @@ static const unsigned arm_vector_notes[] = {
 struct core_arm_slot {
     struct { void *data; size_t size; } vector[ARM_VECTOR_NOTE_COUNT];
     uint64_t tls[2];
+    struct aarch64_hwdebug_regset hwbreak, hwwatch;
     uint64_t pauth_enabled;
     uint64_t tagged_addr_ctrl;
     struct aarch64_gcs_regset gcs;
@@ -124,6 +125,8 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
         }
         uint64_t original = 0;
         arch_ptrace_regset(task, AARCH64_NT_ARM_TLS, arm[slot].tls, &original, 0);
+        aarch64_hwdebug_read(task, AARCH64_NT_ARM_HW_BREAK, &arm[slot].hwbreak);
+        aarch64_hwdebug_read(task, AARCH64_NT_ARM_HW_WATCH, &arm[slot].hwwatch);
         for (unsigned i = 0; i < ARM_VECTOR_NOTE_COUNT; ++i)
             arm[slot].vector[i].size = aarch64_vector_core_regset(task, session->owner->files.heap,
                 arm_vector_notes[i], &arm[slot].vector[i].data);
@@ -291,8 +294,8 @@ static size_t core_total_notes_size(const struct process_core_session *session)
 #if defined(BOAROS_ARCH_AARCH64)
     if (session->arm_slots_size) {
         const struct core_arm_slot *arm = (const void *)session->notes;
-        size += session->count * (2 * sizeof(struct core_arm_note_header) +
-                                  sizeof(arm[0].tagged_addr_ctrl) + sizeof(arm[0].tls));
+        size += session->count * (4 * sizeof(struct core_arm_note_header) +
+            sizeof(arm[0].tagged_addr_ctrl) + sizeof(arm[0].tls) + sizeof(arm[0].hwbreak) + sizeof(arm[0].hwwatch));
         for (unsigned i = 0; i < session->count; ++i)
             for (unsigned reg = 0; reg < ARM_VECTOR_NOTE_COUNT; ++reg)
                 if (arm[i].vector[reg].size) size += sizeof(struct core_arm_note_header) + arm[i].vector[reg].size;
@@ -319,6 +322,9 @@ static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
         for (unsigned i = 0; i < session->count; ++i) {
             if (!core_write(file, offset, notes + i * session->notesize, session->notesize, limit)) return 0;
             if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TLS, arm[i].tls, sizeof(arm[i].tls), limit))
+                return 0;
+            if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_HW_BREAK, &arm[i].hwbreak, sizeof(arm[i].hwbreak), limit) ||
+                !core_write_arm_note(file, offset, AARCH64_NT_ARM_HW_WATCH, &arm[i].hwwatch, sizeof(arm[i].hwwatch), limit))
                 return 0;
             for (unsigned reg = 0; reg < ARM_VECTOR_NOTE_COUNT; ++reg)
                 if (arm[i].vector[reg].size && !core_write_arm_note(file, offset, arm_vector_notes[reg],

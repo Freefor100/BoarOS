@@ -37,6 +37,9 @@ static int ensure_state(struct kernel_task *t)
 
 void kernel_ptrace_dispose(struct kernel_task *t)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    aarch64_hwdebug_dispose(t, &scheduler.identity_heap);
+#endif
     struct kernel_ptrace_state *s=state(t);
     if (!s) return;
     if (s->tracer || s->first || s->access || s->access_target || s->token.task || s->credentials) __builtin_trap();
@@ -83,7 +86,7 @@ static const struct kernel_credentials *unlink_locked(struct kernel_task *t)
     if (s->next) s->next->ptrace->previous=s->previous;
     s->next=s->previous=s->tracer=0;
 #if defined(BOAROS_ARCH_AARCH64)
-    __atomic_store_n(&t->arch.single_step, 0, __ATOMIC_RELAXED);
+    aarch64_debug_set_step(&t->arch, 0);
 #endif
     const struct kernel_credentials *cred=s->credentials;
     s->credentials=0; s->pending=0;
@@ -553,6 +556,8 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
 #if defined(__riscv)
     if(note==RISCV_VECTOR_NOTE)return riscv_vector_ptrace(caller,t,address,writing);
 #elif defined(BOAROS_ARCH_AARCH64)
+    if (note == AARCH64_NT_ARM_HW_BREAK || note == AARCH64_NT_ARM_HW_WATCH)
+        return aarch64_hwdebug_ptrace(caller, t, &scheduler.identity_heap, note, address, writing);
     if (note == AARCH64_NT_ARM_SVE || note == AARCH64_NT_ARM_SSVE ||
         note == AARCH64_NT_ARM_ZA || note == AARCH64_NT_ARM_ZT)
         return aarch64_vector_ptrace(caller, t, note, address, writing);
@@ -711,7 +716,7 @@ int64_t kernel_ptrace_request(struct kernel_task *caller,uint64_t request,int32_
                 struct arch_trap_frame *frame = (void *)(t->stack_high - sizeof(*frame));
                 frame->user.pstate |= AARCH64_PSTATE_SS;
             }
-            __atomic_store_n(&t->arch.single_step, request == SINGLESTEP, __ATOMIC_RELAXED);
+            aarch64_debug_set_step(&t->arch, request == SINGLESTEP);
 #else
             if (request == SINGLESTEP) return -KERNEL_EIO;
 #endif
