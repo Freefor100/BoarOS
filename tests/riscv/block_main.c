@@ -338,7 +338,8 @@ static void test_real_virtio_block(const void *dtb)
     struct dtb_boot_info info;
     struct boot_memory_layout layout;
     struct physical_page_allocator allocator;
-    struct riscv_virtio_mmio_block devices[2] = {0};
+    /* The boot stack must also accommodate the partition parser and driver. */
+    static struct riscv_virtio_mmio_block devices[2];
     struct riscv_virtio_mmio_block_statistics statistics;
     struct riscv_virtio_mmio_block *rw_dev = 0;
     struct riscv_virtio_mmio_block *ro_dev = 0;

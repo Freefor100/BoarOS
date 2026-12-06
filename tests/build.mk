@@ -838,7 +838,7 @@ test-record-lock-host:
 
 build/host/nbd-fault: tests/host/nbd_fault.c tests/host/block_fault.c tests/host/block_fault.h kernel/block.c tests/host/block_runtime.c tests/host/block_model/arch/context.h
 	@mkdir -p $(dir $@)
-	cc -std=c11 -Wall -Wextra -Werror -idirafter include tests/host/nbd_fault.c tests/host/block_fault.c kernel/block.c tests/host/block_runtime.c -pthread -Itests/host/block_model -o $@
+	cc -DBOAROS_PAGE_SHIFT=12 -std=c11 -Wall -Wextra -Werror -idirafter include tests/host/nbd_fault.c tests/host/block_fault.c kernel/block.c tests/host/block_runtime.c -pthread -Itests/host/block_model -o $@
 
 .PHONY: test-nbd-host
 test-nbd-host: build/host/nbd-fault
