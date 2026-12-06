@@ -1,5 +1,7 @@
 .DEFAULT_GOAL := all
 
+include config/default.mk
+
 CROSS_COMPILE ?= $(shell \
 	if command -v riscv64-unknown-elf-gcc >/dev/null 2>&1; then \
 		printf '%s' riscv64-unknown-elf-; \
@@ -26,15 +28,10 @@ endif
 QEMU_RISCV64 ?= qemu-system-riscv64
 QEMU_MEMORY ?= 1G
 
-COST_DIAGNOSTICS ?= 0
-LOCK_DEBUG ?= 0
-SMP ?= 0
-SMP_CPUS ?= 2
 ifneq ($(filter $(SMP_CPUS),2 4 8),$(SMP_CPUS))
 $(error SMP_CPUS must be 2, 4 or 8)
 endif
 SMP_BUILD_SUFFIX := $(if $(filter 2,$(SMP_CPUS)),,$(SMP_CPUS))
-USER_SMP ?= 0
 USER_SMP_BUILD ?= build/riscv-user-smp$(SMP_BUILD_SUFFIX)
 USER_SMP_COMPOSITION ?= 0
 ifneq ($(filter $(USER_SMP_COMPOSITION),0 1),$(USER_SMP_COMPOSITION))
@@ -697,8 +694,6 @@ $(BUILD_DIR)/generated/link-config: force-cost-config Makefile
 	@cmp -s $@ $@.tmp && rm $@.tmp || mv $@.tmp $@
 
 .PHONY: force-net-config
-NET_IPV4 ?= 0x0a4d0002
-NET_NETMASK ?= 0xffffff00
 force-net-config:
 $(BUILD_DIR)/generated/net-config.h: force-net-config
 	@mkdir -p $(dir $@)
