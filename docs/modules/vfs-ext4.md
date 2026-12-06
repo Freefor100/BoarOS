@@ -25,13 +25,15 @@ RISC-V、LoongArch 和 AArch64 的 QEMU 虚拟机可在 VirtIO 根盘之外挂�
 
 AArch64 启用系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）时，每台 NVMe 控制器使用自己的设备页表。驱动分配队列和传输页时授予 DMA 访问权限。已有的传输页容量足够时，槽位复用原映射。更换或释放缓冲页时，驱动先确认控制器已停止访问该页，再撤销映射并等待旧转换失效，最后将页归还分配器。
 
-扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）允许驱动为管理队列和各数据完成队列分别分配向量。驱动先用管理命令协商队列配额，再为可用的独立向量建立队列。管理队列的中断送往启动核。线程通过 `io_uring` 提交原生命令时按执行核选择数据队列。设备在完成队列写入结果后发送消息中断，目标核只处理对应队列的完成项。槽位、提交和完成由各队列自己的锁保护。没有可用的独立向量时，驱动使用一条数据队列，管理和数据队列共享通知。裸块设备读写仍经过启动核的服务上下文。
+QEMU `virt` 在三种架构上默认为每个 NVMe 控制器建立一对数据提交和完成队列，另外保留管理队列。需要多队列时，在 QEMU 命令中使用 `-append 'boaros.nvme_multiqueue=1'`，或把这个参数追加到已有的 `-append` 字符串里。开启后，数据队列数由在线核数、控制器配额、平台和可分配的独立中断向量共同限制。限制只允许一条数据队列时，驱动继续使用单队列。
+
+扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）允许驱动为管理队列和各数据完成队列分别分配向量。需要多条数据队列时，驱动先用管理命令协商队列配额，再为可用的独立向量建立队列。管理队列的中断送往启动核。线程通过 `io_uring` 提交原生命令时按执行核选择数据队列。设备在完成队列写入结果后发送消息中断，目标核只处理对应队列的完成项。槽位、提交和完成由各队列自己的锁保护。只有一个可用向量时，管理和数据队列共享通知。裸块设备读写仍经过启动核的服务上下文。
 
 - AArch64 通过通用中断控制器第三版（Generic Interrupt Controller version 3，GICv3）的中断转换服务（Interrupt Translation Service，ITS）投递消息。
 - RISC-V 在 QEMU `virt,aia=aplic-imsic` 上使用高级中断架构（Advanced Interrupt Architecture，AIA）。设备树描述每个核的传入消息信号中断控制器（Incoming Message Signaled Interrupt Controller，IMSIC）文件，设备的消息写入目标核的文件。磁盘和串口等引脚中断仍由启动核处理，高级平台级中断控制器（Advanced Platform-Level Interrupt Controller，APLIC）负责把这些信号转为消息。默认平台级中断控制器（Platform-Level Interrupt Controller，PLIC）配置保留引脚路径。
 - LoongArch 的 QEMU `virt` 将设备消息转为外部输入输出中断控制器（External I/O Interrupt Controller，EXTIOI）向量。当前使用控制器的一位选核编码，最多向前四个硬件核分别投递。设备的共享引脚中断仍送往启动核。
 
-`make test-nvme-msix-riscv` 和 `make test-nvme-msix-loongarch` 在 QEMU 的双核、四核上复用 AArch64 的 NVMe 用例。测试把工作线程固定在各核，核对创建完成队列时的向量、各队列实际收到的设备命令以及中断处理程序执行的核。关机后还检查每个工作线程写入的磁盘内容和根文件系统一致性。
+`make test-nvme-msix-riscv`、`make test-nvme-msix-loongarch` 和 `make test-aarch64-nvme-msix` 各在四核 QEMU 上用同一个内核镜像、同一个可提供多条队列的控制器配置，验证默认单队列与显式开启多队列。测试把工作线程固定在各核，核对控制器创建的完成队列和向量、各队列实际收到的命令，以及中断处理程序执行的核。关机后还检查每个工作线程写入的磁盘内容和根文件系统一致性。
 
 等待数据命令时，线程可在不持队列锁的情况下观察下一条完成项的阶段位和队列的完成进度。发现进展后，驱动在队列锁下核对完成状态。可睡眠的调用者在最长 64 微秒的短轮询后仍未完成时，由驱动在锁内登记等待，再解锁阻塞。已有通知可命中刚登记的等待者。控制器启动阶段和无中断的调用路径继续轮询，直至完成或达到命令期限。
 

@@ -371,7 +371,7 @@ enum riscv_root_boot_status riscv_root_boot_start_with_irq(
     }
     if (info->qemu_virt_pci &&
         kernel_nvme_bus_start(riscv_virt_pci_host(), &root->heap, allocator,
-            info->timebase_frequency)) {
+            info->timebase_frequency, info->nvme_multiqueue)) {
         failure = RISCV_ROOT_BOOT_STATUS_DEVICE;
         goto fail;
     }

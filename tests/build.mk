@@ -1267,16 +1267,20 @@ $(NVME_LA_BUILD)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
 test-nvme-msix-riscv: $(NVME_RV_BUILD)/nvme-queue-probe
 	$(MAKE) SMP_CPUS=4 USER_SMP_BUILD=$(NVME_RV_BUILD) kernel-rv-user-smp
 	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
-	    --cpus 2 --msix --queue-test --uring --program $<
+	    --cpus 2 --msix --multi-queue --queue-test --uring --program $<
 	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
 	    --cpus 4 --msix --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
+	    --cpus 4 --msix --multi-queue --queue-test --uring --program $<
 
 test-nvme-msix-loongarch: $(NVME_LA_BUILD)/nvme-queue-probe
 	$(MAKE) LA_SMP=1 LA_SMP_CPUS=4 LA_BUILD=$(NVME_LA_BUILD) kernel-la
 	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
-	    --cpus 2 --msix --queue-test --uring --program $<
+	    --cpus 2 --msix --multi-queue --queue-test --uring --program $<
 	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
 	    --cpus 4 --msix --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 4 --msix --multi-queue --queue-test --uring --program $<
 
 $(AARCH64_PCI)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
 	@mkdir -p $(@D)
@@ -1289,7 +1293,7 @@ $(AARCH64_PCI)/nvme-reset-probe: tests/userland/nvme.c tests/build.mk
 .PHONY: test-aarch64-nvme-reset
 test-aarch64-nvme-reset: $(AARCH64_PCI)/nvme-reset-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --cpus 2 --msix --timeout-reset --program $<
+	    --gic-version 3 --cpus 2 --msix --multi-queue --timeout-reset --program $<
 
 test-nvme-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH64_PCI)/nvme-fs-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
@@ -1308,11 +1312,13 @@ test-aarch64-nvme-msix: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --cpus 4 --msix --program $(AARCH64_PCI)/nvme-queue-probe --uring --queue-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --cpus 8 --msix --program $(AARCH64_PCI)/nvme-queue-probe --uring --queue-test
+	    --gic-version 3 --cpus 4 --msix --multi-queue --program $(AARCH64_PCI)/nvme-queue-probe --uring --queue-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --cpus 2 --msix --max-io-queues 1 --program $(AARCH64_PCI)/nvme-probe --uring
+	    --gic-version 3 --cpus 8 --msix --multi-queue --program $(AARCH64_PCI)/nvme-queue-probe --uring --queue-test
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --cpus 2 --msix --msix-vectors 1 --program $(AARCH64_PCI)/nvme-probe --uring
+	    --gic-version 3 --cpus 2 --msix --multi-queue --max-io-queues 1 --program $(AARCH64_PCI)/nvme-probe --uring
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 2 --msix --multi-queue --msix-vectors 1 --program $(AARCH64_PCI)/nvme-probe --uring
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --msi-off --program $(AARCH64_PCI)/nvme-probe --uring
 
@@ -1330,7 +1336,7 @@ test-aarch64-smmuv3: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --cpus 2 --msix --pci-root --smmuv3 --program $(AARCH64_PCI)/nvme-probe --uring
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
-	    --gic-version 3 --cpus 2 --msix --smmuv3 --timeout-reset --program $(AARCH64_PCI)/nvme-reset-probe
+	    --gic-version 3 --cpus 2 --msix --multi-queue --smmuv3 --timeout-reset --program $(AARCH64_PCI)/nvme-reset-probe
 	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
 	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 2 --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --smmuv3 \

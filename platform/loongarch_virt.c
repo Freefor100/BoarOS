@@ -6,6 +6,7 @@
 #include <arch/context.h>
 #include <kernel/random.h>
 #include <kernel/log.h>
+#include <kernel/nvme.h>
 #include <platform/loongarch_pci.h>
 #include <arch/loongarch/smp.h>
 
@@ -87,7 +88,14 @@ struct efi_config { uint32_t guid[4]; uint64_t address; };
 static const void *boot_page_access(uint64_t address)
 { return (const void *)(uintptr_t)(LA_BOOT_CACHED_BASE + address); }
 
-int la_virt_boot_memory(uint64_t systab, uint64_t kernel_start, uint64_t kernel_end,
+static bool nvme_multiqueue;
+
+bool la_virt_nvme_multiqueue(void)
+{
+    return nvme_multiqueue;
+}
+
+int la_virt_boot_memory(uint64_t systab, uint64_t cmdline, uint64_t kernel_start, uint64_t kernel_end,
                         struct boot_memory_layout *layout)
 {
     if (systab > 0x100000 - sizeof(struct efi_table)) return 0;
@@ -147,6 +155,12 @@ int la_virt_boot_memory(uint64_t systab, uint64_t kernel_start, uint64_t kernel_
         }
     }
     if (!layout->usable_count) return 0;
+    /* QEMU virt reserves the low MiB for the boot tables and the
+     * COMMAND_LINE_SIZE-byte string, which may begin at physical address zero. */
+    enum { VIRT_COMMAND_LINE_SIZE = 512 };
+    nvme_multiqueue = info.nvme_multiqueue ||
+        (cmdline <= 0x100000 - VIRT_COMMAND_LINE_SIZE &&
+         kernel_nvme_parse_multiqueue(boot_page_access(cmdline), VIRT_COMMAND_LINE_SIZE));
     /* DTB 只提供早期材料；不计可信熵，不提前发布 random ready。 */
     (void)kernel_random_initialize(info.rng_seed, info.rng_seed_size);
     kernel_random_erase(info.rng_seed, sizeof(info.rng_seed));

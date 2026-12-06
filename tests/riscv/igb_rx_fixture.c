@@ -28,10 +28,10 @@ static int transmit_copy(const void *context, void *buffer, uint32_t length)
 }
 
 int __real_kernel_nvme_bus_start(struct pci_host *, struct kernel_heap *,
-    struct physical_page_allocator *, uint32_t);
+    struct physical_page_allocator *, uint32_t, bool);
 
 int __wrap_kernel_nvme_bus_start(struct pci_host *host, struct kernel_heap *heap,
-    struct physical_page_allocator *allocator, uint32_t timebase)
+    struct physical_page_allocator *allocator, uint32_t timebase, bool multiqueue)
 {
     enum { FRAMES = 40, BYTES = 512, HEADER = 42 };
     struct kernel_igb_rx *rx = NULL;
@@ -158,5 +158,5 @@ int __wrap_kernel_nvme_bus_start(struct pci_host *host, struct kernel_heap *heap
     }
     if (allocator->available_pages != prior_pages) return -KERNEL_EIO;
     message("IGB DMA PASS\n");
-    return __real_kernel_nvme_bus_start(host, heap, allocator, timebase);
+    return __real_kernel_nvme_bus_start(host, heap, allocator, timebase, multiqueue);
 }

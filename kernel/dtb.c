@@ -1,4 +1,5 @@
 #include <kernel/dtb.h>
+#include <kernel/nvme.h>
 #include <platform/riscv_pci.h>
 #include <string.h>
 
@@ -1141,6 +1142,9 @@ static enum dtb_status read_boot_info(const void *dtb, struct dtb_boot_info *inf
                     return DTB_STATUS_INVALID;
                 }
                 timebase_frequency_seen = 1;
+            } else if (depth == 2U && chosen_node &&
+                       bytes_equal_string(name, name_length, "bootargs")) {
+                result.nvme_multiqueue = kernel_nvme_parse_multiqueue((const char *)value, length);
             } else if (depth == 2U && chosen_node &&
                        bytes_equal_string(name, name_length, "rng-seed")) {
                 uint32_t copy_size;

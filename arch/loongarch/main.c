@@ -20,7 +20,7 @@ void la_stack_window_contract(struct physical_page_allocator *);
 #endif
 static struct physical_page_allocator allocator;
 extern unsigned char __kernel_start[], __kernel_end[];
-void la_kernel_main(uint64_t systab)
+void la_kernel_main(uint64_t systab, uint64_t cmdline)
 {
     uint64_t cpu_id;
     __asm__ volatile("csrrd %0, 0x20" : "=r"(cpu_id));
@@ -29,7 +29,7 @@ void la_kernel_main(uint64_t systab)
     la_virt_puts("BoarOS: LA64 QEMU virt, 16 KiB pages\n");
     la_trap_initialize();
     struct boot_memory_layout layout;
-    if (!la_virt_boot_memory(systab, (uintptr_t)__kernel_start - LA_DIRECT_BASE,
+    if (!la_virt_boot_memory(systab, cmdline, (uintptr_t)__kernel_start - LA_DIRECT_BASE,
         (uintptr_t)__kernel_end - LA_DIRECT_BASE, &layout)) la_virt_fatal("boot memory");
     enum physical_page_status status = physical_page_allocator_init(&allocator, &layout);
     la_virt_puts("allocator init="); la_virt_hex(status); la_virt_puts(" ranges="); la_virt_hex(layout.usable_count); la_virt_puts("\n");

@@ -349,7 +349,9 @@ static int start_root(void)
     if(!error) error=la_virt_uart_start(&root.uart,&root.heap,la_timer_frequency());
     if(!error) error=start_rng(allocator,host);
     if(!error) error=start_network(allocator,host);
-    if (!error) error = kernel_nvme_bus_start(host, &root.heap, allocator, la_timer_frequency());
+    if (!error)
+        error = kernel_nvme_bus_start(host, &root.heap, allocator,
+                                      la_timer_frequency(), la_virt_nvme_multiqueue());
 #if BOAROS_USER_SMP
     if(!error) error=kernel_socket_start_tcp_owners();
 #endif

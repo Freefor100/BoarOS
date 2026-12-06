@@ -273,7 +273,8 @@ static int start_devices(const struct dtb_boot_info *info)
     error = root.igb ? kernel_network_igb_start(&root.network, &root.heap, root.igb, root.frequency) :
         kernel_network_start(&root.network, &root.heap, root.net.device.configured ? &root.net.device : NULL,
                              root.frequency);
-    if (!error && host) error = kernel_nvme_bus_start(host, &root.heap, allocator, root.frequency);
+    if (!error && host)
+        error = kernel_nvme_bus_start(host, &root.heap, allocator, root.frequency, info->nvme_multiqueue);
 #if BOAROS_USER_SMP
     if (!error) error = kernel_socket_start_tcp_owners();
 #endif

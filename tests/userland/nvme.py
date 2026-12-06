@@ -22,6 +22,7 @@ parser.add_argument('--pci-root', action='store_true', help='use AArch64 VirtIO 
 parser.add_argument('--smmuv3', action='store_true', help='require AArch64 PCI DMA through the SMMUv3')
 parser.add_argument('--gic-version', choices=(2, 3), type=int, default=2)
 parser.add_argument('--msix', action='store_true', help='require NVMe PCI message interrupt delivery')
+parser.add_argument('--multi-queue', action='store_true', help='request multiple BoarOS NVMe data queues at boot')
 parser.add_argument('--msi-off', action='store_true', help='disable MSI and require NVMe pin interrupt delivery')
 parser.add_argument('--max-io-queues', type=int, help='limit the emulated controller I/O queue pairs')
 parser.add_argument('--msix-vectors', type=int, help='limit the emulated controller MSI-X table')
@@ -44,8 +45,9 @@ if args.msix and args.msi_off:
     parser.error('cannot require MSI-X with message interrupts disabled')
 if args.queue_test and (not args.msix or args.fs_batch):
     parser.error('per-CPU queue checks require the raw MSI-X workload')
-if args.timeout_reset and (not args.msix or args.cpus != 2 or args.queue_test or args.fs_batch or args.uring):
-    parser.error('the timeout reset check requires the two-CPU MSI-X reset probe')
+if args.timeout_reset and (not args.msix or not args.multi_queue or args.cpus != 2
+                           or args.queue_test or args.fs_batch or args.uring):
+    parser.error('the timeout reset check requires two CPUs, MSI-X and explicit multi-queue mode')
 if any(value is not None and value < 1 for value in (args.max_io_queues, args.msix_vectors)):
     parser.error('controller limits must be positive')
 if args.msi_off and args.pci_root:
@@ -86,6 +88,8 @@ else:
              'virtio-blk-device,drive=root')
     if args.smmuv3 and args.pci_root:
         block += ',iommu_platform=on'
+if args.multi_queue:
+    command += ['-append', 'boaros.nvme_multiqueue=1']
 nvme = 'nvme,drive=nv0,serial=boaros,addr=3'
 if args.max_io_queues is not None:
     nvme += f',max_ioqpairs={args.max_io_queues}'
@@ -136,8 +140,10 @@ routes = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.
     if int(count, 16)}
 if args.msix:
     traces = trace.read_text()
-    queues = min(args.cpus, args.max_io_queues or args.cpus,
-                 max(1, args.msix_vectors - 1) if args.msix_vectors else args.cpus)
+    queues = 1
+    if args.multi_queue:
+        queues = min(args.cpus, args.max_io_queues or args.cpus,
+                     max(1, args.msix_vectors - 1) if args.msix_vectors else args.cpus)
     shared = args.msix_vectors == 1
     created = {int(queue): int(vector) for queue, vector in re.findall(r'cqid=(\d+),.*vector=(\d+).*ien=1', traces)}
     if created != {i: 0 if shared else i for i in range(1, queues + 1)}:
@@ -205,4 +211,6 @@ else:
 harness.run_logged(['e2fsck', '-fn', str(root)], work / 'fsck.log', timeout=30)
 root.unlink()
 disk.unlink()
-print(f'PASS NVMe {args.arch}, cpus={args.cpus}: {log}')
+policy = 'explicit multi-queue' if args.multi_queue else 'default'
+delivery = f', {policy}, data queues={queues}' if args.msix else ''
+print(f'PASS NVMe {args.arch}, cpus={args.cpus}{delivery}: {log}')

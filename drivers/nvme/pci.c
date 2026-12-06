@@ -871,7 +871,7 @@ static unsigned register_interrupts(struct nvme_controller *c, unsigned io_count
     return 1;
 }
 
-static int initialize(struct nvme_controller *c)
+static int initialize(struct nvme_controller *c, bool multiqueue)
 {
     struct pci_function *function = &c->function;
     struct pci_host *host = function->host;
@@ -909,7 +909,7 @@ static int initialize(struct nvme_controller *c)
     publish_state(c, NVME_READY);
 
     unsigned vectors = pci_msix_capacity(function);
-    unsigned requested = vectors >= 2 ? kernel_cpu_get_boot_count() : 1;
+    unsigned requested = multiqueue && vectors >= 2 ? kernel_cpu_get_boot_count() : 1;
     if (vectors >= 2 && requested >= vectors) requested = vectors - 1;
     if (requested >= PCI_MSIX_MAX_VECTORS) requested = PCI_MSIX_MAX_VECTORS - 1;
     uint64_t last_doorbell = (function->bars[0].size - NVME_DOORBELL - 4) / c->stride;
@@ -1005,7 +1005,7 @@ static int destroy(struct nvme_controller *c)
 }
 
 int kernel_nvme_bus_start(struct pci_host *host, struct kernel_heap *heap,
-    struct physical_page_allocator *allocator, uint32_t timebase)
+    struct physical_page_allocator *allocator, uint32_t timebase, bool multiqueue)
 {
     if (!host || !heap || !allocator || !timebase || controllers) return -KERNEL_EINVAL;
     for (unsigned bdf = 0; bdf < 256; bdf++) {
@@ -1022,7 +1022,7 @@ int kernel_nvme_bus_start(struct pci_host *host, struct kernel_heap *heap,
         initialize_target(c, NULL, &c->target);
         c->next = controllers;
         controllers = c;
-        int error = initialize(c);
+        int error = initialize(c, multiqueue);
         if (error) return error;
     }
     return 0;
