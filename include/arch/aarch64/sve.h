@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct arch_fpu_state;
+struct aarch64_fpsimd_state;
 struct kernel_heap;
 struct kernel_task;
 
@@ -44,6 +45,7 @@ int aarch64_sve_configure(struct arch_fpu_state *, uint64_t arg);
 void *aarch64_sve_data(const struct arch_fpu_state *);
 int aarch64_sve_reserve(struct kernel_task *);
 void aarch64_sve_sync_low_lanes(struct arch_fpu_state *, int to_sve);
+void aarch64_sve_transfer_low_lanes(struct aarch64_fpsimd_state *, void *, unsigned vl, int to_sve);
 void aarch64_sve_save(struct arch_fpu_state *);
 void aarch64_sve_restore(struct arch_fpu_state *);
 void aarch64_sve_save_regs(void *, int ffr);

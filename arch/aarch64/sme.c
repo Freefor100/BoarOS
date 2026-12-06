@@ -10,7 +10,7 @@
 
 enum {
     VQ_BYTES = 16, MAX_VQS = AARCH64_SVE_MAX_VL / VQ_BYTES,
-    SME_FA64 = 1, SME_ZT0 = 2, ZT0_BYTES = 64,
+    SME_FA64 = 1, SME_ZT0 = 2,
 };
 #define CPACR_SMEN (UINT64_C(3) << 24)
 #define CPACR_SMEN_EL1 (UINT64_C(1) << 24)
@@ -100,17 +100,37 @@ static unsigned select_vl(unsigned requested)
     return VQ_BYTES * (allowed ? 32U - __builtin_clz(allowed) : 1U + __builtin_ctz(supported));
 }
 
-static size_t za_size(unsigned vl)
+unsigned aarch64_sme_max_vl(void)
 {
-    return (size_t)vl * vl + ((common_features & SME_ZT0) ? ZT0_BYTES : 0);
+    return select_vl(AARCH64_SVE_MAX_VL);
 }
 
-static void *streaming_data(const struct aarch64_sme_state *sme)
+int aarch64_sme_has_zt0(void)
+{
+    return (common_features & SME_ZT0) != 0;
+}
+
+static size_t za_size(unsigned vl)
+{
+    return (size_t)vl * vl + (aarch64_sme_has_zt0() ? AARCH64_ZT0_BYTES : 0);
+}
+
+void *aarch64_sme_za_data(const struct aarch64_sme_state *sme)
+{
+    return sme->buffer->data;
+}
+
+void *aarch64_sme_zt_data(const struct aarch64_sme_state *sme)
+{
+    return sme->buffer->data + (size_t)sme->vl * sme->vl;
+}
+
+void *aarch64_sme_streaming_data(const struct aarch64_sme_state *sme)
 {
     return sme->buffer->data + za_size(sme->vl);
 }
 
-static int reserve_state(struct kernel_task *task)
+int aarch64_sme_reserve(struct kernel_task *task)
 {
     struct aarch64_sme_state *sme = &task->fpu.sme;
     if (sme->buffer) return 0;
@@ -162,7 +182,7 @@ int aarch64_sme_save(struct arch_fpu_state *fpu)
     if (sme->svcr & AARCH64_SVCR_ZA)
         aarch64_sme_save_za(sme->buffer->data, sme->vl, common_features & SME_ZT0);
     if (!(sme->svcr & AARCH64_SVCR_SM)) return 0;
-    aarch64_sve_save_regs(streaming_data(sme), common_features & SME_FA64);
+    aarch64_sve_save_regs(aarch64_sme_streaming_data(sme), common_features & SME_FA64);
     __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr"
                      : "=r"(fpu->image->fpcr), "=r"(fpu->image->fpsr));
     fpu->sve_live = 0;
@@ -182,7 +202,7 @@ int aarch64_sme_restore(struct arch_fpu_state *fpu)
     if (sme->svcr & AARCH64_SVCR_ZA)
         aarch64_sme_restore_za(sme->buffer->data, sme->vl, common_features & SME_ZT0);
     if (!(sme->svcr & AARCH64_SVCR_SM)) return 0;
-    aarch64_sve_restore_regs(streaming_data(sme), common_features & SME_FA64);
+    aarch64_sve_restore_regs(aarch64_sme_streaming_data(sme), common_features & SME_FA64);
     __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" ::
                      "r"(fpu->image->fpcr), "r"(fpu->image->fpsr) : "memory");
     return 1;
@@ -201,7 +221,7 @@ int aarch64_sme_first_use(struct kernel_task *task, uint64_t esr)
 {
     struct arch_fpu_state *fpu = &task->fpu;
     if (!fpu->sme.vl || (esr & 7U) || fpu->sme.buffer) return 0;
-    if (reserve_state(task)) kernel_user_group_exit(KERNEL_THREAD_EXIT_SIGNAL, 9, 0);
+    if (aarch64_sme_reserve(task)) kernel_user_group_exit(KERNEL_THREAD_EXIT_SIGNAL, 9, 0);
     program_vl(fpu->sme.vl);
     set_access(1);
     return 1;
@@ -217,7 +237,7 @@ int aarch64_sme_clone(struct kernel_task *child, const struct kernel_task *paren
     if (share_mm) return 0;
     destination->tpidr2 = source->tpidr2;
     if (!(source->svcr & AARCH64_SVCR_ZA)) return 0;
-    if (reserve_state(child)) return -KERNEL_ENOMEM;
+    if (aarch64_sme_reserve(child)) return -KERNEL_ENOMEM;
     memcpy(destination->buffer->data, source->buffer->data, za_size(source->vl));
     destination->svcr = AARCH64_SVCR_ZA;
     return 0;

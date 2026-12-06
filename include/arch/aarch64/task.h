@@ -21,7 +21,7 @@ struct arch_fpu_state {
     struct aarch64_fpsimd_state *image;
     struct aarch64_sve_buffer *sve;
     uint16_t sve_vl, sve_onexec;
-    uint8_t sve_live, sve_inherit;
+    uint8_t sve_live, sve_inherit, signal_restore_pending;
 #if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     struct aarch64_sme_state sme;
 #endif

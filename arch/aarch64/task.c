@@ -96,6 +96,13 @@ void aarch64_task_fp_save(struct arch_fpu_state *fpu)
 void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *next)
 {
     aarch64_task_fp_save(previous);
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    /* A signal frame copy can sleep on a user fault. Keep its partial
+     * register image in software until sigreturn has finished editing it. */
+    if (next->signal_restore_pending) {
+        cpu->fpsimd_owner = NULL;
+        return;
+    }
 #if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     if (aarch64_sme_restore(next)) goto installed;
 #endif
@@ -104,7 +111,6 @@ void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *nex
 #if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
 installed:;
 #endif
-    struct kernel_cpu *cpu = kernel_cpu_current();
     if (cpu->sve_user_access != next->sve_live) aarch64_sve_set_access(next->sve_live);
     cpu->fpsimd_owner = next->image;
 }

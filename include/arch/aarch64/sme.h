@@ -12,6 +12,7 @@ enum {
     AARCH64_PR_SME_GET_VL = 64,
     AARCH64_SVCR_SM = 1,
     AARCH64_SVCR_ZA = 2,
+    AARCH64_ZT0_BYTES = 64,
 };
 
 struct aarch64_sme_state {
@@ -22,6 +23,12 @@ struct aarch64_sme_state {
 };
 
 void aarch64_sme_discover_cpu(unsigned logical);
+unsigned aarch64_sme_max_vl(void);
+int aarch64_sme_has_zt0(void);
+int aarch64_sme_reserve(struct kernel_task *);
+void *aarch64_sme_za_data(const struct aarch64_sme_state *);
+void *aarch64_sme_zt_data(const struct aarch64_sme_state *);
+void *aarch64_sme_streaming_data(const struct aarch64_sme_state *);
 void aarch64_sme_init(struct arch_fpu_state *);
 void aarch64_sme_exec(struct arch_fpu_state *);
 void aarch64_sme_release(struct arch_fpu_state *);

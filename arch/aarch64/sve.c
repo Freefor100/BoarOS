@@ -143,13 +143,18 @@ int aarch64_sve_reserve(struct kernel_task *task)
     return 0;
 }
 
+void aarch64_sve_transfer_low_lanes(struct aarch64_fpsimd_state *fp, void *data, unsigned vl, int to_sve)
+{
+    unsigned char *z = data;
+    for (unsigned i = 0; i < 32; ++i, z += vl) {
+        if (to_sve) memcpy(z, fp->vector[i], 16);
+        else memcpy(fp->vector[i], z, 16);
+    }
+}
+
 void aarch64_sve_sync_low_lanes(struct arch_fpu_state *fpu, int to_sve)
 {
-    unsigned char *z = aarch64_sve_data(fpu);
-    for (unsigned i = 0; i < 32; ++i, z += fpu->sve_vl) {
-        if (to_sve) memcpy(z, fpu->image->vector[i], 16);
-        else memcpy(fpu->image->vector[i], z, 16);
-    }
+    aarch64_sve_transfer_low_lanes(fpu->image, aarch64_sve_data(fpu), fpu->sve_vl, to_sve);
 }
 
 void aarch64_sve_save(struct arch_fpu_state *fpu)

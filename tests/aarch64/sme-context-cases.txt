@@ -3,3 +3,6 @@ sme.streaming-preemption
 sme.syscall-and-migration
 sme.clone-ownership
 sme.length-change-and-exec
+sme.signal-round-trip
+sme.signal-fault-resume
+sme.signal-invalid-vl
