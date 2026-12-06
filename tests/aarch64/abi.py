@@ -85,7 +85,7 @@ def linux_reference(directory, cross, prepare=False, sme=False):
 
 
 def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minimum_rtc_irqs,
-              cpu='cortex-a57', gic_version=2, icount=False, mte=False):
+              cpu='cortex-a57', gic_version=2, icount=False, mte=False, init='/init', timeout=45):
     machine = f'virt,gic-version={gic_version}' + (',virtualization=on' if entry == 2 else '')
     if mte:
         machine += ',mte=on'
@@ -99,9 +99,9 @@ def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minim
     if icount:
         command += ['-accel', 'tcg,thread=single', '-icount', 'shift=0,align=off,sleep=off']
     if linux:
-        command += ['-append', 'root=/dev/vda rw rootwait console=ttyAMA0 init=/init loglevel=7 panic=-1']
+        command += ['-append', f'root=/dev/vda rw rootwait console=ttyAMA0 init={init} loglevel=7 panic=-1']
     log.with_suffix('.command.json').write_text(json.dumps(command, indent=2) + '\n')
-    harness.run_logged(command, log, timeout=45)
+    harness.run_logged(command, log, timeout=timeout)
     output = log.read_text(errors='replace')
     if linux:
         if 'Kernel panic' in output or 'Power down' not in output:

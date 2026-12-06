@@ -64,6 +64,19 @@ PROFILES={
         'loongarch64-unknown-linux-gnu-gcc',('-mabi=lp64s','-msoft-float','-mno-lsx','-mno-lasx'),'kernel-la')}
 
 
+AARCH64_USER_CPU = re.compile(
+    r'^AArch64 user CPU (\d+)\n  traps=(0x[\da-f]+)\n  returns=(0x[\da-f]+)\n'
+    r'  local IRQs=(0x[\da-f]+)\n  syscalls=(0x[\da-f]+)\n  instruction requests=(0x[\da-f]+)$', re.M)
+
+
+def aarch64_user_cpu_records(text, cpus):
+    rows = AARCH64_USER_CPU.findall(text)
+    records = {int(row[0]): tuple(int(value, 16) for value in row[1:]) for row in rows}
+    if len(rows) != cpus or set(records) != set(range(cpus)):
+        raise RuntimeError('missing or duplicate per-CPU execution reports')
+    return records
+
+
 def aarch64_pci_root_success(text, cpus, *, require_pin_irq=True):
     text = text.replace('\r', '')
     irq = re.search(r'^AArch64 PCI interrupts=(0x[\da-f]+)$', text, re.MULTILINE)

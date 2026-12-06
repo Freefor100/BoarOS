@@ -2088,6 +2088,44 @@ test-user-smp-composition-riscv: $(COMPOSITION_ELF) $(SQLITE_ROLLBACK_RV) $(SQLI
 	python3 -B tests/smp/composition.py --firmware $(QEMU_RISCV_FIRMWARE) --qemu $(QEMU_RISCV64) --program $(COMPOSITION_ELF) $(TEST_MEMORY_ARGS)
 test-wait-process-smp-riscv: $(COMPOSITION_ELF) test-user-smp-composition-host
 	python3 -B tests/smp/composition.py --scene wait --firmware $(QEMU_RISCV_FIRMWARE) --qemu $(QEMU_RISCV64) --program $(COMPOSITION_ELF) $(TEST_MEMORY_ARGS)
+
+AARCH64_COMPOSITION := $(AARCH64_BUILD)/composition
+AARCH64_COMPOSITION_PROGRAMS := supervisor sqlite-wal sqlite-delete sqlite-cli-init sqlite3-static sqlite3-dynamic
+
+$(AARCH64_COMPOSITION)/supervisor: tests/userland/user_smp_composition.c tests/smp/composition_protocol.h $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -static -O2 -pthread -Wall -Wextra -Werror $(AARCH64_DYNAMIC_LD) -o $@ $<
+
+$(AARCH64_COMPOSITION)/sqlite3.o: $(SQLITE_SOURCE) $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -O2 -pthread -fPIC -c -o $@ $<
+
+$(AARCH64_COMPOSITION)/sqlite-wal: tests/workloads/sqlite/wal.c
+$(AARCH64_COMPOSITION)/sqlite-delete: tests/workloads/sqlite/rollback.c
+$(AARCH64_COMPOSITION)/sqlite-wal $(AARCH64_COMPOSITION)/sqlite-delete: $(AARCH64_COMPOSITION)/sqlite3.o
+	$(AARCH64_MUSL_CC) -static -O2 -pthread $(AARCH64_DYNAMIC_LD) -I$(dir $(SQLITE_SOURCE)) -o $@ $^ -ldl
+
+$(AARCH64_COMPOSITION)/sqlite-cli-init: tests/workloads/sqlite/cli_init.c $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -static -O2 $(AARCH64_DYNAMIC_LD) -o $@ $<
+
+$(AARCH64_COMPOSITION)/sqlite3-static: private AARCH64_COMPOSITION_LINK := -static
+$(AARCH64_COMPOSITION)/sqlite3-dynamic: private AARCH64_COMPOSITION_LINK := -fPIE -pie -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1
+$(AARCH64_COMPOSITION)/sqlite3-static $(AARCH64_COMPOSITION)/sqlite3-dynamic: $(AARCH64_COMPOSITION)/sqlite3.o
+	$(AARCH64_MUSL_CC) -O2 -pthread $(AARCH64_COMPOSITION_LINK) $(AARCH64_DYNAMIC_LD) \
+	    -o $@ $(dir $(SQLITE_SOURCE))/shell.c $< -ldl
+
+.PHONY: prepare-aarch64-composition-kernel test-user-smp-composition-aarch64
+prepare-aarch64-composition-kernel:
+	$(MAKE) AARCH64_CPUS=2 AARCH64_USER_SMP=1 AARCH64_BUILD=$(AARCH64_COMPOSITION)/kernel \
+	    INIT_CONFIG=tests/smp/composition-init.json kernel-aarch64
+
+test-user-smp-composition-aarch64: $(addprefix $(AARCH64_COMPOSITION)/,$(AARCH64_COMPOSITION_PROGRAMS)) \
+    prepare-aarch64-composition-kernel prepare-aarch64-abi-linux test-user-smp-composition-host
+	python3 -B tests/aarch64/composition-run.py $(AARCH64_ABI_ARGS) $(AARCH64_GIC_ARGS) --qemu "$(QEMU_AARCH64)" \
+	    --cpu "$(AARCH64_CPU)" --inputs $(AARCH64_COMPOSITION) --kernel $(AARCH64_COMPOSITION)/kernel/Image \
+	    --loader $(AARCH64_MUSL_ROOT)/lib/ld-musl-aarch64.so.1 $(TEST_MEMORY_ARGS)
+
 test-user-smp-programs-riscv: test-program-inventory-host
 	$(MAKE) kernel-rv-user-smp
 	python3 -B tests/userland/inventory/run.py --execution-profile rv-user-smp --firmware $(QEMU_RISCV_FIRMWARE) --qemu $(QEMU_RISCV64) --reuse-builds $(TEST_MEMORY_ARGS)

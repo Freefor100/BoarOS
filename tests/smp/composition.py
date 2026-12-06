@@ -26,6 +26,12 @@ def validate_boot_output(text):
 CLOCK_CASES=('cpu-clock-reap-held-target','cpu-clock-nonleader-exec-held-target')
 
 WAIT_CASES=('waitid-pgid-entry','wait4-pgid-entry','waitid-interrupted-output','waitid-claim-handoff')
+SQLITE_MARKERS={
+    'sqlite-delete':('BoarOS: SQLite rollback smoke passed','BoarOS: SQLite CLI static and dynamic passed'),
+    'sqlite-wal':('BoarOS: SQLite WAL multiprocess passed','BoarOS: SQLite WAL reboot verified'),
+}
+SCENES=('mm','wait','cpu-clock',*SQLITE_MARKERS)
+DELETE_SUPPORT=('sqlite-cli-init','sqlite3-static','sqlite3-dynamic')
 
 def validate_functional(text,sqlite=False,wait=False,clock=False):
     expected=CLOCK_CASES if clock else WAIT_CASES if wait else ('sqlite-pressure',) if sqlite else CASES
@@ -112,6 +118,40 @@ def install(disk,path,source,folder):
     command.write_text(f'write "{escaped}" {path}\nset_inode_field {path} mode 0100755\n')
     harness.run_logged(['debugfs','-w','-f',str(command),str(disk)],command.with_suffix('.log'))
 
+def prepare_fixture(group, scene, program, workload, delete_support, loader=None,
+                    loader_path='/lib/ld-musl-riscv64.so.1'):
+    snapshot = group / 'original-elf'
+    shutil.copyfile(workload, snapshot)
+    fixture = harness.fixture(group, snapshot)
+    install(fixture, '/composition-supervisor', program, group)
+    marker = group / 'marker'
+    marker.write_text('controlled composition scene\n')
+    if scene != 'mm':
+        name = 'sqlite' if scene in SQLITE_MARKERS else scene
+        install(fixture, f'/{name}-scene', marker, group)
+    support = {}
+    if scene == 'sqlite-delete':
+        for name in DELETE_SUPPORT:
+            support[name] = group / name
+            shutil.copyfile(delete_support[name], support[name])
+            install(fixture, '/' + name, support[name], group)
+    if loader:
+        support['loader'] = group / 'musl-loader'
+        shutil.copyfile(loader, support['loader'])
+        harness.run_logged(['debugfs', '-w', '-R', 'mkdir /lib', str(fixture)], group / 'mkdir-lib.log')
+        install(fixture, loader_path, support['loader'], group)
+        harness.run_logged(['debugfs', '-w', '-R', f'symlink /lib/libc.so {loader_path}', str(fixture)],
+                           group / 'libc-link.log')
+    return fixture, snapshot, marker, support
+
+def prepare_reboot(disk, folder, cli):
+    harness.run_logged(['debugfs', '-w', '-R', 'rm /init', str(disk)], folder / 'replace-init.log')
+    install(disk, '/init', cli, folder)
+
+def validate_sqlite(text, scene, phase):
+    if SQLITE_MARKERS[scene][phase == 'reboot'] not in text.splitlines():
+        raise RuntimeError('original SQLite content/exit contract missing')
+
 def executable_identity(name):
     path=shutil.which(name)
     if not path:return None
@@ -129,7 +169,7 @@ def main():
     parser.add_argument('--program',type=Path,default=ROOT/'build/riscv-user-smp-composition/composition-rv')
     parser.add_argument('--loader',type=Path,help='musl loader for the same dynamic composition ELF on both kernels')
     parser.add_argument('--memory',choices=('512M','1G'),action='append');parser.add_argument('--cpus',type=int,choices=(1,2),action='append')
-    parser.add_argument('--scene',choices=('mm','wait','cpu-clock','sqlite-delete','sqlite-wal'),action='append')
+    parser.add_argument('--scene',choices=SCENES,action='append')
     parser.add_argument('--mode',choices=('common','controlled','both'),default='both')
     parser.add_argument('--build-root',type=Path,help='isolated common/controlled kernel build cache')
     parser.add_argument('--output',type=Path)
@@ -157,42 +197,26 @@ def main():
             for memory in args.memory or ('512M','1G'):
                 for cpus in args.cpus or (2,1):
                     group=output/f'{scene}-{memory}-{cpus}cpu';group.mkdir()
-                    is_sqlite=scene.startswith('sqlite-')
-                    workload=ROOT/'build/riscv/tests/user'/('sqlite-rollback-rv' if scene=='sqlite-delete' else 'sqlite-wal-rv') if is_sqlite else program
-                    snapshot=group/'original-elf';shutil.copyfile(workload,snapshot)
-                    fixture=harness.fixture(group,snapshot);install(fixture,'/composition-supervisor',program,group)
-                    marker=group/'marker';marker.write_text('controlled composition scene\n')
-                    if is_sqlite:install(fixture,'/sqlite-scene',marker,group)
-                    if scene=='wait':install(fixture,'/wait-scene',marker,group)
-                    if scene=='cpu-clock':install(fixture,'/cpu-clock-scene',marker,group)
-                    support={}
-                    if scene=='sqlite-delete':
-                        for name in ('sqlite-cli-init','sqlite3-static','sqlite3-dynamic'):
-                            source=ROOT/'build/riscv/tests/user'/(name+'-rv')
-                            support[name]=group/name;shutil.copyfile(source,support[name])
-                            install(fixture,'/'+name,support[name],group)
-                    if args.loader or scene=='sqlite-delete':
-                        support['loader']=group/'musl-loader'
-                        shutil.copyfile(args.loader or ROOT/'build/riscv/musl-root/lib/ld-musl-riscv64.so.1',support['loader'])
-                        harness.run_logged(['debugfs','-w','-R','mkdir /lib',str(fixture)],group/'mkdir-lib.log')
-                        install(fixture,'/lib/ld-musl-riscv64.so.1',support['loader'],group)
-                        harness.run_logged(['debugfs','-w','-R','symlink /lib/libc.so /lib/ld-musl-riscv64.so.1',str(fixture)],group/'libc-link.log')
+                    is_sqlite=scene in SQLITE_MARKERS
+                    sqlite_build=ROOT/'build/riscv/tests/user'
+                    workload=sqlite_build/('sqlite-rollback-rv' if scene=='sqlite-delete' else 'sqlite-wal-rv') if is_sqlite else program
+                    loader=args.loader or (ROOT/'build/riscv/musl-root/lib/ld-musl-riscv64.so.1' if scene=='sqlite-delete' else None)
+                    fixture,snapshot,marker,support=prepare_fixture(group,scene,program,workload,
+                        {name:sqlite_build/(name+'-rv') for name in DELETE_SUPPORT},loader)
                     targets=(('linux','common'),('boaros','common'),('boaros-controlled','controlled'))
                     for target,mode in targets:
                         if args.mode=='common' and mode=='controlled' or args.mode=='controlled' and mode=='common':continue
                         folder=group/target;folder.mkdir();disk=folder/'guest.img';shutil.copyfile(fixture,disk)
                         if mode=='controlled':install(disk,'/controlled',marker,folder)
                         if target!='linux':install(disk,'/observer',marker,folder)
-                        # BoarOS尚无每线程proc状态入口，使用只读登记观察者。
-                        # 功能比较不触发压力/OOM/失效暂停；专属控制证据另行验证。
+                        # 记录 RISC-V 内核里的等待登记与固定交错。控制模式另做故障注入。
                         kernel=kernels['linux' if target=='linux' else 'controlled']
                         for phase in ('initial','reboot') if is_sqlite else ('initial',):
                             if scene=='sqlite-delete' and phase=='reboot':
-                                harness.run_logged(['debugfs','-w','-R','rm /init',str(disk)],folder/'replace-init.log')
-                                install(disk,'/init',support['sqlite-cli-init'],folder)
+                                prepare_reboot(disk,folder,support['sqlite-cli-init'])
                             phase_dir=folder/phase;phase_dir.mkdir()
                             text,run,log=boot_user(args.qemu,args.firmware,kernel,disk,memory,cpus,phase_dir,target=='linux','/composition-supervisor')
-                            validate_execution(text,cpus,target!='linux',require_parallel=True)
+                            validate_execution(text,cpus,target!='linux',require_parallel=True,allow_poweroff=True)
                             validate_functional(text,is_sqlite,scene=='wait',scene=='cpu-clock')
                             if target!='linux':
                                 validate_boot_output(text)
@@ -204,10 +228,7 @@ def main():
                             if target!='linux' and scene=='wait':validate_wait(text)
                             if target!='linux' and scene=='cpu-clock':validate_clock(text)
                             owners=validate_controlled(text,is_sqlite,cpus) if mode=='controlled' and scene not in ('wait','cpu-clock') else None
-                            if is_sqlite:
-                                wanted=('BoarOS: SQLite WAL multiprocess passed' if phase=='initial' else 'BoarOS: SQLite WAL reboot verified') if scene=='sqlite-wal' else (
-                                    'BoarOS: SQLite rollback smoke passed' if phase=='initial' else 'BoarOS: SQLite CLI static and dynamic passed')
-                                if wanted not in text:raise RuntimeError('original SQLite content/exit contract missing')
+                            if is_sqlite:validate_sqlite(text,scene,phase)
                             report['runs'].append(dict(scene=scene,target=target,phase=phase,memory=memory,cpus=cpus,
                                 workload=identity(snapshot if scene!='sqlite-delete' or phase=='initial' else support['sqlite-cli-init']),
                                 support={name:identity(path) for name,path in support.items()},owners=owners,**run))

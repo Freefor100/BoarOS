@@ -424,7 +424,7 @@ static void epoch_begin(void)
     for (unsigned i=0;i<32;i++) composition_store(&control->participants[i],0);
     composition_store(&control->registered,0);composition_store(&control->epoch,++wait_epoch);
 }
-static void wait_registered(unsigned count)
+static void wait_registered(pid_t tgid,unsigned count)
 {
     if (observed) { wait_value(&control->registered,count);return; }
     /* Linux/普通核没有测试挂钩；实际S状态确认空pipe/futex调用已阻塞，
@@ -433,7 +433,8 @@ static void wait_registered(unsigned count)
     for (;;) {
         unsigned sleeping=0;
         for (unsigned i=0;i<count;i++) {
-            char path[64],buffer[512];snprintf(path,sizeof(path),"/proc/%llu/stat",(unsigned long long)composition_load(&control->participants[i]));
+            char path[64],buffer[512];snprintf(path,sizeof(path),"/proc/%d/task/%llu/stat",tgid,
+                (unsigned long long)composition_load(&control->participants[i]));
             int fd=open(path,O_RDONLY);CHECK(fd>=0);ssize_t length=read(fd,buffer,sizeof(buffer)-1);CHECK(length>0 && !close(fd));buffer[length]=0;
             char *end_name=strrchr(buffer,')');CHECK(end_name);sleeping+=end_name[2]=='S';
         }
@@ -484,7 +485,7 @@ static void wait_processes(void)
         if (!parent) {
             int pipefd[2];struct child_wait test={.group=group};test.child=held_child(pipefd);
             pthread_t thread;CHECK(!pthread_create(&thread,0,child_wait,&test));
-            wait_value(&test.ready,1);composition_store(&test.go,1);wait_registered(1);
+            wait_value(&test.ready,1);composition_store(&test.go,1);wait_registered(getpid(),1);
             CHECK(!setpgid(0,0));release_child(pipefd);CHECK(!pthread_join(thread,0));
             if (test.result!=(group==2 ? test.child : 0))
                 dprintf(2,"COMPOSITION wait group=%d result=%d errno=%d child=%d\n",group,test.result,test.error,test.child);
@@ -500,7 +501,7 @@ static void wait_processes(void)
     struct sigaction action={.sa_handler=wait_signal},previous;
     sigemptyset(&action.sa_mask);CHECK(!sigaction(SIGUSR1,&action,&previous));
     epoch_begin();pthread_t thread;CHECK(!pthread_create(&thread,0,child_wait,&interrupted));
-    wait_value(&interrupted.ready,1);composition_store(&interrupted.go,1);wait_registered(1);
+    wait_value(&interrupted.ready,1);composition_store(&interrupted.go,1);wait_registered(getpid(),1);
     CHECK(!pthread_kill(thread,SIGUSR1) && !pthread_join(thread,0));
     CHECK(interrupted.result==-1 && interrupted.error==EINTR &&
         !interrupted.info.si_signo && !interrupted.info.si_errno && !interrupted.info.si_code &&
@@ -522,7 +523,7 @@ static void wait_processes(void)
     epoch_begin();struct child_wait second={.child=first.child};
     CHECK(!pthread_create(&b,0,child_wait,&second));wait_value(&second.ready,1);composition_store(&second.go,1);
     if (observed) {
-        wait_registered(1);composition_store(&control->wait_release,1);
+        wait_registered(getpid(),1);composition_store(&control->wait_release,1);
         CHECK(!pthread_join(a,0));
     }
     CHECK(!pthread_join(b,0));
@@ -597,7 +598,7 @@ static void waiters(unsigned count,int use_futex)
         CHECK(!pthread_create(&threads[i],0,waiter,&tests[i]));
     }
     for (unsigned i=0;i<count;i++) wait_value(&tests[i].ready,1);
-    wait_registered(count);
+    wait_registered(getpid(),count);
     unsigned cancelled=use_futex ? 0 : count>1 ? 2 : 1;
     if (use_futex) {
         __atomic_store_n(&futex_value,1,__ATOMIC_RELEASE);
@@ -627,7 +628,7 @@ static void group_exit(unsigned count)
     }
     for (unsigned i=0;i<count;i++) { uint64_t end=now()+UINT64_C(10000000000);
         while (!composition_load(&control->participants[i])) { CHECK(now()<end);sched_yield(); } }
-    wait_registered(count);CHECK(!kill(child,SIGTERM));
+    wait_registered(child,count);CHECK(!kill(child,SIGTERM));
     int status;CHECK(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGTERM);
     CHECK(!close(pipefd[0]) && !close(pipefd[1]));
     char name[40];snprintf(name,sizeof(name),"group-exit-%u",count);record(name);

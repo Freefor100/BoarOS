@@ -9,13 +9,12 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from arch_profiles import aarch64_user_cpu_records
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'smp'))
 from user import results
 
 
-CPU_RECORD = re.compile(
-    r'^AArch64 user CPU (\d+)\n  traps=(0x[\da-f]+)\n  returns=(0x[\da-f]+)\n'
-    r'  local IRQs=(0x[\da-f]+)\n  syscalls=(0x[\da-f]+)\n  instruction requests=(0x[\da-f]+)$', re.M)
 INTERPRETERS = {'musl': '/lib/ld-musl-aarch64.so.1', 'glibc': '/lib/ld-linux-aarch64.so.1'}
 
 
@@ -56,10 +55,7 @@ def run(qemu, cpu, kernel, program, work, cpus, memory, entry, gic_version, code
         if (' FAIL' in output or 'AArch64 boot exception:' in output or 'AArch64 root boot failed' in output or
                 'AArch64 root cleanup failed' in output):
             raise RuntimeError('guest failed')
-        rows = CPU_RECORD.findall(output)
-        cpus_seen = {int(row[0]): tuple(int(value, 16) for value in row[1:]) for row in rows}
-        if len(rows) != cpus or set(cpus_seen) != set(range(cpus)):
-            raise RuntimeError('missing or duplicate per-CPU execution reports')
+        cpus_seen = aarch64_user_cpu_records(output, cpus)
         exits = re.findall(r'^AArch64 PID 1 exited, reason=(0x[\da-f]+)\n'
                            r'AArch64 PID 1 exit status=(0x[\da-f]+)$', output, re.M)
         if len(exits) != 1 or tuple(int(value, 16) for value in exits[0]) not in ((1, 0), (1, 42), (4, 9)):
