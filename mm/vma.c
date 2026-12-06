@@ -709,8 +709,12 @@ enum kernel_vma_status kernel_vma_set_backing_in_use(
 
 static uint64_t unmapped_start(const struct kernel_vma *vma)
 {
-    uint64_t gap = KERNEL_VMA_STACK_GUARD_PAGES * BOAROS_PAGE_SIZE;
-    return kernel_vma_grows_down(vma) ? (vma->start > gap ? vma->start-gap : 0) : vma->start;
+    uint64_t gap = 0;
+    if (kernel_vma_grows_down(vma)) gap = KERNEL_VMA_STACK_GUARD_PAGES * BOAROS_PAGE_SIZE;
+#if defined(BOAROS_ARCH_AARCH64)
+    else if (vma->permissions & KERNEL_MM_GCS) gap = BOAROS_PAGE_SIZE;
+#endif
+    return vma->start > gap ? vma->start - gap : 0;
 }
 
 enum kernel_vma_status kernel_vma_set_rebind_backing(struct kernel_vma_set *set,
@@ -971,6 +975,10 @@ enum kernel_vma_status kernel_vma_set_prepare_protect(
     }
     for (uint32_t index = first; index < last; index++) {
         COST_ADD(VMA_PERMISSION, 1);
+#if defined(BOAROS_ARCH_AARCH64)
+        if ((set->entries[index].permissions & KERNEL_MM_GCS) && (permissions & KERNEL_MM_EXECUTE))
+            return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
+#endif
         if (permissions & KERNEL_VMA_ALL_PERMISSIONS & ~set->entries[index].maximum_permissions)
             return KERNEL_VMA_STATUS_ACCESS;
     }
@@ -1019,6 +1027,10 @@ enum kernel_vma_status kernel_vma_set_prepare_mprotect(
         COST_ADD(VMA_COVERAGE, 1);
         COST_ADD(VMA_PERMISSION, 1);
         uint64_t finish = vma->end < end ? vma->end : end;
+#if defined(BOAROS_ARCH_AARCH64)
+        if ((vma->permissions & KERNEL_MM_GCS) && (permissions & KERNEL_MM_EXECUTE))
+            return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
+#endif
         if (permissions & KERNEL_VMA_ALL_PERMISSIONS & ~vma->maximum_permissions)
             return KERNEL_VMA_STATUS_ACCESS;
         uint32_t effective = permissions;
@@ -1027,7 +1039,7 @@ enum kernel_vma_status kernel_vma_set_prepare_mprotect(
             vma->kind != KERNEL_VMA_KIND_ANONYMOUS && vma->kind != KERNEL_VMA_KIND_ANON_SHARED &&
             vma->kind != KERNEL_VMA_KIND_SYSV_SHM && vma->kind != KERNEL_VMA_KIND_HUGETLB_PRIVATE &&
             vma->kind != KERNEL_VMA_KIND_HUGETLB_SHARED) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
-        effective |= vma->permissions & KERNEL_MM_MTE;
+        effective |= vma->permissions & (KERNEL_MM_MTE | KERNEL_MM_GCS);
 #endif
         if (vma->permissions == effective) { start = finish; continue; }
         uint64_t bytes = finish - start;
@@ -1248,7 +1260,7 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
             if (edit->kind == KERNEL_VMA_EDIT_PROTECT) {
                 uint32_t permissions = edit->permissions;
 #if defined(BOAROS_ARCH_AARCH64)
-                permissions |= set->entries[index].permissions & KERNEL_MM_MTE;
+                permissions |= set->entries[index].permissions & (KERNEL_MM_MTE | KERNEL_MM_GCS);
 #endif
                 set->entries[index].permissions = permissions;
             } else set->entries[index].flags = (set->entries[index].flags & ~edit->flags_mask) | edit->flags;

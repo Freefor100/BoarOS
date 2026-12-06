@@ -13,7 +13,7 @@ extern unsigned char aarch64_test_gcs_call[], aarch64_test_gcs_after_call[], aar
 extern unsigned char aarch64_test_gcs_end[];
 
 static const uint64_t code_address = 0x4000, stack_address = 0x8000, data_address = 0x9000;
-static const uint32_t stack_permissions = ARCH_MMU_READ | ARCH_MMU_GCS;
+static const uint32_t stack_permissions = ARCH_MMU_READ | ARCH_MMU_GCS | ARCH_MMU_GCS_ACCESS;
 static const uint64_t first_value = 0xc512, second_value = 0xc713;
 static const uint64_t store_mode = AARCH64_GCSCRE0_NTR | AARCH64_GCSCRE0_STREN;
 static const uint64_t return_mode = AARCH64_GCSCRE0_NTR | AARCH64_GCSCRE0_PCRSEL |
@@ -43,8 +43,14 @@ static void enter(const struct arch_mmu_user_space *space, struct aarch64_fpsimd
 static int data_abort(const struct aarch64_user_frame *frame, uint64_t address,
                       unsigned status, int guarded)
 {
-    return ((frame->esr >> 26) & 63U) == 0x24 && (frame->esr & 0x7f) == status &&
-        !!(frame->esr & AARCH64_ESR_GCS) == guarded && frame->far == address;
+    if (((frame->esr >> 26) & 63U) != 0x24 || (frame->esr & 0x7f) != status ||
+        !!(frame->esr & AARCH64_ESR_GCS) != guarded || frame->far != address)
+        return 0;
+    uint64_t decoded_address;
+    uint32_t access;
+    return !guarded ||
+        (aarch64_user_fault_request(frame, &decoded_address, &access) &&
+         decoded_address == address && access == ARCH_MMU_GCS_ACCESS);
 }
 
 static int reached_svc(const struct aarch64_user_frame *frame, uint64_t number)
@@ -108,7 +114,7 @@ static int check_permissions(struct arch_mmu_user_space *space, struct aarch64_f
 
     if (arch_mmu_user_protect_resident_page(space, data_address, stack_permissions) !=
             ARCH_MMU_STATUS_INVALID ||
-        arch_mmu_user_protect_resident_page(space, stack_address, read_write) !=
+        arch_mmu_user_protect_resident_page(space, stack_address, ARCH_MMU_EXECUTE) !=
             ARCH_MMU_STATUS_INVALID ||
         arch_mmu_user_protect_resident_page(space, stack_address, 0))
         return fail("revoke access without changing the mapping type");
@@ -163,7 +169,7 @@ static int check_fork(struct arch_mmu_user_space *parent, struct arch_mmu_user_s
     uint64_t replacement;
     struct physical_page_allocator *allocator = parent->allocator;
     if (arch_mmu_user_leaf_snapshot(parent, stack_address, &leaf) || !leaf.cow ||
-        leaf.permissions != (stack_permissions | ARCH_MMU_USER) ||
+        leaf.permissions != (ARCH_MMU_READ | ARCH_MMU_GCS | ARCH_MMU_USER) ||
         physical_page_allocate(allocator, &replacement))
         return fail("prepare a private copy");
     memcpy(aarch64_direct_pointer(replacement), aarch64_direct_pointer(leaf.physical_address), BOAROS_PAGE_SIZE);

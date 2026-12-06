@@ -44,6 +44,7 @@ static inline uint64_t aarch64_direct_physical(const void *alias)
 #define ARCH_MMU_BTI 16U
 #define ARCH_MMU_MTE 32U
 #define ARCH_MMU_GCS 64U /* Special control-stack access, never ordinary write access. */
+#define ARCH_MMU_GCS_ACCESS 128U /* Guarded loads and stores on an active stack leaf. */
 
 int aarch64_mmu_gcs_available(void);
 

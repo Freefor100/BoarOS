@@ -1,4 +1,5 @@
 #include <arch/mmu.h>
+#include <arch/aarch64/gcs.h>
 #include <arch/aarch64/switch.h>
 #include <arch/aarch64/user.h>
 #include <kernel/cpu.h>
@@ -118,6 +119,7 @@ int aarch64_user_fault_request(const struct aarch64_user_frame *frame, uint64_t 
     if (fault_address >= ARCH_MMU_USER_LIMIT) return 0;
     *address = fault_address;
     if (exception_class == LOWER_INSTRUCTION_ABORT) *access = ARCH_MMU_EXECUTE;
+    else if (frame->esr & AARCH64_ESR_GCS) *access = ARCH_MMU_GCS_ACCESS;
     else *access = (frame->esr & WRITE) ? ARCH_MMU_WRITE : ARCH_MMU_READ;
     return 1;
 }

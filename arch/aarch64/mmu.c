@@ -764,7 +764,10 @@ static int valid_user_permissions(uint32_t permissions)
 {
     if (!permissions) return 1;
     if (permissions & ARCH_MMU_GCS)
-        return !(permissions & ~(ARCH_MMU_GCS | ARCH_MMU_USER | ARCH_MMU_READ)) &&
+        return !(permissions & ~(ARCH_MMU_GCS | ARCH_MMU_GCS_ACCESS | ARCH_MMU_USER |
+            ARCH_MMU_READ | ARCH_MMU_BTI | ARCH_MMU_MTE)) &&
+            (!(permissions & ARCH_MMU_MTE) || aarch64_mte_storage_active()) &&
+            (!(permissions & ARCH_MMU_GCS_ACCESS) || (permissions & ARCH_MMU_READ)) &&
             aarch64_mmu_gcs_available();
     const uint32_t accesses = ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE;
     return (permissions & (accesses | ARCH_MMU_MTE)) &&
@@ -806,6 +809,12 @@ static int same_leaf_type(uint64_t previous, uint32_t permissions)
     return !permissions || !!(permissions & ARCH_MMU_GCS) == leaf_guarded(previous);
 }
 
+static int valid_leaf_protection(uint64_t previous, uint32_t permissions)
+{
+    if (permissions & ARCH_MMU_GCS) return leaf_guarded(previous);
+    return !(permissions & ARCH_MMU_EXECUTE) || !leaf_guarded(previous);
+}
+
 static uint64_t user_leaf(uint64_t physical, uint32_t permissions, int flags, uint32_t order)
 {
     uint64_t entry = physical;
@@ -814,9 +823,12 @@ static uint64_t user_leaf(uint64_t physical, uint32_t permissions, int flags, ui
     if (flags & KERNEL_MM_LEAF_FILE) entry |= PTE_FILE;
     if (permissions & ARCH_MMU_GCS) {
         entry |= PTE_GCS;
-        if (!(permissions & ARCH_MMU_READ)) return entry | PTE_PROT_NONE;
-        uint64_t permission = flags & KERNEL_MM_LEAF_COW ? PTE_READ_ONLY : PTE_DBM;
-        return entry | PTE_NORMAL | PTE_INNER_SHAREABLE | PTE_ACCESSED | PTE_NOT_GLOBAL |
+        if (!(permissions & ARCH_MMU_READ))
+            return entry | PTE_PROT_NONE | (memory_type == PTE_NORMAL_TAGGED ? memory_type : 0);
+        uint64_t permission = (permissions & ARCH_MMU_GCS_ACCESS) && !(flags & KERNEL_MM_LEAF_COW) ?
+            PTE_DBM : PTE_READ_ONLY;
+        if (permissions & ARCH_MMU_BTI) entry |= PTE_GP;
+        return entry | memory_type | PTE_INNER_SHAREABLE | PTE_ACCESSED | PTE_NOT_GLOBAL |
             permission | (order ? PTE_BLOCK : PTE_TABLE_PAGE);
     }
     if (!(permissions & (ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE)))
@@ -847,8 +859,10 @@ static uint32_t leaf_permissions(uint64_t entry)
     if (!(entry & PTE_VALID)) return 0;
     uint32_t permissions = ARCH_MMU_USER | ARCH_MMU_READ;
     /* Every present ordinary user leaf has PXN set. */
-    if (!(entry & PTE_PXN)) return permissions | ARCH_MMU_GCS;
-    if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
+    if (!(entry & PTE_PXN)) {
+        permissions |= ARCH_MMU_GCS;
+        if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_GCS_ACCESS;
+    } else if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
     if (!(entry & PTE_UXN)) permissions |= ARCH_MMU_EXECUTE;
     if (entry & PTE_GP) permissions |= ARCH_MMU_BTI;
     if (leaf_tagged(entry)) permissions |= ARCH_MMU_MTE;
@@ -1317,6 +1331,8 @@ static int protect_user_leaf(struct arch_mmu_user_space *space, uint64_t *slot,
                             uint32_t permissions, uint32_t order)
 {
     uint64_t previous = *slot;
+    if ((permissions & ARCH_MMU_WRITE) && leaf_guarded(previous))
+        permissions = (permissions & ~ARCH_MMU_WRITE) | ARCH_MMU_READ | ARCH_MMU_GCS_ACCESS;
     permissions = preserve_leaf_type(previous, permissions);
     int flags = (previous & PTE_COW ? KERNEL_MM_LEAF_COW : 0) |
                 (previous & PTE_FILE ? KERNEL_MM_LEAF_FILE : 0);
@@ -1344,7 +1360,7 @@ enum arch_mmu_status arch_mmu_user_protect_resident_page(struct arch_mmu_user_sp
     uint64_t *slot = lookup_user_leaf(space, address, NULL, NULL);
     ++space->protect_visits;
     if (!slot || !*slot) return ARCH_MMU_STATUS_NOT_MAPPED;
-    if (!same_leaf_type(*slot, permissions)) return ARCH_MMU_STATUS_INVALID;
+    if (!valid_leaf_protection(*slot, permissions)) return ARCH_MMU_STATUS_INVALID;
     KERNEL_IRQ_SCOPE(irq);
     if (protect_user_leaf(space, slot, permissions, 0)) arch_mmu_sync_instructions();
     return ARCH_MMU_STATUS_OK;
@@ -1559,7 +1575,7 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *spa
     if (order) {
         if (address < start || *cursor > end) return ARCH_MMU_STATUS_INVALID;
         uint32_t access = permissions(context, address);
-        if (!valid_user_permissions(access) || !same_leaf_type(*slot, access))
+        if (!valid_user_permissions(access) || !valid_leaf_protection(*slot, access))
             return ARCH_MMU_STATUS_INVALID;
         ++space->protect_visits;
         if (protect_user_leaf(space, slot, access, order)) arch_mmu_sync_instructions();
@@ -1572,7 +1588,7 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *spa
         ++space->protect_visits;
         if (!*slot) continue;
         uint32_t access = permissions(context, address);
-        if (!valid_user_permissions(access) || !same_leaf_type(*slot, access)) {
+        if (!valid_user_permissions(access) || !valid_leaf_protection(*slot, access)) {
             status = ARCH_MMU_STATUS_INVALID;
             break;
         }

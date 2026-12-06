@@ -99,6 +99,17 @@
   - `flags` 类型：`MAP_SHARED(1)`、`PRIVATE(2)`、`SHARED_VALIDATE(3，禁匿名、未知修饰位返 -EOPNOTSUPP)`；修饰位：`FIXED(0x10)`、`FIXED_NOREPLACE(0x100000)`、`ANONYMOUS(0x20)`、`GROWSDOWN(0x100)`、`DENYWRITE(0x800)`、`EXECUTABLE(0x1000)`、`LOCKED(0x2000)`、`NORESERVE(0x4000)`、`POPULATE(0x8000)`、`NONBLOCK(0x10000)`、`STACK(0x20000)` 与 `HUGETLB(0x40000，仅 0 或默认大页阶)`。
   - `fd` 后备支持常规文件、`/dev/zero`、大页文件、`memfd_secret`、`io_uring`、`bpf` 数组与 `AF_PACKET` 环形区（其它类型返 `-ENODEV`；特殊对象需 `MAP_SHARED` 且除 `secretmem` 外禁用 `PROT_EXEC`）。
 
+## `map_shadow_stack`
+
+AArch64 的 `map_shadow_stack` 系统调用号为 `453`。调用形式为 `syscall(453, addr, size, flags)`。成功时返回私有受保护控制栈（Guarded Control Stack，GCS）映射的起始地址，进程可使用 `munmap` 释放映射。
+
+- `addr` 为零时由内核自动选址，在映射低地址一侧留出一个未映射页。非零地址必须按页对齐，范围内已有映射时返回 `EEXIST`。
+- `size` 以字节计，至少为 16，且必须是 8 的倍数。映射长度向上取整到整页，取整溢出返回 `EOVERFLOW`，超出可用用户地址空间返回 `ENOMEM`。
+- `SHADOW_STACK_SET_TOKEN(1)` 请求初始化栈切换令牌。令牌写入距请求末端 8 字节处。若同时指定 `SHADOW_STACK_SET_MARKER(2)`，则令牌写入距请求末端 16 字节处，最后 8 字节为零。只指定标记时，映射仍从全零开始。未知标志、未对齐地址和无效长度返回 `EINVAL`。
+- 普通读取按映射权限执行，普通写入以及普通跨进程写入会被拒绝。映射可用 `mprotect(PROT_NONE)` 撤销访问，设置执行权限返回 `EINVAL`。处理器缺少控制栈扩展时，调用返回 `EOPNOTSUPP`。
+
+分配映射与线程启用相互独立。线程启用接口、调度时的控制栈寄存器保存以及信号现场支持仍待接入。[Linux AArch64 控制栈接口](https://docs.kernel.org/arch/arm64/gcs.html)
+
 ## `mprotect`
 
 - **编号与原型**：RV64 / LA64 `226`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 420–463 行与 [mm/mm.c](../../mm/mm.c) 第 7149–7232 行）

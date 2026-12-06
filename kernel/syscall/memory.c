@@ -123,6 +123,45 @@ static int64_t mmap_error(enum kernel_mm_status status)
     return -KERNEL_EINVAL;
 }
 
+#if defined(BOAROS_ARCH_AARCH64)
+enum kernel_syscall_status syscall_handle_map_shadow_stack(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{
+    enum { SHADOW_STACK_SET_TOKEN = 1U, SHADOW_STACK_SET_MARKER = 2U };
+    uint64_t hint = request->arguments[0], size = request->arguments[1];
+    uint32_t flags = (uint32_t)request->arguments[2];
+    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    if (!aarch64_mmu_gcs_available()) {
+        decoded->value = -KERNEL_EOPNOTSUPP;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if ((flags & ~(SHADOW_STACK_SET_TOKEN | SHADOW_STACK_SET_MARKER)) ||
+        (hint & BOAROS_PAGE_MASK) || !size || size == 8 || (size & 7)) {
+        decoded->value = -KERNEL_EINVAL;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (size > UINT64_MAX - BOAROS_PAGE_MASK) {
+        decoded->value = -KERNEL_EOVERFLOW;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    uint64_t length = (size + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK;
+    if (length >= ARCH_MMU_USER_LIMIT || hint > ARCH_MMU_USER_LIMIT - length) {
+        decoded->value = -KERNEL_ENOMEM;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    uint64_t offset = UINT64_MAX;
+    if (flags & SHADOW_STACK_SET_TOKEN)
+        offset = size - ((flags & SHADOW_STACK_SET_MARKER) ? 16 : 8);
+    struct kernel_mm *mm;
+    if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
+        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    uint64_t address;
+    enum kernel_mm_status status = kernel_mm_map_shadow_stack(mm, hint, length, offset, &address);
+    decoded->value = status ? mmap_error(status) : (int64_t)address;
+    return KERNEL_SYSCALL_STATUS_OK;
+}
+#endif
+
 static int packet_mmap_page(struct kernel_open_file_description *file,
     uint64_t offset,int writable,uint64_t *physical)
 {

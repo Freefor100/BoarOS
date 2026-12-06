@@ -24,6 +24,8 @@ struct kernel_futex_key;
 #define KERNEL_MM_USER (UINT32_C(1) << 3U)
 #define KERNEL_MM_BTI (UINT32_C(1) << 4U) /* AArch64 mapping attribute. */
 #define KERNEL_MM_MTE (UINT32_C(1) << 5U) /* AArch64 tagged mapping attribute. */
+#define KERNEL_MM_GCS (UINT32_C(1) << 6U) /* AArch64 control-stack mapping type. */
+#define KERNEL_MM_GCS_ACCESS (UINT32_C(1) << 7U) /* An architected control-stack access fault. */
 
 /* Architecture-neutral placement policy used by anonymous mmap. */
 #define KERNEL_MM_MAP_FIXED (UINT32_C(1) << 0U)
@@ -428,6 +430,11 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(
 enum kernel_mm_status kernel_mm_mmap_hugetlb(struct kernel_mm *,
     uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags,
     int shared, int noreserve, uint64_t *address);
+#if defined(BOAROS_ARCH_AARCH64)
+/* token_offset is UINT64_MAX when the caller requests a zero-filled stack. */
+enum kernel_mm_status kernel_mm_map_shadow_stack(struct kernel_mm *, uint64_t hint,
+    uint64_t length, uint64_t token_offset, uint64_t *address);
+#endif
 enum kernel_mm_status kernel_mm_mmap_hugetlb_file(struct kernel_mm *,
     struct kernel_open_file_description *, uint64_t hint, uint64_t length,
     uint64_t offset, uint32_t permissions, uint32_t flags, int noreserve, uint64_t *address);

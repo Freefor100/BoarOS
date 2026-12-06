@@ -431,7 +431,7 @@
 | `landlock_restrict_self` | 446，尚未接入 | 446，尚未接入 | [Linux landlock_restrict_self(2)](https://man7.org/linux/man-pages/man2/landlock_restrict_self.2.html) |
 | `process_mrelease` | 448，尚未接入 | 448，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L391) |
 | `set_mempolicy_home_node` | 450，尚未接入 | 450，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L393) |
-| `map_shadow_stack` | 453，尚未接入 | 453，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L396) |
+| [`map_shadow_stack`](syscalls/memory.md#map_shadow_stack) | 453，尚未接入 | 453，尚未接入 | AArch64 实现同号入口，用于分配受保护控制栈映射。 |
 | `lsm_get_self_attr` | 459，尚未接入 | 459，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L402) |
 | `lsm_set_self_attr` | 460，尚未接入 | 460，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L403) |
 | `lsm_list_modules` | 461，尚未接入 | 461，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L404) |

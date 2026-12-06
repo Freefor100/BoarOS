@@ -1519,6 +1519,20 @@ test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
 	        --output $(AARCH64_ABI); \
 	done
 
+$(AARCH64_ABI)/shadow-stack: tests/aarch64/shadow-stack.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $< -o $@
+
+.PHONY: test-aarch64-shadow-stack
+test-aarch64-shadow-stack: $(AARCH64_ABI)/shadow-stack $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for cpu in cortex-a57 max; do \
+	    manifest=shadow-stack-cases; if test "$$cpu" = cortex-a57; then manifest=shadow-stack-unavailable-cases; fi; \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $< --manifest tests/aarch64/$$manifest.txt --output $(AARCH64_ABI); \
+	done
+
 AARCH64_PTY := $(AARCH64_BUILD)/pty-validation
 AARCH64_PTY_BUSYBOX := $(AARCH64_PTY)/busybox-source
 AARCH64_PTY_ARGS = --arch aarch64 $(AARCH64_ABI_ARGS) --musl "$(AARCH64_MUSL_ROOT)" --qemu "$(QEMU_AARCH64)" \

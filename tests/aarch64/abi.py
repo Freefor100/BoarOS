@@ -72,7 +72,7 @@ def linux_reference(directory, cross, prepare=False, sme=False):
                 'CONFIG_EXT4_FS=y', 'CONFIG_VIRTIO_MMIO=y', 'CONFIG_CROSS_MEMORY_ATTACH=y',
                 'CONFIG_HUGETLBFS=y', 'CONFIG_PROC_SYSCTL=y', 'CONFIG_SECRETMEM=y',
                 'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_ARM64_TAGGED_ADDR_ABI=y', 'CONFIG_ARM64_MTE=y',
-                'CONFIG_IO_URING=y', 'CONFIG_USERFAULTFD=y'}
+                'CONFIG_IO_URING=y', 'CONFIG_USERFAULTFD=y', 'CONFIG_ARM64_GCS=y'}
     if sme:
         required.add('CONFIG_ARM64_SME=y')
     if missing := required - set(config.read_text().splitlines()):
