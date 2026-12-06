@@ -246,6 +246,7 @@ _start:
     bic     x2, x2, #(1 << 1)       // Allow unaligned accesses to Normal memory
     orr     x2, x2, #1              // M
     orr     x2, x2, #(1 << 2)       // C
+    orr     x2, x2, #(1 << 11)      // EOS: ERET synchronizes context changes
     orr     x2, x2, #(1 << 12)      // I
     msr     sctlr_el1, x2
     isb
