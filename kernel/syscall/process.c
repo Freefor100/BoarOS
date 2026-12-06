@@ -73,13 +73,11 @@ enum kernel_syscall_status syscall_handle_prctl(
         decoded->value = aarch64_sve_prctl(caller, option, request->arguments[1]);
         return KERNEL_SYSCALL_STATUS_OK;
     }
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     if (option == AARCH64_PR_SME_SET_VL || option == AARCH64_PR_SME_GET_VL) {
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value = aarch64_sme_prctl(caller, option, request->arguments[1]);
         return KERNEL_SYSCALL_STATUS_OK;
     }
-#endif
     if (option == AARCH64_PR_PAC_RESET_KEYS || option == AARCH64_PR_PAC_SET_ENABLED_KEYS ||
         option == AARCH64_PR_PAC_GET_ENABLED_KEYS) {
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;

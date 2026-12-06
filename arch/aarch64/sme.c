@@ -1,3 +1,4 @@
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/sme.h>
 #include <arch/aarch64/sve.h>
 #include <arch/task.h>
@@ -25,6 +26,33 @@ struct aarch64_sme_buffer {
 
 static uint32_t supported_vqs;
 static unsigned common_features;
+static unsigned configured_default_vl;
+
+/* FP8 is omitted until FPMR can be managed as part of the user context. */
+static const struct sme_instruction_feature {
+    uint64_t bit;
+    unsigned shift, width, level;
+} instruction_features[] = {
+    {AARCH64_HWCAP2_SME_F32F32, 32, 1, 1}, {AARCH64_HWCAP2_SME_BI32I32, 33, 1, 1},
+    {AARCH64_HWCAP2_SME_B16F32, 34, 1, 1}, {AARCH64_HWCAP2_SME_F16F32, 35, 1, 1},
+    {AARCH64_HWCAP2_SME_I8I32, 36, 4, 15}, {AARCH64_HWCAP2_SME_F16F16, 42, 1, 1},
+    {AARCH64_HWCAP2_SME_B16B16, 43, 1, 1}, {AARCH64_HWCAP2_SME_I16I32, 44, 4, 5},
+    {AARCH64_HWCAP2_SME_F64F64, 48, 1, 1}, {AARCH64_HWCAP2_SME_I16I64, 52, 4, 15},
+    {AARCH64_HWCAP2_SME_LUTV2, 60, 1, 1}, {AARCH64_HWCAP2_SME_FA64, 63, 1, 1},
+};
+
+uint64_t aarch64_sme_user_id(uint64_t capabilities)
+{
+    if (!(capabilities & AARCH64_HWCAP2_SME)) return 0;
+    uint64_t version = capabilities & AARCH64_HWCAP2_SME2P1 ? 2U :
+                       capabilities & AARCH64_HWCAP2_SME2 ? 1U : 0U;
+    uint64_t id = version << 56;
+    for (unsigned i = 0; i < sizeof(instruction_features) / sizeof(instruction_features[0]); ++i) {
+        const struct sme_instruction_feature *feature = &instruction_features[i];
+        if (capabilities & feature->bit) id |= (uint64_t)feature->level << feature->shift;
+    }
+    return id;
+}
 
 unsigned aarch64_sme_hw_length(void);
 void aarch64_sme_save_za(void *data, size_t vl, int zt0);
@@ -57,9 +85,10 @@ static void program_vl(unsigned vl)
     cpu->sme_vl = vl;
 }
 
-void aarch64_sme_discover_cpu(unsigned logical)
+uint64_t aarch64_sme_discover_cpu(unsigned logical)
 {
     uint64_t pfr1;
+    uint64_t caps = 0;
     uint32_t vqs = 0;
     unsigned features = 0;
     __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1));
@@ -69,9 +98,20 @@ void aarch64_sme_discover_cpu(unsigned logical)
                          : "=r"(cpacr), "=r"(sctlr), "=r"(smfr0));
         cpacr = (cpacr & ~CPACR_SMEN) | CPACR_SMEN_EL1;
         __asm__ volatile("msr cpacr_el1, %0\n\tmsr sctlr_el1, %1\n\tisb"
-                         :: "r"(cpacr), "r"(sctlr | SCTLR_ENTP2) : "memory");
-        if (smfr0 >> 63) features |= SME_FA64;
-        if ((smfr0 >> 56) & 15U) features |= SME_ZT0;
+                         :: "r"(cpacr), "r"(sctlr & ~SCTLR_ENTP2) : "memory");
+        unsigned version = (smfr0 >> 56) & 15U;
+        caps = AARCH64_HWCAP2_SME;
+        if (((pfr1 >> 24) & 15U) >= 2 && version) {
+            features |= SME_ZT0;
+            caps |= AARCH64_HWCAP2_SME2;
+            if (version >= 2) caps |= AARCH64_HWCAP2_SME2P1;
+        }
+        for (unsigned i = 0; i < sizeof(instruction_features) / sizeof(instruction_features[0]); ++i) {
+            const struct sme_instruction_feature *feature = &instruction_features[i];
+            if (((smfr0 >> feature->shift) & ((1U << feature->width) - 1U)) >= feature->level)
+                caps |= feature->bit;
+        }
+        if (caps & AARCH64_HWCAP2_SME_FA64) features |= SME_FA64;
         set_svcr(0);
         for (unsigned vq = MAX_VQS; vq;) {
             __asm__ volatile("msr S3_0_C1_C2_6, %0\n\tisb" :: "r"((uint64_t)(vq - 1U)) : "memory");
@@ -82,12 +122,13 @@ void aarch64_sme_discover_cpu(unsigned logical)
         }
     }
     if (logical) {
-        __atomic_fetch_and(&supported_vqs, vqs, __ATOMIC_RELAXED);
+        vqs &= __atomic_fetch_and(&supported_vqs, vqs, __ATOMIC_RELAXED);
         __atomic_fetch_and(&common_features, features, __ATOMIC_RELAXED);
     } else {
         __atomic_store_n(&supported_vqs, vqs, __ATOMIC_RELAXED);
         __atomic_store_n(&common_features, features, __ATOMIC_RELAXED);
     }
+    return vqs ? caps : 0;
 }
 
 static unsigned select_vl(unsigned requested)
@@ -105,9 +146,25 @@ unsigned aarch64_sme_max_vl(void)
     return select_vl(AARCH64_SVE_MAX_VL);
 }
 
+unsigned aarch64_sme_default_vl(void)
+{
+    unsigned configured = __atomic_load_n(&configured_default_vl, __ATOMIC_RELAXED);
+    return configured ? configured : select_vl(32);
+}
+
+int aarch64_sme_set_default_vl(int vl)
+{
+    if (vl == -1) vl = aarch64_sme_max_vl();
+    if (vl < VQ_BYTES || vl > 8192 || vl % VQ_BYTES) return -KERNEL_EINVAL;
+    unsigned selected = select_vl((unsigned)vl);
+    if (!selected) return -KERNEL_EINVAL;
+    __atomic_store_n(&configured_default_vl, selected, __ATOMIC_RELAXED);
+    return 0;
+}
+
 int aarch64_sme_has_zt0(void)
 {
-    return (common_features & SME_ZT0) != 0;
+    return __atomic_load_n(&supported_vqs, __ATOMIC_RELAXED) && (common_features & SME_ZT0);
 }
 
 static size_t za_size(unsigned vl)
@@ -149,7 +206,7 @@ int aarch64_sme_reserve(struct kernel_task *task)
 
 void aarch64_sme_init(struct arch_fpu_state *fpu)
 {
-    if (!fpu->sme.vl) fpu->sme.vl = select_vl(32);
+    if (!fpu->sme.vl) fpu->sme.vl = aarch64_sme_default_vl();
 }
 
 void aarch64_sme_release(struct arch_fpu_state *fpu)
@@ -169,14 +226,13 @@ void aarch64_sme_exec(struct arch_fpu_state *fpu)
     __asm__ volatile("msr S3_3_C13_C0_5, xzr" ::: "memory");
     fpu->sme.tpidr2 = 0;
     aarch64_sme_release(fpu);
-    fpu->sme.vl = fpu->sme.onexec ? fpu->sme.onexec : select_vl(32);
+    fpu->sme.vl = fpu->sme.onexec ? fpu->sme.onexec : aarch64_sme_default_vl();
     if (!fpu->sme.inherit) fpu->sme.onexec = 0;
 }
 
 int aarch64_sme_save(struct arch_fpu_state *fpu)
 {
     struct aarch64_sme_state *sme = &fpu->sme;
-    if (!sme->vl) return 0;
     __asm__ volatile("mrs %0, S3_3_C13_C0_5" : "=r"(sme->tpidr2));
     if (!sme->buffer) return 0;
     uint64_t mode;
@@ -194,10 +250,18 @@ int aarch64_sme_save(struct arch_fpu_state *fpu)
 
 int aarch64_sme_restore(struct arch_fpu_state *fpu)
 {
-    if (!__atomic_load_n(&supported_vqs, __ATOMIC_RELAXED)) return 0;
     const struct aarch64_sme_state *sme = &fpu->sme;
-    if (kernel_cpu_current()->sme_user_access) set_svcr(0);
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (cpu->sme_user_access) set_svcr(0);
     set_access(sme->buffer != NULL);
+    if (!sme->vl) return 0;
+    if (!cpu->sme_tpidr2_access) {
+        /* Only expose TPIDR2 after the common lengths are known. */
+        uint64_t sctlr;
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+        __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(sctlr | SCTLR_ENTP2) : "memory");
+        cpu->sme_tpidr2_access = 1;
+    }
     __asm__ volatile("msr S3_3_C13_C0_5, %0" :: "r"(sme->tpidr2) : "memory");
     if (!sme->buffer) return 0;
     program_vl(sme->vl);
@@ -213,7 +277,6 @@ int aarch64_sme_restore(struct arch_fpu_state *fpu)
 
 void aarch64_sme_syscall(struct arch_fpu_state *fpu)
 {
-    if (!fpu->sme.buffer) return;
     uint64_t mode;
     __asm__ volatile("mrs %0, S3_3_C4_C2_2" : "=r"(mode));
     if (mode & AARCH64_SVCR_SM) set_svcr(mode & AARCH64_SVCR_ZA);

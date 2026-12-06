@@ -105,11 +105,13 @@ AArch64 启动时在各核配置最高字节忽略（Top Byte Ignore，TBI），
 
 信号帧通过 `sve_context` 保存长度及现场，需要更大空间时通过 `extra_context` 指向扩展区。调试器通过 `NT_ARM_SVE` 读取和修改线程现场，核心转储也为每个线程保存这一记录。`make test-aarch64-sve` 对照 Linux 验证向量长度上限为 64 字节和 256 字节，在抢占、跨核迁移和信号返回时检查 SVE2.1 的计数谓词寄存器 `PN8`，并检查普通系统调用清除谓词状态。`make shell-aarch64 AARCH64_CPU=max` 可运行支持 SVE2.1 的系统。SVE2.2 及更新版本尚未接入。
 
-可伸缩矩阵扩展（Scalable Matrix Extension，SME）的线程现场已接入专项验证镜像。线程通过 `PR_SME_GET_VL` 查询流式向量长度，通过 `PR_SME_SET_VL` 设置长度及执行新程序时的继承方式。内核在首次使用时分配现场，调度切换时按需保存和恢复流式向量、ZA 矩阵及第二版可伸缩矩阵扩展（Scalable Matrix Extension 2，SME2）的 ZT0 寄存器。系统调用退出流式模式并保留启用的 ZA。`make test-aarch64-sme-context` 在单核 EL1 和双核 EL2 上对照 Linux，检查抢占、迁核、进程创建和程序替换，并覆盖处理器无 SME 和流式模式不可用 FFR 的配置。
+默认 AArch64 镜像支持可伸缩矩阵扩展（Scalable Matrix Extension，SME）至第二版的 2.1 修订（SME2.1）。内核依据在线处理器共同支持的向量长度和指令，在 `AT_HWCAP2`、`/proc/cpuinfo` 以及用户态读取的 `ID_AA64PFR1_EL1` 和 `ID_AA64SMFR0_EL1` 中报告能力。线程通过 `PR_SME_GET_VL` 查询流式向量长度，通过 `PR_SME_SET_VL` 设置长度和程序替换时的继承方式。`/proc/sys/abi/sme_default_vector_length` 控制以后执行新程序时的默认值。写入 `-1` 选择最大支持长度。写入有效但硬件不支持的长度时，内核向下选取支持的长度，低于最小长度时采用最小值。
+
+首次使用流式向量或矩阵寄存器时，内核为线程分配现场。调度切换按需保存和恢复流式向量、ZA 矩阵及第二版新增的 ZT0 查找表寄存器。普通系统调用在流式模式下进入时退出流式模式，并保留启用的 ZA。`make test-aarch64-sme-context` 在单核 EL1 和双核 EL2 上对照 Linux，覆盖无 SME、关闭普通 SVE、关闭流式 FFR 以及完整配置。用例还检查实际矩阵乘加、SME2.1 查表指令、能力报告和默认向量长度的继承。依赖浮点模式寄存器（Floating-point Mode Register，FPMR）的八位浮点扩展、SME2.2 及后续版本仍待接入。
 
 投递信号时，内核将流式向量、ZA、ZT0 和线程指针寄存器 `TPIDR2_EL0` 按 Linux 格式写入用户栈。超出保留区的记录通过 `extra_context` 定位。信号处理函数以流式模式和 ZA 均关闭、`TPIDR2_EL0` 清零的现场开始。`rt_sigreturn` 核对记录布局和线程的向量长度，允许处理函数修改待恢复的寄存器。如果读取记录时因缺页切走线程，调度器等待恢复完整后再装入寄存器。辅助向量的 `AT_MINSIGSTKSZ` 计入最大矩阵现场。专项测试覆盖 32 和 256 字节流式向量、备用栈嵌套投递、错误向量长度及恢复过程中缺页等待。
 
-调试器通过 `NT_ARM_SSVE`、`NT_ARM_ZA` 和 `NT_ARM_ZT` 读写停驻线程的流式向量、矩阵和查找表寄存器，并通过 `NT_ARM_TLS` 的第二个字读写 `TPIDR2_EL0`。未启用的流式向量或 ZA 只返回寄存器集头。部分写入已启用的 ZA 时，其余矩阵数据保留。核心转储从同一份线程现场生成这些记录。专项测试对照调试读写、恢复执行后的寄存器值，以及核心转储的记录内容。SME 目前在专项镜像中启用。正式镜像还需接入用户态能力枚举和默认流式向量长度配置。
+调试器通过 `NT_ARM_SSVE`、`NT_ARM_ZA` 和 `NT_ARM_ZT` 读写停驻线程的流式向量、矩阵和查找表寄存器，并通过 `NT_ARM_TLS` 的第二个字读写 `TPIDR2_EL0`。未启用的流式向量或 ZA 只返回寄存器集头。部分写入已启用的 ZA 时，其余矩阵数据保留。核心转储从同一份线程现场生成这些记录。专项测试对照调试读写、恢复执行后的寄存器值，以及核心转储的记录内容。
 
 `make test-aarch64-block` 从设备树发现 VirtIO 内存映射输入输出（Memory-Mapped Input/Output，MMIO）窗口，按 QEMU `virt` 的槽位分配绑定设备中断。块设备驱动提交请求后可阻塞当前任务。设备完成请求时，中断处理程序回收已用队列项并唤醒等待任务。专项镜像在 EL1 和 EL2 启动配置下分别占用第 0 和第 31 个槽位，验证扇区写入、刷新、读回和中断唤醒。
 
@@ -131,7 +133,7 @@ VirtIO 网卡和随机数设备使用与块设备相同的槽位发现和中断�
 
 `make test-aarch64-user-smp` 在 2、4、8 核各运行 13 个共用静态用户态用例，覆盖处理器亲和性、线程局部存储（Thread-Local Storage，TLS）、嵌套信号、共享地址空间的权限撤销和文件截断、并发 `fork` 与 `exec` 及实时调度。验收还核对每个处理器的实际用户态陷入、返回、中断和系统调用记录。独立用例让次级核执行同一地址上改写后的指令，并核对启动核发出的远端同步请求。
 
-`make test-aarch64-dynamic` 用仓库固定的 musl 1.2.5 和交叉工具链配套的 glibc 分别运行 14 个共用用例。位置无关可执行文件（Position-Independent Executable，PIE）覆盖 2、4、8 核，固定装载地址的 `ET_EXEC` 覆盖双核。测试先核对解释器路径，再检查 `dlopen` 装入的共享库是否为不同线程保留独立的 TLS 初值、修改结果和地址。`make test-aarch64-dynamic-busybox` 在 EL1 和 EL2 下使用 Alpine 发布的 AArch64 动态 BusyBox 启动根盘，验证串口命令、`/proc`、根盘持久化和关机。
+`make test-aarch64-dynamic` 用仓库固定的 musl 1.2.5 和交叉工具链配套的 glibc 分别运行 14 个共用用例。位置无关可执行文件（Position-Independent Executable，PIE）覆盖 2、4、8 核，固定装载地址的 `ET_EXEC` 覆盖双核。测试先核对解释器路径，再检查 `dlopen` 装入的共享库是否为不同线程保留独立的 TLS 初值、修改结果和地址。用 `AARCH64_CPU=max AARCH64_GIC_VERSION=3` 可在公布 SME 的配置下运行这组用例。`make test-aarch64-dynamic-busybox` 在 EL1 和 EL2 下使用 Alpine 发布的 AArch64 动态 BusyBox 启动根盘，验证串口命令、`/proc`、根盘持久化和关机。
 
 补充应用验证中，原版 `strace` 7.3 记录了 BusyBox 的 `execve`、`openat` 和 `sendfile` 及退出状态。动态 SQLite 3.53.4 在写前日志（Write-Ahead Logging，WAL）模式下提交和回滚事务，虚拟机关机后重新启动，查询结果和完整性检查均符合预期。
 

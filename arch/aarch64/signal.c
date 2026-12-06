@@ -1,9 +1,7 @@
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/signal.h>
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
 #include <arch/aarch64/sme.h>
-#endif
 #include <arch/aarch64/sve.h>
 #include <arch/task.h>
 #include <kernel/cpu.h>
@@ -34,14 +32,12 @@ struct sve_record {
     struct signal_record header;
     uint16_t vl, flags, reserved[2];
 };
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
 struct tpidr2_record { struct signal_record header; uint64_t value; };
 struct za_record { struct signal_record header; uint16_t vl, reserved[3]; };
 struct zt_record { struct signal_record header; uint16_t nregs, reserved[3]; };
 _Static_assert(sizeof(struct tpidr2_record) == RECORD_ALIGN, "arm64 TPIDR2 record");
 _Static_assert(sizeof(struct za_record) == RECORD_ALIGN, "arm64 ZA record header");
 _Static_assert(sizeof(struct zt_record) == RECORD_ALIGN, "arm64 ZT record header");
-#endif
 struct extra_record {
     struct signal_record header;
     uint64_t datap;
@@ -78,14 +74,12 @@ uint64_t aarch64_user_minsigstksz(void)
 {
     unsigned vl = aarch64_sve_max_vl();
     size_t matrix_size = 0;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     unsigned svl = aarch64_sme_max_vl();
     if (svl) {
         if (svl > vl) vl = svl;
         matrix_size = sizeof(struct tpidr2_record) + sizeof(struct za_record) + (size_t)svl * svl;
         if (aarch64_sme_has_zt0()) matrix_size += sizeof(struct zt_record) + AARCH64_ZT0_BYTES;
     }
-#endif
     uint64_t extended = sizeof(struct signal_frame_data) + sizeof(struct extra_record) +
         sizeof(struct sve_record) + aarch64_sve_aligned_size(vl) + matrix_size + 3 * RECORD_ALIGN +
         sizeof(struct signal_backtrace);
@@ -134,7 +128,6 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     unsigned vl = fpu->sve_vl, sve_flags = 0;
     void *vector = fpu->sve_live ? aarch64_sve_data(fpu) : NULL;
     if (vector) aarch64_sve_sync_low_lanes(fpu, 0);
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     struct aarch64_sme_state *sme = &fpu->sme;
     if (sme->svcr & AARCH64_SVCR_SM) {
         vl = sme->vl;
@@ -142,20 +135,14 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         vector = aarch64_sme_streaming_data(sme);
         aarch64_sve_transfer_low_lanes(fpu->image, vector, vl, 0);
     }
-#endif
     struct sve_record sve = {
         .header = {SVE_MAGIC, sizeof(sve) + (vector ? aarch64_sve_aligned_size(vl) : 0)},
         .vl = vl, .flags = sve_flags,
     };
     struct signal_payload payload[4];
     unsigned count = 0;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     if (vl || sme->vl)
-#else
-    if (vl)
-#endif
         payload[count++] = (struct signal_payload){&sve.header, vector, vector ? aarch64_sve_payload_size(vl) : 0};
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     struct tpidr2_record tpidr2 = { .header = {TPIDR2_MAGIC, sizeof(tpidr2)}, .value = sme->tpidr2 };
     size_t za_bytes = (sme->svcr & AARCH64_SVCR_ZA) ? (size_t)sme->vl * sme->vl : 0;
     struct za_record za = { .header = {ZA_MAGIC, sizeof(za) + za_bytes}, .vl = sme->vl };
@@ -166,7 +153,6 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         if (za_bytes && aarch64_sme_has_zt0())
             payload[count++] = (struct signal_payload){&zt.header, aarch64_sme_zt_data(sme), AARCH64_ZT0_BYTES};
     }
-#endif
     size_t frame_size = sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES;
     size_t inline_limit = frame_size - sizeof(struct extra_record) - RECORD_ALIGN;
     size_t end = fixed, extra_at = 0;
@@ -227,7 +213,6 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     }
     write_frame(mm, cursor, zeros, RECORD_ALIGN);
     write_frame(mm, backtrace, &record, sizeof(record));
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     if (sme->svcr || sme->tpidr2) {
         if (sme->svcr & AARCH64_SVCR_SM) {
             memset(fpu->image->vector, 0, sizeof(fpu->image->vector));
@@ -237,7 +222,6 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         sme->tpidr2 = 0;
         aarch64_user_forget_fpsimd(fpu->image);
     }
-#endif
     frame->user.x[0] = delivery->info.signal;
     if (delivery->flags & LINUX_SA_SIGINFO) {
         frame->user.x[1] = sp;
@@ -276,7 +260,6 @@ void aarch64_signal_prepare_return(struct kernel_task *task, struct arch_trap_fr
     }
 }
 
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
 struct signal_location { uint64_t address; size_t size; };
 
 static void restore_sme_context(struct kernel_task *task, struct kernel_mm *mm,
@@ -316,7 +299,6 @@ static void restore_sme_context(struct kernel_task *task, struct kernel_mm *mm,
         read_frame(mm, zt_at->address + sizeof(zt), aarch64_sme_zt_data(sme), AARCH64_ZT0_BYTES);
     }
 }
-#endif
 
 void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *frame)
 {
@@ -335,11 +317,8 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
     uint64_t sve_at = 0;
     size_t sve_size = 0;
     struct arch_fpu_state *fpu = &task->fpu;
-    unsigned sme_vl = 0;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    unsigned sme_vl = fpu->sme.vl;
     struct signal_location tp = {0}, za = {0}, zt = {0};
-    sme_vl = fpu->sme.vl;
-#endif
     uint64_t base = sp + sizeof(prefix);
     size_t limit = SIGNAL_RECORD_BYTES;
     unsigned offset = 0;
@@ -359,15 +338,12 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         else if (record.magic == SVE_MAGIC && !sve_at && (fpu->sve_vl || sme_vl)) {
             sve_at = base + offset;
             sve_size = record.size;
-        }
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
-        else if (record.magic == TPIDR2_MAGIC && !tp.address && sme_vl)
+        } else if (record.magic == TPIDR2_MAGIC && !tp.address && sme_vl)
             tp = (struct signal_location){base + offset, record.size};
         else if (record.magic == ZA_MAGIC && !za.address && sme_vl)
             za = (struct signal_location){base + offset, record.size};
         else if (record.magic == ZT_MAGIC && !zt.address && sme_vl && aarch64_sme_has_zt0())
             zt = (struct signal_location){base + offset, record.size};
-#endif
         else if (record.magic == EXTRA_MAGIC && !extended && (fpu->sve_vl || sme_vl) &&
                    record.size == sizeof(struct extra_record) && limit - offset - record.size >= RECORD_ALIGN) {
             struct extra_record extra;
@@ -390,10 +366,8 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         offset += record.size;
     }
     if (!fp_found) bad_signal_frame();
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     /* With either record omitted, Linux preserves the handler's register. */
     if (sme_vl && (!tp.address || !za.address)) aarch64_task_fp_save(fpu);
-#endif
     fpu->signal_restore_pending = 1;
     aarch64_user_forget_fpsimd(fpu->image);
     void *vector = NULL;
@@ -408,25 +382,20 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
             sve.vl != vl || (streaming && (!sme_vl || sve_size == sizeof(sve)))) bad_signal_frame();
         if (sve_size != sizeof(sve)) {
             if (!vl || sve_size < sizeof(sve) + aarch64_sve_payload_size(vl)) bad_signal_frame();
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
             if (streaming) {
                 if (aarch64_sme_reserve(task)) bad_signal_frame();
                 vector = aarch64_sme_streaming_data(&fpu->sme);
-            } else
-#endif
-            {
+            } else {
                 if (aarch64_sve_reserve(task)) bad_signal_frame();
                 vector = aarch64_sve_data(fpu);
             }
             read_frame(mm, sve_at + sizeof(sve), vector, aarch64_sve_payload_size(vl));
         }
     }
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     if (sme_vl) {
         restore_sme_context(task, mm, &tp, &za, &zt);
         fpu->sme.svcr = (fpu->sme.svcr & AARCH64_SVCR_ZA) | (streaming ? AARCH64_SVCR_SM : 0);
     }
-#endif
     if (kernel_signal_update_blocked(task, LINUX_SIG_SETMASK, &prefix.mask[0], NULL))
         bad_signal_frame();
     /* The nested handler can return while the previous handler is still on-stack. */

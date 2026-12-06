@@ -14,6 +14,7 @@
 #include <arch/smp.h>
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/sme.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
 #elif !defined(BOAROS_ARCH_LOONGARCH)
@@ -121,6 +122,7 @@
 #define PROC_IPV4_TAG_INODE PROC_REDIRECT_INODE(KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
 #define PROC_IPV4_TAG_DEFAULT_INODE (PROC_REDIRECT_DEFAULT_INODE + KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
 #define PROC_KEY_USERS_INODE (PROC_IPV4_TAG_DEFAULT_INODE + 1U)
+#define PROC_SME_DEFAULT_INODE (PROC_KEY_USERS_INODE + 1U)
 
 static int proc_ipv4_tag_value(uint64_t inode)
 {
@@ -180,9 +182,23 @@ static int proc_net_control_value(uint64_t inode)
 #define PROC_TAINT_MASK ((1U << 20) - 1U)
 static uint32_t kernel_taint_flags;
 #if defined(BOAROS_ARCH_AARCH64)
-static const char proc_sve_default_name[] = "sve_default_vector_length";
-static const char proc_tagged_addr_disabled_name[] = "tagged_addr_disabled";
+static const struct proc_abi_entry {
+    const char *name;
+    uint64_t inode;
+    unsigned (*max_vl)(void);
+} proc_abi_entries[] = {
+    {".", PROC_ABI_INODE, NULL}, {"..", PROC_SYS_INODE, NULL},
+    {"sve_default_vector_length", PROC_SVE_DEFAULT_INODE, aarch64_sve_max_vl},
+    {"tagged_addr_disabled", PROC_TAGGED_ADDR_DISABLED_INODE, NULL},
+    {"sme_default_vector_length", PROC_SME_DEFAULT_INODE, aarch64_sme_max_vl},
+};
 #endif
+
+static int proc_abi_control(uint64_t inode)
+{
+    return inode == PROC_SVE_DEFAULT_INODE || inode == PROC_SME_DEFAULT_INODE ||
+           inode == PROC_TAGGED_ADDR_DISABLED_INODE;
+}
 
 static const char *const proc_key_quota_names[KERNEL_KEY_QUOTA_COUNT] = {
     [KERNEL_KEY_QUOTA_MAXKEYS] = "maxkeys",
@@ -737,13 +753,16 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
     }
 #if defined(BOAROS_ARCH_AARCH64)
     if (parent == PROC_ABI_INODE) {
-        if (length == sizeof(proc_tagged_addr_disabled_name) - 1 && !memcmp(name, proc_tagged_addr_disabled_name, length))
-            *inode = PROC_TAGGED_ADDR_DISABLED_INODE;
-        else if (length == sizeof(proc_sve_default_name) - 1 && !memcmp(name, proc_sve_default_name, length) &&
-                 aarch64_sve_max_vl()) *inode = PROC_SVE_DEFAULT_INODE;
-        else return -KERNEL_ENOENT;
-        *mode = KERNEL_VFS_S_IFREG | 0644U;
-        return 0;
+        for (unsigned i = 2; i < sizeof(proc_abi_entries) / sizeof(proc_abi_entries[0]); ++i) {
+            const struct proc_abi_entry *entry = &proc_abi_entries[i];
+            if (length == strlen(entry->name) && !memcmp(name, entry->name, length) &&
+                (!entry->max_vl || entry->max_vl())) {
+                *inode = entry->inode;
+                *mode = KERNEL_VFS_S_IFREG | 0644U;
+                return 0;
+            }
+        }
+        return -KERNEL_ENOENT;
     }
 #endif
     if (parent==PROC_FS_INODE) {
@@ -1061,7 +1080,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_FS_INODE && inode != PROC_AIO_NR_INODE && inode != PROC_AIO_MAX_NR_INODE &&
          inode != PROC_LEASE_BREAK_TIME_INODE && inode != PROC_PIPE_MAX_SIZE_INODE &&
          inode != PROC_KERNEL_INODE && inode != PROC_VM_INODE &&
-         inode != PROC_ABI_INODE && inode != PROC_SVE_DEFAULT_INODE && inode != PROC_TAGGED_ADDR_DISABLED_INODE &&
+         inode != PROC_ABI_INODE && !proc_abi_control(inode) &&
          inode != PROC_KEYS_INODE && !proc_is_key_quota(inode) && !proc_is_shm_limit(inode) &&
          inode != PROC_NR_HUGEPAGES_INODE && inode != PROC_RT_PERIOD_INODE &&
          inode != PROC_RT_RUNTIME_INODE && inode != PROC_RR_TIMESLICE_INODE && inode != PROC_PID_MAX_INODE &&
@@ -1123,7 +1142,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           inode == PROC_PID_MAX_INODE || inode == PROC_NR_HUGEPAGES_INODE || inode == PROC_SYSVIPC_SHM_INODE ||
           inode == PROC_SYSVIPC_SEM_INODE || inode == PROC_SYSVIPC_MSG_INODE ||
           inode == PROC_NET_ROUTE_INODE || inode == PROC_HOSTNAME_INODE ||
-          inode == PROC_DOMAINNAME_INODE || inode == PROC_SVE_DEFAULT_INODE || inode == PROC_TAGGED_ADDR_DISABLED_INODE ||
+          inode == PROC_DOMAINNAME_INODE || proc_abi_control(inode) ||
           proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_net_control_value(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG))
         return -KERNEL_EINVAL;
@@ -1148,7 +1167,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               inode==PROC_UNPRIVILEGED_BPF_INODE || inode==PROC_NR_HUGEPAGES_INODE || inode==PROC_AIO_MAX_NR_INODE ||
                               inode==PROC_LEASE_BREAK_TIME_INODE || inode==PROC_PIPE_MAX_SIZE_INODE ||
                               inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
-                              inode == PROC_SVE_DEFAULT_INODE || inode == PROC_TAGGED_ADDR_DISABLED_INODE ||
+                              proc_abi_control(inode) ||
                               proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_net_control_value(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
     if (inode==PROC_AIO_NR_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
@@ -1207,7 +1226,7 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
         node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
         node->inode == PROC_DROP_CACHES_INODE || node->inode == PROC_TAINTED_INODE ||
-        node->inode == PROC_SVE_DEFAULT_INODE || node->inode == PROC_TAGGED_ADDR_DISABLED_INODE ||
+        proc_abi_control(node->inode) ||
         proc_net_control_value(node->inode) ||
         proc_is_key_quota(node->inode) ||
         proc_is_shm_limit(node->inode)) {
@@ -1330,17 +1349,20 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
     }
 #if defined(BOAROS_ARCH_AARCH64)
     if (directory == PROC_ABI_INODE || (directory == PROC_SYS_INODE && position == 6)) {
-        static const char *const entries[] = {".", "..", proc_sve_default_name, proc_tagged_addr_disabled_name};
-        static const uint64_t ids[] = {PROC_ABI_INODE, PROC_SYS_INODE, PROC_SVE_DEFAULT_INODE, PROC_TAGGED_ADDR_DISABLED_INODE};
-        int sve = aarch64_sve_max_vl() != 0;
-        if (directory == PROC_ABI_INODE && position >= (sve ? 4U : 3U)) return 0;
-        uint64_t index = position + (!sve && position == 2);
-        const char *entry = directory == PROC_SYS_INODE ? "abi" : entries[index];
-        size_t length = strlen(entry) + 1U;
+        const struct proc_abi_entry abi_directory = {"abi", PROC_ABI_INODE, NULL};
+        const struct proc_abi_entry *entry = &abi_directory;
+        if (directory == PROC_ABI_INODE) {
+            for (; position < sizeof(proc_abi_entries) / sizeof(proc_abi_entries[0]); ++position) {
+                entry = &proc_abi_entries[position];
+                if (!entry->max_vl || entry->max_vl()) break;
+            }
+            if (position >= sizeof(proc_abi_entries) / sizeof(proc_abi_entries[0])) return 0;
+        }
+        size_t length = strlen(entry->name) + 1U;
         if (name_size < length) return -KERNEL_ERANGE;
-        memcpy(name, entry, length);
+        memcpy(name, entry->name, length);
         *next_position = position + 1U;
-        *inode = directory == PROC_SYS_INODE ? PROC_ABI_INODE : ids[index];
+        *inode = entry->inode;
         *type = directory == PROC_SYS_INODE || position < 2 ? 4U : 8U;
         return 1;
     }
@@ -2144,6 +2166,8 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
 #if defined(BOAROS_ARCH_AARCH64)
         else if (node->inode == PROC_SVE_DEFAULT_INODE)
             value = aarch64_sve_default_vl();
+        else if (node->inode == PROC_SME_DEFAULT_INODE)
+            value = aarch64_sme_default_vl();
         else if (node->inode == PROC_TAGGED_ADDR_DISABLED_INODE)
             value = aarch64_tagged_addr_disabled();
 #endif
@@ -2225,6 +2249,8 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
 #if defined(BOAROS_ARCH_AARCH64)
     } else if (node->inode == PROC_SVE_DEFAULT_INODE) {
         result = aarch64_sve_set_default_vl((int)(negative ? -(int64_t)value : (int64_t)value));
+    } else if (node->inode == PROC_SME_DEFAULT_INODE) {
+        result = aarch64_sme_set_default_vl((int)(negative ? -(int64_t)value : (int64_t)value));
     } else if (node->inode == PROC_TAGGED_ADDR_DISABLED_INODE) {
         if (negative || value > 1) return -KERNEL_EINVAL;
         aarch64_set_tagged_addr_disabled((unsigned)value);
@@ -3068,6 +3094,14 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         {AARCH64_HWCAP2_BTI, " bti", 1}, {AARCH64_HWCAP2_MTE, " mte", 1},
         {AARCH64_HWCAP2_SVE_EBF16, " sveebf16", 1}, {AARCH64_HWCAP2_SVE2P1, " sve2p1", 1},
         {AARCH64_HWCAP2_SVE_B16B16, " sveb16b16", 1},
+        {AARCH64_HWCAP2_SME, " sme", 1}, {AARCH64_HWCAP2_SME2, " sme2", 1},
+        {AARCH64_HWCAP2_SME2P1, " sme2p1", 1}, {AARCH64_HWCAP2_SME_FA64, " smefa64", 1},
+        {AARCH64_HWCAP2_SME_I16I64, " smei16i64", 1}, {AARCH64_HWCAP2_SME_F64F64, " smef64f64", 1},
+        {AARCH64_HWCAP2_SME_I8I32, " smei8i32", 1}, {AARCH64_HWCAP2_SME_F16F32, " smef16f32", 1},
+        {AARCH64_HWCAP2_SME_B16F32, " smeb16f32", 1}, {AARCH64_HWCAP2_SME_F32F32, " smef32f32", 1},
+        {AARCH64_HWCAP2_SME_I16I32, " smei16i32", 1}, {AARCH64_HWCAP2_SME_BI32I32, " smebi32i32", 1},
+        {AARCH64_HWCAP2_SME_B16B16, " smeb16b16", 1}, {AARCH64_HWCAP2_SME_F16F16, " smef16f16", 1},
+        {AARCH64_HWCAP2_SME_LUTV2, " smelutv2", 1},
     };
     static const char feature_label[] = "Features\t:";
     static const char architecture[] = "\nCPU architecture: 8\n";

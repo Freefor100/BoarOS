@@ -49,7 +49,7 @@
     mov     x2, #15
     msr     S3_4_C1_C2_0, x2       // ZCR_EL2.LEN: leave the full range to EL1
 .Lno_sve_el2\@:
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+#if defined(BOAROS_AARCH64_SCHEDULER)
     mrs     x2, id_aa64pfr1_el1
     ubfx    x2, x2, #24, #4         // SME
     cbz     x2, .Lno_sme_el2\@

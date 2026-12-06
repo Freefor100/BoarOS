@@ -19,7 +19,7 @@ CPU_RECORD = re.compile(
 INTERPRETERS = {'musl': '/lib/ld-musl-aarch64.so.1', 'glibc': '/lib/ld-linux-aarch64.so.1'}
 
 
-def run(qemu, kernel, program, work, cpus, memory, entry, gic_version, code_sync=False, runtime=None, libraries=()):
+def run(qemu, cpu, kernel, program, work, cpus, memory, entry, gic_version, code_sync=False, runtime=None, libraries=()):
     work.mkdir()
     tree = work / 'tree'
     tree.mkdir()
@@ -39,7 +39,7 @@ def run(qemu, kernel, program, work, cpus, memory, entry, gic_version, code_sync
     subprocess.run(['mkfs.ext4', '-q', '-F', '-b', '4096', '-d', str(tree), str(disk)], check=True)
     shutil.rmtree(tree)
     machine = f'virt,gic-version={gic_version}' + (',virtualization=on' if entry == 2 else '')
-    command = [qemu, '-machine', machine, '-cpu', 'cortex-a57', '-smp', str(cpus), '-m', memory,
+    command = [qemu, '-machine', machine, '-cpu', cpu, '-smp', str(cpus), '-m', memory,
                '-kernel', str(kernel), '-nographic', '-no-reboot', '-nic', 'none',
                '-global', 'virtio-mmio.force-legacy=off',
                '-drive', f'if=none,id=root,format=raw,file={disk}', '-device', 'virtio-blk-device,drive=root']
@@ -117,6 +117,7 @@ def main():
     parser.add_argument('--exec-program', type=Path)
     parser.add_argument('--library', action='append', default=[])
     parser.add_argument('--qemu', required=True)
+    parser.add_argument('--cpu', default='cortex-a57')
     parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     args = parser.parse_args()
     if args.runtime:
@@ -132,14 +133,14 @@ def main():
             parser.error('--library and --exec-program require --runtime')
         libraries = ()
     output = Path(tempfile.mkdtemp(prefix=f'run-gicv{args.gic_version}-', dir=args.program.parent))
-    print(f'AArch64 user-SMP logs: {output}', flush=True)
+    print(f'AArch64 user-SMP CPU {args.cpu}, logs: {output}', flush=True)
     for cpus, memory, entry in ((2, '512M', 1), (4, '1G', 2), (8, '1G', 1)):
-        run(args.qemu, args.kernel, args.program, output / f'{cpus}cpu-el{entry}', cpus, memory, entry, args.gic_version,
+        run(args.qemu, args.cpu, args.kernel, args.program, output / f'{cpus}cpu-el{entry}', cpus, memory, entry, args.gic_version,
             runtime=args.runtime, libraries=libraries)
     if args.code_sync:
-        run(args.qemu, args.kernel, args.code_sync, output / 'code-sync', 2, '512M', 2, args.gic_version, code_sync=True)
+        run(args.qemu, args.cpu, args.kernel, args.code_sync, output / 'code-sync', 2, '512M', 2, args.gic_version, code_sync=True)
     if args.exec_program:
-        run(args.qemu, args.kernel, args.exec_program, output / 'non-pie-2cpu-el2', 2, '512M', 2, args.gic_version,
+        run(args.qemu, args.cpu, args.kernel, args.exec_program, output / 'non-pie-2cpu-el2', 2, '512M', 2, args.gic_version,
             runtime=args.runtime, libraries=libraries)
 
 

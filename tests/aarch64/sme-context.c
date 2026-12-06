@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include <asm/hwcap.h>
+#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,10 +15,12 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -29,6 +33,10 @@
 #define PR_SME_VL_LEN_MASK 0xffff
 #define PR_SME_VL_INHERIT (1U << 17)
 #define PR_SME_SET_VL_ONEXEC (1U << 18)
+#endif
+
+#ifndef HWCAP2_SME_LUTV2
+#define HWCAP2_SME_LUTV2 (1UL << 57)
 #endif
 
 #ifndef NT_ARM_SSVE
@@ -45,6 +53,7 @@ enum { SM = 1, ZA = 2, MAX_VL = 256 };
 } } while (0)
 
 static unsigned records, vl;
+static unsigned long capabilities;
 static _Alignas(16) unsigned char expected[MAX_VL * MAX_VL], observed[MAX_VL * MAX_VL];
 static _Alignas(16) unsigned char expected_zt[64], observed_zt[64];
 /* Valid inactive AAPCS64 lazy-save descriptors for TPIDR2. */
@@ -317,22 +326,175 @@ static void pin_cpu(unsigned cpu)
     CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && sched_getcpu() == (int)cpu);
 }
 
+static const struct sme_capability {
+    unsigned long bit;
+    const char *name;
+    unsigned shift, mask, value;
+} sme_capabilities[] = {
+    {HWCAP2_SME, "sme", 0, 0, 0}, {HWCAP2_SME2, "sme2", 56, 15, 1},
+    {HWCAP2_SME2P1, "sme2p1", 56, 15, 2}, {HWCAP2_SME_FA64, "smefa64", 63, 1, 1},
+    {HWCAP2_SME_I16I64, "smei16i64", 52, 15, 15}, {HWCAP2_SME_F64F64, "smef64f64", 48, 1, 1},
+    {HWCAP2_SME_I8I32, "smei8i32", 36, 15, 15}, {HWCAP2_SME_F16F32, "smef16f32", 35, 1, 1},
+    {HWCAP2_SME_B16F32, "smeb16f32", 34, 1, 1}, {HWCAP2_SME_F32F32, "smef32f32", 32, 1, 1},
+    {HWCAP2_SME_I16I32, "smei16i32", 44, 15, 5}, {HWCAP2_SME_BI32I32, "smebi32i32", 33, 1, 1},
+    {HWCAP2_SME_B16B16, "smeb16b16", 43, 1, 1}, {HWCAP2_SME_F16F16, "smef16f16", 42, 1, 1},
+    {HWCAP2_SME_LUTV2, "smelutv2", 60, 1, 1},
+};
+
+static void test_capabilities(int supported, const cpu_set_t *affinity)
+{
+    CHECK(((capabilities & HWCAP2_SME) != 0) == supported);
+    CHECK(getauxval(AT_HWCAP) & HWCAP_CPUID);
+    unsigned long mask = 0;
+    for (unsigned i = 0; i < sizeof(sme_capabilities) / sizeof(sme_capabilities[0]); ++i)
+        mask |= sme_capabilities[i].bit;
+    for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, affinity)) continue;
+        pin_cpu(cpu);
+        uint64_t pfr1, smfr0;
+        __asm__ volatile("mrs %0, ID_AA64PFR1_EL1\n\tmrs %1, S3_0_C0_C4_5" : "=r"(pfr1), "=r"(smfr0));
+        CHECK((((pfr1 >> 24) & 15U) != 0) == supported);
+        if (!supported) CHECK(smfr0 == 0);
+        for (unsigned i = 1; i < sizeof(sme_capabilities) / sizeof(sme_capabilities[0]); ++i) {
+            const struct sme_capability *feature = &sme_capabilities[i];
+            CHECK(((capabilities & feature->bit) != 0) ==
+                  (((smfr0 >> feature->shift) & feature->mask) >= feature->value));
+        }
+    }
+    CHECK(sched_setaffinity(0, sizeof(*affinity), affinity) == 0);
+
+    FILE *cpuinfo = fopen("/proc/cpuinfo", "r");
+    CHECK(cpuinfo);
+    char *line = NULL;
+    size_t capacity = 0;
+    int count = 0;
+    while (getline(&line, &capacity, cpuinfo) >= 0) {
+        if (strncmp(line, "Features", 8)) continue;
+        char *fields = strchr(line, ':'), *save = NULL;
+        CHECK(fields);
+        unsigned long found = 0;
+        for (char *token = strtok_r(fields + 1, " \t\n", &save); token; token = strtok_r(NULL, " \t\n", &save))
+            for (unsigned i = 0; i < sizeof(sme_capabilities) / sizeof(sme_capabilities[0]); ++i)
+                if (!strcmp(token, sme_capabilities[i].name)) found |= sme_capabilities[i].bit;
+        CHECK(found == (capabilities & mask));
+        ++count;
+    }
+    free(line);
+    CHECK(count == CPU_COUNT(affinity) && !ferror(cpuinfo) && fclose(cpuinfo) == 0);
+    report("capabilities", ((capabilities & mask) >> 23) & 0xffffffffU);
+    report("capabilities-high", (capabilities & mask) >> 55);
+}
+
+static const char sme_default_path[] = "/proc/sys/abi/sme_default_vector_length";
+
+static unsigned read_default_length(void)
+{
+    unsigned value;
+    FILE *input = fopen(sme_default_path, "r");
+    CHECK(input && fscanf(input, "%u", &value) == 1 && fclose(input) == 0);
+    return value;
+}
+
+static void write_default_length(const char *value, int valid)
+{
+    int fd = open(sme_default_path, O_WRONLY);
+    size_t bytes = strlen(value);
+    CHECK(fd >= 0);
+    ssize_t result = write(fd, value, bytes);
+    CHECK(valid ? result == (ssize_t)bytes : result == -1 && errno == EINVAL);
+    CHECK(close(fd) == 0);
+}
+
+static void test_default_length(int supported)
+{
+    DIR *dir = opendir("/proc/sys/abi");
+    CHECK(dir);
+    int found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)))
+        if (!strcmp(entry->d_name, "sme_default_vector_length")) ++found;
+    CHECK(closedir(dir) == 0 && found == supported);
+    if (!supported) {
+        CHECK(open(sme_default_path, O_RDONLY) == -1 && errno == ENOENT);
+        report("default-length", 0);
+        return;
+    }
+    struct stat status;
+    CHECK(stat(sme_default_path, &status) == 0 && (status.st_mode & 0777) == 0644);
+    CHECK(read_default_length() == 32);
+    write_default_length("24\n", 0);
+    CHECK(read_default_length() == 32);
+    write_default_length("48\n", 1);
+    CHECK(read_default_length() == 32);
+    write_default_length("-1\n", 1);
+    CHECK(read_default_length() == vl);
+    write_default_length("16\n", 1);
+    CHECK(read_default_length() == 16 && prctl(PR_SME_GET_VL, 0UL, 0UL, 0UL, 0UL) == (int)vl);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(prctl(PR_SME_GET_VL, 0UL, 0UL, 0UL, 0UL) == (int)vl);
+        execl("/init", "/init", "after-default", NULL);
+        _exit(1);
+    }
+    int wait_status;
+    CHECK(waitpid(child, &wait_status, 0) == child && WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0);
+    write_default_length("32\n", 1);
+    report("default-length", 1);
+}
+
+static void test_matrix_instruction(void)
+{
+    if (!(capabilities & HWCAP2_SME_I8I32)) {
+        report("matrix-instruction", 0);
+        return;
+    }
+    _Alignas(16) uint32_t row[MAX_VL / 4];
+    __asm__ volatile(SME "smstart\n\tzero {za}\n\tptrue p0.b\n\tdup z0.b, #1\n\tdup z1.b, #2\n\t"
+                     "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n\tmov w12, wzr\n\tstr za[w12, #0], [%0]\n\tsmstop"
+                     :: "r"(row) : "w12", "memory");
+    for (unsigned i = 0; i < vl / 4; ++i) CHECK(row[i] == 8);
+    _Alignas(16) unsigned char table[64], result[MAX_VL];
+    if (capabilities & HWCAP2_SME_LUTV2) {
+        __asm__ volatile(".arch_extension sme-lutv2\n\t"
+                         "smstart\n\tdup z2.b, #0x5a\n\tmovt zt0[0, mul vl], z2\n\tstr zt0, [%0]\n\tsmstop"
+                         :: "r"(table) : "memory");
+        for (unsigned i = 0; i < vl && i < sizeof(table); ++i) CHECK(table[i] == 0x5a);
+    }
+    if (capabilities & HWCAP2_SME2P1) {
+        memset(table, 0x31, sizeof(table));
+        __asm__ volatile(".arch_extension sme2p1\n\t"
+                         "smstart\n\tldr zt0, [%0]\n\tdup z4.b, #0\n\tluti2 {z0.b,z8.b}, zt0, z4[0]\n\t"
+                         "str z8, [%1]\n\tsmstop" :: "r"(table), "r"(result) : "memory");
+        for (unsigned i = 0; i < vl; ++i) CHECK(result[i] == 0x31);
+    }
+    report("matrix-instruction", 1);
+}
+
 static void check_stream_turn(atomic_uint *phase, int child)
 {
-    _Alignas(16) unsigned char vector[MAX_VL], predicate[MAX_VL / 8];
+    _Alignas(16) unsigned char vector[MAX_VL], predicate[MAX_VL / 8], ffr[MAX_VL / 8];
     /* All operations while SM is set use integer code or streaming instructions. */
     __asm__ volatile(SME "smstart sm\n\t"
                      "dup z17.b, %w0\n\tptrue p5.b" :: "r"(child ? 0xa7U : 0x39U) : "memory");
+    if (capabilities & HWCAP2_SME_FA64) {
+        if (child) __asm__ volatile(SME "pfalse p6.b\n\twrffr p6.b" ::: "memory");
+        else __asm__ volatile(SME "setffr" ::: "memory");
+    }
     atomic_store_explicit(phase, child ? 2U : 1U, memory_order_release);
     unsigned target = child ? 3U : 2U;
     while (atomic_load_explicit(phase, memory_order_acquire) < target)
         __asm__ volatile("yield");
     unsigned before = mode(), length = streaming_length();
+    if (capabilities & HWCAP2_SME_FA64)
+        __asm__ volatile(SME "rdffr p6.b\n\tstr p6, [%0]" :: "r"(ffr) : "memory");
     __asm__ volatile(SME "str z17, [%0]\n\tstr p5, [%1]\n\tsmstop sm"
                      :: "r"(vector), "r"(predicate) : "memory");
     CHECK(before == (SM | ZA) && length == vl && mode() == ZA);
     for (unsigned i = 0; i < vl; ++i) CHECK(vector[i] == (child ? 0xa7U : 0x39U));
     for (unsigned i = 0; i < vl / 8; ++i) CHECK(predicate[i] == 0xff);
+    if (capabilities & HWCAP2_SME_FA64)
+        for (unsigned i = 0; i < vl / 8; ++i) CHECK(ffr[i] == (child ? 0 : 0xff));
     check_matrix();
 }
 
@@ -641,6 +803,10 @@ static void test_core_regsets(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "after-default")) {
+        CHECK(prctl(PR_SME_GET_VL, 0UL, 0UL, 0UL, 0UL) == 16 && streaming_length() == 16);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "after-exec")) {
         CHECK(prctl(PR_SME_GET_VL, 0UL, 0UL, 0UL, 0UL) == (32 | PR_SME_VL_INHERIT));
         CHECK(tpidr2() == 0 && mode() == 0 && streaming_length() == 32);
@@ -649,9 +815,16 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     puts("ABI BEGIN 1");
     int initial = prctl(PR_SME_GET_VL, 0UL, 0UL, 0UL, 0UL);
+    if (initial < 0) CHECK(errno == EINVAL);
+    capabilities = getauxval(AT_HWCAP2);
+    cpu_set_t affinity;
+    CHECK(sched_getaffinity(0, sizeof(affinity), &affinity) == 0);
+    CHECK(mkdir("/proc", 0755) == 0 || errno == EEXIST);
+    CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0);
+    test_capabilities(initial >= 0, &affinity);
     if (initial < 0) {
-        CHECK(errno == EINVAL);
         report("length", 0);
+        report("matrix-instruction", 0);
         report("streaming-preemption", 0);
         report("syscall-and-migration", 0);
         report("clone-ownership", 0);
@@ -669,8 +842,7 @@ int main(int argc, char **argv)
         vl = (unsigned)largest;
         CHECK(streaming_length() == vl);
         report("length", vl);
-        cpu_set_t affinity;
-        CHECK(sched_getaffinity(0, sizeof(affinity), &affinity) == 0);
+        test_matrix_instruction();
         preemption();
         lifetime(CPU_ISSET(1, &affinity));
         __asm__ volatile(SME "smstop" ::: "memory");
@@ -678,6 +850,7 @@ int main(int argc, char **argv)
         test_regsets();
         test_core_regsets();
     }
+    test_default_length(initial >= 0);
     printf("ABI END %u\n", records);
     sync();
     CHECK(reboot(RB_POWER_OFF) == 0);

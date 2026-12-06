@@ -86,9 +86,7 @@ enum arch_context_status arch_context_init_user(struct arch_switch_context *cont
 void aarch64_task_fp_save(struct arch_fpu_state *fpu)
 {
     if (!fpu || !fpu->image || kernel_cpu_current()->fpsimd_owner != fpu->image) return;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
-    if (aarch64_sme_save(fpu)) return;
-#endif
+    if (fpu->sme.vl && aarch64_sme_save(fpu)) return;
     if (fpu->sve_live) aarch64_sve_save(fpu);
     else aarch64_fpsimd_save(fpu->image);
 }
@@ -103,14 +101,11 @@ void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *nex
         cpu->fpsimd_owner = NULL;
         return;
     }
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
-    if (aarch64_sme_restore(next)) goto installed;
-#endif
-    if (next->sve_live) aarch64_sve_restore(next);
-    else if (next->image) aarch64_fpsimd_restore(next->image);
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
-installed:;
-#endif
+    int streaming = (next->sme.vl || cpu->sme_user_access) && aarch64_sme_restore(next);
+    if (!streaming) {
+        if (next->sve_live) aarch64_sve_restore(next);
+        else if (next->image) aarch64_fpsimd_restore(next->image);
+    }
     if (cpu->sve_user_access != next->sve_live) aarch64_sve_set_access(next->sve_live);
     cpu->fpsimd_owner = next->image;
 }
@@ -131,17 +126,13 @@ void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uin
     task->arch.tagged_addr_ctrl = 0;
     task->arch.mte_async_fault = 0;
     aarch64_sve_init(&task->fpu);
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     aarch64_sme_init(&task->fpu);
-#endif
     aarch64_pauth_init(&task->arch.pauth);
 }
 
 void arch_process_prepare_exec(struct kernel_task *task, uintptr_t entry, uintptr_t stack, uintptr_t tls)
 {
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     aarch64_sme_exec(&task->fpu);
-#endif
     aarch64_user_forget_fpsimd(task->fpu.image);
     arch_process_prepare_initial(task, entry, stack, tls);
     aarch64_sve_exec(&task->fpu);

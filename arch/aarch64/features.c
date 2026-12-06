@@ -3,9 +3,7 @@
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/pmu.h>
 #include <arch/aarch64/sve.h>
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
 #include <arch/aarch64/sme.h>
-#endif
 #include <arch/aarch64/user.h>
 #include <kernel/cpu.h>
 
@@ -99,9 +97,7 @@ void aarch64_enable_user_features(void)
         pstate |= AARCH64_PSTATE_TCO;
     }
     aarch64_sve_discover_cpu(logical);
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
-    aarch64_sme_discover_cpu(logical);
-#endif
+    caps2 |= aarch64_sme_discover_cpu(logical);
     if (aarch64_sve_max_vl()) {
         caps |= AARCH64_HWCAP_SVE;
         caps2 |= sve_hwcap2();
@@ -201,9 +197,11 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
         *value = 0x11;
         if (aarch64_user_hwcap() & AARCH64_HWCAP_SVE) *value |= UINT64_C(1) << 32;
         break;
-    case 4 * 8 + 1: /* ID_AA64PFR1_EL1.BT and MTE */
+    case 4 * 8 + 1: /* ID_AA64PFR1_EL1.BT, MTE and SME */
         *value = (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI) != 0;
         *value |= (uint64_t)aarch64_user_mte_level() << 8;
+        if (aarch64_user_hwcap2() & AARCH64_HWCAP2_SME)
+            *value |= (aarch64_user_hwcap2() & AARCH64_HWCAP2_SME2 ? UINT64_C(2) : UINT64_C(1)) << 24;
         break;
     case 4 * 8 + 4: /* ID_AA64ZFR0_EL1 */
         *value = user_zfr0();
@@ -215,6 +213,9 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
         *value = user_isar0();
         break;
 #if defined(BOAROS_AARCH64_SCHEDULER)
+    case 4 * 8 + 5: /* ID_AA64SMFR0_EL1 */
+        *value = aarch64_sme_user_id(aarch64_user_hwcap2());
+        break;
     case 6 * 8 + 1: /* ID_AA64ISAR1_EL1 */
     case 6 * 8 + 2: /* ID_AA64ISAR2_EL1 */
         *value = aarch64_pauth_user_id(op2);

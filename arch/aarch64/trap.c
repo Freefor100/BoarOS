@@ -145,17 +145,13 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
 {
     unsigned exception = (frame->user.esr >> 26) & 0x3f;
     if (exception == 0x15) {
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
-        aarch64_sme_syscall(&task->fpu);
-#endif
+        if (task->fpu.sme.buffer) aarch64_sme_syscall(&task->fpu);
         if (task->fpu.sve_live) aarch64_sve_syscall(&task->fpu);
         dispatch_user_syscall(task, frame);
         return;
     }
     if (exception == 0x19 && aarch64_sve_first_use(task)) return;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     if (exception == 0x1d && aarch64_sme_first_use(task, frame->user.esr)) return;
-#endif
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
     if (exception == 0x24 && (frame->user.esr & 63U) == 0x11) {
         /* For MTE2 the top nibble of FAR is unspecified. Preserve its

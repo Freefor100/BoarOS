@@ -113,10 +113,8 @@ struct kernel_cpu {
     unsigned pmu_task_mask;
     uint16_t sve_vl;
     uint8_t sve_user_access;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     uint16_t sme_vl;
-    uint8_t sme_user_access;
-#endif
+    uint8_t sme_user_access, sme_tpidr2_access;
 #endif
 };
 #if BOAROS_COST_DIAGNOSTICS

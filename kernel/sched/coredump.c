@@ -60,9 +60,7 @@ struct process_core_session {
 #if defined(BOAROS_ARCH_AARCH64)
 static const unsigned arm_vector_notes[] = {
     AARCH64_NT_ARM_SVE,
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     AARCH64_NT_ARM_SSVE, AARCH64_NT_ARM_ZA, AARCH64_NT_ARM_ZT,
-#endif
 };
 #define ARM_VECTOR_NOTE_COUNT (sizeof(arm_vector_notes) / sizeof(arm_vector_notes[0]))
 

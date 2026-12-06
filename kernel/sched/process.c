@@ -1166,7 +1166,7 @@ enum kernel_scheduler_status arch_process_clone_current(
                                          child_stack,
                                          (flags & LINUX_CLONE_SETTLS) != 0U,
                                          tls);
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+#if defined(BOAROS_ARCH_AARCH64)
     if (status == KERNEL_SCHEDULER_STATUS_OK &&
         aarch64_sme_clone(child, parent, (flags & LINUX_CLONE_VM) != 0))
         status = KERNEL_SCHEDULER_STATUS_NO_MEMORY;

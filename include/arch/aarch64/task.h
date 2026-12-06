@@ -6,9 +6,7 @@
 #include <arch/aarch64/pmu.h>
 #include <arch/aarch64/switch.h>
 #include <arch/aarch64/user.h>
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
 #include <arch/aarch64/sme.h>
-#endif
 
 #define ARCH_KERNEL_STACK_WINDOW_BASE AARCH64_KERNEL_STACK_WINDOW_BASE
 #define ARCH_KERNEL_STACK_WINDOW_SIZE AARCH64_KERNEL_STACK_WINDOW_SIZE
@@ -23,9 +21,7 @@ struct arch_fpu_state {
     struct aarch64_sve_buffer *sve;
     uint16_t sve_vl, sve_onexec;
     uint8_t sve_live, sve_inherit, signal_restore_pending;
-#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
     struct aarch64_sme_state sme;
-#endif
 };
 
 struct arch_thread_state {

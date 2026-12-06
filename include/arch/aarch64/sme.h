@@ -25,8 +25,11 @@ struct aarch64_sme_state {
     uint8_t svcr, inherit;
 };
 
-void aarch64_sme_discover_cpu(unsigned logical);
+uint64_t aarch64_sme_discover_cpu(unsigned logical);
+uint64_t aarch64_sme_user_id(uint64_t capabilities);
 unsigned aarch64_sme_max_vl(void);
+unsigned aarch64_sme_default_vl(void);
+int aarch64_sme_set_default_vl(int vl);
 int aarch64_sme_has_zt0(void);
 int aarch64_sme_reserve(struct kernel_task *);
 int aarch64_sme_prepare_config(struct aarch64_sme_state *, uint64_t arg);
