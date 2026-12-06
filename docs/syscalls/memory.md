@@ -110,6 +110,12 @@ AArch64 的 `map_shadow_stack` 系统调用号为 `453`。调用形式为 `sysca
 
 分配映射与线程启用相互独立。线程通过 `prctl` 的 `PR_SET_SHADOW_STACK_STATUS(75)` 启用控制栈，或开启显式写入和压栈权限。`PR_GET_SHADOW_STACK_STATUS(74)` 向调用者提供的地址写入当前模式。`PR_LOCK_SHADOW_STACK_STATUS(76)` 锁定指定的模式位，改动锁定位时返回 `EBUSY`。线程关闭自动控制栈后仍保留初次分配的映射，直到线程退出或执行新程序。再次启用返回 `EINVAL`。 [Linux AArch64 控制栈接口](https://docs.kernel.org/arch/arm64/gcs.html)
 
+### 控制栈调试与核心转储
+
+有跟踪权限的调试器可对已停驻线程调用 `ptrace(PTRACE_GETREGSET, tid, NT_ARM_GCS, &iov)` 或 `PTRACE_SETREGSET`。`NT_ARM_GCS(0x410)` 依次传输三个 64 位字段，分别是启用位、锁定位和控制栈指针 `GCSPR_EL0`。缓冲区长度以 8 字节为单位，成功时将 `iov_len` 截断到最多 24 字节。短写只更新覆盖的字段。调试器可改写已经锁定的模式位，内核读取完整前缀并校验启用位后才更新目标。兼容固定 Linux 版本，锁定位只保留低 32 位。通过调试器启用控制栈时，由调试器提供目标指针。
+
+核心转储为每个线程写一条同格式记录。缺少 GCS 的处理器对调试器请求返回 `EINVAL`，其核心转储省略该记录。
+
 ## `mprotect`
 
 - **编号与原型**：RV64 / LA64 `226`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c) 第 420–463 行与 [mm/mm.c](../../mm/mm.c) 第 7149–7232 行）

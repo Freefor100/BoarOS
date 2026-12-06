@@ -262,6 +262,35 @@ write_length:;
     return write_ptrace_piece(&caller->mm, &address, &remaining, &iov.length, sizeof(iov.length));
 }
 
+int aarch64_gcs_ptrace(struct kernel_task *tracer, struct kernel_task *target,
+                      uint64_t address, int writing)
+{
+    struct { uint64_t base, length; } iov;
+    int error = read_ptrace_bytes(&tracer->mm, address, &iov, sizeof(iov));
+    if (error) return error;
+    if (!aarch64_mmu_gcs_available() || (iov.length & 7U)) return -KERNEL_EINVAL;
+    struct aarch64_gcs_regset registers;
+    if (iov.length > sizeof(registers)) iov.length = sizeof(registers);
+    aarch64_gcs_read_regset(target, &registers, 0);
+    if (writing && iov.length) {
+        error = read_ptrace_bytes(&tracer->mm, iov.base, &registers, iov.length);
+        if (error) return error;
+        if (registers.features_enabled & ~(uint64_t)AARCH64_GCS_MODE_MASK)
+            return -KERNEL_EINVAL;
+        /* The ptrace owner holds the target stopped throughout the copy. */
+        target->arch.gcs.mode = registers.features_enabled;
+        target->arch.gcs.locked = (uint32_t)registers.features_locked;
+        target->arch.gcs.pointer = registers.gcspr_el0;
+    } else if (!writing) {
+        uint64_t remaining = iov.length;
+        error = write_ptrace_piece(&tracer->mm, &iov.base, &remaining, &registers, sizeof(registers));
+        if (error) return error;
+    }
+    uint64_t remaining = sizeof(iov.length);
+    address += sizeof(iov.base);
+    return write_ptrace_piece(&tracer->mm, &address, &remaining, &iov.length, sizeof(iov.length));
+}
+
 struct regset_piece { const void *data; size_t size; };
 struct vector_regset {
     struct sve_regset_header header;

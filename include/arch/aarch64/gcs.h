@@ -9,6 +9,7 @@
 #define AARCH64_GCSCRE0_RVCHKEN (UINT64_C(1) << 5)
 #define AARCH64_GCSCRE0_PCRSEL UINT64_C(1)
 #define AARCH64_ESR_GCS (UINT64_C(1) << (32 + 8)) /* ISS2.GCS in a data abort */
+#define AARCH64_NT_ARM_GCS 0x410
 
 enum {
     AARCH64_PR_GET_SHADOW_STACK_STATUS = 74,
@@ -24,9 +25,18 @@ struct kernel_task;
 struct aarch64_gcs_state {
     uint64_t pointer;
     uint64_t base, size; /* The initial mapping belongs to this thread. */
-    uint64_t mode, locked;
+    uint32_t mode, locked; /* Linux widens the lock mask in the regset. */
 };
 
+struct aarch64_gcs_regset {
+    uint64_t features_enabled, features_locked, gcspr_el0;
+};
+
+_Static_assert(sizeof(struct aarch64_gcs_regset) == 24, "Linux NT_ARM_GCS layout");
+
+void aarch64_gcs_read_regset(const struct kernel_task *, struct aarch64_gcs_regset *, int live);
+int aarch64_gcs_ptrace(struct kernel_task *tracer, struct kernel_task *target,
+                      uint64_t iovec, int write);
 void aarch64_gcs_switch(struct kernel_task *previous, const struct kernel_task *next);
 void aarch64_gcs_exec(struct kernel_task *);
 int aarch64_gcs_clone(struct kernel_task *child, const struct kernel_task *parent, int shared,

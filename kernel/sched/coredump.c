@@ -49,6 +49,7 @@ struct process_core_session {
     unsigned signal;
 #if defined(BOAROS_ARCH_AARCH64)
     uint64_t pauth_caps;
+    int has_gcs;
 #endif
     size_t notesize;
 #if defined(BOAROS_ARCH_AARCH64)
@@ -69,6 +70,7 @@ struct core_arm_slot {
     uint64_t tls[2];
     uint64_t pauth_enabled;
     uint64_t tagged_addr_ctrl;
+    struct aarch64_gcs_regset gcs;
     struct aarch64_pauth_key pauth_keys[AARCH64_PAC_KEY_COUNT];
 };
 #endif
@@ -118,6 +120,7 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
         {
             KERNEL_IRQ_SCOPE(irq);
             aarch64_task_fp_save(&task->fpu);
+            if (session->has_gcs) aarch64_gcs_read_regset(task, &arm[slot].gcs, 1);
         }
         uint64_t original = 0;
         arch_ptrace_regset(task, AARCH64_NT_ARM_TLS, arm[slot].tls, &original, 0);
@@ -220,6 +223,7 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
 #if defined(BOAROS_ARCH_AARCH64)
     session->arm_slots_size = count * (stride - notesize);
     session->pauth_caps = pauth_caps;
+    session->has_gcs = !!(aarch64_user_hwcap() & AARCH64_HWCAP_GCS);
 #endif
     core_capture(session, task, 0);session->arrived=1;
     {
@@ -297,6 +301,8 @@ static size_t core_total_notes_size(const struct process_core_session *session)
                 AARCH64_PAC_ADDRESS_KEY_COUNT * sizeof(struct aarch64_pauth_key));
         if (session->pauth_caps & AARCH64_HWCAP_PACG)
             size += session->count * (sizeof(struct core_arm_note_header) + sizeof(struct aarch64_pauth_key));
+        if (session->has_gcs)
+            size += session->count * (sizeof(struct core_arm_note_header) + sizeof(arm[0].gcs));
     }
 #endif
     return size;
@@ -328,6 +334,8 @@ static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
                     &arm[i].pauth_keys[AARCH64_PAC_ADDRESS_KEY_COUNT], sizeof(arm[i].pauth_keys[0]), limit)) return 0;
             if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TAGGED_ADDR_CTRL,
                     &arm[i].tagged_addr_ctrl, sizeof(arm[i].tagged_addr_ctrl), limit)) return 0;
+            if (session->has_gcs && !core_write_arm_note(file, offset, AARCH64_NT_ARM_GCS,
+                    &arm[i].gcs, sizeof(arm[i].gcs), limit)) return 0;
         }
         return 1;
     }

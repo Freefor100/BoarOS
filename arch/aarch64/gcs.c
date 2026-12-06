@@ -38,12 +38,24 @@ void aarch64_gcs_set_thread_pointer(struct kernel_task *task, uint64_t pointer)
     aarch64_gcs_set_user_pointer(pointer);
 }
 
+void aarch64_gcs_read_regset(const struct kernel_task *task, struct aarch64_gcs_regset *out, int live)
+{
+    const struct aarch64_gcs_state *state = &task->arch.gcs;
+    uint64_t pointer = state->pointer;
+    if (live) {
+        if (state->mode & (AARCH64_GCS_ENABLE | AARCH64_GCS_WRITE)) aarch64_gcs_sync_memory();
+        pointer = aarch64_gcs_user_pointer();
+    }
+    *out = (struct aarch64_gcs_regset){state->mode, state->locked, pointer};
+}
+
 void aarch64_gcs_switch(struct kernel_task *previous, const struct kernel_task *next)
 {
     struct aarch64_gcs_state *old = &previous->arch.gcs;
     const struct aarch64_gcs_state *new = &next->arch.gcs;
     if (!(old->mode | new->mode | old->pointer | new->pointer)) return;
     if (old->mode & AARCH64_GCS_ENABLE) old->pointer = aarch64_gcs_user_pointer();
+    else old->pointer &= ~UINT64_C(7);
     if (old->pointer != new->pointer) aarch64_gcs_set_user_pointer(new->pointer);
     if (old->mode != new->mode) aarch64_gcs_set_user_mode(user_control(new->mode));
     /* Complete guarded stores before publishing the old task on another CPU.
@@ -124,7 +136,7 @@ int64_t aarch64_gcs_prctl(struct kernel_task *task, uint32_t option, const uint6
             written != sizeof(mode) ? -KERNEL_EFAULT : 0;
     }
     if (option == AARCH64_PR_LOCK_SHADOW_STACK_STATUS) {
-        state->locked |= arg;
+        state->locked |= (uint32_t)arg;
         return 0;
     }
     if (arg & ~(uint64_t)AARCH64_GCS_MODE_MASK) return -KERNEL_EINVAL;

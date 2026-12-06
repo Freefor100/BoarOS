@@ -532,6 +532,7 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
         note == AARCH64_NT_ARM_ZA || note == AARCH64_NT_ARM_ZT)
         return aarch64_vector_ptrace(caller, t, note, address, writing);
     if (note == AARCH64_NT_ARM_TAGGED_ADDR_CTRL) return aarch64_tagged_addr_ptrace(caller, t, address, writing);
+    if (note == AARCH64_NT_ARM_GCS) return aarch64_gcs_ptrace(caller, t, address, writing);
     if (note == AARCH64_NT_ARM_PAC_MASK || note == AARCH64_NT_ARM_PAC_ENABLED_KEYS ||
         note == AARCH64_NT_ARM_PACA_KEYS || note == AARCH64_NT_ARM_PACG_KEYS)
         return aarch64_pauth_ptrace(caller, t, note, address, writing);
