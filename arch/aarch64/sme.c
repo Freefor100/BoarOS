@@ -28,14 +28,16 @@ static uint32_t supported_vqs;
 static unsigned common_features;
 static unsigned configured_default_vl;
 
-/* FP8 is omitted until FPMR can be managed as part of the user context. */
 static const struct sme_instruction_feature {
     uint64_t bit;
     unsigned shift, width, level;
 } instruction_features[] = {
+    {AARCH64_HWCAP2_SME_SF8DP2, 28, 1, 1}, {AARCH64_HWCAP2_SME_SF8DP4, 29, 1, 1},
+    {AARCH64_HWCAP2_SME_SF8FMA, 30, 1, 1},
     {AARCH64_HWCAP2_SME_F32F32, 32, 1, 1}, {AARCH64_HWCAP2_SME_BI32I32, 33, 1, 1},
     {AARCH64_HWCAP2_SME_B16F32, 34, 1, 1}, {AARCH64_HWCAP2_SME_F16F32, 35, 1, 1},
-    {AARCH64_HWCAP2_SME_I8I32, 36, 4, 15}, {AARCH64_HWCAP2_SME_F16F16, 42, 1, 1},
+    {AARCH64_HWCAP2_SME_I8I32, 36, 4, 15}, {AARCH64_HWCAP2_SME_F8F32, 40, 1, 1},
+    {AARCH64_HWCAP2_SME_F8F16, 41, 1, 1}, {AARCH64_HWCAP2_SME_F16F16, 42, 1, 1},
     {AARCH64_HWCAP2_SME_B16B16, 43, 1, 1}, {AARCH64_HWCAP2_SME_I16I32, 44, 4, 5},
     {AARCH64_HWCAP2_SME_F64F64, 48, 1, 1}, {AARCH64_HWCAP2_SME_I16I64, 52, 4, 15},
     {AARCH64_HWCAP2_SME_LUTV2, 60, 1, 1}, {AARCH64_HWCAP2_SME_FA64, 63, 1, 1},
@@ -85,7 +87,7 @@ static void program_vl(unsigned vl)
     cpu->sme_vl = vl;
 }
 
-uint64_t aarch64_sme_discover_cpu(unsigned logical)
+uint64_t aarch64_sme_discover_cpu(unsigned logical, int has_fpmr)
 {
     uint64_t pfr1;
     uint64_t caps = 0;
@@ -111,6 +113,9 @@ uint64_t aarch64_sme_discover_cpu(unsigned logical)
             if (((smfr0 >> feature->shift) & ((1U << feature->width) - 1U)) >= feature->level)
                 caps |= feature->bit;
         }
+        if (!has_fpmr)
+            caps &= ~(AARCH64_HWCAP2_SME_F8F16 | AARCH64_HWCAP2_SME_F8F32 | AARCH64_HWCAP2_SME_SF8FMA |
+                      AARCH64_HWCAP2_SME_SF8DP4 | AARCH64_HWCAP2_SME_SF8DP2);
         if (caps & AARCH64_HWCAP2_SME_FA64) features |= SME_FA64;
         set_svcr(0);
         for (unsigned vq = MAX_VQS; vq;) {

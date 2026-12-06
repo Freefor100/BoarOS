@@ -1458,6 +1458,11 @@ test-aarch64-sve: $(AARCH64_ABI)/sve $(AARCH64_BUILD)/Image \
 	done
 
 AARCH64_SME_CHECK := $(AARCH64_BUILD)/sme-context
+AARCH64_SME_LINUX_ARGS := --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)"
+
+.PHONY: prepare-aarch64-sme-linux
+prepare-aarch64-sme-linux:
+	python3 -B tests/aarch64/abi.py $(AARCH64_SME_LINUX_ARGS) --prepare-linux
 
 $(AARCH64_SME_CHECK)/sme-context: tests/aarch64/sme-context.c tests/build.mk
 	@mkdir -p $(@D)
@@ -1465,13 +1470,26 @@ $(AARCH64_SME_CHECK)/sme-context: tests/aarch64/sme-context.c tests/build.mk
 
 .PHONY: test-aarch64-sme-context
 test-aarch64-sme-context: $(AARCH64_SME_CHECK)/sme-context $(AARCH64_BUILD)/Image \
-    prepare-aarch64-user-smp-test
-	python3 -B tests/aarch64/abi.py --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)" --prepare-linux
+    prepare-aarch64-user-smp-test prepare-aarch64-sme-linux
 	@set -e; for cpu in cortex-a57 max max,sme_fa64=off max,sve=off; do \
-	    python3 -B tests/aarch64/abi.py --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)" \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_SME_LINUX_ARGS) \
 	        --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" --kernel $(AARCH64_BUILD)/Image \
 	        --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $< --manifest tests/aarch64/sme-context-cases.txt \
 	        --output $(AARCH64_SME_CHECK); \
+	done
+
+$(AARCH64_ABI)/fp8: tests/aarch64/fp8.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -mgeneral-regs-only -mno-outline-atomics $< -o $@
+
+.PHONY: test-aarch64-fp8
+test-aarch64-fp8: $(AARCH64_ABI)/fp8 $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-sme-linux
+	@set -e; for cpu in cortex-a57 max max,sve=off,sme=off; do \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_SME_LINUX_ARGS) \
+	        --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" --kernel $(AARCH64_BUILD)/Image \
+	        --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $< --manifest tests/aarch64/fp8-cases.txt \
+	        --output $(AARCH64_ABI); \
 	done
 
 .PHONY: test-aarch64-remote-cow

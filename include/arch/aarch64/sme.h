@@ -25,7 +25,7 @@ struct aarch64_sme_state {
     uint8_t svcr, inherit;
 };
 
-uint64_t aarch64_sme_discover_cpu(unsigned logical);
+uint64_t aarch64_sme_discover_cpu(unsigned logical, int has_fpmr);
 uint64_t aarch64_sme_user_id(uint64_t capabilities);
 unsigned aarch64_sme_max_vl(void);
 unsigned aarch64_sme_default_vl(void);

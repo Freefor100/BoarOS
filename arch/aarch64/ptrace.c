@@ -54,6 +54,7 @@ size_t arch_ptrace_regset_size(unsigned note)
     if (note == REGSET_GENERAL) return AARCH64_USER_FRAME_TLS;
     if (note == REGSET_FPSIMD) return sizeof(struct fpsimd_regset);
     if (note == AARCH64_NT_ARM_TLS) return 2 * sizeof(uint64_t);
+    if (note == AARCH64_NT_ARM_FPMR && (aarch64_user_hwcap2() & AARCH64_HWCAP2_FPMR)) return sizeof(uint64_t);
     return 0;
 }
 
@@ -81,6 +82,9 @@ void arch_ptrace_regset(struct kernel_task *task, unsigned note, uint64_t *words
             if (write) task->fpu.sme.tpidr2 = words[1];
             else words[1] = task->fpu.sme.tpidr2;
         }
+    } else if (note == AARCH64_NT_ARM_FPMR) {
+        if (write) task->fpu.fpmr = words[0];
+        else words[0] = task->fpu.fpmr;
     } else if (note == REGSET_FPSIMD) {
         struct fpsimd_regset fp;
         if (write) {
@@ -269,6 +273,10 @@ struct vector_regset {
 static void vector_regset(struct arch_fpu_state *fpu, unsigned note, struct vector_regset *out)
 {
     static const unsigned char zeros[64];
+    if (note == AARCH64_NT_ARM_FPMR) {
+        if (fpu->has_fpmr) out->pieces[0] = (struct regset_piece){&fpu->fpmr, sizeof(fpu->fpmr)};
+        return;
+    }
     unsigned vl = fpu->sve_vl, max_vl = aarch64_sve_max_vl(), inherit = fpu->sve_inherit;
     int active = 1, live = fpu->sve_live;
     const void *data = live ? aarch64_sve_data(fpu) : NULL;

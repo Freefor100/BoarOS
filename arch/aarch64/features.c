@@ -29,6 +29,46 @@ static const struct sve_feature {
 };
 
 #if defined(BOAROS_AARCH64_SCHEDULER)
+static const struct fp8_feature {
+    uint64_t bit;
+    unsigned shift, word;
+} fp8_features[] = {
+    {AARCH64_HWCAP2_F8E5M2, 0, 1}, {AARCH64_HWCAP2_F8E4M3, 1, 1},
+    {AARCH64_HWCAP_F8MM4, 26, 0}, {AARCH64_HWCAP_F8MM8, 27, 0},
+    {AARCH64_HWCAP2_F8DP2, 28, 1}, {AARCH64_HWCAP2_F8DP4, 29, 1},
+    {AARCH64_HWCAP2_F8FMA, 30, 1}, {AARCH64_HWCAP2_F8CVT, 31, 1},
+};
+
+static int discover_fp8(uint64_t *caps, uint64_t *caps2)
+{
+    uint64_t pfr2;
+    __asm__ volatile("mrs %0, S3_0_C0_C4_2" : "=r"(pfr2)); /* ID_AA64PFR2_EL1 */
+    if (!((pfr2 >> 32) & 15U)) return 0;
+    uint64_t id, control;
+    __asm__ volatile("mrs %0, S3_0_C0_C4_7\n\tmrs %1, sctlr_el1"
+                     : "=r"(id), "=r"(control)); /* ID_AA64FPFR0_EL1 */
+    /* Defer EL0 access until all online processors have contributed. */
+    __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(control & ~AARCH64_SCTLR_ENFPM) : "memory");
+    uint64_t *words[] = {caps, caps2};
+    *caps2 |= AARCH64_HWCAP2_FPMR;
+    for (unsigned i = 0; i < sizeof(fp8_features) / sizeof(fp8_features[0]); ++i) {
+        const struct fp8_feature *feature = &fp8_features[i];
+        if (id & (UINT64_C(1) << feature->shift)) *words[feature->word] |= feature->bit;
+    }
+    return 1;
+}
+
+static uint64_t user_fpfr0(void)
+{
+    const uint64_t words[] = {aarch64_user_hwcap(), aarch64_user_hwcap2()};
+    uint64_t id = 0;
+    for (unsigned i = 0; i < sizeof(fp8_features) / sizeof(fp8_features[0]); ++i) {
+        const struct fp8_feature *feature = &fp8_features[i];
+        if (words[feature->word] & feature->bit) id |= UINT64_C(1) << feature->shift;
+    }
+    return id;
+}
+
 static uint64_t sve_hwcap2(void)
 {
     uint64_t id;
@@ -97,7 +137,8 @@ void aarch64_enable_user_features(void)
         pstate |= AARCH64_PSTATE_TCO;
     }
     aarch64_sve_discover_cpu(logical);
-    caps2 |= aarch64_sme_discover_cpu(logical);
+    int has_fpmr = discover_fp8(&caps, &caps2);
+    caps2 |= aarch64_sme_discover_cpu(logical, has_fpmr);
     if (aarch64_sve_max_vl()) {
         caps |= AARCH64_HWCAP_SVE;
         caps2 |= sve_hwcap2();
@@ -213,8 +254,14 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
         *value = user_isar0();
         break;
 #if defined(BOAROS_AARCH64_SCHEDULER)
+    case 4 * 8 + 2: /* ID_AA64PFR2_EL1 */
+        *value = aarch64_user_hwcap2() & AARCH64_HWCAP2_FPMR ? UINT64_C(1) << 32 : 0;
+        break;
     case 4 * 8 + 5: /* ID_AA64SMFR0_EL1 */
         *value = aarch64_sme_user_id(aarch64_user_hwcap2());
+        break;
+    case 4 * 8 + 7: /* ID_AA64FPFR0_EL1 */
+        *value = user_fpfr0();
         break;
     case 6 * 8 + 1: /* ID_AA64ISAR1_EL1 */
     case 6 * 8 + 2: /* ID_AA64ISAR2_EL1 */

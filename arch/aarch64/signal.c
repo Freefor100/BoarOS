@@ -19,6 +19,7 @@ enum {
     SIGNAL_RECORD_BYTES = 4096, RECORD_ALIGN = 16,
     SVE_SIG_FLAG_SM = 1,
     TPIDR2_MAGIC = 0x54504902, ZA_MAGIC = 0x54366345, ZT_MAGIC = 0x5a544e01,
+    FPMR_MAGIC = 0x46504d52,
     SIGNAL_FRAME_MAX = 256 * 1024,
 };
 struct signal_record { uint32_t magic, size; };
@@ -32,10 +33,10 @@ struct sve_record {
     struct signal_record header;
     uint16_t vl, flags, reserved[2];
 };
-struct tpidr2_record { struct signal_record header; uint64_t value; };
+struct scalar_record { struct signal_record header; uint64_t value; };
 struct za_record { struct signal_record header; uint16_t vl, reserved[3]; };
 struct zt_record { struct signal_record header; uint16_t nregs, reserved[3]; };
-_Static_assert(sizeof(struct tpidr2_record) == RECORD_ALIGN, "arm64 TPIDR2 record");
+_Static_assert(sizeof(struct scalar_record) == RECORD_ALIGN, "arm64 scalar signal record");
 _Static_assert(sizeof(struct za_record) == RECORD_ALIGN, "arm64 ZA record header");
 _Static_assert(sizeof(struct zt_record) == RECORD_ALIGN, "arm64 ZT record header");
 struct extra_record {
@@ -77,11 +78,12 @@ uint64_t aarch64_user_minsigstksz(void)
     unsigned svl = aarch64_sme_max_vl();
     if (svl) {
         if (svl > vl) vl = svl;
-        matrix_size = sizeof(struct tpidr2_record) + sizeof(struct za_record) + (size_t)svl * svl;
+        matrix_size = sizeof(struct scalar_record) + sizeof(struct za_record) + (size_t)svl * svl;
         if (aarch64_sme_has_zt0()) matrix_size += sizeof(struct zt_record) + AARCH64_ZT0_BYTES;
     }
+    size_t fpmr_size = aarch64_user_hwcap2() & AARCH64_HWCAP2_FPMR ? sizeof(struct scalar_record) : 0;
     uint64_t extended = sizeof(struct signal_frame_data) + sizeof(struct extra_record) +
-        sizeof(struct sve_record) + aarch64_sve_aligned_size(vl) + matrix_size + 3 * RECORD_ALIGN +
+        sizeof(struct sve_record) + aarch64_sve_aligned_size(vl) + matrix_size + fpmr_size + 3 * RECORD_ALIGN +
         sizeof(struct signal_backtrace);
     return extended > 5120U ? extended : 5120U;
 }
@@ -139,11 +141,11 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         .header = {SVE_MAGIC, sizeof(sve) + (vector ? aarch64_sve_aligned_size(vl) : 0)},
         .vl = vl, .flags = sve_flags,
     };
-    struct signal_payload payload[4];
+    struct signal_payload payload[5];
     unsigned count = 0;
     if (vl || sme->vl)
         payload[count++] = (struct signal_payload){&sve.header, vector, vector ? aarch64_sve_payload_size(vl) : 0};
-    struct tpidr2_record tpidr2 = { .header = {TPIDR2_MAGIC, sizeof(tpidr2)}, .value = sme->tpidr2 };
+    struct scalar_record tpidr2 = { .header = {TPIDR2_MAGIC, sizeof(tpidr2)}, .value = sme->tpidr2 };
     size_t za_bytes = (sme->svcr & AARCH64_SVCR_ZA) ? (size_t)sme->vl * sme->vl : 0;
     struct za_record za = { .header = {ZA_MAGIC, sizeof(za) + za_bytes}, .vl = sme->vl };
     struct zt_record zt = { .header = {ZT_MAGIC, sizeof(zt) + AARCH64_ZT0_BYTES}, .nregs = 1 };
@@ -153,6 +155,8 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         if (za_bytes && aarch64_sme_has_zt0())
             payload[count++] = (struct signal_payload){&zt.header, aarch64_sme_zt_data(sme), AARCH64_ZT0_BYTES};
     }
+    struct scalar_record fpmr = { .header = {FPMR_MAGIC, sizeof(fpmr)}, .value = fpu->fpmr };
+    if (fpu->has_fpmr) payload[count++] = (struct signal_payload){&fpmr.header, NULL, 0};
     size_t frame_size = sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES;
     size_t inline_limit = frame_size - sizeof(struct extra_record) - RECORD_ALIGN;
     size_t end = fixed, extra_at = 0;
@@ -217,6 +221,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         if (sme->svcr & AARCH64_SVCR_SM) {
             memset(fpu->image->vector, 0, sizeof(fpu->image->vector));
             fpu->image->fpsr = 0x0800009f; /* Linux handler entry from streaming mode */
+            fpu->fpmr = 0;
         }
         sme->svcr = 0;
         sme->tpidr2 = 0;
@@ -262,18 +267,21 @@ void aarch64_signal_prepare_return(struct kernel_task *task, struct arch_trap_fr
 
 struct signal_location { uint64_t address; size_t size; };
 
+static uint64_t read_scalar_record(struct kernel_mm *mm, const struct signal_location *at, unsigned magic)
+{
+    struct scalar_record record;
+    if (at->size != sizeof(record)) bad_signal_frame();
+    read_frame(mm, at->address, &record, sizeof(record));
+    if (record.header.magic != magic || record.header.size != at->size) bad_signal_frame();
+    return record.value;
+}
+
 static void restore_sme_context(struct kernel_task *task, struct kernel_mm *mm,
                                 const struct signal_location *tp, const struct signal_location *za_at,
                                 const struct signal_location *zt_at)
 {
     struct aarch64_sme_state *sme = &task->fpu.sme;
-    if (tp->address) {
-        struct tpidr2_record tpidr2;
-        if (tp->size != sizeof(tpidr2)) bad_signal_frame();
-        read_frame(mm, tp->address, &tpidr2, sizeof(tpidr2));
-        if (tpidr2.header.magic != TPIDR2_MAGIC || tpidr2.header.size != tp->size) bad_signal_frame();
-        sme->tpidr2 = tpidr2.value;
-    }
+    if (tp->address) sme->tpidr2 = read_scalar_record(mm, tp, TPIDR2_MAGIC);
     if (za_at->address) {
         struct za_record za;
         read_frame(mm, za_at->address, &za, sizeof(za));
@@ -318,7 +326,7 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
     size_t sve_size = 0;
     struct arch_fpu_state *fpu = &task->fpu;
     unsigned sme_vl = fpu->sme.vl;
-    struct signal_location tp = {0}, za = {0}, zt = {0};
+    struct signal_location tp = {0}, za = {0}, zt = {0}, fpmr = {0};
     uint64_t base = sp + sizeof(prefix);
     size_t limit = SIGNAL_RECORD_BYTES;
     unsigned offset = 0;
@@ -344,7 +352,9 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
             za = (struct signal_location){base + offset, record.size};
         else if (record.magic == ZT_MAGIC && !zt.address && sme_vl && aarch64_sme_has_zt0())
             zt = (struct signal_location){base + offset, record.size};
-        else if (record.magic == EXTRA_MAGIC && !extended && (fpu->sve_vl || sme_vl) &&
+        else if (record.magic == FPMR_MAGIC && !fpmr.address && fpu->has_fpmr)
+            fpmr = (struct signal_location){base + offset, record.size};
+        else if (record.magic == EXTRA_MAGIC && !extended && (fpu->sve_vl || sme_vl || fpu->has_fpmr) &&
                    record.size == sizeof(struct extra_record) && limit - offset - record.size >= RECORD_ALIGN) {
             struct extra_record extra;
             struct signal_record end;
@@ -353,7 +363,8 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
             uint64_t next = base + offset + record.size + RECORD_ALIGN;
             uint64_t next_address = kernel_user_access_address(next);
             size_t extra_limit = sme_vl ? SIGNAL_FRAME_MAX - (next - sp) :
-                sizeof(struct sve_record) + aarch64_sve_aligned_size(fpu->sve_vl) + RECORD_ALIGN;
+                sizeof(struct sve_record) + aarch64_sve_aligned_size(fpu->sve_vl) + RECORD_ALIGN +
+                (fpu->has_fpmr ? sizeof(struct scalar_record) : 0);
             if (extra.header.magic != EXTRA_MAGIC || extra.header.size != record.size || end.magic || end.size ||
                 extra.datap != next || (extra.size & 15U) || extra.size < RECORD_ALIGN || extra.size > extra_limit ||
                 next_address >= ARCH_MMU_USER_LIMIT || extra.size > ARCH_MMU_USER_LIMIT - next_address) bad_signal_frame();
@@ -366,8 +377,9 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         offset += record.size;
     }
     if (!fp_found) bad_signal_frame();
-    /* With either record omitted, Linux preserves the handler's register. */
-    if (sme_vl && (!tp.address || !za.address)) aarch64_task_fp_save(fpu);
+    /* Optional records that the handler omits retain their live values. */
+    if ((sme_vl && (!tp.address || !za.address)) || (fpu->has_fpmr && !fpmr.address))
+        aarch64_task_fp_save(fpu);
     fpu->signal_restore_pending = 1;
     aarch64_user_forget_fpsimd(fpu->image);
     void *vector = NULL;
@@ -396,6 +408,7 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         restore_sme_context(task, mm, &tp, &za, &zt);
         fpu->sme.svcr = (fpu->sme.svcr & AARCH64_SVCR_ZA) | (streaming ? AARCH64_SVCR_SM : 0);
     }
+    if (fpmr.address) fpu->fpmr = read_scalar_record(mm, &fpmr, FPMR_MAGIC);
     if (kernel_signal_update_blocked(task, LINUX_SIG_SETMASK, &prefix.mask[0], NULL))
         bad_signal_frame();
     /* The nested handler can return while the previous handler is still on-stack. */

@@ -3102,6 +3102,13 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         {AARCH64_HWCAP2_SME_I16I32, " smei16i32", 1}, {AARCH64_HWCAP2_SME_BI32I32, " smebi32i32", 1},
         {AARCH64_HWCAP2_SME_B16B16, " smeb16b16", 1}, {AARCH64_HWCAP2_SME_F16F16, " smef16f16", 1},
         {AARCH64_HWCAP2_SME_LUTV2, " smelutv2", 1},
+        {AARCH64_HWCAP_F8MM8, " f8mm8", 0}, {AARCH64_HWCAP_F8MM4, " f8mm4", 0},
+        {AARCH64_HWCAP2_FPMR, " fpmr", 1}, {AARCH64_HWCAP2_F8CVT, " f8cvt", 1},
+        {AARCH64_HWCAP2_F8FMA, " f8fma", 1}, {AARCH64_HWCAP2_F8DP4, " f8dp4", 1},
+        {AARCH64_HWCAP2_F8DP2, " f8dp2", 1}, {AARCH64_HWCAP2_F8E4M3, " f8e4m3", 1},
+        {AARCH64_HWCAP2_F8E5M2, " f8e5m2", 1}, {AARCH64_HWCAP2_SME_F8F16, " smef8f16", 1},
+        {AARCH64_HWCAP2_SME_F8F32, " smef8f32", 1}, {AARCH64_HWCAP2_SME_SF8FMA, " smesf8fma", 1},
+        {AARCH64_HWCAP2_SME_SF8DP4, " smesf8dp4", 1}, {AARCH64_HWCAP2_SME_SF8DP2, " smesf8dp2", 1},
     };
     static const char feature_label[] = "Features\t:";
     static const char architecture[] = "\nCPU architecture: 8\n";

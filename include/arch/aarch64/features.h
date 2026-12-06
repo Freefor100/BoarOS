@@ -19,7 +19,10 @@ enum {
     AARCH64_HWCAP_PACG = 1U << 31,
 };
 
-/* Linux AArch64 AT_HWCAP2 bits supported by the non-streaming SVE context. */
+#define AARCH64_HWCAP_F8MM8       (UINT64_C(1) << 35)
+#define AARCH64_HWCAP_F8MM4       (UINT64_C(1) << 36)
+
+/* Linux AArch64 AT_HWCAP2 feature bits. */
 #define AARCH64_HWCAP2_SVE2       (UINT64_C(1) << 1)
 #define AARCH64_HWCAP2_SVEAES     (UINT64_C(1) << 2)
 #define AARCH64_HWCAP2_SVEPMULL   (UINT64_C(1) << 3)
@@ -49,7 +52,21 @@ enum {
 #define AARCH64_HWCAP2_SME_B16B16 (UINT64_C(1) << 41)
 #define AARCH64_HWCAP2_SME_F16F16 (UINT64_C(1) << 42)
 #define AARCH64_HWCAP2_SVE_B16B16 (UINT64_C(1) << 45)
+#define AARCH64_HWCAP2_FPMR       (UINT64_C(1) << 48)
+#define AARCH64_HWCAP2_F8CVT      (UINT64_C(1) << 51)
+#define AARCH64_HWCAP2_F8FMA      (UINT64_C(1) << 52)
+#define AARCH64_HWCAP2_F8DP4     (UINT64_C(1) << 53)
+#define AARCH64_HWCAP2_F8DP2     (UINT64_C(1) << 54)
+#define AARCH64_HWCAP2_F8E4M3    (UINT64_C(1) << 55)
+#define AARCH64_HWCAP2_F8E5M2    (UINT64_C(1) << 56)
 #define AARCH64_HWCAP2_SME_LUTV2  (UINT64_C(1) << 57)
+#define AARCH64_HWCAP2_SME_F8F16  (UINT64_C(1) << 58)
+#define AARCH64_HWCAP2_SME_F8F32  (UINT64_C(1) << 59)
+#define AARCH64_HWCAP2_SME_SF8FMA (UINT64_C(1) << 60)
+#define AARCH64_HWCAP2_SME_SF8DP4 (UINT64_C(1) << 61)
+#define AARCH64_HWCAP2_SME_SF8DP2 (UINT64_C(1) << 62)
+
+#define AARCH64_SCTLR_ENFPM      (UINT64_C(1) << 34)
 
 void aarch64_enable_user_features(void);
 uint64_t aarch64_user_hwcap(void);

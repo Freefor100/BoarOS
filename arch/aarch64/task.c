@@ -1,4 +1,5 @@
 #include <arch/task.h>
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
@@ -86,6 +87,8 @@ enum arch_context_status arch_context_init_user(struct arch_switch_context *cont
 void aarch64_task_fp_save(struct arch_fpu_state *fpu)
 {
     if (!fpu || !fpu->image || kernel_cpu_current()->fpsimd_owner != fpu->image) return;
+    if (fpu->has_fpmr)
+        __asm__ volatile("mrs %0, S3_3_C4_C4_2" : "=r"(fpu->fpmr));
     if (fpu->sme.vl && aarch64_sme_save(fpu)) return;
     if (fpu->sve_live) aarch64_sve_save(fpu);
     else aarch64_fpsimd_save(fpu->image);
@@ -106,6 +109,16 @@ void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *nex
         if (next->sve_live) aarch64_sve_restore(next);
         else if (next->image) aarch64_fpsimd_restore(next->image);
     }
+    /* A change of streaming mode resets FPMR in hardware. */
+    if (next->has_fpmr) {
+        if (!cpu->fpmr_user_access) {
+            uint64_t sctlr;
+            __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+            __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(sctlr | AARCH64_SCTLR_ENFPM) : "memory");
+            cpu->fpmr_user_access = 1;
+        }
+        __asm__ volatile("msr S3_3_C4_C4_2, %0" :: "r"(next->fpmr) : "memory");
+    }
     if (cpu->sve_user_access != next->sve_live) aarch64_sve_set_access(next->sve_live);
     cpu->fpsimd_owner = next->image;
 }
@@ -123,6 +136,8 @@ void arch_process_prepare_initial(struct kernel_task *task, uintptr_t entry, uin
         .task = (uintptr_t)task,
     };
     task->fpu.image = &frame->fpsimd;
+    task->fpu.fpmr = 0;
+    task->fpu.has_fpmr = (aarch64_user_hwcap2() & AARCH64_HWCAP2_FPMR) != 0;
     task->arch.tagged_addr_ctrl = 0;
     task->arch.mte_async_fault = 0;
     aarch64_sve_init(&task->fpu);
@@ -156,8 +171,10 @@ enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *chil
         KERNEL_IRQ_SCOPE(irq);
         aarch64_task_fp_save(&parent->fpu);
         *frame = *original;
+        child->fpu.fpmr = parent->fpu.fpmr;
     }
     child->fpu.image = &frame->fpsimd;
+    child->fpu.has_fpmr = parent->fpu.has_fpmr;
     child->fpu.sve_vl = parent->fpu.sve_vl;
     child->fpu.sve_onexec = parent->fpu.sve_onexec;
     child->fpu.sve_inherit = parent->fpu.sve_inherit;

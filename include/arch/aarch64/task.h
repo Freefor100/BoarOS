@@ -14,13 +14,15 @@
 #define ARCH_TRAP_FRAME_SIZE 832
 #define ARCH_DIRECT_MAP_STATUS_OK 0
 #define AARCH64_NT_ARM_TLS 0x401
+#define AARCH64_NT_ARM_FPMR 0x40e
 
 struct aarch64_sve_buffer;
 struct arch_fpu_state {
     struct aarch64_fpsimd_state *image;
     struct aarch64_sve_buffer *sve;
+    uint64_t fpmr;
     uint16_t sve_vl, sve_onexec;
-    uint8_t sve_live, sve_inherit, signal_restore_pending;
+    uint8_t sve_live, sve_inherit, signal_restore_pending, has_fpmr;
     struct aarch64_sme_state sme;
 };
 
