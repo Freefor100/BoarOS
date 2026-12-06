@@ -15,6 +15,8 @@ AARCH64_SMP_TEST ?= 0
 QEMU_AARCH64 ?= qemu-system-aarch64
 AARCH64_CPU ?= cortex-a57
 AARCH64_GIC_VERSION ?= 2
+AARCH64_MTE ?= off
+AARCH64_MACHINE = virt,gic-version=$(AARCH64_GIC_VERSION),mte=$(AARCH64_MTE)
 
 AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 \
     -DBOAROS_MAX_CPUS=$(AARCH64_CPUS) -DBOAROS_USER_SMP=$(AARCH64_USER_SMP)
@@ -146,7 +148,7 @@ $(AARCH64_BUILD)/Image: $(AARCH64_BUILD)/kernel.elf
 kernel-aarch64: $(AARCH64_BUILD)/Image
 
 run-aarch64: $(AARCH64_BUILD)/Image
-	$(QEMU_AARCH64) -machine virt,gic-version=$(AARCH64_GIC_VERSION) -cpu "$(AARCH64_CPU)" -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
+	$(QEMU_AARCH64) -machine "$(AARCH64_MACHINE)" -cpu "$(AARCH64_CPU)" -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
 	    -kernel $< -nographic -no-reboot -nic none
 
 -include $(AARCH64_OBJECTS:.o=.d)

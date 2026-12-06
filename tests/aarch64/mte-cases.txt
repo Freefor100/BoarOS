@@ -2,6 +2,7 @@ mte.capability
 mte.tag-generation-ignore
 mte.sync-fault-and-override
 mte.async-fault-and-combined-mode
+mte.preferred-mode-and-asymmetric-faults
 mte.sync-native-user-copy
 mte.sticky-mapping-cow-and-refault
 mte.backing-and-shared-tags

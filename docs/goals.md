@@ -44,7 +44,7 @@ VirtIO 驱动配置队列和配置变化向量后读回确认，设备复位后�
 内核的代码、数据和设备使用转换表基址寄存器 1（Translation Table Base Register 1，`TTBR1_EL1`）选择的页表。每个用户地址空间独立使用转换表基址寄存器 0（Translation Table Base Register 0，`TTBR0_EL1`）。用户页表覆盖 39 位低地址范围，以 4 KiB 为一页并按需创建各级页表。切换用户页表时保留内核的全局地址转换。内核栈窗口为每个 16 KiB 栈保留一个未映射的 4 KiB 保护页。栈拆除后先失效窗口的地址转换，再由调用者归还物理页。
 
 - `make kernel-aarch64` 用 `aarch64-linux-gnu-gcc` 生成 `build/aarch64/Image`。可用 `AARCH64_CROSS_COMPILE` 指定工具链前缀。
-- `make run-aarch64` 无盘启动并输出串口日志。`make shell-aarch64` 挂载 `build/rootfs/aarch64.img`，接入 VirtIO 网卡和随机数设备，通过串口进入 BusyBox 命令行。首次构建根盘时从 Alpine 下载固定版本的静态 BusyBox 并校验摘要。
+- `make run-aarch64` 无盘启动并输出串口日志。`make shell-aarch64` 挂载 `build/rootfs/aarch64.img`，接入 VirtIO 网卡和随机数设备，通过串口进入 BusyBox 命令行。首次构建根盘时从 Alpine 下载固定版本的静态 BusyBox 并校验摘要。两项入口都可用 `AARCH64_CPU=max AARCH64_MTE=on` 启用内存标记扩展。
 - `make test-aarch64-boot` 分别检查 512 MiB 下的 EL1 入口和 1 GiB 下的 EL2 入口，包括无根盘时的启动结果。
 - `make test-aarch64-gicv3` 在 1、2、4、8 核配置上验证两种启动入口、定时和跨核调度、磁盘与网卡、关机回收及实时时钟对照。`make run-aarch64 AARCH64_GIC_VERSION=3` 和 `make shell-aarch64 AARCH64_GIC_VERSION=3` 可直接选择 GICv3，默认使用 GICv2。
 - `make test-aarch64-user` 将同一个静态可执行与可链接格式（Executable and Linkable Format，ELF）程序装入两个独立地址空间。两项任务交替进入 EL0，并在独立内核栈之间切换。程序验证高位用户栈、低地址映射复用、高半区内核隔离、系统调用陷入现场，以及浮点与单指令多数据（Single Instruction, Multiple Data，SIMD）现场。专项程序触发读缺页，测试代码装页后重试原指令。页表复制提交后，父侧写入触发写时复制，子侧仍读到复制前的值。测试还检查复制准备失败时的回收、权限撤销、解除映射后的访问和稀疏范围拆除。
@@ -75,7 +75,7 @@ AArch64 启动时在各核配置最高字节忽略（Top Byte Ignore，TBI），
 
 在支持内存标记扩展（Memory Tagging Extension，MTE）的 QEMU 配置上，页表后端为物理页分配器管理的内存配置可访问硬件分配标签的直映。分配器按物理分配记录初始化状态。首次发布带标记属性的页表项前，内核先清零该分配的所有标签。映射同一分配的别名继续使用已初始化的标签，写时复制会在发布新页表项前复制数据和标签。拆分大页时，分配器把已初始化状态传给拆出的基础页。`make test-aarch64-user` 额外使用 `max` 和 `mte=on` 验证用户态标记指令、同步标签检查故障、别名共享、写时复制、大页拆分和物理页复用。
 
-硬件可用时，应用可以通过 `AT_HWCAP2` 的 `HWCAP2_MTE` 发现能力，用 `PROT_MTE` 建立带标记的映射。线程可以选择忽略、同步或异步检查，并控制随机生成标签的取值。线程迁移时调度器在目标核恢复检查模式和生成掩码。`make test-aarch64-mte` 在单核和双核上对照 Linux，检查硬件开启和关闭、线程信号和直接用户缓冲区拷贝、匿名映射、内存文件、写时复制与重新缺页。接口范围和错误语义见[内存标记扩展](syscalls/memory.md#aarch64-内存标记扩展)。
+硬件可用时，应用可以通过 `AT_HWCAP2` 的 `HWCAP2_MTE` 发现能力，用 `PROT_MTE` 建立带标记的映射。线程可以选择忽略、同步或异步检查，并控制随机生成标签的取值。同时请求同步和异步时，调度器按执行核的偏好选取检查模式。支持第三版内存标记的处理器可选择读同步、写异步的非对称模式。`make test-aarch64-mte` 在单核和双核上分别使用硬件关闭、第二版和第三版内存标记三种配置对照 Linux，检查处理器偏好与迁核、直接用户缓冲区拷贝、匿名映射、内存文件、写时复制与重新缺页。接口范围和错误语义见[内存标记扩展](syscalls/memory.md#aarch64-内存标记扩展)。
 
 调试器可逐个读写停驻线程的分配标签，核心转储按内存段保存压缩后的标签。`make test-aarch64-mte` 同时对照跨页调试访问、目标或调试器缓冲区出错时的部分完成、私有映射写时复制、转储过滤和标签字节顺序。
 

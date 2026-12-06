@@ -225,7 +225,7 @@ _Noreturn void aarch64_scheduler_user_start(void)
             arch_fpu_switch(NULL, &task->fpu);
         aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch));
         kernel_cpu_account_user_trap_begin();
-        if (__builtin_expect(task->arch.tagged_addr_ctrl & AARCH64_PR_MTE_TCF_ASYNC, 0))
+        if (__builtin_expect(kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_ASYNC, 0))
             aarch64_mte_capture_user_fault(task);
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_traps++;

@@ -21,7 +21,7 @@ struct bpf_inode {
     const void *image;
     uint64_t attribute_key, attribute_generation;
     int (*attribute_snapshot)(uint64_t, uint64_t, struct kernel_heap *, char **, size_t *);
-    int (*attribute_store)(struct kernel_heap *, const char *, size_t);
+    int (*attribute_store)(uint64_t, uint64_t, struct kernel_heap *, const char *, size_t);
 };
 struct bpf_fs {
     struct kernel_vfs_mount mount;
@@ -305,7 +305,8 @@ static int metadata_control(struct kernel_vfs_node *node,void *context,int write
     *count=0;
     if(!write || !n->attribute_store) return -KERNEL_EINVAL;
     if(!size) return 0;
-    int error=n->attribute_store(node->instance->heap,bytes,size);
+    int error=n->attribute_store(n->attribute_key,n->attribute_generation,
+        node->instance->heap,bytes,size);
     if(!error) {
         *count=size;
         *offset+=size;

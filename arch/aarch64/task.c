@@ -54,7 +54,9 @@ uint64_t aarch64_user_buffer_tagged_address(uint64_t address)
     struct kernel_task *task = kernel_task_current();
     if (!task || (task->arch.user_mode && !(task->arch.tagged_addr_ctrl & AARCH64_PR_TAGGED_ADDR_ENABLE)))
         return address;
-    if (task->arch.user_mode && (task->arch.tagged_addr_ctrl & AARCH64_PR_MTE_TCF_MASK) == AARCH64_PR_MTE_TCF_SYNC)
+    /* The operation may migrate before accessing the buffer. A combined
+     * request may then select synchronous loads on the destination CPU. */
+    if (task->arch.user_mode && (task->arch.tagged_addr_ctrl & AARCH64_PR_MTE_TCF_SYNC))
         return address;
     return aarch64_untag_address(address);
 }

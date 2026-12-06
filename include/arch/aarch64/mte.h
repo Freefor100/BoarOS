@@ -14,8 +14,12 @@ struct kernel_task;
 #define AARCH64_PT_MEMTAG_MTE UINT32_C(0x70000002)
 
 enum { AARCH64_PTRACE_PEEKMTETAGS = 33, AARCH64_PTRACE_POKEMTETAGS = 34 };
+enum aarch64_mte_mode {
+    AARCH64_MTE_IGNORE, AARCH64_MTE_SYNC, AARCH64_MTE_ASYNC, AARCH64_MTE_ASYMM,
+};
 
 int aarch64_cpu_has_mte_storage(void);
+unsigned aarch64_user_mte_level(void);
 extern unsigned aarch64_mte_ram_enabled;
 static inline int aarch64_mte_storage_active(void)
 { return aarch64_mte_ram_enabled != 0; }
@@ -26,9 +30,11 @@ int aarch64_mte_pack_page(const void *address, uint64_t *tags);
 int aarch64_mte_ptrace(struct kernel_task *caller, struct kernel_task *target,
                       uint64_t address, uint64_t iovec, int writing);
 void aarch64_mte_initialize_user_cpu(void);
+enum aarch64_mte_mode aarch64_mte_preferred_mode(unsigned cpu);
+int aarch64_mte_set_preferred_mode(unsigned cpu, enum aarch64_mte_mode mode);
 void aarch64_mte_install_user_control(unsigned control);
 void aarch64_mte_capture_user_fault(struct kernel_task *);
-int aarch64_mte_user_access_begin(void);
+int aarch64_mte_user_access_begin(int writing);
 
 /* Callers hold live allocation owners. Preparation preserves an existing
  * tag store. A copy target has never been visible through a user leaf. */

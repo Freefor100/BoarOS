@@ -5,6 +5,7 @@
 #undef main
 #include <kernel/bpf.h>
 #include "../../fs/bpf_fs.h"
+#include "sysfs_net_fixture.h"
 static unsigned char btf_image[2*BOAROS_PAGE_SIZE+123];
 int kernel_bpf_initialize(struct kernel_heap *heap){(void)heap;return 0;}
 const void *kernel_bpf_kernel_btf(uint32_t *size){*size=sizeof(btf_image);return btf_image;}

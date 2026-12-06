@@ -12,10 +12,12 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -162,6 +164,130 @@ static void check_modes(void *mapping)
     for (unsigned retry = 0; retry < 32 && !fault; retry++) CHECK(syscall(SYS_getpid) > 0);
     CHECK(fault == SEGV_MTEAERR && signal_address == 0);
     record("async-fault-and-combined-mode", 1);
+}
+
+static const char preference0[] = "/sys/devices/system/cpu/cpu0/mte_tcf_preferred";
+static const char preference1[] = "/sys/devices/system/cpu/cpu1/mte_tcf_preferred";
+
+static void read_preference(const char *path, const char *expected)
+{
+    int fd = open(path, O_RDONLY);
+    char buffer[8] = {0};
+    CHECK(fd >= 0 && read(fd, buffer, sizeof(buffer) - 1) == (ssize_t)strlen(expected));
+    CHECK(strcmp(buffer, expected) == 0 && read(fd, buffer, 1) == 0 && close(fd) == 0);
+}
+
+static void write_preference(const char *mode, int expected_errno)
+{
+    int fd = open(preference0, O_WRONLY);
+    CHECK(fd >= 0);
+    size_t length = strlen(mode);
+    ssize_t result = write(fd, mode, length);
+    if (expected_errno) CHECK(result == -1 && errno == expected_errno);
+    else CHECK(result == (ssize_t)length);
+    CHECK(close(fd) == 0);
+}
+
+static void pin_cpu(unsigned cpu)
+{
+    cpu_set_t affinity;
+    CPU_ZERO(&affinity);
+    CPU_SET(cpu, &affinity);
+    CHECK(sched_setaffinity(0, sizeof(affinity), &affinity) == 0 && sched_getcpu() == (int)cpu);
+}
+
+static void expect_tag_fault(void *mapping, int code)
+{
+    for (unsigned retry = 0; retry < 32 && !fault; ++retry) CHECK(syscall(SYS_getpid) > 0);
+    CHECK(fault == code && signal_address == (code == SEGV_MTESERR ? (uintptr_t)mapping : 0));
+}
+
+static void check_effective_mode(void *mapping, int load_code, int store_code)
+{
+    store(tag(mapping, 6), 23);
+    fault = 0;
+    (void)load(tag(mapping, 7));
+    expect_tag_fault(mapping, load_code);
+    fault = 0;
+    store(tag(mapping, 7), 41);
+    expect_tag_fault(mapping, store_code);
+    CHECK(load(tag(mapping, 6)) == (store_code == SEGV_MTESERR ? 23U : 41U));
+    fault = 0;
+}
+
+static void check_preferred_mode(unsigned available)
+{
+    CHECK(mkdir("/sys", 0755) == 0 || errno == EEXIST);
+    CHECK(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0);
+    if (!available) {
+        CHECK(open(preference0, O_RDONLY) == -1 && errno == ENOENT);
+        CHECK(umount("/sys") == 0);
+        record("preferred-mode-and-asymmetric-faults", 0);
+        return;
+    }
+
+    uint64_t pfr1;
+    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1));
+    unsigned asymmetric = ((pfr1 >> 8) & 15U) >= 3;
+    cpu_set_t affinity;
+    CHECK(sched_getaffinity(0, sizeof(affinity), &affinity) == 0);
+    int dual = CPU_ISSET(1, &affinity);
+    pin_cpu(0);
+    read_preference(preference0, "async\n");
+    if (dual) read_preference(preference1, "async\n");
+    write_preference("sync-extra", EINVAL);
+    read_preference(preference0, "async\n");
+    write_preference("sync\n", 0);
+    read_preference(preference0, "sync\n");
+    if (dual) read_preference(preference1, "async\n");
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(setgid(65534) == 0 && setuid(65534) == 0);
+        read_preference(preference0, "sync\n");
+        CHECK(open(preference0, O_WRONLY) == -1 && errno == EACCES);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    void *mapping = anonymous(PROT_READ | PROT_WRITE | PROT_MTE, MAP_PRIVATE);
+    set_tag(mapping, 6);
+    const unsigned combined = PR_MTE_TCF_SYNC | PR_MTE_TCF_ASYNC;
+    control(combined, 0);
+    check_effective_mode(mapping, SEGV_MTESERR, SEGV_MTESERR);
+    if (dual) {
+        pin_cpu(1);
+        CHECK(prctl(PR_GET_TAGGED_ADDR_CTRL, 0UL, 0UL, 0UL, 0UL) == (PR_TAGGED_ADDR_ENABLE | combined));
+        check_effective_mode(mapping, SEGV_MTEAERR, SEGV_MTEAERR);
+        pin_cpu(0);
+        check_effective_mode(mapping, SEGV_MTESERR, SEGV_MTESERR);
+    }
+    write_preference("asymm", asymmetric ? 0 : EINVAL);
+    read_preference(preference0, asymmetric ? "asymm\n" : "sync\n");
+    if (asymmetric) {
+        if (dual) {
+            pin_cpu(1);
+            check_effective_mode(mapping, SEGV_MTEAERR, SEGV_MTEAERR);
+            pin_cpu(0);
+        } else control(combined, 0);
+        check_effective_mode(mapping, SEGV_MTESERR, SEGV_MTEAERR);
+
+        int ends[2];
+        CHECK(pipe(ends) == 0);
+        CHECK(write(ends[1], (void *)tag(mapping, 7), 1) == -1 && errno == EFAULT);
+        CHECK(write(ends[1], (void *)tag(mapping, 6), 1) == 1);
+        CHECK(read(ends[0], (void *)tag(mapping, 7), 1) == 1 && !fault);
+        CHECK(syscall(SYS_getpid) > 0 && !fault && close(ends[0]) == 0 && close(ends[1]) == 0);
+        control(PR_MTE_TCF_ASYNC, 0);
+        check_effective_mode(mapping, SEGV_MTEAERR, SEGV_MTEAERR);
+        control(PR_MTE_TCF_SYNC, 0);
+        check_effective_mode(mapping, SEGV_MTESERR, SEGV_MTESERR);
+    }
+    write_preference("async\n", 0);
+    CHECK(munmap(mapping, page) == 0 && sched_setaffinity(0, sizeof(affinity), &affinity) == 0);
+    CHECK(umount("/sys") == 0);
+    record("preferred-mode-and-asymmetric-faults", 1 + asymmetric);
 }
 
 static void check_mapping(void *mapping)
@@ -385,6 +511,7 @@ int main(int argc, char **argv)
     void *mapping = anonymous(rw | PROT_MTE, MAP_PRIVATE);
     if (available) {
         check_modes(mapping);
+        check_preferred_mode(available);
         check_native_copy(mapping);
         check_mapping(mapping);
         check_backings();
@@ -394,6 +521,7 @@ int main(int argc, char **argv)
         record("tag-generation-ignore", 0);
         record("sync-fault-and-override", 0);
         record("async-fault-and-combined-mode", 0);
+        check_preferred_mode(available);
         record("sync-native-user-copy", 0);
         record("sticky-mapping-cow-and-refault", 0);
         record("backing-and-shared-tags", 0);

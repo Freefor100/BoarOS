@@ -687,7 +687,7 @@ shell-loongarch: $(KERNEL_LA) $(ROOTFS_DIR)/loongarch64.img
 		-device virtio-blk-pci,drive=root,disable-legacy=on
 
 shell-aarch64: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
-	$(QEMU_AARCH64) -machine virt,gic-version=$(AARCH64_GIC_VERSION) -cpu "$(AARCH64_CPU)" -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
+	$(QEMU_AARCH64) -machine "$(AARCH64_MACHINE)" -cpu "$(AARCH64_CPU)" -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
 		-kernel $< -nographic -no-reboot -global virtio-mmio.force-legacy=off \
 		-drive "file=$(ROOTFS_DIR)/aarch64.img,format=raw,if=none,id=root" \
 		-device virtio-blk-device,drive=root \

@@ -18,9 +18,13 @@
 
 内存标记扩展（Memory Tagging Extension，MTE）为物理内存的每个 16 字节单元保存一个 4 位分配标签。应用可用 `getauxval(AT_HWCAP2)` 检查 `HWCAP2_MTE`。硬件可用时，应用可用 `mmap` 或 `mprotect` 的 `PROT_MTE` 在匿名映射和支持标记的内存文件映射上启用标签。首次映射时分配标签清零，共享映射共享标签，私有写时复制保留原有标签。为已有映射启用 MTE 后，后续 `mprotect` 仍会保留该属性。硬件未提供此能力时，`mmap` 忽略 `PROT_MTE`，`mprotect` 返回 `EINVAL`。
 
-`PR_SET_TAGGED_ADDR_CTRL` 接受 `PR_MTE_TCF_NONE`、`PR_MTE_TCF_SYNC` 和 `PR_MTE_TCF_ASYNC`。同步错误发送 `SIGSEGV` 和 `SEGV_MTESERR`，异步错误发送 `SIGSEGV` 和 `SEGV_MTEAERR`，后者的 `si_addr` 为零。同时请求同步与异步时，当前处理器默认选择异步。`PR_MTE_TAG_MASK` 指定 `IRG` 可以生成的标签。`fork` 和 `clone` 继承设置，`exec` 恢复默认设置。信号处理函数进入时会启用标签检查，信号返回恢复被中断时的标签检查覆盖状态。
+`PR_SET_TAGGED_ADDR_CTRL` 接受 `PR_MTE_TCF_NONE`、`PR_MTE_TCF_SYNC` 和 `PR_MTE_TCF_ASYNC`。同步错误阻止该次访问，并发送 `SIGSEGV` 和 `SEGV_MTESERR`。异步错误允许该次访问完成，稍后发送 `SIGSEGV` 和 `SEGV_MTEAERR`，其 `si_addr` 为零。支持第三版内存标记的处理器还可执行非对称检查，读错误同步交付，写错误异步交付。
 
-同步模式下，内核直接通过用户虚拟地址执行拷贝时使用指针的逻辑标签，检查失败返回 `EFAULT`。通过内核物理页借用或异步工作线程执行的拷贝仍按各自的访问路径工作。调试器和核心转储可以读取线程控制字，调试器也可恢复它。非对称检查模式及每核模式偏好控制仍待接入。
+线程同时请求同步和异步时，内核按执行核的偏好选择模式。系统文件系统（sysfs）的 `/sys/devices/system/cpu/cpu<N>/mte_tcf_preferred` 可读取该核的偏好。具有文件写权限的进程可写入 `async`、`sync` 或 `asymm`，默认值为 `async`。写入新偏好后，内核在调度线程或线程重新设置控制字时应用该偏好。硬件只支持第二版内存标记时写入 `asymm` 返回 `EINVAL`。只申请一种检查模式的线程继续使用其申请的模式。`PR_GET_TAGGED_ADDR_CTRL` 始终返回线程申请的模式位。
+
+`PR_MTE_TAG_MASK` 指定 `IRG` 可以生成的标签。`fork` 和 `clone` 继承线程设置，`exec` 恢复默认设置。信号处理函数进入时会启用标签检查，信号返回恢复被中断时的标签检查覆盖状态。
+
+内核直接通过用户虚拟地址执行需要同步检查的拷贝时，使用指针的逻辑标签，检查失败返回 `EFAULT`。同步模式检查读写，非对称模式只检查读。通过内核物理页借用或异步工作线程执行的拷贝仍按各自的访问路径工作。调试器和核心转储可以读取线程控制字，调试器也可恢复它。
 
 ### 调试器和核心转储
 

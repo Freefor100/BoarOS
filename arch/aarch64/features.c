@@ -41,6 +41,13 @@ static uint64_t sve_hwcap2(void)
 }
 #endif
 
+static unsigned user_mte_level;
+
+unsigned aarch64_user_mte_level(void)
+{
+    return __atomic_load_n(&user_mte_level, __ATOMIC_RELAXED);
+}
+
 void aarch64_enable_user_features(void)
 {
     uint64_t isar0, pfr1, midr;
@@ -75,6 +82,7 @@ void aarch64_enable_user_features(void)
 #endif
     cpu_midr[logical] = midr;
     unsigned aes = (isar0 >> 4) & 15;
+    unsigned mte_level = 0;
     uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
@@ -83,6 +91,7 @@ void aarch64_enable_user_features(void)
     if (pfr1 & 15U) caps2 |= AARCH64_HWCAP2_BTI;
     if (aarch64_mte_storage_active()) {
         aarch64_mte_initialize_user_cpu();
+        mte_level = ((pfr1 >> 8) & 15U) >= 3 ? 3 : 2;
         caps2 |= AARCH64_HWCAP2_MTE;
         pstate |= AARCH64_PSTATE_TCO;
     }
@@ -104,12 +113,17 @@ void aarch64_enable_user_features(void)
         __atomic_fetch_and(&user_hwcap, caps, __ATOMIC_RELAXED);
         __atomic_fetch_and(&user_hwcap2, caps2, __ATOMIC_RELAXED);
         __atomic_fetch_and(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
+        unsigned previous = aarch64_user_mte_level();
+        while (mte_level < previous &&
+               !__atomic_compare_exchange_n(&user_mte_level, &previous, mte_level, 1,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
         return;
     }
 #endif
     __atomic_store_n(&user_hwcap, caps, __ATOMIC_RELAXED);
     __atomic_store_n(&user_hwcap2, caps2, __ATOMIC_RELAXED);
     __atomic_store_n(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
+    __atomic_store_n(&user_mte_level, mte_level, __ATOMIC_RELAXED);
 }
 
 uint64_t aarch64_user_hwcap(void)
@@ -183,7 +197,7 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
         break;
     case 4 * 8 + 1: /* ID_AA64PFR1_EL1.BT and MTE */
         *value = (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI) != 0;
-        if (aarch64_user_hwcap2() & AARCH64_HWCAP2_MTE) *value |= UINT64_C(2) << 8;
+        *value |= (uint64_t)aarch64_user_mte_level() << 8;
         break;
     case 4 * 8 + 4: /* ID_AA64ZFR0_EL1 */
         *value = user_zfr0();

@@ -2,6 +2,7 @@
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/tagged.h>
 #include <kernel/cpu.h>
+#include <kernel/errno.h>
 #include <kernel/page.h>
 #include <kernel/task_state.h>
 
@@ -89,6 +90,22 @@ int aarch64_mte_pack_page(const void *address, uint64_t *tags)
 
 enum { GCR_RRND = 1U << 16, GCR_EXCLUDE_ALL = 0xffff };
 
+static unsigned preferred_modes[BOAROS_MAX_CPUS] = {
+    [0 ... BOAROS_MAX_CPUS-1] = AARCH64_MTE_ASYNC,
+};
+
+enum aarch64_mte_mode aarch64_mte_preferred_mode(unsigned cpu)
+{
+    return __atomic_load_n(&preferred_modes[cpu], __ATOMIC_RELAXED);
+}
+
+int aarch64_mte_set_preferred_mode(unsigned cpu, enum aarch64_mte_mode mode)
+{
+    if (mode == AARCH64_MTE_ASYMM && aarch64_user_mte_level() < 3) return -KERNEL_EINVAL;
+    __atomic_store_n(&preferred_modes[cpu], mode, __ATOMIC_RELAXED);
+    return 0;
+}
+
 void aarch64_mte_initialize_user_cpu(void)
 {
     uint64_t sctlr;
@@ -104,15 +121,19 @@ void aarch64_mte_install_user_control(unsigned control)
 {
     if (!aarch64_mte_storage_active()) return;
     struct kernel_cpu *cpu = kernel_cpu_current();
-    control &= AARCH64_PR_MTE_TCF_MASK | AARCH64_PR_MTE_TAG_MASK;
+    unsigned logical = 0;
+#if BOAROS_MAX_CPUS > 1
+    logical = cpu->logical_id;
+#endif
+    unsigned mode = (control & AARCH64_PR_MTE_TCF_MASK) >> 1;
+    if (mode == AARCH64_MTE_ASYMM) mode = aarch64_mte_preferred_mode(logical);
+    control = (control & AARCH64_PR_MTE_TAG_MASK) | (mode << 1);
     unsigned previous = cpu->mte_user_control;
     if (control == previous) return;
     if ((control ^ previous) & AARCH64_PR_MTE_TCF_MASK) {
         uint64_t sctlr;
-        /* The default CPU preference is asynchronous when both are requested. */
-        uint64_t mode = (control & AARCH64_PR_MTE_TCF_ASYNC) ? 2 : !!(control & AARCH64_PR_MTE_TCF_SYNC);
         __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-        sctlr = (sctlr & ~(UINT64_C(3) << 38)) | (mode << 38);
+        sctlr = (sctlr & ~(UINT64_C(3) << 38)) | ((uint64_t)mode << 38);
         __asm__ volatile("msr sctlr_el1, %0" :: "r"(sctlr) : "memory");
     }
     if ((control ^ previous) & AARCH64_PR_MTE_TAG_MASK) {
@@ -135,10 +156,12 @@ void aarch64_mte_capture_user_fault(struct kernel_task *task)
     task->arch.mte_async_fault = 1;
 }
 
-int aarch64_mte_user_access_begin(void)
+int aarch64_mte_user_access_begin(int writing)
 {
-    unsigned mode = kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_MASK;
-    if (mode != AARCH64_PR_MTE_TCF_SYNC) return 0;
+    unsigned mode = (kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_MASK) >> 1;
+    /* Only synchronous faults are reported by user copies. In asymmetric
+     * mode leave TCO set for stores so no kernel write can leave a user fault. */
+    if (mode != AARCH64_MTE_SYNC && (writing || mode != AARCH64_MTE_ASYMM)) return 0;
     uint64_t previous;
     __asm__ volatile(".arch_extension memtag\n\tmrs %0, tco\n\tmsr tco, #0"
         : "=r"(previous) :: "memory");

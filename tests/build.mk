@@ -1409,8 +1409,9 @@ $(AARCH64_ABI)/mte: tests/aarch64/mte.c tests/build.mk
 .PHONY: test-aarch64-mte
 test-aarch64-mte: $(AARCH64_ABI)/mte $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
-	@set -e; for mte in '' --mte; do \
-	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max $$mte \
+	@set -e; for profile in max:off max:on cortex-a710:on; do \
+	    mte=''; if [ "$${profile#*:}" = on ]; then mte=--mte; fi; \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$${profile%:*}" $$mte \
 	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
 	        --program $(AARCH64_ABI)/mte --manifest tests/aarch64/mte-cases.txt --output $(AARCH64_ABI); \
 	done

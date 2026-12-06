@@ -19,7 +19,7 @@ static inline void aarch64_restore_uaccess_tco(int restore)
 
 static inline struct aarch64_uaccess_result aarch64_checked_copy_to_user(void *out, const void *in, size_t size)
 {
-    int restore = aarch64_mte_storage_active() && aarch64_mte_user_access_begin();
+    int restore = aarch64_mte_storage_active() && aarch64_mte_user_access_begin(1);
     struct aarch64_uaccess_result result = aarch64_copy_to_user(out, in, size);
     aarch64_restore_uaccess_tco(restore);
     return result;
@@ -27,7 +27,7 @@ static inline struct aarch64_uaccess_result aarch64_checked_copy_to_user(void *o
 
 static inline struct aarch64_uaccess_result aarch64_checked_copy_from_user(void *out, const void *in, size_t size)
 {
-    int restore = aarch64_mte_storage_active() && aarch64_mte_user_access_begin();
+    int restore = aarch64_mte_storage_active() && aarch64_mte_user_access_begin(0);
     struct aarch64_uaccess_result result = aarch64_copy_from_user(out, in, size);
     aarch64_restore_uaccess_tco(restore);
     return result;
@@ -35,7 +35,7 @@ static inline struct aarch64_uaccess_result aarch64_checked_copy_from_user(void 
 
 static inline struct aarch64_uaccess_result aarch64_checked_copy_string_from_user(char *out, const char *in, size_t size)
 {
-    int restore = aarch64_mte_storage_active() && aarch64_mte_user_access_begin();
+    int restore = aarch64_mte_storage_active() && aarch64_mte_user_access_begin(0);
     struct aarch64_uaccess_result result = aarch64_copy_string_from_user(out, in, size);
     aarch64_restore_uaccess_tco(restore);
     return result;
