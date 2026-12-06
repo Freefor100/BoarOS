@@ -7,6 +7,7 @@
 #include <kernel/console.h>
 #include <kernel/cpu.h>
 #include <kernel/physical_page.h>
+#include <kernel/scheduler.h>
 #if defined(BOAROS_AARCH64_SCHED_TEST)
 int aarch64_test_scheduler(struct physical_page_allocator *, uint32_t frequency);
 #endif
@@ -148,6 +149,16 @@ void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 #ifdef BOAROS_AARCH64_ROOT
     int root_status = aarch64_virt_root_boot(&boot_info, &page_allocator, timer_frequency, entry_el);
     if (root_status) boot_fail("root boot setup", root_status);
+#if BOAROS_MAX_CPUS > 1
+    /* Like the secondary idle loop, recheck work with IRQs masked before
+     * sleeping. A notification racing with WFI leaves its IRQ pending. */
+    for (;;) {
+        uintptr_t irq = arch_interrupt_save();
+        kernel_scheduler_prepare_idle_return();
+        if (!kernel_cpu_schedule_requested(kernel_cpu_current())) arch_cpu_wait();
+        arch_interrupt_restore(irq);
+    }
+#endif
 #endif
     halt();
 }

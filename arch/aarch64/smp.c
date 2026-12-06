@@ -62,12 +62,7 @@ void kernel_cpu_flush_notifications(void)
     if (source->raw_locks) __builtin_trap();
     unsigned targets = source->outbound;
     source->outbound = 0;
-    while (targets) {
-        unsigned logical = __builtin_ctz(targets);
-        targets &= targets - 1U;
-        aarch64_virt_send_ipi(logical, AARCH64_SGI_SCHEDULER);
-        source->ipi_sent++;
-    }
+    if (targets) source->ipi_sent += aarch64_virt_send_ipis(targets, AARCH64_SGI_SCHEDULER);
 }
 
 void kernel_cpu_notify(struct kernel_cpu *target, unsigned events)
@@ -112,16 +107,17 @@ static void sync_contexts(uint32_t targets, unsigned pmu)
         if (cpu->raw_locks || __atomic_load_n(pending, __ATOMIC_RELAXED)) __builtin_trap();
         instruction_sync[self].pmu = pmu;
         __atomic_store_n(pending, targets, __ATOMIC_RELAXED);
-        while (targets) {
-            unsigned target = __builtin_ctz(targets);
-            targets &= targets - 1U;
+        unsigned remaining = targets;
+        while (remaining) {
+            unsigned target = __builtin_ctz(remaining);
+            remaining &= remaining - 1U;
             if (!cpus[target] || !kernel_cpu_online(cpus[target])) __builtin_trap();
             __atomic_fetch_or(&instruction_sync[target].incoming, 1U << self, __ATOMIC_RELEASE);
-            /* The sender waits synchronously. Do not defer this SGI in a
-             * scheduler notification batch. */
-            aarch64_virt_send_ipi(target, AARCH64_SGI_CONTEXT_SYNC);
             cpu->rfence_requests++;
         }
+        /* The sender waits synchronously. Do not defer this SGI in a
+         * scheduler notification batch. */
+        aarch64_virt_send_ipis(targets, AARCH64_SGI_CONTEXT_SYNC);
         uint64_t deadline = arch_time_read() + (uint64_t)frequency * 5;
         while (__atomic_load_n(pending, __ATOMIC_ACQUIRE)) {
             /* Service peer requests even with IRQs masked for this wait. */

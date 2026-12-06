@@ -340,19 +340,46 @@ unsigned aarch64_virt_local_timer_interrupts(void)
     return __atomic_load_n(&local_interrupts()->timer_interrupts, __ATOMIC_RELAXED);
 }
 
-void aarch64_virt_send_ipi(unsigned logical, enum aarch64_virt_sgi sgi)
+unsigned aarch64_virt_send_ipis(unsigned targets, enum aarch64_virt_sgi sgi)
 {
+    unsigned sent = 0;
     /* Shared events must be visible before the GIC delivers the notification. */
     __asm__ volatile("dsb ishst" ::: "memory");
     if (gic->version == 3) {
-        uint64_t target = local_irqs[logical].sgi_target;
-        if (!target) __builtin_trap();
-        __asm__ volatile("msr icc_sgi1r_el1, %0\n\tisb" :: "r"(target | ((uint64_t)sgi << 24)) : "memory");
+        const uint64_t affinity_mask = ~UINT64_C(0xffff);
+        while (targets) {
+            uint64_t target = local_irqs[__builtin_ctz(targets)].sgi_target;
+            if (!target) __builtin_trap();
+            targets &= targets - 1U;
+            sent++;
+            /* Target-list bits can be combined only within the same
+             * affinity and range-selector group. */
+            unsigned remaining = targets;
+            while (remaining) {
+                const unsigned logical = __builtin_ctz(remaining);
+                uint64_t next = local_irqs[logical].sgi_target;
+                if (!next) __builtin_trap();
+                remaining &= remaining - 1U;
+                if ((target & affinity_mask) != (next & affinity_mask)) continue;
+                target |= next;
+                targets &= ~(1U << logical);
+                sent++;
+            }
+            __asm__ volatile("msr icc_sgi1r_el1, %0" :: "r"(target | ((uint64_t)sgi << 24)) : "memory");
+        }
+        __asm__ volatile("isb" ::: "memory");
     } else {
-        uint8_t target = local_irqs[logical].target;
-        if (!target || (target & (target - 1U))) __builtin_trap();
-        distributor[GICD_SGI / 4] = ((uint32_t)target << 16) | sgi;
+        uint32_t target_list = 0;
+        while (targets) {
+            uint8_t target = local_irqs[__builtin_ctz(targets)].target;
+            if (!target || (target & (target - 1U))) __builtin_trap();
+            targets &= targets - 1U;
+            target_list |= target;
+            sent++;
+        }
+        distributor[GICD_SGI / 4] = (target_list << 16) | sgi;
     }
+    return sent;
 }
 #endif
 

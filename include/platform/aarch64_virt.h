@@ -26,7 +26,7 @@ int aarch64_virt_local_irq_init(void);
 void aarch64_virt_local_irq_stop(void);
 unsigned aarch64_virt_local_timer_interrupts(void);
 enum aarch64_virt_sgi { AARCH64_SGI_SCHEDULER = 1, AARCH64_SGI_CONTEXT_SYNC = 2 };
-void aarch64_virt_send_ipi(unsigned logical, enum aarch64_virt_sgi);
+unsigned aarch64_virt_send_ipis(unsigned targets, enum aarch64_virt_sgi);
 #endif
 void aarch64_virt_handle_irq(const struct arch_trap_frame *user_frame, uint64_t pc);
 volatile uint32_t *aarch64_virt_redistributor(unsigned logical);
