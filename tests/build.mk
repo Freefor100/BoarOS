@@ -890,6 +890,18 @@ test-stack-usage:
 	python3 tests/tools/stack-usage.py build/stack-usage $$(build/stack-usage/stack-budget) >build/stack-usage/report.log
 	cat build/stack-usage/report.log
 
+.PHONY: test-stack-usage-aarch64
+test-stack-usage-aarch64:
+	mkdir -p build/aarch64-stack-usage
+	$(MAKE) -B AARCH64_CPUS=8 AARCH64_USER_SMP=1 AARCH64_BUILD=build/aarch64-stack-usage \
+	    kernel-aarch64 >build/aarch64-stack-usage/build.log 2>&1
+	$(HOSTCC) -Iinclude $(filter -DBOAROS_ARCH_AARCH64=% -DBOAROS_PAGE_SHIFT=%,$(AARCH64_CPPFLAGS)) \
+	    -std=c11 -Wall -Wextra -Werror \
+	    tests/tools/stack-budget.c -o build/aarch64-stack-usage/stack-budget
+	python3 -B tests/tools/stack-usage.py build/aarch64-stack-usage \
+	    $$(build/aarch64-stack-usage/stack-budget) >build/aarch64-stack-usage/report.log
+	cat build/aarch64-stack-usage/report.log
+
 .PHONY: inventory-userland-riscv test-program-inventory-host
 test-program-inventory-host:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/userland/inventory -p 'test_*.py'

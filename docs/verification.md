@@ -92,6 +92,7 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 | **宿主并发与故障注入** | `make test-sync-host` / `make test-wait-host` / `make test-mm-pin-host` / `make test-ext4-backend-parallel-host` / `make test-bpf-host` | 锁序与并发交错、页固定借用、多核目录并行、eBPF 校验与 BTF 解析 |
 | **双架构基础与驱动** | `make test-riscv` / `make test-loongarch` | RISC-V 64 与 LoongArch 64 核心子系统与驱动回归 |
 | **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` / `make test-user-smp-composition-aarch64` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
+| **内核栈帧预算** | `make test-stack-usage` / `make test-stack-usage-la` / `make test-stack-usage-aarch64` | 核对编译器生成的单函数栈占用。AArch64 检查 8 核生产内核，按实际内核栈、异常帧和保留空间计算预算 |
 | **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界 |
 | **真实程序与离线编译** | `make test-offline-c-riscv` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序矩阵 |
 
