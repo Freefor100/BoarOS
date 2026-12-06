@@ -229,6 +229,7 @@ static void pipe_notify(struct kernel_pipe *pipe,int readers,int writers)
 
 static void pipe_async(struct kernel_pipe *pipe,unsigned reason)
 {
+    if (!kernel_wait_queue_registrations(&pipe->async_events)) return;
     struct kernel_wait_cursor cursor={0};
     /* The caller owns the pipe through producer completion. The queue lock
      * captures subscriber borrows; no endpoint fields enter the event. */
@@ -844,6 +845,17 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
                 uint64_t rest=count-total;
                 chunk=merging ? remainder : rest<BOAROS_PAGE_SIZE ? (size_t)rest : BOAROS_PAGE_SIZE;
                 if (merging) pipe->merge_slot=slot;
+                else if (!pipe->buffers[slot].page) {
+                    uint64_t physical;
+                    if (physical_page_pipe_try_reuse(pipe->allocator,&physical)) {
+                        void *page;
+                        if (physical_page_map_owned(pipe->allocator,physical,&page)) __builtin_trap();
+                        /* The vacant slot keeps the page alive until the
+                         * copy publishes data or returns it on a fault. */
+                        pipe->buffers[slot].page=page;
+                        pipe->buffers[slot].order=0;
+                    }
+                }
             }
         }
         if (wait) {
@@ -861,7 +873,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
         }
         if (!pipe->buffers[slot].page) {
             uint64_t physical;void *page;
-            enum physical_page_status allocated=physical_page_pipe_allocate(pipe->allocator,&physical);
+            enum physical_page_status allocated=physical_page_allocate(pipe->allocator,&physical);
             if (allocated==PHYSICAL_PAGE_STATUS_EMPTY) {
                 result->bytes=total?(int64_t)total:-KERNEL_ENOMEM;
                 kernel_lock_scope_release(&copy);arch_interrupt_restore(irq);

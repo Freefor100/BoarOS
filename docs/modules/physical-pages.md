@@ -83,7 +83,7 @@ $$
 | **批量分配与批量引用**（`allocate_batch` / `acquire_batch` / `release_batch` / `release_order_batch`） | 单次分配器锁内最多处理 **16 项**（`PHYSICAL_PAGE_ALLOCATION_BATCH_MAX` / `PHYSICAL_PAGE_REFERENCE_BATCH_MAX`）。`allocate_batch` 自动将合适的大块拆成独立 0 阶页，不要求整批物理连续；`release_order_batch` 供虚拟内存退休批次在跨核 TLB 失效后一次归还混合阶数的页帧与页表 |
 | **共享引用与写时复制借用**（`acquire` / `acquire_order` / `cow_borrow` / `cow_borrow_order`） | 32 位引用计数保护共享页（页缓存、写时复制、用户页固定借用）。`cow_borrow` 在同一次持锁内返回原引用数，仅当原引用数大于 1 时原子递增临时借用引用；引用数为 1 时直接原地恢复写权限，避免两次取锁。高阶整块引用仅维护块头计数，不触碰尾页元数据 |
 | **自动发现阶数释放**（`release_allocation`） | 供内核堆释放大对象使用：在单次持锁和完整祖先树验证中直接发现块阶并完成释放，免去“先查阶再释放”的二次寻址 |
-| **零锁开销管道备用页池**（`pipe_allocate` / `pipe_release` / `pipe_drain`） | `pipe_spares[2]` 是两个无锁原子槽位，专门缓存已读空且独占的 0 阶管道页帧（最低位 `bit 0` 用于区分物理地址 0 与空槽），减少高频管道读写对全局伙伴锁的争用；伙伴池耗尽或管道关闭时自动清空归还 |
+| **管道备用页池**（`physical_page_pipe_try_reuse`、`physical_page_pipe_release`、`physical_page_pipe_drain`） | `pipe_spares[2]` 缓存已读空且独占的 0 阶管道页。写入方预留管道缓冲槽时，可通过原子操作取得备用页的引用，未命中时在释放管道元数据锁后走普通分配。伙伴分配遇到内存压力或管道关闭时会归还备用页。最低位用于区分物理地址 0 和空槽。 |
 | **地址解析快慢路径**（`resolve` / `map_owned`） | `resolve` 在锁内校验页帧确实处于已分配权威块后再映射指针；`map_owned` 供已明确持有页引用或页表所有权的内部热路径直接调用绑定的映射函数，省去重复取锁 |
 
 增取或查询引用时，分配器依据启动时确定的可用物理范围定位每页元数据，并检查块头、阶数及引用计数。批内相邻请求落在同一物理范围时复用该范围，即使所请求的页分属多个伙伴树根。最后一次释放按原伙伴树查找并合并空闲块。

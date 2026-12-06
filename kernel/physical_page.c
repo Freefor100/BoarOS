@@ -1974,16 +1974,16 @@ static __attribute__((noinline)) unsigned reclaim_pipe_spares_locked(
     return released;
 }
 
-enum physical_page_status physical_page_pipe_allocate(struct physical_page_allocator *a,uint64_t *address)
+int physical_page_pipe_try_reuse(struct physical_page_allocator *a,uint64_t *address)
 {
     for (unsigned i=0;i<2;i++) {
         uint64_t entry=take_pipe_spare(&a->pipe_spares[i]);
         if (entry) {
             *address=entry&~UINT64_C(1);
-            return PHYSICAL_PAGE_STATUS_OK;
+            return 1;
         }
     }
-    return physical_page_allocate(a,address);
+    return 0;
 }
 
 void physical_page_pipe_release(struct physical_page_allocator *a,uint64_t address)
