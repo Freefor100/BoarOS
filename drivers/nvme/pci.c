@@ -1,5 +1,6 @@
 #include <kernel/nvme.h>
 #include <arch/bus.h>
+#include <arch/platform_io.h>
 #include <arch/timer.h>
 #include <kernel/block.h>
 #include <kernel/cpu.h>
@@ -29,6 +30,7 @@ enum {
     NVME_FEATURE_QUEUES = 7, NVME_QUEUE_CONTIGUOUS = 1, NVME_CQ_INTERRUPT_ENABLE = 2,
     NVM_FLUSH = 0, NVM_WRITE = 1, NVM_READ = 2, NVM_COMPARE = 5,
     NVME_PAGE = 4096, NVME_DEPTH = 32, NVME_PRP_LIST = 256, NVME_BATCH = 8,
+    NVME_POLL_US = 64, NVME_CQ_HEAD_BATCH = 8,
     NVME_MAX_BYTES = 128 * 1024, NVME_MAX_NAMESPACES = 64,
     NVME_BLOCK_MAJOR = 259, NVME_COMMAND_MAJOR = 240,
 };
@@ -85,7 +87,8 @@ struct nvme_queue {
     struct kernel_wait_queue available;
     struct nvme_slot slots[NVME_DEPTH];
     uint32_t free_slots;
-    unsigned id, head, tail, depth, phase, in_use;
+    uint32_t completion_epoch;
+    unsigned id, head, notified_head, tail, depth, phase, in_use;
 };
 
 struct nvme_namespace;
@@ -250,7 +253,18 @@ static bool collect(struct nvme_controller *c, struct nvme_queue *q)
         }
         wake(&slot->done);
     } while (q->head != old_head);
-    if (q->head != old_head) doorbell(c, q, true);
+    if (q->head != old_head) {
+        unsigned pending = (q->head + q->depth - q->notified_head) % q->depth;
+        /* MSI-X completion queues can return several entries in one write.
+         * Advertise credits before a busy queue can fill, and clear INTx
+         * promptly because the completion head also acknowledges its level. */
+        if (!c->msix.count || !q->id || pending >= NVME_CQ_HEAD_BATCH ||
+            pending >= q->depth - 1 || q->in_use >= q->depth - 1) {
+            doorbell(c, q, true);
+            q->notified_head = q->head;
+        }
+        __atomic_add_fetch(&q->completion_epoch, 1, __ATOMIC_RELEASE);
+    }
     return true;
 }
 
@@ -359,11 +373,19 @@ static void reset_timed_out_controller(struct nvme_controller *c)
     fail_requests(c, error ? NVME_DEAD : NVME_STOPPED);
 }
 
+static bool can_wait_for_interrupt(const struct nvme_queue *q)
+{
+    /* Admin commands run during controller startup, before interrupts
+     * and scheduling can service a blocked owner. */
+    return q->id && q->controller->irq && kernel_scheduler_can_sleep() &&
+           !arch_external_interrupt_active();
+}
+
 static int wait_progress(struct nvme_queue *q, struct kernel_wait_queue *queue,
-    uint64_t until, kernel_irq_lock_guard *guard)
+    uint64_t until, bool interrupt_wait, kernel_irq_lock_guard *guard)
 {
     if ((int64_t)(arch_time_read_ordered() - until) >= 0) return -KERNEL_ETIMEDOUT;
-    if (kernel_scheduler_can_sleep() && q->controller->irq) {
+    if (interrupt_wait) {
         struct kernel_wait_token token;
         enum kernel_wait_wake_reason reason;
         if (kernel_wait_prepare(queue, until, KERNEL_WAIT_BLOCK_IO, &token)) __builtin_trap();
@@ -380,6 +402,9 @@ static int wait_progress(struct nvme_queue *q, struct kernel_wait_queue *queue,
 static int reserve_slots(struct nvme_queue *q, uint64_t until,
     unsigned *cids, unsigned wanted)
 {
+    /* The queue lock disables preemption. Check the caller before taking it;
+     * register under the lock so a completion cannot miss the waiter. */
+    bool interrupt_wait = can_wait_for_interrupt(q);
     KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
     while (controller_state(q->controller) == NVME_READY) {
         unsigned count = 0;
@@ -395,7 +420,7 @@ static int reserve_slots(struct nvme_queue *q, uint64_t until,
             cids[count++] = index;
         }
         if (count) return (int)count;
-        int error = wait_progress(q, &q->available, until, &guard);
+        int error = wait_progress(q, &q->available, until, interrupt_wait, &guard);
         if (error) return error;
     }
     return -KERNEL_EIO;
@@ -450,18 +475,46 @@ static void enqueue_locked(struct nvme_queue *q, struct nvme_command *command, u
     slot->state = SLOT_SUBMITTED;
 }
 
+static void poll_completion(struct nvme_queue *q, uint64_t until, kernel_irq_lock_guard *guard)
+{
+    volatile const struct nvme_completion *entries = q->completion.data;
+    volatile const struct nvme_completion *entry = &entries[q->head];
+    unsigned phase = q->phase;
+    unsigned epoch = __atomic_load_n(&q->completion_epoch, __ATOMIC_RELAXED);
+
+    /* The submitting slot keeps the ring alive. Peek only for progress
+     * while IRQs can collect it; the locked collector validates entries. */
+    kernel_irq_lock_release(guard);
+    while ((entry->status & 1U) != phase &&
+           __atomic_load_n(&q->completion_epoch, __ATOMIC_ACQUIRE) == epoch &&
+           controller_state(q->controller) == NVME_READY &&
+           (int64_t)(arch_time_read_ordered() - until) < 0) {}
+    kernel_irq_lock_acquire(&q->lock, guard);
+}
+
 static int wait_slot_locked(struct nvme_controller *c, struct nvme_queue *q,
-    unsigned cid, uint64_t until, uint64_t *result, kernel_irq_lock_guard *guard)
+    unsigned cid, uint64_t until, uint64_t *result, bool interrupt_wait, kernel_irq_lock_guard *guard)
 {
     struct nvme_slot *slot = &q->slots[cid];
+    uint64_t poll_until = until;
+    if (interrupt_wait) {
+        uint64_t short_limit = arch_time_read_ordered() +
+            ((uint64_t)c->timebase * NVME_POLL_US + 999999) / 1000000;
+        if ((int64_t)(short_limit - until) < 0) poll_until = short_limit;
+    }
     for (;;) {
+        if (slot->state == SLOT_COMPLETED) break;
         if (controller_state(c) == NVME_READY && !collect(c, q) && claim_reset(c)) {
             kernel_irq_lock_release(guard);
             fail_bad_completion(c);
             kernel_irq_lock_acquire(&q->lock, guard);
         }
         if (slot->state == SLOT_COMPLETED) break;
-        if (!wait_progress(q, &slot->done, until, guard)) continue;
+        if (controller_state(c) == NVME_READY && (int64_t)(arch_time_read_ordered() - poll_until) < 0) {
+            poll_completion(q, poll_until, guard);
+            continue;
+        }
+        if (!wait_progress(q, &slot->done, until, interrupt_wait, guard)) continue;
         if (controller_state(c) == NVME_READY) {
             if (collect(c, q) && slot->state == SLOT_COMPLETED) break;
             if (claim_reset(c)) {
@@ -482,11 +535,12 @@ static int wait_slot_locked(struct nvme_controller *c, struct nvme_queue *q,
 static int submit(struct nvme_controller *c, struct nvme_queue *q,
     struct nvme_command *command, unsigned cid, uint64_t until, uint64_t *result)
 {
+    bool interrupt_wait = can_wait_for_interrupt(q);
     KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
     if (controller_state(c) != NVME_READY) return -KERNEL_EIO;
     enqueue_locked(q, command, cid);
     doorbell(c, q, false);
-    return wait_slot_locked(c, q, cid, until, result, &guard);
+    return wait_slot_locked(c, q, cid, until, result, interrupt_wait, &guard);
 }
 
 static uint64_t command_deadline(const struct nvme_controller *c, uint32_t timeout_ms)
@@ -614,11 +668,12 @@ static unsigned block_batch(struct nvme_namespace *ns, const struct kernel_block
         } else statuses[0] = KERNEL_BLOCK_STATUS_IO;
     }
     if (published) {
+        bool interrupt_wait = can_wait_for_interrupt(q);
         for (unsigned i = 0; i < valid; i++) {
             int result;
             {
                 KERNEL_IRQ_LOCK_SCOPE(guard, &q->lock);
-                result = wait_slot_locked(c, q, cids[i], limit, NULL, &guard);
+                result = wait_slot_locked(c, q, cids[i], limit, NULL, interrupt_wait, &guard);
             }
             statuses[i] = block_status(result);
             if (!result && !writing)
