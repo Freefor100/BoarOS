@@ -16,10 +16,10 @@ int riscv_plic_in_interrupt(void)
 #if BOAROS_MAX_CPUS > 1
     if (riscv_imsic_enabled()) {
         KERNEL_IRQ_SCOPE(irq);
-        return dispatching[kernel_cpu_current()->logical_id];
+        return dispatching[kernel_cpu_logical_id()];
     }
     /* The PLIC backend dispatches device interrupts only on CPU 0. */
-    if (kernel_cpu_current()->logical_id) return 0;
+    if (kernel_cpu_logical_id()) return 0;
 #endif
     return dispatching[0];
 }
@@ -62,7 +62,7 @@ static void imsic_write(unsigned selector, uint64_t value)
 void riscv_imsic_cpu_enable(void)
 {
     if (!riscv_imsic_enabled()) return;
-    unsigned cpu = kernel_cpu_current()->logical_id;
+    unsigned cpu = kernel_cpu_logical_id();
     uint64_t pci_ids = 0;
     for (unsigned slot = cpu; slot < IMSIC_PCI_ROUTES; slot += BOAROS_MAX_CPUS)
         pci_ids |= UINT64_C(1) << slot;
@@ -199,7 +199,7 @@ void riscv_plic_unregister(uint32_t source, void *owner)
 }
 void riscv_plic_dispatch(void)
 {
-    unsigned cpu = kernel_cpu_current()->logical_id;
+    unsigned cpu = kernel_cpu_logical_id();
     if (!plic.base || dispatching[cpu]) __builtin_trap();
     dispatching[cpu] = 1;
     if (riscv_imsic_enabled()) {

@@ -139,6 +139,15 @@ static inline struct kernel_cpu *kernel_cpu_current(void)
     return cpu;
 }
 
+static inline unsigned kernel_cpu_logical_id(void)
+{
+#if BOAROS_MAX_CPUS > 1
+    return kernel_cpu_current()->logical_id;
+#else
+    return 0;
+#endif
+}
+
 /* Only the current CPU writes, in a hardware interrupt with local IRQs masked. */
 static inline void kernel_cpu_interrupt_handled(void)
 {

@@ -79,7 +79,7 @@ static uint32_t irq_slots[64];
 int la_virt_irq_active(void)
 {
     KERNEL_IRQ_SCOPE(irq);
-    return dispatching[kernel_cpu_current()->logical_id];
+    return dispatching[kernel_cpu_logical_id()];
 }
 
 void la_virt_msi_cpu_enable(void)
@@ -134,7 +134,7 @@ static void unmap_msi(void *context, uint32_t irq, void *owner)
 
 void la_virt_msi_dispatch(void)
 {
-    unsigned cpu = kernel_cpu_current()->logical_id;
+    unsigned cpu = kernel_cpu_logical_id();
     if (dispatching[cpu]) __builtin_trap();
     dispatching[cpu] = 1;
     for (unsigned group = MSI_FIRST / 32; group < (MSI_FIRST + MSI_ROUTES) / 32; ++group) {
@@ -207,7 +207,7 @@ void la_virt_irq_unregister(uint32_t source,void *owner)
 }
 void la_virt_irq_dispatch(void)
 {
-    if(!initialized || kernel_cpu_current()->logical_id || dispatching[0]) la_virt_fatal("external interrupt state");
+    if(!initialized || kernel_cpu_logical_id() || dispatching[0]) la_virt_fatal("external interrupt state");
     dispatching[0]=1;
     for(unsigned round=0;round<64;round++) {
         uint32_t pending[2]={iocsr_read(0x1800),iocsr_read(0x1804)};

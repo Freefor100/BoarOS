@@ -35,7 +35,7 @@ static inline void pci_irq_route_dispatch(struct pci_irq_route *route)
     unsigned live = PCI_IRQ_LIVE;
     if (!__atomic_compare_exchange_n(&route->state, &live, PCI_IRQ_LIVE | PCI_IRQ_RUNNING,
                                      0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    if (kernel_cpu_current()->logical_id != route->cpu) __builtin_trap();
+    if (kernel_cpu_logical_id() != route->cpu) __builtin_trap();
     ++route->interrupts;
     route->handler(route->owner);
     __atomic_fetch_and(&route->state, ~PCI_IRQ_RUNNING, __ATOMIC_RELEASE);
