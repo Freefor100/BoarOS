@@ -51,6 +51,7 @@ enum {
 #define AARCH64_HWCAP2_SME_BI32I32 (UINT64_C(1) << 40)
 #define AARCH64_HWCAP2_SME_B16B16 (UINT64_C(1) << 41)
 #define AARCH64_HWCAP2_SME_F16F16 (UINT64_C(1) << 42)
+#define AARCH64_HWCAP2_MOPS       (UINT64_C(1) << 43)
 #define AARCH64_HWCAP2_SVE_B16B16 (UINT64_C(1) << 45)
 #define AARCH64_HWCAP2_FPMR       (UINT64_C(1) << 48)
 #define AARCH64_HWCAP2_F8CVT      (UINT64_C(1) << 51)
@@ -66,7 +67,8 @@ enum {
 #define AARCH64_HWCAP2_SME_SF8DP4 (UINT64_C(1) << 61)
 #define AARCH64_HWCAP2_SME_SF8DP2 (UINT64_C(1) << 62)
 
-#define AARCH64_SCTLR_ENFPM      (UINT64_C(1) << 34)
+#define AARCH64_SCTLR_MSCEN       (UINT64_C(1) << 33)
+#define AARCH64_SCTLR_ENFPM       (UINT64_C(1) << 34)
 
 void aarch64_enable_user_features(void);
 uint64_t aarch64_user_hwcap(void);

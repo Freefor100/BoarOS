@@ -115,7 +115,7 @@ struct kernel_cpu {
     uint8_t sve_user_access;
     uint16_t sme_vl;
     uint8_t sme_user_access, sme_tpidr2_access;
-    uint8_t fpmr_user_access;
+    uint8_t fpmr_user_access, mops_user_configured;
 #endif
 };
 #if BOAROS_COST_DIAGNOSTICS

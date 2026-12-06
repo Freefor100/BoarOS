@@ -104,6 +104,15 @@ void arch_fpu_switch(struct arch_fpu_state *previous, struct arch_fpu_state *nex
         cpu->fpsimd_owner = NULL;
         return;
     }
+    if (next->image && !cpu->mops_user_configured) {
+        /* The first user context runs after online CPU discovery is complete. */
+        if (aarch64_user_hwcap2() & AARCH64_HWCAP2_MOPS) {
+            uint64_t control;
+            __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
+            __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(control | AARCH64_SCTLR_MSCEN) : "memory");
+        }
+        cpu->mops_user_configured = 1;
+    }
     int streaming = (next->sme.vl || cpu->sme_user_access) && aarch64_sme_restore(next);
     if (!streaming) {
         if (next->sve_live) aarch64_sve_restore(next);

@@ -1492,6 +1492,21 @@ test-aarch64-fp8: $(AARCH64_ABI)/fp8 $(AARCH64_BUILD)/Image \
 	        --output $(AARCH64_ABI); \
 	done
 
+$(AARCH64_ABI)/mops: tests/aarch64/mops.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -mno-outline-atomics -pthread $< -o $@
+
+.PHONY: test-aarch64-mops
+test-aarch64-mops: $(AARCH64_ABI)/mops $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	@set -e; for profile in cortex-a57:off max:off max:on; do \
+	    mte=; if test "$${profile##*:}" = on; then mte=--mte; fi; \
+	    python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) \
+	        --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$${profile%:*}" $$mte \
+	        --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	        --program $< --manifest tests/aarch64/mops-cases.txt --output $(AARCH64_ABI); \
+	done
+
 .PHONY: test-aarch64-remote-cow
 test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux

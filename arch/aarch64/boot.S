@@ -83,15 +83,22 @@
 .Lno_sme_el2\@:
     mrs     x2, id_aa64mmfr1_el1
     ubfx    x2, x2, #40, #4        // HCX
-    cbz     x2, .Lno_fpmr_el2\@
+    cbz     x2, .Lno_hcrx_el2\@
+    mrs     x3, S3_4_C1_C2_2        // HCRX_EL2
     mrs     x2, S3_0_C0_C4_2        // ID_AA64PFR2_EL1
     ubfx    x2, x2, #32, #4        // FPMR
     cbz     x2, .Lno_fpmr_el2\@
-    mrs     x2, S3_4_C1_C2_2        // HCRX_EL2
-    orr     x2, x2, #(1 << 23)      // EnFPM: allow EL1 access
-    msr     S3_4_C1_C2_2, x2
-    isb
+    orr     x3, x3, #(1 << 23)      // EnFPM: allow EL1 access
 .Lno_fpmr_el2\@:
+    mrs     x2, S3_0_C0_C6_2        // ID_AA64ISAR2_EL1
+    ubfx    x2, x2, #16, #4        // MOPS
+    cbz     x2, .Lset_hcrx_el2\@
+    orr     x3, x3, #(1 << 11)      // MSCEn: allow instructions below EL2
+    bic     x3, x3, #(1 << 10)      // MCE2: let EL1 handle restart exceptions
+.Lset_hcrx_el2\@:
+    msr     S3_4_C1_C2_2, x3
+    isb
+.Lno_hcrx_el2\@:
 #endif
     ubfx    x1, x1, #24, #4         // GIC CPU interface system registers
     cbz     x1, .Lno_gic_sysregs\@

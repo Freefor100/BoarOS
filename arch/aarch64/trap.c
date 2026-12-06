@@ -141,6 +141,34 @@ static int emulate_user_mrs(struct kernel_task *task, struct aarch64_user_frame 
     return 1;
 }
 
+static int restart_user_mops(struct aarch64_user_frame *user)
+{
+    enum { SET = 1U << 24, EPILOGUE = 1U << 18, WRONG_OPTION = 1U << 17, OPTION_A = 1U << 16 };
+    uint64_t esr = user->esr;
+    unsigned dst = (esr >> 10) & 31U, src = (esr >> 5) & 31U, count = esr & 31U;
+    int is_set = (esr & SET) != 0;
+    unsigned rewind = (esr & EPILOGUE) ? 8U : 4U;
+    if (!(aarch64_user_hwcap2() & AARCH64_HWCAP2_MOPS) || user->pc < rewind ||
+        dst == 31 || count == 31 || (!is_set && src == 31)) return 0;
+
+    /* The syndrome describes this CPU's option. A mismatch means the
+     * incoming registers use the other option's format. */
+    int option_a = ((esr & OPTION_A) != 0) ^ ((esr & WRONG_OPTION) != 0);
+    uint64_t remaining = user->x[count];
+    if (option_a && (is_set || (remaining >> 63))) {
+        /* Forward option A holds end pointers and a negated length. */
+        user->x[dst] += remaining;
+        if (!is_set) user->x[src] += remaining;
+        user->x[count] = -remaining;
+    } else if (!option_a && !is_set && (user->pstate & (UINT64_C(1) << 31))) {
+        /* Backward option B holds end pointers and a positive length. */
+        user->x[dst] -= remaining;
+        user->x[src] -= remaining;
+    }
+    user->pc -= rewind;
+    return 1;
+}
+
 static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_frame *frame)
 {
     unsigned exception = (frame->user.esr >> 26) & 0x3f;
@@ -152,6 +180,7 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
     }
     if (exception == 0x19 && aarch64_sve_first_use(task)) return;
     if (exception == 0x1d && aarch64_sme_first_use(task, frame->user.esr)) return;
+    if (exception == 0x27 && restart_user_mops(&frame->user)) return;
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
     if (exception == 0x24 && (frame->user.esr & 63U) == 0x11) {
         /* For MTE2 the top nibble of FAR is unspecified. Preserve its

@@ -97,8 +97,12 @@ void aarch64_enable_user_features(void)
     uint64_t user_control = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
                             (UINT64_C(1) << 15) | /* SCTLR_EL1.UCT */
                             (UINT64_C(1) << 26);  /* SCTLR_EL1.UCI */
+    uint64_t deferred_control = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     if (pfr1 & 15U) user_control |= UINT64_C(1) << 35; /* SCTLR_EL1.BT0 */
+    uint64_t isar2;
+    __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(isar2)); /* ID_AA64ISAR2_EL1 */
+    if ((isar2 >> 16) & 15U) deferred_control |= AARCH64_SCTLR_MSCEN;
 #endif
     const uint64_t kernel_timer_access = (UINT64_C(1) << 0) | /* CNTKCTL_EL1.EL0PCTEN */
                                          (UINT64_C(1) << 8) | /* CNTKCTL_EL1.EL0VTEN */
@@ -108,7 +112,7 @@ void aarch64_enable_user_features(void)
     access |= UINT64_C(3) << 20;
     __asm__ volatile("msr cpacr_el1, %0" :: "r"(access) : "memory");
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(access));
-    __asm__ volatile("msr sctlr_el1, %0" :: "r"(access | user_control) : "memory");
+    __asm__ volatile("msr sctlr_el1, %0" :: "r"((access | user_control) & ~deferred_control) : "memory");
     __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
     /* Permit EL0 reads of the virtual counter, reserving timer programming to EL1. */
     access = (access & ~kernel_timer_access) | (UINT64_C(1) << 1); /* EL0VCTEN */
@@ -129,6 +133,7 @@ void aarch64_enable_user_features(void)
 #if defined(BOAROS_AARCH64_SCHEDULER)
     caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
     aarch64_pmu_discover_cpu(logical);
+    if (deferred_control & AARCH64_SCTLR_MSCEN) caps2 |= AARCH64_HWCAP2_MOPS;
     if (pfr1 & 15U) caps2 |= AARCH64_HWCAP2_BTI;
     if (aarch64_mte_storage_active()) {
         aarch64_mte_initialize_user_cpu();
@@ -264,8 +269,11 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
         *value = user_fpfr0();
         break;
     case 6 * 8 + 1: /* ID_AA64ISAR1_EL1 */
+        *value = aarch64_pauth_user_id(op2);
+        break;
     case 6 * 8 + 2: /* ID_AA64ISAR2_EL1 */
         *value = aarch64_pauth_user_id(op2);
+        if (aarch64_user_hwcap2() & AARCH64_HWCAP2_MOPS) *value |= UINT64_C(1) << 16;
         break;
 #endif
     case 7 * 8: /* ID_AA64MMFR0_EL1: hidden granule fields use not-implemented encodings. */
