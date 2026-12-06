@@ -6,6 +6,7 @@
 #include <arch/task.h>
 #include <kernel/cpu.h>
 #include <kernel/errno.h>
+#include <kernel/ptrace.h>
 #include <kernel/rseq.h>
 #include <kernel/signal.h>
 #include <kernel/task_state.h>
@@ -231,7 +232,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     memcpy(data.prefix.registers, frame->user.x, sizeof(frame->user.x));
     data.prefix.sp = old_sp;
     data.prefix.pc = frame->user.pc;
-    data.prefix.pstate = frame->user.pstate & aarch64_user_pstate_mask();
+    data.prefix.pstate = frame->user.pstate & (aarch64_user_pstate_mask() | AARCH64_PSTATE_SS);
     data.fpsimd.header = (struct signal_record){FPSIMD_MAGIC, sizeof(data.fpsimd)};
     data.fpsimd.fpcr = task->fpu.image->fpcr;
     data.fpsimd.fpsr = task->fpu.image->fpsr;
@@ -311,6 +312,7 @@ void aarch64_signal_prepare_return(struct kernel_task *task, struct arch_trap_fr
              (signal == 5 && delivery.info.code != 1)))
             delivery.info.address = aarch64_untag_address(delivery.info.address);
         build_signal_frame(task, frame, &delivery);
+        if (aarch64_debug_single_step(&task->arch)) kernel_ptrace_step_signal_handler(task);
     }
 }
 
@@ -367,7 +369,7 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         kernel_task_mm_borrow_mutable(task, &mm)) bad_signal_frame();
     struct signal_prefix prefix;
     read_frame(mm, sp, &prefix, sizeof(prefix));
-    if (prefix.pstate & ~aarch64_user_pstate_mask()) bad_signal_frame();
+    if (prefix.pstate & ~(aarch64_user_pstate_mask() | AARCH64_PSTATE_SS)) bad_signal_frame();
 
     struct fpsimd_record fp;
     int fp_found = 0, esr_found = 0, extended = 0;
@@ -473,7 +475,7 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
     memcpy(frame->user.x, prefix.registers, sizeof(frame->user.x));
     frame->user.sp = prefix.sp;
     frame->user.pc = prefix.pc;
-    frame->user.pstate = prefix.pstate;
+    frame->user.pstate = aarch64_debug_step_pstate(&task->arch, prefix.pstate);
     memcpy(fpu->image->vector, fp.vector, sizeof(fp.vector));
     fpu->image->fpsr = fp.fpsr;
     fpu->image->fpcr = fp.fpcr;

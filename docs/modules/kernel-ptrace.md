@@ -92,6 +92,14 @@ sequenceDiagram
 
 当跟踪者在普通系统调用入口或 `seccomp` 停止中，将处于自动重启状态的 `restart_syscall(128)` 替换为其他完整 64 位调用号时，内核通过 `kernel_signal_retire_replaced_restart()` 丢弃旧的重启状态（超时与负载）；若未改号则完整保留。在 `seccomp` 停止中将调用号改为负值可跳过实际系统调用执行，直接以当前普通 `a0` 作为用户态返回值。相关过滤规则见[系统调用分派](kernel-syscall.md)。
 
+### 3.3 AArch64 指令单步
+
+`ptrace(PTRACE_SINGLESTEP, tid, 0, sig)` 恢复已停驻的线程，并要求处理器报告下一次单步。内核在返回用户态时检查目标线程的单步状态，在执行核上设置调试监视控制寄存器（Monitor Debug System Control Register，`MDSCR_EL1`）的单步位。发生系统调用、异常或中断时，执行核清除该控制位，然后恢复内核中断状态。线程迁移后，由恢复该线程的处理器重新装入单步控制。
+
+已执行的普通指令产生 `SIGTRAP`，其 `si_code` 为 `TRAP_TRACE`，`si_addr` 为停止时的程序计数器（Program Counter，PC）。若指令缺页，内核先按原规则解析缺页并重试，之后再报告该指令的完成。若访问无法恢复，跟踪者先收到对应的访存信号。执行 `SVC` 进入系统调用时，内核在调用完成后报告 `SIGTRAP`，其 `si_code` 为 `SI_USER`。继续单步时，若处理器已留有待报告的软件单步异常，跟踪者先在相同的 PC 收到 `TRAP_TRACE`。向用户信号处理函数转交控制时，内核在处理函数第一条指令执行前报告一次 `SIGTRAP`。
+
+`PTRACE_CONT`、`PTRACE_SYSCALL` 和 `PTRACE_DETACH` 取消继续单步。跟踪者退出时，仍停在信号递送点的线程收到原先等待递送的信号。`make test-aarch64-single-step` 在单核和双核上对照 Linux，覆盖普通指令和跳转、系统调用、内核模拟指令、缺页重试、信号处理、进程替换、迁核及解除跟踪。硬件断点寄存器仍待接入。
+
 ---
 
 ## 四、寄存器集与远端内存访问
@@ -113,8 +121,6 @@ sequenceDiagram
 - 原始系统调用 `PEEKTEXT`/`PEEKDATA` 读取一个 64 位机器字写入 `data` 指针并返回 `0`（C 库包装层再将其作为返回值交付给程序）；`POKETEXT`/`POKEDATA` 直接写入传入的机器字。
 - 访问期间通过 `s->access` 标记固定目标线程的停止状态，防止目标在拷贝中途被唤醒或替换地址空间；若目标经 `execve` 变为不可转储（`dumpable != 1`）且附加时的凭据不具备 `CAP_SYS_PTRACE`，则拒绝访问并返回 `-EIO`。
 - 写入由 `kernel_mm_remote_transfer()` 执行：对私有只读映射（如代码段插桩断点）自动触发写时复制，写入可执行页后执行指令缓存同步。地址空间与页所有权细节见[内存管理](kernel-mm.md)。
-
-> **当前范围边界**：单步执行（`PTRACE_SINGLESTEP`）与硬件断点寄存器暂不在当前支持范围内。
 
 ---
 

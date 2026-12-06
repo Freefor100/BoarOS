@@ -106,6 +106,7 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
         /* ELR already points beyond SVC. Preserve arguments and retry at SVC. */
         frame->user.pc -= 4;
         frame->user.x[0] = original_x0;
+        frame->user.pstate = aarch64_debug_step_pstate(&task->arch, frame->user.pstate);
         kernel_signal_note_syscall_restart(task);
     }
 }
@@ -137,7 +138,8 @@ static int emulate_user_mrs(struct kernel_task *task, struct aarch64_user_frame 
     if (!aarch64_user_id_register(crm, op2, &value)) return 0;
     if (rt != 31) frame->x[rt] = value; /* Rt == 31 is XZR, not SP. */
     frame->pc += sizeof(uint32_t);
-    frame->pstate &= ~(uint64_t)AARCH64_PSTATE_BTYPE;
+    /* The emulated instruction retired. Leave a pending step at the new PC. */
+    frame->pstate &= ~(uint64_t)(AARCH64_PSTATE_BTYPE | AARCH64_PSTATE_SS);
     return 1;
 }
 
@@ -182,6 +184,13 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
     if (exception == 0x1d && aarch64_sme_first_use(task, frame->user.esr)) return;
     if (exception == 0x27 && restart_user_mops(&frame->user)) return;
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
+    if (exception == 0x32) { /* Software-step exception taken from EL0. */
+        if (aarch64_debug_single_step(&task->arch)) {
+            frame->user.pstate |= AARCH64_PSTATE_SS;
+            kernel_signal_force_fault(task, 5, 2, frame->user.pc); /* SIGTRAP/TRAP_TRACE */
+        }
+        return;
+    }
     if (exception == 0x24 && (frame->user.esr & 63U) == 0x11) {
         /* For MTE2 the top nibble of FAR is unspecified. Preserve its
          * logical tag for SA_EXPOSE_TAGBITS, and canonicalize the rest. */
@@ -256,7 +265,8 @@ _Noreturn void aarch64_scheduler_user_start(void)
         kernel_cpu_account_user_return();
         if (kernel_cpu_current()->fpsimd_owner != task->fpu.image)
             arch_fpu_switch(NULL, &task->fpu);
-        aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch));
+        aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch),
+                                   aarch64_debug_single_step(&task->arch));
         kernel_cpu_account_user_trap_begin();
         if (__builtin_expect(kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_ASYNC, 0))
             aarch64_mte_capture_user_fault(task);

@@ -1575,6 +1575,17 @@ test-aarch64-gcs-regset: $(AARCH64_ABI)/gcs-regset $(AARCH64_BUILD)/Image \
 	        --program $< --manifest tests/aarch64/$$manifest.txt --output $(AARCH64_ABI); \
 	done
 
+$(AARCH64_ABI)/single-step: tests/aarch64/single-step.c tests/aarch64/single-step-entry.S tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $(filter %.c %.S,$^) -o $@
+
+.PHONY: test-aarch64-single-step
+test-aarch64-single-step: $(AARCH64_ABI)/single-step $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-linux
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$(AARCH64_CPU)" \
+	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	    --program $< --manifest tests/aarch64/single-step-cases.txt --output $(AARCH64_ABI)
+
 AARCH64_PTY := $(AARCH64_BUILD)/pty-validation
 AARCH64_PTY_BUSYBOX := $(AARCH64_PTY)/busybox-source
 AARCH64_PTY_ARGS = --arch aarch64 $(AARCH64_ABI_ARGS) --musl "$(AARCH64_MUSL_ROOT)" --qemu "$(QEMU_AARCH64)" \

@@ -22,6 +22,9 @@ void kernel_ptrace_syscall_exit(struct kernel_task *,struct arch_trap_frame *,ui
 int kernel_ptrace_stop_requested(struct kernel_task *);
 void kernel_ptrace_user_return(struct kernel_task *,struct arch_trap_frame *);
 uint32_t kernel_ptrace_signal(struct kernel_task *,struct kernel_signal_wait_info *);
+#if defined(BOAROS_ARCH_AARCH64)
+void kernel_ptrace_step_signal_handler(struct kernel_task *);
+#endif
 int kernel_ptrace_switch_finish_locked(struct kernel_task *,struct kernel_ptrace_notice *);
 void kernel_ptrace_switch_notify(struct kernel_ptrace_notice *);
 void kernel_ptrace_dispose(struct kernel_task *);

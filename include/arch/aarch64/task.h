@@ -35,6 +35,7 @@ struct arch_thread_state {
     struct aarch64_pmu_counts pmu;
     unsigned tagged_addr_ctrl;
     unsigned mte_async_fault;
+    unsigned single_step;
 };
 
 struct arch_trap_frame {
@@ -67,5 +68,14 @@ static inline uintptr_t arch_frame_pc(const struct arch_trap_frame *frame)
 { return frame->user.pc; }
 static inline uintptr_t arch_frame_task(const struct arch_trap_frame *frame)
 { return frame->task; }
+
+static inline unsigned aarch64_debug_single_step(const struct arch_thread_state *thread)
+{ return __atomic_load_n(&thread->single_step, __ATOMIC_RELAXED); }
+
+static inline uint64_t aarch64_debug_step_pstate(const struct arch_thread_state *thread, uint64_t pstate)
+{
+    return (pstate & ~(uint64_t)AARCH64_PSTATE_SS) |
+        (aarch64_debug_single_step(thread) ? AARCH64_PSTATE_SS : 0);
+}
 
 #endif

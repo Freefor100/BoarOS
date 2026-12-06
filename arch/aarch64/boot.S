@@ -23,6 +23,9 @@
     orr     x1, x1, #(1 << 56)     // HCR_EL2.ATA: EL1 tag access
 .Lno_mte_el2\@:
     msr     hcr_el2, x1
+    mrs     x3, mdcr_el2
+    bic     x3, x3, #(7 << 8)       // Allow EL1 to own debug exceptions and registers
+    msr     mdcr_el2, x3
     mrs     x2, id_aa64dfr0_el1
     ubfx    x2, x2, #8, #4          // PMUVer
     cbz     x2, .Lno_pmu_el2\@

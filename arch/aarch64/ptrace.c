@@ -68,7 +68,7 @@ void arch_ptrace_regset(struct kernel_task *task, unsigned note, uint64_t *words
             frame->user.sp = words[31];
             frame->user.pc = words[32];
             /* Keep the exception return in EL0 with asynchronous exceptions enabled. */
-            frame->user.pstate = words[33] & aarch64_user_pstate_mask();
+            frame->user.pstate = aarch64_debug_step_pstate(&task->arch, words[33] & aarch64_user_pstate_mask());
         } else {
             memcpy(words, &frame->user, AARCH64_USER_FRAME_TLS);
         }

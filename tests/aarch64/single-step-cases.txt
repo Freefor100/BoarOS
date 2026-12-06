@@ -1,0 +1,11 @@
+single-step.instruction-and-taken-branch
+single-step.syscall-completes-once
+single-step.emulated-id-register
+single-step.continue-and-detach
+single-step.fault-and-demand-retry
+single-step.signal-handler-entry
+single-step.step-signal-return
+single-step.step-after-migration
+single-step.switch-to-syscall-tracing
+single-step.exec-event-and-new-image
+single-step.tracer-exit-delivers-trap

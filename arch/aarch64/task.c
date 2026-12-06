@@ -194,6 +194,7 @@ enum kernel_scheduler_status arch_process_prepare_clone(struct kernel_task *chil
     child->arch.tagged_addr_ctrl = parent->arch.tagged_addr_ctrl;
     frame->task = (uintptr_t)child;
     frame->user.x[0] = 0;
+    frame->user.pstate &= ~(uint64_t)AARCH64_PSTATE_SS;
     frame->user.esr = frame->user.far = 0;
     child->clone_arg0 = original->user.x[0];
     if (stack) frame->user.sp = stack;

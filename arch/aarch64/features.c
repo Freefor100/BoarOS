@@ -132,6 +132,7 @@ void aarch64_enable_user_features(void)
     uint64_t caps = AARCH64_HWCAP_FP | AARCH64_HWCAP_ASIMD;
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
+    __asm__ volatile("msr osdlr_el1, xzr\n\tmsr oslar_el1, xzr\n\tmsr mdscr_el1, xzr\n\tisb" ::: "memory");
     caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
     if (aarch64_mmu_gcs_available()) caps |= AARCH64_HWCAP_GCS;
     aarch64_pmu_discover_cpu(logical);

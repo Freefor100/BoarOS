@@ -12,7 +12,7 @@
 #include <kernel/uaccess.h>
 #include <string.h>
 
-enum { TRACEME=0,PEEKTEXT=1,PEEKDATA,PEEKUSER,POKETEXT,POKEDATA,POKEUSER,CONT,KILL,
+enum { TRACEME=0,PEEKTEXT=1,PEEKDATA,PEEKUSER,POKETEXT,POKEDATA,POKEUSER,CONT,KILL,SINGLESTEP,
     ATTACH=16,DETACH,SYSCALL=24,SETOPTIONS=0x4200,GETEVENTMSG,GETSIGINFO,SETSIGINFO,
     GETREGSET,SETREGSET,SEIZE,INTERRUPT,LISTEN,GETSIGMASK=0x420a,SETSIGMASK,
     GET_SYSCALL_INFO=0x420e };
@@ -82,6 +82,9 @@ static const struct kernel_credentials *unlink_locked(struct kernel_task *t)
     else s->tracer->ptrace->first=s->next;
     if (s->next) s->next->ptrace->previous=s->previous;
     s->next=s->previous=s->tracer=0;
+#if defined(BOAROS_ARCH_AARCH64)
+    __atomic_store_n(&t->arch.single_step, 0, __ATOMIC_RELAXED);
+#endif
     const struct kernel_credentials *cred=s->credentials;
     s->credentials=0; s->pending=0;
     /* Detach restores a previously accepted job stop even if its signal is
@@ -169,7 +172,10 @@ static int prepare_stop_locked(struct kernel_task *t,unsigned status,uint64_t me
     if (park) {
         s->token=token; s->phase=TRACE_PARKING;
         s->message=message_pid ? (uint32_t)kernel_pid_number_in(message_pid,process_pid_active(s->tracer)) : message;
-        s->operation=operation; s->status=status; s->resume_signal=0;
+        s->operation=operation; s->status=status;
+        /* An explicit resume chooses a signal. If the tracer exits while
+         * parked, deliver the original pending signal. */
+        s->resume_signal=info ? info->signal : 0;
         s->why=(status>>16==TRACE_STOP || (!info && s->group_signal &&
             (status>>8)==s->group_signal)) ? 5 : 4;
         s->info=info ? *info : (struct kernel_signal_wait_info){.signal=(status>>8&255)==133 ? 5 : (status>>8)&255,
@@ -321,7 +327,26 @@ int kernel_ptrace_syscall_enter(struct kernel_task *t,struct arch_trap_frame *f)
     return !t->terminate_requested;
 }
 void kernel_ptrace_syscall_exit(struct kernel_task *t,struct arch_trap_frame *f,uint64_t nr)
-{ (void)nr; syscall_stop(t,2,f); }
+{
+    (void)nr;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_debug_single_step(&t->arch)) {
+        /* AArch64 SVC retires into the kernel. Linux reports its completed
+         * step with SIGTRAP/SI_USER before normal signal delivery. */
+        kernel_signal_force_fault(t, 5, 0, 0);
+        return;
+    }
+#endif
+    syscall_stop(t,2,f);
+}
+
+#if defined(BOAROS_ARCH_AARCH64)
+void kernel_ptrace_step_signal_handler(struct kernel_task *t)
+{
+    /* This is a notification at handler entry, before the first instruction. */
+    (void)stop(t, STOP_STATUS(5, 0), 0, 0, NULL, NULL);
+}
+#endif
 
 void kernel_ptrace_user_return(struct kernel_task *t,struct arch_trap_frame *f)
 {
@@ -679,8 +704,17 @@ int64_t kernel_ptrace_request(struct kernel_task *caller,uint64_t request,int32_
              * before LISTEN. It already owns the next stop; wake it now. */
             if (s->pending) resume_locked(s);
             return 0;
-        case CONT: case SYSCALL: case DETACH:
+        case CONT: case SYSCALL: case DETACH: case SINGLESTEP:
             if (data>64) return -KERNEL_EIO;
+#if defined(BOAROS_ARCH_AARCH64)
+            if (request == SINGLESTEP && !aarch64_debug_single_step(&t->arch)) {
+                struct arch_trap_frame *frame = (void *)(t->stack_high - sizeof(*frame));
+                frame->user.pstate |= AARCH64_PSTATE_SS;
+            }
+            __atomic_store_n(&t->arch.single_step, request == SINGLESTEP, __ATOMIC_RELAXED);
+#else
+            if (request == SINGLESTEP) return -KERNEL_EIO;
+#endif
             s->resume_signal=(unsigned)data; s->syscalls=request==SYSCALL;
             s->resume_sender=kernel_pid_number_in(process_identity(caller,KERNEL_PID_TID),process_pid_active(t));
             s->resume_uid=kernel_credentials_task_locked(caller)->uid;
@@ -696,7 +730,7 @@ int64_t kernel_ptrace_request(struct kernel_task *caller,uint64_t request,int32_
         (void)kernel_signal_send_task(t,9,0);
         return 0;
     }
-    if (request==DETACH || request==CONT || request==SYSCALL) {
+    if (request==DETACH || request==CONT || request==SYSCALL || request==SINGLESTEP) {
         kernel_credentials_put(detached);
         return 0;
     }
