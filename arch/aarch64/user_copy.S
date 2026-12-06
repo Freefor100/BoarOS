@@ -26,6 +26,9 @@
     b.ne    .Lbyte\@
     cmp     x2, #32
     b.lo    .Lwords\@
+    /* Bias the count by one group so the loop can subtract and test
+     * the next group's availability with the same instruction. */
+    sub     x2, x2, #32
 .Lbulk\@:
     .if \to_user
     ldp     x3, x4, [x1]
@@ -59,9 +62,9 @@
     .endif
     add     x0, x0, #32
     add     x1, x1, #32
-    sub     x2, x2, #32
-    cmp     x2, #32
+    subs    x2, x2, #32
     b.hs    .Lbulk\@
+    add     x2, x2, #32
 .Lwords\@:
     cmp     x2, #8
     b.lo    .Ltail\@
@@ -115,12 +118,14 @@
     str     x3, [x0]
     .endif
     sub     x2, x2, #8
+.Lbulk_fault\@:
+    add     x2, x2, #32
 .Lfault\@:
     mov     x0, x2
     mov     x1, x9
     ret
     .size   \name, . - \name
-    recover .Lbulk0\@, .Lfault\@
+    recover .Lbulk0\@, .Lbulk_fault\@
     recover .Lbulk8\@, .Lpartial8\@
     recover .Lbulk16\@, .Lpartial16\@
     recover .Lbulk24\@, .Lpartial24\@
