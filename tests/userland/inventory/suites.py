@@ -16,9 +16,12 @@ import re
 import shutil
 import subprocess
 import time
-from arch_profiles import AARCH64_PROFILE, PROFILES
+from arch_profiles import AARCH64_PROFILE, PROFILES, aarch64_user_cpu_records
 
 INVENTORY_PROFILES = {**PROFILES, 'aarch64': AARCH64_PROFILE}
+AARCH64_SMP = 'aarch64-user-smp'
+AARCH64_SMP_KERNEL = 'build/aarch64/user-smp-check/kernel/Image'
+EXECUTION_CPUS = {'single': (1,), 'rv-user-smp': (1, 2), AARCH64_SMP: (1, 2, 4, 8)}
 
 ROOT = Path(__file__).resolve().parents[3]
 ID = re.compile(r'[A-Za-z0-9._-]+')
@@ -27,21 +30,28 @@ DEFAULT_ENV = {'PATH': '/bin:/usr/bin:/', 'LC_ALL': 'C',
 
 
 def execution_configuration(name, arch, cpus, firmware):
-    if name not in ('single', 'rv-user-smp') or cpus not in (1, 2):
+    if name not in EXECUTION_CPUS:
         raise ValueError('unknown execution profile or CPU count')
-    if name == 'single' and cpus != 1:
-        raise ValueError('single execution profile requires one CPU')
+    if cpus not in EXECUTION_CPUS[name]:
+        raise ValueError(f'unsupported CPU count {cpus} for {name}')
     if name == 'rv-user-smp' and (arch != 'riscv' or firmware == 'default'):
         raise ValueError('RV user SMP requires RISC-V and an explicit firmware file')
+    if name == AARCH64_SMP and (arch != 'aarch64' or firmware != 'default'):
+        raise ValueError('AArch64 user SMP requires AArch64 with the default firmware')
     return {'name': name, 'cpus': cpus, 'firmware': str(firmware)}
 
 
 def execution_command(command, configuration):
     result = list(command)
-    if configuration['name'] == 'rv-user-smp':
+    if configuration['name'] != 'single':
         result[result.index('-smp') + 1] = str(configuration['cpus'])
+        result += ['-accel', 'tcg,thread=multi']
+    if configuration['name'] == 'rv-user-smp':
         result[result.index('-bios') + 1] = configuration['firmware']
-        result += ['-accel', 'tcg,thread=multi', '-name', 'boaros-smp,debug-threads=on']
+        result += ['-name', 'boaros-smp,debug-threads=on']
+    elif configuration['name'] == AARCH64_SMP:
+        if result[result.index('-m') + 1] == '1G':
+            result[result.index('-machine') + 1] += ',virtualization=on'
     elif '-bios' in result:
         result[result.index('-bios') + 1] = configuration['firmware']
     return result
@@ -53,14 +63,40 @@ def validate_execution_inputs(name, kernel, linux_configuration):
     if linux_configuration is None:
         raise ValueError('SMP reference configuration required')
     config = Path(linux_configuration).read_text().splitlines()
-    if 'CONFIG_SMP=y' not in config or 'CONFIG_NR_CPUS=2' not in config:
+    reference_cpus = max(EXECUTION_CPUS[name])
+    if 'CONFIG_SMP=y' not in config or f'CONFIG_NR_CPUS={reference_cpus}' not in config:
         raise ValueError('SMP reference configuration mismatch')
     data = Path(kernel).read_bytes()
+    if name == AARCH64_SMP:
+        if data[56:60] != b'ARM\x64':
+            raise ValueError('expected an AArch64 boot Image')
+        return
     # 构建前筛掉普通核；实际拓扑/业务域/回收还须由每次启动记录验证。
     if (data[:6] != b'\x7fELF\x02\x01' or len(data) < 20 or
             int.from_bytes(data[18:20], 'little') != 243 or
             b'BoarOS: USER SMP hart=' not in data):
         raise ValueError('expected a RISC-V user SMP kernel')
+
+
+def aarch64_execution(observation, raw, target, cpus, memory):
+    if observation['environment'].get('cpus-online') != {'result': cpus, 'errno': 0}:
+        raise RuntimeError(f'PID 1 did not see {cpus} available CPUs')
+    entry = 2 if memory == '1G' else 1
+    outcome = {'cpus': cpus}
+    if target == 'boaros':
+        lines = raw.splitlines()
+        if (f'BoarOS: AArch64 QEMU virt, entry EL{entry}' not in lines or
+                'AArch64 GICv3' not in lines or
+                (cpus > 1 and (f'AArch64 SMP online={cpus}' not in lines or
+                               'AArch64 secondary CPUs parked' not in lines))):
+            raise RuntimeError('AArch64 boot profile or secondary CPU shutdown mismatch')
+        records = aarch64_user_cpu_records(raw, cpus)
+        if not any(row[0] and row[1] and row[3] for row in records.values()):
+            raise RuntimeError('no AArch64 CPU recorded user traps, returns and syscalls')
+        fields = ('traps', 'returns', 'local_irqs', 'syscalls', 'instruction_requests')
+        outcome.update(entry_el=entry, per_cpu={str(cpu): dict(zip(fields, row))
+                                              for cpu, row in records.items()})
+    return outcome
 
 
 def reference_environment_ready(observation):
@@ -410,9 +446,12 @@ def run_suite(manifest, output_dir, driver_elf, linux_kernel, boaros_kernel, *,
                 'execution': execution}
     if firmware != 'default':
         identity['firmware_sha256'] = digest(firmware)
-    if execution_profile == 'rv-user-smp':
+    if execution_profile != 'single':
         identity['linux_configuration_sha256'] = digest(linux_configuration)
+    if execution_profile == 'rv-user-smp':
         identity['execution_runner_sha256'] = digest(ROOT/'tests/smp/qemu.py')
+    if execution_profile == AARCH64_SMP:
+        identity['architecture_profile_sha256'] = digest(ROOT/'tests/arch_profiles.py')
     identity['tools'] = {}
     for tool, flag in ((qemu, '--version'), ('mkfs.ext4', '-V'), ('debugfs', '-V')):
         executable = shutil.which(str(tool))
@@ -526,10 +565,13 @@ def run_suite(manifest, output_dir, driver_elf, linux_kernel, boaros_kernel, *,
                     observed['guest_status'] = 'timeout'
                 elif code != 0:
                     observed['guest_status'] = 'guest-crash'
-                # AArch64 handles the suite driver's reboot by exiting PID 1
-                # with status 0. The other profiles expect the driver's fallback.
-                elif name == 'boaros' and not profile.root_success(raw, 0 if arch == 'aarch64' else 42):
-                    observed['guest_status'] = 'guest-incomplete'
+                elif name == 'boaros':
+                    if execution_profile == AARCH64_SMP:
+                        root_complete = profile.root_poweroff_success(raw)
+                    else:
+                        root_complete = profile.root_success(raw, 0 if arch == 'aarch64' else 42)
+                    if not root_complete:
+                        observed['guest_status'] = 'guest-incomplete'
                 elif name == 'linux' and not reference_environment_ready(observed):
                     observed['guest_status'] = 'reference-environment-error'
                 if execution_profile == 'rv-user-smp':
@@ -544,6 +586,12 @@ def run_suite(manifest, output_dir, driver_elf, linux_kernel, boaros_kernel, *,
                             validate_execution(raw, cpus, True)
                         except RuntimeError as error:
                             observed.update(guest_status='guest-incomplete', execution_error=str(error))
+                if execution_profile == AARCH64_SMP and observed['guest_status'] == 'complete':
+                    try:
+                        observed['execution'] = aarch64_execution(observed, raw, name, cpus, memory)
+                    except RuntimeError as error:
+                        status = 'guest-incomplete' if name == 'boaros' else 'reference-environment-error'
+                        observed.update(guest_status=status, execution_error=str(error))
                 for channel in ('stdout', 'stderr'):
                     (directory / (name + '.' + channel)).write_bytes(bytes.fromhex(observed[channel + '_hex']))
                 if case.get('output_contract'):

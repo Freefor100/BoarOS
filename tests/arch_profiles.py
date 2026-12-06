@@ -52,17 +52,17 @@ class ArchitectureProfile:
         return ('virtio-rng-pci,rng=entropy,addr=9,disable-legacy=on' if self.name=='loongarch'
                 else 'virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5')
     def root_poweroff_success(self,text):
-        # An init that calls reboot never reaches the PID1 exit report.
-        # Its consumer must check its own complete result before this cleanup.
+        # The caller checks the completed program result separately.
+        if self.name == 'aarch64':
+            return ('AArch64 root and device owners released\nAArch64 reboot action=poweroff\n' in text and
+                    'AArch64 boot exception' not in text and aarch64_root_exit(text) in ((1, 0), (4, 9)))
         released=('LA root owners released;' in text and ' heap-live=0' in text) if self.name=='loongarch' else 'BoarOS: task stacks released=' in text
         return released and 'BoarOS: root owners released; reboot action=poweroff command=\n' in text.replace('\r','') and 'root finish failure' not in text
     def root_success(self,text,status):
         if self.name == 'aarch64':
-            exits = re.findall(r'^AArch64 PID 1 exited, reason=(0x[\da-f]+)\n'
-                               r'AArch64 PID 1 exit status=(0x[\da-f]+)$', text, re.M)
             return ('AArch64 root and device owners released' in text and
                     'AArch64 boot exception' not in text and
-                    [tuple(int(value, 16) for value in row) for row in exits] == [(1, status)])
+                    aarch64_root_exit(text) == (1, status))
         if self.name=='loongarch':
             return f'LA PID 1 exited reason=0x0000000000000001 status=0x{status:016x}' in text and 'LA root owners released' in text
         return f'PID 1 exited status=0x{status:x} ' in text and 'heap-live=0x0' in text and 'root finish failure' not in text
@@ -74,6 +74,13 @@ PROFILES={
 AARCH64_PROFILE = ArchitectureProfile('aarch64', 4096, 'qemu-system-aarch64', 'aarch64-linux-gnu-gcc',
                                       ('-mno-outline-atomics', '-Wl,-z,max-page-size=4096'),
                                       'build/aarch64/program-inventory-kernel/Image')
+
+
+def aarch64_root_exit(text):
+    rows = re.findall(r'^AArch64 PID 1 exited, reason=(0x[\da-f]+)\n'
+                      r'AArch64 PID 1 exit status=(0x[\da-f]+)$', text, re.M)
+    if len(rows) == 1:
+        return tuple(int(value, 16) for value in rows[0])
 
 
 AARCH64_USER_CPU = re.compile(

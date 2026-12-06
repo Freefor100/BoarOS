@@ -46,6 +46,9 @@ class ObservationTests(unittest.TestCase):
                 ('single', 'riscv', 2, 'default'),
                 ('rv-user-smp', 'riscv', 3, '/firmware'),
                 ('rv-user-smp', 'riscv', 2, 'default'),
+                (suites.AARCH64_SMP, 'riscv', 2, 'default'),
+                (suites.AARCH64_SMP, 'aarch64', 3, 'default'),
+                (suites.AARCH64_SMP, 'aarch64', 2, '/firmware'),
                 ('unknown', 'riscv', 1, 'default')):
             with self.subTest(profile=profile, arch=arch, cpus=cpus), self.assertRaises(ValueError):
                 suites.execution_configuration(profile, arch, cpus, firmware)
@@ -59,6 +62,37 @@ class ObservationTests(unittest.TestCase):
         self.assertFalse(profile.root_success(exited, 0))
         self.assertFalse(profile.root_success(cleanup, 0))
         self.assertFalse(profile.root_success(exited.replace('0000000000000000', '0000000000000002') + cleanup, 0))
+        stopped = ('AArch64 PID 1 exited, reason=0x0000000000000004\n'
+                   'AArch64 PID 1 exit status=0x0000000000000009\n')
+        requested = 'AArch64 reboot action=poweroff\n'
+        self.assertTrue(profile.root_poweroff_success(exited + cleanup + requested))
+        self.assertTrue(profile.root_poweroff_success(stopped + cleanup + requested))
+        self.assertFalse(profile.root_poweroff_success(stopped + cleanup))
+        self.assertFalse(profile.root_poweroff_success(stopped + requested))
+
+    def test_aarch64_smp_checks_guest_topology_and_keeps_observation_on_disk(self):
+        profile = suites.INVENTORY_PROFILES['aarch64']
+        config = suites.execution_configuration(suites.AARCH64_SMP, 'aarch64', 2, 'default')
+        original = profile.boot('qemu', 'kernel', '1G')
+        cmd = suites.execution_command(original, config)
+        self.assertEqual(cmd[cmd.index('-smp') + 1], '2')
+        self.assertEqual(cmd[cmd.index('-machine') + 1], 'virt,gic-version=3,virtualization=on')
+        self.assertIn('tcg,thread=multi', cmd)
+        observation = {'environment': {'cpus-online': {'result': 2, 'errno': 0}}}
+        boot = ('BoarOS: AArch64 QEMU virt, entry EL2\nAArch64 GICv3\n'
+                'AArch64 SMP online=2\nAArch64 secondary CPUs parked\n')
+        counters = ('  traps=0x3\n  returns=0x2\n  local IRQs=0x1\n'
+                    '  syscalls=0x1\n  instruction requests=0x0\n')
+        log = boot + 'AArch64 user CPU 0\n' + counters + 'AArch64 user CPU 1\n' + counters
+        execution = suites.aarch64_execution(observation, log, 'boaros', 2, '1G')
+        self.assertEqual(execution['per_cpu']['1']['syscalls'], 1)
+        self.assertEqual(json.loads(json.dumps(execution)), execution)
+        with self.assertRaisesRegex(RuntimeError, 'secondary CPU shutdown'):
+            suites.aarch64_execution(observation, log.replace('AArch64 secondary CPUs parked', ''), 'boaros', 2, '1G')
+        with self.assertRaisesRegex(RuntimeError, 'per-CPU'):
+            suites.aarch64_execution(observation, boot + 'AArch64 user CPU 0\n' + counters, 'boaros', 2, '1G')
+        with self.assertRaisesRegex(RuntimeError, 'available CPUs'):
+            suites.aarch64_execution(observation, '', 'linux', 4, '1G')
 
     def test_user_profile_requires_smp_reference_and_user_kernel(self):
         with tempfile.TemporaryDirectory() as output:

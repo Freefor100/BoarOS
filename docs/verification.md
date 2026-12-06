@@ -78,6 +78,7 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 1. **229 项真实用户程序清单（`tests/userland/inventory/`）**：
    - 清单包含 10 项完整 BusyBox 测试、107 项静态链接和 110 项动态链接的 musl `libc-test`，以及两个未修改的上游 `libc-test` 批量脚本。每项向 BoarOS 和固定版本的 Linux 提供同一个可执行文件与相同的初始根盘，核对退出状态、标准输出和标准错误。包含时钟或进程编号等运行数据的脚本按各自的输出要求核对。
    - `make inventory-userland-aarch64` 默认在 QEMU `virt` 的 Cortex-A57、第三版通用中断控制器（Generic Interrupt Controller version 3，GICv3）、单核、512 MiB 配置上运行清单。结果位于 `build/aarch64/program-inventory/runs-512M/suite.json`。可用 `PAHOLE=/usr/bin/pahole` 指定已安装的宿主构建工具。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --output build/aarch64/inventory-compare --case busybox.environment --require-pass'` 复用已编译的应用并严格检查单项。对照所用的内核变化后，另选输出目录。
+   - `make test-user-smp-programs-aarch64` 默认严格对照 2、4、8 核的完整清单。两套内核的 1 号进程分别报告可用核数，BoarOS 还报告每核用户态执行计数，验收检查明确的关机请求、设备资源归还和次级核停驻。默认内存为 512 MiB，从异常级别（Exception Level，EL）1 启动。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --cpus 8 --memory 1G --output build/aarch64/programs-el2-8'` 复用原版程序并选择 1 GiB、EL2 配置。每组结果保存到 `runs-<内存>-<核数>cpu/suite.json`。
    - glibc 动态程序、SQLite 与 Lua 有各自的测试入口。AArch64 多核下的内存、线程、文件和 SQLite 恢复由 `make test-user-smp-composition-aarch64` 验证。
 2. **客体内离线 C 语言自编译闭环（`make test-offline-c-riscv`）**：
    - 在 BoarOS 客体机内直接运行完整的 Alpine `riscv64` 离线编译工具链，依次完成 C 源码的 **预处理（`-E`）→ 编译（`-S`）→ 汇编（`as`）→ 静态链接 → 运行新生成的 ELF** 五个阶段；随后将 BoarOS 与参考 Linux 各自生成的 `.i`、`.s`、`.o`、最终可执行文件及运行输出逐项比对 SHA-256 哈希，并检查镜像的 `e2fsck` 状态。

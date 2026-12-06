@@ -12,7 +12,8 @@ import re
 import subprocess
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2]))
-from suites import INVENTORY_PROFILES
+import suites
+from suites import AARCH64_SMP, AARCH64_SMP_KERNEL, EXECUTION_CPUS, INVENTORY_PROFILES
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
@@ -89,10 +90,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arch',choices=tuple(INVENTORY_PROFILES),default='riscv')
     parser.add_argument('--memory',choices=('512M','1G'),action='append')
-    parser.add_argument('--execution-profile',choices=('single','rv-user-smp'),default='single')
-    parser.add_argument('--cpus',type=int,choices=(1,2),action='append')
+    parser.add_argument('--execution-profile', choices=tuple(EXECUTION_CPUS), default='single')
+    parser.add_argument('--cpus', type=int, choices=EXECUTION_CPUS[AARCH64_SMP], action='append')
     parser.add_argument('--kernel',type=Path)
-    parser.add_argument('--firmware',default=os.environ.get('QEMU_RISCV_FIRMWARE','default'))
+    parser.add_argument('--firmware')
     parser.add_argument('--qemu')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--suite', choices=('all', 'busybox', 'libc'), default='all')
@@ -106,14 +107,21 @@ def main():
     parser.add_argument('--require-pass', action='store_true', help='also fail for program incompatibilities')
     args = parser.parse_args()
     profile=INVENTORY_PROFILES[args.arch]
-    cpus = args.cpus or ([2,1] if args.execution_profile=='rv-user-smp' else [1])
+    args.firmware = args.firmware or (os.environ.get('QEMU_RISCV_FIRMWARE', 'default')
+                                      if args.arch == 'riscv' else 'default')
+    cpus = args.cpus or {'single': [1], 'rv-user-smp': [2, 1],
+                        AARCH64_SMP: [2, 4, 8]}[args.execution_profile]
     if len(cpus)!=len(set(cpus)):parser.error('duplicate CPU profile')
-    if args.execution_profile=='rv-user-smp' and (args.arch!='riscv' or args.firmware=='default'):
-        parser.error('RV user SMP requires --arch riscv and --firmware FILE')
-    if args.execution_profile=='single' and cpus!=[1]:parser.error('single profile requires --cpus 1')
-    default_output = ('build/riscv-user-smp/programs' if args.execution_profile == 'rv-user-smp' else
-                      'build/program-inventory-full' if args.arch == 'riscv' else
-                      f'build/{args.arch}/program-inventory')
+    try:
+        for count in cpus:
+            suites.execution_configuration(args.execution_profile, args.arch, count, args.firmware)
+    except ValueError as error:
+        parser.error(str(error))
+    default_output = {'rv-user-smp': 'build/riscv-user-smp/programs',
+                      AARCH64_SMP: 'build/aarch64/program-inventory-smp'}.get(args.execution_profile)
+    if default_output is None:
+        default_output = ('build/program-inventory-full' if args.arch == 'riscv' else
+                          f'build/{args.arch}/program-inventory')
     destination = (args.output or ROOT/default_output).resolve()
     if args.execution_profile=='rv-user-smp':
         if args.output and destination.exists() and any(destination.iterdir()):
@@ -128,7 +136,6 @@ def main():
         os.environ['PATH'] = str(local_tools) + os.pathsep + os.environ['PATH']
     import environment
     import libc_build
-    import suites
     from reports import validate_output
     sys.path.insert(0, str(ROOT / 'tests/diff-abi'))
     import harness
@@ -210,8 +217,10 @@ def main():
             image, linux_identity = linux_reference(
                 ROOT / 'build/aarch64/inventory-linux', 'aarch64-linux-gnu-', prepare=True,
                 extra_config=HERE / 'linux-aarch64.config')
-        kernel=args.kernel or ROOT/('build/riscv-user-smp/kernel-rv' if args.execution_profile=='rv-user-smp' else profile.kernel)
-        linux_configuration=image.parents[3]/'.config' if args.arch=='riscv' else None
+        default_kernel = {'rv-user-smp': 'build/riscv-user-smp/kernel-rv',
+                          AARCH64_SMP: AARCH64_SMP_KERNEL}.get(args.execution_profile, profile.kernel)
+        kernel = args.kernel or ROOT / default_kernel
+        linux_configuration = image.parents[3] / '.config' if args.execution_profile != 'single' else None
         suites.validate_execution_inputs(args.execution_profile,kernel,linux_configuration)
         metadata.update(linux=linux_identity, driver_command=command,execution_profile=args.execution_profile,
                         driver_sha256=sha(driver), boaros_sha256=sha(kernel))
@@ -227,9 +236,9 @@ def main():
         results={}
         for memory in args.memory or (['512M','1G'] if args.arch=='loongarch' or args.execution_profile=='rv-user-smp' else ['512M']):
             for count in cpus:
-                label=f'{memory}-{count}cpu' if args.execution_profile=='rv-user-smp' else memory
-                folder=('runs-'+label if args.execution_profile=='rv-user-smp' else
-                        'runs' if args.arch=='riscv' and memory=='512M' else 'runs-'+memory)
+                label = f'{memory}-{count}cpu' if args.execution_profile != 'single' else memory
+                folder = ('runs' if args.execution_profile == 'single' and args.arch == 'riscv'
+                          and memory == '512M' else f'runs-{label}')
                 result=suites.run_suite(manifest,destination/folder,
                     driver,frozen['linux'],frozen['boaros'],case_ids=args.case_ids,default_timeout=args.timeout,
                     output_validator=validate_output,keep_pass_images=args.keep_pass_images,

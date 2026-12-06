@@ -392,6 +392,8 @@ static void root_service(void *boot_info)
 #endif
 #endif
                 aarch64_virt_puts("AArch64 root and device owners released\n");
+                if (action == KERNEL_REBOOT_POWER_OFF)
+                    aarch64_virt_puts("AArch64 reboot action=poweroff\n");
                 finish_machine(action);
             }
             log_status("AArch64 root cleanup failed, errno=", (uint64_t)(int64_t)cleanup);

@@ -178,7 +178,9 @@ QEMU `virt` 可用 `iommu=smmuv3` 提供系统内存管理单元第三版（Syst
 
 启用 SMMUv3 时，VirtIO PCI 设备须提供访问平台地址转换的 `VIRTIO_F_ACCESS_PLATFORM` 功能位，QEMU 设备参数为 `iommu_platform=on`。关机时先停止设备，再撤销授权，等待 SMMUv3 确认停用后归还页表、流表和队列。`make AARCH64_IOMMU=smmuv3 run-aarch64` 可选用该控制器。`make test-aarch64-smmuv3` 检查 VirtIO 磁盘、VirtIO 与 Intel 82576 网卡、随机数设备和 NVMe 的第二阶段转换、实际读写、两类中断与关机回收。`make test-aarch64-igb-zcrx` 分别开启和关闭 SMMUv3，比对零拷贝接收地址。独立隔离用例用两台 QEMU EDU 测试设备发起真实 DMA，核对各自页面可访问，以及接入前、访问另一设备的页、撤销映射后这三种访问均被拒绝。
 
-`make inventory-userland-aarch64` 接入共用的 [229 项真实用户程序清单](verification.md#真实程序离线编译与上游工具)，从固定版本的源代码构建完整 BusyBox 及 musl 静态和动态 `libc-test`，在 GICv3 单核上以相同的程序和初始磁盘对照 Linux。首次完整对照通过 228 项，`busybox.environment` 发现 `dmesg` 缺少根盘启动记录。内核改为在执行 1 号进程前把根盘挂载消息写入内核日志，修复后该用例和上游 BusyBox 批量脚本均通过定向复测。原版程序清单的多核对照、客体机离线 C 编译闭环以及更广的系统调用和应用对照仍待补充。
+`make inventory-userland-aarch64` 和 `make test-user-smp-programs-aarch64` 接入共用的 [229 项真实用户程序清单](verification.md#真实程序离线编译与上游工具)，以相同的程序和初始磁盘对照 Linux。单核测试验证了 `dmesg` 能从内核日志读取根盘启动记录。多核验收支持 1、2、4、8 核，并可选择 512 MiB 的 EL1 启动或 1 GiB 的 EL2 启动。原版 BusyBox 目录遍历覆盖从次级核查询网卡信息时的锁序，修复后同一程序可以在持有目录锁时通过网络协议互斥锁取得接口信息。客体机离线 C 编译闭环以及更广的系统调用和应用对照仍待补充。
+
+在 QEMU 11.1.4 的 Cortex-A57 和 GICv3 上，这八种配置共完成 1832 项对照。首轮通过 1831 项，1 GiB 单核的参考 Linux 上有一次 BusyBox `du` 遇到遍历中消失的进程目录。同配置复测通过该项，保留了首次失败记录。各配置中每个在线核都记录到 BoarOS 用户态发起的系统调用。
 
 ## 四、真实硬件开发板移植计划
 
