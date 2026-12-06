@@ -109,6 +109,8 @@ struct kernel_cpu {
     struct kernel_task *executing_task;
     uint64_t pauth_generation;
     uint32_t pauth_enabled;
+    const struct aarch64_pauth_key *kernel_apia;
+    struct aarch64_pauth_key user_apia;
     unsigned mte_user_control; /* Installed TCF0 and tag mask, expressed in prctl bit positions. */
     unsigned pmu_task_mask;
     uint16_t sve_vl;

@@ -71,6 +71,7 @@ enum arch_context_status arch_context_init(struct arch_switch_context *context, 
         .sp = stack, .lr = (uintptr_t)aarch64_scheduler_kernel_start, .tp = (uintptr_t)task,
         .x19_x29 = {(uintptr_t)entry, (uintptr_t)argument},
     };
+    aarch64_kernel_pauth_init_key(&context->kernel_apia);
     return ARCH_CONTEXT_STATUS_OK;
 }
 
@@ -81,6 +82,7 @@ enum arch_context_status arch_context_init_user(struct arch_switch_context *cont
     *context = (struct arch_switch_context){
         .sp = frame, .lr = (uintptr_t)aarch64_scheduler_user_start, .tp = (uintptr_t)task,
     };
+    aarch64_kernel_pauth_init_key(&context->kernel_apia);
     return ARCH_CONTEXT_STATUS_OK;
 }
 

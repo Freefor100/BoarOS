@@ -12,6 +12,47 @@ _Static_assert(sizeof(struct aarch64_pauth_key) == 16, "Linux AArch64 PAC key la
 /* Each secondary contributes before the boot CPU starts the next one. */
 static uint64_t user_isar1, user_isar2;
 static uint64_t next_generation;
+struct aarch64_pauth_key aarch64_kernel_apia;
+unsigned aarch64_kernel_pauth_ready;
+static uint64_t kernel_isar1, kernel_isar2;
+
+static inline void read_address_auth(uint64_t *isar1, uint64_t *isar2)
+{
+    __asm__ volatile("mrs %0, id_aa64isar1_el1\n\tmrs %1, S3_0_C0_C6_2" : "=r"(*isar1), "=r"(*isar2));
+}
+
+void aarch64_kernel_pauth_init(const uint8_t *seed, size_t size)
+{
+    uint64_t caps = aarch64_user_hwcap();
+    if (!(caps & (AARCH64_HWCAP_PACA | AARCH64_HWCAP_PACG)) || kernel_random_initialize(seed, size)) return;
+    if (!(caps & AARCH64_HWCAP_PACA)) return;
+    if (kernel_random_fill(&aarch64_kernel_apia, sizeof(aarch64_kernel_apia))) __builtin_trap();
+    read_address_auth(&kernel_isar1, &kernel_isar2);
+    kernel_isar1 &= AARCH64_ISAR1_PAUTH_ADDRESS;
+    kernel_isar2 &= AARCH64_ISAR2_PAUTH_ADDRESS;
+    __atomic_store_n(&aarch64_kernel_pauth_ready, 1, __ATOMIC_RELEASE);
+}
+
+/* This call changes the PAC key before returning to the nonreturning CPU
+ * entry routine. Neither frame may carry a PAC from the previous key. */
+__attribute__((target("branch-protection=none")))
+void aarch64_kernel_pauth_activate(void)
+{
+    if (!__atomic_load_n(&aarch64_kernel_pauth_ready, __ATOMIC_ACQUIRE)) return;
+    uint64_t isar1, isar2, control;
+    read_address_auth(&isar1, &isar2);
+    if ((isar1 & AARCH64_ISAR1_PAUTH_ADDRESS) != kernel_isar1 ||
+        (isar2 & AARCH64_ISAR2_PAUTH_ADDRESS) != kernel_isar2) __builtin_trap();
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
+    __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1\n\tmsr sctlr_el1, %2\n\tisb"
+                     :: "r"(aarch64_kernel_apia.low), "r"(aarch64_kernel_apia.high),
+                        "r"(control | (UINT64_C(1) << 31)) : "memory");
+}
+
+void aarch64_kernel_pauth_init_key(struct aarch64_pauth_key *key)
+{
+    if (aarch64_kernel_pauth_ready && kernel_random_fill(key, sizeof(*key))) __builtin_trap();
+}
 
 static uint64_t common_fields(uint64_t local, uint64_t current, uint64_t mask, int first)
 {
@@ -32,7 +73,7 @@ static uint64_t common_fields(uint64_t local, uint64_t current, uint64_t mask, i
 uint64_t aarch64_pauth_discover_cpu(unsigned logical)
 {
     uint64_t isar1, isar2;
-    __asm__ volatile("mrs %0, id_aa64isar1_el1\n\tmrs %1, S3_0_C0_C6_2" : "=r"(isar1), "=r"(isar2));
+    read_address_auth(&isar1, &isar2);
     user_isar1 = common_fields(isar1, user_isar1,
         AARCH64_ISAR1_PAUTH_ADDRESS | AARCH64_ISAR1_PAUTH_GENERIC, !logical);
     user_isar2 = common_fields(isar2, user_isar2,
@@ -109,7 +150,8 @@ void aarch64_pauth_install(const struct aarch64_pauth_state *state)
             :: "r"(state->keys[index].low), "r"(state->keys[index].high) : "memory")
         if (caps & AARCH64_HWCAP_PACA) {
             if (!cpu->pauth_generation) update_control = 1;
-            INSTALL_KEY(0, "S3_0_C2_C1_0", "S3_0_C2_C1_1"); /* APIAKey */
+            if (aarch64_kernel_pauth_ready) cpu->user_apia = state->keys[0];
+            else INSTALL_KEY(0, "S3_0_C2_C1_0", "S3_0_C2_C1_1"); /* APIAKey */
             INSTALL_KEY(1, "S3_0_C2_C1_2", "S3_0_C2_C1_3"); /* APIBKey */
             INSTALL_KEY(2, "S3_0_C2_C2_0", "S3_0_C2_C2_1"); /* APDAKey */
             INSTALL_KEY(3, "S3_0_C2_C2_2", "S3_0_C2_C2_3"); /* APDBKey */
@@ -122,7 +164,8 @@ void aarch64_pauth_install(const struct aarch64_pauth_state *state)
     if (update_control) {
         uint64_t control;
         __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
-        control = (control & ~control_bits(AARCH64_PAC_ADDRESS_KEYS)) | control_bits(state->enabled);
+        unsigned enabled = state->enabled | (aarch64_kernel_pauth_ready ? 1U : 0U);
+        control = (control & ~control_bits(AARCH64_PAC_ADDRESS_KEYS)) | control_bits(enabled);
         __asm__ volatile("msr sctlr_el1, %0" :: "r"(control) : "memory");
         cpu->pauth_enabled = state->enabled;
     }

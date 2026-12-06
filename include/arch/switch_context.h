@@ -8,8 +8,10 @@ struct arch_switch_context {
     uint64_t ra, sp, tp, fp, s[9];
 } __attribute__((aligned(16)));
 #elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/pauth.h>
 struct arch_switch_context {
     uint64_t sp, lr, x19_x29[11], tp;
+    struct aarch64_pauth_key kernel_apia;
 } __attribute__((aligned(16)));
 #else
 struct riscv_switch_context {

@@ -33,6 +33,11 @@ struct aarch64_pauth_state {
 };
 
 uint64_t aarch64_pauth_discover_cpu(unsigned logical);
+extern struct aarch64_pauth_key aarch64_kernel_apia;
+extern unsigned aarch64_kernel_pauth_ready;
+void aarch64_kernel_pauth_init(const uint8_t *seed, size_t size);
+void aarch64_kernel_pauth_activate(void);
+void aarch64_kernel_pauth_init_key(struct aarch64_pauth_key *);
 uint64_t aarch64_pauth_user_id(unsigned register_index);
 uint64_t aarch64_pauth_user_mask(void);
 void aarch64_pauth_init(struct aarch64_pauth_state *);

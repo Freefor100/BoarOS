@@ -1,4 +1,5 @@
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/pauth.h>
 #include <arch/aarch64/pmu.h>
 #include <arch/aarch64/psci.h>
 #include <arch/aarch64/smp.h>
@@ -158,7 +159,8 @@ void aarch64_smp_receive_ipi(void)
     }
 }
 
-_Noreturn void aarch64_secondary_main(struct secondary_boot *boot)
+_Noreturn __attribute__((target("branch-protection=none")))
+void aarch64_secondary_main(struct secondary_boot *boot)
 {
     struct kernel_cpu *cpu = kernel_cpu_current();
     uint64_t affinity;
@@ -166,6 +168,7 @@ _Noreturn void aarch64_secondary_main(struct secondary_boot *boot)
     if (!cpu->logical_id || cpu->logical_id >= topology.count || cpu != boot->cpu ||
         (affinity & AARCH64_MPIDR_AFFINITY) != cpu->hardware_id) __builtin_trap();
     aarch64_mmu_check_secondary();
+    aarch64_kernel_pauth_activate();
     aarch64_enable_user_features();
     kernel_cpu_secondary_attach(cpu, boot->stack_low, boot->stack_high);
     if (!aarch64_virt_local_irq_init()) __builtin_trap();

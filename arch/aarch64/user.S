@@ -3,14 +3,35 @@
     .equ KERNEL_FRAME_POINTER, 96
     .equ KERNEL_FRAME_TLS, 104
     .equ KERNEL_FRAME_DAIF, 112
+    .equ KERNEL_FRAME_APIA, 120
     .equ KERNEL_FRAME_SIZE, 128
 
     .text
+    .macro install_kernel_apia key, tmp, hi
+    cbz     \key, .Lno_apia\@
+    mrs     \tmp, sctlr_el1
+    tbz     \tmp, #31, .Lenable_apia\@
+    ldp     \tmp, \hi, [\key]
+    msr     S3_0_C2_C1_0, \tmp   // APIAKeyLo_EL1
+    msr     S3_0_C2_C1_1, \hi    // APIAKeyHi_EL1
+    b       .Lsync_apia\@
+.Lenable_apia\@:
+    // A task with instruction key A disabled left the kernel's key installed.
+    orr     \tmp, \tmp, #(1 << 31)
+    msr     sctlr_el1, \tmp
+.Lsync_apia\@:
+    isb
+.Lno_apia\@:
+    .endm
+
     .global aarch64_user_enter
     .type aarch64_user_enter, %function
 aarch64_user_enter:
-    mrs     x2, daif
+    mrs     x3, daif
     msr     daifset, #15
+    cbz     x2, .Lsave_kernel_frame
+    hint    #25                   // PACIASP with the current kernel key
+.Lsave_kernel_frame:
     sub     sp, sp, #KERNEL_FRAME_SIZE
     stp     x19, x20, [sp, #0]
     stp     x21, x22, [sp, #16]
@@ -18,9 +39,23 @@ aarch64_user_enter:
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
-    mrs     x3, tpidr_el0
-    stp     x0, x3, [sp, #KERNEL_FRAME_POINTER]
-    str     x2, [sp, #KERNEL_FRAME_DAIF]
+    mrs     x4, tpidr_el0
+    stp     x0, x4, [sp, #KERNEL_FRAME_POINTER]
+    stp     x3, x2, [sp, #KERNEL_FRAME_DAIF]
+
+    cbz     x2, .Lload_user_frame
+    cbz     x1, .Ldisable_user_apia
+    ldp     x3, x4, [x1]
+    msr     S3_0_C2_C1_0, x3      // APIAKeyLo_EL1
+    msr     S3_0_C2_C1_1, x4      // APIAKeyHi_EL1
+    b       .Lsync_user_apia
+.Ldisable_user_apia:
+    mrs     x3, sctlr_el1
+    bic     x3, x3, #(1 << 31)    // EnIA
+    msr     sctlr_el1, x3
+.Lsync_user_apia:
+    isb
+.Lload_user_frame:
 
     ldp     x1, x2, [x0, #AARCH64_USER_FRAME_SP]
     ldp     x3, x4, [x0, #AARCH64_USER_FRAME_PSTATE]
@@ -91,6 +126,8 @@ aarch64_user_irq:
     mrs     x1, spsr_el1
     mrs     x2, tpidr_el0
     stp     x1, x2, [x0, #AARCH64_USER_FRAME_PSTATE]
+    ldr     x4, [sp, #KERNEL_FRAME_APIA]
+    install_kernel_apia x4, x2, x3
     ldr     x2, [sp, #KERNEL_FRAME_DAIF]
     ldr     x3, [sp, #KERNEL_FRAME_TLS]
     msr     tpidr_el0, x3
@@ -101,9 +138,23 @@ aarch64_user_irq:
     ldp     x27, x28, [sp, #64]
     ldp     x29, x30, [sp, #80]
     add     sp, sp, #KERNEL_FRAME_SIZE
+    cbz     x4, .Lrestore_kernel_daif
+    hint    #29                   // AUTIASP after reinstalling the kernel key
+.Lrestore_kernel_daif:
     msr     daif, x2
     ret
     .size aarch64_user_irq, . - aarch64_user_irq
+
+    .global aarch64_user_fatal
+    .type aarch64_user_fatal, %function
+aarch64_user_fatal:
+    ldr     x0, [sp, #KERNEL_FRAME_APIA]
+    install_kernel_apia x0, x1, x2
+    mrs     x0, esr_el1
+    mrs     x1, elr_el1
+    mrs     x2, far_el1
+    b       aarch64_boot_exception
+    .size aarch64_user_fatal, . - aarch64_user_fatal
 
     .macro fpsimd_vectors op
     \op     q0,  q1,  [x0, #0]

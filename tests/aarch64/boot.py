@@ -11,7 +11,7 @@ import subprocess
 import time
 
 
-def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu, mte):
+def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu, mte, kernel_pauth):
     machine = f"virt,gic-version={gic_version}"
     if entry_level == 2:
         machine += ",virtualization=on"
@@ -70,6 +70,8 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_versi
         raise SystemExit(f"AArch64 EL{entry_level}, {memory} MiB boot failed. See {log}")
     if mte and b"AArch64 MTE allocation tags, aliases, COW, compound split and reuse passed\r\n" not in output:
         raise SystemExit(f"AArch64 EL{entry_level} allocation-tag checks missing. See {log}")
+    if kernel_pauth and b"AArch64 kernel return signing and per-task keys passed\r\n" not in output:
+        raise SystemExit(f"AArch64 EL{entry_level} kernel return signing checks missing. See {log}")
     frequency, pages = (int(value, 16) for value in stats.groups())
     if not frequency or not memory * 128 < pages < memory * 256:
         raise SystemExit(f"AArch64 boot memory accounting failed. See {log}")
@@ -80,6 +82,8 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_versi
         checks += ", hardware allocation tags and ownership"
     if scheduler:
         checks += ", timed wakeup and user preemption"
+    if kernel_pauth:
+        checks += ", kernel return signing and per-task keys"
     if disk:
         checks += ", VirtIO slot, block IRQ and ext4 /init"
     print(f"AArch64 {cpu}, EL{entry_level}, {memory} MiB, {pages} free pages, {checks}: PASS")
@@ -107,6 +111,7 @@ def main():
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--cpu", default="cortex-a57")
     parser.add_argument("--mte", action="store_true", help="enable and verify the allocation-tag backend")
+    parser.add_argument("--kernel-pauth", action="store_true", help="require kernel return signing checks")
     parser.add_argument("--gic-version", type=int, choices=(2, 3), default=2)
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--user", action="store_true")
@@ -115,6 +120,8 @@ def main():
     args = parser.parse_args()
     if args.mte and not args.user:
         parser.error("--mte requires --user")
+    if args.kernel_pauth and not args.scheduler:
+        parser.error("--kernel-pauth requires --scheduler")
     disk = ext4_fixture(args.kernel.parent) if args.block else None
     for memory, entry_level in ((512, 1), (1024, 2)):
         suffix = '' if args.gic_version == 2 else f'-gicv{args.gic_version}'
@@ -128,7 +135,7 @@ def main():
             run_disk = args.kernel.with_name(f"ext4-el{entry_level}-{memory}M{suffix}.img")
             shutil.copyfile(disk, run_disk)
         boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler, run_disk,
-             args.gic_version, args.cpu, args.mte)
+             args.gic_version, args.cpu, args.mte, args.kernel_pauth)
         if run_disk:
             run_disk.unlink()
 

@@ -248,6 +248,7 @@ void scheduler_task_collect(void)
 #elif defined(BOAROS_ARCH_AARCH64)
         aarch64_sve_release(&task->fpu);
         aarch64_sme_release(&task->fpu);
+        kernel_random_erase(&task->context.kernel_apia, sizeof(task->context.kernel_apia));
         if (task->arch.pauth.generation)
             kernel_random_erase(&task->arch.pauth, sizeof(task->arch.pauth));
 #endif

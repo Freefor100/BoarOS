@@ -11,10 +11,12 @@
 #include <kernel/physical_page.h>
 #include <kernel/scheduler.h>
 #include <kernel/task.h>
+#include <kernel/task_state.h>
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/tmpfs.h>
 #include <kernel/vfs.h>
+#include <platform/aarch64_virt.h>
 
 extern unsigned char __boot_stack_bottom[], __boot_stack_top[];
 extern unsigned char aarch64_scheduled_program[], aarch64_scheduled_program_end[];
@@ -22,21 +24,38 @@ extern unsigned char aarch64_scheduled_program[], aarch64_scheduled_program_end[
 struct worker_check {
     struct kernel_task *task;
     unsigned passes;
+    unsigned signed_link;
 };
+
+static int active_kernel_key_matches(const struct aarch64_pauth_key *key)
+{
+    uint64_t low, high;
+    __asm__ volatile("mrs %0, S3_0_C2_C1_0\n\tmrs %1, S3_0_C2_C1_1" : "=r"(low), "=r"(high));
+    return low == key->low && high == key->high;
+}
 
 static void check_worker(void *argument)
 {
     struct worker_check *check = argument;
+    uintptr_t link;
+    __asm__ volatile("mov %0, x30" : "=r"(link) :: "memory");
     uintptr_t stack = arch_current_stack();
     check->task = kernel_task_current();
     if (!check->task || check->task != arch_current_thread_get() || !arch_interrupt_is_enabled() ||
         stack < AARCH64_KERNEL_STACK_WINDOW_BASE ||
         stack - AARCH64_KERNEL_STACK_WINDOW_BASE >= AARCH64_KERNEL_STACK_WINDOW_SIZE)
         return;
+    if (aarch64_kernel_pauth_ready) {
+        uintptr_t stripped = link;
+        __asm__ volatile(".arch_extension pauth\n\txpaci %0" : "+r"(stripped));
+        check->signed_link = stripped != link;
+        if (!active_kernel_key_matches(&check->task->context.kernel_apia)) return;
+    }
     check->passes = 1;
     KERNEL_IRQ_SCOPE(irq);
     if (kernel_scheduler_yield_current() == KERNEL_SCHEDULER_STATUS_OK &&
-        check->task == kernel_task_current() && check->task == arch_current_thread_get())
+        check->task == kernel_task_current() && check->task == arch_current_thread_get() &&
+        (!aarch64_kernel_pauth_ready || active_kernel_key_matches(&check->task->context.kernel_apia)))
         check->passes = 2;
 }
 
@@ -167,6 +186,14 @@ int aarch64_test_scheduler(struct physical_page_allocator *allocator, uint32_t f
     }
     if (first.passes != 2 || second.passes != 2 || first.task == second.task)
         return 0x300 + 16 * first.passes + second.passes;
+    if (aarch64_kernel_pauth_ready) {
+        const struct aarch64_pauth_key *first_key = &first.task->context.kernel_apia;
+        const struct aarch64_pauth_key *second_key = &second.task->context.kernel_apia;
+        if ((!first.signed_link && !second.signed_link) ||
+            (first_key->low == second_key->low && first_key->high == second_key->high) ||
+            !active_kernel_key_matches(&aarch64_kernel_apia)) return 0x340;
+        aarch64_virt_puts("AArch64 kernel return signing and per-task keys passed\n");
+    }
     for (unsigned i = 0; i < 2; ++i) {
         struct kernel_thread_completion completion;
         if (kernel_scheduler_reap_one(&completion) || completion.kind != KERNEL_THREAD_KIND_KERNEL ||

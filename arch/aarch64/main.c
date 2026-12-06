@@ -1,13 +1,13 @@
 #include <arch/context.h>
 #include <arch/aarch64/features.h>
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/pauth.h>
 #include <arch/aarch64/smp.h>
 #include <kernel/boot_memory.h>
 #include <kernel/console.h>
 #include <kernel/cpu.h>
 #include <kernel/physical_page.h>
 #if defined(BOAROS_AARCH64_SCHED_TEST)
-#include <kernel/random.h>
 int aarch64_test_scheduler(struct physical_page_allocator *, uint32_t frequency);
 #endif
 #if defined(BOAROS_AARCH64_BLOCK_TEST)
@@ -68,7 +68,8 @@ static void *boot_page_access(uint64_t address)
     return aarch64_direct_pointer(address);
 }
 
-_Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
+_Noreturn __attribute__((target("branch-protection=none")))
+void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
 {
     aarch64_virt_console_init();
     aarch64_virt_puts("BoarOS: AArch64 QEMU virt, entry EL");
@@ -120,6 +121,10 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     kernel_console_putc('\n');
     if (!aarch64_virt_timer_check(timer_frequency)) boot_fail("virtual timer interrupt", 0);
     aarch64_enable_user_features();
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    aarch64_kernel_pauth_init(boot_info.rng_seed, boot_info.rng_seed_size);
+    aarch64_kernel_pauth_activate();
+#endif
 
     aarch64_virt_puts("AArch64 boot memory ready: MMU on, counter Hz=");
     print_hex(timer_frequency);
@@ -131,9 +136,6 @@ _Noreturn void aarch64_kernel_main(uint64_t dtb_address, unsigned entry_el)
     if (!aarch64_test_user(&page_allocator)) boot_fail("user execution", 0);
 #endif
 #ifdef BOAROS_AARCH64_SCHED_TEST
-    if ((aarch64_user_hwcap() & (AARCH64_HWCAP_PACA | AARCH64_HWCAP_PACG)) &&
-        kernel_random_initialize(boot_info.rng_seed, boot_info.rng_seed_size))
-        boot_fail("pointer authentication entropy", 0);
     int scheduler_status = aarch64_test_scheduler(&page_allocator, timer_frequency);
     if (scheduler_status) boot_fail("scheduler", scheduler_status);
     aarch64_virt_puts("AArch64 scheduled user tasks, timed wakeup and timer preemption passed\n");

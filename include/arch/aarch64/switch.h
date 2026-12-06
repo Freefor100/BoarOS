@@ -14,7 +14,7 @@ _Static_assert(offsetof(struct arch_switch_context, lr) == AARCH64_SWITCH_LR, "s
 _Static_assert(offsetof(struct arch_switch_context, x19_x29) == AARCH64_SWITCH_SAVED, "switch registers");
 
 void aarch64_kernel_context_switch(struct arch_switch_context *,
-                                   const struct arch_switch_context *);
+                                   const struct arch_switch_context *, const struct aarch64_pauth_key *);
 void aarch64_kernel_context_prepare(struct arch_switch_context *, uintptr_t,
                                     void (*)(void *), void *);
 /* The scheduler disables interrupts until the incoming stack owns execution. */

@@ -5,6 +5,7 @@
     .type aarch64_kernel_context_switch, %function
 aarch64_kernel_context_switch:
     /* The scheduler owns interrupt masking and CPU-local state. */
+    mov     x9, x2
     mov     x2, sp
     stp     x2, x30, [x0, #AARCH64_SWITCH_SP]
     stp     x19, x20, [x0, #(AARCH64_SWITCH_SAVED + 0)]
@@ -22,6 +23,12 @@ aarch64_kernel_context_switch:
     ldp     x27, x28, [x1, #(AARCH64_SWITCH_SAVED + 64)]
     ldr     x29, [x1, #(AARCH64_SWITCH_SAVED + 80)]
     mov     sp, x2
+    cbz     x9, 1f
+    ldp     x3, x4, [x9]
+    msr     S3_0_C2_C1_0, x3      // APIAKeyLo_EL1
+    msr     S3_0_C2_C1_1, x4      // APIAKeyHi_EL1
+    isb
+1:
     ret
     .size aarch64_kernel_context_switch, . - aarch64_kernel_context_switch
 

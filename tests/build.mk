@@ -1100,6 +1100,8 @@ test-aarch64-user: $(AARCH64_SHARED_USER_CHECK_OBJECTS)
 test-aarch64-scheduler:
 	$(MAKE) AARCH64_SCHED_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/scheduler-test kernel-aarch64
 	python3 -B tests/aarch64/boot.py --scheduler --kernel $(AARCH64_BUILD)/scheduler-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
+	python3 -B tests/aarch64/boot.py --scheduler --kernel-pauth --cpu max \
+	    --kernel $(AARCH64_BUILD)/scheduler-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
 
 .PHONY: test-aarch64-block
 test-aarch64-block:
@@ -1141,7 +1143,7 @@ prepare-aarch64-user-smp-test:
 
 test-aarch64-user-smp: $(AARCH64_BUILD)/user-smp-check/user-suite $(AARCH64_BUILD)/user-smp-check/code-sync prepare-aarch64-user-smp-test
 	python3 -B tests/aarch64/user-smp.py --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $< \
-	    --code-sync $(word 2,$^) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
+	    --code-sync $(word 2,$^) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$(AARCH64_CPU)"
 
 AARCH64_DYNAMIC := $(AARCH64_BUILD)/dynamic-runtime
 AARCH64_MUSL_ROOT := $(abspath $(AARCH64_DYNAMIC)/root)

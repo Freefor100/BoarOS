@@ -425,7 +425,7 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     }
     root.frequency = frequency;
     root.entry_level = entry_level;
-    if (kernel_random_initialize(info->rng_seed, info->rng_seed_size) ||
+    if ((!kernel_random_available() && kernel_random_initialize(info->rng_seed, info->rng_seed_size)) ||
         kernel_heap_init(&root.heap, allocator, heap_physical) ||
         kernel_exec_image_bind(allocator, aarch64_kernel_page_table()) ||
         kernel_shm_init(&root.heap, allocator) || kernel_sem_init(&root.heap) ||

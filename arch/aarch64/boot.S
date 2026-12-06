@@ -303,10 +303,10 @@ aarch64_secondary_entry:
     exception_vector .Lboot_exception
     exception_vector aarch64_user_sync
     exception_vector aarch64_user_irq
-    exception_vector .Lboot_exception
-    exception_vector .Lboot_exception
+    exception_vector aarch64_user_fatal
+    exception_vector aarch64_user_fatal
     .rept 4
-        exception_vector .Lboot_exception
+        exception_vector aarch64_user_fatal
     .endr
 .Lirq:
     sub     sp, sp, #176

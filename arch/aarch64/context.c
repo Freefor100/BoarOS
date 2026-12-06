@@ -5,7 +5,8 @@
 #include <kernel/irq.h>
 
 void aarch64_kernel_context_start(void);
-void aarch64_user_enter(struct aarch64_user_frame *);
+void aarch64_user_enter(struct aarch64_user_frame *, const struct aarch64_pauth_key *,
+                        const struct aarch64_pauth_key *);
 void aarch64_fpsimd_save(struct aarch64_fpsimd_state *);
 void aarch64_fpsimd_restore(const struct aarch64_fpsimd_state *);
 
@@ -24,7 +25,13 @@ void arch_context_switch(struct arch_switch_context *previous, const struct arch
     struct kernel_cpu *cpu = kernel_cpu_current();
     previous->tp = (uintptr_t)cpu->executing_task;
     cpu->executing_task = (void *)(uintptr_t)next->tp;
-    aarch64_kernel_context_switch(previous, next);
+    const struct aarch64_pauth_key *key = NULL;
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    if (aarch64_kernel_pauth_ready)
+        key = (next->kernel_apia.low || next->kernel_apia.high) ? &next->kernel_apia : &aarch64_kernel_apia;
+    cpu->kernel_apia = key;
+#endif
+    aarch64_kernel_context_switch(previous, next, key);
 }
 
 void aarch64_kernel_context_prepare(struct arch_switch_context *context, uintptr_t top,
@@ -42,7 +49,15 @@ void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root)
 {
     uint64_t previous = arch_mmu_current_context();
     if (arch_mmu_switch_context(root)) __builtin_trap();
-    aarch64_user_enter(frame);
+    const struct aarch64_pauth_key *user_key = NULL, *kernel_key = NULL;
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    if (aarch64_kernel_pauth_ready) {
+        struct kernel_cpu *cpu = kernel_cpu_current();
+        kernel_key = cpu->kernel_apia ? cpu->kernel_apia : &aarch64_kernel_apia;
+        if (cpu->pauth_enabled & 1U) user_key = &cpu->user_apia;
+    }
+#endif
+    aarch64_user_enter(frame, user_key, kernel_key);
     if (arch_mmu_switch_context(previous)) __builtin_trap();
 }
 
