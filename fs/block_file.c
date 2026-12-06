@@ -115,13 +115,14 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
     struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, size_t iov_count,
     uint64_t count, int writing, int positioned, uint64_t offset, int64_t *result)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    struct kernel_block_device *device = file->block;
+    struct kernel_block_device *disk = device->parent ? device->parent : device;
+    KERNEL_SERVICE_SCOPE_IF(service, !disk->raw_io_local);
     KERNEL_LOCK_SCOPE(position);
     if (!positioned) kernel_mutex_lock(&file->offset_lock, &position);
     if ((writing && !kernel_open_file_writable(file)) ||
         (!writing && !kernel_open_file_readable(file))) { *result = -KERNEL_EBADF; return 0; }
     if (!count) { *result = 0; return 0; }
-    struct kernel_block_device *device = file->block;
     if (writing && kernel_block_read_only(device)) { *result = -KERNEL_EPERM; return 0; }
     if (!positioned) offset = file->offset;
     uint64_t capacity = __atomic_load_n(&device->capacity_bytes, __ATOMIC_ACQUIRE);

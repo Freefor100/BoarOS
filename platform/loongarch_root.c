@@ -158,7 +158,11 @@ static int release_root(void)
     }
     if(had_network) {
         uint64_t block_irqs=0;
-        for(unsigned i=0;i<root.count;i++)block_irqs+=root.devices[i].device.statistics.interrupts;
+        for (unsigned i = 0; i < root.count; ++i) {
+            struct virtio_block_statistics statistics = {0};
+            virtio_block_get_statistics(&root.devices[i].device, &statistics);
+            block_irqs += statistics.interrupts;
+        }
         la_virt_puts("BoarOS: mixed IRQ rng-bytes=");la_virt_hex(root.rng.device.bytes);
         la_virt_puts(" rng-errors=");la_virt_hex(root.rng.device.errors);
         la_virt_puts(" rng-timeouts=");la_virt_hex(root.rng.device.timeouts);

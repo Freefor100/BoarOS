@@ -85,7 +85,7 @@ end
 
 
 def pin_qemu_threads(process, qmp_path, host_vcpus, host_io, *,
-                     riscv_kernel=None, gdb_socket=None, gdb='gdb'):
+                     riscv_kernel=None, gdb_socket=None, gdb='gdb', host_iothreads=None):
     """Pin paused TCG threads, optionally ordering BoarOS RV64 CPUs by logical ID."""
     if (riscv_kernel is None) != (gdb_socket is None):
         raise ValueError('RISC-V BoarOS kernel and GDB socket must be supplied together')
@@ -113,6 +113,11 @@ def pin_qemu_threads(process, qmp_path, host_vcpus, host_io, *,
             if command('query-status')['running']:raise ValueError('QEMU guest ran before thread pinning')
             cpus=sorted(command('query-cpus-fast'),key=lambda row:row['cpu-index'])
             iothreads=command('query-iothreads')
+            if host_iothreads is not None:
+                if set(host_iothreads) != {row['id'] for row in iothreads}:
+                    raise ValueError('QMP I/O thread IDs differ from affinity request')
+                if len(set([*host_vcpus, host_io, *host_iothreads.values()])) != len(host_vcpus) + 1 + len(iothreads):
+                    raise ValueError('QEMU main, vCPU and I/O threads need distinct host CPUs')
             if [row['cpu-index'] for row in cpus]!=list(range(len(host_vcpus))):
                 raise ValueError('QMP vCPU count differs from affinity request')
             threads={int(entry.name) for entry in (Path('/proc')/str(process.pid)/'task').iterdir()}
@@ -126,7 +131,9 @@ def pin_qemu_threads(process, qmp_path, host_vcpus, host_io, *,
                 return {'tid':tid,'host_cpus':actual}
             # QEMU starts with only the I/O CPU allowed, so later main-thread
             # workers inherit the same mask. TCG CPUs receive their own masks.
-            other=[pin(tid,host_io) for tid in sorted(threads-vcpu_tids)]
+            io_cpus = {row['thread-id']: host_iothreads[row['id']]
+                       for row in iothreads} if host_iothreads is not None else {}
+            other=[pin(tid,io_cpus.get(tid,host_io)) for tid in sorted(threads-vcpu_tids)]
             result={'guest_cpus':len(cpus),'main':next(row for row in other if row['tid']==process.pid),
                     'vcpus':[dict(pin(row['thread-id'],host_vcpus[index]),cpu_index=index)
                               for index,row in enumerate(cpus)],

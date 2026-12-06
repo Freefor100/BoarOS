@@ -91,15 +91,18 @@ static int assign_vector(struct virtio_pci_transport *p, unsigned offset, uint16
 static int map_queue_vectors(struct virtio_pci_transport *p)
 {
     for (uint32_t queues = p->prepared_queues; queues; queues &= queues - 1) {
-        pci_write(p, VIRTIO_REG_QUEUE_SEL, __builtin_ctz(queues));
-        if (!assign_vector(p, PCI_VIRTIO_QUEUE_VECTOR, 0)) return 0;
+        unsigned queue = __builtin_ctz(queues);
+        pci_write(p, VIRTIO_REG_QUEUE_SEL, queue);
+        if (!assign_vector(p, PCI_VIRTIO_QUEUE_VECTOR, p->queue_vectors ? queue : 0)) return 0;
     }
-    return p->msix.count == 1 || assign_vector(p, PCI_VIRTIO_CONFIG_VECTOR, 1);
+    return p->msix.count == 1 ||
+        assign_vector(p, PCI_VIRTIO_CONFIG_VECTOR, p->queue_vectors ? p->queue_vectors : 1);
 }
 
 static void disable_msix(struct virtio_pci_transport *p)
 {
     pci_msix_disable(&p->function, &p->msix);
+    p->queue_vectors = 0;
     struct pci_host *host = p->function.host;
     host->write(host->context, p->function.bdf, 4, 2, (p->function.command | 6) & ~0x401U);
 }
@@ -127,6 +130,34 @@ static int irq_register(void *context,uint32_t source,void (*handler)(void *),vo
     return source != PCI_VIRTIO_NO_PIN && host->register_irq(host->context, source, handler, owner);
 }
 
+static int register_queue_irqs(void *context, uint32_t source, void (*handler)(void *),
+                               void *const *owners, unsigned count)
+{
+    struct virtio_pci_transport *p = context;
+    if (source != p->irq || p->handler || count < 2 || count >= PCI_MSIX_MAX_VECTORS)
+        return 0;
+    if (p->prepared_queues != (1U << count) - 1) return 0;
+
+    struct pci_msix_request requests[PCI_MSIX_MAX_VECTORS];
+    for (unsigned i = 0; i < count; ++i)
+        requests[i] = (struct pci_msix_request){handler, owners[i], (int)i};
+    requests[count] = (struct pci_msix_request){msix_config_interrupt, p, 0};
+    p->handler = handler;
+    p->irq_owner = owners[0];
+    if (pci_msix_enable(&p->function, &p->msix, requests, count + 1)) {
+        p->queue_vectors = count;
+        if (map_queue_vectors(p)) {
+            struct pci_host *host = p->function.host;
+            host->write(host->context, p->function.bdf, 4, 2, (p->function.command | 0x406U) & ~1U);
+            return 1;
+        }
+        disable_msix(p);
+    }
+    p->handler = NULL;
+    p->irq_owner = NULL;
+    return 0;
+}
+
 static void irq_unregister(void *context,uint32_t source,void *owner)
 {
     struct virtio_pci_transport *p = context;
@@ -147,8 +178,9 @@ static enum virtio_status prepare_queue(void *context,uint16_t queue)
     uint64_t offset=(uint64_t)*(volatile uint16_t *)(p->common+PCI_VIRTIO_QUEUE_NOTIFY)*p->caps.notify_multiplier;
     if((offset&1) || offset>p->caps.notify.length-2)return VIRTIO_UNSUPPORTED;
     /* Device reset clears the event selections while the PCI vectors stay owned. */
-    if (p->msix.count && (!assign_vector(p, PCI_VIRTIO_QUEUE_VECTOR, 0) ||
-        (!p->prepared_queues && p->msix.count > 1 && !assign_vector(p, PCI_VIRTIO_CONFIG_VECTOR, 1))))
+    if (p->msix.count && (!assign_vector(p, PCI_VIRTIO_QUEUE_VECTOR, p->queue_vectors ? queue : 0) ||
+        (!p->prepared_queues && p->msix.count > 1 &&
+         !assign_vector(p, PCI_VIRTIO_CONFIG_VECTOR, p->queue_vectors ? p->queue_vectors : 1))))
         return VIRTIO_DEVICE;
     p->prepared_queues |= UINT32_C(1) << queue;
     p->queue_notify[queue]=(volatile uint16_t *)(p->notify+offset);return VIRTIO_OK;
@@ -197,7 +229,7 @@ enum virtio_status virtio_pci_transport_initialize(struct virtio_pci_transport *
         .kind=VIRTIO_TRANSPORT_PCI,.config_size=p->caps.device.length,
         .access_platform=host->dma_translated,
         .ops={pci_read,pci_write,pci_config,pci_ack,irq_register,irq_unregister,prepare_queue,
-              pci_dma_map,pci_dma_unmap}};
+              pci_dma_map,pci_dma_unmap,register_queue_irqs}};
     /* 先确认旧queue停止，再开启bus-master；失败保留真实BAR owner。 */
     result=virtio_transport_reset(&p->transport);
     if(result!=VIRTIO_OK)return result;

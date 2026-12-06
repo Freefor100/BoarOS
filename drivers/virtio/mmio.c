@@ -43,6 +43,6 @@ enum virtio_status virtio_mmio_transport_initialize(struct virtio_transport *out
     t->quiescent=0;t->negotiated=0;t->started=0;t->features=0;
     t->ops.read=mmio_read;t->ops.write=mmio_write;t->ops.config_read=mmio_config;
     t->ops.ack_interrupt=mmio_ack;t->ops.register_irq=register_irq;
-    t->ops.unregister_irq=unregister_irq;t->ops.prepare_queue=NULL;
+    t->ops.unregister_irq=unregister_irq;t->ops.prepare_queue=NULL;t->ops.register_queue_irqs=NULL;
     return VIRTIO_OK;
 }

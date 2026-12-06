@@ -13,7 +13,7 @@ struct virtio_pci_transport {
     void (*handler)(void *);
     void *irq_owner;
     uint32_t irq, prepared_queues;
-    uint8_t config_pending;
+    uint8_t config_pending, queue_vectors;
 };
 /* Modern and transitional identities; modern capabilities are checked at init. */
 int virtio_pci_device_matches(struct pci_host *,uint16_t,uint32_t);

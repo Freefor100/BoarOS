@@ -49,6 +49,7 @@ struct virtio_block_statistics {
 };
 
 #define VIRTIO_BLOCK_REQUEST_SLOTS (BOAROS_PAGE_SIZE > 4096 ? 16U : 8U)
+#define VIRTIO_BLOCK_MAX_QUEUES 8U
 #define VIRTIO_BLOCK_BATCH_SLOTS 8U
 #define VIRTIO_BLOCK_BATCH_WORKSPACE_BYTES 2048U
 #define VIRTIO_BLOCK_BATCH_POOL_PAGES \
@@ -85,6 +86,12 @@ struct virtio_block_device {
 #endif
     struct kernel_wait_queue admission, idle, slots, slots_low, descriptors, workspaces;
     struct virtio_block_statistics statistics;
+    /* Queue zero owns the block device, transport, and disk-wide lock.
+     * Additional queues borrow that owner and keep separate rings and pools. */
+    struct virtio_block_device *disk, *extra_queues;
+    uint64_t extra_queue_pages;
+    uint16_t queue_index, queue_count;
+    unsigned extra_queue_order;
 };
 
 enum virtio_block_status virtio_block_init(struct virtio_block_device *,

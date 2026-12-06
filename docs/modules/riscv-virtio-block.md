@@ -1,6 +1,6 @@
 # VirtIO 块设备与通用块层
 
-BoarOS 的存储栈分为上下两层：下层是跨架构共用的 VirtIO 块设备驱动（`drivers/virtio/block.c`），依托[共用 VirtIO 框架](virtio-framework.md)统一驱动 RISC-V MMIO 与 LoongArch PCI 磁盘；上层是通用块设备层（`kernel/block.c`）与块设备文件接口（`fs/block_file.c`），负责整盘与分区管理、读写锁排序、裸设备字节与直接 I/O（Direct I/O，DIO）、`ioctl` 控制及统计导出。设备树发现详见[DTB 与启动内存布局](dtb-memory.md)，文件系统语义见[VFS 与 ext4 模块](vfs-ext4.md)。
+BoarOS 的存储栈分为上下两层：下层是跨架构共用的 VirtIO 块设备驱动（`drivers/virtio/block.c`），依托[共用 VirtIO 框架](virtio-framework.md)统一驱动 RISC-V 和 AArch64 的内存映射输入输出（Memory-Mapped I/O，MMIO）磁盘，以及 LoongArch 和 AArch64 的外设组件互连（Peripheral Component Interconnect，PCI）磁盘；上层是通用块设备层（`kernel/block.c`）与块设备文件接口（`fs/block_file.c`），负责整盘与分区管理、读写锁排序、裸设备字节与直接 I/O（Direct I/O，DIO）、`ioctl` 控制及统计导出。设备树发现详见[DTB 与启动内存布局](dtb-memory.md)，文件系统语义见[VFS 与 ext4 模块](vfs-ext4.md)。
 
 ---
 
@@ -10,10 +10,10 @@ BoarOS 的存储栈分为上下两层：下层是跨架构共用的 VirtIO 块�
 | :--- | :--- |
 | `kernel/block.c`、`include/kernel/block.h` | 通用块设备注册表、MBR/GPT 分区扫描、两级读写锁（`phase_barrier` / `transfer_lock`）、批量与阶段写入入口、17 列块统计 |
 | `fs/block_file.c` | 裸块设备节点打开/独占声明（`O_EXCL`）、非对齐字节读写、`O_DIRECT` 与 `BLK*` 系列 `ioctl` |
-| `drivers/virtio/block.c`、`include/kernel/virtio_block.h` | VirtIO 块核心：8 请求槽、64 描述符散列-聚集（Scatter-Gather，SG）、中转区读-改-写（RMW）、`FLUSH` 屏障、优先级预留与故障诊断 |
-| `arch/riscv/virtio_mmio_block.c`、`drivers/virtio/pci_block.c` | 平台薄适配层：RISC-V PLIC 中断与 MMIO 绑定、LoongArch 现代 PCI 绑定与所有权跟踪 |
+| `drivers/virtio/block.c`、`include/kernel/virtio_block.h` | VirtIO 块核心：每队列独立请求槽、64 描述符散列-聚集（Scatter-Gather，SG）、中转区读-改-写（RMW）、`FLUSH` 屏障、优先级预留与故障诊断 |
+| `arch/riscv/virtio_mmio_block.c`、`drivers/virtio/pci_block.c` | 平台薄适配层：RISC-V 中断与 MMIO 绑定、LoongArch 和 AArch64 现代 PCI 绑定与所有权跟踪 |
 
-在多核（SMP）配置下，**任意 CPU 上的任务都可以直接调用块层的读、写、批量读写、日志阶段写入和 `FLUSH` 接口**，而设备初始化、中断处理与最终销毁由 CPU0 执行。为了兼顾高并发对齐读写与非对齐读-改-写（Read-Modify-Write，RMW）的数据一致性，通用块层在物理父盘上维护两把固定加锁顺序的可睡眠读写锁：
+在对称多处理（Symmetric Multiprocessing，SMP）配置下，任意处理器核心都可以调用块层的读、写、批量读写、日志阶段写入和 `FLUSH` 接口。设备初始化和销毁仍由 CPU0 执行。现代 VirtIO 裸块设备的数据读写留在调用核，由中断路由决定完成处理所在的核。为了兼顾高并发对齐读写与非对齐读-改-写（Read-Modify-Write，RMW）的数据一致性，通用块层在物理父盘上维护两把固定加锁顺序的可睡眠读写锁：
 
 ```mermaid
 flowchart LR
@@ -41,9 +41,10 @@ flowchart LR
 
 ### 2.1 设备发现、特性协商与内存布局
 
-- **发现与传输**：RISC-V 平台从设备树（DTB）收集所有 `compatible = "virtio,mmio"` 节点，按物理地址排序并拒绝重叠，成功初始化的块设备全部登记（首个为根盘）。同时支持 Legacy v1 与 Modern v2 MMIO，LoongArch 平台经 Modern v2 PCI 接入。
+- **发现与传输**：RISC-V 平台从设备树（DTB）收集所有 `compatible = "virtio,mmio"` 节点，按物理地址排序并拒绝重叠，成功初始化的块设备全部登记（首个为根盘）。同时支持 Legacy v1 与 Modern v2 MMIO。LoongArch 经 Modern v2 PCI 接入，AArch64 支持 Modern v2 MMIO 和 PCI。
 - **特性协商**：尝试协商只读 `VIRTIO_BLK_F_RO`（bit 5）、持久化刷新 `VIRTIO_BLK_F_FLUSH`（bit 9）、单段上限 `VIRTIO_BLK_F_SIZE_MAX`（bit 1）与最大段数 `VIRTIO_BLK_F_SEG_MAX`（bit 2）。若设备声明只读，则将写回调全部置空。驱动不协商 `CONFIG_WCE`，因此 `VIRTIO_BLK_F_FLUSH` 存在即视为回写模式（`KERNEL_BLOCK_CACHE_WRITEBACK`），缺失即视为直写模式（`KERNEL_BLOCK_CACHE_WRITETHROUGH`）。
-- **队列与请求槽布局**：
+- **多队列协商。** 现代设备可以通过 `VIRTIO_BLK_F_MQ` 报告 `num_queues`。BoarOS 使用设备报告的队列数、启动时的处理器数和 8 三者中的最小值。传统设备和单核来宾使用一条队列。在 QEMU 启动命令中给具体设备设置 `num-queues=1` 或 `num-queues=4`，即可控制设备向内核提供的队列数。
+- **队列与请求槽布局。** 下列资源按队列分配。
 
 | 资源项 | 规格说明 |
 | :--- | :--- |
@@ -65,12 +66,13 @@ flowchart LR
 ### 2.3 优先级预留、中断与等待语义
 
 - **前台保护（优先级预留）**：后台脏页写回使用低优先级（`KERNEL_BLOCK_PRIO_LOW`）。当槽总数 `> 4` 时为前台保留 2 个请求槽（`total > 1` 时保留 1 个，`total == 1` 时不保留），且当普通等待队列 `slots` 或 `descriptors` 非空时让行；队列容量 `≥ 12` 时，低优先级批量请求至少要求 12 个空闲描述符才启动提交（小队列降为 3 个）。
-- **轮询与中断协作**：启动早期采用显式轮询；启用外部中断控制器（RISC-V PLIC / LoongArch PCH-PIC）后，任务在等待前会先轻量检查 `used->index`（无进展时不访问中断寄存器），登记等待后再次检查，若 DMA 已就绪则不进入睡眠。真实中断总是**先确认设备中断再收割完成环**，确保确认期间新到达的完成项不会丢失通知。
+- **提交与中断路由。** 数据调用按开始时所在的逻辑核选择队列。调用等待完成期间保留原队列。现代 PCI 优先为每条数据队列申请一个扩展消息信号中断（Message Signaled Interrupts Extended，MSI-X）向量，并将队列号与目标核对应。设备另有一个配置变化向量。使用 MMIO 或 PCI 只能取得共享中断时，一个处理程序确认中断后检查全部已启用的队列。单队列 PCI 设备沿用平台自动分配向量的策略。
+- **轮询与中断协作。** 启动早期采用显式轮询。任务在登记等待前后检查本队列的 `used->index`，发现已完成项就回收。多队列轮询保留待处理中断，供中断处理程序唤醒其他队列的等待者。队列各自保存请求槽、描述符和等待记录，同一块盘仍使用一把短锁保护发布、完成与全盘状态更新。
 - **直接描述符链的提交**。驱动选择空闲描述符时一并取得占用位图。提交时，队列登记该位图，核对可用范围及所有权，再发布请求。锁调试构建会回读描述符链并验证位图。完成后由队列按原位图归还描述符。
 - **细粒度等待队列**：驱动分别维护入场 `admission`、刷新排空 `idle`、普通槽 `slots`、低优先级槽 `slots_low`、描述符 `descriptors`、批量工作区 `workspaces` 等待队列。每个请求槽及批量工作区还有各自的完成队列 `done`。设备结束直接内存访问（Direct Memory Access，DMA）后，中断处理程序在设备锁内发布完成结果、归还描述符，并借用唯一等待线程的记录，保存本次等待的代次。释放设备锁后再通知线程。其他核可以在通知期间提交和回收独立请求，调度器按保存的代次处理通知。原调用者消费结果（包括中转区拷贝）后归还请求槽，并通知槽位等待者。
 - **持久化屏障（`FLUSH`）与超时策略**：
-  - `FLUSH` 登记后暂停接纳新请求。已经入场的写调用继续提交并完成各自的剩余分片，已入场的读调用继续独立推进。所有先前的写调用结束后，驱动取得请求槽和两个描述符，发出类型 4 的刷新请求并重新接纳读取。后续写入和下一次刷新等到当前刷新报告完成。块层在物理父盘上持有共享传输资格，因此跨分区的读取也能推进。扇区读改写和设备配置修改仍须取得独占资格。直写设备使用相同的写入排空条件。
-  - **普通读写 30 秒超时**：从发布时刻起以平台时钟频率计算 30 秒期限；到期重查仍无进展时输出故障现场并执行同步复位，确认 DMA 停止后向所有在途请求交付 `TIMEOUT`，设备进入失败态。
+  - `FLUSH` 登记后暂停接纳新请求。已经入场的写调用继续提交并完成各自的剩余分片，已入场的读调用继续独立推进。所有队列上已经接纳的写调用结束后，驱动在队列 0 取得请求槽和两个描述符，发出类型 4 的刷新请求并重新接纳读取。后续写入和下一次刷新等到当前刷新报告完成。块层在物理父盘上持有共享传输资格，因此跨分区的读取也能推进。扇区读改写和设备配置修改仍须取得独占资格。直写设备使用相同的写入排空条件。
+  - **普通读写 30 秒超时**：从发布时刻起以平台时钟频率计算 30 秒期限；到期重查仍无进展时输出故障现场并执行同步复位，确认整块盘的 DMA 停止后向所有队列的在途请求交付 `TIMEOUT`，设备进入失败态。
   - **绝对期限的检查**。启用中断后，调度器检查已提交请求的绝对期限，驱动收到超时通知后重新检查设备完成环。轮询路径由驱动读取时钟并检查期限。
   - **`FLUSH` 持久等待**：后端同步无固定时间上界，因此 `FLUSH` 每 30 秒检查一次；若仍未完成，打印等待提示并顺延 30 秒期限，**不重发、不复位，也不虚报持久化成功**。
 

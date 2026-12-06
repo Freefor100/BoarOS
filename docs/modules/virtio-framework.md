@@ -65,6 +65,9 @@ VirtIO 规范要求驱动按固定顺序与设备握手，避免设备在描述�
 
 > 传输操作表 `struct virtio_transport_ops` 在初始化时以**按值复制**保存在 `struct virtio_transport` 内，而非保存外部指针。在 RISC-V 启动早期物理别名地址阶段，`virtio_mmio_transport_initialize()` 逐项写入函数地址，确保基于当前程序计数器（PC）解析，避免引用高地址静态常量表。
 
+
+多队列 VirtIO 块设备通过可选的 `register_queue_irqs()` 为每条数据队列申请一个扩展消息信号中断（Message Signaled Interrupts Extended，MSI-X）向量。PCI 适配器复用非易失性存储器快速接口（NVM Express，NVMe）使用的 `pci_msix_enable()` 与平台的分核路由。配置变化有独立向量，交给主队列所属的处理程序。分配独立向量失败时，设备保留已有队列并改用共享向量或引脚中断。销毁时先复位设备，再撤销路由并等待已开始的中断处理退出，最后释放队列内存。
+
 ---
 
 ## 三、分裂虚拟队列：描述符所有权、批量发布与收割
