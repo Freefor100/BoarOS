@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/perf_event.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/reboot.h>
@@ -135,6 +137,151 @@ static void pin(unsigned cpu)
     CHECK(sched_getcpu() == (int)cpu);
 }
 
+enum { SAMPLE_PERIOD = 65536, SAMPLE_RING_SIZE = 65536, SAMPLE_MAPPING_SIZE = SAMPLE_RING_SIZE + 4096 };
+extern char pmu_work_begin[], pmu_work_end[];
+
+static __attribute__((noinline, noclone)) void sample_work(unsigned iterations)
+{
+    __asm__ volatile("pmu_work_begin:\n\tsubs %w0, %w0, #1\n\tb.ne pmu_work_begin\n\tpmu_work_end:"
+        : "+r"(iterations) :: "cc");
+}
+
+static int open_sample(unsigned config, int pid, int cpu)
+{
+    struct perf_event_attr attr = {
+        .size = sizeof(attr), .type = PERF_TYPE_HARDWARE, .config = config, .disabled = 1,
+        .exclude_kernel = 1, .exclude_hv = 1, .sample_period = SAMPLE_PERIOD, .wakeup_events = 1,
+        .sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CPU | PERF_SAMPLE_PERIOD,
+        .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING |
+            PERF_FORMAT_ID | PERF_FORMAT_LOST,
+    };
+    return syscall(SYS_perf_event_open, &attr, pid, cpu, -1, 0UL);
+}
+
+static void read_ring(const char *data, uint64_t offset, void *value, size_t size)
+{
+    offset &= SAMPLE_RING_SIZE - 1;
+    size_t first = SAMPLE_RING_SIZE - offset;
+    if (first > size) first = size;
+    memcpy(value, data + offset, first);
+    memcpy((char *)value + first, data, size - first);
+}
+
+static unsigned read_samples(struct perf_event_mmap_page *ring, unsigned cpu, int migrated)
+{
+    CHECK(ring->data_offset == 4096 && ring->data_size == SAMPLE_RING_SIZE);
+    const char *data = (const char *)ring + ring->data_offset;
+    uint64_t head = __atomic_load_n(&ring->data_head, __ATOMIC_ACQUIRE);
+    uint64_t offset = ring->data_tail;
+    CHECK(head >= offset && head - offset <= SAMPLE_RING_SIZE);
+    unsigned found = 0;
+    unsigned kernel = 0, user = 0;
+    while (offset < head) {
+        struct perf_event_header header;
+        read_ring(data, offset, &header, sizeof(header));
+        CHECK(header.size >= sizeof(header) && header.size <= head - offset);
+        if (header.type == PERF_RECORD_SAMPLE) {
+            struct sample_fields { uint64_t ip; uint32_t pid, tid, cpu, reserved; uint64_t period; } sample;
+            CHECK(header.size == sizeof(header) + sizeof(sample));
+            read_ring(data, offset + sizeof(header), &sample, sizeof(sample));
+            CHECK(sample.pid == 1 && sample.tid == 1 && (sample.cpu == cpu || (migrated && !sample.cpu)) &&
+                  sample.period == SAMPLE_PERIOD);
+            unsigned mode = header.misc & PERF_RECORD_MISC_CPUMODE_MASK;
+            if (mode == PERF_RECORD_MISC_USER) {
+                ++user;
+                if (sample.cpu == cpu && sample.ip >= (uintptr_t)pmu_work_begin &&
+                    sample.ip < (uintptr_t)pmu_work_end) ++found;
+            } else {
+                CHECK(mode == PERF_RECORD_MISC_KERNEL);
+                ++kernel;
+            }
+        }
+        offset += header.size;
+    }
+    __atomic_store_n(&ring->data_tail, offset, __ATOMIC_RELEASE);
+    printf("AArch64 PMU CPU %u samples user=%u kernel=%u in-loop=%u\n", cpu, user, kernel, found);
+    return found;
+}
+
+static struct perf_event_mmap_page *map_samples(int fd)
+{
+    void *mapping = mmap(NULL, SAMPLE_MAPPING_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(mapping != MAP_FAILED);
+    return mapping;
+}
+
+static uint64_t read_sample_count(int fd)
+{
+    struct { struct count count; uint64_t lost; } result;
+    CHECK(read(fd, &result, sizeof(result)) == sizeof(result));
+    CHECK(result.count.running == result.count.enabled && result.count.id);
+    printf("AArch64 PMU sampled event value=%llu lost=%llu\n",
+           (unsigned long long)result.count.value, (unsigned long long)result.lost);
+    return result.count.value;
+}
+
+static void sample_tests(unsigned config, int per_cpu)
+{
+    cpu_set_t allowed;
+    CHECK(sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_ISSET(0, &allowed));
+    pin(0);
+    int fd = open_sample(config, 0, -1);
+    CHECK(fd >= 0);
+    struct perf_event_mmap_page *task = map_samples(fd), *cpu = NULL;
+    int cpu_fd = -1;
+    if (per_cpu) {
+        cpu_fd = open_sample(config, -1, 0);
+        CHECK(cpu_fd >= 0);
+        cpu = map_samples(cpu_fd);
+        control(cpu_fd, PERF_EVENT_IOC_ENABLE);
+    }
+    control(fd, PERF_EVENT_IOC_ENABLE);
+    const unsigned iterations = 20000000U;
+    sample_work(iterations);
+    struct pollfd ready = {fd, POLLIN, 0};
+    CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
+    CHECK(read_samples(task, 0, 0) > 1);
+    if (cpu) {
+        control(cpu_fd, PERF_EVENT_IOC_DISABLE);
+        CHECK(read_samples(cpu, 0, 0) > 1);
+        CHECK(read_sample_count(cpu_fd) >= SAMPLE_PERIOD);
+    }
+    if (CPU_ISSET(1, &allowed)) {
+        /* Keep the event enabled over the handoff. A few late records from
+         * CPU0 can share the batch with samples from the migrated thread. */
+        pin(1);
+        sample_work(iterations);
+        CHECK(read_samples(task, 1, 1) > 1);
+    }
+    control(fd, PERF_EVENT_IOC_DISABLE);
+    uint64_t head = __atomic_load_n(&task->data_head, __ATOMIC_ACQUIRE);
+    uint64_t stopped = read_sample_count(fd);
+    sample_work(200000);
+    CHECK(stopped >= SAMPLE_PERIOD && read_sample_count(fd) == stopped);
+    CHECK(__atomic_load_n(&task->data_head, __ATOMIC_ACQUIRE) == head);
+    control(fd, PERF_EVENT_IOC_RESET);
+    CHECK(read_sample_count(fd) == 0);
+    if (config == PERF_COUNT_HW_CPU_CYCLES) {
+        int current_cpu = sched_getcpu();
+        CHECK(current_cpu >= 0);
+        (void)read_samples(task, (unsigned)current_cpu, 1);
+        int count = open_count(PERF_TYPE_HARDWARE, config, 0, -1, 1, 0);
+        CHECK(count >= 0);
+        control(fd, PERF_EVENT_IOC_ENABLE);
+        control(count, PERF_EVENT_IOC_ENABLE);
+        sample_work(iterations);
+        CHECK(read_samples(task, (unsigned)current_cpu, 0) > 1);
+        control(count, PERF_EVENT_IOC_DISABLE);
+        CHECK(read_count(count).value >= SAMPLE_PERIOD && close(count) == 0);
+        sample_work(iterations);
+        CHECK(read_samples(task, (unsigned)current_cpu, 0) > 1);
+        control(fd, PERF_EVENT_IOC_DISABLE);
+    }
+    if (cpu) CHECK(munmap(cpu, SAMPLE_MAPPING_SIZE) == 0 && close(cpu_fd) == 0);
+    CHECK(munmap(task, SAMPLE_MAPPING_SIZE) == 0 && close(fd) == 0);
+    CHECK(sched_setaffinity(0, sizeof(allowed), &allowed) == 0);
+}
+
 static void wait_for(atomic_uint *phase, unsigned expected, int yield)
 {
     while (atomic_load_explicit(phase, memory_order_acquire) != expected)
@@ -189,6 +336,7 @@ static void task_and_cpu_tests(void)
     work(32768);
     CHECK(read_count(per_task).value == after.value && read_count(per_cpu).value == stopped);
     CHECK(close(per_task) == 0 && close(per_cpu) == 0 && munmap(phase, 4096) == 0);
+    CHECK(sched_setaffinity(0, sizeof(allowed), &allowed) == 0);
 }
 
 int main(void)
@@ -200,14 +348,21 @@ int main(void)
     if (cycles >= 0) {
         control_tests(cycles);
         record("controls", 1);
-        record("instructions", instructions());
+        unsigned retired = instructions();
+        record("instructions", retired);
         task_and_cpu_tests();
         record("targets", 1);
+        sample_tests(PERF_COUNT_HW_CPU_CYCLES, 1);
+        record("cycles-overflow", 1);
+        if (retired) sample_tests(PERF_COUNT_HW_INSTRUCTIONS, 0);
+        record("instructions-overflow", retired);
     } else {
         CHECK(errno == ENOENT || errno == ENODEV || errno == EOPNOTSUPP);
         record("controls", 0);
         record("instructions", instructions());
         record("targets", 0);
+        record("cycles-overflow", 0);
+        record("instructions-overflow", 0);
     }
     printf("ABI END %u\n", records);
     sync();

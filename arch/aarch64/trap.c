@@ -234,7 +234,7 @@ _Noreturn void aarch64_scheduler_user_start(void)
 #if BOAROS_USER_SMP
             kernel_cpu_current()->user_local_interrupts++;
 #endif
-            aarch64_virt_handle_irq(1);
+            aarch64_virt_handle_irq(1, frame->user.pc);
         } else
             dispatch_user_exception(task, frame);
     }

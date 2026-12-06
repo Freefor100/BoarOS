@@ -1,5 +1,8 @@
 #ifndef BOAROS_BPF_PRIVATE_H
 #define BOAROS_BPF_PRIVATE_H
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/pmu.h>
+#endif
 #include <kernel/bpf.h>
 #include <kernel/bpf_map.h>
 #include <kernel/bpf_vm.h>
@@ -104,6 +107,7 @@ struct bpf_perf {
     uint32_t wakeup_events;
     uint64_t *sample_words;
 #if defined(BOAROS_ARCH_AARCH64)
+    struct aarch64_pmu_sample pmu_sample;
     unsigned pmu_mask;
     uint8_t hardware, pmu_subscribed;
     uint64_t pmu_time, pmu_time_start;

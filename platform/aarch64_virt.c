@@ -1,5 +1,6 @@
 #include <arch/context.h>
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/pmu.h>
 #include <arch/aarch64/smp.h>
 #include <arch/bus.h>
 #include <arch/platform_io.h>
@@ -118,7 +119,7 @@ enum {
     GICR_SGI_FRAME = 0x10000, GICR_FRAME_PAIR = 2 * GICR_SGI_FRAME,
     GICC_CONTROL = 0x00, GICC_PRIORITY_MASK = 0x04,
     GICC_ACKNOWLEDGE = 0x0c, GICC_END = 0x10, GICC_RUNNING_PRIORITY = 0x14,
-    VIRTUAL_TIMER_IRQ = 27, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
+    VIRTUAL_PMU_IRQ = 23, VIRTUAL_TIMER_IRQ = 27, GIC_SPI_BASE = 32, GIC_SPURIOUS_FIRST = 1020,
 };
 #define GICD_WRITE_PENDING (UINT32_C(1) << 31)
 
@@ -242,7 +243,8 @@ static int gic_v3_local_init(struct local_interrupts *local, uint32_t mask)
     sgi[GICD_ACTIVE_CLEAR / 4] = UINT32_MAX;
     sgi[GICD_GROUP / 4] = UINT32_MAX;
     if (!gic_wait(&rd[GICR_CONTROL / 4], GICR_WRITE_PENDING, 0)) return 0;
-    sgi[(GICD_CONFIGURATION + 4) / 4] &= ~(3U << (2 * (VIRTUAL_TIMER_IRQ - 16)));
+    sgi[(GICD_CONFIGURATION + 4) / 4] &= ~((3U << (2 * (VIRTUAL_TIMER_IRQ - 16))) |
+                                          (3U << (2 * (VIRTUAL_PMU_IRQ - 16))));
     volatile uint8_t *bytes = (volatile uint8_t *)sgi;
     for (uint32_t enabled = mask; enabled; enabled &= enabled - 1)
         bytes[GICD_PRIORITY + __builtin_ctz(enabled)] = 0x80;
@@ -272,6 +274,9 @@ int aarch64_virt_local_irq_init(void)
 {
     struct local_interrupts *local = local_interrupts();
     uint32_t mask = UINT32_C(1) << VIRTUAL_TIMER_IRQ;
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    mask |= UINT32_C(1) << VIRTUAL_PMU_IRQ;
+#endif
 #if BOAROS_MAX_CPUS > 1
     mask |= (UINT32_C(1) << AARCH64_SGI_SCHEDULER) | (UINT32_C(1) << AARCH64_SGI_CONTEXT_SYNC);
 #endif
@@ -285,6 +290,10 @@ int aarch64_virt_local_irq_init(void)
     distributor[GICD_PENDING_CLEAR / 4] = mask;
     volatile uint8_t *bytes = (volatile uint8_t *)distributor;
     bytes[GICD_PRIORITY + VIRTUAL_TIMER_IRQ] = 0x80;
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    distributor[(GICD_CONFIGURATION + 4) / 4] &= ~(3U << (2 * (VIRTUAL_PMU_IRQ - 16)));
+    bytes[GICD_PRIORITY + VIRTUAL_PMU_IRQ] = 0x80;
+#endif
 #if BOAROS_MAX_CPUS > 1
     bytes[GICD_PRIORITY + AARCH64_SGI_SCHEDULER] = 0x80;
     bytes[GICD_PRIORITY + AARCH64_SGI_CONTEXT_SYNC] = 0x80;
@@ -408,8 +417,11 @@ static void program_next_timer(struct local_interrupts *local, uint64_t schedule
     local->programmed_deadline = next;
 }
 
-void aarch64_virt_handle_irq(int from_user)
+void aarch64_virt_handle_irq(int from_user, uint64_t pc)
 {
+#if !defined(BOAROS_AARCH64_SCHEDULER)
+    (void)pc;
+#endif
     const int v3 = gic->version == 3;
     uint64_t acknowledged;
     if (v3) __asm__ volatile("mrs %0, icc_iar1_el1\n\tdsb sy" : "=r"(acknowledged) :: "memory");
@@ -434,7 +446,15 @@ void aarch64_virt_handle_irq(int from_user)
         program_next_timer(local, cpu->timer_deadline);
         __atomic_fetch_add(&local->timer_interrupts, 1U, __ATOMIC_RELAXED);
         kernel_cpu_interrupt_handled();
-    } else if (device_handled) {
+    }
+#if defined(BOAROS_AARCH64_SCHEDULER)
+    else if (source == VIRTUAL_PMU_IRQ) {
+        kernel_cpu_interrupt_handled();
+        aarch64_pmu_interrupt(pc, from_user);
+        device_handled = 1;
+    }
+#endif
+    else if (device_handled) {
         kernel_cpu_interrupt_handled();
         spis[slot].handler(spis[slot].owner);
     }

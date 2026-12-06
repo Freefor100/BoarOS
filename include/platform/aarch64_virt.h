@@ -27,7 +27,7 @@ unsigned aarch64_virt_local_timer_interrupts(void);
 enum aarch64_virt_sgi { AARCH64_SGI_SCHEDULER = 1, AARCH64_SGI_CONTEXT_SYNC = 2 };
 void aarch64_virt_send_ipi(unsigned logical, enum aarch64_virt_sgi);
 #endif
-void aarch64_virt_handle_irq(int from_user);
+void aarch64_virt_handle_irq(int from_user, uint64_t pc);
 volatile uint32_t *aarch64_virt_redistributor(unsigned logical);
 int aarch64_virt_register_spi(uint32_t source, int edge, void (*handler)(void *), void *owner);
 void aarch64_virt_unregister_spi(uint32_t source, void *owner);

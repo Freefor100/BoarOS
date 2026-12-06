@@ -2,3 +2,5 @@ pmu.cycles
 pmu.controls
 pmu.instructions
 pmu.targets
+pmu.cycles-overflow
+pmu.instructions-overflow

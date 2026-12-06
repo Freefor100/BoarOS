@@ -273,6 +273,7 @@ aarch64_secondary_entry:
     mrs     x0, elr_el1
     mrs     x1, spsr_el1
     stp     x0, x1, [sp, #160]
+    mov     x1, x0
     mov     w0, wzr
     bl      aarch64_virt_handle_irq
     ldp     x0, x1, [sp, #160]
