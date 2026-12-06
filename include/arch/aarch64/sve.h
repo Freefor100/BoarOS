@@ -46,6 +46,8 @@ int aarch64_sve_reserve(struct kernel_task *);
 void aarch64_sve_sync_low_lanes(struct arch_fpu_state *, int to_sve);
 void aarch64_sve_save(struct arch_fpu_state *);
 void aarch64_sve_restore(struct arch_fpu_state *);
+void aarch64_sve_save_regs(void *, int ffr);
+void aarch64_sve_restore_regs(const void *, int ffr);
 int aarch64_sve_ptrace(struct kernel_task *, struct kernel_task *, uint64_t, int);
 size_t aarch64_sve_core_regset(struct kernel_task *, struct kernel_heap *, void **);
 

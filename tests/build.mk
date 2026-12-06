@@ -1457,6 +1457,24 @@ test-aarch64-sve: $(AARCH64_ABI)/sve $(AARCH64_BUILD)/Image \
 	        --program $(AARCH64_ABI)/sve --manifest tests/aarch64/sve-cases.txt --output $(AARCH64_ABI); \
 	done
 
+AARCH64_SME_CHECK := $(AARCH64_BUILD)/sme-context
+
+$(AARCH64_SME_CHECK)/sme-context: tests/aarch64/sme-context.c tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -mgeneral-regs-only -mno-outline-atomics $< -o $@
+
+.PHONY: test-aarch64-sme-context
+test-aarch64-sme-context: $(AARCH64_SME_CHECK)/sme-context
+	$(MAKE) AARCH64_BUILD=$(AARCH64_SME_CHECK)/kernel-up AARCH64_CPUS=1 AARCH64_SME_CONTEXT_TEST=1 kernel-aarch64
+	$(MAKE) AARCH64_BUILD=$(AARCH64_SME_CHECK)/kernel-smp AARCH64_CPUS=2 AARCH64_SME_CONTEXT_TEST=1 kernel-aarch64
+	python3 -B tests/aarch64/abi.py --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)" --prepare-linux
+	@set -e; for cpu in cortex-a57 max max,sme_fa64=off; do \
+	    python3 -B tests/aarch64/abi.py --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)" \
+	        --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" --kernel $(AARCH64_SME_CHECK)/kernel-up/Image \
+	        --smp-kernel $(AARCH64_SME_CHECK)/kernel-smp/Image --program $< --manifest tests/aarch64/sme-context-cases.txt \
+	        --output $(AARCH64_SME_CHECK); \
+	done
+
 .PHONY: test-aarch64-remote-cow
 test-aarch64-remote-cow: $(AARCH64_ABI)/remote-cow $(AARCH64_BUILD)/Image \
     prepare-aarch64-user-smp-test prepare-aarch64-abi-linux

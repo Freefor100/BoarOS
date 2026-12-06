@@ -12,6 +12,7 @@ AARCH64_USER_TEST ?= 0
 AARCH64_SCHED_TEST ?= 0
 AARCH64_BLOCK_TEST ?= 0
 AARCH64_SMP_TEST ?= 0
+AARCH64_SME_CONTEXT_TEST ?= 0
 QEMU_AARCH64 ?= qemu-system-aarch64
 AARCH64_CPU ?= cortex-a57
 AARCH64_GIC_VERSION ?= 2
@@ -90,6 +91,11 @@ $(AARCH64_BUILD)/net/ethernet.o: $(AARCH64_BUILD)/generated/net-config.h
 $(AARCH64_BUILD)/net/ethernet.o: AARCH64_CPPFLAGS += -I$(AARCH64_BUILD)/generated
 $(addprefix $(AARCH64_BUILD)/,$(LWEXT4_SOURCES:.c=.o)): AARCH64_CFLAGS += \
     -Wno-unused-but-set-variable -Wno-stringop-truncation
+endif
+
+ifeq ($(AARCH64_SME_CONTEXT_TEST),1)
+AARCH64_CPPFLAGS += -DBOAROS_AARCH64_SME_CONTEXT_TEST=1
+AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,arch/aarch64/sme.o arch/aarch64/sme_regs.o)
 endif
 
 ifeq ($(AARCH64_SCHED_TEST),1)

@@ -247,6 +247,9 @@ void scheduler_task_collect(void)
         riscv_vector_release(task);
 #elif defined(BOAROS_ARCH_AARCH64)
         aarch64_sve_release(&task->fpu);
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+        aarch64_sme_release(&task->fpu);
+#endif
         if (task->arch.pauth.generation)
             kernel_random_erase(&task->arch.pauth, sizeof(task->arch.pauth));
 #endif

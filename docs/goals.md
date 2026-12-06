@@ -103,7 +103,9 @@ AArch64 启动时在各核配置最高字节忽略（Top Byte Ignore，TBI），
 
 可伸缩向量扩展第二版（Scalable Vector Extension 2，SVE2）及其 2.1 版（SVE2.1）复用上述非流式 SVE 现场。内核从 `ID_AA64ZFR0_EL1` 识别在线处理器共同支持的版本和可选指令，在 `AT_HWCAP2`、`/proc/cpuinfo` 及用户态读取的 `ID_AA64ZFR0_EL1` 中一致报告。这些指令包括密码运算、位排列、八位整数及单精度和双精度浮点矩阵乘法，以及基础、增强和算术型脑浮点（Brain Floating Point 16，BF16）指令。用户程序执行这些指令时沿用原有的向量现场保存路径。
 
-信号帧通过 `sve_context` 保存长度及现场，需要更大空间时通过 `extra_context` 指向扩展区。调试器通过 `NT_ARM_SVE` 读取和修改线程现场，核心转储也为每个线程保存这一记录。`make test-aarch64-sve` 对照 Linux 验证向量长度上限为 64 字节和 256 字节，在抢占、跨核迁移和信号返回时检查 SVE2.1 的计数谓词寄存器 `PN8`，并检查普通系统调用清除谓词状态。`make shell-aarch64 AARCH64_CPU=max` 可运行支持 SVE2.1 的系统。SVE2.2 及更新版本、可伸缩矩阵扩展（Scalable Matrix Extension，SME）的流式向量模式及矩阵寄存器现场尚未接入。
+信号帧通过 `sve_context` 保存长度及现场，需要更大空间时通过 `extra_context` 指向扩展区。调试器通过 `NT_ARM_SVE` 读取和修改线程现场，核心转储也为每个线程保存这一记录。`make test-aarch64-sve` 对照 Linux 验证向量长度上限为 64 字节和 256 字节，在抢占、跨核迁移和信号返回时检查 SVE2.1 的计数谓词寄存器 `PN8`，并检查普通系统调用清除谓词状态。`make shell-aarch64 AARCH64_CPU=max` 可运行支持 SVE2.1 的系统。SVE2.2 及更新版本尚未接入。
+
+可伸缩矩阵扩展（Scalable Matrix Extension，SME）的线程现场已接入专项验证镜像。线程通过 `PR_SME_GET_VL` 查询流式向量长度，通过 `PR_SME_SET_VL` 设置长度及执行新程序时的继承方式。内核在首次使用时分配现场，调度切换时按需保存和恢复流式向量、ZA 矩阵及第二版可伸缩矩阵扩展（Scalable Matrix Extension 2，SME2）的 ZT0 寄存器。系统调用退出流式模式并保留启用的 ZA。`make test-aarch64-sme-context` 在单核 EL1 和双核 EL2 上对照 Linux，检查抢占、迁核、进程创建和程序替换，并覆盖处理器无 SME 和流式模式不可用 FFR 的配置。正式镜像公布 SME 前，还需接入信号帧的保存和恢复、调试器寄存器集、核心转储和用户态能力枚举。
 
 `make test-aarch64-block` 从设备树发现 VirtIO 内存映射输入输出（Memory-Mapped Input/Output，MMIO）窗口，按 QEMU `virt` 的槽位分配绑定设备中断。块设备驱动提交请求后可阻塞当前任务。设备完成请求时，中断处理程序回收已用队列项并唤醒等待任务。专项镜像在 EL1 和 EL2 启动配置下分别占用第 0 和第 31 个槽位，验证扇区写入、刷新、读回和中断唤醒。
 

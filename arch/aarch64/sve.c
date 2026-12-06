@@ -20,8 +20,6 @@ static uint32_t supported_vqs;
 static unsigned configured_default_vl;
 
 unsigned aarch64_sve_hw_length(void);
-void aarch64_sve_save_regs(void *);
-void aarch64_sve_restore_regs(const void *);
 void aarch64_sve_clear_upper(unsigned vl);
 
 static void program_sve_vl(unsigned vl)
@@ -156,7 +154,7 @@ void aarch64_sve_sync_low_lanes(struct arch_fpu_state *fpu, int to_sve)
 
 void aarch64_sve_save(struct arch_fpu_state *fpu)
 {
-    aarch64_sve_save_regs(aarch64_sve_data(fpu));
+    aarch64_sve_save_regs(aarch64_sve_data(fpu), 1);
     __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr"
                      : "=r"(fpu->image->fpcr), "=r"(fpu->image->fpsr));
 }
@@ -164,7 +162,7 @@ void aarch64_sve_save(struct arch_fpu_state *fpu)
 void aarch64_sve_restore(struct arch_fpu_state *fpu)
 {
     program_sve_vl(fpu->sve_vl);
-    aarch64_sve_restore_regs(aarch64_sve_data(fpu));
+    aarch64_sve_restore_regs(aarch64_sve_data(fpu), 1);
     __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" ::
                      "r"(fpu->image->fpcr), "r"(fpu->image->fpsr) : "memory");
 }

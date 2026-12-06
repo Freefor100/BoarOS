@@ -1,0 +1,35 @@
+#ifndef BOAROS_ARCH_AARCH64_SME_H
+#define BOAROS_ARCH_AARCH64_SME_H
+
+#include <stdint.h>
+
+struct aarch64_sme_buffer;
+struct arch_fpu_state;
+struct kernel_task;
+
+enum {
+    AARCH64_PR_SME_SET_VL = 63,
+    AARCH64_PR_SME_GET_VL = 64,
+    AARCH64_SVCR_SM = 1,
+    AARCH64_SVCR_ZA = 2,
+};
+
+struct aarch64_sme_state {
+    struct aarch64_sme_buffer *buffer;
+    uint64_t tpidr2;
+    uint16_t vl, onexec;
+    uint8_t svcr, inherit;
+};
+
+void aarch64_sme_discover_cpu(unsigned logical);
+void aarch64_sme_init(struct arch_fpu_state *);
+void aarch64_sme_exec(struct arch_fpu_state *);
+void aarch64_sme_release(struct arch_fpu_state *);
+int aarch64_sme_first_use(struct kernel_task *, uint64_t esr);
+int aarch64_sme_save(struct arch_fpu_state *);
+int aarch64_sme_restore(struct arch_fpu_state *);
+void aarch64_sme_syscall(struct arch_fpu_state *);
+int aarch64_sme_clone(struct kernel_task *child, const struct kernel_task *parent, int share_mm);
+int64_t aarch64_sme_prctl(struct kernel_task *, unsigned option, uint64_t arg);
+
+#endif

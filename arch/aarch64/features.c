@@ -3,6 +3,9 @@
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/pmu.h>
 #include <arch/aarch64/sve.h>
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+#include <arch/aarch64/sme.h>
+#endif
 #include <arch/aarch64/user.h>
 #include <kernel/cpu.h>
 
@@ -96,6 +99,9 @@ void aarch64_enable_user_features(void)
         pstate |= AARCH64_PSTATE_TCO;
     }
     aarch64_sve_discover_cpu(logical);
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    aarch64_sme_discover_cpu(logical);
+#endif
     if (aarch64_sve_max_vl()) {
         caps |= AARCH64_HWCAP_SVE;
         caps2 |= sve_hwcap2();

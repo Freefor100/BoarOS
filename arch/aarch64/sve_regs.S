@@ -14,14 +14,19 @@ aarch64_sve_save_regs:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     str     z\n, [x0, #\n, mul vl]
     .endr
-    addvl   x1, x0, #31
-    addvl   x1, x1, #1
+    addvl   x2, x0, #31
+    addvl   x2, x2, #1
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    str     p\n, [x1, #\n, mul vl]
+    str     p\n, [x2, #\n, mul vl]
     .endr
+    cbz     w1, 1f
     rdffr   p0.b
-    str     p0, [x1, #16, mul vl]
-    ldr     p0, [x1]
+    b       2f
+1:
+    pfalse  p0.b
+2:
+    str     p0, [x2, #16, mul vl]
+    ldr     p0, [x2]
     ret
     .size aarch64_sve_save_regs, . - aarch64_sve_save_regs
 
@@ -31,12 +36,14 @@ aarch64_sve_restore_regs:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     ldr     z\n, [x0, #\n, mul vl]
     .endr
-    addvl   x1, x0, #31
-    addvl   x1, x1, #1
-    ldr     p0, [x1, #16, mul vl]
+    addvl   x2, x0, #31
+    addvl   x2, x2, #1
+    cbz     w1, 1f
+    ldr     p0, [x2, #16, mul vl]
     wrffr   p0.b
+1:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    ldr     p\n, [x1, #\n, mul vl]
+    ldr     p\n, [x2, #\n, mul vl]
     .endr
     ret
     .size aarch64_sve_restore_regs, . - aarch64_sve_restore_regs

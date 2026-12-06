@@ -2,6 +2,7 @@
 """Compare identical native AArch64 syscall probes on BoarOS and fixed Linux."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ CONFIG = HERE / 'linux-abi.config'
 PROFILES = ((1, '512M', 1), (2, '1G', 2))
 
 
-def linux_inputs(cross):
+def linux_inputs(cross, config):
     source = harness.ROOT / 'references/linux'
     url, revision = harness.source_info()
     git = ['git', '-C', str(source)]
@@ -33,15 +34,19 @@ def linux_inputs(cross):
         if not path:
             raise RuntimeError(f'Linux reference build tool missing: {name}')
         tools[name] = harness.digest(path)
-    return {'arch': 'arm64', 'source': [url, revision], 'config': harness.digest(CONFIG), 'tools': tools}
+    return {'arch': 'arm64', 'source': [url, revision], 'config': hashlib.sha256(config).hexdigest(),
+            'tools': tools}
 
 
-def linux_reference(directory, cross, prepare=False):
+def linux_reference(directory, cross, prepare=False, sme=False):
     directory = directory.resolve()
     metadata = directory / 'identity.json'
     image = directory / 'arch/arm64/boot/Image'
     config = directory / '.config'
-    inputs = linux_inputs(cross)
+    config_input = CONFIG.read_bytes()
+    if sme:
+        config_input += b'\nCONFIG_ARM64_SME=y\n'
+    inputs = linux_inputs(cross, config_input)
     if metadata.is_file():
         saved = json.loads(metadata.read_text())
         if saved['inputs'] == inputs:
@@ -54,7 +59,9 @@ def linux_reference(directory, cross, prepare=False):
     command = ['make', '-C', str(harness.ROOT / 'references/linux'), 'O=' + str(directory),
                'ARCH=arm64', 'CROSS_COMPILE=' + cross, 'HOSTCC=gcc', 'KBUILD_BUILD_USER=boaros',
                'KBUILD_BUILD_HOST=diff-abi', 'KBUILD_BUILD_TIMESTAMP=2026-01-01 00:00:00 UTC']
-    env = {**os.environ, 'KCONFIG_ALLCONFIG': str(CONFIG)}
+    allconfig = directory / 'all.config'
+    allconfig.write_bytes(config_input)
+    env = {**os.environ, 'KCONFIG_ALLCONFIG': str(allconfig)}
     with (directory / 'configure.log').open('w') as out:
         subprocess.run(command + ['allnoconfig'], env=env, check=True, stdout=out, stderr=subprocess.STDOUT)
     required = {'CONFIG_ARM64_4K_PAGES=y', 'CONFIG_ARM64_VA_BITS=39', 'CONFIG_SMP=y', 'CONFIG_NR_CPUS=8',
@@ -66,6 +73,8 @@ def linux_reference(directory, cross, prepare=False):
                 'CONFIG_HUGETLBFS=y', 'CONFIG_PROC_SYSCTL=y', 'CONFIG_SECRETMEM=y',
                 'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_ARM64_TAGGED_ADDR_ABI=y', 'CONFIG_ARM64_MTE=y',
                 'CONFIG_IO_URING=y', 'CONFIG_USERFAULTFD=y'}
+    if sme:
+        required.add('CONFIG_ARM64_SME=y')
     if missing := required - set(config.read_text().splitlines()):
         raise RuntimeError(f'Linux configuration missing {sorted(missing)}')
     jobs = os.environ.get('DIFF_JOBS', str(min(os.cpu_count() or 1, 12)))
@@ -170,6 +179,7 @@ def main():
     parser.add_argument('--linux-build', type=Path, required=True)
     parser.add_argument('--cross', default='aarch64-linux-gnu-')
     parser.add_argument('--prepare-linux', action='store_true')
+    parser.add_argument('--linux-sme', action='store_true', help='use an SME-enabled reference build')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
     parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     parser.add_argument('--cpu', default='cortex-a57', help='QEMU CPU model for both kernels')
@@ -181,7 +191,8 @@ def main():
         parser.add_argument('--' + name, type=Path)
     args = parser.parse_args()
     try:
-        image, identity = linux_reference(args.linux_build, args.cross, prepare=args.prepare_linux)
+        image, identity = linux_reference(args.linux_build, args.cross, prepare=args.prepare_linux,
+                                          sme=args.linux_sme)
         if args.prepare_linux:
             print(image)
         else:

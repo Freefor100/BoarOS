@@ -49,6 +49,39 @@
     mov     x2, #15
     msr     S3_4_C1_C2_0, x2       // ZCR_EL2.LEN: leave the full range to EL1
 .Lno_sve_el2\@:
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    mrs     x2, id_aa64pfr1_el1
+    ubfx    x2, x2, #24, #4         // SME
+    cbz     x2, .Lno_sme_el2\@
+    mrs     x2, cptr_el2
+    bic     x2, x2, #(1 << 12)      // TSM
+    msr     cptr_el2, x2
+    mrs     x2, sctlr_el2
+    orr     x2, x2, #(1 << 60)      // ENTP2
+    msr     sctlr_el2, x2
+    mrs     x2, id_aa64mmfr0_el1
+    ubfx    x2, x2, #56, #4        // FGT
+    cbz     x2, .Lsme_fgt_done\@
+    mrs     x2, S3_4_C1_C1_4        // HFGRTR_EL2
+    orr     x2, x2, #(1 << 55)      // nTPIDR2_EL0 permits reads
+    msr     S3_4_C1_C1_4, x2
+    mrs     x2, S3_4_C1_C1_5        // HFGWTR_EL2
+    orr     x2, x2, #(1 << 55)      // nTPIDR2_EL0 permits writes
+    msr     S3_4_C1_C1_5, x2
+.Lsme_fgt_done\@:
+    isb
+    mrs     x3, S3_0_C0_C4_5        // ID_AA64SMFR0_EL1
+    mov     x2, #15                // SMCR_EL2.LEN
+    tbz     x3, #63, 1f
+    orr     x2, x2, #(1 << 31)      // FA64
+1:
+    ubfx    x3, x3, #56, #4
+    cbz     x3, 2f
+    orr     x2, x2, #(1 << 30)      // EZT0
+2:
+    msr     S3_4_C1_C2_6, x2
+.Lno_sme_el2\@:
+#endif
     ubfx    x1, x1, #24, #4         // GIC CPU interface system registers
     cbz     x1, .Lno_gic_sysregs\@
     mrs     x1, icc_sre_el2
