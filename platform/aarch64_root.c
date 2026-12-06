@@ -18,6 +18,7 @@
 #include <kernel/io_uring.h>
 #include <kernel/ipc_namespace.h>
 #include <kernel/keys.h>
+#include <kernel/log.h>
 #include <kernel/loop.h>
 #include <kernel/mqueue.h>
 #include <kernel/msg.h>
@@ -331,7 +332,12 @@ static void root_service(void *boot_info)
     struct kernel_block_device *disk = root.mmio_disk ? &root.device.block : &root.pci_disks[0].device.block;
     if (!error) error = kernel_vfs_disk_create(&root.heap, KERNEL_BLOCK_DEVICE_NUMBER(0),
         kernel_block_read_only(disk), "/dev/block/252:0", "ext4", NULL, &root.mount);
-    if (!error) error = aarch64_virt_tty_start(&root.heap, root.frequency);
+    if (!error) {
+        /* Publish the mount before PID 1 can read the kernel message ring. */
+        for (const char *character = "BoarOS: AArch64 ext4 root mounted\n"; *character; ++character)
+            (void)kernel_log_putc(6, *character);
+        error = aarch64_virt_tty_start(&root.heap, root.frequency);
+    }
     if (!error) error = start_devices(boot_info);
     if (!error) error = prepare_init();
     if (error) log_status("AArch64 root boot failed, errno=", (uint64_t)(int64_t)error);
