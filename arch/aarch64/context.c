@@ -49,7 +49,9 @@ void aarch64_kernel_context_prepare(struct arch_switch_context *context, uintptr
 void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root, unsigned debug_flags)
 {
     uint64_t previous = arch_mmu_current_context();
-    if (arch_mmu_switch_context(root)) __builtin_trap();
+    /* The scheduler normally installed this address space before user entry. */
+    bool changed = previous != root;
+    if (changed && arch_mmu_switch_context(root)) __builtin_trap();
     const struct aarch64_pauth_key *user_key = NULL, *kernel_key = NULL;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     if (aarch64_kernel_pauth_ready) {
@@ -59,7 +61,7 @@ void aarch64_user_enter_context(struct aarch64_user_frame *frame, uint64_t root,
     }
 #endif
     aarch64_user_enter(frame, user_key, kernel_key, debug_flags);
-    if (arch_mmu_switch_context(previous)) __builtin_trap();
+    if (changed && arch_mmu_switch_context(previous)) __builtin_trap();
 }
 
 void aarch64_user_resume(struct aarch64_user_frame *frame, uint64_t root,
