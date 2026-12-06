@@ -1692,14 +1692,11 @@ static int proc_readlink_inode(struct kernel_vfs_instance *instance, uint64_t in
     if (!path_kind && kind != PROC_PID_FD_LINK_KIND) return -KERNEL_EINVAL;
     int result;
     if (kind == PROC_PID_FD_LINK_KIND) {
-        result = kernel_proc_fd_path_acquire(proc_inode_pid(inode),
-            proc_resource_identity(inode), proc_inode_fd(inode), &path);
-        if (result) {
-            struct kernel_proc_fd_pseudo pseudo = {0};
-            result = kernel_proc_fd_pseudo_snapshot(proc_inode_pid(inode),
-                proc_resource_identity(inode), proc_inode_fd(inode),
-                &pseudo);
-            if (result) return result;
+        struct kernel_proc_fd_pseudo pseudo;
+        result = kernel_proc_fd_link_snapshot(proc_inode_pid(inode),
+            proc_resource_identity(inode), proc_inode_fd(inode), &path, &pseudo);
+        if (result) return result;
+        if (!path) {
             if(pseudo.kind==KERNEL_OPEN_FILE_KIND_MQUEUE || pseudo.kind==KERNEL_OPEN_FILE_KIND_BPF){
                 size_t n=strlen(pseudo.name);if(n>size)n=size;
                 memcpy(buffer,pseudo.name,n);*count=n;return 0;
@@ -1828,13 +1825,11 @@ static int proc_follow_link(struct kernel_vfs_node *node, unsigned resolve,
     int result;
     int pathless=0;
     if (kind == PROC_PID_FD_LINK_KIND) {
-        result=kernel_proc_fd_path_acquire(proc_inode_pid(node->inode),
-            proc_resource_identity(node->inode),proc_inode_fd(node->inode),owner);
-        if (result) {
-            struct kernel_proc_fd_pseudo pseudo={0};
-            result=kernel_proc_fd_pseudo_snapshot(proc_inode_pid(node->inode),
-                proc_resource_identity(node->inode),proc_inode_fd(node->inode),&pseudo);
-            if (result) return result;
+        struct kernel_proc_fd_pseudo pseudo;
+        result = kernel_proc_fd_link_snapshot(proc_inode_pid(node->inode),
+            proc_resource_identity(node->inode), proc_inode_fd(node->inode), owner, &pseudo);
+        if (result) return result;
+        if (!*owner) {
             /* Pathless pseudo-objects live outside this proc mount. The old
              * unscoped caller may reopen a pipe or mqueue through its OFD. */
             pathless=pseudo.kind==KERNEL_OPEN_FILE_KIND_PIPE ||
@@ -2567,6 +2562,8 @@ static int proc_process_snapshot(struct kernel_vfs_node *node,
     int thread = proc_inode_is_thread(node->inode);
     int result = kernel_proc_snapshot_in(((struct procfs_mount *)node->instance->backend_data)->pid_view,
         proc_inode_pid(node->inode), proc_inode_identity(node->inode), thread, &process);
+    /* The path was already opened. A vanished thread has no task to read. */
+    if (thread && result == -KERNEL_ENOENT) return -KERNEL_ESRCH;
     if (result) return result;
     const struct kernel_credentials *cred __attribute__((cleanup(proc_credential_release)))=process.credentials;
     size_t capacity=1536U+process.namespace_count*KERNEL_PID_ROLES*12U+(cred->groups?(size_t)cred->groups->count*11U:0U);
