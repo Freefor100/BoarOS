@@ -161,7 +161,7 @@ static struct netif *find_interface(uint64_t tag,const char *name)
     return NULL;
 }
 
-/* Network protocol ownership protects controls and their interface identities. */
+/* The protocol mutex protects interface identities and their lifetime. */
 static unsigned last_interface_key;
 static unsigned interface_key(struct netif *n)
 {
@@ -176,18 +176,16 @@ unsigned kernel_netns_interface_find_key(const char *name,size_t length)
     char terminated[16];
     memcpy(terminated,name,length);
     terminated[length]=0;
-    struct kernel_socket_protocol_scope scope;
-    kernel_socket_protocol_enter(&scope);
+    KERNEL_LOCK_SCOPE(guard);
+    if (!kernel_socket_lock_interface_metadata(&guard)) return 0;
     struct netif *n=find_interface(kernel_netns_tag(kernel_netns_current()),terminated);
-    unsigned key=n ? interface_key(n) : 0;
-    kernel_socket_protocol_leave(&scope);
-    return key;
+    return n ? interface_key(n) : 0;
 }
 
 unsigned kernel_netns_interface_next_key(unsigned after,char name[16])
 {
-    struct kernel_socket_protocol_scope scope;
-    kernel_socket_protocol_enter(&scope);
+    KERNEL_LOCK_SCOPE(guard);
+    if (!kernel_socket_lock_interface_metadata(&guard)) return 0;
     uint64_t tag=kernel_netns_tag(kernel_netns_current());
     struct netif *next=NULL;
     unsigned key=0;
@@ -200,7 +198,6 @@ unsigned kernel_netns_interface_next_key(unsigned after,char name[16])
         const char *entry=kernel_netns_interface_name(next);
         memcpy(name,entry,strlen(entry)+1);
     }
-    kernel_socket_protocol_leave(&scope);
     return key;
 }
 
@@ -213,17 +210,15 @@ static struct netif *interface_by_key(uint64_t tag,unsigned key)
 
 int kernel_netns_interface_metadata(unsigned key,unsigned *mtu,uint8_t mac[6])
 {
-    struct kernel_socket_protocol_scope scope;
-    kernel_socket_protocol_enter(&scope);
+    KERNEL_LOCK_SCOPE(guard);
+    if (!kernel_socket_lock_interface_metadata(&guard)) return -KERNEL_ENOENT;
     struct netif *n=interface_by_key(kernel_netns_tag(kernel_netns_current()),key);
     if (n) {
         *mtu=n->mtu;
         memset(mac,0,6);
         if (n->hwaddr_len==6) memcpy(mac,n->hwaddr,6);
     }
-    int result=n ? 0 : -KERNEL_ENOENT;
-    kernel_socket_protocol_leave(&scope);
-    return result;
+    return n ? 0 : -KERNEL_ENOENT;
 }
 
 unsigned kernel_netns_igmp_limit(const struct kernel_net_namespace *ns,enum kernel_igmp_control control)

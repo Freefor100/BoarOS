@@ -5,6 +5,11 @@
 #include "link_control.h"
 #include "lwip/netif.h"
 
+struct kernel_lock_guard;
+/* Protect the interface list and identity fields without entering the CPU0
+ * protocol service. Before initialization there are no published interfaces. */
+int kernel_socket_lock_interface_metadata(struct kernel_lock_guard *);
+
 static inline uint64_t kernel_netns_tag(const struct kernel_net_namespace *ns)
 { return ns && ns!=kernel_netns_initial() ? kernel_netns_id(ns) : 0; }
 
