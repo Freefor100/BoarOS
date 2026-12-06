@@ -46,7 +46,18 @@ void aarch64_user_resume(struct aarch64_user_frame *, uint64_t root,
 /* Caller has installed the FP state and masked local interrupts. */
 void aarch64_user_enter_context(struct aarch64_user_frame *, uint64_t root, unsigned debug_flags);
 void aarch64_user_forget_fpsimd(struct aarch64_fpsimd_state *);
-int aarch64_user_syscall_request(const struct aarch64_user_frame *, struct kernel_syscall_request *);
+static inline int aarch64_user_syscall_request(const struct aarch64_user_frame *frame,
+                                               struct kernel_syscall_request *request)
+{
+    if (frame->esr >> 26 != 0x15 || (frame->pstate & 15)) return 0;
+    *request = (struct kernel_syscall_request){
+        .number = (uint32_t)frame->x[8],
+        .arguments = {frame->x[0], frame->x[1], frame->x[2], frame->x[3], frame->x[4], frame->x[5]},
+        .user_sp = frame->sp,
+        .instruction_pointer = frame->pc,
+    };
+    return 1;
+}
 /* Lower-EL translation or permission fault with a valid fault address.
  * Returns one of ARCH_MMU_READ, ARCH_MMU_WRITE and ARCH_MMU_EXECUTE in access. */
 int aarch64_user_fault_request(const struct aarch64_user_frame *, uint64_t *address, uint32_t *access);

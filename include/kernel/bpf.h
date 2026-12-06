@@ -96,9 +96,29 @@ static inline void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,in
     uint64_t original)
 { kernel_bpf_trace_exit_pc(task,nr,result,original,4); }
 #else
+#if defined(__aarch64__)
+extern uint32_t kernel_bpf_trace_mask;
+void kernel_bpf_trace_enter_slow(struct kernel_task *, uint64_t nr, const uint64_t arguments[6]);
+void kernel_bpf_trace_exit_slow(struct kernel_task *, uint64_t nr, int64_t result, uint64_t original);
+static inline void kernel_bpf_trace_enter(struct kernel_task *task, uint64_t nr,
+    const uint64_t arguments[6])
+{
+    if (__builtin_expect(__atomic_load_n(&kernel_bpf_trace_mask, __ATOMIC_RELAXED) &
+                         (1U << KERNEL_TRACE_SYS_ENTER), 0))
+        kernel_bpf_trace_enter_slow(task, nr, arguments);
+}
+static inline void kernel_bpf_trace_exit(struct kernel_task *task, uint64_t nr,
+    int64_t result, uint64_t original)
+{
+    if (__builtin_expect(__atomic_load_n(&kernel_bpf_trace_mask, __ATOMIC_RELAXED) &
+                         (1U << KERNEL_TRACE_SYS_EXIT), 0))
+        kernel_bpf_trace_exit_slow(task, nr, result, original);
+}
+#else
 void kernel_bpf_trace_enter(struct kernel_task *, uint64_t nr,
     const uint64_t arguments[6]);
 void kernel_bpf_trace_exit(struct kernel_task *, uint64_t nr, int64_t result,uint64_t original);
+#endif
 int kernel_bpf_trace_active(void);
 static inline uint32_t kernel_bpf_events_active(uint32_t mask){(void)mask;return 0;}
 static inline int kernel_bpf_event_active(unsigned id){(void)id;return 0;}

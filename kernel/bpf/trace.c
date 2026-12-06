@@ -1374,7 +1374,7 @@ static void raw_syscall(struct kernel_task *task,unsigned id,uint64_t value,uint
 }
 #endif
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 void kernel_bpf_trace_enter_slow(struct kernel_task *task,uint64_t nr,const uint64_t args[6])
 #else
 void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t args[6])
@@ -1394,6 +1394,8 @@ void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t 
 #if defined(__riscv) || defined(__loongarch__)
 void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result,
     uint64_t original,unsigned pc_advance)
+#elif defined(__aarch64__)
+void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result,uint64_t original)
 #else
 void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,uint64_t original)
 #endif
