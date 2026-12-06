@@ -565,7 +565,7 @@ $(LOCK_LIFECYCLE_RV): tests/workloads/locks/lifecycle.c $(MUSL_STAMP)
 	@mkdir -p $(dir $@)
 	$(MUSL_ROOT)/bin/musl-gcc $(MUSL_GCC_FLAGS) -static -O2 -pthread -o $@ $<
 
-$(OFFLINE_C_RV): tests/workloads/toolchain/offline_c.c $(MUSL_STAMP)
+$(OFFLINE_C_RV): tests/workloads/toolchain/offline_c.c tests/workloads/toolchain/offline_poweroff.h $(MUSL_STAMP)
 	@mkdir -p $(dir $@)
 	$(MUSL_ROOT)/bin/musl-gcc $(MUSL_GCC_FLAGS) -static -O2 -o $@ $<
 
@@ -1077,7 +1077,7 @@ test-fifo-riscv: $(KERNEL_RV)
 	python3 -B tests/riscv/fifo.py --kernel $(KERNEL_RV)
 
 OFFLINE_PROJECT_RV := $(BUILD_DIR)/tests/user/offline-project-rv
-$(OFFLINE_PROJECT_RV): tests/workloads/toolchain/project.c $(MUSL_STAMP)
+$(OFFLINE_PROJECT_RV): tests/workloads/toolchain/project.c tests/workloads/toolchain/offline_poweroff.h $(MUSL_STAMP)
 	@mkdir -p $(dir $@)
 	$(MUSL_ROOT)/bin/musl-gcc $(MUSL_GCC_FLAGS) -static -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -1164,6 +1164,35 @@ AARCH64_MUSL_OPTION = $(shell $(AARCH64_CC) -fno-link-libatomic -E -x c /dev/nul
 AARCH64_MUSL_CC = $(AARCH64_MUSL_ROOT)/bin/musl-gcc -mno-outline-atomics $(AARCH64_MUSL_OPTION)
 AARCH64_DYNAMIC_SOURCES := tests/userland/user_smp.c tests/aarch64/user_smp_probe.S tests/userland/user_smp_many.h
 AARCH64_DYNAMIC_LD := -Wl,-z,max-page-size=4096
+AARCH64_OFFLINE_C := $(AARCH64_BUILD)/offline-c/offline-c
+AARCH64_OFFLINE_PROJECT := $(AARCH64_BUILD)/offline-c/offline-project
+AARCH64_OFFLINE_TOOLS := build/aarch64/offline-c/alpine-tree
+
+.PHONY: prepare-offline-c-toolchain-aarch64 test-offline-c-aarch64 test-offline-c-tmpfs-aarch64
+.PHONY: test-offline-project-aarch64
+prepare-offline-c-toolchain-aarch64:
+	python3 -B tests/workloads/toolchain/prepare_alpine.py --arch aarch64
+
+$(AARCH64_OFFLINE_C): tests/workloads/toolchain/offline_c.c tests/workloads/toolchain/offline_poweroff.h $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -DBOAROS_OFFLINE_POWER_OFF -static -O2 $(AARCH64_DYNAMIC_LD) -o $@ $<
+
+$(AARCH64_OFFLINE_PROJECT): tests/workloads/toolchain/project.c tests/workloads/toolchain/offline_poweroff.h $(AARCH64_MUSL_STAMP)
+	@mkdir -p $(@D)
+	$(AARCH64_MUSL_CC) -DBOAROS_OFFLINE_POWER_OFF -static -O2 $(AARCH64_DYNAMIC_LD) -o $@ $<
+
+test-offline-c-tmpfs-aarch64: private AARCH64_OFFLINE_FLAGS := --tmpfs
+test-offline-c-aarch64 test-offline-c-tmpfs-aarch64: $(AARCH64_OFFLINE_C) $(AARCH64_BUILD)/Image prepare-offline-c-toolchain-aarch64
+	@set -e; for entry in 1 2; do \
+	    python3 -B tests/userland/offline-c.py --arch aarch64 --entry-el $$entry \
+	        --program $(AARCH64_OFFLINE_C) --kernel $(AARCH64_BUILD)/Image \
+	        --qemu "$(QEMU_AARCH64)" --toolchain-tree $(AARCH64_OFFLINE_TOOLS) $(AARCH64_OFFLINE_FLAGS); \
+	done
+
+test-offline-project-aarch64: $(AARCH64_OFFLINE_PROJECT) $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img prepare-offline-c-toolchain-aarch64
+	python3 -B tests/userland/offline-c.py --arch aarch64 --project lua \
+	    --program $(AARCH64_OFFLINE_PROJECT) --kernel $(AARCH64_BUILD)/Image \
+	    --busybox-image $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" --toolchain-tree $(AARCH64_OFFLINE_TOOLS) --timeout 900
 
 .PHONY: inventory-userland-aarch64 test-user-smp-programs-aarch64
 inventory-userland-aarch64: $(AARCH64_MUSL_STAMP) test-program-inventory-host

@@ -27,7 +27,7 @@ class SnapshotIdentity(unittest.TestCase):
             program=root/'program';program.write_bytes(b'old-init')
             args=SimpleNamespace(kernel=kernel,kernel_identity=None,program=program,linux_kernel=linux,toolchain_tree=tree,
                 only=None,repeat=1,performance=True,jobserver_only=True,tmpfs=False,observe=False,
-                qemu=sys.executable,timeout=1)
+                arch='riscv',qemu=sys.executable,timeout=1)
             original_toolchain=runner.tree_identity(tree)
             booted={}
             def fixture(directory,_,__):
@@ -42,11 +42,11 @@ class SnapshotIdentity(unittest.TestCase):
                 return SimpleNamespace(returncode=0)
             def extract(_disk,_guest,destination):destination.write_text('probe\n');return True
             with patch.object(runner,'ROOT',root),patch.object(runner,'project_fixture',fixture),\
-                 patch.object(runner,'linux_image',lambda _:linux),\
+                 patch.object(runner,'linux_image',lambda _,arch:linux),\
                  patch.object(runner,'copy_boot_disk',lambda source,dest:shutil.copyfile(source,dest)),\
                  patch.object(runner,'command',lambda *a:SimpleNamespace(stdout='fixed-source')),\
                  patch.object(runner.subprocess,'run',boot),\
-                 patch.object(runner,'replay_and_check',lambda *a:None),\
+                 patch.object(runner,'replay_and_check',lambda *a,**kw:None),\
                  patch.object(runner,'extract',extract),contextlib.redirect_stdout(io.StringIO()):
                 runner.project_main(args)
             import json

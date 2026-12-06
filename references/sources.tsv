@@ -40,6 +40,23 @@ file	alpine/v3.22/main/riscv64/zlib-1.3.2-r1.apk	https://dl-cdn.alpinelinux.org/
 file	alpine/v3.22/main/riscv64/zstd-libs-1.5.7-r0.apk	https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/zstd-libs-1.5.7-r0.apk	-	28bb837f617870a996009130c938ad12075f942738cfcd1390251720c78f0b8d
 # GNU make 4.4.1-r3, GPL-3.0-or-later; official Alpine package, checked 2026-10-03.
 file	alpine/v3.22/main/riscv64/make-4.4.1-r3.apk	https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/make-4.4.1-r3.apk	-	e57d545d8427629cd7f611b3bda0088b4c67da8d1a6a4438c889f72b1c9e60b4
+# Alpine v3.23 main/aarch64 native GCC 15.2.0-r2 and APK dependency closure; accessed 2026-12-06.
+file	alpine/v3.23/main/aarch64/binutils-2.45.1-r0.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/binutils-2.45.1-r0.apk	-	8fe163aa9736136f9d78de191cb336e20bed741871511c5e83da1429d6a7e53a
+file	alpine/v3.23/main/aarch64/gcc-15.2.0-r2.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/gcc-15.2.0-r2.apk	-	a06f4242b1e12a2449c1525a0e750c1503774de9e79db34f554b31241783ce48
+file	alpine/v3.23/main/aarch64/gmp-6.3.0-r4.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/gmp-6.3.0-r4.apk	-	dc1b69ae15ad58a9f933b750fd4463defc32f7467f1ce9b57d80f893a6635377
+file	alpine/v3.23/main/aarch64/isl26-0.26-r1.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/isl26-0.26-r1.apk	-	bc3cb35a9d09ebb6401163ff605a9159679a64d91128f3ab96392e73b27af919
+file	alpine/v3.23/main/aarch64/jansson-2.14.1-r0.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/jansson-2.14.1-r0.apk	-	3f2782a46b59b8ecfb8a15750026be0097b414c9e788074020a6c698e3b74b90
+file	alpine/v3.23/main/aarch64/libatomic-15.2.0-r2.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libatomic-15.2.0-r2.apk	-	1a44d408b77d92f1b3f002e1045399fad81c1d58409b895eeaba0bb5c3fe4402
+file	alpine/v3.23/main/aarch64/libgcc-15.2.0-r2.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libgcc-15.2.0-r2.apk	-	eaaafda78fde1c904e1741680ddea91649f051e29a343152c8a4327605704b0f
+file	alpine/v3.23/main/aarch64/libgomp-15.2.0-r2.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libgomp-15.2.0-r2.apk	-	d2989f9476a67085442d916c1e55ebe213e269f3221225b3285585f3e47a33af
+file	alpine/v3.23/main/aarch64/libstdc++-15.2.0-r2.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libstdc++-15.2.0-r2.apk	-	10d72e25f6fcc0f3d9fdd801c9bdaed81d6e836aa2b65b63f25d2d97f860a7d1
+file	alpine/v3.23/main/aarch64/make-4.4.1-r3.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/make-4.4.1-r3.apk	-	e15217cadc367b7fc52871e3cc82fe7193bc82f75087db0598aa2e5e941f734c
+file	alpine/v3.23/main/aarch64/mpc1-1.3.1-r1.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/mpc1-1.3.1-r1.apk	-	753858c93308a54fd2c578e67ce5f3947e4b7946052b1e66a892cd5ee7efd4a4
+file	alpine/v3.23/main/aarch64/mpfr4-4.2.2-r0.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/mpfr4-4.2.2-r0.apk	-	da8b196bad532b4a82ea62f0b1609fc4bbdadb8ac9fed7c7792a84be8084a04f
+file	alpine/v3.23/main/aarch64/musl-1.2.5-r24.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/musl-1.2.5-r24.apk	-	d7043c549029c98d438e9bc94213b006e5c88540eb58d1f5b0f0d1d56dbf9c98
+file	alpine/v3.23/main/aarch64/musl-dev-1.2.5-r24.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/musl-dev-1.2.5-r24.apk	-	8e3a2e5b78069ebd1307cb092972de2f95deb0b21b866a788d1ac7d6972db43e
+file	alpine/v3.23/main/aarch64/zlib-1.4-r0.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/zlib-1.4-r0.apk	-	c9bc3c75104ffba5785277b38eb83bf90ea83539e3bb26c617864fb78dcb4462
+file	alpine/v3.23/main/aarch64/zstd-libs-1.6.0-r1.apk	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/zstd-libs-1.6.0-r1.apk	-	621c9247644e398fd3d32bba10fbf68c18f05b7941f1d055c4d48311fbfa9673
 # Lua 5.4.3, MIT; official release, checked 2026-10-03.
 file	lua/lua-5.4.3.tar.gz	https://www.lua.org/ftp/lua-5.4.3.tar.gz	-	f8612276169e3bfcbcfb8f226195bfc6e466fe13042f1076cbde92b7ec96bbfb
 

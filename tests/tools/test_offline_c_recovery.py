@@ -4,13 +4,34 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 
 import runpy
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PROBE = runpy.run_path(str((Path(__file__).resolve().parents[2] / "tests/userland/offline-c.py")))
 
 
 class OrphanRecoveryTest(unittest.TestCase):
+    def test_strict_check_rejects_unreplayed_or_unfixed_filesystem_with_exit_zero(self):
+        diagnostics = (
+            "Warning: skipping journal recovery because doing a read-only filesystem check.",
+            "Free blocks count wrong (77291, counted=76785).\nFix? no",
+            "Feature orphan_present is set but orphan file is clean.\nClear? no",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for output in diagnostics:
+                with self.subTest(output=output), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["e2fsck"], 0, stdout=output + "\n")
+                ) as check:
+                    with self.assertRaisesRegex(AssertionError, "still needs recovery or repair"):
+                        PROBE["replay_and_check"](folder, "guest", folder / "root.img", strict_clean=True)
+                    self.assertEqual(check.call_args.args[0][:2], ["e2fsck", "-fn"])
+                    self.assertEqual(check.call_count, 1)
+
     def test_accepts_only_orphan_cleanup_and_related_counts(self):
         checker = PROBE.get("orphan_cleanup_only")
         self.assertIsNotNone(checker)

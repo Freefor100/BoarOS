@@ -16,6 +16,8 @@ import time
 import tarfile
 import urllib.request
 
+from arch_profiles import AARCH64_PROFILE, PROFILES
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tests/workloads/toolchain/program.c"
@@ -53,8 +55,13 @@ def copy_boot_disk(source, destination):
           f"copy-and-sync={time.monotonic() - started:.3f}s", flush=True)
 
 
-def linux_image(argument):
+def linux_image(argument, arch="riscv"):
     if argument is None:
+        if arch == "aarch64":
+            from aarch64.abi import linux_reference
+            image, _ = linux_reference(ROOT / "build/aarch64/abi-linux",
+                                       "aarch64-linux-gnu-", prepare=True)
+            return image
         sys.path.insert(0, str(ROOT / "tests/diff-abi"))
         import harness
         image, _ = harness.linux_build()
@@ -67,6 +74,8 @@ def linux_image(argument):
             if saved["inputs"]["source"][1] != LINUX_REVISION or \
                     saved["image_sha256"] != sha256(image):
                 raise ValueError("Linux image is not the verified fixed build")
+            if arch == "aarch64" and saved["inputs"].get("arch") != "arm64":
+                raise ValueError("expected an Arm64 Linux image")
             return image
     raise ValueError("Linux image has no fixed-build identity.json")
 
@@ -129,7 +138,20 @@ def fixture(directory, program, args):
     return disk
 
 
-def boot(args, kernel, disk, output, linux):
+def guest_invocation(args, kernel, disk, linux):
+    if args.arch == "aarch64":
+        memory = "1G" if args.entry_el == 2 else "512M"
+        invocation = AARCH64_PROFILE.boot(args.qemu, kernel, memory)
+        if args.entry_el == 2:
+            invocation[invocation.index("-machine") + 1] += ",virtualization=on"
+        invocation += ["-nic", "none", "-object", "rng-random,id=entropy,filename=/dev/urandom",
+                       "-device", AARCH64_PROFILE.rng(),
+                       "-drive", f"file={disk},if=none,format=raw,id=root",
+                       "-device", AARCH64_PROFILE.block("modern")]
+        if linux:
+            invocation += ["-append", "root=/dev/vda rw rootwait console=ttyAMA0 "
+                           "init=/init loglevel=5 panic=-1"]
+        return invocation
     invocation = [args.qemu, "-machine", "virt", "-bios", "default",
                        "-object", "rng-random,id=entropy,filename=/dev/urandom",
                        "-device", "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.7",
@@ -140,6 +162,22 @@ def boot(args, kernel, disk, output, linux):
     if linux:
         invocation += ["-append", "root=/dev/vda rw rootwait console=ttyS0 "
                        "init=/init loglevel=0 panic=-1"]
+    return invocation
+
+
+def aarch64_poweroff(args, transcript, linux):
+    if transcript.splitlines().count("TOOLCHAIN root remounted read-only") != 1:
+        return False
+    if linux:
+        return "reboot: Power down" in transcript and "Kernel panic" not in transcript
+    return (f"BoarOS: AArch64 QEMU virt, entry EL{args.entry_el}\n" in transcript and
+            "AArch64 GICv3\n" in transcript and AARCH64_PROFILE.root_poweroff_success(transcript))
+
+
+def boot(args, kernel, disk, output, linux):
+    invocation = guest_invocation(args, kernel, disk, linux)
+    if args.arch == "aarch64":
+        output.with_suffix(".command.json").write_text(json.dumps(invocation, indent=2) + "\n")
     with output.open("w") as log:
         result = subprocess.run(invocation, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT,
@@ -151,7 +189,10 @@ def boot(args, kernel, disk, output, linux):
     if args.tmpfs and (transcript.count("TOOLCHAIN tmpfs work directory active") != 1 or
             transcript.count("TOOLCHAIN tmpfs artifacts copied to root evidence; tmpfs is volatile") != 1):
         raise AssertionError(f"tmpfs setup/evidence copy not confirmed: {output}")
-    if not linux and not re.search(
+    if args.arch == "aarch64":
+        if not aarch64_poweroff(args, transcript, linux):
+            raise AssertionError(f"AArch64 guest did not complete poweroff: {output}")
+    elif not linux and not re.search(
             r"BoarOS: PID 1 exited status=0x2a pages=0x[1-9a-f][0-9a-f]* "
             r"heap-live=0x0; shutting down", transcript):
         raise AssertionError(f"guest resource cleanup incomplete: {output}")
@@ -185,22 +226,23 @@ def orphan_cleanup_only(output, repaired):
     return seen_marker and seen_orphan and seen_verdict and seen_summary
 
 
-def replay_and_check(directory, name, disk):
-    # Linux PID 1 exit stops QEMU without unmounting ext4. A new boot would
-    # replay the journal before seeing the fsynced stage files; mirror that
-    # step before inspecting the image with debugfs.
-    replay = subprocess.run(["e2fsck", "-E", "journal_only", "-y", str(disk)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True)
-    (directory / (name + "-replay.log")).write_text(replay.stdout)
-    if replay.returncode not in (0, 1):
-        raise AssertionError(f"{name}: ext4 journal replay failed: {replay.stdout}")
+def replay_and_check(directory, name, disk, *, strict_clean=False):
+    # The RISC-V Linux probe exits PID 1 with the root still writable. Replay
+    # its journal before examining the fsynced files, as the next mount would.
+    if not strict_clean:
+        replay = subprocess.run(["e2fsck", "-E", "journal_only", "-y", str(disk)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        (directory / (name + "-replay.log")).write_text(replay.stdout)
+        if replay.returncode not in (0, 1):
+            raise AssertionError(f"{name}: ext4 journal replay failed: {replay.stdout}")
     check = subprocess.run(["e2fsck", "-fn", str(disk)],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True)
     (directory / (name + "-fsck-before.log")).write_text(check.stdout)
+    if strict_clean and re.search(r"skipping journal recovery|\b(?:Fix|Clear)\? no\b", check.stdout):
+        raise AssertionError(f"{name}: ext4 still needs recovery or repair: {check.stdout}")
     if check.returncode:
-        if not orphan_cleanup_only(check.stdout, repaired=False):
+        if strict_clean or not orphan_cleanup_only(check.stdout, repaired=False):
             raise AssertionError(f"{name}: ext4 check failed: {check.stdout}")
         repair = subprocess.run(["e2fsck", "-fy", str(disk)],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -285,8 +327,14 @@ def project_fixture(directory, program, args):
                           (args.observe, "observe"), (args.jobserver_only, "jobserver-only")):
         if enabled: (inputs / name).write_text(name + "\n")
     (tree / "evidence").mkdir()
-    busybox = ROOT / "build/program-environment/full-busybox/source/busybox/busybox"
-    shutil.copy2(busybox, tree / "busybox")
+    if args.arch == "aarch64":
+        shell_image = args.busybox_image or ROOT / "build/rootfs/aarch64.img"
+        if not extract(shell_image, "/init", tree / "busybox"):
+            raise ValueError(f"missing BusyBox in the AArch64 shell image: {shell_image}")
+        (tree / "busybox").chmod(0o755)
+    else:
+        busybox = ROOT / "build/program-environment/full-busybox/source/busybox/busybox"
+        shutil.copy2(busybox, tree / "busybox")
     (tree / "bin").mkdir(exist_ok=True)
     for name in ("sh", "cp", "cat", "rm", "mkdir", "sleep", "printf", "echo", "true", "false", "sync"):
         path = tree / "bin" / name
@@ -299,11 +347,14 @@ def project_fixture(directory, program, args):
 
 
 def project_main(args):
-    directory = Path(tempfile.mkdtemp(prefix="offline-project-run.", dir=ROOT / "build/riscv"))
+    aarch64 = args.arch == "aarch64"
+    build = ROOT / ("build/aarch64/offline-c" if aarch64 else "build/riscv")
+    build.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="offline-project-run.", dir=build))
     print("Native Lua outputs:", directory, flush=True)
     disk = project_fixture(directory, args.program, args)
     variants = []
-    if args.only != "boaros": variants.append(("linux", linux_image(args.linux_kernel), True))
+    if args.only != "boaros": variants.append(("linux", linux_image(args.linux_kernel, args.arch), True))
     if args.only != "linux": variants.append(("boaros", args.kernel.resolve(), False))
     # Freeze all variants before the first boot. Live build paths may be replaced.
     source_patch = command("git", "diff", "HEAD", "--binary").stdout
@@ -317,6 +368,10 @@ def project_main(args):
         "source_patch_sha256": sha256(directory / "source.patch"), "transport": "modern", "cache": "writeback",
         "qemu_sha256": sha256(shutil.which(args.qemu)), "timebase_hz": 10000000, "ram_mib": 768, "harts": 1,
         "kernel_snapshots": {}, "status": "running"}
+    if aarch64:
+        identity.pop("timebase_hz")
+        identity.update(arch=args.arch, entry_el=args.entry_el, busybox=sha256(directory / "tree/busybox"),
+                        ram_mib=1024 if args.entry_el == 2 else 512)
     snapshots = []
     for name, kernel, linux in variants:
         snapshot = directory / (name + "-kernel")
@@ -332,27 +387,26 @@ def project_main(args):
         identity["kernel_build_identity"] = build_identity
     (directory / "identity.json").write_text(json.dumps(identity, sort_keys=True, indent=2)+"\n")
     summary = []
+    products = {}
     for name, snapshot, linux in snapshots:
         for replica in range(args.repeat):
             target = directory / f"{name}-{replica}.img"
             copy_boot_disk(disk, target)
             output = directory / f"{name}-{replica}.log"
-            invocation = [args.qemu, "-machine", "virt", "-bios", "default", "-kernel", str(snapshot),
-                "-m", "768M", "-smp", "1", "-nographic", "-no-reboot", "-drive",
-                f"file={target},if=none,format=raw,id=root", "-device",
-                "virtio-blk-device,drive=root,bus=virtio-mmio-bus.0", "-object",
-                "rng-random,id=entropy,filename=/dev/urandom", "-device",
-                "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.7",
-                "-global", "virtio-mmio.force-legacy=false"]
-            if linux: invocation += ["-append", "root=/dev/vda rw rootwait console=ttyS0 init=/init loglevel=0 panic=-1"]
+            invocation = guest_invocation(args, snapshot, target, linux)
+            if aarch64:
+                output.with_suffix(".command.json").write_text(json.dumps(invocation, indent=2) + "\n")
+            else:
+                invocation += ["-global", "virtio-mmio.force-legacy=false"]
             with output.open("w") as log:
                 result = subprocess.run(invocation, stdin=subprocess.DEVNULL, stdout=log,
                     stderr=subprocess.STDOUT, timeout=args.timeout)
             text = output.read_text(errors="replace")
-            if result.returncode or "PROJECT PASS all" not in text or (not linux and
-                not re.search(r"exited status=0x2a .*heap-live=0x0; shutting down", text)):
+            shutdown = (aarch64_poweroff(args, text, linux) if aarch64 else linux or
+                        re.search(r"exited status=0x2a .*heap-live=0x0; shutting down", text))
+            if result.returncode or "PROJECT PASS all" not in text or not shutdown:
                 raise AssertionError(f"native project did not finish: {output}\n{text[-3000:]}")
-            replay_and_check(directory, f"{name}-{replica}", target)
+            replay_and_check(directory, f"{name}-{replica}", target, strict_clean=aarch64)
             extracted = directory / f"{name}-{replica}-files"
             extracted.mkdir()
             commands = re.findall(r"PROJECT COMMAND (\S+) cwd=(.*?) argv=(.*?) status=(\d+) elapsed_ns=(\d+)", text)
@@ -371,11 +425,19 @@ def project_main(args):
                         raise AssertionError("missing persistent product: " + filename)
                 if (extracted / "lua").read_bytes()[:4] != b"\x7fELF" or (extracted / "luac").read_bytes()[:4] != b"\x7fELF" or (extracted / "liblua.a").read_bytes()[:8] != b"!<arch>\n":
                     raise AssertionError("invalid native product format")
+                if aarch64:
+                    products[f"{name}-{replica}"] = {part: sha256(extracted / part) for part in
+                                                      ("lua", "luac", "liblua.a")}
             if args.observe:
                 sys.path.insert(0, str(ROOT / "tests"))
                 from cost.cost_report import parse
                 parse((extracted / "cost.log").read_text().strip(), 1)
             print(name, replica, "native Lua PASS", flush=True)
+    if products and len(variants) == 2:
+        for replica in range(args.repeat):
+            if products[f"linux-{replica}"] != products[f"boaros-{replica}"]:
+                raise AssertionError(f"native Lua product hashes differ: {products}")
+        identity["products_sha256"] = products
     (directory / "commands.tsv").write_text("\n".join("\t".join(map(str,row)) for row in summary)+"\n")
     identity["status"] = "passed"
     (directory / "identity.json").write_text(json.dumps(identity, sort_keys=True, indent=2)+"\n")
@@ -384,19 +446,23 @@ def project_main(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("riscv", "aarch64"), default="riscv")
+    parser.add_argument("--entry-el", type=int, choices=(1, 2), default=1,
+                        help="AArch64 guest entry exception level")
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--kernel-identity", type=Path,
                         help="sealed build identity for a kernel from another source tree")
     parser.add_argument("--program", type=Path, required=True)
     parser.add_argument("--linux-kernel", type=Path)
     parser.add_argument("--toolchain-tree", type=Path)
+    parser.add_argument("--busybox-image", type=Path, help="AArch64 serial-shell image for the Lua fixture")
     parser.add_argument("--compiler", default="/usr/bin/gcc")
     parser.add_argument("--assembler", default="/usr/bin/as")
     parser.add_argument("--tmpfs", action="store_true",
                         help="compile in tmpfs /work, then copy volatile results to root evidence")
     parser.add_argument("--expect-first-failure",
                         help="harness diagnostic mode, e.g. preprocess:exec:2")
-    parser.add_argument("--qemu", default="qemu-system-riscv64")
+    parser.add_argument("--qemu")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--project", choices=("lua",))
     parser.add_argument("--only", choices=("linux", "boaros"))
@@ -405,13 +471,14 @@ def main():
     parser.add_argument("--observe", action="store_true")
     parser.add_argument("--jobserver-only", action="store_true")
     args = parser.parse_args()
+    args.qemu = args.qemu or (AARCH64_PROFILE if args.arch == "aarch64" else PROFILES["riscv"]).qemu
     for path in (args.compiler, args.assembler):
         if not path.startswith("/") or "\n" in path or "\r" in path:
             parser.error("tool paths must be absolute and single-line")
     if args.project:
         if args.repeat < 1 or args.toolchain_tree is None: parser.error("project requires a toolchain and positive repeat")
         return project_main(args)
-    linux_kernel = linux_image(args.linux_kernel)
+    linux_kernel = linux_image(args.linux_kernel, args.arch)
     identity = {
         "boaros_kernel_sha256": sha256(args.kernel),
         "linux_kernel_sha256": sha256(linux_kernel),
@@ -423,19 +490,33 @@ def main():
         "qemu": command(args.qemu, "--version").stdout.splitlines()[0],
         "work_filesystem": "tmpfs" if args.tmpfs else "ext4",
         "evidence_origin": "copied from volatile tmpfs" if args.tmpfs else "ext4 work directory",
-        "rebuild": "make test-offline-c-tmpfs-riscv" if args.tmpfs else "make test-offline-c-riscv",
+        "rebuild": f"make test-offline-c{'-tmpfs' if args.tmpfs else ''}-{args.arch}",
     }
-    directory = Path(tempfile.mkdtemp(prefix="offline-c-run.",
-                                      dir=ROOT / "build/riscv"))
+    aarch64 = args.arch == "aarch64"
+    build = ROOT / "build" / args.arch
+    if aarch64:
+        build /= "offline-c"
+        identity.update(arch=args.arch, entry_el=args.entry_el,
+                        ram_mib=1024 if args.entry_el == 2 else 512)
+    build.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="offline-c-run.", dir=build))
     try:
         fixture_disk = fixture(directory, args.program, args)
+        if aarch64:
+            identity["fixture_sha256"] = sha256(fixture_disk)
         observations = {}
         for name, kernel, linux in (("linux", linux_kernel, True),
                                     ("boaros", args.kernel.resolve(), False)):
+            if aarch64:
+                snapshot = directory / (name + "-kernel")
+                shutil.copyfile(kernel, snapshot)
+                if sha256(snapshot) != identity[name + "_kernel_sha256"]:
+                    raise ValueError(f"{name}: kernel changed during snapshot")
+                kernel = snapshot
             disk = directory / (name + ".img")
             copy_boot_disk(fixture_disk, disk)
             boot(args, kernel, disk, directory / (name + ".log"), linux)
-            replay_and_check(directory, name, disk)
+            replay_and_check(directory, name, disk, strict_clean=aarch64)
             observations[name] = evidence(directory, name, disk, args.tmpfs)
         linux_rows, linux_hashes = observations["linux"]
         boaros_rows, boaros_hashes = observations["boaros"]
@@ -463,8 +544,12 @@ def main():
                         EXPECTED_OUTPUT:
                     raise AssertionError(f"{name}: compiled output mismatch")
                 elf = directory / (name + "-files/program")
-                if elf.read_bytes()[:4] != b"\x7fELF":
+                header = elf.read_bytes()[:20]
+                if header[:4] != b"\x7fELF":
                     raise AssertionError(f"{name}: linked file is not ELF")
+                if aarch64 and (header[:6] != b"\x7fELF\x02\x01" or
+                                int.from_bytes(header[18:20], "little") != 183):
+                    raise AssertionError(f"{name}: linked file is not AArch64 ELF")
             if linux_hashes != boaros_hashes:
                 raise AssertionError("stage artifact hashes differ between kernels")
             verdict = "all five native stages and exact output passed"
@@ -476,7 +561,15 @@ def main():
         print(f"offline C artifacts retained: {directory}", file=sys.stderr)
         raise
     else:
-        shutil.rmtree(directory)
+        if aarch64:
+            report = {"status": "passed", "inputs": identity, "stages": linux_rows, "sha256": linux_hashes}
+            (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            for name in ("fixture", "linux", "boaros"):
+                (directory / (name + ".img")).unlink()
+            shutil.rmtree(directory / "tree")
+            print("Offline C report:", directory / "report.json")
+        else:
+            shutil.rmtree(directory)
 
 
 if __name__ == "__main__":

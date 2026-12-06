@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "offline_poweroff.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"project:%d %s errno=%d\n",__LINE__,#x,errno);sync();exit(1); } } while(0)
 static uint64_t now(void) {struct timespec t;CHECK(clock_gettime(CLOCK_MONOTONIC,&t)==0);return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;}
 static uint64_t hash(const char *p) {int fd=open(p,O_RDONLY);CHECK(fd>=0);char b[8192];ssize_t n;uint64_t h=1469598103934665603ULL;while((n=read(fd,b,sizeof(b)))>0) for(ssize_t i=0;i<n;i++)h=(h^(unsigned char)b[i])*1099511628211ULL;CHECK(n==0&&close(fd)==0);return h;}
@@ -67,6 +68,11 @@ static void jobserver(void)
     int fd=open("/evidence/job-counts",O_RDONLY);int counts[3];CHECK(fd>=0&&read(fd,counts,sizeof(counts))==sizeof(counts)&&close(fd)==0);
     CHECK(counts[0]==0&&counts[1]==2&&counts[2]==6);interrupt_jobserver();
 }
+static int finish_project(void)
+{
+    puts("PROJECT PASS all");
+    return offline_probe_exit();
+}
 int main(void)
 {
     setvbuf(stdout,NULL,_IONBF,0);CHECK(setenv("PATH","/usr/bin:/bin",1)==0);CHECK(setenv("LC_ALL","C",1)==0);
@@ -75,8 +81,8 @@ int main(void)
     if(temporary) {CHECK(mount("tmpfs","/work","tmpfs",0,"size=268435456,nr_inodes=4096")==0);CHECK(chdir("/")==0);run("prepare-tmpfs","cp -a /inputs/lua /work/lua",1);}
     CHECK(chdir("/work/lua")==0);
     int control=-1;if(access("/inputs/observe",F_OK)==0) {control=open("/proc/boaros_cost_control",O_WRONLY);CHECK(control>=0&&write(control,"begin\n",6)==6);}
-    if(access("/inputs/jobserver-only",F_OK)==0) {jobserver();sync();puts("PROJECT PASS all");return 42;}
-    if(access("/inputs/reboot",F_OK)==0) {run("reboot-products","src/lua scenario.luac && src/luac -p scenario.luac && ./embed && LUA_CPATH='./?.so' src/lua -e 'assert(require(\"sample\").answer()==42)'",1);puts("PROJECT PASS reboot");puts("PROJECT PASS all");return 42;}
+    if(access("/inputs/jobserver-only",F_OK)==0) {jobserver();sync();return finish_project();}
+    if(access("/inputs/reboot",F_OK)==0) {run("reboot-products","src/lua scenario.luac && src/luac -p scenario.luac && ./embed && LUA_CPATH='./?.so' src/lua -e 'assert(require(\"sample\").answer()==42)'",1);puts("PROJECT PASS reboot");return finish_project();}
     int performance=access("/inputs/performance",F_OK)==0;
     run("clean-j1","make -j1 linux",1);products();
     uint64_t lua=hash("src/lua"),luac=hash("src/luac"),lib=hash("src/liblua.a");
@@ -100,5 +106,5 @@ int main(void)
         CHECK(ended==4&&close(control)==0);run("cost","cat /proc/boaros_cost",1);
     }
     uint64_t start=now();run("sync","sync",1);printf("PROJECT SYNC elapsed_ns=%llu\n",(unsigned long long)(now()-start));
-    puts("PROJECT PASS all");return 42;
+    return finish_project();
 }

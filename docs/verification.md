@@ -80,8 +80,9 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
    - `make inventory-userland-aarch64` 默认在 QEMU `virt` 的 Cortex-A57、第三版通用中断控制器（Generic Interrupt Controller version 3，GICv3）、单核、512 MiB 配置上运行清单。结果位于 `build/aarch64/program-inventory/runs-512M/suite.json`。可用 `PAHOLE=/usr/bin/pahole` 指定已安装的宿主构建工具。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --output build/aarch64/inventory-compare --case busybox.environment --require-pass'` 复用已编译的应用并严格检查单项。对照所用的内核变化后，另选输出目录。
    - `make test-user-smp-programs-aarch64` 默认严格对照 2、4、8 核的完整清单。两套内核的 1 号进程分别报告可用核数，BoarOS 还报告每核用户态执行计数，验收检查明确的关机请求、设备资源归还和次级核停驻。默认内存为 512 MiB，从异常级别（Exception Level，EL）1 启动。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --cpus 8 --memory 1G --output build/aarch64/programs-el2-8'` 复用原版程序并选择 1 GiB、EL2 配置。每组结果保存到 `runs-<内存>-<核数>cpu/suite.json`。
    - glibc 动态程序、SQLite 与 Lua 有各自的测试入口。AArch64 多核下的内存、线程、文件和 SQLite 恢复由 `make test-user-smp-composition-aarch64` 验证。
-2. **客体内离线 C 语言自编译闭环（`make test-offline-c-riscv`）**：
-   - 在 BoarOS 客体机内直接运行完整的 Alpine `riscv64` 离线编译工具链，依次完成 C 源码的 **预处理（`-E`）→ 编译（`-S`）→ 汇编（`as`）→ 静态链接 → 运行新生成的 ELF** 五个阶段；随后将 BoarOS 与参考 Linux 各自生成的 `.i`、`.s`、`.o`、最终可执行文件及运行输出逐项比对 SHA-256 哈希，并检查镜像的 `e2fsck` 状态。
+2. **客体内离线 C 编译（`make test-offline-c-riscv` / `make test-offline-c-aarch64`）**：
+   - BoarOS 和参考 Linux 各自在客体内运行同一套原生 Alpine 工具链，完成预处理（`-E`）、编译（`-S`）、汇编（`as`）、静态链接和运行。宿主机逐项比较各阶段退出码、产物的 SHA-256 摘要及运行输出，并用 `e2fsck` 检查磁盘。
+   - AArch64 入口覆盖 512 MiB／EL1 和 1 GiB／EL2。`make test-offline-c-tmpfs-aarch64` 在同样的启动配置下使用临时文件系统（Temporary File System，tmpfs）作为编译工作目录，关机前把证据复制到根盘。
 3. **真实上游系统级观测与调试工具**：
    - **原生 eBPF 工具链**：运行未经修改的 `bpftool`、`libbpf` 示例程序与 `bpftrace`，直接读取 BoarOS 内核通过 `pahole` 自生成的 `/sys/kernel/btf/vmlinux` 类型信息，并挂载套接字过滤与 `raw_syscalls` 系统调用跟踪点。
    - **进程调试器与权限库**：使用真实上游 `strace 7.3` 验证双架构 `ptrace` 系统调用拦截与寄存器读取；使用真实 `libacl` 与 Linux 测试项目（Linux Test Project，LTP）的 `acl1` 验证 POSIX 访问控制列表继承与重启持久化。
@@ -97,6 +98,6 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 | **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` / `make test-user-smp-composition-aarch64` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
 | **内核栈帧预算** | `make test-stack-usage` / `make test-stack-usage-la` / `make test-stack-usage-aarch64` | 核对编译器生成的单函数栈占用。AArch64 检查 8 核生产内核，按实际内核栈、异常帧和保留空间计算预算 |
 | **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界 |
-| **真实程序与离线编译** | `make test-offline-c-riscv` / `make inventory-userland-aarch64` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序清单 |
+| **真实程序与离线编译** | `make test-offline-c-riscv` / `make test-offline-c-aarch64` / `make inventory-userland-aarch64` | 客体内离线 C 编译闭环与 229 项真实程序清单 |
 
 更多测试目录组织方式见 [测试目录说明](../tests/README.md)；各模块的定向测试入口收束在对应子系统文档末尾。
