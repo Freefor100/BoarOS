@@ -38,6 +38,9 @@ struct arch_thread_state {
     unsigned mte_async_fault;
     unsigned debug_flags;
     struct aarch64_hwdebug *hwdebug;
+    struct aarch64_breakpoint_event *breakpoint_events;
+    uint64_t debug_generation;
+    uint8_t debug_reserved[2], debug_replay_banks;
 };
 
 struct arch_trap_frame {

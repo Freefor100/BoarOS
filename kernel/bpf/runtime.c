@@ -668,10 +668,10 @@ static unsigned perf_callchain(struct bpf_perf *event, struct kernel_task *task,
 }
 
 void bpf_perf_sample_output(struct bpf_perf *event, struct kernel_task *task,
-    const void *frame, uint64_t pc, int user, uint64_t time)
+    const void *frame, uint64_t pc, int user, uint64_t time, uint64_t address)
 {
     if(!__atomic_load_n(&event->ring,__ATOMIC_ACQUIRE))return;
-    uint64_t basic_words[8];
+    uint64_t basic_words[9];
     uint64_t *words = event->sample_words ? event->sample_words : basic_words;
     uint64_t type=event->sample_type;
     unsigned count=0,cpu=current_cpu();
@@ -681,16 +681,24 @@ void bpf_perf_sample_output(struct bpf_perf *event, struct kernel_task *task,
     if(type&BPF_PERF_TID){
         if(task && !task->idle){
             const struct kernel_pid_registry *ns=event->metadata_namespace->registry;
-            identity.pid=(uint32_t)kernel_pid_number_in(task->identities[KERNEL_PID_TGID].identity,ns);
+            if (task->group_leader)
+                identity.pid=(uint32_t)kernel_pid_number_in(task->group_leader->identities[KERNEL_PID_TGID].identity,ns);
             identity.tid=(uint32_t)kernel_pid_number_in(task->identities[KERNEL_PID_TID].identity,ns);
         }
         words[count++]=identity.pid|((uint64_t)identity.tid<<32);
     }
     if(type&BPF_PERF_TIME)words[count++]=time;
+    if(type&BPF_PERF_ADDR)words[count++]=address;
     if(type&BPF_PERF_ID)words[count++]=event->object.id;
     if(type&BPF_PERF_STREAM_ID)words[count++]=event->object.id;
     if(type&BPF_PERF_CPU)words[count++]=cpu;
-    if(type&BPF_PERF_PERIOD)words[count++]=event->sample_period;
+    if(type&BPF_PERF_PERIOD){
+#if defined(BOAROS_ARCH_AARCH64)
+        words[count++]=event->breakpoint?1:event->sample_period;
+#else
+        words[count++]=event->sample_period;
+#endif
+    }
     if (type & BPF_PERF_CALLCHAIN) count += perf_callchain(event, task, frame, pc, user, words + count);
     (void)bpf_perf_output(event,cpu,user?2:1,words,count,NULL,0,&identity);
 }
@@ -711,7 +719,7 @@ void bpf_runtime_perf_sample(struct bpf_perf *event,struct kernel_bpf_program *p
         if(!run_program(program,task,context,sizeof(*context),NULL,cookie,0,
             user?frame:NULL))return;
     }
-    bpf_perf_sample_output(event, task, frame, pc, user, time);
+    bpf_perf_sample_output(event, task, frame, pc, user, time, 0);
 }
 #endif
 void bpf_runtime_packet_context(struct bpf_skb_context *context,const struct kernel_bpf_packet *packet)

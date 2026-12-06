@@ -115,6 +115,7 @@ struct kernel_cpu {
     unsigned pmu_task_mask;
     uint64_t hwdebug_generation;
     uint16_t hwdebug_slots[2];
+    uint8_t hwdebug_replay_banks;
     uint16_t sve_vl;
     uint8_t sve_user_access;
     uint16_t sme_vl;

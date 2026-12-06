@@ -175,6 +175,7 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
 {
     unsigned exception = (frame->user.esr >> 26) & 0x3f;
     if (exception == 0x15) {
+        if (aarch64_debug_flags(&task->arch) & AARCH64_DEBUG_REPLAY) aarch64_hwdebug_step_done(task);
         if (task->fpu.sme.buffer) aarch64_sme_syscall(&task->fpu);
         if (task->fpu.sve_live) aarch64_sve_syscall(&task->fpu);
         dispatch_user_syscall(task, frame);
@@ -185,11 +186,11 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
     if (exception == 0x27 && restart_user_mops(&frame->user)) return;
     if ((exception == 0 || exception == 0x18) && emulate_user_mrs(task, &frame->user, exception)) return;
     if (exception == 0x30 || exception == 0x34) { /* EL0 address breakpoint or watchpoint */
-        uint64_t address = exception == 0x30 ? frame->user.pc : frame->user.far;
-        kernel_signal_force_fault(task, 5, 4, address); /* SIGTRAP/TRAP_HWBKPT */
+        aarch64_hwdebug_hit(task, frame, exception == 0x34);
         return;
     }
     if (exception == 0x32) { /* Software-step exception taken from EL0. */
+        if (aarch64_debug_flags(&task->arch) & AARCH64_DEBUG_REPLAY) aarch64_hwdebug_step_done(task);
         if (aarch64_debug_single_step(&task->arch)) {
             frame->user.pstate |= AARCH64_PSTATE_SS;
             kernel_signal_force_fault(task, 5, 2, frame->user.pc); /* SIGTRAP/TRAP_TRACE */
@@ -271,8 +272,8 @@ _Noreturn void aarch64_scheduler_user_start(void)
         if (kernel_cpu_current()->fpsimd_owner != task->fpu.image)
             arch_fpu_switch(NULL, &task->fpu);
         unsigned debug_flags = aarch64_debug_flags(&task->arch);
-        if (__builtin_expect(debug_flags & AARCH64_DEBUG_MONITOR, 0))
-            aarch64_hwdebug_prepare(task->arch.hwdebug);
+        if (__builtin_expect(debug_flags & (AARCH64_DEBUG_MONITOR | AARCH64_DEBUG_PERF | AARCH64_DEBUG_REPLAY), 0))
+            debug_flags = aarch64_hwdebug_prepare(task, debug_flags);
         aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch), debug_flags);
         kernel_cpu_account_user_trap_begin();
         if (__builtin_expect(kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_ASYNC, 0))

@@ -128,11 +128,14 @@ enum sysfs_block_kind {
 };
 #define SYS_KIND_BITS 5U
 #define SYS_KIND_MASK ((1U<<SYS_KIND_BITS)-1U)
-/* The last kind identifies software PMU nodes instead of block generations. */
+/* The last kind identifies perf event-source nodes instead of block generations. */
 #define SYS_PMU_INODE(index) (BPF_METADATA_DYNAMIC|((uint64_t)(index)<<SYS_KIND_BITS)|SYS_KIND_MASK)
 enum sysfs_pmu_index {
     SYS_PMU_BUS, SYS_PMU_SOURCE, SYS_PMU_DEVICES, SYS_PMU_LINK,
     SYS_PMU_SOFTWARE, SYS_PMU_TYPE,
+#if defined(BOAROS_ARCH_AARCH64)
+    SYS_PMU_BREAKPOINT_LINK, SYS_PMU_BREAKPOINT, SYS_PMU_BREAKPOINT_TYPE,
+#endif
 };
 static const struct sysfs_pmu_entry {
     uint64_t parent;
@@ -147,6 +150,12 @@ static const struct sysfs_pmu_entry {
         "software", "../../../devices/software"},
     [SYS_PMU_SOFTWARE] = {SYSFS_DEVICES, KERNEL_VFS_S_IFDIR|0555, "software", NULL},
     [SYS_PMU_TYPE] = {SYS_PMU_INODE(SYS_PMU_SOFTWARE), KERNEL_VFS_S_IFREG|0444, "type", "1\n"},
+#if defined(BOAROS_ARCH_AARCH64)
+    [SYS_PMU_BREAKPOINT_LINK] = {SYS_PMU_INODE(SYS_PMU_DEVICES), KERNEL_VFS_S_IFLNK|0777,
+        "breakpoint", "../../../devices/breakpoint"},
+    [SYS_PMU_BREAKPOINT] = {SYSFS_DEVICES, KERNEL_VFS_S_IFDIR|0555, "breakpoint", NULL},
+    [SYS_PMU_BREAKPOINT_TYPE] = {SYS_PMU_INODE(SYS_PMU_BREAKPOINT), KERNEL_VFS_S_IFREG|0444, "type", "5\n"},
+#endif
 };
 
 struct sysfs_block_entry {
