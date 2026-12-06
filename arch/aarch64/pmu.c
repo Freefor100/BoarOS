@@ -195,7 +195,7 @@ static void refresh_sample(struct pmu_sample_slot *slot, unsigned counter,
                      :: "r"(bit) : "memory");
 }
 
-void aarch64_pmu_interrupt(uint64_t pc, int user)
+void aarch64_pmu_interrupt(uint64_t pc, const struct arch_trap_frame *user_frame)
 {
     struct pmu_cpu *state = &pmu_cpus[cpu_id(kernel_cpu_current())];
     uint64_t enabled = 0;
@@ -216,7 +216,7 @@ void aarch64_pmu_interrupt(uint64_t pc, int user)
         uint32_t now = snapshot_sample(slot);
         if (now >= sample->period) add_count(&sample->missed, now / sample->period);
         arm_sample(slot, sample->period - now % sample->period);
-        sample->overflow(sample, pc, user);
+        sample->overflow(sample, pc, user_frame);
     }
     __asm__ volatile("isb\n\tmsr pmcntenset_el0, %0\n\tisb" :: "r"(overflow) : "memory");
 }

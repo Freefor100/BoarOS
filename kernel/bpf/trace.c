@@ -251,39 +251,19 @@ static uint64_t hardware_time(const struct bpf_perf *event)
     return event->target_task ? kernel_task_scheduled_ns(event->target_task) : kernel_time_raw_ns();
 }
 
-static void hardware_sample_output(struct aarch64_pmu_sample *sample, uint64_t pc, int user)
+static void hardware_sample_output(struct aarch64_pmu_sample *sample, uint64_t pc,
+    const struct arch_trap_frame *user_frame)
 {
     struct bpf_perf *event = (void *)((char *)sample - offsetof(struct bpf_perf, pmu_sample));
     if (!__atomic_load_n(&event->ring, __ATOMIC_ACQUIRE)) return;
+    int user = user_frame != NULL;
     if (event->sample_flags & (user ? PERF_ATTR_EXCLUDE_USER : PERF_ATTR_EXCLUDE_KERNEL)) {
         /* The CPU can take the interrupt after crossing an exception level. */
         __atomic_fetch_add(&sample->missed, 1, __ATOMIC_RELAXED);
         return;
     }
-    struct kernel_cpu *cpu = kernel_cpu_current();
-    struct kernel_task *task = cpu->accounting_owner;
-    struct bpf_perf_record_id identity = {.time = kernel_time_raw_ns()};
-#if BOAROS_MAX_CPUS > 1
-    identity.cpu = cpu->logical_id;
-#endif
-    uint64_t type = event->sample_type, words[8];
-    unsigned length = 0;
-    if (type & BPF_PERF_IDENTIFIER) words[length++] = event->object.id;
-    if (type & BPF_PERF_IP) words[length++] = pc;
-    if (type & BPF_PERF_TID) {
-        if (task && !task->idle) {
-            const struct kernel_pid_registry *ns = event->metadata_namespace->registry;
-            identity.pid = (uint32_t)kernel_pid_number_in(task->identities[KERNEL_PID_TGID].identity, ns);
-            identity.tid = (uint32_t)kernel_pid_number_in(task->identities[KERNEL_PID_TID].identity, ns);
-        }
-        words[length++] = identity.pid | ((uint64_t)identity.tid << 32);
-    }
-    if (type & BPF_PERF_TIME) words[length++] = identity.time;
-    if (type & BPF_PERF_ID) words[length++] = event->object.id;
-    if (type & BPF_PERF_STREAM_ID) words[length++] = event->object.id;
-    if (type & BPF_PERF_CPU) words[length++] = identity.cpu;
-    if (type & BPF_PERF_PERIOD) words[length++] = sample->period;
-    (void)bpf_perf_output(event, identity.cpu, user ? 2 : 1, words, length, NULL, 0, &identity);
+    bpf_perf_sample_output(event, kernel_cpu_current()->accounting_owner, user_frame, pc, user,
+                           kernel_time_raw_ns());
 }
 
 static uint64_t hardware_count(struct bpf_perf *event)
@@ -322,20 +302,23 @@ static int64_t hardware_perf_open(struct kernel_task *task, struct kernel_files 
                                   const struct perf_attribute *a, int32_t pid, int32_t cpu,
                                   int32_t group, uint64_t flags, int perfmon)
 {
-    const uint64_t allowed = PERF_ATTR_DISABLED | PERF_ATTR_PINNED | PERF_ATTR_EXCLUDE_USER |
+    uint64_t allowed = PERF_ATTR_DISABLED | PERF_ATTR_PINNED | PERF_ATTR_EXCLUDE_USER |
         PERF_ATTR_EXCLUDE_KERNEL | PERF_ATTR_EXCLUDE_HV | PERF_ATTR_EXCLUDE_GUEST;
     const uint64_t sample_fields = BPF_PERF_IP | BPF_PERF_TID | BPF_PERF_TIME | BPF_PERF_ID |
-        BPF_PERF_STREAM_ID | BPF_PERF_CPU | BPF_PERF_PERIOD | BPF_PERF_IDENTIFIER;
+        BPF_PERF_STREAM_ID | BPF_PERF_CPU | BPF_PERF_PERIOD | BPF_PERF_IDENTIFIER | BPF_PERF_CALLCHAIN;
+    int callchain = (a->sample_type & BPF_PERF_CALLCHAIN) != 0;
+    if (callchain) allowed |= BPF_PERF_EXCLUDE_CALLCHAIN_KERNEL | BPF_PERF_EXCLUDE_CALLCHAIN_USER;
     if (a->flags & ~allowed) return -KERNEL_EINVAL;
     if (flags & 7U || group != -1 ||
         (a->period ? (a->sample_type & ~sample_fields) : a->sample_type || a->wakeup) ||
         a->bp_type ||
         a->config1 || a->config2 || a->branch_type || a->regs_user || a->stack_user || a->clock ||
-        a->regs_intr || a->aux_watermark || a->max_stack || a->aux_size || a->aux_action ||
+        a->regs_intr || a->aux_watermark || (!callchain && a->max_stack) || a->aux_size || a->aux_action ||
         a->signal_data || a->config3 || a->config4 ||
         (a->read_format & ~(uint64_t)(PERF_FORMAT_TIME_ENABLED | PERF_FORMAT_TIME_RUNNING |
                                       PERF_FORMAT_ID | PERF_FORMAT_LOST)))
         return -KERNEL_EOPNOTSUPP;
+    if (a->max_stack > BPF_STACK_DEPTH_MAX) return -KERNEL_EOVERFLOW;
     if (a->period && (a->period < AARCH64_PMU_MIN_SAMPLE_PERIOD || a->period > INT32_MAX))
         return -KERNEL_EINVAL;
     if (pid < -1 || cpu < -1 || (pid == -1 && cpu == -1)) return -KERNEL_EINVAL;
@@ -399,6 +382,14 @@ static int64_t hardware_perf_open(struct kernel_task *task, struct kernel_files 
         event->sample_type = a->sample_type;
         event->sample_flags = a->flags;
         event->wakeup_events = a->wakeup;
+        if (callchain) {
+            event->sample_max_stack = a->max_stack ? a->max_stack : BPF_STACK_DEPTH_MAX;
+            if (kernel_heap_allocate(files->heap, (event->sample_max_stack + 12U) * sizeof(uint64_t),
+                                     (void **)&event->sample_words)) {
+                bpf_object_put(&event->object);
+                return -KERNEL_ENOMEM;
+            }
+        }
     }
     if (!(a->flags & PERF_ATTR_DISABLED)) hardware_enable(event);
     int error = bpf_object_publish(&event->object);
@@ -628,6 +619,7 @@ void bpf_perf_destroy(struct bpf_perf *event)
             aarch64_pmu_release_sample(event->target_task, event->cpu, &event->pmu_sample);
             bpf_perf_ring_destroy(event);
             kernel_task_identity_put(event->metadata_namespace);
+            if (event->sample_words) kernel_heap_release(event->object.heap, event->sample_words);
         } else hardware_unsubscribe(event);
         if (event->target_task) kernel_task_lookup_put(event->target_task);
         return;

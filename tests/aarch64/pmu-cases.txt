@@ -4,3 +4,4 @@ pmu.instructions
 pmu.targets
 pmu.cycles-overflow
 pmu.instructions-overflow
+pmu.user-callchain

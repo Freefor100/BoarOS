@@ -146,15 +146,20 @@ static __attribute__((noinline, noclone)) void sample_work(unsigned iterations)
         : "+r"(iterations) :: "cc");
 }
 
-static int open_sample(unsigned config, int pid, int cpu)
+static struct perf_event_attr sample_attributes(unsigned config)
 {
-    struct perf_event_attr attr = {
-        .size = sizeof(attr), .type = PERF_TYPE_HARDWARE, .config = config, .disabled = 1,
+    return (struct perf_event_attr){
+        .size = sizeof(struct perf_event_attr), .type = PERF_TYPE_HARDWARE, .config = config, .disabled = 1,
         .exclude_kernel = 1, .exclude_hv = 1, .sample_period = SAMPLE_PERIOD, .wakeup_events = 1,
         .sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CPU | PERF_SAMPLE_PERIOD,
         .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING |
             PERF_FORMAT_ID | PERF_FORMAT_LOST,
     };
+}
+
+static int open_sample(unsigned config, int pid, int cpu)
+{
+    struct perf_event_attr attr = sample_attributes(config);
     return syscall(SYS_perf_event_open, &attr, pid, cpu, -1, 0UL);
 }
 
@@ -208,6 +213,123 @@ static struct perf_event_mmap_page *map_samples(int fd)
     void *mapping = mmap(NULL, SAMPLE_MAPPING_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     CHECK(mapping != MAP_FAILED);
     return mapping;
+}
+
+extern void pmu_chain_probe(unsigned iterations, uintptr_t override_fp, void *alternate_sp);
+extern char pmu_chain_begin[], pmu_chain_end[], pmu_chain_parent_return[], pmu_chain_outer_return[];
+
+/* PACIASP/AUTIASP are hints on processors without pointer authentication. */
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl pmu_chain_probe\n"
+    ".type pmu_chain_probe, %function\n"
+    "pmu_chain_probe:\n"
+    "mov x3, sp\n"
+    "mov sp, x2\n"
+    "stp x3, x30, [sp, #-16]!\n"
+    "bl .Lpmu_chain_outer\n"
+    "ldp x3, x30, [sp], #16\n"
+    "mov sp, x3\n"
+    "ret\n"
+    ".Lpmu_chain_outer:\n"
+    "hint #25\n"
+    "stp x29, x30, [sp, #-16]!\n"
+    "mov x29, sp\n"
+    "bl .Lpmu_chain_parent\n"
+    "pmu_chain_outer_return:\n"
+    "ldp x29, x30, [sp], #16\n"
+    "hint #29\n"
+    "ret\n"
+    ".Lpmu_chain_parent:\n"
+    "hint #25\n"
+    "stp x29, x30, [sp, #-16]!\n"
+    "mov x29, sp\n"
+    "bl .Lpmu_chain_leaf\n"
+    "pmu_chain_parent_return:\n"
+    "ldp x29, x30, [sp], #16\n"
+    "hint #29\n"
+    "ret\n"
+    ".Lpmu_chain_leaf:\n"
+    "hint #25\n"
+    "stp x29, x30, [sp, #-16]!\n"
+    "mov x29, sp\n"
+    "cbz x1, pmu_chain_begin\n"
+    "mov x29, x1\n"
+    "pmu_chain_begin:\n"
+    "subs w0, w0, #1\n"
+    "b.ne pmu_chain_begin\n"
+    "pmu_chain_end:\n"
+    "ldp x29, x30, [sp], #16\n"
+    "hint #29\n"
+    "ret\n"
+    ".size pmu_chain_probe, .-pmu_chain_probe\n");
+
+static unsigned check_callchains(struct perf_event_mmap_page *ring, unsigned expected_nr)
+{
+    const char *data = (const char *)ring + ring->data_offset;
+    uint64_t head = __atomic_load_n(&ring->data_head, __ATOMIC_ACQUIRE), offset = ring->data_tail;
+    CHECK(ring->data_offset == 4096 && ring->data_size == SAMPLE_RING_SIZE &&
+          head >= offset && head - offset <= SAMPLE_RING_SIZE);
+    unsigned matched = 0;
+    while (offset < head) {
+        struct perf_event_header header;
+        read_ring(data, offset, &header, sizeof(header));
+        CHECK(header.size >= sizeof(header) && header.size <= head - offset);
+        if (header.type == PERF_RECORD_SAMPLE) {
+            struct { uint64_t ip, nr; } sample;
+            CHECK(header.size >= sizeof(header) + sizeof(sample));
+            read_ring(data, offset + sizeof(header), &sample, sizeof(sample));
+            size_t bytes = header.size - sizeof(header) - sizeof(sample);
+            CHECK(bytes % sizeof(uint64_t) == 0 && sample.nr == bytes / sizeof(uint64_t));
+            if ((header.misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_USER &&
+                sample.ip >= (uintptr_t)pmu_chain_begin && sample.ip < (uintptr_t)pmu_chain_end) {
+                CHECK(sample.nr == expected_nr);
+                uint64_t chain[4];
+                CHECK(bytes <= sizeof(chain));
+                read_ring(data, offset + sizeof(header) + sizeof(sample), chain, bytes);
+                if (expected_nr) CHECK(chain[0] == PERF_CONTEXT_USER && chain[1] == sample.ip);
+                if (expected_nr >= 3) CHECK(chain[2] == (uintptr_t)pmu_chain_parent_return);
+                if (expected_nr == 4) CHECK(chain[3] == (uintptr_t)pmu_chain_outer_return);
+                ++matched;
+            }
+        }
+        offset += header.size;
+    }
+    __atomic_store_n(&ring->data_tail, offset, __ATOMIC_RELEASE);
+    return matched;
+}
+
+static void callchain_tests(void)
+{
+    struct perf_event_attr attr = sample_attributes(PERF_COUNT_HW_CPU_CYCLES);
+    attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_CALLCHAIN;
+    attr.exclude_callchain_kernel = 1;
+    attr.sample_max_stack = 128;
+    CHECK(syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0UL) == -1 && errno == EOVERFLOW);
+    attr.sample_max_stack = 3;
+    unsigned char *pages = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED);
+    void *stack_top = pages + 2 * 4096;
+    CHECK(mprotect(stack_top, 4096, PROT_NONE) == 0);
+    uintptr_t *cycle = (void *)(pages + 3 * 4096);
+    cycle[0] = (uintptr_t)cycle;
+    cycle[1] = (uintptr_t)pmu_chain_parent_return;
+    const struct { uintptr_t fp; unsigned depth; } cases[] = {
+        {0, 4}, {(uintptr_t)stack_top, 2}, {(uintptr_t)cycle, 3}, {0, 0},
+    };
+    for (unsigned variant = 0; variant < sizeof(cases) / sizeof(cases[0]); ++variant) {
+        attr.exclude_callchain_user = !cases[variant].depth;
+        int fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0UL);
+        CHECK(fd >= 0);
+        struct perf_event_mmap_page *ring = map_samples(fd);
+        control(fd, PERF_EVENT_IOC_ENABLE);
+        pmu_chain_probe(20000000U, cases[variant].fp, stack_top);
+        control(fd, PERF_EVENT_IOC_DISABLE);
+        CHECK(check_callchains(ring, cases[variant].depth) > 1);
+        CHECK(munmap(ring, SAMPLE_MAPPING_SIZE) == 0 && close(fd) == 0);
+    }
+    CHECK(munmap(pages, 4 * 4096) == 0);
 }
 
 static uint64_t read_sample_count(int fd)
@@ -356,6 +478,8 @@ int main(void)
         record("cycles-overflow", 1);
         if (retired) sample_tests(PERF_COUNT_HW_INSTRUCTIONS, 0);
         record("instructions-overflow", retired);
+        callchain_tests();
+        record("user-callchain", 1);
     } else {
         CHECK(errno == ENOENT || errno == ENODEV || errno == EOPNOTSUPP);
         record("controls", 0);
@@ -363,6 +487,7 @@ int main(void)
         record("targets", 0);
         record("cycles-overflow", 0);
         record("instructions-overflow", 0);
+        record("user-callchain", 0);
     }
     printf("ABI END %u\n", records);
     sync();

@@ -10,6 +10,9 @@
 #include <kernel/trace_events.h>
 #include <kernel/uaccess.h>
 #include <arch/task.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#endif
 #include <string.h>
 
 struct run_reservation {struct bpf_ring_reservation ring;uint32_t offset,extent;unsigned active;};
@@ -315,16 +318,24 @@ static unsigned current_cpu(void)
 static uint32_t walk_user_stack(struct kernel_task *task,const struct arch_trap_frame *frame,
     void *output,uint32_t capacity,unsigned skip)
 {
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
     if(!capacity || !frame || !task)return 0;
     struct kernel_mm *mm;
     if(kernel_task_mm_borrow_mutable(task,&mm))return 0;
-    uint64_t pc=arch_frame_pc(frame),fp,sp,first_return=0;
+    uint64_t pc=arch_frame_pc(frame),raw_fp,sp,first_return=0;
 #if defined(__loongarch__)
-    fp=frame->regs[22];sp=frame->regs[3];
+    raw_fp=frame->regs[22];sp=frame->regs[3];
     const uint64_t alignment=15;
+#elif defined(BOAROS_ARCH_AARCH64)
+    raw_fp = frame->user.x[29];
+    sp = aarch64_untag_address(frame->user.sp);
+    pc = aarch64_untag_address(pc);
+    if (pc >= AARCH64_USER_TOP) return 0;
+    const uint64_t alignment = 7;
+    const uint64_t pac_mask = (aarch64_user_hwcap() & AARCH64_HWCAP_PACA) ?
+        aarch64_pauth_user_mask() : 0;
 #else
-    fp=frame->s0;sp=frame->sp;first_return=frame->ra;
+    raw_fp=frame->s0;sp=frame->sp;first_return=frame->ra;
     const uint64_t alignment=7;
 #endif
     uint32_t written=0;
@@ -332,16 +343,29 @@ static uint32_t walk_user_stack(struct kernel_task *task,const struct arch_trap_
         if(skip)skip--;
         else {
             memcpy((unsigned char *)output+written*sizeof(pc),&pc,sizeof(pc));
-            written++;
+            if (++written == capacity) break;
         }
         uint64_t record[2];
-        if((fp&alignment) || fp<sizeof(record) || fp<sp || fp==0 ||
-            kernel_copy_from_user_nofault(mm,record,fp-sizeof(record),sizeof(record))!=sizeof(record))
+        uint64_t fp = raw_fp, address = raw_fp - sizeof(record);
+#if defined(BOAROS_ARCH_AARCH64)
+        /* AAPCS64 puts the frame record at x29. Keep the tag for the
+         * actual read and compare addresses without tags. */
+        fp = aarch64_untag_address(raw_fp);
+        address = raw_fp;
+#endif
+        if((fp&alignment) || fp<sizeof(record) || fp<sp ||
+            kernel_copy_from_user_nofault(mm,record,address,sizeof(record))!=sizeof(record))
             break;
         pc=first_return?first_return:record[1];
         first_return=0;
         sp=fp;
-        fp=record[0]>fp?record[0]:0;
+        uint64_t previous = record[0];
+#if defined(BOAROS_ARCH_AARCH64)
+        pc = aarch64_untag_address(pc & ~pac_mask);
+        if (pc >= AARCH64_USER_TOP) break;
+        previous = aarch64_untag_address(previous);
+#endif
+        raw_fp=previous>fp?record[0]:0;
     }
     return written;
 #else
@@ -578,7 +602,10 @@ static uint64_t run_program(struct kernel_bpf_program *p,struct kernel_task *tas
 }
 static const struct arch_trap_frame *syscall_user_frame(struct kernel_task *task)
 {
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
+#if defined(BOAROS_ARCH_AARCH64)
+    if (!task || !task->arch.user_mode) return NULL;
+#endif
     return task && arch_current_thread_get()==task?
         (const void *)(task->stack_high-sizeof(struct arch_trap_frame)):NULL;
 #else
@@ -602,24 +629,50 @@ uint64_t bpf_runtime_run_raw(struct kernel_bpf_program *p,struct kernel_task *ta
 {
     return run_program(p,task,args,2*sizeof(*args),NULL,cookie,registers_size,syscall_user_frame(task));
 }
-#if defined(__riscv) || defined(__loongarch__)
-void bpf_runtime_perf_sample(struct bpf_perf *event,struct kernel_bpf_program *program,
-    struct kernel_task *task,const void *saved_frame,int user,uint64_t time,uint64_t cookie)
+static unsigned perf_callchain(struct bpf_perf *event, struct kernel_task *task,
+    const struct arch_trap_frame *frame, uint64_t pc, int user, uint64_t *words)
 {
-    const struct arch_trap_frame *frame=saved_frame;
-    uint64_t pc=arch_frame_pc(frame);
-    uint64_t *words=event->sample_words;
-    if(program){
-        struct bpf_perf_context *context=(void *)words;
-        *context=(struct bpf_perf_context){.pc=pc,.period=event->sample_period};
-        memcpy(context->regs,frame,sizeof(context->regs));
-#if defined(__loongarch__)
-        context->bad_address=frame->badv;
-#endif
-        if(!run_program(program,task,context,sizeof(*context),NULL,cookie,0,
-            user?frame:NULL))return;
+    const uint64_t kernel_context = (uint64_t)-128;
+    const uint64_t user_context = (uint64_t)-512;
+#if defined(BOAROS_ARCH_AARCH64)
+    unsigned count = 0;
+    unsigned remaining = event->sample_max_stack ? event->sample_max_stack : BPF_STACK_DEPTH_MAX;
+    if (!user) {
+        if (!(event->sample_flags & BPF_PERF_EXCLUDE_CALLCHAIN_KERNEL)) {
+            words[1 + count++] = kernel_context;
+            words[1 + count++] = pc;
+            --remaining;
+        }
+        frame = syscall_user_frame(task);
     }
+    if (remaining && !(event->sample_flags & BPF_PERF_EXCLUDE_CALLCHAIN_USER)) {
+        unsigned nr = walk_user_stack(task, frame, words + count + 2, remaining, 0);
+        if (nr) {
+            words[1 + count++] = user_context;
+            count += nr;
+        }
+    }
+    words[0] = count;
+    return count + 1;
+#else
+    (void)event;
+    words[1] = user ? user_context : kernel_context;
+    unsigned nr = user ? walk_user_stack(task, frame, words + 2, BPF_STACK_DEPTH_MAX, 0) : 0;
+    if (!nr) {
+        words[2] = pc;
+        nr = 1;
+    }
+    words[0] = nr + 1;
+    return nr + 2;
+#endif
+}
+
+void bpf_perf_sample_output(struct bpf_perf *event, struct kernel_task *task,
+    const void *frame, uint64_t pc, int user, uint64_t time)
+{
     if(!__atomic_load_n(&event->ring,__ATOMIC_ACQUIRE))return;
+    uint64_t basic_words[8];
+    uint64_t *words = event->sample_words ? event->sample_words : basic_words;
     uint64_t type=event->sample_type;
     unsigned count=0,cpu=current_cpu();
     struct bpf_perf_record_id identity={.cpu=cpu,.time=time};
@@ -638,15 +691,27 @@ void bpf_runtime_perf_sample(struct bpf_perf *event,struct kernel_bpf_program *p
     if(type&BPF_PERF_STREAM_ID)words[count++]=event->object.id;
     if(type&BPF_PERF_CPU)words[count++]=cpu;
     if(type&BPF_PERF_PERIOD)words[count++]=event->sample_period;
-    if(type&BPF_PERF_CALLCHAIN){
-        unsigned length=count++;
-        words[count++]=(uint64_t)(user?-512:-128); /* PERF_CONTEXT_USER/KERNEL */
-        uint32_t frames=user?walk_user_stack(task,frame,words+count,BPF_STACK_DEPTH_MAX,0):0;
-        if(!frames){words[count]=pc;frames=1;}
-        count+=frames;
-        words[length]=frames+1U;
-    }
+    if (type & BPF_PERF_CALLCHAIN) count += perf_callchain(event, task, frame, pc, user, words + count);
     (void)bpf_perf_output(event,cpu,user?2:1,words,count,NULL,0,&identity);
+}
+
+#if defined(__riscv) || defined(__loongarch__)
+void bpf_runtime_perf_sample(struct bpf_perf *event,struct kernel_bpf_program *program,
+    struct kernel_task *task,const void *saved_frame,int user,uint64_t time,uint64_t cookie)
+{
+    const struct arch_trap_frame *frame=saved_frame;
+    uint64_t pc=arch_frame_pc(frame);
+    if(program){
+        struct bpf_perf_context *context=(void *)event->sample_words;
+        *context=(struct bpf_perf_context){.pc=pc,.period=event->sample_period};
+        memcpy(context->regs,frame,sizeof(context->regs));
+#if defined(__loongarch__)
+        context->bad_address=frame->badv;
+#endif
+        if(!run_program(program,task,context,sizeof(*context),NULL,cookie,0,
+            user?frame:NULL))return;
+    }
+    bpf_perf_sample_output(event, task, frame, pc, user, time);
 }
 #endif
 void bpf_runtime_packet_context(struct bpf_skb_context *context,const struct kernel_bpf_packet *packet)

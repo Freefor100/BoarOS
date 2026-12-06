@@ -417,8 +417,9 @@ static void program_next_timer(struct local_interrupts *local, uint64_t schedule
     local->programmed_deadline = next;
 }
 
-void aarch64_virt_handle_irq(int from_user, uint64_t pc)
+void aarch64_virt_handle_irq(const struct arch_trap_frame *user_frame, uint64_t pc)
 {
+    const int from_user = user_frame != 0;
 #if !defined(BOAROS_AARCH64_SCHEDULER)
     (void)pc;
 #endif
@@ -450,7 +451,7 @@ void aarch64_virt_handle_irq(int from_user, uint64_t pc)
 #if defined(BOAROS_AARCH64_SCHEDULER)
     else if (source == VIRTUAL_PMU_IRQ) {
         kernel_cpu_interrupt_handled();
-        aarch64_pmu_interrupt(pc, from_user);
+        aarch64_pmu_interrupt(pc, user_frame);
         device_handled = 1;
     }
 #endif

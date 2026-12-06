@@ -7,6 +7,7 @@ struct kernel_heap;
 struct dtb_boot_info;
 struct dtb_arm_gic;
 struct physical_page_allocator;
+struct arch_trap_frame;
 
 #define AARCH64_VIRT_UART_BASE 0x09000000UL
 #define AARCH64_VIRT_RTC_BASE  0x09010000UL
@@ -27,7 +28,7 @@ unsigned aarch64_virt_local_timer_interrupts(void);
 enum aarch64_virt_sgi { AARCH64_SGI_SCHEDULER = 1, AARCH64_SGI_CONTEXT_SYNC = 2 };
 void aarch64_virt_send_ipi(unsigned logical, enum aarch64_virt_sgi);
 #endif
-void aarch64_virt_handle_irq(int from_user, uint64_t pc);
+void aarch64_virt_handle_irq(const struct arch_trap_frame *user_frame, uint64_t pc);
 volatile uint32_t *aarch64_virt_redistributor(unsigned logical);
 int aarch64_virt_register_spi(uint32_t source, int edge, void (*handler)(void *), void *owner);
 void aarch64_virt_unregister_spi(uint32_t source, void *owner);
