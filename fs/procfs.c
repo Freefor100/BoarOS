@@ -54,6 +54,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef BOAROS_PROC_CONFIG
+#include "proc-config.h"
+#endif
+
 #define PROC_ROOT_INODE UINT64_C(1)
 #define PROC_MEMINFO_INODE UINT64_C(2)
 #define PROC_UPTIME_INODE UINT64_C(3)
@@ -123,6 +127,7 @@
 #define PROC_IPV4_TAG_DEFAULT_INODE (PROC_REDIRECT_DEFAULT_INODE + KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
 #define PROC_KEY_USERS_INODE (PROC_IPV4_TAG_DEFAULT_INODE + 1U)
 #define PROC_SME_DEFAULT_INODE (PROC_KEY_USERS_INODE + 1U)
+#define PROC_CONFIG_INODE (PROC_SME_DEFAULT_INODE + 1U)
 
 static int proc_ipv4_tag_value(uint64_t inode)
 {
@@ -239,6 +244,9 @@ static const struct proc_root_entry {
     {"stat", PROC_STAT_INODE, 8}, {"diskstats", PROC_DISKSTATS_INODE, 8},
     {"version", PROC_VERSION_INODE, 8},
     {"key-users", PROC_KEY_USERS_INODE, 8},
+#ifdef BOAROS_PROC_CONFIG
+    {"config.gz", PROC_CONFIG_INODE, 8},
+#endif
 #if BOAROS_COST_DIAGNOSTICS
     {"boaros_cost", PROC_COST_INODE, 8}, {"boaros_cost_control", PROC_COST_CONTROL_INODE, 8},
     {"boaros_net_stats", PROC_NETWORK_STATS_INODE, 8}, {"boaros_mem_stats", PROC_MEMORY_STATS_INODE, 8},
@@ -984,6 +992,13 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         *mode = KERNEL_VFS_S_IFREG | 0444U;
         return 0;
     }
+#ifdef BOAROS_PROC_CONFIG
+    if (length == 9U && !memcmp(name, "config.gz", length)) {
+        *inode = PROC_CONFIG_INODE;
+        *mode = KERNEL_VFS_S_IFREG | 0444U;
+        return 0;
+    }
+#endif
     if (length == 7U && !memcmp(name, "meminfo", length)) {
         *inode = PROC_MEMINFO_INODE;
         *mode = KERNEL_VFS_S_IFREG | 0444U;
@@ -1070,6 +1085,9 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
     struct kernel_vfs_node *node = 0;
     (void)path;
     if ((inode != PROC_ROOT_INODE && inode != PROC_MEMINFO_INODE && inode != PROC_CPUINFO_INODE &&
+#ifdef BOAROS_PROC_CONFIG
+         inode != PROC_CONFIG_INODE &&
+#endif
          inode != PROC_KEY_USERS_INODE &&
          inode != PROC_STAT_INODE && inode != PROC_DISKSTATS_INODE &&
          inode != PROC_VERSION_INODE && inode != PROC_TAINTED_INODE &&
@@ -1132,6 +1150,9 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          (mode & KERNEL_VFS_S_IFMT) !=
             (proc_kind_mode(proc_inode_kind(inode)) & KERNEL_VFS_S_IFMT)) ||
         ((inode == PROC_MEMINFO_INODE || inode == PROC_CPUINFO_INODE ||
+#ifdef BOAROS_PROC_CONFIG
+          inode == PROC_CONFIG_INODE ||
+#endif
           inode == PROC_KEY_USERS_INODE ||
           inode == PROC_STAT_INODE || inode == PROC_DISKSTATS_INODE ||
           inode == PROC_VERSION_INODE || inode == PROC_TAINTED_INODE ||
@@ -1299,6 +1320,9 @@ static int proc_stat(const struct kernel_vfs_file *file,
         .mode = mode,
         .nlink = (mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR ? 2U : 1U,
         .blksize = BOAROS_PAGE_SIZE,
+#ifdef BOAROS_PROC_CONFIG
+        .size = inode == PROC_CONFIG_INODE ? sizeof(proc_config_gzip) : 0,
+#endif
     };
     return 0;
 }
@@ -3381,6 +3405,17 @@ static int proc_key_users_snapshot(struct kernel_heap *heap, char **buffer, size
 static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
                          struct kernel_namespace *ipc_namespace,struct kernel_pid_registry *ipc_pid_view,char **buffer, size_t *length)
 {
+#ifdef BOAROS_PROC_CONFIG
+    if (node->inode == PROC_CONFIG_INODE) {
+        enum kernel_heap_status status = kernel_heap_allocate(heap, sizeof(proc_config_gzip),
+                                                              (void **)buffer);
+        if (status != KERNEL_HEAP_STATUS_OK)
+            return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+        memcpy(*buffer, proc_config_gzip, sizeof(proc_config_gzip));
+        *length = sizeof(proc_config_gzip);
+        return 0;
+    }
+#endif
     if (proc_inode_kind(node->inode) == PROC_PID_IO_KIND)
         return proc_io_snapshot(node, heap, buffer, length);
     if (proc_inode_kind(node->inode) == PROC_PID_CGROUP_KIND || proc_inode_kind(node->inode) == PROC_TID_CGROUP_KIND)

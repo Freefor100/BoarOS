@@ -101,6 +101,9 @@ $(LA_BUILD)/generated/init-config.h: force-init-config $(INIT_CONFIG) tools/init
 $(LA_BUILD)/platform/loongarch_root.o: $(LA_BUILD)/generated/init-config.h $(LA_BUILD)/generated/lock-config.h
 $(LA_BUILD)/platform/loongarch_root.o: LA_CPPFLAGS += -I$(LA_BUILD)/generated
 
+$(eval $(call build_proc_config,$(LA_BUILD),LOONGARCH,$(LA_CPU_CAPACITY),14,$(LA_SMP),$(LA_C_SOURCES)))
+$(LA_BUILD)/fs/procfs.o: LA_CPPFLAGS += -DBOAROS_PROC_CONFIG -I$(LA_BUILD)/generated
+
 # Capture globals before target-specific include paths are inherited by prerequisites.
 LA_CONFIG_CC := $(LA_CC)
 LA_CONFIG_FLAGS := $(LA_FLAGS) $(LA_CPPFLAGS) $(LA_CFLAGS) $(LWEXT4_CPPFLAGS) $(LWIP_CPPFLAGS)
