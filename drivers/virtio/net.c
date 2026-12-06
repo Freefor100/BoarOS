@@ -727,14 +727,16 @@ static int tx_status(const struct virtio_net_device *d)
 static int tx_publish_due(unsigned pending, uint64_t available, int more)
 { return !more || pending >= TX_NOTIFY_BATCH || !available; }
 
-static int tx_slot(struct virtio_net_device *d, int *notify, int deferred)
+static int tx_slot(struct virtio_net_device *d, int *notify, int more, int copying)
 {
     int failed = d->failed;
     uint64_t slots = d->tx_available;
-    /* The first reservation and every publication sample device status.
-     * Reservations in between only fill private slots under this lock. */
-    if (d->tx_deferred_count || !d->tx_count ||
-        tx_publish_due(d->tx_count + 1, slots & (slots - 1), deferred))
+    /* A copier that can reserve a private slot samples status when it
+     * returns to publish. Check here if we may flush deferred frames or
+     * report backpressure before the copier gets a slot. */
+    if (d->tx_deferred_count || !slots ||
+        (!copying && (!d->tx_count ||
+         tx_publish_due(d->tx_count + 1, slots & (slots - 1), more))))
         check_status(d);
     *notify = !failed && d->failed;
     int status = tx_status(d);
@@ -787,7 +789,7 @@ int virtio_net_send_copy(struct virtio_net_device *d, uint32_t size,
     unsigned h = 0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        slot = tx_slot(d, &notify, 0);
+        slot = tx_slot(d, &notify, more, 1);
         if (slot >= 0) {
             d->tx_state[slot] = TX_FILLING;
             buffer = tx_data(d, (unsigned)slot);
@@ -836,7 +838,7 @@ int virtio_net_send_segments(struct virtio_net_device *d,
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         if (!(d->feature_low & (1U << 28))) return -KERNEL_ENOTSUP;
-        slot = tx_slot(d, &notify, more);
+        slot = tx_slot(d, &notify, more, 0);
         if (slot >= 0) {
             unsigned b = (unsigned)slot;
             tx_fill_segments(d, b, segments, count, owner);
