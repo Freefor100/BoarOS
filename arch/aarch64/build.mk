@@ -16,7 +16,8 @@ QEMU_AARCH64 ?= qemu-system-aarch64
 AARCH64_CPU ?= cortex-a57
 AARCH64_GIC_VERSION ?= 2
 AARCH64_MTE ?= off
-AARCH64_MACHINE = virt,gic-version=$(AARCH64_GIC_VERSION),mte=$(AARCH64_MTE)
+AARCH64_IOMMU ?= none
+AARCH64_MACHINE = virt,gic-version=$(AARCH64_GIC_VERSION),mte=$(AARCH64_MTE),iommu=$(AARCH64_IOMMU)
 
 AARCH64_CPPFLAGS := -Iinclude -DBOAROS_ARCH_AARCH64=1 -DBOAROS_PAGE_SHIFT=12 \
     -DBOAROS_MAX_CPUS=$(AARCH64_CPUS) -DBOAROS_USER_SMP=$(AARCH64_USER_SMP)
@@ -62,7 +63,8 @@ AARCH64_ROOT := 1
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_ROOT=1
 AARCH64_CFLAGS += -gdwarf-4 -gstrict-dwarf
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,platform/aarch64_root.o platform/aarch64_virtio.o \
-    platform/aarch64_pci.o platform/aarch64_its.o drivers/virtio/pci.o drivers/virtio/pci_block.o drivers/virtio/pci_net.o drivers/virtio/pci_rng.o)
+    platform/aarch64_pci.o platform/aarch64_its.o platform/aarch64_smmuv3.o \
+    drivers/virtio/pci.o drivers/virtio/pci_block.o drivers/virtio/pci_net.o drivers/virtio/pci_rng.o)
 
 $(AARCH64_BUILD)/generated/init-config.h: force-init-config $(INIT_CONFIG) tools/init-config.py
 	python3 tools/init-config.py $(INIT_CONFIG) $@

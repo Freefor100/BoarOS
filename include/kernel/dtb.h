@@ -72,6 +72,8 @@ struct dtb_boot_info {
 #if defined(BOAROS_ARCH_AARCH64)
     struct dtb_memory_range pci_ecam, pci_memory;
     uint32_t pci_msi_phandle;
+    struct dtb_memory_range smmuv3;
+    uint32_t smmuv3_phandle, pci_iommu_phandle;
     struct dtb_arm_gic gic;
 #endif
 };

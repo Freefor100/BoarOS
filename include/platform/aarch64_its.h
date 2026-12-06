@@ -14,6 +14,7 @@ uint32_t aarch64_its_map(void *, uint16_t, unsigned, int, void (*)(void *), void
 void aarch64_its_unmap(void *, uint32_t, void *);
 int aarch64_its_handle(uint32_t);
 int aarch64_its_stop(void);
+uint64_t aarch64_its_msi_address(void);
 uint64_t aarch64_its_interrupts(unsigned cpu);
 
 #endif

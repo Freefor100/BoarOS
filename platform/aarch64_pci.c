@@ -5,9 +5,10 @@
 #include <kernel/virtio_pci.h>
 #include <platform/aarch64_its.h>
 #include <platform/aarch64_pci.h>
+#include <platform/aarch64_smmuv3.h>
 #include <platform/aarch64_virt.h>
 
-enum { PCI_FIRST_IRQ = 35, PCI_IRQ_LINES = 4, PCI_BUS_FUNCTIONS = 256 };
+enum { PCI_FIRST_IRQ = 35, PCI_IRQ_LINES = 4 };
 
 static struct dtb_memory_range ecam;
 static struct pci_host host;
@@ -61,7 +62,7 @@ static volatile void *map_resource(void *context, uint64_t address, uint64_t siz
 static uint32_t interrupt_source(void *context, uint16_t bdf, uint8_t pin)
 {
     (void)context;
-    if (bdf >= PCI_BUS_FUNCTIONS || pin < 1 || pin > PCI_IRQ_LINES) return 0;
+    if (bdf >= AARCH64_PCI_ROOT_BUS_FUNCTIONS || pin < 1 || pin > PCI_IRQ_LINES) return 0;
     return PCI_FIRST_IRQ + ((bdf / 8 + pin - 1) % PCI_IRQ_LINES);
 }
 
@@ -113,9 +114,10 @@ static void unregister_interrupt(void *context, uint32_t source, void *owner)
     __builtin_trap();
 }
 
-void aarch64_virt_pci_init(const struct dtb_boot_info *info, struct physical_page_allocator *allocator)
+int aarch64_virt_pci_init(const struct dtb_boot_info *info, struct physical_page_allocator *allocator,
+                          uint32_t frequency)
 {
-    if (!info->pci_ecam.size) return;
+    if (!info->pci_ecam.size) return 1;
     ecam = info->pci_ecam;
     host = (struct pci_host){
         .read = config_read, .write = config_write, .map = map_resource,
@@ -127,6 +129,9 @@ void aarch64_virt_pci_init(const struct dtb_boot_info *info, struct physical_pag
         host.map_msi = aarch64_its_map;
         host.unmap_msi = aarch64_its_unmap;
     }
+    if (!aarch64_smmuv3_start(info, allocator, &host, aarch64_its_msi_address(), frequency)) return 0;
+    host.dma_translated = info->pci_iommu_phandle != 0;
+    return 1;
 }
 
 struct pci_host *aarch64_virt_pci_host(void)
@@ -137,7 +142,7 @@ struct pci_host *aarch64_virt_pci_host(void)
 int aarch64_virt_pci_find_virtio(uint32_t id, unsigned first)
 {
     if (ecam.size)
-        for (unsigned bdf = first; bdf < PCI_BUS_FUNCTIONS; ++bdf)
+        for (unsigned bdf = first; bdf < AARCH64_PCI_ROOT_BUS_FUNCTIONS; ++bdf)
             if (virtio_pci_device_matches(&host, bdf, id)) return (int)bdf;
     return -1;
 }

@@ -324,7 +324,7 @@ static int map_writable_ram(struct physical_page_allocator *allocator, uint64_t 
     return start == end || map_range(allocator, root, start, end, PTE_NORMAL_DATA, LEVEL1_SHIFT);
 }
 
-static int map_gic_registers(struct physical_page_allocator *allocator, uint64_t root,
+static int map_device_registers(struct physical_page_allocator *allocator, uint64_t root,
                              const struct dtb_memory_range *range)
 {
     return range->size && range->base < AARCH64_USER_TOP &&
@@ -369,12 +369,13 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
         if (!map_range(allocator, root, devices[i], devices[i] + BOAROS_PAGE_SIZE,
                        PTE_DEVICE_DATA, LEVEL1_SHIFT))
             return 0;
-    if (!map_gic_registers(allocator, root, &info->gic.distributor)) return 0;
-    if (info->gic.version == 2 && !map_gic_registers(allocator, root, &info->gic.cpu_interface)) return 0;
+    if (!map_device_registers(allocator, root, &info->gic.distributor)) return 0;
+    if (info->gic.version == 2 && !map_device_registers(allocator, root, &info->gic.cpu_interface)) return 0;
     for (unsigned i = 0; i < info->gic.redistributor_count; ++i)
-        if (!map_gic_registers(allocator, root, &info->gic.redistributors[i])) return 0;
+        if (!map_device_registers(allocator, root, &info->gic.redistributors[i])) return 0;
     if (info->gic.its.size && info->gic.its_phandle == info->pci_msi_phandle &&
-        !map_gic_registers(allocator, root, &info->gic.its)) return 0;
+        !map_device_registers(allocator, root, &info->gic.its)) return 0;
+    if (info->pci_iommu_phandle && !map_device_registers(allocator, root, &info->smmuv3)) return 0;
     if (info->pci_ecam.size &&
         (!map_range(allocator, root, info->pci_ecam.base,
                     info->pci_ecam.base + info->pci_ecam.size, PTE_DEVICE_DATA, LEVEL1_SHIFT) ||

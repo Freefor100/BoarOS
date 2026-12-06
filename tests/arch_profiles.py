@@ -73,3 +73,42 @@ def aarch64_pci_root_success(text, cpus, *, require_pin_irq=True):
                 'AArch64 root and device owners released' in text and
                 (cpus == 1 or (f'AArch64 SMP online={cpus}\n' in text and
                                'AArch64 secondary CPUs parked' in text)))
+
+
+AARCH64_SMMUV3_EVENTS = (
+    'smmuv3_translate_success', 'smmuv3_translate_abort', 'smmuv3_translate_bypass',
+    'smmuv3_translate_disable', 'smmuv3_cmdq_opcode',
+)
+
+
+def aarch64_verify_smmuv3(text, trace, requesters, *, require_doorbell=False):
+    if ('AArch64 SMMUv3 stage-2 PCI DMA translation enabled' not in text or
+            'AArch64 SMMUv3 translation tables reclaimed' not in text):
+        raise RuntimeError('SMMUv3 was not successfully started and reclaimed')
+    success = re.compile(
+        r'smmuv3_translate_success .* sid=(0x[0-9a-f]+) iova=(0x[0-9a-f]+) '
+        r'translated=(0x[0-9a-f]+) perm=(0x[0-9a-f]+) stage=(\d+)'
+    )
+    seen = set()
+    doorbells = set()
+    commands = set()
+    with trace.open() as log:
+        for line in log:
+            if line.startswith(('smmuv3_translate_abort', 'smmuv3_translate_bypass',
+                                'smmuv3_translate_disable')):
+                raise RuntimeError(f'DMA aborted or bypassed SMMUv3: {line.strip()}')
+            if line.startswith('smmuv3_cmdq_opcode'):
+                commands.add(line.split()[-1])
+            match = success.match(line)
+            if match:
+                requester, iova, physical, permissions, stage = (int(field, 0) for field in match.groups())
+                if iova != physical or stage != 2:
+                    raise RuntimeError(f'wrong DMA translation: {line.strip()}')
+                if iova >= 0x40000000:  # Start of RAM on QEMU virt.
+                    seen.add(requester)
+                elif permissions == 2:  # Stage-2 write-only ITS doorbell page.
+                    doorbells.add(requester)
+    if not requesters <= seen or (require_doorbell and not requesters <= doorbells):
+        raise RuntimeError(f'missing stage-2 DMA from {requesters - seen}, ITS writes from {requesters - doorbells}')
+    if not {'SMMU_CMD_CFGI_STE_RANGE', 'SMMU_CMD_TLBI_NSNH_ALL', 'SMMU_CMD_SYNC'} <= commands:
+        raise RuntimeError(f'missing SMMUv3 configuration/cache synchronization commands: {commands}')

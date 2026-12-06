@@ -13,9 +13,12 @@ import selectors
 import shutil
 import socket
 import subprocess
+import sys
 from threading import Thread
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from arch_profiles import AARCH64_SMMUV3_EVENTS, aarch64_verify_smmuv3
 
 PROOF = b"BoarOS AArch64 persistent root write"
 PAYLOAD = bytes(range(256)) * 256
@@ -73,8 +76,10 @@ def set_link(monitor, up):
 
 
 def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, smp_check,
-           pci_network, gic_version, pci_msix):
+           pci_network, gic_version, pci_msix, smmuv3):
     machine = f"virt,gic-version={gic_version}"
+    if smmuv3:
+        machine += ",iommu=smmuv3"
     if pci_network and gic_version == 3 and not pci_msix:
         # igb requires message capability to realize. BoarOS uses pins on this profile.
         machine += ",msi=gicv2m" if pci_network == "igb" else ",msi=off"
@@ -92,6 +97,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
     if rng_probe:
         add_rng_probe(image, rng_probe, directory)
     block = "virtio-blk-pci,drive=root,addr=1,disable-legacy=on" if pci_network else "virtio-blk-device,drive=root"
+    if smmuv3:
+        block += ",iommu_platform=on"
     command = [
         qemu, "-machine", machine, "-cpu", "cortex-a57", "-smp", str(cpus),
         "-m", f"{memory}M", "-kernel", str(kernel), "-display", "none",
@@ -108,6 +115,10 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
     else:
         net = "virtio-net-device,netdev=net,bus=virtio-mmio-bus.10"
         rng = "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.5"
+    if smmuv3:
+        rng += ",iommu_platform=on"
+        if pci_network == "virtio":
+            net += ",iommu_platform=on"
     command += (["-netdev", "user,id=net,net=10.77.0.0/24,host=10.77.0.1",
                  "-device", net,
                  "-object", "rng-random,id=entropy,filename=/dev/urandom",
@@ -115,6 +126,11 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                 if rng_probe else ["-nic", "none"])
     if pci_msix:
         command += ["-qmp", f"unix:{monitor},server=on,wait=off"]
+    if smmuv3:
+        events = directory / "smmuv3-events"
+        events.write_text("\n".join(AARCH64_SMMUV3_EVENTS) + "\n")
+        trace = directory / f"{label}.smmuv3.log"
+        command += ["-trace", f"events={events},file={trace}"]
     if pci_network:
         log.with_suffix(".command.txt").write_text("\n".join(command) + "\n")
     output = bytearray()
@@ -244,6 +260,12 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                 raise SystemExit(f"AArch64 {label}: wrong PCI message interrupt delivery {delivered}. See {log}")
         elif not irqs or not int(irqs[1], 16):
             raise SystemExit(f"AArch64 {label}: missing PCI interrupt delivery. See {log}")
+    if smmuv3:
+        try:
+            aarch64_verify_smmuv3(output.decode(errors="replace"), trace, {0x08, 0x28, 0x48},
+                                  require_doorbell=pci_msix)
+        except RuntimeError as error:
+            raise SystemExit(f"AArch64 {label}: {error}. See {trace}") from error
     stored = subprocess.run(["debugfs", "-R", "cat /aarch64-proof", str(image)],
                             capture_output=True, check=True)
     if stored.stdout != PROOF + b"\n":
@@ -263,6 +285,8 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         checks += f", PCI {pci_network} and {'low' if entry_level == 2 else 'high'} ECAM"
         if pci_msix:
             checks += ", MSI-X queue and link-change delivery"
+    if smmuv3:
+        checks += ", SMMUv3 stage-2 DMA"
     print(f"AArch64 {label}: {checks} PASS")
 
 
@@ -278,6 +302,7 @@ def main():
     parser.add_argument("--smp-kernel", type=Path)
     parser.add_argument("--pci-network", choices=("virtio", "igb"))
     parser.add_argument("--pci-msix", action="store_true")
+    parser.add_argument("--smmuv3", action="store_true", help="require PCI DMA through the SMMUv3")
     args = parser.parse_args()
     directory = args.output or args.kernel.parent / ("devices-test" if args.rng_probe else "shell-test")
     if args.gic_version != 2:
@@ -287,6 +312,8 @@ def main():
         parser.error("PCI profiles require --smp-kernel and --rng-probe")
     if args.pci_msix and (not args.pci_network or args.gic_version != 3):
         parser.error("MSI-X profiles require the PCI devices and GICv3")
+    if args.smmuv3 and not args.pci_network:
+        parser.error("--smmuv3 requires the PCI devices")
     profiles = ((512, 1, 2), (1024, 2, 4), (1024, 1, 8)) if args.smp_check else (
         (512, 1, 1), (1024, 2, 2 if args.pci_network else 1))
     if args.pci_msix:
@@ -294,7 +321,7 @@ def main():
     for memory, entry_level, cpus in profiles:
         kernel = args.smp_kernel if args.pci_network and cpus > 1 else args.kernel
         verify(args.qemu, kernel, args.disk, memory, entry_level, directory, args.rng_probe, cpus,
-               args.smp_check, args.pci_network, args.gic_version, args.pci_msix)
+               args.smp_check, args.pci_network, args.gic_version, args.pci_msix, args.smmuv3)
 
 
 if __name__ == "__main__":

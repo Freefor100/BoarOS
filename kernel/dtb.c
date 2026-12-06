@@ -254,11 +254,13 @@ struct dtb_discovery_node {
 #if defined(BOAROS_ARCH_AARCH64)
     const unsigned char *redistributor_stride;
     const unsigned char *redistributor_count;
-    const unsigned char *msi_map;
+    const unsigned char *msi_map, *iommu_map;
     uint32_t msi_map_length, msi_map_mask, phandle;
+    uint32_t iommu_map_length, iommu_map_mask, iommu_cells;
     uint8_t irq_controller;
     uint8_t gic_version;
     uint8_t its, msi_controller;
+    uint8_t smmuv3, dma_coherent;
 #endif
 };
 
@@ -479,6 +481,15 @@ static enum dtb_status discover_arm_pci(const struct dtb_discovery_node *node,
             !read_be32(node->msi_map) && !read_be32(node->msi_map + 8) &&
             read_be32(node->msi_map + 12) == 0x10000U)
             info->pci_msi_phandle = read_be32(node->msi_map + 4);
+        if (node->iommu_map) {
+            /* virt preserves the root bus requester ID as the stream ID. */
+            if (node->iommu_map_length != 16 || (node->iommu_map_mask & 0xff) != 0xff ||
+                read_be32(node->iommu_map) || read_be32(node->iommu_map + 8) ||
+                read_be32(node->iommu_map + 12) < 256)
+                return DTB_STATUS_UNSUPPORTED;
+            info->pci_iommu_phandle = read_be32(node->iommu_map + 4);
+            if (!info->pci_iommu_phandle) return DTB_STATUS_INVALID;
+        }
         return DTB_STATUS_OK;
     }
     return DTB_STATUS_UNSUPPORTED;
@@ -502,7 +513,7 @@ static enum dtb_status finish_discovery_node(
 
     int recognized = node->compatible_virtio_mmio || node->compatible_pci_ecam;
 #if defined(BOAROS_ARCH_AARCH64)
-    recognized |= node->gic_version != 0 || node->its;
+    recognized |= node->gic_version != 0 || node->its || node->smmuv3;
 #endif
     if (!node->enabled || !recognized) {
         return DTB_STATUS_OK;
@@ -554,6 +565,15 @@ static enum dtb_status finish_discovery_node(
     if (node->compatible_virtio_mmio)
         return insert_virtio_mmio(info, address, size);
 #if defined(BOAROS_ARCH_AARCH64)
+    if (node->smmuv3) {
+        if (depth != 2 || !node->dma_coherent || node->iommu_cells != 1 ||
+            !node->phandle || info->smmuv3.size || size < 0x20000 ||
+            ((address | size) & 0xfff))
+            return DTB_STATUS_UNSUPPORTED;
+        info->smmuv3 = (struct dtb_memory_range){address, size};
+        info->smmuv3_phandle = node->phandle;
+        return DTB_STATUS_OK;
+    }
     if (node->its) {
         if (depth == 3 && parent->gic_version == 3 && node->msi_controller &&
             node->phandle && !info->gic.its.size && size >= 0x20000 && !((address | size) & 0xffffU)) {
@@ -645,11 +665,17 @@ static enum dtb_status discover_virtio_mmio(
             node.msi_map = NULL;
             node.msi_map_length = 0;
             node.msi_map_mask = UINT32_MAX;
+            node.iommu_map = NULL;
+            node.iommu_map_length = 0;
+            node.iommu_map_mask = UINT32_MAX;
+            node.iommu_cells = 0;
             node.phandle = 0;
             node.irq_controller = 0;
             node.gic_version = 0;
             node.its = 0;
             node.msi_controller = 0;
+            node.smmuv3 = 0;
+            node.dma_coherent = 0;
 #endif
             nodes[depth] = node;
             depth++;
@@ -756,6 +782,9 @@ static enum dtb_status discover_virtio_mmio(
                 if (!string_list_contains(value, length, "arm,gic-v3-its", &compatible))
                     return DTB_STATUS_INVALID;
                 node->its = (uint8_t)compatible;
+                if (!string_list_contains(value, length, "arm,smmu-v3", &compatible))
+                    return DTB_STATUS_INVALID;
+                node->smmuv3 = (uint8_t)compatible;
             } else if (bytes_equal_string(name, name_length, "phandle")) {
                 if (node->phandle || length != 4) return DTB_STATUS_INVALID;
                 node->phandle = read_be32(value);
@@ -769,6 +798,19 @@ static enum dtb_status discover_virtio_mmio(
             } else if (bytes_equal_string(name, name_length, "msi-map-mask")) {
                 if (length != 4) return DTB_STATUS_INVALID;
                 node->msi_map_mask = read_be32(value);
+            } else if (bytes_equal_string(name, name_length, "iommu-map")) {
+                if (node->iommu_map) return DTB_STATUS_INVALID;
+                node->iommu_map = value;
+                node->iommu_map_length = length;
+            } else if (bytes_equal_string(name, name_length, "iommu-map-mask")) {
+                if (length != 4) return DTB_STATUS_INVALID;
+                node->iommu_map_mask = read_be32(value);
+            } else if (bytes_equal_string(name, name_length, "#iommu-cells")) {
+                if (length != 4) return DTB_STATUS_INVALID;
+                node->iommu_cells = read_be32(value);
+            } else if (bytes_equal_string(name, name_length, "dma-coherent")) {
+                if (length) return DTB_STATUS_INVALID;
+                node->dma_coherent = 1;
             } else if (bytes_equal_string(name, name_length, "interrupt-controller")) {
                 if (node->irq_controller || length) return DTB_STATUS_INVALID;
                 node->irq_controller = 1;
@@ -1228,6 +1270,10 @@ static enum dtb_status read_boot_info(const void *dtb, struct dtb_boot_info *inf
                 if (status != DTB_STATUS_OK) {
                     return status;
                 }
+#if defined(BOAROS_ARCH_AARCH64)
+                if (result.pci_iommu_phandle && result.pci_iommu_phandle != result.smmuv3_phandle)
+                    return DTB_STATUS_UNSUPPORTED;
+#endif
             }
 
             *info = result;

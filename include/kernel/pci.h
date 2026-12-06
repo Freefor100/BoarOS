@@ -16,6 +16,7 @@ struct pci_host {
     uint32_t (*map_msi)(void *,uint16_t,unsigned,int,void (*)(void *),void *,uint64_t *,uint32_t *);
     void (*unmap_msi)(void *,uint32_t,void *);
     uint64_t memory_base,memory_size;
+    uint8_t dma_translated;
     struct { uint64_t address,size;const void *owner; } claims[PCI_MAX_CLAIMS];
 };
 struct pci_bar { uint64_t address,size; };

@@ -40,6 +40,7 @@
 #include <kernel/virtio_pci_rng.h>
 #include <platform/aarch64_its.h>
 #include <platform/aarch64_pci.h>
+#include <platform/aarch64_smmuv3.h>
 #include <platform/aarch64_virt.h>
 #include <platform/aarch64_virtio.h>
 #include "../fs/cgroup_internal.h"
@@ -219,7 +220,7 @@ static int release_root(void)
     if (root.device.state && virtio_block_destroy(&root.device)) return -KERNEL_EIO;
     struct pci_host *host = aarch64_virt_pci_host();
     if ((host && pci_host_claimed(host)) || !aarch64_virt_pci_irqs_idle()) return -KERNEL_EBUSY;
-    if (!aarch64_its_stop()) return -KERNEL_EBUSY;
+    if (!aarch64_smmuv3_stop() || !aarch64_its_stop()) return -KERNEL_EBUSY;
     for (unsigned cpu = 0; cpu < kernel_cpu_get_boot_count(); ++cpu) {
         uint64_t count = aarch64_its_interrupts(cpu);
         if (count) {
@@ -411,11 +412,12 @@ int aarch64_virt_root_boot(const struct dtb_boot_info *info, struct physical_pag
     int smp = aarch64_smp_start(frequency, entry_level);
     if (smp) return 0x100 + smp;
 #endif
-    aarch64_virt_pci_init(info, allocator);
+    if (!aarch64_virt_pci_init(info, allocator, frequency)) return 0x200;
     enum virtio_block_status disk = aarch64_virtio_find_block(&root.device, info, allocator,
         frequency, &root.block_irq);
     if (disk == VIRTIO_BLOCK_DRIVER_STATUS_NOT_BLOCK) {
         if (aarch64_virt_pci_find_virtio(VIRTIO_BLOCK, 0) < 0) {
+            if (!aarch64_smmuv3_stop()) return 0x201;
             aarch64_virt_puts("AArch64 no VirtIO root disk attached\n");
             return 0;
         }

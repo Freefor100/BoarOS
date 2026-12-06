@@ -185,6 +185,7 @@ enum virtio_status virtio_pci_transport_initialize(struct virtio_pci_transport *
     }
     p->transport=(struct virtio_transport){.context=p,.version=2,.device_id=device_id,
         .kind=VIRTIO_TRANSPORT_PCI,.config_size=p->caps.device.length,
+        .access_platform=host->dma_translated,
         .ops={pci_read,pci_write,pci_config,pci_ack,irq_register,irq_unregister,prepare_queue}};
     /* 先确认旧queue停止，再开启bus-master；失败保留真实BAR owner。 */
     result=virtio_transport_reset(&p->transport);

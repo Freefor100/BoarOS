@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'tests/diff-abi')]
-from arch_profiles import PROFILES, aarch64_pci_root_success
+from arch_profiles import AARCH64_SMMUV3_EVENTS, PROFILES, aarch64_pci_root_success, aarch64_verify_smmuv3
 import harness
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -19,6 +19,7 @@ parser.add_argument('--kernel', type=Path, required=True)
 parser.add_argument('--program', type=Path, required=True)
 parser.add_argument('--qemu')
 parser.add_argument('--pci-root', action='store_true', help='use AArch64 VirtIO PCI for the root disk')
+parser.add_argument('--smmuv3', action='store_true', help='require AArch64 PCI DMA through the SMMUv3')
 parser.add_argument('--gic-version', choices=(2, 3), type=int, default=2)
 parser.add_argument('--msix', action='store_true', help='require NVMe ITS interrupt delivery')
 parser.add_argument('--msi-off', action='store_true', help='disable MSI and require NVMe pin interrupt delivery')
@@ -33,6 +34,8 @@ args = parser.parse_args()
 profile = PROFILES.get(args.arch)
 if args.pci_root and profile:
     parser.error('--pci-root is an AArch64 profile option')
+if args.smmuv3 and profile:
+    parser.error('--smmuv3 is an AArch64 profile option')
 if (args.msix or args.msi_off) and (profile or args.gic_version != 3):
     parser.error('NVMe message interrupt checks require AArch64 GICv3')
 if args.msix and args.msi_off:
@@ -66,6 +69,8 @@ if profile:
     block = profile.block('modern')
 else:
     machine = f'virt,gic-version={args.gic_version}'
+    if args.smmuv3:
+        machine += ',iommu=smmuv3'
     if args.cpus > 1:
         machine += ',virtualization=on'
     if args.msi_off:
@@ -75,6 +80,8 @@ else:
                '-nographic', '-no-reboot', '-global', 'virtio-mmio.force-legacy=off']
     block = ('virtio-blk-pci,drive=root,addr=7,disable-legacy=on' if args.pci_root else
              'virtio-blk-device,drive=root')
+    if args.smmuv3 and args.pci_root:
+        block += ',iommu_platform=on'
 nvme = 'nvme,drive=nv0,serial=boaros,addr=3'
 if args.max_io_queues is not None:
     nvme += f',max_ioqpairs={args.max_io_queues}'
@@ -99,6 +106,8 @@ if args.timeout_reset:
     events.append('pci_nvme_mmio_cfg')
 if args.fs_batch:
     events.append('pci_nvme_mmio_doorbell_sq')
+if args.smmuv3:
+    events += AARCH64_SMMUV3_EVENTS
 trace = work / 'queues.log'
 if events:
     trace_events = work / 'trace-events'
@@ -108,6 +117,9 @@ log = work / 'guest.log'
 (work / 'command.txt').write_text('\n'.join(command) + '\n')
 harness.run_logged(command, log, timeout=45)
 output = log.read_text()
+if args.smmuv3:
+    requesters = {0x18, 0x38} if args.pci_root else {0x18}
+    aarch64_verify_smmuv3(output, trace, requesters, require_doorbell=args.msix)
 root_success = (profile.root_success(output, 0) if profile else
                 aarch64_pci_root_success(output, args.cpus, require_pin_irq=not args.msix))
 success = 'NVME RESET PASS' if args.timeout_reset else 'NVME ALL PASS'

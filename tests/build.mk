@@ -1288,6 +1288,20 @@ test-aarch64-nvme-msix: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/nvme-probe $(AARCH
 	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
 	    --gic-version 3 --msi-off --program $(AARCH64_PCI)/nvme-probe --uring
 
+.PHONY: test-aarch64-smmuv3
+test-aarch64-smmuv3: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img $(AARCH64_BUILD)/devices-test/rng-probe \
+    $(AARCH64_PCI)/nvme-probe prepare-aarch64-user-smp-test
+	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
+	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --pci-msix --smmuv3 \
+	    --output $(AARCH64_PCI)/smmuv3
+	python3 -B tests/userland/nvme.py --arch aarch64 --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 3 --cpus 2 --msix --pci-root --smmuv3 --program $(AARCH64_PCI)/nvme-probe --uring
+	python3 -B tests/aarch64/shell.py --kernel $(AARCH64_BUILD)/Image \
+	    --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --disk $(ROOTFS_DIR)/aarch64.img --qemu "$(QEMU_AARCH64)" \
+	    --gic-version 2 --rng-probe $(AARCH64_BUILD)/devices-test/rng-probe --pci-network virtio --smmuv3 \
+	    --output $(AARCH64_PCI)/smmuv3/legacy-irqs
+
 test-fat32-user-aarch64: $(AARCH64_BUILD)/Image $(AARCH64_PCI)/fat32-probe prepare-aarch64-user-smp-test
 	python3 -B tests/userland/fat32-user.py --arch aarch64 --kernel $(AARCH64_BUILD)/Image --qemu "$(QEMU_AARCH64)" \
 	    --gpt --program $(AARCH64_PCI)/fat32-probe --output $(AARCH64_PCI)/fat32-1cpu

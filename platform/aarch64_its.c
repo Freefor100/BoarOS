@@ -225,6 +225,11 @@ int aarch64_its_configure(const struct dtb_boot_info *info, struct physical_page
     return 1;
 }
 
+uint64_t aarch64_its_msi_address(void)
+{
+    return its.registers ? its.physical + ITS_TRANSLATER : 0;
+}
+
 uint32_t aarch64_its_map(void *context, uint16_t requester, unsigned event, int requested_cpu,
     void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
 {
@@ -270,7 +275,7 @@ uint32_t aarch64_its_map(void *context, uint16_t requester, unsigned event, int 
     send_commands(commands + first, sizeof(commands) / sizeof(commands[0]) - first);
     its.used_routes |= UINT64_C(1) << slot;
     device->events |= 1U << event;
-    *address = its.physical + ITS_TRANSLATER;
+    *address = aarch64_its_msi_address();
     *data = event;
     return (uint32_t)irq;
 }
