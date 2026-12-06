@@ -6,3 +6,5 @@ sme.length-change-and-exec
 sme.signal-round-trip
 sme.signal-fault-resume
 sme.signal-invalid-vl
+sme.debugger-regsets
+sme.core-regsets

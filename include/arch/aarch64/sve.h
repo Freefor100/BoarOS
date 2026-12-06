@@ -50,7 +50,7 @@ void aarch64_sve_save(struct arch_fpu_state *);
 void aarch64_sve_restore(struct arch_fpu_state *);
 void aarch64_sve_save_regs(void *, int ffr);
 void aarch64_sve_restore_regs(const void *, int ffr);
-int aarch64_sve_ptrace(struct kernel_task *, struct kernel_task *, uint64_t, int);
-size_t aarch64_sve_core_regset(struct kernel_task *, struct kernel_heap *, void **);
+int aarch64_vector_ptrace(struct kernel_task *, struct kernel_task *, unsigned note, uint64_t, int);
+size_t aarch64_vector_core_regset(struct kernel_task *, struct kernel_heap *, unsigned note, void **);
 
 #endif

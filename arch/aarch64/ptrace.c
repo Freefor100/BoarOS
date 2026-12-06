@@ -5,7 +5,6 @@
 #include <arch/aarch64/tagged.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
-#include <kernel/irq.h>
 #include <kernel/random.h>
 #include <kernel/task_state.h>
 #include <kernel/uaccess.h>
@@ -18,9 +17,23 @@ struct fpsimd_regset {
     uint32_t fpsr, fpcr, reserved[2];
 };
 
+static void *active_vector(const struct arch_fpu_state *fpu, unsigned *vl)
+{
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    if (fpu->sme.svcr & AARCH64_SVCR_SM) {
+        *vl = fpu->sme.vl;
+        return aarch64_sme_streaming_data(&fpu->sme);
+    }
+#endif
+    *vl = fpu->sve_vl;
+    return fpu->sve_live ? aarch64_sve_data(fpu) : NULL;
+}
+
 static void read_fpsimd(struct arch_fpu_state *fpu, struct fpsimd_regset *output)
 {
-    if (fpu->sve_live) aarch64_sve_sync_low_lanes(fpu, 0);
+    unsigned vl;
+    void *data = active_vector(fpu, &vl);
+    if (data) aarch64_sve_transfer_low_lanes(fpu->image, data, vl, 0);
     *output = (struct fpsimd_regset){ .fpsr = fpu->image->fpsr, .fpcr = fpu->image->fpcr };
     memcpy(output->vector, fpu->image->vector, sizeof(output->vector));
 }
@@ -30,9 +43,11 @@ static void write_fpsimd(struct arch_fpu_state *fpu, const struct fpsimd_regset 
     memcpy(fpu->image->vector, input->vector, sizeof(input->vector));
     fpu->image->fpsr = input->fpsr;
     fpu->image->fpcr = input->fpcr;
-    if (fpu->sve_live) {
-        memset(aarch64_sve_data(fpu), 0, aarch64_sve_payload_size(fpu->sve_vl));
-        aarch64_sve_sync_low_lanes(fpu, 1);
+    unsigned vl;
+    void *data = active_vector(fpu, &vl);
+    if (data) {
+        memset(data, 0, aarch64_sve_payload_size(vl));
+        aarch64_sve_transfer_low_lanes(fpu->image, data, vl, 1);
     }
 }
 
@@ -40,6 +55,7 @@ size_t arch_ptrace_regset_size(unsigned note)
 {
     if (note == REGSET_GENERAL) return AARCH64_USER_FRAME_TLS;
     if (note == REGSET_FPSIMD) return sizeof(struct fpsimd_regset);
+    if (note == AARCH64_NT_ARM_TLS) return 2 * sizeof(uint64_t);
     return 0;
 }
 
@@ -57,6 +73,18 @@ void arch_ptrace_regset(struct kernel_task *task, unsigned note, uint64_t *words
         } else {
             memcpy(words, &frame->user, AARCH64_USER_FRAME_TLS);
         }
+    } else if (note == AARCH64_NT_ARM_TLS) {
+        if (write) frame->user.tls = words[0];
+        else {
+            words[0] = frame->user.tls;
+            words[1] = 0;
+        }
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+        if (task->fpu.sme.vl) {
+            if (write) task->fpu.sme.tpidr2 = words[1];
+            else words[1] = task->fpu.sme.tpidr2;
+        }
+#endif
     } else if (note == REGSET_FPSIMD) {
         struct fpsimd_regset fp;
         if (write) {
@@ -234,60 +262,110 @@ write_length:;
     return write_ptrace_piece(&caller->mm, &address, &remaining, &iov.length, sizeof(iov.length));
 }
 
-static struct sve_regset_header get_sve_header(const struct arch_fpu_state *fpu)
+struct regset_piece { const void *data; size_t size; };
+struct vector_regset {
+    struct sve_regset_header header;
+    struct fpsimd_regset fp;
+    uint32_t status[4];
+    struct regset_piece pieces[4];
+};
+
+static void vector_regset(struct arch_fpu_state *fpu, unsigned note, struct vector_regset *out)
 {
-    unsigned max_vl = aarch64_sve_max_vl();
-    return (struct sve_regset_header){
-        .size = sve_regset_size(fpu->sve_vl, fpu->sve_live), .max_size = sve_regset_size(max_vl, 1),
-        .vl = fpu->sve_vl, .max_vl = max_vl, .flags = (fpu->sve_live ? SVE_REGSET_LIVE : 0) |
-            (fpu->sve_inherit ? AARCH64_SVE_VL_INHERIT >> 16 : 0),
+    static const unsigned char zeros[64];
+    unsigned vl = fpu->sve_vl, max_vl = aarch64_sve_max_vl(), inherit = fpu->sve_inherit;
+    int active = 1, live = fpu->sve_live;
+    const void *data = live ? aarch64_sve_data(fpu) : NULL;
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    const struct aarch64_sme_state *sme = &fpu->sme;
+    int za = (sme->svcr & AARCH64_SVCR_ZA) != 0;
+    if (note == AARCH64_NT_ARM_ZT) {
+        out->pieces[0] = (struct regset_piece){za ? aarch64_sme_zt_data(sme) : zeros, AARCH64_ZT0_BYTES};
+        return;
+    }
+    if (note == AARCH64_NT_ARM_ZA || note == AARCH64_NT_ARM_SSVE) {
+        if (!sme->vl) return;
+        vl = sme->vl;
+        max_vl = aarch64_sme_max_vl();
+        inherit = sme->inherit;
+        if (note == AARCH64_NT_ARM_ZA) {
+            size_t size = (size_t)vl * vl;
+            out->header = (struct sve_regset_header){
+                .size = sizeof(out->header) + (za ? size : 0), .max_size = sizeof(out->header) + size,
+                .vl = vl, .max_vl = max_vl, .flags = inherit ? AARCH64_SVE_VL_INHERIT >> 16 : 0,
+            };
+            out->pieces[0] = (struct regset_piece){&out->header, sizeof(out->header)};
+            if (za) out->pieces[1] = (struct regset_piece){aarch64_sme_za_data(sme), size};
+            return;
+        }
+        active = live = (sme->svcr & AARCH64_SVCR_SM) != 0;
+        if (active) data = aarch64_sme_streaming_data(sme);
+    } else if (sme->svcr & AARCH64_SVCR_SM) {
+        active = live = 0;
+    }
+#else
+    (void)note;
+#endif
+    if (!vl) return;
+    out->header = (struct sve_regset_header){
+        .size = active ? sve_regset_size(vl, live) : sizeof(out->header),
+        .max_size = sve_regset_size(max_vl, 1), .vl = vl, .max_vl = max_vl,
+        .flags = (live ? SVE_REGSET_LIVE : 0) | (inherit ? AARCH64_SVE_VL_INHERIT >> 16 : 0),
     };
-}
-
-static int read_sve_regset(struct kernel_mm *mm, struct arch_fpu_state *fpu,
-                           uint64_t address, uint64_t length)
-{
-    struct sve_regset_header header = get_sve_header(fpu);
-    int error = write_ptrace_piece(mm, &address, &length, &header, sizeof(header));
-    if (error || !length) return error;
-    if (!fpu->sve_live) {
-        struct fpsimd_regset fp;
-        read_fpsimd(fpu, &fp);
-        return write_ptrace_piece(mm, &address, &length, &fp, sizeof(fp));
+    out->pieces[0] = (struct regset_piece){&out->header, sizeof(out->header)};
+    if (!active) return;
+    if (!live) {
+        read_fpsimd(fpu, &out->fp);
+        out->pieces[1] = (struct regset_piece){&out->fp, sizeof(out->fp)};
+        return;
     }
-    size_t payload = aarch64_sve_payload_size(fpu->sve_vl);
-    static const unsigned char pad[16];
-    uint32_t status[] = {fpu->image->fpsr, fpu->image->fpcr, 0, 0};
-    error = write_ptrace_piece(mm, &address, &length, aarch64_sve_data(fpu), payload);
-    if (!error) error = write_ptrace_piece(mm, &address, &length, pad, aarch64_sve_aligned_size(fpu->sve_vl) - payload);
-    if (!error) error = write_ptrace_piece(mm, &address, &length, status, sizeof(status));
-    return error;
+    size_t payload = aarch64_sve_payload_size(vl);
+    out->status[0] = fpu->image->fpsr;
+    out->status[1] = fpu->image->fpcr;
+    out->pieces[1] = (struct regset_piece){data, payload};
+    out->pieces[2] = (struct regset_piece){zeros, aarch64_sve_aligned_size(vl) - payload};
+    out->pieces[3] = (struct regset_piece){out->status, sizeof(out->status)};
 }
 
-size_t aarch64_sve_core_regset(struct kernel_task *task, struct kernel_heap *heap, void **data)
+static int read_vector_regset(struct kernel_mm *mm, struct arch_fpu_state *fpu,
+                              unsigned note, uint64_t address, uint64_t length)
 {
-    struct arch_fpu_state *fpu = &task->fpu;
-    if (!fpu->sve_vl) return 0;
-    struct sve_regset_header header = get_sve_header(fpu);
+    struct vector_regset regset = {0};
+    vector_regset(fpu, note, &regset);
+    for (unsigned i = 0; i < 4; ++i) {
+        int error = write_ptrace_piece(mm, &address, &length, regset.pieces[i].data, regset.pieces[i].size);
+        if (error || !length) return error;
+    }
+    return 0;
+}
+
+size_t aarch64_vector_core_regset(struct kernel_task *task, struct kernel_heap *heap, unsigned note, void **data)
+{
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    if (note == AARCH64_NT_ARM_ZT && !aarch64_sme_has_zt0()) return 0;
+#endif
+    struct vector_regset regset = {0};
+    vector_regset(&task->fpu, note, &regset);
+    size_t size = 0;
+    for (unsigned i = 0; i < 4; ++i) size += regset.pieces[i].size;
     unsigned char *buffer;
-    if (kernel_heap_allocate_zeroed_nosleep(heap, 1, header.size, (void **)&buffer)) return 0;
-    {
-        KERNEL_IRQ_SCOPE(irq);
-        aarch64_task_fp_save(fpu);
-    }
-    memcpy(buffer, &header, sizeof(header));
-    unsigned char *payload = buffer + sizeof(header);
-    if (fpu->sve_live) {
-        const uint32_t status[] = {fpu->image->fpsr, fpu->image->fpcr};
-        memcpy(payload, aarch64_sve_data(fpu), aarch64_sve_payload_size(fpu->sve_vl));
-        memcpy(payload + aarch64_sve_aligned_size(fpu->sve_vl), status, sizeof(status));
-    } else {
-        struct fpsimd_regset fp;
-        read_fpsimd(fpu, &fp);
-        memcpy(payload, &fp, sizeof(fp));
-    }
+    if (!size || kernel_heap_allocate_nosleep(heap, size, (void **)&buffer)) return 0;
     *data = buffer;
-    return header.size;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!regset.pieces[i].size) continue;
+        memcpy(buffer, regset.pieces[i].data, regset.pieces[i].size);
+        buffer += regset.pieces[i].size;
+    }
+    return size;
+}
+
+static void install_sve_payload(struct arch_fpu_state *fpu, void *data, const unsigned char *source, unsigned vl)
+{
+    memcpy(data, source, aarch64_sve_payload_size(vl));
+    uint32_t status[2];
+    memcpy(status, source + aarch64_sve_aligned_size(vl), sizeof(status));
+    fpu->image->fpsr = status[0];
+    fpu->image->fpcr = status[1];
 }
 
 static int write_sve_regset(struct kernel_task *caller, struct kernel_task *target,
@@ -301,9 +379,11 @@ static int write_sve_regset(struct kernel_task *caller, struct kernel_task *targ
     struct arch_fpu_state *fpu = &target->fpu;
     struct arch_fpu_state staged = *fpu;
     staged.sve_live = 0;
-    error = aarch64_sve_configure(&staged, config);
-    if (error < 0) return error;
     int live = (header.flags & SVE_REGSET_LIVE) != 0;
+    if (fpu->sve_vl) {
+        error = aarch64_sve_configure(&staged, config);
+        if (error < 0) return error;
+    } else if (header.vl || header.flags) return -KERNEL_EINVAL;
     length -= sizeof(header);
     if (live && length && staged.sve_vl != header.vl) {
         /* Like Linux, change the configuration but do not interpret the
@@ -315,8 +395,11 @@ static int write_sve_regset(struct kernel_task *caller, struct kernel_task *targ
         struct fpsimd_regset fp = {0};
         size_t bytes = length < sizeof(fp) ? length : sizeof(fp);
         if (bytes && (error = read_ptrace_bytes(&caller->mm, address + sizeof(header), &fp, bytes))) return error;
-        (void)aarch64_sve_configure(fpu, config);
+        if (fpu->sve_vl) (void)aarch64_sve_configure(fpu, config);
         fpu->sve_live = 0;
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+        fpu->sme.svcr &= ~AARCH64_SVCR_SM;
+#endif
         write_fpsimd(fpu, &fp);
         return 0;
     }
@@ -337,31 +420,124 @@ static int write_sve_regset(struct kernel_task *caller, struct kernel_task *targ
             fpu->sve_inherit = staged.sve_inherit;
             fpu->sve_onexec = staged.sve_onexec;
             fpu->sve_live = 1;
-            memcpy(aarch64_sve_data(fpu), staged_data, aarch64_sve_payload_size(fpu->sve_vl));
-            uint32_t status[2];
-            memcpy(status, staged_data + aarch64_sve_aligned_size(fpu->sve_vl), sizeof(status));
-            fpu->image->fpsr = status[0];
-            fpu->image->fpcr = status[1];
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+            fpu->sme.svcr &= ~AARCH64_SVCR_SM;
+#endif
+            install_sve_payload(fpu, aarch64_sve_data(fpu), staged_data, fpu->sve_vl);
         }
     }
     kernel_heap_release(caller->files.heap, staged_data);
     return error;
 }
 
-int aarch64_sve_ptrace(struct kernel_task *caller, struct kernel_task *target, uint64_t address, int writing)
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+static int enable_za(struct kernel_task *target)
+{
+    struct aarch64_sme_state *sme = &target->fpu.sme;
+    int error = aarch64_sme_reserve(target);
+    if (error) return error;
+    if (!(sme->svcr & AARCH64_SVCR_ZA)) {
+        memset(aarch64_sme_za_data(sme), 0, (size_t)sme->vl * sme->vl);
+        if (aarch64_sme_has_zt0()) memset(aarch64_sme_zt_data(sme), 0, AARCH64_ZT0_BYTES);
+    }
+    sme->svcr |= AARCH64_SVCR_ZA;
+    return 0;
+}
+
+static int write_zt_regset(struct kernel_mm *mm, struct kernel_task *target, uint64_t address, size_t size)
+{
+    unsigned char data[AARCH64_ZT0_BYTES];
+    int error = size ? read_ptrace_bytes(mm, address, data, size) : 0;
+    if (!error) error = enable_za(target);
+    if (!error && size) memcpy(aarch64_sme_zt_data(&target->fpu.sme), data, size);
+    return error;
+}
+
+static int write_sme_regset(struct kernel_task *caller, struct kernel_task *target, unsigned note,
+                            uint64_t address, uint64_t length)
+{
+    struct sve_regset_header header;
+    if (length < sizeof(header)) return -KERNEL_EINVAL;
+    int error = read_ptrace_bytes(&caller->mm, address, &header, sizeof(header));
+    if (error) return error;
+    int streaming = note == AARCH64_NT_ARM_SSVE;
+    if (streaming && !(header.flags & SVE_REGSET_LIVE)) return -KERNEL_EINVAL;
+    unsigned flags = streaming ? header.flags & ~SVE_REGSET_LIVE : header.flags;
+    uint64_t config = header.vl | (uint64_t)flags << 16;
+    struct arch_fpu_state *fpu = &target->fpu;
+    struct aarch64_sme_state next = fpu->sme;
+    error = aarch64_sme_prepare_config(&next, config);
+    if (error < 0) return error;
+
+    length -= sizeof(header);
+    int mismatch = length && next.vl != header.vl;
+    size_t total = streaming ? sve_regset_size(next.vl, 1) - sizeof(header) : (size_t)next.vl * next.vl;
+    if (length > total) length = total;
+    unsigned char *staged = NULL;
+    if (streaming || (!mismatch && length)) {
+        size_t bytes = streaming ? total : length;
+        if (kernel_heap_allocate_zeroed_nosleep(caller->files.heap, 1, bytes, (void **)&staged))
+            return -KERNEL_ENOMEM;
+        if (!mismatch && length)
+            error = read_ptrace_bytes(&caller->mm, address + sizeof(header), staged, length);
+        else error = 0;
+    } else error = 0;
+
+    if (!error) error = aarch64_sme_configure_stopped(target, config);
+    if (!error && streaming) {
+        error = aarch64_sme_reserve(target);
+        if (!error) {
+            fpu->sme.svcr |= AARCH64_SVCR_SM;
+            fpu->sve_live = 0;
+            install_sve_payload(fpu, aarch64_sme_streaming_data(&fpu->sme), staged, fpu->sme.vl);
+        }
+    } else if (!error && !length) {
+        fpu->sme.svcr &= ~AARCH64_SVCR_ZA;
+    } else if (!error && !mismatch) {
+        error = enable_za(target);
+        if (!error) memcpy(aarch64_sme_za_data(&fpu->sme), staged, length);
+    }
+    if (staged) kernel_heap_release(caller->files.heap, staged);
+    return !error && mismatch ? -KERNEL_EIO : error;
+}
+#endif
+
+int aarch64_vector_ptrace(struct kernel_task *caller, struct kernel_task *target, unsigned note,
+                          uint64_t address, int writing)
 {
     struct { uint64_t base, length; } iov;
     int error = read_ptrace_bytes(&caller->mm, address, &iov, sizeof(iov));
     if (error) return error;
     struct arch_fpu_state *fpu = &target->fpu;
-    if (!fpu->sve_vl || (iov.length & 15U)) return -KERNEL_EINVAL;
     /* Linux clamps iov_len to the architectural regset capacity, while
      * the header's size describes how many bytes were actually written. */
     size_t maximum = sve_regset_size(AARCH64_SVE_MAX_VL, 1);
+    size_t unit = 16;
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    if (note != AARCH64_NT_ARM_SVE) {
+        if (!fpu->sme.vl) return -KERNEL_EINVAL;
+        if (note == AARCH64_NT_ARM_ZA)
+            maximum = sizeof(struct sve_regset_header) + AARCH64_SVE_MAX_VL * AARCH64_SVE_MAX_VL;
+        else if (note == AARCH64_NT_ARM_ZT) {
+            if (!aarch64_sme_has_zt0()) return -KERNEL_EINVAL;
+            maximum = unit = AARCH64_ZT0_BYTES;
+        }
+    } else if (!fpu->sve_vl && (!writing || !fpu->sme.vl)) return -KERNEL_EINVAL;
+#else
+    if (!fpu->sve_vl) return -KERNEL_EINVAL;
+#endif
+    if (iov.length % unit) return -KERNEL_EINVAL;
     if (iov.length > maximum) iov.length = maximum;
     if (iov.length > UINT64_MAX - iov.base) return -KERNEL_EFAULT;
-    error = writing ? write_sve_regset(caller, target, iov.base, iov.length) :
-        read_sve_regset(&caller->mm, fpu, iov.base, iov.length);
+    if (!writing)
+        error = read_vector_regset(&caller->mm, fpu, note, iov.base, iov.length);
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    else if (note == AARCH64_NT_ARM_ZT)
+        error = write_zt_regset(&caller->mm, target, iov.base, iov.length);
+    else if (note != AARCH64_NT_ARM_SVE)
+        error = write_sme_regset(caller, target, note, iov.base, iov.length);
+#endif
+    else error = write_sve_regset(caller, target, iov.base, iov.length);
     if (!error) {
         size_t copied;
         if (kernel_copy_to_user(&caller->mm, address + 8, &iov.length, 8, &copied) || copied != 8)

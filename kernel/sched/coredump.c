@@ -15,6 +15,7 @@
 #include <kernel/open_file.h>
 #include <kernel/page.h>
 #if defined(BOAROS_ARCH_AARCH64)
+#include <kernel/irq.h>
 #include <kernel/random.h>
 #endif
 #include <kernel/vfs.h>
@@ -57,9 +58,17 @@ struct process_core_session {
 };
 
 #if defined(BOAROS_ARCH_AARCH64)
+static const unsigned arm_vector_notes[] = {
+    AARCH64_NT_ARM_SVE,
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+    AARCH64_NT_ARM_SSVE, AARCH64_NT_ARM_ZA, AARCH64_NT_ARM_ZT,
+#endif
+};
+#define ARM_VECTOR_NOTE_COUNT (sizeof(arm_vector_notes) / sizeof(arm_vector_notes[0]))
+
 struct core_arm_slot {
-    void *sve;
-    size_t sve_size;
+    struct { void *data; size_t size; } vector[ARM_VECTOR_NOTE_COUNT];
+    uint64_t tls[2];
     uint64_t pauth_enabled;
     uint64_t tagged_addr_ctrl;
     struct aarch64_pauth_key pauth_keys[AARCH64_PAC_KEY_COUNT];
@@ -108,7 +117,15 @@ static void core_capture(struct process_core_session *session, struct kernel_tas
     if (session->arm_slots_size) {
         struct core_arm_slot *arm = (void *)session->notes;
         arm[slot].tagged_addr_ctrl = task->arch.tagged_addr_ctrl;
-        arm[slot].sve_size = aarch64_sve_core_regset(task, session->owner->files.heap, &arm[slot].sve);
+        {
+            KERNEL_IRQ_SCOPE(irq);
+            aarch64_task_fp_save(&task->fpu);
+        }
+        uint64_t original = 0;
+        arch_ptrace_regset(task, AARCH64_NT_ARM_TLS, arm[slot].tls, &original, 0);
+        for (unsigned i = 0; i < ARM_VECTOR_NOTE_COUNT; ++i)
+            arm[slot].vector[i].size = aarch64_vector_core_regset(task, session->owner->files.heap,
+                arm_vector_notes[i], &arm[slot].vector[i].data);
         if (session->pauth_caps) {
             arm[slot].pauth_enabled = task->arch.pauth.enabled;
             memcpy(arm[slot].pauth_keys, task->arch.pauth.keys, sizeof(arm[slot].pauth_keys));
@@ -123,7 +140,8 @@ static void core_dispose(struct kernel_heap *heap, struct process_core_session *
     if (session->arm_slots_size) {
         struct core_arm_slot *arm = (void *)session->notes;
         for (unsigned slot = 0; slot < session->count; ++slot) {
-            if (arm[slot].sve) kernel_heap_release(heap, arm[slot].sve);
+            for (unsigned i = 0; i < ARM_VECTOR_NOTE_COUNT; ++i)
+                if (arm[slot].vector[i].data) kernel_heap_release(heap, arm[slot].vector[i].data);
             if (session->pauth_caps) kernel_random_erase(arm[slot].pauth_keys, sizeof(arm[slot].pauth_keys));
         }
     }
@@ -271,9 +289,11 @@ static size_t core_total_notes_size(const struct process_core_session *session)
 #if defined(BOAROS_ARCH_AARCH64)
     if (session->arm_slots_size) {
         const struct core_arm_slot *arm = (const void *)session->notes;
-        size += session->count * (sizeof(struct core_arm_note_header) + sizeof(arm[0].tagged_addr_ctrl));
+        size += session->count * (2 * sizeof(struct core_arm_note_header) +
+                                  sizeof(arm[0].tagged_addr_ctrl) + sizeof(arm[0].tls));
         for (unsigned i = 0; i < session->count; ++i)
-            if (arm[i].sve_size) size += sizeof(struct core_arm_note_header) + arm[i].sve_size;
+            for (unsigned reg = 0; reg < ARM_VECTOR_NOTE_COUNT; ++reg)
+                if (arm[i].vector[reg].size) size += sizeof(struct core_arm_note_header) + arm[i].vector[reg].size;
         if (session->pauth_caps & AARCH64_HWCAP_PACA)
             size += session->count * (3 * sizeof(struct core_arm_note_header) + 3 * sizeof(uint64_t) +
                 AARCH64_PAC_ADDRESS_KEY_COUNT * sizeof(struct aarch64_pauth_key));
@@ -294,8 +314,11 @@ static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
         uint64_t mask = aarch64_pauth_user_mask(), masks[2] = {mask, mask};
         for (unsigned i = 0; i < session->count; ++i) {
             if (!core_write(file, offset, notes + i * session->notesize, session->notesize, limit)) return 0;
-            if (arm[i].sve_size && !core_write_arm_note(file, offset, AARCH64_NT_ARM_SVE,
-                    arm[i].sve, arm[i].sve_size, limit)) return 0;
+            if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TLS, arm[i].tls, sizeof(arm[i].tls), limit))
+                return 0;
+            for (unsigned reg = 0; reg < ARM_VECTOR_NOTE_COUNT; ++reg)
+                if (arm[i].vector[reg].size && !core_write_arm_note(file, offset, arm_vector_notes[reg],
+                    arm[i].vector[reg].data, arm[i].vector[reg].size, limit)) return 0;
             if ((session->pauth_caps & AARCH64_HWCAP_PACA) &&
                 (!core_write_arm_note(file, offset, AARCH64_NT_ARM_PAC_MASK, masks, sizeof(masks), limit) ||
                  !core_write_arm_note(file, offset, AARCH64_NT_ARM_PAC_ENABLED_KEYS,

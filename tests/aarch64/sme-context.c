@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/userfaultfd.h>
@@ -13,9 +14,11 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -26,6 +29,12 @@
 #define PR_SME_VL_LEN_MASK 0xffff
 #define PR_SME_VL_INHERIT (1U << 17)
 #define PR_SME_SET_VL_ONEXEC (1U << 18)
+#endif
+
+#ifndef NT_ARM_SSVE
+#define NT_ARM_SSVE 0x40b
+#define NT_ARM_ZA 0x40c
+#define NT_ARM_ZT 0x40d
 #endif
 
 enum { SM = 1, ZA = 2, MAX_VL = 256 };
@@ -434,6 +443,202 @@ static void lifetime(int dual)
     report("length-change-and-exec", 1);
 }
 
+struct regset_header { uint32_t size, max_size; uint16_t vl, max_vl, flags, reserved; };
+static _Alignas(16) unsigned char regset_data[sizeof(struct regset_header) + MAX_VL * MAX_VL];
+
+static void transfer_regset(pid_t child, unsigned request, unsigned note, void *data, size_t size)
+{
+    struct iovec iov = {data, size};
+    CHECK(ptrace(request, child, note, &iov) == 0 && iov.iov_len == size);
+}
+
+static struct regset_header get_regset_header(pid_t child, unsigned note)
+{
+    struct regset_header header;
+    transfer_regset(child, PTRACE_GETREGSET, note, &header, sizeof(header));
+    return header;
+}
+
+static void wait_trap(pid_t child, int signal)
+{
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status) && WSTOPSIG(status) == signal);
+}
+
+static void tracee_registers(void)
+{
+    _Alignas(16) unsigned char vector[MAX_VL];
+    CHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0 && raise(SIGSTOP) == 0);
+    CHECK(mode() == 0 && tpidr2() == 0);
+    set_matrix(91);
+    set_tpidr2((uintptr_t)lazy_blocks[0]);
+    __asm__ volatile(SME "smstart sm\n\tdup z17.b, #0x39\n\tbrk #0\n\tstr z17, [%0]"
+                     :: "r"(vector) : "memory");
+    unsigned before = mode();
+    __asm__ volatile(SME "smstop sm" ::: "memory");
+    CHECK(before == (SM | ZA) && tpidr2() == (uintptr_t)lazy_blocks[2]);
+    CHECK(vector[0] == 0x31 && vector[vl - 1] == 0x3f);
+    expected[0] ^= 0xff;
+    expected_zt[63] ^= 0xff;
+    check_matrix();
+    _exit(0);
+}
+
+static void test_regsets(void)
+{
+    int normal_vl = prctl(PR_SVE_GET_VL, 0UL, 0UL, 0UL, 0UL);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) tracee_registers();
+    wait_trap(child, SIGSTOP);
+    struct regset_header sv = get_regset_header(child, NT_ARM_SSVE);
+    struct regset_header za = get_regset_header(child, NT_ARM_ZA);
+    CHECK(sv.size == sizeof(sv) && sv.vl == vl && sv.max_vl == vl && sv.flags == 0);
+    CHECK(za.size == sizeof(za) && za.vl == vl && za.max_size == sizeof(za) + vl * vl);
+    za.vl = 32;
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_ZA, &za, sizeof(za));
+    za = get_regset_header(child, NT_ARM_ZA);
+    CHECK(za.size == sizeof(za) && za.vl == 32 && za.max_vl == vl && za.max_size == sizeof(za) + 32 * 32);
+    za.vl = vl;
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_ZA, &za, sizeof(za));
+    unsigned char zt[64];
+    transfer_regset(child, PTRACE_GETREGSET, NT_ARM_ZT, zt, sizeof(zt));
+    for (unsigned i = 0; i < sizeof(zt); ++i) CHECK(zt[i] == 0);
+    zt[0] = 0xa5;
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_ZT, zt, sizeof(zt));
+    za = get_regset_header(child, NT_ARM_ZA);
+    CHECK(za.size == sizeof(za) + vl * vl);
+    transfer_regset(child, PTRACE_GETREGSET, NT_ARM_ZA, regset_data, za.size);
+    for (unsigned i = sizeof(za); i < za.size; ++i) CHECK(regset_data[i] == 0);
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_ZA, &za, sizeof(za));
+    CHECK(get_regset_header(child, NT_ARM_ZA).size == sizeof(za));
+    CHECK(ptrace(PTRACE_CONT, child, 0, 0) == 0);
+    wait_trap(child, SIGTRAP);
+
+    memset(regset_data, 0xcc, 32);
+    if (normal_vl > 0) {
+        transfer_regset(child, PTRACE_GETREGSET, NT_ARM_SVE, regset_data, 32);
+        struct regset_header normal;
+        memcpy(&normal, regset_data, sizeof(normal));
+        CHECK(normal.size == sizeof(normal) && !(normal.flags & 1) && regset_data[16] == 0xcc);
+    } else {
+        struct iovec iov = {regset_data, 32};
+        CHECK(ptrace(PTRACE_GETREGSET, child, NT_ARM_SVE, &iov) == -1 && errno == EINVAL);
+    }
+    sv = get_regset_header(child, NT_ARM_SSVE);
+    CHECK(sv.vl == vl && sv.flags == 1 && sv.size == sv.max_size);
+    transfer_regset(child, PTRACE_GETREGSET, NT_ARM_SSVE, regset_data, sv.size);
+    CHECK(regset_data[sizeof(sv) + 17 * vl] == 0x39);
+    regset_data[sizeof(sv) + 17 * vl] = 0x31;
+    regset_data[sizeof(sv) + 18 * vl - 1] = 0x3f;
+    struct regset_header scalar = {.vl = normal_vl > 0 ? normal_vl & 0xffff : 0};
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_SVE, &scalar, sizeof(scalar));
+    CHECK(get_regset_header(child, NT_ARM_SSVE).size == sizeof(sv));
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_SSVE, regset_data, sv.size);
+
+    transfer_regset(child, PTRACE_GETREGSET, NT_ARM_ZA, regset_data, sizeof(za) + vl * vl);
+    CHECK(regset_data[sizeof(za)] == 91 && regset_data[sizeof(za) + vl * vl - 1] ==
+          (unsigned char)(91 + vl * vl - 1 + 19 * (vl - 1)));
+    regset_data[sizeof(za)] ^= 0xff;
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_ZA, regset_data, sizeof(za) + 16);
+    transfer_regset(child, PTRACE_GETREGSET, NT_ARM_ZT, zt, sizeof(zt));
+    CHECK(zt[63] == (unsigned char)(91 ^ (63 * 7)));
+    zt[63] ^= 0xff;
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_ZT, zt, sizeof(zt));
+
+    uint64_t tls[2];
+    transfer_regset(child, PTRACE_GETREGSET, NT_ARM_TLS, tls, sizeof(tls));
+    CHECK(tls[0] != 0 && tls[1] == (uintptr_t)lazy_blocks[0]);
+    tls[1] = (uintptr_t)lazy_blocks[2];
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_TLS, tls, sizeof(tls));
+    transfer_regset(child, PTRACE_SETREGSET, NT_ARM_TLS, tls, sizeof(tls[0]));
+
+    uint64_t registers[34];
+    transfer_regset(child, PTRACE_GETREGSET, NT_PRSTATUS, registers, sizeof(registers));
+    registers[32] += 4;
+    transfer_regset(child, PTRACE_SETREGSET, NT_PRSTATUS, registers, sizeof(registers));
+    CHECK(ptrace(PTRACE_CONT, child, 0, 0) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    report("debugger-regsets", 1);
+}
+
+static unsigned core_sme_notes(int fd, const Elf64_Phdr *segment)
+{
+    unsigned found = 0;
+    uint64_t end = segment->p_offset + segment->p_filesz;
+    for (uint64_t at = segment->p_offset; at + sizeof(Elf64_Nhdr) <= end;) {
+        Elf64_Nhdr note;
+        CHECK(pread(fd, &note, sizeof(note), at) == sizeof(note));
+        at += sizeof(note);
+        size_t names = (note.n_namesz + 3U) & ~3U;
+        size_t desc = (note.n_descsz + 3U) & ~3U;
+        CHECK(names <= end - at && desc <= end - at - names);
+        if (note.n_type == NT_ARM_SVE || note.n_type == NT_ARM_SSVE || note.n_type == NT_ARM_ZA) {
+            struct regset_header header;
+            CHECK(pread(fd, &header, sizeof(header), at + names) == sizeof(header) && header.size == note.n_descsz);
+            if (note.n_type == NT_ARM_SVE) {
+                CHECK(header.size == sizeof(header) && !(header.flags & 1));
+                found |= 1;
+            } else {
+                CHECK(header.vl == vl && header.size > sizeof(header));
+                size_t offset = note.n_type == NT_ARM_SSVE ? 17 * vl : vl * vl - 1;
+                unsigned char byte;
+                CHECK(pread(fd, &byte, 1, at + names + sizeof(header) + offset) == 1);
+                if (note.n_type == NT_ARM_SSVE) {
+                    CHECK(header.flags == 1 && byte == 0x69);
+                    found |= 2;
+                } else {
+                    CHECK(header.size == sizeof(header) + vl * vl);
+                    CHECK(byte == (unsigned char)(143 + offset + 19 * (vl - 1)));
+                    found |= 4;
+                }
+            }
+        } else if (note.n_type == NT_ARM_ZT) {
+            unsigned char zt[64];
+            CHECK(note.n_descsz == sizeof(zt) && pread(fd, zt, sizeof(zt), at + names) == sizeof(zt));
+            for (unsigned i = 0; i < sizeof(zt); ++i) CHECK(zt[i] == (unsigned char)(143 ^ (i * 7)));
+            found |= 8;
+        } else if (note.n_type == NT_ARM_TLS) {
+            uint64_t tls[2];
+            CHECK(note.n_descsz == sizeof(tls) && pread(fd, tls, sizeof(tls), at + names) == sizeof(tls));
+            CHECK(tls[0] && tls[1] == (uintptr_t)lazy_blocks[1]);
+            found |= 16;
+        }
+        at += names + desc;
+    }
+    return found;
+}
+
+static void test_core_regsets(void)
+{
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        const struct rlimit limit = {.rlim_cur = 16U << 20, .rlim_max = 16U << 20};
+        CHECK(setrlimit(RLIMIT_CORE, &limit) == 0 && signal(SIGTRAP, SIG_DFL) != SIG_ERR);
+        set_matrix(143);
+        set_tpidr2((uintptr_t)lazy_blocks[1]);
+        __asm__ volatile(SME "smstart sm\n\tdup z17.b, #0x69\n\tbrk #0" ::: "memory");
+        _exit(98);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGTRAP && WCOREDUMP(status));
+    int fd = open("/core", O_RDONLY);
+    Elf64_Ehdr elf;
+    CHECK(fd >= 0 && pread(fd, &elf, sizeof(elf), 0) == sizeof(elf) &&
+          elf.e_type == ET_CORE && elf.e_phentsize == sizeof(Elf64_Phdr));
+    unsigned found = 0;
+    for (unsigned i = 0; i < elf.e_phnum; ++i) {
+        Elf64_Phdr segment;
+        CHECK(pread(fd, &segment, sizeof(segment), elf.e_phoff + i * sizeof(segment)) == sizeof(segment));
+        if (segment.p_type == PT_NOTE) found |= core_sme_notes(fd, &segment);
+    }
+    int has_sve = prctl(PR_SVE_GET_VL, 0UL, 0UL, 0UL, 0UL) > 0;
+    CHECK(found == (30U | has_sve) && close(fd) == 0 && unlink("/core") == 0);
+    report("core-regsets", 1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "after-exec")) {
@@ -454,6 +659,8 @@ int main(int argc, char **argv)
         report("signal-round-trip", 0);
         report("signal-fault-resume", 0);
         report("signal-invalid-vl", 0);
+        report("debugger-regsets", 0);
+        report("core-regsets", 0);
     } else {
         CHECK(initial == 32 && tpidr2() == 0 && mode() == 0);
         CHECK(prctl(PR_SME_SET_VL, 15UL, 0UL, 0UL, 0UL) == -1 && errno == EINVAL);
@@ -468,6 +675,8 @@ int main(int argc, char **argv)
         lifetime(CPU_ISSET(1, &affinity));
         __asm__ volatile(SME "smstop" ::: "memory");
         test_signals();
+        test_regsets();
+        test_core_regsets();
     }
     printf("ABI END %u\n", records);
     sync();

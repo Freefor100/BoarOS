@@ -528,7 +528,11 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
 #if defined(__riscv)
     if(note==RISCV_VECTOR_NOTE)return riscv_vector_ptrace(caller,t,address,writing);
 #elif defined(BOAROS_ARCH_AARCH64)
-    if (note == AARCH64_NT_ARM_SVE) return aarch64_sve_ptrace(caller, t, address, writing);
+    if (note == AARCH64_NT_ARM_SVE
+#if defined(BOAROS_AARCH64_SME_CONTEXT_TEST)
+        || note == AARCH64_NT_ARM_SSVE || note == AARCH64_NT_ARM_ZA || note == AARCH64_NT_ARM_ZT
+#endif
+        ) return aarch64_vector_ptrace(caller, t, note, address, writing);
     if (note == AARCH64_NT_ARM_TAGGED_ADDR_CTRL) return aarch64_tagged_addr_ptrace(caller, t, address, writing);
     if (note == AARCH64_NT_ARM_PAC_MASK || note == AARCH64_NT_ARM_PAC_ENABLED_KEYS ||
         note == AARCH64_NT_ARM_PACA_KEYS || note == AARCH64_NT_ARM_PACG_KEYS)

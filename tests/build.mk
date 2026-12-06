@@ -1468,7 +1468,7 @@ test-aarch64-sme-context: $(AARCH64_SME_CHECK)/sme-context
 	$(MAKE) AARCH64_BUILD=$(AARCH64_SME_CHECK)/kernel-up AARCH64_CPUS=1 AARCH64_SME_CONTEXT_TEST=1 kernel-aarch64
 	$(MAKE) AARCH64_BUILD=$(AARCH64_SME_CHECK)/kernel-smp AARCH64_CPUS=2 AARCH64_SME_CONTEXT_TEST=1 kernel-aarch64
 	python3 -B tests/aarch64/abi.py --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)" --prepare-linux
-	@set -e; for cpu in cortex-a57 max max,sme_fa64=off; do \
+	@set -e; for cpu in cortex-a57 max max,sme_fa64=off max,sve=off; do \
 	    python3 -B tests/aarch64/abi.py --linux-sme --linux-build "$(AARCH64_SME_CHECK)/linux" --cross "$(AARCH64_CROSS_COMPILE)" \
 	        --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu "$$cpu" --kernel $(AARCH64_SME_CHECK)/kernel-up/Image \
 	        --smp-kernel $(AARCH64_SME_CHECK)/kernel-smp/Image --program $< --manifest tests/aarch64/sme-context-cases.txt \

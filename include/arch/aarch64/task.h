@@ -15,6 +15,7 @@
 #define ARCH_KERNEL_STACK_SLOT_SIZE AARCH64_KERNEL_STACK_SLOT_SIZE
 #define ARCH_TRAP_FRAME_SIZE 832
 #define ARCH_DIRECT_MAP_STATUS_OK 0
+#define AARCH64_NT_ARM_TLS 0x401
 
 struct aarch64_sve_buffer;
 struct arch_fpu_state {

@@ -130,11 +130,9 @@ void *aarch64_sme_streaming_data(const struct aarch64_sme_state *sme)
     return sme->buffer->data + za_size(sme->vl);
 }
 
-int aarch64_sme_reserve(struct kernel_task *task)
+static int reserve_state(struct kernel_heap *heap, struct aarch64_sme_state *sme)
 {
-    struct aarch64_sme_state *sme = &task->fpu.sme;
     if (sme->buffer) return 0;
-    struct kernel_heap *heap = task->files.heap;
     struct aarch64_sme_buffer *buffer;
     size_t size = za_size(sme->vl) + aarch64_sve_payload_size(sme->vl);
     if (kernel_heap_allocate_nosleep(heap, sizeof(*buffer) + size, (void **)&buffer))
@@ -142,6 +140,11 @@ int aarch64_sme_reserve(struct kernel_task *task)
     buffer->heap = heap;
     sme->buffer = buffer;
     return 0;
+}
+
+int aarch64_sme_reserve(struct kernel_task *task)
+{
+    return reserve_state(task->files.heap, &task->fpu.sme);
 }
 
 void aarch64_sme_init(struct arch_fpu_state *fpu)
@@ -243,26 +246,61 @@ int aarch64_sme_clone(struct kernel_task *child, const struct kernel_task *paren
     return 0;
 }
 
-int64_t aarch64_sme_prctl(struct kernel_task *task, unsigned option, uint64_t arg)
+int aarch64_sme_prepare_config(struct aarch64_sme_state *sme, uint64_t arg)
 {
-    struct aarch64_sme_state *sme = &task->fpu.sme;
     if (!sme->vl) return -KERNEL_EINVAL;
-    if (option == AARCH64_PR_SME_GET_VL)
-        return sme->vl | (sme->inherit ? AARCH64_SVE_VL_INHERIT : 0);
     unsigned vl = arg & AARCH64_SVE_VL_MASK;
     if (vl < VQ_BYTES || vl > 8192 || vl % VQ_BYTES ||
         (arg & ~(uint64_t)(AARCH64_SVE_VL_MASK | AARCH64_SVE_VL_INHERIT | AARCH64_SVE_VL_ONEXEC)))
         return -KERNEL_EINVAL;
     vl = select_vl(vl);
     int onexec = (arg & AARCH64_SVE_VL_ONEXEC) != 0;
-    if (!onexec && vl != sme->vl) {
+    if (!onexec) sme->vl = vl;
+    sme->inherit = (arg & AARCH64_SVE_VL_INHERIT) != 0;
+    sme->onexec = (onexec || sme->inherit) ? vl : 0;
+    return vl | (sme->inherit ? AARCH64_SVE_VL_INHERIT : 0);
+}
+
+int aarch64_sme_configure_stopped(struct kernel_task *target, uint64_t arg)
+{
+    struct arch_fpu_state *fpu = &target->fpu;
+    struct aarch64_sme_state next = fpu->sme;
+    int result = aarch64_sme_prepare_config(&next, arg);
+    if (result < 0) return result;
+    if (next.vl != fpu->sme.vl) {
+        next.buffer = NULL;
+        next.svcr &= AARCH64_SVCR_SM;
+        if (next.svcr) {
+            int error = reserve_state(target->files.heap, &next);
+            if (error) return error;
+            void *streaming = aarch64_sme_streaming_data(&next);
+            memset(streaming, 0, aarch64_sve_payload_size(next.vl));
+            aarch64_sve_transfer_low_lanes(fpu->image, aarch64_sme_streaming_data(&fpu->sme), fpu->sme.vl, 0);
+            aarch64_sve_transfer_low_lanes(fpu->image, streaming, next.vl, 1);
+        }
+        aarch64_sme_release(fpu);
+    }
+    fpu->sme = next;
+    return 0;
+}
+
+int64_t aarch64_sme_prctl(struct kernel_task *task, unsigned option, uint64_t arg)
+{
+    struct aarch64_sme_state *sme = &task->fpu.sme;
+    if (!sme->vl) return -KERNEL_EINVAL;
+    if (option == AARCH64_PR_SME_GET_VL)
+        return sme->vl | (sme->inherit ? AARCH64_SVE_VL_INHERIT : 0);
+    struct aarch64_sme_state next = *sme;
+    int result = aarch64_sme_prepare_config(&next, arg);
+    if (result < 0) return result;
+    if (next.vl != sme->vl) {
         KERNEL_IRQ_SCOPE(irq);
         if (sme->buffer) set_svcr(0);
         set_access(0);
         aarch64_sme_release(&task->fpu);
-        sme->vl = vl;
+        sme->vl = next.vl;
     }
-    sme->inherit = (arg & AARCH64_SVE_VL_INHERIT) != 0;
-    sme->onexec = (onexec || sme->inherit) ? vl : 0;
-    return vl | (sme->inherit ? AARCH64_SVE_VL_INHERIT : 0);
+    sme->inherit = next.inherit;
+    sme->onexec = next.onexec;
+    return result;
 }
