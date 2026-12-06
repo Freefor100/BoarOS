@@ -24,7 +24,7 @@ void abi_sync_cases(void)
     abi_record("sync.readonly", SC1(82, other), abi_size(other),
                 abi_offset(other), 0, data, count > 0 ? (usize)count : 0);
     abi_require(SC1(57, other) == 0 && SC1(57, fd) == 0);
-    long directory = abi_open("/", 0200000);
+    long directory = abi_open("/", ABI_O_DIRECTORY);
     abi_require(directory >= 0);
     abi_record("sync.directory", SC1(82, directory), -1, -1, 0, 0, 0);
     abi_record("sync.filesystem-directory", SC1(267, directory), -1, -1, 0, 0, 0);
@@ -58,7 +58,7 @@ void abi_sync_cases(void)
     abi_record("sync.global-mounted", SC0(81), -1, -1, 0, 0, 0);
     abi_require(SC2(39, "/sync-tmp", 0) == 0);
     abi_require(SC5(40, "tmpfs", "/sync-tmp", "tmpfs", 1, 0) == 0);
-    fd = abi_open("/sync-tmp", 0200000);
+    fd = abi_open("/sync-tmp", ABI_O_DIRECTORY);
     abi_require(fd >= 0);
     abi_record("sync.filesystem-readonly", SC1(267, fd), -1, -1, 0, 0, 0);
     abi_require(SC1(57, fd) == 0 && SC2(39, "/sync-tmp", 0) == 0);

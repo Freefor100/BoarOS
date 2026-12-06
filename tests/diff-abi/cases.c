@@ -229,6 +229,10 @@ void abi_main(const unsigned long *initial_stack)
             abi_file_lock_exec_probe((unsigned)(argument[index] - '0'));
     }
 #endif
+#ifdef ABI_QUIET_CONSOLE
+    /* Keep kernel warnings in the log ring, out of the serial ABI stream. */
+    abi_require(SC3(116, 8, 0, 4) == 0);
+#endif
     text("ABI BEGIN 1"); flush();
 #if defined(ABI_FACCESSAT2_ONLY)
     abi_faccessat2_cases();

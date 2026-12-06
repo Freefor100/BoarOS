@@ -61,7 +61,7 @@ static void stats(const char *id, long fd)
 
 void abi_metadata_cases(void)
 {
-    parent = abi_open("/", 65536);
+    parent = abi_open("/", ABI_O_DIRECTORY);
     long fd = abi_open("/metadata", 2 | 64 | 128);
     abi_require(parent >= 0 && fd >= 0);
     long explicit[4] = {-123, 123456789, 4102444800L, 987654321};

@@ -58,6 +58,12 @@ def normalize(text, expected):
             data = normalize_timestamps(data)
         elif name.startswith('utime.'):
             data = normalize_utimens(data, ret)
+        elif name == 'capget.output-prefix' and ret == -14:
+            # A faulting copy can stop after eight bytes or fill the final
+            # accessible word. Verify that word is intact or fully copied.
+            if len(data) != 24 or data[16:] not in ('5a5a5a5a', '00000000'):
+                raise ValueError('invalid capget fault prefix')
+            data = data[:16]
         records.append((name, ret, errno, size, offset, status, data))
     if [record[0] for record in records] != expected:
         raise ValueError('missing, duplicated, unknown, or reordered case result')

@@ -7,7 +7,6 @@ struct abi_flock {
 };
 struct lock_pollfd { int fd; short events, revents; };
 struct lock_timespec { long seconds, nanoseconds; };
-struct lock_action { unsigned long handler, flags, mask; };
 static volatile int lock_signal_seen;
 
 static void lock_signal_handler(int signal)
@@ -312,9 +311,9 @@ void abi_file_lock_cases(void)
         child = CALL(220, 17, 0, 0, 0, 0, 0);
         abi_require(child >= 0);
         if (!child) {
-            struct lock_action action = {
-                (unsigned long)lock_signal_handler,
-                restart ? 0x10000000UL : 0, 0
+            struct abi_signal_action action = {
+                .handler = (unsigned long)lock_signal_handler,
+                .flags = restart ? 0x10000000UL : 0,
             };
             if (SC4(134, 12, &action, 0, 8) != 0) abi_exit(98);
             abi_require(SC1(57, ready[0]) == 0 && SC1(57, done[0]) == 0);

@@ -58,12 +58,6 @@ struct diff_rusage {
     long ru_nivcsw;
 };
 
-struct diff_sigaction {
-    unsigned long handler;
-    unsigned long flags;
-    unsigned long mask;
-};
-
 extern long abi_clone_entry(long flags, void *stack, int *tid,
                             void (*fn)(void *), void *arg);
 
@@ -362,7 +356,7 @@ void abi_waitid_cases(void)
     record_waitid("waitid.clone.wall", ret, &info, child9, 1);
 
     /* 11. SA_NOCLDWAIT autoreap */
-    struct diff_sigaction sa = {0}, old_sa = {0};
+    struct abi_signal_action sa = {0}, old_sa = {0};
     sa.flags = 2; /* SA_NOCLDWAIT */
     abi_require(SC4(134, SIGCHLD, &sa, &old_sa, 8) == 0);
     long child10 = child_held(pipefd);

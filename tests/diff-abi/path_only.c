@@ -4,7 +4,7 @@ static void record(const char *id, long ret) { abi_record(id,ret,-1,-1,0,0,0); }
 static void directory_capacity_cases(void)
 {
     char data[280];
-    long fd = abi_open("/", 0200000);
+    long fd = abi_open("/", ABI_O_DIRECTORY);
     abi_require(fd >= 0);
     record("getdents.zero-before-eof", SC3(61, fd, -1, 0));
     record("getdents.small-before-eof", SC3(61, fd, data, 1));
@@ -38,12 +38,12 @@ static void create_open_cases(void)
         {"create.directory","/open-create-dir",64},
         {"create.exclusive-directory","/open-create-dir",64|128},
         {"create.exclusive-link","/open-create-link",64|128},
-        {"create.nofollow-link","/open-create-link",64|0400000},
+        {"create.nofollow-link","/open-create-link",64|ABI_O_NOFOLLOW},
         {"create.dangling","/open-create-link",64},
         {"create.file-slash","/open-create-file/",64},
         {"create.exclusive-file-slash","/open-create-file/",64|128},
         {"create.exclusive-directory-slash","/open-create-dir/",64|128},
-        {"create.linkdir-slash","/open-create-linkdir/",64|0400000},
+        {"create.linkdir-slash","/open-create-linkdir/",64|ABI_O_NOFOLLOW},
         {"create.missing-slash","/open-create-missing/",64},
         {"create.parent-missing-slash","/open-create-parent/child/",64},
     };
@@ -111,20 +111,20 @@ void abi_path_only_cases(void)
     record("path.stat-force-sync",SC4(79,-100,"/path-target",&st,0x2000));
     record("path.stat-dont-sync",SC4(79,-100,"/path-target",&st,0x4000));
     record("path.stat-combined-sync",SC4(79,-100,"/path-target",&st,0x6000));
-    long dir=abi_open("/",010000000|0200000);
+    long dir=abi_open("/",010000000|ABI_O_DIRECTORY);
     record("path.dir-open",dir<0?dir:0);
     long child=SC4(56,dir,"path-target",010000000,0);
     record("path.relative",child<0?child:0); if(child>=0) SC1(57,child);
     record("path.fchdir",SC1(50,dir));
     record("path.getdents",SC3(61,dir,-1,0));
     abi_require(SC3(36,"path-target",dir,"path-sym")==0);
-    long sym=abi_open("/path-sym",010000000|0400000);
+    long sym=abi_open("/path-sym",010000000|ABI_O_NOFOLLOW);
     record("path.symlink-open",sym<0?sym:0);
     char data[64];for(unsigned i=0;i<sizeof(data);i++)data[i]=0;
     r=SC4(78,sym,"",data,sizeof(data));
     abi_record("path.empty-readlink",r,-1,-1,0,data,r>0?(usize)r:0);
     record("path.empty-link",SC5(37,sym,"",dir,"path-hard",0x1000));
-    record("path.symlink-directory",abi_open("/path-sym",010000000|0400000|0200000));
+    record("path.symlink-directory",abi_open("/path-sym",010000000|ABI_O_NOFOLLOW|ABI_O_DIRECTORY));
     abi_require(SC4(33,dir,"path-fifo",010600,0)==0);
     long fifo=abi_open("/path-fifo",010000000|1);
     record("path.fifo-open",fifo<0?fifo:0);if(fifo>=0)SC1(57,fifo);

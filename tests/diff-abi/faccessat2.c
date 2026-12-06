@@ -14,7 +14,7 @@ void abi_faccessat2_cases(void)
     abi_require(fd>=0);
     abi_require(!SC3(36,"missing",-100,"/access2/dangling"));
     long pathfd=abi_open("/access2/file",010000000);
-    long linkfd=abi_open("/access2/dangling",010000000|0400000);
+    long linkfd=abi_open("/access2/dangling",010000000|ABI_O_NOFOLLOW);
     abi_require(pathfd>=0&&linkfd>=0);
     access2("access2.file-read",-100,"/access2/file",4,0);
     access2("access2.invalid-mode-first",-9,(const char *)1,8,0x80);

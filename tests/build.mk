@@ -1436,6 +1436,64 @@ test-futex2-aarch64 test-abi-boundary-aarch64 test-abi-selected-aarch64: $(AARCH
 	    --program $(AARCH64_ABI)/$(AARCH64_ABI_CASE) --manifest tests/diff-abi/$(AARCH64_ABI_CASE)-cases.txt \
 	    --output $(AARCH64_ABI)
 
+AARCH64_ABI_TOPICS := common-io path credentials faccessat2 credential-consumers mremap \
+    resource-limits signal-wait sigreturn waitid usage exec-boundary fault-count
+AARCH64_ABI_STACK_VARIANTS := stack-rwx stack-rw stack-absent
+AARCH64_ABI_CASES := $(AARCH64_ABI_TOPICS) $(AARCH64_ABI_STACK_VARIANTS)
+AARCH64_ABI_TOPIC_TESTS := $(addprefix test-abi-,$(addsuffix -aarch64,$(AARCH64_ABI_CASES)))
+AARCH64_ABI_TOPIC_PROGRAMS := $(addprefix $(AARCH64_ABI)/,$(AARCH64_ABI_CASES))
+AARCH64_ABI_SHARED_OBJECTS := $(patsubst tests/diff-abi/%.c,$(AARCH64_ABI)/shared/%.o,\
+    $(filter %.c,$(filter-out tests/diff-abi/cases.c,$(DIFF_ABI_SOURCES)))) $(AARCH64_ABI)/shared/start.o
+AARCH64_ABI_TOPIC_FLAGS := -march=armv8-a -mno-outline-atomics -O2 -Wall -Wextra -Werror \
+    -ffreestanding -fno-builtin -fno-stack-protector -ffunction-sections -fdata-sections
+AARCH64_ABI_TOPIC_LINUX_ARGS := --linux-build "$(AARCH64_BUILD)/inventory-linux" --cross "$(AARCH64_CROSS_COMPILE)" \
+    --extra-linux-config tests/userland/inventory/linux-aarch64.config
+
+$(AARCH64_ABI)/shared/%.o: tests/diff-abi/%.c tests/diff-abi/abi.h tests/common/raw_syscall.h tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_ABI_TOPIC_FLAGS) -MMD -MP -c $< -o $@
+
+$(AARCH64_ABI)/shared/start.o: tests/diff-abi/start.S tests/build.mk
+	@mkdir -p $(@D)
+	$(AARCH64_CC) $(AARCH64_ABI_TOPIC_FLAGS) -c $< -o $@
+
+-include $(AARCH64_ABI_SHARED_OBJECTS:.o=.d)
+
+AARCH64_ABI_TOPIC_DEFINE = $(shell printf '%s' '$*' | tr 'a-z-' 'A-Z_')
+$(addprefix $(AARCH64_ABI)/,$(AARCH64_ABI_STACK_VARIANTS)): private AARCH64_ABI_TOPIC_DEFINE := STACK
+$(AARCH64_ABI)/stack-rwx: private AARCH64_ABI_STACK_FLAGS := 7
+$(AARCH64_ABI)/stack-rw: private AARCH64_ABI_STACK_FLAGS := 6
+$(AARCH64_ABI)/stack-rwx $(AARCH64_ABI)/stack-rw: private AARCH64_ABI_TOPIC_LINK = -Wl,-T,tests/diff-abi/stack.ld,--defsym=STACK_FLAGS=$(AARCH64_ABI_STACK_FLAGS)
+$(AARCH64_ABI)/stack-rwx $(AARCH64_ABI)/stack-rw: tests/diff-abi/stack.ld
+$(AARCH64_ABI)/stack-absent: private AARCH64_ABI_TOPIC_LINK := -Wl,-T,tests/common/user.ld
+$(AARCH64_ABI)/stack-absent: tests/common/user.ld
+
+$(AARCH64_ABI_TOPIC_PROGRAMS): $(AARCH64_ABI)/%: tests/diff-abi/cases.c tests/diff-abi/abi.h \
+    tests/common/raw_syscall.h $(AARCH64_ABI_SHARED_OBJECTS) tests/build.mk
+	$(AARCH64_CC) $(AARCH64_ABI_TOPIC_FLAGS) -Wno-unused-function \
+	    -DABI_$(AARCH64_ABI_TOPIC_DEFINE)_ONLY -DABI_QUIET_CONSOLE -nostdlib -static -no-pie \
+	    -Wl,--build-id=none,--gc-sections,-z,max-page-size=4096 $(AARCH64_ABI_TOPIC_LINK) \
+	    -o $@ $< $(AARCH64_ABI_SHARED_OBJECTS)
+
+.PHONY: prepare-aarch64-abi-user-linux test-abi-shared-aarch64 test-elf-boundary-aarch64 $(AARCH64_ABI_TOPIC_TESTS)
+prepare-aarch64-abi-user-linux:
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_TOPIC_LINUX_ARGS) --prepare-linux
+
+test-abi-shared-aarch64: $(AARCH64_ABI_TOPIC_TESTS)
+test-elf-boundary-aarch64: test-abi-exec-boundary-aarch64 $(filter test-abi-stack-%,$(AARCH64_ABI_TOPIC_TESTS))
+
+test-abi-resource-limits-aarch64: private AARCH64_ABI_TOPIC_MANIFEST := build/diff-abi/resource-limits-cases.txt
+test-abi-resource-limits-aarch64: build/diff-abi/resource-limits-cases.txt
+$(filter test-abi-stack-%,$(AARCH64_ABI_TOPIC_TESTS)): private AARCH64_ABI_TOPIC_MANIFEST := tests/diff-abi/stack-cases.txt
+$(filter test-abi-stack-%,$(AARCH64_ABI_TOPIC_TESTS)): tests/diff-abi/stack-cases.txt
+$(filter-out test-abi-resource-limits-aarch64 test-abi-stack-%,$(AARCH64_ABI_TOPIC_TESTS)): test-abi-%-aarch64: tests/diff-abi/%-cases.txt
+$(AARCH64_ABI_TOPIC_TESTS): test-abi-%-aarch64: $(AARCH64_ABI)/% $(AARCH64_BUILD)/Image \
+    prepare-aarch64-user-smp-test prepare-aarch64-abi-user-linux
+	python3 -B tests/aarch64/abi.py $(AARCH64_ABI_TOPIC_LINUX_ARGS) --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) \
+	    --kernel $(AARCH64_BUILD)/Image --smp-kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image \
+	    --program $(AARCH64_ABI)/$* --manifest $(or $(AARCH64_ABI_TOPIC_MANIFEST),tests/diff-abi/$*-cases.txt) \
+	    --timeout 120 --output $(AARCH64_ABI)
+
 $(AARCH64_ABI)/rtc: tests/aarch64/rtc.c tests/build.mk
 	@mkdir -p $(@D)
 	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror $< -o $@

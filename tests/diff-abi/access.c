@@ -4,7 +4,7 @@ static void access_mount_cases(void);
 
 void abi_access_cases(void)
 {
-    long directory = abi_open("/", 0 | 0200000);
+    long directory = abi_open("/", ABI_O_DIRECTORY);
     abi_require(directory >= 0);
     abi_record("access.root-write", SC3(48, -100, "/", 2),
                -1, -1, 0, 0, 0);
@@ -31,7 +31,7 @@ void abi_access_cases(void)
                -1, -1, 0, 0, 0);
     if (device >= 0) abi_require(SC1(57, device) == 0);
     abi_record("open.noctty-bad-combination",
-               SC4(56, -100, "/data", 0400 | 0100 | 0200000, 0600),
+               SC4(56, -100, "/data", 0400 | 0100 | ABI_O_DIRECTORY, 0600),
                -1, -1, 0, 0, 0);
     abi_require(SC1(57, directory) == 0);
     access_mount_cases();
@@ -49,7 +49,7 @@ static void access_mount_cases(void)
      * bit on every nondirectory. The final target determines the mount. */
     abi_require(SC3(34, -100, "/access-proc", 0755) == 0);
     abi_require(SC5(40, "proc", "/access-proc", "proc", 1, 0) == 0);
-    long directory = abi_open("/access-proc", 0200000);
+    long directory = abi_open("/access-proc", ABI_O_DIRECTORY);
     abi_require(directory >= 0);
     abi_require(SC3(36, "/data", -100, "/access-rw-link") == 0);
     access_record("access.rw-to-readonly-dir", -100, "/access-proc", 2);

@@ -205,8 +205,8 @@ static void orphan_case(int separate_group)
                 struct session_info info;
                 long r[7];
                 if (separate_group == 2) {
-                    struct { unsigned long handler, flags, mask; } action = {
-                        (unsigned long)orphan_handler, 4, 0};
+                    struct abi_signal_action action = {
+                        .handler = (unsigned long)orphan_handler, .flags = 4};
                     unsigned long hup = 1;
                     abi_require(SC4(134, 1, &action, 0, 8) == 0);
                     abi_require(SC4(135, 1, &hup, 0, 8) == 0);

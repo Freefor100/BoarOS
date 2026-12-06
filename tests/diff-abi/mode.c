@@ -23,7 +23,7 @@ void abi_mode_cases(void)
                created >= 0 ? mode_of(created) : -1, -1, 0, 0, 0);
     if (created >= 0) abi_require(SC1(57, created) == 0);
     long made = SC3(34, -100, "/mode-dir", 0777);
-    long directory = made == 0 ? abi_open("/mode-dir", 0 | 0200000) : made;
+    long directory = made == 0 ? abi_open("/mode-dir", ABI_O_DIRECTORY) : made;
     abi_record("mode.mkdir-under-umask", made,
                directory >= 0 ? mode_of(directory) : -1, -1, 0, 0, 0);
     if (directory >= 0) abi_require(SC1(57, directory) == 0);

@@ -173,7 +173,10 @@ void abi_itimer_cases(void)
     struct itimer_value value = {.sec = 2}, u_before, p_before, u_after, p_after;
     abi_require(!SC3(103, 1, &value, 0) && !SC3(103, 2, &value, 0));
     abi_require(!SC2(102, 1, &u_before) && !SC2(102, 2, &p_before));
-    for (unsigned i = 0; i < 20000; ++i) abi_require(SC0(172) > 0);
+    unsigned long syscall_end = execution_ns() + 100000000UL;
+    do {
+        for (unsigned i = 0; i < 20000; ++i) abi_require(SC0(172) > 0);
+    } while (execution_ns() < syscall_end);
     abi_require(!SC2(102, 1, &u_after) && !SC2(102, 2, &p_after));
     timer_check("itimer.prof-counts-kernel", timer_ns(&p_before) - timer_ns(&p_after) >
                                            timer_ns(&u_before) - timer_ns(&u_after));
@@ -217,7 +220,7 @@ void abi_itimer_cases(void)
                     take_timer(26) == 26 && take_timer(27) == 27);
     abi_require(!SC1(57, pipefd[0]) && !SC1(57, pipefd[1]));
     abi_require(!SC3(122, 0, sizeof(online), &online));
-    struct { unsigned long handler, flags, mask; } action = {(unsigned long)timer_handler, 4, 0}, old[2];
+    struct abi_signal_action action = {.handler = (unsigned long)timer_handler, .flags = 4}, old[2];
     abi_require(!SC4(134, 26, &action, &old[0], 8) && !SC4(134, 27, &action, &old[1], 8));
     value = (struct itimer_value){.interval_usec = 20000, .usec = 10000};
     abi_require(!SC3(103, 1, &value, 0) && !SC3(103, 2, &value, 0));

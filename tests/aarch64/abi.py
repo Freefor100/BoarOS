@@ -158,7 +158,7 @@ def compare_profiles(args, linux, identity):
             try:
                 output = run_guest(args.qemu, work / kernel, disk, cpus, memory, entry, platform == 'linux', log,
                                    rtc=args.rtc, minimum_rtc_irqs=args.minimum_rtc_irqs, cpu=args.cpu,
-                                   gic_version=args.gic_version, icount=args.icount, mte=args.mte)
+                                   gic_version=args.gic_version, icount=args.icount, mte=args.mte, timeout=args.timeout)
                 normalized[platform] = harness.normalize(output, expected)
                 log.with_suffix('.normalized').write_text(''.join(normalized[platform]))
             except (RuntimeError, ValueError, OSError) as error:
@@ -184,6 +184,7 @@ def main():
     parser.add_argument('--cross', default='aarch64-linux-gnu-')
     parser.add_argument('--prepare-linux', action='store_true')
     parser.add_argument('--linux-sme', action='store_true', help='use an SME-enabled reference build')
+    parser.add_argument('--extra-linux-config', type=Path, help='reference config fragment for the workload')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
     parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     parser.add_argument('--cpu', default='cortex-a57', help='QEMU CPU model for both kernels')
@@ -191,12 +192,13 @@ def main():
     parser.add_argument('--icount', action='store_true', help='Enable precise QEMU simulated instruction counting')
     parser.add_argument('--rtc', help='QEMU real-time clock options')
     parser.add_argument('--minimum-rtc-irqs', type=int, default=0)
+    parser.add_argument('--timeout', type=int, default=45, help='maximum seconds for each guest')
     for name in ('kernel', 'smp-kernel', 'program', 'manifest', 'output'):
         parser.add_argument('--' + name, type=Path)
     args = parser.parse_args()
     try:
         image, identity = linux_reference(args.linux_build, args.cross, prepare=args.prepare_linux,
-                                          sme=args.linux_sme)
+                                          sme=args.linux_sme, extra_config=args.extra_linux_config)
         if args.prepare_linux:
             print(image)
         else:

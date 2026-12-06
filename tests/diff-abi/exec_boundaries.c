@@ -31,6 +31,10 @@ static void execute_instruction(volatile unsigned int *code)
 #if defined(__loongarch__)
     *code = 0x4c000020; /* jirl zero, ra, 0 */
     __asm__ volatile("ibar 0" ::: "memory");
+#elif defined(__aarch64__)
+    *code = 0xd65f03c0; /* ret */
+    __asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb"
+                     :: "r"(code) : "memory");
 #else
     *code = 0x00008067; /* ret */
     __asm__ volatile("fence.i" ::: "memory");

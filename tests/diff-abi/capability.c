@@ -248,7 +248,7 @@ void abi_capability_cases(void)
     abi_record("capget.pidmax-unused", result, -1, -1, 0, 0, 0);
     if (fd >= 0) abi_require(!SC1(57, fd));
 
-    fd = abi_open("/cap-proc/sys/kernel", 0x10000);
+    fd = abi_open("/cap-proc/sys/kernel", ABI_O_DIRECTORY);
     abi_require(fd >= 0);
     int listed = 0;
     while ((length = SC3(61, fd, status, sizeof(status))) > 0) {

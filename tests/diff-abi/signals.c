@@ -7,7 +7,6 @@ struct wait_siginfo {
     unsigned uid;
     unsigned char extra[104];
 };
-struct wait_action { unsigned long handler, flags, mask; };
 static volatile int handled_signal;
 static void signal_fault_cases(void);
 static void signal_child_cases(void);
@@ -95,7 +94,7 @@ void abi_signal_wait_cases(void)
     result = SC4(137, &mask, &info, &zero, 8);
     abi_record("signal.wait-info-consumed", result, -1, -1, 0, 0, 0);
 
-    struct wait_action action = {(unsigned long)wait_handler, 0, 0};
+    struct abi_signal_action action = {.handler = (unsigned long)wait_handler};
     abi_require(SC4(134, 12, &action, 0, 8) == 0);
     child = CALL(220, 17, 0, 0, 0, 0, 0);
     abi_require(child >= 0);
@@ -177,7 +176,7 @@ static void signal_child_cases(void)
 {
     const unsigned long mask=1UL<<16;
     unsigned long oldmask;
-    struct wait_action saved, action={0};struct wait_siginfo info;
+    struct abi_signal_action saved, action={0};struct wait_siginfo info;
     abi_require(SC4(135,0,&mask,&oldmask,8)==0);
     abi_require(SC4(134,17,&action,&saved,8)==0);
     while(child_wait_info(&mask,&info,1)==17) { }
@@ -214,12 +213,12 @@ static void signal_child_cases(void)
     child=child_held(pipefd);child_release(pipefd);result=child_wait_info(&mask,&info,0);
     record_child("signal.child-nocldwait",result,&info,child);
     abi_record("signal.child-nocldwait-reap",SC4(260,child,&status,0,0),-1,-1,0,0,0);
-    action=(struct wait_action){1,0,0};abi_require(SC4(134,17,&action,0,8)==0);
+    action=(struct abi_signal_action){.handler=1};abi_require(SC4(134,17,&action,0,8)==0);
     child=child_held(pipefd);child_release(pipefd);
     abi_record("signal.child-ignored-reap",SC4(260,child,&status,0,0),-1,-1,0,0,0);
     abi_record("signal.child-ignored-pending",child_wait_info(&mask,&info,1),-1,-1,0,0,0);
 
-    action=(struct wait_action){(unsigned long)child_info_handler,4,0};
+    action=(struct abi_signal_action){.handler=(unsigned long)child_info_handler,.flags=4};
     abi_require(SC4(134,17,&action,0,8)==0 && SC4(135,1,&mask,0,8)==0);
     child_handler_seen=0;child=child_held(pipefd);child_release(pipefd);
     do { result=SC4(260,child,&status,0,0); } while(result==-4);
@@ -236,16 +235,20 @@ static volatile unsigned long fault_expected_address;
 static volatile int fault_expected_signal, fault_expected_code, fault_repair_mode, fault_count;
 static void fault_info_handler(int signal, struct wait_siginfo *info, void *context)
 {
-    unsigned long *gregs = (void *)((unsigned char *)context + 176);
+#if defined(__aarch64__)
+    unsigned long *pc = &((struct abi_arm64_ucontext *)context)->pc;
+#else
+    unsigned long *pc = (void *)((unsigned char *)context + 176);
+#endif
     unsigned long address = *(unsigned long *)((unsigned char *)info + 16);
     if (signal != fault_expected_signal || info->code != fault_expected_code ||
-        address != (fault_expected_address ? fault_expected_address : gregs[0])) abi_exit(91);
+        address != (fault_expected_address ? fault_expected_address : *pc)) abi_exit(91);
     fault_count++;
     if (fault_repair_mode == 1) {
         if (SC3(226, address, ABI_PAGE_SIZE, 3)) abi_exit(92);
     } else if (fault_repair_mode == 2) {
         if ((unsigned long)CALL(222, address, ABI_PAGE_SIZE, 3, 0x32, -1, 0) != address) abi_exit(93);
-    } else gregs[0] += 4;
+    } else *pc += 4;
 }
 static void signal_fault_cases(void)
 {
@@ -259,7 +262,7 @@ static void signal_fault_cases(void)
             fault_expected_signal = scenario < 2 ? 11 : scenario == 2 ? 7 : scenario == 3 ? 4 : 5;
             fault_expected_code = scenario == 0 || scenario == 2 ? 2 : 1;
             fault_repair_mode = scenario == 0 ? 1 : scenario == 1 ? 2 : 0;
-            struct wait_action action = {(unsigned long)fault_info_handler, 4, 0};
+            struct abi_signal_action action = {.handler = (unsigned long)fault_info_handler, .flags = 4};
             abi_require(SC4(134, fault_expected_signal, &action, 0, 8) == 0);
             if (scenario < 2) {
                 long page = CALL(222, 0, ABI_PAGE_SIZE, 0, 0x22, -1, 0);
@@ -278,6 +281,8 @@ static void signal_fault_cases(void)
 #if defined(__loongarch__)
                 __asm__ volatile("ld.d %0, %1, 0"
                     : "=r"(value) : "r"(page) : "memory");
+#elif defined(__aarch64__)
+                __asm__ volatile("ldr %0, [%1]" : "=r"(value) : "r"(page) : "memory");
 #else
                 __asm__ volatile(".option push\n.option norvc\nld %0, 0(%1)\n.option pop"
                     : "=r"(value) : "r"(page) : "memory");
@@ -287,12 +292,16 @@ static void signal_fault_cases(void)
             } else if (scenario == 3) {
 #if defined(__loongarch__)
                 __asm__ volatile(".word 0" ::: "memory");
+#elif defined(__aarch64__)
+                __asm__ volatile(".inst 0" ::: "memory");
 #else
                 __asm__ volatile(".option push\n.option norvc\n.word 0\n.option pop" ::: "memory");
 #endif
             } else {
 #if defined(__loongarch__)
                 __asm__ volatile("break 0" ::: "memory");
+#elif defined(__aarch64__)
+                __asm__ volatile("brk #0" ::: "memory");
 #else
                 __asm__ volatile(".option push\n.option norvc\nebreak\n.option pop" ::: "memory");
 #endif

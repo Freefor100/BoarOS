@@ -98,7 +98,7 @@ static int proc_same_dirent(const char *first, long first_length,
 
 static void proc_directory_cookies(const char *path, const char *case_name)
 {
-    long fd = abi_open(path, 65536), before = 0, got = -1;
+    long fd = abi_open(path, ABI_O_DIRECTORY), before = 0, got = -1;
     char entry[40], repeated[40], next[40];
     int numeric = 0, seek_ok = 0, fault_ok = 0, continuation_ok = 0;
     for (unsigned attempt = 0; fd >= 0 && attempt < 1024U; attempt++) {
@@ -306,7 +306,7 @@ static void proc_exec_thread(void *unused)
     if (fd >= 0) { abi_require(SC3(24, fd, 300, 0) == 300); abi_require(SC1(57, fd) == 0); }
     fd = abi_open("/proc-probe/self/status", 0);
     abi_require(fd >= 0 && SC3(24, fd, 301, 0) == 301 && SC1(57, fd) == 0);
-    fd = abi_open("/proc-probe/self/task", 65536);
+    fd = abi_open("/proc-probe/self/task", ABI_O_DIRECTORY);
     if (fd >= 0) { abi_require(SC3(24, fd, 302, 0) == 302); abi_require(SC1(57, fd) == 0); }
     const char *argv[] = {"/init", "proc-exec-probe", 0};
     const char *env[] = {0};
@@ -370,7 +370,7 @@ static void proc_thread_cases(void)
     proc_task_path(thread_path, SC0(172), member, "status");
     long held_thread = abi_open(thread_path, 0);
     proc_task_path(thread_path, SC0(172), member, 0);
-    long held_thread_dir = abi_open(thread_path, 65536);
+    long held_thread_dir = abi_open(thread_path, ABI_O_DIRECTORY);
     proc_task_path(thread_path, SC0(172), member, "status");
     abi_require(SC3(131, SC0(172), member, 10) == 0);
     abi_require(SC2(129, SC0(172), 12) == 0);
@@ -406,7 +406,7 @@ static void proc_thread_cases(void)
     unsigned ndigits = proc_path_number(digits, 0, member);
     for (unsigned i = 0; stat_ok && i < ndigits; i++) if (text[i] != digits[i]) stat_ok = 0;
     abi_record("proc.thread-stat", stat_ok ? 0 : -1, -1, -1, 0, 0, 0);
-    long directory = abi_open("/proc-probe/self/task", 65536);
+    long directory = abi_open("/proc-probe/self/task", ABI_O_DIRECTORY);
     abi_record("proc.task-enumerate-live", proc_directory_has(directory, digits) ? 0 : -1,
                -1, -1, 0, 0, 0);
     if (directory >= 0) abi_require(SC1(57, directory) == 0);
@@ -474,7 +474,7 @@ static void proc_thread_cases(void)
     abi_require(threads == 1);
     if (held_thread >= 0) abi_require(SC1(57, held_thread) == 0);
     if (held_thread_dir >= 0) abi_require(SC1(57, held_thread_dir) == 0);
-    directory = abi_open("/proc-probe/self/task", 65536);
+    directory = abi_open("/proc-probe/self/task", ABI_O_DIRECTORY);
     abi_record("proc.task-enumerate-exited", directory >= 0 && !proc_directory_has(directory, digits) ? 0 : -1,
                -1, -1, 0, 0, 0);
     if (directory >= 0) abi_require(SC1(57, directory) == 0);
@@ -542,7 +542,7 @@ static void proc_thread_cases(void)
     unsigned used = 0; while (member_path[used]) used++;
     const char task_suffix[] = "/task";
     for (unsigned i = 0; i < sizeof(task_suffix); i++) member_path[used + i] = task_suffix[i];
-    long members = abi_open(member_path, 65536);
+    long members = abi_open(member_path, ABI_O_DIRECTORY);
     proc_path_number(member_digits, 0, control[5]);
     abi_record("proc.group-member-enumerate", proc_directory_has(members, member_digits) ? 0 : -1,
                -1, -1, 0, 0, 0);
@@ -613,7 +613,7 @@ static void proc_reuse_stress(void)
         char link[64];
         long n = SC4(78, -100, "/proc-probe/self/fd/300", link, sizeof(link));
         abi_require(n > 0 || n == -2);
-        long directory = abi_open("/proc-probe/self/fd", 65536);
+        long directory = abi_open("/proc-probe/self/fd", ABI_O_DIRECTORY);
         abi_require(directory >= 0 && proc_directory_finish(directory) == 0 && SC1(57, directory) == 0);
         while (__atomic_load_n(&stress.finished, __ATOMIC_ACQUIRE) != i) SC0(124);
         char byte = 0;
@@ -1058,15 +1058,21 @@ void abi_proc_cases(void)
         abi_require(fault_map >= 0);
         abi_require(SC3(226, fault_map + ABI_PAGE_SIZE, ABI_PAGE_SIZE, 0) == 0);
         unsigned char *prefix = (void *)(fault_map + ABI_PAGE_SIZE - 8);
+        static const char meminfo_key[] = "MemTotal:";
         long partial = SC3(63, fd, prefix, 16);
-        abi_record("proc.meminfo-fault-prefix", partial, -1,
-                   abi_offset(fd), 0, prefix, partial > 0 && partial <= 8
-                       ? (usize)partial : 0);
+        abi_require(partial > 0 && partial <= 8);
+        int prefix_ok = abi_offset(fd) == partial;
+        /* Only the bytes counted by read are available to the caller. */
+        for (long i = 0; i < partial; i++) prefix_ok &= prefix[i] == meminfo_key[i];
+        abi_record("proc.meminfo-fault-prefix", prefix_ok, -1, -1, 0, 0, 0);
         char continuation[8] = {0};
         long continued = SC3(63, fd, continuation, sizeof(continuation));
-        abi_record("proc.meminfo-fault-next", continued, -1,
-                   abi_offset(fd), 0, continuation,
-                   continued > 0 ? 1U : 0U);
+        int continuation_ok = continued == sizeof(continuation) &&
+                              abi_offset(fd) == partial + continued;
+        for (unsigned i = (unsigned)partial; i < sizeof(meminfo_key) - 1; i++)
+            continuation_ok &= continuation[i - partial] == meminfo_key[i];
+        abi_record("proc.meminfo-fault-next", continuation_ok, -1, -1, 0, 0, 0);
+        abi_require(prefix_ok && continuation_ok);
         abi_require(SC2(215, fault_map, 2 * ABI_PAGE_SIZE) == 0);
         abi_require(SC3(62, fd, 0, 0) == 0);
         abi_record("proc.meminfo-fault-first",
