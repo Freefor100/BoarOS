@@ -230,12 +230,24 @@ static uint64_t allocation_end(uint64_t physical, unsigned order)
     return 0;
 }
 
+static unsigned leaf_span(uint64_t address, uint64_t end)
+{
+    unsigned index = (address >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U);
+    unsigned available = TABLE_ENTRIES - index;
+    uint64_t remaining = (end - address) >> BOAROS_PAGE_SHIFT;
+    return remaining < available ? (unsigned)remaining : available;
+}
+
 static void clear_pages(uint64_t root, uint64_t physical, uint64_t end)
 {
-    for (; physical < end; physical += BOAROS_PAGE_SIZE) {
-        uint64_t *entry = leaf(root, physical, 0);
-        if (!entry || (*entry & (DESC_ADDRESS | 3U)) != (physical | DESC_TABLE_OR_PAGE)) __builtin_trap();
-        *entry = 0;
+    while (physical < end) {
+        uint64_t *entries = leaf(root, physical, 0);
+        if (!entries) __builtin_trap();
+        unsigned pages = leaf_span(physical, end);
+        for (unsigned i = 0; i < pages; i++, physical += BOAROS_PAGE_SIZE) {
+            if ((entries[i] & (DESC_ADDRESS | 3U)) != (physical | DESC_TABLE_OR_PAGE)) __builtin_trap();
+            entries[i] = 0;
+        }
     }
 }
 
@@ -258,13 +270,21 @@ int aarch64_smmuv3_map(void *unused, uint16_t bdf, uint64_t physical, unsigned o
 
     /* Prepare every table before publishing any leaf. On allocation
      * failure the device has no access to the caller's allocation. */
-    for (uint64_t page = physical; page < end; page += BOAROS_PAGE_SIZE) {
-        uint64_t *entry = leaf(domain->root, page, 1);
-        if (!entry) return -KERNEL_ENOMEM;
-        if (*entry) return -KERNEL_EBUSY;
+    for (uint64_t page = physical; page < end;) {
+        uint64_t *entries = leaf(domain->root, page, 1);
+        if (!entries) return -KERNEL_ENOMEM;
+        unsigned pages = leaf_span(page, end);
+        for (unsigned i = 0; i < pages; i++)
+            if (entries[i]) return -KERNEL_EBUSY;
+        page += (uint64_t)pages * BOAROS_PAGE_SIZE;
     }
-    for (uint64_t page = physical; page < end; page += BOAROS_PAGE_SIZE)
-        *leaf(domain->root, page, 0) = page | S2_DMA_RAM | S2_NO_EXECUTE | S2_AF | DESC_TABLE_OR_PAGE;
+    /* Contiguous pages in the same leaf table share the upper-level walk. */
+    for (uint64_t page = physical; page < end;) {
+        uint64_t *entries = leaf(domain->root, page, 0);
+        unsigned pages = leaf_span(page, end);
+        for (unsigned i = 0; i < pages; i++, page += BOAROS_PAGE_SIZE)
+            entries[i] = page | S2_DMA_RAM | S2_NO_EXECUTE | S2_AF | DESC_TABLE_OR_PAGE;
+    }
     if (invalidate(domain->vmid)) return 0;
     clear_pages(domain->root, physical, end);
     return -KERNEL_EIO;
