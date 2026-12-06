@@ -559,10 +559,10 @@ $(BUILD_DIR)/arch/riscv/root_boot.o: CPPFLAGS += -I$(BUILD_DIR)/generated
 
 define build_proc_config
 $(1)/generated/proc-config.h: force-cost-config tools/proc-config.py
-	python3 -B tools/proc-config.py $$@ $(2) $(3) $(4) $(5) $(LOCK_DEBUG) $(COST_DIAGNOSTICS) $(6)
+	python3 -B tools/proc-config.py $$@ $(2) $(3) $(4) $(5) $(7) $(8) $(6)
 $(1)/fs/procfs.o: $(1)/generated/proc-config.h
 endef
-$(eval $(call build_proc_config,$(BUILD_DIR),RISCV,$(CPU_CAPACITY),12,$(USER_SMP),$(C_SOURCES)))
+$(eval $(call build_proc_config,$(BUILD_DIR),RISCV,$(CPU_CAPACITY),12,$(USER_SMP),$(C_SOURCES),$(LOCK_DEBUG),$(COST_DIAGNOSTICS)))
 $(BUILD_DIR)/fs/procfs.o: CPPFLAGS += -DBOAROS_PROC_CONFIG -I$(BUILD_DIR)/generated
 
 RV_BTF_BASE := $(BUILD_DIR)/btf/kernel-base.elf

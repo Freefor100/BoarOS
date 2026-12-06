@@ -96,6 +96,8 @@ AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,$(AARCH64_SCHED_SOURCES:.c=.o) 
 $(eval $(call build_net_config,$(AARCH64_BUILD)))
 $(AARCH64_BUILD)/net/ethernet.o: $(AARCH64_BUILD)/generated/net-config.h
 $(AARCH64_BUILD)/net/ethernet.o: AARCH64_CPPFLAGS += -I$(AARCH64_BUILD)/generated
+$(eval $(call build_proc_config,$(AARCH64_BUILD),ARM64,$(AARCH64_CPUS),12,$(AARCH64_USER_SMP),$(AARCH64_SOURCES) $(AARCH64_SCHED_SOURCES),0,0))
+$(AARCH64_BUILD)/fs/procfs.o: AARCH64_CPPFLAGS += -DBOAROS_PROC_CONFIG -I$(AARCH64_BUILD)/generated
 $(addprefix $(AARCH64_BUILD)/,$(LWEXT4_SOURCES:.c=.o)): AARCH64_CFLAGS += \
     -Wno-unused-but-set-variable -Wno-stringop-truncation
 endif

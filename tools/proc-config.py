@@ -62,7 +62,7 @@ def render(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('output', type=Path)
-    parser.add_argument('arch', choices=('RISCV', 'LOONGARCH'))
+    parser.add_argument('arch', choices=('RISCV', 'LOONGARCH', 'ARM64'))
     parser.add_argument('cpus', type=int)
     parser.add_argument('page_shift', type=int)
     parser.add_argument('user_smp', type=int)

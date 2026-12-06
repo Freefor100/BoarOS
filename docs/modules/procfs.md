@@ -11,7 +11,7 @@
 | 路径 | 类型 / 权限 | 核心内容与语义 |
 | :--- | :--- | :--- |
 | `/proc/cpuinfo` | 只读快照（`0444`） | 按逻辑处理器编号列出当前在线处理器。RISC-V 和 LoongArch 分别使用对应架构的字段。 |
-| `/proc/config.gz` | 只读文件（`0444`） | 以 gzip 格式公开当前 RISC-V 或 LoongArch 内核的构建配置。`zcat /proc/config.gz` 可查看构建目标、处理器容量、页大小和编入的功能。 |
+| `/proc/config.gz` | 只读文件（`0444`） | 以 gzip 格式公开当前内核的构建配置。`zcat /proc/config.gz` 可查看构建目标、处理器容量、页大小和编入的功能。 |
 | `/proc/stat` | 只读快照（`0444`） | 汇总及逐核处理器时间、中断总数、上下文切换、启动时间、累计创建任务数，以及当前可运行和等待块设备输入输出的任务数。 |
 | `/proc/diskstats` | 只读快照（`0444`） | 按块设备列出已完成的读、写和缓存刷新请求，包含传输扇区数、累计耗时和在途请求数。字段顺序与 `/sys/block/*/stat` 一致。 |
 | `/proc/meminfo`、`/proc/uptime` | 只读快照（`0444`） | 物理内存快照（KiB：`MemTotal/Free/Available/Buffers/Cached/Shmem/Dirty/Writeback` 等）与系统运行/空闲时长 |
