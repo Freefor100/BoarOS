@@ -1091,8 +1091,8 @@ AARCH64_SHARED_USER_CHECK_OBJECTS := $(addprefix $(AARCH64_BUILD)/,mm/mm.o kerne
 test-aarch64-user: $(AARCH64_SHARED_USER_CHECK_OBJECTS)
 	$(MAKE) AARCH64_USER_TEST=1 AARCH64_BUILD=$(AARCH64_BUILD)/user-test kernel-aarch64
 	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS)
-	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max --pie
-	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max --pie --mte
+	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max --pie --gcs-pages
+	python3 -B tests/aarch64/boot.py --user --kernel $(AARCH64_BUILD)/user-test/Image --qemu "$(QEMU_AARCH64)" $(AARCH64_GIC_ARGS) --cpu max --pie --gcs-pages --mte
 
 -include $(AARCH64_SHARED_USER_CHECK_OBJECTS:.o=.d)
 

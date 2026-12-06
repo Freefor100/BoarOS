@@ -1,3 +1,4 @@
+#include <arch/aarch64/gcs.h>
 #include <arch/aarch64/mmu.h>
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/smp.h>
@@ -40,6 +41,7 @@ enum {
 #define PTE_DBM (UINT64_C(1) << 51)
 #define PTE_PXN (UINT64_C(1) << 53)
 #define PTE_UXN (UINT64_C(1) << 54)
+#define PTE_GCS (PTE_UXN | PTE_USER)
 #define PTE_PROT_NONE (UINT64_C(1) << 55)
 #define PTE_COW (UINT64_C(1) << 56)
 #define PTE_FILE (UINT64_C(1) << 57)
@@ -53,12 +55,15 @@ enum {
 
 enum {
     PIE_READ = 8,
+    PIE_GUARDED = 9,
     PIE_READ_EXECUTE = 10,
     PIE_READ_WRITE = 12,
     PIE_READ_WRITE_EXECUTE = 14,
     PIE_USER_CODE = 0x5,
     PIE_USER_WRITABLE_CODE = 0x7,
     PIE_KERNEL_CODE = 0x8,
+    PIE_USER_GCS_COW = 0x9,
+    PIE_USER_GCS = 0xb,
     PIE_KERNEL_RODATA = 0xc,
     PIE_USER_RODATA = 0xd,
     PIE_KERNEL_DATA = 0xe,
@@ -104,6 +109,7 @@ static uint64_t recycled_asids[ASID_WORDS], recycled_words[ASID_GROUPS];
 static uint32_t recycled_groups;
 static unsigned next_asid = AARCH64_SHARED_ASID + 1, asid_limit;
 static unsigned tlbi_range_available;
+static unsigned gcs_available;
 
 static unsigned local_asid_limit(void)
 {
@@ -134,6 +140,8 @@ static void enable_permission_indirection(void)
     const uint64_t user =
         PIE_PERMISSIONS(PIE_USER_CODE, PIE_READ_EXECUTE) |
         PIE_PERMISSIONS(PIE_USER_WRITABLE_CODE, PIE_READ_WRITE_EXECUTE) |
+        PIE_PERMISSIONS(PIE_USER_GCS_COW, PIE_READ) |
+        PIE_PERMISSIONS(PIE_USER_GCS, PIE_GUARDED) |
         PIE_PERMISSIONS(PIE_USER_RODATA, PIE_READ) |
         PIE_PERMISSIONS(PIE_USER_DATA, PIE_READ_WRITE);
     const uint64_t kernel =
@@ -151,6 +159,21 @@ static void enable_permission_indirection(void)
                      :: "r"(user), "r"(kernel), "r"((uint64_t)TCR2_PIE) : "memory");
 }
 
+static int reset_user_gcs(void)
+{
+    uint64_t pfr1;
+    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1));
+    if (!((pfr1 >> 44) & 15U)) return 0;
+    aarch64_gcs_set_user_pointer(0);
+    aarch64_gcs_set_user_mode(AARCH64_GCSCRE0_NTR);
+    return 1;
+}
+
+int aarch64_mmu_gcs_available(void)
+{
+    return __atomic_load_n(&gcs_available, __ATOMIC_RELAXED);
+}
+
 static uint64_t mte_kernel_control(uint64_t sctlr)
 {
     /* The direct map supplies tag storage with checking disabled. User tag
@@ -164,6 +187,7 @@ void aarch64_mmu_check_secondary(void)
     if (writable_permission_index) {
         if (!local_permission_indirection_available()) __builtin_trap();
         enable_permission_indirection();
+        if (!reset_user_gcs()) __atomic_store_n(&gcs_available, 0, __ATOMIC_RELAXED);
     }
     if (aarch64_mte_storage_active() != aarch64_cpu_has_mte_storage()) __builtin_trap();
     if (aarch64_mte_storage_active()) {
@@ -378,7 +402,10 @@ int aarch64_boot_mmu_enable(struct physical_page_allocator *allocator,
     __asm__ volatile("dsb ishst\n\tmsr ttbr1_el1, %0\n\tmsr ttbr0_el1, %1\n\tisb\n\t"
                      "tlbi vmalle1\n\tdsb ish\n\tisb"
                      :: "r"(root), "r"(empty_user_root) : "memory");
-    if (writable_permission_index) enable_permission_indirection();
+    if (writable_permission_index) {
+        enable_permission_indirection();
+        gcs_available = reset_user_gcs();
+    }
     uint64_t control;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
     /* Kernel writable mappings have PXN. User execute access comes from
@@ -736,6 +763,9 @@ static void clean_code_lines(const void *alias, size_t size, uint64_t ctr)
 static int valid_user_permissions(uint32_t permissions)
 {
     if (!permissions) return 1;
+    if (permissions & ARCH_MMU_GCS)
+        return !(permissions & ~(ARCH_MMU_GCS | ARCH_MMU_USER | ARCH_MMU_READ)) &&
+            aarch64_mmu_gcs_available();
     const uint32_t accesses = ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE;
     return (permissions & (accesses | ARCH_MMU_MTE)) &&
         !(permissions & ~(accesses | ARCH_MMU_USER | ARCH_MMU_BTI | ARCH_MMU_MTE)) &&
@@ -764,12 +794,31 @@ static int middle_has_block(uint64_t entry)
     return (entry & PTE_TABLE_PAGE) == PTE_BLOCK || (entry & PTE_PROT_NONE);
 }
 
+static int leaf_guarded(uint64_t entry)
+{
+    /* An ordinary user leaf always sets PXN. A control-stack leaf uses a
+     * separate permission index and retains its type through PROT_NONE. */
+    return (entry & (PTE_GCS | PTE_PXN)) == PTE_GCS;
+}
+
+static int same_leaf_type(uint64_t previous, uint32_t permissions)
+{
+    return !permissions || !!(permissions & ARCH_MMU_GCS) == leaf_guarded(previous);
+}
+
 static uint64_t user_leaf(uint64_t physical, uint32_t permissions, int flags, uint32_t order)
 {
     uint64_t entry = physical;
     uint64_t memory_type = permissions & ARCH_MMU_MTE ? PTE_NORMAL_TAGGED : PTE_NORMAL;
     if (flags & KERNEL_MM_LEAF_COW) entry |= PTE_COW;
     if (flags & KERNEL_MM_LEAF_FILE) entry |= PTE_FILE;
+    if (permissions & ARCH_MMU_GCS) {
+        entry |= PTE_GCS;
+        if (!(permissions & ARCH_MMU_READ)) return entry | PTE_PROT_NONE;
+        uint64_t permission = flags & KERNEL_MM_LEAF_COW ? PTE_READ_ONLY : PTE_DBM;
+        return entry | PTE_NORMAL | PTE_INNER_SHAREABLE | PTE_ACCESSED | PTE_NOT_GLOBAL |
+            permission | (order ? PTE_BLOCK : PTE_TABLE_PAGE);
+    }
     if (!(permissions & (ARCH_MMU_READ | ARCH_MMU_WRITE | ARCH_MMU_EXECUTE)))
         return entry | PTE_PROT_NONE | (memory_type == PTE_NORMAL_TAGGED ? memory_type : 0);
     uint64_t attributes = memory_type | PTE_USER | PTE_INNER_SHAREABLE | PTE_ACCESSED |
@@ -786,10 +835,19 @@ static int leaf_tagged(uint64_t entry)
     return (entry & PTE_ATTR_INDEX_MASK) == PTE_NORMAL_TAGGED;
 }
 
+static uint32_t preserve_leaf_type(uint64_t previous, uint32_t permissions)
+{
+    if (leaf_tagged(previous)) permissions |= ARCH_MMU_MTE;
+    if (leaf_guarded(previous)) permissions |= ARCH_MMU_GCS;
+    return permissions;
+}
+
 static uint32_t leaf_permissions(uint64_t entry)
 {
     if (!(entry & PTE_VALID)) return 0;
     uint32_t permissions = ARCH_MMU_USER | ARCH_MMU_READ;
+    /* Every present ordinary user leaf has PXN set. */
+    if (!(entry & PTE_PXN)) return permissions | ARCH_MMU_GCS;
     if (!(entry & PTE_READ_ONLY)) permissions |= ARCH_MMU_WRITE;
     if (!(entry & PTE_UXN)) permissions |= ARCH_MMU_EXECUTE;
     if (entry & PTE_GP) permissions |= ARCH_MMU_BTI;
@@ -1213,7 +1271,7 @@ enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *sp
 
 static uint64_t cow_descriptor(uint64_t entry)
 {
-    /* Changing AP alone preserves the output address and memory attributes. */
+    /* Only permissions change, including the indirect permission index. */
     return (entry & PTE_VALID) ? (entry & ~PTE_DBM) | PTE_COW | PTE_READ_ONLY : entry | PTE_COW;
 }
 
@@ -1259,7 +1317,7 @@ static int protect_user_leaf(struct arch_mmu_user_space *space, uint64_t *slot,
                             uint32_t permissions, uint32_t order)
 {
     uint64_t previous = *slot;
-    if (leaf_tagged(previous)) permissions |= ARCH_MMU_MTE;
+    permissions = preserve_leaf_type(previous, permissions);
     int flags = (previous & PTE_COW ? KERNEL_MM_LEAF_COW : 0) |
                 (previous & PTE_FILE ? KERNEL_MM_LEAF_FILE : 0);
     uint64_t replacement = user_leaf(previous & PTE_ADDRESS_MASK, permissions, flags, order);
@@ -1286,6 +1344,7 @@ enum arch_mmu_status arch_mmu_user_protect_resident_page(struct arch_mmu_user_sp
     uint64_t *slot = lookup_user_leaf(space, address, NULL, NULL);
     ++space->protect_visits;
     if (!slot || !*slot) return ARCH_MMU_STATUS_NOT_MAPPED;
+    if (!same_leaf_type(*slot, permissions)) return ARCH_MMU_STATUS_INVALID;
     KERNEL_IRQ_SCOPE(irq);
     if (protect_user_leaf(space, slot, permissions, 0)) arch_mmu_sync_instructions();
     return ARCH_MMU_STATUS_OK;
@@ -1320,14 +1379,14 @@ static enum arch_mmu_status cow_slot_status(const uint64_t *slot, uint64_t cooki
 enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *space,
     uint64_t *slot, uint64_t cookie, uint32_t permissions)
 {
-    if (!user_space_live(space) || !valid_user_permissions(permissions)) return ARCH_MMU_STATUS_INVALID;
+    if (!user_space_live(space) || !valid_user_permissions(permissions) || !same_leaf_type(cookie, permissions))
+        return ARCH_MMU_STATUS_INVALID;
     enum arch_mmu_status status = cow_slot_status(slot, cookie);
     if (status) return status;
     if (cookie & PTE_FILE) return ARCH_MMU_STATUS_CONFLICT;
-    if (leaf_tagged(cookie)) permissions |= ARCH_MMU_MTE;
-    else if (permissions & ARCH_MMU_MTE)
+    if (!leaf_tagged(cookie) && (permissions & ARCH_MMU_MTE))
         aarch64_physical_prepare_mte_tags(space->allocator, cookie & PTE_ADDRESS_MASK, 0);
-    uint64_t replacement = user_leaf(cookie & PTE_ADDRESS_MASK, permissions, 0, 0);
+    uint64_t replacement = user_leaf(cookie & PTE_ADDRESS_MASK, preserve_leaf_type(cookie, permissions), 0, 0);
     if (leaf_executable(replacement) && !leaf_executable(cookie))
         aarch64_user_sync_code(aarch64_direct_pointer(cookie & PTE_ADDRESS_MASK), BOAROS_PAGE_SIZE);
     __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
@@ -1339,7 +1398,7 @@ static void replace_cow_slot(struct arch_mmu_user_space *space, uint64_t address
     uint64_t *slot, uint64_t cookie, uint64_t replacement, uint32_t permissions,
     uint32_t order, struct kernel_mm_retirement *retired)
 {
-    if (leaf_tagged(cookie)) permissions |= ARCH_MMU_MTE;
+    permissions = preserve_leaf_type(cookie, permissions);
     if (aarch64_mte_storage_active()) {
         int copied = aarch64_physical_copy_mte_tags(space->allocator, replacement, cookie & PTE_ADDRESS_MASK, order);
         if (!copied && (permissions & ARCH_MMU_MTE))
@@ -1357,7 +1416,8 @@ enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_
     if (status) return status;
     if (!retired || retired->count >= KERNEL_MM_RETIRE_CAPACITY || (address & BOAROS_PAGE_MASK) ||
         (replacement & ~PTE_ADDRESS_MASK) || replacement == (cookie & PTE_ADDRESS_MASK) ||
-        !valid_user_permissions(permissions)) return ARCH_MMU_STATUS_INVALID;
+        !valid_user_permissions(permissions) || !same_leaf_type(cookie, permissions))
+        return ARCH_MMU_STATUS_INVALID;
     status = cow_slot_status(slot, cookie);
     if (status) return status;
     replace_cow_slot(space, address, slot, cookie, replacement, permissions, 0, retired);
@@ -1371,7 +1431,7 @@ enum arch_mmu_status arch_mmu_user_cow_commit_order(struct arch_mmu_user_space *
     enum arch_mmu_status status = user_address_status(space, address);
     if (status) return status;
     if (!retired || !supported_user_order(order) || (address & (user_leaf_size(order) - 1)) ||
-        !valid_user_permissions(permissions))
+        !valid_user_permissions(permissions) || !same_leaf_type(cookie, permissions))
         return ARCH_MMU_STATUS_INVALID;
     uint32_t found;
     uint64_t *slot = lookup_user_leaf(space, address, NULL, &found);
@@ -1384,10 +1444,10 @@ enum arch_mmu_status arch_mmu_user_cow_commit_order(struct arch_mmu_user_space *
         if (physical_page_reference_count(space->allocator, physical, &references))
             return ARCH_MMU_STATUS_STATE;
         if (references != 1 || (cookie & PTE_FILE)) return ARCH_MMU_STATUS_CONFLICT;
-        if (leaf_tagged(cookie)) permissions |= ARCH_MMU_MTE;
-        else if (permissions & ARCH_MMU_MTE)
+        if (!leaf_tagged(cookie) && (permissions & ARCH_MMU_MTE))
             aarch64_physical_prepare_mte_tags(space->allocator, physical, order);
-        replace_user_leaf(space, address, slot, user_leaf(physical, permissions, 0, order), order);
+        uint64_t entry = user_leaf(physical, preserve_leaf_type(cookie, permissions), 0, order);
+        replace_user_leaf(space, address, slot, entry, order);
         return ARCH_MMU_STATUS_OK;
     }
     if (replacement == physical || (replacement & ~PTE_ADDRESS_MASK) ||
@@ -1409,9 +1469,7 @@ enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *space,
 uint64_t arch_mmu_user_thp_base_entry(uint64_t physical, const struct kernel_mm_leaf *leaf)
 {
     int flags = (leaf->cow ? KERNEL_MM_LEAF_COW : 0) | (leaf->file_backed ? KERNEL_MM_LEAF_FILE : 0);
-    uint32_t permissions = leaf->permissions;
-    if (leaf_tagged(leaf->cookie)) permissions |= ARCH_MMU_MTE;
-    return user_leaf(physical, permissions, flags, 0);
+    return user_leaf(physical, preserve_leaf_type(leaf->cookie, leaf->permissions), flags, 0);
 }
 
 void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *space,
@@ -1501,7 +1559,8 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *spa
     if (order) {
         if (address < start || *cursor > end) return ARCH_MMU_STATUS_INVALID;
         uint32_t access = permissions(context, address);
-        if (!valid_user_permissions(access)) return ARCH_MMU_STATUS_INVALID;
+        if (!valid_user_permissions(access) || !same_leaf_type(*slot, access))
+            return ARCH_MMU_STATUS_INVALID;
         ++space->protect_visits;
         if (protect_user_leaf(space, slot, access, order)) arch_mmu_sync_instructions();
         return ARCH_MMU_STATUS_OK;
@@ -1513,7 +1572,7 @@ enum arch_mmu_status arch_mmu_user_protect_batch(struct arch_mmu_user_space *spa
         ++space->protect_visits;
         if (!*slot) continue;
         uint32_t access = permissions(context, address);
-        if (!valid_user_permissions(access)) {
+        if (!valid_user_permissions(access) || !same_leaf_type(*slot, access)) {
             status = ARCH_MMU_STATUS_INVALID;
             break;
         }

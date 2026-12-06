@@ -45,7 +45,7 @@ endif
 ifeq ($(AARCH64_USER_TEST),1)
 AARCH64_CPPFLAGS += -DBOAROS_AARCH64_USER_TEST=1
 AARCH64_OBJECTS += $(addprefix $(AARCH64_BUILD)/,tests/aarch64/user.o tests/aarch64/user_blob.o \
-    tests/aarch64/mte_pages.o kernel/elf64.o kernel/read_source.o)
+    tests/aarch64/mte_pages.o tests/aarch64/gcs_pages.o kernel/elf64.o kernel/read_source.o)
 
 $(AARCH64_BUILD)/user.elf: tests/aarch64/user_program.S tests/aarch64/user_program.ld arch/aarch64/build.mk
 	@mkdir -p $(@D)

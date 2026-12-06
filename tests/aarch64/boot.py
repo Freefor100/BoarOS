@@ -11,7 +11,8 @@ import subprocess
 import time
 
 
-def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu, mte, kernel_pauth, pie):
+def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_version, cpu,
+         mte, kernel_pauth, pie, gcs_pages):
     machine = f"virt,gic-version={gic_version}"
     if entry_level == 2:
         machine += ",virtualization=on"
@@ -74,6 +75,8 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_versi
         raise SystemExit(f"AArch64 EL{entry_level} kernel return signing checks missing. See {log}")
     if pie and b"AArch64 stage-1 indirect permissions checked\r\n" not in output:
         raise SystemExit(f"AArch64 EL{entry_level} indirect permission checks missing. See {log}")
+    if gcs_pages and b"AArch64 guarded control-stack pages, COW and return checks passed\r\n" not in output:
+        raise SystemExit(f"AArch64 EL{entry_level} guarded control-stack checks missing. See {log}")
     frequency, pages = (int(value, 16) for value in stats.groups())
     if not frequency or not memory * 128 < pages < memory * 256:
         raise SystemExit(f"AArch64 boot memory accounting failed. See {log}")
@@ -84,6 +87,8 @@ def boot(qemu, image, memory, entry_level, log, user, scheduler, disk, gic_versi
         checks += ", hardware allocation tags and ownership"
     if pie:
         checks += ", stage-1 indirect permissions"
+    if gcs_pages:
+        checks += ", guarded control-stack pages and hardware return checks"
     if scheduler:
         checks += ", timed wakeup and user preemption"
     if kernel_pauth:
@@ -116,6 +121,7 @@ def main():
     parser.add_argument("--cpu", default="cortex-a57")
     parser.add_argument("--mte", action="store_true", help="enable and verify the allocation-tag backend")
     parser.add_argument("--pie", action="store_true", help="require active stage-1 permission indirection")
+    parser.add_argument("--gcs-pages", action="store_true", help="require guarded control-stack page checks")
     parser.add_argument("--kernel-pauth", action="store_true", help="require kernel return signing checks")
     parser.add_argument("--gic-version", type=int, choices=(2, 3), default=2)
     check = parser.add_mutually_exclusive_group()
@@ -127,6 +133,8 @@ def main():
         parser.error("--mte requires --user")
     if args.pie and not args.user:
         parser.error("--pie requires --user")
+    if args.gcs_pages and not args.user:
+        parser.error("--gcs-pages requires --user")
     if args.kernel_pauth and not args.scheduler:
         parser.error("--kernel-pauth requires --scheduler")
     disk = ext4_fixture(args.kernel.parent) if args.block else None
@@ -142,7 +150,7 @@ def main():
             run_disk = args.kernel.with_name(f"ext4-el{entry_level}-{memory}M{suffix}.img")
             shutil.copyfile(disk, run_disk)
         boot(args.qemu, args.kernel, memory, entry_level, log, args.user, args.scheduler, run_disk,
-             args.gic_version, args.cpu, args.mte, args.kernel_pauth, args.pie)
+             args.gic_version, args.cpu, args.mte, args.kernel_pauth, args.pie, args.gcs_pages)
         if run_disk:
             run_disk.unlink()
 

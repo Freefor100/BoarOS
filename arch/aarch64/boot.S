@@ -103,6 +103,10 @@
     tst     x2, #15                 // TCRX
     orr     x5, x3, #(1 << 14)      // TCR2En: make TCR2_EL1 accessible
     csel    x3, x5, x3, ne
+    mrs     x2, id_aa64pfr1_el1
+    tst     x2, #(15 << 44)         // GCS
+    orr     x5, x3, #(1 << 22)      // GCSEn: allow control stacks below EL2
+    csel    x3, x5, x3, ne
     msr     S3_4_C1_C2_2, x3
     isb
 .Lno_hcrx_el2\@:
@@ -112,11 +116,17 @@
     mrs     x2, id_aa64mmfr0_el1
     ubfx    x2, x2, #56, #4         // FGT
     cbz     x2, .Lpie_fgt_done\@
+    mov     x5, #(3 << 57)          // Permit access to PIR_EL1 and PIRE0_EL1
+    mrs     x2, id_aa64pfr1_el1
+    tst     x2, #(15 << 44)         // GCS
+    b.eq    .Lwrite_pie_fgt\@
+    orr     x5, x5, #(3 << 52)      // Permit access to GCS registers
+.Lwrite_pie_fgt\@:
     mrs     x2, S3_4_C1_C1_4        // HFGRTR_EL2
-    orr     x2, x2, #(3 << 57)      // Permit reads of PIR_EL1 and PIRE0_EL1
+    orr     x2, x2, x5
     msr     S3_4_C1_C1_4, x2
     mrs     x2, S3_4_C1_C1_5        // HFGWTR_EL2
-    orr     x2, x2, #(3 << 57)      // Permit writes of PIR_EL1 and PIRE0_EL1
+    orr     x2, x2, x5
     msr     S3_4_C1_C1_5, x2
 .Lpie_fgt_done\@:
     ubfx    x1, x1, #24, #4         // GIC CPU interface system registers
