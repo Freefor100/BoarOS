@@ -69,6 +69,107 @@ static void setup(void)
     struct sigaction action={.sa_handler=fault};sigemptyset(&action.sa_mask);
     CHECK(!sigaction(SIGSEGV,&action,0) && !sigaction(SIGBUS,&action,0));
 }
+
+#if defined(__aarch64__)
+struct shared_mapping_check {
+    volatile unsigned char *page;
+    uint64_t phase, ready, done;
+};
+
+struct shared_mapping_reader {
+    struct shared_mapping_check *check;
+    unsigned cpu;
+};
+
+static void expect_mapping_fault(volatile unsigned char *address, int write)
+{
+    fault_expected = SIGSEGV;
+    if (!sigsetjmp(fault_return, 1)) {
+        if (write) *address = 0xcc;
+        else (void)*address;
+        CHECK(0);
+    }
+    fault_expected = 0;
+}
+
+static void *shared_mapping_reader(void *opaque)
+{
+    struct shared_mapping_reader *reader = opaque;
+    struct shared_mapping_check *check = reader->check;
+    unsigned cpu = reader->cpu;
+    uint64_t mask = UINT64_C(1) << cpu;
+    CHECK(!syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask));
+    CHECK(sched_getcpu() == (int)cpu);
+    volatile unsigned char *address = check->page + cpu * 64;
+    __atomic_fetch_or(&check->ready, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 1);
+    *address = (unsigned char)cpu;
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 2);
+    CHECK(*address == cpu);
+    expect_mapping_fault(address, 1);
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 3);
+    CHECK(check->page[0] == 0x5a);
+    *address = (unsigned char)(cpu + 32);
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 4);
+    expect_mapping_fault(address, 0);
+    /* Leave several timer periods in userspace on each pinned CPU. The
+     * mapping handshakes can all finish before a timer IRQ reaches EL0. */
+    uint64_t until = now() + UINT64_C(50000000);
+    while (now() < until) {
+        for (unsigned i = 0; i < 512; ++i) __asm__ volatile("" ::: "memory");
+    }
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void check_shared_mapping_on_all_cpus(void)
+{
+    if (__builtin_popcountll(online) < 4) return;
+    uint64_t remotes = online & ~UINT64_C(1);
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED);
+    struct shared_mapping_check check = {.page = page};
+    struct shared_mapping_reader readers[64];
+    pthread_t threads[64];
+    for (uint64_t cpus = remotes; cpus; cpus &= cpus - 1) {
+        unsigned cpu = __builtin_ctzll(cpus);
+        readers[cpu] = (struct shared_mapping_reader){&check, cpu};
+        CHECK(!pthread_create(&threads[cpu], NULL, shared_mapping_reader, &readers[cpu]));
+    }
+    wait_value(&check.ready, remotes);
+    composition_store(&check.phase, 1);
+    check.page[0] = 0x41;
+    wait_value(&check.done, remotes);
+    CHECK(!mprotect(page, 4096, PROT_READ));
+    composition_store(&check.done, 0);
+    composition_store(&check.phase, 2);
+    wait_value(&check.done, remotes);
+    CHECK(mmap(page, 4096, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == page);
+    check.page[0] = 0x5a;
+    composition_store(&check.done, 0);
+    composition_store(&check.phase, 3);
+    wait_value(&check.done, remotes);
+    for (uint64_t cpus = remotes; cpus; cpus &= cpus - 1) {
+        unsigned cpu = __builtin_ctzll(cpus);
+        CHECK(check.page[cpu * 64] == cpu + 32);
+    }
+    CHECK(!munmap(page, 4096));
+    composition_store(&check.done, 0);
+    composition_store(&check.phase, 4);
+    wait_value(&check.done, remotes);
+    for (uint64_t cpus = remotes; cpus; cpus &= cpus - 1)
+        CHECK(!pthread_join(threads[__builtin_ctzll(cpus)], NULL));
+    printf("AArch64 composition shared mapping CPUs=0x%llx\n", (unsigned long long)online);
+}
+#endif
+
 struct mapping_test { unsigned char *anonymous,*file;uint64_t phase,ack,ready; };
 static void *remote_mapping(void *opaque)
 {
@@ -661,6 +762,9 @@ int main(int argc,char **argv)
         _exit(57);
     }
     setup();
+#if defined(__aarch64__)
+    check_shared_mapping_on_all_cpus();
+#endif
     if (!access("/cpu-clock-scene",F_OK)) cpu_clock_processes();
     else if (!access("/wait-scene",F_OK)) wait_processes();
     else if (!access("/sqlite-scene",F_OK)) sqlite();

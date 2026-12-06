@@ -2197,7 +2197,7 @@ $(AARCH64_COMPOSITION)/sqlite3-static $(AARCH64_COMPOSITION)/sqlite3-dynamic: $(
 
 .PHONY: prepare-aarch64-composition-kernel test-user-smp-composition-aarch64
 prepare-aarch64-composition-kernel:
-	$(MAKE) AARCH64_CPUS=2 AARCH64_USER_SMP=1 AARCH64_BUILD=$(AARCH64_COMPOSITION)/kernel \
+	$(MAKE) AARCH64_CPUS=8 AARCH64_USER_SMP=1 AARCH64_BUILD=$(AARCH64_COMPOSITION)/kernel \
 	    INIT_CONFIG=tests/smp/composition-init.json kernel-aarch64
 
 test-user-smp-composition-aarch64: $(addprefix $(AARCH64_COMPOSITION)/,$(AARCH64_COMPOSITION_PROGRAMS)) \

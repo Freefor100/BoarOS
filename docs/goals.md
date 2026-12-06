@@ -155,7 +155,7 @@ VirtIO 网卡和随机数设备使用与块设备相同的槽位发现和中断�
 
 `make test-aarch64-user-smp` 在 2、4、8 核各运行 13 个共用静态用户态用例，覆盖处理器亲和性、线程局部存储（Thread-Local Storage，TLS）、嵌套信号、共享地址空间的权限撤销和文件截断、并发 `fork` 与 `exec` 及实时调度。验收还核对每个处理器的实际用户态陷入、返回、中断和系统调用记录。独立用例让次级核执行同一地址上改写后的指令，并核对启动核发出的远端同步请求。
 
-`make test-user-smp-composition-aarch64` 将同一组用户程序和初始磁盘分别交给 BoarOS 与固定版本的 Linux。1 核和 2 核各覆盖 512 MiB 的 EL1 启动及 1 GiB 的 EL2 启动。程序核对匿名页和文件页的并发缺页、跨核撤销映射、文件读写、等待子进程和进程处理器时钟。管道等待取消、`futex` 唤醒和线程组退出各运行 1、8、32 个等待线程。等待用例从 `/proc/<进程号>/task/<线程号>/stat` 确认目标线程已进入睡眠。SQLite 的回滚日志和写前日志（Write-Ahead Logging，WAL）用例在另一线程持续运行时提交事务，再重启检查磁盘内容。验收还核对每个 BoarOS 处理器的真实用户态执行、两种内核的正常关机和每次关机后文件系统的一致性。
+`make test-user-smp-composition-aarch64` 将同一组用户程序和初始磁盘分别交给 BoarOS 与固定版本的 Linux。1、2、4、8 核各覆盖 512 MiB 的 EL1 启动及 1 GiB 的 EL2 启动。程序核对匿名页和文件页的并发缺页、跨核撤销映射、文件读写、等待子进程和进程处理器时钟。在 4、8 核配置下，绑核线程在同一地址空间并发访问共享映射，在另一核降权、换入新页及解除映射后，分别检查写权限异常、读到新页的内容和访问故障。管道等待取消、`futex` 唤醒和线程组退出各运行 1、8、32 个等待线程。等待用例从 `/proc/<进程号>/task/<线程号>/stat` 确认目标线程已进入睡眠。SQLite 的回滚日志和写前日志（Write-Ahead Logging，WAL）用例在另一线程持续运行时提交事务，再重启检查磁盘内容。验收还核对每个 BoarOS 处理器的真实用户态执行、两种内核的正常关机和每次关机后文件系统的一致性。
 
 `make test-aarch64-dynamic` 用仓库固定的 musl 1.2.5 和交叉工具链配套的 glibc 分别运行 14 个共用用例。位置无关可执行文件（Position-Independent Executable，PIE）覆盖 2、4、8 核，固定装载地址的 `ET_EXEC` 覆盖双核。测试先核对解释器路径，再检查 `dlopen` 装入的共享库是否为不同线程保留独立的 TLS 初值、修改结果和地址。用 `AARCH64_CPU=max AARCH64_GIC_VERSION=3` 可在公布 SME 的配置下运行这组用例。`make test-aarch64-dynamic-busybox` 在 EL1 和 EL2 下使用 Alpine 发布的 AArch64 动态 BusyBox 启动根盘，验证串口命令、`/proc`、根盘持久化和关机。
 

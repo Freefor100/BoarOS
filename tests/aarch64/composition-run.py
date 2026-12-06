@@ -47,6 +47,10 @@ def run_profile(args, output, kernels, scene, cpus, memory):
                                  rtc=None, minimum_rtc_irqs=0, cpu=args.cpu, gic_version=args.gic_version,
                                  init='/composition-supervisor', timeout=90)
                 cases = validate_functional(text, sqlite, scene == 'wait', scene == 'cpu-clock')
+                if cpus > 2:
+                    marker = f'AArch64 composition shared mapping CPUs=0x{(1 << cpus) - 1:x}'
+                    if text.splitlines().count(marker) != 1:
+                        raise RuntimeError('shared mapping checks did not run on every CPU')
                 if sqlite:
                     validate_sqlite(text, scene, phase)
                 if linux:
@@ -74,7 +78,7 @@ def main():
     parser.add_argument('--cpu', default='cortex-a57')
     parser.add_argument('--gic-version', type=int, choices=(2, 3), default=2)
     parser.add_argument('--memory', choices=('512M', '1G'), action='append')
-    parser.add_argument('--cpus', type=int, choices=(1, 2), action='append')
+    parser.add_argument('--cpus', type=int, choices=(1, 2, 4, 8), action='append')
     parser.add_argument('--scene', choices=SCENES, action='append')
     args = parser.parse_args()
 
@@ -89,7 +93,7 @@ def main():
     try:
         for scene in args.scene or SCENES:
             for memory in args.memory or ('512M', '1G'):
-                for cpus in args.cpus or (1, 2):
+                for cpus in args.cpus or (1, 2, 4, 8):
                     report['runs'].extend(run_profile(args, output, kernels, scene, cpus, memory))
         report['status'] = 'passed'
     except (OSError, RuntimeError, ValueError) as error:
