@@ -1315,7 +1315,7 @@ static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint3
 
 #define TRACE_RUN_BATCH 8U /* Raw links have a separate registration path. */
 
-#if !defined(__riscv) && !defined(__loongarch__)
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 int kernel_bpf_trace_active(void)
 {
     return __atomic_load_n(&kernel_bpf_trace_mask,__ATOMIC_ACQUIRE)&

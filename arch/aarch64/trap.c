@@ -12,6 +12,7 @@
 #include <kernel/ptrace.h>
 #include <kernel/rseq.h>
 #include <kernel/signal.h>
+#include <kernel/syscall_fast.h>
 #include <kernel/task_state.h>
 #include <kernel/tick.h>
 #include <kernel/time.h>
@@ -49,7 +50,21 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
 #if BOAROS_USER_SMP
     kernel_cpu_current()->syscall_dispatches++;
 #endif
-    if (task->ptrace && !kernel_ptrace_syscall_enter(task, frame)) return;
+    struct kernel_ptrace_state *tracer = __atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(tracer != NULL, 0) && !kernel_ptrace_syscall_enter(task, frame))
+        return;
+#if !BOAROS_COST_DIAGNOSTICS
+    uint64_t number = (uint32_t)frame->user.x[8];
+    kernel_pid_t pid;
+    if (aarch64_user_syscall_frame_valid(&frame->user) &&
+        kernel_syscall_try_unobserved_identity(task, tracer != NULL, number, &pid)) {
+        kernel_bpf_trace_exit(task, number, pid, frame->user.x[0]);
+        frame->user.x[0] = (uint64_t)pid;
+        if (__builtin_expect(task->ptrace != NULL, 0))
+            kernel_ptrace_syscall_exit(task, frame, number);
+        return;
+    }
+#endif
     struct kernel_syscall_request request;
     struct kernel_syscall_result result;
     if (!aarch64_user_syscall_request(&frame->user, &request) ||

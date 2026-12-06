@@ -13,6 +13,7 @@
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/syscall.h>
+#include <kernel/syscall_fast.h>
 #include <kernel/bpf.h>
 #include <kernel/errno.h>
 #include <kernel/signal.h>
@@ -64,15 +65,8 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
             return;
 #if !BOAROS_COST_DIAGNOSTICS
         uint64_t number = frame->regs[11];
-        int identity = (number == LINUX_SYSCALL_GETPID) | (number == LINUX_SYSCALL_GETTID);
-        /* Use the full request path when an observer can alter or inspect it. */
-        if (__builtin_expect(identity, 0) && !tracer &&
-            !__atomic_load_n(&caller->seccomp_mode, __ATOMIC_RELAXED) &&
-            !kernel_bpf_trace_active()) {
-            kernel_pid_t pid;
-            enum kernel_task_status status = number == LINUX_SYSCALL_GETPID
-                ? kernel_task_user_tgid(caller, &pid) : kernel_task_user_tid(caller, &pid);
-            if (status != KERNEL_TASK_STATUS_OK) la_virt_fatal("syscall identity");
+        kernel_pid_t pid;
+        if (kernel_syscall_try_unobserved_identity(caller, tracer != NULL, number, &pid)) {
             kernel_bpf_trace_exit(caller, number, pid, frame->regs[4]);
             frame->regs[4] = (uint64_t)pid;
             frame->era += 4;

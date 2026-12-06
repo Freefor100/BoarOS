@@ -98,6 +98,11 @@ static inline void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,in
 #else
 #if defined(__aarch64__)
 extern uint32_t kernel_bpf_trace_mask;
+static inline int kernel_bpf_trace_active(void)
+{
+    return (__atomic_load_n(&kernel_bpf_trace_mask, __ATOMIC_RELAXED) &
+            ((1U << KERNEL_TRACE_SYS_ENTER) | (1U << KERNEL_TRACE_SYS_EXIT))) != 0;
+}
 void kernel_bpf_trace_enter_slow(struct kernel_task *, uint64_t nr, const uint64_t arguments[6]);
 void kernel_bpf_trace_exit_slow(struct kernel_task *, uint64_t nr, int64_t result, uint64_t original);
 static inline void kernel_bpf_trace_enter(struct kernel_task *task, uint64_t nr,
@@ -118,8 +123,8 @@ static inline void kernel_bpf_trace_exit(struct kernel_task *task, uint64_t nr,
 void kernel_bpf_trace_enter(struct kernel_task *, uint64_t nr,
     const uint64_t arguments[6]);
 void kernel_bpf_trace_exit(struct kernel_task *, uint64_t nr, int64_t result,uint64_t original);
-#endif
 int kernel_bpf_trace_active(void);
+#endif
 static inline uint32_t kernel_bpf_events_active(uint32_t mask){(void)mask;return 0;}
 static inline int kernel_bpf_event_active(unsigned id){(void)id;return 0;}
 static inline void kernel_bpf_trace_capture(unsigned id,void *record){(void)id;(void)record;}
