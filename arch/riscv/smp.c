@@ -1,5 +1,6 @@
 #include <arch/riscv/vector.h>
 #include <arch/riscv/smp.h>
+#include <arch/riscv/plic.h>
 #if BOAROS_MAX_CPUS > 1
 #include <arch/riscv/direct_map.h>
 #include <arch/riscv/sbi.h>
@@ -236,6 +237,7 @@ void riscv_smp_secondary_high(void)
     if (riscv_sv39_switch_satp(state->launch.final)) riscv_smp_fail("secondary-satp", -1);
     kernel_cpu_secondary_attach(cpu, (uintptr_t)state->stack,
                                (uintptr_t)state->stack + sizeof(state->stack));
+    riscv_imsic_cpu_enable();
     riscv_hwprobe_initialize(cpu->logical_id, hart_features[cpu->logical_id], common_features, timebase);
     riscv_sv39_asid_init(cpu->logical_id);
     riscv_hwprobe_measure_scalar(cpu->logical_id, hwprobe_allocator, timebase);

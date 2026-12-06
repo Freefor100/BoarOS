@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CpuInfo(C.Structure):
-    _fields_ = [("hart_ids", C.c_uint64 * 8), ("count", C.c_uint32), ("features", C.c_uint32)]
+    _fields_ = [("hart_ids", C.c_uint64 * 8), ("hart_features", C.c_uint32 * 8),
+                ("count", C.c_uint32), ("features", C.c_uint32)]
 
 
 def blob(cpus, cells=1, parent_status=None, extensions=None, isa=None, zero_blocks=None):
@@ -91,24 +92,25 @@ def main():
             return status, out
 
         cpu = lambda hart: (hart, None, None, False)
+        svvptc, vector, fp_and_compressed, compressed = 1, 2, 8 | 16, 16
         feature=b"i\0svvptc\0"
         status, out=run([cpu(0),cpu(1)],extensions={0:feature,1:feature})
         assert status==0 and out.features==1, "Svvptc on every enabled hart must be published"
         assert run([cpu(0),cpu(1)],extensions={0:feature})[1].features==0
         assert run([cpu(0),(1,b"disabled\0",None,False)],extensions={0:feature})[1].features==1
-        assert run([cpu(0)],isa={0:b"rv64imac_svvptc\0"})[1].features==1
-        assert run([cpu(0)],isa={0:b"rv64imac_svvptc1p0\0"})[1].features==1
-        assert run([cpu(0)],isa={0:b"rv64imac_svvptc1\0"})[1].features==1
-        assert run([cpu(0)],isa={0:b"rv64imacsvvptc\0"})[1].features==1
-        assert run([cpu(0)],isa={0:b"rv64i2p1m2p0ac_svvptc1p0\0"})[1].features==1
-        assert run([cpu(0)],isa={0:b"rv64imac_svvptcbogus\0"})[1].features==0
-        assert run([cpu(0)],isa={0:b"rv64imac_xsvvptc\0"})[1].features==0
+        assert run([cpu(0)],isa={0:b"rv64imac_svvptc\0"})[1].features==(svvptc | compressed)
+        assert run([cpu(0)],isa={0:b"rv64imac_svvptc1p0\0"})[1].features==(svvptc | compressed)
+        assert run([cpu(0)],isa={0:b"rv64imac_svvptc1\0"})[1].features==(svvptc | compressed)
+        assert run([cpu(0)],isa={0:b"rv64imacsvvptc\0"})[1].features==(svvptc | compressed)
+        assert run([cpu(0)],isa={0:b"rv64i2p1m2p0ac_svvptc1p0\0"})[1].features==(svvptc | compressed)
+        assert run([cpu(0)],isa={0:b"rv64imac_svvptcbogus\0"})[1].features==compressed
+        assert run([cpu(0)],isa={0:b"rv64imac_xsvvptc\0"})[1].features==compressed
         assert run([cpu(0)],extensions={0:b"i\0"},isa={0:b"rv64imac_svvptc\0"})[1].features==0
         assert run([cpu(0)],extensions={0:b"i\0svvptc"})[0]!=0
         for text in [b"rv64imafdcv\0",b"rv64i2p1m2p0a2p1f2p2d2p2cv1p0\0"]:
-            assert run([cpu(0)],isa={0:text})[1].features==2
+            assert run([cpu(0)],isa={0:text})[1].features==(vector | fp_and_compressed)
         for text in [b"rv64imafdc_xvendor\0",b"rv64imafdcv0p7\0",b"rv64imafdc_zve64d\0"]:
-            assert run([cpu(0)],isa={0:text})[1].features==0
+            assert run([cpu(0)],isa={0:text})[1].features==fp_and_compressed
         both=b"i\0v\0svvptc\0"
         assert run([cpu(0),cpu(1)],extensions={0:both,1:both})[1].features==3
         assert run([cpu(0),cpu(1)],extensions={0:both,1:feature})[1].features==1
@@ -128,8 +130,10 @@ def main():
         features.value=0x55555555
         assert boot_features(data,19,C.byref(features))!=0 and features.value==0x55555555
 
-        status, out = run([cpu(19), cpu(7), cpu(63), cpu(2)], boot=19)
+        status, out = run([cpu(19), cpu(7), cpu(63), cpu(2)], boot=19,
+                          extensions={19: feature, 7: b"i\0v\0"})
         assert status == 0 and out.count == 4 and list(out.hart_ids) == [19, 2, 7, 63, 0, 0, 0, 0]
+        assert list(out.hart_features) == [svvptc, 0, vector, 0, 0, 0, 0, 0]
         status, out = run([cpu(hart) for hart in (19, 7, 63, 2, 8, 91, 4, 5)], boot=19)
         assert status == 0 and out.count == 8 and list(out.hart_ids) == [19, 2, 4, 5, 7, 8, 63, 91]
         status, out = run([cpu(19), cpu(7)], boot=19)

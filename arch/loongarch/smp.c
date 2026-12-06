@@ -1,4 +1,5 @@
 #include <arch/loongarch/smp.h>
+#include <platform/loongarch_pci.h>
 #if BOAROS_MAX_CPUS > 1
 #include <arch/mmu.h>
 #include <arch/timer.h>
@@ -199,6 +200,7 @@ void la_smp_secondary(struct la_smp_boot *boot)
     kernel_cpu_secondary_attach(cpu,boot->stack_low,boot->stack_high);
     la_iocsr_write(0x100c,UINT32_MAX);la_iocsr_write(0x1004,UINT32_MAX);
     uint64_t ipi=1U<<12;__asm__ volatile("csrxchg %0,%1,4":"+r"(ipi):"r"(ipi):"memory");
+    la_virt_msi_cpu_enable();
     if(la_timer_start(frequency,KERNEL_TICKS_PER_SECOND)!=ARCH_TIMER_STATUS_OK)failure("AP timer",cpu->hardware_id);
 #if BOAROS_LA_SMP_TEST == 2
     if(logical==topology.count-1)for(;;)arch_cpu_wait();

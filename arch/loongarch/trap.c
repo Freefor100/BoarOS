@@ -152,8 +152,9 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
         la_smp_handle_ipi();
     }
 #endif
-    int external_handled=!code && (pending&4);
-    if(external_handled) la_virt_irq_dispatch();
+    int external_handled=!code && (pending&12);
+    if (!code && (pending&4)) la_virt_irq_dispatch();
+    if (!code && (pending&8)) la_virt_msi_dispatch();
     if (!code && (pending&(UINT64_C(1)<<11))) {
         kernel_cpu_interrupt_handled();
         uint64_t elapsed;

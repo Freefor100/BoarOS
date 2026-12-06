@@ -21,7 +21,7 @@ parser.add_argument('--qemu')
 parser.add_argument('--pci-root', action='store_true', help='use AArch64 VirtIO PCI for the root disk')
 parser.add_argument('--smmuv3', action='store_true', help='require AArch64 PCI DMA through the SMMUv3')
 parser.add_argument('--gic-version', choices=(2, 3), type=int, default=2)
-parser.add_argument('--msix', action='store_true', help='require NVMe ITS interrupt delivery')
+parser.add_argument('--msix', action='store_true', help='require NVMe PCI message interrupt delivery')
 parser.add_argument('--msi-off', action='store_true', help='disable MSI and require NVMe pin interrupt delivery')
 parser.add_argument('--max-io-queues', type=int, help='limit the emulated controller I/O queue pairs')
 parser.add_argument('--msix-vectors', type=int, help='limit the emulated controller MSI-X table')
@@ -36,8 +36,10 @@ if args.pci_root and profile:
     parser.error('--pci-root is an AArch64 profile option')
 if args.smmuv3 and profile:
     parser.error('--smmuv3 is an AArch64 profile option')
-if (args.msix or args.msi_off) and (profile or args.gic_version != 3):
-    parser.error('NVMe message interrupt checks require AArch64 GICv3')
+if not profile and (args.msix or args.msi_off) and args.gic_version != 3:
+    parser.error('AArch64 NVMe message interrupt checks require GICv3')
+if args.msi_off and profile:
+    parser.error('--msi-off selects the AArch64 pin-interrupt check')
 if args.msix and args.msi_off:
     parser.error('cannot require MSI-X with message interrupts disabled')
 if args.queue_test and (not args.msix or args.fs_batch):
@@ -66,6 +68,8 @@ if args.fs_batch:
 if profile:
     command = profile.boot(qemu, args.kernel.resolve(), '512M')
     command[command.index('-smp') + 1] = str(args.cpus)
+    if args.arch == 'riscv' and args.msix:
+        command[command.index('-machine') + 1] += ',aia=aplic-imsic'
     block = profile.block('modern')
 else:
     machine = f'virt,gic-version={args.gic_version}'
@@ -127,8 +131,8 @@ if (success not in output or not root_success
         or (args.uring and 'NVME URING PASS' not in output)):
     raise RuntimeError(f'incomplete NVMe test or root cleanup: {log}')
 
-its = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.findall(
-    r'AArch64 ITS BDF (0x[0-9a-f]+) event=(\d+) CPU (\d+) interrupts=(0x[0-9a-f]+)', output)
+routes = {(int(bdf, 16), int(event)): int(cpu) for bdf, event, cpu, count in re.findall(
+    r'(?:AArch64 ITS|PCI MSI-X) BDF (0x[0-9a-f]+) event=(\d+) CPU (\d+) interrupts=(0x[0-9a-f]+)', output)
     if int(count, 16)}
 if args.msix:
     traces = trace.read_text()
@@ -138,19 +142,21 @@ if args.msix:
     created = {int(queue): int(vector) for queue, vector in re.findall(r'cqid=(\d+),.*vector=(\d+).*ien=1', traces)}
     if created != {i: 0 if shared else i for i in range(1, queues + 1)}:
         raise RuntimeError(f'wrong NVMe queue/vector assignment {created}: {trace}')
-    expected = {(0x18, 0): 0 if not shared or args.pci_root else 1 % args.cpus}
+    expected = {(0x18, 0): 0 if profile or not shared or args.pci_root else 1 % args.cpus}
     if args.pci_root:
         expected[0x38, 0] = 1 % args.cpus
+    if args.arch == 'loongarch':
+        expected[0x08, 0] = 0  # The VirtIO PCI root has its own vector.
     if not shared:
         data_irqs = {(0x18, i): i - 1 for i in range(1, queues + 1)}
-        if not data_irqs.keys() & its.keys():
+        if not data_irqs.keys() & routes.keys():
             raise RuntimeError(f'no NVMe I/O message interrupts: {log}')
         if args.queue_test:
             expected.update(data_irqs)
         else:
-            expected.update({route: cpu for route, cpu in data_irqs.items() if route in its})
-    if its != expected:
-        raise RuntimeError(f'expected PCI message interrupts {expected}, got {its}: {log}')
+            expected.update({route: cpu for route, cpu in data_irqs.items() if route in routes})
+    if routes != expected:
+        raise RuntimeError(f'expected PCI message interrupts {expected}, got {routes}: {log}')
     if args.queue_test:
         workers = {int(cpu) for cpu in re.findall(r'^NVME QUEUE CPU (\d+) PASS$', output, re.M)}
         activity = {int(queue) for queue in re.findall(r' sqid (\d+) opc ', traces)}
@@ -158,7 +164,7 @@ if args.msix:
             raise RuntimeError(f'missing per-CPU NVMe queue activity: {log}')
 if args.msi_off:
     pin = re.search(r'AArch64 PCI interrupts=(0x[0-9a-f]+)', output)
-    if its or not pin or not int(pin.group(1), 16):
+    if routes or not pin or not int(pin.group(1), 16):
         raise RuntimeError(f'expected NVMe pin interrupts with MSI disabled: {log}')
 
 if args.timeout_reset:

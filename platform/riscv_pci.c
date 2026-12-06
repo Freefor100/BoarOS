@@ -69,5 +69,9 @@ struct pci_host *riscv_virt_pci_host(void)
         .unregister_irq = unregister_interrupt, .memory_base = RISCV_VIRT_PCI_MEMORY_BASE,
         .memory_size = RISCV_VIRT_PCI_MEMORY_SIZE,
     };
+    if (riscv_imsic_enabled()) {
+        host.map_msi = riscv_imsic_map;
+        host.unmap_msi = riscv_imsic_unmap;
+    }
     return &host;
 }

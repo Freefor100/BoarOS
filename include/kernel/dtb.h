@@ -84,7 +84,9 @@ struct dtb_uart_info {
 };
 
 struct dtb_irq_info {
-    struct dtb_memory_range plic;
+    struct dtb_memory_range plic, aplic, imsic;
+    uint64_t imsic_harts[DTB_MAX_CPUS];
+    uint32_t imsic_count, imsic_ids;
     uint32_t context;
     uint32_t source_count;
     uint32_t route_count;

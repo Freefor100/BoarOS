@@ -1250,9 +1250,37 @@ test-aarch64-igb-zcrx: $(AARCH64_PCI)/igb-zcrx prepare-aarch64-user-smp-test
 	python3 -B tests/userland/igb-zcrx.py --arch aarch64 --cpus 2 --qemu "$(QEMU_AARCH64)" \
 	    --kernel $(AARCH64_BUILD)/user-smp-check/kernel/Image --program $<
 
+NVME_QUEUE_FLAGS := -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1
+NVME_RV_BUILD := build/riscv-user-smp4
+NVME_LA_BUILD := build/loongarch-smp4
+NVME_RV_USER_CC ?= riscv64-linux-gnu-gcc
+
+$(NVME_RV_BUILD)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(NVME_RV_USER_CC) $(NVME_QUEUE_FLAGS) $< -o $@
+
+$(NVME_LA_BUILD)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(LA_CC) -Wl,-z,max-page-size=16384 $(NVME_QUEUE_FLAGS) $< -o $@
+
+.PHONY: test-nvme-msix-riscv test-nvme-msix-loongarch
+test-nvme-msix-riscv: $(NVME_RV_BUILD)/nvme-queue-probe
+	$(MAKE) SMP_CPUS=4 USER_SMP_BUILD=$(NVME_RV_BUILD) kernel-rv-user-smp
+	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
+	    --cpus 2 --msix --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
+	    --cpus 4 --msix --queue-test --uring --program $<
+
+test-nvme-msix-loongarch: $(NVME_LA_BUILD)/nvme-queue-probe
+	$(MAKE) LA_SMP=1 LA_SMP_CPUS=4 LA_BUILD=$(NVME_LA_BUILD) kernel-la
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 2 --msix --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 4 --msix --queue-test --uring --program $<
+
 $(AARCH64_PCI)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
 	@mkdir -p $(@D)
-	$(AARCH64_CC) -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1 $< -o $@
+	$(AARCH64_CC) $(NVME_QUEUE_FLAGS) $< -o $@
 
 $(AARCH64_PCI)/nvme-reset-probe: tests/userland/nvme.c tests/build.mk
 	@mkdir -p $(@D)

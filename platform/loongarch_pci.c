@@ -3,6 +3,9 @@
 #include <arch/context.h>
 #include <arch/bus.h>
 #include <kernel/cpu.h>
+#include <kernel/irq.h>
+#include <kernel/pci_irq_route.h>
+#include <arch/loongarch/smp.h>
 
 /* Fixed QEMU v11.1 virt.h: ECAM 128 buses, low PCI memory aperture. */
 #define ECAM_BASE UINT64_C(0x20000000)
@@ -42,6 +45,8 @@ static int register_interrupt(void *context,uint32_t source,void (*handler)(void
 { (void)context;return la_virt_irq_register(source,handler,owner); }
 static void unregister_interrupt(void *context,uint32_t source,void *owner)
 { (void)context;la_virt_irq_unregister(source,owner); }
+static uint32_t map_msi(void *, uint16_t, unsigned, int, void (*)(void *), void *, uint64_t *, uint32_t *);
+static void unmap_msi(void *, uint32_t, void *);
 struct pci_host *la_virt_pci_host(void)
 {
     static struct pci_host host;
@@ -49,6 +54,7 @@ struct pci_host *la_virt_pci_host(void)
         host.read=config_read;host.write=config_write;
         host.map=map_resource;host.interrupt_source=interrupt_source;
         host.register_irq=register_interrupt;host.unregister_irq=unregister_interrupt;
+        host.map_msi=map_msi;host.unmap_msi=unmap_msi;
         host.memory_base=0x40000000;host.memory_size=0x40000000;
     }
     return &host;
@@ -59,21 +65,92 @@ static void iocsr_write(uint32_t address,uint32_t value)
 { __asm__ volatile("iocsrwr.w %0, %1"::"r"(value),"r"(address):"memory"); }
 static volatile uint32_t *pic(unsigned offset)
 { return (void *)(uintptr_t)(LA_UNCACHED_BASE+0x10000000+offset); }
-static int initialized,dispatching;
+enum {
+    MSI_FIRST = 64, MSI_ROUTES = 64, MSI_TARGETS = 4,
+    EXTIOI_IPMAP = 0x14c0, EXTIOI_ENABLE = 0x1600,
+    EXTIOI_COREISR = 0x1800, EXTIOI_ROUTE = 0x1c00,
+};
+static const uint64_t pch_msi_address = UINT64_C(0x2ff00000);
+static int initialized, dispatching[BOAROS_MAX_CPUS];
+static struct pci_irq_route msi_routes[MSI_ROUTES];
 static struct { void (*handle)(void *);void *owner; } handlers[32];
 static uint32_t irq_slots[64];
+
 int la_virt_irq_active(void)
 {
-#if BOAROS_MAX_CPUS > 1
-    /* 外设只在CPU0派发；禁止迁移期间读取CPU0独占的派发状态。 */
-    uintptr_t irq=arch_interrupt_save();
-    int active=!kernel_cpu_current()->logical_id && dispatching;
-    arch_interrupt_restore(irq);
-    return active;
-#else
-    return dispatching;
-#endif
+    KERNEL_IRQ_SCOPE(irq);
+    return dispatching[kernel_cpu_current()->logical_id];
 }
+
+void la_virt_msi_cpu_enable(void)
+{
+    uint64_t mask = 1U << 3, value = mask;
+    __asm__ volatile("csrxchg %0,%1,4" : "+r"(value) : "r"(mask) : "memory");
+}
+
+static uint32_t map_msi(void *context, uint16_t bdf, unsigned event, int target,
+    void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
+{
+    (void)context;
+    unsigned cpu = target == PCI_MSIX_CPU_AUTO ? 0 : (unsigned)target;
+    if (!initialized || cpu >= kernel_cpu_get_boot_count() || cpu >= MSI_TARGETS) return 0;
+#if BOAROS_MAX_CPUS > 1
+    struct kernel_cpu *receiver = la_smp_cpu(cpu);
+    if (!receiver) return 0;
+    uint64_t hardware = receiver->hardware_id;
+#else
+    uint64_t hardware = kernel_cpu_current()->hardware_id;
+#endif
+    if (hardware >= MSI_TARGETS) return 0;
+    /* Vectors remain bound to their original CPUs. The PCI table masks
+     * the source at teardown; the same core can acknowledge a late write. */
+    KERNEL_IRQ_SCOPE(irq);
+    for (unsigned slot = cpu; slot < MSI_ROUTES; slot += MSI_TARGETS) {
+        if (msi_routes[slot].owner) continue;
+        unsigned vector = MSI_FIRST + slot;
+        unsigned enable = EXTIOI_ENABLE + (vector / 32) * 4, bit = 1U << (vector % 32);
+        uint32_t enabled = iocsr_read(enable);
+        if (!(enabled & bit)) {
+            unsigned route = EXTIOI_ROUTE + (vector & ~3U), shift = (vector % 4) * 8;
+            uint32_t mapping = iocsr_read(route);
+            iocsr_write(route, (mapping & ~(0xffU << shift)) | (1U << (hardware + shift)));
+            iocsr_write(enable, enabled | bit);
+            arch_io_barrier();
+        }
+        pci_irq_route_publish(&msi_routes[slot], bdf, event, cpu, handler, owner);
+        *address = pch_msi_address;
+        *data = vector;
+        return vector;
+    }
+    return 0;
+}
+
+static void unmap_msi(void *context, uint32_t irq, void *owner)
+{
+    (void)context;
+    if (irq - MSI_FIRST >= MSI_ROUTES) __builtin_trap();
+    pci_irq_route_withdraw(&msi_routes[irq - MSI_FIRST], owner, la_virt_puts);
+}
+
+void la_virt_msi_dispatch(void)
+{
+    unsigned cpu = kernel_cpu_current()->logical_id;
+    if (dispatching[cpu]) __builtin_trap();
+    dispatching[cpu] = 1;
+    for (unsigned group = MSI_FIRST / 32; group < (MSI_FIRST + MSI_ROUTES) / 32; ++group) {
+        unsigned offset = EXTIOI_COREISR + group * 4;
+        uint32_t pending = iocsr_read(offset);
+        if (!pending) continue;
+        iocsr_write(offset, pending);
+        arch_io_barrier();
+        for (; pending; pending &= pending - 1) {
+            kernel_cpu_interrupt_handled();
+            pci_irq_route_dispatch(&msi_routes[group * 32 + __builtin_ctz(pending) - MSI_FIRST]);
+        }
+    }
+    dispatching[cpu] = 0;
+}
+
 int la_virt_irq_initialize(void)
 {
     if(initialized) return 0;
@@ -86,10 +163,12 @@ int la_virt_irq_initialize(void)
     misc=(misc|(UINT64_C(1)<<48))&~(UINT64_C(1)<<49);
     __asm__ volatile("iocsrwr.d %0, %1"::"r"(misc),"r"(address):"memory");
     for(unsigned i=0;i<8;i++) {iocsr_write(0x1600+i*4,0);iocsr_write(0x1800+i*4,UINT32_MAX);}
-    for(unsigned i=0;i<2;i++) iocsr_write(0x14c0+i*4,0x01010101);
+    iocsr_write(EXTIOI_IPMAP, 0x02020101); /* Legacy pins on HWI0, MSI on HWI1. */
+    iocsr_write(EXTIOI_IPMAP + 4, 0x01010101);
     for(unsigned i=0;i<64;i++) iocsr_write(0x1c00+i*4,0x01010101);
     uint64_t mask=4,value=4;
     __asm__ volatile("csrxchg %0, %1, 4":"+r"(value):"r"(mask):"memory");
+    la_virt_msi_cpu_enable();
     initialized=1;return 1;
 }
 int la_virt_irq_register(uint32_t source,void (*handle)(void *),void *owner)
@@ -128,8 +207,8 @@ void la_virt_irq_unregister(uint32_t source,void *owner)
 }
 void la_virt_irq_dispatch(void)
 {
-    if(!initialized || dispatching) la_virt_fatal("external interrupt state");
-    dispatching=1;
+    if(!initialized || kernel_cpu_current()->logical_id || dispatching[0]) la_virt_fatal("external interrupt state");
+    dispatching[0]=1;
     for(unsigned round=0;round<64;round++) {
         uint32_t pending[2]={iocsr_read(0x1800),iocsr_read(0x1804)};
         if(!(pending[0]|pending[1])) break;
@@ -154,5 +233,5 @@ void la_virt_irq_dispatch(void)
             }
         }
     }
-    dispatching=0;
+    dispatching[0]=0;
 }

@@ -14,7 +14,9 @@ class Uart(C.Structure):
     _fields_ = [('registers', Range), ('clock', C.c_uint32), ('source', C.c_uint32),
                 ('shift', C.c_uint32), ('width', C.c_uint32)]
 class Irq(C.Structure):
-    _fields_ = [('plic', Range), ('context', C.c_uint32), ('source_count', C.c_uint32),
+    _fields_ = [('plic', Range), ('aplic', Range), ('imsic', Range),
+                ('imsic_harts', C.c_uint64 * 8), ('imsic_count', C.c_uint32), ('imsic_ids', C.c_uint32),
+                ('context', C.c_uint32), ('source_count', C.c_uint32),
                 ('route_count', C.c_uint32), ('routes', Route * 16), ('uart', Uart)]
 def blob(source=11, clock=3686400, shift=0, width=1, size=4096, parent=2, duplicate=False, duplicate_clock=False, enabled=True, translation=0):
     strings = bytearray(); offsets = {}; body = bytearray()

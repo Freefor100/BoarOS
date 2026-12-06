@@ -1302,8 +1302,8 @@ struct irq_node {
     struct dtb_discovery_node bus;
     const unsigned char *extended;
     uint32_t extended_length, phandle, parent, source, ndev, intcells;
-    uint32_t clock, shift, width, layout_seen;
-    int cpu, intc, plic, virtio, uart, big_endian;
+    uint32_t clock, shift, width, layout_seen, msi_parent, interrupt_flags, interrupt_length;
+    int cpu, intc, plic, aplic, imsic, pci, has_children, virtio, uart, big_endian;
 };
 static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                                    struct dtb_irq_info *out)
@@ -1311,7 +1311,10 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
     struct irq_node stack[DTB_DISCOVERY_MAX_DEPTH];
     const unsigned char *structure = blob + read_be32(blob + FDT_HEADER_STRUCT_OFFSET);
     const unsigned char *strings = blob + read_be32(blob + FDT_HEADER_STRINGS_OFFSET);
-    uint32_t cpu_intc = 0, plic_phandle = 0;
+    uint32_t cpu_intc = 0, external_phandle = 0;
+    uint32_t aplic_msi = 0, imsic_phandle = 0, pci_msi = 0;
+    const unsigned char *imsic_links = 0;
+    unsigned imsic_seen = 0;
     int context_found = 0;
     *out = (struct dtb_irq_info){0};
     for (unsigned pass = 0; pass < 2; pass++) {
@@ -1360,6 +1363,10 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                     if (!string_list_contains(v, len, "riscv,plic0", &a) ||
                         !string_list_contains(v, len, "sifive,plic-1.0.0", &b)) return DTB_STATUS_INVALID;
                     n->plic = a || b;
+                    if (!string_list_contains(v, len, "riscv,aplic", &n->aplic) ||
+                        !string_list_contains(v, len, "riscv,imsics", &n->imsic) ||
+                        !string_list_contains(v, len, "pci-host-ecam-generic", &n->pci))
+                        return DTB_STATUS_INVALID;
                     if (!string_list_contains(v, len, "ns16550a", &a) ||
                         !string_list_contains(v, len, "ns16550", &b)) return DTB_STATUS_INVALID;
                     n->uart = a || b;
@@ -1367,17 +1374,23 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                         !string_list_contains(v, len, "virtio,mmio", &n->virtio)) return DTB_STATUS_INVALID;
                 } else if (IRQ_PROP("interrupts-extended")) {
                     n->extended = v; n->extended_length = len;
+                } else if (IRQ_PROP("interrupts")) {
+                    n->interrupt_length = len;
+                    if (len == 4 || len == 8) n->source = read_be32(v);
+                    if (len == 8) n->interrupt_flags = read_be32(v + 4);
+                } else if (IRQ_PROP("riscv,children")) n->has_children = 1;
+                else if (IRQ_PROP("msi-parent")) {
+                    if (len == 4) n->msi_parent = read_be32(v);
                 } else if (IRQ_PROP("phandle") || IRQ_PROP("linux,phandle") || IRQ_PROP("interrupt-parent") ||
-                           IRQ_PROP("interrupts") || IRQ_PROP("riscv,ndev") || IRQ_PROP("#interrupt-cells")) {
+                           IRQ_PROP("riscv,num-sources") || IRQ_PROP("riscv,num-ids") || IRQ_PROP("riscv,ndev") || IRQ_PROP("#interrupt-cells")) {
                     if (len != 4) return DTB_STATUS_UNSUPPORTED;
                     uint32_t value = read_be32(v);
                     if (IRQ_PROP("phandle") || IRQ_PROP("linux,phandle")) {
                         if (!value || (n->phandle && n->phandle != value)) return DTB_STATUS_INVALID;
                         n->phandle = value;
                     } else if (IRQ_PROP("interrupt-parent")) n->parent = value;
-                    else if (IRQ_PROP("interrupts")) n->source = value;
-                    else if (IRQ_PROP("riscv,ndev")) n->ndev = value;
-                    else n->intcells = value;
+                    else if (IRQ_PROP("#interrupt-cells")) n->intcells = value;
+                    else n->ndev = value;
                 }
 #undef IRQ_PROP
             } else if (token == FDT_END_NODE) {
@@ -1387,12 +1400,30 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                     uint32_t ac = stack[depth - 3].bus.child_address_cells;
                     if (ac == 0 || ac > 2 || cpu->reg_length != 4 * ac || n->intcells != 1)
                         return DTB_STATUS_UNSUPPORTED;
-                    if (read_cells(cpu->reg, ac) == hart && pass == 0) {
+                    uint64_t hardware_id = read_cells(cpu->reg, ac);
+                    if (pass && imsic_links) {
+                        for (unsigned i = 0; i < out->imsic_count; i++) {
+                            if (read_be32(imsic_links + i * 8) != n->phandle) continue;
+                            if (imsic_seen & (1U << i)) return DTB_STATUS_INVALID;
+                            imsic_seen |= 1U << i;
+                            out->imsic_harts[i] = hardware_id;
+                            if (hardware_id == hart) {
+                                out->context = i;
+                                context_found = 1;
+                            }
+                        }
+                    }
+                    if (hardware_id == hart && pass == 0) {
                         if (cpu_intc || !n->phandle) return DTB_STATUS_INVALID;
                         cpu_intc = n->phandle;
                     }
                 }
-                if (n->bus.enabled && (n->plic || n->virtio || n->uart)) {
+                if (n->bus.enabled && n->pci && !pass) pci_msi = n->msi_parent;
+                int supervisor_aplic = n->aplic && n->msi_parent && !n->has_children;
+                int supervisor_imsic = n->imsic && n->extended_length >= 8 &&
+                                       read_be32(n->extended + 4) == 9;
+                if (n->bus.enabled && (n->plic || n->virtio || n->uart ||
+                                       supervisor_aplic || supervisor_imsic)) {
                     if (depth < 2) return DTB_STATUS_INVALID;
                     uint32_t ac = stack[depth - 2].bus.child_address_cells;
                     uint32_t sc = stack[depth - 2].bus.child_size_cells;
@@ -1410,8 +1441,8 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                         if (!n->phandle || !n->ndev || n->intcells != 1 || n->extended_length % 8)
                             return DTB_STATUS_INVALID;
                         if (!pass) {
-                            if (plic_phandle) return DTB_STATUS_UNSUPPORTED;
-                            plic_phandle = n->phandle;
+                            if (external_phandle) return DTB_STATUS_UNSUPPORTED;
+                            external_phandle = n->phandle;
                             out->plic = (struct dtb_memory_range){address, size};
                             out->source_count = n->ndev;
                         } else for (uint32_t i = 0; i < n->extended_length; i += 8) {
@@ -1421,8 +1452,35 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                                 out->context = i / 8; context_found = 1;
                             }
                         }
+                    } else if (supervisor_aplic) {
+                        if (!pass) {
+                            if (external_phandle || !n->phandle || !n->ndev || n->intcells != 2)
+                                return DTB_STATUS_UNSUPPORTED;
+                            out->aplic = (struct dtb_memory_range){address, size};
+                            out->source_count = n->ndev;
+                            external_phandle = n->phandle;
+                            aplic_msi = n->msi_parent;
+                        }
+                    } else if (supervisor_imsic) {
+                        if (!pass) {
+                            unsigned files = n->extended_length / 8;
+                            /* QEMU virt puts one 4 KiB supervisor file per hart in one region. */
+                            if (imsic_links || n->extended_length % 8 || files > DTB_MAX_CPUS ||
+                                size != (uint64_t)files * 4096 || (address & 4095) || !n->phandle)
+                                return DTB_STATUS_UNSUPPORTED;
+                            for (unsigned i = 0; i < files; i++)
+                                if (!read_be32(n->extended + i * 8) ||
+                                    read_be32(n->extended + i * 8 + 4) != 9) return DTB_STATUS_UNSUPPORTED;
+                            out->imsic = (struct dtb_memory_range){address, size};
+                            out->imsic_count = files;
+                            out->imsic_ids = n->ndev;
+                            imsic_links = n->extended;
+                            imsic_phandle = n->phandle;
+                        }
                     } else if (pass) {
-                        if (n->parent != plic_phandle || !n->source || n->source > out->source_count)
+                        if (n->parent != external_phandle || !n->source || n->source > out->source_count ||
+                            (out->aplic.size ? n->interrupt_length != 8 || n->interrupt_flags != 4 :
+                                               n->interrupt_length != 4))
                             return DTB_STATUS_UNSUPPORTED;
                         if (n->uart) {
                             if (out->uart.registers.size) return DTB_STATUS_UNSUPPORTED;
@@ -1441,8 +1499,12 @@ static enum dtb_status irq_discover(const unsigned char *blob, uint64_t hart,
                 depth--;
             } else if (token == FDT_END) break;
         }
-        if (!cpu_intc || !plic_phandle) return DTB_STATUS_NOT_FOUND;
+        if (!cpu_intc || !external_phandle) return DTB_STATUS_NOT_FOUND;
     }
+    if (out->aplic.size &&
+        (!imsic_links || aplic_msi != imsic_phandle || pci_msi != imsic_phandle ||
+         imsic_seen != (1U << out->imsic_count) - 1))
+        return DTB_STATUS_UNSUPPORTED;
     return context_found ? DTB_STATUS_OK : DTB_STATUS_NOT_FOUND;
 }
 enum dtb_status dtb_read_irq_info(const void *dtb, uint64_t boot_hart,
