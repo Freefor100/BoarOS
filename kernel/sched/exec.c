@@ -140,6 +140,10 @@ enum kernel_scheduler_status kernel_scheduler_exec_commit(void)
     }
     /* Keep the old MM user registered through the allocations above so an
      * exec failure can remove that user through the normal exit path. */
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_gcs_release(thread))
+        kernel_user_thread_exit(KERNEL_THREAD_EXIT_USER_FAULT, UINT64_C(0x45584543), KERNEL_MM_STATUS_CLEANUP_REQUIRED);
+#endif
     kernel_futex_release_mm(thread);
     /* 身份/MM 发布前撤下 CLOEXEC 槽；保留清理 owner 处理后端释放失败。 */
     files_status = kernel_files_close_on_exec(&thread->files);

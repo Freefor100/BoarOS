@@ -42,5 +42,7 @@ struct kernel_syscall_request;
 enum kernel_scheduler_status kernel_clone3_current(const struct arch_trap_frame *,
     struct kernel_task *, const struct kernel_syscall_request *, int64_t *);
 enum kernel_scheduler_status arch_process_clone_current(
-    const struct arch_trap_frame *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, const int32_t *, size_t, int32_t, int64_t *);
+    const struct arch_trap_frame *, uint64_t flags, uint64_t stack, uint64_t stack_size,
+    uint64_t parent_tid, uint64_t tls, uint64_t child_tid, uint64_t pidfd,
+    const int32_t *, size_t, int32_t, int64_t *);
 #endif

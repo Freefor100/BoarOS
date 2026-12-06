@@ -70,7 +70,7 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
         result.value = 0;
         break;
     case KERNEL_SYSCALL_ACTION_CLONE:
-        if (arch_process_clone_current(frame, a[0], a[1], a[2], a[3], a[4],
+        if (arch_process_clone_current(frame, a[0], a[1], 0, a[2], a[3], a[4],
                 a[2], NULL, 0, -1, &result.value)) __builtin_trap();
         break;
     case KERNEL_SYSCALL_ACTION_CLONE3:

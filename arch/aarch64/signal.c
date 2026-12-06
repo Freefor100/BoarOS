@@ -20,6 +20,7 @@ enum {
     SVE_SIG_FLAG_SM = 1,
     TPIDR2_MAGIC = 0x54504902, ZA_MAGIC = 0x54366345, ZT_MAGIC = 0x5a544e01,
     FPMR_MAGIC = 0x46504d52,
+    GCS_MAGIC = 0x47435300,
     SIGNAL_FRAME_MAX = 256 * 1024,
 };
 struct signal_record { uint32_t magic, size; };
@@ -34,9 +35,11 @@ struct sve_record {
     uint16_t vl, flags, reserved[2];
 };
 struct scalar_record { struct signal_record header; uint64_t value; };
+struct gcs_record { struct signal_record header; uint64_t pointer, mode, reserved; };
 struct za_record { struct signal_record header; uint16_t vl, reserved[3]; };
 struct zt_record { struct signal_record header; uint16_t nregs, reserved[3]; };
 _Static_assert(sizeof(struct scalar_record) == RECORD_ALIGN, "arm64 scalar signal record");
+_Static_assert(sizeof(struct gcs_record) == 32, "arm64 control-stack signal record");
 _Static_assert(sizeof(struct za_record) == RECORD_ALIGN, "arm64 ZA record header");
 _Static_assert(sizeof(struct zt_record) == RECORD_ALIGN, "arm64 ZT record header");
 struct extra_record {
@@ -82,9 +85,10 @@ uint64_t aarch64_user_minsigstksz(void)
         if (aarch64_sme_has_zt0()) matrix_size += sizeof(struct zt_record) + AARCH64_ZT0_BYTES;
     }
     size_t fpmr_size = aarch64_user_hwcap2() & AARCH64_HWCAP2_FPMR ? sizeof(struct scalar_record) : 0;
+    size_t gcs_size = aarch64_mmu_gcs_available() ? sizeof(struct gcs_record) : 0;
     uint64_t extended = sizeof(struct signal_frame_data) + sizeof(struct extra_record) +
         sizeof(struct sve_record) + aarch64_sve_aligned_size(vl) + matrix_size + fpmr_size + 3 * RECORD_ALIGN +
-        sizeof(struct signal_backtrace);
+        sizeof(struct signal_backtrace) + gcs_size;
     return extended > 5120U ? extended : 5120U;
 }
 
@@ -104,6 +108,42 @@ static void read_frame(struct kernel_mm *mm, uint64_t address, void *data, size_
 {
     size_t copied;
     if (kernel_copy_from_user(mm, data, address, size, &copied) || copied != size) bad_signal_frame();
+}
+
+static void push_gcs_signal(struct kernel_task *task, uint64_t pointer, uint64_t restorer)
+{
+    /* The saved pointer addresses the cap. The handler RET consumes the
+     * trampoline record immediately below it. */
+    if (pointer < BOAROS_PAGE_SIZE + sizeof(uint64_t) ||
+        aarch64_gcs_write(task, pointer - sizeof(uint64_t), restorer) ||
+        aarch64_gcs_write(task, pointer, pointer & ~BOAROS_PAGE_MASK))
+        bad_signal_frame();
+    aarch64_gcs_set_thread_pointer(task, pointer - sizeof(uint64_t));
+}
+
+static void restore_gcs_signal(struct kernel_task *task, struct kernel_mm *mm, uint64_t record_address)
+{
+    struct aarch64_gcs_state *state = &task->arch.gcs;
+    if (record_address) {
+        struct gcs_record record;
+        read_frame(mm, record_address, &record, sizeof(record));
+        uint64_t mode = record.mode & AARCH64_GCS_ENABLE ? record.mode : 0;
+        if (record.header.magic != GCS_MAGIC || record.header.size != sizeof(record) ||
+            (record.mode & ~(uint64_t)AARCH64_GCS_MODE_MASK) ||
+            (((record.mode ^ state->mode) | (mode ^ state->mode)) & state->locked) ||
+            ((record.mode & AARCH64_GCS_ENABLE) && !(state->mode & AARCH64_GCS_ENABLE)))
+            bad_signal_frame();
+        aarch64_gcs_set_thread_pointer(task, record.pointer);
+        aarch64_gcs_set_thread_mode(task, mode);
+    }
+    if (state->mode & AARCH64_GCS_ENABLE) {
+        uint64_t pointer = aarch64_gcs_user_pointer(), cap;
+        aarch64_gcs_sync_memory();
+        read_frame(mm, pointer, &cap, sizeof(cap));
+        if (cap != (pointer & ~BOAROS_PAGE_MASK) || aarch64_gcs_write(task, pointer, 0))
+            bad_signal_frame();
+        aarch64_gcs_set_thread_pointer(task, pointer + sizeof(uint64_t));
+    }
 }
 
 static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame *frame,
@@ -141,7 +181,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
         .header = {SVE_MAGIC, sizeof(sve) + (vector ? aarch64_sve_aligned_size(vl) : 0)},
         .vl = vl, .flags = sve_flags,
     };
-    struct signal_payload payload[5];
+    struct signal_payload payload[6];
     unsigned count = 0;
     if (vl || sme->vl)
         payload[count++] = (struct signal_payload){&sve.header, vector, vector ? aarch64_sve_payload_size(vl) : 0};
@@ -157,6 +197,14 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     }
     struct scalar_record fpmr = { .header = {FPMR_MAGIC, sizeof(fpmr)}, .value = fpu->fpmr };
     if (fpu->has_fpmr) payload[count++] = (struct signal_payload){&fpmr.header, NULL, 0};
+    uint64_t gcs_mode = task->arch.gcs.mode;
+    int gcs_active = (gcs_mode & AARCH64_GCS_ENABLE) != 0;
+    uint64_t gcs_pointer = gcs_active ? aarch64_gcs_user_pointer() : task->arch.gcs.pointer;
+    if (gcs_active && gcs_pointer < 2 * sizeof(uint64_t)) bad_signal_frame();
+    struct gcs_record gcs = { .header = {GCS_MAGIC, sizeof(gcs)}, .mode = gcs_mode,
+        .pointer = gcs_pointer - (gcs_active ? sizeof(uint64_t) : 0) };
+    if (gcs_pointer)
+        payload[count++] = (struct signal_payload){&gcs.header, &gcs.mode, 2 * sizeof(uint64_t)};
     size_t frame_size = sizeof(struct signal_prefix) + SIGNAL_RECORD_BYTES;
     size_t inline_limit = frame_size - sizeof(struct extra_record) - RECORD_ALIGN;
     size_t end = fixed, extra_at = 0;
@@ -217,6 +265,7 @@ static void build_signal_frame(struct kernel_task *task, struct arch_trap_frame 
     }
     write_frame(mm, cursor, zeros, RECORD_ALIGN);
     write_frame(mm, backtrace, &record, sizeof(record));
+    if (gcs_active) push_gcs_signal(task, gcs.pointer, restorer);
     if (sme->svcr || sme->tpidr2) {
         if (sme->svcr & AARCH64_SVCR_SM) {
             memset(fpu->image->vector, 0, sizeof(fpu->image->vector));
@@ -327,6 +376,7 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
     struct arch_fpu_state *fpu = &task->fpu;
     unsigned sme_vl = fpu->sme.vl;
     struct signal_location tp = {0}, za = {0}, zt = {0}, fpmr = {0};
+    uint64_t gcs_at = 0;
     uint64_t base = sp + sizeof(prefix);
     size_t limit = SIGNAL_RECORD_BYTES;
     unsigned offset = 0;
@@ -354,6 +404,9 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
             zt = (struct signal_location){base + offset, record.size};
         else if (record.magic == FPMR_MAGIC && !fpmr.address && fpu->has_fpmr)
             fpmr = (struct signal_location){base + offset, record.size};
+        else if (record.magic == GCS_MAGIC && !gcs_at && record.size == sizeof(struct gcs_record) &&
+                 aarch64_mmu_gcs_available())
+            gcs_at = base + offset;
         else if (record.magic == EXTRA_MAGIC && !extended && (fpu->sve_vl || sme_vl || fpu->has_fpmr) &&
                    record.size == sizeof(struct extra_record) && limit - offset - record.size >= RECORD_ALIGN) {
             struct extra_record extra;
@@ -364,7 +417,8 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
             uint64_t next_address = kernel_user_access_address(next);
             size_t extra_limit = sme_vl ? SIGNAL_FRAME_MAX - (next - sp) :
                 sizeof(struct sve_record) + aarch64_sve_aligned_size(fpu->sve_vl) + RECORD_ALIGN +
-                (fpu->has_fpmr ? sizeof(struct scalar_record) : 0);
+                (fpu->has_fpmr ? sizeof(struct scalar_record) : 0) +
+                (aarch64_mmu_gcs_available() ? sizeof(struct gcs_record) : 0);
             if (extra.header.magic != EXTRA_MAGIC || extra.header.size != record.size || end.magic || end.size ||
                 extra.datap != next || (extra.size & 15U) || extra.size < RECORD_ALIGN || extra.size > extra_limit ||
                 next_address >= ARCH_MMU_USER_LIMIT || extra.size > ARCH_MMU_USER_LIMIT - next_address) bad_signal_frame();
@@ -409,6 +463,8 @@ void aarch64_signal_restore(struct kernel_task *task, struct arch_trap_frame *fr
         fpu->sme.svcr = (fpu->sme.svcr & AARCH64_SVCR_ZA) | (streaming ? AARCH64_SVCR_SM : 0);
     }
     if (fpmr.address) fpu->fpmr = read_scalar_record(mm, &fpmr, FPMR_MAGIC);
+    if (gcs_at || (task->arch.gcs.mode & AARCH64_GCS_ENABLE))
+        restore_gcs_signal(task, mm, gcs_at);
     if (kernel_signal_update_blocked(task, LINUX_SIG_SETMASK, &prefix.mask[0], NULL))
         bad_signal_frame();
     /* The nested handler can return while the previous handler is still on-stack. */

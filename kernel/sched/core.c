@@ -594,6 +594,7 @@ enum kernel_scheduler_status scheduler_switch_claimed(
 #if defined(__riscv)
     riscv_vector_switch(previous,next);
 #elif defined(BOAROS_ARCH_AARCH64)
+    aarch64_gcs_switch(previous, next);
     aarch64_pauth_switch(&next->arch.pauth);
     if (aarch64_mte_storage_active()) aarch64_mte_install_user_control(next->arch.tagged_addr_ctrl);
 #endif

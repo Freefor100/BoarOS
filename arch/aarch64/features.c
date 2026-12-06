@@ -1,4 +1,5 @@
 #include <arch/aarch64/features.h>
+#include <arch/aarch64/mmu.h>
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/pmu.h>
@@ -132,6 +133,7 @@ void aarch64_enable_user_features(void)
     uint64_t caps2 = 0;
 #if defined(BOAROS_AARCH64_SCHEDULER)
     caps |= AARCH64_HWCAP_CPUID | aarch64_pauth_discover_cpu(logical);
+    if (aarch64_mmu_gcs_available()) caps |= AARCH64_HWCAP_GCS;
     aarch64_pmu_discover_cpu(logical);
     if (deferred_control & AARCH64_SCTLR_MSCEN) caps2 |= AARCH64_HWCAP2_MOPS;
     if (pfr1 & 15U) caps2 |= AARCH64_HWCAP2_BTI;
@@ -243,11 +245,12 @@ int aarch64_user_id_register(unsigned crm, unsigned op2, uint64_t *value)
         *value = 0x11;
         if (aarch64_user_hwcap() & AARCH64_HWCAP_SVE) *value |= UINT64_C(1) << 32;
         break;
-    case 4 * 8 + 1: /* ID_AA64PFR1_EL1.BT, MTE and SME */
+    case 4 * 8 + 1: /* ID_AA64PFR1_EL1.BT, MTE, SME and GCS */
         *value = (aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI) != 0;
         *value |= (uint64_t)aarch64_user_mte_level() << 8;
         if (aarch64_user_hwcap2() & AARCH64_HWCAP2_SME)
             *value |= (aarch64_user_hwcap2() & AARCH64_HWCAP2_SME2 ? UINT64_C(2) : UINT64_C(1)) << 24;
+        if (aarch64_user_hwcap() & AARCH64_HWCAP_GCS) *value |= UINT64_C(1) << 44;
         break;
     case 4 * 8 + 4: /* ID_AA64ZFR0_EL1 */
         *value = user_zfr0();

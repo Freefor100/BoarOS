@@ -171,6 +171,21 @@ aarch64_copy_string_from_user:
     recover .Lstring_load_word, .Lstring_fault
     recover .Lstring_byte, .Lstring_fault
 
+#ifdef BOAROS_AARCH64_SCHEDULER
+    .global aarch64_gcs_store_unprivileged
+    .type   aarch64_gcs_store_unprivileged, %function
+aarch64_gcs_store_unprivileged:
+.Lgcs_store:
+    .inst   0xd91f1c01            // GCSSTTR x1, [x0]
+    mov     x0, xzr
+    ret
+.Lgcs_fault:
+    mov     x0, x9
+    ret
+    .size   aarch64_gcs_store_unprivileged, . - aarch64_gcs_store_unprivileged
+    recover .Lgcs_store, .Lgcs_fault
+#endif
+
     .pushsection .rodata.uaccess_fixups,"a",%progbits
 .Lfixups_end:
     .popsection

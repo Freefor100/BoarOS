@@ -108,7 +108,7 @@ AArch64 的 `map_shadow_stack` 系统调用号为 `453`。调用形式为 `sysca
 - `SHADOW_STACK_SET_TOKEN(1)` 请求初始化栈切换令牌。令牌写入距请求末端 8 字节处。若同时指定 `SHADOW_STACK_SET_MARKER(2)`，则令牌写入距请求末端 16 字节处，最后 8 字节为零。只指定标记时，映射仍从全零开始。未知标志、未对齐地址和无效长度返回 `EINVAL`。
 - 普通读取按映射权限执行，普通写入以及普通跨进程写入会被拒绝。映射可用 `mprotect(PROT_NONE)` 撤销访问，设置执行权限返回 `EINVAL`。处理器缺少控制栈扩展时，调用返回 `EOPNOTSUPP`。
 
-分配映射与线程启用相互独立。线程启用接口、调度时的控制栈寄存器保存以及信号现场支持仍待接入。[Linux AArch64 控制栈接口](https://docs.kernel.org/arch/arm64/gcs.html)
+分配映射与线程启用相互独立。线程通过 `prctl` 的 `PR_SET_SHADOW_STACK_STATUS(75)` 启用控制栈，或开启显式写入和压栈权限。`PR_GET_SHADOW_STACK_STATUS(74)` 向调用者提供的地址写入当前模式。`PR_LOCK_SHADOW_STACK_STATUS(76)` 锁定指定的模式位，改动锁定位时返回 `EBUSY`。线程关闭自动控制栈后仍保留初次分配的映射，直到线程退出或执行新程序。再次启用返回 `EINVAL`。 [Linux AArch64 控制栈接口](https://docs.kernel.org/arch/arm64/gcs.html)
 
 ## `mprotect`
 

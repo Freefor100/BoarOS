@@ -2,6 +2,7 @@
 #define BOAROS_ARCH_AARCH64_TASK_H
 
 #include <arch/aarch64/mmu.h>
+#include <arch/aarch64/gcs.h>
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/pmu.h>
 #include <arch/aarch64/switch.h>
@@ -30,6 +31,7 @@ struct arch_thread_state {
     uintptr_t kernel_sp, user_sp;
     uint64_t user_mode, page_root;
     struct aarch64_pauth_state pauth;
+    struct aarch64_gcs_state gcs;
     struct aarch64_pmu_counts pmu;
     unsigned tagged_addr_ctrl;
     unsigned mte_async_fault;

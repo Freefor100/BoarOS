@@ -19,6 +19,7 @@ enum {
     AARCH64_HWCAP_PACG = 1U << 31,
 };
 
+#define AARCH64_HWCAP_GCS         (UINT64_C(1) << 32)
 #define AARCH64_HWCAP_F8MM8       (UINT64_C(1) << 35)
 #define AARCH64_HWCAP_F8MM4       (UINT64_C(1) << 36)
 

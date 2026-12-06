@@ -59,6 +59,11 @@ enum kernel_syscall_status syscall_handle_prctl(
         return KERNEL_SYSCALL_STATUS_OK;
     }
 #elif defined(BOAROS_ARCH_AARCH64)
+    if (option >= AARCH64_PR_GET_SHADOW_STACK_STATUS && option <= AARCH64_PR_LOCK_SHADOW_STACK_STATUS) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_gcs_prctl(caller, option, request->arguments);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
     if (option == AARCH64_PR_SET_TAGGED_ADDR_CTRL || option == AARCH64_PR_GET_TAGGED_ADDR_CTRL) {
         const uint64_t *args = request->arguments;
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
@@ -561,7 +566,7 @@ enum kernel_scheduler_status kernel_clone3_current(const struct arch_trap_frame 
     }
     int32_t cgroup_fd = args.flags & UINT64_C(0x200000000) ? (int32_t)args.cgroup : -1;
     return arch_process_clone_current(frame, args.flags | args.exit_signal, args.stack + args.stack_size,
-        args.parent_tid, args.tls, args.child_tid, args.pidfd, requested, args.set_tid_size,
+        args.stack_size, args.parent_tid, args.tls, args.child_tid, args.pidfd, requested, args.set_tid_size,
         cgroup_fd, result);
 }
 

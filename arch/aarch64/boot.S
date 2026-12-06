@@ -121,6 +121,9 @@
     tst     x2, #(15 << 44)         // GCS
     b.eq    .Lwrite_pie_fgt\@
     orr     x5, x5, #(3 << 52)      // Permit access to GCS registers
+    mrs     x2, S3_4_C1_C1_6        // HFGITR_EL2
+    orr     x2, x2, #(3 << 57)      // Allow GCSPUSHM and GCS stores below EL2
+    msr     S3_4_C1_C1_6, x2
 .Lwrite_pie_fgt\@:
     mrs     x2, S3_4_C1_C1_4        // HFGRTR_EL2
     orr     x2, x2, x5
