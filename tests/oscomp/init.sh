@@ -78,7 +78,6 @@ for group in $groups; do
             set +e
             if [ "$group" = ltp ]; then
                 export LTPROOT=/$libc/ltp
-                export KCONFIG_PATH=/boaros-tools/ltp-kconfig
                 # LTP 的 test.sh 必须先于 libc 根目录的同名 Lua 驱动脚本。
                 export PATH=/bin:$LTPROOT/testcases/bin:/$libc:.
                 export BOAROS_CASE_SHELL=/$libc/busybox

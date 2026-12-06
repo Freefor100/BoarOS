@@ -313,7 +313,7 @@ def payload_files(arch):
     build = ROOT / ('build/riscv' if arch == 'riscv' else 'build/loongarch') / 'oscomp'
     result = {'case': build / 'case', 'tst_device': HERE / 'ltp-device.sh'}
     for name in ('ltp-hook.sh', 'libctest-hook.sh', 'ltp-case.sh', 'ltp-skips.tsv',
-                 'ltp-net-tools.sh', 'ltp-kconfig'):
+                 'ltp-net-tools.sh'):
         result[name] = HERE / name
     if arch == 'loongarch': result['linux-sched.so'] = build / 'linux-sched.so'
     return result

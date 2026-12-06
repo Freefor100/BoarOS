@@ -247,6 +247,7 @@
 | :--- | :--- | :--- | :--- |
 | `acl1` | POSIX ACL（访问控制列表，Access Control List）开发库 `libacl` | `#ifndef HAVE_LIBACL` 分支输出 `The acl library was missing upon compilation.` 并返回 `TCONF` | `0` 分，非内核缺陷 |
 | `io_setup01` | 异步输入输出（Asynchronous Input/Output，AIO）库 `libaio` | 制盘时，LTP 的 `configure` 检查目标平台的 `libaio.h` 和库中的 `io_setup` 符号。缺少依赖时，`HAVE_LIBAIO` 条件分支把程序编译成配置跳过入口，兼容分支以 `published-without-libaio` 跳过该项。 | 恢复此项需要用目标平台的开发库重新编译原程序。直接调用同一内核接口的 `io_setup02` 随 LTP 组运行。 |
+| `userns01`、`userns06` | Linux 进程能力库（Linux capabilities library，`libcap`）的开发头文件和链接库 | 制盘时，LTP 检查 `sys/capability.h` 以及 `libcap` 中的 `cap_compare()`。发布程序编译时未定义 `HAVE_LIBCAP`，RISC-V 和 LoongArch 的 glibc、musl 四组均在进入测试主体前输出 `TCONF: System is missing libcap`，退出状态为 32。 | `userns01` 检查用户命名空间内未映射的用户和组身份，以及子进程的有效和许可能力。`userns06` 检查不同身份的子进程执行 `execve()` 后的能力集合。运行这两项的测试主体需要用目标平台的 `libcap` 开发库重新构建原程序。 [构建检查](https://github.com/linux-test-project/ltp/blob/20240524/m4/ltp-cap.m4) · [`userns01` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/containers/userns/userns01.c) · [`userns06` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/containers/userns/userns06.c) |
 | `pthread_cancel` 相关测例 | GCC 栈展开库 `libgcc_s.so.1` | 评测盘 `/glibc/lib/` 下完全缺少 `libgcc_s.so.1`；glibc 实现 `pthread_cancel` 时需 `dlopen("libgcc_s.so.1")` 调用 `_Unwind_Resume`，失败后运行终止报错 `File not found` | BoarOS 兼容环境挂载的 `/boaros-tools`（`/dev/vdb1`）提供了 `libgcc_s.so.1` 并在运行时链接补齐（见第 5 节） |
 
 ### 4.2 架构原生 ABI 与 `libc-test` 入口脚本
@@ -315,7 +316,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, &uts, 8UL);
 
 ### 5.3 内核配置查询
 
-初赛启动脚本在每个 LTP 组内设置 `KCONFIG_PATH=/boaros-tools/ltp-kconfig`。LTP 用该文件查询运行测例所需的功能，例如 `eventfd` 事件计数、进程退出记账、原生异步输入输出、进程号命名空间和原生大页。工具分区以只读方式挂载，glibc 和 musl 读取同一份配置。配置声明采用 Linux 测试框架识别的名字，取值来自 BoarOS 的实际实现。测例读到所需功能未启用时，仍按原程序的配置检查流程退出。 [启动脚本](../../tests/oscomp/init.sh) · [功能配置](../../tests/oscomp/ltp-kconfig)
+初赛启动脚本挂载进程文件系统后，LTP 按原有查找顺序读取当前内核的 `/proc/config.gz`。glibc 和 musl 测例通过 BusyBox 的 `zcat` 读取同一份构建配置。例如，`userns02` 读到 `CONFIG_USER_NS=y` 后创建用户命名空间，写入用户和组标识映射，再由子进程核对映射结果。 [启动脚本](../../tests/oscomp/init.sh) · [内核构建配置](../modules/procfs.md)
 
 ### 5.4 IPv4 组播脚本的驱动登记和工具接口
 

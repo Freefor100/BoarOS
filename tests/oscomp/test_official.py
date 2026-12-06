@@ -284,31 +284,6 @@ while [ ! -s "$1" ]; do sleep 0.01; done
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(result.stdout, 'real-result\n')
 
-    def test_keyctl02_config_is_scoped_to_that_case(self):
-        root = Path(self.temp.name)
-        env = dict(os.environ, TMPDIR=str(root))
-        env.pop('KCONFIG_PATH', None)
-        selected_skips = root / 'selected-skips.tsv'
-        selected_skips.write_text('')
-        base = ['sh', str(HERE / 'ltp-case.sh'), str(self.binary),
-                str(selected_skips), '3', '/bin/sh']
-        for name, profile, expected in (
-                ('keyctl02', None, '# CONFIG_PREEMPT_RT is not set\n'
-                                   '# CONFIG_PREEMPT_RT_FULL is not set\n'),
-                ('keyctl02-other', None, 'config unset\n'),
-                ('keyctl02', HERE / 'ltp-kconfig', (HERE / 'ltp-kconfig').read_text())):
-            with self.subTest(name=name, profile=profile):
-                program = root / name
-                program.write_text('#!/bin/sh\n[ "$#" = 0 ] || exit 125\n'
-                                   'if [ -n "${KCONFIG_PATH:-}" ]; then cat "$KCONFIG_PATH"; '
-                                   'else echo "config unset"; fi\nexit 7\n')
-                program.chmod(0o755)
-                case_env = {**env, 'KCONFIG_PATH': str(profile)} if profile else env
-                result = subprocess.run(base + [str(program)], env=case_env, text=True,
-                                        capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, 7, result.stderr)
-                self.assertEqual(result.stdout, expected)
-
     def test_published_input_skips_are_limited_to_exact_names(self):
         names = ('float_bessel', 'float_exp_log', 'float_iperb', 'float_power',
                  'float_trigo', 'io_setup01', 'io_setup02')
