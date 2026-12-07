@@ -8,6 +8,7 @@
 #include <arch/timer.h>
 #include <kernel/dtb.h>
 #include <kernel/membarrier.h>
+#include <kernel/mm_backend.h>
 #include <kernel/scheduler.h>
 #include <kernel/tick.h>
 #include <platform/aarch64_virt.h>
@@ -92,7 +93,7 @@ void aarch64_smp_receive_context_sync(void)
         unsigned source = __builtin_ctz(sources);
         sources &= sources - 1U;
         if (instruction_sync[source].borrowed_record)
-            aarch64_drop_borrowed_context(instruction_sync[source].borrowed_record);
+            kernel_mm_drop_borrowed_context(instruction_sync[source].borrowed_record);
         else if (instruction_sync[source].pmu) aarch64_pmu_refresh();
         if (!(__atomic_fetch_and(&instruction_sync[source].pending, ~(1U << self), __ATOMIC_RELEASE) &
               (1U << self))) __builtin_trap();

@@ -149,6 +149,7 @@ static inline int kernel_mutex_try_lock(struct kernel_mutex *lock, struct kernel
 #if !BOAROS_COST_DIAGNOSTICS
 /* Grant the mutex and retain its metadata guard for a short object update.
  * Drop the raw guard before copying, waiting or releasing a page. */
+/* Accept an empty metadata guard or the caller's already-held outermost guard. */
 void kernel_mutex_lock_metadata(struct kernel_mutex *, struct kernel_lock_guard *,
     struct kernel_raw_guard *);
 /* Drop a grant while its metadata is held if no waiter needs handoff. */

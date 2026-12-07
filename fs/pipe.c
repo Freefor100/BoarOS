@@ -548,7 +548,7 @@ static inline void pipe_drop_grant_locked(struct kernel_lock_guard *grant,
     const struct kernel_raw_guard *metadata)
 {
 #if !BOAROS_COST_DIAGNOSTICS
-    (void)kernel_mutex_try_release_metadata(grant,metadata);
+    if (grant->lock) (void)kernel_mutex_try_release_metadata(grant,metadata);
 #else
     (void)grant;
     (void)metadata;
@@ -565,7 +565,14 @@ static int64_t pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
     if (!count || borrow->guard.lock) __builtin_trap();
     for (;;) {
         struct kernel_raw_guard metadata={0};
+#if BOAROS_COST_DIAGNOSTICS
         pipe_lock_ring(pipe,&pipe->read_lock,&borrow->guard,&metadata);
+#else
+        kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+        if (kernel_rwlock_busy_locked(&pipe->read_lock.lock,1) ||
+            (pipe->bytes && pipe->merge_slot==pipe->head))
+            pipe_lock_ring(pipe,&pipe->read_lock,&borrow->guard,&metadata);
+#endif
         while (pipe->bytes && pipe->merge_slot==pipe->head) {
             kernel_raw_lock_release(&metadata);
             {
@@ -578,8 +585,8 @@ static int64_t pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
             if (!pipe->slots || !part->page || !part->length || pipe->read_slot!=KERNEL_PIPE_NO_SLOT) __builtin_trap();
             size_t length=count<pipe->bytes?count:(size_t)pipe->bytes;
 #if ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
-            /* A fault leaves the span in the ring. Keep the read grant
-             * through the ordinary retry so another reader cannot consume it. */
+            /* Use the ring lock alone when the copy fits here. On a fault,
+             * bind the reservation before letting another reader enter. */
             if (short_mm && length<=part->length && kernel_copy_to_user_nofault(short_mm,
                 destination,part->page+part->offset,length)==length) {
                 int wake_writers=length==part->length && pipe->slots==pipe->ring_size;
@@ -595,6 +602,7 @@ static int64_t pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
                 return (int64_t)length;
             }
 #endif
+            if (!borrow->guard.lock) pipe_lock_ring(pipe,&pipe->read_lock,&borrow->guard,&metadata);
             pipe->read_slot=pipe->head;borrow->pipe=pipe;
             borrow->length=length;
             /* The copy reservation prevents tail merging into the head. Its
@@ -923,8 +931,14 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
     const int scalar=!buffer && iov_count==1 && iov[0].length>=count;
     while (total<count) {
         struct kernel_raw_guard metadata={0};
+#if BOAROS_COST_DIAGNOSTICS
         if (!copy.lock) pipe_lock_ring(pipe,&pipe->write_lock,&copy,&metadata);
         else kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+#else
+        kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+        if (!copy.lock && kernel_rwlock_busy_locked(&pipe->write_lock.lock,1))
+            pipe_lock_ring(pipe,&pipe->write_lock,&copy,&metadata);
+#endif
         uint32_t slot; uint16_t offset; size_t chunk; int merging,wait=0;
         struct kernel_wait_token token;
         {
@@ -977,6 +991,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
             continue;
         }
 #endif
+        if (!wait && !copy.lock) pipe_lock_ring(pipe,&pipe->write_lock,&copy,&metadata);
         kernel_raw_lock_release(&metadata);
         if (wait) {
             /* The slot check and queue registration share the ring lock.

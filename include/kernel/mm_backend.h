@@ -12,6 +12,8 @@ enum kernel_mm_status kernel_mm_activate(const struct kernel_mm *next, uint64_t 
 /* Scheduler kernel tasks may retain a root-page-only loan; explicit activate
  * with NULL still selects the kernel root and ends that loan. */
 enum kernel_mm_status kernel_mm_activate_for_task(const struct kernel_mm *,uint64_t kernel_context);
+/* A synchronous retirement request runs on the CPU that installed the loan. */
+void kernel_mm_drop_borrowed_context(const void *record);
 /* 受控内核任务在创建处检查支持的后备消费者；不切换MM同步模型。 */
 enum kernel_mm_status kernel_mm_check_task_domain(const struct kernel_mm *);
 struct kernel_mm_statistics {
