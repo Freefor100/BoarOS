@@ -55,7 +55,7 @@ struct kernel_cpu {
     struct kernel_rt_bandwidth rt_bandwidth;
     struct arch_switch_context discard_context;
     uint64_t idle_ticks, timer_deadline;
-    unsigned idle_context_saved;
+    unsigned idle_context_saved, accounting_switch_voluntary;
     struct kernel_io_context *bootstrap_io;
     unsigned need_resched;
     unsigned rotate_other;

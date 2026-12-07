@@ -4,6 +4,14 @@
 #include <kernel/mm.h>
 #include <kernel/uaccess.h>
 #include <kernel/cost.h>
+#include <arch/uaccess.h>
+
+#if ARCH_UACCESS_NATIVE
+/* The caller validated the whole numerical range and owns the local raw
+ * scope. These copies still use the architecture's user-access checks. */
+size_t kernel_copy_from_user_nofault_locked(struct kernel_mm *,void *,uint64_t,size_t);
+size_t kernel_copy_to_user_nofault_locked(struct kernel_mm *,uint64_t,const void *,size_t);
+#endif
 
 #if BOAROS_MAX_CPUS == 1
 /* Caller keeps interrupts disabled through a bounded, nonblocking copy.
@@ -30,9 +38,13 @@ static inline void *kernel_mm_ready_cache_address(const struct kernel_mm *mm, ui
 int kernel_mm_local_secret_address(struct kernel_mm *,uint64_t address);
 
 #if defined(__loongarch__)
+struct kernel_raw_read_guard;
 enum kernel_user_copy_direction { USER_COPY_IN, USER_COPY_OUT, USER_COPY_STRING };
 #define KERNEL_MM_SHORT_COPY_BYTES 256U
 #define KERNEL_MM_READY_COPY_BYTES 4096U
+/* The returned base-page window ends with the caller's read guard. */
+unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *,uint64_t address,bool write,
+    struct kernel_raw_read_guard *);
 /* One validated base page, with a bounded copy under page-table read protection. */
 int kernel_mm_copy_ready_short(struct kernel_mm *,uint64_t address,void *buffer,
     size_t length,enum kernel_user_copy_direction,size_t *copied);

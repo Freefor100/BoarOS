@@ -17,8 +17,8 @@ static struct kernel_wait_queue *expected_queue;
 static struct kernel_wait_token observed_token;
 static struct kernel_vfs_mount *buffer_mount;
 static struct kernel_open_file_description *buffer_owner;
-enum kernel_scheduler_status __real_kernel_wait_park(struct kernel_wait_token *,enum kernel_wait_wake_reason *);
-enum kernel_scheduler_status __wrap_kernel_wait_park(struct kernel_wait_token *token,enum kernel_wait_wake_reason *reason)
+enum kernel_scheduler_status __real_kernel_wait_park_and_finish(struct kernel_wait_token *,enum kernel_wait_wake_reason *);
+enum kernel_scheduler_status __wrap_kernel_wait_park_and_finish(struct kernel_wait_token *token,enum kernel_wait_wake_reason *reason)
 {
     if (kernel_cpu_current()->hardware_id==1 && __atomic_exchange_n(&pause_park,0,__ATOMIC_ACQ_REL)) {
         assert(!kernel_cpu_current()->raw_locks && !kernel_io_context_current()->locks);
@@ -28,7 +28,7 @@ enum kernel_scheduler_status __wrap_kernel_wait_park(struct kernel_wait_token *t
         __atomic_store_n(&park_ready,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&resume_park,__ATOMIC_ACQUIRE)) sched_yield();
     }
-    return __real_kernel_wait_park(token,reason);
+    return __real_kernel_wait_park_and_finish(token,reason);
 }
 enum kernel_uaccess_status __real_kernel_copy_from_user(struct kernel_mm *,void *,uint64_t,size_t,size_t *);
 enum kernel_uaccess_status __wrap_kernel_copy_from_user(struct kernel_mm *mm,void *out,uint64_t address,size_t size,size_t *done)

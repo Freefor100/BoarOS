@@ -282,6 +282,8 @@ void signal_real_timer_reindex_locked(void);
 void scheduler_rearm_timer(void);
 /* IRQ关闭；CPU/current借用只覆盖决策，架构切换后不得继续使用缓存值。 */
 enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntary, int check_queues);
+void scheduler_cpu_time_switch_begin(struct kernel_task *, struct kernel_task *);
+void scheduler_cpu_time_switch_finish(struct kernel_cpu *);
 #if BOAROS_USER_SMP
 int scheduler_local_task(const struct kernel_task *, const struct kernel_cpu *);
 void scheduler_ready_local_locked(struct kernel_task *, struct kernel_cpu *);
@@ -296,6 +298,7 @@ static inline __attribute__((always_inline)) int scheduler_finish_local_locked(s
     unsigned state=__atomic_load_n(&previous->state,__ATOMIC_RELAXED);
     if (!previous->idle && (!scheduler_local_task(previous,cpu) ||
         (state!=KERNEL_THREAD_STATE_READY && state!=KERNEL_THREAD_STATE_BLOCKED))) return 0;
+    scheduler_cpu_time_switch_finish(cpu);
     cpu->switch_previous=0;
     kernel_wait_switch_finish_locked(previous);
     return 1;
@@ -353,7 +356,6 @@ void ready_enqueue_locked(struct kernel_task *task, int flags);
 struct kernel_task *ready_best_locked(void);
 void ready_remove_locked(struct kernel_task *task);
 /* 调度域固定task与CPU owner；CPU片段数值由本CPU序列发布，快照返回纳秒。 */
-void scheduler_cpu_time_switch(struct kernel_task *, struct kernel_task *);
 void scheduler_task_cpu_time_locked(const struct kernel_task *, uint64_t *, uint64_t *);
 
 void scheduler_group_usage_snapshot(struct kernel_task *, int, struct kernel_task_usage *);

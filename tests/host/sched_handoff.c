@@ -137,13 +137,23 @@ enum kernel_scheduler_status __wrap_scheduler_switch_claimed(struct kernel_task 
         assert(previous==&running && next==&peer);
         assert(running.state==KERNEL_THREAD_STATE_BLOCKED && running.wait.on_cpu);
         struct kernel_wait_token token={&running,kernel_wait_record_generation(&running.wait)};
-        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        assert(kernel_wait_notify_locked(&token,KERNEL_WAIT_WOKEN));
-        assert(running.wait.ready_pending && !running.ready_node.queued);
-        kernel_wait_switch_finish_locked(&running);cpu.switch_previous=0;
-        peer.state=KERNEL_THREAD_STATE_BLOCKED;
-        assert(scheduler_select_next_locked(&cpu,&peer,1)==&running);
-        kernel_wait_switch_finish_locked(&peer);cpu.switch_previous=0;
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            assert(kernel_wait_notify_locked(&token,KERNEL_WAIT_WOKEN));
+            assert(running.wait.ready_pending && !running.ready_node.queued);
+        }
+        unsigned before=lock_calls;
+        kernel_scheduler_switch_finish();
+        assert(lock_calls==before+1 && cpu.accounting_owner==&peer && !running.wait.on_cpu);
+        assert(running.usage.voluntary==1 && running.usage.kernel_ns==1);
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            peer.state=KERNEL_THREAD_STATE_BLOCKED;
+            assert(scheduler_select_next_locked(&cpu,&peer,1)==&running);
+        }
+        scheduler_cpu_time_switch_begin(&peer,&running);
+        kernel_scheduler_switch_finish();
+        assert(cpu.accounting_owner==&running && !peer.wait.on_cpu);
         assert(running.wait.on_cpu && !running.ready_node.queued);
     }
     return KERNEL_SCHEDULER_STATUS_OK;
@@ -158,8 +168,8 @@ void riscv_context_switch(struct riscv_switch_context *previous,
     const struct riscv_switch_context *next)
 {
     assert(previous==&running.context && next==&peer.context);
-    /* Runtime accounting has its own real domain hold after the MM/FPU seam. */
-    assert(lock_calls==3);
+    /* Accounting and the old context still belong to the source task. */
+    assert(lock_calls==2 && cpu.accounting_owner==&running);
     assert(!__wrap_scheduler_switch_claimed(&running,&peer));
 }
 static void setup(int policy, int priority, int next_priority)
@@ -332,6 +342,7 @@ static void fair_sleep_credit_case(uint64_t credit)
         scheduler_account_runtime_locked();
         assert(scheduler_select_next_locked(&cpu, &running, 1) == &peer);
     }
+    scheduler_cpu_time_switch_begin(&running, &peer);
     kernel_scheduler_switch_finish();
     assert(queue->min_vruntime == peer.ready_node.fair.key);
     now += 2 * KERNEL_SCHED_FAIR_NS;
@@ -378,6 +389,7 @@ static void fair_park_order_case(int nice, int policy, uint64_t gap, uint64_t wa
         assert(scheduler_select_next_locked(&cpu, &running, 1) ==
             (choose_oldest ? &peer : &new_peer));
     }
+    scheduler_cpu_time_switch_begin(&running,cpu.current);
     kernel_scheduler_switch_finish();
 }
 
@@ -514,6 +526,9 @@ int main(int argc,char **argv)
     setup(KERNEL_SCHED_OTHER,0,0);
     struct kernel_wait_token token;
     enum kernel_wait_wake_reason reason;
+    running.arch.user_mode=1;
+    cpu.accounting_owner=&running;
+    cpu.accounting_started_ticks=cpu.accounting_dispatch_ticks=now++;
     assert(!kernel_wait_prepare(0,0,0,&token));
     lock_calls=0;park_handoff=1;
     assert(!kernel_wait_park(&token,&reason) && reason==KERNEL_WAIT_WOKEN);

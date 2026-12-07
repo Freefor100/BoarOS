@@ -3128,7 +3128,7 @@ static void kernel_thread_finish(
     aarch64_pauth_switch(&next->arch.pauth);
     if (aarch64_mte_storage_active()) aarch64_mte_install_user_control(next->arch.tagged_addr_ctrl);
 #endif
-    scheduler_cpu_time_switch(current, next);
+    scheduler_cpu_time_switch_begin(current, next);
     arch_context_switch(&kernel_cpu_current()->discard_context, &next->context);
     kernel_scheduler_switch_finish();
 

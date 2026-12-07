@@ -10510,31 +10510,41 @@ void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address,
 #endif
 
 #if defined(__loongarch__)
-int kernel_mm_copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
-    size_t length,enum kernel_user_copy_direction direction,size_t *copied)
+unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *mm,uint64_t address,bool write,
+    struct kernel_raw_read_guard *guard)
 {
     struct kernel_mm_record *record;
-    if (mm->state!=KERNEL_MM_LIVE || resolve_record(mm,&record)) return 0;
-    bool write=direction==USER_COPY_OUT;
-    KERNEL_RAW_READ_SCOPE(guard,&record->metadata);
+    if (mm->state!=KERNEL_MM_LIVE || resolve_record(mm,&record)) return NULL;
+    kernel_raw_rwlock_read_acquire(&record->metadata,guard);
     int closed=pin_admission_closed(record);
-    if (closed==1 || (closed==2 && write)) return 0;
+    if (closed==1 || (closed==2 && write)) goto unavailable;
 
     uint64_t physical;
     if (!arch_mmu_user_base_page(&record->space,address,write ? KERNEL_MM_WRITE : KERNEL_MM_READ,
-        &physical)) return 0;
-    if (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) return 0;
+        &physical)) goto unavailable;
+    if (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) goto unavailable;
     if (write && record->alias_resident_count) {
         struct mm_file_alias_resident *resident=file_alias_resident(
             find_file_resident(record,address&~BOAROS_PAGE_MASK));
-        if (resident && kernel_page_cache_alias_active(&resident->alias)) return 0;
+        if (resident && kernel_page_cache_alias_active(&resident->alias)) goto unavailable;
     }
     void *page;
-    if (physical_page_map_owned(mm->allocator,physical,&page)) return 0;
-
+    if (physical_page_map_owned(mm->allocator,physical,&page)) goto unavailable;
     /* The PTE still owns the page, and a mapping editor or fork must take
      * the writer before revoking access. The bounded copy never waits. */
-    unsigned char *user=(unsigned char *)page+(address&BOAROS_PAGE_MASK);
+    return (unsigned char *)page+(address&BOAROS_PAGE_MASK);
+unavailable:
+    kernel_raw_rwlock_read_release(guard);
+    return NULL;
+}
+
+int kernel_mm_copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
+    size_t length,enum kernel_user_copy_direction direction,size_t *copied)
+{
+    struct kernel_raw_read_guard guard __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
+    bool write=direction==USER_COPY_OUT;
+    unsigned char *user=kernel_mm_borrow_ready_user(mm,address,write,&guard);
+    if (!user) return 0;
     size_t done=length;
     if (write) memcpy(user,buffer,length);
     else if (direction==USER_COPY_IN) memcpy(buffer,user,length);

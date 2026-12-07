@@ -434,16 +434,11 @@ enum kernel_scheduler_status kernel_wait_notify(const struct kernel_wait_token *
     (void)notify_token(token,reason);
     return KERNEL_SCHEDULER_STATUS_OK;
 }
-enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *token,
-    enum kernel_wait_wake_reason *reason)
+static enum kernel_scheduler_status park_owner(const struct kernel_wait_token *token,
+    struct kernel_wait_record *record,enum kernel_wait_wake_reason *reason)
 {
-    kernel_assert_can_block();
-    KERNEL_IRQ_SCOPE(park_irq);
-    if (!token || !reason || !token->task) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
-    if (token->task != kernel_wait_current_task()) __builtin_trap();
 #if BOAROS_MAX_CPUS > 1
-    struct kernel_wait_record *record_fast = kernel_wait_record_of(token->task);
-    uint64_t state_fast = kernel_wait_record_load(record_fast);
+    uint64_t state_fast = kernel_wait_record_load(record);
     if (kernel_wait_state_generation(state_fast) == token->generation && (state_fast & 3U) == KERNEL_WAIT_NOTIFIED) {
         *reason = (enum kernel_wait_wake_reason)((state_fast >> 2) & 3U);
         return KERNEL_SCHEDULER_STATUS_OK;
@@ -458,7 +453,6 @@ enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *to
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         if (!matches(token)) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-        struct kernel_wait_record *record = kernel_wait_record_of(token->task);
         if (kernel_wait_record_phase(record) == KERNEL_WAIT_PREPARED) {
             if (record->convert_deadline && record->convert_deadline(
                     record->clock_deadline,&record->deadline)==KERNEL_TIME_STATUS_DEADLINE_PASSED)
@@ -495,10 +489,24 @@ resumed:
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
     /* 调度交接已把CPU交还当前owner。NOTIFIED结果到本owner的finish前
      * 保持不变；IRQ仍关闭，无需为读取完成原因再次取得共享调度保护。 */
-    struct kernel_wait_record *record = kernel_wait_record_of(token->task);
+#if BOAROS_MAX_CPUS > 1
+    uint64_t state = kernel_wait_record_load(record);
+    if ((state & 3U) != KERNEL_WAIT_NOTIFIED || !record->on_cpu) __builtin_trap();
+    *reason = (enum kernel_wait_wake_reason)((state >> 2) & 3U);
+#else
     if (kernel_wait_record_phase(record) != KERNEL_WAIT_NOTIFIED || !record->on_cpu) __builtin_trap();
     *reason = kernel_wait_record_reason(record);
+#endif
     return KERNEL_SCHEDULER_STATUS_OK;
+}
+enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *token,
+    enum kernel_wait_wake_reason *reason)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    kernel_assert_can_block_local();
+    if (!token || !reason || !token->task) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
+    if (token->task!=kernel_wait_current_task()) __builtin_trap();
+    return park_owner(token,kernel_wait_record_of(token->task),reason);
 }
 enum kernel_scheduler_status kernel_wait_node_remove_sync(struct kernel_wait_node *node)
 {
@@ -508,15 +516,8 @@ enum kernel_scheduler_status kernel_wait_node_remove_sync(struct kernel_wait_nod
     while (kernel_wait_node_references(node)) kernel_wait_backend_quiesce();
     return KERNEL_SCHEDULER_STATUS_OK;
 }
-enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *token)
+static void finish_owner(struct kernel_wait_token *token,struct kernel_wait_record *record)
 {
-    kernel_assert_can_block();
-    if (!token || !token->task) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
-    if (token->task!=kernel_wait_current_task()) __builtin_trap();
-    KERNEL_IRQ_SCOPE(irq);
-    struct kernel_wait_record *record=kernel_wait_record_of(token->task);
-    if (!matches(token)) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-    if (kernel_wait_record_phase(record)==KERNEL_WAIT_COMMITTED) __builtin_trap();
     while (record->nodes) {
         struct kernel_wait_node *node=record->nodes;
         kernel_wait_queue_remove(node);
@@ -528,7 +529,32 @@ enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *token)
     record->deadline=0;record->convert_deadline=0;record->interruptible=0;
     kernel_wait_record_transition(record,token->generation,KERNEL_WAIT_FINISHED,KERNEL_WAIT_WOKEN);
     *token=(struct kernel_wait_token){0};
+}
+enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *token)
+{
+    kernel_assert_can_block();
+    if (!token || !token->task) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
+    if (token->task!=kernel_wait_current_task()) __builtin_trap();
+    KERNEL_IRQ_SCOPE(irq);
+    if (!matches(token)) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    struct kernel_wait_record *record=kernel_wait_record_of(token->task);
+    if (kernel_wait_record_phase(record)==KERNEL_WAIT_COMMITTED) __builtin_trap();
+    finish_owner(token,record);
     return KERNEL_SCHEDULER_STATUS_OK;
+}
+enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_token *token,
+    enum kernel_wait_wake_reason *reason)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    kernel_assert_can_block_local();
+    if (!token || !reason || !token->task) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
+    if (token->task!=kernel_wait_current_task()) __builtin_trap();
+    struct kernel_wait_record *record=kernel_wait_record_of(token->task);
+    enum kernel_scheduler_status status=park_owner(token,record,reason);
+    /* A successful park returns to this owner with a stable NOTIFIED result.
+     * Finish under the same interrupt scope and keep the token until borrows drain. */
+    if (!status) finish_owner(token,record);
+    return status;
 }
 void kernel_wait_switch_finish_locked(struct kernel_task *task)
 {

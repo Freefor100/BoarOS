@@ -509,8 +509,9 @@ void kernel_scheduler_switch_finish(void)
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         KERNEL_RUN_SET(runs);
         struct kernel_task *previous = cpu->switch_previous;
-        cpu->switch_previous = 0;
         if (previous == cpu->current || !cpu->current->wait.on_cpu) __builtin_trap();
+        scheduler_cpu_time_switch_finish(cpu);
+        cpu->switch_previous = 0;
         kernel_wait_switch_finish_locked(previous);
         trace_notify=kernel_ptrace_switch_finish_locked(previous,&traced);
         if (previous->state == KERNEL_THREAD_STATE_EXITED && previous->join)
@@ -599,7 +600,7 @@ enum kernel_scheduler_status scheduler_switch_claimed(
     if (aarch64_mte_storage_active()) aarch64_mte_install_user_control(next->arch.tagged_addr_ctrl);
 #endif
     /* 新栈完成handoff；raw已释放，IRQ仍关闭，旧任务尚不能再次运行/回收。 */
-    scheduler_cpu_time_switch(previous, next);
+    scheduler_cpu_time_switch_begin(previous, next);
     arch_context_switch(&previous->context, &next->context);
     kernel_scheduler_switch_finish();
     return KERNEL_SCHEDULER_STATUS_OK;
