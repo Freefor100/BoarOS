@@ -33,9 +33,7 @@
 #include <kernel/socket_control.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
-#if BOAROS_MAX_CPUS == 1
 #include "../vfs_objects.h"
-#endif
 #include <kernel/time.h>
 #include <kernel/uts.h>
 #include <kernel/uaccess.h>
@@ -1093,9 +1091,8 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
     }
     const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
     struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
-    struct kernel_memory_object *object=kernel_vfs_file_memory(backing);
-    if (object || kernel_vfs_node_hugetlb(node))
-        return memory_read(files,mm,description,node,object,cursor,request,position,1,linux_result);
+    if (node && (node->memory || node->hugetlb))
+        return memory_read(files,mm,description,node,node->memory,cursor,request,position,1,linux_result);
     if (tried_resident)
         return disk_read(files,mm,description,cursor,request,position,1,linux_result);
     return read_disk_file(files, mm, description, backing, cursor, request, position, 1, linux_result);
@@ -1868,10 +1865,9 @@ static enum kernel_files_status pread_iov_pinned(
     if (request > file_size - position) {
         request = file_size - position;
     }
-    struct kernel_memory_object *object=kernel_vfs_file_memory(backing);
-    if (object || kernel_vfs_node_hugetlb(node)) {
+    if (node && (node->memory || node->hugetlb)) {
         struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
-        return memory_read(files,mm,description,node,object,&cursor,request,position,0,linux_result);
+        return memory_read(files,mm,description,node,node->memory,&cursor,request,position,0,linux_result);
     }
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
     return read_disk_file(files, mm, description, backing, &cursor, request, position, 0, linux_result);

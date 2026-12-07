@@ -2996,13 +2996,6 @@ static int readahead_cancelled(struct kernel_page_cache *cache, struct readahead
     return job->cancelled;
 }
 
-static bool empty_stream_window(struct kernel_vfs_node *node, uint64_t first, unsigned pages)
-{
-    if ((kernel_vfs_node_size(node)>>BOAROS_PAGE_SHIFT)<first+pages) return false;
-    struct kernel_page_cache_entry *next=index_at_or_after(node,first);
-    return !next || next->page_index-first>=pages;
-}
-
 struct stream_completion {
     struct stream_read *work;
     uint64_t first;
@@ -3123,33 +3116,63 @@ static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct re
         if (owned<run || !mature) break;
     }
 Prepared:;
-    bool published=false;
+    unsigned begin=0,end=0;
     if (prepared>=minimum) {
-        pages=prepared;
         CACHE_SCOPE(publish,cache);
-        if (!job->cancelled && !record->stopping && empty_stream_window(node,first,pages)) {
-            for (unsigned start=0;start<pages;start+=READ_INDEX_BATCH) {
-                unsigned end=start+READ_INDEX_BATCH;
-                if (end>pages) end=pages;
-                for (unsigned i=start;i<end;i++)
+        if (!job->cancelled && !record->stopping &&
+            (kernel_vfs_node_size(node)>>BOAROS_PAGE_SHIFT)>=first+prepared) {
+            struct kernel_page_cache_entry *next=index_at_or_after(node,first);
+            /* A demand load may have won the index race for the head while
+             * we were preparing pages. Keep the still-missing range. */
+            while (begin<prepared && next && next->page_index==first+begin) {
+                begin++;
+                next=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,next);
+            }
+            end=prepared;
+            if (next && next->page_index-first<end) end=(unsigned)(next->page_index-first);
+            if (end-begin<minimum) end=begin;
+            for (unsigned start=begin;start<end;start+=READ_INDEX_BATCH) {
+                unsigned limit=start+READ_INDEX_BATCH;
+                if (limit>end) limit=end;
+                for (unsigned i=start;i<limit;i++)
                     prepare_entry_publication(work->entries[i],KERNEL_PAGE_CACHE_STATUS_BUSY);
                 {
                     CACHE_INDEX_SCOPE(index,node);
-                    for (unsigned i=start;i<end;i++)
+                    for (unsigned i=start;i<limit;i++)
                         if (cache_page_insert(&node->cache_pages,work->entries[i])) __builtin_trap();
                 }
-                for (unsigned i=start;i<end;i++) account_entry_publication(cache,work->entries[i]);
+                for (unsigned i=start;i<limit;i++) account_entry_publication(cache,work->entries[i]);
             }
-            published=true;
         }
     }
-    if (!published) {
-        for (unsigned i=0;i<prepared;i++)
-            (void)abandon_entry(cache,work->entries[i],KERNEL_PAGE_CACHE_STATUS_OK);
+    for (unsigned i=0;i<begin;i++)
+        (void)abandon_entry(cache,work->entries[i],KERNEL_PAGE_CACHE_STATUS_OK);
+    for (unsigned i=end;i<prepared;i++)
+        (void)abandon_entry(cache,work->entries[i],KERNEL_PAGE_CACHE_STATUS_OK);
+    if (begin==end) {
         foreground_workspace_put(cache,lease);
-        return skipped;
+        return skipped+begin;
+    }
+    if (begin || end!=prepared) {
+        const uint64_t start=(first+begin)<<BOAROS_PAGE_SHIFT;
+        const uint64_t limit=(first+end)<<BOAROS_PAGE_SHIFT;
+        unsigned kept=0;
+        for (unsigned i=0;i<count;i++) {
+            struct file_read_span span=work->spans[i];
+            uint64_t span_end=span.offset+span.size;
+            if (span_end<=start || span.offset>=limit) continue;
+            if (span.offset<start) {
+                span.buffer=(unsigned char *)span.buffer+(start-span.offset);
+                span.offset=start;
+            }
+            if (span_end>limit) span_end=limit;
+            span.size=(size_t)(span_end-span.offset);
+            work->spans[kept++]=span;
+        }
+        count=kept;
     }
 
+    pages=end-begin;
     struct stream_completion progress={.work=work,.first=first};
     const struct file_read_completion completion={complete_stream_span,&progress};
     (void)kernel_vfs_node_pread_batch(node,work->spans,count,&work->backend,
@@ -3166,7 +3189,7 @@ Prepared:;
         if (pages>record->statistics.readahead_peak_pages) record->statistics.readahead_peak_pages=pages;
     }
     foreground_workspace_put(cache,lease);
-    return skipped+pages;
+    return skipped+end;
 }
 
 static void readahead_load(struct kernel_page_cache *cache, struct readahead_job *job,

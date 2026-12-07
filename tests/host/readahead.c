@@ -4,6 +4,21 @@
 
 static unsigned char contents[100*BOAROS_PAGE_SIZE+37];
 static unsigned reject_cluster, cluster_entered, release_cluster;
+static unsigned pause_preparation, preparation_entered, resume_preparation;
+
+enum physical_page_status __real_physical_page_try_contiguous(
+    struct physical_page_allocator *, unsigned, uint64_t *);
+
+enum physical_page_status __wrap_physical_page_try_contiguous(
+    struct physical_page_allocator *allocator, unsigned order, uint64_t *physical)
+{
+    enum physical_page_status result=__real_physical_page_try_contiguous(allocator,order,physical);
+    if (!result && __atomic_exchange_n(&pause_preparation,0,__ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&preparation_entered,1,__ATOMIC_RELEASE);
+        while (!__atomic_load_n(&resume_preparation,__ATOMIC_ACQUIRE)) sched_yield();
+    }
+    return result;
+}
 
 void kernel_cgroup_put(struct kernel_cgroup *group)
 {
@@ -344,6 +359,34 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     puts("PASS one cancellation retires the active window and its queued continuation");
 }
 
+static void demand_during_preparation(struct kernel_open_file_description *file,
+    struct kernel_page_cache *cache)
+{
+    cold_stream(file,cache);
+    const unsigned pages=KERNEL_PAGE_CACHE_STREAM_PAGES<96 ? KERNEL_PAGE_CACHE_STREAM_PAGES : 96;
+    static unsigned char buffer[65536];
+    const unsigned prefix=sizeof(buffer)/BOAROS_PAGE_SIZE;
+    struct kernel_page_cache_statistics before=readahead_stats(cache);
+    __atomic_store_n(&pause_preparation,1,__ATOMIC_RELEASE);
+    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,pages,0).cookie);
+    uint64_t deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
+    while (!__atomic_load_n(&preparation_entered,__ATOMIC_ACQUIRE) &&
+           kernel_time_monotonic_ns()<deadline) sched_yield();
+    assert(__atomic_load_n(&preparation_entered,__ATOMIC_ACQUIRE));
+
+    size_t copied=0;
+    assert(!kernel_open_file_pread(file,0,buffer,sizeof(buffer),&copied));
+    assert(copied==sizeof(buffer) && !memcmp(buffer,contents,copied));
+    __atomic_store_n(&resume_preparation,1,__ATOMIC_RELEASE);
+    wait_prediction(cache,before.readahead_completed+1);
+
+    struct kernel_page_cache_statistics after=readahead_stats(cache);
+    assert(after.readahead_batches==before.readahead_batches+1);
+    assert(after.readahead_loaded==before.readahead_loaded+pages-prefix);
+    for (unsigned i=0;i<pages;i++) cached_page(file,i);
+    puts("PASS concurrent demand preserves the prepared readahead suffix");
+}
+
 static void forward_seek_prediction(struct kernel_open_file_description *file,struct kernel_page_cache *cache)
 {
     cold_stream(file,cache);
@@ -406,6 +449,7 @@ int main(int argc,char **argv)
     prediction_boundaries(file,&cache);
     demand_window_and_error_prefix(file,&cache);
     wide_stream(file,&cache);
+    demand_during_preparation(file,&cache);
     forward_seek_prediction(file,&cache);
     positioned_read_ahead(file,&cache);
     initial_read_ahead(file,&cache);
