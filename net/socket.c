@@ -5254,8 +5254,8 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
             return -KERNEL_EIO;
         /* State cannot change before registration; notification may precede park. */
         uintptr_t interrupts = socket_state_unlock_wait(&state);
-        enum kernel_scheduler_status status = kernel_wait_park(&token, &reason);
-        if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+        enum kernel_scheduler_status status = kernel_wait_park_and_finish(&token, &reason);
+        if (status && kernel_wait_finish(&token)) __builtin_trap();
         arch_interrupt_restore(interrupts);
         if (status != KERNEL_SCHEDULER_STATUS_OK) return -KERNEL_EIO;
         if (reason == KERNEL_WAIT_TIMEOUT && target_ns && kernel_time_monotonic_ns() >= target_ns)
@@ -5265,6 +5265,9 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
             kernel_signal_note_syscall_restart(kernel_task_current());
             return -KERNEL_ERESTARTSYS;
         }
+        /* The UDP reader always takes the endpoint lock to claim a record.
+         * Let that attempt check readiness after a normal notification. */
+        if (reason == KERNEL_WAIT_WOKEN && request && kernel_socket_is_udp(socket)) return 0;
     }
 }
 
