@@ -395,7 +395,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
     struct kernel_mm *mm, uint64_t user_destination, const void *kernel_source,
     size_t size, size_t *bytes_copied)
 {
-#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64))
     /* The active caller needs no pin cursor for a one-shot copy. The
      * fault resolver still handles an absent or protected destination. */
     int native = local_user_mm(mm);
@@ -439,7 +439,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
 #endif
     if (size>first && size-first<=BOAROS_PAGE_SIZE && mm && kernel_source &&
         bytes_copied && !kernel_user_range_check(user_destination,size)
-#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64))
         && !native
 #elif ARCH_UACCESS_NATIVE
         && !local_user_mm(mm)

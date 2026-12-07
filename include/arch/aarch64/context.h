@@ -58,7 +58,6 @@ static inline void arch_cpu_wait(void)
     __asm__ volatile("wfi" ::: "memory");
 }
 
-void *arch_current_thread_get(void);
 void arch_current_thread_set(void *);
 
 #endif

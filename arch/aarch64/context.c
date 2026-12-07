@@ -11,11 +11,6 @@ void aarch64_user_enter(struct aarch64_user_frame *, const struct aarch64_pauth_
 void aarch64_fpsimd_save(struct aarch64_fpsimd_state *);
 void aarch64_fpsimd_restore(const struct aarch64_fpsimd_state *);
 
-void *arch_current_thread_get(void)
-{
-    return kernel_cpu_current()->executing_task;
-}
-
 void arch_current_thread_set(void *thread)
 {
     kernel_cpu_current()->executing_task = thread;

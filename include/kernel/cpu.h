@@ -139,6 +139,13 @@ static inline struct kernel_cpu *kernel_cpu_current(void)
     return cpu;
 }
 
+#if defined(BOAROS_ARCH_AARCH64)
+static inline void *arch_current_thread_get(void)
+{
+    return kernel_cpu_current()->executing_task;
+}
+#endif
+
 static inline unsigned kernel_cpu_logical_id(void)
 {
 #if BOAROS_MAX_CPUS > 1
