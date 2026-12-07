@@ -331,12 +331,13 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
         __atomic_store_n(&file->read_end,end,__ATOMIC_RELAXED);
         __atomic_store_n(&file->read_sequential,READ_TRACKED|(wide?READ_WIDE:0),__ATOMIC_RELAXED);
         previous_end=file->readahead_end;cookie=file->readahead_cookie;
-        /* Start a large sequential continuation one demand read before the
-         * current window is exhausted. Extend from its end, leaving pages
-         * still covered by a queued or running producer to that producer. */
-        if (wide && previous_end>next_unread &&
-            previous_end-next_unread<=((count-1)>>BOAROS_PAGE_SHIFT)+1)
-            ahead_first=previous_end;
+        /* Queue the successor while the reader is still consuming the
+         * current window. The active job owns its original range. */
+        if (wide && previous_end>next_unread) {
+            uint64_t lead=((count-1)>>BOAROS_PAGE_SHIFT)+1;
+            if (file->readahead_pages==maximum && lead<maximum/2U) lead=maximum/2U;
+            if (previous_end-next_unread<=lead) ahead_first=previous_end;
+        }
         queue=sequential && ahead_first>=previous_end &&
             (previous_end || (end>>BOAROS_PAGE_SHIFT)>(last_end>>BOAROS_PAGE_SHIFT));
 #if BOAROS_PAGE_SIZE > 4096
@@ -365,7 +366,8 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
                 else if (!published.cookie) file->readahead_pages=initial;
             }
         }
-        if (!keep && published.cookie) kernel_page_cache_cancel_readahead(cache,published.cookie);
+        if (!keep && published.cookie && published.cookie!=cookie)
+            kernel_page_cache_cancel_readahead(cache,published.cookie);
     }
 }
 #endif

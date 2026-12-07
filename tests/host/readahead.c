@@ -5,6 +5,11 @@
 static unsigned char contents[100*BOAROS_PAGE_SIZE+37];
 static unsigned reject_cluster, cluster_entered, release_cluster;
 
+void kernel_cgroup_put(struct kernel_cgroup *group)
+{
+    assert(!group);
+}
+
 static enum kernel_block_status read_with_cluster_failure(
     void *context,uint64_t offset,void *data,size_t size)
 {
@@ -276,7 +281,7 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,100,0).cookie);
     wait_prediction(cache,before.readahead_completed+1);
     after=readahead_stats(cache);
-    assert(after.readahead_batches==before.readahead_batches+2);
+    assert(after.readahead_batches==before.readahead_batches+1);
     assert(after.readahead_loaded==before.readahead_loaded+68);
     for (unsigned i=0;i<100;i++) cached_page(file,i);
     puts("PASS shared cached prefix keeps a contiguous speculative suffix");
@@ -284,6 +289,8 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
 
     cold_stream(file,cache);
     before=readahead_stats(cache);
+    __atomic_store_n(&cluster_entered,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&release_cluster,0,__ATOMIC_RELAXED);
     __atomic_store_n(&reject_cluster,1,__ATOMIC_RELEASE);
     assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),first,predicted,0).cookie);
     uint64_t deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
@@ -311,6 +318,30 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     assert(after.readahead_failed==before.readahead_failed+predicted);
     assert(after.readahead_loaded==before.readahead_loaded);
     puts("PASS an active demand retries after its clustered prefetch fails");
+
+    cold_stream(file,cache);
+    before=readahead_stats(cache);
+    __atomic_store_n(&cluster_entered,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&release_cluster,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&reject_cluster,1,__ATOMIC_RELEASE);
+    struct kernel_vfs_node *node=kernel_open_file_node(file);
+    struct kernel_page_cache_prediction head=kernel_page_cache_readahead(cache,node,first,predicted,0);
+    assert(head.cookie);
+    deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
+    while (!__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE) && kernel_time_monotonic_ns()<deadline)
+        sched_yield();
+    assert(__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE));
+    struct kernel_page_cache_prediction tail=kernel_page_cache_readahead(cache,node,head.end,predicted,head.cookie);
+    assert(tail.cookie==head.cookie && tail.end>head.end);
+    assert(readahead_stats(cache).readahead_queued==before.readahead_queued+2);
+    kernel_page_cache_cancel_readahead(cache,head.cookie);
+    __atomic_store_n(&release_cluster,1,__ATOMIC_RELEASE);
+    wait_prediction(cache,before.readahead_completed+2);
+    uint64_t physical;
+    size_t valid;
+    assert(kernel_open_file_lookup_page(file,head.end,&physical,&valid)==KERNEL_PAGE_CACHE_STATUS_NOT_FOUND);
+    assert(readahead_stats(cache).readahead_cancelled==before.readahead_cancelled+2);
+    puts("PASS one cancellation retires the active window and its queued continuation");
 }
 
 static void forward_seek_prediction(struct kernel_open_file_description *file,struct kernel_page_cache *cache)

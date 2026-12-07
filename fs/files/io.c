@@ -865,11 +865,11 @@ static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_de
 
 static enum kernel_files_status read_disk_file(
     struct kernel_files *files, struct kernel_mm *mm, struct kernel_open_file_description *file,
+    const struct kernel_vfs_file *backing,
     struct kernel_uaccess_iov_cursor *cursor, uint64_t request, uint64_t position, int advance,
     int64_t *result)
 {
     if (request<=1024 && cache_read_eligible(file,cursor,request,kernel_open_file_flags(file))) {
-        const struct kernel_vfs_file *backing=kernel_vfs_data_file(&file->file);
         size_t copied;
         bool complete=true;
         {
@@ -1098,7 +1098,7 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
         return memory_read(files,mm,description,node,object,cursor,request,position,1,linux_result);
     if (tried_resident)
         return disk_read(files,mm,description,cursor,request,position,1,linux_result);
-    return read_disk_file(files, mm, description, cursor, request, position, 1, linux_result);
+    return read_disk_file(files, mm, description, backing, cursor, request, position, 1, linux_result);
 }
 
 static enum kernel_files_status read_socket_pinned(
@@ -1430,7 +1430,7 @@ enum kernel_files_status kernel_files_read(
 #endif
                                    ;
                 if (__builtin_expect(lock_skip == 0U, 1)) {
-                    copied = kernel_page_cache_try_read_user(&description->file,
+                    copied = kernel_page_cache_try_read_user(kernel_vfs_data_file(&description->file),
                         description->offset, mm, user_buffer, (size_t)count,NULL);
                     description->offset += copied;
                     tried_resident = true;
@@ -1857,7 +1857,10 @@ static enum kernel_files_status pread_iov_pinned(
         struct kernel_uaccess_iov_cursor direct_cursor={iov,iov_count,0,0};
         return direct_read(files,mm,description,&direct_cursor,request,position,0,linux_result);
     }
-    file_size = kernel_open_file_size(description);
+    const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
+    struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
+    file_size = kind == KERNEL_OPEN_FILE_KIND_REGULAR && node ?
+        kernel_vfs_node_size(node) : kernel_open_file_size(description);
     if (position >= file_size) {
         *linux_result = 0;
         return KERNEL_FILES_STATUS_OK;
@@ -1865,15 +1868,13 @@ static enum kernel_files_status pread_iov_pinned(
     if (request > file_size - position) {
         request = file_size - position;
     }
-    const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
-    struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
     struct kernel_memory_object *object=kernel_vfs_file_memory(backing);
     if (object || kernel_vfs_node_hugetlb(node)) {
         struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
         return memory_read(files,mm,description,node,object,&cursor,request,position,0,linux_result);
     }
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
-    return read_disk_file(files, mm, description, &cursor, request, position, 0, linux_result);
+    return read_disk_file(files, mm, description, backing, &cursor, request, position, 0, linux_result);
 }
 
 enum kernel_files_status kernel_files_pread(
