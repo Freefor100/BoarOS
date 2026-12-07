@@ -5549,6 +5549,7 @@ struct writeback_workspace {
 /* Mapped writeback borrows the original pages. A batch can populate more
  * than one device request without reserving more private versions. */
 enum {
+    FOREGROUND_GROWTH_WRITEBACK_BYTES = 512U * 1024U,
     BACKGROUND_DEVICE_PAGES = (1024U * 1024U) / BOAROS_PAGE_SIZE,
     BACKGROUND_MAPPED_PAGES = BACKGROUND_DEVICE_PAGES < BACKGROUND_SCAN_PAGES ?
         BACKGROUND_DEVICE_PAGES : BACKGROUND_SCAN_PAGES,
@@ -6098,8 +6099,8 @@ static void write_admission_window(void *argument)
     struct kernel_page_cache_entry *single;
     struct kernel_page_cache_entry **selected=workspace?workspace->selected:&single;
     size_t capacity=request->caller_writeback?
-        (workspace?BOAROS_PAGE_CACHE_WRITEBACK_PAGES:1):r->writeback_capacity;
-    if (capacity>BOAROS_PAGE_CACHE_WRITEBACK_PAGES) __builtin_trap();
+        (workspace?workspace->capacity:1):r->writeback_capacity;
+    if (capacity>KERNEL_VFS_GROWTH_WRITEBACK_MAX) __builtin_trap();
     size_t count=0;
     {
         CACHE_SCOPE(guard,cache);
@@ -6179,15 +6180,29 @@ static void write_admission_window(void *argument)
 
 static void write_admission_local(struct write_admission_request *request)
 {
-    union foreground_workspace *lease=foreground_workspace_take(request->cache);
-    struct writeback_workspace work;
-    if (lease) {
-        work=writeback_storage_view(&lease->writeback);
-        request->workspace=&work;
+    struct kernel_page_cache *cache=request->cache;
+    const struct kernel_vfs_instance *instance=request->node->instance;
+    size_t bytes=instance->writeback_window_bytes;
+    if (bytes>FOREGROUND_GROWTH_WRITEBACK_BYTES) bytes=FOREGROUND_GROWTH_WRITEBACK_BYTES;
+    size_t pages=bytes/BOAROS_PAGE_SIZE;
+    bool wide=false;
+    if (request->space_pressure && pages>BOAROS_PAGE_CACHE_WRITEBACK_PAGES) {
+        CACHE_SCOPE(guard,cache);
+        wide=kernel_vfs_node_dirty_pages(request->node)->count>=pages;
     }
+    struct writeback_workspace work;
+    /* Reuse the device-sized growth window when the mount has enough dirty
+     * data to release several delayed-allocation reservations together. */
+    if (wide && writeback_workspace_init(cache,&work,pages)) wide=false;
+    union foreground_workspace *lease=wide?NULL:foreground_workspace_take(cache);
+    if (lease)
+        work=writeback_storage_view(&lease->writeback);
+    if (wide || lease)
+        request->workspace=&work;
     write_admission_window(request);
     request->workspace=NULL;
-    if (lease) foreground_workspace_put(request->cache,lease);
+    if (wide) writeback_workspace_release(cache,&work);
+    if (lease) foreground_workspace_put(cache,lease);
 }
 static int write_admission(struct kernel_page_cache *cache,struct kernel_vfs_node *node,int space_pressure)
 {
@@ -6509,8 +6524,8 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
         return result;
     }
     reclaim_window_memory(cache);
-    size_t large_capacity=(512U * 1024U) / BOAROS_PAGE_SIZE;
-    _Static_assert((512U * 1024U) / BOAROS_PAGE_SIZE <= KERNEL_VFS_GROWTH_WRITEBACK_MAX,
+    size_t large_capacity=FOREGROUND_GROWTH_WRITEBACK_BYTES / BOAROS_PAGE_SIZE;
+    _Static_assert(FOREGROUND_GROWTH_WRITEBACK_BYTES / BOAROS_PAGE_SIZE <= KERNEL_VFS_GROWTH_WRITEBACK_MAX,
         "a growth window must fit the backend span array");
     struct writeback_workspace work={0};
     size_t capacity=multiple?BOAROS_PAGE_CACHE_WRITEBACK_PAGES:1;
