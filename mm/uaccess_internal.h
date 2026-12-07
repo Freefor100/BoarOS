@@ -32,7 +32,8 @@ int kernel_mm_local_secret_address(struct kernel_mm *,uint64_t address);
 #if defined(__loongarch__)
 enum kernel_user_copy_direction { USER_COPY_IN, USER_COPY_OUT, USER_COPY_STRING };
 #define KERNEL_MM_SHORT_COPY_BYTES 256U
-/* At most 256 bytes within one validated user page in the caller's live MM. */
+#define KERNEL_MM_READY_COPY_BYTES 4096U
+/* One validated base page, with a bounded copy under page-table read protection. */
 int kernel_mm_copy_ready_short(struct kernel_mm *,uint64_t address,void *buffer,
     size_t length,enum kernel_user_copy_direction,size_t *copied);
 enum kernel_mm_status kernel_mm_copy_local_secret(struct kernel_mm *,uint64_t address,

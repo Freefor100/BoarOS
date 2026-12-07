@@ -427,14 +427,13 @@ enum kernel_uaccess_status kernel_copy_to_user(
 #endif
     size_t first=BOAROS_PAGE_SIZE-(user_destination&BOAROS_PAGE_MASK);
 #if defined(__loongarch__)
-    /* A one-shot copy within one destination page owns the pin until the
-     * last byte. Batched callers keep using the reusable write cursor. */
+    /* A bounded copy can finish under page-table read protection. The pin
+     * path is for copies that need to continue after releasing it. */
     if (size && size <= first && mm && kernel_source && bytes_copied) {
         *bytes_copied = 0;
         if (user_range_check(user_destination, size))
             return KERNEL_UACCESS_STATUS_FAULT;
-        const size_t direct_limit = BOAROS_MAX_CPUS == 1 ? 1024U : KERNEL_MM_SHORT_COPY_BYTES;
-        if (size<=direct_limit && copy_ready_short(mm,user_destination,
+        if (size<=KERNEL_MM_READY_COPY_BYTES && copy_ready_short(mm,user_destination,
             (void *)kernel_source,size,USER_COPY_OUT,bytes_copied)) {
             COST_ADD(COPY_TO_USER,size);
             return KERNEL_UACCESS_STATUS_OK;
@@ -498,7 +497,7 @@ enum kernel_uaccess_status kernel_copy_from_user(
 #endif
     user_source = canonical;
 #if defined(__loongarch__)
-    if (size<=KERNEL_MM_SHORT_COPY_BYTES && size<=BOAROS_PAGE_SIZE-(user_source&BOAROS_PAGE_MASK) &&
+    if (size<=KERNEL_MM_READY_COPY_BYTES && size<=BOAROS_PAGE_SIZE-(user_source&BOAROS_PAGE_MASK) &&
         copy_ready_short(mm,user_source,kernel_destination,size,USER_COPY_IN,bytes_copied)) {
         COST_ADD(COPY_FROM_USER,size);COST_IO_ADD(3,size);
         return KERNEL_UACCESS_STATUS_OK;
