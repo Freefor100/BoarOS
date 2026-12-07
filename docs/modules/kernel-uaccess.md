@@ -49,7 +49,8 @@ flowchart TD
 在 LoongArch 64、宿主测试模型、跨进程/非当前激活地址空间拷贝，以及 `kernel_user_cmpxchg_u32()` 原子操作中，内核经由软件页表固定协议访问用户物理页：
 
 - **固定借用与缺页修复**：每个基页片段先尝试 `kernel_mm_pin_user_page()`——在 MM 的 `metadata` 读锁（`KERNEL_RAW_RANK_MM = 15`）内查表、校验 `USER|READ` 或 `USER|WRITE` 权限、递增物理页引用计数及地址空间的 `access_pins`/`write_pins`，返回直接映射指针。若目标页尚未驻留或需要写时复制，则自动调用 `kernel_mm_resolve_user_pin()` 装页并重新固定。实际 `memcpy` 与原子指令全部在锁外完成，结束后立即归还借用令牌（`kernel_mm_unpin_user_page`）。
-- **两项热路径优化**：
+- **驻留页内直接复制。** LoongArch 上，一次 `kernel_copy_from_user()` 或 `kernel_copy_to_user()` 的固定长度请求若全部落在同一个常驻基础页内、且长度至多为 4 KiB，内核可在页表读保护下直接复制。页表项在整个复制期间持有物理页，不必为这次访问另登记页引用。共享文件映射的写入继续取得页缓存写借用，缺页与写时复制沿原路径处理。
+- **复用已固定的页**：
   - **写游标缓存（`struct kernel_uaccess_write_cursor`）**：供文件读等连续分片写入同一用户页的场景复用当前已固定的页句柄，直到跨页或结束前才归还（在 RISC-V 本核空间上仍自动切入 `local_copy`）；
   - **跨双页批量固定（`copy_to_user_pair`）**：对于恰好跨越两张相邻基页的写入，通过 `kernel_uaccess_pin_user_pair()` 尝试一次借用两页并成对归还（仅首页触发缺页，次页通过 `kernel_mm_try_pin_user_page()` 就地借用已驻留页），减少锁往返。
 - **用户态 32 位原子比较交换（`kernel_user_cmpxchg_u32`）**：要求 4 字节对齐且位于用户地址空间内，以写权限固定目标页（完成必要的按需装页与 CoW）后，在直接映射地址上执行 `__atomic_compare_exchange_n(..., __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)` 并返回旧值，支撑 `futex` 等待与唤醒的原子语义。

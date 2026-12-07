@@ -2951,7 +2951,7 @@ static __attribute__((always_inline)) inline enum kernel_mm_status pin_mapping_r
     if (physical_page_map_owned(mm->allocator, head, &pointer) !=
         PHYSICAL_PAGE_STATUS_OK) return KERNEL_MM_STATUS_PAGE_ACCESS;
     pointer=(unsigned char *)pointer+(physical-head);
-    if (cache_write) {
+    if (cache_write && record->alias_resident_count) {
         struct mm_file_alias_resident *resident = file_alias_resident(
             find_file_resident(record, address & ~BOAROS_PAGE_MASK));
         if (resident && kernel_page_cache_alias_active(&resident->alias)) {
