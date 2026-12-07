@@ -34,6 +34,7 @@ static inline int kernel_uaccess_iov_validate(struct kernel_uaccess_iov_snapshot
     for (size_t i=0;i<count;i++)
         if (iov[i].length>INT64_MAX) return -KERNEL_EINVAL;
     for (size_t i=0;i<count;i++) {
+        iov[i].base = kernel_user_buffer_address(iov[i].base);
         if (count==1 && iov[i].length>KERNEL_FILES_MAX_RW_COUNT)
             iov[i].length=KERNEL_FILES_MAX_RW_COUNT;
         if (kernel_user_range_check(iov[i].base,iov[i].length) ||

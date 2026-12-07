@@ -29,6 +29,15 @@ class ProtocolTests(unittest.TestCase):
                 self.assertFalse(compare(normalize(GOOD, ['result']),
                     normalize(GOOD.replace('0 0 3 1 0 616263', changed), ['result']))[0])
 
+    def test_capget_fault_prefix_checks_accessible_words(self):
+        name = 'capget.output-prefix'
+        stream = f'ABI BEGIN 1\nABI {name} -14 14 -1 -1 0 0000000000000000{{}}\nABI END 1\n'
+        short = normalize(stream.format('5a5a5a5a'), [name])
+        full = normalize(stream.format('00000000'), [name])
+        self.assertEqual(short, full)
+        with self.assertRaisesRegex(ValueError, 'invalid capget fault prefix'):
+            normalize(stream.format('005a5a5a'), [name])
+
     def test_inputs_are_snapshotted_before_linux_build(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

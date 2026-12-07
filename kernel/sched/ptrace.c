@@ -1,5 +1,9 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
 #endif
 #include "private.h"
 #include "ptrace_internal.h"
@@ -8,7 +12,7 @@
 #include <kernel/uaccess.h>
 #include <string.h>
 
-enum { TRACEME=0,PEEKTEXT=1,PEEKDATA,PEEKUSER,POKETEXT,POKEDATA,POKEUSER,CONT,KILL,
+enum { TRACEME=0,PEEKTEXT=1,PEEKDATA,PEEKUSER,POKETEXT,POKEDATA,POKEUSER,CONT,KILL,SINGLESTEP,
     ATTACH=16,DETACH,SYSCALL=24,SETOPTIONS=0x4200,GETEVENTMSG,GETSIGINFO,SETSIGINFO,
     GETREGSET,SETREGSET,SEIZE,INTERRUPT,LISTEN,GETSIGMASK=0x420a,SETSIGMASK,
     GET_SYSCALL_INFO=0x420e };
@@ -33,6 +37,9 @@ static int ensure_state(struct kernel_task *t)
 
 void kernel_ptrace_dispose(struct kernel_task *t)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    aarch64_hwdebug_dispose(t, &scheduler.identity_heap);
+#endif
     struct kernel_ptrace_state *s=state(t);
     if (!s) return;
     if (s->tracer || s->first || s->access || s->access_target || s->token.task || s->credentials) __builtin_trap();
@@ -78,6 +85,9 @@ static const struct kernel_credentials *unlink_locked(struct kernel_task *t)
     else s->tracer->ptrace->first=s->next;
     if (s->next) s->next->ptrace->previous=s->previous;
     s->next=s->previous=s->tracer=0;
+#if defined(BOAROS_ARCH_AARCH64)
+    aarch64_debug_set_step(&t->arch, 0);
+#endif
     const struct kernel_credentials *cred=s->credentials;
     s->credentials=0; s->pending=0;
     /* Detach restores a previously accepted job stop even if its signal is
@@ -165,7 +175,10 @@ static int prepare_stop_locked(struct kernel_task *t,unsigned status,uint64_t me
     if (park) {
         s->token=token; s->phase=TRACE_PARKING;
         s->message=message_pid ? (uint32_t)kernel_pid_number_in(message_pid,process_pid_active(s->tracer)) : message;
-        s->operation=operation; s->status=status; s->resume_signal=0;
+        s->operation=operation; s->status=status;
+        /* An explicit resume chooses a signal. If the tracer exits while
+         * parked, deliver the original pending signal. */
+        s->resume_signal=info ? info->signal : 0;
         s->why=(status>>16==TRACE_STOP || (!info && s->group_signal &&
             (status>>8)==s->group_signal)) ? 5 : 4;
         s->info=info ? *info : (struct kernel_signal_wait_info){.signal=(status>>8&255)==133 ? 5 : (status>>8)&255,
@@ -227,6 +240,8 @@ static void syscall_stop(struct kernel_task *t,unsigned op,struct arch_trap_fram
         if (op==1) {
 #if defined(BOAROS_ARCH_LOONGARCH)
             s->original_arg=frame->regs[4];
+#elif defined(BOAROS_ARCH_AARCH64)
+            s->original_arg=frame->user.x[0];
 #else
             s->original_arg=frame->a0;
 #endif
@@ -238,6 +253,8 @@ static void syscall_stop(struct kernel_task *t,unsigned op,struct arch_trap_fram
 #if defined(BOAROS_ARCH_LOONGARCH)
         original_nr=frame->regs[11];
         frame->era+=4;
+#elif defined(BOAROS_ARCH_AARCH64)
+        original_nr=frame->user.x[8];
 #else
         original_nr=frame->a7;
         frame->sepc+=4;
@@ -250,6 +267,9 @@ static void syscall_stop(struct kernel_task *t,unsigned op,struct arch_trap_fram
         kernel_signal_retire_replaced_restart(t,original_nr,frame->regs[11]);
         frame->era-=4;
         frame->regs[4]=t->ptrace->original_arg;
+#elif defined(BOAROS_ARCH_AARCH64)
+        kernel_signal_retire_replaced_restart(t,original_nr,frame->user.x[8]);
+        frame->user.x[0]=t->ptrace->original_arg;
 #else
         kernel_signal_retire_replaced_restart(t,original_nr,frame->a7);
         frame->sepc-=4;
@@ -267,6 +287,8 @@ int kernel_ptrace_seccomp(struct kernel_task *t,struct kernel_syscall_request *r
 #if defined(BOAROS_ARCH_LOONGARCH)
     frame->era+=4;
     frame->regs[4]=(uint64_t)-KERNEL_ENOSYS;
+#elif defined(BOAROS_ARCH_AARCH64)
+    frame->user.x[0]=(uint64_t)-KERNEL_ENOSYS;
 #else
     frame->sepc+=4;
     frame->a0=(uint64_t)-KERNEL_ENOSYS;
@@ -285,6 +307,8 @@ int kernel_ptrace_seccomp(struct kernel_task *t,struct kernel_syscall_request *r
 #if defined(BOAROS_ARCH_LOONGARCH)
     frame->era-=4;
     if ((int32_t)request->number>=0) frame->regs[4]=request->arguments[0];
+#elif defined(BOAROS_ARCH_AARCH64)
+    if ((int32_t)request->number>=0) frame->user.x[0]=request->arguments[0];
 #else
     frame->sepc-=4;
     if ((int32_t)request->number>=0) frame->a0=request->arguments[0];
@@ -306,7 +330,26 @@ int kernel_ptrace_syscall_enter(struct kernel_task *t,struct arch_trap_frame *f)
     return !t->terminate_requested;
 }
 void kernel_ptrace_syscall_exit(struct kernel_task *t,struct arch_trap_frame *f,uint64_t nr)
-{ (void)nr; syscall_stop(t,2,f); }
+{
+    (void)nr;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_debug_single_step(&t->arch)) {
+        /* AArch64 SVC retires into the kernel. Linux reports its completed
+         * step with SIGTRAP/SI_USER before normal signal delivery. */
+        kernel_signal_force_fault(t, 5, 0, 0);
+        return;
+    }
+#endif
+    syscall_stop(t,2,f);
+}
+
+#if defined(BOAROS_ARCH_AARCH64)
+void kernel_ptrace_step_signal_handler(struct kernel_task *t)
+{
+    /* This is a notification at handler entry, before the first instruction. */
+    (void)stop(t, STOP_STATUS(5, 0), 0, 0, NULL, NULL);
+}
+#endif
 
 void kernel_ptrace_user_return(struct kernel_task *t,struct arch_trap_frame *f)
 {
@@ -512,6 +555,17 @@ static int regset(struct kernel_task *caller,struct kernel_task *t,unsigned note
 {
 #if defined(__riscv)
     if(note==RISCV_VECTOR_NOTE)return riscv_vector_ptrace(caller,t,address,writing);
+#elif defined(BOAROS_ARCH_AARCH64)
+    if (note == AARCH64_NT_ARM_HW_BREAK || note == AARCH64_NT_ARM_HW_WATCH)
+        return aarch64_hwdebug_ptrace(caller, t, &scheduler.identity_heap, note, address, writing);
+    if (note == AARCH64_NT_ARM_SVE || note == AARCH64_NT_ARM_SSVE ||
+        note == AARCH64_NT_ARM_ZA || note == AARCH64_NT_ARM_ZT)
+        return aarch64_vector_ptrace(caller, t, note, address, writing);
+    if (note == AARCH64_NT_ARM_TAGGED_ADDR_CTRL) return aarch64_tagged_addr_ptrace(caller, t, address, writing);
+    if (note == AARCH64_NT_ARM_GCS) return aarch64_gcs_ptrace(caller, t, address, writing);
+    if (note == AARCH64_NT_ARM_PAC_MASK || note == AARCH64_NT_ARM_PAC_ENABLED_KEYS ||
+        note == AARCH64_NT_ARM_PACA_KEYS || note == AARCH64_NT_ARM_PACG_KEYS)
+        return aarch64_pauth_ptrace(caller, t, note, address, writing);
 #endif
     struct {uint64_t base,length;} iov;
     int error=copy_word_range(caller,&iov,address,sizeof(iov),1);
@@ -550,6 +604,15 @@ static int64_t syscall_info(struct kernel_task *caller,struct kernel_task *t,uin
     }
     int error=copy_word_range(caller,&info,data,size<actual?size:actual,0);
     return error?error:(int64_t)actual;
+}
+
+int kernel_ptrace_memory_allowed(struct kernel_task *target)
+{
+    /* The stopped-access owner excludes resumption and MM replacement.
+     * Revalidate dumpability using the credentials captured at attach. */
+    KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+    return kernel_exec_security_dumpable(target->exec_security) == 1 ||
+           kernel_credentials_capable(target->ptrace->credentials, KERNEL_CAP_SYS_PTRACE);
 }
 
 static int64_t stopped_request(struct kernel_task *caller,struct kernel_task *t,
@@ -594,16 +657,14 @@ static int64_t stopped_request(struct kernel_task *caller,struct kernel_task *t,
         int result=arch_ptrace_user(t,addr,&word,&s->original_arg,request==POKEUSER);
         return result || request==POKEUSER ? result : copy_word_range(caller,&word,data,8,0);
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    case AARCH64_PTRACE_PEEKMTETAGS: case AARCH64_PTRACE_POKEMTETAGS:
+        return aarch64_mte_ptrace(caller, t, addr, data, request == AARCH64_PTRACE_POKEMTETAGS);
+#endif
     case PEEKTEXT: case PEEKDATA: case POKETEXT: case POKEDATA: {
         int writing=request==POKETEXT || request==POKEDATA;
         size_t copied=0;
-        /* The attach credentials must still authorize access after exec.
-         * A stopped-access owner excludes resumption and MM replacement. */
-        {
-            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            if (kernel_exec_security_dumpable(t->exec_security)!=1 &&
-                !kernel_credentials_capable(s->credentials,KERNEL_CAP_SYS_PTRACE)) return -KERNEL_EIO;
-        }
+        if (!kernel_ptrace_memory_allowed(t)) return -KERNEL_EIO;
         int err=kernel_mm_remote_transfer(&t->mm,addr,&word,8,writing,1,&copied);
         if (err || copied!=8) return -KERNEL_EIO;
         return writing?0:copy_word_range(caller,&word,data,8,0);
@@ -648,8 +709,17 @@ int64_t kernel_ptrace_request(struct kernel_task *caller,uint64_t request,int32_
              * before LISTEN. It already owns the next stop; wake it now. */
             if (s->pending) resume_locked(s);
             return 0;
-        case CONT: case SYSCALL: case DETACH:
+        case CONT: case SYSCALL: case DETACH: case SINGLESTEP:
             if (data>64) return -KERNEL_EIO;
+#if defined(BOAROS_ARCH_AARCH64)
+            if (request == SINGLESTEP && !aarch64_debug_single_step(&t->arch)) {
+                struct arch_trap_frame *frame = (void *)(t->stack_high - sizeof(*frame));
+                frame->user.pstate |= AARCH64_PSTATE_SS;
+            }
+            aarch64_debug_set_step(&t->arch, request == SINGLESTEP);
+#else
+            if (request == SINGLESTEP) return -KERNEL_EIO;
+#endif
             s->resume_signal=(unsigned)data; s->syscalls=request==SYSCALL;
             s->resume_sender=kernel_pid_number_in(process_identity(caller,KERNEL_PID_TID),process_pid_active(t));
             s->resume_uid=kernel_credentials_task_locked(caller)->uid;
@@ -665,7 +735,7 @@ int64_t kernel_ptrace_request(struct kernel_task *caller,uint64_t request,int32_
         (void)kernel_signal_send_task(t,9,0);
         return 0;
     }
-    if (request==DETACH || request==CONT || request==SYSCALL) {
+    if (request==DETACH || request==CONT || request==SYSCALL || request==SINGLESTEP) {
         kernel_credentials_put(detached);
         return 0;
     }

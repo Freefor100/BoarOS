@@ -124,6 +124,7 @@ struct kernel_block_device {
     uint32_t raw_needs_flush;
     struct kernel_block_device *pressure_parent;
     uint8_t virtual_backing;
+    uint8_t raw_io_local; /* Raw data I/O may stay on the calling CPU. */
     uint64_t registration_generation;
     uint64_t writeback_epoch, flushed_writeback_epoch;
     struct kernel_block_usage usage;

@@ -8,7 +8,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `kill`
 
-- **编号与原型**：RV64 / LA64 `129`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 415–468 行及 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 1877–2071 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `129`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)及 [kernel/sched/signal.c](../../kernel/sched/signal.c)）
   ```c
   int kill(pid_t pid, int sig);
   ```
@@ -24,7 +24,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `tkill`
 
-- **编号与原型**：RV64 / LA64 `130`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 415–468 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `130`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   long ret = syscall(SYS_tkill, tid, sig);
   ```
@@ -36,7 +36,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `tgkill`
 
-- **编号与原型**：RV64 / LA64 `131`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 415–468 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `131`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   long ret = syscall(SYS_tgkill, tgid, tid, sig);
   ```
@@ -49,7 +49,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `sigaltstack`
 
-- **编号与原型**：RV64 / LA64 `132`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 71–92 行及 [kernel/signal_stack.c](../../kernel/signal_stack.c) 第 20–80 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `132`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)及 [kernel/signal_stack.c](../../kernel/signal_stack.c)）
   ```c
   int sigaltstack(const stack_t *ss, stack_t *old_ss);
   ```
@@ -60,11 +60,11 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
     - `SS_DISABLE(2)`：停用备用栈（安装时置此标志可忽略 `ss_sp` 与 `ss_size`）。
     - `SS_AUTODISARM(0x80000000)`：进入信号处理器时自动清零/解除当前备用栈（便于结合用户态协程切换 `swapcontext` 使用）。
 - **BoarOS 支持范围与限制**：
-  - 当正在备用栈上执行时尝试替换配置返回 `-EPERM`；含除 `SS_DISABLE`/`SS_AUTODISARM` 以外的模式位返回 `-EINVAL`；启用状态下 `ss_size` 小于架构最小约束（**RV64 `MINSIGSTKSZ = 2048` 字节，LA64 `MINSIGSTKSZ = 4096` 字节**）时返回 `-ENOMEM`。
+  - 当正在备用栈上执行时尝试替换配置返回 `-EPERM`；含除 `SS_DISABLE`/`SS_AUTODISARM` 以外的模式位返回 `-EINVAL`；启用状态下 `ss_size` 小于架构最小约束（**RV64 `MINSIGSTKSZ = 2048` 字节，LA64 `MINSIGSTKSZ = 4096` 字节，AArch64 `MINSIGSTKSZ = 5120` 字节**）时返回 `-ENOMEM`。
 
 ## `rt_sigsuspend`
 
-- **编号与原型**：RV64 / LA64 `133`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 304–334 行及 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 2267–2303 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `133`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)及 [kernel/sched/signal.c](../../kernel/sched/signal.c)）
   ```c
   int rt_sigsuspend(const sigset_t *mask, size_t sigsetsize);
   ```
@@ -76,28 +76,30 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `rt_sigaction`
 
-- **编号与原型**：RV64 / LA64 `134`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 94–143 行及 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 622–705 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `134`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 及 [kernel/sched/signal.c](../../kernel/sched/signal.c)）
   ```c
-  /* 内核 raw ABI 使用不含 sa_restorer 的 24 字节布局；区别于 C 库 sigaction(2) */
+  /* RV64 / LA64 原始 ABI 为 24 字节（无 sa_restorer）；AArch64 为 32 字节（含 sa_restorer） */
   long ret = syscall(SYS_rt_sigaction, signum, &kact, &koldact, 8UL);
   ```
 - **参数与宏解析**：
   - `signum`：`1..64`（禁止修改 `SIGKILL(9)` 与 `SIGSTOP(19)`）。
-  - 内核态结构布局（`24` 字节）：`{ uint64_t handler; uint64_t flags; uint64_t mask; }`，其中 `handler` 可设为 `SIG_DFL(0)`、`SIG_IGN(1)` 或用户态处理函数地址。
+  - 内核态结构布局：RV64 / LA64 为 `24` 字节 `{ uint64_t handler; uint64_t flags; uint64_t mask; }`；AArch64 为 `32` 字节 `{ uint64_t handler; uint64_t flags; uint64_t restorer; uint64_t mask; }`，其中 `handler` 可设为 `SIG_DFL(0)`、`SIG_IGN(1)` 或用户态处理函数地址。
   - **支持的 `sa_flags` 标志**：
     - `SA_NOCLDSTOP(0x1)`：子进程被停止/继续时不向父进程发送 `SIGCHLD`。
     - `SA_NOCLDWAIT(0x2)`：子进程退出后直接收割不留僵尸进程（等待调用返回 `-ECHILD`）。
     - `SA_SIGINFO(0x4)`：表明处理器期望三参数 `(sig, siginfo_t *, ucontext_t *)` 签名。
+    - `SA_EXPOSE_TAGBITS(0x800)`（AArch64）：缺页或异常信号交付时在 `siginfo.si_addr` 中保留带标签指针的最高字节标签。
+    - `SA_RESTORER(0x04000000)`（AArch64）：指示用户传入自定义 `sa_restorer` 返回跳板（否则由内核使用 vDSO 跳板）。
     - `SA_ONSTACK(0x08000000)`：若已启用则切换至 `sigaltstack` 执行处理器。
     - `SA_RESTART(0x10000000)`：对可重启系统调用返回 `-ERESTARTSYS` 时自动重启。
     - `SA_NODEFER(0x40000000)`：执行处理器期间不自动把当前信号加入阻塞掩码。
     - `SA_RESETHAND(0x80000000)`：触发一次后将处理器复位为 `SIG_DFL`（并忽略当前次 `SA_NODEFER` 外掩码保留规则）。
 - **BoarOS 支持范围与限制**：
-  - 在 RV64 与 LA64 原生 ABI 下，**内核固定采用内部 vDSO（虚拟动态共享对象，Virtual Dynamic Shared Object）内的 `sigreturn` 跳板作为返回地址，不接收 `sa_restorer` 字段**；投递信号时无论是否显式携带 `SA_SIGINFO` 均完整填充三参数用户信号帧（[arch/riscv/signal.c](../../arch/riscv/signal.c)、[arch/loongarch/signal.c](../../arch/loongarch/signal.c)）。未知 `sa_flags` 位会被原样保存并返回，不予报错拒绝。试图安装 `SIGKILL`/`SIGSTOP` 处理器或 `sigsetsize != 8` 返回 `-EINVAL`。
+  - 在 RV64 与 LA64 原生 ABI 下，**内核固定采用内部 vDSO（虚拟动态共享对象，Virtual Dynamic Shared Object）内的 `sigreturn` 跳板作为返回地址，不接收 `sa_restorer` 字段**；AArch64 接受 32 字节布局中的 `sa_restorer` 并按需回退 vDSO 跳板。投递信号时无论是否显式携带 `SA_SIGINFO` 均完整填充三参数用户信号帧（[arch/riscv/signal.c](../../arch/riscv/signal.c)、[arch/loongarch/signal.c](../../arch/loongarch/signal.c)、[arch/aarch64/signal.c](../../arch/aarch64/signal.c)）。未知 `sa_flags` 位会被原样保存并返回，不予报错拒绝。试图安装 `SIGKILL`/`SIGSTOP` 处理器或 `sigsetsize != 8` 返回 `-EINVAL`。
 
 ## `rt_sigprocmask`
 
-- **编号与原型**：RV64 / LA64 `135`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 145–186 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `135`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   int rt_sigprocmask(int how, const sigset_t *set, sigset_t *oldset, size_t sigsetsize);
   ```
@@ -114,7 +116,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `rt_sigpending`
 
-- **编号与原型**：RV64 / LA64 `136`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 188–216 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `136`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   int rt_sigpending(sigset_t *set, size_t sigsetsize);
   ```
@@ -126,7 +128,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `rt_sigtimedwait`
 
-- **编号与原型**：RV64 / LA64 `137`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 218–302 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `137`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   int rt_sigtimedwait(const sigset_t *uthese, siginfo_t *uinfo,
                       const struct __kernel_timespec *uts, size_t sigsetsize);
@@ -141,7 +143,7 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `rt_sigqueueinfo`
 
-- **编号与原型**：RV64 / LA64 `138`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 349–413 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `138`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   long ret = syscall(SYS_rt_sigqueueinfo, pid, sig, &uinfo);
   ```
@@ -154,19 +156,19 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
 
 ## `rt_sigreturn`
 
-- **编号与原型**：RV64 / LA64 `139`（实现于 [arch/riscv/signal.c](../../arch/riscv/signal.c) 第 242–298 行及 [arch/loongarch/signal.c](../../arch/loongarch/signal.c) 第 129–184 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `139`（实现于 [arch/riscv/signal.c](../../arch/riscv/signal.c)、[arch/loongarch/signal.c](../../arch/loongarch/signal.c) 及 [arch/aarch64/signal.c](../../arch/aarch64/signal.c)）
   ```c
   /* 无显式参数；从当前用户态栈指针 sp 恢复被信号打断的帧 */
   int rt_sigreturn(void);
   ```
 - **核心语义**：
-  - 仅应由信号返回跳板在信号处理器退出后执行，负责恢复全部通用寄存器、浮点及向量扩展上下文（RV64 `Vector` 扩展记录；LA64 FPU/`LSX`/`LASX` 扩展记录）、被保存的信号阻塞掩码与备用栈状态，并清除被中断调用的重启标记。
+  - 仅应由信号返回跳板在信号处理器退出后执行，负责恢复全部通用寄存器、浮点及向量/矩阵扩展上下文（RV64 `Vector` 扩展记录；LA64 FPU/`LSX`/`LASX` 扩展记录；AArch64 FP/SIMD、`SVE`/`SME`、`FPMR` 与 `GCS` 控制栈令牌）、被保存的信号阻塞掩码与备用栈状态，并清除被中断调用的重启标记。
 - **BoarOS 支持范围与限制**：
   - 遵循 Linux 容错行为：信号帧内附带非法 `sigaltstack` 配置时予以忽略而不报错，但若用户栈上的帧结构不可读取、魔数/长度损坏或指针越界，内核立即以 `SIGSEGV`（`11`）终止整个线程组。
 
 ## `rt_tgsigqueueinfo`
 
-- **编号与原型**：RV64 / LA64 `240`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 364–413 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `240`（实现于 [kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   long ret = syscall(SYS_rt_tgsigqueueinfo, tgid, tid, sig, &uinfo);
   ```

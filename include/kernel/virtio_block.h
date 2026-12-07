@@ -8,6 +8,7 @@
 #include <kernel/physical_page.h>
 #include <kernel/scheduler.h>
 
+#include <stdbool.h>
 #include <stdint.h>
 
 enum virtio_block_status {
@@ -49,6 +50,7 @@ struct virtio_block_statistics {
 };
 
 #define VIRTIO_BLOCK_REQUEST_SLOTS (BOAROS_PAGE_SIZE > 4096 ? 16U : 8U)
+#define VIRTIO_BLOCK_MAX_QUEUES 8U
 #define VIRTIO_BLOCK_BATCH_SLOTS 8U
 #define VIRTIO_BLOCK_BATCH_WORKSPACE_BYTES 2048U
 #define VIRTIO_BLOCK_BATCH_POOL_PAGES \
@@ -56,6 +58,12 @@ struct virtio_block_statistics {
 #define VIRTIO_BLOCK_INDIRECT_TABLE_BYTES (64U * 16U)
 #define VIRTIO_BLOCK_INDIRECT_POOL_PAGES \
     ((VIRTIO_BLOCK_REQUEST_SLOTS * VIRTIO_BLOCK_INDIRECT_TABLE_BYTES + BOAROS_PAGE_SIZE - 1U) / BOAROS_PAGE_SIZE)
+
+struct virtio_block_allocation {
+    void *memory;
+    uint64_t physical;
+    unsigned order;
+};
 
 struct virtio_block_device {
     struct kernel_block_device block;
@@ -85,6 +93,16 @@ struct virtio_block_device {
 #endif
     struct kernel_wait_queue admission, idle, slots, slots_low, descriptors, workspaces;
     struct virtio_block_statistics statistics;
+    /* Queue zero owns the block device, transport, and disk-wide lock.
+     * Additional queues borrow that owner and keep separate rings and pools. */
+    struct virtio_block_device *disk, *extra_queues;
+    uint64_t extra_queue_pages;
+    uint16_t queue_index, queue_count;
+    unsigned extra_queue_order;
+    /* Translated PCI excludes software request ownership from device access. */
+    struct virtio_block_allocation private_requests, dma_buffers;
+    unsigned indirect_mapped;
+    bool queue_dma_mapped;
 };
 
 enum virtio_block_status virtio_block_init(struct virtio_block_device *,

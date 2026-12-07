@@ -1,6 +1,9 @@
 #include <kernel/net_namespace.h>
 #include "bpf_fs.h"
 #include <arch/mmu.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#endif
 #include <kernel/block.h>
 #include <kernel/bpf.h>
 #include <kernel/cpu.h>
@@ -53,8 +56,11 @@ static int huge_snapshot(uint64_t key,uint64_t generation,struct kernel_heap *he
     return 0;
 }
 
-static int huge_store(struct kernel_heap *heap,const char *data,size_t length)
+static int huge_store(uint64_t key,uint64_t generation,struct kernel_heap *heap,
+    const char *data,size_t length)
 {
+    (void)key;
+    (void)generation;
     if(data[length-1]=='\n')length--;
     size_t i=length && data[0]=='+';
     if(i==length)return -KERNEL_EINVAL;
@@ -68,10 +74,52 @@ static int huge_store(struct kernel_heap *heap,const char *data,size_t length)
     return kernel_hstate_set_default_pool(heap,pages);
 }
 
+#if defined(BOAROS_ARCH_AARCH64)
+static const char *const mte_mode_names[] = {
+    [AARCH64_MTE_SYNC] = "sync",
+    [AARCH64_MTE_ASYNC] = "async",
+    [AARCH64_MTE_ASYMM] = "asymm",
+};
+
+static int mte_preferred_snapshot(uint64_t cpu, uint64_t generation, struct kernel_heap *heap,
+    char **out, size_t *length)
+{
+    (void)generation;
+    const char *mode = mte_mode_names[aarch64_mte_preferred_mode((unsigned)cpu)];
+    size_t count = strlen(mode);
+    if (kernel_heap_allocate(heap, count + 1, (void **)out)) return -KERNEL_ENOMEM;
+    memcpy(*out, mode, count);
+    (*out)[count] = '\n';
+    *length = count + 1;
+    return 0;
+}
+
+static int mte_preferred_store(uint64_t cpu, uint64_t generation, struct kernel_heap *heap,
+    const char *data, size_t length)
+{
+    (void)generation;
+    (void)heap;
+    /* sysfs passes a terminated string to the device attribute. */
+    size_t count = 0;
+    while (count < length && data[count]) ++count;
+    length = count;
+    if (length && data[length - 1] == '\n') --length;
+    for (unsigned mode = AARCH64_MTE_SYNC; mode <= AARCH64_MTE_ASYMM; ++mode)
+        if (strlen(mte_mode_names[mode]) == length && !memcmp(data, mte_mode_names[mode], length))
+            return aarch64_mte_set_preferred_mode((unsigned)cpu, mode);
+    return -KERNEL_EINVAL;
+}
+#endif
+
 enum {
-    SYSFS_ROOT=1,SYSFS_DEVICES=2,
+    SYSFS_ROOT=1,SYSFS_DEVICES=2,SYSFS_CPU=4,
     SYSFS_BLOCK=16,SYSFS_DEV=17,SYSFS_DEV_BLOCK=18,SYSFS_CLASS=19,SYSFS_CLASS_BLOCK=20,SYSFS_CLASS_NET=21,
 };
+#if defined(BOAROS_ARCH_AARCH64)
+enum { SYSFS_EXTRA_CPU_NODES = BOAROS_MAX_CPUS };
+#else
+enum { SYSFS_EXTRA_CPU_NODES = 0 };
+#endif
 enum sysfs_block_kind {
     SYS_DISK, SYS_QUEUE, SYS_CLASS_LINK, SYS_DEV_LINK,
     SYS_DEV_NUMBER, SYS_SIZE, SYS_RO, SYS_PARTITION, SYS_START, SYS_UEVENT,
@@ -80,11 +128,14 @@ enum sysfs_block_kind {
 };
 #define SYS_KIND_BITS 5U
 #define SYS_KIND_MASK ((1U<<SYS_KIND_BITS)-1U)
-/* The last kind identifies software PMU nodes instead of block generations. */
+/* The last kind identifies perf event-source nodes instead of block generations. */
 #define SYS_PMU_INODE(index) (BPF_METADATA_DYNAMIC|((uint64_t)(index)<<SYS_KIND_BITS)|SYS_KIND_MASK)
 enum sysfs_pmu_index {
     SYS_PMU_BUS, SYS_PMU_SOURCE, SYS_PMU_DEVICES, SYS_PMU_LINK,
     SYS_PMU_SOFTWARE, SYS_PMU_TYPE,
+#if defined(BOAROS_ARCH_AARCH64)
+    SYS_PMU_BREAKPOINT_LINK, SYS_PMU_BREAKPOINT, SYS_PMU_BREAKPOINT_TYPE,
+#endif
 };
 static const struct sysfs_pmu_entry {
     uint64_t parent;
@@ -99,6 +150,12 @@ static const struct sysfs_pmu_entry {
         "software", "../../../devices/software"},
     [SYS_PMU_SOFTWARE] = {SYSFS_DEVICES, KERNEL_VFS_S_IFDIR|0555, "software", NULL},
     [SYS_PMU_TYPE] = {SYS_PMU_INODE(SYS_PMU_SOFTWARE), KERNEL_VFS_S_IFREG|0444, "type", "1\n"},
+#if defined(BOAROS_ARCH_AARCH64)
+    [SYS_PMU_BREAKPOINT_LINK] = {SYS_PMU_INODE(SYS_PMU_DEVICES), KERNEL_VFS_S_IFLNK|0777,
+        "breakpoint", "../../../devices/breakpoint"},
+    [SYS_PMU_BREAKPOINT] = {SYSFS_DEVICES, KERNEL_VFS_S_IFDIR|0555, "breakpoint", NULL},
+    [SYS_PMU_BREAKPOINT_TYPE] = {SYS_PMU_INODE(SYS_PMU_BREAKPOINT), KERNEL_VFS_S_IFREG|0444, "type", "5\n"},
+#endif
 };
 
 struct sysfs_block_entry {
@@ -524,25 +581,41 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
     enum { SYSFS_MM_INODE=13, SYSFS_HUGEPAGES_INODE, SYSFS_HUGE_SIZE_INODE };
 #define DIR(p,n) {p,n,0,0,KERNEL_VFS_S_IFDIR|0555,0}
 #define FILE(p,n,d,s) {p,n,d,s,KERNEL_VFS_S_IFREG|0444,0}
-    const struct bpf_fs_entry entries[]={
+    enum { BASE_ENTRIES = SYSFS_CLASS_NET - SYSFS_ROOT, BASE_ATTRIBUTES = HUGE_SURPLUS + 1 };
+    struct bpf_fs_entry entries[BASE_ENTRIES + SYSFS_EXTRA_CPU_NODES]={
         DIR(SYSFS_ROOT,"devices"),DIR(SYSFS_DEVICES,"system"),DIR(3,"cpu"),
-        FILE(4,"possible",possible,(size_t)(p-possible)),FILE(4,"online",online,(size_t)(o-online)),
+        FILE(SYSFS_CPU,"possible",possible,(size_t)(p-possible)),FILE(SYSFS_CPU,"online",online,(size_t)(o-online)),
         DIR(1,"kernel"),DIR(7,"btf"),{8,"vmlinux",btf,size,KERNEL_VFS_S_IFREG|0444,1},
         DIR(1,"fs"),DIR(10,"bpf"),DIR(7,"tracing"),
         DIR(7,"mm"),DIR(SYSFS_MM_INODE,"hugepages"),DIR(SYSFS_HUGEPAGES_INODE,huge_name),
         DIR(1,"block"),DIR(1,"dev"),DIR(SYSFS_DEV,"block"),DIR(1,"class"),
         DIR(SYSFS_CLASS,"block"),DIR(SYSFS_CLASS,"net"),
     };
-    const struct bpf_fs_attribute attributes[]={
+    struct bpf_fs_attribute attributes[BASE_ATTRIBUTES + SYSFS_EXTRA_CPU_NODES]={
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="nr_hugepages",.key=HUGE_TOTAL,
             .snapshot=huge_snapshot,.store=huge_store},
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="free_hugepages",.key=HUGE_FREE,.snapshot=huge_snapshot},
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="resv_hugepages",.key=HUGE_RESERVED,.snapshot=huge_snapshot},
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="surplus_hugepages",.key=HUGE_SURPLUS,.snapshot=huge_snapshot},
     };
+    size_t entry_count = BASE_ENTRIES, attribute_count = BASE_ATTRIBUTES;
+#if defined(BOAROS_ARCH_AARCH64)
+    char cpu_names[BOAROS_MAX_CPUS][sizeof("cpu") + 10];
+    if (aarch64_user_mte_level()) {
+        for (unsigned cpu = 0; cpu < count; ++cpu) {
+            char *name = cpu_names[cpu];
+            memcpy(name, "cpu", 3);
+            *number(name + 3, cpu) = 0;
+            entries[entry_count++] = (struct bpf_fs_entry)DIR(SYSFS_CPU, name);
+            attributes[attribute_count++] = (struct bpf_fs_attribute){
+                .parent = entry_count + SYSFS_ROOT, .name = "mte_tcf_preferred", .key = cpu,
+                .snapshot = mte_preferred_snapshot, .store = mte_preferred_store,
+            };
+        }
+    }
+#endif
 #undef DIR
 #undef FILE
-    size_t base_count=sizeof(entries)/sizeof(entries[0]);
-    return bpf_metadata_mount_dynamic(heap,flags,0x62656572,entries,base_count,
-        attributes,sizeof(attributes)/sizeof(attributes[0]),&sys_dynamic,out);
+    return bpf_metadata_mount_dynamic(heap,flags,0x62656572,entries,entry_count,
+        attributes,attribute_count,&sys_dynamic,out);
 }

@@ -896,10 +896,44 @@ int kernel_proc_fd_access_snapshot(kernel_pid_t pid, uint64_t identity,
     return file ? 0 : -KERNEL_ENOENT;
 }
 
-int kernel_proc_fd_path_acquire(kernel_pid_t pid, uint64_t identity,
-                                int fd, struct kernel_vfs_path **owner)
+static int proc_fd_link_snapshot(struct kernel_open_file_description *file,
+    struct kernel_vfs_path **owner, struct kernel_proc_fd_pseudo *snapshot)
 {
-    if (pid <= 0 || !identity || fd < 0 || !owner || *owner)
+    if (!file) return -KERNEL_ENOENT;
+    struct kernel_vfs_path *path = kernel_open_file_path(file);
+    if (path) {
+        if (kernel_vfs_path_acquire(path)) return -KERNEL_ENOENT;
+        *owner = path;
+        return 0;
+    }
+    snapshot->kind = (uint8_t)kernel_open_file_kind(file);
+    snapshot->object_identity = kernel_open_file_pseudo_identity(file);
+    if (snapshot->kind == KERNEL_OPEN_FILE_KIND_MQUEUE)
+        return kernel_mqueue_name(file, snapshot->name, sizeof(snapshot->name));
+    if (snapshot->kind == KERNEL_OPEN_FILE_KIND_BPF) {
+        const char *name = kernel_bpf_fd_name(file);
+        if (!name) __builtin_trap();
+        size_t length = strlen(name) + 1;
+        if (length > sizeof(snapshot->name)) __builtin_trap();
+        memcpy(snapshot->name, name, length);
+    }
+    if (snapshot->kind == KERNEL_OPEN_FILE_KIND_NAMESPACE) {
+        struct kernel_namespace *ns = kernel_namespace_file(file);
+        if (!ns) __builtin_trap();
+        const char *prefix = ns->type == KERNEL_NS_MNT ? "mnt:[" :
+            ns->type == KERNEL_NS_UTS ? "uts:[" : ns->type == KERNEL_NS_IPC ? "ipc:[" :
+            ns->type == KERNEL_NS_PID ? "pid:[" : ns->type == KERNEL_NS_NET ? "net:[" :
+            ns->type == KERNEL_NS_USER ? "user:[" : ns->type == KERNEL_NS_CGROUP ? "cgroup:[" : NULL;
+        if (!prefix) __builtin_trap();
+        strcpy(snapshot->name, prefix);
+    }
+    return 0;
+}
+
+int kernel_proc_fd_link_snapshot(kernel_pid_t pid, uint64_t identity, int fd,
+    struct kernel_vfs_path **owner, struct kernel_proc_fd_pseudo *snapshot)
+{
+    if (pid <= 0 || !identity || fd < 0 || !owner || *owner || !snapshot)
         return -KERNEL_EINVAL;
     KERNEL_IRQ_SCOPE(proc_irq);
 #if BOAROS_MAX_CPUS == 1
@@ -907,10 +941,7 @@ int kernel_proc_fd_path_acquire(kernel_pid_t pid, uint64_t identity,
         KERNEL_FILES_PIN_SCOPE(fd_guard);
         struct kernel_open_file_description *file = kernel_files_hold_fd(
             &kernel_task_current()->files, fd, &fd_guard);
-        struct kernel_vfs_path *path = file ? kernel_open_file_path(file) : NULL;
-        if (!path || kernel_vfs_path_acquire(path)) return -KERNEL_ENOENT;
-        *owner = path;
-        return 0;
+        return proc_fd_link_snapshot(file, owner, snapshot);
     }
 #endif
     SCHEDULER_TASK_BORROW(task, find_resource_owner(pid, identity));
@@ -919,54 +950,8 @@ int kernel_proc_fd_path_acquire(kernel_pid_t pid, uint64_t identity,
     struct kernel_open_file_description *file = task &&
         kernel_files_is_live(&task->files)
         ? kernel_files_hold_fd(&task->files, fd, &fd_guard) : 0;
-    if(proc_access_check(&access))return -KERNEL_EACCES;
-    struct kernel_vfs_path *path = file ? kernel_open_file_path(file) : 0;
-    int result = -KERNEL_ENOENT;
-    if (path && !kernel_vfs_path_acquire(path)) {
-        *owner = path;
-        result = 0;
-    }
-    return result;
-}
-
-int kernel_proc_fd_pseudo_snapshot(kernel_pid_t pid, uint64_t identity,
-                                   int fd,
-                                   struct kernel_proc_fd_pseudo *snapshot)
-{
-    if (pid <= 0 || !identity || fd < 0 || !snapshot)
-        return -KERNEL_EINVAL;
-    KERNEL_IRQ_SCOPE(proc_irq);
-    SCHEDULER_TASK_BORROW(task, find_resource_owner(pid, identity));
-    PROC_ACCESS(task);
-    KERNEL_FILES_PIN_SCOPE(fd_guard);
-    struct kernel_open_file_description *file = task &&
-        kernel_files_is_live(&task->files)
-        ? kernel_files_hold_fd(&task->files, fd, &fd_guard) : 0;
-    if(proc_access_check(&access))return -KERNEL_EACCES;
-    int result = file ? -KERNEL_ENOTSUP : -KERNEL_ENOENT;
-    if (file && !kernel_open_file_path(file)) {
-        snapshot->kind = (uint8_t)kernel_open_file_kind(file);
-        snapshot->object_identity = kernel_open_file_pseudo_identity(file);
-        result = snapshot->kind==KERNEL_OPEN_FILE_KIND_MQUEUE
-            ?kernel_mqueue_name(file,snapshot->name,sizeof(snapshot->name)):0;
-        if(snapshot->kind==KERNEL_OPEN_FILE_KIND_BPF){
-            const char *name=kernel_bpf_fd_name(file);
-            if(!name)__builtin_trap();
-            size_t n=strlen(name)+1;if(n>sizeof(snapshot->name))__builtin_trap();
-            memcpy(snapshot->name,name,n);
-        }
-        if(snapshot->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE) {
-            struct kernel_namespace *ns=kernel_namespace_file(file);
-            if(!ns)__builtin_trap();
-            const char *prefix=ns->type==KERNEL_NS_MNT ? "mnt:[" :
-                ns->type==KERNEL_NS_UTS ? "uts:[" : ns->type==KERNEL_NS_IPC ? "ipc:[" :
-                ns->type==KERNEL_NS_PID ? "pid:[" : ns->type==KERNEL_NS_NET ? "net:[" :
-                ns->type==KERNEL_NS_USER ? "user:[" : ns->type==KERNEL_NS_CGROUP ? "cgroup:[" : NULL;
-            if(!prefix)__builtin_trap();
-            strcpy(snapshot->name,prefix);
-        }
-    }
-    return result;
+    if (proc_access_check(&access)) return -KERNEL_EACCES;
+    return proc_fd_link_snapshot(file, owner, snapshot);
 }
 
 int kernel_proc_fdinfo_access(kernel_pid_t pid,uint64_t identity)

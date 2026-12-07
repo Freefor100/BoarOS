@@ -69,6 +69,107 @@ static void setup(void)
     struct sigaction action={.sa_handler=fault};sigemptyset(&action.sa_mask);
     CHECK(!sigaction(SIGSEGV,&action,0) && !sigaction(SIGBUS,&action,0));
 }
+
+#if defined(__aarch64__)
+struct shared_mapping_check {
+    volatile unsigned char *page;
+    uint64_t phase, ready, done;
+};
+
+struct shared_mapping_reader {
+    struct shared_mapping_check *check;
+    unsigned cpu;
+};
+
+static void expect_mapping_fault(volatile unsigned char *address, int write)
+{
+    fault_expected = SIGSEGV;
+    if (!sigsetjmp(fault_return, 1)) {
+        if (write) *address = 0xcc;
+        else (void)*address;
+        CHECK(0);
+    }
+    fault_expected = 0;
+}
+
+static void *shared_mapping_reader(void *opaque)
+{
+    struct shared_mapping_reader *reader = opaque;
+    struct shared_mapping_check *check = reader->check;
+    unsigned cpu = reader->cpu;
+    uint64_t mask = UINT64_C(1) << cpu;
+    CHECK(!syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask));
+    CHECK(sched_getcpu() == (int)cpu);
+    volatile unsigned char *address = check->page + cpu * 64;
+    __atomic_fetch_or(&check->ready, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 1);
+    *address = (unsigned char)cpu;
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 2);
+    CHECK(*address == cpu);
+    expect_mapping_fault(address, 1);
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 3);
+    CHECK(check->page[0] == 0x5a);
+    *address = (unsigned char)(cpu + 32);
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+
+    wait_value(&check->phase, 4);
+    expect_mapping_fault(address, 0);
+    /* Leave several timer periods in userspace on each pinned CPU. The
+     * mapping handshakes can all finish before a timer IRQ reaches EL0. */
+    uint64_t until = now() + UINT64_C(50000000);
+    while (now() < until) {
+        for (unsigned i = 0; i < 512; ++i) __asm__ volatile("" ::: "memory");
+    }
+    __atomic_fetch_or(&check->done, mask, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void check_shared_mapping_on_all_cpus(void)
+{
+    if (__builtin_popcountll(online) < 4) return;
+    uint64_t remotes = online & ~UINT64_C(1);
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED);
+    struct shared_mapping_check check = {.page = page};
+    struct shared_mapping_reader readers[64];
+    pthread_t threads[64];
+    for (uint64_t cpus = remotes; cpus; cpus &= cpus - 1) {
+        unsigned cpu = __builtin_ctzll(cpus);
+        readers[cpu] = (struct shared_mapping_reader){&check, cpu};
+        CHECK(!pthread_create(&threads[cpu], NULL, shared_mapping_reader, &readers[cpu]));
+    }
+    wait_value(&check.ready, remotes);
+    composition_store(&check.phase, 1);
+    check.page[0] = 0x41;
+    wait_value(&check.done, remotes);
+    CHECK(!mprotect(page, 4096, PROT_READ));
+    composition_store(&check.done, 0);
+    composition_store(&check.phase, 2);
+    wait_value(&check.done, remotes);
+    CHECK(mmap(page, 4096, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == page);
+    check.page[0] = 0x5a;
+    composition_store(&check.done, 0);
+    composition_store(&check.phase, 3);
+    wait_value(&check.done, remotes);
+    for (uint64_t cpus = remotes; cpus; cpus &= cpus - 1) {
+        unsigned cpu = __builtin_ctzll(cpus);
+        CHECK(check.page[cpu * 64] == cpu + 32);
+    }
+    CHECK(!munmap(page, 4096));
+    composition_store(&check.done, 0);
+    composition_store(&check.phase, 4);
+    wait_value(&check.done, remotes);
+    for (uint64_t cpus = remotes; cpus; cpus &= cpus - 1)
+        CHECK(!pthread_join(threads[__builtin_ctzll(cpus)], NULL));
+    printf("AArch64 composition shared mapping CPUs=0x%llx\n", (unsigned long long)online);
+}
+#endif
+
 struct mapping_test { unsigned char *anonymous,*file;uint64_t phase,ack,ready; };
 static void *remote_mapping(void *opaque)
 {
@@ -424,7 +525,7 @@ static void epoch_begin(void)
     for (unsigned i=0;i<32;i++) composition_store(&control->participants[i],0);
     composition_store(&control->registered,0);composition_store(&control->epoch,++wait_epoch);
 }
-static void wait_registered(unsigned count)
+static void wait_registered(pid_t tgid,unsigned count)
 {
     if (observed) { wait_value(&control->registered,count);return; }
     /* Linux/普通核没有测试挂钩；实际S状态确认空pipe/futex调用已阻塞，
@@ -433,7 +534,8 @@ static void wait_registered(unsigned count)
     for (;;) {
         unsigned sleeping=0;
         for (unsigned i=0;i<count;i++) {
-            char path[64],buffer[512];snprintf(path,sizeof(path),"/proc/%llu/stat",(unsigned long long)composition_load(&control->participants[i]));
+            char path[64],buffer[512];snprintf(path,sizeof(path),"/proc/%d/task/%llu/stat",tgid,
+                (unsigned long long)composition_load(&control->participants[i]));
             int fd=open(path,O_RDONLY);CHECK(fd>=0);ssize_t length=read(fd,buffer,sizeof(buffer)-1);CHECK(length>0 && !close(fd));buffer[length]=0;
             char *end_name=strrchr(buffer,')');CHECK(end_name);sleeping+=end_name[2]=='S';
         }
@@ -484,7 +586,7 @@ static void wait_processes(void)
         if (!parent) {
             int pipefd[2];struct child_wait test={.group=group};test.child=held_child(pipefd);
             pthread_t thread;CHECK(!pthread_create(&thread,0,child_wait,&test));
-            wait_value(&test.ready,1);composition_store(&test.go,1);wait_registered(1);
+            wait_value(&test.ready,1);composition_store(&test.go,1);wait_registered(getpid(),1);
             CHECK(!setpgid(0,0));release_child(pipefd);CHECK(!pthread_join(thread,0));
             if (test.result!=(group==2 ? test.child : 0))
                 dprintf(2,"COMPOSITION wait group=%d result=%d errno=%d child=%d\n",group,test.result,test.error,test.child);
@@ -500,7 +602,7 @@ static void wait_processes(void)
     struct sigaction action={.sa_handler=wait_signal},previous;
     sigemptyset(&action.sa_mask);CHECK(!sigaction(SIGUSR1,&action,&previous));
     epoch_begin();pthread_t thread;CHECK(!pthread_create(&thread,0,child_wait,&interrupted));
-    wait_value(&interrupted.ready,1);composition_store(&interrupted.go,1);wait_registered(1);
+    wait_value(&interrupted.ready,1);composition_store(&interrupted.go,1);wait_registered(getpid(),1);
     CHECK(!pthread_kill(thread,SIGUSR1) && !pthread_join(thread,0));
     CHECK(interrupted.result==-1 && interrupted.error==EINTR &&
         !interrupted.info.si_signo && !interrupted.info.si_errno && !interrupted.info.si_code &&
@@ -522,7 +624,7 @@ static void wait_processes(void)
     epoch_begin();struct child_wait second={.child=first.child};
     CHECK(!pthread_create(&b,0,child_wait,&second));wait_value(&second.ready,1);composition_store(&second.go,1);
     if (observed) {
-        wait_registered(1);composition_store(&control->wait_release,1);
+        wait_registered(getpid(),1);composition_store(&control->wait_release,1);
         CHECK(!pthread_join(a,0));
     }
     CHECK(!pthread_join(b,0));
@@ -597,7 +699,7 @@ static void waiters(unsigned count,int use_futex)
         CHECK(!pthread_create(&threads[i],0,waiter,&tests[i]));
     }
     for (unsigned i=0;i<count;i++) wait_value(&tests[i].ready,1);
-    wait_registered(count);
+    wait_registered(getpid(),count);
     unsigned cancelled=use_futex ? 0 : count>1 ? 2 : 1;
     if (use_futex) {
         __atomic_store_n(&futex_value,1,__ATOMIC_RELEASE);
@@ -627,7 +729,7 @@ static void group_exit(unsigned count)
     }
     for (unsigned i=0;i<count;i++) { uint64_t end=now()+UINT64_C(10000000000);
         while (!composition_load(&control->participants[i])) { CHECK(now()<end);sched_yield(); } }
-    wait_registered(count);CHECK(!kill(child,SIGTERM));
+    wait_registered(child,count);CHECK(!kill(child,SIGTERM));
     int status;CHECK(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGTERM);
     CHECK(!close(pipefd[0]) && !close(pipefd[1]));
     char name[40];snprintf(name,sizeof(name),"group-exit-%u",count);record(name);
@@ -660,6 +762,9 @@ int main(int argc,char **argv)
         _exit(57);
     }
     setup();
+#if defined(__aarch64__)
+    check_shared_mapping_on_all_cpus();
+#endif
     if (!access("/cpu-clock-scene",F_OK)) cpu_clock_processes();
     else if (!access("/wait-scene",F_OK)) wait_processes();
     else if (!access("/sqlite-scene",F_OK)) sqlite();

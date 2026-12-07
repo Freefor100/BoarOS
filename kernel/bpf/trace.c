@@ -8,6 +8,10 @@
 #include <kernel/trace_events.h>
 #include <kernel/uaccess.h>
 #include <kernel/time.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/pmu.h>
+#include <kernel/task_state.h>
+#endif
 #if defined(__riscv) || defined(__loongarch__)
 #include <kernel/task_state.h>
 #include <arch/task.h>
@@ -53,6 +57,8 @@ static unsigned sampler_tasks;
 #if defined(__riscv) || defined(__loongarch__)
 static int trace_pending_get(struct kernel_heap *heap);
 static void trace_pending_put(struct kernel_heap *heap);
+#endif
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
 static struct bpf_perf *tracked_tasks;
 #endif
 
@@ -90,12 +96,13 @@ static void trace_program_remove(struct bpf_perf *event)
     event->trace_program_next=NULL;
     slot->program_count--;
 }
-enum { PERF_TYPE_SOFTWARE=1, PERF_TYPE_TRACEPOINT=2 };
+enum { PERF_TYPE_HARDWARE=0, PERF_TYPE_SOFTWARE=1, PERF_TYPE_TRACEPOINT=2, PERF_TYPE_RAW=4, PERF_TYPE_BREAKPOINT=5 };
 enum { PERF_COUNT_SW_CPU_CLOCK=0, PERF_COUNT_SW_TASK_CLOCK=1, PERF_COUNT_SW_DUMMY=9,
-    PERF_COUNT_SW_BPF_OUTPUT=10, PERF_FORMAT_ID=4, PERF_FORMAT_LOST=16,
+    PERF_COUNT_SW_BPF_OUTPUT=10, PERF_FORMAT_TIME_ENABLED=1, PERF_FORMAT_TIME_RUNNING=2,
+    PERF_FORMAT_ID=4, PERF_FORMAT_LOST=16,
     PERF_FLAG_FD_CLOEXEC=8 };
 enum {
-    PERF_ATTR_DISABLED=1, PERF_ATTR_EXCLUDE_USER=1U<<4,
+    PERF_ATTR_DISABLED=1, PERF_ATTR_PINNED=1U<<2, PERF_ATTR_EXCLUDE_USER=1U<<4,
     PERF_ATTR_EXCLUDE_KERNEL=1U<<5, PERF_ATTR_EXCLUDE_HV=1U<<6, PERF_ATTR_FREQ=1U<<10,
     PERF_ATTR_EXCLUDE_GUEST=1U<<20, PERF_ATTR_KSYMBOL=1U<<29,
 };
@@ -210,7 +217,7 @@ static void metadata_update(struct bpf_perf *event, int enabled)
     else __atomic_fetch_and(&kernel_bpf_trace_mask,~changed,__ATOMIC_RELEASE);
 }
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
 static int track_task_event(struct kernel_task *actor,struct bpf_perf *event,int perfmon)
 {
     KERNEL_RAW_SCOPE(guard,&trace_lock);
@@ -238,6 +245,263 @@ static void untrack_task_event_locked(struct bpf_perf *event)
 }
 #endif
 
+#if defined(BOAROS_ARCH_AARCH64)
+static int perf_event_try_get(struct bpf_perf *event);
+
+static int breakpoint_borrow(struct aarch64_breakpoint_event *owner)
+{
+    struct bpf_perf *event = (void *)((char *)owner - offsetof(struct bpf_perf, breakpoint_event));
+    return perf_event_try_get(event);
+}
+
+static void breakpoint_sample(struct aarch64_breakpoint_event *owner, const struct arch_trap_frame *frame,
+                              uint64_t address)
+{
+    struct bpf_perf *event = (void *)((char *)owner - offsetof(struct bpf_perf, breakpoint_event));
+    bpf_perf_sample_output(event, event->target_task, frame, frame->user.pc, 1, kernel_time_raw_ns(), address);
+    bpf_object_put(&event->object);
+}
+
+static uint64_t hardware_time(const struct bpf_perf *event)
+{
+    return event->target_task ? kernel_task_scheduled_ns(event->target_task) : kernel_time_raw_ns();
+}
+
+static void hardware_sample_output(struct aarch64_pmu_sample *sample, uint64_t pc,
+    const struct arch_trap_frame *user_frame)
+{
+    struct bpf_perf *event = (void *)((char *)sample - offsetof(struct bpf_perf, pmu_sample));
+    if (!__atomic_load_n(&event->ring, __ATOMIC_ACQUIRE)) return;
+    int user = user_frame != NULL;
+    if (event->sample_flags & (user ? PERF_ATTR_EXCLUDE_USER : PERF_ATTR_EXCLUDE_KERNEL)) {
+        /* The CPU can take the interrupt after crossing an exception level. */
+        __atomic_fetch_add(&sample->missed, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    bpf_perf_sample_output(event, kernel_cpu_current()->accounting_owner, user_frame, pc, user,
+                           kernel_time_raw_ns(), 0);
+}
+
+static uint64_t hardware_count(struct bpf_perf *event)
+{
+    if (event->breakpoint) return __atomic_load_n(&event->breakpoint_event.count, __ATOMIC_RELAXED);
+    if (event->sample_period)
+        return aarch64_pmu_sample_value(event->target_task, event->cpu, &event->pmu_sample);
+    return event->pmu_subscribed ? aarch64_pmu_value(event->target_task, event->cpu, event->pmu_mask) : 0;
+}
+
+static void hardware_enable(struct bpf_perf *event)
+{
+    if (event->breakpoint) {
+        event->clock_start = hardware_count(event);
+        event->pmu_time_start = hardware_time(event);
+        __atomic_store_n(&event->enabled, 1, __ATOMIC_RELAXED);
+        aarch64_breakpoint_enable(event->target_task, &event->breakpoint_event, 1);
+        return;
+    }
+    if (event->sample_period) {
+        event->clock_start = __atomic_load_n(&event->pmu_sample.value, __ATOMIC_RELAXED);
+        event->pmu_time_start = hardware_time(event);
+        __atomic_store_n(&event->enabled, 1, __ATOMIC_RELAXED);
+        aarch64_pmu_enable_sample(event->target_task, event->cpu, 1);
+        return;
+    }
+    if (event->pmu_mask) {
+        aarch64_pmu_subscribe(event->target_task, event->cpu, event->pmu_mask, 1);
+        event->pmu_subscribed = 1;
+    }
+    event->clock_start = hardware_count(event);
+    event->pmu_time_start = hardware_time(event);
+    event->enabled = 1;
+}
+
+static void hardware_unsubscribe(struct bpf_perf *event)
+{
+    if (!event->pmu_subscribed) return;
+    aarch64_pmu_subscribe(event->target_task, event->cpu, event->pmu_mask, 0);
+    event->pmu_subscribed = 0;
+}
+
+static int64_t hardware_perf_open(struct kernel_task *task, struct kernel_files *files,
+                                  const struct perf_attribute *a, int32_t pid, int32_t cpu,
+                                  int32_t group, uint64_t flags, int perfmon)
+{
+    int breakpoint = a->type == PERF_TYPE_BREAKPOINT;
+    uint64_t allowed = PERF_ATTR_DISABLED | PERF_ATTR_PINNED | PERF_ATTR_EXCLUDE_USER |
+        PERF_ATTR_EXCLUDE_KERNEL | PERF_ATTR_EXCLUDE_HV | PERF_ATTR_EXCLUDE_GUEST;
+    uint64_t sample_fields = BPF_PERF_IP | BPF_PERF_TID | BPF_PERF_TIME | BPF_PERF_ID |
+        BPF_PERF_STREAM_ID | BPF_PERF_CPU | BPF_PERF_PERIOD | BPF_PERF_IDENTIFIER | BPF_PERF_CALLCHAIN;
+    if (breakpoint) sample_fields |= BPF_PERF_ADDR;
+    int callchain = (a->sample_type & BPF_PERF_CALLCHAIN) != 0;
+    if (callchain) allowed |= BPF_PERF_EXCLUDE_CALLCHAIN_KERNEL | BPF_PERF_EXCLUDE_CALLCHAIN_USER;
+    if (a->flags & ~allowed) return -KERNEL_EINVAL;
+    if (flags & 7U || group != -1 ||
+        (a->period ? (a->sample_type & ~sample_fields) : a->sample_type || a->wakeup) ||
+        (!breakpoint && (a->bp_type || a->config1 || a->config2)) ||
+        a->branch_type || a->regs_user || a->stack_user || a->clock ||
+        a->regs_intr || a->aux_watermark || (!callchain && a->max_stack) || a->aux_size || a->aux_action ||
+        a->signal_data || a->config3 || a->config4 ||
+        (a->read_format & ~(uint64_t)(PERF_FORMAT_TIME_ENABLED | PERF_FORMAT_TIME_RUNNING |
+                                      PERF_FORMAT_ID | PERF_FORMAT_LOST)))
+        return -KERNEL_EOPNOTSUPP;
+    if (a->max_stack > BPF_STACK_DEPTH_MAX) return -KERNEL_EOVERFLOW;
+    if ((!breakpoint && a->period && (a->period < AARCH64_PMU_MIN_SAMPLE_PERIOD || a->period > INT32_MAX)) ||
+        (breakpoint && (a->config || a->period >> 63)))
+        return -KERNEL_EINVAL;
+    if (pid < -1 || cpu < -1 || (pid == -1 && cpu == -1)) return -KERNEL_EINVAL;
+    if (cpu >= 0 && (unsigned)cpu >= kernel_cpu_get_boot_count()) return -KERNEL_ENODEV;
+    if (pid != -1 && cpu != -1) return -KERNEL_EOPNOTSUPP;
+    if (!perfmon && (cpu >= 0 || !(a->flags & PERF_ATTR_EXCLUDE_KERNEL))) return -KERNEL_EACCES;
+    if (breakpoint && (pid == -1 || (a->flags & PERF_ATTR_EXCLUDE_USER)))
+        return -KERNEL_EOPNOTSUPP;
+
+    unsigned mask = 0;
+    if (!breakpoint) {
+        unsigned supported;
+        if (a->config == (a->type == PERF_TYPE_RAW ? 0x11U : 0U))
+            supported = AARCH64_PMU_USER_CYCLES | AARCH64_PMU_KERNEL_CYCLES;
+        else if (a->config == (a->type == PERF_TYPE_RAW ? 0x08U : 1U))
+            supported = AARCH64_PMU_USER_INSTRUCTIONS | AARCH64_PMU_KERNEL_INSTRUCTIONS;
+        else return -KERNEL_ENOENT;
+        mask = supported;
+        if (a->flags & PERF_ATTR_EXCLUDE_USER)
+            mask &= ~(AARCH64_PMU_USER_CYCLES | AARCH64_PMU_USER_INSTRUCTIONS);
+        if (a->flags & PERF_ATTR_EXCLUDE_KERNEL)
+            mask &= ~(AARCH64_PMU_KERNEL_CYCLES | AARCH64_PMU_KERNEL_INSTRUCTIONS);
+        if (!aarch64_pmu_available(mask ? mask : supported)) return -KERNEL_ENOENT;
+        if (a->period && !mask) return -KERNEL_EINVAL;
+    }
+
+    struct kernel_task *target = NULL;
+    if (pid != -1) {
+        if (!pid) {
+            kernel_pid_t tid;
+            if (kernel_task_user_tid(task, &tid)) __builtin_trap();
+            pid = (int32_t)tid;
+        }
+        target = kernel_task_find_user_tid(task, pid);
+        if (!target) return -KERNEL_ESRCH;
+        int error = kernel_task_perf_clock_authorize(task, target, perfmon);
+        if (error) { kernel_task_lookup_put(target); return error; }
+    }
+
+    struct bpf_perf *event = NULL;
+    if (kernel_heap_allocate_zeroed(files->heap, 1, sizeof(*event), (void **)&event)) {
+        if (target) kernel_task_lookup_put(target);
+        return -KERNEL_ENOMEM;
+    }
+    bpf_object_initialize(&event->object, files->heap, BPF_OBJECT_PERF);
+    kernel_mutex_init(&event->mapping_lock, 12, (uintptr_t)event);
+    event->hardware = 1;
+    event->breakpoint = breakpoint;
+    event->pid = pid;
+    event->cpu = cpu;
+    event->target_task = target;
+    event->pmu_mask = mask;
+    event->read_format = a->read_format;
+    if (breakpoint) {
+        /* Linux's software-event path reports one occurrence per sample
+         * when PERF_SAMPLE_PERIOD is requested on a fixed-period event. */
+        event->breakpoint_event.period = a->period && (a->sample_type & BPF_PERF_PERIOD) ? 1 : a->period;
+        event->breakpoint_event.borrow = breakpoint_borrow;
+        event->breakpoint_event.sample = breakpoint_sample;
+        int error = aarch64_breakpoint_reserve(target, &event->breakpoint_event, a->config1, a->config2, a->bp_type);
+        if (error) { bpf_object_put(&event->object); return error; }
+    }
+    if (a->period) {
+        kernel_raw_lock_init(&event->clock_lock, KERNEL_RAW_RANK_OBJECT);
+        if (!breakpoint) {
+            event->pmu_sample.period = (uint32_t)a->period;
+            event->pmu_sample.overflow = hardware_sample_output;
+            int error = aarch64_pmu_reserve_sample(target, cpu, &event->pmu_sample, mask);
+            if (error) { bpf_object_put(&event->object); return error; }
+        }
+        event->metadata_namespace = kernel_task_identity_get_current(KERNEL_PID_TID);
+        event->sample_period = a->period;
+        event->sample_type = a->sample_type;
+        event->sample_flags = a->flags;
+        event->wakeup_events = a->wakeup;
+        if (callchain) {
+            event->sample_max_stack = a->max_stack ? a->max_stack : BPF_STACK_DEPTH_MAX;
+            if (kernel_heap_allocate(files->heap, (event->sample_max_stack + 12U) * sizeof(uint64_t),
+                                     (void **)&event->sample_words)) {
+                bpf_object_put(&event->object);
+                return -KERNEL_ENOMEM;
+            }
+        }
+    }
+    if (!breakpoint && !(a->flags & PERF_ATTR_DISABLED)) hardware_enable(event);
+    int error = bpf_object_publish(&event->object);
+    if (!error && target) error = track_task_event(task, event, perfmon);
+    if (!error && breakpoint && !(a->flags & PERF_ATTR_DISABLED)) {
+        KERNEL_LOCK_SCOPE(guard);
+        kernel_mutex_lock(&event->mapping_lock, &guard);
+        if (!event->target_retired) hardware_enable(event);
+    }
+    if (!error) error = bpf_object_install(files, &event->object, 2, !!(flags & PERF_FLAG_FD_CLOEXEC));
+    bpf_object_put(&event->object);
+    return error;
+}
+
+static void hardware_control_locked(struct bpf_perf *event, uint64_t command)
+{
+    if (command == 0x2400 && !event->enabled && !event->target_retired) {
+        hardware_enable(event);
+    } else if (command == 0x2401 && event->enabled) {
+        if (event->breakpoint) {
+            __atomic_store_n(&event->enabled, 0, __ATOMIC_RELAXED);
+            aarch64_breakpoint_enable(event->target_task, &event->breakpoint_event, 0);
+        } else if (event->sample_period) {
+            __atomic_store_n(&event->enabled, 0, __ATOMIC_RELAXED);
+            aarch64_pmu_enable_sample(event->target_task, event->cpu, 0);
+        }
+        event->count += hardware_count(event) - event->clock_start;
+        event->pmu_time += hardware_time(event) - event->pmu_time_start;
+        event->enabled = 0;
+        hardware_unsubscribe(event);
+    } else if (command == 0x2403) {
+        if (event->enabled) event->clock_start = hardware_count(event);
+        event->count = 0;
+    }
+}
+
+static int hardware_perf_read(struct bpf_perf *event, void *buffer, size_t capacity, size_t *length)
+{
+    uint64_t values[5];
+    unsigned fields = 1U + !!(event->read_format & PERF_FORMAT_TIME_ENABLED) +
+        !!(event->read_format & PERF_FORMAT_TIME_RUNNING) + !!(event->read_format & PERF_FORMAT_ID) +
+        !!(event->read_format & PERF_FORMAT_LOST);
+    size_t bytes = fields * sizeof(values[0]);
+    if (capacity < bytes) return -KERNEL_ENOSPC;
+    unsigned size = 1;
+    uint64_t elapsed;
+    {
+        KERNEL_LOCK_SCOPE(guard);
+        kernel_mutex_lock(&event->mapping_lock, &guard);
+        values[0] = event->count;
+        elapsed = event->pmu_time;
+        if (event->enabled) {
+            values[0] += hardware_count(event) - event->clock_start;
+            elapsed += hardware_time(event) - event->pmu_time_start;
+        }
+    }
+    if (event->read_format & PERF_FORMAT_TIME_ENABLED) values[size++] = elapsed;
+    if (event->read_format & PERF_FORMAT_TIME_RUNNING) values[size++] = elapsed;
+    if (event->read_format & PERF_FORMAT_ID) values[size++] = event->object.id;
+    if (event->read_format & PERF_FORMAT_LOST) {
+        uint64_t lost = 0;
+        if (event->sample_period) {
+            KERNEL_RAW_SCOPE(guard, &event->clock_lock);
+            lost = event->lost + __atomic_load_n(&event->pmu_sample.missed, __ATOMIC_RELAXED);
+        }
+        values[size++] = lost;
+    }
+    memcpy(buffer, values, bytes);
+    *length = bytes;
+    return 0;
+}
+#endif
+
 int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
     int32_t pid,int32_t cpu,int32_t group,uint64_t flags)
 {
@@ -254,6 +518,10 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
     int sample=software && !output && !dummy && a.period!=0;
     int perfmon=kernel_credentials_capable(credentials,KERNEL_CAP_PERFMON) ||
         kernel_credentials_capable(credentials,KERNEL_CAP_SYS_ADMIN);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (a.type == PERF_TYPE_HARDWARE || a.type == PERF_TYPE_RAW || a.type == PERF_TYPE_BREAKPOINT)
+        return hardware_perf_open(task, files, &a, pid, cpu, group, flags, perfmon);
+#endif
     if(!perfmon && (!software || output || cpu>=0 || !(a.flags&PERF_ATTR_EXCLUDE_KERNEL)))return -KERNEL_EACCES;
     if(a.period>>63)return -KERNEL_EINVAL;
     if(flags&7)return -KERNEL_EOPNOTSUPP;
@@ -387,6 +655,26 @@ target_error:
 }
 void bpf_perf_destroy(struct bpf_perf *event)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    if (event->hardware) {
+        {
+            KERNEL_RAW_SCOPE(guard, &trace_lock);
+            untrack_task_event_locked(event);
+        }
+        if (event->breakpoint) aarch64_breakpoint_release(event->target_task, &event->breakpoint_event);
+        if (event->sample_period) {
+            if (!event->breakpoint) {
+                if (event->enabled) aarch64_pmu_enable_sample(event->target_task, event->cpu, 0);
+                aarch64_pmu_release_sample(event->target_task, event->cpu, &event->pmu_sample);
+            }
+            bpf_perf_ring_destroy(event);
+            kernel_task_identity_put(event->metadata_namespace);
+            if (event->sample_words) kernel_heap_release(event->object.heap, event->sample_words);
+        } else hardware_unsubscribe(event);
+        if (event->target_task) kernel_task_lookup_put(event->target_task);
+        return;
+    }
+#endif
     if(event->cpu_clock) {
         metadata_update(event,-1);
         sampler_update(event,-1);
@@ -425,6 +713,9 @@ void bpf_perf_destroy(struct bpf_perf *event)
 }
 void bpf_perf_close_file(struct bpf_perf *event)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    if (event->hardware) return;
+#endif
     if(event->cpu_clock && !event->sample_period && !event->metadata_mask)return;
     struct kernel_bpf_program *program=NULL;
     {
@@ -444,6 +735,9 @@ void bpf_perf_close_file(struct bpf_perf *event)
 }
 static int attach(struct bpf_perf *event,struct kernel_bpf_program *program,struct bpf_link *link)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    if (event->hardware) return -KERNEL_EINVAL;
+#endif
     int error=event->cpu_clock?
         (!event->sample_period || program->type!=BPF_PERF_EVENT?-KERNEL_EINVAL:0):
         bpf_program_trace_context(program,event->event);
@@ -502,6 +796,14 @@ int bpf_perf_ioctl(struct bpf_perf *event,struct kernel_task *task,struct kernel
     }
     if(command==0x2400 || command==0x2401 || command==0x2403){
         if(argument&~UINT64_C(1))return -KERNEL_EINVAL;
+#if defined(BOAROS_ARCH_AARCH64)
+        if (event->hardware) {
+            KERNEL_LOCK_SCOPE(guard);
+            kernel_mutex_lock(&event->mapping_lock, &guard);
+            hardware_control_locked(event, command);
+            return 0;
+        }
+#endif
         if(event->cpu_clock) {
             cpu_clock_control(event,command);
             if(command!=0x2403)metadata_update(event,command==0x2400);
@@ -523,6 +825,9 @@ int bpf_perf_ioctl(struct bpf_perf *event,struct kernel_task *task,struct kernel
 }
 int bpf_perf_read(struct bpf_perf *event,void *buffer,size_t capacity,size_t *length)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    if (event->hardware) return hardware_perf_read(event, buffer, capacity, length);
+#endif
     uint64_t values[3];unsigned count=1;
     if(event->read_format&PERF_FORMAT_ID)values[count++]=event->object.id;
     size_t size=(count+!!(event->read_format&PERF_FORMAT_LOST))*sizeof(values[0]);
@@ -638,7 +943,7 @@ int bpf_link_detach(struct bpf_link *link)
         sampler_update(event,0);
     kernel_bpf_program_put(program);return 0;
 }
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
 static int perf_event_try_get(struct bpf_perf *event)
 {
     uint32_t refs=__atomic_load_n(&event->object.references,__ATOMIC_RELAXED);
@@ -667,6 +972,18 @@ void kernel_perf_retire_task(const struct kernel_task *task)
             untrack_task_event_locked(event);
         }
         if(!borrowed)continue;
+#if defined(BOAROS_ARCH_AARCH64)
+        if (event->hardware) {
+            {
+                KERNEL_LOCK_SCOPE(guard);
+                kernel_mutex_lock(&event->mapping_lock, &guard);
+                hardware_control_locked(event, 0x2401);
+                event->target_retired = 1;
+            }
+            bpf_object_put(&event->object);
+            continue;
+        }
+#endif
         {
             KERNEL_RAW_SCOPE(guard,&event->clock_lock);
             __atomic_store_n(&event->target_retired,1,__ATOMIC_RELAXED);
@@ -679,7 +996,9 @@ void kernel_perf_retire_task(const struct kernel_task *task)
         bpf_object_put(&event->object);
     }
 }
+#endif
 
+#if defined(__riscv) || defined(__loongarch__)
 void kernel_perf_identity_capture_locked(struct kernel_perf_identity *id,
     const struct kernel_task *task)
 {
@@ -996,7 +1315,7 @@ static void trace_run(struct kernel_task *task,uint32_t type,void *context,uint3
 
 #define TRACE_RUN_BATCH 8U /* Raw links have a separate registration path. */
 
-#if !defined(__riscv) && !defined(__loongarch__)
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 int kernel_bpf_trace_active(void)
 {
     return __atomic_load_n(&kernel_bpf_trace_mask,__ATOMIC_ACQUIRE)&
@@ -1055,7 +1374,7 @@ static void raw_syscall(struct kernel_task *task,unsigned id,uint64_t value,uint
 }
 #endif
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 void kernel_bpf_trace_enter_slow(struct kernel_task *task,uint64_t nr,const uint64_t args[6])
 #else
 void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t args[6])
@@ -1075,6 +1394,8 @@ void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t 
 #if defined(__riscv) || defined(__loongarch__)
 void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result,
     uint64_t original,unsigned pc_advance)
+#elif defined(__aarch64__)
+void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result,uint64_t original)
 #else
 void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,uint64_t original)
 #endif

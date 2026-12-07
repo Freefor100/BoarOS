@@ -2,6 +2,9 @@
 #include <kernel/io_uring.h>
 #include <kernel/secretmem.h>
 #include <arch/mmu.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#endif
 
 #include <kernel/errno.h>
 #include <kernel/bpf.h>
@@ -24,6 +27,8 @@
 #define LINUX_PROT_READ UINT64_C(0x1)
 #define LINUX_PROT_WRITE UINT64_C(0x2)
 #define LINUX_PROT_EXEC UINT64_C(0x4)
+#define LINUX_PROT_BTI UINT64_C(0x10)
+#define LINUX_PROT_MTE UINT64_C(0x20)
 #define LINUX_PROT_GROWSDOWN UINT64_C(0x01000000)
 #define LINUX_MAP_PRIVATE UINT64_C(0x2)
 #define LINUX_MAP_SHARED UINT64_C(0x1)
@@ -71,6 +76,19 @@ enum kernel_syscall_status syscall_handle_brk(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
+static int valid_linux_user_protections(uint64_t protections, uint64_t additional)
+{
+    uint64_t unsupported = protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC | additional);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (unsupported) {
+        uint64_t caps = aarch64_user_hwcap2();
+        if (caps & AARCH64_HWCAP2_BTI) unsupported &= ~LINUX_PROT_BTI;
+        if (caps & AARCH64_HWCAP2_MTE) unsupported &= ~LINUX_PROT_MTE;
+    }
+#endif
+    return unsupported == 0;
+}
+
 static uint32_t mm_permissions_from_linux(uint64_t protections)
 {
     uint32_t permissions = 0U;
@@ -84,6 +102,10 @@ static uint32_t mm_permissions_from_linux(uint64_t protections)
     if ((protections & LINUX_PROT_EXEC) != 0U) {
         permissions |= KERNEL_MM_EXECUTE;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (protections & LINUX_PROT_BTI) permissions |= KERNEL_MM_BTI;
+    if (protections & LINUX_PROT_MTE) permissions |= KERNEL_MM_MTE;
+#endif
     return permissions;
 }
 
@@ -100,6 +122,45 @@ static int64_t mmap_error(enum kernel_mm_status status)
     }
     return -KERNEL_EINVAL;
 }
+
+#if defined(BOAROS_ARCH_AARCH64)
+enum kernel_syscall_status syscall_handle_map_shadow_stack(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{
+    enum { SHADOW_STACK_SET_TOKEN = 1U, SHADOW_STACK_SET_MARKER = 2U };
+    uint64_t hint = request->arguments[0], size = request->arguments[1];
+    uint32_t flags = (uint32_t)request->arguments[2];
+    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    if (!aarch64_mmu_gcs_available()) {
+        decoded->value = -KERNEL_EOPNOTSUPP;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if ((flags & ~(SHADOW_STACK_SET_TOKEN | SHADOW_STACK_SET_MARKER)) ||
+        (hint & BOAROS_PAGE_MASK) || !size || size == 8 || (size & 7)) {
+        decoded->value = -KERNEL_EINVAL;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (size > UINT64_MAX - BOAROS_PAGE_MASK) {
+        decoded->value = -KERNEL_EOVERFLOW;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    uint64_t length = (size + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK;
+    if (length >= ARCH_MMU_USER_LIMIT || hint > ARCH_MMU_USER_LIMIT - length) {
+        decoded->value = -KERNEL_ENOMEM;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    uint64_t offset = UINT64_MAX;
+    if (flags & SHADOW_STACK_SET_TOKEN)
+        offset = size - ((flags & SHADOW_STACK_SET_MARKER) ? 16 : 8);
+    struct kernel_mm *mm;
+    if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
+        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    uint64_t address;
+    enum kernel_mm_status status = kernel_mm_map_shadow_stack(mm, hint, length, offset, &address);
+    decoded->value = status ? mmap_error(status) : (int64_t)address;
+    return KERNEL_SYSCALL_STATUS_OK;
+}
+#endif
 
 static int packet_mmap_page(struct kernel_open_file_description *file,
     uint64_t offset,int writable,uint64_t *physical)
@@ -125,8 +186,14 @@ enum kernel_syscall_status syscall_handle_mmap(
     enum kernel_task_status task_status;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    if ((protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE |
-                         LINUX_PROT_EXEC)) != 0U ||
+#if defined(BOAROS_ARCH_AARCH64)
+    /* Linux mmap ignores BTI on unsupported CPUs; mprotect rejects it. */
+    if ((protections & LINUX_PROT_BTI) && !(aarch64_user_hwcap2() & AARCH64_HWCAP2_BTI))
+        protections &= ~LINUX_PROT_BTI;
+    if ((protections & LINUX_PROT_MTE) && !(aarch64_user_hwcap2() & AARCH64_HWCAP2_MTE))
+        protections &= ~LINUX_PROT_MTE;
+#endif
+    if (!valid_linux_user_protections(protections, 0) ||
         ((flags & LINUX_MAP_FIXED) != 0U &&
          (flags & LINUX_MAP_FIXED_NOREPLACE) != 0U) ||
         (request->arguments[5] & BOAROS_PAGE_MASK) != 0U) {
@@ -385,7 +452,7 @@ enum kernel_syscall_status syscall_handle_munmap(
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     status = kernel_mm_munmap(mm,
-                              request->arguments[0],
+                              arch_mmu_untag_address(request->arguments[0]),
                               request->arguments[1]);
     if (status != KERNEL_MM_STATUS_OK &&
         status != KERNEL_MM_STATUS_INVALID_ARGUMENT &&
@@ -409,7 +476,7 @@ enum kernel_syscall_status syscall_handle_mremap(
     if (kernel_task_mm_borrow_mutable(caller, &mm) !=
         KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    int result = kernel_mm_mremap(mm, request->arguments[0],
+    int result = kernel_mm_mremap(mm, arch_mmu_untag_address(request->arguments[0]),
         request->arguments[1], request->arguments[2], request->arguments[3],
         request->arguments[4], &address);
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
@@ -427,8 +494,7 @@ enum kernel_syscall_status syscall_handle_mprotect(
     enum kernel_mm_status status;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    if ((protections & ~(LINUX_PROT_READ | LINUX_PROT_WRITE |
-                         LINUX_PROT_EXEC | LINUX_PROT_GROWSDOWN)) != 0U) {
+    if (!valid_linux_user_protections(protections, LINUX_PROT_GROWSDOWN)) {
         decoded->value = -KERNEL_EINVAL;
         return KERNEL_SYSCALL_STATUS_OK;
     }
@@ -438,7 +504,7 @@ enum kernel_syscall_status syscall_handle_mprotect(
     }
     status = ((protections & LINUX_PROT_GROWSDOWN) ?
         kernel_mm_mprotect_growdown : kernel_mm_mprotect_personality)(mm,
-                                request->arguments[0],
+                                arch_mmu_untag_address(request->arguments[0]),
                                 request->arguments[1],
                                 mm_permissions_from_linux(protections),
                                 !!(caller->personality & KERNEL_PERSONALITY_READ_IMPLIES_EXEC));
@@ -471,7 +537,7 @@ enum kernel_syscall_status syscall_handle_msync(
     if (kernel_task_mm_borrow_mutable(caller, &mm) !=
         KERNEL_TASK_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = kernel_mm_msync(mm, request->arguments[0],
+    decoded->value = kernel_mm_msync(mm, arch_mmu_untag_address(request->arguments[0]),
         request->arguments[1], (uint32_t)request->arguments[2]);
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -483,7 +549,7 @@ enum kernel_syscall_status syscall_handle_madvise(struct kernel_task *caller,
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = kernel_mm_madvise(mm, request->arguments[0], request->arguments[1],
+    decoded->value = kernel_mm_madvise(mm, arch_mmu_untag_address(request->arguments[0]), request->arguments[1],
         (int32_t)request->arguments[2]);
     return KERNEL_SYSCALL_STATUS_OK;
 }
@@ -497,9 +563,9 @@ enum kernel_syscall_status syscall_handle_mlock(struct kernel_task *caller,
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     uint64_t address = request->arguments[0], length = request->arguments[1];
     switch (request->number) {
-    case 228: decoded->value = kernel_mm_mlock(mm, address, length, 0); break;
-    case 284: decoded->value = kernel_mm_mlock(mm, address, length, (uint32_t)request->arguments[2]); break;
-    case 229: decoded->value = kernel_mm_munlock(mm, address, length); break;
+    case 228: decoded->value = kernel_mm_mlock(mm, arch_mmu_untag_address(address), length, 0); break;
+    case 284: decoded->value = kernel_mm_mlock(mm, arch_mmu_untag_address(address), length, (uint32_t)request->arguments[2]); break;
+    case 229: decoded->value = kernel_mm_munlock(mm, arch_mmu_untag_address(address), length); break;
     case 230: decoded->value = kernel_mm_mlockall(mm, (uint32_t)address); break;
     case 231: decoded->value = kernel_mm_munlockall(mm); break;
     default: return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
@@ -511,7 +577,8 @@ enum kernel_syscall_status syscall_handle_mincore(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
 {
     struct kernel_mm *mm;
-    uint64_t address = request->arguments[0], length = request->arguments[1], destination = request->arguments[2];
+    uint64_t address = arch_mmu_untag_address(request->arguments[0]);
+    uint64_t length = request->arguments[1], destination = request->arguments[2];
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value = -KERNEL_EINVAL;
     if (address & BOAROS_PAGE_MASK) return KERNEL_SYSCALL_STATUS_OK;

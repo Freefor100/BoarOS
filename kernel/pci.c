@@ -1,4 +1,5 @@
 #include <kernel/pci.h>
+#include <arch/bus.h>
 #include <string.h>
 
 static uint32_t read(const struct pci_function *f,uint16_t offset,unsigned width)
@@ -54,6 +55,101 @@ enum pci_status pci_virtio_capabilities(const struct pci_function *f,struct pci_
     if ((present&0xe)!=0xe) return PCI_UNSUPPORTED;
     *out=caps;return PCI_OK;
 }
+enum { PCI_MSIX_CAP = 0x11, PCI_MSIX_ENABLE = 1U << 15, PCI_MSIX_MASK = 1U << 14 };
+
+struct msix_table {
+    volatile uint32_t *entry;
+    uint16_t capability, control;
+    unsigned count;
+};
+
+static struct msix_table find_msix_table(const struct pci_function *f)
+{
+    const struct msix_table missing = {0};
+    if (!f->assigned || !f->host->map_msi || !f->host->unmap_msi || !(read(f, 6, 2) & 0x10))
+        return missing;
+
+    unsigned pos = read(f, 0x34, 1);
+    uint64_t visited = 0;
+    while (pos) {
+        if (pos < 0x40 || pos > 0xfc || (pos & 3) || (visited & (UINT64_C(1) << (pos / 4))))
+            return missing;
+        if (read(f, pos, 1) == PCI_MSIX_CAP) break;
+        visited |= UINT64_C(1) << (pos / 4);
+        pos = read(f, pos + 1, 1);
+    }
+    if (!pos || pos > 0xf4) return missing;
+    uint16_t control = read(f, pos + 2, 2);
+    if (control & PCI_MSIX_ENABLE) return missing;
+    uint32_t table = read(f, pos + 4, 4);
+    unsigned bar = table & 7U;
+    uint64_t offset = table & ~7U;
+    unsigned entries = (control & 0x7ffU) + 1U;
+    uint64_t bytes = 16U * entries;
+    if (bar >= 6 || offset > f->bars[bar].size || bytes > f->bars[bar].size - offset) return missing;
+    volatile uint32_t *entry = f->host->map(f->host->context, f->bars[bar].address + offset, bytes);
+    if (!entry) return missing;
+    return (struct msix_table){.entry = entry, .capability = pos, .control = control, .count = entries};
+}
+
+unsigned pci_msix_capacity(const struct pci_function *f)
+{ return find_msix_table(f).count; }
+
+uint32_t pci_msix_enable(const struct pci_function *f, struct pci_msix *vectors,
+    const struct pci_msix_request *requests, unsigned count)
+{
+    if (vectors->count || !count || count > PCI_MSIX_MAX_VECTORS) return 0;
+    struct msix_table table = find_msix_table(f);
+    if (count > table.count) return 0;
+    uint64_t address[PCI_MSIX_MAX_VECTORS];
+    uint32_t data[PCI_MSIX_MAX_VECTORS];
+    uint32_t irqs[PCI_MSIX_MAX_VECTORS];
+    for (unsigned i = 0; i < count; ++i) {
+        irqs[i] = f->host->map_msi(f->host->context, f->bdf, i, requests[i].cpu,
+            requests[i].handler, requests[i].owner, &address[i], &data[i]);
+        if (!irqs[i]) {
+            while (i) {
+                --i;
+                f->host->unmap_msi(f->host->context, irqs[i], requests[i].owner);
+            }
+            return 0;
+        }
+    }
+    *vectors = (struct pci_msix){.entry = table.entry, .count = count,
+        .capability = table.capability, .original_control = table.control};
+    write(f, table.capability + 2, 2, table.control | PCI_MSIX_ENABLE | PCI_MSIX_MASK);
+    for (unsigned i = 0; i < count; ++i) {
+        volatile uint32_t *entry = table.entry + 4 * i;
+        vectors->irqs[i] = irqs[i];
+        vectors->owners[i] = requests[i].owner;
+        for (unsigned word = 0; word < 4; ++word) vectors->saved_entries[i][word] = entry[word];
+        entry[0] = (uint32_t)address[i];
+        entry[1] = address[i] >> 32;
+        entry[2] = data[i];
+        entry[3] = 0;
+    }
+    arch_io_barrier();
+    write(f, table.capability + 2, 2, (table.control | PCI_MSIX_ENABLE) & ~PCI_MSIX_MASK);
+    return irqs[0];
+}
+
+void pci_msix_disable(const struct pci_function *f, struct pci_msix *vectors)
+{
+    unsigned pos = vectors->capability;
+    write(f, pos + 2, 2, vectors->original_control | PCI_MSIX_ENABLE | PCI_MSIX_MASK);
+    for (unsigned i = 0; i < vectors->count; ++i) vectors->entry[4 * i + 3] = 1;
+    arch_io_barrier();
+    (void)read(f, pos + 2, 2);
+    for (unsigned i = 0; i < vectors->count; ++i) {
+        f->host->unmap_msi(f->host->context, vectors->irqs[i], vectors->owners[i]);
+        for (unsigned word = 0; word < 4; ++word)
+            vectors->entry[4 * i + word] = vectors->saved_entries[i][word];
+    }
+    arch_io_barrier();
+    write(f, pos + 2, 2, vectors->original_control);
+    *vectors = (struct pci_msix){0};
+}
+
 unsigned pci_host_claimed(const struct pci_host *host)
 { unsigned count=0;for(unsigned i=0;i<PCI_MAX_CLAIMS;i++) count+=host->claims[i].owner!=NULL;return count; }
 static void release_claims(struct pci_function *f)

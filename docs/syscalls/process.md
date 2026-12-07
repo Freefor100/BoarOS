@@ -2,13 +2,13 @@
 
 本页说明 BoarOS 在进程与线程创建、程序映像加载、等待回收、会话/进程组、CPU 亲和性与调度策略（含 `SCHED_DEADLINE`）、资源限额、`prctl`、`ptrace`、`kcmp` 与 `pidfd` 方面的 **49 个**系统调用。
 
-其中 **`getrlimit(163)` 与 `setrlimit(164)` 仅存在于 RV64**（LA64 原生 ABI 统一改用 `prlimit64(261)`）；**`clone(220)` 在两个架构的末尾两个参数顺序互换且与标准 C 库回调式 `clone(fn, stack, flags, arg, ...)` 签名完全不同**；`getpid(172)`/`getppid(173)`/`gettid(178)`/`prctl(167)` 接入陷入快路径。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。详见 [调度模块](../modules/kernel-scheduler.md)、[程序加载](../modules/kernel-exec.md) 与 [Ptrace 模块](../modules/kernel-ptrace.md)。
+其中 **`getrlimit(163)` 与 `setrlimit(164)` 存在于 RV64 与 AArch64**（LA64 原生 ABI 统一改用 `prlimit64(261)`）；**`clone(220)` 在 LA64 上末尾两参数与 RV64/AArch64 顺序互换，且均与标准 C 库回调式 `clone(fn, stack, flags, arg, ...)` 签名完全不同**；`getpid(172)`/`getppid(173)`/`gettid(178)`/`prctl(167)` 接入陷入快路径（LA64 与 AArch64 共用未观测身份查询快路径）。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。详见 [调度模块](../modules/kernel-scheduler.md)、[程序加载](../modules/kernel-exec.md) 与 [Ptrace 模块](../modules/kernel-ptrace.md)。
 
 ---
 
 ## `ioprio_set`
 
-- **编号与原型**：RV64 / LA64 `30`（[kernel/sched/ioprio.c](../../kernel/sched/ioprio.c) 第 112–175 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `30`（[kernel/sched/ioprio.c](../../kernel/sched/ioprio.c)）
   ```c
   /* 无标准 C 库包装，需经 syscall(2) 调用 */
   long ret = syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid, ioprio);
@@ -17,7 +17,7 @@
 
 ## `ioprio_get`
 
-- **编号与原型**：RV64 / LA64 `31`（[kernel/sched/ioprio.c](../../kernel/sched/ioprio.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `31`（[kernel/sched/ioprio.c](../../kernel/sched/ioprio.c)）
   ```c
   long ioprio = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, pid);
   ```
@@ -25,7 +25,7 @@
 
 ## `vhangup`
 
-- **编号与原型**：RV64 / LA64 `58`（[fs/tty.c](../../fs/tty.c) 第 854–891 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `58`（[fs/tty.c](../../fs/tty.c)）
   ```c
   int vhangup(void);
   ```
@@ -33,7 +33,7 @@
 
 ## `acct`
 
-- **编号与原型**：RV64 / LA64 `89`（[kernel/sched/process_acct.c](../../kernel/sched/process_acct.c) 第 248–294 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `89`（[kernel/sched/process_acct.c](../../kernel/sched/process_acct.c)）
   ```c
   int acct(const char *filename);
   ```
@@ -41,7 +41,7 @@
 
 ## `personality`
 
-- **编号与原型**：RV64 / LA64 `92`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 129–145 行与 [include/kernel/personality.h](../../include/kernel/personality.h) 第 5–13 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `92`（[kernel/syscall/process.c](../../kernel/syscall/process.c)与 [include/kernel/personality.h](../../include/kernel/personality.h)）
   ```c
   int personality(unsigned long persona);
   ```
@@ -49,7 +49,7 @@
 
 ## `exit`
 
-- **编号与原型**：RV64 / LA64 `93`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 640–647 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `93`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   _Noreturn void _exit_thread(int status);
   ```
@@ -57,7 +57,7 @@
 
 ## `exit_group`
 
-- **编号与原型**：RV64 / LA64 `94`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 640–647 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `94`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   _Noreturn void exit_group(int status);
   ```
@@ -65,7 +65,7 @@
 
 ## `waitid`
 
-- **编号与原型**：RV64 / LA64 `95`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 63–84、1744–1872 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `95`（[kernel/sched/process.c](../../kernel/sched/process.c)）
   ```c
   int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options,
              ... /* struct rusage *rusage */);
@@ -74,7 +74,7 @@
 
 ## `set_tid_address`
 
-- **编号与原型**：RV64 / LA64 `96`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 240–254 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `96`（[kernel/syscall/process.c](../../kernel/syscall/process.c)）
   ```c
   pid_t set_tid_address(int *tidptr);
   ```
@@ -82,15 +82,16 @@
 
 ## `ptrace`
 
-- **编号与原型**：RV64 / LA64 `117`（[kernel/sched/ptrace.c](../../kernel/sched/ptrace.c)、[arch/riscv/ptrace.c](../../arch/riscv/ptrace.c)、[arch/loongarch/ptrace.c](../../arch/loongarch/ptrace.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `117`（[kernel/sched/ptrace.c](../../kernel/sched/ptrace.c)、[arch/riscv/ptrace.c](../../arch/riscv/ptrace.c)、[arch/loongarch/ptrace.c](../../arch/loongarch/ptrace.c)、[arch/aarch64/ptrace.c](../../arch/aarch64/ptrace.c)）
   ```c
   long ptrace(enum __ptrace_request request, pid_t pid, void *addr, void *data);
   ```
-- **支持与不支持**：支持 `TRACEME(0)`、`PEEKTEXT/DATA(1/2)`、`POKETEXT/DATA(4/5)`、`PEEKUSER/POKEUSER(3/6，**仅 LA64 支持 `index <= 34`，RV64 固定返 `-EIO`**)`、`CONT(7)`、`KILL(8)`、`ATTACH(16)`、`DETACH(17)`、`SYSCALL(24)`、`SETOPTIONS(0x4200，支持 EXITKILL 与全部 8 项 0xff 跟踪事件位)`、`GETEVENTMSG(0x4201)`、`GET/SETSIGINFO(0x4202/4203)`、`GET/SETREGSET(0x4204/4205，RV64 支持 GPR/FP/Vector，LA64 支持 GPR/FP)`、`SEIZE(0x4206)`、`INTERRUPT(0x4207)`、`LISTEN(0x4208)`、`GET/SETSIGMASK(0x420a/420b)` 与 `GET_SYSCALL_INFO(0x420e)`。**不支持 `SINGLESTEP(9)`、`SYSEMU(31/32)` 等，返回 `-EIO`**。
+- **支持与不支持**：支持 `TRACEME(0)`、`PEEKTEXT/DATA(1/2)`、`POKETEXT/DATA(4/5)`、`PEEKUSER/POKEUSER(3/6，**仅 LA64 支持 `index <= 34`，RV64/AArch64 固定返 `-EIO`**)`、`CONT(7)`、`KILL(8)`、`ATTACH(16)`、`DETACH(17)`、`SYSCALL(24)`、`SETOPTIONS(0x4200，支持 EXITKILL 与全部 8 项 0xff 跟踪事件位)`、`GETEVENTMSG(0x4201)`、`GET/SETSIGINFO(0x4202/4203)`、`GET/SETREGSET(0x4204/4205)`、`SEIZE(0x4206)`、`INTERRUPT(0x4207)`、`LISTEN(0x4208)`、`GET/SETSIGMASK(0x420a/420b)` 与 `GET_SYSCALL_INFO(0x420e)`。
+  - **架构扩展**：RV64 寄存器集支持 GPR/FP/Vector；LA64 支持 GPR/FP；**AArch64 另支持硬件指令单步 `PTRACE_SINGLESTEP(9)`、`PTRACE_PEEKMTETAGS`/`PTRACE_POKEMTETAGS` 以及 14 项 `NT_ARM_*` 寄存器集**（含 `TLS`、`FPMR`、`HW_BREAK`/`HW_WATCH`、`SVE`/`SSVE`/`ZA`/`ZT`、`TAGGED_ADDR_CTRL`、`GCS`、`PAC_*`）。RV64 / LA64 的 `SINGLESTEP(9)` 以及三架构的 `SYSEMU(31/32)` 返回 `-EIO`。
 
 ## `sched_setparam`
 
-- **编号与原型**：RV64 / LA64 `118`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c) 与 [kernel/sched/policy.c](../../kernel/sched/policy.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `118`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c) 与 [kernel/sched/policy.c](../../kernel/sched/policy.c)）
   ```c
   int sched_setparam(pid_t pid, const struct sched_param *param);
   ```
@@ -98,7 +99,7 @@
 
 ## `sched_setscheduler`
 
-- **编号与原型**：RV64 / LA64 `119`（[kernel/sched/policy.c](../../kernel/sched/policy.c) 第 52–54 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `119`（[kernel/sched/policy.c](../../kernel/sched/policy.c)）
   ```c
   int sched_setscheduler(pid_t pid, int policy, const struct sched_param *param);
   ```
@@ -106,7 +107,7 @@
 
 ## `sched_getscheduler`
 
-- **编号与原型**：RV64 / LA64 `120`
+- **编号与原型**：RV64 / LA64 / AArch64 `120`
   ```c
   int sched_getscheduler(pid_t pid);
   ```
@@ -114,7 +115,7 @@
 
 ## `sched_getparam`
 
-- **编号与原型**：RV64 / LA64 `121`
+- **编号与原型**：RV64 / LA64 / AArch64 `121`
   ```c
   int sched_getparam(pid_t pid, struct sched_param *param);
   ```
@@ -122,7 +123,7 @@
 
 ## `sched_setaffinity`
 
-- **编号与原型**：RV64 / LA64 `122`
+- **编号与原型**：RV64 / LA64 / AArch64 `122`
   ```c
   int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t *mask);
   ```
@@ -130,7 +131,7 @@
 
 ## `sched_getaffinity`
 
-- **编号与原型**：RV64 / LA64 `123`
+- **编号与原型**：RV64 / LA64 / AArch64 `123`
   ```c
   int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask);
   ```
@@ -138,7 +139,7 @@
 
 ## `sched_yield`
 
-- **编号与原型**：RV64 / LA64 `124`
+- **编号与原型**：RV64 / LA64 / AArch64 `124`
   ```c
   int sched_yield(void);
   ```
@@ -146,7 +147,7 @@
 
 ## `sched_get_priority_max`
 
-- **编号与原型**：RV64 / LA64 `125`
+- **编号与原型**：RV64 / LA64 / AArch64 `125`
   ```c
   int sched_get_priority_max(int policy);
   ```
@@ -154,7 +155,7 @@
 
 ## `sched_get_priority_min`
 
-- **编号与原型**：RV64 / LA64 `126`
+- **编号与原型**：RV64 / LA64 / AArch64 `126`
   ```c
   int sched_get_priority_min(int policy);
   ```
@@ -162,7 +163,7 @@
 
 ## `sched_rr_get_interval`
 
-- **编号与原型**：RV64 / LA64 `127`
+- **编号与原型**：RV64 / LA64 / AArch64 `127`
   ```c
   int sched_rr_get_interval(pid_t pid, struct __kernel_timespec *tp);
   ```
@@ -170,7 +171,7 @@
 
 ## `restart_syscall`
 
-- **编号与原型**：RV64 / LA64 `128`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 489–540 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `128`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   long restart_syscall(void);
   ```
@@ -178,7 +179,7 @@
 
 ## `setpriority`
 
-- **编号与原型**：RV64 / LA64 `140`
+- **编号与原型**：RV64 / LA64 / AArch64 `140`
   ```c
   int setpriority(int which, id_t who, int prio);
   ```
@@ -186,7 +187,7 @@
 
 ## `getpriority`
 
-- **编号与原型**：RV64 / LA64 `141`
+- **编号与原型**：RV64 / LA64 / AArch64 `141`
   ```c
   int getpriority(int which, id_t who);
   ```
@@ -194,7 +195,7 @@
 
 ## `reboot`
 
-- **编号与原型**：RV64 / LA64 `142`（[kernel/reboot.c](../../kernel/reboot.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `142`（[kernel/reboot.c](../../kernel/reboot.c)）
   ```c
   int reboot(int magic1, int magic2, int cmd, void *arg);
   ```
@@ -202,7 +203,7 @@
 
 ## `times`
 
-- **编号与原型**：RV64 / LA64 `153`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 390–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `153`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   clock_t times(struct tms *buf);
   ```
@@ -210,7 +211,7 @@
 
 ## `setpgid`
 
-- **编号与原型**：RV64 / LA64 `154`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 119–197 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `154`（[kernel/sched/process.c](../../kernel/sched/process.c)）
   ```c
   int setpgid(pid_t pid, pid_t pgid);
   ```
@@ -218,7 +219,7 @@
 
 ## `getpgid`
 
-- **编号与原型**：RV64 / LA64 `155`
+- **编号与原型**：RV64 / LA64 / AArch64 `155`
   ```c
   pid_t getpgid(pid_t pid);
   ```
@@ -226,7 +227,7 @@
 
 ## `getsid`
 
-- **编号与原型**：RV64 / LA64 `156`
+- **编号与原型**：RV64 / LA64 / AArch64 `156`
   ```c
   pid_t getsid(pid_t pid);
   ```
@@ -234,7 +235,7 @@
 
 ## `setsid`
 
-- **编号与原型**：RV64 / LA64 `157`
+- **编号与原型**：RV64 / LA64 / AArch64 `157`
   ```c
   pid_t setsid(void);
   ```
@@ -242,7 +243,7 @@
 
 ## `getrlimit`
 
-- **编号与原型**：**仅 RV64 `163`** / LA64 无编号（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 149–238 行）
+- **编号与原型**：**RV64 / AArch64 `163`** / LA64 无编号（[kernel/syscall/process.c](../../kernel/syscall/process.c)）
   ```c
   int getrlimit(int resource, struct rlimit *rlim);
   ```
@@ -250,7 +251,7 @@
 
 ## `setrlimit`
 
-- **编号与原型**：**仅 RV64 `164`** / LA64 无编号（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 149–238 行）
+- **编号与原型**：**RV64 / AArch64 `164`** / LA64 无编号（[kernel/syscall/process.c](../../kernel/syscall/process.c)）
   ```c
   int setrlimit(int resource, const struct rlimit *rlim);
   ```
@@ -258,7 +259,7 @@
 
 ## `getrusage`
 
-- **编号与原型**：RV64 / LA64 `165`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 642–656 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `165`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int getrusage(int who, struct rusage *usage);
   ```
@@ -266,15 +267,18 @@
 
 ## `prctl`
 
-- **编号与原型**：RV64 / LA64 `167`（快路径，[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 46–127 行与 [kernel/syscall/credentials.c](../../kernel/syscall/credentials.c) 第 154–220 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `167`（快路径，[kernel/syscall/process.c](../../kernel/syscall/process.c) 与 [kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int prctl(int option, ... /* unsigned long arg2..arg5 */);
   ```
-- **支持选项全集**（其余一切选项返 `-EINVAL`）：`PR_SET/GET_PDEATHSIG(1/2)`、`GET/SET_DUMPABLE(3/4，仅 0/1)`、`GET/SET_KEEPCAPS(7/8)`、`SET/GET_NAME(15/16)`、`GET/SET_SECCOMP(21/22)`、`CAPBSET_READ/DROP(23/24)`、`GET/SET_SECUREBITS(27/28)`、`SET/GET_TIMERSLACK(29/30，RV64 极速陷入路径)`、`SET/GET_CHILD_SUBREAPER(36/37)`、`SET/GET_NO_NEW_PRIVS(38/39)`、`SET/GET_THP_DISABLE(41/42)`、`CAP_AMBIENT(47)` 与 **RV64 专属 `PR_RISCV_V_SET/GET_CONTROL(69/70)`**。
+- **支持选项全集**（其余一切选项返 `-EINVAL`）：
+  - **三架构公共选项**：`PR_SET/GET_PDEATHSIG(1/2)`、`GET/SET_DUMPABLE(3/4，仅 0/1)`、`GET/SET_KEEPCAPS(7/8)`、`SET/GET_NAME(15/16)`、`GET/SET_SECCOMP(21/22)`、`CAPBSET_READ/DROP(23/24)`、`GET/SET_SECUREBITS(27/28)`、`SET/GET_TIMERSLACK(29/30，RV64 极速陷入路径)`、`SET/GET_CHILD_SUBREAPER(36/37)`、`SET/GET_NO_NEW_PRIVS(38/39)`、`SET/GET_THP_DISABLE(41/42)`、`CAP_AMBIENT(47)`。
+  - **RV64 专属**：向量扩展控制 `PR_RISCV_V_SET/GET_CONTROL(69/70)`。
+  - **AArch64 专属**：可伸缩向量/矩阵长度 `PR_SVE_SET/GET_VL(50/51)`、`PR_SME_SET/GET_VL(63/64)`；指针认证密钥控制 `PR_PAC_RESET_KEYS(54)`、`PR_PAC_SET/GET_ENABLED_KEYS(60/61)`；带标签地址与 MTE 控制 `PR_SET/GET_TAGGED_ADDR_CTRL(55/56)`；受保护控制栈模式 `PR_GET/SET/LOCK_SHADOW_STACK_STATUS(74/75/76)`（详见[AArch64 扩展手册](../modules/aarch64-extensions.md)）。
 
 ## `getcpu`
 
-- **编号与原型**：RV64 / LA64 `168`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `168`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c)）
   ```c
   int getcpu(unsigned *cpu, unsigned *node, void *tcache);
   ```
@@ -282,7 +286,7 @@
 
 ## `getpid`
 
-- **编号与原型**：RV64 / LA64 `172`（极速陷入与共用快路径）
+- **编号与原型**：RV64 / LA64 / AArch64 `172`（极速陷入与共用快路径）
   ```c
   pid_t getpid(void);
   ```
@@ -290,7 +294,7 @@
 
 ## `getppid`
 
-- **编号与原型**：RV64 / LA64 `173`（快路径）
+- **编号与原型**：RV64 / LA64 / AArch64 `173`（快路径）
   ```c
   pid_t getppid(void);
   ```
@@ -298,7 +302,7 @@
 
 ## `gettid`
 
-- **编号与原型**：RV64 / LA64 `178`（快路径）
+- **编号与原型**：RV64 / LA64 / AArch64 `178`（快路径）
   ```c
   pid_t tid = (pid_t)syscall(SYS_gettid);
   ```
@@ -306,18 +310,18 @@
 
 ## `clone`
 
-- **编号与原型**：RV64 / LA64 `220`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 817–831 行、[arch/riscv/trap.c](../../arch/riscv/trap.c) 第 249 行与 [arch/loongarch/trap.c](../../arch/loongarch/trap.c) 第 94 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `220`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)、[arch/riscv/trap.c](../../arch/riscv/trap.c)、[arch/loongarch/trap.c](../../arch/loongarch/trap.c) 与 [arch/aarch64/trap.c](../../arch/aarch64/trap.c)）
   ```c
-  /* 内核原始陷入（两架构第 4、第 5 参数槽顺序相反；禁止把 C 库 clone() 签名混同于此） */
-  /* RV64: */ long pid = syscall(SYS_clone, flags, stack, parent_tid, tls, child_tid);
-  /* LA64: */ long pid = syscall(SYS_clone, flags, stack, parent_tid, child_tid, tls);
+  /* 内核原始陷入（LA64 第 4、第 5 参数槽与 RV64/AArch64 相反；切勿混同于 C 库 clone() 签名） */
+  /* RV64 / AArch64: */ long pid = syscall(SYS_clone, flags, stack, parent_tid, tls, child_tid);
+  /* LA64:           */ long pid = syscall(SYS_clone, flags, stack, parent_tid, child_tid, tls);
   /* 对照标准 C 库回调式封装：int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...); */
   ```
 - **调用层与支持范围**：标准 C 库 `clone()` 的第 1 参数是子任务入口函数 `fn`，由 C 库在子任务切换新栈后调用 `fn(arg)`；直接经 `syscall(SYS_clone, ...)` 陷入内核时，父任务得到子任务 PID、子任务从同一位置继续执行并得到 `0`。支持线程模式（`VM | SIGHAND | THREAD`）、`FORK`/`VFORK` 进程模式、可选 `FS`/`FILES`/`PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND` 和命名空间标志（含 `CLONE_NEWUSER`、`CLONE_NEWCGROUP`）。`CLONE_PARENT` 和 `CLONE_NEWTIME` 尚待接入；禁止同设 `PARENT_SETTID | PIDFD`。
 
 ## `execve`
 
-- **编号与原型**：RV64 / LA64 `221`（[kernel/exec.c](../../kernel/exec.c) 第 674–994 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `221`（[kernel/exec.c](../../kernel/exec.c)）
   ```c
   int execve(const char *pathname, char *const argv[], char *const envp[]);
   ```
@@ -325,7 +329,7 @@
 
 ## `wait4`
 
-- **编号与原型**：RV64 / LA64 `260`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 63–84、1744–1872 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `260`（[kernel/sched/process.c](../../kernel/sched/process.c)）
   ```c
   pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage);
   ```
@@ -333,16 +337,16 @@
 
 ## `prlimit64`
 
-- **编号与原型**：RV64 / LA64 `261`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 149–238 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `261`（[kernel/syscall/process.c](../../kernel/syscall/process.c)）
   ```c
   int prlimit64(pid_t pid, int resource,
                 const struct rlimit64 *new_limit, struct rlimit64 *old_limit);
   ```
-- **支持范围**：双架构通用原子读写目标进程（`0` 指自己）的 `0..15` 号全套 64 位资源限额（`NOFILE` 上限仍为 `1024`，提升硬上限需 `CAP_SYS_RESOURCE`）。
+- **支持范围**：三架构通用原子读写目标进程（`0` 指自己）的 `0..15` 号全套 64 位资源限额（`RLIMIT_NOFILE` 默认软限 `1024`、默认硬限与内核上限均为 `8192`，提升硬上限需 `CAP_SYS_RESOURCE`）。
 
 ## `kcmp`
 
-- **编号与原型**：RV64 / LA64 `272`（[kernel/sched/kcmp.c](../../kernel/sched/kcmp.c) 第 9–118 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `272`（[kernel/sched/kcmp.c](../../kernel/sched/kcmp.c)）
   ```c
   long cmp = syscall(SYS_kcmp, pid1, pid2, KCMP_FILE, fd1, fd2);
   ```
@@ -350,7 +354,7 @@
 
 ## `sched_setattr`
 
-- **编号与原型**：RV64 / LA64 `274`（[kernel/sched/policy.c](../../kernel/sched/policy.c) 与 [kernel/sched/scheduling.c](../../kernel/sched/scheduling.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `274`（[kernel/sched/policy.c](../../kernel/sched/policy.c) 与 [kernel/sched/scheduling.c](../../kernel/sched/scheduling.c)）
   ```c
   long ret = syscall(SYS_sched_setattr, pid, &attr, 0U);
   ```
@@ -358,7 +362,7 @@
 
 ## `sched_getattr`
 
-- **编号与原型**：RV64 / LA64 `275`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `275`（[kernel/syscall/sched.c](../../kernel/syscall/sched.c)）
   ```c
   long ret = syscall(SYS_sched_getattr, pid, &attr, sizeof(attr), 0U);
   ```
@@ -366,7 +370,7 @@
 
 ## `execveat`
 
-- **编号与原型**：RV64 / LA64 `281`（[kernel/exec.c](../../kernel/exec.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `281`（[kernel/exec.c](../../kernel/exec.c)）
   ```c
   int execveat(int dirfd, const char *pathname, char *const argv[],
                char *const envp[], int flags);
@@ -375,15 +379,15 @@
 
 ## `pidfd_send_signal`
 
-- **编号与原型**：RV64 / LA64 `424`（[kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 364–383 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `424`（[kernel/syscall/signal.c](../../kernel/syscall/signal.c)）
   ```c
   long ret = syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0U);
   ```
-- **支持范围**：支持 `pidfd`、`/proc/<pid>` 目录 FD 与 `PIDFD_SELF_THREAD(-10000)`/`PIDFD_SELF_THREAD_GROUP(-10001)`；`flags` 支持 `0` 或互斥单一的 `PIDFD_SIGNAL_THREAD(1)`/`THREAD_GROUP(2)`/`PIDGP(4)`；校验 `info->si_signo == sig` 及禁止伪造正码跨发。
+- **支持范围**：支持 `pidfd`、`/proc/<pid>` 目录 FD 与 `PIDFD_SELF_THREAD(-10000)`/`PIDFD_SELF_THREAD_GROUP(-10001)`；`flags` 支持 `0` 或互斥单一的 `PIDFD_SIGNAL_THREAD(1)`/`PIDFD_SIGNAL_THREAD_GROUP(2)`/`PIDFD_SIGNAL_PROCESS_GROUP(4)`；校验 `info->si_signo == sig` 及禁止伪造正码跨发。
 
 ## `pidfd_open`
 
-- **编号与原型**：RV64 / LA64 `434`（[kernel/sched/pidfd.c](../../kernel/sched/pidfd.c) 第 194–356 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `434`（[kernel/sched/pidfd.c](../../kernel/sched/pidfd.c)）
   ```c
   long pidfd = syscall(SYS_pidfd_open, pid, 0U /* 或 PIDFD_NONBLOCK | PIDFD_THREAD */);
   ```
@@ -391,7 +395,7 @@
 
 ## `clone3`
 
-- **编号与原型**：RV64 / LA64 `435`（[kernel/syscall/process.c](../../kernel/syscall/process.c) 第 468–535 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `435`（[kernel/syscall/process.c](../../kernel/syscall/process.c)）
   ```c
   /* 无标准 C 库包装，通过 syscall(2) 直接提交 struct clone_args */
   struct clone_args args = { .flags = CLONE_PIDFD, .pidfd = (uintptr_t)&pidfd, .exit_signal = SIGCHLD };
@@ -401,7 +405,7 @@
 
 ## `pidfd_getfd`
 
-- **编号与原型**：RV64 / LA64 `438`（[kernel/sched/pidfd.c](../../kernel/sched/pidfd.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `438`（[kernel/sched/pidfd.c](../../kernel/sched/pidfd.c)）
   ```c
   long newfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0U);
   ```

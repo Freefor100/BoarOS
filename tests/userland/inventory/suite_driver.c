@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <net/if.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -106,6 +107,13 @@ static void environment(void)
     environment_directory("pts-dir", "/dev/pts");
     environment_mount("devpts", "/dev/pts", "devpts", "mode=0620,gid=0,ptmxmode=0666");
     environment_loopback();
+#if defined(__aarch64__)
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed))
+        environment_result("cpus-online", -1);
+    else
+        printf("SUITE ENV cpus-online %d 0\n", CPU_COUNT(&allowed));
+#endif
 #endif
 }
 

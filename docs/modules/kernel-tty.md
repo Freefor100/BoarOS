@@ -75,6 +75,7 @@ flowchart LR
 - **容量与行编辑**：规范模式（`ICANON`）下每行最多保留 4,095 个普通字节加 1 个定界符（`\n`、`EOF`、`EOL`、`EOL2`），超长行丢弃多余普通字符但继续响应控制字符；支持 `VERASE`（含 `IUTF8` 多字节字符回删）、`VKILL`、`VWERASE`、`VLNEXT`、`VREPRINT` 以及 `PARMRK` 错误标记（整条 3 字节序列原子入队，不截断）。流控与 `ISIG` 信号判定在 CR/NL 映射前完成，行编辑在映射后完成。
 - **单请求语义**：一次 `readv` 在请求对象（`struct kernel_tty_request`，栈占用编译期约束不超过 160 字节）内统一维护初次资格检查、读串行化、模式保护锁（`mode_owner`）、绝对超时期限与延续状态。在短发布区内将最多 64 字节拷贝到暂存并立即消费，随后在发布区外执行用户拷贝；即使中途发生页故障（`-EFAULT`），已交付的前缀保留且不回滚已消费字节。原始模式完整支持四种 `VMIN`/`VTIME` 组合、`O_NONBLOCK` 与信号打断重启语义，虚假唤醒不刷新已开始的绝对超时期限。
 - **并发与强制退出安全**：修改 `termios` 或执行 `TCFLSH` 与读延续互斥，但读线程在等待新输入时会释放模式锁，允许配置变更与串口接收推进。阻塞中的 `readv`/`writev`/`ioctl` 将 OFD 引用与堆上向量数组移交给请求对象托管；若线程被 `SIGKILL` 强制终止，回收器在释放任务内核栈前先执行请求中止，精准归还所有资源。
+- **多核写入**。用户线程经终端设备的向量写入回调取得启动核服务资格。标量 `write` 直接进入该回调时也遵循同一规则。终端的写者登记、输出入队和资格归还因此与同一核上的行规程互斥。
 
 ### 3.2 后台作业控制与输出处理
 
@@ -83,7 +84,8 @@ flowchart LR
 
 ### 3.3 `termios` ABI 与异步事件
 
-- **精确结构大小**：`TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` 使用 RV64/LA64 通用的 **36 字节**内核 `struct kernel_tty_termios`（而非 C 库扩展结构）；`TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2` 使用独立的 **44 字节** `struct kernel_tty_termios2`（附带自定义 `ispeed`/`ospeed`）。
+- **精确结构大小**：RISC-V、LoongArch 和 AArch64 的 `TCGETS`、`TCSETS`、`TCSETSW` 和 `TCSETSF` 使用 **36 字节**的内核结构 `kernel_tty_termios`。`TCGETS2`、`TCSETS2`、`TCSETSW2` 和 `TCSETSF2` 使用 **44 字节**的 `kernel_tty_termios2`，其中 `ispeed` 和 `ospeed` 分别保存输入和输出波特率。
+- AArch64 QEMU `virt` 的 PL011 串口从 24 MHz 时钟和输出波特率计算一个收发共用的分频值。`BOTHER` 可指定数字波特率，`TCGETS2` 保留请求中的输入、输出波特率编码和数值。驱动先检查分频范围，再写入整数和小数分频寄存器，最后写入线路控制寄存器，使分频和字符宽度、停止位及校验配置生效。分频超出设备范围时返回 `EINVAL`（无效参数）。`B0` 撤销数据终端就绪（Data Terminal Ready，DTR）和请求发送（Request to Send，RTS）信号。
 - **异步通知（`O_ASYNC`）**：维护独立于普通 `poll` 的异步订阅队列，仅在真正产生规范行/EOF、原始输入字节或输出空间恢复时分别派发 `POLL_IN`/`POLL_OUT`；首次启用时默认属主为 TTY 前台进程组（无前台组时取调用者 TGID），挂断时自动摘除旧代数的异步订阅。
 
 ---
@@ -115,6 +117,8 @@ PTY 由一对互联的 `struct kernel_tty` 构成（主端 `PTY_MASTER` 默认�
 - 仅有 `136:N` 主次设备号但未绑定真实 `devpts` 条目的普通字符节点无法作为从端打开，返回 `-EIO`（`O_PATH` 打开除外）。
 
 ### 定向验证命令
+
+AArch64 使用同一个原生测试程序在固定版本的 Linux 和 BoarOS 上对照，覆盖单核 EL1（512 MiB）和双核 EL2（1 GiB）。`make test-pty-aarch64` 每套配置检查 10 条记录，包括 `devpts` 实例隔离、主从端读写、包模式、作业控制和串口线路设置。`make test-pty-apps-aarch64` 检查 musl、glibc 的伪终端接口和原版 BusyBox 的录制、回放及交互作业控制。虚拟机重启后，测试再次逐字节核对录制文件和 1 MiB 的回放内容。
 
 ```sh
 # 宿主核心单测（行规程标志、原子回显、超时延续、页故障前缀与强制终止清理）

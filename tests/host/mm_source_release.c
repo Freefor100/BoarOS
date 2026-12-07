@@ -301,7 +301,7 @@ static void fork_fault_sources(struct kernel_elf64_source *source)
         KERNEL_MM_MAP_FIXED, &mapped) && !owner);
     struct kernel_open_file_description *excluded = map_file("/fork-excluded-source", skip);
     assert(!kernel_mm_madvise(&mm, skip, page, KERNEL_MM_ADVICE_DONTFORK));
-    assert(!kernel_mm_map_elf_source(&mm, source, elf_bias));
+    assert(!kernel_mm_map_elf_source(&mm, source, elf_bias, 0));
 
     struct kernel_mm child = {0};
     assert(!kernel_mm_fork(&child, &mm));
@@ -352,7 +352,7 @@ static void remote_last_executable_close(void)
     assert(!kernel_read_source_from_memory(bytes,sizeof(bytes),&reader));
     assert(!kernel_elf64_source_create_reader(&heap,&reader,BOAROS_PAGE_SIZE,KERNEL_ELF64_MACHINE_RISCV,&source));
     watched_elf=source;
-    assert(!kernel_mm_map_elf_source(&mm,source,0));assert(!kernel_elf64_source_release(&source));
+    assert(!kernel_mm_map_elf_source(&mm,source,0,0));assert(!kernel_elf64_source_release(&source));
     struct kernel_mm_user_pin pin={0};
     assert(!kernel_mm_pin_user_page(&mm,0xa0000,KERNEL_MM_WRITE,&pin));
     unsigned released_before=elf_releases;
@@ -368,13 +368,13 @@ static void remote_last_executable_close(void)
     assert(!watched_elf && elf_releases==released_before+1);
     puts("MM self-pin ELF borrow remains retired through writer drain; user-return drain returns its source owner");
     assert(!kernel_elf64_source_create_reader(&heap,&reader,BOAROS_PAGE_SIZE,KERNEL_ELF64_MACHINE_RISCV,&source));
-    assert(!kernel_mm_map_elf_source(&mm,source,0));
+    assert(!kernel_mm_map_elf_source(&mm,source,0,0));
     forbid_backing_scans=1;
     assert(!kernel_mm_resolve_user_fault(&mm,0x100078,KERNEL_MM_EXECUTE));
     forbid_backing_scans=0;
     puts("MM ordinary ELF fault skips unchanged VMA backing scans");
     fork_fault_sources(source);
-    assert(!kernel_mm_map_elf_source(&mm, source, 0));
+    assert(!kernel_mm_map_elf_source(&mm, source, 0, 0));
     assert(!kernel_elf64_source_release(&source));
     struct kernel_open_file_description *file=NULL;int error;
     assert(!kernel_open_file_create_mode(&heap,mount,"/remote-executable",0700,&file,&error)&&!error);

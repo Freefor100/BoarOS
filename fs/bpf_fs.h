@@ -15,7 +15,7 @@ struct bpf_fs_attribute {
     uint64_t key, generation;
     int (*snapshot)(uint64_t key, uint64_t generation, struct kernel_heap *,
         char **, size_t *);
-    int (*store)(struct kernel_heap *, const char *, size_t);
+    int (*store)(uint64_t key, uint64_t generation, struct kernel_heap *, const char *, size_t);
 };
 #define BPF_METADATA_DYNAMIC (UINT64_C(1)<<63)
 struct bpf_fs_dynamic {

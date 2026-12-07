@@ -53,6 +53,7 @@ struct kernel_vfs_instance {
     size_t dentry_cache_count, dentry_cache_limit;
     size_t transient_owners; /* Node retirement and clean reclaim still borrow the backend. */
     uint8_t namespace_parallel; /* Enabled only after this mount's metadata owners are ready. */
+    uint8_t namespace_cpu0_backing; /* A layer requires CPU0 before the overlay takes its own locks. */
     struct kernel_writeback_owner writeback;
     struct kernel_vfs_mount backend_mount; /* Instance lifetime, independent of caller view storage. */
     uint32_t mount_views;

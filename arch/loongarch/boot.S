@@ -45,6 +45,7 @@ _start:
     /* Rebase the active stack before calling compiled runtime code. */
     la.abs $sp, __boot_stack_top
     move $tp, $zero
+    /* QEMU direct boot passes the physical command line in a1. */
     move $a0, $a2
     la.abs $t0, la_kernel_main
     jirl $ra, $t0, 0

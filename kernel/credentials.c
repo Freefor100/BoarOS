@@ -30,12 +30,12 @@ static const struct kernel_credentials initial={
 const struct kernel_credentials *kernel_credentials_initial(void) {return &initial;}
 const struct kernel_credentials *kernel_credentials_task_locked(const struct kernel_task *task)
 {return task&&task->credentials?task->credentials:&initial;}
-#if !defined(__riscv) && !defined(__loongarch__)
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 static _Thread_local const struct kernel_credentials *host_override;
 #endif
 static struct kernel_task *executing_task(void)
 {
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
     return arch_current_thread_get();
 #else
     return kernel_task_current();
@@ -45,7 +45,7 @@ const struct kernel_credentials *kernel_credentials_current(void)
 {
     struct kernel_task *task=executing_task();
     if(task&&task->credentials_override)return task->credentials_override;
-#if !defined(__riscv) && !defined(__loongarch__)
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
     if(host_override)return host_override;
 #endif
     return kernel_credentials_task_locked(task);
@@ -54,7 +54,7 @@ const struct kernel_credentials *kernel_credentials_override(const struct kernel
 {
     struct kernel_task *task=executing_task();
     if(task){const struct kernel_credentials *previous=task->credentials_override;task->credentials_override=replacement;return previous;}
-#if !defined(__riscv) && !defined(__loongarch__)
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
     const struct kernel_credentials *previous=host_override;host_override=replacement;return previous;
 #else
     __builtin_trap();

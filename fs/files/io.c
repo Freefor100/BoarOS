@@ -32,8 +32,8 @@
 #include <kernel/socket.h>
 #include <kernel/socket_control.h>
 #include <kernel/task.h>
-#if BOAROS_MAX_CPUS == 1
 #include <kernel/task_state.h>
+#if BOAROS_MAX_CPUS == 1
 #include "../vfs_objects.h"
 #endif
 #include <kernel/time.h>
@@ -120,6 +120,7 @@ void kernel_files_size_limit_notify(const struct kernel_vfs_size_limit *limit)
 /* 核心只报告接纳/断端；仅真实用户调用有SIGPIPE及syscall restart上下文。 */
 enum kernel_files_status kernel_files_pipe_result(int64_t bytes,unsigned broken)
 {
+    if (!broken && bytes != -KERNEL_ERESTARTSYS) return KERNEL_FILES_STATUS_OK;
     struct kernel_task *task=kernel_task_current();
     if (kernel_task_has_user_context(task)) {
         if (broken && kernel_signal_send_task(task,13,0)!=KERNEL_SIGNAL_STATUS_OK)
@@ -154,20 +155,23 @@ static inline enum kernel_files_status scalar_data_file(struct kernel_files *fil
     int64_t *result, bool *borrowed)
 {
     *borrowed = false;
-#if BOAROS_MAX_CPUS == 1
     struct kernel_task *task = arch_current_thread_get();
     struct kernel_files_record *record = files->record;
     if (__builtin_expect(task && files == &task->files &&
-                         record->references == 1U &&
+                         __atomic_load_n(&record->references, __ATOMIC_ACQUIRE) == 1U &&
                          (uint64_t)fd < record->statistics.capacity, 1)) {
         struct kernel_open_file_description *file = record->slots[fd].description;
-        /* Only this task may replace a slot in its private table. The
-         * regular-file operation can sleep, but never consumes the slot. */
         if (__builtin_expect(file != NULL, 1)) {
-            uint64_t non_reg = (uint64_t)(file->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
-                               (uint64_t)(file->block != NULL) |
-                               (uint64_t)(file->device != NULL);
-            if (__builtin_expect(non_reg == 0U, 1)) {
+            /* Only the executing owner can mutate its sole table. CLONE_FILES
+             * adds an owner and seccomp installs replacements in the target's
+             * own syscall before dispatch. Pipe I/O can sleep with this slot
+             * still owned by the caller until the operation returns. */
+            int can_borrow = task->arch.user_mode == 1U &&
+                file->kind == KERNEL_OPEN_FILE_KIND_PIPE && !file->file.private_data;
+#if BOAROS_MAX_CPUS == 1
+            can_borrow |= file->kind == KERNEL_OPEN_FILE_KIND_REGULAR && !file->block && !file->device;
+#endif
+            if (can_borrow) {
                 *description = file;
                 *result = 0;
                 *borrowed = true;
@@ -175,7 +179,6 @@ static inline enum kernel_files_status scalar_data_file(struct kernel_files *fil
             }
         }
     }
-#endif
     return kernel_files_pin_data(files, fd, description, result);
 }
 
@@ -1145,6 +1148,26 @@ static enum kernel_files_status read_socket_pinned(
     return KERNEL_FILES_STATUS_OK;
 }
 
+static enum kernel_files_status read_pipe(struct kernel_files *files, struct kernel_mm *mm,
+    struct kernel_open_file_description *description, const struct kernel_uaccess_iovec *iov,
+    size_t iov_count, uint64_t count, int scalar, int64_t *result)
+{
+    uint32_t flags = kernel_open_file_flags(description);
+    if (flags & 1U) {
+        *result = -KERNEL_EBADF;
+    } else if (scalar && kernel_user_range_check(iov[0].base,count)) {
+        *result = -KERNEL_EFAULT;
+    } else {
+        if (kernel_pipe_readv(description->pipe,mm,iov,iov_count,count,flags,result) ||
+            kernel_files_pipe_result(*result,0)) return KERNEL_FILES_STATUS_STATE;
+        if (*result > 0 && description->file.private_data)
+            kernel_vfs_file_accessed(&description->file,flags);
+    }
+    if (*result < 0) KERNEL_FILES_NOTE(files,read_failures,1);
+    else KERNEL_FILES_NOTE(files,bytes_read,(uint64_t)*result);
+    return KERNEL_FILES_STATUS_OK;
+}
+
 static enum kernel_files_status read_pinned(
     struct kernel_files *files,
     struct kernel_mm *mm,
@@ -1172,6 +1195,8 @@ static enum kernel_files_status read_pinned(
         return status;
     }
     const enum kernel_open_file_kind kind = kernel_open_file_kind(description);
+    if (kind == KERNEL_OPEN_FILE_KIND_PIPE)
+        return read_pipe(files,mm,description,iov,iov_count,count,scalar,linux_result);
     if (kind == KERNEL_OPEN_FILE_KIND_SOCKET)
         return read_socket_pinned(files, mm, description_owner, description->socket, iov,
             iov_count, count, scalar, linux_result, socket_flags, peer, message_size, socket_message);
@@ -1215,7 +1240,7 @@ static enum kernel_files_status read_pinned(
     }
     KERNEL_SERVICE_SCOPE_IF(service, !description->proc_page_stream &&
         !(description->device && description->device->stateless_io) && kind != KERNEL_OPEN_FILE_KIND_INOTIFY &&
-        kind != KERNEL_OPEN_FILE_KIND_REGULAR && kind != KERNEL_OPEN_FILE_KIND_PIPE);
+        kind != KERNEL_OPEN_FILE_KIND_REGULAR);
     uint64_t total = 0U;
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0U, 0U};
 
@@ -1292,32 +1317,6 @@ static enum kernel_files_status read_pinned(
         *linux_result = (int64_t)total;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (kind == KERNEL_OPEN_FILE_KIND_PIPE) {
-        if (scalar && kernel_user_range_check(iov[0].base,count)) {
-            *linux_result=-KERNEL_EFAULT;
-            KERNEL_FILES_NOTE(files,read_failures,1);
-            return KERNEL_FILES_STATUS_OK;
-        }
-        enum kernel_pipe_status pipe_status = kernel_pipe_readv(
-            description->pipe,
-            mm,
-            iov, iov_count,
-            count,
-            kernel_open_file_flags(description),
-            linux_result);
-
-        if (pipe_status != KERNEL_PIPE_STATUS_OK || kernel_files_pipe_result(*linux_result,0)) {
-            return KERNEL_FILES_STATUS_STATE;
-        }
-        if (*linux_result > 0 && description->file.private_data)
-            kernel_vfs_file_accessed(&description->file,kernel_open_file_flags(description));
-        if (*linux_result >= 0) {
-            KERNEL_FILES_NOTE(files, bytes_read, (uint64_t)*linux_result);
-        } else {
-            KERNEL_FILES_NOTE(files, read_failures, 1);
-        }
-        return KERNEL_FILES_STATUS_OK;
-    }
     if (kind == KERNEL_OPEN_FILE_KIND_DIRECTORY) {
         KERNEL_FILES_NOTE(files, read_failures, 1);
         *linux_result = -KERNEL_EISDIR;
@@ -1335,6 +1334,7 @@ enum kernel_files_status kernel_files_read(
     uint64_t count,
     int64_t *linux_result)
 {
+    user_buffer = kernel_user_buffer_address(user_buffer);
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
@@ -1353,6 +1353,12 @@ enum kernel_files_status kernel_files_read(
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
     }
+    if (description->kind == KERNEL_OPEN_FILE_KIND_PIPE) {
+        status = read_pipe(files,mm,description,&iov,1U,count,1,linux_result);
+        if (!status && *linux_result > 0 && description->file.private_data)
+            kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
+        return scalar_data_done(files,&description,status,borrowed);
+    }
 #if BOAROS_MAX_CPUS == 1
     uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U) |
                          (uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
@@ -1365,7 +1371,8 @@ enum kernel_files_status kernel_files_read(
             KERNEL_FILES_NOTE(files, read_failures, 1);
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
         }
-        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0)) {
+        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0) &&
+            kernel_user_range_check(user_buffer, count)) {
             *linux_result = -KERNEL_EFAULT;
             KERNEL_FILES_NOTE(files, read_failures, 1);
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
@@ -1417,7 +1424,8 @@ enum kernel_files_status kernel_files_read(
             KERNEL_FILES_NOTE(files, read_failures, 1);
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
         }
-        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0)) {
+        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0) &&
+            kernel_user_range_check(user_buffer, count)) {
             *linux_result = -KERNEL_EFAULT;
             KERNEL_FILES_NOTE(files, read_failures, 1);
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
@@ -1846,7 +1854,7 @@ enum kernel_files_status kernel_files_pread(
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
     }
-    struct kernel_uaccess_iovec iov = {user_buffer, count};
+    struct kernel_uaccess_iovec iov = {kernel_user_buffer_address(user_buffer), count};
     status = pread_iov_pinned(files, mm, &description, &iov, 1,
                               count, offset, POSITIONED_READ_SCALAR, linux_result);
     if (!status && *linux_result>0 && description)
@@ -2419,6 +2427,27 @@ static enum kernel_files_status write_socket_pinned(
     return status;
 }
 
+static enum kernel_files_status write_pipe(struct kernel_mm *mm,
+    struct kernel_open_file_description *description, const struct kernel_uaccess_iovec *iov,
+    size_t iov_count, uint64_t count, uint32_t flags, int no_signal, int64_t *result)
+{
+    COST_SCOPE(write_cost, OPERATION_TICKS);
+    COST_IO_SCOPE(io_cost, 3);
+    COST_IO_ADD(0, 1); COST_IO_ADD(1, count);
+    struct kernel_pipe_result completed;
+    if (kernel_pipe_writev(description->pipe,mm,iov,iov_count,count,flags,&completed) ||
+        kernel_files_pipe_result(completed.bytes,completed.broken && !no_signal))
+        return KERNEL_FILES_STATUS_STATE;
+    *result = completed.bytes;
+    if (*result > 0 && description->file.private_data &&
+        !kernel_vfs_mount_is_readonly(description->file.mount)) {
+        int error=kernel_vfs_file_modified(&description->file,0,0);
+        if (error) *result=error;
+    }
+    COST_IO_ADD(2,*result>0?(uint64_t)*result:0);
+    return KERNEL_FILES_STATUS_OK;
+}
+
 static enum kernel_files_status write_request(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description,
@@ -2435,6 +2464,9 @@ static enum kernel_files_status write_request(
         return write_socket_pinned(files,mm,description,description->socket,
             iov,iov_count,count,socket_flags,linux_result,socket_message);
     }
+    if (kind == KERNEL_OPEN_FILE_KIND_PIPE)
+        return write_pipe(mm,description,iov,iov_count,count,kernel_open_file_flags(description),
+            !!(rwf&KERNEL_RWF_NOSIGNAL),linux_result);
     struct write_options options={.flags=kernel_open_file_flags(description),
         .no_signal=!!(rwf&KERNEL_RWF_NOSIGNAL)};
     if (kind==KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_mount_synchronous(&description->file))
@@ -2464,7 +2496,7 @@ static enum kernel_files_status write_request(
         return KERNEL_FILES_STATUS_OK;
     }
     KERNEL_SERVICE_SCOPE_IF(service, !(description->device && description->device->stateless_io) &&
-        kind != KERNEL_OPEN_FILE_KIND_REGULAR && kind != KERNEL_OPEN_FILE_KIND_PIPE);
+        kind != KERNEL_OPEN_FILE_KIND_REGULAR);
     COST_SCOPE(write_cost, OPERATION_TICKS);
     COST_IO_SCOPE(io_cost, kind == KERNEL_OPEN_FILE_KIND_REGULAR ? 0 : 3);
     COST_IO_ADD(0, 1); COST_IO_ADD(1, count);
@@ -2475,20 +2507,6 @@ static enum kernel_files_status write_request(
         if (consumed>count) return KERNEL_FILES_STATUS_STATE;
         *linux_result=result && !consumed ? result : (int64_t)consumed;
         COST_IO_ADD(2,consumed);
-        return KERNEL_FILES_STATUS_OK;
-    }
-    /* Pipe copy owns its final pages; do not carry the device staging frame
-     * through a file-backed user-page fault. */
-    if (kind == KERNEL_OPEN_FILE_KIND_PIPE) {
-        struct kernel_pipe_result completed;
-        if (kernel_pipe_writev(description->pipe,mm,iov,iov_count,count,
-            options.flags,&completed)!=KERNEL_PIPE_STATUS_OK ||
-            kernel_files_pipe_result(completed.bytes,completed.broken && !options.no_signal)) return KERNEL_FILES_STATUS_STATE;
-        *linux_result=completed.bytes;
-        if (*linux_result>0 && description->file.private_data && !kernel_vfs_mount_is_readonly(description->file.mount)) {
-            int error=kernel_vfs_file_modified(&description->file,0,0);if(error)*linux_result=error;
-        }
-        COST_IO_ADD(2,*linux_result>0?(uint64_t)*linux_result:0);
         return KERNEL_FILES_STATUS_OK;
     }
     enum kernel_files_status status=non_socket_write_request(files,mm,description,
@@ -2545,6 +2563,7 @@ enum kernel_files_status kernel_files_write(
     struct kernel_files *files, struct kernel_mm *mm, int64_t fd,
     uint64_t user_buffer, uint64_t count, int64_t *linux_result)
 {
+    user_buffer = kernel_user_buffer_address(user_buffer);
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
@@ -2563,6 +2582,21 @@ enum kernel_files_status kernel_files_write(
         account_write(files, *linux_result);
         return KERNEL_FILES_STATUS_OK;
     }
+    if (description->kind == KERNEL_OPEN_FILE_KIND_PIPE) {
+        uint32_t flags = kernel_open_file_flags(description);
+        if (!(flags & 3U)) {
+            *linux_result = -KERNEL_EBADF;
+        } else if (kernel_user_range_check(user_buffer,(size_t)count) ||
+                   scalar_empty_range_fault(user_buffer,count)) {
+            *linux_result = -KERNEL_EFAULT;
+        } else {
+            if (count > KERNEL_FILES_MAX_RW_COUNT) count = KERNEL_FILES_MAX_RW_COUNT;
+            iov.length = count;
+            status = write_pipe(mm,description,&iov,1U,count,flags,0,linux_result);
+        }
+        if (!status) account_write(files,*linux_result);
+        return scalar_data_done(files,&description,status,borrowed);
+    }
 #if BOAROS_MAX_CPUS == 1
     uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U &&
                                   !(BOAROS_PAGE_SIZE > 4096U && count == 4096U)) |
@@ -2577,7 +2611,8 @@ enum kernel_files_status kernel_files_write(
             account_write(files, *linux_result);
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
         }
-        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0)) {
+        if (__builtin_expect(user_buffer > ARCH_MMU_USER_LIMIT - count, 0) &&
+            kernel_user_range_check(user_buffer, count)) {
             *linux_result = -KERNEL_EFAULT;
             account_write(files, *linux_result);
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
@@ -2659,6 +2694,7 @@ enum kernel_files_status kernel_files_pwrite(
     uint64_t user_buffer, uint64_t count, int64_t offset,
     int64_t *linux_result)
 {
+    user_buffer = kernel_user_buffer_address(user_buffer);
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status;
@@ -2972,6 +3008,7 @@ int kernel_files_aio_rw(struct kernel_files *files,struct kernel_mm *mm,
     struct kernel_open_file_description **owner,unsigned op,uint64_t buf,
     uint64_t count,int64_t offset,uint32_t flags,int64_t *result,struct kernel_aio_direct **deferred)
 {
+    buf = kernel_user_access_address(buf);
     struct kernel_open_file_description *file=*owner;
     int writing=op==1 || op==8, vector=op==7 || op==8;
     if (writing ? !kernel_files_description_writable(file) : !kernel_open_file_readable(file))
@@ -3411,6 +3448,7 @@ int64_t kernel_files_uring_rw(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description **owner, unsigned op, uint64_t buffer,
     uint64_t count, int64_t offset, uint32_t flags)
 {
+    buffer = kernel_user_access_address(buffer);
     struct kernel_open_file_description *file = *owner;
     int writing = op == 1 || op == 8, vector = op == 7 || op == 8;
     if (file->kind == KERNEL_OPEN_FILE_KIND_PATH ||

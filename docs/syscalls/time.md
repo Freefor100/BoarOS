@@ -2,7 +2,7 @@
 
 本页说明 BoarOS 在 POSIX 时钟查询与校准、休眠等待、传统进程间隔定时器、`timerfd` 文件描述符定时器与 POSIX 进程定时器方面的 19 个系统调用。底层硬件定时器、`vDSO`（虚拟动态共享对象）直读与 `adjtimex` 调频模型见 [时间子系统文档](../modules/kernel-time.md)。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数则按各自接口约定返回错误（例如 `clock_nanosleep(2)` 失败时直接返回正错误号而不修改 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
 
-### 全局支持的 `clockid_t` 时钟域
+## 全局支持的 `clockid_t` 时钟域
 
 - **`CLOCK_REALTIME(0)`**：系统实时墙钟（可受 `clock_settime`/`settimeofday`/`adjtimex` 跳变或调速）。
 - **`CLOCK_MONOTONIC(1)`**：自开机起的单调递增时钟（受频率调校影响，不向后跳变）。
@@ -18,7 +18,7 @@
 
 ## `timerfd_create`
 
-- **编号与原型**：RV64 / LA64 `85`（[fs/event_fd.c](../../fs/event_fd.c) 第 402–481 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `85`（[fs/event_fd.c](../../fs/event_fd.c)）
   ```c
   int timerfd_create(int clockid, int flags);
   ```
@@ -29,7 +29,7 @@
 
 ## `timerfd_settime`
 
-- **编号与原型**：RV64 / LA64 `86`（[fs/event_fd.c](../../fs/event_fd.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `86`（[fs/event_fd.c](../../fs/event_fd.c)）
   ```c
   int timerfd_settime(int fd, int flags,
                       const struct itimerspec *new_value,
@@ -42,7 +42,7 @@
 
 ## `timerfd_gettime`
 
-- **编号与原型**：RV64 / LA64 `87`（[fs/event_fd.c](../../fs/event_fd.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `87`（[fs/event_fd.c](../../fs/event_fd.c)）
   ```c
   int timerfd_gettime(int fd, struct itimerspec *curr_value);
   ```
@@ -50,7 +50,7 @@
 
 ## `nanosleep`
 
-- **编号与原型**：RV64 / LA64 `101`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 549–640 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `101`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int nanosleep(const struct __kernel_timespec *req, struct __kernel_timespec *rem);
   ```
@@ -58,7 +58,7 @@
 
 ## `getitimer`
 
-- **编号与原型**：RV64 / LA64 `102`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 43–88 行与 [kernel/sched/signal.c](../../kernel/sched/signal.c) 第 216–275 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `102`（[kernel/syscall/time.c](../../kernel/syscall/time.c)与 [kernel/sched/signal.c](../../kernel/sched/signal.c)）
   ```c
   int getitimer(int which, struct itimerval *curr_value);
   ```
@@ -66,7 +66,7 @@
 
 ## `setitimer`
 
-- **编号与原型**：RV64 / LA64 `103`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 43–88 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `103`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int setitimer(int which, const struct itimerval *new_value,
                 struct itimerval *old_value);
@@ -75,7 +75,7 @@
 
 ## `timer_create`
 
-- **编号与原型**：RV64 / LA64 `107`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c) 第 386–539 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `107`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
   ```c
   int timer_create(clockid_t clockid, struct sigevent *sevp, timer_t *timerid);
   ```
@@ -86,7 +86,7 @@
 
 ## `timer_gettime`
 
-- **编号与原型**：RV64 / LA64 `108`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `108`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
   ```c
   int timer_gettime(timer_t timerid, struct itimerspec *curr_value);
   ```
@@ -94,7 +94,7 @@
 
 ## `timer_getoverrun`
 
-- **编号与原型**：RV64 / LA64 `109`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `109`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
   ```c
   int timer_getoverrun(timer_t timerid);
   ```
@@ -102,7 +102,7 @@
 
 ## `timer_settime`
 
-- **编号与原型**：RV64 / LA64 `110`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `110`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
   ```c
   int timer_settime(timer_t timerid, int flags,
                     const struct itimerspec *new_value, struct itimerspec *old_value);
@@ -111,7 +111,7 @@
 
 ## `timer_delete`
 
-- **编号与原型**：RV64 / LA64 `111`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `111`（[kernel/sched/posix_timer.c](../../kernel/sched/posix_timer.c)）
   ```c
   int timer_delete(timer_t timerid);
   ```
@@ -119,7 +119,7 @@
 
 ## `clock_settime`
 
-- **编号与原型**：RV64 / LA64 `112`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 262–301 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `112`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int clock_settime(clockid_t clockid, const struct __kernel_timespec *tp);
   ```
@@ -127,7 +127,7 @@
 
 ## `clock_gettime`
 
-- **编号与原型**：RV64 / LA64 `113`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 97–204 行与 [kernel/sched/cpu_clock.c](../../kernel/sched/cpu_clock.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `113`（[kernel/syscall/time.c](../../kernel/syscall/time.c)与 [kernel/sched/cpu_clock.c](../../kernel/sched/cpu_clock.c)）
   ```c
   int clock_gettime(clockid_t clockid, struct __kernel_timespec *tp);
   ```
@@ -135,7 +135,7 @@
 
 ## `clock_getres`
 
-- **编号与原型**：RV64 / LA64 `114`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 97–204 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `114`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int clock_getres(clockid_t clockid, struct __kernel_timespec *res);
   ```
@@ -143,7 +143,7 @@
 
 ## `clock_nanosleep`
 
-- **编号与原型**：RV64 / LA64 `115`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 549–640 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `115`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int clock_nanosleep(clockid_t clockid, int flags,
                       const struct __kernel_timespec *request,
@@ -153,7 +153,7 @@
 
 ## `gettimeofday`
 
-- **编号与原型**：RV64 / LA64 `169`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 206–240 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `169`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int gettimeofday(struct timeval *tv, struct timezone *tz);
   ```
@@ -161,7 +161,7 @@
 
 ## `settimeofday`
 
-- **编号与原型**：RV64 / LA64 `170`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 262–301 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `170`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int settimeofday(const struct timeval *tv, const struct timezone *tz);
   ```
@@ -169,7 +169,7 @@
 
 ## `adjtimex`
 
-- **编号与原型**：RV64 / LA64 `171`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 302–354 行与 [kernel/time.c](../../kernel/time.c) 第 607–707 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `171`（[kernel/syscall/time.c](../../kernel/syscall/time.c)与 [kernel/time.c](../../kernel/time.c)）
   ```c
   int adjtimex(struct __kernel_timex *tx);
   ```
@@ -180,7 +180,7 @@
 
 ## `clock_adjtime`
 
-- **编号与原型**：RV64 / LA64 `266`（[kernel/syscall/time.c](../../kernel/syscall/time.c) 第 302–354 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `266`（[kernel/syscall/time.c](../../kernel/syscall/time.c)）
   ```c
   int clock_adjtime(clockid_t clockid, struct __kernel_timex *tx);
   /* 原始陷入示例 */

@@ -25,7 +25,7 @@ struct kernel_key_user_stats {
 
 size_t kernel_keys_user_stats_from(uint64_t first_uid, struct kernel_key_user_stats *, size_t);
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
 void kernel_keys_credentials_get(struct kernel_credentials *);
 void kernel_keys_credentials_put(const struct kernel_credentials *);
 void kernel_keys_credentials_fork(struct kernel_credentials *, int thread);

@@ -11,18 +11,19 @@
 | `include/kernel/hugetlb.h`、`mm/hugetlb.c` | 原生大页池状态机（`struct kernel_hstate`）、高阶页回收钩子、私有/共享/子代大页映射账本（`struct kernel_hugetlb_map`）、预留配额、两阶段缺页/丢弃协议与子映射撤销协调 |
 | `include/kernel/mm_leaf.h` | 跨架构叶表项快照 `struct kernel_mm_leaf`，统一描述基页与大页的虚拟起点、物理块头、阶数、防 ABA `cookie`、有效权限与写时复制状态 |
 | `mm/mm.c`、`mm/vma.c` | `HUGETLB_PRIVATE` / `HUGETLB_SHARED` 区域管理、大页边界对齐校验、大页缺页/CoW 提交流程、`MADV_DONTNEED` 预检与用户页整块固定借用 |
-| `arch/riscv/sv39.c`、`arch/loongarch/mmu.c` | RISC-V 2 MiB（Level 1）与 LoongArch 32 MiB（PMD）大叶表项的安装、快照、写时复制、保护权限切换与整块退役 |
+| `arch/riscv/sv39.c`、`arch/loongarch/mmu.c`、`arch/aarch64/mmu.c` | RISC-V / AArch64 2 MiB 与 LoongArch 32 MiB 大页表项的安装、快照、写时复制、保护权限切换与整块退役 |
 
 ---
 
-## 二、双架构硬件大叶与复合页契约
+## 二、三架构硬件大页与复合页契约
 
 BoarOS 按目标体系结构的硬件页表能力固定每种架构的原生大页规格，所有大页物理分配、引用计数与退役均以**高阶复合块（Compound Allocation）**的块头为单位管理，不触碰也不拆分尾页元数据：
 
 | 目标架构 | 基页大小 | 原生大页大小 | 伙伴阶数（`order`） | 硬件页表层级与 refill 机制 |
 | :--- | :--- | :--- | :---: | :--- |
 | **RISC-V 64（Sv39）** | 4 KiB | **2 MiB**（512 基页） | `9` | Level 1 中间表直接存储有效叶表项，不分配 Level 0 页表 |
-| **LoongArch 64** | 16 KiB | **32 MiB**（2048 基页） | `11` | PMD 级大叶表项，硬件 `LDDIR`/`LDPTE` 重填路径原生覆盖两个 16 MiB `EntryLo` 槽位，无需软件特判分支 |
+| **LoongArch 64** | 16 KiB | **32 MiB**（2048 基页） | `11` | PMD 级大页表项，硬件 `LDDIR`/`LDPTE` 重填路径原生覆盖两个 16 MiB `EntryLo` 槽位，无需软件特判分支 |
+| **AArch64（39 位）** | 4 KiB | **2 MiB**（512 基页） | `9` | 第 2 级块描述符直接映射 2 MiB 连续物理区域，支持写时复制与按需拆分为 512 个 4 KiB 末级页表项 |
 
 ### 2.1 全栈整块语义
 
@@ -68,10 +69,10 @@ flowchart LR
 
 ### 4.1 两阶段缺页与父进程 CoW 撤销子映射
 
-1. **两阶段装页**：缺页处理先调用 `kernel_hugetlb_fault_begin(map, index, cow, &claim)` 在锁内预占槽位（置为 `SLOT_PREPARING` 并递增 `pending`）及大页块，在锁外清零整张大页（共享槽另递增物理引用），再经 MM 发布硬件大叶后调用 `kernel_hugetlb_fault_finish(&claim, accepted)`。若并发竞争导致发布被拒（`accepted = 0`），自动原子归还物理块并恢复所消耗的预留配额。
+1. **两阶段装页**：缺页处理先调用 `kernel_hugetlb_fault_begin(map, index, cow, &claim)` 在锁内预占槽位（置为 `SLOT_PREPARING` 并递增 `pending`）及大页块，在锁外清零整张大页（共享槽另递增物理引用），再经 MM 发布硬件大页后调用 `kernel_hugetlb_fault_finish(&claim, accepted)`。若并发竞争导致发布被拒（`accepted = 0`），自动原子归还物理块并恢复所消耗的预留配额。
 2. **预留持有者 CoW 撤销（`kernel_hugetlb_revoke_children`）**：当 `PRIVATE` 预留持有者在 `fork` 后对其私有大页执行写时复制，但池中已无额外空闲大页可供拷贝时，`fault_begin()` 返回 `KERNEL_HUGETLB_REVOKE_CHILDREN`。此时 MM 释放所有地址空间锁，调用 `kernel_hugetlb_revoke_children()`：
    - 获取大页池的序列化互斥锁 `h->mutation`（Rank 20），标记 `closing_lineage = owner->lineage` 并递增全局 `epoch`（阻止并发新挂接绕过遍历）；
-   - 通过安全的借用游标（`mapping_borrow` / `mapping_put`，对并发摘除节点沿 `retired_next` 续链）遍历所有同 `lineage` 的 `CHILD` 映射登记，在无锁状态下回调每个子 MM 的 `revoke` 钩子：撤除子进程对应大叶 PTE、排空用户固定借用、完成跨核 TLB 同步，并将子映射该槽标为 `SLOT_REVOKED`（此后子进程再次访问即触发 `SIGBUS`）；
+   - 通过安全的借用游标（`mapping_borrow` / `mapping_put`，对并发摘除节点沿 `retired_next` 续链）遍历所有同 `lineage` 的 `CHILD` 映射登记，在无锁状态下回调每个子 MM 的 `revoke` 钩子：撤除子进程对应大页 PTE、排空用户固定借用、完成跨核 TLB 同步，并将子映射该槽标为 `SLOT_REVOKED`（此后子进程再次访问即触发 `SIGBUS`）；
    - 所有子引用退出后，原物理大页的引用计数回落至 1，父进程重新获取 MM 锁、校验 `cookie` 后直接**原地升级**恢复写权限，无需额外物理页即可保住预留承诺。
 
 ### 4.2 两阶段 `MADV_DONTNEED` 语义
@@ -113,7 +114,7 @@ flowchart LR
 ### 定向验证入口
 
 - **宿主大页池、预留配额与双基页模型**：`make test-hugetlb-host`、`make test-mm-huge-host`
-- **双架构硬件大叶测试**：`make test-huge-riscv`、`tests/loongarch/mmu.c`
+- **双架构硬件大页测试**：`make test-huge-riscv`、`tests/loongarch/mmu.c`
 - **用户态端到端对照（RV64 / LA64）**：`tests/userland/hugetlb.py`（覆盖私有/共享匿名大页、缺页、CoW、边界拒绝、管道页借用、SysV 附加与 `SIGBUS`）
 - **文件后备、搬移与透明大页**。`tests/userland/api8.py --program huge_files` 验证挂载额度、固定地址搬移、封印、截短、打洞、延迟卸载，以及透明大页的建立、复制与局部修改。`tests/host/mm-hugetlb.sh` 注入目标页表或高阶物理分配失败，核对源映射和基本页回退。
 

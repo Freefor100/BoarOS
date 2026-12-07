@@ -43,7 +43,11 @@ int kernel_signal_stack_update(struct kernel_task *task,
 #if defined(__loongarch__)
         const uint64_t minimum = 4096;
 #else
+#if defined(BOAROS_ARCH_AARCH64)
+        const uint64_t minimum = 5120;
+#else
         const uint64_t minimum = 2048;
+#endif
 #endif
         if (next.size < minimum) return -KERNEL_ENOMEM;
     }

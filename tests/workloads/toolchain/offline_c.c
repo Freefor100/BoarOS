@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include "offline_poweroff.h"
 
 static const char *const names[] = {
     "preprocess", "compile", "assemble", "link", "run"
@@ -275,5 +276,5 @@ int main(void)
         return 94;
     }
     puts("BoarOS: offline compiler probe finished");
-    return 42;
+    return offline_probe_exit();
 }

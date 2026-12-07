@@ -146,7 +146,8 @@ static enum virtio_status fault(struct virtio_split_queue *q,enum virtio_queue_f
 uint16_t virtio_split_completion_index(const struct virtio_split_queue *q)
 {
     uint16_t end=q->used->index;
-    arch_dma_barrier();
+    /* An empty snapshot consumes neither a used entry nor its payload. */
+    if (end != q->last_used) arch_dma_barrier();
     return end;
 }
 enum virtio_status virtio_split_take_before(struct virtio_split_queue *q,uint16_t observed,

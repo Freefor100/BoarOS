@@ -77,6 +77,10 @@ const struct kernel_elf64_program_header *kernel_elf64_source_program_header(
     const struct kernel_elf64_source *source,
     uint16_t index);
 
+/* A missing property leaves value zero. Note ordering and sizes are checked. */
+enum kernel_elf64_source_status kernel_elf64_source_gnu_property_u32(
+    const struct kernel_elf64_source *, uint32_t type, uint32_t *value);
+
 const char *kernel_elf64_source_interpreter(
     const struct kernel_elf64_source *source,
     size_t *length);

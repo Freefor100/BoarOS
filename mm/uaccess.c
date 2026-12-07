@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 
-enum kernel_uaccess_status kernel_user_range_check(
+static inline enum kernel_uaccess_status user_range_check(
     uint64_t user_address,
     size_t size)
 {
@@ -28,6 +28,16 @@ enum kernel_uaccess_status kernel_user_range_check(
         return KERNEL_UACCESS_STATUS_FAULT;
     }
     return KERNEL_UACCESS_STATUS_OK;
+}
+
+enum kernel_uaccess_status kernel_user_range_check(uint64_t address, size_t size)
+{
+    enum kernel_uaccess_status status = user_range_check(address, size);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (__builtin_expect(status == KERNEL_UACCESS_STATUS_FAULT, 0))
+        return user_range_check(kernel_user_access_address(address), size);
+#endif
+    return status;
 }
 
 static inline enum kernel_uaccess_status access_status(enum kernel_mm_status status)
@@ -44,7 +54,9 @@ static inline enum kernel_uaccess_status access_status(enum kernel_mm_status sta
 static inline enum kernel_uaccess_status pin_user_prefix(
     struct kernel_mm *mm,uint64_t address,uint64_t second,uint32_t access,
     struct kernel_mm_user_pin *pin,unsigned *count)
-{ return access_status(kernel_uaccess_pin_resolved(mm,address,second,access,pin,count)); }
+{
+    return access_status(kernel_uaccess_pin_resolved(mm, address, second, access, pin, count));
+}
 
 #if defined(__loongarch__)
 static inline int copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
@@ -78,9 +90,8 @@ static inline int local_user_mm(const struct kernel_mm *mm)
 static enum kernel_uaccess_status resolve_copy_fault(struct kernel_mm *mm,
     uint64_t address,uint32_t access,uintptr_t cause)
 {
-    /* Access faults cannot be repaired by republishing an already valid PTE. */
-    if (cause!=13 && cause!=15) return KERNEL_UACCESS_STATUS_FAULT;
-    return access_status(kernel_mm_resolve_user_fault(mm,address,access));
+    if (!arch_uaccess_fault_retryable(cause)) return KERNEL_UACCESS_STATUS_FAULT;
+    return access_status(kernel_mm_resolve_user_fault(mm,kernel_user_access_address(address),access));
 }
 
 static enum kernel_uaccess_status local_copy(struct kernel_mm *mm,uint64_t user,
@@ -118,13 +129,14 @@ static enum kernel_uaccess_status local_string(struct kernel_mm *mm,char *buffer
     uint64_t user,size_t capacity,size_t *length)
 {
     size_t copied=0;
+    uint64_t canonical = kernel_user_access_address(user);
     while (copied<capacity) {
-        uint64_t current=user+copied;
+        uint64_t current=canonical+copied;
         if (current>=ARCH_MMU_USER_LIMIT) break;
         size_t count=capacity-copied;
         if (count>ARCH_MMU_USER_LIMIT-current) count=ARCH_MMU_USER_LIMIT-current;
         struct arch_uaccess_result result=arch_copy_string_from_user(buffer+copied,
-            (const char *)(uintptr_t)current,count);
+            (const char *)(uintptr_t)(user + copied),count);
         if (result.remaining>count) __builtin_trap();
         copied+=count-result.remaining;*length=copied;
         if (!result.cause) return result.remaining ? KERNEL_UACCESS_STATUS_OK :
@@ -179,6 +191,19 @@ size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     (void)mm;(void)destination;(void)user_source;(void)size;
 #endif
     return 0;
+}
+
+enum kernel_mm_status kernel_mm_try_read_user_instruction(const struct kernel_mm *mm,
+    uint64_t pc, uint32_t *instruction)
+{
+    if ((pc & 3U) || kernel_user_range_check(pc, sizeof(*instruction)))
+        return KERNEL_MM_STATUS_NOT_MAPPED;
+    struct kernel_mm_user_pin pin = {0};
+    enum kernel_mm_status status = kernel_mm_try_pin_user_page(mm, pc, KERNEL_MM_EXECUTE, &pin);
+    if (status) return status;
+    memcpy(instruction, (unsigned char *)pin.page + (pc & BOAROS_PAGE_MASK), sizeof(*instruction));
+    kernel_mm_unpin_user_page(&pin);
+    return KERNEL_MM_STATUS_OK;
 }
 
 int kernel_user_check_zero_tail(struct kernel_mm *mm, uint64_t address,
@@ -252,7 +277,8 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_OK;
     }
-    if (kernel_user_range_check(user_destination, size) !=
+    uint64_t canonical = kernel_user_access_address(user_destination);
+    if (user_range_check(canonical, size) !=
         KERNEL_UACCESS_STATUS_OK) {
         kernel_uaccess_write_cursor_finish(cursor);
         *bytes_copied = 0U;
@@ -262,7 +288,7 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
 #if ARCH_UACCESS_NATIVE
     if (local_user_mm(mm)) {
         kernel_uaccess_write_cursor_finish(cursor);
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 && defined(__riscv)
         /* Whole-page copies can alternate between two translations at the
          * same index. QEMU's direct-mapped table uses at least six index bits. */
         const uint64_t index_mask=63U*BOAROS_PAGE_SIZE;
@@ -286,6 +312,7 @@ enum kernel_uaccess_status kernel_uaccess_write_cursor_copy(
     }
 #endif
 
+    user_destination = canonical;
     while (copied < size) {
         unsigned char *page;
         uint64_t current = user_destination + (uint64_t)copied;
@@ -368,7 +395,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
     struct kernel_mm *mm, uint64_t user_destination, const void *kernel_source,
     size_t size, size_t *bytes_copied)
 {
-#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64))
     /* The active caller needs no pin cursor for a one-shot copy. The
      * fault resolver still handles an absent or protected destination. */
     int native = local_user_mm(mm);
@@ -386,7 +413,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
      * last byte. Batched callers keep using the reusable write cursor. */
     if (size && size <= first && mm && kernel_source && bytes_copied) {
         *bytes_copied = 0;
-        if (kernel_user_range_check(user_destination, size))
+        if (user_range_check(user_destination, size))
             return KERNEL_UACCESS_STATUS_FAULT;
         const size_t direct_limit = BOAROS_MAX_CPUS == 1 ? 1024U : KERNEL_MM_SHORT_COPY_BYTES;
         if (size<=direct_limit && copy_ready_short(mm,user_destination,
@@ -412,7 +439,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
 #endif
     if (size>first && size-first<=BOAROS_PAGE_SIZE && mm && kernel_source &&
         bytes_copied && !kernel_user_range_check(user_destination,size)
-#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64))
         && !native
 #elif ARCH_UACCESS_NATIVE
         && !local_user_mm(mm)
@@ -441,7 +468,8 @@ enum kernel_uaccess_status kernel_copy_from_user(
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_OK;
     }
-    if (kernel_user_range_check(user_source, size) !=
+    uint64_t canonical = kernel_user_access_address(user_source);
+    if (user_range_check(canonical, size) !=
         KERNEL_UACCESS_STATUS_OK) {
         *bytes_copied = 0U;
         return KERNEL_UACCESS_STATUS_FAULT;
@@ -450,6 +478,7 @@ enum kernel_uaccess_status kernel_copy_from_user(
 #if ARCH_UACCESS_NATIVE
     if (local_user_mm(mm)) return local_copy(mm,user_source,kernel_destination,size,bytes_copied,0);
 #endif
+    user_source = canonical;
 #if defined(__loongarch__)
     if (size<=KERNEL_MM_SHORT_COPY_BYTES && size<=BOAROS_PAGE_SIZE-(user_source&BOAROS_PAGE_MASK) &&
         copy_ready_short(mm,user_source,kernel_destination,size,USER_COPY_IN,bytes_copied)) {
@@ -545,13 +574,15 @@ enum kernel_uaccess_status kernel_copy_string_from_user(
         return KERNEL_UACCESS_STATUS_INVALID_ARGUMENT;
     }
     *string_length = 0U;
-    if (user_source >= ARCH_MMU_USER_LIMIT) {
+    uint64_t canonical = kernel_user_access_address(user_source);
+    if (canonical >= ARCH_MMU_USER_LIMIT) {
         return KERNEL_UACCESS_STATUS_FAULT;
     }
 
 #if ARCH_UACCESS_NATIVE
     if (local_user_mm(mm)) return local_string(mm,kernel_destination,user_source,capacity,string_length);
 #endif
+    user_source = canonical;
 #if defined(__loongarch__)
     size_t first=BOAROS_PAGE_SIZE-(user_source&BOAROS_PAGE_MASK);
     if (first>capacity) first=capacity;

@@ -6,6 +6,31 @@
 
 struct kernel_mm;
 
+#if defined(BOAROS_ARCH_AARCH64)
+uint64_t aarch64_user_access_tagged_address(uint64_t address);
+uint64_t aarch64_user_buffer_tagged_address(uint64_t address);
+#endif
+
+/* Use on addresses the kernel will dereference, not mapping destinations
+ * or scalar values that merely share a syscall argument slot with pointers. */
+static inline uint64_t kernel_user_access_address(uint64_t address)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (__builtin_expect(address >> 56, 0)) return aarch64_user_access_tagged_address(address);
+#endif
+    return address;
+}
+
+/* User buffer snapshots can retain the logical tag for checked native
+ * accesses. Address arithmetic for software page lookup uses the helper above. */
+static inline uint64_t kernel_user_buffer_address(uint64_t address)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (__builtin_expect(address >> 56, 0)) return aarch64_user_buffer_tagged_address(address);
+#endif
+    return address;
+}
+
 enum kernel_uaccess_status {
     KERNEL_UACCESS_STATUS_OK = 0,
     KERNEL_UACCESS_STATUS_INVALID_ARGUMENT,

@@ -87,7 +87,7 @@ void abi_hardlink_cases(void)
     remove_at(-100, "/hard-symlink"); remove_at(-100, "/hard-symlink-alias");
     abi_require(SC3(34, -100, "/hard-mount", 0755) == 0);
     abi_require(SC5(40, "none", "/hard-mount", "tmpfs", 0, 0) == 0);
-    long dir = abi_open("/hard-mount", 0200000); abi_require(dir >= 0);
+    long dir = abi_open("/hard-mount", ABI_O_DIRECTORY); abi_require(dir >= 0);
     first = SC4(56, dir, "source", 0102, 0600); abi_require(first >= 0);
     result("hard.tmpfs-create", link_at(dir, "source", dir, "alias", 0));
     second = SC4(56, dir, "alias", 0, 0); abi_require(second >= 0);

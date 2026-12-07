@@ -39,7 +39,7 @@ BoarOS 用同一用户程序对照 Linux 应用二进制接口（Application Bin
 | 验证方法 | 观察对象 |
 | --- | --- |
 | 宿主并发与故障注入 | 用握手控制并发执行顺序，在指定操作注入错误，检查资源归还和恢复。 |
-| 双架构客机 | 分别启动 RISC-V 和 LoongArch，检查架构相关的异常、中断、页表及多核执行。 |
+| 三架构客机 | 分别启动 RISC-V 64、LoongArch 64 与 AArch64，检查架构相关的异常、中断、页表、硬件扩展及多核执行。 |
 | Linux 专题对照 | 在相同的可执行与可链接格式（Executable and Linkable Format，ELF）程序和磁盘输入下，比较两套内核的返回值与状态。 |
 | 真实用户程序 | 运行现有工具、数据库与编译器，检查内核能力怎样组合成应用行为。 |
 
@@ -57,12 +57,14 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 - **精确故障注入**：在任意一次页分配、堆分配、磁盘块读写或用户拷贝中精确注入失败，验证内核是否完整回滚、不泄漏任何引用且不破坏原有有效状态。
 - **确定性并发交错**：利用宿主机多线程与显式屏障握手，稳定覆盖 `futex` 重排、共享映射并发打洞（`MADV_REMOVE`）、ext4 多目录并发创建与单方事务中止、锁序审计（开启 `LOCK_DEBUG=1`）以及四组“单核/多核 × 锁调试开关”矩阵。
 
-### 双架构客机与多核组合测试
+### 架构客机与多核组合测试
 
-宿主测试无法替代真实处理器的内存管理单元（Memory Management Unit，MMU）、异常陷入、指令缓存同步与虚拟外设直接内存访问（Direct Memory Access，DMA）。
+QEMU `virt` 客体测试运行各架构的内核镜像，检查内存管理单元（Memory Management Unit，MMU）、异常陷入、指令缓存同步与虚拟外设直接内存访问（Direct Memory Access，DMA）。
 
-- **双架构独立验收**：`tests/riscv/` 与 `tests/loongarch/` 分别在真实 QEMU `virt` 上验证 4 KiB / 2 MiB（Sv39）与 16 KiB / 32 MiB（LA464）页表、写时复制、原生大页、浮点与向量寄存器上下文切换、PCI/MMIO 外设中断以及异常恢复，两种架构分别记录结果。
+- **三架构基础验证**。各架构验证异常恢复、页表、写时复制、原生大页及浮点和向量寄存器现场切换。RISC-V 与 AArch64 使用 4 KiB 基页和 2 MiB 大页，LoongArch 使用 16 KiB 基页和 32 MiB 大页。外设中断验证使用各平台支持的设备和路由，包括外设组件互连（Peripheral Component Interconnect，PCI）、内存映射输入输出（Memory-Mapped I/O，MMIO）和扩展消息信号中断（Message Signaled Interrupts Extended，MSI-X）。
+- **AArch64 专项验证**。`make test-aarch64-boot` 检查从异常级别（Exception Level，EL）1 和 EL2 启动。执行器在 EL2 用例中向 QEMU 传入 `virtualization=on`，并分别为两种入口配置 512 MiB 和 1 GiB 内存。`make test-aarch64-smmuv3` 验证系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）的 DMA 隔离。`make test-aarch64-sme-context` 对照 Linux 检查可伸缩矩阵扩展（Scalable Matrix Extension，SME）的寄存器现场、信号和调试接口。 [AArch64 平台验证入口](modules/aarch64-platform.md) · [处理器扩展验证入口](modules/aarch64-extensions.md)
 - **多核受控与压力组合**：`tests/smp/` 在 1～8 核与 512 MiB / 1 GiB 内存配置下验证从核启停、每核就绪队列与实时/公平负载均衡、跨核 TLB 失效与页退休，并通过真实组合压力测试同时运行共享内存回收、管道/`futex` 取消、SQLite 日志/WAL 事务与重启恢复。
+- **AArch64 多核组合对照**：`make test-user-smp-composition-aarch64` 复用相同的组合程序，在 1、2、4、8 核的 BoarOS 和参考 Linux 上检查并发缺页、跨核降权和换页、文件访问、线程同步、子进程等待、进程时钟与 SQLite 重启恢复。每次启动记录程序、磁盘和内核的摘要，并检查关机及磁盘一致性。RISC-V 专用内核控制器继续负责强制缺页交错、分配失败和页归还时机等验证。
 
 ### Linux 专题对照
 
@@ -75,12 +77,16 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 通过单点系统调用测试后，最终试金石是运行未经修改的真实 Linux 软件生态：
 
 1. **229 项真实用户程序清单（`tests/userland/inventory/`）**：
-   - 覆盖静态与动态链接的 `musl` / `glibc` 应用、`libc-test`、BusyBox 完整命令集、SQLite 数据库与 Lua 解释器；在单核与多核 SMP、512 MiB 与 1 GiB 内存矩阵下与参考 Linux 对照运行。
-2. **客体内离线 C 语言自编译闭环（`make test-offline-c-riscv`）**：
-   - 在 BoarOS 客体机内直接运行完整的 Alpine `riscv64` 离线编译工具链，依次完成 C 源码的 **预处理（`-E`）→ 编译（`-S`）→ 汇编（`as`）→ 静态链接 → 运行新生成的 ELF** 五个阶段；随后将 BoarOS 与参考 Linux 各自生成的 `.i`、`.s`、`.o`、最终可执行文件及运行输出逐项比对 SHA-256 哈希，并检查镜像的 `e2fsck` 状态。
+   - 清单包含 10 项完整 BusyBox 测试、107 项静态链接和 110 项动态链接的 musl `libc-test`，以及两个未修改的上游 `libc-test` 批量脚本。每项向 BoarOS 和固定版本的 Linux 提供同一个可执行文件与相同的初始根盘，核对退出状态、标准输出和标准错误。包含时钟或进程编号等运行数据的脚本按各自的输出要求核对。
+   - `make inventory-userland-aarch64` 默认在 QEMU `virt` 的 Cortex-A57、第三版通用中断控制器（Generic Interrupt Controller version 3，GICv3）、单核、512 MiB 配置上运行清单。结果位于 `build/aarch64/program-inventory/runs-512M/suite.json`。可用 `PAHOLE=/usr/bin/pahole` 指定已安装的宿主构建工具。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --output build/aarch64/inventory-compare --case busybox.environment --require-pass'` 复用已编译的应用并严格检查单项。对照所用的内核变化后，另选输出目录。
+   - `make test-user-smp-programs-aarch64` 默认严格对照 2、4、8 核的完整清单。两套内核的 1 号进程分别报告可用核数，BoarOS 还报告每核用户态执行计数，验收检查明确的关机请求、设备资源归还和次级核停驻。清单默认以 512 MiB 内存从 EL1 启动。设置 `AARCH64_INVENTORY_ARGS='--reuse-builds --cpus 8 --memory 1G --output build/aarch64/programs-el2-8'` 后，执行器复用已构建的应用，并为 1 GiB 配置加入 `virtualization=on` 以从 EL2 启动。每组结果保存到 `runs-<内存>-<核数>cpu/suite.json`。
+   - glibc 动态程序、SQLite 与 Lua 有各自的测试入口。AArch64 多核下的内存、线程、文件和 SQLite 恢复由 `make test-user-smp-composition-aarch64` 验证。
+2. **客体内离线 C 编译（`make test-offline-c-riscv` / `make test-offline-c-aarch64`）**：
+   - BoarOS 和参考 Linux 各自在客体内运行同一套原生 Alpine 工具链，完成预处理（`-E`）、编译（`-S`）、汇编（`as`）、静态链接和运行。宿主机逐项比较各阶段退出码、产物的 SHA-256 摘要及运行输出，并用 `e2fsck` 检查磁盘。
+   - AArch64 入口覆盖 512 MiB／EL1 和 1 GiB／EL2。`make test-offline-c-tmpfs-aarch64` 在同样的启动配置下使用临时文件系统（Temporary File System，tmpfs）作为编译工作目录，关机前把证据复制到根盘。
 3. **真实上游系统级观测与调试工具**：
    - **原生 eBPF 工具链**：运行未经修改的 `bpftool`、`libbpf` 示例程序与 `bpftrace`，直接读取 BoarOS 内核通过 `pahole` 自生成的 `/sys/kernel/btf/vmlinux` 类型信息，并挂载套接字过滤与 `raw_syscalls` 系统调用跟踪点。
-   - **进程调试器与权限库**：使用真实上游 `strace 7.3` 验证双架构 `ptrace` 系统调用拦截与寄存器读取；使用真实 `libacl` 与 Linux 测试项目（Linux Test Project，LTP）的 `acl1` 验证 POSIX 访问控制列表继承与重启持久化。
+   - **进程调试器与权限库**：使用真实上游 `strace 7.3` 验证三架构 `ptrace` 系统调用拦截与寄存器读取；使用真实 `libacl` 与 Linux 测试项目（Linux Test Project，LTP）的 `acl1` 验证 POSIX 访问控制列表继承与重启持久化。
 
 ---
 
@@ -89,9 +95,10 @@ BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、
 | 验证层级 | 典型命令入口 | 验证内容 |
 | :--- | :--- | :--- |
 | **宿主并发与故障注入** | `make test-sync-host` / `make test-wait-host` / `make test-mm-pin-host` / `make test-ext4-backend-parallel-host` / `make test-bpf-host` | 锁序与并发交错、页固定借用、多核目录并行、eBPF 校验与 BTF 解析 |
-| **双架构基础与驱动** | `make test-riscv` / `make test-loongarch` | RISC-V 64 与 LoongArch 64 核心子系统与驱动回归 |
-| **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
+| **三架构基础与驱动** | `make test-riscv` / `make test-loongarch` / `make test-aarch64-boot` / `make test-aarch64-shell` | RISC-V 64、LoongArch 64 与 AArch64 核心子系统与驱动回归 |
+| **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` / `make test-user-smp-composition-aarch64` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
+| **内核栈帧预算** | `make test-stack-usage` / `make test-stack-usage-la` / `make test-stack-usage-aarch64` | 核对编译器生成的单函数栈占用。AArch64 检查 8 核生产内核，按实际内核栈、异常帧和保留空间计算预算 |
 | **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界 |
-| **真实程序与离线编译** | `make test-offline-c-riscv` / `python3 -B tests/userland/inventory/run.py --help` | 客体内离线 C 编译闭环与 229 项真实程序矩阵 |
+| **真实程序与离线编译** | `make test-offline-c-riscv` / `make test-offline-c-aarch64` / `make inventory-userland-aarch64` | 客体内离线 C 编译闭环与 229 项真实程序清单 |
 
 更多测试目录组织方式见 [测试目录说明](../tests/README.md)；各模块的定向测试入口收束在对应子系统文档末尾。

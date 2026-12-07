@@ -1082,7 +1082,7 @@ static void window_elf(struct kernel_page_cache *cache,struct kernel_heap *heap,
     const struct kernel_elf64_source_run *run=kernel_elf64_source_run_at(source,0);
     assert(run && run->kind==KERNEL_ELF64_SOURCE_RUN_FILE);
     struct window_mm view={0};window_mm_create(&view,heap,pages);
-    assert(!kernel_mm_map_elf_source(&view.mm,source,0));
+    assert(!kernel_mm_map_elf_source(&view.mm,source,0,0));
     uint64_t start=run->start;assert(!kernel_elf64_source_release(&source));
     reset_window(cache,file);
     assert(!kernel_mm_madvise(&view.mm,start,32*BOAROS_PAGE_SIZE,KERNEL_MM_ADVICE_RANDOM));

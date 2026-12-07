@@ -618,10 +618,10 @@ $(BUILD_DIR)/arch/riscv/root_boot.o: CPPFLAGS += -I$(BUILD_DIR)/generated
 
 define build_proc_config
 $(1)/generated/proc-config.h: force-cost-config tools/proc-config.py
-	python3 -B tools/proc-config.py $$@ $(2) $(3) $(4) $(5) $(LOCK_DEBUG) $(COST_DIAGNOSTICS) $(6)
+	python3 -B tools/proc-config.py $$@ $(2) $(3) $(4) $(5) $(7) $(8) $(6)
 $(1)/fs/procfs.o: $(1)/generated/proc-config.h
 endef
-$(eval $(call build_proc_config,$(BUILD_DIR),RISCV,$(CPU_CAPACITY),12,$(USER_SMP),$(C_SOURCES)))
+$(eval $(call build_proc_config,$(BUILD_DIR),RISCV,$(CPU_CAPACITY),12,$(USER_SMP),$(C_SOURCES),$(LOCK_DEBUG),$(COST_DIAGNOSTICS)))
 $(BUILD_DIR)/fs/procfs.o: CPPFLAGS += -DBOAROS_PROC_CONFIG -I$(BUILD_DIR)/generated
 
 RV_BTF_BASE := $(BUILD_DIR)/btf/kernel-base.elf
@@ -695,10 +695,13 @@ $(BUILD_DIR)/generated/link-config: force-cost-config Makefile
 
 .PHONY: force-net-config
 force-net-config:
-$(BUILD_DIR)/generated/net-config.h: force-net-config
-	@mkdir -p $(dir $@)
-	@printf '#define BOAROS_NET_IPV4 %sU\n#define BOAROS_NET_NETMASK %sU\n' '$(NET_IPV4)' '$(NET_NETMASK)' > $@.tmp
-	@cmp -s $@ $@.tmp && rm $@.tmp || mv $@.tmp $@
+define build_net_config
+$(1)/generated/net-config.h: force-net-config
+	@mkdir -p $$(dir $$@)
+	@printf '#define BOAROS_NET_IPV4 %sU\n#define BOAROS_NET_NETMASK %sU\n' '$(NET_IPV4)' '$(NET_NETMASK)' > $$@.tmp
+	@cmp -s $$@ $$@.tmp && rm $$@.tmp || mv $$@.tmp $$@
+endef
+$(eval $(call build_net_config,$(BUILD_DIR)))
 $(BUILD_DIR)/net/ethernet.o: $(BUILD_DIR)/generated/net-config.h
 $(BUILD_DIR)/net/ethernet.o: CPPFLAGS += -I$(BUILD_DIR)/generated
 

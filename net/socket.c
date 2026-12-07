@@ -856,6 +856,14 @@ static struct kernel_io_context *protocol_current_owner(void)
     return __atomic_load_n(&protocol_owner, __ATOMIC_RELAXED);
 }
 
+int kernel_socket_lock_interface_metadata(struct kernel_lock_guard *guard)
+{
+    if (!__atomic_load_n(&protocol_mutex_initialized, __ATOMIC_ACQUIRE)) return 0;
+    if (protocol_current_owner() != kernel_io_context_current())
+        kernel_mutex_lock(&protocol_mutex, guard);
+    return 1;
+}
+
 static inline int protocol_lock(struct kernel_socket_protocol_scope *scope, int try_only)
 {
     struct kernel_io_context *owner = kernel_io_context_current();

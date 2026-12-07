@@ -35,6 +35,9 @@ int kernel_igb_rx_link_up(const struct kernel_igb_rx *);
 void kernel_igb_mac_address(const struct kernel_igb_rx *, uint8_t address[6]);
 int kernel_igb_open_optional(struct kernel_igb_rx **, struct pci_host *,
     struct kernel_heap *, struct physical_page_allocator *, uint32_t timebase);
+int kernel_igb_dma_translated(const struct kernel_igb_rx *);
+int kernel_igb_dma_map(struct kernel_igb_rx *, uint64_t physical, unsigned order);
+void kernel_igb_dma_unmap(struct kernel_igb_rx *, uint64_t physical, unsigned order);
 struct kernel_wait_queue *kernel_igb_progress(struct kernel_igb_rx *);
 int kernel_igb_irq_available(const struct kernel_igb_rx *);
 int kernel_igb_pending(struct kernel_igb_rx *, int may_refill);

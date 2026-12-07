@@ -10,6 +10,9 @@
 
 #define SECOND UINT64_C(1000000000)
 #define DAY (86400 * SECOND)
+#ifndef ARCH_RTC_MAX_SECONDS
+#define ARCH_RTC_MAX_SECONDS (UINT64_MAX / SECOND)
+#endif
 #define RTC_AIE_ON 0x7001U
 #define RTC_AIE_OFF 0x7002U
 #define RTC_UIE_ON 0x7003U
@@ -73,7 +76,7 @@ static int date_to_ns(const struct rtc_time *date,uint64_t *ns)
     for(unsigned y=1970;y<year;y++)days+=365+leap(y);
     for(int m=0;m<date->mon;m++)days+=month_days[m]+(m==1 && leap(year));
     uint64_t seconds=days*86400+date->hour*3600+date->min*60+date->sec;
-    if(seconds>UINT64_MAX/SECOND)return -KERNEL_ERANGE;
+    if(seconds>ARCH_RTC_MAX_SECONDS)return -KERNEL_ERANGE;
     *ns=seconds*SECOND;
     return 0;
 }
@@ -81,17 +84,17 @@ static int date_to_ns(const struct rtc_time *date,uint64_t *ns)
 static uint64_t next_second(uint64_t now)
 {
     uint64_t next=now/SECOND+1;
-    return next<=UINT64_MAX/SECOND ? next*SECOND : 0;
+    return next<=ARCH_RTC_MAX_SECONDS ? next*SECOND : 0;
 }
 
-static void program_locked(uint64_t now)
+static int program_locked(uint64_t now)
 {
     uint64_t when=alarm_enabled ? (alarm_time ? alarm_time : 1) : 0;
     if(update_time && (!when || update_time<when))when=update_time;
 #if !defined(BOAROS_ARCH_LOONGARCH)
     if(hardware_alarm) {
-        riscv_virt_rtc_arm_alarm(when);
-        return;
+        if(arch_rtc_arm_alarm(when))when=0;
+        else if(arch_rtc_read_ns(&now)!=ARCH_RTC_STATUS_OK)when=0;
     }
 #endif
     uint64_t tick=0;
@@ -102,23 +105,25 @@ static void program_locked(uint64_t now)
         if(kernel_time_deadline_from_raw(target,&tick)!=KERNEL_TIME_STATUS_OK)
             tick=arch_time_read()+1;
     }
+    if(__atomic_load_n(&kernel_rtc_next_tick,__ATOMIC_RELAXED)==tick)return 0;
     __atomic_store_n(&kernel_rtc_next_tick,tick,__ATOMIC_RELEASE);
+    return 1;
 }
 
-static void rtc_deliver(uint64_t tick)
+static int rtc_deliver(uint64_t tick)
 {
     struct kernel_wait_cursor cursor={0};
+    int rearm;
     {
         KERNEL_RAW_SCOPE(guard,&rtc_lock);
         if(tick) {
             uint64_t next=__atomic_load_n(&kernel_rtc_next_tick,__ATOMIC_RELAXED);
-            if(!next || (int64_t)(tick-next)<0)return;
+            if(!next || (int64_t)(tick-next)<0)return 0;
         }
         uint64_t now;
         if(arch_rtc_read_ns(&now)!=ARCH_RTC_STATUS_OK) {
             alarm_enabled=0;update_time=0;
-            program_locked(0);
-            return;
+            return program_locked(0);
         }
         unsigned types=0;
         uint64_t count=0;
@@ -132,7 +137,7 @@ static void rtc_deliver(uint64_t tick)
             if(updates>count)count=updates;
             update_time=next_second(now);
         }
-        program_locked(now);
+        rearm=program_locked(now);
         if(types) {
             unsigned long old_count=pending_events>>8;
             if(count>(~0UL>>8)-old_count)count=(~0UL>>8)-old_count;
@@ -142,17 +147,36 @@ static void rtc_deliver(uint64_t tick)
         }
     }
     if(cursor.queue)kernel_wait_cursor_wake(&cursor,1);
+    return rearm;
 }
 
-void kernel_rtc_expire(uint64_t tick) { rtc_deliver(tick); }
+void kernel_rtc_expire(uint64_t tick) { (void)rtc_deliver(tick); }
 #if !defined(BOAROS_ARCH_LOONGARCH)
-static void rtc_interrupt(void *owner) { (void)owner;rtc_deliver(0); }
+static void rtc_interrupt(void *owner)
+{
+    (void)owner;
+    if(rtc_deliver(0))kernel_rtc_rearm_timer();
+}
 #endif
 void kernel_rtc_attach(void)
 {
 #if !defined(BOAROS_ARCH_LOONGARCH)
-    hardware_alarm=riscv_virt_rtc_register_alarm(rtc_interrupt,&rtc_events);
+    hardware_alarm=arch_rtc_register_alarm(rtc_interrupt,&rtc_events);
 #endif
+}
+
+void kernel_rtc_shutdown(void)
+{
+    int rearm;
+    {
+        KERNEL_RAW_SCOPE(guard,&rtc_lock);
+        alarm_enabled=alarm_pending=0;
+        update_time=0;
+        pending_events=0;
+        rearm=program_locked(0);
+        hardware_alarm=0;
+    }
+    if(rearm)kernel_rtc_rearm_timer();
 }
 
 static int rtc_open(struct kernel_heap *heap,struct kernel_task *caller,
@@ -170,6 +194,7 @@ static int rtc_open(struct kernel_heap *heap,struct kernel_task *caller,
 static void rtc_release(void *instance)
 {
     (void)instance;
+    int rearm;
     {
         KERNEL_RAW_SCOPE(guard,&rtc_lock);
         opened=0;
@@ -177,9 +202,9 @@ static void rtc_release(void *instance)
         update_time=0;
         uint64_t now;
         if(arch_rtc_read_ns(&now)!=ARCH_RTC_STATUS_OK) { alarm_enabled=0;now=0; }
-        program_locked(now);
+        rearm=program_locked(now);
     }
-    if(!hardware_alarm)kernel_rtc_rearm_timer();
+    if(rearm)kernel_rtc_rearm_timer();
 }
 
 static int import(struct kernel_mm *mm,uint64_t user,void *out,size_t size)
@@ -200,7 +225,7 @@ static int rtc_ioctl(void *instance,struct kernel_task *caller,struct kernel_fil
     (void)instance;(void)caller;(void)files;(void)owner;
     struct rtc_alarm arg={0};
     uint64_t input=0,now=0;
-    int error=0;
+    int error=0,rearm;
     switch(command) {
     case RTC_SET_TIME:
         if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_TIME))
@@ -252,7 +277,7 @@ static int rtc_ioctl(void *instance,struct kernel_task *caller,struct kernel_fil
             uint64_t start=now-now%DAY;
             uint64_t offset=(arg.time.hour*3600+arg.time.min*60+arg.time.sec)*SECOND;
             if(offset<(now%DAY)/SECOND*SECOND)offset+=DAY;
-            if(offset>UINT64_MAX-start)return -KERNEL_ERANGE;
+            if(offset>ARCH_RTC_MAX_SECONDS*SECOND-start)return -KERNEL_ERANGE;
             input=start+offset;
         }
             /* fall through */
@@ -270,9 +295,9 @@ static int rtc_ioctl(void *instance,struct kernel_task *caller,struct kernel_fil
             break;
         case RTC_UIE_OFF:update_time=0;break;
         }
-        program_locked(now);
+        rearm=program_locked(now);
     }
-    if(!hardware_alarm)kernel_rtc_rearm_timer();
+    if(rearm)kernel_rtc_rearm_timer();
     return 0;
 }
 

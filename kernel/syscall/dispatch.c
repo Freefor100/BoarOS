@@ -1,5 +1,5 @@
 #include "private.h"
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
 #include <arch/riscv/hwprobe.h>
 #endif
 
@@ -97,7 +97,6 @@
 #define LINUX_SYSCALL_GETEUID 175U
 #define LINUX_SYSCALL_GETGID 176U
 #define LINUX_SYSCALL_GETEGID 177U
-#define LINUX_SYSCALL_GETTID 178U
 #define LINUX_SYSCALL_UMASK 166U
 #define LINUX_SYSCALL_SHMGET 194U
 #define LINUX_SYSCALL_SHMCTL 195U
@@ -232,7 +231,7 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         if(syscall_handle_copy_range(caller,request,&decoded))return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 243U || request->number == 269U) {
         if(syscall_handle_socket_mmessage(caller,request,&decoded))return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
     } else if(request->number == 259U) {
         decoded.action=KERNEL_SYSCALL_ACTION_RETURN;
         if(request->arguments[2]&~UINT64_C(1)) decoded.value=-KERNEL_EINVAL;
@@ -910,10 +909,15 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     } else if (request->number == 447U) {
         if (syscall_handle_memfd_secret(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+#if defined(BOAROS_ARCH_AARCH64)
+    } else if (request->number == 453U) {
+        if (syscall_handle_map_shadow_stack(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
+            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+#endif
     } else if (request->number <= 4U || request->number == 292U) {
         if (syscall_handle_native_aio(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
     } else if (request->number == 258U) {
         if (riscv_syscall_hwprobe(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;

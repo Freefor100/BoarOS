@@ -11,7 +11,7 @@
 | `include/kernel/virtio_transport.h`、`drivers/virtio/transport.c` | 传输层公共状态机：设备复位确认、特性位协商、状态位推进、队列注册与设备配置区安全读取 |
 | `include/kernel/virtio_split_queue.h`、`drivers/virtio/split_queue.c` | 分裂虚拟队列（Split Virtqueue）：描述符链校验、可用环分阶段发布、设备通知抑制、完成环收割与故障快照 |
 | `include/kernel/virtio_mmio.h`、`drivers/virtio/mmio.c` | 内存映射 I/O（Memory-Mapped I/O，MMIO）适配器：支持传统版（v1 Legacy）与现代版（v2 Modern），用于 RISC-V `virt` 平台 |
-| `include/kernel/virtio_pci.h`、`drivers/virtio/pci.c` | 外设组件互连（Peripheral Component Interconnect，PCI）适配器：支持现代 PCI 能力解析、基址寄存器（BAR）分配与共享中断线，用于 LoongArch `virt` 平台 |
+| `include/kernel/virtio_pci.h`、`drivers/virtio/pci.c` | 外设组件互连（Peripheral Component Interconnect，PCI）适配器。LoongArch 和 AArch64 的 QEMU `virt` 平台共用现代 PCI 能力解析、基址寄存器（Base Address Register，BAR）分配与共享中断接口 |
 
 ```mermaid
 flowchart TD
@@ -64,6 +64,9 @@ VirtIO 规范要求驱动按固定顺序与设备握手，避免设备在描述�
 | **配置区与总线控制** | 配置区固定位于 `+0x100`，长度为 `size - 0x100` | Common / Notify / ISR 三项能力必须存在，Device Config 可选（如 RNG 要求 0 字节，网卡 6 字节，块设备 8 字节）；分配内存 BAR 后先确认复位停止旧 DMA，再开启 Bus-Master 并关闭未使用的端口 I/O 解码（`(command \| 6) & ~0x401U`） |
 
 > 传输操作表 `struct virtio_transport_ops` 在初始化时以**按值复制**保存在 `struct virtio_transport` 内，而非保存外部指针。在 RISC-V 启动早期物理别名地址阶段，`virtio_mmio_transport_initialize()` 逐项写入函数地址，确保基于当前程序计数器（PC）解析，避免引用高地址静态常量表。
+
+
+多队列 VirtIO 块设备通过可选的 `register_queue_irqs()` 为每条数据队列申请一个扩展消息信号中断（Message Signaled Interrupts Extended，MSI-X）向量。PCI 适配器复用非易失性存储器快速接口（NVM Express，NVMe）使用的 `pci_msix_enable()` 与平台的分核路由。配置变化有独立向量，交给主队列所属的处理程序。分配独立向量失败时，设备保留已有队列并改用共享向量或引脚中断。销毁时先复位设备，再撤销路由并等待已开始的中断处理退出，最后释放队列内存。
 
 ---
 
@@ -118,9 +121,9 @@ sequenceDiagram
 
 | 设备模块 | 接入形态 | 队列配置 | 详细文档 |
 | :--- | :--- | :--- | :--- |
-| **VirtIO 块设备** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 单队列最多 64 个描述符。4 KiB 基页最多 8 个在途请求，16 KiB 基页最多 16 个。支持散列-聚集（SG）与分阶段写入。 | [VirtIO 块设备与通用块层](riscv-virtio-block.md) |
-| **VirtIO 网卡** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 双队列（RX/TX 各 32 描述符、64 槽池），支持间接表零拷贝发送与接收借用 | [VirtIO 网卡与以太网数据路径](riscv-virtio-net.md) |
-| **VirtIO 随机数** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) | 单队列（1 描述符、64 字节数据区），独立内核线程周期性为熵池补种 | [VirtIO 硬件随机数与熵源初始化](riscv-virtio-rng.md) |
+| **VirtIO 块设备** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) · AArch64 MMIO/PCI (v2) | 支持单/多队列（至多 8 队列，每队列最多 64 描述符；4 KiB 基页 8 槽 / 16 KiB 基页 16 槽），支持散列-聚集（SG）、分阶段写入与 SMMUv3 隔离 | [VirtIO 块设备与通用块层](virtio-block.md) |
+| **VirtIO 网卡** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) · AArch64 MMIO/PCI (v2) | 双队列（RX/TX 优先 128 槽，支持 64/32 降级），支持间接表零拷贝发送、接收借用与 SMMUv3 隔离 | [VirtIO 网卡与以太网数据路径](virtio-net.md) |
+| **VirtIO 随机数** | RISC-V MMIO (v1/v2) · LoongArch PCI (v2) · AArch64 MMIO/PCI (v2) | 单队列（1 描述符、64 字节数据区），独立内核线程周期性为熵池补种 | [VirtIO 硬件随机数与熵源初始化](virtio-rng.md) |
 
 ---
 
@@ -141,6 +144,8 @@ sequenceDiagram
 | `VIRTIO_EMPTY` / `VIRTIO_FULL` | 完成环为空 / 可用队列已满（或 PCI 槽位无匹配设备） |
 
 ### PCI 失败所有权与销毁顺序
+
+AArch64 从设备树获取增强型配置访问机制（Enhanced Configuration Access Mechanism，ECAM）的地址和低地址内存窗口，在启动页表中将两者映射为设备内存。平台按根总线设备槽和中断引脚计算路由。每条引脚中断可挂接多个设备，通用中断控制器（Generic Interrupt Controller，GIC）收到中断后调用该线上的设备处理函数，由各驱动确认自己的完成状态。最后一个设备退出时，平台屏蔽该中断线并交还绑定。
 
 - 初始化在分配并映射 BAR 后、开启 Bus-Master 前先执行 `virtio_transport_reset()` 确认残留 DMA 已停；若此时复位失败，函数返回错误但**保留 `pci_function` 与 BAR 所有权**，不恢复可能仍有 DMA 活动的旧配置，留待后续显式重试销毁。
 - 正常销毁顺序必须先由业务核心排空/归还所有 DMA 缓冲区与业务对象并注销中断，再由 `virtio_pci_transport_destroy()` 再次确认设备复位并调用 `pci_function_restore()` 恢复原始 BAR 与命令寄存器。

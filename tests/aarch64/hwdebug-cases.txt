@@ -1,0 +1,11 @@
+hwdebug.resources
+hwdebug.invalid-control-preserves-address-update
+hwdebug.slot-capacity
+hwdebug.execute-trigger-and-migration
+hwdebug.disable-step-and-rearm
+hwdebug.watch-store-byte-selection
+hwdebug.watch-load
+hwdebug.replace-debug-owner-on-same-cpu
+hwdebug.exec-clears-debug-registers
+hwdebug.clone-starts-without-breakpoints
+hwdebug.detached-breakpoint-and-core-notes

@@ -344,16 +344,16 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     uint64_t reused;
     assert(heap->physical_address(pipe->buffers[pipe->head].page,&reused) && reused==physical);
     struct kernel_pipe_read_borrow borrow={0};
-    assert(kernel_pipe_read_begin(pipe,1,0,&borrow)==1);
-    measured_pipe_metadata=&pipe->metadata_lock;
+    measured_pipe_metadata=kernel_pipe_metadata_lock(pipe);
     pipe_metadata_acquisitions=0;
+    assert(kernel_pipe_read_begin(pipe,1,0,&borrow)==1);
     const void *data;
     size_t count;
     kernel_pipe_read_fragment(&borrow,0,&data,&count);
     assert(count==1 && *(const char *)data=='y');
     kernel_pipe_read_finish(&borrow,1);
-    assert(pipe_metadata_acquisitions==1 &&
-        "Reading a borrowed head and committing it needs only the consume lock");
+    assert(pipe_metadata_acquisitions==2 &&
+        "The uncontended reservation and consumption each need one metadata acquisition");
     measured_pipe_metadata=NULL;
     struct physical_page_allocator *allocator=heap->page_allocator;
     uint64_t available=physical_page_available(allocator);
@@ -372,7 +372,7 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     assert(physical_page_available(allocator)==before-1);
     assert(!kernel_files_release(&files));
     assert(physical_page_available(allocator)>=before);
-    puts("PASS pipe first fragment: one consume lock, reused payload, allocator pressure and close drained");
+    puts("PASS pipe first fragment: one lock per read phase, reused payload, allocator pressure and close drained");
 }
 static void pipe_copy_overlap_case(struct kernel_heap *heap)
 {

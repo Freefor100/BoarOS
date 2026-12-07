@@ -104,6 +104,24 @@ struct kernel_cpu {
 #endif
     struct kernel_cpu_statistics statistics;
     unsigned bpf_trace_pending;
+#if defined(BOAROS_ARCH_AARCH64)
+    struct aarch64_fpsimd_state *fpsimd_owner;
+    struct kernel_task *executing_task;
+    uint64_t pauth_generation;
+    uint32_t pauth_enabled;
+    const struct aarch64_pauth_key *kernel_apia;
+    struct aarch64_pauth_key user_apia;
+    unsigned mte_user_control; /* Installed TCF0 and tag mask, expressed in prctl bit positions. */
+    unsigned pmu_task_mask;
+    uint64_t hwdebug_generation;
+    uint16_t hwdebug_slots[2];
+    uint8_t hwdebug_replay_banks;
+    uint16_t sve_vl;
+    uint8_t sve_user_access;
+    uint16_t sme_vl;
+    uint8_t sme_user_access, sme_tpidr2_access;
+    uint8_t fpmr_user_access, mops_user_configured;
+#endif
 };
 #if BOAROS_COST_DIAGNOSTICS
 _Static_assert(offsetof(struct kernel_cpu, cost) == 32, "cost assembly CPU prefix");
@@ -119,6 +137,22 @@ static inline struct kernel_cpu *kernel_cpu_current(void)
     if (!cpu || cpu->initialized != KERNEL_CPU_INITIALIZED) __builtin_trap();
 #endif
     return cpu;
+}
+
+#if defined(BOAROS_ARCH_AARCH64)
+static inline void *arch_current_thread_get(void)
+{
+    return kernel_cpu_current()->executing_task;
+}
+#endif
+
+static inline unsigned kernel_cpu_logical_id(void)
+{
+#if BOAROS_MAX_CPUS > 1
+    return kernel_cpu_current()->logical_id;
+#else
+    return 0;
+#endif
 }
 
 /* Only the current CPU writes, in a hardware interrupt with local IRQs masked. */

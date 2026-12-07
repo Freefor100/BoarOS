@@ -2,7 +2,7 @@
 
 扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）允许用户态程序在经过内核严格静态安全验证后，以沙箱字节码的形式在内核挂接点执行，用于网络包过滤和事件跟踪。
 
-RISC-V 64 与 LoongArch 64 共用程序校验器、每核解释器、数据映射和对象管理。用户可以把过滤器挂到套接字，也可以跟踪系统调用、调度交接和 VirtIO 块设备请求。内核从本身的调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 和 `bpftrace` 查询或加载程序。
+RISC-V 64、LoongArch 64 与 AArch64 共用程序校验器、每核解释器、数据映射和对象管理。用户可以把过滤器挂到套接字，也可以跟踪系统调用、调度交接和 VirtIO 块设备请求；AArch64 另接入硬件性能监控单元第三版（PMUv3）与硬件断点采样。内核从本身的调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 和 `bpftrace` 查询或加载程序。
 
 ---
 
@@ -72,6 +72,8 @@ flowchart LR
 
 ### 4.1 由 BoarOS 自身构建自动生成的 BTF
 
+RISC-V、LoongArch 和 AArch64 的根盘内核都嵌入本次构建的类型数据。AArch64 的 `make test-pci-aarch64` 在客户机内对 `/sys/kernel/btf/vmlinux` 计算摘要，并与当前内核构建生成的文件核对。
+
 构建工具从当前内核的调试信息生成类型数据，步骤如下。
 1. 编译内核生成带完整 DWARF 调试信息的 ELF；
 2. 由离线构建或系统安装的 `pahole` 从本次编译出的 BoarOS 内核 ELF 直接提取生成真实二进制 BTF；
@@ -102,6 +104,26 @@ flowchart LR
 
 普通套接字先判断有无过滤程序，再决定是否构造过滤用报文描述。通用锁释放与恢复抢占只处理锁和调度状态。性能对照使用同源裁去 BPF 专用判断的内核，并保留普通协议、调度与安全过滤机制。对照时关闭所有事件、程序和运行统计，报告系统调用、真实任务切换、网络往返、块读取与挂载各自的耗时和内核态时间。启用状态单独核对每事件的程序执行次数、登记锁操作和丢失数量。
 
+### 4.5 AArch64 硬件性能计数
+
+AArch64 的硬件性能监控单元第三版（Performance Monitoring Unit version 3，PMUv3）支持通过 `perf_event_open` 计量处理器周期 `PERF_COUNT_HW_CPU_CYCLES` 和退休指令 `PERF_COUNT_HW_INSTRUCTIONS`，也支持这两项对应的原始事件编号。事件可以按线程或按处理器打开，可以分别包含或排除用户态及内核态。文件描述符支持启停、清零，以及读取计数、计量时间和事件标识。线程迁移时，旧核先累加已执行片段，新核从自己的硬件计数继续。其他核读取活动计数时，由执行核取样并确认。没有启用的事件时，计数寄存器保持停用。
+
+这两项事件也支持固定周期采样。应用在 `perf_event_open` 中设置 `sample_period` 和 `sample_type`，再用 `mmap` 映射环形缓冲区。周期范围为 4096 至 2³¹−1 个事件。每个线程和每个处理器各可保留一个硬件采样事件，再申请同一目标上的采样事件会返回 `EBUSY`。两个目标的采样可以同时运行。内核给独立计数事件和采样分配不同的计数器。
+
+计数器溢出通过 QEMU `virt` 的处理器私有外设中断（Private Peripheral Interrupt，PPI）23 交付。中断处理程序读取并重装计数器，用被中断的程序计数器填写 `PERF_RECORD_SAMPLE`。采样支持指令地址、线程和进程编号、时间、处理器编号、周期及事件标识。线程迁核前，源核保存已累计的计数和距下次溢出的剩余量，目标核接着计数。周期采样优先使用空闲的专用周期计数器。普通用户态周期计数事件需要占用它时，采样保留当前进度并改用通用计数器。若一次中断跨过多个采样周期，内核只记录这次中断的指令地址，并在 `PERF_FORMAT_LOST` 中报告错过的周期。
+
+应用可以通过 `PERF_SAMPLE_CALLCHAIN` 获取用户调用链。内核先记录采样指令地址，再从中断现场的 `x29` 读取帧记录。帧记录给出上一帧地址和保存的链接寄存器。内核清除返回地址上的指针认证码（Pointer Authentication Code，PAC），遇到不可读或循环的帧指针便结束展开。读取路径不处理用户缺页。应用可用 `sample_max_stack` 限定最多记录的指令地址数，默认和上限均为 127。`exclude_callchain_user` 与 `exclude_callchain_kernel` 分别控制用户和内核上下文的记录。内核上下文目前只记录中断位置。
+
+QEMU 的周期计数来自虚拟时钟。只有在精确 `icount` 配置下，QEMU 才公布并计量退休指令。此时通用计数器的定时器可能在实际溢出前一个事件触发，后续异常才会推进溢出状态。分析退休指令采样时可通过 `PERF_FORMAT_LOST` 检查错过的周期。`make test-aarch64-pmu` 在单核和双核上对照默认模式、关闭性能监控单元以及精确指令计数三种配置，检查用户指令地址、跨核采样、启停和用户调用链。调用链用例核对返回地址、深度、用户上下文过滤，以及不可读页和自环帧记录。事件分组、继承、同时指定线程与处理器、按频率调节采样周期和多帧内核栈展开仍待接入。
+
+### 4.6 AArch64 硬件断点事件
+
+`perf_event_open` 的 `PERF_TYPE_BREAKPOINT` 支持按线程计数或采样用户态指令执行和指定地址的读写。`pid` 指定目标线程，`0` 表示调用线程。设置 `cpu=-1` 让事件随线程迁核。用户程序可从 `/sys/bus/event_source/devices/breakpoint/type` 读取事件类型 `5`。事件可单独启停和清零。线程退出后，已打开的描述符还能读取最终计数。当前覆盖按线程事件，处理器全局事件、内核态断点、事件继承和分组仍待接入。
+
+`perf_event_open` 与 `ptrace` 共用每个线程的执行断点和数据观察点配额。打开事件后，即使暂时停用也保留槽位。槽位用尽时返回 `ENOSPC`，最后一个引用关闭后归还。事件命中时，内核累计计数，临时屏蔽命中的那类比较器，并让原线程以硬件单步执行触发指令。单步完成后重新启用比较器。`ptrace` 可继续报告其自己的断点。处理器迁移或调度切换后，执行核按当前线程的配置加载比较器。
+
+采样可记录命中时的指令地址、进程和线程号、处理器编号和断点配置地址。指定固定周期且请求 `PERF_SAMPLE_PERIOD` 时，与 Linux 一样逐次报告命中，该字段为 `1`。省略该字段时，每累计指定次数才报告一条。`make test-aarch64-perf-breakpoint` 对照 Linux 检查发现入口、计数启停、读写观察、迁核采样、线程退出保留计数、槽位竞争以及 `ptrace` 断点恢复。
+
 ---
 
 <details>
@@ -112,7 +134,7 @@ flowchart LR
 | 项目 | 当前实现规则 |
 | :--- | :--- |
 | **特权与开关** | 加载特权程序与 Map 检查 `CAP_BPF`，跟踪检查 `CAP_PERFMON`（同时兼容 `CAP_SYS_ADMIN`）；`/proc/sys/kernel/unprivileged_bpf_disabled` 默认值 `2`，特权用户可在 `0`/`2` 间切换，置 `1` 后不可逆关闭。 |
-| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`，以及供工具能力探测使用的 `KPROBE` 加载。后续包括即时编译（Just-In-Time compilation，JIT）、硬件性能监控单元（Performance Monitoring Unit，PMU）和动态探针。 |
+| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`（AArch64 已支持 PMUv3 硬件计数/采样与硬件断点事件），以及供工具能力探测使用的 `KPROBE` 加载。后续包括三架构即时编译（Just-In-Time compilation，JIT）、RISC-V/LoongArch 硬件采样与动态探针。 |
 | **内置 Helper 集合** | 映射查找、更新、删除及队列／栈操作，单调／启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
 
 ### 定向验证入口

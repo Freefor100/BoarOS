@@ -1,0 +1,5 @@
+shadow-stack.argument-errors
+shadow-stack.zero-fill-fixed-placement-and-guard
+shadow-stack.token-and-marker-at-requested-end
+shadow-stack.ordinary-write-and-execute-denied-after-protection-changes
+shadow-stack.debugger-write-privatizes-a-forked-stack

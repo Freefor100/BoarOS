@@ -146,6 +146,10 @@ int virtio_rng_stop(struct virtio_rng_device *d)
     }
     if (d->queue_memory)
         kernel_random_erase(d->queue_memory, (size_t)BOAROS_PAGE_SIZE << d->order);
+    if (d->dma_mapped) {
+        d->transport.ops.dma_unmap(d->transport.context, d->queue_phys, d->order);
+        d->dma_mapped = 0;
+    }
     if (d->queue_phys &&
         physical_page_release_order(d->allocator, d->queue_phys, d->order) !=
             PHYSICAL_PAGE_STATUS_OK)
@@ -184,6 +188,11 @@ int virtio_rng_start(struct virtio_rng_device *d,const struct virtio_transport *
     if (physical_page_resolve(allocator, d->queue_phys, &d->queue_memory) !=
         PHYSICAL_PAGE_STATUS_OK)
         goto failed;
+    if (d->transport.ops.dma_map) {
+        error = d->transport.ops.dma_map(d->transport.context, d->queue_phys, d->order);
+        if (error) goto failed;
+        d->dma_mapped = 1;
+    }
     error = configure(d);
     if (error)
         goto failed;

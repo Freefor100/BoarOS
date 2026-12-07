@@ -1,0 +1,10 @@
+sve.isa-mode
+sve.max-vl
+sve.syscall
+sve.switch
+sve.migration
+sve.signal
+sve.exec
+sve.default-vl
+sve.ptrace
+sve.core

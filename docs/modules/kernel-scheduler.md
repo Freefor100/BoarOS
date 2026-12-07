@@ -1,6 +1,6 @@
 # 进程模型、SMP 调度与同步原语
 
-BoarOS 的调度与同步子系统在 RISC-V 64 与 LoongArch 64 上共享同一套实现，负责管理任务生命周期、1～8 核对称多处理（Symmetric Multiprocessing，SMP）就绪队列、公平与实时调度策略、底层等待与锁原语、快速用户空间互斥锁（Fast Userspace Mutex，Futex）以及进程身份与权限凭据。
+BoarOS 的调度与同步子系统在 **RISC-V 64、LoongArch 64 与 AArch64** 上共享同一套实现，负责管理任务生命周期、1～8 核对称多处理（Symmetric Multiprocessing，SMP）就绪队列、公平/实时/截止期限调度策略、底层等待与锁原语、快速用户空间互斥锁（Fast Userspace Mutex，Futex）、进程身份与权限凭据、内核密钥环以及控制组第二版（cgroup v2）。
 
 ---
 
@@ -17,8 +17,9 @@ BoarOS 的调度与同步子系统在 RISC-V 64 与 LoongArch 64 上共享同一
 | `kernel/raw_lock.c`、`kernel/sched/sync.c` | 静态分层原始自旋锁（`kernel_raw_lock`）与自适应自旋可睡眠读写锁（`kernel_rwlock`） |
 | `kernel/sched/futex.c`、`futex_waitv.c`、`futex_pi.c` | 256 桶 Futex、多地址等待（`futex_waitv`）、健壮锁退出清理与优先级继承（PI） |
 | `kernel/pid.c`、`kernel/sched/identity.c` | 统一 `kernel_pid` 身份对象、四类角色挂接与多级 PID 命名空间绑定 |
-| `kernel/credentials.c`、`kernel/rlimit.c` | 不可变用户凭据、能力集（Capabilities）与按 UID 计费的资源限额 |
-| `include/arch/task.h`、`arch/{riscv,loongarch}/` | 构建期绑定的架构上下文切换、异常帧初始化与中断屏蔽接口 |
+| `kernel/credentials.c`、`kernel/rlimit.c`、`kernel/syscall/keys.c` | 不可变用户凭据、能力集（Capabilities）、按 UID 计费的资源限额与内核密钥环 |
+| `kernel/sched/cgroup.c`、`fs/cgroupfs.c`、`pidfd.c`、`process_acct.c`、`coredump.c` | 控制组第二版（`pids`/`cpu`/`memory`）、进程描述符（`pidfd`）、进程退出记账（`acct`）与核心转储 |
+| `include/arch/task.h`、`arch/{riscv,loongarch,aarch64}/` | 构建期绑定的三架构上下文切换、异常帧初始化与中断屏蔽接口 |
 
 ---
 
@@ -153,7 +154,7 @@ flowchart LR
 
 ### 4.2 静态分层原始锁与自适应可睡眠读写锁
 
-- **原始自旋锁（`kernel_raw_lock` / `kernel_raw_rwlock`）**。常用等级包括 `HEAP=10`、`MM=15`、`CACHE_INDEX=18`、`PAGE=20`、`TASK_FILES=25`、`OBJECT=30`、`DIRECTORY_NAMES=31`、`FILE_MAPPING=35`、`SCHEDULER=40`、`RUNQUEUE=42` 和 `WAIT_QUEUE=45`。嵌套取得原始锁时先按等级排序，`kernel_raw_lock` 在同等级再按锁地址排序。单核构建通过关闭抢占或本地中断实现互斥。设为 `LOCK_DEBUG=1` 时检查加锁次序和持锁状态。
+- **原始自旋锁（`kernel_raw_lock` / `kernel_raw_rwlock`）**。常用等级包括 `HEAP=10`、`MM=15`、`CACHE_INDEX=18`、`PAGE=20`、`TASK_FILES=25`、`OBJECT=30`、`DIRECTORY_NAMES=31`、`FILE_MAPPING=35`、`SCHEDULER=40`、`RUNQUEUE=42` 和 `WAIT_QUEUE=45`。嵌套取得原始锁时先按等级排序，`kernel_raw_lock` 在同等级再按锁地址排序。单核构建通过关闭抢占或本地中断实现互斥。RISC-V 和 LoongArch 设为 `LOCK_DEBUG=1` 时检查加锁次序和持锁状态。
 - **任务级可睡眠读写锁（`kernel_rwlock` / `kernel_mutex`）**：
   - 内部由一把 `Rank 30` 原始锁保护状态与先入先出等待链表，严格防止读者无限插队饿死写者；
   - **多核自适应自旋（`queued_spin_budget`）**：实际在线核数 ≥ 2 时，如果等待者排在等待队首且独占写者正在另一颗核上处于运行态（`RUNNING` + `on_cpu`），在锁外恢复中断并进行最长 **`1 ms`** 的有界自旋（其余符合条件的等待者上限 **`50 µs`**）；排在其他等待者之后的写者直接进入 `park` 不空转；
@@ -169,13 +170,13 @@ flowchart LR
 - **优先级继承（Priority Inheritance，PI）**：实现 `FUTEX_LOCK_PI` / `UNLOCK_PI` / `TRYLOCK_PI` / `LOCK_PI2` 及 `WAIT_REQUEUE_PI` / `CMP_REQUEUE_PI`。当高优先级线程阻塞在低优先级线程持有的 PI 锁上时，`kernel_futex_pi_recalculate_locked()` 沿锁依赖链（最大深度 1,024，成环立即返回 `EDEADLK`）向上传递最高有效优先级，防止优先级反转；多核下 PI 队首等待者在持锁者活跃运行于远核时同样支持最长 `50 µs` 短自旋。
 - **健壮互斥锁（Robust List）退出清理**：线程退出时，`kernel_futex_release_robust()` 自动遍历用户态登记的健壮锁链表（上限 2,048 项），为尚未释放的普通锁写入 `FUTEX_OWNER_DIED` 标志并唤醒等待者，为 PI 锁安全移交所有权，防止持锁线程意外崩溃导致其他线程永久死锁。
 
----
-
 ### 4.4 定时器宽限
 
 `prctl(PR_SET_TIMERSLACK)` 设置调用线程的当前定时器宽限，写入零恢复默认值。新线程继承创建者的当前值作为自己的当前值和默认值，映像替换保留两者。管理员可以通过 `/proc/<pid>/timerslack_ns` 查看或修改。
 
 可合并的睡眠、轮询和快速用户空间互斥锁（Fast Userspace Mutex，Futex）等待在许可区间内选择实际唤醒时刻。信号中断、剩余时间和重启仍使用原请求期限。实时线程使用精确期限。
+
+---
 
 ## 五、统一 PID 身份对象与不可变用户凭据
 
@@ -238,7 +239,7 @@ Linux 中进程号（TGID）、线程号（TID）、进程组号（PGID）与会
 
 | 接口 / 机制 | 行为约定与边界 |
 | :--- | :--- |
-| **`sched_setattr` / `sched_getattr`** | 原生结构 56 字节（兼容 48 字节与 `size=0`），支持 `SCHED_FLAG_RESET_ON_FORK`、`KEEP_POLICY`、`KEEP_PARAMS`；`OTHER`/`BATCH`/`IDLE` 可用 `runtime` 设置请求量子（`0.1 ms ～ 100 ms`）；不支持的 `SCHED_DEADLINE` / `SCHED_EXT` 明确返回错误。 |
+| **`sched_setattr` / `sched_getattr`** | 原生结构 56 字节（兼容 48 字节与 `size=0`），支持 `SCHED_FLAG_RESET_ON_FORK`、`KEEP_POLICY`、`KEEP_PARAMS`；`OTHER`/`BATCH`/`IDLE` 可用 `runtime` 设置请求量子（`0.1 ms ～ 100 ms`）；完整支持 `SCHED_DEADLINE`（EDF 带宽准入控制，见第 3.3 节）；不支持的 `SCHED_EXT` 明确返回 `-ENOTSUP`。 |
 | **`setpriority` / `getpriority`** | 维护每线程 `nice`（`-20 ～ 19`），支持按 `PRIO_PROCESS` / `PRIO_PGRP` / `PRIO_USER` 批量查询或设置；降低 `nice` 值检查目标组 `RLIMIT_NICE` 软限额或 `CAP_SYS_NICE`。 |
 | **`RLIMIT_RTPRIO` / `RLIMIT_RTTIME`** | 线程组共享限额。普通任务零开销跳过看门狗；有效实时线程按 100 Hz 向上取整统计连续运行微秒数（跨核去重），超软限发 `SIGXCPU` 并步进 1 秒，超硬限发 `SIGKILL`；仅在任务真正以 `BLOCKED`/`STOPPED` 离开 CPU 时清零连续计数。 |
 | **`no_new_privs`** | 线程独立标志，置 1 后不可清除，`clone` 继承且 `exec` 保留；不更换凭据对象指针，不影响空路径 `linkat` 的打开凭据身份比对。 |

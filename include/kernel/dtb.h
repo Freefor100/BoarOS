@@ -7,7 +7,12 @@
 
 #define DTB_MAX_RESERVED_RANGES 16U
 #define DTB_MAX_MEMORY_RANGES 16U
+#if defined(BOAROS_ARCH_AARCH64)
+/* QEMU Arm virt advertises all 32 transports, including empty slots. */
+#define DTB_MAX_VIRTIO_MMIO_RANGES 32U
+#else
 #define DTB_MAX_VIRTIO_MMIO_RANGES 16U
+#endif
 #define DTB_MAX_CPUS 8U
 #define DTB_CPU_MMU_SVVPTC UINT32_C(1)
 #define DTB_CPU_ISA_V UINT32_C(2)
@@ -37,6 +42,20 @@ struct dtb_memory_range {
     uint64_t size;
 };
 
+#if defined(BOAROS_ARCH_AARCH64)
+/* QEMU virt can place a second redistributor region above low MMIO. */
+#define DTB_ARM_GIC_MAX_REDISTRIBUTOR_REGIONS 2U
+struct dtb_arm_gic {
+    struct dtb_memory_range distributor, cpu_interface;
+    struct dtb_memory_range redistributors[DTB_ARM_GIC_MAX_REDISTRIBUTOR_REGIONS];
+    struct dtb_memory_range its;
+    uint64_t redistributor_stride;
+    uint32_t redistributor_count;
+    uint32_t its_phandle;
+    uint8_t version;
+};
+#endif
+
 struct dtb_boot_info {
     struct dtb_memory_range memory;
     uint32_t memory_count;
@@ -50,6 +69,14 @@ struct dtb_boot_info {
     uint8_t rng_seed[DTB_RNG_SEED_SIZE];
     uint32_t rng_seed_size;
     uint8_t qemu_virt_pci;
+    uint8_t nvme_multiqueue;
+#if defined(BOAROS_ARCH_AARCH64)
+    struct dtb_memory_range pci_ecam, pci_memory;
+    uint32_t pci_msi_phandle;
+    struct dtb_memory_range smmuv3;
+    uint32_t smmuv3_phandle, pci_iommu_phandle;
+    struct dtb_arm_gic gic;
+#endif
 };
 
 struct dtb_uart_info {
@@ -58,7 +85,9 @@ struct dtb_uart_info {
 };
 
 struct dtb_irq_info {
-    struct dtb_memory_range plic;
+    struct dtb_memory_range plic, aplic, imsic;
+    uint64_t imsic_harts[DTB_MAX_CPUS];
+    uint32_t imsic_count, imsic_ids;
     uint32_t context;
     uint32_t source_count;
     uint32_t route_count;
@@ -71,6 +100,8 @@ enum dtb_status dtb_read_irq_info(const void *dtb, uint64_t boot_hart,
 
 enum dtb_status dtb_read_boot_info(const void *dtb,
                                    struct dtb_boot_info *info);
+/* Parse RAM, reservations and boot metadata before platform device discovery. */
+enum dtb_status dtb_read_memory_info(const void *dtb, struct dtb_boot_info *info);
 
 /* 独立快照：boot hart 为逻辑0，其余可用hart排序；失败不发布。 */
 enum dtb_status dtb_read_cpu_info(const void *dtb, uint64_t boot_hart,

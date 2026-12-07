@@ -522,7 +522,8 @@ static __attribute__((noinline)) int setup_ring(struct kernel_io_uring_call *cal
     unsigned ring_pages = (ring_size + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT;
     unsigned sqe_pages = (sq * sqe_size + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT;
     unsigned total_pages = ring_pages + sqe_pages;
-    uint64_t user_ring = params.cq.user_address, user_sqes = params.sq.user_address;
+    uint64_t user_ring = kernel_user_access_address(params.cq.user_address);
+    uint64_t user_sqes = kernel_user_access_address(params.sq.user_address);
     if (flags & URING_NO_MMAP) {
         if (!user_ring || !user_sqes) return -KERNEL_EFAULT;
         if ((user_ring | user_sqes) & BOAROS_PAGE_MASK) return -KERNEL_EINVAL;
@@ -714,14 +715,15 @@ static int provide_buffers(struct kernel_io_uring *ring, const struct uring_sqe 
 {
     unsigned count = (unsigned)sqe->fd;
     uint64_t bytes = (uint64_t)sqe->length * count;
+    uint64_t address = kernel_user_access_address(sqe->address);
     if (!count || count > URING_MAX_BIDS || sqe->offset > UINT16_MAX) return -KERNEL_E2BIG;
     if (!sqe->length || sqe->offset + count > URING_MAX_BIDS) return -KERNEL_EINVAL;
-    if (sqe->address > UINT64_MAX - bytes) return -KERNEL_EOVERFLOW;
-    if (kernel_user_range_check(sqe->address, bytes)) return -KERNEL_EFAULT;
+    if (address > UINT64_MAX - bytes) return -KERNEL_EOVERFLOW;
+    if (kernel_user_range_check(address, bytes)) return -KERNEL_EFAULT;
     struct uring_buffer_range *range = NULL;
     if (kernel_heap_allocate(ring->heap, sizeof(*range), (void **)&range)) return -KERNEL_ENOMEM;
     *range = (struct uring_buffer_range){
-        .address=sqe->address, .length=sqe->length, .first=(uint32_t)sqe->offset, .count=count,
+        .address=address, .length=sqe->length, .first=(uint32_t)sqe->offset, .count=count,
     };
     int result = 0;
     {
@@ -960,7 +962,7 @@ static int64_t dispatch_sqe(struct kernel_io_uring *ring, struct kernel_files *f
         return kernel_open_file_advise(*file, (int64_t)sqe->offset,
             sqe->extra[0] ? (int64_t)sqe->extra[0] : sqe->length, sqe->op_flags, 0);
     case URING_OP_MADVISE:
-        return kernel_mm_madvise(mm, sqe->address,
+        return kernel_mm_madvise(mm, arch_mmu_untag_address(sqe->address),
             sqe->extra[0] ? sqe->extra[0] : sqe->length, sqe->op_flags);
     case URING_OP_PROVIDE_BUFFERS:
         return provide_buffers(ring, sqe);
@@ -1838,8 +1840,9 @@ static int import_file_iov(struct uring_file_item *item,struct uring_file_batch 
     if (operation==URING_OP_READ || operation==URING_OP_WRITE) {
         uint64_t count=item->sqe.length;
         if (count>KERNEL_FILES_MAX_RW_COUNT) count=KERNEL_FILES_MAX_RW_COUNT;
-        if (kernel_user_range_check(item->sqe.address,count)) return -KERNEL_EFAULT;
-        item->iov.local[0]=(struct kernel_uaccess_iovec){item->sqe.address,count};
+        uint64_t address = kernel_user_access_address(item->sqe.address);
+        if (kernel_user_range_check(address,count)) return -KERNEL_EFAULT;
+        item->iov.local[0]=(struct kernel_uaccess_iovec){address,count};
         item->iov.view=item->iov.local;
         item->iov.count=1;
         item->iov.total=count;
@@ -2192,7 +2195,7 @@ static bool capture_ready_readv(struct kernel_mm *mm,const struct uring_sqe *sqe
     unsigned count=sqe->length;
     if (count>sizeof(snapshot->local)/sizeof(snapshot->local[0])) return false;
     size_t remaining=count*sizeof(snapshot->local[0]);
-    uint64_t address=sqe->address;
+    uint64_t address=kernel_user_access_address(sqe->address);
     if (remaining && kernel_user_range_check(address,remaining)) return false;
 #if BOAROS_MAX_CPUS > 1
     if (remaining && kernel_copy_from_user_nofault(mm,snapshot->local,address,remaining)!=remaining)
@@ -2372,7 +2375,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
 #endif
         if (inline_read && entry->sqe.opcode==URING_OP_READ) {
             const struct uring_sqe *sqe=&entry->sqe;
-            struct kernel_uaccess_iovec iov={sqe->address,sqe->length};
+            struct kernel_uaccess_iovec iov={kernel_user_access_address(sqe->address),sqe->length};
             if (sqe->length<=KERNEL_FILES_MAX_RW_COUNT && !kernel_user_range_check(iov.base,iov.length))
                 inline_result=kernel_files_uring_regular_rw(files,mm,&entry->file,&iov,1,iov.length,
                     (int64_t)sqe->offset,sqe->op_flags,false,!(sqe->op_flags&KERNEL_RWF_NOWAIT));
@@ -2598,7 +2601,8 @@ static int register_buffers(struct kernel_io_uring *ring, struct kernel_mm *mm,
         error = copy_in(mm, &iov, address + i * sizeof(iov), sizeof(iov));
         if (error) break;
         if (!iov.address && !iov.length) continue;
-        if (!iov.address || !iov.length || kernel_user_range_check(iov.address, iov.length)) {
+        uint64_t canonical = kernel_user_access_address(iov.address);
+        if (!canonical || !iov.length || kernel_user_range_check(canonical, iov.length)) {
             error = -KERNEL_EFAULT;
             break;
         }
@@ -2634,8 +2638,11 @@ static int register_buffers(struct kernel_io_uring *ring, struct kernel_mm *mm,
     for (unsigned i = 0; !error && i < count; i++) {
         struct uring_fixed_buffer *buffer = table->slots[i];
         if (!buffer) continue;
-        uint64_t end = buffer->address + buffer->length;
-        for (uint64_t page = buffer->address & ~BOAROS_PAGE_MASK; page < end; page += BOAROS_PAGE_SIZE) {
+        /* Keep the original address for fixed-buffer offsets, as Linux
+         * does. The pinned range is resolved using the canonical address. */
+        uint64_t canonical = kernel_user_access_address(buffer->address);
+        uint64_t end = canonical + buffer->length;
+        for (uint64_t page = canonical & ~BOAROS_PAGE_MASK; page < end; page += BOAROS_PAGE_SIZE) {
             error = kernel_mm_long_pin_acquire(mm, page, &buffer->pages[buffer->acquired]);
             if (error) break;
             buffer->acquired++;

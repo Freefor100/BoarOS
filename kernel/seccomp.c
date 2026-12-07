@@ -264,6 +264,8 @@ static int check(struct kernel_task *task,struct kernel_syscall_request *request
     struct kernel_seccomp_data data={.nr=(int32_t)original_nr,
 #if defined(__loongarch__)
         .arch=UINT32_C(0xc0000102),
+#elif defined(__aarch64__)
+        .arch=UINT32_C(0xc00000b7),
 #else
         .arch=UINT32_C(0xc00000f3),
 #endif

@@ -138,4 +138,12 @@ static inline void kernel_mutex_lock(struct kernel_mutex *lock, struct kernel_lo
 { kernel_rwlock_write(&lock->lock, guard); }
 static inline int kernel_mutex_try_lock(struct kernel_mutex *lock, struct kernel_lock_guard *guard)
 { return kernel_rwlock_try_write(&lock->lock, guard); }
+#if !BOAROS_COST_DIAGNOSTICS
+/* Grant the mutex and retain its metadata guard for a short object update.
+ * Drop the raw guard before copying, waiting or releasing a page. */
+void kernel_mutex_lock_metadata(struct kernel_mutex *, struct kernel_lock_guard *,
+    struct kernel_raw_guard *);
+/* Drop a grant while its metadata is held if no waiter needs handoff. */
+int kernel_mutex_try_release_metadata(struct kernel_lock_guard *, const struct kernel_raw_guard *);
+#endif
 #endif

@@ -166,6 +166,7 @@ static void raw_test(void)
     close(fd);
     raw_syscall_test(1000,-ENOSYS);
     raw_syscall_test(__NR_getpid,(int)syscall(__NR_getpid));
+    raw_syscall_test(__NR_gettid,(int)syscall(__NR_gettid));
 }
 
 static void filtered_getpid(unsigned enter_id)
@@ -321,7 +322,7 @@ static void kernel_events(void)
 int main(int argc,char **argv)
 {
     if(argc>1)return 0;
-    long pid=syscall(__NR_getpid);
+    long pid=syscall(__NR_getpid),tid=syscall(__NR_gettid);
     unsigned enter_id=trace_id("sys_enter"),exit_id=trace_id("sys_exit");
     int imap=make_map(),omap=make_map(),iprog=program(imap,1),oprog=program(omap,0);
     int in=perf(enter_id,0,-1,0),out=perf(exit_id,0,-1,PERF_FLAG_FD_CLOEXEC);
@@ -330,12 +331,15 @@ int main(int argc,char **argv)
     enable(in);enable(out);
     for(int i=0;i<64;i++)CHECK(syscall(__NR_getpgid,0)>=0);
     for(int i=0;i<7;i++)CHECK(syscall(__NR_getpid,123,456)==pid);
+    CHECK(syscall(__NR_gettid,789,456)==tid);
     CHECK(syscall(1000,123,456)==-1 && errno==ENOSYS);
     disable(in);disable(out);
     struct record a=get(imap,__NR_getpgid),b=get(omap,__NR_getpgid);
     CHECK(a.count==64 && a.first==0 && b.count==64 && b.first>=0);
     a=get(imap,__NR_getpid);b=get(omap,__NR_getpid);
     CHECK(a.count==7 && a.first==123 && a.second==456 && b.count==7 && b.first==pid);
+    a=get(imap,__NR_gettid);b=get(omap,__NR_gettid);
+    CHECK(a.count==1 && a.first==789 && a.second==456 && b.count==1 && b.first==tid);
     a=get(imap,1000);b=get(omap,1000);CHECK(a.count==1 && a.first==123 && a.second==456);
     CHECK(b.count==1 && b.first==-ENOSYS);
     CHECK(syscall(__NR_getpgid,0)>=0);CHECK(get(imap,__NR_getpgid).count==65);

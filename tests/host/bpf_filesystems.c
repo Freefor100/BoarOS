@@ -6,6 +6,7 @@
 #include <kernel/block.h>
 #include <string.h>
 #include "pseudo_fs_fixture.h"
+#include "sysfs_net_fixture.h"
 #include "../../kernel/bpf/private.h"
 #include <kernel/trace_events.h>
 int kernel_bpf_initialize(struct kernel_heap *h){assert(h==&heap);return 0;}
@@ -167,6 +168,12 @@ static void metadata(void)
         assert(!ops(m)->snapshot(f.private_data,&heap,NULL,NULL,&data,&n));
         assert(n==2 && !memcmp(data,"0\n",n));
         kernel_heap_release(&heap,data);
+        if (i == 0) {
+            uint64_t offset = 0;
+            char setting[] = "bad\n";
+            assert(ops(m)->control(f.private_data, NULL, 1, &offset, setting, 4, &n) == -KERNEL_EINVAL);
+            assert(!offset && !n);
+        }
         close_file(&f);
     }
     assert(!ops(m)->unmount(m));

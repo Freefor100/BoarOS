@@ -1,0 +1,6 @@
+perf-breakpoint.sysfs-event-type
+perf-breakpoint.count-execution-and-controls
+perf-breakpoint.watch-read-write-and-sample-address
+perf-breakpoint.thread-isolation-migration-and-exit
+perf-breakpoint.share-slots-with-ptrace-and-release
+perf-breakpoint.rearm-ptrace-after-transparent-step

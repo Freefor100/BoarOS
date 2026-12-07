@@ -33,11 +33,13 @@ struct kernel_network_igb_zc_ops {
      * callbacks may run under protocol ownership and must not block. */
     int (*take)(void *, struct kernel_network_igb_zc_buffer *);
     void (*put)(void *, void *);
+    /* Each index names a distinct pinned frame until detach completes. */
+    uint64_t (*dma_frame)(void *, unsigned index);
     void (*set_attached)(void *, int attached);
 };
 
 int kernel_network_igb_zc_attach(uint32_t ifindex, unsigned queue,
-    const struct kernel_network_igb_zc_ops *, void *provider);
+    const struct kernel_network_igb_zc_ops *, void *provider, unsigned frames);
 int kernel_network_igb_zc_detach(uint32_t ifindex, void *provider);
 void kernel_network_igb_zc_kick(uint32_t ifindex, void *provider);
 /* Caller holds a pbuf reference. Offset is relative to the provider’s DMA

@@ -1,6 +1,6 @@
 # VirtIO 网卡与以太网数据路径
 
-BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/net.c`）与以太网协议适配层（`net/ethernet.c`）组成。下层依托[共用 VirtIO 框架](virtio-framework.md)在 RISC-V MMIO 与 LoongArch PCI 上实现统一硬件抽象，提供**接收缓冲区零拷贝借用**、**发送间接描述符零拷贝散列-聚集**、**发送合批通知**与**类 NAPI 中断抑制轮询**；上层则通过独立的可汇合内核工作线程将以太网帧接入多核 `lwIP` 协议栈（见[多核网络协议栈与套接字](kernel-network.md)）。
+BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/net.c`）与以太网协议适配层（`net/ethernet.c`）组成。下层依托[共用 VirtIO 框架](virtio-framework.md)在 RISC-V MMIO、LoongArch PCI 与 AArch64 MMIO/PCI（支持 GICv3 ITS 扩展消息信号中断与 SMMUv3 DMA 隔离）上实现统一硬件抽象，提供**接收缓冲区零拷贝借用**、**发送间接描述符零拷贝散列-聚集**、**发送合批通知**与**类 NAPI 中断抑制轮询**；上层则通过独立的可汇合内核工作线程将以太网帧接入多核 `lwIP` 协议栈（见[多核网络协议栈与套接字](kernel-network.md)）。
 
 ---
 
@@ -9,7 +9,7 @@ BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/n
 | 源码路径 | 核心职责 |
 | :--- | :--- |
 | `drivers/virtio/net.c`、`include/kernel/virtio_net.h` | VirtIO 网卡驱动核心，管理收发分裂队列、缓冲池、接收借用、间接描述符发送、合批和 5 秒发送看门狗 |
-| `arch/riscv/virtio_mmio_net.c`、`drivers/virtio/pci_net.c` | 平台薄适配层：按设备 ID `1` 发现并绑定 RISC-V MMIO/PLIC 或 LoongArch Modern PCI |
+| `arch/riscv/virtio_mmio_net.c`、`platform/aarch64_virtio.c`、`drivers/virtio/pci_net.c` | 平台薄适配层：按设备 ID `1` 发现并绑定 RISC-V/AArch64 MMIO 或 LoongArch/AArch64 Modern PCI（AArch64 启用 SMMUv3 时仅授权队列与驱动自有收发缓冲页） |
 | `net/ethernet.c`、`include/kernel/network.h` | 以太网 `netif` 注册、自定义 `pbuf` 零拷贝接收包装、UDP 预算接纳、工作线程有界轮询与无网卡定时器工作线程 |
 
 ### 队列与 DMA 缓冲池规格
@@ -97,7 +97,7 @@ flowchart TD
 默认网卡接口 `eth0` 的静态 IPv4 地址由构建参数 `BOAROS_NET_IPV4` / `BOAROS_NET_NETMASK`（默认 `10.77.0.2/24`）生成，MTU 固定上限 `1500`（回环接口 `lo` 范围 `68..65536`，协议栈内部 MTU `0` 对外映射为 `65536`），同时自动按 MAC 派生 IPv6 链路本地地址并执行重复地址检测（DAD）。
 
 用户态接口控制如下：
-- **查询接口**：`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME`、`SIOCGIFCONF`（64 位下 `ifreq` 为 40 字节、`ifconf` 为 16 字节），以及只读 `NETLINK_ROUTE` 查询（见[只读 rtnetlink 路由接口](../network-rtnetlink.md)）。
+- **查询接口**：`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME`、`SIOCGIFCONF`（64 位下 `ifreq` 为 40 字节、`ifconf` 为 16 字节），以及 `NETLINK_ROUTE` 查询与运行时管理接口（见[rtnetlink 网络接口与路由管理](network-rtnetlink.md)）。
 - **修改接口与路由**：`SIOCSIFFLAGS`（UP/DOWN）、`SIOCSIFADDR`、`SIOCSIFNETMASK`、`SIOCSIFMTU`、`SIOCADDRT`/`SIOCDELRT`（管理一条带网关的 IPv4 默认路由，导出至 `/proc/net/route`），修改操作均要求 `CAP_NET_ADMIN` 权能。
 
 ---

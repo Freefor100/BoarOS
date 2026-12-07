@@ -46,7 +46,7 @@ void abi_timestamp_cases(void)
     long map = CALL(222, 0, 2 * ABI_PAGE_SIZE, 3, 0x22, -1, 0);
     abi_require(map >= 0 && SC3(226, map + ABI_PAGE_SIZE, ABI_PAGE_SIZE, 0) == 0);
     *(char *)(map + ABI_PAGE_SIZE - 1) = 'P';
-    parent_fd = abi_open("/", 65536);
+    parent_fd = abi_open("/", ABI_O_DIRECTORY);
     abi_require(parent_fd >= 0);
     before(-1);
     fd = abi_open("/timestamp-file", 2 | 64 | 128);

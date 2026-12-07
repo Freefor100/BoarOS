@@ -84,6 +84,54 @@ static int align_up(uint64_t value, uint64_t page_size, uint64_t *result)
     return 1;
 }
 
+enum kernel_elf64_source_status kernel_elf64_source_gnu_property_u32(
+    const struct kernel_elf64_source *source, uint32_t type, uint32_t *value)
+{
+    enum { NOTE_LIMIT = 1024, GNU_PROPERTY_NOTE = 5 };
+    if (!source_valid(source) || source->state != SOURCE_LIVE || !value)
+        return KERNEL_ELF64_SOURCE_STATUS_INVALID_ARGUMENT;
+    *value = 0;
+    const struct kernel_elf64_program_header *property = NULL;
+    for (uint16_t i = 0; i < source->program_header_count; ++i)
+        if (source->program_headers[i].type == KERNEL_ELF64_PROGRAM_GNU_PROPERTY)
+            property = &source->program_headers[i];
+    if (!property) return KERNEL_ELF64_SOURCE_STATUS_OK;
+    if (property->file_size > NOTE_LIMIT) return KERNEL_ELF64_SOURCE_STATUS_MALFORMED;
+
+    uint32_t note[4]; /* Note header followed by the fixed four-byte GNU name. */
+    uint64_t start = property->offset;
+    uint64_t length = property->file_size;
+    if (start >= source->reader.size) return KERNEL_ELF64_SOURCE_STATUS_IO;
+    if (length > source->reader.size - start) length = source->reader.size - start;
+    if (length < sizeof(note) || kernel_read_source_read_exact(&source->reader, start, note, sizeof(note)))
+        return KERNEL_ELF64_SOURCE_STATUS_IO;
+    if (note[0] != 4 || note[2] != GNU_PROPERTY_NOTE || memcmp(&note[3], "GNU", 4) ||
+        note[1] > length - sizeof(note)) return KERNEL_ELF64_SOURCE_STATUS_MALFORMED;
+
+    uint32_t previous_type = 0;
+    uint64_t cursor = sizeof(note), end = cursor + note[1];
+    int have_previous = 0;
+    while (cursor < end) {
+        uint32_t entry[2]; /* Property type and unpadded data length. */
+        if (end - cursor < sizeof(entry)) return KERNEL_ELF64_SOURCE_STATUS_MALFORMED;
+        if (kernel_read_source_read_exact(&source->reader, start + cursor, entry, sizeof(entry)))
+            return KERNEL_ELF64_SOURCE_STATUS_IO;
+        cursor += sizeof(entry);
+        uint64_t padded = ((uint64_t)entry[1] + 7U) & ~UINT64_C(7);
+        if (padded > end - cursor || (have_previous && entry[0] <= previous_type))
+            return KERNEL_ELF64_SOURCE_STATUS_MALFORMED;
+        if (entry[0] == type) {
+            if (entry[1] != sizeof(*value)) return KERNEL_ELF64_SOURCE_STATUS_MALFORMED;
+            if (kernel_read_source_read_exact(&source->reader, start + cursor, value, sizeof(*value)))
+                return KERNEL_ELF64_SOURCE_STATUS_IO;
+        }
+        cursor += padded;
+        previous_type = entry[0];
+        have_previous = 1;
+    }
+    return KERNEL_ELF64_SOURCE_STATUS_OK;
+}
+
 static int range_overlap(uint64_t left_start,
                          uint64_t left_end,
                          uint64_t right_start,

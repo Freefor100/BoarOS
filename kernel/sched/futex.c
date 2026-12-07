@@ -251,6 +251,7 @@ static inline int futex_up_bucket_idle(unsigned slot)
 
 static int futex_numa_node(struct kernel_mm *mm, uint64_t address)
 {
+    address = kernel_user_access_address(address);
     if (address & 7U) return -KERNEL_EINVAL;
     if (kernel_user_range_check(address, 2 * sizeof(uint32_t))) return -KERNEL_EFAULT;
 

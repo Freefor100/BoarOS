@@ -150,10 +150,12 @@ static inline void install_guard(struct kernel_rwlock *lock,
     owner->locks = guard;
 }
 
-static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only)
+static inline __attribute__((always_inline)) int acquire_with_metadata(
+    struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only,
+    struct kernel_raw_guard *retained)
 {
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
-    uintptr_t local_irq = arch_interrupt_save();
+    uintptr_t local_irq = retained ? 0 : arch_interrupt_save();
     kernel_assert_can_block_local();
 #else
     kernel_assert_can_block();
@@ -170,13 +172,15 @@ static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, 
     }
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     /* No other CPU can touch metadata, and the immediate grant cannot sleep. */
-    int available = !kernel_rwlock_busy_locked(lock, write);
-    if (available) {
-        grant_available(lock, owner, write);
-        install_guard(lock, guard, owner, write);
+    if (!retained) {
+        int available = !kernel_rwlock_busy_locked(lock, write);
+        if (available) {
+            grant_available(lock, owner, write);
+            install_guard(lock, guard, owner, write);
+        }
+        arch_interrupt_restore(local_irq);
+        if (available || try_only) return available;
     }
-    arch_interrupt_restore(local_irq);
-    if (available || try_only) return available;
 #endif
 #if BOAROS_COST_DIAGNOSTICS
     unsigned rank = kernel_cost_rank(lock->rank);
@@ -184,25 +188,26 @@ static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, 
     uint64_t wait_start = kernel_cost_clock();
     kernel_cost_add(metric,1);
 #endif
-    struct kernel_raw_guard metadata = {0};
-    kernel_raw_lock_acquire(&lock->metadata, &metadata);
+    struct kernel_raw_guard local_metadata = {0};
+    struct kernel_raw_guard *metadata = retained ? retained : &local_metadata;
+    kernel_raw_lock_acquire(&lock->metadata, metadata);
     int busy = kernel_rwlock_busy_locked(lock, write);
     if (try_only && busy) {
-        kernel_raw_lock_release(&metadata);
+        kernel_raw_lock_release(metadata);
         return 0;
     }
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t grant_ticks;
 #endif
-    uintptr_t irq=metadata.interrupts;
+    uintptr_t irq=metadata->interrupts;
     if (busy) {
         /* Only the queued path keeps IRQ disabled between metadata scopes.
          * The uncontended path reuses the raw guard's one IRQ transition. */
-        metadata.interrupts=irq & ~ARCH_INTERRUPT_ENABLE_MASK;
+        metadata->interrupts=irq & ~ARCH_INTERRUPT_ENABLE_MASK;
 #if BOAROS_COST_DIAGNOSTICS
-        grant_ticks = acquire_waiter(lock, owner, write, &metadata, irq, rank, metric);
+        grant_ticks = acquire_waiter(lock, owner, write, metadata, irq, rank, metric);
 #else
-        (void)acquire_waiter(lock, owner, write, &metadata, irq);
+        (void)acquire_waiter(lock, owner, write, metadata, irq);
 #endif
     } else {
         grant_available(lock, owner, write);
@@ -213,7 +218,11 @@ static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, 
     /* The raw unlock may enable IRQ/preemption: publish the actual owner
      * chain first, not in a second surrounding IRQ-disabled region. */
     install_guard(lock, guard, owner, write);
-    kernel_raw_lock_release(&metadata);
+    if (retained) {
+        metadata->interrupts = irq;
+        return 1;
+    }
+    kernel_raw_lock_release(metadata);
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t cost_irq=kernel_cost_lock();
     struct kernel_cost_task *task = kernel_cost_current();
@@ -227,6 +236,15 @@ static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, 
     if (busy) arch_interrupt_restore(irq);
     return 1;
 }
+static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only)
+{ return acquire_with_metadata(lock, guard, write, try_only, NULL); }
+#if !BOAROS_COST_DIAGNOSTICS
+void kernel_mutex_lock_metadata(struct kernel_mutex *mutex, struct kernel_lock_guard *guard,
+    struct kernel_raw_guard *metadata)
+{
+    (void)acquire_with_metadata(&mutex->lock, guard, 1, 0, metadata);
+}
+#endif
 int kernel_rwlock_try_read(struct kernel_rwlock *lock, struct kernel_lock_guard *guard)
 { return acquire(lock, guard, 0, 1); }
 int kernel_rwlock_try_write(struct kernel_rwlock *lock, struct kernel_lock_guard *guard)
@@ -263,12 +281,31 @@ static inline void drop_grant(struct kernel_rwlock *lock,
     *guard = (struct kernel_lock_guard){0};
 }
 
-/* RV/LA 函数体不足 1 KiB；入口对齐避免频繁释放时跨代码页拆分短指令序列。 */
-__attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard *guard)
+static inline struct kernel_io_context *release_owner(const struct kernel_lock_guard *guard)
 {
     struct kernel_io_context *owner = kernel_io_context_current();
     if (!guard || !guard->lock || guard->owner != owner || owner->locks != guard)
         __builtin_trap();
+    return owner;
+}
+
+#if !BOAROS_COST_DIAGNOSTICS
+int kernel_mutex_try_release_metadata(struct kernel_lock_guard *guard,
+    const struct kernel_raw_guard *metadata)
+{
+    struct kernel_io_context *owner = release_owner(guard);
+    struct kernel_rwlock *lock = guard->lock;
+    if (!guard->write || metadata->lock != &lock->metadata) __builtin_trap();
+    if (lock->pending_head) return 0;
+    drop_grant(lock, guard, owner);
+    return 1;
+}
+#endif
+
+/* RV/LA 函数体不足 1 KiB；入口对齐避免频繁释放时跨代码页拆分短指令序列。 */
+__attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard *guard)
+{
+    struct kernel_io_context *owner = release_owner(guard);
     struct kernel_rwlock *lock = guard->lock;
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     uintptr_t local_irq = arch_interrupt_save();

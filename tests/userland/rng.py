@@ -152,6 +152,7 @@ def run(args,profile,platform,memory,transport,mode):
             'stop_request_confirmed':stop_confirmed,
             'root_owner_checked':platform=='BoarOS'},indent=2)+'\n')
         scope='ELF/exit and root mount lifecycle' if platform=='Linux' else 'ELF/exit and page/heap/stack/device owners'
+        if profile.name=='aarch64':scope='ELF/exit and root/device teardown'
         good=True;print(f'RNG {profile.name}/{platform}/{memory}/{transport} mode={mode}: {scope} PASS',flush=True)
     finally:
         if guest and guest.poll() is None:guest.kill();guest.wait()

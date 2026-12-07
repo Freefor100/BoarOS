@@ -9,8 +9,8 @@
 | 源码路径 | 核心职责 |
 | :--- | :--- |
 | `fs/fat32.c` | FAT32 完整 VFS 后端实现：BIOS 参数块（BPB）与 FSInfo 解析、簇链管理、VFAT 长短文件名编解码、目录项维护、直接 I/O、刷盘与重挂载 |
-| `fs/vfs_*.c` | 通用 VFS 路径解析、目录项缓存、页缓存写回调度与挂载重配置状态机（详见 [VFS 与 ext4](vfs-ext4.md)） |
-| `drivers/block/` | 块设备认领（claim）、主引导记录（MBR）分区偏移换算与物理扇区读改写（详见 [VirtIO 块设备](riscv-virtio-block.md)） |
+| `fs/vfs.c`、`fs/page_cache.c`、`fs/mount_context.c` | 通用 VFS 路径解析、目录项缓存、页缓存写回调度与挂载重配置状态机（详见[VFS 与 ext4](vfs-ext4.md)） |
+| `kernel/block.c`、`fs/block_file.c` | 块设备认领（claim）、主引导记录（MBR）分区偏移换算与物理扇区读改写（详见[VirtIO 块设备](virtio-block.md)） |
 
 - **挂载入口**：传统 `mount()` 和 `fsopen("vfat")` 均可使用真实块设备节点。挂载期间排他认领整盘或所选分区。两种入口均接受 `uid`、`gid`、`umask`、`fmask` 和 `dmask`。前两项选择文件和目录的属主与属组。后三项使用八进制，`umask` 同时设置两个掩码，`fmask` 和 `dmask` 分别设置普通文件和目录掩码。挂载信息显示实际生效的配置。
 - **并发与锁层级**：命名空间拓扑由 VFS 的 `namespace_lock`（rank 20）保护，文件系统内部元数据（FAT 表、目录项、簇分配与两棵索引红黑树）由每实例独占互斥锁 `m->metadata`（rank 40）保护。

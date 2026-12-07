@@ -16,7 +16,7 @@ static void owner_record(const char *prefix, const char *name, long result,
 static void owner_files(const char *directory, const char *prefix)
 {
     abi_require(SC3(34,-100,directory,0700)==0);
-    long dir=abi_open(directory,0200000),fd=SC4(56,dir,"file",0100|2,0600);
+    long dir=abi_open(directory,ABI_O_DIRECTORY),fd=SC4(56,dir,"file",0100|2,0600);
     abi_require(dir>=0 && fd>=0 && SC2(52,fd,06755)==0);
     struct abi_stat before,after;
     abi_require(SC2(80,fd,&before)==0);
@@ -54,7 +54,7 @@ static void owner_files(const char *directory, const char *prefix)
     other=SC4(56,dir,"inherit",0100|2,0600);abi_require(other>=0);
     owner_record(prefix,"inherit-file",0,other,0);
     abi_require(SC1(57,other)==0 && SC3(34,dir,"inherit-dir",0700)==0);
-    other=SC4(56,dir,"inherit-dir",0200000,0);abi_require(other>=0);
+    other=SC4(56,dir,"inherit-dir",ABI_O_DIRECTORY,0);abi_require(other>=0);
     owner_record(prefix,"inherit-directory",0,other,0);
     abi_require(SC1(57,other)==0 && SC3(35,dir,"inherit",0)==0 && SC3(35,dir,"inherit-dir",0x200)==0);
     abi_require(SC3(35,dir,"sym",0)==0 && SC3(35,dir,"hard",0)==0 && SC3(35,dir,"file",0)==0);
@@ -71,7 +71,7 @@ void abi_ownership_cases(void)
     owner_files("/owner-tmp/dir","owner.tmpfs.");
     abi_require(SC2(39,"/owner-tmp",0)==0);
     abi_require(SC5(40,"tmpfs","/owner-tmp","tmpfs",1,0)==0);
-    long fd=abi_open("/owner-tmp",0200000);abi_require(fd>=0);
+    long fd=abi_open("/owner-tmp",ABI_O_DIRECTORY);abi_require(fd>=0);
     owner_record("owner.","readonly",SC3(55,fd,-1,-1),fd,0);
     long closed=SC1(57,fd),unmounted=SC2(39,"/owner-tmp",0);
     abi_record("owner.readonly-close",closed,-1,-1,0,0,0);

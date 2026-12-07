@@ -28,10 +28,17 @@ struct usage {
     long minflt,majflt,nswap,inblock,oublock,msgsnd,msgrcv,nsignals,nvcsw,nivcsw;
 };
 static long get_usage(int who,struct usage *r) {return SC2(165,who,r);}
+static void touch_nonadjacent_pages(long map, unsigned count)
+{
+    /* Sequential accesses can populate neighboring pages without a fault. */
+    for (unsigned parity = 0; parity < 2; ++parity)
+        for (unsigned page = parity; page < count; page += 2)
+            *(volatile unsigned char *)(map + page * ABI_PAGE_SIZE) = 17;
+}
 static void fault_pages(unsigned count)
 {
     long map=SC6(222,0,count*ABI_PAGE_SIZE,3,0x22,-1,0);abi_require(map>0);
-    for(unsigned i=0;i<count;i++)*(volatile unsigned char *)(map+i*ABI_PAGE_SIZE)=17;
+    touch_nonadjacent_pages(map, count);
     abi_require(!SC2(215,map,count*ABI_PAGE_SIZE));
 }
 extern long abi_clone_entry(long,void *,int *,void (*)(void *),void *);
@@ -72,7 +79,7 @@ static void functional_usage(void)
     abi_record("usage.sleep-excludes-cpu",cpu>=0 && (unsigned long)cpu*1000UL<elapsed/2,-1,-1,0,0,0);
     long map=SC6(222,0,64*ABI_PAGE_SIZE,3,0x22,-1,0);abi_require(map>0);
     abi_require(!get_usage(0,&before));
-    for(unsigned i=0;i<64;i++)*(volatile unsigned char *)(map+i*ABI_PAGE_SIZE)=17;
+    touch_nonadjacent_pages(map, 64);
     abi_require(!get_usage(0,&after));
     abi_record("usage.minor-faults",after.minflt-before.minflt>=64,-1,-1,0,0,0);
     abi_record("usage.rss-page-units",after.maxrss>=64*(ABI_PAGE_SIZE/1024),-1,-1,0,0,0);

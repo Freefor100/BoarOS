@@ -1,0 +1,5 @@
+remote-cow.base
+remote-cow.base-stopped
+remote-cow.huge
+remote-cow.huge-stopped
+remote-cow.protect-range

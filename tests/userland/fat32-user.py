@@ -12,7 +12,7 @@ import struct
 import subprocess
 import zlib
 
-from arch_profiles import PROFILES
+from arch_profiles import PROFILES, aarch64_pci_root_success
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/loongarch'))
@@ -36,7 +36,7 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arch', choices=PROFILES, default='riscv')
+    parser.add_argument('--arch', choices=(*PROFILES, 'aarch64'), default='riscv')
     parser.add_argument('--program', type=Path, required=True)
     parser.add_argument('--kernel', type=Path)
     parser.add_argument('--qemu')
@@ -45,11 +45,11 @@ def main():
     parser.add_argument('--prepare-only', action='store_true', help='save preboot images for matched kernel comparisons')
     parser.add_argument('--cpus', type=int, choices=(1, 2, 4), default=1)
     args = parser.parse_args()
-    profile = PROFILES[args.arch]
-    kernel = (args.kernel or ROOT / profile.kernel).resolve()
+    profile = PROFILES.get(args.arch)
+    kernel = (args.kernel or ROOT / (profile.kernel if profile else 'build/aarch64/Image')).resolve()
     program = args.program.resolve()
     qemu = shutil.which(args.qemu or ('qemu-system-loongarch64' if args.arch == 'loongarch'
-                                     else profile.qemu))
+                                     else profile.qemu if profile else 'qemu-system-aarch64'))
     if not qemu:
         parser.error('QEMU executable not found')
     output = (args.output or ROOT / ('build/fat32-user-' + args.arch)).resolve()
@@ -100,12 +100,18 @@ def main():
     command = [qemu]
     if args.arch == 'riscv':
         command += ['-machine', 'virt', '-bios', 'default']
+    elif args.arch == 'aarch64':
+        machine = 'virt,gic-version=2' + (',virtualization=on' if args.cpus > 1 else '')
+        command += ['-machine', machine, '-cpu', 'cortex-a57', '-global', 'virtio-mmio.force-legacy=off']
     command += ['-kernel', str(kernel), '-m', '1G', '-smp', str(args.cpus), '-nographic', '-no-reboot',
                 '-net', 'none']
     for index, image in enumerate((root, disk)):
-        command += ['-drive', f'file={image},if=none,format=raw,id=x{index}', '-device',
-                    (f'virtio-blk-device,drive=x{index},bus=virtio-mmio-bus.{index}'
-                     if args.arch == 'riscv' else f'virtio-blk-pci,drive=x{index}')]
+        if args.arch == 'riscv' or (args.arch == 'aarch64' and index == 0 and args.cpus == 1):
+            device = f'virtio-blk-device,drive=x{index},bus=virtio-mmio-bus.{index}'
+        else:
+            device = f'virtio-blk-pci,drive=x{index}'
+            if args.arch == 'aarch64': device += f',addr={1 + 4 * index},disable-legacy=on'
+        command += ['-drive', f'file={image},if=none,format=raw,id=x{index}', '-device', device]
     identity = {'arch': args.arch, 'kernel': str(kernel), 'kernel_sha256': digest(kernel),
                 'program': str(program), 'program_sha256': digest(program),
                 'qemu': qemu, 'qemu_sha256': digest(qemu),
@@ -125,10 +131,12 @@ def main():
     (output / 'serial.log').write_text(text)
     identity['qemu_returncode'] = code
     marker = 'BoarOS: FAT32 user syscall checks ok'
-    identity['guest_passed'] = (code == 0 and marker in text.splitlines() and
-                              profile.root_success(text, 0) and
-                              re.search(r'heap-live=(?:0x0|0)(?:[;\s]|$)', text) is not None and
-                              'fat32 failure' not in text)
+    if profile:
+        root_released = profile.root_success(text, 0) and re.search(r'heap-live=(?:0x0|0)(?:[;\s]|$)', text)
+    else:
+        root_released = aarch64_pci_root_success(text, args.cpus)
+    identity['guest_passed'] = bool(code == 0 and marker in text.splitlines() and root_released and
+                                    'fat32 failure' not in text)
     identity_path.write_text(json.dumps(identity, indent=2) + '\n')
     if not identity['guest_passed']:
         sys.stdout.write(text)
@@ -144,7 +152,7 @@ def main():
     execute(['fsck.fat', '-vn', partition], output / 'fat.fsck.log')
     identity['root_fsck_passed'] = identity['fat_fsck_passed'] = True
     identity_path.write_text(json.dumps(identity, indent=2) + '\n')
-    print(f'PASS FAT32 {args.arch}: user syscalls, PID 1/heap release, ext4 and FAT fsck; {output}')
+    print(f'PASS FAT32 {args.arch}: user syscalls, PID 1 and root cleanup, ext4 and FAT fsck; {output}')
 
 
 if __name__ == '__main__':

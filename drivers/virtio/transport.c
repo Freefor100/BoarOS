@@ -1,6 +1,8 @@
 #include <kernel/virtio_transport.h>
 #include <arch/bus.h>
 
+#define VIRTIO_F_ACCESS_PLATFORM (UINT64_C(1) << 33)
+
 static int valid(const struct virtio_transport *t)
 { return t && t->context && t->ops.read && t->ops.write && (t->version==1 || t->version==2); }
 enum virtio_status virtio_transport_reset(struct virtio_transport *t)
@@ -27,6 +29,10 @@ enum virtio_status virtio_transport_begin(struct virtio_transport *t,uint64_t wa
         t->ops.write(t->context,VIRTIO_REG_DEVICE_FEATURES_SEL,1);
         offered|=(uint64_t)t->ops.read(t->context,VIRTIO_REG_DEVICE_FEATURES)<<32;
         wanted|=UINT64_C(1)<<32;required|=UINT64_C(1)<<32;
+        if (t->access_platform) {
+            wanted |= VIRTIO_F_ACCESS_PLATFORM;
+            required |= VIRTIO_F_ACCESS_PLATFORM;
+        }
     }
     if(required&~offered)return VIRTIO_UNSUPPORTED;
     uint64_t features=offered&wanted;

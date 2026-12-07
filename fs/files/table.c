@@ -31,7 +31,6 @@
 #define LINUX_O_APPEND UINT64_C(00002000)
 #define LINUX_O_ACCMODE UINT64_C(00000003)
 #define LINUX_O_NONBLOCK UINT64_C(00004000)
-#define LINUX_O_LARGEFILE UINT64_C(00100000)
 #define LINUX_O_CLOEXEC UINT64_C(02000000)
 
 static int namespace_ioctl(struct kernel_files *files,struct kernel_namespace *ns,
@@ -176,7 +175,7 @@ int kernel_files_is_shared(const struct kernel_files *files)
 {
     if (!kernel_files_is_live(files)) __builtin_trap();
     KERNEL_FILES_SCOPE(guard, files);
-    return files->record->references > 1;
+    return __atomic_load_n(&files->record->references, __ATOMIC_RELAXED) > 1;
 }
 static struct kernel_open_file_description *lookup_locked(
     const struct kernel_files *files, int64_t fd)
@@ -284,7 +283,7 @@ static enum kernel_files_status create_files(
                    ? KERNEL_FILES_STATUS_NO_MEMORY
                    : KERNEL_FILES_STATUS_STATE;
     }
-    record->references = 1U;
+    __atomic_store_n(&record->references, 1U, __ATOMIC_RELAXED);
     kernel_raw_lock_init(&record->metadata_lock, KERNEL_RAW_RANK_OBJECT);
     heap_status = kernel_heap_allocate_zeroed(heap,
                                               capacity,
@@ -388,9 +387,10 @@ enum kernel_files_status kernel_files_acquire(
         return KERNEL_FILES_STATUS_STATE;
     }
     KERNEL_FILES_SCOPE(guard, source);
-    if (!source->record->references || source->record->references == UINT32_MAX)
+    uint32_t references = __atomic_load_n(&source->record->references, __ATOMIC_RELAXED);
+    if (!references || references == UINT32_MAX)
         return KERNEL_FILES_STATUS_STATE;
-    source->record->references++;
+    __atomic_store_n(&source->record->references, references + 1U, __ATOMIC_RELAXED);
     destination->heap = source->heap;
     destination->record = source->record;
     destination->nofile_limit = source->nofile_limit;
@@ -1581,15 +1581,19 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
     {
         KERNEL_FILES_SCOPE(guard, files);
         struct kernel_files_record *record=files->record;
+        uint32_t references = __atomic_load_n(&record->references, __ATOMIC_RELAXED);
         if (files->state==KERNEL_FILES_LIVE) {
-            if (!record->references || record->retired) __builtin_trap();
-            if (--record->references) {
+            if (!references || record->retired) __builtin_trap();
+            /* A sole owner may read its slots without the table lock. Publish
+             * the departing owner's earlier slot changes before that lookup. */
+            __atomic_store_n(&record->references, references - 1U, __ATOMIC_RELEASE);
+            if (references > 1U) {
                 finish_files(files, KERNEL_FILES_RELEASED);
                 return KERNEL_FILES_STATUS_OK;
             }
             record->retired=1;
             files->state=KERNEL_FILES_CLEANUP;
-        } else if (record->references || !record->retired) __builtin_trap();
+        } else if (references || !record->retired) __builtin_trap();
     }
     if (change_fd_range(files, 0, UINT32_MAX, FD_RANGE_CLOSE, closing))
         __builtin_trap();

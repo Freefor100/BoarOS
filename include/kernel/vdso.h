@@ -113,7 +113,7 @@ struct kernel_vdso_time_data {
     struct kernel_clock_epoch epoch;
 };
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 #define KERNEL_HAS_VDSO_ELF 1
 struct physical_page_allocator;
 /* One backing-owner reference per MM, independent of its mapped PTE. */

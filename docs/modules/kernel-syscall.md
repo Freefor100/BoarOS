@@ -1,6 +1,6 @@
 # Linux 系统调用统一分派与通用系统接口
 
-系统调用是用户空间程序向操作系统内核请求服务的受控入口。RISC-V 64 的 `ECALL` 使用 `a7` 传递调用号、`a0..a5` 传递参数，LoongArch 64 的 `SYSCALL` 使用 `$a7`（`regs[11]`）传递调用号。两种架构的陷入入口将通用请求封装为 `struct kernel_syscall_request`，交给 `kernel/syscall/` 的共享分派器处理。RISC-V 的 `getpid` 可在陷入入口完成身份查询和返回。RISC-V 接入 **286 个**、LoongArch 接入 **282 个**编号，包括旧号 `renameat(38)`。参数、支持范围和参考 Linux 编号见[系统调用覆盖与语义索引](../syscalls.md)。
+系统调用是用户空间程序向内核请求服务的受控入口。RISC-V 64 的 `ECALL` 和 LoongArch 64 的 `SYSCALL` 通过 `a7` 与 `$a7` 传递调用号。AArch64 的 `SVC` 通过 `x8` 传递调用号。各架构按本机寄存器布局读取参数，使用 `struct kernel_syscall_request` 调用共用分派器。已接入编号及支持范围见[系统调用覆盖与语义索引](../syscalls.md)。
 
 ---
 
@@ -10,11 +10,11 @@
 | :--- | :--- |
 | `include/kernel/syscall.h`、`kernel/syscall/dispatch.c` | 公共请求/结果契约、高频标量快路径（172～178）与全表主分派器 `dispatch_operation()` |
 | `kernel/syscall/{file,mount,memory,process,sched,signal,time,socket,credentials,capability}.c` | 按子系统划分的 Linux ABI 参数导入、校验与业务转发 |
-| `kernel/syscall/io_uring.c`、`kernel/syscall/io_uring_files.c` | 共享提交与完成环、资源登记及请求分派（`io_uring_setup`、`io_uring_enter`、`io_uring_register`） |
+| `kernel/syscall/io_uring.c`、`io_uring_files.c`、`io_uring_zcrx.c` | 共享提交与完成环、资源登记、请求分派及网卡零拷贝接收（`io_uring_setup`、`io_uring_enter`、`io_uring_register`） |
 | `kernel/syscall/aio.c` | 原生 Linux 异步输入输出（Asynchronous I/O，AIO：`io_setup` 至 `io_pgetevents`） |
 | `kernel/syscall/membarrier.c` | 跨核内存屏障同步（`membarrier(283)`） |
 | `kernel/syscall/rseq.c` | 可重启序列（Restartable Sequences，rseq）登记、提交区间检查及用户态返回处理（`rseq(293)`） |
-| `kernel/syscall/process_vm.c`、`kernel/seccomp.c` | 跨进程向量内存读写（`process_vm_readv/writev`）与 `seccomp` 系统调用过滤 |
+| `kernel/syscall/process_vm.c`、`kernel/syscall/keys.c`、`kernel/seccomp.c`、`kernel/seccomp_notify.c` | 跨进程向量内存读写、内核密钥环（`add_key`/`request_key`/`keyctl`）及 `seccomp` 过滤与用户态通知 |
 | `arch/riscv/hwprobe.c` | RISC-V 硬件能力探测（`riscv_hwprobe(258)`） |
 
 ### 一次系统调用的完整生命周期
@@ -34,10 +34,11 @@ flowchart LR
 ```
 
 - **高频标量快路径（编号 172～178）**：`getpid`、`getppid`、`gettid`、`getuid`、`geteuid`、`getgid`、`getegid` 这 7 个极高频无副作用查询在 `kernel_syscall_dispatch()` 中直接读取当前任务身份或不可变凭据指针返回，跳过大型主分派表路由。
+- **陷入入口的身份查询**。RISC-V 的 `getpid` 可在陷入入口完成。AArch64 和 LoongArch 共用身份查询快路径，只有调用线程无系统调用过滤、无调试跟踪且系统调用追踪停用时，才直接读取当前进程或线程在其进程号命名空间中的编号。条件不满足时由完整分派器处理，允许调试器改写调用号，并继续执行过滤和追踪。AArch64 先完成异常现场处理，包括可伸缩向量及矩阵扩展规定的系统调用现场转换，再选择分派路径。LoongArch 保留返回前的待交付追踪检查。
 - **文件表与地址空间借用**。关闭、定位和同步已有文件描述符时，调用者只借用文件表。关闭操作在文件表锁中确认槽位并直接摘除，随后把取得的文件引用交给锁外清理。查询套接字可读字节数的 `FIONREAD` 与切换非阻塞标志的 `FIONBIO` 一次借用文件表和用户地址空间。创建或复制描述符的入口仍按调用者当前的 `RLIMIT_NOFILE` 准备下一次分配。
 - **线程控制与用户返回**。`prctl` 经过系统调用过滤和入口追踪后直接进入线程控制分派。RISC-V 对当前线程的定时器宽限查询和设置提供简化入口，启用过滤或追踪时使用完整系统调用分派。返回用户空间时，调度器先处理退役资源和需要重新调度的任务，再从待处理位判断是否进入信号交付。同步系统调用持续计入内核执行时间，只有中断处理需要保存并恢复前一记账状态。
 - **架构解耦的动作返回机制（`enum kernel_syscall_action`）**：分派器不直接操作底层寄存器帧，而是返回明确的动作码指导架构陷入层完成收尾——包括 `RETURN`（普通写回返回值）、`RETURN_FINAL`、`EXIT` / `EXIT_GROUP`（终止线程或进程组）、`EXEC`（装载新地址空间且不推进旧程序计数器）、`CLONE` / `CLONE3`（传递完整寄存器快照构造子任务）、`WAIT4` / `WAITID`、`YIELD` 与 `SIGNAL_RETURN`。
-- **双架构共用 282 个系统调用编号**。RISC-V 另提供 `163`（`getrlimit`）、`164`（`setrlimit`）、`258`（`riscv_hwprobe`）和 `259`（`riscv_flush_icache`）。LoongArch 通过 `prlimit64` 查询和修改资源限额。
+- **三架构系统调用编号覆盖**：RISC-V 64、LoongArch 64 与 AArch64 共用 **285 个**系统调用编号。RISC-V 64 另提供 `163`（`getrlimit`）、`164`（`setrlimit`）、`258`（`riscv_hwprobe`）与 `259`（`riscv_flush_icache`），共 **289 个**；AArch64 另提供 `163`（`getrlimit`）、`164`（`setrlimit`）与 `453`（`map_shadow_stack`），共 **288 个**；LoongArch 64 共 **285 个**（通过 `prlimit64` 查询和修改资源限额）。
 
 ---
 
@@ -105,7 +106,7 @@ flowchart LR
 | **虚拟内存** | `brk` / `mmap` / `munmap` / `mprotect` / `mremap` / `mlock*` / `madvise` / `msync` / `mincore` / `process_vm_readv/writev` / `userfaultfd` / `memfd_secret` | [虚拟内存管理](kernel-mm.md) · [原生大页](hugepages.md) |
 | **文件、路径与挂载** | `openat` / `openat2` / `readv` / `writev` / `sendfile` / `splice` / `copy_file_range` / `fallocate` / `io_uring_*` / `statx` / `cachestat` / `fsopen`～`move_mount` / `pivot_root` / `statmount` / `listmount` | [VFS 与 ext4](vfs-ext4.md) · [文件资源与 I/O](kernel-files.md) |
 | **事件、锁与通知** | `epoll_*` / `ppoll` / `pselect6` / `pipe2` / `eventfd2` / `timerfd_*` / `signalfd4` / `inotify_*` / `fanotify_*` / `flock` / `fcntl` | [文件资源与 I/O](kernel-files.md) |
-| **网络与套接字** | `socket` / `socketpair` / `bind` / `listen` / `accept4` / `connect` / `sendmsg` / `sendmmsg` / `recvmmsg` / `setsockopt` | [多核网络协议栈](kernel-network.md) · [rtnetlink](../network-rtnetlink.md) |
+| **网络与套接字** | `socket` / `socketpair` / `bind` / `listen` / `accept4` / `connect` / `sendmsg` / `sendmmsg` / `recvmmsg` / `setsockopt` | [多核网络协议栈](kernel-network.md) · [rtnetlink](network-rtnetlink.md) |
 | **信号、时钟与 IPC** | `rt_sigaction` / `rt_sigprocmask` / `rt_sigreturn` / `sigaltstack` / `clock_gettime` / `clock_nanosleep` / `timer_*` / `adjtimex` / SysV & POSIX IPC | [信号](kernel-signal.md) · [时钟与定时器](kernel-time.md) |
 | **安全、命名空间与观测** | `setuid*` / `capset` / `add_key` / `request_key` / `keyctl` / `acct` / `prctl` / `seccomp` / `unshare` / `setns` / `bpf` / `perf_event_open` / `membarrier` | [进程与凭据](kernel-scheduler.md) · [BPF 过滤与跟踪](kernel-bpf.md) |
 
@@ -117,7 +118,7 @@ flowchart LR
 ### 关键通用语义约定
 
 - **系统调用自动重启（`ERESTART*`）**：阻塞中的系统调用被可捕获信号打断时，返回内部重启码交由陷入层决策——若信号处理函数设置了 `SA_RESTART` 且操作支持透明重试，自动回退程序计数器重新执行或转入 `restart_syscall(128)` 继续等待剩余超时；否则向用户态返回 `-EINTR`。
-- **UTS 命名空间与命名空间 FD**：支持 `CLONE_NEWUTS` 隔离主机名（`sethostname`）与域名（`setdomainname`），并可通过 `/proc/<pid>/ns/{mnt,pid,ipc,uts}` 或 `pidfd` 配合 `setns` 动态加入目标命名空间。
+- **命名空间与命名空间 FD**：支持全部 7 类命名空间（挂载 `mnt`、主机名与域名 `uts`、进程间通信 `ipc`、进程号 `pid`、网络 `net`、用户 `user` 与控制组 `cgroup`），可通过 `/proc/<pid>/ns/{mnt,pid,pid_for_children,ipc,uts,net,user,cgroup}` 或 `pidfd` 配合 `setns` 加入目标命名空间。
 - **`sync_file_range(84)`**：支持按指定页范围异步发起写回（`WRITE`）及等待区间数据落盘（`WAIT_BEFORE` / `WAIT_AFTER`），仅负责数据范围写回而不替代 `fsync` 的元数据与设备 `FLUSH` 屏障。
 
 ### 定向验证入口

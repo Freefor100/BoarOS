@@ -565,7 +565,7 @@ $(LOCK_LIFECYCLE_RV): tests/workloads/locks/lifecycle.c $(MUSL_STAMP)
 	@mkdir -p $(dir $@)
 	$(MUSL_ROOT)/bin/musl-gcc $(MUSL_GCC_FLAGS) -static -O2 -pthread -o $@ $<
 
-$(OFFLINE_C_RV): tests/workloads/toolchain/offline_c.c $(MUSL_STAMP)
+$(OFFLINE_C_RV): tests/workloads/toolchain/offline_c.c tests/workloads/toolchain/offline_poweroff.h $(MUSL_STAMP)
 	@mkdir -p $(dir $@)
 	$(MUSL_ROOT)/bin/musl-gcc $(MUSL_GCC_FLAGS) -static -O2 -o $@ $<
 
@@ -838,7 +838,7 @@ test-record-lock-host:
 
 build/host/nbd-fault: tests/host/nbd_fault.c tests/host/block_fault.c tests/host/block_fault.h kernel/block.c tests/host/block_runtime.c tests/host/block_model/arch/context.h
 	@mkdir -p $(dir $@)
-	cc -std=c11 -Wall -Wextra -Werror -idirafter include tests/host/nbd_fault.c tests/host/block_fault.c kernel/block.c tests/host/block_runtime.c -pthread -Itests/host/block_model -o $@
+	cc -DBOAROS_PAGE_SHIFT=12 -std=c11 -Wall -Wextra -Werror -idirafter include tests/host/nbd_fault.c tests/host/block_fault.c kernel/block.c tests/host/block_runtime.c -pthread -Itests/host/block_model -o $@
 
 .PHONY: test-nbd-host
 test-nbd-host: build/host/nbd-fault
@@ -1065,7 +1065,7 @@ test-fifo-riscv: $(KERNEL_RV)
 	python3 -B tests/riscv/fifo.py --kernel $(KERNEL_RV)
 
 OFFLINE_PROJECT_RV := $(BUILD_DIR)/tests/user/offline-project-rv
-$(OFFLINE_PROJECT_RV): tests/workloads/toolchain/project.c $(MUSL_STAMP)
+$(OFFLINE_PROJECT_RV): tests/workloads/toolchain/project.c tests/workloads/toolchain/offline_poweroff.h $(MUSL_STAMP)
 	@mkdir -p $(dir $@)
 	$(MUSL_ROOT)/bin/musl-gcc $(MUSL_GCC_FLAGS) -static -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -1075,6 +1075,38 @@ test-offline-project-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-offline-c
 
 test-offline-project-tmpfs-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-offline-c-toolchain
 	python3 -B tests/userland/offline-c.py --project lua --kernel $(KERNEL_RV) --program $(OFFLINE_PROJECT_RV) --toolchain-tree build/offline-c/alpine-tree --timeout 900 --tmpfs --performance
+
+NVME_QUEUE_FLAGS := -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1
+NVME_RV_BUILD := build/riscv-user-smp4
+NVME_LA_BUILD := build/loongarch-smp4
+NVME_RV_USER_CC ?= riscv64-linux-gnu-gcc
+
+$(NVME_RV_BUILD)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(NVME_RV_USER_CC) $(NVME_QUEUE_FLAGS) $< -o $@
+
+$(NVME_LA_BUILD)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
+	@mkdir -p $(@D)
+	$(LA_CC) -Wl,-z,max-page-size=16384 $(NVME_QUEUE_FLAGS) $< -o $@
+
+.PHONY: test-nvme-msix-riscv test-nvme-msix-loongarch
+test-nvme-msix-riscv: $(NVME_RV_BUILD)/nvme-queue-probe
+	$(MAKE) SMP_CPUS=4 USER_SMP_BUILD=$(NVME_RV_BUILD) kernel-rv-user-smp
+	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
+	    --cpus 2 --msix --multi-queue --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
+	    --cpus 4 --msix --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch riscv --qemu "$(QEMU_RISCV64)" --kernel $(NVME_RV_BUILD)/kernel-rv \
+	    --cpus 4 --msix --multi-queue --queue-test --uring --program $<
+
+test-nvme-msix-loongarch: $(NVME_LA_BUILD)/nvme-queue-probe
+	$(MAKE) LA_SMP=1 LA_SMP_CPUS=4 LA_BUILD=$(NVME_LA_BUILD) kernel-la
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 2 --msix --multi-queue --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 4 --msix --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 4 --msix --multi-queue --queue-test --uring --program $<
 
 .PHONY: test-uart-host
 test-uart-host:
@@ -1561,6 +1593,7 @@ test-user-smp-composition-riscv: $(COMPOSITION_ELF) $(SQLITE_ROLLBACK_RV) $(SQLI
 	python3 -B tests/smp/composition.py --firmware $(QEMU_RISCV_FIRMWARE) --qemu $(QEMU_RISCV64) --program $(COMPOSITION_ELF) $(TEST_MEMORY_ARGS)
 test-wait-process-smp-riscv: $(COMPOSITION_ELF) test-user-smp-composition-host
 	python3 -B tests/smp/composition.py --scene wait --firmware $(QEMU_RISCV_FIRMWARE) --qemu $(QEMU_RISCV64) --program $(COMPOSITION_ELF) $(TEST_MEMORY_ARGS)
+
 test-user-smp-programs-riscv: test-program-inventory-host
 	$(MAKE) kernel-rv-user-smp
 	python3 -B tests/userland/inventory/run.py --execution-profile rv-user-smp --firmware $(QEMU_RISCV_FIRMWARE) --qemu $(QEMU_RISCV64) --reuse-builds $(TEST_MEMORY_ARGS)

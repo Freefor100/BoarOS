@@ -29,6 +29,9 @@ struct virtio_transport_ops {
     int (*register_irq)(void *,uint32_t,void (*)(void *),void *);
     void (*unregister_irq)(void *,uint32_t,void *);
     enum virtio_status (*prepare_queue)(void *,uint16_t);
+    int (*dma_map)(void *,uint64_t,unsigned);
+    void (*dma_unmap)(void *,uint64_t,unsigned);
+    int (*register_queue_irqs)(void *,uint32_t,void (*)(void *),void *const *,unsigned);
 };
 struct virtio_transport {
     void *context;
@@ -36,7 +39,7 @@ struct virtio_transport {
     struct virtio_transport_ops ops;
     uint32_t version, device_id, kind, config_size;
     uint64_t features;
-    uint8_t quiescent, negotiated, started;
+    uint8_t quiescent, negotiated, started, access_platform, dma_isolated;
 };
 enum virtio_status virtio_transport_reset(struct virtio_transport *);
 enum virtio_status virtio_transport_begin(struct virtio_transport *,uint64_t,uint64_t,uint64_t *);

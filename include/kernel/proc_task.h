@@ -148,13 +148,14 @@ int kernel_proc_next_fd(kernel_pid_t pid, uint64_t identity,
                          int after, int *fd);
 int kernel_proc_fd_access_snapshot(kernel_pid_t pid, uint64_t identity,
                                    int fd, int *readable, int *writable);
-int kernel_proc_fd_path_acquire(kernel_pid_t pid, uint64_t identity,
-                                int fd, struct kernel_vfs_path **owner);
 struct kernel_proc_fd_pseudo {
     uint64_t object_identity;
     uint8_t kind;
     char name[267]; /* Object display name, or mqueue path with deleted suffix. */
 };
+/* Resolve one pinned description to an owned path or a pathless snapshot. */
+int kernel_proc_fd_link_snapshot(kernel_pid_t pid, uint64_t identity, int fd,
+    struct kernel_vfs_path **owner, struct kernel_proc_fd_pseudo *pseudo);
 struct kernel_proc_fdinfo {
     uint64_t position, flags, mount_id, inode;
     int32_t pid;
@@ -168,9 +169,6 @@ struct kernel_proc_fdinfo {
 int kernel_proc_fdinfo_snapshot_in(struct kernel_pid_registry *,kernel_pid_t,uint64_t,int,struct kernel_proc_fdinfo *);
 int kernel_proc_fdinfo_snapshot(kernel_pid_t,uint64_t,int,struct kernel_proc_fdinfo *);
 int kernel_proc_fdinfo_access(kernel_pid_t,uint64_t);
-int kernel_proc_fd_pseudo_snapshot(kernel_pid_t pid, uint64_t identity,
-                                   int fd,
-                                   struct kernel_proc_fd_pseudo *snapshot);
 int kernel_proc_fd_reopen_link(kernel_pid_t pid, uint64_t identity,
                                int fd, struct kernel_heap *heap,
                                uint32_t flags,

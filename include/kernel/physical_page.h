@@ -183,9 +183,9 @@ enum physical_page_status physical_page_release(
     struct physical_page_allocator *allocator,
     uint64_t address);
 
-/* Only a fully consumed, exclusively owned pipe page may enter this pool.
- * A hit transfers that same owner. Buddy exhaustion and pipe close drain it. */
-enum physical_page_status physical_page_pipe_allocate(
+/* Try the pipe spare pool without taking the allocator lock or reclaiming.
+ * A hit transfers the same exclusive page owner back to the caller. */
+int physical_page_pipe_try_reuse(
     struct physical_page_allocator *, uint64_t *address);
 void physical_page_pipe_release(struct physical_page_allocator *, uint64_t address);
 void physical_page_pipe_drain(struct physical_page_allocator *);

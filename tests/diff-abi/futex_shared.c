@@ -33,12 +33,13 @@ static long futex2_interrupted_wait(int *words, int restart)
     long child = CALL(220, 17, 0, 0, 0, 0, 0);
     abi_require(child >= 0);
     if (!child) {
-        const unsigned long action[3] = {
-            (unsigned long)futex2_signal_handler, restart ? 0x10000000UL : 0, 0,
+        const struct abi_signal_action action = {
+            .handler = (unsigned long)futex2_signal_handler,
+            .flags = restart ? 0x10000000UL : 0,
         };
         struct futex_timeout deadline;
         futex2_signal_word = words;
-        abi_require(!SC4(134, 10, action, 0, 8));
+        abi_require(!SC4(134, 10, &action, 0, 8));
         abi_require(!SC2(113, 1, &deadline));
         deadline.seconds += 3;
         long result = CALL(SYS_FUTEX_WAIT, words, 0, 1, FUTEX2_SIZE_U32, &deadline, 1);

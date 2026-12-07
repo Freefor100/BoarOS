@@ -1,5 +1,9 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/pauth.h>
+#include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
 #endif
 #include <kernel/credentials.h>
 #include <kernel/seccomp.h>
@@ -52,6 +56,37 @@ enum kernel_syscall_status syscall_handle_prctl(
     if(option==69 || option==70) {
         decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value=riscv_vector_control(caller,option,request->arguments[1]);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+#elif defined(BOAROS_ARCH_AARCH64)
+    if (option >= AARCH64_PR_GET_SHADOW_STACK_STATUS && option <= AARCH64_PR_LOCK_SHADOW_STACK_STATUS) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_gcs_prctl(caller, option, request->arguments);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (option == AARCH64_PR_SET_TAGGED_ADDR_CTRL || option == AARCH64_PR_GET_TAGGED_ADDR_CTRL) {
+        const uint64_t *args = request->arguments;
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        if (args[2] || args[3] || args[4]) decoded->value = -KERNEL_EINVAL;
+        else if (option == AARCH64_PR_SET_TAGGED_ADDR_CTRL)
+            decoded->value = aarch64_set_tagged_addr_ctrl(caller, args[1]);
+        else decoded->value = args[1] ? -KERNEL_EINVAL : (int64_t)caller->arch.tagged_addr_ctrl;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (option == AARCH64_PR_SVE_SET_VL || option == AARCH64_PR_SVE_GET_VL) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_sve_prctl(caller, option, request->arguments[1]);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (option == AARCH64_PR_SME_SET_VL || option == AARCH64_PR_SME_GET_VL) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_sme_prctl(caller, option, request->arguments[1]);
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    if (option == AARCH64_PR_PAC_RESET_KEYS || option == AARCH64_PR_PAC_SET_ENABLED_KEYS ||
+        option == AARCH64_PR_PAC_GET_ENABLED_KEYS) {
+        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+        decoded->value = aarch64_pauth_prctl(&caller->arch.pauth, option, request->arguments);
         return KERNEL_SYSCALL_STATUS_OK;
     }
 #endif
@@ -531,7 +566,7 @@ enum kernel_scheduler_status kernel_clone3_current(const struct arch_trap_frame 
     }
     int32_t cgroup_fd = args.flags & UINT64_C(0x200000000) ? (int32_t)args.cgroup : -1;
     return arch_process_clone_current(frame, args.flags | args.exit_signal, args.stack + args.stack_size,
-        args.parent_tid, args.tls, args.child_tid, args.pidfd, requested, args.set_tid_size,
+        args.stack_size, args.parent_tid, args.tls, args.child_tid, args.pidfd, requested, args.set_tid_size,
         cgroup_fd, result);
 }
 

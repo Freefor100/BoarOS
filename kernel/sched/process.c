@@ -1,5 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
 #endif
 #include "../../fs/files/private.h"
 #include "../../fs/cgroup_internal.h"
@@ -827,6 +829,9 @@ static int release_clone_resources(struct kernel_task *thread)
     if (thread->mm.state == KERNEL_MM_LIVE ||
         thread->mm.state == KERNEL_MM_CLEANUP) {
         scheduler_usage_save_mm(thread);
+#if defined(BOAROS_ARCH_AARCH64)
+        if (aarch64_gcs_release(thread)) return 1;
+#endif
         if (kernel_mm_release(&thread->mm) != KERNEL_MM_STATUS_OK) {
             cleanup_failed = 1;
         }
@@ -899,6 +904,7 @@ enum kernel_scheduler_status arch_process_clone_current(
     const struct arch_trap_frame *parent_frame,
     uint64_t flags,
     uint64_t child_stack,
+    uint64_t child_stack_size,
     uint64_t parent_tid,
     uint64_t tls,
     uint64_t child_tid,
@@ -921,6 +927,9 @@ enum kernel_scheduler_status arch_process_clone_current(
     enum kernel_pid_status pid_status;
     enum kernel_signal_status signal_status;
     enum kernel_scheduler_status status;
+#if !defined(BOAROS_ARCH_AARCH64)
+    (void)child_stack_size;
+#endif
     struct kernel_pidfd_prepared pidfd __attribute__((cleanup(kernel_pidfd_cancel_prepared))) = {0};
 
     if (scheduler.initialized != KERNEL_SCHEDULER_INITIALIZED) {
@@ -998,6 +1007,10 @@ enum kernel_scheduler_status arch_process_clone_current(
     if (flags & LINUX_CLONE_VM) {
         mm_status = kernel_mm_acquire(&child->mm, &parent->mm);
     } else {
+#if defined(BOAROS_ARCH_AARCH64)
+        if (parent->arch.gcs.mode & (AARCH64_GCS_ENABLE | AARCH64_GCS_WRITE))
+            aarch64_gcs_sync_memory();
+#endif
         mm_status = kernel_mm_fork(&child->mm, &parent->mm);
     }
     if (mm_status != KERNEL_MM_STATUS_OK) {
@@ -1164,12 +1177,24 @@ enum kernel_scheduler_status arch_process_clone_current(
                                          child_stack,
                                          (flags & LINUX_CLONE_SETTLS) != 0U,
                                          tls);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (status == KERNEL_SCHEDULER_STATUS_OK &&
+        aarch64_sme_clone(child, parent, (flags & LINUX_CLONE_VM) != 0))
+        status = KERNEL_SCHEDULER_STATUS_NO_MEMORY;
+#endif
     if (status != KERNEL_SCHEDULER_STATUS_OK) {
         return finish_clone_failure(child,
             status == KERNEL_SCHEDULER_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EAGAIN,
             linux_result, status == KERNEL_SCHEDULER_STATUS_NO_MEMORY ?
                 KERNEL_SCHEDULER_STATUS_OK : KERNEL_SCHEDULER_STATUS_INVALID_STATE);
     }
+
+#if defined(BOAROS_ARCH_AARCH64)
+    int guarded_stack = aarch64_gcs_clone(child, parent,
+        (flags & LINUX_CLONE_VM) && !vfork, child_stack_size);
+    if (guarded_stack)
+        return finish_clone_failure(child, guarded_stack, linux_result, KERNEL_SCHEDULER_STATUS_OK);
+#endif
 
     if (pidfd.files) {
         size_t copied;
@@ -2339,6 +2364,9 @@ static enum kernel_scheduler_status cleanup_user_mm(struct kernel_task *thread)
     if (thread->mm.state != KERNEL_MM_LIVE && thread->mm.state != KERNEL_MM_CLEANUP)
         return KERNEL_SCHEDULER_STATUS_OK;
     scheduler_usage_save_mm(thread);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_gcs_release(thread)) return KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP;
+#endif
     mm_status = kernel_mm_release_for_task(&thread->mm,thread);
     if (mm_status == KERNEL_MM_STATUS_OK) return KERNEL_SCHEDULER_STATUS_OK;
     if (mm_status == KERNEL_MM_STATUS_PAGE_ACCESS) return KERNEL_SCHEDULER_STATUS_PAGE_ACCESS;
@@ -3033,6 +3061,11 @@ static void kernel_thread_finish(
         kernel_pid_t robust_tid;
         if(kernel_task_user_tid(current,&robust_tid)!=KERNEL_TASK_STATUS_OK)__builtin_trap();
         kernel_futex_release_robust(current, robust_tid);
+#if defined(BOAROS_ARCH_AARCH64)
+        /* Retire the initial stack before clear_child_tid wakes the joiner.
+         * The reaper retries reclamation if the MM edit could not finish. */
+        (void)aarch64_gcs_release(current);
+#endif
         last_mm_user = !kernel_futex_release_mm(current);
         if (!scheduler.cleanup_task) {
             /* Inline cleanup can release the current root before switching. */
@@ -3090,6 +3123,10 @@ static void kernel_thread_finish(
     arch_fpu_switch(0, &next->fpu);
 #if defined(__riscv)
     riscv_vector_restore(next);
+#elif defined(BOAROS_ARCH_AARCH64)
+    aarch64_gcs_switch(current, next);
+    aarch64_pauth_switch(&next->arch.pauth);
+    if (aarch64_mte_storage_active()) aarch64_mte_install_user_control(next->arch.tagged_addr_ctrl);
 #endif
     scheduler_cpu_time_switch(current, next);
     arch_context_switch(&kernel_cpu_current()->discard_context, &next->context);

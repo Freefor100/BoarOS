@@ -23,8 +23,9 @@ def run_block(command, image, directory):
             if server.poll() is not None or time.monotonic()>deadline:
                 raise RuntimeError('PCI NBD backend did not start')
             time.sleep(0.01)
+        # The guest masks the PCI pin interrupt while the backend completes DMA.
         command+=['-drive',f'file=nbd+unix:///?socket={address},format=raw,if=none,id=d0,cache=writeback',
-                  '-device','virtio-blk-pci,drive=d0,disable-legacy=on,addr=1.0']
+                  '-device','virtio-blk-pci,drive=d0,disable-legacy=on,vectors=0,addr=1.0']
         guest=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT,bufsize=0)
         with selectors.DefaultSelector() as selector:
@@ -90,7 +91,7 @@ for memory in ('512M','1G'):
                  '-kernel',args.kernel,'-nographic','-no-reboot','-nodefaults','-serial','stdio']
         for index,image in enumerate(images[1:],1):
             command+=['-drive',f'file={image},format=raw,if=none,id=d{index},readonly={"on" if index else "off"}',
-                      '-device',f'virtio-blk-pci,drive=d{index},disable-legacy=on,addr={1 if index==0 else 5}.0']
+                      '-device',f'virtio-blk-pci,drive=d{index},disable-legacy=on,vectors=0,addr={1 if index==0 else 5}.0']
         code,text=run_block(command,images[0],directory)
         if code or 'LA PCI block contracts passed' not in text or 'LA MBR primary partition I/O and owners passed' not in text or 'LA GPT partition I/O and recovery passed' not in text or 'fatal' in text:
             raise SystemExit(f'LA PCI block failed ({memory})')

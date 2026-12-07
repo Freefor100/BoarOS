@@ -12,7 +12,12 @@
 
 #include <arch/context.h>
 #include <arch/smp.h>
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#include <arch/aarch64/sme.h>
+#include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
+#elif !defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/riscv/hwprobe.h>
 #endif
 #include <kernel/errno.h>
@@ -97,7 +102,10 @@
 #define PROC_DISKSTATS_INODE (PROC_STAT_INODE + 1U)
 #define PROC_VERSION_INODE (PROC_DISKSTATS_INODE + 1U)
 #define PROC_TAINTED_INODE (PROC_VERSION_INODE + 1U)
-#define PROC_SYS_NET_INODE (PROC_TAINTED_INODE + 1U)
+#define PROC_ABI_INODE (PROC_TAINTED_INODE + 1U)
+#define PROC_SVE_DEFAULT_INODE (PROC_ABI_INODE + 1U)
+#define PROC_TAGGED_ADDR_DISABLED_INODE (PROC_SVE_DEFAULT_INODE + 1U)
+#define PROC_SYS_NET_INODE (PROC_TAGGED_ADDR_DISABLED_INODE + 1U)
 #define PROC_SYS_IPV4_INODE (PROC_SYS_NET_INODE + 1U)
 #define PROC_SYS_IPV4_CONF_INODE (PROC_SYS_IPV4_INODE + 1U)
 #define PROC_SYS_IPV4_ALL_INODE (PROC_SYS_IPV4_CONF_INODE + 1U)
@@ -118,7 +126,8 @@
 #define PROC_IPV4_TAG_INODE PROC_REDIRECT_INODE(KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
 #define PROC_IPV4_TAG_DEFAULT_INODE (PROC_REDIRECT_DEFAULT_INODE + KERNEL_IPV4_REDIRECT_CONTROL_COUNT)
 #define PROC_KEY_USERS_INODE (PROC_IPV4_TAG_DEFAULT_INODE + 1U)
-#define PROC_CONFIG_INODE (PROC_KEY_USERS_INODE + 1U)
+#define PROC_SME_DEFAULT_INODE (PROC_KEY_USERS_INODE + 1U)
+#define PROC_CONFIG_INODE (PROC_SME_DEFAULT_INODE + 1U)
 
 static int proc_ipv4_tag_value(uint64_t inode)
 {
@@ -177,6 +186,24 @@ static int proc_net_control_value(uint64_t inode)
 
 #define PROC_TAINT_MASK ((1U << 20) - 1U)
 static uint32_t kernel_taint_flags;
+#if defined(BOAROS_ARCH_AARCH64)
+static const struct proc_abi_entry {
+    const char *name;
+    uint64_t inode;
+    unsigned (*max_vl)(void);
+} proc_abi_entries[] = {
+    {".", PROC_ABI_INODE, NULL}, {"..", PROC_SYS_INODE, NULL},
+    {"sve_default_vector_length", PROC_SVE_DEFAULT_INODE, aarch64_sve_max_vl},
+    {"tagged_addr_disabled", PROC_TAGGED_ADDR_DISABLED_INODE, NULL},
+    {"sme_default_vector_length", PROC_SME_DEFAULT_INODE, aarch64_sme_max_vl},
+};
+#endif
+
+static int proc_abi_control(uint64_t inode)
+{
+    return inode == PROC_SVE_DEFAULT_INODE || inode == PROC_SME_DEFAULT_INODE ||
+           inode == PROC_TAGGED_ADDR_DISABLED_INODE;
+}
 
 static const char *const proc_key_quota_names[KERNEL_KEY_QUOTA_COUNT] = {
     [KERNEL_KEY_QUOTA_MAXKEYS] = "maxkeys",
@@ -725,10 +752,27 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         else if (length==2U && !memcmp(name,"fs",2U)) *inode=PROC_FS_INODE;
         else if (length==2U && !memcmp(name,"vm",2U)) *inode=PROC_VM_INODE;
         else if (length==3U && !memcmp(name,"net",3U)) *inode=PROC_SYS_NET_INODE;
+#if defined(BOAROS_ARCH_AARCH64)
+        else if (length == 3 && !memcmp(name, "abi", 3)) *inode = PROC_ABI_INODE;
+#endif
         else return -KERNEL_ENOENT;
         *mode = KERNEL_VFS_S_IFDIR | 0555U;
         return 0;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (parent == PROC_ABI_INODE) {
+        for (unsigned i = 2; i < sizeof(proc_abi_entries) / sizeof(proc_abi_entries[0]); ++i) {
+            const struct proc_abi_entry *entry = &proc_abi_entries[i];
+            if (length == strlen(entry->name) && !memcmp(name, entry->name, length) &&
+                (!entry->max_vl || entry->max_vl())) {
+                *inode = entry->inode;
+                *mode = KERNEL_VFS_S_IFREG | 0644U;
+                return 0;
+            }
+        }
+        return -KERNEL_ENOENT;
+    }
+#endif
     if (parent==PROC_FS_INODE) {
         if (length==6 && !memcmp(name,"aio-nr",6)) *inode=PROC_AIO_NR_INODE;
         else if (length==10 && !memcmp(name,"aio-max-nr",10)) *inode=PROC_AIO_MAX_NR_INODE;
@@ -1054,6 +1098,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_FS_INODE && inode != PROC_AIO_NR_INODE && inode != PROC_AIO_MAX_NR_INODE &&
          inode != PROC_LEASE_BREAK_TIME_INODE && inode != PROC_PIPE_MAX_SIZE_INODE &&
          inode != PROC_KERNEL_INODE && inode != PROC_VM_INODE &&
+         inode != PROC_ABI_INODE && !proc_abi_control(inode) &&
          inode != PROC_KEYS_INODE && !proc_is_key_quota(inode) && !proc_is_shm_limit(inode) &&
          inode != PROC_NR_HUGEPAGES_INODE && inode != PROC_RT_PERIOD_INODE &&
          inode != PROC_RT_RUNTIME_INODE && inode != PROC_RR_TIMESLICE_INODE && inode != PROC_PID_MAX_INODE &&
@@ -1097,7 +1142,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           !(inode >= (UINT64_C(1)<<30U) && proc_inode_kind(inode)==PROC_PID_FDINFO_KIND))) ||
         ((inode == PROC_ROOT_INODE || inode == PROC_SYSVIPC_INODE || inode == PROC_NET_INODE ||
           inode == PROC_SYS_INODE || inode == PROC_KERNEL_INODE || inode == PROC_VM_INODE || inode == PROC_FS_INODE ||
-          inode == PROC_KEYS_INODE || proc_net_control_directory(inode)) &&
+          inode == PROC_KEYS_INODE || inode == PROC_ABI_INODE || proc_net_control_directory(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) ||
         ((inode == PROC_SELF_INODE || inode == PROC_THREAD_SELF_INODE || inode == PROC_MOUNTS_INODE) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFLNK) ||
@@ -1118,7 +1163,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           inode == PROC_PID_MAX_INODE || inode == PROC_NR_HUGEPAGES_INODE || inode == PROC_SYSVIPC_SHM_INODE ||
           inode == PROC_SYSVIPC_SEM_INODE || inode == PROC_SYSVIPC_MSG_INODE ||
           inode == PROC_NET_ROUTE_INODE || inode == PROC_HOSTNAME_INODE ||
-          inode == PROC_DOMAINNAME_INODE ||
+          inode == PROC_DOMAINNAME_INODE || proc_abi_control(inode) ||
           proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_net_control_value(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG))
         return -KERNEL_EINVAL;
@@ -1143,6 +1188,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               inode==PROC_UNPRIVILEGED_BPF_INODE || inode==PROC_NR_HUGEPAGES_INODE || inode==PROC_AIO_MAX_NR_INODE ||
                               inode==PROC_LEASE_BREAK_TIME_INODE || inode==PROC_PIPE_MAX_SIZE_INODE ||
                               inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
+                              proc_abi_control(inode) ||
                               proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_net_control_value(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
     if (inode==PROC_AIO_NR_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
@@ -1201,6 +1247,7 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
         node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
         node->inode == PROC_DROP_CACHES_INODE || node->inode == PROC_TAINTED_INODE ||
+        proc_abi_control(node->inode) ||
         proc_net_control_value(node->inode) ||
         proc_is_key_quota(node->inode) ||
         proc_is_shm_limit(node->inode)) {
@@ -1324,6 +1371,26 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         *type = position < 2U ? 4U : 8U;
         return 1;
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (directory == PROC_ABI_INODE || (directory == PROC_SYS_INODE && position == 6)) {
+        const struct proc_abi_entry abi_directory = {"abi", PROC_ABI_INODE, NULL};
+        const struct proc_abi_entry *entry = &abi_directory;
+        if (directory == PROC_ABI_INODE) {
+            for (; position < sizeof(proc_abi_entries) / sizeof(proc_abi_entries[0]); ++position) {
+                entry = &proc_abi_entries[position];
+                if (!entry->max_vl || entry->max_vl()) break;
+            }
+            if (position >= sizeof(proc_abi_entries) / sizeof(proc_abi_entries[0])) return 0;
+        }
+        size_t length = strlen(entry->name) + 1U;
+        if (name_size < length) return -KERNEL_ERANGE;
+        memcpy(name, entry->name, length);
+        *next_position = position + 1U;
+        *inode = entry->inode;
+        *type = directory == PROC_SYS_INODE || position < 2 ? 4U : 8U;
+        return 1;
+    }
+#endif
     if (proc_net_control_directory(directory))
         return proc_net_control_readdir(directory,position,name,name_size,next_position,inode,type);
     if (directory==PROC_VM_INODE || directory==PROC_FS_INODE || directory==PROC_SYS_INODE) {
@@ -1625,14 +1692,11 @@ static int proc_readlink_inode(struct kernel_vfs_instance *instance, uint64_t in
     if (!path_kind && kind != PROC_PID_FD_LINK_KIND) return -KERNEL_EINVAL;
     int result;
     if (kind == PROC_PID_FD_LINK_KIND) {
-        result = kernel_proc_fd_path_acquire(proc_inode_pid(inode),
-            proc_resource_identity(inode), proc_inode_fd(inode), &path);
-        if (result) {
-            struct kernel_proc_fd_pseudo pseudo = {0};
-            result = kernel_proc_fd_pseudo_snapshot(proc_inode_pid(inode),
-                proc_resource_identity(inode), proc_inode_fd(inode),
-                &pseudo);
-            if (result) return result;
+        struct kernel_proc_fd_pseudo pseudo;
+        result = kernel_proc_fd_link_snapshot(proc_inode_pid(inode),
+            proc_resource_identity(inode), proc_inode_fd(inode), &path, &pseudo);
+        if (result) return result;
+        if (!path) {
             if(pseudo.kind==KERNEL_OPEN_FILE_KIND_MQUEUE || pseudo.kind==KERNEL_OPEN_FILE_KIND_BPF){
                 size_t n=strlen(pseudo.name);if(n>size)n=size;
                 memcpy(buffer,pseudo.name,n);*count=n;return 0;
@@ -1761,13 +1825,11 @@ static int proc_follow_link(struct kernel_vfs_node *node, unsigned resolve,
     int result;
     int pathless=0;
     if (kind == PROC_PID_FD_LINK_KIND) {
-        result=kernel_proc_fd_path_acquire(proc_inode_pid(node->inode),
-            proc_resource_identity(node->inode),proc_inode_fd(node->inode),owner);
-        if (result) {
-            struct kernel_proc_fd_pseudo pseudo={0};
-            result=kernel_proc_fd_pseudo_snapshot(proc_inode_pid(node->inode),
-                proc_resource_identity(node->inode),proc_inode_fd(node->inode),&pseudo);
-            if (result) return result;
+        struct kernel_proc_fd_pseudo pseudo;
+        result = kernel_proc_fd_link_snapshot(proc_inode_pid(node->inode),
+            proc_resource_identity(node->inode), proc_inode_fd(node->inode), owner, &pseudo);
+        if (result) return result;
+        if (!*owner) {
             /* Pathless pseudo-objects live outside this proc mount. The old
              * unscoped caller may reopen a pipe or mqueue through its OFD. */
             pathless=pseudo.kind==KERNEL_OPEN_FILE_KIND_PIPE ||
@@ -2120,6 +2182,14 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             value = (int64_t)(kernel_sched_rr_slice_ns() / UINT64_C(1000000));
         else if (node->inode == PROC_UNPRIVILEGED_BPF_INODE)
             value = kernel_bpf_unprivileged_get();
+#if defined(BOAROS_ARCH_AARCH64)
+        else if (node->inode == PROC_SVE_DEFAULT_INODE)
+            value = aarch64_sve_default_vl();
+        else if (node->inode == PROC_SME_DEFAULT_INODE)
+            value = aarch64_sme_default_vl();
+        else if (node->inode == PROC_TAGGED_ADDR_DISABLED_INODE)
+            value = aarch64_tagged_addr_disabled();
+#endif
         else {
             int64_t period, runtime;
             kernel_scheduler_rt_bandwidth_get(&period, &runtime);
@@ -2195,6 +2265,16 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
     } else if (node->inode==PROC_NR_HUGEPAGES_INODE) {
         if (negative) return -KERNEL_EINVAL;
         result=kernel_hstate_set_default_pool(node->instance->heap,value);
+#if defined(BOAROS_ARCH_AARCH64)
+    } else if (node->inode == PROC_SVE_DEFAULT_INODE) {
+        result = aarch64_sve_set_default_vl((int)(negative ? -(int64_t)value : (int64_t)value));
+    } else if (node->inode == PROC_SME_DEFAULT_INODE) {
+        result = aarch64_sme_set_default_vl((int)(negative ? -(int64_t)value : (int64_t)value));
+    } else if (node->inode == PROC_TAGGED_ADDR_DISABLED_INODE) {
+        if (negative || value > 1) return -KERNEL_EINVAL;
+        aarch64_set_tagged_addr_disabled((unsigned)value);
+        result = 0;
+#endif
     } else if(node->inode==PROC_UNPRIVILEGED_BPF_INODE)
         result=negative || value>2?-KERNEL_EINVAL:kernel_bpf_unprivileged_set((unsigned)value);
     else if (node->inode == PROC_RR_TIMESLICE_INODE)
@@ -2482,6 +2562,8 @@ static int proc_process_snapshot(struct kernel_vfs_node *node,
     int thread = proc_inode_is_thread(node->inode);
     int result = kernel_proc_snapshot_in(((struct procfs_mount *)node->instance->backend_data)->pid_view,
         proc_inode_pid(node->inode), proc_inode_identity(node->inode), thread, &process);
+    /* The path was already opened. A vanished thread has no task to read. */
+    if (thread && result == -KERNEL_ENOENT) return -KERNEL_ESRCH;
     if (result) return result;
     const struct kernel_credentials *cred __attribute__((cleanup(proc_credential_release)))=process.credentials;
     size_t capacity=1536U+process.namespace_count*KERNEL_PID_ROLES*12U+(cred->groups?(size_t)cred->groups->count*11U:0U);
@@ -2967,7 +3049,7 @@ static int proc_io_snapshot(struct kernel_vfs_node *node, struct kernel_heap *he
     return 0;
 }
 
-#if !defined(BOAROS_ARCH_LOONGARCH)
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
 static size_t proc_cpuinfo_riscv_isa(char *text, const char *label, uint64_t extensions)
 {
     static const struct {
@@ -3017,6 +3099,49 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
     static const char isa[] = "ISA\t\t\t: loongarch64\n";
     const size_t record_max = 2U * 20U + sizeof("processor\t\t: \nglobal_id\t\t: \n\n") +
         sizeof(isa);
+#elif defined(BOAROS_ARCH_AARCH64)
+    static const struct { uint64_t bit; const char *name; unsigned word; } features[] = {
+        {AARCH64_HWCAP_FP, " fp", 0}, {AARCH64_HWCAP_ASIMD, " asimd", 0},
+        {AARCH64_HWCAP_AES, " aes", 0}, {AARCH64_HWCAP_PMULL, " pmull", 0},
+        {AARCH64_HWCAP_SHA1, " sha1", 0}, {AARCH64_HWCAP_SHA2, " sha2", 0},
+        {AARCH64_HWCAP_CRC32, " crc32", 0}, {AARCH64_HWCAP_ATOMICS, " atomics", 0},
+        {AARCH64_HWCAP_CPUID, " cpuid", 0}, {AARCH64_HWCAP_SVE, " sve", 0},
+        {AARCH64_HWCAP_PACA, " paca", 0}, {AARCH64_HWCAP_PACG, " pacg", 0},
+        {AARCH64_HWCAP_GCS, " gcs", 0},
+        {AARCH64_HWCAP2_SVE2, " sve2", 1}, {AARCH64_HWCAP2_SVEAES, " sveaes", 1},
+        {AARCH64_HWCAP2_SVEPMULL, " svepmull", 1}, {AARCH64_HWCAP2_SVEBITPERM, " svebitperm", 1},
+        {AARCH64_HWCAP2_SVESHA3, " svesha3", 1}, {AARCH64_HWCAP2_SVESM4, " svesm4", 1},
+        {AARCH64_HWCAP2_SVEI8MM, " svei8mm", 1}, {AARCH64_HWCAP2_SVEF32MM, " svef32mm", 1},
+        {AARCH64_HWCAP2_SVEF64MM, " svef64mm", 1}, {AARCH64_HWCAP2_SVEBF16, " svebf16", 1},
+        {AARCH64_HWCAP2_BTI, " bti", 1}, {AARCH64_HWCAP2_MTE, " mte", 1},
+        {AARCH64_HWCAP2_SVE_EBF16, " sveebf16", 1}, {AARCH64_HWCAP2_SVE2P1, " sve2p1", 1},
+        {AARCH64_HWCAP2_SVE_B16B16, " sveb16b16", 1},
+        {AARCH64_HWCAP2_SME, " sme", 1}, {AARCH64_HWCAP2_SME2, " sme2", 1},
+        {AARCH64_HWCAP2_SME2P1, " sme2p1", 1}, {AARCH64_HWCAP2_SME_FA64, " smefa64", 1},
+        {AARCH64_HWCAP2_SME_I16I64, " smei16i64", 1}, {AARCH64_HWCAP2_SME_F64F64, " smef64f64", 1},
+        {AARCH64_HWCAP2_SME_I8I32, " smei8i32", 1}, {AARCH64_HWCAP2_SME_F16F32, " smef16f32", 1},
+        {AARCH64_HWCAP2_SME_B16F32, " smeb16f32", 1}, {AARCH64_HWCAP2_SME_F32F32, " smef32f32", 1},
+        {AARCH64_HWCAP2_SME_I16I32, " smei16i32", 1}, {AARCH64_HWCAP2_SME_BI32I32, " smebi32i32", 1},
+        {AARCH64_HWCAP2_SME_B16B16, " smeb16b16", 1}, {AARCH64_HWCAP2_SME_F16F16, " smef16f16", 1},
+        {AARCH64_HWCAP2_SME_LUTV2, " smelutv2", 1},
+        {AARCH64_HWCAP2_MOPS, " mops", 1},
+        {AARCH64_HWCAP_F8MM8, " f8mm8", 0}, {AARCH64_HWCAP_F8MM4, " f8mm4", 0},
+        {AARCH64_HWCAP2_FPMR, " fpmr", 1}, {AARCH64_HWCAP2_F8CVT, " f8cvt", 1},
+        {AARCH64_HWCAP2_F8FMA, " f8fma", 1}, {AARCH64_HWCAP2_F8DP4, " f8dp4", 1},
+        {AARCH64_HWCAP2_F8DP2, " f8dp2", 1}, {AARCH64_HWCAP2_F8E4M3, " f8e4m3", 1},
+        {AARCH64_HWCAP2_F8E5M2, " f8e5m2", 1}, {AARCH64_HWCAP2_SME_F8F16, " smef8f16", 1},
+        {AARCH64_HWCAP2_SME_F8F32, " smef8f32", 1}, {AARCH64_HWCAP2_SME_SF8FMA, " smesf8fma", 1},
+        {AARCH64_HWCAP2_SME_SF8DP4, " smesf8dp4", 1}, {AARCH64_HWCAP2_SME_SF8DP2, " smesf8dp2", 1},
+    };
+    static const char feature_label[] = "Features\t:";
+    static const char architecture[] = "\nCPU architecture: 8\n";
+    static const struct { const char *label; unsigned shift, width; } fields[] = {
+        {"CPU implementer\t: 0x", 24, 2}, {"CPU variant\t: 0x", 20, 1}, {"CPU part\t: 0x", 4, 3},
+    };
+    uint64_t caps[] = {aarch64_user_hwcap(), aarch64_user_hwcap2()};
+    size_t record_max = 256; /* Header, processor number and identification fields. */
+    for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i)
+        if (caps[features[i].word] & features[i].bit) record_max += strlen(features[i].name);
 #else
     static const char mmu[] = "mmu\t\t: sv39\n";
     static const char *const id_labels[] = {"mvendorid\t: 0x", "marchid\t\t: 0x", "mimpid\t\t: 0x"};
@@ -3045,6 +3170,28 @@ static int proc_cpuinfo_snapshot(struct kernel_heap *heap, char **buffer, size_t
         used += append_number_line(data + used, "global_id\t\t: ", online[i]->hardware_id, "\n");
         memcpy(data + used, isa, sizeof(isa) - 1U);
         used += sizeof(isa) - 1U;
+#elif defined(BOAROS_ARCH_AARCH64)
+        uint32_t midr = aarch64_cpu_midr(i);
+        used += append_number_line(data + used, "processor\t: ", i, "\n");
+        memcpy(data + used, feature_label, sizeof(feature_label) - 1U);
+        used += sizeof(feature_label) - 1U;
+        for (unsigned feature = 0; feature < sizeof(features) / sizeof(features[0]); ++feature) {
+            if (!(caps[features[feature].word] & features[feature].bit)) continue;
+            size_t bytes = strlen(features[feature].name);
+            memcpy(data + used, features[feature].name, bytes);
+            used += bytes;
+        }
+        memcpy(data + used, architecture, sizeof(architecture) - 1U);
+        used += sizeof(architecture) - 1U;
+        for (unsigned field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+            size_t bytes = strlen(fields[field].label);
+            unsigned width = fields[field].width;
+            memcpy(data + used, fields[field].label, bytes);
+            used += bytes;
+            used += proc_hex(data + used, (midr >> fields[field].shift) & ((1U << (4 * width)) - 1), width);
+            data[used++] = '\n';
+        }
+        used += append_number_line(data + used, "CPU revision\t: ", midr & 15U, "\n");
 #else
         const struct riscv_hwprobe_cpu_info *info = riscv_hwprobe_get_cpu_info(i);
         used += append_number_line(data + used, "processor\t: ", i, "\n");

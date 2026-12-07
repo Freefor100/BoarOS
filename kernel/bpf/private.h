@@ -1,5 +1,9 @@
 #ifndef BOAROS_BPF_PRIVATE_H
 #define BOAROS_BPF_PRIVATE_H
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/hwdebug.h>
+#include <arch/aarch64/pmu.h>
+#endif
 #include <kernel/bpf.h>
 #include <kernel/bpf_map.h>
 #include <kernel/bpf_vm.h>
@@ -103,11 +107,23 @@ struct bpf_perf {
     uint64_t sample_period,sample_type,sample_flags,sample_due;
     uint32_t wakeup_events;
     uint64_t *sample_words;
+#if defined(BOAROS_ARCH_AARCH64)
+    struct aarch64_breakpoint_event breakpoint_event;
+    struct aarch64_pmu_sample pmu_sample;
+    unsigned pmu_mask;
+    uint16_t sample_max_stack;
+    uint8_t hardware, pmu_subscribed, breakpoint;
+    uint64_t pmu_time, pmu_time_start;
+#endif
 };
 #define BPF_PERF_SAMPLE_WORDS (BPF_STACK_DEPTH_MAX+12U)
 enum {
+    BPF_PERF_EXCLUDE_CALLCHAIN_KERNEL = 1U << 21,
+    BPF_PERF_EXCLUDE_CALLCHAIN_USER = 1U << 22,
+};
+enum {
     BPF_PERF_IP=1U<<0, BPF_PERF_TID=1U<<1, BPF_PERF_TIME=1U<<2,
-    BPF_PERF_CALLCHAIN=1U<<5, BPF_PERF_ID=1U<<6, BPF_PERF_CPU=1U<<7,
+    BPF_PERF_ADDR=1U<<3, BPF_PERF_CALLCHAIN=1U<<5, BPF_PERF_ID=1U<<6, BPF_PERF_CPU=1U<<7,
     BPF_PERF_PERIOD=1U<<8, BPF_PERF_STREAM_ID=1U<<9, BPF_PERF_RAW=1U<<10,
     BPF_PERF_IDENTIFIER=1U<<16
 };
@@ -135,6 +151,8 @@ int bpf_perf_metadata_output(struct bpf_perf *, uint32_t, uint16_t,
     const void *, size_t, const char *, size_t, const struct bpf_perf_record_id *);
 void bpf_runtime_perf_sample(struct bpf_perf *,struct kernel_bpf_program *,
     struct kernel_task *,const void *,int,uint64_t,uint64_t);
+void bpf_perf_sample_output(struct bpf_perf *, struct kernel_task *,
+    const void *frame, uint64_t pc, int user, uint64_t time, uint64_t address);
 struct bpf_perf_context {
 #if defined(__loongarch__)
     uint64_t regs[32],original,pc,bad_address,reserved[10];

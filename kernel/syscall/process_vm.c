@@ -1,4 +1,5 @@
 #include "private.h"
+#include <arch/mmu.h>
 #include <kernel/errno.h>
 #include <kernel/remote_memory.h>
 #include <kernel/task.h>
@@ -55,6 +56,7 @@ static int import_remote(struct kernel_remote_memory_request *call,
     if (status || copied!=count*sizeof(*iov)) __builtin_trap();
     for (size_t i=0;i<count;i++) {
         if (iov[i].length>INT64_MAX) return -KERNEL_EINVAL;
+        iov[i].base = arch_mmu_untag_address(iov[i].base);
         /* Only non-emptiness is needed; remote totals are never summed. */
         if (iov[i].length) snapshot->total=1;
     }

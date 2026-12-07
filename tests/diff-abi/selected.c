@@ -105,9 +105,9 @@ static void path_parameters(void)
     result("selected.open.create-directory", rc); if (rc >= 0) close_fd(rc);
     rc = abi_open("/selected-dir", 64 | 128);
     result("selected.open.exclusive-directory", rc); if (rc >= 0) close_fd(rc);
-    rc = abi_open("/selected-dir", 64 | 0x10000);
+    rc = abi_open("/selected-dir", 64 | ABI_O_DIRECTORY);
     result("selected.open.directory-create", rc); if (rc >= 0) close_fd(rc);
-    long fd = abi_open("/selected-dir", 0x10000); abi_require(fd >= 0);
+    long fd = abi_open("/selected-dir", ABI_O_DIRECTORY); abi_require(fd >= 0);
     abi_require(SC3(35, -100, "/selected-dir", 0x200) == 0);
     char entries[512];
     result("selected.getdents.deleted-directory", SC3(61, fd, entries, sizeof(entries)));
@@ -164,11 +164,12 @@ static void mapping_parameters(void)
 
 static volatile int signal_seen;
 static void handler(int signal) { signal_seen = signal; }
-struct selected_action { unsigned long handler, flags, mask; };
 static void reset_action(void)
 {
-    struct selected_action action = {(unsigned long)handler, 0x80000000UL | 0x10000000UL, 1UL << 11};
-    struct selected_action old, observed;
+    struct abi_signal_action action = {
+        .handler = (unsigned long)handler, .flags = 0x80000000UL | 0x10000000UL, .mask = 1UL << 11,
+    };
+    struct abi_signal_action old, observed;
     abi_require(SC4(134, 10, &action, &old, 8) == 0);
     abi_require(SC2(130, SC0(178), 10) == 0);
     abi_require(SC4(134, 10, 0, &observed, 8) == 0);

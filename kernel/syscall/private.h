@@ -348,6 +348,10 @@ enum kernel_syscall_status syscall_handle_rt_sigaction(
 enum kernel_syscall_status syscall_handle_sigaltstack(
     struct kernel_task *, const struct kernel_syscall_request *,
     struct kernel_syscall_result *);
+#if defined(BOAROS_ARCH_AARCH64)
+enum kernel_syscall_status syscall_handle_map_shadow_stack(struct kernel_task *,
+    const struct kernel_syscall_request *, struct kernel_syscall_result *);
+#endif
 
 enum kernel_syscall_status syscall_handle_sigqueueinfo(
     struct kernel_task *,const struct kernel_syscall_request *,struct kernel_syscall_result *);

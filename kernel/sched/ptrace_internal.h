@@ -37,4 +37,5 @@ size_t arch_ptrace_regset_size(unsigned);
 void arch_ptrace_regset(struct kernel_task *,unsigned,uint64_t *,uint64_t *,int);
 int arch_ptrace_user(struct kernel_task *,uint64_t,uint64_t *,uint64_t *,int);
 void arch_ptrace_syscall(struct arch_trap_frame *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
+int kernel_ptrace_memory_allowed(struct kernel_task *target);
 #endif

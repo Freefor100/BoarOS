@@ -23,6 +23,7 @@ int kernel_mount_type_supported(const char *);
 bool kernel_mount_may_change(const struct kernel_fs_context *);
 bool kernel_mount_may_reconfigure(const struct kernel_vfs_mount *);
 const char *kernel_mount_registered_type(size_t index, int *block);
+int kernel_mount_prepare(const struct kernel_fs_context *, const char *type);
 int kernel_mount_create(const struct kernel_fs_context *,const struct kernel_mount_parameters *,
     const struct kernel_credentials *,int,struct kernel_vfs_path **);
 void kernel_mount_discard(struct kernel_vfs_path **);

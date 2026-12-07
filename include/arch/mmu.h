@@ -4,6 +4,8 @@
 #include <string.h>
 #if defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/mmu.h>
+#elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mmu.h>
 #else
 #include <arch/riscv/sv39.h>
 #include <arch/riscv/mmu_context.h>
@@ -118,6 +120,52 @@ static inline void arch_mmu_sync_user(uint32_t targets, uint64_t address,
 #endif
 }
 #endif
+
+#if !defined(BOAROS_ARCH_AARCH64)
+static inline void arch_mmu_sync_user_space(const struct arch_mmu_user_space *space,
+    uint32_t targets, uint64_t address, uint64_t size, int instructions)
+{
+    (void)space;
+    arch_mmu_sync_user(targets, address, size, instructions);
+}
+
+static inline void arch_mmu_flush_space_address(const struct arch_mmu_user_space *space, uint64_t address)
+{
+    (void)space;
+    arch_mmu_flush_address(address);
+}
+
+static inline void arch_mmu_flush_space_all(const struct arch_mmu_user_space *space)
+{
+    (void)space;
+    arch_mmu_flush_all();
+}
+
+/* Other current backends publish kernel-written instructions through their
+ * instruction fence. AArch64 also needs the writer's data-cache alias. */
+static inline void arch_mmu_clean_user_code_alias(const void *alias, size_t size)
+{
+    (void)alias;
+    (void)size;
+}
+
+static inline enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(
+    struct arch_mmu_user_space *space, uint64_t address, uint64_t *slot, uint64_t cookie,
+    uint64_t replacement, uint32_t permissions, struct kernel_mm_retirement *retired)
+{
+    (void)address;
+    return arch_mmu_user_cow_replace_prepared(space, slot, cookie, replacement, permissions, retired);
+}
+#endif
+
+static inline uint64_t arch_mmu_untag_address(uint64_t address)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    return aarch64_untag_address(address);
+#else
+    return address;
+#endif
+}
 
 static inline void arch_zero_owned_memory(void *pointer, size_t bytes)
 {

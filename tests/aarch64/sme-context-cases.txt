@@ -1,0 +1,14 @@
+sme.capabilities
+sme.capabilities-high
+sme.length
+sme.matrix-instruction
+sme.streaming-preemption
+sme.syscall-and-migration
+sme.clone-ownership
+sme.length-change-and-exec
+sme.signal-round-trip
+sme.signal-fault-resume
+sme.signal-invalid-vl
+sme.debugger-regsets
+sme.core-regsets
+sme.default-length

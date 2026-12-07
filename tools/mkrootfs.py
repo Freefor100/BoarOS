@@ -11,13 +11,18 @@ import tempfile
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-PACKAGE = "busybox-static-1.37.0-r30.apk"
+PACKAGES = {
+    "riscv64": "busybox-static-1.37.0-r30.apk",
+    "loongarch64": "busybox-static-1.37.0-r30.apk",
+    "aarch64": "busybox-static-1.37.0-r31.apk",
+}
 
 
-def build_image(arch, output):
+def build_image(arch, output, dynamic_musl_loader=None):
     if output.is_file():
         return
-    key = f"alpine/v3.23/main/{arch}/{PACKAGE}"
+    package_name = "busybox-1.37.0-r31.apk" if dynamic_musl_loader else PACKAGES[arch]
+    key = f"alpine/v3.23/main/{arch}/{package_name}"
     manifest = REPOSITORY / "references/sources.tsv"
     for line in manifest.read_text().splitlines():
         if line.startswith(f"file\t{key}\t"):
@@ -29,7 +34,7 @@ def build_image(arch, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".rootfs-", dir=output.parent) as temporary:
         work = Path(temporary)
-        package = work / PACKAGE
+        package = work / package_name
         subprocess.run(["curl", "-fsSL", url, "-o", package], check=True)
         if hashlib.sha256(package.read_bytes()).hexdigest() != checksum:
             raise ValueError(f"package checksum mismatch: {url}")
@@ -39,10 +44,18 @@ def build_image(arch, output):
             (root / directory).mkdir(parents=True)
         init = root / "init"
         # APK v2 concatenates tar streams for the signature, metadata and files.
+        member = "bin/busybox" if dynamic_musl_loader else "bin/busybox.static"
         with tarfile.open(package, "r:gz", ignore_zeros=True) as archive:
-            with archive.extractfile("bin/busybox.static") as binary, init.open("wb") as dest:
+            with archive.extractfile(member) as binary, init.open("wb") as dest:
                 shutil.copyfileobj(binary, dest)
         init.chmod(0o755)
+        if dynamic_musl_loader:
+            lib = root / "lib"
+            lib.mkdir()
+            loader = lib / "ld-musl-aarch64.so.1"
+            shutil.copyfile(dynamic_musl_loader, loader)
+            loader.chmod(0o755)
+            (lib / "libc.musl-aarch64.so.1").symlink_to(loader.name)
         (root / "bin/busybox").symlink_to("../init")
         for applet in ("sh", "cat", "ls", "uname", "mount", "umount", "ps", "poweroff"):
             (root / "bin" / applet).symlink_to("busybox")
@@ -72,11 +85,15 @@ def build_image(arch, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arch", choices=("riscv64", "loongarch64"))
+    parser.add_argument("arch", choices=PACKAGES)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--dynamic-musl-loader", type=Path,
+                        help="use the original dynamic AArch64 BusyBox with this musl loader")
     args = parser.parse_args()
+    if args.dynamic_musl_loader and args.arch != "aarch64":
+        parser.error("--dynamic-musl-loader requires aarch64")
     try:
-        build_image(args.arch, args.output)
+        build_image(args.arch, args.output, args.dynamic_musl_loader)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"mkrootfs: {error}\n")
 

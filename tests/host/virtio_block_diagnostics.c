@@ -1597,7 +1597,7 @@ static void fragmented_descriptors_case(unsigned version)
     unsigned first_head = device.queue.available->ring[0], held_head = device.queue.available->ring[1];
     struct virtio_descriptor saved[3]; unsigned at = held_head;
     for (unsigned i = 0; i < 3; i++) { saved[i] = device.queue.descriptors[at]; at = saved[i].next; }
-    first->status = 0;
+    wire_request(&device, first)->status = 0;
     device.queue.used->ring[0] = (struct virtio_used_element){first_head, 513}; device.queue.used->index = 1;
     assert(wait_request(&device, first) == KERNEL_BLOCK_STATUS_OK); release_request(&device, first);
     fault = SG_BATCH; batch_popped = 2; batch_pushed = 1;
@@ -1609,7 +1609,7 @@ static void fragmented_descriptors_case(unsigned version)
     assert(notifications == 1 && sg_max_segments == 8 && device.queue.inflight == 1);
     at = held_head;
     for (unsigned i = 0; i < 3; i++) { assert(!memcmp(&saved[i], &device.queue.descriptors[at], sizeof(saved[i]))); at = saved[i].next; }
-    held->status = 0;
+    wire_request(&device, held)->status = 0;
     device.queue.used->ring[2] = (struct virtio_used_element){held_head, 513}; device.queue.used->index = 3;
     assert(wait_request(&device, held) == KERNEL_BLOCK_STATUS_OK); release_request(&device, held); end_call(&device, 0);
     assert(!park_calls && !device.queue.claimed && !device.queue.inflight && !device.active);

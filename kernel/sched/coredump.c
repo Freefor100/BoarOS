@@ -1,12 +1,23 @@
 #include "private.h"
 #include "ptrace_internal.h"
 #include <arch/elf.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
+#include <arch/aarch64/mte.h>
+#include <arch/aarch64/pauth.h>
+#include <arch/aarch64/sve.h>
+#include <arch/aarch64/tagged.h>
+#endif
 #include <kernel/credentials.h>
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
 #include <kernel/mm.h>
 #include <kernel/open_file.h>
 #include <kernel/page.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <kernel/irq.h>
+#include <kernel/random.h>
+#endif
 #include <kernel/vfs.h>
 #include <kernel/time.h>
 #include <string.h>
@@ -36,9 +47,43 @@ struct process_core_session {
     struct kernel_wait_queue arrivals;
     uint32_t count, arrived;
     unsigned signal;
+#if defined(BOAROS_ARCH_AARCH64)
+    uint64_t pauth_caps;
+    int has_gcs;
+#endif
     size_t notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    size_t arm_slots_size;
+#endif
     unsigned char notes[];
 };
+
+#if defined(BOAROS_ARCH_AARCH64)
+static const unsigned arm_vector_notes[] = {
+    AARCH64_NT_ARM_FPMR, AARCH64_NT_ARM_SVE,
+    AARCH64_NT_ARM_SSVE, AARCH64_NT_ARM_ZA, AARCH64_NT_ARM_ZT,
+};
+#define ARM_VECTOR_NOTE_COUNT (sizeof(arm_vector_notes) / sizeof(arm_vector_notes[0]))
+
+struct core_arm_slot {
+    struct { void *data; size_t size; } vector[ARM_VECTOR_NOTE_COUNT];
+    uint64_t tls[2];
+    struct aarch64_hwdebug_regset hwbreak, hwwatch;
+    uint64_t pauth_enabled;
+    uint64_t tagged_addr_ctrl;
+    struct aarch64_gcs_regset gcs;
+    struct aarch64_pauth_key pauth_keys[AARCH64_PAC_KEY_COUNT];
+};
+#endif
+
+static unsigned char *core_status_notes(struct process_core_session *session)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    return session->notes + session->arm_slots_size;
+#else
+    return session->notes;
+#endif
+}
 
 static size_t core_note(struct kernel_task *task,unsigned signal,unsigned char *note)
 {
@@ -66,6 +111,48 @@ static size_t core_note(struct kernel_task *task,unsigned signal,unsigned char *
     return 20+descsize;
 }
 
+static void core_capture(struct process_core_session *session, struct kernel_task *task, unsigned slot)
+{
+    core_note(task, session->signal, core_status_notes(session) + slot * session->notesize);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->arm_slots_size) {
+        struct core_arm_slot *arm = (void *)session->notes;
+        arm[slot].tagged_addr_ctrl = task->arch.tagged_addr_ctrl;
+        {
+            KERNEL_IRQ_SCOPE(irq);
+            aarch64_task_fp_save(&task->fpu);
+            if (session->has_gcs) aarch64_gcs_read_regset(task, &arm[slot].gcs, 1);
+        }
+        uint64_t original = 0;
+        arch_ptrace_regset(task, AARCH64_NT_ARM_TLS, arm[slot].tls, &original, 0);
+        aarch64_hwdebug_read(task, AARCH64_NT_ARM_HW_BREAK, &arm[slot].hwbreak);
+        aarch64_hwdebug_read(task, AARCH64_NT_ARM_HW_WATCH, &arm[slot].hwwatch);
+        for (unsigned i = 0; i < ARM_VECTOR_NOTE_COUNT; ++i)
+            arm[slot].vector[i].size = aarch64_vector_core_regset(task, session->owner->files.heap,
+                arm_vector_notes[i], &arm[slot].vector[i].data);
+        if (session->pauth_caps) {
+            arm[slot].pauth_enabled = task->arch.pauth.enabled;
+            memcpy(arm[slot].pauth_keys, task->arch.pauth.keys, sizeof(arm[slot].pauth_keys));
+        }
+    }
+#endif
+}
+
+static void core_dispose(struct kernel_heap *heap, struct process_core_session *session)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->arm_slots_size) {
+        struct core_arm_slot *arm = (void *)session->notes;
+        for (unsigned slot = 0; slot < session->count; ++slot) {
+            for (unsigned i = 0; i < ARM_VECTOR_NOTE_COUNT; ++i)
+                if (arm[slot].vector[i].data) kernel_heap_release(heap, arm[slot].vector[i].data);
+            if (session->pauth_caps) kernel_random_erase(arm[slot].pauth_keys, sizeof(arm[slot].pauth_keys));
+        }
+    }
+#endif
+    kernel_heap_release(heap, session);
+}
+
 static int core_pending(struct kernel_task *leader,struct process_core_session *session)
 {
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -86,7 +173,7 @@ void process_core_rendezvous(struct kernel_task *task)
         /* Exit and all MM service run on the service CPU. The session cannot
          * disappear while this nonblocking register copy is in progress. */
     }
-    core_note(task,session->signal,session->notes+slot*session->notesize);
+    core_capture(session, task, slot);
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         session->arrived++;
@@ -127,11 +214,21 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
         count=leader->group_members;
     }
     size_t notesize=20+((sizeof(struct core_status)+arch_ptrace_regset_size(1)+4+7)&~(size_t)7);
-    if (!count || count>(SIZE_MAX-sizeof(*session))/notesize ||
-        kernel_heap_allocate_zeroed(task->files.heap,1,sizeof(*session)+count*notesize,(void **)&session)) return 0;
+    size_t stride = notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    uint64_t pauth_caps = aarch64_user_hwcap() & (AARCH64_HWCAP_PACA | AARCH64_HWCAP_PACG);
+    stride += sizeof(struct core_arm_slot);
+#endif
+    if (!count || count>(SIZE_MAX-sizeof(*session))/stride ||
+        kernel_heap_allocate_zeroed(task->files.heap,1,sizeof(*session)+count*stride,(void **)&session)) return 0;
     kernel_wait_queue_init(&session->arrivals);
     session->owner=task;session->count=count;session->signal=signal;session->notesize=notesize;
-    core_note(task,signal,session->notes);session->arrived=1;
+#if defined(BOAROS_ARCH_AARCH64)
+    session->arm_slots_size = count * (stride - notesize);
+    session->pauth_caps = pauth_caps;
+    session->has_gcs = !!(aarch64_user_hwcap() & AARCH64_HWCAP_GCS);
+#endif
+    core_capture(session, task, 0);session->arrived=1;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if (leader->group_exiting || leader->group_execing || task->terminate_requested ||
@@ -165,7 +262,7 @@ static struct process_core_session *core_freeze(struct kernel_task *task,unsigne
 failed:
     core_release(leader,session,0);
 reject:
-    kernel_heap_release(task->files.heap,session);
+    core_dispose(task->files.heap, session);
     return 0;
 }
 
@@ -177,6 +274,79 @@ static int core_write(struct kernel_vfs_file *file,uint64_t *offset,
     int error=kernel_vfs_pwrite(file,*offset,data,size,&done);
     *offset+=done;
     return !error && done==size;
+}
+
+#if defined(BOAROS_ARCH_AARCH64)
+struct core_arm_note_header { uint32_t nh[3]; char name[8]; };
+
+static int core_write_arm_note(struct kernel_vfs_file *file, uint64_t *offset, unsigned type,
+                               const void *data, size_t size, uint64_t limit)
+{
+    struct core_arm_note_header header = { .nh = {6, size, type}, .name = "LINUX" };
+    return core_write(file, offset, &header, sizeof(header), limit) &&
+           core_write(file, offset, data, size, limit);
+}
+#endif
+
+static size_t core_total_notes_size(const struct process_core_session *session)
+{
+    size_t size = session->count * session->notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->arm_slots_size) {
+        const struct core_arm_slot *arm = (const void *)session->notes;
+        size += session->count * (4 * sizeof(struct core_arm_note_header) +
+            sizeof(arm[0].tagged_addr_ctrl) + sizeof(arm[0].tls) + sizeof(arm[0].hwbreak) + sizeof(arm[0].hwwatch));
+        for (unsigned i = 0; i < session->count; ++i)
+            for (unsigned reg = 0; reg < ARM_VECTOR_NOTE_COUNT; ++reg)
+                if (arm[i].vector[reg].size) size += sizeof(struct core_arm_note_header) + arm[i].vector[reg].size;
+        if (session->pauth_caps & AARCH64_HWCAP_PACA)
+            size += session->count * (3 * sizeof(struct core_arm_note_header) + 3 * sizeof(uint64_t) +
+                AARCH64_PAC_ADDRESS_KEY_COUNT * sizeof(struct aarch64_pauth_key));
+        if (session->pauth_caps & AARCH64_HWCAP_PACG)
+            size += session->count * (sizeof(struct core_arm_note_header) + sizeof(struct aarch64_pauth_key));
+        if (session->has_gcs)
+            size += session->count * (sizeof(struct core_arm_note_header) + sizeof(arm[0].gcs));
+    }
+#endif
+    return size;
+}
+
+static int core_write_notes(struct kernel_vfs_file *file, uint64_t *offset,
+                            struct process_core_session *session, uint64_t limit)
+{
+    unsigned char *notes = core_status_notes(session);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (session->arm_slots_size) {
+        const struct core_arm_slot *arm = (const void *)session->notes;
+        uint64_t mask = aarch64_pauth_user_mask(), masks[2] = {mask, mask};
+        for (unsigned i = 0; i < session->count; ++i) {
+            if (!core_write(file, offset, notes + i * session->notesize, session->notesize, limit)) return 0;
+            if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TLS, arm[i].tls, sizeof(arm[i].tls), limit))
+                return 0;
+            if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_HW_BREAK, &arm[i].hwbreak, sizeof(arm[i].hwbreak), limit) ||
+                !core_write_arm_note(file, offset, AARCH64_NT_ARM_HW_WATCH, &arm[i].hwwatch, sizeof(arm[i].hwwatch), limit))
+                return 0;
+            for (unsigned reg = 0; reg < ARM_VECTOR_NOTE_COUNT; ++reg)
+                if (arm[i].vector[reg].size && !core_write_arm_note(file, offset, arm_vector_notes[reg],
+                    arm[i].vector[reg].data, arm[i].vector[reg].size, limit)) return 0;
+            if ((session->pauth_caps & AARCH64_HWCAP_PACA) &&
+                (!core_write_arm_note(file, offset, AARCH64_NT_ARM_PAC_MASK, masks, sizeof(masks), limit) ||
+                 !core_write_arm_note(file, offset, AARCH64_NT_ARM_PAC_ENABLED_KEYS,
+                                      &arm[i].pauth_enabled, sizeof(arm[i].pauth_enabled), limit) ||
+                 !core_write_arm_note(file, offset, AARCH64_NT_ARM_PACA_KEYS, arm[i].pauth_keys,
+                    AARCH64_PAC_ADDRESS_KEY_COUNT * sizeof(arm[i].pauth_keys[0]), limit))) return 0;
+            if ((session->pauth_caps & AARCH64_HWCAP_PACG) &&
+                !core_write_arm_note(file, offset, AARCH64_NT_ARM_PACG_KEYS,
+                    &arm[i].pauth_keys[AARCH64_PAC_ADDRESS_KEY_COUNT], sizeof(arm[i].pauth_keys[0]), limit)) return 0;
+            if (!core_write_arm_note(file, offset, AARCH64_NT_ARM_TAGGED_ADDR_CTRL,
+                    &arm[i].tagged_addr_ctrl, sizeof(arm[i].tagged_addr_ctrl), limit)) return 0;
+            if (session->has_gcs && !core_write_arm_note(file, offset, AARCH64_NT_ARM_GCS,
+                    &arm[i].gcs, sizeof(arm[i].gcs), limit)) return 0;
+        }
+        return 1;
+    }
+#endif
+    return core_write(file, offset, notes, session->count * session->notesize, limit);
 }
 
 /* Snapshot each decision once: neither a racing proc write nor inode metadata
@@ -209,6 +379,55 @@ static uint64_t core_map_size(struct kernel_mm *mm,struct kernel_mm_proc_map *ma
     return 0;
 }
 
+#if defined(BOAROS_ARCH_AARCH64)
+static int core_write_mte_headers(struct kernel_vfs_file *file, uint64_t *offset, uint64_t next,
+                                  const struct kernel_mm_proc_map *maps, uint32_t count, uint64_t limit)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct kernel_mm_proc_map *map = &maps[i];
+        if (!(map->permissions & KERNEL_MM_MTE)) continue;
+        uint64_t bytes = (map->dump_size / BOAROS_PAGE_SIZE) * AARCH64_MTE_PACKED_PAGE;
+        struct kernel_elf64_program_header header = {
+            .type = AARCH64_PT_MEMTAG_MTE, .offset = next, .virtual_address = map->start,
+            .file_size = bytes, .memory_size = map->end - map->start,
+        };
+        if (bytes > UINT64_MAX - next || !core_write(file, offset, &header, sizeof(header), limit))
+            return 0;
+        next += bytes;
+    }
+    return 1;
+}
+
+static int core_write_mte_pages(struct kernel_vfs_file *file, uint64_t *offset, struct kernel_mm *mm,
+                                const struct kernel_mm_proc_map *maps, uint32_t count,
+                                uint64_t *scratch, uint64_t limit)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct kernel_mm_proc_map *map = &maps[i];
+        if (!(map->permissions & KERNEL_MM_MTE)) continue;
+        uint64_t end = map->start + map->dump_size;
+        for (uint64_t address = map->start; address < end;) {
+            uint64_t pages = (end - address) / BOAROS_PAGE_SIZE;
+            if (pages > BOAROS_PAGE_SIZE / AARCH64_MTE_PACKED_PAGE)
+                pages = BOAROS_PAGE_SIZE / AARCH64_MTE_PACKED_PAGE;
+            if (*offset > limit) return 0;
+            uint64_t available = (limit - *offset) / AARCH64_MTE_PACKED_PAGE;
+            if (pages > available) pages = available;
+            if (!pages) return 0;
+            size_t bytes = pages * AARCH64_MTE_PACKED_PAGE;
+            memset(scratch, 0, bytes);
+            int nonzero = 0;
+            for (size_t page = 0; page < pages; ++page, address += BOAROS_PAGE_SIZE)
+                nonzero |= kernel_mm_core_mte_tags(mm, address,
+                    scratch + page * (AARCH64_MTE_PACKED_PAGE / sizeof(*scratch)));
+            if (!nonzero) *offset += bytes;
+            else if (!core_write(file, offset, scratch, bytes, limit)) return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
 int process_core_dump(struct kernel_task *task,unsigned signal)
 {
     struct kernel_rlimit64 core, fsize;
@@ -232,15 +451,27 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
     if (!remote_locked || kernel_mm_proc_maps_snapshot(&task->mm,heap,&maps,&count)) goto out;
     if (count>=65534 || kernel_task_io_buffer_acquire(&scratch,task->mm.allocator)) goto out;
     unsigned filter=kernel_mm_coredump_filter_get(&task->mm);
+    uint32_t phnum = count + 1;
+#if defined(BOAROS_ARCH_AARCH64)
+    unsigned tagged_maps = 0;
+    int mte = (aarch64_user_hwcap2() & AARCH64_HWCAP2_MTE) != 0;
+#endif
     for (uint32_t i=0;i<count;i++) {
         maps[i].dump_size=core_map_size(&task->mm,&maps[i],filter);
         if (maps[i].dump_size==UINT64_MAX) goto out;
+#if defined(BOAROS_ARCH_AARCH64)
+        if (mte && (maps[i].permissions & KERNEL_MM_MTE)) ++tagged_maps;
+#endif
     }
-    size_t notesize=session->count*session->notesize;
+#if defined(BOAROS_ARCH_AARCH64)
+    phnum += tagged_maps;
+#endif
+    if (phnum >= UINT16_MAX) goto out;
+    size_t notesize=core_total_notes_size(session);
     struct core_header header={.ident={0x7f,'E','L','F',2,1,1},.type=4,
         .machine=ARCH_ELF_MACHINE,.version=1,.phoff=64,.ehsize=64,
-        .phentsize=56,.phnum=(uint16_t)(count+1)};
-    uint64_t noteoff=64+(uint64_t)(count+1)*56;
+        .phentsize=56,.phnum=(uint16_t)phnum};
+    uint64_t noteoff=64+(uint64_t)phnum*56;
     uint64_t dataoff=(noteoff+notesize+BOAROS_PAGE_SIZE-1)&~(uint64_t)(BOAROS_PAGE_SIZE-1);
     if (dataoff>limit) goto out;
     paths=kernel_fs_context_snapshot(&task->fs);
@@ -273,7 +504,10 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
         if (!core_write(&file,&offset,&ph,sizeof(ph),limit)) goto out;
         next+=bytes;
     }
-    if (!core_write(&file,&offset,session->notes,notesize,limit)) goto out;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (tagged_maps && !core_write_mte_headers(&file, &offset, next, maps, count, limit)) goto out;
+#endif
+    if (!core_write_notes(&file, &offset, session, limit)) goto out;
     dumped=1;offset=dataoff;
     for (uint32_t i=0;i<count;i++) {
         struct kernel_mm_proc_map *map=&maps[i];
@@ -298,6 +532,10 @@ int process_core_dump(struct kernel_task *task,unsigned signal)
             else if (!core_write(&file,&offset,scratch.data,BOAROS_PAGE_SIZE,limit)) goto out;
         }
     }
+#if defined(BOAROS_ARCH_AARCH64)
+    if (tagged_maps && !core_write_mte_pages(&file, &offset, &task->mm, maps, count, scratch.data, limit))
+        goto out;
+#endif
 out:
     kernel_fs_paths_release(&paths);
     if (opened) {
@@ -311,6 +549,6 @@ out:
     }
     if (remote_locked) kernel_mm_core_end(&task->mm);
     core_release(task->group_leader,session,dumped);
-    kernel_heap_release(heap,session);
+    core_dispose(heap, session);
     return dumped;
 }

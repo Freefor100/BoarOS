@@ -11,7 +11,7 @@ void abi_mknod_cases(void)
     long fd = abi_open("/created-null", 2);
     abi_record("mknod.null-write", fd < 0 ? fd : SC3(64, fd, "abc", 3), -1, -1, 0, 0, 0);
     if (fd >= 0) abi_require(SC1(57, fd) == 0);
-    long dir = abi_open("/dev", 0x10000);
+    long dir = abi_open("/dev", ABI_O_DIRECTORY);
     abi_require(dir >= 0);
     abi_record("mknod.zero-dirfd", SC4(33, dir, "created-zero", 0020600, 0x105), -1, -1, 0, 0, 0);
     fd = SC4(56, dir, "created-zero", 0, 0);

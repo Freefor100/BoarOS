@@ -71,14 +71,14 @@ flowchart LR
 
 ### 5.1 客体内原生 C 编译与完整 Lua 5.4.3 构建
 
-- **五阶段离线编译探针（`tests/workloads/toolchain/offline_c.c`）**：固定 Linux 与 BoarOS 运行同一静态 `/init`，解包来自官方 **Alpine Linux v3.22 `riscv64`** 的 16 个原生 APK 闭包（GCC 14.2.0-r6、binutils 2.44-r3、GNU Make 4.4.1-r3、musl 1.2.5-r12 及完整依赖库），在客体内依次执行：
+- **五阶段离线编译探针（`tests/workloads/toolchain/offline_c.c`）**：对照使用同一静态 `/init` 和从固定软件包解出的客体工具链。RISC-V 使用官方 Alpine Linux v3.22 `riscv64` 的 16 个软件包。AArch64 使用 v3.23 `aarch64` 的 16 个软件包，包括 GCC 15.2.0-r2、binutils 2.45.1-r0、GNU Make 4.4.1-r3、musl 1.2.5-r24 及依赖库。软件包版本和 SHA-256 摘要固定在 `references/sources.tsv`。客体内依次完成以下阶段。
   1. `-E` 预处理（生成 `.i`）
   2. `-S -O2` 编译（生成 `.s`）
   3. `as` 汇编（生成 `.o`）
   4. `-static -no-pie` 链接（生成可执行 ELF）
   5. 运行新生成的可执行文件并捕获输出
-  - 每阶段将结果写入 `/work/stages.tsv` 并对产物和目录执行 `fsync`。宿主机在重放 ext4 日志后提取双侧全部产物，要求五阶段均以退出码 0 完成、全部中间/最终产物 **SHA-256 逐项一致**且文件系统检查通过。该探针同时支持 `tmpfs` 工作目录模式（将 `/work` 挂载为 64 MiB `tmpfs` 执行编译，结束后把产物拷贝至 `/offline-evidence` 供宿主核验）。
-- **原版 Lua 5.4.3 工程构建（`make test-offline-project-riscv`）**：在客体内直接调用原生 GNU Make 与 GCC 编译未修改的 Lua 5.4.3，覆盖干净 `-j1` 构建、无变化增量构建、单源文件增量编译、`clean` 重建、语法错误恢复、基于默认 **FIFO 令牌槽（jobserver）**的 `-j2` 并行构建、递归 jobserver 令牌回收及运行产出的 `lua`/`luac` 与 C 共享模块。
+  - 每阶段将结果写入 `/work/stages.tsv`，对产物和目录执行 `fsync`，并核对五阶段的退出码均为 0。宿主机提取全部中间文件和最终产物，并逐项比较 SHA-256 摘要。AArch64 的客体程序在关机前把根文件系统重新挂载为只读，宿主机用 `e2fsck -fn` 核对磁盘，要求检查结果无需日志恢复或修复。两种架构均可把 `/work` 挂载为 64 MiB 的临时文件系统（Temporary File System，tmpfs），关机前将产物复制到根盘的 `/offline-evidence`。
+- **原版 Lua 5.4.3 工程构建（`make test-offline-project-riscv` / `make test-offline-project-aarch64`）**：在客体内直接调用原生 GNU Make 与 GCC 构建 Lua 5.4.3。测试使用上游构建规则，覆盖干净构建、无变化和单源文件变化的增量构建、语法错误恢复、`-j2`、递归构建使用的先进先出（First-In, First-Out，FIFO）令牌通道和中断后的子进程回收。客体执行编译生成的解释器、字节码、嵌入式程序和共享模块。AArch64 的宿主验收还比较两个客体生成的 `lua`、`luac` 和 `liblua.a` 摘要。
 
 ### 5.2 SQLite 3.53.4 事务日志与 NBD 断电故障矩阵
 
@@ -137,7 +137,10 @@ make prepare-offline-c-toolchain
 make test-offline-c-baseline-riscv   # 诊断基线：故意不装编译器，验证停在 preprocess:exec:2
 make test-offline-c-riscv            # 严格五阶段编译与 SHA-256 双侧一致校验
 make test-offline-c-tmpfs-riscv      # tmpfs 工作目录编译校验
+make test-offline-c-aarch64          # AArch64 EL1 和 EL2，ext4 工作目录
+make test-offline-c-tmpfs-aarch64    # AArch64 EL1 和 EL2，tmpfs 工作目录
 make test-offline-project-riscv      # 原版 Lua 5.4.3 多场景与 -j2 FIFO jobserver 构建
+make test-offline-project-aarch64    # 同一 Lua 工程，AArch64 EL1，比较生成的产物
 
 # 5. SQLite 3.53.4 回滚 / WAL 与 NBD 断电故障矩阵
 make test-nbd-host

@@ -22,6 +22,10 @@ struct kernel_futex_key;
 #define KERNEL_MM_WRITE (UINT32_C(1) << 1U)
 #define KERNEL_MM_EXECUTE (UINT32_C(1) << 2U)
 #define KERNEL_MM_USER (UINT32_C(1) << 3U)
+#define KERNEL_MM_BTI (UINT32_C(1) << 4U) /* AArch64 mapping attribute. */
+#define KERNEL_MM_MTE (UINT32_C(1) << 5U) /* AArch64 tagged mapping attribute. */
+#define KERNEL_MM_GCS (UINT32_C(1) << 6U) /* AArch64 control-stack mapping type. */
+#define KERNEL_MM_GCS_ACCESS (UINT32_C(1) << 7U) /* An architected control-stack access fault. */
 
 /* Architecture-neutral placement policy used by anonymous mmap. */
 #define KERNEL_MM_MAP_FIXED (UINT32_C(1) << 0U)
@@ -136,6 +140,9 @@ enum kernel_mm_status kernel_mm_pin_user_page(
  * no page is faulted in and no MM editor is waited for. */
 enum kernel_mm_status kernel_mm_try_pin_user_page(const struct kernel_mm *,
     uint64_t address,uint32_t access,struct kernel_mm_user_pin *);
+/* Fetch one aligned instruction from a resident executable mapping. */
+enum kernel_mm_status kernel_mm_try_read_user_instruction(const struct kernel_mm *,
+    uint64_t pc, uint32_t *instruction);
 /* Resident writable RAM only. ACCESS/NOT_MAPPED prove an invalid destination;
  * CONFLICT means that fault handling or a blocking owner would be needed. */
 enum kernel_mm_status kernel_mm_try_pin_ready_user_write(const struct kernel_mm *,
@@ -175,7 +182,7 @@ bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *, ui
     const struct kernel_mm_copy_source_page *, unsigned count);
 #endif
 
-#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS == 1)
+#if defined(__riscv) || BOAROS_MAX_CPUS == 1
 #define KERNEL_MM_COPY_READY_PAGES 16U
 #endif
 #if defined(__riscv)
@@ -205,6 +212,13 @@ unsigned kernel_mm_copy_to_missing_anon_pages(struct kernel_mm *, uint64_t first
  * COW without changing VMA/PTE permissions. Errors retain the true prefix. */
 int kernel_mm_remote_transfer(struct kernel_mm *, uint64_t address, void *buffer,
     size_t length, int writing, int force, size_t *copied);
+#if defined(BOAROS_ARCH_AARCH64)
+/* One base page of a stopped target. A zero count validates the location. */
+int kernel_mm_remote_mte_tags(struct kernel_mm *, uint64_t address, unsigned char *tags,
+                             size_t count, int writing);
+/* The core writer owns a frozen MM. Missing or uninitialized pages have zero tags. */
+int kernel_mm_core_mte_tags(struct kernel_mm *, uint64_t address, uint64_t *tags);
+#endif
 
 /* Fatal-exit caller has stopped every MM user. Fail rather than overlap an
  * existing remote writer; subsequent ptrace/process_vm writes are rejected. */
@@ -256,11 +270,12 @@ enum kernel_mm_status kernel_mm_vma_insert_anon(
     enum kernel_vma_role role,
     enum kernel_vma_fault_policy fault_policy);
 
-/* Maps normalized PT_LOAD runs and keeps one source reference in this MM. */
+/* Maps normalized PT_LOAD runs and keeps one source reference in this MM.
+ * Execute attributes only apply to executable runs. */
 enum kernel_mm_status kernel_mm_map_elf_source(
     struct kernel_mm *mm,
     struct kernel_elf64_source *source,
-    uint64_t load_bias);
+    uint64_t load_bias, uint32_t execute_attributes);
 
 /* The main executable is a distinct MM owner, independent of PT_INTERP. */
 enum kernel_mm_status kernel_mm_set_executable(
@@ -415,6 +430,11 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(
 enum kernel_mm_status kernel_mm_mmap_hugetlb(struct kernel_mm *,
     uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags,
     int shared, int noreserve, uint64_t *address);
+#if defined(BOAROS_ARCH_AARCH64)
+/* token_offset is UINT64_MAX when the caller requests a zero-filled stack. */
+enum kernel_mm_status kernel_mm_map_shadow_stack(struct kernel_mm *, uint64_t hint,
+    uint64_t length, uint64_t token_offset, uint64_t *address);
+#endif
 enum kernel_mm_status kernel_mm_mmap_hugetlb_file(struct kernel_mm *,
     struct kernel_open_file_description *, uint64_t hint, uint64_t length,
     uint64_t offset, uint32_t permissions, uint32_t flags, int noreserve, uint64_t *address);

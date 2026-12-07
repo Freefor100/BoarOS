@@ -12,7 +12,7 @@
 
 ### `mq_open`
 
-- **编号与原型**：RV64 / LA64 `180`
+- **编号与原型**：RV64 / LA64 / AArch64 `180`
   ```c
   mqd_t mq_open(const char *name, int oflag, umode_t mode, struct mq_attr *attr);
   ```
@@ -28,7 +28,7 @@
 
 ### `mq_unlink`
 
-- **编号与原型**：RV64 / LA64 `181`
+- **编号与原型**：RV64 / LA64 / AArch64 `181`
   ```c
   int mq_unlink(const char *name);
   ```
@@ -37,7 +37,7 @@
 
 ### `mq_timedsend`
 
-- **编号与原型**：RV64 / LA64 `182`
+- **编号与原型**：RV64 / LA64 / AArch64 `182`
   ```c
   int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
                    unsigned int msg_prio, const struct __kernel_timespec *abs_timeout);
@@ -51,7 +51,7 @@
 
 ### `mq_timedreceive`
 
-- **编号与原型**：RV64 / LA64 `183`
+- **编号与原型**：RV64 / LA64 / AArch64 `183`
   ```c
   ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr, size_t msg_len,
                           unsigned int *msg_prio, const struct __kernel_timespec *abs_timeout);
@@ -65,7 +65,7 @@
 
 ### `mq_notify`
 
-- **编号与原型**：RV64 / LA64 `184`
+- **编号与原型**：RV64 / LA64 / AArch64 `184`
   ```c
   int mq_notify(mqd_t mqdes, const struct sigevent *sevp);
   ```
@@ -79,7 +79,7 @@
 
 ### `mq_getsetattr`
 
-- **编号与原型**：RV64 / LA64 `185`
+- **编号与原型**：RV64 / LA64 / AArch64 `185`
   ```c
   /* 内核原始接口对应 C 库的 mq_getattr(3) 与 mq_setattr(3) */
   long ret = syscall(SYS_mq_getsetattr, mqdes, &newattr, &oldattr);
@@ -95,7 +95,7 @@
 
 ### `msgget`
 
-- **编号与原型**：RV64 / LA64 `186`（实现于 [kernel/syscall/msg.c](../../kernel/syscall/msg.c) 与 [kernel/msg.c](../../kernel/msg.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `186`（实现于 [kernel/syscall/msg.c](../../kernel/syscall/msg.c) 与 [kernel/msg.c](../../kernel/msg.c)）
   ```c
   int msgget(key_t key, int msgflg);
   ```
@@ -107,7 +107,7 @@
 
 ### `msgctl`
 
-- **编号与原型**：RV64 / LA64 `187`（实现于 [kernel/msg.c](../../kernel/msg.c) 第 904 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `187`（实现于 [kernel/msg.c](../../kernel/msg.c)）
   ```c
   int msgctl(int msqid, int cmd, struct msqid_ds *buf);
   ```
@@ -121,7 +121,7 @@
 
 ### `msgrcv`
 
-- **编号与原型**：RV64 / LA64 `188`
+- **编号与原型**：RV64 / LA64 / AArch64 `188`
   ```c
   ssize_t msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg);
   ```
@@ -136,7 +136,7 @@
 
 ### `msgsnd`
 
-- **编号与原型**：RV64 / LA64 `189`
+- **编号与原型**：RV64 / LA64 / AArch64 `189`
   ```c
   int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg);
   ```
@@ -151,7 +151,7 @@
 
 ### `semget`
 
-- **编号与原型**：RV64 / LA64 `190`（实现于 [kernel/syscall/sem.c](../../kernel/syscall/sem.c) 与 [kernel/sem.c](../../kernel/sem.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `190`（实现于 [kernel/syscall/sem.c](../../kernel/syscall/sem.c) 与 [kernel/sem.c](../../kernel/sem.c)）
   ```c
   int semget(key_t key, int nsems, int semflg);
   ```
@@ -160,7 +160,7 @@
 
 ### `semctl`
 
-- **编号与原型**：RV64 / LA64 `191`
+- **编号与原型**：RV64 / LA64 / AArch64 `191`
   ```c
   int semctl(int semid, int semnum, int cmd, ... /* union semun arg */);
   ```
@@ -172,7 +172,7 @@
 
 ### `semtimedop`
 
-- **编号与原型**：RV64 / LA64 `192`
+- **编号与原型**：RV64 / LA64 / AArch64 `192`
   ```c
   int semtimedop(int semid, struct sembuf *sops, size_t nsops,
                  const struct __kernel_timespec *timeout);
@@ -187,7 +187,7 @@
 
 ### `semop`
 
-- **编号与原型**：RV64 / LA64 `193`
+- **编号与原型**：RV64 / LA64 / AArch64 `193`
   ```c
   int semop(int semid, struct sembuf *sops, size_t nsops);
   ```
@@ -202,7 +202,7 @@
 
 ### `shmget`
 
-- **编号与原型**：RV64 / LA64 `194`（实现于 [mm/shm.c](../../mm/shm.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `194`（实现于 [mm/shm.c](../../mm/shm.c)）
   ```c
   int shmget(key_t key, size_t size, int shmflg);
   ```
@@ -216,7 +216,7 @@
 
 ### `shmctl`
 
-- **编号与原型**：RV64 / LA64 `195`
+- **编号与原型**：RV64 / LA64 / AArch64 `195`
   ```c
   int shmctl(int shmid, int cmd, struct shmid_ds *buf);
   ```
@@ -229,7 +229,7 @@
 
 ### `shmat`
 
-- **编号与原型**：RV64 / LA64 `196`（实现于 [mm/shm.c](../../mm/shm.c) 与 [mm/mm.c](../../mm/mm.c) 第 5332 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `196`（实现于 [mm/shm.c](../../mm/shm.c) 与 [mm/mm.c](../../mm/mm.c)）
   ```c
   void *shmat(int shmid, const void *shmaddr, int shmflg);
   ```
@@ -241,7 +241,7 @@
 
 ### `shmdt`
 
-- **编号与原型**：RV64 / LA64 `197`
+- **编号与原型**：RV64 / LA64 / AArch64 `197`
   ```c
   int shmdt(const void *shmaddr);
   ```

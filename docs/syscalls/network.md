@@ -2,11 +2,11 @@
 
 本页说明 BoarOS 在套接字网络、Unix 域通信、Netlink 路由管理与分组环形抓取方面的 18 个系统调用。底层传输栈与过滤机制见 [网络模块文档](../modules/kernel-network.md) 与 [net/rtnetlink.h](../../net/rtnetlink.h)。下文负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
 
-### 全局协议族、标志与控制消息范围
+## 全局协议族、标志与控制消息范围
 
-- **支持地址族**（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 26–47、737–789 行，其余族返 `-EAFNOSUPPORT`）：
+- **支持地址族**（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)，其余族返 `-EAFNOSUPPORT`）：
   - `AF_UNIX(1)`：`SOCK_STREAM(1)`、`DGRAM(2)`、`SEQPACKET(5)`（`protocol = 0` 或 `1`；支持路径/抽象名/自动绑定）。
-  - `AF_INET(2)`：`STREAM`（TCP）、`DGRAM`（UDP）、`RAW(3)`（**仅支持 `IPPROTO_ICMP(1)`** 且需 `CAP_NET_RAW`）。
+  - `AF_INET(2)`：`STREAM`（TCP）、`DGRAM`（UDP）、`RAW(3)`（支持 `IPPROTO_ICMP(1)` 与 `IPPROTO_IGMP(2)` 且需 `CAP_NET_RAW`）。
   - `AF_INET6(10)`：`STREAM`（TCP）、`DGRAM`（UDP）；**不支持 `AF_INET6` `SOCK_RAW`**。
   - `AF_NETLINK(16)`：`RAW`/`DGRAM`，协议为 `NETLINK_ROUTE(0)` 或 `NETLINK_SOCK_DIAG(4)`。后者提供 IPv4、IPv6 TCP 和 UDP 的批量诊断查询。`bind` 多播组 `!= 0` 返回 `-EOPNOTSUPP`。
   - `AF_PACKET(17)`：`RAW`/`DGRAM`（需 `CAP_NET_RAW`），支持 v3 捕获环与 `mmap`（`connect`/`listen`/`accept`/`getpeername`/`shutdown` 返 `-EOPNOTSUPP`）。
@@ -16,7 +16,7 @@
 
 ## `socket`
 
-- **编号与原型**：RV64 / LA64 `198`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 791–822 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `198`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int socket(int domain, int type, int protocol);
   /* 原始陷入示例 */
@@ -26,7 +26,7 @@
 
 ## `socketpair`
 
-- **编号与原型**：RV64 / LA64 `199`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 824–863 行与 [fs/files/socket.c](../../fs/files/socket.c) 第 201–288 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `199`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)与 [fs/files/socket.c](../../fs/files/socket.c)）
   ```c
   int socketpair(int domain, int type, int protocol, int sv[2]);
   ```
@@ -34,7 +34,7 @@
 
 ## `bind`
 
-- **编号与原型**：RV64 / LA64 `200`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 865–899 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `200`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
   ```
@@ -42,7 +42,7 @@
 
 ## `listen`
 
-- **编号与原型**：RV64 / LA64 `201`（[net/socket.c](../../net/socket.c) 第 4919–4948 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `201`（[net/socket.c](../../net/socket.c)）
   ```c
   int listen(int sockfd, int backlog);
   ```
@@ -50,7 +50,7 @@
 
 ## `accept`
 
-- **编号与原型**：RV64 / LA64 `202`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1455–1466 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `202`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
   ```
@@ -58,7 +58,7 @@
 
 ## `connect`
 
-- **编号与原型**：RV64 / LA64 `203`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1392–1405 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `203`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
   ```
@@ -66,7 +66,7 @@
 
 ## `getsockname`
 
-- **编号与原型**：RV64 / LA64 `204`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1384–1391 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `204`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
   ```
@@ -74,7 +74,7 @@
 
 ## `getpeername`
 
-- **编号与原型**：RV64 / LA64 `205`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1385–1391 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `205`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
   ```
@@ -82,7 +82,7 @@
 
 ## `sendto`
 
-- **编号与原型**：RV64 / LA64 `206`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1406–1447 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `206`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
                  const struct sockaddr *dest_addr, socklen_t addrlen);
@@ -91,7 +91,7 @@
 
 ## `recvfrom`
 
-- **编号与原型**：RV64 / LA64 `207`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1295–1358、1480–1497 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `207`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
                    struct sockaddr *src_addr, socklen_t *addrlen);
@@ -100,7 +100,7 @@
 
 ## `setsockopt`
 
-- **编号与原型**：RV64 / LA64 `208`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 305–723 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `208`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
   ```
@@ -114,7 +114,7 @@
 
 ## `getsockopt`
 
-- **编号与原型**：RV64 / LA64 `209`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 610–723 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `209`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
   ```
@@ -122,7 +122,7 @@
 
 ## `shutdown`
 
-- **编号与原型**：RV64 / LA64 `210`（[net/socket.c](../../net/socket.c) 第 8096–8136 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `210`（[net/socket.c](../../net/socket.c)）
   ```c
   int shutdown(int sockfd, int how);
   ```
@@ -130,7 +130,7 @@
 
 ## `sendmsg`
 
-- **编号与原型**：RV64 / LA64 `211`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1036–1200 行与 [kernel/syscall/socket_control.c](../../kernel/syscall/socket_control.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `211`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)与 [kernel/syscall/socket_control.c](../../kernel/syscall/socket_control.c)）
   ```c
   ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags);
   ```
@@ -138,7 +138,7 @@
 
 ## `recvmsg`
 
-- **编号与原型**：RV64 / LA64 `212`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1036–1200 行与 [kernel/syscall/socket_control.c](../../kernel/syscall/socket_control.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `212`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)与 [kernel/syscall/socket_control.c](../../kernel/syscall/socket_control.c)）
   ```c
   ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
   ```
@@ -146,7 +146,7 @@
 
 ## `accept4`
 
-- **编号与原型**：RV64 / LA64 `242`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 118–124、1456–1466 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `242`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
   ```
@@ -154,7 +154,7 @@
 
 ## `recvmmsg`
 
-- **编号与原型**：RV64 / LA64 `243`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1202–1293 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `243`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen,
                int flags, struct __kernel_timespec *timeout);
@@ -163,7 +163,7 @@
 
 ## `sendmmsg`
 
-- **编号与原型**：RV64 / LA64 `269`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c) 第 1202–1293 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `269`（[kernel/syscall/socket.c](../../kernel/syscall/socket.c)）
   ```c
   int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags);
   ```

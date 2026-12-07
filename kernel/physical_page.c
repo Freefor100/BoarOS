@@ -4,6 +4,9 @@
 #include <kernel/console.h>
 #include <kernel/page.h>
 #include <kernel/physical_page.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#endif
 
 #include <stdint.h>
 #include <string.h>
@@ -798,7 +801,80 @@ enum {
     PAGE_FLAG_DIRTY = 1U << 4, PAGE_FLAG_WRITEBACK = 1U << 8, PAGE_FLAG_BUDDY = 1U << 10,
     PAGE_STATE_THP = 1U << 15, PAGE_FLAG_COMPOUND_HEAD = 1U << 15,
     PAGE_FLAG_COMPOUND_TAIL = 1U << 16, PAGE_FLAG_THP = 1U << 22,
+#if defined(BOAROS_ARCH_AARCH64)
+    PAGE_STATE_MTE_PREPARING = 1U << 12, PAGE_STATE_MTE_READY = 1U << 13,
+    PAGE_STATE_MTE_MASK = PAGE_STATE_MTE_PREPARING | PAGE_STATE_MTE_READY,
+#else
+    PAGE_STATE_MTE_MASK = 0,
+#endif
 };
+
+#if defined(BOAROS_ARCH_AARCH64)
+static void replace_page_state_bits(struct physical_page_metadata *page, uint16_t mask, uint16_t bits)
+{
+    uint16_t previous = __atomic_load_n(&page->cache_state, __ATOMIC_RELAXED);
+    do {
+        uint16_t next = (previous & ~mask) | bits;
+        if (__atomic_compare_exchange_n(&page->cache_state, &previous, next, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    } while (1);
+}
+
+static struct physical_page_metadata *allocated_tag_metadata(struct physical_page_allocator *a,
+    uint64_t physical, unsigned order)
+{
+    uint32_t index;
+    if (!page_lookup(a, physical, NULL, &index)) __builtin_trap();
+    struct physical_page_metadata *page = &a->metadata[index];
+    /* Holding the allocation reference excludes free, reuse and splitting. */
+    if (page->state != PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || page->order != order)
+        __builtin_trap();
+    return page;
+}
+
+static int begin_tag_preparation(struct physical_page_metadata *page)
+{
+    /* The frame's first publisher initializes the tags. Keep its CPU
+     * available until publication so a second mapper can wait without a
+     * scheduler dependency. A fresh allocation starts with neither bit. */
+    uint16_t state = __atomic_load_n(&page->cache_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (state & PAGE_STATE_MTE_READY) return 0;
+        if (!(state & PAGE_STATE_MTE_PREPARING) &&
+            __atomic_compare_exchange_n(&page->cache_state, &state, state | PAGE_STATE_MTE_PREPARING,
+                                        1, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) return 1;
+        __asm__ volatile("yield");
+        state = __atomic_load_n(&page->cache_state, __ATOMIC_ACQUIRE);
+    }
+}
+
+void aarch64_physical_prepare_mte_tags(struct physical_page_allocator *a, uint64_t physical, unsigned order)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    struct physical_page_metadata *page = allocated_tag_metadata(a, physical, order);
+    if (!begin_tag_preparation(page)) return;
+    aarch64_mte_clear_tags(physical, (uint64_t)BOAROS_PAGE_SIZE << order);
+    replace_page_state_bits(page, PAGE_STATE_MTE_MASK, PAGE_STATE_MTE_READY);
+}
+
+int aarch64_physical_mte_tags_ready(struct physical_page_allocator *a, uint64_t physical, unsigned order)
+{
+    const struct physical_page_metadata *page = allocated_tag_metadata(a, physical, order);
+    return (__atomic_load_n(&page->cache_state, __ATOMIC_ACQUIRE) & PAGE_STATE_MTE_READY) != 0;
+}
+
+int aarch64_physical_copy_mte_tags(struct physical_page_allocator *a, uint64_t destination,
+                                   uint64_t source, unsigned order)
+{
+    if (!aarch64_physical_mte_tags_ready(a, source, order)) return 0;
+    KERNEL_IRQ_SCOPE(irq);
+    struct physical_page_metadata *copy = allocated_tag_metadata(a, destination, order);
+    if (!begin_tag_preparation(copy)) __builtin_trap();
+    aarch64_mte_copy_tags(destination, source, (uint64_t)BOAROS_PAGE_SIZE << order);
+    replace_page_state_bits(copy, PAGE_STATE_MTE_MASK, PAGE_STATE_MTE_READY);
+    return 1;
+}
+#endif
 
 void physical_page_publish_cache_state(struct physical_page_allocator *allocator,
     uint64_t address, int dirty, int writeback)
@@ -807,9 +883,14 @@ void physical_page_publish_cache_state(struct physical_page_allocator *allocator
     if (!page_lookup(allocator,address,NULL,&index)) __builtin_trap();
     struct physical_page_metadata *page=&allocator->metadata[index];
     if (page->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || page->order) __builtin_trap();
-    uint16_t flags=(page->cache_state&PAGE_STATE_CGROUP) |
-        (dirty ? PAGE_FLAG_DIRTY : 0) | (writeback ? PAGE_FLAG_WRITEBACK : 0);
-    __atomic_store_n(&page->cache_state,flags,__ATOMIC_RELAXED);
+    uint16_t flags = (dirty ? PAGE_FLAG_DIRTY : 0) | (writeback ? PAGE_FLAG_WRITEBACK : 0);
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active()) {
+        replace_page_state_bits(page, PAGE_FLAG_DIRTY | PAGE_FLAG_WRITEBACK, flags);
+        return;
+    }
+#endif
+    __atomic_store_n(&page->cache_state, flags | (page->cache_state & PAGE_STATE_CGROUP), __ATOMIC_RELAXED);
 }
 
 unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
@@ -836,7 +917,8 @@ unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
         struct buddy_owner owner;
         if (!owner_walk(allocator,root,index,&owner,NULL)) __builtin_trap();
         if (owner.state==BUDDY_ALLOCATED) {
-            uint16_t flags=__atomic_load_n(&allocator->metadata[owner.first].cache_state,__ATOMIC_RELAXED)&~PAGE_STATE_CGROUP;
+            uint16_t flags = __atomic_load_n(&allocator->metadata[owner.first].cache_state, __ATOMIC_RELAXED) &
+                ~(PAGE_STATE_CGROUP | PAGE_STATE_MTE_MASK);
             if (!owner.order && owner.first==index) output[i]=flags;
             else if (flags&PAGE_STATE_THP) output[i]=PAGE_FLAG_THP |
                 (owner.first==index ? PAGE_FLAG_COMPOUND_HEAD : PAGE_FLAG_COMPOUND_TAIL);
@@ -1411,11 +1493,12 @@ static void reclaim_hooks_release(struct physical_page_reclaim_hooks *hooks)
  * count do not change: ownership changes from one extent to its base pages. */
 static void split_allocated_pages(struct physical_page_allocator *a,
     const struct physical_page_root *root, uint64_t node, uint32_t page,
-    unsigned order, struct page_work *work,struct kernel_cgroup *charge)
+    unsigned order, struct page_work *work,struct kernel_cgroup *charge, uint16_t tag_state)
 {
     if (!order) {
         tree_set(a, root, node, BUDDY_ALLOCATED, work);
         mark_head(a, page, 0, PHYSICAL_PAGE_STATE_ALLOCATED_HEAD, work);
+        if (tag_state) a->metadata[page].cache_state |= tag_state;
         if(charge)set_cgroup_owner(&a->metadata[page],kernel_cgroup_get(charge));
         return;
     }
@@ -1423,9 +1506,9 @@ static void split_allocated_pages(struct physical_page_allocator *a,
         tree_get(a, root, 2*node+2, work) != BUDDY_INACTIVE)
         __builtin_trap();
     tree_set(a, root, node, BUDDY_SPLIT, work);
-    split_allocated_pages(a, root, 2*node+1, page, order-1, work,charge);
+    split_allocated_pages(a, root, 2*node+1, page, order-1, work,charge,tag_state);
     split_allocated_pages(a, root, 2*node+2,
-        page+(uint32_t)order_page_count(order-1), order-1, work,charge);
+        page+(uint32_t)order_page_count(order-1), order-1, work,charge,tag_state);
 }
 
 void physical_page_mark_thp(struct physical_page_allocator *a,uint64_t address)
@@ -1434,7 +1517,7 @@ void physical_page_mark_thp(struct physical_page_allocator *a,uint64_t address)
     uint32_t index;
     if (!page_lookup_work(a,address,0,&index,&work) || !a->metadata[index].order ||
         a->metadata[index].state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD ||
-        (a->metadata[index].cache_state&~PAGE_STATE_CGROUP))
+        (a->metadata[index].cache_state & ~(PAGE_STATE_CGROUP | PAGE_STATE_MTE_MASK)))
         __builtin_trap();
     a->metadata[index].cache_state|=PAGE_STATE_THP;
     __atomic_fetch_add(&a->transparent_huge_pages,order_page_count(a->metadata[index].order),__ATOMIC_RELAXED);
@@ -1465,6 +1548,10 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
             __builtin_trap();
         if (!offset) __atomic_fetch_sub(&a->transparent_huge_pages,pages,__ATOMIC_RELAXED);
         struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[index]);
+        uint16_t tag_state = a->metadata[index].cache_state & PAGE_STATE_MTE_MASK;
+#if defined(BOAROS_ARCH_AARCH64)
+        if (tag_state & PAGE_STATE_MTE_PREPARING) __builtin_trap();
+#endif
         /* Both subtrees remain valid, independently owned allocations at
          * every unlock. Work on at most sixteen base pages per critical section. */
         while (owner.order>group_order) {
@@ -1476,6 +1563,10 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
             tree_set(a,owner.root,left+1,BUDDY_ALLOCATED,&work);
             mark_head(a,index,next_order,PHYSICAL_PAGE_STATE_ALLOCATED_HEAD,&work);
             mark_head(a,right_page,next_order,PHYSICAL_PAGE_STATE_ALLOCATED_HEAD,&work);
+            if (tag_state) {
+                a->metadata[index].cache_state |= tag_state;
+                a->metadata[right_page].cache_state |= tag_state;
+            }
             if(charge) {
                 set_cgroup_owner(&a->metadata[index],charge);
                 set_cgroup_owner(&a->metadata[right_page],kernel_cgroup_get(charge));
@@ -1483,7 +1574,7 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
             owner.node=left;
             owner.order=next_order;
         }
-        split_allocated_pages(a,owner.root,owner.node,index,owner.order,&work,charge);
+        split_allocated_pages(a,owner.root,owner.node,index,owner.order,&work,charge,tag_state);
         if(charge)kernel_cgroup_memory_release(charge,0);
     }
 }
@@ -1508,7 +1599,7 @@ static unsigned allocate_base_batch_locked(struct physical_page_allocator *a,
             if (status != PHYSICAL_PAGE_STATUS_EMPTY) __builtin_trap();
             break;
         }
-        if (order) split_allocated_pages(a, owner.root, owner.node, owner.first, order, work,NULL);
+        if (order) split_allocated_pages(a, owner.root, owner.node, owner.first, order, work, NULL, 0);
         unsigned pages = 1U << order;
         for (unsigned i=0; i<pages; i++) addresses[completed++] = base + (uint64_t)i * BOAROS_PAGE_SIZE;
     }
@@ -1590,7 +1681,7 @@ static enum physical_page_status allocate_contiguous(
             owner.order!=order || owner.state!=BUDDY_ALLOCATED ||
             a->metadata[page].reference_count!=1)
             __builtin_trap();
-        split_allocated_pages(a,owner.root,owner.node,page,order,&work,NULL);
+        split_allocated_pages(a, owner.root, owner.node, page, order, &work, NULL, 0);
     }
     *address=base;
     return PHYSICAL_PAGE_STATUS_OK;
@@ -1883,16 +1974,16 @@ static __attribute__((noinline)) unsigned reclaim_pipe_spares_locked(
     return released;
 }
 
-enum physical_page_status physical_page_pipe_allocate(struct physical_page_allocator *a,uint64_t *address)
+int physical_page_pipe_try_reuse(struct physical_page_allocator *a,uint64_t *address)
 {
     for (unsigned i=0;i<2;i++) {
         uint64_t entry=take_pipe_spare(&a->pipe_spares[i]);
         if (entry) {
             *address=entry&~UINT64_C(1);
-            return PHYSICAL_PAGE_STATUS_OK;
+            return 1;
         }
     }
-    return physical_page_allocate(a,address);
+    return 0;
 }
 
 void physical_page_pipe_release(struct physical_page_allocator *a,uint64_t address)

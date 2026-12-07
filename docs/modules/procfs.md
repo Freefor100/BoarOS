@@ -10,8 +10,8 @@
 
 | 路径 | 类型 / 权限 | 核心内容与语义 |
 | :--- | :--- | :--- |
-| `/proc/cpuinfo` | 只读快照（`0444`） | 按逻辑处理器编号列出当前在线处理器。RISC-V 和 LoongArch 分别使用对应架构的字段。 |
-| `/proc/config.gz` | 只读文件（`0444`） | 以 gzip 格式公开当前 RISC-V 或 LoongArch 内核的构建配置。`zcat /proc/config.gz` 可查看构建目标、处理器容量、页大小和编入的功能。 |
+| `/proc/cpuinfo` | 只读快照（`0444`） | 按逻辑处理器编号列出当前在线处理器。RISC-V 64、LoongArch 64 与 AArch64 分别输出对应架构的标准字段（AArch64 含 `Features` 公共能力交集）。 |
+| `/proc/config.gz` | 只读文件（`0444`） | 以 gzip 格式公开当前内核的构建配置。`zcat /proc/config.gz` 可查看构建目标、处理器容量、页大小和编入的功能。 |
 | `/proc/stat` | 只读快照（`0444`） | 汇总及逐核处理器时间、中断总数、上下文切换、启动时间、累计创建任务数，以及当前可运行和等待块设备输入输出的任务数。 |
 | `/proc/diskstats` | 只读快照（`0444`） | 按块设备列出已完成的读、写和缓存刷新请求，包含传输扇区数、累计耗时和在途请求数。字段顺序与 `/sys/block/*/stat` 一致。 |
 | `/proc/meminfo`、`/proc/uptime` | 只读快照（`0444`） | 物理内存快照（KiB：`MemTotal/Free/Available/Buffers/Cached/Shmem/Dirty/Writeback` 等）与系统运行/空闲时长 |
@@ -28,7 +28,21 @@
 | `/proc/sys/fs/*` | 控制文件（`aio-nr` `0444`、`aio-max-nr` `0644`） | 异步 I/O 全局在途请求计数与上限控制 |
 | `/proc/<pid>/*` | 进程目录与子项 | `stat`（前 41 个标准字段）、`status`、`comm`、`maps`、`io`、`pagemap`、`mounts`、`mountinfo`、`cgroup`、`coredump_filter`、对象链接 `exe`/`cwd`/`root`、目录 `fd/`、`fdinfo/`、`ns/`、`task/` |
 | `/proc/<pid>/task/<tid>/*` | 线程目录与子项 | 除 `task/` 与 `coredump_filter` 外与进程目录一致，所有统计与资源精确绑定目标线程 `TID` |
-| `/proc/boaros_*`（仅诊断构建） | 只读 / 控制文件 | 开启 `BOAROS_COST_DIAGNOSTICS` 时提供 `boaros_cost`、`boaros_cost_control`、`boaros_net_stats`、`boaros_mem_stats`（详见 [成本观测模块](kernel-cost.md)） |
+| `/proc/sys/abi/*`（AArch64） | 控制文件（`0644`） | `sve_default_vector_length`、`sme_default_vector_length`（控制后续 `execve` 默认 SVE/SME 向量长度）与 `tagged_addr_disabled` |
+| `/proc/boaros_*`（仅诊断构建） | 只读 / 控制文件 | 开启 `BOAROS_COST_DIAGNOSTICS` 时提供 `boaros_cost`、`boaros_cost_control`、`boaros_net_stats`、`boaros_mem_stats`（详见[成本观测模块](kernel-cost.md)） |
+
+### 1.1 `/proc/config.gz` 与构建配置导出
+
+[`config/default.mk`](../../config/default.mk) 集中列出常用构建选项的默认值。运行 `make` 时可用命令行参数覆盖这些值。[配置生成器](../../tools/proc-config.py)将实际采用的构建选项和已编入的功能写为 `CONFIG_*` 格式，再将 gzip 数据链接进内核的只读数据段。
+
+| 配置类别 | 示例 | 查询方式 |
+| :--- | :--- | :--- |
+| 内核架构和编译选项 | 基础页大小、多处理器支持、用户任务多核调度、锁调试和性能诊断 | `/proc/config.gz`。多处理器支持通过 `CONFIG_SMP` 表示，编译上限通过 `CONFIG_NR_CPUS` 表示。单核构建关闭 `CONFIG_SMP`，处理器上限为 1。 |
+| 已编入的用户态接口 | 进程文件系统、用户命名空间、事件计数、原生异步输入输出 | `/proc/config.gz` 使用用户态工具可识别的功能名，如 `CONFIG_USER_NS`。 |
+| 启动输入和部署参数 | 初始进程的命令、参数和环境，网卡的缺省地址和子网掩码 | 初始进程配置来自 `INIT_CONFIG` 指定的文件。编译时的缺省地址来自 `NET_IPV4` 和 `NET_NETMASK`，当前地址通过 `ip addr` 查询。 |
+| 虚拟机硬件和运行状态 | QEMU 提供的处理器型号、虚拟处理器数量、内存容量、固件和外设 | 查启动命令。客户机启动后的在线处理器由 `/proc/cpuinfo` 报告，内存用量由 `/proc/meminfo` 报告。 |
+
+交叉编译器路径、宿主工具路径、输出目录以及回归测试选项服务于构建和验证流程。内核对外公布的是二进制镜像的功能和编译选项。
 
 ---
 

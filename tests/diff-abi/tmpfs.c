@@ -101,7 +101,7 @@ static void tmpfs_extended(void)
     abi_require(SC3(35, -100, "/tmpfs-probe/mknod", 0) == 0);
     long fd = abi_open("/tmpfs-probe/sparse", 2 | 64);
     abi_require(fd >= 0 && SC2(44, fd, &before) == 0);
-    long directory = abi_open("/tmpfs-probe", 65536);
+    long directory = abi_open("/tmpfs-probe", ABI_O_DIRECTORY);
     abi_require(directory >= 0);
     tmpfs_result("tmpfs.directory-fsync", SC1(82, directory));
     abi_require(SC1(57, directory) == 0);
@@ -178,7 +178,7 @@ static void tmpfs_extended(void)
     tmpfs_result("tmpfs.readonly-create", abi_open("/tmpfs-probe/no", 2 | 64));
     abi_require(SC2(43, "/tmpfs-probe", &before) == 0);
     tmpfs_result("tmpfs.readonly-statfs", !!(before.flags & 1));
-    fd = abi_open("/tmpfs-probe", 65536);
+    fd = abi_open("/tmpfs-probe", ABI_O_DIRECTORY);
     abi_require(fd >= 0);
     tmpfs_result("tmpfs.readonly-fchmod", SC2(52, fd, 0700));
     tmpfs_result("tmpfs.readonly-utime", SC4(88, fd, 0, 0, 0));

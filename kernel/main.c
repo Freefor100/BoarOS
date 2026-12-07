@@ -523,7 +523,8 @@ static enum riscv_sv39_status build_kernel_page_table(
     if (status != RISCV_SV39_STATUS_OK) {
         return status;
     }
-    status = map_mmio_alias(&kernel_page_table, boot_irq.plic.base, boot_irq.plic.size);
+    const struct dtb_memory_range irqchip = boot_irq.aplic.size ? boot_irq.aplic : boot_irq.plic;
+    status = map_mmio_alias(&kernel_page_table, irqchip.base, irqchip.size);
     if (status != RISCV_SV39_STATUS_OK) return status;
     if (info->qemu_virt_pci) {
         status = map_mmio_alias(&kernel_page_table, RISCV_VIRT_PCI_ECAM_BASE,
@@ -953,8 +954,17 @@ static void kernel_main_high(void)
         scheduler_status = kernel_thread_create(storage_cleanup_worker, 0);
         if (scheduler_status != KERNEL_SCHEDULER_STATUS_OK) shutdown_for_scheduler_error(scheduler_status);
     }
-    if (!riscv_plic_init((void *)(uintptr_t)(RISCV_KERNEL_MMIO_BASE + boot_irq.plic.base),
-                         boot_irq.plic.size, boot_irq.context, boot_irq.source_count)) __builtin_trap();
+    if (boot_irq.aplic.size) {
+#if BOAROS_MAX_CPUS > 1
+        if (!riscv_aia_init(&boot_irq, &boot_cpus)) __builtin_trap();
+#else
+        const struct dtb_cpu_info boot_cpu = {.count = 1, .hart_ids = {boot_hart_id}};
+        if (!riscv_aia_init(&boot_irq, &boot_cpu)) __builtin_trap();
+#endif
+    } else if (!riscv_plic_init((void *)(uintptr_t)(RISCV_KERNEL_MMIO_BASE + boot_irq.plic.base),
+                                boot_irq.plic.size, boot_irq.context, boot_irq.source_count)) {
+        __builtin_trap();
+    }
 
     root_status = riscv_root_boot_start_with_irq(&root_boot,
                                         &boot_info,

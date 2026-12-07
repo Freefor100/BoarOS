@@ -2,7 +2,7 @@
 
 进程跟踪（Process Trace，`ptrace`）是调试器（如 GDB）与系统调用追踪工具（如 `strace`）赖以工作的内核基础设施。它允许一个“跟踪者”（Tracer）线程附加到另一个“被跟踪者”（Tracee）线程上，在其进入系统调用、收到信号、派生子进程或替换映像等关键节点将其暂停，读取或改写其寄存器与内存，并决定如何恢复执行。
 
-BoarOS 在 RV64 与 LA64 上实现了 Linux `ptrace(117)` 系统调用，完整支持附加/接管、系统调用拦截、事件跟踪、寄存器集与远端内存读写以及安全计算模式（Secure Computing Mode，seccomp）协同。
+BoarOS 在 **RV64、LA64 与 AArch64** 三个架构上实现了 Linux `ptrace(117)` 系统调用，完整支持附加/接管、系统调用拦截、事件跟踪、寄存器集与远端内存读写、安全计算模式（Secure Computing Mode，seccomp）协同，以及 AArch64 上的硬件指令单步、执行断点与数据观察点。
 
 ---
 
@@ -13,6 +13,7 @@ BoarOS 在 RV64 与 LA64 上实现了 Linux `ptrace(117)` 系统调用，完整�
 | `kernel/sched/ptrace.c`、`kernel/sched/ptrace_internal.h`、`include/kernel/ptrace.h` | 跟踪关系链表、状态机（`RUNNING` / `PARKING` / `STOPPED` / `LISTENING` / `FINAL`）、附加权限校验、停止/恢复协调、`wait` 事件筛选及退出清理 |
 | `arch/riscv/ptrace.c`、`arch/riscv/vector.c` | RV64 整数（`NT_PRSTATUS`）、浮点（`NT_PRFPREG`）与向量（`NT_RISCV_VECTOR`）寄存器集编解码，以及系统调用信息提取 |
 | `arch/loongarch/ptrace.c` | LA64 整数（含原始 `a0`、`ERA`、`BADV`）、基础浮点寄存器集编解码，以及 `PEEKUSER`/`POKEUSER` 索引访问 |
+| `arch/aarch64/ptrace.c`、`arch/aarch64/hwdebug.c` | AArch64 通用/浮点/SIMD 及 14 项扩展寄存器集（`NT_ARM_*`）、MTE 标签读写、硬件指令单步与断点/观察点 |
 | `kernel/syscall/process.c` | `ptrace(117)` 系统调用入口分派 |
 
 ---
@@ -92,6 +93,22 @@ sequenceDiagram
 
 当跟踪者在普通系统调用入口或 `seccomp` 停止中，将处于自动重启状态的 `restart_syscall(128)` 替换为其他完整 64 位调用号时，内核通过 `kernel_signal_retire_replaced_restart()` 丢弃旧的重启状态（超时与负载）；若未改号则完整保留。在 `seccomp` 停止中将调用号改为负值可跳过实际系统调用执行，直接以当前普通 `a0` 作为用户态返回值。相关过滤规则见[系统调用分派](kernel-syscall.md)。
 
+### 3.3 AArch64 指令单步
+
+`ptrace(PTRACE_SINGLESTEP, tid, 0, sig)` 恢复已停驻的线程，并要求处理器报告下一次单步。内核在返回用户态时检查目标线程的单步状态，在执行核上设置调试监视控制寄存器（Monitor Debug System Control Register，`MDSCR_EL1`）的单步位。发生系统调用、异常或中断时，执行核清除该控制位，然后恢复内核中断状态。线程迁移后，由恢复该线程的处理器重新装入单步控制。
+
+已执行的普通指令产生 `SIGTRAP`，其 `si_code` 为 `TRAP_TRACE`，`si_addr` 为停止时的程序计数器（Program Counter，PC）。若指令缺页，内核先按原规则解析缺页并重试，之后再报告该指令的完成。若访问无法恢复，跟踪者先收到对应的访存信号。执行 `SVC` 进入系统调用时，内核在调用完成后报告 `SIGTRAP`，其 `si_code` 为 `SI_USER`。继续单步时，若处理器已留有待报告的软件单步异常，跟踪者先在相同的 PC 收到 `TRAP_TRACE`。向用户信号处理函数转交控制时，内核在处理函数第一条指令执行前报告一次 `SIGTRAP`。
+
+`PTRACE_CONT`、`PTRACE_SYSCALL` 和 `PTRACE_DETACH` 取消继续单步。跟踪者退出时，仍停在信号递送点的线程收到原先等待递送的信号。`make test-aarch64-single-step` 在单核和双核上对照 Linux，覆盖普通指令和跳转、系统调用、内核模拟指令、缺页重试、信号处理、进程替换、迁核及解除跟踪。
+
+### 3.4 AArch64 硬件断点和观察点
+
+调试器通过 `PTRACE_GETREGSET` 和 `PTRACE_SETREGSET` 读写停驻线程的 `NT_ARM_HW_BREAK`（执行断点）与 `NT_ARM_HW_WATCH`（数据观察点）。两个寄存器集各占 264 字节，开头报告调试架构版本和在线处理器共同支持的槽位数。执行断点在指令执行前停住。观察点可以匹配指定字节的读、写或两者。停驻均报告 `SIGTRAP`，`si_code` 为 `TRAP_HWBKPT`，`si_addr` 为命中的指令地址或访存地址。
+
+从断点地址继续执行且槽位仍启用时，处理器会再次报告该断点。调试器可以先关掉该槽，再单步越过指令并重新启用。内核只在被配置的线程返回用户态时打开硬件监视，进入内核后关闭。处理器仅在换入不同设置时重新编程比较器。新线程的槽位为空，`execve` 清除旧映像的断点和观察点。显式解除跟踪保留槽位，应用仍可能因已经配置的事件收到 `SIGTRAP`。核心转储为每个线程保存两类寄存器集，供调试器还原命中时的配置。
+
+`make test-aarch64-hwdebug` 对照 Linux 检查槽位数量、部分读写、非法配置、执行断点、读写观察点、单步恢复、迁核、同核线程间隔离、线程派生、映像替换和核心转储。
+
 ---
 
 ## 四、寄存器集与远端内存访问
@@ -105,16 +122,15 @@ sequenceDiagram
 | **RV64** | `NT_RISCV_VECTOR`（`0x900`） | 动态长度：5 字控制头（`vstart`/`vl`/`vtype`/`vcsr`/`vlenb`）+ 向量寄存器体 | 由 `riscv_vector_ptrace()` 校验 CSR 合法性并读写 |
 | **LA64** | `NT_PRSTATUS`（1） | `45 × 8 = 360` 字节：32 个通用寄存器 + `orig_a0` + `ERA` + `BADV` + 10 字保留区 | 支持单独修改槽 32（`orig_a0`）以改写系统调用首参 |
 | **LA64** | `NT_PRFPREG`（2） | `34 × 8 = 272` 字节：32 个基础浮点低 64 位 + `fcc` + `fcsr` | 写入仅更新低 64 位，完整保留 LSX/LASX 向量寄存器高位 |
+| **AArch64** | `NT_PRSTATUS` / `NT_PRFPREG` 及 14 项 `NT_ARM_*` | 通用/浮点/SIMD、`TLS`、`FPMR`、`HW_BREAK`/`HW_WATCH`、`SVE`/`SSVE`/`ZA`/`ZT`、`TAGGED_ADDR_CTRL`、`GCS`、`PAC_*` | 另支持 `PTRACE_SINGLESTEP`、`PTRACE_PEEKMTETAGS`/`POKEMTETAGS`（详见[AArch64 扩展手册](aarch64-extensions.md)） |
 
-对于传统的单字访问接口 `PEEKUSER`/`POKEUSER`，LA64 支持原生索引 `0`～`34`（对应通用寄存器、`orig_a0`、`ERA`、`BADV`），RV64 按 Linux 约定返回 `-EIO`。
+对于传统的单字访问接口 `PEEKUSER`/`POKEUSER`，LA64 支持原生索引 `0`～`34`（对应通用寄存器、`orig_a0`、`ERA`、`BADV`），RV64 与 AArch64 按 Linux 约定返回 `-EIO`。
 
 ### 4.2 目标地址空间读写（`PEEKTEXT`/`POKETEXT`/`PEEKDATA`/`POKEDATA`）
 
 - 原始系统调用 `PEEKTEXT`/`PEEKDATA` 读取一个 64 位机器字写入 `data` 指针并返回 `0`（C 库包装层再将其作为返回值交付给程序）；`POKETEXT`/`POKEDATA` 直接写入传入的机器字。
 - 访问期间通过 `s->access` 标记固定目标线程的停止状态，防止目标在拷贝中途被唤醒或替换地址空间；若目标经 `execve` 变为不可转储（`dumpable != 1`）且附加时的凭据不具备 `CAP_SYS_PTRACE`，则拒绝访问并返回 `-EIO`。
 - 写入由 `kernel_mm_remote_transfer()` 执行：对私有只读映射（如代码段插桩断点）自动触发写时复制，写入可执行页后执行指令缓存同步。地址空间与页所有权细节见[内存管理](kernel-mm.md)。
-
-> **当前范围边界**：单步执行（`PTRACE_SINGLESTEP`）与硬件断点寄存器暂不在当前支持范围内。
 
 ---
 
@@ -127,6 +143,6 @@ sequenceDiagram
   ```
   其中 `ptrace_tools` 使用静态 musl 构建的上游 `strace` 7.3，验证 `-f` 多线程跟踪、`fork`/`vfork`、非组长 `exec`、信号记录与运行时 `attach`；构建脚本为 `tools/build-strace.py --arch riscv` 或 `--arch loongarch`（来源说明见[第三方组件](../third-party.md)）。
 - **系统调用入口改号与 `restart_syscall` 交互验证**：
-  `tests/workloads/seccomp/ptrace_restart.c`（由 `tests/userland/seccomp.py` 在 RV64/LA64 上运行）验证在 `nanosleep`/`FUTEX_WAIT` 停止后改写调用号、改写高位非零非法号与不改号三种对照下的恢复语义。
+  `tests/workloads/seccomp/trace.c`（由 `tests/userland/seccomp.py` 在 RV64/LA64 上运行）验证在 `nanosleep`/`FUTEX_WAIT` 停止后改写调用号、改写高位非零非法号与不改号三种对照下的恢复语义；AArch64 硬件单步与断点验证见 `make test-aarch64-single-step` 与 `make test-aarch64-hwdebug`。
 
 </details>

@@ -1,39 +1,43 @@
 # 第三方来源与许可
 
-BoarOS 内核采用 GNU 通用公共许可证第 2 版（GNU General Public License version 2，GPL-2.0-only）。随仓库分发的组件保留各自的上游许可。 [BoarOS 许可证](../LICENSE)
+BoarOS 内核采用 GNU 通用公共许可证第 2 版（GNU General Public License version 2，GPL-2.0-only）。随仓库分发的第三方组件保留各自的上游许可证。详见 [BoarOS 许可证](../LICENSE)。
 
-## 随仓库分发的组件
+---
 
-| 组件 | 用途 | 上游来源与许可 |
-| --- | --- | --- |
-| lwIP 2.2.1 | 提供网络协议状态机。BoarOS 在接入层管理套接字、等待和连接归属。 | [lwIP](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2_1_RELEASE) · [BSD-3-Clause](../third_party/lwip/COPYING) |
-| lwext4 | 解析 ext4 磁盘元数据，提供区段查询和分配。BoarOS 在其上实现页缓存、日志与写回。 | [lwext4](https://github.com/gkostka/lwext4) · [许可证](../third_party/lwext4/LICENSE) |
-| BLAKE2s | 用于混合内核随机源。 | [Linux 内核实现](https://github.com/torvalds/linux/blob/master/lib/crypto/blake2s.c) · [本地源码及许可声明](../kernel/blake2s.c) |
-| pahole 1.28、elfutils 0.192 | 供宿主离线构建。pahole 从内核调试信息生成伯克利包过滤器类型格式（BPF Type Format，BTF）。 | [dwarves](https://fedorapeople.org/~acme/dwarves/) · [elfutils](https://sourceware.org/elfutils/) · 许可见 `third_party/sources/` 内的原始归档 |
+## 一、随仓库分发的组件
 
-## 用户态程序
+| 组件 | 在 BoarOS 中的用途 | 上游来源与许可 |
+| :--- | :--- | :--- |
+| **lwIP 2.2.1** | 提供 IPv4 / IPv6、TCP、UDP 与 ICMP 协议状态机；BoarOS 在其外层实现套接字对象、多核 TCP 归属分片、等待唤醒与网络命名空间隔离。 | [lwIP](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2_1_RELEASE) · [BSD-3-Clause](../third_party/lwip/COPYING) |
+| **lwext4** | 解析 ext2/ext3/ext4 磁盘格式、区段树与位图分配；BoarOS 在其上实现统一页缓存、延迟分配、多核目录锁与分组日志写回。 | [lwext4](https://github.com/gkostka/lwext4) · [GPL-2.0](../third_party/lwext4/LICENSE) |
+| **BLAKE2s** | 为密码学安全伪随机数生成器混入外部熵材料。 | [Linux 内核实现](https://github.com/torvalds/linux/blob/master/lib/crypto/blake2s.c) · [GPL-2.0 OR MIT](../kernel/blake2s.c) |
+| **pahole 1.28 / elfutils 0.192** | 供宿主机离线构建 `pahole`，从三架构内核的 DWARF 调试信息生成 BPF 类型格式（BPF Type Format，BTF）。 | [dwarves](https://fedorapeople.org/~acme/dwarves/) · [elfutils](https://sourceware.org/elfutils/) · 许可见 `third_party/sources/` 原始归档 |
 
-BusyBox 用于创建交互式根盘。其余表中程序作为独立的客体应用运行，用于验证兼容性和测量实际负载。
+---
 
-| 程序 | 在 BoarOS 中的用途 | 上游来源 |
-| --- | --- | --- |
-| BusyBox | 提供交互式命令解释器和基础命令。根盘使用 Alpine Linux v3.23 的静态包。 | [BusyBox](https://busybox.net/) · [Alpine 软件包](https://dl-cdn.alpinelinux.org/alpine/v3.23/main/) · GPL-2.0-only |
-| Git | 检查工作树状态，覆盖目录遍历和文件属性查询。 | [Git](https://git-scm.com/) |
-| SQLite | 运行事务与检查点，验证数据库持久化。 | [SQLite](https://sqlite.org/) |
-| DuckDB | 测量冷、热列扫描和使用临时文件的排序。 | [DuckDB](https://duckdb.org/) |
-| RocksDB | 测量随机读、持续写入与后台文件归并。 | [RocksDB](https://rocksdb.org/) |
-| PostgreSQL | 运行建库、事务、检查点、排序和重启校验。 | [PostgreSQL](https://www.postgresql.org/) |
-| NGINX | 运行回环反向代理，验证大响应和慢客户端并存时的进展。 | [NGINX](https://nginx.org/en/) |
-| strace 7.3 | 验证 `ptrace` 系统调用跟踪。由 [构建脚本](../tools/build-strace.py) 生成客体程序。 | [strace](https://github.com/strace/strace/releases/tag/v7.3) · LGPL-2.1-or-later |
-| e2fsprogs 1.47.2 | 在辅助盘提供格式化与检查工具，见[评测环境适配](modules/oscomp-compat.md)。 | [kernel.org 发布归档](https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.2/) · 原始归档内的 NOTICE 和许可证正文 |
+## 二、用户态程序、运行库与验证工具
 
-## 开发参考
+下表列出用于制作交互式根盘、运行兼容性测试和执行性能对照的上游软件；它们全部作为独立的用户态程序或工具链运行，不合入内核源码树。完整 URL、版本与 SHA-256 校验摘要统一维护在 [`references/sources.tsv`](../references/sources.tsv)。
 
-| 来源 | 用途 |
-| --- | --- |
-| [Linux 内核源码](https://github.com/torvalds/linux) · [Linux 内核文档](https://docs.kernel.org/) | 核对系统调用语义与内核机制，构建用于同程序差分验证的参考内核。 |
-| [QEMU](https://gitlab.com/qemu-project/qemu) · [OpenSBI](https://github.com/riscv-software-src/opensbi) | 查模拟设备及 RISC-V 固件的引导与处理器核交接。 |
-| [RISC-V 架构手册](https://docs.riscv.org/reference/isa/) · [LoongArch 架构手册](https://github.com/loongson/LoongArch-Documentation) · [VisionFive 2 板级文档](https://doc-en.rvspace.org/) | 核对指令、页表、异常和板级设备。 |
-| [比赛规则](https://gitlab.eduxiji.net/csc1/csc-os/os2026) · [公开测例](https://github.com/oscomp/testsuits-for-oskernel) · [评测框架](https://github.com/oscomp/autotest-for-oskernel) | 查阅评测规则、测试程序及判分。 |
+| 类别 | 软件与固定版本 | 在 BoarOS 中的用途 | 上游来源 |
+| :--- | :--- | :--- | :--- |
+| **基础命令** | **BusyBox 1.37.0**（Alpine v3.23 静态/动态包，覆盖 RISC-V 64、LoongArch 64、AArch64） | 提供交互式根盘 Shell、基础命令与 229 项程序清单中的 BusyBox 测例 | [BusyBox](https://busybox.net/) · [Alpine 软件包](https://dl-cdn.alpinelinux.org/alpine/v3.23/main/) · GPL-2.0-only |
+| **C 运行库与编译器** | **musl 1.2.5**、**glibc 2.44**、**GCC 15.1.0**、Alpine 原生工具链（RISC-V GCC 14.2.0 / AArch64 GCC 15.2.0 / GNU Make 4.4.1） | 验证静态与动态 ELF 装载、线程局部存储（TLS）与客体机内离线原生 C 编译 | [musl](https://musl.libc.org/) · [glibc](https://www.gnu.org/software/libc/) · [GCC](https://gcc.gnu.org/) |
+| **数据库与脚本** | **SQLite 3.53.4**、**DuckDB**、**RocksDB**、**PostgreSQL**、**Lua 5.4.3** | 验证事务持久化、写前日志（WAL）恢复、临时文件排序、后台归并与客体机自编译项目 | [SQLite](https://sqlite.org/) · [DuckDB](https://duckdb.org/) · [RocksDB](https://rocksdb.org/) · [PostgreSQL](https://www.postgresql.org/) · [Lua](https://www.lua.org/) |
+| **开发工具与网络服务** | **Git**、**NGINX**、**strace 7.3** | 验证工作树扫描、高并发回环反向代理以及三架构 `ptrace` 系统调用跟踪（`strace` 由 [`tools/build-strace.py`](../tools/build-strace.py) 构建） | [Git](https://git-scm.com/) · [NGINX](https://nginx.org/en/) · [strace](https://github.com/strace/strace/releases/tag/v7.3)（LGPL-2.1-or-later） |
+| **安全与权限测例** | **attr 2.5.2**、**acl 2.3.2**、**LTP `acl1`**、**libcap 2.76** | 验证扩展属性（xattr）、POSIX 访问控制列表（ACL）继承与进程能力集（Capabilities） | [Savannah attr/acl](https://savannah.nongnu.org/) · [LTP](https://github.com/linux-test-project/ltp) · [libcap](https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/) |
+| **eBPF 生态工具** | **bpftrace 0.27.1**、**libbpf**、**LLVM 23.1.4**、**BCC 0.35.0**、**elfutils 0.194** | 验证内核 BTF 读取、eBPF 程序加载校验、套接字过滤与跟踪点观测 | [bpftrace](https://github.com/bpftrace/bpftrace) · [libbpf](https://github.com/libbpf/libbpf) · [LLVM](https://llvm.org/) · [BCC](https://github.com/iovisor/bcc) |
 
-自动化构建读取 [外部输入清单](../references/sources.tsv)。
+---
+
+## 三、规范与开发参考资料
+
+| 参考来源 | 用途 |
+| :--- | :--- |
+| [Linux 内核源码](https://github.com/torvalds/linux) · [Linux 内核文档](https://docs.kernel.org/) · [Linux man-pages](https://www.kernel.org/doc/man-pages/) | 核对系统调用 ABI、错误码顺序与内核并发语义，并构建同程序差分验证所用的固定参考内核 |
+| [QEMU](https://gitlab.com/qemu-project/qemu) · [OpenSBI](https://github.com/riscv-software-src/opensbi) | 核对 `virt` 平台设备模型、中断控制器、SMMUv3 及 RISC-V 固件引导/多核接口 |
+| [RISC-V 架构手册](https://docs.riscv.org/reference/isa/) · [LoongArch 架构手册](https://github.com/loongson/LoongArch-Documentation) · [Arm Architecture Reference Manual (Armv8-A / GICv3 / SMMUv3)](https://developer.arm.com/documentation) | 核对三架构指令集、页表编码、异常级别、中断控制器与内存/安全扩展语义 |
+| [NVMe Base / PCIe 规范](https://nvmexpress.org/specifications/) · [OASIS VirtIO 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) | 核对 VirtIO 分裂队列、PCIe MSI-X 与 NVMe 提交/完成队列协议 |
+| [VisionFive 2 板级文档](https://doc-en.rvspace.org/) · [全国大学生计算机系统能力大赛规则](https://gitlab.eduxiji.net/csc1/csc-os/os2026) · [公开测例](https://github.com/oscomp/testsuits-for-oskernel) · [评测框架](https://github.com/oscomp/autotest-for-oskernel) | 规划实板移植与核对比赛评测规则及判分口径 |
+
+全部自动化脚本下载或核验的外部输入统一登记在 [`references/sources.tsv`](../references/sources.tsv)。

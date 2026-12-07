@@ -1,0 +1,5 @@
+gcs-regset.record-size-and-partial-read
+gcs-regset.validate-mode-and-copy-all-before-commit
+gcs-regset.resume-applies-pointer-and-debugger-overrides-lock
+gcs-regset.debugger-enable-leaves-null-stack-unallocated
+gcs-regset.core-records-match-each-live-thread

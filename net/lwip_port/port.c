@@ -8,7 +8,7 @@
 
 #include <stdint.h>
 #include <string.h>
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 #include <kernel/heap.h>
 #else
 /* Host lwIP tests stand in for the kernel heap using the host allocator. */
@@ -22,7 +22,7 @@ extern void free(void *);
 #if BOAROS_USER_SMP
 #include <kernel/sync.h>
 #endif
-#if defined(BOAROS_LWIP_SHARED_MEMORY) && (defined(__riscv) || defined(__loongarch__))
+#if defined(BOAROS_LWIP_SHARED_MEMORY) && (defined(__riscv) || defined(__loongarch__) || defined(__aarch64__))
 #include <arch/context.h>
 #endif
 
@@ -44,7 +44,7 @@ _Static_assert(sizeof(struct lwip_memory_cost)==KERNEL_COST_CPU_LWIP_BYTES,
 static inline uintptr_t lock_spin_word(unsigned *word)
 {
     uintptr_t irq=0;
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
     irq=arch_interrupt_save();
 #endif
 #if BOAROS_COST_DIAGNOSTICS
@@ -84,7 +84,7 @@ static inline void unlock_spin_word(unsigned *word, uintptr_t irq)
         kernel_cost_add_tag(tag,COST_NETWORK_POOL_HOLD_TICKS,held);
     }
 #endif
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
     arch_interrupt_restore(irq);
 #else
     (void)irq;
@@ -436,7 +436,7 @@ void boaros_lwip_loopback_publish(struct netif *netif)
 void boaros_lwip_capacity_available(int pool)
 { if (protocol_hooks.capacity) protocol_hooks.capacity(pool); }
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 /* File tables and the network share the root heap. It outlives detached
  * protocol objects and the owners draining them during network shutdown. */
 static struct kernel_heap *protocol_object_heap;
@@ -444,7 +444,7 @@ static struct kernel_heap *protocol_object_heap;
 
 void boaros_lwip_object_bind_heap(struct kernel_heap *heap)
 {
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
     struct kernel_heap *bound = __atomic_load_n(&protocol_object_heap, __ATOMIC_ACQUIRE);
     if (!bound && __atomic_compare_exchange_n(&protocol_object_heap, &bound, heap, 0,
             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
@@ -456,7 +456,7 @@ void boaros_lwip_object_bind_heap(struct kernel_heap *heap)
 
 void *boaros_lwip_object_allocate(size_t size)
 {
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
     struct kernel_heap *heap = __atomic_load_n(&protocol_object_heap, __ATOMIC_ACQUIRE);
     void *allocation;
     if (!heap) return NULL;
@@ -471,7 +471,7 @@ void *boaros_lwip_object_allocate(size_t size)
 
 void boaros_lwip_object_release(void *allocation)
 {
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
     kernel_heap_release(__atomic_load_n(&protocol_object_heap, __ATOMIC_ACQUIRE), allocation);
 #else
     free(allocation);

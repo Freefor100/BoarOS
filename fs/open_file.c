@@ -622,7 +622,7 @@ int kernel_open_file_create_memfd(struct kernel_heap *heap,const char *name,uint
      * without a persistent writer lease; execveat can use that same FD. */
     initialize_path_description(file,heap);
     file->kind=KERNEL_OPEN_FILE_KIND_REGULAR;
-    file->open_flags=0100002U; /* O_RDWR | O_LARGEFILE */
+    file->open_flags=2U | KERNEL_FILES_O_LARGEFILE; /* O_RDWR */
     *owner=file;
     return 0;
 }
@@ -1251,7 +1251,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
                 return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
             file->vfs_closed = 1U;
         }
-#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
         else if (file->kind == KERNEL_OPEN_FILE_KIND_IO_URING) {
             if (kernel_io_uring_release_file(file)) return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
             file->vfs_closed = 1;
@@ -1446,7 +1446,7 @@ uint32_t kernel_open_file_mode(
         return stat.mode;
     }
     if (file->kind == KERNEL_OPEN_FILE_KIND_PIPE && !file->file.private_data) {
-        KERNEL_RAW_SCOPE(guard,&file->pipe->metadata_lock);
+        KERNEL_RAW_SCOPE(guard,kernel_pipe_metadata_lock(file->pipe));
         return file->pipe->mode;
     }
     if (file->kind == KERNEL_OPEN_FILE_KIND_PATH)

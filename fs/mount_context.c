@@ -305,6 +305,14 @@ static int mount_cgroup_tree(const struct kernel_fs_context *fs,const struct ker
     return error;
 }
 
+int kernel_mount_prepare(const struct kernel_fs_context *fs, const char *type)
+{
+    if (strcmp(type, "devtmpfs") ||
+        !kernel_userns_capable(kernel_credentials_current(), NULL, KERNEL_CAP_SYS_ADMIN)) return 0;
+    /* Device-node publication can acquire the topology lock under loop control. */
+    return kernel_loop_initialize(fs->heap);
+}
+
 int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_mount_parameters *p,
     const struct kernel_credentials *creator,int exclusive,struct kernel_vfs_path **owner)
 {
@@ -340,9 +348,7 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
         if(error)return error;
     }
     if (!strcmp(p->type, "devtmpfs")) {
-        int error = kernel_loop_initialize(fs->heap);
-        if (error) return error;
-        error = kernel_devtmpfs_mount(fs->heap, p->options, owner);
+        int error = kernel_devtmpfs_mount(fs->heap, p->options, owner);
         if (error) return error;
         struct kernel_vfs_mount *mount = kernel_vfs_path_mount(*owner);
         mount->detached_origin = kernel_fs_context_namespace_id(fs);
@@ -525,10 +531,12 @@ int kernel_mount_context_configure(struct kernel_open_file_description *file,con
 {
     if(file->kind!=KERNEL_OPEN_FILE_KIND_FS_CONTEXT)return -KERNEL_EINVAL;
     struct mount_context *ctx=file->device_instance;
+    bool create=command==6 || command==8;
+    int preparation=create ? kernel_mount_prepare(fs,ctx->parameters.type) : 0;
     KERNEL_LOCK_SCOPE(guard);kernel_mutex_lock(&ctx->lock,&guard);
-    if(command==6 || command==8) {
+    if(create) {
         if(ctx->phase!=0)return -KERNEL_EBUSY;
-        int error=kernel_mount_create(fs,&ctx->parameters,ctx->creator,command==8,&ctx->root);
+        int error=preparation ?: kernel_mount_create(fs,&ctx->parameters,ctx->creator,command==8,&ctx->root);
         overlay_release_layers(ctx->heap,&ctx->parameters.overlay);
         ctx->phase=error?3:1;return error;
     }

@@ -7,6 +7,7 @@
 #include <kernel/heap.h>
 #include <kernel/page.h>
 #include <kernel/loop.h>
+#include <kernel/task.h>
 #include <kernel/uaccess.h>
 
 #define BLOCK_OPEN_EXCLUSIVE 0200U
@@ -115,13 +116,14 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
     struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, size_t iov_count,
     uint64_t count, int writing, int positioned, uint64_t offset, int64_t *result)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    struct kernel_block_device *device = file->block;
+    struct kernel_block_device *disk = device->parent ? device->parent : device;
+    KERNEL_SERVICE_SCOPE_IF(service, !disk->raw_io_local);
     KERNEL_LOCK_SCOPE(position);
     if (!positioned) kernel_mutex_lock(&file->offset_lock, &position);
     if ((writing && !kernel_open_file_writable(file)) ||
         (!writing && !kernel_open_file_readable(file))) { *result = -KERNEL_EBADF; return 0; }
     if (!count) { *result = 0; return 0; }
-    struct kernel_block_device *device = file->block;
     if (writing && kernel_block_read_only(device)) { *result = -KERNEL_EPERM; return 0; }
     if (!positioned) offset = file->offset;
     uint64_t capacity = __atomic_load_n(&device->capacity_bytes, __ATOMIC_ACQUIRE);
@@ -148,16 +150,28 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
     }
     unsigned char *buffer = 0;
     const size_t window = count < BOAROS_PAGE_SIZE ? (size_t)count : BOAROS_PAGE_SIZE;
-    enum kernel_heap_status allocation = kernel_heap_allocate(file->heap,
-        window + (direct ? 0 : sector), (void **)&buffer);
-    if (allocation) {
-        if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_FILES_STATUS_STATE;
-        *result = -KERNEL_ENOMEM; return 0;
+    struct kernel_task_io_buffer scratch = {0};
+    if (direct && !writing && disk->raw_io_local) {
+        /* Reuse one page-aligned window for synchronous reads by this task. */
+        if (kernel_task_io_buffer_acquire(&scratch, mm->allocator)) {
+            *result = -KERNEL_ENOMEM;
+            return KERNEL_FILES_STATUS_OK;
+        }
+        buffer = scratch.data;
+    } else {
+        enum kernel_heap_status allocation = kernel_heap_allocate(file->heap,
+            window + (direct ? 0 : sector), (void **)&buffer);
+        if (allocation) {
+            if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_FILES_STATUS_STATE;
+            *result = -KERNEL_ENOMEM;
+            return KERNEL_FILES_STATUS_OK;
+        }
     }
     struct kernel_block_write_window *write_window = writing ? block_write_window(file, flags) : NULL;
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
     uint64_t total = 0;
     int error = 0;
+    enum kernel_files_status status = KERNEL_FILES_STATUS_OK;
     while (total < count) {
         size_t amount = count - total < window ? count - total : window;
         size_t within = direct ? 0 : (offset + total) % sector;
@@ -205,9 +219,11 @@ enum kernel_files_status kernel_block_file_io(struct kernel_open_file_descriptio
         }
         if (error) break;
         if (access == KERNEL_UACCESS_STATUS_FAULT) { error = -KERNEL_EFAULT; break; }
-        if (access || copied != amount) { kernel_heap_release(file->heap, buffer); return KERNEL_FILES_STATUS_STATE; }
+        if (access || copied != amount) { status = KERNEL_FILES_STATUS_STATE; break; }
     }
-    kernel_heap_release(file->heap, buffer);
+    if (scratch.allocator) kernel_task_io_buffer_release(&scratch);
+    else kernel_heap_release(file->heap, buffer);
+    if (status) return status;
     if (!positioned) file->offset += total;
     *result = total ? (int64_t)total : error;
     if (writing && total && (flags & KERNEL_FILES_O_DSYNC)) {

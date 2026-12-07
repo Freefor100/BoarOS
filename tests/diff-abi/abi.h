@@ -12,6 +12,36 @@
 #define ABI_STRING_(x) #x
 #define ABI_STRING(x) ABI_STRING_(x)
 
+#if defined(__aarch64__)
+#define ABI_O_DIRECTORY 0x4000
+#define ABI_O_NOFOLLOW 0x8000
+#else
+#define ABI_O_DIRECTORY 0x10000
+#define ABI_O_NOFOLLOW 0x20000
+#endif
+
+struct abi_signal_action {
+    unsigned long handler, flags;
+#if defined(__aarch64__)
+    unsigned long restorer;
+#endif
+    unsigned long mask;
+};
+
+#if defined(__aarch64__)
+/* Linux arm64 ucontext_t and the reserved signal-context records. */
+struct abi_arm64_ucontext {
+    unsigned long flags, link;
+    struct { unsigned long sp; int flags; unsigned long size; } stack;
+    unsigned char signal_mask[128];
+    _Alignas(16) unsigned long fault_address;
+    unsigned long registers[31], sp, pc, pstate;
+    _Alignas(16) unsigned char records[4096];
+};
+_Static_assert(__builtin_offsetof(struct abi_arm64_ucontext, pc) == 440, "arm64 signal PC");
+_Static_assert(sizeof(struct abi_arm64_ucontext) == 4560, "arm64 ucontext size");
+#endif
+
 typedef unsigned long usize;
 struct abi_iovec { void *base; usize length; };
 struct abi_stat {

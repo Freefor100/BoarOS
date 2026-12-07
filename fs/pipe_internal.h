@@ -50,9 +50,14 @@ struct kernel_pipe {
     struct kernel_wait_queue both_queue;
     struct kernel_wait_queue async_events;
     uint32_t read_slot, merge_slot;
+    /* The reader reservation's raw guard also protects the ring state. */
     struct kernel_mutex read_lock, write_lock;
-    struct kernel_raw_lock metadata_lock;
 };
+
+static inline struct kernel_raw_lock *kernel_pipe_metadata_lock(struct kernel_pipe *pipe)
+{
+    return &pipe->read_lock.lock.metadata;
+}
 
 #define KERNEL_PIPE_ENDPOINT_READ 1U
 #define KERNEL_PIPE_ENDPOINT_WRITE 2U

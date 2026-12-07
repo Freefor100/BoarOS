@@ -13,15 +13,14 @@
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <kernel/syscall.h>
+#include <kernel/syscall_fast.h>
 #include <kernel/bpf.h>
 #include <kernel/errno.h>
 #include <kernel/signal.h>
 #include <kernel/console.h>
-#include <kernel/uaccess.h>
 #include <kernel/cost.h>
 #include <platform/loongarch_pci.h>
 #include <arch/loongarch/smp.h>
-#include <string.h>
 void la_trap_entry(void);
 void la_kernel_stack_overflow(uint64_t sp)
 {
@@ -38,15 +37,10 @@ static void fault(uint32_t signal, int32_t code, uint64_t address)
 { kernel_signal_force_fault(kernel_task_current(),signal,code,address); }
 static int read_instruction(struct kernel_mm *mm,uint64_t pc,uint32_t *instruction)
 {
-    struct kernel_mm_user_pin pin={0};
-    if((pc&3) || kernel_user_range_check(pc,sizeof(*instruction))!=KERNEL_UACCESS_STATUS_OK)return 0;
-    /* Resident-only EXEC qualification neither faults nor grants data READ. */
-    enum kernel_mm_status status=kernel_mm_try_pin_user_page(mm,pc,KERNEL_MM_EXECUTE,&pin);
+    enum kernel_mm_status status=kernel_mm_try_read_user_instruction(mm,pc,instruction);
     if(status==KERNEL_MM_STATUS_NOT_MAPPED || status==KERNEL_MM_STATUS_ACCESS ||
         status==KERNEL_MM_STATUS_CONFLICT)return 0;
     if(status!=KERNEL_MM_STATUS_OK)la_virt_fatal("instruction MM owner");
-    memcpy(instruction,(unsigned char *)pin.page+(pc&BOAROS_PAGE_MASK),sizeof(*instruction));
-    kernel_mm_unpin_user_page(&pin);
     return 1;
 }
 void la_trap_dispatch(struct arch_trap_frame *frame)
@@ -66,8 +60,21 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
         if (__builtin_expect((((caller == NULL) | (frame->kernel_tp != (uintptr_t)caller) |
                                (kernel_cpu_current()->current != caller)) != 0), 0))
             la_virt_fatal("syscall owner");
-        if (__builtin_expect(__atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE) != NULL, 0) &&
-            !kernel_ptrace_syscall_enter(caller, frame)) return;
+        struct kernel_ptrace_state *tracer = __atomic_load_n(&caller->ptrace, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(tracer != NULL, 0) && !kernel_ptrace_syscall_enter(caller, frame))
+            return;
+#if !BOAROS_COST_DIAGNOSTICS
+        uint64_t number = frame->regs[11];
+        kernel_pid_t pid;
+        if (kernel_syscall_try_unobserved_identity(caller, tracer != NULL, number, &pid)) {
+            kernel_bpf_trace_exit(caller, number, pid, frame->regs[4]);
+            frame->regs[4] = (uint64_t)pid;
+            frame->era += 4;
+            if (__builtin_expect(caller->ptrace != NULL, 0))
+                kernel_ptrace_syscall_exit(caller, frame, number);
+            return;
+        }
+#endif
         struct kernel_syscall_request request={.number=frame->regs[11],.user_sp=frame->regs[3],.instruction_pointer=frame->era+4,
             .arguments={frame->regs[4],frame->regs[5],frame->regs[6],frame->regs[7],frame->regs[8],frame->regs[9]}};
         struct kernel_syscall_result result;
@@ -93,7 +100,7 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
             break;
         case KERNEL_SYSCALL_ACTION_CLONE:
             /* LA syscall ABI 的 child_tid/TLS 顺序与通用 clone 接口相反。 */
-            if (arch_process_clone_current(frame,request.arguments[0],request.arguments[1],
+            if (arch_process_clone_current(frame,request.arguments[0],request.arguments[1],0,
                 request.arguments[2],request.arguments[4],request.arguments[3],request.arguments[2],NULL,0,-1,&result.value)!=KERNEL_SCHEDULER_STATUS_OK)
                 la_virt_fatal("clone");
             break;
@@ -159,8 +166,9 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
         la_smp_handle_ipi();
     }
 #endif
-    int external_handled=!code && (pending&4);
-    if(external_handled) la_virt_irq_dispatch();
+    int external_handled=!code && (pending&12);
+    if (!code && (pending&4)) la_virt_irq_dispatch();
+    if (!code && (pending&8)) la_virt_msi_dispatch();
     if (!code && (pending&(UINT64_C(1)<<11))) {
         kernel_cpu_interrupt_handled();
         uint64_t elapsed;

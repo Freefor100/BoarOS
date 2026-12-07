@@ -4,9 +4,9 @@
 
 相关内核设计见 [系统调用索引](../syscalls.md)、[VFS 与 ext4](../modules/vfs-ext4.md) 及 [PID 命名空间](../modules/pid-namespace.md)。下文 `-EINVAL`、`-EOPNOTSUPP` 等负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
 
-### 全局挂载与文件系统支持范围
+## 全局挂载与文件系统支持范围
 
-1. **已支持挂载的 15 种文件系统类型**（定义于 [fs/mount_context.c](../../fs/mount_context.c) 第 31–39 行）：
+1. **已支持挂载的 15 种文件系统类型**（定义于 [fs/mount_context.c](../../fs/mount_context.c)）：
    - 块设备文件系统（须提供块设备节点 `source`）：`ext4`、`ext3`、`ext2`、`vfat`（FAT32）。
    - 虚拟与伪文件系统：`devtmpfs`、`tmpfs`、`devpts`、`proc`、`mqueue`、`bpf`、`tracefs`、`sysfs`、`cgroup2`、`overlay`（OverlayFS）、`hugetlbfs`。
    - 传入其他文件系统名时，在 `mount` / `fsopen` 中返回 `-ENODEV`。
@@ -16,7 +16,7 @@
 
 ## `umount2`
 
-- **编号与原型**：RV64 / LA64 `39`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `39`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   int umount2(const char *target, int flags);
   ```
@@ -34,7 +34,7 @@
 
 ## `mount`
 
-- **编号与原型**：RV64 / LA64 `40`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `40`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   int mount(const char *source, const char *target,
             const char *filesystemtype, unsigned long mountflags, const void *data);
@@ -54,7 +54,7 @@
 
 ## `pivot_root`
 
-- **编号与原型**：RV64 / LA64 `41`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `41`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long ret = syscall(SYS_pivot_root, new_root, put_old);
   ```
@@ -66,7 +66,7 @@
 
 ## `unshare`
 
-- **编号与原型**：RV64 / LA64 `97`（实现于 [kernel/sched/process.c](../../kernel/sched/process.c) 第 3623–3675 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `97`（实现于 [kernel/sched/process.c](../../kernel/sched/process.c)）
   ```c
   int unshare(int flags);
   ```
@@ -88,7 +88,7 @@
 
 ## `setns`
 
-- **编号与原型**：RV64 / LA64 `268`（实现于 [kernel/sched/process.c](../../kernel/sched/process.c) 第 3676–3712 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `268`（实现于 [kernel/sched/process.c](../../kernel/sched/process.c)）
   ```c
   int setns(int fd, int nstype);
   ```
@@ -115,7 +115,7 @@
 
 ## `open_tree`
 
-- **编号与原型**：RV64 / LA64 `428`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `428`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long fd = syscall(SYS_open_tree, AT_FDCWD, pathname, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
   ```
@@ -131,7 +131,7 @@
 
 ## `move_mount`
 
-- **编号与原型**：RV64 / LA64 `429`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `429`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long ret = syscall(SYS_move_mount, mntfd, "", AT_FDCWD, target_dir, MOVE_MOUNT_F_EMPTY_PATH);
   ```
@@ -148,7 +148,7 @@
 
 ## `fsopen`
 
-- **编号与原型**：RV64 / LA64 `430`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 495–505 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `430`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long fsfd = syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
   ```
@@ -160,7 +160,7 @@
 
 ## `fsconfig`
 
-- **编号与原型**：RV64 / LA64 `431`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 434–472 行及 [fs/mount_context.c](../../fs/mount_context.c) 第 397–475 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `431`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)及 [fs/mount_context.c](../../fs/mount_context.c)）
   ```c
   long ret = syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "source", "/dev/vdb3", 0);
   long ok  = syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
@@ -174,11 +174,11 @@
     - `FSCONFIG_CMD_CREATE(6)` / `FSCONFIG_CMD_CREATE_EXCL(8)`：提交新建挂载实例（`key=value=NULL, aux=0`）。
     - `FSCONFIG_CMD_RECONFIGURE(7)`：对 `fspick` 打开的实例应用重新配置。
 - **BoarOS 支持范围与限制**：
-  - **前端/后端差异**：系统调用前端按 Linux ABI 校验命令 `0..8` 的参数格式（未知命令返 `-EOPNOTSUPP`）；但在当前上下文后端（[mount_context.c](../../fs/mount_context.c) 第 416 行）中，通用属性（`ro`/`rw`/`sync`/`async`/`dirsync`）、`source` 以及各具体文件系统的参数仅接受 `FSCONFIG_SET_FLAG(0)` 与 `FSCONFIG_SET_STRING(1)`，因此调用 `SET_BINARY(2)`、`SET_PATH(3)`、`SET_PATH_EMPTY(4)`、`SET_FD(5)` 会返回 **`-EINVAL`**。重配置阶段可更改 `proc` 的视图选项和 `cgroup2` 的 `nsdelegate` 选项。
+  - **前端/后端差异**：系统调用前端按 Linux ABI 校验命令 `0..8` 的参数格式（未知命令返 `-EOPNOTSUPP`）；但在当前上下文后端（[mount_context.c](../../fs/mount_context.c)）中，通用属性（`ro`/`rw`/`sync`/`async`/`dirsync`）、`source` 以及各具体文件系统的参数仅接受 `FSCONFIG_SET_FLAG(0)` 与 `FSCONFIG_SET_STRING(1)`，因此调用 `SET_BINARY(2)`、`SET_PATH(3)`、`SET_PATH_EMPTY(4)`、`SET_FD(5)` 会返回 **`-EINVAL`**。重配置阶段可更改 `proc` 的视图选项和 `cgroup2` 的 `nsdelegate` 选项。
 
 ## `fsmount`
 
-- **编号与原型**：RV64 / LA64 `432`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 480–492 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `432`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long mntfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID);
   ```
@@ -193,7 +193,7 @@
 
 ## `fspick`
 
-- **编号与原型**：RV64 / LA64 `433`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 507–518 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `433`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long fsfd = syscall(SYS_fspick, AT_FDCWD, "/mnt", FSPICK_CLOEXEC);
   ```
@@ -204,7 +204,7 @@
 
 ## `mount_setattr`
 
-- **编号与原型**：RV64 / LA64 `442`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 277–303、395–398 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `442`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long ret = syscall(SYS_mount_setattr, AT_FDCWD, "/mnt", AT_RECURSIVE, &attr, sizeof(attr));
   ```
@@ -224,7 +224,7 @@
 
 ## `statmount`
 
-- **编号与原型**：RV64 / LA64 `457`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 538–815 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `457`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long ret = syscall(SYS_statmount, &req, buf, bufsize, 0U /* 或 STATMOUNT_BY_FD */);
   ```
@@ -236,7 +236,7 @@
 
 ## `listmount`
 
-- **编号与原型**：RV64 / LA64 `458`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c) 第 909–952 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `458`（实现于 [kernel/syscall/mount.c](../../kernel/syscall/mount.c)）
   ```c
   long count = syscall(SYS_listmount, &req, ids, nr_ids, 0U /* 或 LISTMOUNT_REVERSE */);
   ```

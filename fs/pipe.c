@@ -23,7 +23,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define PIPE_META(name, pipe) KERNEL_RAW_SCOPE(name, &(pipe)->metadata_lock)
+#define PIPE_META(name, pipe) KERNEL_RAW_SCOPE(name, kernel_pipe_metadata_lock(pipe))
 static uint32_t pipe_max_size=UINT32_C(1048576);
 #define PIPE_USER_PAGES_SOFT UINT64_C(16384)
 #define PIPE_USER_PAGES_HARD UINT64_C(0)
@@ -166,7 +166,6 @@ enum kernel_pipe_status kernel_pipe_create(
                    ? KERNEL_PIPE_STATUS_NO_MEMORY
                    : KERNEL_PIPE_STATUS_STATE;
     }
-    kernel_raw_lock_init(&pipe->metadata_lock,KERNEL_RAW_RANK_OBJECT);
     pipe->heap = heap;
     pipe->allocator = heap->page_allocator;
     pipe->mode = KERNEL_VFS_S_IFIFO | 0600U;
@@ -229,6 +228,7 @@ static void pipe_notify(struct kernel_pipe *pipe,int readers,int writers)
 
 static void pipe_async(struct kernel_pipe *pipe,unsigned reason)
 {
+    if (!kernel_wait_queue_registrations(&pipe->async_events)) return;
     struct kernel_wait_cursor cursor={0};
     /* The caller owns the pipe through producer completion. The queue lock
      * captures subscriber borrows; no endpoint fields enter the event. */
@@ -518,21 +518,21 @@ int64_t kernel_pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
 {
     if (!count || borrow->guard.lock) __builtin_trap();
     for (;;) {
-        int error=pipe_wait_ready(pipe,0,nonblocking);
-        if (error) return error;
+        struct kernel_raw_guard metadata={0};
+#if BOAROS_COST_DIAGNOSTICS
         kernel_mutex_lock(&pipe->read_lock,&borrow->guard);
-        int eof;
-        for (;;) {
-            PIPE_META(guard,pipe);
-            if (!pipe->bytes) {
-                eof=!pipe->writers;
-                break;
-            }
-            if (pipe->merge_slot==pipe->head) {
-                kernel_raw_scope_release(&guard);
+        kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+#else
+        kernel_mutex_lock_metadata(&pipe->read_lock,&borrow->guard,&metadata);
+#endif
+        while (pipe->bytes && pipe->merge_slot==pipe->head) {
+            kernel_raw_lock_release(&metadata);
+            {
                 KERNEL_LOCK_SCOPE(writer);kernel_mutex_lock(&pipe->write_lock,&writer);
-                continue;
             }
+            kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+        }
+        if (pipe->bytes) {
             struct kernel_pipe_buffer *part=&pipe->buffers[pipe->head];
             if (!pipe->slots || !part->page || !part->length || pipe->read_slot!=KERNEL_PIPE_NO_SLOT) __builtin_trap();
             pipe->read_slot=pipe->head;borrow->pipe=pipe;
@@ -543,10 +543,20 @@ int64_t kernel_pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
             borrow->first_length=part->length<borrow->length?part->length:borrow->length;
             borrow->cursor_slot=next_slot(pipe,pipe->head);
             borrow->cursor_position=borrow->first_length;
+            kernel_raw_lock_release(&metadata);
             return (int64_t)borrow->length;
         }
-        kernel_lock_release(&borrow->guard);
+        int eof=!pipe->writers;
+#if !BOAROS_COST_DIAGNOSTICS
+        (void)kernel_mutex_try_release_metadata(&borrow->guard,&metadata);
+#endif
+        kernel_raw_lock_release(&metadata);
+        kernel_lock_scope_release(&borrow->guard);
         if (eof) return 0;
+        /* An empty pipe must release the copy reservation before it waits.
+         * Pipe readiness is sampled under metadata when data is borrowed. */
+        int error=pipe_wait_ready(pipe,0,nonblocking);
+        if (error) return error;
     }
 }
 void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consumed)
@@ -558,6 +568,9 @@ void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consu
     if (!left) {
         PIPE_META(guard,pipe);
         pipe->read_slot=KERNEL_PIPE_NO_SLOT;
+#if !BOAROS_COST_DIAGNOSTICS
+        (void)kernel_mutex_try_release_metadata(&borrow->guard,&guard);
+#endif
     }
     while (left) {
         void *page=NULL;unsigned order=0;int reusable=0;
@@ -577,11 +590,14 @@ void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consu
             page=pipe_consume(pipe,n,&order,&reusable);
             left-=n;
             pipe->read_slot=left?pipe->head:KERNEL_PIPE_NO_SLOT;
+#if !BOAROS_COST_DIAGNOSTICS
+            if (!left) (void)kernel_mutex_try_release_metadata(&borrow->guard,&guard);
+#endif
         }
         if (reusable) physical_page_pipe_release(pipe->allocator,pipe_page_head(pipe,page,0));
         else if (page) pipe_release_page(pipe,page,order);
     }
-    kernel_lock_release(&borrow->guard);*borrow=(struct kernel_pipe_read_borrow){0};
+    kernel_lock_scope_release(&borrow->guard);*borrow=(struct kernel_pipe_read_borrow){0};
     if (wake_writers) pipe_notify(pipe,0,1);
     pipe_async(pipe,KERNEL_ASYNC_POLL_OUT);
 }
@@ -792,10 +808,14 @@ enum kernel_pipe_status kernel_pipe_readv(struct kernel_pipe *pipe,struct kernel
     if(ready<=0){pipe_async(pipe,KERNEL_ASYNC_POLL_OUT);*result=ready;return KERNEL_PIPE_STATUS_OK;}
     struct kernel_uaccess_iov_cursor cursor={iov,iov_count,0,0};
     uint64_t total=0;int error=0;
+    const int scalar=iov_count==1 && iov[0].length>=borrow.length;
     while (total<borrow.length) {
-        const void *data;size_t size,copied=0;
-        kernel_pipe_read_fragment(&borrow,(size_t)total,&data,&size);
-        enum kernel_uaccess_status status=kernel_copy_to_user_iov(mm,&cursor,data,size,&copied);
+        const void *data=borrow.first_data;
+        size_t size=borrow.first_length,copied=0;
+        if (total) kernel_pipe_read_fragment(&borrow,(size_t)total,&data,&size);
+        enum kernel_uaccess_status status=scalar ?
+            kernel_copy_to_user(mm,iov[0].base+total,data,size,&copied) :
+            kernel_copy_to_user_iov(mm,&cursor,data,size,&copied);
         if (!status && copied!=size) __builtin_trap();
         if (status) {if(status!=KERNEL_UACCESS_STATUS_FAULT)__builtin_trap();error=-KERNEL_EFAULT;break;}
         total+=copied;
@@ -818,6 +838,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
     /* sendfile/splice来源始终占新片段，不能并入user write的尾片段。 */
     uint64_t total=0; uint16_t remainder=buffer ? 0 : (uint16_t)(count & BOAROS_PAGE_MASK);
     struct kernel_uaccess_iov_cursor cursor={iov,iov_count,0,0};
+    const int scalar=!buffer && iov_count==1 && iov[0].length>=count;
     while (total<count) {
         uint32_t slot; uint16_t offset; size_t chunk; int merging,wait=0;
         {
@@ -844,6 +865,17 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
                 uint64_t rest=count-total;
                 chunk=merging ? remainder : rest<BOAROS_PAGE_SIZE ? (size_t)rest : BOAROS_PAGE_SIZE;
                 if (merging) pipe->merge_slot=slot;
+                else if (!pipe->buffers[slot].page) {
+                    uint64_t physical;
+                    if (physical_page_pipe_try_reuse(pipe->allocator,&physical)) {
+                        void *page;
+                        if (physical_page_map_owned(pipe->allocator,physical,&page)) __builtin_trap();
+                        /* The vacant slot keeps the page alive until the
+                         * copy publishes data or returns it on a fault. */
+                        pipe->buffers[slot].page=page;
+                        pipe->buffers[slot].order=0;
+                    }
+                }
             }
         }
         if (wait) {
@@ -861,7 +893,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
         }
         if (!pipe->buffers[slot].page) {
             uint64_t physical;void *page;
-            enum physical_page_status allocated=physical_page_pipe_allocate(pipe->allocator,&physical);
+            enum physical_page_status allocated=physical_page_allocate(pipe->allocator,&physical);
             if (allocated==PHYSICAL_PAGE_STATUS_EMPTY) {
                 result->bytes=total?(int64_t)total:-KERNEL_ENOMEM;
                 kernel_lock_scope_release(&copy);arch_interrupt_restore(irq);
@@ -874,6 +906,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
         unsigned char *destination=pipe->buffers[slot].page+offset;
         size_t done=0; enum kernel_uaccess_status access=KERNEL_UACCESS_STATUS_OK;
         if (buffer) { memcpy(destination,buffer+total,chunk); done=chunk; }
+        else if (scalar) access=kernel_copy_from_user(mm,destination,iov[0].base+total,chunk,&done);
         else access=kernel_copy_from_user_iov(mm,&cursor,destination,chunk,&done);
         if (access || done!=chunk) {
             void *page=0;
