@@ -4,6 +4,9 @@
 #include <arch/mmu.h>
 #include <arch/uaccess.h>
 #include <kernel/task.h>
+#if ARCH_UACCESS_NATIVE
+#include <kernel/task_state.h>
+#endif
 #include <kernel/scheduler.h>
 #include <kernel/mm.h>
 #include <kernel/page.h>
@@ -210,6 +213,35 @@ size_t kernel_copy_to_user_nofault(struct kernel_mm *mm, uint64_t destination,
 #endif
     return 0;
 }
+
+#if ARCH_UACCESS_NATIVE
+static inline int local_copy_owner_locked(const struct kernel_mm *mm)
+{
+    const struct kernel_cpu *cpu=kernel_cpu_current();
+    const struct kernel_task *task=cpu->current;
+    return mm->state==KERNEL_MM_LIVE && mm->record && mm->record==cpu->active_mm_record && task &&
+        arch_current_thread_get()==task && task->arch.user_mode==1U &&
+        task->state==KERNEL_THREAD_STATE_RUNNING &&
+        (!BOAROS_LOCK_DEBUG || kernel_task_has_user_context(task));
+}
+
+size_t kernel_copy_from_user_nofault_locked(struct kernel_mm *mm,void *destination,
+    uint64_t source,size_t size)
+{
+    if (!local_copy_owner_locked(mm)) return 0;
+    struct arch_uaccess_result result=arch_copy_from_user(destination,
+        (const void *)(uintptr_t)source,size);
+    return size-result.remaining;
+}
+
+size_t kernel_copy_to_user_nofault_locked(struct kernel_mm *mm,uint64_t destination,
+    const void *source,size_t size)
+{
+    if (!local_copy_owner_locked(mm)) return 0;
+    struct arch_uaccess_result result=arch_copy_to_user((void *)(uintptr_t)destination,source,size);
+    return size-result.remaining;
+}
+#endif
 
 enum kernel_mm_status kernel_mm_try_read_user_instruction(const struct kernel_mm *mm,
     uint64_t pc, uint32_t *instruction)

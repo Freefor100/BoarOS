@@ -141,15 +141,9 @@ void scheduler_fair_account(struct kernel_task *task,uint64_t total)
     task->scheduling.fair_slice_used=delta>=KERNEL_SCHED_FAIR_MAX_NS-used
         ? KERNEL_SCHED_FAIR_MAX_NS : used+(uint32_t)delta;
 }
-void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *next)
+static void settle_switch(struct kernel_cpu *cpu,struct kernel_task *previous,
+    struct kernel_task *next)
 {
-#if BOAROS_USER_SMP
-    struct kernel_cpu *cpu=kernel_cpu_current();
-    KERNEL_RAW_SCOPE(guard,kernel_run_lock(cpu));
-#else
-    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    struct kernel_cpu *cpu=kernel_cpu_current();
-#endif
     uint64_t now=accounting_counter();
     if (!cpu->accounting_owner) {
         cpu->accounting_owner=previous;
@@ -170,10 +164,9 @@ void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *
     if(!previous->idle)scheduler_fair_account(previous,previous->usage.user_ns+previous->usage.kernel_ns);
     __atomic_store_n(&cpu->accounting_user_ticks,0,__ATOMIC_RELAXED);
     __atomic_store_n(&cpu->accounting_kernel_ticks,0,__ATOMIC_RELAXED);
-    /* current已发布next，旧栈借用覆盖previous，真正切栈前才转移owner。 */
+    /* The scheduler still holds the old stack owner while closing this interval. */
     if (previous->arch.user_mode) {
-        if (previous->state==KERNEL_THREAD_STATE_BLOCKED || previous->state==KERNEL_THREAD_STATE_STOPPED ||
-            previous->state==KERNEL_THREAD_STATE_EXITED) accounting_add(&previous->usage.voluntary, 1);
+        if (cpu->accounting_switch_voluntary) accounting_add(&previous->usage.voluntary, 1);
         else accounting_add(&previous->usage.involuntary, 1);
     }
     /* PERF_COUNT_SW_CPU_CLOCK includes the whole dispatched interval. User
@@ -182,12 +175,39 @@ void scheduler_cpu_time_switch(struct kernel_task *previous,struct kernel_task *
     cpu->accounting_dispatch_ticks=now;
     cpu->accounting_owner=next;
     accounting_write_end(cpu);
+}
+
+void scheduler_cpu_time_switch_begin(struct kernel_task *previous,struct kernel_task *next)
+{
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    unsigned state=__atomic_load_n(&previous->state,__ATOMIC_RELAXED);
+    cpu->accounting_switch_voluntary=state==KERNEL_THREAD_STATE_BLOCKED ||
+        state==KERNEL_THREAD_STATE_STOPPED || state==KERNEL_THREAD_STATE_EXITED;
 #if defined(BOAROS_ARCH_AARCH64)
+    /* Hardware counter ownership must change while the old stack still
+     * holds the old task, before its PMU storage can be retired. */
     if (__builtin_expect(cpu->pmu_task_mask || __atomic_load_n(&next->arch.pmu.mask, __ATOMIC_ACQUIRE), 0)) {
-        kernel_raw_lock_release(&guard);
+        {
+#if BOAROS_USER_SMP
+            KERNEL_RAW_SCOPE(guard,kernel_run_lock(cpu));
+#else
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+#endif
+            settle_switch(cpu,previous,next);
+        }
         aarch64_pmu_refresh();
     }
+#else
+    (void)next;
 #endif
+}
+
+void scheduler_cpu_time_switch_finish(struct kernel_cpu *cpu)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (cpu->accounting_owner==cpu->current) return;
+#endif
+    settle_switch(cpu,cpu->switch_previous,cpu->current);
 }
 
 int kernel_task_perf_clock_authorize_locked(const struct kernel_task *caller,

@@ -263,6 +263,8 @@ int kernel_scheduler_set_realtime(uint64_t nanoseconds);
 enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *,
     enum kernel_wait_wake_reason *);
 enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *);
+enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_token *,
+    enum kernel_wait_wake_reason *);
 enum kernel_scheduler_status kernel_wait_notify(const struct kernel_wait_token *,
     enum kernel_wait_wake_reason);
 void kernel_scheduler_switch_finish(void);
