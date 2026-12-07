@@ -43,8 +43,8 @@ _Static_assert(offsetof(struct aarch64_user_frame, far) == AARCH64_USER_FRAME_FA
  * updates the same frame and returns on the original kernel stack. */
 void aarch64_user_resume(struct aarch64_user_frame *, uint64_t root,
                          struct aarch64_fpsimd_state *);
-/* Caller has installed the FP state and masked local interrupts. */
-void aarch64_user_enter_context(struct aarch64_user_frame *, uint64_t root, unsigned debug_flags);
+/* Caller has installed the page-table root and FP state and masked local interrupts. */
+void aarch64_user_enter_current(struct aarch64_user_frame *, unsigned debug_flags);
 void aarch64_user_forget_fpsimd(struct aarch64_fpsimd_state *);
 static inline int aarch64_user_syscall_frame_valid(const struct aarch64_user_frame *frame)
 {

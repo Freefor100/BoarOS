@@ -289,7 +289,11 @@ _Noreturn void aarch64_scheduler_user_start(void)
         unsigned debug_flags = aarch64_debug_flags(&task->arch);
         if (__builtin_expect(debug_flags & (AARCH64_DEBUG_MONITOR | AARCH64_DEBUG_PERF | AARCH64_DEBUG_REPLAY), 0))
             debug_flags = aarch64_hwdebug_prepare(task, debug_flags);
-        aarch64_user_enter_context(&frame->user, arch_thread_mm(&task->arch), debug_flags);
+        /* Scheduling and exec install the task's root before it can return. */
+#if BOAROS_LOCK_DEBUG
+        if (arch_mmu_current_context() != arch_thread_mm(&task->arch)) __builtin_trap();
+#endif
+        aarch64_user_enter_current(&frame->user, debug_flags);
         kernel_cpu_account_user_trap_begin();
         if (__builtin_expect(kernel_cpu_current()->mte_user_control & AARCH64_PR_MTE_TCF_ASYNC, 0))
             aarch64_mte_capture_user_fault(task);
