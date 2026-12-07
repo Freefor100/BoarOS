@@ -6090,9 +6090,10 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
 {
 #if defined(BOAROS_ARCH_LOONGARCH) && BOAROS_MAX_CPUS > 1
     (void)borrow_kernel_root;
-#elif defined(BOAROS_ARCH_AARCH64)
-    /* A kernel-only task uses the empty TTBR0. The last user can then
-     * retire its tag once active_cpus is empty, even on another CPU. */
+#elif defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+    /* A kernel-only task on another CPU must use the empty TTBR0 so the
+     * last user can retire its tag. On UP the common teardown drops the
+     * local borrowed root before freeing any translations. */
     borrow_kernel_root = 0;
 #endif
     /* 在整个本地交接期间不允许被抢占；这里不分配、不进固件、无两个MM锁嵌套。 */
