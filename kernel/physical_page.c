@@ -1819,45 +1819,18 @@ int physical_page_owned_order(const struct physical_page_allocator *a,
 #endif
 }
 
-static __attribute__((noinline)) uint32_t physical_page_release_owner(struct physical_page_allocator *a,
-    uint64_t address, uint32_t order, const struct physical_page_root *root,
-    uint32_t page, struct page_work *work, int discover_order)
+static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t address,
+    struct buddy_owner owner,struct page_work *work)
 {
-    struct buddy_owner owner;
-    if (!owner_walk(a, root, page, &owner, work))
-        physical_page_release_fatal(a,address,order,"tree-owner",address);
-    if (owner.state == BUDDY_FREE)
-        physical_page_release_fatal(a, address, order, "already-free", address);
-    if (owner.state != BUDDY_ALLOCATED || owner.first != page)
-        physical_page_release_fatal(a, address, order, "not-allocated-head", address);
-    if (discover_order) order = owner.order;
-    if (owner.order != order)
-        physical_page_release_fatal(a, address, order, "wrong-order", address);
-    if (!a->metadata[page].reference_count)
-        physical_page_release_fatal(a, address, order, "reference-count", address);
-    if (!head_valid(a, &owner, work))
-        physical_page_release_fatal(a, address, order, "allocated-block", address);
-    if (a->metadata[page].reference_count > 1)
-    {
-        a->metadata[page].reference_count--;
-        page_written(work);
-        return order;
-    }
-    if (order && a->compound_recycler.retain_last) {
-        int retained=a->compound_recycler.retain_last(a->compound_recycler.context,address,order);
-        if (retained != 0 && retained != 1) __builtin_trap();
-        if (retained) return order;
-    }
-    uint64_t pages = order_page_count(order);
-    if (order && (a->metadata[page].cache_state&PAGE_STATE_THP))
-        __atomic_fetch_sub(&a->transparent_huge_pages,pages,__ATOMIC_RELAXED);
+    uint32_t order=owner.order;
+    uint64_t pages=order_page_count(order);
     if (a->available_pages > a->total_pages ||
         pages > a->total_pages - a->available_pages)
         physical_page_release_fatal(a, address, order, "available-count", address);
-    struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[page]);
+    struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[owner.first]);
     if(charge)kernel_cgroup_memory_release(charge,pages);
     tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
-    mark_head(a, page, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
+    mark_head(a, owner.first, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
     while (owner.order < owner.root->order)
     {
         uint64_t sibling = (owner.node & 1U) ? owner.node + 1 : owner.node - 1;
@@ -1901,6 +1874,41 @@ static __attribute__((noinline)) uint32_t physical_page_release_owner(struct phy
         physical_page_release_fatal(a, address, order, "free-list-insert",
                                     owner_address(&owner));
     a->available_pages += pages;
+}
+
+static __attribute__((noinline)) uint32_t physical_page_release_owner(struct physical_page_allocator *a,
+    uint64_t address, uint32_t order, const struct physical_page_root *root,
+    uint32_t page, struct page_work *work, int discover_order)
+{
+    struct buddy_owner owner;
+    if (!owner_walk(a, root, page, &owner, work))
+        physical_page_release_fatal(a,address,order,"tree-owner",address);
+    if (owner.state == BUDDY_FREE)
+        physical_page_release_fatal(a, address, order, "already-free", address);
+    if (owner.state != BUDDY_ALLOCATED || owner.first != page)
+        physical_page_release_fatal(a, address, order, "not-allocated-head", address);
+    if (discover_order) order = owner.order;
+    if (owner.order != order)
+        physical_page_release_fatal(a, address, order, "wrong-order", address);
+    if (!a->metadata[page].reference_count)
+        physical_page_release_fatal(a, address, order, "reference-count", address);
+    if (!head_valid(a, &owner, work))
+        physical_page_release_fatal(a, address, order, "allocated-block", address);
+    if (a->metadata[page].reference_count > 1)
+    {
+        a->metadata[page].reference_count--;
+        page_written(work);
+        return order;
+    }
+    if (order && a->compound_recycler.retain_last) {
+        int retained=a->compound_recycler.retain_last(a->compound_recycler.context,address,order);
+        if (retained != 0 && retained != 1) __builtin_trap();
+        if (retained) return order;
+    }
+    uint64_t pages = order_page_count(order);
+    if (order && (a->metadata[page].cache_state&PAGE_STATE_THP))
+        __atomic_fetch_sub(&a->transparent_huge_pages,pages,__ATOMIC_RELAXED);
+    physical_page_free_owner(a,address,owner,work);
     return order;
 }
 
@@ -2127,6 +2135,29 @@ enum physical_page_status physical_page_release(
     return PHYSICAL_PAGE_STATUS_OK;
 }
 
+/* Two base-page owners can retire straight to their common parent. No
+ * intermediate free-list entry is needed for the first page. */
+static int physical_page_release_pair(struct physical_page_allocator *a,uint64_t address,
+    const struct physical_page_root *root,struct page_work *work)
+{
+    uint32_t first=root->first_page_index+(uint32_t)((address-root->address)>>BOAROS_PAGE_SHIFT);
+    const struct physical_page_metadata *left=&a->metadata[first],*right=left+1;
+    if (left->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || right->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD ||
+        left->order || right->order || left->reference_count!=1 || right->reference_count!=1 ||
+        left->cache_state || right->cache_state) return 0;
+    struct buddy_owner owner;
+    if (!owner_walk(a,root,first,&owner,work) || owner.first!=first || owner.order ||
+        owner.state!=BUDDY_ALLOCATED || !head_valid(a,&owner,work)) return 0;
+    struct buddy_owner sibling={root,owner.node+1,first+1,0,BUDDY_ALLOCATED};
+    if (tree_get(a,root,sibling.node,work)!=BUDDY_ALLOCATED || !head_valid(a,&sibling,work)) return 0;
+    tree_set(a,root,owner.node,BUDDY_INACTIVE,work);
+    tree_set(a,root,sibling.node,BUDDY_INACTIVE,work);
+    owner.node=(owner.node-1)/2;
+    owner.order=1;
+    physical_page_free_owner(a,address,owner,work);
+    return 1;
+}
+
 void physical_page_release_batch(struct physical_page_allocator *a,
     const uint64_t *addresses, unsigned count)
 {
@@ -2165,6 +2196,11 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             root = root_for_address(a, address, &work);
             if (!root) physical_page_release_fatal(a, address, 0, "address-range", address);
             length = order_page_count(root->order) << BOAROS_PAGE_SHIFT;
+        }
+        if (root->order && i+1<count && addresses[i+1]==(address^BOAROS_PAGE_SIZE) &&
+            physical_page_release_pair(a,address&~(uint64_t)BOAROS_PAGE_SIZE,root,&work)) {
+            i++;
+            continue;
         }
         physical_page_release_at_root(a, address, 0, 1, root, &work);
     }
