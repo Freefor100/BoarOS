@@ -153,7 +153,7 @@ flowchart LR
 
 ### 4.2 静态分层原始锁与自适应可睡眠读写锁
 
-- **原始自旋锁（`kernel_raw_lock` / `kernel_raw_rwlock`）**：共定义 11 个严格递增的静态等级（`HEAP=10`、`MM=15`、`CACHE_INDEX=18`、`PAGE=20`、`TASK_FILES=25`、`OBJECT=30`、`DIRECTORY_NAMES=31`、`FILE_MAPPING=35`、`SCHEDULER=40`、`RUNQUEUE=42`、`WAIT_QUEUE=45`）。单核构建自动退化为关抢占/关中断，零原子总线开销；`LOCK_DEBUG=1` 时实时检查持锁等级逆序、递归加锁与上下文合法性。
+- **原始自旋锁（`kernel_raw_lock` / `kernel_raw_rwlock`）**。常用等级包括 `HEAP=10`、`MM=15`、`CACHE_INDEX=18`、`PAGE=20`、`TASK_FILES=25`、`OBJECT=30`、`DIRECTORY_NAMES=31`、`FILE_MAPPING=35`、`SCHEDULER=40`、`RUNQUEUE=42` 和 `WAIT_QUEUE=45`。嵌套取得原始锁时先按等级排序，`kernel_raw_lock` 在同等级再按锁地址排序。单核构建通过关闭抢占或本地中断实现互斥。设为 `LOCK_DEBUG=1` 时检查加锁次序和持锁状态。
 - **任务级可睡眠读写锁（`kernel_rwlock` / `kernel_mutex`）**：
   - 内部由一把 `Rank 30` 原始锁保护状态与先入先出等待链表，严格防止读者无限插队饿死写者；
   - **多核自适应自旋（`queued_spin_budget`）**：实际在线核数 ≥ 2 时，如果等待者排在等待队首且独占写者正在另一颗核上处于运行态（`RUNNING` + `on_cpu`），在锁外恢复中断并进行最长 **`1 ms`** 的有界自旋（其余符合条件的等待者上限 **`50 µs`**）；排在其他等待者之后的写者直接进入 `park` 不空转；
