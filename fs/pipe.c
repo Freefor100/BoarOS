@@ -23,7 +23,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define PIPE_META(name, pipe) KERNEL_RAW_SCOPE(name, &(pipe)->metadata_lock)
+#define PIPE_META(name, pipe) KERNEL_RAW_SCOPE(name, kernel_pipe_metadata_lock(pipe))
 static uint32_t pipe_max_size=UINT32_C(1048576);
 #define PIPE_USER_PAGES_SOFT UINT64_C(16384)
 #define PIPE_USER_PAGES_HARD UINT64_C(0)
@@ -166,7 +166,6 @@ enum kernel_pipe_status kernel_pipe_create(
                    ? KERNEL_PIPE_STATUS_NO_MEMORY
                    : KERNEL_PIPE_STATUS_STATE;
     }
-    kernel_raw_lock_init(&pipe->metadata_lock,KERNEL_RAW_RANK_OBJECT);
     pipe->heap = heap;
     pipe->allocator = heap->page_allocator;
     pipe->mode = KERNEL_VFS_S_IFIFO | 0600U;
@@ -519,19 +518,21 @@ int64_t kernel_pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
 {
     if (!count || borrow->guard.lock) __builtin_trap();
     for (;;) {
+        struct kernel_raw_guard metadata={0};
+#if BOAROS_COST_DIAGNOSTICS
         kernel_mutex_lock(&pipe->read_lock,&borrow->guard);
-        int eof;
-        for (;;) {
-            PIPE_META(guard,pipe);
-            if (!pipe->bytes) {
-                eof=!pipe->writers;
-                break;
-            }
-            if (pipe->merge_slot==pipe->head) {
-                kernel_raw_scope_release(&guard);
+        kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+#else
+        kernel_mutex_lock_metadata(&pipe->read_lock,&borrow->guard,&metadata);
+#endif
+        while (pipe->bytes && pipe->merge_slot==pipe->head) {
+            kernel_raw_lock_release(&metadata);
+            {
                 KERNEL_LOCK_SCOPE(writer);kernel_mutex_lock(&pipe->write_lock,&writer);
-                continue;
             }
+            kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+        }
+        if (pipe->bytes) {
             struct kernel_pipe_buffer *part=&pipe->buffers[pipe->head];
             if (!pipe->slots || !part->page || !part->length || pipe->read_slot!=KERNEL_PIPE_NO_SLOT) __builtin_trap();
             pipe->read_slot=pipe->head;borrow->pipe=pipe;
@@ -542,9 +543,15 @@ int64_t kernel_pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
             borrow->first_length=part->length<borrow->length?part->length:borrow->length;
             borrow->cursor_slot=next_slot(pipe,pipe->head);
             borrow->cursor_position=borrow->first_length;
+            kernel_raw_lock_release(&metadata);
             return (int64_t)borrow->length;
         }
-        kernel_lock_release(&borrow->guard);
+        int eof=!pipe->writers;
+#if !BOAROS_COST_DIAGNOSTICS
+        (void)kernel_mutex_try_release_metadata(&borrow->guard,&metadata);
+#endif
+        kernel_raw_lock_release(&metadata);
+        kernel_lock_scope_release(&borrow->guard);
         if (eof) return 0;
         /* An empty pipe must release the copy reservation before it waits.
          * Pipe readiness is sampled under metadata when data is borrowed. */
@@ -561,6 +568,9 @@ void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consu
     if (!left) {
         PIPE_META(guard,pipe);
         pipe->read_slot=KERNEL_PIPE_NO_SLOT;
+#if !BOAROS_COST_DIAGNOSTICS
+        (void)kernel_mutex_try_release_metadata(&borrow->guard,&guard);
+#endif
     }
     while (left) {
         void *page=NULL;unsigned order=0;int reusable=0;
@@ -580,11 +590,14 @@ void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consu
             page=pipe_consume(pipe,n,&order,&reusable);
             left-=n;
             pipe->read_slot=left?pipe->head:KERNEL_PIPE_NO_SLOT;
+#if !BOAROS_COST_DIAGNOSTICS
+            if (!left) (void)kernel_mutex_try_release_metadata(&borrow->guard,&guard);
+#endif
         }
         if (reusable) physical_page_pipe_release(pipe->allocator,pipe_page_head(pipe,page,0));
         else if (page) pipe_release_page(pipe,page,order);
     }
-    kernel_lock_release(&borrow->guard);*borrow=(struct kernel_pipe_read_borrow){0};
+    kernel_lock_scope_release(&borrow->guard);*borrow=(struct kernel_pipe_read_borrow){0};
     if (wake_writers) pipe_notify(pipe,0,1);
     pipe_async(pipe,KERNEL_ASYNC_POLL_OUT);
 }

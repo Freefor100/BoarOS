@@ -1446,7 +1446,7 @@ uint32_t kernel_open_file_mode(
         return stat.mode;
     }
     if (file->kind == KERNEL_OPEN_FILE_KIND_PIPE && !file->file.private_data) {
-        KERNEL_RAW_SCOPE(guard,&file->pipe->metadata_lock);
+        KERNEL_RAW_SCOPE(guard,kernel_pipe_metadata_lock(file->pipe));
         return file->pipe->mode;
     }
     if (file->kind == KERNEL_OPEN_FILE_KIND_PATH)
