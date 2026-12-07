@@ -141,6 +141,9 @@ static enum kernel_pipe_status pipe_destroy(struct kernel_pipe *pipe)
     }
     for (uint32_t i=0;i<pipe->ring_size;i++)
         if (pipe->buffers[i].page) pipe_release_page(pipe,pipe->buffers[i].page,pipe->buffers[i].order);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    physical_page_pipe_cache_unregister(pipe->allocator,&pipe->spare);
+#endif
     physical_page_pipe_drain(pipe->allocator);
     if (pipe->buffers!=pipe->inline_buffers) kernel_heap_release(pipe->heap,pipe->buffers);
     (void)kernel_uid_account_pipe_pages(pipe->account,pipe->ring_size,0);
@@ -210,6 +213,9 @@ enum kernel_pipe_status kernel_pipe_create(
             1,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) break;
     }
     pipe->proc_identity=identity;
+#if PHYSICAL_PAGE_PIPE_CACHES
+    physical_page_pipe_cache_register(pipe->allocator,&pipe->spare,kernel_pipe_metadata_lock(pipe));
+#endif
     *owner = pipe;
     return KERNEL_PIPE_STATUS_OK;
 }
@@ -471,14 +477,23 @@ static void *pipe_consume(struct kernel_pipe *pipe,uint64_t count,unsigned *orde
 {
     uint32_t slot = pipe->head;
     void *page=0;
-    if (pipe->merge_slot==slot) __builtin_trap();
+    if (BOAROS_LOCK_DEBUG && pipe->merge_slot==slot) __builtin_trap();
     pipe->buffers[slot].offset += (uint16_t)count;
     pipe->buffers[slot].length -= (uint16_t)count;
     pipe->bytes -= count;
     if (pipe->buffers[slot].length == 0U) {
         page=pipe->buffers[slot].page;pipe->buffers[slot].page=0;
         *order=pipe->buffers[slot].order;pipe->buffers[slot].order=0;
-        if (reusable) *reusable=pipe->buffers[slot].reusable;
+        if (reusable) {
+            *reusable=pipe->buffers[slot].reusable;
+#if PHYSICAL_PAGE_PIPE_CACHES
+            if (*reusable && pipe->spare.lock && !pipe->spare.page) {
+                pipe->spare.address=pipe_page_head(pipe,page,0);
+                pipe->spare.page=page;
+                page=0;
+            }
+#endif
+        }
         pipe->buffers[slot].reusable=0;
         pipe->buffers[slot].offset = 0U;
         pipe->buffers[slot].can_merge=0;
@@ -582,7 +597,8 @@ static int64_t pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
         }
         if (pipe->bytes) {
             struct kernel_pipe_buffer *part=&pipe->buffers[pipe->head];
-            if (!pipe->slots || !part->page || !part->length || pipe->read_slot!=KERNEL_PIPE_NO_SLOT) __builtin_trap();
+            if (BOAROS_LOCK_DEBUG && (!pipe->slots || !part->page || !part->length ||
+                pipe->read_slot!=KERNEL_PIPE_NO_SLOT)) __builtin_trap();
             size_t length=count<pipe->bytes?count:(size_t)pipe->bytes;
 #if ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
             /* Use the ring lock alone when the copy fits here. On a fault,
@@ -647,7 +663,8 @@ void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consu
         void *page=NULL;unsigned order=0;int reusable=0;
         {
             PIPE_META(guard,pipe);
-            if (pipe->read_slot!=pipe->head || !pipe->slots) __builtin_trap();
+            if (BOAROS_LOCK_DEBUG && (pipe->read_slot!=pipe->head || !pipe->slots))
+                __builtin_trap();
             /* A tail append may have started before this multi-buffer reader
              * advanced to it. Its published prefix is stable, but do not
              * retire that slot until the writer ends its reservation. */
@@ -868,8 +885,6 @@ enum kernel_pipe_status kernel_pipe_readv(struct kernel_pipe *pipe,struct kernel
     const struct kernel_uaccess_iovec *iov,size_t iov_count,uint64_t count,
     uint32_t flags,int64_t *result)
 {
-    if (!pipe || !mm || !result) return KERNEL_PIPE_STATUS_INVALID_ARGUMENT;
-    if ((flags&3)==1) {*result=-KERNEL_EBADF;return KERNEL_PIPE_STATUS_OK;}
     if (!count) {*result=0;return KERNEL_PIPE_STATUS_OK;}
     struct kernel_pipe_read_borrow borrow={0};
     int64_t ready;
@@ -919,10 +934,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
     const struct kernel_uaccess_iovec *iov,size_t iov_count,uint64_t count,uint32_t flags,
     struct kernel_pipe_result *result,const unsigned char *buffer)
 {
-    if (!pipe || (!mm && !buffer) || !result || !pipe->heap || !pipe->allocator)
-        return KERNEL_PIPE_STATUS_INVALID_ARGUMENT;
     *result=(struct kernel_pipe_result){0};
-    if (!(flags & 3)) { result->bytes=-KERNEL_EBADF; return KERNEL_PIPE_STATUS_OK; }
     if (!count) return KERNEL_PIPE_STATUS_OK;
     KERNEL_LOCK_SCOPE(copy);
     /* sendfile/splice来源始终占新片段，不能并入user write的尾片段。 */
@@ -968,6 +980,12 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
                 if (merging) pipe->merge_slot=slot;
                 else if (!pipe->buffers[slot].page) {
                     uint64_t physical;
+#if PHYSICAL_PAGE_PIPE_CACHES
+                    if (pipe->spare.page) {
+                        pipe->buffers[slot].page=pipe->spare.page;
+                        pipe->spare.page=0;
+                    } else
+#endif
                     if (physical_page_pipe_try_reuse(pipe->allocator,&physical)) {
                         void *page;
                         if (physical_page_map_owned(pipe->allocator,physical,&page)) __builtin_trap();
@@ -1052,7 +1070,7 @@ static enum kernel_pipe_status pipe_write_source(struct kernel_pipe *pipe,struct
     struct kernel_pipe_result *result,const unsigned char *buffer)
 {
     enum kernel_pipe_status status=pipe_write_source_locked(pipe,mm,iov,iov_count,count,flags,result,buffer);
-    if (!status && count && (flags&3U)) pipe_async(pipe,KERNEL_ASYNC_POLL_IN);
+    if (!status && count) pipe_async(pipe,KERNEL_ASYNC_POLL_IN);
     return status;
 }
 enum kernel_pipe_status kernel_pipe_writev(struct kernel_pipe *pipe,struct kernel_mm *mm,
@@ -1062,7 +1080,12 @@ enum kernel_pipe_status kernel_pipe_writev(struct kernel_pipe *pipe,struct kerne
 enum kernel_pipe_status kernel_pipe_write_buffer(struct kernel_pipe *pipe,const void *buffer,
     size_t count,uint32_t flags,struct kernel_pipe_result *result)
 {
-    if (!buffer) return KERNEL_PIPE_STATUS_INVALID_ARGUMENT;
+    if (!pipe || !buffer || !result || !pipe->heap || !pipe->allocator)
+        return KERNEL_PIPE_STATUS_INVALID_ARGUMENT;
+    if (!(flags & 3U)) {
+        *result=(struct kernel_pipe_result){.bytes=-KERNEL_EBADF};
+        return KERNEL_PIPE_STATUS_OK;
+    }
     return pipe_write_source(pipe,0,0,0,count,flags,result,buffer);
 }
 

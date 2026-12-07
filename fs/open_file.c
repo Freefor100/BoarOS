@@ -1489,7 +1489,7 @@ int kernel_open_file_readable(
     if (!open_file_live(file)) {
         return 0;
     }
-    access_mode = kernel_open_file_flags(file) & 3U;
+    access_mode = __atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) & 3U;
     switch (file->kind) {
     case KERNEL_OPEN_FILE_KIND_REGULAR:
     case KERNEL_OPEN_FILE_KIND_FS_CONTEXT:
@@ -1509,7 +1509,6 @@ int kernel_open_file_readable(
     case KERNEL_OPEN_FILE_KIND_RANDOM:
     case KERNEL_OPEN_FILE_KIND_URANDOM:
     case KERNEL_OPEN_FILE_KIND_RTC:
-        return access_mode == 0U || access_mode == 2U;
     case KERNEL_OPEN_FILE_KIND_PIPE:
         return access_mode == 0U || access_mode == 2U;
     case KERNEL_OPEN_FILE_KIND_SOCKET:
@@ -1530,8 +1529,8 @@ int kernel_open_file_writable(
     const struct kernel_open_file_description *file)
 {
     if (!open_file_live(file) || file->kind == KERNEL_OPEN_FILE_KIND_PATH) return 0;
-    return (kernel_open_file_flags(file) & 3U) == 1U ||
-           (kernel_open_file_flags(file) & 3U) == 2U;
+    uint32_t access_mode = __atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) & 3U;
+    return access_mode == 1U || access_mode == 2U;
 }
 
 uint64_t kernel_open_file_offset(

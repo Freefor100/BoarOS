@@ -339,6 +339,9 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     assert(heap->physical_address(pipe->buffers[pipe->head].page,&physical));
     struct kernel_uaccess_iovec target={PIPE_TARGET,1};int64_t bytes;
     assert(!kernel_pipe_readv(pipe,&domain_mm,&target,1,1,0,&bytes) && bytes==1);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    assert(pipe->spare.page && pipe->spare.address==physical);
+#endif
     assert(physical_page_available(heap->page_allocator)==before-1);
     measured_pipe_metadata=kernel_pipe_metadata_lock(pipe);
     pipe_metadata_acquisitions=0;
@@ -368,6 +371,9 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     for (uint64_t i=0;i<available;i++) assert(!physical_page_allocate_order_nosleep(allocator,0,&held[i]));
     assert(!physical_page_available(allocator));
     assert(!physical_page_allocate_order_nosleep(allocator,0,&reused) && reused==physical);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    assert(!pipe->spare.page);
+#endif
     assert(!physical_page_release(allocator,reused));
     for (uint64_t i=0;i<available;i++) assert(!physical_page_release(allocator,held[i]));
     free(held);

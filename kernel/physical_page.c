@@ -360,6 +360,9 @@ enum physical_page_status physical_page_allocator_init(
 #endif
     result.recycled_head = PHYSICAL_PAGE_NONE;
     result.pipe_spares[0] = result.pipe_spares[1] = 0;
+#if PHYSICAL_PAGE_PIPE_CACHES
+    for (index=0;index<PHYSICAL_PAGE_PIPE_CACHES;index++) result.pipe_caches[index]=0;
+#endif
 #if BOAROS_MAX_CPUS == 1
     result.base_spare_count = 0;
     for (index = 0; index < PHYSICAL_PAGE_BASE_BATCH; index++) result.base_spares[index] = 0;
@@ -1376,6 +1379,9 @@ physical_page_allocator_finalize(struct physical_page_allocator *allocator)
 }
 
 static unsigned reclaim_pipe_spares_locked(struct physical_page_allocator *,struct page_work *);
+#if PHYSICAL_PAGE_PIPE_CACHES
+static unsigned reclaim_pipe_caches_locked(struct physical_page_allocator *,struct page_work *);
+#endif
 #if BOAROS_MAX_CPUS == 1
 static unsigned drain_base_spares_locked(struct physical_page_allocator *, struct page_work *);
 #endif
@@ -1397,6 +1403,9 @@ static enum physical_page_status allocate_order_locked(struct physical_page_allo
     if (found>PHYSICAL_PAGE_MAX_ORDER) {
         if (!drain_reserves) return PHYSICAL_PAGE_STATUS_EMPTY;
         unsigned reclaimed = reclaim_pipe_spares_locked(a, work);
+#if PHYSICAL_PAGE_PIPE_CACHES
+        reclaimed += reclaim_pipe_caches_locked(a, work);
+#endif
 #if BOAROS_MAX_CPUS == 1
         if (a->base_spare_count) reclaimed += drain_base_spares_locked(a, work);
 #endif
@@ -1973,6 +1982,54 @@ static __attribute__((noinline)) unsigned reclaim_pipe_spares_locked(
     }
     return released;
 }
+
+#if PHYSICAL_PAGE_PIPE_CACHES
+static unsigned reclaim_pipe_caches_locked(struct physical_page_allocator *a,struct page_work *work)
+{
+    unsigned released=0;
+    for (unsigned i=0;i<PHYSICAL_PAGE_PIPE_CACHES;i++) {
+        struct physical_page_pipe_cache *cache=a->pipe_caches[i];
+        if (!cache) continue;
+        uint64_t address;
+        {
+            KERNEL_RAW_SCOPE(ring,cache->lock);
+            if (!cache->page) continue;
+            cache->page=0;
+            address=cache->address;
+        }
+        physical_page_release_buddy(a,address,0,1,work);
+        released++;
+    }
+    return released;
+}
+
+void physical_page_pipe_cache_register(struct physical_page_allocator *a,
+    struct physical_page_pipe_cache *cache,struct kernel_raw_lock *lock)
+{
+    PAGE_METADATA_SCOPE(work,a);
+    for (unsigned i=0;i<PHYSICAL_PAGE_PIPE_CACHES;i++) {
+        if (a->pipe_caches[i]) continue;
+        cache->lock=lock;
+        a->pipe_caches[i]=cache;
+        return;
+    }
+}
+
+void physical_page_pipe_cache_unregister(struct physical_page_allocator *a,
+    struct physical_page_pipe_cache *cache)
+{
+    if (!cache->lock) return;
+    /* Endpoints are gone. Only allocator reclaim could still load this pipe. */
+    PAGE_METADATA_SCOPE(work,a);
+    for (unsigned i=0;i<PHYSICAL_PAGE_PIPE_CACHES;i++) {
+        if (a->pipe_caches[i]!=cache) continue;
+        a->pipe_caches[i]=0;
+        if (cache->page) physical_page_release_buddy(a,cache->address,0,1,&work);
+        return;
+    }
+    __builtin_trap();
+}
+#endif
 
 int physical_page_pipe_try_reuse(struct physical_page_allocator *a,uint64_t *address)
 {

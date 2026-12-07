@@ -1150,19 +1150,13 @@ static enum kernel_files_status read_socket_pinned(
 
 static enum kernel_files_status read_pipe(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description, const struct kernel_uaccess_iovec *iov,
-    size_t iov_count, uint64_t count, int scalar, int64_t *result)
+    size_t iov_count, uint64_t count, uint32_t flags, int64_t *result)
 {
-    uint32_t flags = kernel_open_file_flags(description);
-    if (flags & 1U) {
-        *result = -KERNEL_EBADF;
-    } else if (scalar && kernel_user_range_check(iov[0].base,count)) {
-        *result = -KERNEL_EFAULT;
-    } else {
-        if (kernel_pipe_readv(description->pipe,mm,iov,iov_count,count,flags,result) ||
-            kernel_files_pipe_result(*result,0)) return KERNEL_FILES_STATUS_STATE;
-        if (*result > 0 && description->file.private_data)
-            kernel_vfs_file_accessed(&description->file,flags);
-    }
+    if (kernel_pipe_readv(description->pipe,mm,iov,iov_count,count,flags,result) ||
+        (*result == -KERNEL_ERESTARTSYS && kernel_files_pipe_result(*result,0)))
+        return KERNEL_FILES_STATUS_STATE;
+    if (*result > 0 && description->file.private_data)
+        kernel_vfs_file_accessed(&description->file,flags);
     if (*result < 0) KERNEL_FILES_NOTE(files,read_failures,1);
     else KERNEL_FILES_NOTE(files,bytes_read,(uint64_t)*result);
     return KERNEL_FILES_STATUS_OK;
@@ -1196,7 +1190,8 @@ static enum kernel_files_status read_pinned(
     }
     const enum kernel_open_file_kind kind = kernel_open_file_kind(description);
     if (kind == KERNEL_OPEN_FILE_KIND_PIPE)
-        return read_pipe(files,mm,description,iov,iov_count,count,scalar,linux_result);
+        return read_pipe(files,mm,description,iov,iov_count,count,
+            __atomic_load_n(&description->open_flags,__ATOMIC_RELAXED),linux_result);
     if (kind == KERNEL_OPEN_FILE_KIND_SOCKET)
         return read_socket_pinned(files, mm, description_owner, description->socket, iov,
             iov_count, count, scalar, linux_result, socket_flags, peer, message_size, socket_message);
@@ -1354,7 +1349,16 @@ enum kernel_files_status kernel_files_read(
         return KERNEL_FILES_STATUS_OK;
     }
     if (description->kind == KERNEL_OPEN_FILE_KIND_PIPE) {
-        status = read_pipe(files,mm,description,&iov,1U,count,1,linux_result);
+        uint32_t flags = __atomic_load_n(&description->open_flags,__ATOMIC_RELAXED);
+        if (flags & 1U) {
+            *linux_result = -KERNEL_EBADF;
+            KERNEL_FILES_NOTE(files,read_failures,1);
+        } else if (kernel_user_range_check(user_buffer,count)) {
+            *linux_result = -KERNEL_EFAULT;
+            KERNEL_FILES_NOTE(files,read_failures,1);
+        } else {
+            status = read_pipe(files,mm,description,&iov,1U,count,flags,linux_result);
+        }
         if (!status && *linux_result > 0 && description->file.private_data)
             kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
         return scalar_data_done(files,&description,status,borrowed);
@@ -2435,7 +2439,9 @@ static enum kernel_files_status write_pipe(struct kernel_mm *mm,
     COST_IO_SCOPE(io_cost, 3);
     COST_IO_ADD(0, 1); COST_IO_ADD(1, count);
     struct kernel_pipe_result completed;
-    if (kernel_pipe_writev(description->pipe,mm,iov,iov_count,count,flags,&completed) ||
+    if (kernel_pipe_writev(description->pipe,mm,iov,iov_count,count,flags,&completed))
+        return KERNEL_FILES_STATUS_STATE;
+    if (((completed.broken && !no_signal) || completed.bytes == -KERNEL_ERESTARTSYS) &&
         kernel_files_pipe_result(completed.bytes,completed.broken && !no_signal))
         return KERNEL_FILES_STATUS_STATE;
     *result = completed.bytes;
@@ -2465,7 +2471,8 @@ static enum kernel_files_status write_request(
             iov,iov_count,count,socket_flags,linux_result,socket_message);
     }
     if (kind == KERNEL_OPEN_FILE_KIND_PIPE)
-        return write_pipe(mm,description,iov,iov_count,count,kernel_open_file_flags(description),
+        return write_pipe(mm,description,iov,iov_count,count,
+            __atomic_load_n(&description->open_flags,__ATOMIC_RELAXED),
             !!(rwf&KERNEL_RWF_NOSIGNAL),linux_result);
     struct write_options options={.flags=kernel_open_file_flags(description),
         .no_signal=!!(rwf&KERNEL_RWF_NOSIGNAL)};
@@ -2583,7 +2590,7 @@ enum kernel_files_status kernel_files_write(
         return KERNEL_FILES_STATUS_OK;
     }
     if (description->kind == KERNEL_OPEN_FILE_KIND_PIPE) {
-        uint32_t flags = kernel_open_file_flags(description);
+        uint32_t flags = __atomic_load_n(&description->open_flags,__ATOMIC_RELAXED);
         if (!(flags & 3U)) {
             *linux_result = -KERNEL_EBADF;
         } else if (kernel_user_range_check(user_buffer,(size_t)count) ||

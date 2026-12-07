@@ -8,6 +8,21 @@
 
 #define PHYSICAL_PAGE_MAX_ORDER 31U
 #define PHYSICAL_PAGE_BASE_BATCH 8U
+#if defined(__aarch64__)
+#define PHYSICAL_PAGE_PIPE_CACHES 0U
+#else
+#define PHYSICAL_PAGE_PIPE_CACHES 8U
+#endif
+
+#if PHYSICAL_PAGE_PIPE_CACHES
+/* The pipe's ring lock protects the page and its physical address. The
+ * allocator locks the registry through reclaim and final unregistration. */
+struct physical_page_pipe_cache {
+    struct kernel_raw_lock *lock;
+    void *page;
+    uint64_t address;
+};
+#endif
 
 enum physical_page_status {
     PHYSICAL_PAGE_STATUS_OK = 0,
@@ -84,6 +99,9 @@ struct physical_page_allocator {
     uint64_t recycled_head;
     /* Unpublished order-zero backing. Each nonzero slot owns one reference. */
     uint64_t pipe_spares[2];
+#if PHYSICAL_PAGE_PIPE_CACHES
+    struct physical_page_pipe_cache *pipe_caches[PHYSICAL_PAGE_PIPE_CACHES];
+#endif
 #if BOAROS_MAX_CPUS == 1
     uint64_t base_spares[PHYSICAL_PAGE_BASE_BATCH];
     unsigned base_spare_count;
@@ -189,6 +207,12 @@ int physical_page_pipe_try_reuse(
     struct physical_page_allocator *, uint64_t *address);
 void physical_page_pipe_release(struct physical_page_allocator *, uint64_t address);
 void physical_page_pipe_drain(struct physical_page_allocator *);
+#if PHYSICAL_PAGE_PIPE_CACHES
+void physical_page_pipe_cache_register(struct physical_page_allocator *,
+    struct physical_page_pipe_cache *, struct kernel_raw_lock *);
+void physical_page_pipe_cache_unregister(struct physical_page_allocator *,
+    struct physical_page_pipe_cache *);
+#endif
 
 /* Each array item transfers one order-zero reference, including duplicate addresses. */
 #define PHYSICAL_PAGE_REFERENCE_BATCH_MAX 16U
