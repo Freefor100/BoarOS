@@ -306,9 +306,9 @@ CACHE_INDEX_METHODS(cache_page, kernel_page_cache_tree, page_link)
 CACHE_INDEX_METHODS(cache_dirty, kernel_page_cache_dirty_tree, dirty_link)
 #undef CACHE_INDEX_METHODS
 
-/* Writers hold cache metadata and take the inode index only to publish or
- * retire. Readers take the inode index alone, then borrow the page before
- * releasing it. Never take cache metadata or do I/O under the index lock. */
+/* The inode index protects lookup, publication, retirement and the dirty
+ * range of resident entries. Tree membership and instance queues also need
+ * cache metadata. Take metadata before the index, and do I/O outside both. */
 #if BOAROS_MAX_CPUS > 1
 #define CACHE_INDEX_SCOPE(name,node) KERNEL_RAW_SCOPE(name,&(node)->cache_index_lock)
 #else
@@ -1242,7 +1242,7 @@ static inline uint64_t dirty_block_range(size_t block, size_t begin, size_t end)
 static void publish_cache_page_state(struct kernel_page_cache_entry *entry)
 {
     physical_page_publish_cache_state(entry->cache->allocator,entry->physical_address,
-        entry->dirty_end!=0,entry->writeback);
+        entry->dirty_indexed,entry->writeback);
 }
 
 static inline void dirty_charge(struct kernel_page_cache_record *record,
@@ -1263,47 +1263,58 @@ static inline void dirty_notify_forced(struct kernel_page_cache_record *record)
     }
 }
 
+static inline void dirty_update_range(struct kernel_page_cache_entry *entry, size_t begin, size_t end)
+{
+    if (begin<entry->dirty_begin) entry->dirty_begin=begin;
+    if (end>entry->dirty_end) entry->dirty_end=end;
+#if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
+    size_t block=dirty_block_size(entry);
+    if (block) entry->dirty_blocks|=dirty_block_range(block,begin,end);
+#endif
+    entry->generation++;
+}
+
+/* The cache mutex owns dirty-tree membership and the instance queue.
+ * The inode index guard also serializes the byte range and generation with
+ * writers updating an entry that already belongs to the dirty tree. */
 static inline bool dirty_mark_entry(struct kernel_page_cache_entry *entry,
     size_t begin, size_t end, bool account)
 {
     if (__builtin_expect((((uint64_t)(begin >= end) | (uint64_t)(end > BOAROS_PAGE_SIZE)) != 0U), 0))
         __builtin_trap();
     struct kernel_page_cache_record *r=entry->cache->record;
-    int first_dirty=!entry->dirty_end;
-    if (__builtin_expect(first_dirty, 0)) {
-        if (account) dirty_charge(r, entry->node, 1);
-        struct kernel_page_cache_dirty *dirty=kernel_vfs_node_dirty_pages(entry->node);
-        if (entry->dirty_indexed) __builtin_trap();
-        if (!dirty->count) {
-            if (!RB_EMPTY(&dirty->tree) || dirty->queue_next || dirty->queue_previous) __builtin_trap();
+    bool first_dirty;
+    {
+        CACHE_INDEX_SCOPE(index,entry->node);
+        first_dirty=!entry->dirty_indexed;
+        if (__builtin_expect(first_dirty, 0)) {
+            if (account) dirty_charge(r, entry->node, 1);
+            struct kernel_page_cache_dirty *dirty=kernel_vfs_node_dirty_pages(entry->node);
+            if (entry->dirty_end) __builtin_trap();
+            if (!dirty->count) {
+                if (!RB_EMPTY(&dirty->tree) || dirty->queue_next || dirty->queue_previous) __builtin_trap();
 #if BOAROS_PAGE_CACHE_DIRTY_AGE
-            /* Give ordinary buffered data time to coalesce or be discarded.
-             * Pressure and explicit sync can select it before this deadline. */
-            dirty->expiry=dirty_deadline_after(DIRTY_DATA_EXPIRE_NS);
-            if (!r->dirty_head) {
-                r->dirty_deadline=dirty->expiry;
-                if (r->started && !r->stopping) cache_wake(&r->work);
+                /* Give ordinary buffered data time to coalesce or be discarded.
+                 * Pressure and explicit sync can select it before this deadline. */
+                dirty->expiry=dirty_deadline_after(DIRTY_DATA_EXPIRE_NS);
+                if (!r->dirty_head) {
+                    r->dirty_deadline=dirty->expiry;
+                    if (r->started && !r->stopping) cache_wake(&r->work);
+                }
+#endif
+                dirty->queue_previous=r->dirty_tail;
+                if (r->dirty_tail) r->dirty_tail->queue_next=dirty; else r->dirty_head=dirty;
+                r->dirty_tail=dirty;
             }
-#endif
-            dirty->queue_previous=r->dirty_tail;
-            if (r->dirty_tail) r->dirty_tail->queue_next=dirty; else r->dirty_head=dirty;
-            r->dirty_tail=dirty;
+            lru_remove(r,entry);
+            if (cache_dirty_insert(&dirty->tree,entry)) __builtin_trap();
+            entry->dirty_indexed=1;dirty->count++;r->dirty_pages++;
+            entry->dirty_begin=begin;
+            entry->dirty_end=end;
+            publish_cache_page_state(entry);
         }
-        lru_remove(r,entry);
-        if (cache_dirty_insert(&dirty->tree,entry)) __builtin_trap();
-        entry->dirty_indexed=1;dirty->count++;r->dirty_pages++;
-        entry->dirty_begin=begin;
-        entry->dirty_end=end;
-        publish_cache_page_state(entry);
-    } else {
-        if (begin<entry->dirty_begin) entry->dirty_begin=begin;
-        if (end>entry->dirty_end) entry->dirty_end=end;
+        dirty_update_range(entry,begin,end);
     }
-#if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
-    size_t block=dirty_block_size(entry);
-    if (block) entry->dirty_blocks|=dirty_block_range(block,begin,end);
-#endif
-    entry->generation++;
     if (account && __builtin_expect(r->force_writeback != 0, 0)) dirty_notify_forced(r);
     return first_dirty;
 }
@@ -1444,8 +1455,10 @@ static void unpublish_retired_entry(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry *entry)
 {
     struct kernel_page_cache_record *record=cache->record;
-    if (entry->dirty_indexed) dirty_clear(entry);
-    else lru_remove(record,entry);
+    if (entry->dirty_indexed) {
+        CACHE_INDEX_SCOPE(index,entry->node);
+        dirty_clear(entry);
+    } else lru_remove(record,entry);
     record->statistics.current_pages--;
     record->statistics.evictions++;
 }
@@ -1963,7 +1976,10 @@ void kernel_page_cache_retry_alias(struct kernel_page_cache_alias *alias)
     struct kernel_page_cache_entry *entry=alias->entry;
     struct kernel_page_cache *cache=entry->cache;
     CACHE_SCOPE(guard,cache);
-    entry->retry_blocked=0;
+    {
+        CACHE_INDEX_SCOPE(index,entry->node);
+        entry->retry_blocked=0;
+    }
     if (cache->record->started && !cache->record->stopping) {
         cache->record->requested=1; cache_wake(&cache->record->work);
     }
@@ -2086,7 +2102,7 @@ enum kernel_page_cache_status kernel_page_cache_alias_write_begin(
     if (!alias || !kernel_page_cache_alias_active(alias) || !alias->entry || !borrow) return KERNEL_PAGE_CACHE_STATUS_INVALID_ARGUMENT;
     return writer_begin(alias->entry,borrow) ? KERNEL_PAGE_CACHE_STATUS_OK : KERNEL_PAGE_CACHE_STATUS_BUSY;
 }
-static void writer_end_locked(struct kernel_page_cache_write_borrow *borrow)
+static void writer_end_indexed(struct kernel_page_cache_write_borrow *borrow)
 {
     if (!borrow || borrow->registration != borrow || borrow->owner != kernel_io_context_current()) __builtin_trap();
     struct kernel_page_cache_entry *entry = borrow->entry;
@@ -2108,6 +2124,30 @@ static void writer_end_locked(struct kernel_page_cache_write_borrow *borrow)
         entry->cache->record->requested=1; cache_wake(&entry->cache->record->work);
     }
 }
+static void writer_end_locked(struct kernel_page_cache_write_borrow *borrow)
+{
+    CACHE_INDEX_SCOPE(index,borrow->entry->node);
+    writer_end_indexed(borrow);
+}
+
+#if BOAROS_MAX_CPUS > 1
+static bool finish_dirty_write(struct kernel_page_cache_entry *entry,
+    struct kernel_page_cache_write_borrow *writer, size_t begin, size_t end)
+{
+    struct kernel_page_cache_record *record=entry->cache->record;
+    CACHE_INDEX_SCOPE(index,entry->node);
+    if (!entry->dirty_indexed || entry_retired(entry) || entry->retry_blocked ||
+        entry_load_status(entry)!=KERNEL_PAGE_CACHE_STATUS_OK ||
+        __atomic_load_n(&record->force_writeback,__ATOMIC_ACQUIRE))
+        return false;
+    /* A previously captured writeback version can finish after this write.
+     * Advancing the generation keeps that completion from cleaning new data. */
+    dirty_update_range(entry,begin,end);
+    writer_end_indexed(writer);
+    entry_return(entry);
+    return true;
+}
+#endif
 void kernel_page_cache_write_end(struct kernel_page_cache_write_borrow *borrow)
 {
     if (!borrow || !borrow->entry) __builtin_trap();
@@ -4654,10 +4694,16 @@ static enum kernel_page_cache_status prepare_write_entry(struct kernel_page_cach
     uint64_t index=offset>>BOAROS_PAGE_SHIFT;
     int missing;
     {
+#if BOAROS_MAX_CPUS > 1
+        CACHE_INDEX_SCOPE(guard,node);
+        *entry = node->cache_index_closed ? NULL : index_find_scalar(cache,node,index);
+        missing = !*entry && !node->cache_index_closed;
+#else
         CACHE_SCOPE(guard,cache);
-        *entry = index_find(node, index);
+        *entry = index_find_scalar(cache,node,index);
         missing = *entry == NULL;
-        enum kernel_page_cache_status status=missing?KERNEL_PAGE_CACHE_STATUS_NOT_FOUND:entry_load_status(*entry);
+#endif
+        enum kernel_page_cache_status status=*entry?entry_load_status(*entry):KERNEL_PAGE_CACHE_STATUS_NOT_FOUND;
         if (status==KERNEL_PAGE_CACHE_STATUS_OK
 #if BOAROS_PAGE_SIZE > 4096
             || (status==CACHE_LOAD_PARTIAL &&
@@ -5389,8 +5435,12 @@ PrepareTarget:
         bool rebuild_candidate=candidate && whole;
 #if BOAROS_PAGE_SIZE > 4096
         rebuild_candidate|=candidate && entry_load_status(candidate)==CACHE_LOAD_PARTIAL;
-        bool needs_fill=entry && entry_load_status(entry)==CACHE_LOAD_PARTIAL &&
-            !can_extend_partial_write(entry,start,start+view.size);
+        bool needs_fill=false;
+        if (entry && entry_load_status(entry)==CACHE_LOAD_PARTIAL) {
+            CACHE_INDEX_SCOPE(index,node);
+            needs_fill=entry_load_status(entry)==CACHE_LOAD_PARTIAL &&
+                !can_extend_partial_write(entry,start,start+view.size);
+        }
 #else
         const bool needs_fill=false;
 #endif
@@ -5496,14 +5546,18 @@ PrepareTarget:
             kernel_vfs_write_source_copy_view(source,entry->data+start,&view);
         }
         resize_apply(&resize,offset>old_size?offset:old_size);
-        if (!published) {
+        if (!published
+#if BOAROS_MAX_CPUS > 1
+            && !(writer.registration && finish_dirty_write(entry,&writer,start,start+count))
+#endif
+        ) {
             CACHE_SCOPE(guard,cache);
 #if BOAROS_PAGE_SIZE > 4096
             if (entry_load_status(entry)==CACHE_LOAD_PARTIAL) {
+                CACHE_INDEX_SCOPE(index,node);
                 if (start<entry->valid_begin) entry->valid_begin=start;
                 if (start+count>entry->valid_end) entry->valid_end=start+count;
                 if (!entry->valid_begin && entry->valid_end==BOAROS_PAGE_SIZE) {
-                    CACHE_INDEX_SCOPE(index,node);
                     __atomic_store_n(&entry->load_status,KERNEL_PAGE_CACHE_STATUS_OK,__ATOMIC_RELAXED);
                 }
             }
@@ -5566,30 +5620,33 @@ static int complete_writeback(struct kernel_page_cache *cache,
     size_t begin=prepared->begin,end=prepared->end;
     COST_ADD(WRITEBACK_ACCEPTED,prepared->written);
     if (prepared->written>end-begin) __builtin_trap();
-    if (!result && !entry_retired(entry) && prepared->generation==entry->generation) {
+    {
+        CACHE_INDEX_SCOPE(index,entry->node);
+        if (!result && !entry_retired(entry) && prepared->generation==entry->generation) {
 #if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
-        if (prepared->blocks) {
-            size_t block=dirty_block_size(entry);
-            uint64_t covered=prepared->blocks;
-            /* 部分范围同步只清除已覆盖的脏块；边界外修改继续保留。 */
-            if (end<entry->dirty_end && end%block)
-                covered&=~(UINT64_C(1)<<(end/block));
-            entry->dirty_blocks&=dirty_block_range(block,entry->dirty_begin,entry->dirty_end);
-            entry->dirty_blocks&=~covered;
-            if (!entry->dirty_blocks) dirty_clear(entry);
-            else {
-                uint64_t mask=entry->dirty_blocks;
-                size_t first=0;
-                while (!(mask&1)) { first+=block;mask>>=1; }
-                size_t last=first;
-                do { last+=block; } while ((mask>>=1));
-                if (entry->dirty_begin<first) entry->dirty_begin=first;
-                if (entry->dirty_end>last) entry->dirty_end=last;
-            }
-        } else
+            if (prepared->blocks) {
+                size_t block=dirty_block_size(entry);
+                uint64_t covered=prepared->blocks;
+                /* 部分范围同步只清除已覆盖的脏块；边界外修改继续保留。 */
+                if (end<entry->dirty_end && end%block)
+                    covered&=~(UINT64_C(1)<<(end/block));
+                entry->dirty_blocks&=dirty_block_range(block,entry->dirty_begin,entry->dirty_end);
+                entry->dirty_blocks&=~covered;
+                if (!entry->dirty_blocks) dirty_clear(entry);
+                else {
+                    uint64_t mask=entry->dirty_blocks;
+                    size_t first=0;
+                    while (!(mask&1)) { first+=block;mask>>=1; }
+                    size_t last=first;
+                    do { last+=block; } while ((mask>>=1));
+                    if (entry->dirty_begin<first) entry->dirty_begin=first;
+                    if (entry->dirty_end>last) entry->dirty_end=last;
+                }
+            } else
 #endif
-        if (end==entry->dirty_end) dirty_clear(entry);
-        else entry->dirty_begin=end;
+            if (end==entry->dirty_end) dirty_clear(entry);
+            else entry->dirty_begin=end;
+        }
     }
     if (!entry->writeback || !cache->record->writeback_active) __builtin_trap();
     entry->writeback_error=result;entry->writeback=0;cache->record->writeback_active--;
@@ -5599,7 +5656,7 @@ static int complete_writeback(struct kernel_page_cache *cache,
         cache_wake(&entry->ready);
     /* 旧版本完成后只通知真实剩余工作；错误仍由原owner保留。 */
     if (!result && cache->record->started && !cache->record->stopping &&
-        cache->record->force_writeback && !entry_retired(entry) && entry->dirty_end) {
+        cache->record->force_writeback && !entry_retired(entry) && entry->dirty_indexed) {
         cache->record->requested=1;cache_wake(&cache->record->work);
     }
     return result;
@@ -5697,6 +5754,7 @@ static int qualify_writeback_locked(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry *entry,uint64_t limit,int background,
     struct prepared_writeback *prepared,struct writeback_qualification *slow)
 {
+    CACHE_INDEX_SCOPE(index,entry->node);
     uint64_t start=entry->page_index<<BOAROS_PAGE_SHIFT;
     /* 选择后已变干净或退休，不再取得写回资格。 */
     if (entry_retired(entry) || !entry->dirty_end || limit<=start || limit-start<=entry->dirty_begin)
@@ -5911,6 +5969,7 @@ uint64_t kernel_page_cache_seek_sparse(struct kernel_page_cache *cache, struct k
 {
     while (start < end) {
         CACHE_SCOPE(guard, cache);
+        CACHE_INDEX_SCOPE(index,node);
         struct kernel_page_cache_entry *entry = unwritten ?
             index_at_or_after(node, start >> BOAROS_PAGE_SHIFT) :
             dirty_at_or_after(node, start >> BOAROS_PAGE_SHIFT);
@@ -6007,9 +6066,9 @@ static void capture_writeback(struct kernel_page_cache *cache,
             if (!p->version) continue;
             struct kernel_page_cache_entry *entry=entries[i];
             if (!p->closed) __builtin_trap();
+            entry->retry_blocked=0;p->closed=0;
             uint64_t previous=__atomic_fetch_and(&entry->writes,~CACHE_WRITES_CLOSED,__ATOMIC_RELEASE);
             if (previous!=CACHE_WRITES_CLOSED) __builtin_trap();
-            entry->retry_blocked=0;p->closed=0;
         }
     }
     /* 整批资格已发布；选择时取得的借用覆盖锁外通知及后续提交。 */
@@ -6392,6 +6451,8 @@ struct range_writeback {
     bool collect;
 };
 
+/* The caller holds cache metadata and either an inode I/O read guard or the
+ * inode index guard, excluding in-place changes to the dirty interval. */
 static bool can_writeback_mapped(struct kernel_page_cache_entry *entry, uint64_t limit)
 {
     if (entry->aliases || entry->writeback || entry_loading(entry) ||
@@ -6443,10 +6504,10 @@ static void finish_mapped_writeback(struct kernel_page_cache *cache,
 {
     for (size_t i = 0; i < count; i++) {
         struct kernel_page_cache_entry *entry = entries[i];
-        __atomic_store_n(&entry->writes, 0, __ATOMIC_RELEASE);
         entry->retry_blocked = 0;
         const struct prepared_writeback done = {.begin=entry->dirty_begin,.end=entry->dirty_end,
             .generation=entry->generation,.written=spans[i].written};
+        __atomic_store_n(&entry->writes, 0, __ATOMIC_RELEASE);
         if (not_submitted) {
             entry->writeback = 0;
             cache->record->writeback_active--;
@@ -6571,13 +6632,18 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
         multiple=next && next->page_index<=last;
         first=entry->page_index;
         dirty=kernel_vfs_node_dirty_pages(node)->count;
-        if (prefer_mapped_for_sync && end==UINT64_MAX && multiple)
+        if (prefer_mapped_for_sync && end==UINT64_MAX && multiple) {
+            CACHE_INDEX_SCOPE(index,node);
             dirty_end = (tail->page_index << BOAROS_PAGE_SHIFT) + tail->dirty_end;
-        if (!multiple && !dispatch && (!prefer_mapped || !can_writeback_mapped(entry, end))) {
-            /* Transfer the selection's borrow to the scalar consumer. */
-            entry_borrow(entry);
-            single=entry;
-            COST_ADD(WRITEBACK_VISITS,1);
+        }
+        if (!multiple && !dispatch) {
+            CACHE_INDEX_SCOPE(index,node);
+            if (!prefer_mapped || !can_writeback_mapped(entry, end)) {
+                /* Transfer the selection's borrow to the scalar consumer. */
+                entry_borrow(entry);
+                single=entry;
+                COST_ADD(WRITEBACK_VISITS,1);
+            }
         }
 #if BOAROS_MAX_CPUS == 1
         several_dirty_files=r->dirty_head!=r->dirty_tail;
@@ -6700,11 +6766,14 @@ static size_t writeback_files(struct kernel_page_cache *cache,
             } else if (dirty->count!=1 || kernel_vfs_node_size(node)>BOAROS_PAGE_SIZE ||
                 !node->instance->ops->writeback_small_candidate(node)) break;
             struct kernel_page_cache_entry *entry=dirty_at_or_after(node,first);
+            if (!ranges && entry) {
+                CACHE_INDEX_SCOPE(index,node);
+                if (entry->dirty_begin) break;
+            }
             size_t end=pages;
             for (;entry && entry->page_index<=last;
                  entry=RB_NEXT(kernel_page_cache_dirty_tree,&dirty->tree,entry)) {
                 if (end==capacity || entry->aliases || entry->writeback ||
-                    (!ranges && entry->dirty_begin) ||
                     __atomic_load_n(&entry->writes,__ATOMIC_RELAXED)) break;
                 entries[end++]=entry;
             }
@@ -7386,6 +7455,7 @@ static void resize_apply(struct kernel_page_cache_resize *token,uint64_t actual)
             actual-boundary<BOAROS_PAGE_SIZE-begin?begin+(size_t)(actual-boundary):BOAROS_PAGE_SIZE;
         memset(entry->data+begin,0,end-begin);
         CACHE_SCOPE(guard,cache);
+        CACHE_INDEX_SCOPE(index,entry->node);
         if (actual<token->old_size && entry->dirty_end>begin) entry->dirty_end=begin;
         if (entry->dirty_end && entry->dirty_begin>=entry->dirty_end) dirty_clear(entry);
         entry->generation++;
@@ -7424,7 +7494,7 @@ void kernel_page_cache_truncate(struct kernel_page_cache *cache,
             while (entry) {
                 struct kernel_page_cache_entry *next=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
                 /* The old writeback borrower observes retirement before capture. */
-                if (entry->dirty_end) cancelled += BOAROS_PAGE_SIZE;
+                if (entry->dirty_indexed) cancelled += BOAROS_PAGE_SIZE;
                 remove_entry(cache,entry);
                 cache_wake(&entry->ready);
                 entry=next;
@@ -7448,7 +7518,7 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
         struct kernel_page_cache_entry *entry=index_at_or_after(node,first);
         while (entry && entry->page_index<=last) {
             struct kernel_page_cache_entry *next=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
-            if (entry->dirty_end) __builtin_trap();
+            if (entry->dirty_indexed) __builtin_trap();
             remove_entry(cache,entry);cache_wake(&entry->ready);
             entry=next;
         }
@@ -7461,7 +7531,7 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
  * unlink, new lookups cannot claim the page or its control block. */
 static int clean_page_idle(const struct kernel_page_cache_entry *entry)
 {
-    return !entry->dirty_end && !entry_loading(entry) && !entry->writeback && !entry_users(entry) &&
+    return !entry->dirty_indexed && !entry_loading(entry) && !entry->writeback && !entry_users(entry) &&
         !entry->aliases && !__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
 }
 
@@ -7770,7 +7840,8 @@ enum kernel_page_cache_status kernel_page_cache_request_writeback(struct kernel_
     if (!cache_live(cache)) return KERNEL_PAGE_CACHE_STATUS_INVALID_ARGUMENT;
     CACHE_SCOPE(guard,cache);
     if (!cache->record->started || cache->record->stopping) return KERNEL_PAGE_CACHE_STATUS_STATE;
-    cache->record->requested=1; cache->record->force_writeback=1;
+    cache->record->requested=1;
+    __atomic_store_n(&cache->record->force_writeback,1,__ATOMIC_RELEASE);
     cache_wake(&cache->record->work);
     return KERNEL_PAGE_CACHE_STATUS_OK;
 }
@@ -7820,7 +7891,7 @@ static int write_background_mapped(struct kernel_page_cache *cache,
             CACHE_SCOPE(select, cache);
             uint64_t end = kernel_vfs_node_size(node);
             for (size_t i = 0; i < count; i++)
-                if (entry_retired(entries[i]) || !entries[i]->dirty_end ||
+                if (entry_retired(entries[i]) || !entries[i]->dirty_indexed ||
                     !can_writeback_mapped(entries[i], end))
                     return -KERNEL_EOPNOTSUPP;
             /* The cache entries stay borrowed and their write gates closed
@@ -7880,7 +7951,7 @@ static void write_dirty_batch(struct kernel_page_cache *cache,
 static void complete_writeback_round(struct kernel_page_cache *cache,uint64_t before)
 {
     struct kernel_page_cache_record *r=cache->record;
-    if (!r->dirty_pages) r->force_writeback=0;
+    if (!r->dirty_pages) __atomic_store_n(&r->force_writeback,0,__ATOMIC_RELEASE);
     r->completed++;
     group_complete(r,physical_page_available(cache->allocator)>before);
 }
@@ -8379,7 +8450,7 @@ enum kernel_page_cache_status kernel_page_cache_purge_mount(
                     uint32_t references;
                     if (physical_page_reference_count(cache->allocator,entry->physical_address,&references)) __builtin_trap();
                     busy=references!=1 || entry_users(entry) || entry_loading(entry) || entry->writeback ||
-                        entry->aliases || entry->dirty_end || __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
+                        entry->aliases || entry->dirty_indexed || __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
                     if (!busy) retire_index_entry(entry);
                 }
                 if (busy) pinned=1;
@@ -8477,7 +8548,7 @@ void kernel_page_cache_range_statistics(struct kernel_page_cache *cache,
         struct kernel_page_cache_entry *entry = index_at_or_after(node, index);
         for (unsigned scanned = 0; entry && entry->page_index <= last; ) {
             stats->cached++;
-            stats->dirty += entry->dirty_end != 0;
+            stats->dirty += entry->dirty_indexed;
             stats->writeback += entry->writeback != 0;
             entry = RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry);
             if (++scanned == 64) break;
