@@ -392,8 +392,8 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
         return 0;
     }
     enum kernel_wait_wake_reason reason;
-    *status = kernel_wait_park(&request.token, &reason);
-    if (kernel_wait_finish(&request.token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+    *status = kernel_wait_park_and_finish(&request.token, &reason);
+    if (*status && kernel_wait_finish(&request.token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     int woken=entry.woken;
     kernel_futex_request_release(&request);
     if (*status != KERNEL_SCHEDULER_STATUS_OK || woken) return 0;
@@ -427,6 +427,27 @@ static int64_t futex_read_timeout(struct kernel_task *task, uint64_t timeout,
     return 0;
 }
 
+#if BOAROS_MAX_CPUS > 1
+static bool futex_detach_one(struct futex_bucket *bucket,struct kernel_wait_queue *queue,
+    const struct kernel_futex_key *key,uint32_t mask,struct kernel_wait_token *token,int *result)
+{
+    /* The caller holds the bucket operation lock. Leave PI and long queues
+     * to the common scanner. A detached task carries its own wake borrow. */
+    if (__atomic_load_n(&bucket->pi_states,__ATOMIC_RELAXED)) return false;
+    *result=0;
+    if (!kernel_wait_queue_registrations(queue)) return true;
+    KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
+    if (queue->registrations>FUTEX_WAKE_SHORT_QUEUE) return false;
+    for (struct kernel_wait_node *node=queue->head;node;node=node->next) {
+        if (futex_waiter_matches(node,queue,key) && (futex_entry(node)->bitset&mask)) {
+            *result=futex_wake_entry_locked(node,token);
+            break;
+        }
+    }
+    return true;
+}
+#endif
+
 static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
     uint32_t operation, uint32_t count, uint32_t mask, enum kernel_scheduler_status *status)
 {
@@ -449,8 +470,23 @@ static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
             }
         }
         struct kernel_lock_guard guard = {0};
-        struct kernel_cpu_notification_batch notifications;
         kernel_mutex_lock(&bucket->operation, &guard);
+#if BOAROS_MAX_CPUS > 1
+        if (count==1) {
+            struct kernel_wait_token token={0};
+            int detached;
+            if (futex_detach_one(bucket,futex_slot_queue(slot),&key,mask,&token,&detached)) {
+                kernel_lock_release(&guard);
+                if (detached>0) {
+                    if (kernel_wait_notify(&token,KERNEL_WAIT_WOKEN)) __builtin_trap();
+                    kernel_wait_task_unpin(token.task);
+                }
+                futex_key_release(&key);
+                return detached;
+            }
+        }
+#endif
+        struct kernel_cpu_notification_batch notifications;
         kernel_cpu_notification_batch_begin(&notifications);
         result = futex_wake(&key, count, 0, 0, mask, 0, slot, 0);
         kernel_lock_release(&guard);
