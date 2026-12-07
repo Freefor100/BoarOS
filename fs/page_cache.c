@@ -4007,9 +4007,15 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
     return true;
 }
 
+#endif
+
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
-    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length)
+    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length,bool *complete)
 {
+#if BOAROS_MAX_CPUS > 1 && !ARCH_UACCESS_NATIVE && !defined(__loongarch__)
+    (void)backing;(void)position;(void)mm;(void)address;(void)length;(void)complete;
+    return 0;
+#else
     if (__builtin_expect(!backing, 0)) return 0;
     struct kernel_vfs_node *node = backing->private_data;
     if (__builtin_expect((((uint64_t)(backing->state != VFS_FILE_STATE_LIVE) |
@@ -4034,6 +4040,16 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     if (__builtin_expect((((uint64_t)(cache->state != KERNEL_PAGE_CACHE_LIVE) |
                            (uint64_t)(record == NULL)) != 0U), 0))
         return 0;
+#if BOAROS_MAX_CPUS > 1
+#if defined(__loongarch__)
+    struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
+    void *destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
+    if (!destination) return 0;
+#endif
+    CACHE_INDEX_SCOPE(guard,node);
+    uint64_t size=kernel_vfs_node_size(node);
+    if (node->cache_index_closed || !read_cache_open(node) || position>=size) return 0;
+#else
     uint64_t size = node->size;
     uint64_t bad_state = (uint64_t)(kernel_rwlock_busy_locked(&record->metadata.lock, 1) != 0) |
                          (uint64_t)(node->mapping_state != NULL) |
@@ -4042,28 +4058,50 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
         if (kernel_rwlock_busy_locked(&record->metadata.lock, 1) || !read_cache_open(node) || position >= size)
             return 0;
     }
+#endif
     struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, position >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return 0;
+#if BOAROS_MAX_CPUS > 1
+    if (!read_entry_ready(entry)) return 0;
+#else
     _Static_assert(KERNEL_PAGE_CACHE_STATUS_OK == 0, "ready status must be zero");
     uint64_t entry_flags = (uint64_t)entry->load_status |
                            (uint64_t)entry->retired |
                            (entry->writes & CACHE_ENTRY_CLOSED);
     if (__builtin_expect(entry_flags != 0U, 0) && !read_entry_ready(entry))
         return 0;
-    void *destination = kernel_mm_ready_cache_address(mm, address, KERNEL_MM_WRITE, entry->physical_address);
+    void *destination=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,entry->physical_address);
     if (__builtin_expect(!destination, 0)) return 0;
+#endif
 
     if (__builtin_expect(length > size - position, 0)) length = size - position;
-    /* The cache entry and the user mapping both stay published until
-     * interrupts resume. The bounded copy needs no retained page borrow. */
-    memmove(destination, entry->data + start, length);
-    lru_touch(record, entry);
+    size_t copied=length;
+#if BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
+    {
+        COST_SCOPE(copy,UACCESS_COPY_TICKS);
+        copied=kernel_copy_to_user_nofault_locked(mm,address,entry->data+start,length);
+        COST_ADD(UACCESS_COPY_BYTES,copied);
+    }
+#else
+    /* The bounded copy uses the current user mapping and the indexed entry. */
+    memmove(destination,entry->data+start,length);
+    COST_ADD(USER_RESOLUTIONS,1);COST_IO_ADD(4,1);
+#endif
+    if (!copied) return 0;
+    if (complete) *complete=copied==length;
+#if BOAROS_MAX_CPUS > 1
+    note_read_access(cache,entry,0);
+    note_read_hits(cache,1);
+#else
+    lru_touch(record,entry);
     record->statistics.hits++;
-    COST_ADD(USER_RESOLUTIONS, 1); COST_IO_ADD(4, 1);
-    COST_ADD(COPY_TO_USER, length);
-    return length;
+#endif
+    COST_ADD(COPY_TO_USER,copied);
+    return copied;
+#endif
 }
 
+#if BOAROS_MAX_CPUS == 1
 #if defined(__riscv) || defined(__loongarch__)
 size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backing,
     uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length)

@@ -210,10 +210,6 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
 /* Caller disables preemption. Copy the complete range or leave user bytes untouched. */
 bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *, uint64_t,
     struct kernel_mm *, const struct kernel_uaccess_iovec *, unsigned, size_t, int);
-/* The caller keeps local interrupts masked through the copy. */
-size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
-    uint64_t position, struct kernel_mm *, uint64_t address,
-    size_t length);
 #if defined(__riscv) || defined(__loongarch__)
 /* The caller keeps preemption disabled on UP across the full page-aligned copy. */
 size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backing,
@@ -221,6 +217,11 @@ size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backi
     size_t length);
 #endif
 #endif
+/* Copy within one ready cache page and one user page. UP callers mask
+ * interrupts. A partial native copy leaves the remaining bytes to the caller. */
+size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
+    uint64_t position, struct kernel_mm *, uint64_t address,
+    size_t length, bool *complete);
 #if defined(__riscv) && BOAROS_MAX_CPUS > 1
 bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *, uint64_t position,
     struct kernel_mm *, const struct kernel_uaccess_iovec *, unsigned vectors, size_t length);
