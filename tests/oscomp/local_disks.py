@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Build the offline official delivery disk and independent local run copies."""
 import argparse
-from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -11,7 +9,6 @@ import shutil
 import struct
 import sys
 import subprocess
-import tarfile
 import tempfile
 import zlib
 
@@ -29,14 +26,6 @@ def sha(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
-
-
-@contextmanager
-def locked(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
 
 
 def sync(path):
@@ -75,45 +64,33 @@ def verify_target(path, arch, *, float_abis=None):
                 raise RuntimeError('LA load segment must support 16 KiB pages: ' + str(path))
 
 
-def fixed_source(cache):
+def extract_source(archive, directory):
+    subprocess.run(['tar', '-xf', ROOT / archive, '-C', directory], check=True)
+
+
+def fixed_source(work):
     facts = INPUTS['e2fsprogs']
-    archive = ROOT / facts['archive']
-    source = cache / ('e2fsprogs-' + facts['version'])
-    with locked(cache / 'source.lock'):
-        if archive.is_symlink() or not archive.is_file() or sha(archive) != facts['sha256']:
-            raise RuntimeError('tracked e2fsprogs archive checksum differs: ' + str(archive))
-        if not source.exists():
-            with tarfile.open(archive) as content:
-                content.extractall(cache)
-        apply_portability_patch(source, facts['portability_patch'])
-        apply_portability_patch(source, facts['debugfs_patch'])
+    extract_source(facts['archive'], work)
+    source = work / ('e2fsprogs-' + facts['version'])
+    for name in ('portability_patch', 'debugfs_patch'):
+        subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', ROOT / facts[name]],
+                       cwd=source, check=True)
     return source
 
 
-def apply_portability_patch(source, facts):
-    patch = ROOT / facts['path']
-    if patch.is_symlink() or sha(patch) != facts['sha256']:
-        raise RuntimeError('e2fsprogs portability patch checksum differs')
-    target = source / facts['target']
-    current = sha(target)
-    if target.is_symlink() or current not in (facts['original_sha256'], facts['patched_sha256']):
-        raise RuntimeError('e2fsprogs portability target checksum differs: ' + str(target))
-    if current == facts['original_sha256']:
-        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(patch)],
-                       cwd=source, check=True, capture_output=True, text=True)
-    if sha(target) != facts['patched_sha256']:
-        raise RuntimeError('e2fsprogs portability patch result checksum differs')
-
-
 def run_logged(command, cwd, log, environment=None):
-    with log.open('a') as stream:
-        stream.write('\n' + repr(list(map(str, command))) + '\n')
-        stream.flush()
-        subprocess.run(list(map(str, command)), cwd=cwd, env=environment,
-                       stdout=stream, stderr=subprocess.STDOUT, check=True)
+    try:
+        with log.open('ab') as stream:
+            subprocess.run(command, cwd=cwd, env=environment, stdout=stream,
+                           stderr=subprocess.STDOUT, check=True)
+    except subprocess.CalledProcessError:
+        with log.open('rb') as stream:
+            stream.seek(max(0, log.stat().st_size - 8192))
+            print(stream.read().decode(errors='replace'), file=sys.stderr)
+        raise
 
 
-def build_ltp_tools(cache, arch, target, environment, host):
+def build_ltp_tools(work, arch, target, environment, host):
     recipes = {
         'file': (['--disable-shared', '--disable-zlib', '--disable-bzlib', '--disable-xzlib',
                   '--disable-zstdlib', '--disable-lzlib', '--disable-libseccomp'],
@@ -141,39 +118,18 @@ def build_ltp_tools(cache, arch, target, environment, host):
         recipes['dash'] = ([], ['src/dash'])
     for package, (options, programs) in recipes.items():
         facts = INPUTS[package]
-        archive = ROOT / facts['archive']
-        source = cache / facts['source']
+        source = work / facts['source']
         build = target / facts['source']
+        if not source.is_dir():
+            extract_source(facts['archive'], work)
         product_names = {'nm-new': 'nm', 'gawk': 'awk'}
-        products = [target / product_names.get(Path(program).name, Path(program).name)
-                    for program in programs]
-        identity = {'archive': sha(archive), 'cc': sha(environment['CC']),
-                    'cflags': environment['CFLAGS'], 'ldflags': environment['LDFLAGS'],
-                    'options': [*host, *options]}
-        if package == 'iproute2':
-            identity['parser'] = sha(ROOT / facts['parser'])
-        stamp = build / 'identity.json'
-        if stamp.is_file() and json.loads(stamp.read_text()) == identity and all(
-                product.is_file() for product in products):
-            if host:
-                for product in products:
-                    verify_target(product, arch)
-            continue
-        with locked(cache / 'source.lock'):
-            if not source.is_dir():
-                with tempfile.TemporaryDirectory(prefix=package + '-', dir=cache) as temporary:
-                    with tarfile.open(archive) as content:
-                        content.extractall(temporary)
-                    (Path(temporary) / facts['source']).replace(source)
-        if build.exists():
-            shutil.rmtree(build)
         if package == 'iproute2':
             shutil.copytree(source, build)
             shutil.copy2(ROOT / facts['parser'], build / 'misc/ssfilter.tab.c')
         else:
             build.mkdir()
         log = build / 'build.log'
-        print('Building LTP tools:', arch, package, 'log:', log, flush=True)
+        print('Building LTP tools:', arch, package, flush=True)
         tool_env = dict(environment, FORCE_UNSAFE_CONFIGURE='1', CC_FOR_BUILD='/usr/bin/cc')
         if package == 'iproute2':
             run_logged([build / 'configure'], build, log, tool_env)
@@ -210,93 +166,57 @@ def build_ltp_tools(cache, arch, target, environment, host):
                         'LDFLAGS=' + environment['LDFLAGS']], build, log, tool_env)
         else:
             run_logged(['make', '-j8'], build, log, tool_env)
-        for program, product in zip(programs, products):
-            shutil.copy2(build / program, product)
-            if host:
-                verify_target(product, arch)
-        stamp.write_text(json.dumps(identity) + '\n')
+        for program in programs:
+            name = Path(program).name
+            shutil.copy2(build / program, target / product_names.get(name, name))
 
 
-def build_tools(cache, arch):
-    cache = Path(cache).resolve()
-    source = fixed_source(cache)
-    target = cache / arch
-    with locked(cache / (arch + '.lock')):
-        target.mkdir(parents=True, exist_ok=True)
-        environment = os.environ.copy()
-        for name in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'CFLAGS', 'CPPFLAGS', 'LDFLAGS', 'LIBS', 'REALGCC'):
-            environment.pop(name, None)
-        flags = ['-O2', '-g0', '-fno-pie']
-        link = ['-static', '-no-pie']
-        host = []
-        if arch == 'host':
-            cc = Path('/usr/bin/cc')
+def build_tools(work, source, arch):
+    target = work / arch
+    target.mkdir()
+    environment = os.environ.copy()
+    for name in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'CFLAGS', 'CPPFLAGS', 'LDFLAGS', 'LIBS', 'REALGCC'):
+        environment.pop(name, None)
+    flags = ['-O2', '-g0', '-fno-pie']
+    link = ['-static', '-no-pie']
+    host = []
+    if arch == 'host':
+        cc = Path('/usr/bin/cc')
+    else:
+        prefix = INPUTS['architectures'][arch]['tools_prefix']
+        cc = Path(prefix + 'gcc')
+        if arch == 'riscv':
+            flags += ['-march=rv64gc', '-mabi=lp64d']
         else:
-            prefix = INPUTS['architectures'][arch]['tools_prefix']
-            cc = Path(prefix + 'gcc')
-            if not cc.is_file():
-                raise RuntimeError('fixed official container cross compiler required: ' + str(cc))
-            flags += (['-march=rv64gc', '-mabi=lp64d'] if arch == 'riscv' else
-                      ['-march=loongarch64', '-mabi=lp64d', '-fno-tree-vectorize', '-fno-tree-slp-vectorize'])
-            if arch == 'loongarch': link += ['-Wl,-z,max-page-size=16384']
-            host = ['--host=' + subprocess.check_output([cc, '-dumpmachine'], text=True).strip()]
-            environment.update({name.upper(): prefix + name for name in ('ar', 'ranlib', 'ld', 'strip', 'nm', 'objcopy', 'objdump')})
-        environment.update(CC=str(cc), CFLAGS=' '.join(flags), LDFLAGS=' '.join(link + flags),
-                           BUILD_CC='/usr/bin/cc', PKG_CONFIG='false')
-        build_ltp_tools(cache, arch, target, environment, host)
-        options = ['--enable-libuuid', '--enable-libblkid', '--disable-nls',
-                   '--disable-elf-shlibs', '--disable-uuidd', '--disable-fuse2fs',
-                   '--without-libarchive', '--without-pthread', '--disable-rpath', *host]
-        identity = {'source_sha256': INPUTS['e2fsprogs']['sha256'],
-                    'portability_patch_sha256': INPUTS['e2fsprogs']['portability_patch']['sha256'],
-                    'cc': str(cc), 'cc_sha256': sha(cc),
-                    'cc_version': subprocess.check_output([cc, '--version'], text=True),
-                    'flags': flags, 'link_flags': link, 'configure': options}
-        names = ['mke2fs', 'mke2fs.conf', 'e2fsck'] if arch == 'host' else ['mke2fs', 'mke2fs.conf', 'debugfs', 'seed']
-        if arch != 'host':
-            identity['debugfs_patch_sha256'] = INPUTS['e2fsprogs']['debugfs_patch']['sha256']
-            identity['seed_source_sha256'] = sha(HERE / 'seed.c')
-            for library in ('libc.a', 'libgcc.a'):
-                identity[library] = sha(subprocess.check_output([cc, '-print-file-name=' + library], text=True).strip())
-        stamp = target / 'identity.json'
-        previous = json.loads(stamp.read_text()) if stamp.exists() else {}
-        if (previous.get('inputs') == identity and all((target / name).is_file() and
-                previous.get('products', {}).get(name) == sha(target / name) for name in names)):
-            if arch != 'host':
-                for name in ('mke2fs', 'debugfs', 'seed'): verify_target(target / name, arch)
-            return target
-        build = target / 'build'
-        # Reuse verified filesystem tools when only the startup program changes.
-        def configuration(value):
-            return {key: item for key, item in value.items() if key != 'seed_source_sha256'}
-        stable = [name for name in names if name != 'seed']
-        reuse = (configuration(previous.get('inputs', {})) == configuration(identity) and
-                 all((target / name).is_file() and previous.get('products', {}).get(name) == sha(target / name)
-                     for name in stable))
-        if not reuse:
-            if build.exists(): shutil.rmtree(build)
-            build.mkdir()
-        log = target / 'build.log'; log.write_text('')
-        print('Building fixed filesystem tools:', arch, 'log:', log, flush=True)
-        if not reuse:
-            run_logged([source / 'configure', *options], build, log, environment)
-            run_logged(['make', '-j8', 'libs'], build, log, environment)
-            run_logged(['make', '-C', 'misc', '-j8', 'mke2fs'], build, log, environment)
-            shutil.copy2(build / 'misc/mke2fs', target / 'mke2fs')
-            shutil.copy2(build / 'misc/mke2fs.conf', target / 'mke2fs.conf')
-            if arch != 'host':
-                run_logged(['make', '-C', 'debugfs', '-j8', 'debugfs'], build, log, environment)
-                shutil.copy2(build / 'debugfs/debugfs', target / 'debugfs')
-        if arch == 'host':
-            run_logged(['make', '-C', 'e2fsck', '-j8', 'e2fsck'], build, log, environment)
-            shutil.copy2(build / 'e2fsck/e2fsck', target / 'e2fsck')
-        else:
-            run_logged([cc, *flags, *link, '-Wall', '-Wextra', '-Werror',
-                        '-DSEED_ARCH=' + str(INPUTS['architectures'][arch]['elf_machine']),
-                        '-Wl,--build-id=none', '-o', target / 'seed', HERE / 'seed.c'], target, log, environment)
-            for name in ('mke2fs', 'debugfs', 'seed'): verify_target(target / name, arch)
-        stamp.write_text(json.dumps({'inputs': identity, 'products': {name: sha(target / name) for name in names}}, indent=2) + '\n')
-        return target
+            flags += ['-march=loongarch64', '-mabi=lp64d', '-fno-tree-vectorize',
+                      '-fno-tree-slp-vectorize']
+            link += ['-Wl,-z,max-page-size=16384']
+        host = ['--host=' + subprocess.check_output([cc, '-dumpmachine'], text=True).strip()]
+        environment.update({name.upper(): prefix + name for name in
+                            ('ar', 'ranlib', 'ld', 'strip', 'nm', 'objcopy', 'objdump')})
+    environment.update(CC=str(cc), CFLAGS=' '.join(flags), LDFLAGS=' '.join(link + flags),
+                       BUILD_CC='/usr/bin/cc', PKG_CONFIG='false')
+    build_ltp_tools(work, arch, target, environment, host)
+    options = ['--enable-libuuid', '--enable-libblkid', '--disable-nls',
+               '--disable-elf-shlibs', '--disable-uuidd', '--disable-fuse2fs',
+               '--without-libarchive', '--without-pthread', '--disable-rpath', *host]
+    build = target / 'build'
+    build.mkdir()
+    log = target / 'build.log'
+    print('Building filesystem tools:', arch, flush=True)
+    run_logged([source / 'configure', *options], build, log, environment)
+    run_logged(['make', '-j8', 'libs'], build, log, environment)
+    run_logged(['make', '-C', 'misc', '-j8', 'mke2fs'], build, log, environment)
+    shutil.copy2(build / 'misc/mke2fs', target / 'mke2fs')
+    shutil.copy2(build / 'misc/mke2fs.conf', target / 'mke2fs.conf')
+    if arch != 'host':
+        run_logged(['make', '-C', 'debugfs', '-j8', 'debugfs'], build, log, environment)
+        shutil.copy2(build / 'debugfs/debugfs', target / 'debugfs')
+        run_logged([cc, *flags, *link, '-Wall', '-Wextra', '-Werror',
+                    '-DSEED_ARCH=' + str(INPUTS['architectures'][arch]['elf_machine']),
+                    '-Wl,--build-id=none', '-o', target / 'seed', HERE / 'seed.c'],
+                   target, log, environment)
+    return target
 
 
 def mbr():
@@ -319,95 +239,6 @@ def payload_files(arch):
     return result
 
 
-def prepare_assets(cache, arch):
-    cache = Path(cache).resolve()
-    target = cache / arch
-    facts = INPUTS['local_disk']
-    template = target / 'delivery-template.img'
-    stamp = target / 'delivery-template.json'
-    if template.is_file() and template.stat().st_size == facts['bytes'] and stamp.is_file():
-        previous = json.loads(stamp.read_text()).get('inputs', {})
-        recorded = previous.get('files', {})
-        if previous.get('builder') == sha(Path(__file__)) and previous.get('manifest') == sha(HERE / 'inputs.json') and all(
-                recorded.get(name) == sha(path) for name, path in payload_files(arch).items()
-                if path.parent == HERE or path.is_file()):
-            with template.open('rb') as stream:
-                stream.seek(facts['seed_offset'])
-                if stream.read(facts['seed_bytes']) == bytes(facts['seed_bytes']):
-                    return target
-    compiler = Path(INPUTS['architectures'][arch]['tools_prefix'] + 'gcc')
-    libgcc_s = Path(INPUTS['architectures'][arch]['glibc_libgcc_s'])
-    fat = Path(INPUTS['dosfstools']['path'])
-    if not all(path.is_file() for path in (compiler, fat, libgcc_s)):
-        # Native run/debug use the same offline container toolchain and cache as delivery.
-        cache.mkdir(parents=True, exist_ok=True)
-        command = ['docker', 'run', '--rm', '--pull=never', '--network', 'none',
-                   '--user', str(os.getuid()) + ':' + str(os.getgid()),
-                   '-v', str(ROOT) + ':' + str(ROOT), '-w', str(ROOT)]
-        if not cache.is_relative_to(ROOT): command += ['-v', str(cache) + ':' + str(cache)]
-        command += [INPUTS['container']['reference'], 'python3', '-B', str(HERE / 'local_disks.py'),
-                    '--arch', arch, '--cache', str(cache)]
-        subprocess.run(command, check=True)
-        return cache / arch
-    host, target = build_tools(cache, 'host'), build_tools(cache, arch)
-    files = payload_files(arch)
-    files['libgcc_s.so.1'] = libgcc_s
-    for name in ('mke2fs', 'mke2fs.conf', 'debugfs', 'seed', 'stat', 'df',
-                 'ar', 'nm', 'readelf', 'file', 'useradd', 'userdel', 'groupdel', 'ss'):
-        files[name] = target / name
-    files['magic.mgc'] = host / 'magic.mgc'
-    for name in ('date', 'awk'):
-        files['archive-support/' + name] = target / name
-    if arch == 'loongarch':
-        files['dash'] = target / 'dash'
-    version = subprocess.run([fat, '--help'], capture_output=True, text=True).stdout
-    if 'mkfs.fat ' + INPUTS['dosfstools']['version'] not in version:
-        raise RuntimeError('fixed dosfstools version required: ' + version)
-    facts = INPUTS['local_disk']
-    identity = {'geometry': facts, 'files': {name: sha(path) for name, path in files.items()},
-                'builder': sha(Path(__file__)), 'manifest': sha(HERE / 'inputs.json'),
-                'mke2fs': sha(host / 'mke2fs'), 'mkfs.fat': sha(fat)}
-    template = target / 'delivery-template.img'
-    with locked(cache / (arch + '.lock')):
-        stamp = target / 'delivery-template.json'
-        previous = json.loads(stamp.read_text()) if stamp.exists() else {}
-        if (previous.get('inputs') == identity and template.is_file() and template.stat().st_size == facts['bytes']
-                and previous.get('sha256') == sha(template)):
-            with template.open('rb') as stream:
-                stream.seek(facts['seed_offset'])
-                if stream.read(facts['seed_bytes']) != bytes(facts['seed_bytes']):
-                    raise RuntimeError('cached template contains a seed')
-            return target
-        with tempfile.TemporaryDirectory(prefix='delivery-', dir=target) as temporary:
-            work = Path(temporary); tree = work / 'tools'; tree.mkdir()
-            for name, path in files.items():
-                destination = tree / name
-                destination.parent.mkdir(exist_ok=True)
-                shutil.copy2(path, destination)
-                destination.chmod(0o644 if name.endswith(('.conf', '.tsv', '.mgc')) else 0o755)
-            for name in ('mkfs.ext2', 'mkfs.ext3', 'mkfs.ext4'): (tree / name).symlink_to('mke2fs')
-            fresh = work / 'disk.img'
-            with fresh.open('wb') as stream:
-                stream.truncate(facts['bytes']); stream.write(mbr())
-            environment = dict(os.environ, MKE2FS_CONFIG=str(host / 'mke2fs.conf'))
-            for index, part in enumerate(facts['partitions']):
-                image = work / ('part%d.img' % (index + 1))
-                with image.open('wb') as stream: stream.truncate(part['size_mib'] * 1024**2)
-                if part['filesystem'] == 'ext4':
-                    command = [host / 'mke2fs', '-q', '-F', '-t', 'ext4', '-b', str(part['block_bytes']),
-                               '-E', 'lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0']
-                    if index == 0: command += ['-d', tree]
-                    subprocess.run([*map(str, command), str(image)], env=environment, check=True)
-                    subprocess.run([host / 'e2fsck', '-fn', image], check=True, stdout=subprocess.DEVNULL)
-                else:
-                    subprocess.run([fat, '-F', '32', '-S', '512', '-s', '1', image], check=True)
-                subprocess.run(['dd', 'if=' + str(image), 'of=' + str(fresh), 'bs=1M',
-                                'seek=' + str(part['start_mib']), 'conv=notrunc,sparse', 'status=none'], check=True)
-            sync(fresh); fresh.replace(template)
-            stamp.write_text(json.dumps({'inputs': identity, 'sha256': sha(template)}, indent=2) + '\n')
-    return target
-
-
 def seed_envelope(arch):
     # getrandom waits for the host CRNG; each delivery draws its own fresh 64 bytes.
     seed = bytearray()
@@ -420,38 +251,99 @@ def seed_envelope(arch):
     return slot + bytes(INPUTS['local_disk']['seed_bytes'] - len(slot))
 
 
-def prepare_delivery(assets, destination, arch):
-    template = Path(assets) / 'delivery-template.img'
-    destination = Path(destination)
-    if destination.resolve() == template.resolve() or (destination.exists() and os.path.samefile(destination, template)):
-        raise RuntimeError('delivery disk must be independent of template')
+def write_delivery(work, destination, arch, host, target, libgcc_s, fat):
+    files = payload_files(arch)
+    files['libgcc_s.so.1'] = libgcc_s
+    for name in ('mke2fs', 'mke2fs.conf', 'debugfs', 'seed', 'stat', 'df',
+                 'ar', 'nm', 'readelf', 'file', 'useradd', 'userdel', 'groupdel', 'ss'):
+        files[name] = target / name
+    files['magic.mgc'] = host / 'magic.mgc'
+    for name in ('date', 'awk'):
+        files['archive-support/' + name] = target / name
+    if arch == 'loongarch':
+        files['dash'] = target / 'dash'
+
+    tree = work / 'tools'
+    tree.mkdir()
+    for name, path in files.items():
+        tool = tree / name
+        tool.parent.mkdir(exist_ok=True)
+        shutil.copy2(path, tool)
+        tool.chmod(0o644 if name.endswith(('.conf', '.tsv', '.mgc')) else 0o755)
+    for name in ('mkfs.ext2', 'mkfs.ext3', 'mkfs.ext4'):
+        (tree / name).symlink_to('mke2fs')
+
+    facts = INPUTS['local_disk']
+    environment = dict(os.environ, MKE2FS_CONFIG=str(host / 'mke2fs.conf'))
+    with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-', dir=destination.parent) as temporary:
+        fresh = Path(temporary) / 'disk.img'
+        fresh.touch(mode=0o600)
+        with fresh.open('wb') as stream:
+            stream.truncate(facts['bytes'])
+            stream.write(mbr())
+        for index, part in enumerate(facts['partitions']):
+            image = work / f'part{index + 1}.img'
+            with image.open('wb') as stream:
+                stream.truncate(part['size_mib'] * 1024**2)
+            if part['filesystem'] == 'ext4':
+                command = [host / 'mke2fs', '-q', '-F', '-t', 'ext4', '-b', str(part['block_bytes']),
+                           '-E', 'lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0']
+                if index == 0:
+                    command += ['-d', tree]
+                subprocess.run([*command, image], env=environment, check=True)
+            else:
+                subprocess.run([fat, '-F', '32', '-S', '512', '-s', '1', image], check=True)
+            subprocess.run(['dd', 'if=' + str(image), 'of=' + str(fresh), 'bs=1M',
+                            'seek=' + str(part['start_mib']), 'conv=notrunc,sparse', 'status=none'],
+                           check=True)
+        with fresh.open('r+b') as stream:
+            stream.seek(facts['seed_offset'])
+            stream.write(seed_envelope(arch))
+            stream.flush()
+            os.fsync(stream.fileno())
+        fresh.replace(destination)
+
+
+def prepare_delivery(work_directory, destination, arch):
+    work_directory = Path(work_directory).resolve()
+    destination = Path(destination).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(prefix=destination.name + '.', dir=destination.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-    try:
-        copy_disk_image(template, temporary)
-        with temporary.open('r+b') as stream:
-            stream.seek(INPUTS['local_disk']['seed_offset']); stream.write(seed_envelope(arch)); stream.flush(); os.fsync(stream.fileno())
-        temporary.replace(destination)
-    finally: temporary.unlink(missing_ok=True)
+    work_directory.mkdir(parents=True, exist_ok=True)
+    facts = INPUTS['architectures'][arch]
+    compiler = Path(facts['tools_prefix'] + 'gcc')
+    libgcc_s = Path(facts['glibc_libgcc_s'])
+    fat = Path(INPUTS['dosfstools']['path'])
+    if not all(path.is_file() for path in (compiler, fat, libgcc_s)):
+        mounts = [ROOT]
+        for path in (work_directory, destination.parent.resolve()):
+            if not any(path.is_relative_to(mount) for mount in mounts):
+                mounts.append(path)
+        command = ['docker', 'run', '--rm', '--pull=never', '--network', 'none',
+                   '--user', f'{os.getuid()}:{os.getgid()}', '-w', str(ROOT)]
+        for mount in mounts:
+            command += ['-v', f'{mount}:{mount}']
+        command += [INPUTS['container']['reference'], 'python3', '-B', str(HERE / 'local_disks.py'),
+                    '--arch', arch, '--cache', str(work_directory), '--delivery', str(destination)]
+        subprocess.run(command, check=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix=arch + '-', dir=work_directory) as temporary:
+            work = Path(temporary)
+            source = fixed_source(work)
+            host = build_tools(work, source, 'host')
+            target = build_tools(work, source, arch)
+            write_delivery(work, destination, arch, host, target, libgcc_s, fat)
     return destination
 
 
-def prepare_run(images, assets, destination, arch):
-    images, assets, destination = Path(images).resolve(), Path(assets).resolve(), Path(destination).resolve()
-    root_source = images / INPUTS['architectures'][arch]['image']
-    if not root_source.is_file():
-        raise FileNotFoundError(root_source)
-    sources = [root_source, assets / 'delivery-template.img']
+def prepare_run(images, work_directory, destination, arch):
+    root_source = Path(images) / INPUTS['architectures'][arch]['image']
+    destination = Path(destination)
     root, scratch = destination / 'root.img', destination / 'scratch.img'
-    if any(path == source or (path.exists() and os.path.samefile(path, source))
-           for path in (root, scratch) for source in sources):
-        raise RuntimeError('run disks must be independent of retained images')
     if root.exists() or scratch.exists():
-        raise RuntimeError('run disk already exists; choose a fresh directory')
+        raise RuntimeError('run disk already exists; use a fresh directory')
     destination.mkdir(parents=True, exist_ok=True)
     copy_disk_image(root_source, root)
-    prepare_delivery(assets, scratch, arch)
+    prepare_delivery(work_directory, scratch, arch)
     return root, scratch
 
 
@@ -469,7 +361,8 @@ def disk_arguments(arch, root, scratch):
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('--arch', choices=('riscv', 'loongarch'), required=True)
-    parser.add_argument('--cache', type=Path, default=Path(os.environ.get('OSCOMP_LOCAL_CACHE', ROOT / 'build/tools/oscomp-local')))
+    parser.add_argument('--cache', type=Path, default=Path(os.environ.get('OSCOMP_LOCAL_CACHE', ROOT / 'build/tools/oscomp-local')),
+                        help='parent directory for temporary tool builds')
     parser.add_argument('--images-dir', type=Path, help='preliminary raw disks; default sdcard/pre-20250615/')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--qemu')
@@ -482,15 +375,14 @@ def main():
         parser.error('--qemu and --kernel require each other')
     if args.gdb and not args.qemu:
         parser.error('--gdb requires --qemu and --kernel')
-    assets = prepare_assets(args.cache, args.arch)
     if args.delivery:
-        prepare_delivery(assets, args.delivery, args.arch)
+        prepare_delivery(args.cache, args.delivery, args.arch)
     if args.qemu and args.output is None:
         (ROOT / 'build').mkdir(exist_ok=True)
         args.output = Path(tempfile.mkdtemp(prefix='oscomp-' + args.arch + '-run.', dir=ROOT / 'build'))
     if args.output:
         images = args.images_dir or sdcard_directory(INPUTS['release'])
-        root, scratch = prepare_run(images, assets, args.output, args.arch)
+        root, scratch = prepare_run(images, args.cache, args.output, args.arch)
         if args.qemu:
             command = [args.qemu, '-machine', 'virt', '-m', args.memory, '-smp', '1',
                        '-kernel', str(args.kernel), '-nographic', '-no-reboot']

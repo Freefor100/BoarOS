@@ -332,8 +332,7 @@ def main():
             target = directory / ARCH_KEYS[arch]; target.mkdir()
             facts = identity['architectures'][arch]
             kernel = target / facts['kernel']; shutil.copyfile(ROOT / facts['kernel'], kernel)
-            assets = local_disks.prepare_assets(args.local_cache, arch)
-            disk, scratch = local_disks.prepare_run(images, assets, target, arch)
+            disk, scratch = local_disks.prepare_run(images, args.local_cache, target, arch)
             qemu = args.qemu_riscv if arch == 'riscv' else args.qemu_loongarch
             executable = Path(shutil.which(qemu) or qemu).resolve(strict=True)
             base = ROOT / ('build/riscv' if arch == 'riscv' else 'build/loongarch') / 'oscomp'
@@ -346,8 +345,7 @@ def main():
                 'qemu_sha256': sha(executable), 'qemu_mode': oct(executable.stat().st_mode & 0o777),
                 'qemu_selected_path': qemu, 'qemu_resolved_path': str(executable),
                 'disk_profile': identity['local_profile']['name'],
-                'extra_disk': {'path': str(scratch), **identity['local_disk']},
-                'filesystem_tools': json.loads((assets / 'identity.json').read_text())}
+                'extra_disk': {'path': str(scratch), **identity['local_disk']}}
             entry['runtime_compatibility'] = runtime_info(base)
             for name in ('init.sh', 'ltp-hook.sh', 'libctest-hook.sh', 'ltp-case.sh', 'ltp-skips.tsv'):
                 entry[name + '_sha256'] = sha(HERE / name)

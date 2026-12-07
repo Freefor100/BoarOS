@@ -19,7 +19,7 @@
 - **初赛官方框架**：检出至 `references/oscomp-autotest/`；
 - **决赛判分仓库**：检出 `final-2026` 分支至 `references/oscomp-testsuits/`。
 
-### 宿主模板、客机运行盘与双架构独立配置
+### 客机运行盘与双架构独立配置
 
 - **双盘挂载与保护官方原盘**：初赛虚拟机同时挂两块盘——第一块盘（`/dev/vda`）是官方发布盘（作为根文件系统 `/` 挂载），第二块盘（`/dev/vdb`）是我们构建的辅助盘（`disk.img` / `disk-la.img`）。由于客机启动时须在第一块根盘 `/dev/vda` 上补建缺失的 `/etc/passwd`、`/etc/group`，测例也会写入临时文件，为不污染宿主机上的官方原盘：
   - 普通本地诊断（`make test-oscomp-compat` / `run.py`）先复制独立的可写原始副本供本次运行使用；
@@ -38,7 +38,7 @@
 
 | 设备节点 | 起始偏移 / 容量 | 文件系统与用途 |
 | :--- | :--- | :--- |
-| `/dev/vdb` LBA 8（偏移 4,096 B） | 4,096 字节保留槽 | 一次性宿主机启动熵种子记录（魔数 `BOARSEED`），缓存模板镜像中恒为全零 |
+| `/dev/vdb` LBA 8（偏移 4,096 B） | 4,096 字节保留槽 | 一次性宿主机启动熵种子记录（魔数 `BOARSEED`） |
 | `/dev/vdb1`（MBR 类型 `0x83`） | 1 MiB / 128 MiB | 1 KiB 块大小 ext4，只读挂载至 `/boaros-tools`，存放离线交叉编译的标准工具、脚本与监督器 |
 | `/dev/vdb2`（MBR 类型 `0x0c`） | 129 MiB / 64 MiB | FAT32（512 字节簇，由容器内 `dosfstools 4.2` 格式化），启动脚本为其建立 `/dev/vda2` 符号链接供测例使用 |
 | `/dev/vdb3`（MBR 类型 `0x83`） | 193 MiB / 2,048 MiB | 4 KiB 块大小 ext4，导出为 `LTP_DEV=/dev/vdb3` 供 Linux 测试项目（Linux Test Project，LTP）反复格式化和挂载 |
@@ -59,8 +59,7 @@
 | **`libgcc_s.so.1`（容器工具链）** | `/boaros-tools/libgcc_s.so.1` | 补齐官方盘 `/glibc/lib/` 缺失的 GCC 栈展开共享库，使 `glibc` 组 `pthread_cancel` 测例能够通过 `dlopen()` 完成线程栈展开。 |
 | **`ltp-net-tools.sh`** | 轻量命令包装（`ip` / `sysctl`） | 补齐测试盘 BusyBox `ip link add ... peer name` 丢失对端名与 `sysctl -b` 选项缺失。 |
 
-> [!TIP]
-> **确定性缓存复用**：工具与模板盘缓存存放在 `build/tools/oscomp-local/`（可通过环境变量 `OSCOMP_LOCAL_CACHE` 重定向）。复用前自动核对编译器、C 库、源码、编译参数与产物 SHA-256 哈希；若宿主机缺少对应交叉工具链，准备脚本会以 `--pull=never --network none` 自动拉起固定容器完成构建。
+每次执行 `make all` 都会重新编译工具并格式化辅助盘。制盘脚本在临时工作目录中构建工具，将本次构建的监督程序和工具写入第一分区，写入启动熵种子后覆盖交付镜像。宿主机缺少交叉工具链时，本地运行入口使用固定的离线容器制盘。
 
 ### 2.3 一次性启动熵注入协议（`tests/oscomp/seed.c`）
 
@@ -77,7 +76,7 @@ flowchart LR
     Host --> GuestCheck --> Erase --> Credit --> Scrub
 ```
 
-- 缓存模板中的 LBA 8 槽恒为全零；每次执行 `make all` 或 `tests/oscomp/local_disks.py` 生成运行盘时，宿主都会按架构独立重新获取 64 字节新种子。
+- 每次生成辅助盘时，宿主为该盘获取 64 字节新种子并写入保留槽。
 - 已消费过种子的辅助盘不能作为新盘二次启动（即使上次启动中途失败也须重新准备辅助盘）；`seed` 在任一校验、覆零、落盘或注入失败时均打印失败阶段与 `errno`，并以退出码 `125` 立即中止启动。
 
 ### 2.4 本地运行盘准备与手动 QEMU 启动示例

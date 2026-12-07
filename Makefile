@@ -556,19 +556,19 @@ OSCOMP_CASE_LA := build/loongarch/oscomp/case
 OSCOMP_INIT_LA := build/loongarch/oscomp/init.json
 OSCOMP_RUNTIME_LA := build/loongarch/oscomp/linux-sched.so
 
-$(OSCOMP_CASE): tests/oscomp/case.c tests/common/raw_syscall.h tests/riscv/user_elf.ld
+$(OSCOMP_CASE): tests/oscomp/case.c tests/common/raw_syscall.h tests/riscv/user_elf.ld force-oscomp-init
 	@mkdir -p $(@D)
 	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -fno-builtin -fno-stack-protector \
 		-nostdlib -static -s -Wall -Wextra -Werror -Wl,--build-id=none \
 		-Wl,-T,tests/riscv/user_elf.ld -o $@ $<
 
-$(OSCOMP_CASE_LA): tests/oscomp/case.c tests/common/raw_syscall.h tests/loongarch/user.ld
+$(OSCOMP_CASE_LA): tests/oscomp/case.c tests/common/raw_syscall.h tests/loongarch/user.ld force-oscomp-init
 	@mkdir -p $(@D)
 	$(LA_CC) $(LA_FLAGS) -O2 -ffreestanding -fno-builtin -fno-stack-protector \
 		-nostdlib -static -s -Wall -Wextra -Werror -Wl,--build-id=none \
 		-Wl,-z,max-page-size=16384 -Wl,-T,tests/loongarch/user.ld -o $@ $<
 
-$(OSCOMP_RUNTIME_LA): tests/oscomp/sched_compat.c Makefile
+$(OSCOMP_RUNTIME_LA): tests/oscomp/sched_compat.c Makefile force-oscomp-init
 	@mkdir -p $(@D)
 	$(LA_CC) -march=loongarch64 -mabi=lp64d -O2 -fno-builtin \
 		-fno-tree-vectorize -fno-tree-slp-vectorize -fno-stack-protector \
