@@ -340,7 +340,12 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     struct kernel_uaccess_iovec target={PIPE_TARGET,1};int64_t bytes;
     assert(!kernel_pipe_readv(pipe,&domain_mm,&target,1,1,0,&bytes) && bytes==1);
     assert(physical_page_available(heap->page_allocator)==before-1);
+    measured_pipe_metadata=kernel_pipe_metadata_lock(pipe);
+    pipe_metadata_acquisitions=0;
     assert(!kernel_pipe_write_buffer(pipe,"y",1,1,&write) && write.bytes==1);
+    assert(pipe_metadata_acquisitions==2 &&
+        "The recycled page needs one acquisition for reservation and one for publication");
+    measured_pipe_metadata=NULL;
     uint64_t reused;
     assert(heap->physical_address(pipe->buffers[pipe->head].page,&reused) && reused==physical);
     struct kernel_pipe_read_borrow borrow={0};

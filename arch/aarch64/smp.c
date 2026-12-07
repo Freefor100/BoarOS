@@ -41,6 +41,7 @@ extern unsigned char __secondary_entry_high[];
  * a pending target bit prevents the sender from reusing the request. */
 static struct context_sync {
     unsigned incoming, pending, pmu;
+    const void *borrowed_record;
 } __attribute__((aligned(64))) instruction_sync[BOAROS_MAX_CPUS];
 
 int aarch64_smp_discover(const void *dtb)
@@ -90,13 +91,15 @@ void aarch64_smp_receive_context_sync(void)
     while (sources) {
         unsigned source = __builtin_ctz(sources);
         sources &= sources - 1U;
-        if (instruction_sync[source].pmu) aarch64_pmu_refresh();
+        if (instruction_sync[source].borrowed_record)
+            aarch64_drop_borrowed_context(instruction_sync[source].borrowed_record);
+        else if (instruction_sync[source].pmu) aarch64_pmu_refresh();
         if (!(__atomic_fetch_and(&instruction_sync[source].pending, ~(1U << self), __ATOMIC_RELEASE) &
               (1U << self))) __builtin_trap();
     }
 }
 
-static void sync_contexts(uint32_t targets, unsigned pmu)
+static void sync_contexts(uint32_t targets, unsigned pmu, const void *borrowed_record)
 {
     uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *cpu = kernel_cpu_current();
@@ -106,6 +109,7 @@ static void sync_contexts(uint32_t targets, unsigned pmu)
         unsigned *pending = &instruction_sync[self].pending;
         if (cpu->raw_locks || __atomic_load_n(pending, __ATOMIC_RELAXED)) __builtin_trap();
         instruction_sync[self].pmu = pmu;
+        instruction_sync[self].borrowed_record = borrowed_record;
         __atomic_store_n(pending, targets, __ATOMIC_RELAXED);
         unsigned remaining = targets;
         while (remaining) {
@@ -131,12 +135,17 @@ static void sync_contexts(uint32_t targets, unsigned pmu)
 
 void aarch64_smp_sync_instruction_contexts(uint32_t targets)
 {
-    sync_contexts(targets, 0);
+    sync_contexts(targets, 0, NULL);
 }
 
 void aarch64_smp_sync_pmu_contexts(uint32_t targets)
 {
-    sync_contexts(targets, 1);
+    sync_contexts(targets, 1, NULL);
+}
+
+void aarch64_smp_drop_borrowed_contexts(uint32_t targets, const void *record)
+{
+    sync_contexts(targets, 0, record);
 }
 
 void aarch64_smp_receive_ipi(void)

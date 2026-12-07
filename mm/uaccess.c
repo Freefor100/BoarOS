@@ -193,6 +193,24 @@ size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     return 0;
 }
 
+size_t kernel_copy_to_user_nofault(struct kernel_mm *mm, uint64_t destination,
+    const void *source, size_t size)
+{
+#if ARCH_UACCESS_NATIVE
+    if (local_user_mm(mm) && !kernel_user_range_check(destination,size)) {
+        struct arch_uaccess_result result =
+            arch_copy_to_user((void *)(uintptr_t)destination,source,size);
+        if (result.remaining>size) __builtin_trap();
+        size_t copied=size-result.remaining;
+        COST_ADD(COPY_TO_USER,copied);
+        return copied;
+    }
+#else
+    (void)mm;(void)destination;(void)source;(void)size;
+#endif
+    return 0;
+}
+
 enum kernel_mm_status kernel_mm_try_read_user_instruction(const struct kernel_mm *mm,
     uint64_t pc, uint32_t *instruction)
 {

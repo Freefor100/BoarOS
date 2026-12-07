@@ -29,6 +29,7 @@
 #include <arch/elf.h>
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/mte.h>
+#include <arch/aarch64/smp.h>
 #endif
 #if defined(__riscv)
 #include <arch/riscv/direct_map.h>
@@ -6090,16 +6091,17 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
 {
 #if defined(BOAROS_ARCH_LOONGARCH) && BOAROS_MAX_CPUS > 1
     (void)borrow_kernel_root;
-#elif defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
-    /* A kernel-only task on another CPU must use the empty TTBR0 so the
-     * last user can retire its tag. On UP the common teardown drops the
-     * local borrowed root before freeing any translations. */
-    borrow_kernel_root = 0;
 #endif
     /* 在整个本地交接期间不允许被抢占；这里不分配、不进固件、无两个MM锁嵌套。 */
     uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *cpu = kernel_cpu_current();
     struct kernel_mm_record *previous = cpu->active_mm_record, *record = 0;
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+    /* The shared tag can already be used by a different root. Keep only
+     * private tags in TTBR0 across an idle interval. */
+    if (!next && previous && previous->space.asid <= AARCH64_SHARED_ASID)
+        borrow_kernel_root = 0;
+#endif
     enum kernel_mm_status status = KERNEL_MM_STATUS_OK;
     uint32_t logical = 0;
 #if BOAROS_MAX_CPUS > 1
@@ -6184,8 +6186,7 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
     }
 #if !defined(BOAROS_ARCH_LOONGARCH) || BOAROS_MAX_CPUS == 1
     else if (borrow_kernel_root && (previous || cpu->borrowed_mm_allocator)) {
-        if (previous) {
-            if (cpu->borrowed_mm_allocator) __builtin_trap();
+        if (previous && !cpu->borrowed_mm_allocator) {
             /* Publish the page owner before clearing the old active bit. A
              * final MM cleanup can then find the root's extra reference. */
             uint64_t pages[2]={previous->space.root_address,cpu->active_mm_record_page};
@@ -6200,6 +6201,12 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
             cpu->borrowed_mm_allocator=previous->space.allocator;
             if (__atomic_fetch_or(&previous->borrowed_cpus,1U<<logical,__ATOMIC_SEQ_CST) & (1U<<logical))
                 __builtin_trap();
+        } else if (previous) {
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+            if (cpu->borrowed_mm_record!=previous) __builtin_trap();
+#else
+            __builtin_trap();
+#endif
         }
         cpu->active_mm_record=NULL;cpu->active_mm_generation=0;cpu->active_mm_record_page=0;
     }
@@ -6228,7 +6235,14 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
         previous->active_cpus &= ~(1U << logical);
 #endif
     }
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+    /* Resuming the same MM keeps its pair of backing references. A later
+     * idle transition can reuse them without visiting the page allocator. */
+    if (!borrow_kernel_root || (next && cpu->borrowed_mm_record!=record))
+        release_borrowed_root(cpu);
+#else
     if (next || !borrow_kernel_root) release_borrowed_root(cpu);
+#endif
 out:
     arch_interrupt_restore(irq);
     return status;
@@ -6260,6 +6274,16 @@ enum kernel_mm_status kernel_mm_activate(const struct kernel_mm *next,uint64_t k
 
 enum kernel_mm_status kernel_mm_activate_for_task(const struct kernel_mm *next,uint64_t kernel_context)
 { return activate_mm(next,kernel_context,1); }
+
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+void aarch64_drop_borrowed_context(const void *record)
+{
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    if (cpu->borrowed_mm_record!=record) return;
+    if (cpu->active_mm_record==record ||
+        kernel_mm_activate(NULL,cpu->borrowed_mm_kernel_context)) __builtin_trap();
+}
+#endif
 
 static bool release_shared_handle(struct kernel_mm *mm,struct kernel_mm_record *record)
 {
@@ -6312,7 +6336,7 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
         /* This CPU may be the kernel executor that inherited the dying root.
          * Leave it before the backend detaches and frees user page tables. */
         struct kernel_cpu *cpu=kernel_cpu_current();
-        if (cpu->borrowed_mm_allocator==mm->allocator &&
+        if (cpu->active_mm_record!=record && cpu->borrowed_mm_allocator==mm->allocator &&
             cpu->borrowed_mm_root==record->space.root_address &&
             kernel_mm_activate(NULL,cpu->borrowed_mm_kernel_context)) __builtin_trap();
         lazy_unregister(record);
@@ -6320,6 +6344,12 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
         kernel_rwlock_write(&record->operations,&retire);
         if (pin_state_read(&record->access_pins) || pin_state_read(&record->write_pins) || mm_active_cpus(record) ||
             record->pending_retirement || record->retired_file_mappings || record->retired_shared_anon || record->retired_huge_maps) __builtin_trap();
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+        /* The last MM handle owns retirement. No user can reenter, so an
+         * acknowledgement leaves its tables and tag safe to destroy. */
+        uint32_t borrowers=__atomic_load_n(&record->borrowed_cpus,__ATOMIC_SEQ_CST);
+        if (borrowers) aarch64_smp_drop_borrowed_contexts(borrowers,record);
+#endif
         if (record->vmas == 0 && !record->huge_maps && record->shared_anon == 0 &&
             record->file_sources == 0 &&
             record->elf_sources == 0 && record->executable_file == 0 &&

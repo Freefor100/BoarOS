@@ -66,6 +66,8 @@ enum kernel_uaccess_status kernel_copy_from_user(
  * the copied prefix, or zero if native access is unavailable. */
 size_t kernel_copy_from_user_nofault(struct kernel_mm *, void *,
     uint64_t user_source, size_t size);
+size_t kernel_copy_to_user_nofault(struct kernel_mm *, uint64_t user_destination,
+    const void *, size_t size);
 
 #if defined(__riscv)
 /* An aligned 16-byte output with a separate 32-bit length on the same user

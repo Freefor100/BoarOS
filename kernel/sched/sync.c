@@ -34,6 +34,11 @@ void kernel_rwlock_init(struct kernel_rwlock *lock, uint32_t rank, uintptr_t key
         .key = key,
     };
 }
+
+static inline struct kernel_raw_lock *lock_metadata(struct kernel_rwlock *lock)
+{
+    return lock->shared_metadata ? lock->shared_metadata : &lock->metadata;
+}
 /* 在对象raw内一次发布登记与FIFO资格owner；本函数不睡眠。 */
 static __attribute__((noinline)) void register_waiter(struct kernel_rwlock *lock,
     struct kernel_lock_waiter *waiter)
@@ -117,7 +122,7 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
         if (kernel_wait_park(&parked, &reason) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
         /* pending中的token只在对象raw内更新；finish清局部副本，允许间隙授资格。 */
         if (kernel_wait_finish(&parked) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
-        kernel_raw_lock_acquire(&lock->metadata, metadata);
+        kernel_raw_lock_acquire(lock_metadata(lock), metadata);
         /* 通知不等于资格；虚唤醒只换token，不重排FIFO的业务等待者。 */
         if (!waiter.granted && kernel_wait_prepare(&lock->waiters, 0, 0, &waiter.token) !=
             KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
@@ -190,7 +195,7 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
 #endif
     struct kernel_raw_guard local_metadata = {0};
     struct kernel_raw_guard *metadata = retained ? retained : &local_metadata;
-    kernel_raw_lock_acquire(&lock->metadata, metadata);
+    kernel_raw_lock_acquire(lock_metadata(lock), metadata);
     int busy = kernel_rwlock_busy_locked(lock, write);
     if (try_only && busy) {
         kernel_raw_lock_release(metadata);
@@ -255,7 +260,7 @@ int kernel_rwlock_try_upgrade(struct kernel_lock_guard *guard)
     if (!guard || !guard->lock || guard->owner!=owner || owner->locks!=guard || guard->write)
         __builtin_trap();
     struct kernel_rwlock *lock=guard->lock;
-    KERNEL_RAW_SCOPE(metadata,&lock->metadata);
+    KERNEL_RAW_SCOPE(metadata,lock_metadata(lock));
     if (lock->readers!=1 || lock->pending_head || lock->handoff_owner) return 0;
     lock->readers=0;
     lock->writer=owner;
@@ -295,7 +300,7 @@ int kernel_mutex_try_release_metadata(struct kernel_lock_guard *guard,
 {
     struct kernel_io_context *owner = release_owner(guard);
     struct kernel_rwlock *lock = guard->lock;
-    if (!guard->write || metadata->lock != &lock->metadata) __builtin_trap();
+    if (!guard->write || metadata->lock != lock_metadata(lock)) __builtin_trap();
     if (lock->pending_head) return 0;
     drop_grant(lock, guard, owner);
     return 1;
@@ -322,7 +327,8 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
     uint64_t released;
 #endif
     struct kernel_raw_guard metadata = {0};
-    kernel_raw_lock_acquire(&lock->metadata, &metadata);
+    struct kernel_raw_lock *state_lock = lock_metadata(lock);
+    kernel_raw_lock_acquire(state_lock, &metadata);
     drop_grant(lock, guard, owner);
 #if BOAROS_COST_DIAGNOSTICS
     released = kernel_cost_clock();
@@ -360,7 +366,7 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
             kernel_raw_lock_release(&metadata);
             /* handoff_owner keeps the FIFO boundary while raw unlock/lock
              * restores the caller's IRQ state between bounded segments. */
-            kernel_raw_lock_acquire(&lock->metadata, &metadata);
+            kernel_raw_lock_acquire(state_lock, &metadata);
             if (lock->handoff_owner != owner) __builtin_trap();
         }
     }
