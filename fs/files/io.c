@@ -1444,7 +1444,7 @@ enum kernel_files_status kernel_files_read(
             }
         }
     }
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
     else if (count >= BOAROS_PAGE_SIZE &&
              count <= KERNEL_MM_COPY_READY_PAGES * BOAROS_PAGE_SIZE &&
              (count & BOAROS_PAGE_MASK) == 0U &&
@@ -1480,8 +1480,14 @@ enum kernel_files_status kernel_files_read(
 #endif
                                ;
             if (__builtin_expect(lock_skip == 0U, 1)) {
+#if defined(__riscv) || defined(__loongarch__)
                 copied = kernel_page_cache_try_read_pages_user(&description->file,
                     description->offset, mm, user_buffer, (size_t)count);
+#else
+                if (kernel_page_cache_try_read_iov_user(&description->file,
+                        description->offset, mm, &iov, 1, (size_t)count, 0))
+                    copied = (size_t)count;
+#endif
                 description->offset += copied;
             }
             kernel_preempt_enable();
