@@ -114,12 +114,20 @@ int memcmp(const void *left, const void *right, size_t size)
     return 0;
 }
 
-__attribute__((aligned(1024))) void *memcpy(void *destination, const void *source, size_t size)
+#if !defined(__aarch64__)
+#define MEMCPY_ALIGNMENT __attribute__((aligned(1024)))
+#define MEMMOVE_ALIGNMENT __attribute__((aligned(2048)))
+#else
+#define MEMCPY_ALIGNMENT
+#define MEMMOVE_ALIGNMENT
+#endif
+
+MEMCPY_ALIGNMENT void *memcpy(void *destination, const void *source, size_t size)
 {
     return copy_forward(destination, source, size);
 }
 
-__attribute__((aligned(2048))) void *memmove(void *destination, const void *source, size_t size)
+MEMMOVE_ALIGNMENT void *memmove(void *destination, const void *source, size_t size)
 {
     unsigned char *output = destination;
     const unsigned char *input = source;

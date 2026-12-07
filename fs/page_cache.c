@@ -516,9 +516,11 @@ struct writeback_storage {
     uint8_t owners[BOAROS_PAGE_CACHE_WRITEBACK_PAGES];
 };
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+enum { READ_STREAM_SPANS = 8 };
 struct stream_read {
     struct file_read_workspace backend;
     struct kernel_page_cache_entry *entries[KERNEL_PAGE_CACHE_STREAM_PAGES];
+    struct file_read_span spans[READ_STREAM_SPANS];
 };
 #if BOAROS_MAX_CPUS == 1
 struct independent_read {
@@ -2886,7 +2888,7 @@ void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_
     struct kernel_page_cache_record *r = cache->record;
     for (uint32_t mask=r->readahead_occupied; mask; mask&=mask-1) {
         struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
-        if (job->cookie==cookie) { job->cancelled=true; break; }
+        if (job->cookie==cookie) job->cancelled=true;
     }
     if (r->readahead_started) cache_wake(&r->readahead_work);
 }
@@ -2905,26 +2907,32 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
         (first<<BOAROS_PAGE_SHIFT)>=size) {
         for (uint32_t mask=cookie?r->readahead_occupied:0; mask; mask&=mask-1) {
             struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
-            if (job->cookie==cookie) { job->cancelled=true; break; }
+            if (job->cookie==cookie) job->cancelled=true;
         }
         if (cookie && r->readahead_started) cache_wake(&r->readahead_work);
         return none;
     }
     uint64_t remaining=((size-1)>>BOAROS_PAGE_SHIFT)+1-first;
     if (pages>remaining) pages=(unsigned)remaining;
+    const struct readahead_job *last=NULL;
+    uint64_t covered=0;
     for (uint32_t mask=(nonblocking || cookie)?r->readahead_occupied:0; mask; mask&=mask-1) {
         struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
         if (nonblocking && job->from_nonblocking_read && job->node==node && !job->cancelled &&
             first>=job->first && first+pages<=job->first+job->pages)
             return (struct kernel_page_cache_prediction){job->cookie,job->first+job->pages};
         if (cookie && job->cookie==cookie && job->node==node && !job->cancelled) {
-            if (!job->active && first < job->first+job->pages) {
-                job->first=first;
-                job->pages=pages;
+            uint64_t end=job->first+job->pages;
+            if (end>covered) {
+                covered=end;
+                last=job;
             }
-            return (struct kernel_page_cache_prediction){cookie,job->first+job->pages};
         }
     }
+    /* An active window already owns its pages. Its continuation may queue
+     * immediately, but an unclaimed tail is the only queued successor. */
+    if (last && (first<covered || !last->active))
+        return (struct kernel_page_cache_prediction){cookie,covered};
     /* Hot scans acknowledge resident coverage without waking a worker that
      * would repeat the same lookups. Publication still rechecks cold entries. */
     if (!observed_missing) {
@@ -2934,17 +2942,21 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
             if (!entry || entry->page_index!=first+resident || entry_loading(entry)) break;
             entry=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
         }
-        if (resident==pages) return (struct kernel_page_cache_prediction){0,first+pages};
+        if (resident==pages) return (struct kernel_page_cache_prediction){last?cookie:0,first+pages};
     }
-    if (r->readahead_pending>=(nonblocking?r->readahead_slots:READAHEAD_DEFAULT_JOBS)) return none;
+    if (r->readahead_pending>=(nonblocking?r->readahead_slots:READAHEAD_DEFAULT_JOBS))
+        return last?(struct kernel_page_cache_prediction){cookie,covered}:none;
     uint32_t free=(UINT32_MAX>>(32-r->readahead_slots))&~r->readahead_occupied;
     unsigned slot=kernel_first_set_u64(free);
     struct readahead_job *available=&r->readahead_jobs[slot];
     if (kernel_vfs_node_acquire(node)) __builtin_trap();
-    if (!++r->readahead_cookie) __builtin_trap();
+    if (!last) {
+        if (!++r->readahead_cookie) __builtin_trap();
+        cookie=r->readahead_cookie;
+    }
     *available=(struct readahead_job){.node=node,.first=first,.pages=pages,
         .memory_owner=kernel_memory_owner_acquire(),
-        .cookie=r->readahead_cookie,.from_nonblocking_read=nonblocking,.previous=r->readahead_tail};
+        .cookie=cookie,.from_nonblocking_read=nonblocking,.previous=r->readahead_tail};
     if (r->readahead_tail) r->readahead_jobs[r->readahead_tail-1].next=slot+1;
     else r->readahead_head=slot+1;
     r->readahead_tail=slot+1;
@@ -2991,16 +3003,66 @@ static bool empty_stream_window(struct kernel_vfs_node *node, uint64_t first, un
     return !next || next->page_index-first>=pages;
 }
 
-/* One speculative request can fill a run of independently owned cache pages.
- * Keep the larger descriptor storage off the demand path and its kernel stack. */
+struct stream_completion {
+    struct stream_read *work;
+    uint64_t first;
+    unsigned early;
+};
+
+static void complete_stream_span(void *context,unsigned index,const struct file_read_span *span)
+{
+    struct stream_completion *progress=context;
+    unsigned first=(unsigned)((span->offset>>BOAROS_PAGE_SHIFT)-progress->first);
+    unsigned pages=(unsigned)(span->completed>>BOAROS_PAGE_SHIFT);
+    for (unsigned i=first;i<first+pages;i++) {
+        struct kernel_page_cache_entry *entry=progress->work->entries[i];
+        __atomic_store_n(&entry->load_status,CACHE_LOAD_EARLY|KERNEL_PAGE_CACHE_STATUS_OK,__ATOMIC_RELEASE);
+        wake_completed_read(entry);
+    }
+    progress->early|=1U<<index;
+}
+
+static unsigned finish_stream_span(struct kernel_page_cache *cache,struct stream_read *work,
+    uint64_t first,unsigned index,unsigned early)
+{
+    const struct file_read_span *span=&work->spans[index];
+    if (span->completed>span->size) __builtin_trap();
+    unsigned start=(unsigned)((span->offset>>BOAROS_PAGE_SHIFT)-first);
+    unsigned after=start+(unsigned)(span->size>>BOAROS_PAGE_SHIFT);
+    unsigned ready=start+(unsigned)(span->completed>>BOAROS_PAGE_SHIFT);
+    struct kernel_vfs_node *node=work->entries[start]->node;
+    for (unsigned begin=start;begin<after;begin+=READ_INDEX_BATCH) {
+        CACHE_SCOPE(commit,cache);
+        unsigned limit=begin+READ_INDEX_BATCH;
+        if (limit>after) limit=after;
+        {
+            CACHE_INDEX_SCOPE(guard,node);
+            for (unsigned i=begin;i<limit;i++)
+                __atomic_store_n(&work->entries[i]->load_status,
+                    i<ready?KERNEL_PAGE_CACHE_STATUS_OK:KERNEL_PAGE_CACHE_STATUS_NOT_FOUND,
+                    __ATOMIC_RELAXED);
+        }
+        for (unsigned i=begin;i<limit;i++) {
+            struct kernel_page_cache_entry *entry=work->entries[i];
+            entry_return(entry);
+            if (!(early&(1U<<index)) || i>=ready) wake_completed_read(entry);
+            if (i>=ready && !entry_retired(entry)) remove_entry(cache,entry);
+        }
+    }
+    return ready-start;
+}
+
+/* A logical file run can share one disk submission even when the allocator
+ * supplies several separate runs of base pages. */
 static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct readahead_job *job,
     uint64_t first, unsigned available)
 {
     struct kernel_vfs_node *node=job->node;
     struct kernel_page_cache_record *record=cache->record;
+    const bool mature=available>KERNEL_PAGE_CACHE_STREAM_PAGES/2U;
     const unsigned minimum=KERNEL_PAGE_CACHE_READ_BATCH_MAX < KERNEL_PAGE_CACHE_STREAM_PAGES/2U ?
         KERNEL_PAGE_CACHE_READ_BATCH_MAX : KERNEL_PAGE_CACHE_STREAM_PAGES/2U;
-    unsigned skipped=0, order=0, pages;
+    unsigned skipped=0,pages;
     KERNEL_LOCK_SCOPE(guard);
     if (!kernel_vfs_node_try_read(node,&guard) || !read_cache_open(node)) return 0;
     {
@@ -3018,39 +3080,52 @@ static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct re
         }
         if (next && next->page_index<end) end=next->page_index;
         if (end<=first || end-first<minimum) return skipped;
-        unsigned missing=(unsigned)(end-first);
-        while ((2U<<order)<=missing) order++;
-        pages=1U<<order;
+        pages=(unsigned)(end-first);
         if (physical_page_available(cache->allocator)<=record->high+pages) return skipped;
     }
 
     union foreground_workspace *lease=foreground_workspace_take(cache);
     if (!lease) return skipped;
     struct stream_read *work=&lease->stream;
-    uint64_t physical;
-    if (physical_page_try_contiguous(cache->allocator,order,&physical)) {
-        foreground_workspace_put(cache,lease);
-        return skipped;
+    unsigned prepared=0,count=0;
+    while (prepared<pages && count<READ_STREAM_SPANS) {
+        unsigned order=0;
+        while ((2U<<order)<=pages-prepared) order++;
+        uint64_t physical;
+        while (physical_page_try_contiguous(cache->allocator,order,&physical)) {
+            if (!mature || !order) goto Prepared;
+            order--;
+        }
+        unsigned run=1U<<order,owned=0;
+        void *data;
+        if (physical_page_map_owned(cache->allocator,physical,&data)) __builtin_trap();
+        if (!job->memory_owner ||
+            !kernel_cgroup_memory_charge_owner(cache->allocator,&physical,run,job->memory_owner,1)) {
+            for (;owned<run;owned++) {
+                struct kernel_page_cache_entry *entry;
+                if (allocate_entry_header(cache,node,first+prepared+owned,&entry)) break;
+                size_t offset=(size_t)owned*BOAROS_PAGE_SIZE;
+                entry->data=(unsigned char *)data+offset;
+                entry->physical_address=physical+offset;
+                entry->page_references_owned=1;
+                work->entries[prepared+owned]=entry;
+            }
+        }
+        for (unsigned i=owned;i<run;i++)
+            (void)physical_page_release(cache->allocator,physical+(uint64_t)i*BOAROS_PAGE_SIZE);
+        if (owned) {
+            work->spans[count++]=(struct file_read_span){
+                (first+prepared)<<BOAROS_PAGE_SHIFT,data,(size_t)owned*BOAROS_PAGE_SIZE,0,0};
+            prepared+=owned;
+        }
+        /* Before the stream grows, leave demand and speculative requests
+         * at the original short granularity. */
+        if (owned<run || !mature) break;
     }
-    if(job->memory_owner && kernel_cgroup_memory_charge_owner(cache->allocator,&physical,pages,job->memory_owner,1)) {
-        for(unsigned i=0;i<pages;i++)physical_page_release(cache->allocator,physical+(uint64_t)i*BOAROS_PAGE_SIZE);
-        foreground_workspace_put(cache,lease);
-        return skipped;
-    }
-    void *data;
-    if (physical_page_map_owned(cache->allocator,physical,&data)) __builtin_trap();
-    unsigned prepared=0;
-    for (;prepared<pages;prepared++) {
-        struct kernel_page_cache_entry *entry;
-        if (allocate_entry_header(cache,node,first+prepared,&entry)) break;
-        size_t offset=(size_t)prepared*BOAROS_PAGE_SIZE;
-        entry->data=(unsigned char *)data+offset;
-        entry->physical_address=physical+offset;
-        entry->page_references_owned=1;
-        work->entries[prepared]=entry;
-    }
+Prepared:;
     bool published=false;
-    if (prepared==pages) {
+    if (prepared>=minimum) {
+        pages=prepared;
         CACHE_SCOPE(publish,cache);
         if (!job->cancelled && !record->stopping && empty_stream_window(node,first,pages)) {
             for (unsigned start=0;start<pages;start+=READ_INDEX_BATCH) {
@@ -3071,38 +3146,17 @@ static unsigned readahead_stream_load(struct kernel_page_cache *cache, struct re
     if (!published) {
         for (unsigned i=0;i<prepared;i++)
             (void)abandon_entry(cache,work->entries[i],KERNEL_PAGE_CACHE_STATUS_OK);
-        for (unsigned i=prepared;i<pages;i++)
-            (void)physical_page_release(cache->allocator,physical+(uint64_t)i*BOAROS_PAGE_SIZE);
         foreground_workspace_put(cache,lease);
         return skipped;
     }
 
-    struct file_read_span span={first<<BOAROS_PAGE_SHIFT,data,(size_t)pages*BOAROS_PAGE_SIZE,0,0};
-    (void)kernel_vfs_node_pread_batch(node,&span,1,&work->backend,NULL,NULL);
-    if (span.completed>span.size) __builtin_trap();
-    unsigned complete=span.completed>>BOAROS_PAGE_SHIFT;
-    bool failed=complete!=pages;
-    for (unsigned start=0;start<pages;start+=READ_INDEX_BATCH) {
-        CACHE_SCOPE(commit,cache);
-        unsigned end=start+READ_INDEX_BATCH;
-        if (end>pages) end=pages;
-        {
-            CACHE_INDEX_SCOPE(index,node);
-            for (unsigned i=start;i<end;i++)
-                __atomic_store_n(&work->entries[i]->load_status,
-                    i<complete?KERNEL_PAGE_CACHE_STATUS_OK:KERNEL_PAGE_CACHE_STATUS_NOT_FOUND,
-                    __ATOMIC_RELAXED);
-        }
-        for (unsigned i=start;i<end;i++) {
-            struct kernel_page_cache_entry *entry=work->entries[i];
-            entry_return(entry);
-            wake_completed_read(entry);
-            /* A demand reader may have joined the speculative request. Its
-             * borrow keeps this entry alive while the failed index is removed. */
-            if (i>=complete && !entry_retired(entry)) remove_entry(cache,entry);
-        }
-    }
-    if (failed) { uint64_t released=0; (void)drain_entries(cache,&released); }
+    struct stream_completion progress={.work=work,.first=first};
+    const struct file_read_completion completion={complete_stream_span,&progress};
+    (void)kernel_vfs_node_pread_batch(node,work->spans,count,&work->backend,
+        count>1?&completion:NULL,NULL);
+    unsigned complete=0;
+    for (unsigned i=0;i<count;i++) complete+=finish_stream_span(cache,work,first,i,progress.early);
+    if (complete!=pages) { uint64_t released=0; (void)drain_entries(cache,&released); }
     {
         CACHE_SCOPE(account,cache);
         record->statistics.readahead_batches++;
@@ -4021,11 +4075,6 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     if (__builtin_expect((((uint64_t)(backing->state != VFS_FILE_STATE_LIVE) |
                            (uint64_t)(node == NULL)) != 0U), 0))
         return 0;
-    if (__builtin_expect(node->instance->ops->data_file != NULL, 0)) {
-        backing = node->instance->ops->data_file(node);
-        node = kernel_vfs_file_node(backing);
-        if (!node) return 0;
-    }
     struct kernel_page_cache *cache = node->instance->page_cache;
     size_t start = position & BOAROS_PAGE_MASK;
     uint64_t bad_arg = (uint64_t)(node->memory != 0) |

@@ -219,6 +219,7 @@ size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backi
 #endif
 /* Copy within one ready cache page and one user page. UP callers mask
  * interrupts. A partial native copy leaves the remaining bytes to the caller. */
+/* The caller selects the backing file with kernel_vfs_data_file(). */
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     uint64_t position, struct kernel_mm *, uint64_t address,
     size_t length, bool *complete);
