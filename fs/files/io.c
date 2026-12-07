@@ -752,9 +752,32 @@ static enum kernel_files_status disk_read(
             const unsigned char *page=kernel_page_cache_read_data(part);
             size_t chunk = part->valid_bytes - start, copied = 0;
             if (chunk > request - total) chunk = request - total;
+            size_t last=i;
+#if ARCH_UACCESS_NATIVE
+            /* Adjacent cache hits can share the same user copy while the
+             * batch owns all of them. The copy still reports a fault prefix. */
+            while (last+1<count && part->valid_bytes==BOAROS_PAGE_SIZE &&
+                   chunk<request-total && cursor->count==1
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                   && !part->cache_miss
+#endif
+                   ) {
+                struct kernel_page_cache_read_page *next=&pages[last+1];
+                if (next->status || !next->valid_bytes ||
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                    next->cache_miss ||
+#endif
+                    next->physical_address!=part->physical_address+BOAROS_PAGE_SIZE ||
+                    (uintptr_t)kernel_page_cache_read_data(next)!=(uintptr_t)page+start+chunk) break;
+                size_t length=request-total-chunk;
+                chunk+=next->valid_bytes<length?next->valid_bytes:length;
+                part=next;
+                last++;
+            }
+#endif
             /* One scalar span has no later page/iovec within this window
              * that could reuse a retained destination pin. */
-            enum kernel_uaccess_status access = count==1 && cursor->count==1 ?
+            enum kernel_uaccess_status access = (count==1 || last!=i) && cursor->count==1 ?
                 kernel_copy_to_user_iov(mm,cursor,page+start,chunk,&copied) :
                 kernel_copy_to_user_iov_cursor(mm,cursor,&user_copy,page+start,chunk,&copied);
             /* A later user page can fault and the task may be reaped while
@@ -765,6 +788,10 @@ static enum kernel_files_status disk_read(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
             if (copied && part->cache_miss) cache_miss=1;
 #endif
+            if (last!=i) {
+                chunks+=copied==chunk?last-i:(start+copied)/BOAROS_PAGE_SIZE;
+                i=last;
+            }
             total += copied; position += copied;
             /* The open-file owner and its offset qualification cover this
              * call. Position is already bounded by the file and page end. */
@@ -798,7 +825,6 @@ static enum kernel_files_status disk_read(
     return status;
 }
 
-#if BOAROS_MAX_CPUS == 1
 static int cache_read_eligible(struct kernel_open_file_description *file,
     const struct kernel_uaccess_iov_cursor *cursor,uint64_t request,uint32_t flags)
 {
@@ -808,12 +834,13 @@ static int cache_read_eligible(struct kernel_open_file_description *file,
 }
 
 static size_t read_cached_user(const struct kernel_vfs_file *backing,struct kernel_mm *mm,
-    const struct kernel_uaccess_iov_cursor *cursor,uint64_t position,size_t request)
+    const struct kernel_uaccess_iov_cursor *cursor,uint64_t position,size_t request,bool *complete)
 {
     return kernel_page_cache_try_read_user(backing,position,mm,
-        cursor->iov->base+cursor->offset,request);
+        cursor->iov->base+cursor->offset,request,complete);
 }
 
+#if BOAROS_MAX_CPUS == 1
 static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_description *file,
     const struct kernel_uaccess_iov_cursor *cursor,uint64_t request)
 {
@@ -828,7 +855,7 @@ static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_de
 #endif
         /* The installed description and the two ready mappings remain live
          * through the bounded copy and the shared-position update. */
-        copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request);
+        copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request,NULL);
         file->offset+=copied;
     }
     if (copied) kernel_vfs_file_accessed(&file->file,flags);
@@ -841,29 +868,37 @@ static enum kernel_files_status read_disk_file(
     struct kernel_uaccess_iov_cursor *cursor, uint64_t request, uint64_t position, int advance,
     int64_t *result)
 {
-#if BOAROS_MAX_CPUS == 1
     if (request<=1024 && cache_read_eligible(file,cursor,request,kernel_open_file_flags(file))) {
         const struct kernel_vfs_file *backing=kernel_vfs_data_file(&file->file);
         size_t copied;
+        bool complete=true;
         {
+#if BOAROS_MAX_CPUS == 1
             KERNEL_IRQ_SCOPE(irq);
-            copied=read_cached_user(backing,mm,cursor,position,request);
+#endif
+            copied=read_cached_user(backing,mm,cursor,position,request,&complete);
         }
         if (copied) {
+            cursor->offset+=copied;
+            if (advance) file->offset=position+copied;
+            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,bytes_read,copied);
+            if (!complete) {
+                int64_t tail=0;
+                enum kernel_files_status status=disk_read(files,mm,file,cursor,request-copied,
+                    position+copied,advance,&tail);
+                *result=(int64_t)copied+(tail>0?tail:0);
+                return status;
+            }
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
             if (!advance && backing==&file->file)
                 (void)kernel_open_file_positioned_read_ahead(file,position,request);
 #endif
-            cursor->offset+=copied;
-            if (advance) file->offset=position+copied;
             kernel_open_file_read_progress(file,position,copied,0);
-            KERNEL_FILES_NOTE(files,read_chunks,1);
-            KERNEL_FILES_NOTE(files,bytes_read,copied);
             *result=(int64_t)copied;
             return KERNEL_FILES_STATUS_OK;
         }
     }
-#endif
     return disk_read(files,mm,file,cursor,request,position,advance,result);
 }
 
@@ -1396,7 +1431,7 @@ enum kernel_files_status kernel_files_read(
                                    ;
                 if (__builtin_expect(lock_skip == 0U, 1)) {
                     copied = kernel_page_cache_try_read_user(&description->file,
-                        description->offset, mm, user_buffer, (size_t)count);
+                        description->offset, mm, user_buffer, (size_t)count,NULL);
                     description->offset += copied;
                     tried_resident = true;
                 }
