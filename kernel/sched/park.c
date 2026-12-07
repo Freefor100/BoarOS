@@ -325,6 +325,17 @@ enum kernel_scheduler_status kernel_wait_prepare_poll(struct kernel_wait_queue *
         mask,token,kernel_time_deadline_from_monotonic) :
         wait_prepare(queue,0,KERNEL_WAIT_INTERRUPTIBLE,mask,token);
 }
+static inline void notify_committed(const struct kernel_wait_token *token,
+    struct kernel_wait_record *record,uint32_t reason,unsigned ready_flags)
+{
+    record->ready_flags |= ready_flags;
+    kernel_wait_backend_notify(token->task,reason);
+    if (record->on_cpu) record->ready_pending=1;
+    else kernel_wait_backend_ready(token->task);
+    COST_ADD(WAIT_NOTIFICATIONS,1);
+    kernel_wait_record_transition(record,token->generation,KERNEL_WAIT_NOTIFIED,reason);
+}
+
 static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
     int committed_locked, unsigned ready_flags)
 {
@@ -357,10 +368,8 @@ static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
 #endif
     if (phase==KERNEL_WAIT_COMMITTED) {
         if (!committed_locked) return -1;
-        record->ready_flags |= ready_flags;
-        kernel_wait_backend_notify(token->task,reason);
-        if (record->on_cpu) record->ready_pending=1;
-        else kernel_wait_backend_ready(token->task);
+        notify_committed(token,record,reason,ready_flags);
+        return 1;
     }
     COST_ADD(WAIT_NOTIFICATIONS,1);
     kernel_wait_record_transition(record,token->generation,KERNEL_WAIT_NOTIFIED,reason);
@@ -382,12 +391,13 @@ int kernel_wait_notify_locked(const struct kernel_wait_token *token,uint32_t rea
 static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
 {
 #if BOAROS_MAX_CPUS > 1
-    uint64_t state=kernel_wait_record_load(kernel_wait_record_of(token->task));
+    struct kernel_wait_record *record=kernel_wait_record_of(token->task);
+    uint64_t state=kernel_wait_record_load(record);
     if (kernel_wait_state_generation(state)!=token->generation || (state&3U)==KERNEL_WAIT_FINISHED ||
         (state&3U)==KERNEL_WAIT_NOTIFIED) return 0;
     if ((state&3U)==KERNEL_WAIT_PREPARED) {
         uint64_t notified=(state&~UINT64_C(15))|((uint64_t)reason<<2)|KERNEL_WAIT_NOTIFIED;
-        if (__atomic_compare_exchange_n(&kernel_wait_record_of(token->task)->state,&state,notified,0,
+        if (__atomic_compare_exchange_n(&record->state,&state,notified,0,
                 __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
             COST_ADD(WAIT_NOTIFICATIONS,1);
             return 1;
@@ -400,7 +410,11 @@ static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
     /* Only the shared deadline owner can remove a timed wait. */
     if ((state&3U)==KERNEL_WAIT_COMMITTED && !(state&KERNEL_WAIT_STATE_TIMED)) {
         int result=kernel_wait_backend_lock_local(token,&guard,0);
-        if (result>0) return notify_locked(token,reason,1,0);
+        if (result>0) {
+            /* The owner lock also fixes the verified wait generation. */
+            notify_committed(token,record,reason,0);
+            return 1;
+        }
         if (!result) return 0;
     }
     kernel_raw_lock_acquire(&kernel_wait_domain,&guard);

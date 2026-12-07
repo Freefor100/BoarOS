@@ -6,6 +6,7 @@
 
 #include <kernel/scheduler.h>
 #include <kernel/page.h>
+#include <kernel/physical_page.h>
 #include <kernel/sync.h>
 #include <kernel/raw_lock.h>
 #include <kernel/vfs.h>
@@ -52,6 +53,9 @@ struct kernel_pipe {
     uint32_t read_slot, merge_slot;
     /* The reader reservation's raw guard also protects the ring state. */
     struct kernel_mutex read_lock, write_lock;
+#if PHYSICAL_PAGE_PIPE_CACHES
+    struct physical_page_pipe_cache spare;
+#endif
 };
 
 static inline struct kernel_raw_lock *kernel_pipe_metadata_lock(struct kernel_pipe *pipe)
@@ -113,7 +117,8 @@ enum kernel_pipe_status kernel_pipe_release_endpoint(
     struct kernel_pipe *pipe,
     uint32_t endpoint);
 
-/* I/O borrows numerically validated descriptors; copying checks user pages. */
+/* The file layer admits the endpoint and user range for readv/writev.
+ * Copying still checks user pages. */
 /* Copy qualification keeps a fixed published byte prefix and its pages alive. */
 struct kernel_pipe_read_borrow {
     struct kernel_pipe *pipe;

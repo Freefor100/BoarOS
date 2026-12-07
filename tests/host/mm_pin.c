@@ -93,10 +93,12 @@ static void kernel_root_borrow_case(struct physical_page_allocator *allocator,
         riscv_mmu_svvptc=1;
         uint64_t root=(context&((UINT64_C(1)<<44)-1))<<BOAROS_PAGE_SHIFT;uint32_t references;
         assert(!physical_page_reference_count(allocator,root,&references) && references==1);
+        unsigned before=tlb_fences;
+        assert(!kernel_mm_activate_for_task(&mm,0) && tlb_fences==before);
         assert(!kernel_mm_activate_for_task(NULL,0));
         assert(mm_test_context==context && !kernel_cpu_current()->active_mm_record);
         assert(!physical_page_reference_count(allocator,root,&references) && references==2);
-        unsigned before=tlb_fences;
+        before=tlb_fences;
         assert(!kernel_mm_activate_for_task(&mm,0) && mm_test_context==context && tlb_fences==before);
         assert(!physical_page_reference_count(allocator,root,&references) && references==1);
         assert(!kernel_mm_activate_for_task(NULL,0));

@@ -6107,6 +6107,14 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
     logical = cpu->logical_id;
 #endif
     if (cpu->raw_locks || logical >= BOAROS_MAX_CPUS) __builtin_trap();
+    /* A task switch within an active address space retains the root and its
+     * local tag. Only a newer translation or instruction generation needs
+     * the full architecture path. */
+    if (borrow_kernel_root && next && previous && previous==next->record &&
+        (!cpu->borrowed_mm_allocator || cpu->borrowed_mm_record==previous) &&
+        cpu->active_mm_generation==mm_generation_read(&previous->tlb_generation) &&
+        previous->instruction_seen[logical]==mm_generation_read(&previous->instruction_generation))
+        goto out;
     if (next) {
         if (next->state != KERNEL_MM_LIVE) status = KERNEL_MM_STATUS_STATE;
         else status = resolve_record_storage(next, &record);
@@ -6133,6 +6141,14 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
          * 并发LOCAL指令发布的新代次，否则该CPU会漏掉下次FENCE.I。 */
         uint64_t generation = mm_generation_read(&record->tlb_generation);
         uint64_t instructions = mm_generation_read(&record->instruction_generation);
+#if BOAROS_MAX_CPUS > 1
+        /* The borrowed root is still installed. Join before reading either
+         * generation so a concurrent invalidation includes this CPU. */
+        if (borrow_kernel_root && !previous && cpu->borrowed_mm_record==record &&
+            cpu->borrowed_mm_generation==generation &&
+            record->instruction_seen[logical]==instructions)
+            goto user_active;
+#endif
 #if BOAROS_MAX_CPUS == 1
         if (joining) {
             if (record->active_cpus & (1U << logical)) __builtin_trap();
@@ -6177,6 +6193,9 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
              * publication remains pending even if it raced with this fence. */
             record->instruction_seen[logical] = instructions;
         }
+#if BOAROS_MAX_CPUS > 1
+user_active:
+#endif
         cpu->active_mm_record = record;
         cpu->active_mm_record_page=next->record_page_address;
         cpu->active_mm_generation = generation;
