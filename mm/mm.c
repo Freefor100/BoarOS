@@ -8839,6 +8839,9 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
     unsigned prepared_count = 0;
 #endif
     uint32_t targets = 0;
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
+    bool local_anon_publish = false;
+#endif
     /* Retirement slots are initialized by append. A new translation leaves
      * the batch empty and must not clear those slots on every first fault. */
     struct kernel_mm_retirement batch;
@@ -9167,6 +9170,23 @@ prepare_memory_tables:
                 }
                 pin_private_fault(operation,vma,replacement,access);
                 replacement = KERNEL_MM_NO_PAGE;
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
+                local_anon_publish = !cookie && vma->kind==KERNEL_VMA_KIND_ANONYMOUS &&
+                    vma->fault_policy==KERNEL_VMA_FAULT_DEMAND_ZERO && !force &&
+                    !operation->populate && !operation->fault_pin &&
+                    operation->fault_origin==KERNEL_USERFAULT_TRAP &&
+                    !(vma->permissions & (KERNEL_MM_EXECUTE
+#if defined(BOAROS_ARCH_AARCH64)
+                    | KERNEL_MM_MTE | KERNEL_MM_GCS
+#endif
+                    ));
+                if (local_anon_publish) {
+                    if (batch.count) __builtin_trap();
+#if defined(BOAROS_ARCH_LOONGARCH)
+                    mm_generation_advance(&record->tlb_generation);
+#endif
+                } else
+#endif
                 if (!fault_batch)
                     targets=note_fault_change_locked(record,&batch,cookie!=0,
                         (vma->permissions&KERNEL_MM_EXECUTE)!=0);
@@ -9202,6 +9222,21 @@ memory_tables_changed:
         /* Without Svvptc a new non-leaf needs full walk-cache invalidation;
          * replaced COW owners always remain until actual sync completes. */
         int nonleaf = missing != 0;
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
+        if (local_anon_publish) {
+            /* No previous valid mapping can name this page. A peer that
+             * faults on an old invalid entry retries through the resident
+             * leaf path, which refreshes its own translations. */
+            COST_SCOPE(sync_cost,MM_SYNC_TICKS);
+#if defined(BOAROS_ARCH_LOONGARCH)
+            /* Software refill walks the current tables. The local TLB can
+             * still contain the invalid half of this even/odd leaf pair. */
+            arch_mmu_flush_space_address(&record->space,address);
+#else
+            __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
+#endif
+        } else
+#endif
 #if BOAROS_MAX_CPUS > 1
         if (operation->populate && operation->shared && !cookie && !nonleaf &&
             vma->kind == KERNEL_VMA_KIND_ANONYMOUS && !(vma->permissions & KERNEL_MM_EXECUTE)) {
