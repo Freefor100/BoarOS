@@ -2,7 +2,7 @@
 
 扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）允许用户态程序在经过内核严格静态安全验证后，以沙箱字节码的形式在内核挂接点执行，用于网络包过滤和事件跟踪。
 
-RISC-V 64 与 LoongArch 64 共用程序校验器、每核解释器、数据映射和对象管理。用户可以把过滤器挂到套接字，也可以跟踪系统调用、调度交接和 VirtIO 块设备请求。内核从本身的调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 和 `bpftrace` 查询或加载程序。
+RISC-V 64、LoongArch 64 与 AArch64 共用程序校验器、每核解释器、数据映射和对象管理。用户可以把过滤器挂到套接字，也可以跟踪系统调用、调度交接和 VirtIO 块设备请求；AArch64 另接入硬件性能监控单元第三版（PMUv3）与硬件断点采样。内核从本身的调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 和 `bpftrace` 查询或加载程序。
 
 ---
 
@@ -134,7 +134,7 @@ QEMU 的周期计数来自虚拟时钟。只有在精确 `icount` 配置下，QE
 | 项目 | 当前实现规则 |
 | :--- | :--- |
 | **特权与开关** | 加载特权程序与 Map 检查 `CAP_BPF`，跟踪检查 `CAP_PERFMON`（同时兼容 `CAP_SYS_ADMIN`）；`/proc/sys/kernel/unprivileged_bpf_disabled` 默认值 `2`，特权用户可在 `0`/`2` 间切换，置 `1` 后不可逆关闭。 |
-| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`，以及供工具能力探测使用的 `KPROBE` 加载。后续包括即时编译（Just-In-Time compilation，JIT）、硬件采样和动态探针。 |
+| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`（AArch64 已支持 PMUv3 硬件计数/采样与硬件断点事件），以及供工具能力探测使用的 `KPROBE` 加载。后续包括三架构即时编译（Just-In-Time compilation，JIT）、RISC-V/LoongArch 硬件采样与动态探针。 |
 | **内置 Helper 集合** | 映射查找、更新、删除及队列／栈操作，单调／启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
 
 ### 定向验证入口

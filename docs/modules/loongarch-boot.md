@@ -36,7 +36,7 @@ LoongArch 64 从物理入口开始执行，使用硬件直接映射窗口（Dire
 
 与 RISC-V Sv39 的 4 KiB 硬件页表遍历不同，BoarOS 在 LoongArch 64 上采用 **16 KiB 基页**（`BOAROS_PAGE_SHIFT = 14`），每张页表恰好容纳 `2,048` 项 8 字节页表项（每级索引 11 位），构建经典的三级页表（索引位偏移 `14 / 25 / 36`，分别编程至 `CSR.PWCL` 与 `CSR.PWCH`）：
 - **用户页表根**存于 `CSR.PGDL`（`0x19`），**内核的高半区页表根**存于 `CSR.PGDH`（`0x1a`），供普通物理内存、设备和任务内核栈映射共用；
-- **32 MiB 原生大页**：直接由中间目录级（PMD）大叶表示（`ARCH_MMU_HUGE_ORDER = 11`，页表项置 `PTE_HUGE = 1 << 6`），单条 32 MiB PMD 恰好覆盖龙芯硬件一对 16 MiB `EntryLo` 表项；
+- **32 MiB 原生大页**：直接由中间目录级（PMD）大页表示（`ARCH_MMU_HUGE_ORDER = 11`，页表项置 `PTE_HUGE = 1 << 6`），单条 32 MiB PMD 恰好覆盖龙芯硬件一对 16 MiB `EntryLo` 表项；
 - **软件权限编码**：`arch/loongarch/mmu.c` 使用 `PTE_VALID`（`1`）、`PTE_DIRTY`（`2`）、`PTE_PRESENT`（`1<<7`）、`PTE_WRITE`（`1<<8`）、`PTE_COW`（`1<<9`）、`PTE_NONE`（`1<<10`）、`PTE_NR`（`1<<61`）与 `PTE_NX`（`1<<62`），`PROT_NONE` 保留 `PTE_PRESENT | PTE_NONE`（清除 `PTE_VALID`）而不丢弃物理页所有权与 CoW 标记。
 
 ### 3.2 基于 `LDDIR` / `LDPTE` 的超短软件 TLB 重填
@@ -59,8 +59,8 @@ flowchart LR
 
 ## 四、PCIe 设备枚举、VirtIO-PCI 与扩展中断控制器（EIOINTC）
 
-- **PCIe 总线与 VirtIO-PCI（`platform/loongarch_pci.c`、`loongarch_root.c`）**：平台通过 `LA_UNCACHED_BASE` 映射 128 MiB ECAM 配置空间（物理基址 `0x20000000`）与内存 BAR 地址窗（`0x40000000`～`0x80000000`）；启动时扫描 BDF `0..255`，自动识别现代 VirtIO-PCI 块设备（ID `2`）、硬件随机数（ID `4`）与网卡（ID `1`），解析标准 VirtIO PCI Capability 1～4 并由 `pci_function_assign()` 分配内存 BAR 资源，对接与 RISC-V 完全一致的公共 VirtIO 驱动层。
-- **7A1000 PCH-PIC 与 EIOINTC 中断路由**：`la_virt_irq_initialize()` 初始化桥片中断控制器并通过 IOCSR `0x420` 启用扩展 I/O 中断控制器（EIOINTC），将外部中断源 `0..63` 路由至逻辑 CPU0（PCI INTx 按 `16 + (((bdf >> 3) + pin - 1) & 3)` 映射），由 CPU0 的 `la_virt_irq_dispatch()` 统一分发外设中断；每核本地恒频定时器（`ECFG` bit 11）与核间中断（`ECFG` bit 12）则由各处理器核独立响应。
+- **PCIe 总线与设备枚举（`platform/loongarch_pci.c`、`loongarch_root.c`）**：平台通过 `LA_UNCACHED_BASE` 映射 128 MiB ECAM 配置空间（物理基址 `0x20000000`）与内存 BAR 地址窗（`0x40000000`～`0x80000000`）；启动时扫描 BDF `0..255`，自动识别现代 VirtIO-PCI 块设备（ID `2`）、硬件随机数（ID `4`）、网卡（ID `1`），以及原生 **NVMe 存储控制器**与 **Intel 82576（`igb`）网卡**，由 `pci_function_assign()` 分配内存 BAR 资源。
+- **7A1000 PCH-PIC、EIOINTC 与分核 MSI-X 中断路由**：`la_virt_irq_initialize()` 初始化桥片中断控制器并通过 IOCSR `0x420` 启用扩展 I/O 中断控制器（EIOINTC），传统引脚外部中断源 `0..63` 路由至逻辑 CPU0（PCI INTx 按 `16 + (((bdf >> 3) + pin - 1) & 3)` 映射）；支持 MSI-X 的 PCIe 设备（如多队列 NVMe）则经 PCH-MSI 转为 EIOINTC 向量并按一位选核编码投递至前 4 个硬件核（详见[NVMe 与三架构 MSI-X](nvme-pci.md)）。每核本地恒频定时器（`ECFG` bit 11）与核间中断（`ECFG` bit 12）由各处理器核独立响应。
 
 ---
 

@@ -1,6 +1,6 @@
-# 虚拟内存管理（VMM）
+# 虚拟内存管理（Virtual Memory Management，VMM）
 
-BoarOS 的虚拟内存管理子系统为每个进程提供独立的虚拟地址空间抽象，在 RISC-V 64（4 KiB 基页 / 2 MiB 大页）与 LoongArch 64（16 KiB 基页 / 32 MiB 大页）上共享核心策略层 `mm/mm.c`，通过编译期契约 `include/arch/mmu.h` 直接绑定各架构页表后端，在热路径上不引入运行期虚表分派开销。
+BoarOS 的虚拟内存管理子系统为每个进程提供独立的虚拟地址空间抽象，在 **RISC-V 64**（4 KiB 基页 / 2 MiB 大页）、**LoongArch 64**（16 KiB 基页 / 32 MiB 大页）与 **AArch64**（4 KiB 基页 / 2 MiB 大页）上共享核心策略层 `mm/mm.c`，通过编译期契约 `include/arch/mmu.h` 直接绑定各架构页表后端，在热路径上不引入运行期虚表分派开销。
 
 ---
 
@@ -10,11 +10,11 @@ BoarOS 的虚拟内存管理子系统为每个进程提供独立的虚拟地址�
 | :--- | :--- |
 | `include/kernel/mm.h`、`mm_backend.h` | 跨架构地址空间句柄 `struct kernel_mm`、权限标志与后端契约 |
 | `mm/mm.c` | 地址空间生命周期、三层并发协议、缺页解析、批量页表操作、`mmap`/`mremap`/`brk`/`mlock`/`madvise`/`msync` 与远端内存访问 |
-| `mm/vma.c`、`include/kernel/vma.h` | 有序虚拟内存区域数组、二分查找、两阶段无分配区间编辑与相邻合并 |
-| `mm/memory_object.c` | 共享匿名映射与 System V 共享内存的稀疏页后备对象 |
-| `mm/hugetlb.c` | 原生大页物理池、预留配额与私有写时复制撤销机制 |
+| `mm/vma.c`、`include/kernel/vma.h` | 有序虚拟内存区域（Virtual Memory Area，VMA）数组、二分查找、两阶段无分配区间编辑与相邻合并 |
+| `mm/memory_object.c`、`mm/hugetlb.c` | 共享匿名/SysV 共享内存稀疏页后备对象、原生大页物理池、预留配额与私有写时复制撤销 |
+| `mm/userfaultfd.c`、`mm/secretmem.c` | 用户态缺页处理描述符（`userfaultfd`）与撤除内核直映的秘密内存（`memfd_secret`） |
 | `mm/uaccess.c`、`arch/riscv/user_copy.S`、`arch/aarch64/user_copy.S` | 本核直接用户内存拷贝、异常表恢复和跨地址空间页固定借用 |
-| `include/arch/mmu.h`、`arch/riscv/sv39.c`、`arch/loongarch/mmu.c` | 双架构页表遍历、权限位编码、大页映射与跨核 TLB 同步实现 |
+| `include/arch/mmu.h`、`arch/riscv/sv39.c`、`arch/loongarch/mmu.c`、`arch/aarch64/mmu.c` | 三架构页表遍历、权限位编码、大页映射与跨核转换后备缓冲器（Translation Lookaside Buffer，TLB）同步实现 |
 
 ---
 
@@ -57,6 +57,8 @@ flowchart TD
 | **ELF 程序段映射** | `execve` 加载可执行文件与动态库 | 使用独立 `kernel_elf64_source`：纯文件页共享页缓存，文件与零填充（BSS）边界页按需私有物化并精确清零尾部 |
 | **原生大页映射** | `MAP_HUGETLB`、`SHM_HUGETLB`、`hugetlbfs` 和 `MFD_HUGETLB` 文件映射 | `mm/hugetlb.c` 维护连续物理大页和预留额度，文件的共享映射按实际偏移合用同一个后备页 |
 | **透明大页** | 私有匿名映射支持 `MADV_HUGEPAGE`、`MADV_NOHUGEPAGE` 和 `MADV_COLLAPSE` | 缺页或显式合并从普通物理页分配器取得连续内存。局部编辑按需拆页，文件的大页池额度独立结算。 |
+| **内核对象共享映射** | eBPF Map / RingBuf、`AF_PACKET` 接收环（`TPACKET_V3`） | 映射建立时直接安装固定内核物理页，不参与普通按需装页；解除映射后访问未映射槽位触发总线错误（`SIGBUS`） |
+| **vDSO 与 vVAR** | 内核向每个进程注入的快速时钟与信号返回页 | `vDSO`（Virtual Dynamic Shared Object）映射内核内嵌共享代码页，`vVAR` 只读映射共享时钟数据页（默认排除出核心转储） |
 
 ### 控制组的驻留内存
 
@@ -65,8 +67,6 @@ flowchart TD
 页面保存分配时的控制组。映射、进程复制及跨组迁移可以改变页面的使用者，最后一个引用归还时才从原组和祖先扣减用量。写时复制产生的新页由写入者所在组计费。后台文件预读保留发起组，避免改用后台线程的归属。
 
 额度不足时沿现有分配失败路径处理。调低上限后，已有页仍计入用量，直到正常回收；超过新上限期间会拒绝新的计费。按组回收、组内内存不足终止策略以及通用内核对象计费属于后续扩展。
-| **内核对象共享映射** | eBPF Map / RingBuf、`AF_PACKET` 接收环（`TPACKET_V3`） | 映射建立时直接安装固定内核物理页，不参与普通按需装页；解除映射后访问未映射槽位触发总线错误（`SIGBUS`） |
-| **vDSO 与 vVAR** | 内核向每个进程注入的快速时钟与信号返回页 | `vDSO` 映射内核内嵌共享代码页，`vVAR` 只读映射共享时钟数据页（默认排除出核心转储） |
 
 ---
 
@@ -149,8 +149,6 @@ BoarOS 完整实现了现代 Linux 进程内存控制接口，各项机制均复
   - `msync` 支持 `MS_ASYNC`、`MS_SYNC`（按段写回共享文件脏页并同步落盘）与 `MS_INVALIDATE`（遇锁页返回 `EBUSY`）。
 - **跨进程内存访问（`kernel_mm_remote_transfer`）**：同时支撑 `process_vm_readv`/`writev`（遵循目标当前权限，保留精确完成前缀）与 `ptrace` 调试读写（`force = 1`，允许依据 VMA 最大允许权限对只读私有代码段/数据段执行写时复制修改，写入完成后广播指令缓存同步）。
 
----
-
 ### 6.1 由用户空间处理匿名缺页
 
 `userfaultfd(282)` 将已登记私有匿名映射中尚未装入的页面交给用户空间处理。应用先协商接口版本，再登记地址范围。缺页线程登记等待并释放地址空间操作资格，处理线程通过 `poll` 观察就绪并通过 `read` 取出事件，用 `UFFDIO_COPY` 或 `UFFDIO_ZEROPAGE` 填入页面。同一页的等待者共享一条待处理事件，填页成功后可立即唤醒，也可用 `DONTWAKE` 保留等待，随后显式调用 `UFFDIO_WAKE`。
@@ -161,12 +159,15 @@ BoarOS 完整实现了现代 Linux 进程内存控制接口，各项机制均复
 
 同一页的首个等待线程用直接令牌接收通知，后续线程登记到该页的等待队列。填页或显式唤醒后，硬件缺页可以验证原登记和页表项权限，再返回触发缺页的指令。单核沿用填页者已完成的本地同步，多核在实际恢复的处理器同步。页表项缺失、权限不符或映射已经变化时，重新进入完整缺页处理。
 
-## 七、原生大页与双架构权限差异
+---
 
-- **原生大页（Hugepages）**：RISC-V Sv39 支持 **2 MiB**（`order = 9`）中间级大页，LoongArch 64 支持 **32 MiB**（`order = 11`）大页（硬件 `LDDIR`/`LDPTE` 路径原生覆盖两个 16 MiB `EntryLo`）。大页物理池、`/proc/sys/vm/nr_hugepages` 容量控制、预留配额及父进程 CoW 耗尽时的子映射撤销逻辑集中在 `mm/hugetlb.c`（详见 [原生大页与复合页](hugepages.md)）。
-- **只写映射（`PROT_WRITE`）的架构权限差异**：
+## 七、原生大页与三架构权限差异
+
+- **原生大页（Hugepages）**：RISC-V Sv39 与 AArch64 支持 **2 MiB**（`order = 9`）中间级块/大页映射，LoongArch 64 支持 **32 MiB**（`order = 11`）大页（硬件 `LDDIR`/`LDPTE` 路径原生覆盖两个 16 MiB `EntryLo`）。大页物理池、`/proc/sys/vm/nr_hugepages` 容量控制、预留配额及父进程 CoW 耗尽时的子映射撤销逻辑集中在 `mm/hugetlb.c`（详见[原生大页与复合页](hugepages.md)）。
+- **只写映射（`PROT_WRITE`）与架构扩展权限差异**：
   - **RISC-V Sv39**：硬件规范禁止 `W=1, R=0` 的页表项编码，因此 `user_vma_permissions()` 与上游 RISC-V Linux 一致，在 VMA 层面即将纯写请求规范化为可读可写（`rw-`）。
   - **LoongArch 64**：VMA 保留用户请求的只写属性（`/proc/<pid>/maps` 显示为 `-w-`），但页表有效权限按架构规范允许读取已驻留页；未驻留的纯执行页仍由 VMA 权限拒绝数据读取。
+  - **AArch64**：另支持分支目标识别（`PROT_BTI`）、内存标记扩展（`PROT_MTE`）与受保护控制栈专用页（详见[AArch64 平台架构](aarch64-platform.md)与[AArch64 安全与计算扩展](aarch64-extensions.md)）。
 
 ---
 

@@ -15,33 +15,10 @@ BoarOS 的虚拟文件系统（Virtual File System，VFS）屏蔽了不同存储
 | `fs/ext4_backend.c`、`fs/lwext4_port.c` | ext4 适配层、JBD2 多核日志调度、延迟分配、多核目录级并行锁、ACL 与扩展属性 |
 | `third_party/lwext4/` | 磁盘格式解析、区段树（Extent Tree）、块组索引节点表位置缓存与分组日志实现 |
 | `fs/overlay.c` | 可写叠加文件系统（下层/上层/工作目录合并、写时复制提升、删除标记与不透明目录） |
-| `kernel/block.c`、`drivers/nvme/pci.c` | 块设备注册、分区与传输保护，以及原生 NVMe 数据传输和命令完成 |
+| `kernel/block.c`、`drivers/nvme/pci.c` | 块设备注册、分区与传输保护，以及原生 NVMe 数据传输和命令完成（详见[NVMe PCIe 存储与三架构 MSI-X](nvme-pci.md)） |
 
-### 原生 NVMe 块设备
-
-RISC-V、LoongArch 和 AArch64 的 QEMU 虚拟机可在 VirtIO 根盘之外挂接非易失性存储器高速接口（Non-Volatile Memory Express，NVMe）控制器。驱动通过外围组件互连高速总线（Peripheral Component Interconnect Express，PCIe）发现控制器及其命名空间，按实际逻辑块大小注册为 `/dev/nvme0n1` 等设备。普通文件的读写、文件系统写回和持久化请求继续通过共同的块层。
-
-驱动分别维护管理和数据提交队列。块层批量传入请求时，驱动先准备各请求的直接内存访问（Direct Memory Access，DMA）缓冲区，再批量写入描述符，共用一次设备通知。完成队列返回实际命令状态后才能重用缓冲区。超时触发设备停用，已发布的缓冲区保留到硬件确认安全。控制器重置失败时，驱动继续持有可能仍被设备访问的内存。
-
-AArch64 启用系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）时，每台 NVMe 控制器使用自己的设备页表。驱动分配队列和传输页时授予 DMA 访问权限。已有的传输页容量足够时，槽位复用原映射。更换或释放缓冲页时，驱动先确认控制器已停止访问该页，再撤销映射并等待旧转换失效，最后将页归还分配器。
-
-QEMU `virt` 在三种架构上默认为每个 NVMe 控制器建立一对数据提交和完成队列，另外保留管理队列。需要多队列时，在 QEMU 命令中使用 `-append 'boaros.nvme_multiqueue=1'`，或把这个参数追加到已有的 `-append` 字符串里。开启后，数据队列数由在线核数、控制器配额、平台和可分配的独立中断向量共同限制。限制只允许一条数据队列时，驱动继续使用单队列。
-
-扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）允许驱动为管理队列和各数据完成队列分别分配向量。需要多条数据队列时，驱动先用管理命令协商队列配额，再为可用的独立向量建立队列。管理队列的中断送往启动核。线程通过 `io_uring` 提交原生命令时按执行核选择数据队列。设备在完成队列写入结果后发送消息中断，目标核只处理对应队列的完成项。槽位、提交和完成由各队列自己的锁保护。只有一个可用向量时，管理和数据队列共享通知。裸块设备读写仍经过启动核的服务上下文。
-
-- AArch64 通过通用中断控制器第三版（Generic Interrupt Controller version 3，GICv3）的中断转换服务（Interrupt Translation Service，ITS）投递消息。
-- RISC-V 在 QEMU `virt,aia=aplic-imsic` 上使用高级中断架构（Advanced Interrupt Architecture，AIA）。设备树描述每个核的传入消息信号中断控制器（Incoming Message Signaled Interrupt Controller，IMSIC）文件，设备的消息写入目标核的文件。磁盘和串口等引脚中断仍由启动核处理，高级平台级中断控制器（Advanced Platform-Level Interrupt Controller，APLIC）负责把这些信号转为消息。默认平台级中断控制器（Platform-Level Interrupt Controller，PLIC）配置保留引脚路径。
-- LoongArch 的 QEMU `virt` 将设备消息转为外部输入输出中断控制器（External I/O Interrupt Controller，EXTIOI）向量。当前使用控制器的一位选核编码，最多向前四个硬件核分别投递。设备的共享引脚中断仍送往启动核。
-
-`make test-nvme-msix-riscv`、`make test-nvme-msix-loongarch` 和 `make test-aarch64-nvme-msix` 各在四核 QEMU 上用同一个内核镜像、同一个可提供多条队列的控制器配置，验证默认单队列与显式开启多队列。测试把工作线程固定在各核，核对控制器创建的完成队列和向量、各队列实际收到的命令，以及中断处理程序执行的核。关机后还检查每个工作线程写入的磁盘内容和根文件系统一致性。
-
-等待数据命令时，线程可在不持队列锁的情况下观察下一条完成项的阶段位和队列的完成进度。发现进展后，驱动在队列锁下核对完成状态。可睡眠的调用者在最长 64 微秒的短轮询后仍未完成时，由驱动在锁内登记等待，再解锁阻塞。已有通知可命中刚登记的等待者。控制器启动阶段和无中断的调用路径继续轮询，直至完成或达到命令期限。
-
-使用 MSI-X 的数据完成队列在积累八个已处理的完成项后合并写入一次队头门铃，使控制器重新获得这些队列槽位。队列容量或在途请求接近上限时，驱动提前归还槽位。管理队列及传统引脚中断继续在处理完成项后立即更新队头。
-
-命令超时后，取得控制器复位资格的线程先关闭新提交，再依次等待各队列的提交临界区退出。控制器停止后，驱动逐队列完成仍在途的请求并唤醒等待者。`make test-aarch64-nvme-reset` 通过限制虚拟磁盘的读请求速率，让两条队列同时存在在途请求，核对控制器收到一次停用命令，以及超时者和另一队列等待者各自收到的错误。关机回收时先停用控制器，再撤销中断映射并等待已进入的处理程序返回，最后释放队列和 DMA 内存。
-
-`/dev/nvme0` 和 `/dev/ng0n1` 分别提供控制器和命名空间命令。通过 `io_uring` 的 128 字节提交项和 32 字节完成项，可以执行控制器识别、读取日志、查询特性，以及命名空间读、写、比较和刷新。接口接受连续缓冲区和向量，用户复制在设备队列保护之外完成，访问权限在命令发布前核对。
+> [!TIP]
+> 关于三架构下原生 NVMe PCIe 多队列驱动、分核扩展消息信号中断（MSI-X）、SMMUv3 隔离及 `io_uring` 直通命令（`/dev/nvme0`、`/dev/ng0n1`）的完整设计，请参阅独立手册[原生 NVMe PCIe 存储与三架构 MSI-X 中断路由](nvme-pci.md)。
 
 ---
 

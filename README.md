@@ -7,6 +7,7 @@
 <p align="center">
   <a href="docs/modules/riscv-boot.md"><img src="https://img.shields.io/badge/RISC--V-64--bit%20Sv39-0369A1?style=for-the-badge&logo=riscv&logoColor=white" alt="RISC-V 64"></a>
   <a href="docs/modules/loongarch-boot.md"><img src="https://img.shields.io/badge/LoongArch-64--bit%20LA464-9F1239?style=for-the-badge" alt="LoongArch 64"></a>
+  <a href="docs/modules/aarch64-platform.md"><img src="https://img.shields.io/badge/AArch64-64--bit%20EL1-047857?style=for-the-badge&logo=arm&logoColor=white" alt="AArch64"></a>
   <a href="docs/design.md"><img src="https://img.shields.io/badge/Kernel-Monolithic-059669?style=for-the-badge" alt="Monolithic Kernel"></a>
   <a href="docs/syscalls.md"><img src="https://img.shields.io/badge/Compatibility-Linux%20ABI-D97706?style=for-the-badge&logo=linux&logoColor=white" alt="Linux ABI Compatible"></a>
   <a href="docs/modules/riscv-smp.md"><img src="https://img.shields.io/badge/SMP-1~8%20Cores-6D28D9?style=for-the-badge" alt="SMP 1~8 Cores"></a>
@@ -17,152 +18,155 @@
 
 ## 项目简介
 
-**BoarOS** 是一个面向 **RISC-V 64** 和 **LoongArch 64** 的宏内核操作系统。调度、虚拟内存、文件系统和网络协议栈都在内核空间中运行。BoarOS 以兼容 Linux 应用二进制接口（Application Binary Interface，ABI）为目标，使应用可以按 Linux 规定的系统调用编号、参数布局和返回规则访问内核。内核主体用 GNU C11 编写，启动、异常入口和上下文切换等架构相关代码使用汇编。核心代码约 **14.6 万行**。
+**BoarOS** 是一个面向 **RISC-V 64**、**LoongArch 64** 与 **AArch64** 的宏内核（Monolithic Kernel）操作系统。任务调度、虚拟内存、虚拟文件系统（Virtual File System，VFS）、网络协议栈与设备驱动均运行在内核态，通过**构建期静态绑定**共用同一套公共内核源码。内核主体使用 GNU C11 编写，启动、异常陷入与上下文切换等架构边界使用汇编，核心代码共 **528 个文件、约 20.2 万行**（不含第三方库与测试代码情况下，而且第三方库lwext4和lwIP也经过深度重构）。
 
-BoarOS 在 QEMU `virt` 虚拟平台上支持 **1～8 核对称多处理（Symmetric Multiprocessing，SMP）**，接入 **289 个（RISC-V）／285 个（LoongArch）** 系统调用编号。编号、参数和支持范围见[系统调用覆盖与语义索引](docs/syscalls.md)。客体机可执行基于 `musl` 或 `glibc` 的静态与动态链接程序，验证程序包括 **BusyBox、Lua、`strace`、原版 `bpftool` 和 `bpftrace`**。C 工具链可在客体机内离线完成预处理、编译、汇编、链接和执行。
+BoarOS 以兼容 **Linux 应用二进制接口（Application Binary Interface，ABI）** 为目标之一——也就是说，未经重新编译的 Linux 用户态程序可以按 Linux 规定的系统调用号、寄存器参数布局、结构体格式与错误码规则直接运行在 BoarOS 上。当前在 QEMU `virt` 平台上支持 **1～8 核对称多处理（Symmetric Multiprocessing，SMP）**，在三个架构上分别接入 **289 个（RISC-V 64）／288 个（AArch64）／285 个（LoongArch 64）** 系统调用编号（详表与参数语义见[系统调用覆盖与语义索引](docs/syscalls.md)）。
 
-两种架构均已运行 **Git、SQLite、DuckDB、RocksDB、PostgreSQL 和 NGINX**。验证场景包括 Git 工作树扫描、数据库事务与检查点、磁盘临时文件排序、后台文件归并和反向代理。 [真实应用验证与性能对照](docs/performance.md#六真实应用的性能对照)
+### 真实软件生态与跨架构验证
 
-AArch64 在 QEMU `virt` 上可从 VirtIO ext4 根盘启动原版静态和动态 BusyBox，支持串口命令、读取 `/proc`、写入根盘和关机，也已接入 VirtIO 网卡与随机数设备。2、4、8 核配置可跨核运行用户线程并设置处理器亲和性。musl 和 glibc 的动态程序均通过跨核线程、动态库线程局部存储和进程映像替换验证。各项验证范围见[虚拟平台移植进度](docs/goals.md#aarch64-qemu-virt)。
-
-接口兼容性体现在应用能观察到的结果。例如，`brk()` 读取或调整堆的末端地址，返回完整的 64 位地址。默认的 `getrandom()` 等待内核收集足够的可信随机材料，再由密码学生成器提供随机字节。对于同一台机器上的传输控制协议（Transmission Control Protocol，TCP）通信，两端仍由协议栈维护连接和可靠字节流，内核可以直接交付报文，省去网卡收发。 [系统调用、随机数与本机通信](docs/design.md#六linux-abi-兼容性与边界约定)
-
-性能分析从应用负载中选取具体阶段，例如数据库最终同步或代理完成大响应。用短程序拆分其中的调用、复制和等待，再回到原应用核对吞吐与延迟。 [性能测量方法](docs/performance.md#一性能测量与成本归因)
+- **标准运行库与工具生态**：三架构均支持运行基于 `musl` 或 `glibc` 的静态与动态链接可执行与可链接格式（Executable and Linkable Format，ELF）程序，已验证原版 **BusyBox、Lua、`strace`、原版 `bpftool` 与 `bpftrace`**；在 RISC-V 64 与 AArch64 客体机内已跑通离线原生 C 工具链（预处理、编译、汇编、链接、执行与完整构建 Lua 5.4.3）。
+- **数据库与服务应用**：RISC-V 64 与 LoongArch 64 已运行 **Git、SQLite、DuckDB、RocksDB、PostgreSQL 与 NGINX**，覆盖工作树扫描、数据库事务与检查点、磁盘临时文件排序、后台文件归并和反向代理（见[真实应用的性能对照](docs/performance.md#六真实应用的性能对照)）；AArch64 已在 1～8 核上完成 229 项真实程序清单、动态 `musl`/`glibc` 跨核线程、SQLite 写前日志（Write-Ahead Logging，WAL）恢复、PCIe 设备多队列中断与系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）隔离验证（见[AArch64 平台与中断](docs/modules/aarch64-platform.md)）。
+- **内核syscall接口背后行为/承诺 对齐 Linux语义**：例如：
+  - `brk()` 用于查询或调整进程堆顶地址，内核原始接口返回完整 64 位地址，扩展失败时返回原地址而非伪造新址；
+  - 默认 `getrandom()` 会等到内核从硬件随机数设备或特权接口收集满 256 位可信熵后再输出随机字节；
+  - 本机回环（目标ip是127.0.0.1:xxxx） 的 传输控制协议（Transmission Control Protocol，TCP）仍完整经过协议栈维护连接、确认（ACK）与重传、序号与窗口，同时可复用只读载荷引用、绕过虚拟网卡收发。
 
 > [!NOTE]
-> **推荐阅读路线**
-> - 了解内核全局架构与多核并发模型：[系统总体架构设计](docs/design.md)
-> - 了解性能瓶颈归因方法与核心数据路径优化：[性能工程与关键优化](docs/performance.md)
-> - 按名称或编号查阅[系统调用覆盖与语义索引](docs/syscalls.md)。代表性接口的行为检查见[接口行为与验证](docs/verification.md)。
-> - 全国大学生计算机系统能力大赛（OSComp）的评测构建与赛题适配见 `oscomp-compat` 分支。VisionFive 2 和龙芯 2K1000LA 的移植计划见[演进路线](docs/goals.md)。
+> **面向读者与评审的推荐阅读路线**
+> 1. **看整体架构**：[系统总体架构与核心设计](docs/design.md) — 三架构统一抽象、多核执行分工、两级分层锁序、安全回收与存储持久化边界。
+> 2. **看接口语义**：[系统调用覆盖与语义索引](docs/syscalls.md) — 按分类查三架构系统调用号、C 原型、宏常量含义与错误码约定。
+> 3. **看性能工程**：[性能工程与关键优化](docs/performance.md) — 从真实应用阶段出发的成本归因方法、核心数据路径优化与 Linux 对照数据。
+> 4. **看验证体系**：[接口行为与验证](docs/verification.md) — 宿主并发故障注入、三架构客机测试、Linux 同程序差分对照与 229 项真实程序清单。
+> 5. **看比赛交付**：全国大学生计算机系统能力大赛（OSComp）的双盘评测构建与赛题分析位于 `oscomp-compat` 分支；硬件开发板移植计划见[演进路线与待完成项](docs/goals.md)。
 
 ---
 
 ## 核心设计要点
 
-| 领域 | 内核设计 |
+| 领域 | 解决的问题与核心设计 |
 | :--- | :--- |
-| **架构接口** | `arch/` 与 `platform/` 封装两种架构的页表、异常与设备访问。构建时静态绑定接口，调度、虚拟内存、文件系统、网络和扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）共用同一套源码。 |
-| **多核并发** | 每核维护自己的就绪队列，也就是可以运行、正在等候调度的任务。共享地址空间中不相交的区间可以并发处理，ext4 按目录协调部分操作。TCP 连接按源地址、源端口、目的地址和目的端口分配给处理器核。 |
-| **性能观测** | 启用 `COST_DIAGNOSTICS` 可分别观察执行时间、锁等待、请求排队、设备等待和唤醒后等候运行的时间。用这些指标可以追查批量发布页表项、合并确认报文（Acknowledgment，ACK）、批量提交设备请求等操作的成本。 |
-| **Linux 接口与 eBPF** | 支持可写叠加文件系统（OverlayFS）、文件访问通知（`fanotify`）、挂载命名空间、原生大页及共享内存报文接收环（`TPACKET_V3`）。eBPF 允许用户程序将经过校验的小段代码交给内核执行，用于过滤报文和观察系统事件。内核从调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 与 `bpftrace` 使用。 |
-| **验证范围** | 宿主测试覆盖并发与故障注入。专题测试用同一个程序对照 Linux 的返回值、输出数据和可观察状态。客体测试覆盖 229 个用户程序和离线编译，并使用上游工具验证接口行为。 |
+| **三架构静态抽象** | RISC-V 64（4 KiB 页）、LoongArch 64（16 KiB 页）与 AArch64（4 KiB 页）在页表、中断控制器与总线机制上差异很大。BoarOS 通过 `include/arch/` 定义编译期契约，在链接阶段绑定具体实现，公共子系统零虚表开销共用同一套源码。 |
+| **多核并发与锁序** | 就绪队列由各处理器核分别维护，互不重叠的地址区间可以并行处理缺页，ext4 可按目录并行处理操作，已建立的 TCP 连接由各自的归属核推进。需要同时保护多个对象时，内核按锁等级和同级对象顺序加锁，避免两个调用各持一把锁等待对方。RISC-V 和 LoongArch 可用 `LOCK_DEBUG=1` 检查原始锁的加锁顺序。 |
+| **现代存储与网络 I/O** | 除 VirtIO 块/网卡/随机数设备外，三架构均接入原生高速外围组件互连（Peripheral Component Interconnect Express，PCIe）上的非易失性存储器高速接口（Non-Volatile Memory Express，NVMe）多队列存储与 Intel 82576（`igb`）网卡，支持扩展消息信号中断（Extended Message Signaled Interrupt，MSI-X）分核直达与 `io_uring` 异步输入输出环。 |
+| **Linux 生态与可观测性** | 完整实现 7 类命名空间与控制组第二版（cgroup v2）资源限额，支持可写叠加文件系统（OverlayFS）、文件访问监控（`fanotify` / `inotify`）、原生大页与透明大页、共享收包环（`TPACKET_V3`）及扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）；内核从自身调试信息自动生成 BPF 类型格式（BPF Type Format，BTF）供 `bpftool` 与 `bpftrace` 直接读取，诊断构建提供 `/proc/boaros_cost` 拆解执行与等待耗时。 |
+| **多层次验证闭环** | 宿主机单元测试直接编译生产内核代码并注入确定性并发交错与内存/磁盘故障；Linux 差分测试在 BoarOS 与固定版本 Linux 上运行完全相同的二进制和磁盘镜像，逐条比对返回值、输出数据与关机后的磁盘一致性。 |
 
-### 三个系统调用实例
+### 从三个典型接口看 BoarOS 的语义保证
 
-| 接口 | 应用得到的保证 | 验证检查的结果 |
+不熟悉 Linux 进阶系统调用的读者，可以从下面三个代表性接口快速了解 BoarOS 对并发、缺页和断电持久化的处理方式（详细实现与断言见[接口行为与验证](docs/verification.md)）：
+
+| 系统调用 | 它解决什么问题 | BoarOS 给应用的保证与验证结果 |
 | :--- | :--- | :--- |
-| [`membarrier()`](docs/verification.md#跨核内存屏障) | 私有加速模式按地址空间登记。调用成功时，选中的处理器核已经执行内存屏障。 | 未登记的调用被拒绝。两个线程在不同核上并发发起屏障，检查双方均能继续执行。 |
-| [`userfaultfd()`](docs/verification.md#用户态缺页处理) | 应用可以接收已登记的私有匿名映射上的缺页通知，由处理线程填入页面后恢复访问。 | 检查实际缺页地址和恢复后读到的字节，也检查另一个进程能否通过继承的描述符给原地址空间填页。 |
-| [`fsync()` / `fdatasync()`](docs/verification.md#文件同步与持久化) | 在启用日志的 ext4 上，调用等待本次同步要求的数据与元数据达到持久化目标。 | 暂停设备缓存刷新时调用保持等待，刷新失败时返回错误。恢复测试重新挂载磁盘镜像并核对内容。 |
+| [`membarrier()`](docs/verification.md#跨核内存屏障)<br>（跨核内存屏障） | 多核无锁数据结构中，读端希望省去每次读取时的昂贵内存屏障，改由写端在更新状态前要求所有相关处理器核统一执行一次内存屏障。 | 私有加速模式要求先为当前地址空间登记，否则返回 `EPERM`（权限/前提不足）；调用成功返回时，目标核已实际执行内存屏障并回复确认。双核并发双向发起屏障不会互相死锁。 |
+| [`userfaultfd()`](docs/verification.md#用户态缺页处理)<br>（用户态缺页处理） | 虚拟机热迁移或按需解压等场景中，应用希望自己决定“缺页时填入什么内容”，而不是由内核直接填零页。 | 应用登记私有匿名区间后，工作线程触碰未装入页面时暂停，监视线程通过 `poll()` / `read()` 收到缺页地址，再用 `UFFDIO_COPY` 或 `UFFDIO_ZEROPAGE` 填入内容并唤醒等待者；支持跨进程继承描述符为原地址空间填页。 |
+| [`fsync()` / `fdatasync()`](docs/verification.md#文件同步与持久化)<br>（文件落盘同步） | 普通 `write()` 返回仅表示数据进入内存页缓存，断电仍可能丢失；数据库提交事务时必须确认数据和必要元数据真正落到持久存储。 | 在启用日志的 ext4 上，调用会推动对应脏页写回、等待目标日志事务提交完成并等待块设备完成缓存刷新（`FLUSH`）；宿主故障注入测试验证暂停刷新时调用保持阻塞、刷新失败时返回 `EIO`、模拟断电后重放日志文件系统一致。 |
 
 ---
 
 ## 内核总体架构
 
-下图展示了用户空间、架构入口、内核子系统、设备驱动与硬件平台。系统调用由用户程序执行专用指令触发，缺页异常由处理器执行取指或访存时触发，设备中断由平台中断控制器送到 0 号核。三条路径都由对应架构接收，再按原因分别交给系统调用分派器、虚拟内存管理子系统或设备驱动。
+下图展示 BoarOS 从用户空间到三架构陷入入口、共用内核子系统、设备驱动与硬件平台的完整分层：
 
-![BoarOS 内核总体架构。系统调用和缺页异常经双架构陷入入口分流，平台设备中断经 0 号核分派至驱动。](assets/kernel-architecture.svg)
+- **系统调用**由用户程序执行专用陷入指令（RISC-V `ECALL`、LoongArch `SYSCALL`、AArch64 `SVC`）触发，经参数提取与安全过滤后进入公共分派器；
+- **缺页异常**由处理器取指或访存触发，交由虚拟内存管理子系统完成按需装页、写时复制或用户态缺页通知；
+- **硬件中断**分为两类：本地定时器与核间中断（Inter-Processor Interrupt，IPI）由各自目标核接收；外设传统引脚中断送往 0 号核，而支持 MSI-X 的现代 PCIe 设备（NVMe、VirtIO-PCI 多队列、`igb` 网卡）可直接将队列完成中断投递到指定处理器核。
+
+![BoarOS 三架构内核总体架构图](assets/kernel-architecture.svg)
 
 ---
 
 ## 核心子系统概览
 
-### 1. 双架构抽象与平台适配
-- **RISC-V 64（RV64GC / Sv39）**：运行在监控模式（S-Mode），由 OpenSBI 固件提供定时器编程、从核启动（HSM）与远程页表缓存刷新（RFENCE）服务；采用 4 KiB 基页与 2 MiB 原生大页，支持双精度浮点（F/D）及向量扩展（RVV）上下文切换；通过扁平设备树（Flattened Device Tree，DTB）发现外设，VirtIO 使用内存映射输入输出（Memory-Mapped I/O，MMIO）传输。
-- **LoongArch 64（LA464）**：运行在内核特权级（PLV0），采用 16 KiB 基页与 32 MiB 原生大页，提供软件转换后备缓冲器（Translation Lookaside Buffer，TLB）重填与核间中断（Inter-Processor Interrupt，IPI）同步；支持浮点及 LSX/LASX 向量扩展；通过 PCI/PCIe 总线枚举设备，VirtIO 使用现代 PCI 传输。
-- **用户态时钟查询与信号返回**。内核把一小段程序映射到用户地址空间，形成虚拟动态共享对象（Virtual Dynamic Shared Object，vDSO）。常见的时钟查询可以直接在用户态完成。信号处理函数结束时，也可以通过这段程序请求内核恢复被打断的执行现场。
+### 1. 三架构抽象与平台适配
+- **RISC-V 64（RV64GC / Sv39）**：运行在监管者模式（Supervisor Mode，S-Mode），由 OpenSBI 固件提供定时器编程、从核启动（Hart State Management，HSM）与远程地址转换缓存刷新（Remote Fence，RFENCE）；采用 4 KiB 基页与 2 MiB 原生大页，支持 F/D 双精度浮点与向量扩展（RISC-V Vector，RVV）现场切换；支持扁平设备树（Flattened Device Tree，DTB）上的 VirtIO 内存映射输入输出（Memory-Mapped I/O，MMIO）设备以及 PCIe 上的 NVMe / `igb` 设备，支持平台级中断控制器（Platform-Level Interrupt Controller，PLIC）与高级中断架构（Advanced Interrupt Architecture，AIA）分核 MSI-X。
+- **LoongArch 64（LA464）**：运行在核心特权级（Privilege Level 0，PLV0），采用 16 KiB 基页与 32 MiB 原生大页，提供软件转换后备缓冲器（Translation Lookaside Buffer，TLB）重填与核间中断同步；支持浮点及 LSX / LASX 向量上下文切换；通过 PCIe 枚举现代 VirtIO-PCI、NVMe 与 `igb` 设备，支持扩展输入输出中断控制器（Extended I/O Interrupt Controller，ExtIOI）引脚中断与分核 MSI-X。
+- **AArch64（Armv8-A / Cortex-A57 · `max`）**：支持从异常级别（Exception Level，EL）2 降级或直接从 EL1 进入，采用 39 位虚拟地址、4 KiB 基页与 2 MiB 原生大页及硬件广播 TLB 失效；支持第二/三版通用中断控制器（GICv2 / GICv3）、中断转换服务（Interrupt Translation Service，ITS）分核 MSI-X 与 SMMUv3 第二阶段直接内存访问（Direct Memory Access，DMA）隔离；接入 PL011 串口、PL031 实时时钟、VirtIO-MMIO/PCI、NVMe 与 `igb` 网卡，并支持内存标记扩展（Memory Tagging Extension，MTE）、指针认证（Pointer Authentication，PAuth）、分支目标识别（Branch Target Identification，BTI）、可伸缩向量/矩阵扩展（SVE2.1 / SME2.1）、受保护控制栈（Guarded Control Stack，GCS）与性能监控单元第三版（Performance Monitoring Unit version 3，PMUv3）。
+- **用户态虚拟动态共享对象（Virtual Dynamic Shared Object，vDSO）**：三架构均向每个用户进程映射一段只读共享代码与时钟数据页，使 `clock_gettime()` 等高频时钟查询无需陷入内核即可完成，同时为信号处理函数提供安全的 `rt_sigreturn` 返回跳板。
 
-### 2. 任务调度、多核 SMP 与同步原语
-- **每核独立就绪队列**：每个处理器核独立维护自己的就绪队列。普通任务（`SCHED_OTHER` / `SCHED_BATCH` / `SCHED_IDLE`）按虚拟运行时间组织在平衡树中保证公平调度，并结合亲和性子树位图实现快速跨核窃取；实时任务（`SCHED_FIFO` / `SCHED_RR`）按 1～99 优先级分桶实现常数时间选取，并支持全局实时带宽限流，防止实时任务饿死普通任务。
-- **等待与同步**。没有竞争时，线程库可以用用户态原子指令取得互斥锁。需要睡眠时，快速用户空间互斥锁（Fast Userspace Mutex，Futex）接口让线程进入内核登记等待。每次等待有自己的编号，数据先到达时，唤醒方可以通知线程直接继续。Futex 还支持队列重排、多地址等待（`futex_waitv`）和优先级继承（Priority Inheritance，PI）。
-- **进程与信号**。支持进程和线程创建（`fork` / `vfork` / `clone` / `clone3`）、凭据与能力集（Capabilities）、进程编号、进程间通信、主机名与域名、挂载这四类命名空间，以及标准与实时信号、专用信号栈和进程追踪（`ptrace`）。
+### 2. 任务调度、多核 SMP、命名空间与同步原语
+- **多策略每核就绪队列**：每颗核维护独立就绪队列。普通任务（`SCHED_OTHER` / `SCHED_BATCH` / `SCHED_IDLE`）按虚拟运行时间组织在阿德尔松-韦利斯和兰迪斯平衡树（Adelson-Velsky and Landis Tree，AVL 树）中，并用亲和性子树位图实现 O(log N) 跨核窃取；实时任务（`SCHED_FIFO` / `SCHED_RR`）按 1～99 优先级分桶并支持全局实时带宽限流；同时支持截止期限调度（`SCHED_DEADLINE`）。
+- **无锁快路径等待与 Futex**：等待原语使用原子代次令牌避免唤醒前休眠竞态；快速用户空间互斥锁（Fast Userspace Mutex，Futex）让无竞争锁留在用户态，竞争时支持多地址等待（`futex_waitv`）、队列重排、健壮锁退出清理、优先级继承（Priority Inheritance，PI）以及新版 `futex2`（`futex_wake` / `futex_wait` / `futex_requeue`）。
+- **容器隔离与安全边界**：完整实现 **7 类命名空间**（挂载 `mnt`、主机名与域名 `uts`、进程间通信 `ipc`、进程号 `pid`、网络 `net`、用户 `user`、控制组 `cgroup`），支持 `clone` / `clone3` / `unshare` / `setns` 与 `nsfs` 绑定挂载；支持控制组第二版（`pids`、`cpu`、`memory` 祖先限额）、凭据与能力集（Capabilities）、安全计算模式（Secure Computing Mode，seccomp）及用户态通知、标准/实时信号、核心转储与进程调试跟踪（`ptrace`）。
 
-### 3. 现代虚拟内存管理（VMM）
-- **两级内存分配**：底层使用页级伙伴分配器（Buddy Allocator）管理连续物理页帧，支持多阶大页分配；上层使用细粒度对象分配器（Slab）管理内核小对象，降低碎片与锁争用。
-- **分层并发与区间认领**。地址空间操作使用外层读写锁和内层虚拟内存区域（Virtual Memory Area，VMA）锁。区间认领机制（`range_claim`）允许互不重叠的匿名映射、缺页和解除映射在不同核上并发执行。
-- **按需调页、写时复制与原生大页**。程序代码段与文件映射按需装页。`fork` 后父子进程共享写保护的私有页，首次写入时通过写时复制（Copy-on-Write，CoW）建立私有副本。支持 2 MiB（RISC-V）和 32 MiB（LoongArch）原生大页，以及批量发布页表项、内存锁定（`mlock`）和内存使用建议（`madvise`）。
-- **大页文件**。应用可挂载 `hugetlbfs` 创建命名文件，也可用 `memfd_create(MFD_HUGETLB)` 创建匿名文件。两种文件都支持映射，共用架构的原生大页池。 [大页文件与预留](docs/modules/hugepages.md)
-- **安全的跨核 TLB 一致性与用户内存访问**：解除映射或降权时，内核先确认所有可能缓存了旧地址映射的处理器核完成 TLB 失效，再延迟回收退役物理页与页表。RISC-V 在本核用户拷贝中直接访问用户虚拟地址并借助异常表精准恢复，省去逐页查软件页表的固定开销。
-- **秘密内存**：`memfd_secret` 为进程提供按需分配的共享内存。秘密页从内核直接映射中逐页撤除，最后释放时清零并归还。
+### 3. 现代虚拟内存管理（Virtual Memory Management，VMM）
+- **两级物理与内核堆分配**：底层伙伴分配器（Buddy Allocator）管理连续物理页帧与多阶大页，上层对象分配器（Slab）按尺寸分档管理内核小对象。
+- **三层并发与区间认领（`range_claim`）**：地址空间通过外层操作读写锁、活动地址区间登记与虚拟内存区域（Virtual Memory Area，VMA）读写锁协作，使多线程在不重叠地址区间上的匿名映射、缺页与解除映射可以真正并发推进。
+- **按需调页、写时复制、大页与特殊内存**：支持代码段与文件映射按需装页与 64 KiB 窗口批量预装、`fork` 后私有页写时复制（Copy-on-Write，CoW）、原生大页（`MAP_HUGETLB`、`hugetlbfs`、`memfd_create(MFD_HUGETLB)`）与匿名透明大页（`MADV_HUGEPAGE` / `MADV_COLLAPSE`）、内存锁定（`mlock`）、用户态缺页处理（`userfaultfd`），以及从内核直映撤除的秘密内存（`memfd_secret`）。
+- **跨核 TLB 一致性与直接用户拷贝**：解除映射或降权时先将退役页记入退休批次，待相关核完成 TLB 失效后再批量释放；RISC-V 与 AArch64 在本核用户拷贝中借助异常表直接访问用户虚拟地址，省去逐页查软件页表的开销。
 
 ### 4. 虚拟文件系统（VFS）与存储持久化
-- **清晰的对象分层**：VFS 严格分离目录项（dentry，负责路径名称）、索引节点（inode，负责文件元数据与数据本体）以及打开文件描述（Open File Description，OFD，负责读写偏移与打开状态）。因此文件被重命名或删除后，已打开的描述符仍可正常读写；通过 `dup` 或 `fork` 继承的描述符共享同一读写偏移。
-- **ext4 并发与持久化**。文件读写和内存映射共用页缓存（Page Cache）。启用日志的 ext4 在写入文件空洞时先预留空间与元数据额度，写回再分配物理块。不同目录可以并发处理，日志提交和检查点线程按挂载与在线核数分配执行核。显式同步（`fsync`）等待对应事务及块设备缓存刷新（`FLUSH`）完成。
-- **文件系统与挂载接口**。支持挂载 **ext4、ext3、ext2、OverlayFS、FAT32/VFAT、内存文件系统（tmpfs）、进程信息文件系统（procfs）、系统属性文件系统（sysfs）、伪终端（devpts）、跟踪文件系统（tracefs）与 BPF 文件系统（bpffs）**。OverlayFS 将多个有序下层目录与可写上层合成一个视图，可写上层支持 ext2、ext3、ext4 和 tmpfs。挂载命名空间允许不同进程看到不同的挂载树。支持访问控制列表（Access Control List，ACL）、扩展属性（xattr）、按句柄打开文件（`name_to_handle_at`／`open_by_handle_at`）及文件访问通知（`fanotify`）。应用可用 `fsopen`／`fsconfig`／`fsmount` 创建挂载，也可用 `statmount`／`listmount` 查询挂载。
-- **共享输入输出环**。应用可用 `io_uring` 批量提交请求并收取结果。普通文件的读写和同步可以异步执行，轮询和定时器独立推进。应用可预先登记文件和缓冲区。高速非易失性存储设备（Non-Volatile Memory Express，NVMe）可通过该接口接收设备命令。 [系统调用模块说明](docs/modules/kernel-syscall.md)
+- **清晰的对象分层**：严格分离目录项（dentry，路径名称）、索引节点（inode，元数据与文件本体）、挂载视图（mount，只读/禁止执行等挂载属性）与打开文件描述（Open File Description，OFD，共享偏移与打开状态），保证文件删除后已打开句柄仍可读写、`dup` / `fork` 继承的描述符共享位置。
+- **16 种文件系统与现代挂载接口**：支持挂载 **ext4、ext3、ext2、OverlayFS、FAT32/VFAT、tmpfs、devtmpfs、procfs、sysfs、devpts、tracefs、bpffs、cgroup2、mqueue、hugetlbfs**，以及用于命名空间持久化的内部 **`nsfs`**。支持可写叠加文件系统（OverlayFS）、POSIX 访问控制列表（Access Control List，ACL）、扩展属性（xattr）、文件句柄重打开（`name_to_handle_at` / `open_by_handle_at`）、文件访问监控（`fanotify` / `inotify`），以及 Linux 新版挂载接口（`fsopen` / `fsconfig` / `fsmount` / `statmount` / `listmount`）。
+- **ext4 并发、日志持久化与异步 I/O**：文件缓冲读写与 `mmap` 共用页缓存；启用日志的 ext4 在空洞写入前预留数据块与区段树元数据空间，写回时按连续区段分配并支持多核目录级读写锁；支持原生 Linux 异步输入输出（Asynchronous I/O，AIO）与共享提交/完成环 **`io_uring`**（支持 51 种操作码、固定文件/缓冲区与 NVMe 设备直通命令）。
 
 ### 5. 多核网络协议栈、eBPF 与可观测性
-- **双栈协议与多核 TCP 分片**。基于 lwIP 支持 IPv4 和 IPv6 的 TCP、用户数据报协议（User Datagram Protocol，UDP）、无状态地址自动配置（Stateless Address Autoconfiguration，SLAAC）、组播（IGMPv2 / MLDv1）以及原始 ICMP 套接字。已建立的 TCP 连接由归属核推进，用户数据复制与阻塞等待留在调用核。数据路径可以合并相邻的纯确认报文、复用 IPv4 直连路由信息，并向回环对端直接交付报文。
-- **套接字与共享报文环**。本地域套接字（`AF_UNIX`）支持传递文件描述符与进程凭据。链路层套接字（`AF_PACKET`）可将报文复制到共享内存接收环（`TPACKET_V3`），抓包程序映射该环后可直接读取整块报文，省去逐包接收系统调用和从环到用户缓冲区的复制。运行时网络配置使用 `rtnetlink`。
-- **原生 eBPF 与内置性能归因**。双架构共用静态校验器和每核解释器，支持数组、哈希表、队列、栈与环形缓冲区。程序可以过滤套接字报文，观察系统调用及调度交接，也可以按请求代次配对 VirtIO 块设备的提交和完成。原版 `perf` 可以用软件时钟采样线程，并根据进程和文件映射记录把指令地址关联到程序文件。构建时由 `pahole` 从内核调试信息生成 BTF，运行时通过 `/sys/kernel/btf/vmlinux` 提供。启用 `COST_DIAGNOSTICS` 的诊断构建通过 `/proc/boaros_cost` 提供内核阶段计时。详见 [eBPF 程序执行与事件跟踪](docs/modules/kernel-bpf.md)。
+- **双栈协议与多核 TCP 分片**：基于 `lwIP` 支持 IPv4 与 IPv6 的 TCP、用户数据报协议（User Datagram Protocol，UDP）、无状态地址自动配置（Stateless Address Autoconfiguration，SLAAC）、组播（IGMPv2 / MLDv1）与原始 ICMP / IGMP 套接字。已建立的 TCP 连接按四元组分片至归属核，用户拷贝与阻塞留在调用核；支持批量取包、纯确认报文（Acknowledgment，ACK）合并、IPv4 直连路由快照与本机回环零复制直交。
+- **扩展套接字、零拷贝接收与网络隔离**：支持本地域套接字（`AF_UNIX`，可传递文件描述符与进程凭据）、链路层共享收包环（`AF_PACKET` + `TPACKET_V3`）、网络命名空间与虚拟以太网对（Virtual Ethernet Pair，veth）、`rtnetlink` 运行时配置，以及 Intel 82576（`igb`）配合 `io_uring` 的 TCP 零拷贝接收（`IORING_OP_RECV_ZC`）。
+- **原生 eBPF、BTF 与性能归因**：三架构共用静态校验器与每核解释器，支持多种 Map 与环形缓冲区（RingBuf），可挂载套接字过滤与系统调用/调度/块设备跟踪点；构建时用 `pahole` 从内核调试信息生成 `/sys/kernel/btf/vmlinux` 供 `bpftool` / `bpftrace` 使用；支持 `perf_event_open`（含 AArch64 PMUv3 硬件计数与断点采样）及诊断构建的 `/proc/boaros_cost` 细粒度阶段计时。
 
 ---
 
-## 双平台特性对比
+## 三架构平台特性对比
 
-| 特性维度 | RISC-V 64 平台 | LoongArch 64 平台 |
-| :--- | :--- | :--- |
-| **处理器架构** | RV64GC（Sv39） | LoongArch 64（LA464） |
-| **内核特权级** | S-Mode（监管者模式） | PLV0（核心特权级） |
-| **引导方式** | OpenSBI 固件引导 | QEMU `-kernel` 直接引导 |
-| **页表与页大小** | 3 级页表 · 4 KiB 基页 / 2 MiB 大页 | 3 级页表 · 16 KiB 基页 / 32 MiB 大页 |
-| **多核 SMP 支持** | 1～8 核（OpenSBI HSM + RFENCE） | 1～8 核（IOCSR 邮箱 + 核间中断） |
-| **外设发现与总线** | 扁平设备树（DTB）· VirtIO-MMIO | PCI / PCIe 总线枚举 · VirtIO-PCI |
-| **浮点与向量扩展** | RV64D 双精度浮点 + RVV 向量上下文 | LA464 浮点 + LSX / LASX 向量上下文 |
-| **硬件时钟源** | 架构恒频计数器（SBI 编程定时器） | 片上恒频时钟 + 硬件实时时钟（RTC） |
-| **验证环境** | QEMU `virt` + OpenSBI（实板待适配） | QEMU `virt` + LA464（实板待适配） |
+| 特性维度 | RISC-V 64 | LoongArch 64 | AArch64 |
+| :--- | :--- | :--- | :--- |
+| **处理器架构与特权级** | RV64GC（Sv39）· S-Mode | LoongArch 64（LA464）· PLV0 | Armv8-A（Cortex-A57 / `max`）· EL1（兼容 EL2 启动） |
+| **引导方式** | OpenSBI 固件引导 | QEMU `-kernel` 直接引导 | QEMU `-kernel` + 设备树引导 |
+| **页表与页大小** | 3 级页表 · 4 KiB 基页 / 2 MiB 大页 | 3 级页表 · 16 KiB 基页 / 32 MiB 大页 | 3 级页表（39 位 VA）· 4 KiB 基页 / 2 MiB 大页 |
+| **多核 SMP 与 TLB 同步** | 1～8 核 · OpenSBI HSM + RFENCE | 1～8 核 · IOCSR 邮箱 + 软件 TLB 重填 + IPI | 1～8 核 · PSCI `CPU_ON` + 硬件广播 `TLBI ...IS` |
+| **外设总线与设备** | DTB VirtIO-MMIO + PCIe（NVMe / `igb`） | PCIe（现代 VirtIO-PCI / NVMe / `igb`） | DTB VirtIO-MMIO + PCIe（VirtIO / NVMe / `igb`） |
+| **中断控制器与 MSI-X** | PLIC 引脚中断 · AIA（APLIC/IMSIC）分核 MSI-X | ExtIOI 引脚中断 · 分核 MSI-X（至多 4 核） | GICv2 / GICv3 · ITS 分核 MSI-X |
+| **DMA 隔离与串口/时钟** | NS16550A 串口 · 架构计时器 + Goldfish RTC | NS16550A 串口 · 片上恒频时钟 + 硬件 RTC | **SMMUv3** 设备页表隔离 · PL011 串口 · PL031 RTC |
+| **扩展指令与硬件特性** | F/D 浮点 · RVV 向量 · `riscv_hwprobe` | FPU · LSX / LASX 向量 | 浮点/SIMD · MTE · PAuth · BTI · SVE2.1 · SME2.1 · FP8 · MOPS · GCS · PMUv3 |
+| **系统调用与验证环境** | 289 个 · QEMU `virt`（实板待适配） | 285 个 · QEMU `virt`（实板待适配） | 288 个 · QEMU `virt`（EL1 / EL2） |
 
 ---
 
 ## 快速上手
 
-### 编译并启动交互式命令行
+### 方式一：一键编译并启动交互式命令行
 
-在 Linux 宿主上准备好交叉编译器与 QEMU 后（环境安装见 [工具链与环境指南](docs/toolchain.md)），一条命令即可完成内核编译、根文件系统镜像制作与虚拟机启动：
+在 Linux 宿主机安装好目标架构交叉编译器与 QEMU 后（详细依赖与安装步骤见[工具链与开发环境指南](docs/toolchain.md)），一条命令即可完成内核编译、ext4 根盘制作与虚拟机启动：
 
 ```sh
-# 编译并启动 RISC-V 64 交互式 Shell
+# 1. RISC-V 64 交互式 Shell
 make shell-riscv
 
-# 编译并启动 LoongArch 64 交互式 Shell
+# 2. LoongArch 64 交互式 Shell
 make shell-loongarch QEMU_LOONGARCH64=qemu-system-loongarch64
 
-# 编译并启动 AArch64 单核交互式 Shell
+# 3. AArch64 日常启动。验证多核调度时使用四核
 make shell-aarch64
-
-# 启动四核 AArch64 交互式 Shell
 make AARCH64_CPUS=4 shell-aarch64
 ```
 
-> **提示**
-> - 首次制作根盘时会自动下载静态 BusyBox 并用 `e2fsprogs` 生成 ext4 镜像，缓存在 `build/rootfs/` 中，后续启动直接复用盘内数据。
-> - 内核构建默认离线编译仓库附带的 `pahole`（缓存于 `build/tools/pahole/`）以生成内核 BTF；若宿主机已安装 `pahole`，可追加 `PAHOLE=pahole` 直接调用系统版本。
-> - 新制作的根盘启动时会把进程信息文件系统挂载到 `/proc`。看到 `Please press Enter to activate this console.` 后按回车进入 `/ #`，可执行 `ls /`、`ps`、`uname -a` 等命令，输入 `poweroff -f` 安全关机。
+> [!TIP]
+> - 首次构建根盘会自动拉取固定版本的 Alpine 静态 BusyBox 并生成 `build/rootfs/<arch>.img`，后续启动自动复用盘内数据。
+> - 默认离线编译仓库附带的 `pahole`（缓存于 `build/tools/pahole/`）以生成内核 BTF；若宿主机已安装 `pahole`，可追加 `PAHOLE=pahole` 跳过编译。
+> - 启动后看到 `Please press Enter to activate this console.` 按回车进入 `/ #`，可执行 `uname -a`、`cat /proc/cpuinfo`、`zcat /proc/config.gz`、`ps` 等命令，输入 `poweroff -f` 安全卸载磁盘并关机。
 
-### 构建选项与虚拟机参数
+### 常用构建选项与虚拟机参数
 
-[`config/default.mk`](config/default.mk) 集中列出常用默认值，按架构分段。三个架构默认构建单核内核。一次构建可在 `make` 命令行覆盖默认值。
+BoarOS 将配置明确拆分为**编译期内核配置**与**运行期 QEMU 启动参数**两层，常用默认值集中在 [`config/default.mk`](config/default.mk)（三架构默认均构建单核内核），可在 `make` 命令行按需覆盖：
 
-| 架构 | 构建支持四核的内核 |
-| :--- | :--- |
-| RISC-V 64 | `make SMP=1 SMP_CPUS=4 USER_SMP=1` |
-| LoongArch 64 | `make LA_SMP=1 LA_SMP_CPUS=4 kernel-la` |
-| AArch64 | `make AARCH64_CPUS=4 kernel-aarch64` |
+| 架构 | 编译期内核配置（决定镜像能力与核数上限） | 运行期 QEMU 参数（决定虚拟机呈现的硬件） |
+| :--- | :--- | :--- |
+| **RISC-V 64** | `SMP=1 SMP_CPUS=4 USER_SMP=1`（4 核用户态 SMP）<br>`LOCK_DEBUG=1`、`COST_DIAGNOSTICS=1` | `QEMU_MEMORY=1G`、`QEMU_RISCV_FIRMWARE=default`<br>（高级特性见[工具链与参数选型指南](docs/toolchain.md#五构建配置与-qemu-启动参数选型指南)） |
+| **LoongArch 64** | `LA_SMP=1 LA_SMP_CPUS=4`（4 核用户态 SMP）<br>`LOCK_DEBUG=1`、`COST_DIAGNOSTICS=1` | `QEMU_MEMORY=1G`、`QEMU_LOONGARCH64=...` |
+| **AArch64** | `AARCH64_CPUS=1\|2\|4\|8`（多核默认启用用户态 SMP） | 日常用 Cortex-A57、GICv2、1 GiB、单队列 MMIO 根盘。[按验证目标选择启动配置](docs/toolchain.md#42-按验证目标启动) |
 
-构建选项确定镜像支持的处理器数量上限，QEMU 的 `-smp` 决定虚拟机创建几颗处理器。`shell-aarch64` 使用 `AARCH64_CPUS` 同时选择内核容量和 `-smp` 的值。RISC-V 和 LoongArch 手动启动多核镜像的命令见下文。
+> [!NOTE]
+> **核数上限与 QEMU `-smp` 的配合关系**：编译期选项决定内核镜像最多支持几颗处理器（进入系统后可用 `zcat /proc/config.gz` 查看 `CONFIG_SMP` / `CONFIG_NR_CPUS`），QEMU 的 `-smp` 决定虚拟机实际创建几颗处理器（可用 `cat /proc/cpuinfo` 查看在线核）。`make shell-aarch64` 由 `AARCH64_CPUS` 同时联动内核容量与 `-smp`；而 `make shell-riscv` 与 `make shell-loongarch` 固定以 `-smp 1` 启动，多核启动请参考下方“方式三”或[构建与 QEMU 选型指南](docs/toolchain.md#五构建配置与-qemu-启动参数选型指南)。
 
-`QEMU_MEMORY` 控制虚拟机内存容量。AArch64 的 `AARCH64_CPU`、`AARCH64_GIC_VERSION`、`AARCH64_MTE` 和 `AARCH64_IOMMU` 分别选择 QEMU 呈现的处理器型号、通用中断控制器（Generic Interrupt Controller，GIC）版本、内存标记扩展（Memory Tagging Extension，MTE）和输入输出内存管理单元（Input–Output Memory Management Unit，IOMMU）。进入系统后，`zcat /proc/config.gz` 可查看当前内核的构建选项，`cat /proc/cpuinfo` 可查看在线处理器。更多字段见 [进程文件系统](docs/modules/procfs.md)。
+### 方式二：在 Docker 容器中构建与启动
 
-### 在 Docker 容器中构建与启动
-
-仓库中的 [Dockerfile](Dockerfile) 用于构建开发镜像，镜像包含双架构交叉工具链、QEMU 与 `pahole`。
+仓库根目录的 [Dockerfile](Dockerfile) 预装了 **RISC-V 64 与 LoongArch 64** 交叉工具链、QEMU 与 `pahole`（AArch64 环境搭建见[工具链指南](docs/toolchain.md#四aarch64-开发环境配置)）：
 
 ```sh
 # 1. 构建开发镜像
 docker build --platform linux/amd64 -t boaros-dev .
 
-# 2. 挂载仓库目录并启动 RISC-V 交互式 Shell（启动 LoongArch 将 shell-riscv 换为 shell-loongarch）
+# 2. 挂载仓库并启动交互式 Shell（将 shell-riscv 换为 shell-loongarch 可启动龙芯平台）
 docker run --rm -it --user "$(id -u):$(id -g)" \
   --mount "type=bind,source=$PWD,target=/workspace" \
   boaros-dev make -j4 shell-riscv
@@ -171,16 +175,17 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
 ### 方式三：仅编译内核或手动指定虚拟机参数
 
 ```sh
-make            # 编译 RISC-V 64 内核 -> kernel-rv
-make kernel-la  # 编译 LoongArch 64 内核 -> kernel-la
+make                 # 编译 RISC-V 64 内核 -> kernel-rv
+make kernel-la       # 编译 LoongArch 64 内核 -> kernel-la
+make kernel-aarch64  # 编译 AArch64 内核 -> build/aarch64/Image
 ```
 
 <details>
-<summary>展开查看：手动指定工具链路径、构建多核内核与完整 QEMU 启动命令</summary>
+<summary>展开查看：手动指定工具链路径、多核构建与完整 QEMU 启动命令</summary>
 
-在仓库根目录执行以下任一组命令。对象文件、内核与根盘保存到各架构的 `build/manual-*` 目录。
+在仓库根目录执行以下任一组命令，中间产物与根盘保存在对应的 `build/manual-*` 目录中。
 
-**RISC-V 64（单核默认；多核构建可追加 `SMP=1 USER_SMP=1 SMP_CPUS=4` 并同步调整 `-smp 4`）：**
+**RISC-V 64（多核可追加 `SMP=1 USER_SMP=1 SMP_CPUS=4` 并同步调整 `-smp 4`）：**
 
 ```sh
 cross=riscv64-elf-
@@ -198,7 +203,7 @@ python3 -B tools/mkrootfs.py riscv64 "$out/root.img"
   -device virtio-blk-device,drive=root
 ```
 
-**LoongArch 64（单核默认；多核构建可追加 `LA_SMP=1 LA_SMP_CPUS=4` 并同步调整 `-smp 4`）：**
+**LoongArch 64（多核可追加 `LA_SMP=1 LA_SMP_CPUS=4` 并同步调整 `-smp 4`）：**
 
 ```sh
 cross=loongarch64-unknown-linux-gnu-
@@ -215,6 +220,26 @@ python3 -B tools/mkrootfs.py loongarch64 "$out/root.img"
   -device virtio-blk-pci,drive=root,disable-legacy=on
 ```
 
+**AArch64（与 `make shell-aarch64` 相同的基础配置）**
+
+```sh
+out="$PWD/build/manual-aarch64"
+
+make -j"$(nproc)" AARCH64_CROSS_COMPILE=aarch64-linux-gnu- \
+  AARCH64_CPUS=1 AARCH64_BUILD="$out/obj" kernel-aarch64
+python3 -B tools/mkrootfs.py aarch64 "$out/root.img"
+
+qemu-system-aarch64 -machine virt,gic-version=2,mte=off,iommu=none -cpu cortex-a57 \
+  -kernel "$out/obj/Image" -m 1G -smp 1 -nographic -no-reboot \
+  -global virtio-mmio.force-legacy=off \
+  -drive "file=$out/root.img,format=raw,if=none,id=root" \
+  -device virtio-blk-device,drive=root,num-queues=1 \
+  -netdev user,id=net,net=10.77.0.0/24,host=10.77.0.1 -device virtio-net-device,netdev=net \
+  -object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy
+```
+
+验证多核调度时，将构建参数改为 `AARCH64_CPUS=4`，并将 QEMU 参数改为 `-smp 4`。根盘仍使用一条请求队列，完成中断由启动核处理。验证分核中断、设备隔离或处理器扩展时，按目标选择配置。 [AArch64 启动指南](docs/toolchain.md#42-按验证目标启动)
+
 </details>
 
 ---
@@ -223,25 +248,27 @@ python3 -B tools/mkrootfs.py loongarch64 "$out/root.img"
 
 ```text
 BoarOS/
-├── arch/            # 体系结构相关实现（启动汇编、陷入入口、上下文切换、MMU、向量现场）
-│   ├── riscv/       # RISC-V 64 平台（Sv39、OpenSBI、PLIC、VirtIO-MMIO、直接用户拷贝）
-│   └── loongarch/   # LoongArch 64 平台（16 KiB 三级页表、软件 TLB 重填、IPI、LSX/LASX）
-├── kernel/          # 内核公共核心（启动、调度器、系统调用、BPF、信号、时钟、IPC、页帧分配）
-│   ├── sched/       # SMP 抢占式调度器、每核就绪队列、分层锁、等待原语与 Futex
-│   ├── syscall/     # Linux 系统调用统一分发与各接口族处理
-│   └── bpf/         # eBPF/cBPF 校验器、解释器、Map、BTF 与 tracepoint 跟踪
-├── mm/              # 虚拟地址空间、VMA、区间并发协调、缺页处理、原生大页与内核 Slab 堆
-├── fs/              # 虚拟文件系统（VFS、页缓存、ext4/ext3/ext2、OverlayFS、FAT32、tmpfs、procfs 等）
-├── net/             # 网络子系统（多核 TCP 分片、Socket 端点、TPACKET_V3、rtnetlink、lwIP 适配）
-├── drivers/         # 外设与总线驱动（VirtIO 块设备 / 网卡 / RNG、PCI 总线、16550A 串口）
-├── platform/        # 平台级硬件初始化与中断路由（RISC-V virt、LoongArch virt）
-├── vdso/            # 内嵌用户态虚拟动态共享对象（时钟快路径与信号返回蹦床）
-├── include/         # 内核公共头文件、架构抽象契约与 Linux UAPI 兼容定义
+├── arch/            # 三架构底层实现（启动汇编、陷入入口、上下文切换、MMU、向量与安全扩展）
+│   ├── riscv/       # RISC-V 64（Sv39、OpenSBI、PLIC/AIA、VirtIO-MMIO、直接用户拷贝、RVV）
+│   ├── loongarch/   # LoongArch 64（16 KiB 三级页表、软件 TLB 重填、IPI、LSX/LASX）
+│   └── aarch64/     # AArch64（EL1/EL2、39 位页表、MTE/PAuth/BTI/SVE/SME/GCS/PMU/hwdebug）
+├── platform/        # 平台硬件初始化与中断/IOMMU 路由（GICv2/v3/ITS、SMMUv3、三架构 PCIe）
+├── kernel/          # 内核公共核心（启动、调度器、系统调用、BPF、信号、时钟、命名空间、页帧分配）
+│   ├── sched/       # SMP 多策略调度器、每核就绪队列、分层锁、Futex、cgroup v2、核心转储
+│   ├── syscall/     # Linux 系统调用统一分发、io_uring/zcrx、AIO、rseq、membarrier、keys
+│   └── bpf/         # eBPF/cBPF 校验器、每核解释器、Map/RingBuf、BTF 与 perf/tracepoint
+├── mm/              # 虚拟地址空间、VMA、range_claim 并发、缺页、大页、userfaultfd、secretmem、Slab
+├── fs/              # VFS、统一页缓存、ext4/3/2、OverlayFS、FAT32、tmpfs、procfs、sysfs、cgroup2、loop
+├── net/             # 多核 TCP 分片、Socket 端点、AF_UNIX、TPACKET_V3、网络命名空间、rtnetlink、lwIP 适配
+├── drivers/         # 外设驱动（VirtIO 块/网卡/RNG、NVMe PCIe、Intel 82576 igb、16550A 串口）
+├── vdso/            # 内嵌用户态 vDSO（时钟快路径与信号返回蹦床）
+├── include/         # 内核公共头文件、架构静态抽象契约（include/arch/）与 Linux UAPI 定义
+├── config/          # 集中构建默认配置（default.mk）与默认首个用户进程启动配置（init.json）
 ├── lib/             # 独立内核基础库函数
 ├── third_party/     # 第三方开源组件源码（lwext4、lwIP、离线 pahole/elfutils 归档）
-├── tests/           # 宿主并发、双架构启动、Linux 专题对照与性能实验
-├── tools/           # 根盘制作、BTF 嵌入、工具链构建脚本
-└── docs/            # 系统架构设计、性能优化、验证体系与全子系统技术手册
+├── tests/           # 宿主并发与故障注入、三架构客机测试、Linux 专题差分对照与真实程序清单
+├── tools/           # 根盘制作、BTF 嵌入、配置生成、离线 pahole 与 strace 构建脚本
+└── docs/            # 架构设计、性能优化、验证体系、系统调用索引与 70+ 篇子系统手册
 ```
 
 ---
@@ -250,11 +277,12 @@ BoarOS/
 
 | 文档 | 核心内容 |
 | :--- | :--- |
-| **[系统总体架构设计](docs/design.md)** | 双架构解耦设计、两级分层锁序模型、多核执行分工、对象生命周期与持久化契约 |
-| **[性能工程与关键优化](docs/performance.md)** | 内核成本归因、数据路径设计，以及数据库、文件读写和网络的 Linux 对照案例 |
-| **[正确性保证与验证体系](docs/verification.md)** | 宿主故障注入、双架构客机验证、Linux 专题对照与真实应用运行 |
-| **[完整文档中心](docs/README.md)** | 全仓库 60+ 篇子系统技术手册、机制专题与参考文档的分类索引 |
-| **[工具链与环境指南](docs/toolchain.md)** | RISC-V / LoongArch 交叉编译环境、QEMU 模拟器与 Docker 镜像配置 |
-| **[演进路线与待完成项](docs/goals.md)** | 当前边界说明、多核扩展规划、功能缺口与实板移植路线 |
-| **[第三方来源与许可](docs/third-party.md)** | 随仓库分发的组件、用于验证的应用和开发参考资料 |
-| **[参与贡献指南](CONTRIBUTING.md)** | 编码风格、测试规范、文档约定与 Git 提交格式 |
+| **[系统总体架构与核心设计](docs/design.md)** | 三架构构建期静态抽象、多核执行与 MSI-X 中断分工、两级锁序模型、跨核安全回收与持久化边界 |
+| **[系统调用覆盖与语义索引](docs/syscalls.md)** | 三架构 289 / 288 / 285 个系统调用的编号、C 原型、宏常量含义、支持边界与错误码 |
+| **[性能工程与关键优化](docs/performance.md)** | 内置成本归因方法、核心数据路径优化，以及数据库、文件系统与网络的 Linux 对照案例 |
+| **[接口行为与验证](docs/verification.md)** | 代表性接口的语义保证、宿主故障注入、三架构客机测试、Linux 差分对照与 229 项真实程序验证 |
+| **[完整文档中心](docs/README.md)** | 全仓库 70+ 篇子系统技术手册、机制专题与验证工具的分类索引 |
+| **[工具链与开发环境指南](docs/toolchain.md)** | RISC-V 64 / LoongArch 64 / AArch64 交叉工具链、QEMU 配置、离线 `pahole` 与 Docker 开发镜像 |
+| **[演进路线与待完成项](docs/goals.md)** | 多核并发深化方向、Linux 特性边界缺口与实板移植计划（VisionFive 2 / 龙芯 2K1000LA） |
+| **[第三方来源与许可](docs/third-party.md)** | 随仓库分发的组件、用于验证的上游应用及开发参考资料清单 |
+| **[参与开发与贡献指南](CONTRIBUTING.md)** | 编码风格、测试约定、文档规范与 Git 提交格式 |

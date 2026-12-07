@@ -112,7 +112,7 @@ flowchart TD
 ### 关机清理与参考资料
 
 - 关机路径通过 `kernel_mqueue_shutdown()` 先摘除初始命名空间全部队列名称，待所有活动 FD 与 VFS 挂载释放后再次确认 `tree->queues == 0`，再释放队列树与堆。
-- Linux 参考实现的来源见[第三方来源与许可](../third-party.md#开发参考)。
+- Linux 参考实现的来源见[第三方来源与许可](../third-party.md#三规范与开发参考资料)。
 
 ### 定向验证命令
 

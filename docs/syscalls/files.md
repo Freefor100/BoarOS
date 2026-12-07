@@ -2,11 +2,11 @@
 
 本页说明 BoarOS 在路径解析、描述符管理、普通/向量与零拷贝 I/O、文件元数据（`stat`/`statx`/`statfs`）、扩展属性（`xattr`）、`fcntl`/`ioctl` 多路控制、内存文件 `memfd_create` 与缓存页统计 `cachestat` 方面的 **79 个**系统调用。
 
-### 全局约束与架构快路径
+## 全局约束与架构快路径
 
-- **快路径**：`read(63)`、`write(64)` 与 `lseek(62)` 走 [kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 946–951 行的系统调用分派快路径。
+- **快路径**：`read(63)`、`write(64)` 与 `lseek(62)` 走 [kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)的系统调用分派快路径。
 - **核心上限**：进程描述符表初始容量 `32`，随使用增长。`RLIMIT_NOFILE` 默认软限额为 `1024`，默认硬限额和内核上限均为 `8192`（[限额定义](../../include/kernel/rlimit.h)）；最大路径长 `KERNEL_FS_PATH_MAX = 4096`；单次内核读写截断上限为页对齐的 `INT32_MAX`（`KERNEL_FILES_MAX_RW_COUNT`），`readv`/`writev` 类操作每次最大 `1024` 段（越界返 `-EINVAL`）。
-- **旧编号说明**：BoarOS 继续保留 `renameat(38)`（标记为 `BoarOS 旧入口`）；磁盘配额 `quotactl(60)` 尚未接入（返 `-ENOSYS`）。
+- **编号说明**：`renameat(38)` 在 AArch64 为 Linux 原生编号，在 RISC-V 与 LoongArch 上作为 BoarOS 兼容旧入口继续保留；磁盘配额 `quotactl(60)` 尚未接入（返 `-ENOSYS`）。
 
 > **调用约定提示**：下文错误码如 `-EINVAL`、`-EOPNOTSUPP` 均指内核陷入指令在返回值寄存器中返回的负值；经由标准 C 库 `syscall(2)` 调用时，C 库统一将其转换为返回 `-1` 并设置线程局部 `errno`；具名 C 库函数则按各自接口约定返回错误（多数返回 `-1` 并置 `errno`，少数如 `posix_fadvise(2)` 直接返回正错误号），详见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)。
 
@@ -14,7 +14,7 @@
 
 ## `setxattr`
 
-- **编号与原型**：RV64 / LA64 `5`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 1787–1815 行与 [fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `5`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int setxattr(const char *path, const char *name, const void *value, size_t size, int flags);
   ```
@@ -22,7 +22,7 @@
 
 ## `lsetxattr`
 
-- **编号与原型**：RV64 / LA64 `6`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `6`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int lsetxattr(const char *path, const char *name, const void *value, size_t size, int flags);
   ```
@@ -30,7 +30,7 @@
 
 ## `fsetxattr`
 
-- **编号与原型**：RV64 / LA64 `7`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `7`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags);
   ```
@@ -38,7 +38,7 @@
 
 ## `getxattr`
 
-- **编号与原型**：RV64 / LA64 `8`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `8`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   ssize_t getxattr(const char *path, const char *name, void *value, size_t size);
   ```
@@ -46,7 +46,7 @@
 
 ## `lgetxattr`
 
-- **编号与原型**：RV64 / LA64 `9`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `9`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   ssize_t lgetxattr(const char *path, const char *name, void *value, size_t size);
   ```
@@ -54,7 +54,7 @@
 
 ## `fgetxattr`
 
-- **编号与原型**：RV64 / LA64 `10`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `10`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   ssize_t fgetxattr(int fd, const char *name, void *value, size_t size);
   ```
@@ -62,7 +62,7 @@
 
 ## `listxattr`
 
-- **编号与原型**：RV64 / LA64 `11`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `11`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   ssize_t listxattr(const char *path, char *list, size_t size);
   ```
@@ -70,7 +70,7 @@
 
 ## `llistxattr`
 
-- **编号与原型**：RV64 / LA64 `12`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `12`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   ssize_t llistxattr(const char *path, char *list, size_t size);
   ```
@@ -78,7 +78,7 @@
 
 ## `flistxattr`
 
-- **编号与原型**：RV64 / LA64 `13`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `13`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   ssize_t flistxattr(int fd, char *list, size_t size);
   ```
@@ -86,7 +86,7 @@
 
 ## `removexattr`
 
-- **编号与原型**：RV64 / LA64 `14`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `14`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int removexattr(const char *path, const char *name);
   ```
@@ -94,7 +94,7 @@
 
 ## `lremovexattr`
 
-- **编号与原型**：RV64 / LA64 `15`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `15`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int lremovexattr(const char *path, const char *name);
   ```
@@ -102,7 +102,7 @@
 
 ## `fremovexattr`
 
-- **编号与原型**：RV64 / LA64 `16`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 365–439 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `16`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int fremovexattr(int fd, const char *name);
   ```
@@ -110,7 +110,7 @@
 
 ## `getcwd`
 
-- **编号与原型**：RV64 / LA64 `17`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 1645–1670 行与 [fs/files/path.c](../../fs/files/path.c) 第 1409–1443 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `17`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/files/path.c](../../fs/files/path.c)）
   ```c
   long getcwd(char *buf, unsigned long size);
   ```
@@ -118,7 +118,7 @@
 
 ## `dup`
 
-- **编号与原型**：RV64 / LA64 `23`（[fs/files/table.c](../../fs/files/table.c) 第 1060–1061 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `23`（[fs/files/table.c](../../fs/files/table.c)）
   ```c
   int dup(int oldfd);
   ```
@@ -126,7 +126,7 @@
 
 ## `dup3`
 
-- **编号与原型**：RV64 / LA64 `24`（[fs/files/table.c](../../fs/files/table.c) 第 1257–1276 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `24`（[fs/files/table.c](../../fs/files/table.c)）
   ```c
   int dup3(int oldfd, int newfd, int flags);
   ```
@@ -134,7 +134,7 @@
 
 ## `fcntl`
 
-- **编号与原型**：RV64 / LA64 `25`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 988–1028 行与 [fs/files/table.c](../../fs/files/table.c) 第 1315–1409 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `25`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/files/table.c](../../fs/files/table.c)）
   ```c
   int fcntl(int fd, int cmd, ... /* arg */);
   ```
@@ -147,7 +147,7 @@
 
 ## `ioctl`
 
-- **编号与原型**：RV64 / LA64 `29`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 1076–1345 行与 [fs/files/table.c](../../fs/files/table.c) 第 36–141 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `29`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/files/table.c](../../fs/files/table.c)）
   ```c
   int ioctl(int fd, unsigned long request, ... /* arg */);
   ```
@@ -155,7 +155,7 @@
 
 ## `flock`
 
-- **编号与原型**：RV64 / LA64 `32`（[fs/files/flock.c](../../fs/files/flock.c) 第 17–37 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `32`（[fs/files/flock.c](../../fs/files/flock.c)）
   ```c
   int flock(int fd, int operation);
   ```
@@ -163,7 +163,7 @@
 
 ## `mknodat`
 
-- **编号与原型**：RV64 / LA64 `33`（[fs/files/path.c](../../fs/files/path.c) 第 1304 行与 [fs/vfs.c](../../fs/vfs.c) 第 6166–6202 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `33`（[fs/files/path.c](../../fs/files/path.c)与 [fs/vfs.c](../../fs/vfs.c)）
   ```c
   int mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev);
   ```
@@ -171,7 +171,7 @@
 
 ## `mkdirat`
 
-- **编号与原型**：RV64 / LA64 `34`
+- **编号与原型**：RV64 / LA64 / AArch64 `34`
   ```c
   int mkdirat(int dirfd, const char *pathname, mode_t mode);
   ```
@@ -179,7 +179,7 @@
 
 ## `unlinkat`
 
-- **编号与原型**：RV64 / LA64 `35`（[fs/files/path.c](../../fs/files/path.c) 第 1325 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `35`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int unlinkat(int dirfd, const char *pathname, int flags);
   ```
@@ -187,7 +187,7 @@
 
 ## `symlinkat`
 
-- **编号与原型**：RV64 / LA64 `36`
+- **编号与原型**：RV64 / LA64 / AArch64 `36`
   ```c
   int symlinkat(const char *target, int newdirfd, const char *linkpath);
   ```
@@ -195,7 +195,7 @@
 
 ## `linkat`
 
-- **编号与原型**：RV64 / LA64 `37`（[fs/files/path.c](../../fs/files/path.c) 第 1461–1516 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `37`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags);
   ```
@@ -203,7 +203,7 @@
 
 ## `renameat`
 
-- **编号与原型**：RV64 / LA64 `38`（`BoarOS 旧入口`）
+- **编号与原型**：RV64 / LA64 / AArch64 `38`（`BoarOS 旧入口`）
   ```c
   int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
   ```
@@ -211,7 +211,7 @@
 
 ## `statfs`
 
-- **编号与原型**：RV64 / LA64 `43`（[include/kernel/files.h](../../include/kernel/files.h) 第 129–137 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `43`（[include/kernel/files.h](../../include/kernel/files.h)）
   ```c
   int statfs(const char *path, struct statfs *buf);
   ```
@@ -219,7 +219,7 @@
 
 ## `fstatfs`
 
-- **编号与原型**：RV64 / LA64 `44`
+- **编号与原型**：RV64 / LA64 / AArch64 `44`
   ```c
   int fstatfs(int fd, struct statfs *buf);
   ```
@@ -227,7 +227,7 @@
 
 ## `truncate`
 
-- **编号与原型**：RV64 / LA64 `45`（[fs/files/io.c](../../fs/files/io.c) 第 3168 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `45`（[fs/files/io.c](../../fs/files/io.c)）
   ```c
   int truncate(const char *path, off_t length);
   ```
@@ -235,7 +235,7 @@
 
 ## `ftruncate`
 
-- **编号与原型**：RV64 / LA64 `46`
+- **编号与原型**：RV64 / LA64 / AArch64 `46`
   ```c
   int ftruncate(int fd, off_t length);
   ```
@@ -243,7 +243,7 @@
 
 ## `fallocate`
 
-- **编号与原型**：RV64 / LA64 `47`（[fs/open_file.c](../../fs/open_file.c) 第 68–99 行、[fs/vfs.c](../../fs/vfs.c) 第 5599–5691 行、[fs/ext4_backend.c](../../fs/ext4_backend.c) 第 4033–4042、4365–4368 行、[third_party/lwext4/src/ext4.c](../../third_party/lwext4/src/ext4.c) 第 5144–5240 行与 [fs/tmpfs.c](../../fs/tmpfs.c) 第 728–783 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `47`（[fs/open_file.c](../../fs/open_file.c)、[fs/vfs.c](../../fs/vfs.c)、[fs/ext4_backend.c](../../fs/ext4_backend.c)、[third_party/lwext4/src/ext4.c](../../third_party/lwext4/src/ext4.c)与 [fs/tmpfs.c](../../fs/tmpfs.c)）
   ```c
   int fallocate(int fd, int mode, off_t offset, off_t len);
   /* 原始陷入示例 */
@@ -262,7 +262,7 @@
 
 ## `faccessat`
 
-- **编号与原型**：RV64 / LA64 `48`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 925 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `48`（[kernel/syscall/file.c](../../kernel/syscall/file.c)）
   ```c
   int faccessat(int dirfd, const char *pathname, int mode);
   ```
@@ -270,7 +270,7 @@
 
 ## `chdir`
 
-- **编号与原型**：RV64 / LA64 `49`
+- **编号与原型**：RV64 / LA64 / AArch64 `49`
   ```c
   int chdir(const char *path);
   ```
@@ -278,7 +278,7 @@
 
 ## `fchdir`
 
-- **编号与原型**：RV64 / LA64 `50`
+- **编号与原型**：RV64 / LA64 / AArch64 `50`
   ```c
   int fchdir(int fd);
   ```
@@ -286,7 +286,7 @@
 
 ## `chroot`
 
-- **编号与原型**：RV64 / LA64 `51`
+- **编号与原型**：RV64 / LA64 / AArch64 `51`
   ```c
   int chroot(const char *path);
   ```
@@ -294,7 +294,7 @@
 
 ## `fchmod`
 
-- **编号与原型**：RV64 / LA64 `52`
+- **编号与原型**：RV64 / LA64 / AArch64 `52`
   ```c
   int fchmod(int fd, mode_t mode);
   ```
@@ -302,7 +302,7 @@
 
 ## `fchmodat`
 
-- **编号与原型**：RV64 / LA64 `53`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 94 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `53`（[kernel/syscall/file.c](../../kernel/syscall/file.c)）
   ```c
   int fchmodat(int dirfd, const char *pathname, mode_t mode);
   ```
@@ -310,7 +310,7 @@
 
 ## `fchownat`
 
-- **编号与原型**：RV64 / LA64 `54`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 227–264 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `54`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags);
   ```
@@ -318,7 +318,7 @@
 
 ## `fchown`
 
-- **编号与原型**：RV64 / LA64 `55`
+- **编号与原型**：RV64 / LA64 / AArch64 `55`
   ```c
   int fchown(int fd, uid_t owner, gid_t group);
   ```
@@ -326,7 +326,7 @@
 
 ## `openat`
 
-- **编号与原型**：RV64 / LA64 `56`（[fs/files/path.c](../../fs/files/path.c) 第 27–100、405–546 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `56`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int openat(int dirfd, const char *pathname, int flags, ... /* mode_t mode */);
   ```
@@ -335,7 +335,7 @@
 
 ## `close`
 
-- **编号与原型**：RV64 / LA64 `57`（[fs/files/table.c](../../fs/files/table.c) 第 1436–1440 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `57`（[fs/files/table.c](../../fs/files/table.c)）
   ```c
   int close(int fd);
   ```
@@ -343,7 +343,7 @@
 
 ## `pipe2`
 
-- **编号与原型**：RV64 / LA64 `59`（[fs/files/table.c](../../fs/files/table.c) 第 1133 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `59`（[fs/files/table.c](../../fs/files/table.c)）
   ```c
   int pipe2(int pipefd[2], int flags);
   ```
@@ -351,7 +351,7 @@
 
 ## `getdents64`
 
-- **编号与原型**：RV64 / LA64 `61`
+- **编号与原型**：RV64 / LA64 / AArch64 `61`
   ```c
   ssize_t getdents64(int fd, void *dirp, size_t count);
   /* 原始陷入示例 */
@@ -361,7 +361,7 @@
 
 ## `lseek`
 
-- **编号与原型**：RV64 / LA64 `62`（快路径，[fs/files/io.c](../../fs/files/io.c) 第 2984–3168 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `62`（快路径，[fs/files/io.c](../../fs/files/io.c)）
   ```c
   off_t lseek(int fd, off_t offset, int whence);
   ```
@@ -369,7 +369,7 @@
 
 ## `read`
 
-- **编号与原型**：RV64 / LA64 `63`（快路径）
+- **编号与原型**：RV64 / LA64 / AArch64 `63`（快路径）
   ```c
   ssize_t read(int fd, void *buf, size_t count);
   ```
@@ -377,7 +377,7 @@
 
 ## `write`
 
-- **编号与原型**：RV64 / LA64 `64`（快路径）
+- **编号与原型**：RV64 / LA64 / AArch64 `64`（快路径）
   ```c
   ssize_t write(int fd, const void *buf, size_t count);
   ```
@@ -385,7 +385,7 @@
 
 ## `readv`
 
-- **编号与原型**：RV64 / LA64 `65`
+- **编号与原型**：RV64 / LA64 / AArch64 `65`
   ```c
   ssize_t readv(int fd, const struct iovec *iov, int iovcnt);
   ```
@@ -393,7 +393,7 @@
 
 ## `writev`
 
-- **编号与原型**：RV64 / LA64 `66`
+- **编号与原型**：RV64 / LA64 / AArch64 `66`
   ```c
   ssize_t writev(int fd, const struct iovec *iov, int iovcnt);
   ```
@@ -401,7 +401,7 @@
 
 ## `pread64`
 
-- **编号与原型**：RV64 / LA64 `67`
+- **编号与原型**：RV64 / LA64 / AArch64 `67`
   ```c
   ssize_t pread64(int fd, void *buf, size_t count, off_t offset);
   ```
@@ -409,7 +409,7 @@
 
 ## `pwrite64`
 
-- **编号与原型**：RV64 / LA64 `68`
+- **编号与原型**：RV64 / LA64 / AArch64 `68`
   ```c
   ssize_t pwrite64(int fd, const void *buf, size_t count, off_t offset);
   ```
@@ -417,7 +417,7 @@
 
 ## `preadv`
 
-- **编号与原型**：RV64 / LA64 `69`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 599–640 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `69`（[kernel/syscall/file.c](../../kernel/syscall/file.c)）
   ```c
   ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset);
   ```
@@ -425,7 +425,7 @@
 
 ## `pwritev`
 
-- **编号与原型**：RV64 / LA64 `70`
+- **编号与原型**：RV64 / LA64 / AArch64 `70`
   ```c
   ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset);
   ```
@@ -433,7 +433,7 @@
 
 ## `sendfile`
 
-- **编号与原型**：RV64 / LA64 `71`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 330–590 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `71`（[fs/files/transfer.c](../../fs/files/transfer.c)）
   ```c
   ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count);
   ```
@@ -441,7 +441,7 @@
 
 ## `vmsplice`
 
-- **编号与原型**：RV64 / LA64 `75`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 718–1204 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `75`（[fs/files/transfer.c](../../fs/files/transfer.c)）
   ```c
   ssize_t vmsplice(int fd, const struct iovec *iov, size_t nr_segs, unsigned int flags);
   ```
@@ -449,7 +449,7 @@
 
 ## `splice`
 
-- **编号与原型**：RV64 / LA64 `76`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 718–1204 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `76`（[fs/files/transfer.c](../../fs/files/transfer.c)）
   ```c
   ssize_t splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
                  size_t len, unsigned int flags);
@@ -458,7 +458,7 @@
 
 ## `tee`
 
-- **编号与原型**：RV64 / LA64 `77`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 718–1204 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `77`（[fs/files/transfer.c](../../fs/files/transfer.c)）
   ```c
   ssize_t tee(int fd_in, int fd_out, size_t len, unsigned int flags);
   ```
@@ -466,7 +466,7 @@
 
 ## `readlinkat`
 
-- **编号与原型**：RV64 / LA64 `78`（[include/kernel/files.h](../../include/kernel/files.h) 第 292–300 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `78`（[include/kernel/files.h](../../include/kernel/files.h)）
   ```c
   ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz);
   ```
@@ -474,7 +474,7 @@
 
 ## `newfstatat`
 
-- **编号与原型**：RV64 / LA64 `79`（[fs/files/path.c](../../fs/files/path.c) 第 905–1149 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `79`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags);
   ```
@@ -482,7 +482,7 @@
 
 ## `fstat`
 
-- **编号与原型**：RV64 / LA64 `80`
+- **编号与原型**：RV64 / LA64 / AArch64 `80`
   ```c
   int fstat(int fd, struct stat *statbuf);
   ```
@@ -490,7 +490,7 @@
 
 ## `sync`
 
-- **编号与原型**：RV64 / LA64 `81`
+- **编号与原型**：RV64 / LA64 / AArch64 `81`
   ```c
   void sync(void);
   ```
@@ -498,7 +498,7 @@
 
 ## `fsync`
 
-- **编号与原型**：RV64 / LA64 `82`
+- **编号与原型**：RV64 / LA64 / AArch64 `82`
   ```c
   int fsync(int fd);
   ```
@@ -506,7 +506,7 @@
 
 ## `fdatasync`
 
-- **编号与原型**：RV64 / LA64 `83`
+- **编号与原型**：RV64 / LA64 / AArch64 `83`
   ```c
   int fdatasync(int fd);
   ```
@@ -514,7 +514,7 @@
 
 ## `sync_file_range`
 
-- **编号与原型**：RV64 / LA64 `84`（[fs/files/io.c](../../fs/files/io.c) 第 480–511 行与 [fs/vfs.c](../../fs/vfs.c) 第 7479–7503 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `84`（[fs/files/io.c](../../fs/files/io.c)与 [fs/vfs.c](../../fs/vfs.c)）
   ```c
   int sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int flags);
   ```
@@ -522,7 +522,7 @@
 
 ## `utimensat`
 
-- **编号与原型**：RV64 / LA64 `88`
+- **编号与原型**：RV64 / LA64 / AArch64 `88`
   ```c
   int utimensat(int dirfd, const char *pathname,
                 const struct timespec times[2], int flags);
@@ -531,7 +531,7 @@
 
 ## `umask`
 
-- **编号与原型**：RV64 / LA64 `166`
+- **编号与原型**：RV64 / LA64 / AArch64 `166`
   ```c
   mode_t umask(mode_t mask);
   ```
@@ -539,7 +539,7 @@
 
 ## `readahead`
 
-- **编号与原型**：RV64 / LA64 `213`（[fs/open_file.c](../../fs/open_file.c) 第 216–266 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `213`（[fs/open_file.c](../../fs/open_file.c)）
   ```c
   ssize_t readahead(int fd, off_t offset, size_t count);
   ```
@@ -547,7 +547,7 @@
 
 ## `fadvise64`
 
-- **编号与原型**：RV64 / LA64 `223`（[fs/open_file.c](../../fs/open_file.c) 第 216–266 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `223`（[fs/open_file.c](../../fs/open_file.c)）
   ```c
   int posix_fadvise(int fd, off_t offset, off_t len, int advice);
   ```
@@ -555,7 +555,7 @@
 
 ## `name_to_handle_at`
 
-- **编号与原型**：RV64 / LA64 `264`（[fs/files/path.c](../../fs/files/path.c) 第 548–697 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `264`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int name_to_handle_at(int dirfd, const char *pathname,
                         struct file_handle *handle, int *mount_id, int flags);
@@ -564,7 +564,7 @@
 
 ## `open_by_handle_at`
 
-- **编号与原型**：RV64 / LA64 `265`（[fs/files/path.c](../../fs/files/path.c) 第 548–697 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `265`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int open_by_handle_at(int mount_fd, struct file_handle *handle, int flags);
   ```
@@ -572,7 +572,7 @@
 
 ## `syncfs`
 
-- **编号与原型**：RV64 / LA64 `267`
+- **编号与原型**：RV64 / LA64 / AArch64 `267`
   ```c
   int syncfs(int fd);
   ```
@@ -580,7 +580,7 @@
 
 ## `renameat2`
 
-- **编号与原型**：RV64 / LA64 `276`（[fs/files/path.c](../../fs/files/path.c) 第 1522–1559 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `276`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int renameat2(int olddirfd, const char *oldpath,
                 int newdirfd, const char *newpath, unsigned int flags);
@@ -589,7 +589,7 @@
 
 ## `memfd_create`
 
-- **编号与原型**：RV64 / LA64 `279`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 24–47 行与 [fs/tmpfs.c](../../fs/tmpfs.c) 第 1037–1082 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `279`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/tmpfs.c](../../fs/tmpfs.c)）
   ```c
   int memfd_create(const char *name, unsigned int flags);
   ```
@@ -597,16 +597,16 @@
 
 ## `copy_file_range`
 
-- **编号与原型**：RV64 / LA64 `285`（[fs/files/transfer.c](../../fs/files/transfer.c) 第 592–716 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `285`（[fs/files/transfer.c](../../fs/files/transfer.c)）
   ```c
   ssize_t copy_file_range(int fd_in, off_t *off_in,
                           int fd_out, off_t *off_out, size_t len, unsigned int flags);
   ```
-- **支持范围**：`flags` 须为 `0`；仅限同一文件系统/实例的常规文件间拷贝（跨实例返 `-EXDEV`，同文件重迭区间返 `-EINVAL`，禁 `O_APPEND` 输出）。
+- **支持范围**：`flags` 须为 `0`；仅限同一文件系统/实例的常规文件间拷贝（跨实例返 `-EXDEV`，同文件重叠区间返 `-EINVAL`，禁 `O_APPEND` 输出）。
 
 ## `preadv2`
 
-- **编号与原型**：RV64 / LA64 `286`（[fs/files/io.c](../../fs/files/io.c) 第 1457–1542、3595–3606 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `286`（[fs/files/io.c](../../fs/files/io.c)）
   ```c
   ssize_t preadv2(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags);
   ```
@@ -614,7 +614,7 @@
 
 ## `pwritev2`
 
-- **编号与原型**：RV64 / LA64 `287`（[fs/files/io.c](../../fs/files/io.c) 第 2397–2412、3595–3606 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `287`（[fs/files/io.c](../../fs/files/io.c)）
   ```c
   ssize_t pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t offset, int flags);
   ```
@@ -622,7 +622,7 @@
 
 ## `statx`
 
-- **编号与原型**：RV64 / LA64 `291`（[fs/files/path.c](../../fs/files/path.c) 第 905–1149 行与 [fs/vfs.c](../../fs/vfs.c) 第 5136 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `291`（[fs/files/path.c](../../fs/files/path.c)与 [fs/vfs.c](../../fs/vfs.c)）
   ```c
   int statx(int dirfd, const char *pathname, int flags,
             unsigned int mask, struct statx *statxbuf);
@@ -631,7 +631,7 @@
 
 ## `close_range`
 
-- **编号与原型**：RV64 / LA64 `436`（[kernel/sched/process.c](../../kernel/sched/process.c) 第 2372–2391 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `436`（[kernel/sched/process.c](../../kernel/sched/process.c)）
   ```c
   int close_range(unsigned int first, unsigned int last, unsigned int flags);
   ```
@@ -639,7 +639,7 @@
 
 ## `openat2`
 
-- **编号与原型**：RV64 / LA64 `437`（[kernel/syscall/file.c](../../kernel/syscall/file.c) 第 135–147 行与 [fs/files/path.c](../../fs/files/path.c) 第 48–100 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `437`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/files/path.c](../../fs/files/path.c)）
   ```c
   /* 标准 C 库通常无直接封装，需通过 syscall(2) 调用 */
   struct open_how how = { .flags = O_RDONLY | O_CLOEXEC, .mode = 0, .resolve = RESOLVE_BENEATH };
@@ -649,7 +649,7 @@
 
 ## `faccessat2`
 
-- **编号与原型**：RV64 / LA64 `439`（[fs/files/path.c](../../fs/files/path.c) 第 1154–1223 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `439`（[fs/files/path.c](../../fs/files/path.c)）
   ```c
   int faccessat2(int dirfd, const char *pathname, int mode, int flags);
   ```
@@ -657,7 +657,7 @@
 
 ## `cachestat`
 
-- **编号与原型**：RV64 / LA64 `451`（[fs/files/io.c](../../fs/files/io.c) 第 1601–1636 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `451`（[fs/files/io.c](../../fs/files/io.c)）
   ```c
   /* 标准 C 库通常无直接封装，需通过 syscall(2) 调用 */
   struct cachestat_range range = { .off = 0, .len = 4096 };
@@ -668,7 +668,7 @@
 
 ## `fchmodat2`
 
-- **编号与原型**：RV64 / LA64 `452`（[fs/files/metadata.c](../../fs/files/metadata.c) 第 134–207 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `452`（[fs/files/metadata.c](../../fs/files/metadata.c)）
   ```c
   int fchmodat2(int dirfd, const char *pathname, mode_t mode, int flags);
   ```

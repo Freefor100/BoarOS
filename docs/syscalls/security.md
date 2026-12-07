@@ -8,7 +8,7 @@
 
 ## `capget`
 
-- **编号与原型**：RV64 / LA64 `90`（[kernel/syscall/capability.c](../../kernel/syscall/capability.c) 与 [include/kernel/credentials.h](../../include/kernel/credentials.h)）
+- **编号与原型**：RV64 / LA64 / AArch64 `90`（[kernel/syscall/capability.c](../../kernel/syscall/capability.c) 与 [include/kernel/credentials.h](../../include/kernel/credentials.h)）
   ```c
   long ret = syscall(SYS_capget, &header, data);
   ```
@@ -16,7 +16,7 @@
 
 ## `capset`
 
-- **编号与原型**：RV64 / LA64 `91`（[kernel/syscall/capability.c](../../kernel/syscall/capability.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `91`（[kernel/syscall/capability.c](../../kernel/syscall/capability.c)）
   ```c
   long ret = syscall(SYS_capset, &header, data);
   ```
@@ -24,7 +24,7 @@
 
 ## `syslog`
 
-- **编号与原型**：RV64 / LA64 `116`（[kernel/syscall/log.c](../../kernel/syscall/log.c) 与 [kernel/log.c](../../kernel/log.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `116`（[kernel/syscall/log.c](../../kernel/syscall/log.c) 与 [kernel/log.c](../../kernel/log.c)）
   ```c
   /* 原始陷入调用（区别于 C 库 syslog(3) 日志客户端，glibc 对应封装名为 klogctl） */
   long n = syscall(SYS_syslog, 3 /* SYSLOG_ACTION_READ_ALL */, buf, (int)sizeof(buf));
@@ -33,7 +33,7 @@
 
 ## `setregid`
 
-- **编号与原型**：RV64 / LA64 `143`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `143`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setregid(gid_t rgid, gid_t egid);
   ```
@@ -41,7 +41,7 @@
 
 ## `setgid`
 
-- **编号与原型**：RV64 / LA64 `144`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `144`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setgid(gid_t gid);
   ```
@@ -49,7 +49,7 @@
 
 ## `setreuid`
 
-- **编号与原型**：RV64 / LA64 `145`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `145`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setreuid(uid_t ruid, uid_t euid);
   ```
@@ -57,7 +57,7 @@
 
 ## `setuid`
 
-- **编号与原型**：RV64 / LA64 `146`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `146`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setuid(uid_t uid);
   ```
@@ -65,7 +65,7 @@
 
 ## `setresuid`
 
-- **编号与原型**：RV64 / LA64 `147`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `147`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setresuid(uid_t ruid, uid_t euid, uid_t suid);
   ```
@@ -73,7 +73,7 @@
 
 ## `getresuid`
 
-- **编号与原型**：RV64 / LA64 `148`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `148`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid);
   ```
@@ -81,7 +81,7 @@
 
 ## `setresgid`
 
-- **编号与原型**：RV64 / LA64 `149`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `149`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setresgid(gid_t rgid, gid_t egid, gid_t sgid);
   ```
@@ -89,7 +89,7 @@
 
 ## `getresgid`
 
-- **编号与原型**：RV64 / LA64 `150`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `150`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid);
   ```
@@ -97,7 +97,7 @@
 
 ## `setfsuid`
 
-- **编号与原型**：RV64 / LA64 `151`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `151`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setfsuid(uid_t fsuid);
   ```
@@ -105,7 +105,7 @@
 
 ## `setfsgid`
 
-- **编号与原型**：RV64 / LA64 `152`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `152`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setfsgid(gid_t fsgid);
   ```
@@ -113,7 +113,7 @@
 
 ## `getgroups`
 
-- **编号与原型**：RV64 / LA64 `158`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `158`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int getgroups(int size, gid_t list[]);
   ```
@@ -121,7 +121,7 @@
 
 ## `setgroups`
 
-- **编号与原型**：RV64 / LA64 `159`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `159`（[kernel/syscall/credentials.c](../../kernel/syscall/credentials.c)）
   ```c
   int setgroups(size_t size, const gid_t *list);
   ```
@@ -129,7 +129,7 @@
 
 ## `uname`
 
-- **编号与原型**：RV64 / LA64 `160`（[kernel/syscall/uts.c](../../kernel/syscall/uts.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `160`（[kernel/syscall/uts.c](../../kernel/syscall/uts.c)）
   ```c
   int uname(struct utsname *buf);
   ```
@@ -137,7 +137,7 @@
 
 ## `sethostname`
 
-- **编号与原型**：RV64 / LA64 `161`（[kernel/syscall/uts.c](../../kernel/syscall/uts.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `161`（[kernel/syscall/uts.c](../../kernel/syscall/uts.c)）
   ```c
   int sethostname(const char *name, size_t len);
   ```
@@ -145,7 +145,7 @@
 
 ## `setdomainname`
 
-- **编号与原型**：RV64 / LA64 `162`（[kernel/syscall/uts.c](../../kernel/syscall/uts.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `162`（[kernel/syscall/uts.c](../../kernel/syscall/uts.c)）
   ```c
   int setdomainname(const char *name, size_t len);
   ```
@@ -153,7 +153,7 @@
 
 ## `getuid`
 
-- **编号与原型**：RV64 / LA64 `174`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 954–982 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `174`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   uid_t getuid(void);
   ```
@@ -161,7 +161,7 @@
 
 ## `geteuid`
 
-- **编号与原型**：RV64 / LA64 `175`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 954–982 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `175`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   uid_t geteuid(void);
   ```
@@ -169,7 +169,7 @@
 
 ## `getgid`
 
-- **编号与原型**：RV64 / LA64 `176`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 954–982 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `176`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   gid_t getgid(void);
   ```
@@ -177,7 +177,7 @@
 
 ## `getegid`
 
-- **编号与原型**：RV64 / LA64 `177`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 954–982 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `177`（快路径，[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   gid_t getegid(void);
   ```
@@ -185,7 +185,7 @@
 
 ## `sysinfo`
 
-- **编号与原型**：RV64 / LA64 `179`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c) 第 172–208 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `179`（[kernel/syscall/dispatch.c](../../kernel/syscall/dispatch.c)）
   ```c
   int sysinfo(struct sysinfo *info);
   ```
@@ -193,7 +193,7 @@
 
 ## `add_key`
 
-- **编号与原型**：RV64 / LA64 `217`（[kernel/syscall/keys.c](../../kernel/syscall/keys.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `217`（[kernel/syscall/keys.c](../../kernel/syscall/keys.c)）
   ```c
   long key = syscall(SYS_add_key, "user", "demo", payload, plen, KEY_SPEC_PROCESS_KEYRING);
   ```
@@ -201,7 +201,7 @@
 
 ## `request_key`
 
-- **编号与原型**：RV64 / LA64 `218`（[kernel/syscall/keys.c](../../kernel/syscall/keys.c) 第 929–939 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `218`（[kernel/syscall/keys.c](../../kernel/syscall/keys.c)）
   ```c
   long key = syscall(SYS_request_key, "user", "demo", NULL, KEY_SPEC_PROCESS_KEYRING);
   ```
@@ -209,7 +209,7 @@
 
 ## `keyctl`
 
-- **编号与原型**：RV64 / LA64 `219`（[kernel/syscall/keys.c](../../kernel/syscall/keys.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `219`（[kernel/syscall/keys.c](../../kernel/syscall/keys.c)）
   ```c
   long ret = syscall(SYS_keyctl, KEYCTL_READ, key_id, buf, sizeof(buf));
   ```
@@ -219,7 +219,7 @@
 
 ## `seccomp`
 
-- **编号与原型**：RV64 / LA64 `277`（[kernel/seccomp.c](../../kernel/seccomp.c) 与 [kernel/seccomp_notify.c](../../kernel/seccomp_notify.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `277`（[kernel/seccomp.c](../../kernel/seccomp.c) 与 [kernel/seccomp_notify.c](../../kernel/seccomp_notify.c)）
   ```c
   /* 无标准 C 库包装，直接经 syscall(2) 提交 */
   long ret = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0U, &prog);
@@ -231,7 +231,7 @@
 
 ## `getrandom`
 
-- **编号与原型**：RV64 / LA64 `278`（[kernel/syscall/random.c](../../kernel/syscall/random.c) 与 [kernel/random.c](../../kernel/random.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `278`（[kernel/syscall/random.c](../../kernel/syscall/random.c) 与 [kernel/random.c](../../kernel/random.c)）
   ```c
   ssize_t getrandom(void *buf, size_t buflen, unsigned int flags);
   ```
@@ -239,7 +239,7 @@
 
 ## `bpf`
 
-- **编号与原型**：RV64 / LA64 `280`（[kernel/bpf/syscall.c](../../kernel/bpf/syscall.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `280`（[kernel/bpf/syscall.c](../../kernel/bpf/syscall.c)）
   ```c
   /* 无标准 C 库包装，直接经 syscall(2) 提交 union bpf_attr */
   long fd = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));

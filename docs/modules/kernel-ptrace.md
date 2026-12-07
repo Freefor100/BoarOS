@@ -2,7 +2,7 @@
 
 进程跟踪（Process Trace，`ptrace`）是调试器（如 GDB）与系统调用追踪工具（如 `strace`）赖以工作的内核基础设施。它允许一个“跟踪者”（Tracer）线程附加到另一个“被跟踪者”（Tracee）线程上，在其进入系统调用、收到信号、派生子进程或替换映像等关键节点将其暂停，读取或改写其寄存器与内存，并决定如何恢复执行。
 
-BoarOS 在 RV64 与 LA64 上实现了 Linux `ptrace(117)` 系统调用，完整支持附加/接管、系统调用拦截、事件跟踪、寄存器集与远端内存读写以及安全计算模式（Secure Computing Mode，seccomp）协同。
+BoarOS 在 **RV64、LA64 与 AArch64** 三个架构上实现了 Linux `ptrace(117)` 系统调用，完整支持附加/接管、系统调用拦截、事件跟踪、寄存器集与远端内存读写、安全计算模式（Secure Computing Mode，seccomp）协同，以及 AArch64 上的硬件指令单步、执行断点与数据观察点。
 
 ---
 
@@ -13,6 +13,7 @@ BoarOS 在 RV64 与 LA64 上实现了 Linux `ptrace(117)` 系统调用，完整�
 | `kernel/sched/ptrace.c`、`kernel/sched/ptrace_internal.h`、`include/kernel/ptrace.h` | 跟踪关系链表、状态机（`RUNNING` / `PARKING` / `STOPPED` / `LISTENING` / `FINAL`）、附加权限校验、停止/恢复协调、`wait` 事件筛选及退出清理 |
 | `arch/riscv/ptrace.c`、`arch/riscv/vector.c` | RV64 整数（`NT_PRSTATUS`）、浮点（`NT_PRFPREG`）与向量（`NT_RISCV_VECTOR`）寄存器集编解码，以及系统调用信息提取 |
 | `arch/loongarch/ptrace.c` | LA64 整数（含原始 `a0`、`ERA`、`BADV`）、基础浮点寄存器集编解码，以及 `PEEKUSER`/`POKEUSER` 索引访问 |
+| `arch/aarch64/ptrace.c`、`arch/aarch64/hwdebug.c` | AArch64 通用/浮点/SIMD 及 14 项扩展寄存器集（`NT_ARM_*`）、MTE 标签读写、硬件指令单步与断点/观察点 |
 | `kernel/syscall/process.c` | `ptrace(117)` 系统调用入口分派 |
 
 ---
@@ -121,8 +122,9 @@ sequenceDiagram
 | **RV64** | `NT_RISCV_VECTOR`（`0x900`） | 动态长度：5 字控制头（`vstart`/`vl`/`vtype`/`vcsr`/`vlenb`）+ 向量寄存器体 | 由 `riscv_vector_ptrace()` 校验 CSR 合法性并读写 |
 | **LA64** | `NT_PRSTATUS`（1） | `45 × 8 = 360` 字节：32 个通用寄存器 + `orig_a0` + `ERA` + `BADV` + 10 字保留区 | 支持单独修改槽 32（`orig_a0`）以改写系统调用首参 |
 | **LA64** | `NT_PRFPREG`（2） | `34 × 8 = 272` 字节：32 个基础浮点低 64 位 + `fcc` + `fcsr` | 写入仅更新低 64 位，完整保留 LSX/LASX 向量寄存器高位 |
+| **AArch64** | `NT_PRSTATUS` / `NT_PRFPREG` 及 14 项 `NT_ARM_*` | 通用/浮点/SIMD、`TLS`、`FPMR`、`HW_BREAK`/`HW_WATCH`、`SVE`/`SSVE`/`ZA`/`ZT`、`TAGGED_ADDR_CTRL`、`GCS`、`PAC_*` | 另支持 `PTRACE_SINGLESTEP`、`PTRACE_PEEKMTETAGS`/`POKEMTETAGS`（详见[AArch64 扩展手册](aarch64-extensions.md)） |
 
-对于传统的单字访问接口 `PEEKUSER`/`POKEUSER`，LA64 支持原生索引 `0`～`34`（对应通用寄存器、`orig_a0`、`ERA`、`BADV`），RV64 按 Linux 约定返回 `-EIO`。
+对于传统的单字访问接口 `PEEKUSER`/`POKEUSER`，LA64 支持原生索引 `0`～`34`（对应通用寄存器、`orig_a0`、`ERA`、`BADV`），RV64 与 AArch64 按 Linux 约定返回 `-EIO`。
 
 ### 4.2 目标地址空间读写（`PEEKTEXT`/`POKETEXT`/`PEEKDATA`/`POKEDATA`）
 
@@ -141,6 +143,6 @@ sequenceDiagram
   ```
   其中 `ptrace_tools` 使用静态 musl 构建的上游 `strace` 7.3，验证 `-f` 多线程跟踪、`fork`/`vfork`、非组长 `exec`、信号记录与运行时 `attach`；构建脚本为 `tools/build-strace.py --arch riscv` 或 `--arch loongarch`（来源说明见[第三方组件](../third-party.md)）。
 - **系统调用入口改号与 `restart_syscall` 交互验证**：
-  `tests/workloads/seccomp/ptrace_restart.c`（由 `tests/userland/seccomp.py` 在 RV64/LA64 上运行）验证在 `nanosleep`/`FUTEX_WAIT` 停止后改写调用号、改写高位非零非法号与不改号三种对照下的恢复语义。
+  `tests/workloads/seccomp/trace.c`（由 `tests/userland/seccomp.py` 在 RV64/LA64 上运行）验证在 `nanosleep`/`FUTEX_WAIT` 停止后改写调用号、改写高位非零非法号与不改号三种对照下的恢复语义；AArch64 硬件单步与断点验证见 `make test-aarch64-single-step` 与 `make test-aarch64-hwdebug`。
 
 </details>

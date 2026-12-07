@@ -2,7 +2,7 @@
 
 在 Linux 网络管理体系中，`iproute2` 工具集（如 `ip link`、`ip addr`、`ip route`）并不直接读取内核数据结构，而是通过一种面向数据报的内核-用户态通信套接字——**Netlink**（地址族 `AF_NETLINK`，协议 `NETLINK_ROUTE`，简称 `rtnetlink`）——收发采用 4 字节对齐的**类型-长度-值（Type-Length-Value，TLV）**消息来查询网络接口、IP 地址与路由表。
 
-BoarOS 通过 `NETLINK_ROUTE` 向 `iproute2` 提供接口、地址和路由查询，也支持创建和管理虚拟以太网接口对（Virtual Ethernet Pair，veth）、配置互联网协议第四版（Internet Protocol version 4，IPv4）地址和主路由表。套接字在创建时取得其网络命名空间。进程随后进入另一个网络命名空间时，已经打开的套接字仍访问原来的网络。查询在协议保护内取得状态快照，随后在保护外编码回复。 [多核网络协议栈与套接字](modules/kernel-network.md)
+BoarOS 通过 `NETLINK_ROUTE` 向 `iproute2` 提供接口、地址和路由查询，也支持创建和管理虚拟以太网接口对（Virtual Ethernet Pair，veth）、配置互联网协议第四版（Internet Protocol version 4，IPv4）地址和主路由表。套接字在创建时取得其网络命名空间。进程随后进入另一个网络命名空间时，已经打开的套接字仍访问原来的网络。查询在协议保护内取得状态快照，随后在保护外编码回复。 [多核网络协议栈与套接字](kernel-network.md)
 
 ---
 
@@ -40,7 +40,7 @@ sequenceDiagram
 
 ## 二、套接字语义、绑定与消息复用
 
-`AF_NETLINK` / `NETLINK_ROUTE` 支持 `SOCK_RAW` 与 `SOCK_DGRAM` 两种类型，完全复用内核套接字子系统既有的有界消息队列、`poll`/`epoll`、`recvmsg`、`MSG_PEEK`、`MSG_TRUNC` 与打开文件描述生命周期，并与 POSIX 消息队列异步通知（`mq_notify(SIGEV_THREAD)`）的 32 字节通知凭证（`NETLINK_COOKIE_SIZE = 32`）无缝共存（见[POSIX 消息队列模块](modules/posix-mqueue.md)）。
+`AF_NETLINK` / `NETLINK_ROUTE` 支持 `SOCK_RAW` 与 `SOCK_DGRAM` 两种类型，完全复用内核套接字子系统既有的有界消息队列、`poll`/`epoll`、`recvmsg`、`MSG_PEEK`、`MSG_TRUNC` 与打开文件描述生命周期，并与 POSIX 消息队列异步通知（`mq_notify(SIGEV_THREAD)`）的 32 字节通知凭证（`NETLINK_COOKIE_SIZE = 32`）无缝共存（见[POSIX 消息队列模块](posix-mqueue.md)）。
 
 - **端口绑定（`netlink_bind`）**。同一网络命名空间内，显式绑定的非零端口标识须唯一，冲突返回 `EADDRINUSE`。显式指定 `0` 或在未绑定时发送会触发自动绑定，先尝试当前线程组标识（Thread Group ID，TGID），冲突时从 `0x80000000` 起顺序分配。
 - **通信方向限制**：所有内核回复的源地址端口均为 `0`（代表内核），消息头 `nlmsg_pid` 填入接收套接字的本地端口 ID。用户态发送时若指定目标地址，地址族必须为 `AF_NETLINK`（否则 `-EINVAL`），且目标端口与组播组掩码必须为 `0`（不支持用户态互发单播或 Netlink 组播，违者返回 `-EPERM`）；附带控制消息或凭据辅助数据返回 `-EINVAL`。
@@ -101,7 +101,7 @@ sequenceDiagram
 - **宿主全链路测试（4 KiB 与 16 KiB 页配置）**：
   - `sh tests/host/rtnetlink.sh`（覆盖 FD/OFD/套接字/堆所有权、绑定冲突、三类 Dump、序列号、`MULTI`/`DONE`、点查询与选择器拒绝、ACK/错误回显、截断、接收配额与混合 MQ 关闭）
   - `FILE_IO_HOST_SHIFTS='12 14' sh tests/host/netlink-notify.sh`
-- **双架构客机与真实 `iproute2` 验证**：
+- **客机与真实 `iproute2` 验证**：
   - `tests/userland/rtnetlink.py` 可载入静态 `iproute2`。消费者用原版 `ip` 创建接口对，把一端移动到子进程的网络命名空间，配置地址和路由。两个命名空间绑定相同端口，分别以传输控制协议（Transmission Control Protocol，TCP）和用户数据报协议（User Datagram Protocol，UDP）完成通信，再检查删除一端会撤销配对接口。
 
 </details>

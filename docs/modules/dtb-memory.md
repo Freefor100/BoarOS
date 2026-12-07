@@ -1,6 +1,6 @@
 # 设备树（DTB）解析与启动内存布局
 
-引导早期，硬件拓扑尚未固化，内核通过解析固件传入的**扁平设备树（Flattened Device Tree，DTB）**获取物理内存、保留区、时钟频率、处理器能力、中断控制器、串口与 VirtIO 外设信息，并据此构建精确的启动期物理内存布局。本模块坚持**纯只读、无硬件副作用、失败不污染输出**的设计原则，为后续 [物理页分配器](physical-pages.md)、[RISC-V 启动](riscv-boot.md)、[RISC-V 多核启动](riscv-smp.md) 与 [VirtIO 块设备](riscv-virtio-block.md) 提供可信快照。
+引导早期，硬件拓扑尚未固化，内核通过解析固件传入的**扁平设备树（Flattened Device Tree，DTB）**获取物理内存、保留区、时钟频率、处理器能力、中断控制器、串口与 VirtIO 外设信息，并据此构建精确的启动期物理内存布局。本模块坚持**纯只读、无硬件副作用、失败不污染输出**的设计原则，为后续 [物理页分配器](physical-pages.md)、[RISC-V 启动](riscv-boot.md)、[RISC-V 多核启动](riscv-smp.md) 与 [VirtIO 块设备](virtio-block.md) 提供可信快照。
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
 - **非连续物理内存（RAM）**：遍历根节点直属 `memory` / `memory@*` 节点（要求 `device_type = "memory"`），记录所有非空 `reg` 区间至 `memories[]`（最多 `DTB_MAX_MEMORY_RANGES = 16` 段），同时在兼容字段 `memory` 中保留首段。RISC-V 引导目前使用首段 RAM，而 LoongArch 平台会处理全部非连续内存段而不将平台 MMIO 空洞误作 RAM。
 - **平台时基与随机混种材料**：
   - 精确匹配根节点直属 `/cpus/timebase-frequency`（存在时必须为单个非零 32 位 cell；缺失时输出 `0`，由 RISC-V 定时器启动阶段按平台缺失报错）；其他节点中的同名属性不会冒充；
-  - 若存在 `/chosen/rng-seed`（长度至少 32 字节），拷贝前 `DTB_RNG_SEED_SIZE`（32）字节供内核启动期混入随机数池，混入后立即擦除临时快照；缺少该属性不影响解析成功（`rng_seed_size = 0`），可信熵初始化详见 [VirtIO RNG 与随机初始化](riscv-virtio-rng.md)。
+  - 若存在 `/chosen/rng-seed`（长度至少 32 字节），拷贝前 `DTB_RNG_SEED_SIZE`（32）字节供内核启动期混入随机数池，混入后立即擦除临时快照；缺少该属性不影响解析成功（`rng_seed_size = 0`），可信熵初始化详见 [VirtIO RNG 与随机初始化](virtio-rng.md)。
 - **静态保留区**：合并 FDT 头部指向的 Memory Reservation Block 与 `/reserved-memory` 子节点中的静态 `reg` 区间，两者合计最多 `DTB_MAX_RESERVED_RANGES = 16` 项。`/reserved-memory` 必须使用与根节点一致的 `#address-cells`/`#size-cells` 且携带空 `ranges`；动态 `size` 分配形式及相关节点的 `status` 属性明确返回 `DTB_STATUS_UNSUPPORTED`。
 - **VirtIO MMIO 传输层发现**：深度遍历全树（最多 16 层），筛选 `compatible` 字符串列表包含 `"virtio,mmio"` 且自身与所有祖先 `status` 均可用（缺失、`"okay"` 或 `"ok"`）的节点。沿每层父总线的 `ranges` 属性逐级将子总线地址翻译至根物理地址，按物理地址升序写入 `virtio_mmio[]`（最多 16 项），拒绝空范围、溢出、无法翻译或区间重叠。发现阶段不访问任何设备 MMIO 寄存器。
 

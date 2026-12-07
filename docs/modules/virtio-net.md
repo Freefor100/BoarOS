@@ -1,6 +1,6 @@
 # VirtIO 网卡与以太网数据路径
 
-BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/net.c`）与以太网协议适配层（`net/ethernet.c`）组成。下层依托[共用 VirtIO 框架](virtio-framework.md)在 RISC-V MMIO 与 LoongArch PCI 上实现统一硬件抽象，提供**接收缓冲区零拷贝借用**、**发送间接描述符零拷贝散列-聚集**、**发送合批通知**与**类 NAPI 中断抑制轮询**；上层则通过独立的可汇合内核工作线程将以太网帧接入多核 `lwIP` 协议栈（见[多核网络协议栈与套接字](kernel-network.md)）。
+BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/net.c`）与以太网协议适配层（`net/ethernet.c`）组成。下层依托[共用 VirtIO 框架](virtio-framework.md)在 RISC-V MMIO、LoongArch PCI 与 AArch64 MMIO/PCI（支持 GICv3 ITS 扩展消息信号中断与 SMMUv3 DMA 隔离）上实现统一硬件抽象，提供**接收缓冲区零拷贝借用**、**发送间接描述符零拷贝散列-聚集**、**发送合批通知**与**类 NAPI 中断抑制轮询**；上层则通过独立的可汇合内核工作线程将以太网帧接入多核 `lwIP` 协议栈（见[多核网络协议栈与套接字](kernel-network.md)）。
 
 ---
 
@@ -9,7 +9,7 @@ BoarOS 的物理网络接入由共用的 VirtIO 网卡驱动（`drivers/virtio/n
 | 源码路径 | 核心职责 |
 | :--- | :--- |
 | `drivers/virtio/net.c`、`include/kernel/virtio_net.h` | VirtIO 网卡驱动核心，管理收发分裂队列、缓冲池、接收借用、间接描述符发送、合批和 5 秒发送看门狗 |
-| `arch/riscv/virtio_mmio_net.c`、`drivers/virtio/pci_net.c` | 平台薄适配层：按设备 ID `1` 发现并绑定 RISC-V MMIO/PLIC 或 LoongArch Modern PCI |
+| `arch/riscv/virtio_mmio_net.c`、`platform/aarch64_virtio.c`、`drivers/virtio/pci_net.c` | 平台薄适配层：按设备 ID `1` 发现并绑定 RISC-V/AArch64 MMIO 或 LoongArch/AArch64 Modern PCI（AArch64 启用 SMMUv3 时仅授权队列与驱动自有收发缓冲页） |
 | `net/ethernet.c`、`include/kernel/network.h` | 以太网 `netif` 注册、自定义 `pbuf` 零拷贝接收包装、UDP 预算接纳、工作线程有界轮询与无网卡定时器工作线程 |
 
 ### 队列与 DMA 缓冲池规格
@@ -76,7 +76,7 @@ flowchart TD
 为降低高吞吐下的中断风暴，网卡实现了类似 Linux NAPI（New API）的中断-轮询切换：
 - **进入轮询并补充接收描述符**。中断处理函数 `interrupt()` 确认中断并收割完成环。发现进展时，驱动请求设备暂缓中断。若在途接收描述符不超过一半且没有待处理的发送，驱动检查设备状态，用空闲缓冲区补充描述符，再唤醒工作线程。收发都有积压时，由工作线程统筹补充接收和提交发送。轮询期间的辅助收割也使用这项规则。
 - **有界工作轮次**。工作线程检查设备完成和发送超时，归还已完成的发送引用，在协议执行资格内发布发送额度、处理最多 32 个以太网帧，再处理回环、套接字队列和协议定时器。有协议执行资格的辅助接收者使用同一帧暂存区，交付完成后才归还执行资格。
-- **按接收进度切换中断与轮询**。一轮处理达到四帧（多核）或八帧（单核）时继续轮询。少于该数量时，`virtio_net_service()` 重新开启设备中断，执行直接内存访问（Direct Memory Access，DMA）屏障并重查完成环。工作线程睡眠前再检查待处理工作。
+- **按接收进度切换中断与轮询**。一轮处理达到四帧（多核）或八帧（单核）时继续轮询。低于该阈值时，工作线程准备把后续唤醒交回设备。设备可能已在中断抑制期间写入完成项。`virtio_net_service()` 先恢复通知，再用直接内存访问（Direct Memory Access，DMA）屏障约束恢复通知和读取完成索引的次序。重新检查完成环可发现此前积累的完成项，之后到达的完成项可以再触发中断。工作线程确认还有没有待处理工作，才决定是否睡眠。
 - **无物理网卡模式**：若平台未挂载 VirtIO 网卡，`kernel_network_start()` 以 `device == NULL` 启动轻量级的 `timer_worker`，保留相同的有界回环与协议定时推进能力，确保套接字定时器与资源回收不依赖用户态重新陷入系统调用。
 
 ### 4.2 故障隔离与严谨的停止顺序
@@ -97,7 +97,7 @@ flowchart TD
 默认网卡接口 `eth0` 的静态 IPv4 地址由构建参数 `BOAROS_NET_IPV4` / `BOAROS_NET_NETMASK`（默认 `10.77.0.2/24`）生成，MTU 固定上限 `1500`（回环接口 `lo` 范围 `68..65536`，协议栈内部 MTU `0` 对外映射为 `65536`），同时自动按 MAC 派生 IPv6 链路本地地址并执行重复地址检测（DAD）。
 
 用户态接口控制如下：
-- **查询接口**：`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME`、`SIOCGIFCONF`（64 位下 `ifreq` 为 40 字节、`ifconf` 为 16 字节），以及只读 `NETLINK_ROUTE` 查询（见[只读 rtnetlink 路由接口](../network-rtnetlink.md)）。
+- **查询接口**：`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME`、`SIOCGIFCONF`（64 位下 `ifreq` 为 40 字节、`ifconf` 为 16 字节），以及 `NETLINK_ROUTE` 查询与运行时管理接口（见[rtnetlink 网络接口与路由管理](network-rtnetlink.md)）。
 - **修改接口与路由**：`SIOCSIFFLAGS`（UP/DOWN）、`SIOCSIFADDR`、`SIOCSIFNETMASK`、`SIOCSIFMTU`、`SIOCADDRT`/`SIOCDELRT`（管理一条带网关的 IPv4 默认路由，导出至 `/proc/net/route`），修改操作均要求 `CAP_NET_ADMIN` 权能。
 
 ---

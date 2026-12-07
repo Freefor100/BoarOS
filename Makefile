@@ -693,7 +693,7 @@ shell-aarch64: $(AARCH64_BUILD)/Image $(ROOTFS_DIR)/aarch64.img
 	$(QEMU_AARCH64) -machine "$(AARCH64_MACHINE)" -cpu "$(AARCH64_CPU)" -smp $(AARCH64_CPUS) -m $(QEMU_MEMORY) \
 		-kernel $< -nographic -no-reboot -global virtio-mmio.force-legacy=off \
 		-drive "file=$(ROOTFS_DIR)/aarch64.img,format=raw,if=none,id=root" \
-		-device virtio-blk-device,drive=root \
+		-device virtio-blk-device,drive=root,num-queues=1 \
 		-netdev user,id=net,net=10.77.0.0/24,host=10.77.0.1 -device virtio-net-device,netdev=net \
 		-object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy
 

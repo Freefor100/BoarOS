@@ -1,6 +1,6 @@
 # RISC-V 根文件系统启动与 PID 1 生命周期
 
-当 Sv39 高半区页表、伙伴物理页分配器、调度器与中断控制器全部就绪后，BoarOS 通过根启动模块（`arch/riscv/root_boot.c`）将内核从早期裸机状态推进到完整的用户态系统：探测并登记所有 VirtIO 块设备、挂载 ext4 根文件系统、装载并启动首个用户进程 **PID 1**，并在 PID 1 退出或收到关机/重启请求时逆序撤销全部子系统并核验内存零泄漏。各底层子系统细节分别见 [RISC-V VirtIO MMIO 块设备](riscv-virtio-block.md)、[VFS 与 ext4](vfs-ext4.md) 和 [用户 ELF64 装载](user-elf.md)。
+当 Sv39 高半区页表、伙伴物理页分配器、调度器与中断控制器全部就绪后，BoarOS 通过根启动模块（`arch/riscv/root_boot.c`）将内核从早期裸机状态推进到完整的用户态系统：探测并登记所有 VirtIO 块设备、挂载 ext4 根文件系统、装载并启动首个用户进程 **PID 1**，并在 PID 1 退出或收到关机/重启请求时逆序撤销全部子系统并核验内存零泄漏。各底层子系统细节分别见 [RISC-V VirtIO MMIO 块设备](virtio-block.md)、[VFS 与 ext4](vfs-ext4.md) 和 [用户 ELF64 装载](user-elf.md)。
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TD
 2. **块设备与分区登记**：按 DTB 物理地址升序遍历全部 `virtio,mmio` 区域，初始化所有版本 1（Legacy）或版本 2（Modern）的 VirtIO 块设备，登记整盘对象并调用 `kernel_block_scan_partitions()` 扫描主引导记录（Master Boot Record，MBR）或全局唯一标识分区表（GUID Partition Table，GPT）。首个成功初始化的整盘作为根盘。
 3. **根挂载与按需装载 ELF**：初始化全局页缓存，以根盘挂载 raw whole-disk ext4（按设备只读属性自动选择读写或只读模式），创建根目录为 `/` 的文件系统上下文。通过公共可执行权限检查打开构建配置指定的初始程序（必须为普通文件且具备至少一个执行权限位），解析 RISC-V `ET_EXEC`/`ET_DYN` 程序头。若存在动态链接器段（`PT_INTERP`），同步解析并校验解释器 ELF（禁止解释器再次递归指定 `PT_INTERP`），将各 `PT_LOAD` 段登记为文件后备的虚拟内存区域（Virtual Memory Area，VMA），由首次访存缺页按需物化物理页。
 4. **串口 TTY 与 PID 1 标准输入输出**：若 DTB 提供了带 PLIC 中断路由的串口，先通过 `riscv_uart_tty_start()` 发布运行期串口终端实例（详见 [RISC-V 串口 TTY](riscv-uart-tty.md)），再向 PID 1 的文件描述符表依次打开 `fd 0`、`1`、`2` 绑定控制台，使整个用户态进程树在 `fork`/`exec` 链上自然继承标准输入、标准输出与标准错误（`CLOEXEC` 规则详见 [进程文件资源](kernel-files.md)）。
-5. **后台服务与可选外设**：`riscv_root_boot_start_with_irq()` 发布 PID 1 后，生产 `kernel/main.c` 在开启定时器中断之前依次完成：启动 CPU0 页缓存执行者、为每块已登记磁盘注册各自独立的 PLIC 外部中断源并切换为运行期中断睡眠模式、以及按需启动 [VirtIO RNG](riscv-virtio-rng.md) 与 [VirtIO 网卡与协议栈](riscv-virtio-net.md)。调度开始后，由 `storage_cleanup_worker` 接手启动页缓存预读/写回辅助线程，并在多核环境下待从核全部上线后发布日志与网络后台线程。
+5. **后台服务与可选外设**：`riscv_root_boot_start_with_irq()` 发布 PID 1 后，生产 `kernel/main.c` 在开启定时器中断之前依次完成：启动 CPU0 页缓存执行者、为每块已登记磁盘注册各自独立的 PLIC 外部中断源并切换为运行期中断睡眠模式、以及按需启动 [VirtIO RNG](virtio-rng.md) 与 [VirtIO 网卡与协议栈](virtio-net.md)。调度开始后，由 `storage_cleanup_worker` 接手启动页缓存预读/写回辅助线程，并在多核环境下待从核全部上线后发布日志与网络后台线程。
 
 ---
 

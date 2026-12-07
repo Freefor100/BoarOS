@@ -8,7 +8,7 @@
 
 ## `io_setup`
 
-- **编号与原型**：RV64 / LA64 `0`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 340、671 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `0`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c)）
   ```c
   /* Linux 原生 AIO 无标准 libc 封装，用户态经 syscall(2) 或 libaio 调用 */
   aio_context_t ctx = 0;
@@ -18,7 +18,7 @@
 
 ## `io_destroy`
 
-- **编号与原型**：RV64 / LA64 `1`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 396、698 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `1`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c)）
   ```c
   long io_destroy(aio_context_t ctx_id);
   ```
@@ -26,7 +26,7 @@
 
 ## `io_submit`
 
-- **编号与原型**：RV64 / LA64 `2`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 520–578 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `2`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c)）
   ```c
   long submitted = syscall(SYS_io_submit, ctx, nr, iocbpp);
   ```
@@ -37,7 +37,7 @@
 
 ## `io_cancel`
 
-- **编号与原型**：RV64 / LA64 `3`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 581–594、674–678 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `3`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c)）
   ```c
   long io_cancel(aio_context_t ctx_id, struct iocb *iocb, struct io_event *result);
   ```
@@ -45,7 +45,7 @@
 
 ## `io_getevents`
 
-- **编号与原型**：RV64 / LA64 `4`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 624–660 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `4`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c)）
   ```c
   long io_getevents(aio_context_t ctx_id, long min_nr, long nr,
                     struct io_event *events, struct __kernel_timespec *timeout);
@@ -54,7 +54,7 @@
 
 ## `eventfd2`
 
-- **编号与原型**：RV64 / LA64 `19`（[fs/event_fd.c](../../fs/event_fd.c) 第 236–382 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `19`（[fs/event_fd.c](../../fs/event_fd.c)）
   ```c
   int eventfd2(unsigned int initval, int flags);
   ```
@@ -62,7 +62,7 @@
 
 ## `epoll_create1`
 
-- **编号与原型**：RV64 / LA64 `20`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 341–360 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `20`（[fs/files/epoll.c](../../fs/files/epoll.c)）
   ```c
   int epoll_create1(int flags);
   ```
@@ -70,7 +70,7 @@
 
 ## `epoll_ctl`
 
-- **编号与原型**：RV64 / LA64 `21`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 520–700 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `21`（[fs/files/epoll.c](../../fs/files/epoll.c)）
   ```c
   int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
   ```
@@ -78,7 +78,7 @@
 
 ## `epoll_pwait`
 
-- **编号与原型**：RV64 / LA64 `22`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 1000–1128 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `22`（[fs/files/epoll.c](../../fs/files/epoll.c)）
   ```c
   int epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
                   int timeout, const sigset_t *sigmask, size_t sigsetsize);
@@ -87,7 +87,7 @@
 
 ## `inotify_init1`
 
-- **编号与原型**：RV64 / LA64 `26`（[fs/inotify.c](../../fs/inotify.c) 第 546–575 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `26`（[fs/inotify.c](../../fs/inotify.c)）
   ```c
   int inotify_init1(int flags);
   ```
@@ -95,7 +95,7 @@
 
 ## `inotify_add_watch`
 
-- **编号与原型**：RV64 / LA64 `27`（[fs/inotify.c](../../fs/inotify.c) 第 590–705 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `27`（[fs/inotify.c](../../fs/inotify.c)）
   ```c
   int inotify_add_watch(int fd, const char *pathname, uint32_t mask);
   ```
@@ -103,7 +103,7 @@
 
 ## `inotify_rm_watch`
 
-- **编号与原型**：RV64 / LA64 `28`（[fs/inotify.c](../../fs/inotify.c) 第 670–690 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `28`（[fs/inotify.c](../../fs/inotify.c)）
   ```c
   int inotify_rm_watch(int fd, int wd);
   ```
@@ -111,7 +111,7 @@
 
 ## `pselect6`
 
-- **编号与原型**：RV64 / LA64 `72`（[fs/files/poll.c](../../fs/files/poll.c) 第 493–785 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `72`（[fs/files/poll.c](../../fs/files/poll.c)）
   ```c
   int pselect6(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
                const struct __kernel_timespec *timeout, const void *sigmask_argpack);
@@ -120,16 +120,16 @@
 
 ## `ppoll`
 
-- **编号与原型**：RV64 / LA64 `73`（[fs/files/poll.c](../../fs/files/poll.c) 第 367–490 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `73`（[fs/files/poll.c](../../fs/files/poll.c)）
   ```c
   int ppoll(struct pollfd *fds, nfds_t nfds, const struct __kernel_timespec *tmo_p,
             const sigset_t *sigmask, size_t sigsetsize);
   ```
-- **支持范围与限制**：`nfds` 上限 `1024`；支持 8 字节临时信号掩码原子切换、`tmo_p` 剩余单调时间写回（受 `STICKY_TIMEOUTS` 控制）与 `-EINTR` 中断语义。
+- **支持范围与限制**：`nfds` 上限 `8192`（匹配内核描述符上限）；支持 8 字节临时信号掩码原子切换、`tmo_p` 剩余单调时间写回（受 `STICKY_TIMEOUTS` 控制）与 `-EINTR` 中断语义。
 
 ## `signalfd4`
 
-- **编号与原型**：RV64 / LA64 `74`（[kernel/syscall/signal.c](../../kernel/syscall/signal.c) 第 470–482 行与 [fs/signal_fd.c](../../fs/signal_fd.c)）
+- **编号与原型**：RV64 / LA64 / AArch64 `74`（[kernel/syscall/signal.c](../../kernel/syscall/signal.c)与 [fs/signal_fd.c](../../fs/signal_fd.c)）
   ```c
   int signalfd4(int fd, const sigset_t *mask, size_t sigsetsize, int flags);
   ```
@@ -137,19 +137,19 @@
 
 ## `perf_event_open`
 
-- **编号与原型**：RV64 / LA64 `241`（[kernel/bpf/trace.c](../../kernel/bpf/trace.c) 第 241–540 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `241`（[kernel/bpf/trace.c](../../kernel/bpf/trace.c)）
   ```c
   /* 无标准 C 库包装，直接通过 syscall(2) 调用 */
   long pfd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
   ```
 - **支持与不支持范围**：
   - `group_fd` **须为 `-1`**（事件组传其它有效 FD 返 `-EOPNOTSUPP`）；`flags` 仅允许 `0` 或 `PERF_FLAG_FD_CLOEXEC(8)`（其余 `-EOPNOTSUPP`）。
-  - `attr->type` 支持 **`PERF_TYPE_SOFTWARE(1)`**（仅 `SW_CPU_CLOCK(0)`、`SW_TASK_CLOCK(1)`、`SW_DUMMY(9)`、`SW_BPF_OUTPUT(10)`）与 **`PERF_TYPE_TRACEPOINT(2)`**（仅 `1:sys_enter`、`2:sys_exit`、`3:sched_wakeup`、`4:sched_switch`、`5:block_rq_issue`、`6:block_rq_complete`）；**`HARDWARE`、`HW_CACHE`、`RAW`、`BREAKPOINT` 均返回 `-ENOENT`**。
+  - `attr->type` 支持 **`PERF_TYPE_SOFTWARE(1)`**（仅 `SW_CPU_CLOCK(0)`、`SW_TASK_CLOCK(1)`、`SW_DUMMY(9)`、`SW_BPF_OUTPUT(10)`）与 **`PERF_TYPE_TRACEPOINT(2)`**（仅 `1:sys_enter`、`2:sys_exit`、`3:sched_wakeup`、`4:sched_switch`、`5:block_rq_issue`、`6:block_rq_complete`）。**AArch64 另接入 `PERF_TYPE_HARDWARE(0)`（周期/退休指令）、`PERF_TYPE_RAW(4)` 与 `PERF_TYPE_BREAKPOINT(5)`（按线程用户态硬件断点与观察点计数/采样）**（见[eBPF 与硬件性能计数](../modules/kernel-bpf.md#45-aarch64-硬件性能计数)）；RV64 / LA64 的硬件事件及三架构的 `HW_CACHE` 返回 `-ENOENT`。
   - 无 `CAP_PERFMON`/`CAP_SYS_ADMIN` 仅允许 `cpu == -1` 且置 `exclude_kernel` 的非输出软件计数。支持 `read`、`mmap`（`1+2^k` 页环）、`poll` 与 `ioctl`（`ENABLE/DISABLE/RESET/ID/SET_BPF`）。
 
 ## `fanotify_init`
 
-- **编号与原型**：RV64 / LA64 `262`（[fs/fanotify.c](../../fs/fanotify.c) 第 1479–1520 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `262`（[fs/fanotify.c](../../fs/fanotify.c)）
   ```c
   int fanotify_init(unsigned int flags, unsigned int event_f_flags);
   ```
@@ -157,7 +157,7 @@
 
 ## `fanotify_mark`
 
-- **编号与原型**：RV64 / LA64 `263`（[fs/fanotify.c](../../fs/fanotify.c) 第 1709–1790 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `263`（[fs/fanotify.c](../../fs/fanotify.c)）
   ```c
   int fanotify_mark(int fanotify_fd, unsigned int flags, uint64_t mask,
                     int dirfd, const char *pathname);
@@ -166,7 +166,7 @@
 
 ## `io_pgetevents`
 
-- **编号与原型**：RV64 / LA64 `292`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c) 第 678–716 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `292`（[kernel/syscall/aio.c](../../kernel/syscall/aio.c)）
   ```c
   long io_pgetevents(aio_context_t ctx_id, long min_nr, long nr,
                      struct io_event *events, struct __kernel_timespec *timeout,
@@ -176,7 +176,7 @@
 
 ## `io_uring_setup`
 
-- **编号与原型**：RV64 / LA64 `425`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c) 第 490–662 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `425`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c)）
   ```c
   /* 无标准 libc 包装，直接通过 syscall(2) 或 liburing 发起 */
   long ring_fd = syscall(SYS_io_uring_setup, 64U, &params);
@@ -185,15 +185,15 @@
 
 ## `io_uring_enter`
 
-- **编号与原型**：RV64 / LA64 `426`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c) 第 664–694、2896–2919 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `426`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c)）
   ```c
   long ret = syscall(SYS_io_uring_enter, ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, NULL, 0UL);
   ```
-- **支持范围与限制**：`flags` 支持 **`IORING_ENTER_GETEVENTS(1)`、`EXT_ARG(8)`、`ABS_TIMER(32)`**（`SQ_WAKEUP`/`REGISTERED_RING` 等返 `-EINVAL`）。内核完整支持 **49 种操作码**（读写/向量/固定缓冲读写、`FSYNC`/`SYNC_FILE_RANGE`、`POLL_*`、`TIMEOUT*`/`LINK_TIMEOUT`、`ASYNC_CANCEL`、`OPENAT*`/`CLOSE`/`STATX`/`FALLOCATE`/`FTRUNCATE`、`RENAMEAT`/`UNLINKAT`/`MKDIRAT`/`SYMLINKAT`/`LINKAT`/`PIPE`、`SET/GET/F*XATTR`、`EPOLL_CTL`、`FADVISE`/`MADVISE`、`SPLICE`/`TEE`、`PROVIDE/REMOVE_BUFFERS`、全部基础套接字 I/O 与连接管理、`FIXED_FD_INSTALL`、`RECV_ZC` 零拷贝接收及 NVMe `URING_CMD`）；其余操作码返 `-EINVAL`。
+- **支持范围与限制**：`flags` 支持 **`IORING_ENTER_GETEVENTS(1)`、`EXT_ARG(8)`、`ABS_TIMER(32)`**（`SQ_WAKEUP`/`REGISTERED_RING` 等返 `-EINVAL`）。内核完整支持 **51 种操作码**（读写/向量/固定缓冲读写、`FSYNC`/`SYNC_FILE_RANGE`、`POLL_*`、`TIMEOUT*`/`LINK_TIMEOUT`、`ASYNC_CANCEL`、`OPENAT*`/`CLOSE`/`STATX`/`FALLOCATE`/`FTRUNCATE`、`RENAMEAT`/`UNLINKAT`/`MKDIRAT`/`SYMLINKAT`/`LINKAT`/`PIPE`、`SET/GET/F*XATTR`、`EPOLL_CTL`、`FADVISE`/`MADVISE`、`SPLICE`/`TEE`、`PROVIDE/REMOVE_BUFFERS`、全部基础套接字 I/O 与连接管理、`FIXED_FD_INSTALL`、`RECV_ZC` 零拷贝接收及 NVMe `URING_CMD`）；其余操作码返 `-EINVAL`。
 
 ## `io_uring_register`
 
-- **编号与原型**：RV64 / LA64 `427`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c) 第 2754–2880 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `427`（快路径，[kernel/syscall/io_uring.c](../../kernel/syscall/io_uring.c)）
   ```c
   long ret = syscall(SYS_io_uring_register, ring_fd, IORING_REGISTER_PROBE, probe_buf, 65U);
   ```
@@ -201,7 +201,7 @@
 
 ## `epoll_pwait2`
 
-- **编号与原型**：RV64 / LA64 `441`（[fs/files/epoll.c](../../fs/files/epoll.c) 第 1134–1158 行）
+- **编号与原型**：RV64 / LA64 / AArch64 `441`（[fs/files/epoll.c](../../fs/files/epoll.c)）
   ```c
   int epoll_pwait2(int epfd, struct epoll_event *events, int maxevents,
                    const struct __kernel_timespec *timeout,

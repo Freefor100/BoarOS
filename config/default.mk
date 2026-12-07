@@ -1,20 +1,67 @@
-# Kernel diagnostics on RISC-V and LoongArch.
+# BoarOS 默认编译期构建配置（均使用 ?=，可通过 `make VAR=VAL` 在命令行覆盖）
+#
+# 生效后，诊断开关与多核容量会以 CONFIG_* 形式导出至客机 `/proc/config.gz`。
+# 注意：本文件仅控制内核镜像的编译期配置与缺省网络地址；
+# QEMU 硬件启动参数（QEMU_MEMORY、AARCH64_CPU、AARCH64_GIC_VERSION、AARCH64_MTE、
+# AARCH64_IOMMU 等）位于 Makefile 与 arch/*/build.mk，PID 1 配置位于 config/init.json。
+
+# ==============================================================================
+# 一、内核诊断与调试开关（编译期诊断类别）
+# 作用：控制是否向内核编入运行期锁审计与细粒度耗时采样代码。
+# 范围：仅接入 RISC-V 64 与 LoongArch 64；AArch64 构建中固定关闭。
+# ==============================================================================
+
+# 两级锁序、持锁归属与关中断/睡眠上下文实时审计开关（0=关闭，1=开启）。
+# 开启后锁规则违规立即触发内核陷阱中止；会带来额外锁路径开销，仅用于调试。
 LOCK_DEBUG ?= 0
+
+# 内核阶段耗时与锁等待采样开关（0=关闭，1=开启）。
+# 开启后通过 `/proc/boaros_cost*` 暴露统计；正式性能评测必须保持 0。
 COST_DIAGNOSTICS ?= 0
 
-# Fallback IPv4 address and netmask for a guest interface.
+# ==============================================================================
+# 二、默认网络静态参数（启动部署缺省类别）
+# 作用：为首块上线的以太网接口（VirtIO-Net 或 igb）提供编译期静态回退地址。
+# 范围：三架构通用；客机运行后仍可通过 ioctl 或 rtnetlink（如 `ip addr`）修改。
+# ==============================================================================
+
+# 客机默认静态 IPv4 地址（32 位大端十六进制；0x0a4d0002 = 10.77.0.2）。
 NET_IPV4 ?= 0x0a4d0002
+
+# 与 NET_IPV4 配套的默认子网掩码（32 位大端十六进制；0xffffff00 = 255.255.255.0）。
 NET_NETMASK ?= 0xffffff00
 
-# RISC-V. SMP_CPUS takes effect when SMP is enabled.
+# ==============================================================================
+# 三、多核容量与用户态多核调度（编译期架构并发类别）
+# 作用：决定内核镜像支持的最大处理器数（BOAROS_MAX_CPUS）及用户态跨核调度开关。
+# 说明：QEMU 实际提供的处理器数由 `-smp` 决定，启动时不应超过此处的编译上限。
+# ==============================================================================
+
+# --- RISC-V 64 ---
+
+# 是否编入对称多处理（Symmetric Multiprocessing，SMP）支持（0=单核，1=多核）。
 SMP ?= 0
+
+# RISC-V 64 内核最大核数上限（仅允许 2、4、8）；仅当 SMP=1 时生效，SMP=0 时固定为 1。
 SMP_CPUS ?= 2
+
+# 是否允许用户态任务跨多核并发调度（0=关闭，1=开启）；置 1 时必须同时指定 SMP=1。
 USER_SMP ?= 0
 
-# LoongArch. LA_SMP_CPUS takes effect when LA_SMP is enabled.
+# --- LoongArch 64 ---
+
+# 是否编入多核 SMP 支持（0=单核，1=多核）；置 1 时同步开启用户态多核调度。
 LA_SMP ?= 0
+
+# LoongArch 64 内核最大核数上限（仅允许 2、4、8）；仅当 LA_SMP=1 时生效，LA_SMP=0 时固定为 1。
 LA_SMP_CPUS ?= 2
 
-# AArch64. Multicore builds enable user scheduling on multiple CPUs by default.
+# --- AArch64 ---
+
+# AArch64 内核最大核数上限（仅允许 1、2、4、8；1 为单核，2/4/8 自动编入 SMP）。
+# `make run-aarch64` 与 `make shell-aarch64` 同时将此值作为 QEMU `-smp` 参数传入。
 AARCH64_CPUS ?= 1
+
+# 是否允许 AArch64 用户态任务跨多核调度（0=关闭，1=开启）。
+# 默认随 AARCH64_CPUS 自动联动：多核构建（!= 1）置 1，单核构建置 0。
 AARCH64_USER_SMP ?= $(if $(filter-out 1,$(AARCH64_CPUS)),1,0)
