@@ -30,6 +30,7 @@ struct kernel_rwlock {
     uint32_t readers;
     uint32_t rank;
     uintptr_t key;
+    struct kernel_raw_lock *shared_metadata;
 };
 struct kernel_lock_guard {
     struct kernel_rwlock *lock;
@@ -134,6 +135,13 @@ static inline void kernel_lock_scope_release(struct kernel_lock_guard *guard)
 #define KERNEL_LOCK_SCOPE(name) struct kernel_lock_guard name __attribute__((cleanup(kernel_lock_scope_release))) = {0}
 static inline void kernel_mutex_init(struct kernel_mutex *lock, uint32_t rank, uintptr_t key)
 { kernel_rwlock_init(&lock->lock, rank, key); }
+/* Distinct sleepable grants can use one raw lock within a stable object. */
+static inline void kernel_mutex_init_shared(struct kernel_mutex *lock, uint32_t rank,
+    uintptr_t key, struct kernel_raw_lock *metadata)
+{
+    kernel_mutex_init(lock, rank, key);
+    lock->lock.shared_metadata = metadata;
+}
 static inline void kernel_mutex_lock(struct kernel_mutex *lock, struct kernel_lock_guard *guard)
 { kernel_rwlock_write(&lock->lock, guard); }
 static inline int kernel_mutex_try_lock(struct kernel_mutex *lock, struct kernel_lock_guard *guard)
