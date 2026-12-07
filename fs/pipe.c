@@ -519,8 +519,6 @@ int64_t kernel_pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
 {
     if (!count || borrow->guard.lock) __builtin_trap();
     for (;;) {
-        int error=pipe_wait_ready(pipe,0,nonblocking);
-        if (error) return error;
         kernel_mutex_lock(&pipe->read_lock,&borrow->guard);
         int eof;
         for (;;) {
@@ -548,6 +546,10 @@ int64_t kernel_pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
         }
         kernel_lock_release(&borrow->guard);
         if (eof) return 0;
+        /* An empty pipe must release the copy reservation before it waits.
+         * Pipe readiness is sampled under metadata when data is borrowed. */
+        int error=pipe_wait_ready(pipe,0,nonblocking);
+        if (error) return error;
     }
 }
 void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consumed)
@@ -793,10 +795,14 @@ enum kernel_pipe_status kernel_pipe_readv(struct kernel_pipe *pipe,struct kernel
     if(ready<=0){pipe_async(pipe,KERNEL_ASYNC_POLL_OUT);*result=ready;return KERNEL_PIPE_STATUS_OK;}
     struct kernel_uaccess_iov_cursor cursor={iov,iov_count,0,0};
     uint64_t total=0;int error=0;
+    const int scalar=iov_count==1 && iov[0].length>=borrow.length;
     while (total<borrow.length) {
-        const void *data;size_t size,copied=0;
-        kernel_pipe_read_fragment(&borrow,(size_t)total,&data,&size);
-        enum kernel_uaccess_status status=kernel_copy_to_user_iov(mm,&cursor,data,size,&copied);
+        const void *data=borrow.first_data;
+        size_t size=borrow.first_length,copied=0;
+        if (total) kernel_pipe_read_fragment(&borrow,(size_t)total,&data,&size);
+        enum kernel_uaccess_status status=scalar ?
+            kernel_copy_to_user(mm,iov[0].base+total,data,size,&copied) :
+            kernel_copy_to_user_iov(mm,&cursor,data,size,&copied);
         if (!status && copied!=size) __builtin_trap();
         if (status) {if(status!=KERNEL_UACCESS_STATUS_FAULT)__builtin_trap();error=-KERNEL_EFAULT;break;}
         total+=copied;
@@ -819,6 +825,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
     /* sendfile/splice来源始终占新片段，不能并入user write的尾片段。 */
     uint64_t total=0; uint16_t remainder=buffer ? 0 : (uint16_t)(count & BOAROS_PAGE_MASK);
     struct kernel_uaccess_iov_cursor cursor={iov,iov_count,0,0};
+    const int scalar=!buffer && iov_count==1 && iov[0].length>=count;
     while (total<count) {
         uint32_t slot; uint16_t offset; size_t chunk; int merging,wait=0;
         {
@@ -886,6 +893,7 @@ static enum kernel_pipe_status pipe_write_source_locked(struct kernel_pipe *pipe
         unsigned char *destination=pipe->buffers[slot].page+offset;
         size_t done=0; enum kernel_uaccess_status access=KERNEL_UACCESS_STATUS_OK;
         if (buffer) { memcpy(destination,buffer+total,chunk); done=chunk; }
+        else if (scalar) access=kernel_copy_from_user(mm,destination,iov[0].base+total,chunk,&done);
         else access=kernel_copy_from_user_iov(mm,&cursor,destination,chunk,&done);
         if (access || done!=chunk) {
             void *page=0;

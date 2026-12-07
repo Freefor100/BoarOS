@@ -120,6 +120,7 @@ void kernel_files_size_limit_notify(const struct kernel_vfs_size_limit *limit)
 /* 核心只报告接纳/断端；仅真实用户调用有SIGPIPE及syscall restart上下文。 */
 enum kernel_files_status kernel_files_pipe_result(int64_t bytes,unsigned broken)
 {
+    if (!broken && bytes != -KERNEL_ERESTARTSYS) return KERNEL_FILES_STATUS_OK;
     struct kernel_task *task=kernel_task_current();
     if (kernel_task_has_user_context(task)) {
         if (broken && kernel_signal_send_task(task,13,0)!=KERNEL_SIGNAL_STATUS_OK)
