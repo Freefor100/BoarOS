@@ -36,6 +36,7 @@ LoongArch 64 从物理入口开始执行，使用硬件直接映射窗口（Dire
 
 与 RISC-V Sv39 的 4 KiB 硬件页表遍历不同，BoarOS 在 LoongArch 64 上采用 **16 KiB 基页**（`BOAROS_PAGE_SHIFT = 14`），每张页表恰好容纳 `2,048` 项 8 字节页表项（每级索引 11 位），构建经典的三级页表（索引位偏移 `14 / 25 / 36`，分别编程至 `CSR.PWCL` 与 `CSR.PWCH`）：
 - **用户页表根**存于 `CSR.PGDL`（`0x19`），**内核的高半区页表根**存于 `CSR.PGDH`（`0x1a`），供普通物理内存、设备和任务内核栈映射共用；
+- **空闲期间保留用户页表根。** 处理器切到内核任务时，可保留上一地址空间的用户页表根，并持有页表根和内存管理记录的引用。返回同一地址空间时，只有地址转换代次发生变化才需要重新失效。地址空间销毁时，销毁方通过核间中断（Inter-Processor Interrupt，IPI）等待仍持有页表根的核切走并归还引用。 [地址空间切换](../../mm/mm.c) · [跨核确认](../../arch/loongarch/smp.c)
 - **32 MiB 原生大页**：直接由中间目录级（PMD）大页表示（`ARCH_MMU_HUGE_ORDER = 11`，页表项置 `PTE_HUGE = 1 << 6`），单条 32 MiB PMD 恰好覆盖龙芯硬件一对 16 MiB `EntryLo` 表项；
 - **软件权限编码**：`arch/loongarch/mmu.c` 使用 `PTE_VALID`（`1`）、`PTE_DIRTY`（`2`）、`PTE_PRESENT`（`1<<7`）、`PTE_WRITE`（`1<<8`）、`PTE_COW`（`1<<9`）、`PTE_NONE`（`1<<10`）、`PTE_NR`（`1<<61`）与 `PTE_NX`（`1<<62`），`PROT_NONE` 保留 `PTE_PRESENT | PTE_NONE`（清除 `PTE_VALID`）而不丢弃物理页所有权与 CoW 标记。
 

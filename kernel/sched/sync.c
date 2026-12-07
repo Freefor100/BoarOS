@@ -159,11 +159,14 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
     struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only,
     struct kernel_raw_guard *retained)
 {
+    const int metadata_held = retained && retained->lock;
+    if (metadata_held && (retained->previous || retained->previous_depth ||
+        retained->lock!=lock_metadata(lock))) __builtin_trap();
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     uintptr_t local_irq = retained ? 0 : arch_interrupt_save();
-    kernel_assert_can_block_local();
+    if (!metadata_held) kernel_assert_can_block_local();
 #else
-    kernel_assert_can_block();
+    if (!metadata_held) kernel_assert_can_block();
 #endif
     COST_SCOPE(acquire_cost, OPERATION_TICKS);
     struct kernel_io_context *owner = kernel_io_context_current();
@@ -195,7 +198,7 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
 #endif
     struct kernel_raw_guard local_metadata = {0};
     struct kernel_raw_guard *metadata = retained ? retained : &local_metadata;
-    kernel_raw_lock_acquire(lock_metadata(lock), metadata);
+    if (!metadata_held) kernel_raw_lock_acquire(lock_metadata(lock), metadata);
     int busy = kernel_rwlock_busy_locked(lock, write);
     if (try_only && busy) {
         kernel_raw_lock_release(metadata);

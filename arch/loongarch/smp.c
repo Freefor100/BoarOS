@@ -5,6 +5,7 @@
 #include <arch/timer.h>
 #include <kernel/dtb.h>
 #include <kernel/membarrier.h>
+#include <kernel/mm_backend.h>
 #include <kernel/console.h>
 #include <kernel/page.h>
 #include <kernel/raw_lock.h>
@@ -29,6 +30,7 @@ static struct tlb_request {
     struct kernel_raw_lock lock;
     uint64_t generation,address,size;
     unsigned instructions,targets,pending;
+    const void *borrowed_record;
 } fences[BOAROS_MAX_CPUS];
 /* Publish a sender bit to the actual receiver before requesting its IPI.
  * The bit selects an existing payload; its pending bit still owns lifetime. */
@@ -118,13 +120,18 @@ static void consume_fences(struct kernel_cpu *cpu)
 #endif
         struct tlb_request *r=&fences[i];
         uint64_t generation,address,size;unsigned instructions;
+        const void *borrowed_record;
         {
             KERNEL_RAW_SCOPE(guard,&r->lock);
             if(!(__atomic_load_n(&r->pending,__ATOMIC_RELAXED)&bit) || !(r->targets&bit))__builtin_trap();
             generation=r->generation;address=r->address;size=r->size;instructions=r->instructions;
+            borrowed_record=r->borrowed_record;
         }
-        la_mmu_flush_range(address,size);
-        if(instructions)arch_mmu_sync_instructions();
+        if (borrowed_record) kernel_mm_drop_borrowed_context(borrowed_record);
+        else {
+            la_mmu_flush_range(address,size);
+            if(instructions)arch_mmu_sync_instructions();
+        }
 #if BOAROS_LA_SMP_TEST == 4
         if(cpu->logical_id==topology.count-1)continue;
 #endif
@@ -303,12 +310,15 @@ void la_smp_start(uint32_t hz)
     }
 #endif
 }
-void la_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int instructions)
+static void sync_targets(uint32_t targets,uint64_t address,uint64_t size,int instructions,
+    const void *borrowed_record)
 {
     uintptr_t irq=arch_interrupt_save();struct kernel_cpu *cpu=kernel_cpu_current();
     if(cpu->raw_locks || (targets&~((1U<<BOAROS_MAX_CPUS)-1)))__builtin_trap();
-    la_mmu_flush_range(address,size);
-    if(instructions)arch_mmu_sync_instructions();
+    if (!borrowed_record) {
+        la_mmu_flush_range(address,size);
+        if(instructions)arch_mmu_sync_instructions();
+    }
     if(!cpus[0]){arch_interrupt_restore(irq);return;}
     if(targets&~online_mask())__builtin_trap();
     unsigned remote=targets&~(1U<<cpu->logical_id);
@@ -320,6 +330,7 @@ void la_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int instru
             KERNEL_RAW_SCOPE(guard,&r->lock);
             if(r->pending || r->generation==UINT64_MAX)__builtin_trap();
             r->address=address;r->size=size;r->instructions=instructions;r->targets=remote;r->generation++;
+            r->borrowed_record=borrowed_record;
             __atomic_store_n(&r->pending,remote,__ATOMIC_RELEASE);
         }
         /* IRQ-masked peers can service the request even before its IPI is sent. */
@@ -367,6 +378,11 @@ void la_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int instru
     consume(0);
     arch_interrupt_restore(irq);
 }
+void la_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int instructions)
+{ sync_targets(targets,address,size,instructions,NULL); }
+
+void la_smp_drop_borrowed_contexts(uint32_t targets,const void *record)
+{ sync_targets(targets,0,0,0,record); }
 void la_smp_sync_kernel(uint64_t address,uint64_t size)
 {
     uint32_t targets=0;

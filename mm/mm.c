@@ -30,6 +30,8 @@
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/smp.h>
+#elif defined(BOAROS_ARCH_LOONGARCH)
+#include <arch/loongarch/smp.h>
 #endif
 #if defined(__riscv)
 #include <arch/riscv/direct_map.h>
@@ -6089,9 +6091,6 @@ static void release_borrowed_root(struct kernel_cpu *cpu)
 static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
     uint64_t kernel_context,int borrow_kernel_root)
 {
-#if defined(BOAROS_ARCH_LOONGARCH) && BOAROS_MAX_CPUS > 1
-    (void)borrow_kernel_root;
-#endif
     /* 在整个本地交接期间不允许被抢占；这里不分配、不进固件、无两个MM锁嵌套。 */
     uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *cpu = kernel_cpu_current();
@@ -6158,7 +6157,6 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
             if (arch_mmu_switch_context(context) != ARCH_MMU_STATUS_OK) __builtin_trap();
             /* In untagged mode, a root switch already fenced translations. */
             int resumed=0;
-#if !defined(BOAROS_ARCH_LOONGARCH) || BOAROS_MAX_CPUS == 1
             /* LoongArch advances the translation generation for new mappings
              * as well as changes to existing ones. */
             resumed=cpu->borrowed_mm_allocator && cpu->borrowed_mm_context==context &&
@@ -6166,7 +6164,6 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
                 cpu->borrowed_mm_generation==generation;
 #if !defined(BOAROS_ARCH_LOONGARCH)
             resumed=resumed && !arch_mmu_new_translation_needs_sync();
-#endif
 #endif
             int flush = !changed && !resumed &&
                 (joining || cpu->active_mm_generation != generation);
@@ -6184,7 +6181,6 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
         cpu->active_mm_record_page=next->record_page_address;
         cpu->active_mm_generation = generation;
     }
-#if !defined(BOAROS_ARCH_LOONGARCH) || BOAROS_MAX_CPUS == 1
     else if (borrow_kernel_root && (previous || cpu->borrowed_mm_allocator)) {
         if (previous && !cpu->borrowed_mm_allocator) {
             /* Publish the page owner before clearing the old active bit. A
@@ -6202,15 +6198,16 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
             if (__atomic_fetch_or(&previous->borrowed_cpus,1U<<logical,__ATOMIC_SEQ_CST) & (1U<<logical))
                 __builtin_trap();
         } else if (previous) {
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+#if BOAROS_MAX_CPUS > 1 && \
+    (defined(__riscv) || defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH))
             if (cpu->borrowed_mm_record!=previous) __builtin_trap();
+            cpu->borrowed_mm_generation=cpu->active_mm_generation;
 #else
             __builtin_trap();
 #endif
         }
         cpu->active_mm_record=NULL;cpu->active_mm_generation=0;cpu->active_mm_record_page=0;
     }
-#endif
     else {
 #if defined(__riscv)
         if (riscv_sv39_switch_kernel_context(kernel_context, logical) != ARCH_MMU_STATUS_OK) {
@@ -6235,7 +6232,8 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
         previous->active_cpus &= ~(1U << logical);
 #endif
     }
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+#if BOAROS_MAX_CPUS > 1 && \
+    (defined(__riscv) || defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH))
     /* Resuming the same MM keeps its pair of backing references. A later
      * idle transition can reuse them without visiting the page allocator. */
     if (!borrow_kernel_root || (next && cpu->borrowed_mm_record!=record))
@@ -6275,8 +6273,8 @@ enum kernel_mm_status kernel_mm_activate(const struct kernel_mm *next,uint64_t k
 enum kernel_mm_status kernel_mm_activate_for_task(const struct kernel_mm *next,uint64_t kernel_context)
 { return activate_mm(next,kernel_context,1); }
 
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
-void aarch64_drop_borrowed_context(const void *record)
+#if BOAROS_MAX_CPUS > 1 && (defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH))
+void kernel_mm_drop_borrowed_context(const void *record)
 {
     struct kernel_cpu *cpu=kernel_cpu_current();
     if (cpu->borrowed_mm_record!=record) return;
@@ -6344,11 +6342,17 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
         kernel_rwlock_write(&record->operations,&retire);
         if (pin_state_read(&record->access_pins) || pin_state_read(&record->write_pins) || mm_active_cpus(record) ||
             record->pending_retirement || record->retired_file_mappings || record->retired_shared_anon || record->retired_huge_maps) __builtin_trap();
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1
+#if BOAROS_MAX_CPUS > 1 && (defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH))
         /* The last MM handle owns retirement. No user can reenter, so an
          * acknowledgement leaves its tables and tag safe to destroy. */
         uint32_t borrowers=__atomic_load_n(&record->borrowed_cpus,__ATOMIC_SEQ_CST);
-        if (borrowers) aarch64_smp_drop_borrowed_contexts(borrowers,record);
+        if (borrowers) {
+#if defined(BOAROS_ARCH_AARCH64)
+            aarch64_smp_drop_borrowed_contexts(borrowers,record);
+#else
+            la_smp_drop_borrowed_contexts(borrowers,record);
+#endif
+        }
 #endif
         if (record->vmas == 0 && !record->huge_maps && record->shared_anon == 0 &&
             record->file_sources == 0 &&

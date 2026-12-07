@@ -17,7 +17,6 @@ void aarch64_smp_receive_context_sync(void);
 void aarch64_smp_sync_instruction_contexts(uint32_t targets);
 void aarch64_smp_sync_pmu_contexts(uint32_t targets);
 void aarch64_smp_drop_borrowed_contexts(uint32_t targets, const void *record);
-void aarch64_drop_borrowed_context(const void *record);
 struct kernel_cpu *aarch64_smp_cpu(unsigned logical);
 #endif
 

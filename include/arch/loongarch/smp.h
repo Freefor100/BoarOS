@@ -16,6 +16,7 @@ void la_smp_idle(void);
 void la_smp_stop(void);
 void la_smp_report(void);
 void la_smp_sync_user(uint32_t targets,uint64_t address,uint64_t size,int instructions);
+void la_smp_drop_borrowed_contexts(uint32_t targets,const void *record);
 void la_smp_sync_kernel(uint64_t address,uint64_t size);
 struct kernel_cpu *la_smp_cpu(unsigned logical);
 void la_mmu_secondary_initialize(void);
