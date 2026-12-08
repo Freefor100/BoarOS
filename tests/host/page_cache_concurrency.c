@@ -3192,9 +3192,10 @@ static void executor_range_fairness(struct kernel_page_cache *cache,
     pthread_t syncing,reading,close_thread;
     assert(!pthread_create(&syncing,NULL,executor_sync_client,&sync));
     wait_progress(&executor_fairness.first_entered,1);
-    assert(!pthread_create(&reading,NULL,executor_cold_client,&reader));
     assert(!pthread_create(&close_thread,NULL,executor_close_client,&closing));
+    /* Only the close can add a queued request while the first batch is held. */
     executor_wait_pending(cache,1);
+    assert(!pthread_create(&reading,NULL,executor_cold_client,&reader));
     wait_progress(&executor_fairness.read_completed,1);
     assert(!__atomic_load_n(&sync.done,__ATOMIC_ACQUIRE));
     __atomic_store_n(&executor_fairness.resume_first,1,__ATOMIC_RELEASE);
