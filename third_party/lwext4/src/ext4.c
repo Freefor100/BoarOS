@@ -266,6 +266,18 @@ static uint64_t delalloc_spans(struct ext4_delalloc *da,
     }
     return total+delalloc_range(da,first,last,clear);
 }
+
+static void delalloc_remember_mapping(struct ext4_delalloc *da, uint64_t first, uint64_t last)
+{
+    if (!da->mapped_end || da->mapped_end < first || da->mapped_first > last) {
+        da->mapped_first = first;
+        da->mapped_end = last;
+    } else {
+        if (first < da->mapped_first) da->mapped_first = first;
+        if (last > da->mapped_end) da->mapped_end = last;
+    }
+}
+
 struct ext4_small_writeback_result {
     uint64_t size;
     struct ext4_timestamp times[3];
@@ -295,10 +307,15 @@ static uint64_t delalloc_publish(struct ext4_operation *operation)
                 batch->sets[i].count,block,true);
         operation->small_writeback=NULL;
     } else if (operation->delalloc) {
-        if (operation->delalloc_contiguous)
-            count=delalloc_range(operation->delalloc,operation->delalloc_plan.range.first,
-                operation->delalloc_plan.range.last,true);
-        else
+        if (operation->delalloc_contiguous) {
+            uint64_t first = operation->delalloc_plan.range.first;
+            uint64_t last = operation->delalloc_plan.range.last;
+            count = delalloc_range(operation->delalloc, first, last, true);
+            /* Once the journal has published the private metadata, these
+             * blocks have a live mapping even though their credits are gone. */
+            if (operation->delalloc_publish_mapping)
+                delalloc_remember_mapping(operation->delalloc, first, last);
+        } else
             count=delalloc_spans(operation->delalloc,operation->delalloc_plan.vector.spans,
                 operation->delalloc_plan.vector.count,block,true);
         operation->delalloc=NULL;
@@ -4991,13 +5008,7 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
                                 if (end > last) end = last;
                             }
                         }
-                        if (!da->mapped_end || da->mapped_end<logical || da->mapped_first>end) {
-                            da->mapped_first=logical;
-                            da->mapped_end=end;
-                        } else {
-                            if (logical<da->mapped_first)da->mapped_first=logical;
-                            if (end>da->mapped_end)da->mapped_end=end;
-                        }
+                        delalloc_remember_mapping(da, logical, end);
                     }
                 }
             }
@@ -6719,6 +6730,8 @@ Retry:
             if (contiguous) {
                 operation->delalloc_plan.range.first=first_block;
                 operation->delalloc_plan.range.last=last_block;
+                operation->delalloc_publish_mapping = journal->grouped &&
+                    ((write_start | write_end) & (block_size - 1U)) == 0;
             } else {
                 operation->delalloc_plan.vector.spans=spans;
                 operation->delalloc_plan.vector.count=count;

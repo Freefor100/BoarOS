@@ -27,6 +27,10 @@ struct kernel_rwlock {
     struct kernel_io_context *handoff_owner;
     struct kernel_lock_waiter *pending_head, *pending_tail;
     struct kernel_io_context *writer;
+#if BOAROS_MAX_CPUS > 1
+    /* The granted writer's pending wait keeps its task alive until it enters. */
+    struct kernel_task *woken_writer;
+#endif
     uint32_t readers;
     uint32_t rank;
     uintptr_t key;

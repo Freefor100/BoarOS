@@ -195,6 +195,29 @@ static void run_pair(struct lwext4_mount_adapter *adapter,struct parallel_actor 
         assert((stat.mode&0777U)==(actors[i].abort?0600U:actors[i].mode));
     }
 }
+static void check_writeback_mapping(struct kernel_vfs_path *root, size_t block)
+{
+    static const unsigned char data[3 * 4096U];
+    struct kernel_vfs_file file={0};
+    assert(block<=sizeof(data)/3 && !kernel_vfs_create_at(root,root,"mapped-writeback",0600,&file,0));
+    struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
+    ext4_file *backing=lwext4_node_file(node);
+    size_t written=0;
+    uint64_t error=kernel_vfs_error_sequence(&file);
+    assert(!kernel_vfs_pwrite(&file,0,data,3*block,&written) && written==3*block);
+    assert(!kernel_vfs_sync(&file,0,&error));
+    assert(!backing->delalloc->blocks && ext4_file_overwrite_mapped(backing,0,3*block));
+    assert(!kernel_vfs_fallocate(&file,KERNEL_VFS_FALLOC_PUNCH_HOLE | KERNEL_VFS_FALLOC_KEEP_SIZE,
+                                block,block));
+    assert(!ext4_file_overwrite_mapped(backing,block,block));
+    assert(!kernel_vfs_pwrite(&file,block,data,block,&written) && written==block);
+    assert(!kernel_vfs_sync(&file,0,&error) && ext4_file_overwrite_mapped(backing,block,block));
+    assert(!kernel_vfs_ftruncate(&file,block) && !ext4_file_overwrite_mapped(backing,block,block));
+    assert(!kernel_vfs_close(&file));
+    assert(!kernel_vfs_unlink_at(root,root,"mapped-writeback",0));
+    puts("PASS contiguous writeback reuses published mapping; hole punch and truncate invalidate it");
+}
+
 int main(int argc,char **argv)
 {
     assert(argc==2);setvbuf(stdout,NULL,_IONBF,0);mm_test_attach(0);mm_test_activate_task();
@@ -218,6 +241,7 @@ int main(int argc,char **argv)
     assert(adapter->journal_started && adapter->checkpoint_started && adapter->backend_lock.parallel);
     struct kernel_vfs_path *root=NULL;
     assert(!kernel_vfs_path_root(&mount,&heap,&root));
+    check_writeback_mapping(root,fs->bdev->lg_bsize);
     struct kernel_vfs_file files[8]={0};
     char names[8][32];uint64_t lbas[8];uint32_t offsets[8];
     unsigned first=UINT32_MAX,second=UINT32_MAX;

@@ -65,6 +65,7 @@ struct ext4_operation {
     bool memory_reservation_failed;
     bool append_allocation;
     bool delalloc_contiguous;
+    bool delalloc_publish_mapping;
 };
 
 #endif

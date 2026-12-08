@@ -3173,6 +3173,39 @@ static int ext4_backend_killpriv(struct kernel_vfs_node *node,uint32_t mode)
     return lwext4_error(result);
 }
 
+static inline bool write_coarse_time_current(const struct lwext4_node *ext,
+    struct ext4_timestamp now, uint32_t gen)
+{
+    return ((uint64_t)(__atomic_load_n(&ext->time_queried, __ATOMIC_ACQUIRE) != 0) |
+            (uint64_t)(__atomic_load_n(&ext->last_write_epoch_gen, __ATOMIC_RELAXED) ^ gen) |
+            (uint64_t)(ext->last_write_coarse_sec ^ now.seconds) |
+            (uint64_t)(ext->last_write_coarse_nsec ^ now.nanoseconds) |
+            (uint64_t)(__atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN)) == 0;
+}
+
+/* The inode writer serializes write-side sampling. The timestamp lock also
+ * covers stat observations, relatime updates and the dirty timestamp list. */
+static void write_coarse_time(struct lwext4_node *ext, struct lwext4_mount_adapter *adapter,
+    struct ext4_timestamp coarse, uint32_t gen)
+{
+    int notify;
+    {
+        TIMESTAMP_SCOPE(times, adapter);
+        bool queried = __atomic_load_n(&ext->time_queried, __ATOMIC_RELAXED) != 0;
+        struct ext4_timestamp now = coarse;
+        if ((queried ||
+             __atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN) &&
+            !vfs_realtime(&now)) return;
+        notify = time_dirty_locked(ext, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
+        ext->last_write_coarse_sec = coarse.seconds;
+        ext->last_write_coarse_nsec = coarse.nanoseconds;
+        __atomic_store_n(&ext->last_write_epoch_gen, gen, __ATOMIC_RELEASE);
+        /* Consume only observations of the timestamp being replaced. */
+        if (queried) __atomic_store_n(&ext->time_queried, 0U, __ATOMIC_RELAXED);
+    }
+    time_notify(adapter, notify);
+}
+
 static int ext4_write_timestamps(struct kernel_vfs_node *node)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
@@ -3181,32 +3214,11 @@ static int ext4_write_timestamps(struct kernel_vfs_node *node)
     struct lwext4_node *ext = (struct lwext4_node *)node;
     ext4_file *file = lwext4_node_file(node);
     if (ext4_file_uses_clock(file, vfs_realtime)) {
-        int64_t sec;
-        uint32_t nsec, gen;
-        if (!kernel_time_coarse_realtime_split(&sec, &nsec, &gen)) return 0;
-        if (!__atomic_load_n(&ext->time_queried, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&ext->last_write_epoch_gen, __ATOMIC_RELAXED) == gen &&
-            ext->last_write_coarse_sec == sec &&
-            ext->last_write_coarse_nsec == nsec &&
-            __atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) == INT64_MIN) {
-            return 0;
-        }
-        int notify;
-        {
-            TIMESTAMP_SCOPE(times, adapter);
-            bool queried = __atomic_load_n(&ext->time_queried, __ATOMIC_RELAXED) != 0;
-            struct ext4_timestamp now = {sec, nsec};
-            if ((queried ||
-                 __atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN) &&
-                !vfs_realtime(&now)) return 0;
-            notify = time_dirty_locked(ext, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
-            ext->last_write_coarse_sec = sec;
-            ext->last_write_coarse_nsec = nsec;
-            __atomic_store_n(&ext->last_write_epoch_gen, gen, __ATOMIC_RELEASE);
-            /* Consume only observations of the timestamp being replaced. */
-            if (queried) __atomic_store_n(&ext->time_queried, 0U, __ATOMIC_RELAXED);
-        }
-        time_notify(adapter, notify);
+        struct ext4_timestamp coarse;
+        uint32_t gen;
+        if (kernel_time_coarse_realtime_split(&coarse.seconds, &coarse.nanoseconds, &gen) &&
+            !write_coarse_time_current(ext, coarse, gen))
+            write_coarse_time(ext, adapter, coarse, gen);
         return 0;
     }
     struct ext4_timestamp now;
@@ -4208,22 +4220,17 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
     ext4_file *file = lwext4_node_file(node);
     if (__builtin_expect(!ext4_file_uses_clock(file, vfs_realtime), 0))
         return false;
-    int64_t sec;
-    uint32_t nsec, gen;
+    struct ext4_timestamp coarse;
+    uint32_t gen;
 #if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
-    if (__builtin_expect(kernel_time_coarse_realtime_irqs_off(&sec, &nsec, &gen) != 0, 1)) {
+    bool clock_ready = kernel_time_coarse_realtime_irqs_off(&coarse.seconds, &coarse.nanoseconds, &gen);
 #else
-    if (__builtin_expect(kernel_time_coarse_realtime_split(&sec, &nsec, &gen) != 0, 1)) {
+    bool clock_ready = kernel_time_coarse_realtime_split(&coarse.seconds, &coarse.nanoseconds, &gen);
 #endif
-        uint64_t time_dirty =
-            (uint64_t)(__atomic_load_n(&ext->time_queried, __ATOMIC_ACQUIRE) != 0) |
-            (uint64_t)(__atomic_load_n(&ext->last_write_epoch_gen, __ATOMIC_RELAXED) ^ gen) |
-            (uint64_t)(ext->last_write_coarse_sec ^ sec) |
-            (uint64_t)(ext->last_write_coarse_nsec ^ nsec) |
-            (uint64_t)(__atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN);
-        if (__builtin_expect(time_dirty != 0U, 0))
-            return false;
-    }
+    bool update_time = clock_ready && !write_coarse_time_current(ext, coarse, gen);
+#if BOAROS_MAX_CPUS == 1
+    if (__builtin_expect(update_time, 0)) return false;
+#endif
     uint64_t current_size = node->size;
     if (__builtin_expect((((uint64_t)(offset > current_size) |
                            (uint64_t)(length > current_size - offset)) == 0U), 1)) {
@@ -4234,13 +4241,18 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
                            (uint64_t)(offset < da->mapped_first * block) |
                            (uint64_t)(offset > end) |
                            (uint64_t)(length > end - offset);
-        if (__builtin_expect(map_bad == 0U, 1)) return true;
 #if BOAROS_MAX_CPUS > 1
-        return ext4_file_overwrite_mapped(file, offset, length);
+        if (__builtin_expect(map_bad != 0U, 0) &&
+            !ext4_file_overwrite_mapped(file, offset, length)) return false;
+        /* An admitted overwrite already holds the inode writer. Refreshing
+         * timestamps here does not require the outer space-operation lock. */
+        if (__builtin_expect(update_time, 0)) write_coarse_time(ext, adapter, coarse, gen);
+        return true;
 #else
-        return false;
+        return map_bad == 0U;
 #endif
     }
+    if (update_time) return false;
 #if BOAROS_MAX_CPUS == 1
     if (length>1024U) {
         /* An incumbent filesystem writer or waiter keeps its qualification. */

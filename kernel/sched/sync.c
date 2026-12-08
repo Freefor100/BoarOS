@@ -78,6 +78,15 @@ static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock
      * only selects a bounded wait, never grants ownership or pins that task. */
     if (online < 2U || depth + 2U > online) return 0;
     if (running_writer) return UINT64_C(1000000);
+    /* This writer already owns the FIFO grant, and an idle remote CPU can
+     * run it next. Let the queued writers keep polling through the handoff. */
+    const struct kernel_task *woken = lock->woken_writer;
+    if (woken && woken->state == KERNEL_THREAD_STATE_READY && !woken->wait.on_cpu) {
+        const struct kernel_cpu *target = __atomic_load_n(&woken->ready_cpu,__ATOMIC_ACQUIRE);
+        if (target && target->logical_id != local && kernel_cpu_online(target) &&
+            __atomic_load_n(&target->current,__ATOMIC_ACQUIRE) == target->idle)
+            return UINT64_C(1000000);
+    }
     return depth ? 0 : UINT64_C(50000);
 }
 #endif
@@ -227,6 +236,9 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
 #else
         (void)acquire_waiter(lock, owner, write, metadata, irq);
 #endif
+#if BOAROS_MAX_CPUS > 1
+        if (write) lock->woken_writer = NULL;
+#endif
     } else {
         grant_available(lock, owner, write);
 #if BOAROS_COST_DIAGNOSTICS
@@ -359,6 +371,9 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
                 if (next->write) {
                     if (lock->readers || lock->writer) __builtin_trap();
                     lock->writer = next->owner;
+#if BOAROS_MAX_CPUS > 1
+                    lock->woken_writer = next->token.task;
+#endif
                 } else {
                     if (lock->readers == UINT32_MAX) __builtin_trap();
                     lock->readers++;
