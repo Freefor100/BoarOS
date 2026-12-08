@@ -356,11 +356,12 @@ static void queued_spin_case(unsigned mode,unsigned parallel,uintptr_t irq)
     scheduler.cpus=spin_cpus;spin_mode=mode;spin_irq=irq;
     spin_clock_entered=spin_clock_resume=spin_metadata_seen=0;
     entered[0]=parked[0]=granted[0]=0;
-    assert(!pthread_create(&thread,NULL,spin_waiter,NULL));queued(1);
+    assert(!pthread_create(&thread,NULL,spin_waiter,NULL));
     if(parallel) {
         while(!__atomic_load_n(&spin_clock_entered,__ATOMIC_ACQUIRE) &&
               !__atomic_load_n(&parked[0],__ATOMIC_ACQUIRE))sched_yield();
         assert(__atomic_load_n(&spin_clock_entered,__ATOMIC_ACQUIRE));
+        assert(!lock.waiters.registrations);
         if(mode==2)__atomic_store_n(&spin_clock_resume,1,__ATOMIC_RELEASE);
     }
     if(mode==2 || !parallel)
@@ -380,8 +381,9 @@ static void queued_spin_fifo(void)
     spin_mode=3;spin_irq=1;spin_clock_entered=spin_clock_resume=spin_metadata_seen=0;count=0;
     for(unsigned i=0;i<3;i++) {
         entered[i]=leave[i]=parked[i]=granted[i]=0;
-        assert(!pthread_create(&threads[i],NULL,worker,(void *)(uintptr_t)i));queued(i+1);
+        assert(!pthread_create(&threads[i],NULL,worker,(void *)(uintptr_t)i));
         if(!i)while(!__atomic_load_n(&spin_clock_entered,__ATOMIC_ACQUIRE))sched_yield();
+        else queued(i);
     }
     __atomic_store_n(&spin_clock_resume,1,__ATOMIC_RELEASE);kernel_lock_release(&owner);
     for(unsigned i=0;i<3;i++) {
@@ -424,9 +426,13 @@ static void queued_spin_owner_case(enum spin_owner_case kind,unsigned expire,uin
     spin_clock_entered=spin_clock_resume=spin_long_seen=spin_clock_finish=0;
     for(unsigned i=0;i<2;i++)entered[i]=leave[i]=parked[i]=granted[i]=0;
     if(kind==SPIN_NOT_HEAD) {
-        assert(!pthread_create(&prior,NULL,worker,(void *)(uintptr_t)1));queued(1);
+        assert(!pthread_create(&prior,NULL,worker,(void *)(uintptr_t)1));
+        for (;;) {
+            { KERNEL_RAW_SCOPE(raw, &lock.metadata); if (lock.pending_head) break; }
+            sched_yield();
+        }
     }
-    assert(!pthread_create(&thread,NULL,spin_budget_waiter,NULL));queued(kind==SPIN_NOT_HEAD?2:1);
+    assert(!pthread_create(&thread,NULL,spin_budget_waiter,NULL));
     if(kind==SPIN_NOT_HEAD) {
         while(!__atomic_load_n(&parked[0],__ATOMIC_ACQUIRE) &&
               !__atomic_load_n(&spin_clock_entered,__ATOMIC_ACQUIRE))sched_yield();

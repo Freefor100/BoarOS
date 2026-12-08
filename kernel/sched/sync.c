@@ -39,11 +39,12 @@ static inline struct kernel_raw_lock *lock_metadata(struct kernel_rwlock *lock)
 {
     return lock->shared_metadata ? lock->shared_metadata : &lock->metadata;
 }
-/* 在对象raw内一次发布登记与FIFO资格owner；本函数不睡眠。 */
-static __attribute__((noinline)) void register_waiter(struct kernel_rwlock *lock,
+/* The object lock protects both the FIFO position and later wait registration. */
+static __attribute__((noinline)) void enqueue_waiter(struct kernel_rwlock *lock,
     struct kernel_lock_waiter *waiter)
 {
-    if (kernel_wait_prepare(&lock->waiters, 0, 0, &waiter->token) != KERNEL_SCHEDULER_STATUS_OK)
+    if (BOAROS_MAX_CPUS == 1 &&
+        kernel_wait_prepare(&lock->waiters, 0, 0, &waiter->token) != KERNEL_SCHEDULER_STATUS_OK)
         __builtin_trap();
     if (lock->pending_tail) lock->pending_tail->next = waiter;
     else lock->pending_head = waiter;
@@ -52,9 +53,15 @@ static __attribute__((noinline)) void register_waiter(struct kernel_rwlock *lock
 #if BOAROS_MAX_CPUS > 1
 static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock_waiter *waiter)
 {
-    /* A later writer cannot use the next grant. Park immediately instead of
-     * burning its CPU and taking the scheduler lock to inspect an owner. */
-    if (waiter->write && lock->pending_head != waiter) return 0;
+    /* Short queues can justify polling while a writer runs on another CPU.
+     * Use the online CPU count to bound how many waiters spin, then park
+     * when the budget expires. */
+    unsigned depth = 0;
+    if (lock->pending_head != waiter) {
+        if (!waiter->write) return 0;
+        for (const struct kernel_lock_waiter *w = lock->pending_head; w && w != waiter; w = w->next)
+            if (++depth >= 4U) return 0;
+    }
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
     unsigned online=0;
     unsigned local=kernel_cpu_current()->logical_id;
@@ -63,16 +70,18 @@ static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock
         if(!kernel_cpu_online(cpu))continue;
         online++;
         struct kernel_task *task=__atomic_load_n(&cpu->current,__ATOMIC_ACQUIRE);
-        if(lock->pending_head==waiter && lock->writer && cpu->logical_id!=local &&
+        if(lock->writer && cpu->logical_id!=local &&
            task && task->state==KERNEL_THREAD_STATE_RUNNING && task->wait.on_cpu &&
            &task->io_context==lock->writer)running_writer=1;
     }
     /* CPU current can name the next stack before its switch. This snapshot
      * only selects a bounded wait, never grants ownership or pins that task. */
-    return online<2?0:running_writer?UINT64_C(1000000):UINT64_C(50000);
+    if (online < 2U || depth + 2U > online) return 0;
+    if (running_writer) return UINT64_C(1000000);
+    return depth ? 0 : UINT64_C(50000);
 }
 #endif
-/* waiter仅竞争时驻留慢路径栈；返回前结束token，且对象raw仍由调用者持有。 */
+/* The FIFO entry lives on this stack. Return with the object lock held. */
 static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *lock,
     struct kernel_io_context *owner, int write, struct kernel_raw_guard *metadata,uintptr_t irq
 #if BOAROS_COST_DIAGNOSTICS
@@ -81,33 +90,34 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
     )
 {
     struct kernel_lock_waiter waiter = {.owner = owner, .write = write};
-    register_waiter(lock, &waiter);
+    enqueue_waiter(lock, &waiter);
 #if BOAROS_MAX_CPUS > 1
-    uint64_t spin=queued_spin_budget(lock,&waiter);
+    uint64_t budget=queued_spin_budget(lock,&waiter);
+    if (budget) {
+        COST_SCOPE(spin_cost, LOCK_SPIN_TICKS);
+        kernel_raw_lock_release(metadata);
+        arch_interrupt_restore(irq);
+        uint64_t now=kernel_time_monotonic_ns(),deadline;
+        if(now<=UINT64_MAX-budget && kernel_time_deadline_from_monotonic(
+            now+budget,&deadline)==KERNEL_TIME_STATUS_OK) {
+            while(!__atomic_load_n(&waiter.granted,__ATOMIC_ACQUIRE) &&
+                  (int64_t)(arch_time_read()-deadline)<0) {}
+        }
+        (void)arch_interrupt_save();
+        kernel_raw_lock_acquire(lock_metadata(lock), metadata);
+    }
 #else
     (void)irq;
 #endif
     while (!waiter.granted) {
+#if BOAROS_MAX_CPUS > 1
+        /* Register after rechecking the grant under the same object lock.
+         * The releaser either sees this token or has already granted us. */
+        if (kernel_wait_prepare(&lock->waiters, 0, 0, &waiter.token) !=
+            KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+#endif
         struct kernel_wait_token parked = waiter.token;
         kernel_raw_lock_release(metadata);
-#if BOAROS_MAX_CPUS > 1
-        if(spin) {
-            COST_SCOPE(spin_cost, LOCK_SPIN_TICKS);
-            uint64_t budget=spin;
-            spin=0;
-            /* The FIFO waiter remains registered and owns its stack. Restore
-             * the caller's IRQ state while a remote owner can finish; neither
-             * a later arrival nor this poll may steal another waiter's grant. */
-            arch_interrupt_restore(irq);
-            uint64_t now=kernel_time_monotonic_ns(),deadline;
-            if(now<=UINT64_MAX-budget && kernel_time_deadline_from_monotonic(
-                now+budget,&deadline)==KERNEL_TIME_STATUS_OK) {
-                while(!__atomic_load_n(&waiter.granted,__ATOMIC_ACQUIRE) &&
-                      (int64_t)(arch_time_read()-deadline)<0) {}
-            }
-            (void)arch_interrupt_save();
-        }
-#endif
         enum kernel_wait_wake_reason reason;
 #if BOAROS_COST_DIAGNOSTICS
         uint64_t cost_irq=kernel_cost_lock();
@@ -123,8 +133,8 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
         /* pending中的token只在对象raw内更新；finish清局部副本，允许间隙授资格。 */
         if (kernel_wait_finish(&parked) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
         kernel_raw_lock_acquire(lock_metadata(lock), metadata);
-        /* 通知不等于资格；虚唤醒只换token，不重排FIFO的业务等待者。 */
-        if (!waiter.granted && kernel_wait_prepare(&lock->waiters, 0, 0, &waiter.token) !=
+        if (BOAROS_MAX_CPUS == 1 && !waiter.granted &&
+            kernel_wait_prepare(&lock->waiters, 0, 0, &waiter.token) !=
             KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     }
     /* 资格授予同时摘pending；局部waiter不得逃出慢路径的存活区间。 */
@@ -357,8 +367,9 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
                 next->grant_ticks = kernel_cost_clock();
 #endif
                 __atomic_store_n(&next->granted,1,__ATOMIC_RELEASE);
-                /* token定向通知；资格先于wake，非运行获得者也计入占用。 */
-                if (kernel_wait_notify(&next->token, KERNEL_WAIT_WOKEN) != KERNEL_SCHEDULER_STATUS_OK)
+                /* A polling waiter observes the grant directly. */
+                if ((BOAROS_MAX_CPUS == 1 || next->token.task) &&
+                    kernel_wait_notify(&next->token, KERNEL_WAIT_WOKEN) != KERNEL_SCHEDULER_STATUS_OK)
                     __builtin_trap();
                 if (next->write || next == boundary || (lock->pending_head && lock->pending_head->write)) {
                     done = 1;

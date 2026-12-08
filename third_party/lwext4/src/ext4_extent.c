@@ -633,8 +633,18 @@ static ext4_fsblk_t ext4_ext_find_goal(struct ext4_inode_ref *inode_ref,
 			return path[depth].block.lb_id;
 	}
 
-	/* OK. use inode's group */
-	return ext4_fs_inode_to_goal_block(inode_ref);
+	/* OK. use inode's group, spreading initial goals across upper-half lanes
+	 * so concurrent new files clear metadata prefixes and do not interleave. */
+	ext4_fsblk_t goal = ext4_fs_inode_to_goal_block(inode_ref);
+	struct ext4_sblock *sb = ext4_fs_super(inode_ref->fs);
+	uint32_t bgid = ext4_balloc_get_bgid_of_block(sb, goal);
+	uint32_t bg_blocks = ext4_blocks_in_group_cnt(sb, bgid);
+	if (bg_blocks >= 16384U && ext4_sb_get_free_blocks_cnt(sb) >= 8192U) {
+		uint32_t stride = bg_blocks / 16U;
+		uint32_t offset = bg_blocks / 2U + (inode_ref->index & 7U) * stride;
+		goal = ext4_fs_bg_idx_to_addr(sb, offset, bgid);
+	}
+	return goal;
 }
 
 /*
