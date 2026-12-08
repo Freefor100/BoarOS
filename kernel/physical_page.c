@@ -1889,7 +1889,8 @@ static __attribute__((noinline)) uint32_t physical_page_release_owner(struct phy
         physical_page_release_fatal(a, address, order, "allocated-block", address);
     if (a->metadata[page].reference_count > 1)
     {
-        a->metadata[page].reference_count--;
+        __atomic_store_n(&a->metadata[page].reference_count,
+            a->metadata[page].reference_count - 1U,__ATOMIC_RELAXED);
         page_written(work);
         return order;
     }
@@ -1920,11 +1921,13 @@ static inline __attribute__((always_inline)) void physical_page_release_at_root(
             if (!head_valid(a, &head, work))
                 physical_page_release_fatal(a,address,order,"allocated-block",address);
             if (metadata->reference_count > references) {
-                metadata->reference_count -= references;
+                __atomic_store_n(&metadata->reference_count,
+                    metadata->reference_count - references,__ATOMIC_RELAXED);
                 page_written(work);
                 return;
             }
-            metadata->reference_count = 1; /* The owner path releases the last reference. */
+            /* The owner path releases the last reference. */
+            __atomic_store_n(&metadata->reference_count,1U,__ATOMIC_RELAXED);
             page_written(work);
         } else if (references != 1) {
             physical_page_release_fatal(a,address,order,"reference-count",address);
@@ -2145,6 +2148,57 @@ static int physical_page_release_pair(struct physical_page_allocator *a,uint64_t
     return 1;
 }
 
+/* An ordered run can retire its complete subtree with one free-list insert.
+ * Only base pages whose sole owner is returning in this batch may join. */
+static unsigned release_contiguous_base_pages(struct physical_page_allocator *a,
+    const uint64_t *addresses, unsigned count, const struct physical_page_root *root,
+    struct page_work *work)
+{
+    if (count < 4 || root->order < 2) return 0;
+    uint64_t start = addresses[0];
+    uint64_t span = order_page_count(root->order) << BOAROS_PAGE_SHIFT;
+    uint64_t step = addresses[1] - start;
+    if (step != BOAROS_PAGE_SIZE && step != -(uint64_t)BOAROS_PAGE_SIZE) return 0;
+    unsigned run = 2;
+    while (run < count && addresses[run] == start + run * step &&
+           addresses[run] - root->address < span) run++;
+    for (unsigned order = 4; order >= 2; order--) {
+        unsigned pages = 1U << order;
+        if (pages > run) continue;
+        uint64_t base = step == BOAROS_PAGE_SIZE ? start : addresses[pages-1];
+        uint64_t offset = (base - root->address) >> BOAROS_PAGE_SHIFT;
+        if (offset & (pages - 1U)) continue;
+        uint32_t first = root->first_page_index + (uint32_t)offset;
+        uint64_t leaf = order_page_count(root->order) - 1U + offset;
+        struct buddy_owner walked;
+        if (!owner_walk(a,root,first,&walked,work) || walked.node!=leaf ||
+            walked.first!=first || walked.order || walked.state!=BUDDY_ALLOCATED) return 0;
+        for (unsigned i = 0; i < pages; i++) {
+            const struct physical_page_metadata *m = &a->metadata[first+i];
+            if (m->state != PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || m->order ||
+                m->reference_count != 1 || m->cache_state ||
+                tree_get(a,root,leaf+i,work) != BUDDY_ALLOCATED)
+                return 0;
+        }
+        uint64_t parent = leaf;
+        for (unsigned width = pages; width > 1;) {
+            parent = (parent - 1U) / 2U;
+            width >>= 1;
+            for (unsigned i = 0; i < width; i++)
+                if (tree_get(a,root,parent+i,work)!=BUDDY_SPLIT) return 0;
+        }
+        for (unsigned width = pages; width > 1; width >>= 1) {
+            for (unsigned i = 0; i < width; i++)
+                tree_set(a,root,leaf+i,BUDDY_INACTIVE,work);
+            leaf = (leaf - 1U) / 2U;
+        }
+        struct buddy_owner owner = {root,leaf,first,order,BUDDY_ALLOCATED};
+        physical_page_free_owner(a,base,owner,work);
+        return pages;
+    }
+    return 0;
+}
+
 void physical_page_release_batch(struct physical_page_allocator *a,
     const uint64_t *addresses, unsigned count)
 {
@@ -2165,7 +2219,8 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             struct physical_page_metadata *metadata = &a->metadata[page];
             struct buddy_owner head = {.first = page, .order = 0, .state = BUDDY_ALLOCATED};
             if (metadata->reference_count > 2 && head_valid(a, &head, &work)) {
-                metadata->reference_count -= 2;
+                __atomic_store_n(&metadata->reference_count,
+                    metadata->reference_count - 2U,__ATOMIC_RELAXED);
                 page_written(&work);
                 return;
             }
@@ -2183,6 +2238,13 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             root = root_for_address(a, address, &work);
             if (!root) physical_page_release_fatal(a, address, 0, "address-range", address);
             length = order_page_count(root->order) << BOAROS_PAGE_SHIFT;
+        }
+        if (!BOAROS_LOCK_DEBUG && count-i>=4) {
+            unsigned merged=release_contiguous_base_pages(a,addresses+i,count-i,root,&work);
+            if (merged) {
+                i += merged - 1;
+                continue;
+            }
         }
         if (root->order && i+1<count && addresses[i+1]==(address^BOAROS_PAGE_SIZE) &&
             physical_page_release_pair(a,address&~(uint64_t)BOAROS_PAGE_SIZE,root,&work)) {
@@ -2226,7 +2288,8 @@ static void acquire_order_locked(struct physical_page_allocator *a,uint64_t addr
     uint32_t page;
     uint32_t *references=page_references_locked(a,address,&page,work);
     if (a->metadata[page].order != order || *references==UINT32_MAX) __builtin_trap();
-    (*references)++;page_written(work);
+    __atomic_store_n(references,*references + 1U,__ATOMIC_RELAXED);
+    page_written(work);
 }
 
 uint32_t physical_page_cow_borrow_order(struct physical_page_allocator *a,
@@ -2239,7 +2302,8 @@ uint32_t physical_page_cow_borrow_order(struct physical_page_allocator *a,
     uint32_t count=*references;
     if (count>1) {
         if (*references==UINT32_MAX) __builtin_trap();
-        (*references)++;page_written(&work);
+        __atomic_store_n(references,count + 1U,__ATOMIC_RELAXED);
+        page_written(&work);
     }
     return count;
 }
@@ -2282,7 +2346,7 @@ void physical_page_acquire_batch(struct physical_page_allocator *a,
         struct buddy_owner head = {.first=page,.order=0,.state=BUDDY_ALLOCATED};
         uint32_t *refs = &a->metadata[page].reference_count;
         if (!head_valid(a,&head,&work) || *refs == UINT32_MAX) __builtin_trap();
-        (*refs)++;
+        __atomic_store_n(refs,*refs + 1U,__ATOMIC_RELAXED);
         page_written(&work);
     }
 }
@@ -2308,6 +2372,23 @@ unsigned physical_page_exclusive_mask(const struct physical_page_allocator *a,
     for (unsigned i=0;i<count;i++) {
         uint32_t page;
         if (*page_references_locked(a,addresses[i],&page,&work)==1) mask |= 1U<<i;
+    }
+    return mask;
+}
+
+unsigned physical_page_owned_exclusive_mask(const struct physical_page_allocator *a,
+    const uint64_t *addresses, unsigned count)
+{
+    unsigned mask = 0;
+    const struct physical_page_range *range = NULL;
+    for (unsigned i=0;i<count;i++) {
+        uint64_t address = addresses[i];
+        if (!range || address - range->base >= range->end - range->base)
+            range = page_range_for_address(a,address,NULL);
+        if (!range) __builtin_trap();
+        uint32_t page = range->first_page_index + ((address-range->base)>>BOAROS_PAGE_SHIFT);
+        if (__atomic_load_n(&a->metadata[page].reference_count,__ATOMIC_RELAXED) == 1U)
+            mask |= 1U << i;
     }
     return mask;
 }

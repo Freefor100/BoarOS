@@ -701,8 +701,7 @@ static enum kernel_heap_status allocation_information(
 }
 
 /* The heap guard owns the validated slab until its last slot is returned. */
-static int release_slab_slot(struct kernel_heap *heap, struct kernel_slab *slab,
-    uint64_t physical_address, uint32_t slot)
+static int release_slab_slot(struct kernel_heap *heap, struct kernel_slab *slab, uint32_t slot)
 {
     int was_full = slab->free_count == 0U;
     if (slab->free_count >= slab->slot_count) __builtin_trap();
@@ -718,7 +717,6 @@ static int release_slab_slot(struct kernel_heap *heap, struct kernel_slab *slab,
         if (slab->allocated[word]) __builtin_trap();
     partial_remove(heap, slab);
     slab->magic = 0U;
-    (void)physical_page_release_order(heap->page_allocator, physical_address, 0U);
     statistics_remove_pages(heap, 0U);
     return 1;
 }
@@ -763,7 +761,8 @@ void kernel_heap_release(
     if (status != KERNEL_HEAP_STATUS_OK) {
         __builtin_trap();
     }
-    (void)release_slab_slot(heap, slab, physical_address, slot_index);
+    if (release_slab_slot(heap, slab, slot_index))
+        (void)physical_page_release_order(heap->page_allocator, physical_address, 0U);
 }
 
 void kernel_heap_release_small_batch(struct kernel_heap *heap, void *const *pointers,
@@ -775,23 +774,31 @@ void kernel_heap_release_small_batch(struct kernel_heap *heap, void *const *poin
         return;
     }
     if (!heap_initialized(heap) || count > 16) __builtin_trap();
-    KERNEL_RAW_SCOPE(guard, &heap->lock);
-    if (heap->statistics.live_allocations < count) __builtin_trap();
-    struct kernel_slab *slab = NULL;
-    uint64_t physical_address = 0;
-    size_t capacity = 0;
-    for (unsigned i = 0; i < count; i++) {
-        uintptr_t pointer = (uintptr_t)pointers[i];
-        uintptr_t base = pointer & ~(uintptr_t)BOAROS_PAGE_MASK;
-        uint32_t slot;
-        if (!base || pointer == base) __builtin_trap();
-        if (base != (uintptr_t)slab) {
-            uint32_t order;
-            if (allocation_information(heap, pointers[i], &physical_address,
-                &order, &capacity, &slab, &slot, 1)) __builtin_trap();
-        } else if (allocated_slot(slab, capacity, pointer, &slot)) __builtin_trap();
-        if (release_slab_slot(heap, slab, physical_address, slot)) slab = NULL;
+    uint64_t empty[16];
+    unsigned retired = 0;
+    {
+        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        if (heap->statistics.live_allocations < count) __builtin_trap();
+        struct kernel_slab *slab = NULL;
+        uint64_t physical_address = 0;
+        size_t capacity = 0;
+        for (unsigned i = 0; i < count; i++) {
+            uintptr_t pointer = (uintptr_t)pointers[i];
+            uintptr_t base = pointer & ~(uintptr_t)BOAROS_PAGE_MASK;
+            uint32_t slot;
+            if (!base || pointer == base) __builtin_trap();
+            if (base != (uintptr_t)slab) {
+                uint32_t order;
+                if (allocation_information(heap, pointers[i], &physical_address,
+                    &order, &capacity, &slab, &slot, 1)) __builtin_trap();
+            } else if (allocated_slot(slab, capacity, pointer, &slot)) __builtin_trap();
+            if (release_slab_slot(heap, slab, slot)) {
+                empty[retired++] = physical_address;
+                slab = NULL;
+            }
+        }
     }
+    physical_page_release_batch(heap->page_allocator, empty, retired);
 }
 
 enum kernel_heap_status kernel_heap_resize(
