@@ -257,6 +257,9 @@ void kernel_page_cache_forget_node(struct kernel_page_cache *,
     struct kernel_vfs_node *);
 /* The successful batch entry keeps the mapped payload alive until put. */
 const void *kernel_page_cache_read_data(const struct kernel_page_cache_read_page *);
+/* The caller holds the batch borrows and starts inside its first valid page. */
+const void *kernel_page_cache_read_span(const struct kernel_page_cache_read_page *,
+    size_t count, size_t start, size_t limit, size_t *length, size_t *used);
 #if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS > 1)
 /* Collect the full-page prefix while the caller holds the cache borrows. */
 unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_page *,

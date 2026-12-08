@@ -590,6 +590,21 @@ static void test_batch_allocation(void)
         }
         assert(!physical_page_allocator_audit(&allocator));
     }
+    for (unsigned borrowed=0;borrowed<2;borrowed++) {
+        uint64_t first;
+        uint64_t run[8];
+        assert(!physical_page_allocate_contiguous(&allocator,3,&first));
+        for (unsigned i=0;i<8;i++) run[i]=first+(7U-i)*BOAROS_PAGE_SIZE;
+        if (borrowed) assert(!physical_page_acquire(&allocator,run[1]));
+        physical_page_release_batch(&allocator,run,8);
+        assert(physical_page_available(&allocator)==initial-borrowed);
+        if (borrowed) {
+            uint32_t remaining;
+            assert(!physical_page_reference_count(&allocator,run[1],&remaining) && remaining==1);
+            assert(!physical_page_release(&allocator,run[1]));
+        }
+        assert(!physical_page_allocator_audit(&allocator));
+    }
     void *slots[16];
     assert(kernel_heap_allocate_zeroed_batch_nosleep(&heap, 16, 512, slots) == 16);
     for (unsigned i = 0; i < 16; i++) {

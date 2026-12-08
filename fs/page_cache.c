@@ -251,7 +251,7 @@ struct kernel_page_cache_record {
 #if BOAROS_USER_SMP
     struct writeback_lane *lane;
 #endif
-    union foreground_workspace *foreground_workspace;
+    union foreground_workspace *foreground_workspace[BOAROS_MAX_CPUS];
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
 #if BOAROS_MAX_CPUS > 1
     struct kernel_mutex readahead_queue;
@@ -566,20 +566,19 @@ union foreground_workspace {
 _Static_assert(sizeof(union foreground_workspace) <= 2U*BOAROS_PAGE_SIZE,
     "foreground descriptors must fit two physical pages");
 
-/* cache保留一个空闲控制区；借出后由调用现场独占。竞争者取得独立区，
- * 不在inode I/O资格或loading页借用下等待另一批归还。
- * 原子指针只转移闲置owner；使用期仍由挂载或请求借用固定cache寿命。 */
+/* Each active CPU can keep one idle workspace. A borrowed workspace remains
+ * exclusive to that operation and may be returned on another CPU. */
 static union foreground_workspace *foreground_workspace_take(struct kernel_page_cache *cache)
 {
     union foreground_workspace *workspace=__atomic_exchange_n(
-        &cache->record->foreground_workspace,NULL,__ATOMIC_ACQUIRE);
+        &cache->record->foreground_workspace[kernel_cpu_logical_id()],NULL,__ATOMIC_ACQUIRE);
     if (!workspace && kernel_heap_allocate(cache->heap,sizeof(*workspace),(void **)&workspace)) return NULL;
     return workspace;
 }
 static void foreground_workspace_put(struct kernel_page_cache *cache,union foreground_workspace *workspace)
 {
     union foreground_workspace *empty=NULL;
-    if (__atomic_compare_exchange_n(&cache->record->foreground_workspace,&empty,
+    if (__atomic_compare_exchange_n(&cache->record->foreground_workspace[kernel_cpu_logical_id()],&empty,
         workspace,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) return;
     kernel_heap_release(cache->heap,workspace);
 }
@@ -4146,6 +4145,31 @@ const void *kernel_page_cache_read_data(const struct kernel_page_cache_read_page
     return entry->data;
 }
 
+const void *kernel_page_cache_read_span(const struct kernel_page_cache_read_page *page,
+    size_t count, size_t start, size_t limit, size_t *length, size_t *used)
+{
+    const unsigned char *data = kernel_page_cache_read_data(page);
+    size_t bytes = page->valid_bytes - start;
+    size_t covered = 1;
+    if (bytes > limit) bytes = limit;
+    while (covered < count && page->valid_bytes == BOAROS_PAGE_SIZE && bytes < limit) {
+        const struct kernel_page_cache_read_page *next = page + 1;
+        if (next->status || !next->valid_bytes ||
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+            page->cache_miss || next->cache_miss ||
+#endif
+            (uintptr_t)kernel_page_cache_read_data(next) != (uintptr_t)data + start + bytes)
+            break;
+        size_t remaining = limit - bytes;
+        bytes += next->valid_bytes < remaining ? next->valid_bytes : remaining;
+        covered++;
+        page = next;
+    }
+    *length = bytes;
+    *used = covered;
+    return data;
+}
+
 #if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS > 1)
 unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_page *pages,
     const void **data, unsigned count)
@@ -4453,6 +4477,9 @@ struct cache_read_batch_request {
     size_t count;
     int no_reuse,read_window;
     bool all_missing;
+#if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    bool empty_index;
+#endif
 };
 
 #if BOAROS_MAX_CPUS == 1
@@ -4791,8 +4818,13 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
                 page->cache_miss=1;
 #endif
-                if (!entry && !i && (!next || next->page_index-first>=request->count))
+                if (!entry && !i && (!next || next->page_index-first>=request->count)) {
                     request->all_missing=true;
+#if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                    if (request->read_window)
+                        request->empty_index=RB_EMPTY(&node->cache_pages);
+#endif
+                }
                 pending=1;
                 if (remote<0) remote=remote_cache_client();
                 if (!remote) break;
@@ -4919,7 +4951,11 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
             }
             uint64_t remaining=((size-1)>>BOAROS_PAGE_SHIFT)+1-window_first;
             window=remaining<maximum?(size_t)remaining:maximum;
-            empty_window=BOAROS_MAX_CPUS==1 && RB_EMPTY(&node->cache_pages);
+#if BOAROS_MAX_CPUS > 1
+            empty_window=request->empty_index;
+#else
+            empty_window=RB_EMPTY(&node->cache_pages);
+#endif
         }
     }
 #endif
@@ -5058,7 +5094,10 @@ static enum kernel_page_cache_status get_batch(
             count - 1 > (UINT64_MAX >> BOAROS_PAGE_SHIFT) - first)))
         return KERNEL_PAGE_CACHE_STATUS_INVALID_ARGUMENT;
     if (!count) return KERNEL_PAGE_CACHE_STATUS_OK;
-    struct cache_read_batch_request request = {cache,file,node,first,pages,count,no_reuse,read_window,false};
+    struct cache_read_batch_request request = {
+        .cache=cache, .file=file, .node=node, .first=first, .pages=pages,
+        .count=count, .no_reuse=no_reuse, .read_window=read_window,
+    };
     /* local首个缺页后交给inode资格下的重查，不重复预扫整批。remote须先
      * 取出全部热页：尚未执行的CPU0请求被取消时，后部成功项也继续有效。 */
     if (!read_cached_batch(&request,take_physical))
@@ -8422,7 +8461,7 @@ void kernel_page_cache_dontneed(struct kernel_page_cache *cache,struct kernel_vf
                     done=!entry || entry->page_index>last;
                     /* The index excludes new borrowers until the sole-owner
                      * pages have been removed. Check references in one batch. */
-                    unsigned mask=physical_page_exclusive_mask(cache->allocator,pages,selected);
+                    unsigned mask=physical_page_owned_exclusive_mask(cache->allocator,pages,selected);
                     for (;mask;mask&=mask-1) {
                         struct kernel_page_cache_entry *entry=candidates[kernel_first_set_u64(mask)];
                         if (entry->page_references_owned!=1) __builtin_trap();
@@ -9461,9 +9500,11 @@ enum kernel_page_cache_status kernel_page_cache_destroy(struct kernel_page_cache
     }
     uint64_t released=0;
     if (!drain_entries(cache,&released)) return KERNEL_PAGE_CACHE_STATUS_CLEANUP_REQUIRED;
-    union foreground_workspace *workspace=__atomic_exchange_n(
-        &cache->record->foreground_workspace,NULL,__ATOMIC_ACQUIRE);
-    if (workspace) kernel_heap_release(cache->heap,workspace);
+    for (unsigned cpu=0;cpu<BOAROS_MAX_CPUS;cpu++) {
+        union foreground_workspace *workspace=__atomic_exchange_n(
+            &cache->record->foreground_workspace[cpu],NULL,__ATOMIC_ACQUIRE);
+        if (workspace) kernel_heap_release(cache->heap,workspace);
+    }
     version_pool_close(cache->record->versions);
     if (cache->record->shadows) kernel_heap_release(cache->heap,cache->record->shadows);
     kernel_heap_release(cache->heap,cache->record);

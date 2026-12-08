@@ -753,32 +753,23 @@ static enum kernel_files_status disk_read(
                 error = part->status == KERNEL_PAGE_CACHE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
                 done = 1; break;
             }
-            const unsigned char *page=kernel_page_cache_read_data(part);
-            size_t chunk = part->valid_bytes - start, copied = 0;
-            if (chunk > request - total) chunk = request - total;
-            size_t last=i;
+            const unsigned char *page;
+            size_t chunk, copied = 0, last = i;
 #if ARCH_UACCESS_NATIVE
             /* Adjacent cache hits can share the same user copy while the
              * batch owns all of them. The copy still reports a fault prefix. */
-            while (last+1<count && part->valid_bytes==BOAROS_PAGE_SIZE &&
-                   chunk<request-total && cursor->count==1
-#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-                   && !part->cache_miss
+            if (cursor->count == 1 && i + 1 < count) {
+                size_t used;
+                page=kernel_page_cache_read_span(part,count-i,start,request-total,&chunk,&used);
+                last=i+used-1;
+                part=&pages[last];
+            } else
 #endif
-                   ) {
-                struct kernel_page_cache_read_page *next=&pages[last+1];
-                if (next->status || !next->valid_bytes ||
-#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-                    next->cache_miss ||
-#endif
-                    next->physical_address!=part->physical_address+BOAROS_PAGE_SIZE ||
-                    (uintptr_t)kernel_page_cache_read_data(next)!=(uintptr_t)page+start+chunk) break;
-                size_t length=request-total-chunk;
-                chunk+=next->valid_bytes<length?next->valid_bytes:length;
-                part=next;
-                last++;
+            {
+                page=kernel_page_cache_read_data(part);
+                chunk=part->valid_bytes-start;
+                if (chunk>request-total) chunk=request-total;
             }
-#endif
             enum kernel_uaccess_status access;
             if (cursor->count==1) {
                 uint64_t address=cursor->iov->base+cursor->offset;
@@ -819,7 +810,11 @@ static enum kernel_files_status disk_read(
             start = 0;
         }
         /* 包括错误或user fault之后未消费的成功页；不能靠下一次请求归还。 */
+#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+        if (cursor->count!=1) kernel_uaccess_write_cursor_finish(&user_copy);
+#else
         kernel_uaccess_write_cursor_finish(&user_copy);
+#endif
         kernel_page_cache_put_batch(cache, pages, count);
     }
 #if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4

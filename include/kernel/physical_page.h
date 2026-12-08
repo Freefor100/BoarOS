@@ -272,6 +272,10 @@ enum physical_page_status physical_page_reference_count(
  * owners and exclude new borrowers if the result is used to retire pages. */
 unsigned physical_page_exclusive_mask(const struct physical_page_allocator *,
     const uint64_t *addresses, unsigned count);
+/* The caller owns each base page and excludes acquisition of the first
+ * additional reference until it acts on this snapshot. */
+unsigned physical_page_owned_exclusive_mask(const struct physical_page_allocator *,
+    const uint64_t *addresses, unsigned count);
 
 enum physical_page_status physical_page_release_order(
     struct physical_page_allocator *allocator,

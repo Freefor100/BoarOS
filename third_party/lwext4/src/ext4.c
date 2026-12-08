@@ -135,32 +135,27 @@ static inline void ext4_state_end(struct ext4_state_guard *guard)
 
 struct ext4_space_guard {
     struct ext4_fs *serial;
-#if BOAROS_MAX_CPUS > 1
     struct kernel_raw_guard raw;
-#endif
 };
 static inline void ext4_space_enter(struct ext4_space_guard *guard,struct ext4_fs *fs,bool write)
 {
-#if BOAROS_MAX_CPUS > 1
-    /* The block counters share this short lock even if one boot CPU uses
-     * the serial metadata backend. Inode and journal state retain STATE. */
-    if (fs->os_locks && (!fs->ext2_format || fs->os_locks->resource_acquire)) {
+    /* Journaled reservations need only the block counters. A metadata
+     * operation can keep the serial mount qualification across I/O. */
+    if (fs->os_locks && (fs->jbd_journal ||
+        (BOAROS_MAX_CPUS > 1 && (!fs->ext2_format || fs->os_locks->resource_acquire)))) {
         kernel_raw_lock_acquire(&fs->block_space,&guard->raw);
         return;
     }
-#endif
     if (write) ext4_fs_state_lock(fs);
     else ext4_fs_state_read_lock(fs);
     guard->serial=fs;
 }
 static inline void ext4_space_leave(struct ext4_space_guard *guard)
 {
-#if BOAROS_MAX_CPUS > 1
     if (guard->raw.lock) {
         kernel_raw_lock_release(&guard->raw);
         return;
     }
-#endif
     ext4_fs_state_unlock(guard->serial);
 }
 #define EXT4_SPACE_GUARD(name, fs, write) \
