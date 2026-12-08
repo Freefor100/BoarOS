@@ -52,9 +52,15 @@ static __attribute__((noinline)) void register_waiter(struct kernel_rwlock *lock
 #if BOAROS_MAX_CPUS > 1
 static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock_waiter *waiter)
 {
-    /* A later writer cannot use the next grant. Park immediately instead of
-     * burning its CPU and taking the scheduler lock to inspect an owner. */
-    if (waiter->write && lock->pending_head != waiter) return 0;
+    /* Short queues can justify polling while a writer runs on another CPU.
+     * Use the online CPU count to bound how many waiters spin, then park
+     * when the budget expires. */
+    unsigned depth = 0;
+    if (lock->pending_head != waiter) {
+        if (!waiter->write) return 0;
+        for (const struct kernel_lock_waiter *w = lock->pending_head; w && w != waiter; w = w->next)
+            if (++depth >= 4U) return 0;
+    }
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
     unsigned online=0;
     unsigned local=kernel_cpu_current()->logical_id;
@@ -63,13 +69,15 @@ static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock
         if(!kernel_cpu_online(cpu))continue;
         online++;
         struct kernel_task *task=__atomic_load_n(&cpu->current,__ATOMIC_ACQUIRE);
-        if(lock->pending_head==waiter && lock->writer && cpu->logical_id!=local &&
+        if(lock->writer && cpu->logical_id!=local &&
            task && task->state==KERNEL_THREAD_STATE_RUNNING && task->wait.on_cpu &&
            &task->io_context==lock->writer)running_writer=1;
     }
     /* CPU current can name the next stack before its switch. This snapshot
      * only selects a bounded wait, never grants ownership or pins that task. */
-    return online<2?0:running_writer?UINT64_C(1000000):UINT64_C(50000);
+    if (online < 2U || depth + 2U > online) return 0;
+    if (running_writer) return UINT64_C(1000000);
+    return depth ? 0 : UINT64_C(50000);
 }
 #endif
 /* waiter仅竞争时驻留慢路径栈；返回前结束token，且对象raw仍由调用者持有。 */
@@ -106,6 +114,11 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
                       (int64_t)(arch_time_read()-deadline)<0) {}
             }
             (void)arch_interrupt_save();
+            if (__atomic_load_n(&waiter.granted, __ATOMIC_ACQUIRE)) {
+                if (kernel_wait_finish(&parked) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+                kernel_raw_lock_acquire(lock_metadata(lock), metadata);
+                break;
+            }
         }
 #endif
         enum kernel_wait_wake_reason reason;
