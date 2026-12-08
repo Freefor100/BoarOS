@@ -397,7 +397,7 @@ static void queued_spin_fifo(void)
     scheduler.cpus=NULL;spin_mode=0;
 }
 enum spin_owner_case { SPIN_REMOTE_RUNNING,SPIN_REMOTE_BLOCKED,SPIN_SAME_CPU,
-    SPIN_NOT_HEAD,SPIN_READERS,SPIN_REMOTE_READY };
+    SPIN_NOT_HEAD,SPIN_READERS,SPIN_REMOTE_READY,SPIN_REMOTE_GRANT };
 static void *spin_budget_waiter(void *unused)
 {
     (void)unused;initialize(1);cpu.logical_id=1;host_current.dispatch=&ready;spin_clock_reads=0;
@@ -417,12 +417,19 @@ static void queued_spin_owner_case(enum spin_owner_case kind,unsigned expire,uin
     else kernel_rwlock_write(&lock,&owner);
     memset(spin_cpus,0,sizeof(spin_cpus));spin_cpus[0].state=spin_cpus[1].state=KERNEL_CPU_ONLINE;
     spin_cpus[1].logical_id=1;spin_cpus[0].scheduler_next=&spin_cpus[1];publish_task(&spin_cpus[0],&current);
+    bool ready_writer=kind==SPIN_REMOTE_READY || kind==SPIN_REMOTE_GRANT;
     current.state=kind==SPIN_REMOTE_BLOCKED?KERNEL_THREAD_STATE_BLOCKED:
-        kind==SPIN_REMOTE_READY?KERNEL_THREAD_STATE_READY:KERNEL_THREAD_STATE_RUNNING;
-    current.wait.on_cpu=kind!=SPIN_REMOTE_READY;
+        ready_writer?KERNEL_THREAD_STATE_READY:KERNEL_THREAD_STATE_RUNNING;
+    current.wait.on_cpu=!ready_writer;
     if(kind==SPIN_SAME_CPU) {publish_task(&spin_cpus[0],NULL);publish_task(&spin_cpus[1],&current);}
+    if (kind==SPIN_REMOTE_GRANT) {
+        lock.woken_writer=&current;
+        current.ready_cpu=&spin_cpus[0];
+        spin_cpus[0].idle=&scheduler.boot_idle;
+        publish_task(&spin_cpus[0],spin_cpus[0].idle);
+    }
     scheduler.cpus=spin_cpus;spin_mode=expire?5:4;spin_irq=irq;
-    spin_long_expected=kind==SPIN_REMOTE_RUNNING && !expire;
+    spin_long_expected=(kind==SPIN_REMOTE_RUNNING || kind==SPIN_REMOTE_GRANT) && !expire;
     spin_clock_entered=spin_clock_resume=spin_long_seen=spin_clock_finish=0;
     for(unsigned i=0;i<2;i++)entered[i]=leave[i]=parked[i]=granted[i]=0;
     if(kind==SPIN_NOT_HEAD) {
@@ -453,8 +460,9 @@ static void queued_spin_owner_case(enum spin_owner_case kind,unsigned expire,uin
         __atomic_store_n(&leave[1],1,__ATOMIC_RELEASE);assert(!pthread_join(prior,NULL));
     }
     assert(!pthread_join(thread,NULL));
-    assert(entered[0] && !lock.writer && !lock.readers && !lock.pending_head &&
+    assert(entered[0] && !lock.writer && !lock.woken_writer && !lock.readers && !lock.pending_head &&
            !lock.pending_tail && !lock.waiters.registrations && !lock.waiters.borrows);
+    current.ready_cpu=NULL;
     current.state=KERNEL_THREAD_STATE_RUNNING;current.wait.on_cpu=1;
     scheduler.cpus=NULL;spin_mode=spin_long_expected=0;
 }
@@ -508,11 +516,11 @@ int main(void)
     }
     queued_spin_fifo();
     for(uintptr_t irq=0;irq<2;irq++) {
-        for(unsigned kind=SPIN_REMOTE_RUNNING;kind<=SPIN_REMOTE_READY;kind++)
+        for(unsigned kind=SPIN_REMOTE_RUNNING;kind<=SPIN_REMOTE_GRANT;kind++)
             queued_spin_owner_case(kind,0,irq);
         queued_spin_owner_case(SPIN_REMOTE_RUNNING,1,irq);
     }
-    puts("sleep lock: queued writers park without spinning; FIFO head behind a remote running writer receives extended budget; blocked/ready/same-CPU/readers retain base; all owners return");
+    puts("sleep lock: running writers and granted writers ready on idle remote CPUs allow bounded polling; busy targets and oversubscribed queues park");
     puts("sleep lock: queued grant avoids park/MM switch; 50us expiry and real single-CPU inventory retain sleeping path; IRQ, final notifier borrow and owners preserved");
     puts("sleep lock: deterministic FIFO writer boundary, reserved grants and 1/8/32 waiters passed");
 }
