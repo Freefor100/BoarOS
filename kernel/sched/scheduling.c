@@ -595,9 +595,11 @@ void kernel_scheduler_leave_user_service(void)
     COST_SCOPE(cost,SERVICE_RETURN);
 #if BOAROS_USER_SMP
     uintptr_t irq = arch_interrupt_save();
-    struct kernel_task *task = kernel_cpu_current()->current;
-    if (!task || !task->arch.user_mode || kernel_cpu_current()->logical_id ||
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    struct kernel_task *task = cpu->current;
+    if (!task || !task->arch.user_mode || cpu->logical_id ||
         !task->user_service) __builtin_trap();
+    int handoff = 0;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         scheduler_account_runtime_locked();
@@ -605,10 +607,24 @@ void kernel_scheduler_leave_user_service(void)
         finish_service_sample_locked(task);
 #endif
         scheduler_user_service_set_locked(task, 0);
+        if (!cpu->preempt_depth && !is_rt(task) && !task->sched_deadline &&
+            __atomic_load_n(&cpu->runqueue.count, __ATOMIC_RELAXED)) {
+            uint32_t mask = effective_cpu_mask(task) & ~1U;
+            if (mask) {
+                for (struct kernel_cpu *other = scheduler.cpus; other; other = other->scheduler_next) {
+                    if (other != cpu && (mask & (1U << other->logical_id)) &&
+                        kernel_cpu_online(other) &&
+                        __atomic_load_n(&other->current, __ATOMIC_ACQUIRE) == other->idle) {
+                        handoff = 1;
+                        break;
+                    }
+                }
+            }
+        }
     }
     /* 服务队列与用户资格是不同调度类；恢复时必须重查逻辑资格，
      * 即使没有新IPI，也不能让刚准备完的同级子任务越过FIFO owner。 */
-    if (scheduler_reschedule(0,0,0) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+    if (scheduler_reschedule(0,handoff,0) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     if (kernel_cpu_current()->current != task) __builtin_trap();
     arch_interrupt_restore(irq);
 #endif
@@ -1473,13 +1489,15 @@ int scheduler_local_task(const struct kernel_task *task,const struct kernel_cpu 
 void scheduler_ready_local_locked(struct kernel_task *task,struct kernel_cpu *cpu)
 {
     ready_enqueue_at_locked(task,task->wait.ready_flags,cpu);
-    /* 无绑定的任务优先复用上次执行核；该核忙时让一个空闲核尝试偷取。 */
+    /* 无绑定的任务优先复用上次执行核；该核忙时让尚未被唤醒的空闲核尝试偷取。 */
     unsigned mask=effective_cpu_mask(task);
     if ((cpu->current!=cpu->idle || cpu->runqueue.count>1) && (mask&(mask-1U))) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         for (struct kernel_cpu *other=__atomic_load_n(&scheduler.cpus,__ATOMIC_ACQUIRE);other;
              other=other->scheduler_next) {
             if (other!=cpu && (mask&(1U<<other->logical_id)) && kernel_cpu_online(other) &&
-                __atomic_load_n(&other->current,__ATOMIC_ACQUIRE)==other->idle) {
+                __atomic_load_n(&other->current,__ATOMIC_ACQUIRE)==other->idle &&
+                !kernel_cpu_schedule_requested(other)) {
                 kernel_cpu_request_schedule(other);
                 break;
             }
@@ -1643,7 +1661,7 @@ static __attribute__((noinline)) void balance_ordinary(struct kernel_cpu *cpu)
 }
 
 static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *current,
-    int blocked,int rotate,int voluntary,struct kernel_task **selected,uint64_t *deadline)
+    int blocked,int rotate,int voluntary,int consumed,struct kernel_task **selected,uint64_t *deadline)
 {
     if (!local_queue_eligible(cpu,current,blocked)) return 0;
     if (remote_rt_ready(cpu)) return 0;
@@ -1668,7 +1686,7 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
             __atomic_store_n(&current->state,KERNEL_THREAD_STATE_RUNNING,__ATOMIC_RELAXED);
         } else *selected=claim_next_locked(cpu,current,next);
     } else {
-        (void)kernel_cpu_consume_schedule(cpu);
+        if (!consumed) (void)kernel_cpu_consume_schedule(cpu);
         rotate |= cpu->rotate_other;
         cpu->rotate_other=0;
         int age_candidate=oldest && ready_wait_fair(current) &&
@@ -1710,7 +1728,7 @@ int scheduler_select_queued_after_park_locked(struct kernel_cpu *cpu,
     /* A nonempty local queue takes precedence over pulling ordinary work.
      * Keep the existing eligibility checks, including migratable RT work. */
     if (!cpu->runqueue.count) return 0;
-    return select_local_locked(cpu,cpu->current,1,0,0,selected,deadline);
+    return select_local_locked(cpu,cpu->current,1,0,0,0,selected,deadline);
 }
 
 int scheduler_select_local(int blocked,int rotate,int voluntary,struct kernel_task **selected,
@@ -1721,13 +1739,19 @@ int scheduler_select_local(int blocked,int rotate,int voluntary,struct kernel_ta
     *selected=0;
     if (cpu->preempt_depth) return 0;
     if (!blocked && !current->idle) balance_ordinary(cpu);
+    int consumed=0;
+    if (!blocked && current->idle) {
+        (void)kernel_cpu_consume_schedule(cpu);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        consumed=1;
+    }
     if (blocked || current->idle) {
         int pulled=try_pull_ordinary(cpu,current,blocked,selected,deadline);
         if (pulled) return pulled>0;
     }
     {
         KERNEL_RAW_SCOPE(guard,kernel_run_lock(cpu));
-        return select_local_locked(cpu,current,blocked,rotate,voluntary,selected,deadline);
+        return select_local_locked(cpu,current,blocked,rotate,voluntary,consumed,selected,deadline);
     }
 }
 #endif
