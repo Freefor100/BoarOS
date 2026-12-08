@@ -363,10 +363,8 @@ enum physical_page_status physical_page_allocator_init(
 #if PHYSICAL_PAGE_PIPE_CACHES
     for (index=0;index<PHYSICAL_PAGE_PIPE_CACHES;index++) result.pipe_caches[index]=0;
 #endif
-#if BOAROS_MAX_CPUS == 1
     result.base_spare_count = 0;
     for (index = 0; index < PHYSICAL_PAGE_BASE_BATCH; index++) result.base_spares[index] = 0;
-#endif
     result.metadata_address = PHYSICAL_PAGE_NONE;
     result.metadata_pages = 0U;
     result.range_count = 0U;
@@ -481,7 +479,7 @@ static enum physical_page_status physical_page_allocate_bootstrap(
         }
 
         allocator->recycled_head = next;
-        allocator->available_pages--;
+        __atomic_store_n(&allocator->available_pages,allocator->available_pages-1,__ATOMIC_RELAXED);
         note_allocated_peak(allocator);
         *address = result;
         return PHYSICAL_PAGE_STATUS_OK;
@@ -494,7 +492,7 @@ static enum physical_page_status physical_page_allocate_bootstrap(
             uint64_t result = range->next;
 
             range->next += BOAROS_PAGE_SIZE;
-            allocator->available_pages--;
+            __atomic_store_n(&allocator->available_pages,allocator->available_pages-1,__ATOMIC_RELAXED);
             note_allocated_peak(allocator);
             *address = result;
             return PHYSICAL_PAGE_STATUS_OK;
@@ -551,7 +549,7 @@ static void physical_page_release_bootstrap(
                                     "bootstrap-release-access", address);
     }
     allocator->recycled_head = address;
-    allocator->available_pages++;
+    __atomic_store_n(&allocator->available_pages,allocator->available_pages+1,__ATOMIC_RELAXED);
 }
 
 static uint64_t order_page_count(uint32_t order) { return UINT64_C(1) << order; }
@@ -1382,9 +1380,7 @@ static unsigned reclaim_pipe_spares_locked(struct physical_page_allocator *,stru
 #if PHYSICAL_PAGE_PIPE_CACHES
 static unsigned reclaim_pipe_caches_locked(struct physical_page_allocator *,struct page_work *);
 #endif
-#if BOAROS_MAX_CPUS == 1
 static unsigned drain_base_spares_locked(struct physical_page_allocator *, struct page_work *);
-#endif
 
 static uint32_t find_free_order(struct physical_page_allocator *a,uint32_t order,struct page_work *work)
 {
@@ -1406,9 +1402,7 @@ static enum physical_page_status allocate_order_locked(struct physical_page_allo
 #if PHYSICAL_PAGE_PIPE_CACHES
         reclaimed += reclaim_pipe_caches_locked(a, work);
 #endif
-#if BOAROS_MAX_CPUS == 1
         if (a->base_spare_count) reclaimed += drain_base_spares_locked(a, work);
-#endif
         if (!reclaimed) return PHYSICAL_PAGE_STATUS_EMPTY;
         found=find_free_order(a,order,work);
         if (found>PHYSICAL_PAGE_MAX_ORDER) return PHYSICAL_PAGE_STATUS_EMPTY;
@@ -1440,7 +1434,7 @@ static enum physical_page_status allocate_order_locked(struct physical_page_allo
     }
     tree_set(a, owner.root, owner.node, BUDDY_ALLOCATED, work);
     mark_head(a, page, order, PHYSICAL_PAGE_STATE_ALLOCATED_HEAD, work);
-    a->available_pages -= order_page_count(order);
+    __atomic_store_n(&a->available_pages,a->available_pages-order_page_count(order),__ATOMIC_RELAXED);
     note_allocated_peak(a);
     *address = pa;
     if (allocated) {
@@ -1639,7 +1633,9 @@ unsigned physical_page_allocate_batch(struct physical_page_allocator *a,
 
 int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 {
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS > 1
+    if (kernel_cpu_get_boot_count()!=1) return 0;
+#endif
     if (!address || !allocator_initialized(a) || !physical_page_allocator_is_finalized(a)) __builtin_trap();
     kernel_assert_can_block();
     struct physical_page_reclaim_hooks hooks = {0};
@@ -1668,9 +1664,6 @@ int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
     if (supplied) { COST_ADD(PAGE_ACCEPTED, 1); COST_IO_ADD(7, 1); }
     else COST_ADD(PAGE_FAILURES, 1);
     return supplied;
-#else
-    return physical_page_allocate_batch(a, address, 1) != 0;
-#endif
 }
 
 static enum physical_page_status allocate_contiguous(
@@ -1873,7 +1866,7 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
     if (!free_insert(a, owner.first, owner.order, work))
         physical_page_release_fatal(a, address, order, "free-list-insert",
                                     owner_address(&owner));
-    a->available_pages += pages;
+    __atomic_store_n(&a->available_pages,a->available_pages+pages,__ATOMIC_RELAXED);
 }
 
 static __attribute__((noinline)) uint32_t physical_page_release_owner(struct physical_page_allocator *a,
@@ -1951,7 +1944,6 @@ static inline __attribute__((always_inline)) void physical_page_release_buddy(
     physical_page_release_at_root(a, address, order, references, root, work);
 }
 
-#if BOAROS_MAX_CPUS == 1
 static unsigned drain_base_spares_locked(struct physical_page_allocator *a, struct page_work *work)
 {
     unsigned count = a->base_spare_count;
@@ -1959,16 +1951,11 @@ static unsigned drain_base_spares_locked(struct physical_page_allocator *a, stru
         physical_page_release_buddy(a, a->base_spares[--a->base_spare_count], 0, 1, work);
     return count;
 }
-#endif
 
 void physical_page_drain_base_spares(struct physical_page_allocator *a)
 {
-#if BOAROS_MAX_CPUS == 1
     PAGE_METADATA_SCOPE(work, a);
     drain_base_spares_locked(a, &work);
-#else
-    (void)a;
-#endif
 }
 
 /* Bit zero distinguishes an owned physical page at address zero from empty. */
@@ -2438,14 +2425,9 @@ uint64_t physical_page_available(
     if (!allocator_initialized(allocator)) {
         return 0U;
     }
-#if BOAROS_MAX_CPUS == 1
-    /* The allocator's writers all exclude local interrupts. Only the
-     * counter is observed here; no allocator lists are traversed. */
-    KERNEL_IRQ_SCOPE(guard);
-#else
-    KERNEL_RAW_SCOPE(guard, (struct kernel_raw_lock *)&allocator->lock);
-#endif
-    return allocator->available_pages;
+    /* Watermarks sample only this counter. Allocation and return keep their
+     * existing protection for buddy membership and reserve ownership. */
+    return __atomic_load_n(&allocator->available_pages,__ATOMIC_RELAXED);
 }
 
 uint64_t physical_page_metadata_pages(

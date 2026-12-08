@@ -24,6 +24,40 @@
     /* No single user access crosses a 4 KiB page boundary. */
     tst     \user, #7
     b.ne    .Lbyte\@
+#if BOAROS_MAX_CPUS > 1
+    .if \to_user
+    cmp     x2, #64
+    b.lo    .Lgroup32\@
+    sub     x2, x2, #64
+.Lgroup64\@:
+    ldp     x3, x4, [x1]
+    ldp     x5, x6, [x1, #16]
+    ldp     x7, x8, [x1, #32]
+    ldp     x10, x11, [x1, #48]
+.Lwide_store0:
+    sttr    x3, [x0]
+.Lwide_store8:
+    sttr    x4, [x0, #8]
+.Lwide_store16:
+    sttr    x5, [x0, #16]
+.Lwide_store24:
+    sttr    x6, [x0, #24]
+.Lwide_store32:
+    sttr    x7, [x0, #32]
+.Lwide_store40:
+    sttr    x8, [x0, #40]
+.Lwide_store48:
+    sttr    x10, [x0, #48]
+.Lwide_store56:
+    sttr    x11, [x0, #56]
+    add     x0, x0, #64
+    add     x1, x1, #64
+    subs    x2, x2, #64
+    b.hs    .Lgroup64\@
+    add     x2, x2, #64
+.Lgroup32\@:
+    .endif
+#endif
     cmp     x2, #32
     b.lo    .Lwords\@
     /* Bias the count by one group so the loop can subtract and test
@@ -124,6 +158,19 @@
     mov     x0, x2
     mov     x1, x9
     ret
+#if BOAROS_MAX_CPUS > 1
+    .if \to_user
+    /* x2 excludes the current group. Add the stores from the fault onward. */
+    .irp n,0,8,16,24,32,40,48,56
+.Lwide_fault\n:
+    add     x2, x2, #(64-\n)
+    b .Lwide_fault_done
+    recover .Lwide_store\n,.Lwide_fault\n
+    .endr
+.Lwide_fault_done:
+    b .Lfault\@
+    .endif
+#endif
     .size   \name, . - \name
     recover .Lbulk0\@, .Lbulk_fault\@
     recover .Lbulk8\@, .Lpartial8\@

@@ -32,8 +32,10 @@ struct ext4_operation {
     uint64_t reserved_blocks;
     uint32_t reserved_inodes;
     struct ext4_delalloc *delalloc;
-    struct file_write_span *delalloc_spans;
-    unsigned delalloc_span_count;
+    union {
+        struct { const struct file_write_span *spans; unsigned count; } vector;
+        struct { uint64_t first, last; } range;
+    } delalloc_plan;
     struct ext4_small_writeback *small_writeback;
     uint64_t delalloc_credit, delalloc_used, delalloc_extent_used;
     enum ext4_extent_allocation extent_allocation;
@@ -62,6 +64,7 @@ struct ext4_operation {
     bool log_reservation_failed;
     bool memory_reservation_failed;
     bool append_allocation;
+    bool delalloc_contiguous;
 };
 
 #endif

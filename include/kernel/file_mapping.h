@@ -34,6 +34,7 @@ void kernel_file_mapping_init(struct kernel_vfs_node *node);
 int kernel_file_mapping_prepare(struct kernel_vfs_node *node);
 void kernel_file_mapping_destroy(struct kernel_vfs_node *node);
 int kernel_file_mapping_empty(struct kernel_vfs_node *node);
+int kernel_file_mapping_has_mappings(const struct kernel_vfs_node *node);
 int kernel_file_mapping_register(struct kernel_file_mapping *mapping);
 void kernel_file_mapping_stop(struct kernel_file_mapping *mapping);
 void kernel_file_mapping_drain(struct kernel_file_mapping *mapping);

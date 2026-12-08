@@ -3106,8 +3106,12 @@ static inline __attribute__((always_inline)) unsigned try_pin_user_batch(const s
     if (closed == 1 || (closed && access == KERNEL_MM_WRITE)) return 0;
     uint64_t pages[KERNEL_MM_USER_READ_BATCH];
     unsigned ready = 0;
+#if defined(__riscv) || defined(__loongarch__)
 #if defined(__riscv)
     count=riscv_sv39_user_accessible_pages(&record->space,first,count,access,pages);
+#else
+    count=la_mmu_accessible_base_pages(&record->space,first,count,access,pages);
+#endif
     for (;ready<count;ready++) {
         if (record->has_secret_mappings && kernel_secretmem_page_protected(pages[ready])) break;
         if (access == KERNEL_MM_WRITE && record->alias_resident_count) {
@@ -3119,11 +3123,15 @@ static inline __attribute__((always_inline)) unsigned try_pin_user_batch(const s
     }
 #else
     for (; ready < count; ready++) {
+        uint64_t address = first + (uint64_t)ready * BOAROS_PAGE_SIZE;
         struct kernel_mm_mapping mapping;
-        if (lookup_user_mapping(record, first + (uint64_t)ready * BOAROS_PAGE_SIZE,
-            access, &mapping) || mapping.order) break;
+        if (lookup_user_mapping(record, address, access, &mapping) || mapping.order) break;
         pages[ready] = mapping.physical_address & ~BOAROS_PAGE_MASK;
         if (record->has_secret_mappings && kernel_secretmem_page_protected(pages[ready])) break;
+        if (access == KERNEL_MM_WRITE && record->alias_resident_count) {
+            struct mm_file_alias_resident *resident = file_alias_resident(find_file_resident(record, address));
+            if (resident && kernel_page_cache_alias_active(&resident->alias)) break;
+        }
         if (physical_page_map_owned(mm->allocator, pages[ready], &pins[ready].page)) break;
     }
 #endif
@@ -3317,7 +3325,7 @@ bool kernel_mm_copy_cache_to_ready_user_pages_exact(const struct kernel_mm *mm, 
 }
 #endif
 
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if defined(__riscv)
 bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t address,
     void *destination)
 {
@@ -3332,35 +3340,45 @@ bool kernel_mm_copy_ready_to_private_page(const struct kernel_mm *mm, uint64_t a
     void *source[2];
     unsigned ready = 0;
 
-    /* On one CPU, keeping the task running keeps the verified mappings
-     * live. The destination has no readers and cannot alias user memory. */
+#if BOAROS_MAX_CPUS == 1
+    /* On one CPU, keeping the task running keeps the verified mappings live. */
     kernel_preempt_disable();
-    {
-        KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
-        if (pin_admission_closed(record) != 1 && !record->pending_retirement) {
-            unsigned mapped = riscv_sv39_user_accessible_pages(&record->space,
-                address - skew, count, KERNEL_MM_READ, physical);
-            for (; ready < mapped; ready++) {
-                if (record->has_secret_mappings && kernel_secretmem_page_protected(physical[ready]))
-                    break;
-                if (!mm_map_owned_fast(mm->allocator, physical[ready], &source[ready]))
-                    break;
-            }
+#endif
+    KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
+    if (pin_admission_closed(record) != 1 && !record->pending_retirement) {
+        unsigned mapped = riscv_sv39_user_accessible_pages(&record->space,
+            address - skew, count, KERNEL_MM_READ, physical);
+        for (; ready < mapped; ready++) {
+            if (record->has_secret_mappings && kernel_secretmem_page_protected(physical[ready]))
+                break;
+            if (!mm_map_owned_fast(mm->allocator, physical[ready], &source[ready]))
+                break;
         }
     }
+#if BOAROS_MAX_CPUS == 1
+    kernel_raw_read_scope_release(&guard);
+#endif
     if (ready == count) {
         COST_SCOPE(copy, UACCESS_COPY_TICKS);
-        size_t first = BOAROS_PAGE_SIZE - skew;
-        memcpy(destination, (const unsigned char *)source[0] + skew, first);
-        if (skew) memcpy((unsigned char *)destination + first, source[1], skew);
+        if (!skew) {
+            riscv_copy_page(destination, source[0]);
+        } else {
+            size_t first = BOAROS_PAGE_SIZE - skew;
+            memcpy(destination, (const unsigned char *)source[0] + skew, first);
+            memcpy((unsigned char *)destination + first, source[1], skew);
+        }
         COST_ADD(UACCESS_COPY_BYTES, BOAROS_PAGE_SIZE);
         COST_ADD(COPY_FROM_USER, BOAROS_PAGE_SIZE);
         COST_IO_ADD(3, BOAROS_PAGE_SIZE);
     }
+#if BOAROS_MAX_CPUS == 1
     kernel_preempt_enable();
+#endif
     return ready == count;
 }
+#endif
 
+#if defined(__riscv) && BOAROS_MAX_CPUS == 1
 static inline __attribute__((always_inline)) unsigned copy_to_ready_user_pages_impl(
     struct kernel_mm *mm, uint64_t first,
     const void *const *source, unsigned count, bool require_all)
@@ -3512,19 +3530,35 @@ void kernel_mm_unpin_user_read_batch(struct kernel_mm_user_pin *pins, unsigned c
     if (count) unpin_user_pages(pins,count);
 }
 
-#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS > 1
 static void copy_ready_page_borrows(const struct kernel_mm_user_pin *pins,
     const void *const *source, unsigned count)
 {
     {
         COST_SCOPE(copy, UACCESS_COPY_TICKS);
         for (unsigned i = 0; i < count; i++)
-            if (pins[i].page != source[i]) riscv_copy_page(pins[i].page, source[i]);
+            if (pins[i].page != source[i])
+#if defined(__riscv)
+                riscv_copy_page(pins[i].page, source[i]);
+#else
+                memcpy(pins[i].page, source[i], BOAROS_PAGE_SIZE);
+#endif
     }
     COST_ADD(COPY_TO_USER, count * BOAROS_PAGE_SIZE);
     COST_ADD(UACCESS_COPY_BYTES, count * BOAROS_PAGE_SIZE);
 }
 
+#if defined(__loongarch__)
+bool kernel_mm_copy_to_ready_user_run(struct kernel_mm *mm, uint64_t address,
+    const void *const *source, unsigned count)
+{
+    struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
+    unsigned ready = try_pin_user_batch(mm, address, count, pins, KERNEL_MM_WRITE);
+    if (ready == count) copy_ready_page_borrows(pins, source, count);
+    if (ready) unpin_user_pages(pins, ready);
+    return ready == count;
+}
+#else
 bool kernel_mm_copy_to_ready_user_iov_pages_exact(struct kernel_mm *mm,
     const struct kernel_uaccess_iovec *iov, unsigned vectors,
     const void *const *source, unsigned count)
@@ -3552,6 +3586,7 @@ release:
     }
     return ready==count;
 }
+#endif
 #endif
 
 enum kernel_mm_status kernel_mm_vma_enable(

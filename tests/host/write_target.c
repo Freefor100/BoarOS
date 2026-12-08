@@ -20,9 +20,18 @@ static unsigned source_pin_entered,source_editor_done,source_pin_armed,source_ed
 enum kernel_uaccess_status __wrap_kernel_uaccess_pin_user_page(struct kernel_mm *space,uint64_t address,
     uint32_t access,struct kernel_mm_user_pin *pin)
 {
-    enum kernel_uaccess_status status=fixture_uaccess_pin(space,address,access,pin);
-    if(!status && source_pin_armed && address==UINT64_C(0x300000)+BOAROS_PAGE_SIZE/3) {
-        source_pin_armed=0;__atomic_store_n(&source_pin_entered,1,__ATOMIC_RELEASE);
+    return fixture_uaccess_pin(space,address,access,pin);
+}
+
+enum kernel_uaccess_status __real_kernel_uaccess_pin_user_pair(struct kernel_mm *,uint64_t,uint64_t,
+    uint32_t,struct kernel_mm_user_pin *,unsigned *);
+enum kernel_uaccess_status __wrap_kernel_uaccess_pin_user_pair(struct kernel_mm *space,uint64_t first,
+    uint64_t second,uint32_t access,struct kernel_mm_user_pin *pins,unsigned *count)
+{
+    enum kernel_uaccess_status status=__real_kernel_uaccess_pin_user_pair(space,first,second,
+        access,pins,count);
+    if (!status && source_pin_armed && first==UINT64_C(0x300000)+BOAROS_PAGE_SIZE/3) {
+        source_pin_armed=0;__atomic_store_n(&source_pin_entered,*count,__ATOMIC_RELEASE);
         while(mm_test_parked(1)==source_editor_parked)sched_yield();
     }
     return status;
@@ -198,27 +207,36 @@ static void *source_editor(void *unused)
     assert(!kernel_mm_mprotect(&mm,SOURCE_ADDRESS+BOAROS_PAGE_SIZE,BOAROS_PAGE_SIZE,0));
     __atomic_store_n(&source_editor_done,1,__ATOMIC_RELEASE);mm_test_finish();return NULL;
 }
-static void source_editor_prefix(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
-    struct kernel_page_cache *cache)
+static void source_editor_write(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
+    struct kernel_page_cache *cache,bool second_resident)
 {
     struct kernel_files local={0};
-    struct kernel_open_file_description *file=target_file(heap,mount,&local,"/source-editor");
+    struct kernel_open_file_description *file=target_file(heap,mount,&local,
+        second_resident?"/source-editor-pair":"/source-editor-prefix");
     size_t copied,prefix=BOAROS_PAGE_SIZE-BOAROS_PAGE_SIZE/3;
     memset(actual,0x71,BOAROS_PAGE_SIZE);
     assert(!kernel_vfs_pwrite(&file->file,0,actual,BOAROS_PAGE_SIZE,&copied) && copied==BOAROS_PAGE_SIZE);
     uint64_t observed=0;assert(!kernel_vfs_sync(&file->file,0,&observed));
     if(cache)assert(!kernel_page_cache_invalidate_node(cache,kernel_open_file_node(file)));
     assert(!kernel_copy_to_user(&mm,SOURCE_ADDRESS+BOAROS_PAGE_SIZE/3,expected,BOAROS_PAGE_SIZE,&copied) && copied==BOAROS_PAGE_SIZE);
+    if (!second_resident)
+        assert(!kernel_mm_madvise(&mm,SOURCE_ADDRESS+BOAROS_PAGE_SIZE,BOAROS_PAGE_SIZE,
+            KERNEL_MM_ADVICE_DONTNEED));
     source_pin_entered=source_editor_done=0;source_pin_armed=1;source_editor_parked=mm_test_parked(1);
     pthread_t editor;assert(!pthread_create(&editor,NULL,source_editor,NULL));
     int64_t result;
-    assert(!kernel_files_write(&local,&mm,0,SOURCE_ADDRESS+BOAROS_PAGE_SIZE/3,BOAROS_PAGE_SIZE,&result) && result==(int64_t)prefix);
+    size_t written=second_resident?BOAROS_PAGE_SIZE:prefix;
+    assert(!kernel_files_write(&local,&mm,0,SOURCE_ADDRESS+BOAROS_PAGE_SIZE/3,BOAROS_PAGE_SIZE,&result) &&
+        result==(int64_t)written);
     assert(!pthread_join(editor,NULL) && source_editor_done && mm_test_parked(1)>source_editor_parked);
+    assert(source_pin_entered==(second_resident?2U:1U));
     assert(!kernel_mm_mprotect(&mm,SOURCE_ADDRESS+BOAROS_PAGE_SIZE,BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE));
     assert(!kernel_open_file_pread(file,0,actual,sizeof(actual),&copied) && copied==BOAROS_PAGE_SIZE);
-    assert(!memcmp(actual,expected,prefix));for(size_t i=prefix;i<BOAROS_PAGE_SIZE;i++)assert(actual[i]==0x71);
+    assert(!memcmp(actual,expected,written));
+    for(size_t i=written;i<BOAROS_PAGE_SIZE;i++)assert(actual[i]==0x71);
     assert(!kernel_files_release(&local) && !kernel_io_context_current()->user_pins);
-    puts("PASS source MM edit after first pin: nonblocking second page, completed prefix and preserved old tail");
+    puts(second_resident ? "PASS source MM edit waits for both resident pages" :
+        "PASS source MM edit after an absent second page: completed prefix and preserved old tail");
 }
 static void pinned_resize_busy(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
     struct kernel_page_cache *cache)
@@ -338,7 +356,9 @@ int main(int argc,char **argv)
     complete_target_pages(&heap,memory,NULL,0);complete_target_pages(&heap,memory,NULL,1);
     source_fault_prefix(&heap,memory,NULL,0);source_fault_prefix(&heap,memory,NULL,1);
     scattered_sources(&heap,memory,NULL,0);scattered_sources(&heap,memory,NULL,1);
-    mapped_source_overlap(&heap,memory);source_editor_prefix(&heap,memory,NULL);write_page_fragments(&heap,memory);
+    mapped_source_overlap(&heap,memory);
+    source_editor_write(&heap,memory,NULL,false);source_editor_write(&heap,memory,NULL,true);
+    write_page_fragments(&heap,memory);
     assert(!kernel_vfs_unmount(memory));
     }
     image=open(argv[1],O_RDWR);assert(image>=0);struct stat info;assert(!fstat(image,&info));
@@ -352,7 +372,7 @@ int main(int argc,char **argv)
     source_fault_prefix(&heap,&mount,&cache,0);source_fault_prefix(&heap,&mount,&cache,1);
     scattered_sources(&heap,&mount,&cache,0);scattered_sources(&heap,&mount,&cache,1);
     mapped_source_overlap(&heap,&mount);
-    source_editor_prefix(&heap,&mount,&cache);
+    source_editor_write(&heap,&mount,&cache,false);source_editor_write(&heap,&mount,&cache,true);
     write_page_fragments(&heap,&mount);pinned_resize_busy(&heap,&mount,&cache);
     }
     cold_block_overwrite(&heap,&mount,&cache);

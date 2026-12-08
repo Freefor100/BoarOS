@@ -293,7 +293,7 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     size_t copied;
     assert(!kernel_open_file_pread(file,0,prefix,sizeof(prefix),&copied) && copied==sizeof(prefix));
     before=readahead_stats(cache);
-    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,100,0).cookie);
+    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,100,0,0).cookie);
     wait_prediction(cache,before.readahead_completed+1);
     after=readahead_stats(cache);
     assert(after.readahead_batches==before.readahead_batches+1);
@@ -307,7 +307,7 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     __atomic_store_n(&cluster_entered,0,__ATOMIC_RELAXED);
     __atomic_store_n(&release_cluster,0,__ATOMIC_RELAXED);
     __atomic_store_n(&reject_cluster,1,__ATOMIC_RELEASE);
-    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),first,predicted,0).cookie);
+    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),first,predicted,0,0).cookie);
     uint64_t deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
     while (!__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE) && kernel_time_monotonic_ns()<deadline)
         sched_yield();
@@ -340,13 +340,13 @@ static void wide_stream(struct kernel_open_file_description *file,struct kernel_
     __atomic_store_n(&release_cluster,0,__ATOMIC_RELAXED);
     __atomic_store_n(&reject_cluster,1,__ATOMIC_RELEASE);
     struct kernel_vfs_node *node=kernel_open_file_node(file);
-    struct kernel_page_cache_prediction head=kernel_page_cache_readahead(cache,node,first,predicted,0);
+    struct kernel_page_cache_prediction head=kernel_page_cache_readahead(cache,node,first,predicted,0,0);
     assert(head.cookie);
     deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
     while (!__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE) && kernel_time_monotonic_ns()<deadline)
         sched_yield();
     assert(__atomic_load_n(&cluster_entered,__ATOMIC_ACQUIRE));
-    struct kernel_page_cache_prediction tail=kernel_page_cache_readahead(cache,node,head.end,predicted,head.cookie);
+    struct kernel_page_cache_prediction tail=kernel_page_cache_readahead(cache,node,head.end,predicted,head.cookie,0);
     assert(tail.cookie==head.cookie && tail.end>head.end);
     assert(readahead_stats(cache).readahead_queued==before.readahead_queued+2);
     kernel_page_cache_cancel_readahead(cache,head.cookie);
@@ -363,12 +363,12 @@ static void demand_during_preparation(struct kernel_open_file_description *file,
     struct kernel_page_cache *cache)
 {
     cold_stream(file,cache);
-    const unsigned pages=KERNEL_PAGE_CACHE_STREAM_PAGES<96 ? KERNEL_PAGE_CACHE_STREAM_PAGES : 96;
+    const unsigned pages=KERNEL_PAGE_CACHE_STREAM_PAGES<88 ? KERNEL_PAGE_CACHE_STREAM_PAGES : 88;
     static unsigned char buffer[65536];
     const unsigned prefix=sizeof(buffer)/BOAROS_PAGE_SIZE;
     struct kernel_page_cache_statistics before=readahead_stats(cache);
     __atomic_store_n(&pause_preparation,1,__ATOMIC_RELEASE);
-    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,pages,0).cookie);
+    assert(kernel_page_cache_readahead(cache,kernel_open_file_node(file),0,pages,0,0).cookie);
     uint64_t deadline=kernel_time_monotonic_ns()+UINT64_C(2000000000);
     while (!__atomic_load_n(&preparation_entered,__ATOMIC_ACQUIRE) &&
            kernel_time_monotonic_ns()<deadline) sched_yield();
@@ -377,14 +377,39 @@ static void demand_during_preparation(struct kernel_open_file_description *file,
     size_t copied=0;
     assert(!kernel_open_file_pread(file,0,buffer,sizeof(buffer),&copied));
     assert(copied==sizeof(buffer) && !memcmp(buffer,contents,copied));
+
+    /* This window is queued behind the worker paused in the first one.
+     * Demand can fill its remaining pages before the worker resumes. */
+    uint64_t queued=pages;
+    struct kernel_vfs_node *node=kernel_open_file_node(file);
+    struct kernel_page_cache_prediction next=kernel_page_cache_readahead(cache,node,queued,4,0,0);
+    assert(next.cookie && next.end==queued+4U);
+    struct kernel_page_cache_read_page demand;
+    assert(!kernel_page_cache_get_forward_page(cache,&file->file,queued,&demand,
+        KERNEL_PAGE_CACHE_READ_QUEUED_AHEAD));
+    assert(demand.valid_bytes==BOAROS_PAGE_SIZE &&
+        !memcmp(kernel_page_cache_read_data(&demand),contents+queued*BOAROS_PAGE_SIZE,demand.valid_bytes));
+    kernel_page_cache_put_batch(cache,&demand,1);
+    cached_page(file,queued+3U);
+    assert(!kernel_page_cache_resident(cache,&file->file,queued+4U));
+    struct kernel_page_cache_prediction same=kernel_page_cache_readahead(cache,node,
+        next.end,4,next.cookie,next.end-1);
+    assert(same.cookie==next.cookie && same.end==next.end);
+    struct kernel_page_cache_prediction advance=kernel_page_cache_readahead(cache,node,
+        next.end,4,next.cookie,next.end);
+    assert(advance.cookie==next.cookie && advance.end==next.end+4U);
+
     __atomic_store_n(&resume_preparation,1,__ATOMIC_RELEASE);
-    wait_prediction(cache,before.readahead_completed+1);
+    wait_prediction(cache,before.readahead_completed+2);
 
     struct kernel_page_cache_statistics after=readahead_stats(cache);
-    assert(after.readahead_batches==before.readahead_batches+1);
-    assert(after.readahead_loaded==before.readahead_loaded+pages-prefix);
+    assert(after.readahead_batches==before.readahead_batches+2);
+    assert(after.readahead_loaded==before.readahead_loaded+pages-prefix+4U);
     for (unsigned i=0;i<pages;i++) cached_page(file,i);
+    cached_page(file,advance.end-1);
     puts("PASS concurrent demand preserves the prepared readahead suffix");
+    puts("PASS demand fills a queued window while the readahead worker is occupied");
+    puts("PASS consumed prefetch window moves to its successor in the same queue slot");
 }
 
 static void forward_seek_prediction(struct kernel_open_file_description *file,struct kernel_page_cache *cache)

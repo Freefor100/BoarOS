@@ -141,10 +141,10 @@ struct ext4_space_guard {
 };
 static inline void ext4_space_enter(struct ext4_space_guard *guard,struct ext4_fs *fs,bool write)
 {
-    /* A serial backend can keep borrowing its existing STATE qualification.
-     * The parallel port only protects the free/reserved/delayed block tuple. */
 #if BOAROS_MAX_CPUS > 1
-    if (fs->os_locks && fs->os_locks->resource_acquire) {
+    /* The block counters share this short lock even if one boot CPU uses
+     * the serial metadata backend. Inode and journal state retain STATE. */
+    if (fs->os_locks && (!fs->ext2_format || fs->os_locks->resource_acquire)) {
         kernel_raw_lock_acquire(&fs->block_space,&guard->raw);
         return;
     }
@@ -294,10 +294,15 @@ static uint64_t delalloc_publish(struct ext4_operation *operation)
             count+=delalloc_spans(batch->files[i]->delalloc,batch->sets[i].spans,
                 batch->sets[i].count,block,true);
         operation->small_writeback=NULL;
-    } else if (operation->delalloc)
-        count=delalloc_spans(operation->delalloc,operation->delalloc_spans,
-            operation->delalloc_span_count,block,true);
-    else return 0;
+    } else if (operation->delalloc) {
+        if (operation->delalloc_contiguous)
+            count=delalloc_range(operation->delalloc,operation->delalloc_plan.range.first,
+                operation->delalloc_plan.range.last,true);
+        else
+            count=delalloc_spans(operation->delalloc,operation->delalloc_plan.vector.spans,
+                operation->delalloc_plan.vector.count,block,true);
+        operation->delalloc=NULL;
+    } else return 0;
     if (count!=operation->delalloc_credit)__builtin_trap();
     return count;
 }
@@ -4771,6 +4776,22 @@ static int ext4_zero_file_range(struct ext4_inode_ref *ref,
     return EOK;
 }
 
+/* The caller holds STATE. The detached chain can be freed after unlocking. */
+static struct ext4_delalloc_chunk *delalloc_take_retired(struct ext4_delalloc *delalloc)
+{
+    if (!delalloc || !__atomic_load_n(&delalloc->retired,__ATOMIC_RELAXED)) return NULL;
+    return __atomic_exchange_n(&delalloc->retired,NULL,__ATOMIC_RELAXED);
+}
+
+static void delalloc_free_retired(struct ext4_delalloc_chunk *retired)
+{
+    while (retired) {
+        struct ext4_delalloc_chunk *next=retired->next;
+        ext4_free(retired);
+        retired=next;
+    }
+}
+
 void ext4_file_drain_reservations(ext4_file *file)
 {
     /* Empty overwrite batches have no retired reservation storage. The hint
@@ -4778,8 +4799,8 @@ void ext4_file_drain_reservations(ext4_file *file)
     if (!file->delalloc || !__atomic_load_n(&file->delalloc->retired,__ATOMIC_RELAXED))return;
     struct ext4_delalloc_chunk *retired;
     { EXT4_STATE_SCOPE(state,&file->mp->fs);
-      retired=__atomic_exchange_n(&file->delalloc->retired,NULL,__ATOMIC_RELAXED); }
-    while (retired) {struct ext4_delalloc_chunk *next=retired->next;ext4_free(retired);retired=next;}
+      retired=delalloc_take_retired(file->delalloc); }
+    delalloc_free_retired(retired);
 }
 void ext4_file_release_reservations(ext4_file *file,uint64_t size)
 {
@@ -4798,11 +4819,36 @@ bool ext4_file_overwrite_mapped(const ext4_file *file, uint64_t offset, size_t l
 {
     const struct ext4_delalloc *da = file->delalloc;
     struct ext4_fs *fs = &file->mp->fs;
-    if (!da || !da->mapped_end || !fs->jbd_journal || fs->read_only || ext4_current_operation(fs))
+    if (!da || !fs->jbd_journal || fs->read_only || ext4_current_operation(fs))
         return false;
+    if (!length) return true;
     uint64_t block = fs->bdev->lg_bsize;
-    uint64_t end = da->mapped_end * block;
-    return offset >= da->mapped_first * block && offset <= end && length <= end - offset;
+    uint64_t mapped_end = da->mapped_end * block;
+    if (da->mapped_end && offset >= da->mapped_first * block &&
+        offset <= mapped_end && length <= mapped_end - offset)
+        return true;
+    /* Blocks already accepted in delalloc own their data and extent-tree
+     * credits. The caller holds the inode writer, keeping chunks stable. */
+    uint64_t first = offset / block;
+    uint64_t last = (offset + length - 1U) / block;
+    if (last - first >= 64U) return false;
+    struct ext4_delalloc *mutable_da = (struct ext4_delalloc *)da;
+    for (uint64_t blk = first; blk <= last; ) {
+        if (da->mapped_end && blk >= da->mapped_first && blk < da->mapped_end) {
+            blk = da->mapped_end;
+            continue;
+        }
+        uint32_t key = (uint32_t)(blk >> 6);
+        const struct ext4_delalloc_chunk *chunk = delalloc_find(mutable_da, key);
+        if (!chunk) return false;
+        unsigned start_bit = (unsigned)(blk & 63U);
+        uint64_t chunk_end = ((uint64_t)key + 1U) << 6;
+        uint64_t upto = last + 1U < chunk_end ? last + 1U : chunk_end;
+        uint64_t need = delalloc_mask(start_bit, (unsigned)(upto - blk));
+        if ((chunk->accepted & need) != need) return false;
+        blk = upto;
+    }
+    return true;
 }
 
 bool ext4_file_extend_reserved(const ext4_file *file, uint64_t offset, size_t length)
@@ -4930,6 +4976,21 @@ int ext4_file_reserve_write(ext4_file *file,uint64_t offset,size_t length,size_t
                     uint64_t end=logical+range.count;
                     if (end>last)end=last;
                     if (end>logical) {
+                        if (extent) {
+                            for (unsigned probe = 0; probe < 64U && end < last; probe++) {
+                                if (da->mapped_end && end >= da->mapped_first && end < da->mapped_end) {
+                                    end = da->mapped_end;
+                                    break;
+                                }
+                                uint64_t remain = last - end;
+                                struct ext4_inode_block_range next = {0};
+                                int nr = ext4_extent_get_range(&ref, (ext4_lblk_t)end,
+                                    remain > UINT32_MAX ? UINT32_MAX : (uint32_t)remain, false, &next);
+                                if (nr || !next.count || !next.block) break;
+                                end += next.count;
+                                if (end > last) end = last;
+                            }
+                        }
                         if (!da->mapped_end || da->mapped_end<logical || da->mapped_first>end) {
                             da->mapped_first=logical;
                             da->mapped_end=end;
@@ -5874,6 +5935,12 @@ struct ext4_file_read_plan {
     const struct ext4_open_inode_snapshot *snapshot;
 };
 
+#if BOAROS_MAX_CPUS > 1
+#define EXT4_READ_EXTENT_SCOPE(cache) KERNEL_RAW_SCOPE(read_extents, &(cache)->lock)
+#else
+#define EXT4_READ_EXTENT_SCOPE(cache) KERNEL_IRQ_SCOPE(read_extents)
+#endif
+
 static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const ext4_file *file,
     struct ext4_inode_ref *ref, ext4_lblk_t logical, uint32_t maximum,
     struct ext4_inode_block_range *range)
@@ -5882,7 +5949,7 @@ static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const
     if (!cache)
         return ext4_fs_get_inode_dblk_range(ref, logical, maximum, false, range);
     {
-        KERNEL_IRQ_SCOPE(irq);
+        EXT4_READ_EXTENT_SCOPE(cache);
         if (cache->epoch == plan->epoch) for (unsigned i = 0; i < cache->count; i++) {
             uint32_t delta = logical - cache->runs[i].first;
             if (delta >= cache->runs[i].count) continue;
@@ -5909,7 +5976,7 @@ static int ext4_read_planned_range(const struct ext4_file_read_plan *plan, const
         uint32_t count=range->count;
         if (count>eof_blocks-logical) count=eof_blocks-logical;
         count+=range->extent_prefix;
-        KERNEL_IRQ_SCOPE(irq);
+        EXT4_READ_EXTENT_SCOPE(cache);
         if (cache->epoch != plan->epoch) {
             cache->epoch = plan->epoch;
             cache->accepted_eof = 0;
@@ -5943,7 +6010,7 @@ static uint64_t ext4_read_cached_eof(const struct ext4_file_read_plan *plan,
     if (!plan->cache) return 0;
     uint64_t eof;
     {
-        KERNEL_IRQ_SCOPE(irq);
+        EXT4_READ_EXTENT_SCOPE(plan->cache);
         if (plan->cache->epoch != plan->epoch) return 0;
         eof = plan->cache->accepted_eof;
     }
@@ -5955,8 +6022,8 @@ static uint64_t ext4_read_cached_eof(const struct ext4_file_read_plan *plan,
 static void ext4_read_remember_eof(const struct ext4_file_read_plan *plan, uint64_t eof)
 {
     if (!plan->cache) return;
-    KERNEL_IRQ_SCOPE(irq);
     struct ext4_read_extent_cache *cache = plan->cache;
+    EXT4_READ_EXTENT_SCOPE(cache);
     if (cache->epoch != plan->epoch) {
         cache->epoch = plan->epoch;
         cache->accepted_eof = 0;
@@ -6526,7 +6593,10 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
 	for (unsigned i = 0; i < count; i++) spans[i].written = 0;
 	if (file->mp->fs.read_only) return EROFS;
 	if (file->flags & O_RDONLY) return EPERM;
-	uint64_t write_end = 0;
+	uint64_t write_start = 0, write_end = 0;
+	const struct ext4_lock *locks = file->mp->fs.os_locks;
+	bool contiguous = BOAROS_MAX_CPUS > 1 && file->delalloc && file->mp->fs.jbd_journal &&
+	    locks && locks->resource_acquire;
 	size_t blocks = 0, data_images = 0;
 	unsigned source_count = 0;
     uint64_t absent_sources[(EXT4_FILE_WRITEBACK_MAX + 63U) / 64U];
@@ -6540,6 +6610,10 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
 		if (span->offset > file->fmax || span->size > file->fmax - span->offset) return EFBIG;
 		if (i && span->offset < spans[i-1].offset + spans[i-1].size) return EINVAL;
 		if (!span->size) continue;
+		if (contiguous) {
+			if (!write_end) write_start = span->offset;
+			else contiguous = write_end == span->offset;
+		}
         size_t leading = span->offset % block_size;
         if (fresh_try && (leading || span->size % block_size)) return ENOTSUP;
         size_t n = (span->size - 1 + leading) / block_size + 1;
@@ -6569,6 +6643,10 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
         write_end = span->offset + span->size;
 	}
 	if (!blocks) return EOK;
+	/* A contiguous file range can consume many payload spans. Normalize it
+	 * once before taking STATE and keep it through reservation acceptance. */
+	uint64_t first_block = contiguous ? write_start / block_size : 0;
+	uint64_t last_block = contiguous ? (write_end - 1) / block_size + 1 : 0;
 	struct jbd_journal *journal = file->mp->fs.jbd_journal;
 	struct ext4_operation *operation=ext4_current_operation(&file->mp->fs);
 	bool outer=!operation;
@@ -6628,15 +6706,24 @@ Retry:
     if (!r && file->delalloc && (journal || fs->ext2_format)) {
         EXT4_STATE_SCOPE(state,fs);
         /* 在同一次预留遍历中清除即将修改的映射知识；abort 后重新查询。 */
-        uint64_t credit=delalloc_spans(file->delalloc,spans,count,block_size,false);
+        uint64_t credit=contiguous ? delalloc_range(file->delalloc,first_block,last_block,false) :
+            delalloc_spans(file->delalloc,spans,count,block_size,false);
         if (batch) operation->delalloc_credit+=credit;
         else if (__atomic_load_n(&file->delalloc->blocks,__ATOMIC_RELAXED)) {
             /* Adapter writeback commits its own operation before returning spans. */
             if (!outer)__builtin_trap();
             struct ext4_operation *operation=ext4_current_operation(fs);
             if (operation->delalloc)__builtin_trap();
-            operation->delalloc=file->delalloc;operation->delalloc_spans=spans;
-            operation->delalloc_span_count=count;operation->delalloc_credit=credit;
+            operation->delalloc=file->delalloc;
+            operation->delalloc_contiguous=contiguous;
+            if (contiguous) {
+                operation->delalloc_plan.range.first=first_block;
+                operation->delalloc_plan.range.last=last_block;
+            } else {
+                operation->delalloc_plan.vector.spans=spans;
+                operation->delalloc_plan.vector.count=count;
+            }
+            operation->delalloc_credit=credit;
         }
     }
     struct ext4_direct_write_batch *direct = NULL;
@@ -6929,13 +7016,18 @@ static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *span
     }
     int r = sources ? ext4_write_spans(&local, file, spans, count, mode, sources, wait) :
         ext4_write_spans_small(&local, file, spans, count, mode, wait);
-    ext4_file_drain_reservations(file);
+    const struct ext4_lock *locks=file->mp->fs.os_locks;
+    bool parallel=BOAROS_MAX_CPUS > 1 && locks && locks->resource_acquire;
+    struct ext4_delalloc_chunk *retired=NULL;
+    if (!parallel) ext4_file_drain_reservations(file);
     {
         EXT4_STATE_SCOPE(state, &file->mp->fs);
+        if (parallel) retired=delalloc_take_retired(file->delalloc);
         /* Positioned data writes only extend EOF. Shrink/space operations hold
          * exclusive inode I/O qualification until this shared writer returns. */
         if (file->fsize == initial_size || file->fsize < local.fsize) file->fsize = local.fsize;
     }
+	delalloc_free_retired(retired);
 	EXT4_MP_UNLOCK(file->mp);
     ext4_free(sources);
 	return r;

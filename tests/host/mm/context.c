@@ -199,7 +199,14 @@ __attribute__((weak)) enum kernel_time_status kernel_time_deadline_from_realtime
     assert(!"unopened CLOCK_REALTIME wait in MM host fixture");
     return KERNEL_TIME_STATUS_INVALID_ARGUMENT;
 }
-uint64_t kernel_wait_backend_time(void) { return 1; }
+uint64_t kernel_wait_backend_time(void)
+{
+#ifdef WRITE_TARGET_JOURNAL_CLOCK
+    return kernel_time_monotonic_ns();
+#else
+    return 1;
+#endif
+}
 void kernel_wait_backend_commit(struct kernel_task *task, uint64_t deadline, int interruptible)
 {
     (void)deadline; (void)interruptible; task->state = KERNEL_THREAD_STATE_BLOCKED;
@@ -214,9 +221,26 @@ void kernel_wait_backend_ready(struct kernel_task *task)
 }
 enum kernel_scheduler_status kernel_wait_backend_switch(struct kernel_task *task)
 {
-
-    { KERNEL_RAW_SCOPE(guard, &kernel_wait_domain); kernel_wait_switch_finish_locked(task); }
-    while (!__atomic_load_n(&actor.dispatched, __ATOMIC_ACQUIRE)) sched_yield();
+#ifdef WRITE_TARGET_JOURNAL_CLOCK
+    uint64_t deadline;
+#endif
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        kernel_wait_switch_finish_locked(task);
+#ifdef WRITE_TARGET_JOURNAL_CLOCK
+        deadline=task->wait.deadline;
+#endif
+    }
+    while (!__atomic_load_n(&actor.dispatched, __ATOMIC_ACQUIRE)) {
+#ifdef WRITE_TARGET_JOURNAL_CLOCK
+        if (deadline && kernel_wait_backend_time()>=deadline) {
+            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+            struct kernel_wait_token token={task,kernel_wait_record_generation(&task->wait)};
+            (void)kernel_wait_notify_locked(&token,KERNEL_WAIT_TIMEOUT);
+        }
+#endif
+        sched_yield();
+    }
     { KERNEL_RAW_SCOPE(guard, &kernel_wait_domain); task->wait.on_cpu = 1;
       task->state=KERNEL_THREAD_STATE_RUNNING; actor.dispatched = 0; }
     return KERNEL_SCHEDULER_STATUS_OK;

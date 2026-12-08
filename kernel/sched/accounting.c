@@ -615,6 +615,22 @@ void scheduler_usage_format(const struct kernel_task_usage *usage, struct kernel
 int kernel_task_getrusage(struct kernel_task *task, int32_t who, struct kernel_linux_rusage *r)
 {
     if (who != 0 && who != 1 && who != -1) return -KERNEL_EINVAL;
+    bool local = (who == -1) || (who == 1 && task == kernel_task_current());
+    if (!local && who == 0 && task == kernel_task_current()) {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        struct kernel_task *leader = task->group_leader;
+        local = leader == task && leader->group_members <= 1U;
+    }
+    if (local) {
+        struct kernel_task_usage usage = {0};
+        scheduler_usage_snapshot(task, who, &usage);
+        if (who != -1 && task->mm.state == KERNEL_MM_LIVE) {
+            uint64_t peak = kernel_mm_peak_resident_pages(&task->mm);
+            if (usage.maxrss_pages < peak) usage.maxrss_pages = peak;
+        }
+        scheduler_usage_format(&usage, r);
+        return 0;
+    }
     KERNEL_SERVICE_SCOPE(service);
     KERNEL_IRQ_SCOPE(irq);
     struct kernel_task_usage usage = {0};

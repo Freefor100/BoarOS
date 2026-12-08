@@ -883,7 +883,12 @@ static void cpu_time_without_ticks(void)
     struct kernel_cpu_account_scope syscall;
     kernel_cpu_account_trap_begin(&syscall,1,0);now+=30;
     tasks[1]=(struct kernel_task){.magic=KERNEL_THREAD_MAGIC,.cpu=&cpus[0]};
-    cpus[0].current=&tasks[1];scheduler_cpu_time_switch(&tasks[0],&tasks[1]);now+=1000;
+    cpus[0].switch_previous=&tasks[0];
+    cpus[0].current=&tasks[1];
+    scheduler_cpu_time_switch_begin(&tasks[0],&tasks[1]);
+    scheduler_cpu_time_switch_finish(&cpus[0]);
+    cpus[0].switch_previous=NULL;
+    now+=1000;
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
       scheduler_task_cpu_time_locked(&tasks[0],&u,&k);assert(u==1000 && k==20000230);
       scheduler_task_cpu_time_locked(&tasks[1],&u,&k);assert(!u && k==1000); }
