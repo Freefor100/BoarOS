@@ -5,7 +5,6 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 if [ "${1:-all}" = parallel-writeback ]; then
     CACHE_HOST_FLAGS="${CACHE_HOST_FLAGS:-} -DBOAROS_USER_SMP=1"
-    CACHE_HOST_LDFLAGS="${CACHE_HOST_LDFLAGS:-} -Wl,--wrap=ext4_fpwrite_batch_wait"
     CACHE_HOST_BUILD=${CACHE_HOST_BUILD:-build/host/cache-parallel-writeback}
 fi
 if [ "${1:-all}" = detached-append ]; then
@@ -32,7 +31,7 @@ for shift in ${CACHE_HOST_SHIFTS:-12 14}; do
         -Wl,--wrap=memcpy,--gc-sections,--wrap=kernel_time_monotonic_ns,--wrap=kernel_vfs_node_pread,--wrap=kernel_vfs_node_pread_batch,--wrap=physical_page_allocate,--wrap=physical_page_allocate_batch,--wrap=kernel_heap_allocate_zeroed,--wrap=kernel_heap_allocate,--wrap=kernel_vfs_node_writeback,--wrap=ext4_fpwrite_batch,--wrap=ext4_fpwrite_files,--wrap=ext4_trans_write_data,--wrap=ext4_balloc_verify_bitmap_csum,--wrap=kernel_thread_join,--wrap=kernel_open_file_prepare_mapping_page \
         -Wl,--wrap=kernel_raw_lock_acquire,--wrap=kernel_rwlock_read,--wrap=kernel_rwlock_write,--wrap=kernel_rwlock_try_write,--wrap=kernel_wait_prepare,--wrap=kernel_wait_park,--wrap=kernel_wait_queue_destroy,--wrap=physical_page_acquire,--wrap=physical_page_release,--wrap=physical_page_available,--wrap=kernel_vfs_sync_complete \
         -Wl,--wrap=ext4_file_writeback_times,--wrap=ext4_file_sync_metadata_mode,--wrap=kernel_vfs_node_find,--wrap=ext4_mount_setup_inode_observer ${CACHE_HOST_LDFLAGS:-} \
-        -Wl,--wrap=ext4_filesystem_sync_metadata -o "$build_dir/concurrency-$shift"
+        -Wl,--wrap=ext4_filesystem_sync_metadata,--wrap=ext4_fpwrite_mapped_try,--wrap=ext4_fpwrite_batch_wait,--wrap=kernel_heap_allocate_zeroed_batch_nosleep -o "$build_dir/concurrency-$shift"
     if [ "${1:-all}" = all ] || [ "${1:-all}" = writeback-wake ]; then
         timeout 15s "$build_dir/concurrency-$shift" - writeback-wake
         if [ "${1:-all}" = writeback-wake ]; then continue; fi

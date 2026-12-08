@@ -118,6 +118,7 @@ int kernel_files_open_pty_peer(struct kernel_files *files, struct kernel_task *c
     if (allocation != KERNEL_HEAP_STATUS_OK) return allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     file->heap = files->heap; file->references = 1;
     kernel_mutex_init(&file->offset_lock, 10, (uintptr_t)file);
+    file->offset_lock.lock.metadata.rank = KERNEL_RAW_RANK_OPEN_FILE;
     if (flags & LINUX_O_PATH) {
         error = kernel_vfs_path_acquire(path);
         if (!error) {

@@ -5616,7 +5616,14 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
     if (size > node->max_size - offset)
         size = (size_t)(node->max_size - offset);
     if (node->instance->ops->killpriv) {
+#if BOAROS_MAX_CPUS > 1
+        uint32_t mode=node->mode;
+        if (mode&06000U)
+            mode=kernel_vfs_write_mode(mode,node->gid);
+        result=node->instance->ops->killpriv(node,mode);
+#else
         result=node->instance->ops->killpriv(node,kernel_vfs_write_mode(node->mode,node->gid));
+#endif
         if (result) return result;
     }
     if (source->mm || source->user_payload) {
@@ -5630,30 +5637,43 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
     source->overwrite_mapped = (BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP || size <= BOAROS_PAGE_SIZE) &&
         node->instance->ops->overwrite_mapped &&
         node->instance->ops->overwrite_mapped(node, offset, size);
-#if BOAROS_MAX_CPUS == 1
-    bool notify_dirty;
-    if (size<=1024 && source->mm && source->user.count==1 && !source->user.index && !source->direct &&
-        ((source->overwrite_mapped && offset<=node->size && size<=node->size-offset) ||
-         (offset==node->size && node->instance->ops->extend_reserved &&
-          node->instance->ops->extend_reserved(node,offset,size))) &&
-        kernel_page_cache_try_write_resident(node->instance->page_cache,node,offset,source,size,&notify_dirty)) {
-        if (offset+size>node->size) kernel_vfs_node_written(node,offset+size);
-        kernel_lock_release(&node_guard);
-        if (notify_dirty) kernel_page_cache_notify_dirty_node(node->instance->page_cache,node);
-        written=size;
-        result=0;
-        goto WriteFinished;
+    bool notify_dirty = false;
+    size_t requested = size;
+    size_t resident_limit = BOAROS_MAX_CPUS > 1 ? 4096U : 1024U;
+    if (size <= resident_limit && source->mm && source->user.count == 1 && !source->user.index && !source->direct &&
+        ((source->overwrite_mapped && offset <= node->size && size <= node->size - offset) ||
+         (offset == node->size && node->instance->ops->extend_reserved &&
+          node->instance->ops->extend_reserved(node, offset, size)))) {
+        size_t fast_written = kernel_page_cache_try_write_resident(node->instance->page_cache,
+            node, offset, source, size, &notify_dirty);
+        if (fast_written) {
+            if (offset + fast_written > node->size) kernel_vfs_node_written(node, offset + fast_written);
+            if (fast_written == size) {
+                kernel_lock_release(&node_guard);
+                if (notify_dirty) kernel_page_cache_notify_dirty_node(node->instance->page_cache, node);
+                written = size;
+                result = 0;
+                goto WriteFinished;
+            }
+            /* Partial no-fault copy (e.g. mid-page tag fault): continue the tail normally. */
+            offset += fast_written;
+            size -= fast_written;
+            written = fast_written;
+        }
     }
-#endif
     kernel_lock_release(&node_guard);
     int direct=0;
     if (source->direct && node->instance->ops->direct_write_limit) {
         uint64_t frontier=node->instance->ops->direct_write_limit(node);
         direct=offset<=frontier && size<=frontier-offset;
     }
-    result = direct ? direct_write_source(file,offset,source,size,&written) : node->memory
-        ? memory_write_source(node,offset,source,size,&written)
-        : kernel_page_cache_write_source(node->instance->page_cache,file,offset,source,size,&written);
+    size_t tail_written = 0;
+    result = direct ? direct_write_source(file,offset,source,size,&tail_written) : node->memory
+        ? memory_write_source(node,offset,source,size,&tail_written)
+        : kernel_page_cache_write_source(node->instance->page_cache,file,offset,source,size,&tail_written);
+    written += tail_written;
+    if (written && notify_dirty && !tail_written)
+        kernel_page_cache_notify_dirty_node(node->instance->page_cache, node);
     if (source->direct && !direct && written) {
         size_t ignored;
         int flush=direct_transfer(file,offset,NULL,written,-1,&ignored,source->operation);
@@ -5664,13 +5684,11 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
             written=0; result=flush;
         }
     }
-#if BOAROS_MAX_CPUS == 1
 WriteFinished:
-#endif
     file->size = node->size;
     *bytes_written = written;
     if (written) kernel_vfs_notify_file(file,VFS_NOTIFY_MODIFY);
-    if (written > size) {
+    if (written > requested) {
         return -KERNEL_EIO;
     }
     return result;
@@ -5821,6 +5839,74 @@ bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *file, str
     *cache_out = instance->page_cache;
     *node_out = node;
     return true;
+}
+#else
+size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *file, struct kernel_mm *mm,
+    uint64_t user_buffer, size_t count, uint64_t *offset_in_out, uint64_t fsize_limit,
+    bool *notify_dirty_out, struct kernel_page_cache **cache_out,
+    struct kernel_vfs_node **node_out)
+{
+    if (__builtin_expect(!file, 0)) return 0;
+    struct kernel_vfs_node *node = file->private_data;
+    uint64_t file_bad = (uint64_t)(file->state != VFS_FILE_STATE_LIVE) |
+                        (uint64_t)(node == NULL) |
+                        (uint64_t)(file->write_lease == 0) |
+                        (uint64_t)((file->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG);
+    if (__builtin_expect(file_bad != 0U, 0)) return 0;
+    struct kernel_vfs_instance *instance = node->instance;
+    const struct kernel_vfs_mount *mount = file->mount;
+    uint64_t node_bad = (uint64_t)((node->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG) |
+                        (uint64_t)(node->hugetlb != 0) |
+                        (uint64_t)(node->memory != 0) |
+                        (uint64_t)(instance == NULL) |
+                        (uint64_t)(mount == NULL);
+    if (__builtin_expect(node_bad != 0U, 0)) return 0;
+    const struct kernel_vfs_backend *ops = instance->ops;
+    const struct kernel_vfs_instance *mount_instance = mount->private_data;
+    uint64_t pre_bad = (uint64_t)(ops->copy_up != NULL) |
+                       (uint64_t)(ops->prepare_resident_write == NULL) |
+                       (uint64_t)(mount_instance == NULL) |
+                       (uint64_t)(mount->read_only != 0) |
+                       (uint64_t)(mount_instance->read_only != 0) |
+                       (uint64_t)((mount_instance->sync_flags & VFS_MS_SYNCHRONOUS) != 0U);
+    if (__builtin_expect(pre_bad != 0U, 0)) return 0;
+    uint64_t offset = *offset_in_out;
+    uint64_t limit_bad = (uint64_t)(offset >= node->max_size) |
+                         (uint64_t)(count > node->max_size - offset);
+    if (__builtin_expect(limit_bad != 0U, 0)) return 0;
+    if (__builtin_expect(fsize_limit != UINT64_MAX, 0) &&
+        (offset >= fsize_limit || count > fsize_limit - offset))
+        return 0;
+    uint64_t approx_size = __atomic_load_n(&node->size, __ATOMIC_RELAXED);
+    if (offset >= approx_size && (offset != approx_size || !(offset & 4095U)))
+        return 0;
+
+    /* Acquire only node->io_lock for a non-blocking resident copy. Checking
+     * write_operation after acquiring io_lock excludes any writer that paused
+     * io_lock across space reservation or user-page pinning. */
+    KERNEL_LOCK_SCOPE(node_guard);
+    kernel_vfs_node_lock(node, &node_guard, 1);
+    uint64_t state_bad =
+        (uint64_t)(__atomic_load_n(&node->write_operation.lock.writer, __ATOMIC_ACQUIRE) != NULL) |
+        (uint64_t)(__atomic_load_n(&node->write_operation.lock.pending_head, __ATOMIC_ACQUIRE) != NULL) |
+        (uint64_t)((node->attributes & KERNEL_VFS_INODE_IMMUTABLE) != 0U) |
+        (uint64_t)((node->file_seals & KERNEL_SEAL_WRITES) != 0U) |
+        (uint64_t)(mount->read_only != 0) |
+        (uint64_t)(mount_instance->read_only != 0);
+    if (__builtin_expect(state_bad != 0U, 0)) return 0;
+    if (__builtin_expect(!ops->prepare_resident_write(node, offset, count), 0)) return 0;
+    struct kernel_uaccess_iovec iov = {user_buffer, count};
+    struct kernel_vfs_write_source source = {.mm = mm, .user = {&iov, 1U, 0U, 0U}};
+    size_t written = kernel_page_cache_try_write_resident(instance->page_cache, node, offset,
+        &source, count, notify_dirty_out);
+    if (!written) return 0;
+    if (__builtin_expect(offset + written > node->size, 0))
+        kernel_vfs_node_written(node, offset + written);
+    file->size = node->size;
+    *offset_in_out = offset + written;
+    *cache_out = instance->page_cache;
+    *node_out = node;
+    return written;
 }
 #endif
 
@@ -7357,15 +7443,20 @@ struct kernel_record_lock_state *kernel_vfs_node_record_locks(
     return node ? &node->record_locks : 0;
 }
 
-int kernel_vfs_node_acquire(struct kernel_vfs_node *node)
+int kernel_vfs_node_acquire_refs(struct kernel_vfs_node *node,unsigned count)
 {
     if (!node || node->closed) return -KERNEL_EINVAL;
     uint32_t references=__atomic_load_n(&node->references,__ATOMIC_ACQUIRE);
     for (;;) {
-        if (!references || references==UINT32_MAX) return -KERNEL_EINVAL;
-        if (__atomic_compare_exchange_n(&node->references,&references,references+1,1,
+        if (!references || count>UINT32_MAX-references) return -KERNEL_EINVAL;
+        if (__atomic_compare_exchange_n(&node->references,&references,references+count,1,
             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
     }
+}
+
+int kernel_vfs_node_acquire(struct kernel_vfs_node *node)
+{
+    return kernel_vfs_node_acquire_refs(node,1U);
 }
 
 static void release_node_pin(struct kernel_vfs_node **owner)
@@ -7415,6 +7506,9 @@ int kernel_vfs_node_release(struct kernel_vfs_node **owner)
         if (!kernel_file_mapping_empty(node) || node->fifo_pipe || node->cache_pages.rbh_root ||
             __atomic_load_n(&node->shared_write_bytes,__ATOMIC_ACQUIRE) ||
             node->dirty_cache_pages.tree.rbh_root || node->dirty_cache_pages.count ||
+#if BOAROS_MAX_CPUS > 1
+            node->dirty_cache_pages.staged ||
+#endif
             node->dirty_cache_pages.queue_next || node->dirty_cache_pages.queue_previous ||
             !kernel_record_lock_state_empty(&node->record_locks)) __builtin_trap();
         if (!node->previous || *node->previous != node || !node->instance->node_count)

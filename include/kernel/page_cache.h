@@ -35,7 +35,12 @@
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES < 0 || BOAROS_PAGE_CACHE_READAHEAD_PAGES > (131072U / BOAROS_PAGE_SIZE)
 #error "BOAROS_PAGE_CACHE_READAHEAD_PAGES must fit the 128 KiB window"
 #endif
-#define KERNEL_PAGE_CACHE_STREAM_PAGES ((512U * 1024U) / BOAROS_PAGE_SIZE)
+#define KERNEL_PAGE_CACHE_STREAM_BASE_PAGES ((512U * 1024U) / BOAROS_PAGE_SIZE)
+#if BOAROS_USER_SMP
+#define KERNEL_PAGE_CACHE_STREAM_PAGES (2U * KERNEL_PAGE_CACHE_STREAM_BASE_PAGES)
+#else
+#define KERNEL_PAGE_CACHE_STREAM_PAGES KERNEL_PAGE_CACHE_STREAM_BASE_PAGES
+#endif
 #define KERNEL_PAGE_CACHE_INITIAL_READ_MAX \
     (BOAROS_PAGE_CACHE_READAHEAD_PAGES < 8U ? BOAROS_PAGE_CACHE_READAHEAD_PAGES : 8U)
 
@@ -179,6 +184,8 @@ enum kernel_page_cache_fault_window {
     KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD,
     KERNEL_PAGE_CACHE_READ_INITIAL_AHEAD,
     KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD,
+    KERNEL_PAGE_CACHE_READ_STREAM_AHEAD,
+    KERNEL_PAGE_CACHE_READ_QUEUED_AHEAD,
 };
 enum kernel_page_cache_status kernel_page_cache_get_for_fault(
     struct kernel_page_cache *,const struct kernel_vfs_file *,uint64_t,
@@ -250,7 +257,7 @@ void kernel_page_cache_forget_node(struct kernel_page_cache *,
     struct kernel_vfs_node *);
 /* The successful batch entry keeps the mapped payload alive until put. */
 const void *kernel_page_cache_read_data(const struct kernel_page_cache_read_page *);
-#if defined(__riscv)
+#if defined(__riscv) || (defined(__loongarch__) && BOAROS_MAX_CPUS > 1)
 /* Collect the full-page prefix while the caller holds the cache borrows. */
 unsigned kernel_page_cache_read_data_prefix(const struct kernel_page_cache_read_page *,
     const void **data, unsigned count);
@@ -385,10 +392,10 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
 /* A queue slot pins only the inode. The opaque cookie cancels unsubmitted
  * work; a published read retains its owners through completion/reset. */
 struct kernel_page_cache_prediction { uint64_t cookie,end; };
-/* end is the acknowledged page boundary (including already resident pages),
- * not a promise that an active request has loaded its complete range. */
+/* end is the acknowledged page boundary (including already resident pages).
+ * consumed is the first page not fully read by this sequential stream. */
 struct kernel_page_cache_prediction kernel_page_cache_readahead(struct kernel_page_cache *cache,
-    struct kernel_vfs_node *node,uint64_t first,unsigned pages,uint64_t cookie);
+    struct kernel_vfs_node *node,uint64_t first,unsigned pages,uint64_t cookie,uint64_t consumed);
 void kernel_page_cache_prefetch_explicit(struct kernel_page_cache *,
     struct kernel_vfs_node *,uint64_t first,unsigned pages);
 void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_t cookie);
@@ -398,8 +405,8 @@ void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_
  * Its cleanup task starts the background threads once joining is possible. */
 int kernel_page_cache_start_executor(struct kernel_page_cache *cache);
 int kernel_page_cache_start_background(struct kernel_page_cache *cache);
-#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
-/* Mount owner opts in before starting the cache workers. */
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+/* Mount owner opts in for a backend that can read on the executing CPU. */
 void kernel_page_cache_enable_read_overlap(struct kernel_page_cache *cache);
 #endif
 int kernel_page_cache_start_worker(struct kernel_page_cache *cache);

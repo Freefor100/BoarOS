@@ -48,7 +48,8 @@ enum kernel_scheduler_status kernel_thread_create_joinable(
 void kernel_thread_join(struct kernel_thread_join *join)
 {
     struct disk_host_thread *t = (void *)join->task;
-    if (!t || pthread_join(t->thread, 0)) abort();
+    if (!t) return;
+    if (pthread_join(t->thread, 0)) abort();
     free(t); join->task = 0;
 }
 #ifndef FILE_IO_CASES

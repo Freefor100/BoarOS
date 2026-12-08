@@ -107,7 +107,22 @@ int kernel_open_file_fallocate(struct kernel_open_file_description *file,
 }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-enum { READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4 };
+enum { READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4, READ_NARROW_STREAM = 8 };
+
+enum kernel_page_cache_fault_window kernel_open_file_read_narrow_window(
+    const struct kernel_open_file_description *file, uint64_t offset, uint64_t length)
+{
+    if (length<=512U || length>BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK))
+        return KERNEL_PAGE_CACHE_FAULT_SINGLE;
+    unsigned state=__atomic_load_n(&file->read_sequential,__ATOMIC_RELAXED);
+    if (!(state&READ_TRACKED) || (state&(READ_FORWARD_SEEK|READ_WIDE)) ||
+        __atomic_load_n(&file->read_end,__ATOMIC_RELAXED)!=offset ||
+        !kernel_open_file_speculative_read_allowed(file))
+        return KERNEL_PAGE_CACHE_FAULT_SINGLE;
+    if (state&READ_NARROW_STREAM) return KERNEL_PAGE_CACHE_READ_STREAM_AHEAD;
+    return length==BOAROS_PAGE_SIZE ? KERNEL_PAGE_CACHE_READ_QUEUED_AHEAD :
+        KERNEL_PAGE_CACHE_FAULT_SINGLE;
+}
 
 bool kernel_open_file_positioned_read_ahead(struct kernel_open_file_description *file,
     uint64_t offset,uint64_t length)
@@ -259,11 +274,11 @@ int kernel_open_file_advise(struct kernel_open_file_description *file,int64_t of
         if (start<end) {
             uint64_t first=start>>BOAROS_PAGE_SHIFT,pages=((end-1)>>BOAROS_PAGE_SHIFT)-first+1;
             if (pages>BOAROS_PAGE_CACHE_READAHEAD_PAGES) {
-                unsigned window=KERNEL_PAGE_CACHE_STREAM_PAGES-first%KERNEL_PAGE_CACHE_STREAM_PAGES;
+                unsigned window=KERNEL_PAGE_CACHE_STREAM_BASE_PAGES-first%KERNEL_PAGE_CACHE_STREAM_BASE_PAGES;
                 if (pages>window) pages=window;
                 kernel_page_cache_prefetch_explicit(cache,node,first,(unsigned)pages);
             } else {
-                (void)kernel_page_cache_readahead(cache,node,first,(unsigned)pages,0);
+                (void)kernel_page_cache_readahead(cache,node,first,(unsigned)pages,0,0);
             }
         }
 #endif
@@ -311,13 +326,21 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     if (offset>UINT64_MAX-count) __builtin_trap();
     unsigned initial=BOAROS_PAGE_CACHE_READAHEAD_PAGES<16384U/BOAROS_PAGE_SIZE?
         BOAROS_PAGE_CACHE_READAHEAD_PAGES:16384U/BOAROS_PAGE_SIZE;
+#if BOAROS_USER_SMP
+    const bool aligned_narrow = !wide && count >= 4096U && !(offset & 4095U) &&
+        !(policy & KERNEL_READ_NOREUSE);
+    if (aligned_narrow && initial < BOAROS_PAGE_CACHE_READAHEAD_PAGES)
+        initial = BOAROS_PAGE_CACHE_READAHEAD_PAGES;
+#else
+    const bool aligned_narrow = false;
+#endif
     if (wide) {
-        maximum=KERNEL_PAGE_CACHE_STREAM_PAGES;
-        initial=maximum/2;
+        maximum = BOAROS_USER_SMP ? KERNEL_PAGE_CACHE_STREAM_PAGES : KERNEL_PAGE_CACHE_STREAM_BASE_PAGES;
+        initial = maximum / 2U;
     }
     uint64_t cancel=0,cookie=0,end=offset+count,previous_end=0;
     uint64_t next_unread=(end>>BOAROS_PAGE_SHIFT)+!!(end&BOAROS_PAGE_MASK);
-    uint64_t ahead_first=next_unread;
+    uint64_t ahead_first=next_unread,consumed=0;
     unsigned pages=initial;int queue;
     {
         KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
@@ -329,24 +352,40 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             cancel=file->readahead_cookie;file->readahead_cookie=0;file->readahead_end=0;file->readahead_pages=initial;
         }
         __atomic_store_n(&file->read_end,end,__ATOMIC_RELAXED);
-        __atomic_store_n(&file->read_sequential,READ_TRACKED|(wide?READ_WIDE:0),__ATOMIC_RELAXED);
         previous_end=file->readahead_end;cookie=file->readahead_cookie;
+        pages=file->readahead_pages?file->readahead_pages:initial;
+        /* A sustained run of small reads can use the same streaming window
+         * as a large read. Train through the normal window before growing. */
+        bool stream=wide || (sequential && previous_end && pages>=maximum &&
+            !(state&READ_FORWARD_SEEK) && !(policy&KERNEL_READ_NOREUSE));
+        __atomic_store_n(&file->read_sequential,READ_TRACKED|
+            (wide?READ_WIDE:stream?READ_NARROW_STREAM:0),__ATOMIC_RELAXED);
+        if (stream) maximum = (wide && !BOAROS_USER_SMP) ?
+            KERNEL_PAGE_CACHE_STREAM_BASE_PAGES : KERNEL_PAGE_CACHE_STREAM_PAGES;
+        if (pages>maximum) pages=maximum;
         /* Queue the successor while the reader is still consuming the
          * current window. The active job owns its original range. */
-        if (wide && previous_end>next_unread) {
+        if ((stream || (aligned_narrow && sequential && !(state&READ_FORWARD_SEEK))) &&
+            previous_end>next_unread) {
             uint64_t lead=((count-1)>>BOAROS_PAGE_SHIFT)+1;
-            if (file->readahead_pages==maximum && lead<maximum/2U) lead=maximum/2U;
+            if ((BOAROS_USER_SMP || !wide || pages==maximum) && lead<pages/2U) lead=pages/2U;
             if (previous_end-next_unread<=lead) ahead_first=previous_end;
         }
         queue=sequential && ahead_first>=previous_end &&
             (previous_end || (end>>BOAROS_PAGE_SHIFT)>(last_end>>BOAROS_PAGE_SHIFT));
+#if BOAROS_USER_SMP
+        if (!queue && wide && !sequential && !offset && cache_miss && !previous_end) {
+            queue = 1;
+            pages = initial;
+        }
+#endif
+        if (sequential && !(state&READ_FORWARD_SEEK)) consumed=end>>BOAROS_PAGE_SHIFT;
 #if BOAROS_PAGE_SIZE > 4096
         /* A short relative scan fills neighbours in the caller when it
          * misses. Do not wake a second producer for the same scan. */
         if ((state&READ_FORWARD_SEEK) && offset>last_end &&
             count<=BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK)) queue=0;
 #endif
-        pages=file->readahead_pages?file->readahead_pages:initial;
         if (queue && previous_end && pages<maximum) {
             pages*=2;if (pages>maximum) pages=maximum;
         }
@@ -354,8 +393,16 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     struct kernel_page_cache *cache=kernel_vfs_file_page_cache(&file->file);
     if (cancel) kernel_page_cache_cancel_readahead(cache,cancel);
     if (queue) {
+        unsigned submitted=pages;
+#if BOAROS_USER_SMP
+        /* Keep the end of mature windows aligned to the original stream
+         * unit. One shortened window avoids carrying a small suffix into
+         * every subsequent batch when the stream began inside that unit. */
+        if (!wide && pages>KERNEL_PAGE_CACHE_STREAM_BASE_PAGES)
+            submitted-=(unsigned)(ahead_first%KERNEL_PAGE_CACHE_STREAM_BASE_PAGES);
+#endif
         struct kernel_page_cache_prediction published=kernel_page_cache_readahead(cache,
-            kernel_vfs_file_node(&file->file),ahead_first,pages,cookie);
+            kernel_vfs_file_node(&file->file),ahead_first,submitted,cookie,consumed);
         int keep;
         {
             KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
@@ -424,6 +471,7 @@ static void initialize_description_owner(struct kernel_open_file_description *fi
     file->heap = heap;
     file->references = 1U;
     kernel_mutex_init(&file->offset_lock, 10, (uintptr_t)file);
+    file->offset_lock.lock.metadata.rank = KERNEL_RAW_RANK_OPEN_FILE;
     file->credentials = kernel_credentials_get(kernel_credentials_current());
 }
 
@@ -605,6 +653,7 @@ int kernel_open_file_create_path(struct kernel_heap *heap,struct kernel_vfs_path
     file->file.mode=kernel_vfs_path_mode(path);file->kind=KERNEL_OPEN_FILE_KIND_PATH;
     file->heap=heap;file->references=1;file->open_flags=010000000U;
     kernel_mutex_init(&file->offset_lock,10,(uintptr_t)file);
+    file->offset_lock.lock.metadata.rank = KERNEL_RAW_RANK_OPEN_FILE;
     file->credentials=kernel_credentials_get(kernel_credentials_current());
     file->mount_tree=tree;*owner=file;return 0;
 }
@@ -759,6 +808,7 @@ enum kernel_open_file_status kernel_open_file_create_mode(
     file->references = 1U;
     file->observed_mount_error = kernel_vfs_mount_error_sequence(file->file.mount);
     kernel_mutex_init(&file->offset_lock, 10, (uintptr_t)file);
+    file->offset_lock.lock.metadata.rank = KERNEL_RAW_RANK_OPEN_FILE;
     file->kind = KERNEL_OPEN_FILE_KIND_REGULAR;
     file->credentials = kernel_credentials_get(kernel_credentials_current());
     *owner = file;
@@ -804,6 +854,7 @@ enum kernel_open_file_status kernel_open_file_create_executable(
     file->references = 1U;
     file->observed_mount_error = kernel_vfs_mount_error_sequence(file->file.mount);
     kernel_mutex_init(&file->offset_lock, 10, (uintptr_t)file);
+    file->offset_lock.lock.metadata.rank = KERNEL_RAW_RANK_OPEN_FILE;
     file->credentials = kernel_credentials_get(kernel_credentials_current());
     notify_exec_open(file);
     *owner = file;

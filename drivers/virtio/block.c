@@ -1704,6 +1704,11 @@ static void publish_batch_part(struct virtio_block_device *device,
         table = request_indirect_table(device, r, &table_address);
         segments = table + 1;
         maximum = VIRTIO_BLOCK_INDIRECT_BYTES;
+#if defined(__riscv) && BOAROS_USER_SMP
+        /* Mature read-ahead can span a larger contiguous disk run. The
+         * negotiated segment count and size still bound this DMA chain. */
+        if (!writing) maximum *= 2;
+#endif
     } else {
         limit = free - 2 < device->max_segments ? free - 2 : device->max_segments;
     }

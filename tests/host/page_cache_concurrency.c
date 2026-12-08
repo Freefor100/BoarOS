@@ -240,11 +240,16 @@ static void cache_raw_observe(struct kernel_raw_lock *lock)
     if (read_counts && lock==cache_group_lock) read_counts->group_locks++;
 }
 #ifndef CACHE_MM_CASES
+static struct { struct kernel_raw_lock *index; unsigned entered, resume; } clean_reclaim_pause;
 void __real_kernel_raw_lock_acquire(struct kernel_raw_lock *,struct kernel_raw_guard *);
 void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_raw_guard *guard)
 {
     cache_raw_observe(lock);
     __real_kernel_raw_lock_acquire(lock,guard);
+    if (lock==__atomic_load_n(&clean_reclaim_pause.index,__ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&clean_reclaim_pause.entered,1,__ATOMIC_RELEASE);
+        wait_progress(&clean_reclaim_pause.resume,1);
+    }
 }
 #endif
 uint64_t __real_physical_page_available(const struct physical_page_allocator *);
@@ -479,11 +484,24 @@ int __wrap_ext4_file_sync_metadata_mode(ext4_file *file,bool data_only)
     return __real_ext4_file_sync_metadata_mode(file,data_only);
 }
 static ext4_file *small_files_scalar_failure;
+static ext4_file *write_error_file;
 static struct {
     ext4_file *file, *independent;
     uint64_t offset;
     unsigned entered, resume, independent_entered, independent_resume;
 } held_range_window;
+static int inject_write_error(ext4_file *file,struct file_write_span *spans,unsigned count,
+    unsigned fault)
+{
+    for (unsigned i=0;i<count;i++) spans[i].written=0;
+    if (fault==2 && count && spans[0].size>1) {
+        struct file_write_span prefix=spans[0]; prefix.size/=2;
+        int result=__real_ext4_fpwrite_batch(file,&prefix,1);
+        assert(!result && prefix.written==prefix.size);
+        spans[0].written=prefix.written;
+    }
+    return fault==2?0:fault==3?KERNEL_ENOSPC:KERNEL_EIO;
+}
 int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsigned count)
 {
     if (file==held_range_window.file && count && spans[0].offset==held_range_window.offset) {
@@ -500,31 +518,36 @@ int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsi
         assert((const void *)spans==(const void *)write_counts->spans);
     }
     unsigned fault=__atomic_exchange_n(&write_error,0,__ATOMIC_ACQ_REL);
-    if (fault) {
-        for (unsigned i=0;i<count;i++) spans[i].written=0;
-        if (fault==2 && count && spans[0].size>1) {
-            struct file_write_span prefix=spans[0]; prefix.size/=2;
-            int result=__real_ext4_fpwrite_batch(file,&prefix,1);
-            assert(!result && prefix.written==prefix.size);
-            spans[0].written=prefix.written;
-        }
-        return fault==2?0:fault==3?KERNEL_ENOSPC:KERNEL_EIO;
-    }
+    if (fault) return inject_write_error(file,spans,count,fault);
     return __real_ext4_fpwrite_batch(file,spans,count);
 }
 
-#if BOAROS_USER_SMP
+int __real_ext4_fpwrite_mapped_try(ext4_file *,struct file_write_span *,unsigned);
+int __wrap_ext4_fpwrite_mapped_try(ext4_file *file,struct file_write_span *spans,unsigned count)
+{
+    if (file==write_error_file) {
+        unsigned fault=__atomic_exchange_n(&write_error,0,__ATOMIC_ACQ_REL);
+        if (fault) return inject_write_error(file,spans,count,fault);
+    }
+    return __real_ext4_fpwrite_mapped_try(file,spans,count);
+}
+
 int __real_ext4_fpwrite_batch_wait(ext4_file *,struct file_write_span *,unsigned,struct file_writeback_wait *);
 int __wrap_ext4_fpwrite_batch_wait(ext4_file *file,struct file_write_span *spans,unsigned count,
     struct file_writeback_wait *wait)
 {
-    if (!fail_lane_backend) return __real_ext4_fpwrite_batch_wait(file,spans,count,wait);
-    fail_lane_backend=0;
-    for (unsigned i=0; i<count; ++i) spans[i].written=0;
-    __atomic_store_n(&failed_lane_submit,1,__ATOMIC_RELEASE);
-    return KERNEL_EIO;
-}
+#if BOAROS_USER_SMP
+    if (fail_lane_backend) {
+        fail_lane_backend=0;
+        for (unsigned i=0; i<count; ++i) spans[i].written=0;
+        __atomic_store_n(&failed_lane_submit,1,__ATOMIC_RELEASE);
+        return KERNEL_EIO;
+    }
 #endif
+    unsigned fault=__atomic_exchange_n(&write_error,0,__ATOMIC_ACQ_REL);
+    if (fault) return inject_write_error(file,spans,count,fault);
+    return __real_ext4_fpwrite_batch_wait(file,spans,count,wait);
+}
 
 struct claim_actor {
     struct kernel_page_cache *cache;
@@ -842,6 +865,26 @@ enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *h
     return __real_kernel_heap_allocate_zeroed(heap, count, size, out);
 }
 #endif
+unsigned __real_kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *,unsigned,size_t,void **);
+unsigned __wrap_kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *heap,unsigned count,
+    size_t size,void **out)
+{
+#ifndef CACHE_MM_CASES
+    bool cache_headers = current_cache && heap == current_cache->heap;
+    if (cache_headers && read_counts) {
+        assert(!kernel_lock_held(&kernel_vfs_file_node(current_file)->io_lock, 0));
+        assert(!kernel_io_context_current()->allocation_depth);
+    }
+    if (cache_headers && fail_cache_entry && fail_cache_entry<=count)
+        count=fail_cache_entry-1;
+    unsigned allocated=count?__real_kernel_heap_allocate_zeroed_batch_nosleep(heap,count,size,out):0;
+    if (cache_headers && fail_cache_entry) fail_cache_entry-=allocated;
+    if (cache_headers && read_counts) read_counts->cache_allocations+=allocated;
+    return allocated;
+#else
+    return __real_kernel_heap_allocate_zeroed_batch_nosleep(heap,count,size,out);
+#endif
+}
 unsigned __real_physical_page_allocate_batch(struct physical_page_allocator *,uint64_t *,unsigned);
 unsigned __wrap_physical_page_allocate_batch(struct physical_page_allocator *pages,uint64_t *out,unsigned count)
 {
@@ -1791,23 +1834,29 @@ static void writeback_error_publication(struct kernel_page_cache *cache,
     struct kernel_vfs_file file={0};
     char name[40]; snprintf(name,sizeof(name),"/writeback-errors-%u",actors);
     assert(!kernel_vfs_create(mount,name,0600,&file));
+    unsigned char data[BOAROS_PAGE_SIZE];
+    memset(data,0x42,sizeof(data));
     size_t written;
-    assert(!kernel_vfs_pwrite(&file,0,"initial",7,&written) && written==7);
+    assert(!kernel_vfs_pwrite(&file,0,data,sizeof(data),&written) && written==sizeof(data));
     uint64_t observed=kernel_vfs_error_sequence(&file);
     assert(!kernel_vfs_sync(&file,0,&observed));
-    for (unsigned mode=0;mode<3;mode++) for (unsigned fault=1;fault<=2;fault++) {
-        assert(!kernel_vfs_pwrite(&file,0,"changed",7,&written) && written==7);
+    for (unsigned mode=0;mode<4;mode++) for (unsigned fault=1;fault<=2;fault++) {
+        size_t length=mode==3?sizeof(data):7;
+        memset(data,(int)(0x43+mode+fault),length);
+        assert(!kernel_vfs_pwrite(&file,0,data,length,&written) && written==length);
         uint64_t before=kernel_vfs_error_sequence(&file), independent=before;
         uint64_t mount_before=kernel_vfs_mount_error_sequence(mount), mount_observed=mount_before;
         write_error=fault;
         if (mode==0) assert(kernel_vfs_sync(&file,0,&observed)==-KERNEL_EIO);
-        else if (mode==1) {
+        else if (mode==1 || mode==3) {
+            write_error_file=lwext4_node_file(kernel_vfs_file_node(&file));
             assert(!kernel_page_cache_start_worker(cache));
             struct kernel_page_cache_concurrency_state state;
             kernel_page_cache_get_concurrency_state(cache,&state);
             assert(!kernel_page_cache_request_writeback(cache));
             wait_writeback_round(cache,state.writeback_rounds);
             kernel_page_cache_stop_worker(cache);
+            write_error_file=NULL;
         } else assert(kernel_vfs_sync_mount(mount,&mount_observed)==-KERNEL_EIO);
         assert(!write_error && kernel_vfs_error_sequence(&file)==before+1);
         assert(kernel_vfs_mount_error_sequence(mount)==mount_before+1);
@@ -1858,8 +1907,8 @@ static void foreground_windows(struct kernel_page_cache *cache,struct kernel_vfs
     printf("foreground windows: pages=%u allocations=%zu descriptors=%zu largest=%zu batches=%zu maxpages=%zu\n",
         COUNT,counts.allocations,counts.large_allocations,counts.largest,counts.batches,counts.maximum_pages);
     assert(!counts.large_allocations && !counts.allocations);
-    assert(counts.maximum_pages<=131072/BOAROS_PAGE_SIZE && counts.largest<=BOAROS_PAGE_SIZE);
-    assert(counts.maximum_borrows<=2*(131072/BOAROS_PAGE_SIZE));
+    assert(counts.maximum_pages<=BOAROS_PAGE_CACHE_WRITEBACK_PAGES && counts.largest<=BOAROS_PAGE_SIZE);
+    assert(counts.maximum_borrows<=2*BOAROS_PAGE_CACHE_WRITEBACK_PAGES);
     for(unsigned i=0;i<COUNT;i++) {
         unsigned char actual;
         assert(!__real_kernel_vfs_node_pread(kernel_vfs_file_node(file),(uint64_t)i*BOAROS_PAGE_SIZE,&actual,1,&done) && done==1 && actual==0x58);
@@ -3753,6 +3802,52 @@ static void *remote_clean_advice(void *arg)
     return NULL;
 }
 
+#ifndef CACHE_MM_CASES
+static void independent_clean_advice(struct kernel_page_cache *cache,struct kernel_vfs_mount *mount)
+{
+    struct kernel_vfs_file files[2]={{0}};
+    unsigned char data[BOAROS_PAGE_SIZE];
+    memset(data,0x37,sizeof(data));
+    size_t bytes;
+    for (unsigned i=0;i<2;i++) {
+        assert(!kernel_vfs_create(mount,i?"/evict-b":"/evict-a",0600,&files[i]));
+        for (unsigned page=0;page<3;page++)
+            assert(!kernel_vfs_pwrite(&files[i],page*BOAROS_PAGE_SIZE,data,sizeof(data),&bytes) &&
+                   bytes==sizeof(data));
+        uint64_t error=0;
+        assert(!kernel_vfs_sync(&files[i],0,&error));
+        assert(!kernel_vfs_file_node(&files[i])->mapping_state);
+    }
+    struct kernel_vfs_node *first=kernel_vfs_file_node(&files[0]);
+    struct kernel_vfs_node *second=kernel_vfs_file_node(&files[1]);
+    uint64_t held;
+    assert(!kernel_page_cache_lookup(cache,&files[0],0,&held,&bytes));
+    struct clean_advice work={cache,first,2};
+    __atomic_store_n(&clean_reclaim_pause.index,&first->cache_index_lock,__ATOMIC_RELEASE);
+    pthread_t adviser;
+    assert(!pthread_create(&adviser,NULL,remote_clean_advice,&work));
+    wait_progress(&clean_reclaim_pause.entered,1);
+    kernel_page_cache_dontneed(cache,second,0,2);
+    assert(!kernel_page_cache_resident(cache,&files[1],0));
+    assert(!kernel_page_cache_resident(cache,&files[1],2));
+    __atomic_store_n(&clean_reclaim_pause.index,NULL,__ATOMIC_RELEASE);
+    __atomic_store_n(&clean_reclaim_pause.resume,1,__ATOMIC_RELEASE);
+    assert(!pthread_join(adviser,NULL));
+    assert(kernel_page_cache_resident(cache,&files[0],0));
+    assert(!kernel_page_cache_resident(cache,&files[0],1));
+    assert(!physical_page_release(cache->allocator,held));
+    kernel_page_cache_dontneed(cache,first,0,2);
+    assert(!kernel_page_cache_resident(cache,&files[0],0));
+    for (unsigned i=0;i<2;i++) {
+        unsigned char value;
+        assert(!kernel_vfs_pread(&files[i],BOAROS_PAGE_SIZE,&value,1,&bytes,NULL) &&
+               bytes==1 && value==0x37);
+        assert(!kernel_vfs_unlink(mount,i?"/evict-b":"/evict-a") && !kernel_vfs_close(&files[i]));
+    }
+    puts("PASS independent cache eviction progresses while another inode is locked and retains a borrowed page");
+}
+#endif
+
 static void indexed_reclaim(struct kernel_page_cache *cache,const char *path)
 {
     image_fd=open(path,O_RDWR);assert(image_fd>=0);
@@ -3848,6 +3943,9 @@ static void indexed_reclaim(struct kernel_page_cache *cache,const char *path)
     unsigned char check=0;
     assert(!kernel_vfs_pread(&file,23U*BOAROS_PAGE_SIZE,&check,1,&written,NULL) && written==1 && check==value);
     assert(!kernel_vfs_unlink(&mount,"/reclaim-window") && !kernel_vfs_close(&file));
+#ifndef CACHE_MM_CASES
+    independent_clean_advice(cache,&mount);
+#endif
     assert(!kernel_vfs_unmount(&mount) && !kernel_page_cache_destroy(cache) && !close(image_fd));
     puts("PASS indexed range/reclaim:128 pinned predecessors, later clean victim, removed/touched scan position and all owners returned");
 }

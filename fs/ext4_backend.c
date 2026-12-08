@@ -2128,7 +2128,7 @@ static int mount_ext_filesystem(struct kernel_vfs_mount *mount,
     }
 
     adapter->superblock = superblock;
-#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+#if (BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
     if (format==EXT4_DISK_EXT4 && adapter->device.fs->jbd_journal &&
         ext4_sb_feature_incom(superblock,EXT4_FINCOM_EXTENTS))
         kernel_page_cache_enable_read_overlap(page_cache);
@@ -2508,13 +2508,15 @@ static int ext4_backend_set_owner(struct kernel_vfs_file *file, uint32_t uid, ui
 static int retain_node_inode(struct kernel_vfs_node *node)
 {
 #if BOAROS_MAX_CPUS > 1
+    struct lwext4_node *live=(struct lwext4_node *)node;
+    kernel_raw_lock_init(&live->read_extents.lock,KERNEL_RAW_RANK_FILE_MAPPING);
     struct lwext4_mount_adapter *adapter=lwext4_instance(node->instance);
     if(!adapter->locks.resource_acquire || adapter->instance.read_only ||
        !adapter->device.fs->jbd_journal)return EOK;
     /* Root and directory handles can precede worker/parallel publication.
      * Their identity already lives; no mutex is held by this reference. */
     return boaros_lwext4_inode_get(&adapter->backend_lock,
-        lwext4_node_file(node)->inode,&((struct lwext4_node *)node)->inode_resource);
+        lwext4_node_file(node)->inode,&live->inode_resource);
 #else
     (void)node;return EOK;
 #endif
@@ -3684,19 +3686,20 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
     unsigned flags = EXT4_PREAD_PAD_EOF |
         (read_loan && !adapter->locks.resource_acquire ? EXT4_PREAD_DETACH_LAST : 0);
     int result;
-#if BOAROS_MAX_CPUS == 1
     struct lwext4_node *live=(struct lwext4_node *)node;
     uint64_t epoch;
+#if BOAROS_MAX_CPUS == 1
     if (live->open_snapshot.readonly_epoch && adapter->instance.read_only)
         result=ext4_fpread_snapshot_batch(lwext4_node_file(node),spans,count,workspace,progress.size,
             completion?&forward:NULL,flags,&live->open_snapshot);
-    else if (node->detached_read && (read_loan || kernel_lock_held(&node->io_lock,0)) &&
+    else
+#endif
+    if (node->detached_read && (read_loan || kernel_lock_held(&node->io_lock,0)) &&
              !ext4_current_operation(adapter->device.fs) &&
              !kernel_file_mapping_epoch(node, &epoch))
         result = ext4_fpread_cached_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
             completion ? &forward : NULL, flags, &live->read_extents, epoch);
     else
-#endif
         result = ext4_fpread_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
             completion ? &forward : NULL, flags);
     for (size_t i = 0; i < count; i++)
@@ -4185,7 +4188,6 @@ static bool ext4_backend_overwrite_mapped(struct kernel_vfs_node *node, uint64_t
 { return ext4_file_overwrite_mapped(lwext4_node_file(node), offset, length); }
 static bool ext4_backend_extend_reserved(struct kernel_vfs_node *node, uint64_t offset, size_t length)
 { return ext4_file_extend_reserved(lwext4_node_file(node), offset, length); }
-#if BOAROS_MAX_CPUS == 1
 static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, uint64_t offset, size_t length)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
@@ -4208,26 +4210,21 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
         return false;
     int64_t sec;
     uint32_t nsec, gen;
-#if defined(__riscv) || defined(__loongarch__)
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
     if (__builtin_expect(kernel_time_coarse_realtime_irqs_off(&sec, &nsec, &gen) != 0, 1)) {
 #else
-    if (kernel_time_coarse_realtime_split(&sec, &nsec, &gen)) {
+    if (__builtin_expect(kernel_time_coarse_realtime_split(&sec, &nsec, &gen) != 0, 1)) {
 #endif
-        uint64_t time_dirty = (uint64_t)(ext->time_queried != 0) |
-                              (uint64_t)(ext->last_write_epoch_gen ^ gen) |
-                              (uint64_t)(ext->last_write_coarse_sec ^ sec) |
-                              (uint64_t)(ext->last_write_coarse_nsec ^ nsec) |
-                              (uint64_t)(ext->relatime_due != INT64_MIN);
+        uint64_t time_dirty =
+            (uint64_t)(__atomic_load_n(&ext->time_queried, __ATOMIC_ACQUIRE) != 0) |
+            (uint64_t)(__atomic_load_n(&ext->last_write_epoch_gen, __ATOMIC_RELAXED) ^ gen) |
+            (uint64_t)(ext->last_write_coarse_sec ^ sec) |
+            (uint64_t)(ext->last_write_coarse_nsec ^ nsec) |
+            (uint64_t)(__atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN);
         if (__builtin_expect(time_dirty != 0U, 0))
             return false;
     }
     uint64_t current_size = node->size;
-    if (length > 1024U) {
-        /* An incumbent filesystem writer or waiter keeps its qualification. */
-        return offset == current_size && fs->bdev->lg_bsize == 4096U &&
-            !kernel_rwlock_busy_locked(&adapter->backend_lock.serial, 1) &&
-            ext4_file_accept_resident_block(file, offset);
-    }
     if (__builtin_expect((((uint64_t)(offset > current_size) |
                            (uint64_t)(length > current_size - offset)) == 0U), 1)) {
         const struct ext4_delalloc *da = &ext->delalloc;
@@ -4237,13 +4234,26 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
                            (uint64_t)(offset < da->mapped_first * block) |
                            (uint64_t)(offset > end) |
                            (uint64_t)(length > end - offset);
-        return map_bad == 0U;
+        if (__builtin_expect(map_bad == 0U, 1)) return true;
+#if BOAROS_MAX_CPUS > 1
+        return ext4_file_overwrite_mapped(file, offset, length);
+#else
+        return false;
+#endif
     }
+#if BOAROS_MAX_CPUS == 1
+    if (length>1024U) {
+        /* An incumbent filesystem writer or waiter keeps its qualification. */
+        return BOAROS_PAGE_SIZE>4096U && (offset&BOAROS_PAGE_MASK) &&
+            offset==current_size && fs->bdev->lg_bsize==4096U &&
+            !kernel_rwlock_busy_locked(&adapter->backend_lock.serial,1) &&
+            ext4_file_accept_resident_block(file,offset);
+    }
+#endif
     if (offset == current_size)
         return ext4_file_extend_reserved(file, offset, length);
     return false;
 }
-#endif
 static void ext4_backend_finish_reservation(struct kernel_vfs_node *node,struct file_write_reservation *ticket,uint64_t start,uint64_t end)
 { ext4_file_finish_reservation(lwext4_node_file(node),ticket,start,end); }
 static int ext4_backend_complete_write(struct kernel_vfs_node *node)
@@ -4490,8 +4500,8 @@ static void initialize_backend(void)
     ops->reserve_write = ext4_backend_reserve_write;
     ops->overwrite_mapped = ext4_backend_overwrite_mapped;
     ops->extend_reserved = ext4_backend_extend_reserved;
-#if BOAROS_MAX_CPUS == 1
     ops->prepare_resident_write = ext4_backend_prepare_resident_write;
+#if BOAROS_MAX_CPUS == 1
     ops->pread_independent = ext4_backend_pread_independent;
 #endif
     ops->finish_reservation = ext4_backend_finish_reservation;

@@ -10,6 +10,7 @@ EXCLUDED(kernel_socket_accept)
 EXCLUDED(kernel_network_send_frame)
 EXCLUDED(kernel_network_virtio_rx_owned)
 EXCLUDED(kernel_cgroup_get)
+EXCLUDED(kernel_cgroup_put)
 #if BOAROS_USER_SMP
 EXCLUDED(kernel_network_virtio_rx_release_owned)
 EXCLUDED(kernel_network_virtio_rx_release_owned_quiet)

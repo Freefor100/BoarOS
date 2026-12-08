@@ -86,6 +86,7 @@ int kernel_vfs_check_write_limit(struct kernel_vfs_size_limit *, uint64_t, size_
 struct kernel_memory_object;
 struct kernel_memory_object *kernel_vfs_file_memory(const struct kernel_vfs_file *file);
 /* An independent live owner excludes final inode disposal during the batch. */
+int kernel_vfs_node_acquire_refs(struct kernel_vfs_node *node,unsigned count);
 void kernel_vfs_node_release_pinned_refs(struct kernel_vfs_node *node,unsigned count);
 /* Return a batch of owned references, leaving one for the retirement path
  * if this batch owns all remaining references to the inode. */
@@ -105,6 +106,8 @@ struct kernel_page_cache_dirty {
     size_t count;
     uint64_t expiry;
 #if BOAROS_MAX_CPUS > 1
+    struct kernel_page_cache_entry *staged;
+    unsigned staged_count;
     unsigned batch_state;
 #endif
 };

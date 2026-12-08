@@ -68,8 +68,8 @@ struct lwext4_directory_mapping {
 struct lwext4_node {
     struct kernel_vfs_node node;
     ext4_file file;
-#if BOAROS_MAX_CPUS == 1
     struct ext4_read_extent_cache read_extents;
+#if BOAROS_MAX_CPUS == 1
     struct ext4_open_inode_snapshot open_snapshot;
 #endif
     struct ext4_timestamp times[3];

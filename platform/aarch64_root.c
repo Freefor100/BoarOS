@@ -207,6 +207,7 @@ static int release_root(void)
         if (error) return error;
         root.mount = NULL;
     }
+    physical_page_drain_base_spares(root.heap.page_allocator);
     error = kernel_nvme_bus_stop();
     if (error) return error;
     while (root.pci_disks_started) {

@@ -51,6 +51,44 @@ riscv_uaccess_fixups_start:
     andi t1,a1,31
     .endif
     bnez t1,.Lword\@
+#if BOAROS_MAX_CPUS > 1
+    .if \to_user
+    li t1,64
+    bltu a2,t1,.Lgroup32\@
+.Lgroup64\@:
+    ld t0,0(a1)
+    ld t2,8(a1)
+    ld t3,16(a1)
+    ld t4,24(a1)
+    ld a3,32(a1)
+    ld a4,40(a1)
+    ld a5,48(a1)
+    ld a6,56(a1)
+.Lwide_store0:
+    sd t0,0(a0)
+.Lwide_store8:
+    sd t2,8(a0)
+.Lwide_store16:
+    sd t3,16(a0)
+.Lwide_store24:
+    sd t4,24(a0)
+.Lwide_store32:
+    sd a3,32(a0)
+.Lwide_store40:
+    sd a4,40(a0)
+.Lwide_store48:
+    sd a5,48(a0)
+.Lwide_store56:
+    sd a6,56(a0)
+    addi a0,a0,64
+    addi a1,a1,64
+    addi a2,a2,-64
+    bgeu a2,t1,.Lgroup64\@
+    li t1,32
+    bltu a2,t1,.Lwords\@
+.Lgroup32\@:
+    .endif
+#endif
     /* The aligned loop advances by a whole batch, preserving alignment
      * and the fault offsets. Only the remaining length can end it. */
     li t1,32
@@ -72,20 +110,20 @@ riscv_uaccess_fixups_start:
 .Lwrite24\@:
     sd t4,24(a0)
     .else
+.Lread8\@:
+    ld t2,8(a1)
+.Lread16\@:
+    ld t3,16(a1)
+.Lread24\@:
+    ld t4,24(a1)
 .Lwrite0\@:
     sd t0,0(a0)
-.Lread8\@:
-    ld t0,8(a1)
 .Lwrite8\@:
-    sd t0,8(a0)
-.Lread16\@:
-    ld t0,16(a1)
+    sd t2,8(a0)
 .Lwrite16\@:
-    sd t0,16(a0)
-.Lread24\@:
-    ld t0,24(a1)
+    sd t3,16(a0)
 .Lwrite24\@:
-    sd t0,24(a0)
+    sd t4,24(a0)
     .endif
     addi a0,a0,32
     addi a1,a1,32
@@ -209,12 +247,24 @@ riscv_uaccess_fixups_start:
     j .Lbytes\@
     .endif
 .Lfail24\@:
+    .if !\to_user
+    sd t3,16(a0)
+    sd t2,8(a0)
+    sd t0,0(a0)
+    .endif
     addi a2,a2,-24
     j .Lfail\@
 .Lfail16\@:
+    .if !\to_user
+    sd t2,8(a0)
+    sd t0,0(a0)
+    .endif
     addi a2,a2,-16
     j .Lfail\@
 .Lfail8\@:
+    .if !\to_user
+    sd t0,0(a0)
+    .endif
     addi a2,a2,-8
 .Lfail\@:
     mv a0,a2
@@ -224,6 +274,16 @@ riscv_uaccess_fixups_start:
     ret
     .if \to_user
     recover .Lwrite_align\@,.Lfail\@
+#if BOAROS_MAX_CPUS > 1
+    .irp n,0,8,16,24,32,40,48,56
+.Lwide_fault\n:
+    addi a2,a2,-\n
+    j .Lwide_fault_done
+    recover .Lwide_store\n,.Lwide_fault\n
+    .endr
+.Lwide_fault_done:
+    j .Lfail\@
+#endif
     recover .Lwrite0\@,.Lfail\@
     recover .Lwrite8\@,.Lfail8\@
     recover .Lwrite16\@,.Lfail16\@

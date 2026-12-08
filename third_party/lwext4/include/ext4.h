@@ -53,6 +53,9 @@ extern "C" {
 
 #include <ext4_blockdev.h>
 #include <ext4_operation.h>
+#if BOAROS_MAX_CPUS > 1
+#include <kernel/raw_lock.h>
+#endif
 
 /********************************OS LOCK INFERFACE***************************/
 
@@ -672,9 +675,11 @@ enum ext4_pread_flags {
 int ext4_fpread_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,
     struct file_read_workspace *workspace, uint64_t size_limit, const struct file_read_completion *completion, unsigned flags);
 
-/* Only initialized mappings are reused. The adapter lends this cache on
- * one CPU while the live inode's mapping epoch protects those blocks. */
+/* The inode's mapping epoch protects the recorded initialized blocks. */
 struct ext4_read_extent_cache {
+#if BOAROS_MAX_CPUS > 1
+    struct kernel_raw_lock lock;
+#endif
     uint64_t epoch;
     uint64_t accepted_eof;
     unsigned count, replacement;

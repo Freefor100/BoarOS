@@ -3456,7 +3456,7 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         struct kernel_heap_statistics hs;
         uint64_t irq = arch_interrupt_save();
         kernel_heap_get_statistics(heap, &hs);
-        uint64_t current = heap->page_allocator->total_pages - heap->page_allocator->available_pages;
+        uint64_t current = heap->page_allocator->total_pages - physical_page_available(heap->page_allocator);
         uint64_t peak = heap->page_allocator->allocated_peak_pages;
         arch_interrupt_restore(irq);
         char *data = 0;

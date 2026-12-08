@@ -100,6 +100,8 @@ EXCLUDED(kernel_page_cache_alias_put)
 EXCLUDED(kernel_page_cache_retry_alias)
 
 EXCLUDED(kernel_page_cache_write_source)
+EXCLUDED(kernel_page_cache_try_write_resident)
+EXCLUDED(kernel_page_cache_notify_dirty_node)
 void kernel_task_account_write(uint64_t bytes)
 { (void)bytes; mm_file_unavailable(); }
 

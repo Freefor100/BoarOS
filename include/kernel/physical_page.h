@@ -92,6 +92,7 @@ struct physical_page_allocator {
     uint64_t (*buffer_bytes)(void *);
     void *buffer_context;
     uint64_t total_pages;
+    /* Published atomically by the serialized allocator writers. */
     uint64_t available_pages;
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t allocated_peak_pages; /* Allocator lifetime maximum, not a per-window peak. */
@@ -102,10 +103,8 @@ struct physical_page_allocator {
 #if PHYSICAL_PAGE_PIPE_CACHES
     struct physical_page_pipe_cache *pipe_caches[PHYSICAL_PAGE_PIPE_CACHES];
 #endif
-#if BOAROS_MAX_CPUS == 1
     uint64_t base_spares[PHYSICAL_PAGE_BASE_BATCH];
     unsigned base_spare_count;
-#endif
     uint64_t metadata_address;
     uint64_t metadata_pages;
     uint32_t range_count;

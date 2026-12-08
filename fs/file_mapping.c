@@ -57,6 +57,14 @@ int kernel_file_mapping_empty(struct kernel_vfs_node *node)
     return !s->mappings && !s->borrows;
 }
 
+int kernel_file_mapping_has_mappings(const struct kernel_vfs_node *node)
+{
+    const struct kernel_file_mapping_state *s = __atomic_load_n(&node->mapping_state, __ATOMIC_ACQUIRE);
+    if (!s) return 0;
+    return __atomic_load_n(&s->mappings, __ATOMIC_ACQUIRE) != NULL ||
+           __atomic_load_n(&s->borrows, __ATOMIC_ACQUIRE) != 0U;
+}
+
 void kernel_file_mapping_destroy(struct kernel_vfs_node *node)
 {
     struct kernel_file_mapping_state *s = state(node);
@@ -73,7 +81,7 @@ static void borrow(struct kernel_file_mapping_state *s, struct kernel_file_mappi
     if (mapping->node->mapping_state != s || mapping->borrows == UINT32_MAX || s->borrows == UINT32_MAX)
         __builtin_trap();
     mapping->borrows++;
-    s->borrows++;
+    __atomic_store_n(&s->borrows, s->borrows + 1U, __ATOMIC_RELEASE);
 }
 
 static void changed(struct kernel_file_mapping_state *s)
@@ -129,7 +137,7 @@ static struct kernel_file_mapping *put_segment(struct kernel_file_mapping_state 
 {
     for (unsigned count = 0; m && count < 16; count++) {
         if (m->node->mapping_state != s || !m->borrows || !s->borrows) __builtin_trap();
-        s->borrows--;
+        __atomic_store_n(&s->borrows, s->borrows - 1U, __ATOMIC_RELEASE);
         if (--m->borrows || m->previous) return 0;
         struct kernel_file_mapping *next = m->retired_next;
         m->retired_next = 0;
@@ -160,7 +168,7 @@ int kernel_file_mapping_register(struct kernel_file_mapping *mapping)
     mapping->next = s->mappings;
     mapping->previous = &s->mappings;
     if (mapping->next) mapping->next->previous = &mapping->next;
-    s->mappings = mapping;
+    __atomic_store_n(&s->mappings, mapping, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -172,7 +180,10 @@ void kernel_file_mapping_stop(struct kernel_file_mapping *mapping)
     if (*mapping->previous != mapping || mapping->retired_next ||
         (mapping->next && (mapping->next->node != mapping->node ||
                           mapping->next->previous != &mapping->next))) __builtin_trap();
-    *mapping->previous = mapping->next;
+    if (mapping->previous == &s->mappings)
+        __atomic_store_n(&s->mappings, mapping->next, __ATOMIC_RELEASE);
+    else
+        *mapping->previous = mapping->next;
     if (mapping->next) mapping->next->previous = mapping->previous;
     mapping->previous = 0;
     if (mapping->borrows) {
