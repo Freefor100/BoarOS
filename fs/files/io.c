@@ -725,12 +725,12 @@ static enum kernel_files_status disk_read(
             kernel_open_file_speculative_read_allowed(description))
             narrow_window=KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD;
 #endif
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
         unsigned stream = 0;
         if (count > 1 && (positioned_stream ||
                 (BOAROS_MAX_CPUS == 1 && backing == &description->file)))
             stream = kernel_open_file_read_wide_window(description, position, remaining);
-#if BOAROS_USER_SMP
+#if BOAROS_USER_SMP || defined(BOAROS_ARCH_AARCH64)
         /* Start a bounded window on the first large read of the file.
          * Adjacent demand can consume it while the predictor trains. */
         if (!stream && positioned_stream && count > 1 && !position &&
@@ -744,7 +744,7 @@ static enum kernel_files_status disk_read(
                 position>>BOAROS_PAGE_SHIFT,pages,narrow_window ? narrow_window :
                 initial ? initial : KERNEL_PAGE_CACHE_FAULT_READ_AHEAD);
         else
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
         if (stream)
             loaded = kernel_page_cache_get_stream_batch(cache, backing,
                 position >> BOAROS_PAGE_SHIFT, pages, count,

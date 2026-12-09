@@ -5058,7 +5058,7 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
     struct kernel_page_cache_read_page *demand=request->pages;
     uint64_t demand_first=request->first, window_first=demand_first;
     bool empty_window=false;
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
     if (demand_count > 1 &&
         (request->read_window == KERNEL_PAGE_CACHE_READ_WIDE_STREAM_AHEAD ||
             request->read_window == KERNEL_PAGE_CACHE_READ_STREAM_AHEAD) &&
@@ -5309,7 +5309,7 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
 { return get_batch(cache,file,first,pages,count,no_reuse,0,false); }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
 enum kernel_page_cache_status kernel_page_cache_get_stream_batch(
     struct kernel_page_cache *cache, const struct kernel_vfs_file *file, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, bool wide)

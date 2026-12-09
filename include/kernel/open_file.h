@@ -264,7 +264,7 @@ bool kernel_open_file_positioned_read_ahead(struct kernel_open_file_description 
 void kernel_open_file_positioned_read_progress(struct kernel_open_file_description *,
     uint64_t offset, size_t count, int cache_miss);
 #endif
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
 enum {
     KERNEL_OPEN_FILE_WIDE_STREAM_START = 1,
     KERNEL_OPEN_FILE_WIDE_STREAM_TRAINED,

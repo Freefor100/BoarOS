@@ -159,7 +159,7 @@ static inline int follows_read_end(unsigned state,uint64_t end,uint64_t offset)
     return end==offset || ((state&READ_FORWARD_SEEK) && offset>end && offset-end<=16384U);
 }
 
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
 unsigned kernel_open_file_read_wide_window(const struct kernel_open_file_description *file,
     uint64_t offset, size_t length)
 {
@@ -382,7 +382,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
         if (own) return;
     }
 #endif
-#if defined(__loongarch__)
+#if BOAROS_PAGE_CACHE_WIDE_READ
     if (positioned && wide && !(offset & BOAROS_PAGE_MASK)) {
         /* An aligned stream advances its own missing run. An old worker
          * window from a different access pattern must not compete for it. */
