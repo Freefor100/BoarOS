@@ -578,22 +578,40 @@ static struct kernel_vfs_node *time_drop_dirty(struct lwext4_node *node)
     return &node->node;
 }
 
+static inline void ext4_stat_seq_begin(struct lwext4_node *node)
+{
+    __atomic_store_n(&node->stat_seq, node->stat_seq + 1U, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+}
+
+static inline void ext4_stat_seq_end(struct lwext4_node *node)
+{
+    __atomic_store_n(&node->stat_seq, node->stat_seq + 1U, __ATOMIC_RELEASE);
+}
+
 /* Caller holds timestamp_lock. The acquired list pin is atomic; wakeups and
  * final node releases stay outside this short cross-hart publication. */
 static inline int time_update_locked(struct lwext4_node *node, unsigned fields,
-    const struct ext4_timestamp *values, bool shared_value)
+    const struct ext4_timestamp *values, bool shared_value, bool clear_queried)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->node.instance);
     int notify = 0;
     unsigned changed=0;
+    bool seq_open = false;
     for (unsigned i = 0; i < 3; i++) if (fields & (1U << i)) {
         struct ext4_timestamp value = normalize_time(node, i, values[shared_value ? 0 : i]);
         if (!time_compare(node->times[i], value)) continue;
+        if (!seq_open) { ext4_stat_seq_begin(node); seq_open = true; }
         node->times[i] = value;
         changed=1;
         if (!++node->time_version[i]) __builtin_trap();
         node->dirty_fields |= 1U << i;
     }
+    if (clear_queried) {
+        if (!seq_open) { ext4_stat_seq_begin(node); seq_open = true; }
+        __atomic_store_n(&node->time_queried, 0U, __ATOMIC_RELAXED);
+    }
+    if (seq_open) ext4_stat_seq_end(node);
     if (changed) publish_relatime_due(node);
     if (node->dirty_fields && !node->dirty_previous) {
         if (kernel_vfs_node_acquire(&node->node)) __builtin_trap();
@@ -608,7 +626,7 @@ static inline int time_update_locked(struct lwext4_node *node, unsigned fields,
 
 static int time_dirty_locked(struct lwext4_node *node, unsigned fields,
                              struct ext4_timestamp now)
-{ return time_update_locked(node, fields, &now, true); }
+{ return time_update_locked(node, fields, &now, true, false); }
 
 static void time_notify(struct lwext4_mount_adapter *adapter, int notify)
 {
@@ -651,11 +669,18 @@ struct lwext4_staged_inode {
 };
 
 /* Caller holds the timestamp qualification. */
-static void advance_metadata_epoch(struct lwext4_node *node)
+static void advance_metadata_epoch_seq(struct lwext4_node *node)
 {
     uint64_t next=node->metadata_epoch+1U;
     if (!next) __builtin_trap();
     __atomic_store_n(&node->metadata_epoch,next,__ATOMIC_RELEASE);
+}
+
+static void advance_metadata_epoch(struct lwext4_node *node)
+{
+    ext4_stat_seq_begin(node);
+    advance_metadata_epoch_seq(node);
+    ext4_stat_seq_end(node);
 }
 
 static struct lwext4_staged_inode *stage_inode(struct lwext4_mount_adapter *adapter,
@@ -759,7 +784,8 @@ static void time_finish(void *context, void *staged_inodes, bool accepted)
             struct lwext4_directory_mapping *mapping = node->directory_mapping;
             bool reuse = accepted && record->keep_directory_mapping && mapping &&
                 mapping->epoch == node->metadata_epoch;
-            advance_metadata_epoch(node);
+            ext4_stat_seq_begin(node);
+            advance_metadata_epoch_seq(node);
             if (reuse) {
                 /* A new name makes previous misses stale. The same inode
                  * image still describes the directory block mapping. */
@@ -776,6 +802,7 @@ static void time_finish(void *context, void *staged_inodes, bool accepted)
                 if (!++node->time_version[i]) __builtin_trap();
                 node->dirty_fields &= ~(1U << i);
             }
+            ext4_stat_seq_end(node);
             if (changed) publish_relatime_due(node);
             dirty_pin = time_drop_dirty(node);
         }
@@ -1813,7 +1840,7 @@ int kernel_vfs_start_journal_worker(struct kernel_vfs_mount *mount)
     kernel_rwlock_write(&adapter->instance.reconfiguration,&configuration);
     if (adapter->instance.quiescing) return -KERNEL_EIO;
     if (adapter->instance.read_only) return 0;
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     kernel_vfs_namespace_lock(mount,&namespace_guard);
     if (adapter->journal_started) return -KERNEL_EBUSY;
     return start_journal_workers(mount);
@@ -2379,7 +2406,7 @@ static int ext4_backend_set_times(struct kernel_vfs_file *file,
         int notify;
         {
             TIMESTAMP_SCOPE(guard, adapter);
-            notify = time_update_locked(owner, fields, values, false);
+            notify = time_update_locked(owner, fields, values, false, false);
         }
         time_notify(adapter, notify);
         if (kernel_vfs_file_mount_synchronous(file)) return lwext4_error(writeback_times(node,true));
@@ -2413,7 +2440,9 @@ static int ext4_backend_set_flags(struct kernel_vfs_node *node,uint32_t flags)
         struct kernel_vfs_node *pin;
         {
             TIMESTAMP_SCOPE(times,lwext4_instance(node->instance));
+            ext4_stat_seq_begin(owner);
             owner->times[2]=ctime;
+            ext4_stat_seq_end(owner);
             publish_relatime_due(owner);
             if (!++owner->time_version[2]) __builtin_trap();
             owner->dirty_fields&=~EXT4_TIME_CTIME;
@@ -3193,12 +3222,10 @@ static void write_coarse_time(struct lwext4_node *ext, struct lwext4_mount_adapt
         if ((queried ||
              __atomic_load_n(&ext->relatime_due, __ATOMIC_RELAXED) != INT64_MIN) &&
             !vfs_realtime(&now)) return;
-        notify = time_dirty_locked(ext, EXT4_TIME_MTIME | EXT4_TIME_CTIME, now);
+        notify = time_update_locked(ext, EXT4_TIME_MTIME | EXT4_TIME_CTIME, &now, true, queried);
         ext->last_write_coarse_sec = coarse.seconds;
         ext->last_write_coarse_nsec = coarse.nanoseconds;
         __atomic_store_n(&ext->last_write_epoch_gen, gen, __ATOMIC_RELEASE);
-        /* Consume only observations of the timestamp being replaced. */
-        if (queried) __atomic_store_n(&ext->time_queried, 0U, __ATOMIC_RELAXED);
     }
     time_notify(adapter, notify);
 }
@@ -3261,12 +3288,71 @@ static inline void snapshot_queried_times(struct lwext4_node *node,
     __atomic_store_n(&node->time_queried, 1U, __ATOMIC_RELEASE);
 }
 
+static inline void finish_regular_stat(const struct kernel_vfs_node *node,
+    const struct lwext4_node *live, const struct ext4_timestamp times[3],
+    struct kernel_vfs_stat *stat)
+{
+    /* The accepted attributes and timestamps have already been copied.
+     * Like Linux getattr, live EOF and delayed blocks are separate
+     * samples. Neither requires data I/O exclusion or a tree walk. */
+    stat->size = kernel_vfs_node_size(node);
+    stat->blocks+=__atomic_load_n(&live->delalloc.blocks,__ATOMIC_RELAXED)*(stat->blksize/512);
+    stat->atime = (struct kernel_vfs_timespec){times[0].seconds, times[0].nanoseconds};
+    stat->mtime = (struct kernel_vfs_timespec){times[1].seconds, times[1].nanoseconds};
+    stat->ctime = (struct kernel_vfs_timespec){times[2].seconds, times[2].nanoseconds};
+}
+
+static bool ext4_backend_stat_cached(const struct kernel_vfs_file *file,
+    struct kernel_vfs_stat *stat)
+{
+    if (__builtin_expect(!file || !stat || file->state != VFS_FILE_STATE_LIVE ||
+        !file->private_data || !file->mount ||
+        file->mount->state != VFS_MOUNT_STATE_LIVE || !file->mount->id, 0))
+        return false;
+    const struct kernel_vfs_node *node = file->private_data;
+    if (__builtin_expect(!node->instance || !lwext4_instance(node->instance)->superblock, 0))
+        return false;
+    struct lwext4_node *live = (struct lwext4_node *)node;
+    struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
+    if (__builtin_expect(ext4_current_operation(adapter->device.fs) != NULL, 0))
+        return false;
+    bool regular = (node->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG;
+    uint32_t seq = __atomic_load_n(&live->stat_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((seq & 1U) != 0U ||
+        (regular && !*(const volatile uint32_t *)&live->time_queried), 0))
+        return false;
+    uint64_t epoch = *(const volatile uint64_t *)&live->metadata_epoch;
+    if (__builtin_expect(*(const volatile uint64_t *)&live->metadata_seen != epoch, 0))
+        return false;
+    *stat = live->metadata;
+    if (regular) {
+        stat->atime = (struct kernel_vfs_timespec){live->times[0].seconds, live->times[0].nanoseconds};
+        stat->mtime = (struct kernel_vfs_timespec){live->times[1].seconds, live->times[1].nanoseconds};
+        stat->ctime = (struct kernel_vfs_timespec){live->times[2].seconds, live->times[2].nanoseconds};
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__builtin_expect(*(const volatile uint32_t *)&live->stat_seq != seq, 0))
+        return false;
+    stat->dev = node->instance->device_id;
+    if (regular) {
+        /* Like Linux getattr, live EOF and delayed blocks are independent
+         * samples that do not need an additional acquire barrier here. */
+        stat->size = *(const volatile uint64_t *)&node->size;
+        uint64_t delalloc = *(const volatile uint64_t *)&live->delalloc.blocks;
+        if (__builtin_expect(delalloc != 0U, 0))
+            stat->blocks += delalloc * (stat->blksize / 512U);
+    }
+    return true;
+}
+
 static int ext4_backend_stat(const struct kernel_vfs_file *file,
                      struct kernel_vfs_stat *stat)
 {
     const struct kernel_vfs_node *node;
     int result;
 
+    if (ext4_backend_stat_cached(file, stat))
+        return 0;
     if (file == 0 || stat == 0 || file->state != VFS_FILE_STATE_LIVE ||
         file->private_data == 0 || file->mount == 0 ||
         file->mount->state != VFS_MOUNT_STATE_LIVE || file->mount->id == 0U) {
@@ -3298,22 +3384,15 @@ static int ext4_backend_stat(const struct kernel_vfs_file *file,
         if (!private || regular) {
             TIMESTAMP_SCOPE(snapshot,adapter);
             if (!private && epoch==live->metadata_epoch) {
+                ext4_stat_seq_begin(live);
                 live->metadata=*stat;live->metadata_seen=epoch;
+                ext4_stat_seq_end(live);
             }
             if (regular) snapshot_queried_times(live, times);
         }
     }
     stat->dev=node->instance->device_id;
-    if (regular) {
-        /* The accepted attributes and timestamps have already been copied.
-         * Like Linux getattr, live EOF and delayed blocks are separate
-         * samples. Neither requires data I/O exclusion or a tree walk. */
-        stat->size = kernel_vfs_node_size(node);
-        stat->blocks+=__atomic_load_n(&live->delalloc.blocks,__ATOMIC_RELAXED)*(stat->blksize/512);
-        stat->atime = (struct kernel_vfs_timespec){times[0].seconds, times[0].nanoseconds};
-        stat->mtime = (struct kernel_vfs_timespec){times[1].seconds, times[1].nanoseconds};
-        stat->ctime = (struct kernel_vfs_timespec){times[2].seconds, times[2].nanoseconds};
-    }
+    if (regular) finish_regular_stat(node, live, times, stat);
     return 0;
 }
 
@@ -4112,7 +4191,11 @@ static int ext4_backend_truncate(struct kernel_vfs_node *node, uint64_t size, ui
     *changed = result == EOK || before != *actual;
     if (*changed) {
         ext4_file_release_reservations(file, *actual);
-        node->mode = mode;
+        if (node->mode != mode) {
+            vfs_seq_write_begin(&node->attr_seq);
+            node->mode = mode;
+            vfs_seq_write_end(&node->attr_seq);
+        }
         ((struct lwext4_node *)node)->capability_absent = 1;
     }
     return lwext4_error(result);
@@ -4563,6 +4646,7 @@ static void initialize_backend(void)
     ops->modified = ext4_backend_modified;
     ops->write_timestamps = ext4_write_timestamps;
     ops->stat = ext4_backend_stat;
+    ops->stat_cached = ext4_backend_stat_cached;
     ops->stat_inode = ext4_backend_stat_inode;
     ops->mkdir = ext4_backend_mkdir;
     ops->unlink = ext4_backend_unlink;

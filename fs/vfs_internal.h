@@ -38,6 +38,21 @@ int kernel_vfs_reuse_cgroup_tree(struct kernel_heap *,uint64_t,struct kernel_vfs
 int kernel_vfs_reuse_block_tree(uint64_t,const char *,int,int,struct kernel_heap *,uint64_t,struct kernel_vfs_path **);
 
 size_t kernel_fs_context_pivot_publish(const struct kernel_fs_context *,struct kernel_vfs_path *,struct kernel_vfs_path *);
+/* Caller holds kernel_vfs_state_lock. Borrow live root/cwd without refcounts. */
+bool kernel_fs_context_borrow_locked(const struct kernel_fs_context *fs,
+    struct kernel_vfs_path **root, struct kernel_vfs_path **cwd, uint32_t *umask);
+struct kernel_vfs_stat;
+struct kernel_vfs_statx_extra;
+/* Lock-minimized cached statx/fstatat lookup. Returns 1 on positive hit,
+ * -KERNEL_ENOENT on verified negative hit, or 0 to fall back to full resolve. */
+int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+    const char *path, size_t length, int follow_final,
+    struct kernel_vfs_stat *stat, struct kernel_vfs_statx_extra *extra);
+/* Lock-minimized cached open of an existing regular file. Returns 1 on hit,
+ * -KERNEL_ENOENT on verified negative hit, or 0 to fall back to full open. */
+int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+    const char *path, size_t length, unsigned access,
+    struct kernel_vfs_file *file);
 struct kernel_vfs_path;
 int kernel_vfs_path_filesystem_string(const struct kernel_vfs_path *,char *,size_t);
 /* Capture a mutable parent edge and its owner in the same state protection. */
@@ -224,8 +239,42 @@ const struct kernel_vfs_mount *kernel_vfs_node_mount(
 struct kernel_page_cache *kernel_vfs_file_page_cache(
     const struct kernel_vfs_file *file);
 
+static inline void vfs_seq_write_begin(uint32_t *seq)
+{
+    __atomic_store_n(seq, *seq + 1U, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+}
+static inline void vfs_seq_write_end(uint32_t *seq)
+{
+    __atomic_store_n(seq, *seq + 1U, __ATOMIC_RELEASE);
+}
+static inline __attribute__((always_inline)) uint32_t vfs_seq_read_begin(const uint32_t *seq)
+{
+    return __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+}
+static inline __attribute__((always_inline)) int vfs_seq_read_retry(const uint32_t *seq, uint32_t start)
+{
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return *(const volatile uint32_t *)seq != start;
+}
+
+struct kernel_vfs_namespace_guard {
+    struct kernel_lock_guard lock;
+    uint32_t *seq;
+};
+static inline void kernel_vfs_namespace_guard_release(struct kernel_vfs_namespace_guard *guard)
+{
+    if (guard->seq) {
+        vfs_seq_write_end(guard->seq);
+        guard->seq = NULL;
+    }
+    kernel_lock_scope_release(&guard->lock);
+}
+#define VFS_NAMESPACE_SCOPE(name) \
+    struct kernel_vfs_namespace_guard name __attribute__((cleanup(kernel_vfs_namespace_guard_release))) = {0}
+
 int kernel_vfs_node_try_read(struct kernel_vfs_node *node, struct kernel_lock_guard *guard);
-void kernel_vfs_namespace_lock(struct kernel_vfs_mount *mount, struct kernel_lock_guard *guard);
+void kernel_vfs_namespace_lock(struct kernel_vfs_mount *mount, struct kernel_vfs_namespace_guard *guard);
 /* 调用者已取得write_operation，CPU0执行者只借用，不能排队后再等同一门闩。 */
 int kernel_vfs_ftruncate_borrowing(struct kernel_vfs_file *, uint64_t,
     const struct kernel_lock_guard *, struct kernel_vfs_size_limit *);

@@ -133,6 +133,22 @@ enum kernel_open_file_status kernel_open_file_create_epoll(
     struct kernel_epoll *epoll,
     uint32_t flags,
     struct kernel_open_file_description **owner);
+/* Initialize a recycled (already-clean) description for an opened regular file. */
+void kernel_open_file_init_cached_regular(struct kernel_open_file_description *file,
+    struct kernel_heap *heap, bool recycled);
+/* Like kernel_open_file_create_at, reusing *storage if non-NULL (consuming it on success). */
+enum kernel_open_file_status kernel_open_file_create_at_storage(
+    struct kernel_heap *heap, struct kernel_vfs_path *start,
+    struct kernel_vfs_path *root, const char *path,
+    const struct kernel_vfs_open_request *request,
+    struct kernel_open_file_description **storage,
+    struct kernel_open_file_description **owner, struct kernel_vfs_open_result *opened,
+    int *linux_result);
+/* Release an open file description, optionally returning clean regular storage
+ * in *recycled instead of returning it to the heap. */
+enum kernel_open_file_status kernel_open_file_release_recycle(
+    struct kernel_open_file_description **owner,
+    struct kernel_open_file_description **recycled);
 
 
 #endif

@@ -17,6 +17,7 @@
 #include <kernel/mqueue.h>
 #include <kernel/page.h>
 #include <kernel/task.h>
+#include <kernel/task_state.h>
 #include <kernel/uaccess.h>
 #include <kernel/vfs.h>
 
@@ -375,6 +376,29 @@ Finish_open:
         *linux_result = 0;
         return KERNEL_FILES_STATUS_OK;
     }
+    if (!reservation->files) {
+        uint32_t fd = 0;
+        if (!kernel_files_install_unreserved_next(files, fd_flags, &description, &fd)) {
+            int fd_error = 0;
+            enum kernel_files_status find_status = kernel_files_find_free_fd(files, &fd, &fd_error);
+            if (find_status != KERNEL_FILES_STATUS_OK) {
+                kernel_files_queue_description(files, description);
+                (void)kernel_files_drain_file_cleanup(files);
+                return find_status;
+            }
+            if (fd_error != 0) {
+                KERNEL_FILES_NOTE(files, open_failures, 1);
+                kernel_files_queue_description(files, description);
+                (void)kernel_files_drain_file_cleanup(files);
+                *linux_result = fd_error;
+                return KERNEL_FILES_STATUS_OK;
+            }
+            *reservation = (struct kernel_files_fd_reservation){files, fd};
+            kernel_files_install_reserved(reservation, fd_flags, &description);
+        }
+        *linux_result = fd;
+        return KERNEL_FILES_STATUS_OK;
+    }
     uint32_t fd = reservation->fd;
     kernel_files_install_reserved(reservation, fd_flags, &description);
     *linux_result = fd;
@@ -436,12 +460,87 @@ static enum kernel_files_status files_open(
         *linux_result = result;
         return KERNEL_FILES_STATUS_OK;
     }
+    struct preallocated_description {
+        struct kernel_files *files;
+        struct kernel_open_file_description *storage;
+        bool recycled;
+    };
+    struct preallocated_description prealloc = {.files = files};
+    size_t path_length = 0;
+    bool path_copied = false;
+
     if (!direct) {
+        struct kernel_task *task = arch_current_thread_get();
+        struct kernel_files_record *record = files->record;
+        bool fast_regular_eligible = !strict && !resolve &&
+            !(flags & (LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_TMPFILE |
+                       LINUX_O_PATH | LINUX_O_NOATIME | LINUX_O_DIRECT |
+                       LINUX_O_DIRECTORY)) &&
+            task && files == &task->files && task->arch.user_mode == 1U &&
+            __atomic_load_n(&record->references, __ATOMIC_ACQUIRE) == 1U &&
+            record->next_fd < record->statistics.capacity &&
+            record->next_fd < files->nofile_limit;
+        if (__builtin_expect(fast_regular_eligible, 1)) {
+            enum kernel_task_status storage = kernel_task_io_buffer_acquire(&path_buffer, mm->allocator);
+            if (storage == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
+                KERNEL_FILES_NOTE(files, open_failures, 1);
+                *linux_result = -KERNEL_ENOMEM;
+                return KERNEL_FILES_STATUS_OK;
+            }
+            if (storage != KERNEL_TASK_STATUS_OK) return KERNEL_FILES_STATUS_STATE;
+            path = path_buffer.data;
+            fs_status = copy_path(mm, user_path, path, KERNEL_FS_PATH_MAX, &result, &path_length);
+            if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK) return KERNEL_FILES_STATUS_STATE;
+            if (result != 0) {
+                KERNEL_FILES_NOTE(files, open_failures, 1);
+                *linux_result = result;
+                return KERNEL_FILES_STATUS_OK;
+            }
+            path_copied = true;
+            if (path[0] == '/' || dirfd == KERNEL_FS_AT_FDCWD) {
+                unsigned access = (flags & 3U) == 0 ? 4U : (flags & 3U) == 1 ? 2U : 6U;
+                prealloc.storage = kernel_files_take_cached_description(files);
+                prealloc.recycled = prealloc.storage != NULL;
+                if (!prealloc.storage) {
+                    enum kernel_heap_status alloc = kernel_heap_allocate(
+                        files->heap, sizeof(*prealloc.storage), (void **)&prealloc.storage);
+                    if (alloc == KERNEL_HEAP_STATUS_EMPTY) {
+                        KERNEL_FILES_NOTE(files, open_failures, 1);
+                        *linux_result = -KERNEL_ENOMEM;
+                        return KERNEL_FILES_STATUS_OK;
+                    }
+                    if (alloc != KERNEL_HEAP_STATUS_OK) return KERNEL_FILES_STATUS_STATE;
+                }
+                int fast = kernel_vfs_open_cached_fast(
+                    fs, dirfd, path, path_length, access, &prealloc.storage->file);
+                if (fast == 1) {
+                    struct kernel_open_file_description *opened_desc = prealloc.storage;
+                    prealloc.storage = NULL;
+                    kernel_task_io_buffer_release(&path_buffer);
+                    kernel_open_file_init_cached_regular(opened_desc, files->heap, prealloc.recycled);
+                    return finish_open(files, opened_desc, flags, &reservation, fd_flags,
+                        0, 0, NULL, linux_result);
+                }
+                if (fast < 0) {
+                    if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
+                    else kernel_heap_release(files->heap, prealloc.storage);
+                    prealloc.storage = NULL;
+                    KERNEL_FILES_NOTE(files, open_failures, 1);
+                    *linux_result = fast;
+                    return KERNEL_FILES_STATUS_OK;
+                }
+                /* Fallback keeps both path_buffer (already copied) and prealloc.storage
+                 * so cold directories and symlinks do not copy or allocate twice. */
+            }
+        }
         uint32_t fd;
         files_status = kernel_files_find_free_fd(files, &fd, &result);
-        if (files_status != KERNEL_FILES_STATUS_OK)
-            return files_status;
-        if (result != 0) {
+        if (files_status != KERNEL_FILES_STATUS_OK || result != 0) {
+            if (prealloc.storage) {
+                if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
+                else kernel_heap_release(files->heap, prealloc.storage);
+            }
+            if (files_status != KERNEL_FILES_STATUS_OK) return files_status;
             KERNEL_FILES_NOTE(files, open_failures, 1);
             *linux_result = result;
             return KERNEL_FILES_STATUS_OK;
@@ -451,18 +550,22 @@ static enum kernel_files_status files_open(
         *linux_result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
     }
-    enum kernel_task_status storage=kernel_task_io_buffer_acquire(&path_buffer,mm->allocator);
-    if (storage == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        KERNEL_FILES_NOTE(files, open_failures, 1);
-        *linux_result = -KERNEL_ENOMEM;
-        return KERNEL_FILES_STATUS_OK;
+    if (!path_copied) {
+        enum kernel_task_status storage=kernel_task_io_buffer_acquire(&path_buffer,mm->allocator);
+        if (storage == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
+            KERNEL_FILES_NOTE(files, open_failures, 1);
+            *linux_result = -KERNEL_ENOMEM;
+            return KERNEL_FILES_STATUS_OK;
+        }
+        if (storage != KERNEL_TASK_STATUS_OK) {
+            return KERNEL_FILES_STATUS_STATE;
+        }
+        path=path_buffer.data;
+        fs_status = copy_path(mm,user_path,path,KERNEL_FS_PATH_MAX,&result,&path_length);
+    } else {
+        fs_status = KERNEL_FS_CONTEXT_STATUS_OK;
+        result = 0;
     }
-    if (storage != KERNEL_TASK_STATUS_OK) {
-        return KERNEL_FILES_STATUS_STATE;
-    }
-    path=path_buffer.data;
-    size_t path_length = 0;
-    fs_status = copy_path(mm,user_path,path,KERNEL_FS_PATH_MAX,&result,&path_length);
     if (fs_status==KERNEL_FS_CONTEXT_STATUS_OK && !result) {
         if (path[0]=='/' && (resolve & KERNEL_VFS_RESOLVE_BENEATH)) result=-KERNEL_EXDEV;
         else {
@@ -476,10 +579,14 @@ static enum kernel_files_status files_open(
          * hit. There is no cache-only backend walk to fall back to. */
         if (!result && (resolve & KERNEL_VFS_RESOLVE_CACHED)) result=-KERNEL_EAGAIN;
     }
-    if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK) {
-        return KERNEL_FILES_STATUS_STATE;
-    }
-    if (result != 0) {
+    if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK || result != 0) {
+        if (prealloc.storage) {
+            if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
+            else kernel_heap_release(files->heap, prealloc.storage);
+        }
+        if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK) {
+            return KERNEL_FILES_STATUS_STATE;
+        }
         KERNEL_FILES_NOTE(files, open_failures, 1);
         *linux_result = result;
         return KERNEL_FILES_STATUS_OK;
@@ -503,8 +610,13 @@ static enum kernel_files_status files_open(
             request.flags &= ~KERNEL_VFS_OPEN_FOLLOW;
         }
     }
-    open_status=kernel_open_file_create_at(files->heap,start,root,path,
-                        &request,&description,&opened,&result);
+    open_status=kernel_open_file_create_at_storage(files->heap,start,root,path,
+                        &request,&prealloc.storage,&description,&opened,&result);
+    if (prealloc.storage) {
+        if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
+        else kernel_heap_release(files->heap, prealloc.storage);
+        prealloc.storage = NULL;
+    }
     pathless_link=opened.pathless_link;
     if (open_status==KERNEL_OPEN_FILE_STATUS_OK && result==-KERNEL_ENOENT && !resolve &&
         (request.flags & KERNEL_VFS_OPEN_FOLLOW) &&
@@ -854,6 +966,19 @@ enum kernel_files_status kernel_files_readlinkat(
     return KERNEL_FILES_STATUS_OK;
 }
 
+static inline struct kernel_open_file_description *borrow_unshared_fd(
+    struct kernel_files *files, int64_t fd)
+{
+    struct kernel_task *task = arch_current_thread_get();
+    struct kernel_files_record *record = files->record;
+    if (__builtin_expect(task && files == &task->files &&
+                         task->arch.user_mode == 1U &&
+                         __atomic_load_n(&record->references, __ATOMIC_ACQUIRE) == 1U &&
+                         (uint64_t)fd < record->statistics.capacity, 1))
+        return record->slots[fd].description;
+    return NULL;
+}
+
 static void fill_linux_vfs_stat(struct kernel_linux_stat *stat,
                                 const struct kernel_vfs_stat *vfs_stat)
 {
@@ -862,8 +987,13 @@ static void fill_linux_vfs_stat(struct kernel_linux_stat *stat,
     stat->st_mode = vfs_stat->mode;
     stat->st_nlink = vfs_stat->nlink;
     const struct kernel_credentials *cred=kernel_credentials_current();
-    stat->st_uid = kernel_credentials_visible_id(cred,vfs_stat->uid,0);
-    stat->st_gid = kernel_credentials_visible_id(cred,vfs_stat->gid,1);
+    if (__builtin_expect(!cred->user_namespace, 1)) {
+        stat->st_uid = vfs_stat->uid;
+        stat->st_gid = vfs_stat->gid;
+    } else {
+        stat->st_uid = kernel_credentials_visible_id(cred,vfs_stat->uid,0);
+        stat->st_gid = kernel_credentials_visible_id(cred,vfs_stat->gid,1);
+    }
     stat->st_rdev = vfs_stat->rdev;
     stat->st_size = (int64_t)vfs_stat->size;
     stat->st_blksize = (int32_t)vfs_stat->blksize;
@@ -884,6 +1014,9 @@ static int stat_description(
     struct kernel_vfs_stat *stat,
     const struct kernel_open_file_description *description)
 {
+    if (__builtin_expect(description->kind == KERNEL_OPEN_FILE_KIND_REGULAR ||
+                         description->kind == KERNEL_OPEN_FILE_KIND_DIRECTORY, 1))
+        return kernel_vfs_fstat(&description->file, stat);
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(description->file.mount) ||
         (!description->file.mount && kernel_open_file_kind(description)!=KERNEL_OPEN_FILE_KIND_PATH));
 
@@ -936,10 +1069,18 @@ static int copy_stat_to_user(struct kernel_mm *mm,
         struct linux_statx *stat=&output.extended;
         stat->attributes=source->attributes;stat->attributes_mask=source->attributes_mask;
         stat->mask=0x7ff;stat->blksize=source->blksize;
-        const struct kernel_credentials *cred=kernel_credentials_current();
+        struct kernel_task *cur_task = arch_current_thread_get();
+        const struct kernel_credentials *cred =
+            __builtin_expect(cur_task && !cur_task->credentials_override && cur_task->credentials, 1) ?
+            cur_task->credentials : kernel_credentials_current();
         stat->nlink=source->nlink;
-        stat->uid=kernel_credentials_visible_id(cred,source->uid,0);
-        stat->gid=kernel_credentials_visible_id(cred,source->gid,1);
+        if (__builtin_expect(!cred->user_namespace, 1)) {
+            stat->uid = source->uid;
+            stat->gid = source->gid;
+        } else {
+            stat->uid=kernel_credentials_visible_id(cred,source->uid,0);
+            stat->gid=kernel_credentials_visible_id(cred,source->gid,1);
+        }
         stat->mode=source->mode;stat->ino=source->ino;stat->size=source->size;stat->blocks=source->blocks;
         stat->atime=(struct linux_statx_timestamp){source->atime.seconds,source->atime.nanoseconds,0};
         stat->btime=(struct linux_statx_timestamp){0};
@@ -950,7 +1091,13 @@ static int copy_stat_to_user(struct kernel_mm *mm,
         stat->mtime=(struct linux_statx_timestamp){source->mtime.seconds,source->mtime.nanoseconds,0};
         stat->ctime=(struct linux_statx_timestamp){source->ctime.seconds,source->ctime.nanoseconds,0};
         stat->dev_major=device_major(source->dev);stat->dev_minor=device_minor(source->dev);
-        stat->rdev_major=device_major(source->rdev);stat->rdev_minor=device_minor(source->rdev);
+        if (__builtin_expect(source->rdev == 0U, 1)) {
+            stat->rdev_major = 0U;
+            stat->rdev_minor = 0U;
+        } else {
+            stat->rdev_major=device_major(source->rdev);
+            stat->rdev_minor=device_minor(source->rdev);
+        }
         stat->pad=0;
         stat->mount_id=extra->mount_id;
         if (extra->mount_id) {
@@ -990,10 +1137,13 @@ static int copy_stat_to_user(struct kernel_mm *mm,
 static enum kernel_files_status stat_pinned(struct kernel_open_file_description *description,
     struct kernel_mm *mm,uint64_t user_buffer,int64_t *linux_result)
 {
-    struct kernel_vfs_stat stat={0};
+    struct kernel_vfs_stat stat;
     int copy_result;
     int result;
 
+    if (__builtin_expect(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR &&
+                         description->kind != KERNEL_OPEN_FILE_KIND_DIRECTORY, 0))
+        stat = (struct kernel_vfs_stat){0};
     result = stat_description(&stat, description);
     if (result != 0) {
         *linux_result = result;
@@ -1012,11 +1162,39 @@ enum kernel_files_status kernel_files_fstat(struct kernel_files *files,struct ke
     int64_t fd,uint64_t user_buffer,int64_t *linux_result)
 {
     if (!kernel_files_is_live(files) || !mm || !linux_result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    struct kernel_open_file_description *borrowed = borrow_unshared_fd(files, fd);
+    if (__builtin_expect(borrowed != NULL, 1))
+        return stat_pinned(borrowed, mm, user_buffer, linux_result);
     KERNEL_FILES_PIN_SCOPE(pin_guard);
     struct kernel_open_file_description *description=kernel_files_hold_fd(files,fd,&pin_guard);
     if (!description) { *linux_result=-KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
     return stat_pinned(description,mm,user_buffer,linux_result);
 }
+
+static enum kernel_files_status statx_fd_to_user(struct kernel_open_file_description *file,
+    struct kernel_mm *mm, uint64_t user_buffer, uint32_t mask, int64_t *result)
+{
+    struct kernel_vfs_stat stat;
+    if (file->kind != KERNEL_OPEN_FILE_KIND_REGULAR &&
+        file->kind != KERNEL_OPEN_FILE_KIND_DIRECTORY)
+        stat = (struct kernel_vfs_stat){0};
+    int status = stat_description(&stat, file);
+    if (status) {
+        *result = status;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    struct kernel_vfs_statx_extra extra = {.request = mask};
+    kernel_vfs_statx_extra(&file->file, NULL, &stat, &extra);
+    const struct kernel_block_device *device =
+        file->kind == KERNEL_OPEN_FILE_KIND_BLOCK ? file->block : NULL;
+    int copied = copy_stat_to_user(mm, user_buffer, &stat, result, &extra, device);
+    if (copied < 0) return KERNEL_FILES_STATUS_STATE;
+    if (copied > 0) *result = 0;
+    return KERNEL_FILES_STATUS_OK;
+}
+
+#define FILE_STAT_PATH_FLAGS (KERNEL_FILES_AT_SYMLINK_NOFOLLOW | \
+    KERNEL_FILES_AT_EMPTY_PATH | UINT64_C(0x800) | UINT64_C(0x6000))
 
 static enum kernel_files_status stat_at_to_user(
     struct kernel_files *files,
@@ -1026,31 +1204,24 @@ static enum kernel_files_status stat_at_to_user(
     uint64_t user_path,
     uint64_t user_buffer,
     uint64_t flags,
-    int64_t *linux_result, int extended, uint32_t mask)
+    int64_t *linux_result, int extended, uint32_t mask,
+    const char *pre_path, size_t pre_length, bool path_complete)
 {
-    COST_SCOPE(query_cost, FILE_QUERY_TICKS);
     struct kernel_task_io_buffer path_buffer __attribute__((cleanup(kernel_files_path_buffer_release)))={0};
     KERNEL_FILES_PIN_SCOPE(pin_guard);
-    struct kernel_vfs_stat stat={0};
+    struct kernel_vfs_stat stat;
     struct kernel_vfs_statx_extra extra={.request=mask};
     KERNEL_FILES_PATH_SCOPE(start_owner);
     struct kernel_vfs_path *start=NULL;
-    char *path = 0;
-    size_t length = 0;
+    const char *path = pre_path;
+    size_t length = pre_length;
     int result;
-    if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
-        !mm || !linux_result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    if (extended && ((mask&0x80000000U) || (flags&0x6000)==0x6000)) {
-        *linux_result=-KERNEL_EINVAL;
-        return KERNEL_FILES_STATUS_OK;
-    }
     /* 本地后端没有自动挂载或远端属性缓存；这些查询位不增加数据访问资格。 */
-    const uint64_t valid_flags = KERNEL_FILES_AT_SYMLINK_NOFOLLOW |
-        KERNEL_FILES_AT_EMPTY_PATH | UINT64_C(0x800) | UINT64_C(0x6000);
-    int invalid_flags = (flags & ~valid_flags) != 0;
+    int invalid_flags = (flags & ~FILE_STAT_PATH_FLAGS) != 0;
     int empty = 0;
     if (flags & KERNEL_FILES_AT_EMPTY_PATH) {
-        if (!user_path) empty = 1;
+        if (path) empty = path_complete && !length;
+        else if (!user_path) empty = 1;
         else {
             unsigned char first;
             size_t copied;
@@ -1067,31 +1238,28 @@ static enum kernel_files_status stat_at_to_user(
         /* Linux 的空路径正 fd 直接进入 fstat，连其他查询位也不再参与校验。 */
         if (empty && dirfd >= 0) {
             if(!extended) return kernel_files_fstat(files, mm, dirfd, user_buffer, linux_result);
-            struct kernel_open_file_description *file=kernel_files_hold_fd(files,dirfd,&pin_guard);
-            result=file ? stat_description(&stat,file) : -KERNEL_EBADF;
-            if(result) { *linux_result=result; return KERNEL_FILES_STATUS_OK; }
-            kernel_vfs_statx_extra(&file->file, NULL, &stat, &extra);
-            const struct kernel_block_device *device=file->kind==KERNEL_OPEN_FILE_KIND_BLOCK ? file->block : NULL;
-            int copied=copy_stat_to_user(mm,user_buffer,&stat,linux_result,&extra,device);
-            if(copied<0) return KERNEL_FILES_STATUS_STATE;
-            if(copied>0) *linux_result=0;
-            return KERNEL_FILES_STATUS_OK;
+            struct kernel_open_file_description *file=borrow_unshared_fd(files, dirfd);
+            if (!file) file=kernel_files_hold_fd(files,dirfd,&pin_guard);
+            if (!file) { *linux_result = -KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
+            return statx_fd_to_user(file, mm, user_buffer, mask, linux_result);
         }
     }
     if (invalid_flags) {
         *linux_result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (!empty) {
+    if (!empty && !path_complete) {
         enum kernel_task_status allocation=kernel_task_io_buffer_acquire(&path_buffer,mm->allocator);
         if (allocation != KERNEL_TASK_STATUS_OK) {
             if (allocation != KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) return KERNEL_FILES_STATUS_STATE;
             *linux_result = -KERNEL_ENOMEM;
             return KERNEL_FILES_STATUS_OK;
         }
-        path=path_buffer.data;
-        enum kernel_uaccess_status access = kernel_copy_string_from_user(mm, path,
-                                     user_path, KERNEL_FS_PATH_MAX, &length);
+        char *buf = path_buffer.data;
+        size_t tail;
+        if (length) memcpy(buf, path, length);
+        enum kernel_uaccess_status access = kernel_copy_string_from_user(mm, buf + length,
+                                     user_path + length, KERNEL_FS_PATH_MAX - length, &tail);
         if (access != KERNEL_UACCESS_STATUS_OK) {
             if (access != KERNEL_UACCESS_STATUS_FAULT && access != KERNEL_UACCESS_STATUS_TOO_LONG)
                 return KERNEL_FILES_STATUS_STATE;
@@ -1099,10 +1267,27 @@ static enum kernel_files_status stat_at_to_user(
                                                                   : -KERNEL_ENAMETOOLONG;
             return KERNEL_FILES_STATUS_OK;
         }
+        length += tail;
+        path = buf;
         empty = !length && (flags & KERNEL_FILES_AT_EMPTY_PATH);
+    }
+    if (!empty && !path_complete && (path[0] == '/' || dirfd == KERNEL_FS_AT_FDCWD)) {
+        int follow = !(flags & KERNEL_FILES_AT_SYMLINK_NOFOLLOW);
+        int fast = kernel_vfs_statx_fast(fs, dirfd, path, length, follow,
+            &stat, extended ? &extra : NULL);
+        if (fast != 0) {
+            kernel_files_path_buffer_release(&path_buffer);
+            if (fast < 0) { *linux_result = fast; return KERNEL_FILES_STATUS_OK; }
+            int copied = copy_stat_to_user(mm, user_buffer, &stat, linux_result,
+                extended ? &extra : NULL, NULL);
+            if (copied < 0) return KERNEL_FILES_STATUS_STATE;
+            if (copied > 0) *linux_result = 0;
+            return KERNEL_FILES_STATUS_OK;
+        }
     }
     /* Absolute paths and relative dirfd walks still need the root boundary
      * for symlinks and dot-dot, but never use the working directory. */
+    stat = (struct kernel_vfs_stat){0};
     struct kernel_fs_paths fs_paths __attribute__((cleanup(kernel_fs_paths_release))) =
         kernel_fs_context_path_snapshot(fs,dirfd==KERNEL_FS_AT_FDCWD &&
                                        (empty || path[0]!='/'));
@@ -1134,14 +1319,75 @@ enum kernel_files_status kernel_files_fstatat(struct kernel_files *files,
     const struct kernel_fs_context *fs,struct kernel_mm *mm,int64_t dirfd,
     uint64_t user_path,uint64_t user_buffer,uint64_t flags,int64_t *result)
 {
-    return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,0,0);
+    COST_SCOPE(query_cost, FILE_QUERY_TICKS);
+    if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
+        !mm || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,0,0,NULL,0,false);
+}
+
+static __attribute__((noinline)) enum kernel_files_status statx_named(
+    struct kernel_files *files, const struct kernel_fs_context *fs, struct kernel_mm *mm,
+    int64_t dirfd, uint64_t user_path, uint64_t flags, uint32_t mask, uint64_t user_buffer,
+    int64_t *result)
+{
+    char prefix[256];
+    size_t length;
+    enum kernel_uaccess_status access = kernel_copy_string_from_user(
+        mm, prefix, user_path, sizeof(prefix), &length);
+    if (access == KERNEL_UACCESS_STATUS_FAULT) {
+        *result = -KERNEL_EFAULT;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    if (access == KERNEL_UACCESS_STATUS_TOO_LONG)
+        return stat_at_to_user(files, fs, mm, dirfd, user_path, user_buffer,
+            flags, result, 1, mask, prefix, length, false);
+    if (access != KERNEL_UACCESS_STATUS_OK) return KERNEL_FILES_STATUS_STATE;
+    if (length && (prefix[0] == '/' || dirfd == KERNEL_FS_AT_FDCWD)) {
+        struct kernel_vfs_stat stat;
+        struct kernel_vfs_statx_extra extra = {.request = mask};
+        int fast = kernel_vfs_statx_fast(fs, dirfd, prefix, length,
+            !(flags & KERNEL_FILES_AT_SYMLINK_NOFOLLOW), &stat, &extra);
+        if (fast < 0) {
+            *result = fast;
+            return KERNEL_FILES_STATUS_OK;
+        }
+        if (fast) {
+            int copied = copy_stat_to_user(mm, user_buffer, &stat, result, &extra, NULL);
+            if (copied < 0) return KERNEL_FILES_STATUS_STATE;
+            if (copied > 0) *result = 0;
+            return KERNEL_FILES_STATUS_OK;
+        }
+    }
+    return stat_at_to_user(files, fs, mm, dirfd, user_path, user_buffer,
+        flags, result, 1, mask, prefix, length, true);
 }
 
 enum kernel_files_status kernel_files_statx(struct kernel_files *files,
     const struct kernel_fs_context *fs,struct kernel_mm *mm,int64_t dirfd,
     uint64_t user_path,uint64_t flags,uint32_t mask,uint64_t user_buffer,int64_t *result)
 {
-    return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,1,mask);
+    COST_SCOPE(query_cost, FILE_QUERY_TICKS);
+    if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
+        !mm || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    if ((mask & 0x80000000U) || (flags & 0x6000U) == 0x6000U) {
+        *result = -KERNEL_EINVAL;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    if ((flags & KERNEL_FILES_AT_EMPTY_PATH) && dirfd >= 0) {
+        char first = 0;
+        if (!user_path || kernel_copy_from_user_nofault(mm, &first, user_path, 1U) == 1U) {
+            if (!first) {
+                struct kernel_open_file_description *file = borrow_unshared_fd(files, dirfd);
+                if (file) return statx_fd_to_user(file, mm, user_buffer, mask, result);
+            }
+            return stat_at_to_user(files, fs, mm, dirfd, user_path, user_buffer,
+                flags, result, 1, mask, &first, first != 0, first == 0);
+        }
+    } else if (!(flags & ~FILE_STAT_PATH_FLAGS) && !(mask & KERNEL_VFS_STATX_DIOALIGN) &&
+               user_path) {
+        return statx_named(files, fs, mm, dirfd, user_path, flags, mask, user_buffer, result);
+    }
+    return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,1,mask,NULL,0,false);
 }
 
 static void restore_access_credentials(const struct kernel_credentials **previous)

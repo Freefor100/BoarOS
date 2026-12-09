@@ -70,6 +70,16 @@ static void finish_context(struct kernel_fs_context *fs,
     fs->state = state;
 }
 
+bool kernel_fs_context_borrow_locked(const struct kernel_fs_context *fs,
+    struct kernel_vfs_path **root, struct kernel_vfs_path **cwd, uint32_t *umask)
+{
+    if (!kernel_fs_context_is_live(fs)) return false;
+    if (root) *root = fs->record->root;
+    if (cwd) *cwd = fs->record->cwd;
+    if (umask) *umask = fs->record->umask;
+    return true;
+}
+
 struct kernel_fs_paths kernel_fs_context_path_snapshot(const struct kernel_fs_context *fs,
                                                       bool need_cwd)
 {

@@ -57,6 +57,11 @@ enum kernel_files_status kernel_files_install_pair_reserved(
     struct kernel_open_file_description **);
 void kernel_files_install_reserved(struct kernel_files_fd_reservation *,
     uint32_t flags, struct kernel_open_file_description **);
+bool kernel_files_install_unreserved_next(struct kernel_files *files,
+    uint32_t flags, struct kernel_open_file_description **owner, uint32_t *fd_out);
+struct kernel_open_file_description *kernel_files_take_cached_description(struct kernel_files *files);
+void kernel_files_return_cached_description(struct kernel_files *files,
+    struct kernel_open_file_description *description);
 enum kernel_files_status kernel_files_install_owned_locked(
     struct kernel_files *, uint32_t, uint32_t, struct kernel_open_file_description **);
 int kernel_files_receive_replace(struct kernel_files *,struct kernel_open_file_description **,
@@ -78,6 +83,7 @@ struct kernel_file_slot {
 
 struct kernel_files_record {
     struct kernel_files_retire_queue cleanup;
+    struct kernel_open_file_description *cached_description;
     struct kernel_file_slot *slots;
     struct kernel_record_lock *record_locks;
     struct kernel_files_statistics statistics;

@@ -11,9 +11,9 @@
 | 源码路径 | 核心职责 |
 | :--- | :--- |
 | `include/kernel/uaccess.h` | 公开跨架构安全访问接口：`kernel_user_range_check`、`kernel_copy_to_user`、`kernel_copy_from_user`、`kernel_copy_string_from_user` 与 `kernel_user_cmpxchg_u32` |
-| `include/arch/uaccess.h`、`include/arch/riscv/uaccess.h` | 编译期路由开关 `ARCH_UACCESS_NATIVE`（RISC-V 为 `1`，LoongArch 与宿主测试模型为 `0`），零虚表开销选择本核原生快路径或软件页表路径 |
+| `include/arch/uaccess.h`、`include/arch/{riscv,loongarch,aarch64}/uaccess.h` | 编译期路由开关 `ARCH_UACCESS_NATIVE`（RISC-V、LoongArch 与 AArch64 均为 `1`，宿主测试模型为 `0`），零虚表开销选择本核原生快路径或软件页表路径 |
 | `mm/uaccess.c`、`mm/uaccess_internal.h` | 公共范围校验、本核直接拷贝重试循环、软件页表固定借用（Pin）拷贝、双页批借用与跨页写游标 `struct kernel_uaccess_write_cursor` |
-| `arch/riscv/user_copy.S`、`arch/riscv/uaccess.c` | RISC-V 64 汇编直接用户拷贝例程、`sstatus.SUM` 区间控制、`.rodata.riscv_uaccess_fixups` 异常恢复表与陷入恢复分派 `riscv_uaccess_fault()` |
+| `arch/riscv/{user_copy.S,uaccess.c}`、`arch/loongarch/{user_copy.S,uaccess.c}`、`arch/aarch64/{user_copy.S,uaccess.c}` | 三架构汇编直接用户拷贝例程、异常修复表（`.rodata.*_uaccess_fixups`）与陷入恢复分派 |
 
 ---
 
@@ -26,16 +26,19 @@ flowchart TD
     Entry["uaccess 请求\n（copy_to / copy_from / copy_string）"] --> Check["1. 区间算术校验\nkernel_user_range_check()\n拦截越界与整数溢出"]
     Check -->|非法| Fault["返回 FAULT\n（bytes_copied = 0）"]
     Check -->|合法| Route{"ARCH_UACCESS_NATIVE\n且 local_user_mm(mm)?"}
-    Route -->|是（RISC-V 本核活跃空间）| Native["路径一：本核直接硬件拷贝\n• 临时置位 sstatus.SUM\n• 32 B / 8 B 汇编循环直接访存\n• 缺页经 fixup 表退回 C 层\n• 常规栈上调用 resolve_user_fault 并续传"]
-    Route -->|否（LoongArch / 跨空间 / cmpxchg）| Pin["路径二：软件页表固定借用（Pin）\n• 按基页或双页查询 PTE 并递增物理引用\n• 未驻留/CoW 时 resolve_user_pin\n• 通过直接映射 memcpy 或原子 CAS\n• 完成后立即归还 Pin"]
+    Route -->|是（三架构本核活跃空间）| Native["路径一：本核直接硬件拷贝\n• 按架构规则直接访问本核用户页\n• 展开汇编循环直接访存\n• 缺页经 fixup 表退回 C 层\n• 常规栈上调用 resolve_user_fault 并续传"]
+    Route -->|否（宿主模型 / 跨空间 / cmpxchg）| Pin["路径二：软件页表固定借用（Pin）\n• 按基页或双页查询 PTE 并递增物理引用\n• 未驻留/CoW 时 resolve_user_pin\n• 通过直接映射 memcpy 或原子 CAS\n• 完成后立即归还 Pin"]
 ```
 
-### 2.1 路径一：RISC-V 本核直接拷贝与异常恢复表
+### 2.1 路径一：本核直接拷贝与异常恢复表
 
-当处理器处于 RISC-V 64 且目标 `mm` 正是当前核激活的用户地址空间（`active_mm_record == mm->record` 且当前任务携带用户上下文）时，`mm/uaccess.c` 直接调用 `arch/riscv/user_copy.S` 的汇编例程，免去逐页软件查表与频繁引用计数的开销：
+当目标 `mm` 正是当前核激活的用户地址空间（`active_mm_record == mm->record` 且当前任务携带用户上下文）时，`mm/uaccess.c` 直接调用各架构的汇编拷贝例程，免去逐页软件查表与频繁引用计数的开销：
 
-- **多核构建的单次写入**。套接字接收等单次写入在核对当前地址空间及完整用户范围后，直接进入本核拷贝。跨地址空间访问和分段写入仍使用相应的软件固定或写游标路径。
-- **最小化 `sstatus.SUM` 窗口**：RISC-V 监管态默认禁止直接访问带 `U` 位的用户页（防止内核意外解引用用户指针）。汇编例程仅在实际拷贝区间首尾通过 `csrs`/`csrc sstatus, 0x40000`（`SUM` 位，bit 18）开闭权限。
+- **多核构建的单次写入**。套接字接收、管道与页缓存等单次写入在核对当前地址空间及完整用户范围后，直接进入本核拷贝。跨地址空间访问和分段写入仍使用相应的软件固定或写游标路径。
+- **架构访问权限边界**：
+  - **RISC-V 64（`arch/riscv/user_copy.S`、`riscv_uaccess_fault()`）**：仅在实际拷贝区间首尾通过 `csrs`/`csrc sstatus, 0x40000`（`SUM` 位，bit 18）开闭访问权限，陷入恢复表为 `.rodata.riscv_uaccess_fixups`。
+  - **LoongArch 64（`arch/loongarch/user_copy.S`、`la_uaccess_fault()`）**：用户页表项编码特权等级 `PLV=3` 且限制特权等级 `RPLV=0`，内核态（`PLV0`）无需切换控制状态寄存器即可直接通过硬件页表访问本核用户页（包括已从内核直接映射摘除的 `memfd_secret` 秘密页）。汇编例程实现 64 字节／32 字节／8 字节展开、非对齐源移位拼装以及四字节展开且遇空字符立即停步的字符串读取，并将全部用户访存指令登记在 `.rodata.la_uaccess_fixups`。内核态触发用户地址空间内的页故障或地址错误（`ECODE` 为 `1`/`2`/`4`/`5`/`7`/`8`/`9`）时，`la_uaccess_fault()` 将原因码写入 `$t5`（`frame->regs[17]`）并把返回地址 `ERA` 改写为对应恢复点，脱离陷入帧后由公共层对可重试页故障（`PIL`/`PIS`/`PME`/`PNR`/`PPI`）调用 `kernel_mm_resolve_user_fault()` 按需装页或处理写时复制并续传。
+  - **AArch64（`arch/aarch64/user_copy.S`、`aarch64_uaccess_fault()`）**：使用非特权访存指令 `LDTR`/`STTR` 按用户态权限读写，在保持特权访问禁止（Privileged Access Never，PAN）开启的前提下通过 `.rodata.aarch64_uaccess_fixups` 恢复。
 - **高吞吐展开与对齐策略**：
   - 当源地址与目标地址对 8 字节同余时，先逐字节对齐到 8 字节和 32 字节边界，随后进入每轮 **32 字节**（四条 64 位 `ld`/`sd`）的展开循环。写入用户空间（`riscv_copy_to_user`）时，先一口气读齐本轮的四个内核机器字（`t0, t2, t3, t4`），再连续写入用户地址，减少内核页与用户页地址转换交替竞争。
   - 当源和目标的 8 字节页内偏移不同时：写入用户空间先将用户目标对齐到 8 字节，再从请求范围内的对齐内核字移位拼装出对齐的 64 位写入（`.Lshift_words`）；从用户空间读取（`riscv_copy_from_user`）则退回逐字节循环，避免为了拼装一个机器字而提前越界读取后续不可读页面、导致丢失原本合法的前缀。
@@ -46,10 +49,10 @@ flowchart TD
 
 ### 2.2 路径二：软件页表固定借用（Pin）与直接映射访问
 
-在 LoongArch 64、宿主测试模型、跨进程/非当前激活地址空间拷贝，以及 `kernel_user_cmpxchg_u32()` 原子操作中，内核经由软件页表固定协议访问用户物理页：
+在宿主测试模型、跨进程/非当前激活地址空间拷贝，以及 `kernel_user_cmpxchg_u32()` 原子操作中，内核经由软件页表固定协议访问用户物理页：
 
 - **固定借用与缺页修复**：每个基页片段先尝试 `kernel_mm_pin_user_page()`——在 MM 的 `metadata` 读锁（`KERNEL_RAW_RANK_MM = 15`）内查表、校验 `USER|READ` 或 `USER|WRITE` 权限、递增物理页引用计数及地址空间的 `access_pins`/`write_pins`，返回直接映射指针。若目标页尚未驻留或需要写时复制，则自动调用 `kernel_mm_resolve_user_pin()` 装页并重新固定。实际 `memcpy` 与原子指令全部在锁外完成，结束后立即归还借用令牌（`kernel_mm_unpin_user_page`）。
-- **驻留页内直接复制。** LoongArch 上，一次 `kernel_copy_from_user()` 或 `kernel_copy_to_user()` 的固定长度请求若全部落在同一个常驻基础页内、且长度至多为 4 KiB，内核可在页表读保护下直接复制。页表项在整个复制期间持有物理页，不必为这次访问另登记页引用。共享文件映射的写入继续取得页缓存写借用，缺页与写时复制沿原路径处理。
+- **跨空间单页短复制**：LoongArch 在非本核地址空间的软件回退路径中仍保留单页短复制 `kernel_mm_copy_ready_short()`，对完全落在同一常驻基页内且长度不超过 4 KiB 的请求可在页表读保护内直接复制，避免额外登记页引用；本核活跃地址空间的常规与短复制已统一走 2.1 节的原生汇编路径。
 - **复用已固定的页**：
   - **写游标缓存（`struct kernel_uaccess_write_cursor`）**：供文件读等连续分片写入同一用户页的场景复用当前已固定的页句柄，直到跨页或结束前才归还（在 RISC-V 本核空间上仍自动切入 `local_copy`）；
   - **跨双页批量固定（`copy_to_user_pair`）**：对于恰好跨越两张相邻基页的写入，通过 `kernel_uaccess_pin_user_pair()` 尝试一次借用两页并成对归还（仅首页触发缺页，次页通过 `kernel_mm_try_pin_user_page()` 就地借用已驻留页），减少锁往返。

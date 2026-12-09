@@ -499,10 +499,8 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         if (syscall_handle_file_handle(caller, request, &decoded,
                 request->number == LINUX_SYSCALL_OPEN_BY_HANDLE_AT) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number == LINUX_SYSCALL_OPENAT ||
-               request->number == LINUX_SYSCALL_OPENAT2) {
-        if (syscall_handle_openat(caller, request, &decoded,
-                request->number == LINUX_SYSCALL_OPENAT2) !=
+    } else if (request->number == LINUX_SYSCALL_OPENAT2) {
+        if (syscall_handle_openat(caller, request, &decoded, true) !=
             KERNEL_SYSCALL_STATUS_OK) {
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         }
@@ -514,11 +512,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     } else if (request->number == LINUX_SYSCALL_VHANGUP) {
         decoded.action=KERNEL_SYSCALL_ACTION_RETURN;
         decoded.value=kernel_tty_vhangup(caller);
-    } else if (request->number == LINUX_SYSCALL_CLOSE) {
-        if (syscall_handle_close(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
     } else if (request->number == LINUX_SYSCALL_READ) {
         if (syscall_handle_read(caller, request, &decoded) !=
             KERNEL_SYSCALL_STATUS_OK) {
@@ -573,9 +566,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
             KERNEL_SYSCALL_STATUS_OK) {
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         }
-    } else if (request->number == LINUX_SYSCALL_STATX) {
-        if(syscall_handle_statx(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK)
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == LINUX_SYSCALL_NEWFSTATAT) {
         if (syscall_handle_newfstatat(caller, request, &decoded) !=
             KERNEL_SYSCALL_STATUS_OK) {
@@ -953,12 +943,22 @@ enum kernel_syscall_status kernel_syscall_dispatch(
     if (__atomic_load_n(&caller->seccomp_mode,__ATOMIC_RELAXED) && kernel_seccomp_check(caller,request,result))
         return KERNEL_SYSCALL_STATUS_OK;
     kernel_bpf_trace_enter(caller,(int32_t)request->number,request->arguments);
-    if (request->number == LINUX_SYSCALL_READ)
-        return syscall_handle_read(caller, request, result);
-    if (request->number == LINUX_SYSCALL_WRITE)
-        return syscall_handle_write(caller, request, result);
-    if (request->number == LINUX_SYSCALL_LSEEK)
-        return syscall_handle_lseek(caller, request, result);
+    if (request->number - LINUX_SYSCALL_OPENAT <= LINUX_SYSCALL_WRITE - LINUX_SYSCALL_OPENAT) {
+        switch (request->number) {
+        case LINUX_SYSCALL_READ:
+            return syscall_handle_read(caller, request, result);
+        case LINUX_SYSCALL_WRITE:
+            return syscall_handle_write(caller, request, result);
+        case LINUX_SYSCALL_LSEEK:
+            return syscall_handle_lseek(caller, request, result);
+        case LINUX_SYSCALL_OPENAT:
+            return syscall_handle_openat(caller, request, result, false);
+        case LINUX_SYSCALL_CLOSE:
+            return syscall_handle_close(caller, request, result);
+        default:
+            break;
+        }
+    }
     /* 身份查询只读取调用线程的现有身份，直接完成这组标量调用，
      * 避免经过业务分发表后再次分发。权限/身份读取仍由原操作负责。 */
     if (request->number >= LINUX_SYSCALL_GETPID &&
@@ -995,5 +995,7 @@ enum kernel_syscall_status kernel_syscall_dispatch(
         return syscall_handle_prctl(caller, request, result);
     if (request->number - 425U <= 2U)
         return syscall_handle_io_uring(caller, request, result);
+    if (request->number == LINUX_SYSCALL_STATX)
+        return syscall_handle_statx(caller, request, result);
     return dispatch_operation(caller,request,result);
 }

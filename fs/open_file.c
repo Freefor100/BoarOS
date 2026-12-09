@@ -641,6 +641,44 @@ static int initialize_generated_path(struct kernel_open_file_description *file, 
     return 0;
 }
 
+void kernel_open_file_init_cached_regular(struct kernel_open_file_description *file,
+    struct kernel_heap *heap, bool recycled)
+{
+    if (!recycled) {
+        file->cleanup_next = NULL;
+        const size_t tail = offsetof(struct kernel_open_file_description, offset);
+        memset((uint8_t *)file + tail, 0, sizeof(*file) - tail);
+        file->heap = heap;
+        file->references = 1U;
+        kernel_mutex_init(&file->offset_lock, 10, (uintptr_t)file);
+        file->offset_lock.lock.metadata.rank = KERNEL_RAW_RANK_OPEN_FILE;
+    } else {
+        file->cleanup_next = NULL;
+        file->heap = heap;
+        file->offset = 0;
+        file->proc_identity = 0;
+        file->open_flags = 0;
+        file->references = 1U;
+        file->kind = KERNEL_OPEN_FILE_KIND_REGULAR;
+        file->vfs_closed = 0;
+        file->notify_opened = 0;
+        file->read_advice = 0;
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+        file->read_end = 0;
+        file->readahead_cookie = 0;
+        file->readahead_end = 0;
+        file->positioned_read_header = 0;
+        file->readahead_pages = 0;
+        file->read_sequential = 0;
+        file->positioned_read_matches = 0;
+#endif
+    }
+    file->kind = KERNEL_OPEN_FILE_KIND_REGULAR;
+    file->credentials = kernel_credentials_get(kernel_credentials_current());
+    file->observed_mount_error = kernel_vfs_mount_error_sequence(file->file.mount);
+    file->observed_writeback_error = kernel_vfs_error_sequence(&file->file);
+}
+
 static int finish_path_open(struct kernel_open_file_description *file, struct kernel_heap *heap)
 {
     int error = initialize_generated_path(file, heap);
@@ -808,22 +846,26 @@ static void notify_exec_open(struct kernel_open_file_description *file)
     kernel_vfs_notify_open(&file->file, &file->notify_backing, VFS_NOTIFY_OPEN | VFS_NOTIFY_OPEN_EXEC);
 }
 
-enum kernel_open_file_status kernel_open_file_create_at(
+enum kernel_open_file_status kernel_open_file_create_at_storage(
     struct kernel_heap *heap, struct kernel_vfs_path *start,
     struct kernel_vfs_path *root, const char *path,
     const struct kernel_vfs_open_request *request,
+    struct kernel_open_file_description **storage,
     struct kernel_open_file_description **owner, struct kernel_vfs_open_result *opened,
     int *linux_result)
 {
-    struct kernel_open_file_description *file;
+    struct kernel_open_file_description *file = storage ? *storage : NULL;
+    bool borrowed_storage = file != NULL;
     if (!heap || !start || !root || !request || !owner || *owner || !linux_result)
         return KERNEL_OPEN_FILE_STATUS_INVALID_ARGUMENT;
     if (opened) *opened=(struct kernel_vfs_open_result){0};
-    enum kernel_heap_status allocation = kernel_heap_allocate(heap, sizeof(*file), (void **)&file);
-    if (allocation != KERNEL_HEAP_STATUS_OK) {
-        if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_OPEN_FILE_STATUS_STATE;
-        *linux_result = -KERNEL_ENOMEM;
-        return KERNEL_OPEN_FILE_STATUS_OK;
+    if (!file) {
+        enum kernel_heap_status allocation = kernel_heap_allocate(heap, sizeof(*file), (void **)&file);
+        if (allocation != KERNEL_HEAP_STATUS_OK) {
+            if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_OPEN_FILE_STATUS_STATE;
+            *linux_result = -KERNEL_ENOMEM;
+            return KERNEL_OPEN_FILE_STATUS_OK;
+        }
     }
     /* Reserve the description before any create effects. Path resolution
      * only uses the VFS file prefix; a failed lookup never uses the tail. */
@@ -839,13 +881,25 @@ enum kernel_open_file_status kernel_open_file_create_at(
         result = finish_path_open(file, heap);
     }
     if (result) {
-        kernel_heap_release(heap, file);
+        if (!borrowed_storage) kernel_heap_release(heap, file);
     } else {
+        if (borrowed_storage) *storage = NULL;
         if (request->flags & KERNEL_VFS_OPEN_EXECUTABLE) notify_exec_open(file);
         *owner = file;
     }
     *linux_result = result;
     return KERNEL_OPEN_FILE_STATUS_OK;
+}
+
+enum kernel_open_file_status kernel_open_file_create_at(
+    struct kernel_heap *heap, struct kernel_vfs_path *start,
+    struct kernel_vfs_path *root, const char *path,
+    const struct kernel_vfs_open_request *request,
+    struct kernel_open_file_description **owner, struct kernel_vfs_open_result *opened,
+    int *linux_result)
+{
+    return kernel_open_file_create_at_storage(heap, start, root, path, request,
+        NULL, owner, opened, linux_result);
 }
 
 enum kernel_open_file_status kernel_open_file_create_executable_path(
@@ -1369,8 +1423,25 @@ static int close_is_local(const struct kernel_open_file_description *file)
         !file->record_locks && !file->generated_ready;
 }
 #endif
+static bool open_file_can_recycle(const struct kernel_open_file_description *file)
+{
+    return file->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
+        file->vfs_closed == 1U &&
+        !file->cleanup_next &&
+        !file->device_opened && !file->device && !file->block && !file->block_window &&
+        !file->pipe && !file->epoll && !file->socket && !file->ep_items &&
+        !file->record_locks && !file->async_io && !file->generated_ready &&
+        !file->generated_data && !file->proc_page_stream &&
+        !file->ipc_proc_namespace && !file->cgroup_namespace &&
+        !file->proc_shm_limits && !file->proc_user_map &&
+        !file->mount_tree && !file->notify_backing && !file->mapping_path &&
+        !file->flock_owner.context && !file->flock_identity.context &&
+        !file->offset_lock.lock.writer && !file->offset_lock.lock.readers &&
+        !file->offset_lock.lock.pending_head && !file->offset_lock.lock.handoff_owner;
+}
+
 static enum kernel_open_file_status finish_close(struct kernel_open_file_description **owner,
-    int first, int local)
+    int first, int local, struct kernel_open_file_description **recycled)
 {
     struct kernel_open_file_description *file=*owner;
     enum kernel_pipe_status pipe_status;
@@ -1481,13 +1552,18 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
     }
     if (file->mapping_path && kernel_vfs_path_release(&file->mapping_path)) __builtin_trap();
     kernel_credentials_put(file->credentials);
-    kernel_heap_release(file->heap, file);
+    file->credentials = NULL;
+    if (recycled && !*recycled && open_file_can_recycle(file))
+        *recycled = file;
+    else
+        kernel_heap_release(file->heap, file);
     *owner = 0;
     return KERNEL_OPEN_FILE_STATUS_OK;
 }
 
-enum kernel_open_file_status kernel_open_file_release(
-    struct kernel_open_file_description **owner)
+enum kernel_open_file_status kernel_open_file_release_recycle(
+    struct kernel_open_file_description **owner,
+    struct kernel_open_file_description **recycled)
 {
     if (!owner || !*owner) return KERNEL_OPEN_FILE_STATUS_INVALID_ARGUMENT;
     struct kernel_open_file_description *file=*owner;
@@ -1534,7 +1610,13 @@ enum kernel_open_file_status kernel_open_file_release(
         if (unix_file) kernel_socket_rights_changed();
         return KERNEL_OPEN_FILE_STATUS_OK;
     }
-    return finish_close(owner,references==1,local);
+    return finish_close(owner,references==1,local,recycled);
+}
+
+enum kernel_open_file_status kernel_open_file_release(
+    struct kernel_open_file_description **owner)
+{
+    return kernel_open_file_release_recycle(owner, NULL);
 }
 
 static int open_file_live(const struct kernel_open_file_description *file)

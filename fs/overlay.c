@@ -522,7 +522,7 @@ static int ensure_upper(struct overlay_node *e)
     if (upper(e)) return 0;
     struct overlay_mount *m=volume(e->vfs.instance);
     if (!m->upper) return -KERNEL_EROFS;
-    KERNEL_LOCK_SCOPE(namespace);
+    VFS_NAMESPACE_SCOPE(namespace);
     kernel_vfs_namespace_lock(&m->view,&namespace);
     if (e->vfs.unlinked) return -KERNEL_ENOENT;
     LAYER_CREDS(m);

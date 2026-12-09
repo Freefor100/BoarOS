@@ -4,6 +4,7 @@
 #include <arch/timer.h>
 #include <arch/loongarch/signal.h>
 #include <arch/loongarch/fpu.h>
+#include <arch/loongarch/uaccess.h>
 #include <platform/loongarch_virt.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
@@ -152,6 +153,7 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
        frame->badv-ARCH_KERNEL_STACK_WINDOW_BASE<ARCH_KERNEL_STACK_WINDOW_SIZE &&
        (frame->badv-ARCH_KERNEL_STACK_WINDOW_BASE)%ARCH_KERNEL_STACK_SLOT_SIZE<BOAROS_PAGE_SIZE)
         la_virt_fatal("kernel stack guard");
+    if (!user && code && la_uaccess_fault(frame)) return;
     uint64_t pending=0;
     if(!code) {
         uint64_t enabled;__asm__ volatile("csrrd %0, 4":"=r"(enabled));
