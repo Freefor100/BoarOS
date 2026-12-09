@@ -98,6 +98,8 @@ heap->lock (Rank 10)  ──▶  physical_page_allocator->lock (Rank 20)
 
 `calloc` 清零与 `resize` 数据搬迁复用 `lib/string.c` 的公共内存原语（与虚拟内存清页、写时复制共享实现）：地址同余对齐时按机器字批量复制/填充，首尾按字节精确收口；`memcpy` 与前向 `memmove` 共享内联实现且入口按代码页边界对齐，避免热循环跨页拆裂。
 
+AArch64 上，源地址和目标地址均按 16 字节对齐、复制范围达到 4 KiB 时，前向复制每轮用成对加载和存储指令搬运 64 字节。每组数据先全部读入通用寄存器，再写入目标区间，覆盖目标地址较低的重叠搬迁。剩余字节继续由通用循环处理。
+
 ### 成本诊断构建（`BOAROS_COST_DIAGNOSTICS`）
 
 默认关闭的成本诊断构建会在堆分配入口、实际清零和扩容搬迁处记录 `COST_HEAP_CALLS`、`COST_HEAP_REQUESTED`、`COST_HEAP_ACCEPTED`、`COST_HEAP_FAILURES` 及清零/复制的真实字节数与时钟周期（失败路径不计入成功样本；时钟周期包含期间可能发生的中断与调度）。

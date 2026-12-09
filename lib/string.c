@@ -21,6 +21,30 @@ static inline __attribute__((always_inline)) void *copy_forward(
     if (((uintptr_t)input & (width - 1U)) == 0U) {
         memory_word *words_out = (memory_word *)(void *)output;
         const memory_word *words_in = (const memory_word *)(const void *)input;
+#if defined(__aarch64__)
+        if (size >= 4096U && !(((uintptr_t)words_in | (uintptr_t)words_out) & 15U)) {
+            size_t groups = size / 64U;
+            size %= 64U;
+            /* Load the complete group first, including when forward
+             * memmove places the destination below an overlapping source. */
+            __asm__ volatile(
+                "1: ldp x8, x9, [%[in]]\n"
+                "ldp x10, x11, [%[in], #16]\n"
+                "ldp x12, x13, [%[in], #32]\n"
+                "ldp x14, x15, [%[in], #48]\n"
+                "stp x8, x9, [%[out]]\n"
+                "stp x10, x11, [%[out], #16]\n"
+                "stp x12, x13, [%[out], #32]\n"
+                "stp x14, x15, [%[out], #48]\n"
+                "add %[in], %[in], #64\n"
+                "add %[out], %[out], #64\n"
+                "subs %[groups], %[groups], #1\n"
+                "b.ne 1b"
+                : [in] "+&r"(words_in), [out] "+&r"(words_out), [groups] "+&r"(groups)
+                :
+                : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
+        }
+#endif
 #if defined(__loongarch__)
         /* Alternate source and destination only once per eight words. Two
          * of those groups share loop control on bulk copies. */
