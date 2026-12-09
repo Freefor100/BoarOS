@@ -1452,9 +1452,6 @@ static uint64_t journal_now(void *context)
 static bool journal_join_pending_metadata(void *context)
 {
     struct lwext4_mount_adapter *adapter = context;
-#if BOAROS_MAX_CPUS > 1
-    if (kernel_cpu_get_boot_count() < 2) return false;
-#endif
     TIMESTAMP_SCOPE(times, adapter);
     return adapter->dirty_times_count != 0;
 }
