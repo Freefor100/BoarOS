@@ -105,6 +105,9 @@ struct physical_page_allocator {
 #endif
     uint64_t base_spares[PHYSICAL_PAGE_BASE_BATCH];
     unsigned base_spare_count;
+#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+    struct { _Alignas(64) uint64_t range; } local_base[BOAROS_MAX_CPUS];
+#endif
     uint64_t metadata_address;
     uint64_t metadata_pages;
     uint32_t range_count;

@@ -32,6 +32,7 @@
 #include <arch/aarch64/smp.h>
 #elif defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/smp.h>
+#include <platform/loongarch_virt.h>
 #endif
 #if defined(__riscv)
 #include <arch/riscv/direct_map.h>
@@ -10646,6 +10647,11 @@ unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *mm,uint64_t address
         if (resident && kernel_page_cache_alias_active(&resident->alias)) goto unavailable;
     }
     void *page;
+#if BOAROS_MAX_CPUS > 1
+    if (mm->allocator->access == la_virt_page_access && physical < LA_DIRECT_SIZE)
+        page = la_virt_direct_page(physical);
+    else
+#endif
     if (physical_page_map_owned(mm->allocator,physical,&page)) goto unavailable;
     /* The PTE still owns the page, and a mapping editor or fork must take
      * the writer before revoking access. The bounded copy never waits. */

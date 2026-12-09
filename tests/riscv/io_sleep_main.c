@@ -963,7 +963,7 @@ static void instance_write(struct kernel_page_cache *c, struct kernel_vfs_file *
         size_t written;
         struct kernel_vfs_write_source source={.data=payload};
         check(kernel_page_cache_write_source(c, f, (uint64_t)i * 4096, &source, sizeof(payload),
-                                      &written) == 0 && written == sizeof(payload), 182);
+                                      &written, NULL) == 0 && written == sizeof(payload), 182);
     }
 }
 static void wait_cache_pressure(void)

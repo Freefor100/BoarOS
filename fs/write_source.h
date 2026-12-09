@@ -207,8 +207,11 @@ static inline void kernel_vfs_write_source_finish(struct kernel_vfs_write_source
     if (source->mm) source->data=NULL;
 }
 
+/* An optional inode writer can cover space admission in the calling thread.
+ * The cache releases it before allocating or borrowing user pages. */
 int kernel_page_cache_write_source(struct kernel_page_cache *, struct kernel_vfs_file *,
-    uint64_t offset, struct kernel_vfs_write_source *, size_t size, size_t *written);
+    uint64_t offset, struct kernel_vfs_write_source *, size_t size, size_t *written,
+    struct kernel_lock_guard *admission);
 /* The inode I/O writer stabilizes the admitted mapping or reservation.
  * Returns accepted bytes (0 for fallback, full length, or partial prefix). */
 size_t kernel_page_cache_try_write_resident(struct kernel_page_cache *, struct kernel_vfs_node *,

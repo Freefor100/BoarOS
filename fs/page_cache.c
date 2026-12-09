@@ -23,7 +23,7 @@
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 #include <arch/riscv/uaccess.h>
 #endif
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS == 1
+#if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/mte.h>
 #endif
 
@@ -200,6 +200,14 @@ struct cache_shadow_table {
     uint16_t buckets[CACHE_SHADOW_BUCKETS];
     uint16_t cursor;
 };
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+enum { APPEND_HEADER_BATCH = 4 };
+struct append_header_reserve {
+    _Alignas(64) unsigned count;
+    void *entries[APPEND_HEADER_BATCH];
+};
+#endif
+
 struct kernel_page_cache_record {
     struct kernel_mutex metadata;
     struct cache_request *reads_head, **reads_tail;
@@ -226,6 +234,9 @@ struct kernel_page_cache_record {
     struct kernel_page_cache_entry *lru_tail;
     struct kernel_page_cache_entry *cleanup_entries;
     struct kernel_page_cache_statistics statistics;
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+    struct append_header_reserve append_headers[BOAROS_MAX_CPUS];
+#endif
 #if BOAROS_MAX_CPUS > 1
     uint64_t staged_dirty_pages;
     /* Keep writers on different CPUs from sharing a coherence line. */
@@ -2862,13 +2873,49 @@ bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *file, uint64
 }
 #endif
 
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+static void *take_append_header(struct kernel_page_cache *cache)
+{
+    if (kernel_cpu_get_boot_count()==1) return NULL;
+    struct kernel_page_cache_record *record=cache->record;
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        struct append_header_reserve *reserve=&record->append_headers[kernel_cpu_logical_id()];
+        if (reserve->count) return reserve->entries[--reserve->count];
+    }
+    if (physical_page_available(cache->allocator)<=record->high) return NULL;
+    void *headers[APPEND_HEADER_BATCH];
+    unsigned count=kernel_heap_allocate_zeroed_batch_nosleep(cache->heap,
+        APPEND_HEADER_BATCH,sizeof(struct kernel_page_cache_entry),headers);
+    if (!count) return NULL;
+    if (count > 1) {
+        /* The task may have moved during refill. Publish on its current
+         * processor and return any objects that do not fit. */
+        unsigned leftovers = count - 1;
+        {
+            KERNEL_IRQ_SCOPE(irq);
+            struct append_header_reserve *reserve=&record->append_headers[kernel_cpu_logical_id()];
+            while (leftovers && reserve->count<APPEND_HEADER_BATCH)
+                reserve->entries[reserve->count++]=headers[leftovers--];
+        }
+        if (leftovers) kernel_heap_release_small_batch(cache->heap,headers+1,leftovers);
+    }
+    return headers[0];
+}
+#endif
+
 /* Headers and data pages have separate preparation. Neither is visible to
  * readers until commit_read_batch publishes a complete loading owner. */
 static enum kernel_page_cache_status allocate_entry_header(struct kernel_page_cache *cache,
-    struct kernel_vfs_node *node,uint64_t index,struct kernel_page_cache_entry **output)
+    struct kernel_vfs_node *node,uint64_t index,struct kernel_page_cache_entry **output,bool append)
 {
-    struct kernel_page_cache_entry *entry;
-    if (kernel_heap_allocate_zeroed(cache->heap,1,sizeof(*entry),(void **)&entry))
+    struct kernel_page_cache_entry *entry=NULL;
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+    if (append) entry=take_append_header(cache);
+#else
+    (void)append;
+#endif
+    if (!entry && kernel_heap_allocate_zeroed(cache->heap,1,sizeof(*entry),(void **)&entry))
         return KERNEL_PAGE_CACHE_STATUS_NO_MEMORY;
     if (kernel_vfs_node_acquire(node)) {
         kernel_heap_release(cache->heap,entry);return KERNEL_PAGE_CACHE_STATUS_STATE;
@@ -2909,17 +2956,19 @@ static void release_unpublished_reads(struct kernel_page_cache *cache,
     if (released) kernel_vfs_node_release_pinned_refs(node,released);
 }
 
-enum cache_page_fill { CACHE_PAGE_FILL_CONTENT, CACHE_PAGE_FILL_ZERO, CACHE_PAGE_FILL_APPEND };
+enum cache_page_fill {
+    CACHE_PAGE_FILL_CONTENT, CACHE_PAGE_FILL_ZERO, CACHE_PAGE_FILL_APPEND, CACHE_PAGE_FILL_SMALL_APPEND,
+};
 
 static enum kernel_page_cache_status allocate_entry(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node,uint64_t index,enum cache_page_fill fill,
     struct kernel_page_cache_entry **output,struct kernel_cgroup *memory_owner)
 {
     struct kernel_page_cache_entry *entry;
-    enum kernel_page_cache_status status=allocate_entry_header(cache,node,index,&entry);
+    enum kernel_page_cache_status status=allocate_entry_header(cache,node,index,&entry,fill==CACHE_PAGE_FILL_SMALL_APPEND);
     if (status) return status;
     int supplied=0;
-    if (fill==CACHE_PAGE_FILL_APPEND)
+    if (fill==CACHE_PAGE_FILL_APPEND || fill==CACHE_PAGE_FILL_SMALL_APPEND)
         supplied=physical_page_try_base(cache->allocator,&entry->physical_address);
     if (!supplied && physical_page_allocate(cache->allocator,&entry->physical_address))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_NO_MEMORY);
@@ -3060,7 +3109,7 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     int result = kernel_vfs_node_pread_batch(node, spans, count, workspace,
         count > 1 ? &completion : NULL, read_loan), identified = 0;
 #if BOAROS_MAX_CPUS > 1
-    bool handoff=outputs && !result;
+    bool handoff=!result;
     size_t returned=0;
     bool retired=false;
 #endif
@@ -3077,8 +3126,8 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     {
 #if BOAROS_MAX_CPUS > 1
         KERNEL_LOCK_SCOPE(complete);
-        /* A successful demand batch transfers requested entries and
-         * drops producer borrows for speculative neighbors directly. */
+        /* Successful reads publish through the inode index. A demand
+         * reader takes its pages and the producer returns the rest. */
         if (!handoff)
             kernel_mutex_lock(&cache->record->metadata,&complete);
 #else
@@ -3124,7 +3173,7 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
                 struct kernel_page_cache_entry *entry = entries[i];
                 enum kernel_page_cache_status status = statuses[i-first];
 #if BOAROS_MAX_CPUS > 1
-                if (handoff && !outputs[i]) {
+                if (handoff && (!outputs || !outputs[i])) {
                     if (!(progress.completed & (UINT32_C(1) << i))) wake_completed_read(entry);
                     retired |= entry_drop_borrow(entry);
                     returned++;
@@ -3246,8 +3295,7 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
      * The result of rediscovering an existing job would be discarded. */
     if (nonblocking && r->readahead_pending==r->readahead_slots) return none;
     uint64_t size=kernel_vfs_node_size(node);
-    if (!r->readahead_started || r->stopping || physical_page_available(cache->allocator)<=r->low ||
-        (first<<BOAROS_PAGE_SHIFT)>=size) {
+    if (!r->readahead_started || r->stopping || physical_page_available(cache->allocator)<=r->low) {
         for (uint32_t mask=cookie?r->readahead_occupied:0; mask; mask&=mask-1) {
             struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
             if (job->cookie==cookie) readahead_mark_cancelled(job);
@@ -3255,6 +3303,9 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
         if (cookie && r->readahead_started) cache_wake(&r->readahead_work);
         return none;
     }
+    /* A successor at EOF has no pages. Earlier queued windows still own
+     * their valid ranges and can complete for demand readers. */
+    if ((first<<BOAROS_PAGE_SHIFT)>=size) return none;
     uint64_t remaining=((size-1)>>BOAROS_PAGE_SHIFT)+1-first;
     if (pages>remaining) pages=(unsigned)remaining;
     struct readahead_job *last=NULL;
@@ -4422,7 +4473,7 @@ Prepare:
     for (size_t step=candidates;!allocation && step<count;step++) {
         size_t i=read_allocation_slot(step,required);
         if (pages[i].status!=KERNEL_PAGE_CACHE_STATUS_NOT_FOUND || entries[i]) continue;
-        allocation=allocate_entry_header(cache,node,first+i,&loads[i]);
+        allocation=allocate_entry_header(cache,node,first+i,&loads[i],false);
         if (!allocation) candidates++;
     }
     /* Materialize only this batch's actual misses. Larger buddy blocks are
@@ -5364,11 +5415,9 @@ struct prepare_space {
     bool overwrite_mapped;
     struct file_write_reservation *reservation;
 };
-static void prepare_space(void *argument)
+static void prepare_space_locked(struct prepare_space *request)
 {
-    struct prepare_space *request=argument;
     struct kernel_vfs_node *node=request->node;
-    KERNEL_LOCK_SCOPE(io); kernel_vfs_node_lock(node,&io,1);
     size_t length=request->length;
     if (request->mapping) {
         uint64_t epoch;
@@ -5387,6 +5436,13 @@ static void prepare_space(void *argument)
     }
     if (request->ready>length || (!request->error && request->ready!=length)) __builtin_trap();
     if (request->mapping && request->ready!=length && !request->error) __builtin_trap();
+}
+static void prepare_space(void *argument)
+{
+    struct prepare_space *request=argument;
+    KERNEL_LOCK_SCOPE(io);
+    kernel_vfs_node_lock(request->node,&io,1);
+    prepare_space_locked(request);
 }
 static void finish_space(void *argument)
 {
@@ -6392,9 +6448,28 @@ static bool copy_hot_append(struct kernel_page_cache *cache, struct kernel_vfs_n
 #endif
 #endif
 
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_USER_SMP
+static void clear_private_page_tail(unsigned char *page, size_t length)
+{
+    unsigned long dczid;
+    __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+    if ((dczid & 31U) == 4U && !aarch64_mte_storage_active()) {
+        const size_t block = 64;
+        size_t aligned = (length + block - 1U) & ~(block - 1U);
+        memset(page + length, 0, aligned - length);
+        /* Both endpoints belong to this private direct-mapped RAM page. */
+        for (size_t start = aligned; start < BOAROS_PAGE_SIZE; start += block)
+            __asm__ volatile("dc zva, %0" :: "r"(page + start) : "memory");
+    } else {
+        memset(page + length, 0, BOAROS_PAGE_SIZE - length);
+    }
+}
+#endif
+
 /* Release the page-copy frame before a legacy mapping completes synchronous writeback. */
 static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache *cache,struct kernel_vfs_file *file,
-    uint64_t offset,struct kernel_vfs_write_source *source,size_t size,size_t *written,int *complete,struct prepare_space *reservation)
+    uint64_t offset,struct kernel_vfs_write_source *source,size_t size,size_t *written,int *complete,
+    struct prepare_space *reservation,struct kernel_lock_guard *admission)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
     *written=0;
@@ -6415,15 +6490,31 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
                 prepare_space_request(cache,reservation,finish_space);
             }
             if (space_error && !retry_space) return space_error;
-            int error=write_admission(cache,node,retry_space);
-            if (error) return error;
+            bool reuse_admission=admission && admission->lock;
+            if (reuse_admission && (physical_page_available(cache->allocator)<=cache->record->low ||
+                                    node_pressure(node,cache->record,0))) {
+                kernel_lock_release(admission);
+                reuse_admission=false;
+            }
+            if (!reuse_admission) {
+                int error=write_admission(cache,node,retry_space);
+                if (error) return error;
+            }
             retried_space=retry_space;
             size_t length=BOAROS_PAGE_CACHE_WRITEBACK_PAGES*BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK);
             if (length>size-*written) length=size-*written;
             *reservation=(struct prepare_space){.node=node,.offset=offset,.length=length,
                 .overwrite_mapped=source->overwrite_mapped,.reservation=ticket};
             ticket->space_pressure=0;
-            space_error=prepare_space_request(cache,reservation,prepare_space);
+            if (reuse_admission) {
+                /* Release the writer before allocation or a user fault
+                 * can reenter the inode. */
+                prepare_space_locked(reservation);
+                kernel_lock_release(admission);
+                space_error=reservation->error;
+            } else {
+                space_error=prepare_space_request(cache,reservation,prepare_space);
+            }
             ready=reservation->ready;
             *complete|=reservation->complete;
             if (!ready) {
@@ -6488,12 +6579,20 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
         enum kernel_page_cache_status status;
         bool copied_direct;
         size_t skew = 0;
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+        bool small_append = count <= 1024U && !start && offset == old_size &&
+            !source->direct && source->mm && source->user.count == 1 && !source->user.index;
+#endif
 PrepareTarget:
         copied_direct = false;
-        if (whole && offset==old_size) {
-            /* 新的完整 EOF 页不需要旧内容。先填私有页，发布时再查
-             * 索引和容量，避免每页为同一个未命中先取得一次缓存锁。 */
-            status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,CACHE_PAGE_FILL_APPEND,&candidate,NULL);
+        enum cache_page_fill fill = whole && offset == old_size
+            ? CACHE_PAGE_FILL_APPEND : CACHE_PAGE_FILL_CONTENT;
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+        if (small_append) fill = CACHE_PAGE_FILL_SMALL_APPEND;
+#endif
+        if (fill != CACHE_PAGE_FILL_CONTENT) {
+            /* Fill a private EOF page and check the index at publication. */
+            status=allocate_entry(cache,node,offset>>BOAROS_PAGE_SHIFT,fill,&candidate,NULL);
         } else
             status=prepare_write_entry(cache,file,node,offset,count,
                 whole,&entry,&candidate,&address);
@@ -6520,6 +6619,28 @@ PrepareTarget:
                     view.size = count;
                 }
 #endif
+            }
+        }
+#endif
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+        if (small_append) {
+            uint64_t user = source->user.iov->base + source->user.offset;
+            {
+                COST_SCOPE(copy, UACCESS_COPY_TICKS);
+                copied_direct = kernel_copy_from_user_nofault(source->mm, candidate->data, user, count) == count;
+            }
+            /* Clear bytes beyond EOF before this page becomes visible. */
+            if (copied_direct) {
+                view.size = count;
+                skew = user & BOAROS_PAGE_MASK;
+#if defined(BOAROS_ARCH_AARCH64)
+                clear_private_page_tail(candidate->data, count);
+#else
+                memset(candidate->data + count, 0, BOAROS_PAGE_SIZE - count);
+#endif
+                COST_ADD(UACCESS_COPY_BYTES, count);
+            } else {
+                memset(candidate->data,0,BOAROS_PAGE_SIZE);
             }
         }
 #endif
@@ -6592,7 +6713,7 @@ PrepareTarget:
             copied_source=*source;
             if (copied_direct) {
                 kernel_vfs_write_source_advance(&copied_source, count);
-                copied_source.chunks += !!skew;
+                copied_source.chunks += count > BOAROS_PAGE_SIZE - skew;
             } else kernel_vfs_write_source_copy_view(&copied_source,candidate->data+start,&view);
         }
         kernel_vfs_node_lock(node,&io,1);
@@ -6643,6 +6764,9 @@ PrepareTarget:
                  * page with the ordinary source and destination borrows. */
                 candidate = NULL;
                 whole = 0;
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+                small_append = false;
+#endif
                 goto PrepareTarget;
             }
             kernel_vfs_write_source_finish(source,&view);
@@ -6689,12 +6813,13 @@ PrepareTarget:
     return 0;
 }
 static int write_cached_source(struct kernel_page_cache *cache,struct kernel_vfs_file *file,
-    uint64_t offset,struct kernel_vfs_write_source *source,size_t size,size_t *written)
+    uint64_t offset,struct kernel_vfs_write_source *source,size_t size,size_t *written,
+    struct kernel_lock_guard *admission)
 {
     int complete=0;
     struct file_write_reservation ticket={0};
     struct prepare_space reservation={.reservation=&ticket};
-    int error=copy_cached_source(cache,file,offset,source,size,written,&complete,&reservation);
+    int error=copy_cached_source(cache,file,offset,source,size,written,&complete,&reservation,admission);
     if (ticket.owner) {
         reservation.accepted_end=offset+*written;
         prepare_space_request(cache,&reservation,finish_space);
@@ -6714,12 +6839,13 @@ static int write_cached_source(struct kernel_page_cache *cache,struct kernel_vfs
 
 int kernel_page_cache_write_source(struct kernel_page_cache *cache,
     struct kernel_vfs_file *file,uint64_t offset,
-    struct kernel_vfs_write_source *source,size_t size,size_t *written)
+    struct kernel_vfs_write_source *source,size_t size,size_t *written,
+    struct kernel_lock_guard *admission)
 {
     struct kernel_vfs_node *node=kernel_vfs_file_node(file);
-    /* 来源缺页可以重入同一inode，调用者不得跨此入口持有数据锁。 */
-    if (kernel_lock_held(&node->io_lock,0)) __builtin_trap();
-    int result=write_cached_source(cache,file,offset,source,size,written);
+    /* The optional writer is released before a user fault can reenter this inode. */
+    if (!admission && kernel_lock_held(&node->io_lock,0)) __builtin_trap();
+    int result=write_cached_source(cache,file,offset,source,size,written,admission);
     /* 按实际接纳的范围发布一次脏工作，部分成功后出错也必须通知。 */
     if (*written) kernel_page_cache_notify_dirty_node(cache,node);
     return result;
@@ -9819,6 +9945,10 @@ enum kernel_page_cache_status kernel_page_cache_destroy(struct kernel_page_cache
         union foreground_workspace *workspace=__atomic_exchange_n(
             &cache->record->foreground_workspace[cpu],NULL,__ATOMIC_ACQUIRE);
         if (workspace) kernel_heap_release(cache->heap,workspace);
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+        struct append_header_reserve *reserve=&cache->record->append_headers[cpu];
+        if (reserve->count) kernel_heap_release_small_batch(cache->heap,reserve->entries,reserve->count);
+#endif
     }
     version_pool_close(cache->record->versions);
     if (cache->record->shadows) kernel_heap_release(cache->heap,cache->record->shadows);

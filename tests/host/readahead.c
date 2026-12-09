@@ -398,6 +398,10 @@ static void demand_during_preparation(struct kernel_open_file_description *file,
     struct kernel_page_cache_prediction advance=kernel_page_cache_readahead(cache,node,
         next.end,4,next.cookie,next.end);
     assert(advance.cookie==next.cookie && advance.end==next.end+4U);
+    uint64_t eof=(sizeof(contents)+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
+    struct kernel_page_cache_prediction empty=kernel_page_cache_readahead(cache,node,
+        eof,4,next.cookie,advance.end-1);
+    assert(!empty.cookie && !empty.end);
 
     __atomic_store_n(&resume_preparation,1,__ATOMIC_RELEASE);
     wait_prediction(cache,before.readahead_completed+2);
@@ -405,6 +409,7 @@ static void demand_during_preparation(struct kernel_open_file_description *file,
     struct kernel_page_cache_statistics after=readahead_stats(cache);
     assert(after.readahead_batches==before.readahead_batches+2);
     assert(after.readahead_loaded==before.readahead_loaded+pages-prefix+4U);
+    assert(after.readahead_cancelled==before.readahead_cancelled);
     for (unsigned i=0;i<pages;i++) cached_page(file,i);
     cached_page(file,advance.end-1);
     puts("PASS concurrent demand preserves the prepared readahead suffix");
