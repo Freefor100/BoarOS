@@ -1675,6 +1675,50 @@ enum positioned_read_mode {
     POSITIONED_READ_AIO_SCALAR,
 };
 
+#if defined(__riscv) && BOAROS_USER_SMP
+static __attribute__((noinline))
+#else
+static inline __attribute__((always_inline))
+#endif
+enum kernel_files_status pread_file_data(
+    struct kernel_files *files, struct kernel_mm *mm, struct kernel_open_file_description *description,
+    const struct kernel_uaccess_iovec *iov, size_t iov_count, uint64_t count, int64_t offset,
+    uint32_t flags, int64_t *linux_result, bool tried_resident)
+{
+    enum kernel_open_file_kind kind=description->kind;
+    uint64_t position=(uint64_t)offset;
+    if (kind == KERNEL_OPEN_FILE_KIND_REGULAR) {
+        kernel_open_file_read_begin(description, position);
+        kernel_vfs_file_accessed(&description->file,flags);
+    }
+    uint64_t request = count > KERNEL_FILES_MAX_RW_COUNT
+                  ? KERNEL_FILES_MAX_RW_COUNT
+                  : count;
+    if (flags&KERNEL_FILES_O_DIRECT) {
+        struct kernel_uaccess_iov_cursor direct_cursor={iov,iov_count,0,0};
+        return direct_read(files,mm,description,&direct_cursor,request,position,0,linux_result);
+    }
+    const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
+    struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
+    uint64_t file_size = kind == KERNEL_OPEN_FILE_KIND_REGULAR && node ?
+        kernel_vfs_node_size(node) : kernel_open_file_size(description);
+    if (position >= file_size) {
+        *linux_result = 0;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    if (request > file_size - position) {
+        request = file_size - position;
+    }
+    if (node && (node->memory || node->hugetlb)) {
+        struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
+        return memory_read(files,mm,description,node,node->memory,&cursor,request,position,0,linux_result);
+    }
+    struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
+    if (tried_resident)
+        return disk_read(files, mm, description, backing, flags, &cursor, request, position, 0, linux_result);
+    return read_disk_file(files, mm, description, backing, flags, &cursor, request, position, 0, linux_result);
+}
+
 static enum kernel_files_status pread_iov_pinned(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description **description_owner,
@@ -1925,9 +1969,6 @@ static enum kernel_files_status pread_iov_pinned(
         kind != KERNEL_OPEN_FILE_KIND_SOCKET && kind != KERNEL_OPEN_FILE_KIND_PIPE &&
         kind != KERNEL_OPEN_FILE_KIND_EVENTFD && kind != KERNEL_OPEN_FILE_KIND_TIMERFD &&
         kind != KERNEL_OPEN_FILE_KIND_SIGNALFD && kind != KERNEL_OPEN_FILE_KIND_MQUEUE);
-    uint64_t position;
-    uint64_t request;
-    uint64_t file_size;
 
     if(kind==KERNEL_OPEN_FILE_KIND_PIDFD) {
         *linux_result=-KERNEL_EINVAL;return KERNEL_FILES_STATUS_OK;
@@ -1990,36 +2031,8 @@ static enum kernel_files_status pread_iov_pinned(
         return read_pinned(files, mm, description_owner, iov, iov_count, count, 0,
                            linux_result, 0U, 0, 0, NULL, NULL);
     }
-    uint32_t flags=kernel_open_file_flags(description);
-    if (kind == KERNEL_OPEN_FILE_KIND_REGULAR) {
-        kernel_open_file_read_begin(description, (uint64_t)offset);
-        kernel_vfs_file_accessed(&description->file,flags);
-    }
-    request = count > KERNEL_FILES_MAX_RW_COUNT
-                  ? KERNEL_FILES_MAX_RW_COUNT
-                  : count;
-    position = (uint64_t)offset;
-    if (flags&KERNEL_FILES_O_DIRECT) {
-        struct kernel_uaccess_iov_cursor direct_cursor={iov,iov_count,0,0};
-        return direct_read(files,mm,description,&direct_cursor,request,position,0,linux_result);
-    }
-    const struct kernel_vfs_file *backing=kernel_vfs_data_file(&description->file);
-    struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
-    file_size = kind == KERNEL_OPEN_FILE_KIND_REGULAR && node ?
-        kernel_vfs_node_size(node) : kernel_open_file_size(description);
-    if (position >= file_size) {
-        *linux_result = 0;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    if (request > file_size - position) {
-        request = file_size - position;
-    }
-    if (node && (node->memory || node->hugetlb)) {
-        struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
-        return memory_read(files,mm,description,node,node->memory,&cursor,request,position,0,linux_result);
-    }
-    struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0, 0};
-    return read_disk_file(files, mm, description, backing, flags, &cursor, request, position, 0, linux_result);
+    return pread_file_data(files,mm,description,iov,iov_count,count,offset,
+        kernel_open_file_flags(description),linux_result,false);
 }
 
 enum kernel_files_status kernel_files_pread(
@@ -2063,6 +2076,9 @@ enum kernel_files_status kernel_files_pread(
             uint64_t pos = (uint64_t)offset;
             bool complete = true;
             size_t copied = 0;
+#if defined(__riscv) && BOAROS_USER_SMP
+            bool tried_resident = false;
+#endif
             {
 #if BOAROS_MAX_CPUS == 1
                 KERNEL_IRQ_SCOPE(irq);
@@ -2099,6 +2115,9 @@ enum kernel_files_status kernel_files_pread(
                 }
 #endif
                 if (__builtin_expect(allow_fast, 1)) {
+#if defined(__riscv) && BOAROS_USER_SMP
+                    tried_resident = true;
+#endif
                     copied = kernel_page_cache_try_read_user(
                         kernel_vfs_data_file(&description->file), pos, mm,
                         kernel_user_buffer_address(user_buffer), (size_t)count, &complete);
@@ -2139,6 +2158,16 @@ enum kernel_files_status kernel_files_pread(
                     kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
                 return scalar_data_done(files, &description, status, borrowed);
             }
+#if defined(__riscv) && BOAROS_USER_SMP
+            /* This scalar regular-file request is already qualified. A
+             * failed resident copy can proceed to the common cache loader. */
+            struct kernel_uaccess_iovec iov = {kernel_user_buffer_address(user_buffer), count};
+            status = pread_file_data(files, mm, description, &iov, 1, count, offset,
+                kernel_open_file_flags(description), linux_result, tried_resident);
+            if (!status && *linux_result > 0)
+                kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
+            return scalar_data_done(files, &description, status, borrowed);
+#endif
         }
     }
 #endif
