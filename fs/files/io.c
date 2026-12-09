@@ -668,11 +668,14 @@ static enum kernel_files_status disk_read(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     bool positioned_ahead = !advance && backing == &description->file &&
         kernel_open_file_positioned_read_ahead(description,position,request);
-#if defined(__loongarch__)
+#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1
     bool positioned_stream = !advance && backing == &description->file && node && node->detached_read;
+#else
+    const bool positioned_stream = false;
 #endif
     enum kernel_page_cache_fault_window narrow_window=backing==&description->file ?
-        kernel_open_file_read_narrow_window(description,position,request) : KERNEL_PAGE_CACHE_FAULT_SINGLE;
+        kernel_open_file_read_narrow_window(description,position,request,positioned_stream) :
+        KERNEL_PAGE_CACHE_FAULT_SINGLE;
 #if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4
     struct kernel_task *reader = advance ? kernel_task_current() : NULL;
 #endif
@@ -696,7 +699,11 @@ static enum kernel_files_status disk_read(
          * file, within the existing cache admission rules. */
         enum kernel_page_cache_fault_window initial = KERNEL_PAGE_CACHE_FAULT_SINGLE;
         bool starts_small_file=advance && remaining<=1024U;
-        bool starts_aligned_scan=BOAROS_PAGE_SIZE==4096U && remaining==BOAROS_PAGE_SIZE;
+#if defined(__loongarch__)
+        bool starts_aligned_scan = remaining == 4096U;
+#else
+        bool starts_aligned_scan = BOAROS_PAGE_SIZE == 4096U && remaining == BOAROS_PAGE_SIZE;
+#endif
         if ((starts_small_file || starts_aligned_scan) && !position && end>BOAROS_PAGE_SIZE &&
             !no_reuse && backing==&description->file &&
             cache && kernel_open_file_speculative_read_allowed(description) &&
@@ -856,7 +863,7 @@ static enum kernel_files_status disk_read(
         kernel_open_file_speculative_read_allowed(description) && reader->initial_read_confidence<6)
         reader->initial_read_confidence+=2;
 #endif
-#if defined(__loongarch__) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+#if (defined(__loongarch__) || BOAROS_MAX_CPUS == 1) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
     if (positioned_stream)
         kernel_open_file_positioned_read_progress(description,read_start,(size_t)total,cache_miss);
     else
@@ -940,7 +947,13 @@ static enum kernel_files_status read_disk_file(
             if (!advance && backing==&file->file)
                 (void)kernel_open_file_positioned_read_ahead(file,position,request);
 #endif
-            kernel_open_file_read_progress(file,position,copied,0);
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+            const struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
+            if (!advance && backing==&file->file && node && node->detached_read)
+                kernel_open_file_positioned_read_progress(file,position,copied,0);
+            else
+#endif
+                kernel_open_file_read_progress(file,position,copied,0);
             *result=(int64_t)copied;
             return KERNEL_FILES_STATUS_OK;
         }
@@ -2027,8 +2040,9 @@ enum kernel_files_status kernel_files_pread(
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
     }
-#if BOAROS_MAX_CPUS > 1 && (ARCH_UACCESS_NATIVE || defined(__loongarch__))
-    if (__builtin_expect(count > 0U && count <= SCALAR_CACHED_READ_MAX && offset >= 0 &&
+#if BOAROS_MAX_CPUS == 1 || ARCH_UACCESS_NATIVE || defined(__loongarch__)
+    if (__builtin_expect(count > (BOAROS_MAX_CPUS == 1 ? 512U : 0U) &&
+            count <= 4096U && offset >= 0 &&
             description->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             !description->block && !description->device, 1)) {
         uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
@@ -2047,57 +2061,69 @@ enum kernel_files_status kernel_files_pread(
                 !(open_flags & KERNEL_FILES_O_DIRECT) &&
                 !kernel_open_file_read_no_reuse(description), 1)) {
             uint64_t pos = (uint64_t)offset;
-            bool allow_fast = true;
-#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-            bool seq_hit = false;
-            unsigned seq = __atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED);
-            if (seq != 0U) {
-                KERNEL_RAW_SCOPE(prediction, &description->offset_lock.lock.metadata);
-                uint64_t end_off = pos + count;
-                uint64_t next_unread = (end_off >> BOAROS_PAGE_SHIFT) + !!(end_off & BOAROS_PAGE_MASK);
-                unsigned lead = description->readahead_pages >> 1;
-                if (!lead) lead = 1U;
-                if (!(description->read_sequential & 6U) &&
-                    pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
-                    description->readahead_end > next_unread &&
-                    description->readahead_end - next_unread > lead) {
-                    seq_hit = true;
-                } else {
-                    allow_fast = false;
-                }
-            }
+            bool complete = true;
+            size_t copied = 0;
+            {
+#if BOAROS_MAX_CPUS == 1
+                KERNEL_IRQ_SCOPE(irq);
 #endif
-            if (__builtin_expect(allow_fast, 1)) {
-                bool complete = true;
-                size_t copied = kernel_page_cache_try_read_user(
-                    kernel_vfs_data_file(&description->file), pos, mm,
-                    kernel_user_buffer_address(user_buffer), (size_t)count, &complete);
-                if (__builtin_expect(copied != 0U && complete, 1)) {
+                bool allow_fast = true;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-                    if (seq_hit)
+                bool seq_hit = false;
+                if (__atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED)) {
+#if BOAROS_MAX_CPUS > 1
+                    KERNEL_RAW_SCOPE(prediction, &description->offset_lock.lock.metadata);
+#endif
+                    uint64_t end_off = pos + count;
+                    uint64_t next_unread = (end_off >> BOAROS_PAGE_SHIFT) + !!(end_off & BOAROS_PAGE_MASK);
+                    unsigned lead = description->readahead_pages >> 1;
+                    if (!lead) lead = 1U;
+                    size_t within = pos & BOAROS_PAGE_MASK;
+                    bool owner = BOAROS_MAX_CPUS == 1 &&
+                        kernel_open_file_read_narrow_window(description, pos, count, true) ==
+                            KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
+                    bool same_page = BOAROS_MAX_CPUS == 1 && within &&
+                        count < BOAROS_PAGE_SIZE - within;
+                    /* A hit inside the current page cannot advance a queued
+                     * window. A positioned producer advances on its own miss. */
+                    seq_hit = !(description->read_sequential & 6U) &&
+                        pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
+                        (owner || same_page || (description->readahead_end > next_unread &&
+                            description->readahead_end - next_unread > lead));
+                    allow_fast = seq_hit;
+                }
+#endif
+                if (__builtin_expect(allow_fast, 1)) {
+                    copied = kernel_page_cache_try_read_user(
+                        kernel_vfs_data_file(&description->file), pos, mm,
+                        kernel_user_buffer_address(user_buffer), (size_t)count, &complete);
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                    if (copied && complete && seq_hit)
                         __atomic_store_n(&description->read_end, pos + copied, __ATOMIC_RELAXED);
 #endif
-                    kernel_vfs_file_accessed(&description->file,
-                        open_flags & ~(0100U | 0200U | 0400U | 01000U | 02000000U));
-                    KERNEL_FILES_NOTE(files, read_chunks, 1);
-                    KERNEL_FILES_NOTE(files, bytes_read, copied);
-                    *linux_result = (int64_t)copied;
+                }
+            }
+            if (__builtin_expect(copied != 0U && complete, 1)) {
+                kernel_vfs_file_accessed(&description->file,
+                    open_flags & ~(0100U | 0200U | 0400U | 01000U | 02000000U));
+                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, bytes_read, copied);
+                *linux_result = (int64_t)copied;
+                kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
+                return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+            }
+            if (copied != 0U) {
+                /* Partial read (e.g. mid-page fault): continue tail via pread_iov_pinned. */
+                struct kernel_uaccess_iovec tail_iov = {
+                    kernel_user_buffer_address(user_buffer) + copied, count - copied
+                };
+                int64_t tail = 0;
+                status = pread_iov_pinned(files, mm, &description, &tail_iov, 1,
+                    count - copied, (int64_t)(pos + copied), POSITIONED_READ_SCALAR, &tail);
+                *linux_result = tail > 0 ? (int64_t)copied + tail : (int64_t)copied;
+                if (!status && description)
                     kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
-                    return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
-                }
-                if (copied != 0U) {
-                    /* Partial read (e.g. mid-page fault): continue tail via pread_iov_pinned. */
-                    struct kernel_uaccess_iovec tail_iov = {
-                        kernel_user_buffer_address(user_buffer) + copied, count - copied
-                    };
-                    int64_t tail = 0;
-                    status = pread_iov_pinned(files, mm, &description, &tail_iov, 1,
-                        count - copied, (int64_t)(pos + copied), POSITIONED_READ_SCALAR, &tail);
-                    *linux_result = tail > 0 ? (int64_t)copied + tail : (int64_t)copied;
-                    if (!status && description)
-                        kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
-                    return scalar_data_done(files, &description, status, borrowed);
-                }
+                return scalar_data_done(files, &description, status, borrowed);
             }
         }
     }
