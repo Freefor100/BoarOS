@@ -41,6 +41,10 @@
 #else
 #define KERNEL_PAGE_CACHE_STREAM_PAGES KERNEL_PAGE_CACHE_STREAM_BASE_PAGES
 #endif
+#if defined(__loongarch__)
+#define KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES \
+    ((BOAROS_USER_SMP ? 2U : 1U) * 1024U * 1024U / BOAROS_PAGE_SIZE)
+#endif
 #define KERNEL_PAGE_CACHE_INITIAL_READ_MAX \
     (BOAROS_PAGE_CACHE_READAHEAD_PAGES < 8U ? BOAROS_PAGE_CACHE_READAHEAD_PAGES : 8U)
 
@@ -187,6 +191,7 @@ enum kernel_page_cache_fault_window {
     KERNEL_PAGE_CACHE_READ_STREAM_AHEAD,
     KERNEL_PAGE_CACHE_READ_QUEUED_AHEAD,
     KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD,
+    KERNEL_PAGE_CACHE_READ_WIDE_STREAM_AHEAD,
 };
 enum kernel_page_cache_status kernel_page_cache_get_for_fault(
     struct kernel_page_cache *,const struct kernel_vfs_file *,uint64_t,
@@ -208,11 +213,11 @@ struct kernel_page_cache_read_page {
 enum kernel_page_cache_status kernel_page_cache_get_batch(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, int no_reuse);
-#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && defined(__loongarch__)
 /* A confirmed stream may fill forward from a miss, returning only demanded pages. */
 enum kernel_page_cache_status kernel_page_cache_get_stream_batch(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
-    struct kernel_page_cache_read_page *pages, size_t count);
+    struct kernel_page_cache_read_page *pages, size_t count, bool wide);
 #endif
 #if BOAROS_MAX_CPUS == 1
 #if defined(__riscv)

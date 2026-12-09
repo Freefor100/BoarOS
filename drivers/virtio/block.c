@@ -1708,6 +1708,9 @@ static void publish_batch_part(struct virtio_block_device *device,
         /* Mature read-ahead can span a larger contiguous disk run. The
          * negotiated segment count and size still bound this DMA chain. */
         if (!writing) maximum *= 2;
+#elif defined(__loongarch__)
+        /* Keep a wide file run within the negotiated segment limits. */
+        if (!writing) maximum *= BOAROS_USER_SMP ? 4U : 2U;
 #endif
     } else {
         limit = free - 2 < device->max_segments ? free - 2 : device->max_segments;
