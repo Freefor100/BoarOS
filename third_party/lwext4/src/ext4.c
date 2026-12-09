@@ -6660,13 +6660,11 @@ static int ext4_write_spans(ext4_file *file, ext4_file *owner,
     bool remember_absent = journal && journal->grouped && outer &&
         kernel_io_context_current()->defer_range_data;
 	bool prewrite_fresh = file->mp->journal_runtime.prewrite_fresh;
-#if BOAROS_MAX_CPUS == 1
 	/* A writeback window can be shorter than the device batch when it
 	 * reaches a dirty-prefix boundary. Submit these fresh extents before
 	 * publication as well, so their pages do not force an aged commit. */
 	prewrite_fresh = prewrite_fresh || fresh_try || blocks >= (64U * 1024U) / block_size ||
 	    (kernel_io_context_current()->background_reclaim && file->fsize >= 64U * 1024U);
-#endif
 	bool prewrite = prewrite_fresh && !kernel_io_context_current()->defer_range_data &&
 	    journal && journal->grouped && outer &&
 	    file->delalloc && file->mp->fs.bdev->bdif->bwrite_batch;

@@ -5638,7 +5638,8 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
 #if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
     const struct kernel_vfs_backend *backend = node->instance->ops;
     if (source->mm && source->user.count == 1 && !source->user.index && !source->direct &&
-        size <= 1024U && offset == node->size && !(offset & BOAROS_PAGE_MASK) &&
+        (size <= 1024U || size == BOAROS_PAGE_SIZE) && offset == node->size &&
+        !(offset & BOAROS_PAGE_MASK) &&
         !node->memory && backend->reserve_write &&
         backend->file_operation_execution == KERNEL_VFS_EXECUTION_CALLER) {
         result = kernel_page_cache_write_source(node->instance->page_cache, file, offset,

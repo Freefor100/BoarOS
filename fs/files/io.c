@@ -3025,7 +3025,7 @@ enum kernel_files_status kernel_files_write(
         /* This descriptor and its position are already qualified for a
          * regular write. Synchronous writes still use the common finish. */
         struct write_options options = {.flags = kernel_open_file_flags(description)};
-        if (count <= 1024U && !(options.flags & KERNEL_FILES_O_DSYNC) &&
+        if (!(options.flags & KERNEL_FILES_O_DSYNC) &&
             !kernel_vfs_file_mount_synchronous(&description->file)) {
             uint64_t accepted_end = 0;
             COST_SCOPE(write_cost, OPERATION_TICKS);

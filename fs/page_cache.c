@@ -7480,7 +7480,7 @@ struct write_admission_request {
     int caller_writeback, independent_batch, advanced, space_pressure;
     int result;
 };
-static int write_background_mapped(struct kernel_page_cache *cache,
+static int writeback_resident_pages(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry **entries, size_t count, struct file_write_span *spans);
 
 static void write_admission_window(void *argument)
@@ -7544,7 +7544,7 @@ static void write_admission_window(void *argument)
         size_t used=count;
         int error=-KERNEL_EOPNOTSUPP;
         if (workspace && request->space_pressure)
-            error=write_background_mapped(cache,selected,count,workspace->spans);
+            error=writeback_resident_pages(cache,selected,count,workspace->spans);
         if (error==-KERNEL_EOPNOTSUPP)
             error=writeback_run(cache,selected,count,UINT64_MAX,&used,workspace,0);
         request->advanced=!error && used!=0;
@@ -7704,7 +7704,7 @@ struct foreground_writeback {
     struct kernel_page_cache_entry **selected;
     struct writeback_workspace *workspace;
     size_t capacity;
-    bool mapped_candidate, wide_phase;
+    bool mapped_candidate, fresh_candidate, wide_phase;
     int result,done;
 };
 
@@ -7856,11 +7856,18 @@ static void writeback_window(void *argument)
             request->capacity = limit;
         }
         request->mapped_candidate = false;
-        result = 0;
-        for (size_t first = 0; first < count && !result; first += limit) {
-            size_t window = count - first;
-            if (window > limit) window = limit;
-            result=writeback_run(cache,request->selected+first,window,request->end,&used,request->workspace,0);
+        /* A fresh extent can write straight from the selected pages until
+         * device completion. Other extents still use stable snapshots. */
+        if (request->fresh_candidate && count > 1)
+            result = writeback_resident_pages(cache, request->selected, count,
+                request->workspace->spans);
+        if (result == -KERNEL_EOPNOTSUPP) {
+            result = 0;
+            for (size_t first = 0; first < count && !result; first += limit) {
+                size_t window = count - first;
+                if (window > limit) window = limit;
+                result=writeback_run(cache,request->selected+first,window,request->end,&used,request->workspace,0);
+            }
         }
         {
             CACHE_SCOPE(guard,cache);
@@ -7980,7 +7987,11 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
     struct foreground_writeback request={.cache=cache,.node=node,.cursor=cursor,.last=last,
         .end=end,.selected=multiple?work.selected:&single,.workspace=multiple?&work:NULL,
         .capacity=capacity,
-        .mapped_candidate=mapped && !growth,.wide_phase=wide_phase && large};
+        .mapped_candidate=mapped && !growth,
+        .fresh_candidate=prefer_mapped_for_sync && growth && wide_phase && large &&
+            node->instance->ops->writeback_small_candidate &&
+            node->instance->ops->writeback_small_candidate(node),
+        .wide_phase=wide_phase && large};
     /* A dirty tail beyond the stored EOF will publish metadata, even if
      * earlier pages can complete as mapped overwrites. */
     if (join_sync) node->instance->ops->sync_file_data(node->instance, true);
@@ -9185,7 +9196,7 @@ static void pressure_wait(void *context)
     }
 }
 
-static int write_background_mapped(struct kernel_page_cache *cache,
+static int writeback_resident_pages(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry **entries, size_t count, struct file_write_span *spans)
 {
     struct kernel_vfs_node *node = entries[0]->node;
@@ -9229,7 +9240,7 @@ static void write_dirty_batch(struct kernel_page_cache *cache,
 {
     struct kernel_page_cache_record *r=cache->record;
     size_t used=count;
-    int result=write_background_mapped(cache,batch,count,workspace->spans);
+    int result=writeback_resident_pages(cache,batch,count,workspace->spans);
     if (result == -KERNEL_EOPNOTSUPP) {
         size_t capacity=r->writeback_capacity<BOAROS_PAGE_CACHE_WRITEBACK_PAGES ?
             r->writeback_capacity : BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
