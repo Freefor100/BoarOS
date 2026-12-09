@@ -709,7 +709,7 @@ static enum kernel_files_status disk_read(
         forward_ahead |= advance && count==1 && backing==&description->file &&
             kernel_open_file_read_forward_window(description,position);
 #endif
-#if BOAROS_USER_SMP
+#if BOAROS_USER_SMP || BOAROS_PAGE_SHIFT == 12
         if (count==1 && !advance && !narrow_window && !forward_ahead && !initial &&
             remaining>=BOAROS_PAGE_SIZE/4U && backing==&description->file && !no_reuse &&
             kernel_open_file_speculative_read_allowed(description))
