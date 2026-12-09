@@ -1544,12 +1544,12 @@ enum kernel_files_status kernel_files_read(
                     uint64_t next_unread = (end_off >> BOAROS_PAGE_SHIFT) + !!(end_off & BOAROS_PAGE_MASK);
                     unsigned lead = description->readahead_pages >> 1;
                     if (!lead) lead = 1U;
-                    /* Stay on the 1-raw-lock path while strictly continuing
-                     * inside the active readahead window before the trigger. */
-                    if (!(description->read_sequential & 6U) &&
+                    bool tail = BOAROS_USER_SMP && (description->read_sequential & READ_TAIL_COVERED) &&
+                        next_unread <= description->readahead_end;
+                    if (!(description->read_sequential & (READ_FORWARD_SEEK | READ_WIDE)) &&
                         cur_off == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
-                        description->readahead_end > next_unread &&
-                        description->readahead_end - next_unread > lead) {
+                        (tail || (description->readahead_end > next_unread &&
+                            description->readahead_end - next_unread > lead))) {
                         seq_hit = true;
                     } else {
                         lock_skip = 1U;
@@ -2084,11 +2084,13 @@ enum kernel_files_status kernel_files_pread(
                             KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
                     bool same_page = BOAROS_MAX_CPUS == 1 && within &&
                         count < BOAROS_PAGE_SIZE - within;
+                    bool tail = BOAROS_USER_SMP && (description->read_sequential & READ_TAIL_COVERED) &&
+                        next_unread <= description->readahead_end;
                     /* A hit inside the current page cannot advance a queued
                      * window. A positioned producer advances on its own miss. */
-                    seq_hit = !(description->read_sequential & 6U) &&
+                    seq_hit = !(description->read_sequential & (READ_FORWARD_SEEK | READ_WIDE)) &&
                         pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
-                        (owner || same_page || (description->readahead_end > next_unread &&
+                        (owner || same_page || tail || (description->readahead_end > next_unread &&
                             description->readahead_end - next_unread > lead));
                     allow_fast = seq_hit;
                 }
@@ -3019,6 +3021,21 @@ enum kernel_files_status kernel_files_write(
             iov.length -= fast;
         }
         int64_t tail = 0;
+#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+        /* This descriptor and its position are already qualified for a
+         * regular write. Synchronous writes still use the common finish. */
+        struct write_options options = {.flags = kernel_open_file_flags(description)};
+        if (count <= 1024U && !(options.flags & KERNEL_FILES_O_DSYNC) &&
+            !kernel_vfs_file_mount_synchronous(&description->file)) {
+            uint64_t accepted_end = 0;
+            COST_SCOPE(write_cost, OPERATION_TICKS);
+            COST_IO_SCOPE(io_cost, 0);
+            COST_IO_ADD(0, 1); COST_IO_ADD(1, count - fast);
+            status = regular_write_request(files, mm, description, &iov, 1U, count - fast,
+                0, 0U, &tail, &accepted_end, &options);
+            if (!status && tail > 0) COST_IO_ADD(2, (uint64_t)tail);
+        } else
+#endif
         status = write_request(files, mm, description, &iov, 1U, count - fast,
             0, 0U, &tail, 0U, &position, NULL, 0);
         *linux_result = fast && tail < 0 ? (int64_t)fast : (int64_t)fast + tail;

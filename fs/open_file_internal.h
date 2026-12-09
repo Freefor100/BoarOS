@@ -31,6 +31,11 @@ enum kernel_proc_page_stream {
     KERNEL_PROC_PAGE_STREAM_FLAGS,
 };
 
+enum {
+    READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4, READ_NARROW_STREAM = 8,
+    READ_WIDE_TRAINED = 16, READ_POSITIONED_DEMAND = 32, READ_TAIL_COVERED = 64,
+};
+
 int kernel_open_file_pread_mode(struct kernel_open_file_description *file,
     uint64_t offset, void *buffer, size_t size, uint32_t status_flags, size_t *bytes_read);
 int kernel_open_file_pread_backing(struct kernel_open_file_description *file,

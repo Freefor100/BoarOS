@@ -8,6 +8,7 @@
 #include <arch/aarch64/mte.h>
 #endif
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -365,6 +366,9 @@ enum physical_page_status physical_page_allocator_init(
 #endif
     result.base_spare_count = 0;
     for (index = 0; index < PHYSICAL_PAGE_BASE_BATCH; index++) result.base_spares[index] = 0;
+#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+    for (index = 0; index < BOAROS_MAX_CPUS; index++) result.local_base[index].range = 0;
+#endif
     result.metadata_address = PHYSICAL_PAGE_NONE;
     result.metadata_pages = 0U;
     result.range_count = 0U;
@@ -1402,7 +1406,7 @@ static enum physical_page_status allocate_order_locked(struct physical_page_allo
 #if PHYSICAL_PAGE_PIPE_CACHES
         reclaimed += reclaim_pipe_caches_locked(a, work);
 #endif
-        if (a->base_spare_count) reclaimed += drain_base_spares_locked(a, work);
+        reclaimed += drain_base_spares_locked(a, work);
         if (!reclaimed) return PHYSICAL_PAGE_STATUS_EMPTY;
         found=find_free_order(a,order,work);
         if (found>PHYSICAL_PAGE_MAX_ORDER) return PHYSICAL_PAGE_STATUS_EMPTY;
@@ -1631,9 +1635,63 @@ unsigned physical_page_allocate_batch(struct physical_page_allocator *a,
     return completed;
 }
 
+#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+static bool take_local_base(uint64_t *slot, uint64_t *address)
+{
+    uint64_t range = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (range) {
+        unsigned count = range & BOAROS_PAGE_MASK;
+        uint64_t remaining = count > 1 ? range - 1 : 0;
+        if (__atomic_compare_exchange_n(slot, &range, remaining, false,
+                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            *address = (range & ~(uint64_t)BOAROS_PAGE_MASK) + (count - 1U) * BOAROS_PAGE_SIZE;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool allocate_local_base(struct physical_page_allocator *a, uint64_t *address)
+{
+    uint64_t *slot = &a->local_base[kernel_cpu_logical_id()].range;
+    if (take_local_base(slot, address)) return true;
+
+    struct physical_page_reclaim_hooks hooks = {0};
+    uint64_t available = 0;
+    bool supplied = false;
+    {
+        PAGE_METADATA_SCOPE(work, a);
+        if (take_local_base(slot, address)) return true;
+        struct buddy_owner owner;
+        unsigned order = __builtin_ctz(PHYSICAL_PAGE_BASE_BATCH);
+        if (a->available_pages > a->total_pages / 128 + 64 &&
+            !allocate_order_locked(a, order, address, &owner, &work, 0)) {
+            split_allocated_pages(a, owner.root, owner.node, owner.first, order, &work, NULL, 0);
+            /* One reference per page. Refill publishes the contiguous run
+             * after splitting, and reclaim atomically takes any unused tail. */
+            __atomic_store_n(slot, (*address + BOAROS_PAGE_SIZE) | (PHYSICAL_PAGE_BASE_BATCH - 1U),
+                __ATOMIC_RELEASE);
+            available = a->available_pages;
+            capture_allocation_hooks(a, &hooks, 0);
+            supplied = true;
+        }
+    }
+    if (hooks.notify) hooks.notify(hooks.context, available);
+    reclaim_hooks_release(&hooks);
+    return supplied;
+}
+#endif
+
 int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 {
-#if BOAROS_MAX_CPUS > 1
+#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+    if (kernel_cpu_get_boot_count() > 1) {
+        kernel_assert_can_block();
+        bool supplied = allocate_local_base(a, address);
+        if (supplied) { COST_ADD(PAGE_CALLS, 1); COST_ADD(PAGE_ACCEPTED, 1); COST_IO_ADD(7, 1); }
+        return supplied;
+    }
+#elif BOAROS_MAX_CPUS > 1
     if (kernel_cpu_get_boot_count()!=1) return 0;
 #endif
     if (!address || !allocator_initialized(a) || !physical_page_allocator_is_finalized(a)) __builtin_trap();
@@ -1952,6 +2010,16 @@ static unsigned drain_base_spares_locked(struct physical_page_allocator *a, stru
     unsigned count = a->base_spare_count;
     while (a->base_spare_count)
         physical_page_release_buddy(a, a->base_spares[--a->base_spare_count], 0, 1, work);
+#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+    for (unsigned cpu = 0; cpu < BOAROS_MAX_CPUS; cpu++) {
+        uint64_t range = __atomic_exchange_n(&a->local_base[cpu].range, 0, __ATOMIC_ACQUIRE);
+        unsigned pages = range & BOAROS_PAGE_MASK;
+        uint64_t address = range & ~(uint64_t)BOAROS_PAGE_MASK;
+        count += pages;
+        for (unsigned i = 0; i < pages; i++)
+            physical_page_release_buddy(a, address + i * BOAROS_PAGE_SIZE, 0, 1, work);
+    }
+#endif
     return count;
 }
 

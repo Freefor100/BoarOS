@@ -107,11 +107,6 @@ int kernel_open_file_fallocate(struct kernel_open_file_description *file,
 }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-enum {
-    READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4, READ_NARROW_STREAM = 8,
-    READ_WIDE_TRAINED = 16, READ_POSITIONED_DEMAND = 32,
-};
-
 enum kernel_page_cache_fault_window kernel_open_file_read_narrow_window(
     const struct kernel_open_file_description *file, uint64_t offset, uint64_t length, bool positioned)
 {
@@ -443,8 +438,11 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
          * as a large read. Train through the normal window before growing. */
         bool stream=wide || (sequential && previous_end && pages>=maximum &&
             !(state&READ_FORWARD_SEEK) && !(policy&KERNEL_READ_NOREUSE));
+        bool tail=BOAROS_USER_SMP && sequential && (state&READ_TAIL_COVERED) &&
+            next_unread<=previous_end;
         __atomic_store_n(&file->read_sequential,READ_TRACKED|
-            (wide?READ_WIDE:stream?READ_NARROW_STREAM:0),__ATOMIC_RELAXED);
+            (wide?READ_WIDE:stream?READ_NARROW_STREAM:0)|
+            (tail?READ_TAIL_COVERED:0),__ATOMIC_RELAXED);
         if (stream) maximum = (wide && !BOAROS_USER_SMP) ?
             KERNEL_PAGE_CACHE_STREAM_BASE_PAGES : KERNEL_PAGE_CACHE_STREAM_PAGES;
         if (pages>maximum) pages=maximum;
@@ -456,7 +454,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             if ((BOAROS_USER_SMP || !wide || pages==maximum) && lead<pages/2U) lead=pages/2U;
             if (previous_end-next_unread<=lead) ahead_first=previous_end;
         }
-        queue=sequential && ahead_first>=previous_end &&
+        queue=!tail && sequential && ahead_first>=previous_end &&
             (previous_end || (end>>BOAROS_PAGE_SHIFT)>(last_end>>BOAROS_PAGE_SHIFT));
 #if BOAROS_USER_SMP
         if (!queue && wide && !sequential && !offset && cache_miss && !previous_end) {
@@ -478,6 +476,13 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     struct kernel_page_cache *cache=kernel_vfs_file_page_cache(&file->file);
     if (cancel) kernel_page_cache_cancel_readahead(cache,cancel);
     if (queue) {
+        struct kernel_vfs_node *node=kernel_vfs_file_node(&file->file);
+        if (!cache || !node) return;
+        uint64_t size=BOAROS_USER_SMP ? kernel_vfs_node_size(node) : 0;
+        uint64_t eof=(size>>BOAROS_PAGE_SHIFT)+!!(size&BOAROS_PAGE_MASK);
+        /* The final window can still be preparing or loading when its
+         * successor reaches EOF. Keep its producer and coverage. */
+        if (BOAROS_USER_SMP && ahead_first>=eof) return;
         unsigned submitted=pages;
 #if BOAROS_USER_SMP
         /* Keep the end of mature windows aligned to the original stream
@@ -487,7 +492,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             submitted-=(unsigned)(ahead_first%KERNEL_PAGE_CACHE_STREAM_BASE_PAGES);
 #endif
         struct kernel_page_cache_prediction published=kernel_page_cache_readahead(cache,
-            kernel_vfs_file_node(&file->file),ahead_first,submitted,cookie,consumed);
+            node,ahead_first,submitted,cookie,consumed);
         int keep;
         {
             KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
@@ -496,6 +501,9 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
                 file->readahead_cookie=published.cookie;file->readahead_end=published.end;
                 if (published.end>previous_end) file->readahead_pages=pages;
                 else if (!published.cookie) file->readahead_pages=initial;
+                if (BOAROS_USER_SMP && published.end>=eof)
+                    __atomic_store_n(&file->read_sequential,file->read_sequential|READ_TAIL_COVERED,
+                        __ATOMIC_RELAXED);
             }
         }
         if (!keep && published.cookie && published.cookie!=cookie)
