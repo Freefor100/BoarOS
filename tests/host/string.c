@@ -93,6 +93,24 @@ static void overlaps(void)
     }
 }
 
+static void aligned_bulk_overlaps(void)
+{
+    _Alignas(16) unsigned char original[4224], actual[4224], expected[4224];
+    const size_t sizes[] = {4095, 4096, 4097, 4160, 4161};
+    fill(original, sizeof(original));
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        for (size_t from = 0; from <= 32; from += 16) {
+            for (size_t to = 0; to <= 32; to += 16) {
+                memcpy(actual, original, sizeof(actual));
+                memcpy(expected, original, sizeof(expected));
+                memmove(expected + to, expected + from, sizes[i]);
+                assert(boaros_memmove(actual + to, actual + from, sizes[i]) == actual + to);
+                assert(!memcmp(actual, expected, sizeof(actual)));
+            }
+        }
+    }
+}
+
 static unsigned char *guarded(size_t page)
 {
     unsigned char *area = mmap(NULL, 3 * page, PROT_NONE,
@@ -147,6 +165,7 @@ int main(void)
     alignments();
     comparisons();
     overlaps();
+    aligned_bulk_overlaps();
     boundaries();
     puts("RAM compare/copy/fill alignments, ordering, overlap directions and guard-page boundaries verified");
     return 0;
