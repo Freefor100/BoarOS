@@ -4669,7 +4669,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
                        (uint64_t)(node->hugetlb != 0) |
                        (uint64_t)(cache == NULL) |
                        (uint64_t)(length == 0U) |
-                       (uint64_t)(length > (BOAROS_MAX_CPUS > 1 ? 4096U : 1024U)) |
+                       (uint64_t)(length > 4096U) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - start) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK));
     if (__builtin_expect(bad_arg != 0U, 0)) return 0;
@@ -5024,18 +5024,30 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
     }
 #endif
     if (demand_count==1 && request->read_window && !request->no_reuse && request->all_missing) {
-        if (request->read_window==KERNEL_PAGE_CACHE_READ_STREAM_AHEAD &&
+        bool demand_owner=BOAROS_MAX_CPUS==1 &&
+            request->read_window==KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
+        unsigned maximum=BOAROS_PAGE_CACHE_READAHEAD_PAGES;
+        if ((demand_owner || request->read_window==KERNEL_PAGE_CACHE_READ_STREAM_AHEAD) &&
             (node->instance->ops->read_execution!=KERNEL_VFS_EXECUTION_CPU0 || !remote_cache_client())) {
             /* A reader that ran through the preceding window can produce
              * the next disk batch on this CPU. Publication still reconciles
              * the worker and other demand readers under the same index. */
             struct readahead_job job={.node=node,.memory_owner=kernel_memory_owner_acquire()};
-            unsigned loaded=readahead_stream_load(cache,&job,demand_first,
-                KERNEL_PAGE_CACHE_STREAM_BASE_PAGES/2U,true);
+#if defined(__loongarch__)
+            unsigned pages = KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES;
+#else
+            unsigned pages = demand_owner ? KERNEL_PAGE_CACHE_STREAM_BASE_PAGES :
+                KERNEL_PAGE_CACHE_STREAM_BASE_PAGES / 2U;
+#endif
+            unsigned loaded=readahead_stream_load(cache,&job,demand_first,pages,true);
             if (job.memory_owner) kernel_cgroup_put(job.memory_owner);
-            if (loaded) request->all_missing=false;
+            if (loaded) {
+                request->all_missing=false;
+                /* The demand now needs one indexed result from the
+                 * completed range, not a fresh speculative window. */
+                if (demand_owner) maximum=0;
+            }
         }
-        unsigned maximum=BOAROS_PAGE_CACHE_READAHEAD_PAGES;
         if (request->read_window==KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD) {
             maximum*=2U;
             if (maximum>KERNEL_PAGE_CACHE_READ_BATCH_MAX)

@@ -192,6 +192,7 @@ enum kernel_page_cache_fault_window {
     KERNEL_PAGE_CACHE_READ_QUEUED_AHEAD,
     KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD,
     KERNEL_PAGE_CACHE_READ_WIDE_STREAM_AHEAD,
+    KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND,
 };
 enum kernel_page_cache_status kernel_page_cache_get_for_fault(
     struct kernel_page_cache *,const struct kernel_vfs_file *,uint64_t,
