@@ -46,6 +46,13 @@
 #define VIRTIO_BLOCK_STATUS_IO_ERROR 1U
 #define VIRTIO_BLOCK_TRANSFER_BYTES (128U * 1024U)
 #define VIRTIO_BLOCK_INDIRECT_BYTES (512U * 1024U)
+#if defined(__loongarch__) && BOAROS_USER_SMP
+#define VIRTIO_BLOCK_INDIRECT_READ_BYTES (2U * 1024U * 1024U)
+#elif defined(__loongarch__) || (defined(__riscv) && BOAROS_USER_SMP)
+#define VIRTIO_BLOCK_INDIRECT_READ_BYTES (1024U * 1024U)
+#else
+#define VIRTIO_BLOCK_INDIRECT_READ_BYTES VIRTIO_BLOCK_INDIRECT_BYTES
+#endif
 #define VIRTIO_BLOCK_STATUS_UNSUPPORTED 2U
 #define VIRTIO_BLOCK_SECTOR_SIZE 512U
 
@@ -1703,15 +1710,7 @@ static void publish_batch_part(struct virtio_block_device *device,
     if (limit) {
         table = request_indirect_table(device, r, &table_address);
         segments = table + 1;
-        maximum = VIRTIO_BLOCK_INDIRECT_BYTES;
-#if defined(__riscv) && BOAROS_USER_SMP
-        /* Mature read-ahead can span a larger contiguous disk run. The
-         * negotiated segment count and size still bound this DMA chain. */
-        if (!writing) maximum *= 2;
-#elif defined(__loongarch__)
-        /* Keep a wide file run within the negotiated segment limits. */
-        if (!writing) maximum *= BOAROS_USER_SMP ? 4U : 2U;
-#endif
+        maximum = writing ? VIRTIO_BLOCK_INDIRECT_BYTES : VIRTIO_BLOCK_INDIRECT_READ_BYTES;
     } else {
         limit = free - 2 < device->max_segments ? free - 2 : device->max_segments;
     }
@@ -2392,11 +2391,18 @@ static unsigned single_read_request(struct virtio_block_device *device,
     uint64_t offset = spans[0].offset;
     uint32_t total = 0;
     unsigned used = 0, limit=device->max_segments;
+    uint32_t maximum = VIRTIO_BLOCK_TRANSFER_BYTES;
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    /* Known contiguous reads use one completion even for a streaming
+     * window. Keep the negotiated descriptor limits and batch fallback. */
+    if (device->max_indirect_segments)
+        maximum = VIRTIO_BLOCK_INDIRECT_READ_BYTES;
+#endif
     if (limit>VIRTIO_BLOCK_INLINE_READ_SPANS) limit=VIRTIO_BLOCK_INLINE_READ_SPANS;
     for (size_t i = 0; i < count; i++) {
         const struct block_read_span *span = &spans[i];
         if (span->offset != offset || !span->size || span->size % VIRTIO_BLOCK_SECTOR_SIZE ||
-            span->size > VIRTIO_BLOCK_TRANSFER_BYTES - total || span->size > device->max_segment_size ||
+            span->size > maximum - total || span->size > device->max_segment_size ||
             append_dma_segment(device, segments, &used, limit, span->buffer,
                 (uint32_t)span->size, VIRTQ_DESC_NEXT | VIRTQ_DESC_WRITE) != span->size) return 0;
         total += span->size;

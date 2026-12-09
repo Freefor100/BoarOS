@@ -123,10 +123,16 @@ struct kernel_vfs_node {
     uint8_t file_seals; /* Protected by the inode I/O qualification. */
     uint8_t memfd;
     bool detached_read; /* Cold loads can hold a backing read loan instead of the inode lock. */
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    uint32_t cache_write_range; /* first page and low three-bit length; inode index owns changes */
+#endif
     uint64_t shared_write_bytes; /* Committed MAYWRITE VMA bytes, including read-only mappings. */
 #if BOAROS_MAX_CPUS > 1
     struct kernel_raw_lock cache_index_lock;
     uint8_t cache_index_closed;
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    bool cache_write_waiting;
+#endif
     struct kernel_page_cache_entry *cache_read_hint;
 #endif
     struct kernel_hugetlb_map *hugetlb;

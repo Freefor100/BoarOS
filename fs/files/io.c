@@ -723,6 +723,14 @@ static enum kernel_files_status disk_read(
         if (count > 1 && (positioned_stream ||
                 (BOAROS_MAX_CPUS == 1 && backing == &description->file)))
             stream = kernel_open_file_read_wide_window(description, position, remaining);
+#if BOAROS_USER_SMP
+        /* Start a bounded window on the first large read of the file.
+         * Adjacent demand can consume it while the predictor trains. */
+        if (!stream && positioned_stream && count > 1 && !position &&
+            remaining >= BOAROS_PAGE_CACHE_READAHEAD_PAGES * BOAROS_PAGE_SIZE &&
+            kernel_open_file_speculative_read_allowed(description))
+            stream = KERNEL_OPEN_FILE_WIDE_STREAM_START;
+#endif
 #endif
         if (count==1 && (narrow_window || forward_ahead || initial))
             loaded=kernel_page_cache_get_forward_page(cache,backing,
@@ -3094,8 +3102,13 @@ enum kernel_files_status kernel_files_pwrite(
         return scalar_data_done(files,&description,KERNEL_FILES_STATUS_OK,borrowed);
     }
 #else
-    if (__builtin_expect(count > 0U && count <= 4096U &&
-            kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
+    bool resident = count > 0 && count <= 4096U;
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    resident |= count > BOAROS_PAGE_SIZE &&
+        count <= BOAROS_PAGE_SIZE * KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES &&
+        !((count | (uint64_t)offset | user_buffer) & BOAROS_PAGE_MASK);
+#endif
+    if (__builtin_expect(resident && kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             !description->block && !description->device, 1)) {
         uint64_t pos = (uint64_t)offset;
         size_t fast = try_cached_write_smp(files, mm, description, user_buffer,
