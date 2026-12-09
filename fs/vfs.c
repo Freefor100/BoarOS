@@ -5894,9 +5894,17 @@ size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *file, struct
         (uint64_t)(mount->read_only != 0) |
         (uint64_t)(mount_instance->read_only != 0);
     if (__builtin_expect(state_bad != 0U, 0)) return 0;
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    bool range = count > BOAROS_PAGE_SIZE;
+    if (range && (offset > node->size || count > node->size - offset ||
+                  ((offset | user_buffer | count) & BOAROS_PAGE_MASK))) return 0;
+#endif
     if (__builtin_expect(!ops->prepare_resident_write(node, offset, count), 0)) return 0;
     struct kernel_uaccess_iovec iov = {user_buffer, count};
     struct kernel_vfs_write_source source = {.mm = mm, .user = {&iov, 1U, 0U, 0U}};
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    source.overwrite_mapped = range;
+#endif
     size_t written = kernel_page_cache_try_write_resident(instance->page_cache, node, offset,
         &source, count, notify_dirty_out);
     if (!written) return 0;

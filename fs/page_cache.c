@@ -1138,6 +1138,20 @@ static inline void lru_read_run_finish(struct kernel_page_cache_record *record,
 }
 #endif
 
+/* The inode writer publishes a bounded range for reclaim and snapshot
+ * qualification. Only the writer and cache index can change it. */
+enum { WRITE_RANGE_SHIFT = 3, WRITE_RANGE_COUNT = (1U << WRITE_RANGE_SHIFT) - 1U };
+static inline bool entry_range_writer(const struct kernel_page_cache_entry *entry)
+{
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    uint32_t range = __atomic_load_n(&entry->node->cache_write_range, __ATOMIC_RELAXED);
+    return entry->page_index - (range >> WRITE_RANGE_SHIFT) < (range & WRITE_RANGE_COUNT);
+#else
+    (void)entry;
+    return false;
+#endif
+}
+
 /* A retired entry cannot gain new borrowers. Check under cache protection
  * before its cleanup owner can release the backing page and node. */
 static int entry_cleanup_ready(const struct kernel_page_cache_entry *entry)
@@ -1641,7 +1655,7 @@ static bool cache_memory_reclaimable(struct kernel_page_cache_entry *entry)
     if (physical_page_reference_count(entry->cache->allocator,entry->physical_address,&refs)
             != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
     return refs == 1 && !entry->aliases && !entry_users(entry) && !entry_loading(entry) &&
-        !entry->writeback && !entry->writeback_error;
+        !entry->writeback && !entry_range_writer(entry) && !entry->writeback_error;
 }
 
 static void cache_memory_snapshot(void *context, struct kernel_memory_statistics *out)
@@ -2962,11 +2976,30 @@ static void publish_loading_entries(struct kernel_page_cache *cache,struct kerne
         for (unsigned i=0;i<count;i++)
             if (cache_page_insert(&node->cache_pages,entries[i])) __builtin_trap();
     }
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    if (__atomic_load_n(&node->cache_shadow_count,__ATOMIC_RELAXED))
+        for (unsigned i=0;i<count;i++) shadow_refill(record,node,entries[i]->page_index);
+    /* Preserve the order of individual head insertions by linking the
+     * private entries first and updating the cache's head once. */
+    struct kernel_page_cache_entry *previous=entries[0], *head=record->lru_head;
+    previous->lru_next=head;
+    if (head) head->lru_previous=previous;
+    else record->lru_tail=previous;
+    for (unsigned i=1;i<count;i++) {
+        struct kernel_page_cache_entry *next=entries[i];
+        previous->lru_previous=next;
+        next->lru_next=previous;
+        previous=next;
+    }
+    previous->lru_previous=NULL;
+    record->lru_head=previous;
+#else
     bool shadows=__atomic_load_n(&node->cache_shadow_count,__ATOMIC_RELAXED)!=0;
     for (unsigned i=0;i<count;i++) {
         if (shadows) shadow_refill(record,node,entries[i]->page_index);
         lru_insert_head(record,entries[i]);
     }
+#endif
     record->statistics.insertions+=count;
     record->statistics.current_pages+=count;
     if (record->statistics.current_pages>record->statistics.peak_pages)
@@ -5674,6 +5707,99 @@ out:
 }
 #endif
 
+#if defined(__loongarch__) && BOAROS_USER_SMP
+static void end_range_writer(struct kernel_page_cache_record *record,
+    struct kernel_vfs_node *node, struct kernel_page_cache_entry *const *entries,
+    unsigned count)
+{
+    __atomic_store_n(&node->cache_write_range, 0, __ATOMIC_RELAXED);
+    if (!node->cache_write_waiting) return;
+    node->cache_write_waiting = false;
+    bool retry = false;
+    for (unsigned i = 0; i < count; i++) {
+        retry |= entries[i]->retry_blocked;
+        entries[i]->retry_blocked = 0;
+        cache_wake(&entries[i]->ready);
+    }
+    if (retry && record->started && !record->stopping) {
+        record->requested = 1;
+        cache_wake(&record->work);
+    }
+}
+
+static __attribute__((noinline)) size_t copy_cached_overwrite_range(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node, uint64_t first, struct kernel_vfs_write_source *source,
+    uint64_t address, unsigned count)
+{
+    enum { max = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES };
+    _Static_assert((unsigned)max <= (unsigned)WRITE_RANGE_COUNT, "range owner count fits in three bits");
+    if (first > (UINT32_MAX >> WRITE_RANGE_SHIFT) || kernel_file_mapping_has_mappings(node)) return 0;
+
+    struct kernel_page_cache_entry *entries[max];
+    void *target[max];
+    {
+        CACHE_INDEX_SCOPE(index, node);
+        if (node->cache_index_closed || !read_cache_open(node)) return 0;
+        struct kernel_page_cache_entry *entry = index_find(node, first);
+        for (unsigned i = 0; i < count; i++) {
+            if (!entry || entry->page_index != first+i || entry->aliases || entry->writeback || entry->retry_blocked ||
+                entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK ||
+                __atomic_load_n(&entry->writes, __ATOMIC_RELAXED)) return 0;
+            entries[i] = entry;
+            target[i] = entry->data;
+            if (i+1 < count) entry = RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
+        }
+        /* The inode writer excludes new aliases and mapped writeback. The
+         * index protects against version capture and clean-page retirement. */
+        __atomic_store_n(&node->cache_write_range,
+            ((uint32_t)first << WRITE_RANGE_SHIFT) | count, __ATOMIC_RELAXED);
+    }
+
+    bool copied = kernel_mm_copy_from_ready_user_run(source->mm, address, target, count);
+    struct kernel_page_cache_record *record = cache->record;
+    struct kernel_page_cache_dirty *dirty = kernel_vfs_node_dirty_pages(node);
+    unsigned newly_dirty = 0;
+    bool staged = false;
+    {
+        CACHE_INDEX_SCOPE(index, node);
+        if (copied && !__atomic_load_n(&record->force_writeback, __ATOMIC_ACQUIRE)) {
+            unsigned previous = __atomic_load_n(&dirty->staged_count,__ATOMIC_RELAXED);
+            for (unsigned i = 0; i < count; i++) newly_dirty += !entries[i]->dirty_indexed;
+            if (!newly_dirty || (dirty->count && previous + newly_dirty <= DIRTY_STAGE_MAX)) {
+                for (unsigned i = 0; i < count; i++) {
+                    struct kernel_page_cache_entry *entry=entries[i];
+                    if (entry->dirty_indexed) dirty_update_range(entry,0,BOAROS_PAGE_SIZE);
+                    else stage_dirty_link(entry,dirty,0,BOAROS_PAGE_SIZE);
+                }
+                if (newly_dirty) {
+                    dirty_charge(record,node,newly_dirty);
+                    stage_dirty_charge(record,dirty,previous,newly_dirty);
+                }
+                staged = true;
+            }
+        }
+        if (staged || !copied) end_range_writer(record,node,entries,count);
+    }
+    if (copied && !staged) {
+        CACHE_SCOPE(guard, cache);
+        CACHE_INDEX_SCOPE(index, node);
+        flush_staged_dirty_indexed(record,dirty);
+        newly_dirty = 0;
+        for (unsigned i = 0; i < count; i++)
+            newly_dirty += dirty_mark_entry_indexed(entries[i],0,BOAROS_PAGE_SIZE,false,true);
+        if (newly_dirty) dirty_charge(record,node,newly_dirty);
+        end_range_writer(record,node,entries,count);
+    }
+    if (!copied) return 0;
+    if (!staged || newly_dirty) dirty_notify_forced(record);
+    size_t bytes = (size_t)count * BOAROS_PAGE_SIZE;
+    source->data = NULL;
+    source->user.offset += bytes;
+    source->chunks += count;
+    return bytes;
+}
+#endif
+
 /* The write-operation guard already excludes competing writes and file
  * extent edits. An in-place copy uses a shared inode I/O guard and borrows
  * each destination under the same cache protection as mapped writeback.
@@ -6213,6 +6339,26 @@ size_t kernel_page_cache_try_write_resident(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t offset, struct kernel_vfs_write_source *source,
     size_t length, bool *notify_dirty)
 {
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    if (length > BOAROS_PAGE_SIZE) {
+        if (!cache_live(cache) || !source->overwrite_mapped || node->instance->read_only ||
+            !__atomic_load_n(&cache->record->started, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&cache->record->stopping, __ATOMIC_ACQUIRE) ||
+            physical_page_available(cache->allocator)<=cache->record->low || node_pressure(node,cache->record,0))
+            return 0;
+        uint64_t address = 0;
+        unsigned count = cached_user_batch(source, offset, length, &address);
+        if ((address & BOAROS_PAGE_MASK) || count>KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES ||
+            (size_t)count*BOAROS_PAGE_SIZE!=length) return 0;
+        size_t bytes = copy_cached_overwrite_range(cache, node, offset >> BOAROS_PAGE_SHIFT,
+            source, address, count);
+        if (bytes && notify_dirty) {
+            struct kernel_writeback_domain *domain=node->instance->writeback.domain;
+            *notify_dirty=!domain || domain_bytes(domain)>=background_limit(domain_limit(domain,0));
+        }
+        return bytes;
+    }
+#endif
     return try_cached_user_write(cache,node,offset,source,length,notify_dirty,false);
 }
 
@@ -6715,6 +6861,18 @@ static int qualify_writeback_locked(struct kernel_page_cache *cache,
     if (entry_retired(entry) || !entry->dirty_end || limit<=start || limit-start<=entry->dirty_begin)
         return 0;
     if (entry_loading(entry) || !kernel_vfs_node_writeback_allowed(entry->node)) return -KERNEL_EBUSY;
+#if defined(__loongarch__) && BOAROS_USER_SMP
+    if (entry_range_writer(entry)) {
+        if (!slow) return WRITEBACK_NEEDS_SLOW;
+        entry->node->cache_write_waiting = true;
+        if (background) {
+            entry->retry_blocked = 1;
+            return -KERNEL_EBUSY;
+        }
+        if (kernel_wait_prepare(&entry->ready, 0, 0, &slow->wait)) __builtin_trap();
+        return 0;
+    }
+#endif
     if (entry->writeback || (__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)&CACHE_WRITES_CLOSED)) {
         if (!slow) return WRITEBACK_NEEDS_SLOW;
         if (background) { entry->retry_blocked=1; return -KERNEL_EBUSY; }
@@ -8513,7 +8671,7 @@ static int clean_page_idle(const struct kernel_page_cache_entry *entry)
 {
     return !entry_retired(entry) && !entry->dirty_indexed && !entry_loading(entry) &&
         !entry->writeback && !entry_users(entry) &&
-        !__atomic_load_n(&entry->aliases,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&entry->aliases,__ATOMIC_ACQUIRE) && !entry_range_writer(entry) &&
         !__atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
 }
 
@@ -9484,7 +9642,8 @@ enum kernel_page_cache_status kernel_page_cache_purge_mount(
                     uint32_t references;
                     if (physical_page_reference_count(cache->allocator,entry->physical_address,&references)) __builtin_trap();
                     busy=entry_retired(entry) || references!=1 || entry_users(entry) || entry_loading(entry) || entry->writeback ||
-                        entry->aliases || entry->dirty_indexed || __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
+                        entry->aliases || entry->dirty_indexed || entry_range_writer(entry) ||
+                        __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE);
                     if (!busy) retire_index_entry(entry);
                 }
                 if (busy) pinned=1;
