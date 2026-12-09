@@ -189,7 +189,8 @@ static void consume_ipi(int interrupt)
     struct kernel_cpu *cpu = kernel_cpu_current();
     if (interrupt) cpu->ipi_received++;
     unsigned events = __atomic_exchange_n(&cpu->events, 0, __ATOMIC_ACQ_REL);
-    if (events & RISCV_IPI_SCHEDULE) kernel_cpu_request_schedule(cpu);
+    /* The sender publishes need_resched before sending a schedule IPI.
+     * The target may already have consumed it at a scheduler boundary. */
     if ((events & RISCV_IPI_HANDSHAKE) && cpu->logical_id)
         __atomic_store_n(&current_secondary()->ping_seen, 1, __ATOMIC_RELEASE);
     if (events & RISCV_IPI_STOP)

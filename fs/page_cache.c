@@ -2988,6 +2988,15 @@ static inline void wake_completed_read(struct kernel_page_cache_entry *entry)
 #endif
     cache_wake(&entry->ready);
 }
+#if BOAROS_MAX_CPUS > 1
+static void request_read_retirement(struct kernel_page_cache *cache)
+{
+    struct kernel_page_cache_record *record=cache->record;
+    CACHE_SCOPE(guard,cache);
+    if (record->started) { record->requested=1; cache_wake(&record->work); }
+}
+#endif
+
 static void complete_read_page(void *context, unsigned index, const struct file_read_span *span)
 {
     struct read_pages_progress *progress = context;
@@ -3015,11 +3024,13 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
         count > 1 ? &completion : NULL, read_loan), identified = 0;
 #if BOAROS_MAX_CPUS > 1
     bool handoff=outputs && !result;
+    size_t returned=0;
+    bool retired=false;
 #endif
     for (size_t i = 0; i < count; i++) {
         identified |= spans[i].error != 0;
 #if BOAROS_MAX_CPUS > 1
-        if (handoff && (!outputs[i] || spans[i].error || spans[i].completed!=spans[i].size ||
+        if (handoff && (spans[i].error || spans[i].completed!=spans[i].size ||
             ((progress.completed & (UINT32_C(1) << i)) && entry_load_status(entries[i]))))
             handoff=false;
 #endif
@@ -3029,8 +3040,8 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     {
 #if BOAROS_MAX_CPUS > 1
         KERNEL_LOCK_SCOPE(complete);
-        /* A complete demand batch transfers every producer borrow to its
-         * caller. Only errors or pages without a consumer need cache retirement. */
+        /* A successful demand batch transfers requested entries and
+         * drops producer borrows for speculative neighbors directly. */
         if (!handoff)
             kernel_mutex_lock(&cache->record->metadata,&complete);
 #else
@@ -3075,6 +3086,14 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
             for (size_t i = first; i < end; i++) {
                 struct kernel_page_cache_entry *entry = entries[i];
                 enum kernel_page_cache_status status = statuses[i-first];
+#if BOAROS_MAX_CPUS > 1
+                if (handoff && !outputs[i]) {
+                    if (!(progress.completed & (UINT32_C(1) << i))) wake_completed_read(entry);
+                    retired |= entry_drop_borrow(entry);
+                    returned++;
+                    continue;
+                }
+#endif
                 failed += status != 0;
                 if (status || !outputs || !outputs[i]) entry_return(entry);
                 if (!(progress.completed & (UINT32_C(1) << i))) wake_completed_read(entry);
@@ -3086,6 +3105,10 @@ static size_t load_read_pages(struct kernel_page_cache *cache, struct kernel_vfs
     }
     if (read_loan) kernel_file_mapping_return_read(read_loan);
     if (clean) { uint64_t released = 0; (void)drain_entries(cache, &released); }
+#if BOAROS_MAX_CPUS > 1
+    if (retired) request_read_retirement(cache);
+    if (returned) entry_borrows_sub(cache->record,returned);
+#endif
     return failed;
 }
 
@@ -4109,7 +4132,6 @@ void kernel_page_cache_put_batch(struct kernel_page_cache *cache,
         (void)drain_entries(cache, &released);
     }
 #else
-    struct kernel_page_cache_record *record=cache->record;
     size_t returned=0;
     bool clean=false;
     for (size_t i=0;i<count;i++) {
@@ -4125,17 +4147,13 @@ void kernel_page_cache_put_batch(struct kernel_page_cache *cache,
         }
         page->physical_address=0;
     }
-    /* An entry may be freed after its decrement. The aggregate borrow keeps
-     * the cache record alive until we finish any retirement notification. */
+    /* The aggregate borrows keep the cache alive through retirement. */
     if (clean) {
-        {
-            CACHE_SCOPE(guard,cache);
-            if (record->started) { record->requested=1; cache_wake(&record->work); }
-        }
+        request_read_retirement(cache);
         uint64_t released=0;
         (void)drain_entries(cache,&released);
     }
-    if (returned) entry_borrows_sub(record,returned);
+    if (returned) entry_borrows_sub(cache->record,returned);
 #endif
 }
 
@@ -5661,10 +5679,22 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     size_t skew = address & BOAROS_PAGE_MASK;
     unsigned extra = skew != 0;
 
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+    bool bounded_copy = !skew && count <= KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES;
+    /* The bounded copy needs no user pins. Keep its writer records on the
+     * calling stack, where they stay live until indexed release. */
+    struct kernel_page_cache_write_borrow short_writers[KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES];
+#else
+    const bool bounded_copy = false;
+#endif
     struct kernel_task_io_buffer scratch = {0};
-    if (kernel_task_io_buffer_acquire(&scratch, cache->allocator)) return 0;
+    if (!bounded_copy && kernel_task_io_buffer_acquire(&scratch, cache->allocator)) return 0;
     struct cached_write_workspace *work = scratch.data;
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+    struct kernel_mm_user_pin *pins = work ? work->pins : NULL;
+#else
     struct kernel_mm_user_pin *pins = work->pins;
+#endif
 #if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
     bool native_copy = !kernel_file_mapping_has_mappings(node);
     unsigned pinned = 0;
@@ -5679,7 +5709,6 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
         count = pinned - extra;
     }
 #elif defined(__loongarch__) && BOAROS_MAX_CPUS > 1
-    bool bounded_copy = !skew && count <= KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES;
     unsigned pinned = 0;
     if (!bounded_copy) {
         memset(pins, 0, (count + extra) * sizeof(*pins));
@@ -5701,7 +5730,11 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     }
     count = pinned - extra;
 #endif
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+    struct kernel_page_cache_write_borrow *writers = bounded_copy ? short_writers : work->writers;
+#else
     struct kernel_page_cache_write_borrow *writers = work->writers;
+#endif
     memset(writers, 0, count * sizeof(writers[0]));
     unsigned used = 0;
     unsigned complete = 0;
@@ -5898,7 +5931,7 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
 #endif
         }
     }
-    kernel_task_io_buffer_release(&scratch);
+    if (!bounded_copy) kernel_task_io_buffer_release(&scratch);
     return (size_t)complete * BOAROS_PAGE_SIZE + partial;
 }
 #endif
