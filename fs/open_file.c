@@ -194,8 +194,8 @@ static uint64_t reset_read_prediction_locked(struct kernel_open_file_description
     file->readahead_cookie = 0;
     __atomic_store_n(&file->read_sequential, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&file->read_end, 0, __ATOMIC_RELAXED);
-    file->readahead_end = 0;
-    file->readahead_pages = 0;
+    __atomic_store_n(&file->readahead_end,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&file->readahead_pages,0,__ATOMIC_RELAXED);
     return cookie;
 }
 
@@ -203,7 +203,7 @@ static uint64_t seek_relative_prediction_locked(struct kernel_open_file_descript
     uint64_t offset)
 {
     if (file->read_sequential && offset >= file->offset &&
-        follows_read_end(READ_FORWARD_SEEK,file->read_end,offset)) {
+        follows_read_end(READ_FORWARD_SEEK,__atomic_load_n(&file->read_end,__ATOMIC_RELAXED),offset)) {
         __atomic_store_n(&file->read_sequential,READ_TRACKED|READ_FORWARD_SEEK,__ATOMIC_RELAXED);
         return 0;
     }
@@ -329,10 +329,12 @@ void kernel_open_file_read_begin(struct kernel_open_file_description *file, uint
     uint64_t cancel=0;
     {
         KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
-        if (file->read_sequential && !follows_read_end(file->read_sequential,file->read_end,offset)) {
+        if (file->read_sequential && !follows_read_end(file->read_sequential,__atomic_load_n(&file->read_end,__ATOMIC_RELAXED),offset)) {
             cancel=file->readahead_cookie;
-            file->readahead_cookie=0;__atomic_store_n(&file->read_sequential,0,__ATOMIC_RELAXED);
-            file->readahead_end=0;file->readahead_pages=0;
+            file->readahead_cookie = 0;
+            __atomic_store_n(&file->read_sequential, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&file->readahead_end, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&file->readahead_pages, 0, __ATOMIC_RELAXED);
         }
     }
     if (cancel) kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),cancel);
@@ -365,13 +367,13 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
         {
             KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
             if (file->read_advice!=policy) return;
-            if ((file->read_sequential&READ_NARROW_STREAM) && file->read_end==offset) {
+            if ((file->read_sequential&READ_NARROW_STREAM) && __atomic_load_n(&file->read_end,__ATOMIC_RELAXED)==offset) {
                 /* The caller can fill the next miss in an established
                  * stream. In-flight pages keep their existing producer. */
                 cancel=file->readahead_cookie;
                 file->readahead_cookie=0;
-                file->readahead_end=0;
-                file->readahead_pages=0;
+                __atomic_store_n(&file->readahead_end,0,__ATOMIC_RELAXED);
+                __atomic_store_n(&file->readahead_pages,0,__ATOMIC_RELAXED);
                 __atomic_store_n(&file->read_end,offset+count,__ATOMIC_RELAXED);
                 __atomic_store_n(&file->read_sequential,READ_TRACKED|READ_POSITIONED_DEMAND|
                     READ_NARROW_STREAM,__ATOMIC_RELAXED);
@@ -392,9 +394,9 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             if (file->read_advice != policy) return;
             cancel = file->readahead_cookie;
             file->readahead_cookie = 0;
-            file->readahead_end = 0;
-            file->readahead_pages = 0;
-            unsigned training = (file->read_sequential & READ_WIDE) && file->read_end == offset ?
+            __atomic_store_n(&file->readahead_end,0,__ATOMIC_RELAXED);
+            __atomic_store_n(&file->readahead_pages,0,__ATOMIC_RELAXED);
+            unsigned training = (file->read_sequential & READ_WIDE) && __atomic_load_n(&file->read_end,__ATOMIC_RELAXED) == offset ?
                 READ_WIDE_TRAINED : 0;
             __atomic_store_n(&file->read_end, offset + count, __ATOMIC_RELAXED);
             __atomic_store_n(&file->read_sequential, READ_TRACKED | READ_WIDE | training, __ATOMIC_RELAXED);
@@ -424,12 +426,15 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     {
         KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
         if (file->read_advice!=policy) return;
-        uint64_t last_end=file->read_end;
+        uint64_t last_end=__atomic_load_n(&file->read_end,__ATOMIC_RELAXED);
         unsigned state=file->read_sequential;
         int sequential=state && !(state&READ_POSITIONED_DEMAND) &&
             !!(state&READ_WIDE)==wide && follows_read_end(state,last_end,offset);
         if (!sequential) {
-            cancel=file->readahead_cookie;file->readahead_cookie=0;file->readahead_end=0;file->readahead_pages=initial;
+            cancel = file->readahead_cookie;
+            file->readahead_cookie = 0;
+            __atomic_store_n(&file->readahead_end, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&file->readahead_pages, initial, __ATOMIC_RELAXED);
         }
         __atomic_store_n(&file->read_end,end,__ATOMIC_RELAXED);
         previous_end=file->readahead_end;cookie=file->readahead_cookie;
@@ -470,7 +475,14 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             count<=BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK)) queue=0;
 #endif
         if (queue && previous_end && pages<maximum) {
-            pages*=2;if (pages>maximum) pages=maximum;
+            unsigned growth = 2;
+#if defined(__riscv) && BOAROS_USER_SMP
+            if (!stream && !aligned_narrow && offset == last_end && count >= 1024U &&
+                count < BOAROS_PAGE_SIZE && !(policy & KERNEL_READ_NOREUSE))
+                growth = 4;
+#endif
+            pages *= growth;
+            if (pages > maximum) pages = maximum;
         }
     }
     struct kernel_page_cache *cache=kernel_vfs_file_page_cache(&file->file);
@@ -496,11 +508,16 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
         int keep;
         {
             KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
-            keep=file->read_advice==policy && file->read_sequential && file->read_end==end && file->readahead_cookie==cookie;
+            keep = file->read_advice == policy && file->read_sequential &&
+                __atomic_load_n(&file->read_end, __ATOMIC_RELAXED) == end &&
+                file->readahead_cookie == cookie;
             if (keep) {
-                file->readahead_cookie=published.cookie;file->readahead_end=published.end;
-                if (published.end>previous_end) file->readahead_pages=pages;
-                else if (!published.cookie) file->readahead_pages=initial;
+                file->readahead_cookie = published.cookie;
+                __atomic_store_n(&file->readahead_end, published.end, __ATOMIC_RELAXED);
+                if (published.end > previous_end)
+                    __atomic_store_n(&file->readahead_pages, pages, __ATOMIC_RELAXED);
+                else if (!published.cookie)
+                    __atomic_store_n(&file->readahead_pages, initial, __ATOMIC_RELAXED);
                 if (BOAROS_USER_SMP && published.end>=eof)
                     __atomic_store_n(&file->read_sequential,file->read_sequential|READ_TAIL_COVERED,
                         __ATOMIC_RELAXED);

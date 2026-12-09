@@ -2070,13 +2070,16 @@ enum kernel_files_status kernel_files_pread(
                 bool allow_fast = true;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
                 bool seq_hit = false;
-                if (__atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED)) {
-#if BOAROS_MAX_CPUS > 1
+                unsigned state = __atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED);
+                if (state) {
+#if BOAROS_MAX_CPUS > 1 && !(defined(__riscv) && BOAROS_USER_SMP)
                     KERNEL_RAW_SCOPE(prediction, &description->offset_lock.lock.metadata);
+                    state = __atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED);
 #endif
                     uint64_t end_off = pos + count;
                     uint64_t next_unread = (end_off >> BOAROS_PAGE_SHIFT) + !!(end_off & BOAROS_PAGE_MASK);
-                    unsigned lead = description->readahead_pages >> 1;
+                    uint64_t ahead = __atomic_load_n(&description->readahead_end, __ATOMIC_RELAXED);
+                    unsigned lead = __atomic_load_n(&description->readahead_pages, __ATOMIC_RELAXED) >> 1;
                     if (!lead) lead = 1U;
                     size_t within = pos & BOAROS_PAGE_MASK;
                     bool owner = BOAROS_MAX_CPUS == 1 &&
@@ -2084,14 +2087,14 @@ enum kernel_files_status kernel_files_pread(
                             KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
                     bool same_page = BOAROS_MAX_CPUS == 1 && within &&
                         count < BOAROS_PAGE_SIZE - within;
-                    bool tail = BOAROS_USER_SMP && (description->read_sequential & READ_TAIL_COVERED) &&
-                        next_unread <= description->readahead_end;
+                    bool tail = BOAROS_USER_SMP && (state & READ_TAIL_COVERED) &&
+                        next_unread <= ahead;
                     /* A hit inside the current page cannot advance a queued
                      * window. A positioned producer advances on its own miss. */
-                    seq_hit = !(description->read_sequential & (READ_FORWARD_SEEK | READ_WIDE)) &&
+                    seq_hit = !(state & (READ_FORWARD_SEEK | READ_WIDE)) &&
                         pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
-                        (owner || same_page || tail || (description->readahead_end > next_unread &&
-                            description->readahead_end - next_unread > lead));
+                        (owner || same_page || tail || (ahead > next_unread &&
+                            ahead - next_unread > lead));
                     allow_fast = seq_hit;
                 }
 #endif
@@ -2100,8 +2103,17 @@ enum kernel_files_status kernel_files_pread(
                         kernel_vfs_data_file(&description->file), pos, mm,
                         kernel_user_buffer_address(user_buffer), (size_t)count, &complete);
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-                    if (copied && complete && seq_hit)
+                    if (copied && complete && seq_hit) {
+#if defined(__riscv) && BOAROS_USER_SMP
+                        /* A competing seek or read may have changed the hint.
+                         * Do not replace its newer position after our copy. */
+                        uint64_t previous = pos;
+                        (void)__atomic_compare_exchange_n(&description->read_end, &previous,
+                            pos + copied, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#else
                         __atomic_store_n(&description->read_end, pos + copied, __ATOMIC_RELAXED);
+#endif
+                    }
 #endif
                 }
             }
@@ -3641,8 +3653,8 @@ enum kernel_files_status kernel_files_lseek(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
                     __atomic_store_n(&file->read_sequential, 0, __ATOMIC_RELAXED);
                     __atomic_store_n(&file->read_end, 0, __ATOMIC_RELAXED);
-                    file->readahead_end = 0;
-                    file->readahead_pages = 0;
+                    __atomic_store_n(&file->readahead_end,0,__ATOMIC_RELAXED);
+                    __atomic_store_n(&file->readahead_pages,0,__ATOMIC_RELAXED);
 #endif
                     file->offset = (uint64_t)offset;
                     *linux_result = offset;
