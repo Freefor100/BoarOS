@@ -260,8 +260,14 @@ int kernel_open_file_speculative_read_allowed(const struct kernel_open_file_desc
 enum kernel_page_cache_fault_window kernel_open_file_read_narrow_window(
     const struct kernel_open_file_description *, uint64_t, uint64_t);
 bool kernel_open_file_positioned_read_ahead(struct kernel_open_file_description *,uint64_t,uint64_t);
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
-bool kernel_open_file_read_wide_window(const struct kernel_open_file_description *, uint64_t, size_t);
+#if defined(__loongarch__)
+void kernel_open_file_positioned_read_progress(struct kernel_open_file_description *,
+    uint64_t offset, size_t count, int cache_miss);
+enum {
+    KERNEL_OPEN_FILE_WIDE_STREAM_START = 1,
+    KERNEL_OPEN_FILE_WIDE_STREAM_TRAINED,
+};
+unsigned kernel_open_file_read_wide_window(const struct kernel_open_file_description *, uint64_t, size_t);
 #endif
 #endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_PAGE_SIZE > 4096

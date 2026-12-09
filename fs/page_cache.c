@@ -537,7 +537,11 @@ struct writeback_storage {
 enum { READ_STREAM_SPANS = 8 };
 struct stream_read {
     struct file_read_workspace backend;
+#if defined(__loongarch__)
+    struct kernel_page_cache_entry *entries[KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES];
+#else
     struct kernel_page_cache_entry *entries[KERNEL_PAGE_CACHE_STREAM_PAGES];
+#endif
     struct file_read_span spans[READ_STREAM_SPANS];
 };
 #if BOAROS_MAX_CPUS == 1
@@ -4970,14 +4974,18 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
     struct kernel_page_cache_read_page *demand=request->pages;
     uint64_t demand_first=request->first, window_first=demand_first;
     bool empty_window=false;
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
-    if (demand_count > 1 && request->read_window == KERNEL_PAGE_CACHE_READ_STREAM_AHEAD &&
+#if defined(__loongarch__)
+    if (demand_count > 1 &&
+        (request->read_window == KERNEL_PAGE_CACHE_READ_WIDE_STREAM_AHEAD ||
+            request->read_window == KERNEL_PAGE_CACHE_READ_STREAM_AHEAD) &&
         request->all_missing && node->detached_read) {
-        /* With one CPU the reader can outpace its queued readahead worker.
-         * Fill the next consecutive miss before reverting to the small batch. */
+        unsigned pages = request->read_window == KERNEL_PAGE_CACHE_READ_WIDE_STREAM_AHEAD ?
+            KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES : KERNEL_PAGE_CACHE_STREAM_BASE_PAGES / 2U;
+        /* Load an already established stream through the same index. The
+         * bounded loader clips at EOF, competing entries and memory pressure. */
         struct readahead_job job = {.node = node, .memory_owner = kernel_memory_owner_acquire()};
         unsigned loaded = readahead_stream_load(cache, &job, demand_first,
-            KERNEL_PAGE_CACHE_STREAM_BASE_PAGES / 2U, true);
+            pages, true);
         if (job.memory_owner) kernel_cgroup_put(job.memory_owner);
         if (loaded) request->all_missing = false;
     }
@@ -5205,12 +5213,13 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
 { return get_batch(cache,file,first,pages,count,no_reuse,0,false); }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+#if defined(__loongarch__)
 enum kernel_page_cache_status kernel_page_cache_get_stream_batch(
     struct kernel_page_cache *cache, const struct kernel_vfs_file *file, uint64_t first,
-    struct kernel_page_cache_read_page *pages, size_t count)
+    struct kernel_page_cache_read_page *pages, size_t count, bool wide)
 {
-    return get_batch(cache, file, first, pages, count, 0, KERNEL_PAGE_CACHE_READ_STREAM_AHEAD, false);
+    return get_batch(cache, file, first, pages, count, 0, wide ?
+        KERNEL_PAGE_CACHE_READ_WIDE_STREAM_AHEAD : KERNEL_PAGE_CACHE_READ_STREAM_AHEAD, false);
 }
 #endif
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(

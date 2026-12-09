@@ -668,6 +668,9 @@ static enum kernel_files_status disk_read(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     bool positioned_ahead = !advance && backing == &description->file &&
         kernel_open_file_positioned_read_ahead(description,position,request);
+#if defined(__loongarch__)
+    bool positioned_stream = !advance && backing == &description->file && node && node->detached_read;
+#endif
     enum kernel_page_cache_fault_window narrow_window=backing==&description->file ?
         kernel_open_file_read_narrow_window(description,position,request) : KERNEL_PAGE_CACHE_FAULT_SINGLE;
 #if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES > 4
@@ -715,16 +718,23 @@ static enum kernel_files_status disk_read(
             kernel_open_file_speculative_read_allowed(description))
             narrow_window=KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD;
 #endif
+#if defined(__loongarch__)
+        unsigned stream = 0;
+        if (count > 1 && (positioned_stream ||
+                (BOAROS_MAX_CPUS == 1 && backing == &description->file)))
+            stream = kernel_open_file_read_wide_window(description, position, remaining);
+#endif
         if (count==1 && (narrow_window || forward_ahead || initial))
             loaded=kernel_page_cache_get_forward_page(cache,backing,
                 position>>BOAROS_PAGE_SHIFT,pages,narrow_window ? narrow_window :
                 initial ? initial : KERNEL_PAGE_CACHE_FAULT_READ_AHEAD);
         else
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
-        if (count > 1 && backing == &description->file &&
-            kernel_open_file_read_wide_window(description, position, remaining))
+#if defined(__loongarch__)
+        if (stream)
             loaded = kernel_page_cache_get_stream_batch(cache, backing,
-                position >> BOAROS_PAGE_SHIFT, pages, count);
+                position >> BOAROS_PAGE_SHIFT, pages, count,
+                positioned_stream &&
+                (BOAROS_MAX_CPUS == 1 || stream == KERNEL_OPEN_FILE_WIDE_STREAM_TRAINED));
         else
 #endif
 #endif
@@ -838,7 +848,12 @@ static enum kernel_files_status disk_read(
         kernel_open_file_speculative_read_allowed(description) && reader->initial_read_confidence<6)
         reader->initial_read_confidence+=2;
 #endif
-    kernel_open_file_read_progress(description,read_start,(size_t)total,cache_miss);
+#if defined(__loongarch__) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    if (positioned_stream)
+        kernel_open_file_positioned_read_progress(description,read_start,(size_t)total,cache_miss);
+    else
+#endif
+        kernel_open_file_read_progress(description,read_start,(size_t)total,cache_miss);
     if (chunks) KERNEL_FILES_NOTE(files,read_chunks,chunks);
     if (error) KERNEL_FILES_NOTE(files, read_failures, 1);
     KERNEL_FILES_NOTE(files, bytes_read, total);

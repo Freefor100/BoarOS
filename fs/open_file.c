@@ -107,7 +107,10 @@ int kernel_open_file_fallocate(struct kernel_open_file_description *file,
 }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-enum { READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4, READ_NARROW_STREAM = 8 };
+enum {
+    READ_TRACKED = 1, READ_FORWARD_SEEK = 2, READ_WIDE = 4, READ_NARROW_STREAM = 8,
+    READ_WIDE_TRAINED = 16,
+};
 
 enum kernel_page_cache_fault_window kernel_open_file_read_narrow_window(
     const struct kernel_open_file_description *file, uint64_t offset, uint64_t length)
@@ -151,8 +154,8 @@ static inline int follows_read_end(unsigned state,uint64_t end,uint64_t offset)
     return end==offset || ((state&READ_FORWARD_SEEK) && offset>end && offset-end<=16384U);
 }
 
-#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
-bool kernel_open_file_read_wide_window(const struct kernel_open_file_description *file,
+#if defined(__loongarch__)
+unsigned kernel_open_file_read_wide_window(const struct kernel_open_file_description *file,
     uint64_t offset, size_t length)
 {
     uint32_t advice = __atomic_load_n(&file->read_advice, __ATOMIC_RELAXED);
@@ -160,10 +163,13 @@ bool kernel_open_file_read_wide_window(const struct kernel_open_file_description
     if (advice & KERNEL_READ_SEQUENTIAL) minimum *= 2U;
     if ((advice & (KERNEL_READ_RANDOM | KERNEL_READ_NOREUSE)) ||
         length < minimum || (offset & BOAROS_PAGE_MASK))
-        return false;
+        return 0;
     unsigned state = __atomic_load_n(&file->read_sequential, __ATOMIC_RELAXED);
-    return (state & READ_WIDE) && !(state & READ_FORWARD_SEEK) &&
-        __atomic_load_n(&file->read_end, __ATOMIC_RELAXED) == offset;
+    if (!(state & READ_WIDE) || (state & READ_FORWARD_SEEK) ||
+        __atomic_load_n(&file->read_end, __ATOMIC_RELAXED) != offset)
+        return 0;
+    return state & READ_WIDE_TRAINED ?
+        KERNEL_OPEN_FILE_WIDE_STREAM_TRAINED : KERNEL_OPEN_FILE_WIDE_STREAM_START;
 }
 #endif
 
@@ -326,8 +332,13 @@ void kernel_open_file_read_begin(struct kernel_open_file_description *file, uint
     }
     if (cancel) kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),cancel);
 }
+#if defined(__loongarch__)
+static void read_progress(struct kernel_open_file_description *file,
+    uint64_t offset, size_t count, int cache_miss, bool positioned)
+#else
 void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     uint64_t offset,size_t count,int cache_miss)
+#endif
 {
     if (!count || !file || (!cache_miss && !__atomic_load_n(&file->read_sequential,__ATOMIC_RELAXED))) return;
     uint32_t policy=__atomic_load_n(&file->read_advice,__ATOMIC_RELAXED);
@@ -340,6 +351,27 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     const bool wide=count>=demand_window && !(policy&KERNEL_READ_NOREUSE);
     if (count>=demand_window && !wide) {reset_read_prediction(file);return;}
     if (offset>UINT64_MAX-count) __builtin_trap();
+#if defined(__loongarch__)
+    if (positioned && wide && !(offset & BOAROS_PAGE_MASK)) {
+        /* An aligned stream advances its own missing run. An old worker
+         * window from a different access pattern must not compete for it. */
+        uint64_t cancel;
+        {
+            KERNEL_RAW_SCOPE(prediction, &file->offset_lock.lock.metadata);
+            if (file->read_advice != policy) return;
+            cancel = file->readahead_cookie;
+            file->readahead_cookie = 0;
+            file->readahead_end = 0;
+            file->readahead_pages = 0;
+            unsigned training = (file->read_sequential & READ_WIDE) && file->read_end == offset ?
+                READ_WIDE_TRAINED : 0;
+            __atomic_store_n(&file->read_end, offset + count, __ATOMIC_RELAXED);
+            __atomic_store_n(&file->read_sequential, READ_TRACKED | READ_WIDE | training, __ATOMIC_RELAXED);
+        }
+        if (cancel) kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file), cancel);
+        return;
+    }
+#endif
     unsigned initial=BOAROS_PAGE_CACHE_READAHEAD_PAGES<16384U/BOAROS_PAGE_SIZE?
         BOAROS_PAGE_CACHE_READAHEAD_PAGES:16384U/BOAROS_PAGE_SIZE;
 #if BOAROS_USER_SMP
@@ -433,6 +465,20 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             kernel_page_cache_cancel_readahead(cache,published.cookie);
     }
 }
+#if defined(__loongarch__)
+void kernel_open_file_read_progress(struct kernel_open_file_description *file,
+    uint64_t offset, size_t count, int cache_miss)
+{
+    read_progress(file, offset, count, cache_miss, false);
+}
+
+void kernel_open_file_positioned_read_progress(struct kernel_open_file_description *file,
+    uint64_t offset, size_t count, int cache_miss)
+{
+    read_progress(file, offset, count, cache_miss, true);
+}
+#endif
+
 #endif
 
 static uint32_t next_socket_proc_identity = 1U;
