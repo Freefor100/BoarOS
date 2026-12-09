@@ -6448,7 +6448,7 @@ static bool copy_hot_append(struct kernel_page_cache *cache, struct kernel_vfs_n
 #endif
 #endif
 
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_USER_SMP
+#if defined(BOAROS_ARCH_AARCH64) && ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
 static void clear_private_page_tail(unsigned char *page, size_t length)
 {
     unsigned long dczid;
@@ -6579,7 +6579,7 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
         enum kernel_page_cache_status status;
         bool copied_direct;
         size_t skew = 0;
-#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+#if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
         bool small_append = count <= 1024U && !start && offset == old_size &&
             !source->direct && source->mm && source->user.count == 1 && !source->user.index;
 #endif
@@ -6587,7 +6587,7 @@ PrepareTarget:
         copied_direct = false;
         enum cache_page_fill fill = whole && offset == old_size
             ? CACHE_PAGE_FILL_APPEND : CACHE_PAGE_FILL_CONTENT;
-#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+#if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
         if (small_append) fill = CACHE_PAGE_FILL_SMALL_APPEND;
 #endif
         if (fill != CACHE_PAGE_FILL_CONTENT) {
@@ -6602,7 +6602,7 @@ PrepareTarget:
             return status==KERNEL_PAGE_CACHE_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EIO;
         }
         struct kernel_page_cache_write_borrow writer={0};
-#if defined(__riscv) || (defined(BOAROS_ARCH_AARCH64) && ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1)
+#if defined(__riscv) || (defined(BOAROS_ARCH_AARCH64) && ARCH_UACCESS_NATIVE)
         if (candidate && whole && offset == old_size) {
             uint64_t user;
             if (cached_user_batch(source, offset, count, &user)) {
@@ -6622,7 +6622,7 @@ PrepareTarget:
             }
         }
 #endif
-#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+#if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
         if (small_append) {
             uint64_t user = source->user.iov->base + source->user.offset;
             {
@@ -6764,7 +6764,7 @@ PrepareTarget:
                  * page with the ordinary source and destination borrows. */
                 candidate = NULL;
                 whole = 0;
-#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+#if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
                 small_append = false;
 #endif
                 goto PrepareTarget;

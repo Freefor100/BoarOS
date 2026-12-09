@@ -5635,7 +5635,7 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
     }
     if (node->file_seals&KERNEL_SEAL_WRITES) return -KERNEL_EPERM;
     size_t requested = size;
-#if ARCH_UACCESS_NATIVE && BOAROS_USER_SMP
+#if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
     const struct kernel_vfs_backend *backend = node->instance->ops;
     if (source->mm && source->user.count == 1 && !source->user.index && !source->direct &&
         (size <= 1024U || size == BOAROS_PAGE_SIZE) && offset == node->size &&
