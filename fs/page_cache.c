@@ -4480,7 +4480,35 @@ struct cache_read_batch_request {
 #if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
     bool empty_index;
 #endif
+#if BOAROS_USER_SMP && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    uint8_t context_back, context_count;
+#endif
 };
+
+#if BOAROS_USER_SMP && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+/* A small group with several resident pages gives evidence of reuse near
+ * the miss. Fill only its contiguous missing run around the demand. */
+static void read_context_window(struct cache_read_batch_request *request)
+{
+    enum { context_pages = 8, resident_threshold = 3 };
+    struct kernel_vfs_node *node=request->node;
+    uint64_t index=request->first;
+    uint64_t first=index & ~(uint64_t)(context_pages-1), last=first+context_pages;
+    uint64_t start=first,end=last;
+    unsigned resident=0;
+    for (struct kernel_page_cache_entry *entry=index_at_or_after(node,first);
+         entry && entry->page_index<last;
+         entry=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry)) {
+        if (read_entry_ready(entry)) resident++;
+        if (entry->page_index < index) start=entry->page_index+1;
+        else if (entry->page_index < end) end=entry->page_index;
+    }
+    if (resident>=resident_threshold && end>index) {
+        request->context_back=index-start;
+        request->context_count=end-start;
+    }
+}
+#endif
 
 #if BOAROS_MAX_CPUS == 1
 struct ready_read_copy {
@@ -4824,6 +4852,11 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
                     if (request->read_window)
                         request->empty_index=RB_EMPTY(&node->cache_pages);
 #endif
+#if BOAROS_USER_SMP && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+                    if (request->read_window==KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD &&
+                        !request->empty_index)
+                        read_context_window(request);
+#endif
                 }
                 pending=1;
                 if (remote<0) remote=remote_cache_client();
@@ -4909,6 +4942,18 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
     struct kernel_page_cache_read_page *demand=request->pages;
     uint64_t demand_first=request->first, window_first=demand_first;
     bool empty_window=false;
+#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+    if (demand_count > 1 && request->read_window == KERNEL_PAGE_CACHE_READ_STREAM_AHEAD &&
+        request->all_missing && node->detached_read) {
+        /* With one CPU the reader can outpace its queued readahead worker.
+         * Fill the next consecutive miss before reverting to the small batch. */
+        struct readahead_job job = {.node = node, .memory_owner = kernel_memory_owner_acquire()};
+        unsigned loaded = readahead_stream_load(cache, &job, demand_first,
+            KERNEL_PAGE_CACHE_STREAM_BASE_PAGES / 2U, true);
+        if (job.memory_owner) kernel_cgroup_put(job.memory_owner);
+        if (loaded) request->all_missing = false;
+    }
+#endif
     if (demand_count==1 && request->read_window && !request->no_reuse && request->all_missing) {
         if (request->read_window==KERNEL_PAGE_CACHE_READ_STREAM_AHEAD &&
             (node->instance->ops->read_execution!=KERNEL_VFS_EXECUTION_CPU0 || !remote_cache_client())) {
@@ -4931,6 +4976,15 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
         } else if (request->read_window==KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD) {
             maximum=KERNEL_PAGE_CACHE_INITIAL_READ_MAX;
         }
+#if BOAROS_USER_SMP
+        if (request->read_window==KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD) {
+            if (maximum>request->context_count) maximum=request->context_count;
+            if (maximum) {
+                unsigned back=request->context_back;
+                window_first-=back<maximum?back:maximum-1U;
+            }
+        }
+#endif
 #if BOAROS_MAX_CPUS == 1
         CACHE_READ_SCOPE(check,cache,true);
 #endif
@@ -4953,6 +5007,9 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
             window=remaining<maximum?(size_t)remaining:maximum;
 #if BOAROS_MAX_CPUS > 1
             empty_window=request->empty_index;
+#if BOAROS_USER_SMP
+            empty_window |= request->read_window==KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD;
+#endif
 #else
             empty_window=RB_EMPTY(&node->cache_pages);
 #endif
@@ -5120,6 +5177,14 @@ enum kernel_page_cache_status kernel_page_cache_get_batch(
 { return get_batch(cache,file,first,pages,count,no_reuse,0,false); }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+enum kernel_page_cache_status kernel_page_cache_get_stream_batch(
+    struct kernel_page_cache *cache, const struct kernel_vfs_file *file, uint64_t first,
+    struct kernel_page_cache_read_page *pages, size_t count)
+{
+    return get_batch(cache, file, first, pages, count, 0, KERNEL_PAGE_CACHE_READ_STREAM_AHEAD, false);
+}
+#endif
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *cache,const struct kernel_vfs_file *file,uint64_t first,
     struct kernel_page_cache_read_page *page,enum kernel_page_cache_fault_window window)
@@ -5613,6 +5678,19 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
         }
         count = pinned - extra;
     }
+#elif defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+    bool bounded_copy = !skew && count <= KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES;
+    unsigned pinned = 0;
+    if (!bounded_copy) {
+        memset(pins, 0, (count + extra) * sizeof(*pins));
+        pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, count + extra, pins);
+        if (pinned <= extra) {
+            kernel_mm_unpin_user_read_batch(pins, pinned);
+            kernel_task_io_buffer_release(&scratch);
+            return 0;
+        }
+        count = pinned - extra;
+    }
 #elif (!defined(__riscv) && !defined(__loongarch__)) || BOAROS_MAX_CPUS > 1
     memset(pins, 0, (count + extra) * sizeof(*pins));
     unsigned pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, count + extra, pins);
@@ -5709,10 +5787,24 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
             kernel_mm_unpin_user_read_batch(pins, pinned);
         }
 #else
-        complete = used;
-        for (unsigned i = 0; i < complete; i++)
-            copy_cached_user_page(source, writers[i].entry->data, pins + i, skew);
-        kernel_mm_unpin_user_read_batch(pins, pinned);
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+        if (bounded_copy) {
+            void *target[KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES];
+            for (unsigned i = 0; i < used; i++) target[i] = writers[i].entry->data;
+            if (used && kernel_mm_copy_from_ready_user_run(source->mm, address, target, used)) {
+                complete = used;
+                source->data = NULL;
+                source->user.offset += (uint64_t)used * BOAROS_PAGE_SIZE;
+                source->chunks += used;
+            }
+        } else
+#endif
+        {
+            complete = used;
+            for (unsigned i = 0; i < complete; i++)
+                copy_cached_user_page(source, writers[i].entry->data, pins + i, skew);
+            kernel_mm_unpin_user_read_batch(pins, pinned);
+        }
 #endif
         if (used) {
             bool finished_indexed = false;

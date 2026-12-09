@@ -151,6 +151,22 @@ static inline int follows_read_end(unsigned state,uint64_t end,uint64_t offset)
     return end==offset || ((state&READ_FORWARD_SEEK) && offset>end && offset-end<=16384U);
 }
 
+#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+bool kernel_open_file_read_wide_window(const struct kernel_open_file_description *file,
+    uint64_t offset, size_t length)
+{
+    uint32_t advice = __atomic_load_n(&file->read_advice, __ATOMIC_RELAXED);
+    size_t minimum = BOAROS_PAGE_CACHE_READAHEAD_PAGES * BOAROS_PAGE_SIZE;
+    if (advice & KERNEL_READ_SEQUENTIAL) minimum *= 2U;
+    if ((advice & (KERNEL_READ_RANDOM | KERNEL_READ_NOREUSE)) ||
+        length < minimum || (offset & BOAROS_PAGE_MASK))
+        return false;
+    unsigned state = __atomic_load_n(&file->read_sequential, __ATOMIC_RELAXED);
+    return (state & READ_WIDE) && !(state & READ_FORWARD_SEEK) &&
+        __atomic_load_n(&file->read_end, __ATOMIC_RELAXED) == offset;
+}
+#endif
+
 #if BOAROS_PAGE_SIZE > 4096
 int kernel_open_file_read_forward_window(const struct kernel_open_file_description *file,uint64_t offset)
 {

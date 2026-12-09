@@ -186,6 +186,7 @@ enum kernel_page_cache_fault_window {
     KERNEL_PAGE_CACHE_READ_INITIAL_TRAINED_AHEAD,
     KERNEL_PAGE_CACHE_READ_STREAM_AHEAD,
     KERNEL_PAGE_CACHE_READ_QUEUED_AHEAD,
+    KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD,
 };
 enum kernel_page_cache_status kernel_page_cache_get_for_fault(
     struct kernel_page_cache *,const struct kernel_vfs_file *,uint64_t,
@@ -207,6 +208,12 @@ struct kernel_page_cache_read_page {
 enum kernel_page_cache_status kernel_page_cache_get_batch(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, int no_reuse);
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+/* A confirmed stream may fill forward from a miss, returning only demanded pages. */
+enum kernel_page_cache_status kernel_page_cache_get_stream_batch(
+    struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t first,
+    struct kernel_page_cache_read_page *pages, size_t count);
+#endif
 #if BOAROS_MAX_CPUS == 1
 #if defined(__riscv)
 /* Fit one ordinary file-read batch, including callers using more than 64 KiB. */

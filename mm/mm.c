@@ -3549,9 +3549,56 @@ static void copy_ready_page_borrows(const struct kernel_mm_user_pin *pins,
 }
 
 #if defined(__loongarch__)
+static bool copy_ready_cache_pages_bounded(const struct kernel_mm *mm, uint64_t address,
+    const void *const *source, void *const *target, unsigned count)
+{
+    enum { limit = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES };
+    struct kernel_mm_record *record;
+    if (!count || count > limit || (address & BOAROS_PAGE_MASK) ||
+        mm->state != KERNEL_MM_LIVE || resolve_record(mm, &record))
+        return false;
+
+    bool to_user = source != NULL;
+    uint64_t physical[limit];
+    void *user_pages[limit];
+    {
+        /* The read side of metadata keeps the resident PTEs and their
+         * owners stable throughout this bounded, non-blocking copy. */
+        KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
+        unsigned access = to_user ? ARCH_MMU_WRITE : ARCH_MMU_READ;
+        if (pin_admission_closed(record) || record->has_secret_mappings ||
+            (to_user && record->alias_resident_count) ||
+            la_mmu_accessible_base_pages(&record->space, address, count, access, physical) != count)
+            return false;
+        for (unsigned i = 0; i < count; i++)
+            if (!mm_map_owned_fast(mm->allocator, physical[i], &user_pages[i])) return false;
+
+        COST_SCOPE(copy, UACCESS_COPY_TICKS);
+        for (unsigned i = 0; i < count; i++) {
+            void *output = to_user ? user_pages[i] : target[i];
+            const void *input = to_user ? source[i] : user_pages[i];
+            if (output != input) memcpy(output, input, BOAROS_PAGE_SIZE);
+        }
+    }
+    if (to_user) COST_ADD(COPY_TO_USER, count * BOAROS_PAGE_SIZE);
+    else {
+        COST_ADD(COPY_FROM_USER, count * BOAROS_PAGE_SIZE);
+        COST_IO_ADD(3, count * BOAROS_PAGE_SIZE);
+    }
+    COST_ADD(UACCESS_COPY_BYTES, count * BOAROS_PAGE_SIZE);
+    return true;
+}
+
+bool kernel_mm_copy_from_ready_user_run(const struct kernel_mm *mm, uint64_t address,
+    void *const *target, unsigned count)
+{
+    return copy_ready_cache_pages_bounded(mm, address, NULL, target, count);
+}
+
 bool kernel_mm_copy_to_ready_user_run(struct kernel_mm *mm, uint64_t address,
     const void *const *source, unsigned count)
 {
+    if (copy_ready_cache_pages_bounded(mm, address, source, NULL, count)) return true;
     struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
     unsigned ready = try_pin_user_batch(mm, address, count, pins, KERNEL_MM_WRITE);
     if (ready == count) copy_ready_page_borrows(pins, source, count);
