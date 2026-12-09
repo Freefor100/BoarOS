@@ -2496,7 +2496,9 @@ static void demand_operation_cases(struct kernel_page_cache *cache, struct kerne
             } else count_demand_read(&read);
             assert(source_batches == !warm && source_reads == (warm ? 0 : count));
             assert(!read.counts.physical_acquires && !read.counts.physical_releases);
-            assert(!read.counts.descriptor_allocations);
+            /* The first cold multi-page read on the remote CPU may fill
+             * that CPU's idle workspace. Later reads must reuse it. */
+            assert(read.counts.descriptor_allocations <= (remote && !warm && test==1));
 #ifndef CACHE_MM_CASES
             if(read.counts.cache_allocations!=(warm ? 0 : count))fprintf(stderr,
                 "cache allocation mismatch: remote=%u warm=%u count=%u actual=%llu\n",remote,warm,count,
@@ -2806,8 +2808,8 @@ static void demand_overlap(struct kernel_page_cache *cache, struct kernel_vfs_fi
     wait_progress(&read_entered, 1);
     assert(source_reads == 3 && source_batches == 1);
     unsigned parked = mm_test_parked(0);
-    /* 第二个CPU0现场模拟首个生产者I/O睡眠后的任务调度；它必须先发布
-     * 自有缺页，不能先等待重叠loading而堵住自己的订阅者。 */
+    /* CPU0 retains its own workspace while the producer on CPU1 has a
+     * request in flight. It must publish its own misses before waiting. */
     assert(!pthread_create(&other, 0, read_demand_batch, &overlap));
     wait_progress(&source_batch_completed, 1);
     while (mm_test_parked(0) == parked) sched_yield();
@@ -2820,7 +2822,7 @@ static void demand_overlap(struct kernel_page_cache *cache, struct kernel_vfs_fi
     assert(!pthread_join(producer, 0) && !pthread_join(other, 0));
     assert(!first.status && !overlap.status && source_reads == 6 && source_batches == 2 &&
         source_batch_sizes[0] == 3 && source_batch_sizes[1] == 3);
-    assert(overlap.heap_allocations==1);
+    assert(!overlap.heap_allocations);
     for (unsigned i = 0; i < 4; i++) demand_contents(&first.pages[i], 0x30 + i, BOAROS_PAGE_SIZE);
     for (unsigned i = 0; i < 6; i++) demand_contents(&overlap.pages[i], 0x32 + i, BOAROS_PAGE_SIZE);
     assert(first.pages[1].physical_address == hot[0] && overlap.pages[4].physical_address == hot[1] &&
@@ -2845,16 +2847,16 @@ static void demand_workspace_oom(struct kernel_page_cache *cache,struct kernel_v
     pthread_t producer;
     assert(!pthread_create(&producer,NULL,read_demand_batch,&first));
     wait_progress(&read_entered,1);
-    /* 首批仍在后端持有控制区；并发批次分配失败只影响自己的冷页，
-     * 已取得的热页引用保留，不能等首批归还而阻塞独立I/O。 */
-    struct demand_read failed={.cpu=0,.first=4,.count=3,.fail_workspace=1};
+    /* Actors 1 and 2 share CPU1. The first retains its workspace in the
+     * backend, so the second exercises transient workspace allocation. */
+    struct demand_read failed={.cpu=2,.first=4,.count=3,.fail_workspace=1};
     read_demand_batch(&failed);
     assert(failed.status==KERNEL_PAGE_CACHE_STATUS_NO_MEMORY && failed.heap_allocations==1 &&
         source_reads==2 && source_batches==1 && !__atomic_load_n(&first.done,__ATOMIC_ACQUIRE));
     demand_contents(&failed.pages[0],0x34,BOAROS_PAGE_SIZE);
     for(unsigned i=1;i<3;i++) assert(failed.pages[i].status==KERNEL_PAGE_CACHE_STATUS_NO_MEMORY &&
         !failed.pages[i].physical_address && !failed.pages[i].valid_bytes);
-    struct demand_read retry={.cpu=0,.first=4,.count=3};
+    struct demand_read retry={.cpu=2,.first=4,.count=3};
     read_demand_batch(&retry);
     assert(!retry.status && retry.heap_allocations==1 && source_reads==4 && source_batches==2 &&
         !__atomic_load_n(&first.done,__ATOMIC_ACQUIRE) &&
@@ -2865,6 +2867,7 @@ static void demand_workspace_oom(struct kernel_page_cache *cache,struct kernel_v
     for(unsigned i=0;i<2;i++) demand_contents(&first.pages[i],0x30+i,BOAROS_PAGE_SIZE);
     demand_release(&retry);demand_release(&failed);demand_release(&first);
     assert(!physical_page_release(cache->allocator,hot));
+    cache_test_attach(0);
     demand_idle(cache,0);
     assert(!kernel_page_cache_invalidate_node(cache,kernel_vfs_file_node(file)));
     kernel_heap_get_statistics(cache->heap,&after);

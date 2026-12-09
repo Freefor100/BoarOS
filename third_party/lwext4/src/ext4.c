@@ -6389,6 +6389,7 @@ Unlock:
 #define EXT4_SCALAR_READ(capacity) \
 static __attribute__((noinline)) int ext4_fpread_scalar##capacity(const ext4_file *file, \
     struct file_read_span *span, uint64_t size_limit, unsigned flags, \
+    struct ext4_read_extent_cache *cache, uint64_t epoch, \
     const struct ext4_open_inode_snapshot *snapshot) \
 { \
     size_t limit; \
@@ -6397,7 +6398,7 @@ static __attribute__((noinline)) int ext4_fpread_scalar##capacity(const ext4_fil
     unsigned owners[capacity]; \
     int mapping_error; \
     const struct ext4_file_read_plan plan = { \
-        &limit, fragments, reads, owners, &mapping_error, capacity, NULL, NULL, 0, snapshot \
+        &limit, fragments, reads, owners, &mapping_error, capacity, NULL, cache, epoch, snapshot \
     }; \
     return ext4_fpread_planned(file, span, 1, &plan, size_limit, flags); \
 }
@@ -6465,10 +6466,10 @@ static int ext4_fpread_batch_plan(const ext4_file *file, struct file_read_span *
     uint64_t blocks = spans[0].size / bs;
     if (blocks < 8)
         blocks += (spans[0].offset % bs + spans[0].size % bs + bs - 1) / bs;
-    if (blocks <= 1) return ext4_fpread_scalar1(file, spans, size_limit, flags, snapshot);
-    if (blocks <= 2) return ext4_fpread_scalar2(file, spans, size_limit, flags, snapshot);
-    if (blocks <= 4) return ext4_fpread_scalar4(file, spans, size_limit, flags, snapshot);
-    return ext4_fpread_scalar8(file, spans, size_limit, flags, snapshot);
+    if (blocks <= 1) return ext4_fpread_scalar1(file, spans, size_limit, flags, cache, epoch, snapshot);
+    if (blocks <= 2) return ext4_fpread_scalar2(file, spans, size_limit, flags, cache, epoch, snapshot);
+    if (blocks <= 4) return ext4_fpread_scalar4(file, spans, size_limit, flags, cache, epoch, snapshot);
+    return ext4_fpread_scalar8(file, spans, size_limit, flags, cache, epoch, snapshot);
 }
 
 int ext4_fpread_cached_batch(const ext4_file *file, struct file_read_span *spans, unsigned count,

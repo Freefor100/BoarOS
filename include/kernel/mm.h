@@ -193,6 +193,10 @@ bool kernel_mm_copy_to_ready_user_iov_pages_exact(struct kernel_mm *,
 /* Copy the entire aligned run, or leave the destination untouched. */
 bool kernel_mm_copy_to_ready_user_run(struct kernel_mm *, uint64_t address,
     const void *const *, unsigned count);
+#define KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES 4U
+/* A short run of resident user pages can be copied without taking pins. */
+bool kernel_mm_copy_from_ready_user_run(const struct kernel_mm *, uint64_t address,
+    void *const *target, unsigned count);
 #endif
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 /* Resident writable base pages, excluding shared file-write aliases. */

@@ -709,11 +709,24 @@ static enum kernel_files_status disk_read(
         forward_ahead |= advance && count==1 && backing==&description->file &&
             kernel_open_file_read_forward_window(description,position);
 #endif
+#if BOAROS_USER_SMP
+        if (count==1 && !advance && !narrow_window && !forward_ahead && !initial &&
+            remaining>=BOAROS_PAGE_SIZE/4U && backing==&description->file && !no_reuse &&
+            kernel_open_file_speculative_read_allowed(description))
+            narrow_window=KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD;
+#endif
         if (count==1 && (narrow_window || forward_ahead || initial))
             loaded=kernel_page_cache_get_forward_page(cache,backing,
                 position>>BOAROS_PAGE_SHIFT,pages,narrow_window ? narrow_window :
                 initial ? initial : KERNEL_PAGE_CACHE_FAULT_READ_AHEAD);
         else
+#if defined(__loongarch__) && BOAROS_MAX_CPUS == 1
+        if (count > 1 && backing == &description->file &&
+            kernel_open_file_read_wide_window(description, position, remaining))
+            loaded = kernel_page_cache_get_stream_batch(cache, backing,
+                position >> BOAROS_PAGE_SHIFT, pages, count);
+        else
+#endif
 #endif
         loaded = kernel_page_cache_get_batch(
             cache, backing,
