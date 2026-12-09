@@ -340,6 +340,86 @@ static struct {
     char name[64];
 } recent_stat_prefix;
 
+/* Short negative name cache for owns_dentry_names parallel directories.
+ * Protected by kernel_vfs_state_lock; validated by parent->namespace_seq. */
+#define VFS_NEGATIVE_BUCKETS 16U
+#define VFS_NEGATIVE_WAYS 2U
+#define VFS_NEGATIVE_NAME_MAX 47U
+struct vfs_negative_entry {
+    struct kernel_vfs_dentry *parent;
+    uint32_t dir_seq;
+    uint32_t name_hash;
+    uint8_t length;
+    char name[VFS_NEGATIVE_NAME_MAX];
+};
+static struct {
+    struct vfs_negative_entry slots[VFS_NEGATIVE_BUCKETS][VFS_NEGATIVE_WAYS];
+    uint8_t next_way[VFS_NEGATIVE_BUCKETS];
+    uint32_t active;
+} vfs_negative_cache;
+
+static inline unsigned vfs_negative_bucket(const struct kernel_vfs_dentry *parent, uint32_t hash)
+{
+    uintptr_t p = (uintptr_t)parent;
+    return (unsigned)(((p >> 6U) ^ (p >> 14U) ^ hash) & (VFS_NEGATIVE_BUCKETS - 1U));
+}
+
+static void vfs_negative_scrub_parent_locked(const struct kernel_vfs_dentry *parent)
+{
+    if (!vfs_negative_cache.active) return;
+    for (unsigned b = 0; b < VFS_NEGATIVE_BUCKETS; b++) {
+        for (unsigned w = 0; w < VFS_NEGATIVE_WAYS; w++) {
+            if (vfs_negative_cache.slots[b][w].parent == parent) {
+                vfs_negative_cache.slots[b][w].parent = NULL;
+                vfs_negative_cache.active--;
+            }
+        }
+    }
+}
+
+static bool vfs_negative_lookup_locked(const struct kernel_vfs_dentry *parent, uint32_t dir_seq,
+    const char *name, size_t length, uint32_t hash)
+{
+    if (!vfs_negative_cache.active || !length || length > VFS_NEGATIVE_NAME_MAX) return false;
+    unsigned b = vfs_negative_bucket(parent, hash);
+    for (unsigned w = 0; w < VFS_NEGATIVE_WAYS; w++) {
+        const struct vfs_negative_entry *e = &vfs_negative_cache.slots[b][w];
+        if (e->parent == parent && e->dir_seq == dir_seq && e->name_hash == hash &&
+            e->length == length && !memcmp(e->name, name, length))
+            return true;
+    }
+    return false;
+}
+
+static void vfs_negative_insert(struct kernel_vfs_dentry *parent, uint32_t dir_seq,
+    const char *name, size_t length)
+{
+    if (!length || length > VFS_NEGATIVE_NAME_MAX) return;
+    uint32_t hash = 2166136261U;
+    for (size_t i = 0; i < length; i++) hash = (hash ^ (unsigned char)name[i]) * 16777619U;
+    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+    struct kernel_vfs_node *dir = parent->file.private_data;
+    if (parent->detached || dir->unlinked || !parent->index_height) return;
+    unsigned b = vfs_negative_bucket(parent, hash);
+    for (unsigned w = 0; w < VFS_NEGATIVE_WAYS; w++) {
+        struct vfs_negative_entry *e = &vfs_negative_cache.slots[b][w];
+        if (e->parent == parent && e->name_hash == hash &&
+            e->length == length && !memcmp(e->name, name, length)) {
+            e->dir_seq = dir_seq;
+            return;
+        }
+    }
+    unsigned way = vfs_negative_cache.next_way[b] & (VFS_NEGATIVE_WAYS - 1U);
+    vfs_negative_cache.next_way[b] = (uint8_t)(way + 1U);
+    struct vfs_negative_entry *slot = &vfs_negative_cache.slots[b][way];
+    if (!slot->parent) vfs_negative_cache.active++;
+    slot->parent = parent;
+    slot->dir_seq = dir_seq;
+    slot->name_hash = hash;
+    slot->length = (uint8_t)length;
+    memcpy(slot->name, name, length);
+}
+
 #define VFS_MUTATION_SCOPE(name, mount) KERNEL_LOCK_SCOPE(name); kernel_vfs_mutation_lock(mount,&name)
 #define VFS_FILE_MUTATION_SCOPE(name, file) KERNEL_LOCK_SCOPE(name); \
     if (!(file)->write_lease) kernel_vfs_mutation_lock((file)->mount,&name)
@@ -589,7 +669,7 @@ static int capability_header(const void *value, size_t size, uint32_t *magic)
     uint32_t revision=size==20 ? 0x02000000U : 0x03000000U;
     return (*magic & ~1U)==revision ? 0 : -KERNEL_EINVAL;
 }
-static void namespace_node_lock(struct kernel_vfs_node *,struct kernel_lock_guard *,int);
+static void namespace_node_lock(struct kernel_vfs_node *,struct kernel_vfs_namespace_guard *,int);
 static void notify_file_at(const struct kernel_vfs_file *,const struct kernel_vfs_path *,uint32_t);
 static int set_file_times(struct kernel_vfs_file *,struct kernel_vfs_path *,
     const struct kernel_vfs_timespec [2]);
@@ -625,7 +705,7 @@ static int file_xattr(struct kernel_vfs_file *file,struct kernel_vfs_path *path,
     if (write) kernel_vfs_file_write_lock(file,&operation);
     KERNEL_LOCK_SCOPE(mutation);
     if (write && !file->write_lease) kernel_vfs_mutation_lock(file->mount,&mutation);
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     if (acl && write) namespace_node_lock(node,&namespace_guard,1);
     KERNEL_LOCK_SCOPE(inode);
     kernel_vfs_node_lock(node,&inode,write);
@@ -682,7 +762,7 @@ static int file_xattr(struct kernel_vfs_file *file,struct kernel_vfs_path *path,
     if (!result && write) {
         notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
         kernel_lock_scope_release(&inode);
-        kernel_lock_scope_release(&namespace_guard);
+        kernel_vfs_namespace_guard_release(&namespace_guard);
         result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
     }
     return result;
@@ -764,7 +844,7 @@ static void statx_mount_info(struct kernel_vfs_mount *mount,
 
 static inline void clear_mount_expiry(struct kernel_vfs_mount *mount)
 {
-    if (__atomic_load_n(&mount->expiry_mark,__ATOMIC_RELAXED))
+    if (*(const volatile uint32_t *)&mount->expiry_mark)
         __atomic_store_n(&mount->expiry_mark,0U,__ATOMIC_RELAXED);
 }
 
@@ -774,7 +854,8 @@ struct vfs_path_walk {
     struct kernel_vfs_mount *mount_owner;
     struct kernel_vfs_dentry *directory_owner;
     struct kernel_vfs_path *component,*terminal,*local_directory;
-    struct kernel_lock_guard guard, mutation;
+    struct kernel_vfs_namespace_guard guard;
+    struct kernel_lock_guard mutation;
     struct kernel_service_scope service;
     struct kernel_vfs_node *directory;
     struct kernel_vfs_path **pathless_link;
@@ -790,7 +871,7 @@ struct vfs_path_walk {
 };
 static void path_walk_release(struct vfs_path_walk *walk)
 {
-    kernel_lock_scope_release(&walk->guard);
+    kernel_vfs_namespace_guard_release(&walk->guard);
     kernel_lock_scope_release(&walk->mutation);
     if (walk->directory_owner) dentry_release(&walk->directory_owner);
     walk->local_directory=NULL;
@@ -806,7 +887,7 @@ static int readlink_walk_inode(struct vfs_path_walk *walk, struct kernel_vfs_mou
 {
     struct kernel_vfs_instance *instance = mount->private_data;
     const struct vfs_walk_readlink *link = walk->readlink;
-    kernel_lock_scope_release(&walk->guard);
+    kernel_vfs_namespace_guard_release(&walk->guard);
     kernel_lock_scope_release(&walk->mutation);
     int result = instance->ops->readlink_inode(instance, inode, link->buffer, link->size, link->count);
     if (!result) clear_mount_expiry(mount);
@@ -817,29 +898,43 @@ static int sync_directory_change(struct vfs_path_walk *walk, struct kernel_vfs_m
     if (!(kernel_vfs_super_sync_flags(mount->private_data) & VFS_MS_SYNC_FLAGS)) return 0;
     /* The name is visible. Keep the reconfiguration owner, but release the
      * directory lock before waiting for the backend's durable target. */
-    kernel_lock_scope_release(&walk->guard);
+    kernel_vfs_namespace_guard_release(&walk->guard);
     return sync_changed_metadata(mount,VFS_MS_SYNC_FLAGS);
 }
 static int namespace_is_parallel(const struct kernel_vfs_instance *instance)
 { return __atomic_load_n(&instance->namespace_parallel,__ATOMIC_ACQUIRE); }
 static void namespace_node_lock(struct kernel_vfs_node *node,
-    struct kernel_lock_guard *guard, int write)
+    struct kernel_vfs_namespace_guard *guard, int write)
 {
-    if (!namespace_is_parallel(node->instance)) {
+    struct kernel_vfs_instance *instance = node->instance;
+    if (!namespace_is_parallel(instance)) {
         kernel_vfs_namespace_lock(node->mount, guard);
+        /* A writer may borrow an enclosing instance lock held for topology.
+         * Only the scope that makes the sequence odd publishes completion. */
+        if (write && instance->ops->access_cached && !(instance->namespace_seq & 1U)) {
+            guard->seq = &instance->namespace_seq;
+            vfs_seq_write_begin(guard->seq);
+        }
         return;
     }
     if (kernel_lock_held(&node->namespace_lock, write)) return;
-    if (write) kernel_rwlock_write(&node->namespace_lock, guard);
-    else kernel_rwlock_read(&node->namespace_lock, guard);
+    if (write) {
+        kernel_rwlock_write(&node->namespace_lock, &guard->lock);
+        if (guard->lock.lock && instance->ops->access_cached) {
+            guard->seq = &node->namespace_seq;
+            vfs_seq_write_begin(guard->seq);
+        }
+    } else {
+        kernel_rwlock_read(&node->namespace_lock, &guard->lock);
+    }
 }
 struct namespace_guards {
-    struct kernel_lock_guard guard[4];
+    struct kernel_vfs_namespace_guard guard[4];
     unsigned count;
 };
 static void namespace_guards_release(struct namespace_guards *guards)
 {
-    while (guards->count) kernel_lock_scope_release(&guards->guard[--guards->count]);
+    while (guards->count) kernel_vfs_namespace_guard_release(&guards->guard[--guards->count]);
 }
 static int namespace_nodes_lock(struct namespace_guards *guards,
     struct kernel_vfs_node **nodes, unsigned count)
@@ -860,7 +955,7 @@ static int namespace_nodes_lock(struct namespace_guards *guards,
     for (unsigned i=0;i<count;i++) {
         if (i && nodes[i]==nodes[i-1]) continue;
         namespace_node_lock(nodes[i],&guards->guard[guards->count],1);
-        if (guards->guard[guards->count].lock) guards->count++;
+        if (guards->guard[guards->count].lock.lock) guards->count++;
     }
     return 0;
 }
@@ -882,7 +977,7 @@ static __attribute__((noinline)) int path_walk_change_mode(struct vfs_path_walk 
     struct kernel_vfs_node *node=path->file.private_data;
     int keep_mount=walk->mount==mount && parallel && !write && !walk->mutation.lock;
     if (keep_mount) {
-        kernel_lock_scope_release(&walk->guard);
+        kernel_vfs_namespace_guard_release(&walk->guard);
         if (walk->directory_owner) dentry_release(&walk->directory_owner);
         walk->local_directory=NULL;
     } else path_walk_release(walk);
@@ -922,7 +1017,7 @@ static inline int path_walk_select_mode(struct vfs_path_walk *walk,
     int parallel=namespace_is_parallel(instance);
     if (walk->mount==mount && (!write || walk->mutation.lock ||
         kernel_lock_held(&instance->reconfiguration,0)) && (!parallel ||
-        (walk->directory==path->file.private_data && (!write || walk->guard.write))))
+        (walk->directory==path->file.private_data && (!write || walk->guard.lock.write))))
         return 0;
     return path_walk_change_mode(walk,path,write,use_local_directory,parallel);
 }
@@ -1670,7 +1765,7 @@ static int mount_attach_one(struct kernel_vfs_mount *mount,
         ((covered->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)) {
         (void)kernel_vfs_path_release(&new_root);return -KERNEL_ENOTDIR;
     }
-    KERNEL_LOCK_SCOPE(covered_guard);
+    VFS_NAMESPACE_SCOPE(covered_guard);
     kernel_vfs_namespace_lock(parent, &covered_guard);
     struct kernel_vfs_path *container __attribute__((cleanup(release_path_pin)))=NULL;
     result=kernel_vfs_path_parent_pin(covered,&container);
@@ -1679,7 +1774,7 @@ static int mount_attach_one(struct kernel_vfs_mount *mount,
         if (kernel_vfs_path_acquire(covered)) __builtin_trap();
         container=covered;
     }
-    KERNEL_LOCK_SCOPE(directory_guard);
+    VFS_NAMESPACE_SCOPE(directory_guard);
     namespace_node_lock(container->file.private_data,&directory_guard,1);
     kernel_task_lock_acquire(&kernel_vfs_state_lock, &irq);
     if (covered->dentry->detached ||
@@ -1687,8 +1782,8 @@ static int mount_attach_one(struct kernel_vfs_mount *mount,
         covered->mounted_here || covered->dentry->mountpoints==UINT32_MAX || parent->child_mounts == UINT32_MAX ||
         kernel_vfs_path_acquire(covered)) {
         kernel_task_lock_release(&irq);
-        kernel_lock_scope_release(&directory_guard);
-        kernel_lock_scope_release(&covered_guard);
+        kernel_vfs_namespace_guard_release(&directory_guard);
+        kernel_vfs_namespace_guard_release(&covered_guard);
         (void)kernel_vfs_path_release(&new_root);
         return -KERNEL_EBUSY;
     }
@@ -1709,7 +1804,7 @@ int kernel_vfs_mount_prepare_detach(struct kernel_vfs_mount *mount,const struct 
     KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
     if (!mount || !mount->private_data || !mount->root_path || !mount->covered_path || !mount->parent) return -KERNEL_EINVAL;
     struct kernel_vfs_instance *instance=mount->private_data;
-    KERNEL_LOCK_SCOPE(namespace_guard);kernel_vfs_namespace_lock(mount,&namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);kernel_vfs_namespace_lock(mount,&namespace_guard);
     {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         if (mount->covered_path->mounted_here!=mount ||
@@ -1718,7 +1813,7 @@ int kernel_vfs_mount_prepare_detach(struct kernel_vfs_mount *mount,const struct 
         if (instance->mount_views!=1) return 0;
         instance->quiescing=1;
     }
-    kernel_lock_scope_release(&namespace_guard);
+    kernel_vfs_namespace_guard_release(&namespace_guard);
     /* 只有最后一个文件系统视图允许停止该实例的 worker 和介质 I/O。 */
     struct kernel_vfs_mount *backend=&instance->backend_mount;
     backend->root_path=mount->root_path;
@@ -1731,7 +1826,7 @@ static int unlink_mount_edge(struct kernel_vfs_mount *mount,int lazy,const struc
     struct kernel_vfs_path *root=mount->root_path,*covered=mount->covered_path;
     if (!root || !covered || !mount->parent) return -KERNEL_EINVAL;
     struct kernel_vfs_mount *parent=mount->parent;
-    KERNEL_LOCK_SCOPE(namespace_guard);kernel_vfs_namespace_lock(parent,&namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);kernel_vfs_namespace_lock(parent,&namespace_guard);
     {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         if (covered->mounted_here!=mount || !parent->child_mounts || mount->child_mounts || (!lazy && !mount_view_idle(mount,named)))
@@ -1739,7 +1834,7 @@ static int unlink_mount_edge(struct kernel_vfs_mount *mount,int lazy,const struc
         unpublish_mount_edge(mount);
         path_topology_changed();
     }
-    kernel_lock_scope_release(&namespace_guard);
+    kernel_vfs_namespace_guard_release(&namespace_guard);
     if (kernel_vfs_path_release(&root) || kernel_vfs_path_release(&covered)) __builtin_trap();
     return 0;
 }
@@ -2209,11 +2304,11 @@ static int mount_attach_propagated(struct kernel_vfs_mount *origin,struct kernel
     }
     if(error)goto done;
     {
-        KERNEL_LOCK_SCOPE(namespace_guard);kernel_vfs_namespace_lock(covered->file.mount,&namespace_guard);
+        VFS_NAMESPACE_SCOPE(namespace_guard);kernel_vfs_namespace_lock(covered->file.mount,&namespace_guard);
         struct kernel_vfs_path *container __attribute__((cleanup(release_path_pin)))=NULL;
         error=kernel_vfs_path_parent_pin(covered,&container);if(error)goto done;
         if(!container){if(kernel_vfs_path_acquire(covered))__builtin_trap();container=covered;}
-        KERNEL_LOCK_SCOPE(directory_guard);namespace_node_lock(container->file.private_data,&directory_guard,1);
+        VFS_NAMESPACE_SCOPE(directory_guard);namespace_node_lock(container->file.private_data,&directory_guard,1);
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         for(size_t i=0;i<targets.count;i++) {
             struct propagation_target *t=&targets.items[i];
@@ -2802,14 +2897,14 @@ int kernel_vfs_move_mount(struct kernel_vfs_path *source,struct kernel_vfs_path 
         if(ancestor==mount)return -KERNEL_ELOOP;
     if((!mount->parent && !mount->detached_tree) || (mount->parent && mount->parent->propagation_group))return -KERNEL_EINVAL;
     if(parent->propagation_group || (flags&0x200U))return mount_attach_propagated(mount,covered,1,!!(flags&0x200U));
-    KERNEL_LOCK_SCOPE(namespace_guard);kernel_vfs_namespace_lock(parent,&namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);kernel_vfs_namespace_lock(parent,&namespace_guard);
     struct kernel_vfs_path *container __attribute__((cleanup(release_path_pin)))=NULL;
     result=kernel_vfs_path_parent_pin(covered,&container);if (result) return result;
     if (!container) {
         if (kernel_vfs_path_acquire(covered)) __builtin_trap();
         container=covered;
     }
-    KERNEL_LOCK_SCOPE(directory_guard);
+    VFS_NAMESPACE_SCOPE(directory_guard);
     namespace_node_lock(container->file.private_data,&directory_guard,1);
     struct kernel_vfs_path *old_covered=NULL;
     {
@@ -2829,17 +2924,17 @@ int kernel_vfs_move_mount(struct kernel_vfs_path *source,struct kernel_vfs_path 
         publish_mount_edge(mount,covered,root);covered=NULL;mount->detached_tree=0;
         path_topology_changed();
     }
-    kernel_lock_scope_release(&directory_guard);
-    kernel_lock_scope_release(&namespace_guard);
+    kernel_vfs_namespace_guard_release(&directory_guard);
+    kernel_vfs_namespace_guard_release(&namespace_guard);
     if (old_covered && kernel_vfs_path_release(&old_covered)) __builtin_trap();
     return 0;
 }
 
-void kernel_vfs_namespace_lock(struct kernel_vfs_mount *mount, struct kernel_lock_guard *guard)
+void kernel_vfs_namespace_lock(struct kernel_vfs_mount *mount, struct kernel_vfs_namespace_guard *guard)
 {
     struct kernel_vfs_instance *adapter = mount->private_data;
     if (!kernel_lock_held(&adapter->namespace_lock.lock, 1))
-        kernel_mutex_lock(&adapter->namespace_lock, guard);
+        kernel_mutex_lock(&adapter->namespace_lock, &guard->lock);
 }
 
 static int dentry_acquire(struct kernel_vfs_dentry *);
@@ -3011,15 +3106,19 @@ static void dentry_cache_trim(struct kernel_vfs_instance *instance,size_t keep)
 }
 /* Tree writers hold VFS state and the parent's names lock. Either lock
  * suffices for lookup, and concurrent readers can update the weak hint. */
-static struct kernel_vfs_dentry *find_child_name(struct kernel_vfs_dentry *parent,
-    const char *name,size_t length)
+static struct kernel_vfs_dentry *find_child_name_hashed(struct kernel_vfs_dentry *parent,
+    const char *name,size_t length,uint32_t *hash_out)
 {
     struct kernel_vfs_dentry *path=parent->children;
-    if (!path) return NULL;
+    if (!path) {
+        if (hash_out) *hash_out=dentry_name_hash(name,length);
+        return NULL;
+    }
     struct kernel_vfs_dentry *hint=__atomic_load_n(&parent->lookup_hint,__ATOMIC_RELAXED);
     if (hint && !strncmp(name,hint->name,length) && !hint->name[length])
         return hint;
     uint32_t hash=dentry_name_hash(name,length);
+    if (hash_out) *hash_out=hash;
     while (path) {
         int order;
         if (hash != path->name_hash) order=hash < path->name_hash ? -1 : 1;
@@ -3034,6 +3133,12 @@ static struct kernel_vfs_dentry *find_child_name(struct kernel_vfs_dentry *paren
         path = order < 0 ? path->index_left : path->index_right;
     }
     return 0;
+}
+
+static struct kernel_vfs_dentry *find_child_name(struct kernel_vfs_dentry *parent,
+    const char *name,size_t length)
+{
+    return find_child_name_hashed(parent,name,length,NULL);
 }
 
 /* The state lock protects the tree and the returned weak entry. Wait-free
@@ -3074,8 +3179,10 @@ static void unindex_child(struct kernel_vfs_dentry *path)
     struct kernel_vfs_dentry *parent=path->parent;
     /* Directory retirement and either form of rename remove the old edge
      * here before a weak prefix can be used again. */
-    if ((path->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)
+    if ((path->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR) {
         recent_stat_prefix.directory=NULL;
+        vfs_negative_scrub_parent_locked(path);
+    }
     if (__atomic_load_n(&parent->lookup_hint,__ATOMIC_RELAXED)==path)
         __atomic_store_n(&parent->lookup_hint,NULL,__ATOMIC_RELAXED);
     parent->children=path_index_remove(parent->children,path);
@@ -3088,6 +3195,8 @@ static void unindex_path(struct kernel_vfs_instance *instance, struct kernel_vfs
         unindex_child(path);
     } else {
         if (instance->root_name!=path) __builtin_trap();
+        if ((path->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)
+            vfs_negative_scrub_parent_locked(path);
         instance->root_name=NULL;path->index_height=0;
     }
 }
@@ -3312,25 +3421,180 @@ static int finish_cached_child(struct kernel_vfs_mount *mount,
     return result;
 }
 
-/* VFS state pins the name index. On parallel mounts the directory writer
- * also excludes permission snapshots through its lock metadata. */
-static bool cached_directory_search(struct kernel_vfs_instance *instance,
+/* Fast POSIX search permission check for an active directory node.
+ * For the owner, POSIX ACLs never override S_IXUSR, so avoid an indirect
+ * backend call in the common owner-executable case. */
+static inline bool vfs_dir_search_ok(struct kernel_vfs_instance *instance,
+    struct kernel_vfs_node *node, const struct kernel_credentials *cred)
+{
+    if (__builtin_expect(*(const volatile uint8_t *)&node->unlinked, 0)) return false;
+    uint32_t mode = *(const volatile uint32_t *)&node->mode;
+    uint32_t uid = *(const volatile uint32_t *)&node->uid;
+    if (__builtin_expect(cred->fsuid == uid && (mode & 0100U), 1)) return true;
+    return instance->ops->access_cached(node, cred, KERNEL_VFS_MAY_EXEC);
+}
+
+/* VFS state pins the name index. On parallel mounts the directory writer's
+ * sequence counter excludes concurrent permission/namespace mutations lock-free. */
+static inline bool cached_directory_search(struct kernel_vfs_instance *instance,
     struct kernel_vfs_dentry *directory,const struct kernel_credentials *cred,
-    bool parallel,struct kernel_raw_guard *permission)
+    bool parallel,uint32_t *seq_out)
 {
     struct kernel_vfs_node *node=directory->file.private_data;
-    if (parallel) {
-        struct kernel_rwlock *lock=&node->namespace_lock;
-        kernel_raw_lock_acquire(&lock->metadata,permission);
-        if (lock->writer || lock->pending_head || lock->handoff_owner) return false;
+    if (!parallel)
+        return vfs_dir_search_ok(instance, node, cred);
+    const uint32_t *seq_ptr=&node->namespace_seq;
+    uint32_t seq=vfs_seq_read_begin(seq_ptr);
+    if (__builtin_expect(seq & 1U, 0)) return false;
+    bool allowed=vfs_dir_search_ok(instance, node, cred);
+    if (!allowed || vfs_seq_read_retry(seq_ptr,seq)) return false;
+    if (seq_out) *seq_out=seq;
+    return true;
+}
+
+/* Walk up to 4 cached directory levels under kernel_vfs_state_lock.
+ * Returns the parent dentry for the final component, or NULL if a mount edge
+ * was captured (in *edge_out) or no progress was made on a multi-level path.
+ * When parent_checked_out is non-NULL and the prefix cache hits, also verifies
+ * search permission on the returned parent directory in the same batched
+ * seqlock fence pair and reports its validated seq in *parent_seq_out. */
+static struct kernel_vfs_dentry *walk_cached_directories_locked(
+    struct kernel_vfs_mount *mount,struct kernel_vfs_instance *instance,
+    struct kernel_vfs_dentry *start_dentry,struct kernel_vfs_dentry *root_dentry,
+    const struct kernel_credentials *cred,bool parallel,bool allow_mkdir_prefix,
+    const char *path,size_t length,size_t *begin_io,size_t *end_io,size_t *cursor_io,
+    struct kernel_vfs_path **edge_out,bool *mount_edge_out,
+    bool *parent_checked_out,uint32_t *parent_seq_out)
+{
+    if (parent_checked_out) *parent_checked_out = false;
+    size_t begin=*begin_io,end=*end_io,cursor=*cursor_io;
+    struct kernel_vfs_dentry *parent=start_dentry;
+    if (cursor>=length) return parent;
+    size_t first=begin;
+    struct kernel_vfs_dentry *recent=recent_stat_prefix.directory;
+    if (recent && recent_stat_prefix.anchor==parent && recent_stat_prefix.mount_id==mount->id &&
+        recent_stat_prefix.length<length-begin &&
+        !memcmp(path+begin,recent_stat_prefix.name,recent_stat_prefix.length)) {
+        /* The name bindings and mountpoint_seen flags are protected by
+         * kernel_vfs_state_lock. Batch all ancestor (and optionally leaf-parent)
+         * directory seqlock checks into a single acquire-fence pair. */
+        struct kernel_vfs_node *nodes[5];
+        uint32_t seqs[5];
+        unsigned node_count = 0;
+        struct kernel_vfs_dentry *child=recent;
+        while (child!=parent && node_count<4U) {
+            struct kernel_vfs_dentry *ancestor=child->parent;
+            if (child==mount->root_dentry || child==root_dentry ||
+                child->mountpoint_seen) break;
+            nodes[node_count++] = ancestor->file.private_data;
+            if (!child->recently_used) child->recently_used = 1;
+            child=ancestor;
+        }
+        if (child==parent) {
+            bool check_leaf_parent = parent_checked_out != NULL;
+            if (check_leaf_parent)
+                nodes[node_count++] = recent->file.private_data;
+            bool ok = true;
+            if (parallel) {
+                for (unsigned i = 0; i < node_count; i++) {
+                    uint32_t s = *(const volatile uint32_t *)&nodes[i]->namespace_seq;
+                    if (__builtin_expect(s & 1U, 0)) { ok = false; break; }
+                    seqs[i] = s;
+                }
+                if (ok) {
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    for (unsigned i = 0; i < node_count; i++) {
+                        if (__builtin_expect(!vfs_dir_search_ok(instance, nodes[i], cred), 0)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        for (unsigned i = 0; i < node_count; i++) {
+                            if (__builtin_expect(*(const volatile uint32_t *)&nodes[i]->namespace_seq != seqs[i], 0)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (unsigned i = 0; i < node_count; i++) {
+                    if (__builtin_expect(!vfs_dir_search_ok(instance, nodes[i], cred), 0)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                if (check_leaf_parent) {
+                    *parent_checked_out = true;
+                    if (parent_seq_out && parallel) *parent_seq_out = seqs[node_count - 1U];
+                }
+                begin+=recent_stat_prefix.length;
+                cursor=begin;
+                while (cursor<length && path[cursor]!='/') cursor++;
+                end=cursor;
+                while (cursor<length && path[cursor]=='/') cursor++;
+                *begin_io=begin;*end_io=end;*cursor_io=cursor;
+                return recent;
+            }
+        }
     }
-    return !node->unlinked && instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC);
+    unsigned count_dirs=0;
+    for (;count_dirs<4 && cursor<length;count_dirs++) {
+        size_t count=end-begin;
+        if (count>255U || (path[begin]=='.' && (count==1 || (count==2 && path[begin+1]=='.'))) ||
+            (parent->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) break;
+        if (!cached_directory_search(instance,parent,cred,parallel,NULL)) break;
+        struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,count);
+        if (!child || (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR ||
+            child==mount->root_dentry || child==root_dentry) break;
+        if (child->mountpoint_seen) {
+            if (edge_out && mount_edge_out) {
+                /* The prefix already checked search permission on this name.
+                 * Capture a single mount crossing under the same state lock. */
+                struct kernel_vfs_path *edge=find_location(mount,child);
+                struct kernel_vfs_mount *mounted=edge ? edge->mounted_here : NULL;
+                struct kernel_vfs_path *mounted_root=mounted ? mounted->root_path : NULL;
+                if (mounted_root && !mounted_root->mounted_here &&
+                    !((struct kernel_vfs_instance *)mounted->private_data)->quiescing &&
+                    !kernel_vfs_path_acquire(mounted_root)) {
+                    *end_io=end;
+                    *cursor_io=cursor;
+                    *mount_edge_out=true;
+                    *edge_out=mounted_root;
+                    return NULL;
+                }
+            }
+            break;
+        }
+        if (!child->recently_used) child->recently_used = 1;
+        parent=child;
+        begin=cursor;
+        while (cursor<length && path[cursor]!='/') cursor++;
+        end=cursor;
+        while (cursor<length && path[cursor]=='/') cursor++;
+    }
+    if (parent==start_dentry) return NULL;
+    if (count_dirs>=2 && (end==length || (allow_mkdir_prefix && cursor==length)) &&
+        begin-first<=sizeof(recent_stat_prefix.name)) {
+        recent_stat_prefix.directory=parent;
+        recent_stat_prefix.anchor=start_dentry;
+        recent_stat_prefix.mount_id=mount->id;
+        recent_stat_prefix.length=begin-first;
+        memcpy(recent_stat_prefix.name,path+first,begin-first);
+    }
+    *begin_io=begin;*end_io=end;*cursor_io=cursor;
+    return parent;
 }
 
 /* The state lock protects the weak dentries until a path owner is taken. */
 static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
     struct kernel_vfs_path *start,const char *path,size_t length,
-    struct path_component_span *part,bool *existing_directory,struct kernel_vfs_path **leaf)
+    struct path_component_span *part,bool *existing_directory,bool *missing_cached,
+    struct kernel_vfs_path **leaf)
 {
     struct kernel_vfs_mount *mount=start->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
@@ -3342,97 +3606,40 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
         (instance->ops->error && instance->ops->error(instance))) return NULL;
 
     const struct kernel_credentials *cred=kernel_credentials_current();
-    struct kernel_vfs_dentry *parent=start->dentry;
     KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
-    if (__atomic_load_n(&mount->paths_closing,__ATOMIC_ACQUIRE)) return NULL;
-    size_t first=begin;
-    struct kernel_vfs_dentry *recent=recent_stat_prefix.directory;
-    if (recent && recent_stat_prefix.anchor==parent && recent_stat_prefix.mount_id==mount->id &&
-        recent_stat_prefix.length<length-begin &&
-        !memcmp(path+begin,recent_stat_prefix.name,recent_stat_prefix.length)) {
-        /* The name bindings are still indexed. Recheck permissions and
-         * mount boundaries for the current caller, including a changed root. */
-        struct kernel_vfs_dentry *child=recent;
-        while (child!=parent) {
-            struct kernel_vfs_dentry *ancestor=child->parent;
-            struct kernel_raw_guard permission __attribute__((cleanup(kernel_raw_scope_release)))={0};
-            if (child==mount->root_dentry || child==walk->root->dentry ||
-                __atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE) ||
-                !cached_directory_search(instance,ancestor,cred,parallel,&permission)) break;
-            if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
-                __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
-            child=ancestor;
-        }
-        if (child==parent) {
-            begin+=recent_stat_prefix.length;
-            cursor=begin;
-            while (cursor<length && path[cursor]!='/') cursor++;
-            end=cursor;
-            while (cursor<length && path[cursor]=='/') cursor++;
-            parent=recent;
-            goto Found;
-        }
+    if (mount->paths_closing) return NULL;
+    struct kernel_vfs_dentry *parent=walk_cached_directories_locked(
+        mount,instance,start->dentry,walk->root->dentry,cred,parallel,walk->mkdir,
+        path,length,&begin,&end,&cursor,leaf,&part->mount_edge,NULL,NULL);
+    if (!parent) {
+        if (part->mount_edge) { part->end=end;part->next=cursor; }
+        return NULL;
     }
-    unsigned count_dirs=0;
-    for (;count_dirs<4 && cursor<length;count_dirs++) {
-        size_t count=end-begin;
-        struct kernel_vfs_dentry *child;
-        if (count>255U || (path[begin]=='.' && (count==1 || (count==2 && path[begin+1]=='.'))) ||
-            (parent->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) break;
-        {
-            struct kernel_raw_guard permission __attribute__((cleanup(kernel_raw_scope_release)))={0};
-            if (!cached_directory_search(instance,parent,cred,parallel,&permission)) break;
-            child=find_child_name(parent,path+begin,count);
-        }
-        if (!child || (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR ||
-            child==mount->root_dentry || child==walk->root->dentry) break;
-        if (__atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE)) {
-            /* The prefix already checked search permission on this name.
-             * Capture a single mount crossing under the same state lock. */
-            struct kernel_vfs_path *edge=find_location(mount,child);
-            struct kernel_vfs_mount *mounted=edge ? edge->mounted_here : NULL;
-            struct kernel_vfs_path *root=mounted ? mounted->root_path : NULL;
-            if (root && !root->mounted_here &&
-                !((struct kernel_vfs_instance *)mounted->private_data)->quiescing &&
-                !kernel_vfs_path_acquire(root)) {
-                part->end=end;
-                part->next=cursor;
-                part->mount_edge=true;
-                *leaf=root;
-                return NULL;
-            }
-            break;
-        }
-        if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
-            __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
-        parent=child;
-        begin=cursor;
-        while (cursor<length && path[cursor]!='/') cursor++;
-        end=cursor;
-        while (cursor<length && path[cursor]=='/') cursor++;
-    }
-    if (parent==start->dentry) return NULL;
-    if (count_dirs>=2 && (end==length || (walk->mkdir && cursor==length)) &&
-        begin-first<=sizeof(recent_stat_prefix.name)) {
-        recent_stat_prefix.directory=parent;
-        recent_stat_prefix.anchor=start->dentry;
-        recent_stat_prefix.mount_id=mount->id;
-        recent_stat_prefix.length=begin-first;
-        memcpy(recent_stat_prefix.name,path+first,begin-first);
-    }
-Found:
     if (!walk->final_write && (parallel || !walk->terminal) &&
-        end==length && end>begin && end-begin<=255U) {
-        struct kernel_raw_guard permission __attribute__((cleanup(kernel_raw_scope_release)))={0};
-        if (cached_directory_search(instance,parent,cred,parallel,&permission)) {
-            struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,end-begin);
-            if (!child && !parallel) part->missing=parent->names_published;
+        end==length && end>begin && end-begin<=255U &&
+        !(path[begin]=='.' && (end-begin==1 || (end-begin==2 && path[begin+1]=='.')))) {
+        uint32_t dir_seq=0;
+        if (cached_directory_search(instance,parent,cred,parallel,&dir_seq)) {
+            uint32_t hash=0;
+            size_t leaf_len=end-begin;
+            struct kernel_vfs_dentry *child=find_child_name_hashed(parent,path+begin,leaf_len,&hash);
+            if (!child) {
+                if (parallel && missing_cached && !walk->mkdir && !walk->create_parent &&
+                    vfs_negative_lookup_locked(parent,dir_seq,path+begin,leaf_len,hash) &&
+                    !vfs_seq_read_retry(&((struct kernel_vfs_node *)parent->file.private_data)->namespace_seq,dir_seq)) {
+                    clear_mount_expiry(mount);
+                    *missing_cached=true;
+                    return NULL;
+                }
+                if (!parallel) part->missing=parent->names_published;
+            }
             if (child && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
                 child!=mount->root_dentry && child!=walk->root->dentry &&
                 !__atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE)) {
                 if (walk->terminal && !dentry_acquire(child)) {
                     path_init(walk->terminal,mount,child,true,true);
-                    __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
+                    if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
+                        __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
                     *leaf=walk->terminal;
                     return NULL;
                 }
@@ -3440,19 +3647,22 @@ Found:
                 if (!location) {
                     location=reuse_path_locked(mount,child);
                     if (!location && !dentry_acquire(child)) {
-                        __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
+                        if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
+                            __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
                         part->cached_leaf=child;
                         return NULL;
                     }
                 } else if (kernel_vfs_path_acquire(location)) location=NULL;
                 if (location) {
-                    __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
+                    if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
+                        __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
                     *leaf=location;
                     return NULL;
                 }
             }
         }
     }
+    if (parent==start->dentry) return NULL;
     if (walk->mkdir && cursor==length && end>begin && end-begin<=255U) {
         struct kernel_vfs_node *node=parent->file.private_data;
         if (!node->unlinked && instance->ops->access_cached(node,cred,KERNEL_VFS_MAY_EXEC)) {
@@ -3462,7 +3672,8 @@ Found:
                 !__atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE)) {
                 /* Existence was established under the namespace guard.
                  * There is no write to qualify and no path to export. */
-                __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
+                if (!__atomic_load_n(&child->recently_used,__ATOMIC_RELAXED))
+                    __atomic_store_n(&child->recently_used,1,__ATOMIC_RELAXED);
                 clear_mount_expiry(mount);
                 *existing_directory=true;
                 return NULL;
@@ -3474,6 +3685,281 @@ Found:
     part->end=end;
     part->next=cursor;
     return parent;
+}
+
+int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+    const char *path, size_t length, int follow_final,
+    struct kernel_vfs_stat *stat, struct kernel_vfs_statx_extra *extra)
+{
+    if (!length || length > 256U || (extra && (extra->request & KERNEL_VFS_STATX_DIOALIGN)))
+        return 0;
+    bool absolute = path[0] == '/';
+    if (!absolute && dirfd != KERNEL_FS_AT_FDCWD) return 0;
+    size_t cursor = 0;
+    while (cursor < length && path[cursor] == '/') cursor++;
+    if (cursor == length) return 0;
+    size_t begin = cursor;
+    while (cursor < length && path[cursor] != '/') cursor++;
+    size_t end = cursor;
+    while (cursor < length && path[cursor] == '/') cursor++;
+
+    const struct kernel_credentials *cred = kernel_credentials_current();
+    struct kernel_vfs_dentry *miss_parent = NULL;
+    struct kernel_vfs_mount *miss_mount = NULL;
+    uint32_t miss_published = UINT32_MAX;
+    uint32_t saved_dir_seq = 0;
+    size_t leaf_len = 0;
+    {
+        KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+        struct kernel_vfs_path *root = NULL, *cwd = NULL;
+        if (!kernel_fs_context_borrow_locked(fs, &root, &cwd, NULL)) return 0;
+        struct kernel_vfs_path *start = absolute ? root : cwd;
+        if (!start || !start->file.mount || !start->file.mount->private_data) return 0;
+        struct kernel_vfs_mount *mount = start->file.mount;
+        struct kernel_vfs_instance *instance = mount->private_data;
+        if (mount->paths_closing ||
+            instance->quiescing || !instance->ops->owns_dentry_names ||
+            !instance->ops->access_cached || !instance->ops->stat_cached ||
+            kernel_vfs_namespace_requires_cpu0(mount) ||
+            (instance->ops->error && instance->ops->error(instance)))
+            return 0;
+
+        bool parallel = namespace_is_parallel(instance);
+        uint32_t serial_seq = 0;
+        if (!parallel) {
+            serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
+            if (serial_seq & 1U) return 0;
+        }
+
+        bool parent_checked = false;
+        uint32_t dir_seq = 0;
+        struct kernel_vfs_dentry *parent = walk_cached_directories_locked(
+            mount, instance, start->dentry, root->dentry, cred, parallel, false,
+            path, length, &begin, &end, &cursor, NULL, NULL,
+            &parent_checked, &dir_seq);
+        if (!parent || end != length || end <= begin || end - begin > 255U) return 0;
+        leaf_len = end - begin;
+        if (path[begin] == '.' && (leaf_len == 1 || (leaf_len == 2 && path[begin + 1] == '.')))
+            return 0;
+
+        if (!parent_checked &&
+            !cached_directory_search(instance, parent, cred, parallel, &dir_seq))
+            return 0;
+        uint32_t hash = 0;
+        struct kernel_vfs_dentry *child = find_child_name_hashed(parent, path + begin, leaf_len, &hash);
+        if (!child) {
+            if (parallel &&
+                vfs_negative_lookup_locked(parent, dir_seq, path + begin, leaf_len, hash)) {
+                clear_mount_expiry(mount);
+                return -KERNEL_ENOENT;
+            }
+            if (parallel && instance->ops->stat_inode && instance->ops->lookup_node &&
+                !instance->ops->entry_name &&
+                !(mount->root_path &&
+                  (__atomic_load_n(&mount->root_path->references, __ATOMIC_ACQUIRE) & VFS_PATH_CLOSING)) &&
+                !dentry_acquire(parent)) {
+                if (!kernel_vfs_mount_view_acquire_locked(mount)) {
+                    miss_parent = parent;
+                    miss_mount = mount;
+                    miss_published = parent->names_published;
+                    saved_dir_seq = dir_seq;
+                } else if (!dentry_put_nonfinal(parent)) {
+                    __builtin_trap();
+                }
+            }
+            if (!miss_parent) return 0;
+        } else {
+            if (((child->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFLNK && follow_final) ||
+                child == mount->root_dentry || child == root->dentry ||
+                child->mountpoint_seen)
+                return 0;
+
+            struct kernel_vfs_file tmp = child->file;
+            tmp.mount = mount;
+            if (!instance->ops->stat_cached(&tmp, stat)) return 0;
+            if (!parallel && vfs_seq_read_retry(&instance->namespace_seq, serial_seq))
+                return 0;
+            if (!child->recently_used) child->recently_used = 1;
+            if (extra) statx_mount_info(mount, stat, extra);
+            clear_mount_expiry(mount);
+            return 1;
+        }
+    }
+
+    /* Stat-only leaf continuation: keep unrepresented leaves out of the VFS
+     * dentry cache while avoiding fs_context, walk and duplicate state locks. */
+    struct kernel_vfs_instance *instance = miss_mount->private_data;
+    struct kernel_vfs_node *directory = miss_parent->file.private_data;
+    int fast_result = 0;
+    {
+        VFS_NAMESPACE_SCOPE(dir_guard);
+        namespace_node_lock(directory, &dir_guard, 0);
+        if (!instance->quiescing && !directory->unlinked &&
+            !vfs_seq_read_retry(&directory->namespace_seq, saved_dir_seq)) {
+            uint64_t inode = 0;
+            int lookup = instance->ops->lookup_node(directory, path + begin, leaf_len, &inode, NULL);
+            if (lookup == -KERNEL_ENOENT) {
+                uint32_t seq = vfs_seq_read_begin(&directory->namespace_seq);
+                if (!(seq & 1U)) vfs_negative_insert(miss_parent, seq, path + begin, leaf_len);
+                clear_mount_expiry(miss_mount);
+                fast_result = -KERNEL_ENOENT;
+            } else if (!lookup) {
+                struct kernel_vfs_dentry *existing = NULL;
+                struct kernel_vfs_node *stat_node = NULL;
+                uint64_t node_publications = 0;
+                bool stat_leaf = false;
+                {
+                    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+                    if (!name_still_missing(miss_parent, miss_published))
+                        existing = find_path(instance, miss_parent, path + begin, leaf_len);
+                    stat_leaf = !existing && !__atomic_load_n(&miss_mount->paths_closing, __ATOMIC_ACQUIRE);
+                    if (stat_leaf) {
+                        stat_node = find_stat_node(instance, inode);
+                        node_publications = __atomic_load_n(&instance->node_publications, __ATOMIC_RELAXED);
+                        if (stat_node && kernel_vfs_node_acquire(stat_node)) {
+                            stat_leaf = false;
+                            stat_node = NULL;
+                        }
+                    }
+                }
+                if (stat_leaf) {
+                    *stat = (struct kernel_vfs_stat){0};
+                    int sr = instance->ops->stat_inode(miss_mount, directory, inode,
+                        stat_node, node_publications, stat);
+                    release_node_pin(&stat_node);
+                    if (!sr) {
+                        if (extra) statx_mount_info(miss_mount, stat, extra);
+                        clear_mount_expiry(miss_mount);
+                        fast_result = 1;
+                    } else if (sr != -KERNEL_ENOTSUP) {
+                        fast_result = sr;
+                    }
+                }
+            } else {
+                fast_result = lookup;
+            }
+        }
+    }
+    dentry_release(&miss_parent);
+    (void)mount_put(miss_mount);
+    return fast_result;
+}
+
+int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+    const char *path, size_t length, unsigned access,
+    struct kernel_vfs_file *file)
+{
+    if (!length || length > 256U || !access) return 0;
+    bool absolute = path[0] == '/';
+    if (!absolute && dirfd != KERNEL_FS_AT_FDCWD) return 0;
+    size_t cursor = 0;
+    while (cursor < length && path[cursor] == '/') cursor++;
+    if (cursor == length) return 0;
+    size_t begin = cursor;
+    while (cursor < length && path[cursor] != '/') cursor++;
+    size_t end = cursor;
+    while (cursor < length && path[cursor] == '/') cursor++;
+
+    const struct kernel_credentials *cred = kernel_credentials_current();
+    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+    struct kernel_vfs_path *root = NULL, *cwd = NULL;
+    if (!kernel_fs_context_borrow_locked(fs, &root, &cwd, NULL)) return 0;
+    struct kernel_vfs_path *start = absolute ? root : cwd;
+    if (!start || !start->file.mount || !start->file.mount->private_data) return 0;
+    struct kernel_vfs_mount *mount = start->file.mount;
+    struct kernel_vfs_instance *instance = mount->private_data;
+    if (mount->paths_closing ||
+        instance->quiescing || !instance->ops->owns_dentry_names ||
+        !instance->ops->access_cached || instance->ops->permission ||
+        instance->ops->prepare_access ||
+        kernel_vfs_namespace_requires_cpu0(mount) ||
+        (instance->ops->error && instance->ops->error(instance)))
+        return 0;
+
+    bool parallel = namespace_is_parallel(instance);
+    uint32_t serial_seq = 0;
+    if (!parallel) {
+        serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
+        if (serial_seq & 1U) return 0;
+    }
+
+    bool parent_checked = false;
+    uint32_t dir_seq = 0;
+    struct kernel_vfs_dentry *parent = walk_cached_directories_locked(
+        mount, instance, start->dentry, root->dentry, cred, parallel, false,
+        path, length, &begin, &end, &cursor, NULL, NULL,
+        &parent_checked, &dir_seq);
+    if (!parent || end != length || end <= begin || end - begin > 255U) return 0;
+    size_t leaf_len = end - begin;
+    if (path[begin] == '.' && (leaf_len == 1 || (leaf_len == 2 && path[begin + 1] == '.')))
+        return 0;
+
+    if (!parent_checked &&
+        !cached_directory_search(instance, parent, cred, parallel, &dir_seq))
+        return 0;
+    uint32_t hash = 0;
+    struct kernel_vfs_dentry *child = find_child_name_hashed(parent, path + begin, leaf_len, &hash);
+    if (!child) {
+        if (parallel &&
+            vfs_negative_lookup_locked(parent, dir_seq, path + begin, leaf_len, hash)) {
+            clear_mount_expiry(mount);
+            return -KERNEL_ENOENT;
+        }
+        return 0;
+    }
+    if ((child->file.mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG ||
+        child == mount->root_dentry || child == root->dentry ||
+        child->mountpoint_seen)
+        return 0;
+
+    struct kernel_vfs_node *node = child->file.private_data;
+    uint32_t attr_seq = *(const volatile uint32_t *)&node->attr_seq;
+    uint32_t node_ns_seq = parallel ? *(const volatile uint32_t *)&node->namespace_seq : 0;
+    if ((attr_seq & 1U) || (node_ns_seq & 1U)) return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (*(const volatile uint8_t *)&node->unlinked) return 0;
+    if ((access & KERNEL_VFS_MAY_WRITE) &&
+        (kernel_vfs_mount_is_readonly(mount) ||
+         (kernel_vfs_node_attributes(node) & KERNEL_VFS_INODE_PROTECTED)))
+        return 0;
+    if (!instance->ops->access_cached(node, cred, access))
+        return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (*(const volatile uint32_t *)&node->attr_seq != attr_seq ||
+        (parallel && *(const volatile uint32_t *)&node->namespace_seq != node_ns_seq))
+        return 0;
+    if (!parallel && *(const volatile uint32_t *)&instance->namespace_seq != serial_seq)
+        return 0;
+
+    if (__atomic_load_n(&node->references, __ATOMIC_RELAXED) == UINT32_MAX ||
+        __atomic_load_n(&node->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
+        __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
+        return 0;
+    struct kernel_vfs_path *location = find_location(mount, child);
+    if (!location) {
+        location = reuse_path_locked(mount, child);
+        if (!location) return 0;
+    } else if (kernel_vfs_path_acquire(location)) {
+        return 0;
+    }
+    if (kernel_vfs_node_acquire(node)) {
+        /* Extremely rare overflow: release path outside state lock on fallback. */
+        __builtin_trap();
+    }
+    __atomic_fetch_add(&node->open_files, 1U, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&instance->external_files, 1U, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&child->recently_used, __ATOMIC_RELAXED))
+        __atomic_store_n(&child->recently_used, 1, __ATOMIC_RELAXED);
+    *file = (struct kernel_vfs_file){
+        .private_data = node,
+        .mount = mount,
+        .path = location,
+        .size = __atomic_load_n(&node->size, __ATOMIC_ACQUIRE),
+        .mode = node->mode,
+        .state = VFS_FILE_STATE_LIVE,
+    };
+    clear_mount_expiry(mount);
+    return 1;
 }
 
 static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *parent,
@@ -3533,6 +4019,11 @@ static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_d
         else result=instance->ops->lookup(instance,directory->inode,name,name_length,&inode,lookup_mode);
         if (result==-KERNEL_ENOENT && walk && walk->create_parent)
             walk->missing_observed=miss;
+        if (result==-KERNEL_ENOENT && instance->ops->owns_dentry_names &&
+            namespace_is_parallel(instance)) {
+            uint32_t dir_seq=vfs_seq_read_begin(&directory->namespace_seq);
+            if (!(dir_seq & 1U)) vfs_negative_insert(parent,dir_seq,name,name_length);
+        }
         if (result) return result;
         if (instance->ops->entry_name) {
             result=instance->ops->entry_name(instance,inode,canonical,sizeof(canonical));
@@ -3645,7 +4136,7 @@ int kernel_vfs_path_lookup_object(struct kernel_vfs_path *parent,const char *nam
 {
     KERNEL_SERVICE_SCOPE_IF(service,parent && kernel_vfs_namespace_requires_cpu0(parent->file.mount));
     if (!parent || !parent->file.mount || !parent->file.mount->private_data) return -KERNEL_EINVAL;
-    KERNEL_LOCK_SCOPE(guard);namespace_node_lock(parent->file.private_data,&guard,0);
+    VFS_NAMESPACE_SCOPE(guard);namespace_node_lock(parent->file.private_data,&guard,0);
     if (((struct kernel_vfs_instance *)parent->file.mount->private_data)->quiescing) return -KERNEL_EIO;
     return path_lookup_locked_mode(parent,name,length,owner,0,NULL,false,true,NULL);
 }
@@ -3654,7 +4145,7 @@ int kernel_vfs_path_lookup_layer(struct kernel_vfs_path *parent,const char *name
     struct kernel_vfs_path **owner)
 {
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(parent->file.mount));
-    KERNEL_LOCK_SCOPE(guard);
+    VFS_NAMESPACE_SCOPE(guard);
     namespace_node_lock(parent->file.private_data,&guard,0);
     if (((struct kernel_vfs_instance *)parent->file.mount->private_data)->quiescing) return -KERNEL_EIO;
     return path_lookup_locked_mode(parent,name,length,owner,1,NULL,false,false,NULL);
@@ -3665,7 +4156,7 @@ int kernel_vfs_path_lookup(struct kernel_vfs_path *parent,
 {
     KERNEL_SERVICE_SCOPE_IF(service,parent && kernel_vfs_namespace_requires_cpu0(parent->file.mount));
     if (!parent || !parent->file.mount || !parent->file.mount->private_data) return -KERNEL_EINVAL;
-    KERNEL_LOCK_SCOPE(guard);
+    VFS_NAMESPACE_SCOPE(guard);
     namespace_node_lock(parent->file.private_data,&guard,0);
     if (((struct kernel_vfs_instance *)parent->file.mount->private_data)->quiescing) return -KERNEL_EIO;
     return path_lookup_locked(parent,name,length,owner);
@@ -3770,6 +4261,45 @@ static int resolve_object(struct kernel_vfs_path *start,
         walk->readlink_terminal = !suffix;
         while (cursor<length && pending[cursor] == '/') cursor++;
         trailing_only = cursor==length;
+        /* Parallel mounts verify directory search lock-free under VFS state.
+         * Try the cached walk before acquiring the starting directory's rwlock. */
+        if (borrowed && pending==path && walk->cached_prefix && !walk->readlink &&
+            !walk->final_write && !walk->mkdir && !walk->resolve &&
+            namespace_is_parallel(current->file.mount->private_data) &&
+            ((suffix && !trailing_only) || (!suffix && !walk->stat))) {
+            struct path_component_span part={.begin=begin,.end=end,.next=cursor,
+                .missing=UINT32_MAX};
+            bool existing_directory=false,missing_cached=false;
+            struct kernel_vfs_dentry *prefix=cached_path_prefix(walk,current,pending,length,&part,
+                &existing_directory,&missing_cached,&next);
+            if (part.mount_edge) {
+                clear_mount_expiry(current->file.mount);
+                end=part.end;
+                cursor=part.next;
+                goto HaveComponent;
+            }
+            if (next || part.cached_leaf) {
+                struct kernel_vfs_mount *mount=current->file.mount;
+                result=finish_cached_child(mount,part.cached_leaf,&next,false,true,walk->resolve);
+                if (!result) {
+                    clear_mount_expiry(mount);
+                    *owner=next;
+                }
+                goto Finish;
+            }
+            if (missing_cached) {
+                result=-KERNEL_ENOENT;
+                goto Finish;
+            }
+            if (prefix) {
+                struct kernel_vfs_mount *mount=current->file.mount;
+                path_init(&components[0],mount,prefix,true,true);
+                current=&components[0];
+                borrowed=false;
+                cursor=part.begin;
+                continue;
+            }
+        }
         result=path_walk_select_mode(walk,current,
             walk->final_write && (!suffix || trailing_only),
             current==&components[0] || current==&components[1]);
@@ -3819,12 +4349,13 @@ static int resolve_object(struct kernel_vfs_path *start,
              * the next component can still use the cached prefix. */
             continue;
         }
-        if (borrowed && pending==path && walk->cached_prefix && suffix && !trailing_only) {
+        if (borrowed && pending==path && walk->cached_prefix && suffix && !trailing_only &&
+            !namespace_is_parallel(current->file.mount->private_data)) {
             struct path_component_span part={.begin=begin,.end=end,.next=cursor,
                 .missing=UINT32_MAX};
-            bool existing_directory=false;
+            bool existing_directory=false,missing_cached=false;
             struct kernel_vfs_dentry *prefix=cached_path_prefix(walk,current,pending,length,&part,
-                &existing_directory,&next);
+                &existing_directory,&missing_cached,&next);
             if (part.mount_edge) {
                 clear_mount_expiry(current->file.mount);
                 end=part.end;
@@ -4057,7 +4588,7 @@ Finish:
         release_walk_path(walk,owner);
         if (!result) *owner=accepted;
     }
-    if (!result && *owner && (walk->mount!=(*owner)->file.mount || !walk->guard.lock)) {
+    if (!result && *owner && (walk->mount!=(*owner)->file.mount || !walk->guard.lock.lock)) {
         result=path_walk_select(walk,*owner);
         if (result && kernel_vfs_path_release(owner)) __builtin_trap();
     }
@@ -4383,11 +4914,11 @@ static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
     {
         KERNEL_LOCK_SCOPE(io);
         kernel_vfs_node_lock(node,&io,1);
-        if (node->open_files==UINT32_MAX || kernel_vfs_node_acquire(node)) {
+        if (__atomic_load_n(&node->open_files,__ATOMIC_RELAXED)==UINT32_MAX || kernel_vfs_node_acquire(node)) {
             kernel_heap_release(entry->heap,entry);
             return -KERNEL_EOVERFLOW;
         }
-        node->open_files++;
+        __atomic_fetch_add(&node->open_files,1U,__ATOMIC_ACQ_REL);
         if (__atomic_fetch_add(&instance->external_files,1,__ATOMIC_RELAXED)==UINT32_MAX)
             __builtin_trap();
         entry->file=*file;
@@ -4410,7 +4941,7 @@ int kernel_vfs_path_root(struct kernel_vfs_mount *mount,struct kernel_heap *heap
 {
     if (!mount || !mount->private_data || !heap || !owner || *owner || (mount->retired && !mount_references(mount))) return -KERNEL_EINVAL;
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(mount));
-    KERNEL_LOCK_SCOPE(namespace_guard);kernel_vfs_namespace_lock(mount,&namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);kernel_vfs_namespace_lock(mount,&namespace_guard);
     struct kernel_vfs_instance *instance=mount->private_data;
     if (instance->quiescing) return -KERNEL_EIO;
     struct kernel_vfs_dentry *entry=NULL;
@@ -4540,7 +5071,7 @@ int kernel_vfs_path_set_times(struct kernel_vfs_path *path,
     KERNEL_SERVICE_SCOPE_IF(service, path && kernel_vfs_namespace_requires_cpu0(path->file.mount));
     if (!path || !path->file.mount || !path->file.mount->private_data) return -KERNEL_EINVAL;
     VFS_MUTATION_SCOPE(mutation,path->file.mount);
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     namespace_node_lock(path->file.private_data, &namespace_guard, 1);
 
     if (!path || !path->references) return -KERNEL_EINVAL;
@@ -4743,7 +5274,7 @@ int kernel_vfs_path_open(struct kernel_vfs_path *path,struct kernel_vfs_file *fi
 {
     KERNEL_SERVICE_SCOPE_IF(service,path && kernel_vfs_namespace_requires_cpu0(path->file.mount));
     if (!path || !path->file.mount || !path->file.mount->private_data) return -KERNEL_EINVAL;
-    KERNEL_LOCK_SCOPE(guard);
+    VFS_NAMESPACE_SCOPE(guard);
     namespace_node_lock(path->file.private_data,&guard,0);
     return path_open_locked(path,file,NULL,false);
 }
@@ -4774,14 +5305,15 @@ int kernel_vfs_fanotify_open(struct kernel_vfs_path **owner, bool take_path,
     }
 #endif
     KERNEL_SERVICE_SCOPE_IF(service, kernel_vfs_namespace_requires_cpu0(mount));
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     namespace_node_lock(node, &namespace_guard, 0);
     if (instance->quiescing) return -KERNEL_EIO;
     int result = instance->ops->error ? instance->ops->error(instance) : 0;
     if (result) return result;
     KERNEL_LOCK_SCOPE(inode_guard);
     kernel_vfs_node_lock(node, &inode_guard, 1);
-    if (node->open_files == UINT32_MAX || instance->external_files == UINT32_MAX)
+    if (__atomic_load_n(&node->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
+        __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
         return -KERNEL_EOVERFLOW;
     if (!take_path) {
         result = kernel_vfs_path_acquire(path);
@@ -4827,7 +5359,7 @@ int kernel_vfs_path_open_executable(struct kernel_vfs_path *path,struct kernel_v
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(path->file.mount));
     int result;
     {
-        KERNEL_LOCK_SCOPE(guard);namespace_node_lock(path->file.private_data,&guard,0);
+        VFS_NAMESPACE_SCOPE(guard);namespace_node_lock(path->file.private_data,&guard,0);
         result=((struct kernel_vfs_instance *)path->file.mount->private_data)->quiescing ? -KERNEL_EIO :
             path_open_executable_locked(path,file,0);
     }
@@ -4857,7 +5389,7 @@ static int create_at_parent(struct kernel_vfs_path **owner,const char *name,uint
         (((mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)?VFS_NOTIFY_ISDIR:0),created,NULL);
     if (file) {
         struct kernel_vfs_node *node=file->private_data;
-        entry->file=*file;node->open_files++;
+        entry->file=*file;__atomic_fetch_add(&node->open_files,1U,__ATOMIC_ACQ_REL);
         if (kernel_vfs_node_acquire(node)) __builtin_trap();
         __atomic_fetch_add(&instance->external_files,1,__ATOMIC_RELAXED);
     } else if (entry->file.location_owner) mount_put(mount);
@@ -6342,7 +6874,33 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
         return -KERNEL_EINVAL;
     }
     node = file->private_data;
+    adapter = file->mount->private_data;
+    if (adapter == 0) {
+        return -KERNEL_EIO;
+    }
     lease_drop_access(file,node);
+    if (__builtin_expect(!file->write_lease && !file->exec_lease &&
+                         !__atomic_load_n(&node->unlinked, __ATOMIC_ACQUIRE) &&
+                         !file->accounting && file->path != NULL && !file->location_owner, 1)) {
+        uint32_t opens = __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE);
+        while (opens > 1U) {
+            if (__atomic_compare_exchange_n(&node->open_files, &opens, opens - 1U, 1,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                struct kernel_vfs_path *held_path = file->path;
+                file->path = NULL;
+                file->state = VFS_FILE_STATE_CLEANUP;
+                if (kernel_vfs_node_release(&node) != 0) return -KERNEL_EIO;
+                __atomic_fetch_sub(&adapter->external_files, 1U, __ATOMIC_RELEASE);
+                file->private_data = 0;
+                file->mount = 0;
+                file->size = 0U;
+                file->mode = 0U;
+                file->state = VFS_FILE_STATE_EMPTY;
+                if (path_release(&held_path, false, false)) __builtin_trap();
+                return 0;
+            }
+        }
+    }
     KERNEL_LOCK_SCOPE(mutation);
     if (file->write_lease || (node->unlinked && !node->retired))
         kernel_vfs_mutation_lock(file->mount,&mutation);
@@ -6356,8 +6914,7 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
     if (!file->write_lease && !file->exec_lease && !node->unlinked) {
         KERNEL_IRQ_SCOPE(irq);
         if (!node->unlinked && !kernel_rwlock_busy_locked(&node->io_lock, 1)) {
-            if (!node->open_files) __builtin_trap();
-            node->open_files--;
+            if (!__atomic_fetch_sub(&node->open_files, 1U, __ATOMIC_ACQ_REL)) __builtin_trap();
             dropped_open = true;
         }
     }
@@ -6377,22 +6934,18 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
             node->exec_users--;
             file->exec_lease = 0U;
         }
-        if (node->open_files == 0U) __builtin_trap();
-        node->open_files--;
-        if (!node->open_files && node->unlinked) {
+        uint32_t before = __atomic_fetch_sub(&node->open_files, 1U, __ATOMIC_ACQ_REL);
+        if (before == 0U) __builtin_trap();
+        if (before == 1U && node->unlinked) {
             if (!node->retired)
                 notify_self(file,VFS_NOTIFY_DELETE_SELF);
             const struct kernel_fanotify_ops *fanotify = fanotify_ops(node->instance);
             if (fanotify) fanotify->retire_inode(node, false);
         }
     }
-    adapter = file->mount->private_data;
-    if (adapter == 0) {
-        return -KERNEL_EIO;
-    }
 
     if (node->unlinked && !node->retired) {
-        KERNEL_LOCK_SCOPE(namespace_guard);
+        VFS_NAMESPACE_SCOPE(namespace_guard);
         if (!namespace_is_parallel(node->instance))
             kernel_vfs_namespace_lock(node->mount, &namespace_guard);
         (void)kernel_vfs_try_release_orphan(node);
@@ -6736,7 +7289,8 @@ static int rename_parent(struct kernel_vfs_path *, struct kernel_vfs_path *,
  * Inotify marks use the inode number directly and take the ordinary path. */
 static bool unlink_exclusive(struct kernel_vfs_path *path, struct kernel_vfs_node *node)
 {
-    if (!kernel_lock_held(&node->io_lock, 1) || node->open_files != 1 ||
+    if (!kernel_lock_held(&node->io_lock, 1) ||
+        __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE) != 1 ||
         node->exec_users || node->write_openers ||
         __atomic_load_n(&node->instance->notify_ops, __ATOMIC_ACQUIRE) ||
         fanotify_ops(node->instance)) return false;
@@ -6783,7 +7337,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
         for (;;) {
             /* Replace only directory qualification; the mount mutation owner
              * spans both the old and ordered multi-directory lock sets. */
-            kernel_lock_scope_release(&walk.guard);
+            kernel_vfs_namespace_guard_release(&walk.guard);
             struct kernel_vfs_node *nodes[2]={parent->file.private_data,path->file.private_data};
             result=namespace_nodes_lock(&directories,nodes,2);
             if (result) goto Finish;
@@ -7028,7 +7582,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
 {
     if (!old_start || !old_start->file.mount || !old_start->file.mount->private_data) return -KERNEL_EINVAL;
     VFS_PATH_WALK(walk,old_start,root);
-    KERNEL_LOCK_SCOPE(topology_guard);
+    VFS_NAMESPACE_SCOPE(topology_guard);
     struct namespace_guards directories __attribute__((cleanup(namespace_guards_release)))={0};
     KERNEL_LOCK_SCOPE(inode_guard);
     KERNEL_LOCK_SCOPE(source_inode_guard);
@@ -7084,7 +7638,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
     if (namespace_is_parallel(adapter)) {
         /* No directory guard crosses the topology acquisition. The stable
          * parent owners survive this handoff and are rechecked below. */
-        kernel_lock_scope_release(&walk.guard);
+        kernel_vfs_namespace_guard_release(&walk.guard);
         kernel_vfs_namespace_lock(source_parent->file.mount,&topology_guard);
         struct kernel_vfs_node *nodes[2]={source_parent->file.private_data,new_parent->file.private_data};
         result=namespace_nodes_lock(&directories,nodes,2);
@@ -7258,7 +7812,7 @@ Finish:
         kernel_lock_scope_release(&source_inode_guard);kernel_lock_scope_release(&inode_guard);
     }
     namespace_guards_release(&directories);
-    kernel_lock_scope_release(&topology_guard);
+    kernel_vfs_namespace_guard_release(&topology_guard);
     if (!result && renamed.changed) result=sync_directory_change(&walk,source_parent->file.mount);
     if (source_parent && walk.mount!=source_parent->file.mount) path_walk_release(&walk);
     if (new_name) release_path(source->heap, new_name);
@@ -7430,7 +7984,7 @@ int kernel_vfs_nodes_internal_idle(struct kernel_vfs_instance *instance)
      * Check for additional node owners such as cache and retirement callbacks. */
     for (struct kernel_vfs_node *node=instance->nodes;node;node=node->next) {
         unsigned pins = __atomic_load_n(&node->fanotify_pins, __ATOMIC_ACQUIRE);
-        if (node->references != node->open_files + pins) return 0;
+        if (node->references != __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE) + pins) return 0;
     }
     return 1;
 }
@@ -7620,7 +8174,7 @@ void kernel_vfs_record_writeback_error(struct kernel_vfs_node *node, int error)
 
 void kernel_vfs_record_mount_writeback_error(struct kernel_vfs_mount *mount, int error)
 {
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     kernel_vfs_namespace_lock(mount, &namespace_guard);
     /* The mount reference protects an already published root dentry. A sync
      * error needs a filesystem error cursor even if no root has been opened. */
@@ -8224,7 +8778,7 @@ static int set_file_times(struct kernel_vfs_file *file,struct kernel_vfs_path *p
             (nsec < 0 || nsec >= 1000000000)) return -KERNEL_EINVAL;
     }
     VFS_FILE_MUTATION_SCOPE(mutation,file);
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     namespace_node_lock(file->private_data,&namespace_guard,1);
     struct kernel_vfs_instance *instance = file->mount->private_data;
     if (instance->quiescing) return -KERNEL_EIO;
@@ -8232,7 +8786,7 @@ static int set_file_times(struct kernel_vfs_file *file,struct kernel_vfs_path *p
     int result=instance->ops->set_times(file,times);
     if (!result) {
         notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
-        kernel_lock_scope_release(&namespace_guard);
+        kernel_vfs_namespace_guard_release(&namespace_guard);
         result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
     }
     return result;
@@ -8256,7 +8810,7 @@ int kernel_vfs_file_attributes(struct kernel_vfs_file *file,int set,uint32_t *fl
     if (set && kernel_vfs_mount_is_readonly(file->mount)) return -KERNEL_EROFS;
     uint32_t type=node->mode&KERNEL_VFS_S_IFMT;
     if (!ops->get_flags || (type!=KERNEL_VFS_S_IFREG && type!=KERNEL_VFS_S_IFDIR)) return -KERNEL_ENOTTY;
-    KERNEL_LOCK_SCOPE(directory);
+    VFS_NAMESPACE_SCOPE(directory);
     if (set && (type==KERNEL_VFS_S_IFDIR || !namespace_is_parallel(node->instance)))
         namespace_node_lock(node,&directory,1);
     KERNEL_LOCK_SCOPE(io);
@@ -8285,12 +8839,16 @@ int kernel_vfs_file_attributes(struct kernel_vfs_file *file,int set,uint32_t *fl
         result=kernel_page_cache_writeback_range_borrowing(node->instance->page_cache,node,0,UINT64_MAX,&operation,false);
         kernel_vfs_node_lock(node,&io,1);
     }
-    if (!result) result=ops->set_flags(node,*flags&KERNEL_VFS_INODE_ATTRIBUTES);
+    if (!result) {
+        vfs_seq_write_begin(&node->attr_seq);
+        result=ops->set_flags(node,*flags&KERNEL_VFS_INODE_ATTRIBUTES);
+        vfs_seq_write_end(&node->attr_seq);
+    }
     if (flush) kernel_file_mapping_open(node);
     if (!result) {
         notify_file_at(file,file->path,VFS_NOTIFY_ATTRIB);
         kernel_lock_scope_release(&io);
-        kernel_lock_scope_release(&directory);
+        kernel_vfs_namespace_guard_release(&directory);
         result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
     }
     return result;
@@ -8304,7 +8862,7 @@ static int set_file_mode(struct kernel_vfs_file *file,struct kernel_vfs_path *pa
     KERNEL_LOCK_SCOPE(operation);
     kernel_vfs_file_write_lock(file,&operation);
     VFS_FILE_MUTATION_SCOPE(mutation,file);
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     namespace_node_lock(file->private_data,&namespace_guard,1);
     struct kernel_vfs_instance *instance = file->mount->private_data;
     if (instance->quiescing) return -KERNEL_EIO;
@@ -8313,7 +8871,7 @@ static int set_file_mode(struct kernel_vfs_file *file,struct kernel_vfs_path *pa
     int result=instance->ops->set_mode(file, mode);
     if (!result) {
         notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
-        kernel_lock_scope_release(&namespace_guard);
+        kernel_vfs_namespace_guard_release(&namespace_guard);
         result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
     }
     return result;
@@ -8332,7 +8890,7 @@ static int set_file_owner(struct kernel_vfs_file *file,struct kernel_vfs_path *p
     KERNEL_LOCK_SCOPE(operation);
     kernel_vfs_file_write_lock(file,&operation);
     VFS_FILE_MUTATION_SCOPE(mutation,file);
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     namespace_node_lock(file->private_data,&namespace_guard,1);
     struct kernel_vfs_instance *instance = file->mount->private_data;
     if (instance->quiescing) return -KERNEL_EIO;
@@ -8342,7 +8900,7 @@ static int set_file_owner(struct kernel_vfs_file *file,struct kernel_vfs_path *p
     int result=instance->ops->set_owner(file, uid, gid);
     if (!result) {
         notify_file_at(file,path,VFS_NOTIFY_ATTRIB);
-        kernel_lock_scope_release(&namespace_guard);
+        kernel_vfs_namespace_guard_release(&namespace_guard);
         result=sync_changed_metadata(file->mount,VFS_MS_SYNCHRONOUS);
     }
     return result;
@@ -8368,10 +8926,10 @@ static int vfs_open_owned_node(struct kernel_vfs_mount *mount,
     struct kernel_vfs_instance *instance = node->instance;
     KERNEL_LOCK_SCOPE(node_guard);
     if (!inode_guarded) kernel_vfs_node_lock(node, &node_guard, 1);
-    if (node->open_files == UINT32_MAX ||
-        instance->external_files == UINT32_MAX) return -KERNEL_EOVERFLOW;
+    if (__atomic_load_n(&node->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
+        __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX) return -KERNEL_EOVERFLOW;
     /* 已有 owner 保证 inode 有效；新 file 只取得资格，不再临时打开后端。 */
-    node->open_files++;
+    __atomic_fetch_add(&node->open_files, 1U, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&instance->external_files, 1, __ATOMIC_RELAXED);
     file->private_data = node;
     file->mount = mount;
@@ -8395,7 +8953,7 @@ static int vfs_open_raw(struct kernel_vfs_mount *mount,
     if (instance->quiescing) return -KERNEL_EIO;
     if (!file || file->state != VFS_FILE_STATE_EMPTY || file->private_data)
         return -KERNEL_EINVAL;
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     if (!namespace_is_parallel(instance))
         kernel_vfs_namespace_lock(mount, &namespace_guard);
     if (!path) {
@@ -8481,10 +9039,16 @@ int kernel_vfs_file_modified(struct kernel_vfs_file *file,
 int kernel_vfs_fstat(const struct kernel_vfs_file *file,
                      struct kernel_vfs_stat *stat)
 {
-    KERNEL_SERVICE_SCOPE_IF(service, file && kernel_vfs_namespace_requires_cpu0(file->mount));
-    if (!file || !file->mount || !file->mount->private_data) return -KERNEL_EINVAL;
+    if (__builtin_expect(!file || !file->mount || !file->mount->private_data, 0))
+        return -KERNEL_EINVAL;
     struct kernel_vfs_instance *instance = file->mount->private_data;
-    if (instance->quiescing) return -KERNEL_EIO;
+    if (__builtin_expect(instance->quiescing, 0)) return -KERNEL_EIO;
+    if (__builtin_expect(instance->ops->stat_cached &&
+        !kernel_vfs_namespace_requires_cpu0(file->mount) &&
+        instance->ops->stat_cached(file, stat), 1))
+        return 0;
+    KERNEL_SERVICE_SCOPE_IF(service, kernel_vfs_namespace_requires_cpu0(file->mount));
+    if (stat) *stat = (struct kernel_vfs_stat){0};
     return instance->ops->stat(file, stat);
 }
 
@@ -8573,7 +9137,7 @@ int kernel_vfs_read_directory(struct kernel_vfs_file *file,
     batch->relatime = KERNEL_VFS_DIR_RELATIME_UNCHECKED;
     int result;
     {
-        KERNEL_LOCK_SCOPE(namespace_guard);
+        VFS_NAMESPACE_SCOPE(namespace_guard);
         namespace_node_lock(file->private_data, &namespace_guard, 0);
         if (node && node->unlinked && (node->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR)
             result = -KERNEL_ENOENT;
@@ -8739,7 +9303,7 @@ int kernel_vfs_decode_handle(struct kernel_vfs_mount *mount, int type,
      * Name lookups and other instances remain independent. */
     KERNEL_LOCK_SCOPE(mutation);
     kernel_rwlock_write(&instance->reconfiguration, &mutation);
-    KERNEL_LOCK_SCOPE(namespace_guard);
+    VFS_NAMESPACE_SCOPE(namespace_guard);
     if (!namespace_is_parallel(instance)) kernel_vfs_namespace_lock(mount, &namespace_guard);
     if (instance->quiescing) return -KERNEL_ESTALE;
     struct kernel_vfs_file file = {0};
@@ -8952,9 +9516,10 @@ int kernel_vfs_publish_node(struct kernel_vfs_mount *mount,
         int error = discard_unpublished_node(node);
         if (error) return busy ? -KERNEL_ETXTBSY : error;
         if (busy) return -KERNEL_ETXTBSY;
-        if (existing->open_files == UINT32_MAX || instance->external_files == UINT32_MAX)
+        if (__atomic_load_n(&existing->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
+            __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
             return -KERNEL_EOVERFLOW;
-        existing->open_files++;
+        __atomic_fetch_add(&existing->open_files, 1U, __ATOMIC_ACQ_REL);
         node = existing;
         pin = 0;
     } else {

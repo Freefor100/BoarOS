@@ -23,15 +23,34 @@ static inline uint64_t accounting_counter(void)
 
 /* 只有实际执行本栈的CPU能写执行片段，入口/返回/切栈均已关闭IRQ。
  * 远端查询持调度域固定owner及task存储；序列只覆盖数值发布，写者不等待。 */
-static inline void accounting_write_begin(struct kernel_cpu *cpu)
+static inline void accounting_write_start(struct kernel_cpu *cpu)
 {
 #if BOAROS_MAX_CPUS > 1
     uint64_t sequence=__atomic_load_n(&cpu->accounting_sequence,__ATOMIC_RELAXED);
     __atomic_store_n(&cpu->accounting_sequence,sequence+1,__ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
 #else
     (void)cpu;
 #endif
+}
+
+static inline void accounting_write_begin(struct kernel_cpu *cpu)
+{
+    accounting_write_start(cpu);
+#if BOAROS_MAX_CPUS > 1
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+static inline uint64_t accounting_write_begin_at_counter(struct kernel_cpu *cpu)
+{
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+    /* The counter read starts with a full dbar. It also orders the odd
+     * sequence before all counter stores in this interval. */
+    accounting_write_start(cpu);
+#else
+    accounting_write_begin(cpu);
+#endif
+    return accounting_counter();
 }
 static inline void accounting_write_end(struct kernel_cpu *cpu)
 {
@@ -326,14 +345,13 @@ void kernel_cpu_account_user_trap_begin(void)
         if (!accounting_initialize(cpu)) return;
         task = cpu->accounting_owner;
     }
-    accounting_write_begin(cpu);
-    uint64_t now = accounting_counter();
+    uint64_t now = accounting_write_begin_at_counter(cpu);
     uint64_t started = __atomic_load_n(&cpu->accounting_started_ticks, __ATOMIC_RELAXED);
     if (__builtin_expect(now < started, 0)) __builtin_trap();
     uint64_t elapsed = now - started;
-    uint64_t is_nice = -(uint64_t)(task->accounting_mode == ACCOUNT_NICE);
-    accounting_add(&cpu->accounting_nice_ticks, elapsed & is_nice);
-    accounting_add(&cpu->accounting_user_ticks, elapsed & ~is_nice);
+    uint64_t *counter = task->accounting_mode == ACCOUNT_NICE
+        ? &cpu->accounting_nice_ticks : &cpu->accounting_user_ticks;
+    accounting_add(counter, elapsed);
     __atomic_store_n(&cpu->accounting_started_ticks, now, __ATOMIC_RELAXED);
     __atomic_store_n(&task->accounting_mode, ACCOUNT_KERNEL, __ATOMIC_RELAXED);
     accounting_write_end(cpu);
@@ -379,8 +397,7 @@ void kernel_cpu_account_user_return(void)
         if (!accounting_initialize(cpu)) __builtin_trap();
         task = cpu->accounting_owner;
     }
-    accounting_write_begin(cpu);
-    uint64_t now = accounting_counter();
+    uint64_t now = accounting_write_begin_at_counter(cpu);
     uint64_t started = __atomic_load_n(&cpu->accounting_started_ticks, __ATOMIC_RELAXED);
     if (__builtin_expect(now < started, 0)) __builtin_trap();
     accounting_add(&cpu->accounting_kernel_ticks, now - started);

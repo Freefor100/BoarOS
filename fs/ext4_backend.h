@@ -78,6 +78,7 @@ struct lwext4_node {
     uint32_t last_write_coarse_nsec;
     uint32_t last_write_epoch_gen;
     uint32_t time_queried;
+    uint32_t stat_seq;
     uint64_t time_version[3];
     struct lwext4_node *dirty_next, **dirty_previous;
 #if BOAROS_MAX_CPUS > 1

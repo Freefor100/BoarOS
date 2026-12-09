@@ -166,7 +166,7 @@ int kernel_devpts_publish(struct kernel_vfs_mount *mount, void *pair,
 {
     struct devpts_mount *m = devpts(mount);
     if (!m || !pair || !owner || *owner) return -KERNEL_EINVAL;
-    KERNEL_LOCK_SCOPE(guard);
+    VFS_NAMESPACE_SCOPE(guard);
     kernel_vfs_namespace_lock(mount, &guard);
     if (m->instance.quiescing) return -KERNEL_EIO;
     uintptr_t irq = arch_interrupt_save();

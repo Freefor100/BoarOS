@@ -736,7 +736,12 @@ static int truncate_inode(struct kernel_vfs_node *n,uint64_t size,uint64_t *actu
     if (i->hugetlb) kernel_hugetlb_file_remove(i->hugetlb,size/ARCH_MMU_HUGE_SIZE,UINT64_MAX);
     else if (size<=i->size) kernel_memory_object_truncate(i->memory,size);
     if (i->capability) remove_attribute(tm(n->instance),i,i->capability);
-    i->mode=n->mode=kernel_vfs_write_mode(n->mode,n->gid);
+    uint32_t mode = kernel_vfs_write_mode(n->mode, n->gid);
+    if (n->mode != mode) {
+        vfs_seq_write_begin(&n->attr_seq);
+        i->mode = n->mode = mode;
+        vfs_seq_write_end(&n->attr_seq);
+    }
     struct kernel_vfs_timespec time=now();
     KERNEL_RAW_SCOPE(metadata,&n->io_lock.metadata);
     i->size=size; i->ctime=i->mtime=time; *actual=size; *changed=1; return 0;
@@ -1096,7 +1101,7 @@ int kernel_tmpfs_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
         (flags&KERNEL_MFD_ALLOW_SEALING) ? 0 : KERNEL_SEAL_SEAL;
     KERNEL_SERVICE_SCOPE(service);
     {
-        KERNEL_LOCK_SCOPE(namespace);
+        VFS_NAMESPACE_SCOPE(namespace);
         kernel_vfs_namespace_lock(&m->mount,&namespace);
         if (m->next_inode==UINT64_MAX) {
             release_backing(m,i);
@@ -1455,7 +1460,7 @@ static int devtmpfs_block_nodes(struct kernel_block_device *const *devices,
     struct kernel_vfs_mount *mount = kernel_vfs_path_mount(devtmpfs_root);
     KERNEL_LOCK_SCOPE(mutation);
     kernel_vfs_mutation_lock(mount, &mutation);
-    KERNEL_LOCK_SCOPE(namespace);
+    VFS_NAMESPACE_SCOPE(namespace);
     kernel_vfs_namespace_lock(mount, &namespace);
     const struct kernel_credentials *previous = kernel_credentials_override(kernel_credentials_initial());
     int error = 0;

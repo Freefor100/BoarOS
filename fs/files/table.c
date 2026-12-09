@@ -9,6 +9,7 @@
 #include <kernel/mqueue.h>
 #include <kernel/tmpfs.h>
 #include <kernel/task.h>
+#include <kernel/task_state.h>
 #include <kernel/namespace.h>
 #include <kernel/credentials.h>
 #include "../vfs_internal.h"
@@ -682,6 +683,66 @@ void kernel_files_install_reserved(struct kernel_files_fd_reservation *reservati
     reservation->files=NULL;
 }
 
+bool kernel_files_install_unreserved_next(struct kernel_files *files,
+    uint32_t flags, struct kernel_open_file_description **owner, uint32_t *fd_out)
+{
+    KERNEL_FILES_SCOPE(guard, files);
+    struct kernel_files_record *record = files->record;
+    uint32_t fd = record->next_fd;
+    if (fd >= record->statistics.capacity || fd >= files->nofile_limit)
+        return false;
+    struct kernel_file_slot *slot = &record->slots[fd];
+    if (slot->description || slot->flags) return false;
+    occupy_fd_locked(record, fd);
+    publish_fd_locked(record, slot, flags, owner);
+    *fd_out = fd;
+    return true;
+}
+
+static inline bool files_sole_owner(const struct kernel_files *files)
+{
+    struct kernel_task *task = arch_current_thread_get();
+    return task && files == &task->files && task->arch.user_mode == 1U &&
+        __atomic_load_n(&files->record->references, __ATOMIC_ACQUIRE) == 1U;
+}
+
+struct kernel_open_file_description *kernel_files_take_cached_description(struct kernel_files *files)
+{
+    struct kernel_files_record *record = files->record;
+    if (__builtin_expect(files_sole_owner(files), 1)) {
+        struct kernel_open_file_description *cached = record->cached_description;
+        if (cached) record->cached_description = NULL;
+        return cached;
+    }
+    if (!__atomic_load_n(&record->cached_description, __ATOMIC_RELAXED)) return NULL;
+    KERNEL_FILES_SCOPE(guard, files);
+    struct kernel_open_file_description *cached = record->cached_description;
+    if (cached) record->cached_description = NULL;
+    return cached;
+}
+
+void kernel_files_return_cached_description(struct kernel_files *files,
+    struct kernel_open_file_description *description)
+{
+    if (!description) return;
+    struct kernel_files_record *record = files->record;
+    if (description->heap == files->heap && !record->retired) {
+        if (__builtin_expect(files_sole_owner(files), 1)) {
+            if (!record->cached_description) {
+                record->cached_description = description;
+                return;
+            }
+        } else if (!__atomic_load_n(&record->cached_description, __ATOMIC_RELAXED)) {
+            KERNEL_FILES_SCOPE(guard, files);
+            if (!record->retired && !record->cached_description) {
+                record->cached_description = description;
+                return;
+            }
+        }
+    }
+    kernel_heap_release(description->heap, description);
+}
+
 enum kernel_files_status kernel_files_install_new_owned_at(
     struct kernel_files *files,
     uint32_t fd,
@@ -1056,7 +1117,13 @@ static enum kernel_files_status release_detached(
                                        &files->record->record_locks, files->heap);
         }
     }
-    enum kernel_open_file_status status = kernel_open_file_release(&description);
+    struct kernel_open_file_description *recycled = NULL;
+    enum kernel_open_file_status status =
+        cleanup && !files->record->retired &&
+        description->kind == KERNEL_OPEN_FILE_KIND_REGULAR
+            ? kernel_open_file_release_recycle(&description, &recycled)
+            : kernel_open_file_release(&description);
+    if (recycled) kernel_files_return_cached_description(files, recycled);
     if (status == KERNEL_OPEN_FILE_STATUS_OK) return KERNEL_FILES_STATUS_OK;
     if (status != KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED || !description)
         return KERNEL_FILES_STATUS_STATE;
@@ -1599,6 +1666,10 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
         __builtin_trap();
     enum kernel_files_status status=kernel_files_drain_file_cleanup(files);
     if (status) return status;
+    if (files->record->cached_description) {
+        kernel_heap_release(files->heap, files->record->cached_description);
+        files->record->cached_description = NULL;
+    }
     kernel_heap_release(files->heap, files->record->slots);
     if (files->record->occupied != files->record->inline_occupied)
         kernel_heap_release(files->heap, files->record->occupied);

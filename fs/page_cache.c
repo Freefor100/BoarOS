@@ -4729,7 +4729,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
                            (uint64_t)(record == NULL)) != 0U), 0))
         return 0;
 #if BOAROS_MAX_CPUS > 1
-#if defined(__loongarch__)
+#if defined(__loongarch__) && !ARCH_UACCESS_NATIVE
     struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
     void *destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
     if (!destination) return 0;
@@ -6328,7 +6328,7 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
     size_t copied = length;
     bool newly_dirty = false;
     {
-#if defined(__loongarch__)
+#if defined(__loongarch__) && !ARCH_UACCESS_NATIVE
         struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release))) = {0};
         const void *bytes = kernel_mm_borrow_ready_user(source->mm, address, false, &mapping);
         if (!bytes) return 0;

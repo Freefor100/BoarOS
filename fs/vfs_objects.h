@@ -27,6 +27,7 @@ struct kernel_vfs_instance {
     const struct kernel_vfs_backend *ops;
     void *backend_data;
     struct kernel_mutex namespace_lock;
+    uint32_t namespace_seq; /* Seqlock for serial-namespace lock-free readers. */
     struct kernel_rwlock reconfiguration; /* Namespace mutation/new writer versus live remount. */
     struct kernel_heap *heap;
     struct kernel_namespace *user_owner;
@@ -118,6 +119,8 @@ struct kernel_vfs_node {
 #endif
     /* Directory entries use a separate qualification from file data I/O. */
     struct kernel_rwlock namespace_lock;
+    uint32_t namespace_seq; /* Seqlock for directory/mode/owner/ACL write mutations. */
+    uint32_t attr_seq; /* Seqlock for rare inode attribute/SUID mutations under io_lock. */
     uint32_t uid, gid;
     uint8_t attributes; /* Three Linux inode flags, published after backend acceptance. */
     uint8_t file_seals; /* Protected by the inode I/O qualification. */
@@ -383,6 +386,9 @@ struct kernel_vfs_backend {
     /* The caller owns the inode I/O writer and has validated the write. */
     int (*write_timestamps)(struct kernel_vfs_node *);
     int (*stat)(const struct kernel_vfs_file *file,
+        struct kernel_vfs_stat *stat);
+    /* Lock-free snapshot of cached attributes for an already-pinned live file. */
+    bool (*stat_cached)(const struct kernel_vfs_file *file,
         struct kernel_vfs_stat *stat);
     /* Metadata-only lookup of a regular entry in a namespace-qualified directory. */
     int (*stat_inode)(struct kernel_vfs_mount *, struct kernel_vfs_node *parent,

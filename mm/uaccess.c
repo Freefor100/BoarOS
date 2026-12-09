@@ -85,9 +85,13 @@ static inline int copy_ready_short(struct kernel_mm *mm,uint64_t address,void *b
 #if ARCH_UACCESS_NATIVE
 static inline int local_user_mm(const struct kernel_mm *mm)
 {
-    return mm && mm->state==KERNEL_MM_LIVE && mm->record &&
-        kernel_cpu_current()->active_mm_record==mm->record &&
-        kernel_task_has_user_context(kernel_task_current());
+    const struct kernel_cpu *cpu = kernel_cpu_current();
+    const struct kernel_task *task = cpu->current;
+    return mm && mm->state == KERNEL_MM_LIVE && mm->record &&
+        cpu->active_mm_record == mm->record && task &&
+        task->arch.user_mode == 1U &&
+        task->state == KERNEL_THREAD_STATE_RUNNING &&
+        (!BOAROS_LOCK_DEBUG || kernel_task_has_user_context(task));
 }
 
 static enum kernel_uaccess_status resolve_copy_fault(struct kernel_mm *mm,
@@ -97,58 +101,111 @@ static enum kernel_uaccess_status resolve_copy_fault(struct kernel_mm *mm,
     return access_status(kernel_mm_resolve_user_fault(mm,kernel_user_access_address(address),access));
 }
 
-static enum kernel_uaccess_status local_copy(struct kernel_mm *mm,uint64_t user,
-    void *buffer,size_t size,size_t *copied,int writing)
+static __attribute__((noinline)) enum kernel_uaccess_status local_copy_slow(
+    struct kernel_mm *mm, uint64_t user, void *buffer, size_t size,
+    size_t *copied, int writing, struct arch_uaccess_result result)
 {
-    *copied=0;
-    while (*copied<size) {
-        size_t remaining=size-*copied;
-#if BOAROS_COST_DIAGNOSTICS
-        struct kernel_cost_tag tag=kernel_cost_capture();uint64_t start=kernel_cost_clock();
-#endif
-        struct arch_uaccess_result result=writing ?
-            arch_copy_to_user((void *)(uintptr_t)(user+*copied),(char *)buffer+*copied,remaining) :
-            arch_copy_from_user((char *)buffer+*copied,(void *)(uintptr_t)(user+*copied),remaining);
-        if (result.remaining>remaining) __builtin_trap();
-        size_t done=remaining-result.remaining;
-#if BOAROS_COST_DIAGNOSTICS
-        kernel_cost_add_tag(tag,COST_UACCESS_COPY_TICKS,kernel_cost_clock()-start);
-        kernel_cost_add_tag(tag,COST_UACCESS_COPY_BYTES,done);
-#endif
-        if (writing) COST_ADD(COPY_TO_USER,done);
-        else {COST_ADD(COPY_FROM_USER,done);COST_IO_ADD(3,done);}
-        *copied+=done;
+    size_t remaining = size;
+    for (;;) {
+        if (result.remaining > remaining) __builtin_trap();
+        size_t done = remaining - result.remaining;
+        if (writing) COST_ADD(COPY_TO_USER, done);
+        else { COST_ADD(COPY_FROM_USER, done); COST_IO_ADD(3, done); }
+        *copied += done;
         if (!result.remaining) return KERNEL_UACCESS_STATUS_OK;
         /* The hardware fault already returned through its recovery PC. No
          * nested trap frame remains while the common resolver may sleep. */
-        enum kernel_uaccess_status status=resolve_copy_fault(mm,user+*copied,
-            writing?KERNEL_MM_WRITE:KERNEL_MM_READ,result.cause);
+        enum kernel_uaccess_status status = resolve_copy_fault(mm, user + *copied,
+            writing ? KERNEL_MM_WRITE : KERNEL_MM_READ, result.cause);
         if (status) return status;
+        if (*copied >= size) return KERNEL_UACCESS_STATUS_OK;
+        remaining = size - *copied;
+#if BOAROS_COST_DIAGNOSTICS
+        struct kernel_cost_tag tag = kernel_cost_capture();
+        uint64_t start = kernel_cost_clock();
+#endif
+        result = writing ?
+            arch_copy_to_user((void *)(uintptr_t)(user + *copied), (char *)buffer + *copied, remaining) :
+            arch_copy_from_user((char *)buffer + *copied, (void *)(uintptr_t)(user + *copied), remaining);
+#if BOAROS_COST_DIAGNOSTICS
+        size_t step = result.remaining <= remaining ? remaining - result.remaining : 0;
+        kernel_cost_add_tag(tag, COST_UACCESS_COPY_TICKS, kernel_cost_clock() - start);
+        kernel_cost_add_tag(tag, COST_UACCESS_COPY_BYTES, step);
+#endif
     }
-    return KERNEL_UACCESS_STATUS_OK;
 }
 
-static enum kernel_uaccess_status local_string(struct kernel_mm *mm,char *buffer,
-    uint64_t user,size_t capacity,size_t *length)
+static inline enum kernel_uaccess_status local_copy(struct kernel_mm *mm, uint64_t user,
+    void *buffer, size_t size, size_t *copied, int writing)
 {
-    size_t copied=0;
-    uint64_t canonical = kernel_user_access_address(user);
-    while (copied<capacity) {
-        uint64_t current=canonical+copied;
-        if (current>=ARCH_MMU_USER_LIMIT) break;
-        size_t count=capacity-copied;
-        if (count>ARCH_MMU_USER_LIMIT-current) count=ARCH_MMU_USER_LIMIT-current;
-        struct arch_uaccess_result result=arch_copy_string_from_user(buffer+copied,
-            (const char *)(uintptr_t)(user + copied),count);
-        if (result.remaining>count) __builtin_trap();
-        copied+=count-result.remaining;*length=copied;
-        if (!result.cause) return result.remaining ? KERNEL_UACCESS_STATUS_OK :
-            copied==capacity ? KERNEL_UACCESS_STATUS_TOO_LONG : KERNEL_UACCESS_STATUS_FAULT;
-        enum kernel_uaccess_status status=resolve_copy_fault(mm,user+copied,KERNEL_MM_READ,result.cause);
-        if (status) return status;
+#if BOAROS_COST_DIAGNOSTICS
+    struct kernel_cost_tag tag = kernel_cost_capture();
+    uint64_t start = kernel_cost_clock();
+#endif
+    struct arch_uaccess_result result = writing ?
+        arch_copy_to_user((void *)(uintptr_t)user, buffer, size) :
+        arch_copy_from_user(buffer, (void *)(uintptr_t)user, size);
+#if BOAROS_COST_DIAGNOSTICS
+    size_t step = result.remaining <= size ? size - result.remaining : 0;
+    kernel_cost_add_tag(tag, COST_UACCESS_COPY_TICKS, kernel_cost_clock() - start);
+    kernel_cost_add_tag(tag, COST_UACCESS_COPY_BYTES, step);
+#endif
+    if (__builtin_expect(result.remaining == 0U, 1)) {
+        if (writing) COST_ADD(COPY_TO_USER, size);
+        else { COST_ADD(COPY_FROM_USER, size); COST_IO_ADD(3, size); }
+        *copied = size;
+        return KERNEL_UACCESS_STATUS_OK;
     }
-    *length=copied;
+    *copied = 0U;
+    return local_copy_slow(mm, user, buffer, size, copied, writing, result);
+}
+
+static __attribute__((noinline)) enum kernel_uaccess_status local_string_slow(
+    struct kernel_mm *mm, char *buffer, uint64_t user, size_t capacity,
+    size_t *length, size_t copied, size_t count, struct arch_uaccess_result result)
+{
+    uint64_t canonical = kernel_user_access_address(user);
+    for (;;) {
+        if (result.remaining > count) __builtin_trap();
+        copied += count - result.remaining;
+        *length = copied;
+        if (!result.cause) {
+            return result.remaining ? KERNEL_UACCESS_STATUS_OK :
+                copied == capacity ? KERNEL_UACCESS_STATUS_TOO_LONG : KERNEL_UACCESS_STATUS_FAULT;
+        }
+        enum kernel_uaccess_status status = resolve_copy_fault(mm, user + copied,
+            KERNEL_MM_READ, result.cause);
+        if (status) return status;
+        if (copied >= capacity) break;
+        uint64_t current = canonical + copied;
+        if (current >= ARCH_MMU_USER_LIMIT) break;
+        count = capacity - copied;
+        if (count > ARCH_MMU_USER_LIMIT - current) count = ARCH_MMU_USER_LIMIT - current;
+        result = arch_copy_string_from_user(buffer + copied,
+            (const char *)(uintptr_t)(user + copied), count);
+    }
+    *length = copied;
     return KERNEL_UACCESS_STATUS_FAULT;
+}
+
+static inline enum kernel_uaccess_status local_string(struct kernel_mm *mm, char *buffer,
+    uint64_t user, size_t capacity, size_t *length)
+{
+    uint64_t canonical = kernel_user_access_address(user);
+    if (__builtin_expect(canonical >= ARCH_MMU_USER_LIMIT, 0)) {
+        *length = 0U;
+        return KERNEL_UACCESS_STATUS_FAULT;
+    }
+    size_t count = capacity;
+    if (__builtin_expect(count > ARCH_MMU_USER_LIMIT - canonical, 0))
+        count = ARCH_MMU_USER_LIMIT - canonical;
+    struct arch_uaccess_result result = arch_copy_string_from_user(buffer,
+        (const char *)(uintptr_t)user, count);
+    if (__builtin_expect(!result.cause && result.remaining && result.remaining <= count, 1)) {
+        *length = count - result.remaining;
+        return KERNEL_UACCESS_STATUS_OK;
+    }
+    return local_string_slow(mm, buffer, user, capacity, length, 0U, count, result);
 }
 #endif
 
@@ -445,7 +502,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
     struct kernel_mm *mm, uint64_t user_destination, const void *kernel_source,
     size_t size, size_t *bytes_copied)
 {
-#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64))
+#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64) || defined(__loongarch__))
     /* The active caller needs no pin cursor for a one-shot copy. The
      * fault resolver still handles an absent or protected destination. */
     int native = local_user_mm(mm);
@@ -488,7 +545,7 @@ enum kernel_uaccess_status kernel_copy_to_user(
 #endif
     if (size>first && size-first<=BOAROS_PAGE_SIZE && mm && kernel_source &&
         bytes_copied && !kernel_user_range_check(user_destination,size)
-#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64))
+#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64) || defined(__loongarch__))
         && !native
 #elif ARCH_UACCESS_NATIVE
         && !local_user_mm(mm)
