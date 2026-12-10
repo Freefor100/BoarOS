@@ -1673,16 +1673,33 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     uint64_t now=kernel_time_raw_ns(),refill=0;
     bool grouped=kernel_cgroup_cpu_active();
     int parked=blocked && current->state==KERNEL_THREAD_STATE_BLOCKED;
+    bool handing_off=parked && head && !grouped;
+    struct kernel_task *normal=head?head->owner:0;
+    if (!blocked && !rotate && !voluntary && !cpu->rotate_other && !grouped &&
+        cpu->runqueue.count==1 && ready_wait_fair(normal) && ready_wait_fair(current) &&
+        normal->scheduling.nice==current->scheduling.nice) {
+        uint64_t elapsed=now-cpu->rt_bandwidth.last_account_ns;
+        uint64_t minimum=fair_run_minimum(&current->scheduling);
+        /* Wall time bounds the uncharged execution time. While even that
+         * bound leaves the running task below its minimum, this peer only
+         * needs a deadline. Account actual execution at the next decision. */
+        if (elapsed+current->scheduling.fair_slice_used<minimum) {
+            if (!consumed) (void)kernel_cpu_consume_schedule(cpu);
+            *deadline=scheduler_deadline_with_wait_locked(cpu,ready_wait_delay(cpu,normal));
+            return 1;
+        }
+    }
     /* A committed ordinary waiter is leaving this CPU. It is already out
      * of selection, so charge its fair runtime once at old-stack handoff. */
-    account_cpu_interval(cpu,now,parked && head && !grouped);
+    account_cpu_interval(cpu,now,handing_off);
     if(grouped) {
         head=cgroup_ready_pick(cpu,&cpu->runqueue,head,now);
         refill=kernel_cgroup_cpu_throttled(current,now);
         note_cgroup_refill(&cpu->runqueue,refill);
     }
-    struct kernel_task *normal=head?head->owner:0;
-    struct kernel_task *oldest=ready_wait_head(cpu,normal,parked);
+    normal=head?head->owner:0;
+    struct kernel_task *oldest=handing_off && cpu->runqueue.count==1 ? NULL :
+        ready_wait_head(cpu,normal,parked);
     struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,parked);
     if (blocked) {
         /* 唤醒在选择后继前到达时，当前栈仍归自己，无需切走再取回。 */

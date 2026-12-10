@@ -56,7 +56,8 @@ enum physical_page_status __real_physical_page_allocate(struct physical_page_all
 enum physical_page_status __wrap_physical_page_allocate(struct physical_page_allocator *a,uint64_t *address)
 {
     __atomic_fetch_add(&allocation_calls,1,__ATOMIC_RELAXED);
-    if (table_oom && ++table_allocations==2) {
+    /* Keep the failure in force if the fault drops its gate and retries. */
+    if (table_oom && ++table_allocations>=2) {
         __atomic_store_n(&oom_preparing,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&oom_observed,__ATOMIC_ACQUIRE)) sched_yield();
         return PHYSICAL_PAGE_STATUS_EMPTY;

@@ -197,8 +197,9 @@ enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *,
 enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_space *,
     uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
     uint32_t permissions, struct kernel_mm_retirement *);
-/* With a live leaf slot and an owned replacement, report when break-before-make
- * has already retired the old translation before installing the new frame. */
+/* A caller requesting the break-before-make result holds the MM metadata guard
+ * with interrupts masked. On true the caller receives the detached page owner
+ * via the cookie. Otherwise the retirement batch receives it. */
 enum arch_mmu_status aarch64_user_cow_replace_fault(struct arch_mmu_user_space *,
     uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
     uint32_t permissions, struct kernel_mm_retirement *, bool *synchronized);

@@ -492,16 +492,8 @@ enum kernel_scheduler_status validate_queues(void)
     return validate_queues_locked();
 }
 
-void kernel_scheduler_switch_finish(void)
+static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cpu)
 {
-    struct kernel_cpu *cpu = kernel_cpu_current();
-    if (!cpu->switch_previous) return;
-#if BOAROS_USER_SMP
-    {
-        KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
-        if (scheduler_finish_local_locked(cpu)) return;
-    }
-#endif
     struct kernel_wait_cursor joined;
     struct kernel_ptrace_notice traced;
     int notify = 0,trace_notify=0;
@@ -519,6 +511,19 @@ void kernel_scheduler_switch_finish(void)
     }
     if (notify) kernel_wait_cursor_wake(&joined, 1);
     if (trace_notify) kernel_ptrace_switch_notify(&traced);
+}
+
+void kernel_scheduler_switch_finish(void)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (!cpu->switch_previous) return;
+#if BOAROS_USER_SMP
+    {
+        KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
+        if (scheduler_finish_local_locked(cpu)) return;
+    }
+#endif
+    finish_switch_shared(cpu);
 }
 
 enum kernel_scheduler_status scheduler_switch_current_away(struct kernel_task *previous)

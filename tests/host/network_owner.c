@@ -759,6 +759,12 @@ enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *t,
 }
 enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *t)
 {CHECK(remote_testing && t->generation);*t=(struct kernel_wait_token){0};return KERNEL_SCHEDULER_STATUS_OK;}
+enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_token *token,
+    enum kernel_wait_wake_reason *reason)
+{
+    enum kernel_scheduler_status status=kernel_wait_park(token,reason);
+    return status ? status : kernel_wait_finish(token);
+}
 enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *m,void *out,uint64_t in,size_t n,size_t *copied)
 {
     (void)m;CHECK(!caller_owns_protocol() && !kernel_cpu_current()->raw_locks);*copied=n<user_remaining?n:user_remaining;

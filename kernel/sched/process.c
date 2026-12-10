@@ -3847,9 +3847,10 @@ int kernel_task_prepare_user_return(void)
     }
     struct kernel_task *task = cpu->current;
     if (task == 0 || task->arch.user_mode != 1U) return 0;
-    if (task->files.state==KERNEL_FILES_LIVE) (void)kernel_files_drain_file_cleanup(&task->files);
-    kernel_mm_drain_sources(&task->mm);
-    (void)kernel_vfs_reap_mounts();
+    if (kernel_files_has_cleanup(&task->files)) (void)kernel_files_drain_file_cleanup(&task->files);
+    if (kernel_mm_has_retired_sources(&task->mm)) kernel_mm_drain_sources(&task->mm);
+    if (__atomic_load_n(&kernel_vfs_reap_pending,__ATOMIC_ACQUIRE) || kernel_cgroup_memory_pending())
+        (void)kernel_vfs_reap_mounts();
     uint64_t address = task->set_tid_address;
     if (address) {
         task->set_tid_address = 0U;
