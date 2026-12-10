@@ -1414,7 +1414,7 @@ enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *space
 
 static bool replace_cow_slot(struct arch_mmu_user_space *space, uint64_t address,
     uint64_t *slot, uint64_t cookie, uint64_t replacement, uint32_t permissions,
-    uint32_t order, struct kernel_mm_retirement *retired)
+    uint32_t order, struct kernel_mm_retirement *retired, bool caller_releases_synchronized)
 {
     permissions = preserve_leaf_type(cookie, permissions);
     if (aarch64_mte_storage_active()) {
@@ -1424,7 +1424,8 @@ static bool replace_cow_slot(struct arch_mmu_user_space *space, uint64_t address
     }
     bool synchronized = replace_user_leaf(space, address, slot,
         user_leaf(replacement, permissions, 0, order), order);
-    kernel_mm_retirement_add_order(retired, cookie & PTE_ADDRESS_MASK, order, 0);
+    if (!synchronized || !caller_releases_synchronized)
+        kernel_mm_retirement_add_order(retired, cookie & PTE_ADDRESS_MASK, order, 0);
     return synchronized;
 }
 
@@ -1440,7 +1441,25 @@ enum arch_mmu_status aarch64_user_cow_replace_fault(struct arch_mmu_user_space *
         return ARCH_MMU_STATUS_INVALID;
     status = cow_slot_status(slot, cookie);
     if (status) return status;
-    bool completed = replace_cow_slot(space, address, slot, cookie, replacement, permissions, 0, retired);
+    bool completed;
+    if (BOAROS_MAX_CPUS > 1 && synchronized &&
+        (cookie & PTE_VALID) && !leaf_tagged(cookie) &&
+        (permissions & ~ARCH_MMU_USER) == (ARCH_MMU_READ | ARCH_MMU_WRITE)) {
+        /* The fault holds the metadata guard and a stable base-page slot.
+         * Finish the broadcast before making the new physical page visible.
+         * No instruction runs on the replaced leaf before the final ISB. */
+        *slot = 0;
+        __asm__ volatile("dsb ishst" ::: "memory");
+        invalidate_address((uint64_t)space->asid << AARCH64_ASID_SHIFT,
+                           address >> BOAROS_PAGE_SHIFT);
+        __asm__ volatile("dsb ish" ::: "memory");
+        *slot = user_leaf(replacement, permissions, 0, 0);
+        __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
+        completed = true;
+    } else {
+        completed = replace_cow_slot(space, address, slot, cookie, replacement,
+                                     permissions, 0, retired, synchronized != NULL);
+    }
     if (synchronized) *synchronized = completed;
     return ARCH_MMU_STATUS_OK;
 }
@@ -1484,7 +1503,7 @@ enum arch_mmu_status arch_mmu_user_cow_commit_order(struct arch_mmu_user_space *
         retired->count >= KERNEL_MM_RETIRE_CAPACITY ||
         !physical_page_owned_order(space->allocator, replacement, order)) return ARCH_MMU_STATUS_INVALID;
 
-    replace_cow_slot(space, address, slot, cookie, replacement, permissions, order, retired);
+    replace_cow_slot(space, address, slot, cookie, replacement, permissions, order, retired, false);
     return ARCH_MMU_STATUS_OK;
 }
 

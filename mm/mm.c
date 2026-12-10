@@ -9307,6 +9307,16 @@ prepare_memory_tables:
     }
     if (lazy_retired) lazy_drain(record);
 memory_tables_changed:
+#if defined(BOAROS_ARCH_AARCH64)
+    if (cow_synchronized) {
+        /* The existing anonymous leaf needed no tables or backing object.
+         * The broadcast has completed, so return its detached mapping owner
+         * and the copy-source reference together, outside metadata. */
+        uint64_t references[2] = {old, old};
+        physical_page_release_batch(allocator, references, 2);
+        return KERNEL_MM_STATUS_OK;
+    }
+#endif
 #if !defined(BOAROS_ARCH_LOONGARCH)
     if (window.mask) release_unused_anonymous_neighbours(allocator,&window);
 #endif
@@ -9347,13 +9357,6 @@ memory_tables_changed:
 #else
             __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
 #endif
-        } else
-#endif
-#if defined(BOAROS_ARCH_AARCH64)
-        if (cow_synchronized) {
-            /* BBM invalidated the old translation before the new PTE was
-             * visible. Drop the mapping and copy references outside metadata. */
-            kernel_mm_retirement_release(allocator, &batch);
         } else
 #endif
 #if BOAROS_MAX_CPUS > 1
