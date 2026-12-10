@@ -171,27 +171,30 @@ void scheduler_fair_account(struct kernel_task *task,uint64_t total)
 static void settle_switch(struct kernel_cpu *cpu,struct kernel_task *previous,
     struct kernel_task *next)
 {
-    uint64_t now=accounting_counter();
+    uint64_t now=accounting_write_begin_at_counter(cpu);
     if (!cpu->accounting_owner) {
         cpu->accounting_owner=previous;
         cpu->accounting_started_ticks=now;
         cpu->accounting_dispatch_ticks=now;
     }
     if (cpu->accounting_owner!=previous) __builtin_trap();
-    accounting_write_begin(cpu);
     account_time(cpu,now);
     /* Both the old task and CPU statistics consume the same closed interval. */
     uint64_t user=__atomic_load_n(&cpu->accounting_user_ticks,__ATOMIC_RELAXED);
     uint64_t nice=__atomic_load_n(&cpu->accounting_nice_ticks,__ATOMIC_RELAXED);
     uint64_t kernel=__atomic_load_n(&cpu->accounting_kernel_ticks,__ATOMIC_RELAXED);
-    accounting_add(&previous->usage.user_ns, kernel_time_ticks_to_ns(user+nice));
-    accounting_add(&previous->usage.kernel_ns, kernel_time_ticks_to_ns(kernel));
+    uint64_t user_ns=__atomic_load_n(&previous->usage.user_ns,__ATOMIC_RELAXED) +
+        kernel_time_ticks_to_ns(user+nice);
+    uint64_t kernel_ns=__atomic_load_n(&previous->usage.kernel_ns,__ATOMIC_RELAXED) +
+        kernel_time_ticks_to_ns(kernel);
+    __atomic_store_n(&previous->usage.user_ns,user_ns,__ATOMIC_RELAXED);
+    __atomic_store_n(&previous->usage.kernel_ns,kernel_ns,__ATOMIC_RELAXED);
     accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_USER], user);
     accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_NICE], nice);
     accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_SYSTEM], kernel);
     accounting_add(&cpu->statistics.switches, 1U);
     __atomic_store_n(&cpu->accounting_nice_ticks,0,__ATOMIC_RELAXED);
-    if(!previous->idle)scheduler_fair_account(previous,previous->usage.user_ns+previous->usage.kernel_ns);
+    if(!previous->idle)scheduler_fair_account(previous,user_ns+kernel_ns);
     __atomic_store_n(&cpu->accounting_user_ticks,0,__ATOMIC_RELAXED);
     __atomic_store_n(&cpu->accounting_kernel_ticks,0,__ATOMIC_RELAXED);
     /* The scheduler still holds the old stack owner while closing this interval. */
