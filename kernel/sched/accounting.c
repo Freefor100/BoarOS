@@ -43,14 +43,22 @@ static inline void accounting_write_begin(struct kernel_cpu *cpu)
 
 static inline uint64_t accounting_write_begin_at_counter(struct kernel_cpu *cpu)
 {
-#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+    /* TIME is a device input. Order the odd sequence store before both
+     * the timestamp and the counter updates with one fence. */
+    accounting_write_start(cpu);
+    uint64_t now;
+    __asm__ volatile("fence rw, iw\n\trdtime %0\n\tfence i, r" : "=r"(now) :: "memory");
+    return now;
+#elif defined(__loongarch__) && BOAROS_MAX_CPUS > 1
     /* The counter read starts with a full dbar. It also orders the odd
      * sequence before all counter stores in this interval. */
     accounting_write_start(cpu);
+    return arch_time_read_ordered();
 #else
     accounting_write_begin(cpu);
-#endif
     return accounting_counter();
+#endif
 }
 static inline void accounting_write_end(struct kernel_cpu *cpu)
 {
@@ -172,12 +180,15 @@ static void settle_switch(struct kernel_cpu *cpu,struct kernel_task *previous,
     if (cpu->accounting_owner!=previous) __builtin_trap();
     accounting_write_begin(cpu);
     account_time(cpu,now);
-    /* task保存已结束执行片段的纳秒值；本CPU的硬件tick只在查询/交接换算。 */
-    accounting_add(&previous->usage.user_ns, kernel_time_ticks_to_ns(accounting_user_ticks(cpu)));
-    accounting_add(&previous->usage.kernel_ns, kernel_time_ticks_to_ns(cpu->accounting_kernel_ticks));
-    accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_USER], cpu->accounting_user_ticks);
-    accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_NICE], cpu->accounting_nice_ticks);
-    accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_SYSTEM], cpu->accounting_kernel_ticks);
+    /* Both the old task and CPU statistics consume the same closed interval. */
+    uint64_t user=__atomic_load_n(&cpu->accounting_user_ticks,__ATOMIC_RELAXED);
+    uint64_t nice=__atomic_load_n(&cpu->accounting_nice_ticks,__ATOMIC_RELAXED);
+    uint64_t kernel=__atomic_load_n(&cpu->accounting_kernel_ticks,__ATOMIC_RELAXED);
+    accounting_add(&previous->usage.user_ns, kernel_time_ticks_to_ns(user+nice));
+    accounting_add(&previous->usage.kernel_ns, kernel_time_ticks_to_ns(kernel));
+    accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_USER], user);
+    accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_NICE], nice);
+    accounting_add(&cpu->statistics.ticks[KERNEL_CPU_TIME_SYSTEM], kernel);
     accounting_add(&cpu->statistics.switches, 1U);
     __atomic_store_n(&cpu->accounting_nice_ticks,0,__ATOMIC_RELAXED);
     if(!previous->idle)scheduler_fair_account(previous,previous->usage.user_ns+previous->usage.kernel_ns);
@@ -363,8 +374,7 @@ void kernel_cpu_account_trap_begin(struct kernel_cpu_account_scope *scope,int us
     struct kernel_cpu *cpu=kernel_cpu_current();
     if (!cpu->accounting_owner && !accounting_initialize(cpu)) return;
     struct kernel_task *task=cpu->accounting_owner;
-    accounting_write_begin(cpu);
-    uint64_t now = accounting_counter();
+    uint64_t now = accounting_write_begin_at_counter(cpu);
     if (user) {
         uint64_t *counter = task->accounting_mode == ACCOUNT_NICE
             ? &cpu->accounting_nice_ticks : &cpu->accounting_user_ticks;

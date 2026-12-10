@@ -293,7 +293,8 @@ int scheduler_select_queued_after_park_locked(struct kernel_cpu *,struct kernel_
 static inline __attribute__((always_inline)) int scheduler_finish_local_locked(struct kernel_cpu *cpu)
 {
     struct kernel_task *previous=cpu->switch_previous;
-    if (!previous || previous==cpu->current || !cpu->current->wait.on_cpu) __builtin_trap();
+    if (!previous || previous==cpu->current ||
+        !__atomic_load_n(&cpu->current->wait.on_cpu,__ATOMIC_RELAXED)) __builtin_trap();
     if (__atomic_load_n(&previous->ptrace,__ATOMIC_ACQUIRE)) return 0;
     unsigned state=__atomic_load_n(&previous->state,__ATOMIC_RELAXED);
     if (!previous->idle && (!scheduler_local_task(previous,cpu) ||

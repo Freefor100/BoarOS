@@ -172,19 +172,30 @@ void kernel_wait_node_remove_locked(struct kernel_wait_node *node)
         __atomic_store_n(&queue->single_poll_interest,0,__ATOMIC_RELEASE);
     __atomic_store_n(&queue->registrations,registrations-1,__ATOMIC_RELEASE);
 }
-void kernel_wait_queue_remove(struct kernel_wait_node *node)
+static __attribute__((noinline)) void remove_linked_node(struct kernel_wait_node *node,
+    struct kernel_wait_queue *queue)
 {
-    if (!node) return;
     /* Caller owns the source, or serializes source detach (epoll POLLFREE).
      * Never capture borrow_owner here: a detached source may already be gone. */
-    for (;;) {
-        struct kernel_wait_queue *queue=__atomic_load_n(&node->queue,__ATOMIC_ACQUIRE);
-        if (!queue) return;
-        KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
-        if (node->queue!=queue) continue;
-        kernel_wait_node_remove_locked(node);
-        return;
-    }
+    do {
+        {
+            KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
+            if (node->queue==queue) {
+                kernel_wait_node_remove_locked(node);
+                return;
+            }
+        }
+        queue=__atomic_load_n(&node->queue,__ATOMIC_ACQUIRE);
+    } while (queue);
+}
+static inline void remove_wait_node(struct kernel_wait_node *node)
+{
+    struct kernel_wait_queue *queue=__atomic_load_n(&node->queue,__ATOMIC_ACQUIRE);
+    if (queue) remove_linked_node(node,queue);
+}
+void kernel_wait_queue_remove(struct kernel_wait_node *node)
+{
+    if (node) remove_wait_node(node);
 }
 void kernel_wait_queue_add(struct kernel_wait_queue *queue, struct kernel_wait_node *node)
 {
@@ -520,7 +531,7 @@ static void finish_owner(struct kernel_wait_token *token,struct kernel_wait_reco
 {
     while (record->nodes) {
         struct kernel_wait_node *node=record->nodes;
-        kernel_wait_queue_remove(node);
+        remove_wait_node(node);
         if (kernel_wait_node_references(node)) { kernel_wait_backend_quiesce();continue; }
         record->nodes=node->token_next;
         node->generation=0;node->event_mask=0;node->readiness_mask=0;node->token_next=0;
@@ -559,10 +570,11 @@ enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_toke
 void kernel_wait_switch_finish_locked(struct kernel_task *task)
 {
     struct kernel_wait_record *record = kernel_wait_record_of(task);
-    if (!record->on_cpu) __builtin_trap();
 #if BOAROS_USER_SMP
+    if (!__atomic_load_n(&record->on_cpu,__ATOMIC_RELAXED)) __builtin_trap();
     __atomic_store_n(&record->on_cpu,0,__ATOMIC_RELEASE);
 #else
+    if (!record->on_cpu) __builtin_trap();
     record->on_cpu = 0;
 #endif
     if (record->ready_pending) {
