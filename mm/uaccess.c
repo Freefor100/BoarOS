@@ -210,6 +210,18 @@ static inline enum kernel_uaccess_status local_string(struct kernel_mm *mm, char
 #endif
 
 #if defined(__riscv)
+size_t kernel_try_user_store_load_u64(struct kernel_mm *mm, uint64_t address,
+    uint64_t value, uint64_t *loaded)
+{
+    if ((address & 15U) || user_range_check(address,16) || !local_user_mm(mm)) return 0;
+    COST_SCOPE(copy, UACCESS_COPY_TICKS);
+    size_t copied = riscv_try_user_store_load_u64((uint64_t *)(uintptr_t)address, value, loaded);
+    COST_ADD(UACCESS_COPY_BYTES,copied);
+    if (copied) COST_ADD(COPY_TO_USER,8);
+    if (copied==16) { COST_ADD(COPY_FROM_USER,8); COST_IO_ADD(3,8); }
+    return copied;
+}
+
 int kernel_try_copy_sized16_to_user(struct kernel_mm *mm, uint64_t destination,
     uint64_t length, const void *source)
 {

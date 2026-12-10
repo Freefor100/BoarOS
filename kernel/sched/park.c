@@ -238,15 +238,23 @@ enum kernel_scheduler_status kernel_wait_node_bind(struct kernel_wait_queue *que
     return kernel_wait_node_bind_locked(queue,node,token);
 }
 static enum kernel_scheduler_status prepare_owner(struct kernel_wait_queue *queue,
-    uint64_t deadline, int interruptible, uint32_t readiness_mask,
+    struct kernel_wait_node *node, uint64_t deadline, int interruptible, uint32_t readiness_mask,
     struct kernel_wait_token *token)
 {
     struct kernel_task *task=kernel_wait_current_task();
     if (!task) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     struct kernel_wait_record *record=kernel_wait_record_of(task);
-    if (kernel_wait_record_phase(record)!=KERNEL_WAIT_FINISHED || record->nodes ||
+#if BOAROS_MAX_CPUS > 1
+    uint64_t state=kernel_wait_record_load(record);
+    unsigned phase=(unsigned)(state&3U);
+    uint64_t old_generation=kernel_wait_state_generation(state);
+#else
+    unsigned phase=kernel_wait_record_phase(record);
+    uint64_t old_generation=kernel_wait_record_generation(record);
+#endif
+    if (phase!=KERNEL_WAIT_FINISHED || record->nodes ||
         kernel_wait_record_borrows(record)) __builtin_trap();
-    if (kernel_wait_record_generation(record)==KERNEL_WAIT_GENERATION_MAX ||
+    if (old_generation==KERNEL_WAIT_GENERATION_MAX ||
         (queue && queue->closed)) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     uint64_t generation;
 #if BOAROS_MAX_CPUS > 1
@@ -265,7 +273,7 @@ static enum kernel_scheduler_status prepare_owner(struct kernel_wait_queue *queu
     kernel_wait_record_store(record,generation,KERNEL_WAIT_PREPARED,KERNEL_WAIT_WOKEN);
     *token=(struct kernel_wait_token){task,generation};
     if (queue) {
-        struct kernel_wait_node *node=kernel_wait_default_node(task);
+        if (!node) node=kernel_wait_default_node(task);
         if (node->generation || node->queue || kernel_wait_node_references(node) ||
             (node->task && node->task!=task)) __builtin_trap();
         node->task=task;node->generation=generation;node->readiness_mask=readiness_mask;
@@ -273,6 +281,12 @@ static enum kernel_scheduler_status prepare_owner(struct kernel_wait_queue *queu
         kernel_wait_node_add_locked(queue,node);
     }
     return KERNEL_SCHEDULER_STATUS_OK;
+}
+enum kernel_scheduler_status kernel_wait_prepare_node_locked(struct kernel_wait_queue *queue,
+    struct kernel_wait_node *node, int interruptible, struct kernel_wait_token *token)
+{
+    if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
+    return prepare_owner(queue,node,0,interruptible,0,token);
 }
 static enum kernel_scheduler_status wait_prepare(struct kernel_wait_queue *queue,
     uint64_t deadline,int interruptible,uint32_t readiness_mask,struct kernel_wait_token *token)
@@ -283,10 +297,10 @@ static enum kernel_scheduler_status wait_prepare(struct kernel_wait_queue *queue
     if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
     if (queue) {
         KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
-        return prepare_owner(queue,deadline,interruptible,readiness_mask,token);
+        return prepare_owner(queue,NULL,deadline,interruptible,readiness_mask,token);
     }
     KERNEL_IRQ_SCOPE(irq);
-    return prepare_owner(NULL,deadline,interruptible,0,token);
+    return prepare_owner(NULL,NULL,deadline,interruptible,0,token);
 }
 enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *queue,
     uint64_t deadline,int interruptible,struct kernel_wait_token *token)

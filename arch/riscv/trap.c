@@ -458,8 +458,11 @@ void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
     uint64_t live_status;
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) {
         if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
-            if (__atomic_load_n(&kernel_task_current()->ptrace, __ATOMIC_ACQUIRE))
-                kernel_ptrace_user_return(kernel_task_current(), frame);
+            /* This return frame belongs to the same task even if trace or
+             * CPU0 service temporarily moves the executing kernel stack. */
+            struct kernel_task *task = kernel_cpu_current()->current;
+            if (__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE))
+                kernel_ptrace_user_return(task, frame);
             for (;;) {
                 if (kernel_task_prepare_user_return()) {
                     riscv_signal_prepare_user_return(frame);
@@ -468,7 +471,6 @@ void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
                         kernel_scheduler_leave_user_service();
 #endif
                 }
-                struct kernel_task *task = kernel_task_current();
                 if (task->ptrace) kernel_ptrace_user_return(task, frame);
                 if (__builtin_expect(task->rseq.pending, 0) &&
                     kernel_rseq_resume(task, &frame->sepc))

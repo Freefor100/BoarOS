@@ -421,6 +421,19 @@ static uint64_t lazy_next_birth(void)
     return birth;
 }
 
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1 && !BOAROS_COST_DIAGNOSTICS
+#define MM_FAULT_REUSE_GATE_METADATA 1
+#endif
+
+static void mm_operation_locks_init(struct kernel_mm_record *record)
+{
+    kernel_rwlock_init(&record->operations, 25, (uintptr_t)record);
+    kernel_rwlock_init(&record->vma_lock, 31, (uintptr_t)record);
+#if MM_FAULT_REUSE_GATE_METADATA
+    record->vma_lock.shared_metadata = &record->operations.metadata;
+#endif
+}
+
 /* The caller holds exclusive MM qualification (or constructs an unpublished
  * child), so other users cannot follow hash links while they are rebuilt. */
 static enum kernel_heap_status lazy_reserve(struct kernel_mm_record *record,size_t needed)
@@ -685,8 +698,7 @@ enum kernel_mm_status kernel_mm_create(
     record->coredump_filter = 0x33U;
     kernel_raw_lock_init(&record->aio.lock, KERNEL_RAW_RANK_OBJECT);
     kernel_raw_rwlock_init(&record->metadata, KERNEL_RAW_RANK_MM);
-    kernel_rwlock_init(&record->operations, 25, (uintptr_t)record);
-    kernel_rwlock_init(&record->vma_lock, 31, (uintptr_t)record);
+    mm_operation_locks_init(record);
     kernel_wait_queue_init(&record->range_changed);
     record->range_claims = 0;
     kernel_wait_queue_init(&record->pins_changed);
@@ -1948,8 +1960,7 @@ static enum kernel_mm_status mm_fork_impl(
         __atomic_load_n(&source_record->membarrier_registrations, __ATOMIC_ACQUIRE);
     kernel_raw_lock_init(&destination_record->aio.lock, KERNEL_RAW_RANK_OBJECT);
     kernel_raw_rwlock_init(&destination_record->metadata, KERNEL_RAW_RANK_MM);
-    kernel_rwlock_init(&destination_record->operations, 25, (uintptr_t)destination_record);
-    kernel_rwlock_init(&destination_record->vma_lock, 31, (uintptr_t)destination_record);
+    mm_operation_locks_init(destination_record);
     kernel_wait_queue_init(&destination_record->range_changed);
     destination_record->range_claims = 0;
     kernel_wait_queue_init(&destination_record->pins_changed);
@@ -2784,6 +2795,31 @@ static enum kernel_mm_status read_fault_vma(struct mm_operation *operation,
         return mark_fault_history(operation, address, view);
     return status;
 }
+
+#if MM_FAULT_REUSE_GATE_METADATA
+static enum kernel_mm_status begin_write_trap(struct mm_operation *operation,
+    struct kernel_mm *mm, uint64_t address, struct fault_vma *view, bool *sampled)
+{
+    operation->mm = mm;
+    enum kernel_mm_status status = resolve_record(mm, &operation->record);
+    if (status) return status;
+    struct kernel_mm_record *record = operation->record;
+    struct kernel_raw_guard metadata __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+    if (!kernel_rwlock_try_read_metadata(&record->operations, &operation->guard, &metadata))
+        return mm_operation_lock(operation);
+
+    /* A short snapshot under the common raw guard stabilizes the cached
+     * entry while the MM read grant retains the backing registrations. */
+    if (record->vmas && !kernel_rwlock_busy_locked(&record->vma_lock, 0) &&
+        !__atomic_load_n(&record->range_claims, __ATOMIC_ACQUIRE)) {
+        view->range_edit_generation = __atomic_load_n(&record->range_edit_generation, __ATOMIC_ACQUIRE);
+        uint32_t recent = __atomic_load_n(&record->recent_fault_vma, __ATOMIC_RELAXED);
+        *sampled = kernel_vma_set_snapshot_recent_anonymous(record->vmas, address, recent,
+            &view->vma, &view->generation);
+    }
+    return KERNEL_MM_STATUS_OK;
+}
+#endif
 /* 在MM raw内登记并复查，解锁后park；末次pin归还也以该锁同步登记后wake。
  * 注册owner由局部token持有，退出函数前finish，不携带裸队列游标。 */
 static void wait_pin_condition(struct kernel_mm_record *record, int drain)
@@ -10102,10 +10138,17 @@ static enum kernel_mm_status resolve_user_fault(struct kernel_mm *mm,
             .shared = shared, .fault_pin = pin, .fault_origin = origin,
         };
         shared = BOAROS_MAX_CPUS > 1 && !force;
-        enum kernel_mm_status status = mm_operation_begin(mm, &operation);
-        if (status) return status;
         struct fault_vma view={0};
-        status = read_fault_vma(&operation, address, &view, access, force);
+        bool sampled = false;
+        enum kernel_mm_status status;
+#if MM_FAULT_REUSE_GATE_METADATA
+        if (operation.shared && !pin && origin == KERNEL_USERFAULT_TRAP && access == KERNEL_MM_WRITE)
+            status = begin_write_trap(&operation, mm, address, &view, &sampled);
+        else
+#endif
+            status = mm_operation_begin(mm, &operation);
+        if (status) return status;
+        if (!sampled) status = read_fault_vma(&operation, address, &view, access, force);
         if (status == KERNEL_MM_STATUS_NOT_MAPPED && operation.record->vmas) {
             if (operation.shared) {
                 shared = 0; /* Re-read the hole under the stack editor's writer qualification. */
@@ -10304,16 +10347,20 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
     if (status) return status;
     KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
     if (pin_admission_closed(record) == 1) return KERNEL_MM_STATUS_CONFLICT;
-#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#if !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     if (!record->has_secret_mappings) {
 #if defined(__riscv)
-        /* The raw guard masks interrupts. On UP the active translation and
-         * the metadata's page refer to the same mapping for this whole load. */
+        /* The metadata guard fixes the PTE and pins the active hart. Use its
+         * hardware translation only after it has seen the current generation. */
+        struct kernel_cpu *cpu = kernel_cpu_current();
         if (address >= BOAROS_PAGE_SIZE && address < ARCH_MMU_USER_LIMIT &&
-            kernel_cpu_current()->active_mm_record == record &&
+            cpu->active_mm_record == record &&
+#if BOAROS_MAX_CPUS > 1
+            cpu->active_mm_generation == mm_generation_read(&record->tlb_generation) &&
+#endif
             riscv_try_load_user_u32((const uint32_t *)(uintptr_t)address, value))
             return KERNEL_MM_STATUS_OK;
-#elif defined(__loongarch__)
+#elif defined(__loongarch__) && BOAROS_MAX_CPUS == 1
         uint64_t physical;
         void *page;
         if (futex_resident_base_page(record, address, &physical) &&

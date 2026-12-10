@@ -151,6 +151,9 @@ static inline void kernel_mutex_lock(struct kernel_mutex *lock, struct kernel_lo
 static inline int kernel_mutex_try_lock(struct kernel_mutex *lock, struct kernel_lock_guard *guard)
 { return kernel_rwlock_try_write(&lock->lock, guard); }
 #if !BOAROS_COST_DIAGNOSTICS
+/* A successful try-read leaves the lock's short metadata guard held. */
+int kernel_rwlock_try_read_metadata(struct kernel_rwlock *, struct kernel_lock_guard *,
+    struct kernel_raw_guard *);
 /* Grant the mutex and retain its metadata guard for a short object update.
  * Drop the raw guard before copying, waiting or releasing a page. */
 /* Accept an empty metadata guard or the caller's already-held outermost guard. */

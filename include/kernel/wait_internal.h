@@ -145,6 +145,9 @@ void kernel_wait_record_init(struct kernel_wait_record *);
 /* Node operations require their queue lock. Release that lock before notifying
  * a task; completion and switch_finish need the actual execution protection. */
 enum kernel_scheduler_status kernel_wait_node_bind_locked(struct kernel_wait_queue *,struct kernel_wait_node *,const struct kernel_wait_token *);
+/* Register an untimed wait on a caller-owned node under its queue lock. */
+enum kernel_scheduler_status kernel_wait_prepare_node_locked(struct kernel_wait_queue *,
+    struct kernel_wait_node *, int interruptible, struct kernel_wait_token *);
 int kernel_wait_notify_locked(const struct kernel_wait_token *, uint32_t);
 #if BOAROS_USER_SMP
 void kernel_wait_interrupt_locked(struct kernel_task *);

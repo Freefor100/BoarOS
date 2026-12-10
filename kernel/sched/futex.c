@@ -37,7 +37,6 @@ static int futex_waiter_matches(struct kernel_wait_node *node,
 
 static void futex_order_entry_locked(struct kernel_wait_queue *queue,struct kernel_futex_entry *entry)
 {
-    if(!entry->priority)return;
     /* 与Linux futex桶一致：登记时的基础RT优先级，其余线程按FIFO。 */
     struct kernel_wait_node *at=queue->head,*node=&entry->node;
     while(at!=node && futex_entry(at)->priority>=entry->priority)at=at->next;
@@ -53,7 +52,7 @@ void futex_bind_entry_locked(struct kernel_wait_queue *queue,struct kernel_futex
     const struct kernel_wait_token *token)
 {
     if(kernel_wait_node_bind_locked(queue,&entry->node,token))__builtin_trap();
-    futex_order_entry_locked(queue,entry);
+    if (entry->priority) futex_order_entry_locked(queue,entry);
 }
 /* 每个排队项独立消费；超时/信号通知不等于调用者已经摘除该项。 */
 static int futex_wake_entry_locked(struct kernel_wait_node *node,struct kernel_wait_token *token)
@@ -309,12 +308,23 @@ int64_t futex_prepare_numa(struct kernel_task *task, const uint64_t *addresses,
                             keys, pin, status);
 }
 
+static __attribute__((noinline)) int64_t fault_private_wait_word(struct kernel_task *task,
+    uint64_t address, uint32_t operation, enum kernel_scheduler_status *status)
+{
+    struct kernel_futex_key resolved;
+    struct kernel_mm_user_pin pin = {0};
+    int64_t result = futex_prepare_mm(task, &address, 1, operation, 0, KERNEL_MM_READ,
+                                     &resolved, &pin, status);
+    if (!result && !*status) kernel_mm_unpin_user_page(&pin);
+    return result;
+}
+
 static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     uint32_t operation, uint32_t value, int legacy, int has_timeout, uint64_t deadline_ns,
     uint32_t bitset, enum kernel_scheduler_status *status)
 {
     struct kernel_futex_key key;
-    struct kernel_mm_user_pin pin = {0};
+    struct kernel_mm_user_pin pin, *held = NULL;
     struct kernel_lock_guard guard = {0};
     int realtime = (operation & FUTEX_CLOCK_REALTIME) != 0;
     int private = (operation & FUTEX_PRIVATE) != 0;
@@ -330,8 +340,12 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     }
 #endif
     if (!shared_ready) {
+        if (!private) {
+            pin = (struct kernel_mm_user_pin){0};
+            held = &pin;
+        }
         int64_t result = futex_prepare(task, &address, 1, operation, 0,
-                                       private ? 0 : KERNEL_MM_READ, &key, &pin, status);
+                                       private ? 0 : KERNEL_MM_READ, &key, held, status);
         if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
         slot = futex_slot(&key);
         struct futex_bucket *bucket = futex_slot_bucket(slot);
@@ -352,16 +366,13 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                 return 0;
             }
             /* Fault and pin admission may sleep; restart the comparison. */
-            struct kernel_futex_key resolved;
-            result = futex_prepare_mm(task, &address, 1, operation, 0, KERNEL_MM_READ,
-                                      &resolved, &pin, status);
+            result = fault_private_wait_word(task, address, operation, status);
             if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
-            kernel_mm_unpin_user_page(&pin);
         }
     }
     if (actual != value) {
         if (guard.lock) kernel_lock_release(&guard);
-        if (pin.registration) kernel_mm_unpin_user_page(&pin);
+        if (held) kernel_mm_unpin_user_page(held);
         futex_key_release(&key);
         return -KERNEL_EAGAIN;
     }
@@ -377,16 +388,20 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     *status=has_timeout && realtime ?
         kernel_wait_prepare_realtime(0,effective,1,&request.token) :
         has_timeout ? kernel_wait_prepare_monotonic(0,effective,1,&request.token) :
-        kernel_wait_prepare(0,0,1,&request.token);
+        KERNEL_SCHEDULER_STATUS_OK;
     if(!*status) {
         entry.priority=futex_wait_priority(task);
         struct kernel_wait_queue *queue=futex_slot_queue(slot);
         KERNEL_IRQ_LOCK_SCOPE(queue_guard,&queue->lock);
-        futex_bind_entry_locked(queue,&entry,&request.token);
+        if (has_timeout) futex_bind_entry_locked(queue,&entry,&request.token);
+        else {
+            *status = kernel_wait_prepare_node_locked(queue, &entry.node, 1, &request.token);
+            if (!*status && entry.priority) futex_order_entry_locked(queue, &entry);
+        }
     }
     /* token登记后不再取得任何可睡眠锁；先放桶锁再归还pin，MM编辑可排空它。 */
     if (guard.lock) kernel_lock_release(&guard);
-    if (pin.registration) kernel_mm_unpin_user_page(&pin);
+    if (held) kernel_mm_unpin_user_page(held);
     if (*status != KERNEL_SCHEDULER_STATUS_OK) {
         kernel_futex_request_release(&request);
         return 0;

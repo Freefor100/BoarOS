@@ -39,13 +39,10 @@ static int rseq_write(struct kernel_task *task, uint64_t address, const void *da
            copied == size;
 }
 
-static int reset_cs(struct kernel_task *task, uintptr_t *pc)
+static int reset_cs_at(struct kernel_task *task, uintptr_t *pc, uint64_t user_cs)
 {
-    const uint64_t address = task->rseq.address + offsetof(struct rseq_abi, cs);
-    uint64_t user_cs, abort_pc = 0;
+    uint64_t abort_pc = 0;
     struct rseq_cs cs;
-    if (!rseq_read(task, &user_cs, address, sizeof(user_cs)))
-        return 0;
     if (!user_cs)
         return 1;
     if (!rseq_read(task, &cs, user_cs, sizeof(cs)) ||
@@ -62,11 +59,19 @@ static int reset_cs(struct kernel_task *task, uintptr_t *pc)
         abort_pc = cs.abort;
     }
     const uint64_t zero = 0;
+    const uint64_t address = task->rseq.address + offsetof(struct rseq_abi, cs);
     if (!rseq_write(task, address, &zero, sizeof(zero)))
         return 0;
     if (abort_pc)
         *pc = abort_pc;
     return 1;
+}
+
+static int reset_cs(struct kernel_task *task, uintptr_t *pc)
+{
+    uint64_t user_cs;
+    return rseq_read(task, &user_cs, task->rseq.address + offsetof(struct rseq_abi, cs),
+        sizeof(user_cs)) && reset_cs_at(task, pc, user_cs);
 }
 
 static unsigned rseq_cpu(void)
@@ -92,7 +97,19 @@ int kernel_rseq_resume(struct kernel_task *task, uintptr_t *pc)
         rseq->pending = 0;
         unsigned cpu = rseq_cpu();
         uint32_t ids[] = {cpu, cpu};
-        int ok = rseq_write(task, rseq->address, ids, sizeof(ids)) && reset_cs(task, pc);
+        int ok;
+#if defined(__riscv)
+        uint64_t user_cs;
+        size_t completed = kernel_try_user_store_load_u64(&task->mm, rseq->address,
+            ((uint64_t)cpu << 32) | cpu, &user_cs);
+        if (completed == 16)
+            ok = reset_cs_at(task, pc, user_cs);
+        else
+            ok = (completed || rseq_write(task, rseq->address, ids, sizeof(ids))) &&
+                reset_cs(task, pc);
+#else
+        ok = rseq_write(task, rseq->address, ids, sizeof(ids)) && reset_cs(task, pc);
+#endif
         if (rseq->pending || cpu != rseq_cpu())
             continue;
         if (ok)

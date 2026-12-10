@@ -160,6 +160,16 @@ enum kernel_scheduler_status __wrap_kernel_wait_node_bind_locked(struct kernel_w
     if(token->task->futex_request)futex_queue=queue;
     return result;
 }
+enum kernel_scheduler_status __real_kernel_wait_prepare_node_locked(struct kernel_wait_queue *,
+    struct kernel_wait_node *, int, struct kernel_wait_token *);
+enum kernel_scheduler_status __wrap_kernel_wait_prepare_node_locked(struct kernel_wait_queue *queue,
+    struct kernel_wait_node *node, int interruptible, struct kernel_wait_token *token)
+{
+    enum kernel_scheduler_status result = __real_kernel_wait_prepare_node_locked(queue, node,
+        interruptible, token);
+    if (!result && interruptible) futex_queue = queue;
+    return result;
+}
 enum kernel_memory_object_status __real_kernel_memory_object_prepare_fault(
     struct kernel_memory_object *, uint64_t, uint64_t *, int *, int *);
 enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_fault(

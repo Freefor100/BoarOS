@@ -70,6 +70,11 @@ size_t kernel_copy_to_user_nofault(struct kernel_mm *, uint64_t user_destination
     const void *, size_t size);
 
 #if defined(__riscv)
+/* Store the first word and read the second at a 16-byte aligned address.
+ * Return the completed byte count. Only 16 bytes update the read output. */
+size_t kernel_try_user_store_load_u64(struct kernel_mm *, uint64_t address,
+    uint64_t value, uint64_t *loaded);
+
 /* An aligned 16-byte output with a separate 32-bit length on the same user
  * page. Return 0 for the caller's normal size handling and fault recovery. */
 int kernel_try_copy_sized16_to_user(struct kernel_mm *, uint64_t destination,

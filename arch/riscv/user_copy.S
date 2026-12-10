@@ -331,6 +331,31 @@ riscv_try_load_user_u32:
     recover .Lload_user_u32,.Lload_user_u32_fault
     .size riscv_try_load_user_u32,.-riscv_try_load_user_u32
 
+    .section .text.riscv_try_user_store_load_u64,"ax",@progbits
+    .balign 4
+    .globl riscv_try_user_store_load_u64
+    .type riscv_try_user_store_load_u64,@function
+riscv_try_user_store_load_u64:
+    li t6,SUM
+    csrs sstatus,t6
+.Lstore_user_first_word:
+    sd a1,0(a0)
+.Lload_user_second_word:
+    ld t0,8(a0)
+    csrc sstatus,t6
+    sd t0,0(a2)
+    li a0,16
+    ret
+.Lstore_user_first_fault:
+    li a0,0
+    ret
+.Lload_user_second_fault:
+    li a0,8
+    ret
+    recover .Lstore_user_first_word,.Lstore_user_first_fault
+    recover .Lload_user_second_word,.Lload_user_second_fault
+    .size riscv_try_user_store_load_u64,.-riscv_try_user_store_load_u64
+
     .section .text.riscv_try_copy_sized16_to_user,"ax",@progbits
     .balign 4
     .globl riscv_try_copy_sized16_to_user
