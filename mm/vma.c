@@ -40,17 +40,23 @@ static inline uint32_t vma_flags(const struct kernel_vma *vma)
     return __atomic_load_n(&vma->flags, __ATOMIC_RELAXED);
 }
 
-/* A VMA reader fixes the descriptor's shape. Other readers may only set
- * ANON_HISTORY, so keep that field separate from the ordinary copy. */
-static inline void snapshot_vma(const struct kernel_vma *entry, struct kernel_vma *out)
+static inline void snapshot_vma_with_flags(const struct kernel_vma *entry, struct kernel_vma *out,
+    uint32_t flags)
 {
     *out = (struct kernel_vma){
         .start = entry->start, .end = entry->end, .backing_offset = entry->backing_offset,
         .permissions = entry->permissions, .maximum_permissions = entry->maximum_permissions,
         .kind = entry->kind, .role = entry->role, .fault_policy = entry->fault_policy,
-        .flags = vma_flags(entry), .backing = entry->backing,
+        .flags = flags, .backing = entry->backing,
         .backing_owner = entry->backing_owner, .shared_mapping_bytes = entry->shared_mapping_bytes,
     };
+}
+
+/* A VMA reader fixes the descriptor's shape. Other readers may only set
+ * ANON_HISTORY, so keep that field separate from the ordinary copy. */
+static inline void snapshot_vma(const struct kernel_vma *entry, struct kernel_vma *out)
+{
+    snapshot_vma_with_flags(entry, out, vma_flags(entry));
 }
 
 uint64_t kernel_vma_set_generation(const struct kernel_vma_set *set)
@@ -1315,6 +1321,24 @@ enum kernel_vma_status kernel_vma_set_lookup(
     return KERNEL_VMA_STATUS_OK;
 }
 
+static inline int recent_contains(const struct kernel_vma_set *set, uint64_t address, uint32_t index)
+{
+    return index < set->count && address >= set->entries[index].start &&
+        address < set->entries[index].end;
+}
+
+int kernel_vma_set_snapshot_recent_anonymous(const struct kernel_vma_set *set, uint64_t address,
+    uint32_t slot, struct kernel_vma *vma, uint64_t *generation)
+{
+    if (!recent_contains(set, address, slot)) return 0;
+    const struct kernel_vma *entry = &set->entries[slot];
+    uint32_t flags = vma_flags(entry);
+    if (entry->kind != KERNEL_VMA_KIND_ANONYMOUS || !(flags & KERNEL_VMA_ANON_HISTORY)) return 0;
+    snapshot_vma_with_flags(entry, vma, flags);
+    *generation = set->generation;
+    return 1;
+}
+
 enum kernel_vma_status kernel_vma_set_lookup_recent(
     const struct kernel_vma_set *set, uint64_t address, uint32_t *slot,
     struct kernel_vma *vma, uint64_t *generation)
@@ -1324,8 +1348,7 @@ enum kernel_vma_status kernel_vma_set_lookup_recent(
     uint32_t index = previous;
     /* The caller stabilizes the array. A stale index after an insertion or
      * split may point elsewhere, so always test the current interval. */
-    if (index >= set->count || address < set->entries[index].start ||
-        address >= set->entries[index].end) {
+    if (!recent_contains(set, address, index)) {
         index = containing_index(set, address);
         if (index == set->count) return KERNEL_VMA_STATUS_NOT_FOUND;
         if (index != previous) __atomic_store_n(slot, index, __ATOMIC_RELAXED);

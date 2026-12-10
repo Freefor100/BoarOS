@@ -269,6 +269,11 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
 static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only)
 { return acquire_with_metadata(lock, guard, write, try_only, NULL); }
 #if !BOAROS_COST_DIAGNOSTICS
+int kernel_rwlock_try_read_metadata(struct kernel_rwlock *lock, struct kernel_lock_guard *guard,
+    struct kernel_raw_guard *metadata)
+{
+    return acquire_with_metadata(lock, guard, 0, 1, metadata);
+}
 void kernel_mutex_lock_metadata(struct kernel_mutex *mutex, struct kernel_lock_guard *guard,
     struct kernel_raw_guard *metadata)
 {
