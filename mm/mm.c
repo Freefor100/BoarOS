@@ -10347,16 +10347,20 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
     if (status) return status;
     KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
     if (pin_admission_closed(record) == 1) return KERNEL_MM_STATUS_CONFLICT;
-#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#if !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     if (!record->has_secret_mappings) {
 #if defined(__riscv)
-        /* The raw guard masks interrupts. On UP the active translation and
-         * the metadata's page refer to the same mapping for this whole load. */
+        /* The metadata guard fixes the PTE and pins the active hart. Use its
+         * hardware translation only after it has seen the current generation. */
+        struct kernel_cpu *cpu = kernel_cpu_current();
         if (address >= BOAROS_PAGE_SIZE && address < ARCH_MMU_USER_LIMIT &&
-            kernel_cpu_current()->active_mm_record == record &&
+            cpu->active_mm_record == record &&
+#if BOAROS_MAX_CPUS > 1
+            cpu->active_mm_generation == mm_generation_read(&record->tlb_generation) &&
+#endif
             riscv_try_load_user_u32((const uint32_t *)(uintptr_t)address, value))
             return KERNEL_MM_STATUS_OK;
-#elif defined(__loongarch__)
+#elif defined(__loongarch__) && BOAROS_MAX_CPUS == 1
         uint64_t physical;
         void *page;
         if (futex_resident_base_page(record, address, &physical) &&
