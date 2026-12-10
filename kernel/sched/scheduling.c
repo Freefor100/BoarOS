@@ -698,7 +698,7 @@ void scheduler_cpu_initialize(struct kernel_cpu *cpu, struct kernel_task *idle,
 #endif
 }
 
-static void account_cpu(struct kernel_cpu *cpu, uint64_t now)
+static void account_cpu_interval(struct kernel_cpu *cpu, uint64_t now, bool finishing_switch)
 {
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t cost_irq=kernel_cost_lock();
@@ -713,7 +713,8 @@ static void account_cpu(struct kernel_cpu *cpu, uint64_t now)
 #endif
     if (cpu->current && !cpu->current->idle) {
         struct kernel_task *task=cpu->current;
-        scheduler_fair_account(task,scheduler_cpu_execution_ns(cpu,task));
+        if (!finishing_switch)
+            scheduler_fair_account(task,scheduler_cpu_execution_ns(cpu,task));
         unsigned state=task->state;
         int runnable=state==KERNEL_THREAD_STATE_RUNNING || state==KERNEL_THREAD_STATE_READY;
         struct kernel_sched_runqueue *queue=cpu_queue(cpu);
@@ -729,6 +730,9 @@ static void account_cpu(struct kernel_cpu *cpu, uint64_t now)
     kernel_rt_bandwidth_account(&cpu->rt_bandwidth, now, is_rt(cpu->current));
     if(cpu_queue(cpu)->dl_throttled)dl_replenish(cpu_queue(cpu),now);
 }
+
+static void account_cpu(struct kernel_cpu *cpu, uint64_t now)
+{ account_cpu_interval(cpu, now, false); }
 
 void scheduler_account_runtime_locked(void)
 {
@@ -1667,15 +1671,17 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     if (remote_rt_ready(cpu)) return 0;
     struct kernel_sched_node *head=kernel_sched_pick(&cpu->runqueue,1);
     uint64_t now=kernel_time_raw_ns(),refill=0;
-    account_cpu(cpu,now);
     bool grouped=kernel_cgroup_cpu_active();
+    int parked=blocked && current->state==KERNEL_THREAD_STATE_BLOCKED;
+    /* A committed ordinary waiter is leaving this CPU. It is already out
+     * of selection, so charge its fair runtime once at old-stack handoff. */
+    account_cpu_interval(cpu,now,parked && head && !grouped);
     if(grouped) {
         head=cgroup_ready_pick(cpu,&cpu->runqueue,head,now);
         refill=kernel_cgroup_cpu_throttled(current,now);
         note_cgroup_refill(&cpu->runqueue,refill);
     }
     struct kernel_task *normal=head?head->owner:0;
-    int parked=blocked && current->state==KERNEL_THREAD_STATE_BLOCKED;
     struct kernel_task *oldest=ready_wait_head(cpu,normal,parked);
     struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,parked);
     if (blocked) {
