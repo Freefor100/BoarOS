@@ -1303,7 +1303,7 @@ enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *spa
     return ARCH_MMU_STATUS_OK;
 }
 
-static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t address,
+static bool replace_user_leaf(struct arch_mmu_user_space *space, uint64_t address,
                               uint64_t *slot, uint64_t replacement, uint32_t order)
 {
     KERNEL_IRQ_SCOPE(irq);
@@ -1322,10 +1322,11 @@ static void replace_user_leaf(struct arch_mmu_user_space *space, uint64_t addres
         aarch64_user_sync_translations(space, address, user_leaf_size(order));
         *slot = replacement;
         __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
-    } else {
-        __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
-        if (active) arch_mmu_flush_space_address(space, address);
+        return true;
     }
+    __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
+    if (active) arch_mmu_flush_space_address(space, address);
+    return false;
 }
 
 static int protect_user_leaf(struct arch_mmu_user_space *space, uint64_t *slot,
@@ -1411,7 +1412,7 @@ enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *space
     return ARCH_MMU_STATUS_OK;
 }
 
-static void replace_cow_slot(struct arch_mmu_user_space *space, uint64_t address,
+static bool replace_cow_slot(struct arch_mmu_user_space *space, uint64_t address,
     uint64_t *slot, uint64_t cookie, uint64_t replacement, uint32_t permissions,
     uint32_t order, struct kernel_mm_retirement *retired)
 {
@@ -1421,13 +1422,15 @@ static void replace_cow_slot(struct arch_mmu_user_space *space, uint64_t address
         if (!copied && (permissions & ARCH_MMU_MTE))
             aarch64_physical_prepare_mte_tags(space->allocator, replacement, order);
     }
-    replace_user_leaf(space, address, slot, user_leaf(replacement, permissions, 0, order), order);
+    bool synchronized = replace_user_leaf(space, address, slot,
+        user_leaf(replacement, permissions, 0, order), order);
     kernel_mm_retirement_add_order(retired, cookie & PTE_ADDRESS_MASK, order, 0);
+    return synchronized;
 }
 
-enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_space *space,
+enum arch_mmu_status aarch64_user_cow_replace_fault(struct arch_mmu_user_space *space,
     uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
-    uint32_t permissions, struct kernel_mm_retirement *retired)
+    uint32_t permissions, struct kernel_mm_retirement *retired, bool *synchronized)
 {
     enum arch_mmu_status status = user_address_status(space, address);
     if (status) return status;
@@ -1437,8 +1440,17 @@ enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_
         return ARCH_MMU_STATUS_INVALID;
     status = cow_slot_status(slot, cookie);
     if (status) return status;
-    replace_cow_slot(space, address, slot, cookie, replacement, permissions, 0, retired);
+    bool completed = replace_cow_slot(space, address, slot, cookie, replacement, permissions, 0, retired);
+    if (synchronized) *synchronized = completed;
     return ARCH_MMU_STATUS_OK;
+}
+
+enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_space *space,
+    uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
+    uint32_t permissions, struct kernel_mm_retirement *retired)
+{
+    return aarch64_user_cow_replace_fault(space, address, slot, cookie, replacement,
+        permissions, retired, NULL);
 }
 
 enum arch_mmu_status arch_mmu_user_cow_commit_order(struct arch_mmu_user_space *space,

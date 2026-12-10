@@ -197,6 +197,11 @@ enum arch_mmu_status arch_mmu_user_cow_upgrade(struct arch_mmu_user_space *,
 enum arch_mmu_status arch_mmu_user_cow_replace_prepared_at(struct arch_mmu_user_space *,
     uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
     uint32_t permissions, struct kernel_mm_retirement *);
+/* With a live leaf slot and an owned replacement, report when break-before-make
+ * has already retired the old translation before installing the new frame. */
+enum arch_mmu_status aarch64_user_cow_replace_fault(struct arch_mmu_user_space *,
+    uint64_t address, uint64_t *slot, uint64_t cookie, uint64_t replacement,
+    uint32_t permissions, struct kernel_mm_retirement *, bool *synchronized);
 /* Mark only the descriptor. The caller synchronizes the live translation. */
 enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *, uint64_t address);
 /* The caller stabilizes the parent tree and owns an unpublished child. Failed
