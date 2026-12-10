@@ -7505,9 +7505,14 @@ enum kernel_mm_status kernel_mm_vma_lookup(const struct kernel_mm *mm,
     MM_OPERATION(mm);
     return mm_vma_lookup_impl(mm, address, vma);
 }
-static enum kernel_mm_status map_private_page(struct physical_page_allocator *allocator,
+static enum kernel_mm_status charge_and_map_private_page(struct physical_page_allocator *allocator,
     uint64_t *address, void **pointer)
 {
+    if (kernel_memory_charge_pages(allocator,address,1,0)) {
+        physical_page_release(allocator,*address);
+        *address=KERNEL_MM_NO_PAGE;
+        return KERNEL_MM_STATUS_NO_MEMORY;
+    }
     if (physical_page_map_owned(allocator, *address, pointer) != PHYSICAL_PAGE_STATUS_OK) {
         physical_page_release(allocator, *address); *address = KERNEL_MM_NO_PAGE;
         return KERNEL_MM_STATUS_PAGE_ACCESS;
@@ -7522,12 +7527,7 @@ static enum kernel_mm_status allocate_private_page(struct physical_page_allocato
     enum physical_page_status status = physical_page_allocate(allocator, address);
     if (status == PHYSICAL_PAGE_STATUS_EMPTY) return KERNEL_MM_STATUS_NO_MEMORY;
     if (status != PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
-    if (kernel_memory_charge_pages(allocator,address,1,0)) {
-        physical_page_release(allocator,*address);
-        *address=KERNEL_MM_NO_PAGE;
-        return KERNEL_MM_STATUS_NO_MEMORY;
-    }
-    return map_private_page(allocator, address, pointer);
+    return charge_and_map_private_page(allocator, address, pointer);
 }
 
 static enum kernel_mm_status try_allocate_fault_page(struct physical_page_allocator *allocator,
@@ -7535,12 +7535,7 @@ static enum kernel_mm_status try_allocate_fault_page(struct physical_page_alloca
 {
     COST_SCOPE(allocate_cost, MM_PAGE_ALLOC_TICKS);
     if (!physical_page_try_base(allocator, address)) return KERNEL_MM_STATUS_NO_MEMORY;
-    if (kernel_memory_charge_pages(allocator,address,1,0)) {
-        physical_page_release(allocator,*address);
-        *address=KERNEL_MM_NO_PAGE;
-        return KERNEL_MM_STATUS_NO_MEMORY;
-    }
-    return map_private_page(allocator, address, pointer);
+    return charge_and_map_private_page(allocator, address, pointer);
 }
 
 #if defined(BOAROS_ARCH_AARCH64)
@@ -7639,6 +7634,17 @@ static enum kernel_mm_status allocate_fault_page(struct mm_operation *operation,
     return status;
 #endif
 }
+
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_USER_SMP
+static bool try_allocate_cow_spare(struct physical_page_allocator *allocator,
+    uint64_t *address, void **pointer, enum kernel_mm_status *status)
+{
+    COST_SCOPE(allocate_cost, MM_PAGE_ALLOC_TICKS);
+    if (!physical_page_try_base(allocator, address)) return false;
+    *status = charge_and_map_private_page(allocator, address, pointer);
+    return true;
+}
+#endif
 
 /* The MM owns the template. Each published leaf owns another reference, so
  * fork and retirement can use the ordinary read-only COW ownership rules. */
@@ -8925,6 +8931,9 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
 #if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
     bool local_anon_publish = false;
 #endif
+#if defined(BOAROS_ARCH_AARCH64)
+    bool cow_synchronized = false;
+#endif
     /* Retirement slots are initialized by append. A new translation leaves
      * the batch empty and must not clear those slots on every first fault. */
     struct kernel_mm_retirement batch;
@@ -9137,7 +9146,13 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
         } else {
             window.mask = 0;
 #endif
-        status = allocate_fault_page(operation, &replacement, &new_pointer);
+#if defined(BOAROS_ARCH_AARCH64) && BOAROS_USER_SMP
+        /* The per-CPU spare already owns base pages. A miss still takes
+         * the ordinary allocator path, and a charge failure stays final. */
+        if (!(cookie && old_pointer && vma->kind == KERNEL_VMA_KIND_ANONYMOUS &&
+            try_allocate_cow_spare(allocator, &replacement, &new_pointer, &status)))
+#endif
+            status = allocate_fault_page(operation, &replacement, &new_pointer);
         if (status == KERNEL_MM_STATUS_OK) {
             MM_DIAGNOSTIC(prepared_count++);
             if (cookie && old_pointer) {
@@ -9203,6 +9218,16 @@ prepare_memory_tables:
             enum arch_mmu_status backend;
             if (cookie) {
                 uint32_t permissions = backend_permissions_from_mm(vma->permissions);
+#if defined(BOAROS_ARCH_AARCH64)
+                /* A continuous gate and an unchanged anonymous range keep
+                 * the leaf table alive. The backend still compares the PTE. */
+                if (continuous_gate && current_view && !force &&
+                    vma->kind == KERNEL_VMA_KIND_ANONYMOUS &&
+                    !(permissions & (ARCH_MMU_EXECUTE | ARCH_MMU_MTE | ARCH_MMU_GCS)))
+                    backend = aarch64_user_cow_replace_fault(&record->space, address,
+                        cow_slot, cookie, replacement, permissions, &batch, &cow_synchronized);
+                else
+#endif
                 /* A continuously held writer keeps the leaf table alive. */
                 if (continuous_gate && !operation->shared && !force)
                     backend = arch_mmu_user_cow_replace_prepared_at(&record->space, address, cow_slot,
@@ -9270,7 +9295,11 @@ prepare_memory_tables:
 #endif
                 } else
 #endif
-                if (!fault_batch)
+                if (!fault_batch
+#if defined(BOAROS_ARCH_AARCH64)
+                    && !cow_synchronized
+#endif
+                    )
                     targets=note_fault_change_locked(record,&batch,cookie!=0,
                         (vma->permissions&KERNEL_MM_EXECUTE)!=0);
             }
@@ -9318,6 +9347,13 @@ memory_tables_changed:
 #else
             __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
 #endif
+        } else
+#endif
+#if defined(BOAROS_ARCH_AARCH64)
+        if (cow_synchronized) {
+            /* BBM invalidated the old translation before the new PTE was
+             * visible. Drop the mapping and copy references outside metadata. */
+            kernel_mm_retirement_release(allocator, &batch);
         } else
 #endif
 #if BOAROS_MAX_CPUS > 1
