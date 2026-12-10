@@ -5265,9 +5265,12 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
             kernel_signal_note_syscall_restart(kernel_task_current());
             return -KERNEL_ERESTARTSYS;
         }
-        /* The UDP reader always takes the endpoint lock to claim a record.
-         * Let that attempt check readiness after a normal notification. */
-        if (reason == KERNEL_WAIT_WOKEN && request && kernel_socket_is_udp(socket)) return 0;
+        /* The receive reservation will check readiness under this lock before
+         * claiming data. An intervening reader can take it in either case. */
+        if (reason == KERNEL_WAIT_WOKEN && request &&
+            (kernel_socket_is_udp(socket) ||
+             (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX && socket->type == SOCKET_STREAM)))
+            return 0;
     }
 }
 
