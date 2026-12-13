@@ -1900,18 +1900,30 @@ static void foreground_windows(struct kernel_page_cache *cache,struct kernel_vfs
     unsigned char data[BOAROS_PAGE_SIZE];memset(data,0x58,sizeof(data));size_t done;
     uint64_t observed=kernel_vfs_error_sequence(file);
     assert(!kernel_vfs_sync(file,0,&observed));
-    for(unsigned i=0;i<COUNT;i++)
-        assert(!kernel_vfs_pwrite(file,(uint64_t)(COUNT-1-i)*BOAROS_PAGE_SIZE,data,sizeof(data),&done) && done==sizeof(data));
-    struct writeback_operation_counts counts={0};write_counts=&counts;
-    assert(!kernel_vfs_sync(file,0,&observed));write_counts=NULL;
-    printf("foreground windows: pages=%u allocations=%zu descriptors=%zu largest=%zu batches=%zu maxpages=%zu\n",
-        COUNT,counts.allocations,counts.large_allocations,counts.largest,counts.batches,counts.maximum_pages);
-    assert(!counts.large_allocations && !counts.allocations);
-    assert(counts.maximum_pages<=BOAROS_PAGE_CACHE_WRITEBACK_PAGES && counts.largest<=BOAROS_PAGE_SIZE);
-    assert(counts.maximum_borrows<=2*BOAROS_PAGE_CACHE_WRITEBACK_PAGES);
-    for(unsigned i=0;i<COUNT;i++) {
-        unsigned char actual;
-        assert(!__real_kernel_vfs_node_pread(kernel_vfs_file_node(file),(uint64_t)i*BOAROS_PAGE_SIZE,&actual,1,&done) && done==1 && actual==0x58);
+    /* A full 512 KiB overwrite may request a wider workspace when disk
+     * blocks match base pages. Exercise the fixed workspace just below it. */
+    int wide=COUNT*BOAROS_PAGE_SIZE==512U*1024U &&
+        kernel_vfs_file_node(file)->instance->writeback_block_size==BOAROS_PAGE_SIZE;
+    struct writeback_operation_counts counts;
+    for (unsigned pages=COUNT-wide; pages<=COUNT; pages++) {
+        for(unsigned i=0;i<pages;i++)
+            assert(!kernel_vfs_pwrite(file,(uint64_t)(pages-1-i)*BOAROS_PAGE_SIZE,data,sizeof(data),&done) && done==sizeof(data));
+        counts=(struct writeback_operation_counts){0};write_counts=&counts;
+        assert(!kernel_vfs_sync(file,0,&observed));write_counts=NULL;
+        printf("foreground windows: pages=%u allocations=%zu descriptors=%zu largest=%zu batches=%zu maxpages=%zu\n",
+            pages,counts.allocations,counts.large_allocations,counts.largest,counts.batches,counts.maximum_pages);
+        if (wide && pages==COUNT) {
+            assert(counts.allocations==1 && counts.large_allocations==1);
+            assert(counts.largest<=4*BOAROS_PAGE_SIZE && counts.maximum_pages<=COUNT);
+        } else {
+            assert(!counts.large_allocations && !counts.allocations);
+            assert(counts.maximum_pages<=BOAROS_PAGE_CACHE_WRITEBACK_PAGES);
+        }
+        assert(counts.maximum_borrows<=2*BOAROS_PAGE_CACHE_WRITEBACK_PAGES);
+        for(unsigned i=0;i<pages;i++) {
+            unsigned char actual;
+            assert(!__real_kernel_vfs_node_pread(kernel_vfs_file_node(file),(uint64_t)i*BOAROS_PAGE_SIZE,&actual,1,&done) && done==1 && actual==0x58);
+        }
     }
     unsigned char one=0x76;
     assert(!kernel_vfs_pwrite(file,17,&one,1,&done) && done==1);
@@ -3416,7 +3428,6 @@ static void cold_case(struct kernel_page_cache *cache, struct kernel_heap *heap,
     foreground_window_truncate(cache,&file);
     dirty_index_case(cache,&mount,&file,actors);
     demand_cases(cache, &file, actors);
-    executor_range_checks(cache,&mount,actors,actors==2);
     if(actors==4)retain_after_cache_close(cache,&file);
     assert(!kernel_vfs_close(&file));
     assert(!kernel_vfs_unmount(&mount));

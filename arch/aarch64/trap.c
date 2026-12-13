@@ -251,6 +251,32 @@ static void dispatch_user_exception(struct kernel_task *task, struct arch_trap_f
         kernel_signal_force_fault(task, 4, 1, frame->user.pc);
 }
 
+static __attribute__((noinline)) void aarch64_user_return_slow(struct kernel_task *task,
+    struct arch_trap_frame *frame)
+{
+    if (__builtin_expect(task->rseq.pending &&
+                         !kernel_task_user_return_has_other_work(kernel_cpu_current()), 1)) {
+        if (!kernel_rseq_resume(task, &frame->user.pc) &&
+            !kernel_task_user_return_has_work(kernel_cpu_current()))
+            return;
+    }
+    if (task->ptrace) kernel_ptrace_user_return(task, frame);
+    for (;;) {
+        if (kernel_task_prepare_user_return()) {
+            aarch64_signal_prepare_return(task, frame);
+#if BOAROS_USER_SMP
+            if (kernel_scheduler_user_service_active()) kernel_scheduler_leave_user_service();
+#endif
+        }
+        if (task->ptrace) kernel_ptrace_user_return(task, frame);
+        if (task->rseq.pending && kernel_rseq_resume(task, &frame->user.pc)) continue;
+#if BOAROS_USER_SMP
+        if (kernel_scheduler_user_return_pending()) continue;
+#endif
+        break;
+    }
+}
+
 _Noreturn void aarch64_scheduler_user_start(void)
 {
     kernel_scheduler_switch_finish();
@@ -263,23 +289,8 @@ _Noreturn void aarch64_scheduler_user_start(void)
             task->arch.mte_async_fault = 0;
             kernel_signal_force_fault(task, 11, 8, 0);
         }
-        if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
-            if (task->ptrace) kernel_ptrace_user_return(task, frame);
-            for (;;) {
-                if (kernel_task_prepare_user_return()) {
-                    aarch64_signal_prepare_return(task, frame);
-#if BOAROS_USER_SMP
-                    if (kernel_scheduler_user_service_active()) kernel_scheduler_leave_user_service();
-#endif
-                }
-                if (task->ptrace) kernel_ptrace_user_return(task, frame);
-                if (task->rseq.pending && kernel_rseq_resume(task, &frame->user.pc)) continue;
-#if BOAROS_USER_SMP
-                if (kernel_scheduler_user_return_pending()) continue;
-#endif
-                break;
-            }
-        }
+        if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0))
+            aarch64_user_return_slow(task, frame);
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_returns++;
 #endif

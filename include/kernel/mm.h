@@ -383,6 +383,12 @@ enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *,uint64_t,int,ui
  * 不fault/分配或借出页指针。冷页、撤读权限或全pin关闭返回CONFLICT，
  * caller先结束桶操作，再沿prepare_futex准备并重试；失败不修改value。 */
 enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *, uint64_t, uint32_t *);
+#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+/* Caller keeps local interrupts masked on the active CPU. Reuse the resident
+ * hardware translation without taking record->metadata, verifying generation,
+ * pin-admission and secretmem state around the load. */
+int kernel_mm_try_futex_read_local(struct kernel_mm *, uint64_t, uint32_t *);
+#endif
 
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
 /* With IRQs masked, try a resident shared key and optionally read its word.

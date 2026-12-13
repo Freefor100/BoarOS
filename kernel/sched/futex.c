@@ -331,6 +331,43 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     unsigned slot = 0;
     uint32_t actual;
     int shared_ready = 0;
+    struct kernel_futex_entry entry = {.node = {.task = task}, .bitset = bitset};
+    struct kernel_futex_request request = {.task = task, .entries = &entry, .count = 1};
+#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && BOAROS_MAX_CPUS > 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    if (private && !has_timeout && !(operation & FUTEX_NUMA_KEY)) {
+        int64_t result = futex_prepare(task, &address, 1, operation, 0, 0, &key, NULL, status);
+        if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
+        slot = futex_slot(&key);
+        struct futex_bucket *bucket = futex_slot_bucket(slot);
+        entry.key = key;
+        entry.priority = futex_wait_priority(task);
+        int matched = 0, fast = 0;
+        {
+            KERNEL_RAW_SCOPE(meta, &bucket->operation.lock.metadata);
+            if (!kernel_rwlock_busy_locked(&bucket->operation.lock, 1) &&
+                kernel_mm_try_futex_read_local(&task->mm, address, &actual)) {
+                fast = 1;
+                if (actual == value) {
+                    matched = 1;
+                    if (task->futex_request) __builtin_trap();
+                    task->futex_request = &request;
+                    struct kernel_wait_queue *queue = futex_slot_queue(slot);
+                    KERNEL_IRQ_LOCK_SCOPE(queue_guard, &queue->lock);
+                    *status = kernel_wait_prepare_node_locked(queue, &entry.node, 1, &request.token);
+                    if (!*status && entry.priority) futex_order_entry_locked(queue, &entry);
+                }
+            }
+        }
+        if (fast) {
+            if (!matched) {
+                futex_key_release(&key);
+                return -KERNEL_EAGAIN;
+            }
+            goto finish_wait;
+        }
+        goto slow_lock;
+    }
+#endif
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
     if (!private && !(operation & FUTEX_NUMA_KEY) &&
         !kernel_mm_try_resident_shared_futex(&task->mm, address, &key, &actual)) {
@@ -348,6 +385,9 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                                        private ? 0 : KERNEL_MM_READ, &key, held, status);
         if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
         slot = futex_slot(&key);
+#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && BOAROS_MAX_CPUS > 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+slow_lock: ;
+#endif
         struct futex_bucket *bucket = futex_slot_bucket(slot);
         for (;;) {
             int idle = private && futex_up_bucket_idle(slot);
@@ -366,8 +406,8 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                 return 0;
             }
             /* Fault and pin admission may sleep; restart the comparison. */
-            result = fault_private_wait_word(task, address, operation, status);
-            if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
+            int64_t fault_result = fault_private_wait_word(task, address, operation, status);
+            if (*status != KERNEL_SCHEDULER_STATUS_OK || fault_result) return fault_result;
         }
     }
     if (actual != value) {
@@ -378,8 +418,7 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     }
     /* On UP, no scheduling point separates a read at an idle bucket from
      * node publication. Other callers still hold the operation guard. */
-    struct kernel_futex_entry entry={.node={.task=task},.key=key,.bitset=bitset};
-    struct kernel_futex_request request={.task=task,.entries=&entry,.count=1};
+    entry.key = key;
     if(task->futex_request)__builtin_trap();
     task->futex_request=&request;
     uint64_t effective = has_timeout && legacy ?
@@ -402,6 +441,9 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     /* token登记后不再取得任何可睡眠锁；先放桶锁再归还pin，MM编辑可排空它。 */
     if (guard.lock) kernel_lock_release(&guard);
     if (held) kernel_mm_unpin_user_page(held);
+#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && BOAROS_MAX_CPUS > 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+finish_wait:
+#endif
     if (*status != KERNEL_SCHEDULER_STATUS_OK) {
         kernel_futex_request_release(&request);
         return 0;
@@ -484,6 +526,27 @@ static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
                 return result;
             }
         }
+#if BOAROS_MAX_CPUS > 1 && !BOAROS_COST_DIAGNOSTICS
+        if (count == 1) {
+            struct kernel_wait_token token = {0};
+            int detached = 0;
+            int handled = 0;
+            {
+                KERNEL_RAW_SCOPE(meta, &bucket->operation.lock.metadata);
+                if (!kernel_rwlock_busy_locked(&bucket->operation.lock, 1))
+                    handled = futex_detach_one(bucket, futex_slot_queue(slot), &key, mask,
+                                               &token, &detached);
+            }
+            if (handled) {
+                if (detached > 0) {
+                    if (kernel_wait_notify(&token, KERNEL_WAIT_WOKEN)) __builtin_trap();
+                    kernel_wait_task_unpin(token.task);
+                }
+                futex_key_release(&key);
+                return detached;
+            }
+        }
+#endif
         struct kernel_lock_guard guard = {0};
         kernel_mutex_lock(&bucket->operation, &guard);
 #if BOAROS_MAX_CPUS > 1

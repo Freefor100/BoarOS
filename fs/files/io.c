@@ -17,6 +17,10 @@
 #include <kernel/cpu.h>
 #include <kernel/errno.h>
 #include <kernel/event_fd.h>
+#include <kernel/file_mapping.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#endif
 #include <kernel/mqueue.h>
 #include <kernel/signal_fd.h>
 #include <kernel/heap.h>
@@ -591,7 +595,7 @@ static enum kernel_files_status direct_read(struct kernel_files *files,struct ke
     return 0;
 }
 
-#if (defined(__riscv) && BOAROS_MAX_CPUS == 1) || defined(__loongarch__)
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
 static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor,
     const struct kernel_page_cache_read_page *pages, size_t count, uint64_t bytes, int *miss)
 {
@@ -645,6 +649,26 @@ static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_io
 }
 #endif
 
+#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+/* The source and a shared writable mapping can name the same page through
+ * different virtual addresses. Compare and copy through the kernel mapping
+ * while the writable pin owns both permission and dirty accounting. */
+static __attribute__((noinline)) bool copy_mapped_read_page(struct kernel_mm *mm,
+    uint64_t address, const unsigned char *source, size_t length)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active()) return false;
+#endif
+    struct kernel_mm_user_pin pin = {0};
+    if (kernel_user_range_check(address, length) ||
+        kernel_uaccess_pin_user_page(mm, address, KERNEL_MM_WRITE, &pin)) return false;
+    memmove((unsigned char *)pin.page + (address & BOAROS_PAGE_MASK), source, length);
+    kernel_mm_unpin_user_page(&pin);
+    COST_ADD(COPY_TO_USER, length);
+    return true;
+}
+#endif
+
 /* 缓存批次只覆盖剩余需求；复制前已经结束存储锁，整个批次的成功页都有独立引用。 */
 static enum kernel_files_status disk_read(
     struct kernel_files *files, struct kernel_mm *mm,
@@ -668,7 +692,7 @@ static enum kernel_files_status disk_read(
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     bool positioned_ahead = !advance && backing == &description->file &&
         kernel_open_file_positioned_read_ahead(description,position,request);
-#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1
+#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP
     bool positioned_stream = !advance && backing == &description->file && node && node->detached_read;
 #else
     const bool positioned_stream = false;
@@ -700,9 +724,12 @@ static enum kernel_files_status disk_read(
         enum kernel_page_cache_fault_window initial = KERNEL_PAGE_CACHE_FAULT_SINGLE;
         bool starts_small_file=advance && remaining<=1024U;
 #if defined(__loongarch__)
-        bool starts_aligned_scan = remaining == 4096U;
+        bool starts_aligned_scan = remaining == 4096U ||
+            (BOAROS_USER_SMP && remaining >= 1024U && remaining < 4096U && !(remaining & (remaining - 1U)));
 #else
-        bool starts_aligned_scan = BOAROS_PAGE_SIZE == 4096U && remaining == BOAROS_PAGE_SIZE;
+        bool starts_aligned_scan = BOAROS_PAGE_SIZE == 4096U &&
+            (remaining == BOAROS_PAGE_SIZE ||
+             (BOAROS_USER_SMP && remaining >= 1024U && remaining < BOAROS_PAGE_SIZE && !(remaining & (remaining - 1U))));
 #endif
         if ((starts_small_file || starts_aligned_scan) && !position && end>BOAROS_PAGE_SIZE &&
             !no_reuse && backing==&description->file &&
@@ -739,6 +766,12 @@ static enum kernel_files_status disk_read(
             stream = KERNEL_OPEN_FILE_WIDE_STREAM_START;
 #endif
 #endif
+#if BOAROS_USER_SMP
+        if (count==1 && narrow_window==KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND)
+            loaded=kernel_page_cache_get_demand_page(cache,backing,
+                position>>BOAROS_PAGE_SHIFT,pages,kernel_open_file_read_demand_pages(description));
+        else
+#endif
         if (count==1 && (narrow_window || forward_ahead || initial))
             loaded=kernel_page_cache_get_forward_page(cache,backing,
                 position>>BOAROS_PAGE_SHIFT,pages,narrow_window ? narrow_window :
@@ -767,7 +800,7 @@ static enum kernel_files_status disk_read(
 #endif
         struct kernel_uaccess_write_cursor user_copy={0};
         unsigned ready=0;
-#if (defined(__riscv) && BOAROS_MAX_CPUS == 1) || defined(__loongarch__)
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
         if (!start && count>1) {
             do {
                 unsigned copied=copy_cached_pages(mm,cursor,pages+ready,count-ready,
@@ -812,7 +845,13 @@ static enum kernel_files_status disk_read(
             if (cursor->count==1) {
                 uint64_t address=cursor->iov->base+cursor->offset;
 #if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
-                access=kernel_copy_to_user(mm,address,page+start,chunk,&copied);
+                size_t dest = address & BOAROS_PAGE_MASK;
+                if (__builtin_expect(dest > start && dest - start < chunk &&
+                        chunk <= BOAROS_PAGE_SIZE - dest && kernel_file_mapping_has_mappings(node), 0) &&
+                    copy_mapped_read_page(mm, address, page+start, chunk)) {
+                    copied = chunk;
+                    access = KERNEL_UACCESS_STATUS_OK;
+                } else access=kernel_copy_to_user(mm,address,page+start,chunk,&copied);
 #else
                 /* A single source span has no later page to reuse a retained pin. */
                 access=count==1 || last!=i ? kernel_copy_to_user(mm,address,page+start,chunk,&copied) :
@@ -863,7 +902,7 @@ static enum kernel_files_status disk_read(
         kernel_open_file_speculative_read_allowed(description) && reader->initial_read_confidence<6)
         reader->initial_read_confidence+=2;
 #endif
-#if (defined(__loongarch__) || BOAROS_MAX_CPUS == 1) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+#if (defined(__loongarch__) || BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
     if (positioned_stream)
         kernel_open_file_positioned_read_progress(description,read_start,(size_t)total,cache_miss);
     else
@@ -876,12 +915,19 @@ static enum kernel_files_status disk_read(
     return status;
 }
 
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#define SCALAR_READ_MULTIPAGE 1
+enum { SCALAR_CACHED_READ_MAX = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES };
+#else
+#define SCALAR_READ_MULTIPAGE 0
 enum { SCALAR_CACHED_READ_MAX = BOAROS_MAX_CPUS > 1 ? 4096U : 1024U };
+#endif
 
 static int cache_read_eligible(struct kernel_open_file_description *file,
     const struct kernel_uaccess_iov_cursor *cursor,uint64_t request,uint32_t flags)
 {
-    return request<=SCALAR_CACHED_READ_MAX && cursor->count==1 && !cursor->index &&
+    enum { fallback_cached_max = BOAROS_MAX_CPUS > 1 ? 4096U : 1024U };
+    return request<=fallback_cached_max && cursor->count==1 && !cursor->index &&
         request<=cursor->iov->length-cursor->offset && !(flags&KERNEL_FILES_O_DIRECT) &&
         !kernel_open_file_read_no_reuse(file);
 }
@@ -947,7 +993,7 @@ static enum kernel_files_status read_disk_file(
             if (!advance && backing==&file->file)
                 (void)kernel_open_file_positioned_read_ahead(file,position,request);
 #endif
-#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+#if (BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
             const struct kernel_vfs_node *node=kernel_vfs_file_node(backing);
             if (!advance && backing==&file->file && node && node->detached_read)
                 kernel_open_file_positioned_read_progress(file,position,copied,0);
@@ -1246,6 +1292,21 @@ static enum kernel_files_status read_socket_pinned(
         *linux_result = 0;
         return KERNEL_FILES_STATUS_OK;
     }
+    if (iov_count == 1U && iov[0].length >= count && !discard &&
+        !(socket_flags & KERNEL_SOCKET_MSG_PEEK) && !socket_message) {
+        uint32_t capacity = count > (uint64_t)__INT_MAX__ ? (uint32_t)__INT_MAX__ : (uint32_t)count;
+        int64_t fast_result = 0;
+        if (kernel_socket_try_recv_dgram(socket, mm, iov[0].base, capacity,
+                socket_flags, peer, message_size, &target, &timeout_captured, &fast_result)) {
+            *linux_result = fast_result;
+            if (fast_result < 0) KERNEL_FILES_NOTE(files, read_failures, 1);
+            else {
+                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, bytes_read, (uint64_t)fast_result);
+            }
+            return KERNEL_FILES_STATUS_OK;
+        }
+    }
     if (read_request.waitall && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)) {
         uint64_t timeout = kernel_socket_receive_timeout(socket);
         if (timeout) {
@@ -1509,6 +1570,11 @@ enum kernel_files_status kernel_files_read(
             kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
         return scalar_data_done(files,&description,status,borrowed);
     }
+    if (description->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+        status = read_socket_pinned(files, mm, &description, description->socket, &iov, 1U, count,
+            1, linux_result, 0, NULL, NULL, NULL);
+        return scalar_data_done(files, &description, status, borrowed);
+    }
 #if BOAROS_MAX_CPUS == 1 || ARCH_UACCESS_NATIVE || defined(__loongarch__)
     uint64_t fast_skip = (uint64_t)(count - 1U >= SCALAR_CACHED_READ_MAX) |
                          (uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
@@ -1532,6 +1598,11 @@ enum kernel_files_status kernel_files_read(
                             (uint64_t)(kernel_open_file_read_no_reuse(description) != 0);
         if (__builtin_expect(opt_skip == 0U, 1)) {
             size_t copied = 0;
+            bool complete = true;
+            uint64_t read_pos = 0;
+#if SCALAR_READ_MULTIPAGE
+            KERNEL_LOCK_SCOPE(partial_position);
+#endif
             {
 #if BOAROS_MAX_CPUS > 1
                 KERNEL_RAW_SCOPE(position, &description->offset_lock.lock.metadata);
@@ -1557,11 +1628,18 @@ enum kernel_files_status kernel_files_read(
                 }
 #endif
                 if (__builtin_expect(lock_skip == 0U, 1)) {
+                    read_pos = description->offset;
                     copied = kernel_page_cache_try_read_user(kernel_vfs_data_file(&description->file),
-                        description->offset, mm, user_buffer, (size_t)count, NULL);
+                        read_pos, mm, user_buffer, (size_t)count, &complete);
                     description->offset += copied;
+#if SCALAR_READ_MULTIPAGE
+                    /* Keep the same open description's offset exclusive across a
+                     * user page fault. Only the tail needs a sleeping lock. */
+                    if (copied && !complete)
+                        kernel_mutex_lock_metadata(&description->offset_lock, &partial_position, &position);
+#endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-                    if (seq_hit && copied)
+                    if (seq_hit && copied && complete)
                         __atomic_store_n(&description->read_end, description->offset, __ATOMIC_RELAXED);
 #endif
                     tried_resident = true;
@@ -1575,22 +1653,44 @@ enum kernel_files_status kernel_files_read(
 #endif
                                    ;
                 if (__builtin_expect(lock_skip == 0U, 1)) {
+                    read_pos = description->offset;
                     copied = kernel_page_cache_try_read_user(kernel_vfs_data_file(&description->file),
-                        description->offset, mm, user_buffer, (size_t)count,NULL);
+                        read_pos, mm, user_buffer, (size_t)count, &complete);
                     description->offset += copied;
                     tried_resident = true;
                 }
 #endif
             }
+#if SCALAR_READ_MULTIPAGE
+            if (__builtin_expect(copied != 0U && complete, 1)) {
+#else
             if (__builtin_expect(copied != 0U, 1)) {
+#endif
                 kernel_vfs_file_accessed(&description->file,
                     open_flags & ~(0100U | 0200U | 0400U | 01000U | 02000000U));
-                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, read_chunks,
+                    ((read_pos & BOAROS_PAGE_MASK) + copied + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
                 KERNEL_FILES_NOTE(files, bytes_read, copied);
                 *linux_result = (int64_t)copied;
                 kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
                 return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
             }
+#if SCALAR_READ_MULTIPAGE
+            if (__builtin_expect(copied != 0U, 0)) {
+                KERNEL_FILES_NOTE(files, read_chunks,
+                    ((read_pos & BOAROS_PAGE_MASK) + copied + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
+                KERNEL_FILES_NOTE(files, bytes_read, copied);
+                struct kernel_uaccess_iovec tail_iov = {user_buffer + copied, count - copied};
+                struct kernel_uaccess_iov_cursor tail_cursor = {&tail_iov, 1U, 0U, 0U};
+                int64_t tail = 0;
+                status = read_file_data(files, mm, description, &tail_cursor, count - copied, 0,
+                    &tail, KERNEL_OPEN_FILE_KIND_REGULAR, &partial_position, true);
+                kernel_lock_release(&partial_position);
+                *linux_result = tail > 0 ? (int64_t)copied + tail : (int64_t)copied;
+                if (!status) kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
+                return scalar_data_done(files, &description, status, borrowed);
+            }
+#endif
         }
     }
 #if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64))
@@ -1675,7 +1775,7 @@ enum positioned_read_mode {
     POSITIONED_READ_AIO_SCALAR,
 };
 
-#if defined(__riscv) && BOAROS_USER_SMP
+#if (defined(__riscv) || defined(__loongarch__)) && BOAROS_USER_SMP
 static __attribute__((noinline))
 #else
 static inline __attribute__((always_inline))
@@ -2055,7 +2155,7 @@ enum kernel_files_status kernel_files_pread(
     }
 #if BOAROS_MAX_CPUS == 1 || ARCH_UACCESS_NATIVE || defined(__loongarch__)
     if (__builtin_expect(count > (BOAROS_MAX_CPUS == 1 ? 512U : 0U) &&
-            count <= 4096U && offset >= 0 &&
+            count <= (BOAROS_MAX_CPUS > 1 ? SCALAR_CACHED_READ_MAX : 4096U) && offset >= 0 &&
             description->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             !description->block && !description->device, 1)) {
         uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
@@ -2076,7 +2176,7 @@ enum kernel_files_status kernel_files_pread(
             uint64_t pos = (uint64_t)offset;
             bool complete = true;
             size_t copied = 0;
-#if defined(__riscv) && BOAROS_USER_SMP
+#if BOAROS_USER_SMP
             bool tried_resident = false;
 #endif
             {
@@ -2088,34 +2188,42 @@ enum kernel_files_status kernel_files_pread(
                 bool seq_hit = false;
                 unsigned state = __atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED);
                 if (state) {
-#if BOAROS_MAX_CPUS > 1 && !(defined(__riscv) && BOAROS_USER_SMP)
-                    KERNEL_RAW_SCOPE(prediction, &description->offset_lock.lock.metadata);
-                    state = __atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED);
+#if BOAROS_USER_SMP
+                    if (state & READ_POSITIONED_DEMAND) {
+                        seq_hit = !(state & (READ_FORWARD_SEEK | READ_WIDE)) &&
+                            pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED);
+                    } else
 #endif
-                    uint64_t end_off = pos + count;
-                    uint64_t next_unread = (end_off >> BOAROS_PAGE_SHIFT) + !!(end_off & BOAROS_PAGE_MASK);
-                    uint64_t ahead = __atomic_load_n(&description->readahead_end, __ATOMIC_RELAXED);
-                    unsigned lead = __atomic_load_n(&description->readahead_pages, __ATOMIC_RELAXED) >> 1;
-                    if (!lead) lead = 1U;
-                    size_t within = pos & BOAROS_PAGE_MASK;
-                    bool owner = BOAROS_MAX_CPUS == 1 &&
-                        kernel_open_file_read_narrow_window(description, pos, count, true) ==
-                            KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
-                    bool same_page = BOAROS_MAX_CPUS == 1 && within &&
-                        count < BOAROS_PAGE_SIZE - within;
-                    bool tail = BOAROS_USER_SMP && (state & READ_TAIL_COVERED) &&
-                        next_unread <= ahead;
-                    /* A hit inside the current page cannot advance a queued
-                     * window. A positioned producer advances on its own miss. */
-                    seq_hit = !(state & (READ_FORWARD_SEEK | READ_WIDE)) &&
-                        pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
-                        (owner || same_page || tail || (ahead > next_unread &&
-                            ahead - next_unread > lead));
+                    {
+#if BOAROS_MAX_CPUS > 1 && !BOAROS_USER_SMP
+                        KERNEL_RAW_SCOPE(prediction, &description->offset_lock.lock.metadata);
+                        state = __atomic_load_n(&description->read_sequential, __ATOMIC_RELAXED);
+#endif
+                        uint64_t end_off = pos + count;
+                        uint64_t next_unread = (end_off >> BOAROS_PAGE_SHIFT) + !!(end_off & BOAROS_PAGE_MASK);
+                        uint64_t ahead = __atomic_load_n(&description->readahead_end, __ATOMIC_RELAXED);
+                        unsigned lead = __atomic_load_n(&description->readahead_pages, __ATOMIC_RELAXED) >> 1;
+                        if (!lead) lead = 1U;
+                        size_t within = pos & BOAROS_PAGE_MASK;
+                        bool owner = BOAROS_MAX_CPUS == 1 &&
+                            kernel_open_file_read_narrow_window(description, pos, count, true) ==
+                                KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
+                        bool same_page = BOAROS_MAX_CPUS == 1 && within &&
+                            count < BOAROS_PAGE_SIZE - within;
+                        bool tail = BOAROS_USER_SMP && (state & READ_TAIL_COVERED) &&
+                            next_unread <= ahead;
+                        /* A hit inside the current page cannot advance a queued
+                         * window. A positioned producer advances on its own miss. */
+                        seq_hit = !(state & (READ_FORWARD_SEEK | READ_WIDE)) &&
+                            pos == __atomic_load_n(&description->read_end, __ATOMIC_RELAXED) &&
+                            (owner || same_page || tail || (ahead > next_unread &&
+                                ahead - next_unread > lead));
+                    }
                     allow_fast = seq_hit;
                 }
 #endif
                 if (__builtin_expect(allow_fast, 1)) {
-#if defined(__riscv) && BOAROS_USER_SMP
+#if BOAROS_USER_SMP
                     tried_resident = true;
 #endif
                     copied = kernel_page_cache_try_read_user(
@@ -2123,9 +2231,9 @@ enum kernel_files_status kernel_files_pread(
                         kernel_user_buffer_address(user_buffer), (size_t)count, &complete);
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
                     if (copied && complete && seq_hit) {
-#if defined(__riscv) && BOAROS_USER_SMP
-                        /* A competing seek or read may have changed the hint.
-                         * Do not replace its newer position after our copy. */
+#if BOAROS_USER_SMP
+                        /* A single table owner may still export the description
+                         * during the copy. Preserve a newer seek or read hint. */
                         uint64_t previous = pos;
                         (void)__atomic_compare_exchange_n(&description->read_end, &previous,
                             pos + copied, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
@@ -2139,7 +2247,8 @@ enum kernel_files_status kernel_files_pread(
             if (__builtin_expect(copied != 0U && complete, 1)) {
                 kernel_vfs_file_accessed(&description->file,
                     open_flags & ~(0100U | 0200U | 0400U | 01000U | 02000000U));
-                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, read_chunks,
+                    ((pos & BOAROS_PAGE_MASK) + copied + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
                 KERNEL_FILES_NOTE(files, bytes_read, copied);
                 *linux_result = (int64_t)copied;
                 kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
@@ -2147,6 +2256,9 @@ enum kernel_files_status kernel_files_pread(
             }
             if (copied != 0U) {
                 /* Partial read (e.g. mid-page fault): continue tail via pread_iov_pinned. */
+                KERNEL_FILES_NOTE(files, read_chunks,
+                    ((pos & BOAROS_PAGE_MASK) + copied + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
+                KERNEL_FILES_NOTE(files, bytes_read, copied);
                 struct kernel_uaccess_iovec tail_iov = {
                     kernel_user_buffer_address(user_buffer) + copied, count - copied
                 };
@@ -2158,12 +2270,13 @@ enum kernel_files_status kernel_files_pread(
                     kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
                 return scalar_data_done(files, &description, status, borrowed);
             }
-#if defined(__riscv) && BOAROS_USER_SMP
+#if BOAROS_USER_SMP
             /* This scalar regular-file request is already qualified. A
-             * failed resident copy can proceed to the common cache loader. */
+             * skipped or failed resident copy goes straight to the loader. */
             struct kernel_uaccess_iovec iov = {kernel_user_buffer_address(user_buffer), count};
             status = pread_file_data(files, mm, description, &iov, 1, count, offset,
-                kernel_open_file_flags(description), linux_result, tried_resident);
+                kernel_open_file_flags(description), linux_result,
+                tried_resident || count > 4096U);
             if (!status && *linux_result > 0)
                 kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
             return scalar_data_done(files, &description, status, borrowed);
@@ -2976,6 +3089,23 @@ enum kernel_files_status kernel_files_write(
         if (!status) account_write(files,*linux_result);
         return scalar_data_done(files,&description,status,borrowed);
     }
+    if (description->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+        uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        if ((open_flags & 3U) != 2U) {
+            *linux_result = -KERNEL_EBADF;
+        } else if (kernel_user_range_check(user_buffer, (size_t)count) != KERNEL_UACCESS_STATUS_OK ||
+                   scalar_empty_range_fault(user_buffer, count)) {
+            *linux_result = -KERNEL_EFAULT;
+        } else {
+            if (count > KERNEL_FILES_MAX_RW_COUNT) count = KERNEL_FILES_MAX_RW_COUNT;
+            iov.length = count;
+            status = write_socket_pinned(files, mm, description, description->socket,
+                &iov, 1U, count, (open_flags & KERNEL_FILES_O_NONBLOCK) ? KERNEL_SOCKET_MSG_DONTWAIT : 0U,
+                linux_result, NULL);
+        }
+        if (status == KERNEL_FILES_STATUS_OK) account_write(files, *linux_result);
+        return scalar_data_done(files, &description, status, borrowed);
+    }
 #if BOAROS_MAX_CPUS == 1
     uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U &&
                                   !(BOAROS_PAGE_SIZE > 4096U && count == 4096U)) |
@@ -3186,11 +3316,11 @@ enum kernel_files_status kernel_files_pwrite(
         return scalar_data_done(files,&description,KERNEL_FILES_STATUS_OK,borrowed);
     }
 #else
-    bool resident = count > 0 && count <= 4096U;
 #if defined(__loongarch__) && BOAROS_USER_SMP
-    resident |= count > BOAROS_PAGE_SIZE &&
-        count <= BOAROS_PAGE_SIZE * KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES &&
-        !((count | (uint64_t)offset | user_buffer) & BOAROS_PAGE_MASK);
+    bool resident = count > 0 &&
+        count <= BOAROS_PAGE_SIZE * KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES;
+#else
+    bool resident = count > 0 && count <= 4096U;
 #endif
     if (__builtin_expect(resident && kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             !description->block && !description->device, 1)) {

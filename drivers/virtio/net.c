@@ -74,9 +74,10 @@ static unsigned rx_free_head(const struct virtio_split_queue *ring)
 }
 static void stage(struct virtio_net_device *d, unsigned q, unsigned id, unsigned b)
 {
-    void *token = q ? (void *)&d->tx_state[b] : (void *)&d->rx_state[b];
-    if (virtio_split_stage(&d->split[q], &d->transport, id, token,
-        q ? 0 : header(d), q ? VIRTIO_NET_BUFFER_SIZE : rx_capacity(d)) != VIRTIO_OK) __builtin_trap();
+    enum virtio_status status = q
+        ? virtio_split_stage(&d->split[1], &d->transport, id, &d->tx_state[b], 0, VIRTIO_NET_BUFFER_SIZE)
+        : virtio_split_stage_single(&d->split[0], &d->transport, id, &d->rx_state[b], header(d), rx_capacity(d));
+    if (status != VIRTIO_OK) __builtin_trap();
 }
 static int rx_refill_pending(const struct virtio_net_device *d)
 { return !d->failed && !d->stopping && d->configured && d->rx_count && d->split[0].inflight < d->split[0].size; }

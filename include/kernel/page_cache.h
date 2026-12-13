@@ -45,7 +45,7 @@
 #define KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES \
     ((BOAROS_USER_SMP ? 2U : 1U) * 1024U * 1024U / BOAROS_PAGE_SIZE)
 #define BOAROS_PAGE_CACHE_WIDE_READ 1
-#elif defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS == 1
+#elif BOAROS_USER_SMP || (defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS == 1)
 #define KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES KERNEL_PAGE_CACHE_STREAM_PAGES
 #define BOAROS_PAGE_CACHE_WIDE_READ 1
 #else
@@ -243,9 +243,9 @@ size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backi
     size_t length);
 #endif
 #endif
-/* Copy within one ready cache page and one user page. UP callers mask
- * interrupts. A partial native copy leaves the remaining bytes to the caller. */
-/* The caller selects the backing file with kernel_vfs_data_file(). */
+/* Limit the time spent copying under the inode index lock. A partial
+ * native copy leaves the faultable tail and offset ownership to the caller. */
+#define KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES (64U * 1024U)
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     uint64_t position, struct kernel_mm *, uint64_t address,
     size_t length, bool *complete);
@@ -258,6 +258,9 @@ bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *, uint64_t p
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t,
     struct kernel_page_cache_read_page *, enum kernel_page_cache_fault_window);
+enum kernel_page_cache_status kernel_page_cache_get_demand_page(
+    struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t,
+    struct kernel_page_cache_read_page *, unsigned pages);
 #endif
 void kernel_page_cache_put_batch(
     struct kernel_page_cache *cache,

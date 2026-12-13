@@ -61,10 +61,117 @@ la_uaccess_fixups_start:
     andi $t1, $a1, 31
     .endif
     bnez $t1, .Lword\@
+    li.w $t1, 128
+    bltu $a2, $t1, .Lcheck64\@
+    .balign 16
+.Lgroup128\@:
     .if \to_user
+    ld.d $t0, $a1, 0
+    ld.d $t2, $a1, 8
+    ld.d $t3, $a1, 16
+    ld.d $t4, $a1, 24
+    ld.d $a3, $a1, 32
+    ld.d $a4, $a1, 40
+    ld.d $a5, $a1, 48
+    ld.d $a6, $a1, 56
+.Lwide128_store0:
+    st.d $t0, $a0, 0
+.Lwide128_store8:
+    st.d $t2, $a0, 8
+.Lwide128_store16:
+    st.d $t3, $a0, 16
+.Lwide128_store24:
+    st.d $t4, $a0, 24
+.Lwide128_store32:
+    st.d $a3, $a0, 32
+.Lwide128_store40:
+    st.d $a4, $a0, 40
+.Lwide128_store48:
+    st.d $a5, $a0, 48
+.Lwide128_store56:
+    st.d $a6, $a0, 56
+    ld.d $t0, $a1, 64
+    ld.d $t2, $a1, 72
+    ld.d $t3, $a1, 80
+    ld.d $t4, $a1, 88
+    ld.d $a3, $a1, 96
+    ld.d $a4, $a1, 104
+    ld.d $a5, $a1, 112
+    ld.d $a6, $a1, 120
+.Lwide128_store64:
+    st.d $t0, $a0, 64
+.Lwide128_store72:
+    st.d $t2, $a0, 72
+.Lwide128_store80:
+    st.d $t3, $a0, 80
+.Lwide128_store88:
+    st.d $t4, $a0, 88
+.Lwide128_store96:
+    st.d $a3, $a0, 96
+.Lwide128_store104:
+    st.d $a4, $a0, 104
+.Lwide128_store112:
+    st.d $a5, $a0, 112
+.Lwide128_store120:
+    st.d $a6, $a0, 120
+    .else
+.Lwide128_read0:
+    ld.d $t0, $a1, 0
+.Lwide128_read8:
+    ld.d $t2, $a1, 8
+.Lwide128_read16:
+    ld.d $t3, $a1, 16
+.Lwide128_read24:
+    ld.d $t4, $a1, 24
+.Lwide128_read32:
+    ld.d $a3, $a1, 32
+.Lwide128_read40:
+    ld.d $a4, $a1, 40
+.Lwide128_read48:
+    ld.d $a5, $a1, 48
+.Lwide128_read56:
+    ld.d $a6, $a1, 56
+    st.d $t0, $a0, 0
+    st.d $t2, $a0, 8
+    st.d $t3, $a0, 16
+    st.d $t4, $a0, 24
+    st.d $a3, $a0, 32
+    st.d $a4, $a0, 40
+    st.d $a5, $a0, 48
+    st.d $a6, $a0, 56
+.Lwide128_read64:
+    ld.d $t0, $a1, 64
+.Lwide128_read72:
+    ld.d $t2, $a1, 72
+.Lwide128_read80:
+    ld.d $t3, $a1, 80
+.Lwide128_read88:
+    ld.d $t4, $a1, 88
+.Lwide128_read96:
+    ld.d $a3, $a1, 96
+.Lwide128_read104:
+    ld.d $a4, $a1, 104
+.Lwide128_read112:
+    ld.d $a5, $a1, 112
+.Lwide128_read120:
+    ld.d $a6, $a1, 120
+    st.d $t0, $a0, 64
+    st.d $t2, $a0, 72
+    st.d $t3, $a0, 80
+    st.d $t4, $a0, 88
+    st.d $a3, $a0, 96
+    st.d $a4, $a0, 104
+    st.d $a5, $a0, 112
+    st.d $a6, $a0, 120
+    .endif
+    addi.d $a0, $a0, 128
+    addi.d $a1, $a1, 128
+    addi.d $a2, $a2, -128
+    bgeu $a2, $t1, .Lgroup128\@
+.Lcheck64\@:
     li.w $t1, 64
-    bltu $a2, $t1, .Lgroup32\@
-.Lgroup64\@:
+    bltu $a2, $t1, .Lcheck32\@
+    .if \to_user
     ld.d $t0, $a1, 0
     ld.d $t2, $a1, 8
     ld.d $t3, $a1, 16
@@ -89,14 +196,39 @@ la_uaccess_fixups_start:
     st.d $a5, $a0, 48
 .Lwide_store56:
     st.d $a6, $a0, 56
+    .else
+.Lwide_read0:
+    ld.d $t0, $a1, 0
+.Lwide_read8:
+    ld.d $t2, $a1, 8
+.Lwide_read16:
+    ld.d $t3, $a1, 16
+.Lwide_read24:
+    ld.d $t4, $a1, 24
+.Lwide_read32:
+    ld.d $a3, $a1, 32
+.Lwide_read40:
+    ld.d $a4, $a1, 40
+.Lwide_read48:
+    ld.d $a5, $a1, 48
+.Lwide_read56:
+    ld.d $a6, $a1, 56
+    st.d $t0, $a0, 0
+    st.d $t2, $a0, 8
+    st.d $t3, $a0, 16
+    st.d $t4, $a0, 24
+    st.d $a3, $a0, 32
+    st.d $a4, $a0, 40
+    st.d $a5, $a0, 48
+    st.d $a6, $a0, 56
+    .endif
     addi.d $a0, $a0, 64
     addi.d $a1, $a1, 64
     addi.d $a2, $a2, -64
-    bgeu $a2, $t1, .Lgroup64\@
+.Lcheck32\@:
     li.w $t1, 32
     bltu $a2, $t1, .Lwords\@
 .Lgroup32\@:
-    .endif
     li.w $t1, 32
 .Lread0\@:
     ld.d $t0, $a1, 0
@@ -273,6 +405,13 @@ la_uaccess_fixups_start:
     addi.d $a2, $a2, -\n
     b .Lwide_fault_done
     recover .Lwide_store\n, .Lwide_fault\n
+    recover .Lwide128_store\n, .Lwide_fault\n
+    .endr
+    .irp n, 64, 72, 80, 88, 96, 104, 112, 120
+.Lwide_fault\n:
+    addi.d $a2, $a2, -\n
+    b .Lwide_fault_done
+    recover .Lwide128_store\n, .Lwide_fault\n
     .endr
 .Lwide_fault_done:
     b .Lfail\@
@@ -289,8 +428,76 @@ la_uaccess_fixups_start:
     recover .Lwrite_shift24\@, .Lfail24\@
     recover .Lwrite_byte\@, .Lfail\@
     .else
+.Lrf56:
+    st.d $a5, $a0, 48
+    addi.d $a2, $a2, -8
+.Lrf48:
+    st.d $a4, $a0, 40
+    addi.d $a2, $a2, -8
+.Lrf40:
+    st.d $a3, $a0, 32
+    addi.d $a2, $a2, -8
+.Lrf32:
+    st.d $t4, $a0, 24
+    addi.d $a2, $a2, -8
+    b .Lfail24\@
+.Lrf120:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lrf56
+.Lrf112:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lrf48
+.Lrf104:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lrf40
+.Lrf96:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lrf32
+.Lrf88:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lfail24\@
+.Lrf80:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lfail16\@
+.Lrf72:
+    addi.d $a0, $a0, 64
+    addi.d $a2, $a2, -64
+    b .Lfail8\@
+.Lrf64:
+    addi.d $a2, $a2, -64
+    b .Lfail\@
     recover .Lread_one\@, .Lfail\@
     recover .Lread_align\@, .Lfail\@
+    recover .Lwide128_read0, .Lfail\@
+    recover .Lwide128_read8, .Lfail8\@
+    recover .Lwide128_read16, .Lfail16\@
+    recover .Lwide128_read24, .Lfail24\@
+    recover .Lwide128_read32, .Lrf32
+    recover .Lwide128_read40, .Lrf40
+    recover .Lwide128_read48, .Lrf48
+    recover .Lwide128_read56, .Lrf56
+    recover .Lwide128_read64, .Lrf64
+    recover .Lwide128_read72, .Lrf72
+    recover .Lwide128_read80, .Lrf80
+    recover .Lwide128_read88, .Lrf88
+    recover .Lwide128_read96, .Lrf96
+    recover .Lwide128_read104, .Lrf104
+    recover .Lwide128_read112, .Lrf112
+    recover .Lwide128_read120, .Lrf120
+    recover .Lwide_read0, .Lfail\@
+    recover .Lwide_read8, .Lfail8\@
+    recover .Lwide_read16, .Lfail16\@
+    recover .Lwide_read24, .Lfail24\@
+    recover .Lwide_read32, .Lrf32
+    recover .Lwide_read40, .Lrf40
+    recover .Lwide_read48, .Lrf48
+    recover .Lwide_read56, .Lrf56
     recover .Lread0\@, .Lfail\@
     recover .Lread8\@, .Lfail8\@
     recover .Lread16\@, .Lfail16\@
