@@ -1359,7 +1359,7 @@ static inline void dirty_update_range(struct kernel_page_cache_entry *entry, siz
 }
 
 #if BOAROS_MAX_CPUS > 1
-enum { DIRTY_TREE = 1, DIRTY_STAGED = 2, DIRTY_STAGE_MAX = 16 };
+enum { DIRTY_TREE = 1, DIRTY_STAGED = 2, DIRTY_STAGE_MAX = 64 };
 
 #if ARCH_UACCESS_NATIVE || defined(__loongarch__)
 /* The inode index protects staging. The first dirty page is registered in
@@ -1381,7 +1381,7 @@ static inline void stage_dirty_charge(struct kernel_page_cache_record *record,
     __atomic_fetch_add(&record->staged_dirty_pages,added,__ATOMIC_RELAXED);
     __atomic_store_n(&dirty->staged_count,previous+added,__ATOMIC_RELEASE);
 }
-static void stage_dirty_indexed(struct kernel_page_cache_entry *entry,
+static inline void stage_dirty_indexed(struct kernel_page_cache_entry *entry,
     struct kernel_page_cache_dirty *dirty, unsigned count, size_t begin, size_t end)
 {
     struct kernel_page_cache_record *record=entry->cache->record;
@@ -4716,6 +4716,14 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
         return 0;
     struct kernel_page_cache *cache = node->instance->page_cache;
     size_t start = position & BOAROS_PAGE_MASK;
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
+    const size_t max_len = (size_t)KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES * BOAROS_PAGE_SIZE;
+    uint64_t bad_arg = (uint64_t)(node->memory != 0) |
+                       (uint64_t)(node->hugetlb != 0) |
+                       (uint64_t)(cache == NULL) |
+                       (uint64_t)(length == 0U) |
+                       (uint64_t)(length > max_len);
+#else
     uint64_t bad_arg = (uint64_t)(node->memory != 0) |
                        (uint64_t)(node->hugetlb != 0) |
                        (uint64_t)(cache == NULL) |
@@ -4723,6 +4731,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
                        (uint64_t)(length > 4096U) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - start) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK));
+#endif
     if (__builtin_expect(bad_arg != 0U, 0)) return 0;
     struct kernel_page_cache_record *record = cache->record;
     if (__builtin_expect((((uint64_t)(cache->state != KERNEL_PAGE_CACHE_LIVE) |
@@ -4737,34 +4746,61 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     CACHE_INDEX_SCOPE(guard,node);
     uint64_t size=kernel_vfs_node_size(node);
     if (node->cache_index_closed || !read_cache_open(node) || position>=size) return 0;
-#else
-    uint64_t size = node->size;
-    uint64_t bad_state = (uint64_t)(kernel_rwlock_busy_locked(&record->metadata.lock, 1) != 0) |
-                         (uint64_t)(node->mapping_state != NULL) |
-                         (uint64_t)(position >= size);
-    if (__builtin_expect(bad_state != 0U, 0)) {
-        if (kernel_rwlock_busy_locked(&record->metadata.lock, 1) || !read_cache_open(node) || position >= size)
+#if defined(__loongarch__) && ARCH_UACCESS_NATIVE
+    if (__builtin_expect(length > size - position, 0)) length = size - position;
+    enum { max_pages = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES + 1U };
+    uint64_t first = position >> BOAROS_PAGE_SHIFT;
+    unsigned npages = (unsigned)((start + length + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
+    if (__builtin_expect(npages > 1U && kernel_file_mapping_has_mappings(node), 0))
+        return 0;
+    struct kernel_page_cache_entry *entries[max_pages];
+    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, first);
+    if (__builtin_expect(!entry || !read_entry_ready(entry), 0)) return 0;
+    entries[0] = entry;
+    for (unsigned i = 1U; i < npages; i++) {
+        entry = RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry);
+        if (__builtin_expect(!entry || entry->page_index != first + i || !read_entry_ready(entry), 0))
             return 0;
+        entries[i] = entry;
     }
-#endif
+    size_t total = 0;
+    size_t page_off = start;
+    unsigned touched = 0;
+    {
+        COST_SCOPE(copy, UACCESS_COPY_TICKS);
+        for (unsigned i = 0; i < npages; ) {
+            const unsigned char *src = entries[i]->data + page_off;
+            size_t run = BOAROS_PAGE_SIZE - page_off;
+            unsigned end_i = i + 1U;
+            while (end_i < npages && run < length - total &&
+                   entries[end_i]->data == entries[end_i - 1U]->data + BOAROS_PAGE_SIZE) {
+                run += BOAROS_PAGE_SIZE;
+                end_i++;
+            }
+            if (run > length - total) run = length - total;
+            size_t part = kernel_copy_to_user_nofault_locked(mm, address + total, src, run);
+            COST_ADD(UACCESS_COPY_BYTES, part);
+            total += part;
+            if (__builtin_expect(part != 0U, 1))
+                touched = i + (unsigned)((page_off + part + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
+            if (__builtin_expect(part != run, 0)) break;
+            page_off = 0;
+            i = end_i;
+        }
+    }
+    if (__builtin_expect(!total, 0)) return 0;
+    if (complete) *complete = total == length;
+    for (unsigned i = 0; i < touched; i++) note_read_access(cache, entries[i], 0);
+    note_read_hits(cache, touched);
+    COST_ADD(COPY_TO_USER, total);
+    return total;
+#else
     struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, position >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return 0;
-#if BOAROS_MAX_CPUS > 1
     if (!read_entry_ready(entry)) return 0;
-#else
-    _Static_assert(KERNEL_PAGE_CACHE_STATUS_OK == 0, "ready status must be zero");
-    uint64_t entry_flags = (uint64_t)entry->load_status |
-                           (uint64_t)entry->retired |
-                           (entry->writes & CACHE_ENTRY_CLOSED);
-    if (__builtin_expect(entry_flags != 0U, 0) && !read_entry_ready(entry))
-        return 0;
-    void *destination=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,entry->physical_address);
-    if (__builtin_expect(!destination, 0)) return 0;
-#endif
-
     if (__builtin_expect(length > size - position, 0)) length = size - position;
     size_t copied=length;
-#if BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
+#if ARCH_UACCESS_NATIVE
     {
         COST_SCOPE(copy,UACCESS_COPY_TICKS);
         copied=kernel_copy_to_user_nofault_locked(mm,address,entry->data+start,length);
@@ -4777,15 +4813,43 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
 #endif
     if (!copied) return 0;
     if (complete) *complete=copied==length;
-#if BOAROS_MAX_CPUS > 1
     note_read_access(cache,entry,0);
     note_read_hits(cache,1);
-#else
-    lru_touch(record,entry);
-    record->statistics.hits++;
-#endif
     COST_ADD(COPY_TO_USER,copied);
     return copied;
+#endif
+#else
+    uint64_t size = node->size;
+    uint64_t bad_state = (uint64_t)(kernel_rwlock_busy_locked(&record->metadata.lock, 1) != 0) |
+                         (uint64_t)(node->mapping_state != NULL) |
+                         (uint64_t)(position >= size);
+    if (__builtin_expect(bad_state != 0U, 0)) {
+        if (kernel_rwlock_busy_locked(&record->metadata.lock, 1) || !read_cache_open(node) || position >= size)
+            return 0;
+    }
+    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, position >> BOAROS_PAGE_SHIFT);
+    if (__builtin_expect(!entry, 0)) return 0;
+    _Static_assert(KERNEL_PAGE_CACHE_STATUS_OK == 0, "ready status must be zero");
+    uint64_t entry_flags = (uint64_t)entry->load_status |
+                           (uint64_t)entry->retired |
+                           (entry->writes & CACHE_ENTRY_CLOSED);
+    if (__builtin_expect(entry_flags != 0U, 0) && !read_entry_ready(entry))
+        return 0;
+    void *destination=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,entry->physical_address);
+    if (__builtin_expect(!destination, 0)) return 0;
+
+    if (__builtin_expect(length > size - position, 0)) length = size - position;
+    size_t copied=length;
+    /* The bounded copy uses the current user mapping and the indexed entry. */
+    memmove(destination,entry->data+start,length);
+    COST_ADD(USER_RESOLUTIONS,1);COST_IO_ADD(4,1);
+    if (!copied) return 0;
+    if (complete) *complete=copied==length;
+    lru_touch(record,entry);
+    record->statistics.hits++;
+    COST_ADD(COPY_TO_USER,copied);
+    return copied;
+#endif
 #endif
 }
 
@@ -5794,78 +5858,6 @@ static void end_range_writer(struct kernel_page_cache_record *record,
         cache_wake(&record->work);
     }
 }
-
-static __attribute__((noinline)) size_t copy_cached_overwrite_range(struct kernel_page_cache *cache,
-    struct kernel_vfs_node *node, uint64_t first, struct kernel_vfs_write_source *source,
-    uint64_t address, unsigned count)
-{
-    enum { max = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES };
-    _Static_assert((unsigned)max <= (unsigned)WRITE_RANGE_COUNT, "range owner count fits in three bits");
-    if (first > (UINT32_MAX >> WRITE_RANGE_SHIFT) || kernel_file_mapping_has_mappings(node)) return 0;
-
-    struct kernel_page_cache_entry *entries[max];
-    void *target[max];
-    {
-        CACHE_INDEX_SCOPE(index, node);
-        if (node->cache_index_closed || !read_cache_open(node)) return 0;
-        struct kernel_page_cache_entry *entry = index_find(node, first);
-        for (unsigned i = 0; i < count; i++) {
-            if (!entry || entry->page_index != first+i || entry->aliases || entry->writeback || entry->retry_blocked ||
-                entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK ||
-                __atomic_load_n(&entry->writes, __ATOMIC_RELAXED)) return 0;
-            entries[i] = entry;
-            target[i] = entry->data;
-            if (i+1 < count) entry = RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
-        }
-        /* The inode writer excludes new aliases and mapped writeback. The
-         * index protects against version capture and clean-page retirement. */
-        __atomic_store_n(&node->cache_write_range,
-            ((uint32_t)first << WRITE_RANGE_SHIFT) | count, __ATOMIC_RELAXED);
-    }
-
-    bool copied = kernel_mm_copy_from_ready_user_run(source->mm, address, target, count);
-    struct kernel_page_cache_record *record = cache->record;
-    struct kernel_page_cache_dirty *dirty = kernel_vfs_node_dirty_pages(node);
-    unsigned newly_dirty = 0;
-    bool staged = false;
-    {
-        CACHE_INDEX_SCOPE(index, node);
-        if (copied && !__atomic_load_n(&record->force_writeback, __ATOMIC_ACQUIRE)) {
-            unsigned previous = __atomic_load_n(&dirty->staged_count,__ATOMIC_RELAXED);
-            for (unsigned i = 0; i < count; i++) newly_dirty += !entries[i]->dirty_indexed;
-            if (!newly_dirty || (dirty->count && previous + newly_dirty <= DIRTY_STAGE_MAX)) {
-                for (unsigned i = 0; i < count; i++) {
-                    struct kernel_page_cache_entry *entry=entries[i];
-                    if (entry->dirty_indexed) dirty_update_range(entry,0,BOAROS_PAGE_SIZE);
-                    else stage_dirty_link(entry,dirty,0,BOAROS_PAGE_SIZE);
-                }
-                if (newly_dirty) {
-                    dirty_charge(record,node,newly_dirty);
-                    stage_dirty_charge(record,dirty,previous,newly_dirty);
-                }
-                staged = true;
-            }
-        }
-        if (staged || !copied) end_range_writer(record,node,entries,count);
-    }
-    if (copied && !staged) {
-        CACHE_SCOPE(guard, cache);
-        CACHE_INDEX_SCOPE(index, node);
-        flush_staged_dirty_indexed(record,dirty);
-        newly_dirty = 0;
-        for (unsigned i = 0; i < count; i++)
-            newly_dirty += dirty_mark_entry_indexed(entries[i],0,BOAROS_PAGE_SIZE,false,true);
-        if (newly_dirty) dirty_charge(record,node,newly_dirty);
-        end_range_writer(record,node,entries,count);
-    }
-    if (!copied) return 0;
-    if (!staged || newly_dirty) dirty_notify_forced(record);
-    size_t bytes = (size_t)count * BOAROS_PAGE_SIZE;
-    source->data = NULL;
-    source->user.offset += bytes;
-    source->chunks += count;
-    return bytes;
-}
 #endif
 
 /* The write-operation guard already excludes competing writes and file
@@ -6301,10 +6293,22 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
     struct kernel_uaccess_iov_cursor *cursor = &source->user;
     uint64_t address = cursor->iov->base + cursor->offset;
     size_t start = offset & BOAROS_PAGE_MASK;
+#if defined(__loongarch__) && BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
+    const size_t max_len = source->overwrite_mapped
+        ? (size_t)KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES * BOAROS_PAGE_SIZE
+        : 4096U;
+    if (!length || length > max_len || length > cursor->iov->length - cursor->offset)
+        return 0;
+    if (!source->overwrite_mapped &&
+        (length > BOAROS_PAGE_SIZE - start ||
+         length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK)))
+        return 0;
+#else
     if (!length || length > 4096U || length > cursor->iov->length - cursor->offset ||
         length > BOAROS_PAGE_SIZE - start ||
         length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK))
         return 0;
+#endif
     bool file_mapped = kernel_file_mapping_has_mappings(node) != 0;
 #if ARCH_UACCESS_NATIVE
     /* Keep MAP_SHARED self-overlapping writes on the memmove path. */
@@ -6323,6 +6327,114 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
     uint64_t high = domain ? domain_limit(domain, 0) : 0;
     if (domain && usage >= high) return 0;
 
+#if defined(__loongarch__) && BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
+    enum { max_pages = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES + 1U };
+    _Static_assert((unsigned)max_pages <= (unsigned)WRITE_RANGE_COUNT, "range owner count fits in three bits");
+    uint64_t first = offset >> BOAROS_PAGE_SHIFT;
+    unsigned npages = (unsigned)((start + length + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
+    struct kernel_page_cache_entry *entries[max_pages];
+    struct kernel_page_cache_dirty *dirty = kernel_vfs_node_dirty_pages(node);
+    size_t total = 0;
+    unsigned touched = 0;
+    unsigned actual_new = 0;
+    bool staged_ok = false;
+    {
+        CACHE_INDEX_SCOPE(index, node);
+        if (__builtin_expect(node->cache_index_closed, 0)) return 0;
+        struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, first);
+        unsigned newly_dirty = 0;
+        for (unsigned i = 0; i < npages; i++) {
+            if (__builtin_expect(!entry || entry->page_index != first + i || entry->aliases ||
+                entry->writeback || entry->retry_blocked ||
+                entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK ||
+                entry_retired(entry) ||
+                __atomic_load_n(&entry->writes, __ATOMIC_ACQUIRE), 0))
+                return 0;
+            entries[i] = entry;
+            newly_dirty += !entry->dirty_indexed;
+            if (i + 1U < npages)
+                entry = RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry);
+        }
+        unsigned staged = __atomic_load_n(&dirty->staged_count, __ATOMIC_RELAXED);
+        bool can_stage = !newly_dirty || (dirty->count && staged + newly_dirty <= DIRTY_STAGE_MAX);
+        if (__builtin_expect(!can_stage && first > (UINT32_MAX >> WRITE_RANGE_SHIFT), 0))
+            return 0;
+
+        size_t page_off = start;
+        {
+            COST_SCOPE(copy, UACCESS_COPY_TICKS);
+            for (unsigned i = 0; i < npages; ) {
+                unsigned char *dst = entries[i]->data + page_off;
+                size_t run = BOAROS_PAGE_SIZE - page_off;
+                unsigned end_i = i + 1U;
+                while (end_i < npages && run < length - total &&
+                       entries[end_i]->data == entries[end_i - 1U]->data + BOAROS_PAGE_SIZE) {
+                    run += BOAROS_PAGE_SIZE;
+                    end_i++;
+                }
+                if (run > length - total) run = length - total;
+                size_t part = kernel_copy_from_user_nofault_locked(source->mm, dst, address + total, run);
+                COST_ADD(UACCESS_COPY_BYTES, part);
+                total += part;
+                if (__builtin_expect(part != run, 0)) break;
+                page_off = 0;
+                i = end_i;
+            }
+        }
+        if (__builtin_expect(!total, 0)) return 0;
+        touched = (unsigned)((start + total + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
+        if (__builtin_expect(total == length, 1)) {
+            actual_new = newly_dirty;
+        } else {
+            for (unsigned i = 0; i < touched; i++)
+                actual_new += !entries[i]->dirty_indexed;
+            can_stage = !actual_new || (dirty->count && staged + actual_new <= DIRTY_STAGE_MAX);
+        }
+        if (__builtin_expect(can_stage, 1)) {
+            for (unsigned i = 0; i < touched; i++) {
+                size_t pstart = i == 0 ? start : 0;
+                size_t pend = (i + 1U == touched)
+                    ? ((start + total - 1U) & BOAROS_PAGE_MASK) + 1U
+                    : BOAROS_PAGE_SIZE;
+                if (entries[i]->dirty_indexed)
+                    dirty_update_range(entries[i], pstart, pend);
+                else
+                    stage_dirty_link(entries[i], dirty, pstart, pend);
+            }
+            if (actual_new) {
+                dirty_charge(record, node, actual_new);
+                stage_dirty_charge(record, dirty, staged, actual_new);
+            }
+            staged_ok = true;
+        } else {
+            __atomic_store_n(&node->cache_write_range,
+                ((uint32_t)first << WRITE_RANGE_SHIFT) | touched, __ATOMIC_RELAXED);
+        }
+    }
+    if (__builtin_expect(!staged_ok, 0)) {
+        CACHE_SCOPE(guard, cache);
+        CACHE_INDEX_SCOPE(index, node);
+        flush_staged_dirty_indexed(record, dirty);
+        actual_new = 0;
+        for (unsigned i = 0; i < touched; i++) {
+            size_t pstart = i == 0 ? start : 0;
+            size_t pend = (i + 1U == touched)
+                ? ((start + total - 1U) & BOAROS_PAGE_MASK) + 1U
+                : BOAROS_PAGE_SIZE;
+            actual_new += dirty_mark_entry_indexed(entries[i], pstart, pend, false, true);
+        }
+        if (actual_new) dirty_charge(record, node, actual_new);
+        end_range_writer(record, node, entries, touched);
+    }
+    COST_ADD(COPY_FROM_USER, total); COST_IO_ADD(3, total);
+    source->user.offset += total;
+    source->chunks += touched;
+    if (actual_new && __builtin_expect(record->force_writeback != 0, 0))
+        dirty_notify_forced(record);
+    if (notify_dirty)
+        *notify_dirty = !domain || usage + (size_t)actual_new * BOAROS_PAGE_SIZE >= background_limit(high);
+    return total;
+#else
     struct kernel_page_cache_entry *clean_entry = NULL;
     struct kernel_page_cache_write_borrow writer = {0};
     size_t copied = length;
@@ -6402,31 +6514,12 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
         *notify_dirty = !domain || usage + (newly_dirty ? BOAROS_PAGE_SIZE : 0) >= background_limit(high);
     return copied;
 #endif
+#endif
 }
 size_t kernel_page_cache_try_write_resident(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t offset, struct kernel_vfs_write_source *source,
     size_t length, bool *notify_dirty)
 {
-#if defined(__loongarch__) && BOAROS_USER_SMP
-    if (length > BOAROS_PAGE_SIZE) {
-        if (!cache_live(cache) || !source->overwrite_mapped || node->instance->read_only ||
-            !__atomic_load_n(&cache->record->started, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&cache->record->stopping, __ATOMIC_ACQUIRE) ||
-            physical_page_available(cache->allocator)<=cache->record->low || node_pressure(node,cache->record,0))
-            return 0;
-        uint64_t address = 0;
-        unsigned count = cached_user_batch(source, offset, length, &address);
-        if ((address & BOAROS_PAGE_MASK) || count>KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES ||
-            (size_t)count*BOAROS_PAGE_SIZE!=length) return 0;
-        size_t bytes = copy_cached_overwrite_range(cache, node, offset >> BOAROS_PAGE_SHIFT,
-            source, address, count);
-        if (bytes && notify_dirty) {
-            struct kernel_writeback_domain *domain=node->instance->writeback.domain;
-            *notify_dirty=!domain || domain_bytes(domain)>=background_limit(domain_limit(domain,0));
-        }
-        return bytes;
-    }
-#endif
     return try_cached_user_write(cache,node,offset,source,length,notify_dirty,false);
 }
 
