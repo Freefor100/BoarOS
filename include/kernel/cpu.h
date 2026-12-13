@@ -229,6 +229,16 @@ static inline void kernel_cpu_request_timer(struct kernel_cpu *cpu)
 {
     __atomic_fetch_or(&cpu->need_resched, KERNEL_CPU_RESCHED_TIMER, __ATOMIC_RELEASE);
 }
+/* Only the local timer driver installs or consumes a comparator. Remote
+ * enqueue may rely on an earlier event after the driver has programmed it. */
+static inline void kernel_cpu_publish_timer(struct kernel_cpu *cpu, uint64_t deadline)
+{
+#if BOAROS_USER_SMP
+    __atomic_store_n(&cpu->timer_deadline, deadline, __ATOMIC_RELEASE);
+#else
+    cpu->timer_deadline = deadline;
+#endif
+}
 static inline unsigned kernel_cpu_schedule_requested(struct kernel_cpu *cpu)
 { return __atomic_load_n(&cpu->need_resched, __ATOMIC_ACQUIRE); }
 static inline unsigned kernel_cpu_consume_schedule(struct kernel_cpu *cpu)

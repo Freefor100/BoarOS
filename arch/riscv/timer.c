@@ -155,7 +155,7 @@ enum riscv_timer_status riscv_timer_stop(void)
 {
     if (!timer_state.armed) return RISCV_TIMER_STATUS_NOT_STARTED;
     if (program_deadline(UINT64_MAX)) return RISCV_TIMER_STATUS_SBI_SET_FAILED;
-    kernel_cpu_current()->timer_deadline = 0;
+    kernel_cpu_publish_timer(kernel_cpu_current(), 0);
     timer_state.armed = 0;
     return RISCV_TIMER_STATUS_OK;
 }
@@ -206,7 +206,7 @@ enum riscv_timer_status riscv_timer_set_scheduler_deadline(uint64_t deadline)
         uint64_t target = earlier_deadline(periodic, deadline);
         if (target != earlier_deadline(periodic, cpu->timer_deadline) && program_deadline(target) != 0L)
             status = RISCV_TIMER_STATUS_SBI_SET_FAILED;
-        else cpu->timer_deadline = deadline;
+        else kernel_cpu_publish_timer(cpu, deadline);
     }
     arch_interrupt_restore(irq);
     return status;
@@ -227,7 +227,7 @@ enum riscv_timer_status riscv_timer_handle_interrupt(uint64_t *elapsed_ticks)
     if (program_deadline(earlier_deadline(candidate_deadline, event)) != 0L)
         return RISCV_TIMER_STATUS_SBI_SET_FAILED;
     timer_state.next_deadline = candidate_deadline;
-    kernel_cpu_current()->timer_deadline = event;
+    kernel_cpu_publish_timer(kernel_cpu_current(), event);
     *elapsed_ticks = candidate_elapsed;
     return RISCV_TIMER_STATUS_OK;
 }

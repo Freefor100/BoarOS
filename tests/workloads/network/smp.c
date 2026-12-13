@@ -172,11 +172,40 @@ static void lifecycle(void)
     }
     puts("SOCKET-SMP CASE blocking-close-reuse-cancel OK");
 }
+static void datagram_copy_faults(int domain, char *boundary, size_t page)
+{
+    int fds[2];
+    unsigned char body[64], received[64];
+    for (size_t i=0;i<sizeof(body);i++) body[i]=(unsigned char)(i+1);
+    endpoints(fds,domain,SOCK_DGRAM);
+    /* Reuse a returned packet on the faulting send. A prefix copied before
+     * the protected page must not become a second, shorter datagram. */
+    CHECK(write(fds[0],body,sizeof(body))==sizeof(body));
+    CHECK(read(fds[1],received,sizeof(received))==sizeof(received));
+    CHECK(!memcmp(received,body,sizeof(body)));
+    CHECK(write(fds[0],boundary-32,sizeof(body))==-1 && errno==EFAULT);
+    CHECK(recv(fds[1],received,sizeof(received),MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    /* A failed non-peeking receive consumes exactly the selected record. */
+    CHECK(write(fds[0],body,sizeof(body))==sizeof(body));
+    CHECK(read(fds[1],boundary-32,sizeof(body))==-1 && errno==EFAULT);
+    CHECK(recv(fds[1],received,sizeof(received),MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    /* A valid missing destination page can be faulted in after dequeue. */
+    CHECK(!mprotect(boundary,page,PROT_READ|PROT_WRITE));
+    CHECK(!madvise(boundary,page,MADV_DONTNEED));
+    memset(boundary-32,0,32);
+    CHECK(write(fds[0],body,sizeof(body))==sizeof(body));
+    CHECK(read(fds[1],boundary-32,sizeof(body))==sizeof(body));
+    CHECK(!memcmp(boundary-32,body,sizeof(body)));
+    CHECK(!mprotect(boundary,page,PROT_NONE));
+    CHECK(!close(fds[0]) && !close(fds[1]));
+}
 static void faults_and_sendfile(void)
 {
     long page=sysconf(_SC_PAGESIZE);char *map=mmap(0,(size_t)page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);CHECK(map!=MAP_FAILED);memset(map,'z',(size_t)page);CHECK(!mprotect(map+page,(size_t)page,PROT_NONE));
     for(unsigned cpu=0;cpu<cpus;cpu++) {
         pin(cpu);
+        datagram_copy_faults(AF_UNIX,map+page,(size_t)page);
+        datagram_copy_faults(AF_INET,map+page,(size_t)page);
         for(unsigned type=SOCK_STREAM;type<=SOCK_DGRAM;type++) {
             int fds[2];endpoints(fds,AF_UNIX,type);CHECK(send(fds[0],map+page,1,MSG_NOSIGNAL)==-1 && errno==EFAULT);
             CHECK(recv(fds[1],map,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);

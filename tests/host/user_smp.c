@@ -400,7 +400,7 @@ enum kernel_scheduler_status scheduler_switch_current_away_locked(struct kernel_
     return scheduler_switch_current_away(task);
 }
 uint32_t kernel_time_is_initialized(void) { return 0; }
-uint64_t kernel_time_ticks_to_ns(uint64_t ticks) { (void)ticks;assert(!kernel_time_is_initialized());return 0; }
+uint64_t kernel_time_ticks_to_ns(uint64_t ticks) { return ticks; }
 uint64_t riscv_time_read(void) { return 1; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t ns,uint64_t *ticks)
 { (void)ns; (void)ticks; __builtin_trap(); }
@@ -936,6 +936,40 @@ static void busy_rt_reschedule_cases(void)
     puts("PASS busy RT service: running CPU0 service qualification redirects blocked RT work to a legal peer");
 }
 
+static void remote_fair_timer(void)
+{
+    /* Wake the first nonpreempting peer on an otherwise busy remote CPU.
+     * The controlled clock has one nanosecond per tick. */
+    const uint64_t now = scheduler_test_now;
+    const unsigned interval = KERNEL_SCHED_WAKE_NS;
+    for (unsigned mode=0;mode<6;mode++) {
+        reset_two_queues();
+        active=&cpus[0];
+        struct kernel_cpu *target=&cpus[1];
+        tasks[0]=(struct kernel_task){.accounted=1,.cpu_mask=2,.cpu=target,
+            .arch.user_mode=1,.state=KERNEL_THREAD_STATE_RUNNING,.wait.on_cpu=1};
+        tasks[1]=(struct kernel_task){.accounted=1,.cpu_mask=2,.cpu=target,
+            .arch.user_mode=1,.state=KERNEL_THREAD_STATE_READY};
+        target->current=&tasks[0];
+        idles[1].wait.on_cpu=0;
+        target->rt_bandwidth.last_account_ns=now;
+        uint64_t timer=now+interval;
+        if (mode==1) timer=now+2*interval;
+        if (mode==2) timer=0;
+        if (mode==3) timer=now;
+        if (mode==4) timer=now+2*interval+1;
+        if (mode==5) tasks[0].scheduling.fair_slice_ns=interval/2;
+        kernel_cpu_publish_timer(target,timer);
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        ready_enqueue_locked(&tasks[1],SCHED_READY_LOCAL);
+        assert_ready_owner(&tasks[1],target);
+        assert(!!target->need_resched==(mode>=2));
+        assert(!!(active->outbound&2U)==(mode>=2));
+        ready_remove_locked(&tasks[1]);
+    }
+    puts("PASS remote fair wake observes armed timer, expiry and shorter custom slice");
+}
+
 static void ordinary_local_slice(void)
 {
     const uint32_t slices[]={100000,30000000,100000000};
@@ -1330,6 +1364,7 @@ int main(int argc,char **argv)
     ordinary_pull();
     ordinary_pull_affinity();
     ordinary_local_slice();
+    remote_fair_timer();
     ready_wait_migration();
     ordinary_busy_balance();
     fair_long_queue();
