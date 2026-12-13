@@ -89,13 +89,13 @@ int kernel_network_virtio_rx_owned(const struct pbuf *p)
         __atomic_load_n(&p->ref,__ATOMIC_ACQUIRE)==1 &&
         __atomic_load_n(&p->storage_refs,__ATOMIC_ACQUIRE)==1;
 }
-#if BOAROS_USER_SMP
 void kernel_network_virtio_rx_release_owned(struct pbuf *p)
 {
     p->ref = 0;
     p->storage_refs = 0;
     rx_free(p);
 }
+#if BOAROS_USER_SMP
 int kernel_network_virtio_rx_release_owned_quiet(struct pbuf *p)
 {
     struct network_rx *r = (void *)p;

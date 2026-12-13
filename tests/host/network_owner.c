@@ -644,7 +644,8 @@ static struct kernel_open_file_description *model_socket_file_create(struct kern
 {
     struct model_socket_file *file=calloc(1,sizeof(*file));CHECK(file);
     file->socket=socket;file->references=1;file->next=model_socket_files;model_socket_files=file;
-    kernel_socket_attach_file(socket,(void *)file);return (void *)file;
+    if (socket) kernel_socket_attach_file(socket,(void *)file);
+    return (void *)file;
 }
 struct kernel_socket *kernel_open_file_socket(struct kernel_open_file_description *f)
 { struct model_socket_file *file=model_socket_file(f);return file?file->socket:(struct kernel_socket *)(uintptr_t)f; }
@@ -731,6 +732,11 @@ enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *q,uin
     (void)d;(void)i;CHECK(q || remote_waiter.request);
     remote_waiter.notified=0;*t=(struct kernel_wait_token){(void *)&remote_waiter,1};
     return KERNEL_SCHEDULER_STATUS_OK;
+}
+enum kernel_scheduler_status kernel_wait_prepare_poll(struct kernel_wait_queue *q,uint64_t d,uint32_t mask,struct kernel_wait_token *t)
+{
+    (void)mask;
+    return kernel_wait_prepare(q,d,1,t);
 }
 enum kernel_scheduler_status kernel_wait_notify(const struct kernel_wait_token *t,enum kernel_wait_wake_reason reason)
 {
@@ -5283,7 +5289,7 @@ static void udp_caller_submit(void)
             .protocol_payload=pbuf_alloc(PBUF_TRANSPORT,1,PBUF_RAM),
         };
         CHECK(direct.protocol_payload);
-        CHECK(udp4_try_loopback(&direct)==1 && !direct.protocol_payload);
+        CHECK(udp4_try_loopback(&direct,NULL)==1 && !direct.protocol_payload);
         CHECK(wakes==i+1 && receiver->rx_bytes==4+i);
     }
     kernel_socket_protocol_enter(&scope);
@@ -5294,11 +5300,25 @@ static void udp_caller_submit(void)
         .protocol_payload=pbuf_alloc(PBUF_TRANSPORT,1,PBUF_RAM),
     };
     CHECK(withdrawn.protocol_payload);
-    CHECK(udp4_try_loopback(&withdrawn)==DATAGRAM_REQUIRES_WORKER &&
+    CHECK(udp4_try_loopback(&withdrawn,NULL)==DATAGRAM_REQUIRES_WORKER &&
           withdrawn.protocol_payload && wakes==2 && receiver->rx_bytes==5);
     pbuf_free(withdrawn.protocol_payload);
     kernel_socket_set_netif_up(lo,1);
     kernel_socket_protocol_leave(&scope);
+    struct kernel_socket_write_request small={.socket=sender,.payload_size=1};
+    const unsigned char byte='z';
+    /* Inline datagrams must neither pass the active sender nor use the
+     * initial namespace's loopback interface for another namespace. */
+    sender->udp_output_active=1;
+    CHECK(udp4_try_loopback(&small,&byte)==DATAGRAM_REQUIRES_WORKER);
+    sender->udp_output_active=0;
+    sender->netns_tag=1;
+    CHECK(udp4_try_loopback(&small,&byte)==DATAGRAM_REQUIRES_WORKER);
+    sender->netns_tag=0;
+    CHECK(receiver->rx_bytes==5 && wakes==2);
+    CHECK(udp4_try_loopback(&small,&byte)==1 && !small.udp_output_owned);
+    CHECK(receiver->rx_bytes==6 && wakes==3 && !receiver->packets_tail->payload &&
+        receiver->packets_tail->length==1 && receiver->packets_tail->data[0]==byte);
     CHECK(kernel_wait_node_remove_sync(&readable)==KERNEL_SCHEDULER_STATUS_OK);
     kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
     CHECK(kernel_open_file_release(&pin) == KERNEL_OPEN_FILE_STATUS_OK && !pin);

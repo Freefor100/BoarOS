@@ -93,6 +93,9 @@
 #define UNIX_STREAM_SPARE_MIN 128U
 #define UNIX_STREAM_SPARE_MAX 256U
 #define UNIX_STREAM_SPARE_LIMIT 64U
+#define UDP_LOOPBACK_INLINE_MAX 176U
+#define UDP_INLINE_SPARE_LIMIT 8U
+#define SOCKET_PACKET_LOOPBACK_INLINE 2U
 
 struct socket_packet {
     struct socket_packet *next;
@@ -190,6 +193,7 @@ struct kernel_socket {
     struct socket_packet *packets_tail;
     struct socket_packet *retired_head, *retired_tail;
     struct socket_packet *udp_spares;
+    struct socket_packet *udp_inline_spares;
     uint32_t receive_credit;
     uint64_t receive_sequence;
     struct socket_pending *pending_head;
@@ -235,7 +239,7 @@ struct kernel_socket {
     ip_addr_t multicast_source;
     uint32_t rx_bytes;
     uint32_t rx_limit;
-    uint8_t udp_spare_count, udp_retire_pending;
+    uint8_t udp_spare_count, udp_inline_spare_count, udp_retire_pending;
     uint8_t udp_recv_fixed;
     int error;
     uint8_t type;
@@ -702,11 +706,11 @@ static uint64_t pool_generation, nic_generation, receive_generation;
 static unsigned orphan_nic_wait, orphan_nic_ready;
 #if BOAROS_USER_SMP
 static unsigned pool_has_waiters, receive_has_waiters;
+#endif
 enum { UDP_WIRE_DRAINING = 1U << 31 };
 static struct udp_wire_borrows {
     _Alignas(64) unsigned state;
 } udp_wire_copies[BOAROS_MAX_CPUS];
-#endif
 static unsigned loopback_pending, nic_blocked, protocol_depth, service_cursor, capacity_cursor;
 enum { PROTOCOL_RX_LOOPBACK = 1U, PROTOCOL_RX_VETH = 2U };
 static unsigned protocol_rx_notification_deferred;
@@ -1964,9 +1968,7 @@ static struct kernel_socket *unix_uncharge_amount_locked(struct kernel_socket *s
     sender->unix_memory-=charge;sender->unix_packets-=packets;
     int release=!sender->unix_packets && unix_put_locked(sender);
     if(!sender->destroying) {
-        if (sender->type==SOCKET_STREAM)
-            unix_stream_ready(sender,KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLWRBAND);
-        else wake_socket(sender);
+        unix_stream_ready(sender,KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLWRBAND);
         if (kernel_wait_queue_registrations(&sender->async_events) && unix_writable(sender))
             socket_async(sender,KERNEL_ASYNC_POLL_OUT);
     }
@@ -4136,6 +4138,14 @@ static void udp_recycle_locked(struct kernel_socket *socket, struct socket_packe
     socket->udp_spare_count++;
 }
 
+static void udp_inline_recycle_locked(struct kernel_socket *socket, struct socket_packet *packet)
+{
+    packet->payload=NULL;
+    packet->next=socket->udp_inline_spares;
+    socket->udp_inline_spares=packet;
+    socket->udp_inline_spare_count++;
+}
+
 static void release_inet_packets(struct kernel_socket *socket, struct socket_packet *packets)
 {
     if (!packets) return;
@@ -4145,7 +4155,7 @@ static void release_inet_packets(struct kernel_socket *socket, struct socket_pac
     do {
         struct socket_packet *next = packets->next;
         if (packets->payload) pbuf_free(packets->payload);
-        if (remaining) {
+        if (packets->loopback != SOCKET_PACKET_LOOPBACK_INLINE && remaining) {
             remaining--;
             packets->next=spares;
             spares=packets;
@@ -4679,6 +4689,12 @@ void kernel_socket_destroy(struct kernel_socket *socket)
         kernel_heap_release(socket->heap,packet);
     }
     socket->udp_spare_count=0;
+    while (socket->udp_inline_spares) {
+        struct socket_packet *packet=socket->udp_inline_spares;
+        socket->udp_inline_spares=packet->next;
+        kernel_heap_release(socket->heap,packet);
+    }
+    socket->udp_inline_spare_count=0;
     if (socket->udp != 0) {
         socket_udp_error_purge(socket->udp_errors,socket->heap);
         udp_pending_discard(socket);
@@ -5250,7 +5266,18 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
         }
         struct kernel_wait_token token;
         enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
-        if (kernel_wait_prepare(&socket->wait, deadline, 1, &token) != KERNEL_SCHEDULER_STATUS_OK)
+        uint32_t wait_mask = 0;
+        if (socket->type == SOCKET_DGRAM &&
+            (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX || kernel_socket_is_udp(socket))) {
+            if (events == KERNEL_POLLIN)
+                wait_mask = KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLERR | KERNEL_POLLHUP;
+            else if (events == KERNEL_POLLOUT)
+                wait_mask = KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLWRBAND | KERNEL_POLLERR | KERNEL_POLLHUP;
+        }
+        enum kernel_scheduler_status prep = wait_mask
+            ? kernel_wait_prepare_poll(&socket->wait, target_ns, wait_mask, &token)
+            : kernel_wait_prepare(&socket->wait, deadline, 1, &token);
+        if (prep != KERNEL_SCHEDULER_STATUS_OK)
             return -KERNEL_EIO;
         /* State cannot change before registration; notification may precede park. */
         uintptr_t interrupts = socket_state_unlock_wait(&state);
@@ -5267,9 +5294,10 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
         }
         /* The receive reservation will check readiness under this lock before
          * claiming data. An intervening reader can take it in either case. */
-        if (reason == KERNEL_WAIT_WOKEN && request &&
+        if (reason == KERNEL_WAIT_WOKEN && request && !request->peek_offset &&
             (kernel_socket_is_udp(socket) ||
-             (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX && socket->type == SOCKET_STREAM)))
+             (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX &&
+              (socket->type == SOCKET_STREAM || socket->type == SOCKET_DGRAM))))
             return 0;
     }
 }
@@ -5358,7 +5386,6 @@ static inline void udp_record_consumed_locked(struct kernel_socket *socket, uint
         socket->udp_recv_consumed += charge;
 }
 
-#if BOAROS_USER_SMP
 static void udp_wire_put_payload(struct kernel_socket_read_request *request)
 {
     struct pbuf *payload = request->packet;
@@ -5375,7 +5402,7 @@ int kernel_socket_try_recv_udp_wire(struct kernel_socket *socket,
     uint64_t destination, uint32_t capacity, uint32_t flags,
     int (*output)(void *, const struct kernel_socket_address *), void *context, int64_t *result)
 {
-    if (!socket->udp || !boaros_lwip_parallel_enabled()) return 0;
+    if (!socket->udp) return 0;
     struct kernel_task *task = kernel_task_current();
     if (!task) return 0;
     struct kernel_socket_read_request request;
@@ -5393,15 +5420,22 @@ int kernel_socket_try_recv_udp_wire(struct kernel_socket *socket,
             *result = -KERNEL_EAGAIN;
             return 1;
         }
-        if (packet->loopback || packet->consumed || packet->length || packet->control ||
+        /* On UP, leave the final queued packet for the regular reader so
+         * empty_external_queue triggers inline NIC harvest without waking worker. */
+        if ((!boaros_lwip_parallel_enabled() && !packet->next) ||
+            packet->loopback || packet->consumed || packet->length || packet->control ||
             !packet->payload || socket->udp_spare_count >= KERNEL_NETWORK_RECEIVE_BATCH ||
             !kernel_network_virtio_rx_owned(packet->payload))
             return 0;
+#if BOAROS_MAX_CPUS > 1
         unsigned cpu = kernel_cpu_current()->logical_id;
+#else
+        unsigned cpu = 0U;
+#endif
         available = packet->payload->tot_len;
         uint32_t charge = available ? available : 1;
         request = (struct kernel_socket_read_request){.socket=socket,.task=task,
-            .packet=packet->payload,.pin=*pin_owner,.pin_owner=pin_owner,.udp_wire_cpu=cpu+1};
+            .packet=packet->payload,.pin=*pin_owner,.pin_owner=pin_owner,.udp_wire_cpu=(uint8_t)(cpu+1)};
         if (kernel_task_socket_read_register(task, &request)) __builtin_trap();
         *pin_owner = NULL;
         __atomic_fetch_add(&udp_wire_copies[cpu].state,1U,__ATOMIC_RELAXED);
@@ -5429,7 +5463,170 @@ int kernel_socket_try_recv_udp_wire(struct kernel_socket *socket,
     *pin_owner = request.pin;
     return 1;
 }
+
+int kernel_socket_try_recv_dgram(struct kernel_socket *socket,
+    struct kernel_mm *mm, uint64_t user_buffer, uint32_t capacity,
+    uint32_t flags, struct kernel_socket_address *peer,
+    uint32_t *message_size, uint64_t *deadline, int *timeout_captured, int64_t *result)
+{
+    int is_unix = socket->domain == KERNEL_SOCKET_DOMAIN_UNIX && socket->type == SOCKET_DGRAM;
+    int is_udp = socket->domain == KERNEL_SOCKET_DOMAIN_INET && socket->udp != NULL;
+    if (!is_unix && !is_udp) return 0;
+    if (is_unix && peer) return 0;
+
+    enum { DGRAM_INLINE_COPY_MAX = 256U };
+    unsigned char copy[DGRAM_INLINE_COPY_MAX];
+    uint64_t target = *deadline;
+    int nonblocking = (flags & KERNEL_SOCKET_MSG_DONTWAIT) != 0;
+
+    for (;;) {
+        struct socket_state_guard state __attribute__((cleanup(socket_state_release)));
+        state.owner = 0;
+        socket_state_acquire_lock(&state, socket_endpoint_lock(socket));
+        if (is_udp && network_is_stopping()) return 0;
+        if (socket->listening || socket->read_request ||
+            socket->udp_icmp_error || socket->pending_error)
+            return 0;
+        struct socket_packet *packet = socket->packets_head;
+        if (!packet) {
+            int empty = socket_receive_empty(socket, nonblocking);
+            if (empty != -KERNEL_EAGAIN || nonblocking) {
+                *result = empty;
+                return 1;
+            }
+            if (!*timeout_captured) {
+                uint64_t timeout = kernel_socket_receive_timeout(socket);
+                if (timeout) {
+                    uint64_t now = kernel_time_monotonic_ns();
+                    target = UINT64_MAX - now < timeout ? UINT64_MAX : now + timeout;
+                }
+                *deadline = target;
+                *timeout_captured = 1;
+            }
+            struct kernel_wait_token token;
+            enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
+            enum kernel_scheduler_status prep = kernel_wait_prepare_poll(&socket->wait, target,
+                    KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLERR | KERNEL_POLLHUP,
+                    &token);
+            if (prep != KERNEL_SCHEDULER_STATUS_OK) {
+                *result = -KERNEL_EIO;
+                return 1;
+            }
+            uintptr_t interrupts = socket_state_unlock_wait(&state);
+            enum kernel_scheduler_status status = kernel_wait_park_and_finish(&token, &reason);
+            if (status && kernel_wait_finish(&token)) __builtin_trap();
+            arch_interrupt_restore(interrupts);
+            if (status != KERNEL_SCHEDULER_STATUS_OK) {
+                *result = -KERNEL_EIO;
+                return 1;
+            }
+            if (reason == KERNEL_WAIT_TIMEOUT && target && kernel_time_monotonic_ns() >= target) {
+                *result = -KERNEL_EAGAIN;
+                return 1;
+            }
+            if (reason == KERNEL_WAIT_SIGNALLED) {
+                if (target) {
+                    *result = -KERNEL_EINTR;
+                    return 1;
+                }
+                kernel_signal_note_syscall_restart(kernel_task_current());
+                *result = -KERNEL_ERESTARTSYS;
+                return 1;
+            }
+            continue;
+        }
+        if (packet->control || packet->consumed) return 0;
+        uint32_t available = packet_available(packet);
+        if (available > DGRAM_INLINE_COPY_MAX) return 0;
+        if (packet->payload &&
+            (!boaros_lwip_parallel_enabled() || !packet->loopback || packet->payload->next))
+            return 0;
+
+        uint32_t length = available < capacity ? available : capacity;
+        if (length) {
+            const void *src = packet->payload
+                ? (const void *)packet->payload->payload
+                : (const void *)packet->data;
+            __builtin_memcpy(copy, src, length);
+        }
+        if (peer) *peer = packet->address;
+        if (message_size) *message_size = available;
+
+        socket->packets_head = packet->next;
+        if (!socket->packets_head) socket->packets_tail = NULL;
+        packet->next = NULL;
+        uint32_t charge = available ? available : 1U;
+        if (socket->rx_bytes < charge) __builtin_trap();
+        socket->rx_bytes -= charge;
+
+        struct kernel_socket *released_sender = NULL;
+        struct pbuf *free_payload = NULL;
+        if (is_unix) {
+            if (!socket->unix_queued) __builtin_trap();
+            int was_full = socket->unix_queued + socket->unix_reserved > 10U;
+            socket->unix_queued--;
+            struct kernel_socket *sender = packet->unix_sender;
+            released_sender = unix_uncharge_locked(packet);
+            if (sender && !released_sender && unix_stream_keep_spare(sender, packet))
+                packet = NULL;
+            if (was_full)
+                unix_stream_ready(socket, KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+            if (socket->packets_head)
+                unix_stream_ready(socket, KERNEL_POLLIN | KERNEL_POLLRDNORM);
+        } else {
+            udp_record_consumed_locked(socket, charge);
+            free_payload = packet->payload;
+            if (packet->loopback == SOCKET_PACKET_LOOPBACK_INLINE) {
+                if (socket->udp_inline_spare_count < UDP_INLINE_SPARE_LIMIT) {
+                    udp_inline_recycle_locked(socket, packet);
+                    packet = NULL;
+                }
+            } else if (socket->udp_spare_count < KERNEL_NETWORK_RECEIVE_BATCH) {
+                udp_recycle_locked(socket, packet);
+                packet = NULL;
+            }
+            if (socket->packets_head)
+                socket_state_notify_event(state.owner, &socket->wait,
+                    KERNEL_POLLIN | KERNEL_POLLRDNORM);
+        }
+        socket_state_release(&state);
+        if (released_sender) unix_storage_free(released_sender);
+        if (free_payload) {
+            pbuf_free(free_payload);
+            receive_capacity();
+        }
+        if (packet) {
+            kernel_heap_release(socket->heap, packet);
+            receive_capacity();
+        }
+        if (length) {
+            size_t copied = 0;
+#if ARCH_UACCESS_NATIVE
+            copied = kernel_copy_to_user_nofault(mm, user_buffer, copy, length);
+            if (copied != length) {
+                size_t rest = 0;
+                enum kernel_uaccess_status access = kernel_copy_to_user(mm,
+                    user_buffer + copied, copy + copied, length - copied, &rest);
+                if (access == KERNEL_UACCESS_STATUS_FAULT) {
+                    *result = -KERNEL_EFAULT;
+                    return 1;
+                }
+                if (access != KERNEL_UACCESS_STATUS_OK || copied + rest != length) __builtin_trap();
+            }
+#else
+            enum kernel_uaccess_status access = kernel_copy_to_user(mm,
+                user_buffer, copy, length, &copied);
+            if (access == KERNEL_UACCESS_STATUS_FAULT) {
+                *result = -KERNEL_EFAULT;
+                return 1;
+            }
+            if (access != KERNEL_UACCESS_STATUS_OK || copied != length) __builtin_trap();
 #endif
+        }
+        *result = (int64_t)length;
+        return 1;
+    }
+}
 
 int kernel_socket_reserve_read(struct kernel_socket *socket,
                               struct kernel_task *task,
@@ -5720,11 +5917,17 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         if(socket->record_memory<memory)__builtin_trap();
         socket->record_memory-=memory;
     }
+    int unix_dgram_was_full = 0;
     if(!peek && request->datagram && socket->domain==KERNEL_SOCKET_DOMAIN_UNIX) {
         if(!socket->unix_queued)__builtin_trap();
+        unix_dgram_was_full = socket->unix_queued + socket->unix_reserved > 10U;
         socket->unix_queued--;
         /* 单个报文出队与其发送额度/源名引用一起提交；对象实际销毁仍在锁外。 */
+        struct kernel_socket *sender = retired->unix_sender;
         released_sender=unix_uncharge_locked(retired);
+        if (socket->type == SOCKET_DGRAM && sender && !released_sender &&
+            unix_stream_keep_spare(sender, retired))
+            retired = NULL;
     }
     int stream_credited=0;
     if (stream_packets) {
@@ -5755,7 +5958,7 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
             kernel_network_virtio_rx_owned(retired->payload);
         if (release_owned_loan) empty_external_queue = 0;
 #endif
-        if (retired && (empty_external_queue ||
+        if (retired && retired->payload && (empty_external_queue ||
             (!parallel && !(has_udp_return && !udp_loopback &&
                 kernel_network_virtio_rx_owned(retired->payload))))) {
             if (socket->retired_tail) socket->retired_tail->next = retired;
@@ -5852,6 +6055,20 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
             }
         }
         if (retired) {
+            if (socket->udp && retired->loopback == SOCKET_PACKET_LOOPBACK_INLINE) {
+                if (socket->udp_inline_spare_count < UDP_INLINE_SPARE_LIMIT) {
+                    udp_inline_recycle_locked(socket, retired);
+                    retired = NULL;
+                } else {
+                    struct socket_packet *drop = retired;
+                    retired = NULL;
+                    socket_state_release(&scope);
+                    kernel_heap_release(socket->heap, drop);
+                    socket_state_acquire_lock(&scope, socket_endpoint_lock(socket));
+                }
+            }
+        }
+        if (retired) {
             /* During a UDP burst the reader returns buffers while more
              * datagrams are queued. Keep the request visible to network stop
              * until the underlying buffers have actually returned. */
@@ -5902,8 +6119,14 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         if (socket->pending_error || socket->udp_icmp_error ||
             (socket->udp_errors && socket->udp_errors->head) || network_is_stopping()) events |= KERNEL_POLLERR;
         if (events) socket_state_notify_event(scope.owner,&socket->wait,events);
-    } else if (!unix_stream || socket_receive_empty(socket,0)!=-KERNEL_EAGAIN) wake_socket(socket);
-    else if (socket->packets_head) unix_stream_ready(socket,KERNEL_POLLIN|KERNEL_POLLRDNORM);
+    } else if (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX &&
+               (unix_stream || socket->type == SOCKET_DGRAM)) {
+        if (socket_receive_empty(socket,0)!=-KERNEL_EAGAIN) wake_socket(socket);
+        else {
+            if (unix_dgram_was_full) unix_stream_ready(socket,KERNEL_POLLOUT|KERNEL_POLLWRNORM);
+            if (socket->packets_head) unix_stream_ready(socket,KERNEL_POLLIN|KERNEL_POLLRDNORM);
+        }
+    } else wake_socket(socket);
     uint32_t delivered = user_fault && request->datagram ? 0 : bytes;
     if (request->waitall && delivered) {
         request->progressed = 1;
@@ -5940,14 +6163,12 @@ void kernel_socket_abort_read(struct kernel_socket_read_request *request)
     struct kernel_socket *socket;
     struct kernel_open_file_description *pin;
     if (request == 0 || request->socket == 0) __builtin_trap();
-#if BOAROS_USER_SMP
     if (request->udp_wire_cpu) {
         udp_wire_put_payload(request);
         if (kernel_task_socket_read_clear(request->task,request) ||
             kernel_open_file_release(&request->pin)) __builtin_trap();
         return;
     }
-#endif
     socket = request->socket;
     SOCKET_ENDPOINT(old_status,socket);
     if (socket->read_request != request ||
@@ -6075,9 +6296,7 @@ static void clear_write_request(struct kernel_socket_write_request *request)
             request->socket->tx_reserved-=request->reserved;request->reserved=0;
             /* UNIX reservations charge sender memory, not TCP tx_budget.
              * Return that credit before notifying writers and pollers. */
-            if (request->socket->type==SOCKET_STREAM)
-                unix_stream_ready(request->socket,KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLWRBAND);
-            else wake_socket(request->socket);
+            unix_stream_ready(request->socket,KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLWRBAND);
             if (unix_writable(request->socket)) socket_async(request->socket,KERNEL_ASYNC_POLL_OUT);
         }
     }else kernel_socket_stream_cancel(request);
@@ -6287,7 +6506,7 @@ static void unix_queue_packet(struct kernel_socket *sender,struct kernel_socket 
     bool handoff = !peer->rx_bytes && charge<=UNIX_STREAM_SPARE_MAX;
 #endif
     peer->rx_bytes+=payload;
-    if (peer->type==SOCKET_STREAM) {
+    if (peer->type==SOCKET_STREAM || peer->type==SOCKET_DGRAM) {
 #if BOAROS_MAX_CPUS == 1
         struct kernel_wait_notification *notification = socket_state_notify_event(
             socket_state_owner(&socket_state_lock), &peer->wait, KERNEL_POLLIN|KERNEL_POLLRDNORM);
@@ -6299,7 +6518,8 @@ static void unix_queue_packet(struct kernel_socket *sender,struct kernel_socket 
         unix_stream_ready(peer,KERNEL_POLLIN|KERNEL_POLLRDNORM);
 #endif
     } else wake_socket(peer);
-    socket_async(peer,KERNEL_ASYNC_POLL_IN);
+    if (__builtin_expect(kernel_wait_queue_registrations(&peer->async_events) != 0, 0))
+        socket_async(peer,KERNEL_ASYNC_POLL_IN);
 }
 
 static __attribute__((noinline)) int unix_publish_packet(
@@ -6360,14 +6580,27 @@ static __attribute__((noinline)) int unix_stream_send_spare(struct kernel_socket
             copied=0;
 #endif
         }
-        __builtin_memset(packet,0,sizeof(*packet));
+        packet->next=NULL;
+        packet->payload=NULL;
         packet->length=count;
+        packet->consumed=0;
+        packet->loopback=0;
+        packet->ipv4_present=0;
+        packet->control=NULL;
         SOCKET_STATE(state);
         struct kernel_socket *peer=socket->peer;
-        if (copied==count && peer && !peer->destroying && !peer->read_closed && !socket->write_closed &&
-            !socket->passcred && !peer->passcred && !peer->listener && charge<=socket->tx_limit/2 &&
-            socket->unix_memory+socket->tx_reserved<socket->tx_limit) {
+        int dgram = socket->type == SOCKET_DGRAM;
+        int ok = copied==count && peer && !peer->destroying && !peer->read_closed && !socket->write_closed &&
+            !socket->passcred && !peer->passcred && !peer->listener &&
+            socket->unix_memory+socket->tx_reserved<socket->tx_limit;
+        if (ok) {
+            if (dgram) ok = !peer->filter && count <= socket->tx_limit - 32U &&
+                (!peer->peer || peer->peer == socket) && !unix_queue_full(socket, peer);
+            else ok = charge <= socket->tx_limit / 2U;
+        }
+        if (ok) {
             unix_stream_spare_count--;
+            if (dgram) peer->unix_queued++;
             unix_queue_packet(socket,peer,packet,charge);
             if (!buffer) cursor->offset+=count;
             return (int)count;
@@ -6504,7 +6737,8 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
         else if (count<PACKET_ETH_HEADER) return -KERNEL_EINVAL;
     }
     struct kernel_socket_control **control=message?&message->control:&request->automatic_control;
-    int unix_stream = socket->domain == KERNEL_SOCKET_DOMAIN_UNIX && socket->type == SOCKET_STREAM;
+    int unix_spare = socket->domain == KERNEL_SOCKET_DOMAIN_UNIX &&
+        (socket->type == SOCKET_STREAM || socket->type == SOCKET_DGRAM);
     int result=0,credentials=0;
     int hold_unix_peer=socket->domain==KERNEL_SOCKET_DOMAIN_UNIX &&
         !(destination && socket->type==SOCKET_DGRAM);
@@ -6586,7 +6820,7 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
             request->payload_size=count;request->flags=flags;
             result=request->unix_destination?
                 unix_reserve_packet(request,&preflight,(uint32_t)count,flags,&credentials):unix_peer_failure(socket);
-            if (!result && unix_stream && request->reserved <= UNIX_STREAM_SPARE_MAX)
+            if (!result && unix_spare && request->reserved <= UNIX_STREAM_SPARE_MAX)
                 request->packet = unix_stream_take_spare(socket, request->reserved);
         }
     }
@@ -6629,7 +6863,7 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
         if (!packet) {
             KERNEL_NO_RECLAIM_IO;
             enum kernel_heap_status status;
-            if (unix_stream) {
+            if (unix_spare) {
                 if (size <= UNIX_STREAM_SPARE_MAX)
                     size = unix_stream_spare_index(size) ? UNIX_STREAM_SPARE_MAX : UNIX_STREAM_SPARE_MIN;
                 status = kernel_heap_allocate(socket->heap, size, (void **)&packet);
@@ -6641,8 +6875,8 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
                 goto out;
             }
         }
-        /* A stream publishes only the bytes overwritten by the payload copy. */
-        if (unix_stream) __builtin_memset(packet, 0, sizeof(*packet));
+        /* Payload copy fills [0, count); zero only the packet header. */
+        if (unix_spare) __builtin_memset(packet, 0, sizeof(*packet));
         request->packet = packet;
         packet->length = (uint32_t)count;
     }
@@ -7066,6 +7300,40 @@ out:
     return result;
 }
 
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
+enum { DATAGRAM_REQUIRES_WORKER = INT32_MIN };
+static int udp4_try_loopback(struct kernel_socket_write_request *, const unsigned char *);
+
+/* Small messages use inline storage, but share output ordering, endpoint
+ * selection and packet metadata with the ordinary datagram path. */
+static __attribute__((noinline)) int udp4_send_loopback_inline(
+    struct kernel_socket_write_request *request, struct kernel_socket *socket,
+    struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor, const void *kernel_buffer,
+    uint32_t count, const struct kernel_socket_address *destination)
+{
+    if (socket->netns_tag || !socket->udp || !network_work_queue || network_is_stopping() ||
+        (!destination && !__atomic_load_n(&socket->connected, __ATOMIC_RELAXED)) ||
+        __atomic_load_n(&socket->udp_icmp_error, __ATOMIC_RELAXED) ||
+        socket_ipv4_strict_pmtu(__atomic_load_n(&socket->ipv4_mtu_discover, __ATOMIC_RELAXED)) ||
+        udp_has_pending(socket) || count > __atomic_load_n(&socket->tx_limit, __ATOMIC_RELAXED))
+        return DATAGRAM_REQUIRES_WORKER;
+    unsigned char data[UDP_LOOPBACK_INLINE_MAX];
+    if (kernel_buffer) __builtin_memcpy(data, kernel_buffer, count);
+    else if (kernel_copy_from_user_nofault(mm, data,
+            cursor->iov[0].base + cursor->offset, count) != count)
+        return DATAGRAM_REQUIRES_WORKER;
+    request->socket = socket;
+    request->destination = destination;
+    request->ipv4_pktinfo = NULL;
+    request->payload_size = count;
+    request->protocol_payload = NULL;
+    int result = udp4_try_loopback(request, data);
+    request->socket = NULL;
+    if (result >= 0 && !kernel_buffer) cursor->offset += count;
+    return result;
+}
+#endif
+
 static int socket_write_packet_source(struct kernel_open_file_description **pin_owner,
     struct kernel_mm *mm,struct kernel_uaccess_iov_cursor *cursor,
     uint64_t count,uint32_t flags,const struct kernel_socket_address *destination,
@@ -7074,12 +7342,13 @@ static int socket_write_packet_source(struct kernel_open_file_description **pin_
     struct kernel_socket_write_request request;
     request.socket=NULL;
     if(user_fault)*user_fault=0;
+    struct kernel_socket *socket=kernel_open_file_socket(*pin_owner);
+    int single_source = kernel_buffer || (ARCH_UACCESS_NATIVE && cursor && cursor->count==1 && !cursor->index &&
+        cursor->offset<=cursor->iov[0].length && count<=cursor->iov[0].length-cursor->offset);
     if (!destination && (!message || (!message->control && !message->credentials)) &&
-        count && count<=UNIX_STREAM_SPARE_MAX-sizeof(struct socket_packet) &&
-        (kernel_buffer || (ARCH_UACCESS_NATIVE && cursor && cursor->count==1 && !cursor->index &&
-            cursor->offset<=cursor->iov[0].length && count<=cursor->iov[0].length-cursor->offset))) {
-        struct kernel_socket *socket=kernel_open_file_socket(*pin_owner);
-        if (socket->domain==KERNEL_SOCKET_DOMAIN_UNIX && socket->type==SOCKET_STREAM) {
+        count && count<=UNIX_STREAM_SPARE_MAX-sizeof(struct socket_packet) && single_source) {
+        if (socket->domain==KERNEL_SOCKET_DOMAIN_UNIX &&
+            (socket->type==SOCKET_STREAM || socket->type==SOCKET_DGRAM)) {
             unsigned index=unix_stream_spare_index(packet_charge((uint32_t)count));
             if (__atomic_load_n(&socket->unix_stream_spares[index],__ATOMIC_RELAXED)) {
                 int sent=unix_stream_send_spare(socket,mm,cursor,kernel_buffer,(uint32_t)count,index);
@@ -7087,6 +7356,16 @@ static int socket_write_packet_source(struct kernel_open_file_description **pin_
             }
         }
     }
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
+    if (socket->family == KERNEL_SOCKET_AF_INET && socket->type == SOCKET_DGRAM &&
+        boaros_lwip_parallel_enabled() && !(flags & KERNEL_SOCKET_MSG_MORE) &&
+        (!message || (!(message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO) && !message->control)) &&
+        count && count <= UDP_LOOPBACK_INLINE_MAX && single_source) {
+        int sent = udp4_send_loopback_inline(&request, socket, mm, cursor, kernel_buffer,
+            (uint32_t)count, destination);
+        if (sent >= 0) return sent;
+    }
+#endif
     int result=kernel_socket_packet_prepare(&request,pin_owner,count,flags,destination,
         kernel_buffer!=NULL,message);
     if(result || !request.socket)return result;
@@ -7573,7 +7852,9 @@ static int udp_pending_append(struct kernel_socket_write_request *request,
     return 0;
 }
 
+#if !(BOAROS_USER_SMP && ARCH_UACCESS_NATIVE)
 enum { DATAGRAM_REQUIRES_WORKER = INT32_MIN };
+#endif
 
 static void udp4_remember_path(struct kernel_socket *socket, struct netif *interface,
     const ip_addr_t *src,const ip_addr_t *dst,uint16_t port)
@@ -7863,6 +8144,8 @@ static int udp4_try_resolved(struct kernel_socket_write_request *request)
 {
     if (request->ipv4_pktinfo) return DATAGRAM_REQUIRES_WORKER;
     struct kernel_socket *socket=request->socket;
+    if (!__atomic_load_n(&socket->udp->boaros_path4.ip.generation,__ATOMIC_RELAXED))
+        return DATAGRAM_REQUIRES_WORKER;
     struct boaros_udp4_path route;
     {
         KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
@@ -7905,13 +8188,14 @@ static int udp4_try_resolved(struct kernel_socket_write_request *request)
 }
 
 static int udp4_publish_loopback(struct kernel_socket_write_request *request,
-                                 struct netif *lo, uint32_t dst_raw, uint16_t dst_port)
+                                 struct netif *lo, uint32_t dst_raw, uint16_t dst_port,
+                                 const unsigned char *inline_data)
 {
     struct kernel_socket *socket = request->socket;
     struct pbuf *payload = request->protocol_payload;
-    if (!payload || payload->next) return DATAGRAM_REQUIRES_WORKER;
-    uint32_t charge = payload->tot_len ? payload->tot_len : 1U;
-    int has_capacity = udp_receive_capacity();
+    if (!inline_data && (!payload || payload->next)) return DATAGRAM_REQUIRES_WORKER;
+    uint32_t charge = request->payload_size ? (uint32_t)request->payload_size : 1U;
+    int has_capacity = inline_data || udp_receive_capacity();
 
     struct socket_packet *prealloc = NULL;
     for (;;) {
@@ -7932,7 +8216,9 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
             uint8_t ttl;
             {
                 KERNEL_IRQ_LOCK_SCOPE(ep, socket_endpoint_lock(socket));
-                fallback |= socket->write_closed ||
+                fallback |= !sender || socket->write_closed || socket->udp_icmp_error ||
+                    (inline_data && (request->payload_size > socket->tx_limit ||
+                        socket_ipv4_strict_pmtu(socket->ipv4_mtu_discover))) ||
                     __atomic_load_n(&sender->boaros_recverr, __ATOMIC_RELAXED);
                 ttl = socket->ipv4_ttl;
             }
@@ -7969,7 +8255,7 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                 if (!target) {
                     fallback = 1;
                 } else {
-                    payload->if_idx = netif_get_index(lo);
+                    if (payload) payload->if_idx = netif_get_index(lo);
                     KERNEL_IRQ_LOCK_SCOPE(ep, socket_endpoint_lock(target));
                     if (target->destroying || target->filter) {
                         fallback = 1;
@@ -7980,7 +8266,11 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                         struct socket_packet *packet = prealloc;
                         if (packet) {
                             prealloc = NULL;
-                        } else if (target->udp_spares) {
+                        } else if (inline_data && target->udp_inline_spares) {
+                            packet = target->udp_inline_spares;
+                            target->udp_inline_spares = packet->next;
+                            target->udp_inline_spare_count--;
+                        } else if (!inline_data && target->udp_spares) {
                             packet = target->udp_spares;
                             target->udp_spares = packet->next;
                             target->udp_spare_count--;
@@ -7989,8 +8279,13 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                         }
                         if (packet) {
                             *packet = (struct socket_packet){
-                                .payload = payload, .loopback = 1,
+                                .payload = payload,
+                                .loopback = inline_data ? SOCKET_PACKET_LOOPBACK_INLINE : 1,
                             };
+                            if (inline_data) {
+                                packet->length = (uint32_t)request->payload_size;
+                                __builtin_memcpy(packet->data, inline_data, packet->length);
+                            }
                             address_export(target, &src_ip, sender->local_port, &packet->address);
                             packet_set_ipv4(target, packet, lo, ip_2_ip4(&dst_ip), ttl);
                             if (target->rx_bytes > UINT32_MAX - charge) __builtin_trap();
@@ -7998,7 +8293,8 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                             if (target->packets_tail) target->packets_tail->next = packet;
                             else target->packets_head = packet;
                             target->packets_tail = packet;
-                            (void)kernel_wait_notification_prepare(&target->wait, &wake, 0);
+                            (void)kernel_wait_notification_prepare(&target->wait, &wake,
+                                KERNEL_POLLIN | KERNEL_POLLRDNORM);
                             if (kernel_wait_queue_registrations(&target->async_events))
                                 (void)kernel_wait_cursor_prepare_event(&target->async_events,
                                     &async_wake, KERNEL_ASYNC_POLL_IN, NULL);
@@ -8011,11 +8307,17 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
             }
         }
         if (need_alloc) {
-            prealloc = udp_packet_allocate(socket);
+            if (inline_data) {
+                KERNEL_NO_RECLAIM_IO;
+                enum kernel_heap_status status = kernel_heap_allocate(socket->heap,
+                    sizeof(*prealloc) + UDP_LOOPBACK_INLINE_MAX, (void **)&prealloc);
+                if (status == KERNEL_HEAP_STATUS_EMPTY) return DATAGRAM_REQUIRES_WORKER;
+                if (status != KERNEL_HEAP_STATUS_OK) __builtin_trap();
+            } else prealloc = udp_packet_allocate(socket);
             if (!prealloc) {
                 UDP_STATS_INC(udp.memerr);
                 request->protocol_payload = NULL;
-                kernel_socket_pbuf_free(payload);
+                if (payload) kernel_socket_pbuf_free(payload);
                 return (int)request->payload_size;
             }
             continue;
@@ -8024,7 +8326,7 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
         if (fallback) return DATAGRAM_REQUIRES_WORKER;
         if (delivered == 2) {
             request->protocol_payload = NULL;
-            kernel_socket_pbuf_free(payload);
+            if (payload) kernel_socket_pbuf_free(payload);
             return (int)request->payload_size;
         }
         request->protocol_payload = NULL;
@@ -8039,9 +8341,9 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
 }
 
 
-static int udp4_try_loopback(struct kernel_socket_write_request *request)
+static int udp4_try_loopback(struct kernel_socket_write_request *request, const unsigned char *inline_data)
 {
-    if (request->ipv4_pktinfo || !network_work_queue) return DATAGRAM_REQUIRES_WORKER;
+    if (request->socket->netns_tag || request->ipv4_pktinfo || !network_work_queue) return DATAGRAM_REQUIRES_WORKER;
     uint32_t dst_raw = 0;
     uint16_t dst_port = 0;
     if (request->destination) {
@@ -8060,7 +8362,7 @@ static int udp4_try_loopback(struct kernel_socket_write_request *request)
         KERNEL_IRQ_LOCK_SCOPE(state, &socket_state_lock);
         if (!udp4_begin_output_locked(request)) return DATAGRAM_REQUIRES_WORKER;
     }
-    int result = udp4_publish_loopback(request, lo, dst_raw, dst_port);
+    int result = udp4_publish_loopback(request, lo, dst_raw, dst_port, inline_data);
     udp4_end_output(request);
     return result;
 }
@@ -8080,7 +8382,7 @@ static int datagram_try_caller(struct kernel_socket_write_request *request)
         kernel_socket_datagram_flush(*request->udp_batch_interface);
         *request->udp_batch_interface=0;
     }
-    int looped = udp4_try_loopback(request);
+    int looped = udp4_try_loopback(request, NULL);
     if (looped != DATAGRAM_REQUIRES_WORKER) return looped;
     if (!kernel_cpu_current()->logical_id ||
         !__atomic_load_n(&protocol_mutex_initialized,__ATOMIC_ACQUIRE))
@@ -9488,7 +9790,6 @@ void kernel_socket_network_initialize(void)
     }
     kernel_socket_protocol_leave(&scope);
 }
-#if BOAROS_USER_SMP
 static int udp_wire_reads_pending(void)
 {
     for (unsigned i = 0; i < BOAROS_MAX_CPUS; i++)
@@ -9517,15 +9818,12 @@ static void udp_wire_drain(struct kernel_socket_protocol_scope *protocol)
         kernel_socket_protocol_enter(protocol);
     }
 }
-#endif
 void kernel_socket_network_hooks(void (*timer_wake)(void *),struct kernel_wait_queue *work_queue,
     int (*udp_capacity)(void *),unsigned (*receive_inline)(void *),void *context)
 {
     struct kernel_socket_protocol_scope protocol;kernel_socket_protocol_enter(&protocol);
-#if BOAROS_USER_SMP
     if (work_queue) for (unsigned i = 0; i < BOAROS_MAX_CPUS; i++)
         __atomic_fetch_and(&udp_wire_copies[i].state,~UDP_WIRE_DRAINING,__ATOMIC_RELAXED);
-#endif
     {SOCKET_STATE(state);__atomic_store_n(&network_stopping,work_queue==0,__ATOMIC_RELAXED);}
     if (!work_queue) for (struct kernel_socket *socket=inet_sockets; socket; socket=socket->inet_next) {
         SOCKET_ENDPOINT(state,socket);
@@ -9565,9 +9863,7 @@ void kernel_socket_network_hooks(void (*timer_wake)(void *),struct kernel_wait_q
         if(kernel_open_file_release(&pin)!=KERNEL_OPEN_FILE_STATUS_OK)__builtin_trap();
         kernel_socket_protocol_enter(&protocol);
     }
-#if BOAROS_USER_SMP
     if (!work_queue) udp_wire_drain(&protocol);
-#endif
     struct kernel_wait_queue *old_queue;
     {SOCKET_STATE(state);
      old_queue=network_work_queue;
