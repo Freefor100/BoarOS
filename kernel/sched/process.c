@@ -3841,9 +3841,14 @@ int kernel_task_setns(struct kernel_task *task,int32_t fd,uint32_t type)
 int kernel_task_prepare_user_return(void)
 {
     struct kernel_cpu *cpu = kernel_cpu_current();
-    if (kernel_cpu_schedule_requested(cpu)) {
-        if (scheduler_reschedule(0, 0, 0) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
-        cpu = kernel_cpu_current();
+    unsigned resched = kernel_cpu_schedule_requested(cpu);
+    if (resched) {
+        if (resched & KERNEL_CPU_RESCHED_SCHEDULE) {
+            if (scheduler_reschedule(0, 0, 0) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+            cpu = kernel_cpu_current();
+        } else {
+            scheduler_rearm_timer_return();
+        }
     }
     struct kernel_task *task = cpu->current;
     if (task == 0 || task->arch.user_mode != 1U) return 0;

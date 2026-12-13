@@ -1163,6 +1163,44 @@ static void ready_trace_wakeup(struct kernel_task *task,int flags,struct kernel_
     (void)target;
 #endif
 }
+static __attribute__((noinline)) void ready_request_timer_slow(struct kernel_cpu *target,
+    struct kernel_task *task, struct kernel_sched_runqueue *queue)
+{
+    /* A first waiter can bring an unarmed or later timer forward. When wall
+     * time still bounds the running task below its minimum interval, advance
+     * only the timer deadline instead of triggering a full reschedule. */
+    uint64_t now = task->ready_wait_deadline - READY_WAIT_NS;
+    uint64_t last = target->rt_bandwidth.last_account_ns;
+    uint64_t elapsed = now > last ? now - last : 0;
+    uint32_t minimum = fair_run_minimum(&target->current->scheduling);
+    int slice_expired = 0;
+#if BOAROS_USER_SMP
+    slice_expired = target->current->user_slice_expired != 0;
+#endif
+    if (queue->count != 1 || target->rotate_other || slice_expired ||
+        elapsed + target->current->scheduling.fair_slice_used >= minimum) {
+        kernel_cpu_request_schedule(target);
+        return;
+    }
+    if (target != kernel_cpu_current()) {
+        kernel_cpu_request_timer(target);
+        return;
+    }
+    uint64_t delay = ready_wait_delay(target, task);
+    uint32_t slice = kernel_sched_fair_slice(&target->current->scheduling);
+    uint32_t used = target->current->scheduling.fair_slice_used;
+    uint64_t fair = used >= slice ? 1 : slice - used;
+    if (fair < delay) delay = fair;
+    uint64_t target_ns = UINT64_MAX - last < delay ? UINT64_MAX : last + delay;
+    uint64_t armed = target->timer_deadline;
+    if (armed && armed == target->timer_deadline_cached &&
+        target->timer_deadline_cached_ns <= target_ns)
+        return;
+    if (!target->timer_rearm_ns || target_ns < target->timer_rearm_ns)
+        target->timer_rearm_ns = target_ns;
+    kernel_cpu_request_timer(target);
+}
+
 static void ready_enqueue_at_locked(struct kernel_task *task, int flags
 #if BOAROS_MAX_CPUS > 1
     ,struct kernel_cpu *target
@@ -1226,14 +1264,16 @@ static void ready_enqueue_at_locked(struct kernel_task *task, int flags
     int preempt=!target->current || target->current->idle ||
         task->scheduling.priority>target->current->scheduling.priority ||
         fair_preempts(task,target->current,queue);
-    /* A first waiter can bring an unarmed or later timer forward. */
-    if (!task->ready_node.priority && task->ready_wait_next==task && ready_wait_short_queue(queue) &&
-        ready_wait_fair(target->current) &&
-        task->scheduling.nice==target->current->scheduling.nice) preempt=1;
 #if BOAROS_USER_SMP
     preempt |= is_rt_service(task) && !is_rt_service(target->current);
 #endif
-    if (preempt) kernel_cpu_request_schedule(target);
+    if (preempt) {
+        kernel_cpu_request_schedule(target);
+    } else if (!task->ready_node.priority && task->ready_wait_next==task &&
+               ready_wait_short_queue(queue) && ready_wait_fair(target->current) &&
+               task->scheduling.nice==target->current->scheduling.nice) {
+        ready_request_timer_slow(target, task, queue);
+    }
 #if BOAROS_MAX_CPUS > 1
     if (is_rt(task)) ready_notify_rt_locked(target);
 #endif
@@ -1322,6 +1362,9 @@ static struct kernel_task *claim_next_locked(struct kernel_cpu *cpu,
 #endif
     cpu->switch_previous = previous;
     cpu->rotate_other = 0;
+    cpu->timer_rearm_ns = 0;
+    if (__atomic_load_n(&cpu->need_resched, __ATOMIC_RELAXED) & KERNEL_CPU_RESCHED_TIMER)
+        (void)kernel_cpu_consume_timer(cpu);
 #if BOAROS_MAX_CPUS > 1
     if (is_rt(next)) ready_notify_rt_locked(cpu);
 #endif
@@ -1458,10 +1501,41 @@ void scheduler_arm_timer(uint64_t deadline)
 {
     if(__builtin_expect(kernel_bpf_events_active(KERNEL_BPF_PERF_SAMPLE),0)){
         uint64_t sample=kernel_bpf_perf_next_event();
-        if(sample && (!deadline || sample<deadline))deadline=sample;
+        if(sample && (!deadline || (int64_t)(sample-deadline)<0))deadline=sample;
     }
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    uint64_t armed = cpu->timer_deadline;
+    /* Keep an already-armed earlier hardware event while a task is running
+     * instead of disarming and rearming the comparator across short waits.
+     * Idle CPUs still disarm so they do not wake early. */
+    if (armed && cpu->current != cpu->idle &&
+        (!deadline || (int64_t)(deadline - armed) >= 0))
+        return;
     enum arch_timer_status status = arch_timer_set_scheduler_deadline(deadline);
     if (status != ARCH_TIMER_STATUS_OK && status != ARCH_TIMER_STATUS_NOT_STARTED) __builtin_trap();
+}
+
+void scheduler_rearm_timer_return(void)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    (void)kernel_cpu_consume_timer(cpu);
+    uint64_t target_ns = cpu->timer_rearm_ns;
+    cpu->timer_rearm_ns = 0;
+    if (target_ns && kernel_time_is_initialized()) {
+        uint64_t deadline = 0;
+        enum kernel_time_status status = kernel_time_deadline_from_raw(target_ns, &deadline);
+        if (status == KERNEL_TIME_STATUS_DEADLINE_PASSED) deadline = arch_time_read() + 1U;
+        else if (status != KERNEL_TIME_STATUS_OK) __builtin_trap();
+        scheduler_arm_timer(deadline);
+        uint64_t armed = cpu->timer_deadline;
+        if (armed && (int64_t)(armed - deadline) <= 0 &&
+            (cpu->timer_deadline_cached != armed || target_ns < cpu->timer_deadline_cached_ns)) {
+            cpu->timer_deadline_cached = armed;
+            cpu->timer_deadline_cached_ns = target_ns;
+        }
+    } else {
+        scheduler_rearm_timer();
+    }
 }
 
 void scheduler_rearm_timer(void)
@@ -1685,6 +1759,7 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
          * needs a deadline. Account actual execution at the next decision. */
         if (elapsed+current->scheduling.fair_slice_used<minimum) {
             if (!consumed) (void)kernel_cpu_consume_schedule(cpu);
+            cpu->timer_rearm_ns = 0;
             *deadline=scheduler_deadline_with_wait_locked(cpu,ready_wait_delay(cpu,normal));
             return 1;
         }
@@ -1710,6 +1785,7 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
         } else *selected=claim_next_locked(cpu,current,next);
     } else {
         if (!consumed) (void)kernel_cpu_consume_schedule(cpu);
+        cpu->timer_rearm_ns = 0;
         rotate |= cpu->rotate_other;
         cpu->rotate_other=0;
         int age_candidate=oldest && ready_wait_fair(current) &&
@@ -1834,6 +1910,7 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
         if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
     }
     (void)kernel_cpu_consume_schedule(cpu);
+    cpu->timer_rearm_ns = 0;
     rotate_other |= cpu->rotate_other;
     cpu->rotate_other = 0;
     scheduler_account_runtime_locked();

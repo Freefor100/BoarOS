@@ -280,6 +280,7 @@ void scheduler_arm_timer(uint64_t deadline);
 uint64_t signal_real_timer_deadline(void);
 void signal_real_timer_reindex_locked(void);
 void scheduler_rearm_timer(void);
+void scheduler_rearm_timer_return(void);
 /* IRQ关闭；CPU/current借用只覆盖决策，架构切换后不得继续使用缓存值。 */
 enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntary, int check_queues);
 void scheduler_cpu_time_switch_begin(struct kernel_task *, struct kernel_task *);

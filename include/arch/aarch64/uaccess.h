@@ -9,6 +9,8 @@ struct aarch64_uaccess_result { size_t remaining; uintptr_t cause; };
 
 struct aarch64_uaccess_result aarch64_copy_to_user(void *, const void *, size_t);
 struct aarch64_uaccess_result aarch64_copy_from_user(void *, const void *, size_t);
+/* Acquire-load one aligned local user word. Returns zero on a recovered fault. */
+int aarch64_try_load_user_u32(const uint32_t *, uint32_t *);
 /* A successful string keeps the terminating NUL in remaining. */
 struct aarch64_uaccess_result aarch64_copy_string_from_user(char *, const char *, size_t);
 

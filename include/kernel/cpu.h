@@ -99,6 +99,7 @@ struct kernel_cpu {
     uint64_t borrowed_mm_generation,borrowed_mm_kernel_context;
     uint64_t accounting_nice_ticks;
     uint64_t load_delta;
+    uint64_t timer_rearm_ns, timer_deadline_cached, timer_deadline_cached_ns;
 #if BOAROS_MAX_CPUS > 1
     uint64_t wait_generation, wait_generation_end;
 #endif
@@ -215,15 +216,29 @@ static inline int kernel_cpu_publish_events(struct kernel_cpu *cpu,unsigned even
     return (previous&events)!=events;
 }
 #endif
+#define KERNEL_CPU_RESCHED_SCHEDULE 1U
+#define KERNEL_CPU_RESCHED_TIMER    2U
 static inline void kernel_cpu_request_schedule(struct kernel_cpu *cpu)
 {
-    __atomic_store_n(&cpu->need_resched, 1U, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&cpu->need_resched, KERNEL_CPU_RESCHED_SCHEDULE, __ATOMIC_RELEASE);
 #if BOAROS_MAX_CPUS > 1
     if (cpu != kernel_cpu_current()) kernel_cpu_notify(cpu, 1U);
 #endif
+}
+static inline void kernel_cpu_request_timer(struct kernel_cpu *cpu)
+{
+#if BOAROS_MAX_CPUS > 1
+    if (cpu != kernel_cpu_current()) {
+        kernel_cpu_notify(cpu, 2U);
+        return;
+    }
+#endif
+    __atomic_fetch_or(&cpu->need_resched, KERNEL_CPU_RESCHED_TIMER, __ATOMIC_RELEASE);
 }
 static inline unsigned kernel_cpu_schedule_requested(struct kernel_cpu *cpu)
 { return __atomic_load_n(&cpu->need_resched, __ATOMIC_ACQUIRE); }
 static inline unsigned kernel_cpu_consume_schedule(struct kernel_cpu *cpu)
 { return __atomic_exchange_n(&cpu->need_resched, 0U, __ATOMIC_ACQ_REL); }
+static inline unsigned kernel_cpu_consume_timer(struct kernel_cpu *cpu)
+{ return __atomic_fetch_and(&cpu->need_resched, ~KERNEL_CPU_RESCHED_TIMER, __ATOMIC_ACQ_REL); }
 #endif

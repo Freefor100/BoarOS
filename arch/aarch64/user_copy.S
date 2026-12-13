@@ -223,6 +223,21 @@ aarch64_copy_string_from_user:
     recover .Lstring_load_word, .Lstring_fault
     recover .Lstring_byte, .Lstring_fault
 
+    .global aarch64_try_load_user_u32
+    .type   aarch64_try_load_user_u32, %function
+aarch64_try_load_user_u32:
+.Lload_user_u32:
+    ldtr    w2, [x0]
+    dmb     ishld
+    str     w2, [x1]
+    mov     w0, #1
+    ret
+.Lload_user_u32_fault:
+    mov     w0, #0
+    ret
+    .size   aarch64_try_load_user_u32, . - aarch64_try_load_user_u32
+    recover .Lload_user_u32, .Lload_user_u32_fault
+
 #ifdef BOAROS_AARCH64_SCHEDULER
     .global aarch64_gcs_store_unprivileged
     .type   aarch64_gcs_store_unprivileged, %function

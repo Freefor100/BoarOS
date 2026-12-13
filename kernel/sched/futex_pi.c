@@ -436,7 +436,7 @@ int64_t kernel_futex_pi(struct kernel_task *task,uint64_t address,uint32_t opera
                 if(now<=UINT64_MAX-50000 && kernel_time_deadline_from_monotonic(now+50000,&until)==KERNEL_TIME_STATUS_OK) {
                     if(deadline && deadline<until)until=deadline;
                     while(!__atomic_load_n(&request.granted,__ATOMIC_ACQUIRE) &&
-                          !__atomic_load_n(&kernel_cpu_current()->need_resched,__ATOMIC_RELAXED) &&
+                          !(__atomic_load_n(&kernel_cpu_current()->need_resched,__ATOMIC_RELAXED) & KERNEL_CPU_RESCHED_SCHEDULE) &&
                           (int64_t)(arch_time_read()-until)<0) {}
                 }
             }
