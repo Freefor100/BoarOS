@@ -1169,9 +1169,25 @@ static __attribute__((noinline)) void ready_request_timer_slow(struct kernel_cpu
     /* A first waiter can bring an unarmed or later timer forward. When wall
      * time still bounds the running task below its minimum interval, advance
      * only the timer deadline instead of triggering a full reschedule. */
-    /* Only the executing CPU can defer its own timer programming. A remote
-     * wake requires the destination to reconsider its live execution state. */
     if (target != kernel_cpu_current()) {
+#if BOAROS_USER_SMP
+        /* A nonpreempting first peer only needs a deadline. While this
+         * queue is locked, a running CPU can advance its timer but cannot
+         * disarm it to go idle. An interrupt consuming the observed event
+         * will recheck this queue before returning. */
+        uint64_t armed = __atomic_load_n(&target->timer_deadline, __ATOMIC_ACQUIRE);
+        if (armed && queue->count == 1) {
+            uint64_t event = kernel_time_ticks_to_ns(armed);
+            uint64_t last = target->rt_bandwidth.last_account_ns;
+            const struct kernel_sched_policy *running = &target->current->scheduling;
+            uint32_t slice = kernel_sched_fair_slice(running);
+            uint32_t used = running->fair_slice_used;
+            if (event > task->ready_wait_deadline - READY_WAIT_NS &&
+                event <= task->ready_wait_deadline && event >= last &&
+                used < slice && event - last <= slice - used)
+                return;
+        }
+#endif
         kernel_cpu_request_schedule(target);
         return;
     }

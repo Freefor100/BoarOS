@@ -236,6 +236,10 @@ void riscv_sv39_user_thp_install_split(struct riscv_sv39_user_space *,
 enum riscv_sv39_status riscv_sv39_user_map_prepared_page(
     struct riscv_sv39_user_space *, uint64_t, uint64_t, uint32_t, int cow,
     struct kernel_mm_leaf_preparation *);
+/* Transfer one already allocated, charged and cleared private page into
+ * the empty slot returned by a leaf probe. */
+enum riscv_sv39_status riscv_sv39_user_install_anon_slot(
+    struct riscv_sv39_user_space *, uint64_t *, uint64_t, uint32_t);
 enum riscv_sv39_status riscv_sv39_user_cow_snapshot(
     struct riscv_sv39_user_space *, uint64_t, uint64_t *, uint64_t *);
 /* replacement==KERNEL_MM_NO_PAGE只请求末引用原地恢复；0是合法新页。 */
@@ -265,6 +269,12 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
     struct riscv_sv39_user_space *, struct riscv_sv39_user_space *,
     int (*)(void *, uint64_t),
     enum riscv_sv39_status (*)(void *, uint64_t, uint64_t, uint64_t), void *);
+/* The policy callback publishes the exclusive end of the current VMA.
+ * With no span, retain the per-address policy contract. */
+enum riscv_sv39_status riscv_sv39_user_space_fork_prepare_span(
+    struct riscv_sv39_user_space *, struct riscv_sv39_user_space *,
+    int (*)(void *, uint64_t),
+    enum riscv_sv39_status (*)(void *, uint64_t, uint64_t, uint64_t), void *, const uint64_t *);
 
 /*
  * Changes access for owned leaves in [start, end).  permissions == 0 keeps
@@ -340,8 +350,8 @@ unsigned riscv_sv39_user_accessible_pages(const struct riscv_sv39_user_space *,
     uint64_t first, unsigned count, uint32_t access, uint64_t *physical);
 enum riscv_sv39_status riscv_sv39_user_leaf_probe(const struct riscv_sv39_user_space *,
     uint64_t, struct kernel_mm_leaf *, unsigned *missing_tables);
-/* Only a mapped base page supplies a slot. Keep the MM metadata writer
- * continuously held from this lookup through any use of the slot. */
+/* Existing base tables supply a slot even for an empty leaf. Reuse it
+ * under the metadata writer with the same gate and retirement generation. */
 enum riscv_sv39_status riscv_sv39_user_leaf_probe_slot(const struct riscv_sv39_user_space *,
     uint64_t, struct kernel_mm_leaf *, unsigned *missing_tables, uint64_t **slot);
 enum riscv_sv39_status riscv_sv39_user_empty_window(const struct riscv_sv39_user_space *,

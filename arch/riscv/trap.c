@@ -17,7 +17,7 @@
 #include <kernel/scheduler.h>
 #include <kernel/signal.h>
 #include <arch/riscv/signal.h>
-#include <kernel/syscall.h>
+#include <kernel/syscall_fast.h>
 #include <kernel/bpf.h>
 #include <kernel/time.h>
 #include <kernel/task.h>
@@ -194,9 +194,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
             }
             if (__builtin_expect(kernel_bpf_trace_active(),0)) goto dispatch_syscall;
             if (number == LINUX_SYSCALL_GETPPID) {
-                kernel_pid_t parent;
-                if (kernel_task_ppid(caller, &parent) != KERNEL_TASK_STATUS_OK) riscv_trap_fatal(frame);
-                riscv_return_scalar_syscall(caller,frame,number,parent);
+                riscv_return_scalar_syscall(caller,frame,number,kernel_syscall_current_ppid(caller));
                 return;
             }
             int64_t value=0;

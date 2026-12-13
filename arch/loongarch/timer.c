@@ -47,10 +47,10 @@ enum arch_timer_status arch_timer_set_scheduler_deadline(uint64_t deadline)
         uint64_t tick=tick_deadline;
         uint64_t previous=first_deadline(tick,cpu->timer_deadline);
         uint64_t next=first_deadline(tick,deadline);
-        cpu->timer_deadline=deadline;
         /* A changed scheduler deadline may still leave the periodic tick
          * as the event already programmed into the hardware. */
         if (previous!=next) arm(next);
+        kernel_cpu_publish_timer(cpu,deadline);
     }
     arch_interrupt_restore(irq);
     return ARCH_TIMER_STATUS_OK;
@@ -67,7 +67,7 @@ enum arch_timer_status la_timer_interrupt(uint64_t *elapsed)
     uint64_t scheduler_deadline=kernel_cpu_current()->timer_deadline;
     if (scheduler_deadline && (int64_t)(now-scheduler_deadline)>=0) {
         scheduler_deadline=0;
-        kernel_cpu_current()->timer_deadline=0;
+        kernel_cpu_publish_timer(kernel_cpu_current(),0);
     }
     arm(first_deadline(tick_deadline,scheduler_deadline));
     return ARCH_TIMER_STATUS_OK;

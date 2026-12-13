@@ -10,7 +10,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/host/pid-object.c kernel/p
 for shift in 12 14; do
     cc -std=gnu11 -O2 -Wall -Wextra -Werror -DBOAROS_MAX_CPUS=2 -DBOAROS_PAGE_SHIFT="$shift" \
         -ffunction-sections -fdata-sections -Itests/host/sync -idirafter include \
-        tests/host/socket_identity.c kernel/sched/identity.c kernel/pid.c kernel/cpu.c \
+        tests/host/socket_identity.c kernel/sched/identity.c kernel/pid.c kernel/cpu.c kernel/namespace.c \
         kernel/raw_lock.c tests/host/sync/notifications.c -Wl,--gc-sections -o "$out/socket-identity-$shift"
     "$out/socket-identity-$shift"
     cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -DBOAROS_MAX_CPUS=2 \

@@ -542,40 +542,80 @@ enum kernel_syscall_status syscall_handle_pipe2(
 }
 
 
-enum kernel_syscall_status syscall_handle_read(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
+/* The running task owns these wrappers. The file layer checks the table
+ * and, for path operations, snapshots the shared directory state. */
+static inline enum kernel_task_status borrow_io_resources(struct kernel_task *caller,
+    struct kernel_files **files, struct kernel_mm **mm, const struct kernel_fs_context **fs)
 {
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
+    if (__builtin_expect(caller == kernel_cpu_current()->current &&
+            caller->arch.user_mode == 1 && caller->state == KERNEL_THREAD_STATE_RUNNING &&
+            caller->mm.state == KERNEL_MM_LIVE && caller->files.state == KERNEL_FILES_LIVE, 1)) {
+        *files = &caller->files;
+        *mm = &caller->mm;
+        if (fs) *fs = &caller->fs;
+        return KERNEL_TASK_STATUS_OK;
+    }
+#endif
+    return fs ? kernel_task_file_path_borrow(caller, files, fs, mm, false)
+              : kernel_task_file_io_borrow(caller, files, mm);
+}
+
+/* Scalar descriptor operations all acquire the same resources. Keep the
+ * offset error before descriptor lookup and account only a completed call. */
+static inline __attribute__((always_inline)) enum kernel_syscall_status scalar_io(
+    struct kernel_task *caller, const struct kernel_syscall_request *request,
+    struct kernel_syscall_result *decoded, bool writing, bool positioned)
+{
+    const uint64_t *args=request->arguments;
+    decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
+    if (positioned && args[3] > INT64_MAX) {
+        decoded->value=-KERNEL_EINVAL;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
     struct kernel_files *files;
     struct kernel_mm *mm;
-    int64_t linux_result;
-    enum kernel_task_status task_status;
-
-    task_status = kernel_task_file_io_borrow(caller, &files, &mm);
-    if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    enum kernel_task_status status = borrow_io_resources(caller, &files, &mm, NULL);
+    if (status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->value = -KERNEL_EBADF;
         return KERNEL_SYSCALL_STATUS_OK;
     }
-    if (task_status != KERNEL_TASK_STATUS_OK ||
-        kernel_files_read(files,
-                          mm,
-                          (int64_t)request->arguments[0],
-                          request->arguments[1],
-                          request->arguments[2],
-                          &linux_result) != KERNEL_FILES_STATUS_OK) {
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
-    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    if (status) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    int64_t value;
+    int64_t fd=(int64_t)args[0];
+    enum kernel_files_status st;
+    if (positioned)
+        st=writing ? kernel_files_pwrite(files,mm,fd,args[1],args[2],(int64_t)args[3],&value) :
+                     kernel_files_pread(files,mm,fd,args[1],args[2],(int64_t)args[3],&value);
+    else
+        st=writing ? kernel_files_write(files,mm,fd,args[1],args[2],&value) :
+                     kernel_files_read(files,mm,fd,args[1],args[2],&value);
+    if (st) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    unsigned direction=writing ? KERNEL_IO_ACCOUNT_WRITE : KERNEL_IO_ACCOUNT_READ;
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
+    kernel_task_account_io_return_inline(caller,value,direction);
 #else
-    kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
+    kernel_task_account_io_return(caller,value,direction);
 #endif
-    decoded->value = linux_result;
+    decoded->value=value;
     return KERNEL_SYSCALL_STATUS_OK;
 }
+
+enum kernel_syscall_status syscall_handle_read(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{ return scalar_io(caller,request,decoded,false,false); }
+
+enum kernel_syscall_status syscall_handle_write(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{ return scalar_io(caller,request,decoded,true,false); }
+
+enum kernel_syscall_status syscall_handle_pread64(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{ return scalar_io(caller,request,decoded,false,true); }
+
+enum kernel_syscall_status syscall_handle_pwrite64(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{ return scalar_io(caller,request,decoded,true,true); }
 
 enum kernel_syscall_status syscall_handle_readv(
     struct kernel_task *caller,
@@ -671,121 +711,6 @@ enum kernel_syscall_status syscall_handle_cachestat(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-enum kernel_syscall_status syscall_handle_pread64(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
-{
-    struct kernel_files *files;
-    struct kernel_mm *mm;
-    int64_t linux_result;
-    enum kernel_task_status task_status;
-
-    if (request->arguments[3] > (uint64_t)INT64_MAX) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = -KERNEL_EINVAL;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    task_status = kernel_task_file_io_borrow(caller, &files, &mm);
-    if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = -KERNEL_EBADF;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    if (task_status != KERNEL_TASK_STATUS_OK ||
-        kernel_files_pread(files,
-                           mm,
-                           (int64_t)request->arguments[0],
-                           request->arguments[1],
-                           request->arguments[2],
-                           (int64_t)request->arguments[3],
-                           &linux_result) != KERNEL_FILES_STATUS_OK) {
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
-    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
-#else
-    kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_READ);
-#endif
-    decoded->value = linux_result;
-    return KERNEL_SYSCALL_STATUS_OK;
-}
-
-enum kernel_syscall_status syscall_handle_pwrite64(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
-{
-    struct kernel_files *files;
-    struct kernel_mm *mm;
-    int64_t linux_result;
-    enum kernel_task_status task_status;
-
-    if (request->arguments[3] > (uint64_t)INT64_MAX) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = -KERNEL_EINVAL;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    task_status = kernel_task_file_io_borrow(caller, &files, &mm);
-    if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = -KERNEL_EBADF;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    if (task_status != KERNEL_TASK_STATUS_OK ||
-        kernel_files_pwrite(files, mm,
-                            (int64_t)request->arguments[0],
-                            request->arguments[1],
-                            request->arguments[2],
-                            (int64_t)request->arguments[3],
-                            &linux_result) != KERNEL_FILES_STATUS_OK)
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
-#else
-    kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
-#endif
-    decoded->value = linux_result;
-    return KERNEL_SYSCALL_STATUS_OK;
-}
-
-enum kernel_syscall_status syscall_handle_write(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
-{
-    struct kernel_files *files;
-    struct kernel_mm *mm;
-    int64_t linux_result;
-    enum kernel_task_status task_status;
-
-    task_status = kernel_task_file_io_borrow(caller, &files, &mm);
-    if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = -KERNEL_EBADF;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    if (task_status != KERNEL_TASK_STATUS_OK ||
-        kernel_files_write(files,
-                           mm,
-                           (int64_t)request->arguments[0],
-                           request->arguments[1],
-                           request->arguments[2],
-                           &linux_result) != KERNEL_FILES_STATUS_OK) {
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
-    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-    kernel_task_account_io_return_inline(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
-#else
-    kernel_task_account_io_return(caller, linux_result, KERNEL_IO_ACCOUNT_WRITE);
-#endif
-    decoded->value = linux_result;
-    return KERNEL_SYSCALL_STATUS_OK;
-}
-
 enum kernel_syscall_status syscall_handle_sendfile(
     struct kernel_task *caller, const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded)
@@ -848,7 +773,7 @@ enum kernel_syscall_status syscall_handle_fstat(
     int64_t linux_result;
     enum kernel_task_status task_status;
 
-    task_status = kernel_task_file_io_borrow(caller,&files,&mm);
+    task_status = borrow_io_resources(caller, &files, &mm, NULL);
     if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value = -KERNEL_EBADF;
@@ -878,7 +803,7 @@ enum kernel_syscall_status syscall_handle_newfstatat(
     int64_t linux_result;
     enum kernel_task_status task_status;
 
-    task_status = kernel_task_file_path_borrow(caller,&files,&fs,&mm,false);
+    task_status = borrow_io_resources(caller, &files, &mm, &fs);
     if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value = -KERNEL_EBADF;
@@ -904,7 +829,7 @@ enum kernel_syscall_status syscall_handle_statx(struct kernel_task *caller,
     const struct kernel_syscall_request *request,struct kernel_syscall_result *decoded)
 {
     struct kernel_files *files;const struct kernel_fs_context *fs;struct kernel_mm *mm;
-    enum kernel_task_status status=kernel_task_file_path_borrow(caller,&files,&fs,&mm,false);
+    enum kernel_task_status status=borrow_io_resources(caller, &files, &mm, &fs);
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
     if(status==KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {decoded->value=-KERNEL_EBADF;return KERNEL_SYSCALL_STATUS_OK;}
     if(status!=KERNEL_TASK_STATUS_OK ||

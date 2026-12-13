@@ -469,7 +469,7 @@ void aarch64_virt_handle_irq(const struct arch_trap_frame *user_frame, uint64_t 
             local->tick_deadline += elapsed * local->tick_period;
         }
         scheduler_due = deadline_reached(now, cpu->timer_deadline);
-        if (scheduler_due) cpu->timer_deadline = 0;
+        if (scheduler_due) kernel_cpu_publish_timer(cpu, 0);
         /* Lower the level-triggered source before completing the GIC interrupt. */
         program_next_timer(local, cpu->timer_deadline);
         __atomic_fetch_add(&local->timer_interrupts, 1U, __ATOMIC_RELAXED);
@@ -528,8 +528,8 @@ enum arch_timer_status arch_timer_set_scheduler_deadline(uint64_t deadline)
     KERNEL_IRQ_SCOPE(irq);
     struct local_interrupts *local = local_interrupts();
     if (!local->ready) return ARCH_TIMER_STATUS_NOT_STARTED;
-    kernel_cpu_current()->timer_deadline = deadline;
     program_next_timer(local, deadline);
+    kernel_cpu_publish_timer(kernel_cpu_current(), deadline);
     return ARCH_TIMER_STATUS_OK;
 }
 

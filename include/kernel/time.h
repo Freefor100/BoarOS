@@ -88,6 +88,8 @@ void kernel_time_update_coarse(void);
 uint64_t kernel_time_coarse_monotonic_ns(void);
 uint64_t kernel_time_coarse_realtime_ns(void);
 uint64_t kernel_time_coarse_resolution_ns(void);
+/* Whole seconds for timestamp comparisons, INT64_MIN before startup. */
+int64_t kernel_time_coarse_realtime_second(void);
 int kernel_time_coarse_realtime_split(int64_t *seconds, uint32_t *nanoseconds,
                                       uint32_t *epoch_gen);
 #if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1

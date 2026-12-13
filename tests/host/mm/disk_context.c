@@ -89,6 +89,8 @@ uint64_t kernel_time_realtime_ns(void)
     return (uint64_t)t.tv_sec * 1000000000U + t.tv_nsec;
 }
 __attribute__((weak)) uint64_t kernel_time_coarse_realtime_ns(void) { return kernel_time_realtime_ns(); }
+__attribute__((weak)) int64_t kernel_time_coarse_realtime_second(void)
+{ return (int64_t)(kernel_time_coarse_realtime_ns()/UINT64_C(1000000000)); }
 __attribute__((weak)) int kernel_time_coarse_realtime_split(int64_t *seconds, uint32_t *nanoseconds, uint32_t *epoch_gen)
 {
     uint64_t ns = kernel_time_coarse_realtime_ns();

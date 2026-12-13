@@ -46,7 +46,7 @@ static void publish_coarse_realtime(uint64_t realtime_ns, uint32_t bump_epoch)
     uint32_t seq = __atomic_load_n(&coarse_realtime.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&coarse_realtime.seq, seq + 1U, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    coarse_realtime.seconds = sec;
+    __atomic_store_n(&coarse_realtime.seconds, sec, __ATOMIC_RELAXED);
     coarse_realtime.nanoseconds = nsec;
     if (bump_epoch) {
         uint32_t next_gen = coarse_realtime.epoch_gen + 1U;
@@ -335,6 +335,13 @@ void kernel_time_update_coarse(void)
 #endif
 }
 
+int64_t kernel_time_coarse_realtime_second(void)
+{
+    /* A single scalar needs no sequence retry. The epoch and subsecond
+     * fields must still be sampled together by the split clock reader. */
+    return time_initialized ? __atomic_load_n(&coarse_realtime.seconds, __ATOMIC_RELAXED) : INT64_MIN;
+}
+
 int kernel_time_coarse_realtime_split(int64_t *seconds, uint32_t *nanoseconds,
                                       uint32_t *epoch_gen)
 {
@@ -347,7 +354,7 @@ int kernel_time_coarse_realtime_split(int64_t *seconds, uint32_t *nanoseconds,
         uint32_t seq = __atomic_load_n(&coarse_realtime.seq, __ATOMIC_ACQUIRE);
 #endif
         if (seq & 1U) continue;
-        int64_t sec = coarse_realtime.seconds;
+        int64_t sec = __atomic_load_n(&coarse_realtime.seconds, __ATOMIC_RELAXED);
         uint32_t nsec = coarse_realtime.nanoseconds;
         uint32_t gen = coarse_realtime.epoch_gen;
 #if BOAROS_MAX_CPUS == 1

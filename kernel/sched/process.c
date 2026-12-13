@@ -623,6 +623,7 @@ enum kernel_scheduler_status process_group_exec_current(void)
             task->proc_start_ticks = leader->proc_start_ticks;
             task->exit_signal = 17U;
             task->parent = leader->parent;
+            task->visible_ppid = leader->visible_ppid;
             task->previous_sibling = leader->previous_sibling;
             task->next_sibling = leader->next_sibling;
             if (task->parent) {
@@ -2825,6 +2826,11 @@ static void reparent_children(struct kernel_task *departing)
                         scheduler_task_get_locked(new_parent);
                         child_append_locked(new_parent, child);
                     }
+                    /* Publish only the final relationship. A concurrent
+                     * getppid must not see the temporary unlinked state. */
+                    kernel_pid_t number = kernel_pid_number_in(
+                        process_identity(new_parent,KERNEL_PID_TGID), process_pid_active(child));
+                    __atomic_store_n(&child->visible_ppid,number,__ATOMIC_RELEASE);
                     child->exit_signal = 17U;
                     zombie = child->state == KERNEL_THREAD_STATE_ZOMBIE &&
                              !kernel_ptrace_tracer_tid_locked(child);
@@ -3433,6 +3439,12 @@ enum kernel_task_status kernel_task_ppid(
     if (task->magic != KERNEL_THREAD_MAGIC || task->tid_owned != 1U ||
         task->tid <= 0 || task->arch.user_mode != 1U) {
         return KERNEL_TASK_STATUS_STATE;
+    }
+    if (task == arch_current_thread_get()) {
+        const struct kernel_task *leader = running_group_leader(task);
+        if (!leader) return KERNEL_TASK_STATUS_STATE;
+        *ppid = __atomic_load_n(&leader->visible_ppid, __ATOMIC_ACQUIRE);
+        return KERNEL_TASK_STATUS_OK;
     }
     KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     struct kernel_pid_registry *view = process_pid_active(task);

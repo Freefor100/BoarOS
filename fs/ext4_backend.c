@@ -3009,14 +3009,11 @@ static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
 #endif
         if (__builtin_expect(due != INT64_MIN, 1)) {
             if (__builtin_expect(ext4_file_uses_clock(lwext4_node_file(base), vfs_realtime), 1)) {
-                int64_t sec;
 #if (defined(__riscv) || defined(__loongarch__)) && BOAROS_MAX_CPUS == 1
-                if (__builtin_expect(!kernel_time_coarse_realtime_seconds_up(&sec) || sec < due, 1))
-                    return;
+                int64_t sec;
+                if (!kernel_time_coarse_realtime_seconds_up(&sec) || sec < due) return;
 #else
-                uint32_t nsec;
-                if (!kernel_time_coarse_realtime_split(&sec, &nsec, NULL) || sec < due)
-                    return;
+                if (kernel_time_coarse_realtime_second() < due) return;
 #endif
             } else if (!ext4_file_read_clock(lwext4_node_file(base),&now) ||
                 now.seconds<due) return;

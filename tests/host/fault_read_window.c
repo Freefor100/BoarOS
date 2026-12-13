@@ -1,9 +1,11 @@
 /* Demand file faults borrow the existing cache batch loader. */
 #define main cache_full_main
 #define __wrap_kernel_heap_allocate_zeroed window_base_allocate_zeroed
+#define __wrap_kernel_heap_allocate_zeroed_batch_nosleep window_base_batch_nosleep
 #include "page_cache_concurrency.c"
 #undef main
 #undef __wrap_kernel_heap_allocate_zeroed
+#undef __wrap_kernel_heap_allocate_zeroed_batch_nosleep
 #include <kernel/elf64_source.h>
 
 static _Thread_local unsigned window_allocate_actor,window_allocate_count;
@@ -16,6 +18,20 @@ static unsigned window_get_entered,window_get_resume;
 static uint64_t window_get_address;
 static _Thread_local unsigned window_fail_nosleep,window_nosleep_failures;
 static _Thread_local unsigned window_batch_allocations;
+/* Pause before the first neighbour becomes visible, whether the loader
+ * prepares its cache entries in one batch or as individual allocations. */
+static void before_window_allocation(struct kernel_heap *heap,size_t count,size_t size)
+{
+    if (!window_allocate_actor || !current_cache || heap!=current_cache->heap) return;
+    struct kernel_page_cache_concurrency_state state;
+    kernel_page_cache_get_concurrency_state(current_cache,&state);
+    if (size!=state.entry_bytes) return;
+    window_allocate_count+=count;
+    if (window_allocate_count<2) return;
+    window_allocate_actor=0;
+    __atomic_store_n(&window_allocate_entered,1,__ATOMIC_RELEASE);
+    wait_progress(&window_allocate_resume,1);
+}
 static _Thread_local struct {
     struct physical_page_allocator *pages;
     uint64_t *borrowed;
@@ -61,8 +77,6 @@ enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed_nosleep(struct kernel
     if (!status) window_borrow_after_optional();
     return status;
 }
-unsigned __real_kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *,
-    unsigned, size_t, void **);
 unsigned __wrap_kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *heap,
     unsigned count, size_t size, void **out)
 {
@@ -70,7 +84,8 @@ unsigned __wrap_kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *he
         window_nosleep_failures++;
         return 0;
     }
-    unsigned allocated = __real_kernel_heap_allocate_zeroed_batch_nosleep(heap, count, size, out);
+    before_window_allocation(heap,count,size);
+    unsigned allocated = window_base_batch_nosleep(heap, count, size, out);
     window_batch_allocations += allocated;
     if (allocated) window_borrow_after_optional();
     return allocated;
@@ -111,14 +126,7 @@ enum kernel_page_cache_status __wrap_kernel_page_cache_get_for_fault(struct kern
 enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *heap,
     size_t count,size_t size,void **out)
 {
-    if (window_allocate_actor && current_cache && heap==current_cache->heap) {
-        struct kernel_page_cache_concurrency_state state;
-        kernel_page_cache_get_concurrency_state(current_cache,&state);
-        if (count*size==state.entry_bytes && ++window_allocate_count==2) {
-            __atomic_store_n(&window_allocate_entered,1,__ATOMIC_RELEASE);
-            wait_progress(&window_allocate_resume,1);
-        }
-    }
+    before_window_allocation(heap,count,size);
     return window_base_allocate_zeroed(heap,count,size,out);
 }
 
@@ -296,10 +304,12 @@ static void window_workspace_oom(struct kernel_page_cache *cache,struct kernel_o
     /* The paused demand owns the idle workspace. This disjoint demand
      * must allocate its own control area or make scalar progress. */
     struct kernel_open_file_page_preparation prepared={0};
+    cache_test_attach(2); /* Both actors contend for CPU1's workspace. */
     fail_workspace_allocation=1;
     assert(!kernel_open_file_prepare_mapping_page(file,24,1,&prepared) && !fail_workspace_allocation);
     assert(source_reads==1 && *(unsigned char *)access_page(prepared.address)==0x30+24);
     finish_window(cache,file,&prepared);
+    cache_test_attach(0);
     __atomic_store_n(&window_allocate_resume,1,__ATOMIC_RELEASE);
     assert(!pthread_join(loader,NULL) && !owner.error);
     finish_window(cache,file,&owner.prepared);

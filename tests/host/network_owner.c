@@ -5307,16 +5307,26 @@ static void udp_caller_submit(void)
     kernel_socket_protocol_leave(&scope);
     struct kernel_socket_write_request small={.socket=sender,.payload_size=1};
     const unsigned char byte='z';
+    const struct udp4_inline_source data={.buffer=&byte};
     /* Inline datagrams must neither pass the active sender nor use the
      * initial namespace's loopback interface for another namespace. */
     sender->udp_output_active=1;
-    CHECK(udp4_try_loopback(&small,&byte)==DATAGRAM_REQUIRES_WORKER);
+    CHECK(udp4_try_loopback(&small,&data)==DATAGRAM_REQUIRES_WORKER);
     sender->udp_output_active=0;
     sender->netns_tag=1;
-    CHECK(udp4_try_loopback(&small,&byte)==DATAGRAM_REQUIRES_WORKER);
+    CHECK(udp4_try_loopback(&small,&data)==DATAGRAM_REQUIRES_WORKER);
     sender->netns_tag=0;
     CHECK(receiver->rx_bytes==5 && wakes==2);
-    CHECK(udp4_try_loopback(&small,&byte)==1 && !small.udp_output_owned);
+    /* A full receive queue cannot turn an unchecked user buffer into a
+     * successful send. The ordinary sender must resolve this user's bytes. */
+    uint32_t old_limit=receiver->rx_limit;
+    receiver->rx_limit=receiver->rx_bytes;
+    const struct udp4_inline_source user={.address=1};
+    CHECK(udp4_try_loopback(&small,&user)==DATAGRAM_REQUIRES_WORKER);
+    CHECK(!small.udp_output_owned && !sender->udp_output_active &&
+        receiver->rx_bytes==5 && wakes==2);
+    receiver->rx_limit=old_limit;
+    CHECK(udp4_try_loopback(&small,&data)==1 && !small.udp_output_owned);
     CHECK(receiver->rx_bytes==6 && wakes==3 && !receiver->packets_tail->payload &&
         receiver->packets_tail->length==1 && receiver->packets_tail->data[0]==byte);
     CHECK(kernel_wait_node_remove_sync(&readable)==KERNEL_SCHEDULER_STATUS_OK);

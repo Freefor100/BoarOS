@@ -85,6 +85,14 @@ enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_de
     }
     *owner=0;return KERNEL_OPEN_FILE_STATUS_OK;
 }
+enum kernel_open_file_status kernel_open_file_release_recycle(
+    struct kernel_open_file_description **owner,struct kernel_open_file_description **recycled)
+{
+    if (recycled) *recycled=NULL;
+    return kernel_open_file_release(owner);
+}
+int kernel_block_file_flush_writes(struct kernel_open_file_description *file)
+{ (void)file; __builtin_trap(); }
 uint32_t kernel_open_file_flags(const struct kernel_open_file_description *file){return file->open_flags;}
 struct kernel_vfs_node *kernel_open_file_node(const struct kernel_open_file_description *file)
 {(void)file;return 0;}

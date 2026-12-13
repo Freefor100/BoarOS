@@ -422,7 +422,7 @@ static uint64_t lazy_next_birth(void)
     return birth;
 }
 
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1 && !BOAROS_COST_DIAGNOSTICS
+#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv)) && BOAROS_MAX_CPUS > 1 && !BOAROS_COST_DIAGNOSTICS
 #define MM_FAULT_REUSE_GATE_METADATA 1
 #endif
 
@@ -1831,7 +1831,10 @@ static int fork_leaf_action(void *context, uint64_t address)
         return cursor->action;
     struct kernel_vma vma;
     enum kernel_vma_status status = kernel_vma_set_lookup(cursor->vmas, address, &vma);
-    if (status == KERNEL_VMA_STATUS_NOT_FOUND) return ARCH_MMU_FORK_PRIVATE;
+    if (status == KERNEL_VMA_STATUS_NOT_FOUND) {
+        cursor->start = cursor->end = 0;
+        return ARCH_MMU_FORK_PRIVATE;
+    }
     if (status != KERNEL_VMA_STATUS_OK) __builtin_trap();
     cursor->start = vma.start;
     cursor->end = vma.end;
@@ -2116,9 +2119,15 @@ static enum kernel_mm_status mm_fork_impl(
         finish_handle(destination,KERNEL_MM_EMPTY);
         return status;
     }
+#if defined(__riscv)
+    backend_status = riscv_sv39_user_space_fork_prepare_span(&destination_record->space,
+        &source_record->space, source_record->vmas ? fork_leaf_action : NULL,
+        policy.pinned_parent ? fork_copy_long_pin : NULL, &policy, &policy.end);
+#else
     backend_status = arch_mmu_user_space_fork_prepare(&destination_record->space,
         &source_record->space, source_record->vmas ? fork_leaf_action : NULL,
         policy.pinned_parent ? fork_copy_long_pin : NULL, &policy);
+#endif
     if (backend_status == ARCH_MMU_STATUS_OK) {
         int changed = 0;
         if (arch_mmu_user_space_fork_commit(&source_record->space,
@@ -2616,7 +2625,7 @@ static void finish_fault_change(struct kernel_mm_record *record,
         int translations=arch_mmu_new_translation_needs_sync();
         if (!translations && !instructions) return;
         kernel_preempt_disable();
-        if (translations) arch_mmu_sync_user_space(&record->space,0,address,size,0);
+        if (translations) arch_mmu_publish_new_entries(&record->space,address,size);
         if (instructions) arch_mmu_sync_instruction_cpus(targets);
         kernel_preempt_enable();
         return;
@@ -2641,8 +2650,8 @@ static void mm_operation_release(struct mm_operation *operation)
 #else
             if (operation->sync_targets) __builtin_trap();
             if (arch_mmu_new_translation_needs_sync())
-                arch_mmu_sync_user_space(&operation->record->space,0,operation->sync_start,
-                    operation->sync_end-operation->sync_start,0);
+                arch_mmu_publish_new_entries(&operation->record->space,operation->sync_start,
+                    operation->sync_end-operation->sync_start);
 #endif
         }
         operation->sync_start = operation->sync_end = 0;
@@ -4604,17 +4613,26 @@ static enum kernel_mm_status unmap_space_range_mode(
              * sections can cache later leaves and must be included again. */
             unsigned before = count;
             KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
+            /* Recheck after every lock reacquisition. With no per-leaf
+             * owners, the walked range (including holes) bounds the flush. */
+            bool track = record->resident_count || record->lazy_count || file_only;
             for (unsigned i = 0; i < DETACH_CHUNKS_PER_LOCK && count < capacity &&
                  scanned < scan_limit; i++, scanned++) {
                 struct kernel_mm_retirement *batch = &batches[count];
                 batch->count = batch->nonleaf = batch->compound = 0;
+                uint64_t from = cursor.phase ? cursor.address : start;
                 status = arch_mmu_user_detach_range(&record->space, start, end,
-                    &cursor, batch, unmap_resident_before_pte, &residents);
+                    &cursor, batch, track ? unmap_resident_before_pte : NULL, &residents);
                 if (status!=ARCH_MMU_STATUS_OK && status!=ARCH_MMU_STATUS_NOT_MAPPED) __builtin_trap();
                 if (batch->count) {
                     nonleaf |= batch->nonleaf;
-                    last_end = residents.last + ((uint64_t)BOAROS_PAGE_SIZE <<
-                        batch->orders[batch->count - 1]);
+                    if (track) {
+                        last_end = residents.last + ((uint64_t)BOAROS_PAGE_SIZE <<
+                            batch->orders[batch->count - 1]);
+                    } else {
+                        if (!residents.first) residents.first=from;
+                        last_end=cursor.address<end ? cursor.address : end;
+                    }
                     count++;
                 }
                 if (status == ARCH_MMU_STATUS_NOT_MAPPED) break;
@@ -7672,8 +7690,8 @@ static enum kernel_mm_status allocate_fault_page(struct mm_operation *operation,
 #endif
 }
 
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_USER_SMP
-static bool try_allocate_cow_spare(struct physical_page_allocator *allocator,
+#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv)) && BOAROS_USER_SMP
+static bool try_allocate_fault_spare(struct physical_page_allocator *allocator,
     uint64_t *address, void **pointer, enum kernel_mm_status *status)
 {
     COST_SCOPE(allocate_cost, MM_PAGE_ALLOC_TICKS);
@@ -8982,10 +9000,16 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
     window.direction = 0;
     int track_anonymous = 0;
 #endif
+#if defined(__riscv)
+    uint64_t slot_generation;
+#endif
     {
         struct kernel_mm_leaf leaf;
         KERNEL_LOCK_SCOPE(vma_guard);
         KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
+#if defined(__riscv)
+        slot_generation = record->tlb_generation;
+#endif
         status = fault_lookup_leaf(record,address,force,&leaf,&missing,
             write ? &cow_slot : NULL);
         if (status == KERNEL_MM_STATUS_OK && ((leaf.permissions & access) || (force && access == KERNEL_MM_READ))) {
@@ -9183,18 +9207,26 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
         } else {
             window.mask = 0;
 #endif
-#if defined(BOAROS_ARCH_AARCH64) && BOAROS_USER_SMP
+#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv)) && BOAROS_USER_SMP
         /* The per-CPU spare already owns base pages. A miss still takes
          * the ordinary allocator path, and a charge failure stays final. */
-        if (!(cookie && old_pointer && vma->kind == KERNEL_VMA_KIND_ANONYMOUS &&
-            try_allocate_cow_spare(allocator, &replacement, &new_pointer, &status)))
+        bool spare = cookie && old_pointer && vma->kind == KERNEL_VMA_KIND_ANONYMOUS;
+#if defined(__riscv)
+        spare |= track_anonymous && !zero_alias;
+#endif
+        if (!(spare && try_allocate_fault_spare(allocator, &replacement, &new_pointer, &status)))
 #endif
             status = allocate_fault_page(operation, &replacement, &new_pointer);
         if (status == KERNEL_MM_STATUS_OK) {
             MM_DIAGNOSTIC(prepared_count++);
             if (cookie && old_pointer) {
                 { COST_SCOPE(copy_cost, MM_COW_COPY_TICKS);
-                  memcpy(new_pointer, old_pointer, BOAROS_PAGE_SIZE); }
+#if defined(__riscv)
+                  riscv_copy_page(new_pointer, old_pointer);
+#else
+                  memcpy(new_pointer, old_pointer, BOAROS_PAGE_SIZE);
+#endif
+                }
             } else {
                 clear_page(new_pointer);
                 if (!cookie && vma->role == KERNEL_VMA_ROLE_VDSO) {
@@ -9253,6 +9285,14 @@ prepare_memory_tables:
             status = KERNEL_MM_STATUS_CONFLICT;
         else {
             enum arch_mmu_status backend;
+#if defined(__riscv)
+            /* A disjoint unmap could have removed the last populated slot
+             * of this table. It must publish a new generation before the
+             * table can be returned. A competing fill is checked in-slot. */
+            bool local_slot = continuous_gate && current_view && cow_slot &&
+                slot_generation == record->tlb_generation &&
+                vma->kind == KERNEL_VMA_KIND_ANONYMOUS && !force;
+#endif
             if (cookie) {
                 uint32_t permissions = backend_permissions_from_mm(vma->permissions);
 #if defined(BOAROS_ARCH_AARCH64)
@@ -9265,8 +9305,14 @@ prepare_memory_tables:
                         cow_slot, cookie, replacement, permissions, &batch, &cow_synchronized);
                 else
 #endif
-                /* A continuously held writer keeps the leaf table alive. */
-                if (continuous_gate && !operation->shared && !force)
+                /* The anonymous range claim and generation check also
+                 * exclude an overlapping detach while a shared gate is held.
+                 * The backend still compares the full leaf cookie. */
+                if (continuous_gate && !force && (!operation->shared
+#if defined(__riscv)
+                    || local_slot
+#endif
+                    ))
                     backend = arch_mmu_user_cow_replace_prepared_at(&record->space, address, cow_slot,
                         cookie, replacement, permissions, &batch);
                 else
@@ -9281,6 +9327,11 @@ prepare_memory_tables:
                             user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE :
                             vma->permissions),zero_alias,window.demand);
                 if (window.installed) backend = ARCH_MMU_STATUS_OK;
+#if defined(__riscv)
+                else if (local_slot && track_anonymous && !zero_alias)
+                    backend = riscv_sv39_user_install_anon_slot(&record->space, cow_slot,
+                        replacement, backend_permissions_from_mm(vma->permissions));
+#endif
                 else
 #endif
                 {
@@ -9392,7 +9443,7 @@ memory_tables_changed:
              * still contain the invalid half of this even/odd leaf pair. */
             arch_mmu_flush_space_address(&record->space,address);
 #else
-            __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
+            arch_mmu_publish_new_entries(&record->space,begin,end-begin);
 #endif
         } else
 #endif

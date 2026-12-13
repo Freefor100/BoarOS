@@ -227,6 +227,8 @@ struct kernel_task {
     uint64_t real_timer_order;
     uint64_t real_timer_interval;
     uint32_t group_members;
+    /* Leader only. The parent's group number in our active PID namespace. */
+    kernel_pid_t visible_ppid;
     struct kernel_pid *child_creator;
     uint32_t terminate_requested;
     uint32_t proc_exiting;
@@ -355,25 +357,35 @@ static inline int kernel_task_user_return_work(struct kernel_cpu *cpu, int inclu
 {
     const struct kernel_task *task = cpu->current;
     if (!task) return 1;
-    uint64_t work = (uint64_t)kernel_cpu_schedule_requested(cpu) |
+    /* The running task owns both records. Each independent flag only
+     * selects the slow path. Acquire the observed publications together
+     * before acting on any of them. AArch64 has single-instruction LDAR. */
+#if defined(__riscv) || defined(__loongarch__)
+    enum { order = __ATOMIC_RELAXED };
+#else
+    enum { order = __ATOMIC_ACQUIRE };
+#endif
+    uint64_t work = (uint64_t)__atomic_load_n(&cpu->need_resched, order) |
         (uint64_t)(task->arch.user_mode != 1U) |
-        (uintptr_t)__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) |
+        (uintptr_t)__atomic_load_n(&task->ptrace, order) |
         (uint64_t)(include_rseq ? task->rseq.pending : 0U) | task->set_tid_address |
-        (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, __ATOMIC_ACQUIRE);
+        (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, order);
 #if BOAROS_USER_SMP
     work |= task->user_service |
-        __atomic_load_n(&task->user_return_pending, __ATOMIC_ACQUIRE);
+        __atomic_load_n(&task->user_return_pending, order);
 #else
     work |= kernel_signal_has_user_return_work(task);
 #endif
 #if BOAROS_MAX_CPUS == 1
-    work |= (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, __ATOMIC_ACQUIRE) |
-        (uint64_t)__atomic_load_n(&kernel_mm_retired_sources_pending, __ATOMIC_ACQUIRE);
-    return work != 0;
+    work |= (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, order) |
+        (uint64_t)__atomic_load_n(&kernel_mm_retired_sources_pending, order);
 #else
-    return work || kernel_files_has_cleanup(&task->files) ||
-        kernel_mm_has_retired_sources(&task->mm);
+    if (!work)
+        work = kernel_files_has_cleanup_ordered(&task->files, order) ||
+               kernel_mm_has_retired_sources_ordered(&task->mm, order);
 #endif
+    if (order == __ATOMIC_RELAXED) __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return work != 0;
 }
 
 static inline int kernel_task_user_return_has_work(struct kernel_cpu *cpu)

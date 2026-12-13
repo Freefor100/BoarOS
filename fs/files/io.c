@@ -1269,14 +1269,6 @@ static enum kernel_files_status read_socket_pinned(
     if (!(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT) &&
         (kernel_open_file_flags(*description_owner) & KERNEL_FILES_O_NONBLOCK))
         socket_flags |= KERNEL_SOCKET_MSG_DONTWAIT;
-    struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0U, 0U};
-    uint64_t total = 0U;
-    if ((socket_flags & KERNEL_SOCKET_MSG_PEEK) && !socket_message) __builtin_trap();
-    struct kernel_socket_read_request read_request = {
-        .waitall = (socket_flags & KERNEL_SOCKET_MSG_WAITALL) &&
-            kernel_socket_is_tcp(socket)
-    };
-    int received = 0;
     uint64_t target = 0;
     int timeout_captured = 0;
     if (scalar && kernel_user_range_check(iov[0].base,count)) {
@@ -1307,6 +1299,14 @@ static enum kernel_files_status read_socket_pinned(
             return KERNEL_FILES_STATUS_OK;
         }
     }
+    struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0U, 0U};
+    uint64_t total = 0U;
+    if ((socket_flags & KERNEL_SOCKET_MSG_PEEK) && !socket_message) __builtin_trap();
+    struct kernel_socket_read_request read_request = {
+        .waitall = (socket_flags & KERNEL_SOCKET_MSG_WAITALL) &&
+            kernel_socket_is_tcp(socket)
+    };
+    int received = 0;
     if (read_request.waitall && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)) {
         uint64_t timeout = kernel_socket_receive_timeout(socket);
         if (timeout) {

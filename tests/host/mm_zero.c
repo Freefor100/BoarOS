@@ -64,6 +64,81 @@ static void detach(struct arch_mmu_user_space *space,uint64_t start,uint64_t end
     } while (status==ARCH_MMU_STATUS_OK);
     assert(detached==expected);
 }
+struct span_policy { uint64_t base, end; unsigned calls; };
+static int inherit_span(void *opaque,uint64_t address)
+{
+    struct span_policy *plan=opaque;
+    plan->calls++;
+    unsigned index=(address-plan->base)/BOAROS_PAGE_SIZE;
+    if (index<35) {
+        plan->end=plan->base+35*BOAROS_PAGE_SIZE;
+        return ARCH_MMU_FORK_PRIVATE;
+    }
+    if (index<39) {
+        plan->end=plan->base+39*BOAROS_PAGE_SIZE;
+        return ARCH_MMU_FORK_SKIP;
+    }
+    plan->end=plan->base+64*BOAROS_PAGE_SIZE;
+    return ARCH_MMU_FORK_SHARED;
+}
+static void dense_private_fork(void)
+{
+    struct arch_mmu_user_space space={0},child={0};
+    struct span_policy plan={.base=UINT64_C(0x400000)};
+    const uint32_t rw=ARCH_MMU_READ|ARCH_MMU_WRITE;
+    assert(!arch_mmu_user_space_init(&space,&pages,&kernel));
+    assert(!arch_mmu_user_map_zeroed_page(&space,plan.base,rw));
+    for (unsigned i=1;i<64;i++) {
+        uint64_t *slot=NULL;
+        unsigned missing;
+        struct kernel_mm_leaf leaf;
+        assert(arch_mmu_user_leaf_probe_slot(&space,plan.base+i*BOAROS_PAGE_SIZE,&leaf,
+            &missing,&slot)==ARCH_MMU_STATUS_NOT_MAPPED && !missing && slot);
+        uint64_t frame=allocate();
+        assert(!riscv_sv39_user_install_anon_slot(&space,slot,frame,rw));
+        assert(riscv_sv39_user_install_anon_slot(&space,slot,frame,rw)==ARCH_MMU_STATUS_CONFLICT);
+    }
+    /* Leave enough memory for the child's root, middle and first leaf table.
+     * Aborting at the next table must undo every previously acquired page. */
+    uint64_t next=plan.base+RISCV_SV39_PAGE_SIZE_2M;
+    assert(!arch_mmu_user_map_zeroed_page(&space,next,rw));
+    uint64_t held[1024];
+    unsigned n=0;
+    while (physical_page_available(&pages)>3) held[n++]=allocate();
+    struct arch_mmu_user_space failed={0};
+    assert(arch_mmu_user_space_fork_prepare(&failed,&space,NULL,NULL,NULL)==ARCH_MMU_STATUS_NO_MEMORY);
+    assert(failed.leaf_pages==64 && !space.cow_pages);
+    assert(!arch_mmu_user_space_destroy(&failed) && physical_page_available(&pages)==3);
+    while (n) assert(!physical_page_release(&pages,held[--n]));
+    for (unsigned i=0;i<64;i++) {
+        struct arch_mmu_mapping page;
+        uint32_t refs;
+        assert(!arch_mmu_user_lookup(&space,plan.base+i*BOAROS_PAGE_SIZE,&page));
+        assert((page.permissions&ARCH_MMU_WRITE) &&
+            !physical_page_reference_count(&pages,page.physical_address,&refs) && refs==1);
+    }
+    detach(&space,next,next+BOAROS_PAGE_SIZE,1);
+    assert(!riscv_sv39_user_space_fork_prepare_span(&child,&space,inherit_span,NULL,&plan,&plan.end));
+    assert(plan.calls==3 && child.leaf_pages==60 && child.cow_pages==35 && !space.cow_pages);
+    int changed=0;
+    assert(!riscv_sv39_user_space_fork_commit(&space,&child,NULL,&changed) && changed && space.cow_pages==35);
+    for (unsigned i=0;i<64;i++) {
+        struct arch_mmu_mapping parent,copy;
+        uint64_t address=plan.base+i*BOAROS_PAGE_SIZE;
+        assert(!arch_mmu_user_lookup(&space,address,&parent));
+        assert(!!(parent.permissions&ARCH_MMU_WRITE)==(i>=35));
+        enum arch_mmu_status found=arch_mmu_user_lookup(&child,address,&copy);
+        if (i>=35 && i<39) assert(found==ARCH_MMU_STATUS_NOT_MAPPED);
+        else assert(!found && parent.permissions==copy.permissions && parent.physical_address==copy.physical_address);
+    }
+    struct kernel_mm_retirement batch={0};
+    struct kernel_mm_detach_cursor cursor={0};
+    assert(arch_mmu_user_detach_range(&space,plan.base,plan.end,&cursor,&batch,NULL,NULL)==ARCH_MMU_STATUS_OK);
+    assert(batch.count && space.cow_pages==35-batch.count && space.leaf_pages==64-batch.count);
+    drain(&batch);
+    assert(!arch_mmu_user_space_destroy(&space) && !arch_mmu_user_space_destroy(&child));
+    puts("MM dense fork respects private, skipped and shared span boundaries and empty-slot conflicts");
+}
 static void range_detach(void)
 {
     struct arch_mmu_user_space space={0}, child={0};
@@ -241,6 +316,7 @@ int main(void)
     assert(!arch_mmu_user_space_destroy(&parent));
     assert(physical_page_available(&pages) == baseline);
 
+    dense_private_fork();
     range_detach();
     assert(physical_page_available(&pages) == baseline);
     detach_parent_replacement();

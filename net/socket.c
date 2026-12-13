@@ -1968,7 +1968,8 @@ static struct kernel_socket *unix_uncharge_amount_locked(struct kernel_socket *s
     sender->unix_memory-=charge;sender->unix_packets-=packets;
     int release=!sender->unix_packets && unix_put_locked(sender);
     if(!sender->destroying) {
-        unix_stream_ready(sender,KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLWRBAND);
+        if (kernel_wait_queue_registrations(&sender->wait))
+            unix_stream_ready(sender,KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLWRBAND);
         if (kernel_wait_queue_registrations(&sender->async_events) && unix_writable(sender))
             socket_async(sender,KERNEL_ASYNC_POLL_OUT);
     }
@@ -5543,11 +5544,18 @@ int kernel_socket_try_recv_dgram(struct kernel_socket *socket,
             return 0;
 
         uint32_t length = available < capacity ? available : capacity;
+        size_t copied = 0;
         if (length) {
             const void *src = packet->payload
                 ? (const void *)packet->payload->payload
                 : (const void *)packet->data;
-            __builtin_memcpy(copy, src, length);
+#if ARCH_UACCESS_NATIVE
+            /* UDP owns only this endpoint. UNIX peers share the state lock,
+             * so their user access belongs after unlock, including faults. */
+            if (is_udp) copied = kernel_copy_to_user_nofault(mm, user_buffer, src, length);
+#endif
+            if (copied != length)
+                __builtin_memcpy(copy, (const unsigned char *)src + copied, length - copied);
         }
         if (peer) *peer = packet->address;
         if (message_size) *message_size = available;
@@ -5599,29 +5607,15 @@ int kernel_socket_try_recv_dgram(struct kernel_socket *socket,
             kernel_heap_release(socket->heap, packet);
             receive_capacity();
         }
-        if (length) {
-            size_t copied = 0;
-#if ARCH_UACCESS_NATIVE
-            copied = kernel_copy_to_user_nofault(mm, user_buffer, copy, length);
-            if (copied != length) {
-                size_t rest = 0;
-                enum kernel_uaccess_status access = kernel_copy_to_user(mm,
-                    user_buffer + copied, copy + copied, length - copied, &rest);
-                if (access == KERNEL_UACCESS_STATUS_FAULT) {
-                    *result = -KERNEL_EFAULT;
-                    return 1;
-                }
-                if (access != KERNEL_UACCESS_STATUS_OK || copied + rest != length) __builtin_trap();
-            }
-#else
+        if (copied != length) {
+            size_t rest = 0;
             enum kernel_uaccess_status access = kernel_copy_to_user(mm,
-                user_buffer, copy, length, &copied);
+                user_buffer + copied, copy, length - copied, &rest);
             if (access == KERNEL_UACCESS_STATUS_FAULT) {
                 *result = -KERNEL_EFAULT;
                 return 1;
             }
-            if (access != KERNEL_UACCESS_STATUS_OK || copied != length) __builtin_trap();
-#endif
+            if (access != KERNEL_UACCESS_STATUS_OK || copied + rest != length) __builtin_trap();
         }
         *result = (int64_t)length;
         return 1;
@@ -7300,9 +7294,16 @@ out:
     return result;
 }
 
+#if BOAROS_USER_SMP
+struct udp4_inline_source {
+    struct kernel_mm *mm;
+    const void *buffer;
+    uint64_t address;
+};
+#endif
 #if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
 enum { DATAGRAM_REQUIRES_WORKER = INT32_MIN };
-static int udp4_try_loopback(struct kernel_socket_write_request *, const unsigned char *);
+static int udp4_try_loopback(struct kernel_socket_write_request *, const struct udp4_inline_source *);
 
 /* Small messages use inline storage, but share output ordering, endpoint
  * selection and packet metadata with the ordinary datagram path. */
@@ -7311,23 +7312,19 @@ static __attribute__((noinline)) int udp4_send_loopback_inline(
     struct kernel_mm *mm, struct kernel_uaccess_iov_cursor *cursor, const void *kernel_buffer,
     uint32_t count, const struct kernel_socket_address *destination)
 {
-    if (socket->netns_tag || !socket->udp || !network_work_queue || network_is_stopping() ||
-        (!destination && !__atomic_load_n(&socket->connected, __ATOMIC_RELAXED)) ||
-        __atomic_load_n(&socket->udp_icmp_error, __ATOMIC_RELAXED) ||
-        socket_ipv4_strict_pmtu(__atomic_load_n(&socket->ipv4_mtu_discover, __ATOMIC_RELAXED)) ||
-        udp_has_pending(socket) || count > __atomic_load_n(&socket->tx_limit, __ATOMIC_RELAXED))
+    if (!socket->udp || network_is_stopping() || udp_has_pending(socket) ||
+        (!destination && !__atomic_load_n(&socket->connected, __ATOMIC_RELAXED)))
         return DATAGRAM_REQUIRES_WORKER;
-    unsigned char data[UDP_LOOPBACK_INLINE_MAX];
-    if (kernel_buffer) __builtin_memcpy(data, kernel_buffer, count);
-    else if (kernel_copy_from_user_nofault(mm, data,
-            cursor->iov[0].base + cursor->offset, count) != count)
-        return DATAGRAM_REQUIRES_WORKER;
+    struct udp4_inline_source source = {
+        .mm = mm, .buffer = kernel_buffer,
+        .address = kernel_buffer ? 0 : cursor->iov[0].base + cursor->offset,
+    };
     request->socket = socket;
     request->destination = destination;
     request->ipv4_pktinfo = NULL;
     request->payload_size = count;
     request->protocol_payload = NULL;
-    int result = udp4_try_loopback(request, data);
+    int result = udp4_try_loopback(request, &source);
     request->socket = NULL;
     if (result >= 0 && !kernel_buffer) cursor->offset += count;
     return result;
@@ -8189,7 +8186,7 @@ static int udp4_try_resolved(struct kernel_socket_write_request *request)
 
 static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                                  struct netif *lo, uint32_t dst_raw, uint16_t dst_port,
-                                 const unsigned char *inline_data)
+                                 const struct udp4_inline_source *inline_data)
 {
     struct kernel_socket *socket = request->socket;
     struct pbuf *payload = request->protocol_payload;
@@ -8199,8 +8196,10 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
 
     struct socket_packet *prealloc = NULL;
     for (;;) {
-        struct kernel_wait_notification wake = {0};
-        struct kernel_wait_cursor async_wake = {0};
+        struct kernel_wait_notification wake;
+        struct kernel_wait_cursor async_wake;
+        wake.queue = NULL;
+        async_wake.queue = NULL;
         int need_alloc = 0;
         int delivered = 0;
         int fallback = 0;
@@ -8260,8 +8259,12 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                     if (target->destroying || target->filter) {
                         fallback = 1;
                     } else if (!has_capacity || !udp_receive_fits_locked(target, charge)) {
-                        UDP_STATS_INC(udp.memerr);
-                        delivered = 2;
+                        /* A send to a full queue still validates its input. */
+                        if (inline_data && !inline_data->buffer) fallback = 1;
+                        else {
+                            UDP_STATS_INC(udp.memerr);
+                            delivered = 2;
+                        }
                     } else {
                         struct socket_packet *packet = prealloc;
                         if (packet) {
@@ -8277,15 +8280,26 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
                         } else {
                             need_alloc = 1;
                         }
+                        if (packet && inline_data) {
+                            /* Copy only after selecting the real peer. Native fixup
+                             * cannot sleep. A fault leaves the packet unpublished. */
+                            if (inline_data->buffer)
+                                __builtin_memcpy(packet->data, inline_data->buffer, request->payload_size);
+#if ARCH_UACCESS_NATIVE
+                            else if (kernel_copy_from_user_nofault(inline_data->mm, packet->data,
+                                        inline_data->address, request->payload_size) != request->payload_size) {
+                                prealloc = packet;
+                                packet = NULL;
+                                fallback = 1;
+                            }
+#endif
+                        }
                         if (packet) {
                             *packet = (struct socket_packet){
                                 .payload = payload,
+                                .length = inline_data ? (uint32_t)request->payload_size : 0,
                                 .loopback = inline_data ? SOCKET_PACKET_LOOPBACK_INLINE : 1,
                             };
-                            if (inline_data) {
-                                packet->length = (uint32_t)request->payload_size;
-                                __builtin_memcpy(packet->data, inline_data, packet->length);
-                            }
                             address_export(target, &src_ip, sender->local_port, &packet->address);
                             packet_set_ipv4(target, packet, lo, ip_2_ip4(&dst_ip), ttl);
                             if (target->rx_bytes > UINT32_MAX - charge) __builtin_trap();
@@ -8341,7 +8355,7 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
 }
 
 
-static int udp4_try_loopback(struct kernel_socket_write_request *request, const unsigned char *inline_data)
+static int udp4_try_loopback(struct kernel_socket_write_request *request, const struct udp4_inline_source *inline_data)
 {
     if (request->socket->netns_tag || request->ipv4_pktinfo || !network_work_queue) return DATAGRAM_REQUIRES_WORKER;
     uint32_t dst_raw = 0;
