@@ -351,14 +351,14 @@ static inline uint64_t kernel_signal_has_user_return_work(const struct kernel_ta
 
 /* The trap still owns this stack and the task's resource handles. A shared
  * table or address space publishes work on its own record. */
-static inline int kernel_task_user_return_has_work(struct kernel_cpu *cpu)
+static inline int kernel_task_user_return_work(struct kernel_cpu *cpu, int include_rseq)
 {
     const struct kernel_task *task = cpu->current;
     if (!task) return 1;
     uint64_t work = (uint64_t)kernel_cpu_schedule_requested(cpu) |
         (uint64_t)(task->arch.user_mode != 1U) |
         (uintptr_t)__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) |
-        (uint64_t)task->rseq.pending | task->set_tid_address |
+        (uint64_t)(include_rseq ? task->rseq.pending : 0U) | task->set_tid_address |
         (uint64_t)__atomic_load_n(&kernel_vfs_reap_pending, __ATOMIC_ACQUIRE);
 #if BOAROS_USER_SMP
     work |= task->user_service |
@@ -375,6 +375,12 @@ static inline int kernel_task_user_return_has_work(struct kernel_cpu *cpu)
         kernel_mm_has_retired_sources(&task->mm);
 #endif
 }
+
+static inline int kernel_task_user_return_has_work(struct kernel_cpu *cpu)
+{ return kernel_task_user_return_work(cpu, 1); }
+
+static inline int kernel_task_user_return_has_other_work(struct kernel_cpu *cpu)
+{ return kernel_task_user_return_work(cpu, 0); }
 
 static inline void kernel_task_account_io_return_inline(
     struct kernel_task *task, int64_t completed, unsigned directions)

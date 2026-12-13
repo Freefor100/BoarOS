@@ -453,34 +453,45 @@ dispatch_syscall: ;
     riscv_trap_fatal(frame);
 }
 
+static __attribute__((noinline)) void riscv_user_return_slow(struct riscv_trap_frame *frame)
+{
+    /* This return frame belongs to the same task even if trace or
+     * CPU0 service temporarily moves the executing kernel stack. */
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    struct kernel_task *task = cpu->current;
+    if (__builtin_expect(task && task->rseq.pending &&
+                         !kernel_task_user_return_has_other_work(cpu), 1)) {
+        if (!kernel_rseq_resume(task, &frame->sepc) &&
+            !kernel_task_user_return_has_work(kernel_cpu_current()))
+            return;
+    }
+    if (__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE))
+        kernel_ptrace_user_return(task, frame);
+    for (;;) {
+        if (kernel_task_prepare_user_return()) {
+            riscv_signal_prepare_user_return(frame);
+#if BOAROS_USER_SMP
+            if (kernel_scheduler_user_service_active())
+                kernel_scheduler_leave_user_service();
+#endif
+        }
+        if (task->ptrace) kernel_ptrace_user_return(task, frame);
+        if (__builtin_expect(task->rseq.pending, 0) &&
+            kernel_rseq_resume(task, &frame->sepc))
+            continue;
+#if BOAROS_USER_SMP
+        if (kernel_scheduler_user_return_pending()) continue;
+#endif
+        break;
+    }
+}
+
 void riscv_trap_return_prepare(struct riscv_trap_frame *frame)
 {
     uint64_t live_status;
     if ((frame->sstatus & RISCV_SSTATUS_SPP) == 0U) {
-        if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
-            /* This return frame belongs to the same task even if trace or
-             * CPU0 service temporarily moves the executing kernel stack. */
-            struct kernel_task *task = kernel_cpu_current()->current;
-            if (__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE))
-                kernel_ptrace_user_return(task, frame);
-            for (;;) {
-                if (kernel_task_prepare_user_return()) {
-                    riscv_signal_prepare_user_return(frame);
-#if BOAROS_USER_SMP
-                    if (kernel_scheduler_user_service_active())
-                        kernel_scheduler_leave_user_service();
-#endif
-                }
-                if (task->ptrace) kernel_ptrace_user_return(task, frame);
-                if (__builtin_expect(task->rseq.pending, 0) &&
-                    kernel_rseq_resume(task, &frame->sepc))
-                    continue;
-#if BOAROS_USER_SMP
-                if (kernel_scheduler_user_return_pending()) continue;
-#endif
-                break;
-            }
-        }
+        if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0))
+            riscv_user_return_slow(frame);
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_returns++;
 #endif

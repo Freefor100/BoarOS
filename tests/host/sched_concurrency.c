@@ -1045,14 +1045,28 @@ static void fair_wake_policy(void)
     ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched);ready_remove_locked(&tasks[1]);
     cpus[0].need_resched=0;tasks[0].ready_node.fair.key=500000;
     ready_enqueue_locked(&tasks[1],0);assert(!cpus[0].need_resched);ready_remove_locked(&tasks[1]);
-    /* An empty same-weight bucket requests a timer recheck even when the
-     * virtual-runtime gap is below the immediate preemption threshold. */
+    /* An empty same-weight bucket requests only a timer update while wall time
+     * still bounds the running task below its minimum interval, and skips even
+     * that when an equal or earlier hardware timer is already armed. */
     tasks[0].scheduling.nice=0;
-    ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched);
+    cpus[0].rt_bandwidth.last_account_ns=now;
+    ready_enqueue_locked(&tasks[1],0);
+    assert(cpus[0].need_resched==KERNEL_CPU_RESCHED_TIMER && cpus[0].timer_rearm_ns==now+2*KERNEL_SCHED_WAKE_NS);
     assert(cpus[0].runqueue.ready_wait_first[-KERNEL_SCHED_NICE_MIN]==&tasks[1]);
-    ready_remove_locked(&tasks[1]);cpus[0].need_resched=0;
+    kernel_cpu_request_schedule(&cpus[0]);
+    assert(kernel_cpu_consume_timer(&cpus[0])==(KERNEL_CPU_RESCHED_TIMER|KERNEL_CPU_RESCHED_SCHEDULE));
+    assert(kernel_cpu_schedule_requested(&cpus[0])==KERNEL_CPU_RESCHED_SCHEDULE);
+    ready_remove_locked(&tasks[1]);cpus[0].need_resched=0;cpus[0].timer_rearm_ns=0;
+    cpus[0].timer_deadline=cpus[0].timer_deadline_cached=now+KERNEL_SCHED_WAKE_NS;
+    cpus[0].timer_deadline_cached_ns=now+KERNEL_SCHED_WAKE_NS;
+    ready_enqueue_locked(&tasks[1],0);assert(!cpus[0].need_resched);
+    ready_remove_locked(&tasks[1]);
+    cpus[0].timer_deadline=cpus[0].timer_deadline_cached=0;cpus[0].timer_deadline_cached_ns=0;
+    tasks[0].scheduling.fair_slice_used=KERNEL_SCHED_WAKE_NS;
+    ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched==KERNEL_CPU_RESCHED_SCHEDULE);
+    ready_remove_locked(&tasks[1]);cpus[0].need_resched=0;tasks[0].scheduling.fair_slice_used=0;
     tasks[0].scheduling.policy=KERNEL_SCHED_IDLE;tasks[1].scheduling.policy=KERNEL_SCHED_BATCH;
-    ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched);ready_remove_locked(&tasks[1]);
+    ready_enqueue_locked(&tasks[1],0);assert(cpus[0].need_resched==KERNEL_CPU_RESCHED_SCHEDULE);ready_remove_locked(&tasks[1]);
     puts("fair wake: OTHER granularity, BATCH restraint and IDLE response passed");
 }
 

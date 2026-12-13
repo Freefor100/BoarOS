@@ -30,6 +30,7 @@
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/mte.h>
 #include <arch/aarch64/smp.h>
+#include <arch/aarch64/uaccess.h>
 #elif defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/smp.h>
 #include <platform/loongarch_virt.h>
@@ -10360,6 +10361,16 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
 #endif
             riscv_try_load_user_u32((const uint32_t *)(uintptr_t)address, value))
             return KERNEL_MM_STATUS_OK;
+#elif defined(BOAROS_ARCH_AARCH64)
+        struct kernel_cpu *cpu = kernel_cpu_current();
+        if (!aarch64_mte_storage_active() &&
+            address >= BOAROS_PAGE_SIZE && address < ARCH_MMU_USER_LIMIT &&
+            cpu->active_mm_record == record &&
+#if BOAROS_MAX_CPUS > 1
+            cpu->active_mm_generation == mm_generation_read(&record->tlb_generation) &&
+#endif
+            aarch64_try_load_user_u32((const uint32_t *)(uintptr_t)address, value))
+            return KERNEL_MM_STATUS_OK;
 #elif defined(__loongarch__) && BOAROS_MAX_CPUS == 1
         uint64_t physical;
         void *page;
@@ -10389,6 +10400,41 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
         (mapping.physical_address-head)), __ATOMIC_ACQUIRE);
     return KERNEL_MM_STATUS_OK;
 }
+
+#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+int kernel_mm_try_futex_read_local(struct kernel_mm *mm, uint64_t address, uint32_t *value)
+{
+    address = kernel_user_access_address(address);
+    if (!mm || !value || (address & 3U) || mm->state != KERNEL_MM_LIVE) return 0;
+    struct kernel_mm_record *record = mm->record;
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (!record || address < BOAROS_PAGE_SIZE || address >= ARCH_MMU_USER_LIMIT ||
+        cpu->active_mm_record != record ||
+        __atomic_load_n(&record->has_secret_mappings, __ATOMIC_ACQUIRE) ||
+        pin_admission_closed(record) == 1)
+        return 0;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active()) return 0;
+#endif
+#if BOAROS_MAX_CPUS > 1
+    uint64_t generation = mm_generation_read(&record->tlb_generation);
+    if (cpu->active_mm_generation != generation) return 0;
+#endif
+#if defined(__riscv)
+    if (!riscv_try_load_user_u32((const uint32_t *)(uintptr_t)address, value)) return 0;
+#else
+    if (!aarch64_try_load_user_u32((const uint32_t *)(uintptr_t)address, value)) return 0;
+#endif
+    if (__builtin_expect(__atomic_load_n(&record->has_secret_mappings, __ATOMIC_ACQUIRE) ||
+                         pin_admission_closed(record) == 1, 0))
+        return 0;
+#if BOAROS_MAX_CPUS > 1
+    if (__builtin_expect(mm_generation_read(&record->tlb_generation) != generation, 0))
+        return 0;
+#endif
+    return 1;
+}
+#endif
 
 enum kernel_mm_status kernel_mm_try_futex_pin(struct kernel_mm *mm,uint64_t address,
     int shared,uint32_t access,const struct kernel_futex_key *key,struct kernel_mm_user_pin *pin)

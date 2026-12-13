@@ -262,6 +262,13 @@ void la_trap_return_prepare(struct arch_trap_frame *frame)
 {
     if ((frame->prmd&3)==3) {
         if (__builtin_expect(kernel_task_user_return_has_work(kernel_cpu_current()), 0)) {
+            struct kernel_cpu *cpu = kernel_cpu_current();
+            if (__builtin_expect(cpu->current && cpu->current->rseq.pending &&
+                                 !kernel_task_user_return_has_other_work(cpu), 1)) {
+                if (!kernel_rseq_resume(cpu->current, &frame->era) &&
+                    !kernel_task_user_return_has_work(kernel_cpu_current()))
+                    goto user_return_done;
+            }
             if(__atomic_load_n(&kernel_task_current()->ptrace,__ATOMIC_ACQUIRE))
                 kernel_ptrace_user_return(kernel_task_current(),frame);
             for (;;) {
@@ -283,6 +290,7 @@ void la_trap_return_prepare(struct arch_trap_frame *frame)
                 break;
             }
         }
+user_return_done:
 #if BOAROS_USER_SMP
         kernel_cpu_current()->user_returns++;
 #endif
