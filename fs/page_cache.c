@@ -4716,57 +4716,18 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
 
 #endif
 
-size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
-    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length,bool *complete)
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+/* The caller holds the inode index. Keep the page vector off the stack
+ * of the common single-page read. */
+static __attribute__((noinline)) size_t copy_resident_run_locked(
+    struct kernel_page_cache *cache, struct kernel_vfs_node *node,
+    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length, bool *complete)
 {
-#if BOAROS_MAX_CPUS > 1 && !ARCH_UACCESS_NATIVE && !defined(__loongarch__)
-    (void)backing;(void)position;(void)mm;(void)address;(void)length;(void)complete;
-    return 0;
-#else
-    if (__builtin_expect(!backing, 0)) return 0;
-    struct kernel_vfs_node *node = backing->private_data;
-    if (__builtin_expect((((uint64_t)(backing->state != VFS_FILE_STATE_LIVE) |
-                           (uint64_t)(node == NULL)) != 0U), 0))
-        return 0;
-    struct kernel_page_cache *cache = node->instance->page_cache;
+    if (kernel_file_mapping_has_mappings(node)) return 0;
     size_t start = position & BOAROS_PAGE_MASK;
-#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
-    const size_t max_len = (size_t)KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES * BOAROS_PAGE_SIZE;
-    uint64_t bad_arg = (uint64_t)(node->memory != 0) |
-                       (uint64_t)(node->hugetlb != 0) |
-                       (uint64_t)(cache == NULL) |
-                       (uint64_t)(length == 0U) |
-                       (uint64_t)(length > max_len);
-#else
-    uint64_t bad_arg = (uint64_t)(node->memory != 0) |
-                       (uint64_t)(node->hugetlb != 0) |
-                       (uint64_t)(cache == NULL) |
-                       (uint64_t)(length == 0U) |
-                       (uint64_t)(length > 4096U) |
-                       (uint64_t)(length > BOAROS_PAGE_SIZE - start) |
-                       (uint64_t)(length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK));
-#endif
-    if (__builtin_expect(bad_arg != 0U, 0)) return 0;
-    struct kernel_page_cache_record *record = cache->record;
-    if (__builtin_expect((((uint64_t)(cache->state != KERNEL_PAGE_CACHE_LIVE) |
-                           (uint64_t)(record == NULL)) != 0U), 0))
-        return 0;
-#if BOAROS_MAX_CPUS > 1
-#if defined(__loongarch__) && !ARCH_UACCESS_NATIVE
-    struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
-    void *destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
-    if (!destination) return 0;
-#endif
-    CACHE_INDEX_SCOPE(guard,node);
-    uint64_t size=kernel_vfs_node_size(node);
-    if (node->cache_index_closed || !read_cache_open(node) || position>=size) return 0;
-#if defined(__loongarch__) && ARCH_UACCESS_NATIVE
-    if (__builtin_expect(length > size - position, 0)) length = size - position;
-    enum { max_pages = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES + 1U };
+    enum { max_pages = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES / BOAROS_PAGE_SIZE + 1U };
     uint64_t first = position >> BOAROS_PAGE_SHIFT;
     unsigned npages = (unsigned)((start + length + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
-    if (__builtin_expect(kernel_file_mapping_has_mappings(node), 0))
-        return 0;
     struct kernel_page_cache_entry *entries[max_pages];
     struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, first);
     if (__builtin_expect(!entry || !read_entry_ready(entry), 0)) return 0;
@@ -4808,13 +4769,67 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     note_read_hits(cache, touched);
     COST_ADD(COPY_TO_USER, total);
     return total;
+}
+#endif
+
+size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
+    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length,bool *complete)
+{
+#if BOAROS_MAX_CPUS > 1 && !ARCH_UACCESS_NATIVE && !defined(__loongarch__)
+    (void)backing;(void)position;(void)mm;(void)address;(void)length;(void)complete;
+    return 0;
 #else
+    if (__builtin_expect(!backing, 0)) return 0;
+    struct kernel_vfs_node *node = backing->private_data;
+    if (__builtin_expect((((uint64_t)(backing->state != VFS_FILE_STATE_LIVE) |
+                           (uint64_t)(node == NULL)) != 0U), 0))
+        return 0;
+    struct kernel_page_cache *cache = node->instance->page_cache;
+    size_t start = position & BOAROS_PAGE_MASK;
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+    const size_t max_len = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES;
+    uint64_t bad_arg = (uint64_t)(node->memory != 0) |
+                       (uint64_t)(node->hugetlb != 0) |
+                       (uint64_t)(cache == NULL) |
+                       (uint64_t)(length == 0U) |
+                       (uint64_t)(length > max_len);
+#else
+    uint64_t bad_arg = (uint64_t)(node->memory != 0) |
+                       (uint64_t)(node->hugetlb != 0) |
+                       (uint64_t)(cache == NULL) |
+                       (uint64_t)(length == 0U) |
+                       (uint64_t)(length > 4096U) |
+                       (uint64_t)(length > BOAROS_PAGE_SIZE - start) |
+                       (uint64_t)(length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK));
+#endif
+    if (__builtin_expect(bad_arg != 0U, 0)) return 0;
+    struct kernel_page_cache_record *record = cache->record;
+    if (__builtin_expect((((uint64_t)(cache->state != KERNEL_PAGE_CACHE_LIVE) |
+                           (uint64_t)(record == NULL)) != 0U), 0))
+        return 0;
+#if BOAROS_MAX_CPUS > 1
+#if defined(__loongarch__) && !ARCH_UACCESS_NATIVE
+    struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
+    void *destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
+    if (!destination) return 0;
+#endif
+    CACHE_INDEX_SCOPE(guard,node);
+    uint64_t size=kernel_vfs_node_size(node);
+    if (node->cache_index_closed || !read_cache_open(node) || position>=size) return 0;
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+    if (length > BOAROS_PAGE_SIZE - start)
+        return copy_resident_run_locked(cache, node, position, mm, address,
+            length > size-position ? size-position : length, complete);
+#endif
     struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, position >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return 0;
     if (!read_entry_ready(entry)) return 0;
     if (__builtin_expect(length > size - position, 0)) length = size - position;
     size_t copied=length;
 #if ARCH_UACCESS_NATIVE
+    /* The index lock excludes the first alias attachment to this page.
+     * Mappings of unrelated pages do not affect the copy. */
+    if (__builtin_expect(__atomic_load_n(&entry->aliases, __ATOMIC_ACQUIRE) != NULL, 0)) return 0;
     {
         COST_SCOPE(copy,UACCESS_COPY_TICKS);
         copied=kernel_copy_to_user_nofault_locked(mm,address,entry->data+start,length);
@@ -4831,7 +4846,6 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     note_read_hits(cache,1);
     COST_ADD(COPY_TO_USER,copied);
     return copied;
-#endif
 #else
     uint64_t size = node->size;
     uint64_t bad_state = (uint64_t)(kernel_rwlock_busy_locked(&record->metadata.lock, 1) != 0) |

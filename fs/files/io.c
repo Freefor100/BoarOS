@@ -17,6 +17,10 @@
 #include <kernel/cpu.h>
 #include <kernel/errno.h>
 #include <kernel/event_fd.h>
+#include <kernel/file_mapping.h>
+#if defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/mte.h>
+#endif
 #include <kernel/mqueue.h>
 #include <kernel/signal_fd.h>
 #include <kernel/heap.h>
@@ -645,6 +649,26 @@ static unsigned copy_cached_pages(struct kernel_mm *mm, struct kernel_uaccess_io
 }
 #endif
 
+#if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
+/* The source and a shared writable mapping can name the same page through
+ * different virtual addresses. Compare and copy through the kernel mapping
+ * while the writable pin owns both permission and dirty accounting. */
+static __attribute__((noinline)) bool copy_mapped_read_page(struct kernel_mm *mm,
+    uint64_t address, const unsigned char *source, size_t length)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active()) return false;
+#endif
+    struct kernel_mm_user_pin pin = {0};
+    if (kernel_user_range_check(address, length) ||
+        kernel_uaccess_pin_user_page(mm, address, KERNEL_MM_WRITE, &pin)) return false;
+    memmove((unsigned char *)pin.page + (address & BOAROS_PAGE_MASK), source, length);
+    kernel_mm_unpin_user_page(&pin);
+    COST_ADD(COPY_TO_USER, length);
+    return true;
+}
+#endif
+
 /* 缓存批次只覆盖剩余需求；复制前已经结束存储锁，整个批次的成功页都有独立引用。 */
 static enum kernel_files_status disk_read(
     struct kernel_files *files, struct kernel_mm *mm,
@@ -821,7 +845,13 @@ static enum kernel_files_status disk_read(
             if (cursor->count==1) {
                 uint64_t address=cursor->iov->base+cursor->offset;
 #if ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
-                access=kernel_copy_to_user(mm,address,page+start,chunk,&copied);
+                size_t dest = address & BOAROS_PAGE_MASK;
+                if (__builtin_expect(dest > start && dest - start < chunk &&
+                        chunk <= BOAROS_PAGE_SIZE - dest && kernel_file_mapping_has_mappings(node), 0) &&
+                    copy_mapped_read_page(mm, address, page+start, chunk)) {
+                    copied = chunk;
+                    access = KERNEL_UACCESS_STATUS_OK;
+                } else access=kernel_copy_to_user(mm,address,page+start,chunk,&copied);
 #else
                 /* A single source span has no later page to reuse a retained pin. */
                 access=count==1 || last!=i ? kernel_copy_to_user(mm,address,page+start,chunk,&copied) :
@@ -885,9 +915,11 @@ static enum kernel_files_status disk_read(
     return status;
 }
 
-#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
-enum { SCALAR_CACHED_READ_MAX = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES * BOAROS_PAGE_SIZE };
+#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#define SCALAR_READ_MULTIPAGE 1
+enum { SCALAR_CACHED_READ_MAX = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES };
 #else
+#define SCALAR_READ_MULTIPAGE 0
 enum { SCALAR_CACHED_READ_MAX = BOAROS_MAX_CPUS > 1 ? 4096U : 1024U };
 #endif
 
@@ -1568,17 +1600,13 @@ enum kernel_files_status kernel_files_read(
             size_t copied = 0;
             bool complete = true;
             uint64_t read_pos = 0;
-#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if SCALAR_READ_MULTIPAGE
             KERNEL_LOCK_SCOPE(partial_position);
 #endif
             {
 #if BOAROS_MAX_CPUS > 1
                 KERNEL_RAW_SCOPE(position, &description->offset_lock.lock.metadata);
                 uint64_t lock_skip = (uint64_t)(kernel_rwlock_busy_locked(&description->offset_lock.lock, 1) != 0);
-#if defined(__loongarch__) && ARCH_UACCESS_NATIVE && BOAROS_COST_DIAGNOSTICS
-                /* Instrumented locks require the ordinary grant path before a faultable tail. */
-                lock_skip |= count > BOAROS_PAGE_SIZE - (user_buffer & BOAROS_PAGE_MASK);
-#endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
                 bool seq_hit = false;
                 if (!lock_skip && (description->read_sequential != 0U || description->readahead_cookie != 0U)) {
@@ -1604,7 +1632,7 @@ enum kernel_files_status kernel_files_read(
                     copied = kernel_page_cache_try_read_user(kernel_vfs_data_file(&description->file),
                         read_pos, mm, user_buffer, (size_t)count, &complete);
                     description->offset += copied;
-#if defined(__loongarch__) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if SCALAR_READ_MULTIPAGE
                     /* Keep the same open description's offset exclusive across a
                      * user page fault. Only the tail needs a sleeping lock. */
                     if (copied && !complete)
@@ -1633,7 +1661,7 @@ enum kernel_files_status kernel_files_read(
                 }
 #endif
             }
-#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if SCALAR_READ_MULTIPAGE
             if (__builtin_expect(copied != 0U && complete, 1)) {
 #else
             if (__builtin_expect(copied != 0U, 1)) {
@@ -1647,7 +1675,7 @@ enum kernel_files_status kernel_files_read(
                 kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
                 return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
             }
-#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if SCALAR_READ_MULTIPAGE
             if (__builtin_expect(copied != 0U, 0)) {
                 KERNEL_FILES_NOTE(files, read_chunks,
                     ((read_pos & BOAROS_PAGE_MASK) + copied + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);

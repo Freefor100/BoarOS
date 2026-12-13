@@ -38,6 +38,13 @@ for shift in ${CACHE_HOST_SHIFTS:-12 14}; do
     fi
     for block in ${CACHE_HOST_BLOCKS:-1024 4096}; do
         if [ "${1:-all}" = all ]; then
+            # Count only foreground fsync batches. Background cleanup from
+            # the pressure tests must not satisfy the first-batch handshake.
+            image="$build_dir/executor-$shift-$block.img"
+            truncate -s 32M "$image"
+            mkfs.ext4 -q -F -b "$block" "$image"
+            timeout 20s "$build_dir/concurrency-$shift" "$image" executor-range
+            e2fsck -fn "$image" > "$build_dir/fsck-executor-$shift-$block.log" 2>&1
             image="$build_dir/metadata-pressure-$shift-$block.img"
             truncate -s 32M "$image"; mkfs.ext4 -q -F -b "$block" "$image"
             timeout 20s "$build_dir/concurrency-$shift" "$image" metadata-pressure
@@ -131,8 +138,8 @@ for shift in ${CACHE_HOST_SHIFTS:-12 14}; do
         timeout 15s "$build_dir/concurrency-$shift" "$build_dir/truncate-$shift-$block.img" truncate-writeback
         e2fsck -fn "$build_dir/truncate-$shift-$block.img" > "$build_dir/fsck-truncate-$shift-$block.log" 2>&1
         if [ "${1:-all}" = truncate ]; then continue; fi
-        # The two actor groups share this disk. With 16 KiB pages their
-        # retained files and the journal exceed the free space of 32 MiB.
+        # Keep space for both actor groups' files and ext4 reservations
+        # when each test page occupies sixteen 1 KiB blocks.
         truncate -s 64M "$build_dir/image-$shift-$block.img"
         mkfs.ext4 -q -F -b "$block" "$build_dir/image-$shift-$block.img"
         timeout "${CACHE_HOST_TIMEOUT:-120}s" "$build_dir/concurrency-$shift" "$build_dir/image-$shift-$block.img"

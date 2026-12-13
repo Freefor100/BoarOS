@@ -10413,6 +10413,11 @@ int kernel_mm_try_futex_read_local(struct kernel_mm *mm, uint64_t address, uint3
         __atomic_load_n(&record->has_secret_mappings, __ATOMIC_ACQUIRE) ||
         pin_admission_closed(record) == 1)
         return 0;
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+    /* With a remote peer still running, use the ordinary bucket grant.
+     * The peer can complete a concurrent wake before the waiter parks. */
+    if (mm_active_cpus(record) & ~(1U << cpu->logical_id)) return 0;
+#endif
 #if defined(BOAROS_ARCH_AARCH64)
     if (aarch64_mte_storage_active()) return 0;
 #endif

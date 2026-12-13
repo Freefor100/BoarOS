@@ -3428,7 +3428,6 @@ static void cold_case(struct kernel_page_cache *cache, struct kernel_heap *heap,
     foreground_window_truncate(cache,&file);
     dirty_index_case(cache,&mount,&file,actors);
     demand_cases(cache, &file, actors);
-    executor_range_checks(cache,&mount,actors,actors==2);
     if(actors==4)retain_after_cache_close(cache,&file);
     assert(!kernel_vfs_close(&file));
     assert(!kernel_vfs_unmount(&mount));

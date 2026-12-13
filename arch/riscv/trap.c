@@ -178,7 +178,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
 #if !BOAROS_COST_DIAGNOSTICS
         uint64_t number = frame->a7;
         uint32_t option = (uint32_t)frame->a0;
-        int fast_meta = (number == LINUX_SYSCALL_GETPID) |
+        int fast_meta = (number - LINUX_SYSCALL_GETPID <= LINUX_SYSCALL_GETPPID - LINUX_SYSCALL_GETPID) |
             ((number == LINUX_SYSCALL_PRCTL) &
              (option - LINUX_PR_SET_TIMERSLACK <= LINUX_PR_GET_TIMERSLACK - LINUX_PR_SET_TIMERSLACK));
         if (__builtin_expect(fast_meta != 0, 0) && !tracer &&
@@ -193,6 +193,12 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
                 return;
             }
             if (__builtin_expect(kernel_bpf_trace_active(),0)) goto dispatch_syscall;
+            if (number == LINUX_SYSCALL_GETPPID) {
+                kernel_pid_t parent;
+                if (kernel_task_ppid(caller, &parent) != KERNEL_TASK_STATUS_OK) riscv_trap_fatal(frame);
+                riscv_return_scalar_syscall(caller,frame,number,parent);
+                return;
+            }
             int64_t value=0;
             if (option == LINUX_PR_SET_TIMERSLACK)
                 kernel_task_timerslack_set(caller,frame->a1);
