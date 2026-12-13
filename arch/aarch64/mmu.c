@@ -1002,8 +1002,10 @@ enum arch_mmu_status arch_mmu_user_map_owned_page(struct arch_mmu_user_space *sp
     }
     if (!status) {
         KERNEL_IRQ_SCOPE(irq);
-        if (arch_mmu_current_context() == user_space_context(space))
-            arch_mmu_sync_user_space(space, 0, address, BOAROS_PAGE_SIZE, permissions & ARCH_MMU_EXECUTE);
+        if (arch_mmu_current_context() == user_space_context(space)) {
+            arch_mmu_publish_new_entries(space, address, BOAROS_PAGE_SIZE);
+            if (permissions & ARCH_MMU_EXECUTE) arch_mmu_sync_instruction_cpus(0);
+        }
     }
 
 release:

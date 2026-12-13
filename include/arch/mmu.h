@@ -129,6 +129,12 @@ static inline void arch_mmu_sync_user_space(const struct arch_mmu_user_space *sp
     arch_mmu_sync_user(targets, address, size, instructions);
 }
 
+static inline void arch_mmu_publish_new_entries(const struct arch_mmu_user_space *space,
+    uint64_t address, uint64_t size)
+{
+    arch_mmu_sync_user_space(space, 0, address, size, 0);
+}
+
 static inline void arch_mmu_flush_space_address(const struct arch_mmu_user_space *space, uint64_t address)
 {
     (void)space;

@@ -1519,8 +1519,9 @@ enum riscv_sv39_status riscv_sv39_user_leaf_probe_slot(const struct riscv_sv39_u
             *missing_tables=order==18 ? 3 : order==9 ? 2 : 0;
         else if (status==RISCV_SV39_STATUS_OK) *missing_tables=0;
     }
+    if (base_slot && (status == RISCV_SV39_STATUS_OK || status == RISCV_SV39_STATUS_NOT_MAPPED)
+            && !order) *base_slot = slot;
     if (status) return status;
-    if (base_slot && !order) *base_slot = slot;
     uint64_t entry=*slot, size=(uint64_t)BOAROS_PAGE_SIZE<<order;
     *out=(struct kernel_mm_leaf){.virtual_address=v&~(size-1),
         .physical_address=entry_address(entry),.cookie=entry,.order=order,
@@ -1678,6 +1679,22 @@ static int runtime_table_empty(const uint64_t *entries)
     return next_table_entry(entries, 0, limit) == limit;
 }
 
+/* Every slot in an ordinary dense run has the same permission and software
+ * bits. Validate these once, including reserved high bits, while collecting
+ * the individual physical owners. A mismatch leaves all slots untouched. */
+static inline int dense_base_pages(const uint64_t *slots, uint64_t *pages, unsigned count)
+{
+    uint64_t first = slots[0];
+    if (!valid_user_leaf_entry(first)) return 0;
+    uint64_t different = 0;
+    for (unsigned i = 0; i < count; i++) {
+        uint64_t entry = slots[i];
+        different |= first ^ entry;
+        pages[i] = entry_address(entry);
+    }
+    return !(different & (~RISCV_SV39_PTE_ALLOWED_MASK | RISCV_SV39_PTE_FLAGS_MASK));
+}
+
 static enum riscv_sv39_status validate_leaf_boundaries(struct riscv_sv39_user_space *s,
     uint64_t start, uint64_t end)
 {
@@ -1774,6 +1791,28 @@ enum riscv_sv39_status riscv_sv39_user_detach_range(
              * the virtual cursor survives a return to the MM caller. */
             uint64_t limit = (address & ~(leaf_span - 1)) + leaf_span;
             if (limit > end) limit = end;
+#if !BOAROS_LOCK_DEBUG
+            /* The run cannot reach a table boundary. No slot is needed for
+             * a retired table, and no resident callback can observe a prefix. */
+            enum { RUN = KERNEL_MM_RETIRE_CAPACITY };
+            if (!before_detach && !cursor->file_only && !visits && !batch->count &&
+                (unsigned)RUN <= MAX_DETACH_VISITS && limit-address > RUN * BOAROS_PAGE_SIZE &&
+                dense_base_pages(leaves+l,batch->pages,RUN)) {
+                int cow = !!(leaves[l] & RISCV_SV39_PTE_COW);
+                if (s->leaf_pages<RUN || (cow && s->cow_pages<RUN) || s->table_pages<3)
+                    return RISCV_SV39_STATUS_STATE;
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                for (unsigned i=0; i<RUN; i++) {
+                    __atomic_store_n(&leaves[l+i],0,__ATOMIC_RELAXED);
+                    batch->orders[i]=0;
+                }
+                s->leaf_pages-=RUN;
+                if (cow) s->cow_pages-=RUN;
+                batch->count=RUN;
+                cursor->address=address+RUN*BOAROS_PAGE_SIZE;
+                return RISCV_SV39_STATUS_OK;
+            }
+#endif
             /* An empty slot only costs a load. Keep a separate bound so
              * sparse ranges do not restart the same table walk every 16
              * slots while the number of actual removals stays bounded. */
@@ -1781,8 +1820,8 @@ enum riscv_sv39_status riscv_sv39_user_detach_range(
                 uint64_t old=leaves[l];
                 if (old && (!cursor->file_only || user_entry_file_backed(old))) {
                     visits++;
-                    int present=valid_user_leaf_entry(old), protected=valid_protected_entry(old);
-                    int cow=present_cow_entry(old)||protected_cow_entry(old);
+                    int present=valid_user_leaf_entry(old), protected=!present && valid_protected_entry(old);
+                    int cow=!!(old & RISCV_SV39_PTE_COW);
                     if ((!present && !protected) || (present && !s->leaf_pages) ||
                         (protected && !s->protected_pages) || (cow && !s->cow_pages) || s->table_pages<3)
                         return RISCV_SV39_STATUS_STATE;
@@ -2027,6 +2066,18 @@ enum riscv_sv39_status riscv_sv39_user_map_prepared_page(struct riscv_sv39_user_
     uint64_t address, uint64_t physical, uint32_t permissions, int flags,
     struct kernel_mm_leaf_preparation *prepared)
 { return riscv_sv39_user_map_prepared_order(s,address,physical,permissions,flags,0,prepared); }
+
+enum riscv_sv39_status riscv_sv39_user_install_anon_slot(struct riscv_sv39_user_space *space,
+    uint64_t *slot, uint64_t physical, uint32_t permissions)
+{
+    if (*slot) return RISCV_SV39_STATUS_CONFLICT;
+    if (!valid_user_permissions(permissions) || (physical & BOAROS_PAGE_MASK) ||
+        space->leaf_pages == UINT32_MAX) return RISCV_SV39_STATUS_STATE;
+    __atomic_store_n(slot,user_leaf_entry(physical, permissions),__ATOMIC_RELEASE);
+    space->leaf_pages++;
+    resident_peak(space);
+    return RISCV_SV39_STATUS_OK;
+}
 enum riscv_sv39_status riscv_sv39_user_move_leaf(struct riscv_sv39_user_space *s,
     uint64_t from, uint64_t to, uint32_t order)
 {
@@ -3024,16 +3075,38 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
     struct riscv_sv39_user_space *child, const uint64_t *parent_entries,
     uint64_t base, int (*policy)(void *, uint64_t),
     enum riscv_sv39_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
-    void *context)
+    void *context, const uint64_t *policy_end)
 {
     const unsigned batch = PHYSICAL_PAGE_REFERENCE_BATCH_MAX;
     const unsigned limit = RISCV_SV39_INDEX_MASK + 1U;
     uint64_t *child_entries = NULL;
+    uint64_t until = policy ? 0 : UINT64_MAX;
+    int action = RISCV_SV39_FORK_PRIVATE;
     for (unsigned index = 0; index < limit;) {
         uint64_t refs[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
         uint64_t entries[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
         uint16_t slots[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
         unsigned count = 0, protected = 0, cow = 0;
+        /* The first batch installs the destination table. Subsequent
+         * dense private runs already have a checked policy and table. */
+        uint64_t start = base | ((uint64_t)index << BOAROS_PAGE_SHIFT);
+        if (child_entries && !copy_pinned && action == RISCV_SV39_FORK_PRIVATE &&
+            limit-index >= batch && start + batch*BOAROS_PAGE_SIZE <= until &&
+            dense_base_pages(parent_entries+index,refs,batch)) {
+            if (child->cow_pages > UINT32_MAX-batch) return RISCV_SV39_STATUS_STATE;
+            uint64_t first;
+            if (fork_leaf_entry(parent_entries[index],action,&first))
+                return RISCV_SV39_STATUS_STATE;
+            uint64_t flags = first & RISCV_SV39_PTE_FLAGS_MASK;
+            physical_page_acquire_batch(child->allocator,refs,batch);
+            for (unsigned i=0; i<batch; ++i)
+                child_entries[index+i]=((refs[i] >> BOAROS_PAGE_SHIFT) << 10U) | flags;
+            child->leaf_pages+=batch;
+            child->cow_pages+=batch;
+            resident_peak(child);
+            index+=batch;
+            continue;
+        }
         while (index < limit && count < batch) {
             unsigned slot = index++;
             uint64_t old = parent_entries[slot];
@@ -3045,7 +3118,10 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
             if (!present && !valid_protected_entry(old))
                 return RISCV_SV39_STATUS_STATE;
             uint64_t address = base | ((uint64_t)slot << BOAROS_PAGE_SHIFT);
-            int action = policy ? policy(context, address) : RISCV_SV39_FORK_PRIVATE;
+            if (address >= until) {
+                action = policy(context, address);
+                if (policy_end) until = *policy_end;
+            }
             if (action == RISCV_SV39_FORK_SKIP) continue;
             enum riscv_sv39_status status = fork_leaf_entry(old, action, &entries[count]);
             if (status) return status;
@@ -3084,12 +3160,12 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
     return RISCV_SV39_STATUS_OK;
 }
 
-enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
+enum riscv_sv39_status riscv_sv39_user_space_fork_prepare_span(
     struct riscv_sv39_user_space *destination,
     struct riscv_sv39_user_space *source,
     int (*fork_leaf)(void *context, uint64_t virtual_address),
     enum riscv_sv39_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
-    void *context)
+    void *context, const uint64_t *policy_end)
 {
     uint64_t *root;
     uint64_t *level1;
@@ -3145,11 +3221,20 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
                 return status;
             }
             uint64_t base = ((uint64_t)root_index << 30) | ((uint64_t)level1_index << 21);
-            status = share_leaf_table(destination, level0, base, fork_leaf, copy_pinned, context);
+            status = share_leaf_table(destination, level0, base, fork_leaf, copy_pinned, context, policy_end);
             if (status) return status;
         }
     }
     return RISCV_SV39_STATUS_OK;
+}
+
+enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
+    struct riscv_sv39_user_space *destination, struct riscv_sv39_user_space *source,
+    int (*policy)(void *, uint64_t),
+    enum riscv_sv39_status (*copy_pinned)(void *,uint64_t,uint64_t,uint64_t),
+    void *context)
+{
+    return riscv_sv39_user_space_fork_prepare_span(destination,source,policy,copy_pinned,context,NULL);
 }
 
 /* Prepare rejects COW on shared leaves. The child COW bit therefore records
@@ -3167,6 +3252,22 @@ static enum riscv_sv39_status fork_commit_leaf_table(struct riscv_sv39_user_spac
         if (index == ENTRIES) break;
         unsigned first = index & ~(WINDOW - 1U);
         unsigned pending = 0, count = 0;
+        if (index == first) {
+            /* The common private window needs every slot replaced. Validate
+             * frame identity and both COW masks in one pass before locking. */
+            uint64_t mismatch = 0;
+#pragma GCC unroll 4
+            for (unsigned i=0;i<WINDOW;i++) {
+                uint64_t old = parent_entries[first+i], inherited = child_entries[first+i];
+                mismatch |= ((old ^ inherited) & ~RISCV_SV39_PTE_FLAGS_MASK) |
+                    ((old | ~inherited) & RISCV_SV39_PTE_COW);
+            }
+            if (!mismatch) {
+                count = WINDOW;
+                pending = (1U<<WINDOW)-1U;
+                index += WINDOW;
+            }
+        }
         for (; index < first + WINDOW; index++) {
             uint64_t inherited = child_entries[index];
             if (!(inherited & RISCV_SV39_PTE_COW)) continue;
@@ -3186,9 +3287,15 @@ static enum riscv_sv39_status fork_commit_leaf_table(struct riscv_sv39_user_spac
          * Keep each full-width PTE store atomic and order the batch once
          * before the existing parent TLB synchronization. */
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        for (unsigned slot = first; pending; pending >>= 1, slot++) {
-            if (!(pending & 1U)) continue;
-            __atomic_store_n(&parent_entries[slot], child_entries[slot], __ATOMIC_RELAXED);
+        if (count == WINDOW) {
+#pragma GCC unroll 4
+            for (unsigned slot=first;slot<first+WINDOW;slot++)
+                __atomic_store_n(&parent_entries[slot],child_entries[slot],__ATOMIC_RELAXED);
+        } else {
+            for (unsigned slot = first; pending; pending >>= 1, slot++) {
+                if (!(pending & 1U)) continue;
+                __atomic_store_n(&parent_entries[slot], child_entries[slot], __ATOMIC_RELAXED);
+            }
         }
         parent->cow_pages += count;
         *changed = 1;
