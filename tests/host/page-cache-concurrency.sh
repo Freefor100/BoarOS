@@ -131,7 +131,9 @@ for shift in ${CACHE_HOST_SHIFTS:-12 14}; do
         timeout 15s "$build_dir/concurrency-$shift" "$build_dir/truncate-$shift-$block.img" truncate-writeback
         e2fsck -fn "$build_dir/truncate-$shift-$block.img" > "$build_dir/fsck-truncate-$shift-$block.log" 2>&1
         if [ "${1:-all}" = truncate ]; then continue; fi
-        truncate -s 32M "$build_dir/image-$shift-$block.img"
+        # The two actor groups share this disk. With 16 KiB pages their
+        # retained files and the journal exceed the free space of 32 MiB.
+        truncate -s 64M "$build_dir/image-$shift-$block.img"
         mkfs.ext4 -q -F -b "$block" "$build_dir/image-$shift-$block.img"
         timeout "${CACHE_HOST_TIMEOUT:-120}s" "$build_dir/concurrency-$shift" "$build_dir/image-$shift-$block.img"
         e2fsck -fn "$build_dir/image-$shift-$block.img" > "$build_dir/fsck-$shift-$block.log" 2>&1
