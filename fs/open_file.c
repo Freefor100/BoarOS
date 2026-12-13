@@ -117,7 +117,7 @@ enum kernel_page_cache_fault_window kernel_open_file_read_narrow_window(
         __atomic_load_n(&file->read_end,__ATOMIC_RELAXED)!=offset ||
         !kernel_open_file_speculative_read_allowed(file))
         return KERNEL_PAGE_CACHE_FAULT_SINGLE;
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP
     if (state&READ_POSITIONED_DEMAND)
         return positioned ? KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND : KERNEL_PAGE_CACHE_FAULT_SINGLE;
 #else
@@ -339,7 +339,12 @@ void kernel_open_file_read_begin(struct kernel_open_file_description *file, uint
     }
     if (cancel) kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),cancel);
 }
-#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1
+#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP
+unsigned kernel_open_file_read_demand_pages(const struct kernel_open_file_description *file)
+{
+    return __atomic_load_n(&file->readahead_pages, __ATOMIC_RELAXED);
+}
+
 static void read_progress(struct kernel_open_file_description *file,
     uint64_t offset, size_t count, int cache_miss, bool positioned)
 #else
@@ -358,6 +363,49 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     const bool wide=count>=demand_window && !(policy&KERNEL_READ_NOREUSE);
     if (count>=demand_window && !wide) {reset_read_prediction(file);return;}
     if (offset>UINT64_MAX-count) __builtin_trap();
+#if BOAROS_USER_SMP
+    if (positioned && count>=1024U && count<=BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK) &&
+        !(policy&KERNEL_READ_NOREUSE)) {
+        uint64_t cancel=0;
+        bool own=false;
+        const unsigned limit =
+#if defined(__loongarch__)
+            KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES;
+#else
+            KERNEL_PAGE_CACHE_STREAM_PAGES;
+#endif
+        {
+            KERNEL_RAW_SCOPE(prediction,&file->offset_lock.lock.metadata);
+            if (file->read_advice!=policy) return;
+            unsigned state=file->read_sequential;
+            uint64_t last_end=__atomic_load_n(&file->read_end,__ATOMIC_RELAXED);
+            bool follows=!(state&(READ_FORWARD_SEEK|READ_WIDE)) && last_end==offset;
+            if ((state&READ_POSITIONED_DEMAND) && follows) {
+                if (cache_miss) {
+                    unsigned pages=file->readahead_pages;
+                    pages=pages ? pages*4U : 16U;
+                    if (pages>limit) pages=limit;
+                    __atomic_store_n(&file->readahead_pages,pages,__ATOMIC_RELAXED);
+                }
+                __atomic_store_n(&file->read_end,offset+count,__ATOMIC_RELAXED);
+                own=true;
+            } else if ((cache_miss && !offset) || (state && follows)) {
+                /* Caller owns the cold misses of a sequential positioned stream
+                 * directly, avoiding background readahead worker contention. */
+                cancel=file->readahead_cookie;
+                file->readahead_cookie=0;
+                __atomic_store_n(&file->readahead_end,0,__ATOMIC_RELAXED);
+                __atomic_store_n(&file->readahead_pages,16U,__ATOMIC_RELAXED);
+                __atomic_store_n(&file->read_end,offset+count,__ATOMIC_RELAXED);
+                __atomic_store_n(&file->read_sequential,READ_TRACKED|READ_POSITIONED_DEMAND|
+                    READ_NARROW_STREAM,__ATOMIC_RELAXED);
+                own=true;
+            }
+        }
+        if (cancel) kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),cancel);
+        if (own) return;
+    }
+#endif
 #if BOAROS_MAX_CPUS == 1
     if (positioned && count>512U && count<=BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK) &&
         !(policy&KERNEL_READ_NOREUSE) &&
@@ -527,7 +575,7 @@ void kernel_open_file_read_progress(struct kernel_open_file_description *file,
             kernel_page_cache_cancel_readahead(cache,published.cookie);
     }
 }
-#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1
+#if defined(__loongarch__) || BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP
 void kernel_open_file_read_progress(struct kernel_open_file_description *file,
     uint64_t offset, size_t count, int cache_miss)
 {

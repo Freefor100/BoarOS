@@ -48,7 +48,7 @@
 #define VIRTIO_BLOCK_INDIRECT_BYTES (512U * 1024U)
 #if defined(__loongarch__) && BOAROS_USER_SMP
 #define VIRTIO_BLOCK_INDIRECT_READ_BYTES (2U * 1024U * 1024U)
-#elif defined(__loongarch__) || (defined(__riscv) && BOAROS_USER_SMP)
+#elif defined(__loongarch__) || BOAROS_USER_SMP
 #define VIRTIO_BLOCK_INDIRECT_READ_BYTES (1024U * 1024U)
 #else
 #define VIRTIO_BLOCK_INDIRECT_READ_BYTES VIRTIO_BLOCK_INDIRECT_BYTES
@@ -2385,18 +2385,21 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
 }
 
 static unsigned single_read_request(struct virtio_block_device *device,
-    const struct block_read_span *spans, size_t count, struct virtio_descriptor *segments)
+    const struct block_read_span *spans, size_t count, struct virtio_descriptor *segments,
+    bool allow_wide)
 {
     if (!count || spans[0].offset % VIRTIO_BLOCK_SECTOR_SIZE) return 0;
     uint64_t offset = spans[0].offset;
     uint32_t total = 0;
     unsigned used = 0, limit=device->max_segments;
     uint32_t maximum = VIRTIO_BLOCK_TRANSFER_BYTES;
-#if defined(__loongarch__) && BOAROS_USER_SMP
+#if BOAROS_USER_SMP
     /* Known contiguous reads use one completion even for a streaming
      * window. Keep the negotiated descriptor limits and batch fallback. */
-    if (device->max_indirect_segments)
+    if (allow_wide && device->max_indirect_segments)
         maximum = VIRTIO_BLOCK_INDIRECT_READ_BYTES;
+#else
+    (void)allow_wide;
 #endif
     if (limit>VIRTIO_BLOCK_INLINE_READ_SPANS) limit=VIRTIO_BLOCK_INLINE_READ_SPANS;
     for (size_t i = 0; i < count; i++) {
@@ -2416,7 +2419,8 @@ static enum kernel_block_status virtio_block_read_batch(void *context,
 {
     struct virtio_block_device *device = current_queue(context);
     struct virtio_descriptor segments[VIRTIO_BLOCK_INLINE_READ_SPANS];
-    unsigned used = device->dma_buffers.memory ? 0 : single_read_request(device, spans, count, segments);
+    unsigned used = device->dma_buffers.memory ? 0 :
+        single_read_request(device, spans, count, segments, !completion || count == 1);
     /* Adjacent disk spans that fit one request complete together. Their
      * original boundaries still determine how much each caller receives. */
     if (used) {

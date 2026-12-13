@@ -45,7 +45,7 @@
 #define KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES \
     ((BOAROS_USER_SMP ? 2U : 1U) * 1024U * 1024U / BOAROS_PAGE_SIZE)
 #define BOAROS_PAGE_CACHE_WIDE_READ 1
-#elif defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS == 1
+#elif BOAROS_USER_SMP || (defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS == 1)
 #define KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES KERNEL_PAGE_CACHE_STREAM_PAGES
 #define BOAROS_PAGE_CACHE_WIDE_READ 1
 #else
@@ -258,6 +258,9 @@ bool kernel_page_cache_try_read_exact(const struct kernel_vfs_file *, uint64_t p
 enum kernel_page_cache_status kernel_page_cache_get_forward_page(
     struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t,
     struct kernel_page_cache_read_page *, enum kernel_page_cache_fault_window);
+enum kernel_page_cache_status kernel_page_cache_get_demand_page(
+    struct kernel_page_cache *, const struct kernel_vfs_file *, uint64_t,
+    struct kernel_page_cache_read_page *, unsigned pages);
 #endif
 void kernel_page_cache_put_batch(
     struct kernel_page_cache *cache,
