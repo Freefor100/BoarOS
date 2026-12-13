@@ -95,6 +95,22 @@ enum virtio_status virtio_split_stage_direct64(struct virtio_split_queue *q,stru
 #endif
     return stage_claim(q,t,head,token,min_length,max_length,mask,0);
 }
+enum virtio_status virtio_split_stage_single(struct virtio_split_queue *q,struct virtio_transport *t,
+    uint16_t head,void *token,uint32_t min_length,uint32_t max_length)
+{
+    enum virtio_status status=stage_check(q,t,head,token,min_length,max_length);
+    if(status!=VIRTIO_OK)return status;
+    uint64_t mask=head<64U ? (UINT64_C(1)<<head) : 0U;
+    uint64_t mask_high=head>=64U ? (UINT64_C(1)<<(head-64U)) : 0U;
+#if BOAROS_LOCK_DEBUG
+    uint64_t actual,high;
+    status=descriptor_mask(q,t,head,&actual,&high);
+    if(status!=VIRTIO_OK)return status;
+    if(actual!=mask || high!=mask_high || (q->descriptors[head].flags&VIRTIO_DESC_INDIRECT))
+        return VIRTIO_STATE;
+#endif
+    return stage_claim(q,t,head,token,min_length,max_length,mask,mask_high);
+}
 static void publish_available(struct virtio_split_queue *q)
 {
     /* Publish all initialized descriptors and ring entries before the

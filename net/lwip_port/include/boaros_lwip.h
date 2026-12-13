@@ -126,7 +126,12 @@ void boaros_lwip_ipv4_path_changed(void);
 #if BOAROS_USER_SMP
 #include <kernel/raw_lock.h>
 extern struct kernel_raw_rwlock boaros_lwip_udp_index_lock;
-#define BOAROS_LWIP_UDP_INDEX_WRITE(name) KERNEL_RAW_WRITE_SCOPE(name, &boaros_lwip_udp_index_lock)
+extern uint64_t boaros_lwip_udp_index_generation;
+static inline uint64_t boaros_lwip_udp_index_gen(void)
+{ return __atomic_load_n(&boaros_lwip_udp_index_generation, __ATOMIC_ACQUIRE); }
+#define BOAROS_LWIP_UDP_INDEX_WRITE(name) \
+    KERNEL_RAW_WRITE_SCOPE(name, &boaros_lwip_udp_index_lock); \
+    __atomic_add_fetch(&boaros_lwip_udp_index_generation, 1U, __ATOMIC_RELEASE)
 #define BOAROS_LWIP_UDP_INDEX_READ(name) KERNEL_RAW_READ_SCOPE(name, &boaros_lwip_udp_index_lock)
 void boaros_lwip_ip_lock_shared(struct kernel_lock_guard *);
 int boaros_lwip_ip_try_lock(struct kernel_lock_guard *);

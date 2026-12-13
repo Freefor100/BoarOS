@@ -10,9 +10,9 @@ struct pbuf;
 #define KERNEL_NETWORK_RECEIVE_BATCH 32U
 int kernel_network_send_frame(struct netif *, const void *, uint16_t size);
 int kernel_network_virtio_rx_owned(const struct pbuf *);
-#if BOAROS_USER_SMP
 /* The caller just removed the exclusive buffer from its visible queue. */
 void kernel_network_virtio_rx_release_owned(struct pbuf *);
+#if BOAROS_USER_SMP
 int kernel_network_virtio_rx_release_owned_quiet(struct pbuf *);
 #endif
 /* Device/transport are borrowed from platform; stop joins worker and returns

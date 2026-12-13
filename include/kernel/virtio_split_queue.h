@@ -56,6 +56,9 @@ enum virtio_status virtio_split_stage(struct virtio_split_queue *,struct virtio_
  * queue lock. Lock diagnostics also compare the mask against the wire chain. */
 enum virtio_status virtio_split_stage_direct64(struct virtio_split_queue *,struct virtio_transport *,
     uint16_t,void *,uint32_t,uint32_t,uint64_t);
+/* Single direct (non-chained, non-indirect) descriptor for queues up to 128 entries. */
+enum virtio_status virtio_split_stage_single(struct virtio_split_queue *,struct virtio_transport *,
+    uint16_t,void *,uint32_t,uint32_t);
 enum virtio_status virtio_split_notify(struct virtio_split_queue *,struct virtio_transport *,uint16_t);
 /* The observer reads the newly published prefix under the caller's queue
  * guard. It runs before the optional device notification. */

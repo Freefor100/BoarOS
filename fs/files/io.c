@@ -1246,6 +1246,21 @@ static enum kernel_files_status read_socket_pinned(
         *linux_result = 0;
         return KERNEL_FILES_STATUS_OK;
     }
+    if (iov_count == 1U && iov[0].length >= count && !discard &&
+        !(socket_flags & KERNEL_SOCKET_MSG_PEEK) && !socket_message) {
+        uint32_t capacity = count > (uint64_t)__INT_MAX__ ? (uint32_t)__INT_MAX__ : (uint32_t)count;
+        int64_t fast_result = 0;
+        if (kernel_socket_try_recv_dgram(socket, mm, iov[0].base, capacity,
+                socket_flags, peer, message_size, &fast_result)) {
+            *linux_result = fast_result;
+            if (fast_result < 0) KERNEL_FILES_NOTE(files, read_failures, 1);
+            else {
+                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, bytes_read, (uint64_t)fast_result);
+            }
+            return KERNEL_FILES_STATUS_OK;
+        }
+    }
     if (read_request.waitall && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)) {
         uint64_t timeout = kernel_socket_receive_timeout(socket);
         if (timeout) {
@@ -1508,6 +1523,34 @@ enum kernel_files_status kernel_files_read(
         if (!status && *linux_result > 0 && description->file.private_data)
             kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
         return scalar_data_done(files,&description,status,borrowed);
+    }
+    if (description->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+        uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        uint32_t socket_flags = (open_flags & KERNEL_FILES_O_NONBLOCK) ? KERNEL_SOCKET_MSG_DONTWAIT : 0U;
+        if (kernel_user_range_check(user_buffer, count)) {
+            *linux_result = -KERNEL_EFAULT;
+            KERNEL_FILES_NOTE(files, read_failures, 1);
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        if (count == 0U) {
+            *linux_result = 0;
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        uint32_t capacity = count > (uint64_t)__INT_MAX__ ? (uint32_t)__INT_MAX__ : (uint32_t)count;
+        int64_t fast_result = 0;
+        if (kernel_socket_try_recv_dgram(description->socket, mm, user_buffer, capacity,
+                socket_flags, NULL, NULL, &fast_result)) {
+            *linux_result = fast_result;
+            if (fast_result < 0) KERNEL_FILES_NOTE(files, read_failures, 1);
+            else {
+                KERNEL_FILES_NOTE(files, read_chunks, 1);
+                KERNEL_FILES_NOTE(files, bytes_read, (uint64_t)fast_result);
+            }
+            return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
+        }
+        status = read_socket_pinned(files, mm, &description, description->socket, &iov, 1U, count,
+            0, linux_result, socket_flags, NULL, NULL, NULL);
+        return scalar_data_done(files, &description, status, borrowed);
     }
 #if BOAROS_MAX_CPUS == 1 || ARCH_UACCESS_NATIVE || defined(__loongarch__)
     uint64_t fast_skip = (uint64_t)(count - 1U >= SCALAR_CACHED_READ_MAX) |
@@ -2975,6 +3018,23 @@ enum kernel_files_status kernel_files_write(
         }
         if (!status) account_write(files,*linux_result);
         return scalar_data_done(files,&description,status,borrowed);
+    }
+    if (description->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+        uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        if ((open_flags & 3U) != 2U) {
+            *linux_result = -KERNEL_EBADF;
+        } else if (kernel_user_range_check(user_buffer, (size_t)count) != KERNEL_UACCESS_STATUS_OK ||
+                   scalar_empty_range_fault(user_buffer, count)) {
+            *linux_result = -KERNEL_EFAULT;
+        } else {
+            if (count > KERNEL_FILES_MAX_RW_COUNT) count = KERNEL_FILES_MAX_RW_COUNT;
+            iov.length = count;
+            status = write_socket_pinned(files, mm, description, description->socket,
+                &iov, 1U, count, (open_flags & KERNEL_FILES_O_NONBLOCK) ? KERNEL_SOCKET_MSG_DONTWAIT : 0U,
+                linux_result, NULL);
+        }
+        if (status == KERNEL_FILES_STATUS_OK) account_write(files, *linux_result);
+        return scalar_data_done(files, &description, status, borrowed);
     }
 #if BOAROS_MAX_CPUS == 1
     uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U &&

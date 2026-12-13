@@ -1522,7 +1522,7 @@ static enum kernel_syscall_status socket_operation_owned(
     return socket_control_or_send_owned(files, mm, file_owner, socket, request, range_size, force_nonblock, output);
 }
 
-#if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
+#if !BOAROS_COST_DIAGNOSTICS
 extern unsigned kernel_files_collect_io_statistics;
 static int recvfrom_udp_wire(struct kernel_socket *socket, struct kernel_mm *mm,
     struct kernel_open_file_description **file, const struct kernel_syscall_request *request,
@@ -1565,7 +1565,7 @@ enum kernel_syscall_status syscall_handle_socket_operation(
         transfer ? &mm : NULL, &socket, &result);
     if (status) return status;
     if (!result) {
-#if BOAROS_USER_SMP && !BOAROS_COST_DIAGNOSTICS
+#if !BOAROS_COST_DIAGNOSTICS
         if (op == 207 && recvfrom_udp_wire(socket,mm,&file,request,(uint32_t)count,&result))
             status = KERNEL_SYSCALL_STATUS_OK;
         else

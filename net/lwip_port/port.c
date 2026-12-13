@@ -116,6 +116,7 @@ void boaros_lwip_pool_unlock(unsigned pool, uintptr_t irq)
 struct kernel_raw_rwlock boaros_lwip_udp_index_lock = {
     .writer = { .rank = KERNEL_RAW_RANK_CACHE_INDEX, .initialized = KERNEL_RAW_INITIALIZED }
 };
+uint64_t boaros_lwip_udp_index_generation = 1;
 static struct kernel_mutex ip_mutex;
 #endif
 void boaros_lwip_ip_init(unsigned cpu_count)
