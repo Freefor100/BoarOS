@@ -369,7 +369,12 @@ static inline __attribute__((always_inline)) struct kernel_page_cache_entry *ind
     (void)cache;
     struct kernel_page_cache_entry *entry = node->cache_read_hint;
     if (!entry || entry->page_index != index) {
-        entry = index_find(node, index);
+        /* The index lock also protects the cached successor. A hole
+         * between consecutive requests is a miss, not the next page. */
+        if (entry && entry->page_index + 1U == index) {
+            entry = RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry);
+            if (entry && entry->page_index != index) entry = NULL;
+        } else entry = index_find(node, index);
         node->cache_read_hint = entry;
     }
 #else
@@ -2580,8 +2585,6 @@ static inline int read_cache_open(struct kernel_vfs_node *node)
 {
 #if BOAROS_MAX_CPUS == 1
     if (__builtin_expect(node->mapping_state == NULL, 1)) return 1;
-#else
-    if (__builtin_expect(__atomic_load_n(&node->mapping_state, __ATOMIC_ACQUIRE) == NULL, 1)) return 1;
 #endif
     uint64_t epoch;
     return !kernel_file_mapping_epoch(node,&epoch);

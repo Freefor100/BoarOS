@@ -14,6 +14,7 @@ static struct kernel_heap heap;
 static struct kernel_pid_registry view_a,view_b;
 static struct procfs_mount proc={.pid_view=&view_a};
 static struct kernel_vfs_instance instance={.backend_data=&proc};
+static struct kernel_vfs_mount root_mount={.private_data=&instance};
 static struct kernel_fs_context fs;
 static struct kernel_pid retained_pid;
 static unsigned pid_puts;
@@ -21,6 +22,18 @@ void kernel_task_identity_put(struct kernel_pid *id)
 {assert(id==&retained_pid);pid_puts++;}
 
 struct kernel_task *kernel_task_current(void) { return 0; }
+/* The fixed process views use hidepid=0 and do not enumerate network controls. */
+struct kernel_net_namespace *kernel_netns_current(void) { abort(); }
+struct kernel_net_namespace *kernel_netns_initial(void) { abort(); }
+unsigned kernel_netns_interface_find_key(const char *name, size_t length)
+{ (void)name; (void)length; abort(); }
+unsigned kernel_netns_interface_next_key(unsigned key, char name[16])
+{ (void)key; (void)name; abort(); }
+const struct kernel_credentials *kernel_credentials_current(void) { abort(); }
+int kernel_credentials_in_group(const struct kernel_credentials *cred, uint32_t gid)
+{ (void)cred; (void)gid; abort(); }
+int kernel_proc_may_inspect(kernel_pid_t pid, uint64_t identity, int thread)
+{ (void)pid; (void)identity; (void)thread; abort(); }
 enum kernel_task_status kernel_task_fs_context_borrow(const struct kernel_task *t,
     const struct kernel_fs_context **out)
 { (void)t; *out = &fs; return KERNEL_TASK_STATUS_OK; }
@@ -106,6 +119,9 @@ int kernel_inotify_fdinfo(const struct kernel_open_file_description *file, struc
 {
     (void)file; (void)heap; (void)buffer; (void)length; abort();
 }
+int kernel_fanotify_fdinfo(const struct kernel_open_file_description *file, struct kernel_heap *heap,
+    char **buffer, size_t *length)
+{ (void)file; (void)heap; (void)buffer; (void)length; abort(); }
 /* Directory adapter fixture: query semantics are exercised separately against
  * production scheduler identities by proc_index.c. */
 int kernel_proc_view_lookup(struct kernel_pid_registry *view, kernel_pid_t number,
@@ -140,7 +156,7 @@ static void directory_views(void)
     assert(proc_inode_pid(second_inode)==43 && first!=second_inode);
     assert(proc_lookup(&instance,PROC_ROOT_INODE,"42",2,&ino,&mode)==-KERNEL_ENOENT);
     struct kernel_vfs_node root={.inode=PROC_ROOT_INODE,.instance=&instance};
-    struct kernel_vfs_file file={.private_data=&root};
+    struct kernel_vfs_file file={.mount=&root_mount,.private_data=&root};
     uint64_t flags_inode;
     assert(!proc_lookup(&instance,PROC_ROOT_INODE,"kpageflags",10,&flags_inode,&mode));
     assert(flags_inode==PROC_KPAGEFLAGS_INODE && mode==(KERNEL_VFS_S_IFREG | 0400));
@@ -181,7 +197,7 @@ int main(void)
     assert(!proc_inode_is_thread(node.inode));
     uint64_t identity; assert(!proc_inode_identity_current(node.inode, &identity) && identity == 17);
     uint64_t directory = proc_pid_inode(42, 17, PROC_PID_DIR_KIND), inode, next;
-    uint32_t mode; assert(!proc_lookup(0, directory, "maps", 4, &inode, &mode));
+    uint32_t mode; assert(!proc_lookup(&instance, directory, "maps", 4, &inode, &mode));
     assert(inode == node.inode && mode == (KERNEL_VFS_S_IFREG | 0444));
     struct kernel_vfs_node dir_node = {.inode = directory};
     struct kernel_vfs_file dir = {.private_data = &dir_node};
@@ -190,19 +206,19 @@ int main(void)
     assert(!strcmp(name, "maps") && next == 11 && inode == node.inode && type == 8);
     assert(proc_dir_entry(&dir, next, &next, &inode, &type, name, sizeof(name))==1);
     assert(!strcmp(name,"fdinfo") && type==4);
-    const char *tail_names[]={"ns","mountinfo","comm","cgroup","coredump_filter","io","pagemap","timerslack_ns"};
+    const char *tail_names[]={"ns","mountinfo","comm","cgroup","coredump_filter","io","pagemap"};
     for(unsigned i=0;i<sizeof(tail_names)/sizeof(tail_names[0]);i++) {
         assert(proc_dir_entry(&dir,next,&next,&inode,&type,name,sizeof(name))==1);
         assert(!strcmp(name,tail_names[i]));
     }
-    assert(!proc_dir_entry(&dir,next,&next,&inode,&type,name,sizeof(name)));
+    const uint64_t after_pagemap=next;
     uint64_t thread_dir = proc_pid_inode(43, 18, PROC_TID_DIR_KIND);
     const char *thread_names[] = {"stat", "status", "exe", "cwd", "root", "maps", "fd", "fdinfo"};
     struct kernel_vfs_node tnode = {.inode = thread_dir};
     struct kernel_vfs_file tdir = {.private_data = &tnode};
     for (unsigned i = 0; i < 8; i++) {
         uint64_t found; uint32_t found_mode;
-        assert(!proc_lookup(0, thread_dir, thread_names[i], strlen(thread_names[i]), &found, &found_mode));
+        assert(!proc_lookup(&instance, thread_dir, thread_names[i], strlen(thread_names[i]), &found, &found_mode));
         assert(proc_inode_is_thread(found) && proc_inode_pid(found) == 43 && proc_inode_identity(found) == 18);
         assert(proc_dir_entry(&tdir, i + 2, &next, &inode, &type, name, sizeof(name)) == 1);
         assert(!strcmp(name, thread_names[i]) && inode == found && next == i + 3);
@@ -210,21 +226,25 @@ int main(void)
     for (unsigned thread = 0; thread < 2; thread++) {
         struct kernel_vfs_file *parent = thread ? &tdir : &dir;
         uint64_t found;
-        assert(!proc_lookup(0, thread ? thread_dir : directory, "io", 2, &found, &mode));
+        assert(!proc_lookup(&instance, thread ? thread_dir : directory, "io", 2, &found, &mode));
         assert(mode == (KERNEL_VFS_S_IFREG | 0400U));
         assert(proc_dir_entry(parent, thread ? 15U : 17U, &next, &inode, &type, name, sizeof(name)) == 1);
         assert(!strcmp(name, "io") && inode == found && type == 8U);
         uint64_t pagemap;
-        assert(!proc_lookup(0, thread ? thread_dir : directory, "pagemap", 7, &pagemap, &mode));
+        assert(!proc_lookup(&instance, thread ? thread_dir : directory, "pagemap", 7, &pagemap, &mode));
         assert(mode == (KERNEL_VFS_S_IFREG | 0400U));
         assert(proc_inode_is_thread(pagemap) == (int)thread);
         assert(proc_dir_entry(parent, next, &next, &inode, &type, name, sizeof(name)) == 1);
         assert(!strcmp(name,"pagemap") && inode == pagemap && type == 8U);
         if (!thread) {
-            uint64_t timerslack;
-            assert(!proc_lookup(0, directory, "timerslack_ns", 13, &timerslack, &mode));
-            assert(proc_dir_entry(parent, next, &next, &inode, &type, name, sizeof(name)) == 1);
-            assert(!strcmp(name,"timerslack_ns") && inode == timerslack && type == 8U);
+            assert(next==after_pagemap);
+            const char *process_only[]={"timerslack_ns","uid_map","gid_map","setgroups"};
+            for (unsigned i=0;i<sizeof(process_only)/sizeof(process_only[0]);i++) {
+                uint64_t entry;
+                assert(!proc_lookup(&instance,directory,process_only[i],strlen(process_only[i]),&entry,&mode));
+                assert(proc_dir_entry(parent,next,&next,&inode,&type,name,sizeof(name))==1);
+                assert(!strcmp(name,process_only[i]) && inode==entry && type==8U);
+            }
         }
         assert(!proc_dir_entry(parent, next, &next, &inode, &type, name, sizeof(name)));
         struct kernel_vfs_node io_node = {.inode=found};
@@ -240,14 +260,14 @@ int main(void)
     /* TID identity can remain visible after resources begin exiting. */
     thread_exiting = 1;
     for (unsigned i = 2; i < 8; i++)
-        assert(proc_lookup(0, thread_dir, thread_names[i], strlen(thread_names[i]), &inode, &mode) == -KERNEL_ENOENT);
-    assert(!proc_lookup(0, thread_dir, "stat", 4, &inode, &mode));
+        assert(proc_lookup(&instance, thread_dir, thread_names[i], strlen(thread_names[i]), &inode, &mode) == -KERNEL_ENOENT);
+    assert(!proc_lookup(&instance, thread_dir, "stat", 4, &inode, &mode));
     thread_exiting = 0;
     for (unsigned kind = PROC_PID_FD_DIR_KIND; kind <= PROC_PID_FDINFO_DIR_KIND; kind += 7) {
         uint64_t fd_dir = proc_thread_resource_inode(43, 18, kind, 0);
         struct kernel_vfs_node fdnode = {.inode = fd_dir};
         struct kernel_vfs_file fddir = {.private_data = &fdnode};
-        assert(!proc_lookup(0, fd_dir, "1023", 4, &inode, &mode));
+        assert(!proc_lookup(&instance, fd_dir, "1023", 4, &inode, &mode));
         assert(proc_inode_is_thread(inode) && proc_inode_fd(inode) == 1023);
         assert(proc_inode_kind(inode) == (kind == PROC_PID_FD_DIR_KIND ? PROC_PID_FD_LINK_KIND : PROC_PID_FDINFO_KIND));
         assert(proc_dir_entry(&fddir, 2, &next, &inode, &type, name, sizeof(name)) == 1);

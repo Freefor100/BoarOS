@@ -194,12 +194,14 @@ extern uint32_t kernel_files_cleanup_pending;
 struct kernel_files_retire_queue {
     _Atomic(struct kernel_open_file_description *) first;
 };
-static inline int kernel_files_has_cleanup(const struct kernel_files *files)
+static inline int kernel_files_has_cleanup_ordered(const struct kernel_files *files, int order)
 {
     if (files->state != KERNEL_FILES_LIVE) return 0;
     const struct kernel_files_retire_queue *queue = (const void *)files->record;
-    return __atomic_load_n(&queue->first, __ATOMIC_ACQUIRE) != NULL;
+    return __atomic_load_n(&queue->first, order) != NULL;
 }
+static inline int kernel_files_has_cleanup(const struct kernel_files *files)
+{ return kernel_files_has_cleanup_ordered(files, __ATOMIC_ACQUIRE); }
 
 #if defined(__riscv) || defined(__loongarch__)
 static inline int kernel_files_is_live(const struct kernel_files *files)

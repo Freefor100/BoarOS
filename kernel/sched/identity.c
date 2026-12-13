@@ -377,6 +377,7 @@ void process_identity_commit_locked(struct kernel_task *task)
     if (!id) return; /* Kernel tasks have no PID identity. */
     if (task->group_leader == task) {
         struct kernel_task *parent = task->parent;
+        task->visible_ppid = kernel_pid_number_in(process_identity(parent,KERNEL_PID_TGID), id->registry);
         kernel_pid_attach(&task->identities[KERNEL_PID_PGID],
             parent ? process_identity(parent,KERNEL_PID_PGID) : id,KERNEL_PID_PGID,task);
         kernel_pid_attach(&task->identities[KERNEL_PID_SID],

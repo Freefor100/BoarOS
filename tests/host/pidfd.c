@@ -61,7 +61,7 @@ enum kernel_files_status kernel_files_find_free_fd(struct kernel_files *files,ui
 {assert(files==&waiter.files && !cpu.preempt_depth);*fd=10;*error=0;return KERNEL_FILES_STATUS_OK;}
 enum kernel_files_status kernel_files_install_shared_acquired_at(struct kernel_files *files,uint32_t fd,uint32_t flags,struct kernel_open_file_description **owner)
 {assert(files==&waiter.files && fd==10 && flags==KERNEL_FILES_FD_CLOEXEC && *owner==&transferred && !cpu.preempt_depth);*owner=0;installed++;return KERNEL_FILES_STATUS_OK;}
-void kernel_files_cancel_reservation(struct kernel_files_fd_reservation *r){assert(!r->files);}
+void kernel_files_cancel_reserved_fd(struct kernel_files_fd_reservation *r){assert(!r->files);}
 enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_description **owner)
 {assert(*owner==&transferred && !cpu.preempt_depth);*owner=0;ofd_released++;return KERNEL_OPEN_FILE_STATUS_OK;}
 void kernel_files_queue_description(struct kernel_files *files,struct kernel_open_file_description *file)

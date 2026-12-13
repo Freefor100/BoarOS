@@ -511,26 +511,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     } else if (request->number == LINUX_SYSCALL_VHANGUP) {
         decoded.action=KERNEL_SYSCALL_ACTION_RETURN;
         decoded.value=kernel_tty_vhangup(caller);
-    } else if (request->number == LINUX_SYSCALL_READ) {
-        if (syscall_handle_read(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_READV) {
-        if (syscall_handle_readv(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_PREAD64) {
-        if (syscall_handle_pread64(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_PWRITE64) {
-        if (syscall_handle_pwrite64(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
     } else if (request->number == LINUX_SYSCALL_PREADV ||
                request->number == LINUX_SYSCALL_PWRITEV ||
                request->number == 286U || request->number == 287U) {
@@ -545,28 +525,8 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     } else if (request->number == LINUX_SYSCALL_SENDFILE) {
         if (syscall_handle_sendfile(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number == LINUX_SYSCALL_WRITE) {
-        if (syscall_handle_write(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_WRITEV) {
-        if (syscall_handle_writev(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
     } else if (request->number == LINUX_SYSCALL_GETDENTS64) {
         if (syscall_handle_getdents64(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_LSEEK) {
-        if (syscall_handle_lseek(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_NEWFSTATAT) {
-        if (syscall_handle_newfstatat(caller, request, &decoded) !=
             KERNEL_SYSCALL_STATUS_OK) {
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         }
@@ -610,11 +570,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
             KERNEL_SYSCALL_STATUS_OK) {
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         }
-    } else if (request->number == LINUX_SYSCALL_FSTAT) {
-        if (syscall_handle_fstat(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
     } else if (request->number == LINUX_SYSCALL_PSELECT6) {
         if (syscall_handle_pselect6(caller, request, &decoded) !=
             KERNEL_SYSCALL_STATUS_OK) {
@@ -646,18 +601,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         decoded.action = KERNEL_SYSCALL_ACTION_RETURN;
         decoded.value = kernel_futex2(caller, request, &futex_status);
         if (futex_status) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number == 98U) {
-        enum kernel_scheduler_status futex_status;
-        decoded.action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded.value = kernel_futex(caller, request->arguments[0],
-                                      (uint32_t)request->arguments[1],
-                                      (uint32_t)request->arguments[2],
-                                      request->arguments[3],
-                                      request->arguments[4],
-                                      (uint32_t)request->arguments[5],
-                                      &futex_status);
-        if (futex_status != KERNEL_SCHEDULER_STATUS_OK)
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == LINUX_SYSCALL_SET_TID_ADDRESS) {
         if (syscall_handle_set_tid_address(caller,
                                    request->arguments[0],
@@ -920,7 +863,21 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-/* Keep scalar identity queries out of the large operation frame/jump table. */
+/* Keep the scheduler status word and outgoing arguments off the stack of
+ * unrelated calls. The common entry has already filtered and traced this request. */
+static __attribute__((noinline)) enum kernel_syscall_status dispatch_futex(
+    struct kernel_task *caller, const struct kernel_syscall_request *request,
+    struct kernel_syscall_result *result)
+{
+    const uint64_t *args = request->arguments;
+    enum kernel_scheduler_status status;
+    result->action = KERNEL_SYSCALL_ACTION_RETURN;
+    result->value = kernel_futex(caller, args[0], (uint32_t)args[1],
+        (uint32_t)args[2], args[3], args[4], (uint32_t)args[5], &status);
+    return status == KERNEL_SCHEDULER_STATUS_OK ?
+        KERNEL_SYSCALL_STATUS_OK : KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+}
+
 enum kernel_syscall_status kernel_syscall_dispatch(
     struct kernel_task *caller,
     struct kernel_syscall_request *request,
@@ -942,12 +899,20 @@ enum kernel_syscall_status kernel_syscall_dispatch(
     if (__atomic_load_n(&caller->seccomp_mode,__ATOMIC_RELAXED) && kernel_seccomp_check(caller,request,result))
         return KERNEL_SYSCALL_STATUS_OK;
     kernel_bpf_trace_enter(caller,(int32_t)request->number,request->arguments);
-    if (request->number - LINUX_SYSCALL_OPENAT <= LINUX_SYSCALL_WRITE - LINUX_SYSCALL_OPENAT) {
+    if (request->number - LINUX_SYSCALL_OPENAT <= LINUX_SYSCALL_PWRITE64 - LINUX_SYSCALL_OPENAT) {
         switch (request->number) {
         case LINUX_SYSCALL_READ:
             return syscall_handle_read(caller, request, result);
         case LINUX_SYSCALL_WRITE:
             return syscall_handle_write(caller, request, result);
+        case LINUX_SYSCALL_READV:
+            return syscall_handle_readv(caller, request, result);
+        case LINUX_SYSCALL_WRITEV:
+            return syscall_handle_writev(caller, request, result);
+        case LINUX_SYSCALL_PREAD64:
+            return syscall_handle_pread64(caller, request, result);
+        case LINUX_SYSCALL_PWRITE64:
+            return syscall_handle_pwrite64(caller, request, result);
         case LINUX_SYSCALL_LSEEK:
             return syscall_handle_lseek(caller, request, result);
         case LINUX_SYSCALL_OPENAT:
@@ -958,6 +923,14 @@ enum kernel_syscall_status kernel_syscall_dispatch(
             break;
         }
     }
+    if (request->number == 98U)
+        return dispatch_futex(caller, request, result);
+    if (request->number == LINUX_SYSCALL_STATX)
+        return syscall_handle_statx(caller, request, result);
+    if (request->number == LINUX_SYSCALL_NEWFSTATAT)
+        return syscall_handle_newfstatat(caller, request, result);
+    if (request->number == LINUX_SYSCALL_FSTAT)
+        return syscall_handle_fstat(caller, request, result);
     /* 身份查询只读取调用线程的现有身份，直接完成这组标量调用，
      * 避免经过业务分发表后再次分发。权限/身份读取仍由原操作负责。 */
     if (request->number >= LINUX_SYSCALL_GETPID &&
@@ -994,7 +967,5 @@ enum kernel_syscall_status kernel_syscall_dispatch(
         return syscall_handle_prctl(caller, request, result);
     if (request->number - 425U <= 2U)
         return syscall_handle_io_uring(caller, request, result);
-    if (request->number == LINUX_SYSCALL_STATX)
-        return syscall_handle_statx(caller, request, result);
     return dispatch_operation(caller,request,result);
 }

@@ -93,12 +93,14 @@ struct kernel_mm_retired_sources {
     _Atomic(struct kernel_mm_file_source *) files;
     _Atomic(struct kernel_mm_elf_source *) elf;
 };
-static inline int kernel_mm_has_retired_sources(const struct kernel_mm *mm)
+static inline int kernel_mm_has_retired_sources_ordered(const struct kernel_mm *mm, int order)
 {
     const struct kernel_mm_retired_sources *sources = (const void *)mm->record;
-    return sources && (__atomic_load_n(&sources->files, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&sources->elf, __ATOMIC_ACQUIRE));
+    return sources && (__atomic_load_n(&sources->files, order) ||
+        __atomic_load_n(&sources->elf, order));
 }
+static inline int kernel_mm_has_retired_sources(const struct kernel_mm *mm)
+{ return kernel_mm_has_retired_sources_ordered(mm, __ATOMIC_ACQUIRE); }
 enum kernel_mm_status kernel_mm_check_files_domain(const struct kernel_mm *, const struct kernel_heap *);
 
 struct kernel_mm_mapping {
