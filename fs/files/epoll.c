@@ -547,10 +547,6 @@ enum kernel_files_status kernel_files_epoll_ctl(
 
     switch (op) {
     case KERNEL_EPOLL_CTL_ADD: {
-        if (!kernel_open_file_supports_epoll(target_file)) {
-            *linux_result = -KERNEL_EPERM;
-            break;
-        }
         /* 分配允许换任务；候选尚未发布，图与重复key必须在它之后检查。 */
         int socket_target = target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET;
         item = NULL;

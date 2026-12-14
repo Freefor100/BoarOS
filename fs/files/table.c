@@ -1001,16 +1001,18 @@ enum kernel_files_status kernel_files_pin_epoll_control(
         *result = -KERNEL_EBADF;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (first->kind != KERNEL_OPEN_FILE_KIND_EPOLL || !first->epoll || epfd == fd) {
-        *result = -KERNEL_EINVAL;
-        return KERNEL_FILES_STATUS_OK;
-    }
     struct kernel_open_file_description *second = lookup_locked(files, fd);
     if (!second || second->kind == KERNEL_OPEN_FILE_KIND_PATH) {
         *result = -KERNEL_EBADF;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (first == second) {
+    /* The table protects both descriptions. Check the target's static
+     * poll capability before epfd type or membership, without calling poll. */
+    if (!kernel_open_file_supports_epoll(second)) {
+        *result = -KERNEL_EPERM;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    if (first->kind != KERNEL_OPEN_FILE_KIND_EPOLL || !first->epoll || first == second) {
         *result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
     }

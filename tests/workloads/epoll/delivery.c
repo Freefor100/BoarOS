@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
@@ -14,6 +15,41 @@
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { dprintf(2, "epoll failure line=%d errno=%d: %s\n", __LINE__, errno, #x); exit(1); } } while (0)
+
+static void control_boundaries(void)
+{
+    int ep = epoll_create1(0), p[2];
+    /* Both the RV and LA disk fixtures install this regular executable. */
+    int file = open("/init", O_RDONLY), path = open("/init", O_PATH);
+    int alias = dup(ep);
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 19};
+    CHECK(ep >= 0 && file >= 0 && path >= 0 && alias >= 0 && !pipe(p));
+
+    /* DEL alone skips event import. Both descriptors must exist before
+     * testing target poll support, epfd type, or a prior registration. */
+    CHECK(epoll_ctl(ep, 77, p[0], NULL) == -1 && errno == EFAULT);
+    CHECK(epoll_ctl(ep, 77, p[0], &event) == -1 && errno == EINVAL);
+    CHECK(epoll_ctl(-1, EPOLL_CTL_ADD, p[0], NULL) == -1 && errno == EFAULT);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, -1, NULL) == -1 && errno == EFAULT);
+    CHECK(epoll_ctl(p[0], EPOLL_CTL_DEL, -1, NULL) == -1 && errno == EBADF);
+    CHECK(epoll_ctl(p[0], EPOLL_CTL_DEL, path, NULL) == -1 && errno == EBADF);
+    CHECK(epoll_ctl(path, EPOLL_CTL_DEL, file, NULL) == -1 && errno == EBADF);
+    CHECK(epoll_ctl(p[0], EPOLL_CTL_DEL, file, NULL) == -1 && errno == EPERM);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, file, &event) == -1 && errno == EPERM);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, file, &event) == -1 && errno == EPERM);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, file, NULL) == -1 && errno == EPERM);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, alias, NULL) == -1 && errno == EINVAL);
+
+    /* Raw arguments carry int descriptors in their low 32 bits. */
+    const uint64_t high = UINT64_C(1) << 32;
+    CHECK(!syscall(SYS_epoll_ctl, high | ep, EPOLL_CTL_ADD, p[0], &event));
+    CHECK(!syscall(SYS_epoll_ctl, ep, EPOLL_CTL_DEL, high | p[0], NULL));
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p[0], NULL) == -1 && errno == ENOENT);
+
+    CHECK(!close(alias) && !close(ep) && !close(file) && !close(path));
+    CHECK(!close(p[0]) && !close(p[1]));
+    puts("EPOLL PASS control descriptor and error order");
+}
 
 static void wait_boundaries(void)
 {
@@ -191,6 +227,7 @@ static void socket_event_interest(void)
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    control_boundaries();
     wait_boundaries();
     const unsigned modes[] = {0, EPOLLET, EPOLLONESHOT};
     const char *names[] = {"LT", "ET", "ONESHOT"};

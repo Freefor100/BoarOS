@@ -1532,9 +1532,9 @@ enum kernel_syscall_status syscall_handle_epoll_ctl(
     }
 
     if (kernel_files_epoll_ctl(files,
-                               (int64_t)request->arguments[0],
+                               (int32_t)request->arguments[0],
                                op,
-                               (int64_t)request->arguments[2],
+                               (int32_t)request->arguments[2],
                                events,
                                data,
                                &linux_result) != KERNEL_FILES_STATUS_OK) {
