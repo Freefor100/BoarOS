@@ -1719,6 +1719,8 @@ void kernel_socket_address_release(struct kernel_socket_address *address)
 }
 int kernel_socket_is_unix(const struct kernel_socket *socket)
 { return socket && socket->domain==KERNEL_SOCKET_DOMAIN_UNIX; }
+int kernel_socket_is_unix_stream(const struct kernel_socket *socket)
+{ return kernel_socket_is_unix(socket) && socket->type==SOCKET_STREAM; }
 int kernel_socket_is_netlink(const struct kernel_socket *socket)
 { return socket && socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK; }
 static void unix_export_locked(struct kernel_socket_name *name,struct kernel_socket_address *address)
@@ -5645,6 +5647,13 @@ int kernel_socket_try_recv_dgram(struct kernel_socket *socket,
     }
 }
 
+static int unix_credentials_equal(const struct kernel_socket_control *a,
+    const struct kernel_socket_control *b)
+{
+    if (!a || !a->has_credentials) return !b || !b->has_credentials;
+    return b && b->has_credentials && a->pid==b->pid && a->uid==b->uid && a->gid==b->gid;
+}
+
 int kernel_socket_reserve_read(struct kernel_socket *socket,
                               struct kernel_task *task,
                               struct kernel_socket_read_request *request,
@@ -5688,7 +5697,8 @@ retry:
             message->receive_state=KERNEL_SOCKET_RECEIVE_STREAM_EMPTY;
         int result = socket_receive_empty(socket, nonblocking);
         if(message && !result && socket->type==SOCKET_SEQPACKET)message->receive_state=KERNEL_SOCKET_RECEIVE_EOF;
-        if (socket->pending_error && !request->progressed) socket->pending_error = 0;
+        if (socket->pending_error && (!request->progressed || request->unix_waitall))
+            socket->pending_error = 0;
         return result;
     }
     /* UNIX recv(0)仍检查队首控制消息；INET保留原来的空范围处理。 */
@@ -5701,17 +5711,24 @@ retry:
     if (continuing_peek) available -= request->peek_offset;
     struct socket_packet *control_packet=packet;
     uint32_t control_offset=0;
+    int unix_check_credentials=0, unix_boundary=0;
     if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX && socket->type==SOCKET_STREAM) {
         available=0;
         struct kernel_socket_control *first=packet->control;
+        if (request->unix_check_credentials && !unix_credentials_equal(message->control,first))
+            return 0; /* A progressed WAITALL leaves the next sender's bytes queued. */
+        unix_check_credentials=socket->passcred || request->unix_check_credentials;
         for(struct socket_packet *p=packet;p && available<capacity;p=p->next) {
             struct kernel_socket_control *c=p->control;
-            if(p!=packet && socket->passcred &&
-                ((first && first->has_credentials)!=(c && c->has_credentials) ||
-                 (first && c && first->has_credentials &&
-                  (first->pid!=c->pid || first->uid!=c->uid || first->gid!=c->gid))))break;
+            if(p!=packet && unix_check_credentials && !unix_credentials_equal(first,c)) {
+                unix_boundary=1;
+                break;
+            }
             uint32_t offset=available;available+=packet_available(p);
-            if(c && c->count) {control_packet=p;control_offset=offset;break;}
+            if(c && c->count) {
+                control_packet=p;control_offset=offset;unix_boundary=1;
+                break;
+            }
         }
     }
     struct kernel_socket_control *source=control_packet->control;
@@ -5753,7 +5770,9 @@ retry:
         int preserve=!request->datagram && source->count && source->has_credentials &&
             length>=control_offset && length-control_offset<packet_available(control_packet);
         int error=0;
-        if(peek || (message && source->has_credentials) || preserve)
+        int capture=message && source->has_credentials &&
+            (!request->unix_waitall || (unix_check_credentials && !request->unix_check_credentials));
+        if(peek || capture || preserve)
             error=control_clone(source,&copy,peek);
         if(error) {
             socket_state_acquire_lock(&old_status,socket_endpoint_lock(socket));socket->read_request=NULL;wake_socket(socket);
@@ -5761,6 +5780,10 @@ retry:
             *pin_owner=request->pin;request->pin=NULL;request->socket=NULL;return error;
         }
         request->peek_control=copy;
+    }
+    if (request->unix_waitall) {
+        request->unix_check_credentials=unix_check_credentials;
+        request->unix_control_boundary=unix_boundary;
     }
     return (int)length;
 }
@@ -6165,7 +6188,16 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         ((user_fault && (peek || request->datagram || !bytes)) || (!bytes && !request->datagram))))) {
         discard_control=received;received=NULL;
     }
-    if(message) {if(message->control)__builtin_trap();message->control=received;}
+    if (message && (!request->unix_waitall || received)) {
+        if (message->control) {
+            /* A later packet replaces saved credentials only when delivering
+             * rights, or when preserving a partially consumed rights packet. */
+            if (!request->unix_waitall || discard_control || message->control->count)
+                __builtin_trap();
+            discard_control=message->control;
+        }
+        message->control=received;
+    }
     /* The consumed-prefix walk detached every rights owner before retirement. */
     kernel_lock_scope_release(&gc);
     if(discard_control)kernel_socket_control_release(&discard_control);

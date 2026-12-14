@@ -41,7 +41,7 @@ RISC-V 64、LoongArch 64 与 AArch64 共用以下 18 个 Linux 套接字系统�
 | `sendto(206)`、`recvfrom(207)` | 流和数据报的普通收发、非阻塞与超时。`MSG_DONTWAIT`、`MSG_NOSIGNAL`、读取窥视及数据报截断按操作适用。`MSG_MORE` 可暂缓 TCP 输出或拼接 UDP 报文。 |
 | `setsockopt(208)`、`getsockopt(209)` | 通用选项包括缓冲额度、超时、广播、`SO_DONTROUTE`、`SO_REUSEADDR`、`SO_REUSEPORT`、错误、类型、设备绑定与过滤。`SO_SNDBUFFORCE` 和 `SO_RCVBUFFORCE` 允许有 `CAP_NET_ADMIN` 的调用者越过普通缓冲上限。TCP 覆盖 `TCP_NODELAY`、`TCP_CORK`、`TCP_MAXSEG`、保活参数和 `TCP_INFO`。IPv4 覆盖组播、`IP_TTL`、`IP_PKTINFO`、`IP_RECVTTL`、`IP_MTU_DISCOVER`、`IP_MTU`、UDP 的 `IP_RECVERR` 以及原始套接字的 `IP_HDRINCL`。IPv6 覆盖双栈控制和组播。链路层覆盖接收环选项。 |
 | `shutdown(210)` | 互联网和本地域套接字的读、写、读写关闭。`AF_PACKET`、`AF_NETLINK` 返回 `EOPNOTSUPP`。 |
-| `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 支持 `MSG_WAITALL` 及其与 `MSG_PEEK` 的组合。 |
+| `sendmsg(211)`、`recvmsg(212)` | 向量收发及对端地址、本地域描述符和凭据传递、IPv4 报文控制信息。IPv4 UDP 支持以 `MSG_ERRQUEUE` 取出发送错误。TCP 和 UNIX 流支持 `MSG_WAITALL`，也可与 `MSG_PEEK` 组合。 |
 | `recvmmsg(243)`、`sendmmsg(269)` | 整批共用打开文件描述引用，逐条导入、处理与回写长度。接收支持 `MSG_WAITFORONE` 和超时回写。发送每批最多提交 1024 条。 |
 
 ### 套接字诊断
@@ -211,7 +211,7 @@ flowchart TD
 - **发送缓冲按连接增长**。同一连接短时间内反复用完本地发送额度，随后收到确认释放空间时，协议执行者可以提高该连接的发送额度。外部连接最多增长到 256 KiB，回环连接最多增长到 512 KiB。增长还受全局额度与协议堆压力水位约束。发送队列排空且应用停止写入后，定时检查归还额外额度。连接清理也归还额度。显式设置发送缓冲区的套接字按其配置使用额度。
 - **接收窗口自动增长**。握手时 BoarOS 通告本端缩放因子 3。在对端也协商了窗口缩放的连接上，应用持续消费、窗口出现压力并且内存额度充足时，协议执行者可增大通告窗口。外部连接上限为 256 KiB，回环连接上限为 524,280 字节。空闲收缩或应用显式调小缓冲区时，对端已经获准发送的字节继续占用接收额度，已通告的窗口随实际消费收回。
 - **大批发送锁外组装（`kernel_socket_stream_preparev`）**。对已迁入归属核的 TCP 连接，单批发送量为两个最大报文段至 64 KiB 时，调用核在分片锁外直接组装协议缓冲区和报文段。跨页的 64 KiB 用户缓冲区最多涉及 17 个 4 KiB 页或 5 个 16 KiB 页，调用核可以在同一批次内借用这些页。如果后续页尚未就绪，先提交已借用的前缀，再处理缺页。组装完成后先归还用户页，再尝试取得归属核互斥锁发布整批数据。锁繁忙时入队，由归属核按序接纳。
-- **完整 `MSG_WAITALL` 与批量消息**：TCP 接收支持 `MSG_WAITALL`（分批交付当前可读前缀并立即归还窗口，共享同一次 `SO_RCVTIMEO` 绝对期限等待剩余数据，且支持 `MSG_PEEK | MSG_WAITALL` 推进观察偏移）；支持 `sendmmsg(269)`（上限 1,024 项）与 `recvmmsg(243)`（含 `MSG_WAITFORONE`）。
+- **`MSG_WAITALL` 与批量消息**：TCP 接收支持 `MSG_WAITALL`（分批交付当前可读前缀并立即归还窗口，共享同一次 `SO_RCVTIMEO` 绝对期限等待剩余数据，且支持 `MSG_PEEK | MSG_WAITALL` 推进观察偏移）；UNIX 流接收复用一次超时预算，遇到末尾、信号、第一组描述符或不同发送者的凭据可短读；`MSG_PEEK` 已有可读数据时返回当前可观察的前缀，不等剩余字节。支持 `sendmmsg(269)`（上限 1,024 项）与 `recvmmsg(243)`（含 `MSG_WAITFORONE`）。
 - **查询可读字节**。IPv4 和 IPv6 的 TCP 套接字通过 `ioctl(FIONREAD)` 返回接收队列中尚未消费的字节总数，监听套接字返回 `EINVAL`。UDP 返回下一条普通数据报的正文长度，零长度数据报和空队列都返回零，应用可结合 `poll()` 区分。内核在端点保护内读取已有计数或队首，用户复制在保护外完成，查询不消费报文。
 - **IPv4 接收与发送控制消息**。用户数据报协议套接字和原始 IPv4 套接字可开启 `IP_PKTINFO`，通过 `recvmsg()` 或 `recvmmsg()` 取得每条报文的输入接口索引、可用于回复的本地地址与首部目的地址。开启 `IP_RECVTTL` 后，接收调用用 `IP_TTL` 控制消息返回该报文的生存时间（Time to Live，TTL）。发送方可在 `sendmsg()` 的 `IP_PKTINFO` 中为当前报文指定出接口与本地源地址。发送端在协议保护下校验选择并构造报文，接收端在入队时保存控制消息所需的报文数据。
 
@@ -295,6 +295,7 @@ flowchart TD
 ### 定向验证入口
 
 - **协议所有权、重组与 `netlink`（宿主）**：`make test-lwip-host`、`make test-lwip-reassembly-host`、`python3 -B tests/host/network_owner.py --sanitize`、`sh tests/host/tcp-waitall.sh`、`sh tests/host/netlink-notify.sh`。
+- **UNIX 流接收**：静态编译 `tests/workloads/network/unix_waitall.c`，用 `tests/userland/tcp-waitall.py --kernel <内核> --program <测试 ELF>` 验证分批接收、描述符、凭据和超时。
 - **双架构客机与外部网络验证**：`tests/userland/network-external.py`、`tests/userland/ipv6-external.py`、`tests/userland/ipv6-multicast.py`、`tests/userland/rtnetlink.py`、`tests/userland/tcp-waitall.py`、`tests/userland/tcp-cork.py`、`tests/userland/tcp-keepalive.py`、`tests/userland/tcp-info.py`、`tests/workloads/network/packet_ring.c`。
 - **IPv4 控制消息对照**。静态编译 `tests/userland/ipv4-ancillary.c` 后，将程序作为 `tests/diff-abi/harness.py --program` 的输入，并用 `--case-manifest tests/userland/ipv4-ancillary-cases.txt` 固定比较顺序。BoarOS 与固定 Linux 运行同一程序，比较回环报文的源地址、控制消息内容与截断行为。
 - **固定工作量吞吐与延迟对照**：`python3 -B tests/userland/network-external.py --help`。

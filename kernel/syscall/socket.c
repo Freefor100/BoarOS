@@ -1096,6 +1096,8 @@ static enum kernel_syscall_status socket_message_pinned(
     if (kernel_socket_is_tcp(socket)) allowed |= writing?KERNEL_SOCKET_MSG_MORE:KERNEL_SOCKET_MSG_WAITALL;
     if (seqpacket)
         allowed |= writing?(KERNEL_SOCKET_MSG_EOR|KERNEL_SOCKET_MSG_MORE):KERNEL_SOCKET_MSG_WAITALL;
+    if (!writing && (flags & KERNEL_SOCKET_MSG_WAITALL) && kernel_socket_is_unix_stream(socket))
+        allowed |= KERNEL_SOCKET_MSG_WAITALL;
     if(!writing && kernel_socket_is_netlink(socket))
         allowed|=KERNEL_SOCKET_MSG_WAITALL|KERNEL_SOCKET_MSG_NOSIGNAL;
     enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
@@ -1366,8 +1368,9 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
     uint32_t extra = flags & ~(KERNEL_SOCKET_MSG_DONTWAIT | KERNEL_SOCKET_MSG_TRUNC | KERNEL_SOCKET_MSG_PEEK);
     if ((extra & (KERNEL_SOCKET_MSG_WAITALL | KERNEL_SOCKET_MSG_NOSIGNAL)) && kernel_socket_is_netlink(socket))
         extra &= ~(KERNEL_SOCKET_MSG_WAITALL | KERNEL_SOCKET_MSG_NOSIGNAL);
+    int unix_waitall = (flags & KERNEL_SOCKET_MSG_WAITALL) && kernel_socket_is_unix_stream(socket);
     if ((extra & KERNEL_SOCKET_MSG_WAITALL) &&
-        (kernel_socket_is_seqpacket(socket) || kernel_socket_is_tcp(socket)))
+        (unix_waitall || kernel_socket_is_seqpacket(socket) || kernel_socket_is_tcp(socket)))
         extra &= ~KERNEL_SOCKET_MSG_WAITALL;
     if (extra) {
         if ((flags & (KERNEL_SOCKET_MSG_OOB | KERNEL_SOCKET_MSG_ERRQUEUE)) &&
@@ -1385,7 +1388,7 @@ static __attribute__((noinline)) enum kernel_syscall_status socket_receive_owned
     if (kernel_files_socket_iov_io(files,mm,file_owner,socket,&iov,1,iov.length,
             flags | KERNEL_SOCKET_IO_MESSAGE,0,
             user_address ? &peer_address : NULL,&message_size,&result,
-            (flags & KERNEL_SOCKET_MSG_PEEK)?&data_call.message:NULL) != KERNEL_FILES_STATUS_OK)
+            ((flags & KERNEL_SOCKET_MSG_PEEK) || unix_waitall)?&data_call.message:NULL) != KERNEL_FILES_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     if (result >= 0 && (flags & KERNEL_SOCKET_MSG_TRUNC) && kernel_socket_preserves_messages(socket))
         result = message_size;

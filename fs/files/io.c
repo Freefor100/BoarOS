@@ -1340,9 +1340,13 @@ static enum kernel_files_status read_socket_pinned(
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0U, 0U};
     uint64_t total = 0U;
     if ((socket_flags & KERNEL_SOCKET_MSG_PEEK) && !socket_message) __builtin_trap();
+    /* Unlike TCP, Linux UNIX stream peeks stop at the available prefix. */
+    int unix_waitall = (socket_flags & KERNEL_SOCKET_MSG_WAITALL) &&
+        !(socket_flags & KERNEL_SOCKET_MSG_PEEK) && kernel_socket_is_unix_stream(socket);
     struct kernel_socket_read_request read_request = {
         .waitall = (socket_flags & KERNEL_SOCKET_MSG_WAITALL) &&
-            kernel_socket_is_tcp(socket)
+            (unix_waitall || kernel_socket_is_tcp(socket)),
+        .unix_waitall = unix_waitall,
     };
     int received = 0;
     if (read_request.waitall && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)) {
@@ -1373,11 +1377,15 @@ static enum kernel_files_status read_socket_pinned(
             int waited = target && kernel_time_monotonic_ns() >= target ? -KERNEL_EAGAIN :
                 kernel_socket_wait_read(socket, &read_request, target, socket_flags);
             if (waited == 0) continue;
+            /* An interrupted continuation returns its payload without
+             * publishing ancillary data, matching Linux UNIX streams. */
+            if (unix_waitall && waited == -KERNEL_EINTR && total)
+                socket_message->receive_state = KERNEL_SOCKET_RECEIVE_STREAM_INTERRUPTED;
             received = waited;
         }
         if (received < 0 || read_request.socket == 0) break;
         int datagram = read_request.datagram;
-        if (datagram || (peer && kernel_socket_is_unix(socket)))
+        if (datagram || (peer && !total && kernel_socket_is_unix(socket)))
             kernel_socket_read_info(&read_request, peer, datagram ? message_size : 0);
         int fault = !discard && kernel_socket_read_user(&read_request, mm, &cursor);
         KERNEL_FILES_NOTE(files, read_chunks, 1);
@@ -1385,7 +1393,7 @@ static enum kernel_files_status read_socket_pinned(
         if (fault) { received = -KERNEL_EFAULT; break; }
         /* Ordinary reads stop at the ready prefix. WAITALL releases the
          * reservation and receive credit before waiting for more data. */
-        if (!read_request.waitall || !received) break;
+        if (!read_request.waitall || !received || read_request.unix_control_boundary) break;
     }
     *linux_result = total != 0U ? (int64_t)total : received;
     if (*linux_result < 0) KERNEL_FILES_NOTE(files, read_failures, 1);
