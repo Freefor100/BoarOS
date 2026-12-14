@@ -1072,6 +1072,27 @@ static enum kernel_mm_status copy_nowait_read(struct kernel_mm *mm,uint64_t addr
     return status;
 }
 
+#if BOAROS_MAX_CPUS > 1
+/* A single resident file page may straddle two user pages. The inline
+ * attempt must not consume a prefix if the worker will have to retry.
+ * Neither pin can fault, block, or borrow a writable cache alias. */
+static __attribute__((noinline)) enum kernel_mm_status copy_ready_pair(struct kernel_mm *mm,
+    uint64_t address, const unsigned char *source, size_t first, size_t length)
+{
+    struct kernel_mm_user_pin pins[2]={0};
+    if (kernel_mm_try_pin_ready_user_write(mm,address,&pins[0]))
+        return KERNEL_MM_STATUS_CONFLICT;
+    if (kernel_mm_try_pin_ready_user_write(mm,address+first,&pins[1])) {
+        kernel_mm_unpin_user_page(&pins[0]);
+        return KERNEL_MM_STATUS_CONFLICT;
+    }
+    memmove((unsigned char *)pins[0].page+(address&BOAROS_PAGE_MASK),source,first);
+    memmove(pins[1].page,source+first,length-first);
+    kernel_mm_unpin_user_pair(pins);
+    return KERNEL_MM_STATUS_OK;
+}
+#endif
+
 static int64_t read_ready_file(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *file, struct kernel_uaccess_iov_cursor *cursor,
     uint64_t request, uint64_t position, bool advance, bool nowait)
@@ -1103,7 +1124,14 @@ static int64_t read_ready_file(struct kernel_files *files, struct kernel_mm *mm,
                 uint64_t address;
                 size_t chunk = kernel_uaccess_iov_span(cursor, remaining, &address);
                 if (!chunk) __builtin_trap();
-                enum kernel_mm_status pinned=copy_nowait_read(mm,address,source,chunk,physical);
+                enum kernel_mm_status pinned;
+#if BOAROS_MAX_CPUS > 1
+                if (!nowait && chunk<remaining) {
+                    pinned=copy_ready_pair(mm,address,source,chunk,remaining);
+                    chunk=remaining;
+                } else
+#endif
+                    pinned=copy_nowait_read(mm,address,source,chunk,physical);
                 if (pinned) {
                     error = pinned == KERNEL_MM_STATUS_NOT_MAPPED ||
                         pinned == KERNEL_MM_STATUS_ACCESS ? -KERNEL_EFAULT : -KERNEL_EAGAIN;
@@ -4176,7 +4204,7 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
         }
     }
 #endif
-    if (try_inline && !aligned_batch && (elements!=1 || count>BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK)))
+    if (try_inline && !aligned_batch && (elements!=1 || count>BOAROS_PAGE_SIZE))
         return -KERNEL_EAGAIN;
 #else
     if (try_inline && (elements>8 || count>KERNEL_PAGE_CACHE_INLINE_READ_PAGES*BOAROS_PAGE_SIZE))
@@ -4243,8 +4271,28 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
         } else
 #endif
         {
-            struct kernel_uaccess_iov_cursor cursor={iov,elements,0,0};
-            result=read_ready_file(files,mm,file,&cursor,count,position,offset<0,nowait);
+            /* The submitter already validated the vector and holds the offset
+             * for a sequential read. A single-page hit can use the same
+             * nonblocking copy as read(), without taking two page references. */
+            size_t copied=0;
+            if (try_inline && count<=BOAROS_PAGE_SIZE-(iov->base&BOAROS_PAGE_MASK) &&
+                !kernel_open_file_read_no_reuse(file)) {
+#if BOAROS_MAX_CPUS == 1
+                KERNEL_IRQ_SCOPE(irq);
+#endif
+                copied=kernel_page_cache_try_read_user(&file->file,position,mm,
+                    iov->base,count,NULL);
+            }
+            if (copied) {
+                if (offset<0) file->offset=position+copied;
+                KERNEL_FILES_NOTE(files,read_chunks,1);
+                KERNEL_FILES_NOTE(files,bytes_read,copied);
+                kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
+                result=(int64_t)copied;
+            } else {
+                struct kernel_uaccess_iov_cursor cursor={iov,elements,0,0};
+                result=read_ready_file(files,mm,file,&cursor,count,position,offset<0,nowait);
+            }
         }
     } else if (writing) {
         status=write_request(files,mm,file,iov,elements,count,offset>=0,position,&result,

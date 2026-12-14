@@ -6,6 +6,8 @@
 #include <linux/openat2.h>
 #include <linux/stat.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -200,6 +203,145 @@ static void regular_io(void)
     CHECK(!close(fd) && !unlink("uring-data"));
     destroy(&r);
     puts("IO_URING PASS linked write and read");
+}
+
+static void interrupt_wait(int sig)
+{
+    (void)sig;
+}
+
+/* Let the waiting processes observe the same tail. Only the parent consumes it. */
+enum wait_condition { COUNT_READY, TIMER_EXPIRED, SIGNAL_RECEIVED };
+static pid_t completion_waiter(struct ring *r, unsigned minimum, enum wait_condition condition)
+{
+    pid_t child=fork();
+    CHECK(child>=0);
+    if (!child) {
+        alarm(5);
+        if (condition==SIGNAL_RECEIVED) {
+            struct sigaction act={.sa_handler=interrupt_wait};
+            sigemptyset(&act.sa_mask);
+            CHECK(!sigaction(SIGUSR1,&act,NULL));
+            CHECK(enter(r,0,minimum,IORING_ENTER_GETEVENTS)==-1 && errno==EINTR);
+        } else {
+            CHECK(!enter(r,0,minimum,IORING_ENTER_GETEVENTS));
+            unsigned tail=__atomic_load_n(r->cq_tail,__ATOMIC_ACQUIRE);
+            CHECK(condition==COUNT_READY ? tail>=minimum : tail==1);
+        }
+        _exit(0);
+    }
+    char path[64],text[512];
+    snprintf(path,sizeof(path),"/proc/%ld/stat",(long)child);
+    for (;;) {
+        int fd=open(path,O_RDONLY);
+        CHECK(fd>=0);
+        ssize_t n=read(fd,text,sizeof(text)-1);
+        CHECK(n>0 && !close(fd));
+        text[n]=0;
+        char *p=strrchr(text,')');
+        CHECK(p && p[1]==' ' && p[2]!='Z');
+        if (p[2]=='S') return child;
+        sched_yield();
+    }
+}
+
+static void joined_waiter(pid_t child)
+{
+    int status;
+    CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+static void completion_thresholds(void)
+{
+    if (access("/proc/self/stat",F_OK)) {
+        CHECK(errno==ENOENT);
+        CHECK(!mkdir("/proc",0555) || errno==EEXIST);
+        CHECK(!mount("proc","/proc","proc",0,NULL) || errno==EBUSY);
+    }
+    struct ring r=setup(8);
+    int fd=open("uring-count",O_RDWR|O_CREAT|O_TRUNC,0600);
+    CHECK(fd>=0);
+    char values[]="abc";
+    pid_t low=completion_waiter(&r,1,COUNT_READY);
+    pid_t high=completion_waiter(&r,3,COUNT_READY);
+    struct pollfd poller={.fd=r.fd,.events=POLLIN};
+    CHECK(!poll(&poller,1,0));
+    int status;
+    for (unsigned i=0;i<3;i++) {
+        struct io_uring_sqe sqe={.opcode=IORING_OP_WRITE,.flags=IOSQE_ASYNC,
+            .fd=fd,.addr=(uintptr_t)&values[i],.len=1,.off=i,.user_data=i};
+        push(&r,&sqe);
+        CHECK(enter(&r,1,0,0)==1);
+        if (!i) {
+            CHECK(poll(&poller,1,3000)==1 && poller.revents&POLLIN);
+            joined_waiter(low);
+            CHECK(!waitpid(high,&status,WNOHANG));
+            /* The first slot counts towards the original target of three. */
+            expect(&r,0,1);
+            CHECK(!poll(&poller,1,0));
+        }
+    }
+    joined_waiter(high);
+    unsigned seen=1;
+    for (unsigned i=1;i<3;i++) {
+        struct completion c=pop(&r);
+        CHECK(c.result==1 && c.data<3 && !(seen&(1U<<c.data)));
+        seen|=1U<<c.data;
+    }
+    char bytes[3];
+    CHECK(pread(fd,bytes,3,0)==3 && !memcmp(bytes,values,3));
+    CHECK(!close(fd) && !unlink("uring-count"));
+    destroy(&r);
+    r=setup(4);
+    pid_t interrupted=completion_waiter(&r,2,SIGNAL_RECEIVED);
+    CHECK(!kill(interrupted,SIGUSR1));
+    joined_waiter(interrupted);
+    pid_t timer=completion_waiter(&r,2,TIMER_EXPIRED);
+    struct timespec delay={.tv_nsec=1000000};
+    struct io_uring_sqe expiry={.opcode=IORING_OP_TIMEOUT,.fd=-1,
+        .addr=(uintptr_t)&delay,.len=1,.user_data=22};
+    push(&r,&expiry);
+    CHECK(enter(&r,1,0,0)==1);
+    joined_waiter(timer);
+    struct timespec zero={0};
+    struct io_uring_getevents_arg arg={.ts=(uintptr_t)&zero};
+    CHECK(!syscall(SYS_io_uring_enter,r.fd,0,2,IORING_ENTER_GETEVENTS|IORING_ENTER_EXT_ARG,
+        &arg,sizeof(arg)));
+    expect(&r,22,-ETIME);
+    CHECK(syscall(SYS_io_uring_enter,r.fd,0,2,IORING_ENTER_GETEVENTS|IORING_ENTER_EXT_ARG,
+        &arg,sizeof(arg))==-1 && errno==ETIME);
+    destroy(&r);
+    puts("IO_URING PASS poll and concurrent completion thresholds");
+}
+
+static void resident_read_pair(void)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    unsigned char source[96];
+    for (unsigned i=0;i<sizeof(source);i++) source[i]=(unsigned char)(i+1);
+    unsigned char *output=mmap(NULL,2*page,PROT_READ|PROT_WRITE,
+        MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    int fd=open("uring-pair",O_CREAT|O_TRUNC|O_RDWR,0600);
+    CHECK(output!=MAP_FAILED && fd>=0 && write(fd,source,sizeof(source))==sizeof(source));
+    struct ring r=setup(4);
+    unsigned char *cross=output+page-24;
+    struct io_uring_sqe scalar={.opcode=IORING_OP_READ,.fd=fd,.off=UINT64_MAX,
+        .addr=(uintptr_t)cross,.len=64};
+    memset(output,0,2*page);
+    CHECK(lseek(fd,32,SEEK_SET)==32 && op(&r,scalar)==64 && !memcmp(cross,source+32,64));
+    CHECK(lseek(fd,0,SEEK_CUR)==96);
+    scalar.off=32;
+    CHECK(!madvise(output+page,page,MADV_DONTNEED));
+    CHECK(op(&r,scalar)==64 && !memcmp(cross,source+32,64));
+    memset(cross,0x88,64);
+    CHECK(!mprotect(output+page,page,PROT_NONE));
+    CHECK(op(&r,scalar)==24 && !memcmp(cross,source+32,24));
+    CHECK(lseek(fd,0,SEEK_CUR)==96);
+    CHECK(!mprotect(output+page,page,PROT_READ|PROT_WRITE));
+    for (unsigned i=24;i<64;i++) CHECK(cross[i]==0x88);
+    CHECK(!close(fd) && !unlink("uring-pair") && !munmap(output,2*page));
+    destroy(&r);
+    puts("IO_URING PASS resident, missing and protected second destination page");
 }
 
 static void resident_read_vectors(void)
@@ -844,6 +986,8 @@ int main(void)
     nop_and_overflow();
     completion_reservation_prefix();
     regular_io();
+    completion_thresholds();
+    resident_read_pair();
     resident_read_vectors();
     async_file_drain();
     async_file_wait();

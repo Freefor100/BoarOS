@@ -162,7 +162,8 @@ struct kernel_io_uring {
     struct physical_page_allocator *allocator;
     struct kernel_mutex submit_lock;
     struct kernel_raw_lock cq_lock;
-    struct kernel_wait_queue ready, work;
+    struct kernel_wait_queue ready, completions, work;
+    uint32_t wait_tail, expired_timeouts;
     struct kernel_thread_join worker;
     struct kernel_wait_queue file_ready;
     struct kernel_thread_join file_worker;
@@ -301,7 +302,7 @@ void kernel_io_uring_clock_changed(void)
     __atomic_add_fetch(&wall_generation, 1, __ATOMIC_RELEASE);
     wake_queue(&wall_changed);
 }
-static void notify_batch(struct kernel_io_uring *ring, int events, bool async)
+static void notify_batch(struct kernel_io_uring *ring, int events, bool async, bool wake_waiters)
 {
     if (!events) return;
     if (__atomic_load_n(&ring->has_eventfd, __ATOMIC_ACQUIRE)) {
@@ -312,6 +313,7 @@ static void notify_batch(struct kernel_io_uring *ring, int events, bool async)
             kernel_event_fd_signal(ring->eventfd);
     }
     wake_queue(&ring->ready);
+    if (wake_waiters) wake_queue(&ring->completions);
 }
 
 static void flush_overflow(struct kernel_io_uring *ring)
@@ -416,6 +418,7 @@ int kernel_io_uring_release_file(struct kernel_open_file_description *file)
         kernel_heap_release(ring->heap,entry);
     }
     destroy_waiters(&ring->ready);
+    destroy_waiters(&ring->completions);
     destroy_waiters(&ring->work);
     destroy_waiters(&ring->file_ready);
     while (ring->overflow) {
@@ -625,6 +628,7 @@ static __attribute__((noinline)) int setup_ring(struct kernel_io_uring_call *cal
     error = copy_out(mm, user_params, &params, sizeof(params));
     if (error) goto fail;
     kernel_wait_queue_init(&ring->ready);
+    kernel_wait_queue_init(&ring->completions);
     kernel_wait_queue_init(&ring->work);
     kernel_wait_queue_init(&ring->file_ready);
     ring->work_tail = &ring->work_head;
@@ -1067,9 +1071,14 @@ static void completion_stage(struct kernel_io_uring *ring, struct kernel_io_urin
 static void completion_unstage(struct kernel_io_uring *ring, struct kernel_io_uring_call *call)
 {
     if (!call->staged_completions) return;
-    KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
-    ring->cq_reserved-=call->staged_completions;
-    call->staged_completions=0;
+    bool overflow;
+    {
+        KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+        ring->cq_reserved-=call->staged_completions;
+        call->staged_completions=0;
+        overflow=ring->overflow!=NULL;
+    }
+    if (overflow) wake_queue(&ring->completions);
 }
 static void order_transfer_locked(struct kernel_io_uring *ring,struct uring_order *from,
     struct uring_order *to)
@@ -1117,31 +1126,45 @@ static bool order_blocked_locked(const struct kernel_io_uring *ring,const struct
         (ring->drain==order && ring->order!=order));
 }
 
-static void complete_sqe(struct kernel_io_uring *ring, const struct uring_completion *cqe,
-    struct uring_overflow *spare, bool from_worker,struct uring_order *order)
+/* The caller holds cq_lock. A spare is consumed only by overflow. */
+static struct uring_overflow *publish_completion_locked(struct kernel_io_uring *ring,
+    const struct uring_completion *cqe, struct uring_overflow *spare, bool from_worker)
 {
     bool deferred = from_worker && (ring->flags & URING_DEFER_TASKRUN);
-    bool wake_files;
+    if (!spare) ring->cq_reserved--;
+    if (cqe && (!spare || (!deferred && !ring->overflow &&
+        cq_ready(ring) + ring->cq_reserved < ring->cq_entries))) {
+        publish_locked(ring, cqe);
+        __atomic_store_n(&ring->shared->cq_tail, ring->cq_tail, __ATOMIC_RELEASE);
+    } else if (cqe) {
+        spare->event = *cqe;
+        spare->next = NULL;
+        *ring->overflow_tail = spare;
+        ring->overflow_tail = &spare->next;
+        __atomic_store_n(&ring->has_overflow, 1, __ATOMIC_RELEASE);
+        spare = NULL;
+        __atomic_fetch_or(&ring->shared->sq_flags, deferred ? URING_SQ_TASKRUN : URING_CQ_OVERFLOW,
+            __ATOMIC_RELAXED);
+    }
+    return spare;
+}
+
+enum completion_source { CQ_SUBMITTER, CQ_WORKER, CQ_TIMEOUT };
+static void complete_sqe(struct kernel_io_uring *ring, const struct uring_completion *cqe,
+    struct uring_overflow *spare, enum completion_source source,struct uring_order *order)
+{
+    bool wake_files, unreserved;
     {
         KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
-        if (!spare) ring->cq_reserved--;
-        if (cqe && (!spare || (!deferred && !ring->overflow &&
-            cq_ready(ring) + ring->cq_reserved < ring->cq_entries))) {
-            publish_locked(ring, cqe);
-            __atomic_store_n(&ring->shared->cq_tail, ring->cq_tail, __ATOMIC_RELEASE);
-        } else if (cqe) {
-            spare->event = *cqe;
-            spare->next = NULL;
-            *ring->overflow_tail = spare;
-            ring->overflow_tail = &spare->next;
-            __atomic_store_n(&ring->has_overflow, 1, __ATOMIC_RELEASE);
-            spare = NULL;
-            __atomic_fetch_or(&ring->shared->sq_flags, deferred ? URING_SQ_TASKRUN : URING_CQ_OVERFLOW,
-                __ATOMIC_RELAXED);
-        }
+        /* A skipped success can free the last slot needed by an earlier
+         * overflow. No new completion will be published to wake its waiter. */
+        unreserved=!spare && !cqe && ring->overflow;
+        spare = publish_completion_locked(ring, cqe, spare, source!=CQ_SUBMITTER);
+        if (source==CQ_TIMEOUT) ring->expired_timeouts++;
         wake_files=order_remove_locked(ring,order);
     }
     if (spare) kernel_heap_release(ring->heap, spare);
+    if (unreserved) wake_queue(&ring->completions);
     if (wake_files) wake_queue(&ring->file_ready);
 }
 static void destroy_waiters(struct kernel_wait_queue *queue)
@@ -1335,8 +1358,8 @@ static void run_zcrx(struct uring_pending *request)
     }
     if (publish) {
         cqe.result = result;
-        complete_sqe(ring,&cqe,completed,true,finished?&request->order:NULL);
-        notify_batch(ring, 1, true);
+        complete_sqe(ring,&cqe,completed,CQ_WORKER,finished?&request->order:NULL);
+        notify_batch(ring, 1, true, true);
     }
     if (finished) kernel_heap_release(ring->heap,request);
 }
@@ -1348,6 +1371,7 @@ static void run_pending(struct uring_pending *request)
         return;
     }
     struct kernel_io_uring *ring = request->ring;
+    enum completion_source source=CQ_WORKER;
     int result;
     if (request->signal_recipient) {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
@@ -1366,6 +1390,7 @@ static void run_pending(struct uring_pending *request)
             if (request->dirty) queue_work_locked(request);
             return;
         }
+        if (!request->peer && result==-URING_ETIME) source=CQ_TIMEOUT;
         if (request->peer) {
             struct uring_pending *peer = request->peer;
             peer->peer = request->peer = NULL;
@@ -1378,9 +1403,9 @@ static void run_pending(struct uring_pending *request)
     if (request->signal_recipient) kernel_task_identity_put(request->signal_recipient);
     retire_operand(ring,&request->file);
     struct uring_completion cqe = {.data=request->data, .result=result};
-    complete_sqe(ring,&cqe,request->spare,true,&request->order);
+    complete_sqe(ring,&cqe,request->spare,source,&request->order);
     kernel_heap_release(ring->heap,request);
-    notify_batch(ring,1,true);
+    notify_batch(ring,1,true,true);
 }
 
 static void ring_worker(void *context)
@@ -1827,6 +1852,19 @@ static bool file_operation(const struct uring_submission *entry)
         (entry->error || !entry->file || entry->file->kind==KERNEL_OPEN_FILE_KIND_REGULAR));
 }
 
+/* These entries have already captured their descriptors and always run in
+ * the file worker. Keep vector import and inline-ready reads on their own
+ * paths. A link or drain must retain its original submission boundary. */
+static bool independent_file_work(const struct uring_submission *entry)
+{
+    const struct uring_sqe *sqe=&entry->sqe;
+    return (sqe->opcode==URING_OP_WRITE ||
+            (sqe->opcode==URING_OP_READ && (sqe->flags&URING_ASYNC))) &&
+        !(sqe->flags&(URING_LINK|URING_HARDLINK|URING_DRAIN|URING_BUFFER_SELECT)) &&
+        !entry->may_wait_for_drain && !entry->linked_file && !entry->error &&
+        entry->file && entry->file->kind==KERNEL_OPEN_FILE_KIND_REGULAR;
+}
+
 static int import_file_iov(struct uring_file_item *item,struct uring_file_batch *batch)
 {
     unsigned operation=item->sqe.opcode;
@@ -1943,17 +1981,24 @@ static void file_worker(void *context)
              ((item->sqe.flags&URING_LINK) && (result<0 || short_io)));
         completion.result=result;
         bool publish=!(item->sqe.flags&URING_SKIP_SUCCESS) || result<0;
+        struct uring_overflow *spare;
+        bool more, wake_waiters;
         {
+            /* Cancellation, order and publication use the same lock. The
+             * only consumer of file_ready is this worker, already running. */
             KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
             detach_pending_locked(&item->pending);
             ring->file_pending--;
+            spare = publish_completion_locked(ring, publish ? &completion : NULL,
+                item->pending.spare, true);
+            order_remove_locked(ring, &item->pending.order);
+            wake_waiters = ring->overflow || (int32_t)(ring->cq_tail - ring->wait_tail)>=0;
+            more = ++batch->first < batch->count;
+            if (more) enqueue_file_batch_locked(ring,batch);
         }
-        complete_sqe(ring,publish?&completion:NULL,item->pending.spare,true,&item->pending.order);
-        notify_batch(ring,publish,true);
-        if (++batch->first<batch->count) {
-            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
-            enqueue_file_batch_locked(ring,batch);
-        } else release_file_batch(batch);
+        if (spare) kernel_heap_release(ring->heap, spare);
+        notify_batch(ring,publish,true,wake_waiters);
+        if (!more) release_file_batch(batch);
     }
 }
 
@@ -2025,6 +2070,7 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         .task=kernel_task_current(),.fsize_limit=kernel_task_current_fsize_limit(),.stopping=&ring->stopping};
     kernel_task_identity_get_current_pair(&batch->actor.pid,&batch->actor.tid);
     kernel_task_storage_get(batch->actor.task);
+    bool overflow=false;
     for (unsigned i=0;i<count;i++) {
         struct uring_submission *entry=&entries[i];
         struct uring_file_item *item=&batch->items[i];
@@ -2071,7 +2117,10 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
                 item->buffers=entry->buffers;
                 entry->buffers=NULL;
                 entry->credentials=NULL;
-                if (item->new_spare) ring->cq_reserved--;
+                if (item->new_spare) {
+                    ring->cq_reserved--;
+                    overflow |= ring->overflow!=NULL;
+                }
                 else item->pending.spare=entry->spare;
                 order_transfer_locked(ring,&entry->order,&item->pending.order);
                 attach_pending_locked(ring,&item->pending);
@@ -2083,6 +2132,7 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         }
     }
     if (!error) {
+        if (overflow) wake_queue(&ring->completions);
         wake_queue(&ring->file_ready);
         return 0;
     }
@@ -2121,12 +2171,15 @@ int kernel_io_uring_abort(struct kernel_task *task)
         if (entry->credentials) kernel_credentials_put(entry->credentials);
         put_buffers(entry->buffers);
         struct uring_completion canceled = {.data=entry->sqe.data, .result=-KERNEL_ECANCELED};
-        complete_sqe(ring, &canceled, entry->spare, false,&entry->order);
+        complete_sqe(ring, &canceled, entry->spare, CQ_SUBMITTER,&entry->order);
         call->first++;
     }
     if (call->allocated) kernel_heap_release(ring->heap, call->batch);
     call->allocated = false;
-    if (ring && call->submitted) wake_queue(&ring->ready);
+    if (ring && call->submitted) {
+        wake_queue(&ring->ready);
+        wake_queue(&ring->completions);
+    }
     call->submitted = call->first = 0;
     if (kernel_io_uring_zcrx_release(&call->preparing_zcrx)) return -KERNEL_EIO;
     put_buffers(call->preparing_buffers);
@@ -2244,7 +2297,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
         if (fast && !pending) {
             __atomic_store_n(&ring->shared->sq_head, ring->sq_head, __ATOMIC_RELEASE);
             kernel_lock_release(&submission);
-            notify_batch(ring, 1, false);
+            notify_batch(ring, 1, false, true);
             return (int)fast;
         }
         bool wide = ring->sqe_size == 128;
@@ -2385,6 +2438,17 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             (inline_read && entry->sqe.opcode==URING_OP_READ &&
              (entry->sqe.op_flags&KERNEL_RWF_NOWAIT));
         if (eligible && (file_io || ordered) && !inline_done && !cancel_next && !entry->error) {
+            unsigned span=chain;
+            if (chain==1 && independent_file_work(entry)) {
+                /* Limit the number of pending-index insertions per lock hold. */
+                while (span<8 && i+span<submitted && independent_file_work(&entry[span])) span++;
+            }
+            if (span>chain && !queue_file_batch(ring,call,mm,entry,span,NULL)) {
+                i+=span-1;
+                continue;
+            }
+            /* A speculative group may exceed the remaining queue capacity
+             * or allocation size. Its failure transferred no ownership. */
             int queued=queue_file_batch(ring,call,mm,entry,chain,ready_iov);
             if (!queued) { i+=chain-1;continue; }
             entry->error=queued;
@@ -2454,14 +2518,14 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
         } else cancel_next = (entry->sqe.flags & URING_LINK) && (entry->error || result < 0);
         cqe.result = (int32_t)result;
         int publish = !(entry->sqe.flags & URING_SKIP_SUCCESS) || result < 0;
-        complete_sqe(ring, publish ? &cqe : NULL, entry->spare, false,&entry->order);
+        complete_sqe(ring, publish ? &cqe : NULL, entry->spare, CQ_SUBMITTER,&entry->order);
         call->first++;
         events |= publish;
     }
     if (call->allocated) kernel_heap_release(ring->heap, batch);
     call->allocated = false;
     call->submitted = call->first = 0;
-    notify_batch(ring, events, false);
+    notify_batch(ring, events, false, true);
     return fast || submitted ? (int)(fast + submitted) : resource_error;
 }
 struct uring_getevents_arg {
@@ -2516,18 +2580,37 @@ static int wait_cq(struct kernel_io_uring *ring, struct kernel_task *task,
     if (have_mask && kernel_signal_set_temporary_mask(task, mask, &saved)) __builtin_trap();
     unsigned min = (unsigned)args[2];
     if (min > ring->cq_entries) min = ring->cq_entries;
+    uint32_t target=0, timeouts=0;
+    bool started=false;
     for (;;) {
         flush_overflow(ring);
         struct kernel_wait_token token;
         enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
         {
             KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
-            if (cq_ready(ring) >= min) break;
+            unsigned ready = cq_ready(ring);
+            /* Another consumer can advance the mapped head while we wait.
+             * The original completion target must not move with that head. */
+            if (!started) {
+                target=ring->cq_head+min;
+                timeouts=ring->expired_timeouts;
+                started=true;
+            }
+            if ((int32_t)(ring->cq_tail-target)>=0 || timeouts!=ring->expired_timeouts) break;
+            /* A worker can append deferred completions between flush and
+             * registration. Drain available entries before going to sleep. */
+            if (ring->overflow && ready + ring->cq_reserved < ring->cq_entries) continue;
             if (immediate || kernel_signal_has_pending(task)) {
                 error = cq_ready(ring) ? 0 : immediate ? -URING_ETIME : -KERNEL_EINTR;
                 break;
             }
-            if (kernel_wait_prepare(&ring->ready, deadline, KERNEL_WAIT_INTERRUPTIBLE, &token))
+            /* Poll observers need the first event. GETEVENTS waiters only
+             * need the lowest pending threshold. A departing waiter may leave
+             * a low hint, which costs a recheck until the queue empties. */
+            if (!kernel_wait_queue_registrations(&ring->completions) ||
+                (int32_t)(target-ring->wait_tail)<0)
+                ring->wait_tail=target;
+            if (kernel_wait_prepare(&ring->completions, deadline, KERNEL_WAIT_INTERRUPTIBLE, &token))
                 __builtin_trap();
         }
         if (kernel_wait_park(&token, &reason) || kernel_wait_finish(&token)) __builtin_trap();
