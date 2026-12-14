@@ -518,7 +518,7 @@ enum kernel_syscall_status syscall_handle_restart_syscall(
     }
     if (!kernel_signal_nanosleep_restart(caller, &clock_id, &deadline,
                                          &remaining_address)) {
-        decoded->value = -KERNEL_ENOSYS;
+        decoded->value = -KERNEL_EINTR;
         return KERNEL_SYSCALL_STATUS_OK;
     }
     if(clock_id==2||clock_id<0) {

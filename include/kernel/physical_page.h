@@ -68,6 +68,8 @@ struct kernel_memory_statistics {
     uint64_t dirty, writeback, reclaimable;
 };
 struct physical_page_allocator;
+void kernel_memory_totals(const struct physical_page_allocator *allocator,
+                          struct kernel_memory_statistics *out);
 void kernel_memory_snapshot(const struct physical_page_allocator *allocator,
                             struct kernel_memory_statistics *out);
 

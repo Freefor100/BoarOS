@@ -202,7 +202,7 @@ enum kernel_syscall_status syscall_handle_openat(
         linux_result=syscall_copy_open_how(mm,request->arguments[2],request->arguments[3],how);
         if (!linux_result) status=kernel_files_openat2(files,fs,mm,(int32_t)request->arguments[0],
             request->arguments[1],how[0],how[1],how[2],&linux_result);
-    } else status=kernel_files_openat(files,fs,mm,(int64_t)request->arguments[0],
+    } else status=kernel_files_openat(files,fs,mm,(int32_t)request->arguments[0],
         request->arguments[1],request->arguments[2],request->arguments[3],&linux_result);
     if (status!=KERNEL_FILES_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
@@ -233,7 +233,7 @@ enum kernel_syscall_status syscall_handle_mkdirat(
         kernel_files_mkdirat(files,
                              fs,
                              mm,
-                             (int64_t)request->arguments[0],
+                             (int32_t)request->arguments[0],
                              request->arguments[1],
                              (uint32_t)request->arguments[2],
                              &linux_result) != KERNEL_FILES_STATUS_OK) {
@@ -267,7 +267,7 @@ enum kernel_syscall_status syscall_handle_mknodat(
         kernel_files_mknodat(files,
                              fs,
                              mm,
-                             (int64_t)request->arguments[0],
+                             (int32_t)request->arguments[0],
                              request->arguments[1],
                              (uint32_t)request->arguments[2],
                              (uint32_t)request->arguments[3],
@@ -302,7 +302,7 @@ enum kernel_syscall_status syscall_handle_unlinkat(
         kernel_files_unlinkat(files,
                               fs,
                               mm,
-                              (int64_t)request->arguments[0],
+                              (int32_t)request->arguments[0],
                               request->arguments[1],
                               (uint32_t)request->arguments[2],
                               &linux_result) != KERNEL_FILES_STATUS_OK) {
@@ -334,7 +334,7 @@ enum kernel_syscall_status syscall_handle_symlinkat(
         kernel_task_fs_context_borrow(caller, &fs) != KERNEL_TASK_STATUS_OK ||
         kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK ||
         kernel_files_symlinkat(files, fs, mm, request->arguments[0],
-                               (int64_t)request->arguments[1],
+                               (int32_t)request->arguments[1],
                                request->arguments[2],
                                &linux_result) != KERNEL_FILES_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
@@ -823,7 +823,7 @@ enum kernel_syscall_status syscall_handle_newfstatat(
         kernel_files_fstatat(files,
                              fs,
                              mm,
-                             (int64_t)request->arguments[0],
+                             (int32_t)request->arguments[0],
                              request->arguments[1],
                              request->arguments[2],
                              request->arguments[3],
@@ -1669,8 +1669,8 @@ enum kernel_syscall_status syscall_handle_renameat(
         kernel_task_fs_context_borrow(caller, &fs) != KERNEL_TASK_STATUS_OK ||
         kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    enum kernel_files_status status = kernel_files_renameat(files, fs, mm, (int64_t)request->arguments[0],
-                request->arguments[1], (int64_t)request->arguments[2],
+    enum kernel_files_status status = kernel_files_renameat(files, fs, mm, (int32_t)request->arguments[0],
+                request->arguments[1], (int32_t)request->arguments[2],
                 request->arguments[3], with_flags ? (uint32_t)request->arguments[4] : 0U,
                 &value);
     if (status != KERNEL_FILES_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;

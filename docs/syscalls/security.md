@@ -30,6 +30,8 @@
   long n = syscall(SYS_syslog, 3 /* SYSLOG_ACTION_READ_ALL */, buf, (int)sizeof(buf));
   ```
 - **支持的 `type`（`0..10`，环形缓冲区固定 `16384` 字节 / `512` 条 / 单条至多 `1024` 字节）**：`0(CLOSE)`/`1(OPEN)`（空操作）、`2(READ，阻塞读未读游标)`、`3(READ_ALL，非阻塞读全部)`、`4(READ_CLEAR，读后推进清零游标)`、`5(CLEAR)`、`6(CONSOLE_OFF)`、`7(CONSOLE_ON)`、`8(CONSOLE_LEVEL，级别 1..8)`、`9(SIZE_UNREAD)` 与 `10(SIZE_BUFFER -> 16384)`。其中 `3` 与 `10` 允许非特权用户调用，其余需 **`CAP_SYSLOG`**（`-EPERM`）；`type < 0 || type > 10` 返 `-EINVAL`。
+- **日志容量与未读数据**。`syscall(SYS_syslog, 10, NULL, 0)` 查询环形缓冲区的固定容量，调用核可直接返回。若把第二个参数改为 `9`，查询的是当前未读字节数，必须检查日志读取位置和已经发布的记录。
+
 
 ## `setregid`
 
@@ -236,6 +238,8 @@
   ssize_t getrandom(void *buf, size_t buflen, unsigned int flags);
   ```
 - **支持范围与限制**：BLAKE2s + ChaCha20 伪随机数生成器，单次上限 `0x7ffff000` 字节；`flags` 支持 `0`、`GRND_NONBLOCK(1)`、`GRND_RANDOM(2)` 与 `GRND_INSECURE(4)`（禁止同时设 `GRND_INSECURE | GRND_RANDOM`，含其它位返 `-EINVAL`）。熵池达 256 位前非 `INSECURE` 模式阻塞或返 `-EAGAIN`。
+
+例如 `getrandom(buf, 32, GRND_NONBLOCK)` 请求 32 字节随机数据。可信熵不足时返回 `EAGAIN`。就绪后，每个处理器核都可以直接生成数据。各核在共享锁内取得本次请求的密钥并更新下一次请求使用的密钥，随后在锁外完成剩余的生成工作和用户空间复制。
 
 ## `bpf`
 

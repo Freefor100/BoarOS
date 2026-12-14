@@ -1013,8 +1013,11 @@ test-sched-bandwidth-riscv: $(KERNEL_RV) $(MUSL_STAMP)
 .PHONY: test-log-host
 test-log-host:
 	@mkdir -p build/host
-	cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Itests/host/random -idirafter include tests/host/kernel_log.c kernel/log.c -o build/host/log-test
-	build/host/log-test
+	@set -e; for shift in 12 14; do \
+		cc -D_GNU_SOURCE -DBOAROS_PAGE_SHIFT=$$shift -std=c11 -Wall -Wextra -Werror \
+		    -Itests/host/random -idirafter include tests/host/kernel_log.c kernel/log.c -o build/host/log-test-$$shift; \
+		build/host/log-test-$$shift; \
+	done
 
 .PHONY: test-environment-riscv
 test-environment-riscv: $(KERNEL_RV)

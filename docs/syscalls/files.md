@@ -153,6 +153,8 @@
   ```
 - **支持命令家族**：`FIONBIO`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_GET/SETFLAGS`(`IMMUTABLE|APPEND|NODUMP`)；命名空间 `NS_GET_*`；网络接口及默认路由 `SIOC*`；块设备 `BLK*`，其中 `ioctl(fd, BLKZEROOUT, range)` 通过 `uint64_t range[2]` 接收字节偏移和长度，由设备执行清零；`/dev/loop*` 与 `/dev/loop-control`；TTY/PTY `TC*`/`TIOC*`；`/dev/random`(`RNDGETENTCNT`/`RNDADDENTROPY`)；RTC(`RTC_RD/SET_TIME`/`ALM`/`AIE/UIE`/`WKALM`)；Seccomp 监听通知；Perf FD 与 `inotify`/`fanotify` 的 `FIONREAD`。`BLKDISCARD` 返回 `-EOPNOTSUPP`，其余未接入命令返回 `-ENOTTY`/`-ENOTSUP`。
 
+应用声明 `int bytes` 后，可调用 `ioctl(fd, FIONREAD, &bytes)` 查询可读字节数。内核只取一次快照，查询不会消费数据。普通文件返回文件大小减去当前偏移的有符号整数，偏移超过文件尾 3 字节时结果为 `-3`，调用本身仍返回 0。管道的读端和写端都能查询管道内尚未读出的总字节数。本地数据报套接字报告首条报文的长度，流式和有序分组套接字报告全部剩余正文的长度。
+
 ## `flock`
 
 - **编号与原型**：RV64 / LA64 / AArch64 `32`（[fs/files/flock.c](../../fs/files/flock.c)）
@@ -332,6 +334,8 @@
   ```
 - **支持与限制**：支持 `O_RDONLY/WRONLY/RDWR` 及 `CREAT/EXCL/NOCTTY/TRUNC/APPEND/NONBLOCK/DSYNC/SYNC/DIRECTORY/NOFOLLOW/NOATIME/CLOEXEC/LARGEFILE/PATH/TMPFILE`。**`O_TMPFILE` 仅支持 `tmpfs`/`hugetlbfs`/`ext4`**（其余 `-EOPNOTSUPP`）；**`O_DIRECT` 仅支持块设备及 `ext4`/`vfat`**（其余 `-EINVAL`）。带 `O_PATH` 时按传统行为屏蔽其余多余标志。
 - AArch64 的 `openat`、`openat2` 和 `fcntl` 使用 Linux arm64 的文件标志位。`O_DIRECTORY`、`O_NOFOLLOW`、`O_DIRECT`、`O_LARGEFILE` 分别占第 14、15、16、17 位，`O_TMPFILE` 包含本架构的 `O_DIRECTORY` 位。
+- **相对路径的起点**。在 `openat(AT_FDCWD, "config", O_RDONLY, 0)` 中，`AT_FDCWD` 是有符号整数 `-100`，表示从当前工作目录查找。内核按 32 位有符号整数解释目录描述符。即使 64 位寄存器的高 32 位为零，低 32 位的 `0xffffff9c` 仍表示 `-100`。其他以目录描述符指定查找起点的接口遵循相同约定。
+
 
 ## `close`
 

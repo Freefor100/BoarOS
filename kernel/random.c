@@ -129,8 +129,9 @@ struct kernel_wait_queue *kernel_random_wait_queue(void)
     return &ready_queue;
 }
 
-unsigned kernel_random_credited_bits(void) { return random_state.credited_bits; }
-int kernel_random_ready(void) { return random_state.credited_bits == 256U; }
+unsigned kernel_random_credited_bits(void)
+{ return __atomic_load_n(&random_state.credited_bits, __ATOMIC_ACQUIRE); }
+int kernel_random_ready(void) { return kernel_random_credited_bits() == 256U; }
 int kernel_random_available(void) { return __atomic_load_n(&random_state.seeded, __ATOMIC_ACQUIRE) != 0U; }
 
 void kernel_random_mix(const void *data, size_t size)
@@ -156,9 +157,14 @@ void kernel_random_mix(const void *data, size_t size)
 void kernel_random_credit_bits(unsigned bits)
 {
     uintptr_t irq = arch_interrupt_save();
-    unsigned remaining = 256U - random_state.credited_bits;
-    random_state.credited_bits += bits < remaining ? bits : remaining;
-    if (remaining && kernel_random_ready())
+    unsigned old=kernel_random_credited_bits();
+    unsigned next;
+    do {
+        if (old==256U || !bits) { arch_interrupt_restore(irq); return; }
+        next=old+(bits<256U-old ? bits : 256U-old);
+    } while (!__atomic_compare_exchange_n(&random_state.credited_bits,&old,next,0,
+                                          __ATOMIC_RELEASE,__ATOMIC_RELAXED));
+    if (next==256U)
         (void)kernel_wait_queue_wake_all(kernel_random_wait_queue());
     arch_interrupt_restore(irq);
 }

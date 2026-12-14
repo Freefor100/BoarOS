@@ -92,7 +92,7 @@
 | [`fstatfs`](syscalls/files.md#fstatfs) | 44，已接入 | 44，已接入 | 44，已接入 | 与 `statfs` 相同，按 `fd` 查询所属文件系统统计信息。 |
 | [`truncate`](syscalls/files.md#truncate) | 45，已接入 | 45，已接入 | 45，已接入 | 将 `path` 指向的常规文件截断或零扩展至 `length` 字节，遵循写入权限、追加保护与密封检查。 |
 | [`ftruncate`](syscalls/files.md#ftruncate) | 46，已接入 | 46，已接入 | 46，已接入 | 按可写 `fd` 将文件调整为 `length` 字节，支持常规文件与符合条件的对象。 |
-| [`fallocate`](syscalls/files.md#fallocate) | 47，部分支持 | 47，部分支持 | `ext4` 的区段文件支持预分配、打洞和清零，`tmpfs` 与 `hugetlbfs` 支持预分配和打洞，`overlay` 委托上层。支持设备清零命令的裸块设备接受 `ZERO_RANGE` 及 `ZERO_RANGE \| KEEP_SIZE`。 |
+| [`fallocate`](syscalls/files.md#fallocate) | 47，部分支持 | 47，部分支持 | 47，部分支持 | `ext4` 的区段文件支持预分配、打洞和清零，`tmpfs` 与 `hugetlbfs` 支持预分配和打洞，`overlay` 委托上层。支持设备清零命令的裸块设备接受 `ZERO_RANGE` 及 `ZERO_RANGE \| KEEP_SIZE`。 |
 | [`faccessat`](syscalls/files.md#faccessat) | 48，已接入 | 48，已接入 | 48，已接入 | 使用真实 UID/GID 检查对 `dirfd` 相对路径的访问权（`mode` 支持 `F_OK`、`R_OK`、`W_OK`、`X_OK` 位组合，固定 `flags = 0`）。 |
 | [`chdir`](syscalls/files.md#chdir) | 49，已接入 | 49，已接入 | 49，已接入 | 将进程当前工作目录切换至 `path` 指定的目录，检查目标为目录及执行（搜索）权限。 |
 | [`fchdir`](syscalls/files.md#fchdir) | 50，已接入 | 50，已接入 | 50，已接入 | 通过已打开目录描述符 `fd` 切换工作目录。 |
@@ -179,7 +179,7 @@
 | [`mremap`](syscalls/memory.md#mremap) | 216，部分支持 | 216，部分支持 | 216，部分支持 | 支持 `MREMAP_MAYMOVE`、`MREMAP_FIXED` 与等长 `MREMAP_DONTUNMAP`；但仅限匿名 mmap、hugetlb 或特定 SysV SHM 区域，不支持跨多 VMA 的等长 `MREMAP_FIXED` 搬移与 `ELF_PRIVATE` VMA（返回 `-EOPNOTSUPP`）。 |
 | [`mmap`](syscalls/memory.md#mmap) | 222，部分支持 | 222，部分支持 | 222，部分支持 | 支持匿名映射与文件/大页/`secretmem`/`io_uring`/`bpf` 映射/`AF_PACKET` 环形区后备的 `MAP_SHARED`、`MAP_PRIVATE`、`MAP_SHARED_VALIDATE`；支持 `PROT_READ/WRITE/EXEC`（AArch64 另支持 `PROT_BTI` 与 `PROT_MTE`）、`MAP_FIXED`/`FIXED_NOREPLACE`/`GROWSDOWN`/`LOCKED`/`POPULATE`/`STACK`/`HUGETLB`；忽略未实现修饰位或对特殊组合返回错误。 |
 | [`mprotect`](syscalls/memory.md#mprotect) | 226，已接入 | 226，已接入 | 226，已接入 | 按页对齐修改连续映射范围的访问保护位：支持 `PROT_NONE`、`PROT_READ`、`PROT_WRITE`、`PROT_EXEC` 、`PROT_GROWSDOWN`（AArch64 另支持 `PROT_BTI` 与 `PROT_MTE`）（禁止突破 VMA 最大许可权）；`PROT_GROWSUP` 等未知位返回 `-EINVAL`。 |
-| [`msync`](syscalls/memory.md#msync) | 227，已接入 | 227，已接入 | 同步共享文件映射修改：支持 `MS_ASYNC`、`MS_SYNC` 与 `MS_INVALIDATE`（拒绝 `ASYNC \| SYNC`，锁定页遇 `INVALIDATE` 返回 `-EBUSY`，存在空洞返回 `-ENOMEM`）。 |
+| [`msync`](syscalls/memory.md#msync) | 227，已接入 | 227，已接入 | 227，已接入 | 同步共享文件映射修改：支持 `MS_ASYNC`、`MS_SYNC` 与 `MS_INVALIDATE`（拒绝 `ASYNC \| SYNC`，锁定页遇 `INVALIDATE` 返回 `-EBUSY`，存在空洞返回 `-ENOMEM`）。 |
 | [`mlock`](syscalls/memory.md#mlock) | 228，已接入 | 228，已接入 | 228，已接入 | 将覆盖区间 `[addr, addr + len)` 的所有映射页锁定在物理内存中并立即缺页填装，受 `RLIMIT_MEMLOCK` 配额约束。 |
 | [`munlock`](syscalls/memory.md#munlock) | 229，已接入 | 229，已接入 | 229，已接入 | 解除区间页面的内存锁定标志与未来锁定状态并归还 `RLIMIT_MEMLOCK` 记账。 |
 | [`mlockall`](syscalls/memory.md#mlockall) | 230，已接入 | 230，已接入 | 230，已接入 | 锁定进程现有与/或未来所有映射：`flags` 支持 `MCL_CURRENT(1)`、`MCL_FUTURE(2)` 与 `MCL_ONFAULT(4)` 合法组合，受 `RLIMIT_MEMLOCK` 限制。 |
@@ -227,7 +227,7 @@
 | [`sched_get_priority_max`](syscalls/process.md#sched_get_priority_max) | 125，已接入 | 125，已接入 | 125，已接入 | 返回指定策略允许的最大静态优先级（`FIFO`/`RR` 返回 `99`；`OTHER`/`BATCH`/`IDLE`/`DEADLINE`/`EXT` 返回 `0`）。 |
 | [`sched_get_priority_min`](syscalls/process.md#sched_get_priority_min) | 126，已接入 | 126，已接入 | 126，已接入 | 返回指定策略允许的最小静态优先级（`FIFO`/`RR` 返回 `1`；其余合法策略返回 `0`）。 |
 | [`sched_rr_get_interval`](syscalls/process.md#sched_rr_get_interval) | 127，已接入 | 127，已接入 | 127，已接入 | 读取调度时间片：`SCHED_RR` 返回轮转片长（受 `sched_rr_timeslice_ms` 控制，默认 `100ms`），公平类返回 `10ms`，`FIFO`/`DEADLINE` 返回 `0`。 |
-| [`restart_syscall`](syscalls/process.md#restart_syscall) | 128，已接入 | 128，已接入 | 128，已接入 | 由信号处理返回跳板触发，按任务重启上下文继续此前被信号中断的 `futex` 限时等待、`nanosleep`/`clock_nanosleep` 或 CPU 时钟休眠；无活跃记录返回 `-ENOSYS`。 |
+| [`restart_syscall`](syscalls/process.md#restart_syscall) | 128，已接入 | 128，已接入 | 128，已接入 | 线程恢复运行后，内核按原来的截止时间继续限时等待或睡眠。当前线程没有待恢复的调用时返回 `-EINTR`。 |
 | [`setpriority`](syscalls/process.md#setpriority) | 140，已接入 | 140，已接入 | 140，已接入 | 按 `PRIO_PROCESS(0)`/`PRIO_PGRP(1)`/`PRIO_USER(2)` 设置 `nice` 值（截断至 `[-20, 19]`；提高优先级或跨主操作受 `CAP_SYS_NICE` / `RLIMIT_NICE` 检查）。 |
 | [`getpriority`](syscalls/process.md#getpriority) | 141，已接入 | 141，已接入 | 141，已接入 | 查询目标作用域内最高优先级，遵循 Linux 偏置编码返回值 `20 - nice`（即 `1..40`）。 |
 | [`reboot`](syscalls/process.md#reboot) | 142，部分支持 | 142，部分支持 | 142，部分支持 | 校验魔数与 `CAP_SYS_BOOT` 后支持 `RESTART`、`HALT`、`POWER_OFF`、`RESTART2`、`CAD_ON`、`CAD_OFF` 及子 PID 命名空间关停；`SW_SUSPEND` 与 `KEXEC` 返回 `-EINVAL`。 |
@@ -414,7 +414,7 @@
 | [`add_key`](syscalls/security.md#add_key) | 217，已接入 | 217，已接入 | 217，已接入 | 创建或更新密钥并挂载到目标密钥环（支持 `"keyring"`、`"user"`、`"logon"` 类型，遵循每用户密钥数与字节配额限制）。 |
 | [`request_key`](syscalls/security.md#request_key) | 218，部分支持 | 218，部分支持 | 218，部分支持 | 搜索调用者进程/会话/线程/用户密钥环链路（深度 `6`）；尚未提供 `/sbin/request-key` 用户态 upcall，带 `callout_info` 未命中时直接植入 60 秒负密钥并返回 `-ENOKEY`。 |
 | [`keyctl`](syscalls/security.md#keyctl) | 219，部分支持 | 219，部分支持 | 219，部分支持 | 支持密钥管理 `0..11`、`14`、`15`、`17`、`21`、`31`（查找、加入、更新、吊销、属主、权限、描述、清空、链接/解链、搜索、读取、超期、能力查询等）；upcall 实例化类命令返 `-EINVAL`/`-EPERM`，`SESSION_TO_PARENT` 及扩展加密命令返 `-EOPNOTSUPP`。 |
-| [`seccomp`](syscalls/security.md#seccomp) | 277，部分支持 | 277，部分支持 | 支持严格模式 `SET_MODE_STRICT`、经典 BPF 过滤器模式 `SET_MODE_FILTER`（含 `TSYNC`/`TSYNC_ESRCH`/`NEW_LISTENER`/`WAIT_KILLABLE_RECV` 及用户态通知 ioctl）、`GET_ACTION_AVAIL` 与 `GET_NOTIF_SIZES`；不支持 `FILTER_FLAG_LOG`/`SPEC_ALLOW` 与 `RET_LOG`/`BPF_RET\|X`。 |
+| [`seccomp`](syscalls/security.md#seccomp) | 277，部分支持 | 277，部分支持 | 277，部分支持 | 支持严格模式 `SET_MODE_STRICT`、经典 BPF 过滤器模式 `SET_MODE_FILTER`（含 `TSYNC`/`TSYNC_ESRCH`/`NEW_LISTENER`/`WAIT_KILLABLE_RECV` 及用户态通知 ioctl）、`GET_ACTION_AVAIL` 与 `GET_NOTIF_SIZES`；不支持 `FILTER_FLAG_LOG`/`SPEC_ALLOW` 与 `RET_LOG`/`BPF_RET\|X`。 |
 | [`getrandom`](syscalls/security.md#getrandom) | 278，已接入 | 278，已接入 | 278，已接入 | 基于 BLAKE2s 播种的 ChaCha20 生成器向用户写入至多 `0x7ffff000` 字节随机数据；支持 `GRND_NONBLOCK(1)`、`GRND_RANDOM(2)`、`GRND_INSECURE(4)` 合法组合，熵不足 `< 256` 位时阻塞或返回 `-EAGAIN`。 |
 | [`bpf`](syscalls/security.md#bpf) | 280，部分支持 | 280，部分支持 | 280，部分支持 | 支持 eBPF 映射（12 种映射含 `HASH/ARRAY/PROG_ARRAY/PERF_EVENT_ARRAY/PERCPU/STACK_TRACE/LRU/QUEUE/STACK/RINGBUF`）、验证器与解释器 VM（5 类程序、30 余个辅助函数）、BTF 加载、固定/批操作、`BPF_RAW_TRACEPOINT_OPEN` 与 `BPF_LINK_CREATE(BPF_PERF_EVENT)`；暂不支持 JIT 编译、kprobe 挂接及部分新链接/迭代命令。 |
 

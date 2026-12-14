@@ -27,8 +27,37 @@
 static void expect(ssize_t value,int error){CHECK(value==-1&&errno==error);}
 static void put(int fd,uint64_t value){CHECK(write(fd,&value,8)==8);}
 static uint64_t get(int fd){uint64_t value=0;CHECK(read(fd,&value,8)==8);return value;}
+static void immediate_sets(void)
+{
+    int first=eventfd(0,EFD_NONBLOCK), other=eventfd(1,EFD_NONBLOCK);
+    CHECK(first>=0 && other>=0);
+    int last=fcntl(other,F_DUPFD,129);
+    CHECK(last>=129 && last<FD_SETSIZE);
+    struct pollfd p[66];
+    for (unsigned i=0;i<66;i++) p[i]=(struct pollfd){first,POLLIN,0};
+    p[1].fd=-1;
+    p[64].fd=last;
+    p[65].fd=other;
+    CHECK(poll(p,66,0)==2 && !p[1].revents && p[64].revents==POLLIN && p[65].revents==POLLIN);
+    fd_set r,w;
+    FD_ZERO(&r);FD_SET(first,&r);FD_SET(last,&r);w=r;
+    struct timespec zero={0};
+    CHECK(pselect(last+1,&r,&w,NULL,&zero,NULL)==3);
+    CHECK(!FD_ISSET(first,&r) && FD_ISSET(last,&r) && FD_ISSET(first,&w) && FD_ISSET(last,&w));
+    int pipefd[2];
+    CHECK(!pipe(pipefd) && write(pipefd[1],"x",1)==1);
+    p[65].fd=pipefd[0];
+    CHECK(poll(p,66,0)==2 && p[64].revents==POLLIN && p[65].revents==POLLIN);
+    FD_SET(pipefd[0],&r);
+    CHECK(pselect(last+1,&r,NULL,NULL,&zero,NULL)==2 && FD_ISSET(pipefd[0],&r) && FD_ISSET(last,&r));
+    CHECK(!close(last));
+    CHECK(poll(p,66,0)==2 && p[64].revents==POLLNVAL);
+    expect(pselect(last+1,&r,NULL,NULL,&zero,NULL),EBADF);
+    CHECK(!close(pipefd[0]) && !close(pipefd[1]) && !close(first) && !close(other));
+}
 static void event_counter(void)
 {
+    immediate_sets();
     int fd=eventfd(3,EFD_NONBLOCK|EFD_CLOEXEC);CHECK(fd>=0);CHECK(fcntl(fd,F_GETFD)==FD_CLOEXEC);
     CHECK((fcntl(fd,F_GETFL)&(O_ACCMODE|O_NONBLOCK))==(O_RDWR|O_NONBLOCK));
     struct stat s;CHECK(!fstat(fd,&s)&&(s.st_mode&0777)==0600);

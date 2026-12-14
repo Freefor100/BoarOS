@@ -13,7 +13,6 @@ enum kernel_syscall_status syscall_handle_getrandom(
     struct kernel_task *caller, const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded)
 {
-    KERNEL_SERVICE_SCOPE(service);
     uint64_t address = request->arguments[0];
     size_t size = request->arguments[1], total = 0;
     unsigned flags = (unsigned)request->arguments[2];
@@ -24,7 +23,10 @@ enum kernel_syscall_status syscall_handle_getrandom(
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value = -KERNEL_EINVAL;
     if ((flags & ~7U) || (flags & 6U) == 6U) return KERNEL_SYSCALL_STATUS_OK;
-    if (!(flags & 4U)) {
+    /* Entropy readiness is monotonic. Only waiting for the first seed
+     * uses the service CPU. Key updates have their own cross-CPU lock. */
+    if (!(flags & 4U) && !kernel_random_ready()) {
+        KERNEL_SERVICE_SCOPE(service);
         int result = kernel_random_wait_ready(flags & 1U);
         if (result) {
             if (result == -KERNEL_EINTR) {
