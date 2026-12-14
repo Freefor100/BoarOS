@@ -11845,11 +11845,12 @@ int kernel_mm_munlockall(struct kernel_mm *mm)
     return 0;
 }
 
-static void mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
+static int mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
     unsigned count, unsigned char *present)
 {
     uint64_t end = start + (uint64_t)count * BOAROS_PAGE_SIZE;
     uint64_t cursor = start;
+    unsigned owned = 0;
     memset(present, 0, count);
     KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
     while (cursor < end) {
@@ -11861,9 +11862,11 @@ static void mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
         /* A huge leaf can start before the range and end after it. */
         if (found < first) found = first;
         uint64_t last = cursor < end ? cursor : end;
-        memset(present + ((found - start) >> BOAROS_PAGE_SHIFT), 1,
-            (last - found) >> BOAROS_PAGE_SHIFT);
+        unsigned pages = (unsigned)((last - found) >> BOAROS_PAGE_SHIFT);
+        memset(present + ((found - start) >> BOAROS_PAGE_SHIFT), 1, pages);
+        owned += pages;
     }
+    return owned == count;
 }
 
 static void mincore_backing_pages(struct kernel_mm *mm,
@@ -11959,10 +11962,17 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
             }
         } else if (vma.kind == KERNEL_VMA_KIND_ANON_SHARED || vma.kind == KERNEL_VMA_KIND_SYSV_SHM)
             object = vma.backing;
-        mincore_owned_pages(record, address, batch, present);
+        int all_owned = mincore_owned_pages(record, address, batch, present);
         if (vma.kind == KERNEL_VMA_KIND_HUGETLB_SHARED && !file)
             mincore_huge_pages(vma.backing, offset, batch, present);
-        if (file || object) {
+        /* The MM writer still fixes the VMA and owned translations.
+         * For an ordinary fully resident batch, even denying cache
+         * disclosure would return the same ones. Do not borrow or inspect
+         * the backing object when no bit depends on its state. */
+        int needs_backing = !all_owned ||
+            (vma.flags & (KERNEL_VMA_THP_TRACKED | KERNEL_VMA_SECRET)) ||
+            vma.role == KERNEL_VMA_ROLE_HUGETLB_FILE || vma.kind == KERNEL_VMA_KIND_ELF_PRIVATE;
+        if ((file || object) && needs_backing) {
             uint64_t generation = kernel_vma_set_generation(record->vmas);
             if (borrow && (*borrow == UINT32_MAX || ++*borrow == 0)) __builtin_trap();
             if (object && kernel_memory_object_acquire(object)) __builtin_trap();
