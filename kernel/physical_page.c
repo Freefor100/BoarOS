@@ -1650,10 +1650,10 @@ static bool take_local_base(uint64_t *slot, uint64_t *address)
     uint64_t range = __atomic_load_n(slot, __ATOMIC_RELAXED);
     while (range) {
         unsigned count = range & BOAROS_PAGE_MASK;
-        uint64_t remaining = count > 1 ? range - 1 : 0;
+        uint64_t remaining = count > 1 ? range + BOAROS_PAGE_SIZE - 1 : 0;
         if (__atomic_compare_exchange_n(slot, &range, remaining, false,
                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *address = (range & ~(uint64_t)BOAROS_PAGE_MASK) + (count - 1U) * BOAROS_PAGE_SIZE;
+            *address = range & ~(uint64_t)BOAROS_PAGE_MASK;
             return true;
         }
     }
@@ -1889,8 +1889,9 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
         physical_page_release_fatal(a, address, order, "available-count", address);
     struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[owner.first]);
     if(charge)kernel_cgroup_memory_release(charge,pages);
-    tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
-    mark_head(a, owner.first, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
+    /* A parent that merges again never becomes a free-list head. Clear
+     * children on the way up and publish the final free node once. */
+    uint32_t original=owner.first;
     while (owner.order < owner.root->order)
     {
         uint64_t sibling = (owner.node & 1U) ? owner.node + 1 : owner.node - 1;
@@ -1913,9 +1914,6 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
             if (buddy < owner.first)
                 owner.first = buddy;
             owner.order++;
-            tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
-            mark_head(a, owner.first, owner.order, PHYSICAL_PAGE_STATE_FREE_HEAD,
-                      work);
         }
         else
         {
@@ -1930,6 +1928,10 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
             break;
         }
     }
+    if (owner.first!=original)
+        mark_head(a, original, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
+    tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
+    mark_head(a, owner.first, owner.order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
     if (!free_insert(a, owner.first, owner.order, work))
         physical_page_release_fatal(a, address, order, "free-list-insert",
                                     owner_address(&owner));
@@ -2225,6 +2227,49 @@ static int physical_page_release_pair(struct physical_page_allocator *a,uint64_t
     return 1;
 }
 
+/* One level of an aligned subtree occupies contiguous three-bit fields.
+ * Up to 16 nodes fit in seven bytes, including an unaligned first bit.
+ * Validate the whole level before changing anything in the subtree. */
+static inline int tree_level_matches(const struct physical_page_allocator *a,
+    const struct physical_page_root *root, uint64_t first, unsigned count,
+    unsigned state, struct page_work *work)
+{
+    uint64_t index=root->node_offset+first;
+    if (first+count>2*order_page_count(root->order)-1 || index+count>a->tree_nodes)
+        __builtin_trap();
+    uint64_t start=index*3;
+    unsigned shift=start&7U;
+    const unsigned char *p=a->tree+(start>>3);
+    uint64_t bits=0;
+    for (unsigned i=0;i<shift+count*3U;i+=8)
+        bits|=(uint64_t)*p++<<i;
+    uint64_t mask=(UINT64_C(1)<<(3*count))-1;
+#if BOAROS_COST_DIAGNOSTICS
+    work->checked+=count;
+#else
+    (void)work;
+#endif
+    return ((bits>>shift)&mask)==(mask/7U)*state;
+}
+
+static inline void tree_clear_level(struct physical_page_allocator *a,
+    const struct physical_page_root *root,uint64_t first,unsigned count,struct page_work *work)
+{
+    uint64_t bit=(root->node_offset+first)*3;
+    unsigned shift=bit&7U;
+    unsigned char *p=a->tree+(bit>>3);
+    uint64_t mask=((UINT64_C(1)<<(3*count))-1)<<shift;
+    do {
+        *p++ &= (unsigned char)~mask;
+        mask>>=8;
+    } while (mask);
+#if BOAROS_COST_DIAGNOSTICS
+    work->written+=count;
+#else
+    (void)work;
+#endif
+}
+
 /* An ordered run can retire its complete subtree with one free-list insert.
  * Only base pages whose sole owner is returning in this batch may join. */
 static unsigned release_contiguous_base_pages(struct physical_page_allocator *a,
@@ -2253,20 +2298,18 @@ static unsigned release_contiguous_base_pages(struct physical_page_allocator *a,
         for (unsigned i = 0; i < pages; i++) {
             const struct physical_page_metadata *m = &a->metadata[first+i];
             if (m->state != PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || m->order ||
-                m->reference_count != 1 || m->cache_state ||
-                tree_get(a,root,leaf+i,work) != BUDDY_ALLOCATED)
+                m->reference_count != 1 || m->cache_state || !head_links_valid(m))
                 return 0;
         }
+        if (!tree_level_matches(a,root,leaf,pages,BUDDY_ALLOCATED,work)) return 0;
         uint64_t parent = leaf;
         for (unsigned width = pages; width > 1;) {
             parent = (parent - 1U) / 2U;
             width >>= 1;
-            for (unsigned i = 0; i < width; i++)
-                if (tree_get(a,root,parent+i,work)!=BUDDY_SPLIT) return 0;
+            if (!tree_level_matches(a,root,parent,width,BUDDY_SPLIT,work)) return 0;
         }
         for (unsigned width = pages; width > 1; width >>= 1) {
-            for (unsigned i = 0; i < width; i++)
-                tree_set(a,root,leaf+i,BUDDY_INACTIVE,work);
+            tree_clear_level(a,root,leaf,width,work);
             leaf = (leaf - 1U) / 2U;
         }
         struct buddy_owner owner = {root,leaf,first,order,BUDDY_ALLOCATED};

@@ -58,19 +58,29 @@ static unsigned random_next(unsigned *state)
 { *state ^= *state << 13; *state ^= *state >> 17; *state ^= *state << 5; return *state; }
 static void check_local_reserve(unsigned id)
 {
-    uint64_t before = physical_page_available(&allocator), page;
-    barrier();
-    assert(physical_page_try_base(&allocator, &page));
-    barrier();
-    if (!id) {
-        assert(physical_page_available(&allocator) == before - thread_count * PHYSICAL_PAGE_BASE_BATCH);
-        physical_page_drain_base_spares(&allocator);
-        assert(physical_page_available(&allocator) == before - thread_count);
+    uint64_t before = physical_page_available(&allocator), pages[PHYSICAL_PAGE_BASE_BATCH];
+    for (unsigned n=1;n<=PHYSICAL_PAGE_BASE_BATCH;++n) {
+        barrier();
+        for (unsigned k=0;k<n;k++) {
+            assert(physical_page_try_base(&allocator, &pages[k]));
+            assert(pages[k]==pages[0]+(uint64_t)k*BOAROS_PAGE_SIZE);
+        }
+        barrier();
+        if (!id) {
+            assert(physical_page_available(&allocator) == before - thread_count * PHYSICAL_PAGE_BASE_BATCH);
+            physical_page_drain_base_spares(&allocator);
+            assert(physical_page_available(&allocator) == before - thread_count*n);
+        }
+        barrier();
+        for (unsigned k=0;k<n;k++) {
+            uint32_t refs;
+            assert(!physical_page_reference_count(&allocator, pages[k], &refs) && refs == 1);
+        }
+        physical_page_release_batch(&allocator,pages,n);
+        barrier();
+        assert(physical_page_available(&allocator)==before);
     }
     barrier();
-    uint32_t refs;
-    assert(!physical_page_reference_count(&allocator, page, &refs) && refs == 1);
-    assert(!physical_page_release(&allocator, page));
 }
 static void *worker(void *argument)
 {
