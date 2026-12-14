@@ -118,7 +118,8 @@
   ```c
   int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
   ```
-- **支持的查询选项**：覆盖上述全部可写选项外，另支持只读查询 **`SO_TYPE(3)`、`SO_ERROR(4，读后清零)`、`SO_PEERCRED(17，12B)`、`SO_ACCEPTCONN(30)`、`IP_MTU(14)`、`TCP_INFO(11，232 字节)`、`PACKET_STATISTICS(6，读后清零)` 与 `PACKET_HDRLEN(11)`**。其它层或未知选项返 `-ENOPROTOOPT`（TCP 查询外层选项返 `-EOPNOTSUPP`）。
+- **支持的查询选项**：覆盖上述全部可写选项外，另支持只读查询 **`SO_TYPE(3)`、`SO_ERROR(4，读后清零)`、`SO_PEERCRED(17，12B)`、`SO_ACCEPTCONN(30)`、`SO_PROTOCOL(38)`、`SO_DOMAIN(39)`、`IP_MTU(14)`、`TCP_INFO(11，232 字节)`、`PACKET_STATISTICS(6，读后清零)` 与 `PACKET_HDRLEN(11)`**。其它层或未知选项返 `-ENOPROTOOPT`（TCP 查询外层选项返 `-EOPNOTSUPP`）。
+- **套接字身份**：`SO_DOMAIN` 返回地址族，`SO_PROTOCOL` 返回创建时选定的协议编号，两者均为整数，连接与关闭流程不改变它们。对 `AF_PACKET`，用于筛选接收帧的以太类型不属于这个编号。
 
 ## `shutdown`
 

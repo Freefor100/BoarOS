@@ -277,7 +277,7 @@ struct kernel_socket {
     unsigned gc_mark, passcred;
     uint32_t netlink_references, record_memory, netlink_port;
     uint32_t diagnostic_inode, diagnostic_uid;
-    uint8_t netlink_admin, netlink_protocol;
+    uint8_t netlink_admin, protocol;
     struct kernel_socket *netlink_next;
     struct kernel_socket *packet_next, **packet_previous;
     struct socket_packet_options *packet_options;
@@ -3912,6 +3912,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->heap = listener->heap;
     child->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
     child->family = listener->family;
+    child->protocol = listener->protocol;
     child->v6only = listener->v6only;
     child->rx_limit = listener->rx_limit;
     child->tx_limit = listener->tx_limit;
@@ -4039,7 +4040,7 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         }
         socket->netlink_references=1;
         if(family==KERNEL_SOCKET_AF_NETLINK) {
-            socket->netlink_protocol=(uint8_t)protocol;
+            socket->protocol=(uint8_t)protocol;
             socket->netlink_admin=kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN);
         }
         socket->rx_limit=socket->tx_limit=212992;
@@ -4061,6 +4062,8 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     socket->type = (uint8_t)type;
     socket->family = (uint8_t)family;
     socket->domain = KERNEL_SOCKET_DOMAIN_INET;
+    socket->protocol = type==SOCKET_STREAM ? IP_PROTO_TCP :
+        type==SOCKET_DGRAM ? IP_PROTO_UDP : (uint8_t)protocol;
     socket->rx_limit = type==SOCKET_DGRAM ? UDP_RECEIVE_DEFAULT : 65536U;
     socket->tx_limit = SOCKET_DEFAULT_SEND_LIMIT;
     socket->ipv4_ttl=64;socket->multicast_ttl=1;
@@ -4435,7 +4438,7 @@ static int netlink_bind(struct kernel_socket *socket,uint32_t port,int automatic
     for(;;) {
         int used=!selected;
         for(struct kernel_socket *p=netlink_ports;p;p=p->netlink_next)
-            if(p->netns_tag==socket->netns_tag && p->netlink_protocol==socket->netlink_protocol &&
+            if(p->netns_tag==socket->netns_tag && p->protocol==socket->protocol &&
                p->netlink_port==selected) {used=1;break;}
         if(!used)break;
         if(port)return -KERNEL_EADDRINUSE;
@@ -7127,7 +7130,7 @@ static int netlink_send(struct kernel_socket_write_request *request)
     const size_t size=request->payload_size;
     struct route_header h;
     bool small=false;
-    int diagnostic=socket->netlink_protocol==KERNEL_SOCKET_NETLINK_SOCK_DIAG;
+    int diagnostic=socket->protocol==KERNEL_SOCKET_NETLINK_SOCK_DIAG;
     if (!diagnostic && size>=sizeof(h) && size<=sizeof(ack)-sizeof(h)-sizeof(int32_t)) {
         memcpy(&h,input->data,sizeof(h));
         small=h.length>=sizeof(h) && h.length<=size && size<=route_align(h.length) &&
@@ -9069,6 +9072,8 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
 int kernel_socket_set_option(struct kernel_socket *socket,
     enum kernel_socket_option option, int value)
 {
+    if (option==KERNEL_SOCKET_DOMAIN || option==KERNEL_SOCKET_PROTOCOL)
+        return -KERNEL_ENOPROTOOPT;
     if (option==KERNEL_SOCKET_IPV4_RECVERR) return socket_set_ipv4_recverr(socket,value);
     if (option==KERNEL_SOCKET_REUSEPORT) return socket_set_reuseport(socket,value);
     if (option==KERNEL_SOCKET_IPV4_HDRINCL) return socket_set_ipv4_hdrincl(socket,value);
@@ -9185,7 +9190,10 @@ int kernel_socket_get_option(struct kernel_socket *socket,
         *value=(int)(option==KERNEL_SOCKET_KEEPCNT?policy:policy/1000U);
         return 0;
     }
+    /* Identity survives a transport control block's retirement. */
     if (option==KERNEL_SOCKET_TYPE) { *value=socket->type;return 0; }
+    if (option==KERNEL_SOCKET_DOMAIN) { *value=socket->family;return 0; }
+    if (option==KERNEL_SOCKET_PROTOCOL) { *value=socket->protocol;return 0; }
     if (option==KERNEL_SOCKET_MAXSEG) {
         if(!kernel_socket_is_tcp(socket))return -KERNEL_ENOPROTOOPT;
         struct kernel_socket_protocol_scope protocol;socket_protocol_enter(&protocol,socket);

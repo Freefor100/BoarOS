@@ -321,6 +321,8 @@ static int socket_option(int level, int name, enum kernel_socket_option *option)
         case 30: *option = KERNEL_SOCKET_ACCEPTCONN; return 0;
         case 32: *option = KERNEL_SOCKET_SNDBUFFORCE; return 0;
         case 33: *option = KERNEL_SOCKET_RCVBUFFORCE; return 0;
+        case 38: *option = KERNEL_SOCKET_PROTOCOL; return 0;
+        case 39: *option = KERNEL_SOCKET_DOMAIN; return 0;
         }
     } else if (level == LINUX_IPPROTO_TCP) {
         if (name == 1) { *option = KERNEL_SOCKET_NODELAY; return 0; }
