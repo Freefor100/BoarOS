@@ -19,7 +19,7 @@ struct futex_bucket futex_buckets[FUTEX_BUCKETS];
 struct kernel_wait_queue futex_wait_queues[FUTEX_WAIT_QUEUES];
 enum { FUTEX_WAKE_SHORT_QUEUE = 16 };
 
-#if defined(__loongarch__) && BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+#if BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
 /* An untimed wait may immediately follow a private wake on the same word.
  * Remember only the last remote handoff on this CPU, never a peer pointer.
  * The dispatch stamp discards the hint across a context switch. */
@@ -408,9 +408,6 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                 futex_key_release(&key);
                 return -KERNEL_EAGAIN;
             }
-#if defined(__loongarch__) && BOAROS_USER_SMP
-            if (!*status) await_remote_reply(task, &key);
-#endif
             goto finish_wait;
         }
         goto slow_lock;
@@ -496,6 +493,10 @@ finish_wait:
         kernel_futex_request_release(&request);
         return 0;
     }
+#if BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+    if (private && !has_timeout && !(operation & FUTEX_NUMA_KEY))
+        await_remote_reply(task, &key);
+#endif
     enum kernel_wait_wake_reason reason;
     *status = kernel_wait_park_and_finish(&request.token, &reason);
     if (*status && kernel_wait_finish(&request.token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
@@ -588,7 +589,7 @@ static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
             if (handled) {
                 if (detached > 0) {
                     if (kernel_wait_notify(&token, KERNEL_WAIT_WOKEN)) __builtin_trap();
-#if defined(__loongarch__) && BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+#if BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
                     remember_remote_wake(&key, token.task);
 #endif
                     kernel_wait_task_unpin(token.task);
