@@ -363,8 +363,8 @@ static inline uint32_t mm_sync_targets(const struct kernel_mm_record *record, in
 #endif
 }
 
-/* A writable PTE is also readable on both supported architectures. RISC-V
- * Linux records VM_READ too, as VM_WRITE alone denotes a shadow stack. */
+/* A writable user page is readable in hardware. Only RISC-V also records
+ * VM_READ in the VMA, as VM_WRITE alone denotes a shadow stack there. */
 static inline uint32_t add_read_to_write(uint32_t permissions)
 {
     return (permissions & KERNEL_MM_WRITE) ? permissions | KERNEL_MM_READ : permissions;
@@ -372,7 +372,7 @@ static inline uint32_t add_read_to_write(uint32_t permissions)
 
 static inline uint32_t user_effective_permissions(uint32_t permissions)
 {
-#if defined(BOAROS_ARCH_LOONGARCH)
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
     return add_read_to_write(permissions);
 #else
     return permissions;
@@ -381,7 +381,7 @@ static inline uint32_t user_effective_permissions(uint32_t permissions)
 
 static inline uint32_t user_vma_permissions(uint32_t permissions)
 {
-#if defined(BOAROS_ARCH_LOONGARCH)
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
     return permissions;
 #else
     return add_read_to_write(permissions);
