@@ -751,6 +751,9 @@ void netif_invoke_ext_callback(struct netif* netif, netif_nsc_reason_t reason, c
 #if LWIP_HAVE_LOOPIF && (LWIP_TESTMODE || defined(BOAROS_LWIP_LOOPBACK_MSS))
 struct netif* netif_get_loopif(void);
 int boaros_netif_add_loopback(struct netif *);
+#if LWIP_IPV6
+int boaros_netif_is_loopback(const struct netif *);
+#endif
 #endif
 
 
