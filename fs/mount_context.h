@@ -17,6 +17,17 @@ struct kernel_mount_parameters {
     uint32_t creator_umask;
     bool creator_umask_set;
 };
+static inline void kernel_mount_parameters_init(struct kernel_mount_parameters *p)
+{
+    p->ipc_namespace=NULL;
+    p->cgroup_namespace=NULL;
+    p->pid_view=NULL;
+    p->overlay=(struct kernel_overlay_layers){0};
+    p->type[0]=p->source[0]=p->options[0]=0;
+    p->flags=p->mask=0;
+    p->creator_umask=0;
+    p->creator_umask_set=false;
+}
 /* Creation returns a detached tree owner. Attachment does not consume the
  * caller's path; close_tree only retires a tree that never became attached. */
 int kernel_mount_type_supported(const char *);

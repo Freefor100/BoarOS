@@ -15,6 +15,10 @@
 #include <kernel/time.h>
 #include <ext4.h>
 #include <ext4_bcache.h>
+#ifdef TEST_RESERVE_ROLLBACK
+#include <ext4_fs.h>
+#include <ext4_extent.h>
+#endif
 #include "../../fs/lwext4_port.h"
 #include <kernel/file_mapping.h>
 #include <kernel/irq.h>
@@ -1640,6 +1644,22 @@ static void sparse_writeback_case(struct kernel_heap *heap,struct kernel_vfs_mou
 #endif
 }
 
+#ifdef TEST_RESERVE_ROLLBACK
+static int fail_reserved_extent;
+int __real_ext4_extent_reserve_range(struct ext4_inode_ref *,ext4_lblk_t,uint32_t,
+    struct ext4_inode_block_range *);
+int __wrap_ext4_extent_reserve_range(struct ext4_inode_ref *ref,ext4_lblk_t block,
+    uint32_t count,struct ext4_inode_block_range *range)
+{
+    int result=__real_ext4_extent_reserve_range(ref,block,count,range);
+    if (!result && fail_reserved_extent) {
+        fail_reserved_extent=0;
+        return KERNEL_ENOSPC;
+    }
+    return result;
+}
+#endif
+
 static void truncate_dirty_prefix_case(struct kernel_heap *heap, struct kernel_vfs_mount *mount)
 {
     const size_t page = BOAROS_PAGE_SIZE;
@@ -1669,10 +1689,20 @@ static void truncate_dirty_prefix_case(struct kernel_heap *heap, struct kernel_v
         !memcmp(actual, bytes, done));
     assert(!kernel_vfs_ftruncate(&file->file, 2*page));
     assert(!sparse_spans);
+#ifdef TEST_RESERVE_ROLLBACK
+    /* Abort after real allocation. The delayed reservation and dirty page
+     * must remain available to the retry, with no second charge. */
+    fail_reserved_extent=1;
+    assert(kernel_vfs_fallocate(&file->file, 0, 0, page)==-KERNEL_ENOSPC && !fail_reserved_extent);
+    assert(!kernel_vfs_fstat(&file->file, &stat) && stat.blocks==2*page/512);
+    assert(!kernel_open_file_pread(file,0,actual,2*page,&done) && done==2*page &&
+        !memcmp(actual,bytes,done));
+#endif
     assert(!kernel_vfs_fallocate(&file->file, 0, 0, page));
-    assert(sparse_source_bytes == page);
+    assert(!sparse_source_bytes);
     assert(!kernel_vfs_fallocate(&file->file, 0, 0, page));
-    assert(sparse_source_bytes == page);
+    assert(!sparse_source_bytes);
+    assert(!kernel_vfs_fstat(&file->file, &stat) && stat.blocks==2*page/512);
     sparse_spans = sparse_source_bytes = 0;
 
     /* A partial EOF still reconciles the surviving part of its boundary page. */

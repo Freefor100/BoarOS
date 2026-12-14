@@ -5362,12 +5362,8 @@ int ext4_fallocate(ext4_file *file, unsigned mode, uint64_t offset,
     if (end > file->fmax) return EFBIG;
     EXT4_MP_LOCK(file->mp);
     struct ext4_fs *fs=&file->mp->fs;
-    if (file->delalloc && fs->jbd_journal) {
-        if (punch || zero) file->delalloc->mapped_end=0;
-        size_t block=fs->bdev->lg_bsize;
-        EXT4_STATE_SCOPE(state,fs);
-        (void)delalloc_range(file->delalloc,offset/block,(end-1)/block+1,false);
-    }
+    bool outer = !ext4_operation_depth(fs);
+    if (file->delalloc && (punch || zero)) file->delalloc->mapped_end=0;
 Retry:
     end = offset + length;
     *changed = false;
@@ -5382,6 +5378,22 @@ Retry:
     struct ext4_sblock *sb = ext4_fs_super(&file->mp->fs);
     uint32_t block_size = ext4_sb_get_block_size(sb);
     uint64_t size = ext4_inode_get_size(sb, ref.inode);
+    if (file->delalloc && fs->jbd_journal) {
+        uint64_t first = offset / block_size, last = (end - 1) / block_size + 1;
+        EXT4_STATE_SCOPE(state,fs);
+        uint64_t credit = delalloc_range(file->delalloc, first, last, false);
+        if (credit && outer && !mode && end <= size && fs->jbd_journal->grouped) {
+            /* Transfer existing reservations on the same commit boundary as
+             * writeback. Abort restores consumed credits and keeps the bits. */
+            struct ext4_operation *op = ext4_current_operation(fs);
+            op->delalloc = file->delalloc;
+            op->delalloc_credit = credit;
+            op->delalloc_contiguous = true;
+            op->delalloc_plan.range.first = first;
+            op->delalloc_plan.range.last = last;
+            op->delalloc_publish_mapping = last <= size / block_size;
+        }
+    }
     if (!ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS)) {
         r = ENOTSUP;
         goto Put;
@@ -5479,6 +5491,7 @@ Finish:
         ext4_operation_resource_retry(&file->mp->fs)) goto Retry;
     if (ext4_operation_retry_reclaim(file->mp, &r)) goto Retry;
     EXT4_MP_UNLOCK(file->mp);
+    if (outer) ext4_file_drain_reservations(file);
     return r;
 }
 

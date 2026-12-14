@@ -6,7 +6,8 @@ build_dir=${FILE_IO_HOST_BUILD:-build/host/file-io}
 mkdir -p "$build_dir"
 if [ "${FILE_IO_HOST_TEST_SOURCE:-tests/host/file_io_concurrency.c}" = tests/host/file_io_concurrency.c ]; then
     # The journal worker must be able to expire its commit deadline while fsync waits.
-    FILE_IO_HOST_FLAGS="${FILE_IO_HOST_FLAGS:-} -DWRITE_TARGET_JOURNAL_CLOCK=1"
+    FILE_IO_HOST_FLAGS="${FILE_IO_HOST_FLAGS:-} -DWRITE_TARGET_JOURNAL_CLOCK=1 -DTEST_RESERVE_ROLLBACK"
+    FILE_IO_HOST_LDFLAGS="${FILE_IO_HOST_LDFLAGS:-} -Wl,--wrap=ext4_extent_reserve_range"
     FILE_IO_HOST_IDENTITY=${FILE_IO_HOST_IDENTITY:-${FILE_IO_HOST_TCP:-1}}
 fi
 identity_sources=

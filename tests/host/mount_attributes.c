@@ -776,9 +776,12 @@ static void mount_tree_api(struct kernel_vfs_mount *mount)
     assert(!kernel_open_file_acquire(file));
     struct kernel_open_file_description *borrow=file;
     assert(!kernel_open_file_release(&file)&&borrow&&tree->detached_tree);
-    allocation_calls=0;allocation_fail_at=1;
-    assert(kernel_vfs_set_mount_attributes(copy,1,0,0,1)==-KERNEL_ENOMEM);
-    allocation_fail_at=0;assert(!tree->read_only);
+    /* A single view needs no temporary array. The namespace root includes
+     * the attached child, so recursive allocation failure must change neither. */
+    plain_allocation_fail=1;
+    assert(!kernel_vfs_set_mount_attributes(copy,2,0,0,1) && plain_allocation_fail);
+    assert(kernel_vfs_set_mount_attributes(root,1,0,0,1)==-KERNEL_ENOMEM && !plain_allocation_fail);
+    assert(!mount->read_only && !base->read_only && !tree->read_only);
     assert(!kernel_vfs_set_mount_attributes(copy,1|2|4|8,0,0,1)&&tree->read_only&&!base->read_only);
     assert(!kernel_vfs_set_mount_attributes(copy,0,1,0,1));
     assert(!kernel_vfs_change_propagation(source,1048576,0));

@@ -1671,19 +1671,21 @@ enum kernel_files_status kernel_files_getcwd(
     int64_t *linux_result)
 {
     KERNEL_FS_PATHS(fs_paths, fs);
-    char *path;
+    char local[128], *path=local;
     if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
         !mm || !linux_result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    enum kernel_heap_status allocation = kernel_heap_allocate(files->heap,
-                                         KERNEL_FS_PATH_MAX, (void **)&path);
-    if (allocation != KERNEL_HEAP_STATUS_OK) {
-        if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_FILES_STATUS_STATE;
-        *linux_result = -KERNEL_ENOMEM;
-        return KERNEL_FILES_STATUS_OK;
+    int result=kernel_vfs_path_cwd_string(fs_paths.cwd,fs_paths.root,local,sizeof(local));
+    if (result == -KERNEL_ERANGE) {
+        enum kernel_heap_status allocation=kernel_heap_allocate(files->heap,
+            KERNEL_FS_PATH_MAX,(void **)&path);
+        if (allocation != KERNEL_HEAP_STATUS_OK) {
+            if (allocation != KERNEL_HEAP_STATUS_EMPTY) return KERNEL_FILES_STATUS_STATE;
+            *linux_result = -KERNEL_ENOMEM;
+            return KERNEL_FILES_STATUS_OK;
+        }
+        result=kernel_vfs_path_cwd_string(fs_paths.cwd,fs_paths.root,path,KERNEL_FS_PATH_MAX);
+        if (result == -KERNEL_ERANGE) result = -KERNEL_ENAMETOOLONG;
     }
-    int result = kernel_vfs_path_cwd_string(fs_paths.cwd,
-                         fs_paths.root, path, KERNEL_FS_PATH_MAX);
-    if (result == -KERNEL_ERANGE) result = -KERNEL_ENAMETOOLONG;
     size_t length = result ? 0U : strlen(path) + 1U;
     if (!result && length > size) result = -KERNEL_ERANGE;
     if (!result) {
@@ -1692,11 +1694,11 @@ enum kernel_files_status kernel_files_getcwd(
                                                         path, length, &copied);
         if (access == KERNEL_UACCESS_STATUS_FAULT) result = -KERNEL_EFAULT;
         else if (access != KERNEL_UACCESS_STATUS_OK || copied != length) {
-            kernel_files_release_allocation(files, path);
+            if (path!=local) kernel_files_release_allocation(files, path);
             return KERNEL_FILES_STATUS_STATE;
         }
     }
-    kernel_files_release_allocation(files, path);
+    if (path!=local) kernel_files_release_allocation(files, path);
     *linux_result = result ? result : (int64_t)length;
     return KERNEL_FILES_STATUS_OK;
 }

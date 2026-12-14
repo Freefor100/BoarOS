@@ -2476,16 +2476,19 @@ static int ext4_backend_set_mode(struct kernel_vfs_file *file, uint32_t mode)
     int result = mount_error(adapter);
     if (result) return lwext4_error(result);
     uint64_t epoch;
-    bool no_acl = can_defer_attribute_times(owner, adapter) && ext4_access_acl_absent(owner, &epoch);
-    if (no_acl && (mode & 07777U) == (node->mode & 07777U)) {
+    bool cacheable = can_defer_attribute_times(owner, adapter);
+    void *acl=NULL;size_t acl_size=0;
+    result = cacheable && ext4_access_acl_absent(owner, &epoch) ?
+        -KERNEL_ENODATA : ext4_acl_read(node,KERNEL_ACL_ACCESS,&acl,&acl_size);
+    bool no_acl = result == -KERNEL_ENODATA;
+    if (cacheable && no_acl && (mode & 07777U) == (node->mode & 07777U)) {
+        __atomic_store_n(&owner->access_acl_absent_epoch,epoch,__ATOMIC_RELEASE);
         result=defer_ctime(owner);
         if (!result && kernel_vfs_file_mount_synchronous(file))
             result=lwext4_error(writeback_times(node,true));
         return result;
     }
-    void *acl=NULL;size_t acl_size=0;
-    result=no_acl ? -KERNEL_ENODATA : ext4_acl_read(node,KERNEL_ACL_ACCESS,&acl,&acl_size);
-    if (result==-KERNEL_ENODATA)
+    if (no_acl)
         result=lwext4_error(ext4_file_set_mode(lwext4_node_file(node),mode & 07777U));
     else if (!result) {
         result=kernel_acl_chmod(acl,acl_size,mode);
@@ -2504,6 +2507,12 @@ static int ext4_backend_set_mode(struct kernel_vfs_file *file, uint32_t mode)
     if (!result) {
         node->mode = (node->mode & ~07777U) | (mode & 07777U);
         file->mode = node->mode;
+        /* chmod without an access ACL only edits mode and ctime. The inode
+         * writer excludes ACL changes until we publish the accepted epoch. */
+        if (cacheable && no_acl) {
+            uint64_t next = __atomic_load_n(&owner->metadata_epoch,__ATOMIC_ACQUIRE) + 1U;
+            __atomic_store_n(&owner->access_acl_absent_epoch,next,__ATOMIC_RELEASE);
+        }
     }
     return result;
 }
@@ -4248,7 +4257,9 @@ static bool ext4_backend_fallocate_preserves_outside(struct kernel_vfs_node *nod
     /* A partial backing EOF block can need zeroing even when the logical
      * EOF is aligned. Keep the ordinary reconciliation for that case. */
     uint64_t stored = ext4_fsize(lwext4_node_file(node));
-    return adapter->device.fs->jbd_journal && (!within_size || stored == node->size) &&
+    return adapter->device.fs->jbd_journal && (!within_size ||
+        (stored == node->size && adapter->device.fs->jbd_journal->grouped &&
+         !ext4_current_operation(adapter->device.fs))) &&
         !(stored & (node->instance->writeback_block_size-1U));
 }
 
