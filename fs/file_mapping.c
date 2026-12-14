@@ -3,18 +3,6 @@
 #include <kernel/errno.h>
 #include <arch/context.h>
 
-/* inode 独占状态，仅在首次映射/来源准备时创建；现有 inode owner
- * 覆盖其寿命，最终 inode 释放才销毁，不增加第二层引用。 */
-struct kernel_file_mapping_state {
-    struct kernel_raw_lock metadata;
-    struct kernel_wait_queue changed;
-    struct kernel_file_mapping *mappings;
-    uint64_t epoch;
-    uint32_t borrows;
-    uint32_t backend_reads;
-};
-
-#define FILE_MAPPING_CLOSED (UINT64_C(1) << 63)
 #define FILE_READ_CLOSED (UINT32_C(1) << 31)
 
 static struct kernel_file_mapping_state *state(struct kernel_vfs_node *node)
@@ -285,11 +273,7 @@ void kernel_file_mapping_open(struct kernel_vfs_node *node)
 
 int kernel_file_mapping_epoch(struct kernel_vfs_node *node, uint64_t *epoch)
 {
-    struct kernel_file_mapping_state *s = state(node);
-    if (!s) { *epoch = 0; return 0; }
-    /* Close/open and registration still synchronize under metadata. Readers
-     * only need the value and admission bit from the same publication. */
-    uint64_t snapshot = __atomic_load_n(&s->epoch, __ATOMIC_ACQUIRE);
+    uint64_t snapshot = kernel_file_mapping_snapshot(node);
     *epoch = snapshot & ~FILE_MAPPING_CLOSED;
     return snapshot & FILE_MAPPING_CLOSED ? -KERNEL_EBUSY : 0;
 }

@@ -36,6 +36,18 @@ static unsigned tcp_wait_contender_parked,tcp_wait_caller_parked;
 static struct kernel_socket *tcp_wait_client;
 static void **tcp_wait_allocations;
 static size_t tcp_wait_allocation_count;
+static struct pbuf *tcp_wait_progress;
+/* A loopback stream can still send once when the shared packet heap is
+ * full. Occupy that real private buffer until the contender frees capacity. */
+static struct pbuf *hold_loopback_progress(struct kernel_socket *client)
+{
+    struct tcp_pcb *pcb=tcp_active_pcbs;
+    while (pcb && pcb->callback_arg!=client) pcb=pcb->next;
+    assert(pcb && pcb->boaros_loopback && !pcb->boaros_progress_buffer);
+    struct pbuf *p=boaros_lwip_pbuf_alloc_tcp_data(PBUF_TRANSPORT,8,pcb,0,8);
+    assert(p && p==pcb->boaros_progress_buffer);
+    return p;
+}
 static int tcp_wait_writing;
 static _Thread_local unsigned tcp_write_observing,tcp_write_editor;
 static unsigned tcp_write_mode,tcp_write_edit_started,tcp_write_edit_closed,tcp_write_edit_done;
@@ -154,7 +166,7 @@ static void tcp_wait_prepared(struct kernel_wait_queue *queue,uint64_t deadline)
     assert(!tcp_wait_registered && kernel_wait_record_phase(&kernel_task_current()->wait)==KERNEL_WAIT_PREPARED);
     tcp_wait_generation=kernel_wait_record_generation(&kernel_task_current()->wait);
     assert(!tcp_protocol_held() && kernel_cpu_current()->raw_locks &&
-        kernel_cpu_current()->raw_locks->lock->rank==KERNEL_RAW_RANK_OBJECT);
+        kernel_cpu_current()->raw_locks->lock->rank==KERNEL_RAW_RANK_OBJECT-1);
     __atomic_store_n(&tcp_wait_registered,1,__ATOMIC_RELEASE);
     /* socket登记不占core；对手在token存活时取得core并持有到端点工作完成。 */
     while(!__atomic_load_n(&tcp_wait_contender_acquired,__ATOMIC_ACQUIRE)) sched_yield();
@@ -219,6 +231,7 @@ static void *tcp_wait_contender(void *unused)
     while(!__atomic_load_n(&tcp_wait_park_call,__ATOMIC_ACQUIRE) ||
         mm_test_parked(1)==tcp_wait_caller_parked) sched_yield();
     if(tcp_wait_writing) {
+        assert(pbuf_free(tcp_wait_progress)==1);
         for(size_t i=0;i<tcp_wait_allocation_count;i++) mem_free(tcp_wait_allocations[i]);
     } else assert(socket_buffer_write(tcp_wait_files,0,"wakeonce",8,0)==8);
     /* 在同一个真实core owner内推进loopback或池容量，发出实际socket通知。 */
@@ -234,6 +247,9 @@ static void *tcp_wait_contender(void *unused)
 }
 static void tcp_wait_owner_case(struct kernel_heap *heap,int writing)
 {
+    size_t copied;assert(!kernel_copy_to_user(&mm,0x200000,"wakeonce",8,&copied) && copied==8);
+    assert(!kernel_copy_to_user(&mm,0x201000,"........",8,&copied) && copied==8);
+    uint64_t before=physical_page_available(mm.allocator);
     struct kernel_socket *listener=0,*client=0,*server=0;
     struct kernel_socket_address address={.family=KERNEL_SOCKET_AF_INET,.port=(uint16_t)(24020+writing),.bytes={127,0,0,1}};
     assert(!kernel_socket_create(heap,KERNEL_SOCKET_AF_INET,1, 0,&listener));
@@ -248,14 +264,12 @@ static void tcp_wait_owner_case(struct kernel_heap *heap,int writing)
     assert(!kernel_open_file_create_socket(heap,client,2,&out));
     assert(!kernel_open_file_create_socket(heap,server,2,&in));
     assert(!kernel_files_install_new_owned_at(&handle,0,0,&out) && !kernel_files_install_new_owned_at(&handle,1,0,&in));
-    size_t copied;assert(!kernel_copy_to_user(&mm,0x200000,"wakeonce",8,&copied) && copied==8);
-    assert(!kernel_copy_to_user(&mm,0x201000,"........",8,&copied) && copied==8);
-    uint64_t before=physical_page_available(mm.allocator);
     static void *held[32768];size_t count=0;void *allocation;
     if(writing) {
         struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
         while((allocation=mem_malloc(1024))) {assert(count<32768);held[count++]=allocation;}
         while((allocation=mem_malloc(1))) {assert(count<32768);held[count++]=allocation;}
+        tcp_wait_progress=hold_loopback_progress(client);
         kernel_socket_protocol_leave(&scope);
     }
     tcp_wait_queue=kernel_socket_wait_queue(writing?client:server);tcp_wait_client=client;tcp_wait_files=&handle;
@@ -283,7 +297,7 @@ static void tcp_wait_owner_case(struct kernel_heap *heap,int writing)
      * credit to the real protocol executor, including a CPU0 caller. */
     for (unsigned i=0;i<8;i++)
         (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
-    assert(!memcmp(actual,"wakeonce",8) && physical_page_available(mm.allocator)==before);
+    assert(!memcmp(actual,"wakeonce",8));
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     for(struct tcp_pcb *pcb=tcp_active_pcbs,*next;pcb;pcb=next) {
         next=pcb->next;if(pcb->callback_arg==client || pcb->callback_arg==server) tcp_abort(pcb);
@@ -292,6 +306,7 @@ static void tcp_wait_owner_case(struct kernel_heap *heap,int writing)
     assert(!kernel_files_release(&handle));kernel_socket_destroy(listener);
     assert(!tcp_active_pcbs && !tcp_tw_pcbs);
     mm_test_finish();mm_test_attach(0);mm_test_activate_task();
+    assert(physical_page_available(mm.allocator)==before);
     printf("PASS TCP %s wait: socket token without core lock, endpoint progresses under contending core owner, notification and final owners\n",writing?"write":"read");
 }
 
@@ -320,6 +335,16 @@ static void tcp_batch_unpinned(struct kernel_mm_user_pin *pin)
     }
     assert(!pin->registration && !kernel_io_context_current()->user_pins);
     tcp_batch_unpins++;tcp_batch_pin=NULL;
+}
+enum kernel_mm_status __real_kernel_mm_resolve_user_pin(struct kernel_mm *,uint64_t,
+    uint32_t,struct kernel_mm_user_pin *);
+enum kernel_mm_status __wrap_kernel_mm_resolve_user_pin(struct kernel_mm *space,uint64_t address,
+    uint32_t access,struct kernel_mm_user_pin *pin)
+{
+    enum kernel_mm_status status=__real_kernel_mm_resolve_user_pin(space,address,access,pin);
+    /* Resolution itself returns the pin when a missing page becomes ready. */
+    if (tcp_write_observing && !status) tcp_write_pin_observed(access,status,pin);
+    return status;
 }
 enum kernel_mm_status __real_kernel_mm_pin_user_page(const struct kernel_mm *,uint64_t,uint32_t,struct kernel_mm_user_pin *);
 enum kernel_mm_status __wrap_kernel_mm_pin_user_page(const struct kernel_mm *space,uint64_t address,
@@ -468,6 +493,9 @@ static void *unix_deadline_competitor(void *unused)
 }
 static void unix_receive_deadline_case(struct kernel_heap *heap)
 {
+    size_t copied;assert(!kernel_copy_to_user(&mm,0x200080,"........",8,&copied) && copied==8);
+    assert(!kernel_copy_to_user(&mm,0x200180,".",1,&copied) && copied==1);
+    uint64_t before=physical_page_available(mm.allocator);
     struct kernel_socket *sender=0,*receiver=0;
     assert(!kernel_socket_pair(heap,1,&sender,&receiver));
     kernel_socket_set_receive_timeout(receiver,20);
@@ -481,9 +509,6 @@ static void unix_receive_deadline_case(struct kernel_heap *heap)
     unix_deadline_prepared=unix_deadline_parked=unix_deadline_steal=unix_deadline_stolen=unix_deadline_reservations=0;
     unix_deadlines[0]=unix_deadlines[1]=0;unix_deadline_now=1000;
     unix_deadline_park_baseline=mm_test_parked(0);
-    size_t copied;assert(!kernel_copy_to_user(&mm,0x200080,"........",8,&copied) && copied==8);
-    assert(!kernel_copy_to_user(&mm,0x200180,".",1,&copied) && copied==1);
-    uint64_t before=physical_page_available(mm.allocator);
     pthread_t competitor;assert(!pthread_create(&competitor,0,unix_deadline_competitor,NULL));
     unix_deadline_active=1;
     int64_t result;assert(!kernel_files_read(&handle,&mm,1,0x200080,8,&result));
@@ -491,8 +516,9 @@ static void unix_receive_deadline_case(struct kernel_heap *heap)
     assert(result==-KERNEL_EAGAIN && unix_deadline_reservations==3 && unix_deadline_prepared==2);
     assert(unix_deadlines[0]==1020 && unix_deadlines[1]==1020 && unix_deadline_stolen==2);
     assert(kernel_wait_record_phase(&kernel_task_current()->wait)==KERNEL_WAIT_FINISHED && !kernel_io_context_current()->user_pins);
-    assert(physical_page_available(mm.allocator)==before);
+    /* UNIX stream packet storage can stay with the sender until close. */
     assert(!kernel_files_release(&handle));
+    assert(physical_page_available(mm.allocator)==before);
     puts("PASS UNIX read SO_RCVTIMEO: two actual park/wake cycles lose data to competing reader, one absolute deadline expires without a third wait");
 }
 static void unix_receive_error_prefix_case(struct kernel_heap *heap)
@@ -603,7 +629,6 @@ static void tcp_nonblock_timeout_case(struct kernel_heap *heap,int unix_socket)
     }
     assert(!kernel_files_release(&handle));if(listener)kernel_socket_destroy(listener);
     assert(!tcp_active_pcbs && !tcp_tw_pcbs);
-    mm_test_finish();mm_test_attach(0);mm_test_activate_task();
     printf("PASS %s actual nonblocking read/readv/write/writev and MSG_DONTWAIT: zero timeout getters, full/empty EAGAIN, entry flags survive concurrent F_SETFL clear\n",unix_socket?"UNIX":"TCP");
 }
 static enum kernel_files_status tcp_writer_status;
@@ -623,6 +648,11 @@ static void tcp_write_batch_case(struct kernel_heap *heap);
 static void tcp_usercopy_case(struct kernel_heap *heap)
 {
     kernel_socket_network_initialize();
+    size_t copied;assert(!kernel_copy_to_user(&mm,0x200000,"oldvalue",8,&copied) && copied==8);
+    assert(!kernel_copy_to_user(&mm,0x201000,"........",8,&copied) && copied==8);
+    uint64_t tail=0x200000+4U*BOAROS_PAGE_SIZE-4U;
+    assert(!kernel_copy_to_user(&mm,tail,"tail",4,&copied) && copied==4);
+    uint64_t before=physical_page_available(mm.allocator);
     struct kernel_socket *listener=0,*client=0,*server=0;
     struct kernel_socket_address address={.family=KERNEL_SOCKET_AF_INET,.port=24011,.bytes={127,0,0,1}};
     assert(!kernel_socket_create(heap,KERNEL_SOCKET_AF_INET,1, 0,&listener));
@@ -638,13 +668,11 @@ static void tcp_usercopy_case(struct kernel_heap *heap)
     assert(!kernel_open_file_create_socket(heap,client,2,&out));
     assert(!kernel_open_file_create_socket(heap,server,2|KERNEL_FILES_O_NONBLOCK,&in));
     assert(!kernel_files_install_new_owned_at(&handle,0,0,&out) && !kernel_files_install_new_owned_at(&handle,1,0,&in));
-    size_t copied;assert(!kernel_copy_to_user(&mm,0x200000,"oldvalue",8,&copied) && copied==8);
-    assert(!kernel_copy_to_user(&mm,0x201000,"........",8,&copied) && copied==8);
-    uint64_t before=physical_page_available(mm.allocator);
     static void *held[32768];size_t count=0;void *allocation;
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq);
     while ((allocation=mem_malloc(1024))) { assert(count<32768);held[count++]=allocation; }
     while ((allocation=mem_malloc(1))) { assert(count<32768);held[count++]=allocation; }
+    struct pbuf *progress=hold_loopback_progress(client);
     kernel_socket_protocol_leave(&irq);
     struct kernel_socket_statistics start,blocked;kernel_socket_get_statistics(&start);
     unsigned parked=mm_test_parked(1);pthread_t writer;
@@ -659,6 +687,7 @@ static void tcp_usercopy_case(struct kernel_heap *heap)
         KERNEL_MM_MAP_FIXED_NOREPLACE,&mapped));
     assert(!kernel_copy_to_user(&mm,0x200000,"newvalue",8,&copied) && copied==8);
     kernel_socket_protocol_enter(&irq);
+    assert(pbuf_free(progress)==1);
     for(size_t i=0;i<count;i++) mem_free(held[i]);
     kernel_socket_protocol_leave(&irq);
     (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
@@ -671,9 +700,6 @@ static void tcp_usercopy_case(struct kernel_heap *heap)
     assert(!kernel_mm_mprotect(&mm,0x200000,BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE));
     for (unsigned i=0;i<8;i++)
         (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
-    assert(physical_page_available(mm.allocator)==before);
-    uint64_t tail=0x200000+4U*BOAROS_PAGE_SIZE-4U;
-    assert(!kernel_copy_to_user(&mm,tail,"tail",4,&copied) && copied==4);
     assert(!kernel_files_write(&handle,&mm,0,tail,8,&result) && result==4);
     assert(!kernel_files_read(&handle,&mm,1,0x201000,8,&result) && result==4);
     assert(!kernel_copy_from_user(&mm,actual,0x201000,4,&copied) && copied==4 && !memcmp(actual,"tail",4));
@@ -687,6 +713,7 @@ static void tcp_usercopy_case(struct kernel_heap *heap)
     assert(!kernel_files_release(&handle));kernel_socket_destroy(listener);
     assert(!tcp_active_pcbs && !tcp_tw_pcbs);
     mm_test_finish();mm_test_attach(0);mm_test_activate_task();
+    assert(physical_page_available(mm.allocator)==before);
     puts("PASS TCP direct user pin: ERR_MEM wait releases pin, remapped bytes accepted once, fault prefix, one retained descriptor page and final owners returned");
     tcp_write_batch_case(heap);
 }

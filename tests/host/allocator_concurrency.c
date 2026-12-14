@@ -56,13 +56,32 @@ static void discard(struct allocation *a, unsigned id)
 }
 static unsigned random_next(unsigned *state)
 { *state ^= *state << 13; *state ^= *state >> 17; *state ^= *state << 5; return *state; }
+static void check_local_reserve(unsigned id)
+{
+    uint64_t before = physical_page_available(&allocator), page;
+    barrier();
+    assert(physical_page_try_base(&allocator, &page));
+    barrier();
+    if (!id) {
+        assert(physical_page_available(&allocator) == before - thread_count * PHYSICAL_PAGE_BASE_BATCH);
+        physical_page_drain_base_spares(&allocator);
+        assert(physical_page_available(&allocator) == before - thread_count);
+    }
+    barrier();
+    uint32_t refs;
+    assert(!physical_page_reference_count(&allocator, page, &refs) && refs == 1);
+    assert(!physical_page_release(&allocator, page));
+}
 static void *worker(void *argument)
 {
     unsigned id = (unsigned)(uintptr_t)argument, random = 0x9173U + id*4711U;
     kernel_cpu_initialize(&cpu, id, &io);
+    cpu.logical_id = id;
+    check_local_reserve(id);
     struct allocation held[32] = {0};
     barrier();
     for (unsigned iteration = 0; iteration < 10000; iteration++) {
+        if (!id && !(iteration % 127)) physical_page_drain_base_spares(&allocator);
         unsigned slot = random_next(&random) % 32;
         struct allocation *a = &held[slot];
         if (a->pointer) {
@@ -86,7 +105,8 @@ static void *worker(void *argument)
         if (kind < 2) {
             a->page = 1; a->order = kind ? random_next(&random)%4 : 0;
             uint64_t address;
-            status = physical_page_allocate_order(&allocator, a->order, &address);
+            if (!kind && physical_page_try_base(&allocator, &address)) status = 0;
+            else status = physical_page_allocate_order(&allocator, a->order, &address);
             if (!status) a->pointer = access_page(address);
             a->bytes = (size_t)BOAROS_PAGE_SIZE << a->order;
         } else {
@@ -244,4 +264,10 @@ static void run(unsigned threads)
     printf("allocator concurrent owners: page=%u threads=%u passed\n", (unsigned)BOAROS_PAGE_SIZE, threads);
 }
 int main(void)
-{ struct rlimit limit = {0}; assert(setrlimit(RLIMIT_CORE, &limit) == 0); run(2); run(4); }
+{
+    struct rlimit limit = {0};
+    assert(setrlimit(RLIMIT_CORE, &limit) == 0);
+    kernel_cpu_set_boot_count(BOAROS_MAX_CPUS);
+    run(2);
+    run(4);
+}

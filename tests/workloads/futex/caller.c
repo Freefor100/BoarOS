@@ -101,8 +101,17 @@ static void atomics(void)
     expect("invalid-cmp-side-effect", words[1], 3);
     void *readonly = mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     expect("readonly-map", readonly == MAP_FAILED, 0);
+    /* The private comparison must observe the current mapping, including
+     * a first read fault and a subsequent permission revocation. */
+    expect("wait-cold", futex(readonly, 128, 1, 0, 0, 0), -EAGAIN);
+    expect("wait-resident", futex(readonly, 128, 1, 0, 0, 0), -EAGAIN);
+    expect("wait-deny", mprotect(readonly, 4096, PROT_NONE), 0);
+    expect("wait-denied", futex(readonly, 128, 1, 0, 0, 0), -EFAULT);
+    expect("wait-restore", mprotect(readonly, 4096, PROT_READ), 0);
+    expect("wait-restored", futex(readonly, 128, 1, 0, 0, 0), -EAGAIN);
     expect("wake-op-readonly", futex(words, 5 | 128, 0, 0, readonly, encode(0, 0, 1, 0)), -EFAULT);
     expect("readonly-unmap", munmap(readonly, 4096), 0);
+    expect("wait-unmapped", futex(readonly, 128, 1, 0, 0, 0), -EFAULT);
     passed("atomics");
 }
 static void comparisons(void)

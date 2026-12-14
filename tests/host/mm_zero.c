@@ -139,6 +139,40 @@ static void dense_private_fork(void)
     assert(!arch_mmu_user_space_destroy(&space) && !arch_mmu_user_space_destroy(&child));
     puts("MM dense fork respects private, skipped and shared span boundaries and empty-slot conflicts");
 }
+/* Adjacent tables share one physical owner to exercise duplicate references.
+ * The last table already has a COW slot and must not be counted twice. */
+static void full_table_fork(void)
+{
+    struct arch_mmu_user_space parent={0},child={0},again={0};
+    struct kernel_raw_rwlock metadata;
+    kernel_raw_rwlock_init(&metadata,KERNEL_RAW_RANK_MM);
+    assert(!arch_mmu_user_space_init(&parent,&pages,&kernel));
+    uint64_t frame=allocate(),base=RISCV_SV39_PAGE_SIZE_2M;
+    const unsigned count=3*(RISCV_SV39_PAGE_SIZE_2M/BOAROS_PAGE_SIZE);
+    for (unsigned i=0;i<count;i++) {
+        if (i) assert(!physical_page_acquire(&pages,frame));
+        assert(!arch_mmu_user_map_owned_page(&parent,base+i*BOAROS_PAGE_SIZE,frame,
+            ARCH_MMU_READ|ARCH_MMU_WRITE));
+    }
+    assert(!arch_mmu_user_mark_cow_page(&parent,base+(count-1)*BOAROS_PAGE_SIZE));
+    int changed=0;
+    assert(!riscv_sv39_user_space_fork_locked(&child,&parent,NULL,NULL,NULL,NULL,&metadata,&changed));
+    assert(changed && parent.cow_pages==count && child.cow_pages==count);
+    changed=0;
+    assert(!riscv_sv39_user_space_fork_locked(&again,&parent,NULL,NULL,NULL,NULL,&metadata,&changed));
+    assert(!changed && parent.cow_pages==count && again.cow_pages==count);
+    uint32_t refs;
+    assert(!physical_page_reference_count(&pages,frame,&refs) && refs==3*count);
+    for (unsigned i=0;i<count;i++) {
+        struct arch_mmu_mapping page;
+        assert(!arch_mmu_user_lookup(&parent,base+i*BOAROS_PAGE_SIZE,&page) &&
+            !(page.permissions&ARCH_MMU_WRITE) && page.physical_address==frame);
+    }
+    assert(!arch_mmu_user_space_destroy(&again) && !arch_mmu_user_space_destroy(&child));
+    assert(!physical_page_reference_count(&pages,frame,&refs) && refs==count);
+    assert(!arch_mmu_user_space_destroy(&parent));
+    puts("MM full-table fork preserves duplicate references and only protects new private leaves");
+}
 static void range_detach(void)
 {
     struct arch_mmu_user_space space={0}, child={0};
@@ -317,6 +351,7 @@ int main(void)
     assert(physical_page_available(&pages) == baseline);
 
     dense_private_fork();
+    full_table_fork();
     range_detach();
     assert(physical_page_available(&pages) == baseline);
     detach_parent_replacement();

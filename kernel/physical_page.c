@@ -366,7 +366,7 @@ enum physical_page_status physical_page_allocator_init(
 #endif
     result.base_spare_count = 0;
     for (index = 0; index < PHYSICAL_PAGE_BASE_BATCH; index++) result.base_spares[index] = 0;
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+#if BOAROS_USER_SMP
     for (index = 0; index < BOAROS_MAX_CPUS; index++) result.local_base[index].range = 0;
 #endif
     result.metadata_address = PHYSICAL_PAGE_NONE;
@@ -782,6 +782,13 @@ void physical_page_set_cgroup_owner(struct physical_page_allocator *allocator,
     set_cgroup_owner(m,owner);
 }
 
+/* The two link fields can hold a memory-cgroup owner on allocated heads. */
+static inline int head_links_valid(const struct physical_page_metadata *m)
+{
+    return (m->cache_state & PAGE_STATE_CGROUP) ||
+        (m->next == PHYSICAL_PAGE_INDEX_NONE && m->previous == PHYSICAL_PAGE_INDEX_NONE);
+}
+
 static int head_valid(const struct physical_page_allocator *a, const struct buddy_owner *owner,
                       struct page_work *work)
 {
@@ -791,9 +798,7 @@ static int head_valid(const struct physical_page_allocator *a, const struct budd
         return 0;
     if (owner->state == BUDDY_FREE)
         return m->state == PHYSICAL_PAGE_STATE_FREE_HEAD && !m->reference_count && !m->cache_state;
-    if (!(m->cache_state&PAGE_STATE_CGROUP) &&
-        (m->next != PHYSICAL_PAGE_INDEX_NONE || m->previous != PHYSICAL_PAGE_INDEX_NONE))
-        return 0;
+    if (!head_links_valid(m)) return 0;
     if (owner->state == BUDDY_INTERNAL)
         return m->state == PHYSICAL_PAGE_STATE_INTERNAL && !m->reference_count && !m->cache_state;
     return owner->state == BUDDY_ALLOCATED && m->state == PHYSICAL_PAGE_STATE_ALLOCATED_HEAD &&
@@ -1635,7 +1640,11 @@ unsigned physical_page_allocate_batch(struct physical_page_allocator *a,
     return completed;
 }
 
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+#if BOAROS_USER_SMP
+_Static_assert(PHYSICAL_PAGE_BASE_BATCH >= 2 &&
+    !(PHYSICAL_PAGE_BASE_BATCH & (PHYSICAL_PAGE_BASE_BATCH - 1)) &&
+    PHYSICAL_PAGE_BASE_BATCH - 1 <= BOAROS_PAGE_MASK,
+    "spare count must fit the low address bits of a split buddy block");
 static bool take_local_base(uint64_t *slot, uint64_t *address)
 {
     uint64_t range = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -1684,7 +1693,7 @@ static bool allocate_local_base(struct physical_page_allocator *a, uint64_t *add
 
 int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 {
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+#if BOAROS_USER_SMP
     if (kernel_cpu_get_boot_count() > 1) {
         kernel_assert_can_block();
         bool supplied = allocate_local_base(a, address);
@@ -2010,7 +2019,7 @@ static unsigned drain_base_spares_locked(struct physical_page_allocator *a, stru
     unsigned count = a->base_spare_count;
     while (a->base_spare_count)
         physical_page_release_buddy(a, a->base_spares[--a->base_spare_count], 0, 1, work);
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+#if BOAROS_USER_SMP
     for (unsigned cpu = 0; cpu < BOAROS_MAX_CPUS; cpu++) {
         uint64_t range = __atomic_exchange_n(&a->local_base[cpu].range, 0, __ATOMIC_ACQUIRE);
         unsigned pages = range & BOAROS_PAGE_MASK;
@@ -2307,6 +2316,19 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             if (!root) physical_page_release_fatal(a, address, 0, "address-range", address);
             length = order_page_count(root->order) << BOAROS_PAGE_SHIFT;
         }
+        /* A mapped cache page usually retains another owner. Only the
+         * last reference can join a free run, so decide that before
+         * looking for adjacent pages or walking the buddy tree. */
+        uint32_t page = root->first_page_index + ((address - root->address) >> BOAROS_PAGE_SHIFT);
+        struct physical_page_metadata *m = &a->metadata[page];
+        if (m->reference_count > 1U) {
+            page_checked(&work);
+            if (m->order || m->state != PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || !head_links_valid(m))
+                physical_page_release_fatal(a, address, 0, "allocated-block", address);
+            __atomic_store_n(&m->reference_count, m->reference_count - 1U, __ATOMIC_RELAXED);
+            page_written(&work);
+            continue;
+        }
         if (!BOAROS_LOCK_DEBUG && count-i>=4) {
             unsigned merged=release_contiguous_base_pages(a,addresses+i,count-i,root,&work);
             if (merged) {
@@ -2319,7 +2341,7 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             i++;
             continue;
         }
-        physical_page_release_at_root(a, address, 0, 1, root, &work);
+        (void)physical_page_release_owner(a, address, 0, root, page, &work, 0);
     }
 }
 
@@ -2402,19 +2424,30 @@ void physical_page_acquire_batch(struct physical_page_allocator *a,
     if (!addresses || count > PHYSICAL_PAGE_REFERENCE_BATCH_MAX) __builtin_trap();
     PAGE_METADATA_SCOPE(work, a);
     if (!physical_page_allocator_is_finalized(a)) __builtin_trap();
-    const struct physical_page_range *range = NULL;
+    /* Boot ranges are immutable. Validate the flat metadata slice once
+     * per range and specialize the order-zero head check. Repeated frames
+     * still take a separate reference on every occurrence. */
+    uint64_t base = 0, size = 0;
+    struct physical_page_metadata *first = NULL;
     for (unsigned i = 0; i < count; i++) {
         uint64_t address = addresses[i];
         if (address & BOAROS_PAGE_MASK) __builtin_trap();
-        if (!range || address - range->base >= range->end - range->base)
-            range = page_range_for_address(a, address, &work);
-        if (!range) __builtin_trap();
-        uint64_t page = range->first_page_index + ((address - range->base) >> BOAROS_PAGE_SHIFT);
-        if (page >= a->total_pages) __builtin_trap();
-        struct buddy_owner head = {.first=page,.order=0,.state=BUDDY_ALLOCATED};
-        uint32_t *refs = &a->metadata[page].reference_count;
-        if (!head_valid(a,&head,&work) || *refs == UINT32_MAX) __builtin_trap();
-        __atomic_store_n(refs,*refs + 1U,__ATOMIC_RELAXED);
+        if (__builtin_expect(address - base >= size, 0)) {
+            const struct physical_page_range *range = page_range_for_address(a, address, &work);
+            if (!range) __builtin_trap();
+            base = range->base;
+            size = range->end - base;
+            if ((size & BOAROS_PAGE_MASK) ||
+                range->first_page_index + (size >> BOAROS_PAGE_SHIFT) > a->total_pages)
+                __builtin_trap();
+            first = a->metadata + range->first_page_index;
+        }
+        struct physical_page_metadata *m = first + ((address - base) >> BOAROS_PAGE_SHIFT);
+        page_checked(&work);
+        uint32_t refs = m->reference_count;
+        if (m->order || m->state != PHYSICAL_PAGE_STATE_ALLOCATED_HEAD ||
+            !head_links_valid(m) || refs - 1U >= UINT32_MAX - 1U) __builtin_trap();
+        __atomic_store_n(&m->reference_count, refs + 1U, __ATOMIC_RELAXED);
         page_written(&work);
     }
 }

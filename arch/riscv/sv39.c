@@ -3071,15 +3071,25 @@ static enum riscv_sv39_status share_huge_leaf(struct riscv_sv39_user_space *chil
     return RISCV_SV39_STATUS_OK;
 }
 
+/* Remember the longest run of complete tables in which every leaf
+ * acquired a new private COW reference. The caller owns the unpublished
+ * child and keeps the parent gate exclusive through commit. No allocation
+ * is needed and partial or disjoint tables retain the checked path. */
+struct fork_extent {
+    uint64_t start, end, run_start, run_end;
+};
+
 static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
     struct riscv_sv39_user_space *child, const uint64_t *parent_entries,
     uint64_t base, int (*policy)(void *, uint64_t),
     enum riscv_sv39_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
-    void *context, const uint64_t *policy_end)
+    void *context, const uint64_t *policy_end, struct fork_extent *extent)
 {
     const unsigned batch = PHYSICAL_PAGE_REFERENCE_BATCH_MAX;
     const unsigned limit = RISCV_SV39_INDEX_MASK + 1U;
     uint64_t *child_entries = NULL;
+    uint32_t initial_cow = child->cow_pages;
+    uint64_t inherited_flags = 0;
     uint64_t until = policy ? 0 : UINT64_MAX;
     int action = RISCV_SV39_FORK_PRIVATE;
     for (unsigned index = 0; index < limit;) {
@@ -3097,8 +3107,10 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
             uint64_t first;
             if (fork_leaf_entry(parent_entries[index],action,&first))
                 return RISCV_SV39_STATUS_STATE;
+            inherited_flags |= parent_entries[index];
             uint64_t flags = first & RISCV_SV39_PTE_FLAGS_MASK;
             physical_page_acquire_batch(child->allocator,refs,batch);
+#pragma GCC unroll 4
             for (unsigned i=0; i<batch; ++i)
                 child_entries[index+i]=((refs[i] >> BOAROS_PAGE_SHIFT) << 10U) | flags;
             child->leaf_pages+=batch;
@@ -3125,6 +3137,7 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
             if (action == RISCV_SV39_FORK_SKIP) continue;
             enum riscv_sv39_status status = fork_leaf_entry(old, action, &entries[count]);
             if (status) return status;
+            inherited_flags |= old;
             refs[count] = entry_address(old);
             slots[count++] = slot;
             protected += !present;
@@ -3157,15 +3170,24 @@ static __attribute__((noinline)) enum riscv_sv39_status share_leaf_table(
             }
         }
     }
+    if (extent && !copy_pinned && child->cow_pages - initial_cow == limit &&
+        !(inherited_flags & RISCV_SV39_PTE_COW)) {
+        if (extent->run_end != base) extent->run_start = base;
+        extent->run_end = base + RISCV_SV39_PAGE_SIZE_2M;
+        if (extent->run_end - extent->run_start > extent->end - extent->start) {
+            extent->start = extent->run_start;
+            extent->end = extent->run_end;
+        }
+    }
     return RISCV_SV39_STATUS_OK;
 }
 
-enum riscv_sv39_status riscv_sv39_user_space_fork_prepare_span(
+static enum riscv_sv39_status fork_prepare(
     struct riscv_sv39_user_space *destination,
     struct riscv_sv39_user_space *source,
     int (*fork_leaf)(void *context, uint64_t virtual_address),
     enum riscv_sv39_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
-    void *context, const uint64_t *policy_end)
+    void *context, const uint64_t *policy_end, struct fork_extent *extent)
 {
     uint64_t *root;
     uint64_t *level1;
@@ -3221,11 +3243,20 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare_span(
                 return status;
             }
             uint64_t base = ((uint64_t)root_index << 30) | ((uint64_t)level1_index << 21);
-            status = share_leaf_table(destination, level0, base, fork_leaf, copy_pinned, context, policy_end);
+            status = share_leaf_table(destination, level0, base, fork_leaf, copy_pinned, context, policy_end, extent);
             if (status) return status;
         }
     }
     return RISCV_SV39_STATUS_OK;
+}
+
+enum riscv_sv39_status riscv_sv39_user_space_fork_prepare_span(
+    struct riscv_sv39_user_space *destination, struct riscv_sv39_user_space *source,
+    int (*policy)(void *, uint64_t),
+    enum riscv_sv39_status (*copy_pinned)(void *,uint64_t,uint64_t,uint64_t),
+    void *context, const uint64_t *policy_end)
+{
+    return fork_prepare(destination, source, policy, copy_pinned, context, policy_end, NULL);
 }
 
 enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
@@ -3244,15 +3275,21 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare(
  * in the critical section. */
 static enum riscv_sv39_status fork_commit_leaf_table(struct riscv_sv39_user_space *parent,
     uint64_t *parent_entries, const uint64_t *child_entries,
-    struct kernel_raw_rwlock *metadata, int *changed)
+    struct kernel_raw_rwlock *metadata, int *changed, int full_table)
 {
     enum { WINDOW = 16, ENTRIES = RISCV_SV39_INDEX_MASK + 1U };
     for (unsigned index = 0; index < ENTRIES;) {
-        index = next_table_entry(child_entries, index, ENTRIES);
-        if (index == ENTRIES) break;
+        if (!full_table) {
+            index = next_table_entry(child_entries, index, ENTRIES);
+            if (index == ENTRIES) break;
+        }
         unsigned first = index & ~(WINDOW - 1U);
         unsigned pending = 0, count = 0;
-        if (index == first) {
+        if (full_table) {
+            count = WINDOW;
+            pending = (1U << WINDOW) - 1U;
+            index += WINDOW;
+        } else if (index == first) {
             /* The common private window needs every slot replaced. Validate
              * frame identity and both COW masks in one pass before locking. */
             uint64_t mismatch = 0;
@@ -3303,9 +3340,9 @@ static enum riscv_sv39_status fork_commit_leaf_table(struct riscv_sv39_user_spac
     return RISCV_SV39_STATUS_OK;
 }
 
-enum riscv_sv39_status riscv_sv39_user_space_fork_commit(
+static enum riscv_sv39_status fork_commit(
     struct riscv_sv39_user_space *parent, const struct riscv_sv39_user_space *child,
-    struct kernel_raw_rwlock *metadata, int *changed)
+    struct kernel_raw_rwlock *metadata, int *changed, const struct fork_extent *extent)
 {
     const unsigned root_limit = RISCV_SV39_USER_ROOT_ENTRIES;
     const unsigned middle_limit = RISCV_SV39_INDEX_MASK + 1U;
@@ -3333,8 +3370,9 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_commit(
                 status = resolve_runtime_table(parent->allocator, entry_address(old), &parent_entries);
                 if (!status) status = resolve_runtime_table(child->allocator,
                     entry_address(inherited), &child_entries);
+                uint64_t base = ((uint64_t)r << 30) | ((uint64_t)m << 21);
                 if (!status) status = fork_commit_leaf_table(parent, parent_entries,
-                    child_entries, metadata, changed);
+                    child_entries, metadata, changed, extent && base >= extent->start && base < extent->end);
                 if (status) return status;
                 continue;
             }
@@ -3349,6 +3387,28 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_commit(
             *changed = 1;
         }
     }
+    return RISCV_SV39_STATUS_OK;
+}
+
+enum riscv_sv39_status riscv_sv39_user_space_fork_commit(
+    struct riscv_sv39_user_space *parent, const struct riscv_sv39_user_space *child,
+    struct kernel_raw_rwlock *metadata, int *changed)
+{
+    return fork_commit(parent, child, metadata, changed, NULL);
+}
+
+enum riscv_sv39_status riscv_sv39_user_space_fork_locked(
+    struct riscv_sv39_user_space *destination, struct riscv_sv39_user_space *source,
+    int (*policy)(void *, uint64_t),
+    enum riscv_sv39_status (*copy_pinned)(void *,uint64_t,uint64_t,uint64_t),
+    void *context, const uint64_t *policy_end, struct kernel_raw_rwlock *metadata,
+    int *changed)
+{
+    struct fork_extent extent = {0};
+    enum riscv_sv39_status status = fork_prepare(destination, source, policy, copy_pinned,
+        context, policy_end, &extent);
+    if (status) return status;
+    if (fork_commit(source, destination, metadata, changed, &extent)) __builtin_trap();
     return RISCV_SV39_STATUS_OK;
 }
 

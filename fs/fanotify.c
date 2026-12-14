@@ -303,7 +303,7 @@ static void unlink_mark(struct fan_mark *mark)
     struct kernel_vfs_instance *instance = mark->key.instance;
     if (!--instance->fanotify_marks) {
         __atomic_store_n(&instance->fanotify_ops, NULL, __ATOMIC_RELEASE);
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
         __atomic_fetch_sub(&kernel_vfs_notify_active_instances, 1U, __ATOMIC_RELEASE);
 #endif
     }
@@ -1726,7 +1726,7 @@ static int update_mark(struct fan_group *group, struct fan_key key, unsigned fla
                     key.instance->fanotify_scope_count[slot]++;
                     if (!key.instance->fanotify_marks++) {
                         __atomic_store_n(&key.instance->fanotify_ops, &fan_ops, __ATOMIC_RELEASE);
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
                         __atomic_fetch_add(&kernel_vfs_notify_active_instances, 1U, __ATOMIC_RELEASE);
 #endif
                     }

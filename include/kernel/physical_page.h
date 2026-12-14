@@ -105,7 +105,7 @@ struct physical_page_allocator {
 #endif
     uint64_t base_spares[PHYSICAL_PAGE_BASE_BATCH];
     unsigned base_spare_count;
-#if BOAROS_USER_SMP && BOAROS_PAGE_SHIFT == 12
+#if BOAROS_USER_SMP
     struct { _Alignas(64) uint64_t range; } local_base[BOAROS_MAX_CPUS];
 #endif
     uint64_t metadata_address;
@@ -226,7 +226,7 @@ unsigned physical_page_allocate_batch(struct physical_page_allocator *,
     uint64_t *addresses, unsigned count);
 
 /* Borrow one base page for demand paging or full-page append. An empty
- * reserve can refill with one buddy operation on a single CPU. No reclaim. */
+ * per-CPU reserve can refill with one buddy operation. No reclaim. */
 int physical_page_try_base(struct physical_page_allocator *, uint64_t *address);
 void physical_page_drain_base_spares(struct physical_page_allocator *);
 void physical_page_release_batch(struct physical_page_allocator *allocator,

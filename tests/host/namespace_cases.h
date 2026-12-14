@@ -1019,6 +1019,11 @@ static void namespace_retiring_mount_case(struct kernel_heap *heap)
     assert(!kernel_vfs_create(mount,"/retiring",0600,&file));
     struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
     assert(!kernel_vfs_node_acquire(node) && !kernel_vfs_close(&file));
+    /* A cached name can still own this inode. Give the worker the last
+     * reference and save the number before release clears its pointer. */
+    kernel_vfs_drop_caches(heap->page_allocator,2U);
+    assert(node->references==1);
+    uint64_t inode=node->inode;
     struct kernel_vfs_instance *instance=mount->private_data;
     const struct kernel_vfs_backend *original=instance->ops;
     struct kernel_vfs_backend observed=*original;
@@ -1028,7 +1033,7 @@ static void namespace_retiring_mount_case(struct kernel_heap *heap)
     assert(!pthread_create(&thread,NULL,namespace_retire_node,&node));
     while (!__atomic_load_n(&namespace_retire_entered,__ATOMIC_ACQUIRE)) sched_yield();
     /* The weak index is empty, but close still borrows the backend and heap. */
-    assert(instance->transient_owners==1 && !kernel_vfs_node_find(instance,node->inode));
+    assert(instance->transient_owners==1 && !kernel_vfs_node_find(instance,inode));
     assert(kernel_vfs_unmount(mount)==-KERNEL_EBUSY);
     __atomic_store_n(&namespace_retire_resume,1,__ATOMIC_RELEASE);
     assert(!pthread_join(thread,NULL) && !node);

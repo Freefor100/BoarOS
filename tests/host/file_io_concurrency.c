@@ -2,6 +2,7 @@
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
 #include <kernel/mm_backend.h>
+#include <kernel/memory_object.h>
 #include <kernel/page_cache.h>
 #include <kernel/tmpfs.h>
 #include <kernel/task.h>
@@ -41,11 +42,13 @@ extern _Thread_local uint64_t mm_test_context;
 static unsigned watch_memory_staging,memory_staging_calls;
 static _Thread_local unsigned directory_scratch_fail;
 static unsigned memory_lookup_calls;
-enum kernel_page_cache_status __real_kernel_open_file_lookup_page(struct kernel_open_file_description *,uint64_t,uint64_t *,size_t *);
-enum kernel_page_cache_status __wrap_kernel_open_file_lookup_page(struct kernel_open_file_description *file,uint64_t index,uint64_t *page,size_t *valid)
+enum kernel_memory_object_status __real_kernel_memory_object_find_page(struct kernel_memory_object *,
+    uint64_t,uint64_t *);
+enum kernel_memory_object_status __wrap_kernel_memory_object_find_page(struct kernel_memory_object *object,
+    uint64_t index,uint64_t *page)
 {
     if (watch_memory_staging) memory_lookup_calls++;
-    return __real_kernel_open_file_lookup_page(file,index,page,valid);
+    return __real_kernel_memory_object_find_page(object,index,page);
 }
 static uint64_t direct_read_target;
 static unsigned direct_read_pin_seen;
@@ -153,6 +156,16 @@ static struct kernel_wait_queue *directory_offset_queue;
 static unsigned directory_offset_waiting;
 static struct kernel_wait_queue *vmsplice_wait_queue;
 static unsigned vmsplice_wait_registered;
+enum kernel_scheduler_status __real_kernel_wait_prepare_node_locked(struct kernel_wait_queue *,
+    struct kernel_wait_node *,int,struct kernel_wait_token *);
+enum kernel_scheduler_status __wrap_kernel_wait_prepare_node_locked(struct kernel_wait_queue *queue,
+    struct kernel_wait_node *node,int interruptible,struct kernel_wait_token *token)
+{
+    enum kernel_scheduler_status status=__real_kernel_wait_prepare_node_locked(queue,node,interruptible,token);
+    if (!status && interruptible && futex_role==1)
+        __atomic_store_n(&futex_registered,1,__ATOMIC_RELEASE);
+    return status;
+}
 enum kernel_scheduler_status __real_kernel_wait_prepare(struct kernel_wait_queue *,uint64_t,int,struct kernel_wait_token *);
 enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue *queue,
     uint64_t deadline,int interruptible,struct kernel_wait_token *token)
@@ -164,8 +177,6 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
     enum kernel_scheduler_status status=__real_kernel_wait_prepare(queue,deadline,interruptible,token);
     if (!status && queue==directory_offset_queue) __atomic_store_n(&directory_offset_waiting,1,__ATOMIC_RELEASE);
     if (!status && queue==vmsplice_wait_queue)__atomic_store_n(&vmsplice_wait_registered,1,__ATOMIC_RELEASE);
-    if (!status && interruptible && futex_role==1)
-        __atomic_store_n(&futex_registered,1,__ATOMIC_RELEASE);
 #ifdef TCP_IO_CASES
     if (!status) tcp_wait_prepared(queue,deadline);
 #endif
@@ -175,6 +186,20 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
     return status;
 }
 #ifdef TCP_IO_CASES
+enum kernel_scheduler_status __real_kernel_wait_park_and_finish(struct kernel_wait_token *,
+    enum kernel_wait_wake_reason *);
+enum kernel_scheduler_status __wrap_kernel_wait_park_and_finish(struct kernel_wait_token *token,
+    enum kernel_wait_wake_reason *reason)
+{
+    tcp_wait_parking(token);
+    struct kernel_wait_token observed=*token;
+    enum kernel_scheduler_status status=__real_kernel_wait_park_and_finish(token,reason);
+    if (!status) {
+        tcp_wait_finishing(&observed);
+        tcp_wait_finished();
+    }
+    return status;
+}
 enum kernel_scheduler_status __real_kernel_wait_park(const struct kernel_wait_token *,enum kernel_wait_wake_reason *);
 enum kernel_scheduler_status __wrap_kernel_wait_park(const struct kernel_wait_token *token,
     enum kernel_wait_wake_reason *reason)
@@ -1211,6 +1236,7 @@ static void madvise_file_case(struct kernel_heap *heap,struct kernel_vfs_mount *
     assert(!kernel_mm_munmap(&mm,advise_address,BOAROS_PAGE_SIZE)&&!kernel_open_file_release(&file));
     assert(node->open_files&&borrowed->references==1);
     __atomic_store_n(&resume_access,1,__ATOMIC_RELEASE);assert(!pthread_join(reader,0));
+    kernel_vfs_drop_caches(node->instance->heap->page_allocator,2U); /* Drop the independent cached name. */
     assert(!node->open_files&&!kernel_vfs_node_release(&node));
     puts("PASS madvise warms cache without PTE; advice I/O failure and last-unmap source owners returned");
 }
@@ -1241,6 +1267,7 @@ static void memlock_file_case(struct kernel_heap *heap,struct kernel_vfs_mount *
     assert(!kernel_mm_munmap(&mm,address,BOAROS_PAGE_SIZE)&&!kernel_open_file_release(&file));
     assert(node->open_files&&borrowed->references==1);
     __atomic_store_n(&mincore_continue,1,__ATOMIC_RELEASE);assert(!pthread_join(reader,0));
+    kernel_vfs_drop_caches(node->instance->heap->page_allocator,2U); /* Drop the independent cached name. */
     assert(!node->open_files&&!kernel_vfs_node_release(&node));
     assert(!kernel_mm_proc_memory_snapshot(&mm,&memory)&&!memory.locked_bytes);
     puts("PASS mlock file I/O failure keeps policy; mincore no I/O; last-source borrow drained after unmap");
@@ -2101,10 +2128,33 @@ int main(int argc,char **argv)
     futex_pin_case();
     futex_robust_cases();
 #ifdef TCP_IO_CASES
+    /* UNIX peer credentials hold actual task identities until both
+     * endpoints close. Keep the creator attached through those checks. */
+    struct kernel_task *creator=kernel_task_current();
+    uint64_t pid_bitmap[KERNEL_PID_BITMAP_WORDS(64)]={0};
+    struct kernel_pid identity={0};
+    assert(!kernel_pid_allocator_init(&scheduler.pid_allocator,pid_bitmap,64));
+    assert(!kernel_pid_registry_init(&scheduler.identities,&scheduler.pid_allocator,NULL));
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        assert(!kernel_pid_publish(&scheduler.identities,&identity));
+        kernel_pid_attach(&creator->identities[KERNEL_PID_TID],&identity,KERNEL_PID_TID,creator);
+        kernel_pid_attach(&creator->identities[KERNEL_PID_TGID],&identity,KERNEL_PID_TGID,creator);
+    }
     unix_receive_deadline_case(&heap);
     unix_receive_error_prefix_case(&heap);
-    tcp_nonblock_timeout_case(&heap,0);
     tcp_nonblock_timeout_case(&heap,1);
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        kernel_pid_detach(&creator->identities[KERNEL_PID_TID]);
+        kernel_pid_detach(&creator->identities[KERNEL_PID_TGID]);
+        kernel_pid_put(&identity);
+        assert(kernel_pid_take_retired(&scheduler.identities)==&identity);
+        assert(!scheduler.pid_allocator.allocated);
+    }
+    mm_test_finish();mm_test_attach(0);mm_test_activate_task();
+    tcp_nonblock_timeout_case(&heap,0);
+    mm_test_finish();mm_test_attach(0);mm_test_activate_task();
     tcp_wait_owner_case(&heap,0);
     tcp_wait_owner_case(&heap,1);
     tcp_read_batch_case(&heap);

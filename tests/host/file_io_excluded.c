@@ -18,6 +18,7 @@ EXCLUDED(kernel_network_virtio_rx_release_owned_quiet)
 EXCLUDED(kernel_epoll_create)
 EXCLUDED(kernel_socket_copy_read)
 #ifndef TCP_IO_CASES
+EXCLUDED(kernel_socket_try_recv_dgram)
 EXCLUDED(kernel_socket_read_user)
 EXCLUDED(kernel_socket_abort_read)
 EXCLUDED(kernel_socket_wait_ready)
@@ -59,6 +60,9 @@ EXCLUDED(kernel_signal_note_syscall_restart)
 EXCLUDED(kernel_signal_clear_syscall_restart)
 EXCLUDED(kernel_signal_send_file_limit)
 EXCLUDED(kernel_signal_note_futex_timed_restart)
+/* The futex cases in this fixture wait without a timeout. */
+EXCLUDED(kernel_task_timerslack_get)
+EXCLUDED(kernel_time_slack_deadline)
 /* This fixture exercises ordinary/robust futex cleanup, not PI owners. */
 EXCLUDED(scheduler_task_get_locked)
 EXCLUDED(scheduler_task_put)

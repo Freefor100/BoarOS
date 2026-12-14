@@ -211,6 +211,11 @@ enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *, u
 enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *child,
     struct arch_mmu_user_space *parent, int (*policy)(void *, uint64_t),
     enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *);
+/* The callback may publish the exclusive end of an unchanged policy. */
+enum arch_mmu_status arch_mmu_user_space_fork_prepare_span(struct arch_mmu_user_space *child,
+    struct arch_mmu_user_space *parent, int (*policy)(void *, uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *,
+    const uint64_t *policy_end);
 enum arch_mmu_status arch_mmu_user_space_fork_commit(struct arch_mmu_user_space *parent,
     struct arch_mmu_user_space *child, struct kernel_raw_rwlock *, int (*policy)(void *, uint64_t),
     void *, int *changed);

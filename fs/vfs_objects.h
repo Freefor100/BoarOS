@@ -79,6 +79,19 @@ struct kernel_vfs_instance {
 };
 
 
+/* inode 独占状态，仅在首次映射/来源准备时创建；现有 inode owner
+ * 覆盖其寿命，最终 inode 释放才销毁，不增加第二层引用。 */
+struct kernel_file_mapping_state {
+    struct kernel_raw_lock metadata;
+    struct kernel_wait_queue changed;
+    struct kernel_file_mapping *mappings;
+    uint64_t epoch;
+    uint32_t borrows;
+    uint32_t backend_reads;
+};
+
+#define FILE_MAPPING_CLOSED (UINT64_C(1) << 63)
+
 struct kernel_vfs_node {
     struct kernel_pipe *fifo_pipe;
     struct kernel_vfs_node *next, **previous;
@@ -140,6 +153,15 @@ struct kernel_vfs_node {
 #endif
     struct kernel_hugetlb_map *hugetlb;
 };
+
+/* The inode pins the optional state. A single epoch load observes both
+ * admission and generation, including while truncate excludes new reads. */
+static inline uint64_t kernel_file_mapping_snapshot(const struct kernel_vfs_node *node)
+{
+    const struct kernel_file_mapping_state *s =
+        __atomic_load_n(&node->mapping_state, __ATOMIC_ACQUIRE);
+    return s ? __atomic_load_n(&s->epoch, __ATOMIC_ACQUIRE) : 0;
+}
 
 /* A dentry owns its inode and canonical parent; mount aliases share mutations. */
 struct kernel_vfs_dentry {

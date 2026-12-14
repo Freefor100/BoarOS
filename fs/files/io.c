@@ -3276,7 +3276,15 @@ enum kernel_files_status kernel_files_pwrite(
         return KERNEL_FILES_STATUS_OK;
     }
     kind = description->kind;
-    if(kind==KERNEL_OPEN_FILE_KIND_MQUEUE)
+    bool regular = kind == KERNEL_OPEN_FILE_KIND_REGULAR && !description->block && !description->device;
+    uint32_t open_flags = 0;
+    if (__builtin_expect(regular, 1)) {
+        /* The slot or pin owns this live description. Use the same flags
+         * for the access check and the resident write decision. */
+        open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
+        if (((open_flags & 3U) - 1U) > 1U) *linux_result = -KERNEL_EBADF;
+        else if (offset < 0) *linux_result = -KERNEL_EINVAL;
+    } else if(kind==KERNEL_OPEN_FILE_KIND_MQUEUE)
         *linux_result=kernel_open_file_writable(description)?-KERNEL_EINVAL:-KERNEL_EBADF;
     else if (kind == KERNEL_OPEN_FILE_KIND_PIDFD)
         *linux_result = -KERNEL_EINVAL;
@@ -3299,9 +3307,10 @@ enum kernel_files_status kernel_files_pwrite(
         return scalar_data_done(files, &description,
                                 KERNEL_FILES_STATUS_OK, borrowed);
     }
-    if (kernel_user_range_check(user_buffer, (size_t)count) !=
-            KERNEL_UACCESS_STATUS_OK ||
-        scalar_empty_range_fault(user_buffer, count)) {
+    if (__builtin_expect(count > ARCH_MMU_USER_LIMIT ||
+            user_buffer > ARCH_MMU_USER_LIMIT - count, 0) &&
+        (kernel_user_range_check(user_buffer, (size_t)count) ||
+         scalar_empty_range_fault(user_buffer, count))) {
         *linux_result = -KERNEL_EFAULT;
         account_write(files, *linux_result);
         return scalar_data_done(files, &description,
@@ -3311,7 +3320,7 @@ enum kernel_files_status kernel_files_pwrite(
     iov.length = count;
 #if BOAROS_MAX_CPUS == 1
     if (small_cached_write(description,count) && try_cached_pwrite(files,mm,description,
-            user_buffer,count,kernel_open_file_flags(description),(uint64_t)offset)) {
+            user_buffer,count,open_flags,(uint64_t)offset)) {
         *linux_result=(int64_t)count;
         return scalar_data_done(files,&description,KERNEL_FILES_STATUS_OK,borrowed);
     }
@@ -3322,11 +3331,10 @@ enum kernel_files_status kernel_files_pwrite(
 #else
     bool resident = count > 0 && count <= 4096U;
 #endif
-    if (__builtin_expect(resident && kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
-            !description->block && !description->device, 1)) {
+    if (__builtin_expect(resident && regular, 1)) {
         uint64_t pos = (uint64_t)offset;
         size_t fast = try_cached_write_smp(files, mm, description, user_buffer,
-            (size_t)count, kernel_open_file_flags(description), &pos);
+            (size_t)count, open_flags, &pos);
         if (__builtin_expect(fast == count, 1)) {
             *linux_result = (int64_t)fast;
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);

@@ -595,8 +595,9 @@ enum arch_mmu_status arch_mmu_user_leaf_probe_slot(const struct arch_mmu_user_sp
             *missing_tables=order==2*HUGE_ORDER ? 3 : order==HUGE_ORDER ? 2 : 0;
         else if (status==ARCH_MMU_STATUS_OK) *missing_tables=0;
     }
+    if (base_slot && (status == ARCH_MMU_STATUS_OK || status == ARCH_MMU_STATUS_NOT_MAPPED)
+        && !order) *base_slot = slot;
     if (status) return status;
-    if (base_slot && !order) *base_slot = slot;
     uint64_t entry = *slot;
     *out = (struct kernel_mm_leaf){
         .virtual_address = v & ~(leaf_size(order) - 1),
@@ -732,6 +733,17 @@ enum arch_mmu_status arch_mmu_user_map_prepared_order(struct arch_mmu_user_space
 enum arch_mmu_status arch_mmu_user_map_prepared_page(struct arch_mmu_user_space *s,
     uint64_t v, uint64_t p, uint32_t permissions, int flags, struct kernel_mm_leaf_preparation *prepared)
 { return arch_mmu_user_map_prepared_order(s, v, p, permissions, flags, 0, prepared); }
+enum arch_mmu_status arch_mmu_user_install_anon_slot(struct arch_mmu_user_space *s,
+    uint64_t *slot, uint64_t physical, uint32_t permissions)
+{
+    if (*slot) return ARCH_MMU_STATUS_CONFLICT;
+    if (!physical || (physical & ~PTE_ADDRESS) || !(permissions & ARCH_MMU_WRITE) ||
+        (permissions & ~7U) || s->leaf_pages == UINT32_MAX) return ARCH_MMU_STATUS_STATE;
+    __atomic_store_n(slot, encode(physical, permissions, 0), __ATOMIC_RELEASE);
+    s->leaf_pages++;
+    resident_peak(s);
+    return ARCH_MMU_STATUS_OK;
+}
 enum arch_mmu_status arch_mmu_user_move_leaf(struct arch_mmu_user_space *s,
     uint64_t from, uint64_t to, uint32_t order)
 {
@@ -929,48 +941,43 @@ enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *s, 
     return mark_cow_leaf(s, slot, order);
 }
 
-/* The child tree is still private. Bound both table walks and permission
- * writes per MM metadata critical section, even if the leaf table is dense. */
-static enum arch_mmu_status fork_commit_window(
-    struct arch_mmu_user_space *parent, const struct arch_mmu_user_space *child,
-    uint64_t first, uint64_t *next, int (*policy)(void *, uint64_t), void *context,
+/* The exclusive operation gate stabilizes parent slots, and prepare has
+ * completed all private child copies. A shared leaf cannot require a new
+ * COW bit, and a pinned private copy no longer has it. Walk each pair of
+ * leaf tables once, taking metadata only to publish up to 16 changes. */
+static enum arch_mmu_status fork_commit_table(struct arch_mmu_user_space *parent,
+    uint64_t *source, const uint64_t *copy, struct kernel_raw_rwlock *metadata,
     int *changed)
 {
-    uint64_t *child_slot, *parent_slot = NULL;
-    uint32_t child_order, parent_order = 0;
-    enum arch_mmu_status result = walk_leaf(child, first, &child_slot, &child_order);
-    if (result) return result;
-    unsigned count = 1;
-    uint64_t stride = BOAROS_PAGE_SIZE;
-    if (child_order) stride = ARCH_MMU_HUGE_SIZE;
-    else {
-        count = (ARCH_MMU_HUGE_SIZE - (first & (ARCH_MMU_HUGE_SIZE-1))) / BOAROS_PAGE_SIZE;
-        if (count > 16) count = 16;
+    enum { WINDOW = 16 };
+    for (unsigned first = 0; first < ENTRIES; first += WINDOW) {
+        unsigned pending = 0, count = 0;
+        for (unsigned i = 0; i < WINDOW; ++i) {
+            uint64_t entry = copy[first+i];
+            if (!(entry & PTE_COW)) continue;
+            uint64_t old = source[first+i];
+            if (((entry ^ old) & PTE_ADDRESS) || !(old & PTE_PRESENT) || (old & PTE_HUGE))
+                return ARCH_MMU_STATUS_STATE;
+            if (old & PTE_COW) continue;
+            pending |= 1U << i;
+            ++count;
+        }
+        if (!pending) continue;
+        struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+        if (metadata) kernel_raw_rwlock_write_acquire(metadata, &guard);
+        if (parent->cow_pages > UINT32_MAX - count) return ARCH_MMU_STATUS_STATE;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (count == WINDOW) {
+#pragma GCC unroll 4
+            for (unsigned i = 0; i < WINDOW; ++i)
+                __atomic_store_n(&source[first+i], copy[first+i], __ATOMIC_RELAXED);
+        } else {
+            for (unsigned i = first; pending; ++i, pending >>= 1)
+                if (pending & 1U) __atomic_store_n(&source[i], copy[i], __ATOMIC_RELAXED);
+        }
+        parent->cow_pages += count;
+        *changed = 1;
     }
-    for (unsigned i = 0; i < count; i++) {
-        uint64_t entry = child_slot[i], address = first + i * stride;
-        if (!entry) continue;
-        if (!((entry & PTE_PRESENT) && (child_order || !(entry & PTE_HUGE)))) return ARCH_MMU_STATUS_STATE;
-        if (policy && policy(context, address) != ARCH_MMU_FORK_PRIVATE) continue;
-        if (!parent_slot) {
-            result = walk_leaf(parent, address, &parent_slot, &parent_order);
-            if (result || parent_order != child_order) return ARCH_MMU_STATUS_STATE;
-            parent_slot -= i;
-        }
-        uint64_t *slot = parent_slot + i;
-        if (!((*slot & PTE_PRESENT) && (parent_order || !(*slot & PTE_HUGE)))) return ARCH_MMU_STATUS_STATE;
-        /* The MM may already have copied a privately pinned child's leaf. */
-        if ((*slot & PTE_ADDRESS) != (entry & PTE_ADDRESS)) {
-            if (entry & PTE_COW) return ARCH_MMU_STATUS_STATE;
-            continue;
-        }
-        if (!(*slot & PTE_COW)) {
-            result = mark_cow_leaf(parent, slot, parent_order);
-            if (result) return result;
-            *changed = 1;
-        }
-    }
-    *next = first + count * stride;
     return ARCH_MMU_STATUS_OK;
 }
 
@@ -979,14 +986,38 @@ enum arch_mmu_status arch_mmu_user_space_fork_commit(
     struct kernel_raw_rwlock *metadata, int (*policy)(void *, uint64_t), void *context,
     int *changed)
 {
-    uint64_t cursor = 0, address;
-    enum arch_mmu_status status;
-    while (!(status = arch_mmu_user_next_owned(child, &cursor, ARCH_MMU_USER_LIMIT, &address))) {
-        KERNEL_RAW_WRITE_SCOPE(guard, metadata);
-        status = fork_commit_window(parent, child, address, &cursor, policy, context, changed);
-        if (status) return status;
+    (void)policy;
+    (void)context;
+    if (!child->cow_pages) return ARCH_MMU_STATUS_OK;
+    for (unsigned r = 0; r < ENTRIES; ++r) {
+        if (!child->root_entries[r]) continue;
+        if (!directory_entry(parent->root_entries[r]) || !directory_entry(child->root_entries[r]))
+            return ARCH_MMU_STATUS_STATE;
+        uint64_t *source = table(parent, parent->root_entries[r]);
+        const uint64_t *copy = table(child, child->root_entries[r]);
+        for (unsigned m = 0; m < ENTRIES; ++m) {
+            uint64_t entry = copy[m];
+            if (!entry) continue;
+            if (directory_entry(entry)) {
+                if (!directory_entry(source[m])) return ARCH_MMU_STATUS_STATE;
+                enum arch_mmu_status status = fork_commit_table(parent, table(parent, source[m]),
+                    table(child, entry), metadata, changed);
+                if (status) return status;
+                continue;
+            }
+            if (!(entry & PTE_COW)) continue;
+            if (((entry ^ source[m]) & PTE_ADDRESS) ||
+                (source[m] & (PTE_PRESENT | PTE_HUGE)) != (PTE_PRESENT | PTE_HUGE))
+                return ARCH_MMU_STATUS_STATE;
+            if (source[m] & PTE_COW) continue;
+            struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+            if (metadata) kernel_raw_rwlock_write_acquire(metadata, &guard);
+            enum arch_mmu_status status = mark_cow_leaf(parent, &source[m], HUGE_ORDER);
+            if (status) return status;
+            *changed = 1;
+        }
     }
-    return status == ARCH_MMU_STATUS_NOT_MAPPED ? ARCH_MMU_STATUS_OK : status;
+    return ARCH_MMU_STATUS_OK;
 }
 
 static unsigned map_owned_window(struct arch_mmu_user_space *s, uint64_t address,
@@ -1391,35 +1422,34 @@ enum arch_mmu_status arch_mmu_user_space_destroy(struct arch_mmu_user_space *s)
 }
 static uint64_t fork_child_entry(uint64_t leaf, int action)
 {
-    uint32_t permissions = 0;
-    if (!(leaf & PTE_NONE)) {
-        if (!(leaf & PTE_NR)) permissions |= ARCH_MMU_READ;
-        if (!(leaf & PTE_NX)) permissions |= ARCH_MMU_EXECUTE;
-        if (leaf & PTE_WRITE) permissions |= ARCH_MMU_WRITE;
-    }
-    int flags = pte_flags(leaf);
-    if (action == ARCH_MMU_FORK_PRIVATE) flags |= KERNEL_MM_LEAF_COW;
-    return encode(leaf & PTE_ADDRESS, permissions, flags) | (leaf & PTE_HUGE);
+    /* Keep the original software provenance and write intent. Only the
+     * dirty bit grants hardware write access to a present user mapping. */
+    return action == ARCH_MMU_FORK_PRIVATE ? (leaf | PTE_COW) & ~PTE_DIRTY : leaf;
 }
 
 static enum arch_mmu_status fork_fill_leaf_table(struct arch_mmu_user_space *to,
     const uint64_t *parent_entries, uint64_t base, int (*policy)(void *, uint64_t),
     enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
-    void *context, int *executable)
+    void *context, const uint64_t *policy_end, int *executable)
 {
     uint64_t *child_entries = NULL;
+    uint64_t until = policy ? 0 : UINT64_MAX;
+    int action = ARCH_MMU_FORK_PRIVATE;
     for (unsigned index = 0; index < ENTRIES;) {
         uint64_t refs[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
         uint64_t entries[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
-        unsigned slots[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        uint16_t slots[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
         unsigned count = 0, protected = 0, cow = 0;
         while (index < ENTRIES && count < PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
             unsigned slot = index++;
             uint64_t leaf = parent_entries[slot];
             if (!leaf) continue;
             if (!(leaf & PTE_PRESENT) || (leaf & PTE_HUGE)) return ARCH_MMU_STATUS_STATE;
-            int action = policy ? policy(context, base + slot * BOAROS_PAGE_SIZE) :
-                ARCH_MMU_FORK_PRIVATE;
+            uint64_t address = base + slot * BOAROS_PAGE_SIZE;
+            if (address >= until) {
+                action = policy(context, address);
+                if (policy_end) until = *policy_end;
+            }
             if (action == ARCH_MMU_FORK_SKIP) continue;
             if (action != ARCH_MMU_FORK_PRIVATE && action != ARCH_MMU_FORK_SHARED)
                 return ARCH_MMU_STATUS_STATE;
@@ -1468,31 +1498,23 @@ static enum arch_mmu_status fork_fill_leaf_table(struct arch_mmu_user_space *to,
 static enum arch_mmu_status fork_tree(struct arch_mmu_user_space *to,struct arch_mmu_user_space *from,
     uint64_t root,unsigned level,uint64_t base,int (*shared)(void *,uint64_t),
     enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
-    void *context,int commit,int *executable)
+    void *context,const uint64_t *policy_end,int *executable)
 {
     uint64_t *p=table(from,root), span=UINT64_C(1)<<(14+level*11);
-    if (!level && !commit) return fork_fill_leaf_table(to, p, base, shared, copy_pinned, context, executable);
+    if (!level) return fork_fill_leaf_table(to, p, base, shared, copy_pinned, context, policy_end, executable);
     for (unsigned i=0;i<ENTRIES;i++) {
         if (!p[i]) continue;
         uint64_t v=base+i*span;
         if (level && !(level == 1 && (p[i] & PTE_HUGE))) {
             if (!directory_entry(p[i])) return ARCH_MMU_STATUS_STATE;
-            enum arch_mmu_status status=fork_tree(to,from,p[i],level-1,v,shared,copy_pinned,context,commit,executable);
+            enum arch_mmu_status status=fork_tree(to,from,p[i],level-1,v,shared,copy_pinned,context,policy_end,executable);
             if (status!=ARCH_MMU_STATUS_OK) return status;
         } else {
-            uint64_t leaf=p[i]; uint32_t order=level?HUGE_ORDER:0, pages=1U<<order;
-            if (!(leaf&PTE_PRESENT) || (!level && (leaf&PTE_HUGE))) return ARCH_MMU_STATUS_STATE;
+            uint64_t leaf=p[i]; uint32_t order=HUGE_ORDER, pages=1U<<order;
+            if (!(leaf&PTE_PRESENT)) return ARCH_MMU_STATUS_STATE;
             int action=shared ? shared(context,v) : ARCH_MMU_FORK_PRIVATE;
             if (action==ARCH_MMU_FORK_SKIP) continue;
             if (action!=ARCH_MMU_FORK_PRIVATE && action!=ARCH_MMU_FORK_SHARED) return ARCH_MMU_STATUS_STATE;
-            int cow=action==ARCH_MMU_FORK_PRIVATE;
-            if (commit) {
-                if (cow && !(leaf&PTE_COW)) {
-                    if (from->cow_pages > UINT32_MAX-pages) return ARCH_MMU_STATUS_STATE;
-                    p[i]=(leaf|PTE_COW)&~PTE_DIRTY; from->cow_pages+=pages;
-                }
-                arch_mmu_flush_address(v); continue;
-            }
             uint64_t child_entry = fork_child_entry(leaf, action);
             uint32_t *resident = child_entry & PTE_NONE ? &to->protected_pages : &to->leaf_pages;
             if (*resident > UINT32_MAX - pages || ((child_entry & PTE_COW) && to->cow_pages > UINT32_MAX - pages))
@@ -1512,27 +1534,38 @@ static enum arch_mmu_status fork_tree(struct arch_mmu_user_space *to,struct arch
     }
     return ARCH_MMU_STATUS_OK;
 }
-enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *to,struct arch_mmu_user_space *from,
+enum arch_mmu_status arch_mmu_user_space_fork_prepare_span(struct arch_mmu_user_space *to,struct arch_mmu_user_space *from,
     int (*shared)(void *,uint64_t),
-    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context)
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context,
+    const uint64_t *policy_end)
 {
     if (!live(from)) return ARCH_MMU_STATUS_STATE;
     struct arch_mmu_page_table kernel={.allocator=from->allocator,.state=ARCH_MMU_STATE_ACTIVE};
     enum arch_mmu_status status=arch_mmu_user_space_init(to,from->allocator,&kernel);
     if (status!=ARCH_MMU_STATUS_OK) return status;
     int executable = 0;
-    status=fork_tree(to,from,from->root_address,2,0,shared,copy_pinned,context,0,&executable);
+    status=fork_tree(to,from,from->root_address,2,0,shared,copy_pinned,context,policy_end,&executable);
     if (status!=ARCH_MMU_STATUS_OK) return status;
     /* The first context activation publishes the child root and flushes user
      * translations. Only the separate commit modifies parent permissions. */
     if (executable) arch_mmu_sync_instructions();
     return ARCH_MMU_STATUS_OK;
 }
+enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *to,
+    struct arch_mmu_user_space *from, int (*policy)(void *, uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context)
+{
+    return arch_mmu_user_space_fork_prepare_span(to, from, policy, copy_pinned, context, NULL);
+}
 enum arch_mmu_status arch_mmu_user_space_fork(struct arch_mmu_user_space *to,
     struct arch_mmu_user_space *from, int (*shared)(void *, uint64_t), void *context)
 {
     enum arch_mmu_status status = arch_mmu_user_space_fork_prepare(to, from, shared, NULL, context);
-    return status == ARCH_MMU_STATUS_OK ? fork_tree(to,from,from->root_address,2,0,shared,NULL,context,1,NULL) : status;
+    if (status) return status;
+    int changed = 0;
+    status = arch_mmu_user_space_fork_commit(from, to, NULL, shared, context, &changed);
+    if (changed) flush_user();
+    return status;
 }
 enum arch_mmu_status arch_mmu_user_resolve_cow(struct arch_mmu_user_space *s,uint64_t v,uint32_t perms)
 {

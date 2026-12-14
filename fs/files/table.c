@@ -164,7 +164,7 @@ static int empty_files(const struct kernel_files *files)
 uint32_t kernel_files_cleanup_pending;
 #endif
 
-#if !defined(__riscv) && !defined(__loongarch__)
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 int kernel_files_is_live(const struct kernel_files *files)
 {
     if (!files || files->state != KERNEL_FILES_LIVE || !files->heap || !files->record)
