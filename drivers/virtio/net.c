@@ -429,24 +429,29 @@ static void refill_rx_under_pressure(struct virtio_net_device *d)
 static void interrupt(void *owner)
 {
     struct virtio_net_device *d = owner;
+    int notify = 0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
-        /* Acknowledge before harvesting so a later completion can interrupt.
-         * Replenish a drained RX ring with spare buffers before waking the worker. */
+        /* Acknowledge first. A zero status can be a peer's shared INTx
+         * interrupt or our MSI-X queue vector, so still check both rings. */
         uint32_t pending = d->transport.ops.ack_interrupt(d->transport.context);
         arch_io_barrier();
         if (pending & VIRTIO_INTERRUPT_CONFIG) {
+            int was_failed = d->failed, was_up = d->link_up;
             check_status(d);
             if (d->configured && !d->failed && link_read(d))
                 fail(d, "configuration", 0, 0, 0);
+            notify = (!was_failed && d->failed) || was_up != d->link_up;
         }
         d->statistics.interrupts++;
+        /* A drained RX ring can take spare buffers before the worker runs. */
         if (harvest(d)) {
+            notify = 1;
             start_poll_locked(d);
             refill_rx_under_pressure(d);
         }
     }
-    wake(d);
+    if (notify) wake(d);
 }
 static int reset_locked(struct virtio_net_device *d)
 {

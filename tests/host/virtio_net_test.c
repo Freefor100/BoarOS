@@ -490,7 +490,9 @@ static void test_used_index(unsigned version, unsigned q, int backwards)
     struct riscv_virtio_mmio_net d; start(version, &d);
     if (q) assert(riscv_virtio_mmio_net_send(&d, "x", 1) == 1);
     uint16_t index = backwards ? UINT16_MAX : (uint16_t)(queues[q].pending_count + 1U);
+    unsigned wakes = queue_wakes;
     write16((char *)resolve(queues[q].used) + 2, index); trigger_interrupt(1);
+    assert(queue_wakes == wakes + 1);
     failed_owner(&d);
     /* A later duplicate-ID failure must not hide a missing index-range guard. */
     assert(d.split[q].last_used == 0 && d.statistics.rx_packets == 0);
@@ -561,6 +563,44 @@ static void test_tx_timeout(unsigned version)
     now = 660; failed_owner(&d); stop(&d);
     printf("PASS: VirtIO-net v%u oldest TX timeout after out-of-order completion and reuse\n", version);
 }
+static void test_interrupt_progress(unsigned version)
+{
+    struct riscv_virtio_mmio_net d; start(version, &d);
+    unsigned wakes = queue_wakes;
+    uint64_t interrupts = d.statistics.interrupts;
+    /* A peer's shared INTx can enter with no ISR bits. A delayed ring
+     * interrupt after harvest or an unchanged configuration is also idle. */
+    for (unsigned i = 0; i < 1024; i++) trigger_interrupt(0);
+    trigger_interrupt(1);
+    trigger_interrupt(2);
+    printf("VirtIO-net v%u idle IRQ callbacks=%llu worker wake calls=%u\n",
+           version, (unsigned long long)(d.statistics.interrupts - interrupts),
+           queue_wakes - wakes);
+    assert(d.statistics.interrupts == interrupts + 1026 && queue_wakes == wakes &&
+           !d.polling && !d.failed);
+
+    /* MSI-X queue callbacks have no cause bits. With that status, the same
+     * handler must still observe RX and TX DMA completions independently. */
+    unsigned id = prepare_rx("hello", 5, 0, 0);
+    complete(0, id, (version == 1 ? 10U : 12U) + 5U, 0);
+    trigger_interrupt(0);
+    assert(queue_wakes == ++wakes && d.polling);
+    struct virtio_net_frame frame;
+    assert(virtio_net_receive(&d, &frame) && frame.size == 5 &&
+           !memcmp(frame.data, "hello", 5));
+    virtio_net_release(&d, frame.buffer);
+    assert(!virtio_net_service(&d));
+
+    wakes = queue_wakes;
+    assert(virtio_net_send(&d, "x", 1) == 1);
+    complete(1, next_head(1), 0, 0);
+    trigger_interrupt(0);
+    assert(queue_wakes == wakes + 1 && d.tx_capacity_generation == 1);
+    assert(!virtio_net_service(&d));
+    stop(&d);
+    printf("PASS: VirtIO-net v%u only wakes for RX/TX progress regardless of IRQ cause bits\n", version);
+}
+
 static void test_configuration_irq(unsigned version)
 {
     struct riscv_virtio_mmio_net d; start(version, &d);
@@ -569,10 +609,13 @@ static void test_configuration_irq(unsigned version)
     unsigned reads=status_reads;
     complete(1, next_head(1), 0, 1);
     assert(d.link_up && d.tx_capacity_generation == 1 && status_reads == reads);
+    unsigned wakes = queue_wakes;
     trigger_interrupt(2);
-    assert(!d.link_up && riscv_virtio_mmio_net_send(&d, "x", 1) == -KERNEL_ENETDOWN);
+    assert(queue_wakes == wakes + 1 && !d.link_up &&
+           riscv_virtio_mmio_net_send(&d, "x", 1) == -KERNEL_ENETDOWN);
     ((unsigned char *)regs)[MMIO_CONFIG + 6] = 1; trigger_interrupt(3);
-    assert(d.link_up && riscv_virtio_mmio_net_send(&d, "x", 1) == 1);
+    assert(queue_wakes == wakes + 2 && d.link_up &&
+           riscv_virtio_mmio_net_send(&d, "x", 1) == 1);
     complete(1, next_head(1), 0, 1); stop(&d);
     printf("PASS: VirtIO-net v%u MAC/config registers and link interrupt decoded independently\n", version);
 }
@@ -676,8 +719,10 @@ static unsigned test_device_needs_reset(unsigned entry)
     unsigned notifications = queues[0].notifications + queues[1].notifications;
     /* QEMU virtio_error publishes this modern status bit, then config IRQ. */
     regs[MMIO_STATUS / 4] |= STATUS_DEVICE_NEEDS_RESET;
+    unsigned wakes = queue_wakes;
     if (entry == 0) trigger_interrupt(2);
-    int irq_reported = entry != 0 || (d.failed == 1 && d.statistics.errors == 1);
+    int irq_reported = entry != 0 || (d.failed == 1 && d.statistics.errors == 1 &&
+                                      queue_wakes == wakes + 1);
     int result = entry == 3 ? virtio_net_poll_service(&d) :
         entry == 2 ? riscv_virtio_mmio_net_send(&d, "x", 1) :
         riscv_virtio_mmio_net_service(&d);
@@ -1280,7 +1325,8 @@ int main(void)
         for (unsigned q = 0; q < 2; q++) { test_used_index(version, q, 0); test_used_index(version, q, 1); test_duplicate_id(version, q); }
         test_rx_length(version, 0); test_rx_length(version, 1);
         errors += test_rx_offload(version, 1, 0); errors += test_rx_offload(version, 0, 1);
-        test_tx_timeout(version); test_configuration_irq(version); test_negotiation_failure(version, 0);
+        test_tx_timeout(version); test_interrupt_progress(version); test_configuration_irq(version);
+        test_negotiation_failure(version, 0);
         if (version == 2) { test_negotiation_failure(version, 1); test_negotiation_failure(version, 2); }
         for (unsigned nth = 1; nth <= 3; nth++) { test_allocation_failure(version, nth, 0); test_allocation_failure(version, nth, 1); }
         test_plic_failure(version, 0); test_plic_failure(version, 1); test_reset_owner(version);
