@@ -45,6 +45,25 @@ void aarch64_dispatch_timer(uint64_t now, uint64_t elapsed, int from_user)
         __builtin_trap();
 }
 
+static inline void finish_user_syscall(struct kernel_task *task, struct arch_trap_frame *frame,
+    uint64_t number, uint64_t arg0, int64_t value, bool allow_restart)
+{
+    /* A tracer can attach while a file operation sleeps. */
+    kernel_bpf_trace_exit(task, number, value, arg0);
+    uint64_t original_x0 = frame->user.x[0];
+    frame->user.x[0] = value;
+    if (__builtin_expect(task->ptrace != NULL, 0))
+        kernel_ptrace_syscall_exit(task, frame, number);
+    if (allow_restart && value == -KERNEL_ERESTARTSYS &&
+        (int64_t)frame->user.x[0] == -KERNEL_ERESTARTSYS) {
+        /* ELR already points beyond SVC. Preserve arguments and retry at SVC. */
+        frame->user.pc -= 4;
+        frame->user.x[0] = original_x0;
+        frame->user.pstate = aarch64_debug_step_pstate(&task->arch, frame->user.pstate);
+        kernel_signal_note_syscall_restart(task);
+    }
+}
+
 static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_frame *frame)
 {
 #if BOAROS_USER_SMP
@@ -54,15 +73,19 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
     if (__builtin_expect(tracer != NULL, 0) && !kernel_ptrace_syscall_enter(task, frame))
         return;
 #if !BOAROS_COST_DIAGNOSTICS
-    uint64_t number = (uint32_t)frame->user.x[8];
-    kernel_pid_t pid;
-    if (aarch64_user_syscall_frame_valid(&frame->user) &&
-        kernel_syscall_try_unobserved_identity(task, tracer != NULL, number, &pid)) {
-        kernel_bpf_trace_exit(task, number, pid, frame->user.x[0]);
-        frame->user.x[0] = (uint64_t)pid;
-        if (__builtin_expect(task->ptrace != NULL, 0))
-            kernel_ptrace_syscall_exit(task, frame, number);
-        return;
+    if (aarch64_user_syscall_frame_valid(&frame->user)) {
+        uint64_t number = (uint32_t)frame->user.x[8];
+        if (kernel_syscall_can_direct_io(task, tracer != NULL, number)) {
+            uint64_t arg0 = frame->user.x[0];
+            int64_t value = kernel_syscall_direct_io(task, number, frame->user.x);
+            finish_user_syscall(task, frame, number, arg0, value, true);
+            return;
+        }
+        kernel_pid_t pid;
+        if (kernel_syscall_try_unobserved_identity(task, tracer != NULL, number, &pid)) {
+            finish_user_syscall(task, frame, number, frame->user.x[0], pid, false);
+            return;
+        }
     }
 #endif
     struct kernel_syscall_request request;
@@ -112,18 +135,8 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
     default:
         __builtin_trap();
     }
-    kernel_bpf_trace_exit(task, request.number, result.value, a[0]);
-    uint64_t original_x0 = frame->user.x[0];
-    frame->user.x[0] = result.value;
-    if (task->ptrace) kernel_ptrace_syscall_exit(task, frame, request.number);
-    if (result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL && result.value == -KERNEL_ERESTARTSYS &&
-        (int64_t)frame->user.x[0] == -KERNEL_ERESTARTSYS) {
-        /* ELR already points beyond SVC. Preserve arguments and retry at SVC. */
-        frame->user.pc -= 4;
-        frame->user.x[0] = original_x0;
-        frame->user.pstate = aarch64_debug_step_pstate(&task->arch, frame->user.pstate);
-        kernel_signal_note_syscall_restart(task);
-    }
+    finish_user_syscall(task, frame, request.number, a[0], result.value,
+        result.action != KERNEL_SYSCALL_ACTION_RETURN_FINAL);
 }
 
 static int emulate_user_mrs(struct kernel_task *task, struct aarch64_user_frame *frame, unsigned exception)

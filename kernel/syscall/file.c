@@ -10,7 +10,7 @@
 #include <kernel/scheduler.h>
 #include <kernel/task.h>
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
-#include <kernel/task_state.h>
+#include <kernel/syscall_fast.h>
 #endif
 #include <kernel/tmpfs.h>
 #include <kernel/socket.h>
@@ -564,10 +564,9 @@ static inline enum kernel_task_status borrow_io_resources(struct kernel_task *ca
 /* Scalar descriptor operations all acquire the same resources. Keep the
  * offset error before descriptor lookup and account only a completed call. */
 static inline __attribute__((always_inline)) enum kernel_syscall_status scalar_io(
-    struct kernel_task *caller, const struct kernel_syscall_request *request,
+    struct kernel_task *caller, const uint64_t args[4],
     struct kernel_syscall_result *decoded, bool writing, bool positioned)
 {
-    const uint64_t *args=request->arguments;
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
     if (positioned && args[3] > INT64_MAX) {
         decoded->value=-KERNEL_EINVAL;
@@ -601,21 +600,32 @@ static inline __attribute__((always_inline)) enum kernel_syscall_status scalar_i
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
+#if defined(__aarch64__)
+int64_t kernel_syscall_direct_io(struct kernel_task *caller, uint64_t number, const uint64_t args[4])
+{
+    struct kernel_syscall_result result;
+    bool writing = number == LINUX_SYSCALL_WRITE || number == LINUX_SYSCALL_PWRITE64;
+    if (scalar_io(caller, args, &result, writing, number >= LINUX_SYSCALL_PREAD64))
+        __builtin_trap();
+    return result.value;
+}
+#endif
+
 enum kernel_syscall_status syscall_handle_read(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
-{ return scalar_io(caller,request,decoded,false,false); }
+{ return scalar_io(caller,request->arguments,decoded,false,false); }
 
 enum kernel_syscall_status syscall_handle_write(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
-{ return scalar_io(caller,request,decoded,true,false); }
+{ return scalar_io(caller,request->arguments,decoded,true,false); }
 
 enum kernel_syscall_status syscall_handle_pread64(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
-{ return scalar_io(caller,request,decoded,false,true); }
+{ return scalar_io(caller,request->arguments,decoded,false,true); }
 
 enum kernel_syscall_status syscall_handle_pwrite64(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
-{ return scalar_io(caller,request,decoded,true,true); }
+{ return scalar_io(caller,request->arguments,decoded,true,true); }
 
 enum kernel_syscall_status syscall_handle_readv(
     struct kernel_task *caller,

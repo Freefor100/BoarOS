@@ -149,8 +149,8 @@ struct kernel_vfs_node {
 #if defined(__loongarch__) && BOAROS_USER_SMP
     bool cache_write_waiting;
 #endif
-    struct kernel_page_cache_entry *cache_read_hint;
 #endif
+    struct kernel_page_cache_entry *cache_read_hint;
     struct kernel_hugetlb_map *hugetlb;
 };
 

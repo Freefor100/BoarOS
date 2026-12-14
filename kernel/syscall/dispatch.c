@@ -20,6 +20,7 @@
 #include <kernel/mm.h>
 #include <kernel/uaccess.h>
 #include <kernel/scheduler.h>
+#include <kernel/syscall_fast.h>
 #include <kernel/time.h>
 #include <kernel/tty.h>
 #include <arch/context.h>
@@ -67,12 +68,8 @@
 #define LINUX_SYSCALL_PIPE2 59U
 #define LINUX_SYSCALL_GETDENTS64 61U
 #define LINUX_SYSCALL_LSEEK 62U
-#define LINUX_SYSCALL_READ 63U
-#define LINUX_SYSCALL_WRITE 64U
 #define LINUX_SYSCALL_READV 65U
 #define LINUX_SYSCALL_WRITEV 66U
-#define LINUX_SYSCALL_PREAD64 67U
-#define LINUX_SYSCALL_PWRITE64 68U
 #define LINUX_SYSCALL_PREADV 69U
 #define LINUX_SYSCALL_PWRITEV 70U
 #define LINUX_SYSCALL_SENDFILE 71U
