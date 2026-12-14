@@ -1,14 +1,48 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { dprintf(2, "epoll failure line=%d errno=%d: %s\n", __LINE__, errno, #x); exit(1); } } while (0)
+
+static void wait_boundaries(void)
+{
+    /* Empty set: a large capacity exercises range checks without allocating
+     * or touching a multi-gigabyte result array. Keep its base off the stack. */
+    static struct epoll_event event;
+    const int max = INT_MAX / sizeof(event);
+    int ep = epoll_create1(0);
+    struct timespec zero = {0}, invalid = {.tv_nsec = 1000000000};
+    uint64_t before, during, after;
+    CHECK(ep >= 0);
+    CHECK(!syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &before, sizeof(before)));
+    during = before ^ (UINT64_C(1) << (SIGUSR1 - 1));
+
+    CHECK(syscall(SYS_epoll_pwait2, -1, &event, 1, &invalid, NULL, 0) == -1 && errno == EINVAL);
+    for (unsigned i = 0; i < 2; i++) {
+        long nr = i ? SYS_epoll_pwait2 : SYS_epoll_pwait;
+        uintptr_t timeout = i ? (uintptr_t)&zero : 0;
+        CHECK(!syscall(nr, ep, &event, max, timeout, NULL, 0));
+        CHECK(syscall(nr, ep, &event, max + 1, timeout, NULL, 0) == -1 && errno == EINVAL);
+        CHECK(syscall(nr, ep, &event, 0, timeout, &during, sizeof(during)) == -1 && errno == EINVAL);
+        CHECK(syscall(nr, -1, &event, max + 1, timeout, &during, sizeof(during)) == -1 && errno == EBADF);
+        CHECK(syscall(nr, -1, &event, 1, timeout, &during, 1) == -1 && errno == EINVAL);
+        CHECK(!syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &after, sizeof(after)));
+        CHECK(after == before);
+    }
+    CHECK(!close(ep));
+    puts("EPOLL PASS wait capacity and error order");
+}
 
 static void delivery(unsigned mode, const char *name, unsigned prefix)
 {
@@ -157,6 +191,7 @@ static void socket_event_interest(void)
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    wait_boundaries();
     const unsigned modes[] = {0, EPOLLET, EPOLLONESHOT};
     const char *names[] = {"LT", "ET", "ONESHOT"};
     for (unsigned i = 0; i < 3; i++) {

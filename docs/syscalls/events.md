@@ -83,7 +83,8 @@
   int epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
                   int timeout, const sigset_t *sigmask, size_t sigsetsize);
   ```
-- **支持范围与限制**：`maxevents <= 0` 返 `-EINVAL`；`timeout` 为毫秒（`-1` 无限等待、`0` 立即轮询）；若 `sigmask != NULL` 则 `sigsetsize` 必为 `8`；信号中断返 `-EINTR`（无重启）。
+- **结果数组**：三个架构的 `struct epoll_event` 均占 16 字节，`maxevents` 的有效范围为 `1..134217727`（`INT_MAX / 16`）。内核先校验可选的临时信号掩码，再查找 `epfd`（无效返回 `-EBADF`）。找到后依次检查数组容量（越界返回 `-EINVAL`）、整个数组的用户地址范围（越界返回 `-EFAULT`）和描述符类型（非 epoll 实例返回 `-EINVAL`）。只有交付事件时才写入结果。
+- **等待与返回**：`timeout` 以毫秒为单位，负数无限等待，零立即轮询。若 `sigmask != NULL` 则 `sigsetsize` 必为 `8`。信号中断返回 `-EINTR`（无重启）。
 
 ## `inotify_init1`
 

@@ -25,6 +25,7 @@
 #include <stdint.h>
 
 #define KERNEL_EPOLL_MAX_NESTS 4U
+#define KERNEL_EPOLL_MAX_EVENTS ((int32_t)(INT32_MAX / sizeof(struct linux_epoll_event)))
 
 /* Head and tail can be sampled as a hint before acquiring state. Only
  * the lock owner follows links, moves the boundary or consumes an item. */
@@ -837,7 +838,6 @@ static inline int epoll_try_one(struct kernel_epoll *epoll, struct kernel_mm *mm
     struct linux_epoll_event event;
     if (!epoll_snapshot_locked(item, &event) ||
         (address & BOAROS_PAGE_MASK) > BOAROS_PAGE_SIZE - sizeof(event) ||
-        kernel_user_range_check(address, sizeof(event)) ||
         kernel_copy_to_user_nofault_locked(mm, address, &event, sizeof(event)) != sizeof(event))
         return -1;
     if (item->events & (KERNEL_EPOLLONESHOT | KERNEL_EPOLLET)) {
@@ -864,7 +864,7 @@ static unsigned epoll_copy_ready_locked(struct kernel_epoll *epoll, struct epoll
         n++;
     }
     size_t length = n * sizeof(*events);
-    if (!n || kernel_user_range_check(out->address,length)) return 0;
+    if (!n) return 0;
     size_t bytes = kernel_copy_to_user_nofault_locked(out->mm,out->address,events,length);
     /* A short copy leaves the first incomplete record on the ready list.
      * The ordinary delivery path resolves any fault outside this lock. */
@@ -1143,25 +1143,30 @@ static enum kernel_files_status epoll_pwait_deadline(
     struct kernel_epoll_wait_request request = {0};
     uint64_t saved_mask = 0U;
     int mask_modified = 0;
-    int sig_error;
+    int events_error = 0;
     enum kernel_files_status pin_status;
 
     if (!kernel_files_is_live(files) || mm == 0 || task == 0 || linux_result == 0) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     }
-    if (maxevents <= 0) {
-        *linux_result = -KERNEL_EINVAL;
+    int sig_error = epoll_setup_sigmask(mm, task, user_sigmask, sigsetsize,
+                                         &saved_mask, &mask_modified);
+    if (sig_error != 0) {
+        *linux_result = sig_error;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (user_events == 0U) {
-        *linux_result = -KERNEL_EFAULT;
-        return KERNEL_FILES_STATUS_OK;
-    }
+
+    /* Validate the whole span once for both nofault and ordinary copies.
+     * Defer its error until after FD lookup: EBADF takes precedence. */
+    if (maxevents <= 0 || maxevents > KERNEL_EPOLL_MAX_EVENTS)
+        events_error = -KERNEL_EINVAL;
+    else if (kernel_user_range_check(user_events, maxevents * sizeof(struct linux_epoll_event)))
+        events_error = -KERNEL_EFAULT;
 
 #if ARCH_UACCESS_NATIVE
     /* The current task alone can replace slots in its private table.
      * A shared table or any faultable continuation needs a real reference. */
-    if (!user_sigmask && files == &task->files && task == arch_current_thread_get() &&
+    if (!events_error && !user_sigmask && files == &task->files && task == arch_current_thread_get() &&
         task->arch.user_mode == 1U &&
         __atomic_load_n(&files->record->references, __ATOMIC_ACQUIRE) == 1U &&
         (uint64_t)epfd < files->record->statistics.capacity) {
@@ -1181,26 +1186,18 @@ static enum kernel_files_status epoll_pwait_deadline(
     }
 #endif
     pin_status = kernel_files_pin_data(files, epfd, &epoll_file, linux_result);
-    if (pin_status != KERNEL_FILES_STATUS_OK || epoll_file == 0) {
-        return pin_status;
-    }
-    if (kernel_open_file_kind(epoll_file) != KERNEL_OPEN_FILE_KIND_EPOLL ||
+    if (pin_status != KERNEL_FILES_STATUS_OK || epoll_file == 0)
+        goto finish;
+    if (events_error || kernel_open_file_kind(epoll_file) != KERNEL_OPEN_FILE_KIND_EPOLL ||
         epoll_file->epoll == 0) {
         (void)kernel_open_file_release(&epoll_file);
-        *linux_result = -KERNEL_EINVAL;
-        return KERNEL_FILES_STATUS_OK;
+        *linux_result = events_error ? events_error : -KERNEL_EINVAL;
+        goto finish;
     }
     epoll = epoll_file->epoll;
 
     request = (struct kernel_epoll_wait_request){.task = task, .epoll = epoll, .file = epoll_file};
     if (kernel_task_epoll_register(task, &request, &request.previous) != KERNEL_TASK_STATUS_OK) __builtin_trap();
-
-    sig_error = epoll_setup_sigmask(mm, task, user_sigmask, sigsetsize, &saved_mask, &mask_modified);
-    if (sig_error != 0) {
-        epoll_request_finish(&request);
-        *linux_result = sig_error;
-        return KERNEL_FILES_STATUS_OK;
-    }
 
     uint64_t effective = 0;
     for (;;) {
@@ -1247,12 +1244,13 @@ static enum kernel_files_status epoll_pwait_deadline(
         }
     }
 
+finish:
     if (mask_modified) {
-        int interrupted = (*linux_result == -KERNEL_EINTR);
+        int interrupted = pin_status == KERNEL_FILES_STATUS_OK && *linux_result == -KERNEL_EINTR;
         kernel_signal_restore_temporary_mask(task, saved_mask, interrupted);
     }
-    epoll_request_finish(&request);
-    return KERNEL_FILES_STATUS_OK;
+    if (request.task) epoll_request_finish(&request);
+    return pin_status;
 }
 
 /* Both ABI forms reach the same scan/token/mask owner with one deadline. */

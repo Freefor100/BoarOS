@@ -265,6 +265,12 @@ static void control(int operation,uint32_t mode,uint64_t data)
     int64_t result;
     CHECK(kernel_files_epoll_ctl(&files,0,operation,1,KERNEL_EPOLLIN|mode,data,&result)==KERNEL_FILES_STATUS_OK && !result);
 }
+static uint64_t user_limit = UINT64_MAX;
+enum kernel_uaccess_status kernel_user_range_check(uint64_t address, size_t size)
+{
+    return address > user_limit || size > user_limit - address ?
+        KERNEL_UACCESS_STATUS_FAULT : KERNEL_UACCESS_STATUS_OK;
+}
 enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *m,void *out,uint64_t in,size_t n,size_t *copied)
 { (void)m;memcpy(out,(void *)(uintptr_t)in,n);*copied=n;return KERNEL_UACCESS_STATUS_OK; }
 enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *m,uint64_t out,const void *in,size_t n,size_t *copied)
@@ -789,7 +795,12 @@ int main(int argc, char **argv)
     retiring_target();
     unsigned services=service_entries;
     setup(0);struct linux_epoll_event local_event;
+    /* Only one record fits. Check the declared span even with one ready item. */
+    user_limit = (uintptr_t)&local_event + sizeof(local_event);
+    CHECK(wait_events(&local_event, INT32_MAX) == -KERNEL_EINVAL);
+    CHECK(wait_events(&local_event, 2) == -KERNEL_EFAULT);
     CHECK(wait_events(&local_event,1)==1);
+    user_limit = UINT64_MAX;
     control(KERNEL_EPOLL_CTL_MOD,0,42);
     control(KERNEL_EPOLL_CTL_DEL,0,0);
     CHECK(service_entries==services);
