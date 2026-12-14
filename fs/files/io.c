@@ -1,6 +1,7 @@
 #include <kernel/aio.h>
 #include <kernel/io_uring.h>
 #include <kernel/io_context.h>
+#include <kernel/ioprio.h>
 #include "../vfs_notify.h"
 #include "private.h"
 #include "../open_file_internal.h"
@@ -3584,7 +3585,8 @@ struct kernel_aio_direct {
     struct kernel_mm_record *destination;
     uint64_t offset;
     size_t size;
-    unsigned pages, writing;
+    unsigned pages;
+    uint16_t writing, ioprio;
     void *staging;
     struct aio_destination_page spans[];
 };
@@ -3687,7 +3689,8 @@ int64_t kernel_files_aio_direct_run(struct kernel_open_file_description *file,
     } else {
         kernel_vfs_file_accessed(&file->file,kernel_open_file_flags(file));
         void *data=direct->staging?direct->staging:direct->spans[0].address;
-        error=kernel_vfs_direct_pread(&file->file,direct->offset,data,direct->size,&done);
+        error=kernel_vfs_direct_pread_ioprio(&file->file,direct->offset,data,direct->size,&done,
+            direct->ioprio);
         if (direct->staging) {
             size_t copied=0;
             for (unsigned i=0;copied<done;i++) {
@@ -3704,7 +3707,8 @@ int64_t kernel_files_aio_direct_run(struct kernel_open_file_description *file,
 
 int kernel_files_aio_rw(struct kernel_files *files,struct kernel_mm *mm,
     struct kernel_open_file_description **owner,unsigned op,uint64_t buf,
-    uint64_t count,int64_t offset,uint32_t flags,int64_t *result,struct kernel_aio_direct **deferred)
+    uint64_t count,int64_t offset,uint32_t flags,uint32_t ioprio,int64_t *result,
+    struct kernel_aio_direct **deferred)
 {
     buf = kernel_user_access_address(buf);
     struct kernel_open_file_description *file=*owner;
@@ -3738,7 +3742,15 @@ int kernel_files_aio_rw(struct kernel_files *files,struct kernel_mm *mm,
     *result=0;
     if (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR && (kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT)) {
         *deferred=prepare_direct(file,mm,iov,elements,count,(uint64_t)offset,writing,flags);
-        if (*deferred) goto out;
+        if (*deferred) {
+            struct kernel_vfs_node *node=kernel_vfs_file_node(&file->file);
+            /* Only the deferred direct-read backend consumes this. Resolve
+             * CLASS_NONE on the submitting task before publishing to AIO. */
+            if (ioprio && !writing && node->instance->ops->direct_io)
+                (*deferred)->ioprio=ioprio==KERNEL_AIO_INHERIT_IOPRIO?
+                    kernel_ioprio_effective(kernel_task_current()):(uint16_t)ioprio;
+            goto out;
+        }
     }
     if (count && writing) {
         if (write_request(files,mm,file,iov,elements,count,1,(uint64_t)offset,result,
@@ -4177,7 +4189,7 @@ int64_t kernel_files_uring_rw(struct kernel_files *files, struct kernel_mm *mm,
         struct kernel_aio_direct *direct = NULL;
         int64_t result = 0;
         int error = kernel_files_aio_rw(files, mm, owner, op, buffer, count,
-            offset, flags, &result, &direct);
+            offset, flags, 0, &result, &direct);
         if (direct) {
             result = kernel_files_aio_direct_run(*owner, direct);
             kernel_files_aio_direct_free(direct);

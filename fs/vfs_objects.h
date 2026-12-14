@@ -444,7 +444,7 @@ struct kernel_vfs_backend {
     size_t (*direct_alignment)(struct kernel_vfs_node *);
     int (*seek_sparse)(struct kernel_vfs_node *, uint64_t, uint64_t, bool, uint64_t *);
     /* Closed mapping epoch; direction is read=0, write=1, drain-only=-1. */
-    int (*direct_io)(struct kernel_vfs_node *,uint64_t,void *,size_t,int,size_t *);
+    int (*direct_io)(struct kernel_vfs_node *,uint64_t,void *,size_t,int,size_t *,uint16_t);
     uint64_t (*direct_write_limit)(struct kernel_vfs_node *);
     int (*pread)(struct kernel_vfs_node *node,
         uint64_t offset,

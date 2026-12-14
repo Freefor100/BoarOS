@@ -4030,7 +4030,7 @@ static uint64_t ext4_backend_direct_limit(struct kernel_vfs_node *node)
 { return node->max_size; }
 
 static int ext4_backend_direct_io(struct kernel_vfs_node *node,uint64_t offset,
-    void *buffer,size_t size,int writing,size_t *done)
+    void *buffer,size_t size,int writing,size_t *done,uint16_t ioprio)
 {
     *done=0;
     int result=0;
@@ -4050,7 +4050,17 @@ static int ext4_backend_direct_io(struct kernel_vfs_node *node,uint64_t offset,
     }
     result=lwext4_error(ext4_fdata_complete(lwext4_node_file(node),offset,size));
     if (result) return result;
-    if (!writing) return ext4_backend_pread(node,offset,buffer,size,done);
+    if (!writing) {
+        if (!ioprio) return ext4_backend_pread(node,offset,buffer,size,done);
+        /* Neither the prerequisite flush nor later work by this owner
+         * inherits the read's priority. */
+        struct kernel_io_context *owner=kernel_io_context_current();
+        uint16_t previous=owner->block_read_ioprio;
+        owner->block_read_ioprio=ioprio;
+        result=ext4_backend_pread(node,offset,buffer,size,done);
+        owner->block_read_ioprio=previous;
+        return result;
+    }
     if (writing>0) *done=size;
     return 0;
 }

@@ -102,6 +102,7 @@ struct block_request {
     unsigned state; /* 0 free, 1 reserved, 2 submitted, 3 completed */
     enum kernel_block_status result;
     uint8_t priority;
+    uint16_t trace_ioprio;
     struct kernel_io_context *owner;
     struct kernel_wait_queue done;
     struct kernel_wait_queue *completion;
@@ -594,6 +595,7 @@ static void trace_block_completion(const struct virtio_block_device *device,
     struct kernel_trace_block_complete record={
         .dev=trace_block_device(device),.sector=trace_block_sector(request),
         .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,.error=error,
+        .ioprio=trace_id?request->trace_ioprio:0,
         .rwbs={trace_block_operation(request)},
         .cmd=(1U<<16)|offsetof(struct kernel_trace_block_complete,cmd_text),
         .event_ns=kernel_time_monotonic_ns(),.request_id=trace_id,
@@ -1227,10 +1229,13 @@ static void trace_block_publish(void *context,uint16_t previous)
         uint16_t descriptor=device->queue.available->ring[previous&device->queue.index_mask];
         struct block_request *request=device->queue.owners[descriptor].token;
         request->trace_id=++generation;
+        request->trace_ioprio=request->wire.header.type==VIRTIO_BLOCK_REQUEST_IN?
+            request->owner->block_read_ioprio:0;
         if(!issue)continue;
         struct kernel_trace_block_issue record={
             .dev=trace_block_device(device),.sector=trace_block_sector(request),.bytes=request->data_length,
             .nr_sector=request->data_length/VIRTIO_BLOCK_SECTOR_SIZE,
+            .ioprio=request->trace_ioprio,
             .rwbs={trace_block_operation(request)},
             .cmd=(1U<<16)|offsetof(struct kernel_trace_block_issue,cmd_text),
             .event_ns=timestamp,.request_id=request->trace_id,
