@@ -33,6 +33,7 @@
 #include <arch/aarch64/uaccess.h>
 #elif defined(BOAROS_ARCH_LOONGARCH)
 #include <arch/loongarch/smp.h>
+#include <arch/loongarch/uaccess.h>
 #include <platform/loongarch_virt.h>
 #endif
 #if defined(__riscv)
@@ -10452,7 +10453,7 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
     return KERNEL_MM_STATUS_OK;
 }
 
-#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#ifdef KERNEL_MM_LOCAL_FUTEX_LOAD
 int kernel_mm_try_futex_read_local(struct kernel_mm *mm, uint64_t address, uint32_t *value)
 {
     address = kernel_user_access_address(address);
@@ -10478,6 +10479,8 @@ int kernel_mm_try_futex_read_local(struct kernel_mm *mm, uint64_t address, uint3
 #endif
 #if defined(__riscv)
     if (!riscv_try_load_user_u32((const uint32_t *)(uintptr_t)address, value)) return 0;
+#elif defined(__loongarch__)
+    if (!la_try_load_user_u32((const uint32_t *)(uintptr_t)address, value)) return 0;
 #else
     if (!aarch64_try_load_user_u32((const uint32_t *)(uintptr_t)address, value)) return 0;
 #endif

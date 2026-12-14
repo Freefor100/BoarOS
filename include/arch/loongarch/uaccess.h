@@ -12,6 +12,7 @@ struct la_uaccess_result la_copy_from_user(void *, const void *, size_t);
 /* A successful string keeps the terminating NUL in remaining. */
 struct la_uaccess_result la_copy_string_from_user(char *, const char *, size_t);
 
+int la_try_load_user_u32(const uint32_t *, uint32_t *);
 int la_uaccess_fault(struct arch_trap_frame *);
 
 static inline int la_uaccess_fault_retryable(uintptr_t cause)

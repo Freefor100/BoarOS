@@ -19,6 +19,51 @@ struct futex_bucket futex_buckets[FUTEX_BUCKETS];
 struct kernel_wait_queue futex_wait_queues[FUTEX_WAIT_QUEUES];
 enum { FUTEX_WAKE_SHORT_QUEUE = 16 };
 
+#if defined(__loongarch__) && BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+/* An untimed wait may immediately follow a private wake on the same word.
+ * Remember only the last remote handoff on this CPU, never a peer pointer.
+ * The dispatch stamp discards the hint across a context switch. */
+enum { FUTEX_HANDOFF_NS = 12000U };
+struct futex_handoff {
+    uint64_t identity, offset, dispatch, sent;
+} __attribute__((aligned(64)));
+static struct futex_handoff recent[BOAROS_MAX_CPUS];
+
+static void remember_remote_wake(const struct kernel_futex_key *key, struct kernel_task *peer)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (key->kind != KERNEL_FUTEX_KEY_PRIVATE ||
+        __atomic_load_n(&peer->cpu, __ATOMIC_RELAXED) == cpu) return;
+    recent[cpu->logical_id] = (struct futex_handoff){
+        key->identity, key->offset, cpu->accounting_dispatch_ticks, kernel_time_raw_ns()
+    };
+}
+
+static void await_remote_reply(struct kernel_task *task, const struct kernel_futex_key *key)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    struct futex_handoff *last = &recent[cpu->logical_id];
+    uint64_t sent = last->sent;
+    last->sent = 0;
+    if (!sent || last->dispatch != cpu->accounting_dispatch_ticks ||
+        last->identity != key->identity || last->offset != key->offset ||
+        __atomic_load_n(&task->scheduling.priority, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&cpu->runqueue.count, __ATOMIC_RELAXED)) return;
+    uint64_t start = kernel_time_raw_ns();
+    if (start - sent > FUTEX_HANDOFF_NS) return;
+
+    /* The node is already linked and both locks are released. Only the
+     * ordinary notifier can complete this wait. Stop as soon as this CPU
+     * has work or the short reply interval expires. */
+    for (unsigned i = 0; i < 1024; i++) {
+        if (kernel_wait_record_phase(&task->wait) != KERNEL_WAIT_PREPARED ||
+            kernel_cpu_schedule_requested(cpu)) break;
+        if ((i & 7U) == 7U && (kernel_time_raw_ns() - start >= FUTEX_HANDOFF_NS ||
+            __atomic_load_n(&cpu->runqueue.count, __ATOMIC_RELAXED))) break;
+    }
+}
+#endif
+
 /* 桶表在任务与secondary发布前初始化，热路径只取得实际桶资格。 */
 void kernel_futex_init(void)
 {
@@ -333,7 +378,7 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     int shared_ready = 0;
     struct kernel_futex_entry entry = {.node = {.task = task}, .bitset = bitset};
     struct kernel_futex_request request = {.task = task, .entries = &entry, .count = 1};
-#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && BOAROS_MAX_CPUS > 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#ifdef KERNEL_MM_LOCAL_FUTEX_LOAD
     if (private && !has_timeout && !(operation & FUTEX_NUMA_KEY)) {
         int64_t result = futex_prepare(task, &address, 1, operation, 0, 0, &key, NULL, status);
         if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
@@ -363,6 +408,9 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                 futex_key_release(&key);
                 return -KERNEL_EAGAIN;
             }
+#if defined(__loongarch__) && BOAROS_USER_SMP
+            if (!*status) await_remote_reply(task, &key);
+#endif
             goto finish_wait;
         }
         goto slow_lock;
@@ -385,7 +433,7 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                                        private ? 0 : KERNEL_MM_READ, &key, held, status);
         if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
         slot = futex_slot(&key);
-#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && BOAROS_MAX_CPUS > 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#ifdef KERNEL_MM_LOCAL_FUTEX_LOAD
 slow_lock: ;
 #endif
         struct futex_bucket *bucket = futex_slot_bucket(slot);
@@ -441,7 +489,7 @@ slow_lock: ;
     /* token登记后不再取得任何可睡眠锁；先放桶锁再归还pin，MM编辑可排空它。 */
     if (guard.lock) kernel_lock_release(&guard);
     if (held) kernel_mm_unpin_user_page(held);
-#if (defined(__riscv) || defined(BOAROS_ARCH_AARCH64)) && BOAROS_MAX_CPUS > 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#ifdef KERNEL_MM_LOCAL_FUTEX_LOAD
 finish_wait:
 #endif
     if (*status != KERNEL_SCHEDULER_STATUS_OK) {
@@ -540,6 +588,9 @@ static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
             if (handled) {
                 if (detached > 0) {
                     if (kernel_wait_notify(&token, KERNEL_WAIT_WOKEN)) __builtin_trap();
+#if defined(__loongarch__) && BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+                    remember_remote_wake(&key, token.task);
+#endif
                     kernel_wait_task_unpin(token.task);
                 }
                 futex_key_release(&key);

@@ -577,6 +577,25 @@ la_copy_string_from_user:
     recover .Lstring_read, .Lstring_fault
     .size la_copy_string_from_user, .-la_copy_string_from_user
 
+    /* A futex word is one aligned load. Never expose a partial value
+     * to the waiter if translation or read permission fails. */
+    .section .text.la_try_load_user_u32,"ax",@progbits
+    .balign 4
+    .globl la_try_load_user_u32
+    .type la_try_load_user_u32,@function
+la_try_load_user_u32:
+.Lfutex_load:
+    ld.wu $t0, $a0, 0
+    dbar 0x14
+    st.w $t0, $a1, 0
+    addi.d $a0, $zero, 1
+    jr $ra
+.Lfutex_fault:
+    move $a0, $zero
+    jr $ra
+    .size la_try_load_user_u32, .-la_try_load_user_u32
+    recover .Lfutex_load, .Lfutex_fault
+
     .pushsection .rodata.la_uaccess_fixups,"a",@progbits
     .globl la_uaccess_fixups_end
 la_uaccess_fixups_end:
