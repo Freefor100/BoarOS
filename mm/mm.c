@@ -7136,6 +7136,9 @@ static int sync_mapped_ranges(struct kernel_mm *mm,uint64_t address,uint64_t len
             }
             cursor=finish;
         }
+        /* An empty batch has scanned to the end. The caller releases
+         * the MM gate; only a file callback needs an unlocked interval. */
+        if (!count) break;
         /* 来源节点的原OFD owner覆盖本批借用；最后VMA撤销也不能提前关闭。
          * 同步会回调同一MM，必须先结束gate，完成后再退休来源。 */
         mm_operation_end(operation);
