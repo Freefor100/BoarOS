@@ -93,7 +93,7 @@ static void dgram_names(void)
 static void credentials_dac(void)
 {
     uid_t uid=getuid();gid_t gid=getgid();pid_t self=getpid();int pair[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));creds(pair[0],self,uid,gid);pid_t child=fork();CHECK(child>=0);if(!child) { if(!geteuid())CHECK(!setgid(65534) && !setuid(65534));creds(pair[1],self,uid,gid);_exit(0); }wait_child(child);CHECK(!close(pair[0]) && !close(pair[1]));
-    struct address a=path("credential");int listener=socket_at(SOCK_STREAM,&a);child=fork();CHECK(child>=0);
+    struct address a=path("credential");int listener=socket_at(SOCK_STREAM,&a);CHECK(!listen(listener,2));child=fork();CHECK(child>=0);
     if(!child) { if(!geteuid())CHECK(!setgid(65534) && !setuid(65534));CHECK(!listen(listener,2));_exit(0); }wait_child(child);
     int fd=socket_at(SOCK_STREAM,0);connect_to(fd,&a);creds(fd,child,uid?uid:65534,uid?gid:65534);child=fork();CHECK(child>=0);
     if(!child) { int accepted=accept(listener,0,0);CHECK(accepted>=0);creds(accepted,self,uid,gid);CHECK(!close(accepted));_exit(0); }wait_child(child);CHECK(!close(fd) && !close(listener) && !unlink("credential"));

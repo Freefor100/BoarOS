@@ -294,10 +294,10 @@ enum kernel_signal_status kernel_signal_get_pending(
 int kernel_signal_has_pending(const struct kernel_task *task);
 int kernel_signal_termination_requested(const struct kernel_task *task);
 
-/* A synchronous standard-signal wait is owned by the current task until
- * end; take removes one matching pending signal before normal delivery. */
+/* A matching signal completes immediately. A zero result in info->signal
+ * leaves the wait registered until kernel_signal_wait_end(). */
 enum kernel_signal_status kernel_signal_wait_begin(struct kernel_task *task,
-                                                   uint64_t mask);
+    uint64_t mask, struct kernel_signal_wait_info *info);
 enum kernel_signal_status kernel_signal_wait_take(
     struct kernel_task *task, struct kernel_signal_wait_info *info);
 void kernel_signal_wait_end(struct kernel_task *task);

@@ -5019,8 +5019,12 @@ int kernel_socket_listen(struct kernel_socket *socket, int backlog)
         SOCKET_STATE(state);
         if(!socket_connection_oriented(socket))return -KERNEL_EOPNOTSUPP;
         if(!socket->unix_name || socket->connected)return -KERNEL_EINVAL;
-        socket->listening=1;socket->unix_backlog=(unsigned)backlog>4096U?4096U:(unsigned)backlog;
-        retired=socket->peercred;socket->peercred=cred;cred.pid=NULL;wake_socket(socket);return 0;
+        unsigned limit=(unsigned)backlog>4096U?4096U:(unsigned)backlog;
+        bool opened=!socket->listening || limit>socket->unix_backlog;
+        socket->listening=1;socket->unix_backlog=limit;
+        retired=socket->peercred;socket->peercred=cred;cred.pid=NULL;
+        if (opened) wake_socket(socket);
+        return 0;
     }
     struct kernel_socket_protocol_scope scope; socket_protocol_enter(&scope,socket);
     err_t error = ERR_OK;

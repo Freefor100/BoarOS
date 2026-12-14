@@ -944,20 +944,6 @@ enum kernel_signal_status kernel_signal_get_pending(
     return KERNEL_SIGNAL_STATUS_OK;
 }
 
-enum kernel_signal_status kernel_signal_wait_begin(struct kernel_task *task,
-                                                   uint64_t mask)
-{
-    if (task != kernel_cpu_current()->current || !signal_dispatchable(task))
-        return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
-    {
-        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        if (task->signal_wait_mask) return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
-        task->signal_wait_mask = mask & ~SIGNAL_MASK_KILL_STOP;
-    }
-    signal_finish_mask_change(task,0);
-    return KERNEL_SIGNAL_STATUS_OK;
-}
-
 static uint32_t signal_take_locked(struct kernel_task *task,uint64_t mask,
     struct kernel_signal_wait_info *info,struct signal_pending_prepared *prepared,
     struct kernel_task **rearm)
@@ -972,20 +958,41 @@ static uint32_t signal_take_locked(struct kernel_task *task,uint64_t mask,
     if (shared && sig==14U) *rearm=leader;
     return info->signal?sig:KERNEL_SIGNAL_COUNT+1;
 }
-enum kernel_signal_status kernel_signal_wait_take(
-    struct kernel_task *task, struct kernel_signal_wait_info *info)
+static enum kernel_signal_status wait_claim(struct kernel_task *task,
+    uint64_t mask, int begin, struct kernel_signal_wait_info *info)
 {
     if (task!=kernel_cpu_current()->current || !signal_dispatchable(task) || !info)
         return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
-    for(;;) {
-        struct signal_pending_prepared p={0};struct kernel_task *rearm=0;uint32_t sig;
+    mask &= ~SIGNAL_MASK_KILL_STOP;
+    for (;;) {
+        struct signal_pending_prepared p={0};
+        struct kernel_task *rearm=NULL;
+        uint32_t sig;
         memset(info,0,sizeof(*info));
-        {KERNEL_RAW_SCOPE(g,&kernel_wait_domain);sig=signal_take_locked(task,task->signal_wait_mask,info,&p,&rearm);}
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if (!begin) mask=task->signal_wait_mask;
+            else if (task->signal_wait_mask) return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
+            sig=signal_take_locked(task,mask,info,&p,&rearm);
+            if (begin && !sig) task->signal_wait_mask=mask;
+        }
         signal_pending_finish(&p);
-        if(rearm)real_timer_rearm(rearm);
-        if(sig<=KERNEL_SIGNAL_COUNT)return KERNEL_SIGNAL_STATUS_OK;
+        if (rearm) real_timer_rearm(rearm);
+        if (begin && !sig) {
+            signal_finish_mask_change(task,0);
+            return KERNEL_SIGNAL_STATUS_OK;
+        }
+        if (sig<=KERNEL_SIGNAL_COUNT) return KERNEL_SIGNAL_STATUS_OK;
     }
 }
+
+enum kernel_signal_status kernel_signal_wait_begin(struct kernel_task *task,
+    uint64_t mask, struct kernel_signal_wait_info *info)
+{ return wait_claim(task,mask,1,info); }
+
+enum kernel_signal_status kernel_signal_wait_take(
+    struct kernel_task *task, struct kernel_signal_wait_info *info)
+{ return wait_claim(task,0,0,info); }
 
 struct kernel_wait_queue *kernel_signal_fd_source(struct kernel_task *task)
 {
@@ -1514,12 +1521,19 @@ static enum kernel_signal_status signal_send_one_mode(
             {
                 KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
                 group=identity->members[KERNEL_PID_TGID]?identity->members[KERNEL_PID_TGID]->task:0;
-                if(group)scheduler_task_get_locked(group);
+                if(!group)return KERNEL_SIGNAL_STATUS_INVALID_STATE;
+                scheduler_task_get_locked(group);
+                if (group->group_leader==group && !group->proc_exiting && signal_dispatchable_locked(group))
+                    actual=group;
+                else actual=NULL;
             }
-            if(!group)return KERNEL_SIGNAL_STATUS_INVALID_STATE;
-            receiver=signal_group_representative_get(group);
-            if(!receiver)return KERNEL_SIGNAL_STATUS_OK;
-            actual=receiver;
+            /* The group borrow also keeps a live leader available as
+             * receiver. Only an exiting leader needs a member search. */
+            if (!actual) {
+                receiver=signal_group_representative_get(group);
+                if(!receiver)return KERNEL_SIGNAL_STATUS_OK;
+                actual=receiver;
+            }
         }
         if(!prepared && needs_prepare) {
             struct kernel_heap *heap;
@@ -1532,7 +1546,14 @@ static enum kernel_signal_status signal_send_one_mode(
         }
         SCHEDULER_TASK_BORROW(selected,0);
         struct kernel_task *wake_target=actual;
-        if(process_directed&&!signal_wants_signal(actual,sig))wake_target=selected=signal_choose_group_member_get(actual,sig);
+        if (process_directed) {
+            bool search;
+            {
+                KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+                search=group->group_members>1 && !signal_wants_signal_locked(actual,sig);
+            }
+            if (search) wake_target=selected=signal_choose_group_member_get(actual,sig);
+        }
         uint64_t retarget=0;struct kernel_wait_cursor fd_cursor={0};
         {
             KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -1550,7 +1571,11 @@ static enum kernel_signal_status signal_send_one_mode(
                 if(actual->proc_exiting)return KERNEL_SIGNAL_STATUS_OK;
             }
             if(process_directed && (!wake_target || wake_target->group_leader!=group || !signal_wants_signal_locked(wake_target,sig))) {
-                wake_target=0;retarget=signal_mask(sig);
+                /* A blocked sole member will consume the shared pending
+                 * signal on unmask or sigwait. Recheck membership here,
+                 * after any allocation or search that dropped the lock. */
+                wake_target=0;
+                if (group->group_members>1) retarget=signal_mask(sig);
             }
             /* 接收者只决定唤醒谁；权限和 UID 额度始终使用原始目标线程。 */
             if(!sigio_permitted_locked(target,owner) ||
@@ -1920,19 +1945,24 @@ struct kernel_task *kernel_signal_find_user_tid(kernel_pid_t tid)
     return task;
 }
 
+static int signal_target_permission_locked(struct kernel_task *caller,struct kernel_task *target,uint32_t sig)
+{
+    struct kernel_task *leader=target?target->group_leader:0;
+    if (!target || !target->accounted || target->retirement || !leader ||
+        !leader->accounted || leader->retirement || !leader->identities[KERNEL_PID_TGID].identity)
+        return 0;
+    return kernel_signal_permitted_locked(caller,target,sig) ? 1 : -KERNEL_EPERM;
+}
+
 static int64_t signal_target_group(struct kernel_task *caller,struct kernel_task *target, uint32_t sig,
                                      kernel_pid_t sender, int deliver)
 {
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        struct kernel_task *leader=target?target->group_leader:0;
-        if (!target || !target->accounted || target->retirement || !leader ||
-            !leader->accounted || leader->retirement || !leader->identities[KERNEL_PID_TGID].identity)
-            return 0;
-        if(!kernel_signal_permitted_locked(caller,target,sig))return -KERNEL_EPERM;
+        int permission=signal_target_permission_locked(caller,target,sig);
+        if (permission<=0 || !deliver) return permission;
     }
     /* zombie 仍是可查询的进程；没有可运行成员时信号成功但不入队。 */
-    if (!deliver) return 1;
     SCHEDULER_TASK_BORROW(representative, signal_group_representative_get(target));
     if (!representative) return 1;
     enum kernel_signal_status status=signal_send_one(target,sig,sender,1,0,0,0,0);
@@ -1984,6 +2014,12 @@ static int64_t signal_target_identities(struct kernel_task *caller, int64_t pid,
 
 int64_t kernel_signal_resolve_targets(struct kernel_task *caller, int64_t pid)
 {
+    if (pid>0) {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        struct kernel_task *target=process_find_identity_in((kernel_pid_t)pid,
+            KERNEL_PID_TID,process_pid_active(caller));
+        return signal_target_permission_locked(caller,target,0);
+    }
     return signal_target_identities(caller, pid, 0, 0, 0);
 }
 
