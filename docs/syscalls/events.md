@@ -32,7 +32,8 @@
   ```
 - **参数与支持范围**：批量提交 `iocbpp` 数组中的 `nr` 个请求（上限夹紧至 `ctx->nr`）：
   - **支持 `aio_lio_opcode`**：`IOCB_CMD_PREAD(0)`、`PWRITE(1)`、`PREADV(7)`、`PWRITEV(8)`（限常规文件与块设备，向量 `<= 1024`；对齐且 `<= 64 KiB` 的 `O_DIRECT` 走后台异步，其余同步内联完成）、`FSYNC(2)`/`FDSYNC(3)`（常规/块/目录）与 `POLL(5)`（`aio_buf` 为轮询掩码，自动补 `POLLERR|POLLHUP`，支持 `signalfd`）。
-  - **支持标志**：`IOCB_FLAG_RESFD(1)`（完成时通知指定 `eventfd`）与 `IOCB_FLAG_IOPRIO(2)`（RW 请求，`RT` 类别需 `CAP_SYS_ADMIN`/`CAP_SYS_NICE`）。
+  - **完成通知**：`IOCB_FLAG_RESFD(1)` 在请求完成时通知指定的 `eventfd`。
+  - **请求优先级边界**：读写请求设置 `IOCB_FLAG_IOPRIO(2)` 时校验 `aio_reqprio`，非法类别或 `NONE` 类别的非零级别返回 `-EINVAL`，实时（Real-Time，RT）类别需 `CAP_SYS_ADMIN` 或 `CAP_SYS_NICE`。未设置标志，以及 `FSYNC`、`FDSYNC` 和 `POLL` 请求，不读取该字段。当前异步读写既不把显式请求优先级传给块设备队列，也不从提交线程继承用于调度的 I/O 优先级。提交成功只表示请求已接纳，不表示设备会按该优先级排序。
   - **不支持**：`IOCB_CMD_NOOP(4)` 与未知操作码返回 **`-EINVAL`**（此前已成功入队项不回滚并返回已完成提交条数）。
 
 ## `io_cancel`

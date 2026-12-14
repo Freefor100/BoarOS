@@ -310,7 +310,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | [`io_setup`](syscalls/events.md#io_setup) | 0，已接入 | 0，已接入 | 0，已接入 | 创建共享 AIO 环形上下文（`*ctx` 须初值为 `0`，`nr_reqs` 在 `1..0x400000` 内且受全局事件总配额 `65536` 约束）。 |
 | [`io_destroy`](syscalls/events.md#io_destroy) | 1，已接入 | 1，已接入 | 1，已接入 | 撤销指定 AIO 上下文、排干正在运行的后台请求并释放环形区映射。 |
-| [`io_submit`](syscalls/events.md#io_submit) | 2，已接入 | 2，已接入 | 2，已接入 | 批量提交 `iocb` 异步请求：支持 `PREAD/PWRITE/PREADV/PWRITEV`、`FSYNC/FDSYNC` 与 `POLL`，及 `IOCB_FLAG_RESFD`/`IOCB_FLAG_IOPRIO`；`NOOP` 等其余 opcode 返回 `-EINVAL`。 |
+| [`io_submit`](syscalls/events.md#io_submit) | 2，已接入 | 2，已接入 | 2，已接入 | 批量提交 `iocb` 异步请求：支持 `PREAD/PWRITE/PREADV/PWRITEV`、`FSYNC/FDSYNC` 与 `POLL`。支持 `IOCB_FLAG_RESFD`；读写请求校验 `IOCB_FLAG_IOPRIO` 的优先级编码和权限，暂不用于块队列调度。`NOOP` 等其余 opcode 返回 `-EINVAL`。 |
 | [`io_cancel`](syscalls/events.md#io_cancel) | 3，已接入 | 3，已接入 | 3，已接入 | 仅针对已挂入索引表的 `IOCB_CMD_POLL` 请求发起异步取消（当前实现忽略第 3 参 `result`，触发取消返回 `-EINPROGRESS`，未找到返回 `-EINVAL`）。 |
 | [`io_getevents`](syscalls/events.md#io_getevents) | 4，已接入 | 4，已接入 | 4，已接入 | 从 AIO 完成环收取 `[min_nr, nr]` 个 `io_event`（可选相对 `timespec` 超时）；无新事件时被信号唤醒返回 `-EINTR`。 |
 | [`eventfd2`](syscalls/events.md#eventfd2) | 19，已接入 | 19，已接入 | 19，已接入 | 创建带初始 `32` 位计数器的 64 位事件累加描述符；支持 `EFD_SEMAPHORE(1)`、`EFD_NONBLOCK` 与 `EFD_CLOEXEC`。 |
