@@ -438,7 +438,10 @@ int kernel_mount_context_open(const struct kernel_fs_context *fs,const char *typ
     struct kernel_heap *heap=fs->heap;
     struct mount_context *ctx=NULL;
     struct kernel_open_file_description *file=NULL;
-    if(kernel_heap_allocate_zeroed(heap,1,sizeof(*ctx),(void **)&ctx))return -KERNEL_ENOMEM;
+    if(kernel_heap_allocate(heap,sizeof(*ctx),(void **)&ctx))return -KERNEL_ENOMEM;
+    kernel_mount_parameters_init(&ctx->parameters);
+    ctx->root=NULL;
+    ctx->source_set=ctx->phase=0;
     ctx->heap=heap;ctx->creator=kernel_credentials_get(kernel_credentials_current());
     kernel_mutex_init(&ctx->lock,11,(uintptr_t)ctx);
     if(type)memcpy(ctx->parameters.type,type,strlen(type)+1);

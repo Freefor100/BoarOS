@@ -8,7 +8,8 @@
 
 struct kernel_remote_memory_request {
     struct kernel_mm remote;
-    int remote_registered;
+    struct kernel_mm *registered;
+    bool self;
     struct kernel_heap *heap;
     struct kernel_uaccess_iov_snapshot local_iov, remote_iov;
     struct kernel_task_io_buffer scratch;
@@ -18,8 +19,8 @@ int kernel_remote_memory_abort(struct kernel_task *task)
 {
     struct kernel_remote_memory_request *call=task->remote_memory_request;
     if (!call) return 0;
-    if (call->remote_registered) {
-        kernel_mm_core_remote_end(&call->remote);call->remote_registered=0;
+    if (call->registered) {
+        kernel_mm_core_remote_end(call->registered);call->registered=NULL;
     }
     if (call->scratch.allocator) kernel_task_io_buffer_release(&call->scratch);
     kernel_uaccess_iov_cleanup(&call->remote_iov,call->heap);
@@ -30,7 +31,7 @@ int kernel_remote_memory_abort(struct kernel_task *task)
         if (status) __builtin_trap();
     }
     task->remote_memory_request=0;
-    kernel_heap_release(call->heap,call);
+    if (!call->self) kernel_heap_release(call->heap,call);
     return 0;
 }
 
@@ -72,10 +73,19 @@ static int64_t transfer(struct kernel_task *caller,const struct kernel_syscall_r
     if (kernel_task_mm_borrow_mutable(caller,&mm) || kernel_task_files_borrow(caller,&files))
         __builtin_trap();
     if (kernel_remote_memory_abort(caller)) return -KERNEL_EIO;
-    struct kernel_remote_memory_request *call=0;
-    enum kernel_heap_status allocated=kernel_heap_allocate_zeroed(files->heap,1,sizeof(*call),(void **)&call);
-    if (allocated==KERNEL_HEAP_STATUS_EMPTY) return -KERNEL_ENOMEM;
-    if (allocated) __builtin_trap();
+    int32_t tid=(int32_t)request->arguments[0];
+    kernel_pid_t current;
+    struct kernel_remote_memory_request self, *call=NULL;
+    /* The executing thread owns its address space until request cleanup.
+     * A remote owner can outlive this stack if its final release needs a retry. */
+    if (tid>0 && !kernel_task_user_tid(caller,&current) && tid==current) {
+        self=(struct kernel_remote_memory_request){.self=true};
+        call=&self;
+    } else {
+        enum kernel_heap_status allocated=kernel_heap_allocate_zeroed(files->heap,1,sizeof(*call),(void **)&call);
+        if (allocated==KERNEL_HEAP_STATUS_EMPTY) return -KERNEL_ENOMEM;
+        if (allocated) __builtin_trap();
+    }
     call->heap=files->heap;
     caller->remote_memory_request=call;
     int64_t result=0;
@@ -84,10 +94,14 @@ static int64_t transfer(struct kernel_task *caller,const struct kernel_syscall_r
     if (result || !call->local_iov.total) goto out;
     result=import_remote(call,mm,request->arguments[3],request->arguments[4]);
     if (result || !call->remote_iov.total) goto out;
-    result=kernel_task_remote_mm_acquire((int32_t)request->arguments[0],&call->remote);
-    if (result) goto out;
-    if (!kernel_mm_core_remote_begin(&call->remote)) { result=-KERNEL_ESRCH;goto out; }
-    call->remote_registered=1;
+    struct kernel_mm *target=mm;
+    if (!call->self) {
+        result=kernel_task_remote_mm_acquire(tid,&call->remote);
+        if (result) goto out;
+        target=&call->remote;
+    }
+    if (!kernel_mm_core_remote_begin(target)) { result=-KERNEL_ESRCH;goto out; }
+    call->registered=target;
     if (kernel_task_io_buffer_acquire(&call->scratch,mm->allocator)) {
         result=-KERNEL_ENOMEM;goto out;
     }
@@ -102,15 +116,23 @@ static int64_t transfer(struct kernel_task *caller,const struct kernel_syscall_r
         chunk=kernel_uaccess_iov_span(&remote,chunk,&remote_address);
         if (!chunk) break;
         size_t source=0,destination=0;
-        int error=kernel_mm_remote_transfer(writing?mm:&call->remote,
-            writing?local_address:remote_address,call->scratch.data,chunk,0,0,&source);
-        /* The source pin has returned before destination fault/COW can sleep. */
-        if (source) {
-            int write_error=kernel_mm_remote_transfer(writing?&call->remote:mm,
-                writing?remote_address:local_address,call->scratch.data,source,1,0,&destination);
-            local.offset+=destination;remote.offset+=destination;completed+=destination;
-            if (write_error) error=write_error;
+        int error=0;
+        /* Only the remote side needs remote page access and instruction
+         * publication. Return its borrow before a local copy can fault. */
+        if (writing) {
+            if (kernel_copy_from_user(mm,call->scratch.data,local_address,chunk,&source))
+                error=-KERNEL_EFAULT;
+            if (source) {
+                int remote_error=kernel_mm_remote_transfer(target,remote_address,
+                    call->scratch.data,source,1,0,&destination);
+                if (remote_error) error=remote_error;
+            }
+        } else {
+            error=kernel_mm_remote_transfer(target,remote_address,call->scratch.data,chunk,0,0,&source);
+            if (source && kernel_copy_to_user(mm,local_address,call->scratch.data,source,&destination))
+                error=-KERNEL_EFAULT;
         }
+        local.offset+=destination;remote.offset+=destination;completed+=destination;
         if (error || destination!=chunk) {
             result=error?error:-KERNEL_EFAULT;break;
         }

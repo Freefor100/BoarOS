@@ -371,8 +371,8 @@ static int import_signal_info(struct kernel_mm *mm,uint64_t address,
 enum kernel_syscall_status syscall_handle_pidfd_signal(struct kernel_task *caller,
     const struct kernel_syscall_request *request,struct kernel_syscall_result *decoded)
 {
-    KERNEL_SERVICE_SCOPE(service);
     uint32_t flags=(uint32_t)request->arguments[3],sig=(uint32_t)request->arguments[1];
+    KERNEL_SERVICE_SCOPE_IF(service, sig || flags==4U);
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
     struct kernel_pid *target __attribute__((cleanup(kernel_task_identity_end)))=0;
     unsigned scope;

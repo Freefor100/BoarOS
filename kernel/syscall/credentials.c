@@ -6,6 +6,7 @@
 #include <kernel/task_state.h>
 #include <kernel/uaccess.h>
 #include <kernel/wait_internal.h>
+#include <string.h>
 
 #define NO_ID UINT32_MAX
 #define CAP_BIT(n) (UINT64_C(1)<<(n))
@@ -63,21 +64,20 @@ static int64_t set_ids(struct kernel_task *task,unsigned operation,uint32_t a,ui
         if(!privileged&&((a!=NO_ID&&!is_id(a,r,e,s))||(b!=NO_ID&&!is_id(b,r,e,s))||(c!=NO_ID&&!is_id(c,r,e,s))))
             return -KERNEL_EPERM;
     }
-    struct kernel_credentials *candidate=kernel_credentials_clone(task->files.heap,old);
-    if(!candidate)return filesystem?(int64_t)visible_fs:-KERNEL_ENOMEM;
     if(filesystem){
-        if((!is_id(a,r,e,s)&&a!=f&&!privileged)||a==f){kernel_credentials_put(candidate);return visible_fs;}
+        if(a==f || (!is_id(a,r,e,s) && !privileged))return visible_fs;
+        struct kernel_credentials *candidate=kernel_credentials_clone(task->files.heap,old);
+        if(!candidate)return visible_fs;
         if(group)candidate->fsgid=a;else{candidate->fsuid=a;uid_fixup(candidate,old,1);}
         kernel_credentials_publish(task,candidate);return visible_fs;
     }
     if(single){
         if(privileged)r=s=a;
-        else if(a!=r&&a!=s){kernel_credentials_put(candidate);return -KERNEL_EPERM;}
+        else if(a!=r&&a!=s)return -KERNEL_EPERM;
         e=f=a;
     }else if(re){
-        if((a!=NO_ID&&a!=r&&a!=e&&!privileged)||(b!=NO_ID&&!is_id(b,r,e,s)&&!privileged)){
-            kernel_credentials_put(candidate);return -KERNEL_EPERM;
-        }
+        if((a!=NO_ID&&a!=r&&a!=e&&!privileged)||(b!=NO_ID&&!is_id(b,r,e,s)&&!privileged))
+            return -KERNEL_EPERM;
         uint32_t before_real=r;
         if(a!=NO_ID)r=a;
         if(b!=NO_ID)e=b;
@@ -89,6 +89,13 @@ static int64_t set_ids(struct kernel_task *task,unsigned operation,uint32_t a,ui
         if(c!=NO_ID)s=c;
         f=e;
     }
+    /* The saved and filesystem IDs can change even when the effective
+     * ID does not. Compare only after resolving all four results. */
+    if (group ? (r==old->gid && e==old->egid && s==old->sgid && f==old->fsgid) :
+                (r==old->uid && e==old->euid && s==old->suid && f==old->fsuid))
+        return 0;
+    struct kernel_credentials *candidate=kernel_credentials_clone(task->files.heap,old);
+    if(!candidate)return -KERNEL_ENOMEM;
     if(group){candidate->gid=r;candidate->egid=e;candidate->sgid=s;candidate->fsgid=f;}
     else{
         candidate->uid=r;candidate->euid=e;candidate->suid=s;candidate->fsuid=f;
@@ -115,6 +122,12 @@ static int64_t groups_call(struct kernel_task *caller,struct kernel_mm *mm,
         uint32_t count=old->groups?old->groups->count:0;
         if(!size)return count;
         if((uint32_t)size<count)return -KERNEL_EINVAL;
+        if (count && (!old->user_namespace || old->user_namespace==kernel_userns_initial())) {
+            size_t bytes=count*sizeof(uint32_t),copied=0;
+            if (kernel_copy_to_user(mm,address,old->groups->ids,bytes,&copied) ||
+                copied!=bytes) return -KERNEL_EFAULT;
+            return count;
+        }
         for(uint32_t i=0;i<count;i++)if(copy_out_id(mm,address+(uint64_t)i*4,
             kernel_credentials_visible_id(old,old->groups->ids[i],1)))return -KERNEL_EFAULT;
         return count;
@@ -122,17 +135,26 @@ static int64_t groups_call(struct kernel_task *caller,struct kernel_mm *mm,
     if(!kernel_userns_capable(old,old->user_namespace,KERNEL_CAP_SETGID)||
        !kernel_userns_allows_setgroups(old->user_namespace))return -KERNEL_EPERM;
     if((uint32_t)size>KERNEL_GROUPS_MAX)return -KERNEL_EINVAL;
+    if (!size && (!old->groups || !old->groups->count)) return 0;
     struct kernel_credential_groups *groups=kernel_credential_groups_allocate(caller->files.heap,(uint32_t)size);
     if(!groups)return -KERNEL_ENOMEM;
-    for(uint32_t i=0;i<(uint32_t)size;i++){
-        size_t copied=0;
-        if(kernel_copy_from_user(mm,&groups->ids[i],address+(uint64_t)i*4,4,&copied)!=KERNEL_UACCESS_STATUS_OK||copied!=4){
-            kernel_credential_groups_put(groups);return -KERNEL_EFAULT;
-        }
+    size_t bytes=(size_t)size*sizeof(uint32_t),copied=0;
+    bool ordered=true;
+    enum kernel_uaccess_status status=bytes ?
+        kernel_copy_from_user(mm,groups->ids,address,bytes,&copied) : KERNEL_UACCESS_STATUS_OK;
+    /* An invalid ID before a later copy fault takes precedence. */
+    for(uint32_t i=0;i<copied/sizeof(uint32_t);i++){
         groups->ids[i]=kernel_userns_id_down(old->user_namespace,1,groups->ids[i],1);
         if(groups->ids[i]==NO_ID){kernel_credential_groups_put(groups);return -KERNEL_EINVAL;}
+        if (i && groups->ids[i-1]>groups->ids[i]) ordered=false;
     }
-    kernel_credential_groups_sort(groups);
+    if(status || copied!=bytes){kernel_credential_groups_put(groups);return -KERNEL_EFAULT;}
+    if (!ordered) kernel_credential_groups_sort(groups);
+    if (old->groups && old->groups->count==(uint32_t)size &&
+        !memcmp(old->groups->ids,groups->ids,bytes)) {
+        kernel_credential_groups_put(groups);
+        return 0;
+    }
     struct kernel_credentials *candidate=kernel_credentials_clone(caller->files.heap,old);
     if(!candidate){kernel_credential_groups_put(groups);return -KERNEL_ENOMEM;}
     kernel_credential_groups_put(candidate->groups);candidate->groups=groups;

@@ -144,7 +144,7 @@ AArch64 在启动时用稳定的末级页表覆盖物理页分配器管理的内
 
 ## 六、内存控制接口与跨进程内存访问
 
-BoarOS 完整实现了现代 Linux 进程内存控制接口，各项机制均复用上述核心路径：
+以下接口共用虚拟内存区域、页表和物理页管理机制。
 
 - **堆管理（`brk`）与重映射（`mremap`）**：`brk` 维护字节级精确堆顶并按页对齐增删堆区 VMA，受 `RLIMIT_DATA` / `RLIMIT_AS` / `RLIMIT_MEMLOCK` 约束；`mremap` 支持原地缩扩、允许搬移（`MREMAP_MAYMOVE`）、指定目标搬移（`MREMAP_FIXED`）与保留旧区域（`MREMAP_DONTUNMAP`），搬移叶表项时同步迁移文件驻留与懒回收登记。
 - **内存锁定与驻留查询（`mlock` / `mlock2` / `mlockall` / `mincore`）**：记录 VMA 锁定标志与未来锁定策略（`MCL_FUTURE`），按线程组 `RLIMIT_MEMLOCK` 软限额计费（拥有 `CAP_IPC_LOCK` 豁免）；`mlock2(MLOCK_ONFAULT)` 允许仅登记锁定策略而推迟至首次缺页装入；`mincore` 每次批量查询最多 16 页的实际物理驻留状态而不触发装页。
@@ -154,7 +154,11 @@ BoarOS 完整实现了现代 Linux 进程内存控制接口，各项机制均复
   - 页面回收与打洞：`MADV_DONTNEED` 立即撤销映射（私有页重读得零，文件/共享页保留后备数据）；`MADV_FREE` 将私有匿名页标记为懒回收候选（通过写保护感知再次写入，仅在物理内存紧张时由 `kernel_mm_reclaim_lazy` 批量回收）；`MADV_REMOVE` 直接删除共享匿名对象页或调用文件系统的打洞路径释放磁盘块。
   - 继承与转储策略：`MADV_DONTFORK` / `DOFORK`（子进程是否继承）、`MADV_WIPEONFORK` / `KEEPONFORK`（子进程继承为空白零页）、`MADV_DONTDUMP` / `DODUMP`。
   - `msync` 支持 `MS_ASYNC`、`MS_SYNC`（按段写回共享文件脏页并同步落盘）与 `MS_INVALIDATE`（遇锁页返回 `EBUSY`）。
-- **跨进程内存访问（`kernel_mm_remote_transfer`）**：同时支撑 `process_vm_readv`/`writev`（遵循目标当前权限，保留精确完成前缀）与 `ptrace` 调试读写（`force = 1`，允许依据 VMA 最大允许权限对只读私有代码段/数据段执行写时复制修改，写入完成后广播指令缓存同步）。
+- **跨进程内存访问**。以 `process_vm_readv(pid, local, local_count, remote, remote_count, 0)` 为例，`local` 和 `remote` 分别列出调用者的目标缓冲区和被读取进程的来源地址范围，两个计数分别指定数组长度。`process_vm_writev()` 的传输方向相反。内核检查访问权限并取得目标地址空间引用。线程指定自身时，内核可直接借用该线程正在使用的地址空间。访问另一进程时，即使目标随后退出或装入新程序，已经开始的传输仍指向原地址空间。
+
+  内核按向量边界和页面边界分段。目标进程中已经驻留、权限足够的短片段可在页表读锁内复制。需要装页、写时复制或共享文件标脏时，内核先退出短临界区。每一段都在释放来源页后才访问目的页，避免同时等待两个地址空间。中途遇到坏地址时，系统调用返回已经完成的字节数，尚未完成任何字节时才返回错误。
+
+  调试器使用 `ptrace()` 改写私有代码时，内核还要核对映射允许的最大权限，必要时建立私有副本。修改页表的路径负责使旧地址转换失效。对已经可写的页面，写入数据本身没有改变虚拟地址到物理地址的映射，RISC-V 和 AArch64 只需同步指令缓存，使其他处理器核能够执行新指令。
 
 ### 6.1 由用户空间处理匿名缺页
 
@@ -174,7 +178,7 @@ BoarOS 完整实现了现代 Linux 进程内存控制接口，各项机制均复
 - **只写映射（`PROT_WRITE`）与架构扩展权限差异**：
   - **RISC-V Sv39**：硬件规范禁止 `W=1, R=0` 的页表项编码，因此 `user_vma_permissions()` 与上游 RISC-V Linux 一致，在 VMA 层面即将纯写请求规范化为可读可写（`rw-`）。
   - **LoongArch 64**：VMA 保留用户请求的只写属性（`/proc/<pid>/maps` 显示为 `-w-`），但页表有效权限按架构规范允许读取已驻留页；未驻留的纯执行页仍由 VMA 权限拒绝数据读取。
-  - **AArch64**：另支持分支目标识别（`PROT_BTI`）、内存标记扩展（`PROT_MTE`）与受保护控制栈专用页（详见[AArch64 平台架构](aarch64-platform.md)与[AArch64 安全与计算扩展](aarch64-extensions.md)）。
+  - **AArch64**。与 LoongArch 相同，`mmap()` 或 `mprotect()` 只请求 `PROT_WRITE` 时，`/proc/<pid>/maps` 中的权限列保留 `-w-`，实际页表允许读取可写页。另支持分支目标识别（`PROT_BTI`）、内存标记扩展（`PROT_MTE`）与受保护控制栈专用页（详见[AArch64 平台架构](aarch64-platform.md)与[AArch64 安全与计算扩展](aarch64-extensions.md)）。
 
 ---
 

@@ -140,6 +140,12 @@ int main(int argc,char **argv)
     local=(struct iovec){output,8};remote=(struct iovec){p+page-4,8};
     CHECK(process_vm_readv(getpid(),&local,1,&remote,1,0)==4);
     CHECK(process_vm_writev(getpid(),&local,1,&remote,1,0)==4);
+    struct iovec crossing={p+page-4,8}, valid={input,8};
+    CHECK(process_vm_readv(getpid(),&crossing,1,&valid,1,0)==4);
+    CHECK(!memcmp(p+page-4,input,4));
+    valid.iov_base=output;
+    CHECK(process_vm_writev(getpid(),&crossing,1,&valid,1,0)==4);
+    CHECK(!memcmp(input,output,4));
     CHECK(!mprotect(p+page,page,PROT_READ));remote=(struct iovec){p+page,8};
     ERROR(process_vm_writev(getpid(),&local,1,&remote,1,0),EFAULT);
     struct iovec many[9];for(unsigned i=0;i<9;i++)many[i]=(struct iovec){p+2*page+i,1};

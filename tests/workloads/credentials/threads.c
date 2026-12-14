@@ -64,6 +64,11 @@ static void threads(int raw)
 }
 static void fork_exec(void)
 {
+    /* An unchanged effective ID still resets a different filesystem ID. */
+    check(syscall(SYS_setfsuid,1234)==0,"separate-fsuid");
+    check(!syscall(SYS_setuid,0)&&syscall(SYS_setfsuid,-1)==0,"restore-fsuid");
+    check(syscall(SYS_setfsgid,2345)==0,"separate-fsgid");
+    check(!syscall(SYS_setregid,-1,0)&&syscall(SYS_setfsgid,-1)==0,"restore-fsgid");
     check(!setresgid(2000,2000,2000),"exec-gid");
     check(!setresuid(1000,1000,1000),"exec-uid");
     check(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0),"exec-nnp");

@@ -57,17 +57,6 @@ struct mount_arguments {
     char target[KERNEL_FS_PATH_MAX];
     struct kernel_mount_parameters parameters;
 };
-static void mount_arguments_initialize(struct mount_arguments *storage)
-{
-    storage->parameters.type[0]=storage->parameters.options[0]=storage->parameters.source[0]=0;
-    storage->parameters.ipc_namespace=NULL;
-    storage->parameters.cgroup_namespace=NULL;
-    /* Legacy mount chooses the caller view at creation, unlike fsopen's
-     * retained view. Heap contents are not guaranteed to start at zero. */
-    storage->parameters.pid_view=NULL;
-    storage->parameters.overlay=(struct kernel_overlay_layers){0};
-    storage->parameters.creator_umask_set=false;
-}
 static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, const struct kernel_fs_context *fs,
                       const struct kernel_syscall_request *request)
 {
@@ -81,7 +70,7 @@ static __attribute__((noinline)) int mount_filesystem(struct kernel_mm *mm, cons
     if(allocation!=KERNEL_HEAP_STATUS_OK)
         return allocation==KERNEL_HEAP_STATUS_EMPTY?-KERNEL_ENOMEM:-KERNEL_EIO;
     char *target=storage->target,*source_name=storage->parameters.source,*type=storage->parameters.type,*options=storage->parameters.options;
-    mount_arguments_initialize(storage);
+    kernel_mount_parameters_init(&storage->parameters);
     int result;
     if (request->arguments[2]) {
         result=import_string(mm,(flags&(LINUX_MS_BIND|LINUX_MS_MOVE))?target:type,
@@ -273,9 +262,8 @@ static struct kernel_vfs_mount *mount_tree_top(const struct kernel_vfs_path *pat
     while(mount->parent)mount=mount->parent;
     return mount;
 }
-static int anonymous_tree(const struct kernel_vfs_path *path,uint64_t namespace_id)
+static int anonymous_tree(const struct kernel_vfs_mount *top,uint64_t namespace_id)
 {
-    struct kernel_vfs_mount *top=mount_tree_top(path);
     return top->detached_tree && !__atomic_load_n(&top->namespace_retiring,__ATOMIC_ACQUIRE) && !top->retired && top->detached_origin==namespace_id;
 }
 struct native_mount_attributes {uint64_t set,clear,propagation,userns;};
@@ -316,6 +304,16 @@ struct mount_api_context {
     struct kernel_lock_guard topology;
     char name[KERNEL_FS_PATH_MAX];
 };
+static struct mount_api_context *mount_api_begin(const struct kernel_fs_context *fs)
+{
+    struct mount_api_context *call;
+    if (kernel_heap_allocate(fs->heap,sizeof(*call),(void **)&call)) return NULL;
+    /* Every pathname is imported before use, including the empty-path case. */
+    memset(call,0,offsetof(struct mount_api_context,name));
+    call->heap=fs->heap;
+    call->paths=kernel_fs_context_snapshot(fs);
+    return call;
+}
 static void mount_api_finish(struct mount_api_context **owner)
 {
     struct mount_api_context *call=*owner;
@@ -360,9 +358,8 @@ static int mount_api(struct kernel_task *caller,struct kernel_mm *mm,
            !kernel_mount_may_change(fs)))return -KERNEL_EPERM;
     /* These owners span lookup and publication. Reuse the existing pathname
      * allocation for their storage instead of retaining a deep stack frame. */
-    struct mount_api_context *call __attribute__((cleanup(mount_api_finish)))=NULL;
-    if(kernel_heap_allocate_zeroed(fs->heap,1,sizeof(*call),(void **)&call))return -KERNEL_ENOMEM;
-    call->heap=fs->heap;call->paths=kernel_fs_context_snapshot(fs);
+    struct mount_api_context *call __attribute__((cleanup(mount_api_finish)))=mount_api_begin(fs);
+    if (!call) return -KERNEL_ENOMEM;
     char *names=call->name;
     int error;
     kernel_vfs_mount_topology_lock(&call->topology);
@@ -378,10 +375,12 @@ static int mount_api(struct kernel_task *caller,struct kernel_mm *mm,
     error=mount_api_path(files,&call->paths,nr==41?KERNEL_FS_AT_FDCWD:(int)request->arguments[0],names,
         nr==429?flags&4U:flags&0x1000U,nr==429?flags&1U:!(flags&0x100U),&call->source,&call->source_fd);
     if(error)goto done;
-    struct kernel_vfs_mount *top=kernel_fs_context_mount_root(fs);
-    uint64_t namespace_id=kernel_fs_context_namespace_id(fs);
-    int source_here=kernel_vfs_mount_contains(top,call->source);
-    int source_anon=anonymous_tree(call->source,namespace_id);
+    bool check_source=nr!=428 || (flags&3U);
+    struct kernel_vfs_mount *top=check_source ? kernel_fs_context_mount_root(fs) : NULL;
+    int source_here=check_source && kernel_vfs_mount_contains(top,call->source);
+    struct kernel_vfs_mount *source_top=check_source && !source_here ? mount_tree_top(call->source) : NULL;
+    uint64_t namespace_id=source_top || (nr==428 && (flags&1U)) ? kernel_fs_context_namespace_id(fs) : 0;
+    int source_anon=source_top && anonymous_tree(source_top,namespace_id);
     if(nr==428) {
         if((flags&3U) && !source_here && !source_anon){error=-KERNEL_EINVAL;goto done;}
         struct kernel_open_file_description *file=NULL;
@@ -402,19 +401,25 @@ static int mount_api(struct kernel_task *caller,struct kernel_mm *mm,
         if(kernel_files_install_new_owned_at(files,fd,!!(flags&02000000U),&file))__builtin_trap();
         reservation.files=NULL;error=(int)fd;
     } else if(nr==442) {
-        error=(!source_here && !(source_anon && mount_tree_top(call->source)==kernel_vfs_path_mount(call->source)))?
+        error=(!source_here && !(source_anon && source_top==kernel_vfs_path_mount(call->source)))?
             -KERNEL_EINVAL:kernel_vfs_set_mount_attributes(call->source,attr.set,attr.clear,attr.propagation,flags&0x8000U);
     } else if(nr==429) {
-        int target_here=kernel_vfs_mount_contains(top,call->target);
         if(flags&0x100U) {
-            struct kernel_vfs_mount *from=mount_tree_top(call->source),*to=mount_tree_top(call->target);
+            struct kernel_vfs_mount *from=source_top?source_top:mount_tree_top(call->source),*to=mount_tree_top(call->target);
             error=(from->retired||__atomic_load_n(&from->namespace_retiring,__ATOMIC_ACQUIRE)||
                 to->retired||__atomic_load_n(&to->namespace_retiring,__ATOMIC_ACQUIRE))?-KERNEL_EINVAL:
                 kernel_vfs_move_mount(call->source,call->target,flags&0x300U);
-        } else if(source_here)error=target_here?kernel_vfs_move_mount(call->source,call->target,flags&0x300U):-KERNEL_EINVAL;
-        else error=source_anon && mount_tree_top(call->source)==kernel_vfs_path_mount(call->source) &&
-            (target_here || (anonymous_tree(call->target,namespace_id) && mount_tree_top(call->source)!=mount_tree_top(call->target)))?
-            kernel_vfs_move_mount(call->source,call->target,flags&0x300U):-KERNEL_EINVAL;
+        } else {
+            int allowed=kernel_vfs_mount_contains(top,call->target);
+            if (!source_here) {
+                if (!source_anon || source_top!=kernel_vfs_path_mount(call->source)) return -KERNEL_EINVAL;
+                if (!allowed) {
+                    struct kernel_vfs_mount *to=mount_tree_top(call->target);
+                    allowed=source_top!=to && anonymous_tree(to,namespace_id);
+                }
+            }
+            error=allowed?kernel_vfs_move_mount(call->source,call->target,flags&0x300U):-KERNEL_EINVAL;
+        }
     }
     else {
         error=((kernel_vfs_path_mode(call->source)&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)?0:-KERNEL_ENOTDIR;
@@ -503,20 +508,20 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
     if(!kernel_mount_may_change(fs))return -KERNEL_EPERM;
     if(flags&~(request->number==430?1U:15U))return -KERNEL_EINVAL;
     if(request->number==430){
-        char *type=NULL;
-        if(kernel_heap_allocate(fs->heap,BOAROS_PAGE_SIZE,(void **)&type))return -KERNEL_ENOMEM;
+        struct kernel_task_io_buffer workspace={0};
+        if(kernel_task_io_buffer_acquire(&workspace,mm->allocator))return -KERNEL_ENOMEM;
+        char *type=workspace.data;
         int error=import_string(mm,type,BOAROS_PAGE_SIZE,request->arguments[0]);
         struct kernel_open_file_description *file=NULL;
         if(error==-KERNEL_ENAMETOOLONG)error=-KERNEL_EINVAL;
         if(!error && !kernel_mount_type_supported(type))error=-KERNEL_ENODEV;
         if(!error)error=kernel_mount_context_open(fs,type,NULL,&file);
-        kernel_heap_release(fs->heap,type);
+        kernel_task_io_buffer_release(&workspace);
         return error?error:install_context_file(files,&file,flags&1U);
     }
 
-    struct mount_api_context *call __attribute__((cleanup(mount_api_finish)))=NULL;
-    if(kernel_heap_allocate_zeroed(fs->heap,1,sizeof(*call),(void **)&call))return -KERNEL_ENOMEM;
-    call->heap=fs->heap;call->paths=kernel_fs_context_snapshot(fs);
+    struct mount_api_context *call __attribute__((cleanup(mount_api_finish)))=mount_api_begin(fs);
+    if (!call) return -KERNEL_ENOMEM;
     int error=import_string(mm,call->name,sizeof(call->name),request->arguments[1]);
     if(error)return error;
     error=mount_api_path(files,&call->paths,(int32_t)request->arguments[0],call->name,flags&8U,!(flags&2U),&call->source,&call->source_fd);
@@ -533,7 +538,9 @@ enum kernel_syscall_status syscall_handle_mount(
     const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded, int unmount)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    /* fsopen only creates a private context. Tree publication, reconfiguration
+     * and removal stay with the mount service. */
+    KERNEL_SERVICE_SCOPE_IF(service, request->number!=430);
     const struct kernel_fs_context *fs;
     struct kernel_mm *mm;
     if (kernel_task_fs_context_borrow(caller, &fs) != KERNEL_TASK_STATUS_OK ||

@@ -2080,15 +2080,21 @@ int kernel_vfs_set_mount_attributes(struct kernel_vfs_path *root,uint64_t set,ui
 {
     KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
     if(!kernel_vfs_path_is_mount_root(root))return -KERNEL_EINVAL;
-    struct kernel_vfs_mount *top=root->file.mount;size_t count=0;
-    for(struct kernel_vfs_mount *m=top;m;m=recursive?kernel_vfs_mount_next(m,top):NULL)count++;
-    if(count>SIZE_MAX/sizeof(struct mount_attribute_entry))return -KERNEL_ENOMEM;
-    struct mount_attribute_entry *entries=NULL;
-    if(kernel_heap_allocate_zeroed(root->heap,count,sizeof(*entries),(void **)&entries))return -KERNEL_ENOMEM;
-    size_t index=0;
-    for(struct kernel_vfs_mount *m=top;m;m=recursive?kernel_vfs_mount_next(m,top):NULL)
-        entries[index++]=(struct mount_attribute_entry){.mount=m,.instance=m->private_data};
-    qsort(entries,count,sizeof(*entries),mount_attribute_order);
+    struct kernel_vfs_mount *top=root->file.mount;
+    struct mount_attribute_entry one={.mount=top,.instance=top->private_data},*entries=&one;
+    size_t count=1;
+    if (recursive) {
+        for (struct kernel_vfs_mount *m=kernel_vfs_mount_next(top,top);m;m=kernel_vfs_mount_next(m,top))
+            count++;
+    }
+    if (count>1) {
+        if(count>SIZE_MAX/sizeof(*entries) ||
+           kernel_heap_allocate(root->heap,count*sizeof(*entries),(void **)&entries))return -KERNEL_ENOMEM;
+        size_t index=0;
+        for(struct kernel_vfs_mount *m=top;m;m=kernel_vfs_mount_next(m,top))
+            entries[index++]=(struct mount_attribute_entry){.mount=m,.instance=m->private_data};
+        qsort(entries,count,sizeof(*entries),mount_attribute_order);
+    }
     for(size_t i=0;i<count;i++)if(!i || entries[i].instance!=entries[i-1].instance)
         kernel_rwlock_write(&entries[i].instance->reconfiguration,&entries[i].guard);
     int error=0;
@@ -2118,7 +2124,8 @@ int kernel_vfs_set_mount_attributes(struct kernel_vfs_path *root,uint64_t set,ui
         }
     }
     for(size_t i=count;i--;)kernel_lock_scope_release(&entries[i].guard);
-    kernel_heap_release(root->heap,entries);return error;
+    if (entries!=&one) kernel_heap_release(root->heap,entries);
+    return error;
 }
 
 static int clone_one_view(struct kernel_vfs_mount *source,struct kernel_vfs_dentry *root,
@@ -6667,10 +6674,18 @@ static int fallocate_borrowing(struct kernel_vfs_file *file, unsigned mode,
         if (stable) return stable < 0 ? stable : 0; /* file_modified already updated times. */
     }
     bool within_size = end <= old_size;
-    bool bounded = cache && !mode && (within_size ||
+    bool preserve = cache && !mode && (within_size ||
         (offset >= old_size && !((old_size | offset) & BOAROS_PAGE_MASK))) &&
         node->instance->ops->fallocate_preserves_outside &&
         node->instance->ops->fallocate_preserves_outside(node, within_size);
+    if (preserve && within_size && !kernel_vfs_error_sequence(file)) {
+        /* The backend converts delayed reservations to unwritten extents.
+         * Neither the logical contents nor EOF change. Keep the inode
+         * writer through acceptance so writeback cannot spend them twice. */
+        uint64_t actual;
+        int changed;
+        return node->instance->ops->fallocate(node,mode,offset,length,&actual,&changed);
+    }
     int result = kernel_file_mapping_prepare(node);
     if (result) return result;
     kernel_file_mapping_close(node);
@@ -6682,11 +6697,8 @@ static int fallocate_borrowing(struct kernel_vfs_file *file, unsigned mode,
         last = end & ~(ARCH_MMU_HUGE_SIZE - 1U);
     }
     if (changes_data && first<last) kernel_file_mapping_invalidate_range(node,first,last);
-    /* Within a stable EOF only overlapping delayed reservations need to
-     * become real blocks. An aligned extension past EOF has no overlap. */
-    result = cache && (!bounded || within_size) ?
-        kernel_page_cache_writeback_range_borrowing(cache, node,
-            bounded ? first : 0, bounded ? last : UINT64_MAX,
+    result = cache && (!preserve || within_size) ?
+        kernel_page_cache_writeback_range_borrowing(cache, node, 0, UINT64_MAX,
             borrowed ? borrowed : &operation, false) : 0;
     struct kernel_page_cache_resize resize = {0};
     if (!result && cache && !(mode & KERNEL_VFS_FALLOC_KEEP_SIZE) && end > old_size)

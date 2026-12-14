@@ -16,6 +16,7 @@ struct signal_pending_prepared {
     struct kernel_uid_account *retired_accounts[2];
 };
 /* 从现有队列取独立空闲记录，再在锁外补备缺少的索引；不借用队列存储。 */
+int signal_pending_reuse_locked(struct kernel_task *,int,struct signal_pending_prepared *);
 void signal_pending_prepare_queue(struct kernel_task *,int,struct kernel_heap *,struct signal_pending_prepared *);
 void signal_pending_prepare_record(struct kernel_heap *,struct signal_pending_prepared *);
 int signal_pending_reserve_locked(const struct kernel_task *,struct kernel_uid_account **);

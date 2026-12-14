@@ -12,11 +12,11 @@
 extern _Thread_local uint64_t mm_test_context;
 void mm_test_attach(unsigned);
 static unsigned char pool[8*1024*1024] __attribute__((aligned(16384)));
-static unsigned instruction_fences;
+static unsigned instruction_fences,translation_fences;
 void kernel_console_putc(char c){fputc(c,stderr);}
 void mm_test_unavailable(void){abort();}
 void mm_test_fence(uint64_t address,int instructions)
-{(void)address;instruction_fences+=!!instructions;__atomic_thread_fence(__ATOMIC_SEQ_CST);}
+{(void)address;instruction_fences+=!!instructions;translation_fences+=!instructions;__atomic_thread_fence(__ATOMIC_SEQ_CST);}
 static void *access_page(uint64_t p){return (void *)(uintptr_t)p;}
 static int address_of(const void *p,uint64_t *a){*a=(uintptr_t)p;return 1;}
 static pthread_barrier_t core_barrier;
@@ -74,11 +74,17 @@ int main(void)
     unsigned char zero=1;size_t read_count;
     assert(!kernel_mm_remote_transfer(&mm,read_first,&zero,1,0,0,&read_count)&&!zero&&read_count==1);
     assert(!kernel_mm_vma_lookup(&mm,read_first,&cold));assert(cold.flags & KERNEL_VMA_ANON_HISTORY);
-    /* A write pin succeeds directly after the read: no new write fault/COW. */
+    /* The first read shares the immutable zero page. The first remote
+     * write must obtain a private page before a write pin can succeed. */
     struct kernel_mm_user_pin direct_write={0};
+    assert(kernel_mm_pin_user_page(&mm,read_first,KERNEL_MM_WRITE,&direct_write)==KERNEL_MM_STATUS_ACCESS);
+    unsigned char first_write=19;
+    assert(!kernel_mm_remote_transfer(&mm,read_first,&first_write,1,1,0,&read_count)&&read_count==1);
     assert(!kernel_mm_pin_user_page(&mm,read_first,KERNEL_MM_WRITE,&direct_write));
+    assert(*(unsigned char *)direct_write.page==first_write);
     kernel_mm_unpin_user_page(&direct_write);
     assert(!kernel_mm_madvise(&mm,read_first,BOAROS_PAGE_SIZE,KERNEL_MM_ADVICE_DONTNEED));
+    assert(!kernel_mm_remote_transfer(&mm,read_first,&zero,1,0,0,&read_count)&&!zero&&read_count==1);
     assert(!kernel_mm_vma_lookup(&mm,read_first,&cold));assert(cold.flags & KERNEL_VMA_ANON_HISTORY);
     assert(!kernel_mm_madvise(&mm,read_first,BOAROS_PAGE_SIZE,KERNEL_MM_ADVICE_WIPEONFORK));
     pthread_t borrower;assert(!pthread_barrier_init(&core_barrier,NULL,2));
@@ -99,6 +105,9 @@ int main(void)
     puts("MM core excludes active/new remote borrowers and releases admission");
     unsigned char value=41,got=0;size_t copied;
     assert(!kernel_mm_remote_transfer(&mm,address,&value,1,1,0,&copied)&&copied==1);
+    unsigned translations=translation_fences, instructions=instruction_fences;
+    assert(!kernel_mm_remote_transfer(&mm,address,&value,1,1,0,&copied)&&copied==1);
+    assert(instruction_fences>instructions && translation_fences==translations);
     struct kernel_vma history;
     assert(!kernel_mm_vma_lookup(&mm,address,&history));assert(history.flags & KERNEL_VMA_ANON_HISTORY);
     struct kernel_mm_user_pin pending_write={0};
