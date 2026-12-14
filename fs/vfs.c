@@ -340,11 +340,14 @@ static struct {
     char name[64];
 } recent_stat_prefix;
 
-/* Short negative name cache for owns_dentry_names parallel directories.
- * Protected by kernel_vfs_state_lock; validated by parent->namespace_seq. */
+/* The name cache is weak and protected by kernel_vfs_state_lock. Serial
+ * mounts validate names against the instance, parallel mounts against the
+ * parent directory. Stable sequences are even, so their low bit can label
+ * serial entries across the transition to per-directory locking. */
 #define VFS_NEGATIVE_BUCKETS 16U
 #define VFS_NEGATIVE_WAYS 2U
 #define VFS_NEGATIVE_NAME_MAX 47U
+#define VFS_NEGATIVE_SERIAL 1U
 struct vfs_negative_entry {
     struct kernel_vfs_dentry *parent;
     uint32_t dir_seq;
@@ -356,6 +359,8 @@ static struct {
     struct vfs_negative_entry slots[VFS_NEGATIVE_BUCKETS][VFS_NEGATIVE_WAYS];
     uint8_t next_way[VFS_NEGATIVE_BUCKETS];
     uint32_t active;
+    const struct vfs_negative_entry *recent;
+    uint32_t published;
 } vfs_negative_cache;
 
 static inline unsigned vfs_negative_bucket(const struct kernel_vfs_dentry *parent, uint32_t hash)
@@ -377,18 +382,18 @@ static void vfs_negative_scrub_parent_locked(const struct kernel_vfs_dentry *par
     }
 }
 
-static bool vfs_negative_lookup_locked(const struct kernel_vfs_dentry *parent, uint32_t dir_seq,
+static const struct vfs_negative_entry *vfs_negative_lookup_locked(const struct kernel_vfs_dentry *parent, uint32_t dir_seq,
     const char *name, size_t length, uint32_t hash)
 {
-    if (!vfs_negative_cache.active || !length || length > VFS_NEGATIVE_NAME_MAX) return false;
+    if (!vfs_negative_cache.active || !length || length > VFS_NEGATIVE_NAME_MAX) return NULL;
     unsigned b = vfs_negative_bucket(parent, hash);
     for (unsigned w = 0; w < VFS_NEGATIVE_WAYS; w++) {
         const struct vfs_negative_entry *e = &vfs_negative_cache.slots[b][w];
         if (e->parent == parent && e->dir_seq == dir_seq && e->name_hash == hash &&
             e->length == length && !memcmp(e->name, name, length))
-            return true;
+            return e;
     }
-    return false;
+    return NULL;
 }
 
 static void vfs_negative_insert(struct kernel_vfs_dentry *parent, uint32_t dir_seq,
@@ -405,6 +410,7 @@ static void vfs_negative_insert(struct kernel_vfs_dentry *parent, uint32_t dir_s
         struct vfs_negative_entry *e = &vfs_negative_cache.slots[b][w];
         if (e->parent == parent && e->name_hash == hash &&
             e->length == length && !memcmp(e->name, name, length)) {
+            if (e == vfs_negative_cache.recent) vfs_negative_cache.recent = NULL;
             e->dir_seq = dir_seq;
             return;
         }
@@ -412,6 +418,7 @@ static void vfs_negative_insert(struct kernel_vfs_dentry *parent, uint32_t dir_s
     unsigned way = vfs_negative_cache.next_way[b] & (VFS_NEGATIVE_WAYS - 1U);
     vfs_negative_cache.next_way[b] = (uint8_t)(way + 1U);
     struct vfs_negative_entry *slot = &vfs_negative_cache.slots[b][way];
+    if (slot == vfs_negative_cache.recent) vfs_negative_cache.recent = NULL;
     if (!slot->parent) vfs_negative_cache.active++;
     slot->parent = parent;
     slot->dir_seq = dir_seq;
@@ -903,27 +910,43 @@ static int sync_directory_change(struct vfs_path_walk *walk, struct kernel_vfs_m
 }
 static int namespace_is_parallel(const struct kernel_vfs_instance *instance)
 { return __atomic_load_n(&instance->namespace_parallel,__ATOMIC_ACQUIRE); }
+
+static inline void namespace_write_begin(struct kernel_vfs_namespace_guard *guard,
+    uint32_t *seq)
+{
+    /* Cached misses may outlive a full turn of the sequence counter.
+     * The namespace writer excludes new misses for this set of names. */
+    if (__builtin_expect(*seq == UINT32_MAX - 1U, 0)) {
+        KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+        memset(&vfs_negative_cache, 0, sizeof(vfs_negative_cache));
+    }
+    guard->seq = seq;
+    vfs_seq_write_begin(seq);
+}
+
+/* Serial readers and writers own the same mutex. Only the first writer
+ * sharing that mutex opens the sequence and closes it on guard release. */
+static inline void serial_namespace_write_begin(struct kernel_vfs_instance *instance,
+    struct kernel_vfs_namespace_guard *guard)
+{
+    if (instance->ops->access_cached && !(instance->namespace_seq & 1U))
+        namespace_write_begin(guard, &instance->namespace_seq);
+}
+
 static void namespace_node_lock(struct kernel_vfs_node *node,
     struct kernel_vfs_namespace_guard *guard, int write)
 {
     struct kernel_vfs_instance *instance = node->instance;
     if (!namespace_is_parallel(instance)) {
         kernel_vfs_namespace_lock(node->mount, guard);
-        /* A writer may borrow an enclosing instance lock held for topology.
-         * Only the scope that makes the sequence odd publishes completion. */
-        if (write && instance->ops->access_cached && !(instance->namespace_seq & 1U)) {
-            guard->seq = &instance->namespace_seq;
-            vfs_seq_write_begin(guard->seq);
-        }
+        if (write) serial_namespace_write_begin(instance, guard);
         return;
     }
     if (kernel_lock_held(&node->namespace_lock, write)) return;
     if (write) {
         kernel_rwlock_write(&node->namespace_lock, &guard->lock);
-        if (guard->lock.lock && instance->ops->access_cached) {
-            guard->seq = &node->namespace_seq;
-            vfs_seq_write_begin(guard->seq);
-        }
+        if (guard->lock.lock && instance->ops->access_cached)
+            namespace_write_begin(guard, &node->namespace_seq);
     } else {
         kernel_rwlock_read(&node->namespace_lock, &guard->lock);
     }
@@ -1017,8 +1040,12 @@ static inline int path_walk_select_mode(struct vfs_path_walk *walk,
     int parallel=namespace_is_parallel(instance);
     if (walk->mount==mount && (!write || walk->mutation.lock ||
         kernel_lock_held(&instance->reconfiguration,0)) && (!parallel ||
-        (walk->directory==path->file.private_data && (!write || walk->guard.lock.write))))
+        (walk->directory==path->file.private_data && (!write || walk->guard.lock.write)))) {
+        /* A caller holding reconfiguration may reuse the prefix read
+         * guard for the final mutation instead of changing lock mode. */
+        if (write && !parallel) serial_namespace_write_begin(instance, &walk->guard);
         return 0;
+    }
     return path_walk_change_mode(walk,path,write,use_local_directory,parallel);
 }
 static int path_walk_select(struct vfs_path_walk *walk,struct kernel_vfs_path *path)
@@ -3159,6 +3186,30 @@ static struct kernel_vfs_dentry *find_path(struct kernel_vfs_instance *instance,
 static inline bool name_still_missing(const struct kernel_vfs_dentry *parent,uint32_t observed)
 { return observed!=UINT32_MAX && observed==parent->names_published; }
 
+/* Called under VFS state after checking search permission. Remember a
+ * negative result only after checking the positive name index. Publishing
+ * any child forces the next lookup back through that index. */
+static inline bool cached_name_missing(struct kernel_vfs_instance *instance,
+    struct kernel_vfs_dentry *parent, bool parallel, uint32_t serial_seq, uint32_t dir_seq,
+    const char *name, size_t length, struct kernel_vfs_dentry **child)
+{
+    uint32_t version = parallel ? dir_seq : serial_seq | VFS_NEGATIVE_SERIAL;
+    const struct vfs_negative_entry *entry = vfs_negative_cache.recent;
+    if (!entry || entry->parent != parent || entry->dir_seq != version ||
+        entry->length != length || !name_still_missing(parent,vfs_negative_cache.published) ||
+        memcmp(name,entry->name,length)) {
+        uint32_t hash = 0;
+        *child = find_child_name_hashed(parent,name,length,&hash);
+        if (*child) return false;
+        entry = vfs_negative_lookup_locked(parent,version,name,length,hash);
+        if (!entry) return false;
+        vfs_negative_cache.recent = entry;
+        vfs_negative_cache.published = parent->names_published;
+    }
+    return parallel || (!vfs_seq_read_retry(&instance->namespace_seq,serial_seq) &&
+                        !namespace_is_parallel(instance));
+}
+
 static void index_path(struct kernel_vfs_instance *instance,struct kernel_vfs_dentry *path,
                        size_t name_length)
 {
@@ -3745,14 +3796,13 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
         if (!parent_checked &&
             !cached_directory_search(instance, parent, cred, parallel, &dir_seq))
             return 0;
-        uint32_t hash = 0;
-        struct kernel_vfs_dentry *child = find_child_name_hashed(parent, path + begin, leaf_len, &hash);
+        struct kernel_vfs_dentry *child = NULL;
+        if (cached_name_missing(instance,parent,parallel,serial_seq,dir_seq,
+                                path+begin,leaf_len,&child)) {
+            clear_mount_expiry(mount);
+            return -KERNEL_ENOENT;
+        }
         if (!child) {
-            if (parallel &&
-                vfs_negative_lookup_locked(parent, dir_seq, path + begin, leaf_len, hash)) {
-                clear_mount_expiry(mount);
-                return -KERNEL_ENOENT;
-            }
             if (parallel && instance->ops->stat_inode && instance->ops->lookup_node &&
                 !instance->ops->entry_name &&
                 !(mount->root_path &&
@@ -3897,16 +3947,13 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirf
     if (!parent_checked &&
         !cached_directory_search(instance, parent, cred, parallel, &dir_seq))
         return 0;
-    uint32_t hash = 0;
-    struct kernel_vfs_dentry *child = find_child_name_hashed(parent, path + begin, leaf_len, &hash);
-    if (!child) {
-        if (parallel &&
-            vfs_negative_lookup_locked(parent, dir_seq, path + begin, leaf_len, hash)) {
-            clear_mount_expiry(mount);
-            return -KERNEL_ENOENT;
-        }
-        return 0;
+    struct kernel_vfs_dentry *child = NULL;
+    if (cached_name_missing(instance,parent,parallel,serial_seq,dir_seq,
+                            path+begin,leaf_len,&child)) {
+        clear_mount_expiry(mount);
+        return -KERNEL_ENOENT;
     }
+    if (!child) return 0;
     if ((child->file.mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG ||
         child == mount->root_dentry || child == root->dentry ||
         child->mountpoint_seen)
@@ -4019,10 +4066,16 @@ static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_d
         else result=instance->ops->lookup(instance,directory->inode,name,name_length,&inode,lookup_mode);
         if (result==-KERNEL_ENOENT && walk && walk->create_parent)
             walk->missing_observed=miss;
-        if (result==-KERNEL_ENOENT && instance->ops->owns_dentry_names &&
-            namespace_is_parallel(instance)) {
-            uint32_t dir_seq=vfs_seq_read_begin(&directory->namespace_seq);
-            if (!(dir_seq & 1U)) vfs_negative_insert(parent,dir_seq,name,name_length);
+        if (result == -KERNEL_ENOENT && instance->ops->owns_dentry_names &&
+            instance->ops->access_cached && !instance->ops->entry_name) {
+            /* Keep the same namespace lock from lookup through publication.
+             * A create holding the write side has no stable miss to cache. */
+            bool parallel = namespace_is_parallel(instance);
+            uint32_t seq = vfs_seq_read_begin(parallel ? &directory->namespace_seq :
+                                                         &instance->namespace_seq);
+            if (!(seq & 1U))
+                vfs_negative_insert(parent, parallel ? seq : seq | VFS_NEGATIVE_SERIAL,
+                                    name, name_length);
         }
         if (result) return result;
         if (instance->ops->entry_name) {

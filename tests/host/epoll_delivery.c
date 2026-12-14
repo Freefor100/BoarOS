@@ -715,7 +715,7 @@ static void candidate_retirement(void)
     setup(KERNEL_EPOLLET);
     struct kernel_epoll_wait_request request={.epoll=epfile.epoll};
     struct epoll_candidate candidate;
-    CHECK(epoll_candidate_refresh(&request,&candidate) && candidate.event.events);
+    CHECK(epoll_candidate_refresh(&request,&candidate,NULL) && candidate.event.events);
     unsigned before=epoll_state_acquires;
     CHECK(!epoll_candidate_finish(&request,&candidate,1,0));
     CHECK(epoll_state_acquires==before+1);

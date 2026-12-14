@@ -246,6 +246,16 @@ int kernel_try_copy_sized16_to_user(struct kernel_mm *mm, uint64_t destination,
 }
 #endif
 
+#if defined(__loongarch__)
+int la_user_byte_nofault(const struct kernel_mm *mm, uint64_t source)
+{
+    if (user_range_check(source, 1) || !local_user_mm(mm)) return -1;
+    int byte = la_try_load_user_byte((const unsigned char *)(uintptr_t)source);
+    if (byte >= 0) { COST_ADD(COPY_FROM_USER, 1); COST_IO_ADD(3, 1); }
+    return byte;
+}
+#endif
+
 size_t kernel_copy_from_user_nofault(struct kernel_mm *mm, void *destination,
     uint64_t user_source, size_t size)
 {
@@ -514,11 +524,16 @@ enum kernel_uaccess_status kernel_copy_to_user(
     struct kernel_mm *mm, uint64_t user_destination, const void *kernel_source,
     size_t size, size_t *bytes_copied)
 {
-#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64) || defined(__loongarch__))
+#if ARCH_UACCESS_NATIVE
     /* The active caller needs no pin cursor for a one-shot copy. The
      * fault resolver still handles an absent or protected destination. */
     int native = local_user_mm(mm);
-    if (native && size && kernel_source && bytes_copied) {
+    if (native && size && kernel_source && bytes_copied
+#if BOAROS_MAX_CPUS == 1 && defined(__riscv)
+        /* Keep the cursor's alternate translation for whole-page copies. */
+        && size != BOAROS_PAGE_SIZE
+#endif
+        ) {
         if (kernel_user_range_check(user_destination,size)) {
             *bytes_copied = 0;
             return KERNEL_UACCESS_STATUS_FAULT;
@@ -557,10 +572,8 @@ enum kernel_uaccess_status kernel_copy_to_user(
 #endif
     if (size>first && size-first<=BOAROS_PAGE_SIZE && mm && kernel_source &&
         bytes_copied && !kernel_user_range_check(user_destination,size)
-#if ARCH_UACCESS_NATIVE && (BOAROS_MAX_CPUS > 1 || defined(BOAROS_ARCH_AARCH64) || defined(__loongarch__))
+#if ARCH_UACCESS_NATIVE
         && !native
-#elif ARCH_UACCESS_NATIVE
-        && !local_user_mm(mm)
 #endif
         )
         return copy_to_user_pair(mm,user_destination,kernel_source,size,first,bytes_copied);

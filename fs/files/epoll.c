@@ -2,11 +2,13 @@
 #include "epoll_state.h"
 #include "private.h"
 #include "../open_file_internal.h"
+#include "../../mm/uaccess_internal.h"
 
 #include <arch/context.h>
 #include <kernel/errno.h>
 #include <kernel/cpu.h>
 #include <kernel/epoll.h>
+#include <kernel/event_fd.h>
 #include <kernel/task.h>
 #include <kernel/heap.h>
 #include <kernel/open_file.h>
@@ -789,11 +791,58 @@ struct epoll_candidate {
     struct linux_epoll_event event;
 };
 
-enum epoll_candidate_status { EPOLL_CANDIDATE_EMPTY, EPOLL_CANDIDATE_READY, EPOLL_CANDIDATE_STALE };
+enum epoll_candidate_status { EPOLL_CANDIDATE_EMPTY, EPOLL_CANDIDATE_READY,
+    EPOLL_CANDIDATE_STALE, EPOLL_CANDIDATE_COPIED };
+
+struct epoll_output {
+    struct kernel_mm *mm;
+    uint64_t address;
+    size_t remaining;
+};
+
+#if ARCH_UACCESS_NATIVE
+/* The association lock prevents final release from unlinking the target.
+ * Only use readiness snapshots that cannot wait or take another object lock.
+ * Limit the nonfaulting copy to one page and eight records per lock hold. */
+static unsigned epoll_copy_ready_locked(struct kernel_epoll *epoll, struct epoll_output *out)
+{
+    struct linux_epoll_event events[8];
+    size_t n = 0, limit = (BOAROS_PAGE_SIZE - (out->address & BOAROS_PAGE_MASK)) / sizeof(*events);
+    if (limit > out->remaining) limit = out->remaining;
+    if (limit > sizeof(events)/sizeof(*events)) limit = sizeof(events)/sizeof(*events);
+    for (struct kernel_epoll_item *item = epoll->ready_head; item && n < limit;
+         item = item->ready_next) {
+        struct kernel_open_file_description *target = item->target_file;
+        if (!item->linked || item->oneshot_disarmed || !target ||
+            !__atomic_load_n(&target->references, __ATOMIC_RELAXED)) break;
+        uint32_t ready;
+        if (target->kind == KERNEL_OPEN_FILE_KIND_EVENTFD) {
+            ready = kernel_event_fd_poll(target, item->events, NULL) &
+                (item->events | KERNEL_POLLERR | KERNEL_POLLHUP);
+        } else if (!epoll_stream_snapshot(target, item->events, &ready)) break;
+        if (!ready) break;
+        events[n++] = (struct linux_epoll_event){.events=ready, .data=item->data};
+    }
+    size_t length = n * sizeof(*events);
+    if (!n || kernel_user_range_check(out->address,length)) return 0;
+    size_t bytes = kernel_copy_to_user_nofault_locked(out->mm,out->address,events,length);
+    /* A short copy leaves the first incomplete record on the ready list.
+     * The ordinary delivery path resolves any fault outside this lock. */
+    unsigned delivered = bytes / sizeof(*events);
+    for (unsigned i = 0; i < delivered; ++i) {
+        struct kernel_epoll_item *item = epoll->ready_head;
+        epoll_remove_from_ready_list(epoll,item);
+        if (item->events & KERNEL_EPOLLONESHOT) item->oneshot_disarmed = 1;
+        else if (!(item->events & KERNEL_EPOLLET)) epoll_pending_add(epoll,item);
+    }
+    return delivered;
+}
+#endif
 
 /* poll和wait共用候选刷新；只跨可能睡眠的目标query持有item/OFD借用。 */
 static enum epoll_candidate_status epoll_candidate_refresh(
-    struct kernel_epoll_wait_request *request, struct epoll_candidate *candidate)
+    struct kernel_epoll_wait_request *request, struct epoll_candidate *candidate,
+    struct epoll_output *out)
 {
     struct kernel_epoll *epoll = request->epoll;
     EPOLL_STATE(irq);
@@ -804,6 +853,21 @@ static enum epoll_candidate_status epoll_candidate_refresh(
     }
     struct kernel_open_file_description *target = item->linked && !item->oneshot_disarmed
         ? item->target_file : NULL;
+#if ARCH_UACCESS_NATIVE
+    if (out && target && (target->kind == KERNEL_OPEN_FILE_KIND_EVENTFD ||
+        (BOAROS_MAX_CPUS == 1 && target->kind == KERNEL_OPEN_FILE_KIND_SOCKET))) {
+        unsigned copied = epoll_copy_ready_locked(epoll,out);
+        if (copied) {
+            epoll->scan_owner = request;
+            request->scanning = 1;
+            out->remaining -= copied;
+            out->address += copied * sizeof(candidate->event);
+            return EPOLL_CANDIDATE_COPIED;
+        }
+    }
+#else
+    (void)out;
+#endif
 #if BOAROS_MAX_CPUS == 1
     /* With IRQs disabled the epoll association and the stream readiness
      * snapshot stay valid through the removal of a stale ready item. */
@@ -973,7 +1037,7 @@ uint32_t kernel_epoll_poll(struct kernel_epoll *epoll, uint32_t requested_events
     uint32_t revents = 0;
     struct epoll_observe_cursor cursor = {0};
     while (epoll_observe_next(&request, &cursor)) {
-        if (epoll_candidate_refresh(&request, &candidate) != EPOLL_CANDIDATE_READY) __builtin_trap();
+        if (epoll_candidate_refresh(&request, &candidate, NULL) != EPOLL_CANDIDATE_READY) __builtin_trap();
         int ready = candidate.event.events != 0;
         int pruned = epoll_candidate_finish(&request, &candidate, 0, ready);
         if (ready) { revents = KERNEL_POLLIN | KERNEL_POLLRDNORM; break; }
@@ -986,31 +1050,32 @@ uint32_t kernel_epoll_poll(struct kernel_epoll *epoll, uint32_t requested_events
 static int64_t epoll_deliver(struct kernel_epoll_wait_request *request,
     struct kernel_mm *mm, uint64_t user_events, size_t maximum)
 {
-    int64_t delivered = 0;
+    struct epoll_output out = {mm, user_events, maximum};
     struct epoll_candidate candidate;
-    while ((size_t)delivered < maximum) {
-        enum epoll_candidate_status state = epoll_candidate_refresh(request, &candidate);
+    int error = 0;
+    while (out.remaining) {
+        enum epoll_candidate_status state = epoll_candidate_refresh(request, &candidate, &out);
         if (state == EPOLL_CANDIDATE_EMPTY) break;
-        if (state == EPOLL_CANDIDATE_STALE) continue;
+        if (state != EPOLL_CANDIDATE_READY) continue;
         int copied_event = 0;
         if (candidate.event.events) {
             size_t copied = 0;
-            enum kernel_uaccess_status status = kernel_copy_to_user(mm,
-                user_events + (uint64_t)delivered * sizeof(candidate.event),
+            enum kernel_uaccess_status status = kernel_copy_to_user(mm, out.address,
                 &candidate.event, sizeof(candidate.event), &copied);
             if (status != KERNEL_UACCESS_STATUS_OK || copied != sizeof(candidate.event)) {
                 if (status != KERNEL_UACCESS_STATUS_OK && status != KERNEL_UACCESS_STATUS_FAULT) __builtin_trap();
-                if (!delivered) delivered = -KERNEL_EFAULT;
+                if (out.remaining == maximum) error = -KERNEL_EFAULT;
                 break;
             }
-            delivered++;
+            out.remaining--;
+            out.address += sizeof(candidate.event);
             copied_event = 1;
         }
         /* 只有完整用户复制提交ET/ONESHOT；旧控制代次不能覆盖MOD。 */
         epoll_candidate_finish(request, &candidate, copied_event, 0);
     }
     epoll_scan_finish(request);
-    return delivered;
+    return error ? error : (int64_t)(maximum - out.remaining);
 }
 
 static enum kernel_files_status epoll_pwait_deadline(

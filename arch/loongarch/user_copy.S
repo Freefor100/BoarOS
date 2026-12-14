@@ -577,6 +577,20 @@ la_copy_string_from_user:
     recover .Lstring_read, .Lstring_fault
     .size la_copy_string_from_user, .-la_copy_string_from_user
 
+    .section .text.la_try_load_user_byte,"ax",@progbits
+    .balign 4
+    .globl la_try_load_user_byte
+    .type la_try_load_user_byte,@function
+la_try_load_user_byte:
+.Lbyte_load:
+    ld.bu $a0, $a0, 0
+    jr $ra
+.Lbyte_fault:
+    addi.d $a0, $zero, -1
+    jr $ra
+    .size la_try_load_user_byte, .-la_try_load_user_byte
+    recover .Lbyte_load, .Lbyte_fault
+
     /* A futex word is one aligned load. Never expose a partial value
      * to the waiter if translation or read permission fails. */
     .section .text.la_try_load_user_u32,"ax",@progbits

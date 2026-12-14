@@ -24,6 +24,18 @@ static unsigned done[4];
 static unsigned park_before[4];
 static unsigned hold_fence, fence_entered, fence_release;
 static unsigned retirement_observe, retirement_fences, retirement_guards;
+static unsigned range_observe, range_allocations, range_fences, range_fail;
+static uint64_t range_first_page;
+enum kernel_heap_status __real_kernel_heap_allocate_nosleep(struct kernel_heap *,size_t,void **);
+enum kernel_heap_status __wrap_kernel_heap_allocate_nosleep(struct kernel_heap *h,size_t size,void **out)
+{
+    if (range_observe && h == &heap) {
+        assert(!kernel_cpu_current()->raw_locks);
+        range_allocations++;
+        if (range_fail) return KERNEL_HEAP_STATUS_EMPTY;
+    }
+    return __real_kernel_heap_allocate_nosleep(h,size,out);
+}
 enum { RETIREMENT_TEST_PAGES = 3 };
 static struct kernel_mm child;
 static uint64_t child_context;
@@ -116,6 +128,10 @@ void mm_test_fence(uint64_t v, int instructions)
 {
     (void)v;
     assert(!kernel_cpu_current()->raw_locks); __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (range_observe && !instructions && !range_fences++) {
+        void *page;
+        assert(!physical_page_resolve(&allocator,range_first_page,&page));
+    }
     if (!instructions && batch_test_start && kernel_cpu_current()->hardware_id == 2)
         batch_test_local++;
     if (!instructions && kernel_cpu_current()->hardware_id == 1 &&
@@ -210,6 +226,30 @@ static void *unmap(void *unused)
     assert(!kernel_mm_munmap(&mm[1], address, RETIREMENT_TEST_PAGES * BOAROS_PAGE_SIZE));
     __atomic_store_n(&done[1], 1, __ATOMIC_RELEASE);
     return 0;
+}
+static unsigned range_retirement(unsigned populated, int fail)
+{
+    const uint64_t bytes = 192 * BOAROS_PAGE_SIZE;
+    uint64_t start;
+    assert(!kernel_mm_mmap_anonymous(&mm[0],0x2400000,bytes,KERNEL_MM_READ | KERNEL_MM_WRITE,
+        KERNEL_MM_MAP_FIXED,&start));
+    for (unsigned i=0; i<populated; ++i)
+        assert(!kernel_mm_resolve_user_fault(&mm[0],start+i*BOAROS_PAGE_SIZE,KERNEL_MM_WRITE));
+    struct kernel_mm_mapping mapping;
+    assert(!kernel_mm_lookup(&mm[0],start,&mapping));
+    range_first_page=mapping.physical_address;
+    range_fail=fail;
+    range_allocations=range_fences=0;
+    range_observe=1;
+    assert(!kernel_mm_munmap(&mm[0],start,bytes));
+    range_observe=0;
+    assert(range_fences && range_allocations==(populated>1));
+    struct kernel_mm_concurrency_state state;
+    kernel_mm_get_concurrency_state(&mm[0],&state);
+    assert(!state.pending_retirement);
+    for (unsigned i=0; i<populated; ++i)
+        assert(kernel_mm_lookup(&mm[0],start+i*BOAROS_PAGE_SIZE,&mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
+    return range_fences;
 }
 static void retirement(void)
 {
@@ -859,6 +899,10 @@ int main(void)
     fork_cow_with_long_pin();
     anonymous_zero_aliases();
     shared_anonymous_read_window();
+    range_retirement(1,0);
+    unsigned compact=range_retirement(192,0);
+    unsigned fallback=range_retirement(192,1);
+    assert(compact < fallback);
     retirement();
 #else
     assert(!kernel_mm_munmap(&mm[0], address, BOAROS_PAGE_SIZE));
