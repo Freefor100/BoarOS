@@ -107,6 +107,17 @@ static void page_work_end(struct page_work *work)
     struct page_work name __attribute__((cleanup(page_work_end))) = {0}; \
     page_work_begin(&name, (allocator))
 
+/* Borrowing a COW source and returning both base-page references never
+ * schedule or call into the compound-page recycler. On UP the IRQ mask
+ * excludes all other allocator users for these bounded operations. */
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_COST_DIAGNOSTICS && !BOAROS_LOCK_DEBUG
+#define PAGE_REFERENCE_SCOPE(name, allocator) \
+    KERNEL_IRQ_SCOPE(name##_irq); \
+    struct page_work name = {0}
+#else
+#define PAGE_REFERENCE_SCOPE(name, allocator) PAGE_METADATA_SCOPE(name, allocator)
+#endif
+
 static void page_checked(struct page_work *work)
 {
 #if BOAROS_COST_DIAGNOSTICS
@@ -1705,6 +1716,16 @@ int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 #endif
     if (!address || !allocator_initialized(a) || !physical_page_allocator_is_finalized(a)) __builtin_trap();
     kernel_assert_can_block();
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_COST_DIAGNOSTICS && !BOAROS_LOCK_DEBUG
+    /* The spare is already allocated. Only the stack index changes. */
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (a->base_spare_count) {
+            *address = a->base_spares[--a->base_spare_count];
+            return 1;
+        }
+    }
+#endif
     struct physical_page_reclaim_hooks hooks = {0};
     uint64_t available = 0;
     int supplied = 0;
@@ -2332,8 +2353,8 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             physical_page_release_bootstrap(a, addresses[i]);
         return;
     }
-    PAGE_METADATA_SCOPE(work, a);
     if (count == 2 && addresses[0] == addresses[1]) {
+        PAGE_REFERENCE_SCOPE(work, a);
         uint32_t page;
         if (page_lookup_work(a, addresses[0], NULL, &page, &work)) {
             struct physical_page_metadata *metadata = &a->metadata[page];
@@ -2348,6 +2369,7 @@ void physical_page_release_batch(struct physical_page_allocator *a,
         physical_page_release_buddy(a, addresses[0], 0U, 2, &work);
         return;
     }
+    PAGE_METADATA_SCOPE(work, a);
     const struct physical_page_root *root = NULL;
     uint64_t length = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -2428,7 +2450,7 @@ static void acquire_order_locked(struct physical_page_allocator *a,uint64_t addr
 uint32_t physical_page_cow_borrow_order(struct physical_page_allocator *a,
     uint64_t address, uint32_t order)
 {
-    PAGE_METADATA_SCOPE(work,a);
+    PAGE_REFERENCE_SCOPE(work,a);
     uint32_t page;
     uint32_t *references=page_references_locked(a,address,&page,&work);
     if (a->metadata[page].order != order) __builtin_trap();

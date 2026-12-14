@@ -45,8 +45,13 @@ static void cow_borrow_case(void)
     page_acquires=0;count_operations=1;
     references=physical_page_cow_borrow(&allocator,page);
     count_operations=0;
-    printf("COW snapshot and borrow: allocator protections=%u\n",page_acquires);fflush(stdout);
-    assert(references==2 && page_acquires==1);
+    printf("COW snapshot and borrow: raw lock acquisitions=%u\n",page_acquires);
+    assert(references==2);
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    assert(!page_acquires);
+#else
+    assert(page_acquires==1);
+#endif
     assert(!physical_page_reference_count(&allocator,page,&references) && references==3);
     assert(!physical_page_release(&allocator,page) && !physical_page_release(&allocator,page) && !physical_page_release(&allocator,page));
     assert(!physical_page_allocate(&allocator,&page));
@@ -198,6 +203,23 @@ static unsigned reference_case(unsigned at)
     assert(physical_page_available(&allocator) == initial_free);
     return count;
 }
+static unsigned cow_reference_case(unsigned at)
+{
+    setup();
+    assert(!physical_page_allocate(&allocator,&shared_page));
+    assert(!physical_page_acquire(&allocator,shared_page));
+    uint64_t pair[2]={shared_page,shared_page};
+    start(at,acquire_page);
+    uint32_t before=physical_page_cow_borrow(&allocator,shared_page);
+    assert(before==2 || before==3);
+    physical_page_release_batch(&allocator,pair,2);
+    unsigned count=finish();
+    uint32_t refs;
+    assert(!physical_page_reference_count(&allocator,shared_page,&refs) && refs==2);
+    physical_page_release_batch(&allocator,pair,2);
+    assert(physical_page_available(&allocator)==initial_free);
+    return count;
+}
 static unsigned heap_case(unsigned at, unsigned release, unsigned fresh)
 {
     setup();
@@ -313,6 +335,9 @@ int main(void)
     n = reference_case(0);
     for (unsigned i = 1; i <= n; i++) reference_case(i);
     printf("page references: %u timer boundaries\n", n);
+    n = cow_reference_case(0);
+    for (unsigned i = 1; i <= n; i++) cow_reference_case(i);
+    printf("COW references: %u timer boundaries\n", n);
     for (unsigned release = 0; release < 2; release++) {
         n = heap_case(0, release, 0);
         for (unsigned i = 1; i <= n; i++) heap_case(i, release, 0);

@@ -1468,11 +1468,12 @@ enum arch_mmu_status aarch64_user_cow_replace_fault(struct arch_mmu_user_space *
     status = cow_slot_status(slot, cookie);
     if (status) return status;
     bool completed;
-    if (BOAROS_MAX_CPUS > 1 && synchronized &&
+    if (synchronized && !aarch64_mte_storage_active() &&
         (cookie & PTE_VALID) && !leaf_tagged(cookie) &&
         (permissions & ~ARCH_MMU_USER) == (ARCH_MMU_READ | ARCH_MMU_WRITE)) {
-        /* The metadata guard pins the CPU and the base-page slot. Complete
-         * the break before sampling residency. A new CPU publishes its use
+        /* The metadata guard pins the CPU and the base-page slot. On UP
+         * the local invalidation suffices even for an inactive root. On
+         * SMP break before sampling residency. A new CPU publishes its use
          * before switching TTBR0, so either we see its mark and broadcast
          * or its first walk can no longer observe the old descriptor. */
         uint64_t tag = (uint64_t)space->asid << AARCH64_ASID_SHIFT;
