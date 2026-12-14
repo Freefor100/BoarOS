@@ -557,11 +557,23 @@ enum kernel_files_status kernel_files_syncfs(struct kernel_files *files,
         *linux_result = kernel_vfs_sync_mount(description->file.mount,
                                                &description->observed_mount_error);
     else {
-        /* 匿名pipe/socket/epoll及无路径console没有持久化后端。 */
-        enum kernel_open_file_kind kind = kernel_open_file_kind(description);
-        *linux_result = kind == KERNEL_OPEN_FILE_KIND_PIPE || kind == KERNEL_OPEN_FILE_KIND_SOCKET ||
-                        kind == KERNEL_OPEN_FILE_KIND_EPOLL || kind == KERNEL_OPEN_FILE_KIND_CONSOLE
-                            ? 0 : -KERNEL_ENOTSUP;
+        /* These pseudo-files have no filesystem writeback to wait for. */
+        switch (kernel_open_file_kind(description)) {
+        case KERNEL_OPEN_FILE_KIND_PIPE:
+        case KERNEL_OPEN_FILE_KIND_SOCKET:
+        case KERNEL_OPEN_FILE_KIND_EPOLL:
+        case KERNEL_OPEN_FILE_KIND_CONSOLE:
+        case KERNEL_OPEN_FILE_KIND_EVENTFD:
+        case KERNEL_OPEN_FILE_KIND_TIMERFD:
+        case KERNEL_OPEN_FILE_KIND_SIGNALFD:
+        case KERNEL_OPEN_FILE_KIND_PIDFD:
+        case KERNEL_OPEN_FILE_KIND_INOTIFY:
+            *linux_result = 0;
+            break;
+        default:
+            *linux_result = -KERNEL_ENOTSUP;
+            break;
+        }
     }
     return kernel_files_release_io(files, &description, KERNEL_FILES_STATUS_OK);
 }

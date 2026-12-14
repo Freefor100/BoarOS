@@ -1,5 +1,27 @@
 #include "abi.h"
 
+void abi_sync_anonymous_cases(void)
+{
+    unsigned long signal_mask = 1UL << (10 - 1); /* SIGUSR1, not delivered. */
+    const struct {
+        const char *name;
+        long fd;
+    } anonymous[] = {
+        {"sync.filesystem-eventfd", SC2(19, 0, 0)},
+        {"sync.filesystem-timerfd", SC2(85, 1, 0)},
+        {"sync.filesystem-signalfd", SC4(74, -1, &signal_mask, sizeof(signal_mask), 0)},
+        {"sync.filesystem-pidfd", SC2(434, SC0(172), 0)},
+        {"sync.filesystem-inotify", SC1(26, 0)},
+    };
+    for (usize n = 0; n < sizeof(anonymous) / sizeof(anonymous[0]); n++) {
+        long fd = anonymous[n].fd;
+        abi_require(fd >= 0);
+        abi_record(anonymous[n].name, SC1(267, fd), -1, -1, 0, 0, 0);
+        abi_require(SC1(82, fd) == -22 && SC1(83, fd) == -22);
+        abi_require(SC1(57, fd) == 0 && SC1(267, fd) == -9);
+    }
+}
+
 void abi_sync_cases(void)
 {
     char data[8] = {0};
@@ -16,6 +38,7 @@ void abi_sync_cases(void)
     long path = abi_open("/sync-probe", 010000000);
     abi_require(path >= 0);
     abi_record("sync.filesystem-path", SC1(267, path), -1, -1, 0, 0, 0);
+    abi_require(SC1(82, path) == -9 && SC1(83, path) == -9);
     abi_require(SC1(57, path) == 0);
     abi_record("sync.global", SC0(81), -1, -1, 0, 0, 0);
     long other = abi_open("/sync-probe", 0);
@@ -49,6 +72,7 @@ void abi_sync_cases(void)
     abi_require(fd >= 0);
     abi_record("sync.filesystem-epoll", SC1(267, fd), -1, -1, 0, 0, 0);
     abi_require(SC1(57, fd) == 0);
+    abi_sync_anonymous_cases();
     abi_require(SC3(34, -100, "/sync-tmp", 0700) == 0);
     abi_require(SC5(40, "tmpfs", "/sync-tmp", "tmpfs", 0, 0) == 0);
     fd = abi_open("/sync-tmp/file", 0102);
