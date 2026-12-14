@@ -257,7 +257,7 @@ static void remove_mark(struct inotify_mark *mark,struct inotify_mark **retired,
     descriptor_remove(mark);
     if (!--mark->instance->notify_marks) {
         __atomic_store_n(&mark->instance->notify_ops,NULL,__ATOMIC_RELEASE);
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
         __atomic_fetch_sub(&kernel_vfs_notify_active_instances,1U,__ATOMIC_RELEASE);
 #endif
     }
@@ -616,7 +616,7 @@ static int watch_install(struct inotify_group *group,struct kernel_vfs_instance 
     descriptor_insert(candidate);
     if (!instance->notify_marks++) {
         __atomic_store_n(&instance->notify_ops,&inotify_ops,__ATOMIC_RELEASE);
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
         __atomic_fetch_add(&kernel_vfs_notify_active_instances,1U,__ATOMIC_RELEASE);
 #endif
     }

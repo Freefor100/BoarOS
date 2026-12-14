@@ -369,10 +369,12 @@ static inline __attribute__((always_inline)) struct kernel_page_cache_entry *ind
     (void)cache;
     struct kernel_page_cache_entry *entry = node->cache_read_hint;
     if (!entry || entry->page_index != index) {
-        /* The index lock also protects the cached successor. A hole
-         * between consecutive requests is a miss, not the next page. */
-        if (entry && entry->page_index + 1U == index) {
-            entry = RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry);
+        /* The index lock protects both neighbours. A gap in either
+         * direction still means the requested page is absent. */
+        if (entry && (entry->page_index + 1U == index || index + 1U == entry->page_index)) {
+            entry = entry->page_index < index ?
+                RB_NEXT(kernel_page_cache_tree, &node->cache_pages, entry) :
+                RB_PREV(kernel_page_cache_tree, &node->cache_pages, entry);
             if (entry && entry->page_index != index) entry = NULL;
         } else entry = index_find(node, index);
         node->cache_read_hint = entry;
@@ -2583,11 +2585,7 @@ static enum kernel_page_cache_status finish_read_page(
  * resize关闭在cache保护内建立；整inode截断另外由既有mapping关闭代次表达。 */
 static inline int read_cache_open(struct kernel_vfs_node *node)
 {
-#if BOAROS_MAX_CPUS == 1
-    if (__builtin_expect(node->mapping_state == NULL, 1)) return 1;
-#endif
-    uint64_t epoch;
-    return !kernel_file_mapping_epoch(node,&epoch);
+    return !(kernel_file_mapping_snapshot(node) & FILE_MAPPING_CLOSED);
 }
 static inline int read_entry_ready(struct kernel_page_cache_entry *entry)
 {
@@ -6578,19 +6576,18 @@ size_t kernel_page_cache_try_write_resident(struct kernel_page_cache *cache,
 }
 
 #if defined(__loongarch__)
-static bool copy_hot_append(struct kernel_page_cache *cache, struct kernel_vfs_node *node,
+static size_t copy_hot_append_locked(struct kernel_page_cache *cache, struct kernel_vfs_node *node,
     uint64_t offset, struct kernel_vfs_write_source *source, size_t count,
     struct file_write_reservation *ticket, bool last)
 {
-    KERNEL_LOCK_SCOPE(io);
-    kernel_vfs_node_lock(node, &io, 1);
     /* The caller has already reserved these bytes. A resident destination
      * and a ready user page only need the bounded copy and publication. */
-    if (!try_cached_user_write(cache,node,offset,source,count,NULL,true)) return false;
-    kernel_vfs_node_written(node, offset + count);
-    if (last && ticket->owner && node->instance->ops->finish_full_reservation)
+    size_t copied = try_cached_user_write(cache,node,offset,source,count,NULL,true);
+    if (!copied) return 0;
+    kernel_vfs_node_written(node, offset + copied);
+    if (copied == count && last && ticket->owner && node->instance->ops->finish_full_reservation)
         node->instance->ops->finish_full_reservation(ticket);
-    return true;
+    return copied;
 }
 #endif
 #endif
@@ -6654,9 +6651,20 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
                 .overwrite_mapped=source->overwrite_mapped,.reservation=ticket};
             ticket->space_pressure=0;
             if (reuse_admission) {
-                /* Release the writer before allocation or a user fault
-                 * can reenter the inode. */
                 prepare_space_locked(reservation);
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+                /* VFS passes a held writer for aligned appends. Keep it
+                 * through a bounded no-fault copy into an existing page.
+                 * A short copy leaves the unconsumed reservation live. */
+                if ((offset & BOAROS_PAGE_MASK) && reservation->ready == 4096U) {
+                    size_t copied = copy_hot_append_locked(cache, node, offset, source,
+                        reservation->ready, ticket, true);
+                    offset += copied;
+                    *written += copied;
+                    reservation->ready -= copied;
+                }
+#endif
+                /* Release before allocation or a user fault can reenter the inode. */
                 kernel_lock_release(admission);
                 space_error=reservation->error;
             } else {
@@ -6664,6 +6672,7 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
             }
             ready=reservation->ready;
             *complete|=reservation->complete;
+            if (*written == size) break;
             if (!ready) {
                 if (space_error!=-KERNEL_ENOSPC || !ticket->space_pressure || retried_space)
                     return space_error;
@@ -6708,13 +6717,19 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
             continue;
         }
 #elif defined(__loongarch__)
-        if (in_page_append && source->mm && source->user.count == 1 && !source->user.index &&
-            copy_hot_append(cache, node, offset, source, count, ticket, count == ready)) {
-            offset += count;
-            *written += count;
-            ready -= count;
-            retried_space = 0;
-            continue;
+        if (in_page_append && !admission && source->mm &&
+            source->user.count == 1 && !source->user.index) {
+            kernel_vfs_node_lock(node, &io, 1);
+            size_t copied = copy_hot_append_locked(cache, node, offset, source, count,
+                ticket, count == ready);
+            kernel_lock_release(&io);
+            if (copied) {
+                offset += copied;
+                *written += copied;
+                ready -= copied;
+                retried_space = 0;
+                continue;
+            }
         }
 #else
         (void)in_page_append;
@@ -6727,7 +6742,9 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
         bool copied_direct;
         size_t skew = 0;
 #if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
-        bool small_append = count <= 1024U && !start && offset == old_size &&
+        bool small_append = (count <= 1024U ||
+            (BOAROS_USER_SMP && BOAROS_PAGE_SIZE > 4096U && count == 4096U)) &&
+            !start && offset == old_size &&
             !source->direct && source->mm && source->user.count == 1 && !source->user.index;
 #endif
 PrepareTarget:

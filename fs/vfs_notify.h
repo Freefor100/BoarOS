@@ -28,7 +28,7 @@ struct kernel_vfs_notify_ops {
 
 void kernel_vfs_notify_create(struct kernel_vfs_path *, const char *);
 void kernel_vfs_notify_file(const struct kernel_vfs_file *, uint32_t);
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 extern uint32_t kernel_vfs_notify_active_instances;
 void kernel_vfs_notify_file_slow(const struct kernel_vfs_file *, uint32_t);
 static inline __attribute__((always_inline)) void kernel_vfs_notify_file_fast(

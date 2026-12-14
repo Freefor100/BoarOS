@@ -203,7 +203,7 @@ static inline int kernel_files_has_cleanup_ordered(const struct kernel_files *fi
 static inline int kernel_files_has_cleanup(const struct kernel_files *files)
 { return kernel_files_has_cleanup_ordered(files, __ATOMIC_ACQUIRE); }
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 static inline int kernel_files_is_live(const struct kernel_files *files)
 {
     if (__builtin_expect(!files, 0)) return 0;

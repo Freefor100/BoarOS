@@ -1498,7 +1498,7 @@ void kernel_vfs_notify_close(const struct kernel_vfs_file *file,uint32_t mask,
     }
 }
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 uint32_t kernel_vfs_notify_active_instances;
 
 void kernel_vfs_notify_file_slow(const struct kernel_vfs_file *file,uint32_t mask)
@@ -6169,9 +6169,13 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
     size_t requested = size;
 #if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
     const struct kernel_vfs_backend *backend = node->instance->ops;
+    /* A filesystem block can start inside a larger cache page. It still
+     * needs a reservation, but the inode writer already covers admission. */
+    bool block_append = BOAROS_USER_SMP && BOAROS_PAGE_SIZE > 4096U &&
+        size == 4096U && !(offset & (4096U - 1U));
     if (source->mm && source->user.count == 1 && !source->user.index && !source->direct &&
-        (size <= 1024U || size == BOAROS_PAGE_SIZE) && offset == node->size &&
-        !(offset & BOAROS_PAGE_MASK) &&
+        offset == node->size && (block_append ||
+            ((size <= 1024U || size == BOAROS_PAGE_SIZE) && !(offset & BOAROS_PAGE_MASK))) &&
         !node->memory && backend->reserve_write &&
         backend->file_operation_execution == KERNEL_VFS_EXECUTION_CALLER) {
         result = kernel_page_cache_write_source(node->instance->page_cache, file, offset,
