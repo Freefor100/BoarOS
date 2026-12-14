@@ -3146,6 +3146,43 @@ static inline bool mm_map_owned_fast(const struct physical_page_allocator *alloc
     return physical_page_map_owned(allocator, physical, pointer) == PHYSICAL_PAGE_STATUS_OK;
 }
 
+static inline int readable_base_page(struct kernel_mm_record *record,
+    uint64_t address, uint64_t *physical)
+{
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+    return riscv_sv39_user_accessible_pages(&record->space, address & ~BOAROS_PAGE_MASK,
+                                            1, KERNEL_MM_READ, physical);
+#elif defined(__riscv)
+    return riscv_sv39_user_accessible_page(&record->space, address, KERNEL_MM_READ, physical);
+#elif defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
+    return arch_mmu_user_base_page(&record->space, address, KERNEL_MM_READ, physical);
+#else
+    struct kernel_mm_mapping mapping;
+    if (lookup_user_mapping(record, address, KERNEL_MM_READ, &mapping) || mapping.order) return 0;
+    *physical = mapping.physical_address & ~BOAROS_PAGE_MASK;
+    return 1;
+#endif
+}
+
+/* Acquire the pipe's own reference while the PTE is stable. There is no
+ * subsequent access through the user mapping to register or drain. */
+void *kernel_mm_retain_ready_read_page(const struct kernel_mm *mm, uint64_t address)
+{
+    struct kernel_mm_record *record;
+    if (mm->state != KERNEL_MM_LIVE || resolve_record(mm, &record)) return NULL;
+    KERNEL_RAW_READ_SCOPE(guard, &record->metadata);
+    uint64_t physical;
+    void *page;
+    if (pin_admission_closed(record) == 1 ||
+        !readable_base_page(record, kernel_user_access_address(address), &physical) ||
+        (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) ||
+        !mm_map_owned_fast(mm->allocator, physical, &page)) return NULL;
+    if (physical_page_acquire(mm->allocator, physical)) __builtin_trap();
+    COST_ADD(USER_RESOLUTIONS, 1);
+    COST_IO_ADD(4, 1);
+    return page;
+}
+
 static inline __attribute__((always_inline)) unsigned try_pin_user_batch(const struct kernel_mm *mm, uint64_t first,
     unsigned count, struct kernel_mm_user_pin *pins, uint32_t access)
 {
@@ -10379,23 +10416,6 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
     return 0;
 }
 
-#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
-static inline int futex_resident_base_page(struct kernel_mm_record *record,
-    uint64_t address, uint64_t *physical)
-{
-#if defined(__riscv)
-    return riscv_sv39_user_accessible_page(&record->space, address, KERNEL_MM_READ, physical);
-#elif defined(__loongarch__) || defined(BOAROS_ARCH_AARCH64)
-    return arch_mmu_user_base_page(&record->space, address, KERNEL_MM_READ, physical);
-#else
-    (void)record;
-    (void)address;
-    (void)physical;
-    return 0;
-#endif
-}
-#endif
-
 enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t address,
     uint32_t *value)
 {
@@ -10433,7 +10453,7 @@ enum kernel_mm_status kernel_mm_try_futex_read(struct kernel_mm *mm, uint64_t ad
 #elif defined(__loongarch__) && BOAROS_MAX_CPUS == 1
         uint64_t physical;
         void *page;
-        if (futex_resident_base_page(record, address, &physical) &&
+        if (readable_base_page(record, address, &physical) &&
             mm_map_owned_fast(mm->allocator, physical, &page)) {
             *value = __atomic_load_n((const uint32_t *)((const unsigned char *)page +
                 (address & BOAROS_PAGE_MASK)), __ATOMIC_ACQUIRE);
@@ -10589,7 +10609,7 @@ enum kernel_mm_status kernel_mm_try_resident_shared_futex(struct kernel_mm *mm,
     if (!record->vmas || kernel_vma_set_lookup(record->vmas, address, &vma))
         return KERNEL_MM_STATUS_NOT_MAPPED;
     if (vma.kind == KERNEL_VMA_KIND_OBJECT_SHARED) return KERNEL_MM_STATUS_ACCESS;
-    if (!futex_resident_base_page(record, address, &physical)) return KERNEL_MM_STATUS_CONFLICT;
+    if (!readable_base_page(record, address, &physical)) return KERNEL_MM_STATUS_CONFLICT;
     if (value) {
         void *page;
         if ((record->has_secret_mappings && kernel_secretmem_page_protected(physical)) ||

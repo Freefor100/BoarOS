@@ -623,6 +623,7 @@ int ext4_file_complete_write(ext4_file *file);
 /* Adapter owns the live inode I/O writer and supplies a zeroed first record. */
 int ext4_file_reserve_write(ext4_file *, uint64_t, size_t, size_t *, struct file_write_reservation *);
 bool ext4_file_overwrite_mapped(const ext4_file *, uint64_t offset, size_t length);
+int ext4_file_range_unchanged(const ext4_file *file, uint64_t offset, uint64_t length, bool *unchanged);
 /* Query a checked range while holding the inode I/O writer. */
 bool ext4_file_extend_reserved(const ext4_file *, uint64_t offset, size_t length);
 #if BOAROS_MAX_CPUS == 1

@@ -293,10 +293,9 @@ const char *ext4_get_xattr_name_prefix(uint8_t name_index,
 	int i;
 
 	for (i = 0; prefix_tbl[i].prefix; i++) {
-		size_t prefix_len = strlen(prefix_tbl[i].prefix);
 		if (prefix_tbl[i].name_index == name_index) {
 			if (ret_prefix_len)
-				*ret_prefix_len = prefix_len;
+				*ret_prefix_len = strlen(prefix_tbl[i].prefix);
 
 			return prefix_tbl[i].prefix;
 		}
@@ -891,142 +890,50 @@ static int ext4_xattr_try_free_block(struct ext4_inode_ref *inode_ref)
 	return EOK;
 }
 
-/**
- * @brief Put a list of EA entries into a caller-provided buffer
- * 	  In order to make sure that @list buffer can fit in the data,
- * 	  the routine should be called twice.
- *
- * @param inode_ref Inode reference
- * @param list A caller-provided buffer to hold a list of EA entries.
- * 	       If list == NULL, list_len will contain the size of
- * 	       the buffer required to hold these entries
- * @param list_len The length of the data written to @list
- * @return Error code
- */
-int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
-		    struct ext4_xattr_list_entry *list, size_t *list_len)
+/* Format the visible names while their validated storage is borrowed.
+ * A short buffer must not hide a corrupt external block. */
+static void list_names(struct ext4_xattr_entry *entry, char *output, size_t capacity,
+                       size_t *size, bool trusted)
 {
-	int ret = EOK;
-	size_t buf_len = 0;
-	struct ext4_fs *fs = inode_ref->fs;
-	struct ext4_xattr_ibody_header *iheader;
-	struct ext4_block block;
-	bool block_loaded = false;
-	ext4_fsblk_t xattr_block = 0;
-	struct ext4_xattr_entry *entry;
-	struct ext4_xattr_list_entry *list_prev = NULL;
-	xattr_block = ext4_inode_get_file_acl(inode_ref->inode, &fs->sb);
+    for (; !EXT4_XATTR_IS_LAST_ENTRY(entry); entry = EXT4_XATTR_NEXT(entry)) {
+        uint8_t index = entry->e_name_index;
+        if (index != EXT4_XATTR_INDEX_USER && index != EXT4_XATTR_INDEX_SECURITY &&
+            index != EXT4_XATTR_INDEX_POSIX_ACL_ACCESS && index != EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT &&
+            !(trusted && index == EXT4_XATTR_INDEX_TRUSTED)) continue;
+        size_t prefix_size;
+        const char *prefix = ext4_get_xattr_name_prefix(index, &prefix_size);
+        size_t end = *size + prefix_size + entry->e_name_len + 1;
+        if (end <= capacity) {
+            memcpy(output + *size, prefix, prefix_size);
+            memcpy(output + *size + prefix_size, EXT4_XATTR_NAME(entry), entry->e_name_len);
+            output[end - 1] = 0;
+        }
+        *size = end;
+    }
+}
 
-	/*
-	 * If there is extra inode space and the xattr buffer in the
-	 * inode is valid.
-	 */
-    ret=ext4_xattr_ibody(inode_ref,&iheader);
-    if (ret) goto out;
-	if (iheader) {
-		entry = EXT4_XATTR_IFIRST(iheader);
+int ext4_xattr_list_names(struct ext4_inode_ref *ref, char *output, size_t capacity,
+                          size_t *size, bool trusted)
+{
+    struct ext4_fs *fs = ref->fs;
+    struct ext4_xattr_ibody_header *header;
+    *size = 0;
+    int result = ext4_xattr_ibody(ref, &header);
+    if (result) return result;
+    if (header) list_names(EXT4_XATTR_IFIRST(header), output, capacity, size, trusted);
 
-		/*
-		 * The format of the list should be like this:
-		 *
-		 * name_len indicates the length in bytes of the name
-		 * of the EA entry. The string is null-terminated.
-		 *
-		 * list->name => (char *)(list + 1);
-		 * list->next => (void *)((char *)(list + 1) + name_len + 1);
-		 */
-		for (; !EXT4_XATTR_IS_LAST_ENTRY(entry);
-		     entry = EXT4_XATTR_NEXT(entry)) {
-            size_t name_len=entry->e_name_len;
-            size_t align=_Alignof(struct ext4_xattr_list_entry);
-            size_t stride=(sizeof(struct ext4_xattr_list_entry)+name_len+1+align-1) & ~(align-1);
-			if (list) {
-				list->name_index = entry->e_name_index;
-				list->name_len = name_len;
-				list->name = (char *)(list + 1);
-				memcpy(list->name, EXT4_XATTR_NAME(entry),
-				       list->name_len);
-
-				if (list_prev)
-					list_prev->next = list;
-
-				list_prev = list;
-				list = (struct ext4_xattr_list_entry *)((char *)list+stride);
-			}
-
-			/*
-			 * Size calculation by pointer arithmetics.
-			 */
-			buf_len += stride;
-		}
-	}
-
-	/*
-	 * If there is a xattr block used by the inode
-	 */
-	if (xattr_block) {
-		ret = ext4_block_get(fs->bdev, &block, xattr_block);
-		if (ret != EOK)
-			goto out;
-
-		block_loaded = true;
-
-		/*
-		 * As we don't allow the content in the block being invalid,
-		 * bail out.
-		 */
-		if (!ext4_xattr_is_block_valid(inode_ref, &block)) {
-			ret = EIO;
-			goto out;
-		}
-
-		entry = EXT4_XATTR_BFIRST(&block);
-
-		/*
-		 * The format of the list should be like this:
-		 *
-		 * name_len indicates the length in bytes of the name
-		 * of the EA entry. The string is null-terminated.
-		 *
-		 * list->name => (char *)(list + 1);
-		 * list->next => (void *)((char *)(list + 1) + name_len + 1);
-		 *
-		 * Same as above actually.
-		 */
-		for (; !EXT4_XATTR_IS_LAST_ENTRY(entry);
-		     entry = EXT4_XATTR_NEXT(entry)) {
-            size_t name_len=entry->e_name_len;
-            size_t align=_Alignof(struct ext4_xattr_list_entry);
-            size_t stride=(sizeof(struct ext4_xattr_list_entry)+name_len+1+align-1) & ~(align-1);
-			if (list) {
-				list->name_index = entry->e_name_index;
-				list->name_len = name_len;
-				list->name = (char *)(list + 1);
-				memcpy(list->name, EXT4_XATTR_NAME(entry),
-				       list->name_len);
-
-				if (list_prev)
-					list_prev->next = list;
-
-				list_prev = list;
-				list = (struct ext4_xattr_list_entry *)((char *)list+stride);
-			}
-
-			/*
-			 * Size calculation by pointer arithmetics.
-			 */
-			buf_len += stride;
-		}
-	}
-	if (list_prev)
-		list_prev->next = NULL;
-out:
-	if (ret == EOK && list_len)
-		*list_len = buf_len;
-
-    if (block_loaded) {int release=ext4_block_set(fs->bdev,&block);if (!ret) ret=release;}
-
-	return ret;
+    ext4_fsblk_t external = ext4_inode_get_file_acl(ref->inode, &fs->sb);
+    if (external) {
+        struct ext4_block block;
+        result = ext4_block_get(fs->bdev, &block, external);
+        if (result) return result;
+        bool valid = ext4_xattr_is_block_valid(ref, &block);
+        if (valid) list_names(EXT4_XATTR_BFIRST(&block), output, capacity, size, trusted);
+        result = ext4_block_set(fs->bdev, &block);
+        if (!valid) return EIO;
+        if (result) return result;
+    }
+    return capacity && *size > capacity ? ERANGE : EOK;
 }
 
 /**

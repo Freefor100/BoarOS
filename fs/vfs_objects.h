@@ -296,13 +296,16 @@ struct kernel_vfs_backend {
     /* Called with inode write ownership for a shrink or same-size truncate.
      * The backend may accept the resize with whole retained pages still dirty. */
     bool (*truncate_preserves_dirty_prefix)(struct kernel_vfs_node *node, uint64_t size);
+    /* With the inode writer held, test a plain allocation within EOF, or
+     * a same-size truncate (length zero). Negative results are errors. */
+    int (*range_unchanged)(struct kernel_vfs_node *node, uint64_t offset, uint64_t length);
     bool fallocate_zero_range;
     /* Buffered writeback can store a complete filesystem block without
      * needing bytes from the rest of a larger cache page. */
     bool partial_cache_writes;
-    /* Called with inode write ownership for a page-aligned extension
-     * that starts at or beyond the old logical EOF. */
-    bool (*fallocate_preserves_dirty_prefix)(struct kernel_vfs_node *node);
+    /* Plain allocation may preserve dirty pages outside the interval if
+     * publishing the backing size cannot shorten the visible file. */
+    bool (*fallocate_preserves_outside)(struct kernel_vfs_node *node, bool within_size);
     int (*fallocate)(struct kernel_vfs_node *node, unsigned mode, uint64_t offset,
         uint64_t length, uint64_t *actual, int *changed);
     /* prepare returns a physically backed prefix without publishing EOF.

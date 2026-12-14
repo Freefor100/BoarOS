@@ -49,12 +49,16 @@ static void attributes(struct kernel_vfs_path *root)
         struct ext4_inode_ref ref={.fs=adapter->device.fs,.inode=(void *)damaged};size_t count=0;
         ext4_inode_set_file_acl(ref.inode,&ref.fs->sb,0);
         ext4_inode_set_extra_isize(&ref.fs->sb,ref.inode,1024);
-        assert(ext4_xattr_list(&ref,NULL,&count)==EIO);
+        assert(ext4_xattr_list_names(&ref,NULL,0,&count,false)==EIO);
         ext4_inode_set_extra_isize(&ref.fs->sb,ref.inode,32);
         *(uint32_t *)(damaged+128+32)=0xdeadbeef;
-        assert(ext4_xattr_list(&ref,NULL,&count)==EIO);
+        assert(ext4_xattr_list_names(&ref,NULL,0,&count,false)==EIO);
         assert(!kernel_vfs_file_xattr(&file,KERNEL_XATTR_SET,"user.external",large,sizeof(large),0));
         assert(!ext4_fraw_inode_fill(lwext4_node_file(file.private_data),&original));
+        assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_LIST,NULL,NULL,0,0)==32);
+        assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_LIST,NULL,output,31,0)==-KERNEL_ERANGE);
+        assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_LIST,NULL,output,32,0)==32);
+        assert(!memcmp(output+18,"user.external",14));
         uint64_t lba=ext4_inode_get_file_acl(&original,&adapter->device.fs->sb);assert(lba);
         struct ext4_block block;assert(!ext4_block_get(adapter->device.fs->bdev,&block,lba));
         /* No other actors are active: corrupt this borrowed read view only
@@ -62,7 +66,7 @@ static void attributes(struct kernel_vfs_path *root)
         unsigned char *checksum_byte=block.data+16; /* ext4 EA h_checksum on disk. */
         unsigned char checksum=*checksum_byte;*checksum_byte^=1;
         memcpy(damaged,&original,sizeof(original));
-        assert(ext4_xattr_list(&ref,NULL,&count)==EIO);
+        assert(ext4_xattr_list_names(&ref,NULL,0,&count,false)==EIO);
         assert(ext4_xattr_get(&ref,1,"external",8,output,sizeof(output),&count)==EIO);
         *checksum_byte=checksum;assert(!ext4_block_set(adapter->device.fs->bdev,&block));
         assert(!kernel_vfs_file_xattr(&file,KERNEL_XATTR_REMOVE,"user.external",NULL,0,0));

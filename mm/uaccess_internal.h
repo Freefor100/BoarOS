@@ -35,6 +35,10 @@ static inline void *kernel_mm_ready_cache_address(const struct kernel_mm *mm, ui
 }
 #endif
 
+/* Success transfers one base-page reference. Other mappings use the
+ * ordinary fault and pin path, including its compound-page ownership. */
+void *kernel_mm_retain_ready_read_page(const struct kernel_mm *, uint64_t address);
+
 int kernel_mm_local_secret_address(struct kernel_mm *,uint64_t address);
 
 #if defined(__loongarch__) || (BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE)

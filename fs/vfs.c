@@ -6661,10 +6661,16 @@ static int fallocate_borrowing(struct kernel_vfs_file *file, unsigned mode,
     if (changes_data && (node->file_seals&KERNEL_SEAL_WRITES)) return -KERNEL_EPERM;
     if (!punch && (node->file_seals&KERNEL_SEAL_GROW) && end>old_size) return -KERNEL_EPERM;
     struct kernel_page_cache *cache = node->instance->page_cache;
-    bool preserve_prefix = cache && !mode && offset>=old_size &&
-        !((old_size|offset)&BOAROS_PAGE_MASK) &&
-        node->instance->ops->fallocate_preserves_dirty_prefix &&
-        node->instance->ops->fallocate_preserves_dirty_prefix(node);
+    if (cache && !changes_data && end <= old_size && node->instance->ops->range_unchanged &&
+        !kernel_vfs_error_sequence(file)) {
+        int stable = node->instance->ops->range_unchanged(node, offset, length);
+        if (stable) return stable < 0 ? stable : 0; /* file_modified already updated times. */
+    }
+    bool within_size = end <= old_size;
+    bool bounded = cache && !mode && (within_size ||
+        (offset >= old_size && !((old_size | offset) & BOAROS_PAGE_MASK))) &&
+        node->instance->ops->fallocate_preserves_outside &&
+        node->instance->ops->fallocate_preserves_outside(node, within_size);
     int result = kernel_file_mapping_prepare(node);
     if (result) return result;
     kernel_file_mapping_close(node);
@@ -6676,11 +6682,12 @@ static int fallocate_borrowing(struct kernel_vfs_file *file, unsigned mode,
         last = end & ~(ARCH_MMU_HUGE_SIZE - 1U);
     }
     if (changes_data && first<last) kernel_file_mapping_invalidate_range(node,first,last);
-    /* Buffered EOF can lead persistent EOF. An eligible extension allocates
-     * beyond both and sets a size at least as large as the cached prefix.
-     * Other operations reconcile the dirty prefix before changing the range. */
-    result = cache && !preserve_prefix ? kernel_page_cache_writeback_range_borrowing(cache,node,0,UINT64_MAX,
-        borrowed ? borrowed : &operation, false) : 0;
+    /* Within a stable EOF only overlapping delayed reservations need to
+     * become real blocks. An aligned extension past EOF has no overlap. */
+    result = cache && (!bounded || within_size) ?
+        kernel_page_cache_writeback_range_borrowing(cache, node,
+            bounded ? first : 0, bounded ? last : UINT64_MAX,
+            borrowed ? borrowed : &operation, false) : 0;
     struct kernel_page_cache_resize resize = {0};
     if (!result && cache && !(mode & KERNEL_VFS_FALLOC_KEEP_SIZE) && end > old_size)
         result = kernel_page_cache_resize_prepare(cache,node,old_size,end,&resize);
@@ -6802,6 +6809,11 @@ static int ftruncate_borrowing(struct kernel_vfs_file *file,
             kernel_assert_service_context();
         struct kernel_page_cache *cache = node->instance->page_cache;
         uint64_t old_size = node->size;
+        if (size == old_size && !(size & BOAROS_PAGE_MASK) &&
+            node->instance->ops->range_unchanged && !kernel_vfs_error_sequence(file)) {
+            int stable = node->instance->ops->range_unchanged(node, size, 0);
+            if (stable) return stable < 0 ? stable : node->instance->ops->write_timestamps(node);
+        }
         uint64_t writeback_start = 0;
         if (size <= old_size && node->instance->ops->truncate_preserves_dirty_prefix &&
             node->instance->ops->truncate_preserves_dirty_prefix(node, size) &&

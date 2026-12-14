@@ -1543,7 +1543,7 @@ enum kernel_syscall_status syscall_handle_socket_operation(
     struct kernel_syscall_result *decoded)
 {
     int op = (int)request->number;
-    int local = (unsigned)op - 204U <= 5U;
+    int local = op == 201 || (unsigned)op - 204U <= 5U;
     KERNEL_SERVICE_SCOPE_IF(service, !local);
     struct kernel_files *files;
     struct kernel_open_file_description *file = NULL;
@@ -1564,6 +1564,13 @@ enum kernel_syscall_status syscall_handle_socket_operation(
         &files, &file, op == 242 ? (uint32_t)request->arguments[3] : 0,
         transfer ? &mm : NULL, &socket, &result);
     if (status) return status;
+    if (!result && op == 201) {
+        /* Local listeners only update endpoint state and credentials.
+         * No user address or message work area is involved. */
+        KERNEL_SERVICE_SCOPE_IF(listen_service, !kernel_socket_is_unix(socket));
+        decoded->value = kernel_socket_listen(socket, (int32_t)request->arguments[1]);
+        return release_socket(&file);
+    }
     if (!result) {
 #if !BOAROS_COST_DIAGNOSTICS
         if (op == 207 && recvfrom_udp_wire(socket,mm,&file,request,(uint32_t)count,&result))

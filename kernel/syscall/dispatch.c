@@ -86,6 +86,7 @@
 #define LINUX_SYSCALL_SET_TID_ADDRESS 96U
 #define LINUX_SYSCALL_UNSHARE 97U
 #define LINUX_SYSCALL_SETNS 268U
+#define LINUX_SYSCALL_FUTEX 98U
 #define LINUX_SYSCALL_SET_ROBUST_LIST 99U
 #define LINUX_SYSCALL_GET_ROBUST_LIST 100U
 #define LINUX_SYSCALL_UNAME 160U
@@ -605,10 +606,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
             KERNEL_SYSCALL_STATUS_OK) {
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         }
-    } else if (request->number == LINUX_SYSCALL_SET_ROBUST_LIST) {
-        if (syscall_handle_set_robust_list(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK)
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 168U || request->number == 274U || request->number == 275U || request->number == 140U || request->number == 141U ||
                (request->number >= 118U && request->number <= 123U) ||
                (request->number >= 125U && request->number <= 127U)) {
@@ -629,10 +626,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 157U) {
         if (syscall_handle_setsid(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK)
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number == LINUX_SYSCALL_GET_ROBUST_LIST) {
-        if (syscall_handle_get_robust_list(caller, request, &decoded) !=
             KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == LINUX_SYSCALL_KILL ||
@@ -920,8 +913,13 @@ enum kernel_syscall_status kernel_syscall_dispatch(
             break;
         }
     }
-    if (request->number == 98U)
-        return dispatch_futex(caller, request, result);
+    if (request->number - LINUX_SYSCALL_FUTEX <= LINUX_SYSCALL_GET_ROBUST_LIST - LINUX_SYSCALL_FUTEX) {
+        if (request->number == LINUX_SYSCALL_FUTEX)
+            return dispatch_futex(caller, request, result);
+        if (request->number == LINUX_SYSCALL_SET_ROBUST_LIST)
+            return syscall_handle_set_robust_list(caller, request, result);
+        return syscall_handle_get_robust_list(caller, request, result);
+    }
     if (request->number == LINUX_SYSCALL_STATX)
         return syscall_handle_statx(caller, request, result);
     if (request->number == LINUX_SYSCALL_NEWFSTATAT)

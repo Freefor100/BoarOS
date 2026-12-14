@@ -855,6 +855,9 @@ int kernel_tty_vhangup(struct kernel_task *caller)
 {
     if (!kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_SYS_TTY_CONFIG))
         return -KERNEL_EPERM;
+    /* A null observation completes the request. A present terminal must
+     * be looked up again under the service CPU's session protection. */
+    if (!kernel_task_controlling_tty(caller)) return 0;
     KERNEL_SERVICE_SCOPE(service);
     uintptr_t irq = arch_interrupt_save();
     struct kernel_tty *tty = kernel_task_controlling_tty(caller);

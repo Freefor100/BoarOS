@@ -47,6 +47,13 @@ static void positions(int fd)
     CHECK(pwritev2(fd,iov,1,1,0)==4 && lseek(fd,0,SEEK_CUR)==1);
     CHECK(preadv2(fd,&out,1,1,0)==4 && !memcmp(bytes,"abcd",4));
     CHECK(lseek(fd,0,SEEK_SET)==0 && pwritev2(fd,iov,1,-1,0)==4 && lseek(fd,0,SEEK_CUR)==4);
+    static char text[] __attribute__((aligned(16))) = "1234";
+    struct iovec adjacent[]={{text,1},{NULL,0},{text+1,3}};
+    CHECK(lseek(fd,0,SEEK_SET)==0 && writev(fd,adjacent,3)==4);
+    CHECK(lseek(fd,0,SEEK_CUR)==4);
+    exact(fd,"1234",4);
+    CHECK(pwritev(fd,adjacent,3,1)==4 && lseek(fd,0,SEEK_CUR)==4);
+    exact(fd,"11234",5);
     CHECK(ftruncate(fd,0)==0);
     int64_t far=(INT64_C(1)<<32)+17;
     CHECK(call(1,fd,iov,1,far,0)==4 && call(0,fd,&out,1,far,0)==4 && !memcmp(bytes,"abcd",4));

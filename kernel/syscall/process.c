@@ -325,7 +325,9 @@ enum kernel_syscall_status syscall_handle_get_robust_list(
     }
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    {
+    if (target == caller) {
+        head = kernel_futex_get_robust_list(caller);
+    } else {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         if(!kernel_credentials_may_access_locked(caller,target,0)) {
             decoded->value=-KERNEL_EPERM;return KERNEL_SYSCALL_STATUS_OK;

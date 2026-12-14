@@ -261,15 +261,16 @@ enum kernel_syscall_status syscall_handle_rt_sigtimedwait(
         unsigned __int128 duration =
             (unsigned __int128)(uint64_t)timeout.seconds *
                 UINT64_C(1000000000) + (uint64_t)timeout.nanoseconds;
-        uint64_t now_ns = kernel_time_monotonic_ns();
+        uint64_t now_ns = duration ? kernel_time_monotonic_ns() : 0;
 
         target_ns = now_ns >= INT64_MAX ||
                     duration > (uint64_t)INT64_MAX - now_ns
                         ? INT64_MAX : now_ns + (uint64_t)duration;
     }
-    signal_status = kernel_signal_wait_begin(caller, mask);
+    signal_status = kernel_signal_wait_begin(caller, mask, &taken);
     if (signal_status != KERNEL_SIGNAL_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    if (taken.signal) goto deliver;
     signal_status = kernel_signal_wait_take(caller, &taken);
     if (signal_status == KERNEL_SIGNAL_STATUS_OK && !taken.signal) {
         enum kernel_wait_wake_reason reason = KERNEL_WAIT_TIMEOUT;
@@ -295,6 +296,7 @@ enum kernel_syscall_status syscall_handle_rt_sigtimedwait(
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     kernel_signal_wait_end(caller);
+deliver:
     if (taken.signal == 0U) return KERNEL_SYSCALL_STATUS_OK;
     decoded->value = taken.signal;
     if (request->arguments[1] == 0U) return KERNEL_SYSCALL_STATUS_OK;
@@ -427,7 +429,6 @@ enum kernel_syscall_status syscall_handle_signal_send(
     uint32_t sig = (uint32_t)request->arguments[kind == LINUX_SYSCALL_TGKILL
                                                    ? 2U
                                                    : 1U];
-    KERNEL_SERVICE_SCOPE_IF(service,kind == LINUX_SYSCALL_KILL || kernel_signal_controls_group(sig));
     kernel_pid_t sender_pid;
     int64_t sent;
     enum kernel_task_status task_status;
@@ -440,6 +441,8 @@ enum kernel_syscall_status syscall_handle_signal_send(
         decoded->value = -KERNEL_EINVAL;
         return KERNEL_SYSCALL_STATUS_OK;
     }
+    KERNEL_SERVICE_SCOPE_IF(service,(kind == LINUX_SYSCALL_KILL && (sig || pid <= 0)) ||
+        kernel_signal_controls_group(sig));
     if (kind == LINUX_SYSCALL_KILL && sig == 0U) {
         sent = kernel_signal_resolve_targets(caller, pid);
         decoded->value = sent < 0 ? sent : sent == 0U ? -KERNEL_ESRCH : 0;

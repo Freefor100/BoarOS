@@ -1667,6 +1667,13 @@ static void truncate_dirty_prefix_case(struct kernel_heap *heap, struct kernel_v
     assert(!kernel_vfs_fstat(&file->file, &stat) && stat.size == 2*page && stat.blocks == 2*page/512);
     assert(!kernel_open_file_pread(file, 0, actual, 4*page, &done) && done == 2*page &&
         !memcmp(actual, bytes, done));
+    assert(!kernel_vfs_ftruncate(&file->file, 2*page));
+    assert(!sparse_spans);
+    assert(!kernel_vfs_fallocate(&file->file, 0, 0, page));
+    assert(sparse_source_bytes == page);
+    assert(!kernel_vfs_fallocate(&file->file, 0, 0, page));
+    assert(sparse_source_bytes == page);
+    sparse_spans = sparse_source_bytes = 0;
 
     /* A partial EOF still reconciles the surviving part of its boundary page. */
     size_t partial = page + 519;
@@ -1680,6 +1687,15 @@ static void truncate_dirty_prefix_case(struct kernel_heap *heap, struct kernel_v
     memset(bytes + partial, 0, 4*page - partial);
     assert(!kernel_open_file_pread(file, 0, actual, 4*page, &done) && done == 4*page &&
         !memcmp(actual, bytes, done));
+    /* The same logical size may hide a KEEP_SIZE tail or an internal hole. */
+    assert(!kernel_vfs_fstat(&file->file, &stat));
+    uint64_t before = stat.blocks;
+    assert(!kernel_vfs_fallocate(&file->file, 0, 3*page, page));
+    assert(!kernel_vfs_fstat(&file->file, &stat) && stat.blocks == before + page/512);
+    assert(!kernel_vfs_fallocate(&file->file, KERNEL_VFS_FALLOC_KEEP_SIZE, 4*page, page));
+    assert(!kernel_vfs_fstat(&file->file, &stat) && stat.blocks == before + 2*page/512);
+    assert(!kernel_vfs_ftruncate(&file->file, 4*page));
+    assert(!kernel_vfs_fstat(&file->file, &stat) && stat.blocks == before + page/512);
     assert(!kernel_open_file_release(&file) && !kernel_vfs_unlink(mount, "/truncate-dirty"));
     free(actual);
     free(bytes);
