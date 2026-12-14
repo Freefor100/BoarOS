@@ -2355,8 +2355,10 @@ static int dl_enter_locked(struct kernel_task *caller,struct kernel_task *task,
        task->state==KERNEL_THREAD_STATE_EXITED || task->state==KERNEL_THREAD_STATE_ZOMBIE ||
        task->state==KERNEL_THREAD_STATE_GROUP_DEAD || task->pi_owned || task->pi_request)
         return -KERNEL_EBUSY;
+    /* KEEP_POLICY retains the fork rule even when the reservation changes. */
+    unsigned reset_on_fork=(attr->flags&8U)?task->scheduling.reset_on_fork:!!(attr->flags&1U);
     if(old && old->runtime==attr->runtime && old->deadline==attr->deadline && old->period==period) {
-        task->scheduling.reset_on_fork=!!(attr->flags&1U);
+        task->scheduling.reset_on_fork=reset_on_fork;
         return 0;
     }
     if(!old && !*prepared)return -KERNEL_ENOMEM;
@@ -2382,7 +2384,7 @@ static int dl_enter_locked(struct kernel_task *caller,struct kernel_task *task,
     cpu_queue(home)->dl_reserved+=bandwidth;
     task->sched_deadline=dl;
     task->scheduling.policy=KERNEL_SCHED_DEADLINE;
-    task->scheduling.reset_on_fork=!!(attr->flags&1U);
+    task->scheduling.reset_on_fork=reset_on_fork;
     kernel_sched_publish_priority(&task->scheduling,KERNEL_SCHED_DL_READY,task->scheduling.nice);
     kernel_task_timerslack_set_locked(task,kernel_task_timerslack_get(task));
     if(queued)ready_enqueue_locked(task,0);
