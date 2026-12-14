@@ -973,7 +973,8 @@ enum kernel_scheduler_status arch_process_clone_current(
     } else {
         struct kernel_credentials *candidate = kernel_credentials_clone(parent->files.heap,
             parent->credentials);
-        if (candidate) kernel_keys_credentials_fork(candidate, thread_clone);
+        if (candidate && (candidate->thread_keyring || candidate->process_keyring))
+            kernel_keys_credentials_fork(candidate, thread_clone);
         child->credentials = candidate;
     }
     if (!child->credentials)
@@ -1007,12 +1008,13 @@ enum kernel_scheduler_status arch_process_clone_current(
     /* The MM owner follows CLONE_VM, independently of thread-group identity. */
     if (flags & LINUX_CLONE_VM) {
         mm_status = kernel_mm_acquire(&child->mm, &parent->mm);
+        child_context = arch_thread_mm(&parent->arch);
     } else {
 #if defined(BOAROS_ARCH_AARCH64)
         if (parent->arch.gcs.mode & (AARCH64_GCS_ENABLE | AARCH64_GCS_WRITE))
             aarch64_gcs_sync_memory();
 #endif
-        mm_status = kernel_mm_fork(&child->mm, &parent->mm);
+        mm_status = kernel_mm_fork_context(&child->mm, &parent->mm, &child_context);
     }
     if (mm_status != KERNEL_MM_STATUS_OK) {
         return finish_clone_failure(
@@ -1148,17 +1150,6 @@ enum kernel_scheduler_status arch_process_clone_current(
     child->signal_stack = parent->signal_stack;
     if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_VFORK))
         kernel_signal_stack_reset(child);
-    if (flags & LINUX_CLONE_VM) {
-        /* The child acquired the running parent's address space, including its root. */
-        child_context = arch_thread_mm(&parent->arch);
-    } else {
-        mm_status = kernel_mm_context(&child->mm, &child_context);
-        if (mm_status != KERNEL_MM_STATUS_OK) {
-            return finish_clone_failure(
-                child, -KERNEL_EAGAIN, linux_result,
-                KERNEL_SCHEDULER_STATUS_ADDRESS_SPACE);
-        }
-    }
     arch_thread_set_mm(&child->arch, child_context);
     if ((flags & LINUX_CLONE_CHILD_CLEARTID) != 0U)
         child->clear_tid_address = child_tid;

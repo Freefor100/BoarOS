@@ -295,7 +295,6 @@ static enum kernel_pid_status reserve_identity(struct kernel_task *task,
     const kernel_pid_t *requests, size_t count, int may_set_tid)
 {
     struct kernel_pid *id = NULL;
-    process_identity_collect();
     size_t size = kernel_pid_storage_size(space);
     enum kernel_pid_status status = KERNEL_PID_STATUS_NO_MEMORY;
     if (kernel_heap_allocate_zeroed(&scheduler.identity_heap, 1, size,
@@ -328,13 +327,18 @@ enum kernel_pid_status process_identity_create_numbers(struct kernel_task *task,
 {
     if (count > KERNEL_PID_NAMESPACE_MAX_DEPTH || (count && !requests)) return KERNEL_PID_STATUS_INVALID;
     struct kernel_pid_registry *space;
+    bool collect;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         space = parent ? process_pid_children_locked(parent) : &scheduler.identities;
         if (!space || (thread_clone && space != process_pid_active(parent)) ||
             count > space->depth + 1U) return KERNEL_PID_STATUS_INVALID;
         if (space != &scheduler.identities) kernel_pid_registry_get(space);
+        /* Selection and the retirement lists use the same protection. */
+        collect = scheduler.pid_shutdowns || scheduler.identities.retired ||
+                  scheduler.identities.retired_namespaces;
     }
+    if (collect) process_identity_collect();
     return reserve_identity(task, thread_clone, space, requests, count, may_set_tid);
 }
 
@@ -363,6 +367,7 @@ enum kernel_pid_status process_identity_create_new_namespace(struct kernel_task 
     }
     struct kernel_namespace *user=kernel_credentials_task_locked(task)->user_namespace;
     if(user)space->user_owner=kernel_namespace_get(user);
+    process_identity_collect();
     return reserve_identity(task, 0, space, requests, count, may_set_tid);
 }
 

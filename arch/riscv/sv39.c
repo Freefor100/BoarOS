@@ -3289,22 +3289,9 @@ static enum riscv_sv39_status fork_commit_leaf_table(struct riscv_sv39_user_spac
             count = WINDOW;
             pending = (1U << WINDOW) - 1U;
             index += WINDOW;
-        } else if (index == first) {
-            /* The common private window needs every slot replaced. Validate
-             * frame identity and both COW masks in one pass before locking. */
-            uint64_t mismatch = 0;
-#pragma GCC unroll 4
-            for (unsigned i=0;i<WINDOW;i++) {
-                uint64_t old = parent_entries[first+i], inherited = child_entries[first+i];
-                mismatch |= ((old ^ inherited) & ~RISCV_SV39_PTE_FLAGS_MASK) |
-                    ((old | ~inherited) & RISCV_SV39_PTE_COW);
-            }
-            if (!mismatch) {
-                count = WINDOW;
-                pending = (1U<<WINDOW)-1U;
-                index += WINDOW;
-            }
         }
+        /* Only incomplete or previously shared tables need to be classified.
+         * Check frame identity while building the mask, once per slot. */
         for (; index < first + WINDOW; index++) {
             uint64_t inherited = child_entries[index];
             if (!(inherited & RISCV_SV39_PTE_COW)) continue;

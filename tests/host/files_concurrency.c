@@ -9,6 +9,7 @@
 #include <kernel/tmpfs.h>
 #include <kernel/fs_context.h>
 #include <kernel/task.h>
+#include <kernel/task_state.h>
 #include <kernel/uaccess.h>
 #include "../../fs/files/private.h"
 #include "../../fs/open_file_internal.h"
@@ -380,6 +381,60 @@ static void lowest_available_fd_case(struct kernel_heap *heap)
     assert(!kernel_files_release(&table));
     puts("PASS lowest FD across bitmap words, shared limits, reservations and fork");
 }
+static void small_fork_case(struct kernel_heap *heap)
+{
+    mm_test_bind(&domain_mm);
+    struct kernel_task *task=kernel_task_current();
+    task->arch.user_mode=1;
+    struct kernel_files *parent=&task->files, child={0}, shared={0}, copy={0};
+    struct kernel_open_file_description *a=0, *b=0;
+    struct kernel_pipe *pipe=0;
+    int64_t result;
+    int error;
+    uint32_t fd;
+    assert(!kernel_files_create(parent,heap) && !kernel_pipe_create(heap,&pipe));
+    assert(!kernel_open_file_create_pipe(heap,pipe,KERNEL_PIPE_ENDPOINT_READ,0,&a));
+    assert(!kernel_open_file_create_pipe(heap,pipe,KERNEL_PIPE_ENDPOINT_WRITE,0,&b));
+    assert(!kernel_files_install_new_owned_at(parent,0,0,&a));
+    assert(!kernel_files_find_free_fd(parent,&fd,&error) && !error && fd==1);
+    struct kernel_files_fd_reservation pending={parent,fd};
+    assert(!kernel_files_install_new_owned_at(parent,15,KERNEL_FILES_FD_CLOEXEC,&b));
+    a=parent->record->slots[0].description;
+    b=parent->record->slots[15].description;
+
+    /* Refusal at the last slot must also drop the already copied prefix. */
+    assert(a->references==1 && b->references==1);
+    b->references=UINT32_MAX;
+    assert(kernel_files_fork(&child,parent)==KERNEL_FILES_STATUS_STATE);
+    assert(a->references==1 && b->references==UINT32_MAX);
+    b->references=1;
+    child=(struct kernel_files){0};
+    struct kernel_heap_statistics before,after;
+    kernel_heap_get_statistics(heap,&before);
+    unsigned locks=metadata_acquisitions;
+    assert(!kernel_files_fork(&child,parent) && metadata_acquisitions==locks);
+    kernel_heap_get_statistics(heap,&after);
+    assert(after.live_allocations==before.live_allocations+1);
+    assert(a->references==2 && b->references==2 && child.record->next_fd==1 &&
+        child.record->statistics.close_on_exec_fds==1);
+    assert(!kernel_files_dup(&child,0,&result) && result==1);
+    assert(!kernel_files_dup3(parent,0,1,0,&result) && result==-KERNEL_EBUSY);
+    kernel_files_cancel_reservation(&pending);
+    fail_next_allocation=1;
+    assert(!kernel_files_dup3(&child,0,16,0,&result) && result==-KERNEL_ENOMEM && !fail_next_allocation);
+    assert(!kernel_files_dup3(&child,0,16,0,&result) && result==16);
+    assert(!kernel_files_close_on_exec(&child) && b->references==1);
+    assert(!kernel_files_release(&child) && a->references==1);
+
+    assert(!kernel_files_acquire(&shared,parent));
+    locks=metadata_acquisitions;
+    assert(!kernel_files_fork(&copy,parent) && metadata_acquisitions>locks);
+    assert(!kernel_files_release(&copy) && !kernel_files_release(&shared));
+    assert(!kernel_files_release(parent));
+    task->arch.user_mode=0;
+    mm_test_bind(0);
+    puts("PASS sole FD fork, reference rollback, reservation isolation, growth and shared fallback");
+}
 static void concurrent_dup_case(struct kernel_heap *heap,unsigned actors)
 {
     files=(struct kernel_files){0};
@@ -500,6 +555,7 @@ int main(void)
     uint64_t baseline=physical_page_available(&pages);
     umask_case(&heap);
     lowest_available_fd_case(&heap);
+    small_fork_case(&heap);
     directory_pin_handoff(&heap,0);
     assert(!kernel_files_create(&files, &heap));
     struct kernel_pipe *pipe = 0;

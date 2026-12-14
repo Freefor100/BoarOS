@@ -1908,10 +1908,10 @@ static enum kernel_mm_status fork_file_guards_begin(struct kernel_mm_record *rec
 
 static enum kernel_mm_status mm_fork_impl(
     struct kernel_mm *destination,
-    struct kernel_mm *source)
+    struct kernel_mm *source, struct kernel_mm_record *source_record,
+    uint64_t *context)
 {
     KERNEL_NO_RECLAIM_IO;
-    struct kernel_mm_record *source_record;
     struct kernel_mm_record *destination_record;
     uint64_t record_page_address;
     void *pointer;
@@ -1921,19 +1921,8 @@ static enum kernel_mm_status mm_fork_impl(
     enum arch_mmu_status backend_status;
     struct fork_file_guards files __attribute__((cleanup(fork_file_guards_end)))={0};
 
-    if (destination == 0 || source == 0 || destination == source) {
-        return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-    }
-    if (!empty_handle(destination) || source->state != KERNEL_MM_LIVE) {
-        return KERNEL_MM_STATUS_STATE;
-    }
-    status = resolve_record(source, &source_record);
-    if (status != KERNEL_MM_STATUS_OK ||
-        source_record->stage != KERNEL_MM_RECORD_LIVE) {
-        return status == KERNEL_MM_STATUS_OK ? KERNEL_MM_STATUS_STATE
-                                             : status;
-    }
-    if (!__atomic_load_n(&next_futex_mm_id, __ATOMIC_ACQUIRE)) return KERNEL_MM_STATUS_NO_MEMORY;
+    /* The caller holds the operation gate on this resolved source. */
+    if (source_record->stage != KERNEL_MM_RECORD_LIVE) return KERNEL_MM_STATUS_STATE;
     page_status = physical_page_allocate(source->allocator,
                                          &record_page_address);
     if (page_status == PHYSICAL_PAGE_STATUS_EMPTY) {
@@ -2154,6 +2143,12 @@ static enum kernel_mm_status mm_fork_impl(
                 targets = note_tlb_change_locked(source_record, &batch, 0);
             }
             finish_tlb_change(source_record, &batch, targets, 0, UINT64_MAX, 0);
+        }
+        /* The root is complete and not yet reachable through the child
+         * task or mapping callbacks. Export it before publishing the MM. */
+        if (context) {
+            backend_status = arch_mmu_user_space_context(&destination_record->space, context);
+            if (backend_status) goto fork_failed;
         }
         for (struct mm_file_resident *page = destination_record->file_residents;
              page != 0; page = page->next) {
@@ -7527,7 +7522,8 @@ void kernel_mm_aio_destination_end(struct kernel_mm_record *record)
         wake_pin_waiters(record);
 }
 
-enum kernel_mm_status kernel_mm_fork(struct kernel_mm *destination, struct kernel_mm *source)
+enum kernel_mm_status kernel_mm_fork_context(struct kernel_mm *destination,
+    struct kernel_mm *source, uint64_t *context)
 {
     if (!destination || !source || destination == source) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if (!empty_handle(destination) || source->state != KERNEL_MM_LIVE) return KERNEL_MM_STATUS_STATE;
@@ -7549,8 +7545,14 @@ enum kernel_mm_status kernel_mm_fork(struct kernel_mm *destination, struct kerne
         if (op_status) return op_status;
     }
     close_pins(&operation, 1);
-    return mm_fork_impl(destination, source);
+    return mm_fork_impl(destination, source, operation.record, context);
 }
+
+enum kernel_mm_status kernel_mm_fork(struct kernel_mm *destination, struct kernel_mm *source)
+{
+    return kernel_mm_fork_context(destination, source, NULL);
+}
+
 enum kernel_mm_status kernel_mm_brk(struct kernel_mm *mm, uint64_t requested, uint64_t *result)
 {
     if (!mm || !result) return KERNEL_MM_STATUS_INVALID_ARGUMENT;

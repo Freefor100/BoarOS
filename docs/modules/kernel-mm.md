@@ -22,7 +22,7 @@ BoarOS 的虚拟内存管理子系统为每个进程提供独立的虚拟地址�
 
 ### 2.1 句柄与记录分离
 
-- **`struct kernel_mm`**：轻量级可移动所有权句柄，直接指向地址空间本体 `struct kernel_mm_record`（通过静态断言约束其大小不超过单张基页）。多线程（`CLONE_VM`）或 `vfork` 通过 `kernel_mm_acquire()` 共享同一份记录并递增引用计数；`fork` 则通过 `kernel_mm_fork()` 建立独立记录并克隆虚拟内存区域与写时复制页表；最后一个拥有者退出时销毁页表并释放记录页。
+- **`struct kernel_mm`** 持有对地址空间记录 `struct kernel_mm_record` 的引用。通过 `clone()` 的 `CLONE_VM` 标志或 `vfork()` 共享地址空间时，内核增加记录的引用计数。普通 `fork()` 需要独立的地址空间。`kernel_mm_fork_context(&child->mm, &parent->mm, &child_context)` 在父地址空间受保护时复制虚拟内存区域、建立子页表并完成父进程的写保护。创建成功后，调用者直接使用返回的 `child_context` 设置子线程的地址转换上下文。最后一个持有者退出时，内核销毁页表并释放记录页。
 - **`struct kernel_mm_record`**：集中保存架构页表根（`space`）、虚拟内存区域集合（`vmas`）、堆顶与映射布局（`start_brk`、`current_brk`、`mmap_base`、`vdso_address`、`vvar_page`）、活跃处理器位图与 TLB/指令缓存代次，以及用户页固定借用计数（`access_pins` / `write_pins`）。
 
 ### 2.2 三层并发协调与区间认领（`range_claim`）
