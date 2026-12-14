@@ -195,6 +195,7 @@ struct kernel_socket {
     struct socket_packet *udp_spares;
     struct socket_packet *udp_inline_spares;
     uint32_t receive_credit;
+    uint32_t tcp_drain_data_out;
     uint64_t receive_sequence;
     struct socket_pending *pending_head;
     struct socket_pending *pending_tail;
@@ -3192,15 +3193,16 @@ static void packet_publish_locked(struct kernel_socket *socket, struct socket_pa
     socket->packets_tail = packet;
     struct socket_state_guard *state=socket_state_owner(socket_endpoint_lock(socket));
     int tcp = kernel_socket_is_tcp(socket);
-    int suppress_wake = 0;
+    /* A receive reservation hides the queue from other readers. Its
+     * owner publishes the remaining data when it releases the reservation.
+     * Async subscribers still see the arrival of each packet. */
+    int udp = !tcp && kernel_socket_is_udp(socket);
+    int suppress_wake = (tcp || udp) && socket->read_request;
 #if BOAROS_USER_SMP
-    if (tcp && tcp_defer_input_wake(socket,KERNEL_POLLIN | KERNEL_POLLRDNORM))
+    if (tcp && !suppress_wake && tcp_defer_input_wake(socket,KERNEL_POLLIN | KERNEL_POLLRDNORM))
         suppress_wake = 1;
 #endif
-    /* A UDP read reservation hides the whole queue from other readers.
-     * Its owner publishes readiness when releasing the reservation. */
-    int udp = !tcp && kernel_socket_is_udp(socket);
-    if (!suppress_wake && !(udp && socket->read_request))
+    if (!suppress_wake)
         socket_state_notify_event(state,&socket->wait,(tcp || udp) ? KERNEL_POLLIN | KERNEL_POLLRDNORM : 0);
     socket_state_async(state,&socket->async_events,KERNEL_ASYNC_POLL_IN);
 }
@@ -4229,9 +4231,25 @@ credit_tcp:
 #ifdef BOAROS_LWIP_TCP_AUTO_RECV_MAX
         tcp_tune_receive(socket, socket->tcp, credit);
 #endif
+        bool small_loopback = socket->tcp_loopback && credit < tcp_mss(socket->tcp);
         while (credit) {
             u16_t part = credit > UINT16_MAX ? UINT16_MAX : (u16_t)credit;
             tcp_recved(socket->tcp, part); credit -= part;
+        }
+        /* Minshall may hold the peer's next short write until this ACK.
+         * If the application drained the window and tcp_recved did not
+         * already announce it, waiting for a second segment stalls both
+         * endpoints until the delayed ACK timer runs. */
+        struct tcp_pcb *pcb = socket->tcp;
+        if (small_loopback && pcb && pcb->rcv_wnd == TCP_WND_MAX(pcb)) {
+            /* On alternating request/reply traffic, preserve piggybacking
+             * whenever this endpoint sent data since the preceding drain. */
+            if (socket->tcp_drain_data_out != pcb->boaros_data_out) {
+                socket->tcp_drain_data_out = pcb->boaros_data_out;
+            } else if (pcb->flags & TF_ACK_DELAY) {
+                tcp_ack_now(pcb);
+                boaros_lwip_tcp_output(pcb);
+            }
         }
     }
 }
@@ -5268,8 +5286,9 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
         struct kernel_wait_token token;
         enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
         uint32_t wait_mask = 0;
-        if (socket->type == SOCKET_DGRAM &&
-            (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX || kernel_socket_is_udp(socket))) {
+        if ((socket->type == SOCKET_DGRAM &&
+             (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX || kernel_socket_is_udp(socket))) ||
+            (kernel_socket_is_tcp(socket) && socket->connected)) {
             if (events == KERNEL_POLLIN)
                 wait_mask = KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLERR | KERNEL_POLLHUP;
             else if (events == KERNEL_POLLOUT)
@@ -5296,7 +5315,7 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
         /* The receive reservation will check readiness under this lock before
          * claiming data. An intervening reader can take it in either case. */
         if (reason == KERNEL_WAIT_WOKEN && request && !request->peek_offset &&
-            (kernel_socket_is_udp(socket) ||
+            (kernel_socket_is_udp(socket) || kernel_socket_is_tcp(socket) ||
              (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX &&
               (socket->type == SOCKET_STREAM || socket->type == SOCKET_DGRAM))))
             return 0;
@@ -5983,7 +6002,12 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
                 socket->receive_retry ||
                 (old_credit < threshold && socket->receive_credit >= threshold));
         }
+        /* A loopback window update can also drive the peer's queued sends.
+         * While more bytes are readable, let the shard process that work
+         * in parallel with the next read. A drained queue still gets the
+         * inline attempt before the reader may have to sleep. */
         bool try_tcp_retire = needs_reap && tcp_cpu && socket->receive_credit &&
+            (!socket->tcp_loopback || !socket->packets_head) &&
             !socket->receive_retry && !network_is_stopping() && !kernel_io_context_inline()->locks;
 #endif
         /* On SMP TCP, return consumed payload buffers (and recycle packet
@@ -6103,9 +6127,11 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
     request->socket = 0;
     if (kernel_socket_is_tcp(socket) && !network_is_stopping()) {
         /* Releasing a read reservation only makes input visible again. */
-        if (socket->packets_head || socket_receive_empty(socket,0)!=-KERNEL_EAGAIN)
+        if (socket_receive_empty(socket,0)!=-KERNEL_EAGAIN)
             socket_state_notify_event(scope.owner,&socket->wait,
                 KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLERR | KERNEL_POLLHUP);
+        else if (socket->packets_head)
+            socket_state_notify_event(scope.owner,&socket->wait,KERNEL_POLLIN | KERNEL_POLLRDNORM);
     } else if (kernel_socket_is_udp(socket)) {
         udp_record_consumed_locked(socket,charge);
         uint32_t events = 0;
