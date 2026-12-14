@@ -4598,7 +4598,11 @@ static enum kernel_mm_status unmap_space_range_mode(
     if (start<ARCH_MMU_PAGE_SIZE) start=ARCH_MMU_PAGE_SIZE;
     struct kernel_mm_detach_cursor cursor={.file_only=file_only};
     enum arch_mmu_status status;
-    enum { DETACH_CHUNKS_PER_LOCK = 2, DETACH_CHUNKS_LARGE = 8 };
+    /* One scratch page amortizes remote shootdowns without extending an
+     * individual metadata lock hold. Bound the backlog on larger pages. */
+    enum { DETACH_CHUNKS_PER_LOCK = 2, DETACH_CHUNKS_LARGE = 24 };
+    _Static_assert(DETACH_CHUNKS_LARGE*sizeof(struct kernel_mm_retirement)<=BOAROS_PAGE_SIZE,
+        "range retirement fits one page");
     struct kernel_mm_retirement local[DETACH_CHUNKS_PER_LOCK];
     struct kernel_mm_retirement *batches = local;
     unsigned capacity = DETACH_CHUNKS_PER_LOCK;

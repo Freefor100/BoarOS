@@ -285,6 +285,15 @@ enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *m,uint64_t out,
         CHECK(!registered);actor=0;
     }
     if(action==6) kernel_wait_queue_wake_all(&target_wait[0]);
+    if(action==11) copy_action=12;
+    if(action==12) {
+        /* The first item has rotated behind the one being copied. Delete
+         * that boundary and publish another edge before the copy returns. */
+        CHECK(epfile.epoll->pending_head && epfile.epoll->pending_head->target_fd==1);
+        control(KERNEL_EPOLL_CTL_DEL,0,0);
+        CHECK(!epfile.epoll->pending_head);
+        kernel_wait_queue_wake_all(&target_wait[1]);
+    }
     if(action==7) { control(KERNEL_EPOLL_CTL_DEL,0,0);control(KERNEL_EPOLL_CTL_ADD,KERNEL_EPOLLONESHOT,77); }
     if(action==10) { protocol_cancel=1;kernel_epoll_poll(copy_poll_epoll,KERNEL_POLLIN,NULL);CHECK(0); }
     if(action==9) {
@@ -814,6 +823,16 @@ int main(int argc, char **argv)
     CHECK(wait_events(out,16)==1 && wait_events(out,16)==1);teardown();
     setup(KERNEL_EPOLLET);copy_action=6;
     CHECK(wait_events(out,16)==1 && wait_events(out,16)==1 && wait_events(out,16)==0);teardown();
+    setup(KERNEL_EPOLLONESHOT);copy_action=6;
+    CHECK(wait_events(out,16)==1 && !epfile.epoll->ready_head);
+    CHECK(wait_events(out,16)==0);teardown();
+    setup(0);
+    int64_t ctl;
+    CHECK(!kernel_files_epoll_ctl(&files,0,KERNEL_EPOLL_CTL_ADD,2,KERNEL_POLLIN|KERNEL_EPOLLET,43,&ctl) && !ctl);
+    copy_action=11;
+    CHECK(wait_events(out,16)==2 && out[0].data==42 && out[1].data==43);
+    CHECK(wait_events(out,16)==1 && out[0].data==43 && wait_events(out,16)==0);
+    teardown();
     setup(KERNEL_EPOLLONESHOT);copy_action=7;
     CHECK(wait_events(out,16)==1 && out[0].data==42);
     CHECK(wait_events(out,16)==1 && out[0].data==77);teardown();

@@ -4219,6 +4219,9 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
     bool ready_read=!writing && !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(file));
     if (try_inline && (!ready_read || flags)) return -KERNEL_EAGAIN;
+    bool resident_only=issue==KERNEL_URING_WORKER_RESIDENT;
+    if (resident_only && (!ready_read || file->file.notify_access_perm ||
+        kernel_vfs_fanotify_access_nowait(&file->file))) return -KERNEL_EAGAIN;
 #if BOAROS_MAX_CPUS > 1
     bool aligned_batch=false;
 #if defined(__riscv)
@@ -4352,6 +4355,8 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
             KERNEL_FILES_NOTE(files,bytes_read,copied);
             kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
             result=(int64_t)copied;
+        } else if (resident_only) {
+            return -KERNEL_EAGAIN;
         } else if (offset<0 && issue==KERNEL_URING_RETRY && !file->device && !file->block &&
             !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT)) {
             /* The shared offset lock spans both the copied prefix and any

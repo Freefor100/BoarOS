@@ -2467,7 +2467,24 @@ static void tcp_shard_local_send(void)
     CHECK(tcp_try_receive_prefix(owner)==2 && server->rx_bytes==2);
     CHECK(pbuf_get_at(server->packets_tail->payload,0)=='b');
 
+    /* Read twice before letting the owner run. The first read leaves data
+     * queued. The second must add its credit to the same outstanding job. */
+    struct kernel_open_file_description *pin=(void *)server;
+    struct kernel_socket_read_request read={0};
+    uint32_t window=server->tcp->rcv_wnd;
+    for (unsigned i=0;i<2;i++) {
+        char byte;
+        CHECK(kernel_socket_reserve_read(server,NULL,&read,&pin,1,0,NULL)==1);
+        kernel_socket_copy_read(&read,0,&byte,1);
+        CHECK(byte=="ab"[i] && kernel_socket_finish_read(&read,0)==1);
+        CHECK(server->receive_credit==i+1 && server->tcp->rcv_wnd==window);
+        CHECK(owner->ready.head==server && owner->ready.tail==server &&
+              (server->work_flags&SOCKET_WORK_REAP));
+    }
     CHECK(tcp_owner_lock(&scope,owner,0));
+    CHECK(service_ready_socket(4,&owner->ready,&scope));
+    CHECK(!server->receive_credit && server->tcp->rcv_wnd==window+2 &&
+          !owner->ready.head && !server->read_request && pin==(void *)server);
     while (owner->count) tcp_lookup_test_drain(owner);
     owner->waiting=1;
     for (unsigned i=0;i<TCP_RX_INLINE_BUDGET+1;i++) {
@@ -4242,6 +4259,56 @@ static void serial_loopback_window_storage(void)
     puts("PASS loopback storage admits sending bodies to fixed buffers first and preserves the staging fallback");
 }
 
+static void loopback_small_read_ack(void)
+{
+    struct kernel_socket *listener=NULL,*writer=NULL,*reader=NULL;
+    connected_pair(&listener,&writer,&reader);
+    /* The first segment establishes the ACK clock. With Nagle enabled,
+     * the third write cannot leave until the second is acknowledged. */
+    CHECK(write_buffer(writer,"a",1,0)==1);
+    tcp_more_service();
+    CHECK(!writer->tcp->unacked && reader->rx_bytes==1);
+    CHECK(write_buffer(writer,"b",1,0)==1);
+    tcp_more_service();
+    CHECK(write_buffer(writer,"c",1,0)==1);
+    tcp_more_service();
+    CHECK(reader->rx_bytes==2 && writer->tcp->unsent && (reader->tcp->flags & TF_ACK_DELAY));
+    struct kernel_open_file_description *pin=(void *)reader;
+    struct kernel_socket_read_request request={0};
+    for (unsigned i=0;i<3;i++) {
+        char byte;
+        CHECK(kernel_socket_reserve_read(reader,NULL,&request,&pin,1,0,NULL)==1);
+        kernel_socket_copy_read(&request,0,&byte,1);
+        CHECK(byte=="abc"[i] && kernel_socket_finish_read(&request,0)==1);
+        tcp_more_service();
+        if (!i) CHECK(writer->tcp->unsent && (reader->tcp->flags & TF_ACK_DELAY));
+        else CHECK(!writer->tcp->unsent && reader->rx_bytes==2-i);
+    }
+    CHECK(!writer->tcp->unacked && !(reader->tcp->flags & TF_ACK_DELAY));
+
+    /* The peer now sends a response between reads. Its next response
+     * should carry the ACK instead of generating a separate packet. */
+    CHECK(write_buffer(reader,"r",1,0)==1);
+    tcp_more_service();
+    CHECK(write_buffer(writer,"d",1,0)==1);
+    tcp_more_service();
+    CHECK(reader->rx_bytes==1 && (reader->tcp->flags & TF_ACK_DELAY));
+    uint32_t sent=reader->tcp->boaros_segs_out;
+    CHECK(kernel_socket_reserve_read(reader,NULL,&request,&pin,1,0,NULL)==1);
+    CHECK(kernel_socket_finish_read(&request,0)==1);
+    tcp_more_service();
+    CHECK(reader->tcp->boaros_segs_out==sent && (reader->tcp->flags & TF_ACK_DELAY));
+    CHECK(write_buffer(reader,"s",1,0)==1);
+    tcp_more_service();
+    CHECK(!writer->tcp->unacked && reader->tcp->boaros_segs_out==sent+1);
+    kernel_socket_destroy(writer);
+    kernel_socket_destroy(reader);
+    kernel_socket_destroy(listener);
+    tcp_more_service();
+    kernel_socket_network_purge_orphans();
+    CHECK(!heap_live);
+}
+
 static void serial_loopback_receive_credit(void)
 {
     kernel_socket_network_initialize();
@@ -4285,6 +4352,7 @@ static void serial_loopback_receive_credit(void)
     kernel_socket_destroy(socket);
     CHECK(!heap_live);
 
+    loopback_small_read_ack();
     struct kernel_socket *listener=NULL,*writer=NULL,*reader=NULL;
     connected_pair(&listener,&writer,&reader);
     CHECK(!kernel_socket_set_option(writer,KERNEL_SOCKET_NODELAY,1));
@@ -4536,6 +4604,10 @@ static void pool_release_owner(void)
     puts("PASS protocol pool release advances capacity and only notifies a newly serviceable queue");
 }
 
+static unsigned async_reasons[7];
+static void async_observer(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
+{(void)node;CHECK(reason==KERNEL_WAIT_WOKEN&&event>=1&&event<=6);async_reasons[event]++;}
+
 static void tcp_readiness_direction(void)
 {
     struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
@@ -4547,7 +4619,7 @@ static void tcp_readiness_direction(void)
     kernel_wait_node_init_callback(&reader,tcp_quota_wakeup,&reads);
     kernel_wait_node_init_callback(&writer,tcp_quota_wakeup,&writes);
     reader.readiness_mask=KERNEL_POLLIN;
-    writer.readiness_mask=KERNEL_POLLOUT;
+    writer.readiness_mask=KERNEL_POLLOUT | KERNEL_POLLERR | KERNEL_POLLHUP;
     kernel_wait_queue_add(&server->wait,&reader);
     kernel_wait_queue_add(&server->wait,&writer);
     CHECK(write_buffer(client,"ab",2,0)==2);
@@ -4589,11 +4661,23 @@ static void tcp_readiness_direction(void)
 
     struct kernel_open_file_description *pin=(void *)server;
     struct kernel_socket_read_request read={0};
-    for (unsigned i=0;i<2;i++) {
-        CHECK(kernel_socket_reserve_read(server,NULL,&read,&pin,1,0,NULL)==1);
-        CHECK(kernel_socket_finish_read(&read,0)==1);
-        CHECK(server->rx_bytes==1-i && reads==2 && writes==2);
-    }
+    CHECK(kernel_socket_reserve_read(server,NULL,&read,&pin,1,0,NULL)==1);
+    /* Data arriving behind a reservation is not yet readable. Releasing
+     * the reservation publishes input once, without reporting an error. */
+    struct kernel_wait_node async={0};
+    kernel_wait_node_init_callback(&async,async_observer,NULL);
+    kernel_wait_queue_add(&server->async_events,&async);
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_NODELAY,1));
+    CHECK(write_buffer(client,"c",1,0)==1);
+    CHECK(server->rx_bytes==3 && reads==1 && writes==2);
+    CHECK(async_reasons[KERNEL_ASYNC_POLL_IN]==1);
+    CHECK(!kernel_socket_poll_mask(server,KERNEL_POLLIN,NULL));
+    CHECK(kernel_socket_finish_read(&read,0)==1);
+    CHECK(server->rx_bytes==2 && reads==2 && writes==2);
+    CHECK(kernel_socket_reserve_read(server,NULL,&read,&pin,2,0,NULL)==2);
+    CHECK(kernel_socket_finish_read(&read,0)==2);
+    CHECK(!server->rx_bytes && reads==2 && writes==2);
+    CHECK(async_reasons[KERNEL_ASYNC_POLL_IN]==1 && !kernel_wait_node_remove_sync(&async));
     CHECK(!kernel_wait_node_remove_sync(&reader) && !kernel_wait_node_remove_sync(&writer));
     kernel_socket_protocol_enter(&scope);
     struct tcp_pcb *pcb=server->tcp;
@@ -6509,9 +6593,6 @@ static void unix_seqpacket_pending_control(void)
     puts("PASS UNIX SEQ pending SCM: listener roots unaccepted rights, accept transfers root to OFD, final close returns socket/OFD/PID/UID/heap owners");
 }
 
-static unsigned async_reasons[7];
-static void async_observer(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
-{(void)node;CHECK(reason==KERNEL_WAIT_WOKEN&&event>=1&&event<=6);async_reasons[event]++;}
 static void async_events(void)
 {
     kernel_socket_network_initialize();

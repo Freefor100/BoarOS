@@ -2,14 +2,15 @@
 #include "epoll_state.h"
 #include "private.h"
 #include "../open_file_internal.h"
+#include "../event_fd_internal.h"
 #include "../../mm/uaccess_internal.h"
 
 #include <arch/context.h>
 #include <kernel/errno.h>
 #include <kernel/cpu.h>
 #include <kernel/epoll.h>
-#include <kernel/event_fd.h>
 #include <kernel/task.h>
+#include <kernel/task_state.h>
 #include <kernel/heap.h>
 #include <kernel/open_file.h>
 #include <kernel/scheduler.h>
@@ -25,26 +26,19 @@
 
 #define KERNEL_EPOLL_MAX_NESTS 4U
 
-static void epoll_ready_add(struct kernel_epoll *epoll, struct kernel_epoll_item *item)
+/* Head and tail can be sampled as a hint before acquiring state. Only
+ * the lock owner follows links, moves the boundary or consumes an item. */
+static void epoll_ready_add(struct kernel_epoll *epoll, struct kernel_epoll_item *item,
+    bool next_scan)
 {
     if (!item->linked || item->oneshot_disarmed || item->on_ready_list) return;
+    if (next_scan && !epoll->pending_head) epoll->pending_head = item;
     item->ready_next = 0;
     item->ready_prev = epoll->ready_tail;
     if (epoll->ready_tail) epoll->ready_tail->ready_next = item;
-    else epoll->ready_head = item;
-    epoll->ready_tail = item;
+    else __atomic_store_n(&epoll->ready_head, item, __ATOMIC_RELAXED);
+    __atomic_store_n(&epoll->ready_tail, item, __ATOMIC_RELAXED);
     item->on_ready_list = 1;
-}
-
-static void epoll_pending_add(struct kernel_epoll *epoll, struct kernel_epoll_item *item)
-{
-    if (!item->linked || item->oneshot_disarmed || item->on_pending_list) return;
-    item->pending_next = 0;
-    item->pending_prev = epoll->pending_tail;
-    if (epoll->pending_tail) epoll->pending_tail->pending_next = item;
-    else epoll->pending_head = item;
-    epoll->pending_tail = item;
-    item->on_pending_list = 1;
 }
 
 static int epoll_item_put_locked(struct kernel_epoll_item *item)
@@ -87,8 +81,7 @@ static void epoll_publish_ready_locked(struct kernel_epoll_item *item)
     struct kernel_epoll *epoll = item->epoll;
     if (!item->linked || item->oneshot_disarmed) return;
     item->notification_generation++;
-    if (epoll->scan_owner && !item->on_ready_list) epoll_pending_add(epoll, item);
-    else epoll_ready_add(epoll, item);
+    epoll_ready_add(epoll, item, epoll->scan_owner != NULL);
     epoll_notify(epoll);
 }
 
@@ -129,23 +122,28 @@ static void kernel_epoll_wait_callback(struct kernel_wait_node *node, uint32_t r
 static void epoll_remove_from_ready_list(struct kernel_epoll *epoll, struct kernel_epoll_item *item)
 {
     if (!item->on_ready_list) return;
+    if (epoll->pending_head == item) epoll->pending_head = item->ready_next;
     if (item->ready_prev) item->ready_prev->ready_next = item->ready_next;
-    else epoll->ready_head = item->ready_next;
+    else __atomic_store_n(&epoll->ready_head, item->ready_next, __ATOMIC_RELAXED);
     if (item->ready_next) item->ready_next->ready_prev = item->ready_prev;
-    else epoll->ready_tail = item->ready_prev;
+    else __atomic_store_n(&epoll->ready_tail, item->ready_prev, __ATOMIC_RELAXED);
     item->ready_next = item->ready_prev = 0;
     item->on_ready_list = 0;
 }
-static void epoll_remove_from_pending_list(struct kernel_epoll *epoll, struct kernel_epoll_item *item)
+#if ARCH_UACCESS_NATIVE
+/* Rotate a level-triggered prefix without relinking each entry. */
+static void epoll_rotate_ready(struct kernel_epoll *epoll, struct kernel_epoll_item *last)
 {
-    if (!item->on_pending_list) return;
-    if (item->pending_prev) item->pending_prev->pending_next = item->pending_next;
-    else epoll->pending_head = item->pending_next;
-    if (item->pending_next) item->pending_next->pending_prev = item->pending_prev;
-    else epoll->pending_tail = item->pending_prev;
-    item->pending_next = item->pending_prev = 0;
-    item->on_pending_list = 0;
+    struct kernel_epoll_item *next = last->ready_next;
+    if (!next) return;
+    next->ready_prev = NULL;
+    last->ready_next = NULL;
+    epoll->ready_head->ready_prev = epoll->ready_tail;
+    epoll->ready_tail->ready_next = epoll->ready_head;
+    __atomic_store_n(&epoll->ready_head, next, __ATOMIC_RELAXED);
+    __atomic_store_n(&epoll->ready_tail, last, __ATOMIC_RELAXED);
 }
+#endif
 
 static unsigned epoll_index_height(struct kernel_epoll_item *item)
 { return item ? item->index_height : 0; }
@@ -276,7 +274,6 @@ static void epoll_item_unlink_and_destroy(struct epoll_state_guard *irq,
 #endif
     item->linked = 0;
     epoll_remove_from_ready_list(epoll, item);
-    epoll_remove_from_pending_list(epoll, item);
     epoll_index_remove(epoll, item);
     if (target_file->kind == KERNEL_OPEN_FILE_KIND_EPOLL) {
         if (item->nested_prev) item->nested_prev->nested_next = item->nested_next;
@@ -749,14 +746,22 @@ static void epoll_scan_finish(struct kernel_epoll_wait_request *request)
             struct kernel_epoll_item *item = request->current;
             request->current = 0;
             item->in_scan = 0;
-            epoll_ready_add(epoll, item);
+            /* Fault or cancellation interrupted this item before commit.
+             * A callback may already have put it in the pending suffix.
+             * Retry it before events that were delivered successfully. */
+            epoll_remove_from_ready_list(epoll, item);
+            if (item->linked && !item->oneshot_disarmed) {
+                item->ready_prev = NULL;
+                item->ready_next = epoll->ready_head;
+                if (item->ready_next) item->ready_next->ready_prev = item;
+                else __atomic_store_n(&epoll->ready_tail, item, __ATOMIC_RELAXED);
+                __atomic_store_n(&epoll->ready_head, item, __ATOMIC_RELAXED);
+                item->on_ready_list = 1;
+            }
             if (epoll_item_put_locked(item)) release = item;
         }
-        while (epoll->pending_head) {
-            struct kernel_epoll_item *item = epoll->pending_head;
-            epoll_remove_from_pending_list(epoll, item);
-            epoll_ready_add(epoll, item);
-        }
+        /* The pending suffix is already linked behind unvisited entries. */
+        epoll->pending_head = NULL;
         epoll->scan_owner = 0;
         if (epoll->ready_head) epoll_notify(epoll);
     }
@@ -804,24 +809,59 @@ struct epoll_output {
 /* The association lock prevents final release from unlinking the target.
  * Only use readiness snapshots that cannot wait or take another object lock.
  * Limit the nonfaulting copy to one page and eight records per lock hold. */
+static inline bool epoll_snapshot_locked(struct kernel_epoll_item *item,
+    struct linux_epoll_event *event)
+{
+    struct kernel_open_file_description *target = item->target_file;
+    if (!item->linked || item->oneshot_disarmed || !target ||
+        !__atomic_load_n(&target->references, __ATOMIC_RELAXED)) return false;
+    uint32_t ready;
+    if (target->kind == KERNEL_OPEN_FILE_KIND_EVENTFD) {
+        ready = kernel_event_counter_snapshot(target) &
+            (item->events | KERNEL_POLLERR | KERNEL_POLLHUP);
+    } else if (!epoll_stream_snapshot(target, item->events, &ready)) return false;
+    if (!ready) return false;
+    *event = (struct linux_epoll_event){.events=ready, .data=item->data};
+    return true;
+}
+
+/* A single result can finish before releasing state. No candidate or
+ * user translation survives the lock, so there is no pending scan to abort. */
+static inline int epoll_try_one(struct kernel_epoll *epoll, struct kernel_mm *mm,
+    uint64_t address, int maximum, int immediate)
+{
+    EPOLL_STATE(irq);
+    struct kernel_epoll_item *item = epoll->ready_head;
+    if (!item || epoll->scan_owner) return immediate ? 0 : -1;
+    if (maximum > 1 && item->ready_next) return -1;
+    struct linux_epoll_event event;
+    if (!epoll_snapshot_locked(item, &event) ||
+        (address & BOAROS_PAGE_MASK) > BOAROS_PAGE_SIZE - sizeof(event) ||
+        kernel_user_range_check(address, sizeof(event)) ||
+        kernel_copy_to_user_nofault_locked(mm, address, &event, sizeof(event)) != sizeof(event))
+        return -1;
+    if (item->events & (KERNEL_EPOLLONESHOT | KERNEL_EPOLLET)) {
+        epoll_remove_from_ready_list(epoll, item);
+        if (item->events & KERNEL_EPOLLONESHOT) item->oneshot_disarmed = 1;
+    } else epoll_rotate_ready(epoll, item);
+    if (epoll->ready_head) epoll_notify(epoll);
+    return 1;
+}
+
 static unsigned epoll_copy_ready_locked(struct kernel_epoll *epoll, struct epoll_output *out)
 {
     struct linux_epoll_event events[8];
     size_t n = 0, limit = (BOAROS_PAGE_SIZE - (out->address & BOAROS_PAGE_MASK)) / sizeof(*events);
     if (limit > out->remaining) limit = out->remaining;
     if (limit > sizeof(events)/sizeof(*events)) limit = sizeof(events)/sizeof(*events);
-    for (struct kernel_epoll_item *item = epoll->ready_head; item && n < limit;
-         item = item->ready_next) {
-        struct kernel_open_file_description *target = item->target_file;
-        if (!item->linked || item->oneshot_disarmed || !target ||
-            !__atomic_load_n(&target->references, __ATOMIC_RELAXED)) break;
-        uint32_t ready;
-        if (target->kind == KERNEL_OPEN_FILE_KIND_EVENTFD) {
-            ready = kernel_event_fd_poll(target, item->events, NULL) &
-                (item->events | KERNEL_POLLERR | KERNEL_POLLHUP);
-        } else if (!epoll_stream_snapshot(target, item->events, &ready)) break;
-        if (!ready) break;
-        events[n++] = (struct linux_epoll_event){.events=ready, .data=item->data};
+    struct kernel_epoll_item *last = NULL;
+    uint32_t interests = 0;
+    for (struct kernel_epoll_item *item = epoll->ready_head;
+         item && item != epoll->pending_head && n < limit; item = item->ready_next) {
+        if (!epoll_snapshot_locked(item, &events[n])) break;
+        last = item;
+        interests |= item->events;
+        n++;
     }
     size_t length = n * sizeof(*events);
     if (!n || kernel_user_range_check(out->address,length)) return 0;
@@ -829,11 +869,16 @@ static unsigned epoll_copy_ready_locked(struct kernel_epoll *epoll, struct epoll
     /* A short copy leaves the first incomplete record on the ready list.
      * The ordinary delivery path resolves any fault outside this lock. */
     unsigned delivered = bytes / sizeof(*events);
+    if (delivered == n && !(interests & (KERNEL_EPOLLONESHOT | KERNEL_EPOLLET))) {
+        if (!epoll->pending_head) epoll->pending_head = epoll->ready_head;
+        epoll_rotate_ready(epoll, last);
+        return delivered;
+    }
     for (unsigned i = 0; i < delivered; ++i) {
         struct kernel_epoll_item *item = epoll->ready_head;
         epoll_remove_from_ready_list(epoll,item);
         if (item->events & KERNEL_EPOLLONESHOT) item->oneshot_disarmed = 1;
-        else if (!(item->events & KERNEL_EPOLLET)) epoll_pending_add(epoll,item);
+        else if (!(item->events & KERNEL_EPOLLET)) epoll_ready_add(epoll, item, true);
     }
     return delivered;
 }
@@ -847,7 +892,8 @@ static enum epoll_candidate_status epoll_candidate_refresh(
     struct kernel_epoll *epoll = request->epoll;
     EPOLL_STATE(irq);
     struct kernel_epoll_item *item = request->observing ? request->current : epoll->ready_head;
-    if (!item || (!request->observing && !request->scanning && epoll->scan_owner)) {
+    if (!item || (!request->observing && (item == epoll->pending_head ||
+            (!request->scanning && epoll->scan_owner)))) {
         epoll_state_release(&irq);
         return EPOLL_CANDIDATE_EMPTY;
     }
@@ -938,18 +984,20 @@ static int epoll_candidate_finish(struct kernel_epoll_wait_request *request,
             candidate->control == item->control_generation &&
             candidate->notification == item->notification_generation) {
             epoll_remove_from_ready_list(epoll, item);
-            epoll_remove_from_pending_list(epoll, item);
             pruned = 1;
         }
     } else {
         if (item->linked && candidate->control == item->control_generation) {
-            if (delivered && (candidate->interest & KERNEL_EPOLLONESHOT)) item->oneshot_disarmed = 1;
-            else if (preserve || (delivered && !(candidate->interest & KERNEL_EPOLLET)))
-                epoll_pending_add(epoll, item);
+            if (delivered && (candidate->interest & KERNEL_EPOLLONESHOT)) {
+                item->oneshot_disarmed = 1;
+                /* A callback may have requeued this item during usercopy. */
+                epoll_remove_from_ready_list(epoll, item);
+            } else if (preserve || (delivered && !(candidate->interest & KERNEL_EPOLLET)))
+                epoll_ready_add(epoll, item, true);
         }
         if (item->linked && (candidate->control != item->control_generation ||
                             candidate->notification != item->notification_generation))
-            epoll_pending_add(epoll, item);
+            epoll_ready_add(epoll, item, true);
     }
     request->current = 0;
     if (!request->observing) item->in_scan = 0;
@@ -1009,7 +1057,7 @@ static int epoll_observe_next(struct kernel_epoll_wait_request *request,
         cursor->fd = item->target_fd; cursor->file = (uintptr_t)item->target_file; cursor->started = 1;
         int candidate = !(cursor->skip && cursor->fd == cursor->skip_fd && cursor->file == cursor->skip_file) &&
             item->linked && !item->oneshot_disarmed &&
-            (item->on_ready_list || item->on_pending_list || item->in_scan);
+            (item->on_ready_list || item->in_scan);
         if (candidate) {
             if (item->references == UINT32_MAX) __builtin_trap();
             item->references++;
@@ -1110,6 +1158,28 @@ static enum kernel_files_status epoll_pwait_deadline(
         return KERNEL_FILES_STATUS_OK;
     }
 
+#if ARCH_UACCESS_NATIVE
+    /* The current task alone can replace slots in its private table.
+     * A shared table or any faultable continuation needs a real reference. */
+    if (!user_sigmask && files == &task->files && task == arch_current_thread_get() &&
+        task->arch.user_mode == 1U &&
+        __atomic_load_n(&files->record->references, __ATOMIC_ACQUIRE) == 1U &&
+        (uint64_t)epfd < files->record->statistics.capacity) {
+        struct kernel_open_file_description *file = files->record->slots[epfd].description;
+        if (file && file->kind == KERNEL_OPEN_FILE_KIND_EPOLL && file->epoll) {
+            struct kernel_epoll *instance = file->epoll;
+            /* Only a hint. The lock protects the actual list and item. */
+            if (maxevents == 1 || __atomic_load_n(&instance->ready_head, __ATOMIC_RELAXED) ==
+                                  __atomic_load_n(&instance->ready_tail, __ATOMIC_RELAXED)) {
+                int delivered = epoll_try_one(instance, mm, user_events, maxevents, immediate);
+                if (delivered >= 0) {
+                    *linux_result = delivered;
+                    return KERNEL_FILES_STATUS_OK;
+                }
+            }
+        }
+    }
+#endif
     pin_status = kernel_files_pin_data(files, epfd, &epoll_file, linux_result);
     if (pin_status != KERNEL_FILES_STATUS_OK || epoll_file == 0) {
         return pin_status;

@@ -1,6 +1,6 @@
 #include <kernel/aio.h>
 #include <kernel/credentials.h>
-#include "open_file_internal.h"
+#include "event_fd_internal.h"
 #include <kernel/avl.h>
 #include <stddef.h>
 #include "files/private.h"
@@ -22,14 +22,6 @@
 #define EVENT_SEMAPHORE 1U
 #define EVENT_NONBLOCK 04000U
 #define EVENT_CLOEXEC 02000000U
-struct kernel_event_fd {
-    /* The OFD allocation owns this object; dup/fork share exactly this counter. */
-    struct kernel_open_file_description file;
-    struct kernel_raw_lock lock;
-    struct kernel_wait_queue waiters;
-    uint64_t count;
-    uint32_t semaphore;
-};
 struct kernel_counter_fd {
     struct kernel_event_fd event;
     struct kernel_wait_queue readers,writers;
@@ -283,19 +275,13 @@ void kernel_event_fd_signal(struct kernel_open_file_description *file)
     if (wake_poll) kernel_wait_cursor_wake(&poll,1);
     if (wake_readers) kernel_wait_cursor_wake(&readers,1);
 }
-static inline uint32_t counter_ready(uint64_t count)
-{
-    return (count==UINT64_MAX ? KERNEL_POLLERR : 0U) |
-        (count ? KERNEL_POLLIN : 0U) | (count<UINT64_MAX-1 ? KERNEL_POLLOUT : 0U);
-}
-
 uint32_t kernel_event_fd_poll(struct kernel_open_file_description *file,uint32_t requested,struct kernel_wait_queue **queue)
 {
     struct kernel_event_fd *event=event_of(file);
     /* A pure eventfd query samples one word. Writers serialize the update
      * with waiter registration and publish it before notifying observers. */
     if (!queue && !is_timer(event))
-        return counter_ready(__atomic_load_n(&event->count,__ATOMIC_ACQUIRE));
+        return kernel_event_counter_snapshot(file);
     KERNEL_RAW_SCOPE(guard,event_lock(event));
     if (queue) {
         *queue=&event->waiters;

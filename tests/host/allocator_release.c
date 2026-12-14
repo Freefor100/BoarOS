@@ -590,20 +590,29 @@ static void test_batch_allocation(void)
         }
         assert(!physical_page_allocator_audit(&allocator));
     }
-    for (unsigned borrowed=0;borrowed<2;borrowed++) {
-        uint64_t first;
-        uint64_t run[8];
-        assert(!physical_page_allocate_contiguous(&allocator,3,&first));
-        for (unsigned i=0;i<8;i++) run[i]=first+(7U-i)*BOAROS_PAGE_SIZE;
-        if (borrowed) assert(!physical_page_acquire(&allocator,run[1]));
-        physical_page_release_batch(&allocator,run,8);
-        assert(physical_page_available(&allocator)==initial-borrowed);
-        if (borrowed) {
-            uint32_t remaining;
-            assert(!physical_page_reference_count(&allocator,run[1],&remaining) && remaining==1);
-            assert(!physical_page_release(&allocator,run[1]));
+    /* A packed level may start or end in the byte of another subtree. */
+    for (unsigned order=2;order<=4;order++) {
+        unsigned n=1U<<order;
+        for (unsigned reverse=0;reverse<2;reverse++) {
+            for (unsigned borrowed=0;borrowed<2;borrowed++) {
+                uint64_t first,run[16],neighbor;
+                assert(!physical_page_allocate_contiguous(&allocator,order,&first));
+                assert(!physical_page_allocate(&allocator,&neighbor));
+                for (unsigned i=0;i<n;i++)
+                    run[i]=first+(reverse?n-1U-i:i)*BOAROS_PAGE_SIZE;
+                if (borrowed) assert(!physical_page_acquire(&allocator,run[n/2]));
+                physical_page_release_batch(&allocator,run,n);
+                assert(physical_page_available(&allocator)==initial-borrowed-1);
+                uint32_t remaining;
+                assert(!physical_page_reference_count(&allocator,neighbor,&remaining) && remaining==1);
+                if (borrowed) {
+                    assert(!physical_page_reference_count(&allocator,run[n/2],&remaining) && remaining==1);
+                    assert(!physical_page_release(&allocator,run[n/2]));
+                }
+                assert(!physical_page_release(&allocator,neighbor));
+                assert(!physical_page_allocator_audit(&allocator));
+            }
         }
-        assert(!physical_page_allocator_audit(&allocator));
     }
     void *slots[16];
     assert(kernel_heap_allocate_zeroed_batch_nosleep(&heap, 16, 512, slots) == 16);

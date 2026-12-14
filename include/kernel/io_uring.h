@@ -50,6 +50,7 @@ int64_t kernel_files_uring_fixed_rw(struct kernel_files *,
 enum kernel_uring_issue {
     KERNEL_URING_WORKER,
     KERNEL_URING_INLINE,
+    KERNEL_URING_WORKER_RESIDENT,
     KERNEL_URING_RETRY
 };
 int64_t kernel_files_uring_regular_rw(struct kernel_files *,struct kernel_mm *,

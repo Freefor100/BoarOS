@@ -107,6 +107,17 @@ static void page_work_end(struct page_work *work)
     struct page_work name __attribute__((cleanup(page_work_end))) = {0}; \
     page_work_begin(&name, (allocator))
 
+/* Borrowing a COW source and returning both base-page references never
+ * schedule or call into the compound-page recycler. On UP the IRQ mask
+ * excludes all other allocator users for these bounded operations. */
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_COST_DIAGNOSTICS && !BOAROS_LOCK_DEBUG
+#define PAGE_REFERENCE_SCOPE(name, allocator) \
+    KERNEL_IRQ_SCOPE(name##_irq); \
+    struct page_work name = {0}
+#else
+#define PAGE_REFERENCE_SCOPE(name, allocator) PAGE_METADATA_SCOPE(name, allocator)
+#endif
+
 static void page_checked(struct page_work *work)
 {
 #if BOAROS_COST_DIAGNOSTICS
@@ -1650,10 +1661,10 @@ static bool take_local_base(uint64_t *slot, uint64_t *address)
     uint64_t range = __atomic_load_n(slot, __ATOMIC_RELAXED);
     while (range) {
         unsigned count = range & BOAROS_PAGE_MASK;
-        uint64_t remaining = count > 1 ? range - 1 : 0;
+        uint64_t remaining = count > 1 ? range + BOAROS_PAGE_SIZE - 1 : 0;
         if (__atomic_compare_exchange_n(slot, &range, remaining, false,
                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *address = (range & ~(uint64_t)BOAROS_PAGE_MASK) + (count - 1U) * BOAROS_PAGE_SIZE;
+            *address = range & ~(uint64_t)BOAROS_PAGE_MASK;
             return true;
         }
     }
@@ -1705,6 +1716,16 @@ int physical_page_try_base(struct physical_page_allocator *a, uint64_t *address)
 #endif
     if (!address || !allocator_initialized(a) || !physical_page_allocator_is_finalized(a)) __builtin_trap();
     kernel_assert_can_block();
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_COST_DIAGNOSTICS && !BOAROS_LOCK_DEBUG
+    /* The spare is already allocated. Only the stack index changes. */
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        if (a->base_spare_count) {
+            *address = a->base_spares[--a->base_spare_count];
+            return 1;
+        }
+    }
+#endif
     struct physical_page_reclaim_hooks hooks = {0};
     uint64_t available = 0;
     int supplied = 0;
@@ -1889,8 +1910,9 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
         physical_page_release_fatal(a, address, order, "available-count", address);
     struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[owner.first]);
     if(charge)kernel_cgroup_memory_release(charge,pages);
-    tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
-    mark_head(a, owner.first, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
+    /* A parent that merges again never becomes a free-list head. Clear
+     * children on the way up and publish the final free node once. */
+    uint32_t original=owner.first;
     while (owner.order < owner.root->order)
     {
         uint64_t sibling = (owner.node & 1U) ? owner.node + 1 : owner.node - 1;
@@ -1913,9 +1935,6 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
             if (buddy < owner.first)
                 owner.first = buddy;
             owner.order++;
-            tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
-            mark_head(a, owner.first, owner.order, PHYSICAL_PAGE_STATE_FREE_HEAD,
-                      work);
         }
         else
         {
@@ -1930,6 +1949,10 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
             break;
         }
     }
+    if (owner.first!=original)
+        mark_head(a, original, order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
+    tree_set(a, owner.root, owner.node, BUDDY_FREE, work);
+    mark_head(a, owner.first, owner.order, PHYSICAL_PAGE_STATE_FREE_HEAD, work);
     if (!free_insert(a, owner.first, owner.order, work))
         physical_page_release_fatal(a, address, order, "free-list-insert",
                                     owner_address(&owner));
@@ -2225,6 +2248,49 @@ static int physical_page_release_pair(struct physical_page_allocator *a,uint64_t
     return 1;
 }
 
+/* One level of an aligned subtree occupies contiguous three-bit fields.
+ * Up to 16 nodes fit in seven bytes, including an unaligned first bit.
+ * Validate the whole level before changing anything in the subtree. */
+static inline int tree_level_matches(const struct physical_page_allocator *a,
+    const struct physical_page_root *root, uint64_t first, unsigned count,
+    unsigned state, struct page_work *work)
+{
+    uint64_t index=root->node_offset+first;
+    if (first+count>2*order_page_count(root->order)-1 || index+count>a->tree_nodes)
+        __builtin_trap();
+    uint64_t start=index*3;
+    unsigned shift=start&7U;
+    const unsigned char *p=a->tree+(start>>3);
+    uint64_t bits=0;
+    for (unsigned i=0;i<shift+count*3U;i+=8)
+        bits|=(uint64_t)*p++<<i;
+    uint64_t mask=(UINT64_C(1)<<(3*count))-1;
+#if BOAROS_COST_DIAGNOSTICS
+    work->checked+=count;
+#else
+    (void)work;
+#endif
+    return ((bits>>shift)&mask)==(mask/7U)*state;
+}
+
+static inline void tree_clear_level(struct physical_page_allocator *a,
+    const struct physical_page_root *root,uint64_t first,unsigned count,struct page_work *work)
+{
+    uint64_t bit=(root->node_offset+first)*3;
+    unsigned shift=bit&7U;
+    unsigned char *p=a->tree+(bit>>3);
+    uint64_t mask=((UINT64_C(1)<<(3*count))-1)<<shift;
+    do {
+        *p++ &= (unsigned char)~mask;
+        mask>>=8;
+    } while (mask);
+#if BOAROS_COST_DIAGNOSTICS
+    work->written+=count;
+#else
+    (void)work;
+#endif
+}
+
 /* An ordered run can retire its complete subtree with one free-list insert.
  * Only base pages whose sole owner is returning in this batch may join. */
 static unsigned release_contiguous_base_pages(struct physical_page_allocator *a,
@@ -2253,20 +2319,18 @@ static unsigned release_contiguous_base_pages(struct physical_page_allocator *a,
         for (unsigned i = 0; i < pages; i++) {
             const struct physical_page_metadata *m = &a->metadata[first+i];
             if (m->state != PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || m->order ||
-                m->reference_count != 1 || m->cache_state ||
-                tree_get(a,root,leaf+i,work) != BUDDY_ALLOCATED)
+                m->reference_count != 1 || m->cache_state || !head_links_valid(m))
                 return 0;
         }
+        if (!tree_level_matches(a,root,leaf,pages,BUDDY_ALLOCATED,work)) return 0;
         uint64_t parent = leaf;
         for (unsigned width = pages; width > 1;) {
             parent = (parent - 1U) / 2U;
             width >>= 1;
-            for (unsigned i = 0; i < width; i++)
-                if (tree_get(a,root,parent+i,work)!=BUDDY_SPLIT) return 0;
+            if (!tree_level_matches(a,root,parent,width,BUDDY_SPLIT,work)) return 0;
         }
         for (unsigned width = pages; width > 1; width >>= 1) {
-            for (unsigned i = 0; i < width; i++)
-                tree_set(a,root,leaf+i,BUDDY_INACTIVE,work);
+            tree_clear_level(a,root,leaf,width,work);
             leaf = (leaf - 1U) / 2U;
         }
         struct buddy_owner owner = {root,leaf,first,order,BUDDY_ALLOCATED};
@@ -2289,8 +2353,8 @@ void physical_page_release_batch(struct physical_page_allocator *a,
             physical_page_release_bootstrap(a, addresses[i]);
         return;
     }
-    PAGE_METADATA_SCOPE(work, a);
     if (count == 2 && addresses[0] == addresses[1]) {
+        PAGE_REFERENCE_SCOPE(work, a);
         uint32_t page;
         if (page_lookup_work(a, addresses[0], NULL, &page, &work)) {
             struct physical_page_metadata *metadata = &a->metadata[page];
@@ -2305,6 +2369,7 @@ void physical_page_release_batch(struct physical_page_allocator *a,
         physical_page_release_buddy(a, addresses[0], 0U, 2, &work);
         return;
     }
+    PAGE_METADATA_SCOPE(work, a);
     const struct physical_page_root *root = NULL;
     uint64_t length = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -2385,7 +2450,7 @@ static void acquire_order_locked(struct physical_page_allocator *a,uint64_t addr
 uint32_t physical_page_cow_borrow_order(struct physical_page_allocator *a,
     uint64_t address, uint32_t order)
 {
-    PAGE_METADATA_SCOPE(work,a);
+    PAGE_REFERENCE_SCOPE(work,a);
     uint32_t page;
     uint32_t *references=page_references_locked(a,address,&page,&work);
     if (a->metadata[page].order != order) __builtin_trap();

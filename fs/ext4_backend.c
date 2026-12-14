@@ -219,6 +219,11 @@ static int journal_publish_locked(struct lwext4_mount_adapter *adapter)
     int error = prior ? prior : mount_error(adapter);
     if (journal_progress_current(adapter, journal, error)) return 0;
 
+    /* The first commit starts the age timer. While it is armed, a new
+     * commit only needs the checkpoint worker if a batch is ready now.
+     * Evaluate journal pressure before taking the waiter lock. */
+    bool ready = __atomic_load_n(&adapter->published_durable, __ATOMIC_RELAXED) !=
+        journal->durable_sequence && jbd_journal_checkpoint_ready(journal);
     int wake_commit = 0, wake_checkpoint = 0, complete;
     {
         KERNEL_TASK_LOCK_SCOPE(guard, &adapter->journal_control);
@@ -233,7 +238,7 @@ static int journal_publish_locked(struct lwext4_mount_adapter *adapter)
         __atomic_store_n(&adapter->published_ordered_release, journal->ordered_release_sequence, __ATOMIC_RELAXED);
         __atomic_store_n(&adapter->published_error, error, __ATOMIC_RELAXED);
         complete = committed || failed;
-        if (complete) {
+        if (failed || (committed && (!adapter->checkpoint_armed || ready))) {
             wake_checkpoint = !adapter->checkpoint_requested;
             adapter->checkpoint_requested = 1;
         }
@@ -303,6 +308,7 @@ static void journal_idle(struct lwext4_mount_adapter *adapter, int checkpoint, u
             !(checkpoint ? adapter->checkpoint_requested : adapter->journal_requested);
         if (needed && kernel_wait_prepare(checkpoint ? &adapter->checkpoint_work :
             &adapter->journal_work, deadline, 0, &token)) __builtin_trap();
+        if (checkpoint) adapter->checkpoint_armed = needed && deadline;
     }
     if (needed) {
         enum kernel_wait_wake_reason reason;
@@ -1705,6 +1711,7 @@ static void journal_checkpoint_worker(void *context)
         {
             KERNEL_TASK_LOCK_SCOPE(guard, &adapter->journal_control);
             adapter->checkpoint_requested = 0;
+            adapter->checkpoint_armed = false;
             stopping = adapter->journal_stopping;
         }
         if (stopping) break;

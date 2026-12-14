@@ -43,10 +43,9 @@ riscv_trap_entry:
 #endif
     ld t0, RISCV_THREAD_STATE_USER_SP(tp)
     sd t0, RISCV_TRAP_FRAME_SP(sp)
-    csrr t0, sscratch
+    csrrw t0, sscratch, zero
     sd t0, RISCV_TRAP_FRAME_TP(sp)
     sd tp, RISCV_TRAP_FRAME_KERNEL_TP(sp)
-    csrw sscratch, zero
 
 .Lsave_common:
     sd ra, RISCV_TRAP_FRAME_RA(sp)
@@ -99,7 +98,11 @@ riscv_trap_entry:
     sd t0, RISCV_TRAP_FRAME_SEPC(sp)
     csrr t0, scause
     sd t0, RISCV_TRAP_FRAME_SCAUSE(sp)
+    /* ECALL reports a zero trap value. Other causes retain stval. */
+    addi t0, t0, -RISCV_SCAUSE_USER_ECALL
+    beqz t0, .Lsave_tval
     csrr t0, stval
+.Lsave_tval:
     sd t0, RISCV_TRAP_FRAME_STVAL(sp)
 
     mv a0, sp

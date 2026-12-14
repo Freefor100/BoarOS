@@ -902,7 +902,7 @@ int main(void)
     range_retirement(1,0);
     unsigned compact=range_retirement(192,0);
     unsigned fallback=range_retirement(192,1);
-    assert(compact < fallback);
+    assert(compact == 1 && compact < fallback);
     retirement();
 #else
     assert(!kernel_mm_munmap(&mm[0], address, BOAROS_PAGE_SIZE));
