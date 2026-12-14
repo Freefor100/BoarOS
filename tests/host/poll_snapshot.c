@@ -110,8 +110,11 @@ enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm,void *to,u
 { (void)mm;*copied=0;if(from<4096)return KERNEL_UACCESS_STATUS_FAULT;memcpy(to,(void *)(uintptr_t)from,n);*copied=n;return KERNEL_UACCESS_STATUS_OK; }
 enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *mm,uint64_t to,const void *from,size_t n,size_t *copied)
 { (void)mm;*copied=0;if(to<4096)return KERNEL_UACCESS_STATUS_FAULT;memcpy((void *)(uintptr_t)to,from,n);*copied=n;return KERNEL_UACCESS_STATUS_OK; }
+int kernel_files_poll_immediate(struct kernel_files *files,struct kernel_pollfd *fds,uint32_t count)
+{ (void)files;(void)fds;return count ? -1 : 0; }
 int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint64_t *readfds,
     const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
+    uint64_t *out_read,uint64_t *out_write,bool immediate,
     struct kernel_open_file_description **small_snapshot)
 {
     (void)files;
@@ -126,7 +129,11 @@ int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint
         *ready += !!(readfds[word] & bit) + !!(writefds[word] & bit);
     }
     if (*count && target_kind != KERNEL_OPEN_FILE_KIND_REGULAR) *ready = -1;
-    if (small_snapshot && *ready < 0 && *count <= KERNEL_POLL_STACK_CAPACITY) {
+    if (*ready>0) {
+        memcpy(out_read,readfds,8*KERNEL_FILES_BITMAP_WORDS(nfds));
+        memcpy(out_write,writefds,8*KERNEL_FILES_BITMAP_WORDS(nfds));
+    }
+    if (small_snapshot && (*ready<0 || (!immediate && !*ready)) && *count <= KERNEL_POLL_STACK_CAPACITY) {
         for (unsigned i = 0; i < *count; i++) {
             small_snapshot[i] = &target;
             refs++;

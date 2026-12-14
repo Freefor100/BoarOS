@@ -183,7 +183,7 @@ static enum kernel_syscall_status syscall_handle_sysinfo(struct kernel_task *cal
     struct linux_sysinfo info = {0};
     struct kernel_memory_statistics memory;
     uintptr_t irq = arch_interrupt_save();
-    kernel_memory_snapshot(mm->allocator, &memory);
+    kernel_memory_totals(mm->allocator, &memory);
     kernel_scheduler_system_statistics(info.loads, &info.procs);
     uint64_t ns = kernel_time_monotonic_ns();
     info.uptime = ns / 1000000000 + (ns % 1000000000 != 0);

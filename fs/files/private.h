@@ -167,8 +167,10 @@ static inline int select_next_fd(struct select_fd_iterator *iterator)
 }
 
 void kernel_files_pin_poll(struct kernel_files *, struct poll_active *, uint32_t count);
+int kernel_files_poll_immediate(struct kernel_files *, struct kernel_pollfd *, uint32_t);
 int kernel_files_scan_select(struct kernel_files *,unsigned nfds,const uint64_t *readfds,
     const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
+    uint64_t *out_read, uint64_t *out_write, bool immediate,
     struct kernel_open_file_description **small_snapshot);
 
 /* 成功find取得独占预留；调用者随后安装或取消，不能遗弃编号owner。 */

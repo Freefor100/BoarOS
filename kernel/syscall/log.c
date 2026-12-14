@@ -21,9 +21,14 @@ enum kernel_syscall_status syscall_handle_syslog(
     struct kernel_task *caller, const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded)
 {
-    KERNEL_SERVICE_SCOPE(service);
     int action = (int)request->arguments[0], length = (int)request->arguments[2];
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    /* SYSLOG_ACTION_SIZE_BUFFER is public and independent of ring state. */
+    if (action==10) {
+        decoded->value=KERNEL_LOG_CAPACITY;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
+    KERNEL_SERVICE_SCOPE(service);
     const struct kernel_credentials *cred=kernel_credentials_current();
     int privileged=kernel_credentials_capable(cred,KERNEL_CAP_SYSLOG);
     if(!privileged && action!=3 && action!=10) {

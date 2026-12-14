@@ -3,6 +3,7 @@
 #include <kernel/async_io.h>
 #include "private.h"
 #include "../open_file_internal.h"
+#include "../event_fd_internal.h"
 #include "../lease.h"
 #include "../pipe_internal.h"
 #include "../record_lock.h"
@@ -891,13 +892,50 @@ void kernel_files_pin_poll(struct kernel_files *files, struct poll_active *activ
     }
 }
 
+/* The slot keeps its description live until the file table guard drops.
+ * Only sample state that requires neither an object lock nor a callback. */
+static inline int poll_slot_ready(const struct kernel_open_file_description *file)
+{
+    if (!file || file->kind==KERNEL_OPEN_FILE_KIND_PATH) return KERNEL_POLLNVAL;
+    if (file->device) return -1;
+    switch (file->kind) {
+    case KERNEL_OPEN_FILE_KIND_EVENTFD:
+        return kernel_event_counter_snapshot(file);
+    case KERNEL_OPEN_FILE_KIND_REGULAR:
+    case KERNEL_OPEN_FILE_KIND_DIRECTORY:
+    case KERNEL_OPEN_FILE_KIND_GENERATED:
+    case KERNEL_OPEN_FILE_KIND_BLOCK:
+        return KERNEL_POLLIN|KERNEL_POLLOUT|KERNEL_POLLRDNORM|KERNEL_POLLWRNORM;
+    default:
+        return -1;
+    }
+}
+
+int kernel_files_poll_immediate(struct kernel_files *files,struct kernel_pollfd *fds,uint32_t count)
+{
+    int ready=0;
+    for (uint32_t first=0;first<count;first+=64) {
+        uint32_t end=count-first>64 ? first+64 : count;
+        KERNEL_FILES_SCOPE(guard,files);
+        for (uint32_t i=first;i<end;i++) {
+            struct kernel_pollfd *p=&fds[i];
+            int mask=p->fd<0 ? 0 : poll_slot_ready(lookup_locked(files,p->fd));
+            if (mask<0) return -1;
+            p->revents=mask & (p->events|KERNEL_POLLERR|KERNEL_POLLHUP|KERNEL_POLLNVAL);
+            ready+=p->revents!=0;
+        }
+    }
+    return ready;
+}
+
 int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint64_t *readfds,
     const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
+    uint64_t *out_read, uint64_t *out_write, bool immediate,
     struct kernel_open_file_description **small_snapshot)
 {
     enum { SELECT_BATCH = 64 };
     unsigned descriptors = 0, ready_bits = 0;
-    int regular_only = 1;
+    bool direct = true;
     struct kernel_open_file_description *candidates[KERNEL_POLL_STACK_CAPACITY];
     struct select_fd_iterator iterator = {
         .readfds = readfds, .writefds = writefds, .exceptfds = exceptfds,
@@ -910,19 +948,31 @@ int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint
         for (unsigned visited = 0; visited < SELECT_BATCH && fd >= 0; visited++) {
             struct kernel_open_file_description *file = lookup_locked(files, fd);
             if (!file) return -KERNEL_EBADF;
-            if (file->kind != KERNEL_OPEN_FILE_KIND_REGULAR || file->device)
-                regular_only = 0;
             if (small_snapshot && descriptors < KERNEL_POLL_STACK_CAPACITY)
                 candidates[descriptors] = file;
             descriptors++;
-            unsigned word = (unsigned)fd / 64U;
-            uint64_t mask = UINT64_C(1) << ((unsigned)fd % 64U);
-            ready_bits += !!(readfds[word] & mask) + !!(writefds[word] & mask);
+            if (direct) {
+                int events=poll_slot_ready(file);
+                if (events<0 || (events & KERNEL_POLLNVAL)) direct=false;
+                else {
+                    unsigned word=(unsigned)fd / 64U;
+                    uint64_t bit=UINT64_C(1) << ((unsigned)fd % 64U);
+                    if ((readfds[word]&bit) && (events&(KERNEL_POLLIN|KERNEL_POLLERR))) {
+                        out_read[word]|=bit;
+                        ready_bits++;
+                    }
+                    if ((writefds[word]&bit) && (events&(KERNEL_POLLOUT|KERNEL_POLLERR))) {
+                        out_write[word]|=bit;
+                        ready_bits++;
+                    }
+                }
+            }
             fd = select_next_fd(&iterator);
         }
         /* Every small-set candidate was validated under this same guard,
          * even if the selected descriptors occupy different bitmap words. */
-        if (fd < 0 && small_snapshot && !regular_only && descriptors <= KERNEL_POLL_STACK_CAPACITY) {
+        if (fd < 0 && small_snapshot && (!direct || (!immediate && !ready_bits)) &&
+            descriptors <= KERNEL_POLL_STACK_CAPACITY) {
             for (unsigned i = 0; i < descriptors; i++) {
                 if (kernel_open_file_acquire(candidates[i]) != KERNEL_OPEN_FILE_STATUS_OK)
                     __builtin_trap();
@@ -931,7 +981,11 @@ int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint
         }
     }
     *count = descriptors;
-    *ready = regular_only ? (int)ready_bits : -1;
+    if (!direct && ready_bits) {
+        memset(out_read,0,iterator.words*sizeof(*out_read));
+        memset(out_write,0,iterator.words*sizeof(*out_write));
+    }
+    *ready = direct ? (int)ready_bits : -1;
     return 0;
 }
 

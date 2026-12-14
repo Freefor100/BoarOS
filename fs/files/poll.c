@@ -453,14 +453,10 @@ enum kernel_files_status kernel_files_ppoll(
         }
     }
 
-    int ret = core_poll_run(files,
-                            task,
-                            pfds,
-                            (uint32_t)nfds,
-                            target_monotonic_ns,
-                            immediate,
-                            mask_modified,
-                            saved_mask,NULL);
+    int ret=immediate ? kernel_files_poll_immediate(files,pfds,(uint32_t)nfds) : -1;
+    if (ret>=0) poll_restore_sigmask(task,saved_mask,mask_modified,0);
+    else ret=core_poll_run(files,task,pfds,(uint32_t)nfds,target_monotonic_ns,
+                           immediate,mask_modified,saved_mask,NULL);
 
     if (ret >= 0 && nfds > 0U) {
         size_t copied = 0U;
@@ -645,15 +641,13 @@ enum kernel_files_status kernel_files_pselect6(
         in_efds[words-1]&=mask;
     }
     unsigned count;
-    int regular_ready;
+    int snapshot_ready;
     struct kernel_open_file_description *small_snapshot[KERNEL_POLL_STACK_CAPACITY]={0};
     ret=kernel_files_scan_select(files,(unsigned)nfds,in_rfds,in_wfds,in_efds,
-        &count,&regular_ready,small_snapshot);
+        &count,&snapshot_ready,out_rfds,out_wfds,immediate,small_snapshot);
     if (ret) goto cleanup;
-    if (regular_ready>0 || (immediate && regular_ready==0)) {
-        memcpy(out_rfds,in_rfds,bytes);
-        memcpy(out_wfds,in_wfds,bytes);
-        total_bits=regular_ready;
+    if (snapshot_ready>0 || (immediate && snapshot_ready==0)) {
+        total_bits=snapshot_ready;
         poll_restore_sigmask(task,saved_mask,mask_modified,0);
         sigmask_restored=1;
         goto copy_fds;

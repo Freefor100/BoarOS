@@ -37,7 +37,8 @@ void kernel_task_io_buffer_release(struct kernel_task_io_buffer *buffer)
     scratch_live=0;scratch_releases++;*buffer=(struct kernel_task_io_buffer){0};
 }
 void kernel_assert_can_block(void) { }
-int kernel_random_wait_ready(int nonblock) { (void)nonblock;return 0; }
+int kernel_random_ready(void) { return 1; }
+int kernel_random_wait_ready(int nonblock) { (void)nonblock;abort(); }
 enum kernel_task_status kernel_task_mm_borrow_mutable(struct kernel_task *task,struct kernel_mm **out)
 { (void)task;*out=&memory;return KERNEL_TASK_STATUS_OK; }
 enum kernel_uaccess_status kernel_user_range_check(uint64_t address,size_t size)

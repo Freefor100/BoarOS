@@ -281,6 +281,27 @@ static void pressure_wait(void *context)
     current_task = 0;
 }
 static uint32_t *reclaim_depth(void) { return &contexts[current_task].reclaim_depth; }
+static unsigned snapshots;
+static void snapshot_pages(void *context,struct kernel_memory_statistics *out)
+{
+    assert(context==&allocator);
+    snapshots++;
+    out->reclaimable=BOAROS_PAGE_SIZE;
+}
+static void totals_case(void)
+{
+    setup();
+    assert(!physical_page_allocator_set_reclaimer(&allocator,&(struct physical_page_reclaim_hooks){
+        .reclaim=pressure_reclaim,.snapshot=snapshot_pages,.context=&allocator}));
+    struct kernel_memory_statistics basic,full;
+    kernel_memory_totals(&allocator,&basic);
+    assert(!snapshots && basic.free==initial_free*BOAROS_PAGE_SIZE);
+    kernel_memory_snapshot(&allocator,&full);
+    assert(snapshots==1 && full.reclaimable==BOAROS_PAGE_SIZE);
+    assert(basic.total==full.total && basic.free==full.free &&
+           basic.shared==full.shared && basic.buffers==full.buffers);
+    assert(!physical_page_allocator_clear_reclaimer(&allocator));
+}
 static void pressure_case(uintptr_t enabled)
 {
     setup();
@@ -346,6 +367,7 @@ int main(void)
     n = heap_case(0, 0, 1);
     for (unsigned i = 1; i <= n; i++) heap_case(i, 0, 1);
     printf("private slab publication: %u timer boundaries\n", n);
+    totals_case();
     pressure_case(1);
     pressure_case(0);
     irq_restore_case(1);

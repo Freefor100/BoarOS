@@ -2687,17 +2687,23 @@ uint64_t physical_page_metadata_pages(
     return allocator->metadata_pages;
 }
 
-void kernel_memory_snapshot(const struct physical_page_allocator *allocator,
-                            struct kernel_memory_statistics *out)
+void kernel_memory_totals(const struct physical_page_allocator *allocator,
+                          struct kernel_memory_statistics *out)
 {
     *out = (struct kernel_memory_statistics){0};
     out->total = physical_page_total(allocator) * BOAROS_PAGE_SIZE;
     out->free = physical_page_available(allocator) * BOAROS_PAGE_SIZE;
-    out->available = out->free;
     out->shared = __atomic_load_n(&allocator->shared_anon_pages, __ATOMIC_ACQUIRE) * BOAROS_PAGE_SIZE;
-    out->cached = out->shared;
     if (allocator->buffer_bytes)
         out->buffers = allocator->buffer_bytes(allocator->buffer_context);
+}
+
+void kernel_memory_snapshot(const struct physical_page_allocator *allocator,
+                            struct kernel_memory_statistics *out)
+{
+    kernel_memory_totals(allocator, out);
+    out->available = out->free;
+    out->cached = out->shared;
     struct physical_page_reclaim_hooks hooks = reclaim_hooks_acquire(allocator);
     if (hooks.snapshot) hooks.snapshot(hooks.context, out);
     reclaim_hooks_release(&hooks);
