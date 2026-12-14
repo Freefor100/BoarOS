@@ -106,6 +106,23 @@ static struct kernel_raw_lock asid_lock = {
 /* First use takes the next unused tag. A two-level summary locates a
  * returned tag without scanning the bitmap while holding the lock. */
 static uint64_t recycled_asids[ASID_WORDS], recycled_words[ASID_GROUPS];
+#if BOAROS_MAX_CPUS > 1
+/* A private ASID starts unused, then records one CPU (logical ID + 1).
+ * The first different CPU makes it shared until the teardown broadcast.
+ * Track raw TTBR0 switches too, including CPUs no longer running this MM. */
+static uint8_t asid_cpu[1U << 16];
+_Static_assert(BOAROS_MAX_CPUS < UINT8_MAX, "reserve the shared ASID marker");
+
+static void note_asid_cpu(unsigned asid)
+{
+    uint8_t here = kernel_cpu_logical_id() + 1U;
+    uint8_t seen = __atomic_load_n(&asid_cpu[asid], __ATOMIC_RELAXED);
+    if (!seen && __atomic_compare_exchange_n(&asid_cpu[asid], &seen, here, false,
+            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    if (seen != here && seen != UINT8_MAX)
+        __atomic_store_n(&asid_cpu[asid], UINT8_MAX, __ATOMIC_RELAXED);
+}
+#endif
 static uint32_t recycled_groups;
 static unsigned next_asid = AARCH64_SHARED_ASID + 1, asid_limit;
 static unsigned tlbi_range_available;
@@ -222,6 +239,9 @@ static void recycle_asid(unsigned asid)
     uint64_t bit = UINT64_C(1) << (asid % ASID_WORD_BITS);
     KERNEL_RAW_SCOPE(guard, &asid_lock);
     if (recycled_asids[word] & bit) __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+    __atomic_store_n(&asid_cpu[asid], 0, __ATOMIC_RELAXED);
+#endif
     recycled_asids[word] |= bit;
     recycled_words[group] |= UINT64_C(1) << (word % ASID_WORD_BITS);
     recycled_groups |= 1U << group;
@@ -647,6 +667,10 @@ enum arch_mmu_status arch_mmu_switch_context(uint64_t context)
         return ARCH_MMU_STATUS_INVALID;
     KERNEL_IRQ_SCOPE(irq);
     if (context != arch_mmu_current_context()) {
+#if BOAROS_MAX_CPUS > 1
+        /* Complete the residency store before TTBR0 can select this root. */
+        if (asid > AARCH64_SHARED_ASID) note_asid_cpu(asid);
+#endif
         __asm__ volatile("dsb ishst\n\tmsr ttbr0_el1, %0\n\tisb" :: "r"(context) : "memory");
         if (asid == AARCH64_SHARED_ASID) {
             /* Only exhausted pools can reuse an ASID on this CPU without
@@ -1447,13 +1471,21 @@ enum arch_mmu_status aarch64_user_cow_replace_fault(struct arch_mmu_user_space *
     if (BOAROS_MAX_CPUS > 1 && synchronized &&
         (cookie & PTE_VALID) && !leaf_tagged(cookie) &&
         (permissions & ~ARCH_MMU_USER) == (ARCH_MMU_READ | ARCH_MMU_WRITE)) {
-        /* The fault holds the metadata guard and a stable base-page slot.
-         * Finish the broadcast before making the new physical page visible.
-         * No instruction runs on the replaced leaf before the final ISB. */
+        /* The metadata guard pins the CPU and the base-page slot. Complete
+         * the break before sampling residency. A new CPU publishes its use
+         * before switching TTBR0, so either we see its mark and broadcast
+         * or its first walk can no longer observe the old descriptor. */
+        uint64_t tag = (uint64_t)space->asid << AARCH64_ASID_SHIFT;
+        uint64_t page = address >> BOAROS_PAGE_SHIFT;
         *slot = 0;
-        __asm__ volatile("dsb ishst" ::: "memory");
-        invalidate_address((uint64_t)space->asid << AARCH64_ASID_SHIFT,
-                           address >> BOAROS_PAGE_SHIFT);
+        __asm__ volatile("dsb ish" ::: "memory");
+#if BOAROS_MAX_CPUS > 1
+        if (space->asid > AARCH64_SHARED_ASID &&
+            __atomic_load_n(&asid_cpu[space->asid], __ATOMIC_RELAXED) == kernel_cpu_logical_id() + 1U)
+            __asm__ volatile("tlbi vae1, %0" :: "r"(tag | page) : "memory");
+        else
+#endif
+            invalidate_address(tag, page);
         __asm__ volatile("dsb ish" ::: "memory");
         *slot = user_leaf(replacement, permissions, 0, 0);
         __asm__ volatile("dsb ishst\n\tisb" ::: "memory");
@@ -1649,9 +1681,69 @@ static uint64_t *fork_child_slot(struct arch_mmu_user_space *child, uint64_t add
     }
 }
 
-enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *child,
+/* The parent operation gate holds source descriptors stable. Pack
+ * inherited base pages across holes in one table. Allocate the destination
+ * before borrowing, then install every reference before any pinned-page
+ * callback can fail. Child teardown owns all completed batches. */
+static __attribute__((noinline)) enum arch_mmu_status fork_base_table(
+    struct arch_mmu_user_space *child, const uint64_t *source, uint64_t base, unsigned limit,
+    int (*policy)(void *, uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t),
+    void *context, const uint64_t *policy_end)
+{
+    uint64_t *target = NULL;
+    uint64_t until = policy ? 0 : UINT64_MAX;
+    int action = ARCH_MMU_FORK_PRIVATE;
+    for (unsigned index = 0; index < limit;) {
+        uint64_t refs[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        uint16_t slots[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        unsigned count = 0, private = 0, present = 0;
+        while (index < limit && count < PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
+            unsigned slot = index++;
+            uint64_t entry = source[slot];
+            if (!entry) continue;
+            uint64_t address = base + slot * BOAROS_PAGE_SIZE;
+            if (address >= until) {
+                action = policy(context, address);
+                if (policy_end) until = *policy_end;
+            }
+            if (action == ARCH_MMU_FORK_SKIP) continue;
+            if (action == ARCH_MMU_FORK_PRIVATE) private |= 1U << count;
+            else if (action != ARCH_MMU_FORK_SHARED) return ARCH_MMU_STATUS_STATE;
+            refs[count] = entry & PTE_ADDRESS_MASK;
+            slots[count++] = slot;
+            present += !!(entry & PTE_VALID);
+        }
+        if (!count) break;
+        if (!target) {
+            uint64_t *slot = fork_child_slot(child, base + slots[0] * BOAROS_PAGE_SIZE, 0);
+            if (!slot) return ARCH_MMU_STATUS_NO_MEMORY;
+            target = slot - slots[0];
+        }
+        physical_page_acquire_batch(child->allocator, refs, count);
+        for (unsigned i = 0; i < count; i++) {
+            uint64_t entry = source[slots[i]];
+            target[slots[i]] = (private & (1U << i)) ? cow_descriptor(entry) : entry;
+        }
+        account_new_leaves(child, PTE_VALID, present);
+        if (present != count) account_new_leaves(child, 0, count - present);
+        if (copy_pinned) {
+            for (unsigned i = 0; i < count; i++) {
+                uint64_t entry = target[slots[i]];
+                if (!(entry & PTE_COW)) continue;
+                enum arch_mmu_status status = copy_pinned(context, base + slots[i] * BOAROS_PAGE_SIZE,
+                    refs[i], entry);
+                if (status) return status;
+            }
+        }
+    }
+    return ARCH_MMU_STATUS_OK;
+}
+
+enum arch_mmu_status arch_mmu_user_space_fork_prepare_span(struct arch_mmu_user_space *child,
     struct arch_mmu_user_space *parent, int (*policy)(void *, uint64_t),
-    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context)
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context,
+    const uint64_t *policy_end)
 {
     if (!user_space_live(parent)) return ARCH_MMU_STATUS_STATE;
     enum arch_mmu_status status = init_user_space(child, parent->allocator);
@@ -1661,34 +1753,33 @@ enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space
     uint64_t *source;
     uint32_t order;
     while (!(status = next_owned_leaf(parent, &cursor, AARCH64_USER_TOP, &address, &source, &order))) {
-        uint64_t end = table_limit(address, LEVEL2_SHIFT, AARCH64_USER_TOP);
-        uint64_t stride = user_leaf_size(order);
-        uint64_t *target = NULL;
-        for (unsigned i = 0; address < end; address += stride, ++i) {
-            uint64_t entry = source[i];
-            if (!entry) continue;
-            int action = policy ? policy(context, address) : ARCH_MMU_FORK_PRIVATE;
-            if (action == ARCH_MMU_FORK_SKIP) continue;
-            if (action == ARCH_MMU_FORK_PRIVATE) entry = cow_descriptor(entry);
-            else if (action != ARCH_MMU_FORK_SHARED) return ARCH_MMU_STATUS_STATE;
-
-            if (!target) {
-                uint64_t *slot = fork_child_slot(child, address, order);
-                if (!slot) return ARCH_MMU_STATUS_NO_MEMORY;
-                target = slot - i;
-            }
-            uint64_t physical = entry & PTE_ADDRESS_MASK;
-            if (physical_page_acquire_order(child->allocator, physical, order)) return ARCH_MMU_STATUS_STATE;
-            target[i] = entry;
-            account_new_leaves(child, entry & PTE_VALID, 1U << order);
-            if (!order && copy_pinned && (entry & PTE_COW)) {
-                status = copy_pinned(context, address, physical, entry);
-                if (status) return status;
-            }
+        if (!order) {
+            cursor = table_limit(address, LEVEL2_SHIFT, AARCH64_USER_TOP);
+            status = fork_base_table(child, source, address, (cursor - address) >> BOAROS_PAGE_SHIFT,
+                policy, copy_pinned, context, policy_end);
+            if (status) return status;
+            continue;
         }
-        cursor = end;
+        int action = policy ? policy(context, address) : ARCH_MMU_FORK_PRIVATE;
+        if (action == ARCH_MMU_FORK_SKIP) continue;
+        uint64_t entry = *source;
+        if (action == ARCH_MMU_FORK_PRIVATE) entry = cow_descriptor(entry);
+        else if (action != ARCH_MMU_FORK_SHARED) return ARCH_MMU_STATUS_STATE;
+        uint64_t *slot = fork_child_slot(child, address, order);
+        if (!slot) return ARCH_MMU_STATUS_NO_MEMORY;
+        if (physical_page_acquire_order(child->allocator, entry & PTE_ADDRESS_MASK, order))
+            return ARCH_MMU_STATUS_STATE;
+        *slot = entry;
+        account_new_leaves(child, entry, 1U << order);
     }
     return status == ARCH_MMU_STATUS_NOT_MAPPED ? ARCH_MMU_STATUS_OK : status;
+}
+
+enum arch_mmu_status arch_mmu_user_space_fork_prepare(struct arch_mmu_user_space *child,
+    struct arch_mmu_user_space *parent, int (*policy)(void *, uint64_t),
+    enum arch_mmu_status (*copy_pinned)(void *, uint64_t, uint64_t, uint64_t), void *context)
+{
+    return arch_mmu_user_space_fork_prepare_span(child, parent, policy, copy_pinned, context, NULL);
 }
 
 enum arch_mmu_status arch_mmu_user_space_fork_commit(struct arch_mmu_user_space *parent,
@@ -1699,37 +1790,38 @@ enum arch_mmu_status arch_mmu_user_space_fork_commit(struct arch_mmu_user_space 
     if (!user_space_live(parent) || !user_space_live(child) || parent->allocator != child->allocator)
         return ARCH_MMU_STATUS_STATE;
 
+    /* A private inherited descriptor gained PTE_COW in prepare. A
+     * separately copied pinned leaf no longer has it and a shared leaf
+     * never gains it. Only the parent's exclusive operation gate holder
+     * can change the table topology or replace these physical owners. */
+    (void)policy;
+    (void)context;
     uint64_t cursor = 0, address;
     uint64_t *source;
     uint32_t order;
     enum arch_mmu_status status;
     while (!(status = next_owned_leaf(child, &cursor, AARCH64_USER_TOP, &address, &source, &order))) {
-        uint64_t end = order ? cursor :
-            table_limit(address, LEVEL2_SHIFT, address + USER_LEAF_EDIT_BATCH * BOAROS_PAGE_SIZE);
-        uint64_t stride = user_leaf_size(order);
-        uint64_t *target = NULL;
-        KERNEL_RAW_WRITE_SCOPE(guard, metadata);
-        for (unsigned i = 0; address < end; address += stride, ++i) {
-            uint64_t entry = source[i];
-            if (!entry || (policy && policy(context, address) != ARCH_MMU_FORK_PRIVATE)) continue;
-            if (!target) {
-                uint32_t found;
-                uint64_t *slot = lookup_user_leaf(parent, address, NULL, &found);
-                if (!slot || found != order) return ARCH_MMU_STATUS_STATE;
-                target = slot - i;
-            }
-            if (!target[i]) return ARCH_MMU_STATUS_STATE;
-            if ((target[i] & PTE_ADDRESS_MASK) != (entry & PTE_ADDRESS_MASK)) {
-                /* An eager copy of a pinned page already has its own frame. */
-                if (entry & PTE_COW) return ARCH_MMU_STATUS_STATE;
-                continue;
-            }
-            if (!(target[i] & PTE_COW)) {
-                __atomic_store_n(&target[i], cow_descriptor(target[i]), __ATOMIC_RELEASE);
+        if (!order) cursor = table_limit(address, LEVEL2_SHIFT, AARCH64_USER_TOP);
+        unsigned limit = order ? 1U : (cursor - address) >> BOAROS_PAGE_SHIFT;
+        uint32_t found;
+        uint64_t *target = lookup_user_leaf(parent, address, NULL, &found);
+        if (!target || found != order) return ARCH_MMU_STATUS_STATE;
+        for (unsigned i = 0; i < limit;) {
+            while (i < limit && !(source[i] & PTE_COW)) ++i;
+            if (i == limit) break;
+            unsigned stop = i + USER_LEAF_EDIT_BATCH;
+            if (stop > limit) stop = limit;
+            KERNEL_RAW_WRITE_SCOPE(guard, metadata);
+            for (; i < stop; ++i) {
+                uint64_t entry = source[i];
+                if (!(entry & PTE_COW)) continue;
+                uint64_t old = target[i];
+                if (!old || ((old ^ entry) & PTE_ADDRESS_MASK)) return ARCH_MMU_STATUS_STATE;
+                if (old & PTE_COW) continue;
+                __atomic_store_n(&target[i], cow_descriptor(old), __ATOMIC_RELEASE);
                 *changed = 1;
             }
         }
-        cursor = end;
     }
     return status == ARCH_MMU_STATUS_NOT_MAPPED ? ARCH_MMU_STATUS_OK : status;
 }

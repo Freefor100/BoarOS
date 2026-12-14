@@ -86,8 +86,8 @@ enum arch_mmu_status arch_mmu_user_leaf_snapshot(
     const struct arch_mmu_user_space *, uint64_t, struct kernel_mm_leaf *);
 enum arch_mmu_status arch_mmu_user_leaf_probe(
     const struct arch_mmu_user_space *, uint64_t, struct kernel_mm_leaf *, unsigned *missing_tables);
-/* Only a mapped base page supplies a slot. Keep the MM metadata writer
- * continuously held from this lookup through any use of the slot. */
+/* A base table supplies a slot even for an empty leaf. Reuse it under
+ * the metadata writer with the same gate and retirement generation. */
 enum arch_mmu_status arch_mmu_user_leaf_probe_slot(
     const struct arch_mmu_user_space *, uint64_t, struct kernel_mm_leaf *, unsigned *missing_tables,
     uint64_t **slot);
@@ -123,6 +123,9 @@ void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *,
 enum arch_mmu_status arch_mmu_user_map_prepared_page(
     struct arch_mmu_user_space *, uint64_t, uint64_t, uint32_t, int cow,
     struct kernel_mm_leaf_preparation *);
+/* Consume an allocated, charged and cleared page only on success. */
+enum arch_mmu_status arch_mmu_user_install_anon_slot(
+    struct arch_mmu_user_space *, uint64_t *, uint64_t, uint32_t);
 enum arch_mmu_status arch_mmu_user_cow_snapshot(
     struct arch_mmu_user_space *, uint64_t, uint64_t *, uint64_t *);
 /* replacement==KERNEL_MM_NO_PAGE requests last-reference in-place recovery. */
@@ -159,6 +162,11 @@ enum arch_mmu_status arch_mmu_user_space_fork_prepare(
     struct arch_mmu_user_space *, struct arch_mmu_user_space *,
     int (*)(void *, uint64_t),
     enum arch_mmu_status (*)(void *, uint64_t, uint64_t, uint64_t), void *);
+/* The callback may publish the exclusive end of an unchanged policy. */
+enum arch_mmu_status arch_mmu_user_space_fork_prepare_span(
+    struct arch_mmu_user_space *, struct arch_mmu_user_space *,
+    int (*)(void *, uint64_t),
+    enum arch_mmu_status (*)(void *, uint64_t, uint64_t, uint64_t), void *, const uint64_t *);
 
 /* The user-space object and kernel table must use the same allocator. */
 enum arch_mmu_status arch_mmu_user_space_init(

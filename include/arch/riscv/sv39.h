@@ -275,6 +275,13 @@ enum riscv_sv39_status riscv_sv39_user_space_fork_prepare_span(
     struct riscv_sv39_user_space *, struct riscv_sv39_user_space *,
     int (*)(void *, uint64_t),
     enum riscv_sv39_status (*)(void *, uint64_t, uint64_t, uint64_t), void *, const uint64_t *);
+/* Hold the parent operation gate exclusively across preparation and commit.
+ * Caller performs the parent TLB synchronization when changed is set. */
+enum riscv_sv39_status riscv_sv39_user_space_fork_locked(
+    struct riscv_sv39_user_space *, struct riscv_sv39_user_space *,
+    int (*)(void *, uint64_t),
+    enum riscv_sv39_status (*)(void *, uint64_t, uint64_t, uint64_t), void *, const uint64_t *,
+    struct kernel_raw_rwlock *metadata, int *changed);
 
 /*
  * Changes access for owned leaves in [start, end).  permissions == 0 keeps

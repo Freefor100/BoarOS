@@ -66,6 +66,14 @@ enum physical_page_status __wrap_physical_page_allocate(struct physical_page_all
     if (!status && fail_copy) failed_page=*address;
     return status;
 }
+int __real_physical_page_try_base(struct physical_page_allocator *,uint64_t *);
+int __wrap_physical_page_try_base(struct physical_page_allocator *a,uint64_t *address)
+{
+    __atomic_fetch_add(&allocation_calls,1,__ATOMIC_RELAXED);
+    int supplied=__real_physical_page_try_base(a,address);
+    if (supplied && fail_copy) failed_page=*address;
+    return supplied;
+}
 enum physical_page_status __real_physical_page_map_owned(const struct physical_page_allocator *,uint64_t,void **);
 enum physical_page_status __wrap_physical_page_map_owned(const struct physical_page_allocator *a,uint64_t address,void **pointer)
 {
@@ -696,6 +704,31 @@ static void resident_leave(void)
     kernel_task_current()->arch.user_mode=0; mm_test_bind(NULL);
     kernel_cpu_current()->logical_id=0;
 }
+static void interleaved_write_faults(void)
+{
+    const uint64_t base = UINT64_C(0x400000);
+    const unsigned stride = 16;
+    uint64_t placed;
+    assert(!kernel_mm_mmap_anonymous(&mm,base,2*stride*BOAROS_PAGE_SIZE,
+        KERNEL_MM_READ|KERNEL_MM_WRITE,KERNEL_MM_MAP_FIXED,&placed));
+    resident_enter();
+    /* Alternate the streams deterministically. Each CPU sees two adjacent
+     * writes even though the previous global fault was a distant page. */
+    for (unsigned page=0;page<2;page++) for (unsigned cpu=0;cpu<2;cpu++) {
+        kernel_cpu_current()->logical_id=cpu;
+        uint64_t address=base+(cpu*stride+page)*BOAROS_PAGE_SIZE;
+        assert(!kernel_mm_resolve_owned_user_fault(&mm,kernel_task_current(),address,KERNEL_MM_WRITE));
+    }
+    resident_leave();
+    for (unsigned cpu=0;cpu<2;cpu++) {
+        struct kernel_mm_mapping next;
+        assert(!kernel_mm_lookup(&mm,base+(cpu*stride+2)*BOAROS_PAGE_SIZE,&next));
+        assert(next.permissions&KERNEL_MM_WRITE);
+        unsigned char *bytes=page_access(next.physical_address);
+        for (size_t i=0;i<BOAROS_PAGE_SIZE;i++) assert(!bytes[i]);
+    }
+    assert(!kernel_mm_munmap(&mm,base,2*stride*BOAROS_PAGE_SIZE));
+}
 static void resident_wait_drain(unsigned before)
 {
     await(&resident_started);
@@ -850,6 +883,7 @@ int main(void)
 #ifdef REMOTE_USER_CASE
     assert(!kernel_mm_mprotect(&mm, address, BOAROS_PAGE_SIZE, KERNEL_MM_READ | KERNEL_MM_WRITE));
 #if BOAROS_USER_SMP
+    interleaved_write_faults();
     resident_pin_cases(address);
 #endif
     struct kernel_mm child = {0};
@@ -858,9 +892,12 @@ int main(void)
     assert(!kernel_mm_activate(&mm, kernel_context));
     struct kernel_mm_mapping original;
     assert(!kernel_mm_lookup(&mm,address,&original)); cow_old=original.physical_address;
+    /* Compare owned pages without including an unused per-CPU reserve. */
+    physical_page_drain_base_spares(&allocator);
     uint64_t before_failure=physical_page_available(&allocator);
     fail_copy=1;
     assert(kernel_mm_resolve_user_fault(&mm,address,KERNEL_MM_WRITE)==KERNEL_MM_STATUS_PAGE_ACCESS);
+    physical_page_drain_base_spares(&allocator);
     assert(!fail_copy && physical_page_available(&allocator)==before_failure);
     assert(!kernel_mm_lookup(&mm,address,&original) && original.physical_address==cow_old && !(original.permissions&KERNEL_MM_WRITE));
     copying=1; byte=27;
@@ -901,6 +938,7 @@ int main(void)
     inactive_instruction_publication();
 finish:
     mm_test_context = 0; assert(!kernel_mm_release(&mm));
+    physical_page_drain_base_spares(&allocator);
     assert(physical_page_available(&allocator) == baseline && !physical_page_allocator_audit(&allocator));
     puts(exclusive_only ? "MM exclusive COW page/heap owners returned" :
         "MM late entry, same-root reuse, independent instruction publication and leave-before-retirement verified");

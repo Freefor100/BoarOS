@@ -166,6 +166,11 @@ struct kernel_mm_range_claim {
     struct kernel_mm_range_claim *next;
 };
 
+struct anonymous_access {
+    uint64_t last;
+    int direction;
+};
+
 struct kernel_mm_record {
     struct kernel_mm_retired_sources retired_sources;
     uint64_t futex_id;
@@ -186,12 +191,6 @@ struct kernel_mm_record {
     struct kernel_mm_range_claim *range_claims;
     uint64_t range_edit_generation;
     uint64_t anonymous_zero_page;
-#if !defined(BOAROS_ARCH_LOONGARCH)
-    struct {
-        uint64_t last;
-        int direction;
-    } anonymous_access[2]; /* Read and write histories are independent. */
-#endif
     struct kernel_wait_queue pins_changed;
     uint32_t active_cpus, pending_retirement,borrowed_cpus;
     uint64_t tlb_generation, instruction_generation;
@@ -247,6 +246,9 @@ struct kernel_mm_record {
      * publication generations start at one. Keep completion across MM switches
      * without a new shared lock. */
     uint64_t instruction_seen[BOAROS_MAX_CPUS];
+    /* Independent streams on other CPUs must not overwrite the local hint.
+     * Metadata protects both access types. No hint grants mapping rights. */
+    struct anonymous_access anonymous_access[BOAROS_MAX_CPUS][2];
 };
 
 /* 关闭位与归还计数共用原子字：最后归还者不需要跨变量猜测是否有人排空。
@@ -423,7 +425,8 @@ static uint64_t lazy_next_birth(void)
     return birth;
 }
 
-#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv)) && BOAROS_MAX_CPUS > 1 && !BOAROS_COST_DIAGNOSTICS
+#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)) && \
+    BOAROS_MAX_CPUS > 1 && !BOAROS_COST_DIAGNOSTICS
 #define MM_FAULT_REUSE_GATE_METADATA 1
 #endif
 
@@ -2120,8 +2123,15 @@ static enum kernel_mm_status mm_fork_impl(
         finish_handle(destination,KERNEL_MM_EMPTY);
         return status;
     }
+    int changed = 0;
 #if defined(__riscv)
-    backend_status = riscv_sv39_user_space_fork_prepare_span(&destination_record->space,
+    backend_status = riscv_sv39_user_space_fork_locked(&destination_record->space,
+        &source_record->space, source_record->vmas ? fork_leaf_action : NULL,
+        policy.pinned_parent ? fork_copy_long_pin : NULL, &policy, &policy.end,
+        &source_record->metadata, &changed);
+#else
+#if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
+    backend_status = arch_mmu_user_space_fork_prepare_span(&destination_record->space,
         &source_record->space, source_record->vmas ? fork_leaf_action : NULL,
         policy.pinned_parent ? fork_copy_long_pin : NULL, &policy, &policy.end);
 #else
@@ -2129,12 +2139,13 @@ static enum kernel_mm_status mm_fork_impl(
         &source_record->space, source_record->vmas ? fork_leaf_action : NULL,
         policy.pinned_parent ? fork_copy_long_pin : NULL, &policy);
 #endif
-    if (backend_status == ARCH_MMU_STATUS_OK) {
-        int changed = 0;
-        if (arch_mmu_user_space_fork_commit(&source_record->space,
+    if (backend_status == ARCH_MMU_STATUS_OK &&
+        arch_mmu_user_space_fork_commit(&source_record->space,
             &destination_record->space, &source_record->metadata,
             source_record->vmas ? fork_leaf_action : NULL, &policy, &changed))
-            __builtin_trap();
+        __builtin_trap();
+#endif
+    if (backend_status == ARCH_MMU_STATUS_OK) {
         if (changed) {
             struct kernel_mm_retirement batch = {0};
             uint32_t targets;
@@ -2144,8 +2155,6 @@ static enum kernel_mm_status mm_fork_impl(
             }
             finish_tlb_change(source_record, &batch, targets, 0, UINT64_MAX, 0);
         }
-    }
-    if (backend_status == ARCH_MMU_STATUS_OK) {
         for (struct mm_file_resident *page = destination_record->file_residents;
              page != 0; page = page->next) {
             struct mm_file_alias_resident *shared = file_alias_resident(page);
@@ -6302,8 +6311,8 @@ static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
 #if BOAROS_COST_DIAGNOSTICS
             if (arch_mmu_current_context() != context) COST_ADD(MM_ACTIVATE_TLB_TAGGED_SWITCHES, 1);
 #endif
-            /* Page-table writers invalidate this tag with an inner-shareable
-             * broadcast, including while this CPU is using another root. */
+            /* The backend records TTBR0 use before entry and invalidates
+             * this tag even while the CPU is using another root. */
             if (arch_mmu_switch_context(context) != ARCH_MMU_STATUS_OK) __builtin_trap();
         } else
 #endif
@@ -7691,7 +7700,7 @@ static enum kernel_mm_status allocate_fault_page(struct mm_operation *operation,
 #endif
 }
 
-#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv)) && BOAROS_USER_SMP
+#if BOAROS_USER_SMP
 static bool try_allocate_fault_spare(struct physical_page_allocator *allocator,
     uint64_t *address, void **pointer, enum kernel_mm_status *status)
 {
@@ -8795,9 +8804,9 @@ static int anonymous_fault_view_current(struct kernel_mm_record *record,
         !fault_range_claimed(record, first, end);
 }
 
-#if !defined(BOAROS_ARCH_LOONGARCH)
-#define ANONYMOUS_FAULT_WINDOW 8U
-#define ANONYMOUS_FAULT_WINDOW_MAX 16U
+/* Keep speculation bounded in bytes on both 4 KiB and 16 KiB systems. */
+#define ANONYMOUS_FAULT_WINDOW (32768U / BOAROS_PAGE_SIZE)
+#define ANONYMOUS_FAULT_WINDOW_MAX (65536U / BOAROS_PAGE_SIZE)
 _Static_assert(ANONYMOUS_FAULT_WINDOW_MAX <= PHYSICAL_PAGE_ALLOCATION_BATCH_MAX &&
     ARCH_MMU_HUGE_SIZE % (ANONYMOUS_FAULT_WINDOW_MAX * BOAROS_PAGE_SIZE) == 0,
     "anonymous faults must fit one allocation batch and one leaf table");
@@ -8816,7 +8825,8 @@ static void select_anonymous_window(struct kernel_mm_record *record,
 {
     const struct kernel_vma *vma = &view->vma;
     const uint64_t page = BOAROS_PAGE_SIZE;
-    uint64_t previous = record->anonymous_access[write].last;
+    const struct anonymous_access *history = &record->anonymous_access[kernel_cpu_logical_id()][write];
+    uint64_t previous = history->last;
     if (previous < vma->start || previous >= vma->end) return;
     int direction = address == previous + page ? 1 : address + page == previous ? -1 : 0;
     if (!direction) return;
@@ -8824,7 +8834,7 @@ static void select_anonymous_window(struct kernel_mm_record *record,
     /* A fault beyond the previous boundary confirms the direction. Align
      * the batch to keep widely spaced writes from prefilling both windows. */
     window->direction = direction;
-    uint64_t span = page * (record->anonymous_access[write].direction == direction ?
+    uint64_t span = page * (history->direction == direction ?
         ANONYMOUS_FAULT_WINDOW_MAX : ANONYMOUS_FAULT_WINDOW);
     uint64_t base = address & ~(span-1);
     uint64_t first = direction > 0 ? address : (base > vma->start ? base : vma->start);
@@ -8876,7 +8886,6 @@ static void release_unused_anonymous_neighbours(struct physical_page_allocator *
     physical_page_release_batch(allocator, window->pages, unused);
     window->mask = 0;
 }
-#endif
 
 static __attribute__((noinline)) int userfault_resume_resident_trap(struct kernel_mm_record *record,
     uint64_t address, uint32_t access, const struct fault_vma *view)
@@ -8986,8 +8995,6 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
     uint32_t targets = 0;
 #if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
     bool local_anon_publish = false;
-#endif
-#if defined(BOAROS_ARCH_AARCH64)
     bool cow_synchronized = false;
 #endif
     /* Retirement slots are initialized by append. A new translation leaves
@@ -8995,20 +9002,18 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
     struct kernel_mm_retirement batch;
     batch.count = batch.nonleaf = batch.compound = 0;
     struct kernel_mm_leaf_preparation prepared = KERNEL_MM_LEAF_PREPARATION_INIT;
-#if !defined(BOAROS_ARCH_LOONGARCH)
     struct anonymous_fault_window window;
     window.mask = window.installed = 0;
     window.direction = 0;
     int track_anonymous = 0;
-#endif
-#if defined(__riscv)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
     uint64_t slot_generation;
 #endif
     {
         struct kernel_mm_leaf leaf;
         KERNEL_LOCK_SCOPE(vma_guard);
         KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
-#if defined(__riscv)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
         slot_generation = record->tlb_generation;
 #endif
         status = fault_lookup_leaf(record,address,force,&leaf,&missing,
@@ -9101,7 +9106,6 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
 #if defined(BOAROS_ARCH_AARCH64)
             if (vma->permissions & (KERNEL_MM_MTE | KERNEL_MM_GCS)) zero_alias = 0;
 #endif
-#if !defined(BOAROS_ARCH_LOONGARCH)
             track_anonymous = (BOAROS_MAX_CPUS == 1 || operation->shared) &&
                 (access == KERNEL_MM_WRITE || zero_alias) && operation->fault_origin == KERNEL_USERFAULT_TRAP &&
                 vma->kind == KERNEL_VMA_KIND_ANONYMOUS && !operation->populate &&
@@ -9110,7 +9114,6 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 !(vma->flags & (KERNEL_VMA_RANDOM_READ | KERNEL_VMA_LOCK_MASK));
             if (track_anonymous && !missing)
                 select_anonymous_window(record,view,address,!zero_alias,&window);
-#endif
         } else return status;
     }
     /* VMA注册覆盖此处取得实际后备owner；放gate后不再借用registry节点。 */
@@ -9184,7 +9187,6 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
     } else if (zero_alias) {
         uint64_t page;
         status = anonymous_zero_template(operation, &page);
-#if !defined(BOAROS_ARCH_LOONGARCH)
         if (status != KERNEL_MM_STATUS_OK || !operation->guard.lock) window.mask = 0;
         if (window.mask) {
             unsigned count = 0;
@@ -9192,14 +9194,11 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 window.pages[count++] = page;
             physical_page_acquire_batch(allocator, window.pages, count);
             replacement = page;
-        } else
-#endif
-        if (status == KERNEL_MM_STATUS_OK) {
+        } else if (status == KERNEL_MM_STATUS_OK) {
             if (physical_page_acquire(allocator, page)) __builtin_trap();
             replacement = page;
         }
     } else {
-#if !defined(BOAROS_ARCH_LOONGARCH)
         int allocated = window.mask && operation->guard.lock ?
             allocate_anonymous_write_window(allocator,&window,&replacement) : 0;
         if (allocated) {
@@ -9207,39 +9206,36 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
             MM_DIAGNOSTIC(prepared_count += allocated);
         } else {
             window.mask = 0;
+#if BOAROS_USER_SMP
+            /* The per-CPU spare already owns base pages. A miss still takes
+             * the ordinary allocator path, and a charge failure stays final. */
+            bool spare = cookie && old_pointer && vma->kind == KERNEL_VMA_KIND_ANONYMOUS;
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
+            spare |= track_anonymous && !zero_alias;
 #endif
-#if (defined(BOAROS_ARCH_AARCH64) || defined(__riscv)) && BOAROS_USER_SMP
-        /* The per-CPU spare already owns base pages. A miss still takes
-         * the ordinary allocator path, and a charge failure stays final. */
-        bool spare = cookie && old_pointer && vma->kind == KERNEL_VMA_KIND_ANONYMOUS;
+            if (!(spare && try_allocate_fault_spare(allocator, &replacement, &new_pointer, &status)))
+#endif
+                status = allocate_fault_page(operation, &replacement, &new_pointer);
+            if (status == KERNEL_MM_STATUS_OK) {
+                MM_DIAGNOSTIC(prepared_count++);
+                if (cookie && old_pointer) {
+                    { COST_SCOPE(copy_cost, MM_COW_COPY_TICKS);
 #if defined(__riscv)
-        spare |= track_anonymous && !zero_alias;
-#endif
-        if (!(spare && try_allocate_fault_spare(allocator, &replacement, &new_pointer, &status)))
-#endif
-            status = allocate_fault_page(operation, &replacement, &new_pointer);
-        if (status == KERNEL_MM_STATUS_OK) {
-            MM_DIAGNOSTIC(prepared_count++);
-            if (cookie && old_pointer) {
-                { COST_SCOPE(copy_cost, MM_COW_COPY_TICKS);
-#if defined(__riscv)
-                  riscv_copy_page(new_pointer, old_pointer);
+                      riscv_copy_page(new_pointer, old_pointer);
 #else
-                  memcpy(new_pointer, old_pointer, BOAROS_PAGE_SIZE);
+                      memcpy(new_pointer, old_pointer, BOAROS_PAGE_SIZE);
 #endif
-                }
-            } else {
-                clear_page(new_pointer);
-                if (!cookie && vma->role == KERNEL_VMA_ROLE_VDSO) {
-                    size_t size = (size_t)(arch_elf_vdso_end - arch_elf_vdso_start);
-                    if (size > BOAROS_PAGE_SIZE) __builtin_trap();
-                    memcpy(new_pointer, arch_elf_vdso_start, size);
+                    }
+                } else {
+                    clear_page(new_pointer);
+                    if (!cookie && vma->role == KERNEL_VMA_ROLE_VDSO) {
+                        size_t size = (size_t)(arch_elf_vdso_end - arch_elf_vdso_start);
+                        if (size > BOAROS_PAGE_SIZE) __builtin_trap();
+                        memcpy(new_pointer, arch_elf_vdso_start, size);
+                    }
                 }
             }
         }
-#if !defined(BOAROS_ARCH_LOONGARCH)
-        }
-#endif
     }
 prepare_memory_tables:
     for (unsigned i = 0; i < 2 && status == KERNEL_MM_STATUS_OK; i++) if ((missing & (1U << i)) && prepared.tables[i] == KERNEL_MM_NO_PAGE) {
@@ -9286,7 +9282,7 @@ prepare_memory_tables:
             status = KERNEL_MM_STATUS_CONFLICT;
         else {
             enum arch_mmu_status backend;
-#if defined(__riscv)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
             /* A disjoint unmap could have removed the last populated slot
              * of this table. It must publish a new generation before the
              * table can be returned. A competing fill is checked in-slot. */
@@ -9310,7 +9306,7 @@ prepare_memory_tables:
                  * exclude an overlapping detach while a shared gate is held.
                  * The backend still compares the full leaf cookie. */
                 if (continuous_gate && !force && (!operation->shared
-#if defined(__riscv)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
                     || local_slot
 #endif
                     ))
@@ -9320,7 +9316,6 @@ prepare_memory_tables:
                     backend = arch_mmu_user_cow_commit(&record->space, address, cookie,
                         replacement, permissions, &batch);
             } else {
-#if !defined(BOAROS_ARCH_LOONGARCH)
                 if (window.mask && current_view && anonymous_fault_view_current(record,
                     window.first,window.end,view))
                     window.installed = arch_mmu_user_map_required_window(&record->space,
@@ -9328,13 +9323,12 @@ prepare_memory_tables:
                             user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE :
                             vma->permissions),zero_alias,window.demand);
                 if (window.installed) backend = ARCH_MMU_STATUS_OK;
-#if defined(__riscv)
+#if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
                 else if (local_slot && track_anonymous && !zero_alias)
-                    backend = riscv_sv39_user_install_anon_slot(&record->space, cow_slot,
+                    backend = arch_mmu_user_install_anon_slot(&record->space, cow_slot,
                         replacement, backend_permissions_from_mm(vma->permissions));
 #endif
                 else
-#endif
                 {
                     int cow = source_shared || zero_alias;
                     uint32_t permissions = cow ? user_effective_permissions(vma->permissions) &
@@ -9352,15 +9346,13 @@ prepare_memory_tables:
                 backend == ARCH_MMU_STATUS_CONFLICT || backend == ARCH_MMU_STATUS_NOT_MAPPED ?
                 KERNEL_MM_STATUS_CONFLICT : KERNEL_MM_STATUS_ADDRESS_SPACE;
             if (status == KERNEL_MM_STATUS_OK) {
-#if !defined(BOAROS_ARCH_LOONGARCH)
                 if (current_view && track_anonymous) {
                     uint64_t last = address;
                     if (window.installed && window.installed == window.mask)
                         last = window.direction > 0 ? window.end-BOAROS_PAGE_SIZE : window.first;
-                    record->anonymous_access[!zero_alias].last = last;
-                    record->anonymous_access[!zero_alias].direction = window.direction;
+                    record->anonymous_access[kernel_cpu_logical_id()][!zero_alias] =
+                        (struct anonymous_access){last, window.direction};
                 }
-#endif
                 if (cookie) {
                     struct mm_lazy_page *lazy=lazy_find(record,address);
                     if (lazy) { lazy_retire(record,lazy);lazy_retired=1; }
@@ -9368,7 +9360,7 @@ prepare_memory_tables:
                 pin_private_fault(operation,vma,replacement,access);
                 replacement = KERNEL_MM_NO_PAGE;
 #if defined(BOAROS_ARCH_LOONGARCH) || defined(BOAROS_ARCH_AARCH64)
-                local_anon_publish = !cookie && vma->kind==KERNEL_VMA_KIND_ANONYMOUS &&
+                bool anon_trap = vma->kind==KERNEL_VMA_KIND_ANONYMOUS &&
                     vma->fault_policy==KERNEL_VMA_FAULT_DEMAND_ZERO && !force &&
                     !operation->populate && !operation->fault_pin &&
                     operation->fault_origin==KERNEL_USERFAULT_TRAP &&
@@ -9377,6 +9369,7 @@ prepare_memory_tables:
                     | KERNEL_MM_MTE | KERNEL_MM_GCS
 #endif
                     ));
+                local_anon_publish = !cookie && anon_trap;
                 if (local_anon_publish) {
                     if (batch.count) __builtin_trap();
 #if defined(BOAROS_ARCH_LOONGARCH)
@@ -9388,39 +9381,49 @@ prepare_memory_tables:
 #if defined(BOAROS_ARCH_AARCH64)
                     && !cow_synchronized
 #endif
-                    )
+                    ) {
                     targets=note_fault_change_locked(record,&batch,cookie!=0,
                         (vma->permissions&KERNEL_MM_EXECUTE)!=0);
+#if defined(BOAROS_ARCH_LOONGARCH)
+                    /* Generation publication precedes the active and borrowed
+                     * snapshots. A later entrant switches roots or checks its
+                     * generation. Finish the local pair while still pinned. */
+                    if (cookie && anon_trap && !(targets & ~(1U << kernel_cpu_logical_id()))) {
+                        COST_SCOPE(sync_cost, MM_SYNC_TICKS);
+                        if (batch.count != 1 || batch.pages[0] != old || batch.compound || batch.nonleaf)
+                            __builtin_trap();
+                        arch_mmu_flush_space_address(&record->space, address);
+                        record->pending_retirement--;
+                        cow_synchronized = true;
+                    }
+#endif
+                }
             }
         }
     }
     if (lazy_retired) lazy_drain(record);
 memory_tables_changed:
-#if defined(BOAROS_ARCH_AARCH64)
+#if defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH)
     if (cow_synchronized) {
         /* The existing anonymous leaf needed no tables or backing object.
-         * The broadcast has completed, so return its detached mapping owner
+         * Invalidation has completed, so return its detached mapping owner
          * and the copy-source reference together, outside metadata. */
         uint64_t references[2] = {old, old};
         physical_page_release_batch(allocator, references, 2);
         return KERNEL_MM_STATUS_OK;
     }
 #endif
-#if !defined(BOAROS_ARCH_LOONGARCH)
     if (window.mask) release_unused_anonymous_neighbours(allocator,&window);
-#endif
     if (refill) {
         mm_operation_release(operation);
         goto prepare_memory_tables;
     }
     if (status == KERNEL_MM_STATUS_OK) {
         uint64_t begin=address,end=address+BOAROS_PAGE_SIZE;
-#if !defined(BOAROS_ARCH_LOONGARCH)
         if (window.installed) {
             begin = window.first;
             end = window.end;
         }
-#endif
         if (fault_batch) {
             end=map_file_neighbours(operation,NULL,source,view,address,&begin,&batch,&targets,NULL,0,NULL);
             if (end - begin == BOAROS_PAGE_SIZE) {
