@@ -20,6 +20,9 @@
 #include <kernel/task_state.h>
 #include <kernel/uaccess.h>
 #include <kernel/vfs.h>
+#if defined(__loongarch__)
+#include <arch/loongarch/uaccess.h>
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -1110,7 +1113,7 @@ static int copy_stat_to_user(struct kernel_mm *mm,
             alignment=statx_dio_alignment(source->rdev,open_device);
         if (alignment) stat->mask|=KERNEL_VFS_STATX_DIOALIGN;
         stat->dio_mem_align=stat->dio_offset_align=alignment;
-        memset(stat->spare,0,sizeof(stat->spare));
+        __builtin_memset(stat->spare,0,sizeof(stat->spare));
         bytes=stat;size=sizeof(*stat);
     } else {
         fill_linux_vfs_stat(&output.basic,source);
@@ -1215,6 +1218,7 @@ static enum kernel_files_status stat_at_to_user(
     struct kernel_vfs_path *start=NULL;
     const char *path = pre_path;
     size_t length = pre_length;
+    char first;
     int result;
     /* 本地后端没有自动挂载或远端属性缓存；这些查询位不增加数据访问资格。 */
     int invalid_flags = (flags & ~FILE_STAT_PATH_FLAGS) != 0;
@@ -1223,7 +1227,6 @@ static enum kernel_files_status stat_at_to_user(
         if (path) empty = path_complete && !length;
         else if (!user_path) empty = 1;
         else {
-            unsigned char first;
             size_t copied;
             enum kernel_uaccess_status access = kernel_copy_from_user(mm, &first,
                                                    user_path, 1, &copied);
@@ -1233,7 +1236,9 @@ static enum kernel_files_status stat_at_to_user(
             }
             if (access != KERNEL_UACCESS_STATUS_OK || copied != 1)
                 return KERNEL_FILES_STATUS_STATE;
+            /* Reuse the byte checked for AT_EMPTY_PATH when importing the tail. */
             empty = first == 0;
+            if (!empty) { path = &first; length = 1; }
         }
         /* Linux 的空路径正 fd 直接进入 fstat，连其他查询位也不再参与校验。 */
         if (empty && dirfd >= 0) {
@@ -1362,6 +1367,17 @@ static __attribute__((noinline)) enum kernel_files_status statx_named(
         flags, result, 1, mask, prefix, length, true);
 }
 
+static inline int statx_first_byte(struct kernel_mm *mm, uint64_t path)
+{
+    if (!path) return 0;
+#if defined(__loongarch__)
+    return la_user_byte_nofault(mm, path);
+#else
+    unsigned char first;
+    return kernel_copy_from_user_nofault(mm, &first, path, 1U) == 1U ? first : -1;
+#endif
+}
+
 enum kernel_files_status kernel_files_statx(struct kernel_files *files,
     const struct kernel_fs_context *fs,struct kernel_mm *mm,int64_t dirfd,
     uint64_t user_path,uint64_t flags,uint32_t mask,uint64_t user_buffer,int64_t *result)
@@ -1374,12 +1390,13 @@ enum kernel_files_status kernel_files_statx(struct kernel_files *files,
         return KERNEL_FILES_STATUS_OK;
     }
     if ((flags & KERNEL_FILES_AT_EMPTY_PATH) && dirfd >= 0) {
-        char first = 0;
-        if (!user_path || kernel_copy_from_user_nofault(mm, &first, user_path, 1U) == 1U) {
-            if (!first) {
+        int byte = statx_first_byte(mm, user_path);
+        if (byte >= 0) {
+            if (!byte) {
                 struct kernel_open_file_description *file = borrow_unshared_fd(files, dirfd);
                 if (file) return statx_fd_to_user(file, mm, user_buffer, mask, result);
             }
+            char first = (char)byte;
             return stat_at_to_user(files, fs, mm, dirfd, user_path, user_buffer,
                 flags, result, 1, mask, &first, first != 0, first == 0);
         }

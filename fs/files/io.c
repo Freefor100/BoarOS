@@ -757,7 +757,7 @@ static enum kernel_files_status disk_read(
         if (count > 1 && (positioned_stream ||
                 (BOAROS_MAX_CPUS == 1 && backing == &description->file)))
             stream = kernel_open_file_read_wide_window(description, position, remaining);
-#if BOAROS_USER_SMP || defined(BOAROS_ARCH_AARCH64)
+#if BOAROS_USER_SMP || BOAROS_PAGE_SHIFT == 12
         /* Start a bounded window on the first large read of the file.
          * Adjacent demand can consume it while the predictor trains. */
         if (!stream && positioned_stream && count > 1 && !position &&

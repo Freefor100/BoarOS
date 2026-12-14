@@ -20,9 +20,11 @@
 #include <kernel/block.h>
 #include <kernel/physical_page.h>
 #include <kernel/vfs.h>
-#if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(BOAROS_ARCH_AARCH64))
 #include <arch/mmu.h>
+#if defined(__riscv)
 #include <arch/riscv/uaccess.h>
+#endif
 #endif
 #if defined(BOAROS_ARCH_AARCH64)
 #include <arch/aarch64/mte.h>
@@ -4849,7 +4851,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
         return 0;
     if (__builtin_expect(length > size - position, 0)) length = size - position;
     size_t copied = 0;
-#if defined(__riscv)
+#if defined(__riscv) || defined(BOAROS_ARCH_AARCH64)
     /* Interrupt exclusion keeps both mappings stable. An unaliased source
      * cannot overlap the user page, so local copies can use hardware access
      * checks without walking the page table first. */
