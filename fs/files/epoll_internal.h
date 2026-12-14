@@ -68,13 +68,12 @@ struct kernel_epoll_item {
     unsigned index_height;
 
     struct kernel_epoll_item *ready_next, *ready_prev;
-    struct kernel_epoll_item *pending_next, *pending_prev;
 
     struct kernel_epoll_item *target_next;
     struct kernel_epoll_item *target_prev;
     struct kernel_epoll_item *nested_next, *nested_prev;
 
-    uint8_t on_ready_list, on_pending_list, in_scan, linked;
+    uint8_t on_ready_list, in_scan, linked;
     uint8_t oneshot_disarmed;
 };
 
@@ -86,7 +85,8 @@ struct kernel_epoll {
     struct kernel_epoll_item *nested_head;
     struct kernel_epoll_item *ready_head;
     struct kernel_epoll_item *ready_tail;
-    struct kernel_epoll_item *pending_head, *pending_tail;
+    /* First member of the suffix reserved for the next scan. */
+    struct kernel_epoll_item *pending_head;
     struct kernel_epoll_item *socket_spare;
     struct kernel_epoll_wait_request *scan_owner;
     uint64_t notification_sequence;

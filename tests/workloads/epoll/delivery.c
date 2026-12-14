@@ -69,15 +69,49 @@ static void counter_batch(unsigned mode)
     CHECK(epoll_wait(ep, out, N, 0) == PREFIX);
     struct epoll_event rest[N];
     CHECK(epoll_wait(ep, rest, N-PREFIX, 0) == N-PREFIX);
-    unsigned seen = 0;
     for (unsigned i=0; i<N; ++i) {
         struct epoll_event e = i<PREFIX ? out[i] : rest[i-PREFIX];
-        CHECK(e.events == EPOLLIN && e.data.u64 < N && !(seen & (1U<<e.data.u64)));
-        seen |= 1U<<e.data.u64;
+        CHECK(e.events == EPOLLIN && e.data.u64 == i);
     }
     CHECK(epoll_wait(ep, rest, N, 0) == (mode ? 0 : N));
     for (unsigned i=0; i<N; ++i) CHECK(!close(fd[i]));
     CHECK(!epoll_wait(ep, rest, N, 0) && !close(ep) && !munmap(p,2*page));
+}
+
+/* Consume one item at a time and then cross the eight-record scan
+ * boundary. The ready level must rotate, an edge must be consumed once. */
+static void counter_rotation(void)
+{
+    enum { N = 13 };
+    int ep = epoll_create1(0), fd[N];
+    CHECK(ep >= 0);
+    for (unsigned i = 0; i < N; ++i) {
+        fd[i] = eventfd(1, EFD_NONBLOCK);
+        struct epoll_event interest = {.events=EPOLLIN, .data.u64=i};
+        CHECK(fd[i] >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd[i], &interest));
+    }
+    struct epoll_event out[N+1];
+    for (unsigned i = 0; i < N; ++i) {
+        CHECK(epoll_wait(ep, out, 1, 0)==1 && out[0].data.u64==i);
+    }
+    CHECK(epoll_wait(ep, out, N+1, 0)==N);
+    for (unsigned i=0; i<N; ++i) {
+        CHECK(out[i].data.u64==i);
+        if (i) CHECK(!close(fd[i]));
+    }
+    long page=sysconf(_SC_PAGESIZE);
+    void *fault=mmap(NULL,page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(fault!=MAP_FAILED);
+    const unsigned modes[]={EPOLLET,EPOLLONESHOT};
+    for (unsigned i=0; i<2; ++i) {
+        struct epoll_event watch={.events=EPOLLIN|modes[i],.data.u64=77+i};
+        CHECK(!epoll_ctl(ep,EPOLL_CTL_MOD,fd[0],&watch));
+        CHECK(epoll_wait(ep,fault,1,0)==-1 && errno==EFAULT);
+        CHECK(epoll_wait(ep,out,N,0)==1 && out[0].data.u64==77+i);
+        CHECK(epoll_wait(ep,out,1,0)==0);
+    }
+    CHECK(!munmap(fault,page) && !close(fd[0]) && !close(ep));
+    puts("EPOLL PASS ready rotation and single-event fault replay");
 }
 
 static void socket_event_interest(void)
@@ -131,6 +165,7 @@ int main(void)
         delivery(modes[i], names[i], 8);
         delivery(modes[i], names[i], sizeof(struct epoll_event));
     }
+    counter_rotation();
     socket_event_interest();
     puts("EPOLL PASS delivery");
     return 0;
