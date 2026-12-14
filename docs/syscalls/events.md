@@ -33,7 +33,8 @@
 - **参数与支持范围**：批量提交 `iocbpp` 数组中的 `nr` 个请求（上限夹紧至 `ctx->nr`）：
   - **支持 `aio_lio_opcode`**：`IOCB_CMD_PREAD(0)`、`PWRITE(1)`、`PREADV(7)`、`PWRITEV(8)`（限常规文件与块设备，向量 `<= 1024`；对齐且 `<= 64 KiB` 的 `O_DIRECT` 走后台异步，其余同步内联完成）、`FSYNC(2)`/`FDSYNC(3)`（常规/块/目录）与 `POLL(5)`（`aio_buf` 为轮询掩码，自动补 `POLLERR|POLLHUP`，支持 `signalfd`）。
   - **完成通知**：`IOCB_FLAG_RESFD(1)` 在请求完成时通知指定的 `eventfd`。
-  - **请求优先级边界**：读写请求设置 `IOCB_FLAG_IOPRIO(2)` 时校验 `aio_reqprio`，非法类别或 `NONE` 类别的非零级别返回 `-EINVAL`，实时（Real-Time，RT）类别需 `CAP_SYS_ADMIN` 或 `CAP_SYS_NICE`。未设置标志，以及 `FSYNC`、`FDSYNC` 和 `POLL` 请求，不读取该字段。对齐且不超过 64 KiB 的 ext4 `O_DIRECT` 读进入后台处理时，请求记录显式优先级；未指定或指定 `NONE` 时，记录提交线程当时的有效 I/O 优先级。该值随实际发往 VirtIO 的块读出现在 `block_rq_issue` 和 `block_rq_complete`。当前尚不据此选择待派发请求。缓冲读写、直接写及直接读的内联回退保持原路径。
+  - **请求优先级边界**：读写请求设置 `IOCB_FLAG_IOPRIO(2)` 时校验 `aio_reqprio`，非法类别或 `NONE` 类别的非零级别返回 `-EINVAL`，实时（Real-Time，RT）类别需 `CAP_SYS_ADMIN` 或 `CAP_SYS_NICE`。未设置标志，以及 `FSYNC`、`FDSYNC` 和 `POLL` 请求，不读取该字段。对齐且不超过 64 KiB 的 ext4 `O_DIRECT` 读进入后台处理时，请求记录显式优先级；未指定或指定 `NONE` 时，记录提交线程当时的有效 I/O 优先级。该值随实际发往 VirtIO 的块读出现在 `block_rq_issue` 和 `block_rq_complete`。缓冲读写、直接写及直接读的内联回退不传播这份请求优先级。
+  - **VirtIO 块读的排队顺序**：同一 VirtIO 队列中，带优先级的单数据段块读遇到容量竞争时，进入该设备队列的优先等待队列；随后登记到同一个等待队列的单段读一起排序。实时读优先于尽力而为（Best Effort，BE）读，空闲（Idle）读排在最后；同级按入队顺序派发，无标签读按 BE4 比较。该等待队列的队首最多被同组其他块读越过 8 次。已有请求在旧路径等候时，带标签的读会给它保留最后一个可用槽和至少三个描述符。无需等待的读，以及没有优先等待队列可加入的普通读，沿用原路径。排序不跨设备队列，不改变多段读、写、刷新或已派发命令的顺序。
   - **不支持**：`IOCB_CMD_NOOP(4)` 与未知操作码返回 **`-EINVAL`**（此前已成功入队项不回滚并返回已完成提交条数）。
 
 ## `io_cancel`

@@ -602,6 +602,15 @@ static void trace_block_completion(const struct virtio_block_device *device,
     };
     kernel_bpf_trace_capture(KERNEL_TRACE_BLOCK_COMPLETE,&record);
 }
+static bool ordinary_capacity_waiters(const struct virtio_block_device *device)
+{
+    return kernel_wait_queue_registrations(&device->slots) ||
+        kernel_wait_queue_registrations(&device->descriptors);
+}
+
+static void wake_single_read(struct virtio_block_device *device);
+static void fail_single_reads(struct virtio_block_device *device);
+
 static void fail_queue(struct virtio_block_device *device, enum kernel_block_status result)
 {
     DESCRIPTOR_CHANGE(device);
@@ -630,6 +639,7 @@ static void fail_queue(struct virtio_block_device *device, enum kernel_block_sta
     wake(&device->slots_low);
     wake(&device->descriptors);
     wake(&device->workspaces);
+    if (device->single_read_first) fail_single_reads(device);
 }
 
 static void fail_device(struct virtio_block_device *device, enum kernel_block_status result)
@@ -824,7 +834,10 @@ snapshot:
     }
     /* A later device update needs its own DMA barrier, once for the new batch. */
     if (device->queue.used->index != used_index) goto snapshot;
-    if (completed) wake(&device->descriptors);
+    if (completed) {
+        wake(&device->descriptors);
+        if (device->single_read_first) wake_single_read(device);
+    }
 }
 static uint32_t acknowledge_interrupt(struct virtio_block_device *device)
 {
@@ -889,6 +902,13 @@ static enum kernel_wait_wake_reason wait_for_progress(
     }
     if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     kernel_irq_lock_acquire(block_metadata(device),guard);
+    /* A legacy capacity waiter can relinquish the reserved floor just by
+     * unbinding its registration, without returning a slot or descriptor. */
+    if (device->single_read_first &&
+        (queue==&device->slots || queue==&device->descriptors ||
+         also==&device->slots || also==&device->descriptors) &&
+        !ordinary_capacity_waiters(device))
+        wake_single_read(device);
 #if BOAROS_COST_DIAGNOSTICS
     if (needed) {
         uint64_t elapsed=time_now()-wait_start;
@@ -1085,6 +1105,7 @@ static void release_request_owner(struct virtio_block_device *device, struct blo
 static void wake_request_slots(struct virtio_block_device *device)
 {
     wake(&device->slots);
+    if (device->single_read_first) wake_single_read(device);
     if (kernel_wait_queue_registrations(&device->slots_low) && low_slots_can_progress(device))
         wake(&device->slots_low);
 }
@@ -2334,12 +2355,149 @@ static enum kernel_block_status virtio_block_write_batch_prio(void *context, uin
     const struct kernel_block_span *spans, size_t count, enum kernel_block_priority priority)
 { return transfer_batch(current_queue(context), base_bytes, spans, NULL, count, NULL, NULL, NULL, NULL, 0, priority); }
 
-enum { VIRTIO_BLOCK_INLINE_READ_SPANS = 4 };
+enum { VIRTIO_BLOCK_INLINE_READ_SPANS = 4, SINGLE_READ_MAX_BYPASS = 8 };
+
+struct virtio_single_read {
+    struct virtio_single_read *next, *previous, *rank_next, *rank_previous;
+    struct kernel_wait_queue ready;
+    uint64_t arrival;
+    unsigned rank;
+    uint16_t ioprio;
+};
+
+static unsigned single_read_rank(uint16_t ioprio)
+{
+    unsigned level=ioprio&7U;
+    switch (ioprio>>13) {
+    case 0: return 8+4;  /* Untagged competes as BE4; it remains untagged on issue. */
+    case 1: return level;
+    case 2: return 8+level;
+    case 3: return 16;
+    default: __builtin_trap();
+    }
+}
+
+/* Metadata owns both the arrival FIFO and the rank FIFOs. Waiters live
+ * on their admitted caller's stack and own no slot or DMA descriptors. */
+static void enqueue_single_read(struct virtio_block_device *device,
+    struct virtio_single_read *waiter,uint16_t ioprio)
+{
+    unsigned rank=single_read_rank(ioprio);
+    *waiter=(struct virtio_single_read){.arrival=device->single_read_epoch,
+        .rank=rank,.ioprio=ioprio,.previous=device->single_read_last,
+        .rank_previous=device->single_read_rank_last[rank]};
+    kernel_wait_queue_init(&waiter->ready);
+    if (waiter->previous) waiter->previous->next=waiter;
+    else device->single_read_first=waiter;
+    device->single_read_last=waiter;
+    if (waiter->rank_previous) waiter->rank_previous->rank_next=waiter;
+    else device->single_read_rank_first[rank]=waiter;
+    device->single_read_rank_last[rank]=waiter;
+    device->single_read_ranks|=UINT32_C(1)<<rank;
+}
+
+static void dequeue_single_read(struct virtio_block_device *device,struct virtio_single_read *waiter)
+{
+    unsigned rank=waiter->rank;
+    if (waiter->previous) waiter->previous->next=waiter->next;
+    else device->single_read_first=waiter->next;
+    if (waiter->next) waiter->next->previous=waiter->previous;
+    else device->single_read_last=waiter->previous;
+    if (waiter->rank_previous) waiter->rank_previous->rank_next=waiter->rank_next;
+    else device->single_read_rank_first[rank]=waiter->rank_next;
+    if (waiter->rank_next) waiter->rank_next->rank_previous=waiter->rank_previous;
+    else device->single_read_rank_last[rank]=waiter->rank_previous;
+    if (!device->single_read_rank_first[rank]) device->single_read_ranks&=~(UINT32_C(1)<<rank);
+}
+
+static struct virtio_single_read *next_single_read(struct virtio_block_device *device)
+{
+    struct virtio_single_read *oldest=device->single_read_first;
+    /* Count actual publications since arrival, including when the oldest
+     * was not yet at the head. This can only promote it earlier. */
+    if (!oldest || device->single_read_epoch-oldest->arrival>=SINGLE_READ_MAX_BYPASS)
+        return oldest;
+    return device->single_read_rank_first[first_descriptor(device->single_read_ranks)];
+}
+
+static bool at_least_three(uint64_t bits)
+{
+    bits &= bits - 1;
+    bits &= bits - 1;
+    return bits != 0;
+}
+
+static bool single_read_leaves_capacity(struct virtio_block_device *device,uint64_t remaining)
+{
+    if (!ordinary_capacity_waiters(device)) return true;
+    /* A tagged waiter may not take the last slot or the last three
+     * descriptors from already waiting ordinary paths outside this set. */
+    return (device->free_slots & (device->free_slots - 1U)) && at_least_three(remaining);
+}
+
+static void wake_single_read(struct virtio_block_device *device)
+{
+    uint64_t descriptors=free_descriptor_mask(device);
+    if (!device->free_slots || !at_least_three(descriptors)) return;
+    struct virtio_single_read *next=next_single_read(device);
+    if (!next) return;
+    /* Wake the selected owner only, including when several chains completed. */
+    wake(&next->ready);
+}
+
+static void fail_single_reads(struct virtio_block_device *device)
+{
+    for (struct virtio_single_read *waiter=device->single_read_first;waiter;waiter=waiter->next)
+        wake(&waiter->ready);
+}
+
+static struct block_request *try_single_read(struct virtio_block_device *device,
+    struct virtio_single_read *waiter,uint64_t sector,const struct virtio_descriptor *segment)
+{
+    if (!device_live(device) || !device->free_slots || next_single_read(device)!=waiter)
+        return NULL;
+    uint16_t indices[3];
+    uint64_t mask=choose_direct_descriptors(device,1,indices);
+    if (!mask || (waiter->ioprio && !single_read_leaves_capacity(device,free_descriptor_mask(device)&~mask))) return NULL;
+    struct block_request *request=try_reserve_request(device,KERNEL_BLOCK_PRIO_HIGH);
+    if (!request) return NULL;
+    dequeue_single_read(device,waiter);
+    device->single_read_epoch++;
+    publish_direct_chain(device,request,VIRTIO_BLOCK_REQUEST_IN,sector,segment,1,0,indices,mask);
+    if (notify_requests(device)!=VIRTIO_OK) __builtin_trap();
+    if (device->single_read_first) wake_single_read(device);
+    return request;
+}
+
+static enum kernel_block_status wait_single_read(struct virtio_block_device *device,
+    uint64_t sector,const struct virtio_descriptor *segment)
+{
+    if (!begin_call(device,BLOCK_CALL_READ)) return KERNEL_BLOCK_STATUS_IO;
+    /* Admission pins the disk until the stack waiter and any DMA owner
+     * have both been retired. An admitted reader does not extend a flush. */
+    COST_SCOPE(device_cost, OPERATION_TICKS);
+    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    struct virtio_single_read waiter;
+    enqueue_single_read(device,&waiter,kernel_io_context_current()->block_read_ioprio);
+    struct block_request *request=NULL;
+    while (device_live(device) && !(request=try_single_read(device,&waiter,sector,segment)))
+        wait_for_progress(device,&waiter.ready,0,NULL,0,NULL,NULL,&guard);
+    enum kernel_block_status result=KERNEL_BLOCK_STATUS_IO;
+    if (request) {
+        result=wait_request_locked(device,request,&guard);
+        release_request_locked(device,request);
+    } else {
+        dequeue_single_read(device,&waiter);
+    }
+    end_call_locked(device,BLOCK_CALL_READ);
+    return result;
+}
 
 static enum kernel_block_status read_direct_segments(struct virtio_block_device *device,
     uint64_t offset, const struct virtio_descriptor *segments, unsigned count)
 {
     const uint64_t sector = offset / VIRTIO_BLOCK_SECTOR_SIZE;
+    bool order = false;
     check_io_context(device);
     {
         KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
@@ -2349,7 +2507,8 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
         bool indirect=count>2 && count<=device->max_indirect_segments;
         uint64_t mask=indirect ? free_descriptor_mask(device) :
             choose_direct_descriptors(device,count,indices);
-        if (mask && admission_available(device, BLOCK_CALL_READ)) {
+        if (mask && (count!=1 || !device->single_read_first) &&
+            admission_available(device,BLOCK_CALL_READ)) {
             struct block_request *request = try_reserve_request(device, KERNEL_BLOCK_PRIO_HIGH);
             if (request) {
                 COST_SCOPE(device_cost, OPERATION_TICKS);
@@ -2375,8 +2534,11 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
                 return result;
             }
         }
+        order = count==1 && device->irq_source &&
+            (device->single_read_first || kernel_io_context_current()->block_read_ioprio);
     }
     if (count > 1) return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+    if (order) return wait_single_read(device,sector,segments);
     if (!begin_call(device, BLOCK_CALL_READ)) return KERNEL_BLOCK_STATUS_IO;
     struct block_request *request = reserve_request_prio(device, KERNEL_BLOCK_PRIO_HIGH);
     enum kernel_block_status result = KERNEL_BLOCK_STATUS_IO;
@@ -2711,7 +2873,8 @@ enum virtio_block_status virtio_block_destroy(
         if (device->active) return VIRTIO_BLOCK_DRIVER_STATUS_STATE;
         for (unsigned index = 0; index < device->queue_count; ++index) {
             struct virtio_block_device *queue = block_queue(device, index);
-            if (queue->batch_claimed || queue->free_slots != (1U << slot_count(queue)) - 1)
+            if (queue->single_read_first || queue->batch_claimed ||
+                queue->free_slots != (1U << slot_count(queue)) - 1)
                 return VIRTIO_BLOCK_DRIVER_STATUS_STATE;
             struct kernel_wait_queue *queues[] = {&device->admission, &device->idle,
                 &queue->slots, &queue->slots_low, &queue->descriptors, &queue->workspaces};
