@@ -2761,6 +2761,44 @@ enum kernel_page_cache_status kernel_page_cache_lookup(
     uint64_t index, uint64_t *address, size_t *valid)
 { return kernel_page_cache_lookup_ready(cache,file,index,address,valid,0); }
 
+size_t kernel_page_cache_acquire_read_prefix(struct kernel_page_cache *cache,
+    const struct kernel_vfs_file *file, uint64_t position, size_t length,
+    uint64_t *addresses, int no_reuse)
+{
+    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
+    size_t offset=position&BOAROS_PAGE_MASK;
+    if (!cache_live(cache) || !node || !addresses || !length ||
+        length>KERNEL_PAGE_CACHE_READY_WINDOW*BOAROS_PAGE_SIZE-offset) __builtin_trap();
+#if BOAROS_LOCK_DEBUG
+    if (!kernel_lock_held(&node->io_lock,0)) __builtin_trap();
+#endif
+#if BOAROS_MAX_CPUS > 1
+    CACHE_INDEX_SCOPE(guard,node);
+    if (node->cache_index_closed) return 0;
+#else
+    CACHE_READ_SCOPE(guard,cache,true);
+#endif
+    uint64_t size=kernel_vfs_node_size(node);
+    if (!read_cache_open(node) || position>=size) return 0;
+    if (length>size-position) length=(size_t)(size-position);
+    unsigned limit=(offset+length+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
+    uint64_t first=position>>BOAROS_PAGE_SHIFT;
+    struct kernel_page_cache_entry *entry=index_at_or_after(node,first);
+    unsigned found=0;
+    while (entry && entry->page_index==first+found && read_entry_ready(entry)) {
+        addresses[found++]=entry->physical_address;
+        note_read_access(cache,entry,no_reuse);
+        if (found==limit) break;
+        entry=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
+    }
+    if (!found) return 0;
+    /* No entry borrows: each physical reference passes directly to a consumer. */
+    physical_page_acquire_batch(cache->allocator,addresses,found);
+    note_read_hits(cache,found);
+    size_t bytes=found*BOAROS_PAGE_SIZE-offset;
+    return bytes<length?bytes:length;
+}
+
 unsigned kernel_page_cache_acquire_ready(struct kernel_page_cache *cache,
     const struct kernel_vfs_file *file, uint64_t first, unsigned selected,
     uint64_t *addresses, unsigned capacity, unsigned required,

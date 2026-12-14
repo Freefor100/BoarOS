@@ -855,6 +855,49 @@ static int64_t socket_into_pipe(struct kernel_open_file_description **input,
     *broken=error==-KERNEL_EPIPE;
     return total?(int64_t)total:error;
 }
+/* Only already resident pages enter this path. Keep the inode's EOF and
+ * mapping stable while publishing the bounded prefix into reserved pipe slots. */
+static __attribute__((noinline)) size_t cached_into_pipe(
+    struct kernel_open_file_description *file, struct kernel_page_cache *cache,
+    struct kernel_pipe_write_borrow *borrow,uint64_t position,size_t length,int *error)
+{
+    enum { WINDOW_PAGES=KERNEL_PAGE_CACHE_READY_WINDOW };
+    uint64_t addresses[WINDOW_PAGES];
+    unsigned window=borrow->slots<WINDOW_PAGES?borrow->slots:WINDOW_PAGES;
+    size_t offset=position&BOAROS_PAGE_MASK;
+    size_t limit=window*BOAROS_PAGE_SIZE-offset;
+    if (length>limit) length=limit;
+    if (length<=BOAROS_PAGE_SIZE-offset) return 0;
+    struct kernel_vfs_node *node=kernel_vfs_file_node(&file->file);
+    size_t sent=0;
+    {
+        KERNEL_LOCK_SCOPE(io);
+        if (!kernel_vfs_node_try_read(node,&io)) return 0;
+        size_t ready=kernel_page_cache_acquire_read_prefix(cache,&file->file,
+            position,length,addresses,kernel_open_file_read_no_reuse(file));
+        if (!ready) return 0;
+        unsigned pages=(offset+ready+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT, i=0;
+        for (;i<pages;i++) {
+            void *data;
+            if (physical_page_map_owned(cache->allocator,addresses[i],&data)) __builtin_trap();
+            size_t n=BOAROS_PAGE_SIZE-offset;
+            if (n>ready-sent) n=ready-sent;
+            *error=kernel_pipe_push_page(borrow,data,offset,n);
+            if (*error) break;
+            sent+=n;offset=0;
+        }
+        if (i!=pages) physical_page_release_batch(cache->allocator,addresses+i,pages-i);
+    }
+    /* Keep the existing per-fragment read prediction outside the inode lock. */
+    for (size_t done=0;done<sent;) {
+        size_t n=BOAROS_PAGE_SIZE-((position+done)&BOAROS_PAGE_MASK);
+        if (n>sent-done) n=sent-done;
+        kernel_open_file_read_progress(file,position+done,n,0);
+        done+=n;
+    }
+    return sent;
+}
+
 static int64_t file_into_pipe(struct kernel_open_file_description **input,
     struct kernel_open_file_description *output,uint64_t *position,size_t count,unsigned flags,
     int shared,int sendfile,unsigned *broken)
@@ -898,7 +941,21 @@ static int64_t file_into_pipe(struct kernel_open_file_description **input,
     if (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR) {
         kernel_vfs_file_accessed(&file->file,status_flags);kernel_open_file_read_begin(file,*position);
     }
+    struct kernel_page_cache *cache=NULL;
+    if (borrow.slots>1 && count>BOAROS_PAGE_SIZE-(*position&BOAROS_PAGE_MASK) &&
+        file->kind==KERNEL_OPEN_FILE_KIND_REGULAR &&
+        !(status_flags&KERNEL_FILES_O_DIRECT) && kernel_vfs_data_file(&file->file)==&file->file &&
+        !kernel_open_file_memory_backed(file)) {
+        cache=kernel_open_file_page_cache(file);
+        if (cache && cache->allocator!=pipe->allocator) cache=NULL;
+    }
     while (total<count && borrow.slots) {
+        if (cache && borrow.slots>1 && count-total>BOAROS_PAGE_SIZE-(*position&BOAROS_PAGE_MASK)) {
+            size_t sent=cached_into_pipe(file,cache,&borrow,*position,count-total,&error);
+            *position+=sent;total+=sent;
+            if (error) break;
+            if (sent) continue;
+        }
         void *page=NULL;size_t offset,done;int miss;
         size_t wanted=count-total;
         size_t capacity=file->kind==KERNEL_OPEN_FILE_KIND_REGULAR?

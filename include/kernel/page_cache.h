@@ -311,6 +311,14 @@ enum kernel_page_cache_status kernel_page_cache_lookup_ready(
     uint64_t page_index, uint64_t *physical_address, size_t *valid_bytes,
     int no_reuse);
 
+/* Take physical references to a contiguous resident prefix, clipped to EOF.
+ * The caller holds the inode read qualification and provides space for
+ * ceil((page_offset + length) / PAGE_SIZE) addresses (bounded by READY_WINDOW).
+ * A zero return takes no references and submits no read. */
+size_t kernel_page_cache_acquire_read_prefix(struct kernel_page_cache *,
+    const struct kernel_vfs_file *, uint64_t position, size_t length,
+    uint64_t *addresses, int no_reuse);
+
 /* Selected bits are offsets from first. Return READY pages with one physical
  * reference per bit, in index order. Return no owners if required bits miss.
  * Optional bindings record entries by bit index, valid while the caller
