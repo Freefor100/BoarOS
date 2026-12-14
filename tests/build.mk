@@ -2145,6 +2145,13 @@ test-scheduler-handoff-host: test-scheduler-stack-slots-host
 		build/host/scheduler-handoff-$$shift-$$debug; \
 	done; done
 
+.PHONY: test-cgroup-pid-view-host
+test-cgroup-pid-view-host:
+	@mkdir -p build/host/cgroup-pid-view
+	@set -e; for shift in 12 14; do \
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -ffunction-sections -fdata-sections -DBOAROS_MAX_CPUS=2 -DBOAROS_PAGE_SHIFT=$$shift -Itests/host/sync -idirafter include tests/host/cgroup_pid_view.c kernel/sched/identity.c kernel/pid.c kernel/cpu.c kernel/raw_lock.c -Wl,--gc-sections -o build/host/cgroup-pid-view/owner-$$shift; \
+	build/host/cgroup-pid-view/owner-$$shift; done
+
 .PHONY: test-posix-timer-host
 test-posix-timer-host:
 	@mkdir -p build/host/posix-timer
