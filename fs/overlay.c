@@ -1016,8 +1016,9 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const 
 static int sync_filesystem(struct kernel_vfs_mount *view)
 {
     struct overlay_mount *m=volume(view->private_data);
-    uint64_t observed=0;
-    return m->upper ? kernel_vfs_sync_mount(m->upper->file.mount,&observed) : 0;
+    /* Flush the upper and return its current error. Only the outer syncfs
+     * has an open description whose filesystem error cursor can advance. */
+    return m->upper ? kernel_vfs_sync_mount(m->upper->file.mount,NULL) : 0;
 }
 static int sync_metadata(struct kernel_vfs_mount *view)
 {
