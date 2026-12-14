@@ -3395,6 +3395,24 @@ enum kernel_files_status kernel_files_pwrite(
     return scalar_data_done(files, &description, status, borrowed);
 }
 
+/* All vectors have been imported and range checked. Empty entries need not
+ * be adjacent. Keep direct I/O segment boundaries and the original snapshot
+ * for paths that need to fault, sleep or handle a non-contiguous source. */
+static bool resident_vector_span(const struct kernel_uaccess_iov_snapshot *snapshot,
+    uint64_t *address)
+{
+    uint64_t first=0, length=0;
+    for (size_t i=0;i<snapshot->count;i++) {
+        const struct kernel_uaccess_iovec *v=&snapshot->view[i];
+        if (!v->length) continue;
+        if (!length) first=v->base;
+        else if (v->base!=first+length) return false;
+        length+=v->length;
+    }
+    *address=first;
+    return length && length<=BOAROS_PAGE_SIZE-(first&BOAROS_PAGE_MASK);
+}
+
 static enum kernel_files_status writev_request(
     struct kernel_files *files, struct kernel_mm *mm, int64_t fd,
     uint64_t user_iov, uint64_t iovcnt, int positioned, int64_t offset,
@@ -3460,9 +3478,36 @@ static enum kernel_files_status writev_request(
     if (!positioned && (description->kind==KERNEL_OPEN_FILE_KIND_REGULAR ||
         description->kind==KERNEL_OPEN_FILE_KIND_GENERATED))
         kernel_mutex_lock(&description->offset_lock,&offset_guard);
-    *linux_result=vector_request_error(description,positioned?(uint64_t)offset:kernel_open_file_offset(description),
-        snapshot.total,flags,false);
+    uint64_t position=positioned?(uint64_t)offset:kernel_open_file_offset(description);
+    *linux_result=vector_request_error(description,position,snapshot.total,flags,false);
     if (*linux_result) goto out;
+    uint64_t source;
+    if (!flags && description->kind==KERNEL_OPEN_FILE_KIND_REGULAR &&
+        !description->block && !description->device && snapshot.total<=4096 &&
+        resident_vector_span(&snapshot,&source)) {
+        uint32_t open_flags=kernel_open_file_flags(description);
+        size_t written=0;
+#if BOAROS_MAX_CPUS == 1
+        struct kernel_vfs_node *node=kernel_open_file_node(description);
+        if (node && small_cached_write(description,snapshot.total) &&
+            !kernel_file_mapping_has_mappings(node) &&
+            try_cached_pwrite(files,mm,description,source,snapshot.total,open_flags,position)) {
+            written=snapshot.total;
+            position+=written;
+        }
+#else
+        written=try_cached_write_smp(files,mm,description,source,snapshot.total,
+            open_flags,&position,false);
+#endif
+        if (written) {
+            if (!positioned) description->offset=position;
+            *linux_result=(int64_t)written;
+            /* The resident helper already charged the copied prefix. */
+            if (offset_guard.lock) kernel_lock_release(&offset_guard);
+            kernel_uaccess_iov_cleanup(&snapshot,files->heap);
+            return kernel_files_release_io(files,&description,status);
+        }
+    }
     if (!positioned && description->device && description->device->writev) {
         status = description->device->writev(description->device_instance,
             kernel_task_current(), files, &description,

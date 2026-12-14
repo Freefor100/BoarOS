@@ -4215,6 +4215,24 @@ static int ext4_backend_truncate(struct kernel_vfs_node *node, uint64_t size, ui
     }
     return lwext4_error(result);
 }
+static int ext4_backend_range_unchanged(struct kernel_vfs_node *node,
+    uint64_t offset, uint64_t length)
+{
+    struct lwext4_node *owner = (struct lwext4_node *)node;
+    struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
+    if (!can_defer_attribute_times(owner, adapter) || mount_error(adapter)) return 0;
+    if (!length && (!owner->capability_absent ||
+        kernel_vfs_write_mode(node->mode, node->gid) != node->mode)) return 0;
+    ext4_file *file = lwext4_node_file(node);
+    if (ext4_fsize(file) != node->size) return 0;
+    bool unchanged;
+    int result = ext4_file_range_unchanged(file, offset, length, &unchanged);
+    if (result) return lwext4_error(result);
+    if (unchanged && !length && owner->delalloc.blocks)
+        ext4_file_release_reservations(file, offset);
+    return unchanged;
+}
+
 static bool ext4_backend_truncate_preserves_dirty_prefix(struct kernel_vfs_node *node, uint64_t size)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
@@ -4224,13 +4242,14 @@ static bool ext4_backend_truncate_preserves_dirty_prefix(struct kernel_vfs_node 
     return adapter->device.fs->jbd_journal &&
         (size <= stored || !(stored & (node->instance->writeback_block_size - 1U)));
 }
-static bool ext4_backend_fallocate_preserves_dirty_prefix(struct kernel_vfs_node *node)
+static bool ext4_backend_fallocate_preserves_outside(struct kernel_vfs_node *node, bool within_size)
 {
     struct lwext4_mount_adapter *adapter = lwext4_instance(node->instance);
     /* A partial backing EOF block can need zeroing even when the logical
      * EOF is aligned. Keep the ordinary reconciliation for that case. */
-    return adapter->device.fs->jbd_journal &&
-        !(ext4_fsize(lwext4_node_file(node)) & (node->instance->writeback_block_size-1U));
+    uint64_t stored = ext4_fsize(lwext4_node_file(node));
+    return adapter->device.fs->jbd_journal && (!within_size || stored == node->size) &&
+        !(stored & (node->instance->writeback_block_size-1U));
 }
 
 static int ext4_backend_fallocate(struct kernel_vfs_node *node, unsigned mode,
@@ -4604,9 +4623,10 @@ static void initialize_backend(void)
     ops->check_domain = ext4_check_domain;
     ops->truncate = ext4_backend_truncate;
     ops->truncate_preserves_dirty_prefix = ext4_backend_truncate_preserves_dirty_prefix;
+    ops->range_unchanged = ext4_backend_range_unchanged;
     ops->fallocate_zero_range = true;
     ops->partial_cache_writes = true;
-    ops->fallocate_preserves_dirty_prefix = ext4_backend_fallocate_preserves_dirty_prefix;
+    ops->fallocate_preserves_outside = ext4_backend_fallocate_preserves_outside;
     ops->fallocate = ext4_backend_fallocate;
     ops->reserve_write = ext4_backend_reserve_write;
     ops->overwrite_mapped = ext4_backend_overwrite_mapped;

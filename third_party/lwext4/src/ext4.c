@@ -4225,16 +4225,22 @@ static int ext4_unlink_prepare_reclaim(struct ext4_inode_ref *child __unused,
     struct ext4_fs *fs = child->fs;
     struct ext4_sblock *sb = ext4_fs_super(fs);
     if (!target || !target->allow_reclaim || !fs->jbd_journal ||
-        !ext4_inode_has_flag(child->inode, EXT4_INODE_FLAG_EXTENTS) ||
         ext4_inode_get_file_acl(child->inode, sb) ||
-        (!directory && (!ext4_inode_is_type(sb, child->inode, EXT4_INODE_MODE_FILE) ||
-                        ext4_inode_get_links_cnt(child->inode) != 1))) return EOK;
+        (!directory && ext4_inode_get_links_cnt(child->inode) != 1)) return EOK;
+    /* An inline symlink stores text where an ordinary file keeps its extent
+     * header. Like a FIFO it has no data group or separate blocks to retire. */
+    uint32_t type = ext4_inode_type(sb, child->inode);
+    bool inline_only = !directory && !ext4_inode_get_blocks_count(sb, child->inode) &&
+        (type == EXT4_INODE_MODE_FIFO || (type == EXT4_INODE_MODE_SOFTLINK &&
+         ext4_inode_get_size(sb, child->inode) < sizeof(child->inode->blocks)));
+    if (!inline_only && ((!directory && type != EXT4_INODE_MODE_FILE) ||
+        !ext4_inode_has_flag(child->inode, EXT4_INODE_FLAG_EXTENTS))) return EOK;
 
     int result = ext4_orphan_check_user_inode(fs, child->index);
     if (result) return result;
     uint32_t inode_group = (child->index - 1) / ext4_get32(sb, inodes_per_group);
     uint32_t data_group = inode_group;
-    if (!ext4_extent_small_root(child, 32, &data_group)) return EOK;
+    if (!inline_only && !ext4_extent_small_root(child, 32, &data_group)) return EOK;
     target->reclaim = true;
     bool orphan;
     result = ext4_orphan_contains(fs, child->index, &orphan);
@@ -5291,6 +5297,48 @@ Retry:;
     if (ext4_operation_retry_reclaim(file->mp, &r)) goto Retry;
     EXT4_MP_UNLOCK(file->mp);
     return r;
+}
+
+/* The inode writer stabilizes both the delayed prefix and the extent tree.
+ * A validated single extent starts at block zero and accounts for all sectors.
+ * An empty root suffices only for truncation, never for preallocation. */
+int ext4_file_range_unchanged(const ext4_file *file, uint64_t offset, uint64_t length,
+                              bool *unchanged)
+{
+    *unchanged = false;
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+    struct ext4_fs *fs = &file->mp->fs;
+    uint32_t block = fs->bdev->lg_bsize;
+    uint64_t size = file->fsize;
+    if (fs->read_only || (file->flags & O_RDONLY) || !fs->jbd_journal ||
+        size % block || size / block > UINT32_MAX || offset > size ||
+        (length ? length > size - offset : offset != size)) return EOK;
+    struct ext4_inode_ref ref;
+    struct ext4_sblock *sb = ext4_fs_super(fs);
+    bool pending;
+    uint32_t group;
+    EXT4_MP_LOCK(file->mp);
+    int r = jbd_journal_error(fs->jbd_journal);
+    if (!r) r = ext4_orphan_truncate_pending(fs, file->inode, &pending);
+    if (!r && !pending) {
+        r = ext4_fs_get_inode_ref_read(fs, file->inode, &ref);
+        if (!r) {
+            *unchanged = ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS) &&
+                ext4_inode_get_size(sb, ref.inode) == size &&
+                ext4_extent_small_root(&ref, size / block, &group) &&
+                (!length || ext4_inode_get_blocks_count(sb, ref.inode) >=
+                    (offset + length + EXT4_INODE_BLOCK_SIZE - 1) / EXT4_INODE_BLOCK_SIZE);
+            r = ext4_fs_put_inode_ref(&ref);
+        }
+    }
+    EXT4_MP_UNLOCK(file->mp);
+    return r;
+#else
+    (void)file;
+    (void)offset;
+    (void)length;
+    return EOK;
+#endif
 }
 
 int ext4_fallocate(ext4_file *file, unsigned mode, uint64_t offset,
