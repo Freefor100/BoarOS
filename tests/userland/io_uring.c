@@ -376,6 +376,87 @@ static void resident_read_pair(void)
     puts("IO_URING PASS resident, missing and protected second destination page");
 }
 
+/* Preserve the original completion boundaries across a short final
+ * range, a later user fault and a descriptor change in the same batch. */
+static void adjacent_io(void)
+{
+    struct ring r=setup(8);
+    unsigned char input[512];
+    for (unsigned i=0;i<sizeof(input);i++) input[i]=(unsigned char)(i^(i>>8));
+    int fd=open("uring-adjacent",O_CREAT|O_TRUNC|O_RDWR,0600);
+    CHECK(fd>=0 && write(fd,input,sizeof(input))==(ssize_t)sizeof(input));
+    size_t page=sysconf(_SC_PAGESIZE);
+    unsigned char *out=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+    CHECK(out!=MAP_FAILED);
+    for (unsigned async=0;async<2;async++) {
+        for (unsigned pass=0;pass<4;pass++) {
+            unsigned char *target=pass==2 ? out+page-192 : out;
+            memset(out,0xaa,2*page);
+            if (pass==2) CHECK(!mprotect(out+page,page,PROT_NONE));
+            if (pass==3) CHECK(!madvise(out,page,MADV_DONTNEED));
+            unsigned start=pass==1 ? 363 : 0;
+            for (unsigned i=0;i<8;i++) {
+                int which=(pass==0 && i==4) ? -1 : fd;
+                struct io_uring_sqe sqe={.opcode=IORING_OP_READ,.fd=which,
+                    .flags=async ? IOSQE_ASYNC : 0,.len=64,.off=start+i*64,
+                    .addr=(uintptr_t)(target+i*64),.user_data=100+i};
+                push(&r,&sqe);
+            }
+            unsigned submitted=0,seen=0;
+            while (submitted<8) {
+                long n=enter(&r,8-submitted,0,0);
+                CHECK(n>0 && n<=8-submitted);
+                submitted+=(unsigned)n;
+            }
+            for (unsigned i=0;i<8;i++) {
+                struct completion c=pop(&r);
+                CHECK(c.data>=100 && c.data<108);
+                unsigned slot=(unsigned)c.data-100;
+                CHECK(!(seen&(1U<<slot)));
+                seen|=1U<<slot;
+                int want=64;
+                if (pass==0 && slot==4) want=-EBADF;
+                if (pass==1 && slot>=2) want=slot==2 ? 21 : 0;
+                if (pass==2 && slot>=3) want=-EFAULT;
+                CHECK(c.result==want);
+            }
+            if (pass==2) CHECK(!mprotect(out+page,page,PROT_READ|PROT_WRITE));
+            for (unsigned i=0;i<512;i++) {
+                int skipped=(pass==0 && i/64==4) || (pass==1 && i>=149) || (pass==2 && i>=192);
+                CHECK(target[i]==(skipped ? 0xaa : input[start+i]));
+            }
+            CHECK(lseek(fd,0,SEEK_CUR)==512);
+        }
+    }
+    for (unsigned pass=0;pass<2;pass++) {
+        unsigned char *source=pass ? out+page-192 : out;
+        for (unsigned i=0;i<512;i++) source[i]=(unsigned char)(i*17+pass+1);
+        if (pass) CHECK(!mprotect(out+page,page,PROT_NONE));
+        for (unsigned i=0;i<8;i++) {
+            struct io_uring_sqe sqe={.opcode=IORING_OP_WRITE,.fd=fd,
+                .len=64,.off=i*64,.addr=(uintptr_t)(source+i*64),.user_data=100+i};
+            push(&r,&sqe);
+        }
+        CHECK(enter(&r,8,8,IORING_ENTER_GETEVENTS)==8);
+        unsigned seen=0;
+        for (unsigned i=0;i<8;i++) {
+            struct completion c=pop(&r);
+            CHECK(c.data>=100 && c.data<108);
+            unsigned slot=(unsigned)c.data-100;
+            CHECK(!(seen&(1U<<slot)));
+            seen|=1U<<slot;
+            CHECK(c.result==(pass && slot>=3 ? -EFAULT : 64));
+        }
+        if (pass) CHECK(!mprotect(out+page,page,PROT_READ|PROT_WRITE));
+        CHECK(pread(fd,input,512,0)==512 && lseek(fd,0,SEEK_CUR)==512);
+        for (unsigned i=0;i<512;i++)
+            CHECK(input[i]==(unsigned char)(i*17+1+(pass && i<192)));
+    }
+    CHECK(!close(fd) && !unlink("uring-adjacent") && !munmap(out,2*page));
+    destroy(&r);
+    puts("IO_URING PASS adjacent reads and writes preserve errors, EOF, contents and position");
+}
+
 static void resident_read_vectors(void)
 {
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
@@ -1024,6 +1105,7 @@ int main(void)
     regular_io();
     completion_thresholds();
     resident_read_pair();
+    adjacent_io();
     resident_read_vectors();
     async_file_drain();
     async_file_wait();
