@@ -230,7 +230,7 @@ bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *, struct 
 size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *, struct kernel_mm *,
     uint64_t user_buffer, size_t count, uint64_t *offset_in_out, uint64_t fsize_limit,
     bool *notify_dirty_out, struct kernel_page_cache **cache_out,
-    struct kernel_vfs_node **node_out);
+    struct kernel_vfs_node **node_out, bool try_lock);
 #endif
 /* The file-copy caller holds the destination write operation and the source
  * prefix alive until this returns. Source and destination are distinct inodes. */

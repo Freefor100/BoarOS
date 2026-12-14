@@ -10821,7 +10821,7 @@ void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address,
 }
 #endif
 
-#if defined(__loongarch__)
+#if defined(__loongarch__) || (BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE)
 unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *mm,uint64_t address,bool write,
     struct kernel_raw_read_guard *guard)
 {
@@ -10832,8 +10832,12 @@ unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *mm,uint64_t address
     if (closed==1 || (closed==2 && write)) goto unavailable;
 
     uint64_t physical;
-    if (!arch_mmu_user_base_page(&record->space,address,write ? KERNEL_MM_WRITE : KERNEL_MM_READ,
-        &physical)) goto unavailable;
+    uint32_t access=write ? KERNEL_MM_WRITE : KERNEL_MM_READ;
+#if defined(__riscv)
+    if (!riscv_sv39_user_accessible_pages(&record->space,address&~BOAROS_PAGE_MASK,1,access,&physical)) goto unavailable;
+#else
+    if (!arch_mmu_user_base_page(&record->space,address,access,&physical)) goto unavailable;
+#endif
     if (record->has_secret_mappings && kernel_secretmem_page_protected(physical)) goto unavailable;
     if (write && record->alias_resident_count) {
         struct mm_file_alias_resident *resident=file_alias_resident(
@@ -10841,12 +10845,12 @@ unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *mm,uint64_t address
         if (resident && kernel_page_cache_alias_active(&resident->alias)) goto unavailable;
     }
     void *page;
-#if BOAROS_MAX_CPUS > 1
+#if BOAROS_MAX_CPUS > 1 && defined(__loongarch__)
     if (mm->allocator->access == la_virt_page_access && physical < LA_DIRECT_SIZE)
         page = la_virt_direct_page(physical);
     else
 #endif
-    if (physical_page_map_owned(mm->allocator,physical,&page)) goto unavailable;
+    if (!mm_map_owned_fast(mm->allocator,physical,&page)) goto unavailable;
     /* The PTE still owns the page, and a mapping editor or fork must take
      * the writer before revoking access. The bounded copy never waits. */
     return (unsigned char *)page+(address&BOAROS_PAGE_MASK);
@@ -10854,7 +10858,9 @@ unavailable:
     kernel_raw_rwlock_read_release(guard);
     return NULL;
 }
+#endif
 
+#if defined(__loongarch__)
 int kernel_mm_copy_ready_short(struct kernel_mm *mm,uint64_t address,void *buffer,
     size_t length,enum kernel_user_copy_direction direction,size_t *copied)
 {

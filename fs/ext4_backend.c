@@ -4337,7 +4337,11 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
         if (__builtin_expect(update_time, 0)) write_coarse_time(ext, adapter, coarse, gen);
         return true;
 #else
-        return map_bad == 0U;
+        /* A dirty block can already own delayed-allocation credits before
+         * it has an on-disk extent. IRQ exclusion and the idle inode writer
+         * keep its accepted bitmap stable for this bounded copy. */
+        return !map_bad || (!kernel_rwlock_busy_locked(&adapter->backend_lock.serial,1) &&
+            ext4_file_overwrite_mapped(file,offset,length));
 #endif
     }
     if (update_time) return false;

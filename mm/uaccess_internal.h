@@ -37,14 +37,16 @@ static inline void *kernel_mm_ready_cache_address(const struct kernel_mm *mm, ui
 
 int kernel_mm_local_secret_address(struct kernel_mm *,uint64_t address);
 
-#if defined(__loongarch__)
+#if defined(__loongarch__) || (BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE)
 struct kernel_raw_read_guard;
-enum kernel_user_copy_direction { USER_COPY_IN, USER_COPY_OUT, USER_COPY_STRING };
-#define KERNEL_MM_SHORT_COPY_BYTES 256U
-#define KERNEL_MM_READY_COPY_BYTES 4096U
 /* The returned base-page window ends with the caller's read guard. */
 unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *,uint64_t address,bool write,
     struct kernel_raw_read_guard *);
+#endif
+#if defined(__loongarch__)
+enum kernel_user_copy_direction { USER_COPY_IN, USER_COPY_OUT, USER_COPY_STRING };
+#define KERNEL_MM_SHORT_COPY_BYTES 256U
+#define KERNEL_MM_READY_COPY_BYTES 4096U
 /* One validated base page, with a bounded copy under page-table read protection. */
 int kernel_mm_copy_ready_short(struct kernel_mm *,uint64_t address,void *buffer,
     size_t length,enum kernel_user_copy_direction,size_t *copied);

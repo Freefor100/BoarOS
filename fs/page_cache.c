@@ -4758,9 +4758,10 @@ static __attribute__((noinline)) size_t copy_resident_run_locked(
 }
 #endif
 
-size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
-    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length,bool *complete)
+static inline __attribute__((always_inline)) size_t try_read_resident(const struct kernel_vfs_file *backing,
+    uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length,bool *complete,bool worker)
 {
+    (void)worker;
 #if BOAROS_MAX_CPUS > 1 && !ARCH_UACCESS_NATIVE && !defined(__loongarch__)
     (void)backing;(void)position;(void)mm;(void)address;(void)length;(void)complete;
     return 0;
@@ -4794,11 +4795,17 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
                            (uint64_t)(record == NULL)) != 0U), 0))
         return 0;
 #if BOAROS_MAX_CPUS > 1
-#if defined(__loongarch__) && !ARCH_UACCESS_NATIVE
+    /* The worker runs outside the submitting address space. Hold the
+     * writable translation before taking the cache index lock. Both
+     * scopes end before a fault, a wait or access notification. */
     struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
-    void *destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
-    if (!destination) return 0;
-#endif
+    void *destination=NULL;
+    if (worker || !ARCH_UACCESS_NATIVE) {
+        if (length>4096 || length>BOAROS_PAGE_SIZE-start ||
+            length>BOAROS_PAGE_SIZE-(address&BOAROS_PAGE_MASK)) return 0;
+        destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
+        if (!destination) return 0;
+    }
     CACHE_INDEX_SCOPE(guard,node);
     uint64_t size=kernel_vfs_node_size(node);
     if (node->cache_index_closed || !read_cache_open(node) || position>=size) return 0;
@@ -4816,7 +4823,9 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     /* The index lock excludes the first alias attachment to this page.
      * Mappings of unrelated pages do not affect the copy. */
     if (__builtin_expect(__atomic_load_n(&entry->aliases, __ATOMIC_ACQUIRE) != NULL, 0)) return 0;
-    {
+    if (worker) {
+        memmove(destination,entry->data+start,length);
+    } else {
         COST_SCOPE(copy,UACCESS_COPY_TICKS);
         copied=kernel_copy_to_user_nofault_locked(mm,address,entry->data+start,length);
         COST_ADD(UACCESS_COPY_BYTES,copied);
@@ -4855,7 +4864,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     /* Interrupt exclusion keeps both mappings stable. An unaliased source
      * cannot overlap the user page, so local copies can use hardware access
      * checks without walking the page table first. */
-    if (!entry->aliases && address <= ARCH_MMU_USER_LIMIT - length) {
+    if (!worker && !entry->aliases && address <= ARCH_MMU_USER_LIMIT - length) {
         COST_SCOPE(copy, UACCESS_COPY_TICKS);
         copied = kernel_copy_to_user_nofault_locked(mm, address, entry->data + start, length);
         COST_ADD(UACCESS_COPY_BYTES, copied);
@@ -4876,6 +4885,24 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
     return copied;
 #endif
 #endif
+}
+
+size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *file,
+    uint64_t position,struct kernel_mm *mm,uint64_t address,size_t length,bool *complete)
+{
+    return try_read_resident(file,position,mm,address,length,complete,false);
+}
+
+size_t kernel_page_cache_try_read_worker(const struct kernel_vfs_file *file,
+    uint64_t position,struct kernel_mm *mm,uint64_t address,size_t length)
+{
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active()) return 0;
+#endif
+#if BOAROS_MAX_CPUS == 1
+    KERNEL_IRQ_SCOPE(irq);
+#endif
+    return try_read_resident(file,position,mm,address,length,NULL,true);
 }
 
 #if BOAROS_MAX_CPUS == 1
@@ -6198,12 +6225,12 @@ bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache
     if (aarch64_mte_storage_active()) return false;
 #endif
     size_t start = offset & BOAROS_PAGE_MASK;
+    size_t first = BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK);
     bool full_block = length==4096U && !(start&4095U);
     uint64_t bad_arg = (uint64_t)(cache == NULL) |
                        (uint64_t)(length == 0U) |
                        (uint64_t)(length > 1024U && !full_block) |
-                       (uint64_t)(length > BOAROS_PAGE_SIZE - start) |
-                       (uint64_t)(length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK));
+                       (uint64_t)(length > BOAROS_PAGE_SIZE - start);
     if (__builtin_expect(bad_arg != 0U, 0)) return false;
 
     struct kernel_page_cache_record *record = cache->record;
@@ -6232,16 +6259,24 @@ bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache
 
     const void *bytes = kernel_mm_ready_cache_address(mm, address, KERNEL_MM_READ, entry->physical_address);
     if (__builtin_expect(!bytes, 0)) return false;
-    /* Both pages are ready, so the backend can charge exactly the space
+    const void *tail=NULL;
+    if (length>first) {
+        if (kernel_file_mapping_has_mappings(node)) return false;
+        tail=kernel_mm_ready_cache_address(mm,address+first,KERNEL_MM_READ,entry->physical_address);
+        if (!tail) return false;
+    }
+    /* All pages are ready, so the backend can charge exactly the space
      * consumed by the immediate copy. */
     if (__builtin_expect(!node->instance->ops->prepare_resident_write(node, offset, length), 0))
         return false;
+    if (tail) {
+        memcpy(entry->data+start,bytes,first);
+        memcpy(entry->data+start+first,tail,length-first);
 #if defined(__riscv)
-    if (length==BOAROS_PAGE_SIZE) {
+    } else if (length==BOAROS_PAGE_SIZE) {
         if (entry->data!=bytes) riscv_copy_page(entry->data,bytes);
-    } else
 #endif
-        memmove(entry->data + start, bytes, length);
+    } else memmove(entry->data + start, bytes, length);
     bool newly_dirty = dirty_mark_entry(entry, start, start + length, true);
     *notify_dirty = !domain || usage + (newly_dirty ? BOAROS_PAGE_SIZE : 0) >= background_limit(high);
     COST_ADD(USER_RESOLUTIONS, 1); COST_IO_ADD(4, 1);
@@ -6328,6 +6363,21 @@ static __attribute__((noinline)) bool copy_hot_write(struct kernel_page_cache *c
     return true;
 }
 #else
+enum { CROSSING_WRITE_BYTES = 256 };
+#if ARCH_UACCESS_NATIVE
+/* A second user page may fault. Do not expose a prefix to the cache
+ * before the caller knows whether it must hand off the whole write. */
+static __attribute__((noinline)) size_t copy_crossing_write(struct kernel_mm *mm,
+    void *target, uint64_t address, size_t length)
+{
+    unsigned char bytes[CROSSING_WRITE_BYTES];
+    if (length>sizeof(bytes) ||
+        kernel_copy_from_user_nofault_locked(mm,bytes,address,length)!=length) return 0;
+    memcpy(target,bytes,length);
+    return length;
+}
+#endif
+
 static size_t try_cached_user_write(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t offset, struct kernel_vfs_write_source *source,
     size_t length, bool *notify_dirty, bool space_admitted)
@@ -6341,20 +6391,22 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
     struct kernel_uaccess_iov_cursor *cursor = &source->user;
     uint64_t address = cursor->iov->base + cursor->offset;
     size_t start = offset & BOAROS_PAGE_MASK;
+    bool crossing=length>BOAROS_PAGE_SIZE-(address&BOAROS_PAGE_MASK);
+#if defined(__loongarch__) && BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
+    if (source->overwrite_mapped) crossing=false; /* Multi-page copy below. */
+#endif
+    if (crossing && (!ARCH_UACCESS_NATIVE || space_admitted || length>CROSSING_WRITE_BYTES)) return 0;
 #if defined(__loongarch__) && BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
     const size_t max_len = source->overwrite_mapped
         ? (size_t)KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES * BOAROS_PAGE_SIZE
         : 4096U;
     if (!length || length > max_len || length > cursor->iov->length - cursor->offset)
         return 0;
-    if (!source->overwrite_mapped &&
-        (length > BOAROS_PAGE_SIZE - start ||
-         length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK)))
+    if (!source->overwrite_mapped && length > BOAROS_PAGE_SIZE - start)
         return 0;
 #else
     if (!length || length > 4096U || length > cursor->iov->length - cursor->offset ||
-        length > BOAROS_PAGE_SIZE - start ||
-        length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK))
+        length > BOAROS_PAGE_SIZE - start)
         return 0;
 #endif
     bool file_mapped = kernel_file_mapping_has_mappings(node) != 0;
@@ -6421,7 +6473,9 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
                     end_i++;
                 }
                 if (run > length - total) run = length - total;
-                size_t part = kernel_copy_from_user_nofault_locked(source->mm, dst, address + total, run);
+                size_t part = crossing ?
+                    copy_crossing_write(source->mm,dst,address,run) :
+                    kernel_copy_from_user_nofault_locked(source->mm, dst, address + total, run);
                 COST_ADD(UACCESS_COPY_BYTES, part);
                 total += part;
                 if (__builtin_expect(part != run, 0)) break;
@@ -6516,7 +6570,8 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
 #if ARCH_UACCESS_NATIVE
         {
             COST_SCOPE(copy, UACCESS_COPY_TICKS);
-            copied = kernel_copy_from_user_nofault_locked(source->mm, entry->data + start, address, length);
+            copied = crossing ? copy_crossing_write(source->mm,entry->data+start,address,length) :
+                kernel_copy_from_user_nofault_locked(source->mm, entry->data + start, address, length);
             COST_ADD(UACCESS_COPY_BYTES, copied);
         }
         if (copied) {
