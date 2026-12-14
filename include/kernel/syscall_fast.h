@@ -5,6 +5,24 @@
 #include <kernel/syscall.h>
 #include <kernel/task_state.h>
 
+#define LINUX_SYSCALL_READ 63U
+#define LINUX_SYSCALL_WRITE 64U
+#define LINUX_SYSCALL_PREAD64 67U
+#define LINUX_SYSCALL_PWRITE64 68U
+
+/* These four calls only consume the first three or four argument registers.
+ * A filter or trace hook may need the complete request or replace it. */
+static inline bool kernel_syscall_can_direct_io(struct kernel_task *task,
+    bool traced, uint64_t number)
+{
+    bool scalar = (number - LINUX_SYSCALL_READ <= LINUX_SYSCALL_WRITE - LINUX_SYSCALL_READ) |
+        (number - LINUX_SYSCALL_PREAD64 <= LINUX_SYSCALL_PWRITE64 - LINUX_SYSCALL_PREAD64);
+    return scalar && !traced && !__atomic_load_n(&task->seccomp_mode, __ATOMIC_RELAXED) &&
+        !kernel_bpf_trace_active();
+}
+
+int64_t kernel_syscall_direct_io(struct kernel_task *, uint64_t number, const uint64_t args[4]);
+
 /* A running member pins its group leader even after the leader exits.
  * A concurrent reparent publishes only the new namespace-relative number. */
 static inline kernel_pid_t kernel_syscall_current_ppid(const struct kernel_task *task)

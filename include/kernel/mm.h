@@ -255,6 +255,10 @@ enum kernel_mm_status kernel_mm_fork(
     struct kernel_mm *destination,
     struct kernel_mm *source);
 
+/* On success also return the child's hardware context to its creator. */
+enum kernel_mm_status kernel_mm_fork_context(struct kernel_mm *destination,
+    struct kernel_mm *source, uint64_t *context);
+
 /* Success consumes a LIVE or CLEANUP source without changing its refcount. */
 enum kernel_mm_status kernel_mm_move(
     struct kernel_mm *destination,

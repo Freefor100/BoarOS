@@ -5,6 +5,7 @@
 #include "lwip/mem.h"
 #include "lwip/memp.h"
 #include "lwip/netif.h"
+#include "lwip/nd6.h"
 #include "lwip/pbuf.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/stats.h"
@@ -679,7 +680,7 @@ int main(void)
     struct udp_pcb *listener;
     struct udp_pcb *sender;
     struct pbuf *payload;
-    struct udp_pcb *at_limit[MEMP_NUM_UDP_PCB];
+    static struct udp_pcb *at_limit[BOAROS_LWIP_UDP_PCB_LIMIT];
     u16_t udp_before;
     u16_t pbuf_before;
     struct tcp_pcb *tcp_listener;
@@ -692,6 +693,12 @@ int main(void)
     unsigned int held_count = 0;
 
     lwip_init();
+    struct netif *local = netif_get_loopif();
+    struct netif external = {0};
+    if (local->rs_count) return 90;
+    nd6_restart_netif(local);
+    nd6_restart_netif(&external);
+    if (local->rs_count || external.rs_count != LWIP_ND6_MAX_MULTICAST_SOLICIT) return 91;
     int events = loopback_output_events();
     if (events) return events;
     int body_reuse = tcp_body_cache_reuse();
@@ -742,7 +749,7 @@ int main(void)
         sys_check_timeouts_budget(2) != 2 || expired != 3) return 43;
     udp_remove(sender);
     udp_remove(listener);
-    for (unsigned int i = 0; i < MEMP_NUM_UDP_PCB; i++) {
+    for (unsigned int i = 0; i < BOAROS_LWIP_UDP_PCB_LIMIT; i++) {
         at_limit[i] = udp_new();
         if (at_limit[i] == 0) {
             return 6;
@@ -750,10 +757,10 @@ int main(void)
     }
     if (udp_new() != 0 ||
         lwip_stats.memp[MEMP_UDP_PCB]->used !=
-            (uint32_t)udp_before + MEMP_NUM_UDP_PCB) {
+            (uint32_t)udp_before + BOAROS_LWIP_UDP_PCB_LIMIT) {
         return 7;
     }
-    for (unsigned int i = 0; i < MEMP_NUM_UDP_PCB; i++) {
+    for (unsigned int i = 0; i < BOAROS_LWIP_UDP_PCB_LIMIT; i++) {
         udp_remove(at_limit[i]);
     }
     sender = udp_new();

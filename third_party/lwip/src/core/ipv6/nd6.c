@@ -2334,6 +2334,14 @@ nd6_restart_netif(struct netif *netif)
   LWIP_UNUSED_ARG(netif);
 #if LWIP_IPV6_SEND_ROUTER_SOLICIT
   /* Send Router Solicitation messages (see RFC 4861, ch. 6.3.7). */
+#if LWIP_HAVE_LOOPIF && (LWIP_TESTMODE || defined(BOAROS_LWIP_LOOPBACK_MSS))
+  /* Loopback has no neighbouring router. This includes the private
+   * loopback interface of each network namespace. */
+  if (boaros_netif_is_loopback(netif)) {
+    netif->rs_count = 0;
+    return;
+  }
+#endif
   netif->rs_count = LWIP_ND6_MAX_MULTICAST_SOLICIT;
 #endif /* LWIP_IPV6_SEND_ROUTER_SOLICIT */
 }

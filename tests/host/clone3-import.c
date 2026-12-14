@@ -37,11 +37,12 @@ enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm, void *dst
     return KERNEL_UACCESS_STATUS_OK;
 }
 enum kernel_scheduler_status arch_process_clone_current(const struct arch_trap_frame *frame,
-    uint64_t flags, uint64_t stack, uint64_t ptid, uint64_t tls, uint64_t ctid, uint64_t pidfd,
+    uint64_t flags, uint64_t stack, uint64_t stack_size, uint64_t ptid, uint64_t tls, uint64_t ctid, uint64_t pidfd,
     const int32_t *tids, size_t count, int32_t cgroup, int64_t *result)
 {
     (void)frame;
-    assert(flags==(KERNEL_NS_NET|17) && !stack && !ptid && !tls && !ctid && !pidfd && cgroup==-1);
+    assert(flags==(KERNEL_NS_NET|17) && stack==0x24000 && stack_size==0x4000);
+    assert(!ptid && !tls && !ctid && !pidfd && cgroup==-1);
     assert(count==3 && tids[0]==1 && tids[1]==17 && tids[2]==45);
     creates++; *result=45;
     return KERNEL_SCHEDULER_STATUS_OK;
@@ -50,6 +51,8 @@ int main(void)
 {
     struct kernel_task task={0};
     args[0]=KERNEL_NS_NET;
+    args[5]=0x20000;
+    args[6]=0x4000;
     args[8]=(uintptr_t)user_tids;
     const struct kernel_syscall_request req={.number=435,.arguments={(uintptr_t)args,sizeof(args)}};
     int64_t result=-1;

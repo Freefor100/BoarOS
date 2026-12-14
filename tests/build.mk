@@ -1298,7 +1298,7 @@ test-mm-shared-concurrency-host:
 		tests/host/mm_shared.c tests/host/mm/unavailable.c tests/host/mm/context.c \
 		kernel/cpu.c kernel/raw_lock.c tests/host/sync/notifications.c kernel/sched/sync.c kernel/sched/park.c \
 		kernel/physical_page.c mm/heap.c mm/memory_object.c mm/vma.c mm/hugetlb.c mm/mm.c mm/uaccess.c arch/riscv/sv39.c \
-		-Wl,--gc-sections,--wrap=kernel_memory_object_prepare_page -o build/host/mm/shared
+		-Wl,--gc-sections,--wrap=kernel_memory_object_prepare_fault -o build/host/mm/shared
 	timeout 30s build/host/mm/shared
 
 

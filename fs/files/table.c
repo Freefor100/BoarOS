@@ -266,6 +266,16 @@ static void free_fd_locked(struct kernel_files_record *record, uint32_t fd)
     if (fd < record->next_fd) record->next_fd = fd;
 }
 
+/* Only a fork copy can start below the normal initial capacity. Its slots
+ * share the record's allocation until the first successful expansion. */
+#define FORK_INLINE_SLOTS 16U
+struct small_files_record {
+    struct kernel_files_record record;
+    struct kernel_file_slot slots[FORK_INLINE_SLOTS];
+};
+_Static_assert(sizeof(struct small_files_record) <= 512U &&
+    FORK_INLINE_SLOTS < KERNEL_FILES_INITIAL_CAPACITY, "small file table size class");
+
 static enum kernel_files_status create_files(
     struct kernel_files *files,
     struct kernel_heap *heap,
@@ -275,10 +285,9 @@ static enum kernel_files_status create_files(
     struct kernel_file_slot *slots;
     enum kernel_heap_status heap_status;
 
-    heap_status = kernel_heap_allocate_zeroed(heap,
-                                              1U,
-                                              sizeof(*record),
-                                              (void **)&record);
+    size_t bytes = capacity == FORK_INLINE_SLOTS
+        ? sizeof(struct small_files_record) : sizeof(*record);
+    heap_status = kernel_heap_allocate_zeroed(heap, 1U, bytes, (void **)&record);
     if (heap_status != KERNEL_HEAP_STATUS_OK) {
         return heap_status == KERNEL_HEAP_STATUS_EMPTY
                    ? KERNEL_FILES_STATUS_NO_MEMORY
@@ -286,15 +295,16 @@ static enum kernel_files_status create_files(
     }
     __atomic_store_n(&record->references, 1U, __ATOMIC_RELAXED);
     kernel_raw_lock_init(&record->metadata_lock, KERNEL_RAW_RANK_OBJECT);
-    heap_status = kernel_heap_allocate_zeroed(heap,
-                                              capacity,
-                                              sizeof(*slots),
-                                              (void **)&slots);
-    if (heap_status != KERNEL_HEAP_STATUS_OK) {
-        kernel_heap_release(heap, record);
-        return heap_status == KERNEL_HEAP_STATUS_EMPTY
-                   ? KERNEL_FILES_STATUS_NO_MEMORY
-                   : KERNEL_FILES_STATUS_STATE;
+    if (capacity == FORK_INLINE_SLOTS) {
+        slots = ((struct small_files_record *)record)->slots;
+    } else {
+        heap_status = kernel_heap_allocate_zeroed(heap, capacity, sizeof(*slots), (void **)&slots);
+        if (heap_status != KERNEL_HEAP_STATUS_OK) {
+            kernel_heap_release(heap, record);
+            return heap_status == KERNEL_HEAP_STATUS_EMPTY
+                       ? KERNEL_FILES_STATUS_NO_MEMORY
+                       : KERNEL_FILES_STATUS_STATE;
+        }
     }
     record->occupied = record->inline_occupied;
     if (capacity > KERNEL_FILES_INLINE_BITMAP_CAPACITY) {
@@ -399,6 +409,13 @@ enum kernel_files_status kernel_files_acquire(
     return KERNEL_FILES_STATUS_OK;
 }
 
+static inline bool files_sole_owner(const struct kernel_files *files)
+{
+    struct kernel_task *task = arch_current_thread_get();
+    return task && files == &task->files && task->arch.user_mode == 1U &&
+        __atomic_load_n(&files->record->references, __ATOMIC_ACQUIRE) == 1U;
+}
+
 static enum kernel_files_status fork_files_range(
     struct kernel_files *destination, const struct kernel_files *source,
     int exclude, uint32_t first, uint32_t last)
@@ -414,52 +431,64 @@ static enum kernel_files_status fork_files_range(
 Retry:
     ;
     uint32_t capacity;
-    { KERNEL_FILES_SCOPE(guard,source);
-      capacity=source->record->statistics.capacity; }
-    status = create_files(destination,
-                          source->heap,
-                          capacity);
+    struct kernel_files_record *src = source->record;
+    /* Only the executing user owner can add another sharer or change its
+     * sole table. A shared source must be rechecked after allocation. */
+    bool sole = files_sole_owner(source);
+    if (sole) {
+        capacity = src->statistics.capacity;
+        if (capacity <= 64U && !(src->occupied[0] >> FORK_INLINE_SLOTS))
+            capacity = FORK_INLINE_SLOTS;
+    } else {
+        KERNEL_FILES_SCOPE(guard, source);
+        capacity = src->statistics.capacity;
+    }
+    status = create_files(destination, source->heap, capacity);
     if (status != KERNEL_FILES_STATUS_OK) {
         return status;
     }
     destination->nofile_limit = source->nofile_limit;
-    struct kernel_raw_guard source_guard={0};
-    kernel_raw_lock_acquire(&source->record->metadata_lock,&source_guard);
-    if (source->record->statistics.capacity!=capacity) {
-        kernel_raw_lock_release(&source_guard);
-        if (kernel_files_release(destination)) __builtin_trap();
-        *destination=(struct kernel_files){0};
-        goto Retry;
+    struct kernel_raw_guard source_guard = {.lock = NULL};
+    if (!sole) {
+        kernel_raw_lock_acquire(&src->metadata_lock, &source_guard);
+        if (src->statistics.capacity != capacity) {
+            kernel_raw_lock_release(&source_guard);
+            if (kernel_files_release(destination)) __builtin_trap();
+            *destination = (struct kernel_files){0};
+            goto Retry;
+        }
     }
+    struct kernel_files_record *copy = destination->record;
+    uint32_t next = 0;
     for (uint32_t cursor = 0; cursor < capacity;) {
-        uint32_t fd = find_occupied_locked(source->record, cursor, capacity);
+        /* The prefix before next_fd has no holes, but may have reservations. */
+        uint32_t fd = cursor < src->next_fd ? cursor : find_occupied_locked(src, cursor, capacity);
         if (fd == capacity) break;
         cursor = fd + 1U;
         if (exclude && fd >= first && fd <= last) {
             cursor = last >= capacity - 1U ? capacity : last + 1U;
             continue;
         }
-        const struct kernel_file_slot *slot = &source->record->slots[fd];
+        const struct kernel_file_slot *slot = &src->slots[fd];
         /* In-flight reservations belong exclusively to the source table. */
         if (!slot->description) continue;
         if (kernel_open_file_acquire(slot->description) != KERNEL_OPEN_FILE_STATUS_OK) {
             status = KERNEL_FILES_STATUS_STATE;
             break;
         }
-        destination->record->slots[fd] = *slot;
-        destination->record->occupied[fd / 64U] |= UINT64_C(1) << (fd % 64U);
-        destination->record->statistics.current_open_fds++;
+        copy->slots[fd] = *slot;
+        copy->occupied[fd / 64U] |= UINT64_C(1) << (fd % 64U);
+        if (fd == next) next++;
+        copy->statistics.current_open_fds++;
         if (slot->flags & KERNEL_FILES_FD_CLOEXEC)
-            destination->record->statistics.close_on_exec_fds++;
+            copy->statistics.close_on_exec_fds++;
     }
+    kernel_raw_scope_release(&source_guard);
     if (status == KERNEL_FILES_STATUS_OK) {
-        destination->record->next_fd = find_empty_locked(destination->record, 0, capacity);
-        destination->record->statistics.peak_open_fds =
-            destination->record->statistics.current_open_fds;
-        kernel_raw_lock_release(&source_guard);
+        copy->next_fd = next;
+        copy->statistics.peak_open_fds = copy->statistics.current_open_fds;
         return KERNEL_FILES_STATUS_OK;
     }
-    kernel_raw_lock_release(&source_guard);
     if (kernel_files_release(destination) != KERNEL_FILES_STATUS_OK) {
         return KERNEL_FILES_STATUS_CLEANUP_REQUIRED;
     }
@@ -575,7 +604,7 @@ static enum kernel_files_status ensure_slot_capacity(
             if (current >= capacity || current > KERNEL_FILES_MAX_CAPACITY/2) __builtin_trap();
             /* 最大旧数组512槽，即8KiB；发布后旧数组只有本调用者拥有。 */
             memcpy(candidate, record->slots, current * sizeof(*candidate));
-            old=record->slots;
+            if (current != FORK_INLINE_SLOTS) old=record->slots;
             if (bitmap && current <= KERNEL_FILES_INLINE_BITMAP_CAPACITY) {
                 memcpy(bitmap, record->inline_occupied, sizeof(record->inline_occupied));
                 record->occupied=bitmap;
@@ -697,13 +726,6 @@ bool kernel_files_install_unreserved_next(struct kernel_files *files,
     publish_fd_locked(record, slot, flags, owner);
     *fd_out = fd;
     return true;
-}
-
-static inline bool files_sole_owner(const struct kernel_files *files)
-{
-    struct kernel_task *task = arch_current_thread_get();
-    return task && files == &task->files && task->arch.user_mode == 1U &&
-        __atomic_load_n(&files->record->references, __ATOMIC_ACQUIRE) == 1U;
 }
 
 struct kernel_open_file_description *kernel_files_take_cached_description(struct kernel_files *files)
@@ -1670,7 +1692,8 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
         kernel_heap_release(files->heap, files->record->cached_description);
         files->record->cached_description = NULL;
     }
-    kernel_heap_release(files->heap, files->record->slots);
+    if (files->record->statistics.capacity != FORK_INLINE_SLOTS)
+        kernel_heap_release(files->heap, files->record->slots);
     if (files->record->occupied != files->record->inline_occupied)
         kernel_heap_release(files->heap, files->record->occupied);
     kernel_heap_release(files->heap, files->record);

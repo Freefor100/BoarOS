@@ -38,10 +38,10 @@ void mm_test_fence(uint64_t v,int instructions)
         while(!__atomic_load_n(&fence_resume,__ATOMIC_ACQUIRE)) sched_yield();
     }
 }
-enum kernel_memory_object_status __real_kernel_memory_object_prepare_page(struct kernel_memory_object *,uint64_t,uint64_t *,int *);
-enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_page(struct kernel_memory_object *o,uint64_t i,uint64_t *p,int *made)
+enum kernel_memory_object_status __real_kernel_memory_object_prepare_fault(struct kernel_memory_object *,uint64_t,uint64_t *,int *,int *);
+enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_fault(struct kernel_memory_object *o,uint64_t i,uint64_t *p,int *made,int *pending)
 {
-    enum kernel_memory_object_status status=__real_kernel_memory_object_prepare_page(o,i,p,made);
+    enum kernel_memory_object_status status=__real_kernel_memory_object_prepare_fault(o,i,p,made,pending);
     unsigned id=kernel_cpu_current()->hardware_id;
     if(status==KERNEL_MEMORY_OBJECT_OK && id<5 &&
         (__atomic_fetch_and(&capture,~(1U<<id),__ATOMIC_ACQ_REL)&(1U<<id))) {
@@ -123,8 +123,9 @@ static void adoption_rollback(int all_losers)
 {
     target=UINT64_C(0x60000000);
     map(&parent,target,2*BOAROS_PAGE_SIZE,RW,1);
-    struct kernel_mm other={0}; uint64_t other_root;
-    assert(!kernel_mm_fork(&other,&parent) && !kernel_mm_context(&other,&other_root));
+    struct kernel_mm other={0}; uint64_t other_root, published_root;
+    assert(!kernel_mm_fork_context(&other,&parent,&other_root));
+    assert(!kernel_mm_context(&other,&published_root) && published_root==other_root);
     uint64_t charged=pages.shared_anon_pages;
     memset(entered,0,sizeof(entered)); resume=0; capture=2;
     pthread_t a,b; assert(!pthread_create(&a,0,fault,(void *)(uintptr_t)1)); prepared(1);

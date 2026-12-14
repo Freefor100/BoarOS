@@ -2975,6 +2975,35 @@ static int time_access_needed(const struct lwext4_node *node, struct ext4_timest
         now.seconds>=__atomic_load_n(&node->relatime_due,__ATOMIC_RELAXED);
 }
 
+/* The common relatime hit only samples the current clock. Keep mutation
+ * guards, the dirty list and the second clock sample on the update path. */
+static __attribute__((noinline)) void ext4_update_access_time(
+    struct kernel_vfs_file *file, struct kernel_vfs_node *base, bool nowait)
+{
+    struct lwext4_mount_adapter *adapter = lwext4_instance(base->instance);
+    struct lwext4_node *node = (struct lwext4_node *)base;
+    struct ext4_timestamp now;
+    /* Suppressed relatime reads do not mutate the mount. Recheck after taking
+     * remount qualification: another reader may already have published atime. */
+    KERNEL_LOCK_SCOPE(mutation);
+    if (!file->write_lease) {
+        if (nowait) {
+            struct kernel_rwlock *reconfiguration = &base->instance->reconfiguration;
+            if (!kernel_lock_held(reconfiguration, 0) &&
+                !kernel_rwlock_try_read(reconfiguration, &mutation)) return;
+        } else kernel_vfs_mutation_lock(file->mount, &mutation);
+    }
+    if (!kernel_vfs_file_atime_enabled(file) || mount_error(adapter) ||
+        !ext4_file_read_clock(lwext4_node_file(base), &now)) return;
+    int notify = 0;
+    {
+        TIMESTAMP_SCOPE(times, adapter);
+        if (time_access_needed(node, now,file->mount->atime_policy))
+            notify = time_dirty_locked(node, EXT4_TIME_ATIME, now);
+    }
+    time_notify(adapter, notify);
+}
+
 static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
     bool relatime_expired, bool nowait)
 {
@@ -2983,8 +3012,8 @@ static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
     if (__builtin_expect((((uint64_t)(file->state != VFS_FILE_STATE_LIVE) |
                            (uint64_t)(base == NULL)) != 0U), 0))
         return;
-    struct lwext4_mount_adapter *adapter = lwext4_instance(base->instance);
     if (__builtin_expect((base->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG, 0)) {
+        struct lwext4_mount_adapter *adapter = lwext4_instance(base->instance);
         if (nowait || base->instance->read_only || mount_error(adapter)) return;
         KERNEL_LOCK_SCOPE(mutation);
         if (!file->write_lease) kernel_vfs_mutation_lock(file->mount, &mutation);
@@ -3019,25 +3048,7 @@ static void ext4_backend_accessed_mode(struct kernel_vfs_file *file,
                 now.seconds<due) return;
         }
     }
-    /* Suppressed relatime reads do not mutate the mount. Recheck after taking
-     * remount qualification: another reader may already have published atime. */
-    KERNEL_LOCK_SCOPE(mutation);
-    if (!file->write_lease) {
-        if (nowait) {
-            struct kernel_rwlock *reconfiguration = &base->instance->reconfiguration;
-            if (!kernel_lock_held(reconfiguration, 0) &&
-                !kernel_rwlock_try_read(reconfiguration, &mutation)) return;
-        } else kernel_vfs_mutation_lock(file->mount, &mutation);
-    }
-    if (!kernel_vfs_file_atime_enabled(file) || mount_error(adapter) ||
-        !ext4_file_read_clock(lwext4_node_file(base), &now)) return;
-    int notify = 0;
-    {
-        TIMESTAMP_SCOPE(times, adapter);
-        if (time_access_needed(node, now,file->mount->atime_policy))
-            notify = time_dirty_locked(node, EXT4_TIME_ATIME, now);
-    }
-    time_notify(adapter, notify);
+    ext4_update_access_time(file, base, nowait);
 }
 
 static void ext4_backend_accessed(struct kernel_vfs_file *file)

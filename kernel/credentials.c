@@ -241,7 +241,8 @@ struct kernel_credentials *kernel_credentials_clone(struct kernel_heap *heap,con
     if (candidate->user_namespace) kernel_namespace_get(candidate->user_namespace);
     if(candidate->groups){uint32_t before=__atomic_fetch_add(&candidate->groups->references,1,__ATOMIC_RELAXED);if(!before||before==UINT32_MAX)__builtin_trap();}
     {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);kernel_uid_account_get_locked(candidate->account);}
-    kernel_keys_credentials_get(candidate);
+    if (candidate->thread_keyring || candidate->process_keyring || candidate->session_keyring)
+        kernel_keys_credentials_get(candidate);
     return candidate;
 }
 int kernel_credentials_set_account(struct kernel_credentials *cred,uint32_t uid)

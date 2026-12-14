@@ -765,16 +765,9 @@ enum kernel_signal_status kernel_signal_fork(
         child->arch.user_mode != 1U) {
         return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
     }
-    child->signal_fault = (struct kernel_signal_fault){0};
-    child->signal_pending = 0U;
-    child->signal_child_info = (struct kernel_signal_child_info){0};
+    /* allocate_task_pages cleared the unpublished child's pending state.
+     * Only the caller's signal mask is inherited. */
     child->signal_blocked = parent->signal_blocked;
-    child->signal_wait_mask = 0U;
-    child->signal_table_address = 0U;
-    memset(child->signal_sender, 0, sizeof(child->signal_sender));
-    memset(child->signal_code, 0, sizeof(child->signal_code));
-    child->stop_notified = 0U;
-    child->continue_notified = 0U;
     parent_table = signal_table_of(parent);
     if (parent_table == 0) {
         return KERNEL_SIGNAL_STATUS_OK;
@@ -794,11 +787,12 @@ enum kernel_signal_status kernel_signal_fork(
         }
         return KERNEL_SIGNAL_STATUS_INVALID_STATE;
     }
-    clear_page(page);
+    /* The new table is private. Copy the whole action array under the
+     * parent lock and initialize the remaining fields before publication. */
     child_table = page;
+    child_table->magic = KERNEL_SIGNAL_TABLE_MAGIC;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        child_table->magic=KERNEL_SIGNAL_TABLE_MAGIC;
         memcpy(child_table->actions,parent_table->actions,sizeof(child_table->actions));
     }
     if (clear_sighand) {

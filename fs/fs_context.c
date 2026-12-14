@@ -105,6 +105,19 @@ void kernel_fs_paths_release(struct kernel_fs_paths *paths)
     if (paths->root && kernel_vfs_path_release(&paths->root)) __builtin_trap();
 }
 
+static void publish_context_locked(struct kernel_fs_context *fs,
+    struct kernel_fs_context_record *record, struct kernel_heap *heap,
+    struct kernel_mount_namespace *ns)
+{
+    record->next=contexts;record->previous=&contexts;
+    if(contexts)contexts->previous=&record->next;
+    contexts=record;
+    fs->heap = heap;
+    fs->record = record;
+    fs->namespace = ns;
+    fs->state = KERNEL_FS_CONTEXT_LIVE;
+}
+
 static enum kernel_fs_context_status create_context(
     struct kernel_fs_context *fs,
     struct kernel_vfs_path *root,
@@ -164,13 +177,7 @@ static enum kernel_fs_context_status create_context(
     KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
     struct kernel_vfs_mount *top=kernel_vfs_path_mount(ns->top);
     if (!top->namespace_owner) top->namespace_owner=ns;
-    record->next=contexts;record->previous=&contexts;
-    if(contexts)contexts->previous=&record->next;
-    contexts=record;
-    fs->heap = heap;
-    fs->record = record;
-    fs->namespace = ns;
-    fs->state = KERNEL_FS_CONTEXT_LIVE;
+    publish_context_locked(fs, record, heap, ns);
     return KERNEL_FS_CONTEXT_STATUS_OK;
 }
 
@@ -210,9 +217,40 @@ enum kernel_fs_context_status kernel_fs_context_acquire(
     return KERNEL_FS_CONTEXT_STATUS_OK;
 }
 
-static enum kernel_fs_context_status fork_context(
+enum kernel_fs_context_status kernel_fs_context_fork(struct kernel_fs_context *destination,
+    const struct kernel_fs_context *source)
+{
+    if (!destination || !source || destination == source)
+        return KERNEL_FS_CONTEXT_STATUS_INVALID_ARGUMENT;
+    if (!empty_context(destination) || !kernel_fs_context_is_live(source))
+        return KERNEL_FS_CONTEXT_STATUS_STATE;
+
+    /* The caller owns both wrappers. Only the source record's paths and
+     * umask can change while allocating the private destination. */
+    struct kernel_heap *heap = source->heap;
+    struct kernel_fs_context_record *record;
+    enum kernel_heap_status status = kernel_heap_allocate(heap, sizeof(*record), (void **)&record);
+    if (status) return status == KERNEL_HEAP_STATUS_EMPTY ?
+        KERNEL_FS_CONTEXT_STATUS_NO_MEMORY : KERNEL_FS_CONTEXT_STATUS_STATE;
+
+    /* pivot_root changes existing records under this same lock. Publish
+     * with the snapshot so pivot sees the child or the child sees its new
+     * root. No mount connection is traversed for an ordinary fork. */
+    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+    *record = (struct kernel_fs_context_record){
+        .root = source->record->root, .cwd = source->record->cwd,
+        .umask = source->record->umask, .references = 1U
+    };
+    if (kernel_vfs_path_acquire(record->root) || kernel_vfs_path_acquire(record->cwd))
+        __builtin_trap();
+    mount_namespace_get_locked(source->namespace);
+    publish_context_locked(destination, record, heap, source->namespace);
+    return KERNEL_FS_CONTEXT_STATUS_OK;
+}
+
+static enum kernel_fs_context_status fork_mount_context(
     struct kernel_fs_context *destination,
-    const struct kernel_fs_context *source, int copy_namespace,
+    const struct kernel_fs_context *source,
     struct kernel_namespace *user_owner, int *copy_error)
 {
     if (destination == 0 || source == 0 || destination == source) {
@@ -235,43 +273,34 @@ static enum kernel_fs_context_status fork_context(
         if (kernel_vfs_path_acquire(paths.root) || kernel_vfs_path_acquire(paths.cwd))
             __builtin_trap();
     }
-    enum kernel_fs_context_status status;
-    if (!copy_namespace)
-        status=create_context(destination,paths.root,paths.cwd,NULL,heap,paths.umask,ns);
-    else {
-        status=KERNEL_FS_CONTEXT_STATUS_NO_MEMORY;
-        struct kernel_mount_namespace *copy=mount_namespace_create(heap);
-        if (copy) {
-            struct kernel_vfs_path *original[3]={ns->top,paths.root,paths.cwd},*cloned[3]={0};
-            copy->base.user_owner=kernel_namespace_get(user_owner);
-            int result=kernel_vfs_copy_mount_tree(kernel_vfs_path_mount(ns->top),original,cloned,
-                ns->base.user_owner!=user_owner);
-            if (result) {
-                *copy_error=result;
-                kernel_namespace_put(copy->base.user_owner);
-                kernel_heap_release(heap,copy);
-            } else {
-                copy->top=cloned[0];copy->copied_tree=1;
-                status=create_context(destination,cloned[1],cloned[2],NULL,heap,paths.umask,copy);
-                if (kernel_vfs_path_release(&cloned[2]) || kernel_vfs_path_release(&cloned[1]))
-                    __builtin_trap();
-                mount_namespace_put(copy);
-            }
+    enum kernel_fs_context_status status = KERNEL_FS_CONTEXT_STATUS_NO_MEMORY;
+    struct kernel_mount_namespace *copy=mount_namespace_create(heap);
+    if (copy) {
+        struct kernel_vfs_path *original[3]={ns->top,paths.root,paths.cwd},*cloned[3]={0};
+        copy->base.user_owner=kernel_namespace_get(user_owner);
+        int result=kernel_vfs_copy_mount_tree(kernel_vfs_path_mount(ns->top),original,cloned,
+            ns->base.user_owner!=user_owner);
+        if (result) {
+            *copy_error=result;
+            kernel_namespace_put(copy->base.user_owner);
+            kernel_heap_release(heap,copy);
+        } else {
+            copy->top=cloned[0];copy->copied_tree=1;
+            status=create_context(destination,cloned[1],cloned[2],NULL,heap,paths.umask,copy);
+            if (kernel_vfs_path_release(&cloned[2]) || kernel_vfs_path_release(&cloned[1]))
+                __builtin_trap();
+            mount_namespace_put(copy);
         }
     }
     mount_namespace_put(ns);
     return status;
 }
 
-enum kernel_fs_context_status kernel_fs_context_fork(struct kernel_fs_context *destination,
-    const struct kernel_fs_context *source)
-{ return fork_context(destination,source,0,NULL,NULL); }
-
 int kernel_fs_context_fork_mount_namespace(struct kernel_fs_context *destination,
     const struct kernel_fs_context *source,struct kernel_namespace *user_owner)
 {
     int error=0;
-    enum kernel_fs_context_status status=fork_context(destination,source,1,user_owner,&error);
+    enum kernel_fs_context_status status=fork_mount_context(destination,source,user_owner,&error);
     return error?error:!status?0:status==KERNEL_FS_CONTEXT_STATUS_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EINVAL;
 }
 

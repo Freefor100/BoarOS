@@ -51,7 +51,6 @@ riscv_uaccess_fixups_start:
     andi t1,a1,31
     .endif
     bnez t1,.Lword\@
-#if BOAROS_MAX_CPUS > 1
     .if \to_user
     li t1,64
     bltu a2,t1,.Lgroup32\@
@@ -88,7 +87,6 @@ riscv_uaccess_fixups_start:
     bltu a2,t1,.Lwords\@
 .Lgroup32\@:
     .endif
-#endif
     /* The aligned loop advances by a whole batch, preserving alignment
      * and the fault offsets. Only the remaining length can end it. */
     li t1,32
@@ -274,7 +272,6 @@ riscv_uaccess_fixups_start:
     ret
     .if \to_user
     recover .Lwrite_align\@,.Lfail\@
-#if BOAROS_MAX_CPUS > 1
     .irp n,0,8,16,24,32,40,48,56
 .Lwide_fault\n:
     addi a2,a2,-\n
@@ -283,7 +280,6 @@ riscv_uaccess_fixups_start:
     .endr
 .Lwide_fault_done:
     j .Lfail\@
-#endif
     recover .Lwrite0\@,.Lfail\@
     recover .Lwrite8\@,.Lfail8\@
     recover .Lwrite16\@,.Lfail16\@

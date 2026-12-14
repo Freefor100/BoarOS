@@ -149,6 +149,12 @@ struct netif* netif_get_loopif(void)
 {
   return &loop_netif;
 }
+#if LWIP_IPV6
+int boaros_netif_is_loopback(const struct netif *netif)
+{
+  return netif->output_ip6 == netif_loop_output_ipv6;
+}
+#endif
 #endif
 
 

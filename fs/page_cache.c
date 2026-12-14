@@ -21,6 +21,7 @@
 #include <kernel/physical_page.h>
 #include <kernel/vfs.h>
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
+#include <arch/mmu.h>
 #include <arch/riscv/uaccess.h>
 #endif
 #if defined(BOAROS_ARCH_AARCH64)
@@ -288,9 +289,6 @@ struct kernel_page_cache_record {
     uint64_t dirty_deadline;
     uint64_t expire_through;
 #endif
-#if BOAROS_MAX_CPUS == 1
-    struct kernel_page_cache_entry *scalar_entry;
-#endif
 };
 
 static int dirty_compare(struct kernel_page_cache_entry *a,struct kernel_page_cache_entry *b)
@@ -363,10 +361,8 @@ static __attribute__((noinline)) struct kernel_page_cache_entry *index_find(
 /* Small copies within the same file page reuse the last indexed entry.
  * The inode index lock or UP exclusion also protects the hint's lifetime. */
 static inline __attribute__((always_inline)) struct kernel_page_cache_entry *index_find_scalar(
-    struct kernel_page_cache *cache, struct kernel_vfs_node *node, uint64_t index)
+    struct kernel_vfs_node *node, uint64_t index)
 {
-#if BOAROS_MAX_CPUS > 1
-    (void)cache;
     struct kernel_page_cache_entry *entry = node->cache_read_hint;
     if (!entry || entry->page_index != index) {
         /* The index lock protects both neighbours. A gap in either
@@ -379,15 +375,6 @@ static inline __attribute__((always_inline)) struct kernel_page_cache_entry *ind
         } else entry = index_find(node, index);
         node->cache_read_hint = entry;
     }
-#else
-    struct kernel_page_cache_entry *entry = cache->record->scalar_entry;
-    if (__builtin_expect(!entry, 0) ||
-        __builtin_expect((((uintptr_t)entry->node ^ (uintptr_t)node) |
-                          (entry->page_index ^ index)) != 0U, 0)) {
-        entry = index_find(node, index);
-        cache->record->scalar_entry = entry;
-    }
-#endif
     return entry;
 }
 
@@ -1630,11 +1617,7 @@ static size_t dirty_batch(struct kernel_page_cache_record *r,struct kernel_page_
 
 static void retire_index_entry(struct kernel_page_cache_entry *entry)
 {
-#if BOAROS_MAX_CPUS > 1
     if (entry->node->cache_read_hint == entry) entry->node->cache_read_hint = NULL;
-#else
-    if (entry->cache->record->scalar_entry == entry) entry->cache->record->scalar_entry = NULL;
-#endif
     entry_retire(entry);
     cache_page_remove(&entry->node->cache_pages,entry);
 }
@@ -2690,7 +2673,7 @@ static __attribute__((always_inline)) inline enum kernel_page_cache_status looku
     } else cache_read_guard_acquire(&guard,cache,false);
 #endif
     if (!read_cache_open(node)) return KERNEL_PAGE_CACHE_STATUS_BUSY;
-    struct kernel_page_cache_entry *entry=index_find_scalar(cache,node,index);
+    struct kernel_page_cache_entry *entry=index_find_scalar(node,index);
     if (!entry) {
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_MAX_CPUS == 1
         if (prefetch) {
@@ -4671,7 +4654,7 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
         uint64_t index=position>>BOAROS_PAGE_SHIFT;
         size_t byte=position&BOAROS_PAGE_MASK;
         struct kernel_page_cache_entry *entry=length<=BOAROS_PAGE_SIZE-byte ?
-            index_find_scalar(node->instance->page_cache,node,index) : index_at_or_after(node,index);
+            index_find_scalar(node,index) : index_at_or_after(node,index);
         for (size_t remaining=length;remaining;index++) {
             if (!entry || entry->page_index!=index || !read_entry_ready(entry)) return false;
             pages[loaded++]=entry;
@@ -4730,7 +4713,7 @@ static __attribute__((noinline)) size_t copy_resident_run_locked(
     uint64_t first = position >> BOAROS_PAGE_SHIFT;
     unsigned npages = (unsigned)((start + length + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
     struct kernel_page_cache_entry *entries[max_pages];
-    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, first);
+    struct kernel_page_cache_entry *entry = index_find_scalar(node, first);
     if (__builtin_expect(!entry || !read_entry_ready(entry), 0)) return 0;
     entries[0] = entry;
     for (unsigned i = 1U; i < npages; i++) {
@@ -4822,7 +4805,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
         return copy_resident_run_locked(cache, node, position, mm, address,
             length > size-position ? size-position : length, complete);
 #endif
-    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, position >> BOAROS_PAGE_SHIFT);
+    struct kernel_page_cache_entry *entry = index_find_scalar(node, position >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return 0;
     if (!read_entry_ready(entry)) return 0;
     if (__builtin_expect(length > size - position, 0)) length = size - position;
@@ -4856,7 +4839,7 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
         if (kernel_rwlock_busy_locked(&record->metadata.lock, 1) || !read_cache_open(node) || position >= size)
             return 0;
     }
-    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, position >> BOAROS_PAGE_SHIFT);
+    struct kernel_page_cache_entry *entry = index_find_scalar(node, position >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return 0;
     _Static_assert(KERNEL_PAGE_CACHE_STATUS_OK == 0, "ready status must be zero");
     uint64_t entry_flags = (uint64_t)entry->load_status |
@@ -4864,15 +4847,26 @@ size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,
                            (entry->writes & CACHE_ENTRY_CLOSED);
     if (__builtin_expect(entry_flags != 0U, 0) && !read_entry_ready(entry))
         return 0;
-    void *destination=kernel_mm_ready_cache_address(mm,address,KERNEL_MM_WRITE,entry->physical_address);
-    if (__builtin_expect(!destination, 0)) return 0;
-
     if (__builtin_expect(length > size - position, 0)) length = size - position;
-    size_t copied=length;
-    /* The bounded copy uses the current user mapping and the indexed entry. */
-    memmove(destination,entry->data+start,length);
-    COST_ADD(USER_RESOLUTIONS,1);COST_IO_ADD(4,1);
-    if (!copied) return 0;
+    size_t copied = 0;
+#if defined(__riscv)
+    /* Interrupt exclusion keeps both mappings stable. An unaliased source
+     * cannot overlap the user page, so local copies can use hardware access
+     * checks without walking the page table first. */
+    if (!entry->aliases && address <= ARCH_MMU_USER_LIMIT - length) {
+        COST_SCOPE(copy, UACCESS_COPY_TICKS);
+        copied = kernel_copy_to_user_nofault_locked(mm, address, entry->data + start, length);
+        COST_ADD(UACCESS_COPY_BYTES, copied);
+    }
+#endif
+    if (!copied) {
+        void *destination = kernel_mm_ready_cache_address(mm, address, KERNEL_MM_WRITE,
+            entry->physical_address);
+        if (__builtin_expect(!destination, 0)) return 0;
+        memmove(destination, entry->data + start, length);
+        COST_ADD(USER_RESOLUTIONS,1);COST_IO_ADD(4,1);
+        copied = length;
+    }
     if (complete) *complete=copied==length;
     lru_touch(record,entry);
     record->statistics.hits++;
@@ -4986,7 +4980,7 @@ static bool read_cached_scalar(struct cache_read_batch_request *request)
     uint64_t offset = request->first << BOAROS_PAGE_SHIFT;
     uint64_t size = kernel_vfs_node_size(node);
     if (offset >= size) return false;
-    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, request->first);
+    struct kernel_page_cache_entry *entry = index_find_scalar(node, request->first);
     if (!entry || !read_entry_ready(entry)) return false;
 
     /* A ready scalar hit needs no sleeping cache owner. Its borrow still
@@ -5034,7 +5028,7 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
         if (available!=limit || !tail) tail=BOAROS_PAGE_SIZE;
         struct kernel_page_cache_entry *next=NULL;
         if (limit)
-            next=request->count==1?index_find_scalar(cache,node,first):index_at_or_after(node,first);
+            next=request->count==1?index_find_scalar(node,first):index_at_or_after(node,first);
         for (;i<limit;i++) {
             struct kernel_page_cache_read_page *page=&request->pages[i];
             uint64_t index=first+i;
@@ -5481,11 +5475,11 @@ static enum kernel_page_cache_status prepare_write_entry(struct kernel_page_cach
     {
 #if BOAROS_MAX_CPUS > 1
         CACHE_INDEX_SCOPE(guard,node);
-        *entry = node->cache_index_closed ? NULL : index_find_scalar(cache,node,index);
+        *entry = node->cache_index_closed ? NULL : index_find_scalar(node,index);
         missing = !*entry && !node->cache_index_closed;
 #else
         CACHE_SCOPE(guard,cache);
-        *entry = index_find_scalar(cache,node,index);
+        *entry = index_find_scalar(node,index);
         missing = *entry == NULL;
 #endif
         enum kernel_page_cache_status status=*entry?entry_load_status(*entry):KERNEL_PAGE_CACHE_STATUS_NOT_FOUND;
@@ -6225,7 +6219,7 @@ bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache
     uint64_t usage = domain ? domain_bytes(domain) : 0;
     uint64_t high = domain ? domain_limit(domain, 0) : 0;
     if (__builtin_expect(domain != NULL && usage >= high, 0)) return false;
-    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, offset >> BOAROS_PAGE_SHIFT);
+    struct kernel_page_cache_entry *entry = index_find_scalar(node, offset >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return false;
     uint64_t entry_busy = (uint64_t)entry->writeback |
                           (uint64_t)entry->retry_blocked |
@@ -6275,7 +6269,7 @@ size_t kernel_page_cache_try_write_resident(struct kernel_page_cache *cache,
     uint64_t usage=domain ? domain_bytes(domain) : 0;
     uint64_t high=domain ? domain_limit(domain,0) : 0;
     if (domain && usage>=high) return 0;
-    struct kernel_page_cache_entry *entry=index_find_scalar(cache,node,offset>>BOAROS_PAGE_SHIFT);
+    struct kernel_page_cache_entry *entry=index_find_scalar(node,offset>>BOAROS_PAGE_SHIFT);
     if (!entry || entry->writeback || entry->retry_blocked ||
         entry_load_status(entry)!=KERNEL_PAGE_CACHE_STATUS_OK || entry_retired(entry) ||
         __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)) return 0;
@@ -6312,7 +6306,7 @@ static __attribute__((noinline)) bool copy_hot_write(struct kernel_page_cache *c
     if (kernel_rwlock_busy_locked(&node->io_lock, 1) ||
         kernel_rwlock_busy_locked(&cache->record->metadata.lock, 1))
         return false;
-    struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, offset >> BOAROS_PAGE_SHIFT);
+    struct kernel_page_cache_entry *entry = index_find_scalar(node, offset >> BOAROS_PAGE_SHIFT);
     if (!entry || entry->writeback || entry->retry_blocked ||
         entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK ||
         entry_retired(entry) || entry->writes)
@@ -6393,7 +6387,7 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
     {
         CACHE_INDEX_SCOPE(index, node);
         if (__builtin_expect(node->cache_index_closed, 0)) return 0;
-        struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, first);
+        struct kernel_page_cache_entry *entry = index_find_scalar(node, first);
         unsigned newly_dirty = 0;
         for (unsigned i = 0; i < npages; i++) {
             if (__builtin_expect(!entry || entry->page_index != first + i || entry->aliases ||
@@ -6499,7 +6493,7 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
 #endif
         CACHE_INDEX_SCOPE(index, node);
         if (node->cache_index_closed) return 0;
-        struct kernel_page_cache_entry *entry = index_find_scalar(cache, node, offset >> BOAROS_PAGE_SHIFT);
+        struct kernel_page_cache_entry *entry = index_find_scalar(node, offset >> BOAROS_PAGE_SHIFT);
         if (!entry || entry->writeback || entry->retry_blocked ||
             entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK || entry_retired(entry))
             return 0;
