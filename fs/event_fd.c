@@ -275,16 +275,27 @@ void kernel_event_fd_signal(struct kernel_open_file_description *file)
     int wake_poll,wake_readers;
     {
         KERNEL_RAW_SCOPE(guard,&event->lock);
-        if (event->count!=UINT64_MAX) event->count++;
+        if (event->count!=UINT64_MAX)
+            __atomic_store_n(&event->count,event->count+1,__ATOMIC_RELEASE);
         wake_poll=kernel_wait_cursor_prepare(&event->waiters,&poll);
         wake_readers=kernel_wait_cursor_prepare(&counter->readers,&readers);
     }
     if (wake_poll) kernel_wait_cursor_wake(&poll,1);
     if (wake_readers) kernel_wait_cursor_wake(&readers,1);
 }
+static inline uint32_t counter_ready(uint64_t count)
+{
+    return (count==UINT64_MAX ? KERNEL_POLLERR : 0U) |
+        (count ? KERNEL_POLLIN : 0U) | (count<UINT64_MAX-1 ? KERNEL_POLLOUT : 0U);
+}
+
 uint32_t kernel_event_fd_poll(struct kernel_open_file_description *file,uint32_t requested,struct kernel_wait_queue **queue)
 {
     struct kernel_event_fd *event=event_of(file);
+    /* A pure eventfd query samples one word. Writers serialize the update
+     * with waiter registration and publish it before notifying observers. */
+    if (!queue && !is_timer(event))
+        return counter_ready(__atomic_load_n(&event->count,__ATOMIC_ACQUIRE));
     KERNEL_RAW_SCOPE(guard,event_lock(event));
     if (queue) {
         *queue=&event->waiters;
@@ -296,8 +307,7 @@ uint32_t kernel_event_fd_poll(struct kernel_open_file_description *file,uint32_t
             else if(write&&!read)*queue=&counter->writers;
         }
     }
-    return (event->count==UINT64_MAX && !is_timer(event)?KERNEL_POLLERR:0U) |
-        (event->count?KERNEL_POLLIN:0U) | (!is_timer(event)&&event->count<UINT64_MAX-1?KERNEL_POLLOUT:0U);
+    return is_timer(event) ? (event->count ? KERNEL_POLLIN : 0U) : counter_ready(event->count);
 }
 /* The actual caller holds the OFD. State and registration share the object
  * lock, while user faults, callback invocation and parking happen outside it. */
@@ -320,10 +330,11 @@ static int event_transfer(struct kernel_event_fd *event,uint64_t *value,int writ
                 if (!is_timer(event)) {struct kernel_counter_fd *counter=(void *)event;queue=writing?&counter->writers:&counter->readers;}
                 if (kernel_wait_prepare(queue,0,1,&token)) __builtin_trap();
             } else {
-                if (writing) event->count+=*value;
+                if (writing) __atomic_store_n(&event->count,event->count+*value,__ATOMIC_RELEASE);
                 else {
                     if (is_timer(event)) timer_forward((void *)event);
-                    *value=event->semaphore?1:event->count;event->count-=*value;
+                    *value=event->semaphore?1:event->count;
+                    __atomic_store_n(&event->count,event->count-*value,__ATOMIC_RELEASE);
                     if (is_timer(event)) { ((struct kernel_timer_fd *)event)->expired=0;timer_publish(); }
                 }
                 if (!is_timer(event)) {

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -47,6 +48,36 @@ static void delivery(unsigned mode, const char *name, unsigned prefix)
     for (unsigned i = 0; i < 2; i++) CHECK(!close(pipes[i][0]) && !close(pipes[i][1]));
     CHECK(!close(ep) && !munmap(pages, (size_t)page*2));
     printf("EPOLL PASS %s prefix=%u\n", name, prefix);
+}
+
+static void counter_batch(unsigned mode)
+{
+    enum { N = 17, PREFIX = 9 };
+    int ep = epoll_create1(0), fd[N];
+    long page = sysconf(_SC_PAGESIZE);
+    CHECK(ep >= 0 && page >= 4096);
+    for (unsigned i = 0; i < N; ++i) {
+        fd[i] = eventfd(1, EFD_NONBLOCK);
+        struct epoll_event interest = {.events=EPOLLIN | mode, .data.u64=i};
+        CHECK(fd[i] >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd[i], &interest));
+    }
+    char *p = mmap(NULL, 2*page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED && !mprotect(p+page, page, PROT_NONE));
+    struct epoll_event *out = (void *)(p+page-PREFIX*sizeof(*out));
+    /* Touch the destination before the copy, then fault on the next page. */
+    out[0].events = 0;
+    CHECK(epoll_wait(ep, out, N, 0) == PREFIX);
+    struct epoll_event rest[N];
+    CHECK(epoll_wait(ep, rest, N-PREFIX, 0) == N-PREFIX);
+    unsigned seen = 0;
+    for (unsigned i=0; i<N; ++i) {
+        struct epoll_event e = i<PREFIX ? out[i] : rest[i-PREFIX];
+        CHECK(e.events == EPOLLIN && e.data.u64 < N && !(seen & (1U<<e.data.u64)));
+        seen |= 1U<<e.data.u64;
+    }
+    CHECK(epoll_wait(ep, rest, N, 0) == (mode ? 0 : N));
+    for (unsigned i=0; i<N; ++i) CHECK(!close(fd[i]));
+    CHECK(!epoll_wait(ep, rest, N, 0) && !close(ep) && !munmap(p,2*page));
 }
 
 static void socket_event_interest(void)
@@ -95,6 +126,7 @@ int main(void)
     const unsigned modes[] = {0, EPOLLET, EPOLLONESHOT};
     const char *names[] = {"LT", "ET", "ONESHOT"};
     for (unsigned i = 0; i < 3; i++) {
+        counter_batch(modes[i]);
         delivery(modes[i], names[i], 0);
         delivery(modes[i], names[i], 8);
         delivery(modes[i], names[i], sizeof(struct epoll_event));
