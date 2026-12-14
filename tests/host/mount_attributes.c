@@ -899,15 +899,14 @@ static void namespace_uts(struct kernel_vfs_mount *mount)
     assert(!kernel_open_file_release(&file));
     struct kernel_fs_context fs={0},candidate={0};
     assert(!kernel_fs_context_create(&fs,mount,&heap));
-    allocation_calls=0;allocation_fail_at=1;
+    allocation_calls=0;allocation_fail_at=1;plain_allocation_fail=1;
     assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)&&
-        candidate.state==KERNEL_FS_CONTEXT_EMPTY&&!allocation_calls);
-    allocation_fail_at=0;
+        candidate.state==KERNEL_FS_CONTEXT_EMPTY&&!allocation_calls&&plain_allocation_fail);
+    allocation_fail_at=plain_allocation_fail=0;
     struct kernel_fs_context shared={0};assert(!kernel_fs_context_acquire(&shared,&fs));
-    allocation_calls=0;allocation_fail_at=1;
+    plain_allocation_fail=1;
     assert(kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)==-KERNEL_ENOMEM&&
-        candidate.state==KERNEL_FS_CONTEXT_EMPTY&&kernel_fs_context_is_live(&shared));
-    allocation_fail_at=0;
+        !plain_allocation_fail&&candidate.state==KERNEL_FS_CONTEXT_EMPTY&&kernel_fs_context_is_live(&shared));
     assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)&&kernel_fs_context_is_live(&candidate));
     struct kernel_fs_context previous={0};
     kernel_fs_context_exchange(&fs,&candidate,&previous);
