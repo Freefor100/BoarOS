@@ -122,10 +122,11 @@
 
 - **编号与原型**：RV64 / LA64 / AArch64 `73`（[fs/files/poll.c](../../fs/files/poll.c)）
   ```c
-  int ppoll(struct pollfd *fds, nfds_t nfds, const struct __kernel_timespec *tmo_p,
+  int ppoll(struct pollfd *fds, unsigned int nfds, struct __kernel_timespec *tmo_p,
             const sigset_t *sigmask, size_t sigsetsize);
   ```
-- **支持范围与限制**：`nfds` 上限 `8192`（匹配内核描述符上限）；支持 8 字节临时信号掩码原子切换、`tmo_p` 剩余单调时间写回（受 `STICKY_TIMEOUTS` 控制）与 `-EINTR` 中断语义。
+- **数组长度**：内核先检查超时和临时信号掩码，再将 `nfds` 与调用进程当前的 `RLIMIT_NOFILE` 软限（默认 `1024`，最高 `8192`）比较。超过软限时返回 `-EINVAL`，不读取 `fds`。负描述符也占一个数组位置，但不参与就绪判断。
+- **等待与返回**：支持 8 字节临时信号掩码原子切换与 `-EINTR` 中断语义。原始系统调用向 `tmo_p` 写回剩余时间，受 `STICKY_TIMEOUTS` 控制。
 
 ## `signalfd4`
 

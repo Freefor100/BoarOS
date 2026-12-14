@@ -369,7 +369,7 @@ enum kernel_files_status kernel_files_ppoll(
     struct kernel_mm *mm,
     struct kernel_task *task,
     uint64_t user_fds,
-    uint64_t nfds,
+    uint32_t nfds,
     uint64_t user_timeout,
     uint64_t user_sigmask,
     size_t sigsetsize,
@@ -384,14 +384,10 @@ enum kernel_files_status kernel_files_ppoll(
     int immediate = 0;
     uint64_t saved_mask = 0U;
     int mask_modified = 0;
-    int err;
+    int err, ret;
 
     if (files == 0 || mm == 0 || task == 0 || linux_result == 0) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    }
-    if (nfds > (uint64_t)KERNEL_FILES_MAX_CAPACITY) {
-        *linux_result = -KERNEL_EINVAL;
-        return KERNEL_FILES_STATUS_OK;
     }
 
     err = poll_compute_deadline(mm,
@@ -417,13 +413,21 @@ enum kernel_files_status kernel_files_ppoll(
     }
 
     if (nfds > 0U) {
+        /* The FD allocation snapshot can predate prlimit. Count all array
+         * entries before importing any of them, even those with fd < 0. */
+        uint64_t limit = task->limits ? __atomic_load_n(
+            &task->limits->values[KERNEL_RLIMIT_NOFILE].current, __ATOMIC_RELAXED)
+            : KERNEL_FILES_MAX_CAPACITY;
+        if (nfds > limit) {
+            ret = -KERNEL_EINVAL;
+            goto finish;
+        }
         if (nfds > KERNEL_POLL_STACK_CAPACITY) {
             enum kernel_heap_status hs = kernel_heap_allocate(
                 files->heap, nfds * sizeof(*pfds), &heap_pfds);
             if (hs != KERNEL_HEAP_STATUS_OK) {
-                poll_restore_sigmask(task, saved_mask, mask_modified, 0);
-                *linux_result = -KERNEL_ENOMEM;
-                return KERNEL_FILES_STATUS_OK;
+                ret = -KERNEL_ENOMEM;
+                goto finish;
             }
             pfds = (struct kernel_pollfd *)heap_pfds;
         }
@@ -434,30 +438,22 @@ enum kernel_files_status kernel_files_ppoll(
                                   user_fds,
                                   nfds * sizeof(*pfds),
                                   &copied);
-        if (ustatus == KERNEL_UACCESS_STATUS_FAULT) {
-            if (heap_pfds != 0) {
-                kernel_heap_release(files->heap, heap_pfds);
-            }
-            poll_restore_sigmask(task, saved_mask, mask_modified, 0);
-            *linux_result = -KERNEL_EFAULT;
-            return KERNEL_FILES_STATUS_OK;
-        }
         if (ustatus != KERNEL_UACCESS_STATUS_OK ||
             copied != nfds * sizeof(*pfds)) {
-            if (heap_pfds != 0) {
-                kernel_heap_release(files->heap, heap_pfds);
-            }
-            poll_restore_sigmask(task, saved_mask, mask_modified, 0);
-            *linux_result = -KERNEL_EINVAL;
-            return KERNEL_FILES_STATUS_OK;
+            ret = ustatus == KERNEL_UACCESS_STATUS_FAULT ? -KERNEL_EFAULT : -KERNEL_EINVAL;
+            goto finish;
         }
     }
 
-    int ret=immediate ? kernel_files_poll_immediate(files,pfds,(uint32_t)nfds) : -1;
-    if (ret>=0) poll_restore_sigmask(task,saved_mask,mask_modified,0);
-    else ret=core_poll_run(files,task,pfds,(uint32_t)nfds,target_monotonic_ns,
-                           immediate,mask_modified,saved_mask,NULL);
+    ret = immediate ? kernel_files_poll_immediate(files, pfds, nfds) : -1;
+    if (ret < 0) {
+        ret = core_poll_run(files, task, pfds, nfds, target_monotonic_ns,
+                            immediate, mask_modified, saved_mask, NULL);
+        mask_modified = 0; /* core_poll_run owns restoration, including EINTR. */
+    }
 
+finish:
+    poll_restore_sigmask(task, saved_mask, mask_modified, 0);
     if (ret >= 0 && nfds > 0U) {
         size_t copied = 0U;
         enum kernel_uaccess_status ustatus =

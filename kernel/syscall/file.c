@@ -1405,7 +1405,7 @@ enum kernel_syscall_status syscall_handle_ppoll(
                            mm,
                            caller,
                            request->arguments[0],
-                           request->arguments[1],
+                           (uint32_t)request->arguments[1],
                            request->arguments[2],
                            request->arguments[3],
                            (size_t)request->arguments[4],

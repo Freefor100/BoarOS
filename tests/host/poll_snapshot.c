@@ -196,6 +196,34 @@ static void empty_waits(void)
     puts("ppoll/pselect: caller signal/FD waits, device snapshot selected before wait registration");
 }
 
+static void ppoll_limit_order(void)
+{
+    struct kernel_files files = {.nofile_limit = KERNEL_FILES_MAX_CAPACITY};
+    struct kernel_mm mm = {0};
+    struct kernel_resource_limits limits = {0};
+    struct kernel_task task = {.limits = &limits, .signal_blocked = 2};
+    struct kernel_timespec zero = {0};
+    uint64_t mask = 4;
+    int64_t result;
+
+    reset();
+    limits.values[KERNEL_RLIMIT_NOFILE].current = 1;
+    /* The mock user copy rejects address 1. Check timeout and mask first,
+     * then the count, without importing the over-limit pollfd array. */
+    unsigned too_many = KERNEL_FILES_MAX_CAPACITY + 1;
+    CHECK(!kernel_files_ppoll(&files, &mm, &task, 1, too_many, 1, 0, 0, &result) &&
+          result == -KERNEL_EFAULT);
+    CHECK(!kernel_files_ppoll(&files, &mm, &task, 1, too_many, (uintptr_t)&zero,
+          1, sizeof(mask), &result) && result == -KERNEL_EFAULT);
+    CHECK(!kernel_files_ppoll(&files, &mm, &task, 1, 2, (uintptr_t)&zero,
+          (uintptr_t)&mask, sizeof(mask), &result) && result == -KERNEL_EINVAL);
+    CHECK(task.signal_blocked == 2 && !allocated_bytes && !parks);
+    limits.values[KERNEL_RLIMIT_NOFILE].current = 2;
+    CHECK(!kernel_files_ppoll(&files, &mm, &task, 1, 2, (uintptr_t)&zero,
+          (uintptr_t)&mask, sizeof(mask), &result) && result == -KERNEL_EFAULT);
+    CHECK(task.signal_blocked == 2 && !allocated_bytes && !parks);
+}
+
 static void sparse_select_snapshot(void)
 {
     struct kernel_files files = {0};
@@ -223,6 +251,7 @@ static void sparse_select_snapshot(void)
 int main(void)
 {
     empty_waits();
+    ppoll_limit_order();
     sparse_select_snapshot();
     struct kernel_pollfd p[5];
     reset();p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};readable=1;
