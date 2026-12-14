@@ -1989,7 +1989,8 @@ static int ext4_trans_record_super(struct ext4_mountpoint *mp)
 }
 
 __unused
-static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *work)
+static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *work,
+    const struct jbd_inode_edit *edit)
 {
     struct jbd_journal *journal = mp->fs.jbd_journal;
     struct ext4_operation *operation = ext4_current_operation(&mp->fs);
@@ -2005,9 +2006,9 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
         return operation->error;
     }
     if (!operation->error) operation->error = jbd_journal_error(journal);
-    if (!operation->error) operation->error = ext4_trans_record_super(mp);
+    if (!operation->error && !edit) operation->error = ext4_trans_record_super(mp);
     if (!operation->error) operation->error = trans->error;
-    if (!operation->error)
+    if (!operation->error && !edit)
         operation->error = jbd_trans_prepare_operation(trans);
     result = operation->error;
     if (journal->grouped) {
@@ -2023,7 +2024,7 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
             struct jbd_trans *running = journal->running;
             uint64_t deadline = running ? ext4_group_age_deadline(running) : 0;
             bool due = ext4_group_due(mp, false);
-            result = jbd_journal_accept_state_held(journal, trans, now);
+            result = jbd_accept_edit_state_held(journal, trans, now, edit);
             if (result == EOK) {
                 /* Register the first deadline and rearm a sleeping worker
                  * when new ordered buffers move it earlier. */
@@ -2316,7 +2317,7 @@ static int ext4_trans_start(struct ext4_mountpoint *mp)
 { return ext4_trans_start_mode(mp, true, false); }
 
 static int ext4_trans_finish_accept(struct ext4_mountpoint *mp __unused, int result,
-    void (*accepted)(void *), void *context)
+    void (*accepted)(void *), void *context,const struct jbd_inode_edit *edit)
 {
     struct ext4_operation *operation = ext4_current_operation(&mp->fs);
     if (!operation || !operation->depth) return result ? result : EINVAL;
@@ -2325,7 +2326,7 @@ static int ext4_trans_finish_accept(struct ext4_mountpoint *mp __unused, int res
     void *staged_inodes = outer ? operation->staged_inodes : NULL;
 #if CONFIG_JOURNALING_ENABLE
     unsigned work=0;
-    if (mp->fs.jbd_journal) result = __ext4_trans_finish(mp,result,&work);
+    if (mp->fs.jbd_journal) result = __ext4_trans_finish(mp,result,&work,edit);
     else
 #endif
     if (--operation->depth == 0) {
@@ -2356,7 +2357,7 @@ static int ext4_trans_finish_accept(struct ext4_mountpoint *mp __unused, int res
 }
 
 static int ext4_trans_finish(struct ext4_mountpoint *mp, int result)
-{ return ext4_trans_finish_accept(mp, result, NULL, NULL); }
+{ return ext4_trans_finish_accept(mp, result, NULL, NULL, NULL); }
 
 static bool ext4_file_rolled_back(ext4_file *file, int result)
 {
@@ -2769,33 +2770,6 @@ int ext4_file_set_flags(ext4_file *file,uint32_t mask,uint32_t flags,
     }
     EXT4_MP_UNLOCK(mp);
     return result;
-}
-
-int ext4_file_set_mode(ext4_file *file, uint32_t mode)
-{
-    if (!file || !file->mp || !file->mp->mounted) return EINVAL;
-    struct ext4_mountpoint *mp = file->mp;
-    struct ext4_inode_ref ref;
-    int r = EOK;
-    EXT4_MP_LOCK(mp);
-    if (mp->fs.read_only) { r = EROFS; goto Unlock; }
-    r = ext4_trans_start(mp);
-    if (r != EOK) goto Unlock;
-    r = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
-    if (r == EOK) {
-        uint32_t previous = ext4_inode_get_mode(ext4_fs_super(&mp->fs), ref.inode);
-        ext4_inode_set_mode(ext4_fs_super(&mp->fs), ref.inode,
-            (previous & ~0xfffU) | (mode & 0xfffU));
-        ref.dirty = true;
-        ext4_touch_inode(mp, &ref, EXT4_TIME_CTIME, file->time_owner);
-        r = ext4_fs_put_inode_ref(&ref);
-    }
-    r = ext4_trans_finish(mp, r);
-Unlock:
-    if (r != EOK && ext4_current_trans(&mp->fs) && !ext4_current_trans(&mp->fs)->error)
-        ext4_current_trans(&mp->fs)->error = r;
-    EXT4_MP_UNLOCK(mp);
-    return r;
 }
 
 static int ext4_file_set_owner_once(ext4_file *file, uint32_t uid, uint32_t gid, uint32_t privilege_mode)
@@ -4450,7 +4424,7 @@ int ext4_unlink_child_resolved(const char *mount, uint32_t parent, const char *n
         target.reclaim = false;
         *orphan = false;
         result = ext4_unlink_dentry_core(mp, parent, name, NULL, orphan, directory, &target);
-        result = ext4_trans_finish_accept(mp, result, target.reclaim ? retire : NULL, context);
+        result = ext4_trans_finish_accept(mp, result, target.reclaim ? retire : NULL, context, NULL);
         if (result == EAGAIN && ext4_operation_resource_retry(&mp->fs)) continue;
         /* Deletion used to succeed before reporting a later retirement error.
          * Keep that behavior by retrying the ordinary orphan path only after
@@ -8419,7 +8393,13 @@ Unlock:
 }
 
 struct ext4_attribute_change {
-    ext4_file *file;const char *name;size_t length;const void *value;size_t size;unsigned flags;bool remove;
+    ext4_file *file;
+    const char *name;
+    size_t length;
+    const void *value;
+    size_t size;
+    unsigned flags;
+    uint8_t index;
 };
 static int ext4_attribute_name(const char *name,size_t length,uint8_t *index,const char **suffix,size_t *count)
 {
@@ -8435,51 +8415,118 @@ static int ext4_attribute_name(const char *name,size_t length,uint8_t *index,con
     }
     return *count ? EOK : EINVAL;
 }
-static int ext4_apply_attribute(void *argument)
+static int apply_inode_attribute(struct ext4_inode_ref *ref,
+    const struct ext4_attribute_change *change,bool inline_only)
 {
-    struct ext4_attribute_change *change=argument;
-    struct ext4_mountpoint *mp=change->file->mp;
-    uint8_t index;const char *suffix;size_t count;
-    int result=ext4_attribute_name(change->name,change->length,&index,&suffix,&count);
-    if (result) return result;
-    result=ext4_trans_start(mp);
-    if (result) return result;
-    struct ext4_inode_ref ref;
-    result=ext4_fs_get_inode_ref(&mp->fs,change->file->inode,&ref);
-    if (!result) {
-        if (change->remove) result=ext4_xattr_remove(&ref,index,suffix,count);
-        else {
-            size_t old_size=0;
-            if (change->flags) {
-                result=ext4_xattr_get(&ref,index,suffix,count,NULL,0,&old_size);
-                if (!result && (change->flags & 1U)) result=EEXIST;
-                else if (result==ENODATA && !(change->flags & 2U)) result=EOK;
-            }
-            if (!result) result=ext4_xattr_set(&ref,index,suffix,count,
-                change->value ? change->value : "",change->size);
-        }
-        if (!result) ext4_touch_inode(mp,&ref,EXT4_TIME_CTIME,change->file->time_owner);
-        result=ext4_result(result,ext4_fs_put_inode_ref(&ref));
+    if (!change->name) {
+        struct ext4_sblock *sb=ext4_fs_super(ref->fs);
+        uint32_t old=ext4_inode_get_mode(sb,ref->inode);
+        ext4_inode_set_mode(sb,ref->inode,(old&~07777U)|(change->flags&07777U));
+        ref->dirty=true;
+        return EOK;
     }
-    return ext4_trans_finish(mp,result);
+    if (inline_only)
+        return ext4_xattr_edit_inline(ref,change->index,change->name,change->length,
+            change->value,change->size,change->flags);
+    if (!change->value)
+        return ext4_xattr_remove(ref,change->index,change->name,change->length);
+    if (change->flags) {
+        size_t old_size;
+        int error=ext4_xattr_get(ref,change->index,change->name,change->length,NULL,0,&old_size);
+        if (!error && (change->flags&1U)) return EEXIST;
+        if (error && (error!=ENODATA || (change->flags&2U))) return error;
+    }
+    return ext4_xattr_set(ref,change->index,change->name,change->length,change->value,change->size);
 }
+
+/* Only the outermost caller can supply stack storage through acceptance.
+ * Both paths acquire the inode resource before reading the table. */
+static int edit_inode_attribute(const struct ext4_attribute_change *change,
+    struct jbd_inode_edit *edit,bool *staged)
+{
+    ext4_file *file=change->file;
+    struct ext4_mountpoint *mp=file->mp;
+    struct ext4_fs *fs=&mp->fs;
+    struct ext4_inode_ref ref;
+    int result;
+    if (edit) {
+        result=ext4_operation_require_resource(fs,EXT4_RESOURCE_INODE,file->inode);
+        if (!result) result=ext4_fs_get_inode_ref_read(fs,file->inode,&ref);
+        if (result) return result;
+        if (jbd_prepare_inode_edit(ext4_current_trans(fs),&ref,edit)) {
+            struct ext4_inode_ref updated={.fs=fs,.index=file->inode,.inode=(void *)edit->bytes};
+            result=apply_inode_attribute(&updated,change,true);
+            if (result!=EAGAIN) {
+                if (!result) {
+                    ext4_touch_inode(mp,&updated,EXT4_TIME_CTIME,file->time_owner);
+                    result=ext4_operation_record_inode(fs,file->inode,false);
+                    if (!result) ext4_fs_set_inode_checksum(&updated);
+                    *staged=!result;
+                }
+                return ext4_result(result,ext4_fs_put_inode_ref(&ref));
+            }
+        }
+        /* The edit did not fit. Promote the original read borrow in this
+         * transaction instead of looking up the same inode a second time. */
+        result=ext4_fs_inode_ref_write(&ref);
+    } else {
+        result=ext4_fs_get_inode_ref(fs,file->inode,&ref);
+        if (result) return result;
+    }
+    if (!result) result=apply_inode_attribute(&ref,change,false);
+    if (!result) ext4_touch_inode(mp,&ref,EXT4_TIME_CTIME,file->time_owner);
+    return ext4_result(result,ext4_fs_put_inode_ref(&ref));
+}
+
 static int ext4_change_attribute(struct ext4_attribute_change *change)
 {
     if (!change->file || !change->file->mp) return EINVAL;
     struct ext4_mountpoint *mp=change->file->mp;
     EXT4_MP_LOCK(mp);
-    int result=mp->fs.read_only ? EROFS : ext4_metadata_execute_locked(mp,ext4_apply_attribute,change);
+    int result=mp->fs.read_only ? EROFS : EOK;
+    if (!result && change->name)
+        result=ext4_attribute_name(change->name,change->length,&change->index,
+            &change->name,&change->length);
+    bool outer=!ext4_current_operation(&mp->fs);
+    bool reuse=outer && mp->fs.jbd_journal && mp->fs.jbd_journal->grouped && change->size<=256;
+    while (!result) {
+        result=ext4_trans_start(mp);
+        if (result) break;
+        struct jbd_inode_edit edit;
+        bool staged=false;
+        result=edit_inode_attribute(change,reuse ? &edit : NULL,&staged);
+        result=ext4_trans_finish_accept(mp,result,NULL,NULL,staged ? &edit : NULL);
+        if (!outer || !result) break;
+        if (result==EAGAIN && (staged || ext4_operation_resource_retry(&mp->fs))) {
+            /* A new reader or journal group invalidated the record patch.
+             * Retry once with a regular private image. */
+            reuse=false;
+            result=EOK;
+            continue;
+        }
+        if (!ext4_operation_retry_reclaim(mp,&result)) break;
+    }
     EXT4_MP_UNLOCK(mp);
     return result;
 }
+
+int ext4_file_set_mode(ext4_file *file,uint32_t mode)
+{
+    if (!file || !file->mp || !file->mp->mounted) return EINVAL;
+    struct ext4_attribute_change change={.file=file,.flags=mode};
+    return ext4_change_attribute(&change);
+}
 int ext4_file_setxattr(ext4_file *file,const char *name,size_t length,const void *value,size_t size,unsigned flags)
 {
-    struct ext4_attribute_change change={file,name,length,value,size,flags,false};
+    if (!name || (!value && size)) return EINVAL;
+    struct ext4_attribute_change change={.file=file,.name=name,.length=length,
+        .value=value ? value : "",.size=size,.flags=flags};
     return ext4_change_attribute(&change);
 }
 int ext4_file_removexattr(ext4_file *file,const char *name,size_t length)
 {
-    struct ext4_attribute_change change={file,name,length,NULL,0,0,true};
+    if (!name) return EINVAL;
+    struct ext4_attribute_change change={.file=file,.name=name,.length=length};
     return ext4_change_attribute(&change);
 }
 struct ext4_acl_change {

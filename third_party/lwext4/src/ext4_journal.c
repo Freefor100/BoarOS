@@ -2795,6 +2795,44 @@ static struct jbd_buf *running_metadata_block(struct jbd_journal *journal,
     return buffer;
 }
 
+bool jbd_prepare_inode_edit(struct jbd_trans *trans,const struct ext4_inode_ref *ref,
+    struct jbd_inode_edit *edit)
+{
+    struct jbd_journal *journal=trans->journal;
+    unsigned size=ext4_get16(ext4_fs_super(ref->fs),inode_size);
+    unsigned offset=(const uint8_t *)ref->inode-ref->block.data;
+    if (size>sizeof(edit->bytes) || size<EXT4_GOOD_OLD_INODE_SIZE ||
+        offset>journal->block_size || size>journal->block_size-offset ||
+        ref->block.lb_id==EXT4_SUPERBLOCK_OFFSET/journal->block_size) return false;
+    {
+        JBD_STATE_READ_SCOPE(journal);
+        struct jbd_trans *running=journal->running;
+        struct jbd_buf *buf=running_metadata_block(journal,running,ref->block.lb_id);
+        /* The three running owners plus our temporary read reference. */
+        if (!buf || buf->block.payload!=ref->block.payload ||
+            __atomic_load_n(&ref->block.payload->references,__ATOMIC_ACQUIRE)!=4) return false;
+        edit->sequence=running->sequence;
+        edit->version=buf->block.buf->version;
+    }
+    edit->lba=ref->block.lb_id;
+    edit->schema=ext4_fs_inode_record_schema(ref);
+    edit->offset=offset;
+    edit->size=size;
+    memcpy(edit->bytes,ref->inode,size);
+    return true;
+}
+
+static int publish_inode_edit(struct jbd_trans *running,const struct jbd_inode_edit *edit)
+{
+    struct jbd_buf *buf=running_metadata_block(running->journal,running,edit->lba);
+    if (!buf) return EAGAIN;
+    struct ext4_block_patch change={edit->offset,edit->size,edit->bytes};
+    struct ext4_running_patch target={
+        .block=&buf->block,.version=edit->version,.patches=&change,.count=1,
+        .inode_schema=edit->schema,.inode_record=edit->offset/edit->size};
+    return ext4_bcache_patch_running(&target,1) ? EOK : EAGAIN;
+}
+
 static struct jbd_buf *running_superblock(struct jbd_journal *journal, struct jbd_trans *running)
 {
     return running_metadata_block(journal, running, EXT4_SUPERBLOCK_OFFSET / journal->block_size);
@@ -3867,13 +3905,13 @@ static void jbd_quarantine_accept(struct jbd_journal *journal,
 }
 
 /* Acceptance validates and publishes already prepared private versions. */
-int jbd_journal_accept_state_held(struct jbd_journal *journal, struct jbd_trans *operation,
-	uint64_t now_ns)
+int jbd_accept_edit_state_held(struct jbd_journal *journal, struct jbd_trans *operation,
+	uint64_t now_ns,const struct jbd_inode_edit *edit)
 {
 	if (!journal->grouped || jbd_journal_error(journal)) return jbd_journal_error(journal) ? jbd_journal_error(journal) : EINVAL;
 	if (operation->error) return operation->error;
 	struct jbd_data *data, *next_data;
-	if (!operation->reused_super_sequence && !operation->parent_times.sequence &&
+	if (!edit && !operation->reused_super_sequence && !operation->parent_times.sequence &&
         TAILQ_EMPTY(&operation->buf_queue) &&
 	    TAILQ_EMPTY(&operation->data_queue) && RB_EMPTY(&operation->revoke_root)) {
 		/* An empty operation owns no accepted version. Its candidates must
@@ -3885,7 +3923,15 @@ int jbd_journal_accept_state_held(struct jbd_journal *journal, struct jbd_trans 
 	struct jbd_trans *running = journal->running;
 	if (!running && journal->accepted_sequence == UINT64_MAX) return EOVERFLOW;
 	if (running && journal->running_revision == UINT64_MAX) return EOVERFLOW;
-	if (operation->reservation_group_sequence) {
+	if (edit) {
+        /* The running group already owns the log image. A replacement for
+         * one record cannot add blocks, revokes or data dependencies. */
+        if (!running || running->sequence!=edit->sequence) return EAGAIN;
+        if (operation->reserved_logs || operation->reused_super_sequence ||
+            operation->parent_times.sequence || !TAILQ_EMPTY(&operation->buf_queue) ||
+            !TAILQ_EMPTY(&operation->data_queue) || !RB_EMPTY(&operation->revoke_root))
+            __builtin_trap();
+    } else if (operation->reservation_group_sequence) {
 		/* The sequence is a reservation token, not a reference. A public
 		 * preparer can release its qualification before accepting: reject a
 		 * changed target before touching any accepted metadata or its owner. */
@@ -3909,7 +3955,7 @@ int jbd_journal_accept_state_held(struct jbd_journal *journal, struct jbd_trans 
 	unsigned credits = operation->reserved_logs + (running ? running->reserved_logs : 0);
 	uint32_t maxlen = jbd_get32(&journal->jbd_fs->sb, maxlen);
 	if (credits >= maxlen - journal->first) __builtin_trap();
-    int publication = jbd_publish_private(operation, running);
+    int publication = edit ? publish_inode_edit(running,edit) : jbd_publish_private(operation, running);
     if (publication) return publication;
     ext4_operation_publish_super(&operation->operation);
 	ext4_orphan_trans_finish_state_held(operation, false);
@@ -3963,6 +4009,10 @@ int jbd_journal_accept_state_held(struct jbd_journal *journal, struct jbd_trans 
 	COST_ADD(JOURNAL_ACCEPTED, 1);
 	return EOK;
 }
+
+int jbd_journal_accept_state_held(struct jbd_journal *journal,struct jbd_trans *operation,
+    uint64_t now_ns)
+{ return jbd_accept_edit_state_held(journal,operation,now_ns,NULL); }
 
 int jbd_journal_accept(struct jbd_journal *journal, struct jbd_trans *operation,
     uint64_t now_ns)

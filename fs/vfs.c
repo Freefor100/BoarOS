@@ -1928,6 +1928,7 @@ static uint64_t next_propagation_group=1,propagation_visit;
 #define CLONE_PROP_SLAVE 1U
 #define CLONE_PROP_SHARED 2U
 #define CLONE_LESS_PRIVILEGED 4U
+#define CLONE_CONFIGURATION_VIEW 8U
 
 enum {
     MOUNT_LOCK_RDONLY = 1U, MOUNT_LOCK_NOSUID = 2U,
@@ -2151,7 +2152,7 @@ static int clone_one_view(struct kernel_vfs_mount *source,struct kernel_vfs_dent
         if (flags&CLONE_LESS_PRIVILEGED) lock_inherited_view(mount,false);
     }
     mount->propagation_staged=1;
-    propagation_copy(source,mount,flags);
+    if (!(flags & CLONE_CONFIGURATION_VIEW)) propagation_copy(source,mount,flags);
     *owner=mount;return 0;
 }
 static int remap_cloned_paths(struct kernel_vfs_mount *original,struct kernel_vfs_mount *copy,
@@ -2488,6 +2489,28 @@ bool kernel_vfs_proc_mount_visible(struct kernel_vfs_mount *top,struct kernel_vf
         return true;
     }
     return false;
+}
+
+/* fspick needs the instance to survive unmount but never exposes a tree.
+ * A private view participates in sync and last-view cleanup only. */
+int kernel_vfs_pick_view(struct kernel_vfs_path *source,struct kernel_vfs_mount **owner)
+{
+    KERNEL_LOCK_SCOPE(topology);mount_topology_lock(&topology);
+    struct kernel_vfs_mount *mount=source->file.mount;
+    if (mount->unbindable || locked_mount_below(mount,source->dentry))
+        return -KERNEL_EINVAL;
+    return clone_one_view(mount,source->dentry,CLONE_CONFIGURATION_VIEW,owner);
+}
+
+void kernel_vfs_drop_picked_view(struct kernel_vfs_mount *view)
+{
+    /* This view has no namespace edge, propagation links or root path.
+     * A concurrent sync may still own the last reference. */
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        view->retired=1;
+    }
+    mount_put(view);
 }
 
 int kernel_vfs_clone_tree(struct kernel_vfs_path *source,int recursive,struct kernel_vfs_path **owner)
@@ -3510,6 +3533,20 @@ static inline bool cached_directory_search(struct kernel_vfs_instance *instance,
     return true;
 }
 
+/* The caller holds VFS state and has checked the parent's search permission.
+ * Keep the mounted root directly. Stacked mounts use the full crossing loop. */
+static struct kernel_vfs_path *cached_mount_edge_locked(struct kernel_vfs_mount *mount,
+    struct kernel_vfs_dentry *child)
+{
+    struct kernel_vfs_path *edge=find_location(mount,child);
+    struct kernel_vfs_mount *mounted=edge ? edge->mounted_here : NULL;
+    struct kernel_vfs_path *root=mounted ? mounted->root_path : NULL;
+    if (!root || root->mounted_here ||
+        ((struct kernel_vfs_instance *)mounted->private_data)->quiescing ||
+        kernel_vfs_path_acquire(root)) return NULL;
+    return root;
+}
+
 /* Walk up to 4 cached directory levels under kernel_vfs_state_lock.
  * Returns the parent dentry for the final component, or NULL if a mount edge
  * was captured (in *edge_out) or no progress was made on a multi-level path.
@@ -3611,14 +3648,8 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
             child==mount->root_dentry || child==root_dentry) break;
         if (child->mountpoint_seen) {
             if (edge_out && mount_edge_out) {
-                /* The prefix already checked search permission on this name.
-                 * Capture a single mount crossing under the same state lock. */
-                struct kernel_vfs_path *edge=find_location(mount,child);
-                struct kernel_vfs_mount *mounted=edge ? edge->mounted_here : NULL;
-                struct kernel_vfs_path *mounted_root=mounted ? mounted->root_path : NULL;
-                if (mounted_root && !mounted_root->mounted_here &&
-                    !((struct kernel_vfs_instance *)mounted->private_data)->quiescing &&
-                    !kernel_vfs_path_acquire(mounted_root)) {
+                struct kernel_vfs_path *mounted_root=cached_mount_edge_locked(mount,child);
+                if (mounted_root) {
                     *end_io=end;
                     *cursor_io=cursor;
                     *mount_edge_out=true;
@@ -3690,6 +3721,17 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
                     return NULL;
                 }
                 if (!parallel) part->missing=parent->names_published;
+            }
+            if (child && child->mountpoint_seen && !walk->resolve && !walk->stat &&
+                !walk->mkdir && !walk->create_parent && child!=mount->root_dentry &&
+                child!=walk->root->dentry && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR) {
+                *leaf=cached_mount_edge_locked(mount,child);
+                if (*leaf) {
+                    part->mount_edge=true;
+                    part->end=end;
+                    part->next=cursor;
+                    return NULL;
+                }
             }
             if (child && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
                 child!=mount->root_dentry && child!=walk->root->dentry &&
@@ -8353,8 +8395,12 @@ observe:
 int kernel_vfs_mount_reconfigure(struct kernel_vfs_path *root,uint64_t flags,uint64_t mask,const char *options)
 {
     if (!kernel_vfs_path_is_mount_root(root)) return -KERNEL_EINVAL;
+    return kernel_vfs_reconfigure_view(root->file.mount,flags,mask,options);
+}
+
+int kernel_vfs_reconfigure_view(struct kernel_vfs_mount *mount,uint64_t flags,uint64_t mask,const char *options)
+{
     if (mask != UINT64_MAX && (mask & VFS_MS_DIRSYNC)) return -KERNEL_EINVAL;
-    struct kernel_vfs_mount *mount=root->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
     bool cgroup=!(flags&4096U) && instance->ops->type && !strcmp(instance->ops->type,"cgroup2");
     bool proc_options = options && *options && kernel_procfs_is_mount &&

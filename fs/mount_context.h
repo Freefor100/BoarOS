@@ -12,18 +12,20 @@ struct kernel_mount_parameters {
     struct kernel_namespace *cgroup_namespace;
     struct kernel_pid_registry *pid_view;
     struct kernel_overlay_layers overlay;
-    char type[64],source[KERNEL_FS_PATH_MAX],options[KERNEL_MOUNT_OPTIONS_MAX];
+    char type[64],*source,*options;
     uint64_t flags,mask;
     uint32_t creator_umask;
     bool creator_umask_set;
 };
-static inline void kernel_mount_parameters_init(struct kernel_mount_parameters *p)
+static inline void kernel_mount_parameters_init(struct kernel_mount_parameters *p,
+    char *source, char *options)
 {
     p->ipc_namespace=NULL;
     p->cgroup_namespace=NULL;
     p->pid_view=NULL;
     p->overlay=(struct kernel_overlay_layers){0};
-    p->type[0]=p->source[0]=p->options[0]=0;
+    p->source=source;p->options=options;
+    p->type[0]=source[0]=options[0]=0;
     p->flags=p->mask=0;
     p->creator_umask=0;
     p->creator_umask_set=false;

@@ -798,6 +798,43 @@ static int ext4_xattr_ibody_find_entry(struct ext4_inode_ref *inode_ref,
     return EOK;
 }
 
+/* Edit only the private inode record. Leave external blocks and changes
+ * that need additional space to the general transaction. NULL removes. */
+int ext4_xattr_edit_inline(struct ext4_inode_ref *ref,uint8_t index,const char *name,
+    size_t length,const void *value,size_t size,unsigned flags)
+{
+    struct ext4_xattr_finder finder;
+    finder.i=(struct ext4_xattr_info){.name_index=index,.name=name,.name_len=length,
+        .value=value,.value_len=size};
+    int error=ext4_xattr_ibody_find_entry(ref,&finder);
+    if (error) return error;
+    if (finder.s.not_found) {
+        if (ext4_inode_get_file_acl(ref->inode,&ref->fs->sb)) return EAGAIN;
+        if (!value || (flags&2U)) return ENODATA;
+        if (!finder.s.first) {
+            unsigned extra=ext4_inode_get_extra_isize(&ref->fs->sb,ref->inode);
+            if (!extra || EXT4_GOOD_OLD_INODE_SIZE+extra+
+                sizeof(struct ext4_xattr_ibody_header)+sizeof(uint32_t)>
+                ext4_get16(&ref->fs->sb,inode_size)) return EAGAIN;
+            ext4_xattr_ibody_initialize(ref);
+            error=ext4_xattr_ibody_find_entry(ref,&finder);
+            if (error) return error;
+        }
+    } else {
+        if (flags&1U) return EEXIST;
+        if (value && to_le32(finder.s.here->e_value_size)==size) {
+            if (size) memcpy((char *)finder.s.base+to_le16(finder.s.here->e_value_offs),value,size);
+            return EOK;
+        }
+    }
+    /* The lookup filled finder.i with the old value. Supply the requested
+     * value (including NULL for deletion) to the packed-entry editor. */
+    finder.i.value=value;
+    finder.i.value_len=size;
+    error=ext4_xattr_set_entry(&finder.i,&finder.s,false);
+    return error==ENOSPC ? EAGAIN : error;
+}
+
 /**
  * @brief Try to allocate a block holding EA entries.
  *

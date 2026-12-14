@@ -554,6 +554,33 @@ static void metadata_age_test(struct ext4_blockdev *dev)
     ordered_now = start;
     CHECK(ext4_file_set_mode(&file,0640) == EOK && requests == 1);
     uint64_t group = journal->accepted_sequence;
+    /* A reader pins the old image. The new mode must become visible
+     * through a different payload, even within the same journal group. */
+    struct ext4_inode_ref pinned;
+    CHECK(ext4_fs_get_inode_ref_read(dev->fs,file.inode,&pinned)==EOK);
+    CHECK(ext4_file_set_mode(&file,0620)==EOK);
+    CHECK((ext4_inode_get_mode(&dev->fs->sb,pinned.inode)&0777)==0640);
+    CHECK(ext4_fs_put_inode_ref(&pinned)==EOK);
+    const char key[]="user.tag";
+    CHECK(ext4_file_setxattr(&file,key,8,"one",3,1)==EOK);
+    CHECK(ext4_file_setxattr(&file,key,8,"bad",3,1)==EEXIST);
+    CHECK(ext4_file_setxattr(&file,key,8,"two",3,2)==EOK);
+    CHECK(ext4_transaction_begin("/")==EOK);
+    CHECK(ext4_file_set_mode(&file,0777)==EOK);
+    CHECK(ext4_file_setxattr(&file,key,8,"bad",3,0)==EOK);
+    CHECK(ext4_transaction_abort("/",ECANCELED)==ECANCELED);
+    char tag[4];size_t bytes=0;
+    CHECK(ext4_file_getxattr(&file,key,8,tag,sizeof(tag),&bytes)==EOK);
+    CHECK(bytes==3 && !memcmp(tag,"two",3));
+    CHECK(ext4_fs_get_inode_ref_read(dev->fs,file.inode,&pinned)==EOK);
+    CHECK((ext4_inode_get_mode(&dev->fs->sb,pinned.inode)&0777)==0620);
+    CHECK(ext4_fs_put_inode_ref(&pinned)==EOK);
+    CHECK(ext4_file_setxattr(&file,key,8,"long",4,2)==EOK);
+    CHECK(ext4_file_getxattr(&file,key,8,tag,sizeof(tag),&bytes)==EOK);
+    CHECK(bytes==4 && !memcmp(tag,"long",4));
+    CHECK(ext4_file_removexattr(&file,key,8)==EOK);
+    CHECK(ext4_file_setxattr(&file,key,8,"bad",3,2)==ENODATA);
+    CHECK(journal->accepted_sequence==group);
     ordered_now = start + UINT64_C(200000000);
     CHECK(ext4_journal_group_commit("/",false) == EOK);
     CHECK(journal->running && journal->running->sequence == group && journal->durable_sequence < group);

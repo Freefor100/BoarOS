@@ -63,10 +63,13 @@ struct kernel_open_file_description {
     uint8_t kind;
     uint8_t vfs_closed;
     uint8_t notify_opened;
-    struct kernel_pipe *pipe;
-    uint64_t pipe_observed_writers;
     uint8_t pipe_endpoint;
     uint8_t pipe_endpoint_closed;
+    uint8_t device_opened;
+    uint8_t generated_ready;
+    uint8_t proc_page_stream;
+    struct kernel_pipe *pipe;
+    uint64_t pipe_observed_writers;
     struct kernel_epoll *epoll;
     struct kernel_socket *socket;
     struct kernel_epoll_item *ep_items;
@@ -75,15 +78,12 @@ struct kernel_open_file_description {
     struct kernel_block_write_window *block_window;
     const struct kernel_char_device *device;
     void *device_instance;
-    uint8_t device_opened;
     union {
         char *generated_data;
         struct kernel_mm_pagemap *proc_pagemap;
     };
     size_t generated_length;
     uint64_t generated_read_offset;
-    uint8_t generated_ready;
-    uint8_t proc_page_stream;
     const struct kernel_credentials *credentials;
     struct kernel_namespace *ipc_proc_namespace; /* /proc/sysvipc discovery owner from open. */
     struct kernel_shm_limits *proc_shm_limits;

@@ -959,7 +959,7 @@ static uint32_t signal_take_locked(struct kernel_task *task,uint64_t mask,
     return info->signal?sig:KERNEL_SIGNAL_COUNT+1;
 }
 static enum kernel_signal_status wait_claim(struct kernel_task *task,
-    uint64_t mask, int begin, struct kernel_signal_wait_info *info)
+    uint64_t mask, int begin, int poll, struct kernel_signal_wait_info *info)
 {
     if (task!=kernel_cpu_current()->current || !signal_dispatchable(task) || !info)
         return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
@@ -968,13 +968,16 @@ static enum kernel_signal_status wait_claim(struct kernel_task *task,
         struct signal_pending_prepared p={0};
         struct kernel_task *rearm=NULL;
         uint32_t sig;
-        memset(info,0,sizeof(*info));
+        info->signal=0;
         {
             KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
             if (!begin) mask=task->signal_wait_mask;
             else if (task->signal_wait_mask) return KERNEL_SIGNAL_STATUS_INVALID_ARGUMENT;
             sig=signal_take_locked(task,mask,info,&p,&rearm);
-            if (begin && !sig) task->signal_wait_mask=mask;
+            if (!sig) {
+                if (poll || !begin) return KERNEL_SIGNAL_STATUS_OK;
+                task->signal_wait_mask=mask;
+            }
         }
         signal_pending_finish(&p);
         if (rearm) real_timer_rearm(rearm);
@@ -987,12 +990,12 @@ static enum kernel_signal_status wait_claim(struct kernel_task *task,
 }
 
 enum kernel_signal_status kernel_signal_wait_begin(struct kernel_task *task,
-    uint64_t mask, struct kernel_signal_wait_info *info)
-{ return wait_claim(task,mask,1,info); }
+    uint64_t mask, int poll, struct kernel_signal_wait_info *info)
+{ return wait_claim(task,mask,1,poll,info); }
 
 enum kernel_signal_status kernel_signal_wait_take(
     struct kernel_task *task, struct kernel_signal_wait_info *info)
-{ return wait_claim(task,0,0,info); }
+{ return wait_claim(task,0,0,0,info); }
 
 struct kernel_wait_queue *kernel_signal_fd_source(struct kernel_task *task)
 {
@@ -1783,26 +1786,41 @@ int kernel_signal_queue_info(int32_t group,int32_t pid,int thread,
         if(!info->signal || (thread && !signal_dispatchable_locked(target)))return 0;
         live_leader=target->group_leader==target && !target->proc_exiting &&
             signal_dispatchable_locked(target);
-        /* A self-send with a unique receiver and a cached record needs no
-         * unlocked preparation. Keep coalescing, quota and signalfd delivery
-         * on the same publication path as an allocated record. */
+        /* Self delivery has no foreign task to pin or receiver to select.
+         * Allocate only a missing record/index outside the wait domain. */
         if (target==caller && !target->proc_exiting && !kernel_signal_controls_group(info->signal) &&
             (thread || (live_leader && target->group_members==1))) {
-            if (signal_ignored_unblocked(target,info->signal,info->code==128)) return 0;
-            struct signal_pending_prepared prepared={0};
-            if (signal_pending_reuse_locked(target,!thread,&prepared)) {
-                struct kernel_wait_cursor cursor={0};
-                int posted=signal_pending_post_locked(target,!thread,target,info,1,&prepared);
-                if (!posted) {
-                    struct kernel_task *wake=thread || signal_wants_signal_locked(target,info->signal) ?
-                        target : NULL;
-                    notify_queued_locked(target,wake,info->signal,!thread,&cursor);
-                }
+            unsigned sig=info->signal;
+            uint64_t pending=thread ? target->signal_pending : target->group_pending;
+            if ((sig<32 && (pending&signal_mask(sig))) ||
+                signal_ignored_unblocked(target,sig,info->code==128)) return 0;
+            struct signal_pending_prepared p={0};
+            if (!signal_pending_reuse_locked(target,!thread,&p)) {
+                struct kernel_heap *heap=target->files.heap;
+                bool needs_index=!(thread ? target->signal_queue.queue : target->group_queue.queue);
                 kernel_raw_lock_release(&guard);
-                if (cursor.queue) kernel_wait_cursor_wake(&cursor,1);
-                if (prepared.record) signal_pending_finish(&prepared);
-                return posted<0 ? posted : 0;
+                if (needs_index) signal_pending_prepare_queue(target,!thread,heap,&p);
+                signal_pending_prepare_record(heap,&p);
+                kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
+                /* A sibling may have changed the disposition during allocation.
+                 * The caller owns its TID and cannot clone while in this call. */
+                if (target->proc_exiting || signal_ignored_unblocked(target,sig,info->code==128)) {
+                    kernel_raw_lock_release(&guard);
+                    signal_pending_finish(&p);
+                    return 0;
+                }
             }
+            struct kernel_wait_cursor cursor={0};
+            int posted=signal_pending_post_locked(target,!thread,target,info,1,&p);
+            if (!posted) {
+                struct kernel_task *wake=thread || signal_wants_signal_locked(target,sig) ?
+                    target : NULL;
+                notify_queued_locked(target,wake,sig,!thread,&cursor);
+            }
+            kernel_raw_lock_release(&guard);
+            if (cursor.queue) kernel_wait_cursor_wake(&cursor,1);
+            if (p.record || p.index) signal_pending_finish(&p);
+            return posted<0 ? posted : 0;
         }
     }
     enum kernel_signal_status status;

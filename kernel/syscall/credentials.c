@@ -36,9 +36,9 @@ static int is_id(uint32_t id,uint32_t a,uint32_t b,uint32_t c)
 
 /* 各系统调用的检查先后与 references/linux/kernel/sys.c 对应。候选只在
  * 当前线程中修改，发布点同时完成 UID 账户交接与 MM 的身份变化处理。 */
-static int64_t set_ids(struct kernel_task *task,unsigned operation,uint32_t a,uint32_t b,uint32_t c)
+static int64_t set_ids(struct kernel_task *task,const struct kernel_credentials *old,
+    unsigned operation,uint32_t a,uint32_t b,uint32_t c)
 {
-    const struct kernel_credentials *old=kernel_credentials_task_locked(task);
     int group=operation==143||operation==144||operation==149||operation==152;
     int filesystem=operation==151||operation==152;
     int single=operation==144||operation==146;
@@ -46,7 +46,6 @@ static int64_t set_ids(struct kernel_task *task,unsigned operation,uint32_t a,ui
     uint32_t r=group?old->gid:old->uid,e=group?old->egid:old->euid,
         s=group?old->sgid:old->suid,f=group?old->fsgid:old->fsuid;
     unsigned cap=group?KERNEL_CAP_SETGID:KERNEL_CAP_SETUID;
-    int privileged=kernel_userns_capable(old,old->user_namespace,cap);
     if (old->user_namespace) {
         uint32_t ids[] = {a,b,c};
         unsigned input=single||filesystem?1U:re?2U:3U;
@@ -56,16 +55,17 @@ static int64_t set_ids(struct kernel_task *task,unsigned operation,uint32_t a,ui
         }
         a=ids[0]; b=ids[1]; c=ids[2];
     }
-    uint32_t visible_fs=kernel_credentials_visible_id(old,f,group);
     if(single&&a==NO_ID)return -KERNEL_EINVAL;
-    if(filesystem&&a==NO_ID)return visible_fs;
+    if(filesystem && (a==NO_ID || a==f))return kernel_credentials_visible_id(old,f,group);
+    int privileged=kernel_userns_capable(old,old->user_namespace,cap);
     if(!single&&!re&&!filesystem){
         if((a==NO_ID||a==r)&&(b==NO_ID||(b==e&&b==f))&&(c==NO_ID||c==s))return 0;
         if(!privileged&&((a!=NO_ID&&!is_id(a,r,e,s))||(b!=NO_ID&&!is_id(b,r,e,s))||(c!=NO_ID&&!is_id(c,r,e,s))))
             return -KERNEL_EPERM;
     }
     if(filesystem){
-        if(a==f || (!is_id(a,r,e,s) && !privileged))return visible_fs;
+        uint32_t visible_fs=kernel_credentials_visible_id(old,f,group);
+        if(!is_id(a,r,e,s) && !privileged)return visible_fs;
         struct kernel_credentials *candidate=kernel_credentials_clone(task->files.heap,old);
         if(!candidate)return visible_fs;
         if(group)candidate->fsgid=a;else{candidate->fsuid=a;uid_fixup(candidate,old,1);}
@@ -173,7 +173,7 @@ enum kernel_syscall_status syscall_handle_credentials(struct kernel_task *caller
     case 176:decoded->value=kernel_credentials_visible_id(cred,cred->gid,1);break;
     case 177:decoded->value=kernel_credentials_visible_id(cred,cred->egid,1);break;
     case 143:case 144:case 145:case 146:case 147:case 149:case 151:case 152:
-        decoded->value=set_ids(caller,op,(uint32_t)request->arguments[0],(uint32_t)request->arguments[1],(uint32_t)request->arguments[2]);break;
+        decoded->value=set_ids(caller,cred,op,(uint32_t)request->arguments[0],(uint32_t)request->arguments[1],(uint32_t)request->arguments[2]);break;
     case 148:case 150:case 158:case 159:{
         struct kernel_mm *mm;
         if(kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK)return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
