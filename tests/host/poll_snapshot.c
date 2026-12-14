@@ -224,6 +224,42 @@ static void ppoll_limit_order(void)
     CHECK(task.signal_blocked == 2 && !allocated_bytes && !parks);
 }
 
+static void select_bitmap_boundaries(void)
+{
+    struct kernel_files files = {0};
+    struct kernel_mm mm = {0};
+    struct kernel_task task = {0};
+    const unsigned widths[] = {64, 65, 100, 128, 129};
+    const uint64_t low = UINT64_C(1) << 7;
+
+    for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+        unsigned nfds = widths[i], last = (nfds - 1) / 64;
+        uint64_t high = UINT64_C(1) << ((nfds - 1) % 64);
+        uint64_t readfds[3] = {low}, writefds[3] = {0}, exceptfds[3] = {0};
+        struct kernel_timespec zero = {0};
+        int64_t result;
+
+        reset();
+        sparse_fd = (int)nfds - 1;
+        target_kind = KERNEL_OPEN_FILE_KIND_REGULAR;
+        /* Include padding above nfds when the final word is partial. */
+        readfds[last] |= high | (high << 1);
+        writefds[last] = exceptfds[last] = high;
+        CHECK(!kernel_files_pselect6(&files, &mm, &task, nfds, (uintptr_t)readfds,
+              (uintptr_t)writefds, (uintptr_t)exceptfds, (uintptr_t)&zero, 0, &result));
+        CHECK(result == 3 && (readfds[0] & low));
+        CHECK(readfds[last] == (last ? high : low | high));
+        CHECK(writefds[last] == high && !exceptfds[last]);
+        CHECK(!allocs && allocated_bytes == (nfds > 128 ? 6 * sizeof(readfds) : 0));
+
+        fd_closed = 1;
+        CHECK(!kernel_files_pselect6(&files, &mm, &task, nfds, 0, (uintptr_t)writefds,
+              0, (uintptr_t)&zero, 0, &result) && result == -KERNEL_EBADF);
+        CHECK(!allocs && !refs && !parks);
+    }
+    puts("pselect: inline and heap boundaries, padding, overlapping sets and EBADF passed");
+}
+
 static void sparse_select_snapshot(void)
 {
     struct kernel_files files = {0};
@@ -252,6 +288,7 @@ int main(void)
 {
     empty_waits();
     ppoll_limit_order();
+    select_bitmap_boundaries();
     sparse_select_snapshot();
     struct kernel_pollfd p[5];
     reset();p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};readable=1;

@@ -494,7 +494,7 @@ enum kernel_files_status kernel_files_pselect6(
     uint64_t user_sigdata,
     int64_t *linux_result)
 {
-    uint64_t stack_fds[6] = {0};
+    uint64_t stack_fds[6 * 2];
     uint64_t *in_rfds = &stack_fds[0];
     uint64_t *in_wfds = &stack_fds[1];
     uint64_t *in_efds = &stack_fds[2];
@@ -571,16 +571,23 @@ enum kernel_files_status kernel_files_pselect6(
     size_t words = ((size_t)nfds + 63U) / 64U;
     size_t bytes = words * sizeof(uint64_t);
 
-    if (words > 1U) {
-        enum kernel_heap_status hs = kernel_heap_allocate(
-            files->heap, 6U * words * sizeof(uint64_t), &heap_bitsets);
-        if (hs != KERNEL_HEAP_STATUS_OK) {
-            poll_restore_sigmask(task, saved_mask, mask_modified, 0);
-            *linux_result = -KERNEL_ENOMEM;
-            return KERNEL_FILES_STATUS_OK;
+    /* Keep the common one-word sets packed and clear only their six words. */
+    if (words <= 1U) {
+        __builtin_memset(stack_fds, 0, 6U * sizeof(*stack_fds));
+    } else {
+        if (words == 2U) {
+            __builtin_memset(stack_fds, 0, sizeof(stack_fds));
+        } else {
+            enum kernel_heap_status hs = kernel_heap_allocate(
+                files->heap, 6U * bytes, &heap_bitsets);
+            if (hs != KERNEL_HEAP_STATUS_OK) {
+                poll_restore_sigmask(task, saved_mask, mask_modified, 0);
+                *linux_result = -KERNEL_ENOMEM;
+                return KERNEL_FILES_STATUS_OK;
+            }
+            memset(heap_bitsets, 0, 6U * bytes);
+            in_rfds = heap_bitsets;
         }
-        memset(heap_bitsets, 0, 6U * words * sizeof(uint64_t));
-        in_rfds = (uint64_t *)heap_bitsets;
         in_wfds = in_rfds + words;
         in_efds = in_wfds + words;
         out_rfds = in_efds + words;
