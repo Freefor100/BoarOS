@@ -7464,6 +7464,17 @@ int kernel_socket_is_tcp(const struct kernel_socket *socket)
 
 int kernel_socket_readable_bytes(struct kernel_socket *socket)
 {
+    if (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX) {
+        KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
+        if (socket->listening) return -KERNEL_EINVAL;
+        if (socket->type == SOCKET_STREAM) return (int)socket->rx_bytes;
+        const struct socket_packet *p=socket->packets_head;
+        if (socket->type == SOCKET_DGRAM) return p ? (int)packet_available(p) : 0;
+        /* Empty records consume queue space but contribute no readable bytes. */
+        uint32_t total=0;
+        for (;p;p=p->next) total+=packet_available(p);
+        return (int)total;
+    }
     if (kernel_socket_is_udp(socket)) {
         KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
         const struct socket_packet *head=socket->packets_head;

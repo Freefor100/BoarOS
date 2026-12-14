@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <sched.h>
@@ -25,6 +26,11 @@ int main(void)
     int fd=open("/file-advice.data",O_CREAT|O_TRUNC|O_RDWR,0600);CHECK(fd>=0);
     char *data=malloc(length);CHECK(data);for(size_t i=0;i<length;i++)data[i]=(char)(i*17+3);
     CHECK(write(fd,data,length)==(ssize_t)length && fsync(fd)==0 && lseek(fd,7,SEEK_SET)==7);
+    int remaining_bytes;
+    CHECK(!ioctl(fd,FIONREAD,&remaining_bytes) && remaining_bytes==(int)length-7);
+    CHECK(lseek(fd,3,SEEK_END)==(off_t)length+3);
+    CHECK(!ioctl(fd,FIONREAD,&remaining_bytes) && remaining_bytes==-3);
+    CHECK(lseek(fd,7,SEEK_SET)==7);
     struct stat before,after;CHECK(fstat(fd,&before)==0);
     for(int kind=0;kind<6;kind++) CHECK(advice(fd,0,0,kind)==0 && posix_fadvise(fd,0,0,kind)==0);
     CHECK(advice(fd,-1,0,0)==-EINVAL && advice(fd,0,-1,0)==-EINVAL && advice(fd,0,0,6)==-EINVAL);

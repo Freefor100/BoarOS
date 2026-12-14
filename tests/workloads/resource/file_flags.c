@@ -88,8 +88,28 @@ static void onefs(const char *dir,int tmpfs)
     if(tmpfs){CHECK(pwrite(fd,"Z",1,0)==1);content(fd,"ZCDa");}else{DENIED(pwrite(fd,"Z",1,0),EPERM);content(fd,"BCDa");}
     flags(fd,base);struct timespec times[2]={{1,0},{2,0}};CHECK(!futimens(fd,times));CHECK(!close(fd));CHECK(!unlink(path));directory(dir);printf("FILE_FLAGS %s file ok\n",tmpfs?"tmpfs":"ext4");
 }
+static void relative_directory_argument(void)
+{
+    /* A write to a 32-bit argument register can clear the upper half. */
+    unsigned long cwd=(uint32_t)AT_FDCWD;
+    unsigned long high=cwd | (0x1234UL<<32);
+    CHECK(!syscall(SYS_mkdirat,cwd,"relative-dir",0700));
+    int fd=syscall(SYS_openat,high,"relative-dir/file",O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(fd>=0);
+    struct stat st;
+    CHECK(!syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,0) && S_ISREG(st.st_mode));
+    CHECK(!syscall(SYS_symlinkat,"file",high,"relative-dir/link"));
+    CHECK(!syscall(SYS_mknodat,cwd,"relative-dir/fifo",S_IFIFO|0600,0));
+    CHECK(!syscall(SYS_renameat2,cwd,"relative-dir/file",high,"relative-dir/moved",0));
+    CHECK(!close(fd));
+    CHECK(!syscall(SYS_unlinkat,cwd,"relative-dir/moved",0));
+    CHECK(!syscall(SYS_unlinkat,high,"relative-dir/link",0));
+    CHECK(!syscall(SYS_unlinkat,cwd,"relative-dir/fifo",0));
+    CHECK(!syscall(SYS_unlinkat,cwd,"relative-dir",AT_REMOVEDIR));
+}
 int main(void)
 {
+    relative_directory_argument();
     setvbuf(stdout,0,_IONBF,0);char ext[128],mem[128];snprintf(ext,sizeof(ext),"/tmp/file-flags-ext-%d",getpid());snprintf(mem,sizeof(mem),"/tmp/file-flags-mem-%d",getpid());CHECK(!mkdir(ext,0700) && !mkdir(mem,0700));
     onefs(ext,0);CHECK(!mount("tmpfs",mem,"tmpfs",0,"mode=0700"));onefs(mem,1);CHECK(!umount(mem));CHECK(!rmdir(mem) && !rmdir(ext));puts("FILE_FLAGS PASS");return 0;
 }

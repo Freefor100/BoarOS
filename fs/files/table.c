@@ -92,9 +92,12 @@ enum kernel_files_status kernel_files_ioctl(
     enum kernel_files_status status = kernel_files_pin_data(files, fd, &description,
                                                        linux_result);
     if (status != KERNEL_FILES_STATUS_OK || *linux_result) return status;
-    bool socket_readable = command == KERNEL_FILES_FIONREAD &&
-        description->kind == KERNEL_OPEN_FILE_KIND_SOCKET;
-    KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !socket_readable &&
+    bool readable = command == KERNEL_FILES_FIONREAD &&
+        (description->kind == KERNEL_OPEN_FILE_KIND_SOCKET ||
+         description->kind == KERNEL_OPEN_FILE_KIND_PIPE ||
+         (description->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
+          !description->device && !description->block));
+    KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !readable &&
         description->kind!=KERNEL_OPEN_FILE_KIND_SECCOMP);
     if (command == KERNEL_FILES_FIONBIO) {
         int32_t on=0;size_t copied=0;
@@ -118,10 +121,21 @@ enum kernel_files_status kernel_files_ioctl(
             if (!set && !*linux_result && (kernel_copy_to_user(mm,argument,&flags,sizeof(flags),&copied) || copied!=sizeof(flags)))
                 *linux_result=-KERNEL_EFAULT;
         }
-    } else if (socket_readable) {
-        int32_t bytes=kernel_socket_readable_bytes(kernel_open_file_socket(description));
-        if (bytes<0) *linux_result=bytes;
-        else {
+    } else if (readable) {
+        int32_t bytes;
+        if (description->kind == KERNEL_OPEN_FILE_KIND_PIPE) {
+            KERNEL_RAW_SCOPE(guard,kernel_pipe_metadata_lock(description->pipe));
+            bytes=(int32_t)description->pipe->bytes;
+        } else if (description->kind == KERNEL_OPEN_FILE_KIND_REGULAR) {
+            KERNEL_LOCK_SCOPE(offset);
+            kernel_mutex_lock(&description->offset_lock,&offset);
+            /* Linux copies the signed difference, even beyond EOF. */
+            bytes=(int32_t)(kernel_open_file_size(description)-kernel_open_file_offset(description));
+        } else {
+            bytes=kernel_socket_readable_bytes(kernel_open_file_socket(description));
+            if (bytes<0) *linux_result=bytes;
+        }
+        if (!*linux_result) {
             size_t copied=0;
             *linux_result=kernel_copy_to_user(mm,argument,&bytes,sizeof(bytes),&copied) ||
                 copied!=sizeof(bytes) ? -KERNEL_EFAULT : 0;

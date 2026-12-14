@@ -6,6 +6,7 @@
 #include "unix_control.c"
 #undef main
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
 #undef CHECK
@@ -69,8 +70,27 @@ static void seq_state_flags(void)
     CHECK(sendto(p[0],"z",1,0,(void *)&name,length)==1 && recv(p[1],&byte,1,0)==1 && byte=='z');close_pair(p);
     seq_pass("unconnected-listener-flags-more-eor-waitall-sendto");
 }
+static void readable_counts(void)
+{
+    const int types[]={SOCK_STREAM,SOCK_DGRAM,SOCK_SEQPACKET};
+    for(unsigned i=0;i<3;i++) {
+        int p[2],bytes=-1;
+        CHECK(!socketpair(AF_UNIX,types[i],0,p));
+        if(types[i]!=SOCK_STREAM) CHECK(send(p[0],"",0,0)==0);
+        CHECK(send(p[0],"abc",3,0)==3 && send(p[0],"wx",2,0)==2);
+        CHECK(ioctl(p[1],FIONREAD,(void *)1)==-1 && errno==EFAULT);
+        CHECK(!ioctl(p[1],FIONREAD,&bytes) && bytes==(types[i]==SOCK_DGRAM?0:5));
+        char ch;
+        if(types[i]!=SOCK_STREAM) CHECK(recv(p[1],&ch,1,0)==0);
+        CHECK(!ioctl(p[1],FIONREAD,&bytes) && bytes==(types[i]==SOCK_DGRAM?3:5));
+        CHECK(recv(p[1],&ch,1,0)==1 && ch=='a');
+        CHECK(!ioctl(p[1],FIONREAD,&bytes) && bytes==(types[i]==SOCK_STREAM?4:2));
+        CHECK(!close(p[0]) && !close(p[1]));
+    }
+}
 static void seq_records(void)
 {
+    readable_counts();
     int p[2];pair_at(SOCK_SEQPACKET,p);CHECK(send(p[0],"abcdef",6,0)==6 && send(p[0],"NEXT",4,0)==4);
     struct received r=receive_control(p[1],2,0,MSG_PEEK);CHECK(r.size==2 && !memcmp(r.data,"ab",2) && r.flags==MSG_TRUNC);
     r=receive_control(p[1],2,0,MSG_PEEK|MSG_TRUNC);CHECK(r.size==6 && !memcmp(r.data,"ab",2) && r.flags==MSG_TRUNC);

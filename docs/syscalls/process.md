@@ -175,7 +175,7 @@
   ```c
   long restart_syscall(void);
   ```
-- **支持范围**：由内核信号返回机制自动路由至之前被中断的可重启调用（覆盖 `futex` 限时等待、`nanosleep`/`clock_nanosleep` 与 CPU 时钟睡眠）；无待续记录时返回 `-ENOSYS`。
+- **支持范围**：例如线程在限时等待期间收到停止信号，随后又收到继续信号。内核根据线程保存的重启记录继续 `futex` 限时等待、`nanosleep` 或 `clock_nanosleep`，按原时钟的截止时间计算剩余等待时间。当前线程没有待恢复的调用时，直接调用 `restart_syscall()` 返回 `-EINTR`（调用被中断）。
 
 ## `setpriority`
 

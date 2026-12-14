@@ -62,6 +62,7 @@ static int status(pid_t child, int wanted)
 
 int main(int argc, char **argv)
 {
+    CHECK(syscall(SYS_restart_syscall) == -1 && errno == EINTR);
     if (argc > 1) {
         CHECK(slack() == 70000);
         CHECK(setslack(17) == 0 && setslack(0) == 0 && slack() == 70000);
