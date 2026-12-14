@@ -6216,13 +6216,8 @@ enum kernel_mm_status kernel_mm_check_files_domain(const struct kernel_mm *mm,
 }
 
 #if !defined(BOAROS_ARCH_LOONGARCH)
-enum kernel_mm_status kernel_mm_flush_instructions(struct kernel_mm *mm, int local_only)
+static void publish_instructions(struct kernel_mm_record *record, int local_only)
 {
-    struct kernel_mm owner={0};
-    if (!mm) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-    enum kernel_mm_status status=kernel_mm_acquire(&owner,mm);
-    if (status) return status;
-    struct kernel_mm_record *record=owner.record;
     /* 固定本核身份直到固件确认；快照后的新进入者由activate核对代次。 */
     kernel_preempt_disable();
     struct kernel_cpu *cpu=kernel_cpu_current();
@@ -6243,6 +6238,15 @@ enum kernel_mm_status kernel_mm_flush_instructions(struct kernel_mm *mm, int loc
         record->instruction_seen[logical] = generation;
     }
     kernel_preempt_enable();
+}
+
+enum kernel_mm_status kernel_mm_flush_instructions(struct kernel_mm *mm, int local_only)
+{
+    struct kernel_mm owner={0};
+    if (!mm) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
+    enum kernel_mm_status status=kernel_mm_acquire(&owner,mm);
+    if (status) return status;
+    publish_instructions(owner.record,local_only);
     if (kernel_mm_release(&owner)) __builtin_trap();
     return KERNEL_MM_STATUS_OK;
 }
@@ -10386,31 +10390,48 @@ int kernel_mm_remote_transfer(struct kernel_mm *mm, uint64_t address,
         if (chunk>length-*copied) chunk=length-*copied;
         struct kernel_mm_user_pin pin={0};
         struct mm_operation operation __attribute__((cleanup(mm_operation_end)))={0};
-        enum kernel_mm_status status;
-        if (force) status = pin_forced_remote(mm, current, access, &pin, &operation, 0);
-        else do {
-            status = kernel_mm_pin_user_page(mm, current, access, &pin);
-            if (status != KERNEL_MM_STATUS_ACCESS && status != KERNEL_MM_STATUS_NOT_MAPPED &&
-                status != KERNEL_MM_STATUS_CONFLICT) break;
-            status = resolve_user_fault(mm, current, access, 0, NULL, KERNEL_USERFAULT_INTERNAL);
-        } while (!status);
-        if (status) return status==KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EFAULT;
-        unsigned char *page=(unsigned char *)pin.page+(current & BOAROS_PAGE_MASK);
+        unsigned char *page=NULL;
+        struct kernel_raw_read_guard mapping={0};
+#if defined(__loongarch__) || ARCH_UACCESS_NATIVE
+        /* Finish a bounded copy under the mapping read guard. A fault, COW
+         * or shared-file write still needs the full pin and dirty protocol. */
+        if (!force && chunk<=256)
+            page=kernel_mm_borrow_ready_user(mm,current,writing,&mapping);
+#endif
+        if (!page) {
+            enum kernel_mm_status status;
+            if (force) status = pin_forced_remote(mm, current, access, &pin, &operation, 0);
+            else do {
+                status = kernel_mm_pin_user_page(mm, current, access, &pin);
+                if (status != KERNEL_MM_STATUS_ACCESS && status != KERNEL_MM_STATUS_NOT_MAPPED &&
+                    status != KERNEL_MM_STATUS_CONFLICT) break;
+                status = resolve_user_fault(mm, current, access, 0, NULL, KERNEL_USERFAULT_INTERNAL);
+            } while (!status);
+            if (status) return status==KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM : -KERNEL_EFAULT;
+            page=(unsigned char *)pin.page+(current & BOAROS_PAGE_MASK);
+        }
         if (writing) {
             memcpy(page,(unsigned char *)buffer+*copied,chunk);
             arch_mmu_clean_user_code_alias(page, chunk);
         } else memcpy((unsigned char *)buffer+*copied,page,chunk);
-        kernel_mm_unpin_user_page(&pin);
+        if (pin.registration) kernel_mm_unpin_user_page(&pin);
+        else kernel_raw_rwlock_read_release(&mapping);
         *copied+=chunk;
         if (writing) {
             /* Flush even when the active mapping is temporarily non-executable:
              * another thread may restore execute permission before MM entry. */
             struct kernel_mm_record *record=mm->record;
+#if !defined(BOAROS_ARCH_LOONGARCH)
+            /* The fault path has already synchronized any PTE replacement.
+             * A byte store alone changes only the instruction stream. */
+            publish_instructions(record,0);
+#else
             uint32_t targets;
             { KERNEL_RAW_WRITE_SCOPE(raw,&record->metadata);
               mm_generation_advance(&record->instruction_generation);
               targets=mm_sync_targets(record,0); }
             arch_mmu_sync_user_space(&record->space,targets,current & ~BOAROS_PAGE_MASK,BOAROS_PAGE_SIZE,1);
+#endif
         }
     }
     return 0;
@@ -10845,7 +10866,7 @@ void *kernel_mm_ready_user_address(const struct kernel_mm *mm, uint64_t address,
 }
 #endif
 
-#if defined(__loongarch__) || (BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE)
+#if defined(__loongarch__) || ARCH_UACCESS_NATIVE
 unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *mm,uint64_t address,bool write,
     struct kernel_raw_read_guard *guard)
 {

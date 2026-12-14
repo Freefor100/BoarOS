@@ -39,6 +39,14 @@ static void prepare_record(struct kernel_heap *heap,struct signal_pending_prepar
     if(!status)p->record->heap=heap;
     else if(status!=KERNEL_HEAP_STATUS_EMPTY)__builtin_trap();
 }
+int signal_pending_reuse_locked(struct kernel_task *t,int shared,struct signal_pending_prepared *p)
+{
+    struct kernel_signal_queue *queue=state(t,shared)->queue;
+    if (!queue || !queue->spare) return 0;
+    p->record=queue->spare;
+    queue->spare=NULL;
+    return 1;
+}
 static void prepare_queue(struct kernel_task *t,int shared,struct kernel_heap *heap,
     struct signal_pending_prepared *p,int nosleep)
 {
@@ -49,7 +57,7 @@ static void prepare_queue(struct kernel_task *t,int shared,struct kernel_heap *h
         struct kernel_signal_queue *q=state(t,shared)->queue;
         needs_index=!q;
         /* 取出后归本次发送所有；目标退出可直接释放其队列，不借用旧队列地址。 */
-        if(q && !p->record){p->record=q->spare;q->spare=0;}
+        if(q && !p->record) signal_pending_reuse_locked(t,shared,p);
     }
     if(needs_index){
         enum kernel_heap_status status=nosleep

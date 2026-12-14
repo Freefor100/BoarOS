@@ -41,7 +41,7 @@ void *kernel_mm_retain_ready_read_page(const struct kernel_mm *, uint64_t addres
 
 int kernel_mm_local_secret_address(struct kernel_mm *,uint64_t address);
 
-#if defined(__loongarch__) || (BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE)
+#if defined(__loongarch__) || ARCH_UACCESS_NATIVE
 struct kernel_raw_read_guard;
 /* The returned base-page window ends with the caller's read guard. */
 unsigned char *kernel_mm_borrow_ready_user(struct kernel_mm *,uint64_t address,bool write,
