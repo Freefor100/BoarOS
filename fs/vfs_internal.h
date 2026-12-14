@@ -172,6 +172,9 @@ int kernel_vfs_nodes_internal_idle(struct kernel_vfs_instance *);
 uint32_t kernel_vfs_internal_file_count(struct kernel_vfs_instance *);
 /* The caller holds kernel_vfs_state_lock and has a live view. */
 int kernel_vfs_mount_view_acquire_locked(struct kernel_vfs_mount *);
+int kernel_vfs_pick_view(struct kernel_vfs_path *,struct kernel_vfs_mount **);
+void kernel_vfs_drop_picked_view(struct kernel_vfs_mount *);
+int kernel_vfs_reconfigure_view(struct kernel_vfs_mount *,uint64_t,uint64_t,const char *);
 void kernel_vfs_mount_view_release(struct kernel_vfs_mount *);
 uint64_t kernel_vfs_reclaim_clean(struct physical_page_allocator *, uint64_t target_pages);
 unsigned kernel_vfs_cache_pressure(void);

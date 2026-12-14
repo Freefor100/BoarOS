@@ -25,9 +25,10 @@ struct mount_context {
     struct kernel_mount_parameters parameters;
     struct kernel_heap *heap;
     struct kernel_vfs_path *root;
+    struct kernel_vfs_mount *picked;
     const struct kernel_credentials *creator;
     struct kernel_mutex lock;
-    unsigned source_set;
+    char empty[1];
     unsigned phase; /* 0=create parameters, 1=ready, 2=reconfigure, 3=failed */
 };
 static const struct mount_type {
@@ -414,15 +415,27 @@ int kernel_mount_create(const struct kernel_fs_context *fs,const struct kernel_m
     }
     return error;
 }
+/* fsopen and fspick initially have no source or option text. Own only
+ * strings supplied by fsconfig, and discard them after reconfiguration. */
+static void context_clear_strings(struct mount_context *ctx)
+{
+    struct kernel_mount_parameters *p=&ctx->parameters;
+    if (p->source!=ctx->empty) kernel_heap_release(ctx->heap,p->source);
+    if (p->options!=ctx->empty) kernel_heap_release(ctx->heap,p->options);
+    p->source=p->options=ctx->empty;
+}
+
 static void context_release(void *object)
 {
     struct mount_context *ctx=object;
-    kernel_mount_discard(&ctx->root);
+    if(ctx->picked)kernel_vfs_drop_picked_view(ctx->picked);
+    else kernel_mount_discard(&ctx->root);
     kernel_namespace_put(ctx->parameters.cgroup_namespace);
     overlay_release_layers(ctx->heap,&ctx->parameters.overlay);
     kernel_credentials_put(ctx->creator);
     if(ctx->parameters.ipc_namespace)kernel_namespace_put(ctx->parameters.ipc_namespace);
     if(ctx->parameters.pid_view)kernel_proc_view_release(ctx->parameters.pid_view);
+    context_clear_strings(ctx);
     kernel_heap_release(ctx->heap,ctx);
 }
 static int context_read(void *object,struct kernel_task *task,uint32_t flags,
@@ -439,9 +452,9 @@ int kernel_mount_context_open(const struct kernel_fs_context *fs,const char *typ
     struct mount_context *ctx=NULL;
     struct kernel_open_file_description *file=NULL;
     if(kernel_heap_allocate(heap,sizeof(*ctx),(void **)&ctx))return -KERNEL_ENOMEM;
-    kernel_mount_parameters_init(&ctx->parameters);
-    ctx->root=NULL;
-    ctx->source_set=ctx->phase=0;
+    kernel_mount_parameters_init(&ctx->parameters,ctx->empty,ctx->empty);
+    ctx->root=NULL;ctx->picked=NULL;
+    ctx->phase=0;
     ctx->heap=heap;ctx->creator=kernel_credentials_get(kernel_credentials_current());
     kernel_mutex_init(&ctx->lock,11,(uintptr_t)ctx);
     if(type)memcpy(ctx->parameters.type,type,strlen(type)+1);
@@ -457,10 +470,9 @@ int kernel_mount_context_open(const struct kernel_fs_context *fs,const char *typ
         ctx->parameters.cgroup_namespace=kernel_namespace_get(
             kernel_cgroup_namespace_current()?:kernel_cgroup_namespace_initial());
     if(root) {
-        int error=kernel_vfs_clone_tree(root,0,&ctx->root);
-        if(!error)error=kernel_vfs_change_propagation(ctx->root,UINT64_C(262144),0);
+        int error=kernel_vfs_pick_view(root,&ctx->picked);
         if(error){context_release(ctx);return error;}
-        const char *mounted_type=kernel_vfs_mount_type(kernel_vfs_path_mount(ctx->root));
+        const char *mounted_type=kernel_vfs_mount_type(ctx->picked);
         if(mounted_type)memcpy(ctx->parameters.type,mounted_type,strlen(mounted_type)+1);
         ctx->phase=2;
     }
@@ -487,9 +499,11 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
         return 0;
     }
     if(!strcmp(key,"source")) {
-        if(command!=1 || ctx->source_set)return -KERNEL_EINVAL;
-        size_t n=strlen(value);if(n>=sizeof(p->source))return -KERNEL_ENAMETOOLONG;
-        memcpy(p->source,value,n+1);ctx->source_set=1;return 0;
+        if(command!=1 || p->source!=ctx->empty)return -KERNEL_EINVAL;
+        size_t n=strlen(value);if(n>=KERNEL_FS_PATH_MAX)return -KERNEL_ENAMETOOLONG;
+        char *source=NULL;
+        if(kernel_heap_allocate(ctx->heap,n+1,(void **)&source))return -KERNEL_ENOMEM;
+        memcpy(source,value,n+1);p->source=source;return 0;
     }
     bool proc=!strcmp(p->type,"proc");
     bool cgroup=!strcmp(p->type,"cgroup2");
@@ -521,11 +535,16 @@ static int context_parameter(struct mount_context *ctx,const struct kernel_fs_co
         at=*end?end+1:end;
     }
     size_t n=keylen+(flag?0:1+strlen(value));
-    if(used+n+!!used>=sizeof(p->options))return -KERNEL_E2BIG;
+    if(used+n+!!used>=KERNEL_MOUNT_OPTIONS_MAX)return -KERNEL_E2BIG;
     if(used)candidate[used++]=',';
     memcpy(candidate+used,key,keylen);used+=keylen;
     if(!flag){candidate[used++]='=';memcpy(candidate+used,value,strlen(value));used+=strlen(value);}
     candidate[used]=0;
+    if(p->options==ctx->empty) {
+        char *options=NULL;
+        if(kernel_heap_allocate(ctx->heap,KERNEL_MOUNT_OPTIONS_MAX,(void **)&options))return -KERNEL_ENOMEM;
+        p->options=options;
+    }
     memcpy(p->options,candidate,used+1);
     return 0;
 }
@@ -546,10 +565,11 @@ int kernel_mount_context_configure(struct kernel_open_file_description *file,con
     if(command==7) {
         if(ctx->phase!=2)return -KERNEL_EBUSY;
         int error;
-        if(!kernel_mount_may_reconfigure(kernel_vfs_path_mount(ctx->root)))error=-KERNEL_EPERM;
-        else error=kernel_vfs_mount_reconfigure(ctx->root,ctx->parameters.flags,ctx->parameters.mask,ctx->parameters.options);
+        struct kernel_vfs_mount *view=ctx->picked ? ctx->picked : kernel_vfs_path_mount(ctx->root);
+        if(!kernel_mount_may_reconfigure(view))error=-KERNEL_EPERM;
+        else error=kernel_vfs_reconfigure_view(view,ctx->parameters.flags,ctx->parameters.mask,ctx->parameters.options);
         if(error)ctx->phase=3;
-        else {ctx->parameters.flags=ctx->parameters.mask=0;ctx->source_set=0;ctx->parameters.options[0]=ctx->parameters.source[0]=0;}
+        else {ctx->parameters.flags=ctx->parameters.mask=0;context_clear_strings(ctx);}
         return error;
     }
     if(ctx->phase!=0 && ctx->phase!=2)return -KERNEL_EBUSY;
@@ -561,7 +581,7 @@ int kernel_mount_context_mount(struct kernel_open_file_description *file,const s
     if(file->kind!=KERNEL_OPEN_FILE_KIND_FS_CONTEXT)return -KERNEL_EINVAL;
     struct mount_context *ctx=file->device_instance;
     KERNEL_LOCK_SCOPE(guard);kernel_mutex_lock(&ctx->lock,&guard);
-    if(!ctx->root)return -KERNEL_EINVAL;
+    if(!ctx->root && !ctx->picked)return -KERNEL_EINVAL;
     if(ctx->phase!=1)return -KERNEL_EBUSY;
     const struct kernel_namespace *cg=ctx->parameters.cgroup_namespace;
     if(cg?!kernel_userns_capable(kernel_credentials_current(),cg->user_owner,KERNEL_CAP_SYS_ADMIN):
@@ -581,14 +601,12 @@ int kernel_mount_context_mount(struct kernel_open_file_description *file,const s
         return -KERNEL_EPERM;
     }
     ctx->phase=2;ctx->parameters.flags=ctx->parameters.mask=0;
-    ctx->source_set=0;ctx->parameters.options[0]=ctx->parameters.source[0]=0;
+    context_clear_strings(ctx);
     if(flags&2U)error=kernel_mount_namespace_take_tree(&root,fs->heap,owner);
     else error=kernel_open_file_create_path(fs->heap,root,mount,owner);
     if(error)kernel_mount_discard(&root);
     else {
         if(root && kernel_vfs_path_release(&root))__builtin_trap();
-        ctx->phase=2;ctx->parameters.flags=ctx->parameters.mask=0;
-        ctx->source_set=0;ctx->parameters.options[0]=ctx->parameters.source[0]=0;
     }
     return error;
 }

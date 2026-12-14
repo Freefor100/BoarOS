@@ -790,7 +790,22 @@ static void mount_tree_api(struct kernel_vfs_mount *mount)
     assert(!kernel_vfs_move_mount(copy,point,0)&&!tree->detached_tree);
     assert(!kernel_vfs_path_release(&point)&&!kernel_open_file_release(&borrow));
     assert(!kernel_vfs_umount(copy,2)&&!kernel_vfs_path_release(&copy));
+    /* A configuration retains the instance but does not pin the mounted
+     * path or join its peer group. A sync borrow can outlive the context. */
+    struct kernel_vfs_mount *picked=NULL;
+    assert(!kernel_vfs_pick_view(source,&picked));
+    assert(!picked->parent && !picked->root_path && !picked->propagation_group);
+    assert(picked->private_data==base->private_data);
     assert(!kernel_vfs_umount(source,0)&&!kernel_vfs_path_release(&source));
+    assert(!kernel_vfs_reconfigure_view(picked,1,1,""));
+    assert(kernel_vfs_mount_is_readonly(picked));
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        assert(!kernel_vfs_mount_view_acquire_locked(picked));
+    }
+    kernel_vfs_drop_picked_view(picked);
+    assert(picked->retired && kernel_vfs_mount_is_readonly(picked));
+    kernel_vfs_mount_view_release(picked);
     assert(!kernel_vfs_path_release(&root)&&!kernel_vfs_reap_mounts());
     puts("PASS mount-api: detached OFD owners, clone and attribute OOM rollback, view attributes and attach/close cleanup");
 }

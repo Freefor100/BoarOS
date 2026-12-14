@@ -226,7 +226,6 @@ enum kernel_syscall_status syscall_handle_rt_sigtimedwait(
     struct kernel_syscall_result *decoded)
 {
     struct { int64_t seconds, nanoseconds; } timeout;
-    uint8_t user_info[128];
     struct kernel_signal_wait_info taken;
     struct kernel_mm *mm;
     uint64_t mask;
@@ -267,10 +266,15 @@ enum kernel_syscall_status syscall_handle_rt_sigtimedwait(
                     duration > (uint64_t)INT64_MAX - now_ns
                         ? INT64_MAX : now_ns + (uint64_t)duration;
     }
-    signal_status = kernel_signal_wait_begin(caller, mask, &taken);
+    int poll = has_timeout && !target_ns;
+    signal_status = kernel_signal_wait_begin(caller, mask, poll, &taken);
     if (signal_status != KERNEL_SIGNAL_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     if (taken.signal) goto deliver;
+    if (poll) {
+        decoded->value = -KERNEL_EAGAIN;
+        return KERNEL_SYSCALL_STATUS_OK;
+    }
     signal_status = kernel_signal_wait_take(caller, &taken);
     if (signal_status == KERNEL_SIGNAL_STATUS_OK && !taken.signal) {
         enum kernel_wait_wake_reason reason = KERNEL_WAIT_TIMEOUT;
@@ -300,9 +304,8 @@ deliver:
     if (taken.signal == 0U) return KERNEL_SYSCALL_STATUS_OK;
     decoded->value = taken.signal;
     if (request->arguments[1] == 0U) return KERNEL_SYSCALL_STATUS_OK;
-    kernel_signal_encode_info(user_info, &taken);
     copy_status = signal_copy_to_user(mm, request->arguments[1],
-                                      &user_info, sizeof(user_info));
+                                      &taken, sizeof(taken));
     if (copy_status != KERNEL_UACCESS_STATUS_OK)
         return signal_copy_error(copy_status, decoded);
     return KERNEL_SYSCALL_STATUS_OK;
@@ -410,10 +413,10 @@ enum kernel_syscall_status syscall_handle_sigqueueinfo(struct kernel_task *calle
     if(imported){decoded->value=imported;return 0;}
     info.signal=sig;
     if(thread && (group<=0 || pid<=0)){decoded->value=-KERNEL_EINVAL;return KERNEL_SYSCALL_STATUS_OK;}
-    kernel_pid_t self;
-    if(kernel_task_user_tid(caller,&self)!=KERNEL_TASK_STATUS_OK)return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    if((info.code>=0 || info.code==-6) && pid!=self) {
-        decoded->value=-KERNEL_EPERM;return KERNEL_SYSCALL_STATUS_OK;
+    if(info.code>=0 || info.code==-6) {
+        kernel_pid_t self;
+        if(kernel_task_user_tid(caller,&self)!=KERNEL_TASK_STATUS_OK)return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+        if(pid!=self){decoded->value=-KERNEL_EPERM;return KERNEL_SYSCALL_STATUS_OK;}
     }
     decoded->value=pid<=0?-KERNEL_ESRCH:kernel_signal_queue_info((int32_t)group,(int32_t)pid,thread,&info);
     return KERNEL_SYSCALL_STATUS_OK;

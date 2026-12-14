@@ -368,6 +368,17 @@ int jbd_trans_set_block_dirty_range(struct jbd_trans *trans,
 int jbd_trans_prepare_operation(struct jbd_trans *trans);
 int jbd_journal_accept(struct jbd_journal *journal, struct jbd_trans *operation,
 	uint64_t now_ns);
+/* Caller-owned until the outer transaction finishes. No buffer pointer
+ * survives the read borrow. Publication revalidates the group and version. */
+struct jbd_inode_edit {
+    uint64_t sequence, version, schema;
+    ext4_fsblk_t lba;
+    unsigned offset, size;
+    _Alignas(8) unsigned char bytes[256];
+};
+bool jbd_prepare_inode_edit(struct jbd_trans *,const struct ext4_inode_ref *,struct jbd_inode_edit *);
+int jbd_accept_edit_state_held(struct jbd_journal *,struct jbd_trans *,uint64_t,
+    const struct jbd_inode_edit *);
 int jbd_journal_accept_state_held(struct jbd_journal *journal,
     struct jbd_trans *operation, uint64_t now_ns);
 int jbd_journal_group_init(struct jbd_journal *journal, size_t limit);
