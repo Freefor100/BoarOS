@@ -184,6 +184,8 @@ enum kernel_syscall_status syscall_handle_mmap(
     int64_t linux_result;
     enum kernel_mm_status status;
     enum kernel_task_status task_status;
+    int populated = 0;
+    const int prefault = (flags & (LINUX_MAP_POPULATE | LINUX_MAP_NONBLOCK)) == LINUX_MAP_POPULATE;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
 #if defined(BOAROS_ARCH_AARCH64)
@@ -253,13 +255,14 @@ enum kernel_syscall_status syscall_handle_mmap(
                 mm_permissions_from_linux(protections),mm_flags,
                 (flags & LINUX_MAP_TYPE_MASK)==LINUX_MAP_SHARED,
                 !!(flags & LINUX_MAP_NORESERVE),&mapped_address);
-        else status = kernel_mm_mmap_anonymous(
-            mm,
-            request->arguments[0],
-            request->arguments[1],
-            mm_permissions_from_linux(protections),
-            mm_flags,
-            &mapped_address);
+        else {
+            int *population = prefault && !(mm_flags & (KERNEL_MM_MAP_FIXED |
+                KERNEL_MM_MAP_FIXED_NOREPLACE | KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_GROWSDOWN))
+                ? &populated : NULL;
+            status = kernel_mm_mmap_anonymous_population(mm, request->arguments[0],
+                request->arguments[1], mm_permissions_from_linux(protections),
+                mm_flags, &mapped_address, population);
+        }
         if (!status && __builtin_expect(kernel_bpf_events_active(
                 (protections & LINUX_PROT_EXEC)?KERNEL_PERF_MMAP_EXEC:KERNEL_PERF_MMAP_DATA),0))
             kernel_perf_mmap_event(caller,mapped_address,(mapped_length+BOAROS_PAGE_MASK)&~BOAROS_PAGE_MASK,
@@ -430,7 +433,7 @@ enum kernel_syscall_status syscall_handle_mmap(
     }
     /* Linux commits mmap before best-effort population; a failed fault
      * leaves the mapping and any completed resident prefix intact. */
-    if (!status && (flags & LINUX_MAP_POPULATE) && !(flags & LINUX_MAP_NONBLOCK))
+    if (!status && prefault && !populated)
         (void)kernel_mm_populate(mm,mapped_address,mapped_address+
             ((mapped_length+BOAROS_PAGE_MASK)&~BOAROS_PAGE_MASK),0);
     decoded->value = status == KERNEL_MM_STATUS_OK

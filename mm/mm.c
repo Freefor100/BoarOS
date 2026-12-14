@@ -4944,6 +4944,7 @@ static enum kernel_mm_status admit_mapping_lock(const struct kernel_mm_record *r
 }
 
 static int populate_locked(struct kernel_mm *, uint64_t, uint64_t);
+static void populate_mmap_locked(struct kernel_mm *, uint64_t, uint64_t, int *);
 
 static enum kernel_mm_status mm_mmap_anonymous_impl(
     struct kernel_mm *mm,
@@ -7207,16 +7208,19 @@ void kernel_mm_aio_unmap(struct kernel_mm *mm, uint64_t address, uint64_t bytes,
     }
 }
 
-enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
-    uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags, uint64_t *address)
+enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
+    uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags,
+    uint64_t *address, int *populated)
 {
+    if (populated) *populated = 0;
 #if BOAROS_MAX_CPUS == 1
     MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
     enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
     uint32_t policy = mapping_lock_flags(operation.record, flags);
     mm_operation_end(&operation);
     if (!result && policy == KERNEL_VMA_LOCKED)
-        (void)populate_locked(mm, *address, *address + ((length + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK));
+        populate_mmap_locked(mm, *address,
+            *address + ((length + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK), populated);
     return result;
 #else
     uint64_t aligned_length;
@@ -7247,7 +7251,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
         uint32_t policy = mapping_lock_flags(operation.record, flags);
         mm_operation_end(&operation);
         if (!result && policy == KERNEL_VMA_LOCKED)
-            (void)populate_locked(mm, *address, *address + aligned_length);
+            populate_mmap_locked(mm, *address, *address + aligned_length, populated);
         return result;
     }
 
@@ -7259,7 +7263,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
         uint32_t policy = mapping_lock_flags(operation.record, flags);
         mm_operation_end(&operation);
         if (!result && policy == KERNEL_VMA_LOCKED)
-            (void)populate_locked(mm, *address, *address + aligned_length);
+            populate_mmap_locked(mm, *address, *address + aligned_length, populated);
         return result;
     }
 
@@ -7338,9 +7342,14 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
     *address = start;
     mm_operation_end(&operation);
     if ((vma.flags & KERNEL_VMA_LOCK_MASK) == KERNEL_VMA_LOCKED)
-        (void)populate_locked(mm, start, end);
+        populate_mmap_locked(mm, start, end, populated);
     return KERNEL_MM_STATUS_OK;
 #endif
+}
+enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
+    uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags, uint64_t *address)
+{
+    return kernel_mm_mmap_anonymous_population(mm, hint, length, permissions, flags, address, NULL);
 }
 enum kernel_mm_status kernel_mm_munmap(struct kernel_mm *mm, uint64_t address, uint64_t length)
 {
@@ -11220,7 +11229,7 @@ static int lock_range(struct kernel_mm_record *record, uint64_t start, uint64_t 
 }
 
 static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
-    uint32_t requested, int locked_only)
+    uint32_t requested, int locked_only, int *fully_populated)
 {
     struct kernel_task *task = fault_actor(mm);
     uint64_t block_reads = task ? kernel_task_read_bytes(task) : 0U;
@@ -11245,10 +11254,12 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
         const struct kernel_vma *vma = &view.vma;
         if (vma->flags & KERNEL_VMA_SECRET) {
             if (requested) return -KERNEL_EINVAL;
+            if (fully_populated) *fully_populated = 0;
             start = vma->end < end ? vma->end : end;
             continue;
         }
         if (locked_only && (vma->flags & KERNEL_VMA_LOCK_MASK) != KERNEL_VMA_LOCKED) {
+            if (fully_populated) *fully_populated = 0;
             start = vma->end < end ? vma->end : end;
             mm_operation_end(&operation); pages = 0;
             block_reads = task ? kernel_task_read_bytes(task) : 0U;
@@ -11303,9 +11314,18 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
 }
 
 static int populate_locked(struct kernel_mm *mm, uint64_t start, uint64_t end)
-{ return populate_range(mm,start,end,0,1); }
+{ return populate_range(mm,start,end,0,1,NULL); }
+static void populate_mmap_locked(struct kernel_mm *mm, uint64_t start, uint64_t end,
+    int *populated)
+{
+    int full = 1;
+    /* A concurrent munlock or replacement can make the locked-only
+     * walk skip a VMA. An error can also leave just a resident prefix. */
+    int error = populate_range(mm, start, end, 0, 1, populated ? &full : NULL);
+    if (populated) *populated = !error && full;
+}
 int kernel_mm_populate(struct kernel_mm *mm, uint64_t start, uint64_t end, uint32_t access)
-{ return populate_range(mm,start,end,access,0); }
+{ return populate_range(mm,start,end,access,0,NULL); }
 
 static int lock_interval(uint64_t address, uint64_t length, uint64_t *start, uint64_t *end)
 {
