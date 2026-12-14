@@ -1,4 +1,5 @@
 #include <kernel/files.h>
+#include <kernel/credentials.h>
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
 #include <kernel/mm_backend.h>
@@ -1773,6 +1774,63 @@ static void cached_name_independent_of_mount_state(struct kernel_heap *heap,
     puts("PASS cached name walk finishes while another CPU owns mount state");
 }
 
+static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount)
+{
+    struct kernel_fs_context fs={0};
+    struct kernel_vfs_stat stat;
+    struct kernel_vfs_file file={0};
+    struct kernel_vfs_instance *instance=mount->private_data;
+    const char *name="/absent";
+    assert(!kernel_fs_context_create(&fs,mount,heap));
+    assert(!instance->namespace_parallel);
+    assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)==-KERNEL_ENOENT);
+    assert(kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file)==-KERNEL_ENOENT);
+    /* Keep the version-zero miss through the last mutation before wrap. */
+    assert(!instance->namespace_seq);
+    instance->namespace_seq=UINT32_MAX-1U;
+    assert(!kernel_vfs_mkdir(mount,name,0700));
+    assert(!instance->namespace_seq);
+    assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)!=-KERNEL_ENOENT);
+    assert(!kernel_vfs_stat_path(mount,name,1,&stat));
+    name="/absent/leaf";
+    assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
+    assert(kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file)==-KERNEL_ENOENT);
+    /* Reuse a serial prefix lock for the final mutation. mkdir creates a
+     * directory without publishing a positive name in the VFS index. */
+    {
+        KERNEL_LOCK_SCOPE(outer);
+        kernel_vfs_mutation_lock(mount,&outer);
+        assert(!kernel_vfs_mkdir(mount,name,0700));
+    }
+    assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)!=-KERNEL_ENOENT);
+    assert(!kernel_vfs_stat_path(mount,name,1,&stat));
+    assert(!kernel_vfs_rmdir(mount,name));
+    assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
+    assert(kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file)==-KERNEL_ENOENT);
+    assert(!kernel_vfs_start_journal_worker(mount));
+    if (instance->namespace_parallel)
+        assert(!kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file));
+    assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
+    assert(kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file)==-KERNEL_ENOENT);
+    struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
+    const struct kernel_credentials *saved=kernel_credentials_override(&other);
+    assert(!kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL));
+    assert(!kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file));
+    assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_EACCES);
+    assert(kernel_credentials_override(saved)==&other);
+    struct kernel_vfs_path *root=NULL;
+    assert(!kernel_vfs_path_root(mount,heap,&root));
+    assert(!kernel_vfs_create(mount,"/other",0600,&file) && !kernel_vfs_close(&file));
+    assert(!kernel_vfs_rename_at(root,root,root,"/other",name,0));
+    assert(kernel_vfs_open_cached_fast(&fs,-100,name,strlen(name),4,&file)!=-KERNEL_ENOENT);
+    if(file.private_data) assert(!kernel_vfs_close(&file));
+    assert(!kernel_vfs_stat_path(mount,name,1,&stat));
+    assert(!kernel_vfs_unlink(mount,name) && !kernel_vfs_rmdir(mount,"/absent"));
+    assert(!kernel_vfs_path_release(&root) && !kernel_fs_context_release(&fs));
+    puts("PASS serial and per-directory negative lookup, mode transition, permissions and rename");
+}
+
 static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount)
 {
     struct kernel_files local={0};struct kernel_fs_context directory={0};
@@ -2182,7 +2240,8 @@ int main(int argc,char **argv)
         .capacity_bytes=info.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
     assert(!kernel_block_register(&disk,KERNEL_BLOCK_DEVICE_NUMBER(101)));
     struct kernel_vfs_mount mount={0}; assert(!kernel_vfs_mount_ext4(&mount,&disk,&backend_heap,&cache,0));
-    assert(!kernel_vfs_start_journal_worker(&mount));
+    if (!focused || paths_only) negative_lookup_case(&heap,&mount);
+    else assert(!kernel_vfs_start_journal_worker(&mount));
     if (block_only) { /* Raw device contracts ran against the private registered device. */ }
     else if (directories_only) directory_batch_cases(&heap,&mount,1);
     else if (paths_only) pathname_storage_case(&heap,&mount);
