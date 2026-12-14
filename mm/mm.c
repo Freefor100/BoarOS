@@ -4602,11 +4602,11 @@ static enum kernel_mm_status unmap_space_range_mode(
     struct kernel_mm_retirement local[DETACH_CHUNKS_PER_LOCK];
     struct kernel_mm_retirement *batches = local;
     unsigned capacity = DETACH_CHUNKS_PER_LOCK;
-    unsigned scan_limit = DETACH_CHUNKS_PER_LOCK;
-#if BOAROS_MAX_CPUS > 1
-    bool can_expand = end - start >= 32U * BOAROS_PAGE_SIZE;
-    if (can_expand) scan_limit = DETACH_CHUNKS_LARGE;
-#endif
+    /* Local invalidations can also evict the entire address space. Amortize
+     * them across short detach sections without extending the lock hold. */
+    bool can_expand = record->vma_heap && end - start >=
+        DETACH_CHUNKS_PER_LOCK * KERNEL_MM_RETIRE_CAPACITY * BOAROS_PAGE_SIZE;
+    const unsigned scan_limit = can_expand ? DETACH_CHUNKS_LARGE : DETACH_CHUNKS_PER_LOCK;
     do {
         struct mm_unmap_residents residents={.record=record,.file_only=file_only};
         uint32_t targets = 0;
@@ -4651,7 +4651,6 @@ static enum kernel_mm_status unmap_space_range_mode(
 #endif
             }
             if (status == ARCH_MMU_STATUS_NOT_MAPPED) break;
-#if BOAROS_MAX_CPUS > 1
             if (can_expand && count == capacity && scanned < scan_limit) {
                 /* A large virtual extent can contain very few mapped pages.
                  * Grow only when actual retirement fills the stack batches. */
@@ -4665,7 +4664,6 @@ static enum kernel_mm_status unmap_space_range_mode(
                     capacity = DETACH_CHUNKS_LARGE;
                 }
             }
-#endif
             if (count == capacity) break;
         }
         if (count) {
