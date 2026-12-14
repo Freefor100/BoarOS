@@ -3065,7 +3065,7 @@ static bool try_cached_pwrite(struct kernel_files *files,struct kernel_mm *mm,
 #else
 static size_t try_cached_write_smp(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *file, uint64_t buffer, size_t count,
-    uint32_t flags, uint64_t *offset_in_out)
+    uint32_t flags, uint64_t *offset_in_out, bool try_lock)
 {
     if (flags & (KERNEL_FILES_O_APPEND | KERNEL_FILES_O_DIRECT |
                  KERNEL_FILES_O_DSYNC | KERNEL_FILES_O_SYNC))
@@ -3078,7 +3078,7 @@ static size_t try_cached_write_smp(struct kernel_files *files, struct kernel_mm 
     struct kernel_page_cache *dirty_cache = NULL;
     struct kernel_vfs_node *dirty_node = NULL;
     size_t written = kernel_vfs_try_write_cached_user_smp(&file->file, mm, buffer, count,
-        offset_in_out, limit, &notify_dirty, &dirty_cache, &dirty_node);
+        offset_in_out, limit, &notify_dirty, &dirty_cache, &dirty_node, try_lock);
     if (!written) return 0;
     if (__builtin_expect(notify_dirty, 0))
         kernel_page_cache_notify_dirty_node(dirty_cache, dirty_node);
@@ -3218,7 +3218,7 @@ enum kernel_files_status kernel_files_write(
         kernel_mutex_lock(&description->offset_lock, &position);
         uint64_t pos = description->offset;
         size_t fast = try_cached_write_smp(files, mm, description, user_buffer,
-            (size_t)count, open_flags, &pos);
+            (size_t)count, open_flags, &pos, false);
         if (__builtin_expect(fast == count, 1)) {
             description->offset = pos;
             *linux_result = (int64_t)fast;
@@ -3372,7 +3372,7 @@ enum kernel_files_status kernel_files_pwrite(
     if (__builtin_expect(resident && regular, 1)) {
         uint64_t pos = (uint64_t)offset;
         size_t fast = try_cached_write_smp(files, mm, description, user_buffer,
-            (size_t)count, open_flags, &pos);
+            (size_t)count, open_flags, &pos, false);
         if (__builtin_expect(fast == count, 1)) {
             *linux_result = (int64_t)fast;
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
@@ -4195,6 +4195,26 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
     if (writing ? !kernel_files_description_writable(file) : !kernel_open_file_readable(file))
         return -KERNEL_EBADF;
     if (offset<-1) return -KERNEL_EINVAL;
+    /* Only a plain positioned write can use the submitter's current
+     * credentials and resident cache path. Never wait for the inode or
+     * replay a prefix already accepted by the filesystem. */
+    if (try_inline && writing) {
+        if (flags || offset<0 || elements!=1 || !count || count>4096 ||
+            count>(uint64_t)INT64_MAX-offset || file->device || file->block ||
+            count>BOAROS_PAGE_SIZE-((uint64_t)offset&BOAROS_PAGE_MASK))
+            return -KERNEL_EAGAIN;
+        uint32_t open_flags=kernel_open_file_flags(file);
+#if BOAROS_MAX_CPUS == 1
+        if (small_cached_write(file,count) && try_cached_pwrite(files,mm,file,
+                iov->base,count,open_flags,(uint64_t)offset))
+            return (int64_t)count;
+#else
+        uint64_t pos=(uint64_t)offset;
+        size_t written=try_cached_write_smp(files,mm,file,iov->base,count,open_flags,&pos,true);
+        if (written) return (int64_t)written;
+#endif
+        return -KERNEL_EAGAIN;
+    }
     bool nowait=!!(flags&KERNEL_RWF_NOWAIT);
     bool ready_read=!writing && !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(file));
@@ -4320,7 +4340,19 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
                 if (result) return result;
             }
         }
-        if (offset<0 && issue==KERNEL_URING_RETRY && !file->device && !file->block &&
+        size_t copied=0;
+        if (ready_read && !flags && offset>=0 && elements==1 && count<=4096 &&
+            !kernel_open_file_read_no_reuse(file) && !file->device && !file->block &&
+            !__atomic_load_n(&file->read_sequential,__ATOMIC_RELAXED) &&
+            kernel_vfs_data_file(&file->file)==&file->file) {
+            copied=kernel_page_cache_try_read_worker(&file->file,position,mm,iov->base,count);
+        }
+        if (copied) {
+            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,bytes_read,copied);
+            kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
+            result=(int64_t)copied;
+        } else if (offset<0 && issue==KERNEL_URING_RETRY && !file->device && !file->block &&
             !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT)) {
             /* The shared offset lock spans both the copied prefix and any
              * fault in the tail. A forced asynchronous read has no retry. */

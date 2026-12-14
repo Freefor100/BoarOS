@@ -353,6 +353,24 @@ static void resident_read_pair(void)
     CHECK(!close(alias));
     CHECK(!mprotect(output+page,page,PROT_READ|PROT_WRITE));
     for (unsigned i=24;i<64;i++) CHECK(cross[i]==0x88);
+    /* A short overwrite must leave the inaccessible suffix untouched. */
+    struct io_uring_sqe wr={.opcode=IORING_OP_WRITE,.fd=fd,.off=0,
+        .addr=(uintptr_t)cross,.len=64};
+    unsigned char check[64];
+    memset(cross,0x31,64);
+    CHECK(op(&r,wr)==64 && pread(fd,check,sizeof(check),0)==64);
+    CHECK(!memcmp(check,cross,64));
+    memset(cross,0x42,24);
+    CHECK(!mprotect(output+page,page,PROT_NONE));
+    CHECK(op(&r,wr)==24);
+    CHECK(pread(fd,check,sizeof(check),0)==64 && lseek(fd,0,SEEK_CUR)==96);
+    for (unsigned i=0;i<64;i++) CHECK(check[i]==(i<24 ? 0x42 : 0x31));
+    CHECK(!mprotect(output+page,page,PROT_READ|PROT_WRITE));
+    /* Check the worker copy independently of the submitter's buffer. */
+    memset(output,0,64);
+    scalar=(struct io_uring_sqe){.opcode=IORING_OP_READ,.flags=IOSQE_ASYNC,
+        .fd=fd,.addr=(uintptr_t)output,.len=64};
+    CHECK(op(&r,scalar)==64 && !memcmp(output,check,64));
     CHECK(!close(fd) && !unlink("uring-pair") && !munmap(output,2*page));
     destroy(&r);
     puts("IO_URING PASS resident, missing and protected second destination page");
