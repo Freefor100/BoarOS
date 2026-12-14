@@ -1897,7 +1897,8 @@ static int file_item_result(struct uring_file_item *item,struct uring_file_batch
         sqe->opcode==URING_OP_WRITE || sqe->opcode==URING_OP_WRITEV)
         return (int)kernel_files_uring_regular_rw(&ring->file_context,&batch->mm,&item->pending.file,
             item->iov.view,item->iov.count,item->iov.total,(int64_t)sqe->offset,sqe->op_flags,
-            sqe->opcode==URING_OP_WRITE || sqe->opcode==URING_OP_WRITEV,false);
+            sqe->opcode==URING_OP_WRITE || sqe->opcode==URING_OP_WRITEV,
+            sqe->flags&URING_ASYNC ? KERNEL_URING_WORKER : KERNEL_URING_RETRY);
     /* For fixed buffers, operand capture keeps the buffer table referenced
      * alongside the real file description. */
     return (int)dispatch_sqe(ring,&ring->file_context,&batch->mm,sqe,&item->pending.file,
@@ -2422,7 +2423,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             if (!inline_result) {
                 ready_iov=&snapshot;
                 inline_result=kernel_files_uring_regular_rw(files,mm,&entry->file,snapshot.view,
-                    snapshot.count,snapshot.total,(int64_t)entry->sqe.offset,0,false,true);
+                    snapshot.count,snapshot.total,(int64_t)entry->sqe.offset,0,false,KERNEL_URING_INLINE);
             }
         }
 #endif
@@ -2431,7 +2432,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             struct kernel_uaccess_iovec iov={kernel_user_access_address(sqe->address),sqe->length};
             if (sqe->length<=KERNEL_FILES_MAX_RW_COUNT && !kernel_user_range_check(iov.base,iov.length))
                 inline_result=kernel_files_uring_regular_rw(files,mm,&entry->file,&iov,1,iov.length,
-                    (int64_t)sqe->offset,sqe->op_flags,false,!(sqe->op_flags&KERNEL_RWF_NOWAIT));
+                    (int64_t)sqe->offset,sqe->op_flags,false,
+                    sqe->op_flags&KERNEL_RWF_NOWAIT ? KERNEL_URING_WORKER : KERNEL_URING_INLINE);
             else inline_result=-KERNEL_EFAULT;
         }
         bool inline_done=inline_result!=-KERNEL_EAGAIN ||

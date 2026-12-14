@@ -337,6 +337,20 @@ static void resident_read_pair(void)
     CHECK(!mprotect(output+page,page,PROT_NONE));
     CHECK(op(&r,scalar)==24 && !memcmp(cross,source+32,24));
     CHECK(lseek(fd,0,SEEK_CUR)==96);
+    int alias=dup(fd);
+    CHECK(alias>=0);
+    scalar.off=UINT64_MAX;
+    for (unsigned async=0;async<2;async++) {
+        scalar.flags=async ? IOSQE_ASYNC : 0;
+        memset(cross,0,24);
+        CHECK(lseek(alias,32,SEEK_SET)==32 && op(&r,scalar)==24);
+        CHECK(!memcmp(cross,source+32,24));
+        CHECK(lseek(alias,0,SEEK_CUR)==(async ? 56 : 32));
+    }
+    scalar.flags=0;
+    CHECK(lseek(alias,72,SEEK_SET)==72 && op(&r,scalar)==24);
+    CHECK(lseek(alias,0,SEEK_CUR)==96 && !memcmp(cross,source+72,24));
+    CHECK(!close(alias));
     CHECK(!mprotect(output+page,page,PROT_READ|PROT_WRITE));
     for (unsigned i=24;i<64;i++) CHECK(cross[i]==0x88);
     CHECK(!close(fd) && !unlink("uring-pair") && !munmap(output,2*page));
@@ -392,6 +406,10 @@ static void resident_read_vectors(void)
     CHECK(!mprotect(output+last,page,PROT_NONE));
     CHECK(lseek(fd,(off_t)(page/3),SEEK_SET)==(off_t)(page/3));
     request.off=UINT64_MAX;
+    CHECK(op(&r,request)==(int)first);
+    CHECK(lseek(fd,0,SEEK_CUR)==(off_t)(page/3));
+    CHECK(!memcmp(vectors[0].iov_base,source+page/3,vectors[0].iov_len));
+    request.flags=IOSQE_ASYNC;
     CHECK(op(&r,request)==(int)first);
     CHECK(lseek(fd,0,SEEK_CUR)==(off_t)(page/3+first));
     CHECK(!memcmp(vectors[0].iov_base,source+page/3,vectors[0].iov_len));
