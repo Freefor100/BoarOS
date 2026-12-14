@@ -4,10 +4,13 @@
 #include "smp_sched.c"
 #undef main
 #include <arch/timer.h>
+#include <kernel/posix_timer.h>
 #include <kernel/time.h>
 #include <string.h>
 /* This scheduler/standard-signal model has no active timerfd. */
 uint64_t kernel_timer_fd_next;
+static uint64_t wall_deadline;
+uint64_t kernel_posix_timer_deadline(void) { return wall_deadline; }
 
 struct seccomp_listener;
 void seccomp_listener_drop_filter(struct seccomp_listener *listener)
@@ -399,7 +402,10 @@ enum kernel_scheduler_status scheduler_switch_current_away_locked(struct kernel_
     kernel_raw_lock_release(handoff);
     return scheduler_switch_current_away(task);
 }
-uint32_t kernel_time_is_initialized(void) { return 0; }
+static uint32_t deadline_clock;
+uint32_t kernel_time_is_initialized(void) { return deadline_clock; }
+enum kernel_time_status kernel_time_deadline_from_raw(uint64_t ns,uint64_t *ticks)
+{ assert(deadline_clock); *ticks=ns; return KERNEL_TIME_STATUS_OK; }
 uint64_t kernel_time_ticks_to_ns(uint64_t ticks) { return ticks; }
 uint64_t riscv_time_read(void) { return 1; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t ns,uint64_t *ticks)
@@ -724,6 +730,31 @@ static void ordinary_local_wake(void)
         assert_ready_owner(&tasks[0],active);
     }
     puts("PASS ordinary wakes (including timeout) and old-stack release use only the destination queue");
+}
+
+static void posix_deadline_owner(void)
+{
+    reset_two_queues();
+    deadline_clock=1;
+    wall_deadline=100;
+    for (unsigned i=0;i<2;i++) {
+        active=&cpus[i];
+        KERNEL_RAW_SCOPE(run,kernel_run_lock(active));
+        assert(scheduler_deadline_locked(active)==(i?0:100));
+        /* A local round-robin expiry still applies on either CPU. */
+        tasks[i]=(struct kernel_task){.state=KERNEL_THREAD_STATE_RUNNING,.cpu=active};
+        assert(!kernel_sched_policy_set(&tasks[i].scheduling,KERNEL_SCHED_RR,1,0));
+        active->current=&tasks[i];
+        active->rt_bandwidth.last_account_ns=1;
+        tasks[i].scheduling.rr_remaining_ns=200;
+        assert(scheduler_deadline_locked(active)==(i?201:100));
+        tasks[i].scheduling.rr_remaining_ns=50;
+        assert(scheduler_deadline_locked(active)==51);
+        active->current=active->idle;
+    }
+    wall_deadline=0;
+    deadline_clock=0;
+    puts("PASS CPU0 owns the POSIX wall deadline; each CPU keeps its own RR expiry");
 }
 
 static void remote_deadline_notification(void)
@@ -1350,7 +1381,7 @@ int main(int argc,char **argv)
     }
     if(argc==2&&!strcmp(argv[1],"--slice-only")) {kernel_wait_domain_init();ordinary_local_slice();return 0;}
     if (argc==2 && !strcmp(argv[1],"--deadline-only")) {
-        kernel_wait_domain_init();remote_deadline_notification();return 0;
+        kernel_wait_domain_init();posix_deadline_owner();remote_deadline_notification();return 0;
     }
     if (argc==2) {kernel_wait_domain_init();ordinary_local_park();return 0;}
     assert(!controlled_smp_main(0,0));
@@ -1359,6 +1390,7 @@ int main(int argc,char **argv)
     local_fifo_cases();
     ordinary_local_claim();
     ordinary_local_wake();
+    posix_deadline_owner();
     remote_deadline_notification();
     ordinary_wake_after_affinity_change();
     ordinary_pull();
