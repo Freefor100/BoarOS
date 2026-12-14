@@ -1955,6 +1955,7 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
 #ifdef TCP_IO_CASES
 #include "tcp_usercopy_cases.h"
 #endif
+#include "splice_resident_cases.h"
 struct vmsplice_call {struct kernel_files *files;int64_t result;unsigned done;};
 static void *vmsplice_blocked_call(void *argument)
 {
@@ -1996,7 +1997,7 @@ static void transfer_cases(struct kernel_heap *heap,struct kernel_vfs_mount *mou
     write_sync_fail=0;write_sync_calls=0;
     assert(!kernel_files_splice(&local,&mm,0,0,2,0,4,0,&result) && result==4 && !pipe->bytes && target->offset==5 && write_sync_calls==1);
     write_sync_file=NULL;assert(!kernel_files_release(&local));free(fill);
-    sendfile_pipe_case(heap,mount);cached_copy_case(heap,mount);
+    splice_resident_case(heap,mount);sendfile_pipe_case(heap,mount);cached_copy_case(heap,mount);
     puts("PASS transfer core: vmsplice flags override FD blocking, one-time iovec import, sync EIO retains pipe/position and accepted file data; sendfile/copy reuse");
 }
 struct advice_close_call { struct kernel_files *files; int64_t result; };
