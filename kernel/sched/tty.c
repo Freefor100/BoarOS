@@ -4,7 +4,8 @@
 #include <kernel/tty_task.h>
 struct kernel_tty *kernel_task_controlling_tty(const struct kernel_task *task)
 {
-    return task && task->group_leader ? task->group_leader->controlling_tty : 0;
+    return task && task->group_leader ?
+        __atomic_load_n(&task->group_leader->controlling_tty, __ATOMIC_RELAXED) : 0;
 }
 int kernel_task_tty_set(struct kernel_task *task, struct kernel_tty *tty)
 {
@@ -16,7 +17,7 @@ int kernel_task_tty_set(struct kernel_task *task, struct kernel_tty *tty)
     if (leader->controlling_tty)
         return -KERNEL_EPERM;
     kernel_tty_get(tty);
-    leader->controlling_tty = tty;
+    __atomic_store_n(&leader->controlling_tty, tty, __ATOMIC_RELAXED);
     return 0;
 }
 void kernel_task_tty_clear(struct kernel_task *task)
@@ -25,7 +26,7 @@ void kernel_task_tty_clear(struct kernel_task *task)
         return;
     struct kernel_task *leader = task->group_leader;
     struct kernel_tty *tty = leader->controlling_tty;
-    leader->controlling_tty = 0;
+    __atomic_store_n(&leader->controlling_tty, NULL, __ATOMIC_RELAXED);
     if (tty)
         kernel_tty_put(tty);
 }

@@ -4342,9 +4342,6 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
     bool clock_ready = kernel_time_coarse_realtime_split(&coarse.seconds, &coarse.nanoseconds, &gen);
 #endif
     bool update_time = clock_ready && !write_coarse_time_current(ext, coarse, gen);
-#if BOAROS_MAX_CPUS == 1
-    if (__builtin_expect(update_time, 0)) return false;
-#endif
     uint64_t current_size = node->size;
     if (__builtin_expect((((uint64_t)(offset > current_size) |
                            (uint64_t)(length > current_size - offset)) == 0U), 1)) {
@@ -4366,8 +4363,15 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
         /* A dirty block can already own delayed-allocation credits before
          * it has an on-disk extent. IRQ exclusion and the idle inode writer
          * keep its accepted bitmap stable for this bounded copy. */
-        return !map_bad || (!kernel_rwlock_busy_locked(&adapter->backend_lock.serial,1) &&
-            ext4_file_overwrite_mapped(file,offset,length));
+        if (map_bad && (kernel_rwlock_busy_locked(&adapter->backend_lock.serial,1) ||
+            !ext4_file_overwrite_mapped(file,offset,length))) return false;
+        if (__builtin_expect(update_time, 0)) {
+            /* Only update an already queued timestamp owner with IRQs off.
+             * Enqueuing the first dirty inode may wake the journal worker. */
+            if (!ext->dirty_previous) return false;
+            write_coarse_time(ext, adapter, coarse, gen);
+        }
+        return true;
 #endif
     }
     if (update_time) return false;

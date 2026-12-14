@@ -5310,7 +5310,7 @@ int ext4_file_range_unchanged(const ext4_file *file, uint64_t offset, uint64_t l
     struct ext4_fs *fs = &file->mp->fs;
     uint32_t block = fs->bdev->lg_bsize;
     uint64_t size = file->fsize;
-    if (fs->read_only || (file->flags & O_RDONLY) || !fs->jbd_journal ||
+    if (fs->read_only || (file->flags & O_RDONLY) || !fs->jbd_journal || ext4_current_operation(fs) ||
         size % block || size / block > UINT32_MAX || offset > size ||
         (length ? length > size - offset : offset != size)) return EOK;
     struct ext4_inode_ref ref;
@@ -5323,12 +5323,16 @@ int ext4_file_range_unchanged(const ext4_file *file, uint64_t offset, uint64_t l
     if (!r && !pending) {
         r = ext4_fs_get_inode_ref_read(fs, file->inode, &ref);
         if (!r) {
+            uint64_t sectors = ext4_inode_get_blocks_count(sb, ref.inode);
             *unchanged = ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS) &&
                 ext4_inode_get_size(sb, ref.inode) == size &&
                 ext4_extent_small_root(&ref, size / block, &group) &&
-                (!length || ext4_inode_get_blocks_count(sb, ref.inode) >=
-                    (offset + length + EXT4_INODE_BLOCK_SIZE - 1) / EXT4_INODE_BLOCK_SIZE);
+                (!length || sectors >= (offset + length + EXT4_INODE_BLOCK_SIZE - 1) / EXT4_INODE_BLOCK_SIZE);
             r = ext4_fs_put_inode_ref(&ref);
+            /* The same extent also proves overwrite admission. Only keep
+             * physical blocks below EOF, never a delayed reservation. */
+            if (!r && *unchanged && file->delalloc && sectors)
+                delalloc_remember_mapping(file->delalloc, 0, sectors / (block / EXT4_INODE_BLOCK_SIZE));
         }
     }
     EXT4_MP_UNLOCK(file->mp);
@@ -8530,36 +8534,15 @@ int ext4_file_listxattr(ext4_file *file,char *output,size_t capacity,size_t *siz
 {
     if (!file || !file->mp || !size) return EINVAL;
     struct ext4_mountpoint *mp=file->mp;
-    struct ext4_xattr_list_entry *list=NULL;
     *size=0;
     EXT4_MP_LOCK(mp);
     struct ext4_inode_ref ref;
     int result=ext4_fs_get_inode_ref_read(&mp->fs,file->inode,&ref);
     if (!result) {
-        size_t length=0;
-        result=ext4_xattr_list(&ref,NULL,&length);
-        if (!result && length) {
-            list=ext4_malloc(length);
-            if (!list) result=ENOMEM;
-            else result=ext4_xattr_list(&ref,list,&length);
-        }
-        if (!result) for (struct ext4_xattr_list_entry *entry=list;entry;entry=entry->next) {
-            if (entry->name_index!=1 && entry->name_index!=2 && entry->name_index!=3 &&
-                entry->name_index!=6 && !(trusted && entry->name_index==4)) continue;
-            size_t prefix_size;const char *prefix=ext4_get_xattr_name_prefix(entry->name_index,&prefix_size);
-            size_t count=prefix_size+entry->name_len+1;
-            if (capacity && capacity-*size<count) {result=ERANGE;break;}
-            if (capacity) {
-                memcpy(output+*size,prefix,prefix_size);
-                memcpy(output+*size+prefix_size,entry->name,entry->name_len);
-                output[*size+count-1]=0;
-            }
-            *size+=count;
-        }
+        result=ext4_xattr_list_names(&ref,output,capacity,size,trusted);
         result=ext4_result(result,ext4_fs_put_inode_ref(&ref));
     }
     EXT4_MP_UNLOCK(mp);
-    ext4_free(list);
     return result;
 }
 

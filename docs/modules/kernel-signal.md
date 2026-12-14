@@ -28,6 +28,10 @@ POSIX 信号是操作系统向进程或线程异步通知异常（如非法访�
 
 ### 2.2 屏蔽掩码与临时掩码切换
 
+线程调用原始系统调用 `rt_sigtimedwait(set, info, timeout, sigsetsize)`，可以从 `set` 指定的信号中取出一个，并通过 `info` 取得发送者和附带数据。`timeout` 指定最长相对等待时间，传入空指针时可一直等待。`sigsetsize` 表示内核信号集合的字节数，在支持的三种架构上均为 8。
+
+内核先检查线程自己的待处理信号，再检查线程组的共享队列。若已有匹配项，线程直接取走该信号。否则，内核在同一把锁的保护下登记等待集合，防止信号恰好在检查与登记之间到达而无人唤醒线程。等待结束后，若还有其他线程能接收未取走的共享信号，内核会重新选择接收者。
+
 - 每个线程持有 64 位 `signal_blocked` 屏蔽掩码，但 `SIGKILL(9)` 与 `SIGSTOP(19)` 永远不可阻塞或捕获（由 `KERNEL_SIGNAL_UNBLOCKABLE_MASK` 强制放行）。
 - 支持两类原子临时掩码机制：`sigsuspend` 使用 `MASK_RESTORE_ON_HANDLER`（调用信号处理函数后在返回现场自动恢复旧掩码）；`ppoll`、`pselect6`、`epoll_pwait` 与 `io_pgetevents` 使用 `MASK_RESTORE_AFTER_WAIT`（等待返回或进入信号帧时精确恢复原掩码，杜绝“先改掩码再阻塞”的竞态窗口）。
 

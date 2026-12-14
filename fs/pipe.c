@@ -914,20 +914,25 @@ int64_t kernel_pipe_vmsplice(struct kernel_pipe *pipe,struct kernel_mm *mm,
         if (!size) __builtin_trap();
         size_t offset=address&BOAROS_PAGE_MASK;
         if (size>BOAROS_PAGE_SIZE-offset) size=BOAROS_PAGE_SIZE-offset;
-        struct kernel_mm_user_pin pin={0};
-        enum kernel_mm_status status=kernel_uaccess_pin_resolved(mm,address,0,KERNEL_MM_READ,&pin,NULL);
-        if (status) {
-            if(status==KERNEL_MM_STATUS_NO_MEMORY)error=-KERNEL_ENOMEM;
-            else if(status==KERNEL_MM_STATUS_NOT_MAPPED || status==KERNEL_MM_STATUS_ACCESS ||
-                status==KERNEL_MM_STATUS_ADDRESS_SPACE || status==KERNEL_MM_STATUS_BUS_FAULT)error=-KERNEL_EFAULT;
-            else __builtin_trap();
-            break;
+        if (mm->allocator != pipe->allocator) __builtin_trap();
+        unsigned order=0;
+        void *page=kernel_mm_retain_ready_read_page(mm,address);
+        if (!page) {
+            struct kernel_mm_user_pin pin={0};
+            enum kernel_mm_status status=kernel_uaccess_pin_resolved(mm,address,0,KERNEL_MM_READ,&pin,NULL);
+            if (status) {
+                if(status==KERNEL_MM_STATUS_NO_MEMORY)error=-KERNEL_ENOMEM;
+                else if(status==KERNEL_MM_STATUS_NOT_MAPPED || status==KERNEL_MM_STATUS_ACCESS ||
+                    status==KERNEL_MM_STATUS_ADDRESS_SPACE || status==KERNEL_MM_STATUS_BUS_FAULT)error=-KERNEL_EFAULT;
+                else __builtin_trap();
+                break;
+            }
+            /* The queued reference is independent of the temporary MM pin: unmap,
+             * exit and COW can end that mapping while the pipe remains readable. */
+            page=pin.page;order=pin.order;
+            if (physical_page_acquire_order(pipe->allocator,pin.owner_address,order)) __builtin_trap();
+            kernel_mm_unpin_user_page(&pin);
         }
-        /* The queued reference is independent of the temporary MM pin: unmap,
-         * exit and COW can end that mapping while the pipe remains readable. */
-        void *page=pin.page;unsigned order=pin.order;
-        if (mm->allocator!=pipe->allocator || physical_page_acquire_order(pipe->allocator,pin.owner_address,order)) __builtin_trap();
-        kernel_mm_unpin_user_page(&pin);
         error=pipe_push_order(&borrow,page,offset,size,order);
         if (error) {pipe_release_page(pipe,page,order);break;}
         cursor.offset+=size;total+=size;
