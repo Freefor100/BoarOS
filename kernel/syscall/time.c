@@ -340,9 +340,7 @@ static enum kernel_scheduler_status sleep_clock(enum kernel_time_domain domain, 
         status = kernel_wait_prepare_realtime(0, ns, 1, &token);
     else status = kernel_wait_prepare_monotonic(0, ns, 1, &token);
     if (status) return status;
-    status=kernel_wait_park(&token,reason);
-    if (kernel_wait_finish(&token)) __builtin_trap();
-    return status;
+    return kernel_wait_park_and_finish(&token, reason);
 }
 
 struct linux_tms {

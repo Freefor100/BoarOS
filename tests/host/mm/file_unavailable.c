@@ -118,6 +118,7 @@ int kernel_page_cache_needs_cpu0(const struct kernel_page_cache *cache)
 EXCLUDED(kernel_page_cache_run_cpu0)
 
 EXCLUDED(kernel_page_cache_prepare_mapping_write)
+EXCLUDED(kernel_page_cache_try_map_overwrite)
 /* This MM fixture never constructs eventfds; an accidental close is a failure. */
 void kernel_event_fd_close(void *context) { (void)context; mm_file_unavailable(); }
 EXCLUDED(kernel_page_cache_cancel_readahead)

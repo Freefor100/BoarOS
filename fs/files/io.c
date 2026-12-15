@@ -167,11 +167,12 @@ static inline enum kernel_files_status scalar_data_file(struct kernel_files *fil
         if (__builtin_expect(file != NULL, 1)) {
             /* Only the executing owner can mutate its sole table. CLONE_FILES
              * adds an owner and seccomp installs replacements in the target's
-             * own syscall before dispatch. Regular-file and pipe I/O can sleep
-             * with this slot still owned by the caller until return. */
+             * own syscall before dispatch. A stateless device consumes the
+             * request inline and never takes ownership of this slot. */
             int can_borrow = task->arch.user_mode == 1U &&
                 ((file->kind == KERNEL_OPEN_FILE_KIND_PIPE && !file->file.private_data) ||
-                 (file->kind == KERNEL_OPEN_FILE_KIND_REGULAR && !file->block && !file->device));
+                 (file->kind == KERNEL_OPEN_FILE_KIND_REGULAR && !file->block && !file->device) ||
+                 (file->device && file->device->stateless_io && file->kind != KERNEL_OPEN_FILE_KIND_PATH));
             if (can_borrow) {
                 *description = file;
                 *result = 0;
@@ -1043,6 +1044,12 @@ static enum kernel_files_status read_device_zeros(
     size_t remaining=count>KERNEL_FILES_MAX_RW_COUNT ? KERNEL_FILES_MAX_RW_COUNT : (size_t)count;
     size_t total=0;
     enum kernel_uaccess_status access=KERNEL_UACCESS_STATUS_OK;
+    if (remaining && remaining<=sizeof(zeros) && cursor->count==1 &&
+        cursor->index==0 && cursor->offset==0 && cursor->iov[0].length>=remaining) {
+        access=kernel_copy_to_user(mm,cursor->iov[0].base,zeros,remaining,&total);
+        KERNEL_FILES_NOTE(files,read_chunks,1);
+        goto finish;
+    }
     while (remaining) {
         size_t copied;
         size_t size=remaining<sizeof(zeros) ? remaining : sizeof(zeros);
@@ -1053,6 +1060,7 @@ static enum kernel_files_status read_device_zeros(
         remaining-=size;
     }
     kernel_uaccess_write_cursor_finish(&destination);
+finish:
     if (access && access!=KERNEL_UACCESS_STATUS_FAULT) return KERNEL_FILES_STATUS_STATE;
     *linux_result=total || !access ? (int64_t)total : -KERNEL_EFAULT;
     if (*linux_result<0) KERNEL_FILES_NOTE(files,read_failures,1);
@@ -1621,6 +1629,21 @@ enum kernel_files_status kernel_files_read(
     if (__builtin_expect(*linux_result != 0, 0)) {
         KERNEL_FILES_NOTE(files, read_failures, 1);
         return KERNEL_FILES_STATUS_OK;
+    }
+    if (description->device && description->device->zero_fill) {
+        if (!kernel_open_file_readable(description)) *linux_result = -KERNEL_EBADF;
+        else if (kernel_user_range_check(user_buffer,count) ||
+                 (description->device->empty_range_fault && scalar_empty_range_fault(user_buffer,count)))
+            *linux_result = -KERNEL_EFAULT;
+        else {
+            struct kernel_uaccess_iov_cursor cursor={&iov,1,0,0};
+            status=read_device_zeros(files,mm,&cursor,count,linux_result);
+            if (!status && *linux_result>0)
+                kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
+            return scalar_data_done(files,&description,status,borrowed);
+        }
+        KERNEL_FILES_NOTE(files,read_failures,1);
+        return scalar_data_done(files,&description,KERNEL_FILES_STATUS_OK,borrowed);
     }
     if (description->kind == KERNEL_OPEN_FILE_KIND_PIPE) {
         uint32_t flags = __atomic_load_n(&description->open_flags,__ATOMIC_RELAXED);
@@ -2964,6 +2987,19 @@ static enum kernel_files_status write_pipe(struct kernel_mm *mm,
     return KERNEL_FILES_STATUS_OK;
 }
 
+static inline enum kernel_files_status discard_device_write(
+    struct kernel_open_file_description *description, uint32_t flags,
+    size_t count, int64_t *linux_result)
+{
+    size_t consumed=0;
+    int result=description->device->write(description->device_instance,kernel_task_current(),
+        flags,NULL,count,&consumed);
+    if (consumed>count) return KERNEL_FILES_STATUS_STATE;
+    *linux_result=result && !consumed ? result : (int64_t)consumed;
+    COST_IO_ADD(2,consumed);
+    return KERNEL_FILES_STATUS_OK;
+}
+
 static enum kernel_files_status write_request(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description,
@@ -3017,15 +3053,8 @@ static enum kernel_files_status write_request(
     COST_SCOPE(write_cost, OPERATION_TICKS);
     COST_IO_SCOPE(io_cost, kind == KERNEL_OPEN_FILE_KIND_REGULAR ? 0 : 3);
     COST_IO_ADD(0, 1); COST_IO_ADD(1, count);
-    if (description->device && description->device->discard_writes) {
-        size_t consumed=0;
-        int result=description->device->write(description->device_instance,kernel_task_current(),
-            options.flags,NULL,(size_t)count,&consumed);
-        if (consumed>count) return KERNEL_FILES_STATUS_STATE;
-        *linux_result=result && !consumed ? result : (int64_t)consumed;
-        COST_IO_ADD(2,consumed);
-        return KERNEL_FILES_STATUS_OK;
-    }
+    if (description->device && description->device->discard_writes)
+        return discard_device_write(description,options.flags,count,linux_result);
     enum kernel_files_status status=non_socket_write_request(files,mm,description,
         iov,iov_count,count,positioned,requested_offset,linux_result,borrowed,&options);
     return status;
@@ -3325,7 +3354,12 @@ enum kernel_files_status kernel_files_write(
     }
     if (count > KERNEL_FILES_MAX_RW_COUNT) count = KERNEL_FILES_MAX_RW_COUNT;
     iov.length = count;
-    if (description->device && description->device->writev) {
+    if (description->device && description->device->discard_writes) {
+        COST_SCOPE(write_cost, OPERATION_TICKS);
+        COST_IO_SCOPE(io_cost, 3);
+        COST_IO_ADD(0,1); COST_IO_ADD(1,count);
+        status=discard_device_write(description,kernel_open_file_flags(description),count,linux_result);
+    } else if (description->device && description->device->writev) {
         status = description->device->writev(description->device_instance,
             kernel_task_current(), files, &description, 0, mm, &iov, 1U,
             count, kernel_open_file_flags(description), linux_result);

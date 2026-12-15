@@ -1213,8 +1213,11 @@ enum arch_mmu_status arch_mmu_user_detach_range(
      * detached pages are not released until after the caller drops it. */
     uint64_t *root=s->root_entries, *middle=0, *leaves=0;
     uint64_t middle_physical=0, leaf_physical=0;
-    unsigned visits=0;
-    while (visits<16 && batch->count<=KERNEL_MM_RETIRE_CAPACITY-3) {
+    unsigned visits=0, holes=0;
+    /* Empty slots need no owner callback or retirement records. Bound
+     * their scan separately from the number of leaves actually detached. */
+    enum { MAX_EMPTY_LEAVES = 64 };
+    while (visits<16 && holes<MAX_EMPTY_LEAVES && batch->count<=KERNEL_MM_RETIRE_CAPACITY-3) {
         if (cursor->phase==2) {
             unsigned r=cursor->middle_address>>36;
             /* The previous batch borrowed only a VA position. A disjoint
@@ -1276,8 +1279,8 @@ enum arch_mmu_status arch_mmu_user_detach_range(
                 leaf_physical=middle[m]; leaves=table(s,leaf_physical);
             }
             uint64_t old=leaves[l];
-            visits++;
-            if (old && address>=start && address<end && (!cursor->file_only || (old & PTE_FILE))) {
+            if (old && (!cursor->file_only || (old & PTE_FILE))) {
+                visits++;
                 if (!(old&PTE_PRESENT) || (!(old&PTE_NONE) && !s->leaf_pages) || s->table_pages<3 ||
                     ((old&PTE_NONE) && !s->protected_pages) || ((old&PTE_COW) && !s->cow_pages)) return ARCH_MMU_STATUS_STATE;
                 uint64_t physical=old & PTE_ADDRESS;
@@ -1292,14 +1295,14 @@ enum arch_mmu_status arch_mmu_user_detach_range(
                 kernel_mm_retirement_add(batch,physical,0);
                 if (old&PTE_NONE) s->protected_pages--; else s->leaf_pages--;
                 if (old&PTE_COW) s->cow_pages--;
-            }
+            } else holes++;
             cursor->address+=BOAROS_PAGE_SIZE;
             if (l+1<ENTRIES && cursor->address<end) continue;
             if (table_empty(leaves)) {
                 kernel_mm_retirement_add(batch,middle[m],1);
                 __atomic_store_n(&middle[m],0,__ATOMIC_RELEASE);
                 s->table_pages--;
-            }
+            } else continue; /* The retained leaf table proves its parent is live. */
         }
         if ((cursor->address>>36)!=r || cursor->address>=end) {
             cursor->middle_address=(uint64_t)r<<36;

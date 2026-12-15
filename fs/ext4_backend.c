@@ -872,15 +872,27 @@ static int writeback_mount_times(struct lwext4_mount_adapter *adapter, bool wait
     int result = EOK;
     while (count--) {
         struct kernel_vfs_node *node;
+        bool reclaiming;
         {
             TIMESTAMP_SCOPE(times, adapter);
-            node = adapter->dirty_times ? &adapter->dirty_times->node : NULL;
-            if (join_atime && node && adapter->dirty_times->dirty_fields!=EXT4_TIME_ATIME)
-                break;
-            if (node && kernel_vfs_node_acquire(node)) __builtin_trap();
+            struct lwext4_node *head = adapter->dirty_times;
+            if (!head || (join_atime && head->dirty_fields!=EXT4_TIME_ATIME)) break;
+            reclaiming = head->reclaiming_dirty;
+            if (reclaiming && !wait) {
+                /* Journal progress can be needed by the unlink itself. */
+                if (!head->dirty_next) break;
+                time_unlink_dirty(head);
+                time_append_dirty(head);
+                continue;
+            }
+            node = &head->node;
+            if (kernel_vfs_node_acquire(node)) __builtin_trap();
         }
-        if (!node) break;
-        result = writeback_times(node, wait);
+        {
+            KERNEL_LOCK_SCOPE(io);
+            if (reclaiming) kernel_vfs_node_lock(node, &io, 0);
+            result = reclaiming && node->retired ? EOK : writeback_times(node, wait);
+        }
         {
             TIMESTAMP_SCOPE(times, adapter);
             struct lwext4_node *current = (struct lwext4_node *)node;
@@ -3623,6 +3635,39 @@ static void retire_resolved_inode(void *context)
     retire_freed_inode(lwext4_instance(node->instance), node->inode, node);
 }
 
+/* The dentry remains live under the parent and inode writers. A cache pin
+ * can replace the usual orphan lifetime only for unsent data. Leave both
+ * data and reservations intact until the journal accepts the deletion. */
+static bool claim_dirty_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
+{
+    struct kernel_vfs_node *node = &target->node;
+    if (!adapter->device.fs->jbd_journal || !node->instance->page_cache ||
+        node->mapping_state || (node->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG)
+        return false;
+    unsigned pages = kernel_page_cache_unlink_pins(node);
+    if (!pages) return false;
+    TIMESTAMP_SCOPE(times, adapter);
+    unsigned pins = 1U + pages + (target->dirty_previous != NULL);
+    if (__atomic_load_n(&node->references, __ATOMIC_ACQUIRE) != pins) return false;
+    target->reclaiming_dirty = true;
+    return true;
+}
+
+static void finish_dirty_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
+{
+    struct kernel_vfs_node *node = &target->node, *pin = NULL;
+    {
+        TIMESTAMP_SCOPE(times, adapter);
+        if (node->retired) {
+            target->dirty_fields = 0;
+            pin = time_drop_dirty(target);
+        }
+        target->reclaiming_dirty = false;
+    }
+    if (pin && kernel_vfs_node_release(&pin)) __builtin_trap();
+    if (node->retired) kernel_page_cache_truncate(node->instance->page_cache, node, 0);
+}
+
 static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
     uint64_t parent, const char *name, struct kernel_vfs_node *node,
     bool directory, bool exclusive)
@@ -3633,10 +3678,16 @@ static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
         return -KERNEL_EINVAL;
     struct lwext4_node *target = (struct lwext4_node *)node;
     bool orphan;
-    if (__atomic_load_n(&target->delalloc.blocks,__ATOMIC_RELAXED) || target->write_completion)
-        exclusive = false;
+    bool dirty = false;
+    if (target->write_completion) exclusive = false;
+    if (exclusive && (__atomic_load_n(&node->references, __ATOMIC_ACQUIRE) != 1 ||
+                      __atomic_load_n(&target->delalloc.blocks, __ATOMIC_RELAXED))) {
+        dirty = claim_dirty_unlink(adapter, target);
+        exclusive = dirty;
+    }
     int result = ext4_unlink_child_resolved(adapter->mount_point, parent, name,
         directory, node->inode, &orphan, exclusive ? retire_resolved_inode : NULL, node);
+    if (dirty) finish_dirty_unlink(adapter, target);
     /* VFS still owns the target through its dentry. If it or another path is
      * kept, the normal final close owns reclaim and any cleanup retry. */
     if (result == EOK && orphan) node->unlinked = 1;

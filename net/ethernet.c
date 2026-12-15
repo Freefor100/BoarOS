@@ -62,7 +62,7 @@ struct kernel_network {
     /* Callers hold the outer network protocol scope through delivery. */
     struct virtio_net_frame receive_frames[KERNEL_NETWORK_RECEIVE_BATCH];
     struct kernel_heap *heap;
-    uint64_t deadline, capacity_generation;
+    uint64_t capacity_generation;
     uint8_t attached, failure_delivered;
     struct kernel_igb_rx *igb;
     struct network_igb_area *igb_area, *igb_zc;
@@ -320,14 +320,6 @@ static struct kernel_wait_queue *progress(struct kernel_network *n)
     if (n->igb) return kernel_igb_progress(n->igb);
     return n->device ? &n->device->progress : &n->progress;
 }
-static void timer_wake(void *context)
-{
-    struct kernel_network *n = context;
-    uintptr_t irq = arch_interrupt_save();
-    if (n->deadline && (int64_t)(arch_time_read() - n->deadline) >= 0)
-        (void)kernel_wait_queue_wake_all(progress(n));
-    arch_interrupt_restore(irq);
-}
 static int device_work_pending(struct kernel_network *n, uint64_t generation)
 {
     if (n->igb)
@@ -352,14 +344,16 @@ static void wait_progress(struct kernel_network *n, struct kernel_socket_protoco
         if (!n->stopping && kernel_scheduler_yield_current() != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
         return;
     }
-    n->deadline = service.next_deadline;
+    /* This wait owns both the protocol and the device deadline. The
+     * scheduler wakes the worker directly, even without device traffic. */
+    uint64_t deadline = service.next_deadline;
     uint64_t timeout = n->device ? virtio_net_watchdog_deadline(n->device) :
         arch_time_read() + (n->igb ? n->frequency /
             (kernel_igb_irq_available(n->igb) ? 20 : 1000) : 5 * n->frequency);
-    if (!n->deadline || timeout < n->deadline) n->deadline = timeout;
+    if (!deadline || timeout < deadline) deadline = timeout;
     struct kernel_wait_token token = {0};
     enum kernel_wait_wake_reason reason;
-    if (kernel_wait_prepare(progress(n), n->deadline, 0, &token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+    if (kernel_wait_prepare(progress(n), deadline, 0, &token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     int sleep = !n->stopping && !kernel_socket_work_pending() && !device_work_pending(n, generation);
     /* 远端归还RX借用或报告故障也能在登记前发生；重查实际状态后才休眠。 */
     kernel_socket_protocol_leave(scope);
@@ -876,7 +870,7 @@ static int network_start(struct kernel_network **owner, struct kernel_heap *heap
         n, &n->worker) != KERNEL_SCHEDULER_STATUS_OK) {
         kernel_socket_protocol_leave(&saved); (void)kernel_network_stop(owner); return -KERNEL_ENOMEM;
     }
-    kernel_socket_network_hooks(timer_wake, progress(n), n->attached ? udp_capacity : 0,
+    kernel_socket_network_hooks(progress(n), n->attached ? udp_capacity : 0,
                                 n->attached ? receive_inline : 0, n);
     kernel_socket_protocol_leave(&saved);
     if (igb) {
@@ -1031,7 +1025,7 @@ int kernel_network_stop(struct kernel_network **owner)
     kernel_assert_can_block();
     arch_interrupt_restore(ARCH_INTERRUPT_ENABLE_MASK);
     /* Close queued admission and finish pinned callers before joining the worker. */
-    if (first_stop) kernel_socket_network_hooks(0, 0, 0, 0, 0);
+    if (first_stop) kernel_socket_network_hooks(0, 0, 0, 0);
     uintptr_t stopped_irq=arch_interrupt_save();
     n->stopping=1;(void)kernel_wait_queue_wake_all(progress(n));
     arch_interrupt_restore(stopped_irq);

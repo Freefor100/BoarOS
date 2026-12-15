@@ -434,8 +434,8 @@ struct kernel_vfs_backend {
     int (*rmdir)(struct kernel_vfs_mount *mount,
         uint64_t parent_inode, const char *path);
     /* Namespace and target I/O qualifications protect the resolved identity.
-     * Exclusive means the operation and the name cache own the only dentry
-     * references and its embedded file owns the target's only node reference. */
+     * Exclusive means only the caller and name cache hold the dentry, whose
+     * embedded file is the only open file. Check other node pins separately. */
     int (*remove_resolved)(struct kernel_vfs_mount *, uint64_t parent_inode,
         const char *name, struct kernel_vfs_node *target, bool directory, bool exclusive);
     void (*release_unlinked)(struct kernel_vfs_node *node);

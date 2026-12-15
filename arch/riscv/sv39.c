@@ -1847,7 +1847,7 @@ enum riscv_sv39_status riscv_sv39_user_detach_range(
                 kernel_mm_retirement_add(batch,entry_address(middle[m]),1);
                 __atomic_store_n(&middle[m],0,__ATOMIC_RELEASE);
                 s->table_pages--;
-            }
+            } else continue; /* The retained leaf table proves its parent is live. */
         }
         if ((cursor->address>>30)!=r || cursor->address>=end) {
             cursor->middle_address=(uint64_t)r<<30;

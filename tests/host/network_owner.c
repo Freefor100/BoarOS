@@ -1497,7 +1497,7 @@ static void udp_loopback_payload(void)
         struct kernel_wait_node work_node={.callback=udp_loopback_worker_wake,.context=&wakes};
         struct kernel_wait_queue work;
         kernel_wait_queue_init(&work);work.head=work.tail=&work_node;
-        kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+        kernel_socket_network_hooks(&work,NULL,NULL,NULL);
         struct pbuf *payloads[2];
         struct kernel_socket_protocol_scope scope;
         kernel_socket_protocol_enter(&scope);
@@ -1599,7 +1599,7 @@ static void udp_loopback_payload(void)
         (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
         CHECK(!receiver->retired_head);
         kernel_socket_destroy(sender);kernel_socket_destroy(receiver);
-        kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+        kernel_socket_network_hooks(NULL,NULL,NULL,NULL);
         CHECK(STATS_GET(mem.used)==memory && !heap_live);
     }
 }
@@ -1617,7 +1617,7 @@ static void udp_receive_queue(void)
     unsigned assists=0;
     struct kernel_wait_queue work;
     kernel_wait_queue_init(&work);
-    kernel_socket_network_hooks(NULL,&work,NULL,udp_receive_assist,&assists);
+    kernel_socket_network_hooks(&work,NULL,udp_receive_assist,&assists);
     struct kernel_socket *socket=NULL;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&socket));
     int size;
@@ -1689,7 +1689,7 @@ static void udp_receive_queue(void)
         CHECK(device.loaned==1U-i && assists==2U+i);
     }
     kernel_socket_destroy(socket);
-    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL);
     CHECK(!heap_live && !STATS_GET(mem.used));
 }
 
@@ -1979,7 +1979,7 @@ static void tcp_receive_before_wait_contract(void)
     connected_pair(&listener, &client, &server);
     struct kernel_wait_queue queue;
     kernel_wait_queue_init(&queue);
-    kernel_socket_network_hooks(NULL, &queue, NULL, inline_receive_credit, client);
+    kernel_socket_network_hooks(&queue, NULL, inline_receive_credit, client);
     inline_receive_target = 2;
     inline_receive_count = KERNEL_NETWORK_RECEIVE_BATCH;
     client->tx_budget = 0;
@@ -2003,7 +2003,7 @@ static void tcp_receive_before_wait_contract(void)
     tcp_abandon(client->tcp, 0);
     tcp_abandon(server->tcp, 0);
     kernel_socket_protocol_leave(&scope);
-    kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
+    kernel_socket_network_hooks(NULL, NULL, NULL, NULL);
     kernel_socket_destroy(client);
     kernel_socket_destroy(server);
     kernel_socket_destroy(listener);
@@ -2209,7 +2209,7 @@ static void tcp_physical_submit_contract(void)
 {
     kernel_socket_network_initialize();
     kernel_wait_queue_init(&model_work_queue);
-    kernel_socket_network_hooks(NULL, &model_work_queue, NULL, NULL, NULL);
+    kernel_socket_network_hooks(&model_work_queue, NULL, NULL, NULL);
     struct socket_tcp_owner *owner = tcp_lookup_test_start();
     struct virtio_net_device device = {0};
     struct kernel_network network = {.device = &device};
@@ -2398,7 +2398,7 @@ static void tcp_physical_submit_contract(void)
     }
     kernel_socket_destroy(socket);
     netif_remove(&network.interface);
-    kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
+    kernel_socket_network_hooks(NULL, NULL, NULL, NULL);
     CHECK(kernel_wait_queue_close(&model_work_queue) == KERNEL_SCHEDULER_STATUS_OK);
     CHECK(kernel_wait_queue_destroy(&model_work_queue) == KERNEL_SCHEDULER_STATUS_OK);
     CHECK(!heap_live && !owner->context.active);
@@ -2446,7 +2446,7 @@ static void tcp_shard_local_send(void)
     connected_pair(&listener,&client,&server);
     struct socket_tcp_owner *owner=tcp_lookup_test_start();
     kernel_wait_queue_init(&model_work_queue);
-    kernel_socket_network_hooks(NULL,&model_work_queue,NULL,NULL,NULL);
+    kernel_socket_network_hooks(&model_work_queue,NULL,NULL,NULL);
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
     CHECK(tcp_promote(server,&scope) && tcp_promote(client,&scope));
@@ -2509,7 +2509,7 @@ static void tcp_shard_local_send(void)
     kernel_socket_destroy(listener);
     for (unsigned i=0;i<8 && loopback_pending;i++)
         (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
-    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL);
     CHECK(!kernel_wait_queue_close(&model_work_queue) && !kernel_wait_queue_destroy(&model_work_queue));
     CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
     tcp_owner_count=0;
@@ -3905,7 +3905,7 @@ static void loopback_work(void)
         loopback_prepare(&observation);
         struct kernel_wait_node work_node={.callback=loopback_wake,.context=&observation};
         kernel_wait_queue_init(&model_work_queue);model_work_queue.head=model_work_queue.tail=&work_node;
-        kernel_socket_network_hooks(NULL, &model_work_queue, NULL, NULL, &observation);
+        kernel_socket_network_hooks(&model_work_queue, NULL, NULL, &observation);
         struct kernel_socket_service_result service = kernel_socket_service_pending(
             (struct kernel_socket_service_budget){0, 8, 0});
         CHECK(!service.runnable && !work_pending_snapshot());
@@ -3995,7 +3995,7 @@ static void loopback_work(void)
         kernel_socket_destroy(socket);
 
         udp_remove(observation.sender); udp_remove(receiver);
-        kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
+        kernel_socket_network_hooks(NULL, NULL, NULL, NULL);
         CHECK(clock_ns == frozen && lwip_stats.mem.used == initial_memory);
         CHECK(lwip_stats.memp[MEMP_UDP_PCB]->used == initial_udp);
         printf("PASS IPv%u loopback work publication, late enqueue and OOM rollback with frozen clock\n", ipv6 ? 6 : 4);
@@ -4316,7 +4316,7 @@ static void serial_loopback_receive_credit(void)
 {
     kernel_socket_network_initialize();
     kernel_wait_queue_init(&model_work_queue);
-    kernel_socket_network_hooks(NULL,&model_work_queue,NULL,NULL,NULL);
+    kernel_socket_network_hooks(&model_work_queue,NULL,NULL,NULL);
     struct kernel_socket *socket=NULL;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&socket));
     socket->connected=1;
@@ -4424,7 +4424,7 @@ static void serial_tcp_receive_credit(void)
     kernel_wait_queue_init(&model_work_queue);
     struct kernel_socket_read_request request={0};
     struct serial_receive_input input={.request=&request};
-    kernel_socket_network_hooks(NULL,&model_work_queue,NULL,serial_receive_inline,&input);
+    kernel_socket_network_hooks(&model_work_queue,NULL,serial_receive_inline,&input);
     struct kernel_socket *socket=NULL;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&socket));
     socket->connected=1;
@@ -4577,7 +4577,7 @@ static void pool_release_owner(void)
     kernel_wait_queue_init(&work);
     kernel_wait_node_init_callback(&observer,tcp_quota_wakeup,&wakes);
     kernel_wait_queue_add(&work,&observer);
-    kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+    kernel_socket_network_hooks(&work,NULL,NULL,NULL);
     kernel_socket_protocol_enter(&scope);
     socket_pool_wait(sender);
     generation=pool_generation;
@@ -4599,7 +4599,7 @@ static void pool_release_owner(void)
     CHECK(wakes==1);
     CHECK(kernel_socket_service_pending((struct kernel_socket_service_budget){1, 0, 0}).sockets==1);
     CHECK(!kernel_wait_node_remove_sync(&observer));
-    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL);
     kernel_socket_destroy(sender);
     kernel_socket_destroy(receiver);
     kernel_socket_destroy(listener);
@@ -5121,7 +5121,7 @@ static void queued_completion_before_output(void)
     struct completed_output_write write={client,model_socket_file_create(client)};
     struct kernel_wait_node work_node={.callback=remote_work_ready,.context=&remote_work};
     kernel_wait_queue_init(&model_work_queue);model_work_queue.head=model_work_queue.tail=&work_node;
-    kernel_socket_network_hooks(NULL,&model_work_queue,NULL, NULL,&remote_work);
+    kernel_socket_network_hooks(&model_work_queue,NULL, NULL,&remote_work);
     remote_socket=client;
     struct kernel_socket_protocol_scope held;kernel_socket_protocol_enter(&held);
     pthread_t writer,service,closer;
@@ -5163,7 +5163,7 @@ static void queued_completion_before_output(void)
     CHECK(server->rx_bytes==3);
     char bytes[3];
     CHECK(pbuf_copy_partial(server->packets_head->payload,bytes,3,0)==3 && !memcmp(bytes,"out",3));
-    kernel_socket_network_hooks(NULL,NULL,NULL, NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL, NULL,NULL);
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     if(server->tcp)tcp_abort(server->tcp);
     kernel_socket_protocol_leave(&scope);
@@ -5204,7 +5204,7 @@ static void *remote_writer(void *argument)
 }
 static void *remote_stopper(void *unused)
 {
-    (void)unused;kernel_socket_network_hooks(NULL,NULL,NULL, NULL,NULL);
+    (void)unused;kernel_socket_network_hooks(NULL,NULL, NULL,NULL);
     CHECK(!pthread_mutex_lock(&remote_gate));stop_done=1;
     CHECK(!pthread_cond_broadcast(&remote_changed) && !pthread_mutex_unlock(&remote_gate));return NULL;
 }
@@ -5270,7 +5270,7 @@ static void udp_caller_submit(void)
     struct kernel_wait_node work_node = {.callback = remote_work_ready, .context = &remote_work};
     kernel_wait_queue_init(&model_work_queue);
     model_work_queue.head = model_work_queue.tail = &work_node;
-    kernel_socket_network_hooks(NULL, &model_work_queue, NULL, NULL, &remote_work);
+    kernel_socket_network_hooks(&model_work_queue, NULL, NULL, &remote_work);
 
     struct udp_submit_call call = {.pin = pin, .byte = 'a'};
     pthread_t first, second;
@@ -5417,7 +5417,7 @@ static void udp_caller_submit(void)
     CHECK(receiver->rx_bytes==6 && wakes==3 && !receiver->packets_tail->payload &&
         receiver->packets_tail->length==1 && receiver->packets_tail->data[0]==byte);
     CHECK(kernel_wait_node_remove_sync(&readable)==KERNEL_SCHEDULER_STATUS_OK);
-    kernel_socket_network_hooks(NULL, NULL, NULL, NULL, NULL);
+    kernel_socket_network_hooks(NULL, NULL, NULL, NULL);
     CHECK(kernel_open_file_release(&pin) == KERNEL_OPEN_FILE_STATUS_OK && !pin);
     kernel_socket_destroy(receiver);
     kernel_socket_protocol_enter(&scope);
@@ -5445,7 +5445,7 @@ static void remote_protocol_request(unsigned mode)
     for(unsigned i=0;i<8;i++)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
     struct kernel_wait_node work_node={.callback=remote_work_ready,.context=&remote_work};
     kernel_wait_queue_init(&model_work_queue);model_work_queue.head=model_work_queue.tail=&work_node;
-    kernel_socket_network_hooks(NULL,&model_work_queue,NULL, NULL,&remote_work);
+    kernel_socket_network_hooks(&model_work_queue,NULL, NULL,&remote_work);
     remote_socket=client;
     struct kernel_open_file_description *quota_pin=(void *)client;
     struct kernel_socket_write_request quota={0};
@@ -5554,7 +5554,7 @@ static void remote_protocol_request(unsigned mode)
     if(client->tcp)tcp_abort(client->tcp);
     if(server->tcp)tcp_abort(server->tcp);
     kernel_socket_protocol_leave(&scope);
-    kernel_socket_network_hooks(NULL,NULL,NULL, NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL, NULL,NULL);
     kernel_socket_destroy(client);kernel_socket_destroy(server);if(listener)kernel_socket_destroy(listener);
     for(unsigned i=0;i<8;i++)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
     if(mode==9)
@@ -5580,7 +5580,7 @@ static void notification_stop_lifetime(void)
     kernel_socket_network_initialize();kernel_wait_queue_init(&notify_queue);notify_testing=1;
     struct kernel_wait_node node={.callback=held_work_notification,.context=&notify_queue};
     notify_queue.head=notify_queue.tail=&node;
-    kernel_socket_network_hooks(NULL,&notify_queue,NULL, NULL,NULL);
+    kernel_socket_network_hooks(&notify_queue,NULL, NULL,NULL);
     pthread_t producer,stopper;CHECK(!pthread_create(&producer,NULL,late_work_producer,NULL));
     CHECK(!pthread_mutex_lock(&remote_gate));
     while(!notify_entered)CHECK(!pthread_cond_wait(&remote_changed,&remote_gate));
@@ -5601,7 +5601,7 @@ static void stopped_wait_notification(void)
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM, 0,&socket));
     struct kernel_wait_node marker={0};stop_probe_queue=&socket->wait;
     socket->wait.head=socket->wait.tail=&marker;
-    kernel_socket_network_hooks(NULL,NULL,NULL, NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL, NULL,NULL);
     CHECK(stop_probe_notified && !socket->wait.borrows && kernel_socket_receive_ready(socket));
     CHECK(kernel_socket_poll(socket,NULL)&KERNEL_POLLERR);
     socket->wait.head=socket->wait.tail=NULL;stop_probe_queue=NULL;
@@ -8139,7 +8139,7 @@ static void parallel_udp_wire_read(void)
     kernel_wait_queue_init(&work);
     kernel_wait_node_init_callback(&wire_stop_waiter,tcp_quota_wakeup,&wire_stop_wakes);
     kernel_wait_queue_add(&work,&wire_stop_waiter);
-    kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+    kernel_socket_network_hooks(&work,NULL,NULL,NULL);
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&wire_endpoint));
     static struct virtio_net_device devices[2] = {{.loaned=1},{.loaned=1}};
     struct network_rx loans[2] = {
@@ -8169,7 +8169,7 @@ static void parallel_udp_wire_read(void)
     CHECK(!wire_read_pin && !udp_wire_reads_pending() && wire_stop_wakes == 1);
     CHECK(!devices[0].loaned && !devices[1].loaned);
 
-    kernel_socket_network_hooks(NULL,&work,NULL,NULL,NULL);
+    kernel_socket_network_hooks(&work,NULL,NULL,NULL);
     kernel_socket_protocol_enter(&scope);
     devices[0].loaned = 1;
     struct pbuf *payload = pbuf_alloced_custom(PBUF_RAW,sizeof(body[0]),PBUF_REF,
@@ -8229,7 +8229,7 @@ static void parallel_udp_wire_read(void)
         model_flag_reads == 6);
     remote_task = NULL;
     CHECK(!kernel_wait_node_remove_sync(&wire_stop_waiter));
-    kernel_socket_network_hooks(NULL,NULL,NULL,NULL,NULL);
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL);
     CHECK(!kernel_open_file_release(&file));
     CHECK(!heap_live);
     puts("PASS wire UDP: independent reads, truncation, copy fault, cancellation, and final loan notification");

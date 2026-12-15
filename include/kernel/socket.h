@@ -369,7 +369,6 @@ int kernel_socket_stream_ready_snapshot(struct kernel_socket *, uint32_t mask, u
 int kernel_socket_poll_prepare(struct kernel_socket *, uint32_t mask,
     uint64_t deadline, struct kernel_wait_token *);
 struct kernel_wait_queue *kernel_socket_wait_queue(struct kernel_socket *socket);
-void kernel_socket_expire_timers(void);
 int kernel_socket_loopback_flags(const char name[16], uint16_t *flags);
 int kernel_socket_set_loopback_flags(const char name[16], uint16_t flags);
 struct kernel_socket_ipv6_address {
@@ -439,7 +438,7 @@ int kernel_socket_work_pending(void);
 void kernel_socket_network_capacity(void);
 void kernel_socket_network_blocked(void);
 void kernel_socket_network_failed(uint32_t address);
-void kernel_socket_network_hooks(void (*timer_wake)(void *), struct kernel_wait_queue *work_queue,
+void kernel_socket_network_hooks(struct kernel_wait_queue *work_queue,
     int (*udp_capacity)(void *), unsigned (*receive_inline)(void *), void *context);
 
 #endif

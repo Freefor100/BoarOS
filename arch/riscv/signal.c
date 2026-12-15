@@ -55,40 +55,11 @@ _Static_assert(sizeof(struct riscv_linux_ucontext) == 960U,
 _Static_assert(RISCV_SIGNAL_INFO_SIZE + sizeof(struct riscv_linux_ucontext) ==
                    RISCV_SIGNAL_FRAME_SIZE, "Linux RISC-V rt signal frame size");
 
-static const uint32_t signal_gpr_offsets[32] = {
-    RISCV_TRAP_FRAME_SEPC,
-    RISCV_TRAP_FRAME_RA,
-    RISCV_TRAP_FRAME_SP,
-    RISCV_TRAP_FRAME_GP,
-    RISCV_TRAP_FRAME_TP,
-    RISCV_TRAP_FRAME_T0,
-    RISCV_TRAP_FRAME_T1,
-    RISCV_TRAP_FRAME_T2,
-    RISCV_TRAP_FRAME_S0,
-    RISCV_TRAP_FRAME_S1,
-    RISCV_TRAP_FRAME_A0,
-    RISCV_TRAP_FRAME_A1,
-    RISCV_TRAP_FRAME_A2,
-    RISCV_TRAP_FRAME_A3,
-    RISCV_TRAP_FRAME_A4,
-    RISCV_TRAP_FRAME_A5,
-    RISCV_TRAP_FRAME_A6,
-    RISCV_TRAP_FRAME_A7,
-    RISCV_TRAP_FRAME_S2,
-    RISCV_TRAP_FRAME_S3,
-    RISCV_TRAP_FRAME_S4,
-    RISCV_TRAP_FRAME_S5,
-    RISCV_TRAP_FRAME_S6,
-    RISCV_TRAP_FRAME_S7,
-    RISCV_TRAP_FRAME_S8,
-    RISCV_TRAP_FRAME_S9,
-    RISCV_TRAP_FRAME_S10,
-    RISCV_TRAP_FRAME_S11,
-    RISCV_TRAP_FRAME_T3,
-    RISCV_TRAP_FRAME_T4,
-    RISCV_TRAP_FRAME_T5,
-    RISCV_TRAP_FRAME_T6,
-};
+/* x1 through x31 occupy the same contiguous span in both layouts.
+ * The user context starts with the PC and never includes sstatus. */
+_Static_assert(offsetof(struct riscv_trap_frame, ra) == 0 &&
+               offsetof(struct riscv_trap_frame, sstatus) == 31 * sizeof(uint64_t),
+               "RISC-V signal register span");
 
 static _Noreturn void riscv_signal_bad_frame(void)
 {
@@ -134,12 +105,11 @@ static void riscv_signal_build_frame(
     struct kernel_task *task, struct kernel_mm *mm, struct riscv_trap_frame *frame,
     const struct kernel_signal_delivery *delivery)
 {
-    /* Reuse storage for the prefix and mcontext to bound the task stack.
-     * No extra allocation or temporary full-frame copy is needed. */
-    union {
+    struct {
         uint8_t prefix[RISCV_SIGNAL_MCONTEXT_OFFSET];
         struct riscv_linux_mcontext context;
     } data;
+    _Static_assert(sizeof(data) == RISCV_SIGNAL_FRAME_SIZE, "RISC-V fixed signal frame");
     struct riscv_fpu_state *fpu = riscv_process_fpu_borrow_current();
     uint64_t user_sp;
     struct kernel_signal_stack saved_stack;
@@ -157,22 +127,16 @@ static void riscv_signal_build_frame(
     user_sp = (top - frame_size) & ~UINT64_C(15);
     if (!kernel_signal_stack_frame_valid(&saved_stack, frame->sp, delivery->flags,
                                           user_sp, top)) riscv_signal_bad_frame();
-    memset(&data, 0, sizeof(data));
+    memset(data.prefix + RISCV_SIGNAL_INFO_SIZE, 0, RISCV_SIGNAL_CONTEXT_OFFSET);
     kernel_signal_encode_info(data.prefix, &delivery->info);
     memcpy(data.prefix + RISCV_SIGNAL_INFO_SIZE + 16U,
            &saved_stack, sizeof(saved_stack));
     memcpy(data.prefix + RISCV_SIGNAL_INFO_SIZE + 40U,
            &delivery->restore_mask, sizeof(delivery->restore_mask));
-    if (kernel_copy_to_user(mm, user_sp, data.prefix, sizeof(data.prefix),
-                             &copied) != KERNEL_UACCESS_STATUS_OK ||
-        copied != sizeof(data.prefix)) {
-        riscv_signal_bad_frame();
-    }
-    memset(&data, 0, sizeof(data));
-    for (uint32_t index = 0U; index < 32U; index++) {
-        memcpy(&data.context.gregs[index],
-               (const uint8_t *)frame + signal_gpr_offsets[index], 8U);
-    }
+    data.context.gregs[0] = frame->sepc;
+    memcpy(&data.context.gregs[1], frame, offsetof(struct riscv_trap_frame, sstatus));
+    memset((uint8_t *)&data.context.fp + sizeof(fpu->regs), 0,
+           sizeof(data.context.fp) - sizeof(fpu->regs));
     riscv_fpu_state_save(fpu);
     memcpy(data.context.fp.registers, fpu->regs, sizeof(fpu->regs));
     if(vector_bytes) {
@@ -182,9 +146,8 @@ static void riscv_signal_build_frame(
     }
     fcsr = (uint32_t)fpu->fcsr;
     memcpy(data.context.fp.registers + 256U, &fcsr, sizeof(fcsr));
-    if (kernel_copy_to_user(mm, user_sp + RISCV_SIGNAL_MCONTEXT_OFFSET,
-                             &data.context, sizeof(data.context), &copied) !=
-            KERNEL_UACCESS_STATUS_OK || copied != sizeof(data.context)) {
+    if (kernel_copy_to_user(mm, user_sp, &data, sizeof(data), &copied) !=
+            KERNEL_UACCESS_STATUS_OK || copied != sizeof(data)) {
         riscv_signal_bad_frame();
     }
     if(vector_bytes) {
@@ -286,10 +249,8 @@ void riscv_signal_restore_current(struct riscv_trap_frame *frame)
     /* Linux ignores readable but invalid restoration settings. Evaluate
      * EPERM using the restored user SP, not the temporary handler SP. */
     (void)kernel_signal_stack_update(task, &saved.stack, 0, context.gregs[2]);
-    for (uint32_t index = 0U; index < 32U; index++) {
-        memcpy((uint8_t *)frame + signal_gpr_offsets[index],
-               &context.gregs[index], 8U);
-    }
+    frame->sepc = context.gregs[0];
+    memcpy(frame, &context.gregs[1], offsetof(struct riscv_trap_frame, sstatus));
     memcpy(fpu->regs, context.fp.registers, sizeof(fpu->regs));
     memcpy(&fcsr, context.fp.registers + 256U, sizeof(fcsr));
     fpu->fcsr = fcsr;

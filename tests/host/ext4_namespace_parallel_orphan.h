@@ -56,16 +56,41 @@ static void orphan_closed_case(struct lwext4_mount_adapter *adapter,
     assert(!kernel_vfs_path_release(&path));
     assert(!ext4_orphan_contains(adapter->device.fs, inode, &present) && !present);
 
+    size_t written;
+    uint64_t held = adapter->device.fs->delayed_blocks;
+    for (unsigned i = 0; i < sizeof(faults) / sizeof(*faults); ++i) {
+        assert(!kernel_vfs_create_at(root, root, "dirty-victim", 0600, &file, 0));
+        assert(!kernel_vfs_file_acquire_write(&file));
+        assert(!kernel_vfs_pwrite(&file, 0, "dirty", 5, &written) && written == 5);
+        struct kernel_vfs_node *node = kernel_vfs_file_node(&file);
+        assert(!kernel_vfs_close(&file) && node->open_files == 1 && node->references > 1);
+        assert(adapter->device.fs->delayed_blocks > held);
+        orphan_adds = direct_frees = 0; observe_unlink = 1; fail_direct_free = faults[i];
+        assert(!kernel_vfs_unlink_at(root, root, "dirty-victim", 0));
+        observe_unlink = fail_direct_free = 0;
+        assert(direct_frees == 1 && orphan_adds == !!faults[i]);
+        assert(adapter->device.fs->delayed_blocks == held);
+    }
+
     assert(!kernel_vfs_create_at(root, root, "dirty-victim", 0600, &file, 0));
     assert(!kernel_vfs_file_acquire_write(&file));
-    size_t written;
-    assert(!kernel_vfs_pwrite(&file, 0, "dirty", 5, &written) && written == 5);
-    struct kernel_vfs_node *node = kernel_vfs_file_node(&file);
-    assert(!kernel_vfs_close(&file) && node->open_files == 1 && node->references > 1);
+    assert(!kernel_vfs_pwrite(&file, 0, "alive", 5, &written) && written == 5);
+    assert(!kernel_vfs_close(&file));
+    assert(!kernel_vfs_path_lookup(root, "dirty-victim", 12, &path));
+    assert(!kernel_vfs_link_at(path, root, root, "dirty-link"));
+    assert(!kernel_vfs_path_release(&path));
     orphan_adds = direct_frees = 0; observe_unlink = 1;
     assert(!kernel_vfs_unlink_at(root, root, "dirty-victim", 0));
     observe_unlink = 0;
-    assert(!direct_frees && orphan_adds == 1);
+    assert(!direct_frees && !orphan_adds);
+    assert(!kernel_vfs_path_lookup(root, "dirty-link", 10, &path));
+    assert(!kernel_vfs_path_open(path, &file) && !kernel_vfs_path_release(&path));
+    assert(!kernel_vfs_unlink_at(root, root, "dirty-link", 0));
+    char data[5];
+    assert(!kernel_vfs_pread(&file, 0, data, sizeof(data), &written, NULL));
+    assert(written == 5 && !memcmp(data, "alive", 5));
+    assert(!kernel_vfs_close(&file));
+    assert(adapter->device.fs->delayed_blocks == held);
     puts("PASS closed unlink/rmdir: one operation, injected rollback, held path and cached data");
 }
 

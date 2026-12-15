@@ -7465,10 +7465,9 @@ static int path_is_mountpoint(const struct kernel_vfs_path *path)
 static int rename_parent(struct kernel_vfs_path *, struct kernel_vfs_path *,
     const char *, struct kernel_vfs_path **, char [256], int *, int *, struct vfs_path_walk *, bool);
 
-/* Both the visible name and the inode writer remain qualified through removal.
- * Any other path, cache entry, or live open description must own a reference.
- * Inotify marks use the inode number directly and take the ordinary path. */
-static bool unlink_exclusive(struct kernel_vfs_path *path, struct kernel_vfs_node *node)
+/* Parent and inode writers stabilize the name and its embedded open file.
+ * The backend must still account for internal inode owners. */
+static bool unlink_exclusive_name(struct kernel_vfs_path *path, struct kernel_vfs_node *node)
 {
     if (!kernel_lock_held(&node->io_lock, 1) ||
         __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE) != 1 ||
@@ -7479,7 +7478,7 @@ static bool unlink_exclusive(struct kernel_vfs_path *path, struct kernel_vfs_nod
     KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
     return __atomic_load_n(&path->references, __ATOMIC_ACQUIRE) == 1 &&
         __atomic_load_n(&entry->references, __ATOMIC_ACQUIRE) == 1U + entry->cached &&
-        __atomic_load_n(&node->references, __ATOMIC_ACQUIRE) == 1 && !entry->mountpoints;
+        !entry->mountpoints;
 }
 
 int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
@@ -7555,7 +7554,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
             uint64_t directory_inode = kernel_vfs_path_inode(parent);
             if (ops->remove_resolved)
                 result = ops->remove_resolved(parent->file.mount, directory_inode, name,
-                    node, directory, unlink_exclusive(path, node));
+                    node, directory, unlink_exclusive_name(path, node));
             else result = directory ? vfs_rmdir_raw(parent->file.mount, directory_inode, name)
                                     : vfs_unlink_raw(parent->file.mount, directory_inode, name);
         }

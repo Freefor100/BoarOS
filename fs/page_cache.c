@@ -5659,6 +5659,44 @@ static int prepare_space_request(struct kernel_page_cache *cache,struct prepare_
     } else execute(request);
     return request->error;
 }
+int kernel_page_cache_try_map_overwrite(struct kernel_vfs_node *node, uint64_t offset,
+    struct kernel_page_cache_alias *alias, uint64_t *physical)
+{
+    struct kernel_vfs_instance *instance = node->instance;
+    struct kernel_page_cache *cache = instance->page_cache;
+    const struct kernel_vfs_backend *ops = instance->ops;
+    size_t length = node->size - offset;
+    if (length > BOAROS_PAGE_SIZE) length = BOAROS_PAGE_SIZE;
+    if (!ops->overwrite_mapped || instance->read_only ||
+        (kernel_vfs_node_attributes(node) & KERNEL_VFS_INODE_IMMUTABLE) ||
+        ops->error(instance) || !ops->overwrite_mapped(node, offset, length)) return 0;
+
+    /* A snapshot that closed writers first must finish before this fault.
+     * Any later snapshot sees the alias and must take the MM writer to
+     * rearm it. The fault holds that writer through writable PTE publication. */
+    {
+        CACHE_SCOPE(guard, cache);
+        {
+            CACHE_INDEX_SCOPE(index, node);
+#if BOAROS_MAX_CPUS > 1
+            if (node->cache_index_closed) return 0;
+#endif
+            struct kernel_page_cache_entry *entry = index_find(node, offset >> BOAROS_PAGE_SHIFT);
+            if (!entry || entry_load_status(entry) != KERNEL_PAGE_CACHE_STATUS_OK ||
+                (__atomic_load_n(&entry->writes, __ATOMIC_ACQUIRE) & (CACHE_WRITES_CLOSED | CACHE_ENTRY_CLOSED)))
+                return 0;
+            if (physical_page_acquire(cache->allocator, entry->physical_address)) __builtin_trap();
+            *physical = entry->physical_address;
+            note_read_hits(cache, 1);
+            link_alias(entry, alias);
+            dirty_mark_entry_indexed(entry, 0, length, true, true);
+        }
+        if (cache->record->force_writeback) dirty_notify_forced(cache->record);
+    }
+    kernel_page_cache_notify_dirty_node(cache, node);
+    return 1;
+}
+
 int kernel_page_cache_prepare_mapping_write(struct kernel_page_cache *cache,struct kernel_vfs_node *node,
     uint64_t index,struct kernel_page_cache_reservation *reservation)
 {
@@ -9022,6 +9060,25 @@ void kernel_page_cache_resize_finish(struct kernel_page_cache_resize *token,uint
 
 
 
+
+/* The inode writer excludes new writes and writeback capture. Count only
+ * idle dirty entries, which cannot be evicted before the unlink decision.
+ * A later background selection rechecks retirement under the inode lock. */
+unsigned kernel_page_cache_unlink_pins(struct kernel_vfs_node *node)
+{
+    struct kernel_page_cache *cache = node->instance->page_cache;
+    CACHE_SCOPE(guard,cache);
+    CACHE_INDEX_SCOPE(index,node);
+    unsigned count = 0;
+    struct kernel_page_cache_entry *entry;
+    RB_FOREACH(entry,kernel_page_cache_tree,&node->cache_pages) {
+        if (count == BOAROS_PAGE_CACHE_WRITEBACK_PAGES || !entry->dirty_indexed ||
+            entry->writeback || entry_users(entry) || entry->aliases || entry_loading(entry) ||
+            __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)) return 0;
+        count++;
+    }
+    return count;
+}
 
 void kernel_page_cache_truncate(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t size)

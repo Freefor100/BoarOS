@@ -2031,11 +2031,38 @@ static int64_t signal_target_identities(struct kernel_task *caller, int64_t pid,
 {
     int64_t count = 0;int denied=0;
     if (pid > 0) {
-        SCHEDULER_TASK_BORROW(target,0);
-        { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-          target=signal_lookup_locked(caller,(kernel_pid_t)pid); }
-        return target && target->accounted ?
-            signal_target_group(caller,target, sig, sender, deliver) : 0;
+        SCHEDULER_TASK_BORROW(borrow,0);
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        struct kernel_task *target=process_find_identity_in((kernel_pid_t)pid,
+            KERNEL_PID_TID,process_pid_active(caller));
+        if (!target || !target->accounted || target->retirement) return 0;
+        /* A sole member sending itself a standard signal already owns both
+         * lifetimes. Only publish here if the existing queue can represent
+         * the sender without allocating or dropping the wait domain. */
+        if (deliver && sender && sig && sig<32 && !kernel_signal_controls_group(sig) &&
+            target==caller && target->group_leader==target && target->group_members==1 &&
+            !target->proc_exiting && signal_dispatchable_locked(target)) {
+            int permission=signal_target_permission_locked(caller,target,sig);
+            if (permission<=0) return permission;
+            if ((target->group_pending & signal_mask(sig)) || signal_ignored_unblocked(target,sig,0))
+                return 1;
+            struct kernel_signal_wait_info info={.signal=sig, .sender=(uint32_t)sender,
+                .uid=kernel_credentials_task_locked(caller)->uid};
+            if (!signal_pending_needs_record_locked(target,1,target,&info,0)) {
+                struct signal_pending_prepared prepared={0};
+                struct kernel_wait_cursor cursor={0};
+                int posted=signal_pending_post_locked(target,1,target,&info,0,&prepared);
+                if (!posted) notify_queued_locked(target,
+                    signal_wants_signal_locked(target,sig)?target:NULL,sig,1,&cursor);
+                kernel_raw_lock_release(&guard);
+                if (cursor.queue) kernel_wait_cursor_wake(&cursor,1);
+                return posted<0 ? posted : 1;
+            }
+        }
+        scheduler_task_get_locked(target);
+        borrow=target;
+        kernel_raw_lock_release(&guard);
+        return signal_target_group(caller,target,sig,sender,deliver);
     }
     if (pid == INT32_MIN) return 0;
     struct kernel_pid *group __attribute__((cleanup(kernel_task_identity_end)))=NULL;
