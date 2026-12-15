@@ -9,6 +9,21 @@
 #define LINUX_SYSCALL_WRITE 64U
 #define LINUX_SYSCALL_PREAD64 67U
 #define LINUX_SYSCALL_PWRITE64 68U
+#define LINUX_SYSCALL_CLOCK_GETTIME 113U
+#define LINUX_SYSCALL_CLOCK_GETRES 114U
+
+/* Both queries return a scalar status and only consume two arguments.
+ * Filtering and tracing must see the complete register snapshot. */
+static inline bool kernel_syscall_can_direct_clock(const struct kernel_task *task,
+    bool traced, uint64_t number)
+{
+    return number - LINUX_SYSCALL_CLOCK_GETTIME <= 1 && !traced &&
+        !__atomic_load_n(&task->seccomp_mode, __ATOMIC_RELAXED) && !kernel_bpf_trace_active();
+}
+
+enum kernel_syscall_status kernel_syscall_read_clock(struct kernel_task *caller,
+    uint64_t number, int32_t clock, uint64_t address, struct kernel_syscall_result *result);
+
 
 /* These four calls only consume the first three or four argument registers.
  * A filter or trace hook may need the complete request or replace it. */

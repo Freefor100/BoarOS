@@ -5,6 +5,7 @@
 #include <kernel/sync.h>
 #include <kernel/accounting.h>
 #include "private.h"
+#include <kernel/syscall_fast.h>
 
 #include <arch/timer.h>
 #include <arch/context.h>
@@ -118,39 +119,35 @@ static enum kernel_syscall_status syscall_return_time(
     int64_t seconds, int64_t sub_seconds,
     struct kernel_syscall_result *decoded)
 {
-    struct { int64_t seconds; int64_t sub_seconds; } value = {
-        seconds, sub_seconds,
-    };
     struct kernel_mm *mm;
-    size_t copied = 0U;
-    enum kernel_uaccess_status status;
-
-    if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK) {
+    if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
-    status = kernel_copy_to_user(mm, user_address, &value, sizeof(value),
-                                 &copied);
+    enum kernel_uaccess_status status = kernel_put_user_pair(mm, user_address, seconds, sub_seconds);
+    if (status != KERNEL_UACCESS_STATUS_OK && status != KERNEL_UACCESS_STATUS_FAULT)
+        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    if (status == KERNEL_UACCESS_STATUS_FAULT) {
-        decoded->value = -KERNEL_EFAULT;
-    } else if (status == KERNEL_UACCESS_STATUS_OK && copied == sizeof(value)) {
-        decoded->value = 0;
-    } else {
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
+    decoded->value = status ? -KERNEL_EFAULT : 0;
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-enum kernel_syscall_status syscall_handle_clock_gettime(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
+enum kernel_syscall_status kernel_syscall_read_clock(struct kernel_task *caller,
+    uint64_t number, int32_t clock, uint64_t address, struct kernel_syscall_result *decoded)
 {
     uint64_t nanoseconds;
-    int64_t seconds;
-    int64_t sub_nanoseconds;
-
-    int32_t clock = (int32_t)request->arguments[0];
+    int64_t seconds, sub_nanoseconds;
+    if (number == LINUX_SYSCALL_CLOCK_GETRES) {
+        int error = 0;
+        if (syscall_clock_id_valid((uint64_t)(int64_t)clock))
+            nanoseconds = syscall_clock_id_coarse(clock) ? kernel_time_coarse_resolution_ns() : 1;
+        else
+            error = kernel_task_cpu_clock(caller, clock, 1, &nanoseconds);
+        if (error || !address) {
+            decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+            decoded->value = error;
+            return KERNEL_SYSCALL_STATUS_OK;
+        }
+        return syscall_return_time(caller, address, 0, (int64_t)nanoseconds, decoded);
+    }
     switch (clock) {
     case LINUX_CLOCK_REALTIME: nanoseconds = kernel_time_realtime_ns(); break;
     case KERNEL_CLOCK_TAI: nanoseconds = kernel_time_tai_ns(); break;
@@ -173,36 +170,7 @@ enum kernel_syscall_status syscall_handle_clock_gettime(
         }
     }
     syscall_split_nanoseconds(nanoseconds, &seconds, &sub_nanoseconds);
-    return syscall_return_time(caller,
-                                request->arguments[1],
-                                seconds,
-                                sub_nanoseconds,
-                                decoded);
-}
-
-enum kernel_syscall_status syscall_handle_clock_getres(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
-{
-    int32_t clock = (int32_t)request->arguments[0];
-    uint64_t resolution;
-    if (syscall_clock_id_valid((uint64_t)(int64_t)clock))
-        resolution = syscall_clock_id_coarse(clock) ? kernel_time_coarse_resolution_ns() : 1;
-    else {
-        int error = kernel_task_cpu_clock(caller, clock, 1, &resolution);
-        if (error) {
-            decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-            decoded->value = error;
-            return KERNEL_SYSCALL_STATUS_OK;
-        }
-    }
-    if (request->arguments[1] == 0U) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = 0;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    return syscall_return_time(caller, request->arguments[1], 0, (int64_t)resolution, decoded);
+    return syscall_return_time(caller, address, seconds, sub_nanoseconds, decoded);
 }
 
 enum kernel_syscall_status syscall_handle_gettimeofday(

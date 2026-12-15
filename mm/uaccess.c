@@ -520,6 +520,31 @@ static __attribute__((noinline)) enum kernel_uaccess_status copy_to_user_pair(
     return access;
 }
 
+#if defined(__loongarch__)
+enum kernel_uaccess_status kernel_put_user_pair(struct kernel_mm *mm, uint64_t address,
+    uint64_t first, uint64_t second)
+{
+    size_t copied = 0;
+    if (!(address & 7U) && !user_range_check(address, 16) && local_user_mm(mm)) {
+        struct la_uaccess_result result;
+        {
+            COST_SCOPE(copy, UACCESS_COPY_TICKS);
+            result = la_put_user_pair((void *)(uintptr_t)address, first, second);
+            COST_ADD(UACCESS_COPY_BYTES, 16 - result.remaining);
+        }
+        if (!result.remaining) {
+            COST_ADD(COPY_TO_USER, 16);
+            return KERNEL_UACCESS_STATUS_OK;
+        }
+        uint64_t pair[] = {first, second};
+        return local_copy_slow(mm, address, pair, sizeof(pair), &copied, 1, result);
+    }
+    uint64_t pair[] = {first, second};
+    enum kernel_uaccess_status status = kernel_copy_to_user(mm, address, pair, sizeof(pair), &copied);
+    return !status && copied != sizeof(pair) ? KERNEL_UACCESS_STATUS_STATE : status;
+}
+#endif
+
 enum kernel_uaccess_status kernel_copy_to_user(
     struct kernel_mm *mm, uint64_t user_destination, const void *kernel_source,
     size_t size, size_t *bytes_copied)

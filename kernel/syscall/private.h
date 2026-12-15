@@ -387,16 +387,6 @@ enum kernel_syscall_status syscall_handle_signal_send(
     const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded);
 
-enum kernel_syscall_status syscall_handle_clock_gettime(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded);
-
-enum kernel_syscall_status syscall_handle_clock_getres(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded);
-
 enum kernel_syscall_status syscall_handle_gettimeofday(
     struct kernel_task *caller,
     const struct kernel_syscall_request *request,
