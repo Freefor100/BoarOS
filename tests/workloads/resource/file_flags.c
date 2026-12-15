@@ -98,6 +98,10 @@ static void relative_directory_argument(void)
     CHECK(fd>=0);
     struct stat st;
     CHECK(!syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,0) && S_ISREG(st.st_mode));
+    /* Linux consumes flags as an int, even when the syscall register is wider. */
+    unsigned long upper=0x1234UL<<32;
+    CHECK(!syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,upper) && S_ISREG(st.st_mode));
+    DENIED(syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,upper|AT_REMOVEDIR),EINVAL);
     CHECK(!syscall(SYS_symlinkat,"file",high,"relative-dir/link"));
     CHECK(!syscall(SYS_mknodat,cwd,"relative-dir/fifo",S_IFIFO|0600,0));
     CHECK(!syscall(SYS_renameat2,cwd,"relative-dir/file",high,"relative-dir/moved",0));

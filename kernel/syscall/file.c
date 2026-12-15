@@ -826,7 +826,7 @@ enum kernel_syscall_status syscall_handle_newfstatat(
                              (int32_t)request->arguments[0],
                              request->arguments[1],
                              request->arguments[2],
-                             request->arguments[3],
+                             (uint32_t)request->arguments[3],
                              &linux_result) != KERNEL_FILES_STATUS_OK) {
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
