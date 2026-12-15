@@ -57,8 +57,8 @@ enum kernel_files_status kernel_files_install_pair_reserved(
     struct kernel_open_file_description **);
 void kernel_files_install_reserved(struct kernel_files_fd_reservation *,
     uint32_t flags, struct kernel_open_file_description **);
-bool kernel_files_install_unreserved_next(struct kernel_files *files,
-    uint32_t flags, struct kernel_open_file_description **owner, uint32_t *fd_out);
+enum kernel_files_status kernel_files_install_ready(struct kernel_files *files,
+    uint32_t flags, struct kernel_open_file_description **owner, int64_t *result);
 struct kernel_open_file_description *kernel_files_take_cached_description(struct kernel_files *files);
 void kernel_files_return_cached_description(struct kernel_files *files,
     struct kernel_open_file_description *description);
@@ -92,6 +92,7 @@ struct kernel_files_record {
     uint32_t next_fd;
     struct kernel_raw_lock metadata_lock;
     uint8_t retired;
+    uint8_t cached_count;
     /* Under metadata_lock, a bit covers an installed description or a reservation. */
     uint64_t *occupied;
     uint64_t inline_occupied[KERNEL_FILES_BITMAP_WORDS(KERNEL_FILES_INLINE_BITMAP_CAPACITY)];

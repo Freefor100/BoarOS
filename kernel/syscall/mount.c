@@ -422,14 +422,10 @@ done:
 
 static int install_context_file(struct kernel_files *files,struct kernel_open_file_description **owner,int cloexec)
 {
-    KERNEL_FILES_RESERVATION_SCOPE(reservation);
-    uint32_t fd;int error;
-    if (kernel_files_install_unreserved_next(files,cloexec,owner,&fd)) return (int)fd;
-    if(kernel_files_find_free_fd(files,&fd,&error))__builtin_trap();
-    if(error){if(kernel_open_file_release(owner))__builtin_trap();return error;}
-    reservation=(struct kernel_files_fd_reservation){files,fd};
-    kernel_files_install_reserved(&reservation,cloexec,owner);
-    return (int)fd;
+    int64_t result;
+    if (kernel_files_install_ready(files, cloexec, owner, &result)) __builtin_trap();
+    if (*owner && kernel_open_file_release(owner)) __builtin_trap();
+    return (int)result;
 }
 struct fsconfig_input {char key[256],value[KERNEL_FS_PATH_MAX],options[KERNEL_MOUNT_OPTIONS_MAX];};
 static __attribute__((noinline)) int configure_context(struct kernel_task *caller,struct kernel_mm *mm,

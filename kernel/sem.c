@@ -201,6 +201,23 @@ int kernel_sem_init(struct kernel_heap *heap)
     return 0;
 }
 
+static struct sem_set *prepare_sem(struct kernel_sem_table *table, int32_t key,
+    int32_t flags, const struct kernel_credentials *cred, int32_t nsems)
+{
+    struct sem_set *candidate = sem_allocate(sizeof(*candidate) + (size_t)nsems * sizeof(candidate->members[0]));
+    if (!candidate) return NULL;
+    kernel_raw_lock_init(&candidate->lock, 30);
+    candidate->references = 1;
+    candidate->table=table;
+    candidate->slot_node.height = candidate->key_node.height = 1;
+    candidate->nsems = (uint32_t)nsems;
+    candidate->ctime = sem_now();
+    candidate->permission = (struct kernel_ipc64_perm){ .key = key,
+        .uid = cred->euid, .cuid = cred->euid, .gid = cred->egid, .cgid = cred->egid,
+        .mode = (uint32_t)flags & 0777 };
+    return candidate;
+}
+
 int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int32_t flags)
 {
     (void)task;
@@ -210,7 +227,10 @@ int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int
         key==KERNEL_IPC_PRIVATE || (flags&KERNEL_IPC_CREAT));
     if(!table)return key!=KERNEL_IPC_PRIVATE && !(flags&KERNEL_IPC_CREAT)?-KERNEL_ENOENT:-KERNEL_ENOMEM;
     const struct kernel_credentials *cred = kernel_credentials_current();
-    struct sem_set *candidate = 0;
+    /* IPC_PRIVATE never matches an existing key. Keep the quota check
+     * ahead of the allocation error, including at namespace capacity. */
+    struct sem_set *candidate = key == KERNEL_IPC_PRIVATE && nsems
+        ? prepare_sem(table, key, flags, cred, nsems) : NULL;
     int64_t result;
     for (;;) {
         struct sem_set *found = 0;
@@ -223,7 +243,7 @@ int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int
             else if (!nsems) result = -KERNEL_EINVAL;
             else if (table->sets == KERNEL_SEMMNI ||
                      (uint32_t)nsems > KERNEL_SEMMNS - table->members) result = -KERNEL_ENOSPC;
-            else if (!candidate) result = INT64_MIN;
+            else if (!candidate) result = key == KERNEL_IPC_PRIVATE ? -KERNEL_ENOMEM : INT64_MIN;
             else {
                 uint32_t slot = ipc_slot_reserve(table->slot_bitmap, &table->next_slot);
                 candidate->slot_node.key = slot;
@@ -256,17 +276,8 @@ int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int
             set_put(found);
         }
         if (found || result != INT64_MIN) break;
-        candidate = sem_allocate(sizeof(*candidate) + (size_t)nsems * sizeof(candidate->members[0]));
+        candidate = prepare_sem(table, key, flags, cred, nsems);
         if (!candidate) { result = -KERNEL_ENOMEM; break; }
-        kernel_raw_lock_init(&candidate->lock, 30);
-        candidate->references = 1;
-        candidate->table=table;
-        candidate->slot_node.height = candidate->key_node.height = 1;
-        candidate->nsems = (uint32_t)nsems;
-        candidate->ctime = sem_now();
-        candidate->permission = (struct kernel_ipc64_perm){ .key = key,
-            .uid = cred->euid, .cuid = cred->euid, .gid = cred->egid, .cgid = cred->egid,
-            .mode = (uint32_t)flags & 0777 };
     }
     sem_free(candidate);
     return result;

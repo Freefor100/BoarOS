@@ -120,8 +120,9 @@ static void *worker(void *argument)
             if (!status) a->pointer = access_page(address);
             a->bytes = (size_t)BOAROS_PAGE_SIZE << a->order;
         } else {
-            unsigned shift = KERNEL_HEAP_MIN_CLASS_SHIFT + random_next(&random) % (KERNEL_HEAP_SIZE_CLASS_COUNT+2);
-            a->bytes = (size_t)1 << shift;
+            unsigned size = random_next(&random) % (KERNEL_HEAP_SIZE_CLASS_COUNT+2);
+            a->bytes = size == 0 ? 768 : size == 1 ? 1792 :
+                (size_t)1 << (KERNEL_HEAP_MIN_CLASS_SHIFT + size - 2);
             status = kind == 4 ? kernel_heap_allocate_zeroed(&heap, 1, a->bytes, &a->pointer)
                                : kernel_heap_allocate(&heap, a->bytes, &a->pointer);
             if (!status && kind == 4)

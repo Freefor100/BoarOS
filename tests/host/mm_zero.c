@@ -139,6 +139,32 @@ static void dense_private_fork(void)
     assert(!arch_mmu_user_space_destroy(&space) && !arch_mmu_user_space_destroy(&child));
     puts("MM dense fork respects private, skipped and shared span boundaries and empty-slot conflicts");
 }
+/* Last slot of a 16-entry window, a hole, and the last window of
+ * each table. With many tables the combined path must fall back intact. */
+static void sparse_fork(unsigned tables)
+{
+    struct arch_mmu_user_space parent={0},child={0};
+    struct kernel_raw_rwlock metadata;
+    kernel_raw_rwlock_init(&metadata,KERNEL_RAW_RANK_MM);
+    assert(!arch_mmu_user_space_init(&parent,&pages,&kernel));
+    const unsigned slots[]={15,16,510,511};
+    for (unsigned i=0;i<tables;i++) for (unsigned j=0;j<4;j++) {
+        uint64_t v=(i+1)*RISCV_SV39_PAGE_SIZE_2M+slots[j]*BOAROS_PAGE_SIZE;
+        assert(!arch_mmu_user_map_owned_page(&parent,v,allocate(),ARCH_MMU_READ|ARCH_MMU_WRITE));
+        if (j==1) assert(!arch_mmu_user_mark_cow_page(&parent,v));
+    }
+    int changed=0;
+    assert(!riscv_sv39_user_space_fork_locked(&child,&parent,NULL,NULL,NULL,NULL,&metadata,&changed));
+    assert(changed && parent.cow_pages==4*tables && child.cow_pages==parent.cow_pages);
+    for (unsigned i=0;i<tables;i++) for (unsigned j=0;j<4;j++) {
+        uint64_t v=(i+1)*RISCV_SV39_PAGE_SIZE_2M+slots[j]*BOAROS_PAGE_SIZE;
+        struct arch_mmu_mapping a,b;
+        assert(!arch_mmu_user_lookup(&parent,v,&a) && !arch_mmu_user_lookup(&child,v,&b));
+        assert(a.physical_address==b.physical_address && !((a.permissions|b.permissions)&ARCH_MMU_WRITE));
+    }
+    assert(!arch_mmu_user_space_destroy(&child) && !arch_mmu_user_space_destroy(&parent));
+}
+
 /* Adjacent tables share one physical owner to exercise duplicate references.
  * The last table already has a COW slot and must not be counted twice. */
 static void full_table_fork(void)
@@ -352,6 +378,8 @@ int main(void)
 
     dense_private_fork();
     full_table_fork();
+    sparse_fork(2);
+    sparse_fork(10);
     range_detach();
     assert(physical_page_available(&pages) == baseline);
     detach_parent_replacement();

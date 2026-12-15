@@ -1177,41 +1177,6 @@ enum kernel_open_file_status kernel_open_file_create_pipe(
     return KERNEL_OPEN_FILE_STATUS_OK;
 }
 
-enum kernel_open_file_status kernel_open_file_create_epoll(
-    struct kernel_heap *heap,
-    struct kernel_epoll *epoll,
-    uint32_t flags,
-    struct kernel_open_file_description **owner)
-{
-    struct kernel_open_file_description *file;
-    enum kernel_heap_status heap_status;
-
-    if (heap == 0 || epoll == 0 || owner == 0 || *owner != 0) {
-        return KERNEL_OPEN_FILE_STATUS_INVALID_ARGUMENT;
-    }
-    heap_status = kernel_heap_allocate_zeroed(heap,
-                                              1U,
-                                              sizeof(*file),
-                                              (void **)&file);
-    if (heap_status == KERNEL_HEAP_STATUS_EMPTY) {
-        return KERNEL_OPEN_FILE_STATUS_NO_MEMORY;
-    }
-    if (heap_status != KERNEL_HEAP_STATUS_OK) {
-        return KERNEL_OPEN_FILE_STATUS_STATE;
-    }
-    file->heap = heap;
-    file->references = 1U;
-    kernel_mutex_init(&file->offset_lock, 10, (uintptr_t)file);
-    file->kind = KERNEL_OPEN_FILE_KIND_EPOLL;
-    file->epoll = epoll;
-    file->open_flags = 2U | flags;
-    file->vfs_closed = 0U;
-    epoll->file = file;
-    file->credentials = kernel_credentials_get(kernel_credentials_current());
-    *owner = file;
-    return KERNEL_OPEN_FILE_STATUS_OK;
-}
-
 enum kernel_open_file_status kernel_open_file_create_socket(
     struct kernel_heap *heap, struct kernel_socket *socket,
     uint32_t flags, struct kernel_open_file_description **owner)

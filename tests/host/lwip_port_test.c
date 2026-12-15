@@ -778,6 +778,26 @@ int main(void)
     if (fin_result) return fin_result;
     tcp_before = lwip_stats.memp[MEMP_TCP_PCB]->used;
     listen_before = lwip_stats.memp[MEMP_TCP_PCB_LISTEN]->used;
+    /* Exhaust listener storage while a bound socket still owns a full
+     * control block. A failed conversion must be retryable on that socket. */
+    static void *listeners[BOAROS_LWIP_LISTEN_LIMIT];
+    unsigned slots = MEMP_STATS_GET(avail,MEMP_TCP_PCB_LISTEN) - listen_before;
+    if (slots < 32 || slots > BOAROS_LWIP_LISTEN_LIMIT) return 175;
+    for (unsigned i=0; i<slots; ++i) {
+        listeners[i]=memp_malloc(MEMP_TCP_PCB_LISTEN);
+        if (!listeners[i]) return 176;
+    }
+    struct tcp_pcb *bound=tcp_new();
+    if (!bound || tcp_bind(bound,&loopback,0)!=ERR_OK) return 177;
+    u16_t bound_port=bound->local_port;
+    if (tcp_listen_with_backlog_and_err(bound,1,&tcp_error) || tcp_error!=ERR_MEM ||
+        bound->local_port!=bound_port || tcp_get_state(bound)!=CLOSED) return 178;
+    memp_free(MEMP_TCP_PCB_LISTEN,listeners[--slots]);
+    struct tcp_pcb *retry=tcp_listen_with_backlog_and_err(bound,1,&tcp_error);
+    if (!retry || tcp_error || retry->local_port!=bound_port || tcp_close(retry)) return 179;
+    while (slots) memp_free(MEMP_TCP_PCB_LISTEN,listeners[--slots]);
+    if (MEMP_STATS_GET(used,MEMP_TCP_PCB_LISTEN)!=listen_before ||
+        MEMP_STATS_GET(used,MEMP_TCP_PCB)!=tcp_before) return 180;
     segment_before = lwip_stats.memp[MEMP_TCP_SEG]->used;
     tcp_listener = tcp_new();
     tcp_client = tcp_new();

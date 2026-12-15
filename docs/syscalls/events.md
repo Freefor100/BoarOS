@@ -96,7 +96,8 @@
   ```c
   int inotify_init1(int flags);
   ```
-- **支持范围与限制**：`flags` 支持 `0`、`IN_NONBLOCK(04000)` 与 `IN_CLOEXEC(02000000)`；每真实 UID 限制 `128` 组（`-EMFILE`），事件环形缓冲区 `64 KiB`（溢出入队 `IN_Q_OVERFLOW`）。
+- **创建实例**。传入 `0` 时，无事件可读的 `read()` 会等待。设置 `IN_NONBLOCK` 后，空队列上的读取返回 `EAGAIN`（当前无数据）。`IN_CLOEXEC` 使描述符在成功执行新程序时关闭。每个真实用户最多创建 128 个实例，达到上限时返回 `EMFILE`。
+- **事件存储**。首次成功添加监视项时，内核为实例分配 64 KiB 的环形缓冲区。若分配失败，`inotify_add_watch()` 返回 `ENOMEM`（内存不足），调用者可以用原描述符重试。移除最后一个监视项后仍可读出已入队的事件。队列溢出时，应用可以读到 `IN_Q_OVERFLOW` 事件。
 
 ## `inotify_add_watch`
 

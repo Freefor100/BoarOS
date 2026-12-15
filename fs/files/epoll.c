@@ -7,6 +7,7 @@
 
 #include <arch/context.h>
 #include <kernel/errno.h>
+#include <kernel/credentials.h>
 #include <kernel/cpu.h>
 #include <kernel/epoll.h>
 #include <kernel/task.h>
@@ -273,30 +274,10 @@ static void epoll_index_remove(struct kernel_epoll *epoll, struct kernel_epoll_i
     item->index_parent = 0;
     epoll_index_balance(epoll, parent);
 }
-int kernel_epoll_create(
-    struct kernel_heap *heap,
-    struct kernel_epoll **out_epoll)
+static void epoll_init(struct kernel_epoll *epoll, struct kernel_heap *heap)
 {
-    struct kernel_epoll *epoll;
-    enum kernel_heap_status status;
-
-    if (heap == 0 || out_epoll == 0) {
-        return -KERNEL_EINVAL;
-    }
-    status = kernel_heap_allocate_zeroed(heap,
-                                          1U,
-                                          sizeof(*epoll),
-                                          (void **)&epoll);
-    if (status != KERNEL_HEAP_STATUS_OK) {
-        return -KERNEL_ENOMEM;
-    }
     epoll->heap = heap;
     kernel_wait_queue_init(&epoll->wait_queue);
-    epoll->items_root = 0;
-    epoll->ready_head = 0;
-    epoll->ready_tail = 0;
-    *out_epoll = epoll;
-    return 0;
 }
 
 static void epoll_item_unlink_and_destroy(struct epoll_state_guard *irq,
@@ -367,7 +348,6 @@ enum kernel_files_status kernel_epoll_destroy(struct kernel_epoll *epoll)
     if (kernel_wait_queue_destroy(&epoll->wait_queue) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
 
     if (epoll->socket_spare) kernel_heap_release(epoll->heap, epoll->socket_spare);
-    kernel_heap_release(epoll->heap, epoll);
     return KERNEL_FILES_STATUS_OK;
 }
 
@@ -393,13 +373,12 @@ enum kernel_files_status kernel_files_epoll_create1(
     uint32_t flags,
     int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
-    struct kernel_epoll *epoll = 0;
-    struct kernel_open_file_description *ofd = 0;
-    uint32_t fd = 0U;
-    int err;
-    int find_result;
-
+    /* The last description release drains all registrations and wait
+     * cursors before returning this single allocation. */
+    struct epoll_file {
+        struct kernel_open_file_description file;
+        struct kernel_epoll poll;
+    } *storage = NULL;
     if (!kernel_files_is_live(files) || linux_result == 0) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     }
@@ -407,41 +386,24 @@ enum kernel_files_status kernel_files_epoll_create1(
         *linux_result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
     }
-    err = kernel_epoll_create(files->heap, &epoll);
-    if (err != 0) {
-        *linux_result = err;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    if (kernel_open_file_create_epoll(files->heap, epoll, flags, &ofd) !=
-        KERNEL_OPEN_FILE_STATUS_OK) {
-        (void)kernel_epoll_destroy(epoll);
+    if (kernel_heap_allocate_zeroed(files->heap, 1, sizeof(*storage), (void **)&storage)) {
         *linux_result = -KERNEL_ENOMEM;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (kernel_files_find_free_fd(files, &fd, &find_result) !=
-        KERNEL_FILES_STATUS_OK) {
-        (void)kernel_open_file_release(&ofd);
-        return KERNEL_FILES_STATUS_STATE;
-    }
-    if (find_result != 0) {
-        (void)kernel_open_file_release(&ofd);
-        *linux_result = (int64_t)find_result;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    struct kernel_files_fd_reservation reservation __attribute__((cleanup(kernel_files_cancel_reservation)))={files,fd};
-    if (kernel_files_install_new_owned_at(
-            files,
-            fd,
-            (flags & KERNEL_EPOLL_CLOEXEC) != 0U
-                ? KERNEL_FILES_FD_CLOEXEC
-                : 0U,
-            &ofd) != KERNEL_FILES_STATUS_OK) {
-        (void)kernel_open_file_release(&ofd);
-        return KERNEL_FILES_STATUS_STATE;
-    }
-    reservation.files=0;
-    *linux_result = (int64_t)fd;
-    return KERNEL_FILES_STATUS_OK;
+    struct kernel_open_file_description *ofd = &storage->file;
+    ofd->heap = files->heap;
+    ofd->references = 1;
+    ofd->kind = KERNEL_OPEN_FILE_KIND_EPOLL;
+    ofd->open_flags = 2U | flags;
+    ofd->credentials = kernel_credentials_get(kernel_credentials_current());
+    kernel_mutex_init(&ofd->offset_lock, 10, (uintptr_t)ofd);
+    epoll_init(&storage->poll, files->heap);
+    storage->poll.file = ofd;
+    ofd->epoll = &storage->poll;
+    uint32_t fd_flags = (flags & KERNEL_EPOLL_CLOEXEC) ? KERNEL_FILES_FD_CLOEXEC : 0;
+    enum kernel_files_status status = kernel_files_install_ready(files, fd_flags, &ofd, linux_result);
+    if (ofd) (void)kernel_open_file_release(&ofd);
+    return status;
 }
 
 static struct kernel_epoll_item *epoll_find_item(

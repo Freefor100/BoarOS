@@ -727,7 +727,7 @@ void kernel_files_install_reserved(struct kernel_files_fd_reservation *reservati
     reservation->files=NULL;
 }
 
-bool kernel_files_install_unreserved_next(struct kernel_files *files,
+static bool install_unreserved_next(struct kernel_files *files,
     uint32_t flags, struct kernel_open_file_description **owner, uint32_t *fd_out)
 {
     KERNEL_FILES_SCOPE(guard, files);
@@ -743,19 +743,56 @@ bool kernel_files_install_unreserved_next(struct kernel_files *files,
     return true;
 }
 
+/* An already constructed object needs no separate reservation until the
+ * table has to grow. On failure the caller retains the description. */
+enum kernel_files_status kernel_files_install_ready(struct kernel_files *files,
+    uint32_t flags, struct kernel_open_file_description **owner, int64_t *result)
+{
+    uint32_t fd;
+    if (!install_unreserved_next(files, flags, owner, &fd)) {
+        int error = 0;
+        enum kernel_files_status status = kernel_files_find_free_fd(files, &fd, &error);
+        if (status || error) {
+            *result = error;
+            return status;
+        }
+        struct kernel_files_fd_reservation reservation = {files, fd};
+        kernel_files_install_reserved(&reservation, flags, owner);
+    }
+    *result = fd;
+    return KERNEL_FILES_STATUS_OK;
+}
+
+/* Only detached, fully closed descriptions reach this list. Bound storage
+ * per table independently of the descriptor limit and machine page size. */
+enum { DESCRIPTION_CACHE_LIMIT = 8 };
+static struct kernel_open_file_description *pop_description(struct kernel_files_record *record)
+{
+    struct kernel_open_file_description *cached = record->cached_description;
+    if (cached) {
+        record->cached_description = cached->cleanup_next;
+        record->cached_count--;
+        cached->cleanup_next = NULL;
+    }
+    return cached;
+}
+
 struct kernel_open_file_description *kernel_files_take_cached_description(struct kernel_files *files)
 {
     struct kernel_files_record *record = files->record;
-    if (__builtin_expect(files_sole_owner(files), 1)) {
-        struct kernel_open_file_description *cached = record->cached_description;
-        if (cached) record->cached_description = NULL;
-        return cached;
-    }
-    if (!__atomic_load_n(&record->cached_description, __ATOMIC_RELAXED)) return NULL;
+    if (__builtin_expect(files_sole_owner(files), 1)) return pop_description(record);
     KERNEL_FILES_SCOPE(guard, files);
-    struct kernel_open_file_description *cached = record->cached_description;
-    if (cached) record->cached_description = NULL;
-    return cached;
+    return pop_description(record);
+}
+
+static bool cache_description(struct kernel_files_record *record,
+    struct kernel_open_file_description *description)
+{
+    if (record->retired || record->cached_count == DESCRIPTION_CACHE_LIMIT) return false;
+    description->cleanup_next = record->cached_description;
+    record->cached_description = description;
+    record->cached_count++;
+    return true;
 }
 
 void kernel_files_return_cached_description(struct kernel_files *files,
@@ -763,18 +800,12 @@ void kernel_files_return_cached_description(struct kernel_files *files,
 {
     if (!description) return;
     struct kernel_files_record *record = files->record;
-    if (description->heap == files->heap && !record->retired) {
+    if (description->heap == files->heap) {
         if (__builtin_expect(files_sole_owner(files), 1)) {
-            if (!record->cached_description) {
-                record->cached_description = description;
-                return;
-            }
-        } else if (!__atomic_load_n(&record->cached_description, __ATOMIC_RELAXED)) {
+            if (cache_description(record, description)) return;
+        } else {
             KERNEL_FILES_SCOPE(guard, files);
-            if (!record->retired && !record->cached_description) {
-                record->cached_description = description;
-                return;
-            }
+            if (cache_description(record, description)) return;
         }
     }
     kernel_heap_release(description->heap, description);
@@ -1784,10 +1815,8 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
         __builtin_trap();
     enum kernel_files_status status=kernel_files_drain_file_cleanup(files);
     if (status) return status;
-    if (files->record->cached_description) {
-        kernel_heap_release(files->heap, files->record->cached_description);
-        files->record->cached_description = NULL;
-    }
+    while (files->record->cached_description)
+        kernel_heap_release(files->heap, pop_description(files->record));
     if (files->record->statistics.capacity != FORK_INLINE_SLOTS)
         kernel_heap_release(files->heap, files->record->slots);
     if (files->record->occupied != files->record->inline_occupied)

@@ -4,6 +4,7 @@
 #include <kernel/ptrace.h>
 #include <arch/task.h>
 #include <arch/timer.h>
+#include <arch/mmu.h>
 #include "private.h"
 #include "../signal_pending.h"
 #include <kernel/posix_timer.h>
@@ -579,8 +580,8 @@ static enum kernel_signal_status signal_alloc_table(
                                     physical_address);
         return KERNEL_SIGNAL_STATUS_INVALID_STATE;
     }
-    clear_page(page);
     table = page;
+    arch_zero_owned_memory(table->actions, sizeof(table->actions));
     table->magic = KERNEL_SIGNAL_TABLE_MAGIC;
     table->references = 1U;
     kernel_wait_queue_init(&table->signalfd_waiters);
@@ -1066,7 +1067,6 @@ enum kernel_signal_status kernel_signal_unshare_for_exec(struct kernel_task *tas
         (void)physical_page_release(scheduler.allocator,address);
         return KERNEL_SIGNAL_STATUS_INVALID_STATE;
     }
-    clear_page(page);
     struct kernel_signal_table *replacement=page;
     replacement->magic=KERNEL_SIGNAL_TABLE_MAGIC;
     replacement->references=1;

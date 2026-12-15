@@ -120,12 +120,14 @@
 #define MEMP_NUM_UDP_PCB 0
 #define BOAROS_LWIP_UDP_PCB_LIMIT 8192U
 #define MEMP_NUM_TCP_PCB 0
-/* Charge full PCBs from creation through final disposal, including TIME_WAIT.
- * At today's 512-byte heap class, 2048 slots permit up to 1 MiB of object storage. */
+/* Charge full PCBs from creation through final disposal, including TIME_WAIT. */
 #define BOAROS_LWIP_TCP_PCB_LIMIT 2048U
 /* Keep the shared packet heap's ACK/FIN reserve independent of this quota. */
 #define BOAROS_TCP_PROGRESS_RESERVE (8U * 1024U)
-#define MEMP_NUM_TCP_PCB_LISTEN 16
+/* LISTEN holds a smaller, separately charged object. Converting a bound
+ * socket must not consume the last slot needed for an accepted connection. */
+#define MEMP_NUM_TCP_PCB_LISTEN 0
+#define BOAROS_LWIP_LISTEN_LIMIT BOAROS_LWIP_TCP_PCB_LIMIT
 #define MEMP_NUM_TCP_SEG (256 * BOAROS_LWIP_POOL_SCALE)
 #define MEMP_NUM_PBUF (128 * BOAROS_LWIP_POOL_SCALE)
 #define PBUF_POOL_SIZE (128 * BOAROS_LWIP_POOL_SCALE)
