@@ -217,6 +217,11 @@ enum kernel_vma_status kernel_vma_set_get_at(
     uint32_t index,
     struct kernel_vma *vma);
 
+/* Borrow the ordered suffix starting at the first area ending after
+ * address. The caller excludes edits for the duration of the borrow. */
+const struct kernel_vma *kernel_vma_set_suffix(const struct kernel_vma_set *,
+    uint64_t address, uint32_t *count);
+
 /* First VMA whose start is at or after address. */
 enum kernel_vma_status kernel_vma_set_next(
     const struct kernel_vma_set *set, uint64_t address,

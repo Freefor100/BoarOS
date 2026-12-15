@@ -58,6 +58,9 @@ struct kernel_exec_transaction {
     const struct kernel_fs_context *exec_fs;
     unsigned unsafe_fs, secureexec, dumpable;
     uint32_t personality;
+    /* Initial vectors and strings share the transaction lifetime. */
+    struct kernel_exec_string inline_args[4], inline_env[2];
+    char inline_bytes[64];
 };
 
 enum kernel_exec_status kernel_exec_transaction_cleanup(

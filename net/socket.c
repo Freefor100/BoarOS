@@ -1439,8 +1439,13 @@ static struct kernel_socket *unix_sockets;
 static struct kernel_socket_control *rights_retired;
 static void rights_acquire(struct kernel_lock_guard *guard)
 {
-    { KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
-      if(!rights_initialized) {kernel_mutex_init(&rights_mutex,11,(uintptr_t)&rights_mutex);rights_initialized=1;} }
+    if (!__atomic_load_n(&rights_initialized,__ATOMIC_ACQUIRE)) {
+        KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
+        if (!rights_initialized) {
+            kernel_mutex_init(&rights_mutex,11,(uintptr_t)&rights_mutex);
+            __atomic_store_n(&rights_initialized,1,__ATOMIC_RELEASE);
+        }
+    }
     kernel_mutex_lock(&rights_mutex,guard);
 }
 static void rights_activity_update(void)
@@ -3991,9 +3996,9 @@ static void unix_initialize(struct kernel_socket *socket,struct kernel_heap *hea
 {
     socket->heap=heap;socket->type=(uint8_t)type;socket->family=KERNEL_SOCKET_AF_UNIX;
     socket->domain=KERNEL_SOCKET_DOMAIN_UNIX;socket->unix_references=1;
-    {KERNEL_LOCK_SCOPE(gc);rights_acquire(&gc);socket->gc_next=unix_sockets;unix_sockets=socket;}
     socket->rx_limit=socket->tx_limit=212992;socket->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
     kernel_wait_queue_init(&socket->wait);kernel_wait_queue_init(&socket->async_events);
+    {KERNEL_LOCK_SCOPE(gc);rights_acquire(&gc);socket->gc_next=unix_sockets;unix_sockets=socket;}
 }
 
 int kernel_socket_create(struct kernel_heap *heap, int family, int type, int protocol,
@@ -4048,17 +4053,13 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         kernel_wait_queue_init(&socket->wait);kernel_wait_queue_init(&socket->async_events);
         if (socket->domain==KERNEL_SOCKET_DOMAIN_PACKET) {
             kernel_socket_protocol_enter(&old_status);
-            kernel_socket_network_initialize();
+            if (!socket_initialized) kernel_socket_network_initialize();
             packet_tap_update(socket,0,lwip_ntohs((uint16_t)protocol));
             kernel_socket_protocol_leave(&old_status);
         }
         *owner=socket;return 0;
     }
     socket->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
-    boaros_lwip_object_bind_heap(heap);
-    kernel_socket_protocol_enter(&old_status);
-    kernel_socket_network_initialize();
-    socket->heap = heap;
     socket->type = (uint8_t)type;
     socket->family = (uint8_t)family;
     socket->domain = KERNEL_SOCKET_DOMAIN_INET;
@@ -4070,6 +4071,10 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     socket->ipv6_multicast_hops=1;socket->ipv6_multicast_loop=1;socket->ipv6_multicast_all=1;
     socket->ipv4_multicast_loop=1;socket->ipv4_multicast_all=1;
     kernel_wait_queue_init(&socket->wait);kernel_wait_queue_init(&socket->async_events);
+    /* The private endpoint has no protocol observers until PCB creation. */
+    boaros_lwip_object_bind_heap(heap);
+    kernel_socket_protocol_enter(&old_status);
+    if (!socket_initialized) kernel_socket_network_initialize();
     if(type==SOCKET_RAW) {
         socket->raw=raw_new_ip_type(IPADDR_TYPE_V4,(u8_t)protocol);
         if(socket->raw) {socket->raw->ttl=64;raw_set_multicast_ttl(socket->raw,1);raw_recv(socket->raw,raw_received,socket);}
@@ -10816,9 +10821,9 @@ static void interface_snapshot(struct netif *n, struct kernel_socket_interface *
 static int route_snapshot(struct kernel_net_namespace *ns,struct route_workspace *ws,int include_ipv4_routes)
 {
     KERNEL_SERVICE_SCOPE(service);
-    kernel_socket_network_initialize();
     uint64_t tag=kernel_netns_tag(ns);
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
+    if (!socket_initialized) kernel_socket_network_initialize();
     int error=0;
     ws->count=0;ws->route_count=0;ws->redirect_count=0;
     for(struct netif *n=netif_list;n;n=n->next) {

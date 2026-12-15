@@ -8296,7 +8296,7 @@ int ext4_create_child_acl(const char *mount, uint32_t parent, const char *name,
     return result;
 }
 
-int ext4_create_regular_missing(const ext4_file *parent, const char *name,
+static int create_missing(int type, const ext4_file *parent, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, ext4_file *output,
     struct ext4_inode *initial, bool final_parent_update)
 {
@@ -8316,7 +8316,7 @@ int ext4_create_regular_missing(const ext4_file *parent, const char *name,
     if (!ext4_inode_is_type(&fs->sb, directory.inode, EXT4_INODE_MODE_DIRECTORY))
         result = ENOTDIR;
     else if (!ext4_inode_get_links_cnt(directory.inode)) result = ENOENT;
-    else result = ext4_alloc_linked_child(mp, &directory, name, length, EXT4_DE_REG_FILE, &child,
+    else result = ext4_alloc_linked_child(mp, &directory, name, length, type, &child,
         read_parent ? &read_parent : NULL);
     int release = ext4_fs_put_inode_ref(&directory);
     if (result) return result;
@@ -8325,10 +8325,27 @@ int ext4_create_regular_missing(const ext4_file *parent, const char *name,
     ext4_inode_set_gid(child.inode, gid);
     if (initial) ext4_copy_initial_inode(&child, initial);
     ext4_file file = {.mp = mp, .inode = child.index, .flags = O_CREAT | O_EXCL | O_RDWR,
-        .fmax = ext4_inode_max_size(fs, child.inode)};
+        .fmax = ext4_inode_max_size(fs, child.inode),
+        .fsize = ext4_inode_get_size(&fs->sb,child.inode)};
     result = ext4_result(release, ext4_fs_put_inode_ref(&child));
     if (!result) *output = file;
     return result;
+}
+
+int ext4_create_regular_missing(const ext4_file *parent, const char *name,
+    uint32_t mode, uint32_t uid, uint32_t gid, ext4_file *output,
+    struct ext4_inode *initial, bool final_parent_update)
+{
+    return create_missing(EXT4_DE_REG_FILE,parent,name,mode,uid,gid,output,initial,final_parent_update);
+}
+
+int ext4_create_node_missing(const ext4_file *parent, const char *name,
+    uint32_t mode, uint32_t uid, uint32_t gid, ext4_file *output)
+{
+    unsigned kind = mode & 0170000U;
+    if (kind != 0040000U && kind != 0010000U) return EINVAL;
+    int type = kind == 0040000U ? EXT4_DE_DIR : EXT4_DE_FIFO;
+    return create_missing(type,parent,name,mode,uid,gid,output,NULL,false);
 }
 
 /* Allocate an anonymous regular inode directly: no transient directory name,

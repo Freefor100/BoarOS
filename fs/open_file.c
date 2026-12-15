@@ -689,8 +689,8 @@ static int initialize_generated_path(struct kernel_open_file_description *file, 
     return 0;
 }
 
-void kernel_open_file_init_cached_regular(struct kernel_open_file_description *file,
-    struct kernel_heap *heap, bool recycled)
+void kernel_open_file_init_cached(struct kernel_open_file_description *file,
+    struct kernel_heap *heap, enum kernel_open_file_kind kind, bool recycled)
 {
     if (!recycled) {
         file->cleanup_next = NULL;
@@ -707,7 +707,6 @@ void kernel_open_file_init_cached_regular(struct kernel_open_file_description *f
         file->proc_identity = 0;
         file->open_flags = 0;
         file->references = 1U;
-        file->kind = KERNEL_OPEN_FILE_KIND_REGULAR;
         file->vfs_closed = 0;
         file->notify_opened = 0;
         file->read_advice = 0;
@@ -721,7 +720,7 @@ void kernel_open_file_init_cached_regular(struct kernel_open_file_description *f
         file->positioned_read_matches = 0;
 #endif
     }
-    file->kind = KERNEL_OPEN_FILE_KIND_REGULAR;
+    file->kind = kind;
     file->credentials = kernel_credentials_get(kernel_credentials_current());
     file->observed_mount_error = kernel_vfs_mount_error_sequence(file->file.mount);
     file->observed_writeback_error = kernel_vfs_error_sequence(&file->file);
@@ -868,22 +867,25 @@ int kernel_open_file_create_path(struct kernel_heap *heap,struct kernel_vfs_path
     file->mount_tree=tree;*owner=file;return 0;
 }
 
-int kernel_open_file_create_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
+int kernel_open_file_create_memfd(struct kernel_files *files,const char *name,uint32_t flags,
     struct kernel_open_file_description **owner)
 {
-    struct kernel_open_file_description *file;
-    enum kernel_heap_status status=kernel_heap_allocate_zeroed(heap,1,sizeof(*file),(void **)&file);
-    if (status) return status==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    struct kernel_heap *heap=files->heap;
+    struct kernel_open_file_description *file=kernel_files_take_cached_description(files);
+    bool reused=file!=NULL;
+    if (!file) {
+        enum kernel_heap_status status=kernel_heap_allocate(heap,sizeof(*file),(void **)&file);
+        if (status) return status==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    }
+    file->file=(struct kernel_vfs_file){0};
     int result=kernel_tmpfs_memfd(heap,name,flags,&file->file);
     if (result) {
         kernel_heap_release(heap,file);
         return result;
     }
-    /* Like Linux alloc_file_pseudo(), the original descriptor is writable
-     * without a persistent writer lease; execveat can use that same FD. */
-    initialize_path_description(file,heap);
-    file->kind=KERNEL_OPEN_FILE_KIND_REGULAR;
-    file->open_flags=2U | KERNEL_FILES_O_LARGEFILE; /* O_RDWR */
+    /* The original pseudo file is writable without a writer lease. */
+    kernel_open_file_init_cached(file,heap,KERNEL_OPEN_FILE_KIND_REGULAR,reused);
+    file->open_flags=2U | KERNEL_FILES_O_LARGEFILE;
     *owner=file;
     return 0;
 }
@@ -1473,7 +1475,7 @@ static int close_is_local(const struct kernel_open_file_description *file)
 #endif
 static bool open_file_can_recycle(const struct kernel_open_file_description *file)
 {
-    return file->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
+    return (file->kind == KERNEL_OPEN_FILE_KIND_REGULAR || file->kind == KERNEL_OPEN_FILE_KIND_PATH) &&
         file->vfs_closed == 1U &&
         !file->cleanup_next &&
         !file->device_opened && !file->device && !file->block && !file->block_window &&

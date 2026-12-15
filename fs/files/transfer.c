@@ -690,9 +690,8 @@ enum kernel_files_status kernel_files_copy_range(
     if (!kernel_files_is_live(files) || !mm || !linux_result)
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     /* fd 的两次查找均先于用户 offset 读取；不同于 sendfile 的入口顺序。 */
-    enum kernel_files_status status = kernel_files_pin_data(files, in_fd, &input, linux_result);
-    if (status || *linux_result) goto done;
-    status = kernel_files_pin_data(files, out_fd, &output, linux_result);
+    enum kernel_files_status status = kernel_files_pin_pair(files, in_fd, out_fd,
+        &input, &output, true, linux_result);
     if (status || *linux_result) goto done;
     if (user_in && (kernel_copy_from_user(mm, &position_in, user_in, sizeof(position_in), &copied) ||
         copied != sizeof(position_in))) { *linux_result = -KERNEL_EFAULT; goto done; }
@@ -867,7 +866,6 @@ static __attribute__((noinline)) size_t cached_into_pipe(
     size_t offset=position&BOAROS_PAGE_MASK;
     size_t limit=window*BOAROS_PAGE_SIZE-offset;
     if (length>limit) length=limit;
-    if (length<=BOAROS_PAGE_SIZE-offset) return 0;
     struct kernel_vfs_node *node=kernel_vfs_file_node(&file->file);
     size_t sent=0;
     {
@@ -876,17 +874,13 @@ static __attribute__((noinline)) size_t cached_into_pipe(
         size_t ready=kernel_page_cache_acquire_read_prefix(cache,&file->file,
             position,length,addresses,kernel_open_file_read_no_reuse(file));
         if (!ready) return 0;
-        unsigned pages=(offset+ready+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT, i=0;
-        for (;i<pages;i++) {
-            void *data;
-            if (physical_page_map_owned(cache->allocator,addresses[i],&data)) __builtin_trap();
-            size_t n=BOAROS_PAGE_SIZE-offset;
-            if (n>ready-sent) n=ready-sent;
-            *error=kernel_pipe_push_page(borrow,data,offset,n);
-            if (*error) break;
-            sent+=n;offset=0;
-        }
-        if (i!=pages) physical_page_release_batch(cache->allocator,addresses+i,pages-i);
+        unsigned pages=(offset+ready+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
+        void *data[WINDOW_PAGES];
+        for (unsigned i=0;i<pages;i++)
+            if (physical_page_map_owned(cache->allocator,addresses[i],&data[i])) __builtin_trap();
+        *error=kernel_pipe_push_pages(borrow,data,offset,ready);
+        if (*error) physical_page_release_batch(cache->allocator,addresses,pages);
+        else sent=ready;
     }
     /* Keep the existing per-fragment read prediction outside the inode lock. */
     for (size_t done=0;done<sent;) {
@@ -942,15 +936,14 @@ static int64_t file_into_pipe(struct kernel_open_file_description **input,
         kernel_vfs_file_accessed(&file->file,status_flags);kernel_open_file_read_begin(file,*position);
     }
     struct kernel_page_cache *cache=NULL;
-    if (borrow.slots>1 && count>BOAROS_PAGE_SIZE-(*position&BOAROS_PAGE_MASK) &&
-        file->kind==KERNEL_OPEN_FILE_KIND_REGULAR &&
+    if (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR &&
         !(status_flags&KERNEL_FILES_O_DIRECT) && kernel_vfs_data_file(&file->file)==&file->file &&
         !kernel_open_file_memory_backed(file)) {
         cache=kernel_open_file_page_cache(file);
         if (cache && cache->allocator!=pipe->allocator) cache=NULL;
     }
     while (total<count && borrow.slots) {
-        if (cache && borrow.slots>1 && count-total>BOAROS_PAGE_SIZE-(*position&BOAROS_PAGE_MASK)) {
+        if (cache) {
             size_t sent=cached_into_pipe(file,cache,&borrow,*position,count-total,&error);
             *position+=sent;total+=sent;
             if (error) break;
@@ -987,12 +980,21 @@ static int64_t pipe_into_file(struct kernel_open_file_description *input,
     int64_t ready=kernel_pipe_read_begin(input->pipe,count,!!((flags&SPLICE_NONBLOCK) ||
         (kernel_open_file_flags(input)&KERNEL_FILES_O_NONBLOCK)),&borrow);
     if (ready<=0) return ready;
+    /* Stateless sinks never advance a shared offset. The caller already
+     * validated the signed range before taking a pipe read reservation. */
+    if (file->device && file->device->stateless_io && file->device->discard_writes) {
+        int64_t written=transfer_output(output,NULL,NULL,borrow.length,0,0);
+        *accepted=written>0 ? (uint64_t)written : 0;
+        kernel_pipe_read_finish(&borrow,*accepted);
+        return written;
+    }
     KERNEL_LOCK_SCOPE(position_owner);
     if (offset_capable(file)) kernel_mutex_lock(&file->offset_lock,&position_owner);
     if (shared && offset_capable(file)) *position=file->offset;
     int error=signed_transfer_range(*position,count),sync_error=0;
     uint64_t total=0,start=*position;
-    struct kernel_vfs_size_limit limit={.maximum=kernel_task_current_fsize_limit()};
+    struct kernel_vfs_size_limit limit={.maximum=file->kind==KERNEL_OPEN_FILE_KIND_REGULAR ?
+        kernel_task_current_fsize_limit() : UINT64_MAX};
     uint32_t status_flags=kernel_open_file_flags(file);
     if (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_mount_synchronous(&file->file))
         status_flags|=KERNEL_FILES_O_SYNC;
@@ -1092,19 +1094,21 @@ static enum kernel_files_status splice_owned(struct kernel_files *files,
     }
 
     KERNEL_SERVICE_SCOPE_IF(service,
-        (!inp && (input->kind == KERNEL_OPEN_FILE_KIND_GENERATED || input->device ||
+        (!inp && (input->kind == KERNEL_OPEN_FILE_KIND_GENERATED || (input->device && !input->device->stateless_io) ||
             (input->kind == KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_metadata_requires_cpu0(&input->file)))) ||
-        (!outp && (output->device || (output->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
+        (!outp && ((output->device && !output->device->stateless_io) || (output->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             kernel_vfs_file_metadata_requires_cpu0(&output->file)))));
     if (!inp || !outp) {
         struct kernel_open_file_description *file = inp ? output : input;
         KERNEL_LOCK_SCOPE(position_owner);
-        if (offset_capable(file)) kernel_mutex_lock(&file->offset_lock, &position_owner);
+        bool stateless=file->device && file->device->stateless_io;
+        if (!stateless && !(inp ? positioned_out : positioned_in) && offset_capable(file))
+            kernel_mutex_lock(&file->offset_lock, &position_owner);
         if (inp) {
-            if (!positioned_out) *out = (int64_t)file->offset;
+            if (!positioned_out) *out = stateless ? 0 : (int64_t)file->offset;
             *result = signed_transfer_range((uint64_t)*out, count);
         } else {
-            if (!positioned_in) *in = (int64_t)file->offset;
+            if (!positioned_in) *in = stateless ? 0 : (int64_t)file->offset;
             *result = signed_transfer_range((uint64_t)*in, count);
         }
         if (*result) return KERNEL_FILES_STATUS_OK;
@@ -1152,9 +1156,8 @@ enum kernel_files_status kernel_files_splice(struct kernel_files *files, struct 
         return KERNEL_FILES_STATUS_OK;
     }
     struct kernel_open_file_description *input = NULL, *output = NULL;
-    enum kernel_files_status status = kernel_files_pin(files, in_fd, &input, result);
-    if (status || *result) goto done;
-    status = kernel_files_pin(files, out_fd, &output, result);
+    enum kernel_files_status status = kernel_files_pin_pair(files, in_fd, out_fd,
+        &input, &output, false, result);
     if (status || *result) goto done;
     if ((input->kind == KERNEL_OPEN_FILE_KIND_PIPE && user_in) ||
         (output->kind == KERNEL_OPEN_FILE_KIND_PIPE && user_out)) {
@@ -1213,17 +1216,11 @@ enum kernel_files_status kernel_files_tee(struct kernel_files *files, int64_t in
     if (!count) return KERNEL_FILES_STATUS_OK;
     KERNEL_FILES_PIN_SCOPE(a);
     KERNEL_FILES_PIN_SCOPE(b);
-    struct kernel_open_file_description *in = kernel_files_hold_fd(files, in_fd, &a);
-    if (!in) {
-        *result = -KERNEL_EBADF;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    struct kernel_open_file_description *out = kernel_files_hold_fd(files, out_fd, &b);
-    if (!out) {
-        *result = -KERNEL_EBADF;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    return tee_owned(in, out, count, flags, result);
+    a.files=b.files=files;
+    enum kernel_files_status status=kernel_files_pin_pair(files,in_fd,out_fd,
+        &a.description,&b.description,false,result);
+    if (status || *result) return status;
+    return tee_owned(a.description,b.description,count,flags,result);
 }
 
 int64_t kernel_files_uring_splice(struct kernel_files *files, int is_tee,

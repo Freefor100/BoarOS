@@ -269,6 +269,15 @@ static uint32_t first_overlap(const struct kernel_vma_set *set, uint64_t start)
     return index;
 }
 
+const struct kernel_vma *kernel_vma_set_suffix(const struct kernel_vma_set *set,
+    uint64_t address, uint32_t *count)
+{
+    if (!set) { *count = 0; return NULL; }
+    uint32_t first = first_overlap(set, address);
+    *count = set->count - first;
+    return *count ? set->entries + first : NULL;
+}
+
 static uint32_t overlap_end(const struct kernel_vma_set *set, uint32_t first, uint64_t end)
 {
     if (first == set->count || set->entries[first].start >= end) return first;
@@ -617,9 +626,13 @@ enum kernel_vma_status kernel_vma_set_fork(
             }
             account_bytes(&working->usage, entry, entry->end - entry->start, 1);
             account_shared_mapping(entry,entry->end-entry->start,1);
-            working->count++;
+            /* Clearing locks or a userfault registration can join neighbours.
+             * Compact while both rebound descriptors are still in hand. */
+            if (working->count && can_merge(entry-1,entry)) {
+                entry[-1].end=entry->end;
+                if (attachment) kernel_shm_attachment_close(attachment);
+            } else working->count++;
         }
-        if (!status) merge_all(working);
         *destination = working;
         return status;
     }

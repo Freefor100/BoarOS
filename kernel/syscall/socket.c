@@ -835,7 +835,6 @@ enum kernel_syscall_status syscall_handle_socket(
     const struct kernel_syscall_request *request,
     struct kernel_syscall_result *decoded)
 {
-    KERNEL_SERVICE_SCOPE(service);
     int family = (int32_t)request->arguments[0];
     int type = (int32_t)request->arguments[1];
     int protocol = (int32_t)request->arguments[2];

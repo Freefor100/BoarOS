@@ -691,7 +691,7 @@ enum kernel_mm_status kernel_mm_create(
                                          KERNEL_MM_STATUS_PAGE_ACCESS);
     }
 
-    clear_page(pointer);
+    arch_zero_owned_memory(pointer,sizeof(struct kernel_mm_record));
     record = pointer;
     record->instruction_generation = 1;
     record->anonymous_zero_page = KERNEL_MM_NO_PAGE;
@@ -1939,7 +1939,7 @@ static enum kernel_mm_status mm_fork_impl(
                                          record_page_address,
                                          KERNEL_MM_STATUS_PAGE_ACCESS);
     }
-    clear_page(pointer);
+    arch_zero_owned_memory(pointer,sizeof(struct kernel_mm_record));
     destination_record = pointer;
     destination_record->instruction_generation = 1;
     destination_record->anonymous_zero_page = KERNEL_MM_NO_PAGE;
@@ -7112,33 +7112,36 @@ static int sync_mapped_ranges(struct kernel_mm *mm,uint64_t address,uint64_t len
          * checking a later mapping's lock state. */
         const unsigned batch_limit=(flags & LINUX_MS_INVALIDATE) ? 1U : 16U;
         unsigned count=0;
-        while (cursor<end && count<batch_limit) {
-            struct kernel_vma vma;
-            enum kernel_vma_status status=kernel_vma_set_lookup(operation->record->vmas,cursor,&vma);
-            if (status==KERNEL_VMA_STATUS_NOT_FOUND) {
+        /* The writer guard stabilizes the ordered array until the first
+         * callback. A later batch starts a fresh search after reacquisition. */
+        uint32_t available;
+        const struct kernel_vma *vma=kernel_vma_set_suffix(operation->record->vmas,
+            cursor,&available);
+        for (uint32_t i=0;cursor<end && count<batch_limit;i++,vma++) {
+            if (i==available || vma->start>=end) {hole=1;cursor=end;break;}
+            if (cursor<vma->start) {
                 hole=1;
-                if (flags==LINUX_MS_ASYNC) { cursor=end; break; }
-                status=kernel_vma_set_next(operation->record->vmas,cursor,&vma);
-                if (status==KERNEL_VMA_STATUS_NOT_FOUND || vma.start>=end) { cursor=end; break; }
-                if (status) __builtin_trap();
-                cursor=vma.start;
-            } else if (status) __builtin_trap();
-            if ((flags & LINUX_MS_INVALIDATE) && (vma.flags & KERNEL_VMA_LOCKED))
+                if (flags==LINUX_MS_ASYNC) break;
+                cursor=vma->start;
+            }
+            if ((flags & LINUX_MS_INVALIDATE) && (vma->flags & KERNEL_VMA_LOCKED))
                 return -KERNEL_EBUSY;
-            uint64_t finish=vma.end<end?vma.end:end;
-            if ((flags & LINUX_MS_SYNC) && vma.kind==KERNEL_VMA_KIND_FILE_SHARED) {
-                struct kernel_mm_file_source *source=vma.backing_owner;
-                if (!source || source->operations==UINT32_MAX) __builtin_trap();
-                source->operations++;
-                sources[count].source=source;
-                sources[count].start=vma.backing_offset+cursor-vma.start;
-                sources[count].end=sources[count].start+finish-cursor;
-                count++;
+            uint64_t finish=vma->end<end?vma->end:end;
+            if ((flags & LINUX_MS_SYNC) && vma->kind==KERNEL_VMA_KIND_FILE_SHARED) {
+                struct kernel_mm_file_source *source=vma->backing_owner;
+                uint64_t start=vma->backing_offset+cursor-vma->start;
+                if (count && sources[count-1].source==source && sources[count-1].end==start) {
+                    sources[count-1].end+=finish-cursor;
+                } else {
+                    if (!source || !++source->operations) __builtin_trap();
+                    sources[count].source=source;
+                    sources[count].start=start;
+                    sources[count].end=start+finish-cursor;
+                    count++;
+                }
             }
             cursor=finish;
         }
-        /* An empty batch has scanned to the end. The caller releases
-         * the MM gate; only a file callback needs an unlocked interval. */
         if (!count) break;
         /* 来源节点的原OFD owner覆盖本批借用；最后VMA撤销也不能提前关闭。
          * 同步会回调同一MM，必须先结束gate，完成后再退休来源。 */
@@ -7148,6 +7151,10 @@ static int sync_mapped_ranges(struct kernel_mm *mm,uint64_t address,uint64_t len
             if (!result) result=kernel_open_file_sync_range(source->file,sources[i].start,sources[i].end);
             if (!__atomic_fetch_sub(&source->operations,1,__ATOMIC_RELEASE)) __builtin_trap();
         }
+        /* On the last callback only retired sources need a writer to
+         * finish closing. A concurrent unmap also drains its own retirees. */
+        if ((result || cursor>=end) &&
+            !__atomic_load_n(&mm->record->retired_sources.files,__ATOMIC_ACQUIRE)) break;
         enum kernel_mm_status acquired=mm_operation_begin(mm,operation);
         if (acquired) return acquired==KERNEL_MM_STATUS_CONFLICT?-KERNEL_EAGAIN:-KERNEL_ENOMEM;
         if (result || cursor>=end) break;
@@ -7165,8 +7172,26 @@ int kernel_mm_msync(struct kernel_mm *mm, uint64_t address,
         struct kernel_mm_record *record;
         return mutable_vma_record(mm, &record) == KERNEL_MM_STATUS_OK ? 0 : -KERNEL_ENOMEM;
     }
-    struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0};
-    enum kernel_mm_status status = mm_operation_begin(mm, &operation);
+    struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {.mm=mm};
+    if (!mm || resolve_record(mm,&operation.record)) return -KERNEL_ENOMEM;
+    struct kernel_mm_record *record=operation.record;
+    /* An idle operations gate protects one bounded, read-only VMA lookup.
+     * Never hold the metadata lock over a file callback or a range walk. */
+    {
+        KERNEL_RAW_SCOPE(metadata,&record->operations.metadata);
+        if (!kernel_rwlock_busy_locked(&record->operations,1) && record->vmas &&
+            !pin_admission_closed(record) && !__atomic_load_n(&record->range_claims,__ATOMIC_ACQUIRE)) {
+            uint32_t available;
+            const struct kernel_vma *vma=kernel_vma_set_suffix(record->vmas,address,&available);
+            if (available && vma->start<=address && length<=vma->end-address &&
+                (!(flags & LINUX_MS_SYNC) || vma->kind!=KERNEL_VMA_KIND_FILE_SHARED)) {
+                if ((flags & LINUX_MS_INVALIDATE) && (vma->flags & KERNEL_VMA_LOCKED))
+                    return -KERNEL_EBUSY;
+                return 0;
+            }
+        }
+    }
+    enum kernel_mm_status status = mm_operation_lock(&operation);
     if (status != KERNEL_MM_STATUS_OK)
         return status == KERNEL_MM_STATUS_CONFLICT ? -KERNEL_EAGAIN : -KERNEL_ENOMEM;
     /* tmpfs同步也取得OFD rank10；所有并发MM都先固定来源并结束gate25，

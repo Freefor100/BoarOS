@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SHARED_ANON_INITIAL_BUCKETS 16U
+#define SHARED_ANON_INITIAL_BUCKETS 8U
 
 enum page_publication { PAGE_DIRECT, PAGE_PREPARING, PAGE_ADOPTED };
 
@@ -38,6 +38,7 @@ struct kernel_memory_object {
     struct kernel_heap *heap;
     struct physical_page_allocator *allocator;
     struct kernel_memory_object_page **buckets;
+    struct kernel_memory_object_page *initial_buckets[SHARED_ANON_INITIAL_BUCKETS];
     size_t bucket_count;
     size_t page_count;
     uint64_t mapping_size;
@@ -112,7 +113,8 @@ static enum kernel_memory_object_status grow_buckets(
             page = next;
         }
     }
-    kernel_heap_release(object->heap, object->buckets);
+    if (object->buckets != object->initial_buckets)
+        kernel_heap_release(object->heap, object->buckets);
     object->buckets = buckets;
     object->bucket_count = capacity;
     return KERNEL_MEMORY_OBJECT_OK;
@@ -133,15 +135,7 @@ enum kernel_memory_object_status kernel_memory_object_create(
         return KERNEL_MEMORY_OBJECT_NO_MEMORY;
     if (status != KERNEL_HEAP_STATUS_OK)
         return KERNEL_MEMORY_OBJECT_STATE;
-    status = kernel_heap_allocate_zeroed(heap, SHARED_ANON_INITIAL_BUCKETS,
-                                         sizeof(*result->buckets),
-                                         (void **)&result->buckets);
-    if (status != KERNEL_HEAP_STATUS_OK) {
-        kernel_heap_release(heap, result);
-        return status == KERNEL_HEAP_STATUS_EMPTY
-                   ? KERNEL_MEMORY_OBJECT_NO_MEMORY
-                   : KERNEL_MEMORY_OBJECT_STATE;
-    }
+    result->buckets = result->initial_buckets;
     kernel_mutex_init(&result->lock, 35, (uintptr_t)result);
     kernel_mutex_init(&result->mutation, 20, (uintptr_t)result);
     kernel_raw_lock_init(&result->mapping_metadata, KERNEL_RAW_RANK_FILE_MAPPING);
@@ -207,7 +201,8 @@ void kernel_memory_object_release(struct kernel_memory_object **object)
             page = next;
         }
     }
-    kernel_heap_release(owner->heap, owner->buckets);
+    if (owner->buckets != owner->initial_buckets)
+        kernel_heap_release(owner->heap, owner->buckets);
     kernel_heap_release(owner->heap, owner);
 }
 

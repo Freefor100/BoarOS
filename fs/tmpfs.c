@@ -406,14 +406,10 @@ static int lookup(struct kernel_vfs_instance *instance, uint64_t parent, const c
     if (!e) return -KERNEL_ENOENT;
     *id = e->inode->number; if (mode) *mode = e->inode->mode; return 0;
 }
-static int open_inode(struct kernel_vfs_mount *mount, const char *path, uint64_t id,
-                       uint32_t mode, struct kernel_vfs_file *file)
+static int open_known_inode(struct kernel_vfs_mount *mount,struct tmp_mount *m,
+    struct tmp_inode *i,struct kernel_vfs_file *file)
 {
-    (void)mode;
-    struct tmp_mount *m = tm(mount->private_data); struct tmp_inode *i = 0;
-    int r = id ? 0 : resolve(m, path, &i);
-    if (id) i = inode(m, id);
-    if (r || !i) return r ? r : -KERNEL_ENOENT;
+    int r;
     struct kernel_vfs_node *n = 0;
     r = allocate(m, sizeof(*n), (void **)&n); if (r) return r;
     n->inode = i->number; n->mode = i->mode; n->uid=i->uid; n->gid=i->gid; n->size = i->size; n->max_size = INT64_MAX;
@@ -422,6 +418,16 @@ static int open_inode(struct kernel_vfs_mount *mount, const char *path, uint64_t
     n->memfd=i->memfd; n->unlinked=i->memfd;
     n->file_seals=i->memfd ? i->initial_seals : KERNEL_SEAL_SEAL;
     return kernel_vfs_publish_node(mount, n, file, 0);
+}
+static int open_inode(struct kernel_vfs_mount *mount, const char *path, uint64_t id,
+                       uint32_t mode, struct kernel_vfs_file *file)
+{
+    (void)mode;
+    struct tmp_mount *m = tm(mount->private_data); struct tmp_inode *i = 0;
+    int r = id ? 0 : resolve(m, path, &i);
+    if (id) i = inode(m, id);
+    if (r || !i) return r ? r : -KERNEL_ENOENT;
+    return open_known_inode(mount,m,i,file);
 }
 static void tmp_handle_filesystem(struct kernel_vfs_instance *instance, unsigned char identity[16])
 {
@@ -1125,7 +1131,7 @@ int kernel_tmpfs_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
         i->handles=1;
         if (RB_INSERT(tmp_inode_tree,&m->inodes,i)) __builtin_trap();
         m->inode_count++;
-        result=open_inode(&m->mount,NULL,i->number,i->mode,file);
+        result=open_known_inode(&m->mount,m,i,file);
         if (!--i->handles) collect_inode(m,i);
     }
     if (result) return result;

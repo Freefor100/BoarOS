@@ -361,17 +361,13 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
     msg_free(candidate);
     return result;
 }
-static struct kernel_msg_request *request_create(struct kernel_task *task, int sending)
+/* The exit path unlinks requests before releasing the suspended stack.
+ * Only messages and type blocks may outlive this syscall. */
+static void request_begin(struct kernel_msg_request *r, struct kernel_task *task, int sending)
 {
-    struct kernel_msg_request *r = msg_allocate(sizeof(*r));
-    if (!r)
-        return 0;
-    r->task = task;
-    r->sending = (uint32_t)sending;
-    if (task->msg_request)
-        __builtin_trap();
+    if (task->msg_request) __builtin_trap();
+    *r = (struct kernel_msg_request){.task=task, .sending=(uint32_t)sending};
     task->msg_request = r;
-    return r;
 }
 static void request_release(struct kernel_msg_request *r)
 {
@@ -384,7 +380,6 @@ static void request_release(struct kernel_msg_request *r)
     msg_type_blocks_release(r->type_blocks);
     if (r->queue)
         queue_put(r->queue);
-    msg_free(r);
 }
 static void request_finish(struct kernel_msg_request *r)
 {
@@ -674,9 +669,8 @@ int64_t kernel_msg_send(struct kernel_task *task, struct kernel_mm *mm, int32_t 
         return -KERNEL_EFAULT;
     if (id < 0 || size > KERNEL_MSGMAX || type < 1)
         return -KERNEL_EINVAL;
-    struct kernel_msg_request *r = request_create(task, 1);
-    if (!r)
-        return -KERNEL_ENOMEM;
+    struct kernel_msg_request request, *r = &request;
+    request_begin(r, task, 1);
     int result = -KERNEL_ENOMEM;
     r->message = message_create((uint32_t)size);
     if (!r->message)
@@ -728,9 +722,8 @@ int64_t kernel_msg_receive(struct kernel_task *task, struct kernel_mm *mm, int32
         return -KERNEL_EINVAL;
     if ((flags & KERNEL_MSG_COPY) && ((flags & KERNEL_MSG_EXCEPT) || !(flags & KERNEL_IPC_NOWAIT)))
         return -KERNEL_EINVAL;
-    struct kernel_msg_request *r = request_create(task, 0);
-    if (!r)
-        return -KERNEL_ENOMEM;
+    struct kernel_msg_request request, *r = &request;
+    request_begin(r, task, 0);
     r->type = type;
     r->flags = flags;
     r->size = size;

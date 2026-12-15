@@ -48,9 +48,9 @@ struct kernel_vfs_statx_extra;
 int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
     const char *path, size_t length, int follow_final,
     struct kernel_vfs_stat *stat, struct kernel_vfs_statx_extra *extra);
-/* Lock-minimized cached open of an existing regular file. Returns 1 on hit,
+/* Cached open of a regular file, or a path-only reference for access 0. Returns 1 on hit,
  * -KERNEL_ENOENT on verified negative hit, or 0 to fall back to full open. */
-int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
     const char *path, size_t length, unsigned access,
     struct kernel_vfs_file *file);
 struct kernel_vfs_path;

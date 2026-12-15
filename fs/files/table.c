@@ -1026,6 +1026,28 @@ enum kernel_files_status kernel_files_pin_epoll_control(
     return KERNEL_FILES_STATUS_OK;
 }
 
+/* Both lookups precede user offset import. Each successful acquire is
+ * returned to the caller, including the first one on a second-acquire error. */
+enum kernel_files_status kernel_files_pin_pair(struct kernel_files *files,
+    int64_t in_fd, int64_t out_fd, struct kernel_open_file_description **input,
+    struct kernel_open_file_description **output, bool require_data, int64_t *result)
+{
+    KERNEL_FILES_SCOPE(guard, files);
+    struct kernel_open_file_description *in=lookup_locked(files,in_fd);
+    struct kernel_open_file_description *out=lookup_locked(files,out_fd);
+    if (!in || !out || (require_data && (in->kind==KERNEL_OPEN_FILE_KIND_PATH ||
+                                         out->kind==KERNEL_OPEN_FILE_KIND_PATH))) {
+        *result=-KERNEL_EBADF;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    if (kernel_open_file_acquire(in)) return KERNEL_FILES_STATUS_STATE;
+    *input=in;
+    if (kernel_open_file_acquire(out)) return KERNEL_FILES_STATUS_STATE;
+    *output=out;
+    *result=0;
+    return KERNEL_FILES_STATUS_OK;
+}
+
 static enum kernel_files_status pin_file(
     struct kernel_files *files,
     int64_t fd,
@@ -1212,7 +1234,7 @@ static enum kernel_files_status release_detached(
     struct kernel_open_file_description *recycled = NULL;
     enum kernel_open_file_status status =
         cleanup && !files->record->retired &&
-        description->kind == KERNEL_OPEN_FILE_KIND_REGULAR
+        (description->kind == KERNEL_OPEN_FILE_KIND_REGULAR || description->kind == KERNEL_OPEN_FILE_KIND_PATH)
             ? kernel_open_file_release_recycle(&description, &recycled)
             : kernel_open_file_release(&description);
     if (recycled) kernel_files_return_cached_description(files, recycled);
@@ -1496,7 +1518,7 @@ enum kernel_files_status kernel_files_memfd(struct kernel_files *files,const cha
     KERNEL_FILES_RESERVATION_SCOPE(reservation);
     reservation.files=files;reservation.fd=fd;
     struct kernel_open_file_description *file=NULL;
-    error=kernel_open_file_create_memfd(files->heap,name,flags,&file);
+    error=kernel_open_file_create_memfd(files,name,flags,&file);
     if (error) { *result=error; return KERNEL_FILES_STATUS_OK; }
     status=kernel_files_install_new_owned_at(files,fd,
         (flags&KERNEL_MFD_CLOEXEC) ? KERNEL_FILES_FD_CLOEXEC : 0,&file);
