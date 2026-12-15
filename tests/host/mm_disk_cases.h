@@ -285,8 +285,12 @@ static void disk_mm_case(struct kernel_page_cache *cache,struct kernel_heap *hea
         struct kernel_mm_mapping absent;
         assert(kernel_mm_lookup(&parent,cold_private,&absent)==KERNEL_MM_STATUS_NOT_MAPPED);
     }
+    /* A private disk leaf keeps its backing identity in the PTE. Only
+     * shared aliases allocate a separate residency record. */
     disk_fail_heap=1;
-    assert(kernel_copy_to_user(&parent,cold_private,&byte,1,&done)==KERNEL_UACCESS_STATUS_FAULT && !done && !disk_fail_heap);
+    assert(!kernel_copy_to_user(&parent,cold_private,&byte,1,&done) && done==1 && disk_fail_heap==1);
+    disk_fail_heap=0;
+    assert(!kernel_mm_madvise(&parent,cold_private,BOAROS_PAGE_SIZE,4));
     /* 独立来源owner跨准备存活；fixed替换只能提交到新匿名VMA。 */
     disk_views[1]=&parent; assert(!kernel_mm_context(&parent,&disk_roots[1]));
     disk_target=cold_private; disk_capture=2; disk_resume=0; disk_entered[1]=0;
