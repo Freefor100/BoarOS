@@ -1,6 +1,7 @@
 # 时钟、高精度定时器与 vDSO 时间加速
 
-时间管理子系统为操作系统调度、文件时间戳、网络超时与用户态高精度计时提供统一的时间基准。BoarOS 在 `kernel/time.c`、`vdso/time.c`、`kernel/sched/posix_timer.c`、`kernel/sched/cpu_clock.c` 与 `fs/event_fd.c` 中实现了完整的 Linux 多时钟域模型、用户态无陷入快速读时钟（vDSO）、高精度睡眠、POSIX 定时器与时钟频率校时（`adjtimex`）。
+应用调用 `clock_gettime(CLOCK_MONOTONIC, &ts)` 测量一段操作的耗时时，通常只需要读取硬件计数器和内核维护的换算参数。为此，BoarOS 在进程地址空间中映射虚拟动态共享对象（Virtual Dynamic Shared Object，vDSO）。C 库可以直接调用其中的读时钟函数。设置时间、等待指定期限或查询线程执行时间时，内核还需要检查权限或访问调度状态，这些操作由系统调用处理。
+
 
 ---
 
@@ -10,6 +11,7 @@
 | :--- | :--- |
 | `kernel/time.c`、`kernel/syscall/time.c` | 全局时钟纪元（`time_epoch`）、`clock_gettime` / `clock_settime` / `adjtimex` 与高精度睡眠 |
 | `vdso/time.c`、`include/kernel/vdso.h` | 映射到用户空间的只读时钟数据页（`__boaros_vvar`）与无锁序列读（Seqlock）快路径 |
+| `vdso/services.c` | 处理器编号、RISC-V 硬件能力与指令缓存同步、短随机数请求 |
 | `kernel/sched/posix_timer.c` | POSIX 进程/线程定时器（`timer_create` ～ `timer_delete`）、墙钟/TAI/CPU 定时器平衡树 |
 | `kernel/sched/cpu_clock.c` | 进程与线程级动态 CPU 时间时钟编码与高精度 CPU 睡眠 |
 | `fs/event_fd.c` | 面向事件循环的定时器文件描述符（`timerfd_create` / `settime` / `gettime`） |
@@ -33,36 +35,44 @@ PL031 使用 32 位秒计数器，日期范围从 Unix 纪元到协调世界时�
 | **`CLOCK_REALTIME_COARSE`（5） / `MONOTONIC_COARSE`（6）** | 粗粒度滴答缓存时钟，无需读硬件计数器，极低延迟 | **vDSO 快路径** |
 | **`CLOCK_BOOTTIME`（7）** | 自系统启动以来的单调时间（当前与 `MONOTONIC` 一致） | **vDSO 快路径** |
 | **`CLOCK_REALTIME_ALARM`（8） / `BOOTTIME_ALARM`（9）** | 依赖平台硬件实时时钟（RTC）的闹钟域，设置定时需 `CAP_WAKE_ALARM` | 系统调用 |
-| **`CLOCK_TAI`（11）** | 国际原子时（UTC 叠加闰秒偏移，可通过 `adjtimex` 动态调整 TAI 偏移） | 系统调用 |
+| **`CLOCK_TAI`（11）** | 国际原子时（International Atomic Time，TAI）。内核把相对实时时钟的秒数偏移计入时间基准 | **vDSO 快路径** |
 | **`PROCESS_CPUTIME_ID` / `THREAD_CPUTIME_ID` 及动态编码时钟** | 统计指定进程组或线程实际消耗的 CPU 执行时间 | 系统调用 |
 
 ---
 
-## 二、vDSO 用户态无锁时钟快路径
+## 二、同一个时间查询为什么有两条调用路径
 
-高频日志、数据库事务和性能采样每秒可能调用数十万次 `clock_gettime`。为了省去“陷入内核 → 保存现场 → 恢复返回”的开销，BoarOS 将一块内核只读共享页（`vVAR`）与内嵌代码页（`vDSO`）自动映射进每个用户进程的地址空间：
+内核装入程序时，把共享代码页的起始地址写入进程辅助向量的 `AT_SYSINFO_EHDR` 项。代码页允许读取和执行，紧随其后的数据页 `[vvar]` 只允许用户读取。C 库按符号名和版本找到入口。RISC-V 和 LoongArch 使用 `__vdso_clock_gettime`，AArch64 使用 `__kernel_clock_gettime`。如果程序直接调用 `syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts)`，它会执行同一个时钟的内核查询路径。
 
 ```mermaid
-flowchart LR
-    Call["用户态调用 clock_gettime(clk_id, ts)"]
-    Check{"clk_id 是否属于<br/>0/1/4/5/6/7？"}
-    Fallback["回退至系统调用<br/>（TAI / ALARM / CPU 时钟）"]
-    SeqBegin["1. 原子读 __boaros_vvar.sequence<br/>（若为奇数说明内核正在更新，自旋等待）"]
-    FastPath{"是否为 COARSE 或<br/>未校频直算模式？"}
-    ReadCoarse["直接读取 coarse_monotonic_ns<br/>（无需访存硬件计时器）"]
-    ReadFast["读取硬件计数器 counter()<br/>用 Q32 定点乘法换算纳秒"]
-    ReadCalib["经 adjtimex 校频模式：<br/>按 kernel_clock_epoch 分段线性换算"]
-    SeqEnd["2. 再次校验 sequence 未变化<br/>一致则直接返回用户态，零陷入完成！"]
-
-    Call --> Check
-    Check -- "否" --> Fallback
-    Check -- "是" --> SeqBegin --> FastPath
-    FastPath -- "COARSE" --> ReadCoarse --> SeqEnd
-    FastPath -- "直算" --> ReadFast --> SeqEnd
-    FastPath -- "已校频" --> ReadCalib --> SeqEnd
+flowchart TD
+    Call["C 库选择用户态读时钟入口"] --> Kind{"查询哪一种时间？"}
+    Kind -->|粗粒度实时时钟或单调时钟| Coarse["读取内核上次发布的完整纳秒值"]
+    Kind -->|原始单调时钟| Raw["读取硬件计数器，按启动时确定的比例换算"]
+    Kind -->|实时时钟、单调时钟、启动时间或国际原子时| Seq["读到偶数序列号后，读取换算参数与计数器"]
+    Seq --> Stable{"序列号仍相同？"}
+    Stable -->|否| Seq
+    Stable -->|是| Apply["按采样时的时钟速率、校正量与偏移计算时间"]
+    Coarse --> Out["写入秒和纳秒字段"]
+    Raw --> Out
+    Apply --> Out
+    Kind -->|闹钟、进程或线程时钟及其他编号| Sys["调用内核，取得结果或错误码"]
 ```
 
-- **无锁序列同步（Seqlock）**：内核更新系统滴答或执行 `adjtimex` 校时时，先将 `__boaros_vvar.sequence` 递增为奇数，写完新纪元后再递增为偶数；用户态读者完全无需加锁，仅在读前后比对版本号即可保证读到一致快照。
+**读者为什么要核对序列号？** 假设应用正在读国际原子时，另一个进程调用 `adjtimex(&tx)`，其中 `tx.modes = ADJ_TAI`、`tx.constant = 37`，表示国际原子时比实时时钟快 37 秒。内核在更新期间把序列号置为奇数，更新完成后发布新的偶数序列号。读取者若跨过这次更新，就重新采样，避免把两次校时的参数组合在一起。内核预先算好实时时钟与国际原子时各自的偏移，读取者只选取所需的一项。
+
+**哪些读取可以省去重试？** 粗粒度时钟在每次时钟滴答时发布完整的 64 位时间值，调整实时时钟时也会更新相应值。读取者一次就能取得完整样本。原始单调时钟使用启动时确定的硬件计数频率。对于其他高精度时钟，只有校频或渐进校时生效时才读取完整的校时参数。
+
+**直接进入内核时执行什么？** `clock_gettime`、`clock_getres` 和 `gettimeofday` 在系统调用过滤与跟踪入口之后直接分派到时间处理函数。内核通过通用用户内存复制路径写回结果。目标跨越两页而后一页无法写入时，调用返回 `EFAULT`，已经写入前一页的内容保留。
+
+### 其他用户态入口
+
+| 调用 | 如何取得结果 |
+|---|---|
+| `__vdso_getcpu(&cpu, &node, NULL)` | LoongArch 在每个核启动时把逻辑核编号写入定时器标识寄存器，用户态用 `rdtime.d` 读取。RISC-V 单核直接返回 0，多核通过系统调用取得当前核编号。 |
+| `__vdso_riscv_hwprobe(pairs, count, 0, NULL, 0)` | RISC-V 在所有启动核上线后，按内核的硬件能力查询规则汇总编号 0 至 10 的结果。请求包含处理器集合、筛选标志，或快照尚未就绪时，转交内核查询。 |
+| `__vdso_flush_icache(start, end, flags)` | RISC-V 单核对有效标志执行 `fence.i`，让后续取指看到更新后的代码。多核由内核记录地址空间的指令更新代次，并根据 `flags` 决定同步范围。 |
+| `__vdso_getrandom` 或 AArch64 的 `__kernel_getrandom` | 每个线程使用单独的可回收状态区。短请求复用内核生成的随机字节，详见[随机数接口](../syscalls/security.md#getrandom)。 |
 
 ---
 
@@ -91,7 +101,7 @@ flowchart LR
 <details>
 <summary>展开查看：定向验证入口</summary>
 
-- **时钟驯服与 vDSO 一致性**：`tests/userland/clock-discipline.c`、`tests/diff-abi/`（coarse clock 与时间边界用例）。
+- [时钟校准检查](../../tests/userland/clock-discipline.c)在改变时钟速率后核对用户态与内核读数。[共享入口检查](../../tests/workloads/resource/vdso_time.c)核对符号版本、处理器迁移、随机数状态隔离、跨页输出和信号返回。
 - **POSIX 定时器、`timerfd` 与信号超时**：`tests/workloads/event/`、`tests/userland/ipc-fds.py`。
 - **CPU 记账与定时器迟到测量**：详见 [CPU 记账测量](../learning/cpu-accounting-cost.md)。
 

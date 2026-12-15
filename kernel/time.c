@@ -6,6 +6,9 @@
 #include <kernel/errno.h>
 #include <kernel/tick.h>
 #include <kernel/vdso.h>
+#if defined(__riscv)
+#include <arch/riscv/hwprobe.h>
+#endif
 
 #include <stdint.h>
 
@@ -124,21 +127,39 @@ static void store_epoch(struct kernel_clock_epoch *to,const struct kernel_clock_
 static struct kernel_raw_lock vvar_lock = {
     .rank = KERNEL_RAW_RANK_WAIT_QUEUE, .initialized = KERNEL_RAW_INITIALIZED
 };
-static struct kernel_vdso_time_data *vvar;
+static struct kernel_vdso_data *vvar;
 static struct physical_page_allocator *vvar_allocator;
 static uint64_t vvar_page;
 static uint32_t vvar_owners;
+static uint64_t random_generation;
+
+/* Keep generation across the last unmap. Only the epoch, never random
+ * material, is public. The same guard excludes retirement of the page. */
+void kernel_vdso_random_reseed(void)
+{
+    KERNEL_RAW_SCOPE(guard, &vvar_lock);
+    if (!++random_generation) ++random_generation;
+    if (vvar) __atomic_store_n(&vvar->random_generation, random_generation, __ATOMIC_RELEASE);
+}
+
+/* Each coarse query consumes exactly one independently published scalar. */
+static inline void publish_vvar_coarse(uint64_t now, uint64_t wall)
+{
+    __atomic_store_n(&vvar->coarse_monotonic_ns, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&vvar->coarse_realtime_ns, wall, __ATOMIC_RELAXED);
+}
 
 static void finish_vvar(void)
 {
     __atomic_store_n(&vvar->boot_realtime_ns, time_boot_realtime_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&vvar->boot_tai_ns, time_boot_realtime_ns +
+        (uint64_t)time_tai_offset * KERNEL_TIME_NS_PER_SECOND, __ATOMIC_RELAXED);
     __atomic_store_n(&vvar->minuteswest, time_timezone[0], __ATOMIC_RELAXED);
     __atomic_store_n(&vvar->dsttime, time_timezone[1], __ATOMIC_RELAXED);
     store_epoch(&vvar->epoch,&time_epoch);
     __atomic_store_n(&vvar->fast_multiplier,time_disciplined?0:time_multiplier,__ATOMIC_RELAXED);
-    vvar->coarse_resolution_ns = kernel_time_coarse_resolution_ns();
-    __atomic_store_n(&vvar->coarse_monotonic_ns,
-        __atomic_load_n(&time_coarse_monotonic_ns, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    uint64_t coarse = __atomic_load_n(&time_coarse_monotonic_ns, __ATOMIC_RELAXED);
+    publish_vvar_coarse(coarse, time_boot_realtime_ns + coarse);
     __atomic_store_n(&vvar->multiplier, time_multiplier, __ATOMIC_RELEASE);
     __atomic_add_fetch(&vvar->sequence, 1, __ATOMIC_RELEASE);
 }
@@ -167,9 +188,16 @@ int kernel_time_vvar_acquire(struct physical_page_allocator *allocator, uint64_t
         __builtin_trap();
     /* The whole page is exposed, so only publish a cleared allocation. */
     memset(pointer, 0, BOAROS_PAGE_SIZE);
+    struct kernel_vdso_data *data = pointer;
+    data->coarse_resolution_ns = kernel_time_coarse_resolution_ns();
+    data->online_cpus = kernel_cpu_get_boot_count();
+#ifdef __riscv
+    data->hwprobe_ready = riscv_hwprobe_snapshot(data->hwprobe);
+#endif
     {
         KERNEL_RAW_SCOPE(guard, &vvar_lock);
         if (!vvar) {
+            data->random_generation = random_generation;
             vvar = pointer;
             vvar_allocator = allocator;
             vvar_page = candidate;
@@ -326,13 +354,13 @@ void kernel_time_update_coarse(void)
     uint64_t now = kernel_time_monotonic_ns();
 #if KERNEL_HAS_VDSO_ELF
     KERNEL_RAW_SCOPE(guard, &vvar_lock);
-    if (vvar) __atomic_store_n(&vvar->coarse_monotonic_ns, now, __ATOMIC_RELAXED);
-    __atomic_store_n(&time_coarse_monotonic_ns, now, __ATOMIC_RELAXED);
-    publish_coarse_realtime(__atomic_load_n(&time_boot_realtime_ns, __ATOMIC_RELAXED) + now, 0U);
-#else
-    __atomic_store_n(&time_coarse_monotonic_ns, now, __ATOMIC_RELAXED);
-    publish_coarse_realtime(__atomic_load_n(&time_boot_realtime_ns, __ATOMIC_RELAXED) + now, 0U);
 #endif
+    uint64_t wall = __atomic_load_n(&time_boot_realtime_ns, __ATOMIC_RELAXED) + now;
+#if KERNEL_HAS_VDSO_ELF
+    if (vvar) publish_vvar_coarse(now, wall);
+#endif
+    __atomic_store_n(&time_coarse_monotonic_ns, now, __ATOMIC_RELAXED);
+    publish_coarse_realtime(wall, 0U);
 }
 
 int64_t kernel_time_coarse_realtime_second(void)

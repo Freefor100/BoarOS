@@ -33,7 +33,8 @@ void kernel_vma_set_clear_locks(struct kernel_vma_set *);
 #define KERNEL_VMA_THP_DENY 8192U
 #define KERNEL_VMA_THP_TRACKED 16384U
 #define KERNEL_VMA_MTE_FILE 32768U /* File backing allows a Normal-Tagged mapping. */
-#define KERNEL_VMA_ALL_FLAGS 65535U
+#define KERNEL_VMA_DROPPABLE 65536U
+#define KERNEL_VMA_ALL_FLAGS 131071U
 /* The VMA writer is held. Revalidate the fault snapshot and mark private backing. */
 /* Caller excludes edits and serializes concurrent history marks. This changes
  * fork provenance only and leaves the mapping generation unchanged. */

@@ -30,6 +30,7 @@
 #define LINUX_PROT_BTI UINT64_C(0x10)
 #define LINUX_PROT_MTE UINT64_C(0x20)
 #define LINUX_PROT_GROWSDOWN UINT64_C(0x01000000)
+#define LINUX_MAP_DROPPABLE UINT64_C(0x8)
 #define LINUX_MAP_PRIVATE UINT64_C(0x2)
 #define LINUX_MAP_SHARED UINT64_C(0x1)
 #define LINUX_MAP_TYPE_MASK UINT64_C(0xf)
@@ -204,7 +205,11 @@ enum kernel_syscall_status syscall_handle_mmap(
     }
     uint64_t mapping_type = flags & LINUX_MAP_TYPE_MASK;
     int type_error = 0;
-    if (mapping_type != LINUX_MAP_PRIVATE && mapping_type != LINUX_MAP_SHARED &&
+    if (mapping_type == LINUX_MAP_DROPPABLE) {
+        if (!(flags & LINUX_MAP_ANONYMOUS) ||
+            (flags & (LINUX_MAP_LOCKED | LINUX_MAP_HUGETLB | LINUX_MAP_GROWSDOWN)))
+            type_error = -KERNEL_EINVAL;
+    } else if (mapping_type != LINUX_MAP_PRIVATE && mapping_type != LINUX_MAP_SHARED &&
         (mapping_type != LINUX_MAP_SHARED_VALIDATE || (flags & LINUX_MAP_ANONYMOUS))) {
         type_error = -KERNEL_EINVAL;
     }
@@ -232,6 +237,7 @@ enum kernel_syscall_status syscall_handle_mmap(
     } else if ((flags & LINUX_MAP_FIXED_NOREPLACE) != 0U) {
         mm_flags = KERNEL_MM_MAP_FIXED_NOREPLACE;
     }
+    if (mapping_type == LINUX_MAP_DROPPABLE) mm_flags |= KERNEL_MM_MAP_DROPPABLE;
     if (flags & LINUX_MAP_LOCKED) mm_flags |= KERNEL_MM_MAP_LOCKED;
     if (flags & LINUX_MAP_GROWSDOWN) mm_flags |= KERNEL_MM_MAP_GROWSDOWN;
     if ((flags & LINUX_MAP_TYPE_MASK) == LINUX_MAP_SHARED)

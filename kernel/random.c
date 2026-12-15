@@ -1,4 +1,5 @@
 #include <kernel/random.h>
+#include <kernel/vdso.h>
 
 #include <arch/context.h>
 #include <kernel/blake2s.h>
@@ -138,7 +139,7 @@ void kernel_random_mix(const void *data, size_t size)
 {
     const uint8_t *p = data;
     uint8_t input[64];
-    if (!data) return;
+    if (!data || !size) return;
     while (size) {
         size_t n = size > 32U ? 32U : size;
         {
@@ -152,6 +153,9 @@ void kernel_random_mix(const void *data, size_t size)
         size -= n;
     }
     kernel_random_erase(input, sizeof(input));
+#if KERNEL_HAS_VDSO_ELF
+    if (kernel_random_ready()) kernel_vdso_random_reseed();
+#endif
 }
 
 void kernel_random_credit_bits(unsigned bits)
@@ -164,8 +168,12 @@ void kernel_random_credit_bits(unsigned bits)
         next=old+(bits<256U-old ? bits : 256U-old);
     } while (!__atomic_compare_exchange_n(&random_state.credited_bits,&old,next,0,
                                           __ATOMIC_RELEASE,__ATOMIC_RELAXED));
-    if (next==256U)
+    if (next==256U) {
+#if KERNEL_HAS_VDSO_ELF
+        kernel_vdso_random_reseed();
+#endif
         (void)kernel_wait_queue_wake_all(kernel_random_wait_queue());
+    }
     arch_interrupt_restore(irq);
 }
 

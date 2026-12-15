@@ -483,6 +483,20 @@ int main(void)
     CHECK(test_reclaim(17)==16&&test_detached==16);
     CHECK(test_reclaim(1)==1&&test_detached==1);
     CHECK(!kernel_mm_munmap(&mm,BASE,17*P));
+    /* Volatile state must survive a held pin and be zero after reclaim. */
+    CHECK(!map(BASE,P,RW,KERNEL_MM_MAP_DROPPABLE));
+    assert(!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_WRITE));
+    CHECK(!kernel_mm_pin_user_page(&mm,BASE,KERNEL_MM_WRITE,&lazy_pin));
+    *(unsigned char *)lazy_pin.page=0x79;
+    CHECK(!test_reclaim(1) && !test_detached);
+    kernel_mm_unpin_user_page(&lazy_pin);
+    CHECK(test_reclaim(1)==1 && test_detached==1);
+    assert(!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_READ));
+    CHECK(!kernel_mm_pin_user_page(&mm,BASE,KERNEL_MM_READ,&lazy_pin));
+    CHECK(!*(unsigned char *)lazy_pin.page);
+    kernel_mm_unpin_user_page(&lazy_pin);
+    CHECK(!kernel_mm_munmap(&mm,BASE,P));
+    CHECK(!test_reclaim(1) && !test_detached);
     /* Kernel writes use user-page pins; restoring protection and writes after
      * fork must not leave the new bytes eligible for later reclaim. */
     assert(!map(BASE,P,RW,0)&&!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_WRITE));

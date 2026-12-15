@@ -97,6 +97,7 @@
 - **参数与支持范围**：
   - `prot`：`PROT_NONE(0)` 或 `PROT_READ(1)`、`WRITE(2)`、`EXEC(4)` 组合；AArch64 另支持 `PROT_BTI(0x10)`（分支目标识别）与 `PROT_MTE(0x20)`（内存标记扩展）（含其它位 `-EINVAL`；遵循 `READ_IMPLIES_EXEC` 人格）。
   - `flags` 类型：`MAP_SHARED(1)`、`PRIVATE(2)`、`SHARED_VALIDATE(3，禁匿名、未知修饰位返 -EOPNOTSUPP)`；修饰位：`FIXED(0x10)`、`FIXED_NOREPLACE(0x100000)`、`ANONYMOUS(0x20)`、`GROWSDOWN(0x100)`、`DENYWRITE(0x800)`、`EXECUTABLE(0x1000)`、`LOCKED(0x2000)`、`NORESERVE(0x4000)`、`POPULATE(0x8000)`、`NONBLOCK(0x10000)`、`STACK(0x20000)` 与 `HUGETLB(0x40000，仅 0 或默认大页阶)`。
+  - `mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_DROPPABLE | MAP_ANONYMOUS, -1, 0)` 申请可丢弃的私有匿名内存。`MAP_DROPPABLE`（0x08）是独立的映射类型。内存紧张时，内核可以收回未锁定且没有其他人持有的页，再次访问时得到零页。子进程继承地址范围并从零页开始。这些页排除在核心转储之外。与 `MAP_LOCKED`、`MAP_HUGETLB` 或 `MAP_GROWSDOWN` 组合，以及对该范围请求 `MADV_KEEPONFORK` 或 `MADV_DODUMP` 都会返回 `EINVAL`。
   - `fd` 后备支持常规文件、`/dev/zero`、大页文件、`memfd_secret`、`io_uring`、`bpf` 数组与 `AF_PACKET` 环形区（其它类型返 `-ENODEV`；特殊对象需 `MAP_SHARED` 且除 `secretmem` 外禁用 `PROT_EXEC`）。
 
 ## `map_shadow_stack`
