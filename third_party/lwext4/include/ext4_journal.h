@@ -81,6 +81,9 @@ struct jbd_buf {
 	bool fresh_copy;
 	bool fresh_block;
 	bool accepted_super; /* Typed publication put the accepted fs->sb here. */
+    /* First modification in 32-byte units. End zero selects the bitmap
+     * for multiple marks and deferred superblock writes. */
+    uint16_t patch_first, patch_end;
 	struct ext4_block block;
 	struct jbd_trans *trans;
 	/* Prepare borrows the index identity; accepted access is queued in it. */
@@ -147,6 +150,13 @@ struct jbd_parent_times {
     bool super_available;
 };
 
+/* A regular create normally edits the descriptor, inode bitmap, inode
+ * table and directory leaf. Borrow only pairs already in the cache. */
+struct jbd_create_buffers {
+    struct jbd_buf *records[4];
+    unsigned count;
+};
+
 struct jbd_trans {
 	struct ext4_operation operation;
 	uint32_t trans_id;
@@ -185,6 +195,7 @@ struct jbd_trans {
 	struct jbd_parent_times parent_times;
 	ext4_fsblk_t file_allocation_end;
 	ext4_fsblk_t recycled_first;
+    struct jbd_create_buffers *create_buffers;
 };
 
 struct jbd_journal {
@@ -272,6 +283,14 @@ int jbd_trans_set_tree_dirty_range(struct jbd_trans *trans,
     struct ext4_block *block, uint32_t offset, uint32_t length, uint64_t tree_key);
 bool jbd_trans_first_tree_copy_checked(struct jbd_trans *,
     const struct ext4_block *, uint64_t tree_key, uint32_t length);
+static inline uint32_t jbd_range_map_words(const struct jbd_journal *journal)
+{ return (journal->block_size + 2047U) / 2048U; }
+static inline size_t jbd_private_record_size(const struct jbd_journal *journal)
+{
+    size_t words = jbd_range_map_words(journal);
+    return sizeof(struct jbd_buf) + 2 * words * sizeof(uint64_t);
+}
+void jbd_take_create_buffers(struct jbd_trans *, struct jbd_create_buffers *);
 /* Obtain a private replacement before changing a buffer. */
 int jbd_trans_get_write_access(struct jbd_trans *trans,
 			       struct ext4_block *block);

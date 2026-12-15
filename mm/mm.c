@@ -2140,7 +2140,17 @@ static enum kernel_mm_status mm_fork_impl(
             uint32_t targets;
             {
                 KERNEL_RAW_WRITE_SCOPE(guard, &source_record->metadata);
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+                /* Fork only write-protects the parent's existing leaves. No
+                 * physical pages or tables retire here. Active users must
+                 * fence before child publication. A dormant tag or kernel
+                 * borrower cannot write user data and checks this generation
+                 * after joining the active set on its next user activation. */
+                mm_generation_advance(&source_record->tlb_generation);
+                targets = mm_sync_targets(source_record, 0);
+#else
                 targets = note_tlb_change_locked(source_record, &batch, 0);
+#endif
             }
             finish_tlb_change(source_record, &batch, targets, 0, UINT64_MAX, 0);
         }
@@ -6275,9 +6285,11 @@ static void release_borrowed_root(struct kernel_cpu *cpu)
     physical_page_release_batch(allocator,pages,2);
 }
 
+enum mm_switch_mode { MM_SWITCH_EXPLICIT, MM_SWITCH_TASK, MM_SWITCH_EXIT };
 static enum kernel_mm_status activate_mm(const struct kernel_mm *next,
-    uint64_t kernel_context,int borrow_kernel_root)
+    uint64_t kernel_context, enum mm_switch_mode mode)
 {
+    int borrow_kernel_root = mode == MM_SWITCH_TASK;
     /* 在整个本地交接期间不允许被抢占；这里不分配、不进固件、无两个MM锁嵌套。 */
     uintptr_t irq = arch_interrupt_save();
     struct kernel_cpu *cpu = kernel_cpu_current();
@@ -6416,7 +6428,18 @@ user_active:
     }
     else {
 #if defined(__riscv)
-        if (riscv_sv39_switch_kernel_context(kernel_context, logical) != ARCH_MMU_STATUS_OK) {
+        /* On the last user exit the hart is already switching to the
+         * kernel root. Fence all old walks here instead of having the
+         * reaper request another fence on this hart. A borrowed root
+         * stays installed and must retain its residency bit. */
+        if (mode == MM_SWITCH_EXIT && previous && riscv_sv39_asid_count[logical]) {
+            if (riscv_sv39_switch_satp(kernel_context) != ARCH_MMU_STATUS_OK) {
+                status = KERNEL_MM_STATUS_ADDRESS_SPACE;
+                goto out;
+            }
+            COST_ADD(MM_ACTIVATE_TLB_FULL_FLUSHES, 1);
+            __atomic_fetch_and(&previous->space.asid_residency, ~(1U << logical), __ATOMIC_SEQ_CST);
+        } else if (riscv_sv39_switch_kernel_context(kernel_context, logical) != ARCH_MMU_STATUS_OK) {
 #else
         if (arch_mmu_switch_context(kernel_context) != ARCH_MMU_STATUS_OK) {
 #endif
@@ -6474,10 +6497,15 @@ unsigned kernel_mm_membarrier_active(const struct kernel_mm *mm)
 }
 
 enum kernel_mm_status kernel_mm_activate(const struct kernel_mm *next,uint64_t kernel_context)
-{ return activate_mm(next,kernel_context,0); }
+{ return activate_mm(next,kernel_context,MM_SWITCH_EXPLICIT); }
 
 enum kernel_mm_status kernel_mm_activate_for_task(const struct kernel_mm *next,uint64_t kernel_context)
-{ return activate_mm(next,kernel_context,1); }
+{ return activate_mm(next,kernel_context,MM_SWITCH_TASK); }
+
+#if defined(__riscv) && BOAROS_MAX_CPUS > 1
+enum kernel_mm_status kernel_mm_leave_for_exit(uint64_t kernel_context)
+{ return activate_mm(NULL,kernel_context,MM_SWITCH_EXIT); }
+#endif
 
 #if BOAROS_MAX_CPUS > 1 && (defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH))
 void kernel_mm_drop_borrowed_context(const void *record)

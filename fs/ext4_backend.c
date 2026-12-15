@@ -715,7 +715,10 @@ static struct lwext4_staged_inode *stage_inode(struct lwext4_mount_adapter *adap
         } else {
             *record=(struct lwext4_staged_inode){.next=operation->staged_inodes,
                 .node=(struct lwext4_node *)base,.journal=journal};
-            if (kernel_vfs_node_acquire(base)) __builtin_trap();
+            /* Transfer the lookup pin to the staged record. An explicitly
+             * supplied owner remains borrowed from the caller. */
+            if (pin) pin = NULL;
+            else if (kernel_vfs_node_acquire(base)) __builtin_trap();
             operation->staged_inodes=record;
         }
     }

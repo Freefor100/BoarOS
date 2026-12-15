@@ -5691,18 +5691,7 @@ void kernel_page_cache_finish_mapping_write(struct kernel_page_cache *cache,stru
     *reservation=(struct kernel_page_cache_reservation){0};
 }
 
-#if BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1
-struct cached_write_workspace {
-    struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
-    union {
-        struct kernel_page_cache_write_borrow writers[KERNEL_MM_USER_READ_BATCH];
-        void *append[KERNEL_MM_USER_READ_BATCH];
-    };
-};
-_Static_assert(sizeof(struct cached_write_workspace) <= BOAROS_PAGE_SIZE,
-    "write descriptors fit in the task I/O page");
-
-static unsigned cached_user_batch(const struct kernel_vfs_write_source *source,
+static inline unsigned cached_user_batch(const struct kernel_vfs_write_source *source,
     uint64_t offset, size_t limit, uint64_t *address)
 {
     if (!source->mm || source->user.count != 1 || source->user.index ||
@@ -5721,6 +5710,17 @@ static unsigned cached_user_batch(const struct kernel_vfs_write_source *source,
 #endif
     return pages > maximum ? maximum : (unsigned)pages;
 }
+
+#if BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1
+struct cached_write_workspace {
+    struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
+    union {
+        struct kernel_page_cache_write_borrow writers[KERNEL_MM_USER_READ_BATCH];
+        void *append[KERNEL_MM_USER_READ_BATCH];
+    };
+};
+_Static_assert(sizeof(struct cached_write_workspace) <= BOAROS_PAGE_SIZE,
+    "write descriptors fit in the task I/O page");
 
 /* One offset applies to the entire contiguous source. Consecutive destination
  * pages borrow the shared boundary page once and still copy in file order. */

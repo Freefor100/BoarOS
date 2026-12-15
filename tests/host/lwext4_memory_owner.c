@@ -292,6 +292,48 @@ static void ordered_batch_outlives_stop(unsigned size)
     jbd_memory_put(owner);assert(!live && account.references==1);
 }
 
+static void create_buffer_reuse(unsigned size)
+{
+    struct jbd_journal journal;
+    start(&journal,size,1024*1024);
+    jbd_memory_set_grouped(&journal,true);
+    struct jbd_trans trans={.journal=&journal};
+    struct jbd_create_buffers batch;
+    size_t bytes=jbd_private_record_size(&journal);
+    for (unsigned n=1;n<=4;n++) {
+        for (unsigned i=0;i<n;i++) {
+            void *control=NULL;
+            struct jbd_image *image=jbd_image_alloc_control(&journal,bytes,&control);
+            assert(control && image);
+            memset(control,0xa7,bytes);
+            batch.records[i]=control;
+            batch.records[i]->after=image;
+        }
+        jbd_return_merged_buffers(batch.records,n);
+        unsigned before=calls, acquisitions=0;
+        size_t charge=jbd_memory_cached(&journal);
+        count_metadata_locks=&acquisitions;
+        jbd_take_create_buffers(&trans,&batch);
+        count_metadata_locks=NULL;
+        assert(acquisitions==1 && calls==before && batch.count==n && trans.create_buffers==&batch);
+        assert(!jbd_memory_cached(&journal) && jbd_memory_used(&journal)==charge);
+        for (unsigned i=0;i<n;i++) {
+            struct jbd_buf *jb=batch.records[i];
+            assert(jb->after->active && jb->after->payload.references==1);
+            assert(!jb->modified && !jb->block_rec && !jb->dirty_ranges[0]);
+        }
+        trans.create_buffers=NULL;
+        /* Return the unused suffix on abort, then the consumed records. */
+        jbd_return_merged_buffers(batch.records,n-1);
+        jbd_return_merged_buffers(&batch.records[n-1],1);
+        assert(jbd_memory_cached(&journal)==charge);
+        jbd_trim_cache(&journal,0);
+        assert(!jbd_memory_used(&journal));
+    }
+    jbd_memory_stop(&journal);
+    assert(!live);
+}
+
 static void ordered_batch_releases_independent_sources(unsigned size)
 {
     struct jbd_journal journal;
@@ -424,6 +466,7 @@ int main(int argc,char **argv)
 {
     assert(argc==2);unsigned size=(unsigned)strtoul(argv[1],NULL,10);assert(size==1024 || size==4096);
     payload_outlives_record_and_stop(size);pools_and_failed_allocations(size);transaction_controls_reuse(size);
+    create_buffer_reuse(size);
     ordered_batch_releases_independent_sources(size);
     concurrent_reservation(size);borrowed_source_outlives_stop(size);
     ordered_batch_outlives_stop(size);

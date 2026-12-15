@@ -408,22 +408,22 @@ static int lookup(struct kernel_vfs_instance *instance, uint64_t parent, const c
     if (!e) return -KERNEL_ENOENT;
     *id = e->inode->number; if (mode) *mode = e->inode->mode; return 0;
 }
-static int publish_inode(struct kernel_vfs_mount *mount, struct tmp_inode *i,
-    struct kernel_vfs_node *n, struct kernel_vfs_file *file)
+static void bind_inode(struct tmp_inode *i, struct kernel_vfs_node *n)
 {
     n->inode = i->number; n->mode = i->mode; n->uid=i->uid; n->gid=i->gid; n->size = i->size; n->max_size = INT64_MAX;
     n->attributes=i->attributes;
     n->backend_data=i; n->memory=i->memory; n->hugetlb=i->hugetlb; i->handles++;
     n->memfd=i->memfd; n->unlinked=i->memfd;
     n->file_seals=i->memfd ? i->initial_seals : KERNEL_SEAL_SEAL;
-    return kernel_vfs_publish_node(mount, n, file, 0);
 }
 static int open_known_inode(struct kernel_vfs_mount *mount,struct tmp_mount *m,
     struct tmp_inode *i,struct kernel_vfs_file *file)
 {
     struct kernel_vfs_node *n = NULL;
     int error = allocate(m, sizeof(*n), (void **)&n);
-    return error ? error : publish_inode(mount, i, n, file);
+    if (error) return error;
+    bind_inode(i, n);
+    return kernel_vfs_publish_node(mount, n, file, 0);
 }
 static int open_inode(struct kernel_vfs_mount *mount, const char *path, uint64_t id,
                        uint32_t mode, struct kernel_vfs_file *file)
@@ -1139,11 +1139,8 @@ int kernel_tmpfs_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
     i->initial_seals=(flags&KERNEL_MFD_NOEXEC_SEAL) ? KERNEL_SEAL_EXEC :
         (flags&KERNEL_MFD_ALLOW_SEALING) ? 0 : KERNEL_SEAL_SEAL;
     /* Publication consumes storage, including rollback through close_node. */
-    result=publish_inode(&m->mount,i,&storage->node,file);
-    if (result) return result;
-    result=kernel_vfs_attach_unnamed_path(file,name);
-    if (result && kernel_vfs_close(file)) __builtin_trap();
-    return result;
+    bind_inode(i, &storage->node);
+    return kernel_vfs_publish_memfd(&m->mount, &storage->node, file, name);
 }
 
 int kernel_tmpfs_file_seals(struct kernel_vfs_file *file,int add,uint32_t seals)

@@ -4957,9 +4957,15 @@ static struct kernel_vfs_path *reuse_path_locked(struct kernel_vfs_mount *mount,
     return path;
 }
 
-static int path_publish(struct kernel_vfs_mount *mount, struct kernel_vfs_dentry **entry_owner,
-    struct kernel_vfs_path **owner, struct kernel_vfs_path *path, bool *covered)
+static int path_wrap_new(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry **entry_owner,
+    struct kernel_vfs_path **owner,bool nosleep,bool *covered)
 {
+    struct kernel_vfs_instance *instance=mount->private_data;
+    struct kernel_vfs_path *path=NULL;
+    enum kernel_heap_status allocation = nosleep
+        ? kernel_heap_allocate_zeroed_nosleep(instance->heap,1,sizeof(*path),(void **)&path)
+        : kernel_heap_allocate_zeroed(instance->heap,1,sizeof(*path),(void **)&path);
+    if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     struct kernel_vfs_path *existing=NULL;
     path->dentry=*entry_owner;
     int result=0;
@@ -4980,21 +4986,9 @@ static int path_publish(struct kernel_vfs_mount *mount, struct kernel_vfs_dentry
             }
         }
     }
-    if ((existing || result) && !path->embedded) kernel_heap_release(path->heap,path);
+    if (existing || result) kernel_heap_release(instance->heap,path);
     if (!result) *owner=existing ? existing : path;
     return result;
-}
-static int path_wrap_new(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry **entry_owner,
-    struct kernel_vfs_path **owner,bool nosleep,bool *covered)
-{
-    struct kernel_vfs_instance *instance=mount->private_data;
-    struct kernel_vfs_path *path=NULL;
-    enum kernel_heap_status allocation = nosleep
-        ? kernel_heap_allocate_zeroed_nosleep(instance->heap,1,sizeof(*path),(void **)&path)
-        : kernel_heap_allocate_zeroed(instance->heap,1,sizeof(*path),(void **)&path);
-    if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
-    path->heap=instance->heap;
-    return path_publish(mount,entry_owner,owner,path,covered);
 }
 static int path_wrap_borrowed(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *entry,
     struct kernel_vfs_path **owner,bool nosleep)
@@ -5017,19 +5011,16 @@ static int path_wrap(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *en
     return path_wrap_borrowed(mount,entry,owner,false);
 }
 
-static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
-    struct kernel_vfs_dentry *parent)
+static int prepare_unnamed_entry(struct kernel_vfs_instance *instance, const char *name,
+    struct kernel_vfs_dentry **owner, struct kernel_vfs_path **location)
 {
-    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
-    if (!node || file->path) return -KERNEL_EINVAL;
-    struct kernel_vfs_instance *instance=node->instance;
     size_t length=strlen(name)+1;
     struct kernel_vfs_dentry *entry;
     /* A memfd's initial location can only live while it pins its nameless
      * dentry. Other mount views still allocate independent locations. */
     const size_t align = _Alignof(struct kernel_vfs_path);
     size_t path_offset = (sizeof(*entry) + length + align - 1) & ~(align - 1);
-    size_t bytes = node->memfd ? path_offset + sizeof(struct kernel_vfs_path) : sizeof(*entry)+length;
+    size_t bytes = location ? path_offset + sizeof(struct kernel_vfs_path) : sizeof(*entry)+length;
     enum kernel_heap_status allocation=kernel_heap_allocate_zeroed(instance->heap,1,
         bytes,(void **)&entry);
     if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
@@ -5038,6 +5029,24 @@ static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
     entry->detached=1;
     entry->name=entry->initial_name;
     memcpy(entry->name,name,length);
+    if (location) {
+        *location=(void *)((unsigned char *)entry+path_offset);
+        (*location)->embedded=true;
+        (*location)->dentry=entry;
+    }
+    *owner=entry;
+    return 0;
+}
+
+static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
+    struct kernel_vfs_dentry *parent)
+{
+    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
+    if (!node || file->path) return -KERNEL_EINVAL;
+    struct kernel_vfs_instance *instance=node->instance;
+    struct kernel_vfs_dentry *entry;
+    int result=prepare_unnamed_entry(instance,name,&entry,NULL);
+    if (result) return result;
     {
         KERNEL_LOCK_SCOPE(io);
         kernel_vfs_node_lock(node,&io,1);
@@ -5058,18 +5067,10 @@ static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
     }
     /* A new disconnected dentry has no previous location. Transfer its
      * reference directly to the path on successful publication. */
-    int result;
-    if (node->memfd) {
-        struct kernel_vfs_path *path=(void *)((unsigned char *)entry+path_offset);
-        path->embedded=true;
-        result=path_publish(file->mount,&entry,&file->path,path,NULL);
-    } else result=path_wrap_new(file->mount,&entry,&file->path,false,NULL);
+    result=path_wrap_new(file->mount,&entry,&file->path,false,NULL);
     dentry_release(&entry);
     return result;
 }
-
-int kernel_vfs_attach_unnamed_path(struct kernel_vfs_file *file,const char *name)
-{ return attach_unnamed_path_at(file,name,NULL); }
 
 int kernel_vfs_path_root(struct kernel_vfs_mount *mount,struct kernel_heap *heap,struct kernel_vfs_path **owner)
 {
@@ -8084,19 +8085,25 @@ static struct kernel_vfs_node *node_balance(struct kernel_vfs_node *node)
     return node;
 }
 static struct kernel_vfs_node *node_index_insert(struct kernel_vfs_node *root,
-                                                 struct kernel_vfs_node *node)
+    struct kernel_vfs_node *node, struct kernel_vfs_node **existing)
 {
     if (!root) { node->index_height = 1; return node; }
-    if (node->inode < root->inode) root->index_left = node_index_insert(root->index_left, node);
-    else if (node->inode > root->inode) root->index_right = node_index_insert(root->index_right, node);
-    else {
-        if (!root->retired && !root->closed) __builtin_trap();
+    if (node->inode == root->inode) {
+        if (!root->retired && !root->closed) {
+            *existing = root;
+            return root;
+        }
         /* Disk inode reuse replaces only the index entry. The retired node
          * keeps its actual file/cache owners and enumeration link. */
         node->index_left = root->index_left; node->index_right = root->index_right;
         root->index_left = root->index_right = 0; root->index_height = 0;
         return node_balance(node);
     }
+    struct kernel_vfs_node **child = node->inode < root->inode ?
+        &root->index_left : &root->index_right;
+    struct kernel_vfs_node *updated = node_index_insert(*child, node, existing);
+    if (*existing) return root;
+    *child = updated;
     return node_balance(root);
 }
 static struct kernel_vfs_node *node_index_pop_min(struct kernel_vfs_node *root,
@@ -9677,70 +9684,49 @@ static int discard_unpublished_node(struct kernel_vfs_node *node)
     return result;
 }
 
-int kernel_vfs_publish_node(struct kernel_vfs_mount *mount,
-    struct kernel_vfs_node *node, struct kernel_vfs_file *file, int creating)
+static void prepare_node(struct kernel_vfs_instance *instance, struct kernel_vfs_node *node,
+    unsigned opens)
 {
-    struct kernel_vfs_instance *instance = mount->private_data;
-    struct kernel_vfs_node *existing;
     node->instance = instance;
     node->mount = &instance->backend_mount;
-    __atomic_store_n(&node->references,1,__ATOMIC_RELEASE);
-    node->open_files = 1;
+    __atomic_store_n(&node->references,opens,__ATOMIC_RELEASE);
+    node->open_files = opens;
     bool layered = instance->ops->data_file != NULL;
-    kernel_mutex_init(&node->write_operation, layered ? 11 : 15, (uintptr_t)node);
-    kernel_rwlock_init(&node->namespace_lock, 21, (uintptr_t)node->inode);
+    kernel_rwlock_init_zeroed(&node->write_operation.lock, layered ? 11 : 15, (uintptr_t)node);
+    kernel_rwlock_init_zeroed(&node->namespace_lock, 21, (uintptr_t)node->inode);
     node->namespace_lock.metadata.rank=KERNEL_RAW_RANK_DIRECTORY_PERMISSION;
-    kernel_rwlock_init(&node->io_lock, layered ? 15 : 30, (uintptr_t)node);
+    kernel_rwlock_init_zeroed(&node->io_lock, layered ? 15 : 30, (uintptr_t)node);
 #if BOAROS_MAX_CPUS > 1
     kernel_raw_lock_init(&node->cache_index_lock, KERNEL_RAW_RANK_CACHE_INDEX);
 #endif
     kernel_file_mapping_init(node);
     kernel_record_lock_state_init(&node->record_locks);
-    kernel_task_lock_guard irq = {0};
-    kernel_task_lock_acquire(&kernel_vfs_state_lock, &irq);
-    existing = kernel_vfs_node_find(instance, node->inode);
-    int pin_error = existing ? (existing->references == UINT32_MAX ? -KERNEL_EOVERFLOW :
-                               kernel_vfs_node_acquire(existing)) : 0;
-    if (!existing && instance->external_files != UINT32_MAX) {
-        /* Prepare outside protection, then find and publish together. */
-        node->next = instance->nodes;
-        node->previous = &instance->nodes;
-        if (node->next) node->next->previous = &node->next;
-        instance->nodes = node;
-        if (node->inode>=instance->stat_gap_first && node->inode<instance->stat_gap_end)
-            instance->stat_gap_end=instance->stat_gap_first;
-        instance->node_index = node_index_insert(instance->node_index, node);
-        instance->node_count++;
-        uint64_t sequence=__atomic_load_n(&instance->node_publications,__ATOMIC_RELAXED)+1U;
-        if (!sequence) __builtin_trap();
-        __atomic_store_n(&instance->node_publications,sequence,__ATOMIC_RELEASE);
-    } else if (!existing) pin_error=-KERNEL_EOVERFLOW;
-    kernel_task_lock_release(&irq);
-    if (existing) {
-        struct kernel_vfs_node *pin __attribute__((cleanup(release_node_pin))) =
-            pin_error ? 0 : existing;
-        if (pin_error) {
-            int error = discard_unpublished_node(node);
-            return error ? error : pin_error;
-        }
-        KERNEL_LOCK_SCOPE(existing_guard);
-        kernel_vfs_node_lock(existing, &existing_guard, 1);
-        int busy = creating && existing->exec_users;
-        int error = discard_unpublished_node(node);
-        if (error) return busy ? -KERNEL_ETXTBSY : error;
-        if (busy) return -KERNEL_ETXTBSY;
-        if (__atomic_load_n(&existing->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
-            __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
-            return -KERNEL_EOVERFLOW;
-        __atomic_fetch_add(&existing->open_files, 1U, __ATOMIC_ACQ_REL);
-        node = existing;
-        pin = 0;
-    } else {
-        if (pin_error) {
-            int error = discard_unpublished_node(node);
-            return error ? error : pin_error;
-        }
-    }
+}
+
+/* Insert or return the live incarnation in one descent. The stat lookup
+ * gap and the enumeration list change only for a new index owner. */
+static struct kernel_vfs_node *publish_node_locked(struct kernel_vfs_instance *instance,
+    struct kernel_vfs_node *node)
+{
+    struct kernel_vfs_node *existing = NULL;
+    instance->node_index = node_index_insert(instance->node_index, node, &existing);
+    if (existing) return existing;
+    node->next = instance->nodes;
+    node->previous = &instance->nodes;
+    if (node->next) node->next->previous = &node->next;
+    instance->nodes = node;
+    if (node->inode>=instance->stat_gap_first && node->inode<instance->stat_gap_end)
+        instance->stat_gap_end=instance->stat_gap_first;
+    instance->node_count++;
+    uint64_t sequence=__atomic_load_n(&instance->node_publications,__ATOMIC_RELAXED)+1U;
+    if (!sequence) __builtin_trap();
+    __atomic_store_n(&instance->node_publications,sequence,__ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void bind_open_node(struct kernel_vfs_file *file, struct kernel_vfs_node *node,
+    struct kernel_vfs_mount *mount)
+{
     file->private_data = node;
     file->mount = mount;
     file->size = node->size;
@@ -9748,9 +9734,88 @@ int kernel_vfs_publish_node(struct kernel_vfs_mount *mount,
     file->state = VFS_FILE_STATE_LIVE;
     file->write_lease = 0;
     file->exec_lease = 0;
+}
+
+int kernel_vfs_publish_node(struct kernel_vfs_mount *mount,
+    struct kernel_vfs_node *node, struct kernel_vfs_file *file, int creating)
+{
+    struct kernel_vfs_instance *instance = mount->private_data;
+    struct kernel_vfs_node *existing = NULL;
+    prepare_node(instance, node, 1);
+    int error = 0;
+    {
+        KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+        if (__atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
+            error = -KERNEL_EOVERFLOW;
+        else if ((existing = publish_node_locked(instance, node)))
+            error = __atomic_load_n(&existing->references, __ATOMIC_RELAXED) == UINT32_MAX ?
+                -KERNEL_EOVERFLOW : kernel_vfs_node_acquire(existing);
+        else {
+            __atomic_fetch_add(&instance->external_files, 1, __ATOMIC_RELAXED);
+            if (!mount->backend_owner && kernel_vfs_mount_view_acquire_locked(mount))
+                __builtin_trap();
+        }
+    }
+    if (error) {
+        int cleanup = discard_unpublished_node(node);
+        return cleanup ? cleanup : error;
+    }
+    if (!existing) {
+        bind_open_node(file, node, mount);
+        file->location_owner = !mount->backend_owner;
+        return 0;
+    }
+
+    {
+        struct kernel_vfs_node *pin __attribute__((cleanup(release_node_pin))) = existing;
+        KERNEL_LOCK_SCOPE(existing_guard);
+        kernel_vfs_node_lock(existing, &existing_guard, 1);
+        int busy = creating && existing->exec_users;
+        error = discard_unpublished_node(node);
+        if (busy) return -KERNEL_ETXTBSY;
+        if (error) return error;
+        if (__atomic_load_n(&existing->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
+            __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
+            return -KERNEL_EOVERFLOW;
+        __atomic_fetch_add(&existing->open_files, 1U, __ATOMIC_ACQ_REL);
+        pin = NULL;
+    }
+    bind_open_node(file, existing, mount);
     __atomic_fetch_add(&instance->external_files, 1, __ATOMIC_RELAXED);
     file_location_acquire(file);
     return 0;
+}
+
+int kernel_vfs_publish_memfd(struct kernel_vfs_mount *mount, struct kernel_vfs_node *node,
+    struct kernel_vfs_file *file, const char *name)
+{
+    /* The private mount assigns a fresh inode number. Both the open file
+     * and its dentry can own their references before anyone sees the node.
+     * The path pins the view for the file, as on a resolved open. */
+    struct kernel_vfs_instance *instance = mount->private_data;
+    struct kernel_vfs_dentry *entry = NULL;
+    struct kernel_vfs_path *path;
+    prepare_node(instance, node, 2);
+    int result = prepare_unnamed_entry(instance, name, &entry, &path);
+    if (!result) {
+        bind_open_node(&entry->file, node, &instance->backend_mount);
+        KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+        if (__atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) <= UINT32_MAX-2) {
+            struct kernel_vfs_path *existing = NULL;
+            if (publish_node_locked(instance, node)) __builtin_trap();
+            __atomic_fetch_add(&instance->external_files, 2, __ATOMIC_RELAXED);
+            mount->path_index = location_index_insert(mount->path_index, path, &existing);
+            if (existing) __builtin_trap();
+            bind_indexed_path_locked(path, mount, entry);
+            *file = path->file;
+            file->path = path;
+            return 0;
+        }
+        result = -KERNEL_EOVERFLOW;
+    }
+    if (entry) kernel_heap_release(instance->heap, entry);
+    int cleanup = discard_unpublished_node(node);
+    return cleanup ? cleanup : result;
 }
 
 uint64_t *kernel_vfs_node_shared_write_counter(struct kernel_vfs_node *node,int *sealed)

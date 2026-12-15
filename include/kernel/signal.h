@@ -309,8 +309,9 @@ enum kernel_signal_status kernel_signal_unshare_for_exec(struct kernel_task *tas
 int kernel_signal_wants_sigchld(const struct kernel_task *parent);
 int kernel_signal_child_autoreap(const struct kernel_task *parent, uint32_t exit_signal);
 
-/* Child state transitions wake wait4 and optionally raise SIGCHLD. */
-void kernel_signal_notify_child_exit(struct kernel_task *child);
+/* Exit publishers wake waiters after making the exit report selectable
+ * or detaching an automatically reaped child. */
+void kernel_signal_send_child_exit(struct kernel_task *child);
 void kernel_signal_notify_child_stop(struct kernel_task *child,
                                      int continued);
 

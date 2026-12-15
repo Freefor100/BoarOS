@@ -110,6 +110,18 @@ static inline int kernel_rwlock_busy_locked(const struct kernel_rwlock *lock, in
 
 /* I/O owner of the executing task, or the bootstrap context before scheduling. */
 struct kernel_io_context *kernel_io_context_current(void);
+/* The enclosing allocation has already cleared links, counts and lock words. */
+static inline void kernel_rwlock_init_zeroed(struct kernel_rwlock *lock, uint32_t rank,
+    uintptr_t key)
+{
+    lock->metadata.rank = KERNEL_RAW_RANK_OBJECT;
+    lock->metadata.initialized = KERNEL_RAW_INITIALIZED;
+    lock->waiters.initialized = KERNEL_WAIT_QUEUE_INITIALIZED;
+    lock->waiters.lock.rank = KERNEL_RAW_RANK_WAIT_QUEUE;
+    lock->waiters.lock.initialized = KERNEL_RAW_INITIALIZED;
+    lock->rank = rank;
+    lock->key = key;
+}
 void kernel_rwlock_init(struct kernel_rwlock *lock, uint32_t rank, uintptr_t key);
 int kernel_rwlock_try_read(struct kernel_rwlock *lock, struct kernel_lock_guard *guard);
 /* 不登记等待者，不越过pending/handoff；忙时guard及IRQ状态不变。
