@@ -960,7 +960,7 @@ static size_t read_cached_user(const struct kernel_vfs_file *backing,struct kern
 
 #if BOAROS_MAX_CPUS == 1
 static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_description *file,
-    const struct kernel_uaccess_iov_cursor *cursor,uint64_t request)
+    const struct kernel_uaccess_iov_cursor *cursor,uint64_t request,bool vector)
 {
     uint32_t flags=kernel_open_file_flags(file);
     if (!cache_read_eligible(file,cursor,request,flags)) return 0;
@@ -973,7 +973,15 @@ static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_de
 #endif
         /* The installed description and the two ready mappings remain live
          * through the bounded copy and the shared-position update. */
-        copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request,NULL);
+        if (vector) {
+            /* A plain readv checks the entire range at this offset. Use
+             * the ready mapping copy so a miss leaves no partial prefix. */
+            if (file->offset>INT64_MAX-request) return 0;
+            copied=kernel_page_cache_try_read_worker(kernel_vfs_data_file(&file->file),
+                file->offset,mm,cursor->iov->base,request);
+        } else {
+            copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request,NULL);
+        }
         file->offset+=copied;
     }
     if (copied) kernel_vfs_file_accessed(&file->file,flags);
@@ -1253,7 +1261,7 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
     if (!tried_resident && scalar && count<=1024 && kind==KERNEL_OPEN_FILE_KIND_REGULAR && !borrowed_offset &&
         !kernel_open_file_memory_backed(description) &&
         !kernel_vfs_node_hugetlb(kernel_open_file_node(description))) {
-        size_t copied=read_cached_offset(mm,description,cursor,count);
+        size_t copied=read_cached_offset(mm,description,cursor,count,false);
         if (copied) {
             cursor->offset+=copied;
             KERNEL_FILES_NOTE(files,read_chunks,1);
@@ -1970,6 +1978,20 @@ static enum kernel_files_status readv_request(
         status = KERNEL_FILES_STATUS_OK;
         goto out;
     }
+#if BOAROS_MAX_CPUS == 1
+    if (!positioned && !flags && snapshot.count==1 && snapshot.total<=SCALAR_CACHED_READ_MAX &&
+        kind==KERNEL_OPEN_FILE_KIND_REGULAR && !description->block && !description->device &&
+        !description->file.notify_access_perm) {
+        struct kernel_uaccess_iov_cursor cursor={snapshot.view,1,0,0};
+        size_t copied=read_cached_offset(mm,description,&cursor,snapshot.total,true);
+        if (copied) {
+            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,bytes_read,copied);
+            *linux_result=(int64_t)copied;
+            goto notify;
+        }
+    }
+#endif
     bool nowait = (flags & KERNEL_RWF_NOWAIT) &&
         !(kernel_open_file_flags(description) & KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(description));
@@ -2017,6 +2039,9 @@ static enum kernel_files_status readv_request(
     } else status = read_pinned(files, mm, &description,
                          snapshot.view, snapshot.count,
                          snapshot.total, 0, linux_result, 0U, 0, 0, NULL,offset_guard.lock?&offset_guard:NULL);
+#if BOAROS_MAX_CPUS == 1
+notify:
+#endif
     dispatched = 1;
     if (!status && *linux_result>0 && description)
         kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
