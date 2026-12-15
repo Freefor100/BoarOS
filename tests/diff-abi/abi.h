@@ -107,6 +107,7 @@ void abi_core_limit_cases(void);
 void abi_core_limit_exec_probe(void) __attribute__((noreturn));
 void abi_device_cases(void);
 void abi_sync_cases(void);
+void abi_sync_anonymous_cases(void);
 void abi_namespace_cases(void);
 void abi_metadata_cases(void);
 void abi_path_only_cases(void);

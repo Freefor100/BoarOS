@@ -4,6 +4,7 @@
 #include <kernel/cpu.h>
 #include <kernel/sync.h>
 #include <kernel/vma.h>
+#include <kernel/wait_internal.h>
 #include <kernel/errno.h>
 #include <assert.h>
 #include <pthread.h>
@@ -83,13 +84,21 @@ unsigned __wrap_physical_page_allocate_batch(struct physical_page_allocator *a,u
     return __real_physical_page_allocate_batch(a,out,count);
 }
 
+/* The trap handler accounts anonymous faults to the faulting thread. */
+uint64_t __wrap_kernel_task_read_bytes(const struct kernel_task *task)
+{ assert(task == kernel_wait_current_task()); return 0; }
+void __wrap_kernel_task_account_fault(struct kernel_task *task, int major)
+{ assert(task == kernel_wait_current_task() && !major); }
+
 static void *fault_against_unmap(void *optional)
 {
     mm_test_attach(1);
     pause_fault_allocation=optional==NULL;
     pause_optional_batch=optional!=NULL;
     uint64_t address=optional ? BASE+P : BASE;
-    removed_fault_result=kernel_mm_resolve_user_fault(&mm,address,KERNEL_MM_WRITE);
+    removed_fault_result=optional ? kernel_mm_resolve_owned_user_fault(&mm,
+        kernel_wait_current_task(),address,KERNEL_MM_WRITE) :
+        kernel_mm_resolve_user_fault(&mm,address,KERNEL_MM_WRITE);
     return NULL;
 }
 enum kernel_heap_status __real_kernel_heap_resize(struct kernel_heap *,void *,size_t,void **);
@@ -345,9 +354,9 @@ int main(void)
     CHECK(kernel_mm_lookup(&mm,BASE,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     riscv_mmu_svvptc=1;
     assert(!map(BASE,24*P,RW,0));
-    CHECK(!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_WRITE));
+    CHECK(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE,KERNEL_MM_WRITE));
     CHECK(kernel_mm_lookup(&mm,BASE+P,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
-    CHECK(!kernel_mm_resolve_user_fault(&mm,BASE+P,KERNEL_MM_WRITE));
+    CHECK(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE+P,KERNEL_MM_WRITE));
     for (unsigned i=2; i<8; ++i) {
         struct kernel_mm_mapping neighbour;
         assert(!kernel_mm_lookup(&mm,BASE+i*P,&neighbour));
@@ -355,12 +364,12 @@ int main(void)
               !*(unsigned char *)(uintptr_t)neighbour.physical_address);
     }
     CHECK(kernel_mm_lookup(&mm,BASE+8*P,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
-    CHECK(!kernel_mm_resolve_user_fault(&mm,BASE+8*P,KERNEL_MM_WRITE));
+    CHECK(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE+8*P,KERNEL_MM_WRITE));
     CHECK(!kernel_mm_lookup(&mm,BASE+15*P,&removed_mapping));
     CHECK(kernel_mm_lookup(&mm,BASE+16*P,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     CHECK(!kernel_mm_munmap(&mm,BASE,24*P));
     assert(!map(BASE,8*P,RW,0));
-    assert(!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_WRITE));
+    assert(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE,KERNEL_MM_WRITE));
     atomic_store(&fault_allocating,0);
     atomic_store(&fault_resume,0);
     assert(!pthread_create(&fault_thread,NULL,fault_against_unmap,(void *)1));
@@ -376,7 +385,7 @@ int main(void)
     CHECK(kernel_mm_lookup(&mm,BASE+2*P,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     CHECK(!kernel_mm_munmap(&mm,BASE,8*P));
     assert(!map(BASE,8*P,RW,0));
-    assert(!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_WRITE));
+    assert(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE,KERNEL_MM_WRITE));
     atomic_store(&fault_allocating,0);
     atomic_store(&fault_resume,0);
     assert(!pthread_create(&fault_thread,NULL,fault_against_unmap,(void *)1));

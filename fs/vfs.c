@@ -6080,7 +6080,7 @@ void kernel_vfs_statx_extra(const struct kernel_vfs_file *file, const struct ker
  * pins, including a caller whose buffer maps this same inode. */
 static int direct_transfer(struct kernel_vfs_file *file,uint64_t offset,
     void *buffer,size_t size,int writing,size_t *done,
-    const struct kernel_lock_guard *operation)
+    const struct kernel_lock_guard *operation,uint16_t ioprio)
 {
     struct kernel_vfs_node *node=file->private_data;
     struct kernel_page_cache *cache=node->instance->page_cache;
@@ -6103,7 +6103,7 @@ static int direct_transfer(struct kernel_vfs_file *file,uint64_t offset,
     kernel_vfs_node_lock(node,&io,1);
     if (!error) {
         if (node->instance->ops->direct_io)
-            error=node->instance->ops->direct_io(node,offset,buffer,size,writing,done);
+            error=node->instance->ops->direct_io(node,offset,buffer,size,writing,done,ioprio);
         else if (writing>0) {
             struct file_write_span span={.offset=offset,.buffer=buffer,.size=size};
             error=node->instance->ops->writeback(node,&span,1,NULL);
@@ -6124,8 +6124,8 @@ static int direct_transfer(struct kernel_vfs_file *file,uint64_t offset,
     return error;
 }
 
-int kernel_vfs_direct_pread(struct kernel_vfs_file *file,uint64_t offset,
-    void *buffer,size_t size,size_t *done)
+int kernel_vfs_direct_pread_ioprio(struct kernel_vfs_file *file,uint64_t offset,
+    void *buffer,size_t size,size_t *done,uint16_t ioprio)
 {
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(file->mount));
     *done=0;
@@ -6135,7 +6135,13 @@ int kernel_vfs_direct_pread(struct kernel_vfs_file *file,uint64_t offset,
     KERNEL_LOCK_SCOPE(operation); kernel_vfs_file_write_lock(file,&operation);
     if (offset>=kernel_vfs_node_size(file->private_data)) return 0;
     if (offset%align || size%align) return -KERNEL_EINVAL;
-    return direct_transfer(file,offset,buffer,size,0,done,&operation);
+    return direct_transfer(file,offset,buffer,size,0,done,&operation,ioprio);
+}
+
+int kernel_vfs_direct_pread(struct kernel_vfs_file *file,uint64_t offset,
+    void *buffer,size_t size,size_t *done)
+{
+    return kernel_vfs_direct_pread_ioprio(file,offset,buffer,size,done,0);
 }
 
 static __attribute__((noinline)) int direct_write_source(struct kernel_vfs_file *file,uint64_t offset,
@@ -6153,7 +6159,7 @@ static __attribute__((noinline)) int direct_write_source(struct kernel_vfs_file 
             size_t done = 0;
             int error = direct_transfer(file, offset + *written,
                 (unsigned char *)source->pinned->page + source->cached_offset,
-                bytes, 1, &done, source->operation);
+                bytes, 1, &done, source->operation,0);
             *written += done;
             if (error || done != bytes) return error;
             source->pinned++;
@@ -6164,7 +6170,7 @@ static __attribute__((noinline)) int direct_write_source(struct kernel_vfs_file 
     /* Kernel/pipe/loop owners already lend stable bytes through synchronous
      * completion. Only faultable user mappings need the bounded staging copy. */
     if (!source->mm)
-        return direct_transfer(file,offset,(void *)source->data,size,1,written,source->operation);
+        return direct_transfer(file,offset,(void *)source->data,size,1,written,source->operation,0);
     size_t remaining=size;
     struct kernel_uaccess_iov_cursor check=source->user;
     while (source->mm && remaining) {
@@ -6186,7 +6192,7 @@ static __attribute__((noinline)) int direct_write_source(struct kernel_vfs_file 
             kernel_vfs_write_source_finish(source,&view);
         }
         copied-=copied%alignment;
-        if (copied) error=direct_transfer(file,offset+*written,staging,copied,1,&done,source->operation);
+        if (copied) error=direct_transfer(file,offset+*written,staging,copied,1,&done,source->operation,0);
         *written+=done;
         if (error || source->access || done<n) break;
     }
@@ -6326,7 +6332,7 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
         kernel_page_cache_notify_dirty_node(node->instance->page_cache, node);
     if (source->direct && !direct && written) {
         size_t ignored;
-        int flush=direct_transfer(file,offset,NULL,written,-1,&ignored,source->operation);
+        int flush=direct_transfer(file,offset,NULL,written,-1,&ignored,source->operation,0);
         if (flush) {
             /* Linux direct_write_fallback does not count uncertain buffered
              * completion or advance the OFD, although inode/cache changes stay. */
@@ -7702,7 +7708,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
                          struct kernel_vfs_path *new_start,
                          struct kernel_vfs_path *root,
                          const char *old_input, const char *new_input,
-                         unsigned flags,char (*components)[256])
+                         unsigned flags,char (*components)[256],int *sync_error)
 {
     if (!old_start || !old_start->file.mount || !old_start->file.mount->private_data) return -KERNEL_EINVAL;
     VFS_PATH_WALK(walk,old_start,root);
@@ -7721,7 +7727,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
     int result;
     bool exchange=(flags&2U)!=0;
     if ((flags & ~7U) || ((flags & 2U) && (flags & 5U))) return -KERNEL_EINVAL;
-    if ((flags & 6U) && !exchange) return -KERNEL_ENOTSUP;
+    if (components && (flags & KERNEL_VFS_LAYER_WHITEOUT)) return -KERNEL_ENOTSUP;
     if (!old_start || !new_start || !root || !old_input || !new_input)
         return -KERNEL_EINVAL;
     if (components) {
@@ -7747,6 +7753,9 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
         goto Finish;
     }
     struct kernel_vfs_instance *adapter = source_parent->file.mount->private_data;
+    if ((flags & KERNEL_VFS_LAYER_WHITEOUT) && !adapter->layer_whiteout) {
+        result=-KERNEL_EXDEV;goto Finish;
+    }
     if (exchange && (adapter->ops->exchange_support==KERNEL_VFS_EXCHANGE_NONE ||
         (components && adapter->ops->exchange_support==KERNEL_VFS_EXCHANGE_LAYER))) {
         result=-KERNEL_EOPNOTSUPP;goto Finish;
@@ -7937,7 +7946,14 @@ Finish:
     }
     namespace_guards_release(&directories);
     kernel_vfs_namespace_guard_release(&topology_guard);
-    if (!result && renamed.changed) result=sync_directory_change(&walk,source_parent->file.mount);
+    if (!result && renamed.changed) {
+        /* A dirsync error cannot undo a committed name. Let stacked callers
+         * finish publishing the matching dentry before returning the error. */
+        int error=sync_directory_change(&walk,source_parent->file.mount);
+        if (renamed.sync_error) error=renamed.sync_error;
+        if (sync_error) *sync_error=error;
+        else result=error;
+    }
     if (source_parent && walk.mount!=source_parent->file.mount) path_walk_release(&walk);
     if (new_name) release_path(source->heap, new_name);
     if (exchange_name) release_path(target->heap,exchange_name);
@@ -7952,13 +7968,20 @@ int kernel_vfs_rename_at(struct kernel_vfs_path *old_start,struct kernel_vfs_pat
     struct kernel_vfs_path *root,const char *old_input,const char *new_input,unsigned flags)
 {
     char components[2][256];
-    return vfs_rename_at(old_start,new_start,root,old_input,new_input,flags,components);
+    return vfs_rename_at(old_start,new_start,root,old_input,new_input,flags,components,NULL);
 }
 
 int kernel_vfs_rename_layer_entries(struct kernel_vfs_path *old_parent,
     struct kernel_vfs_path *new_parent,const char *old_name,const char *new_name,unsigned flags)
 {
-    return vfs_rename_at(old_parent,new_parent,old_parent,old_name,new_name,flags,NULL);
+    return kernel_vfs_rename_layer_commit(old_parent,new_parent,old_name,new_name,flags,NULL);
+}
+
+int kernel_vfs_rename_layer_commit(struct kernel_vfs_path *old_parent,
+    struct kernel_vfs_path *new_parent,const char *old_name,const char *new_name,
+    unsigned flags,int *sync_error)
+{
+    return vfs_rename_at(old_parent,new_parent,old_parent,old_name,new_name,flags,NULL,sync_error);
 }
 
 /* The identity index borrows registered nodes. Its embedded links require no

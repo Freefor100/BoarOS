@@ -65,6 +65,8 @@ struct virtio_block_allocation {
     unsigned order;
 };
 
+struct virtio_single_read;
+enum { VIRTIO_SINGLE_READ_BANDS=17 };
 struct virtio_block_device {
     struct kernel_block_device block;
     struct physical_page_allocator *page_allocator;
@@ -92,6 +94,12 @@ struct virtio_block_device {
     uint64_t statistics_start, statistics_last;
 #endif
     struct kernel_wait_queue admission, idle, slots, slots_low, descriptors, workspaces;
+    /* Direct one-segment readers queued only after the no-wait path misses. */
+    struct virtio_single_read *single_read_first, *single_read_last;
+    struct virtio_single_read *single_read_rank_first[VIRTIO_SINGLE_READ_BANDS];
+    struct virtio_single_read *single_read_rank_last[VIRTIO_SINGLE_READ_BANDS];
+    uint64_t single_read_epoch;
+    uint32_t single_read_ranks;
     struct virtio_block_statistics statistics;
     /* Queue zero owns the block device, transport, and disk-wide lock.
      * Additional queues borrow that owner and keep separate rings and pools. */

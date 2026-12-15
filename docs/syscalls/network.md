@@ -10,7 +10,7 @@
   - `AF_INET6(10)`：`STREAM`（TCP）、`DGRAM`（UDP）；**不支持 `AF_INET6` `SOCK_RAW`**。
   - `AF_NETLINK(16)`：`RAW`/`DGRAM`，协议为 `NETLINK_ROUTE(0)` 或 `NETLINK_SOCK_DIAG(4)`。后者提供 IPv4、IPv6 TCP 和 UDP 的批量诊断查询。`bind` 多播组 `!= 0` 返回 `-EOPNOTSUPP`。
   - `AF_PACKET(17)`：`RAW`/`DGRAM`（需 `CAP_NET_RAW`），支持 v3 捕获环与 `mmap`（`connect`/`listen`/`accept`/`getpeername`/`shutdown` 返 `-EOPNOTSUPP`）。
-- **传输标志（`msg_flags`）**：支持 `MSG_DONTWAIT(0x40)`、`MSG_NOSIGNAL(0x4000)`、`MSG_PEEK(0x2)`、`MSG_TRUNC(0x20)`、`MSG_CMSG_CLOEXEC(0x40000000)`、`MSG_CTRUNC(0x8)`、`MSG_MORE(0x8000)`（UDP/TCP/`SEQPACKET`/IPv4 RAW）、`MSG_EOR(0x80)`（`SEQPACKET` 与 `sendmmsg`）、`MSG_WAITALL(0x100)`（TCP/`SEQPACKET`/`NETLINK`）、`MSG_ERRQUEUE(0x2000)`（仅 IPv4 UDP）与 `MSG_WAITFORONE(0x10000)`（`recvmmsg`）；**不支持 `MSG_OOB(0x1)`**（TCP 接收返 `-EINVAL`/`-ENOTCONN`，其余协议返 `-EOPNOTSUPP`）。
+- **传输标志（`msg_flags`）**：支持 `MSG_DONTWAIT(0x40)`、`MSG_NOSIGNAL(0x4000)`、`MSG_PEEK(0x2)`、`MSG_TRUNC(0x20)`、`MSG_CMSG_CLOEXEC(0x40000000)`、`MSG_CTRUNC(0x8)`、`MSG_MORE(0x8000)`（UDP/TCP/`SEQPACKET`/IPv4 RAW）、`MSG_EOR(0x80)`（`SEQPACKET` 与 `sendmmsg`）、`MSG_WAITALL(0x100)`（TCP、UNIX 流、`SEQPACKET` 和 `NETLINK`）、`MSG_ERRQUEUE(0x2000)`（仅 IPv4 UDP）与 `MSG_WAITFORONE(0x10000)`（`recvmmsg`）；**不支持 `MSG_OOB(0x1)`**（TCP 接收返 `-EINVAL`/`-ENOTCONN`，其余协议返 `-EOPNOTSUPP`）。
 
 ---
 
@@ -118,7 +118,8 @@
   ```c
   int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
   ```
-- **支持的查询选项**：覆盖上述全部可写选项外，另支持只读查询 **`SO_TYPE(3)`、`SO_ERROR(4，读后清零)`、`SO_PEERCRED(17，12B)`、`SO_ACCEPTCONN(30)`、`IP_MTU(14)`、`TCP_INFO(11，232 字节)`、`PACKET_STATISTICS(6，读后清零)` 与 `PACKET_HDRLEN(11)`**。其它层或未知选项返 `-ENOPROTOOPT`（TCP 查询外层选项返 `-EOPNOTSUPP`）。
+- **支持的查询选项**：覆盖上述全部可写选项外，另支持只读查询 **`SO_TYPE(3)`、`SO_ERROR(4，读后清零)`、`SO_PEERCRED(17，12B)`、`SO_ACCEPTCONN(30)`、`SO_PROTOCOL(38)`、`SO_DOMAIN(39)`、`IP_MTU(14)`、`TCP_INFO(11，232 字节)`、`PACKET_STATISTICS(6，读后清零)` 与 `PACKET_HDRLEN(11)`**。其它层或未知选项返 `-ENOPROTOOPT`（TCP 查询外层选项返 `-EOPNOTSUPP`）。
+- **套接字身份**：`SO_DOMAIN` 返回地址族，`SO_PROTOCOL` 返回创建时选定的协议编号，两者均为整数，连接与关闭流程不改变它们。对 `AF_PACKET`，用于筛选接收帧的以太类型不属于这个编号。
 
 ## `shutdown`
 

@@ -45,7 +45,7 @@ struct kernel_bpf_packet {
 uint32_t kernel_bpf_filter(struct kernel_bpf_program *,
     const struct kernel_bpf_packet *);
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
 extern uint32_t kernel_bpf_trace_mask;
 #define KERNEL_BPF_PERF_SAMPLE (1U<<31)
 #define KERNEL_BPF_DEFERRED_MASK ((1U<<KERNEL_TRACE_SCHED_WAKEUP)| \
@@ -55,6 +55,11 @@ extern uint32_t kernel_bpf_trace_mask;
  * generation independently before accessing any published object. */
 static inline uint32_t kernel_bpf_events_active(uint32_t mask)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    /* Software clock sampling and perf metadata have separate producers. */
+    mask &= KERNEL_BPF_DEFERRED_MASK | (1U<<KERNEL_TRACE_SYS_ENTER) | (1U<<KERNEL_TRACE_SYS_EXIT);
+    if (!mask) return 0;
+#endif
 #if defined(__loongarch__)
     uint32_t active;
     __asm__ volatile("pcalau12i %0, %%pc_hi20(kernel_bpf_trace_mask)\n\t"
@@ -71,8 +76,12 @@ static inline int kernel_bpf_trace_active(void)
 { return kernel_bpf_events_active((1U<<KERNEL_TRACE_SYS_ENTER)|(1U<<KERNEL_TRACE_SYS_EXIT))!=0; }
 void kernel_bpf_trace_capture(unsigned id,void *record);
 void kernel_bpf_trace_drain(struct kernel_cpu *);
+#if defined(BOAROS_ARCH_AARCH64)
+static inline uint64_t kernel_bpf_perf_next_event(void){return 0;}
+#else
 void kernel_bpf_perf_sample(const void *frame,int from_user);
 uint64_t kernel_bpf_perf_next_event(void);
+#endif
 uint64_t kernel_bpf_trace_dropped(void);
 void kernel_bpf_sched_wakeup(const struct kernel_task *,unsigned target_cpu);
 void kernel_bpf_sched_switch(const struct kernel_task *,const struct kernel_task *);

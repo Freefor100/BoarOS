@@ -260,11 +260,18 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
     return KERNEL_MEMORY_OBJECT_OK;
 }
 
-static struct kernel_memory_object_page *adopted_page(struct kernel_memory_object *object,
+static struct kernel_memory_object_page *lookup_page_locked(const struct kernel_memory_object *object,
     uint64_t index)
 {
     struct kernel_memory_object_page *page = object->buckets[bucket_for(index, object->bucket_count)];
     while (page && page->index != index) page = page->next;
+    return page;
+}
+
+static struct kernel_memory_object_page *adopted_page(struct kernel_memory_object *object,
+    uint64_t index)
+{
+    struct kernel_memory_object_page *page = lookup_page_locked(object, index);
     return page && page->publication == PAGE_ADOPTED && !page->preallocated ? page : NULL;
 }
 
@@ -558,9 +565,8 @@ enum kernel_memory_object_status kernel_memory_object_find_page(
     if (!object || !__atomic_load_n(&object->references, __ATOMIC_ACQUIRE) || !address) return KERNEL_MEMORY_OBJECT_STATE;
     KERNEL_LOCK_SCOPE(guard);
     kernel_mutex_lock(&object->lock, &guard);
-    for (struct kernel_memory_object_page *p = object->buckets[bucket_for(index, object->bucket_count)];
-         p; p = p->next) {
-        if (p->index != index) continue;
+    struct kernel_memory_object_page *p = lookup_page_locked(object, index);
+    if (p) {
         if (physical_page_acquire(object->allocator, p->physical_address) != PHYSICAL_PAGE_STATUS_OK)
             __builtin_trap();
         if (p->publication == PAGE_PREPARING) p->publication = PAGE_ADOPTED;
@@ -570,15 +576,26 @@ enum kernel_memory_object_status kernel_memory_object_find_page(
     return KERNEL_MEMORY_OBJECT_NOT_FOUND;
 }
 
+void kernel_memory_object_mincore(struct kernel_memory_object *object, uint64_t first,
+    unsigned count, unsigned char *present)
+{
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_mutex_lock(&object->lock, &guard);
+    for (unsigned i = 0; i < count; ++i) {
+        if (present[i]) continue;
+        const struct kernel_memory_object_page *page = lookup_page_locked(object, first + i);
+        /* Observation must not adopt an uncommitted fault candidate. */
+        present[i] = page && page->publication != PAGE_PREPARING;
+    }
+}
+
 static int seek_data_page(const struct kernel_memory_object_page *page)
 { return page->publication != PAGE_PREPARING && !page->preallocated; }
 
 static int page_has_data(const struct kernel_memory_object *object, uint64_t index)
 {
-    const struct kernel_memory_object_page *page = object->buckets[bucket_for(index, object->bucket_count)];
-    for (; page; page = page->next)
-        if (page->index == index) return seek_data_page(page);
-    return 0;
+    const struct kernel_memory_object_page *page = lookup_page_locked(object, index);
+    return page && seek_data_page(page);
 }
 
 int kernel_memory_object_seek_sparse(struct kernel_memory_object *object, uint64_t start,

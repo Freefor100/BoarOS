@@ -310,18 +310,18 @@
 | :--- | :--- | :--- | :--- | :--- |
 | [`io_setup`](syscalls/events.md#io_setup) | 0，已接入 | 0，已接入 | 0，已接入 | 创建共享 AIO 环形上下文（`*ctx` 须初值为 `0`，`nr_reqs` 在 `1..0x400000` 内且受全局事件总配额 `65536` 约束）。 |
 | [`io_destroy`](syscalls/events.md#io_destroy) | 1，已接入 | 1，已接入 | 1，已接入 | 撤销指定 AIO 上下文、排干正在运行的后台请求并释放环形区映射。 |
-| [`io_submit`](syscalls/events.md#io_submit) | 2，已接入 | 2，已接入 | 2，已接入 | 批量提交 `iocb` 异步请求：支持 `PREAD/PWRITE/PREADV/PWRITEV`、`FSYNC/FDSYNC` 与 `POLL`，及 `IOCB_FLAG_RESFD`/`IOCB_FLAG_IOPRIO`；`NOOP` 等其余 opcode 返回 `-EINVAL`。 |
+| [`io_submit`](syscalls/events.md#io_submit) | 2，已接入 | 2，已接入 | 2，已接入 | 批量提交 `iocb` 异步请求：支持 `PREAD/PWRITE/PREADV/PWRITEV`、`FSYNC/FDSYNC` 与 `POLL`。支持 `IOCB_FLAG_RESFD`；读写请求校验 `IOCB_FLAG_IOPRIO` 的优先级编码和权限，暂不用于块队列调度。`NOOP` 等其余 opcode 返回 `-EINVAL`。 |
 | [`io_cancel`](syscalls/events.md#io_cancel) | 3，已接入 | 3，已接入 | 3，已接入 | 仅针对已挂入索引表的 `IOCB_CMD_POLL` 请求发起异步取消（当前实现忽略第 3 参 `result`，触发取消返回 `-EINPROGRESS`，未找到返回 `-EINVAL`）。 |
 | [`io_getevents`](syscalls/events.md#io_getevents) | 4，已接入 | 4，已接入 | 4，已接入 | 从 AIO 完成环收取 `[min_nr, nr]` 个 `io_event`（可选相对 `timespec` 超时）；无新事件时被信号唤醒返回 `-EINTR`。 |
 | [`eventfd2`](syscalls/events.md#eventfd2) | 19，已接入 | 19，已接入 | 19，已接入 | 创建带初始 `32` 位计数器的 64 位事件累加描述符；支持 `EFD_SEMAPHORE(1)`、`EFD_NONBLOCK` 与 `EFD_CLOEXEC`。 |
 | [`epoll_create1`](syscalls/events.md#epoll_create1) | 20，已接入 | 20，已接入 | 20，已接入 | 创建 epoll 事件监听实例；`flags` 支持 `0` 或 `EPOLL_CLOEXEC(0x80000)`。 |
-| [`epoll_ctl`](syscalls/events.md#epoll_ctl) | 21，已接入 | 21，已接入 | 21，已接入 | 支持 `EPOLL_CTL_ADD/DEL/MOD` 管理最大嵌套 `4` 层的目标描述符集合（支持 `EPOLLET` 边缘触发与 `EPOLLONESHOT`，含 `POLLERR/HUP`）；尚未实现 `EPOLLEXCLUSIVE`/`EPOLLWAKEUP` 互斥/唤醒语义。 |
+| [`epoll_ctl`](syscalls/events.md#epoll_ctl) | 21，已接入 | 21，已接入 | 21，已接入 | 支持 `EPOLL_CTL_ADD/DEL/MOD` 管理最大嵌套 `4` 层的目标描述符集合（支持 `EPOLLET` 边缘触发与 `EPOLLONESHOT`，含 `POLLERR/HUP`）；支持 `EPOLLEXCLUSIVE` 独占唤醒；`EPOLLWAKEUP` 尚无电源管理行为。 |
 | [`epoll_pwait`](syscalls/events.md#epoll_pwait) | 22，已接入 | 22，已接入 | 22，已接入 | 原子切换临时信号掩码并在毫秒级超时内收集至多 `maxevents` 个就绪事件，信号打断返回 `-EINTR`。 |
 | [`inotify_init1`](syscalls/events.md#inotify_init1) | 26，已接入 | 26，已接入 | 26，已接入 | 创建文件目录变动监视实例；支持 `IN_NONBLOCK` 与 `IN_CLOEXEC`（每真实 UID 上限 `128` 组）。 |
 | [`inotify_add_watch`](syscalls/events.md#inotify_add_watch) | 27，已接入 | 27，已接入 | 27，已接入 | 在指定 `inotify` 实例内监控路径（支持完整标准 `IN_*` 事件掩码与 `IN_ONLYDIR/DONT_FOLLOW/EXCL_UNLINK/MASK_CREATE/MASK_ADD/ONESHOT`，`FIONREAD` 可查积压字节数）。 |
 | [`inotify_rm_watch`](syscalls/events.md#inotify_rm_watch) | 28，已接入 | 28，已接入 | 28，已接入 | 从实例移除监视句柄 `wd` 并入队 `IN_IGNORED` 结束通知。 |
 | [`pselect6`](syscalls/events.md#pselect6) | 72，部分支持 | 72，部分支持 | 72，部分支持 | 多路等待位图（限制 `0 <= nfds <= 8192`，匹配内核描述符上限）；支持 `sigset_argpack`（8 字节掩码）与单调时钟剩余时间写回（尊重 `STICKY_TIMEOUTS` 人格）。 |
-| [`ppoll`](syscalls/events.md#ppoll) | 73，已接入 | 73，已接入 | 73，已接入 | 多路等待 `struct pollfd` 数组（上限 `8192` 项），支持可选 8 字节临时信号掩码与剩余时间写回。 |
+| [`ppoll`](syscalls/events.md#ppoll) | 73，已接入 | 73，已接入 | 73，已接入 | 多路等待 `struct pollfd` 数组（项数受当前 `RLIMIT_NOFILE` 软限约束），支持可选 8 字节临时信号掩码与剩余时间写回。 |
 | [`signalfd4`](syscalls/events.md#signalfd4) | 74，已接入 | 74，已接入 | 74，已接入 | 创建或更新接收指定信号（`128` 字节 `signalfd_siginfo`）的描述符；支持 `SFD_NONBLOCK`/`SFD_CLOEXEC` 创建（修改已有 `ufd` 仅替换监听信号集）。 |
 | [`perf_event_open`](syscalls/events.md#perf_event_open) | 241，部分支持 | 241，部分支持 | 241，部分支持 | 支持软件时钟/占位/`BPF_OUTPUT` 及 `6` 个内核跟踪点（`sys_enter/exit`、`sched_wakeup/switch`、`block_rq_issue/complete`）；AArch64 已接入硬件 PMUv3（`HARDWARE`/`RAW`）与硬件断点（`BREAKPOINT`）计数及采样，RV64 / LA64 返 `-ENOENT`，`group_fd` 须为 `-1`；支持 `read`/`mmap`/`poll`/`ioctl`。 |
 | [`fanotify_init`](syscalls/events.md#fanotify_init) | 262，部分支持 | 262，部分支持 | 262，部分支持 | 创建通知组；支持 `NOTIF/CONTENT/PRE_CONTENT`、`CLOEXEC/NONBLOCK/UNLIMITED_*`、`REPORT_PIDFD/TID/FID/DIR_FID/NAME/TARGET_FID`；部分新特性标志返回 `-EOPNOTSUPP`。 |

@@ -123,6 +123,15 @@ static void directory_cases(const char *path, const char *backend)
     CHECK(getdents(duplicate, actual, 24) == 24 && !memcmp(actual, expected, 24));
     CHECK(getdents(fd, actual, 24) == 24 && !memcmp(actual, expected + 24, 24));
     CHECK(getdents(independent, actual, 24) == 24 && !memcmp(actual, expected, 24));
+    /* The syscall takes two unsigned ints, even on a 64-bit ABI. */
+    const unsigned long high = 0x1234UL << 32;
+    rewind_directory(fd);
+    errno = 0;
+    CHECK(syscall(SYS_getdents64, duplicate, actual, high | 23UL) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_getdents64, high | (unsigned)duplicate, actual, 24UL) == 24);
+    CHECK(!memcmp(actual, expected, 24));
+    CHECK(syscall(SYS_getdents64, fd, actual, high | 24UL) == 24);
+    CHECK(!memcmp(actual, expected + 24, 24));
     CHECK(!close(duplicate) && !close(independent));
     rewind_directory(fd);
     int channel[2]; CHECK(!pipe(channel));

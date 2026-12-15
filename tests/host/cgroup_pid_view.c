@@ -38,6 +38,7 @@ enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t size,v
 {assert(h==&heap&&!cpu.raw_locks);if(fail_alloc)return KERNEL_HEAP_STATUS_EMPTY;*out=malloc(size);assert(*out);allocations++;if(allocation_hook){void (*hook)(void)=allocation_hook;allocation_hook=NULL;hook();}return KERNEL_HEAP_STATUS_OK;}
 void kernel_heap_release(struct kernel_heap *h,void *p){assert(h==&heap&&!cpu.raw_locks&&allocations);free(p);allocations--;}
 static void move_during_allocation(void){assert(!kernel_cgroup_move(&destination,0,0,&opener,NULL));}
+static void leave_during_allocation(void){assert(!kernel_cgroup_move(&root,0,0,&opener,NULL));}
 static void unlink_during_allocation(void){KERNEL_RAW_SCOPE(g,&kernel_wait_domain);destination.linked=0;}
 static void expect(struct kernel_cgroup *g,int threads,const char *expected)
 {
@@ -74,11 +75,19 @@ int main(void)
     assert(!tasks[2].cgroup&&tasks[1].cgroup==&destination&&tasks[3].cgroup==&destination);
     expect(&destination,0,"1\n");expect(&destination,1,"1\n2\n");
     cpu.current=&tasks[2];expect(&destination,0,"0\n");expect(&destination,1,"0\n0\n");
-    cpu.current=&tasks[1];tasks[1].proc_exiting=1;
-    expect(&destination,0,"1\n");expect(&destination,1,"2\n");tasks[1].proc_exiting=0;
+    cpu.current=&tasks[1];
+    /* Exit publication changes visibility and the live count in one lock interval. */
+    {KERNEL_RAW_SCOPE(g,&kernel_wait_domain);tasks[1].proc_exiting=1;destination.members--;destination.dying_members++;}
+    expect(&destination,0,"1\n");expect(&destination,1,"2\n");
+    {KERNEL_RAW_SCOPE(g,&kernel_wait_domain);tasks[1].proc_exiting=0;destination.members++;destination.dying_members--;}
     assert(!kernel_cgroup_move(&root,0,0,&opener,NULL)&&!destination.members&&destination.refs==1);
     allocation_hook=move_during_allocation;expect(&root,0,"0\n0\n");assert(!allocation_hook&&destination.members==2);
     assert(!kernel_cgroup_move(&root,0,0,&opener,NULL));
+    expect(&destination,1,"");expect(&destination,0,"");
+    allocation_hook=move_during_allocation;expect(&destination,1,"1\n2\n");
+    assert(!allocation_hook&&destination.members==2);
+    allocation_hook=leave_during_allocation;expect(&destination,1,"");
+    assert(!allocation_hook&&!destination.members);
     char *data=NULL;size_t size=0;allocation_hook=unlink_during_allocation;
     assert(kernel_cgroup_members_snapshot(&destination,0,&heap,&data,&size)==-KERNEL_ENODEV&&!allocations);
     destination.linked=1;

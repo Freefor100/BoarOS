@@ -910,6 +910,21 @@ static enum arch_mmu_status next_owned_leaf(struct arch_mmu_user_space *s,
 enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *s,
     uint64_t *cursor, uint64_t end, uint64_t *address)
 { return next_owned_leaf(s, cursor, end, address, NULL, NULL); }
+
+enum arch_mmu_status arch_mmu_user_next_owned_run(struct arch_mmu_user_space *s,
+    uint64_t *cursor, uint64_t end, uint64_t *address)
+{
+    uint64_t *slot;
+    unsigned remaining;
+    enum arch_mmu_status status=next_owned_leaf(s,cursor,end,address,&slot,&remaining);
+    if (status) return status;
+    for (unsigned i=1;i<remaining && slot[i];++i) {
+        if (!(slot[i] & PTE_PRESENT) || (slot[i] & PTE_HUGE)) return ARCH_MMU_STATUS_STATE;
+        *cursor+=BOAROS_PAGE_SIZE;
+    }
+    return ARCH_MMU_STATUS_OK;
+}
+
 enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *s,
     uint64_t v,uint64_t *physical,int *cow)
 {

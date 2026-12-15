@@ -726,6 +726,73 @@ static void task_segments(void)
     }
 }
 
+/* A cursor must keep visiting ordinary observers even after a callback
+ * has won. A timed-out owner, or poll on the epoll fd, cannot win. */
+static unsigned take_claim(struct kernel_wait_node *node, uint64_t event, unsigned claimed)
+{
+    assert(!event && !cpu.raw_locks && cpu.preempt_depth);
+    if (claimed) return 0;
+    ((struct mixed_context *)node->context)->calls++;
+    return 1;
+}
+static void exclusive_notifications(void)
+{
+    struct kernel_wait_queue queue;
+    struct kernel_wait_node callbacks[3], observer;
+    struct mixed_context ctx = {0};
+    struct kernel_task actors[4] = {0};
+    struct kernel_wait_token tokens[4];
+    struct kernel_wait_cursor cursor;
+    kernel_wait_queue_init(&queue);
+    for (unsigned i=0; i<3; i++) {
+        kernel_wait_node_init_callback(&callbacks[i], appended_callback, &ctx);
+        if (i != 1) callbacks[i].exclusive = take_claim;
+        kernel_wait_queue_add(&queue, &callbacks[i]);
+    }
+    for (unsigned i=0; i<2; i++) assert(!kernel_wait_queue_wake_all(&queue));
+    assert(ctx.calls == 2 && ctx.extra_calls == 2);
+    for (unsigned i=0; i<3; i++) assert(!kernel_wait_node_remove_sync(&callbacks[i]));
+
+    for (unsigned i=0; i<4; i++) {
+        selected_task = &actors[i];
+        actors[i].wait.on_cpu = 1;
+        kernel_wait_node_init(&actors[i].node, &actors[i]);
+        if (i != 3) assert(!kernel_wait_prepare(&queue, 0, 0, &tokens[i]));
+        else {
+            kernel_wait_node_init(&observer, &actors[i]);
+            assert(!kernel_wait_prepare(NULL, 0, 0, &tokens[i]));
+            assert(!kernel_wait_node_bind(&queue, &observer, &tokens[i]));
+        }
+    }
+    selected_task = NULL;
+    kernel_wait_queue_add(&queue, &callbacks[1]);
+    assert(!kernel_wait_notify(&tokens[0], KERNEL_WAIT_TIMEOUT));
+    assert(kernel_wait_cursor_prepare(&queue, &cursor));
+    assert(kernel_wait_cursor_wake_one_owner(&cursor));
+    assert(kernel_wait_record_reason(&actors[0].wait) == KERNEL_WAIT_TIMEOUT);
+    assert(kernel_wait_record_phase(&actors[1].wait) == KERNEL_WAIT_NOTIFIED);
+    assert(kernel_wait_record_phase(&actors[2].wait) == KERNEL_WAIT_PREPARED);
+    assert(kernel_wait_record_phase(&actors[3].wait) == KERNEL_WAIT_NOTIFIED);
+    assert(ctx.extra_calls == 3);
+    for (unsigned i=0; i<2; i++) {
+        assert(kernel_wait_cursor_prepare(&queue,&cursor));
+        assert(kernel_wait_cursor_wake_one_owner(&cursor) == !i);
+    }
+    assert(ctx.extra_calls == 5 && !queue.borrows);
+    for (unsigned i=0; i<4; i++) {
+        selected_task = &actors[i];
+        assert(!kernel_wait_finish(&tokens[i]));
+    }
+    selected_task = NULL;
+    assert(!kernel_wait_node_remove_sync(&callbacks[1]));
+    for (unsigned i=0; i<3; i++) kernel_wait_queue_add(&queue, &callbacks[i]);
+    assert(!kernel_wait_queue_close(&queue));
+    assert(ctx.extra_calls == 8 && ctx.calls == 2);
+    for (unsigned i=0; i<3; i++) assert(!kernel_wait_node_remove_sync(&callbacks[i]));
+    assert(!kernel_wait_queue_destroy(&queue));
+    puts("wait: exclusive wake keeps observers, skips stale owners and drains on close");
+}
+
 static struct kernel_wait_queue notification_queues[2];
 static uint64_t callback_sequence;
 static unsigned notification_calls;
@@ -1299,6 +1366,7 @@ int main(void)
     if (BOAROS_MAX_CPUS>1) committed_segments();
     task_segments();
     notification_sequences();
+    exclusive_notifications();
     puts("wait: early wake, stale tokens, multi-queue, borrowed retired cursors and callback lifetime passed");
 }
 

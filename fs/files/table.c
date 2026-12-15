@@ -1001,16 +1001,18 @@ enum kernel_files_status kernel_files_pin_epoll_control(
         *result = -KERNEL_EBADF;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (first->kind != KERNEL_OPEN_FILE_KIND_EPOLL || !first->epoll || epfd == fd) {
-        *result = -KERNEL_EINVAL;
-        return KERNEL_FILES_STATUS_OK;
-    }
     struct kernel_open_file_description *second = lookup_locked(files, fd);
     if (!second || second->kind == KERNEL_OPEN_FILE_KIND_PATH) {
         *result = -KERNEL_EBADF;
         return KERNEL_FILES_STATUS_OK;
     }
-    if (first == second) {
+    /* The table protects both descriptions. Check the target's static
+     * poll capability before epfd type or membership, without calling poll. */
+    if (!kernel_open_file_supports_epoll(second)) {
+        *result = -KERNEL_EPERM;
+        return KERNEL_FILES_STATUS_OK;
+    }
+    if (first->kind != KERNEL_OPEN_FILE_KIND_EPOLL || !first->epoll || first == second) {
         *result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
     }
@@ -1226,7 +1228,8 @@ static enum kernel_files_status release_detached(
     return KERNEL_FILES_STATUS_OK;
 }
 static enum kernel_files_status dup_from(struct kernel_files *files,
-    int64_t oldfd, uint32_t minimum, uint32_t flags, int64_t *result)
+    int64_t oldfd, uint32_t minimum, bool explicit_minimum,
+    uint32_t flags, int64_t *result)
 {
     struct kernel_files_record *record=files->record;
     for (;;) {
@@ -1235,6 +1238,12 @@ static enum kernel_files_status dup_from(struct kernel_files *files,
             KERNEL_FILES_SCOPE(guard, files);
             struct kernel_open_file_description *source=lookup_locked(files, oldfd);
             if (!source) { *result=-KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
+            /* Only fcntl supplies a lower bound. With a zero limit, dup
+             * exhausts the table (EMFILE) rather than rejecting an argument. */
+            if (explicit_minimum && (minimum >= files->nofile_limit ||
+                                     minimum >= KERNEL_FILES_MAX_CAPACITY)) {
+                *result=-KERNEL_EINVAL; return KERNEL_FILES_STATUS_OK;
+            }
             uint32_t upper=record->statistics.capacity;
             if (files->nofile_limit < upper) upper=files->nofile_limit;
             uint32_t fd=record->next_fd;
@@ -1419,7 +1428,7 @@ enum kernel_files_status kernel_files_dup(
     struct kernel_files *files, int64_t oldfd, int64_t *result)
 {
     if (!kernel_files_is_live(files) || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    return dup_from(files, oldfd, 0, 0, result);
+    return dup_from(files, oldfd, 0, false, 0, result);
 }
 int kernel_files_receive_replace(struct kernel_files *files,
     struct kernel_open_file_description **owner,uint32_t fd,unsigned flags)
@@ -1505,10 +1514,7 @@ enum kernel_files_status kernel_files_fcntl(
 {
     if (!kernel_files_is_live(files) || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     if (command==KERNEL_FILES_F_DUPFD || command==KERNEL_FILES_F_DUPFD_CLOEXEC) {
-        if (argument>=files->nofile_limit || argument>=KERNEL_FILES_MAX_CAPACITY) {
-            *result=-KERNEL_EINVAL; return KERNEL_FILES_STATUS_OK;
-        }
-        return dup_from(files, fd, (uint32_t)argument,
+        return dup_from(files, fd, (uint32_t)argument, true,
             command==KERNEL_FILES_F_DUPFD_CLOEXEC ? KERNEL_FILES_FD_CLOEXEC : 0, result);
     }
     if (command==KERNEL_FILES_F_SETLEASE || command==KERNEL_FILES_F_GETLEASE) {

@@ -450,6 +450,12 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(
     uint32_t flags,
     uint64_t *address);
 
+/* Report whether the ordinary eager-lock walk already populated every page
+ * of the mapping, so a syscall's explicit population can reuse the work. */
+enum kernel_mm_status kernel_mm_mmap_anonymous_population(
+    struct kernel_mm *, uint64_t hint, uint64_t length, uint32_t permissions,
+    uint32_t flags, uint64_t *address, int *populated);
+
 enum kernel_mm_status kernel_mm_mmap_hugetlb(struct kernel_mm *,
     uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags,
     int shared, int noreserve, uint64_t *address);

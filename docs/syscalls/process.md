@@ -13,7 +13,8 @@
   /* 无标准 C 库包装，需经 syscall(2) 调用 */
   long ret = syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid, ioprio);
   ```
-- **参数与支持范围**：`which` 支持 `IOPRIO_WHO_PROCESS(1)`、`PGRP(2)`、`USER(3)`；`ioprio` 高 3 位类别支持 `NONE(0)`、`RT(1，需 CAP_SYS_ADMIN 或 CAP_SYS_NICE)`、`BE(2)`、`IDLE(3)`，低 13 位级别 `0..7`（`NONE` 下须为 `0`）。跨凭据操作无 `CAP_SYS_NICE` 返 `-EPERM`。
+- **参数与支持范围**：`which` 支持 `IOPRIO_WHO_PROCESS(1)`、`PGRP(2)`、`USER(3)`；`ioprio` 高 3 位是类别：`NONE(0)`、实时（Real-Time，`RT(1)`，需 `CAP_SYS_ADMIN` 或 `CAP_SYS_NICE`）、尽力服务（Best-Effort，`BE(2)`）、空闲（Idle，`IDLE(3)`）。低 3 位为级别 `0..7`（`NONE` 下须为 `0`），中间 10 位为 I/O 提示。跨凭据操作无 `CAP_SYS_NICE` 返 `-EPERM`。
+- **调度边界**：设置的编码保存在任务的 I/O 优先级属性中，可用 `ioprio_get` 查询；当前块设备队列未根据该属性排序。
 
 ## `ioprio_get`
 

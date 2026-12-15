@@ -185,6 +185,8 @@ int kernel_wait_notification_prepare(struct kernel_wait_queue *, struct kernel_w
 void kernel_wait_notification_wake(struct kernel_wait_notification *);
 int kernel_wait_cursor_prepare_event(struct kernel_wait_queue *,struct kernel_wait_cursor *,uint64_t,struct kernel_task *);
 void kernel_wait_cursor_wake(struct kernel_wait_cursor *, int);
+/* Notify observers plus one live task on its default wait node. */
+int kernel_wait_cursor_wake_one_owner(struct kernel_wait_cursor *);
 /* Caller keeps the queue alive and holds the condition lock. Waiters register
  * under that lock, or recheck the condition under it after binding. */
 int kernel_wait_cursor_prepare(struct kernel_wait_queue *, struct kernel_wait_cursor *);

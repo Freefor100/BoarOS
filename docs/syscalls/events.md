@@ -32,7 +32,9 @@
   ```
 - **参数与支持范围**：批量提交 `iocbpp` 数组中的 `nr` 个请求（上限夹紧至 `ctx->nr`）：
   - **支持 `aio_lio_opcode`**：`IOCB_CMD_PREAD(0)`、`PWRITE(1)`、`PREADV(7)`、`PWRITEV(8)`（限常规文件与块设备，向量 `<= 1024`；对齐且 `<= 64 KiB` 的 `O_DIRECT` 走后台异步，其余同步内联完成）、`FSYNC(2)`/`FDSYNC(3)`（常规/块/目录）与 `POLL(5)`（`aio_buf` 为轮询掩码，自动补 `POLLERR|POLLHUP`，支持 `signalfd`）。
-  - **支持标志**：`IOCB_FLAG_RESFD(1)`（完成时通知指定 `eventfd`）与 `IOCB_FLAG_IOPRIO(2)`（RW 请求，`RT` 类别需 `CAP_SYS_ADMIN`/`CAP_SYS_NICE`）。
+  - **完成通知**：`IOCB_FLAG_RESFD(1)` 在请求完成时通知指定的 `eventfd`。
+  - **请求优先级边界**：读写请求设置 `IOCB_FLAG_IOPRIO(2)` 时校验 `aio_reqprio`，非法类别或 `NONE` 类别的非零级别返回 `-EINVAL`，实时（Real-Time，RT）类别需 `CAP_SYS_ADMIN` 或 `CAP_SYS_NICE`。未设置标志，以及 `FSYNC`、`FDSYNC` 和 `POLL` 请求，不读取该字段。对齐且不超过 64 KiB 的 ext4 `O_DIRECT` 读进入后台处理时，请求记录显式优先级；未指定或指定 `NONE` 时，记录提交线程当时的有效 I/O 优先级。该值随实际发往 VirtIO 的块读出现在 `block_rq_issue` 和 `block_rq_complete`。缓冲读写、直接写及直接读的内联回退不传播这份请求优先级。
+  - **VirtIO 块读的排队顺序**：同一 VirtIO 队列中，带优先级的单数据段块读遇到容量竞争时，进入该设备队列的优先等待队列；随后登记到同一个等待队列的单段读一起排序。实时读优先于尽力而为（Best Effort，BE）读，空闲（Idle）读排在最后；同级按入队顺序派发，无标签读按 BE4 比较。该等待队列的队首最多被同组其他块读越过 8 次。已有请求在旧路径等候时，带标签的读会给它保留最后一个可用槽和至少三个描述符。无需等待的读，以及没有优先等待队列可加入的普通读，沿用原路径。排序不跨设备队列，不改变多段读、写、刷新或已派发命令的顺序。
   - **不支持**：`IOCB_CMD_NOOP(4)` 与未知操作码返回 **`-EINVAL`**（此前已成功入队项不回滚并返回已完成提交条数）。
 
 ## `io_cancel`
@@ -74,7 +76,9 @@
   ```c
   int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
   ```
-- **支持范围与限制**：支持 `EPOLL_CTL_ADD(1)`、`DEL(2)`、`MOD(3)`；监控对象覆盖一切可轮询内核 FD（常规文件/块设备返 `-EPERM`，`O_PATH` 返 `-EBADF`）。完整支持 **`EPOLLET(1U<<31)`**（边缘触发）与 **`EPOLLONESHOT(1U<<30)`**，隐含关注 `EPOLLERR`/`EPOLLHUP`。**最大嵌套 4 层**（自加 `-EINVAL`，成环或超深 `-ELOOP`）。**`EPOLLEXCLUSIVE` 与 `EPOLLWAKEUP` 尚无专用互斥或唤醒锁行为**。
+- **支持范围与限制**：支持 `EPOLL_CTL_ADD(1)`、`DEL(2)`、`MOD(3)`；监控对象覆盖一切可轮询内核 FD（常规文件/块设备返 `-EPERM`，`O_PATH` 返 `-EBADF`）。完整支持 **`EPOLLET(1U<<31)`**（边缘触发）与 **`EPOLLONESHOT(1U<<30)`**，隐含关注 `EPOLLERR`/`EPOLLHUP`。**最大嵌套 4 层**（自加 `-EINVAL`，成环或超深 `-ELOOP`）。`EPOLLWAKEUP` 尚无电源管理行为。
+- **独占唤醒**：`EPOLLEXCLUSIVE` 仅可用于 `ADD` 非 epoll 目标，可与 `IN/OUT/ERR/HUP/ET/WAKEUP` 组合。修改独占登记须先 `DEL` 再 `ADD`，直接 `MOD` 返回 `-EINVAL`。
+  同一监听套接字的一次连接通知会唤醒所有普通订阅者，并在同方向的独占订阅者中选出一个正在等待的实例。排在前面但无人等待的实例仍记录就绪；观察该实例的 `poll` 或外层 epoll 不占用这个名额。无方向提示时按读写兴趣分组，混合方向通知和共享信号队列可唤醒多个实例。
 
 ## `epoll_pwait`
 
@@ -83,7 +87,8 @@
   int epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
                   int timeout, const sigset_t *sigmask, size_t sigsetsize);
   ```
-- **支持范围与限制**：`maxevents <= 0` 返 `-EINVAL`；`timeout` 为毫秒（`-1` 无限等待、`0` 立即轮询）；若 `sigmask != NULL` 则 `sigsetsize` 必为 `8`；信号中断返 `-EINTR`（无重启）。
+- **结果数组**：三个架构的 `struct epoll_event` 均占 16 字节，`maxevents` 的有效范围为 `1..134217727`（`INT_MAX / 16`）。内核先校验可选的临时信号掩码，再查找 `epfd`（无效返回 `-EBADF`）。找到后依次检查数组容量（越界返回 `-EINVAL`）、整个数组的用户地址范围（越界返回 `-EFAULT`）和描述符类型（非 epoll 实例返回 `-EINVAL`）。只有交付事件时才写入结果。
+- **等待与返回**：`timeout` 以毫秒为单位，负数无限等待，零立即轮询。若 `sigmask != NULL` 则 `sigsetsize` 必为 `8`。信号中断返回 `-EINTR`（无重启）。
 
 ## `inotify_init1`
 
@@ -122,10 +127,11 @@
 
 - **编号与原型**：RV64 / LA64 / AArch64 `73`（[fs/files/poll.c](../../fs/files/poll.c)）
   ```c
-  int ppoll(struct pollfd *fds, nfds_t nfds, const struct __kernel_timespec *tmo_p,
+  int ppoll(struct pollfd *fds, unsigned int nfds, struct __kernel_timespec *tmo_p,
             const sigset_t *sigmask, size_t sigsetsize);
   ```
-- **支持范围与限制**：`nfds` 上限 `8192`（匹配内核描述符上限）；支持 8 字节临时信号掩码原子切换、`tmo_p` 剩余单调时间写回（受 `STICKY_TIMEOUTS` 控制）与 `-EINTR` 中断语义。
+- **数组长度**：内核先检查超时和临时信号掩码，再将 `nfds` 与调用进程当前的 `RLIMIT_NOFILE` 软限（默认 `1024`，最高 `8192`）比较。超过软限时返回 `-EINVAL`，不读取 `fds`。负描述符也占一个数组位置，但不参与就绪判断。
+- **等待与返回**：支持 8 字节临时信号掩码原子切换与 `-EINTR` 中断语义。原始系统调用向 `tmo_p` 写回剩余时间，受 `STICKY_TIMEOUTS` 控制。
 
 ## `signalfd4`
 

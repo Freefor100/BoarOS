@@ -261,3 +261,8 @@ selected.sendmsg.count1024
 selected.recvmsg.count1024
 selected.sendmsg.count1025
 selected.recvmsg.count1025
+sync.filesystem-eventfd
+sync.filesystem-timerfd
+sync.filesystem-signalfd
+sync.filesystem-pidfd
+sync.filesystem-inotify

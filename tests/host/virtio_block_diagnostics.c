@@ -36,6 +36,7 @@ static unsigned char batch_output[96][8192] __attribute__((aligned(4096)));
 static unsigned char sg_disk[1048576];
 static unsigned notifications, first_notify_heads, sg_max_segments, park_calls;
 static unsigned sg_fail_sector;
+static void (*at_scheduler_park)(struct kernel_wait_queue *);
 static unsigned sg_max_bytes, ack_calls;
 static unsigned indirect_heads, fragment_dma;
 static uint32_t sg_used_length = UINT32_MAX;
@@ -394,6 +395,11 @@ enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_q
     (void)queue; (void)interruptible;
     assert(!block_cpu.raw_locks && !block_cpu.preempt_depth);
     park_calls++;
+    if (at_scheduler_park) {
+        at_scheduler_park(queue);
+        *reason = KERNEL_WAIT_WOKEN;
+        return KERNEL_SCHEDULER_STATUS_OK;
+    }
     if (advance_irq_deadline) {
         assert(wait_irq_device && deadline > clock_value);
         uint64_t next = fault == NO_COMPLETION || complete_at >= deadline ? deadline : complete_at;
@@ -1417,6 +1423,237 @@ static void read_during_flush_case(unsigned version)
     assert(destroy_model(&device)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations==releases);
     printf("PASS independent read while the flush retains its descriptors transport=%u\n",version);
 }
+/* Inspect the real split-ring publication before the test device consumes it.
+ * Callers can be advanced explicitly, in the opposite order to their rank,
+ * rather than making the test depend on host thread scheduling. */
+static void assert_published_sector(struct virtio_block_device *device,
+    uint16_t before,uint64_t expected)
+{
+    assert((uint16_t)(device->queue.available->index - before)==1);
+    unsigned head=device->queue.available->ring[before % device->queue.size];
+    unsigned size=registers[0x38/4];
+    uint64_t address=registers[1]==1 ? (uint64_t)registers[0x40/4]<<12 : register_address(0x80);
+    struct wire_descriptor *table=physical_pointer(address,size*sizeof(*table));
+    assert(head<size && table[head].length==16 && table[head].flags==1);
+    const unsigned char *header=physical_pointer(table[head].address,16);
+    uint64_t sector;
+    memcpy(&sector,header+8,sizeof(sector));
+    assert(sector==expected);
+}
+
+static struct block_request *advance_single_read(struct virtio_block_device *device,
+    struct virtio_single_read *winner,struct virtio_single_read *loser,
+    const struct virtio_descriptor *segment,uint64_t sector)
+{
+    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    uint16_t before=device->queue.available->index;
+    unsigned notifies=notifications;
+    if (loser) {
+        assert(!try_single_read(device,loser,sector+900,segment));
+        assert(device->queue.available->index==before && notifications==notifies);
+    }
+    caller.block_read_ioprio=winner->ioprio;
+    struct block_request *request=try_single_read(device,winner,sector,segment);
+    caller.block_read_ioprio=0;
+    assert(request && notifications==notifies+1);
+    assert_published_sector(device,before,sector);
+    return request;
+}
+
+static void complete_single_read(struct virtio_block_device *device,struct block_request *request)
+{
+    sg_device_step();
+    collect_for_test(device);
+    assert(wait_request(device,request)==KERNEL_BLOCK_STATUS_OK);
+    release_request(device,request);
+    end_call(device,BLOCK_CALL_READ);
+}
+
+static void ordinary_capacity_wait_ends(struct kernel_wait_queue *queue)
+{
+    struct virtio_block_device *device=wait_irq_device;
+    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    assert(queue==&device->descriptors && queue->registrations==1);
+    queue->head=queue->tail=NULL;
+    queue->registrations=0;
+    at_scheduler_park=NULL;
+}
+
+static void reset_while_waiting(struct kernel_wait_queue *queue)
+{
+    struct virtio_block_device *device=wait_irq_device;
+    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    assert(device->active==2 && device->single_read_first);
+    assert(queue==&device->single_read_first->ready && device->single_read_first==device->single_read_last);
+    assert(device->single_read_ranks);
+    fail_device(device,KERNEL_BLOCK_STATUS_IO);
+    at_scheduler_park=NULL;
+}
+
+static void single_read_priority_case(unsigned version)
+{
+    enum { RT2=0x2002, RT2_HINT=0x200a, BE4=0x4004, IDLE=0x6000 };
+    struct riscv_virtio_mmio_block device={0};
+    struct physical_page_allocator allocator={0};
+    memset(registers,0,sizeof(registers));
+    registers[0]=0x74726976; registers[1]=version; registers[2]=2;
+    registers[0x10/4]=1; registers[0x34/4]=8; registers[0x100/4]=sizeof(sg_disk)/512;
+    fault=SG_BATCH; batch_popped=batch_pushed=clock_value=0;
+    notifications=park_calls=0; sg_fail_sector=UINT32_MAX;
+    assert(initialize_model(&device,registers,sizeof(registers),&allocator,
+        dma_address,1000)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK);
+    assert(device.queue.size==8 && slot_count(&device)>=2);
+    device.irq_source=1;
+    const struct virtio_descriptor segment={.address=UINT64_C(0x82000000),
+        .length=512,.flags=VIRTQ_DESC_NEXT|VIRTQ_DESC_WRITE};
+
+    /* Idle ordinary reads: one notification, zero queue registrations or parks. */
+    assert(!read_direct_segments(&device,0,&segment,1));
+    assert(notifications==1 && !park_calls && !device.single_read_epoch &&
+        !device.single_read_ranks && !device.single_read_first);
+    fault=MANUAL_COMPLETION;
+
+    struct virtio_single_read waiters[5];
+    struct block_request *held[2];
+    for (unsigned i=0;i<2;i++) {
+        assert(begin_call(&device,BLOCK_CALL_READ));
+        held[i]=reserve_request(&device);
+        assert(held[i] && !publish_for_test(&device,held[i],VIRTIO_BLOCK_REQUEST_IN,
+            i+1,segment.address,segment.length,0));
+    }
+    const uint16_t prios[]={0,RT2,RT2_HINT,IDLE,BE4};
+    for (unsigned i=0;i<5;i++) assert(begin_call(&device,BLOCK_CALL_READ));
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+        for (unsigned i=0;i<5;i++) enqueue_single_read(&device,&waiters[i],prios[i]);
+        uint16_t before=device.queue.available->index;
+        assert(!try_single_read(&device,&waiters[1],100,&segment));
+        assert(device.queue.available->index==before && free_descriptors(&device)==2);
+    }
+
+    /* Capacity opened by a real device completion; only the selected
+     * ranked owner may claim it. Older untagged and later same-rank requests
+     * deliberately run first and must leave the avail index untouched. */
+    sg_device_step(); collect_for_test(&device);
+    for (unsigned i=0;i<2;i++) {
+        assert(!wait_request(&device,held[i])); release_request(&device,held[i]);
+        end_call(&device,BLOCK_CALL_READ);
+    }
+    const unsigned order[]={1,2,0,4,3}, rejects[]={2,0,4,3,3};
+    for (unsigned i=0;i<5;i++) {
+        struct block_request *r=advance_single_read(&device,&waiters[order[i]],
+            i<4 ? &waiters[rejects[i]] : NULL,&segment,10+order[i]);
+        complete_single_read(&device,r);
+    }
+
+    /* Tag ranking is bounded by real publications, not scheduler wakes. */
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+        enqueue_single_read(&device,&waiters[0],0);
+    }
+    for (unsigned i=0;i<SINGLE_READ_MAX_BYPASS;i++) {
+        assert(begin_call(&device,BLOCK_CALL_READ));
+        {
+            KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+            enqueue_single_read(&device,&waiters[1],RT2);
+        }
+        complete_single_read(&device,advance_single_read(&device,&waiters[1],&waiters[0],&segment,20+i));
+    }
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+        enqueue_single_read(&device,&waiters[1],RT2);
+    }
+    complete_single_read(&device,advance_single_read(&device,&waiters[0],&waiters[1],&segment,35));
+    complete_single_read(&device,advance_single_read(&device,&waiters[1],NULL,&segment,36));
+
+    /* Protect a real ordinary submitter's final three descriptors. */
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    held[0]=reserve_request(&device);
+    assert(held[0] && !publish_for_test(&device,held[0],VIRTIO_BLOCK_REQUEST_IN,40,
+        segment.address,segment.length,0));
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+        enqueue_single_read(&device,&waiters[0],RT2);
+        struct kernel_wait_node sentinel={0};
+        device.descriptors.head=device.descriptors.tail=&sentinel;
+        device.descriptors.registrations=1;
+        uint16_t before=device.queue.available->index;
+        assert(!try_single_read(&device,&waiters[0],41,&segment));
+        assert(device.queue.available->index==before && free_descriptors(&device)==5);
+        device.descriptors.head=device.descriptors.tail=NULL;
+        device.descriptors.registrations=0;
+    }
+    held[1]=reserve_request(&device);
+    assert(held[1] && !publish_for_test(&device,held[1],VIRTIO_BLOCK_REQUEST_IN,42,
+        segment.address,segment.length,0));
+    sg_device_step(); collect_for_test(&device);
+    for (unsigned i=0;i<2;i++) {
+        assert(!wait_request(&device,held[i])); release_request(&device,held[i]);
+        end_call(&device,BLOCK_CALL_READ);
+    }
+    complete_single_read(&device,advance_single_read(&device,&waiters[0],NULL,&segment,41));
+
+    /* If an old descriptor waiter departs without a release/IRQ, the
+     * selected new waiter must be woken as soon as the floor is withdrawn. */
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+        enqueue_single_read(&device,&waiters[0],RT2);
+        struct kernel_wait_node sentinel={0};
+        device.descriptors.head=device.descriptors.tail=&sentinel;
+        device.descriptors.registrations=1;
+        waiters[0].ready.head=waiters[0].ready.tail=&sentinel;
+        waiters[0].ready.registrations=1;
+        watched_queues[0]=&waiters[0].ready;
+        watched_wakes[0]=0;
+        wait_irq_device=&device;
+        at_scheduler_park=ordinary_capacity_wait_ends;
+        uint16_t before=device.queue.available->index;
+        wait_for_progress(&device,&device.descriptors,0,NULL,0,NULL,NULL,&guard);
+        assert(!at_scheduler_park && watched_wakes[0]==1 && device.queue.available->index==before);
+        watched_queues[0]=NULL;
+        waiters[0].ready.head=waiters[0].ready.tail=NULL;
+        waiters[0].ready.registrations=0;
+    }
+    complete_single_read(&device,advance_single_read(&device,&waiters[0],NULL,&segment,43));
+
+    /* Now drive the actual wait/return path, with synchronous transport reset
+     * at the mocked park (the pending read must own neither slot nor DMA). */
+    assert(begin_call(&device,BLOCK_CALL_READ));
+    held[0]=reserve_request(&device);
+    assert(held[0] && !publish_for_test(&device,held[0],VIRTIO_BLOCK_REQUEST_IN,50,
+        segment.address,segment.length,0));
+    {
+        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(&device));
+        /* Use the real slot allocator to remove spare slots before the next call. */
+        for (unsigned i=1;i<slot_count(&device);i++) {
+            held[1]=try_reserve_request(&device,KERNEL_BLOCK_PRIO_HIGH);
+            assert(held[1]);
+        }
+    }
+    wait_irq_device=&device;
+    park_calls=0;
+    at_scheduler_park=reset_while_waiting;
+    caller.block_read_ioprio=RT2;
+    assert(read_direct_segments(&device,51*512,&segment,1)==KERNEL_BLOCK_STATUS_IO);
+    caller.block_read_ioprio=0;
+    assert(!at_scheduler_park && park_calls==1 && !device.single_read_first &&
+        !device.single_read_last && !device.single_read_ranks && device.active==1);
+    assert(wait_request(&device,held[0])==KERNEL_BLOCK_STATUS_IO);
+    release_request(&device,held[0]);
+    for (unsigned i=0;i<slot_count(&device);i++)
+        if (request_at(&device,i)->state) release_request(&device,request_at(&device,i));
+    end_call(&device,BLOCK_CALL_READ);
+    device.irq_source=0; wait_irq_device=NULL;
+    assert(!device.active && destroy_model(&device)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations==releases);
+    printf("PASS VirtIO single-segment read priority transport=%u: wire order, equal-priority FIFO, %u bypass bound, ordinary capacity and reset\n",
+        version,SINGLE_READ_MAX_BYPASS);
+}
+
 static void bad_segment_limits_case(unsigned version)
 {
     for (unsigned kind = 0; kind < 2; kind++) {
@@ -1825,6 +2062,10 @@ int main(int argc, char **argv)
                 slow_completion_case(version, 4, 95000, kind, 0);
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "single-read-priority")) {
+        for (unsigned version=1; version<=2; version++) single_read_priority_case(version);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "flush-read")) {
         for (unsigned version=1; version<=2; version++) read_during_flush_case(version);
         return 0;
@@ -1851,7 +2092,7 @@ int main(int argc, char **argv)
             for (unsigned length = 0; length < 5; length++) short_read_case(version, mode, length);
         sg_batch_case(version,4,2,0,0);
         sg_batch_case(version,8,2,0,0);
-        late_harvest_case(version); notification_conditions_case(version);
+        late_harvest_case(version); notification_conditions_case(version); single_read_priority_case(version);
         cross_cpu_notification_case(version);
         large_phase_case(version);
         for (int writing = 0; writing <= 1; writing++)

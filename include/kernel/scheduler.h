@@ -191,7 +191,14 @@ struct kernel_wait_node {
     struct kernel_wait_node *previous;
     struct kernel_wait_node *next;
     struct kernel_wait_node *retired_next;
-    struct kernel_wait_node *token_next;
+    union {
+        struct kernel_wait_node *token_next;
+        /* Callback-only nodes never join a task's token list. This optional
+         * hook returns the claims made on this wake, not on the queue.
+         * POLLFREE always goes to the ordinary callback. */
+        unsigned (*exclusive)(struct kernel_wait_node *, uint64_t event,
+                              unsigned claimed);
+    };
     struct kernel_wait_queue *borrow_owner;
     uint64_t generation, sequence;
     uint32_t references;

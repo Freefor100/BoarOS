@@ -10,6 +10,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -88,6 +89,40 @@ static void onefs(const char *dir,int tmpfs)
     if(tmpfs){CHECK(pwrite(fd,"Z",1,0)==1);content(fd,"ZCDa");}else{DENIED(pwrite(fd,"Z",1,0),EPERM);content(fd,"BCDa");}
     flags(fd,base);struct timespec times[2]={{1,0},{2,0}};CHECK(!futimens(fd,times));CHECK(!close(fd));CHECK(!unlink(path));directory(dir);printf("FILE_FLAGS %s file ok\n",tmpfs?"tmpfs":"ext4");
 }
+static void fcntl_arguments(int fd)
+{
+    const unsigned long high = 1UL << 32;
+    CHECK(syscall(SYS_fcntl, high | fd, F_GETFD, 0) == 0);
+    int status = fcntl(fd, F_GETFL);
+    CHECK(status >= 0 && syscall(SYS_fcntl, fd, high | F_GETFL, 0) == status);
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    CHECK(!syscall(SYS_fcntl, high | fd, high | F_GETLK, &lock) &&
+          lock.l_type == F_UNLCK);
+
+    int first = dup(fd);
+    CHECK(first >= 0 && !close(first));
+    int copy = syscall(SYS_fcntl, fd, F_DUPFD, high);
+    CHECK(copy == first && fcntl(copy, F_GETFD) == 0);
+    int clo = syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, high | 80);
+    CHECK(clo == 80 && fcntl(clo, F_GETFD) == FD_CLOEXEC);
+    CHECK(lseek(copy, 1, SEEK_SET) == 1 && lseek(clo, 0, SEEK_CUR) == 1);
+    CHECK(!close(copy));
+
+    struct rlimit saved;
+    CHECK(!getrlimit(RLIMIT_NOFILE, &saved));
+    struct rlimit limited = saved;
+    limited.rlim_cur = clo + 1;
+    CHECK(!setrlimit(RLIMIT_NOFILE, &limited));
+    DENIED(syscall(SYS_fcntl, copy, F_DUPFD, clo + 1), EBADF);
+    DENIED(syscall(SYS_fcntl, fd, F_DUPFD, clo + 1), EINVAL);
+    DENIED(syscall(SYS_fcntl, fd, F_DUPFD, clo), EMFILE);
+    CHECK(!close(clo));
+    limited.rlim_cur = 0;
+    CHECK(!setrlimit(RLIMIT_NOFILE, &limited));
+    DENIED(syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0), EINVAL);
+    DENIED(dup(fd), EMFILE);
+    CHECK(!setrlimit(RLIMIT_NOFILE, &saved));
+}
 static void relative_directory_argument(void)
 {
     /* A write to a 32-bit argument register can clear the upper half. */
@@ -96,8 +131,13 @@ static void relative_directory_argument(void)
     CHECK(!syscall(SYS_mkdirat,cwd,"relative-dir",0700));
     int fd=syscall(SYS_openat,high,"relative-dir/file",O_CREAT|O_EXCL|O_RDWR,0600);
     CHECK(fd>=0);
+    fcntl_arguments(fd);
     struct stat st;
     CHECK(!syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,0) && S_ISREG(st.st_mode));
+    /* Linux consumes flags as an int, even when the syscall register is wider. */
+    unsigned long upper=0x1234UL<<32;
+    CHECK(!syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,upper) && S_ISREG(st.st_mode));
+    DENIED(syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,upper|AT_REMOVEDIR),EINVAL);
     CHECK(!syscall(SYS_symlinkat,"file",high,"relative-dir/link"));
     CHECK(!syscall(SYS_mknodat,cwd,"relative-dir/fifo",S_IFIFO|0600,0));
     CHECK(!syscall(SYS_renameat2,cwd,"relative-dir/file",high,"relative-dir/moved",0));

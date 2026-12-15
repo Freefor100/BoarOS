@@ -1,6 +1,7 @@
 #include <kernel/aio.h>
 #include <kernel/io_uring.h>
 #include <kernel/io_context.h>
+#include <kernel/ioprio.h>
 #include "../vfs_notify.h"
 #include "private.h"
 #include "../open_file_internal.h"
@@ -556,11 +557,23 @@ enum kernel_files_status kernel_files_syncfs(struct kernel_files *files,
         *linux_result = kernel_vfs_sync_mount(description->file.mount,
                                                &description->observed_mount_error);
     else {
-        /* 匿名pipe/socket/epoll及无路径console没有持久化后端。 */
-        enum kernel_open_file_kind kind = kernel_open_file_kind(description);
-        *linux_result = kind == KERNEL_OPEN_FILE_KIND_PIPE || kind == KERNEL_OPEN_FILE_KIND_SOCKET ||
-                        kind == KERNEL_OPEN_FILE_KIND_EPOLL || kind == KERNEL_OPEN_FILE_KIND_CONSOLE
-                            ? 0 : -KERNEL_ENOTSUP;
+        /* These pseudo-files have no filesystem writeback to wait for. */
+        switch (kernel_open_file_kind(description)) {
+        case KERNEL_OPEN_FILE_KIND_PIPE:
+        case KERNEL_OPEN_FILE_KIND_SOCKET:
+        case KERNEL_OPEN_FILE_KIND_EPOLL:
+        case KERNEL_OPEN_FILE_KIND_CONSOLE:
+        case KERNEL_OPEN_FILE_KIND_EVENTFD:
+        case KERNEL_OPEN_FILE_KIND_TIMERFD:
+        case KERNEL_OPEN_FILE_KIND_SIGNALFD:
+        case KERNEL_OPEN_FILE_KIND_PIDFD:
+        case KERNEL_OPEN_FILE_KIND_INOTIFY:
+            *linux_result = 0;
+            break;
+        default:
+            *linux_result = -KERNEL_ENOTSUP;
+            break;
+        }
     }
     return kernel_files_release_io(files, &description, KERNEL_FILES_STATUS_OK);
 }
@@ -947,7 +960,7 @@ static size_t read_cached_user(const struct kernel_vfs_file *backing,struct kern
 
 #if BOAROS_MAX_CPUS == 1
 static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_description *file,
-    const struct kernel_uaccess_iov_cursor *cursor,uint64_t request)
+    const struct kernel_uaccess_iov_cursor *cursor,uint64_t request,bool vector)
 {
     uint32_t flags=kernel_open_file_flags(file);
     if (!cache_read_eligible(file,cursor,request,flags)) return 0;
@@ -960,7 +973,15 @@ static size_t read_cached_offset(struct kernel_mm *mm,struct kernel_open_file_de
 #endif
         /* The installed description and the two ready mappings remain live
          * through the bounded copy and the shared-position update. */
-        copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request,NULL);
+        if (vector) {
+            /* A plain readv checks the entire range at this offset. Use
+             * the ready mapping copy so a miss leaves no partial prefix. */
+            if (file->offset>INT64_MAX-request) return 0;
+            copied=kernel_page_cache_try_read_worker(kernel_vfs_data_file(&file->file),
+                file->offset,mm,cursor->iov->base,request);
+        } else {
+            copied=read_cached_user(kernel_vfs_data_file(&file->file),mm,cursor,file->offset,request,NULL);
+        }
         file->offset+=copied;
     }
     if (copied) kernel_vfs_file_accessed(&file->file,flags);
@@ -1240,7 +1261,7 @@ static enum kernel_files_status read_file_data(struct kernel_files *files, struc
     if (!tried_resident && scalar && count<=1024 && kind==KERNEL_OPEN_FILE_KIND_REGULAR && !borrowed_offset &&
         !kernel_open_file_memory_backed(description) &&
         !kernel_vfs_node_hugetlb(kernel_open_file_node(description))) {
-        size_t copied=read_cached_offset(mm,description,cursor,count);
+        size_t copied=read_cached_offset(mm,description,cursor,count,false);
         if (copied) {
             cursor->offset+=copied;
             KERNEL_FILES_NOTE(files,read_chunks,1);
@@ -1340,9 +1361,13 @@ static enum kernel_files_status read_socket_pinned(
     struct kernel_uaccess_iov_cursor cursor = {iov, iov_count, 0U, 0U};
     uint64_t total = 0U;
     if ((socket_flags & KERNEL_SOCKET_MSG_PEEK) && !socket_message) __builtin_trap();
+    /* Unlike TCP, Linux UNIX stream peeks stop at the available prefix. */
+    int unix_waitall = (socket_flags & KERNEL_SOCKET_MSG_WAITALL) &&
+        !(socket_flags & KERNEL_SOCKET_MSG_PEEK) && kernel_socket_is_unix_stream(socket);
     struct kernel_socket_read_request read_request = {
         .waitall = (socket_flags & KERNEL_SOCKET_MSG_WAITALL) &&
-            kernel_socket_is_tcp(socket)
+            (unix_waitall || kernel_socket_is_tcp(socket)),
+        .unix_waitall = unix_waitall,
     };
     int received = 0;
     if (read_request.waitall && !(socket_flags & KERNEL_SOCKET_MSG_DONTWAIT)) {
@@ -1373,11 +1398,15 @@ static enum kernel_files_status read_socket_pinned(
             int waited = target && kernel_time_monotonic_ns() >= target ? -KERNEL_EAGAIN :
                 kernel_socket_wait_read(socket, &read_request, target, socket_flags);
             if (waited == 0) continue;
+            /* An interrupted continuation returns its payload without
+             * publishing ancillary data, matching Linux UNIX streams. */
+            if (unix_waitall && waited == -KERNEL_EINTR && total)
+                socket_message->receive_state = KERNEL_SOCKET_RECEIVE_STREAM_INTERRUPTED;
             received = waited;
         }
         if (received < 0 || read_request.socket == 0) break;
         int datagram = read_request.datagram;
-        if (datagram || (peer && kernel_socket_is_unix(socket)))
+        if (datagram || (peer && !total && kernel_socket_is_unix(socket)))
             kernel_socket_read_info(&read_request, peer, datagram ? message_size : 0);
         int fault = !discard && kernel_socket_read_user(&read_request, mm, &cursor);
         KERNEL_FILES_NOTE(files, read_chunks, 1);
@@ -1385,7 +1414,7 @@ static enum kernel_files_status read_socket_pinned(
         if (fault) { received = -KERNEL_EFAULT; break; }
         /* Ordinary reads stop at the ready prefix. WAITALL releases the
          * reservation and receive credit before waiting for more data. */
-        if (!read_request.waitall || !received) break;
+        if (!read_request.waitall || !received || read_request.unix_control_boundary) break;
     }
     *linux_result = total != 0U ? (int64_t)total : received;
     if (*linux_result < 0) KERNEL_FILES_NOTE(files, read_failures, 1);
@@ -1949,6 +1978,20 @@ static enum kernel_files_status readv_request(
         status = KERNEL_FILES_STATUS_OK;
         goto out;
     }
+#if BOAROS_MAX_CPUS == 1
+    if (!positioned && !flags && snapshot.count==1 && snapshot.total<=SCALAR_CACHED_READ_MAX &&
+        kind==KERNEL_OPEN_FILE_KIND_REGULAR && !description->block && !description->device &&
+        !description->file.notify_access_perm) {
+        struct kernel_uaccess_iov_cursor cursor={snapshot.view,1,0,0};
+        size_t copied=read_cached_offset(mm,description,&cursor,snapshot.total,true);
+        if (copied) {
+            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,bytes_read,copied);
+            *linux_result=(int64_t)copied;
+            goto notify;
+        }
+    }
+#endif
     bool nowait = (flags & KERNEL_RWF_NOWAIT) &&
         !(kernel_open_file_flags(description) & KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(description));
@@ -1996,6 +2039,9 @@ static enum kernel_files_status readv_request(
     } else status = read_pinned(files, mm, &description,
                          snapshot.view, snapshot.count,
                          snapshot.total, 0, linux_result, 0U, 0, 0, NULL,offset_guard.lock?&offset_guard:NULL);
+#if BOAROS_MAX_CPUS == 1
+notify:
+#endif
     dispatched = 1;
     if (!status && *linux_result>0 && description)
         kernel_vfs_notify_file(&description->file,VFS_NOTIFY_ACCESS);
@@ -3576,7 +3622,8 @@ struct kernel_aio_direct {
     struct kernel_mm_record *destination;
     uint64_t offset;
     size_t size;
-    unsigned pages, writing;
+    unsigned pages;
+    uint16_t writing, ioprio;
     void *staging;
     struct aio_destination_page spans[];
 };
@@ -3679,7 +3726,8 @@ int64_t kernel_files_aio_direct_run(struct kernel_open_file_description *file,
     } else {
         kernel_vfs_file_accessed(&file->file,kernel_open_file_flags(file));
         void *data=direct->staging?direct->staging:direct->spans[0].address;
-        error=kernel_vfs_direct_pread(&file->file,direct->offset,data,direct->size,&done);
+        error=kernel_vfs_direct_pread_ioprio(&file->file,direct->offset,data,direct->size,&done,
+            direct->ioprio);
         if (direct->staging) {
             size_t copied=0;
             for (unsigned i=0;copied<done;i++) {
@@ -3696,7 +3744,8 @@ int64_t kernel_files_aio_direct_run(struct kernel_open_file_description *file,
 
 int kernel_files_aio_rw(struct kernel_files *files,struct kernel_mm *mm,
     struct kernel_open_file_description **owner,unsigned op,uint64_t buf,
-    uint64_t count,int64_t offset,uint32_t flags,int64_t *result,struct kernel_aio_direct **deferred)
+    uint64_t count,int64_t offset,uint32_t flags,uint32_t ioprio,int64_t *result,
+    struct kernel_aio_direct **deferred)
 {
     buf = kernel_user_access_address(buf);
     struct kernel_open_file_description *file=*owner;
@@ -3730,7 +3779,15 @@ int kernel_files_aio_rw(struct kernel_files *files,struct kernel_mm *mm,
     *result=0;
     if (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR && (kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT)) {
         *deferred=prepare_direct(file,mm,iov,elements,count,(uint64_t)offset,writing,flags);
-        if (*deferred) goto out;
+        if (*deferred) {
+            struct kernel_vfs_node *node=kernel_vfs_file_node(&file->file);
+            /* Only the deferred direct-read backend consumes this. Resolve
+             * CLASS_NONE on the submitting task before publishing to AIO. */
+            if (ioprio && !writing && node->instance->ops->direct_io)
+                (*deferred)->ioprio=ioprio==KERNEL_AIO_INHERIT_IOPRIO?
+                    kernel_ioprio_effective(kernel_task_current()):(uint16_t)ioprio;
+            goto out;
+        }
     }
     if (count && writing) {
         if (write_request(files,mm,file,iov,elements,count,1,(uint64_t)offset,result,
@@ -4169,7 +4226,7 @@ int64_t kernel_files_uring_rw(struct kernel_files *files, struct kernel_mm *mm,
         struct kernel_aio_direct *direct = NULL;
         int64_t result = 0;
         int error = kernel_files_aio_rw(files, mm, owner, op, buffer, count,
-            offset, flags, &result, &direct);
+            offset, flags, 0, &result, &direct);
         if (direct) {
             result = kernel_files_aio_direct_run(*owner, direct);
             kernel_files_aio_direct_free(direct);

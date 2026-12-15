@@ -4944,6 +4944,7 @@ static enum kernel_mm_status admit_mapping_lock(const struct kernel_mm_record *r
 }
 
 static int populate_locked(struct kernel_mm *, uint64_t, uint64_t);
+static void populate_mmap_locked(struct kernel_mm *, uint64_t, uint64_t, int *);
 
 static enum kernel_mm_status mm_mmap_anonymous_impl(
     struct kernel_mm *mm,
@@ -7136,6 +7137,9 @@ static int sync_mapped_ranges(struct kernel_mm *mm,uint64_t address,uint64_t len
             }
             cursor=finish;
         }
+        /* An empty batch has scanned to the end. The caller releases
+         * the MM gate; only a file callback needs an unlocked interval. */
+        if (!count) break;
         /* 来源节点的原OFD owner覆盖本批借用；最后VMA撤销也不能提前关闭。
          * 同步会回调同一MM，必须先结束gate，完成后再退休来源。 */
         mm_operation_end(operation);
@@ -7204,16 +7208,19 @@ void kernel_mm_aio_unmap(struct kernel_mm *mm, uint64_t address, uint64_t bytes,
     }
 }
 
-enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
-    uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags, uint64_t *address)
+enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
+    uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags,
+    uint64_t *address, int *populated)
 {
+    if (populated) *populated = 0;
 #if BOAROS_MAX_CPUS == 1
     MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
     enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
     uint32_t policy = mapping_lock_flags(operation.record, flags);
     mm_operation_end(&operation);
     if (!result && policy == KERNEL_VMA_LOCKED)
-        (void)populate_locked(mm, *address, *address + ((length + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK));
+        populate_mmap_locked(mm, *address,
+            *address + ((length + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK), populated);
     return result;
 #else
     uint64_t aligned_length;
@@ -7244,7 +7251,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
         uint32_t policy = mapping_lock_flags(operation.record, flags);
         mm_operation_end(&operation);
         if (!result && policy == KERNEL_VMA_LOCKED)
-            (void)populate_locked(mm, *address, *address + aligned_length);
+            populate_mmap_locked(mm, *address, *address + aligned_length, populated);
         return result;
     }
 
@@ -7256,7 +7263,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
         uint32_t policy = mapping_lock_flags(operation.record, flags);
         mm_operation_end(&operation);
         if (!result && policy == KERNEL_VMA_LOCKED)
-            (void)populate_locked(mm, *address, *address + aligned_length);
+            populate_mmap_locked(mm, *address, *address + aligned_length, populated);
         return result;
     }
 
@@ -7335,9 +7342,14 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
     *address = start;
     mm_operation_end(&operation);
     if ((vma.flags & KERNEL_VMA_LOCK_MASK) == KERNEL_VMA_LOCKED)
-        (void)populate_locked(mm, start, end);
+        populate_mmap_locked(mm, start, end, populated);
     return KERNEL_MM_STATUS_OK;
 #endif
+}
+enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
+    uint64_t hint, uint64_t length, uint32_t permissions, uint32_t flags, uint64_t *address)
+{
+    return kernel_mm_mmap_anonymous_population(mm, hint, length, permissions, flags, address, NULL);
 }
 enum kernel_mm_status kernel_mm_munmap(struct kernel_mm *mm, uint64_t address, uint64_t length)
 {
@@ -11217,7 +11229,7 @@ static int lock_range(struct kernel_mm_record *record, uint64_t start, uint64_t 
 }
 
 static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
-    uint32_t requested, int locked_only)
+    uint32_t requested, int locked_only, int *fully_populated)
 {
     struct kernel_task *task = fault_actor(mm);
     uint64_t block_reads = task ? kernel_task_read_bytes(task) : 0U;
@@ -11242,10 +11254,12 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
         const struct kernel_vma *vma = &view.vma;
         if (vma->flags & KERNEL_VMA_SECRET) {
             if (requested) return -KERNEL_EINVAL;
+            if (fully_populated) *fully_populated = 0;
             start = vma->end < end ? vma->end : end;
             continue;
         }
         if (locked_only && (vma->flags & KERNEL_VMA_LOCK_MASK) != KERNEL_VMA_LOCKED) {
+            if (fully_populated) *fully_populated = 0;
             start = vma->end < end ? vma->end : end;
             mm_operation_end(&operation); pages = 0;
             block_reads = task ? kernel_task_read_bytes(task) : 0U;
@@ -11300,9 +11314,18 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
 }
 
 static int populate_locked(struct kernel_mm *mm, uint64_t start, uint64_t end)
-{ return populate_range(mm,start,end,0,1); }
+{ return populate_range(mm,start,end,0,1,NULL); }
+static void populate_mmap_locked(struct kernel_mm *mm, uint64_t start, uint64_t end,
+    int *populated)
+{
+    int full = 1;
+    /* A concurrent munlock or replacement can make the locked-only
+     * walk skip a VMA. An error can also leave just a resident prefix. */
+    int error = populate_range(mm, start, end, 0, 1, populated ? &full : NULL);
+    if (populated) *populated = !error && full;
+}
 int kernel_mm_populate(struct kernel_mm *mm, uint64_t start, uint64_t end, uint32_t access)
-{ return populate_range(mm,start,end,access,0); }
+{ return populate_range(mm,start,end,access,0,NULL); }
 
 static int lock_interval(uint64_t address, uint64_t length, uint64_t *start, uint64_t *end)
 {
@@ -11822,49 +11845,43 @@ int kernel_mm_munlockall(struct kernel_mm *mm)
     return 0;
 }
 
-static void mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
+static int mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
     unsigned count, unsigned char *present)
 {
     uint64_t end = start + (uint64_t)count * BOAROS_PAGE_SIZE;
     uint64_t cursor = start;
+    unsigned owned = 0;
     memset(present, 0, count);
     KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
     while (cursor < end) {
         uint64_t first = cursor, found;
-        enum arch_mmu_status status = arch_mmu_user_next_owned(&record->space,
+        enum arch_mmu_status status = arch_mmu_user_next_owned_run(&record->space,
             &cursor, end, &found);
         if (status == ARCH_MMU_STATUS_NOT_MAPPED) break;
         if (status != ARCH_MMU_STATUS_OK) __builtin_trap();
         /* A huge leaf can start before the range and end after it. */
         if (found < first) found = first;
         uint64_t last = cursor < end ? cursor : end;
-        memset(present + ((found - start) >> BOAROS_PAGE_SHIFT), 1,
-            (last - found) >> BOAROS_PAGE_SHIFT);
+        unsigned pages = (unsigned)((last - found) >> BOAROS_PAGE_SHIFT);
+        memset(present + ((found - start) >> BOAROS_PAGE_SHIFT), 1, pages);
+        owned += pages;
     }
+    return owned == count;
 }
 
-static void mincore_backing_pages(struct kernel_mm *mm,
-    struct kernel_open_file_description *file, struct kernel_memory_object *object,
-    uint64_t offset, unsigned count, unsigned char *present)
+static void mincore_backing_pages(struct kernel_open_file_description *file,
+    struct kernel_memory_object *object, uint64_t offset, unsigned count, unsigned char *present)
 {
     const struct kernel_vfs_file *vfs_file = file ? kernel_open_file_vfs_borrow(file) : NULL;
     if (!object) object = kernel_vfs_file_memory(vfs_file);
-    struct kernel_page_cache *cache = object ? NULL : kernel_open_file_page_cache(file);
     uint64_t index = offset >> BOAROS_PAGE_SHIFT;
-    for (unsigned i = 0; i < count; i++, index++) {
-        if (present[i]) continue;
-        if (object) {
-            uint64_t physical;
-            enum kernel_memory_object_status status = kernel_memory_object_find_page(object,
-                index, &physical);
-            if (!status) {
-                present[i] = 1;
-                if (physical_page_release(mm->allocator, physical)) __builtin_trap();
-            } else if (status != KERNEL_MEMORY_OBJECT_NOT_FOUND) __builtin_trap();
-        } else {
-            present[i] = kernel_page_cache_resident(cache, vfs_file, index);
-        }
+    if (object) {
+        kernel_memory_object_mincore(object, index, count, present);
+        return;
     }
+    struct kernel_page_cache *cache = kernel_open_file_page_cache(file);
+    for (unsigned i = 0; i < count; i++, index++)
+        if (!present[i]) present[i] = kernel_page_cache_resident(cache, vfs_file, index);
 }
 
 static void mincore_huge_pages(struct kernel_hugetlb_map *map, uint64_t offset,
@@ -11936,10 +11953,17 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
             }
         } else if (vma.kind == KERNEL_VMA_KIND_ANON_SHARED || vma.kind == KERNEL_VMA_KIND_SYSV_SHM)
             object = vma.backing;
-        mincore_owned_pages(record, address, batch, present);
+        int all_owned = mincore_owned_pages(record, address, batch, present);
         if (vma.kind == KERNEL_VMA_KIND_HUGETLB_SHARED && !file)
             mincore_huge_pages(vma.backing, offset, batch, present);
-        if (file || object) {
+        /* The MM writer still fixes the VMA and owned translations.
+         * For an ordinary fully resident batch, even denying cache
+         * disclosure would return the same ones. Do not borrow or inspect
+         * the backing object when no bit depends on its state. */
+        int needs_backing = !all_owned ||
+            (vma.flags & (KERNEL_VMA_THP_TRACKED | KERNEL_VMA_SECRET)) ||
+            vma.role == KERNEL_VMA_ROLE_HUGETLB_FILE || vma.kind == KERNEL_VMA_KIND_ELF_PRIVATE;
+        if ((file || object) && needs_backing) {
             uint64_t generation = kernel_vma_set_generation(record->vmas);
             if (borrow && (*borrow == UINT32_MAX || ++*borrow == 0)) __builtin_trap();
             if (object && kernel_memory_object_acquire(object)) __builtin_trap();
@@ -11952,7 +11976,7 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
                 mincore_huge_pages(kernel_vfs_node_hugetlb(kernel_open_file_node(file)),
                     offset, batch, present);
             else
-                mincore_backing_pages(mm, file, object, offset, batch, present);
+                mincore_backing_pages(file, object, offset, batch, present);
             if (object) kernel_memory_object_release(&object);
             if (borrow && !__atomic_fetch_sub(borrow, 1, __ATOMIC_RELEASE)) __builtin_trap();
             if (mm_operation_begin(mm, &operation)) return -KERNEL_EAGAIN;

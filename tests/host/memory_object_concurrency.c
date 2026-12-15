@@ -157,6 +157,9 @@ static void preparations(int accepted)
         publishes+=created[i]; assert(addresses[i]==addresses[0]);
     }
     assert(publishes==1 && pages.shared_anon_pages==1);
+    unsigned char present[3] = {1,0,0};
+    kernel_memory_object_mincore(objects[0],6,3,present);
+    assert(present[0] && !present[1] && !present[2]);
     if(accepted) {
         kernel_memory_object_finish_page(objects[0],7,addresses[0],1);
         ((unsigned char *)access(addresses[0]))[0]=0x5b;
@@ -170,6 +173,8 @@ static void preparations(int accepted)
     }
     for(unsigned i=accepted!=0;i<actors;i++)
         kernel_memory_object_finish_page(objects[0],7,addresses[i],0);
+    kernel_memory_object_mincore(objects[0],6,3,present);
+    assert(present[0] && present[1]==accepted && !present[2]);
     assert(kernel_memory_object_resident_pages(objects[0])==(unsigned)(accepted!=0));
     assert(pages.shared_anon_pages==(unsigned)(accepted!=0));
     if(accepted) {
