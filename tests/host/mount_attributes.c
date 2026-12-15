@@ -651,7 +651,8 @@ static int64_t open_sync_root(struct kernel_files *files,struct kernel_vfs_mount
     assert(!kernel_files_install_new_owned_at(files,fd,0,&file));
     return fd;
 }
-static void mount_sync_overlay(struct kernel_vfs_mount *backing)
+static struct kernel_vfs_mount *writable_overlay(struct kernel_vfs_mount *backing,
+    const char *const *fixtures)
 {
     struct kernel_vfs_path *root=NULL,*lower=NULL;
     struct kernel_overlay_layers layers={.lower=&lower,.count=1};
@@ -660,6 +661,11 @@ static void mount_sync_overlay(struct kernel_vfs_mount *backing)
     assert(!kernel_vfs_mkdir_at(root,root,"lower",0755,0));
     assert(!kernel_vfs_mkdir_at(root,root,"upper",0755,0));
     assert(!kernel_vfs_mkdir_at(root,root,"work",0755,0));
+    for (;fixtures && *fixtures;fixtures++) {
+        struct kernel_vfs_file file={0};
+        assert(!kernel_vfs_create_at(root,root,*fixtures,0644,&file,0));
+        assert(!kernel_vfs_close(&file));
+    }
     assert(!kernel_vfs_path_resolve(root,root,"lower",1,&lower));
     assert(!kernel_vfs_path_resolve(root,root,"upper",1,&layers.upper));
     assert(!kernel_vfs_path_resolve(root,root,"work",1,&layers.work));
@@ -670,7 +676,11 @@ static void mount_sync_overlay(struct kernel_vfs_mount *backing)
     }
     assert(!kernel_vfs_path_release(&lower)&&!kernel_vfs_path_release(&layers.upper));
     assert(!kernel_vfs_path_release(&layers.work)&&!kernel_vfs_path_release(&root));
-
+    return overlay;
+}
+static void mount_sync_overlay(struct kernel_vfs_mount *backing)
+{
+    struct kernel_vfs_mount *overlay=writable_overlay(backing,NULL);
     struct kernel_files files={0};
     assert(!kernel_files_create(&files,&heap));
     int64_t a=open_sync_root(&files,overlay),b=open_sync_root(&files,overlay);
@@ -701,6 +711,84 @@ static void mount_sync_overlay(struct kernel_vfs_mount *backing)
     assert(!kernel_files_syncfs(&files,fresh,&result)&&!result);
     assert(!kernel_files_release(&files));
     assert(!kernel_vfs_unmount(overlay));
+}
+static uint64_t overlay_inode(struct kernel_vfs_path *root,const char *name,int expected)
+{
+    struct kernel_vfs_path *path=NULL;
+    assert(kernel_vfs_path_resolve(root,root,name,1,&path)==expected);
+    if (expected) return 0;
+    uint64_t number=kernel_vfs_path_inode(path);
+    assert(!kernel_vfs_path_release(&path));
+    return number;
+}
+static void lower_rename_failures(void)
+{
+    struct kernel_vfs_mount *backing=NULL;
+    assert(!kernel_tmpfs_create(&heap,0,"nr_inodes=7",&backing));
+    const char *names[]={"lower/src","lower/dst","filler",NULL};
+    struct kernel_vfs_mount *overlay=writable_overlay(backing,names);
+    struct kernel_vfs_path *root=NULL,*view=NULL;
+    assert(!kernel_vfs_path_root(backing,&heap,&root));
+    assert(!kernel_vfs_path_root(overlay,&heap,&view));
+    uint64_t before=overlay_inode(view,"src",0),victim=overlay_inode(view,"dst",0);
+    /* No free inode: fail copy-up without publishing a partial file. */
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",1)==-KERNEL_EEXIST);
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_ENOSPC);
+    overlay_inode(root,"upper/src",-KERNEL_ENOENT);
+    assert(overlay_inode(view,"src",0)==before && overlay_inode(view,"dst",0)==victim);
+
+    /* One inode allows a complete copy, but no marker. Both the absent
+     * and lower-only destination must retain their original visibility. */
+    assert(!kernel_vfs_unlink_at(root,root,"filler",0));
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_ENOSPC);
+    assert(overlay_inode(root,"upper/src",0));
+    assert(kernel_vfs_rename_at(view,view,view,"src","missing",0)==-KERNEL_ENOSPC);
+    overlay_inode(root,"upper/dst",-KERNEL_ENOENT);
+    overlay_inode(view,"missing",-KERNEL_ENOENT);
+    assert(overlay_inode(view,"src",0)==before && overlay_inode(view,"dst",0)==victim);
+    assert(!kernel_vfs_path_release(&root) && !kernel_vfs_path_release(&view));
+    assert(!kernel_vfs_unmount(overlay) && !kernel_vfs_unmount(backing));
+}
+static void mount_rename_overlay(void)
+{
+    lower_rename_failures();
+    struct kernel_vfs_mount *backing=NULL;
+    assert(!kernel_tmpfs_create(&heap,0,"nr_inodes=8",&backing));
+    const char *names[]={"lower/src","upper/src","upper/dst","filler",NULL};
+    struct kernel_vfs_mount *overlay=writable_overlay(backing,names);
+    struct kernel_vfs_path *root=NULL,*view=NULL;
+    assert(!kernel_vfs_path_root(backing,&heap,&root));
+    assert(!kernel_vfs_path_root(overlay,&heap,&view));
+    struct kernel_vfs_path *src=NULL,*dst=NULL;
+    assert(!kernel_vfs_path_resolve(view,view,"src",1,&src));
+    assert(!kernel_vfs_path_resolve(view,view,"dst",1,&dst));
+    uint64_t before=kernel_vfs_path_inode(src),victim=kernel_vfs_path_inode(dst);
+    /* The marker allocation fails before either name or link count changes. */
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_ENOSPC);
+    assert(overlay_inode(view,"src",0)==before && overlay_inode(view,"dst",0)==victim);
+    struct kernel_vfs_stat st;
+    assert(!kernel_vfs_path_stat(dst,&st) && st.nlink==1);
+    assert(!kernel_vfs_unlink_at(root,root,"filler",0));
+
+    /* A post-publication sync failure must not leave the overlay's cached
+     * source and victim at the positions preceding the upper rename. */
+    struct kernel_vfs_instance *instance=backing->private_data;
+    const struct kernel_vfs_backend *original=instance->ops;
+    struct kernel_vfs_backend observer=*original;
+    observer.sync_metadata=fail_second_sync;
+    instance->ops=&observer;
+    instance->sync_flags=VFS_MS_DIRSYNC;
+    backend_sync_calls=1;
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_EIO);
+    assert(backend_sync_calls==2);
+    instance->sync_flags=0;
+    instance->ops=original;
+    assert(overlay_inode(view,"dst",0)==before);
+    overlay_inode(view,"src",-KERNEL_ENOENT);
+    assert(!kernel_vfs_path_stat(dst,&st) && !st.nlink);
+    assert(!kernel_vfs_path_release(&dst) && !kernel_vfs_path_release(&src));
+    assert(!kernel_vfs_path_release(&root) && !kernel_vfs_path_release(&view));
+    assert(!kernel_vfs_unmount(overlay) && !kernel_vfs_unmount(backing));
 }
 static void *snapshot_unmount(void *argument)
 {
@@ -1060,6 +1148,7 @@ int main(int argc,char **argv)
     else if(!strcmp(argv[1],"view-sync-owner"))mount_sync_owner(mount);
     else if(!strcmp(argv[1],"sync-rootless"))mount_sync_rootless();
     else if(!strcmp(argv[1],"sync-overlay"))mount_sync_overlay(mount);
+    else if(!strcmp(argv[1],"rename-overlay"))mount_rename_overlay();
     else if(!strcmp(argv[1],"remount")){reconfiguration(mount,file);file=0;}
     else if(!strcmp(argv[1],"remount-race"))reconfiguration_race(mount,&file->file);
     else if(!strcmp(argv[1],"remount-sync"))reconfiguration_sync(mount);

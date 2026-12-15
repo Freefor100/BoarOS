@@ -2159,6 +2159,7 @@ static int mount_ext_filesystem(struct kernel_vfs_mount *mount,
     }
 
     adapter->superblock = superblock;
+    adapter->instance.layer_whiteout=ext4_sb_feature_com(superblock,EXT4_FCOM_HAS_JOURNAL);
 #if (BOAROS_MAX_CPUS == 1 || BOAROS_USER_SMP) && BOAROS_PAGE_CACHE_READAHEAD_PAGES
     if (format==EXT4_DISK_EXT4 && adapter->device.fs->jbd_journal &&
         ext4_sb_feature_incom(superblock,EXT4_FINCOM_EXTENTS))
@@ -2888,14 +2889,22 @@ struct namespace_rename {
     const char *mount,*old_name,*new_name;
     uint32_t old_parent,new_parent;
     unsigned flags;
+    uint32_t whiteout_uid,whiteout_gid;
     struct ext4_rename_result result;
 };
 static int apply_namespace_rename(void *context)
 {
     struct namespace_rename *request=context;
     request->result=(struct ext4_rename_result){0};
-    return ext4_rename_child(request->mount,request->old_parent,request->old_name,strlen(request->old_name),
-        request->new_parent,request->new_name,strlen(request->new_name),request->flags,&request->result);
+    int error=ext4_rename_child(request->mount,request->old_parent,request->old_name,strlen(request->old_name),
+        request->new_parent,request->new_name,strlen(request->new_name),
+        request->flags & ~KERNEL_VFS_LAYER_WHITEOUT,&request->result);
+    if (error || !request->result.changed || !(request->flags & KERNEL_VFS_LAYER_WHITEOUT))
+        return error;
+    /* The enclosing journal operation accepts both names or neither. A
+     * failed allocation rolls back the victim and its orphan enrollment too. */
+    return ext4_create_child(request->mount,request->old_parent,request->old_name,
+        KERNEL_VFS_S_IFCHR,0,NULL,NULL,NULL,request->whiteout_uid,request->whiteout_gid);
 }
 struct namespace_link { const char *mount,*name;uint32_t source,parent; bool tmpfile; };
 static int apply_namespace_link(void *context)
@@ -4602,6 +4611,15 @@ static int ext4_backend_rename(struct kernel_vfs_instance *instance,
         return -KERNEL_EINVAL;
     struct namespace_rename request={.mount=adapter->mount_point,.old_parent=old_parent,
         .old_name=old_name,.new_parent=new_parent,.new_name=new_name,.flags=flags};
+    if (flags & KERNEL_VFS_LAYER_WHITEOUT) {
+        if (!adapter->device.fs->jbd_journal) return -KERNEL_EXDEV;
+        struct kernel_vfs_node *parent=kernel_vfs_node_pin(instance,old_parent);
+        if (!parent) return -KERNEL_ENOENT;
+        uint32_t mode=KERNEL_VFS_S_IFCHR;
+        kernel_vfs_creation_identity(parent->mode,parent->gid,&mode,
+            &request.whiteout_uid,&request.whiteout_gid);
+        if (kernel_vfs_node_release(&parent)) __builtin_trap();
+    }
     int status=ext4_metadata_execute(adapter->mount_point,apply_namespace_rename,&request);
     if (!status) {
         result->replaced_inode = request.result.replaced_inode;

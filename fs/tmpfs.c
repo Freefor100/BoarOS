@@ -651,13 +651,24 @@ static int rename_inode(struct kernel_vfs_instance *instance, uint64_t old_paren
     /* 先预留新名字，之后的目录项与 link count 提交不再分配。 */
     int r = allocate_entry(m,np,new_name,new_length,&replacement);
     if(r) return r;
+    struct tmp_inode *marker=NULL;
+    if (flags & KERNEL_VFS_LAYER_WHITEOUT) {
+        /* Charge and initialize the marker before removing either name.
+         * The old entry itself becomes the marker's link. */
+        r=create_child(m,old_parent,NULL,KERNEL_VFS_S_IFCHR,NULL,NULL,0,&marker);
+        if (r) { dispose(m,replacement); return r; }
+        marker->handles=0;
+        marker->links=1;
+    }
     if(dest) {
         struct tmp_inode *di=dest->inode;
         result->replaced_inode=di->number;
         result->replaced_last_link=dir || di->links==1;
         remove_entry(m,dest); if(dir) np->links--; unlink_inode(m,di);
     }
-    remove_entry(m,old); publish_entry(replacement,i);
+    if (marker) old->inode=marker;
+    else remove_entry(m,old);
+    publish_entry(replacement,i);
     if(dir && op!=np) { op->links--; np->links++; i->parent=new_parent; }
     i->ctime=now(); op->mtime=op->ctime=np->mtime=np->ctime=now(); result->changed=1;
     return 0;
@@ -1380,6 +1391,7 @@ static int ramfs_create(struct kernel_heap *heap,uint64_t flags,const char *opti
     if (RB_INSERT(tmp_inode_tree, &m->inodes, i)) __builtin_trap();
     m->inode_count=1; m->next_inode=2; m->next_cookie=2;
     m->instance.ops=huge?&huge_ops:&tmp_ops; m->instance.read_only=(flags & 1)!=0;
+    m->instance.layer_whiteout=!huge;
     kernel_rwlock_init(&m->instance.reconfiguration, 19, (uintptr_t)&m->instance);
     kernel_mutex_init(&m->instance.namespace_lock,20,(uintptr_t)&m->instance);
     kernel_raw_lock_init(&m->instance.error_lock, KERNEL_RAW_RANK_OBJECT);

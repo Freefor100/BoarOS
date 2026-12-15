@@ -496,7 +496,8 @@ static int copy_one(struct overlay_mount *m,struct overlay_node *e)
         if (!error) error=kernel_vfs_stage_layer_copy(file);
         if (kernel_vfs_close(file) && !error) error=-KERNEL_EIO;
     }
-    if (!error) error=kernel_vfs_rename_layer_entries(m->work,parent,name,e->name,1);
+    int sync_error=0;
+    if (!error) error=kernel_vfs_rename_layer_commit(m->work,parent,name,e->name,1,&sync_error);
     finish_work(m,work,error!=0,directory);
     if (error) {
         kernel_heap_release(m->instance.heap,origin);
@@ -514,7 +515,7 @@ static int copy_one(struct overlay_mount *m,struct overlay_node *e)
     }
     if (origin) kernel_heap_release(m->instance.heap,origin);
     candidate=NULL;
-    return 0;
+    return sync_error;
 }
 
 static int ensure_upper(struct overlay_node *e)
@@ -975,7 +976,9 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const 
         error=lookup_first_lower(from,old_name,strlen(old_name),&old.lower);
         if (error) return error;
     }
-    if (old.lower || !old.upper) return -KERNEL_EXDEV;
+    struct kernel_vfs_path *source=old.upper ? old.upper : old.lower;
+    if (old.lower && (source->file.mode & KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG)
+        return -KERNEL_EXDEV;
     error=lookup_layers(to,new_name,strlen(new_name),&new);
     if (error && error!=-KERNEL_ENOENT) return error;
     bool target_exists=error==0;
@@ -1000,10 +1003,34 @@ static int rename_inode(struct kernel_vfs_instance *i,uint64_t old_number,const 
         if (is_dir(new.lower)) return -KERNEL_EISDIR;
         if (is_dir(old.upper)) return -KERNEL_ENOTDIR;
     }
+    bool hidden=!target_exists && new.upper;
+    unsigned layer_flags=hidden ? 0 : flags;
+    if (old.lower) {
+        if (is_dir(new.upper)) return -KERNEL_EISDIR;
+        if (!m->upper) return -KERNEL_EROFS;
+        struct kernel_vfs_instance *backing=m->upper->file.mount->private_data;
+        /* A whiteout at the destination can be moved back by exchange.
+         * Otherwise the backend must create one as part of the same rename. */
+        if (hidden) layer_flags=2;
+        else {
+            if (!backing->layer_whiteout) return -KERNEL_EXDEV;
+            if (!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_MKNOD))
+                return -KERNEL_EPERM;
+            layer_flags|=KERNEL_VFS_LAYER_WHITEOUT;
+        }
+        if (!old.upper) {
+            error=kernel_vfs_path_permission(old.lower,KERNEL_VFS_MAY_READ);
+            if (error) return error;
+            NODE_OWNER(node)=kernel_vfs_node_pin(i,inode_number(m,old.lower,false,old.lower_slot,NULL));
+            if (!node) return -KERNEL_ENOENT;
+            error=ensure_upper(entry(node));
+            if (error) return error;
+        }
+    }
     error=ensure_upper(to);
     if (error) return error;
-    error=kernel_vfs_rename_layer_entries(upper(from),upper(to),old_name,new_name,
-        replaced==0 && new.upper ? 0 : flags);
+    error=kernel_vfs_rename_layer_commit(upper(from),upper(to),old_name,new_name,
+        layer_flags,&result->sync_error);
     if (!error) {
         if (last_link) forget_origin(m,new.upper);
         result->changed=1;

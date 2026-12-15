@@ -7708,7 +7708,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
                          struct kernel_vfs_path *new_start,
                          struct kernel_vfs_path *root,
                          const char *old_input, const char *new_input,
-                         unsigned flags,char (*components)[256])
+                         unsigned flags,char (*components)[256],int *sync_error)
 {
     if (!old_start || !old_start->file.mount || !old_start->file.mount->private_data) return -KERNEL_EINVAL;
     VFS_PATH_WALK(walk,old_start,root);
@@ -7727,7 +7727,7 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
     int result;
     bool exchange=(flags&2U)!=0;
     if ((flags & ~7U) || ((flags & 2U) && (flags & 5U))) return -KERNEL_EINVAL;
-    if ((flags & 6U) && !exchange) return -KERNEL_ENOTSUP;
+    if (components && (flags & KERNEL_VFS_LAYER_WHITEOUT)) return -KERNEL_ENOTSUP;
     if (!old_start || !new_start || !root || !old_input || !new_input)
         return -KERNEL_EINVAL;
     if (components) {
@@ -7753,6 +7753,9 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
         goto Finish;
     }
     struct kernel_vfs_instance *adapter = source_parent->file.mount->private_data;
+    if ((flags & KERNEL_VFS_LAYER_WHITEOUT) && !adapter->layer_whiteout) {
+        result=-KERNEL_EXDEV;goto Finish;
+    }
     if (exchange && (adapter->ops->exchange_support==KERNEL_VFS_EXCHANGE_NONE ||
         (components && adapter->ops->exchange_support==KERNEL_VFS_EXCHANGE_LAYER))) {
         result=-KERNEL_EOPNOTSUPP;goto Finish;
@@ -7943,7 +7946,14 @@ Finish:
     }
     namespace_guards_release(&directories);
     kernel_vfs_namespace_guard_release(&topology_guard);
-    if (!result && renamed.changed) result=sync_directory_change(&walk,source_parent->file.mount);
+    if (!result && renamed.changed) {
+        /* A dirsync error cannot undo a committed name. Let stacked callers
+         * finish publishing the matching dentry before returning the error. */
+        int error=sync_directory_change(&walk,source_parent->file.mount);
+        if (renamed.sync_error) error=renamed.sync_error;
+        if (sync_error) *sync_error=error;
+        else result=error;
+    }
     if (source_parent && walk.mount!=source_parent->file.mount) path_walk_release(&walk);
     if (new_name) release_path(source->heap, new_name);
     if (exchange_name) release_path(target->heap,exchange_name);
@@ -7958,13 +7968,20 @@ int kernel_vfs_rename_at(struct kernel_vfs_path *old_start,struct kernel_vfs_pat
     struct kernel_vfs_path *root,const char *old_input,const char *new_input,unsigned flags)
 {
     char components[2][256];
-    return vfs_rename_at(old_start,new_start,root,old_input,new_input,flags,components);
+    return vfs_rename_at(old_start,new_start,root,old_input,new_input,flags,components,NULL);
 }
 
 int kernel_vfs_rename_layer_entries(struct kernel_vfs_path *old_parent,
     struct kernel_vfs_path *new_parent,const char *old_name,const char *new_name,unsigned flags)
 {
-    return vfs_rename_at(old_parent,new_parent,old_parent,old_name,new_name,flags,NULL);
+    return kernel_vfs_rename_layer_commit(old_parent,new_parent,old_name,new_name,flags,NULL);
+}
+
+int kernel_vfs_rename_layer_commit(struct kernel_vfs_path *old_parent,
+    struct kernel_vfs_path *new_parent,const char *old_name,const char *new_name,
+    unsigned flags,int *sync_error)
+{
+    return vfs_rename_at(old_parent,new_parent,old_parent,old_name,new_name,flags,NULL,sync_error);
 }
 
 /* The identity index borrows registered nodes. Its embedded links require no

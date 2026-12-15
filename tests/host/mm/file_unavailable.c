@@ -108,7 +108,13 @@ void kernel_task_account_write(uint64_t bytes)
 EXCLUDED(kernel_page_cache_resize_prepare)
 EXCLUDED(kernel_page_cache_resize_finish)
 
-EXCLUDED(kernel_page_cache_needs_cpu0)
+/* An empty tmpfs copy-up can sync metadata without a disk page cache. */
+struct kernel_page_cache;
+int kernel_page_cache_needs_cpu0(const struct kernel_page_cache *cache)
+{
+    if (cache) mm_file_unavailable();
+    return 0;
+}
 EXCLUDED(kernel_page_cache_run_cpu0)
 
 EXCLUDED(kernel_page_cache_prepare_mapping_write)

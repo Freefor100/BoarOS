@@ -55,6 +55,7 @@ struct kernel_vfs_instance {
     size_t transient_owners; /* Node retirement and clean reclaim still borrow the backend. */
     uint8_t namespace_parallel; /* Enabled only after this mount's metadata owners are ready. */
     uint8_t namespace_cpu0_backing; /* A layer requires CPU0 before the overlay takes its own locks. */
+    bool layer_whiteout; /* Upper rename can install a 0:0 source marker atomically. */
     struct kernel_writeback_owner writeback;
     struct kernel_vfs_mount backend_mount; /* Instance lifetime, independent of caller view storage. */
     uint32_t mount_views;
@@ -203,9 +204,13 @@ struct kernel_vfs_path {
     bool borrow_mount; /* Lifetime covered by a resolver input path. */
 };
 
+/* Only resolved layer operations can request a source whiteout. */
+#define KERNEL_VFS_LAYER_WHITEOUT 4U
+
 struct kernel_vfs_rename_result {
     uint64_t replaced_inode;
     int replaced_last_link, changed;
+    int sync_error; /* Layer committed its names before a synchronous flush failed. */
 };
 
 struct kernel_open_file_description;
