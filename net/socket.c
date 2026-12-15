@@ -689,7 +689,6 @@ static uint8_t socket_device_failed;
 static uint8_t network_stopping;
 static inline int network_is_stopping(void)
 { return __atomic_load_n(&network_stopping,__ATOMIC_RELAXED); }
-static void (*network_timer_wake)(void *);
 static struct kernel_wait_queue *network_work_queue;
 static int (*network_udp_capacity)(void *);
 static unsigned (*network_receive_inline)(void *);
@@ -2058,13 +2057,6 @@ static void retire_timewait(struct kernel_socket *socket)
     SOCKET_ENDPOINT(state,socket);
     socket->tcp = 0; socket->peer_closed = 1;
     wake_socket(socket);socket_async(socket,KERNEL_ASYNC_POLL_HUP);
-}
-
-void kernel_socket_expire_timers(void)
-{
-    SOCKET_STATE(irq);
-    if (network_timer_wake) network_timer_wake(network_context);
-    socket_state_release(&irq);
 }
 
 static uint64_t socket_next_timer_deadline(void)
@@ -9918,7 +9910,7 @@ static void udp_wire_drain(struct kernel_socket_protocol_scope *protocol)
         kernel_socket_protocol_enter(protocol);
     }
 }
-void kernel_socket_network_hooks(void (*timer_wake)(void *),struct kernel_wait_queue *work_queue,
+void kernel_socket_network_hooks(struct kernel_wait_queue *work_queue,
     int (*udp_capacity)(void *),unsigned (*receive_inline)(void *),void *context)
 {
     struct kernel_socket_protocol_scope protocol;kernel_socket_protocol_enter(&protocol);
@@ -9967,7 +9959,7 @@ void kernel_socket_network_hooks(void (*timer_wake)(void *),struct kernel_wait_q
     struct kernel_wait_queue *old_queue;
     {SOCKET_STATE(state);
      old_queue=network_work_queue;
-     network_timer_wake=timer_wake;network_work_queue=work_queue;
+     network_work_queue=work_queue;
      network_udp_capacity=udp_capacity;network_receive_inline=receive_inline;network_context=context;}
     kernel_socket_protocol_leave(&protocol);
     if (!work_queue && old_queue) for (;;) {

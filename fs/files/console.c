@@ -17,6 +17,7 @@ static struct kernel_wait_queue console_input_queue;
 void kernel_console_poll_input(void)
 {
     if (console_input_queue.initialized == KERNEL_WAIT_QUEUE_INITIALIZED &&
+        kernel_wait_queue_registrations(&console_input_queue) &&
         arch_uart_rx_ready() != 0U) {
         (void)kernel_wait_queue_wake_all(&console_input_queue);
     }
