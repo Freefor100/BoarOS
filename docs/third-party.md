@@ -16,9 +16,13 @@ BoarOS 内核采用 GNU 通用公共许可证第 2 版（GNU General Public Lice
 
 ---
 
+### 比赛辅助盘
+
+兼容分支还随仓库提供 e2fsprogs、Coreutils、Dash、Binutils、file、GNU Awk、Shadow 和 iproute2 的源码归档。它们在构建时编译为目标架构的用户态工具。各组件的版本与上游下载地址见[工具来源](../tests/oscomp/inputs.json)，使用这些工具的场景见[评测环境](modules/oscomp-compat.md#工具分区提供什么)。
+
 ## 二、用户态程序、运行库与验证工具
 
-下表列出用于制作交互式根盘、运行兼容性测试和执行性能对照的上游软件；它们全部作为独立的用户态程序或工具链运行，不合入内核源码树。完整 URL、版本与 SHA-256 校验摘要统一维护在 [`references/sources.tsv`](../references/sources.tsv)。
+下表说明各程序用来验证哪些能力。构建所用的参考源码和工具链版本见[来源清单](../references/sources.tsv)。
 
 | 类别 | 软件与固定版本 | 在 BoarOS 中的用途 | 上游来源 |
 | :--- | :--- | :--- | :--- |

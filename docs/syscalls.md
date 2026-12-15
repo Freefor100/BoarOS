@@ -1,11 +1,11 @@
 # 系统调用覆盖与语义索引
 
-本页按分类、名称与系统调用号索引 BoarOS 在 **RISC-V 64（RV64）**、**LoongArch 64（LA64）** 与 **AArch64（ARM64）** 三个架构上实现的 Linux 应用二进制接口（Application Binary Interface，ABI）系统调用。每个系统调用名称均链接至对应分卷，分卷中给出完整 C 调用原型、参数与宏常量含义、BoarOS 支持的命令与标志全集、未实现边界及准确错误码。
+本页按名称和编号列出 BoarOS 对 Linux 应用二进制接口（Application Binary Interface，ABI）的支持。先选程序运行的架构，再点开系统调用名，查阅参数、支持的标志组合、返回值和典型错误。使用 C 库的程序还需要区分内核返回值与包装函数返回值，见下文的 `brk()` 例子。
 
 | 表中状态 | 含义 |
 | :--- | :--- |
-| **已接入** | BoarOS 已按 Linux ABI 接入该入口，覆盖标准核心语义；若存在特定上限或前置能力要求，分卷逐条标明。 |
-| **部分支持** | BoarOS 已接入该入口，但仅实现 Linux 完整子命令、标志位、地址族、文件系统或时钟类型中的明确子集，其余返回 `-ENOSYS`、`-EOPNOTSUPP` 或 `-EINVAL`。 |
+| **已接入** | 该入口已实现表中描述的主要行为。资源上限和使用条件见对应分卷。 |
+| **部分支持** | 程序可以使用列出的命令、标志组合和对象类型。其余请求可能返回功能未实现、操作不支持或参数无效，具体错误取决于调用条件。 |
 | **尚未接入** | 参考 Linux 编号表已为该架构分配编号，但 BoarOS 尚未实现，分派返回 `-ENOSYS`（`-38`，功能未实现）。 |
 | **Linux 保留旧编号** | 固定版本参考表保留名称与编号，但 Linux 入口本身为 `sys_ni_syscall`，调用固定返回 `-ENOSYS`。 |
 | **无编号** | 参考 Linux 的该架构原生表未分配此系统调用号；用户态 C 库（`glibc` / `musl`）通常自动改用通用替代接口（例如 LoongArch 上用 `prlimit64` 替代 `getrlimit`/`setrlimit`）。 |
@@ -13,15 +13,18 @@
 
 ### 三架构覆盖统计
 
-三架构共用 **285 个**系统调用编号（均涵盖架构陷入快路径、公共快路径及共用分派器 `dispatch_operation()`，复合系统调用按 1 个编号计入）：
+统计范围包括架构陷入入口、公共快速路径和通用分派器。按架构分别统计不同的系统调用编号。比如 `ioctl()` 无论处理多少设备命令，都计作一个入口。三种架构共有 285 个编号，其中包括通过旧编号调用的兼容入口。
 
-| 目标架构 | 已接入总数 | 较三架构公共集合（285 个）额外接入的编号 | 陷入指令 |
-| :--- | :---: | :--- | :--- |
-| **RISC-V 64** | **289** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` | `ecall` |
-| **AArch64** | **288** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` | `svc #0` |
-| **LoongArch 64** | **285** | 无（资源限额统一由 `prlimit64(261)` 提供） | `syscall 0` |
+| 目标架构 | 已接入 | 部分支持 | BoarOS 旧入口 | 合计 | 公共集合以外的编号 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| RISC-V 64（RV64） | 226 | 62 | 1 | **289** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
+| LoongArch 64（LA64） | 224 | 60 | 1 | **285** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
+| AArch64（ARM64） | 228 | 60 | 0 | **288** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
 
-编号与语义对照基于仓库固定的 Linux 源码快照（`common,64` 与各架构原生表），并可结合以下资料进一步查阅：
+`renameat(38)` 在 AArch64 上属于原生入口，在 RISC-V 和 LoongArch 上属于 BoarOS 保留的旧入口。统计时每个架构只计算一次。三种架构的陷入指令分别见[系统调用分派](modules/kernel-syscall.md)。
+
+对照范围采用仓库固定的 Linux 源码快照，按通用表的 `common`、`64` 条目和各架构选择的入口核对。
+
 [固定参考版本](../references/sources.tsv) · [Linux 编号表](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl) · [Linux man-pages](https://www.kernel.org/doc/man-pages/) · [Linux 用户空间接口文档](https://docs.kernel.org/userspace-api/index.html) · [BoarOS 系统调用分派机制](modules/kernel-syscall.md) · [接口行为与验证](verification.md)
 
 ### 分卷目录
@@ -35,14 +38,20 @@
 
 ## 原始系统调用层与标准 C 库封装层的区别
 
-阅读本索引及全部十篇分卷时，请注意区分以下三层界面（详见 [Linux `syscall(2)` 手册](https://man7.org/linux/man-pages/man2/syscall.2.html)）：
+以读取符号链接为例。假设 `path` 指向有效的符号链接，`buf` 是有效缓冲区。程序把缓冲区长度设为零，在不同层次会看到不同的错误表示。
 
-1. **内核陷入指令返回值（`ecall` / `syscall 0` / `svc #0` 寄存器层）**：内核在返回值寄存器中直接写入结果；出错时返回**负错误码**（如 `-EINVAL` 无效参数、`-EPERM` 权限不足、`-EOPNOTSUPP` 操作不支持、`-ENOSYS` 功能未实现）。本索引与十篇分卷中的 `-EINVAL` 等负值均指该层内核返回值；部分入口（如 `brk(214)`）直接返回 64 位地址而非 `0/-1`。
-2. **标准 C 库通用入口 `syscall(SYS_<name>, ...)`**：按内核原生编号、参数顺序与结构体布局触发陷入，但本身仍属于 C 库函数——当内核寄存器返回 `[-4095, -1]` 时，C 库将其转换为**返回 `-1` 并设置线程局部 `errno`**（如 `ret == -1`、`errno == EINVAL`）。
-3. **标准 C 库具名封装函数**：各自遵循对应可移植操作系统接口（Portable Operating System Interface，POSIX）或 Linux 约定——多数函数失败时返回 `-1` 并置 `errno`，但部分 POSIX 接口（例如 `clock_nanosleep(2)`、`posix_fadvise(2)`）失败时直接返回**正错误号**而不修改 `errno`；此外，部分封装会改变参数顺序或返回值语义（例如 C 库 `clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)` 将子任务入口函数置于第 1 参数，而内核 `SYS_clone` 第 1 参数为 `flags`；C 库 `int brk(void *addr)` 返回 `0/-1`，而内核 `SYS_brk` 返回实际堆顶地址）。
+| 观察位置 | 如何发起请求 | 看到的结果 |
+| --- | --- | --- |
+| 处理器寄存器 | 传入编号 78、`AT_FDCWD`、`path`、`buf`、`0`，执行 RISC-V 的 `ecall`、LoongArch 的 `syscall 0` 或 AArch64 的 `svc #0` | 内核返回 `-EINVAL`，即 −22，表示长度无效。本索引使用这一层的负错误码 |
+| C 库的通用调用函数 | `syscall(SYS_readlinkat, AT_FDCWD, path, buf, 0)`，其中 `AT_FDCWD` 表示相对路径从当前工作目录开始查找 | C 库把内核返回的负错误码转换成 −1，并把当前线程的 `errno` 设为 `EINVAL` |
+| C 库的具名函数 | `readlinkat(AT_FDCWD, path, buf, 0)` | 结果取决于包装函数传给内核的实际参数。有的实现传递原长度，有的实现使用一字节临时缓冲区，再向调用者返回零 |
+
+`brk()` 的差别在返回值。`long top = syscall(SYS_brk, 0)` 可以查询当前堆顶。请求地址越界或内存不足时，内核保留原堆顶并返回它。应用通过 `int brk(void *addr)` 调用时，C 库按自己的约定报告成功或失败。例如 glibc 比较内核返回的地址与请求地址，向应用返回 0 或 −1。
+
+还要留意正错误号。部分可移植操作系统接口（Portable Operating System Interface，POSIX）函数直接返回错误号。比如 `clock_nanosleep(clock, flags, &req, &rem)` 遇到信号中断会返回 `EINTR`。此时应检查函数返回值。详见 [Linux 系统调用手册](https://man7.org/linux/man-pages/man2/syscall.2.html)。
 
 <details>
-<summary>展开查看：常见内核术语与英文缩写速查（面向非 Linux 专精读者）</summary>
+<summary>常见内核术语与英文缩写</summary>
 
 | 缩写 | 中英文全称 | 简要含义 |
 | :--- | :--- | :--- |
@@ -51,7 +60,7 @@
 | **PID / TID / TGID** | 进程号（Process ID）/ 线程号（Thread ID）/ 线程组号（Thread Group ID） | Linux 内核以线程为调度单位，同属一进程的线程共享同一 TGID（即用户态 `getpid()` 所见值），各有独立 TID。 |
 | **UID / GID** | 用户标识（User ID）/ 组标识（Group ID） | 标识进程所属用户与用户组，细分为真实（real）、有效（effective）、保存设置（saved set）与文件系统（fs）四类。 |
 | **PI / NUMA** | 优先级继承（Priority Inheritance）/ 非一致性内存访问（Non-Uniform Memory Access） | PI 防止高优先级线程等低优先级持锁者发生优先级反转；NUMA 指多路服务器中不同处理器访问内存延迟不同的架构（BoarOS 当前报告单节点 `0`）。 |
-| **vDSO** | 虚拟动态共享对象（Virtual Dynamic Shared Object） | 内核映射到每个用户进程的小段只读共享代码，用于用户态快速查时钟和执行信号返回跳板。 |
+| **vDSO** | 虚拟动态共享对象（Virtual Dynamic Shared Object） | 内核映射到每个用户进程的小段只读共享代码，供 C 库在用户态查询时钟、生成随机字节和从信号处理函数返回，具体入口见[时钟与共享代码](modules/kernel-time.md)。 |
 | **AIO / SQ / CQ / SQE** | 异步输入输出（Asynchronous I/O）/ 提交队列（Submission Queue）/ 完成队列（Completion Queue）/ 提交队列条目（SQ Entry） | `io_uring` 与原生 AIO 通过用户/内核共享的提交与完成环形缓冲区批量派发并收割异步请求，减少陷入次数。 |
 | **TTY / PTY / RTC** | 电传打字机终端（Teletypewriter）/ 伪终端（Pseudo-Terminal）/ 硬件实时时钟（Real-Time Clock） | TTY/PTY 提供行编辑、回显与会话作业控制；RTC 在断电后依靠电池维持真实墙钟时间。 |
 | **IPC / PMU** | 进程间通信（Inter-Process Communication）/ 性能监控单元（Performance Monitoring Unit） | IPC 包含消息队列、信号量与共享内存；PMU 是处理器内置的硬件事件（周期、退休指令）计数器。 |

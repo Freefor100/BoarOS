@@ -1,6 +1,6 @@
 # BoarOS 工具链与开发环境指南
 
-本文介绍在 Linux 宿主机或 Docker 容器中搭建 BoarOS 构建与运行环境的方法，覆盖 **RISC-V 64**、**LoongArch 64** 与 **AArch64** 三个目标架构，并说明内核类型信息生成工具 `pahole` 的离线构建与常用开发调试命令。
+比赛构建使用 [`oscomp-compat` 分支的 `make all`](../README.md#构建与评测复现)。两架构的比赛磁盘和运行命令见[评测环境与启动流程](modules/oscomp-compat.md)。下文同时列出通用内核的开发环境。AArch64 的构建和测试命令在 [main 分支](https://github.com/Freefor100/BoarOS/tree/main)执行。
 
 ---
 
@@ -14,7 +14,7 @@
 | **LoongArch 64** | `loongarch64-unknown-linux-gnu-gcc` | `qemu-system-loongarch64` | GNU C11 · 独立运行环境 · LP64S · `kernel-la` |
 | **AArch64** | `aarch64-linux-gnu-gcc` | `qemu-system-aarch64` | GNU C11 · 独立运行环境 · `build/aarch64/Image` |
 
-各构建工具、参考实现与验证程序的上游来源和校验摘要集中记录在[第三方来源与许可](third-party.md)与 [`references/sources.tsv`](../references/sources.tsv)。
+各组件的用途见[第三方来源与许可](third-party.md)，参考版本见[来源清单](../references/sources.tsv)。
 
 ### 内核类型信息工具（`pahole`）的离线构建
 
@@ -30,7 +30,7 @@
 通过发行版软件源或预编译包安装交叉 GCC、`binutils` 与 `qemu-system-riscv64` 并加入 `PATH`。构建系统默认优先探测 `riscv64-unknown-elf-`，其次探测 `riscv64-elf-`，也可显式覆盖：
 
 ```sh
-make CROSS_COMPILE=riscv64-elf-
+make kernel-rv CROSS_COMPILE=riscv64-elf-
 make shell-riscv INIT_CONFIG=config/init.json QEMU_RISCV64=qemu-system-riscv64
 ```
 

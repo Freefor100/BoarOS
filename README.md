@@ -1,15 +1,105 @@
-# BoarOS OSComp 评测兼容分支
+# BoarOS · 全国大学生计算机系统能力大赛操作系统内核赛道
 
-`oscomp-compat` 分支专门维护全国大学生计算机系统能力大赛操作系统内核赛（OS Kernel Competition，OSComp）的 **RISC-V 64** 与 **LoongArch 64** 双架构交付构建、官方双盘启动引导、单测例监督框架与评测环境适配。
+<p align="center">
+  <img src="assets/boaros_header.png" alt="BoarOS 吉祥物与字标" width="100%">
+</p>
 
-所有通用操作系统内核代码均在 [main 分支](https://github.com/Freefor100/BoarOS/tree/main)开发与验证后再单向合入本分支；本分支聚焦于**按比赛规则挂载官方双盘并扫盘执行测例、补齐 [初赛](https://github.com/oscomp/testsuits-for-oskernel/tree/pre-2025) （尤其是复杂的 LTP 测评所需的配置）测试盘中缺失的LTP测例依赖的标准用户态工具、系统账户、设备节点等，以及测评需要的测例监督环境**，确保比赛交付与本地复现的一致性。
+<p align="center">
+  <a href="docs/modules/riscv-boot.md"><img src="https://img.shields.io/badge/RISC--V-64--bit%20Sv39-0369A1?style=for-the-badge&logo=riscv&logoColor=white" alt="RISC-V 64"></a>
+  <a href="docs/modules/loongarch-boot.md"><img src="https://img.shields.io/badge/LoongArch-64--bit%20LA464-9F1239?style=for-the-badge" alt="LoongArch 64"></a>
+  <a href="docs/design.md"><img src="https://img.shields.io/badge/Kernel-Monolithic-059669?style=for-the-badge" alt="Monolithic Kernel"></a>
+  <a href="docs/syscalls.md"><img src="https://img.shields.io/badge/Compatibility-Linux%20ABI-D97706?style=for-the-badge&logo=linux&logoColor=white" alt="Linux ABI Compatible"></a>
+  <a href="docs/modules/oscomp-compat.md"><img src="https://img.shields.io/badge/OSComp-2026%20Kernel%20Track-1D4ED8?style=for-the-badge" alt="OSComp 2026 Kernel Track"></a>
+  <a href="docs/modules/riscv-smp.md"><img src="https://img.shields.io/badge/SMP-1~8%20Cores-6D28D9?style=for-the-badge" alt="SMP 1~8 Cores"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0-475569?style=for-the-badge" alt="License"></a>
+</p>
 
-该分支独有测例相关文档，以及独有的针对oscomp相关的README。详细设计文档在docs/ 下，项目README请移步main分支
+**BoarOS** 是从第一条启动指令写起的 64 位宏内核。本分支 `oscomp-compat` 用于全国大学生计算机系统能力大赛操作系统内核赛道（OS Kernel Competition，OSComp）。在仓库根目录执行 **`make all`**，即可为 RISC-V 64 与 LoongArch 64 分别构建内核和辅助盘。
+
+进程调度、虚拟内存、文件系统、网络协议栈和系统调用由 [`main` 分支](https://github.com/Freefor100/BoarOS/tree/main)统一开发。这里另外维护比赛的双盘启动、用户态工具、测例运行参数和超时监督。AArch64 移植、交互式启动和日常开发也在 `main` 维护。
+
+[工程规模](#开发理念与工程规模) · [实现取舍](#开发原则与实现取舍) · [性能优化](#从应用负载定位性能问题) · [构建与复现](#构建与评测复现) · [内核设计](docs/design.md) · [系统调用索引](docs/syscalls.md) · [评测环境](docs/modules/oscomp-compat.md) · [测例分析](docs/learning/oscomp-test-issues.md)
+
 ---
 
-## 一、官方容器离线构建
+## 开发理念与工程规模
 
-本分支默认交付入口为 `make all`。在仓库根目录执行以下命令，即可在[官方评测构建镜像](https://github.com/oscomp/autotest-for-oskernel)中以**完全离线（`--network none`）**方式生成全部双架构提交产物：
+### 从引导处理器到运行数据库
+
+项目始于 2026 年 8 月 10 日。我们先让 RISC-V 从 OpenSBI 固件进入内核，能在异常时输出现场，再根据设备树识别可用内存，建立物理页分配器、Sv39 页表和多核调度。移植到 LoongArch 时，基础页从 4 KiB 变为 16 KiB，地址转换缓存需要软件重填，外设发现和中断路由也不同。我们把这些差异放在架构和平台代码中，通过 `include/arch/` 向上提供公共接口。三个架构共用进程、内存和文件管理代码。
+
+两个比赛架构都运行过 **Git、SQLite、DuckDB、RocksDB、PostgreSQL、Redis 和 NGINX**。例如，Redis 在后台保存快照时，父进程仍在修改数据。内核通过写时复制让子进程继续读到创建快照时的内容，同时还要处理快照文件写回、同步和子进程退出后的资源回收。
+
+我们还用八核、8 GiB 内存运行决赛公开镜像中的 BuildStorm 与 CAgent。BuildStorm 的 Rust 构建过程会反复查找依赖文件、映射编译输入和同步产物。把准备、编译和收尾分开计时，能看出哪些开销随文件数增长，哪些来自读入的数据量。详见[编译阶段与计时范围](docs/learning/oscomp-test-issues.md#7-final-2026-阶段测例与判分细节说明)。
+
+### 工程规模与统计范围
+
+截至 `7e834e9d`，本分支的 Git 历史共 **2,889 次提交，其中 667 次为合并提交**。其中包含主线 `f7d94a15` 的 1,949 次提交。按主线提交标题分类，`feat`（新增功能）有 303 次，`fix`（缺陷修复）261 次，`perf`（性能优化）608 次，`test`（测试）127 次。
+
+下表统计 Git 跟踪的 `.c`、`.h` 和 `.S` 文件，行数包含注释和空行。三种架构共用的文件只计一次，第三方组件和测试目录单独统计。
+
+| 源码目录范围 | 文件数 | 物理行数 | 核心职责 |
+| :--- | ---: | ---: | :--- |
+| `arch/`、`platform/`、`drivers/` | 104 | 31,497 | 三架构启动、异常处理、页表、中断路由、存储与网络设备驱动 |
+| `kernel/` | 117 | 64,949 | 系统调用、物理页分配、调度与同步、信号、时钟、控制组和跟踪 |
+| `mm/` | 11 | 18,790 | 地址空间、映射区间、并发缺页、大页与写时复制 |
+| `fs/` | 72 | 65,451 | 路径解析、文件对象、统一页缓存、挂载和各文件系统后端 |
+| `net/` | 14 | 15,377 | 套接字、连接分配、路由、回环通信与网络命名空间 |
+| `include/`、`lib/`、`vdso/` | 218 | 17,532 | 公共接口、基础函数和内核映射到用户空间的共享代码 |
+| **内核源码主体合计** | **536** | **213,596** | **三架构共用同一套核心源码树** |
+
+- **第三方组件。** `third_party/lwip` 和 `third_party/lwext4` 共 258 个同类文件。BoarOS 在上游代码上分别管理报文描述符与正文的引用，按连接分配协议处理工作，并为 ext4 实现延迟分配和分组日志提交。详见[第三方来源与许可](docs/third-party.md)。
+- **测试与评测。** `tests/` 共 1,084 个文件，其中 696 个为 C 源文件、头文件和汇编文件，加上 Python 与 Shell 脚本共 1,003 个。它们用于宿主机故障注入、客机运行、与 Linux 对照及比赛环境复现。
+- **系统调用。** 按 Linux 应用二进制接口（Application Binary Interface，ABI）编号统计。一个编号可能接受多种参数组合，具体支持范围和错误码见[系统调用索引](docs/syscalls.md)。
+
+| 比赛架构 | 已接入 | 部分支持 | BoarOS 旧入口 | 合计 |
+| :--- | ---: | ---: | ---: | ---: |
+| **RISC-V 64** | 226 | 62 | 1 | **289** |
+| **LoongArch 64** | 224 | 60 | 1 | **285** |
+
+可在仓库根目录执行以下命令独立复核内核源码规模：
+
+```sh
+git ls-files arch drivers fs include kernel lib mm net platform vdso \
+  | grep -E '\.(c|h|S)$' | xargs wc -l
+```
+
+---
+
+## 开发原则与实现取舍
+
+我们把应用在调用后能观察到的结果作为验收依据。一次写入究竟完成了多少，地址越界后堆顶有没有移动，接收端停读后发送端还能写多少，都可以用同一个程序在 BoarOS 和参考 Linux 上核对。
+
+**为什么保留堆地址检查，即使这会丢 8 分？** 初赛 `basic` 使用自带的 `brk` 包装函数。内核返回完整的 64 位堆顶地址，包装函数却只保留低 32 位。测例拿这个值加 64 再传回内核，请求地址已经低于堆起点。放宽检查无法还原原地址，还会改变其他应用遇到越界请求时的行为。我们保留了这项检查。初赛平台上，RISC-V 和 LoongArch 的 glibc、musl 四组各得 1 分，满分各 3 分，合计稳定丢失 8 分。[两种架构的反汇编、实际地址与三条断言](docs/learning/oscomp-test-issues.md#21-basic-的-test_brk-截断问题)
+
+| 另外三个设计问题 | 我们怎么处理 | 怎样核对 |
+| --- | --- | --- |
+| 初赛没有虚拟随机数设备，程序启动时从哪里取种？ | 每次制盘从宿主取得新种子。客机将种子槽写零并同步成功后，再向内核申报 256 位熵。普通随机数请求仍要等生成器就绪。 | [启动程序](tests/oscomp/seed.c)检查熵计数，并用 `getrandom(&byte, 1, GRND_NONBLOCK)` 确认能读到一个字节。 |
+| 本机通信省掉了什么？ | 回环数据无需经过网卡。传输控制协议（Transmission Control Protocol，TCP）仍处理握手、序号、确认、重传、窗口和关闭。用户数据报协议（User Datagram Protocol，UDP）保留消息边界和接收队列限额。 | 接收端暂停读取后，观察发送端是否受窗口约束，再恢复读取并核对数据。[协议实现](docs/modules/kernel-network.md) · [验证程序](tests/host/network_owner.c) |
+| IOzone 写入的数据落在哪里？ | 测试文件直接写到 `/dev/vda` 上启用日志的 ext4。缓冲写入可在数据进入页缓存后返回，`fsync(fd)` 还要等待数据写回、相关事务提交及必要的设备刷新。 | 分别测写入返回和最后一次同步完成，再与判分器提取的单进程最大吞吐对照。[调度与计速](docs/learning/oscomp-test-issues.md#14-iozone-计速窗口与调度配置) · [持久化验证](docs/verification.md#文件同步与持久化) |
+
+---
+
+## 从应用负载定位性能问题
+
+我们固定应用版本、输入、并发度和完成条件，先比较整段耗时与处理器时间。对差距大的阶段，使用 `COST_DIAGNOSTICS` 记录各层操作次数和等待时间，找出重复工作，再关闭诊断，用相同负载对照 Linux 复测。[性能文档](docs/performance.md)列出具体指标、样本条件和仍有差距的场景。
+
+| 应用场景 | 从调用链看到的问题 | 已做的优化 |
+| --- | --- | --- |
+| 创建线程、用 `fork()` 创建子进程 | 为新栈选址时可能反复扫描相邻的已占用区域。复制页表时，很多相邻页属于同一个映射。 | [选址时跳过连续占用区间](docs/modules/kernel-vma.md)，插入时优先移动较短的一侧。按相邻页表项[批量处理写保护和地址转换失效](docs/modules/kernel-mm.md)。 |
+| Git 扫描工作树、编译器查找头文件 | 相邻路径反复经过相同的父目录，有些文件名还会被反复确认不存在。 | 复用父目录和索引节点信息，在目录内容变化前复用[文件名不存在的查询结果](docs/performance.md#四虚拟文件系统virtual-file-systemvfs与-ext4-优化)。 |
+| SQLite 事务、RocksDB 合并、DuckDB 临时文件排序 | 前台请求和后台写回竞争日志空间。临时文件刚写完就被删除，回收又可能需要单独的日志事务。 | 合并连续写回。对没有其他使用者、满足回收条件的小文件，[在删除事务中一并回收](docs/modules/vfs-ext4.md#删除刚写入的小文件)。 |
+| NGINX 反向代理 | 发送额度恢复时，协议层可能还没有可用的正文缓冲。过早唤醒会让写者再次阻塞。 | 分别跟踪额度和缓冲的归还，合并同一连接的[重复可写通知](docs/modules/kernel-network.md)。 |
+
+例如，连续创建线程时，我们把相同数量的成功创建分为一批。若后面的批次越来越慢，先比较每批系统调用次数，再数每次为线程栈选址要检查和搬移多少条映射记录。修改算法后，仍从第一个线程开始计时，核对新线程能否运行、退出，父线程能否回收资源。[测量方法与调用链分析](docs/performance.md#一性能测量方法与成本归因体系)
+
+---
+
+## 构建与评测复现
+
+### 一键交付构建
+
+在仓库根目录执行 `make all`，或在初赛容器镜像中直接执行离线构建：
 
 ```sh
 docker run --rm --network none --user "$(id -u):$(id -g)" \
@@ -18,42 +108,24 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   zhouzhouyi/os-contest:20260510 make all
 ```
 
-构建完成后，仓库根目录将生成四份标准交付文件：
+| 架构 | 交付内核 | 交付辅助盘 | 平台提供的测试盘 |
+| :--- | :--- | :--- | :--- |
+| **RISC-V 64** | `kernel-rv` | `disk.img` | `sdcard-rv.img` |
+| **LoongArch 64** | `kernel-la` | `disk-la.img` | `sdcard-la.img` |
 
-| 产物文件 | 适用架构 | 核心内容与用途 |
-| :--- | :--- | :--- |
-| `kernel-rv` | RISC-V 64 | 内嵌评测启动配置的 RISC-V 64 位内核镜像 |
-| `kernel-la` | LoongArch 64 | 内嵌评测启动配置的 LoongArch 64 位内核镜像 |
-| `disk.img` | RISC-V 64 | 2,304 MiB 主引导记录（MBR）辅助盘：一次性启动熵槽 + 只读工具分区（ext4）+ FAT32 分区 + 2 GiB LTP 暂存分区（ext4） |
-| `disk-la.img` | LoongArch 64 | 对应 LoongArch 64 架构的 2,304 MiB MBR 辅助盘（另含 LoongArch musl 调度转发共享库 `linux-sched.so`） |
+平台先挂入测试盘 `/dev/vda`，再挂入辅助盘 `/dev/vdb`。内核挂载可写根盘，启动 BusyBox 执行[初赛初始化脚本](tests/oscomp/init.sh)。脚本挂载 `/proc`、`/sys` 与 `/dev/shm`，从只读工具分区 `/dev/vdb1` 运行 `seed`。`/dev/vdb2` 和 `/dev/vdb3` 留给需要独立分区的测试。启动程序会清空当前辅助盘的种子槽，再次运行时需要重新制盘。
 
-> [!NOTE]
-> **双盘分工与本地可反复利用测试盘机制**
-> - **两块虚拟磁盘**：虚拟机同时挂载两块盘——第一块盘（`/dev/vda`）是官方初赛发布盘（`sdcard-rv.img` / `sdcard-la.img`，装着官方测例并作为根文件系统 `/` 挂载），第二块盘（`/dev/vdb`）是我们构建的辅助盘（`disk.img` / `disk-la.img`，提供只读工具分区 `/boaros-tools`、FAT32 分区、2 GiB LTP 暂存分区与一次性启动熵种子）。
-> - **保护官方原盘（在我本地固定位置）不被写脏**：运行初赛时，客机启动脚本需要在第一块根盘（`/dev/vda`）上补建缺失的 `/etc/passwd`、`/etc/group`，以及测例也会写入临时文件。为了避免改坏我的Linux上的官方原始原盘、同时省去每次完整复制几 GiB 镜像的开销，`make test-oscomp-pre` 会把宿主机官方原盘当作只读底盘（backing file），用 `qemu-img create -f qcow2 -b ...` 为其套上一层临时的 **QEMU 写时复制镜像（QEMU Copy-On-Write version 2，QCOW2）** 挂载为 `/dev/vda`——客机（Guest OS 即QEMU中运行的BoarOS）读取原盘内容时直接读只读底盘，所有启动补齐与测试写入都只落在临时 QCOW2 差分层中，原盘始终保持干净。官方测评环境不走这个路径，直接读写挂载的ext4测试盘。
+### 评测结果判读与本地复现
 
----
+每台客机依次运行 11 组测试，每组先运行 glibc 目录，再运行 musl 目录。Linux 测试项目（Linux Test Project，LTP）排在最后。每张盘的 `/glibc/ltp/testcases/bin/` 有 2,840 个候选文件，`/musl/ltp/testcases/bin/` 有 2,820 个。按当前跳过表与盘内文件名核对，分别有 **2,654 和 2,635 个文件**可交给监督器运行，其中也有辅助程序。实际完成数取决于整机预算，得分取决于各程序输出的通过断言数。
 
-## 二、本地评测与常用命令速查
+- [评测环境与启动流程](docs/modules/oscomp-compat.md)介绍两块盘的分工、辅助工具、LoongArch 的调度函数与脚本适配，以及单项 90 秒期限和 2 秒退出宽限期。
+- [测例分析与改进建议](docs/learning/oscomp-test-issues.md)列出 11 个初赛组的判分依据，说明怎样区分环境缺失、接口差异和判分问题。
 
-| 命令 | 适用阶段与用途 |
-| :--- | :--- |
-| `make all` | 完全离线构建 `kernel-rv`、`kernel-la`、`disk.img` 与 `disk-la.img` |
-| `make test-oscomp-host` | 运行评测脚本、双盘布局、离线工具哈希与引导逻辑的宿主机单元测试 |
-| `make test-oscomp-riscv` / `make test-oscomp-loongarch` | 使用本地 QEMU 运行单架构初赛全组诊断 |
-| `make test-oscomp-compat` | 使用本地 QEMU 串行运行 RISC-V 64 与 LoongArch 64 初赛全组诊断 |
-| `make test-oscomp-pre` | 在官方容器环境中以“只读原盘 + QCOW2 写时复制层”完整复现初赛官方流程与判分 |
-| `make test-oscomp-final` | 启动 8 核 / 8 GiB 内存配置运行 `final-2026` 公开镜像（CAgent 与 BuildStorm） |
+本地可以按需选择以下命令。
 
----
-
-## 三、专题文档导航（面向读者与评审）
-
-关于测例问题的分析可供不熟悉测例的读者了解当前测例的一些问题，价值极高！
-
-| 文档 | 核心内容 |
-| :--- | :--- |
-| **[OSComp 双架构评测环境适配](docs/modules/oscomp-compat.md)** | 官方双盘几何布局、离线交叉编译工具清单、一次性启动熵注入协议、PID 1 引导与基于 `pidfd` 的单项监督器、决赛运行入口 |
-| **[OSComp 官方测例问题与兼容说明](docs/learning/oscomp-test-issues.md)** | 按问题成因逐类拆解官方测试盘与判分脚本的技术背景、涉及的 Linux 系统调用原型与宏常量含义、环境补齐依据与 188 项 LTP 跳过表分类说明，例如官方盘中测例问题、测例评分口径等分析 |
-| **[系统调用覆盖与语义索引](docs/syscalls.md)** | 按名称或编号查阅 BoarOS 已接入的 Linux 应用二进制接口（ABI）系统调用、参数宏定义与错误码 |
-| **[main 分支通用文档](https://github.com/Freefor100/BoarOS/tree/main)** | 内核总体架构、多核锁序与安全回收设计、性能工程、验证体系与开发环境指南 |
+```sh
+make test-oscomp-host     # 宿主机单元测试（引导、双盘、脚本与报告采集）
+make test-oscomp-pre      # 以当前提交在初赛官方容器 + QCOW2 写时复制层内完整复现
+make test-oscomp-final    # 以 8 核 / 8 GiB 复现决赛公开镜像（CAgent 与 BuildStorm）
+```
