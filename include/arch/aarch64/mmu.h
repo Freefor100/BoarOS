@@ -9,6 +9,7 @@
 #include <kernel/mm_retire.h>
 #include <kernel/stack.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 struct dtb_boot_info;
