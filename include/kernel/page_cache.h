@@ -367,6 +367,10 @@ void kernel_page_cache_alias_detach_batch(struct kernel_page_cache_alias **, uns
  * drain不持MM gate、inode I/O或raw，不能由当前在途回调等待自己。 */
 void kernel_page_cache_alias_drain(struct kernel_page_cache_alias *alias);
 void kernel_page_cache_alias_mark_dirty(struct kernel_page_cache_alias *alias);
+/* The MM writer owns an empty leaf and its prepared tables. The inode
+ * writer keeps the file extent and mapping epoch stable until publication. */
+int kernel_page_cache_try_map_overwrite(struct kernel_vfs_node *, uint64_t offset,
+    struct kernel_page_cache_alias *, uint64_t *physical);
 /* Shared write faults reserve every valid EOF block before writable PTE
  * publication. An incomplete reservation is returned without granting writes. */
 struct kernel_page_cache_reservation { struct file_write_reservation ticket;uint64_t offset,end; };

@@ -88,6 +88,7 @@ EXCLUDED(kernel_page_cache_alias_put)
 EXCLUDED(kernel_page_cache_retry_alias)
 
 EXCLUDED(kernel_page_cache_prepare_mapping_write)
+EXCLUDED(kernel_page_cache_try_map_overwrite)
 
 EXCLUDED(kernel_elf64_source_file)
 EXCLUDED(kernel_elf64_source_run_count)

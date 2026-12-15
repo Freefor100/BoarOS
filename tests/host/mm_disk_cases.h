@@ -12,6 +12,7 @@ static _Thread_local unsigned *disk_raw_observe;
 static _Thread_local unsigned disk_forbid_backing_scans;
 static _Thread_local unsigned *disk_sync_count;
 static _Thread_local unsigned disk_required_ready;
+static _Thread_local unsigned disk_page_preparations;
 unsigned __real_kernel_page_cache_acquire_ready(struct kernel_page_cache *,
     const struct kernel_vfs_file *, uint64_t, unsigned, uint64_t *, unsigned, unsigned,
     struct kernel_page_cache_alias_binding *);
@@ -22,8 +23,8 @@ unsigned __wrap_kernel_page_cache_acquire_ready(struct kernel_page_cache *cache,
 {
     unsigned ready=__real_kernel_page_cache_acquire_ready(cache,file,first,selected,
         addresses,capacity,required,bindings);
-    if (required && (ready & required)) {
-        assert(bindings);
+    /* Private file leaves need no writeback alias. Count only shared windows. */
+    if (bindings && required && (ready & required)) {
         for (unsigned slot=0; (ready >> slot) != 0; slot++)
             if (ready & (1U << slot)) assert(bindings[slot].entry);
         disk_required_ready++;
@@ -103,6 +104,7 @@ int __real_kernel_open_file_prepare_mapping_page(struct kernel_open_file_descrip
 int __wrap_kernel_open_file_prepare_mapping_page(struct kernel_open_file_description *file,uint64_t index,int read_window,
     struct kernel_open_file_page_preparation *prepared)
 {
+    disk_page_preparations++;
     int result=__real_kernel_open_file_prepare_mapping_page(file,index,read_window,prepared);
     unsigned id=kernel_cpu_current()->hardware_id;
     if (!result && id<5 && (__atomic_fetch_and(&disk_capture,~(1U<<id),__ATOMIC_ACQ_REL)&(1U<<id))) {
@@ -229,9 +231,11 @@ static void disk_mm_case(struct kernel_page_cache *cache,struct kernel_heap *hea
     puts("PASS real ext4 MM: unchanged WILLNEED/mincore/resident fault avoid VMA backing scans");
     /* 新页在不同MM同时准备：worker只读一次，最终PTE共享同一页。 */
     disk_cohort(&parent,&child,shared+BOAROS_PAGE_SIZE,2);
+    disk_forbid_backing_scans=1;
     assert(!kernel_mm_munmap(&parent,shared+BOAROS_PAGE_SIZE,BOAROS_PAGE_SIZE));
     assert(!kernel_mm_context(&child,&mm_test_context));
     assert(!kernel_mm_munmap(&child,shared+BOAROS_PAGE_SIZE,BOAROS_PAGE_SIZE));
+    disk_forbid_backing_scans=0;
     for (unsigned n=0;n<2;n++) {
         assert(!kernel_mm_context(n?&child:&parent,&mm_test_context));
         struct kernel_open_file_description *owner=controller; uint64_t mapped;
@@ -512,6 +516,25 @@ static void disk_fault_batch_case(struct kernel_heap *heap,
     assert(!kernel_mm_lookup(&mm,neighbour,&mapping) && mapping.physical_address==physical);
     value=0;
     assert(!kernel_vfs_pread(&file->file,65536-BOAROS_PAGE_SIZE,&value,1,&done,NULL) && done==1 && value==0x73);
+    /* Drop only the translation. A first store to the resident, allocated
+     * page should publish its writable alias directly. A later sync must
+     * still revoke write permission before taking the writeback snapshot. */
+    assert(!kernel_mm_msync(&mm,placed,65536,4));
+    /* The first post-allocation fault discovers the on-disk extent. */
+    assert(!kernel_mm_resolve_user_fault(&mm,neighbour,KERNEL_MM_WRITE));
+    assert(!kernel_mm_msync(&mm,neighbour,BOAROS_PAGE_SIZE,4));
+    assert(!kernel_mm_madvise(&mm,neighbour,BOAROS_PAGE_SIZE,KERNEL_MM_ADVICE_DONTNEED));
+    disk_page_preparations=0;
+    assert(!kernel_mm_resolve_user_fault(&mm,neighbour,KERNEL_MM_WRITE));
+    assert(!disk_page_preparations);
+    assert(!kernel_mm_lookup(&mm,neighbour,&mapping) && mapping.physical_address==physical &&
+           (mapping.permissions&KERNEL_MM_WRITE));
+    value=0x74;
+    assert(!kernel_copy_to_user(&mm,neighbour,&value,1,&done) && done==1);
+    assert(!kernel_mm_msync(&mm,neighbour,BOAROS_PAGE_SIZE,4));
+    assert(!kernel_mm_lookup(&mm,neighbour,&mapping) && !(mapping.permissions&KERNEL_MM_WRITE));
+    value=0;
+    assert(!kernel_vfs_pread(&file->file,65536-BOAROS_PAGE_SIZE,&value,1,&done,NULL) && done==1 && value==0x74);
     assert(!kernel_vfs_ftruncate(&file->file,BOAROS_PAGE_SIZE));
     assert(kernel_mm_lookup(&mm,neighbour,&mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     assert(kernel_mm_resolve_user_fault(&mm,neighbour,KERNEL_MM_READ)==KERNEL_MM_STATUS_BUS_FAULT);

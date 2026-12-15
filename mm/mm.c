@@ -4727,6 +4727,16 @@ static enum kernel_mm_status unmap_space_range_mode(
             if (count == capacity) break;
         }
         if (count) {
+#if defined(BOAROS_ARCH_LOONGARCH)
+            /* The software refill handler caches only translation pairs, never
+             * directory entries. Retiring an empty table after base pages
+             * needs the same remote acknowledgement, but no wider range. */
+            if (nonleaf && residents.first && last_end > residents.first &&
+                last_end - residents.first <= 16 * BOAROS_PAGE_SIZE) {
+                nonleaf = 0;
+                for (unsigned i = 0; i < count; ++i) nonleaf |= batches[i].compound;
+            }
+#endif
             sync_tlb_change(record, targets, nonleaf ? 0 : residents.first,
                 nonleaf ? UINT64_MAX : last_end - residents.first, 0);
             for (unsigned i = 0; i < count; i++)
@@ -5249,8 +5259,6 @@ static void finish_file_mapping(
         }
     }
     if (!borrow_caller) *file = 0;
-    (void)drain_file_sources(record, 1);
-    (void)drain_elf_sources(record, 1);
 }
 
 struct mm_file_mapping_plan {
@@ -5579,7 +5587,12 @@ static enum kernel_mm_status commit_file_mapping(
     /* 旧来源的最后close可能取得另一inode写锁，不能带着新inode读锁清理。 */
     if (inode->lock) kernel_lock_release(inode);
     finish_file_mapping(record, file, prepared, object!=NULL);
-    drain_shared_anon(record, 1);
+    /* Insertion into a gap cannot drop an existing VMA's last reference. */
+    if (flags & KERNEL_MM_MAP_FIXED) {
+        drain_shared_anon(record, 1);
+        (void)drain_file_sources(record, 1);
+        (void)drain_elf_sources(record, 1);
+    }
     *address = plan.start;
     return KERNEL_MM_STATUS_OK;
 }
@@ -5620,13 +5633,23 @@ static enum kernel_mm_status mm_munmap_impl(
     if (status != KERNEL_MM_STATUS_OK) {
         return status;
     }
+    /* An edit contained in one file VMA cannot retire unrelated executable
+     * images or shared memory. A surviving fragment also keeps its OFD. */
+    int file_only = 0, retained = 0;
+    if (edit.last == edit.first + 1) {
+        struct kernel_vma prior;
+        if (kernel_vma_set_get_at(record->vmas, edit.first, &prior)) __builtin_trap();
+        file_only = prior.kind == KERNEL_VMA_KIND_FILE_PRIVATE ||
+                    prior.kind == KERNEL_VMA_KIND_FILE_SHARED;
+        retained = address > prior.start || end < prior.end;
+    }
     if (kernel_vma_set_commit_edit(record->vmas, &edit) !=
         KERNEL_VMA_STATUS_OK) {
         return KERNEL_MM_STATUS_STATE;
     }
-    drain_shared_anon(record, 1);
-    (void)drain_file_sources(record, 1);
-    (void)drain_elf_sources(record, 1);
+    if (!file_only) drain_shared_anon(record, 1);
+    if (!file_only || !retained) (void)drain_file_sources(record, 1);
+    if (!file_only) (void)drain_elf_sources(record, 1);
     return KERNEL_MM_STATUS_OK;
 }
 
@@ -7089,8 +7112,9 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
         finish_file_mapping(record,&file,prepared,1);
     } else {
         drain_shared_anon(record,1);
-        (void)drain_file_sources(record,1);(void)drain_elf_sources(record,1);
     }
+    (void)drain_file_sources(record,1);
+    (void)drain_elf_sources(record,1);
     *address=start;
     uint32_t policy=v.flags & KERNEL_VMA_LOCK_MASK;
     mm_operation_end(&operation);
@@ -8651,6 +8675,10 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
         }
         goto prepare_page;
     }
+    bool overwrite = shared && disk && access == KERNEL_MM_WRITE && !force &&
+        !operation->populate && !operation->fault_pin;
+    if (overwrite && operation->shared && kernel_rwlock_try_upgrade(&operation->guard))
+        operation->shared = 0;
     if (!fault_inode_lock(operation, node, &inode)) {
         status = KERNEL_MM_STATUS_CONFLICT;
         goto finish;
@@ -8707,6 +8735,49 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
             if (physical_page_map_owned(allocator,old,&old_bytes)) __builtin_trap();
         } else if (status == KERNEL_MM_STATUS_NOT_MAPPED) {
             status = KERNEL_MM_STATUS_OK;
+            if (overwrite && !operation->shared && (missing || (cow_slot && !*cow_slot)) &&
+                record->resident_count < record->resident_capacity) {
+                kernel_raw_lock_release(&guard);
+                /* Keep the empty slot and file extent stable. Only a fully
+                 * prepared fault can link a writable alias before the PTE. */
+                if (!kernel_rwlock_try_upgrade(&inode)) goto prepare_page;
+                for (unsigned i = 0; i < 2; i++) {
+                    if (!(missing & (1U << i))) continue;
+                    void *table;
+                    if (try_allocate_fault_page(allocator, &prepared.tables[i], &table))
+                        goto prepare_page;
+                    clear_page(table);
+                    MM_DIAGNOSTIC(count++);
+                }
+                struct mm_file_alias_resident *owner;
+                if (kernel_heap_allocate_zeroed_nosleep(record->vma_heap, 1, sizeof(*owner),
+                        (void **)&owner)) goto prepare_page;
+                resident = &owner->base;
+                owner->record = record;
+                owner->alias.owner = owner;
+                owner->alias.virtual_address = resident->address = address;
+                owner->alias.rearm = rearm_shared_file_alias;
+                if (!kernel_page_cache_try_map_overwrite(node, offset, &owner->alias,
+                        &resident->physical_address)) goto prepare_page;
+                resident->with_alias = 1;
+                int exec = !!(vma->permissions & KERNEL_MM_EXECUTE);
+                {
+                    KERNEL_RAW_WRITE_SCOPE(raw, &record->metadata);
+                    if (arch_mmu_user_map_prepared_page(&record->space, address, resident->physical_address,
+                            backend_permissions_from_mm(vma->permissions), 0, &prepared)) __builtin_trap();
+                    publish_file_resident(record, resident);
+                    resident = NULL;
+                    targets = note_fault_change_locked(record, &batch, 0, exec);
+                    MM_DIAGNOSTIC(record->prepared_pages += count);
+                }
+#if defined(BOAROS_ARCH_LOONGARCH)
+                /* An absent directory yields an invalid base-page pair. */
+                missing = 0;
+#endif
+                finish_fault_change(record, &batch, targets, missing ? 0 : address,
+                    missing ? UINT64_MAX : BOAROS_PAGE_SIZE, 0, exec);
+                goto finish;
+            }
         } else goto finish;
     }
 prepare_page:
