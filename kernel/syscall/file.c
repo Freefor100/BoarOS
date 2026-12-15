@@ -826,7 +826,7 @@ enum kernel_syscall_status syscall_handle_newfstatat(
                              (int32_t)request->arguments[0],
                              request->arguments[1],
                              request->arguments[2],
-                             request->arguments[3],
+                             (uint32_t)request->arguments[3],
                              &linux_result) != KERNEL_FILES_STATUS_OK) {
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
@@ -939,6 +939,10 @@ enum kernel_syscall_status syscall_handle_fcntl(
 {
     struct kernel_files *files;
     struct kernel_mm *mm;
+    const uint32_t fd = (uint32_t)request->arguments[0];
+    const uint32_t command = (uint32_t)request->arguments[1];
+    /* The third argument can be a pointer. Only scalar commands narrow it. */
+    const uint64_t argument = request->arguments[2];
     int64_t linux_result;
     enum kernel_task_status task_status;
 
@@ -951,22 +955,18 @@ enum kernel_syscall_status syscall_handle_fcntl(
     if (task_status != KERNEL_TASK_STATUS_OK) {
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
-    if (request->arguments[1] == KERNEL_FILES_F_GETLK ||
-        request->arguments[1] == KERNEL_FILES_F_SETLK ||
-        request->arguments[1] == KERNEL_FILES_F_SETLKW ||
-        request->arguments[1] == KERNEL_FILES_F_OFD_GETLK ||
-        request->arguments[1] == KERNEL_FILES_F_OFD_SETLK ||
-        request->arguments[1] == KERNEL_FILES_F_OFD_SETLKW) {
+    if (command == KERNEL_FILES_F_GETLK ||
+        command == KERNEL_FILES_F_SETLK ||
+        command == KERNEL_FILES_F_SETLKW ||
+        command == KERNEL_FILES_F_OFD_GETLK ||
+        command == KERNEL_FILES_F_OFD_SETLK ||
+        command == KERNEL_FILES_F_OFD_SETLKW) {
         if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK ||
-            kernel_files_fcntl_lock(files, mm, caller,
-                        (int64_t)request->arguments[0], request->arguments[1],
-                        request->arguments[2], &linux_result) != KERNEL_FILES_STATUS_OK)
+            kernel_files_fcntl_lock(files, mm, caller, fd, command, argument,
+                                    &linux_result) != KERNEL_FILES_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (kernel_files_fcntl(files,
-                           (int64_t)request->arguments[0],
-                           request->arguments[1],
-                           request->arguments[2],
-                           &linux_result) != KERNEL_FILES_STATUS_OK) {
+    } else if (kernel_files_fcntl(files, fd, command, argument,
+                                  &linux_result) != KERNEL_FILES_STATUS_OK) {
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
@@ -1315,9 +1315,9 @@ enum kernel_syscall_status syscall_handle_getdents64(
     if (task_status != KERNEL_TASK_STATUS_OK ||
         kernel_files_getdents(files,
                               mm,
-                              (int64_t)request->arguments[0],
+                              (uint32_t)request->arguments[0],
                               request->arguments[1],
-                              request->arguments[2],
+                              (uint32_t)request->arguments[2],
                               &linux_result) != KERNEL_FILES_STATUS_OK) {
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
@@ -1405,7 +1405,7 @@ enum kernel_syscall_status syscall_handle_ppoll(
                            mm,
                            caller,
                            request->arguments[0],
-                           request->arguments[1],
+                           (uint32_t)request->arguments[1],
                            request->arguments[2],
                            request->arguments[3],
                            (size_t)request->arguments[4],
@@ -1532,9 +1532,9 @@ enum kernel_syscall_status syscall_handle_epoll_ctl(
     }
 
     if (kernel_files_epoll_ctl(files,
-                               (int64_t)request->arguments[0],
+                               (int32_t)request->arguments[0],
                                op,
-                               (int64_t)request->arguments[2],
+                               (int32_t)request->arguments[2],
                                events,
                                data,
                                &linux_result) != KERNEL_FILES_STATUS_OK) {

@@ -69,9 +69,16 @@ static int effective_locked(const struct kernel_task *task)
 {
     uint16_t raw=task->io_priority?task->io_priority->priority:0;
     if(valid_priority(raw))return raw;
-    unsigned cls=task->scheduling.policy==KERNEL_SCHED_IDLE?3:
-        (task->scheduling.policy==KERNEL_SCHED_FIFO||task->scheduling.policy==KERNEL_SCHED_RR)?1:2;
+    unsigned policy=task->scheduling.policy;
+    unsigned cls=policy==KERNEL_SCHED_IDLE?3:
+        (policy==KERNEL_SCHED_FIFO||policy==KERNEL_SCHED_RR||policy==KERNEL_SCHED_DEADLINE)?1:2;
     return (int)(cls*8192U+(unsigned)(task->scheduling.nice+20)/5U);
+}
+
+uint16_t kernel_ioprio_effective(const struct kernel_task *task)
+{
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    return (uint16_t)effective_locked(task);
 }
 
 static int change_one(struct kernel_task *caller,struct kernel_task *target,uint16_t priority)

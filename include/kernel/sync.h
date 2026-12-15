@@ -81,6 +81,8 @@ struct kernel_io_context {
      * cache-worker identity or permission to reuse its workspace. */
     unsigned background_reclaim;
     bool defer_range_data;
+    /* Scoped to the native AIO direct read's backend data operation. */
+    uint16_t block_read_ioprio;
     int backend_read;
     struct kernel_lock_guard backend_guard;
     struct ext4_operation *ext4_operations;

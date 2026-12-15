@@ -336,6 +336,43 @@ static void control_abi(void)
     if(boaros){a->flags=0x20;ERROR(syscall(SYS_sched_setattr,0,a,0),EOPNOTSUPP);a->flags=0;}
     control_policy(SCHED_OTHER,0);control_quantum();pass("nice-native-libc-and-attr-abi");
 }
+static void deadline_inherit(void)
+{
+    enum { reset_on_fork=1, keep_policy=8 };
+    /* Exercise both the unchanged reservation and the new budget paths.
+     * With KEEP_POLICY the input reset bit must be ignored in either direction. */
+    const struct { unsigned flags,runtime,reset; } steps[]={
+        {reset_on_fork,2000000,1},
+        {keep_policy,2000000,1},
+        {keep_policy,3000000,1},
+        {0,3000000,0},
+        {keep_policy|reset_on_fork,3000000,0},
+        {keep_policy|reset_on_fork,2000000,0},
+        {reset_on_fork,3000000,1},
+    };
+    struct attr a={.size=sizeof(a),.deadline=10000000,.period=10000000};
+    for(unsigned i=0;i<sizeof(steps)/sizeof(*steps);i++) {
+        a.flags=steps[i].flags;a.runtime=steps[i].runtime;
+        a.policy=(a.flags&keep_policy)?SCHED_OTHER:SCHED_DEADLINE;
+        control_attr(&a);
+        struct attr got=attr_get(0);
+        CHECK(got.policy==SCHED_DEADLINE&&got.flags==steps[i].reset);
+        CHECK(got.runtime==a.runtime&&got.deadline==a.deadline&&got.period==a.period);
+        if(!steps[i].reset){ERROR(fork(),EAGAIN);continue;}
+        pid_t child=fork();CHECK(child>=0);
+        if(!child){
+            got=attr_get(0);
+            CHECK(got.policy==SCHED_OTHER&&!got.flags&&!got.priority&&!got.deadline&&!got.period);
+            _exit(0);
+        }
+        child_ok(child);
+        CHECK(attr_get(0).flags==reset_on_fork);
+    }
+    CHECK(!setuid(1001));
+    a.flags=keep_policy;
+    ERROR(syscall(SYS_sched_setattr,0,&a,0),EPERM);
+    CHECK(attr_get(0).flags==reset_on_fork);
+}
 static void control_inherit(void)
 {
     control_policy(SCHED_BATCH,6);
@@ -350,7 +387,10 @@ static void control_inherit(void)
     child=fork();CHECK(child>=0);
     if(!child){struct attr got=attr_get(0);CHECK(got.policy==SCHED_OTHER&&got.nice==0&&!got.priority&&!got.flags);if(boaros)control_slice(0,10000000);_exit(0);}child_ok(child);
     policy(0,SCHED_OTHER,0);control_slice(0,3000000);
-    control_policy(SCHED_OTHER,0);pass("nice-fork-exec-reset");
+    control_policy(SCHED_OTHER,0);
+    child=fork();CHECK(child>=0);
+    if(!child){deadline_inherit();_exit(0);}child_ok(child);
+    pass("nice-fork-exec-and-deadline-reset");
 }
 static void control_permissions(void)
 {

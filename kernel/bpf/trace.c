@@ -54,7 +54,7 @@ static struct bpf_perf *metadata_first, *metadata_last;
 static uint64_t metadata_generation;
 static unsigned metadata_users[4];
 static unsigned sampler_tasks;
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
 static int trace_pending_get(struct kernel_heap *heap);
 static void trace_pending_put(struct kernel_heap *heap);
 #endif
@@ -599,6 +599,8 @@ int64_t kernel_bpf_perf_open(struct kernel_task *task,uint64_t address,
 #if defined(__riscv) || defined(__loongarch__)
     if(sample || (a.flags&metadata_flags))
         event->metadata_namespace=kernel_task_identity_get_current(KERNEL_PID_TID);
+#endif
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
     if(!software && a.config>=KERNEL_TRACE_SCHED_WAKEUP){
         error=trace_pending_get(files->heap);
         if(error){bpf_object_put(&event->object);return error;}
@@ -707,7 +709,7 @@ void bpf_perf_destroy(struct bpf_perf *event)
     }
     kernel_bpf_program_put(program);
     if(event->target_task)kernel_task_lookup_put(event->target_task);
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
     if(event->pending_owner)trace_pending_put(event->object.heap);
 #endif
 }
@@ -1391,7 +1393,7 @@ void kernel_bpf_trace_enter(struct kernel_task *task,uint64_t nr,const uint64_t 
     const struct trace_syscall_data syscall={.number=nr,.arguments=args};
     trace_run(task,KERNEL_TRACE_SYS_ENTER,NULL,0,generation,0,&syscall);
 }
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
 void kernel_bpf_trace_exit_slow(struct kernel_task *task,uint64_t nr,int64_t result,
     uint64_t original,unsigned pc_advance)
 #elif defined(__aarch64__)
@@ -1401,7 +1403,7 @@ void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,u
 #endif
 {
     struct trace_slot *slot=&trace_slots[KERNEL_TRACE_SYS_EXIT];
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
     struct kernel_cpu *cpu=kernel_cpu_current();
     if(cpu->bpf_trace_pending)kernel_bpf_trace_drain(cpu);
 #endif
@@ -1412,13 +1414,16 @@ void kernel_bpf_trace_exit(struct kernel_task *task,uint64_t nr,int64_t result,u
         raw_syscall(task,KERNEL_TRACE_SYS_EXIT,(uint64_t)result,original,pc_advance,generation);
 #else
     (void)original;
+#if defined(BOAROS_AARCH64_ROOT)
+    (void)pc_advance;
+#endif
 #endif
     if(!__atomic_load_n(&slot->first,__ATOMIC_ACQUIRE))return;
     const struct trace_syscall_data syscall={.number=nr,.result=result};
     trace_run(task,KERNEL_TRACE_SYS_EXIT,NULL,0,generation,0,&syscall);
 }
 
-#if defined(__riscv) || defined(__loongarch__)
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
 union trace_payload {
     struct kernel_trace_entry entry;
     struct kernel_trace_sched_wakeup wakeup;

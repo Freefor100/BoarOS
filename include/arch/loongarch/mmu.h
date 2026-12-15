@@ -143,6 +143,10 @@ enum arch_mmu_status arch_mmu_user_cow_replace_prepared(
     uint32_t permissions, struct kernel_mm_retirement *);
 enum arch_mmu_status arch_mmu_user_next_owned(
     struct arch_mmu_user_space *, uint64_t *, uint64_t end, uint64_t *);
+/* The caller stabilizes the tables. Advance across one huge leaf or a
+ * contiguous run of owned entries in one last-level table. */
+enum arch_mmu_status arch_mmu_user_next_owned_run(
+    struct arch_mmu_user_space *, uint64_t *, uint64_t end, uint64_t *);
 enum arch_mmu_status arch_mmu_user_owned_snapshot(
     struct arch_mmu_user_space *, uint64_t, uint64_t *, int *);
 /* The caller keeps the parent page-table topology stable and owns the

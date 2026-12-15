@@ -2293,6 +2293,21 @@ static enum riscv_sv39_status next_owned_leaf(struct riscv_sv39_user_space *s,
 enum riscv_sv39_status riscv_sv39_user_next_owned(struct riscv_sv39_user_space *s,
     uint64_t *cursor, uint64_t end, uint64_t *address)
 { return next_owned_leaf(s, cursor, end, address, NULL, NULL); }
+
+enum riscv_sv39_status riscv_sv39_user_next_owned_run(struct riscv_sv39_user_space *s,
+    uint64_t *cursor, uint64_t end, uint64_t *address)
+{
+    uint64_t *slot;
+    unsigned remaining;
+    enum riscv_sv39_status status=next_owned_leaf(s,cursor,end,address,&slot,&remaining);
+    if (status) return status;
+    for (unsigned i=1;i<remaining && slot[i];++i) {
+        if (!valid_user_leaf_entry(slot[i]) && !valid_protected_entry(slot[i])) return RISCV_SV39_STATUS_STATE;
+        *cursor+=BOAROS_PAGE_SIZE;
+    }
+    return RISCV_SV39_STATUS_OK;
+}
+
 enum riscv_sv39_status riscv_sv39_user_owned_snapshot(struct riscv_sv39_user_space *s,
     uint64_t address,uint64_t *physical,int *cow)
 {

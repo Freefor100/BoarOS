@@ -248,6 +248,7 @@ void abi_main(const unsigned long *initial_stack)
     abi_access_cases();
     abi_proc_cases();
     abi_selected_cases();
+    abi_sync_anonymous_cases();
 #elif defined(ABI_RESOURCE_LIMITS_ONLY)
     abi_core_limit_cases();
     abi_capability_cases();

@@ -1322,7 +1322,7 @@ test-mm-file-concurrency-host:
 		fs/vfs.c kernel/posix_acl.c fs/tmpfs.c fs/open_file.c fs/block_file.c kernel/block.c fs/file_mapping.c fs/record_lock.c fs/flock.c kernel/namespace.c \
 		kernel/cpu.c kernel/raw_lock.c kernel/credentials.c tests/host/sync/notifications.c kernel/sched/sync.c kernel/sched/park.c \
 		kernel/physical_page.c mm/heap.c mm/memory_object.c mm/vma.c mm/hugetlb.c mm/mm.c mm/uaccess.c arch/riscv/sv39.c \
-		-Wl,--gc-sections,--wrap=kernel_lock_release,--wrap=kernel_open_file_prepare_mapping_page,--wrap=kernel_memory_object_prepare_page,--wrap=kernel_rwlock_write,--wrap=physical_page_allocate,--wrap=kernel_heap_allocate_zeroed -o build/host/mm/file-concurrency
+		-Wl,--gc-sections,--wrap=kernel_lock_release,--wrap=kernel_open_file_prepare_mapping_page,--wrap=kernel_memory_object_prepare_fault,--wrap=kernel_rwlock_write,--wrap=physical_page_allocate,--wrap=kernel_heap_allocate_zeroed -o build/host/mm/file-concurrency
 	timeout 30s build/host/mm/file-concurrency
 	cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -DBOAROS_MAX_CPUS=2 -ffunction-sections -fdata-sections \
 		-DBOAROS_PAGE_SHIFT=12 -Itests/host/mm -Itests/host/sync -idirafter include \
@@ -1460,6 +1460,13 @@ test-scheduler-handoff-host: test-scheduler-stack-slots-host
 	cc -std=gnu11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -DBOAROS_LOCK_DEBUG=$$debug -DBOAROS_PAGE_SHIFT=$$shift -Itests/host/sync -idirafter include tests/host/sched_handoff.c kernel/credentials.c kernel/cpu.c kernel/raw_lock.c tests/host/sync/notifications.c kernel/sched/park.c kernel/sched/wait.c kernel/sched/core.c kernel/sched/process.c kernel/sched/scheduling.c kernel/sched/accounting.c kernel/rlimit.c kernel/seccomp.c kernel/sched/cgroup.c fs/cgroupfs.c kernel/sched/seccomp.c kernel/sched/lifetime.c kernel/sched/identity.c kernel/pid.c kernel/sched/policy.c kernel/sched/runqueue.c -Wl,--gc-sections,--wrap=scheduler_switch_claimed,--wrap=kernel_raw_lock_acquire,--wrap=kernel_wait_backend_quiesce -o build/host/scheduler-handoff-$$shift-$$debug; \
 		build/host/scheduler-handoff-$$shift-$$debug; \
 	done; done
+
+.PHONY: test-cgroup-pid-view-host
+test-cgroup-pid-view-host:
+	@mkdir -p build/host/cgroup-pid-view
+	@set -e; for shift in 12 14; do \
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -ffunction-sections -fdata-sections -DBOAROS_MAX_CPUS=2 -DBOAROS_PAGE_SHIFT=$$shift -Itests/host/sync -idirafter include tests/host/cgroup_pid_view.c kernel/sched/identity.c kernel/pid.c kernel/cpu.c kernel/raw_lock.c -Wl,--gc-sections -o build/host/cgroup-pid-view/owner-$$shift; \
+	build/host/cgroup-pid-view/owner-$$shift; done
 
 .PHONY: test-posix-timer-host
 test-posix-timer-host:

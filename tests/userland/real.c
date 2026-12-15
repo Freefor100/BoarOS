@@ -967,8 +967,8 @@ static int check_epoll(void)
         close(epfd);
         return 11;
     }
-    errno = 0;
-    if (epoll_wait(epfd, NULL, 4, 0) != -1 || errno != EFAULT) {
+    /* Empty queue: the kernel validates the address range but copies no events. */
+    if (syscall(SYS_epoll_pwait, epfd, NULL, 4, 0, NULL, 0) != 0) {
         close(epfd);
         return 12;
     }

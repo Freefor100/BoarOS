@@ -184,6 +184,8 @@ enum kernel_syscall_status syscall_handle_mmap(
     int64_t linux_result;
     enum kernel_mm_status status;
     enum kernel_task_status task_status;
+    int populated = 0;
+    const int prefault = (flags & (LINUX_MAP_POPULATE | LINUX_MAP_NONBLOCK)) == LINUX_MAP_POPULATE;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
 #if defined(BOAROS_ARCH_AARCH64)
@@ -253,13 +255,14 @@ enum kernel_syscall_status syscall_handle_mmap(
                 mm_permissions_from_linux(protections),mm_flags,
                 (flags & LINUX_MAP_TYPE_MASK)==LINUX_MAP_SHARED,
                 !!(flags & LINUX_MAP_NORESERVE),&mapped_address);
-        else status = kernel_mm_mmap_anonymous(
-            mm,
-            request->arguments[0],
-            request->arguments[1],
-            mm_permissions_from_linux(protections),
-            mm_flags,
-            &mapped_address);
+        else {
+            int *population = prefault && !(mm_flags & (KERNEL_MM_MAP_FIXED |
+                KERNEL_MM_MAP_FIXED_NOREPLACE | KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_GROWSDOWN))
+                ? &populated : NULL;
+            status = kernel_mm_mmap_anonymous_population(mm, request->arguments[0],
+                request->arguments[1], mm_permissions_from_linux(protections),
+                mm_flags, &mapped_address, population);
+        }
         if (!status && __builtin_expect(kernel_bpf_events_active(
                 (protections & LINUX_PROT_EXEC)?KERNEL_PERF_MMAP_EXEC:KERNEL_PERF_MMAP_DATA),0))
             kernel_perf_mmap_event(caller,mapped_address,(mapped_length+BOAROS_PAGE_MASK)&~BOAROS_PAGE_MASK,
@@ -430,7 +433,7 @@ enum kernel_syscall_status syscall_handle_mmap(
     }
     /* Linux commits mmap before best-effort population; a failed fault
      * leaves the mapping and any completed resident prefix intact. */
-    if (!status && (flags & LINUX_MAP_POPULATE) && !(flags & LINUX_MAP_NONBLOCK))
+    if (!status && prefault && !populated)
         (void)kernel_mm_populate(mm,mapped_address,mapped_address+
             ((mapped_length+BOAROS_PAGE_MASK)&~BOAROS_PAGE_MASK),0);
     decoded->value = status == KERNEL_MM_STATUS_OK
@@ -588,19 +591,15 @@ enum kernel_syscall_status syscall_handle_mincore(struct kernel_task *caller,
     decoded->value = -KERNEL_EFAULT;
     if (kernel_user_range_check(destination, pages)) return KERNEL_SYSCALL_STATUS_OK;
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    struct kernel_task_io_buffer workspace = {0};
-    if (pages && kernel_task_io_buffer_acquire(&workspace, mm->allocator) != KERNEL_TASK_STATUS_OK) {
-        decoded->value = -KERNEL_EAGAIN; return KERNEL_SYSCALL_STATUS_OK;
-    }
+    unsigned char residency[16];
     decoded->value = 0;
     while (pages) {
-        unsigned batch = pages > 16 ? 16 : (unsigned)pages, completed = 0;
-        int error = kernel_mm_mincore(mm, address, batch, workspace.data, &completed);
+        unsigned batch = pages > sizeof(residency) ? sizeof(residency) : (unsigned)pages, completed = 0;
+        int error = kernel_mm_mincore(mm, address, batch, residency, &completed);
         size_t copied = 0;
-        if (completed && kernel_copy_to_user(mm, destination, workspace.data, completed, &copied)) error = -KERNEL_EFAULT;
+        if (completed && kernel_copy_to_user(mm, destination, residency, completed, &copied)) error = -KERNEL_EFAULT;
         if (error) { decoded->value = error; break; }
         address += (uint64_t)batch * BOAROS_PAGE_SIZE; destination += batch; pages -= batch;
     }
-    if (workspace.allocator) kernel_task_io_buffer_release(&workspace);
     return KERNEL_SYSCALL_STATUS_OK;
 }

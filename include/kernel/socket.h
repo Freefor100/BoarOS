@@ -47,10 +47,11 @@ struct kernel_socket_read_request {
     struct kernel_task *task;
     void *packet;
     uint32_t bytes, completed_bytes;
-    /* Per-syscall TCP WAITALL continuation; no reservation survives a wait. */
+    /* Per-syscall WAITALL continuation; no reservation survives a wait. */
     uint64_t peek_sequence;
     uint32_t peek_offset;
     uint8_t waitall, progressed;
+    uint8_t unix_waitall, unix_check_credentials, unix_control_boundary;
     /* Original logical CPU plus one for a detached VirtIO payload borrow. */
     uint8_t udp_wire_cpu;
     int datagram;
@@ -131,6 +132,7 @@ int kernel_socket_prepare_send(struct kernel_socket *socket);
 void kernel_socket_datagram_flush(uint8_t interface_index);
 int kernel_socket_prepare_receive(struct kernel_socket *socket);
 int kernel_socket_is_unix(const struct kernel_socket *socket);
+int kernel_socket_is_unix_stream(const struct kernel_socket *socket);
 int kernel_socket_is_netlink(const struct kernel_socket *socket);
 int kernel_socket_discard_receive(const struct kernel_socket *socket, uint32_t flags);
 /* Import storage may overlap the not-yet-constructed request. Starting that
@@ -300,6 +302,7 @@ enum kernel_socket_option {
     KERNEL_SOCKET_IPV4_HDRINCL, KERNEL_SOCKET_IPV4_MTU_DISCOVER, KERNEL_SOCKET_IPV4_MTU,
     KERNEL_SOCKET_IPV4_MULTICAST_LOOP, KERNEL_SOCKET_IPV4_MULTICAST_ALL,
     KERNEL_SOCKET_IPV4_PKTINFO, KERNEL_SOCKET_IPV4_RECVTTL, KERNEL_SOCKET_IPV4_RECVERR,
+    KERNEL_SOCKET_DOMAIN, KERNEL_SOCKET_PROTOCOL,
 };
 /* Linux TCP_INFO ABI through snd_wnd (232 bytes). */
 struct kernel_socket_tcp_info {

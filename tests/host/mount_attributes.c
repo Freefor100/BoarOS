@@ -1,5 +1,6 @@
 #include <kernel/mm_backend.h>
 #include <kernel/tmpfs.h>
+#include <kernel/credentials.h>
 #include <kernel/open_file.h>
 #include <kernel/uaccess.h>
 #include <kernel/heap.h>
@@ -290,6 +291,13 @@ static void mount_views(struct kernel_vfs_mount *mount)
 }
 void kernel_page_cache_put_batch(struct kernel_page_cache *cache,struct kernel_page_cache_read_page *pages,size_t count)
 { (void)cache;(void)pages;(void)count;__builtin_trap(); }
+enum kernel_page_cache_status kernel_page_cache_run_cpu0_borrowing(
+    struct kernel_page_cache *cache,void (*execute)(void *),void *argument,
+    const struct kernel_lock_guard *borrowed)
+{
+    (void)cache;(void)execute;(void)argument;(void)borrowed;
+    __builtin_trap();
+}
 int kernel_page_cache_writeback_mount(struct kernel_page_cache *cache,
     struct kernel_vfs_node **nodes,size_t count)
 {
@@ -602,10 +610,10 @@ static int snapshot_owner_sync(struct kernel_vfs_mount *mount)
     while (!__atomic_load_n(&sync_owner_done,__ATOMIC_ACQUIRE)) sched_yield();
     return 0;
 }
-static unsigned rootless_sync_calls;
-static int count_rootless_sync(struct kernel_vfs_mount *mount)
+static unsigned backend_sync_calls;
+static int fail_second_sync(struct kernel_vfs_mount *mount)
 {
-    if (rootless_sync_calls++ == 1) {
+    if (backend_sync_calls++ == 1) {
         kernel_vfs_record_mount_writeback_error(mount,-KERNEL_EIO);
         return -KERNEL_EIO;
     }
@@ -618,20 +626,169 @@ static void mount_sync_rootless(void)
     struct kernel_vfs_instance *instance=mount->private_data;
     const struct kernel_vfs_backend *original=instance->ops;
     struct kernel_vfs_backend observer=*original;
-    observer.sync_filesystem=count_rootless_sync;
+    observer.sync_filesystem=fail_second_sync;
     instance->ops=&observer;
     assert(!mount->root_dentry&&!mount->root_path);
     allocation_calls=0;allocation_fail_at=1;
     int result=kernel_vfs_sync_mount(mount,NULL);
-    assert(!result&&rootless_sync_calls==1);
+    assert(!result&&backend_sync_calls==1);
     uint64_t observed=0;
     assert(kernel_vfs_sync_mount(mount,NULL)==-KERNEL_EIO);
     assert(kernel_vfs_sync_mount(mount,&observed)==-KERNEL_EIO&&observed==1);
-    assert(!kernel_vfs_sync_mount(mount,&observed)&&rootless_sync_calls==4);
+    assert(!kernel_vfs_sync_mount(mount,&observed)&&backend_sync_calls==4);
     allocation_fail_at=0;
     assert(!result&&!allocation_calls&&!mount->root_dentry&&!mount->root_path);
     instance->ops=original;
     assert(!kernel_vfs_unmount(mount));
+}
+static int64_t open_sync_root(struct kernel_files *files,struct kernel_vfs_mount *mount)
+{
+    struct kernel_open_file_description *file=NULL;
+    uint32_t fd;
+    int error;
+    assert(!kernel_open_file_create(&heap,mount,"/",&file,&error)&&!error);
+    assert(!kernel_files_find_free_fd(files,&fd,&error)&&!error);
+    assert(!kernel_files_install_new_owned_at(files,fd,0,&file));
+    return fd;
+}
+static struct kernel_vfs_mount *writable_overlay(struct kernel_vfs_mount *backing,
+    const char *const *fixtures)
+{
+    struct kernel_vfs_path *root=NULL,*lower=NULL;
+    struct kernel_overlay_layers layers={.lower=&lower,.count=1};
+    struct kernel_vfs_mount *overlay=NULL;
+    assert(!kernel_vfs_path_root(backing,&heap,&root));
+    assert(!kernel_vfs_mkdir_at(root,root,"lower",0755,0));
+    assert(!kernel_vfs_mkdir_at(root,root,"upper",0755,0));
+    assert(!kernel_vfs_mkdir_at(root,root,"work",0755,0));
+    for (;fixtures && *fixtures;fixtures++) {
+        struct kernel_vfs_file file={0};
+        assert(!kernel_vfs_create_at(root,root,*fixtures,0644,&file,0));
+        assert(!kernel_vfs_close(&file));
+    }
+    assert(!kernel_vfs_path_resolve(root,root,"lower",1,&lower));
+    assert(!kernel_vfs_path_resolve(root,root,"upper",1,&layers.upper));
+    assert(!kernel_vfs_path_resolve(root,root,"work",1,&layers.work));
+    {
+        KERNEL_LOCK_SCOPE(topology);
+        kernel_vfs_mount_topology_lock(&topology);
+        assert(!kernel_overlay_mount(&heap,0,kernel_credentials_current(),&layers,&overlay));
+    }
+    assert(!kernel_vfs_path_release(&lower)&&!kernel_vfs_path_release(&layers.upper));
+    assert(!kernel_vfs_path_release(&layers.work)&&!kernel_vfs_path_release(&root));
+    return overlay;
+}
+static void mount_sync_overlay(struct kernel_vfs_mount *backing)
+{
+    struct kernel_vfs_mount *overlay=writable_overlay(backing,NULL);
+    struct kernel_files files={0};
+    assert(!kernel_files_create(&files,&heap));
+    int64_t a=open_sync_root(&files,overlay),b=open_sync_root(&files,overlay);
+    int64_t upper=open_sync_root(&files,backing),alias,result;
+    assert(!kernel_files_dup(&files,a,&alias)&&alias>=0);
+
+    /* Forward a current flush failure without replaying the upper's history. */
+    struct kernel_vfs_instance *instance=backing->private_data;
+    const struct kernel_vfs_backend *original=instance->ops;
+    struct kernel_vfs_backend observer=*original;
+    observer.sync_filesystem=fail_second_sync;
+    instance->ops=&observer;
+    assert(!kernel_files_syncfs(&files,a,&result)&&!result);
+    assert(!kernel_files_syncfs(&files,a,&result)&&result==-KERNEL_EIO);
+    assert(!kernel_files_syncfs(&files,alias,&result)&&backend_sync_calls==3);
+    assert(!result);
+    assert(!kernel_files_syncfs(&files,b,&result)&&!result);
+    instance->ops=original;
+    assert(!kernel_files_syncfs(&files,upper,&result)&&result==-KERNEL_EIO);
+    assert(!kernel_files_syncfs(&files,upper,&result)&&!result);
+
+    /* The overlay's own error cursor is per open description. */
+    kernel_vfs_record_mount_writeback_error(overlay,-KERNEL_ENOSPC);
+    int64_t fresh=open_sync_root(&files,overlay);
+    assert(!kernel_files_syncfs(&files,a,&result)&&result==-KERNEL_ENOSPC);
+    assert(!kernel_files_syncfs(&files,alias,&result)&&!result);
+    assert(!kernel_files_syncfs(&files,b,&result)&&result==-KERNEL_ENOSPC);
+    assert(!kernel_files_syncfs(&files,fresh,&result)&&!result);
+    assert(!kernel_files_release(&files));
+    assert(!kernel_vfs_unmount(overlay));
+}
+static uint64_t overlay_inode(struct kernel_vfs_path *root,const char *name,int expected)
+{
+    struct kernel_vfs_path *path=NULL;
+    assert(kernel_vfs_path_resolve(root,root,name,1,&path)==expected);
+    if (expected) return 0;
+    uint64_t number=kernel_vfs_path_inode(path);
+    assert(!kernel_vfs_path_release(&path));
+    return number;
+}
+static void lower_rename_failures(void)
+{
+    struct kernel_vfs_mount *backing=NULL;
+    assert(!kernel_tmpfs_create(&heap,0,"nr_inodes=7",&backing));
+    const char *names[]={"lower/src","lower/dst","filler",NULL};
+    struct kernel_vfs_mount *overlay=writable_overlay(backing,names);
+    struct kernel_vfs_path *root=NULL,*view=NULL;
+    assert(!kernel_vfs_path_root(backing,&heap,&root));
+    assert(!kernel_vfs_path_root(overlay,&heap,&view));
+    uint64_t before=overlay_inode(view,"src",0),victim=overlay_inode(view,"dst",0);
+    /* No free inode: fail copy-up without publishing a partial file. */
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",1)==-KERNEL_EEXIST);
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_ENOSPC);
+    overlay_inode(root,"upper/src",-KERNEL_ENOENT);
+    assert(overlay_inode(view,"src",0)==before && overlay_inode(view,"dst",0)==victim);
+
+    /* One inode allows a complete copy, but no marker. Both the absent
+     * and lower-only destination must retain their original visibility. */
+    assert(!kernel_vfs_unlink_at(root,root,"filler",0));
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_ENOSPC);
+    assert(overlay_inode(root,"upper/src",0));
+    assert(kernel_vfs_rename_at(view,view,view,"src","missing",0)==-KERNEL_ENOSPC);
+    overlay_inode(root,"upper/dst",-KERNEL_ENOENT);
+    overlay_inode(view,"missing",-KERNEL_ENOENT);
+    assert(overlay_inode(view,"src",0)==before && overlay_inode(view,"dst",0)==victim);
+    assert(!kernel_vfs_path_release(&root) && !kernel_vfs_path_release(&view));
+    assert(!kernel_vfs_unmount(overlay) && !kernel_vfs_unmount(backing));
+}
+static void mount_rename_overlay(void)
+{
+    lower_rename_failures();
+    struct kernel_vfs_mount *backing=NULL;
+    assert(!kernel_tmpfs_create(&heap,0,"nr_inodes=8",&backing));
+    const char *names[]={"lower/src","upper/src","upper/dst","filler",NULL};
+    struct kernel_vfs_mount *overlay=writable_overlay(backing,names);
+    struct kernel_vfs_path *root=NULL,*view=NULL;
+    assert(!kernel_vfs_path_root(backing,&heap,&root));
+    assert(!kernel_vfs_path_root(overlay,&heap,&view));
+    struct kernel_vfs_path *src=NULL,*dst=NULL;
+    assert(!kernel_vfs_path_resolve(view,view,"src",1,&src));
+    assert(!kernel_vfs_path_resolve(view,view,"dst",1,&dst));
+    uint64_t before=kernel_vfs_path_inode(src),victim=kernel_vfs_path_inode(dst);
+    /* The marker allocation fails before either name or link count changes. */
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_ENOSPC);
+    assert(overlay_inode(view,"src",0)==before && overlay_inode(view,"dst",0)==victim);
+    struct kernel_vfs_stat st;
+    assert(!kernel_vfs_path_stat(dst,&st) && st.nlink==1);
+    assert(!kernel_vfs_unlink_at(root,root,"filler",0));
+
+    /* A post-publication sync failure must not leave the overlay's cached
+     * source and victim at the positions preceding the upper rename. */
+    struct kernel_vfs_instance *instance=backing->private_data;
+    const struct kernel_vfs_backend *original=instance->ops;
+    struct kernel_vfs_backend observer=*original;
+    observer.sync_metadata=fail_second_sync;
+    instance->ops=&observer;
+    instance->sync_flags=VFS_MS_DIRSYNC;
+    backend_sync_calls=1;
+    assert(kernel_vfs_rename_at(view,view,view,"src","dst",0)==-KERNEL_EIO);
+    assert(backend_sync_calls==2);
+    instance->sync_flags=0;
+    instance->ops=original;
+    assert(overlay_inode(view,"dst",0)==before);
+    overlay_inode(view,"src",-KERNEL_ENOENT);
+    assert(!kernel_vfs_path_stat(dst,&st) && !st.nlink);
+    assert(!kernel_vfs_path_release(&dst) && !kernel_vfs_path_release(&src));
+    assert(!kernel_vfs_path_release(&root) && !kernel_vfs_path_release(&view));
+    assert(!kernel_vfs_unmount(overlay) && !kernel_vfs_unmount(backing));
 }
 static void *snapshot_unmount(void *argument)
 {
@@ -899,15 +1056,14 @@ static void namespace_uts(struct kernel_vfs_mount *mount)
     assert(!kernel_open_file_release(&file));
     struct kernel_fs_context fs={0},candidate={0};
     assert(!kernel_fs_context_create(&fs,mount,&heap));
-    allocation_calls=0;allocation_fail_at=1;
+    allocation_calls=0;allocation_fail_at=1;plain_allocation_fail=1;
     assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)&&
-        candidate.state==KERNEL_FS_CONTEXT_EMPTY&&!allocation_calls);
-    allocation_fail_at=0;
+        candidate.state==KERNEL_FS_CONTEXT_EMPTY&&!allocation_calls&&plain_allocation_fail);
+    allocation_fail_at=plain_allocation_fail=0;
     struct kernel_fs_context shared={0};assert(!kernel_fs_context_acquire(&shared,&fs));
-    allocation_calls=0;allocation_fail_at=1;
+    plain_allocation_fail=1;
     assert(kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)==-KERNEL_ENOMEM&&
-        candidate.state==KERNEL_FS_CONTEXT_EMPTY&&kernel_fs_context_is_live(&shared));
-    allocation_fail_at=0;
+        !plain_allocation_fail&&candidate.state==KERNEL_FS_CONTEXT_EMPTY&&kernel_fs_context_is_live(&shared));
     assert(!kernel_fs_context_prepare_unshare(&candidate,&fs,0,NULL)&&kernel_fs_context_is_live(&candidate));
     struct kernel_fs_context previous={0};
     kernel_fs_context_exchange(&fs,&candidate,&previous);
@@ -991,6 +1147,8 @@ int main(int argc,char **argv)
     else if(!strcmp(argv[1],"view-chain"))mount_cleanup_chain(mount);
     else if(!strcmp(argv[1],"view-sync-owner"))mount_sync_owner(mount);
     else if(!strcmp(argv[1],"sync-rootless"))mount_sync_rootless();
+    else if(!strcmp(argv[1],"sync-overlay"))mount_sync_overlay(mount);
+    else if(!strcmp(argv[1],"rename-overlay"))mount_rename_overlay();
     else if(!strcmp(argv[1],"remount")){reconfiguration(mount,file);file=0;}
     else if(!strcmp(argv[1],"remount-race"))reconfiguration_race(mount,&file->file);
     else if(!strcmp(argv[1],"remount-sync"))reconfiguration_sync(mount);

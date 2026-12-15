@@ -277,7 +277,7 @@ struct kernel_socket {
     unsigned gc_mark, passcred;
     uint32_t netlink_references, record_memory, netlink_port;
     uint32_t diagnostic_inode, diagnostic_uid;
-    uint8_t netlink_admin, netlink_protocol;
+    uint8_t netlink_admin, protocol;
     struct kernel_socket *netlink_next;
     struct kernel_socket *packet_next, **packet_previous;
     struct socket_packet_options *packet_options;
@@ -1719,6 +1719,8 @@ void kernel_socket_address_release(struct kernel_socket_address *address)
 }
 int kernel_socket_is_unix(const struct kernel_socket *socket)
 { return socket && socket->domain==KERNEL_SOCKET_DOMAIN_UNIX; }
+int kernel_socket_is_unix_stream(const struct kernel_socket *socket)
+{ return kernel_socket_is_unix(socket) && socket->type==SOCKET_STREAM; }
 int kernel_socket_is_netlink(const struct kernel_socket *socket)
 { return socket && socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK; }
 static void unix_export_locked(struct kernel_socket_name *name,struct kernel_socket_address *address)
@@ -3910,6 +3912,7 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->heap = listener->heap;
     child->peercred=(struct unix_credentials){.uid=UINT32_MAX,.gid=UINT32_MAX};
     child->family = listener->family;
+    child->protocol = listener->protocol;
     child->v6only = listener->v6only;
     child->rx_limit = listener->rx_limit;
     child->tx_limit = listener->tx_limit;
@@ -4037,7 +4040,7 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
         }
         socket->netlink_references=1;
         if(family==KERNEL_SOCKET_AF_NETLINK) {
-            socket->netlink_protocol=(uint8_t)protocol;
+            socket->protocol=(uint8_t)protocol;
             socket->netlink_admin=kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_ADMIN);
         }
         socket->rx_limit=socket->tx_limit=212992;
@@ -4059,6 +4062,8 @@ int kernel_socket_create(struct kernel_heap *heap, int family, int type, int pro
     socket->type = (uint8_t)type;
     socket->family = (uint8_t)family;
     socket->domain = KERNEL_SOCKET_DOMAIN_INET;
+    socket->protocol = type==SOCKET_STREAM ? IP_PROTO_TCP :
+        type==SOCKET_DGRAM ? IP_PROTO_UDP : (uint8_t)protocol;
     socket->rx_limit = type==SOCKET_DGRAM ? UDP_RECEIVE_DEFAULT : 65536U;
     socket->tx_limit = SOCKET_DEFAULT_SEND_LIMIT;
     socket->ipv4_ttl=64;socket->multicast_ttl=1;
@@ -4433,7 +4438,7 @@ static int netlink_bind(struct kernel_socket *socket,uint32_t port,int automatic
     for(;;) {
         int used=!selected;
         for(struct kernel_socket *p=netlink_ports;p;p=p->netlink_next)
-            if(p->netns_tag==socket->netns_tag && p->netlink_protocol==socket->netlink_protocol &&
+            if(p->netns_tag==socket->netns_tag && p->protocol==socket->protocol &&
                p->netlink_port==selected) {used=1;break;}
         if(!used)break;
         if(port)return -KERNEL_EADDRINUSE;
@@ -5645,6 +5650,13 @@ int kernel_socket_try_recv_dgram(struct kernel_socket *socket,
     }
 }
 
+static int unix_credentials_equal(const struct kernel_socket_control *a,
+    const struct kernel_socket_control *b)
+{
+    if (!a || !a->has_credentials) return !b || !b->has_credentials;
+    return b && b->has_credentials && a->pid==b->pid && a->uid==b->uid && a->gid==b->gid;
+}
+
 int kernel_socket_reserve_read(struct kernel_socket *socket,
                               struct kernel_task *task,
                               struct kernel_socket_read_request *request,
@@ -5688,7 +5700,8 @@ retry:
             message->receive_state=KERNEL_SOCKET_RECEIVE_STREAM_EMPTY;
         int result = socket_receive_empty(socket, nonblocking);
         if(message && !result && socket->type==SOCKET_SEQPACKET)message->receive_state=KERNEL_SOCKET_RECEIVE_EOF;
-        if (socket->pending_error && !request->progressed) socket->pending_error = 0;
+        if (socket->pending_error && (!request->progressed || request->unix_waitall))
+            socket->pending_error = 0;
         return result;
     }
     /* UNIX recv(0)仍检查队首控制消息；INET保留原来的空范围处理。 */
@@ -5701,17 +5714,24 @@ retry:
     if (continuing_peek) available -= request->peek_offset;
     struct socket_packet *control_packet=packet;
     uint32_t control_offset=0;
+    int unix_check_credentials=0, unix_boundary=0;
     if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX && socket->type==SOCKET_STREAM) {
         available=0;
         struct kernel_socket_control *first=packet->control;
+        if (request->unix_check_credentials && !unix_credentials_equal(message->control,first))
+            return 0; /* A progressed WAITALL leaves the next sender's bytes queued. */
+        unix_check_credentials=socket->passcred || request->unix_check_credentials;
         for(struct socket_packet *p=packet;p && available<capacity;p=p->next) {
             struct kernel_socket_control *c=p->control;
-            if(p!=packet && socket->passcred &&
-                ((first && first->has_credentials)!=(c && c->has_credentials) ||
-                 (first && c && first->has_credentials &&
-                  (first->pid!=c->pid || first->uid!=c->uid || first->gid!=c->gid))))break;
+            if(p!=packet && unix_check_credentials && !unix_credentials_equal(first,c)) {
+                unix_boundary=1;
+                break;
+            }
             uint32_t offset=available;available+=packet_available(p);
-            if(c && c->count) {control_packet=p;control_offset=offset;break;}
+            if(c && c->count) {
+                control_packet=p;control_offset=offset;unix_boundary=1;
+                break;
+            }
         }
     }
     struct kernel_socket_control *source=control_packet->control;
@@ -5753,7 +5773,9 @@ retry:
         int preserve=!request->datagram && source->count && source->has_credentials &&
             length>=control_offset && length-control_offset<packet_available(control_packet);
         int error=0;
-        if(peek || (message && source->has_credentials) || preserve)
+        int capture=message && source->has_credentials &&
+            (!request->unix_waitall || (unix_check_credentials && !request->unix_check_credentials));
+        if(peek || capture || preserve)
             error=control_clone(source,&copy,peek);
         if(error) {
             socket_state_acquire_lock(&old_status,socket_endpoint_lock(socket));socket->read_request=NULL;wake_socket(socket);
@@ -5761,6 +5783,10 @@ retry:
             *pin_owner=request->pin;request->pin=NULL;request->socket=NULL;return error;
         }
         request->peek_control=copy;
+    }
+    if (request->unix_waitall) {
+        request->unix_check_credentials=unix_check_credentials;
+        request->unix_control_boundary=unix_boundary;
     }
     return (int)length;
 }
@@ -6165,7 +6191,16 @@ uint32_t kernel_socket_finish_read(struct kernel_socket_read_request *request, i
         ((user_fault && (peek || request->datagram || !bytes)) || (!bytes && !request->datagram))))) {
         discard_control=received;received=NULL;
     }
-    if(message) {if(message->control)__builtin_trap();message->control=received;}
+    if (message && (!request->unix_waitall || received)) {
+        if (message->control) {
+            /* A later packet replaces saved credentials only when delivering
+             * rights, or when preserving a partially consumed rights packet. */
+            if (!request->unix_waitall || discard_control || message->control->count)
+                __builtin_trap();
+            discard_control=message->control;
+        }
+        message->control=received;
+    }
     /* The consumed-prefix walk detached every rights owner before retirement. */
     kernel_lock_scope_release(&gc);
     if(discard_control)kernel_socket_control_release(&discard_control);
@@ -7095,7 +7130,7 @@ static int netlink_send(struct kernel_socket_write_request *request)
     const size_t size=request->payload_size;
     struct route_header h;
     bool small=false;
-    int diagnostic=socket->netlink_protocol==KERNEL_SOCKET_NETLINK_SOCK_DIAG;
+    int diagnostic=socket->protocol==KERNEL_SOCKET_NETLINK_SOCK_DIAG;
     if (!diagnostic && size>=sizeof(h) && size<=sizeof(ack)-sizeof(h)-sizeof(int32_t)) {
         memcpy(&h,input->data,sizeof(h));
         small=h.length>=sizeof(h) && h.length<=size && size<=route_align(h.length) &&
@@ -9037,6 +9072,8 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
 int kernel_socket_set_option(struct kernel_socket *socket,
     enum kernel_socket_option option, int value)
 {
+    if (option==KERNEL_SOCKET_DOMAIN || option==KERNEL_SOCKET_PROTOCOL)
+        return -KERNEL_ENOPROTOOPT;
     if (option==KERNEL_SOCKET_IPV4_RECVERR) return socket_set_ipv4_recverr(socket,value);
     if (option==KERNEL_SOCKET_REUSEPORT) return socket_set_reuseport(socket,value);
     if (option==KERNEL_SOCKET_IPV4_HDRINCL) return socket_set_ipv4_hdrincl(socket,value);
@@ -9153,7 +9190,10 @@ int kernel_socket_get_option(struct kernel_socket *socket,
         *value=(int)(option==KERNEL_SOCKET_KEEPCNT?policy:policy/1000U);
         return 0;
     }
+    /* Identity survives a transport control block's retirement. */
     if (option==KERNEL_SOCKET_TYPE) { *value=socket->type;return 0; }
+    if (option==KERNEL_SOCKET_DOMAIN) { *value=socket->family;return 0; }
+    if (option==KERNEL_SOCKET_PROTOCOL) { *value=socket->protocol;return 0; }
     if (option==KERNEL_SOCKET_MAXSEG) {
         if(!kernel_socket_is_tcp(socket))return -KERNEL_ENOPROTOOPT;
         struct kernel_socket_protocol_scope protocol;socket_protocol_enter(&protocol,socket);

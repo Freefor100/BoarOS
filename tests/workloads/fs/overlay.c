@@ -82,6 +82,14 @@ static void populate(void)
 {
     CHECK(!mkdir(ROOT, 0755) && !mkdir(LOWER, 0755) && !mkdir(UPPER, 0755) &&
           !mkdir(WORK, 0755) && !mkdir(VIEW, 0755) && !mkdir(BIND, 0755));
+    create_file(LOWER "/from", "original");
+    create_file(LOWER "/target", "old");
+    create_file(LOWER "/copied", "source");
+    create_file(LOWER "/another", "another");
+    create_file(LOWER "/hidden", "hidden");
+    CHECK(!mkdir(LOWER "/nested", 0755) && !chmod(LOWER "/nested", 0777));
+    create_file(LOWER "/nested/private", "private");
+    CHECK(!chmod(LOWER "/nested/private", 0600));
     create_file(LOWER "/alpha", "lower");
     CHECK(!setxattr(LOWER "/alpha", "user.copyup", "value", 5, XATTR_CREATE));
     create_file(LOWER "/shared", "physical-lower");
@@ -274,6 +282,9 @@ static void no_space_for_copy(void)
         length -= step;
     }
     CHECK(!fstatfs(filler, &stats) && (off_t)stats.f_bfree * stats.f_bsize < COPY_LENGTH);
+    CHECK(rename(VIEW "/space", VIEW "/partial") == -1 && errno == ENOSPC);
+    missing(VIEW "/partial");
+    missing(UPPER "/space");
     CHECK(open(VIEW "/space", O_RDWR) == -1 && errno == ENOSPC);
     missing(UPPER "/space");
     int fd = open(VIEW "/space", O_RDONLY);
@@ -387,6 +398,70 @@ static void multiple_lowers(void)
     CHECK(!umount(VIEW) && !umount(second) && !rmdir(second));
 }
 
+static void rename_lower_files(void)
+{
+    int source = open(VIEW "/from", O_RDONLY);
+    int victim = open(VIEW "/target", O_RDONLY);
+    CHECK(source >= 0 && victim >= 0);
+    CHECK(syscall(SYS_renameat2, AT_FDCWD, VIEW "/from", AT_FDCWD, VIEW "/target",
+                  RENAME_NOREPLACE) == -1 && errno == EEXIST);
+    CHECK(rename(VIEW "/from", VIEW "/nested") == -1 && errno == EISDIR);
+    missing(UPPER "/from");
+
+    /* First replace a lower-only target, then replace its promoted name. */
+    CHECK(!rename(VIEW "/from", VIEW "/target"));
+    missing(VIEW "/from");
+    struct stat marker, before, after;
+    CHECK(!lstat(UPPER "/from", &marker) && S_ISCHR(marker.st_mode) &&
+          marker.st_rdev == makedev(0, 0));
+    CHECK(!fstat(source, &before) && !stat(VIEW "/target", &after) &&
+          before.st_ino == after.st_ino);
+    check_file(VIEW "/target", "original");
+    check_bytes(victim, "old");
+    CHECK(!close(victim));
+    int copied = open(VIEW "/copied", O_RDWR);
+    CHECK(copied >= 0 && pwrite(copied, "S", 1, 0) == 1);
+    CHECK(!rename(VIEW "/copied", VIEW "/target"));
+    missing(VIEW "/copied");
+    check_bytes(source, "original");
+    CHECK(!close(source));
+    CHECK(!rename(VIEW "/target", VIEW "/nested/final"));
+    missing(VIEW "/target");
+    check_file(VIEW "/nested/final", "Source");
+    check_bytes(copied, "Source");
+    CHECK(!fsync(copied) && !close(copied));
+    check_file(LOWER "/from", "original");
+    check_file(LOWER "/target", "old");
+    check_file(LOWER "/copied", "source");
+
+    /* A hidden destination counts as absent for RENAME_NOREPLACE. */
+    CHECK(!unlink(VIEW "/hidden"));
+    CHECK(!syscall(SYS_renameat2, AT_FDCWD, VIEW "/another", AT_FDCWD,
+                   VIEW "/hidden", RENAME_NOREPLACE));
+    missing(VIEW "/another");
+    check_file(VIEW "/hidden", "another");
+    check_file(LOWER "/hidden", "hidden");
+    CHECK(!unlink(VIEW "/hidden"));
+    /* The caller needs access to both directories. Only the mount owner
+     * reads the lower file and creates the internal device marker. */
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(!setgid(65534) && !setuid(65534));
+        CHECK(open(VIEW "/nested/private", O_RDONLY) == -1 && errno == EACCES);
+        CHECK(mknod(VIEW "/nested/device", S_IFCHR | 0600, makedev(1, 3)) == -1 && errno == EPERM);
+        CHECK(rename(VIEW "/nested/private", VIEW "/forbidden") == -1 && errno == EACCES);
+        CHECK(!rename(VIEW "/nested/private", VIEW "/nested/moved"));
+        CHECK(open(VIEW "/nested/moved", O_RDONLY) == -1 && errno == EACCES);
+        _exit(0);
+    }
+    join(child);
+    missing(VIEW "/nested/private");
+    check_file(VIEW "/nested/moved", "private");
+    check_file(LOWER "/nested/private", "private");
+    puts("OVERLAY CASE lower-rename copy-up whiteout replace credentials PASS");
+}
+
 static void replace_with_backup(void)
 {
     CHECK(!unlink(VIEW "/backup"));
@@ -490,11 +565,12 @@ int main(int argc, char **argv)
     CHECK(!mount("overlay", VIEW, "overlay", 0, OPTIONS));
     struct statfs status;
     CHECK(!statfs(VIEW, &status) && (unsigned long)status.f_type == 0x794c7630UL);
+    rename_lower_files();
     replace_with_backup();
     check_file(VIEW "/alpha", "lower");
     check_file(VIEW "/shared", "upper");
     const char *const before[] = {".", "..", "alpha", "shared", "removed", "only-upper",
-                                  "opaque", "space"};
+                                  "opaque", "space", "nested"};
     merged_directory(before, sizeof(before) / sizeof(*before));
     watched_layers();
     CHECK(!rename(VIEW "/only-upper", VIEW "/moved"));
@@ -526,6 +602,11 @@ int main(int argc, char **argv)
     CHECK(!umount(VIEW));
 
     mount_with_context();
+    missing(VIEW "/from");
+    missing(VIEW "/copied");
+    missing(VIEW "/target");
+    missing(VIEW "/another");
+    check_file(VIEW "/nested/final", "Source");
     missing(VIEW "/removed");
     missing(VIEW "/shared");
     missing(VIEW "/opaque/child");
@@ -533,7 +614,7 @@ int main(int argc, char **argv)
     check_file(LOWER "/shared", "physical-lower");
     check_file(LOWER "/opaque/child", "child");
     check_file(UPPER "/new", "upper-only");
-    const char *const after[] = {".", "..", "alpha", "only-upper", "opaque", "new", "space"};
+    const char *const after[] = {".", "..", "alpha", "only-upper", "opaque", "new", "space", "nested"};
     merged_directory(after, sizeof(after) / sizeof(*after));
     struct file_identity merged;
     file_identity(VIEW "/alpha", &merged);

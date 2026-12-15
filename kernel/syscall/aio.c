@@ -538,22 +538,25 @@ static int submit_one(struct kernel_aio_context *ctx,struct kernel_files *files,
     error=copy_out(mm,user+offsetof(struct aio_iocb,key),&key,sizeof(key));
     if (error) goto out;
     switch (cb.opcode) {
-    case AIO_PREAD: case AIO_PWRITE: case AIO_PREADV: case AIO_PWRITEV:
+    case AIO_PREAD: case AIO_PWRITE: case AIO_PREADV: case AIO_PWRITEV: {
+        unsigned cls=0;
         if (cb.flags&2) {
-            unsigned cls=cb.priority>>13;
+            cls=cb.priority>>13;
             if (cls>3 || (!cls && (cb.priority&7))) {error=-KERNEL_EINVAL;break;}
             const struct kernel_credentials *cred=kernel_credentials_current();
             if (cls==1 && !kernel_credentials_capable(cred,KERNEL_CAP_SYS_ADMIN) &&
                 !kernel_credentials_capable(cred,KERNEL_CAP_SYS_NICE)) {error=-KERNEL_EPERM;break;}
         }
+        uint32_t ioprio=cls?cb.priority:KERNEL_AIO_INHERIT_IOPRIO;
         struct kernel_aio_direct *direct=NULL;
         error=kernel_files_aio_rw(files,mm,&file,cb.opcode,cb.buffer,cb.count,
-            cb.offset,cb.rw_flags,&event.result,&direct);
+            cb.offset,cb.rw_flags,ioprio,&event.result,&direct);
         if (direct) {
             error=submit_deferred(ctx,&cb,&event,&file,&eventfd,direct);
             if (error) kernel_files_aio_direct_free(direct);
         } else if (!error) complete(ctx,&event,eventfd);
         break;
+    }
     case AIO_POLL: case AIO_FSYNC: case AIO_FDSYNC:
         error=submit_deferred(ctx,&cb,&event,&file,&eventfd,NULL);
         break;

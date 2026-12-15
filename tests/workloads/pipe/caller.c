@@ -170,8 +170,38 @@ static void lifecycle(void)
     }
     puts("PIPE CASE close-reuse-eof-signal OK");
 }
+static void ppoll_limits(void)
+{
+    struct rlimit saved, reduced;
+    int pipefd[2];
+    CHECK(!pipe(pipefd) && pipefd[1] >= 2);
+    struct pollfd fds[3] = {{pipefd[1], POLLOUT, 0}, {-1, POLLIN, -1}, {-1, POLLIN, -1}};
+    struct timespec zero = {0};
+    uint64_t before, during, after;
+
+    CHECK(!getrlimit(RLIMIT_NOFILE, &saved) && saved.rlim_cur >= 3);
+    reduced = saved;
+    reduced.rlim_cur = 2;
+    CHECK(!setrlimit(RLIMIT_NOFILE, &reduced));
+    CHECK(!syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &before, sizeof(before)));
+    during = before ^ (UINT64_C(1) << (SIGUSR1 - 1));
+
+    /* Count array slots, including ignored entries. Existing higher FDs
+     * remain usable after the limit drops. The syscall count is unsigned int. */
+    CHECK(syscall(SYS_ppoll, fds, 2, &zero, NULL, 0) == 1);
+    CHECK(fds[0].revents == POLLOUT && !fds[1].revents && fds[2].revents == -1);
+    CHECK(syscall(SYS_ppoll, fds, (UINT64_C(1) << 32) | 2, &zero, NULL, 0) == 1);
+    CHECK(syscall(SYS_ppoll, fds, 3, &zero, &during, sizeof(during)) == -1 && errno == EINVAL);
+    CHECK(!syscall(SYS_rt_sigprocmask, SIG_SETMASK, NULL, &after, sizeof(after)));
+    CHECK(after == before && fds[2].revents == -1);
+
+    CHECK(!setrlimit(RLIMIT_NOFILE, &saved));
+    CHECK(syscall(SYS_ppoll, fds, 3, &zero, NULL, 0) == 1 && !fds[2].revents);
+    CHECK(!close(pipefd[0]) && !close(pipefd[1]));
+}
 static void boundaries(void)
 {
+    ppoll_limits();
     long page=sysconf(_SC_PAGESIZE);char *m=mmap(0,(size_t)page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);CHECK(m!=MAP_FAILED);memset(m,'v',(size_t)page);CHECK(!mprotect(m+page,(size_t)page,PROT_NONE));
     CHECK(signal(SIGPIPE,SIG_IGN)!=SIG_ERR);
     for(unsigned cpu=0;cpu<cpus;cpu++) {

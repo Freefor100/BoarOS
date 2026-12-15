@@ -176,6 +176,22 @@ static void devices(void)
     off_t offset=7;CHECK(sp(zero,&offset,p[1],NULL,32,0)==32 && offset==7);
     char expected[32]={0};exact(p[0],expected,32);
     offset=9;CHECK(write(p[1],"discard",7)==7 && sp(p[0],NULL,null,&offset,7,0)==7 && offset==9);
+    /* Mix page fragments with normal writes, consume into the second
+     * fragment and make sure the writer can reuse the freed slot. */
+    CHECK(fcntl(p[1],F_SETPIPE_SZ,2*page)==(int)(2*page));
+    char *data=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(data!=MAP_FAILED);memset(data,0x5a,2*page);
+    struct iovec parts[]={{data,31},{data+page,13}};
+    struct pollfd wake={p[1],POLLOUT,0};
+    for (unsigned i=0;i<2;i++) {
+        int sink=i?zero:null;
+        CHECK(vm(p[1],parts,2,0)==44 && poll(&wake,1,0)==0);
+        CHECK(sp(p[0],NULL,sink,&offset,35,0)==35 && offset==9);
+        CHECK(poll(&wake,1,0)==1 && (wake.revents&POLLOUT));
+        CHECK(write(p[1],"x",1)==1);exact(p[0],data+page+4,9);exact(p[0],"x",1);
+        CHECK(sp(p[0],NULL,sink,NULL,16,SPLICE_F_NONBLOCK)==-EAGAIN);
+    }
+    CHECK(!munmap(data,2*page));
     CHECK(!close(zero) && !close(null) && !close(event));closepair(p);
     CHECK(!unlink("/splice-zero") && !unlink("/splice-null"));pass("character-directions");
 }

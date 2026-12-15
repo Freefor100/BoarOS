@@ -479,6 +479,8 @@ size_t kernel_vfs_direct_alignment(const struct kernel_vfs_file *);
 int kernel_vfs_seek_sparse(struct kernel_vfs_file *, uint64_t offset, bool seek_hole, uint64_t *);
 int kernel_vfs_pwrite_direct(struct kernel_vfs_file *,uint64_t,const void *,size_t,size_t *,const struct kernel_lock_guard *);
 int kernel_vfs_direct_pread(struct kernel_vfs_file *,uint64_t,void *,size_t,size_t *);
+int kernel_vfs_direct_pread_ioprio(struct kernel_vfs_file *,uint64_t,void *,size_t,size_t *,
+    uint16_t ioprio);
 struct kernel_vfs_user_write_result {
     uint64_t end_offset;
     size_t written, chunks;

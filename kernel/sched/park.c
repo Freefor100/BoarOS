@@ -753,8 +753,12 @@ enum kernel_scheduler_status kernel_wait_node_move_locked(struct kernel_wait_nod
     kernel_wait_node_add_locked(queue, node);
     return KERNEL_SCHEDULER_STATUS_OK;
 }
-static void cursor_wake_reason(struct kernel_wait_cursor *cursor,int all,uint32_t reason)
+enum cursor_delivery { CURSOR_ONE, CURSOR_ALL, CURSOR_ONE_OWNER, CURSOR_CLOSE };
+static int cursor_wake_reason(struct kernel_wait_cursor *cursor,
+    enum cursor_delivery delivery, uint32_t reason)
 {
+    unsigned claimed = 0;
+    int owner_notified = 0;
     struct kernel_cpu *cpu=kernel_cpu_current();
     if (!cpu->wait_notification_depth++) {
         if (cpu->wait_notification_sequence==(UINT64_MAX>>8)) __builtin_trap();
@@ -774,21 +778,36 @@ static void cursor_wake_reason(struct kernel_wait_cursor *cursor,int all,uint32_
         }
         int notified=0;
         /* Cursor/node borrows cover both the token and callback after unlock. */
-        if (token.task) notified=notify_token(&token,KERNEL_WAIT_WOKEN);
+        if (token.task) {
+            int owner = delivery == CURSOR_ONE_OWNER &&
+                node == kernel_wait_default_node(token.task);
+            if (!owner || !owner_notified) {
+                notified = notify_token(&token, KERNEL_WAIT_WOKEN);
+                if (owner && notified) owner_notified = 1;
+            }
+        }
         if (callback) {
-            kernel_preempt_disable();callback(node,reason,cursor->event);kernel_preempt_enable();
+            kernel_preempt_disable();
+            if (!node->task && node->exclusive && delivery != CURSOR_CLOSE)
+                claimed |= node->exclusive(node, cursor->event, claimed);
+            else
+                callback(node,reason,cursor->event);
+            kernel_preempt_enable();
             notified=1;
         }
         /* A borrowed node keeps its sequence until returned. Registrations
          * after this snapshot cannot follow its last captured node. */
-        if ((notified && !all) || node->sequence==cursor->sequence) break;
+        if ((notified && delivery == CURSOR_ONE) || node->sequence==cursor->sequence) break;
         kernel_wait_cursor_advance(cursor);
     }
     kernel_wait_cursor_end(cursor);
     cpu->wait_notification_depth--;
+    return owner_notified;
 }
 void kernel_wait_cursor_wake(struct kernel_wait_cursor *cursor, int all)
-{ cursor_wake_reason(cursor,all,KERNEL_WAIT_WOKEN); }
+{ cursor_wake_reason(cursor,all ? CURSOR_ALL : CURSOR_ONE,KERNEL_WAIT_WOKEN); }
+int kernel_wait_cursor_wake_one_owner(struct kernel_wait_cursor *cursor)
+{ return cursor_wake_reason(cursor,CURSOR_ONE_OWNER,KERNEL_WAIT_WOKEN); }
 void kernel_wait_queue_pollfree(struct kernel_wait_queue *queue)
 {
     struct kernel_wait_cursor cursor={0};
@@ -799,7 +818,7 @@ void kernel_wait_queue_pollfree(struct kernel_wait_queue *queue)
         queue->closed=1;
         (void)cursor_prepare_queue_locked(queue,&cursor,1,0,0);
     }
-    cursor_wake_reason(&cursor,1,KERNEL_WAIT_POLL_FREE);
+    cursor_wake_reason(&cursor,CURSOR_CLOSE,KERNEL_WAIT_POLL_FREE);
 }
 static enum kernel_scheduler_status wake(struct kernel_wait_queue *queue, int all)
 {
@@ -844,7 +863,7 @@ enum kernel_scheduler_status kernel_wait_queue_close(struct kernel_wait_queue *q
         queue_shape(queue);queue->closed=1;
         (void)cursor_prepare_queue_locked(queue,&cursor,1,0,0);
     }
-    cursor_wake_reason(&cursor,1,KERNEL_WAIT_WOKEN);
+    cursor_wake_reason(&cursor,CURSOR_CLOSE,KERNEL_WAIT_WOKEN);
     return KERNEL_SCHEDULER_STATUS_OK;
 }
 enum kernel_scheduler_status kernel_wait_queue_destroy(struct kernel_wait_queue *queue)

@@ -273,14 +273,22 @@ int kernel_cgroup_members_snapshot(struct kernel_cgroup *group, int threads,
 {
     /* The executing reader retains its active view across heap preparation. */
     struct kernel_pid_registry *view=process_pid_active(kernel_task_current());
+    const int nonroot=group->parent!=NULL;
+    const int count_threads=nonroot&&threads;
     size_t capacity = 0;
     for (;;) {
         {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
             if (!group->linked) return -KERNEL_ENODEV;
-            for (struct kernel_task *task=scheduler.all_tasks;task;task=task->all_next) {
-                struct kernel_task *member=representative(task,threads);
-                if (member && membership(member)==group) capacity++;
+            /* Nonroot membership counts live threads, including those with
+             * PID 0 in this reader's view. Root membership is implicit. */
+            if (count_threads) {
+                if (capacity<group->members) capacity=group->members;
+            } else if (!nonroot || group->members) {
+                for (struct kernel_task *task=scheduler.all_tasks;task;task=task->all_next) {
+                    struct kernel_task *member=representative(task,threads);
+                    if (member && membership(member)==group) capacity++;
+                }
             }
         }
         if (capacity > (SIZE_MAX-1)/12) return -KERNEL_ENOMEM;
@@ -289,8 +297,11 @@ int kernel_cgroup_members_snapshot(struct kernel_cgroup *group, int threads,
         size_t rows=0;int error=0;
         {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+            const size_t limit=count_threads?group->members:SIZE_MAX;
+            /* Allocation can race with a fork, exit, or whole-group move. */
             if (!group->linked) error=-KERNEL_ENODEV;
-            else for (struct kernel_task *task=scheduler.all_tasks;task;task=task->all_next) {
+            else if (count_threads && limit>capacity) error=-KERNEL_EAGAIN;
+            else if (!nonroot || group->members) for (struct kernel_task *task=scheduler.all_tasks;task;task=task->all_next) {
                 struct kernel_task *member=representative(task,threads);
                 if (!member || membership(member)!=group) continue;
                 if (rows==capacity) {error=-KERNEL_EAGAIN;break;}
@@ -298,7 +309,7 @@ int kernel_cgroup_members_snapshot(struct kernel_cgroup *group, int threads,
                 uint32_t pid=(uint32_t)kernel_pid_number_in(process_identity(member,
                     threads?KERNEL_PID_TID:KERNEL_PID_TGID),view);
                 memcpy(data+rows*12,&pid,sizeof(pid));
-                rows++;
+                if (++rows==limit) break;
             }
         }
         if (!error) {

@@ -667,7 +667,7 @@ enum kernel_files_status kernel_files_ppoll(
     struct kernel_mm *mm,
     struct kernel_task *task,
     uint64_t user_fds,
-    uint64_t nfds,
+    uint32_t nfds,
     uint64_t user_timeout,
     uint64_t user_sigmask,
     size_t sigsetsize,

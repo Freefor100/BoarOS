@@ -129,6 +129,28 @@ def run_guest(qemu, kernel, disk, cpus, memory, entry, linux, log, *, rtc, minim
     return output
 
 
+def compare_profile(source, manifest, cases, linux, boaros):
+    """Keep the actual differential intact, including verified version differences."""
+    same, delta = harness.compare(linux, boaros)
+    # Upstream 675308db518e validates flags on empty paths. Our pinned
+    # pre-fix reference accepts the flags on a valid descriptor instead.
+    if (source != ['https://github.com/torvalds/linux.git', 'f4cdf7ca9a1fdcca413157df19753f388a5a224e'] or
+            manifest.resolve() != HERE.parent / 'diff-abi' / 'path-cases.txt'):
+        return same, delta, f'{len(cases)} ABI records match Linux'
+
+    case = 'path.stat-empty-unknown-flags'
+    if cases.count(case) != 1 or len(linux) != len(cases) or len(boaros) != len(cases):
+        return False, delta + f'expected exactly one {case} in a complete path suite\n', ''
+    row = cases.index(case)
+    old = f'{case} 0 0 -1 -1 0 -\n'
+    new = f'{case} -22 22 -1 -1 0 -\n'
+    if linux[row] != old or boaros[row] != new:
+        return False, delta + f'expected pinned Linux: {old}expected BoarOS: {new}', ''
+    same = linux[:row] == boaros[:row] and linux[row + 1:] == boaros[row + 1:]
+    return same, delta, (f'{len(cases) - 1} ABI records match Linux; '
+                         f'{case} verified: pinned Linux 0, BoarOS -EINVAL')
+
+
 def compare_profiles(args, linux, identity):
     args.output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=args.program.name + '-', dir=args.output)).resolve()
@@ -165,12 +187,13 @@ def compare_profiles(args, linux, identity):
                 errors.append(f'{log}: {error}')
         if len(normalized) != 2:
             continue
-        same, delta = harness.compare(normalized['linux'], normalized['boaros'])
+        same, delta, summary = compare_profile(identity['inputs']['source'], args.manifest, expected,
+                                               normalized['linux'], normalized['boaros'])
         (profile / 'results.diff').write_text(delta)
         if same:
             for platform in normalized:
                 (profile / (platform + '.img')).unlink()
-            print(f'AArch64 {profile.name}, {memory}: {len(expected)} ABI records match Linux', flush=True)
+            print(f'AArch64 {profile.name}, {memory}: {summary}', flush=True)
         else:
             errors.append(f'ABI mismatch: {profile / "results.diff"}')
     if errors:

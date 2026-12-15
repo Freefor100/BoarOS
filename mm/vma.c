@@ -1252,6 +1252,13 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
         set->generation++;
         return KERNEL_VMA_STATUS_OK;
     }
+    /* An exact replacement can keep its slot if insertion would not merge.
+     * Decide before splitting; subranges still use the ordinary edit path. */
+    int replace_in_place = edit->kind == KERNEL_VMA_EDIT_REPLACE &&
+        last - first == 1U && last < set->count &&
+        set->entries[first].start == edit->start && set->entries[first].end == edit->end &&
+        (!first || !can_merge(&set->entries[first - 1U], &edit->replacement)) &&
+        !can_merge(&edit->replacement, &set->entries[last]);
     status = split_range(set, edit->start, edit->end, &first, &last);
     if (status != KERNEL_VMA_STATUS_OK) {
         return KERNEL_VMA_STATUS_STATE;
@@ -1284,15 +1291,18 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
             struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&set->entries[index]);
             if (attachment) kernel_shm_attachment_close(attachment);
         }
-        move_entries(set,
-                     first,
-                     last,
-                     set->count - last);
-        set->count -= last - first;
-        status = insert_entry(set, &edit->replacement, first);
-        if (status != KERNEL_VMA_STATUS_OK) {
-            account_shared_mapping(&edit->replacement,edit->end-edit->start,0);
-            return KERNEL_VMA_STATUS_STATE;
+        if (replace_in_place) {
+            set->entries[first] = edit->replacement;
+            struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&edit->replacement);
+            if (attachment) kernel_shm_attachment_open(attachment);
+        } else {
+            move_entries(set, first, last, set->count - last);
+            set->count -= last - first;
+            status = insert_entry(set, &edit->replacement, first);
+            if (status != KERNEL_VMA_STATUS_OK) {
+                account_shared_mapping(&edit->replacement,edit->end-edit->start,0);
+                return KERNEL_VMA_STATUS_STATE;
+            }
         }
         account_bytes(&usage, &edit->replacement, edit->end - edit->start, 1);
     }
