@@ -88,8 +88,10 @@ flowchart TD
 
 ### 3.1 `nanosleep` 与 `clock_nanosleep`
 
-- `nanosleep(101)` 与 `clock_nanosleep(115)` 由 `syscall_handle_sleep_for()` 统一处理：相对时间的 `REALTIME` 睡眠按单调时钟计时以防挂钟跳变引发早醒或长睡；绝对时间则精确锚定对应时钟域，并挂入调度器的全局期限 AVL 树等待到期；
-- 若睡眠期间被可捕获信号打断，内核精确计算并写回剩余时间 `rem`，并登记 `KERNEL_SYSCALL_RESTART_NANOSLEEP` 重启块，配合信号系统支持透明续睡；对进程/线程 CPU 时钟的睡眠则直接由 `kernel_posix_cpu_sleep()` 接入 CPU 记账引擎。
+周期线程可以调用 `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL)` 等待单调时钟到达 `next` 指定的绝对时刻。每轮将 `next` 增加一个周期，就能避免把上轮的执行时间累加到下一个周期。若相对睡眠被信号打断，调用者可以通过第四个参数取得剩余时间。绝对睡眠保留原来的目标时刻，重试时可以继续使用它。
+
+调度器按期限排列睡眠线程。时钟中断到来时，内核将到期线程移入就绪队列。线程再次运行时，在同一次中断保护下取得唤醒原因并结束等待。网络线程也把协议定时器和设备超时中较早的期限登记到这一队列。设备收到数据可以提前唤醒它，到期则由调度器唤醒。控制台只有在存在等待者时才需要通过时钟中断查询输入设备。
+
 
 ### 3.2 POSIX 定时器与 `timerfd`
 

@@ -1,6 +1,6 @@
 # 虚拟内存区域（VMA）模块
 
-虚拟内存区域（Virtual Memory Area，VMA）模块维护进程用户地址空间的逻辑区间视图。在现代操作系统的虚拟内存分层中，**硬件页表（PTE）只描述当前已经装入物理内存的页面**，而 **VMA 集合描述进程合法拥有哪些虚拟地址段、每段允许什么权限、对应哪种后备存储以及缺页时如何按需加载**——没有页表项不代表地址非法，可能是尚未触发缺页的懒分配区域；而落入 VMA 之外空洞的访问则直接触发段错误（`SIGSEGV`）。
+虚拟内存区域（Virtual Memory Area，VMA）描述进程可以访问的虚拟地址区间、允许的操作和数据来源。页表项（Page Table Entry，PTE）记录处理器访问这些地址时使用的转换和权限。调用 `mmap()` 后，进程可以先取得一段合法地址，等第一次访问时再由内核装页。发生缺页时，内核先查地址所属的区域，才能判断应当提供零页、读取文件，还是向进程报告非法访问。
 
 硬件页表编码见 [RISC-V Sv39 分页模块](riscv-sv39.md)，并发锁协议与缺页执行流程见 [虚拟内存管理（VMM）](kernel-mm.md)。
 
@@ -56,39 +56,41 @@
 
 ### 3.1 连续有序数组与最近命中缓存
 
-`struct kernel_vma_set` 将进程的所有 VMA 按 `start` 升序保存在一块由内核堆管理的连续数组中（初始容量 `KERNEL_VMA_INITIAL_CAPACITY = 8`，扩容按 2 倍增长）：
+内核按起始地址从低到高排列各个区域，初始分配 8 个描述符，容量不足时加倍。数组中的有效记录连续存放，两端都可以留有空槽。这样，遍历一段地址时可以顺序读取记录，插入新区域时也可以选择移动较短的一侧。
+
+例如，线程库依次在较低的地址分配新栈。若每次都让数组起点保持不变，插入一个新栈就需要把原有记录整体后移。BoarOS 用 `head` 记录有效数组之前的空槽数。新栈靠近数组起点时，内核把数组起点向前移动一个槽，只复制新栈之前的少量记录。该端空槽用尽时，再重新分配两端的余量。数组中部的插入仍可能需要移动与区域总数成正比的记录。
 
 - **单次命中热路径**：`kernel_vma_set_lookup_recent()` 先以原子方式读取地址空间维护的最近命中槽位 `recent_fault_vma`，若目标地址仍落在该槽区间内则 $O(1)$ 直接返回描述符快照与当前 `generation`；未命中时再调用 `lower_bound()` 执行 $O(\log n)$ 二分查找并刷新缓存槽。
 - **持续虚拟内存记账**：`struct vma_usage` 随每次提交同步维护三项精确字节总量——`total`（总映射虚拟字节，对照 `RLIMIT_AS`）、`data`（可写且非向下扩展的私有数据段字节，对照 `RLIMIT_DATA`）和 `locked`（锁定字节，对照 `RLIMIT_MEMLOCK`），避免系统调用检查资源限额时反复全表扫描。
 
 ### 3.2 自顶向下选址与栈保护间隔
 
-非固定地址 `mmap` 通过 `kernel_vma_set_find_topdown_gap()` 寻找空闲虚拟区间：
+当调用方没有指定固定地址时，`kernel_vma_set_find_topdown_gap(set, hint, lower, upper, length, &address)` 在进程的区域集合 `set` 中寻找长度为 `length` 字节的空间。候选范围必须完整落在左闭右开区间 `[lower, upper)`，成功时将起始地址写入 `address`。
 
 1. **优先尝试提示地址（`hint`）**：若页对齐的 `hint` 位于 `[lower, upper]` 内、不与任何现有 VMA 重叠，且没有侵入紧邻高地址向下扩展区的保护间隔，则直接采用 `hint`。
-2. **自顶向下扫描空洞**：否则从 `upper`（每进程随机化后的 `mmap_base`）向下遍历有序数组，跳过所有 VMA 及其下方保护间隔，返回最高的足够大空洞。
+2. **从高地址寻找空闲范围**。提示地址不可用时，内核从上界向低地址查找。最近连续分配的映射覆盖 `[packed_start, packed_end)`。内核先检查当前区域上方能否容纳请求，再用二分查找跳过这段连续占用区间。线程库用 `mprotect()` 从栈中划出保护页时，区域的权限发生变化，但这段地址仍被占用。低地址的 `brk()` 扩堆也会保留高地址的选址信息。撤销映射、覆盖旧区域或改变栈保护间隔时，内核缩短或清除记录，下次选址便能发现新空洞。分散的小空洞仍可能需要逐段检查。
 3. **256 页栈保护间隔**：对任何满足 `kernel_vma_grows_down()` 的区间（主栈或 `MAP_GROWSDOWN` 映射），`unmapped_start()` 自动将其下沿向下扩展 `KERNEL_VMA_STACK_GUARD_PAGES`（**256 页**，RISC-V 为 1 MiB，LoongArch 为 4 MiB），防止普通 `mmap` 紧贴栈底分配而阻断后续栈增长。
 
 ### 3.3 邻接合并与延迟合并
 
 两个相邻 VMA（`left->end == right->start`）只有在 `permissions`、`maximum_permissions`、`kind`、`role`、`fault_policy`、`flags`、`backing`、`backing_owner`、`shared_mapping_bytes` 全部相等，且非匿名映射的后备偏移连续（`left->backing_offset + left_size == right->backing_offset`）时才允许合并；携带 `shm_attachment` 的 SysV 共享内存与共享大页映射显式禁止合并，确保按段统计附加计数准确无误。
 
-普通编辑仅调用 `merge_window()` 扫描受影响区间及左右各一条邻接项；当仅设置 `ANON_HISTORY` 或 `fork` 重绑定后备（`rebind_backing`）导致原本不相邻属性的新合并机会出现时，置位 `deferred_merge` 延迟到下一次结构性编辑提交时统一收拢。
+普通编辑只检查被修改的区域和两侧邻居。缺页时，内核可能为匿名区域补记已经分配过物理页的标志，使原来属性不同的相邻区域变得可以合并。此时其他代码可能仍在使用原来的数组位置，内核将合并推迟到下一次结构编辑。只有一处候选时，内核保存边界地址，再用二分查找重新定位并核对两侧的属性。多处边界需要合并或 `fork()` 改变后备对象的关联时，内核重新检查整个集合。
 
 ---
 
-## 四、两阶段无分配区间编辑事务
+## 四、先准备区间编辑，再提交页表与区域变更
 
-`munmap`、`MAP_FIXED` 覆盖替换、`mprotect`、`mlock`/`madvise` 改标志以及 `mremap` 都可能在区间两端将一条已有 VMA 拆分为两段甚至三段。如果先修改硬件页表、再在更新 VMA 数组时遭遇内核堆内存耗尽，就会造成硬件映射与软件逻辑视图永久撕裂。为此，VMA 集合强制采用 **准备—页表提交—集合提交** 的两阶段事务协议：
+`munmap(addr, length)` 可能在一个区域中间挖出空洞，`mprotect(addr, length, prot)` 则可能只修改中间一段的访问权限。这两种操作都可能增加区域记录的数量。因此，内核先确定需要拆分的边界并预留空间，随后再修改页表和区域集合。这样，预留描述符失败时原有映射仍然有效。下图以撤销文件映射为例。
 
 ```mermaid
 flowchart LR
-    Prep["阶段一：Prepare（可失败）\n• 校验范围、大页边界与权限上限\n• 检查 RLIMIT_DATA / RLIMIT_AS\n• 预先扩容数组预留拆分所需槽位\n• 捕获当前 set->generation"] --> PT["阶段二：页表提交\n• 更新/撤除/搬移硬件 PTE\n• 广播跨核 TLB / I-cache 失效\n• 退休旧物理页"]
-    PT --> Commit["阶段三：VMA Commit（零分配）\n• 核对 generation 未变化\n• 拆分/删改/重插描述符与记账\n• 窗口合并并递增 generation"]
+    Prep["准备编辑<br/>检查权限和限额<br/>预留数组空间并记录代次"] --> PT["更新页表<br/>撤销或调整已有映射<br/>等待相关处理器完成同步"]
+    PT --> Commit["提交区域变更<br/>核对代次，更新边界和用量<br/>合并相邻区域"]
 ```
 
-- **精准预留与单次搬移**：
-  - `kernel_vma_set_prepare_replace()` 覆盖 `munmap`（`replacement == NULL`）与 `MAP_FIXED` 覆盖。纯删除场景下，只有“从单条 VMA 正中间打洞”会使条目数加 1，其余情况零扩容；提交时 `remove_range()` 将两端可能保留的切片与未受影响的后缀合并为一次 `move_entries()` 完成。
+- **编辑前预留空间**
+  - `munmap(addr, length)` 删除区间时，只有从单个区域中间移除一段才需要新增一个描述符。提交时，`remove_range()` 保留左右两端仍然有效的部分，再由 `shift_suffix()` 选择移动前面的记录或后面的记录。
   - `kernel_vma_set_prepare_mprotect()` 严格按虚拟地址顺序逐段检验覆盖无洞、权限上限（超限返回 `ACCESS` / `EACCES`）以及可写私有数据段对 `RLIMIT_DATA` 的增量约束；若在跨越多个 VMA 的范围中途出错，支持按 Linux 语义保留并提交已完成校验的合法前缀，避免回滚破坏已改权限。
   - `kernel_vma_set_prepare_remap()` 与 `prepare_duplicate()` 为 `mremap`（搬移或 `MREMAP_DONTUNMAP` 保留源映射）一次性预留最多 **3 个**额外槽位，确保硬件页表搬移完成后 `commit_remap()` 绝不失败；搬移可写共享映射时采用“先加新计费再减旧计费”的顺序，防止瞬间归零诱发并发文件写封存误判。
   - **大页边界约束**：`huge_edit_aligned()` 在所有 `prepare` 入口拦截落在大页内部、未按 `ARCH_MMU_HUGE_SIZE` 对齐的部分撤映射或改权请求，拒绝拆分原生大页。
