@@ -775,21 +775,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     } else if (request->number == 112U || request->number == 170U) {
         if (syscall_handle_settime(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number == LINUX_SYSCALL_CLOCK_GETTIME) {
-        if (syscall_handle_clock_gettime(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_CLOCK_GETRES) {
-        if (syscall_handle_clock_getres(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_GETTIMEOFDAY) {
-        if (syscall_handle_gettimeofday(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
     } else if (request->number == LINUX_SYSCALL_TIMES) {
         if (syscall_handle_times(caller, request->arguments[0], &decoded) !=
             KERNEL_SYSCALL_STATUS_OK) {
@@ -920,6 +905,12 @@ enum kernel_syscall_status kernel_syscall_dispatch(
             return syscall_handle_set_robust_list(caller, request, result);
         return syscall_handle_get_robust_list(caller, request, result);
     }
+    if (request->number == LINUX_SYSCALL_CLOCK_GETTIME)
+        return syscall_handle_clock_gettime(caller, request, result);
+    if (request->number == LINUX_SYSCALL_CLOCK_GETRES)
+        return syscall_handle_clock_getres(caller, request, result);
+    if (request->number == LINUX_SYSCALL_GETTIMEOFDAY)
+        return syscall_handle_gettimeofday(caller, request, result);
     if (request->number == LINUX_SYSCALL_STATX)
         return syscall_handle_statx(caller, request, result);
     if (request->number == LINUX_SYSCALL_NEWFSTATAT)

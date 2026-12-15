@@ -100,22 +100,28 @@ static inline void kernel_clock_load_epoch(struct kernel_clock_epoch *out,
 
 /* Mutable clock offset and timezone are published under sequence. Readers
  * sample the counter inside that sequence; monotonic itself never steps. */
-struct kernel_vdso_time_data {
+struct kernel_vdso_data {
     uint32_t sequence;
     int32_t minuteswest, dsttime;
-    uint32_t reserved;
+    uint32_t online_cpus;
     uint64_t multiplier;
     /* Equal to the raw multiplier until an epoch requires calibration. */
     uint64_t fast_multiplier;
-    uint64_t boot_realtime_ns;
-    uint64_t coarse_monotonic_ns;
+    uint64_t boot_realtime_ns, boot_tai_ns;
+    uint64_t coarse_realtime_ns, coarse_monotonic_ns;
     uint64_t coarse_resolution_ns;
     struct kernel_clock_epoch epoch;
+    uint64_t random_generation;
+#ifdef __riscv
+    uint64_t hwprobe[11];
+    uint32_t hwprobe_ready;
+#endif
 };
 
 #if defined(__riscv) || defined(__loongarch__) || defined(__aarch64__)
 #define KERNEL_HAS_VDSO_ELF 1
 struct physical_page_allocator;
+void kernel_vdso_random_reseed(void);
 /* One backing-owner reference per MM, independent of its mapped PTE. */
 int kernel_time_vvar_acquire(struct physical_page_allocator *, uint64_t *);
 void kernel_time_vvar_retain(uint64_t);

@@ -6,15 +6,18 @@ LA_VDSO_LD ?= $(LA_CROSS_COMPILE)ld
 define vdso_build
 $(1)/vdso/time.o: vdso/time.c include/kernel/vdso.h vdso/build.mk
 	@mkdir -p $$(dir $$@)
-	$(2) $(3) -Iinclude -Os -fPIC -ffreestanding -fno-stack-protector -fstack-usage -fno-asynchronous-unwind-tables -fno-unwind-tables -c $$< -o $$@
+	$(2) $(3) -Iinclude -Os -fno-jump-tables -fPIC -ffreestanding -fno-stack-protector -fstack-usage -fno-asynchronous-unwind-tables -fno-unwind-tables -c $$< -o $$@
+$(1)/vdso/services.o: vdso/services.c include/kernel/vdso.h vdso/build.mk
+	@mkdir -p $$(dir $$@)
+	$(2) $(3) -Iinclude -DBOAROS_PAGE_SHIFT=$(4) -Os -fPIC -ffreestanding -fno-stack-protector -fstack-usage -fno-asynchronous-unwind-tables -fno-unwind-tables -c $$< -o $$@
 $(1)/vdso/sigreturn.o: vdso/sigreturn.S vdso/build.mk
 	@mkdir -p $$(dir $$@)
 	$(2) $(3) -fPIC -c $$< -o $$@
 $(1)/vdso/image.lds: vdso/image.lds.S include/kernel/vdso.h vdso/build.mk
 	@mkdir -p $$(dir $$@)
 	$(2) $(3) -Iinclude -DBOAROS_PAGE_SHIFT=$(4) -E -P -x assembler-with-cpp $$< -o $$@
-$(1)/vdso/linux-vdso.so.1: $(1)/vdso/time.o $(1)/vdso/sigreturn.o $(1)/vdso/image.lds
-	$(5) -shared -Bsymbolic --no-undefined --hash-style=both -s -soname linux-vdso.so.1 -z max-page-size=$(6) -T $(1)/vdso/image.lds -o $$@ $(1)/vdso/sigreturn.o $(1)/vdso/time.o
+$(1)/vdso/linux-vdso.so.1: $(1)/vdso/time.o $(1)/vdso/services.o $(1)/vdso/sigreturn.o $(1)/vdso/image.lds
+	$(5) -shared -Bsymbolic --no-undefined --hash-style=both -s -soname linux-vdso.so.1 -z max-page-size=$(6) -T $(1)/vdso/image.lds -o $$@ $(1)/vdso/sigreturn.o $(1)/vdso/time.o $(1)/vdso/services.o
 $(1)/arch/$(7)/signal_trampoline.o: arch/$(7)/signal_trampoline.S $(1)/vdso/linux-vdso.so.1 vdso/build.mk
 	@mkdir -p $$(dir $$@)
 	$(2) $(3) -DBOAROS_PAGE_SHIFT=$(4) -DBOAROS_VDSO_IMAGE=\"$(1)/vdso/linux-vdso.so.1\" -c $$< -o $$@

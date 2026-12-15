@@ -151,24 +151,26 @@ enum kernel_syscall_status syscall_handle_clock_gettime(
     int64_t sub_nanoseconds;
 
     int32_t clock = (int32_t)request->arguments[0];
-    if (!syscall_clock_id_valid((uint64_t)(int64_t)clock)) {
-        int error = kernel_task_cpu_clock(caller, clock, 0, &nanoseconds);
-        if (error) {
-            decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-            decoded->value = error;
-            return KERNEL_SYSCALL_STATUS_OK;
-        }
-    } else switch (clock) {
-    case LINUX_CLOCK_REALTIME:
-    case KERNEL_CLOCK_REALTIME_ALARM: nanoseconds = kernel_time_realtime_ns(); break;
+    switch (clock) {
+    case LINUX_CLOCK_REALTIME: nanoseconds = kernel_time_realtime_ns(); break;
     case KERNEL_CLOCK_TAI: nanoseconds = kernel_time_tai_ns(); break;
-    /* No suspend support: boottime has no suspended interval to add. */
     case LINUX_CLOCK_BOOTTIME:
-    case KERNEL_CLOCK_BOOTTIME_ALARM:
     case LINUX_CLOCK_MONOTONIC: nanoseconds = kernel_time_monotonic_ns(); break;
     case LINUX_CLOCK_MONOTONIC_RAW: nanoseconds = kernel_time_raw_ns(); break;
     case LINUX_CLOCK_REALTIME_COARSE: nanoseconds = kernel_time_coarse_realtime_ns(); break;
-    default: nanoseconds = kernel_time_coarse_monotonic_ns(); break;
+    case LINUX_CLOCK_MONOTONIC_COARSE: nanoseconds = kernel_time_coarse_monotonic_ns(); break;
+    default:
+        if (kernel_clock_is_alarm(clock) && kernel_time_has_rtc()) {
+            nanoseconds = clock == KERNEL_CLOCK_REALTIME_ALARM ?
+                kernel_time_realtime_ns() : kernel_time_monotonic_ns();
+        } else {
+            int error = kernel_task_cpu_clock(caller, clock, 0, &nanoseconds);
+            if (error) {
+                decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+                decoded->value = error;
+                return KERNEL_SYSCALL_STATUS_OK;
+            }
+        }
     }
     syscall_split_nanoseconds(nanoseconds, &seconds, &sub_nanoseconds);
     return syscall_return_time(caller,

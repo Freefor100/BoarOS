@@ -45,8 +45,13 @@ static int (*vdso_clock(void))(clockid_t,struct timespec *)
         case DT_HASH: hash=(void *)(base+dyn->d_un.d_ptr); break;
     }
     if (!hash || !syms || !names) return NULL;
+#if defined(__aarch64__)
+    const char *name = "__kernel_clock_gettime";
+#else
+    const char *name = "__vdso_clock_gettime";
+#endif
     for (unsigned i=1;i<hash[1];i++)
-        if (!strcmp(names+syms[i].st_name,"__vdso_clock_gettime"))
+        if (!strcmp(names+syms[i].st_name,name))
             return (void *)(base+syms[i].st_value);
     return NULL;
 }
@@ -167,8 +172,10 @@ int main(void)
     CHECK(mono-raw > 10000000 && mono-raw < 60000000);
     int (*get)(clockid_t,struct timespec *)=vdso_clock();
     CHECK(get);
-    for (int c = 0; c <= CLOCK_BOOTTIME; c++) {
-        if (c == 2 || c == 3) continue;
+    const int clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW,
+        CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE, CLOCK_BOOTTIME, CLOCK_TAI};
+    for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
+        int c = clocks[i];
         int64_t before = read_ns(c);
         struct timespec sample;
         CHECK(!get(c, &sample) && ns(sample) >= before && ns(sample) <= read_ns(c));

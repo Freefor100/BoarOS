@@ -30,7 +30,7 @@ VERSION
 #if defined(__aarch64__)
     LINUX_2.6.39 {
         global: __kernel_clock_gettime; __kernel_clock_getres; __kernel_gettimeofday;
-                __kernel_rt_sigreturn;
+                __kernel_rt_sigreturn; __kernel_getrandom;
 #else
 #ifdef __riscv
     LINUX_4.15 {
@@ -38,7 +38,10 @@ VERSION
     LINUX_5.10 {
 #endif
         global: __vdso_clock_gettime; __vdso_clock_getres; __vdso_gettimeofday;
-                __vdso_rt_sigreturn;
+                __vdso_rt_sigreturn; __vdso_getrandom; __vdso_getcpu;
+#ifdef __riscv
+                __vdso_riscv_hwprobe; __vdso_flush_icache;
+#endif
 #endif
         local: *;
     };

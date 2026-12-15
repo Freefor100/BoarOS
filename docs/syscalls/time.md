@@ -11,7 +11,7 @@
 - **`CLOCK_REALTIME_COARSE(5)`** / **`CLOCK_MONOTONIC_COARSE(6)`**：按内核时钟滴答（`KERNEL_TICKS_PER_SECOND`）刷新的快速低分辨率时钟。
 - **`CLOCK_BOOTTIME(7)`**：系统开机单调时间（含休眠统计基准，当前在 BoarOS 语义等同单调增量）。
 - **`CLOCK_REALTIME_ALARM(8)`** / **`CLOCK_BOOTTIME_ALARM(9)`**：带唤醒告警能力时钟（依赖底层实时时钟硬件 RTC，创建/休眠需 **`CAP_WAKE_ALARM`**）。
-- **`CLOCK_TAI(11)`**：国际原子时（实时墙钟加上内核维护的 `TAI` 闰秒偏移）。
+- **`CLOCK_TAI(11)`**：国际原子时（International Atomic Time，TAI），由实时时钟加上内核维护的秒数偏移得到。`clock_gettime` 和 `clock_getres` 可通过[虚拟动态共享对象](../modules/kernel-time.md)在用户态取得结果。
 - **动态负值 CPU 时钟**：按 Linux ABI 将目标 `PID`/`TID` 与时钟域编码入负值 `clockid_t`（低 2 位 `(id & 3) != 3`；`-1` 等非法 ID 返回 `-EINVAL`）。
 
 ---

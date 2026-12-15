@@ -31,6 +31,10 @@ void la_kernel_stack_overflow(uint64_t sp)
 }
 void la_trap_initialize(void)
 {
+    /* rdtime.d exposes CSR.TID as its second result. Publish the logical
+     * number used by affinity and getcpu, including on secondary CPUs. */
+    uint64_t tid=kernel_cpu_logical_id();
+    __asm__ volatile("csrwr %0, 0x40" : "+r"(tid) :: "memory");
     uint64_t entry=(uintptr_t)la_trap_entry;
     __asm__ volatile("csrwr %0, 0xc\ncsrwr $zero, 0x30" : "+r"(entry) :: "memory");
 }

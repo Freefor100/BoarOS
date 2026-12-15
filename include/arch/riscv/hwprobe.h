@@ -25,6 +25,7 @@ struct riscv_hwprobe_cpu_info {
 
 void riscv_hwprobe_initialize(unsigned cpu, uint32_t features, uint32_t common, uint32_t frequency);
 void riscv_hwprobe_measure_scalar(unsigned cpu, struct physical_page_allocator *, uint32_t frequency);
+int riscv_hwprobe_snapshot(uint64_t values[11]);
 int riscv_hwprobe_fault(struct riscv_trap_frame *frame);
 /* Per-hart capabilities are immutable after that hart goes online. */
 const struct riscv_hwprobe_cpu_info *riscv_hwprobe_get_cpu_info(unsigned cpu);

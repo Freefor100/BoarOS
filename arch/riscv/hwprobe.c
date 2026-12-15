@@ -177,6 +177,15 @@ static struct hwprobe_pair probe_pair(int64_t key, unsigned mask)
     return pair;
 }
 
+/* Hardware capabilities are immutable once the boot set is online. */
+int riscv_hwprobe_snapshot(uint64_t values[11])
+{
+    unsigned online = online_mask();
+    if (!online || online != (UINT32_MAX >> (32U - kernel_cpu_get_boot_count()))) return 0;
+    for (unsigned key = 0; key <= 10; ++key) values[key] = probe_pair(key, online).value;
+    return 1;
+}
+
 static int probe_copy(struct kernel_mm *mm, uint64_t address, void *value,
     size_t length, int write)
 {

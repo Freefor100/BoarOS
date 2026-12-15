@@ -240,7 +240,7 @@ struct kernel_mm_record {
     struct kernel_mm_record *lazy_next, *lazy_previous;
     unsigned membarrier_registrations;
     struct kernel_wait_queue lazy_drained;
-    uint32_t lazy_borrows, lazy_registered;
+    uint32_t lazy_borrows, lazy_registered, has_droppable;
     uint64_t lazy_seen_round, lazy_birth;
     /* Each CPU owns its slot while preemption is disabled. Zero is unseen;
      * publication generations start at one. Keep completion across MM switches
@@ -511,7 +511,7 @@ static void lazy_retire(struct kernel_mm_record *record, struct mm_lazy_page *pa
     page->next=record->lazy_retired;
     record->lazy_retired=page;
     if (!record->lazy_count--) __builtin_trap();
-    if (!record->lazy_count) {
+    if (!record->lazy_count && !record->has_droppable) {
         KERNEL_RAW_SCOPE(guard,&lazy_registry_lock);
         lazy_remove_registration_locked(record);
     }
@@ -560,6 +560,14 @@ static void lazy_register(struct kernel_mm_record *record)
     record->lazy_birth=lazy_next_birth();
     if (++lazy_registry_count==0) __builtin_trap();
 }
+static void register_droppable(struct kernel_mm_record *record)
+{
+    KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
+    if (record->has_droppable) return;
+    record->has_droppable = 1;
+    lazy_register(record);
+}
+
 static void lazy_unregister(struct kernel_mm_record *record)
 {
     for (;;) {
@@ -2216,7 +2224,8 @@ static enum kernel_mm_status mm_fork_impl(
         destination->record_page_address = record_page_address;
         destination->state = KERNEL_MM_LIVE;
         destination->cleanup_stage = KERNEL_MM_CLEANUP_NONE;
-        if (destination_record->lazy_pages) lazy_register(destination_record);
+        if (source_record->has_droppable) register_droppable(destination_record);
+        else if (destination_record->lazy_pages) lazy_register(destination_record);
         return KERNEL_MM_STATUS_OK;
     }
 
@@ -4749,6 +4758,55 @@ static enum kernel_mm_status unmap_space_range(
     return unmap_space_range_mode(record,start,end,0);
 }
 
+/* The operation writer excludes page-table edits. No allocation or per-page
+ * index is needed for volatile mappings. Bound each gate hold and restart
+ * from an address, never a borrowed VMA, after dropping the gate. */
+static int reclaim_droppable(struct kernel_mm_record *record, uint64_t *position,
+    unsigned *budget, int *found, uint64_t target, uint64_t *released, uint64_t *detached)
+{
+    struct kernel_vma vma;
+    while (*budget && *released < target) {
+        --*budget;
+        if (kernel_vma_set_lookup(record->vmas, *position, &vma) &&
+            kernel_vma_set_next(record->vmas, *position, &vma)) {
+            if (!*found) {
+                KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
+                record->has_droppable = 0;
+                if (!record->lazy_count) {
+                    KERNEL_RAW_SCOPE(registry, &lazy_registry_lock);
+                    lazy_remove_registration_locked(record);
+                }
+            }
+            return 0;
+        }
+        if (!(vma.flags & KERNEL_VMA_DROPPABLE)) {
+            *position = vma.end;
+            continue;
+        }
+        *found = 1;
+        if ((vma.flags & KERNEL_VMA_LOCKED) || vma.kind != KERNEL_VMA_KIND_ANONYMOUS) {
+            *position = vma.end;
+            continue;
+        }
+        if (*position < vma.start) *position = vma.start;
+        uint64_t leaf, physical;
+        uint32_t refs;
+        int cow;
+        if (arch_mmu_user_next_owned(&record->space, position, vma.end, &leaf)) {
+            *position = vma.end;
+            continue;
+        }
+        if (!arch_mmu_user_owned_snapshot(&record->space, leaf, &physical, &cow) &&
+            !physical_page_reference_count(record->space.allocator, physical, &refs) &&
+            refs == 1) {
+            if (unmap_space_range(record, leaf, leaf + BOAROS_PAGE_SIZE)) __builtin_trap();
+            ++*released;
+            ++*detached;
+        }
+    }
+    return 1;
+}
+
 uint64_t kernel_mm_reclaim_lazy(struct physical_page_allocator *allocator,uint64_t target,
                                uint64_t *mappings_detached)
 {
@@ -4797,7 +4855,9 @@ restart_round:
             record->lazy_borrows++;
         }
         struct mm_lazy_scan_cursor cursor={0};
-        int registered=0,busy=0;
+        int registered=0,busy=0,found_drop=0;
+        uint64_t drop_position=0;
+        uint64_t drop_layout=0;
         while (record->space.allocator==allocator) {
             KERNEL_LOCK_SCOPE(gate);
             if (!kernel_rwlock_try_write(&record->operations,&gate)) { busy=1;break; }
@@ -4818,9 +4878,10 @@ restart_round:
                 }
             }
             if (closed) {
-                unsigned examined=0;
-                while (cursor.next && examined++<LAZY_RECLAIM_BATCH &&
+                unsigned budget=LAZY_RECLAIM_BATCH;
+                while (cursor.next && budget &&
                        released<target && *mappings_detached<LAZY_RECLAIM_BATCH) {
+                    --budget;
                     struct mm_lazy_page *page=cursor.next;
                     cursor.next=page->next;
                     if (page->birth>cutoff) continue;
@@ -4837,10 +4898,19 @@ restart_round:
                         if (refs==1) released++;
                     }
                 }
+                more=cursor.next!=NULL;
+                if (!more && !*mappings_detached && record->has_droppable &&
+                    !(uint32_t)pin_state_read(&record->access_pins)) {
+                    uint64_t layout=kernel_vma_set_generation(record->vmas);
+                    if (!drop_position || layout == drop_layout) {
+                        drop_layout=layout;
+                        more=reclaim_droppable(record, &drop_position, &budget, &found_drop,
+                                               target, &released, mappings_detached);
+                    }
+                }
                 {
                     KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
                     pin_admission_open(record);
-                    more=cursor.next!=NULL;
                 }
             }
             mm_gate_release(record,&gate);
@@ -4982,13 +5052,16 @@ static enum kernel_mm_status mm_mmap_anonymous_impl(
         !normalize_user_permissions(permissions, &normalized) ||
         (flags & ~(KERNEL_MM_MAP_FIXED |
                    KERNEL_MM_MAP_FIXED_NOREPLACE |
-                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN |
+                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN | KERNEL_MM_MAP_DROPPABLE |
                    KERNEL_MM_MAP_NO_MAYWRITE | KERNEL_MM_MAP_NO_MAYEXEC)) != 0U ||
         (flags & (KERNEL_MM_MAP_FIXED |
                   KERNEL_MM_MAP_FIXED_NOREPLACE)) ==
             (KERNEL_MM_MAP_FIXED | KERNEL_MM_MAP_FIXED_NOREPLACE)) {
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     }
+    if ((flags & KERNEL_MM_MAP_DROPPABLE) &&
+        (flags & (KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_GROWSDOWN)))
+        return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if ((flags & KERNEL_MM_MAP_GROWSDOWN) && (flags & KERNEL_MM_MAP_SHARED))
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if (length == 0U) {
@@ -5076,6 +5149,8 @@ static enum kernel_mm_status mm_mmap_anonymous_impl(
         .start = start,
         .end = end,
         .flags = mapping_lock_flags(record, flags) | (ring ? KERNEL_VMA_DONTFORK | KERNEL_VMA_AIO_RING : 0U) |
+            ((flags & KERNEL_MM_MAP_DROPPABLE) ?
+                KERNEL_VMA_DROPPABLE | KERNEL_VMA_DONTDUMP | KERNEL_VMA_WIPEONFORK : 0) |
             ((flags & KERNEL_MM_MAP_GROWSDOWN) ? KERNEL_VMA_GROWSDOWN : 0),
         .backing_offset = 0U,
         .permissions = normalized,
@@ -7270,6 +7345,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
     MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
     enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
     uint32_t policy = mapping_lock_flags(operation.record, flags);
+    if (!result && (flags & KERNEL_MM_MAP_DROPPABLE)) register_droppable(operation.record);
     mm_operation_end(&operation);
     if (!result && policy == KERNEL_VMA_LOCKED)
         populate_mmap_locked(mm, *address,
@@ -7282,13 +7358,16 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
         !normalize_user_permissions(permissions, &normalized) ||
         (flags & ~(KERNEL_MM_MAP_FIXED |
                    KERNEL_MM_MAP_FIXED_NOREPLACE |
-                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN |
+                   KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_GROWSDOWN | KERNEL_MM_MAP_DROPPABLE |
                    KERNEL_MM_MAP_NO_MAYWRITE | KERNEL_MM_MAP_NO_MAYEXEC)) != 0U ||
         (flags & (KERNEL_MM_MAP_FIXED |
                   KERNEL_MM_MAP_FIXED_NOREPLACE)) ==
             (KERNEL_MM_MAP_FIXED | KERNEL_MM_MAP_FIXED_NOREPLACE)) {
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     }
+    if ((flags & KERNEL_MM_MAP_DROPPABLE) &&
+        (flags & (KERNEL_MM_MAP_LOCKED | KERNEL_MM_MAP_SHARED | KERNEL_MM_MAP_GROWSDOWN)))
+        return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if ((flags & KERNEL_MM_MAP_GROWSDOWN) && (flags & KERNEL_MM_MAP_SHARED))
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if (length == 0U) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
@@ -7314,6 +7393,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
         MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
         enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
         uint32_t policy = mapping_lock_flags(operation.record, flags);
+        if (!result && (flags & KERNEL_MM_MAP_DROPPABLE)) register_droppable(operation.record);
         mm_operation_end(&operation);
         if (!result && policy == KERNEL_VMA_LOCKED)
             populate_mmap_locked(mm, *address, *address + aligned_length, populated);
@@ -7380,6 +7460,8 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
     struct kernel_vma vma = {
         .start = start, .end = end,
         .flags = mapping_lock_flags(record, flags) |
+            ((flags & KERNEL_MM_MAP_DROPPABLE) ?
+                KERNEL_VMA_DROPPABLE | KERNEL_VMA_DONTDUMP | KERNEL_VMA_WIPEONFORK : 0) |
             ((flags & KERNEL_MM_MAP_GROWSDOWN) ? KERNEL_VMA_GROWSDOWN : 0),
         .backing_offset = 0U, .permissions = normalized,
         .maximum_permissions = KERNEL_VMA_ALL_PERMISSIONS &
@@ -7392,6 +7474,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
     kernel_lock_release(&vma_guard);
     if (vma_status != KERNEL_VMA_STATUS_OK) return status_from_vma(vma_status);
 
+    if (flags & KERNEL_MM_MAP_DROPPABLE) register_droppable(record);
     *address = start;
     mm_operation_end(&operation);
     if ((vma.flags & KERNEL_VMA_LOCK_MASK) == KERNEL_VMA_LOCKED)
@@ -10068,7 +10151,7 @@ static int thp_eligible(const struct kernel_vma *vma)
     if (vma->permissions & KERNEL_MM_GCS) return 0;
 #endif
     return vma->kind==KERNEL_VMA_KIND_ANONYMOUS && vma->role==KERNEL_VMA_ROLE_MMAP &&
-        vma->permissions && !(vma->flags&(KERNEL_VMA_GROWSDOWN | KERNEL_VMA_THP_DENY |
+        vma->permissions && !(vma->flags&(KERNEL_VMA_GROWSDOWN | KERNEL_VMA_THP_DENY | KERNEL_VMA_DROPPABLE |
                                          KERNEL_VMA_LOCKED | KERNEL_VMA_USERFAULT_MISSING));
 }
 
@@ -11451,6 +11534,8 @@ static int advise_fork(struct kernel_mm_record *record, const struct kernel_vma 
     if (vma->role == KERNEL_VMA_ROLE_VVAR ||
         (advice == KERNEL_MM_ADVICE_DOFORK && vma->role == KERNEL_VMA_ROLE_VDSO))
         return -KERNEL_EINVAL;
+    if (advice == KERNEL_MM_ADVICE_KEEPONFORK && (vma->flags & KERNEL_VMA_DROPPABLE))
+        return -KERNEL_EINVAL;
     if (advice == KERNEL_MM_ADVICE_WIPEONFORK) {
         if (vma->role == KERNEL_VMA_ROLE_VDSO) return -KERNEL_EINVAL;
         if (vma->kind == KERNEL_VMA_KIND_ELF_PRIVATE) {
@@ -11786,7 +11871,8 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
             error=advise_fork(record,&vma,address,&finish,advice);
         }
         else if (dump_policy) {
-            if (advice==KERNEL_MM_ADVICE_DODUMP && (vma.role==KERNEL_VMA_ROLE_VVAR ||
+            if (advice==KERNEL_MM_ADVICE_DODUMP && ((vma.flags & KERNEL_VMA_DROPPABLE) ||
+                vma.role==KERNEL_VMA_ROLE_VVAR ||
                 vma.role==KERNEL_VMA_ROLE_VDSO || vma.kind==KERNEL_VMA_KIND_OBJECT_SHARED))
                 return -KERNEL_EINVAL;
             struct kernel_vma_edit edit;
