@@ -2775,6 +2775,11 @@ static int apply_namespace_create(void *context)
         result = ext4_create_regular_missing(lwext4_node_file(request->qualified_parent),
             request->path, request->mode, request->uid, request->gid, file, request->initial,
             request->reuse_parent_times);
+    else if (request->qualified_parent && (request->type == KERNEL_VFS_S_IFDIR ||
+        request->type == KERNEL_VFS_S_IFIFO) &&
+        ext4_current_trans(lwext4_instance(request->qualified_parent->instance)->device.fs))
+        result = ext4_create_node_missing(lwext4_node_file(request->qualified_parent),
+            request->path, request->mode | request->type, request->uid, request->gid, file);
     else if (request->path)
         result = ext4_create_child_acl(request->mount, request->parent, request->path,
             request->mode | request->type, request->device, request->target, file,
@@ -2851,7 +2856,13 @@ static int namespace_create_execute(struct lwext4_mount_adapter *adapter,struct 
             }
         }
     }
-    if (!request->qualified_parent && kernel_vfs_node_release(&parent)) __builtin_trap();
+    /* mkdir and FIFO creation hold the parent namespace writer from the
+     * negative lookup through acceptance. Keep the ACL lookup's parent pin
+     * for the same transaction, including the unjournaled fallback. */
+    bool keep_parent=!request->qualified_parent && !request->handle &&
+        (request->type==KERNEL_VFS_S_IFDIR || request->type==KERNEL_VFS_S_IFIFO);
+    if (keep_parent) request->qualified_parent=parent;
+    else if (!request->qualified_parent && kernel_vfs_node_release(&parent)) __builtin_trap();
     request->mode=mode;
     if (def) kernel_heap_release(adapter->instance.heap,def);
     if (access) kernel_heap_release(adapter->instance.heap,access);
@@ -2866,6 +2877,10 @@ static int namespace_create_execute(struct lwext4_mount_adapter *adapter,struct 
             request->reuse_parent_times=false;
             result=ext4_metadata_execute(adapter->mount_point,apply_namespace_create,request);
         }
+    }
+    if (keep_parent) {
+        request->qualified_parent=NULL;
+        if (kernel_vfs_node_release(&parent)) __builtin_trap();
     }
     if (request->access_acl) kernel_heap_release(adapter->instance.heap,request->access_acl);
     if (request->default_acl) kernel_heap_release(adapter->instance.heap,request->default_acl);
@@ -3489,7 +3504,8 @@ static int ext4_backend_mkdir(struct kernel_vfs_mount *mount,
         return -KERNEL_EROFS;
     }
 
-    struct namespace_create request={.mount=adapter->mount_point,.parent=parent_inode,.path=path,.mode=mode&07777U,.type=KERNEL_VFS_S_IFDIR,.umask=umask};
+    struct namespace_create request={.mount=adapter->mount_point,.parent=parent_inode,
+        .path=path,.mode=mode&07777U,.type=KERNEL_VFS_S_IFDIR,.umask=umask};
     result=namespace_create_execute(adapter,&request);
     if (result != EOK) return lwext4_error(result);
     return 0;

@@ -713,27 +713,37 @@ void kernel_pipe_read_finish(struct kernel_pipe_read_borrow *borrow,size_t consu
         pipe_drop_grant_locked(&borrow->guard,&guard);
     }
     while (left) {
-        void *page=NULL;unsigned order=0;int reusable=0;
+        /* A borrowed run can contain pages of different orders. Only plain
+         * base pages can share a release batch. Keep the existing spare path
+         * for pipe-owned storage and drop all physical refs outside the ring. */
+        uint64_t pages[8];
+        unsigned nr=0,order=0;
+        int reusable=0,merging=0;
+        void *page=NULL;
         {
             PIPE_META(guard,pipe);
-            if (BOAROS_LOCK_DEBUG && (pipe->read_slot!=pipe->head || !pipe->slots))
-                __builtin_trap();
-            /* A tail append may have started before this multi-buffer reader
-             * advanced to it. Its published prefix is stable, but do not
-             * retire that slot until the writer ends its reservation. */
-            if (pipe->merge_slot==pipe->head) {
-                kernel_raw_scope_release(&guard);
-                KERNEL_LOCK_SCOPE(writer);kernel_mutex_lock(&pipe->write_lock,&writer);
-                continue;
-            }
-            size_t n=left<pipe->buffers[pipe->head].length?left:pipe->buffers[pipe->head].length;
-            if (n==pipe->buffers[pipe->head].length && pipe->slots==pipe->ring_size) wake_writers=1;
-            page=pipe_consume(pipe,n,&order,&reusable);
-            left-=n;
-            pipe->read_slot=left?pipe->head:KERNEL_PIPE_NO_SLOT;
-            if (!left) pipe_drop_grant_locked(&borrow->guard,&guard);
+            do {
+                if (BOAROS_LOCK_DEBUG && (pipe->read_slot!=pipe->head || !pipe->slots))
+                    __builtin_trap();
+                if (pipe->merge_slot==pipe->head) {merging=1;break;}
+                size_t n=pipe->buffers[pipe->head].length;
+                if (left<n) n=left;
+                else if (pipe->slots==pipe->ring_size) wake_writers=1;
+                page=pipe_consume(pipe,n,&order,&reusable);
+                left-=n;
+                pipe->read_slot=left?pipe->head:KERNEL_PIPE_NO_SLOT;
+                if (!left) pipe_drop_grant_locked(&borrow->guard,&guard);
+                if (!page || order || reusable || (!left && !nr)) break;
+                pages[nr++]=pipe_page_head(pipe,page,0);
+                page=NULL;
+            } while (left && nr<sizeof(pages)/sizeof(*pages));
         }
+        if (nr) physical_page_release_batch(pipe->allocator,pages,nr);
         pipe_put_consumed_page(pipe,page,order,reusable);
+        if (merging) {
+            KERNEL_LOCK_SCOPE(writer);
+            kernel_mutex_lock(&pipe->write_lock,&writer);
+        }
     }
     kernel_lock_scope_release(&borrow->guard);*borrow=(struct kernel_pipe_read_borrow){0};
     if (wake_writers) pipe_notify(pipe,0,1);
@@ -780,17 +790,36 @@ int kernel_pipe_write_begin(struct kernel_pipe *pipe,int nonblocking,struct kern
 {
     if (borrow->guard.lock) __builtin_trap();
     for (;;) {
-        int error=pipe_wait_ready(pipe,1,nonblocking);
-        if (error) return error;
-        kernel_mutex_lock(&pipe->write_lock,&borrow->guard);
-        { PIPE_META(guard,pipe);
-          error=!pipe->readers?-KERNEL_EPIPE:0;
-          if (!error && pipe->slots<pipe->ring_size) {
-              borrow->pipe=pipe;borrow->slots=pipe->ring_size-pipe->slots;return 0;
-          }
+        /* Check and reserve capacity while holding the mutex metadata
+         * only once. Never park for space with the writer grant held. */
+        struct kernel_raw_guard metadata={0};
+#if BOAROS_COST_DIAGNOSTICS
+        int ready=pipe_wait_ready(pipe,1,nonblocking);
+        if (ready) return ready;
+#else
+        kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
+        if (!pipe->readers || pipe->slots==pipe->ring_size) {
+            int broken=!pipe->readers;
+            kernel_raw_lock_release(&metadata);
+            if (broken) return -KERNEL_EPIPE;
+            if (nonblocking) return -KERNEL_EAGAIN;
+            int error=pipe_wait_ready(pipe,1,0);
+            if (error) return error;
+            continue;
         }
-        kernel_lock_release(&borrow->guard);
-        if (error) return error;
+#endif
+        pipe_lock_ring(pipe,&pipe->write_lock,&borrow->guard,&metadata);
+        int broken=!pipe->readers;
+        if (!broken && pipe->slots<pipe->ring_size) {
+            borrow->pipe=pipe;
+            borrow->slots=pipe->ring_size-pipe->slots;
+            kernel_raw_lock_release(&metadata);
+            return 0;
+        }
+        pipe_drop_grant_locked(&borrow->guard,&metadata);
+        kernel_raw_lock_release(&metadata);
+        kernel_lock_scope_release(&borrow->guard);
+        if (broken) return -KERNEL_EPIPE;
     }
 }
 static int pipe_push_order(struct kernel_pipe_write_borrow *borrow,void *page,size_t offset,size_t length,unsigned order)
@@ -806,6 +835,34 @@ static int pipe_push_order(struct kernel_pipe_write_borrow *borrow,void *page,si
         pipe->tail=next_slot(pipe,pipe->tail);pipe->slots++;
         __atomic_store_n(&pipe->bytes,pipe->bytes+length,__ATOMIC_RELAXED);
         borrow->slots--;borrow->changed=1;
+    }
+    pipe_notify(pipe,1,0);
+    return 0;
+}
+int kernel_pipe_push_pages(struct kernel_pipe_write_borrow *borrow,void *const *pages,
+    size_t offset,size_t length)
+{
+    struct kernel_pipe *pipe=borrow->pipe;
+    size_t bytes=length;
+    unsigned count=(offset+length+BOAROS_PAGE_MASK)>>BOAROS_PAGE_SHIFT;
+    if (!length || offset>BOAROS_PAGE_MASK || count>borrow->slots || !borrow->guard.lock)
+        __builtin_trap();
+    {
+        PIPE_META(guard,pipe);
+        if (!pipe->readers) return -KERNEL_EPIPE;
+        for (unsigned i=0;i<count;i++) {
+            size_t n=BOAROS_PAGE_SIZE-offset;
+            if (n>length) n=length;
+            if (BOAROS_LOCK_DEBUG && (pipe->buffers[pipe->tail].page || !pages[i])) __builtin_trap();
+            pipe->buffers[pipe->tail]=(struct kernel_pipe_buffer){
+                .page=pages[i],.offset=(uint16_t)offset,.length=(uint16_t)n};
+            pipe->tail=next_slot(pipe,pipe->tail);
+            length-=n;offset=0;
+        }
+        pipe->slots+=count;
+        __atomic_store_n(&pipe->bytes,pipe->bytes+bytes,__ATOMIC_RELAXED);
+        borrow->slots-=count;
+        borrow->changed=1;
     }
     pipe_notify(pipe,1,0);
     return 0;

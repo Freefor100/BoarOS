@@ -17,7 +17,7 @@
 #define RET_TRACE UINT32_C(0x7ff00000)
 #define RET_ALLOW UINT32_C(0x7fff0000)
 #define ACTION UINT32_C(0xffff0000)
-#define PATH_MAX 32768U
+#define SECCOMP_MAX_INSNS_PER_PATH 32768U
 
 struct kernel_seccomp_filter {
     struct kernel_seccomp_filter *previous;
@@ -187,7 +187,7 @@ int64_t kernel_seccomp_attach_locked(struct kernel_task *task,
     }
     uint32_t path=filter->count;
     if(task->seccomp_filter)path+=task->seccomp_filter->path_count+4;
-    if(path>PATH_MAX)return -KERNEL_ENOMEM;
+    if(path>SECCOMP_MAX_INSNS_PER_PATH)return -KERNEL_ENOMEM;
     if (flags&SECCOMP_NEW_LISTENER)
         for (const struct kernel_seccomp_filter *old=task->seccomp_filter;old;old=old->previous)
             if (seccomp_listener_active(old->listener)) return -KERNEL_EBUSY;

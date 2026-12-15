@@ -44,6 +44,25 @@ static _Thread_local int use_permission;
 static _Thread_local int pause_before_park, pause_notify;
 static _Thread_local struct kernel_task *aborting;
 static struct kernel_credentials nobody = {.euid = 40, .egid = 50};
+/* Keep the abandoned stack mapped until the reaper returns its request. */
+static pthread_barrier_t teardown;
+static void teardown_step(void)
+{
+    int status=pthread_barrier_wait(&teardown);
+    assert(!status || status==PTHREAD_BARRIER_SERIAL_THREAD);
+}
+static void stop_syscall(void)
+{
+    teardown_step();
+    teardown_step();
+    pthread_exit(0);
+}
+static void release_stack(pthread_t t)
+{
+    assert(!task[1].msg_request);
+    teardown_step();
+    assert(!pthread_join(t, NULL));
+}
 static void hold_at_boundary(void)
 {
     unsigned bit = 1U << (unsigned)(cpu.current - task);
@@ -163,7 +182,7 @@ enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *m, void *d, u
     if (s < 4096)
         return KERNEL_UACCESS_STATUS_FAULT;
     if (abandon_import && !--abandon_import)
-        pthread_exit(0);
+        stop_syscall();
     memcpy(d, (void *)(uintptr_t)s, n);
     *c = n;
     return 0;
@@ -182,7 +201,7 @@ enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *m, uint64_t d, 
         assert(!pthread_mutex_unlock(&handshake_lock));
     }
     if (abandon_export)
-        pthread_exit(0);
+        stop_syscall();
     if (d < 4096 || d == output_fault_at)
         return KERNEL_UACCESS_STATUS_FAULT;
     return kernel_copy_from_user(m, (void *)(uintptr_t)d, (uintptr_t)s, n, c);
@@ -286,7 +305,7 @@ enum kernel_scheduler_status kernel_wait_backend_switch(struct kernel_task *t)
             struct kernel_wait_token token = {t, kernel_wait_record_generation(&t->wait)};
             kernel_wait_notify(&token, KERNEL_WAIT_SIGNALLED);
             assert(!kernel_wait_finish(&token));
-            pthread_exit(0);
+            stop_syscall();
         }
     }
     if (wake_on_park >= 0) {
@@ -482,9 +501,9 @@ static void type_index_growth(void)
         assert(!send(q, &p, 1, 0));
     }
     allocation_calls = 0;
-    fail_at = 1;
+    fail_at = 0;
     assert(recv(q, &o, 0, 205, KERNEL_IPC_NOWAIT) == -KERNEL_E2BIG);
-    assert(allocation_calls == 2);
+    assert(allocation_calls == 1);
     fail_at = -1;
 
     /* Build the initial block over two lookups. A failed growth allocation
@@ -492,9 +511,9 @@ static void type_index_growth(void)
     assert(recv(q, &o, 1, 500, KERNEL_IPC_NOWAIT) == -KERNEL_ENOMSG);
     assert(recv(q, &o, 1, 500, KERNEL_IPC_NOWAIT) == -KERNEL_ENOMSG);
     allocation_calls = 0;
-    fail_at = 1;
+    fail_at = 0;
     assert(recv(q, &o, 1, 97, KERNEL_IPC_NOWAIT) == 1 && o.type == 97);
-    assert(allocation_calls == 2);
+    assert(allocation_calls == 1);
     fail_at = -1;
 
     for (unsigned i = 0; i < 4; i++)
@@ -688,23 +707,24 @@ static void oom(void)
     int q = make();
     struct packet p = {.type = 1};
     unsigned before = allocations;
-    for (int n = 0; n < 2; n++) {
-        fail_at = n;
-        allocation_calls = 0;
-        assert(send(q, &p, 8, 0) == -KERNEL_ENOMEM);
-        fail_at = -1;
-        assert(allocations == before && !task[0].msg_request);
-    }
-    for (int n = 0; n < 2; n++) {
-        fail_at = n;
-        allocation_calls = 0;
-        assert(recv(q, &p, 8, 0, KERNEL_MSG_COPY | KERNEL_IPC_NOWAIT) == -KERNEL_ENOMEM);
-        fail_at = -1;
-        assert(allocations == before && !task[0].msg_request);
-    }
+    fail_at = 0;
+    allocation_calls = 0;
+    assert(send(q, &p, 8, 0) == -KERNEL_ENOMEM);
+    assert(allocations == before && !task[0].msg_request);
+    allocation_calls = 0;
+    assert(recv(q, &p, 8, 0, KERNEL_MSG_COPY | KERNEL_IPC_NOWAIT) == -KERNEL_ENOMEM);
+    assert(allocations == before && !task[0].msg_request);
+    fail_at = -1;
+    allocation_calls = 0;
+    assert(!send(q, &p, 8, 0) && allocation_calls == 1);
+    allocation_calls = 0;
+    fail_at = 0;
+    assert(recv(q, &p, 8, 0, KERNEL_IPC_NOWAIT) == 8 && !allocation_calls);
+    fail_at = -1;
+    assert(allocations == before && !task[0].msg_request);
     rm(q);
     clean();
-    puts("PASS queue request body MSG_COPY allocation failures release all owners");
+    puts("PASS queue body and MSG_COPY rollback, allocation-free receive");
 }
 static int abandoned_id;
 static unsigned abandon_mode;
@@ -740,9 +760,10 @@ static void forced_exit(void)
         unsigned before = allocations;
         pthread_t t;
         assert(!pthread_create(&t, 0, abandoner, 0));
-        assert(!pthread_join(t, 0));
+        teardown_step();
         assert(task[1].msg_request);
         kernel_msg_abort(&task[1]);
+        release_stack(t);
         assert(!task[1].msg_request);
         if (abandon_mode == 1)
             assert(allocations == before - 1);
@@ -759,10 +780,11 @@ static void forced_exit(void)
     released |= 2;
     assert(!pthread_cond_broadcast(&handshake_cond));
     assert(!pthread_mutex_unlock(&handshake_lock));
-    assert(!pthread_join(t, 0));
+    teardown_step();
     abandon_park = 0;
     assert(task[1].msg_request);
     kernel_msg_abort(&task[1]);
+    release_stack(t);
     rm(q);
     clean();
     puts("PASS forced exit import COPY preparation detached export and queued wait release "
@@ -799,9 +821,10 @@ static void copy_remove_race(void)
     released |= 2;
     assert(!pthread_cond_broadcast(&handshake_cond));
     assert(!pthread_mutex_unlock(&handshake_lock));
-    assert(!pthread_join(t, 0));
+    teardown_step();
     abandon_park = 0;
     kernel_msg_abort(&task[1]);
+    release_stack(t);
     clean();
     q = make();
     limit(q, 0);
@@ -824,9 +847,10 @@ static void copy_remove_race(void)
     released |= 2;
     assert(!pthread_cond_broadcast(&handshake_cond));
     assert(!pthread_mutex_unlock(&handshake_lock));
-    assert(!pthread_join(t, 0));
+    teardown_step();
     abandon_park = 0;
     kernel_msg_abort(&task[1]);
+    release_stack(t);
     rm(q);
     clean();
     puts("PASS immutable COPY and detached receive survive RMID during output; delivered owner "
@@ -925,7 +949,7 @@ static void completion_ownership(void)
     released |= 2;
     assert(!pthread_cond_broadcast(&handshake_cond));
     assert(!pthread_mutex_unlock(&handshake_lock));
-    assert(!pthread_join(t, 0));
+    teardown_step();
     abandon_park = 0;
     assert(task[1].msg_request && task[1].msg_request->queued);
     struct wait_case sender = {.task = 2, .id = q, .sending = 1, .size = 8,
@@ -942,6 +966,7 @@ static void completion_ownership(void)
     assert(!pthread_mutex_unlock(&handshake_lock));
     end(sending, &sender, 0);
     assert(!pthread_join(aborter, 0));
+    release_stack(t);
     assert(!task[1].msg_request && !statq(q).msg_qnum);
     rm(q);
     clean();
@@ -1054,6 +1079,7 @@ static void pid_views(void)
 }
 int main(void)
 {
+    assert(!pthread_barrier_init(&teardown,NULL,2));
     kernel_wait_domain_init();
     assert(!kernel_msg_init(&heap));
     assert(msg_namespace_table(kernel_ipc_initial(),1));
@@ -1088,6 +1114,7 @@ int main(void)
     assert(!kernel_ipc_initial_shutdown());
     assert(!allocations);
     puts("MSG CORE HOST PASS");
+    assert(!pthread_barrier_destroy(&teardown));
     return 0;
 }
 

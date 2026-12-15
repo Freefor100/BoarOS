@@ -139,6 +139,8 @@ void kernel_pipe_read_fragment(struct kernel_pipe_read_borrow *,size_t offset,co
 struct kernel_pipe_write_borrow { struct kernel_pipe *pipe; struct kernel_lock_guard guard; uint32_t slots; unsigned changed; };
 int kernel_pipe_write_begin(struct kernel_pipe *,int nonblocking,struct kernel_pipe_write_borrow *);
 int kernel_pipe_push_page(struct kernel_pipe_write_borrow *,void *page,size_t offset,size_t length);
+/* Publish one bounded cache run. Success transfers all page references. */
+int kernel_pipe_push_pages(struct kernel_pipe_write_borrow *,void *const *,size_t offset,size_t length);
 void kernel_pipe_write_finish(struct kernel_pipe_write_borrow *);
 int64_t kernel_pipe_link(struct kernel_pipe *,struct kernel_pipe *,size_t count,
     int nonblocking,int consume,unsigned *broken);

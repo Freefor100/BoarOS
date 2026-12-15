@@ -70,12 +70,12 @@ enum kernel_elf64_status kernel_elf64_open(
     const struct kernel_read_source *source,
     struct kernel_elf64_image *image);
 
-/* Parses and validates program headers into caller-owned storage once. */
-enum kernel_elf64_status kernel_elf64_open_cached(
-    const struct kernel_read_source *source,
-    struct kernel_elf64_image *image,
-    struct kernel_elf64_program_header *program_headers,
-    uint16_t program_header_capacity);
+/* Staged open for an executable source. Header parsing checks table bounds
+ * before allocation. The image is usable only after load validation. */
+enum kernel_elf64_status kernel_elf64_read_header(
+    const struct kernel_read_source *, struct kernel_elf64_image *);
+enum kernel_elf64_status kernel_elf64_load_headers(
+    const struct kernel_elf64_image *, struct kernel_elf64_program_header *);
 
 enum kernel_elf64_status kernel_elf64_read_program_header(
     const struct kernel_elf64_image *image,

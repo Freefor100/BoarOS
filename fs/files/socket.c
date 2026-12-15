@@ -86,7 +86,8 @@ enum kernel_files_status kernel_files_socket_create(
     struct kernel_files *files, int family, int type, int protocol, uint32_t flags,
     int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    /* Unpublished endpoints have no shared protocol state. The protocol
+     * scope selects its execution CPU when installing the control block. */
     struct kernel_socket *socket = 0;
     uint32_t fd;
     int find_result = 0;

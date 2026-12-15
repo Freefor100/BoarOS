@@ -59,7 +59,9 @@ static int transaction_resources_empty(
 static void release_allocation(struct kernel_exec_transaction *transaction,
                               void **pointer)
 {
-    kernel_heap_release(transaction->heap, *pointer);
+    if (*pointer != transaction->inline_args && *pointer != transaction->inline_env &&
+        *pointer != transaction->inline_bytes)
+        kernel_heap_release(transaction->heap, *pointer);
     *pointer = 0;
 }
 
@@ -173,12 +175,20 @@ static enum exec_capture_status grow_allocation(
     void **new_pointer,
     int64_t *linux_result)
 {
-    enum kernel_heap_status status = kernel_heap_resize(
-        transaction->heap,
-        old_pointer,
-        size,
-        new_pointer);
-
+    size_t embedded = old_pointer==transaction->inline_args ? sizeof(transaction->inline_args) :
+        old_pointer==transaction->inline_env ? sizeof(transaction->inline_env) :
+        old_pointer==transaction->inline_bytes ? sizeof(transaction->inline_bytes) : 0;
+    enum kernel_heap_status status;
+    if (embedded) {
+        void *allocated=NULL;
+        status = kernel_heap_allocate(transaction->heap, size, &allocated);
+        if (!status) {
+            memcpy(allocated, old_pointer, embedded);
+            *new_pointer=allocated;
+        }
+    } else {
+        status = kernel_heap_resize(transaction->heap, old_pointer, size, new_pointer);
+    }
     if (status == KERNEL_HEAP_STATUS_OK) {
         return EXEC_CAPTURE_OK;
     }
@@ -795,6 +805,10 @@ enum kernel_exec_status kernel_execveat_prepare(
     image_request.stack_limit_valid = 1U;
     size_t argument_limit = kernel_exec_argument_limit(stack_limit.current);
     transaction->vector_limit = argument_limit / sizeof(uint64_t);
+    transaction->arguments=transaction->inline_args;
+    transaction->argument_capacity=sizeof(transaction->inline_args)/sizeof(*transaction->arguments);
+    transaction->environment=transaction->inline_env;
+    transaction->environment_capacity=sizeof(transaction->inline_env)/sizeof(*transaction->environment);
     capture_status = capture_vector(transaction,
                                     mm,
                                     user_argv,
@@ -830,6 +844,10 @@ enum kernel_exec_status kernel_execveat_prepare(
         return finish_prepare_failure(task, transaction, -KERNEL_E2BIG, linux_result);
     image_request.string_limit = argument_limit - pointer_bytes;
     transaction->string_limit = image_request.string_limit - filename_length - 1U;
+    transaction->string_bytes=transaction->inline_bytes;
+    transaction->string_capacity=sizeof(transaction->inline_bytes);
+    if (transaction->string_capacity>transaction->string_limit)
+        transaction->string_capacity=transaction->string_limit;
     capture_status = capture_strings(transaction, mm, transaction->environment,
                                      transaction->environment_count, linux_result);
     if (capture_status == EXEC_CAPTURE_OK)

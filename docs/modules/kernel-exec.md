@@ -51,6 +51,8 @@ flowchart TD
 
 ### 2.2 参数与环境变量容量预算
 
+调用 `execve(path, argv, envp)` 时，内核先把程序路径、参数和环境变量保存到临时对象，等新程序可以运行后再替换旧地址空间。这个对象自带四个参数位置、两个环境变量位置和 64 字节的字符串缓冲，短命令可以直接放进去。任何一部分放不下时，内核只为该部分申请更大的空间。程序能传入多少参数由下面的栈预算决定。
+
 为了避免超长参数耗尽新进程的用户栈空间，BoarOS 遵循 Linux 的动态参数预算公式（`kernel_exec_argument_limit()`）：
 
 $$\text{budget} = \max\left(128\ \text{KiB},\ \min\left(\frac{\text{RLIMIT\_STACK}_{\text{soft}}}{4},\ 6\ \text{MiB}\right)\right)$$
@@ -77,11 +79,11 @@ $$\text{budget} = \max\left(128\ \text{KiB},\ \min\left(\frac{\text{RLIMIT\_STAC
 
 ## 四、新映像布局与不可返回提交
 
-### 4.1 统一双架构 ELF 装载
+### 4.1 程序头与装入段
 
-`kernel_exec_image_prepare()` 通过构建期绑定的页表分配器调用 `kernel_elf_image_build()`，在 RV64（Sv39，4 KiB 页）与 LA64（16 KiB 页）上统一支持非位置无关可执行文件（`ET_EXEC`，含或不含 `PT_INTERP`）与位置无关可执行文件（Position-Independent Executable，PIE，`ET_DYN`，含或不含 `PT_INTERP`）：
+内核先检查可执行与可链接格式（Executable and Linkable Format，ELF）的文件头。程序头表描述了哪些文件内容应当映射到哪些虚拟地址。内核检查表项数量、文件偏移和表的末尾位置，按实际表项数量分配空间，一次读入整张表，再逐项验证可装入段。通过验证的表供建立映射和后续缺页处理共用。装入器支持固定地址的可执行文件（`ET_EXEC`）和位置无关的可执行文件（`ET_DYN`）。如果程序头中存在 `PT_INTERP`，内核还会按其中记录的路径打开并检查解释器。
 
-- **按需映射与防检查-使用竞态（TOCTOU）**：程序头表在创建只读 `kernel_elf64_source` 时只解析一次，避免运行中文件内容变化导致不一致。`PT_LOAD` 段不立即拷贝整个文件，而是登记为 `ELF_PRIVATE` VMA，完整文件页复用页缓存与写时复制（Copy-on-Write，COW），文件末尾与未初始化数据段（BSS）按需分配零页。新建可执行页在架构层完成地址转换缓存刷新与指令缓存同步（RV64 执行 `SFENCE.VMA` / `FENCE.I`，LA64 执行 `INVTLB` / `IBAR`）。
+- **按需映射**。`PT_LOAD` 段不立即拷贝整个文件，而是登记为 `ELF_PRIVATE` VMA，完整文件页复用页缓存与写时复制（Copy-on-Write，COW），文件末尾与未初始化数据段（BSS）按需分配零页。新建可执行页在架构层完成地址转换缓存刷新与指令缓存同步（RV64 执行 `SFENCE.VMA` / `FENCE.I`，LA64 执行 `INVTLB` / `IBAR`）。
 - **地址空间随机化与初始栈**：内核为 PIE 基址、解释器基址、`mmap` 基址、用户栈、堆顶（`brk`）与虚拟动态共享对象（Virtual Dynamic Shared Object，vDSO）注入独立随机偏移，在初始 16 字节对齐栈上填入 `argc`、`argv`、`envp` 以及完整的 `AT_PHDR`、`AT_BASE`、`AT_ENTRY`、`AT_HWCAP`、`AT_RANDOM`、`AT_EXECFN`、`AT_SYSINFO_EHDR`、`AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` 与 `AT_SECURE`。
 
 ### 4.2 不可返回提交边界

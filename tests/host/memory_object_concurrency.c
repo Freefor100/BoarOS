@@ -186,15 +186,15 @@ static void preparations(int accepted)
 }
 static void sequential(void)
 {
-    for (unsigned phase=1;phase<=2;phase++) {
-        fail_heap=phase;
-        uint64_t before=physical_page_available(&pages);
-        assert(kernel_memory_object_create(&heap,&pages,&objects[0]) == KERNEL_MEMORY_OBJECT_NO_MEMORY);
-        assert(!objects[0] && physical_page_available(&pages)==before);
-    }
+    fail_heap=1;
+    uint64_t free_pages=physical_page_available(&pages);
+    assert(kernel_memory_object_create(&heap,&pages,&objects[0]) == KERNEL_MEMORY_OBJECT_NO_MEMORY);
+    assert(!objects[0] && physical_page_available(&pages)==free_pages);
+    uint64_t initial=allocations;
     assert(!kernel_memory_object_create(&heap,&pages,&objects[0]));
+    assert(allocations==initial+1);
     for (unsigned i=0;i<80;i++) {
-        if (i==32) {
+        if (i==16 || i==32) {
             uint64_t p=UINT64_MAX, before=physical_page_available(&pages); int made=9;
             fail_heap=1;
             assert(kernel_memory_object_get_page(objects[0],i,&p,&made)==KERNEL_MEMORY_OBJECT_NO_MEMORY);

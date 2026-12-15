@@ -602,7 +602,7 @@ struct parallel_actor {
     struct ext4_operation *operation;
     struct kernel_rwlock *resource;
     uint64_t lba;
-    uint32_t offset,mode;
+    uint32_t offset,mode,staged_inode;
     unsigned actor,entered,resume,done,abort;
     int error;
 };
@@ -648,6 +648,43 @@ int __wrap_jbd_journal_checkpoint(struct jbd_journal *journal)
     }
     return __real_jbd_journal_checkpoint(journal);
 }
+static int pause_modified_inode(struct parallel_actor *actor,struct jbd_trans *trans,
+    uint64_t lba,uint32_t offset)
+{
+    struct ext4_fs *fs=trans->operation.fs;
+    assert(ext4_current_operation(fs)==&trans->operation);
+    actor->operation=&trans->operation;actor->lba=lba;actor->offset=offset;
+    actor->resource=kernel_io_context_current()->locks->lock;
+    assert(actor->resource->rank==(actor->existing?31U:35U));
+    __atomic_store_n(&actor->entered,1,__ATOMIC_RELEASE);
+    while(!__atomic_load_n(&actor->resume,__ATOMIC_ACQUIRE))sched_yield();
+    return actor->abort?ECANCELED:0;
+}
+/* A grouped attribute edit can stage one inode without dirtying a whole
+ * private block. Interrupt it after mutation, before journal acceptance. */
+bool __real_jbd_prepare_inode_edit(struct jbd_trans *,const struct ext4_inode_ref *,struct jbd_inode_edit *);
+bool __wrap_jbd_prepare_inode_edit(struct jbd_trans *trans,const struct ext4_inode_ref *ref,
+    struct jbd_inode_edit *edit)
+{
+    bool ready=__real_jbd_prepare_inode_edit(trans,ref,edit);
+    struct parallel_actor *actor=parallel_current;
+    if (ready && actor && actor->existing) {
+        actor->staged_inode=ref->index;
+        actor->lba=edit->lba;
+        actor->offset=edit->offset;
+    }
+    return ready;
+}
+int __real_ext4_fs_put_inode_ref(struct ext4_inode_ref *);
+int __wrap_ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
+{
+    struct parallel_actor *actor=parallel_current;
+    if (!actor || actor->entered || !actor->staged_inode || ref->index!=actor->staged_inode)
+        return __real_ext4_fs_put_inode_ref(ref);
+    struct jbd_trans *trans=ext4_current_trans(ref->fs);
+    int result=__real_ext4_fs_put_inode_ref(ref);
+    return result ? result : pause_modified_inode(actor,trans,actor->lba,actor->offset);
+}
 int __real_jbd_trans_set_block_dirty_range(struct jbd_trans *,struct ext4_block *,uint32_t,uint32_t);
 int __wrap_jbd_trans_set_block_dirty_range(struct jbd_trans *trans,struct ext4_block *block,
     uint32_t offset,uint32_t length)
@@ -658,13 +695,7 @@ int __wrap_jbd_trans_set_block_dirty_range(struct jbd_trans *trans,struct ext4_b
     if (result || !actor || actor->entered || length!=ext4_get16(&fs->sb,inode_size) ||
         (ext4_inode_get_mode(&fs->sb,(struct ext4_inode *)(block->data+offset)) &
          KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG) return result;
-    assert(ext4_current_operation(fs)==&trans->operation);
-    actor->operation=&trans->operation;actor->lba=block->lb_id;actor->offset=offset;
-    actor->resource=kernel_io_context_current()->locks->lock;
-    assert(actor->resource->rank==(actor->existing?31U:35U));
-    __atomic_store_n(&actor->entered,1,__ATOMIC_RELEASE);
-    while(!__atomic_load_n(&actor->resume,__ATOMIC_ACQUIRE))sched_yield();
-    return actor->abort?ECANCELED:result;
+    return pause_modified_inode(actor,trans,block->lb_id,offset);
 }
 static void *parallel_modify(void *argument)
 {

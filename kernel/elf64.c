@@ -78,24 +78,14 @@ static enum kernel_elf64_status validate_load_segment(
     return KERNEL_ELF64_STATUS_OK;
 }
 
-static enum kernel_elf64_status kernel_elf64_open_internal(
-    const struct kernel_read_source *source,
-    struct kernel_elf64_image *image,
-    struct kernel_elf64_program_header *cached_headers,
-    uint16_t cached_capacity)
+enum kernel_elf64_status kernel_elf64_read_header(
+    const struct kernel_read_source *source, struct kernel_elf64_image *image)
 {
     unsigned char data[ELF64_HEADER_SIZE];
     struct kernel_elf64_image decoded;
-    struct kernel_elf64_program_header program_header;
     uint64_t program_header_bytes;
-    uint64_t program_header_offset;
-    uint16_t index;
-    enum kernel_elf64_status status;
 
     if (source == 0 || source->read_at == 0 || image == 0) {
-        return KERNEL_ELF64_STATUS_INVALID_ARGUMENT;
-    }
-    if ((cached_headers == 0) != (cached_capacity == 0U)) {
         return KERNEL_ELF64_STATUS_INVALID_ARGUMENT;
     }
     if (source->size < ELF64_HEADER_SIZE) {
@@ -134,10 +124,6 @@ static enum kernel_elf64_status kernel_elf64_open_internal(
         KERNEL_ELF64_MAX_PROGRAM_HEADERS) {
         return KERNEL_ELF64_STATUS_UNSUPPORTED;
     }
-    if (cached_headers != 0 &&
-        cached_capacity < decoded.header.program_header_count) {
-        return KERNEL_ELF64_STATUS_INVALID_ARGUMENT;
-    }
     if (decoded.header.program_header_offset < ELF64_HEADER_SIZE) {
         return KERNEL_ELF64_STATUS_MALFORMED;
     }
@@ -151,33 +137,29 @@ static enum kernel_elf64_status kernel_elf64_open_internal(
     }
 
     decoded.source = *source;
-
-    for (index = 0U;
-         index < decoded.header.program_header_count;
-         index++) {
-        program_header_offset =
-            decoded.header.program_header_offset +
-            (uint64_t)index * ELF64_PROGRAM_HEADER_SIZE;
-        if (kernel_read_source_read_exact(source,
-                                          program_header_offset,
-                                          data,
-                                          ELF64_PROGRAM_HEADER_SIZE) != 0) {
-            return KERNEL_ELF64_STATUS_IO;
-        }
-        decode_program_header(data, &program_header);
-        if (cached_headers != 0) {
-            cached_headers[index] = program_header;
-        }
-        if (program_header.type != KERNEL_ELF64_PROGRAM_LOAD) {
-            continue;
-        }
-        status = validate_load_segment(&program_header, source->size);
-        if (status != KERNEL_ELF64_STATUS_OK) {
-            return status;
-        }
-    }
-
     *image = decoded;
+    return KERNEL_ELF64_STATUS_OK;
+}
+
+enum kernel_elf64_status kernel_elf64_load_headers(
+    const struct kernel_elf64_image *image, struct kernel_elf64_program_header *table)
+{
+    /* Decode in place from a single bounded read. Each entry is copied
+     * through a local value so decoding cannot overwrite unread fields. */
+    _Static_assert(sizeof(*table) == ELF64_PROGRAM_HEADER_SIZE, "program header stride");
+    unsigned count=image->header.program_header_count;
+    if (kernel_read_source_read_exact(&image->source, image->header.program_header_offset,
+                                       table, count * sizeof(*table)))
+        return KERNEL_ELF64_STATUS_IO;
+    for (unsigned i=0; i<count; i++) {
+        struct kernel_elf64_program_header entry;
+        decode_program_header((const unsigned char *)&table[i], &entry);
+        if (entry.type == KERNEL_ELF64_PROGRAM_LOAD) {
+            enum kernel_elf64_status status=validate_load_segment(&entry,image->source.size);
+            if (status) return status;
+        }
+        table[i]=entry;
+    }
     return KERNEL_ELF64_STATUS_OK;
 }
 
@@ -185,22 +167,21 @@ enum kernel_elf64_status kernel_elf64_open(
     const struct kernel_read_source *source,
     struct kernel_elf64_image *image)
 {
-    return kernel_elf64_open_internal(source, image, 0, 0U);
-}
-
-enum kernel_elf64_status kernel_elf64_open_cached(
-    const struct kernel_read_source *source,
-    struct kernel_elf64_image *image,
-    struct kernel_elf64_program_header *program_headers,
-    uint16_t program_header_capacity)
-{
-    if (program_headers == 0 || program_header_capacity == 0U) {
-        return KERNEL_ELF64_STATUS_INVALID_ARGUMENT;
+    if (!image) return KERNEL_ELF64_STATUS_INVALID_ARGUMENT;
+    struct kernel_elf64_image decoded;
+    enum kernel_elf64_status status=kernel_elf64_read_header(source,&decoded);
+    if (status) return status;
+    for (uint16_t i=0;i<decoded.header.program_header_count;i++) {
+        struct kernel_elf64_program_header entry;
+        status=kernel_elf64_read_program_header(&decoded,i,&entry);
+        if (status) return status;
+        if (entry.type == KERNEL_ELF64_PROGRAM_LOAD) {
+            status=validate_load_segment(&entry,source->size);
+            if (status) return status;
+        }
     }
-    return kernel_elf64_open_internal(source,
-                                      image,
-                                      program_headers,
-                                      program_header_capacity);
+    *image=decoded;
+    return KERNEL_ELF64_STATUS_OK;
 }
 
 enum kernel_elf64_status kernel_elf64_read_program_header(

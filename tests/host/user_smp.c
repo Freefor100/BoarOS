@@ -25,7 +25,7 @@ unsigned boaros_lwip_parallel;
 struct kernel_raw_rwlock boaros_lwip_udp_index_lock = {
     .writer = { .rank = KERNEL_RAW_RANK_CACHE_INDEX, .initialized = KERNEL_RAW_INITIALIZED }
 };
-void boaros_lwip_ip_init(unsigned cpus) { assert(cpus==1); }
+void boaros_lwip_ip_init(unsigned cpus) { assert(cpus==2); }
 void boaros_lwip_ip_lock_shared(struct kernel_lock_guard *guard)
 { (void)guard; assert(!"COPY must not acquire IP qualification"); }
 void boaros_lwip_ip_unlock(struct kernel_lock_guard *guard)
@@ -75,7 +75,51 @@ UNUSED_SOCKET_API(u32_t, sys_now, void)
 UNUSED_SOCKET_API(u32_t, sys_timeouts_sleeptime, void)
 UNUSED_SOCKET_API(unsigned, sys_check_timeouts_budget, unsigned)
 UNUSED_SOCKET_API(unsigned, netif_poll_budget, struct netif *, unsigned)
+UNUSED_SOCKET_API(u16_t, boaros_ipv4_cached_mtu, struct netif *, const ip4_addr_t *, int *)
+UNUSED_SOCKET_API(void, boaros_ipv4_path_resolve, struct boaros_ipv4_path *, struct netif *, const ip4_addr_t *, const ip4_addr_t *, u8_t, u8_t, u8_t)
+UNUSED_SOCKET_API(int, boaros_lwip_ip4_raw_header_output, struct pbuf *, const struct ip4_addr *, const struct ip4_addr *, struct netif *, int)
+UNUSED_SOCKET_API(int, boaros_lwip_ip6_onlink, struct netif *,const struct ip6_addr *)
+UNUSED_SOCKET_API(int, boaros_lwip_ip_try_lock, struct kernel_lock_guard *)
+UNUSED_SOCKET_API(uint64_t, boaros_lwip_ipv4_path_generation, void)
+UNUSED_SOCKET_API(int, boaros_lwip_raw_input_idle, void)
+UNUSED_SOCKET_API(struct boaros_lwip_tcp_context *, boaros_lwip_tcp_context_lookup, void)
+UNUSED_SOCKET_API(unsigned, boaros_lwip_tcp_cork_due, unsigned)
+UNUSED_SOCKET_API(int, boaros_lwip_tcp_grow_receive_window, struct tcp_pcb *)
+UNUSED_SOCKET_API(void, boaros_lwip_tcp_input_packet, struct pbuf *, struct netif *, const ip_addr_t *, const ip_addr_t *, const void *, u16_t , struct tcp_pcb **)
+UNUSED_SOCKET_API(int, boaros_lwip_tcp_pool_output_pending, const struct tcp_pcb *)
+UNUSED_SOCKET_API(void, boaros_lwip_tcp_push, struct tcp_pcb *)
+UNUSED_SOCKET_API(unsigned, boaros_lwip_tcp_receive_train, struct pbuf *const *, unsigned, struct netif *, const ip_addr_t *, const ip_addr_t *, struct tcp_pcb **)
+UNUSED_SOCKET_API(struct udp_pcb *, boaros_lwip_udp4_local_target, struct netif *, const struct ip_addr *, const struct ip_addr *, uint16_t, uint16_t)
+UNUSED_SOCKET_API(void, boaros_lwip_udp_loopback_input, struct netif *, struct pbuf *)
+UNUSED_SOCKET_API(struct netif *, boaros_netns_ip4_onlink, uint64_t,const ip4_addr_t *)
+UNUSED_SOCKET_API(struct netif *, boaros_netns_ip4_route, uint64_t, const ip4_addr_t *)
+UNUSED_SOCKET_API(struct netif *, boaros_netns_ip_route, uint64_t, const ip_addr_t *, const ip_addr_t *)
+UNUSED_SOCKET_API(err_t, boaros_udp4_output_resolved, const struct boaros_udp4_path *, struct pbuf *, int)
+UNUSED_SOCKET_API(err_t, etharp_output, struct netif *, struct pbuf *, const ip4_addr_t *)
+UNUSED_SOCKET_API(err_t, igmp_leavegroup_netif, struct netif *, const ip4_addr_t *)
+UNUSED_SOCKET_API(u8_t, ip4_addr_isbroadcast_u32, u32_t, const struct netif *)
+UNUSED_SOCKET_API(const ip_addr_t *, ip6_select_source_address, struct netif *, const ip6_addr_t *)
+UNUSED_SOCKET_API(enum kernel_heap_status, kernel_heap_allocate_nosleep, struct kernel_heap *,size_t,void **)
+UNUSED_SOCKET_API(struct kernel_net_namespace *, kernel_netns_get, struct kernel_net_namespace *)
+UNUSED_SOCKET_API(uint64_t, kernel_netns_id, const struct kernel_net_namespace *)
+UNUSED_SOCKET_API(struct kernel_net_namespace *, kernel_netns_initial, void)
+UNUSED_SOCKET_API(struct netif *, kernel_netns_interface, uint64_t, unsigned)
+UNUSED_SOCKET_API(void, kernel_netns_put, struct kernel_net_namespace *)
+UNUSED_SOCKET_API(int, kernel_veth_pending, void)
+UNUSED_SOCKET_API(unsigned, kernel_veth_poll, unsigned)
+UNUSED_SOCKET_API(err_t, mld6_leavegroup_netif_force, struct netif *, const ip6_addr_t *)
+UNUSED_SOCKET_API(const ip6_addr_t *, nd6_default_gateway, struct netif *)
+UNUSED_SOCKET_API(u16_t, nd6_get_destination_mtu, const ip6_addr_t *, struct netif *)
+UNUSED_SOCKET_API(struct netif*, netif_get_by_index, u8_t)
+UNUSED_SOCKET_API(struct netif*, netif_get_loopif, void)
+UNUSED_SOCKET_API(void, packet_ring_destroy, struct packet_ring *)
+UNUSED_SOCKET_API(void, raw_recv, struct raw_pcb *, raw_recv_fn, void *)
+UNUSED_SOCKET_API(void, raw_remove, struct raw_pcb *)
+UNUSED_SOCKET_API(err_t, raw_sendto_if_src, struct raw_pcb *, struct pbuf *, const ip_addr_t *, struct netif *, const ip_addr_t *)
+UNUSED_SOCKET_API(err_t, udp_bind, struct udp_pcb *, const ip_addr_t *, u16_t)
+UNUSED_SOCKET_API(err_t, udp_sendto_if_src, struct udp_pcb *, struct pbuf *, const ip_addr_t *, u16_t, struct netif *, const ip_addr_t *)
 #undef UNUSED_SOCKET_API
+struct boaros_lwip_tcp_context boaros_lwip_tcp_default_context;
 struct netif *netif_list;
 void kernel_assert_service_context(void)
 { assert(!active->logical_id && (!active->current || !active->current->controlled)); }
@@ -120,7 +164,7 @@ err_t boaros_lwip_tcp_writev(struct tcp_pcb *pcb, const struct kernel_socket_wri
 }
 err_t tcp_output(struct tcp_pcb *pcb)
 {
-    assert(active==&cpus[1] && current_tcp_owner()==tcp_owner_at(1));
+    assert(active==&cpus[shard_copy_cpu] && current_tcp_owner()==tcp_owner_at(1));
     assert(!active->raw_locks && pcb->unsent==&shard_unsent);
     pcb->unsent=0; shard_outputs++;
     return ERR_OK;
@@ -198,11 +242,8 @@ static void socket_shard_copy_cases(void)
         assert(shard_drains==mode && !shard_queued_writer && !writer.queued && !writer.segments &&
             !writer.reserved && !writer.completion.task && !socket.tx_reserved && !socket.writes_head &&
             !socket.writes_tail && !current_tcp_owner() && !tasks[0].io_context.locks);
-        assert(shard_outputs==mode);
-        if (!mode) {
-            assert(owner->ready.head==&socket && socket.work_flags==SOCKET_WORK_OUTPUT);
-            { SOCKET_STATE(state); work_remove_locked(&owner->ready,&socket); socket.work_flags=0; }
-        } else assert(!owner->ready.head && !socket.work_flags);
+        /* The active shard owner flushes before dropping the protocol lock. */
+        assert(shard_outputs==mode+1 && !owner->ready.head && !socket.work_flags);
         if (mode==2) {
             uintptr_t irq=sync_test_irq;
             active=&cpus[1]; sync_test_irq=1; active->current=&tasks[1];
@@ -215,7 +256,7 @@ static void socket_shard_copy_cases(void)
     for (unsigned i=0;i<shard_copies;i++) assert(shard_order[i]=="abcd"[i]);
     assert(socket.tx_budget==TCP_SND_BUF-4 && pcb.snd_buf==TCP_SND_BUF-4);
     network_work_queue=0;
-    puts("PASS TCP shard COPY: CPU0 copies under CPU1 owner without IP/output; busy and FIFO fallback complete on CPU1");
+    puts("PASS TCP shard COPY: CPU0 copies and flushes under CPU1 owner; busy and FIFO fallback complete on CPU1");
 }
 
 static void socket_shard_loopback_case(void)
@@ -229,7 +270,11 @@ static void socket_shard_loopback_case(void)
     ip_addr_copy(tx.remote_ip,tx.local_ip);
     ip_addr_copy(rx.remote_ip,tx.local_ip);
     ip_addr_copy(rx.local_ip,tx.remote_ip);
-    unsigned bucket=tcp_route_bucket(&tx);
+    unsigned bucket=tcp_pcb_hash(&tx)%TCP_ROUTE_BUCKETS;
+    tx.boaros_route_bucket=rx.boaros_route_bucket=bucket;
+    owner->input_buckets[bucket]=&tx;
+    tx.boaros_input_next=&rx;
+    tcp_owner_active[1]=2;
     { KERNEL_RAW_SCOPE(route,&tcp_route_lock);
       tcp_routes[bucket]=&rx;
       tcp_link_loopback_peer(&tx,bucket);
@@ -244,10 +289,10 @@ static void socket_shard_loopback_case(void)
     int result;
     assert(tcp_local_output(&tx,&packet,&loop,&tx.local_ip,&tx.remote_ip,&result) && result==ERR_OK);
     struct socket_tcp_input queued;
-    assert(tcp_owner_take_input(owner,&queued) && queued.packet==&shard_loop_clone && queued.interface==&loop);
+    assert(tcp_owner_take_input(owner,&queued,1) && queued.packet==&shard_loop_clone && queued.interface==&loop);
     shard_revoke_loop=1;
     assert(tcp_local_output(&tx,&packet,&loop,&tx.local_ip,&tx.remote_ip,&result) && result==ERR_RTE);
-    assert(!owner->output_reserved && shard_clone_freed==1 && !tcp_owner_take_input(owner,&queued));
+    assert(!owner->output_reserved && shard_clone_freed==1 && !tcp_owner_take_input(owner,&queued,1));
     shard_revoke_loop=0;
     fast_loopback_state|=LOOPBACK_AVAILABLE;
     shard_forbid_route=0;
@@ -255,7 +300,7 @@ static void socket_shard_loopback_case(void)
     assert(!tx.boaros_loopback_peer && !rx.boaros_loopback_peer && !rx.boaros_owner);
     assert(!tcp_local_output(&tx,&packet,&loop,&tx.local_ip,&tx.remote_ip,&result));
     tcp_pcb_forget(&tx);
-    assert(!tcp_routes[bucket]);
+    assert(!tcp_routes[bucket] && !owner->input_buckets[bucket] && !tcp_owner_active[1]);
     fast_loopback=0;fast_loopback_state=0;shard_loop_source=0;
     kernel_socket_protocol_leave(&scope);
     puts("PASS TCP paired loopback: independent ingress, reservation rollback after interface revoke, peer retirement");
@@ -1422,7 +1467,7 @@ int main(int argc,char **argv)
     }
     active = &cpus[0];
 #ifdef SOCKET_PROTOCOL_CASES
-    kernel_cpu_set_boot_count(1);
+    kernel_cpu_set_boot_count(2);
     socket_protocol_cases();socket_shard_copy_cases();socket_shard_loopback_case();return 0;
 #endif
     {

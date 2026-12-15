@@ -123,6 +123,37 @@ static void fcntl_arguments(int fd)
     DENIED(dup(fd), EMFILE);
     CHECK(!setrlimit(RLIMIT_NOFILE, &saved));
 }
+static void cached_directory_access(void)
+{
+    int dir=open("relative-dir",O_RDONLY|O_DIRECTORY);
+    CHECK(dir>=0);
+    for (int search=1;search>=0;--search) {
+        CHECK(!fchmod(dir,search ? 0711 : 0700));
+        pid_t child=fork();
+        CHECK(child>=0);
+        if (!child) {
+            CHECK(!setresuid(65534,65534,65534));
+            /* A held directory selects the start but confers no search rights.
+             * O_PATH on the final regular file needs no read permission. */
+            for (int i=0;i<3;i++) {
+                DENIED(openat(dir,"file",O_RDONLY),EACCES);
+                if (search) {
+                    int path=openat(dir,"file",O_PATH|O_CLOEXEC);
+                    struct stat st;
+                    CHECK(path>=0 && fcntl(path,F_GETFD)==FD_CLOEXEC);
+                    CHECK(!fstat(path,&st) && S_ISREG(st.st_mode));
+                    char byte;
+                    DENIED(read(path,&byte,1),EBADF);
+                    CHECK(!close(path));
+                } else DENIED(openat(dir,"file",O_PATH),EACCES);
+            }
+            _exit(0);
+        }
+        joined(child);
+    }
+    CHECK(!close(dir));
+}
+
 static void relative_directory_argument(void)
 {
     /* A write to a 32-bit argument register can clear the upper half. */
@@ -132,6 +163,7 @@ static void relative_directory_argument(void)
     int fd=syscall(SYS_openat,high,"relative-dir/file",O_CREAT|O_EXCL|O_RDWR,0600);
     CHECK(fd>=0);
     fcntl_arguments(fd);
+    cached_directory_access();
     struct stat st;
     CHECK(!syscall(SYS_newfstatat,cwd,"relative-dir/file",&st,0) && S_ISREG(st.st_mode));
     /* Linux consumes flags as an int, even when the syscall register is wider. */

@@ -6,6 +6,7 @@
 #include <kernel/sync.h>
 #include "flock.h"
 
+struct kernel_files;
 struct kernel_epoll;
 struct kernel_epoll_item;
 struct kernel_record_lock;
@@ -119,7 +120,7 @@ int kernel_open_file_io_requires_cpu0(const struct kernel_open_file_description 
 int kernel_open_file_generate(struct kernel_open_file_description *file);
 void kernel_open_file_reset_generated(struct kernel_open_file_description *file);
 
-int kernel_open_file_create_memfd(struct kernel_heap *, const char *, uint32_t,
+int kernel_open_file_create_memfd(struct kernel_files *, const char *, uint32_t,
     struct kernel_open_file_description **);
 enum kernel_open_file_status kernel_open_file_create_pipe(
     struct kernel_heap *heap,
@@ -133,9 +134,9 @@ enum kernel_open_file_status kernel_open_file_create_epoll(
     struct kernel_epoll *epoll,
     uint32_t flags,
     struct kernel_open_file_description **owner);
-/* Initialize a recycled (already-clean) description for an opened regular file. */
-void kernel_open_file_init_cached_regular(struct kernel_open_file_description *file,
-    struct kernel_heap *heap, bool recycled);
+/* A cache hit supplies a fresh VFS file or a path-only reference. */
+void kernel_open_file_init_cached(struct kernel_open_file_description *file,
+    struct kernel_heap *heap, enum kernel_open_file_kind kind, bool recycled);
 /* Like kernel_open_file_create_at, reusing *storage if non-NULL (consuming it on success). */
 enum kernel_open_file_status kernel_open_file_create_at_storage(
     struct kernel_heap *heap, struct kernel_vfs_path *start,

@@ -475,15 +475,15 @@ static enum kernel_files_status files_open(
     if (!direct) {
         struct kernel_task *task = arch_current_thread_get();
         struct kernel_files_record *record = files->record;
-        bool fast_regular_eligible = !strict && !resolve &&
+        bool fast_open_eligible = !resolve && !(flags & LINUX_OPENAT2_REGULAR) &&
             !(flags & (LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_TMPFILE |
-                       LINUX_O_PATH | LINUX_O_NOATIME | LINUX_O_DIRECT |
+                       LINUX_O_NOATIME | LINUX_O_DIRECT |
                        LINUX_O_DIRECTORY)) &&
             task && files == &task->files && task->arch.user_mode == 1U &&
             __atomic_load_n(&record->references, __ATOMIC_ACQUIRE) == 1U &&
             record->next_fd < record->statistics.capacity &&
             record->next_fd < files->nofile_limit;
-        if (__builtin_expect(fast_regular_eligible, 1)) {
+        if (__builtin_expect(fast_open_eligible, 1)) {
             enum kernel_task_status storage = kernel_task_io_buffer_acquire(&path_buffer, mm->allocator);
             if (storage == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
                 KERNEL_FILES_NOTE(files, open_failures, 1);
@@ -500,8 +500,20 @@ static enum kernel_files_status files_open(
                 return KERNEL_FILES_STATUS_OK;
             }
             path_copied = true;
-            if (path[0] == '/' || dirfd == KERNEL_FS_AT_FDCWD) {
-                unsigned access = (flags & 3U) == 0 ? 4U : (flags & 3U) == 1 ? 2U : 6U;
+            /* Pin a relative directory once. A cold lookup or symlink uses
+             * the same directory even if the descriptor is replaced. */
+            if (path[0]!='/' && dirfd!=KERNEL_FS_AT_FDCWD) {
+                result=kernel_files_path_start(files,NULL,dirfd,path,&start_owner);
+                if (result) {
+                    KERNEL_FILES_NOTE(files, open_failures, 1);
+                    *linux_result=result;
+                    return KERNEL_FILES_STATUS_OK;
+                }
+                start=start_owner;
+            }
+            {
+                unsigned access = (flags & LINUX_O_PATH) ? 0 :
+                    (flags & 3U) == 0 ? 4U : (flags & 3U) == 1 ? 2U : 6U;
                 prealloc.storage = kernel_files_take_cached_description(files);
                 prealloc.recycled = prealloc.storage != NULL;
                 if (!prealloc.storage) {
@@ -515,12 +527,14 @@ static enum kernel_files_status files_open(
                     if (alloc != KERNEL_HEAP_STATUS_OK) return KERNEL_FILES_STATUS_STATE;
                 }
                 int fast = kernel_vfs_open_cached_fast(
-                    fs, dirfd, path, path_length, access, &prealloc.storage->file);
+                    fs, start, path, path_length, access, &prealloc.storage->file);
                 if (fast == 1) {
                     struct kernel_open_file_description *opened_desc = prealloc.storage;
                     prealloc.storage = NULL;
                     kernel_task_io_buffer_release(&path_buffer);
-                    kernel_open_file_init_cached_regular(opened_desc, files->heap, prealloc.recycled);
+                    kernel_open_file_init_cached(opened_desc, files->heap,
+                        access ? KERNEL_OPEN_FILE_KIND_REGULAR : KERNEL_OPEN_FILE_KIND_PATH,
+                        prealloc.recycled);
                     return finish_open(files, opened_desc, flags, &reservation, fd_flags,
                         0, 0, NULL, linux_result);
                 }
@@ -534,11 +548,6 @@ static enum kernel_files_status files_open(
                 }
                 /* Fallback keeps both path_buffer (already copied) and prealloc.storage
                  * so cold directories and symlinks do not copy or allocate twice. */
-            } else if (dirfd >= 0) {
-                /* Relative dirfd walks still do full lookup and initialization.
-                 * Reuse only storage from a fully closed description. */
-                prealloc.storage = kernel_files_take_cached_description(files);
-                prealloc.recycled = prealloc.storage != NULL;
             }
         }
         uint32_t fd;
@@ -581,7 +590,7 @@ static enum kernel_files_status files_open(
             if (path[0]=='/' && (resolve & KERNEL_VFS_RESOLVE_IN_ROOT)) selection=".";
             fs_paths=kernel_fs_context_path_snapshot(fs,
                 selection[0]!='/' && dirfd==KERNEL_FS_AT_FDCWD);
-            result=kernel_files_borrow_lookup_start(files,&fs_paths,dirfd,selection,&start,&start_owner);
+            if (!start) result=kernel_files_borrow_lookup_start(files,&fs_paths,dirfd,selection,&start,&start_owner);
         }
         /* Normal lookup revalidates names through the backend even on a dentry
          * hit. There is no cache-only backend walk to fall back to. */
@@ -1486,13 +1495,13 @@ enum kernel_files_status kernel_files_faccessat(
     return KERNEL_FILES_STATUS_OK;
 }
 
-enum kernel_files_status kernel_files_mkdirat(
+static enum kernel_files_status create_node_at(
     struct kernel_files *files,
     const struct kernel_fs_context *fs,
     struct kernel_mm *mm,
     int64_t dirfd,
     uint64_t user_path,
-    uint32_t mode,
+    uint32_t mode, uint32_t device, bool directory,
     int64_t *linux_result)
 {
     int result;
@@ -1510,10 +1519,24 @@ enum kernel_files_status kernel_files_mkdirat(
         KERNEL_FILES_PATH_SCOPE(owner);
         struct kernel_vfs_path *start;
         result = kernel_files_borrow_lookup_start(files, &paths, dirfd, path, &start, &owner);
-        if (!result) result = kernel_vfs_mkdir_at(start, paths.root, path, mode, paths.umask);
+        if (!result) result = directory ?
+            kernel_vfs_mkdir_at(start, paths.root, path, mode, paths.umask) :
+            kernel_vfs_mknod_at(start, paths.root, path, mode, device, paths.umask);
     }
     *linux_result = result;
     return KERNEL_FILES_STATUS_OK;
+}
+
+enum kernel_files_status kernel_files_mkdirat(
+    struct kernel_files *files,
+    const struct kernel_fs_context *fs,
+    struct kernel_mm *mm,
+    int64_t dirfd,
+    uint64_t user_path,
+    uint32_t mode,
+    int64_t *linux_result)
+{
+    return create_node_at(files,fs,mm,dirfd,user_path,mode,0,true,linux_result);
 }
 
 enum kernel_files_status kernel_files_mknodat(
@@ -1526,49 +1549,7 @@ enum kernel_files_status kernel_files_mknodat(
     uint32_t device,
     int64_t *linux_result)
 {
-    KERNEL_FS_PATHS(fs_paths, fs);
-    struct kernel_vfs_mount *mount;
-    KERNEL_FILES_PATH_SCOPE(start);
-    char *path;
-    int result;
-    enum kernel_heap_status heap_status;
-    enum kernel_fs_context_status fs_status;
-
-    if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
-        mm == 0 || linux_result == 0) {
-        return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    }
-    heap_status = kernel_heap_allocate(files->heap,
-                                       KERNEL_FS_PATH_MAX,
-                                       (void **)&path);
-    if (heap_status == KERNEL_HEAP_STATUS_EMPTY) {
-        *linux_result = -KERNEL_ENOMEM;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    if (heap_status != KERNEL_HEAP_STATUS_OK) {
-        return KERNEL_FILES_STATUS_STATE;
-    }
-    fs_status = copy_path_start(files, &fs_paths,
-                                                    mm,
-                                                    dirfd,
-                                                    user_path,
-                                                    path,
-                                                    KERNEL_FS_PATH_MAX,
-                                                    &start, &mount,
-                                                    &result);
-    if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK) {
-        kernel_files_release_allocation(files, path);
-        return KERNEL_FILES_STATUS_STATE;
-    }
-    if (result != 0) {
-        kernel_files_release_allocation(files, path);
-        *linux_result = result;
-        return KERNEL_FILES_STATUS_OK;
-    }
-    result = kernel_vfs_mknod_at(start,fs_paths.root,path,mode,device,kernel_fs_context_umask(fs));
-    kernel_files_release_allocation(files, path);
-    *linux_result = result;
-    return KERNEL_FILES_STATUS_OK;
+    return create_node_at(files,fs,mm,dirfd,user_path,mode,device,false,linux_result);
 }
 
 enum kernel_files_status kernel_files_unlinkat(

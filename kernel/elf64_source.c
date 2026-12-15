@@ -603,10 +603,10 @@ static enum kernel_elf64_source_status create_from_reader(
     source->state = SOURCE_LIVE;
     source->reader = read_source;
     *source_out = source;
-    heap_status = kernel_heap_allocate_zeroed(
-        heap,
-        KERNEL_ELF64_MAX_PROGRAM_HEADERS,
-        sizeof(*source->program_headers),
+    status = map_elf_status(kernel_elf64_read_header(&read_source, &image));
+    if (status != KERNEL_ELF64_SOURCE_STATUS_OK) return abort_source(source_out, status);
+    heap_status = kernel_heap_allocate(heap,
+        image.header.program_header_count * sizeof(*source->program_headers),
         (void **)&source->program_headers);
     if (heap_status != KERNEL_HEAP_STATUS_OK) {
         status = heap_status == KERNEL_HEAP_STATUS_EMPTY
@@ -614,12 +614,7 @@ static enum kernel_elf64_source_status create_from_reader(
                    : KERNEL_ELF64_SOURCE_STATUS_STATE;
         return abort_source(source_out, status);
     }
-    image.source = read_source;
-    status = map_elf_status(kernel_elf64_open_cached(
-        &read_source,
-        &image,
-        source->program_headers,
-        KERNEL_ELF64_MAX_PROGRAM_HEADERS));
+    status = map_elf_status(kernel_elf64_load_headers(&image, source->program_headers));
     if (status != KERNEL_ELF64_SOURCE_STATUS_OK) {
         return abort_source(source_out, status);
     }

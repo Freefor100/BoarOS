@@ -3944,13 +3944,12 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
     return fast_result;
 }
 
-int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
     const char *path, size_t length, unsigned access,
     struct kernel_vfs_file *file)
 {
-    if (!length || length > 256U || !access) return 0;
+    if (!length || length > 256U) return 0;
     bool absolute = path[0] == '/';
-    if (!absolute && dirfd != KERNEL_FS_AT_FDCWD) return 0;
     size_t cursor = 0;
     while (cursor < length && path[cursor] == '/') cursor++;
     if (cursor == length) return 0;
@@ -3963,7 +3962,7 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirf
     KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
     struct kernel_vfs_path *root = NULL, *cwd = NULL;
     if (!kernel_fs_context_borrow_locked(fs, &root, &cwd, NULL)) return 0;
-    struct kernel_vfs_path *start = absolute ? root : cwd;
+    struct kernel_vfs_path *start = absolute ? root : directory ? directory : cwd;
     if (!start || !start->file.mount || !start->file.mount->private_data) return 0;
     struct kernel_vfs_mount *mount = start->file.mount;
     struct kernel_vfs_instance *instance = mount->private_data;
@@ -4003,7 +4002,8 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirf
         return -KERNEL_ENOENT;
     }
     if (!child) return 0;
-    if ((child->file.mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG ||
+    uint32_t type=child->file.mode & KERNEL_VFS_S_IFMT;
+    if ((type!=KERNEL_VFS_S_IFREG && (access || type!=KERNEL_VFS_S_IFDIR)) ||
         child == mount->root_dentry || child == root->dentry ||
         child->mountpoint_seen)
         return 0;
@@ -4018,7 +4018,7 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirf
         (kernel_vfs_mount_is_readonly(mount) ||
          (kernel_vfs_node_attributes(node) & KERNEL_VFS_INODE_PROTECTED)))
         return 0;
-    if (!instance->ops->access_cached(node, cred, access))
+    if (access && !instance->ops->access_cached(node, cred, access))
         return 0;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (*(const volatile uint32_t *)&node->attr_seq != attr_seq ||
@@ -4027,9 +4027,9 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirf
     if (!parallel && *(const volatile uint32_t *)&instance->namespace_seq != serial_seq)
         return 0;
 
-    if (__atomic_load_n(&node->references, __ATOMIC_RELAXED) == UINT32_MAX ||
+    if (access && (__atomic_load_n(&node->references, __ATOMIC_RELAXED) == UINT32_MAX ||
         __atomic_load_n(&node->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
-        __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX)
+        __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX))
         return 0;
     struct kernel_vfs_path *location = find_location(mount, child);
     if (!location) {
@@ -4038,14 +4038,21 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, int64_t dirf
     } else if (kernel_vfs_path_acquire(location)) {
         return 0;
     }
+    if (!__atomic_load_n(&child->recently_used, __ATOMIC_RELAXED))
+        __atomic_store_n(&child->recently_used, 1, __ATOMIC_RELAXED);
+    if (!access) {
+        /* O_PATH owns the location alone. Search permission on each parent
+         * has already been checked; the leaf needs no read or write access. */
+        *file=(struct kernel_vfs_file){.path=location,.mount=mount,.mode=location->file.mode};
+        clear_mount_expiry(mount);
+        return 1;
+    }
     if (kernel_vfs_node_acquire(node)) {
         /* Extremely rare overflow: release path outside state lock on fallback. */
         __builtin_trap();
     }
     __atomic_fetch_add(&node->open_files, 1U, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&instance->external_files, 1U, __ATOMIC_RELAXED);
-    if (!__atomic_load_n(&child->recently_used, __ATOMIC_RELAXED))
-        __atomic_store_n(&child->recently_used, 1, __ATOMIC_RELAXED);
     *file = (struct kernel_vfs_file){
         .private_data = node,
         .mount = mount,
@@ -7010,13 +7017,15 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
     }
     lease_drop_access(file,node);
     if (__builtin_expect(!file->write_lease && !file->exec_lease &&
-                         !__atomic_load_n(&node->unlinked, __ATOMIC_ACQUIRE) &&
-                         !file->accounting && file->path != NULL && !file->location_owner, 1)) {
+                         (node->memfd || !__atomic_load_n(&node->unlinked, __ATOMIC_ACQUIRE)) &&
+                         !file->accounting && file->path != NULL, 1)) {
         uint32_t opens = __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE);
         while (opens > 1U) {
             if (__atomic_compare_exchange_n(&node->open_files, &opens, opens - 1U, 1,
                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 struct kernel_vfs_path *held_path = file->path;
+                struct kernel_vfs_mount *location=file->location_owner ? file->mount : NULL;
+                file->location_owner=0;
                 file->path = NULL;
                 file->state = VFS_FILE_STATE_CLEANUP;
                 if (kernel_vfs_node_release(&node) != 0) return -KERNEL_EIO;
@@ -7027,6 +7036,7 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
                 file->mode = 0U;
                 file->state = VFS_FILE_STATE_EMPTY;
                 if (path_release(&held_path, false, false)) __builtin_trap();
+                if (location) (void)mount_put(location);
                 return 0;
             }
         }
@@ -7397,22 +7407,8 @@ static int path_is_mountpoint(const struct kernel_vfs_path *path)
     KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
     return path->dentry->mountpoints!=0;
 }
-static int special_last_component(const char *path)
-{
-    if (!path) return 0;
-    size_t end = strlen(path), begin;
-    while (end && path[end - 1U] == '/') end--;
-    if (!end && path[0] == '/') return 3;
-    begin = end;
-    while (begin && path[begin - 1U] != '/') begin--;
-    if (end - begin == 1U && path[begin] == '.') return 1;
-    if (end - begin == 2U && path[begin] == '.' && path[begin + 1U] == '.')
-        return 2;
-    return 0;
-}
-
 static int rename_parent(struct kernel_vfs_path *, struct kernel_vfs_path *,
-    const char *, struct kernel_vfs_path **, char [256], int *, int *, struct vfs_path_walk *);
+    const char *, struct kernel_vfs_path **, char [256], int *, int *, struct vfs_path_walk *, bool);
 
 /* Both the visible name and the inode writer remain qualified through removal.
  * Any other path, cache entry, or live open description must own a reference.
@@ -7442,9 +7438,12 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     struct kernel_vfs_path *parent = 0, *path = 0;
     struct kernel_vfs_path leaf = {0};
     char name[256];
-    int special = special_last_component(input), trailing;
-    if (special == 3) return directory ? -KERNEL_EBUSY : -KERNEL_EISDIR;
-    int result = rename_parent(start, root, input, &parent, name, &special, &trailing, &walk);
+    int special, trailing;
+    const char *non_slash=input;
+    while (*non_slash=='/') ++non_slash;
+    if (non_slash!=input && !*non_slash)
+        return directory ? -KERNEL_EBUSY : -KERNEL_EISDIR;
+    int result = rename_parent(start, root, input, &parent, name, &special, &trailing, &walk, true);
     if (result) return result;
     if (special) {
         (void)kernel_vfs_path_release(&parent);
@@ -7464,7 +7463,15 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     if (result) goto Finish;
     if (directory && namespace_is_parallel(parent->file.mount->private_data) &&
         path->file.mount==parent->file.mount) {
-        for (;;) {
+        struct kernel_vfs_node *pnode=parent->file.private_data;
+        struct kernel_vfs_node *child=path->file.private_data;
+        /* A parent held exclusively in inode order already stabilizes this
+         * name. Only the reverse order needs a drop, reacquire and rewalk. */
+        if (pnode->inode < child->inode && walk.guard.lock.write &&
+            walk.guard.lock.lock==&pnode->namespace_lock) {
+            namespace_node_lock(child,&directories.guard[0],1);
+            directories.count=1;
+        } else for (;;) {
             /* Replace only directory qualification; the mount mutation owner
              * spans both the old and ordered multi-directory lock sets. */
             kernel_vfs_namespace_guard_release(&walk.guard);
@@ -7660,7 +7667,7 @@ int kernel_vfs_readlink(struct kernel_vfs_mount *mount, const char *path,
 static int rename_parent(struct kernel_vfs_path *start,
                           struct kernel_vfs_path *root, const char *input,
                           struct kernel_vfs_path **parent, char name[256],
-                          int *special, int *trailing, struct vfs_path_walk *walk)
+                          int *special, int *trailing, struct vfs_path_walk *walk, bool removing)
 {
     if (!input[0]) return -KERNEL_ENOENT;
     size_t length = strlen(input), end = length, begin;
@@ -7672,13 +7679,14 @@ static int rename_parent(struct kernel_vfs_path *start,
     if (end - begin > 255U) return -KERNEL_ENAMETOOLONG;
     memcpy(name, input + begin, end - begin);
     name[end - begin] = 0;
-    *special = special_last_component(input);
+    *special = end==0 ? 3 : name[0]!='.' ? 0 :
+        name[1]==0 ? 1 : name[1]=='.' && !name[2] ? 2 : 0;
     if (!begin) {
         struct kernel_vfs_path *base = end ? start : root;
         int result = kernel_vfs_path_acquire(base);
         if (!result) {
             *parent=base;
-            result=path_walk_select(walk,base);
+            result=path_walk_select_mode(walk,base,removing && !*special,0);
             if (result && kernel_vfs_path_release(parent)) __builtin_trap();
         }
         return result;
@@ -7732,10 +7740,10 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
         return -KERNEL_EINVAL;
     if (components) {
         result=rename_parent(old_start,root,old_input,&source_parent,components[0],
-            &old_special,&old_trailing,&walk);
+            &old_special,&old_trailing,&walk,false);
         if (result) goto Finish;
         result=rename_parent(new_start,root,new_input,&new_parent,components[1],
-            &new_special,&new_trailing,&walk);
+            &new_special,&new_trailing,&walk,false);
         if (result) goto Finish;
         old_component=components[0];
         missing=components[1];
