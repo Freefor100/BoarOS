@@ -9023,6 +9023,25 @@ void kernel_page_cache_resize_finish(struct kernel_page_cache_resize *token,uint
 
 
 
+/* The inode writer excludes new writes and writeback capture. Count only
+ * idle dirty entries, which cannot be evicted before the unlink decision.
+ * A later background selection rechecks retirement under the inode lock. */
+unsigned kernel_page_cache_unlink_pins(struct kernel_vfs_node *node)
+{
+    struct kernel_page_cache *cache = node->instance->page_cache;
+    CACHE_SCOPE(guard,cache);
+    CACHE_INDEX_SCOPE(index,node);
+    unsigned count = 0;
+    struct kernel_page_cache_entry *entry;
+    RB_FOREACH(entry,kernel_page_cache_tree,&node->cache_pages) {
+        if (count == BOAROS_PAGE_CACHE_WRITEBACK_PAGES || !entry->dirty_indexed ||
+            entry->writeback || entry_users(entry) || entry->aliases || entry_loading(entry) ||
+            __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)) return 0;
+        count++;
+    }
+    return count;
+}
+
 void kernel_page_cache_truncate(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t size)
 {
