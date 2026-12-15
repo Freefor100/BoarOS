@@ -1011,11 +1011,16 @@ static int64_t pipe_into_file(struct kernel_open_file_description *input,
         if(allocated && allocated!=KERNEL_HEAP_STATUS_EMPTY)__builtin_trap();
         if(allocated)error=-KERNEL_ENOMEM;
     }
+    /* As in writev, a discard backend takes a length without touching the
+     * payload. Its single return still governs exact pipe consumption. */
+    int discard=file->device && file->device->discard_writes;
     while (!error && total<borrow.length) {
-        const void *data;size_t length;
-        kernel_pipe_read_fragment(&borrow,(size_t)total,&data,&length);
+        const void *data=NULL;
+        size_t length=borrow.length-total;
+        if (!discard) kernel_pipe_read_fragment(&borrow,(size_t)total,&data,&length);
         int64_t written;
-        if(message) {
+        if (discard) written=transfer_output(output,NULL,NULL,length,deadline,socket_flags);
+        else if(message) {
             size_t size=0;
             for(unsigned fragments=0;fragments<16 && total+size<borrow.length && size<capacity;fragments++) {
                 kernel_pipe_read_fragment(&borrow,(size_t)total+size,&data,&length);
