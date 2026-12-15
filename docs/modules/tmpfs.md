@@ -84,7 +84,8 @@ flowchart LR
 `fs/tmpfs.c` 将同一套内存文件机制复用到两个核心 Linux 内核特性中：
 
 1. **匿名内存文件（`memfd_create`）与文件密封（File Sealing）**：
-   - `kernel_tmpfs_memfd()` 在内核私有、无挂载路径且无显式配额限制的隐藏实例 `memfd_mount` 中创建匿名内存文件并附着虚拟路径名，进程间可通过 Unix 域套接字（`SCM_RIGHTS`）安全传递内存缓冲。
+   - 调用 `memfd_create("cache", MFD_ALLOW_SEALING)` 会创建一个允许后续添加封印的匿名文件。`"cache"` 仅用于显示。即使两个进程传入相同的名字，它们各自创建的文件仍有不同的索引节点。普通匿名文件使用内核私有的 `memfd_mount`，指定 `MFD_HUGETLB` 时使用独立的[大页文件系统实例](hugepages.md)。
+   - 匿名文件没有供目录查找的名字。调用核分配唯一编号，把文件系统的索引节点与虚拟文件系统节点放在同一块内存中，只登记一次。通过 `/proc/self/fd/3` 重新打开描述符 3 指向的文件时，内核沿原有路径找到同一个节点，新的打开文件描述有独立的文件偏移。初始路径和匿名目录项共用一块存储，最后一个路径引用释放时才可回收。已有内存映射持有独立的后备对象引用，所以关闭所有描述符后，进程仍能访问已映射的数据。
    - `kernel_tmpfs_file_seals()` 实现 `fcntl(F_GET_SEALS / F_ADD_SEALS)`：支持 `F_SEAL_SEAL`（锁定密封集）、`F_SEAL_SHRINK`、`F_SEAL_GROW`、`F_SEAL_WRITE`（若存在活跃可写共享映射则返回 `-EBUSY`）、`F_SEAL_FUTURE_WRITE` 以及配合 `MFD_NOEXEC_SEAL` 的 `F_SEAL_EXEC`（锁定执行权限位）。
 2. **动态设备文件系统（`devtmpfs`）**：
    - `kernel_devtmpfs_mount()` 懒初始化一个隐藏可写的共享 `tmpfs` 实例（根权限 `0755`），每次挂载 `/dev` 时仅克隆其挂载视图（即使所有用户挂载均被卸载，共享实例仍保留至系统关机）。

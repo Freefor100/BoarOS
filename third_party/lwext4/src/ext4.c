@@ -1139,8 +1139,8 @@ static int ext4_touch_create_parent(struct ext4_mountpoint *mp,
     }
     int result = ext4_fs_inode_ref_write(parent);
     if (result) return result;
-    /* Serial qualification covers the parent record until this operation
-     * finishes. A private table image can also contain the new child's slot. */
+    /* The parent inode stays exclusively qualified through acceptance.
+     * Its table image may also contain the new child's slot. */
     memcpy(parent->inode, &bytes, size);
     parent->dirty = true;
     ext4_publish_times(mp, parent, stored | EXT4_TIME_KEEP_DIRECTORY_MAPPING, NULL);
@@ -8308,8 +8308,14 @@ static int create_missing(int type, const ext4_file *parent, const char *name,
     uint16_t size = ext4_get16(&fs->sb, inode_size);
     bool read_parent = final_parent_update &&
         (size == EXT4_GOOD_OLD_INODE_SIZE || size == 256) &&
-        fs->jbd_journal && fs->jbd_journal->grouped && fs->jbd_journal->running &&
-        ext4_fs_serial_writer(fs) && ext4_current_trans(fs);
+        fs->jbd_journal && fs->jbd_journal->grouped && ext4_current_trans(fs);
+    /* A read-only table loan delays copying the parent inode, not acquiring
+     * its writer qualification. The parallel allocator must take the inode
+     * before the block group, just as ext4_fs_get_inode_ref() does. */
+    if (read_parent) {
+        int error = ext4_operation_require_resource(fs, EXT4_RESOURCE_INODE, parent->inode);
+        if (error) return error;
+    }
     int result = read_parent ? ext4_fs_get_inode_ref_read(fs, parent->inode, &directory) :
         ext4_fs_get_inode_ref(fs, parent->inode, &directory);
     if (result) return result;

@@ -392,8 +392,11 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir,
     uint32_t bitmap_bytes = inode_bitmap_bytes(sb);
     struct jbd_trans *trans = NULL;
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    /* get_block_group_ref_alloc holds the exclusive group qualification
+     * through acceptance. A single bit can use a checked private patch
+     * under either that qualification or the serial mount writer. */
     if (bitmap_bytes>32 && fs->jbd_journal && fs->jbd_journal->grouped &&
-        ext4_fs_serial_writer(fs) &&
+        (ext4_fs_serial_writer(fs) || (fs->os_locks && fs->os_locks->resource_acquire)) &&
         ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
         trans = ext4_current_trans(fs);
 #endif

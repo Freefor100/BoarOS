@@ -118,10 +118,11 @@ static void rollback_and_budgets(void)
     assert(!kernel_tmpfs_create(&heap, 0, "nr_inodes=4,nr_blocks=1", &m));
     struct kernel_heap_statistics before, after;
     struct kernel_vfs_statfs initial = space(m);
+    struct kernel_vfs_file root={0}; open_id(m,1,&root);
     for (unsigned phase = 1;; phase++) {
         kernel_heap_get_statistics(&heap, &before); struct kernel_vfs_file f = {0};
         fail_allocation = phase;
-        int status = ops(m)->create(m, 1, "failed", 0600, &f,0);
+        int status = ops(m)->create(m, root.private_data, "failed", 0600, &f,0);
         if (!status) {
             fail_allocation = 0; close_file(&f); assert(!ops(m)->unlink(m, 1, "failed")); break;
         }
@@ -130,7 +131,8 @@ static void rollback_and_budgets(void)
         kernel_heap_get_statistics(&heap, &after); assert(after.live_allocations == before.live_allocations);
         assert(stat_id(m, 1).size == 40);
     }
-    struct kernel_vfs_file held = {0}; assert(!ops(m)->create(m, 1, "data", 0600, &held,0));
+    struct kernel_vfs_file held = {0}; assert(!ops(m)->create(m, root.private_data, "data", 0600, &held,0));
+    close_file(&root);
     struct kernel_vfs_node *node = held.private_data;
     uint64_t address; int created;
     assert(!kernel_memory_object_get_page(node->memory, 0, &address, &created) && created);
@@ -183,7 +185,9 @@ static void cookie_exhaustion(void)
 static void punch_boundaries(void)
 {
     struct kernel_vfs_mount *mount=0;assert(!kernel_tmpfs_create(&heap,0,"nr_blocks=3",&mount));
-    struct kernel_vfs_file file={0};assert(!ops(mount)->create(mount,1,"punched",0600,&file,0));
+    struct kernel_vfs_file file={0},root={0};open_id(mount,1,&root);
+    assert(!ops(mount)->create(mount,root.private_data,"punched",0600,&file,0));
+    close_file(&root);
     struct kernel_vfs_node *node=file.private_data;
     for(unsigned i=0;i<3;i++) {
         uint64_t page;int created;assert(!kernel_memory_object_get_page(node->memory,i,&page,&created)&&created);
@@ -191,8 +195,8 @@ static void punch_boundaries(void)
     }
     ops(mount)->memory_written(node,3*BOAROS_PAGE_SIZE);
     uint64_t actual;int changed;
-    assert(ops(mount)->fallocate(node,0,0,BOAROS_PAGE_SIZE,&actual,&changed)==-KERNEL_EOPNOTSUPP);
-    assert(!changed&&actual==3*BOAROS_PAGE_SIZE&&!space(mount).free_blocks);
+    assert(!ops(mount)->fallocate(node,0,0,BOAROS_PAGE_SIZE,&actual,&changed));
+    assert(changed&&actual==3*BOAROS_PAGE_SIZE&&!space(mount).free_blocks);
     assert(!ops(mount)->fallocate(node,3,13,2*BOAROS_PAGE_SIZE+16,&actual,&changed)&&changed);
     assert(actual==3*BOAROS_PAGE_SIZE&&space(mount).free_blocks==1&&pages.shared_anon_pages==2);
     unsigned char bytes[3*BOAROS_PAGE_SIZE];size_t done;
@@ -202,7 +206,7 @@ static void punch_boundaries(void)
     assert(actual==3*BOAROS_PAGE_SIZE&&space(mount).free_blocks==2);
     assert(!ops(mount)->unlink(mount,1,"punched"));close_file(&file);
     assert(space(mount).free_blocks==3&&!ops(mount)->unmount(mount));
-    puts("PASS tmpfs punch: preserved EOF and boundary bytes, full-page quota return, unsupported preallocation");
+    puts("PASS tmpfs punch: preserved EOF and boundary bytes, full-page quota return, preallocation reuses resident pages");
 }
 
 int main(void)

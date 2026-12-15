@@ -62,6 +62,11 @@ int main(void)
     const char expected[]="/memfd:shared/test (deleted)";
     CHECK(readlink(path,display,sizeof(display))==(ssize_t)sizeof(expected)-1 && !memcmp(display,expected,sizeof(expected)-1));
     int reader=open(path,O_RDONLY);CHECK(reader>=0);
+    struct stat again;
+    CHECK(fstat(reader,&again)==0 && again.st_dev==st.st_dev && again.st_ino==st.st_ino);
+    int other=make("shared/test",MFD_ALLOW_SEALING);
+    CHECK(other>=0 && fstat(other,&again)==0 && (again.st_dev!=st.st_dev || again.st_ino!=st.st_ino));
+    CHECK(write(other,"x",1)==1 && close(other)==0 && read(reader,display,1)==0);
     FAIL(EPERM,fcntl(reader,F_ADD_SEALS,F_SEAL_GROW));
     CHECK(ftruncate(fd,page)==0);
     char *shared=mmap(NULL,page,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);

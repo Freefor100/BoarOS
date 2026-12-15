@@ -42,6 +42,8 @@ __attribute__((weak)) int kernel_wait_backend_lock_local(const struct kernel_wai
  * fixture links its real implementation and controls callbacks directly. */
 __attribute__((weak)) struct kernel_pid *kernel_pidfd_exit_identity(struct kernel_task *task)
 { (void)task; return 0; }
+__attribute__((weak)) struct kernel_pid *kernel_pidfd_pin_observed_locked(struct kernel_task *task)
+{ (void)task; return 0; }
 __attribute__((weak)) void kernel_pidfd_notification_end(struct kernel_pid **id)
 { assert(!*id); }
 /* Scheduler/ordinary-signal fixtures publish no POSIX objects. Native timer

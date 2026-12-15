@@ -49,6 +49,12 @@ static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain 
         if(resource) {
             if(resource->references==UINT32_MAX)__builtin_trap();
             resource->references++;
+        } else if (kind==EXT4_RESOURCE_BLOCK_GROUP && domain->idle_group &&
+                   domain->idle_group->key==key) {
+            resource=domain->idle_group;
+            domain->idle_group=NULL;
+            resource->references=1;
+            if (RB_INSERT(boaros_lwext4_resource_tree,&domain->resources,resource)) __builtin_trap();
         }
     }
     if (resource) return resource;
@@ -83,9 +89,16 @@ static void resource_put(struct boaros_lwext4_domain *domain,struct boaros_lwext
             if(resource->lock.writer || resource->lock.readers ||
                resource->lock.pending_head || resource->lock.handoff_owner)__builtin_trap();
             RB_REMOVE(boaros_lwext4_resource_tree,&domain->resources,resource);
+            /* Reuse the last group's empty lock, never an active or replay
+             * qualification. Return the displaced storage after unlocking. */
+            if (resource->kind==EXT4_RESOURCE_BLOCK_GROUP) {
+                struct boaros_lwext4_resource *old=domain->idle_group;
+                domain->idle_group=resource;
+                resource=old;
+            }
         }
     }
-    if(last)kernel_heap_release(domain->heap,resource);
+    if(last && resource)kernel_heap_release(domain->heap,resource);
 }
 int boaros_lwext4_inode_get(struct boaros_lwext4_domain *domain,uint32_t inode,
     struct boaros_lwext4_resource **owner)
@@ -409,6 +422,10 @@ void boaros_lwext4_lock_fini(struct boaros_lwext4_domain *domain)
 {
     if (kernel_io_context_inline()->backend_domain==domain) __builtin_trap();
     if(!RB_EMPTY(&domain->resources))__builtin_trap();
+    if (domain->idle_group) {
+        kernel_heap_release(domain->heap,domain->idle_group);
+        domain->idle_group=NULL;
+    }
     if (domain->serial.writer || domain->serial.readers || domain->serial.pending_head ||
         domain->serial.handoff_owner || domain->state.lock.writer || domain->state.lock.readers ||
         domain->state.lock.pending_head || domain->state.lock.handoff_owner) __builtin_trap();

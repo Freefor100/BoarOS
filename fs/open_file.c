@@ -1423,7 +1423,9 @@ static int close_is_local(const struct kernel_open_file_description *file)
     if(file->kind==KERNEL_OPEN_FILE_KIND_MQUEUE)return 1;
     if(file->kind==KERNEL_OPEN_FILE_KIND_INOTIFY || file->kind==KERNEL_OPEN_FILE_KIND_BPF)return !kernel_open_file_has_epoll_watches(file);
     if (file->vfs_closed) return 1;
-    if (file->file.mount && !kernel_vfs_namespace_requires_cpu0(file->file.mount) &&
+    const struct kernel_vfs_node *node = file->file.private_data;
+    if (file->file.mount && (!kernel_vfs_namespace_requires_cpu0(file->file.mount) ||
+        (node && node->memfd)) &&
         (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR || file->kind==KERNEL_OPEN_FILE_KIND_DIRECTORY ||
          file->kind==KERNEL_OPEN_FILE_KIND_PATH) && !file->device_opened &&
         !kernel_open_file_has_epoll_watches(file) &&

@@ -1401,11 +1401,12 @@ static int wait_claim_child_locked(struct kernel_task *parent, struct kernel_tas
 
 static enum kernel_scheduler_status retire_waited_zombie(
     struct kernel_task *parent,
-    struct kernel_task *child,
+    struct kernel_task **claim,
     const struct kernel_task_usage *usage)
 {
-    struct kernel_pid *exit_identity __attribute__((cleanup(kernel_pidfd_notification_end))) =
-        kernel_pidfd_exit_identity(child);
+    struct kernel_task *child = *claim;
+    struct kernel_pid *exit_identity __attribute__((cleanup(kernel_pidfd_notification_end))) = NULL;
+    int collect;
     kernel_pid_t pid = child->tid;
 
     if (child->state != KERNEL_THREAD_STATE_ZOMBIE ||
@@ -1434,29 +1435,39 @@ static enum kernel_scheduler_status retire_waited_zombie(
         child->group_members = 0U;
         child->publish_completion = 0U;
         struct kernel_wait_cursor unused;
+        exit_identity = kernel_pidfd_pin_observed_locked(child);
         if (scheduler_forget_task_locked(child, &unused)) __builtin_trap();
         if (!child->storage_borrows) __builtin_trap();
         scheduler_task_retire_locked(child);
+        /* Nothing can select this event again. Keep the storage borrow
+         * through user copy, but retire an ordinary wait claim here. A
+         * tracer may still need the post-copy deferred-release callback. */
+        if (!__atomic_load_n(&child->ptrace, __ATOMIC_ACQUIRE)) {
+            scheduler_task_claim_release_locked(child);
+            *claim = NULL;
+        }
+        collect = process_identity_pending_locked();
     }
-    process_identity_collect();
+    if (collect) process_identity_collect();
     (void)kernel_wait_queue_wake_all(&parent->group_leader->child_exit_queue);
     return KERNEL_SCHEDULER_STATUS_OK;
 }
 
 static enum kernel_scheduler_status reap_waited_child(
     struct kernel_task *parent,
-    struct kernel_task *child,
+    struct kernel_task **claim,
     uint64_t status_address,
     uint64_t rusage_address,
     int64_t *linux_result)
 {
+    struct kernel_task *child = *claim;
     kernel_pid_t pid = kernel_pid_number_in(process_identity(child, KERNEL_PID_TID),
                                              process_pid_active(parent));
     uint32_t wait_status = child->wait_status;
     struct kernel_task_usage usage = {0};
     /* Cleanup already saved peak residency before releasing the last MM. */
     scheduler_group_usage_snapshot(child, 1, &usage);
-    enum kernel_scheduler_status status = retire_waited_zombie(parent, child, &usage);
+    enum kernel_scheduler_status status = retire_waited_zombie(parent, claim, &usage);
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
 
     size_t copied = 0U;
@@ -1808,7 +1819,7 @@ enum kernel_scheduler_status kernel_scheduler_wait4_current(int64_t pid,
     claim = child;
     if (status != KERNEL_SCHEDULER_STATUS_OK || !child) return status;
     if (event==TRACE_WAIT_FINAL && finish_traced_wait(parent,child)) event=1;
-    if (event == 1) return reap_waited_child(parent, child, status_address, rusage_address, linux_result);
+    if (event == 1) return reap_waited_child(parent, &claim, status_address, rusage_address, linux_result);
     uint32_t reported;
     kernel_pid_t visible_pid;
     {
@@ -1900,7 +1911,7 @@ enum kernel_scheduler_status kernel_scheduler_waitid_current(int32_t which,
             cause = !(ws & 0x7fU) ? 1 /* CLD_EXITED */ : (ws & 0x80U) ? 3 /* CLD_DUMPED */ : 2 /* CLD_KILLED */;
             status_code = (int32_t)(cause == 1 ? (ws >> 8U) & 0xffU : ws & 0x7fU);
             if (event==1 && !(options & LINUX_WNOWAIT)) {
-                status = retire_waited_zombie(parent, child, &usage);
+                status = retire_waited_zombie(parent, &claim, &usage);
                 if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
             }
         } else if (event==TRACE_WAIT_STOP) {
@@ -2953,7 +2964,7 @@ static int process_pid_namespace_drain(struct kernel_task *leader)
         if (event != 1) __builtin_trap();
         struct kernel_task_usage usage = {0};
         scheduler_usage_snapshot_mm(child, -2, &usage);
-        if (retire_waited_zombie(leader, child, &usage) != KERNEL_SCHEDULER_STATUS_OK)
+        if (retire_waited_zombie(leader, &claim, &usage) != KERNEL_SCHEDULER_STATUS_OK)
             __builtin_trap();
     }
     {

@@ -4957,15 +4957,10 @@ static struct kernel_vfs_path *reuse_path_locked(struct kernel_vfs_mount *mount,
     return path;
 }
 
-static int path_wrap_new(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry **entry_owner,
-    struct kernel_vfs_path **owner,bool nosleep,bool *covered)
+static int path_publish(struct kernel_vfs_mount *mount, struct kernel_vfs_dentry **entry_owner,
+    struct kernel_vfs_path **owner, struct kernel_vfs_path *path, bool *covered)
 {
-    struct kernel_vfs_instance *instance=mount->private_data;
-    struct kernel_vfs_path *path=NULL,*existing=NULL;
-    enum kernel_heap_status allocation = nosleep
-        ? kernel_heap_allocate_zeroed_nosleep(instance->heap,1,sizeof(*path),(void **)&path)
-        : kernel_heap_allocate_zeroed(instance->heap,1,sizeof(*path),(void **)&path);
-    if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    struct kernel_vfs_path *existing=NULL;
     path->dentry=*entry_owner;
     int result=0;
     {
@@ -4985,9 +4980,21 @@ static int path_wrap_new(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry
             }
         }
     }
-    if (existing || result) kernel_heap_release(instance->heap,path);
+    if ((existing || result) && !path->embedded) kernel_heap_release(path->heap,path);
     if (!result) *owner=existing ? existing : path;
     return result;
+}
+static int path_wrap_new(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry **entry_owner,
+    struct kernel_vfs_path **owner,bool nosleep,bool *covered)
+{
+    struct kernel_vfs_instance *instance=mount->private_data;
+    struct kernel_vfs_path *path=NULL;
+    enum kernel_heap_status allocation = nosleep
+        ? kernel_heap_allocate_zeroed_nosleep(instance->heap,1,sizeof(*path),(void **)&path)
+        : kernel_heap_allocate_zeroed(instance->heap,1,sizeof(*path),(void **)&path);
+    if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    path->heap=instance->heap;
+    return path_publish(mount,entry_owner,owner,path,covered);
 }
 static int path_wrap_borrowed(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *entry,
     struct kernel_vfs_path **owner,bool nosleep)
@@ -5018,8 +5025,13 @@ static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
     struct kernel_vfs_instance *instance=node->instance;
     size_t length=strlen(name)+1;
     struct kernel_vfs_dentry *entry;
+    /* A memfd's initial location can only live while it pins its nameless
+     * dentry. Other mount views still allocate independent locations. */
+    const size_t align = _Alignof(struct kernel_vfs_path);
+    size_t path_offset = (sizeof(*entry) + length + align - 1) & ~(align - 1);
+    size_t bytes = node->memfd ? path_offset + sizeof(struct kernel_vfs_path) : sizeof(*entry)+length;
     enum kernel_heap_status allocation=kernel_heap_allocate_zeroed(instance->heap,1,
-        sizeof(*entry)+length,(void **)&entry);
+        bytes,(void **)&entry);
     if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     entry->heap=instance->heap;
     entry->references=1;
@@ -5046,7 +5058,12 @@ static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
     }
     /* A new disconnected dentry has no previous location. Transfer its
      * reference directly to the path on successful publication. */
-    int result=path_wrap_new(file->mount,&entry,&file->path,false,NULL);
+    int result;
+    if (node->memfd) {
+        struct kernel_vfs_path *path=(void *)((unsigned char *)entry+path_offset);
+        path->embedded=true;
+        result=path_publish(file->mount,&entry,&file->path,path,NULL);
+    } else result=path_wrap_new(file->mount,&entry,&file->path,false,NULL);
     dentry_release(&entry);
     return result;
 }
@@ -5134,7 +5151,8 @@ static int path_release(struct kernel_vfs_path **owner, bool keep_location, bool
         struct kernel_vfs_instance *instance = mount->private_data;
         /* Retain at most one page of path objects per instance. The list
          * owns no dentry or mount references and is drained on trim. */
-        if (!entry->detached && instance->idle_path_count < BOAROS_PAGE_SIZE / sizeof(*path) &&
+        if (!entry->detached && !path->embedded &&
+            instance->idle_path_count < BOAROS_PAGE_SIZE / sizeof(*path) &&
             !instance->quiescing &&
             instance->ops->owns_dentry_names &&
             (path->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG) {
@@ -5143,9 +5161,12 @@ static int path_release(struct kernel_vfs_path **owner, bool keep_location, bool
             path->next = instance->idle_path;
             instance->idle_path = path;
             instance->idle_path_count++;
-        } else retire = path;
+        } else if (!path->embedded) retire = path;
     }
-    KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(mount));
+    /* A memfd dentry has no parent or tmpfs namespace index to update. */
+    const struct kernel_vfs_node *node = entry->file.private_data;
+    KERNEL_SERVICE_SCOPE_IF(service, kernel_vfs_namespace_requires_cpu0(mount) &&
+        !(node && node->memfd && !entry->parent));
     dentry_release(&entry);
     if (retire) kernel_heap_release(heap,retire);
     if (!borrow_mount && !keep_location) (void)mount_put(mount);

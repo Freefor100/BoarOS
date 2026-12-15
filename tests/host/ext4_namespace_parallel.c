@@ -1021,9 +1021,10 @@ int main(int argc,char **argv)
         const struct ext4_journal_runtime runtime={.now_ns=parallel_now};
         assert(!ext4_journal_group_enable(adapter->mount_point,&runtime,8*1024*1024));
         serial_reservation_case(adapter,1);
-        serial_parent_timestamp_reuse(adapter,&mount);
+        parent_timestamp_reuse(adapter,&mount);
         boaros_lwext4_enable_parallel(&adapter->backend_lock,fs);adapter->instance.namespace_parallel=1;
         serial_reservation_case(adapter,0);
+        parent_timestamp_reuse(adapter,&mount);
     }
     struct kernel_vfs_path *root=NULL,*directories[65]={0};
     assert(!kernel_vfs_path_root(&mount,&heap,&root));

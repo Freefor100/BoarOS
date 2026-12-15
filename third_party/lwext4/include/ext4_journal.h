@@ -144,6 +144,7 @@ struct jbd_parent_times {
     uint32_t offset;
     uint32_t base[2], extra[2];
     uint16_t size, checksum_lo, checksum_hi;
+    bool super_available;
 };
 
 struct jbd_trans {

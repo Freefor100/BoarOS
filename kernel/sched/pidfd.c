@@ -78,6 +78,13 @@ struct kernel_pid *kernel_pidfd_exit_identity(struct kernel_task *task)
     if(id)kernel_pid_get(id);
     return id;
 }
+struct kernel_pid *kernel_pidfd_pin_observed_locked(struct kernel_task *task)
+{
+    struct kernel_pid *id = process_identity(task, KERNEL_PID_TID);
+    if (!id || !observer_find(id)) return NULL;
+    kernel_pid_get(id);
+    return id;
+}
 void kernel_pidfd_notification_end(struct kernel_pid **id)
 {
     if(!*id)return;
