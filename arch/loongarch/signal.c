@@ -57,8 +57,11 @@ static void build_frame(struct kernel_task *task, struct kernel_mm *mm,
     struct arch_trap_frame *frame, const struct kernel_signal_delivery *delivery)
 {
     /* Linux 从原 SP 向下分配 END、对齐 payload、info 和固定576字节前缀。 */
-    unsigned char data[1664] __attribute__((aligned(32)));
-    struct la_linux_frame prefix;
+    union {
+        unsigned char data[1664];
+        struct la_linux_frame prefix;
+    } image __attribute__((aligned(32)));
+    struct la_linux_ucontext *context=&image.prefix.context;
     if(task->fpu.saved)la_fpu_save(&task->fpu);
     unsigned width=task->fpu.saved ? task->fpu.live_width : 0;
     struct kernel_signal_stack saved_stack;
@@ -79,25 +82,27 @@ static void build_frame(struct kernel_task *task, struct kernel_mm *mm,
     if(!kernel_signal_stack_frame_valid(&saved_stack,frame->regs[3],delivery->flags,
                                         sp,top))bad_frame();
     size_t bytes=top-sp;
-    if(bytes>sizeof(data))la_virt_fatal("signal frame capacity");
-    memset(data,0,bytes);memset(&prefix,0,sizeof(prefix));
-    kernel_signal_encode_info(prefix.info, &delivery->info);
-    memcpy(&prefix.context.stack_pointer,&saved_stack,sizeof(saved_stack));
-    prefix.context.sigmask[0]=delivery->restore_mask;
-    prefix.context.mcontext.pc=frame->era;
-    memcpy(prefix.context.mcontext.regs,frame->regs,sizeof(frame->regs));
-    if(task->arch.signal_error_code==1)prefix.context.mcontext.flags|=UINT32_C(1)<<30;
-    if(task->arch.signal_error_code==2)prefix.context.mcontext.flags|=UINT32_C(1)<<31;
+    if(bytes>sizeof(image.data))la_virt_fatal("signal frame capacity");
+    memset(image.data+128,0,bytes-128);
+    kernel_signal_encode_info(image.prefix.info, &delivery->info);
+    memcpy(&context->stack_pointer,&saved_stack,sizeof(saved_stack));
+    context->sigmask[0]=delivery->restore_mask;
+    context->mcontext.pc=frame->era;
+    memcpy(context->mcontext.regs,frame->regs,sizeof(frame->regs));
+    if(task->arch.signal_error_code==1)context->mcontext.flags|=UINT32_C(1)<<30;
+    if(task->arch.signal_error_code==2)context->mcontext.flags|=UINT32_C(1)<<31;
     if(width) {
-        prefix.context.mcontext.flags|=1;
-        unsigned char *payload=data+592;
-        for(unsigned i=0;i<32;i++)memcpy(payload+i*width*8,task->fpu.regs[i],width*8);
+        context->mcontext.flags|=1;
+        unsigned char *payload=image.data+592;
+        if (width==1) {
+            for (unsigned i=0;i<32;i++) image.prefix.fp.regs[i]=task->fpu.regs[i][0];
+        } else if (width==4) memcpy(payload,task->fpu.regs,sizeof(task->fpu.regs));
+        else for (unsigned i=0;i<32;i++) memcpy(payload+i*16,task->fpu.regs[i],16);
         memcpy(payload+256*width,&task->fpu.fcc,8);
         memcpy(payload+256*width+8,&task->fpu.fcsr,4);
-        memcpy(data+576,&info,sizeof(info));
+        image.prefix.extension=info;
     }
-    memcpy(data,&prefix,576);
-    if(kernel_copy_to_user(mm,sp,data,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes ||
+    if(kernel_copy_to_user(mm,sp,image.data,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes ||
        kernel_mm_vdso_address(mm,&vdso)!=KERNEL_MM_STATUS_OK)bad_frame();
     frame->regs[3]=sp;frame->regs[1]=vdso+KERNEL_VDSO_RESTORER_OFFSET;frame->era=delivery->handler;
     frame->regs[4]=delivery->info.signal;frame->regs[5]=sp;frame->regs[6]=sp+128;
@@ -155,11 +160,15 @@ void la_signal_restore_current(struct arch_trap_frame *frame)
     unsigned width=addresses[4] ? 4 : addresses[2] ? 2 : addresses[1] ? 1 : 0;
     uint64_t fp_address=addresses[width];
     if(width) {
-        unsigned char payload[1040];size_t bytes=semantic_bytes(width);
+        union { unsigned char bytes[1040]; uint64_t regs[130]; } payload;
+        size_t bytes=semantic_bytes(width);
         /* 记录尺寸仍含 ABI padding，但恢复仅读取有效 FR/FCC/FCSR。 */
-        if(kernel_copy_from_user(mm,payload,fp_address,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes)bad_frame();
-        for(unsigned i=0;i<32;i++)memcpy(fp.regs[i],payload+i*width*8,width*8);
-        memcpy(&fp.fcc,payload+256*width,8);memcpy(&fp.fcsr,payload+256*width+8,4);
+        if(kernel_copy_from_user(mm,payload.bytes,fp_address,bytes,&copied)!=KERNEL_UACCESS_STATUS_OK || copied!=bytes)bad_frame();
+        if (width==1) {
+            for (unsigned i=0;i<32;i++) fp.regs[i][0]=payload.regs[i];
+        } else if (width==4) memcpy(fp.regs,payload.bytes,sizeof(fp.regs));
+        else for (unsigned i=0;i<32;i++) memcpy(fp.regs[i],payload.bytes+i*16,16);
+        memcpy(&fp.fcc,payload.bytes+256*width,8);memcpy(&fp.fcsr,payload.bytes+256*width+8,4);
     }
     uint32_t pending=width ? fp.fcsr&((fp.fcsr&31U)<<24) : 0;
     if(pending) {

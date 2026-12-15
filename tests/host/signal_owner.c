@@ -315,6 +315,16 @@ static void signal_namespace_cases(void)
         }
     }
     scheduler.all_tasks=tasks;kernel_cpu_current()->current=&tasks[1];
+    /* A blocked self-send stays process-directed and coalesces. The TID
+     * in the caller's namespace is 1, while the root namespace sees 21. */
+    struct kernel_signal_wait_info self;
+    assert(kernel_signal_send_targets(&tasks[1],1,10,1)==1);
+    assert(kernel_signal_send_targets(&tasks[1],1,10,1)==1);
+    assert(tasks[1].group_pending==signal_mask(10) && !tasks[1].signal_pending);
+    tasks[1].signal_wait_mask=signal_mask(10);
+    assert(!kernel_signal_wait_take(&tasks[1],&self) && self.signal==10 && self.sender==1);
+    assert(!tasks[1].group_pending);
+    tasks[1].signal_wait_mask=0;
     /* Linux F_OWNER_PID selects a retained TID then sends to its group,
      * even where GETOWN would report zero; no integer relookup is allowed. */
     kernel_signal_sigio(&ids[2].id,1,0,0,10,7,1);
