@@ -1245,18 +1245,18 @@ static enum kernel_files_status stat_at_to_user(
             empty = first == 0;
             if (!empty) { path = &first; length = 1; }
         }
-        /* Linux 的空路径正 fd 直接进入 fstat，连其他查询位也不再参与校验。 */
-        if (empty && dirfd >= 0) {
-            if(!extended) return kernel_files_fstat(files, mm, dirfd, user_buffer, linux_result);
-            struct kernel_open_file_description *file=borrow_unshared_fd(files, dirfd);
-            if (!file) file=kernel_files_hold_fd(files,dirfd,&pin_guard);
-            if (!file) { *linux_result = -KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
-            return statx_fd_to_user(file, mm, user_buffer, mask, linux_result);
-        }
     }
     if (invalid_flags) {
         *linux_result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
+    }
+    /* Empty paths bypass lookup, not flag validation or its error priority. */
+    if (empty && dirfd >= 0) {
+        if(!extended) return kernel_files_fstat(files, mm, dirfd, user_buffer, linux_result);
+        struct kernel_open_file_description *file=borrow_unshared_fd(files, dirfd);
+        if (!file) file=kernel_files_hold_fd(files,dirfd,&pin_guard);
+        if (!file) { *linux_result = -KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
+        return statx_fd_to_user(file, mm, user_buffer, mask, linux_result);
     }
     if (!empty && !path_complete) {
         enum kernel_task_status allocation=kernel_task_io_buffer_acquire(&path_buffer,mm->allocator);
@@ -1397,7 +1397,7 @@ enum kernel_files_status kernel_files_statx(struct kernel_files *files,
     if ((flags & KERNEL_FILES_AT_EMPTY_PATH) && dirfd >= 0) {
         int byte = statx_first_byte(mm, user_path);
         if (byte >= 0) {
-            if (!byte) {
+            if (!byte && !(flags & ~FILE_STAT_PATH_FLAGS)) {
                 struct kernel_open_file_description *file = borrow_unshared_fd(files, dirfd);
                 if (file) return statx_fd_to_user(file, mm, user_buffer, mask, result);
             }

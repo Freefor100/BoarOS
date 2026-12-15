@@ -1935,7 +1935,19 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
         assert(!instance->idle_path);
     }
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,0,0,&result) && result>=0);
-    assert(!kernel_files_close(&local,result,&result) && !result);
+    /* Both the terminating NUL and a null pointer select the fd. Unknown
+     * flags take precedence over even a closed nonnegative descriptor. */
+    int64_t fd=result;
+    uint64_t empty=0x100000+sizeof(nested)-1, valid=KERNEL_FILES_AT_EMPTY_PATH, bad=valid|0x80000U;
+    assert(!kernel_files_fstatat(&local,&directory,&mm,fd,empty,0x200000,valid,&result) && !result);
+    assert(!kernel_files_statx(&local,&directory,&mm,fd,empty,valid,0x7ff,0x200000,&result) && !result);
+    assert(!kernel_files_fstatat(&local,&directory,&mm,fd,empty,0x200000,bad,&result) && result==-KERNEL_EINVAL);
+    assert(!kernel_files_statx(&local,&directory,&mm,fd,empty,bad,0x7ff,0x200000,&result) && result==-KERNEL_EINVAL);
+    assert(!kernel_files_close(&local,fd,&result) && !result);
+    assert(!kernel_files_fstatat(&local,&directory,&mm,fd,0,0x200000,bad,&result) && result==-KERNEL_EINVAL);
+    assert(!kernel_files_statx(&local,&directory,&mm,fd,0,bad,0x7ff,0x200000,&result) && result==-KERNEL_EINVAL);
+    assert(!kernel_files_fstatat(&local,&directory,&mm,fd,0,0x200000,valid,&result) && result==-KERNEL_EBADF);
+    assert(!kernel_files_statx(&local,&directory,&mm,fd,0,valid,0x7ff,0x200000,&result) && result==-KERNEL_EBADF);
     if (spare_owner.private_data) assert(!kernel_vfs_close(&spare_owner));
     assert(!kernel_vfs_unlink(mount,nested));
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,0,0,&result) && result==-KERNEL_ENOENT);
