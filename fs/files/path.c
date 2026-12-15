@@ -534,6 +534,11 @@ static enum kernel_files_status files_open(
                 }
                 /* Fallback keeps both path_buffer (already copied) and prealloc.storage
                  * so cold directories and symlinks do not copy or allocate twice. */
+            } else if (dirfd >= 0) {
+                /* Relative dirfd walks still do full lookup and initialization.
+                 * Reuse only storage from a fully closed description. */
+                prealloc.storage = kernel_files_take_cached_description(files);
+                prealloc.recycled = prealloc.storage != NULL;
             }
         }
         uint32_t fd;
