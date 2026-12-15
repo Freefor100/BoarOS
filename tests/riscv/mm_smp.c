@@ -996,10 +996,23 @@ struct asid_visit {
     unsigned readonly;
 };
 
+static void expect_protected_data(void)
+{
+    unsigned cpu = kernel_cpu_current()->logical_id;
+    probes[cpu].pc = (uintptr_t)mm_smp_store_pc;
+    probes[cpu].cause = RISCV_SCAUSE_STORE_PAGE_FAULT;
+    probes[cpu].address = DATA;
+    probes[cpu].caught = 0;
+    probes[cpu].armed = 1;
+    mm_smp_store(DATA, 3);
+    require(probes[cpu].caught, "mm-ASID-dormant-write-revoked");
+    probes[cpu].armed = 0;
+}
+
 struct asid_borrow_visit {
     const struct kernel_mm *mm;
     uint64_t kernel_context;
-    unsigned borrowed, release;
+    unsigned borrowed, release, reenter;
 };
 
 static void asid_case_borrow(void *argument)
@@ -1017,6 +1030,15 @@ static void asid_case_borrow(void *argument)
     uint64_t end = riscv_time_read() + UINT64_C(50000000);
     while (!__atomic_load_n(&visit->release, __ATOMIC_ACQUIRE))
         require((int64_t)(riscv_time_read() - end) < 0, "mm-ASID-borrow-release");
+    if (visit->reenter) {
+        require(!kernel_mm_activate_for_task(visit->mm, visit->kernel_context),
+            "mm-ASID-borrow-rejoin-after-fork");
+        expect_protected_data();
+        require(!kernel_mm_leave_for_exit(visit->kernel_context) && !cpu->borrowed_mm_allocator &&
+            riscv_sv39_current_satp() == visit->kernel_context, "mm-ASID-exit-unborrow");
+        arch_interrupt_restore(irq);
+        return;
+    }
     require(!kernel_mm_activate(NULL, visit->kernel_context) && !cpu->borrowed_mm_allocator,
         "mm-ASID-borrowed-root-left");
     arch_interrupt_restore(irq);
@@ -1038,15 +1060,7 @@ static void asid_case_visit(void *argument)
         require(!kernel_mm_activate(visit->first, visit->kernel_context) &&
             mm_smp_load(DATA) == 1, "mm-ASID-recycled-tag-first-root");
     } else {
-        unsigned cpu = kernel_cpu_current()->logical_id;
-        probes[cpu].pc = (uintptr_t)mm_smp_store_pc;
-        probes[cpu].cause = RISCV_SCAUSE_STORE_PAGE_FAULT;
-        probes[cpu].address = DATA;
-        probes[cpu].caught = 0;
-        probes[cpu].armed = 1;
-        mm_smp_store(DATA, 3);
-        require(probes[cpu].caught, "mm-ASID-dormant-write-revoked");
-        probes[cpu].armed = 0;
+        expect_protected_data();
     }
     require(!kernel_mm_activate(NULL, visit->kernel_context) &&
         riscv_sv39_current_satp() == visit->kernel_context, "mm-ASID-dormant-root-left");
@@ -1107,6 +1121,22 @@ static void asid_case(void *unused)
         "mm-ASID-dormant-final-target");
     dormant_teardown = 0;
     if (target) {
+        struct kernel_mm source = {0}, copy = {0};
+        asid_case_create(&source, &template, 2);
+        struct asid_borrow_visit resume = {.mm=&source, .kernel_context=visit.kernel_context,
+                                           .reenter=1};
+        require(!kernel_thread_create_joinable_mask(asid_case_borrow, &resume, &join, 1U << target),
+            "mm-ASID-borrow-before-fork");
+        wait_flag(&resume.borrowed, "mm-ASID-fork-await");
+        fences = kernel_cpu_current()->rfence_requests;
+        require(!kernel_mm_fork(&copy, &source) && kernel_cpu_current()->rfence_requests == fences,
+            "mm-ASID-no-fork-fence-to-borrower");
+        __atomic_store_n(&resume.release, 1U, __ATOMIC_RELEASE);
+        kernel_thread_join(&join);
+        fences = kernel_cpu_current()->rfence_requests;
+        require(!kernel_mm_release(&source) && !kernel_mm_release(&copy) &&
+            kernel_cpu_current()->rfence_requests == fences, "mm-ASID-last-user-fenced-locally");
+
         require(!kernel_mm_context(&second, &context), "mm-ASID-borrow-root-context");
         uint64_t root = (context & ((UINT64_C(1) << 44U) - 1U)) << 12;
         uint64_t record = second.record_page_address;
@@ -1296,6 +1326,9 @@ static void execute(void *unused)
     virt_uart_puts("BoarOS: file MM controller/OFD/registration/private mount owners returned\n");
 #endif
     physical_page_release(&arena, template_page);
+    /* The last actor can leave a borrowed root and record on an idle hart.
+     * Drop those pins before auditing and destroying their allocator. */
+    riscv_smp_drain_roots();
     struct kernel_heap_statistics statistics; kernel_heap_get_statistics(&heap, &statistics);
     virt_uart_puts("BoarOS: MM arena closure live="); virt_uart_put_hex(statistics.live_allocations);
     virt_uart_puts(" heap-pages="); virt_uart_put_hex(statistics.current_pages);

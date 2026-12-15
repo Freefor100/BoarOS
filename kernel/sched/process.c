@@ -410,12 +410,31 @@ void process_group_request_exit(struct kernel_task *task,
     scheduler_task_put(leader);
 }
 
+#if BOAROS_USER_SMP
+static void enter_exit_service(void)
+{
+    struct kernel_task *task = kernel_task_current();
+    if (!kernel_task_has_user_context(task) || kernel_scheduler_user_service_active()) return;
+#if defined(__riscv)
+    /* The last user has no reason to leave a borrowed root behind on
+     * migration. IRQs stay off until the service hart resumes the task. */
+    uintptr_t irq = arch_interrupt_save();
+    if (kernel_cpu_current()->logical_id && task->mm.state == KERNEL_MM_LIVE &&
+        kernel_mm_user_count(&task->mm) == 1 && kernel_mm_leave_for_exit(scheduler.kernel_context))
+        __builtin_trap();
+#endif
+    kernel_scheduler_enter_user_service();
+#if defined(__riscv)
+    arch_interrupt_restore(irq);
+#endif
+}
+#endif
+
 void kernel_user_group_exit(enum kernel_thread_exit_reason reason,
                             uint64_t status, uint64_t detail)
 {
 #if BOAROS_USER_SMP
-    if (kernel_task_has_user_context(kernel_task_current()) && !kernel_scheduler_user_service_active())
-        kernel_scheduler_enter_user_service();
+    enter_exit_service();
 #endif
     if (reason == KERNEL_THREAD_EXIT_SYSCALL)
         process_group_request_exit(kernel_cpu_current()->current, reason, status, detail);
@@ -520,24 +539,23 @@ static void child_remove_locked(struct kernel_task *parent,
     child->next_sibling = 0;
 }
 
-static void child_remove(struct kernel_task *parent, struct kernel_task *child)
-{ KERNEL_RAW_SCOPE(guard, &kernel_wait_domain); child_remove_locked(parent, child); }
+static struct kernel_task *prepare_parent_wake_locked(struct kernel_task *parent,
+    struct kernel_wait_cursor *cursor)
+{
+    if (!parent || !kernel_wait_cursor_prepare(&parent->child_exit_queue, cursor)) return NULL;
+    scheduler_task_get_locked(parent);
+    return parent;
+}
 
 void wake_waiting_parent(struct kernel_task *child)
 {
     SCHEDULER_TASK_BORROW(parent, 0);
     struct kernel_wait_cursor cursor;
-    int notify = 0;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        struct kernel_task *target = child->parent;
-        if (target) {
-            notify = kernel_wait_cursor_prepare(&target->child_exit_queue, &cursor);
-            /* 空队列/单任务通知已在域内结束；只有跨解锁的游标才需固定容器。 */
-            if (notify) { scheduler_task_get_locked(target); parent = target; }
-        }
+        parent = prepare_parent_wake_locked(child->parent, &cursor);
     }
-    if (notify) kernel_wait_cursor_wake(&cursor, 1);
+    if (parent) kernel_wait_cursor_wake(&cursor, 1);
 }
 
 /* Notifies a vfork-suspended parent that the child released its shared
@@ -1769,7 +1787,10 @@ void process_release_traced_zombie(struct kernel_task *child)
         parent=child->parent;
         if (parent) scheduler_task_get_locked(parent);
     }
-    if (parent) kernel_signal_notify_child_exit(child);
+    if (parent) {
+        kernel_signal_send_child_exit(child);
+        wake_waiting_parent(child);
+    }
     int autoreap=parent && kernel_signal_child_autoreap(parent,child->exit_signal);
     int cleanup=0;
     {
@@ -2282,13 +2303,11 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
             kernel_ptrace_switch_notify(&trace_notice);
             return KERNEL_SCHEDULER_STATUS_EMPTY;
         }
-        if (thread->parent != 0) {
-            kernel_signal_notify_child_exit(thread);
-            if (kernel_signal_child_autoreap(thread->parent,thread->exit_signal)) {
-                child_remove(thread->parent, thread);
-            }
-        }
-        if (thread->parent != 0) {
+        if (thread->parent) {
+            kernel_signal_send_child_exit(thread);
+            int autoreap = kernel_signal_child_autoreap(thread->parent, thread->exit_signal);
+            struct kernel_wait_cursor cursor;
+            SCHEDULER_TASK_BORROW(waiter, 0);
             {
                 KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
                 struct kernel_task *parent = thread->parent;
@@ -2296,14 +2315,21 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
                     (thread->previous_sibling ? thread->previous_sibling->next_sibling != thread : parent->first_child != thread) ||
                     (thread->next_sibling ? thread->next_sibling->previous_sibling != thread : parent->last_child != thread))
                     return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-                exited_remove_locked(thread);
-                thread->state = KERNEL_THREAD_STATE_ZOMBIE;
-                thread->publish_completion = 0;
-                thread->reaping = 0;
-                claim = 0;
+                if (autoreap) {
+                    child_remove_locked(parent, thread);
+                } else {
+                    exited_remove_locked(thread);
+                    thread->state = KERNEL_THREAD_STATE_ZOMBIE;
+                    thread->publish_completion = 0;
+                    thread->reaping = 0;
+                    claim = 0;
+                }
+                /* A waiting sibling may reap immediately after unlock. Pin
+                 * just the parent queue owner, and never reread the zombie. */
+                waiter = prepare_parent_wake_locked(parent, &cursor);
             }
-            wake_waiting_parent(thread);
-            return KERNEL_SCHEDULER_STATUS_EMPTY;
+            if (waiter) kernel_wait_cursor_wake(&cursor, 1);
+            if (!autoreap) return KERNEL_SCHEDULER_STATUS_EMPTY;
         }
         if (thread->tid_owned) {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
@@ -2863,7 +2889,8 @@ static void reparent_children(struct kernel_task *departing)
             scheduler_task_put(member);
         }
         if (zombie && new_parent) {
-            kernel_signal_notify_child_exit(child);
+            kernel_signal_send_child_exit(child);
+            wake_waiting_parent(child);
             if (kernel_signal_child_autoreap(new_parent,17U)) {
                 KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
                 if (child->parent == new_parent && child->state == KERNEL_THREAD_STATE_ZOMBIE &&
@@ -3124,7 +3151,11 @@ static void kernel_thread_finish(
     if (last_mm_user && next->mm.state != KERNEL_MM_LIVE) {
         /* A kernel successor need not borrow the dying user root. The
          * reaper would switch away from it before releasing that root. */
+#if defined(__riscv) && BOAROS_USER_SMP
+        status = kernel_mm_leave_for_exit(scheduler.kernel_context)
+#else
         status = kernel_mm_activate(NULL, scheduler.kernel_context)
+#endif
             ? KERNEL_SCHEDULER_STATUS_ADDRESS_SPACE : KERNEL_SCHEDULER_STATUS_OK;
     } else {
         status = activate_thread_address_space(next);
@@ -3169,8 +3200,7 @@ void kernel_user_thread_exit(
     uint64_t detail)
 {
 #if BOAROS_USER_SMP
-    if (kernel_task_has_user_context(kernel_task_current()) && !kernel_scheduler_user_service_active())
-        kernel_scheduler_enter_user_service();
+    enter_exit_service();
 #endif
     struct kernel_thread_completion completion = {
         .kind = KERNEL_THREAD_KIND_USER,

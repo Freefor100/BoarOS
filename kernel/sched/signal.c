@@ -1196,7 +1196,7 @@ void kernel_signal_notify_tracer(struct kernel_task *tracer,struct kernel_task *
         signal_send_child(tracer,child,17U,(int16_t)why,status,1);
 }
 
-void kernel_signal_notify_child_exit(struct kernel_task *child)
+void kernel_signal_send_child_exit(struct kernel_task *child)
 {
     SCHEDULER_TASK_BORROW(parent, 0);
 
@@ -1215,7 +1215,6 @@ void kernel_signal_notify_child_exit(struct kernel_task *child)
             (status & 0x7fU) ? ((status & 0x80U) ? 3 : 2) : 1,
             (status & 0x7fU) ? (int32_t)(status & 0x7fU) : (int32_t)((status >> 8) & 0xffU),0);
     }
-    wake_waiting_parent(child);
 }
 
 static void signal_notify_child_stop(struct kernel_task *child,int continued,int nosleep)
