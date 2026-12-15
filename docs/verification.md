@@ -1,92 +1,82 @@
 # BoarOS 接口行为与验证
 
-BoarOS 用同一用户程序对照 Linux 应用二进制接口（Application Binary Interface，ABI）的行为。比较项目包括返回值、输出数据和调用后的对象状态。并发实验用显式握手控制操作顺序，存储实验可以在设备完成前暂停请求或注入错误。下文以三个系统调用为例，列出调用条件、内核动作和测试断言。
+应用收到系统调用的返回值后，还能检查文件里有哪些数据、哪个线程被唤醒、其他核能否继续访问旧映射。我们用同一程序在 BoarOS 和参考 Linux 上对照这些结果。对难以重复的并发和设备错误，再在宿主机控制操作顺序，观察失败后保留了哪些状态、哪些资源已经归还。
+
+---
 
 ## 代表性系统调用的执行与验证
 
 ### 跨核内存屏障
 
-`membarrier(283)` 用于协调多个处理器核上的内存访问顺序。例如，数据结构的一方可以请求其他核执行完整内存屏障，再继续更新共享状态。使用 `MEMBARRIER_CMD_PRIVATE_EXPEDITED` 时，应用先用 `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` 为当前地址空间登记。普通用户可以登记和调用。未登记就执行私有加速屏障会得到 `EPERM`，表示当前地址空间缺少该命令所需的登记。应用可用 `MEMBARRIER_CMD_QUERY` 查询内核支持的命令位图。无效命令和不适用于该命令的标志返回 `EINVAL`。 [分派与参数检查](../kernel/syscall/membarrier.c)
+`membarrier` 用来协调多个处理器核的内存访问顺序。普通用户程序先调用 `syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0)` 为当前地址空间登记。需要同步时，再调用 `syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0)`。第二个参数选择操作，后两个参数是标志和目标核编号。这里请求同步共享当前地址空间的线程，无需指定单个核，两项都填零。未登记就请求该屏障，内核返回 `-EPERM`。无效命令或标志组合返回 `-EINVAL`。[参数检查](../kernel/syscall/membarrier.c)
 
-调用核先执行本地屏障，再从当前地址空间的活动处理器核中选取远端目标，发布带代次的请求并发送核间中断（Inter-Processor Interrupt，IPI）。远端核执行屏障后确认本次代次。调用核等到所有目标确认才返回，等待期间也处理其他核发来的请求，使两个调用能够同时推进。单核运行只需执行本地屏障。跨核取指同步命令 `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` 当前返回 `EINVAL`。 [跨核请求与确认](../kernel/syscall/membarrier.c) · [支持的命令](modules/kernel-syscall.md#24-跨核内存屏障membarrier283)
+调用核先执行本地屏障，再遍历当前地址空间的活动处理器核掩码选取远端目标，发布带单调代次的请求并发送核间中断（Inter-Processor Interrupt，IPI）。远端核执行屏障后立即确认该代次；调用核在等待所有目标核确认的同时也会响应其他核发来的屏障请求，从而防止双核互相请求屏障时发生死锁。单核环境下直接执行本地屏障即可完成；跨核取指同步命令 `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` 当前返回 `-EINVAL`。 [跨核请求与确认](../kernel/syscall/membarrier.c) · [支持的命令](modules/kernel-syscall.md#24-跨核内存屏障membarrier283)
 
-[定向程序](../tests/workloads/resource/linux_abi_wave1.c) 检查未登记调用、非法参数、重复登记和子进程继承。在可使用至少两个核时，它将两个线程绑定到不同核，并在一个线程持续请求屏障期间由另一线程发起全局与私有屏障，要求两边的调用均成功且对端实际完成过请求。[客机执行器](../tests/userland/linux-abi-wave1.py) 可用同一可执行文件对照 Linux，跨核用例需要在两边都分配至少两个核。
+[定向验证程序](../tests/workloads/resource/linux_abi_wave1.c) 系统核对未登记调用、非法参数、重复登记及 `fork` 子进程继承语义；在至少双核环境下，将两个线程固定到不同处理器核，一核持续触发屏障的同时另一核并发发起全局与私有屏障，要求双方均成功返回且对端确认计数实际推进。[客机差分执行器](../tests/userland/linux-abi-wave1.py) 使用同一份 ELF 在 BoarOS 与参考 Linux 上执行双核对照。
 
 ### 用户态缺页处理
 
-`userfaultfd(282)` 把指定地址范围的缺页交给用户程序处理。例如，应用可以在另一个线程首次读取某段内存时再提供页面。普通用户可以用 `UFFD_USER_MODE_ONLY` 接收用户态访问触发的缺页。省略该标志时，BoarOS 要求调用者具备 `CAP_SYS_PTRACE` 能力，否则返回 `EPERM`。应用通过 `UFFDIO_API` 协商接口，再用 `UFFDIO_REGISTER` 登记按基页对齐的地址范围。当前登记范围为支持写入的普通私有匿名映射，处理模式为页面尚未建立的 `UFFDIO_REGISTER_MODE_MISSING`。其他登记模式返回 `EINVAL`。 [描述符创建与控制命令](../mm/userfaultfd.c) · [内存区域登记](../mm/vma.c)
+`userfaultfd(282)` 允许用户态监视线程接管指定虚拟地址区间的缺页事件。普通用户可通过 `UFFD_USER_MODE_ONLY` 仅接收用户态访存触发的缺页，省略该标志时内核校验 `CAP_SYS_PTRACE` 能力（缺失则返回 `-EPERM`）。应用通过 `UFFDIO_API` 完成能力协商后，使用 `UFFDIO_REGISTER` 登记按基页对齐的可写私有匿名映射区间（支持 `UFFDIO_REGISTER_MODE_MISSING`，其余模式返回 `-EINVAL`）。 [描述符创建与控制命令](../mm/userfaultfd.c) · [内存区域登记](../mm/vma.c)
 
-另一个线程访问尚未装入的页面时，内核记录缺页地址和访问类型，释放修改地址空间的资格，再让该线程等待。同一页的等待者共用一条缺页事件。处理线程可用 `poll()` 等待就绪，再用 `read()` 取事件。非阻塞描述符暂时没有事件时，`read()` 返回 `EAGAIN`，表示稍后可重试。
+工作线程访问尚未装入物理页的虚拟地址时，内核构造并记录包含故障地址与访问类型的缺页事件，在**释放地址空间锁之后**挂起该工作线程；同一页面的多个并发访问者共享同一事件通知。监视线程通过 `poll()` 等待事件就绪并用 `read()` 读取（非阻塞模式下无事件时返回 `-EAGAIN`），随后利用 `UFFDIO_COPY` 拷贝页面数据或利用 `UFFDIO_ZEROPAGE` 映射零页。内核在真正写入页表前二次重查登记状态与映射代次：若数据准备期间同一区间发生重登记，则返回 `-EAGAIN` 防止错位填页。监视线程可借助 `DONTWAKE` 标志批量填页后显式调用 `UFFDIO_WAKE` 唤醒等待者；解除登记或关闭最后一个文件描述符时，阻塞线程将被唤醒并重新检验映射。页写保护通知（WP）、次要缺页通知（MINOR）及向下扩展栈的登记尚待后续支持。 [内存管理实现](../mm/mm.c) · [缺页登记与生命周期](modules/kernel-mm.md)
 
-处理线程用 `UFFDIO_COPY` 提供页面数据，或用 `UFFDIO_ZEROPAGE` 提供零页。内核在安装页表项前重查登记与映射。如果复制数据期间同一地址被重新登记，本次填页返回 `EAGAIN`。填页后默认唤醒等待者，处理线程也可用填页操作的 `DONTWAKE` 标志延迟唤醒，再显式调用 `UFFDIO_WAKE`。解除登记或最后释放该打开文件描述时，等待者会重新检查映射。页写保护通知、后备页已在内存但尚未建立映射时的次要缺页通知，以及向下扩展的栈登记仍待支持。 [内存管理实现](../mm/mm.c) · [缺页登记与生命周期](modules/kernel-mm.md)
-
-[定向程序](../tests/workloads/resource/userfaultfd.c) 检查缺页事件地址、两个读取线程恢复后读到的字节、零页写入的隔离性，以及解除登记和最后关闭后等待线程能否继续。它还让子进程借助继承的描述符为父进程的地址空间填页，再由父进程检查填入的数据。使用[客机执行器](../tests/userland/linux-abi-wave1.py) 对照同一可执行文件时，可用 `--expect 'UFFD PASS'` 核对完成标记。参考 Linux 内核需启用 `CONFIG_USERFAULTFD`。
+[定向验证程序](../tests/workloads/resource/userfaultfd.c) 全面校验缺页地址精确度、多线程并发缺页唤醒、零页写入隔离性、解除登记/关闭描述符唤醒以及子进程通过继承的 `uffd` 跨越地址空间为父进程填页等场景，并经 [客机差分执行器](../tests/userland/linux-abi-wave1.py)（`--expect 'UFFD PASS'`）在启用 `CONFIG_USERFAULTFD` 的参考 Linux 上逐项核对。
 
 ### 文件同步与持久化
 
-`write()` 成功说明内核已经接收返回值所示的字节。对于缓冲写入，这些字节此时可以仍在内存的页缓存里。应用调用 `fsync()` 可以要求同步文件数据和相关元数据，调用 `fdatasync()` 可以要求同步文件数据和读取这些数据所必需的元数据。内核从文件描述符表取得并持有对应的打开文件描述，使同步期间即使有其他线程关闭文件描述符，请求也仍指向原对象。普通文件可以通过只读打开的描述符同步。无效描述符或 `O_PATH` 描述符返回 `EBADF`，管道返回 `EINVAL`。 [文件同步入口](../fs/files/io.c) · [描述符检查](../fs/files/table.c) · [客机接口断言](../tests/userland/sync.h)
+`write(fd, buf, len)` 成功时返回内核已接收的字节数。对普通文件的缓冲写入，返回时数据可能仍在页缓存中。`O_DIRECT` 改变数据经过缓存的方式，`O_SYNC` 则要求写入返回前完成相应同步。管道、套接字也能用 `write()`，它们的返回值说明本次接收了多少数据，无法据此判断对端是否已经读到。
 
-对于启用日志的 ext4，虚拟文件系统（Virtual File System，VFS）先推动相关脏页写回。ext4 再为本次调用确定要持久化的日志事务序号。日志提交前，内核先将该事务所依赖的文件数据写入设备。内核等待提交进度达到目标序号，并按对应的块设备写入代次确认所需的缓存刷新（`FLUSH`）已经完成。同步期间产生的新脏页可以留给后续写回。写回、日志或刷新失败时，内核向调用者报告错误，例如 `EIO` 表示输入输出失败。这里的持久化边界以块设备确认结果为准。 [虚拟文件系统的同步路径](../fs/vfs.c) · [ext4 的事务等待](../fs/ext4_backend.c)
+对普通文件，`fsync(fd)` 请求同步文件数据和相关元数据，`fdatasync(fd)` 只要求同步数据及取回数据所必需的元数据。内核持有原打开文件对象的引用。即使另一线程关闭并复用这个描述符，正在执行的同步仍作用于原文件。只读打开的普通文件也能请求同步。无效描述符或仅供路径操作的 `O_PATH` 描述符返回 `-EBADF`，管道返回 `-EINVAL`。[文件同步入口](../fs/files/io.c) · [描述符检查](../fs/files/table.c) · [客机断言](../tests/userland/sync.h)
 
-`make test-page-cache-concurrency-host` 使用可控制的块设备暂停刷新。[并发用例](../tests/host/page_cache_concurrency.c) 先确认旧版本的同步尚未返回，再对同一文件写入新版本。恢复设备后，旧同步完成，测试仍能观察到新版本的脏页。另一个用例注入刷新失败，检查两个等待者都收到 `EIO`，并检查等待节点已经摘除。
+启用日志的 ext4 先写回相关脏页，再等待目标事务持久化。提交记录之前，内核先把该事务依赖的数据写入设备，并按设备的缓存模式等待必要的刷新完成。同步期间产生的新脏页可以留给后续写回。若写回、日志提交或设备刷新失败，调用者会收到相应错误，例如 `EIO` 表示输入输出失败。[写回与同步](../fs/vfs.c) · [事务等待](../fs/ext4_backend.c)
 
-`make test-lwext4-recovery-host` [在事务的选定写入或刷新位置模拟失电](../tests/host/lwext4-recovery.sh)。测试重新打开镜像并重放日志，检查事务创建的文件要么连同目录一起出现且数据完整，要么文件和目录均未出现。随后用 `e2fsck -fn` 检查文件系统结构。上述断言针对设备模型中的指定中断点和故障类型。实际硬件的掉电行为还取决于设备和缓存配置。
-
----
-
-## 一、验证方法
-
-| 验证方法 | 观察对象 |
-| --- | --- |
-| 宿主并发与故障注入 | 用握手控制并发执行顺序，在指定操作注入错误，检查资源归还和恢复。 |
-| 三架构客机 | 分别启动 RISC-V 64、LoongArch 64 与 AArch64，检查架构相关的异常、中断、页表、硬件扩展及多核执行。 |
-| Linux 专题对照 | 在相同的可执行与可链接格式（Executable and Linkable Format，ELF）程序和磁盘输入下，比较两套内核的返回值与状态。 |
-| 真实用户程序 | 运行现有工具、数据库与编译器，检查内核能力怎样组合成应用行为。 |
-
-并发专项通过显式握手让各线程停在指定位置，例如让写者在旧版本尚未写回时再次写入。资源专项记录运行前后的物理页、内核对象或描述符引用数，检查所操作对象是否归还。存储验证使用独立的磁盘镜像副本，正常退出时检查文件系统一致性，恢复专项继续检查选定中断点之后可恢复的数据和元数据。
+- **并发修改与错误传播。** `make test-page-cache-concurrency-host` 在设备返回完成通知前暂停一次刷新。[并发测试](../tests/host/page_cache_concurrency.c)在此期间写入新数据，再让旧版本的同步完成，检查新数据是否仍被标记为待写回。另一次测试让刷新返回输入输出错误，检查多个等待者是否都收到 `-EIO` 并离开等待队列。
+- **断电崩溃一致性恢复**：`make test-lwext4-recovery-host` 在[日志事务的关键写入与刷新位置模拟掉电](../tests/host/lwext4-recovery.sh)，重新挂载镜像重放日志后检查新文件与目录要么原子共存且数据完整、要么同时不存在，并通过 `e2fsck -fn` 校验文件系统结构一致性。
 
 ---
 
-## 二、各类验证怎样运行
+## 一、四种验证方法
 
-### 宿主并发与故障注入
+| 验证层级 | 核心技术手段 | 主要捕获的问题类型 |
+| :--- | :--- | :--- |
+| **1. 宿主机并发与故障注入** | 将被测内核代码链接进宿主测试程序，控制分配失败、设备返回错误和线程交错的时机 | 失败时引用未归还、旧数据丢失、等待通知遗失 |
+| **2. 架构与多核验证** | 用系统模拟器（Quick Emulator，QEMU）启动三种架构的内核，按各自的页大小、中断控制器与处理器扩展检查 | 异常现场恢复、跨核地址转换失效、设备访问隔离 |
+| **3. 与 Linux 对照** | 两套内核运行同一架构的相同程序，使用相同的初始磁盘 | 返回值宽度、错误码顺序、部分写入和信号返回行为 |
+| **4. 用户程序与真实负载** | 执行 229 项用户态清单，在客机内编译软件，再运行跟踪工具和数据库 | 运行库初始化、并发缺页、写回与后台任务互相等待 |
 
-许多关键的内核缺陷（例如物理内存耗尽时的半成品回滚、磁盘写入中途返回硬件错误、两颗核同时撤销与固定同一物理页）在普通用户态程序里极难稳定触发。
+---
 
-BoarOS 的 `tests/host/` 套件将**真实的内核生产源码**（调度器、等待原语、可睡眠锁、虚拟内存与页表遍历器、页缓存、`lwext4` 事务层、`lwIP` 适配层、eBPF 校验器等）直接链接到宿主机测试程序中，仅用极薄的硬件替身屏蔽特定指令，从而实现：
-- **精确故障注入**：在任意一次页分配、堆分配、磁盘块读写或用户拷贝中精确注入失败，验证内核是否完整回滚、不泄漏任何引用且不破坏原有有效状态。
-- **确定性并发交错**：利用宿主机多线程与显式屏障握手，稳定覆盖 `futex` 重排、共享映射并发打洞（`MADV_REMOVE`）、ext4 多目录并发创建与单方事务中止、锁序审计（开启 `LOCK_DEBUG=1`）以及四组“单核/多核 × 锁调试开关”矩阵。
+## 二、各验证层级详解
 
-### 架构客机与多核组合测试
+### 2.1 宿主机并发交错与精确故障注入（`tests/host/`）
 
-QEMU `virt` 客体测试运行各架构的内核镜像，检查内存管理单元（Memory Management Unit，MMU）、异常陷入、指令缓存同步与虚拟外设直接内存访问（Direct Memory Access，DMA）。
+把缺页、锁、页缓存或文件系统事务代码直接链接到宿主测试程序后，就能安排某个线程在指定位置暂停。例如，先让写回线程选定旧数据，再允许另一线程写入同一页，就能检查旧请求完成时是否误清除了新数据的脏标记。
 
-- **三架构基础验证**。各架构验证异常恢复、页表、写时复制、原生大页及浮点和向量寄存器现场切换。RISC-V 与 AArch64 使用 4 KiB 基页和 2 MiB 大页，LoongArch 使用 16 KiB 基页和 32 MiB 大页。外设中断验证使用各平台支持的设备和路由，包括外设组件互连（Peripheral Component Interconnect，PCI）、内存映射输入输出（Memory-Mapped I/O，MMIO）和扩展消息信号中断（Message Signaled Interrupts Extended，MSI-X）。
-- **AArch64 专项验证**。`make test-aarch64-boot` 检查从异常级别（Exception Level，EL）1 和 EL2 启动。执行器在 EL2 用例中向 QEMU 传入 `virtualization=on`，并分别为两种入口配置 512 MiB 和 1 GiB 内存。`make test-aarch64-smmuv3` 验证系统内存管理单元第三版（System Memory Management Unit version 3，SMMUv3）的 DMA 隔离。`make test-aarch64-sme-context` 对照 Linux 检查可伸缩矩阵扩展（Scalable Matrix Extension，SME）的寄存器现场、信号和调试接口。 [AArch64 平台验证入口](modules/aarch64-platform.md) · [处理器扩展验证入口](modules/aarch64-extensions.md)
-- **多核受控与压力组合**：`tests/smp/` 在 1～8 核与 512 MiB / 1 GiB 内存配置下验证从核启停、每核就绪队列与实时/公平负载均衡、跨核 TLB 失效与页退休，并通过真实组合压力测试同时运行共享内存回收、管道/`futex` 取消、SQLite 日志/WAL 事务与重启恢复。
-- **AArch64 多核组合对照**：`make test-user-smp-composition-aarch64` 复用相同的组合程序，在 1、2、4、8 核的 BoarOS 和参考 Linux 上检查并发缺页、跨核降权和换页、文件访问、线程同步、子进程等待、进程时钟与 SQLite 重启恢复。每次启动记录程序、磁盘和内核的摘要，并检查关机及磁盘一致性。RISC-V 专用内核控制器继续负责强制缺页交错、分配失败和页归还时机等验证。
+- **故障注入。** 在页分配、块设备读写或用户内存复制等指定位置返回错误。核对返回值、已完成的字节数、旧数据与资源引用，检查失败后的对象能否继续使用。
+- **确定性并发交错**：利用宿主机多线程与显式握手屏障，稳定覆盖 `futex` 并发重排、共享映射并发打洞（`MADV_REMOVE`）、ext4 多目录并发创建与单方事务中止、锁序审计（开启 `LOCK_DEBUG=1`）以及四组“单核/多核 × 锁调试开关”组合矩阵。
 
-### Linux 专题对照
+### 2.2 三架构客机与多核组合压力验证
 
-每个专题有独立程序和结果清单。执行器从同一个磁盘模板为 BoarOS 和参考 Linux 各创建一张运行盘，再启动同一程序。程序记录返回值、错误码、文件内容或退出状态。执行器按清单提取记录并比较，同时检查退出状态和磁盘一致性。参考 Linux 版本见仓库固定资料。
+宿主测试可以控制并发次序。要检查处理器实际执行的页表操作、异常返回和设备中断，还需要在对应架构的 QEMU `virt` 客机上运行内核。
 
-例如，`make test-selected-abi-riscv` 用跨页无效缓冲区检查定位向量写入已经完成的前缀。`make test-sigreturn-boundary-riscv` 检查信号处理结束时恢复的执行状态。各主题的入口和输出见[专题对照指南](modules/differential-abi.md)。接口语义见[系统调用索引](syscalls.md)。
+- **三架构基础与外设验证**：分别覆盖 RISC-V 64 / AArch64（4 KiB 基页、2 MiB 大页）与 LoongArch 64（16 KiB 基页、32 MiB 大页）的异常恢复、写时复制、浮点与向量寄存器现场切换，以及 PCI、内存映射输入输出（Memory-Mapped I/O，MMIO）和 MSI-X 中断路由。
+- **AArch64 平台专项验证**：`make test-aarch64-boot` 覆盖从异常级别（Exception Level，EL）1 与 EL2（`virtualization=on`）引导，分别校验 512 MiB 与 1 GiB 内存配置；`make test-aarch64-smmuv3` 验证 SMMUv3 的 DMA 地址隔离与页表回收；`make test-aarch64-sme-context` 对照 Linux 检验可伸缩矩阵扩展（Scalable Matrix Extension，SME）寄存器现场、信号及 `ptrace` 调试接口（详见 [AArch64 平台手册](modules/aarch64-platform.md) 与 [扩展手册](modules/aarch64-extensions.md)）。
+- **1～8 核 SMP 组合压测**：`tests/smp/` 在 1～8 核与 512 MiB / 1 GiB 内存组合下验证从核启停、每核就绪队列、实时与公平负载均衡、跨核 TLB 失效与页退休，并运行并发共享内存回收、管道/`futex` 取消及 SQLite 日志/WAL 恢复等组合压力测试。`make test-user-smp-composition-aarch64` 在 1、2、4、8 核上对 BoarOS 与参考 Linux 运行同一组合程序，比对并发缺页、跨核降权、进程时钟与 SQLite 重启一致性。
 
-### 真实程序、离线编译与上游工具
+### 2.3 同程序 Linux 专题差分（`tests/diff-abi/`）
 
-通过单点系统调用测试后，最终试金石是运行未经修改的真实 Linux 软件生态：
+每个专题配备独立的验证程序与结构化结果清单。执行器从同一初始磁盘模板分别为 BoarOS 与参考 Linux 复制运行盘，执行同一份静态或动态编译的可执行文件，自动提取返回值、错误码、输出文本与关机后的磁盘文件状态进行逐项对比。例如 `make test-selected-abi-riscv` 专项核对跨页无效缓冲区下的部分向量写入前缀，`make test-sigreturn-boundary-riscv` 核对信号处理函数返回时的寄存器与掩码恢复边界（详见[专题对照指南](modules/differential-abi.md)）。
 
-1. **229 项真实用户程序清单（`tests/userland/inventory/`）**：
-   - 清单包含 10 项完整 BusyBox 测试、107 项静态链接和 110 项动态链接的 musl `libc-test`，以及两个未修改的上游 `libc-test` 批量脚本。每项向 BoarOS 和固定版本的 Linux 提供同一个可执行文件与相同的初始根盘，核对退出状态、标准输出和标准错误。包含时钟或进程编号等运行数据的脚本按各自的输出要求核对。
-   - `make inventory-userland-aarch64` 默认在 QEMU `virt` 的 Cortex-A57、第三版通用中断控制器（Generic Interrupt Controller version 3，GICv3）、单核、512 MiB 配置上运行清单。结果位于 `build/aarch64/program-inventory/runs-512M/suite.json`。可用 `PAHOLE=/usr/bin/pahole` 指定已安装的宿主构建工具。可用 `AARCH64_INVENTORY_ARGS='--reuse-builds --output build/aarch64/inventory-compare --case busybox.environment --require-pass'` 复用已编译的应用并严格检查单项。对照所用的内核变化后，另选输出目录。
-   - `make test-user-smp-programs-aarch64` 默认严格对照 2、4、8 核的完整清单。两套内核的 1 号进程分别报告可用核数，BoarOS 还报告每核用户态执行计数，验收检查明确的关机请求、设备资源归还和次级核停驻。清单默认以 512 MiB 内存从 EL1 启动。设置 `AARCH64_INVENTORY_ARGS='--reuse-builds --cpus 8 --memory 1G --output build/aarch64/programs-el2-8'` 后，执行器复用已构建的应用，并为 1 GiB 配置加入 `virtualization=on` 以从 EL2 启动。每组结果保存到 `runs-<内存>-<核数>cpu/suite.json`。
-   - glibc 动态程序、SQLite 与 Lua 有各自的测试入口。AArch64 多核下的内存、线程、文件和 SQLite 恢复由 `make test-user-smp-composition-aarch64` 验证。
-2. **客体内离线 C 编译（`make test-offline-c-riscv` / `make test-offline-c-aarch64`）**：
-   - BoarOS 和参考 Linux 各自在客体内运行同一套原生 Alpine 工具链，完成预处理（`-E`）、编译（`-S`）、汇编（`as`）、静态链接和运行。宿主机逐项比较各阶段退出码、产物的 SHA-256 摘要及运行输出，并用 `e2fsck` 检查磁盘。
-   - AArch64 入口覆盖 512 MiB／EL1 和 1 GiB／EL2。`make test-offline-c-tmpfs-aarch64` 在同样的启动配置下使用临时文件系统（Temporary File System，tmpfs）作为编译工作目录，关机前把证据复制到根盘。
-3. **真实上游系统级观测与调试工具**：
-   - **原生 eBPF 工具链**：运行未经修改的 `bpftool`、`libbpf` 示例程序与 `bpftrace`，直接读取 BoarOS 内核通过 `pahole` 自生成的 `/sys/kernel/btf/vmlinux` 类型信息，并挂载套接字过滤与 `raw_syscalls` 系统调用跟踪点。
-   - **进程调试器与权限库**：使用真实上游 `strace 7.3` 验证三架构 `ptrace` 系统调用拦截与寄存器读取；使用真实 `libacl` 与 Linux 测试项目（Linux Test Project，LTP）的 `acl1` 验证 POSIX 访问控制列表继承与重启持久化。
+### 2.4 用户程序、客机内编译和跟踪工具
+
+1. **229 项标准用户态检查清单（`tests/userland/inventory/`）**：
+   - 包含 10 项 BusyBox 基础命令测试、107 项静态链接和 110 项动态链接的 musl `libc-test`，以及 2 个未经修改的上游 `libc-test` 批量运行脚本。每项以同一份 ELF 和相同初始磁盘在 BoarOS 与固定版本参考 Linux 上对照执行，严格比对退出状态、标准输出与标准错误。
+   - 在 `main` 中，`make inventory-userland-aarch64` 默认使用 Cortex-A57、第三版通用中断控制器（Generic Interrupt Controller version 3，GICv3）、单核和 512 MiB 内存。`make test-user-smp-programs-aarch64` 默认使用 2、4、8 核，各为 512 MiB，从异常级别 1（Exception Level 1，EL1）启动。若要用 1 GiB 内存从异常级别 2（EL2）启动，可执行 `make test-user-smp-programs-aarch64 AARCH64_INVENTORY_ARGS='--memory 1G'`。执行器检查实际核数、各核运行用户线程的记录和关机时的资源回收。[运行配置](../tests/userland/inventory/run.py)
+2. **客机内离线 C 编译（`make test-offline-c-riscv` 和 `make test-offline-c-aarch64`）**
+   - 两套内核都在客机中使用 Alpine 的原生 C 工具链，完成预处理、编译、汇编、链接并运行 Lua 5.4.3。宿主机核对各阶段退出码、产物摘要和运行输出，并检查运行盘的一致性。临时文件系统上的构建使用单独的 `test-offline-c-tmpfs-riscv` 和 `test-offline-c-tmpfs-aarch64` 目标。
+3. **未修改上游观测与调试工具**：
+   - **原生 eBPF 工具链**：运行未经修改的 `bpftool`、`libbpf` 示例程序与 `bpftrace`，直接读取 BoarOS 内核通过 `pahole` 自生成的 `/sys/kernel/btf/vmlinux` 类型布局，并挂载套接字过滤与 `raw_syscalls` 系统调用跟踪点。
+   - **进程调试与访问控制**：使用原生 **`strace 7.3`** 验证三架构 `ptrace` 系统调用拦截与寄存器集读写；使用真实 **`libacl`** 与 Linux 测试项目（Linux Test Project，LTP）`acl1` 验证扩展属性与访问控制列表继承及重启持久化。
 
 ---
 
@@ -97,8 +87,8 @@ QEMU `virt` 客体测试运行各架构的内核镜像，检查内存管理单�
 | **宿主并发与故障注入** | `make test-sync-host` / `make test-wait-host` / `make test-mm-pin-host` / `make test-ext4-backend-parallel-host` / `make test-bpf-host` | 锁序与并发交错、页固定借用、多核目录并行、eBPF 校验与 BTF 解析 |
 | **三架构基础与驱动** | `make test-riscv` / `make test-loongarch` / `make test-aarch64-boot` / `make test-aarch64-shell` | RISC-V 64、LoongArch 64 与 AArch64 核心子系统与驱动回归 |
 | **多核 SMP 验证** | `make test-user-smp-riscv` / `make test-user-smp-composition-riscv` / `make test-user-smp-composition-aarch64` | 真实用户态多核调度、跨核 TLB、并发缺页与多子系统组合压力 |
-| **内核栈帧预算** | `make test-stack-usage` / `make test-stack-usage-la` / `make test-stack-usage-aarch64` | 核对编译器生成的单函数栈占用。AArch64 检查 8 核生产内核，按实际内核栈、异常帧和保留空间计算预算 |
-| **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界 |
-| **真实程序与离线编译** | `make test-offline-c-riscv` / `make test-offline-c-aarch64` / `make inventory-userland-aarch64` | 客体内离线 C 编译闭环与 229 项真实程序清单 |
+| **内核栈帧预算** | `make test-stack-usage` / `make test-stack-usage-la` / `make test-stack-usage-aarch64` | 核对编译器生成的单函数栈占用（AArch64 按 8 核生产内核实际栈、异常帧与保留空间校验） |
+| **Linux 专题对照** | `make test-selected-abi-riscv` | 定位向量读写、映射、套接字及其它边界语义 |
+| **用户程序与离线编译** | `make test-offline-c-riscv` / `make test-offline-c-aarch64` / `make inventory-userland-aarch64` | 在客机内编译 C 程序，运行用户态清单并比较结果 |
 
 更多测试目录组织方式见 [测试目录说明](../tests/README.md)；各模块的定向测试入口收束在对应子系统文档末尾。

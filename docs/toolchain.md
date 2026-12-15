@@ -1,6 +1,6 @@
 # BoarOS 工具链与开发环境指南
 
-本文介绍在 Linux 宿主机或 Docker 容器中搭建 BoarOS 构建与运行环境的方法，覆盖 **RISC-V 64**、**LoongArch 64** 与 **AArch64** 三个目标架构，并说明内核类型信息生成工具 `pahole` 的离线构建与常用开发调试命令。
+在 Linux 宿主机上运行 BoarOS，需要为目标架构准备交叉编译器、系统模拟器（Quick Emulator，QEMU）和根盘制作工具。首次运行可以按[快速上手](../README.md#快速上手)选择一个架构。这里说明工具的用途、安装方法和多核配置。
 
 ---
 
@@ -14,7 +14,7 @@
 | **LoongArch 64** | `loongarch64-unknown-linux-gnu-gcc` | `qemu-system-loongarch64` | GNU C11 · 独立运行环境 · LP64S · `kernel-la` |
 | **AArch64** | `aarch64-linux-gnu-gcc` | `qemu-system-aarch64` | GNU C11 · 独立运行环境 · `build/aarch64/Image` |
 
-各构建工具、参考实现与验证程序的上游来源和校验摘要集中记录在[第三方来源与许可](third-party.md)与 [`references/sources.tsv`](../references/sources.tsv)。
+各组件的用途见[第三方来源与许可](third-party.md)，参考版本见[来源清单](../references/sources.tsv)。
 
 ### 内核类型信息工具（`pahole`）的离线构建
 

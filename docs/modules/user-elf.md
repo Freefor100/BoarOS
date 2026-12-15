@@ -88,7 +88,7 @@ flowchart TB
     Top --> Stack --> Mmap --> Interp --> Vdso --> Brk --> Main --> Zero
 ```
 
-- **随机数与熵边界**：设备树 `/chosen/rng-seed` 提供不少于 32 字节材料时，`kernel/random.c` 将其混入 ChaCha20 状态以启用布局随机化，但不记作密码学可信熵（只有 VirtIO RNG 累计输入满 32 字节后 `kernel_random_ready()` 才就绪）。每次 `exec` 均以非阻塞方式生成 16 字节 `AT_RANDOM` 供 `libc` 在进入 `main` 前初始化栈金丝雀（Stack Canary），不阻塞也不改变 `getrandom` 系统调用的等待语义。
+- **启动随机数与可信熵。** 设备树的 `/chosen/rng-seed` 可以为地址布局随机化提供材料。装载程序时，内核会在初始栈中准备 16 字节，辅助向量的 `AT_RANDOM` 条目指向这些字节。C 库在进入 `main()` 前就会读取它们。即使密码学随机数生成器还未就绪，装载过程也会提供这个条目。生成这 16 字节不增加可信熵计数。虚拟随机数设备提供的有效数据和特权程序通过 `RNDADDENTROPY` 申报的熵可以增加计数，达到 256 位后，普通 `getrandom()` 请求才可以取得随机字节。[内核随机数与可信熵](../learning/random-source.md)
 - **栈权限与限额**：
   - 栈默认不可执行（`RW`）；若主 ELF 中最后一个 `PT_GNU_STACK` 带有 `PF_X`，则赋予整个栈 VMA 与初始栈页执行权限（解释器的 `PT_GNU_STACK` 不覆盖主程序设置）。
   - 初始栈 VMA 覆盖参数序列化区并向下预留 **128 KiB**（`KERNEL_ELF_STACK_EXPAND`），初次仅物理映射覆盖参数与最多 **64 KiB** 余量（`KERNEL_ELF_STACK_HEADROOM`）的页面，受 `RLIMIT_STACK`（默认软限 8 MiB）约束；完整初始栈放不进软栈限额或参数/环境变量超出预算时返回 `E2BIG` 并保留原进程映像。
