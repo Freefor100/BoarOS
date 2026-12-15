@@ -18,6 +18,77 @@ static int address_of(const void *p,uint64_t *out) { *out=(uintptr_t)p;return 1;
 static void usage(struct kernel_vma_set *set,uint64_t total,uint64_t data)
 { assert(kernel_vma_set_total_bytes(set)==total*P);assert(kernel_vma_set_data_bytes(set)==data*P); }
 
+static void descending_allocations(void)
+{
+    struct kernel_vma_set *set = NULL, *copy = NULL;
+    struct kernel_vma_edit edit;
+    struct kernel_vma v = {
+        .maximum_permissions = 7, .kind = KERNEL_VMA_KIND_ANONYMOUS,
+        .role = KERNEL_VMA_ROLE_MMAP, .fault_policy = KERNEL_VMA_FAULT_DEMAND_ZERO,
+    };
+    uint64_t top = 1024*P, gap;
+    assert(!kernel_vma_set_create(&heap, &set));
+    /* Each allocation splits into a guard page and a writable range. */
+    for (unsigned i = 1; i <= 48; i++) {
+        assert(!kernel_vma_set_find_topdown_gap(set, 0, P, top, 3*P, &gap));
+        assert(gap == top - 3*i*P);
+        if (i == 24) {
+            struct kernel_vma heap = v, snapshot;
+            heap.role = KERNEL_VMA_ROLE_HEAP;
+            heap.start = P;
+            heap.end = 2*P;
+            heap.flags = KERNEL_VMA_ANON_HISTORY;
+            assert(!kernel_vma_set_insert(set, &heap));
+            heap.start = 2*P;
+            heap.end = 3*P;
+            heap.flags = 0;
+            assert(!kernel_vma_set_insert(set, &heap));
+            assert(!kernel_vma_set_lookup(set, 2*P, &snapshot));
+            assert(kernel_vma_set_mark_anonymous(set, 2*P, kernel_vma_set_generation(set), &snapshot));
+        }
+        v.start = gap;
+        v.end = gap + 3*P;
+        assert(!kernel_vma_set_insert(set, &v));
+        assert(!kernel_vma_set_prepare_protect(set, gap+P, v.end, 3, &edit));
+        assert(!kernel_vma_set_commit_edit(set, &edit));
+    }
+    struct kernel_vma merged;
+    assert(!kernel_vma_set_lookup(set, P, &merged) && merged.end == 3*P);
+    assert(!kernel_vma_set_trim_end(set, P, 3*P, P));
+    usage(set, 144, 96);
+    assert(!kernel_vma_set_prepare_flags(set, top-2*P, top, KERNEL_VMA_GROWSDOWN,
+                                         KERNEL_VMA_GROWSDOWN, &edit));
+    assert(!kernel_vma_set_commit_edit(set, &edit));
+    assert(!kernel_vma_set_find_topdown_gap(set, 0, P, top, P, &gap));
+    assert(gap == top - (3 + KERNEL_VMA_STACK_GUARD_PAGES)*P);
+    assert(!kernel_vma_set_prepare_flags(set, top-2*P, top, KERNEL_VMA_GROWSDOWN, 0, &edit));
+    assert(!kernel_vma_set_commit_edit(set, &edit));
+    v.start = top - 36*P;
+    v.end = v.start + P;
+    assert(!kernel_vma_set_prepare_replace(set, v.start, v.end, NULL, &edit));
+    assert(!kernel_vma_set_commit_edit(set, &edit));
+    assert(!kernel_vma_set_find_topdown_gap(set, 0, P, top, P, &gap) && gap == v.start);
+    assert(!kernel_vma_set_insert(set, &v));
+    /* Switch growth direction while only the low end may have spare slots. */
+    for (unsigned i = 1; i <= 40; i++) {
+        v.start = top + 2*i*P;
+        v.end = v.start + P;
+        assert(!kernel_vma_set_insert(set, &v));
+    }
+    uint32_t n;
+    const struct kernel_vma *suffix = kernel_vma_set_suffix(set, 0, &n);
+    assert(n == 136);
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t start = i < 96 ? top - (48-i/2)*3*P + (i%2)*P : top + (i-95)*2*P;
+        assert(suffix[i].start == start);
+        assert(suffix[i].end == start + ((i<96 && i%2) ? 2*P : P));
+    }
+    assert(!kernel_vma_set_fork(set, &copy, NULL, NULL));
+    usage(copy, 184, 96);
+    assert(!kernel_vma_set_destroy(&copy));
+    assert(!kernel_vma_set_destroy(&set));
+}
+
 static void prepared_edit_boundaries(void)
 {
     struct kernel_vma_set *set = NULL;
@@ -75,6 +146,7 @@ int main(void)
     assert(!physical_page_allocator_init(&pages,&layout)&&!physical_page_allocator_bind_access(&pages,access)&&!physical_page_allocator_finalize(&pages));
     assert(!kernel_heap_init(&heap,&pages,address_of));
     uint64_t baseline=physical_page_available(&pages);
+    descending_allocations();
     prepared_edit_boundaries();
     struct kernel_vma_set *set=0,*copy=0;assert(!kernel_vma_set_create(&heap,&set));
     struct kernel_vma v={.start=P,.end=2*P,.permissions=3,.maximum_permissions=7,

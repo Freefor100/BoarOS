@@ -21,9 +21,11 @@ struct kernel_vma_set {
     struct kernel_vma *entries;
     uint32_t count;
     uint32_t capacity;
+    uint32_t head; /* Free descriptors before entries[0] in the heap allocation. */
+    uint64_t deferred_merge; /* One boundary, or UINT64_MAX for several. */
+    uint64_t packed_start, packed_end;
     uint64_t generation;
     struct vma_usage usage;
-    unsigned deferred_merge;
 };
 
 static int set_valid(const struct kernel_vma_set *set)
@@ -406,7 +408,7 @@ static enum kernel_vma_status reserve_entries(struct kernel_vma_set *set,
         capacity *= 2U;
     }
     status = kernel_heap_resize(set->heap,
-                                set->entries,
+                                set->entries ? set->entries - set->head : NULL,
                                 (size_t)capacity * sizeof(*resized),
                                 (void **)&resized);
     if (status == KERNEL_HEAP_STATUS_EMPTY) {
@@ -415,21 +417,9 @@ static enum kernel_vma_status reserve_entries(struct kernel_vma_set *set,
     if (status != KERNEL_HEAP_STATUS_OK) {
         return KERNEL_VMA_STATUS_STATE;
     }
-    set->entries = resized;
+    set->entries = resized + set->head;
     set->capacity = capacity;
     return KERNEL_VMA_STATUS_OK;
-}
-
-static void erase_entry(struct kernel_vma_set *set, uint32_t index)
-{
-    uint32_t current;
-
-    struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&set->entries[index]);
-    if (attachment) kernel_shm_attachment_close(attachment);
-    for (current = index; current + 1U < set->count; current++) {
-        set->entries[current] = set->entries[current + 1U];
-    }
-    set->count--;
 }
 
 static void move_entries(struct kernel_vma_set *set,
@@ -454,6 +444,61 @@ static void move_entries(struct kernel_vma_set *set,
         set->entries[destination + index - 1U] =
             set->entries[source + index - 1U];
     }
+}
+
+/* Change the index of the unmodified suffix without breaking the contiguous
+ * view borrowed by range walkers. Grow by one slot or contract by any number.
+ * Edits near the low end move the prefix and adjust the array origin instead
+ * of copying every VMA above a newly allocated stack. Redistribute slack
+ * only when the chosen end is full. The caller publishes the new count. */
+static void shift_suffix(struct kernel_vma_set *set, uint32_t to, uint32_t from)
+{
+    if (to == from) return;
+    uint32_t suffix = set->count - from;
+    if (to < from) {
+        if (to < suffix) {
+            uint32_t n = from - to;
+            move_entries(set, n, 0, to);
+            set->entries += n;
+            set->head += n;
+        } else {
+            move_entries(set, to, from, suffix);
+        }
+        return;
+    }
+
+    uint32_t free = set->capacity - set->count;
+    int front = from < suffix;
+    if (free == 1) front = set->head != 0;
+    if (front) {
+        if (!set->head) {
+            /* Just after doubling, keep the new slots on the growing end.
+             * If the direction changes, share the remaining slack. */
+            uint32_t n = free >= set->count ? free : (free + 1) / 2;
+            move_entries(set, n, 0, set->count);
+            set->entries += n;
+            set->head = n;
+        }
+        set->entries--;
+        set->head--;
+        move_entries(set, 0, 1, from);
+    } else {
+        if (free == set->head) {
+            uint32_t n = (free + 1) / 2;
+            set->entries -= n;
+            set->head -= n;
+            move_entries(set, 0, n, set->count);
+        }
+        move_entries(set, to, from, suffix);
+    }
+}
+
+static void erase_entry(struct kernel_vma_set *set, uint32_t index)
+{
+    struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&set->entries[index]);
+    if (attachment) kernel_shm_attachment_close(attachment);
+    shift_suffix(set, index, index + 1U);
+    set->count--;
 }
 
 static enum kernel_vma_status insert_entry(struct kernel_vma_set *set,
@@ -488,7 +533,7 @@ static enum kernel_vma_status insert_entry(struct kernel_vma_set *set,
     if (status != KERNEL_VMA_STATUS_OK) {
         return status;
     }
-    move_entries(set, index + 1U, index, set->count - index);
+    shift_suffix(set, index + 1U, index);
     set->entries[index] = merged;
     struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&merged);
     if (attachment) kernel_shm_attachment_open(attachment);
@@ -512,10 +557,7 @@ static enum kernel_vma_status split_entry(struct kernel_vma_set *set,
     }
     right.start = address;
     set->entries[index].end = address;
-    move_entries(set,
-                 index + 2U,
-                 index + 1U,
-                 set->count - index - 1U);
+    shift_suffix(set, index + 2U, index + 1U);
     set->entries[index + 1U] = right;
     struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&right);
     if (attachment) kernel_shm_attachment_open(attachment);
@@ -539,7 +581,7 @@ static enum kernel_vma_status split_range(struct kernel_vma_set *set,
 }
 
 /* Only entries inside the edit and the two adjacent boundaries can have
- * become mergeable. Compact the unaffected suffix once if a merge succeeds. */
+ * become mergeable. Close all holes left by the merge in one step. */
 static void merge_window(struct kernel_vma_set *set, uint32_t first, uint32_t end)
 {
     if (end-first<2) return;
@@ -558,7 +600,7 @@ static void merge_window(struct kernel_vma_set *set, uint32_t first, uint32_t en
             }
         }
     }
-    move_entries(set,output+1,end,set->count-end);
+    shift_suffix(set, output + 1, end);
     set->count-=end-output-1;
 }
 
@@ -566,6 +608,21 @@ static void merge_all(struct kernel_vma_set *set)
 {
     merge_window(set,0,set->count);
     set->deferred_merge=0;
+}
+
+static void merge_pending(struct kernel_vma_set *set)
+{
+    if (set->deferred_merge == UINT64_MAX) {
+        merge_all(set);
+        return;
+    }
+    /* A fault may have joined two neighbours in the heap. The intervening
+     * edit can move or remove that boundary, so resolve it by address. */
+    uint64_t boundary = set->deferred_merge;
+    set->deferred_merge = 0;
+    uint32_t i = lower_bound(set, boundary);
+    if (i && i < set->count && set->entries[i].start == boundary)
+        merge_window(set, i - 1, i + 1);
 }
 
 enum kernel_vma_status kernel_vma_set_create(
@@ -655,7 +712,7 @@ enum kernel_vma_status kernel_vma_set_destroy_for_task(struct kernel_vma_set **s
             struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(entry);
             if (attachment) kernel_shm_attachment_close_for_task(attachment,task);
         }
-        kernel_heap_release(working->heap, working->entries);
+        kernel_heap_release(working->heap, working->entries - working->head);
         working->entries = 0;
         working->count = 0U;
         working->capacity = 0U;
@@ -664,6 +721,45 @@ enum kernel_vma_status kernel_vma_set_destroy_for_task(struct kernel_vma_set **s
     kernel_heap_release(working->heap, working);
     *set = 0;
     return KERNEL_VMA_STATUS_OK;
+}
+
+static uint64_t unmapped_start(const struct kernel_vma *vma)
+{
+    uint64_t gap = 0;
+    if (kernel_vma_grows_down(vma)) gap = KERNEL_VMA_STACK_GUARD_PAGES * BOAROS_PAGE_SIZE;
+#if defined(BOAROS_ARCH_AARCH64)
+    else if (vma->permissions & KERNEL_MM_GCS) gap = BOAROS_PAGE_SIZE;
+#endif
+    return vma->start > gap ? vma->start - gap : 0;
+}
+
+/* Cache one run of consecutive, unguarded mappings by address. A split or
+ * permission change can turn a single stack allocation into several VMAs
+ * without creating any free space. No slot number survives an edit. */
+static void note_occupied(struct kernel_vma_set *set, const struct kernel_vma *vma)
+{
+    /* brk grows independently from the other end of the address space. */
+    if (vma->role != KERNEL_VMA_ROLE_MMAP || unmapped_start(vma) != vma->start) return;
+    if (vma->end == set->packed_start) {
+        set->packed_start = vma->start;
+    } else if (vma->start == set->packed_end) {
+        set->packed_end = vma->end;
+    } else {
+        set->packed_start = vma->start;
+        set->packed_end = vma->end;
+    }
+}
+
+/* Keep the part above a new hole, visited first by the next top-down scan. */
+static void forget_occupied(struct kernel_vma_set *set, uint64_t start, uint64_t end)
+{
+    if (start >= set->packed_end || end <= set->packed_start) return;
+    if (end < set->packed_end)
+        set->packed_start = end;
+    else if (start > set->packed_start)
+        set->packed_end = start;
+    else
+        set->packed_start = set->packed_end = 0;
 }
 
 enum kernel_vma_status kernel_vma_set_insert(
@@ -683,6 +779,7 @@ enum kernel_vma_status kernel_vma_set_insert(
         /* 相邻合并不改变原用量；成功后只计本次新增区间。 */
         account_bytes(&set->usage, vma, vma->end - vma->start, 1);
         account_shared_mapping(vma,vma->end-vma->start,1);
+        note_occupied(set, vma);
         set->generation++;
     }
     return status;
@@ -726,16 +823,6 @@ enum kernel_vma_status kernel_vma_set_backing_in_use(
     return KERNEL_VMA_STATUS_OK;
 }
 
-static uint64_t unmapped_start(const struct kernel_vma *vma)
-{
-    uint64_t gap = 0;
-    if (kernel_vma_grows_down(vma)) gap = KERNEL_VMA_STACK_GUARD_PAGES * BOAROS_PAGE_SIZE;
-#if defined(BOAROS_ARCH_AARCH64)
-    else if (vma->permissions & KERNEL_MM_GCS) gap = BOAROS_PAGE_SIZE;
-#endif
-    return vma->start > gap ? vma->start - gap : 0;
-}
-
 enum kernel_vma_status kernel_vma_set_rebind_backing(struct kernel_vma_set *set,
     const void *old, void *replacement)
 {
@@ -744,7 +831,7 @@ enum kernel_vma_status kernel_vma_set_rebind_backing(struct kernel_vma_set *set,
     for (uint32_t i=0;i<set->count;i++) {
         if (set->entries[i].backing!=old) continue;
         set->entries[i].backing=replacement;
-        set->deferred_merge=1;
+        set->deferred_merge=UINT64_MAX;
     }
     set->generation++;
     return KERNEL_VMA_STATUS_OK;
@@ -812,7 +899,12 @@ enum kernel_vma_status kernel_vma_set_find_topdown_gap(
             *address = cursor - length;
             return KERNEL_VMA_STATUS_OK;
         }
-        if (unmapped_start(entry) < cursor) {
+        /* Test the gap above this entry first. If its start lies within the
+         * packed run, jump past all interior permission fragments at once. */
+        if (entry->start > set->packed_start && entry->start < set->packed_end) {
+            if (cursor > set->packed_start) cursor = set->packed_start;
+            index = lower_bound(set, set->packed_start);
+        } else if (unmapped_start(entry) < cursor) {
             cursor = unmapped_start(entry);
         }
     }
@@ -1225,8 +1317,8 @@ static enum kernel_vma_status remove_range(struct kernel_vma_set *set,
         if (attachment) kernel_shm_attachment_close(attachment);
     }
     if (keep_left) set->entries[first].end = start;
-    /* Move the unaffected suffix once, even when both boundaries split. */
-    move_entries(set, output, last, remaining);
+    /* Resize once, even when both boundaries split. */
+    shift_suffix(set, output, last);
     if (keep_right) set->entries[output - 1] = right;
     set->count = output + remaining;
     set->usage = usage;
@@ -1261,7 +1353,8 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
     if (edit->kind == KERNEL_VMA_EDIT_REMOVE) {
         status = remove_range(set, edit->start, edit->end, first, last);
         if (status != KERNEL_VMA_STATUS_OK) return status;
-        if (set->deferred_merge) merge_all(set);
+        forget_occupied(set, edit->start, edit->end);
+        if (set->deferred_merge) merge_pending(set);
         set->generation++;
         return KERNEL_VMA_STATUS_OK;
     }
@@ -1309,7 +1402,7 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
             struct kernel_shm_attachment *attachment = kernel_vma_shm_attachment(&edit->replacement);
             if (attachment) kernel_shm_attachment_open(attachment);
         } else {
-            move_entries(set, first, last, set->count - last);
+            shift_suffix(set, first, last);
             set->count -= last - first;
             status = insert_entry(set, &edit->replacement, first);
             if (status != KERNEL_VMA_STATUS_OK) {
@@ -1319,10 +1412,15 @@ enum kernel_vma_status kernel_vma_set_commit_edit(
         }
         account_bytes(&usage, &edit->replacement, edit->end - edit->start, 1);
     }
-    if (set->deferred_merge)
-        merge_all(set);
-    else if (edit->kind != KERNEL_VMA_EDIT_REPLACE)
+    if (edit->kind == KERNEL_VMA_EDIT_REPLACE ||
+        (edit->flags_mask & KERNEL_VMA_GROWSDOWN)
+#if defined(BOAROS_ARCH_AARCH64)
+        || (edit->permissions & KERNEL_MM_GCS)
+#endif
+       ) forget_occupied(set, edit->start, edit->end);
+    if (edit->kind != KERNEL_VMA_EDIT_REPLACE)
         merge_window(set,first ? first-1 : 0,last<set->count ? last+1 : last);
+    if (set->deferred_merge) merge_pending(set);
     set->usage = usage;
     set->generation++;
     return KERNEL_VMA_STATUS_OK;
@@ -1406,9 +1504,10 @@ int kernel_vma_set_mark_anonymous(struct kernel_vma_set *set, uint64_t address,
     uint32_t flags = vma_flags(entry);
     if (!(flags & KERNEL_VMA_ANON_HISTORY)) {
         __atomic_store_n(&entry->flags, flags | KERNEL_VMA_ANON_HISTORY, __ATOMIC_RELAXED);
-        if ((index>1 && can_merge(entry-1,entry)) ||
-            (index<set->count && can_merge(entry,entry+1)))
-            set->deferred_merge=1;
+        if (index>1 && can_merge(entry-1,entry))
+            set->deferred_merge = set->deferred_merge ? UINT64_MAX : entry->start;
+        if (index<set->count && can_merge(entry,entry+1))
+            set->deferred_merge = set->deferred_merge ? UINT64_MAX : entry->end;
     }
     snapshot->flags |= KERNEL_VMA_ANON_HISTORY;
     return 1;
@@ -1437,6 +1536,7 @@ enum kernel_vma_status kernel_vma_set_trim_end(
     struct vma_usage usage = set->usage;
     account_bytes(&usage, &set->entries[index], old_end - new_end, 0);
     account_shared_mapping(&set->entries[index],old_end-new_end,0);
+    forget_occupied(set, new_end, old_end);
     if (new_end == start) {
         erase_entry(set, index);
     } else {
