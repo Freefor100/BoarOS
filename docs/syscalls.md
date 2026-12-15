@@ -315,7 +315,7 @@
 | [`io_getevents`](syscalls/events.md#io_getevents) | 4，已接入 | 4，已接入 | 4，已接入 | 从 AIO 完成环收取 `[min_nr, nr]` 个 `io_event`（可选相对 `timespec` 超时）；无新事件时被信号唤醒返回 `-EINTR`。 |
 | [`eventfd2`](syscalls/events.md#eventfd2) | 19，已接入 | 19，已接入 | 19，已接入 | 创建带初始 `32` 位计数器的 64 位事件累加描述符；支持 `EFD_SEMAPHORE(1)`、`EFD_NONBLOCK` 与 `EFD_CLOEXEC`。 |
 | [`epoll_create1`](syscalls/events.md#epoll_create1) | 20，已接入 | 20，已接入 | 20，已接入 | 创建 epoll 事件监听实例；`flags` 支持 `0` 或 `EPOLL_CLOEXEC(0x80000)`。 |
-| [`epoll_ctl`](syscalls/events.md#epoll_ctl) | 21，已接入 | 21，已接入 | 21，已接入 | 支持 `EPOLL_CTL_ADD/DEL/MOD` 管理最大嵌套 `4` 层的目标描述符集合（支持 `EPOLLET` 边缘触发与 `EPOLLONESHOT`，含 `POLLERR/HUP`）；尚未实现 `EPOLLEXCLUSIVE`/`EPOLLWAKEUP` 互斥/唤醒语义。 |
+| [`epoll_ctl`](syscalls/events.md#epoll_ctl) | 21，已接入 | 21，已接入 | 21，已接入 | 支持 `EPOLL_CTL_ADD/DEL/MOD` 管理最大嵌套 `4` 层的目标描述符集合（支持 `EPOLLET` 边缘触发与 `EPOLLONESHOT`，含 `POLLERR/HUP`）；支持 `EPOLLEXCLUSIVE` 独占唤醒；`EPOLLWAKEUP` 尚无电源管理行为。 |
 | [`epoll_pwait`](syscalls/events.md#epoll_pwait) | 22，已接入 | 22，已接入 | 22，已接入 | 原子切换临时信号掩码并在毫秒级超时内收集至多 `maxevents` 个就绪事件，信号打断返回 `-EINTR`。 |
 | [`inotify_init1`](syscalls/events.md#inotify_init1) | 26，已接入 | 26，已接入 | 26，已接入 | 创建文件目录变动监视实例；支持 `IN_NONBLOCK` 与 `IN_CLOEXEC`（每真实 UID 上限 `128` 组）。 |
 | [`inotify_add_watch`](syscalls/events.md#inotify_add_watch) | 27，已接入 | 27，已接入 | 27，已接入 | 在指定 `inotify` 实例内监控路径（支持完整标准 `IN_*` 事件掩码与 `IN_ONLYDIR/DONT_FOLLOW/EXCL_UNLINK/MASK_CREATE/MASK_ADD/ONESHOT`，`FIONREAD` 可查积压字节数）。 |

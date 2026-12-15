@@ -25,6 +25,9 @@
 #include <stdint.h>
 
 #define KERNEL_EPOLL_MAX_NESTS 4U
+#define EPOLL_DIRECTIONS (KERNEL_EPOLLIN | KERNEL_EPOLLOUT)
+#define EPOLL_EXCLUSIVE_ALLOWED (EPOLL_DIRECTIONS | KERNEL_EPOLLERR | KERNEL_EPOLLHUP | \
+                                 KERNEL_EPOLLET | KERNEL_EPOLLWAKEUP | KERNEL_EPOLLEXCLUSIVE)
 #define KERNEL_EPOLL_MAX_EVENTS ((int32_t)(INT32_MAX / sizeof(struct linux_epoll_event)))
 
 /* Head and tail can be sampled as a hint before acquiring state. Only
@@ -66,15 +69,20 @@ static void epoll_item_put(struct kernel_epoll_item *item)
     if (release) epoll_item_free(item, NULL);
 }
 
-static void epoll_notify(struct kernel_epoll *epoll)
+static int epoll_begin_notification(struct kernel_epoll *epoll)
 {
     /* Registration precedes the waiter's final ready check. With no observer
      * the ready list itself retains the event for later poll or delivery. */
-    if (!kernel_wait_queue_registrations(&epoll->wait_queue)) return;
+    if (!kernel_wait_queue_registrations(&epoll->wait_queue)) return 0;
     uint64_t sequence = kernel_wait_notification_sequence();
-    if (sequence && epoll->notification_sequence == sequence) return;
+    if (sequence && epoll->notification_sequence == sequence) return 0;
     epoll->notification_sequence = sequence;
-    epoll_state_notify(&epoll->wait_queue);
+    return 1;
+}
+
+static void epoll_notify(struct kernel_epoll *epoll)
+{
+    if (epoll_begin_notification(epoll)) epoll_state_notify(&epoll->wait_queue);
 }
 
 static void epoll_publish_ready_locked(struct kernel_epoll_item *item)
@@ -118,6 +126,48 @@ static void kernel_epoll_wait_callback(struct kernel_wait_node *node, uint32_t r
         !(event & (item->events | KERNEL_POLLERR | KERNEL_POLLHUP))) return;
     epoll_publish_ready_locked(item);
     epoll_state_release(&irq);
+}
+
+/* Each source cursor owns its own claims. A passive epoll instance still
+ * queues the event but does not take the wake meant for a blocked waiter.
+ * Only epoll_pwait uses default task nodes on this queue; poll/select use
+ * separate registrations and an outer epoll uses a callback. */
+static unsigned epoll_exclusive_wake(struct kernel_wait_node *node, uint64_t event,
+                                     unsigned claimed)
+{
+    EPOLL_STATE(irq);
+    struct kernel_epoll_item *item = node->context;
+    if (!item->linked) return 0;
+    unsigned interest = item->events & EPOLL_DIRECTIONS;
+    /* An unkeyed wake can cover different conditions on one wait queue.
+     * Never let an output-only subscription suppress an input waiter. */
+    unsigned group = 1U << interest;
+    if (event && item->target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+        unsigned direction = event & EPOLL_DIRECTIONS;
+        if (!(event & (interest | KERNEL_POLLERR | KERNEL_POLLHUP))) return 0;
+        /* Like Linux, a single keyed direction can consume its own wake.
+         * Combined directions can notify more than one subscriber. */
+        if (!direction) group = 1U;
+        else if (direction != EPOLL_DIRECTIONS && (direction & interest))
+            group = 1U << direction;
+        else group = 0;
+    }
+    if (claimed & group) return 0;
+    struct kernel_epoll *epoll = item->epoll;
+    item->notification_generation++;
+    epoll_ready_add(epoll, item, epoll->scan_owner != NULL);
+    /* Duplicate descriptors may share this epoll. Record each ready item,
+     * but visit its observer list only once per source notification. */
+    if (!epoll_begin_notification(epoll)) return 0;
+    struct kernel_wait_cursor cursor;
+    if (!kernel_wait_cursor_prepare(&epoll->wait_queue, &cursor)) return 0;
+
+    /* A borrowed source node protects the subscription, and the captured
+     * cursor protects the observer queue. Never call back under state. */
+    uintptr_t saved = epoll_state_unlock_wait(&irq);
+    int woke = kernel_wait_cursor_wake_one_owner(&cursor);
+    arch_interrupt_restore(saved);
+    return woke ? group : 0;
 }
 
 static void epoll_remove_from_ready_list(struct kernel_epoll *epoll, struct kernel_epoll_item *item)
@@ -547,6 +597,10 @@ enum kernel_files_status kernel_files_epoll_ctl(
 
     switch (op) {
     case KERNEL_EPOLL_CTL_ADD: {
+        if ((events & KERNEL_EPOLLEXCLUSIVE) && (nested || (events & ~EPOLL_EXCLUSIVE_ALLOWED))) {
+            *linux_result = -KERNEL_EINVAL;
+            break;
+        }
         /* 分配允许换任务；候选尚未发布，图与重复key必须在它之后检查。 */
         int socket_target = target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET;
         item = NULL;
@@ -569,6 +623,10 @@ enum kernel_files_status kernel_files_epoll_ctl(
         item->data = data;
         kernel_wait_node_init_callback(&item->wait_node, kernel_epoll_wait_callback, item);
         item->wait_node.event_mask=kernel_signal_fd_mask(target_file);
+        /* A signal queue can be shared by distinct masks and recipients.
+         * Its filtered observers must not suppress each other's events. */
+        if ((events & KERNEL_EPOLLEXCLUSIVE) && !item->wait_node.event_mask)
+            item->wait_node.exclusive = epoll_exclusive_wake;
         if (socket_target)
             item->wait_node.readiness_mask = events | KERNEL_POLLERR | KERNEL_POLLHUP;
         int error = 0;
@@ -634,11 +692,19 @@ enum kernel_files_status kernel_files_epoll_ctl(
         break;
     }
     case KERNEL_EPOLL_CTL_MOD: {
+        if (events & KERNEL_EPOLLEXCLUSIVE) {
+            *linux_result = -KERNEL_EINVAL;
+            break;
+        }
         EPOLL_STATE(irq);
         item = epoll_find_item(epoll, (int)fd, target_file);
         if (!item) {
             epoll_state_release(&irq);
             *linux_result = -KERNEL_ENOENT;
+            break;
+        }
+        if (item->events & KERNEL_EPOLLEXCLUSIVE) {
+            *linux_result = -KERNEL_EINVAL;
             break;
         }
         item->events = events;

@@ -155,7 +155,14 @@ enum kernel_scheduler_status kernel_wait_node_remove_sync(struct kernel_wait_nod
 enum kernel_scheduler_status kernel_wait_queue_wake_all(struct kernel_wait_queue *q)
 {
     if (!notification_depth++) notification_sequence++;
-    for(struct kernel_wait_node *n=q->head;n;n=n->next) { if(n->callback) { callbacks++; n->callback(n,0,0); } else if(n->task) task_wakes++; }
+    unsigned claimed=0;
+    for(struct kernel_wait_node *n=q->head;n;n=n->next) {
+        if(n->callback) {
+            callbacks++;
+            if(n->exclusive) claimed|=n->exclusive(n,0,claimed);
+            else n->callback(n,0,0);
+        } else if(n->task) task_wakes++;
+    }
     notification_depth--;
     return KERNEL_SCHEDULER_STATUS_OK;
 }
@@ -169,6 +176,12 @@ void kernel_wait_cursor_wake(struct kernel_wait_cursor *cursor,int all)
     (void)all;struct kernel_wait_queue *q=cursor->queue;
     CHECK(q && q->borrows && !kernel_cpu_current()->raw_locks);
     kernel_wait_queue_wake_all(q);q->borrows--;*cursor=(struct kernel_wait_cursor){0};
+}
+int kernel_wait_cursor_wake_one_owner(struct kernel_wait_cursor *cursor)
+{
+    unsigned before = task_wakes;
+    kernel_wait_cursor_wake(cursor, 1);
+    return task_wakes != before;
 }
 int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
     struct kernel_wait_notification *notification, uint64_t event)
@@ -607,9 +620,9 @@ static void complete_pollfree(struct kernel_wait_node *node)
     node->references--;source->borrows--;source->closed=1;
     CHECK(!kernel_wait_queue_destroy(source));
 }
-static void pollfree_during_delete(void)
+static void pollfree_during_delete(uint32_t mode)
 {
-    setup(0);
+    setup(mode);
     struct kernel_wait_node *node=target_wait[0].head;
     CHECK(node);
     /* A captured POLLFREE callback can finish and release its source while
@@ -629,14 +642,15 @@ static void replace_during_callback_drain(struct kernel_wait_node *node)
     CHECK(!kernel_files_epoll_ctl(&files,0,KERNEL_EPOLL_CTL_DEL,1,0,0,&result) && result==-KERNEL_ENOENT);
     control(KERNEL_EPOLL_CTL_ADD,KERNEL_EPOLLET,87);
     readable[0]=0;
-    node->callback(node,KERNEL_WAIT_WOKEN,KERNEL_EPOLLIN);
+    if (node->exclusive) CHECK(!node->exclusive(node,KERNEL_EPOLLIN,0));
+    else node->callback(node,KERNEL_WAIT_WOKEN,KERNEL_EPOLLIN);
     node->references--;
     target_wait[0].borrows--;
 }
 
-static void delete_publication(void)
+static void delete_publication(uint32_t mode)
 {
-    setup(KERNEL_EPOLLET);
+    setup(mode);
     struct kernel_wait_node *node=target_wait[0].head;
     CHECK(node);
     node->references=1;
@@ -680,6 +694,78 @@ static void close_with_borrowed_callback(void)
         teardown();
     }
     puts("PASS epoll close retains the target association until the old cursor returns");
+}
+
+static void count_passive(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
+{
+    CHECK(!reason && !event);
+    ++*(unsigned *)node->context;
+}
+
+static void exclusive_aliases(void)
+{
+    uint32_t mode=KERNEL_EPOLLET | KERNEL_EPOLLEXCLUSIVE;
+    setup(mode);
+    struct linux_epoll_event out[2];
+    CHECK(wait_events(out,2)==1);
+    readable[0]=0;
+    fds[3]=fds[1];
+    CHECK(!kernel_open_file_acquire(fds[3]));
+    int64_t result;
+    CHECK(!kernel_files_epoll_ctl(&files,0,KERNEL_EPOLL_CTL_ADD,3,mode | KERNEL_EPOLLIN,43,&result) && !result);
+    unsigned visits=0;
+    struct kernel_wait_node observer;
+    kernel_wait_node_init_callback(&observer,count_passive,&visits);
+    kernel_wait_queue_add(&epfile.epoll->wait_queue,&observer);
+    readable[0]=1;
+    CHECK(!kernel_wait_queue_wake_all(&target_wait[0]) && visits==1);
+    CHECK(wait_events(out,2)==2 && out[0].data==42 && out[1].data==43);
+    kernel_wait_queue_remove(&observer);
+    CHECK(!kernel_open_file_release(&fds[3]));
+    teardown();
+    puts("PASS epoll exclusive aliases: two ready entries, one trip through observers");
+}
+
+static void exclusive_waiters(void)
+{
+    /* Queue order: passive, two exclusive contenders, ordinary observer.
+     * No sleep-based ordering. The real token race is in tests/host/wait.c. */
+    setup(KERNEL_EPOLLET | KERNEL_EPOLLEXCLUSIVE);
+    struct linux_epoll_event out;
+    CHECK(wait_events(&out,1)==1);
+    readable[0]=0;
+    struct kernel_open_file_description group[3]={0};
+    struct kernel_wait_node owners[3]={0};
+    int64_t result;
+    for(unsigned i=0;i<3;i++) {
+        group[i].kind=KERNEL_OPEN_FILE_KIND_EPOLL;
+        group[i].references=1;
+        CHECK(!kernel_epoll_create(&heap,&group[i].epoll));
+        group[i].epoll->file=&group[i];
+        fds[3+i]=&group[i];
+        uint32_t mode=KERNEL_EPOLLIN | KERNEL_EPOLLET;
+        if(i<2) mode|=KERNEL_EPOLLEXCLUSIVE;
+        CHECK(!kernel_files_epoll_ctl(&files,3+i,KERNEL_EPOLL_CTL_ADD,1,mode,10+i,&result) && !result);
+        owners[i].task=host_task;
+        owners[i].generation=1;
+        kernel_wait_queue_add(&group[i].epoll->wait_queue,&owners[i]);
+    }
+    readable[0]=1;
+    unsigned before=task_wakes;
+    CHECK(!kernel_wait_queue_wake_all(&target_wait[0]));
+    CHECK(task_wakes==before+2);
+    CHECK(group[0].epoll->ready_head && !group[1].epoll->ready_head && group[2].epoll->ready_head);
+    CHECK(wait_events(&out,1)==1 && out.data==42);
+    CHECK(!kernel_files_epoll_ctl(&files,3,KERNEL_EPOLL_CTL_DEL,1,0,0,&result) && !result);
+    CHECK(!kernel_wait_queue_wake_all(&target_wait[0]));
+    CHECK(task_wakes==before+4 && !group[0].epoll->ready_head && group[1].epoll->ready_head);
+    for(unsigned i=0;i<3;i++) {
+        kernel_wait_queue_remove(&owners[i]);
+        CHECK(!kernel_open_file_release(&fds[3+i]));
+    }
+    teardown();
+    CHECK(!target_wait[0].head && !target_wait[0].borrows && !target_wait[0].registrations);
+    puts("PASS epoll exclusive: passive ready, one contender, ordinary observer, DEL handoff");
 }
 
 static void epoll_single_waiter(void)
@@ -782,15 +868,21 @@ static void stale_stream_snapshot(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "stale-stream")) {
+        exclusive_waiters();
+        exclusive_aliases();
         stale_stream_snapshot();
         return 0;
     }
     candidate_retirement();
     scan_admission();
     socket_registration();
-    pollfree_during_delete();
-    delete_publication();
+    pollfree_during_delete(0);
+    pollfree_during_delete(KERNEL_EPOLLEXCLUSIVE);
+    delete_publication(KERNEL_EPOLLET);
+    delete_publication(KERNEL_EPOLLET | KERNEL_EPOLLEXCLUSIVE);
     close_with_borrowed_callback();
+    exclusive_waiters();
+    exclusive_aliases();
     epoll_single_waiter();
     retiring_target();
     unsigned services=service_entries;

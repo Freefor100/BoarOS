@@ -76,7 +76,9 @@
   ```c
   int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
   ```
-- **支持范围与限制**：支持 `EPOLL_CTL_ADD(1)`、`DEL(2)`、`MOD(3)`；监控对象覆盖一切可轮询内核 FD（常规文件/块设备返 `-EPERM`，`O_PATH` 返 `-EBADF`）。完整支持 **`EPOLLET(1U<<31)`**（边缘触发）与 **`EPOLLONESHOT(1U<<30)`**，隐含关注 `EPOLLERR`/`EPOLLHUP`。**最大嵌套 4 层**（自加 `-EINVAL`，成环或超深 `-ELOOP`）。**`EPOLLEXCLUSIVE` 与 `EPOLLWAKEUP` 尚无专用互斥或唤醒锁行为**。
+- **支持范围与限制**：支持 `EPOLL_CTL_ADD(1)`、`DEL(2)`、`MOD(3)`；监控对象覆盖一切可轮询内核 FD（常规文件/块设备返 `-EPERM`，`O_PATH` 返 `-EBADF`）。完整支持 **`EPOLLET(1U<<31)`**（边缘触发）与 **`EPOLLONESHOT(1U<<30)`**，隐含关注 `EPOLLERR`/`EPOLLHUP`。**最大嵌套 4 层**（自加 `-EINVAL`，成环或超深 `-ELOOP`）。`EPOLLWAKEUP` 尚无电源管理行为。
+- **独占唤醒**：`EPOLLEXCLUSIVE` 仅可用于 `ADD` 非 epoll 目标，可与 `IN/OUT/ERR/HUP/ET/WAKEUP` 组合。修改独占登记须先 `DEL` 再 `ADD`，直接 `MOD` 返回 `-EINVAL`。
+  同一监听套接字的一次连接通知会唤醒所有普通订阅者，并在同方向的独占订阅者中选出一个正在等待的实例。排在前面但无人等待的实例仍记录就绪；观察该实例的 `poll` 或外层 epoll 不占用这个名额。无方向提示时按读写兴趣分组，混合方向通知和共享信号队列可唤醒多个实例。
 
 ## `epoll_pwait`
 

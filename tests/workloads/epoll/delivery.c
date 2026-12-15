@@ -51,6 +51,48 @@ static void control_boundaries(void)
     puts("EPOLL PASS control descriptor and error order");
 }
 
+static void exclusive_control(void)
+{
+    int ep[2], p[2];
+    struct epoll_event event = {.events = EPOLLIN | EPOLLEXCLUSIVE}, out;
+    const unsigned invalid[] = {EPOLLONESHOT, EPOLLPRI, EPOLLRDHUP, 1U << 24};
+    CHECK(!pipe(p));
+    for (unsigned i = 0; i < 2; ++i) {
+        ep[i] = epoll_create1(0);
+        CHECK(ep[i] >= 0);
+    }
+
+    CHECK(epoll_ctl(ep[0], EPOLL_CTL_ADD, ep[1], &event) == -1 && errno == EINVAL);
+    CHECK(epoll_ctl(ep[0], EPOLL_CTL_MOD, p[0], &event) == -1 && errno == EINVAL);
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        event.events = EPOLLIN | EPOLLEXCLUSIVE | invalid[i];
+        CHECK(epoll_ctl(ep[0], EPOLL_CTL_ADD, p[0], &event) == -1 && errno == EINVAL);
+    }
+    event.events = EPOLLIN | EPOLLEXCLUSIVE;
+    CHECK(!epoll_ctl(ep[0], EPOLL_CTL_ADD, p[0], &event));
+    CHECK(epoll_ctl(ep[0], EPOLL_CTL_ADD, p[0], &event) == -1 && errno == EEXIST);
+    event.events = EPOLLIN;
+    CHECK(epoll_ctl(ep[0], EPOLL_CTL_MOD, p[0], &event) == -1 && errno == EINVAL);
+    event.events = EPOLLIN | EPOLLEXCLUSIVE | EPOLLET | EPOLLWAKEUP | EPOLLERR | EPOLLHUP;
+    event.data.u64 = 1;
+    CHECK(!epoll_ctl(ep[1], EPOLL_CTL_ADD, p[0], &event));
+
+    /* No blocked epoll_wait can consume the wake. Both instances must
+     * still retain readiness; only the level-triggered one repeats. */
+    CHECK(write(p[1], "x", 1) == 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(epoll_wait(ep[i], &out, 1, 0) == 1 && out.events == EPOLLIN && out.data.u64 == i);
+        CHECK(epoll_wait(ep[i], &out, 1, 0) == !i);
+    }
+    CHECK(!epoll_ctl(ep[0], EPOLL_CTL_DEL, p[0], NULL));
+    CHECK(!epoll_wait(ep[0], &out, 1, 0));
+    CHECK(!epoll_ctl(ep[0], EPOLL_CTL_ADD, p[0], &event));
+    CHECK(epoll_wait(ep[0], &out, 1, 0) == 1 && out.data.u64 == 1);
+    CHECK(!close(ep[0]) && !close(p[0]) && !close(p[1]));
+    CHECK(!epoll_wait(ep[1], &out, 1, 0) && !close(ep[1]));
+    puts("EPOLL PASS exclusive control and passive LT/ET readiness");
+}
+
 static void wait_boundaries(void)
 {
     /* Empty set: a large capacity exercises range checks without allocating
@@ -228,6 +270,7 @@ int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     control_boundaries();
+    exclusive_control();
     wait_boundaries();
     const unsigned modes[] = {0, EPOLLET, EPOLLONESHOT};
     const char *names[] = {"LT", "ET", "ONESHOT"};
