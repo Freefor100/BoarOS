@@ -56,8 +56,17 @@ static struct inotify_group *new_group(void)
 static int new_mark(struct inotify_group *g,struct kernel_vfs_instance *instance,uint64_t inode,unsigned mask)
 {
     struct inotify_mark *m=allocate(sizeof(*m));memset(m,0xa5,sizeof(*m));m->heap=&heap;
+    unsigned char *ring=g->ring ? NULL : allocate(IN_RING_SIZE);
+    if (ring) memset(ring,0xa5,IN_RING_SIZE);
     KERNEL_RAW_SCOPE(guard,&notify_lock);
-    int wd=watch_install(g,instance,inode,mask,m);
+    if (!g->ring) {
+        unsigned char *none=NULL;
+        unsigned previous=g->next_wd;
+        assert(watch_install(g,instance,inode,mask,m,&none)==-KERNEL_ENOMEM);
+        assert(!g->marks && !g->mark_count && g->next_wd==previous);
+    }
+    int wd=watch_install(g,instance,inode,mask,m,&ring);
+    assert(!ring);
     assert(wd>0);
     return wd;
 }

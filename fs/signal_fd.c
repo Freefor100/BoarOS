@@ -75,13 +75,10 @@ enum kernel_files_status kernel_files_signalfd(struct kernel_files *files,struct
     signal->file.open_flags=2|(flags&04000U);signal->mask=mask;
     kernel_mutex_init(&signal->file.offset_lock,10,(uintptr_t)signal);
     struct kernel_open_file_description *owner=&signal->file;
-    uint32_t slot;int error;
-    enum kernel_files_status status=kernel_files_find_free_fd(files,&slot,&error);
-    if(status||error){if(kernel_open_file_release(&owner))__builtin_trap();*result=error;return status;}
-    KERNEL_FILES_RESERVATION_SCOPE(reservation);reservation.files=files;reservation.fd=slot;
-    status=kernel_files_install_new_owned_at(files,slot,(flags&02000000U)?KERNEL_FILES_FD_CLOEXEC:0,&owner);
-    if(status){if(kernel_open_file_release(&owner))__builtin_trap();return status;}
-    reservation.files=0;*result=slot;return 0;
+    enum kernel_files_status status = kernel_files_install_ready(files,
+        (flags & 02000000U) ? KERNEL_FILES_FD_CLOEXEC : 0, &owner, result);
+    if (owner && kernel_open_file_release(&owner)) __builtin_trap();
+    return status;
 }
 const uint64_t *kernel_signal_fd_mask(struct kernel_open_file_description *file)
 { return file->kind==KERNEL_OPEN_FILE_KIND_SIGNALFD?&((struct kernel_signal_fd *)file)->mask:0; }

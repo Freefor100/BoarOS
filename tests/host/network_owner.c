@@ -174,12 +174,6 @@ void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_r
 {
     if(lock==&socket_state_lock) {
         state_acquires++;
-        /* unix_lookup owns its target reference before connect reacquires the
-         * endpoint lock. Close exactly at that ownership boundary. */
-        if(lookup_close_target && lookup_close_target->unix_references==2 && !kernel_cpu_current()->raw_locks) {
-            struct kernel_socket *target=lookup_close_target;lookup_close_target=NULL;
-            kernel_socket_destroy(target);lookup_close_done++;
-        }
     }
     if(reservation_actor==2)reservation_arrive();
     __real_kernel_raw_lock_acquire(lock,guard);
@@ -439,6 +433,15 @@ enum kernel_signal_status kernel_signal_send_task(struct kernel_task *task, uint
 { (void)task; (void)signal; (void)sender; abort(); }
 enum kernel_heap_status kernel_heap_allocate_zeroed(struct kernel_heap *heap, size_t n, size_t size, void **out)
 { CHECK(heap == &test_heap);
+  /* Close after unix_lookup pins the listener, before the child is
+   * published under the descriptor graph lock. */
+  if (lookup_close_target && size==sizeof(struct kernel_socket)) {
+      struct kernel_socket *target=lookup_close_target;
+      CHECK(target->unix_references==2 && !kernel_cpu_current()->raw_locks);
+      lookup_close_target=NULL;
+      kernel_socket_destroy(target);
+      lookup_close_done++;
+  }
   if(accept_binding_probe && size==sizeof(struct kernel_socket)) {
       struct kernel_socket *listener=accept_binding_probe;accept_binding_probe=NULL;
       CHECK(!kernel_socket_set_bound_device(listener,"eth0"));accept_binding_changed++;

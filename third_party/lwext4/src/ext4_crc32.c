@@ -1007,23 +1007,56 @@ static uint32_t crc32c_multiply(uint32_t residue, uint32_t factor)
 uint32_t ext4_crc32c_replace(uint32_t crc, const uint8_t *before,
 			  const uint8_t *after, uint32_t length, uint32_t factor)
 {
-	uint32_t delta = crc32c(0, before, length) ^ crc32c(0, after, length);
-	return crc ^ crc32c_multiply(delta, factor);
+	/* CRC(0, A) ^ CRC(0, B) = CRC(0, A ^ B). Fold aligned directory
+	 * edits once. Inode timestamps can start four bytes into a word. */
+	uint32_t delta = 0;
+	if (!(((uintptr_t)before | (uintptr_t)after) & 7U)) {
+		while (length >= 8) {
+			uint64_t a = *(const crc32c_pair *)(const void *)before;
+			uint64_t b = *(const crc32c_pair *)(const void *)after;
+			delta = crc32c_fold_pair(delta, a ^ b);
+			before += 8;
+			after += 8;
+			length -= 8;
+		}
+	}
+	while (length--) {
+		delta = crc32c_slices[0][(delta ^ *before++ ^ *after++) & 0xff] ^ (delta >> 8);
+	}
+	return delta ? crc ^ crc32c_multiply(delta, factor) : crc;
 }
 
 uint32_t ext4_crc32c_change_byte(uint32_t crc, uint8_t changed, uint16_t suffix)
 {
-	/* Each entry advances the residue by 2^i zero bytes. A 64 KiB
-	 * filesystem block has at most 65535 bytes after the edited byte. */
-	static const uint32_t powers[] = {
-		0x00800000U, 0x00008000U, 0x82f63b78U, 0x6ea2d55cU,
-		0x18b8ea18U, 0x510ac59aU, 0xb82be955U, 0xb8fdb1e7U,
-		0x88e56f72U, 0x74c360a4U, 0xe4172b16U, 0x0d65762aU,
-		0x35d73a62U, 0x28461564U, 0xbf455269U, 0xe2ea32dcU,
+	/* Slice n includes n trailing zero bytes. Factor the remaining
+	 * suffix as 8*a + 128*b + 2048*c. Entry i is the CRC32C of
+	 * i*stride zero bytes starting at the polynomial identity 0x80000000. */
+	static const uint32_t advance8[] = {
+		0x80000000U, 0x6ea2d55cU, 0x18b8ea18U, 0x9957c0a6U,
+		0x510ac59aU, 0x19e65ddeU, 0xb2dea967U, 0x52377a55U,
+		0xb82be955U, 0x8cfaa965U, 0x36c41f1cU, 0x8cd75659U,
+		0x19b29a35U, 0xe661f7beU, 0xc9e90b9eU, 0x0b4a395bU,
 	};
-	uint32_t delta = crc32c_slices[0][changed];
-	for (unsigned i = 0; suffix; i++, suffix >>= 1)
-		if (suffix & 1U) delta = crc32c_multiply(delta, powers[i]);
+	static const uint32_t advance128[] = {
+		0x80000000U, 0xb8fdb1e7U, 0x88e56f72U, 0x67db2c4aU,
+		0x74c360a4U, 0xb469724fU, 0x631bb273U, 0x654f84e7U,
+		0xe4172b16U, 0x4f47bf52U, 0x71892b1bU, 0x69c2af09U,
+		0x835305c9U, 0x0e36a726U, 0x196b1eaeU, 0x15e8653cU,
+	};
+	static const uint32_t advance2048[] = {
+		0x80000000U, 0x0d65762aU, 0x35d73a62U, 0x481bee08U,
+		0x28461564U, 0x8778fbdeU, 0x43eefc9fU, 0xba8dd573U,
+		0xbf455269U, 0x57ac1403U, 0x5edcdeb9U, 0x0cebb5b1U,
+		0x65059450U, 0x0d69c0acU, 0x4e6f41a4U, 0x2e7776e1U,
+		0xe2ea32dcU, 0x504a4b48U, 0xf5b95b32U, 0xbd0d968dU,
+		0x695a4c87U, 0xa74fc7bdU, 0xf204502cU, 0x4cccbb63U,
+		0x9a4f01b6U, 0xc73054adU, 0x941a0916U, 0x4b4eec48U,
+		0x4303cb97U, 0xa98112a7U, 0x4c3d3d65U, 0x9049aab7U,
+	};
+	uint32_t delta = crc32c_slices[suffix & 7U][changed];
+	if (suffix & 0x78U) delta = crc32c_multiply(delta, advance8[(suffix >> 3) & 15U]);
+	if (suffix & 0x780U) delta = crc32c_multiply(delta, advance128[(suffix >> 7) & 15U]);
+	if (suffix >= 2048U) delta = crc32c_multiply(delta, advance2048[suffix >> 11]);
 	return crc ^ delta;
 }
 

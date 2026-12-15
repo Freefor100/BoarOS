@@ -93,6 +93,13 @@ int kernel_open_file_supports_epoll(const struct kernel_open_file_description *f
 { return f != NULL; }
 int kernel_open_file_poll_requires_cpu0(const struct kernel_open_file_description *f)
 { return f->kind==KERNEL_OPEN_FILE_KIND_CONSOLE; }
+/* The fixture supplies its own file storage. */
+static int test_epoll_create(struct kernel_epoll **owner)
+{
+    CHECK(!kernel_heap_allocate_zeroed(&heap, 1, sizeof(**owner), (void **)owner));
+    epoll_init(*owner, &heap);
+    return 0;
+}
 enum kernel_open_file_status kernel_open_file_acquire(struct kernel_open_file_description *f)
 { CHECK(f);if(!f->references || f->references==UINT32_MAX)return KERNEL_OPEN_FILE_STATUS_STATE;f->references++;return KERNEL_OPEN_FILE_STATUS_OK; }
 enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_description **p)
@@ -102,7 +109,10 @@ enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_de
     if (!--f->references) {
         CHECK(!scopes[actor] && !wait_live[actor] && network_host_irq);
         kernel_epoll_notify_file_release(f);
-        if(f->kind==KERNEL_OPEN_FILE_KIND_EPOLL) CHECK(kernel_epoll_destroy(f->epoll)==KERNEL_FILES_STATUS_OK);
+        if(f->kind==KERNEL_OPEN_FILE_KIND_EPOLL) {
+            CHECK(kernel_epoll_destroy(f->epoll)==KERNEL_FILES_STATUS_OK);
+            kernel_heap_release(&heap,f->epoll);
+        }
     }
     return KERNEL_OPEN_FILE_STATUS_OK;
 }
@@ -337,7 +347,7 @@ static void setup(uint32_t mode)
     poll_calls=0;readable[0]=readable[1]=1;
     CHECK(!allocations); memset(&files,0,sizeof(files));files.heap=&heap;
     epfile=(struct kernel_open_file_description){.kind=KERNEL_OPEN_FILE_KIND_EPOLL,.references=1};
-    CHECK(!kernel_epoll_create(&heap,&epfile.epoll));epfile.epoll->file=&epfile;fds[0]=&epfile;
+    CHECK(!test_epoll_create(&epfile.epoll));epfile.epoll->file=&epfile;fds[0]=&epfile;
     for(unsigned i=0;i<2;i++) { targets[i]=(struct kernel_open_file_description){.kind=KERNEL_OPEN_FILE_KIND_PIPE,.references=1,.socket=(void *)&targets[i]};
         fds[i+1]=&targets[i];kernel_wait_queue_init(&target_wait[i]); }
     copy_remaining=SIZE_MAX;control(KERNEL_EPOLL_CTL_ADD,mode,42);
@@ -365,7 +375,7 @@ static void allocation_races(unsigned first)
         struct kernel_open_file_description pair[2];
         for(unsigned i=0;i<2;i++) {
             pair[i]=(struct kernel_open_file_description){.kind=KERNEL_OPEN_FILE_KIND_EPOLL,.references=1};
-            CHECK(!kernel_epoll_create(&heap,&pair[i].epoll));
+            CHECK(!test_epoll_create(&pair[i].epoll));
             pair[i].epoll->file=&pair[i]; fds[i]=&pair[i];
         }
         allocation_interleave=add_during_allocation;
@@ -431,7 +441,7 @@ static void nested_poll_cancellation(void)
 {
     setup(KERNEL_EPOLLET);
     struct kernel_open_file_description child={.kind=KERNEL_OPEN_FILE_KIND_EPOLL,.references=1};
-    CHECK(!kernel_epoll_create(&heap,&child.epoll));child.epoll->file=&child;fds[3]=&child;
+    CHECK(!test_epoll_create(&child.epoll));child.epoll->file=&child;fds[3]=&child;
     targets[1].kind=KERNEL_OPEN_FILE_KIND_SOCKET;
     int64_t result;
     CHECK(!kernel_files_epoll_ctl(&files,3,KERNEL_EPOLL_CTL_ADD,2,KERNEL_EPOLLIN|KERNEL_EPOLLET,13,&result) && !result);
@@ -451,7 +461,7 @@ static void nested_query_semantics(void)
     for(unsigned mode=0;mode<2;mode++) {
         setup(KERNEL_EPOLLET);control(KERNEL_EPOLL_CTL_DEL,0,0);
         struct kernel_open_file_description child={.kind=KERNEL_OPEN_FILE_KIND_EPOLL,.references=1};
-        CHECK(!kernel_epoll_create(&heap,&child.epoll));child.epoll->file=&child;fds[3]=&child;
+        CHECK(!test_epoll_create(&child.epoll));child.epoll->file=&child;fds[3]=&child;
         int64_t result;
         CHECK(!kernel_files_epoll_ctl(&files,3,KERNEL_EPOLL_CTL_ADD,1,KERNEL_EPOLLIN|modes[mode],13,&result) && !result);
         CHECK(!kernel_files_epoll_ctl(&files,0,KERNEL_EPOLL_CTL_ADD,3,KERNEL_EPOLLIN|KERNEL_EPOLLET,17,&result) && !result);
@@ -507,7 +517,7 @@ static void overlapping_observers(void)
     for(overlap_mode=0;overlap_mode<3;overlap_mode++) {
         setup(KERNEL_EPOLLET);control(KERNEL_EPOLL_CTL_DEL,0,0);
         struct kernel_open_file_description child={.kind=KERNEL_OPEN_FILE_KIND_EPOLL,.references=1};
-        CHECK(!kernel_epoll_create(&heap,&child.epoll));child.epoll->file=&child;fds[3]=&child;
+        CHECK(!test_epoll_create(&child.epoll));child.epoll->file=&child;fds[3]=&child;
         int64_t result;
         CHECK(!kernel_files_epoll_ctl(&files,3,KERNEL_EPOLL_CTL_ADD,1,KERNEL_EPOLLIN|KERNEL_EPOLLET,13,&result) && !result);
         CHECK(!kernel_files_epoll_ctl(&files,0,KERNEL_EPOLL_CTL_ADD,3,KERNEL_EPOLLIN|KERNEL_EPOLLET,17,&result) && !result);
@@ -562,7 +572,7 @@ static void nested_notifications(void)
     unsigned registrations = 0;
     for (unsigned i = 0; i < count; i++) {
         nested[i] = (struct kernel_open_file_description){.kind=KERNEL_OPEN_FILE_KIND_EPOLL,.references=1};
-        CHECK(!kernel_epoll_create(&heap, &nested[i].epoll));
+        CHECK(!test_epoll_create( &nested[i].epoll));
         nested[i].epoll->file = &nested[i]; fds[i] = &nested[i];
         for (unsigned j = 0; j < (i < width ? 1 : width); j++) {
             unsigned target = i < width ? count : (i / width - 1) * width + j;
@@ -740,7 +750,7 @@ static void exclusive_waiters(void)
     for(unsigned i=0;i<3;i++) {
         group[i].kind=KERNEL_OPEN_FILE_KIND_EPOLL;
         group[i].references=1;
-        CHECK(!kernel_epoll_create(&heap,&group[i].epoll));
+        CHECK(!test_epoll_create(&group[i].epoll));
         group[i].epoll->file=&group[i];
         fds[3+i]=&group[i];
         uint32_t mode=KERNEL_EPOLLIN | KERNEL_EPOLLET;

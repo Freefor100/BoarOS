@@ -3131,6 +3131,7 @@ static void dentry_cache_trim_bounded(struct kernel_vfs_instance *instance,size_
             if (reclaim_idle) {
                 idle = instance->idle_path;
                 instance->idle_path = NULL;
+                instance->idle_path_count = 0;
                 reclaim_idle = false;
             }
             for (unsigned scanned = 0; scanned < TRIM_BATCH && remaining; scanned++) {
@@ -3148,7 +3149,11 @@ static void dentry_cache_trim_bounded(struct kernel_vfs_instance *instance,size_
                     retired[retired_count++] = entry;
             }
         }
-        if (idle) kernel_heap_release(instance->heap, idle);
+        while (idle) {
+            struct kernel_vfs_path *next = idle->next;
+            kernel_heap_release(instance->heap, idle);
+            idle = next;
+        }
         /* Closing an inode and dropping its parent can acquire other locks. */
         for (unsigned i = 0; i < retired_count; i++) {
             struct kernel_vfs_dentry *parent = dentry_destroy(retired[i]);
@@ -4941,7 +4946,8 @@ static struct kernel_vfs_path *reuse_path_locked(struct kernel_vfs_mount *mount,
         (mount->root_path &&
          (__atomic_load_n(&mount->root_path->references, __ATOMIC_ACQUIRE) & VFS_PATH_CLOSING)))
         return NULL;
-    instance->idle_path = NULL;
+    instance->idle_path = path->next;
+    instance->idle_path_count--;
     if (dentry_acquire(entry)) __builtin_trap();
     path->dentry = entry;
     struct kernel_vfs_path *existing = NULL;
@@ -5038,7 +5044,9 @@ static int attach_unnamed_path_at(struct kernel_vfs_file *file,const char *name,
         if (dentry_acquire(parent)) __builtin_trap();
         entry->parent=parent;
     }
-    int result=path_wrap(file->mount,entry,&file->path);
+    /* A new disconnected dentry has no previous location. Transfer its
+     * reference directly to the path on successful publication. */
+    int result=path_wrap_new(file->mount,&entry,&file->path,false,NULL);
     dentry_release(&entry);
     return result;
 }
@@ -5124,12 +5132,17 @@ static int path_release(struct kernel_vfs_path **owner, bool keep_location, bool
         *path->previous=path->next;
         if (path->next) path->next->previous=path->previous;
         struct kernel_vfs_instance *instance = mount->private_data;
-        if (!entry->detached && !instance->idle_path && !instance->quiescing &&
+        /* Retain at most one page of path objects per instance. The list
+         * owns no dentry or mount references and is drained on trim. */
+        if (!entry->detached && instance->idle_path_count < BOAROS_PAGE_SIZE / sizeof(*path) &&
+            !instance->quiescing &&
             instance->ops->owns_dentry_names &&
             (path->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG) {
             /* Subsequent opens may already be using this storage while
              * the current caller returns its original references. */
+            path->next = instance->idle_path;
             instance->idle_path = path;
+            instance->idle_path_count++;
         } else retire = path;
     }
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(mount));
@@ -7000,6 +7013,16 @@ int kernel_vfs_open_truncate(struct kernel_vfs_file *file)
     return result;
 }
 
+static void file_drop_writer(struct kernel_vfs_file *file, struct kernel_vfs_node *node)
+{
+    if (!node->write_openers) __builtin_trap();
+    node->write_openers--;
+    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+    if (!file->mount->write_openers) __builtin_trap();
+    file->mount->write_openers--;
+    file->write_lease = 0;
+}
+
 int kernel_vfs_close(struct kernel_vfs_file *file)
 {
     struct kernel_vfs_instance *adapter;
@@ -7016,6 +7039,17 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
         return -KERNEL_EIO;
     }
     lease_drop_access(file,node);
+#if BOAROS_MAX_CPUS == 1
+    /* Mirror file_enroll_writer when neither lock can have a conflicting
+     * owner. The linked file still pins both its inode and its mount. */
+    if (file->write_lease && file->path &&
+        (file->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG) {
+        KERNEL_IRQ_SCOPE(irq);
+        if (!node->unlinked && !kernel_rwlock_busy_locked(&adapter->reconfiguration, 0) &&
+            !kernel_rwlock_busy_locked(&node->io_lock, 1))
+            file_drop_writer(file, node);
+    }
+#endif
     if (__builtin_expect(!file->write_lease && !file->exec_lease &&
                          (node->memfd || !__atomic_load_n(&node->unlinked, __ATOMIC_ACQUIRE)) &&
                          !file->accounting && file->path != NULL, 1)) {
@@ -7042,7 +7076,7 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
         }
     }
     KERNEL_LOCK_SCOPE(mutation);
-    if (file->write_lease || (node->unlinked && !node->retired))
+    if (file->write_lease || (node->unlinked && !node->retired && !node->memfd))
         kernel_vfs_mutation_lock(file->mount,&mutation);
     if (file->path) {
         bool keep_location=!file->location_owner && !file->mount->backend_owner;
@@ -7063,12 +7097,7 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
     {
         KERNEL_LOCK_SCOPE(node_guard);
         kernel_vfs_node_lock(node, &node_guard, 1);
-        if (file->write_lease != 0U) {
-            if (node->write_openers == 0U) __builtin_trap();
-            node->write_openers--;
-            {KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);if (!file->mount->write_openers) __builtin_trap();file->mount->write_openers--;}
-            file->write_lease = 0U;
-        }
+        if (file->write_lease) file_drop_writer(file, node);
         if (file->exec_lease != 0U) {
             if (node->exec_users == 0U) __builtin_trap();
             node->exec_users--;
@@ -7081,10 +7110,14 @@ int kernel_vfs_close(struct kernel_vfs_file *file)
                 notify_self(file,VFS_NOTIFY_DELETE_SELF);
             const struct kernel_fanotify_ops *fanotify = fanotify_ops(node->instance);
             if (fanotify) fanotify->retire_inode(node, false);
+            /* A memfd lives on a private tmpfs with no name to detach or
+             * journal orphan to drop. This is the same last-open check as
+             * tmpfs release_unlinked(), under the same inode write lock. */
+            if (node->memfd && !node->exec_users) node->retired = 1;
         }
     }
 
-    if (node->unlinked && !node->retired) {
+    if (node->unlinked && !node->retired && !node->memfd) {
         VFS_NAMESPACE_SCOPE(namespace_guard);
         if (!namespace_is_parallel(node->instance))
             kernel_vfs_namespace_lock(node->mount, &namespace_guard);

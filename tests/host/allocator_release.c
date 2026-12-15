@@ -749,6 +749,30 @@ static void test_compound_references(void)
     }
 }
 
+static void test_intermediate_slots(void)
+{
+    setup();
+    const unsigned sizes[] = {513, 768, 769, 1025, 1792, 1793};
+    const unsigned strides[] = {768, 768, 1024, 1792, 1792, 2048};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        uint64_t before = physical_page_available(&allocator);
+        unsigned n = (BOAROS_PAGE_SIZE - sizeof(struct test_slab_header)) / strides[i];
+        void *slots[24];
+        assert(n && n < 24);
+        for (unsigned j = 0; j <= n; ++j) {
+            assert(!kernel_heap_allocate(&heap, sizes[i], &slots[j]));
+            assert(!((uintptr_t)slots[j] & (KERNEL_HEAP_ALIGNMENT - 1)));
+            memset(slots[j], j + 1, sizes[i]);
+            assert(physical_page_available(&allocator) == before - 1 - (j == n));
+        }
+        for (unsigned j = 0; j <= n; ++j) {
+            assert(((unsigned char *)slots[j])[sizes[i]-1] == j+1);
+            kernel_heap_release(&heap, slots[j]);
+        }
+        assert(physical_page_available(&allocator) == before);
+    }
+}
+
 int main(void)
 {
     struct rlimit limit = {0, 0};
@@ -758,6 +782,7 @@ int main(void)
     test_compound_references();
     test_no_sleep_allocation();
     test_batch_allocation();
+    test_intermediate_slots();
     test_fault_reserve();
     test_legal_release_is_silent();
     test_retired_payload_is_not_owner();

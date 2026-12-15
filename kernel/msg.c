@@ -285,6 +285,23 @@ int kernel_msg_init(struct kernel_heap *heap)
     msg_heap = heap;
     return 0;
 }
+static struct msg_queue *prepare_msg(struct kernel_msg_table *table, int32_t key,
+    int32_t flags, const struct kernel_credentials *c)
+{
+    struct msg_queue *candidate = msg_allocate(sizeof(*candidate));
+    if (!candidate) return NULL;
+    kernel_raw_lock_init(&candidate->lock, 30);
+    candidate->references = 1;
+    candidate->table=table;
+    candidate->slot_node.height = candidate->key_node.height = 1;
+    candidate->limit = KERNEL_MSGMNB;
+    candidate->ctime = msg_now();
+    candidate->permission = (struct msg_permission){.key = key, .uid = c->euid,
+                                                   .cuid = c->euid, .gid = c->egid,
+                                                   .cgid = c->egid, .mode = flags & 0777};
+    return candidate;
+}
+
 int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
 {
     (void)task;
@@ -294,7 +311,10 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
         key==KERNEL_IPC_PRIVATE || (flags&KERNEL_IPC_CREAT));
     if(!table)return key!=KERNEL_IPC_PRIVATE && !(flags&KERNEL_IPC_CREAT)?-KERNEL_ENOENT:-KERNEL_ENOMEM;
     const struct kernel_credentials *c = kernel_credentials_current();
-    struct msg_queue *candidate = 0;
+    /* IPC_PRIVATE never matches an existing key. Keep the quota check
+     * ahead of the allocation error, including at namespace capacity. */
+    struct msg_queue *candidate = key == KERNEL_IPC_PRIVATE
+        ? prepare_msg(table, key, flags, c) : NULL;
     int64_t result;
     for (;;) {
         struct msg_queue *found = 0;
@@ -309,7 +329,7 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
             else if (table->queues == KERNEL_MSGMNI)
                 result = -KERNEL_ENOSPC;
             else if (!candidate)
-                result = INT64_MIN;
+                result = key == KERNEL_IPC_PRIVATE ? -KERNEL_ENOMEM : INT64_MIN;
             else {
                 uint32_t slot = ipc_slot_reserve(table->slot_bitmap, &table->next_slot);
                 candidate->slot_node.key = slot;
@@ -343,20 +363,8 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
         }
         if (found || result != INT64_MIN)
             break;
-        candidate = msg_allocate(sizeof(*candidate));
-        if (!candidate) {
-            result = -KERNEL_ENOMEM;
-            break;
-        }
-        kernel_raw_lock_init(&candidate->lock, 30);
-        candidate->references = 1;
-        candidate->table=table;
-        candidate->slot_node.height = candidate->key_node.height = 1;
-        candidate->limit = KERNEL_MSGMNB;
-        candidate->ctime = msg_now();
-        candidate->permission = (struct msg_permission){.key = key, .uid = c->euid,
-                                                       .cuid = c->euid, .gid = c->egid,
-                                                       .cgid = c->egid, .mode = flags & 0777};
+        candidate = prepare_msg(table, key, flags, c);
+        if (!candidate) { result = -KERNEL_ENOMEM; break; }
     }
     msg_free(candidate);
     return result;

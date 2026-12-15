@@ -3,6 +3,7 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/fs_context.h>
+#include <kernel/task.h>
 #include <kernel/wait_internal.h>
 #include "char_device_internal.h"
 #include "files/private.h"
@@ -74,7 +75,7 @@ struct inotify_group {
     struct inotify_mark *descriptors[IN_WD_BUCKETS];
     uint8_t descriptor_counts[IN_WD_BUCKETS];
     struct inotify_descriptors overflow_descriptors;
-    unsigned char ring[IN_RING_SIZE];
+    unsigned char *ring;
 };
 static struct kernel_raw_lock notify_lock = {
     .rank=KERNEL_RAW_RANK_OBJECT, .initialized=KERNEL_RAW_INITIALIZED
@@ -157,6 +158,7 @@ static void group_put(struct inotify_group *group)
         if (kernel_wait_queue_destroy(&group->queue)) __builtin_trap();
         if (kernel_wait_queue_destroy(&group->async_events)) __builtin_trap();
         kernel_uid_account_put(group->account);
+        if (group->ring) kernel_heap_release(group->heap,group->ring);
         kernel_heap_release(group->heap,group);
     }
 }
@@ -590,7 +592,7 @@ static enum kernel_files_status create(struct kernel_files *files,uint32_t flags
 }
 
 static int watch_install(struct inotify_group *group,struct kernel_vfs_instance *instance,
-    uint64_t inode,uint32_t mask,struct inotify_mark *candidate)
+    uint64_t inode,uint32_t mask,struct inotify_mark *candidate,unsigned char **ring)
 {
     struct inotify_mark **head=bucket(instance,inode);
     for (struct inotify_mark *m=*head;m;m=m->next) {
@@ -602,6 +604,13 @@ static int watch_install(struct inotify_group *group,struct kernel_vfs_instance 
     }
     if (!candidate) return -KERNEL_ENOMEM;
     if (group->account->inotify_marks==IN_MAX_MARKS || group->next_wd==INT32_MAX) return -KERNEL_ENOSPC;
+    /* Publish the first mark and its event storage together. Each producer
+     * writes the header, name and padding before increasing used. */
+    if (!group->ring) {
+        if (!*ring) return -KERNEL_ENOMEM;
+        group->ring=*ring;
+        *ring=NULL;
+    }
     candidate->group=group;candidate->instance=instance;candidate->inode=inode;
     candidate->mask=mask&(IN_EVENTS|IN_ONESHOT|IN_EXCL_UNLINK);
     candidate->wd=(int)++group->next_wd;
@@ -626,38 +635,44 @@ static int watch_install(struct inotify_group *group,struct kernel_vfs_instance 
 static int watch_add(struct inotify_group *group,const struct kernel_fs_context *fs,
     struct kernel_mm *mm,uint64_t user_path,uint32_t mask)
 {
-    char *name;
-    if (kernel_heap_allocate(group->heap,KERNEL_FS_PATH_MAX,(void **)&name)) return -KERNEL_ENOMEM;
-    size_t length=0;
-    enum kernel_uaccess_status access=kernel_copy_string_from_user(mm,name,user_path,
-        KERNEL_FS_PATH_MAX,&length);
     struct kernel_vfs_path *path=NULL;
     int error;
-    if (access) error=access==KERNEL_UACCESS_STATUS_TOO_LONG?-KERNEL_ENAMETOOLONG:-KERNEL_EFAULT;
-    else if (!name[0]) error=-KERNEL_ENOENT;
-    else {
+    {
+        struct kernel_task_io_buffer name
+            __attribute__((cleanup(kernel_files_path_buffer_release))) = {0};
+        if (kernel_files_copy_user_path(mm,user_path,&name,&error)) return -KERNEL_EFAULT;
+        if (error) return error;
+        if (!*(const char *)name.data) return -KERNEL_ENOENT;
         KERNEL_FS_PATHS(paths,fs);
-        error=kernel_vfs_path_resolve(paths.cwd,paths.root,name,!(mask&IN_DONT_FOLLOW),&path);
+        error=kernel_vfs_path_resolve(paths.cwd,paths.root,name.data,!(mask&IN_DONT_FOLLOW),&path);
     }
-    kernel_heap_release(group->heap,name);
     if (error) return error;
     struct kernel_vfs_node *node=path->file.private_data;
     if ((mask&IN_ONLYDIR) && (node->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR)
         error=-KERNEL_ENOTDIR;
     else error=kernel_vfs_path_permission(path,KERNEL_VFS_MAY_READ);
     if (!error) {
-        {KERNEL_RAW_SCOPE(guard,&notify_lock);error=watch_install(group,node->instance,node->inode,mask,NULL);}
+        bool need_ring;
+        {
+            KERNEL_RAW_SCOPE(guard,&notify_lock);
+            need_ring=!group->ring;
+            error=need_ring ? -KERNEL_ENOMEM :
+                watch_install(group,node->instance,node->inode,mask,NULL,NULL);
+        }
         if (error==-KERNEL_ENOMEM) {
             struct inotify_mark *candidate=NULL;
             if (!kernel_heap_allocate(group->heap,sizeof(*candidate),(void **)&candidate)) {
+                unsigned char *ring=NULL;
+                if (need_ring) (void)kernel_heap_allocate(group->heap,IN_RING_SIZE,(void **)&ring);
                 candidate->heap=group->heap;
                 const struct kernel_vfs_export_ops *export = node->instance->ops->export;
                 candidate->generation = export ? export->generation(node) : 0;
                 {
                     KERNEL_RAW_SCOPE(guard,&notify_lock);
-                    error=watch_install(group,node->instance,node->inode,mask,candidate);
+                    error=watch_install(group,node->instance,node->inode,mask,candidate,&ring);
                     if (candidate==group->marks) candidate=NULL;
                 }
+                if (ring) kernel_heap_release(group->heap,ring);
                 if (candidate) kernel_heap_release(group->heap,candidate);
             }
         }

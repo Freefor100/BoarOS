@@ -22,6 +22,32 @@ static uint32_t bitwise_crc32c(uint32_t crc, const void *buffer, uint32_t size)
     return crc;
 }
 
+static void incremental_crc32c(void)
+{
+    const uint8_t zero = 0;
+    const uint32_t seed = 0xbadc0ffe;
+    for (unsigned bit = 0; bit < 8; bit++) {
+        uint8_t byte = 1U << bit;
+        uint32_t delta = bitwise_crc32c(0, &byte, 1);
+        for (unsigned n = 0; n <= UINT16_MAX; n++) {
+            assert(ext4_crc32c_change_byte(seed, byte, n) == (seed ^ delta));
+            delta = bitwise_crc32c(delta, &zero, 1);
+        }
+    }
+    _Alignas(8) uint8_t a[128], b[128];
+    for (unsigned j = 0; j < sizeof(a); j++) a[j] = j * 13U;
+    for (unsigned offset = 0; offset < 8; offset++) {
+        for (unsigned n = 0; n <= 96; n++) {
+            memcpy(b, a, sizeof(b));
+            for (unsigned j = 0; j < n; j++) b[offset + j] ^= (uint8_t)(j + 3);
+            uint8_t suffix[128] = {0};
+            uint32_t factor = bitwise_crc32c(0x80000000U, suffix, sizeof(b) - offset - n);
+            assert(ext4_crc32c_replace(bitwise_crc32c(seed, a, sizeof(a)), a + offset,
+                       b + offset, n, factor) == bitwise_crc32c(seed, b, sizeof(b)));
+        }
+    }
+}
+
 static void raw_crc32c(void)
 {
     unsigned char bytes[16400];
@@ -72,6 +98,7 @@ int main(void)
     const struct rlimit no_core = {0, 0};
     assert(!setrlimit(RLIMIT_CORE, &no_core));
     raw_crc32c();
+    incremental_crc32c();
     unsigned char original[16384], oracle[16384];
     unsigned char *data = mmap(NULL, sizeof(original), PROT_READ|PROT_WRITE,
         MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);

@@ -193,19 +193,11 @@ void kernel_timer_fd_clock_changed(void) { kernel_timer_fd_reindex(1); }
 static enum kernel_files_status install_event(struct kernel_files *files,
     struct kernel_event_fd *event, uint32_t flags, int64_t *result)
 {
-    uint32_t fd; int error;
-    enum kernel_files_status status=kernel_files_find_free_fd(files,&fd,&error);
-    if (status || error) {
-        struct kernel_open_file_description *owner=&event->file;
-        if (kernel_open_file_release(&owner)) __builtin_trap();
-        *result=error; return status;
-    }
-    KERNEL_FILES_RESERVATION_SCOPE(reservation); reservation.files=files;reservation.fd=fd;
     struct kernel_open_file_description *owner=&event->file;
-    status=kernel_files_install_new_owned_at(files,fd,
-        (flags&EVENT_CLOEXEC)?KERNEL_FILES_FD_CLOEXEC:0,&owner);
-    if (status) { if (kernel_open_file_release(&owner)) __builtin_trap();return status; }
-    reservation.files=0;*result=fd;return KERNEL_FILES_STATUS_OK;
+    enum kernel_files_status status = kernel_files_install_ready(files,
+        (flags & EVENT_CLOEXEC) ? KERNEL_FILES_FD_CLOEXEC : 0, &owner, result);
+    if (owner && kernel_open_file_release(&owner)) __builtin_trap();
+    return status;
 }
 static int allocate_event(struct kernel_files *files,size_t size,uint32_t kind,uint32_t flags,
     struct kernel_event_fd **owner)

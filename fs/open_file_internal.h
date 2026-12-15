@@ -129,11 +129,6 @@ enum kernel_open_file_status kernel_open_file_create_pipe(
     uint64_t flags,
     struct kernel_open_file_description **owner);
 
-enum kernel_open_file_status kernel_open_file_create_epoll(
-    struct kernel_heap *heap,
-    struct kernel_epoll *epoll,
-    uint32_t flags,
-    struct kernel_open_file_description **owner);
 /* A cache hit supplies a fresh VFS file or a path-only reference. */
 void kernel_open_file_init_cached(struct kernel_open_file_description *file,
     struct kernel_heap *heap, enum kernel_open_file_kind kind, bool recycled);

@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <arch/mmu.h>
 #include <arch/context.h>
 #include <arch/task.h>
@@ -960,12 +961,29 @@ enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *s, 
  * completed all private child copies. A shared leaf cannot require a new
  * COW bit, and a pinned private copy no longer has it. Walk each pair of
  * leaf tables once, taking metadata only to publish up to 16 changes. */
+/* A 16 KiB table has 2048 slots. Skip empty runs without a branch
+ * or an address calculation per virtual page. */
+static inline unsigned next_slot(const uint64_t *table, unsigned i)
+{
+    while (i + 8 <= ENTRIES) {
+        const uint64_t *p = table + i;
+        if (p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) break;
+        i += 8;
+    }
+    while (i < ENTRIES && !table[i]) ++i;
+    return i;
+}
+
 static enum arch_mmu_status fork_commit_table(struct arch_mmu_user_space *parent,
     uint64_t *source, const uint64_t *copy, struct kernel_raw_rwlock *metadata,
     int *changed)
 {
     enum { WINDOW = 16 };
     for (unsigned first = 0; first < ENTRIES; first += WINDOW) {
+        if (!copy[first]) {
+            first = next_slot(copy, first) & ~(WINDOW - 1U);
+            if (first == ENTRIES) break;
+        }
         unsigned pending = 0, count = 0;
         for (unsigned i = 0; i < WINDOW; ++i) {
             uint64_t entry = copy[first+i];
@@ -1005,14 +1023,20 @@ enum arch_mmu_status arch_mmu_user_space_fork_commit(
     (void)context;
     if (!child->cow_pages) return ARCH_MMU_STATUS_OK;
     for (unsigned r = 0; r < ENTRIES; ++r) {
-        if (!child->root_entries[r]) continue;
+        if (!child->root_entries[r]) {
+            r = next_slot(child->root_entries, r);
+            if (r == ENTRIES) break;
+        }
         if (!directory_entry(parent->root_entries[r]) || !directory_entry(child->root_entries[r]))
             return ARCH_MMU_STATUS_STATE;
         uint64_t *source = table(parent, parent->root_entries[r]);
         const uint64_t *copy = table(child, child->root_entries[r]);
         for (unsigned m = 0; m < ENTRIES; ++m) {
+            if (!copy[m]) {
+                m = next_slot(copy, m);
+                if (m == ENTRIES) break;
+            }
             uint64_t entry = copy[m];
-            if (!entry) continue;
             if (directory_entry(entry)) {
                 if (!directory_entry(source[m])) return ARCH_MMU_STATUS_STATE;
                 enum arch_mmu_status status = fork_commit_table(parent, table(parent, source[m]),
@@ -1170,7 +1194,7 @@ static enum arch_mmu_status whole_leaf_range(struct arch_mmu_user_space *s, uint
     return ARCH_MMU_STATUS_OK;
 }
 static int table_empty(uint64_t *p)
-{ for (unsigned i=0;i<ENTRIES;i++) if (p[i]) return 0; return 1; }
+{ return next_slot(p, 0) == ENTRIES; }
 enum arch_mmu_status arch_mmu_user_detach_range(
     struct arch_mmu_user_space *s, uint64_t start, uint64_t end,
     struct kernel_mm_detach_cursor *cursor, struct kernel_mm_retirement *batch,
@@ -1285,18 +1309,52 @@ enum arch_mmu_status arch_mmu_user_detach_range(
     return ARCH_MMU_STATUS_OK;
 }
 
-static void unmap_tree(struct arch_mmu_user_space *s,uint64_t root,unsigned level,uint64_t base,uint64_t start,uint64_t end)
+/* Switching away from a PGDL root invalidates all non-global translations.
+ * After its final owner and active CPUs are gone, no walk can see these
+ * leaves. Batch the references without invalidating the current context. */
+static void destroy_leaves(struct arch_mmu_user_space *s, const uint64_t *p)
+{
+    uint64_t refs[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+    unsigned n = 0;
+    for (unsigned i = 0; i < ENTRIES; ++i) {
+        if (!p[i]) {
+            i = next_slot(p, i);
+            if (i == ENTRIES) break;
+        }
+        uint64_t leaf = p[i];
+        if (!(leaf & PTE_PRESENT) || (leaf & PTE_HUGE)) la_virt_fatal("invalid leaf");
+        if (leaf & PTE_NONE) s->protected_pages--; else s->leaf_pages--;
+        if (leaf & PTE_COW) s->cow_pages--;
+        refs[n++] = leaf & PTE_ADDRESS;
+        if (n == PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
+            physical_page_release_batch(s->allocator, refs, n);
+            n = 0;
+        }
+    }
+    if (n) physical_page_release_batch(s->allocator, refs, n);
+}
+
+static void unmap_tree(struct arch_mmu_user_space *s,uint64_t root,unsigned level,
+    uint64_t base,uint64_t start,uint64_t end,bool destroying)
 {
     uint64_t *p=table(s,root), span=UINT64_C(1)<<(14+level*11);
+    if (destroying && !level) {
+        destroy_leaves(s, p);
+        return;
+    }
     for (unsigned i=0;i<ENTRIES;i++) {
+        if (!p[i]) {
+            i = next_slot(p, i);
+            if (i == ENTRIES) break;
+        }
         uint64_t address=base+i*span;
-        if (!p[i] || address>=end || address+span<=start) continue;
+        if (address>=end || address+span<=start) continue;
         if (level && !(level == 1 && (p[i] & PTE_HUGE))) {
             if (!directory_entry(p[i])) la_virt_fatal("invalid directory");
-            unmap_tree(s,p[i],level-1,address,start,end);
-            if (table_empty(table(s,p[i]))) {
+            unmap_tree(s,p[i],level-1,address,start,end,destroying);
+            if (destroying || table_empty(table(s,p[i]))) {
                 uint64_t child=p[i]; p[i]=0;
-                flush_all(); /* 非叶翻译也结束后才能复用空表页。 */
+                if (!destroying) flush_all(); /* 非叶翻译也结束后才能复用空表页。 */
                 if (physical_page_release(s->allocator,child)!=PHYSICAL_PAGE_STATUS_OK) la_virt_fatal("table release");
                 s->table_pages--;
             }
@@ -1305,7 +1363,7 @@ static void unmap_tree(struct arch_mmu_user_space *s,uint64_t root,unsigned leve
             uint32_t order = level ? HUGE_ORDER : 0, pages = 1U << order;
             if (!(leaf & PTE_PRESENT) || (!level && (leaf & PTE_HUGE))) la_virt_fatal("invalid leaf");
             /* 先失效翻译再归还页，避免旧 TLB 指向已复用物理 owner。 */
-            arch_mmu_flush_address(address);
+            if (!destroying) arch_mmu_flush_address(address);
             if (physical_page_release_order(s->allocator,leaf&PTE_ADDRESS,order)) la_virt_fatal("leaf release");
             if (leaf&PTE_NONE) s->protected_pages-=pages; else s->leaf_pages-=pages;
             if (leaf&PTE_COW) s->cow_pages-=pages;
@@ -1317,7 +1375,7 @@ enum arch_mmu_status arch_mmu_user_unmap_owned_range(struct arch_mmu_user_space 
     if (!live(s) || start>end || end>ARCH_MMU_USER_LIMIT || ((start|end)&BOAROS_PAGE_MASK)) return ARCH_MMU_STATUS_INVALID;
     enum arch_mmu_status status = whole_leaf_range(s, start, end);
     if (status) return status;
-    unmap_tree(s,s->root_address,2,0,start,end); return ARCH_MMU_STATUS_OK;
+    unmap_tree(s,s->root_address,2,0,start,end,false); return ARCH_MMU_STATUS_OK;
 }
 static enum arch_mmu_status protect_leaf(struct arch_mmu_user_space *s,
     uint64_t *slot, uint32_t perms, unsigned order)
@@ -1430,7 +1488,7 @@ enum arch_mmu_status arch_mmu_user_space_move(struct arch_mmu_user_space *to,str
 enum arch_mmu_status arch_mmu_user_space_destroy(struct arch_mmu_user_space *s)
 {
     if (!live(s) || arch_mmu_current_context()==s->root_address) return ARCH_MMU_STATUS_STATE;
-    unmap_tree(s,s->root_address,2,0,0,ARCH_MMU_USER_LIMIT);
+    unmap_tree(s,s->root_address,2,0,0,ARCH_MMU_USER_LIMIT,true);
     if (s->table_pages!=1 || s->leaf_pages || s->protected_pages || s->cow_pages) la_virt_fatal("MMU counts");
     if (physical_page_release(s->allocator,s->root_address)!=PHYSICAL_PAGE_STATUS_OK) la_virt_fatal("root release");
     *s=(struct arch_mmu_user_space){.state=ARCH_MMU_USER_SPACE_DESTROYED}; return ARCH_MMU_STATUS_OK;
@@ -1458,7 +1516,10 @@ static enum arch_mmu_status fork_fill_leaf_table(struct arch_mmu_user_space *to,
         while (index < ENTRIES && count < PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
             unsigned slot = index++;
             uint64_t leaf = parent_entries[slot];
-            if (!leaf) continue;
+            if (!leaf) {
+                index = next_slot(parent_entries, index);
+                continue;
+            }
             if (!(leaf & PTE_PRESENT) || (leaf & PTE_HUGE)) return ARCH_MMU_STATUS_STATE;
             uint64_t address = base + slot * BOAROS_PAGE_SIZE;
             if (address >= until) {
@@ -1518,7 +1579,10 @@ static enum arch_mmu_status fork_tree(struct arch_mmu_user_space *to,struct arch
     uint64_t *p=table(from,root), span=UINT64_C(1)<<(14+level*11);
     if (!level) return fork_fill_leaf_table(to, p, base, shared, copy_pinned, context, policy_end, executable);
     for (unsigned i=0;i<ENTRIES;i++) {
-        if (!p[i]) continue;
+        if (!p[i]) {
+            i = next_slot(p, i);
+            if (i == ENTRIES) break;
+        }
         uint64_t v=base+i*span;
         if (level && !(level == 1 && (p[i] & PTE_HUGE))) {
             if (!directory_entry(p[i])) return ARCH_MMU_STATUS_STATE;

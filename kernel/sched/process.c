@@ -1454,9 +1454,8 @@ static enum kernel_scheduler_status reap_waited_child(
                                              process_pid_active(parent));
     uint32_t wait_status = child->wait_status;
     struct kernel_task_usage usage = {0};
-    scheduler_usage_snapshot_mm(child, -2, &usage);
-    struct kernel_linux_rusage rusage;
-    scheduler_usage_format(&usage, &rusage);
+    /* Cleanup already saved peak residency before releasing the last MM. */
+    scheduler_group_usage_snapshot(child, 1, &usage);
     enum kernel_scheduler_status status = retire_waited_zombie(parent, child, &usage);
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
 
@@ -1478,6 +1477,8 @@ static enum kernel_scheduler_status reap_waited_child(
         }
     }
     if (rusage_address != 0U) {
+        struct kernel_linux_rusage rusage;
+        scheduler_usage_format(&usage, &rusage);
         access_status = kernel_copy_to_user(&parent->mm,
                                             rusage_address,
                                             &rusage,
@@ -1877,8 +1878,13 @@ enum kernel_scheduler_status kernel_scheduler_waitid_current(int32_t which,
     struct kernel_task_usage usage = {0};
     struct kernel_linux_rusage rusage;
     if (child) {
-        scheduler_usage_snapshot_mm(child, -2, &usage);
-        scheduler_usage_format(&usage, &rusage);
+        if (event == 1) {
+            if (rusage_address || !(options & LINUX_WNOWAIT))
+                scheduler_group_usage_snapshot(child, 1, &usage);
+        } else if (rusage_address || (event == TRACE_WAIT_FINAL && !(options & LINUX_WNOWAIT))) {
+            scheduler_usage_snapshot_mm(child, -2, &usage);
+        }
+        if (rusage_address) scheduler_usage_format(&usage, &rusage);
         uint32_t ws;
         {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
@@ -1911,7 +1917,7 @@ enum kernel_scheduler_status kernel_scheduler_waitid_current(int32_t which,
      * 有事件时先复制rusage，再复制siginfo；已消费事件不因EFAULT回滚。 */
     return report_waitid_event(parent, child ? 17 : 0, cause,
         child_pid, child_uid, status_code, rusage_address, infop_address,
-        child ? &rusage : 0, linux_result);
+        child && rusage_address ? &rusage : 0, linux_result);
 }
 
 
@@ -2059,13 +2065,13 @@ static void reap_claim_end(struct kernel_task **task)
 static int cleanup_task_io_requests(struct kernel_task *thread)
 {
     if (thread->remote_memory_request && kernel_remote_memory_abort(thread)) return -KERNEL_EIO;
-    kernel_files_abort_flock(thread);
+    if (thread->flock_file) kernel_files_abort_flock(thread);
     if(thread->pi_request)kernel_futex_pi_abort(thread);
-    kernel_futex_abort(thread);
-    kernel_posix_cpu_sleep_abort(thread);
-    kernel_mqueue_abort(thread);
-    kernel_msg_abort(thread);
-    kernel_sem_abort(thread);
+    if (thread->futex_request) kernel_futex_abort(thread);
+    if (thread->cpu_sleep) kernel_posix_cpu_sleep_abort(thread);
+    if (thread->mqueue_request) kernel_mqueue_abort(thread);
+    if (thread->msg_request) kernel_msg_abort(thread);
+    if (thread->sem_request) kernel_sem_abort(thread);
     if (thread->epoll_wait_request) kernel_epoll_abort_wait(thread->epoll_wait_request);
     if (thread->socket_write_request) kernel_socket_abort_write(thread->socket_write_request);
     if (thread->socket_read_request) kernel_socket_abort_read(thread->socket_read_request);

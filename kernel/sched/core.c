@@ -764,7 +764,7 @@ enum kernel_scheduler_status allocate_task_pages(struct kernel_task **task)
     if (status != PHYSICAL_PAGE_STATUS_OK)
         return release_after_create_failure(metadata_address,
                                              KERNEL_SCHEDULER_STATUS_PAGE_ACCESS);
-    clear_page(metadata);
+    arch_zero_owned_memory(metadata, sizeof(*thread));
     thread = metadata;
     thread->cpu = kernel_cpu_current();
     kernel_wait_record_init(&thread->wait);

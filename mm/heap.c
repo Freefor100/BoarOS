@@ -1,4 +1,5 @@
 #include <kernel/cost.h>
+#include <kernel/bitops.h>
 #include <kernel/irq.h>
 #include <kernel/sync.h>
 #include <kernel/heap.h>
@@ -63,25 +64,23 @@ static enum kernel_heap_status page_status_to_heap(
     }
 }
 
+/* A 4 KiB slab cannot fit two 2 KiB slots after its header. These
+ * intermediate classes fit two large nodes or five smaller controls. */
+enum { CLASS_768 = KERNEL_HEAP_POWER_CLASSES, CLASS_1792 };
 static size_t class_size(uint32_t class_index)
 {
-    return (size_t)1U << (KERNEL_HEAP_MIN_CLASS_SHIFT + class_index);
+    if (class_index < KERNEL_HEAP_POWER_CLASSES)
+        return (size_t)1U << (KERNEL_HEAP_MIN_CLASS_SHIFT + class_index);
+    return class_index == CLASS_768 ? 768U : 1792U;
 }
 
 static int small_class_for_size(size_t size, uint32_t *class_index)
 {
-    size_t capacity = (size_t)1U << KERNEL_HEAP_MIN_CLASS_SHIFT;
-    uint32_t index = 0U;
-
-    while (capacity < size && index + 1U < KERNEL_HEAP_SIZE_CLASS_COUNT) {
-        capacity <<= 1U;
-        index++;
-    }
-    if (size > capacity) {
-        return 0;
-    }
-
-    *class_index = index;
+    if (size > BOAROS_PAGE_SIZE / 2U) return 0;
+    if (size > 1024 && size <= 1792) *class_index = CLASS_1792;
+    else if (size > 512 && size <= 768) *class_index = CLASS_768;
+    else *class_index = size <= class_size(0) ? 0 :
+        kernel_last_set_u64(size - 1U) + 1U - KERNEL_HEAP_MIN_CLASS_SHIFT;
     return 1;
 }
 
@@ -209,7 +208,7 @@ static uint32_t bitmap_count(uint64_t value)
 }
 
 static enum kernel_heap_status slab_metadata_validate(const struct kernel_heap *heap,
-    const struct kernel_slab *slab, int audit_bitmap)
+    const struct kernel_slab *slab, int full_audit)
 {
     if (slab->magic != KERNEL_SLAB_MAGIC || slab->heap != heap ||
         slab->class_index >= KERNEL_HEAP_SIZE_CLASS_COUNT ||
@@ -222,10 +221,11 @@ static enum kernel_heap_status slab_metadata_validate(const struct kernel_heap *
         return KERNEL_HEAP_STATUS_STATE;
     }
 
-#if BOAROS_LOCK_DEBUG
-    audit_bitmap = 1;
-#endif
-    if (audit_bitmap) {
+    /* Release checks the actual slot below. It only pushes onto the
+     * free list. Allocation checks a link as it consumes it, and list
+     * removal checks both neighbors when they are changed. */
+    if (!BOAROS_LOCK_DEBUG && !full_audit) return KERNEL_HEAP_STATUS_OK;
+    {
         uint32_t allocated_count = 0U;
         uint32_t slots_remaining = slab->slot_count;
         for (uint32_t word = 0U; word < KERNEL_SLAB_BITMAP_WORDS; word++) {
@@ -627,14 +627,18 @@ enum kernel_heap_status kernel_heap_allocate_zeroed_nosleep(struct kernel_heap *
 { return heap_allocate_zeroed(heap,count,size,pointer,1); }
 
 static enum kernel_heap_status allocated_slot(const struct kernel_slab *slab,
-    size_t size, uintptr_t pointer, uint32_t *slot)
+    uintptr_t pointer, uint32_t *slot)
 {
     uintptr_t first = (uintptr_t)slab + slab->slot_offset;
     if (pointer < first) return KERNEL_HEAP_STATUS_INVALID;
-    uintptr_t offset = pointer - first;
-    if (offset % size || offset / size >= slab->slot_count)
+    unsigned offset = (unsigned)(pointer - first);
+    unsigned index = slab->class_index;
+    if (index < KERNEL_HEAP_POWER_CLASSES)
+        *slot = offset >> (KERNEL_HEAP_MIN_CLASS_SHIFT + index);
+    else
+        *slot = index == CLASS_768 ? offset / 768U : offset / 1792U;
+    if (*slot >= slab->slot_count || *slot * class_size(index) != offset)
         return KERNEL_HEAP_STATUS_INVALID;
-    *slot = (uint32_t)(offset / size);
     return bitmap_test(slab, *slot) ? KERNEL_HEAP_STATUS_OK : KERNEL_HEAP_STATUS_DOUBLE_FREE;
 }
 
@@ -689,7 +693,7 @@ static enum kernel_heap_status allocation_information(
         enum kernel_heap_status status = slab_metadata_validate(heap, slab, !owned_small);
         if (status) return status;
         size_t size = class_size(slab->class_index);
-        status = allocated_slot(slab, size, value, slot_index_out);
+        status = allocated_slot(slab, value, slot_index_out);
         if (status) return status;
 
         *physical_address = page_address;
@@ -791,7 +795,7 @@ void kernel_heap_release_small_batch(struct kernel_heap *heap, void *const *poin
                 uint32_t order;
                 if (allocation_information(heap, pointers[i], &physical_address,
                     &order, &capacity, &slab, &slot, 1)) __builtin_trap();
-            } else if (allocated_slot(slab, capacity, pointer, &slot)) __builtin_trap();
+            } else if (allocated_slot(slab, pointer, &slot)) __builtin_trap();
             if (release_slab_slot(heap, slab, slot)) {
                 empty[retired++] = physical_address;
                 slab = NULL;

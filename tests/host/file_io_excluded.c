@@ -15,7 +15,6 @@ EXCLUDED(kernel_cgroup_put)
 #if BOAROS_USER_SMP
 EXCLUDED(kernel_network_virtio_rx_release_owned_quiet)
 #endif
-EXCLUDED(kernel_epoll_create)
 EXCLUDED(kernel_socket_copy_read)
 #ifndef TCP_IO_CASES
 EXCLUDED(kernel_socket_try_recv_dgram)

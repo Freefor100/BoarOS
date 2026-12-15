@@ -380,27 +380,14 @@ Finish_open:
         return KERNEL_FILES_STATUS_OK;
     }
     if (!reservation->files) {
-        uint32_t fd = 0;
-        if (!kernel_files_install_unreserved_next(files, fd_flags, &description, &fd)) {
-            int fd_error = 0;
-            enum kernel_files_status find_status = kernel_files_find_free_fd(files, &fd, &fd_error);
-            if (find_status != KERNEL_FILES_STATUS_OK) {
-                kernel_files_queue_description(files, description);
-                (void)kernel_files_drain_file_cleanup(files);
-                return find_status;
-            }
-            if (fd_error != 0) {
-                KERNEL_FILES_NOTE(files, open_failures, 1);
-                kernel_files_queue_description(files, description);
-                (void)kernel_files_drain_file_cleanup(files);
-                *linux_result = fd_error;
-                return KERNEL_FILES_STATUS_OK;
-            }
-            *reservation = (struct kernel_files_fd_reservation){files, fd};
-            kernel_files_install_reserved(reservation, fd_flags, &description);
+        enum kernel_files_status status = kernel_files_install_ready(files, fd_flags,
+            &description, linux_result);
+        if (description) {
+            KERNEL_FILES_NOTE(files, open_failures, 1);
+            kernel_files_queue_description(files, description);
+            (void)kernel_files_drain_file_cleanup(files);
         }
-        *linux_result = fd;
-        return KERNEL_FILES_STATUS_OK;
+        return status;
     }
     uint32_t fd = reservation->fd;
     kernel_files_install_reserved(reservation, fd_flags, &description);
@@ -626,6 +613,10 @@ static enum kernel_files_status files_open(
             request.flags |= KERNEL_VFS_OPEN_EXCLUSIVE;
             request.flags &= ~KERNEL_VFS_OPEN_FOLLOW;
         }
+    }
+    if (!prealloc.storage && (flags & LINUX_O_CREAT)) {
+        prealloc.storage = kernel_files_take_cached_description(files);
+        prealloc.recycled = prealloc.storage != NULL;
     }
     open_status=kernel_open_file_create_at_storage(files->heap,start,root,path,
                         &request,&prealloc.storage,&description,&opened,&result);
