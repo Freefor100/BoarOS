@@ -93,6 +93,9 @@ enum kernel_memory_object_status kernel_memory_object_find_page(
  * are packed in bit order, and a nonempty result always includes demand. */
 unsigned kernel_memory_object_try_borrow_adopted(struct kernel_memory_object *,
     uint64_t first, unsigned selected, unsigned demand, uint64_t *physical);
+/* Add published resident bits to one bounded mincore batch. */
+void kernel_memory_object_mincore(struct kernel_memory_object *, uint64_t first,
+    unsigned count, unsigned char *present);
 /* Query published backing without adopting, allocating or pinning a page. */
 int kernel_memory_object_seek_sparse(struct kernel_memory_object *, uint64_t start,
     uint64_t end, int seek_hole, uint64_t *position);

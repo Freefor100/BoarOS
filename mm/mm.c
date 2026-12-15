@@ -11855,7 +11855,7 @@ static int mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
     KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
     while (cursor < end) {
         uint64_t first = cursor, found;
-        enum arch_mmu_status status = arch_mmu_user_next_owned(&record->space,
+        enum arch_mmu_status status = arch_mmu_user_next_owned_run(&record->space,
             &cursor, end, &found);
         if (status == ARCH_MMU_STATUS_NOT_MAPPED) break;
         if (status != ARCH_MMU_STATUS_OK) __builtin_trap();
@@ -11869,28 +11869,19 @@ static int mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
     return owned == count;
 }
 
-static void mincore_backing_pages(struct kernel_mm *mm,
-    struct kernel_open_file_description *file, struct kernel_memory_object *object,
-    uint64_t offset, unsigned count, unsigned char *present)
+static void mincore_backing_pages(struct kernel_open_file_description *file,
+    struct kernel_memory_object *object, uint64_t offset, unsigned count, unsigned char *present)
 {
     const struct kernel_vfs_file *vfs_file = file ? kernel_open_file_vfs_borrow(file) : NULL;
     if (!object) object = kernel_vfs_file_memory(vfs_file);
-    struct kernel_page_cache *cache = object ? NULL : kernel_open_file_page_cache(file);
     uint64_t index = offset >> BOAROS_PAGE_SHIFT;
-    for (unsigned i = 0; i < count; i++, index++) {
-        if (present[i]) continue;
-        if (object) {
-            uint64_t physical;
-            enum kernel_memory_object_status status = kernel_memory_object_find_page(object,
-                index, &physical);
-            if (!status) {
-                present[i] = 1;
-                if (physical_page_release(mm->allocator, physical)) __builtin_trap();
-            } else if (status != KERNEL_MEMORY_OBJECT_NOT_FOUND) __builtin_trap();
-        } else {
-            present[i] = kernel_page_cache_resident(cache, vfs_file, index);
-        }
+    if (object) {
+        kernel_memory_object_mincore(object, index, count, present);
+        return;
     }
+    struct kernel_page_cache *cache = kernel_open_file_page_cache(file);
+    for (unsigned i = 0; i < count; i++, index++)
+        if (!present[i]) present[i] = kernel_page_cache_resident(cache, vfs_file, index);
 }
 
 static void mincore_huge_pages(struct kernel_hugetlb_map *map, uint64_t offset,
@@ -11985,7 +11976,7 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
                 mincore_huge_pages(kernel_vfs_node_hugetlb(kernel_open_file_node(file)),
                     offset, batch, present);
             else
-                mincore_backing_pages(mm, file, object, offset, batch, present);
+                mincore_backing_pages(file, object, offset, batch, present);
             if (object) kernel_memory_object_release(&object);
             if (borrow && !__atomic_fetch_sub(borrow, 1, __ATOMIC_RELEASE)) __builtin_trap();
             if (mm_operation_begin(mm, &operation)) return -KERNEL_EAGAIN;

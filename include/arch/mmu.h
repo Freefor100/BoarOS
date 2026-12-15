@@ -62,6 +62,7 @@
 #define arch_mmu_user_cow_upgrade riscv_sv39_user_cow_upgrade
 #define arch_mmu_user_cow_replace_prepared riscv_sv39_user_cow_replace_prepared
 #define arch_mmu_user_next_owned riscv_sv39_user_next_owned
+#define arch_mmu_user_next_owned_run riscv_sv39_user_next_owned_run
 #define arch_mmu_user_owned_snapshot riscv_sv39_user_owned_snapshot
 #define arch_mmu_user_space_fork_commit(parent, child, metadata, policy, context, changed) \
     riscv_sv39_user_space_fork_commit((parent), (child), (metadata), (changed))
