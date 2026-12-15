@@ -191,6 +191,16 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
     return status;
 }
 #ifdef TCP_IO_CASES
+enum kernel_scheduler_status __real_kernel_wait_prepare_poll(struct kernel_wait_queue *,
+    uint64_t, uint32_t, struct kernel_wait_token *);
+enum kernel_scheduler_status __wrap_kernel_wait_prepare_poll(struct kernel_wait_queue *queue,
+    uint64_t deadline, uint32_t mask, struct kernel_wait_token *token)
+{
+    tcp_wait_preparing(queue);
+    enum kernel_scheduler_status status=__real_kernel_wait_prepare_poll(queue,deadline,mask,token);
+    if (!status) tcp_wait_prepared(queue,deadline);
+    return status;
+}
 enum kernel_scheduler_status __real_kernel_wait_park_and_finish(struct kernel_wait_token *,
     enum kernel_wait_wake_reason *);
 enum kernel_scheduler_status __wrap_kernel_wait_park_and_finish(struct kernel_wait_token *token,
@@ -1186,11 +1196,12 @@ static void file_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
     puts(cache?"PASS cross-CPU ext4 file I/O, shared offset, positioned prefix and CPU0 final owner":
         "PASS cross-CPU tmpfs file I/O, shared offset, positioned prefix and CPU0 final owner");
 }
-static unsigned mincore_pause,mincore_entered,mincore_continue;
+static unsigned mincore_pause,mincore_entered,mincore_continue,mincore_checks;
 static uint64_t mincore_address;
 int __real_kernel_vfs_file_mincore_allowed(const struct kernel_vfs_file *);
 int __wrap_kernel_vfs_file_mincore_allowed(const struct kernel_vfs_file *file)
 {
+    __atomic_add_fetch(&mincore_checks,1,__ATOMIC_RELAXED);
     if (__atomic_exchange_n(&mincore_pause,0,__ATOMIC_ACQ_REL)) {
         __atomic_store_n(&mincore_entered,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&mincore_continue,__ATOMIC_ACQUIRE)) sched_yield();
@@ -1263,7 +1274,13 @@ static void memlock_file_case(struct kernel_heap *heap,struct kernel_vfs_mount *
     assert(!kernel_mm_mincore(&mm,address,1,&resident,&completed)&&!resident);
     assert(!kernel_page_cache_invalidate_node(cache,kernel_open_file_node(file)));
     assert(!kernel_mm_mlock(&mm,address,BOAROS_PAGE_SIZE,0));
-    assert(!kernel_mm_mincore(&mm,address,1,&resident,&completed)&&resident);
+    unsigned checks=__atomic_load_n(&mincore_checks,__ATOMIC_RELAXED);
+    assert(!kernel_mm_mincore(&mm,address,1,&resident,&completed)&&completed==1&&resident);
+    assert(__atomic_load_n(&mincore_checks,__ATOMIC_RELAXED)==checks);
+    /* Drop the translation, keeping the mapping. The next residency
+     * query must borrow the actual file while unmap retires its owner. */
+    assert(!kernel_mm_munlock(&mm,address,BOAROS_PAGE_SIZE));
+    assert(!kernel_mm_madvise(&mm,address,BOAROS_PAGE_SIZE,4));
     struct kernel_vfs_node *node=kernel_open_file_node(file);assert(!kernel_vfs_node_acquire(node));
     mincore_address=address;mincore_entered=mincore_continue=0;mincore_pause=1;
     pthread_t reader;assert(!pthread_create(&reader,0,mincore_last_source,0));

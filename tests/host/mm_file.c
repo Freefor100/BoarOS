@@ -179,10 +179,10 @@ int __wrap_kernel_open_file_prepare_mapping_page(struct kernel_open_file_descrip
     }
     return result;
 }
-enum kernel_memory_object_status __real_kernel_memory_object_prepare_page(struct kernel_memory_object *,uint64_t,uint64_t *,int *);
-enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_page(struct kernel_memory_object *object,uint64_t index,uint64_t *physical,int *created)
+enum kernel_memory_object_status __real_kernel_memory_object_prepare_fault(struct kernel_memory_object *,uint64_t,uint64_t *,int *,int *);
+enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_fault(struct kernel_memory_object *object,uint64_t index,uint64_t *physical,int *created,int *pending)
 {
-    enum kernel_memory_object_status status=__real_kernel_memory_object_prepare_page(object,index,physical,created);
+    enum kernel_memory_object_status status=__real_kernel_memory_object_prepare_fault(object,index,physical,created,pending);
     unsigned id=kernel_cpu_current()->hardware_id;
     if (!status && id==1 && __atomic_exchange_n(&capture_allocate,0,__ATOMIC_ACQ_REL)) {
         assert(!kernel_cpu_current()->raw_locks && !kernel_io_context_current()->locks);
