@@ -379,7 +379,17 @@ int main(int argc,char **argv)
     assert(!kernel_heap_allocate_zeroed(&heap,1,sizeof(*source),(void **)&source));
     source->heap=&heap;source->references=1;source->kind=KERNEL_OPEN_FILE_KIND_REGULAR;source->offset=91;
     assert(!kernel_files_install_new_owned_at(&subject.files,7,0,&source));
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        assert(!kernel_pidfd_pin_observed_locked(&subject));
+    }
     pidfd=(int)kernel_pidfd_open(&caller,identity.number,0);assert(pidfd==0);
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        struct kernel_pid *observed=kernel_pidfd_pin_observed_locked(&subject);
+        assert(observed==&identity);
+        kernel_pid_put(observed);
+    }
     service_entries=0;
     if(!strcmp(argv[1],"getfd-local")){
         int received=(int)kernel_pidfd_getfd(&caller,pidfd,7,0);assert(received==1);

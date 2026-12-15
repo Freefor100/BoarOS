@@ -249,12 +249,14 @@ static int exec_metadata(struct kernel_vfs_node *n,struct kernel_vfs_exec_metada
 static void collect_inode(struct tmp_mount *m, struct tmp_inode *i)
 {
     if (i->links || i->handles) return;
-    if (!m->inode_count || !RB_EMPTY(&i->names) || !RB_EMPTY(&i->cookies) ||
-        RB_REMOVE(tmp_inode_tree, &m->inodes, i) != i) __builtin_trap();
-    m->inode_count--;
+    if (!i->memfd) {
+        if (!m->inode_count || !RB_EMPTY(&i->names) || !RB_EMPTY(&i->cookies) ||
+            RB_REMOVE(tmp_inode_tree, &m->inodes, i) != i) __builtin_trap();
+        m->inode_count--;
+    }
     release_backing(m,i);
     while (i->xattrs) remove_attribute(m,i,i->xattrs);
-    dispose(m, i);
+    if (!i->memfd) dispose(m, i);
 }
 static int resolve(struct tmp_mount *m, const char *path, struct tmp_inode **out)
 {
@@ -406,18 +408,22 @@ static int lookup(struct kernel_vfs_instance *instance, uint64_t parent, const c
     if (!e) return -KERNEL_ENOENT;
     *id = e->inode->number; if (mode) *mode = e->inode->mode; return 0;
 }
-static int open_known_inode(struct kernel_vfs_mount *mount,struct tmp_mount *m,
-    struct tmp_inode *i,struct kernel_vfs_file *file)
+static int publish_inode(struct kernel_vfs_mount *mount, struct tmp_inode *i,
+    struct kernel_vfs_node *n, struct kernel_vfs_file *file)
 {
-    int r;
-    struct kernel_vfs_node *n = 0;
-    r = allocate(m, sizeof(*n), (void **)&n); if (r) return r;
     n->inode = i->number; n->mode = i->mode; n->uid=i->uid; n->gid=i->gid; n->size = i->size; n->max_size = INT64_MAX;
     n->attributes=i->attributes;
     n->backend_data=i; n->memory=i->memory; n->hugetlb=i->hugetlb; i->handles++;
     n->memfd=i->memfd; n->unlinked=i->memfd;
     n->file_seals=i->memfd ? i->initial_seals : KERNEL_SEAL_SEAL;
     return kernel_vfs_publish_node(mount, n, file, 0);
+}
+static int open_known_inode(struct kernel_vfs_mount *mount,struct tmp_mount *m,
+    struct tmp_inode *i,struct kernel_vfs_file *file)
+{
+    struct kernel_vfs_node *n = NULL;
+    int error = allocate(m, sizeof(*n), (void **)&n);
+    return error ? error : publish_inode(mount, i, n, file);
 }
 static int open_inode(struct kernel_vfs_mount *mount, const char *path, uint64_t id,
                        uint32_t mode, struct kernel_vfs_file *file)
@@ -447,7 +453,7 @@ static int tmp_handle_open(struct kernel_vfs_mount *mount, const struct kernel_v
 {
     struct tmp_inode *object = inode(tm(mount->private_data), handle->inode);
     if (!object || !object->links || handle->generation) return -KERNEL_ESTALE;
-    return open_inode(mount, NULL, handle->inode, 0, file);
+    return open_known_inode(mount, tm(mount->private_data), object, file);
 }
 
 static const struct kernel_vfs_export_ops tmp_export = {
@@ -473,7 +479,7 @@ static int create(struct kernel_vfs_mount *mount, struct kernel_vfs_node *parent
     int r = create_child(m, parent->inode, path, type | (mode & 07777), 0, &e,umask,NULL);
     if (r) return r;
     struct tmp_inode *i = e->inode;
-    r = open_inode(mount, 0, i->number, i->mode, file);
+    r = open_known_inode(mount, m, i, file);
     if (r) {
         remove_entry(m, e); i->links = 0; collect_inode(m, i);
     }
@@ -486,7 +492,7 @@ static int tmpfile_inode(struct kernel_vfs_mount *mount,uint64_t parent,uint32_t
     struct tmp_inode *i=NULL;
     int result=create_child(m,parent,NULL,mode,NULL,NULL,umask,&i);
     if (result) return result;
-    result=open_inode(mount,NULL,i->number,i->mode,file);
+    result=open_known_inode(mount,m,i,file);
     if (!--i->handles) collect_inode(m,i);
     return result;
 }
@@ -1101,12 +1107,28 @@ int kernel_tmpfs_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
     struct tmp_mount *m=huge?&huge_memfd_mount:&memfd_mount;
     int result=memfd_mount_prepare(m,heap,huge?&huge_ops:&tmp_ops);
     if (result) return result;
-    struct tmp_inode *i=NULL;
-    result=allocate(m,sizeof(*i),(void **)&i);
+    /* A disconnected inode has no name or link that can outlive its VFS
+     * node. Reopens retain that node; mappings retain the backing separately.
+     * Only the VFS index needs an entry, not the named tmpfs inode tree. */
+    struct memfd_node {
+        struct kernel_vfs_node node;
+        struct tmp_inode inode;
+    } *storage = NULL;
+    result=allocate(m,sizeof(*storage),(void **)&storage);
     if (result) return result;
+    struct tmp_inode *i=&storage->inode;
+    uint64_t number=__atomic_load_n(&m->next_inode,__ATOMIC_RELAXED);
+    do {
+        if (number==UINT64_MAX) {
+            dispose(m,storage);
+            return -KERNEL_EOVERFLOW;
+        }
+    } while (!__atomic_compare_exchange_n(&m->next_inode,&number,number+1,1,
+                                           __ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    i->number=number;
     result=regular_backing(m,i);
     if (result) {
-        dispose(m,i);
+        dispose(m,storage);
         return result;
     }
     i->mode=KERNEL_VFS_S_IFREG | ((flags&KERNEL_MFD_NOEXEC_SEAL) ? 0666U : 0777U);
@@ -1116,24 +1138,8 @@ int kernel_tmpfs_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
     i->memfd=1;
     i->initial_seals=(flags&KERNEL_MFD_NOEXEC_SEAL) ? KERNEL_SEAL_EXEC :
         (flags&KERNEL_MFD_ALLOW_SEALING) ? 0 : KERNEL_SEAL_SEAL;
-    KERNEL_SERVICE_SCOPE(service);
-    {
-        VFS_NAMESPACE_SCOPE(namespace);
-        kernel_vfs_namespace_lock(&m->mount,&namespace);
-        if (m->next_inode==UINT64_MAX) {
-            release_backing(m,i);
-            dispose(m,i);
-            return -KERNEL_EOVERFLOW;
-        }
-        i->number=m->next_inode++;
-        /* open_inode can fail before consuming the candidate. A temporary
-         * handle keeps it live through both the open and its rollback. */
-        i->handles=1;
-        if (RB_INSERT(tmp_inode_tree,&m->inodes,i)) __builtin_trap();
-        m->inode_count++;
-        result=open_known_inode(&m->mount,m,i,file);
-        if (!--i->handles) collect_inode(m,i);
-    }
+    /* Publication consumes storage, including rollback through close_node. */
+    result=publish_inode(&m->mount,i,&storage->node,file);
     if (result) return result;
     result=kernel_vfs_attach_unnamed_path(file,name);
     if (result && kernel_vfs_close(file)) __builtin_trap();

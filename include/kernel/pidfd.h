@@ -37,6 +37,9 @@ void kernel_pidfd_close(struct kernel_open_file_description *);
 /* Caller owns the stopped task; capture the identity before role changes,
  * then notify outside the scheduler lock before returning from cleanup. */
 struct kernel_pid *kernel_pidfd_exit_identity(struct kernel_task *);
+/* At final unpublication the caller holds the wait domain. A later
+ * poll must see the detached identity even if it missed this wake. */
+struct kernel_pid *kernel_pidfd_pin_observed_locked(struct kernel_task *);
 void kernel_pidfd_notification_end(struct kernel_pid **);
 int64_t kernel_signal_send_identity(struct kernel_pid *, unsigned,
     uint32_t, const struct kernel_signal_wait_info *);

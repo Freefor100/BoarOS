@@ -2838,37 +2838,60 @@ static struct jbd_buf *running_superblock(struct jbd_journal *journal, struct jb
     return running_metadata_block(journal, running, EXT4_SUPERBLOCK_OFFSET / journal->block_size);
 }
 
+static bool running_super_available(struct jbd_journal *journal)
+{
+    struct jbd_buf *buffer = running_superblock(journal, journal->running);
+    return buffer && buffer->accepted_super &&
+        __atomic_load_n(&buffer->block.payload->references, __ATOMIC_ACQUIRE) == 3;
+}
+
+/* The serial mount writer or the journal state reader protects both lookups.
+ * Only the caller's inode loan and numeric version survive this snapshot. */
+static bool snapshot_create_metadata(struct jbd_trans *trans, const struct ext4_block *parent)
+{
+    struct jbd_journal *journal = trans->journal;
+    struct jbd_buf *buffer = running_metadata_block(journal, journal->running, parent->lb_id);
+    if (!buffer || buffer->block.payload != parent->payload ||
+        __atomic_load_n(&parent->payload->references, __ATOMIC_ACQUIRE) != 4)
+        return false;
+    trans->parent_times.sequence = journal->running->sequence;
+    trans->parent_times.version = buffer->block.buf->version;
+    trans->parent_times.super_available = running_super_available(journal);
+    return true;
+}
+
 bool jbd_trans_stage_parent_times(struct jbd_trans *trans, const struct ext4_inode_ref *parent,
     struct ext4_inode *updated)
 {
     struct jbd_journal *journal = trans->journal;
     ext4_fsblk_t lba = parent->block.lb_id;
-    if (!journal->grouped || !ext4_fs_serial_writer(parent->fs) ||
-        trans->parent_times.sequence || lba == EXT4_SUPERBLOCK_OFFSET / journal->block_size ||
+    if (!journal->grouped || trans->parent_times.sequence ||
+        lba == EXT4_SUPERBLOCK_OFFSET / journal->block_size ||
         jbd_trans_find_buf(trans, lba)) return false;
-    struct jbd_buf *buffer = running_metadata_block(journal, journal->running, lba);
-    /* Include the caller's read reference in addition to the running owners.
-     * The caller returns that reference before the operation can publish. */
-    if (!buffer || buffer->block.payload != parent->block.payload ||
-        __atomic_load_n(&parent->block.payload->references, __ATOMIC_ACQUIRE) != 4)
-        return false;
     uint32_t offset = (const uint8_t *)parent->inode - parent->block.data;
     uint16_t size = ext4_get16(&parent->fs->sb, inode_size);
     if ((size != EXT4_GOOD_OLD_INODE_SIZE && size != 256) ||
         offset > journal->block_size || size > journal->block_size - offset)
         return false;
+    if (ext4_fs_serial_writer(parent->fs)) {
+        if (!snapshot_create_metadata(trans, &parent->block)) return false;
+    } else {
+        JBD_STATE_READ_SCOPE(journal);
+        if (!snapshot_create_metadata(trans, &parent->block)) return false;
+    }
     ext4_fs_update_inode_times_checksum(parent, updated);
-    trans->parent_times = (struct jbd_parent_times){
-        .sequence = journal->running->sequence, .version = buffer->block.buf->version,
-        .inode_schema = ext4_fs_inode_record_schema(parent),
-        .lba = lba, .offset = offset, .size = size,
-        .base = {updated->change_inode_time, updated->modification_time},
-        .checksum_lo = updated->osd2.linux2.checksum_lo,
-    };
+    struct jbd_parent_times *times = &trans->parent_times;
+    times->inode_schema = ext4_fs_inode_record_schema(parent);
+    times->lba = lba;
+    times->offset = offset;
+    times->size = size;
+    times->base[0] = updated->change_inode_time;
+    times->base[1] = updated->modification_time;
+    times->checksum_lo = updated->osd2.linux2.checksum_lo;
     if (size > EXT4_GOOD_OLD_INODE_SIZE) {
-        trans->parent_times.extra[0] = updated->ctime_extra;
-        trans->parent_times.extra[1] = updated->mtime_extra;
-        trans->parent_times.checksum_hi = updated->checksum_hi;
+        times->extra[0] = updated->ctime_extra;
+        times->extra[1] = updated->mtime_extra;
+        times->checksum_hi = updated->checksum_hi;
     }
     return true;
 }
@@ -2879,17 +2902,20 @@ bool jbd_trans_try_reuse_superblock(struct jbd_trans *trans)
     struct ext4_operation *operation = &trans->operation;
     if (!journal->grouped || !operation->inode_delta || operation->block_delta ||
         operation->ro_flags_add || operation->orphan_chain || operation->orphan_metadata ||
-        !ext4_fs_serial_writer(operation->fs) ||
+        (!trans->parent_times.sequence && !ext4_fs_serial_writer(operation->fs)) ||
         jbd_trans_find_buf(trans, EXT4_SUPERBLOCK_OFFSET / journal->block_size))
         return false;
 
-    struct jbd_buf *buffer = running_superblock(journal, journal->running);
-    /* The cache, image and running record own the three references. The
-     * serial qualification excludes other metadata writers and new readers. */
-    if (!buffer || !buffer->accepted_super ||
-        __atomic_load_n(&buffer->block.payload->references, __ATOMIC_ACQUIRE) != 3)
-        return false;
-    trans->reused_super_sequence = journal->running->sequence;
+    /* A qualified create already sampled the same running group. Its
+     * acceptance will revalidate both records together or retry privately.
+     * Other callers here hold the serial mount writer. */
+    if (trans->parent_times.sequence) {
+        if (!trans->parent_times.super_available) return false;
+        trans->reused_super_sequence = trans->parent_times.sequence;
+    } else {
+        if (!running_super_available(journal)) return false;
+        trans->reused_super_sequence = journal->running->sequence;
+    }
     return true;
 }
 
@@ -3001,7 +3027,8 @@ static int jbd_publish_reused_metadata(struct jbd_trans *trans, struct jbd_trans
         "extra times and high checksum fit a 256-byte inode");
     struct jbd_journal *journal = trans->journal;
     struct ext4_operation *operation = &trans->operation;
-    if (!running || !ext4_fs_serial_writer(operation->fs)) return EAGAIN;
+    if (!running || (!trans->parent_times.sequence && !ext4_fs_serial_writer(operation->fs)))
+        return EAGAIN;
     struct ext4_running_patch targets[2];
     unsigned count = 0;
     uint32_t inodes;

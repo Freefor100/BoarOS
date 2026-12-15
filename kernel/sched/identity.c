@@ -424,13 +424,17 @@ void kernel_task_identity_retain(struct kernel_pid *id)
 
 void kernel_task_identity_put(struct kernel_pid *id)
 {
+    struct kernel_pid *retired;
     bool collect;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         kernel_pid_put(id);
-        collect = scheduler.identities.retired || scheduler.identities.retired_namespaces ||
-            scheduler.pid_shutdowns;
+        /* The wait target is normally the final reference. Take that
+         * one disposal here instead of locking twice to drain one item. */
+        retired = scheduler.identities.retired ? kernel_pid_take_retired(&scheduler.identities) : NULL;
+        collect = process_identity_pending_locked();
     }
+    if (retired) kernel_heap_release(&scheduler.identity_heap, retired);
     if (collect) process_identity_collect();
 }
 

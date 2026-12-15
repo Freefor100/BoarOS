@@ -2,7 +2,7 @@
 
 static unsigned serial_reservation_watch,serial_reserved,serial_borrowed,serial_commit_done;
 static unsigned serial_log_saved;
-static unsigned serial_bitmap_patches;
+static unsigned bitmap_patches;
 static unsigned serial_super_mode;
 static uint64_t serial_reservation_lba;
 static uint64_t parent_time_lba;
@@ -69,21 +69,21 @@ int __wrap_jbd_trans_prepare_operation(struct jbd_trans *trans)
         assert(!!trans->reused_super_sequence == (serial_super_mode != 2));
         if (serial_super_mode == 1) return ECANCELED;
     }
-    if(result || !serial_reservation_watch)return result;
+    if(result || (!serial_reservation_watch && !parent_time_lba))return result;
     bool serial=ext4_fs_serial_writer(trans->journal->jbd_fs->inode_ref.fs);
-    assert(serial==(serial_reservation_watch!=3));
+    if (serial_reservation_watch) assert(serial==(serial_reservation_watch!=3));
     struct jbd_buf *record;
     TAILQ_FOREACH(record,&trans->buf_queue,buf_node) {
         assert(record->private_access && record->modified);
-        if (serial_reservation_watch==1 &&
+        if ((serial_reservation_watch==1 || parent_time_lba) &&
             (record->checked_tree&7U)==EXT4_TREE_INODE_BITMAP) {
             unsigned words=(trans->journal->block_size/32U+63U)/64U, units=0;
             for (unsigned i=0;i<words;i++)
                 units+=(unsigned)__builtin_popcountll(record->dirty_ranges[words+i]);
             assert(units==1);
-            serial_bitmap_patches++;
+            bitmap_patches++;
         }
-        if(serial_reservation_watch==1 || record->block.lb_id==serial_reservation_lba) {
+        if(!parent_time_lba && (serial_reservation_watch==1 || record->block.lb_id==serial_reservation_lba)) {
             if(record->reserved_rec)serial_reserved++;
             else {assert(record->block_rec && record->block_rec->private_refs);serial_borrowed++;}
         }
@@ -366,7 +366,7 @@ static void serial_leaf_first_fit(struct lwext4_mount_adapter *adapter)
     puts("PASS sparse directory first-fit: a long insertion leaves the earlier short hole reusable");
 }
 
-static void serial_parent_timestamp_reuse(struct lwext4_mount_adapter *adapter,
+static void parent_timestamp_reuse(struct lwext4_mount_adapter *adapter,
     struct kernel_vfs_mount *mount)
 {
     struct kernel_vfs_path *root=NULL;
@@ -382,16 +382,27 @@ static void serial_parent_timestamp_reuse(struct lwext4_mount_adapter *adapter,
 
     struct kernel_vfs_file file={0};
     char names[8][32];
+    unsigned same_block=0;
     for (unsigned i=0;i<8;i++) {
         snprintf(names[i],sizeof(names[i]),"parent-time-test-%u",i);
-        if (i==1) {parent_time_lba=lba;parent_time_prepares=0;parent_time_kept=0;}
+        if (i==1) {bitmap_patches=0;parent_time_lba=lba;parent_time_prepares=0;parent_time_kept=0;}
         assert(!kernel_vfs_create_at(root,root,names[i],0600,&file,0));
+        if (i) {
+            /* Root is in the first table block. Derive placement without
+             * acquiring a second write view and invalidating verification. */
+            uint32_t per_block=ext4_sb_get_block_size(&fs->sb)/ext4_get16(&fs->sb,inode_size);
+            same_block += kernel_vfs_file_inode(&file)<=per_block;
+        }
         assert(!kernel_vfs_close(&file));
     }
     parent_time_lba=0;
-    printf("serial create parent inode write preparations: %u/7, verified slot retained: %u/7\n",
-        parent_time_prepares,parent_time_kept);
-    assert(!parent_time_prepares && parent_time_kept==7);
+    assert(bitmap_patches==7);
+    printf("%s create parent inode write preparations: %u/7, verified slot retained: %u/7\n",
+        adapter->backend_lock.parallel?"parallel":"serial",parent_time_prepares,parent_time_kept);
+    /* A child in the parent's block already owns a private image. Editing
+     * that same image is required; only disjoint blocks can use the patch. */
+    printf("parent and child shared the inode-table block for %u/7 creates\n",same_block);
+    assert(parent_time_prepares==same_block && parent_time_kept==7-same_block && parent_time_kept);
 
     uint64_t sequence=fs->jbd_journal->running->sequence,target=0;
     assert(!ext4_file_sync_metadata_prepare(lwext4_node_file(root->file.private_data),false,&target));
@@ -434,7 +445,7 @@ static void serial_reservation_case(struct lwext4_mount_adapter *adapter,int ser
     ext4_file file;
     if(serial) {
         serial_reservation_watch=1;
-        serial_bitmap_patches=0;
+        bitmap_patches=0;
         directory_leaf_watch=1;
         directory_leaf_updates=directory_leaf_bytes=0;
     }
@@ -443,7 +454,7 @@ static void serial_reservation_case(struct lwext4_mount_adapter *adapter,int ser
     if(serial) {
         directory_leaf_watch=0;
         assert(serial_reserved);
-        assert(serial_bitmap_patches==1);
+        assert(bitmap_patches==1);
         printf("existing leaf insert journals %u bytes in %u ranges\n",
             directory_leaf_bytes,directory_leaf_updates);
         assert(directory_leaf_updates==2 && directory_leaf_bytes<=128);

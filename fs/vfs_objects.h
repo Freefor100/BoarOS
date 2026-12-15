@@ -203,6 +203,7 @@ struct kernel_vfs_path {
     uint32_t references;
     uint8_t transient; /* Resolver-owned component storage, never published. */
     bool borrow_mount; /* Lifetime covered by a resolver input path. */
+    bool embedded; /* Initial memfd path shares the dentry allocation. */
 };
 
 /* Only resolved layer operations can request a source whiteout. */

@@ -504,7 +504,7 @@ int ext4_dir_add_entry_with_read_parent(struct ext4_inode_ref *parent, const cha
 	bool can_promote __unused = CONFIG_DIR_INDEX_ENABLE && total_blocks == 1 && trans &&
 		ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX);
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
-	bool checked_write = trans && ext4_fs_serial_writer(fs) &&
+	bool checked_write = trans && ((read_parent && *read_parent) || ext4_fs_serial_writer(fs)) &&
 		ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM);
 #endif
 

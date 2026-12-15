@@ -15,6 +15,7 @@ struct boaros_lwext4_domain {
     struct kernel_mutex state;
     struct kernel_raw_lock resource_index;
     struct boaros_lwext4_resource_tree resources;
+    struct boaros_lwext4_resource *idle_group; /* Detached, protected by resource_index. */
     struct kernel_heap *heap;
     struct ext4_fs *fs;
     unsigned parallel;

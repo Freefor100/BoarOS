@@ -236,6 +236,11 @@ enum kernel_pid_status process_identity_create(struct kernel_task *task,
     struct kernel_task *parent, int thread_clone);
 void process_identity_release(struct kernel_task *task);
 void process_identity_collect(void);
+static inline int process_identity_pending_locked(void)
+{
+    return scheduler.identities.retired || scheduler.identities.retired_namespaces ||
+        scheduler.pid_shutdowns;
+}
 void kernel_task_identity_put(struct kernel_pid *);
 int process_group_is_orphaned(const struct kernel_task *task);
 void process_orphan_notify(struct kernel_task *task, struct kernel_task *old_parent);

@@ -92,11 +92,30 @@ static inline struct kernel_vfs_statfs space(struct kernel_vfs_mount *m)
 static inline uint8_t expect_entry(struct kernel_vfs_file *f, uint64_t *pos, const char *expected, uint64_t id)
 {
     char name[256]; uint8_t type; uint64_t next, found;
+    if (ops(f->mount)->read_directory) {
+        unsigned char record[280];
+        size_t length=(19+strlen(expected)+1+7)&~(size_t)7;
+        assert(length<=sizeof(record));
+        struct kernel_vfs_dir_batch batch={.data=record,.capacity=length,.position=*pos};
+        assert(ops(f->mount)->read_directory(f,&batch)==1 && batch.used==length);
+        memcpy(&found,record,8);
+        memcpy(&next,record+8,8);
+        assert(next==batch.position && found==id && next>*pos);
+        assert(!memcmp(record+19,expected,strlen(expected)+1));
+        *pos=next;
+        return record[18];
+    }
     assert(ops(f->mount)->dir_entry(f, *pos, &next, &found, &type, name, sizeof(name)) == 1);
     assert(!strcmp(name, expected) && found == id && next > *pos); *pos = next; return type;
 }
 static inline void expect_end(struct kernel_vfs_file *f, uint64_t pos)
 {
     char name[256]; uint8_t type; uint64_t next, found;
+    if (ops(f->mount)->read_directory) {
+        unsigned char record[280];
+        struct kernel_vfs_dir_batch batch={.data=record,.capacity=sizeof(record),.position=pos};
+        assert(!ops(f->mount)->read_directory(f,&batch) && !batch.used);
+        return;
+    }
     assert(!ops(f->mount)->dir_entry(f, pos, &next, &found, &type, name, sizeof(name)));
 }
