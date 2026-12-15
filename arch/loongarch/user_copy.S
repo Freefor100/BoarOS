@@ -610,6 +610,31 @@ la_try_load_user_u32:
     .size la_try_load_user_u32, .-la_try_load_user_u32
     recover .Lfutex_load, .Lfutex_fault
 
+    /* A time result is two separately faultable user stores. */
+    .section .text.la_put_user_pair,"ax",@progbits
+    .balign 4
+    .globl la_put_user_pair
+    .type la_put_user_pair,@function
+la_put_user_pair:
+.Lpair_first:
+    st.d $a1, $a0, 0
+.Lpair_second:
+    st.d $a2, $a0, 8
+    move $a0, $zero
+    move $a1, $zero
+    jr $ra
+.Lpair_first_fault:
+    li.w $a0, 16
+    move $a1, $t5
+    jr $ra
+.Lpair_second_fault:
+    li.w $a0, 8
+    move $a1, $t5
+    jr $ra
+    .size la_put_user_pair, .-la_put_user_pair
+    recover .Lpair_first, .Lpair_first_fault
+    recover .Lpair_second, .Lpair_second_fault
+
     .pushsection .rodata.la_uaccess_fixups,"a",@progbits
     .globl la_uaccess_fixups_end
 la_uaccess_fixups_end:

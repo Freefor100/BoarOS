@@ -9,11 +9,19 @@ static struct kernel_cpu cpu;
 _Thread_local uintptr_t sync_test_irq;
 void *sync_test_cpu(void){return &cpu;}
 void *sync_test_current_task(void){return cpu.current;}
+void kernel_namespace_put(struct kernel_namespace *space){(void)space;abort();}
 void kernel_cpu_flush_notifications(void){assert(!cpu.outbound);}
 void scheduler_task_get_locked(struct kernel_task *t){assert(cpu.raw_locks);t->storage_borrows++;}
 void scheduler_task_put(struct kernel_task *t){assert(!cpu.raw_locks&&t->storage_borrows);t->storage_borrows--;}
 static struct kernel_task *transfer_to;
 static unsigned samples;
+static unsigned self_samples;
+uint64_t scheduler_cpu_execution_ns(struct kernel_cpu *c,const struct kernel_task *t)
+{
+    assert(c == &cpu && t == c->current && t == c->accounting_owner && !c->raw_locks);
+    ++self_samples;
+    return t->usage.user_ns + t->usage.kernel_ns + 11;
+}
 void scheduler_usage_thread_locked(const struct kernel_task *t,struct kernel_task_usage *u){assert(cpu.raw_locks);*u=t->usage;}
 void scheduler_group_usage_snapshot(struct kernel_task *t,int children,struct kernel_task_usage *u)
 {
@@ -48,6 +56,12 @@ int main(void)
         assert(!kernel_pid_publish_reserved(&ids[i].id));t->tid=kernel_pid_number_in(&ids[i].id,views[0]);
     }
     cpu.current=&tasks[1];
+    cpu.accounting_owner=cpu.current;
+    uint64_t time;
+    assert(!kernel_task_cpu_clock(cpu.current,3,1,&time)&&time==1&&!self_samples);
+    assert(!kernel_task_cpu_clock(cpu.current,3,0,&time)&&time==133);
+    assert(!kernel_task_cpu_clock(cpu.current,encoded(0,1),0,&time)&&time==133&&self_samples==2);
+    assert(!kernel_task_cpu_clock(cpu.current,encoded(2,1),0,&time)&&time==126&&self_samples==2);
     resolves(&tasks[1],1,0,1,&ids[1].id);resolves(&tasks[2],1,0,1,&ids[2].id);
     resolves(&tasks[1],21,0,0,NULL);resolves(&tasks[0],21,0,1,&ids[2].id);
     resolves(&tasks[1],2,1,1,&ids[3].id);resolves(&tasks[2],2,1,1,NULL);

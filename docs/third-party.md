@@ -11,6 +11,7 @@ BoarOS 内核采用 GNU 通用公共许可证第 2 版（GNU General Public Lice
 | **lwIP 2.2.1** | 提供 IPv4 / IPv6、TCP、UDP 与 ICMP 协议状态机；BoarOS 在其外层实现套接字对象、多核 TCP 归属分片、等待唤醒与网络命名空间隔离。 | [lwIP](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2_1_RELEASE) · [BSD-3-Clause](../third_party/lwip/COPYING) |
 | **lwext4** | 解析 ext2/ext3/ext4 磁盘格式、区段树与位图分配；BoarOS 在其上实现统一页缓存、延迟分配、多核目录锁与分组日志写回。 | [lwext4](https://github.com/gkostka/lwext4) · [GPL-2.0](../third_party/lwext4/LICENSE) |
 | **BLAKE2s** | 为密码学安全伪随机数生成器混入外部熵材料。 | [Linux 内核实现](https://github.com/torvalds/linux/blob/master/lib/crypto/blake2s.c) · [GPL-2.0 OR MIT](../kernel/blake2s.c) |
+| **ChaCha20 分组函数** | 在用户态生成随机数，分组运算期间密钥保存在寄存器中。 | [Linux 7.2](https://github.com/torvalds/linux/tree/v7.2/arch) · GPL-2.0 · [RISC-V](../arch/riscv/vdso_chacha.S)、[LoongArch](../arch/loongarch/vdso_chacha.S)、[AArch64](../arch/aarch64/vdso_chacha.S) |
 | **pahole 1.28 / elfutils 0.192** | 供宿主机离线构建 `pahole`，从三架构内核的 DWARF 调试信息生成 BPF 类型格式（BPF Type Format，BTF）。 | [dwarves](https://fedorapeople.org/~acme/dwarves/) · [elfutils](https://sourceware.org/elfutils/) · 许可见 `third_party/sources/` 原始归档 |
 
 ---

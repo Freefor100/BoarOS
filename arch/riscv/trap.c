@@ -177,6 +177,14 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
 #endif
 #if !BOAROS_COST_DIAGNOSTICS
         uint64_t number = frame->a7;
+        if (kernel_syscall_can_direct_clock(caller, tracer != NULL, number) &&
+            frame->sepc <= UINT64_MAX - 4) {
+            struct kernel_syscall_result clock;
+            if (kernel_syscall_read_clock(caller, number, (int32_t)frame->a0, frame->a1, &clock))
+                riscv_trap_fatal(frame);
+            riscv_return_scalar_syscall(caller, frame, number, clock.value);
+            return;
+        }
         uint32_t option = (uint32_t)frame->a0;
         int fast_meta = (number - LINUX_SYSCALL_GETPID <= LINUX_SYSCALL_GETPPID - LINUX_SYSCALL_GETPID) |
             ((number == LINUX_SYSCALL_PRCTL) &

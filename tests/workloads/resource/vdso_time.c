@@ -124,6 +124,34 @@ static void random_checks(size_t page)
     long n = get(bytes, sizeof(bytes), 1, state, params[0]);
     CHECK(n == (long)sizeof(bytes) || (n == -EAGAIN &&
         syscall(SYS_getrandom, bytes, sizeof(bytes), 1) == -1 && errno == EAGAIN));
+    if (n > 0) {
+        /* Exercise both block generation and a partial batch on this private
+         * test page. Keep its current seed generation, substitute a known
+         * key and consume the zero-key, zero-counter ChaCha20 vector. */
+        struct layout {
+            unsigned char batch[96], key[32];
+            uint64_t generation;
+            unsigned char pos, busy;
+        } *local = (void *)state;
+        static const unsigned char expected[] = {
+            0x76,0xb8,0xe0,0xad,0xa0,0xf1,0x3d,0x90,0x40,0x5d,0x6a,0xe5,0x53,0x86,0xbd,0x28,
+            0xbd,0xd2,0x19,0xb8,0xa0,0x8d,0xed,0x1a,0xa8,0x36,0xef,0xcc,0x8b,0x77,0x0d,0xc7,
+            0xda,0x41,0x59,0x7c,0x51,0x57,0x48,0x8d,0x77,0x24,0xe0,0x3f,0xb8,0xd8,0x4a,0x37,
+            0x6a,0x43,0xb8,0xf4,0x15,0x18,0xa1,0x1c,0xc3,0x87,0xb6,0x69,0xb2,0xee,0x65,0x86
+        };
+        _Alignas(8) unsigned char output[128];
+        CHECK(params[0] == sizeof(*local) && local->generation);
+        memset(local->key, 0, sizeof(local->key));
+        local->pos = sizeof(local->batch);
+        CHECK(get(output, sizeof(output), 1, state, params[0]) == 128);
+        CHECK(!memcmp(output, expected, 64) && output[64] == 0x9f && output[65] == 0x07);
+        memset(local->key, 0, sizeof(local->key));
+        local->pos = sizeof(local->batch);
+        CHECK(get(output + 1, 37, 1, state, params[0]) == 37);
+        CHECK(get(output + 38, 27, 1, state, params[0]) == 27);
+        CHECK(!memcmp(output + 1, expected, 64));
+        for (unsigned i = 0; i < 64; ++i) CHECK(!local->batch[i]);
+    }
     state[page-1] = 0xa5;
     pid_t child = fork();
     CHECK(child >= 0);
@@ -144,6 +172,8 @@ static void crossing_result(size_t page)
     CHECK(p != MAP_FAILED);
     struct timespec *result = (void *)(p + page - 8);
     CHECK(!syscall(SYS_clock_getres, CLOCK_MONOTONIC, result) && result->tv_nsec == 1);
+    CHECK(!madvise(p + page, page, MADV_DONTNEED));
+    CHECK(!syscall(SYS_clock_getres, CLOCK_THREAD_CPUTIME_ID, result) && result->tv_nsec == 1);
     CHECK(!mprotect(p + page, page, PROT_NONE));
     result->tv_sec = 123;
     CHECK(syscall(SYS_clock_getres, CLOCK_MONOTONIC, result) == -1 &&
@@ -173,6 +203,11 @@ int main(void)
         CHECK(res(clocks[i], NULL) == 0);
     }
     CHECK(get(-1, &(struct timespec){0}) < 0);
+    struct timespec before_self, encoded_self, after_self;
+    CHECK(!syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &before_self));
+    CHECK(!syscall(SYS_clock_gettime, -2, &encoded_self));
+    CHECK(!syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &after_self));
+    CHECK(ns(before_self) <= ns(encoded_self) && ns(encoded_self) <= ns(after_self));
     /* BoarOS has no suspend: BOOTTIME and MONOTONIC share the same origin.
      * Bracket reads rather than assuming successive queries have equal values. */
     struct timespec before_boot, boot, after_boot, resolution;

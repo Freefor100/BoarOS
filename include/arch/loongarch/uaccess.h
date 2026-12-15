@@ -8,6 +8,7 @@ struct arch_trap_frame;
 struct kernel_mm;
 struct la_uaccess_result { size_t remaining; uintptr_t cause; };
 
+struct la_uaccess_result la_put_user_pair(void *, uint64_t, uint64_t);
 struct la_uaccess_result la_copy_to_user(void *, const void *, size_t);
 struct la_uaccess_result la_copy_from_user(void *, const void *, size_t);
 /* A successful string keeps the terminating NUL in remaining. */

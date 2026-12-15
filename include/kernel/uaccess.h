@@ -55,6 +55,22 @@ enum kernel_uaccess_status kernel_copy_to_user(
     size_t size,
     size_t *bytes_copied);
 
+/* Two consecutive 64-bit fields, in order. A fault at the second word
+ * preserves the first one. */
+#if defined(__loongarch__)
+enum kernel_uaccess_status kernel_put_user_pair(struct kernel_mm *, uint64_t address,
+    uint64_t first, uint64_t second);
+#else
+static inline enum kernel_uaccess_status kernel_put_user_pair(struct kernel_mm *mm,
+    uint64_t address, uint64_t first, uint64_t second)
+{
+    uint64_t pair[] = {first, second};
+    size_t copied;
+    enum kernel_uaccess_status status = kernel_copy_to_user(mm, address, pair, sizeof(pair), &copied);
+    return !status && copied != sizeof(pair) ? KERNEL_UACCESS_STATUS_STATE : status;
+}
+#endif
+
 enum kernel_uaccess_status kernel_copy_from_user(
     struct kernel_mm *mm,
     void *kernel_destination,

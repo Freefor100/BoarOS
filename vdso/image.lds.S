@@ -8,9 +8,10 @@ PHDRS
 
 SECTIONS
 {
+    . = SIZEOF_HEADERS;
+    .hash : { *(.hash) } :image
     . = KERNEL_VDSO_RESTORER_OFFSET;
     .text : { *(.text.sigreturn) *(.text .text.*) } :image
-    .hash : { *(.hash) } :image
     .gnu.hash : { *(.gnu.hash) } :image
     .dynsym : { *(.dynsym) } :image
     .dynstr : { *(.dynstr) } :image

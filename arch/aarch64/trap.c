@@ -83,6 +83,13 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
             finish_user_syscall(task, frame, number, arg0, value, true);
             return;
         }
+        if (kernel_syscall_can_direct_clock(task, tracer != NULL, number)) {
+            struct kernel_syscall_result clock;
+            if (kernel_syscall_read_clock(task, number, (int32_t)frame->user.x[0],
+                                          frame->user.x[1], &clock)) __builtin_trap();
+            finish_user_syscall(task, frame, number, frame->user.x[0], clock.value, false);
+            return;
+        }
         kernel_pid_t pid;
         if (kernel_syscall_try_unobserved_identity(task, tracer != NULL, number, &pid)) {
             finish_user_syscall(task, frame, number, frame->user.x[0], pid, false);

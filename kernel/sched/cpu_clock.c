@@ -1,6 +1,7 @@
 #include "private.h"
 #include <kernel/accounting.h>
 #include <kernel/errno.h>
+#include <kernel/irq.h>
 #include <kernel/tick.h>
 #include <kernel/task.h>
 
@@ -52,6 +53,17 @@ int scheduler_cpu_clock_sample(const struct scheduler_cpu_clock *clock,struct ke
 }
 int kernel_task_cpu_clock(struct kernel_task *caller,int32_t clock,int resolution,uint64_t *nanoseconds)
 {
+    /* CLOCK_THREAD_CPUTIME_ID and the encoded calling-thread SCHED clock
+     * have no remote identity to pin. Sample the same live interval used
+     * for scheduling before this CPU can hand the task off. */
+    if (clock == 3 || clock == -2) {
+        KERNEL_IRQ_SCOPE(irq);
+        struct kernel_cpu *cpu = kernel_cpu_current();
+        if (caller == cpu->current && caller == cpu->accounting_owner) {
+            *nanoseconds = resolution ? 1 : scheduler_cpu_execution_ns(cpu, caller);
+            return 0;
+        }
+    }
     struct scheduler_cpu_clock target={0};int result=scheduler_cpu_clock_resolve(caller,clock,resolution,&target);
     if(result)return result;
     if(resolution)*nanoseconds=target.kind==2?1U:UINT64_C(1000000000)/KERNEL_TICKS_PER_SECOND;

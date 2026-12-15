@@ -71,9 +71,14 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
 #if !BOAROS_COST_DIAGNOSTICS
         uint64_t number = frame->regs[11];
         kernel_pid_t pid;
-        if (kernel_syscall_try_unobserved_identity(caller, tracer != NULL, number, &pid)) {
-            kernel_bpf_trace_exit(caller, number, pid, frame->regs[4]);
-            frame->regs[4] = (uint64_t)pid;
+        struct kernel_syscall_result clock;
+        bool identity = kernel_syscall_try_unobserved_identity(caller, tracer != NULL, number, &pid);
+        if (identity || kernel_syscall_can_direct_clock(caller, tracer != NULL, number)) {
+            if (!identity && kernel_syscall_read_clock(caller, number, (int32_t)frame->regs[4],
+                    frame->regs[5], &clock)) la_virt_fatal("clock dispatch");
+            int64_t value = identity ? (int64_t)pid : clock.value;
+            kernel_bpf_trace_exit(caller, number, value, frame->regs[4]);
+            frame->regs[4] = (uint64_t)value;
             frame->era += 4;
             if (__builtin_expect(caller->ptrace != NULL, 0))
                 kernel_ptrace_syscall_exit(caller, frame, number);
