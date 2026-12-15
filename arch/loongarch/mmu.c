@@ -963,16 +963,19 @@ enum arch_mmu_status arch_mmu_user_mark_cow_page(struct arch_mmu_user_space *s, 
  * leaf tables once, taking metadata only to publish up to 16 changes. */
 /* A 16 KiB table has 2048 slots. Skip empty runs without a branch
  * or an address calculation per virtual page. */
-static inline unsigned next_slot(const uint64_t *table, unsigned i)
+static inline unsigned next_slot_before(const uint64_t *table, unsigned i, unsigned limit)
 {
-    while (i + 8 <= ENTRIES) {
+    while (i + 8 <= limit) {
         const uint64_t *p = table + i;
         if (p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) break;
         i += 8;
     }
-    while (i < ENTRIES && !table[i]) ++i;
+    while (i < limit && !table[i]) ++i;
     return i;
 }
+
+static inline unsigned next_slot(const uint64_t *table, unsigned i)
+{ return next_slot_before(table, i, ENTRIES); }
 
 static enum arch_mmu_status fork_commit_table(struct arch_mmu_user_space *parent,
     uint64_t *source, const uint64_t *copy, struct kernel_raw_rwlock *metadata,
@@ -1295,9 +1298,20 @@ enum arch_mmu_status arch_mmu_user_detach_range(
                 kernel_mm_retirement_add(batch,physical,0);
                 if (old&PTE_NONE) s->protected_pages--; else s->leaf_pages--;
                 if (old&PTE_COW) s->cow_pages--;
-            } else holes++;
-            cursor->address+=BOAROS_PAGE_SIZE;
-            if (l+1<ENTRIES && cursor->address<end) continue;
+                ++l;
+            } else {
+                /* Reuse the current table until the next populated slot.
+                 * The range and the per-lock hole budget both bound the scan. */
+                unsigned limit = l + MAX_EMPTY_LEAVES - holes;
+                if (limit > ENTRIES) limit = ENTRIES;
+                uint64_t pages = (end - address) >> BOAROS_PAGE_SHIFT;
+                if (pages < limit - l) limit = l + (unsigned)pages;
+                unsigned next = next_slot_before(leaves, l + 1, limit);
+                holes += next - l;
+                l = next;
+            }
+            cursor->address=(address & ~(leaf_span-1)) + ((uint64_t)l << BOAROS_PAGE_SHIFT);
+            if (l<ENTRIES && (cursor->address<end || leaves[l])) continue;
             if (table_empty(leaves)) {
                 kernel_mm_retirement_add(batch,middle[m],1);
                 __atomic_store_n(&middle[m],0,__ATOMIC_RELEASE);
