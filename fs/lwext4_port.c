@@ -61,7 +61,7 @@ static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain 
     struct boaros_lwext4_resource *candidate=resource_allocate(domain,sizeof(*candidate));
     if (!candidate) return NULL;
     candidate->kind=kind;candidate->key=key;candidate->references=1;
-    kernel_rwlock_init(&candidate->lock,kind==EXT4_RESOURCE_INODE?31:
+    kernel_rwlock_init_zeroed(&candidate->lock,kind==EXT4_RESOURCE_INODE?31:
         kind==EXT4_RESOURCE_ORPHAN?32:35,key);
     {
         KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);

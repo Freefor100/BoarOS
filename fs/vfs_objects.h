@@ -508,7 +508,9 @@ void kernel_vfs_creation_identity(uint32_t parent_mode, uint32_t parent_gid,
 void kernel_vfs_record_writeback_error(struct kernel_vfs_node *node, int error);
 int kernel_vfs_node_complete_data_range(struct kernel_vfs_node *, uint64_t start, uint64_t end);
 void kernel_vfs_record_mount_writeback_error(struct kernel_vfs_mount *mount, int error);
-int kernel_vfs_attach_unnamed_path(struct kernel_vfs_file *, const char *name);
+/* Both publishers consume a fresh, zero-allocated backend node. */
+int kernel_vfs_publish_memfd(struct kernel_vfs_mount *, struct kernel_vfs_node *,
+    struct kernel_vfs_file *, const char *name);
 int kernel_vfs_publish_node(struct kernel_vfs_mount *mount, struct kernel_vfs_node *node,
     struct kernel_vfs_file *file, int creating);
 #endif

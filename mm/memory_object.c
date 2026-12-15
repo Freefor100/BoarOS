@@ -136,8 +136,8 @@ enum kernel_memory_object_status kernel_memory_object_create(
     if (status != KERNEL_HEAP_STATUS_OK)
         return KERNEL_MEMORY_OBJECT_STATE;
     result->buckets = result->initial_buckets;
-    kernel_mutex_init(&result->lock, 35, (uintptr_t)result);
-    kernel_mutex_init(&result->mutation, 20, (uintptr_t)result);
+    kernel_rwlock_init_zeroed(&result->lock.lock, 35, (uintptr_t)result);
+    kernel_rwlock_init_zeroed(&result->mutation.lock, 20, (uintptr_t)result);
     kernel_raw_lock_init(&result->mapping_metadata, KERNEL_RAW_RANK_FILE_MAPPING);
     kernel_wait_queue_init(&result->mapping_changed);
     result->epoch = 1;

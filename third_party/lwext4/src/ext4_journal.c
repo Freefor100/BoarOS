@@ -2400,8 +2400,6 @@ static int jbd_trans_write_ordered(struct jbd_trans *trans)
  * @param  trans transaction
  * @param  block block descriptor
  * @return standard error code*/
-static uint32_t jbd_range_map_words(const struct jbd_journal *journal)
-{ return (journal->block_size + 2047U) / 2048U; }
 static uint64_t *jbd_initialized_ranges(struct jbd_buf *jb)
 { return jb->dirty_ranges + jbd_range_map_words(jb->trans->journal); }
 static bool jbd_range_bit(const uint64_t *ranges, uint32_t unit)
@@ -2470,6 +2468,10 @@ static int jbd_mark_dirty(struct jbd_trans *trans, struct ext4_block *block,
         if (!private->private_access || private->block.lb_id != block->lb_id) continue;
         if (tree_key && block->payload != &private->after->payload) return EINVAL;
         if (private->fresh_block && !private->modified && (offset || length != size)) return EINVAL;
+        if (!private->modified && length && length <= 1024) {
+            private->patch_first = offset / 32;
+            private->patch_end = (offset + length) / 32;
+        } else private->patch_end = 0;
         private->modified = true;
         private->checked_tree = tree_key;
         private->fresh_copy = false;
@@ -2655,16 +2657,22 @@ static int jbd_prepare_private(struct jbd_trans *trans, struct ext4_block *block
     struct jbd_buf *jb;
     /* The home cache stays at its accepted version. All writable references
      * within this operation share one private replacement. */
-    void *control;
-    struct jbd_image *image = jbd_image_alloc_control(journal, sizeof(*jb) +
-        2 * jbd_range_map_words(journal) * sizeof(*jb->dirty_ranges), &control);
-    if (!image) return ENOMEM;
-    jb = control;
+    struct jbd_image *image;
+    struct jbd_create_buffers *batch = trans->create_buffers;
+    if (batch && batch->count) {
+        jb = batch->records[--batch->count];
+        image = jb->after;
+    } else {
+        void *control;
+        image = jbd_image_alloc_control(journal, jbd_private_record_size(journal), &control);
+        if (!image) return ENOMEM;
+        jb = control;
+    }
     /* Charge the home loan and give the private image to the client under
      * one cache guard. A quota denial leaves the original descriptor intact. */
     if (!jbd_memory_bind_private(journal, block, &jb->block, &image->payload)) {
         jbd_image_free(image);
-        jbd_free(control);
+        jbd_free(jb);
         return ENOMEM;
     }
     jb->after = image;
@@ -2675,8 +2683,13 @@ static int jbd_prepare_private(struct jbd_trans *trans, struct ext4_block *block
     jb->fresh_block = init == JBD_FRESH;
     jb->fresh_copy = init == JBD_COPY;
     if (init == JBD_FRESH) jbd_range_fill(jbd_initialized_ranges(jb), 0, length / 32);
-    else if (init == JBD_COPY && jbd_initialize_range(jb, jb->block.payload, offset, length, true))
-        __builtin_trap();
+    else if (init == JBD_COPY) {
+        /* No previous private view exists, so every requested unit is clean. */
+        uint32_t first = offset / 32, end = (offset + length + 31U) / 32;
+        memcpy((uint8_t *)image->data + first * 32U, jb->block.data + first * 32U,
+               (end - first) * 32U);
+        jbd_range_fill(jbd_initialized_ranges(jb), first, end);
+    }
     TAILQ_INSERT_HEAD(&trans->buf_queue, jb, buf_node);
     trans->data_cnt++;
     return EOK;
@@ -2996,7 +3009,13 @@ static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running)
     struct ext4_block_patch patches[2];
     uint32_t bytes = 0;
     unsigned count = 0;
-    for (uint32_t first = jbd_range_next(jb->dirty_ranges, 0, end, true);
+    if (jb->patch_end) {
+        unsigned length = (jb->patch_end - jb->patch_first) * 32U;
+        if (length > size / 4) return false;
+        unsigned offset = jb->patch_first * 32U;
+        patches[count++] = (struct ext4_block_patch){offset, length,
+            (const uint8_t *)jb->after->data + offset};
+    } else for (uint32_t first = jbd_range_next(jb->dirty_ranges, 0, end, true);
          first < end;) {
         if (count == sizeof(patches) / sizeof(patches[0])) return false;
         uint32_t last = jbd_range_next(jb->dirty_ranges, first, end, false);
@@ -3101,6 +3120,7 @@ static int jbd_publish_private(struct jbd_trans *trans, struct jbd_trans *runnin
         uint32_t first = offset / 32, end = (offset + sizeof(*merged)) / 32;
         jbd_range_fill(jbd_initialized_ranges(super), first, end);
         jbd_range_fill(super->dirty_ranges, first, end);
+        super->patch_end = 0;
     }
     if (trans->allocation_groups) (void)jbd_claim_versions(trans,false);
     TAILQ_FOREACH(jb, &trans->buf_queue, buf_node) {

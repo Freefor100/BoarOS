@@ -407,11 +407,11 @@ void ext4_operation_completed(struct ext4_operation *operation, uint64_t sequenc
     struct ext4_inode_goal *candidate;
     while ((candidate = RB_MIN(ext4_inode_goal_tree, &operation->inode_goals))) {
         RB_REMOVE(ext4_inode_goal_tree, &operation->inode_goals, candidate);
-        struct ext4_inode_goal *goal = RB_FIND(ext4_inode_goal_tree, &fs->inode_goals, candidate);
         if (!journal->grouped || sequence <= journal->durable_sequence) {
             jbd_free(candidate);
             continue;
         }
+        struct ext4_inode_goal *goal = RB_INSERT(ext4_inode_goal_tree, &fs->inode_goals, candidate);
         if (goal) {
             TAILQ_REMOVE(&fs->pending_inode_goals, goal, pending);
             if (candidate->data) goal->data_sequence = sequence;
@@ -419,7 +419,6 @@ void ext4_operation_completed(struct ext4_operation *operation, uint64_t sequenc
         } else {
             goal = candidate;
             goal->data_sequence = candidate->data ? sequence : 0;
-            if (RB_INSERT(ext4_inode_goal_tree, &fs->inode_goals, goal)) __builtin_trap();
         }
         goal->full_sequence = sequence;
         TAILQ_INSERT_TAIL(&fs->pending_inode_goals, goal, pending);
@@ -8322,8 +8321,17 @@ static int create_missing(int type, const ext4_file *parent, const char *name,
     if (!ext4_inode_is_type(&fs->sb, directory.inode, EXT4_INODE_MODE_DIRECTORY))
         result = ENOTDIR;
     else if (!ext4_inode_get_links_cnt(directory.inode)) result = ENOENT;
-    else result = ext4_alloc_linked_child(mp, &directory, name, length, type, &child,
-        read_parent ? &read_parent : NULL);
+    else {
+        struct jbd_create_buffers batch;
+        struct jbd_trans *trans = read_parent ? ext4_current_trans(fs) : NULL;
+        if (trans) jbd_take_create_buffers(trans, &batch);
+        result = ext4_alloc_linked_child(mp, &directory, name, length, type, &child,
+            read_parent ? &read_parent : NULL);
+        if (trans) {
+            trans->create_buffers = NULL;
+            if (batch.count) jbd_return_merged_buffers(batch.records, batch.count);
+        }
+    }
     int release = ext4_fs_put_inode_ref(&directory);
     if (result) return result;
     ext4_inode_set_mode_initial(&child, mode);

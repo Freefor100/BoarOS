@@ -1551,13 +1551,8 @@ enum kernel_files_status kernel_files_memfd(struct kernel_files *files,const cha
     struct kernel_open_file_description *file=NULL;
     error=kernel_open_file_create_memfd(files,name,flags,&file);
     if (error) { *result=error; return KERNEL_FILES_STATUS_OK; }
-    status=kernel_files_install_new_owned_at(files,fd,
+    kernel_files_install_reserved(&reservation,
         (flags&KERNEL_MFD_CLOEXEC) ? KERNEL_FILES_FD_CLOEXEC : 0,&file);
-    if (status) {
-        if (kernel_open_file_release(&file)) __builtin_trap();
-        return status;
-    }
-    reservation.files=NULL;
     *result=fd;
     return KERNEL_FILES_STATUS_OK;
 }

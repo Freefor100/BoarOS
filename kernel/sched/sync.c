@@ -25,14 +25,8 @@ struct kernel_io_context *kernel_io_context_current(void)
 
 void kernel_rwlock_init(struct kernel_rwlock *lock, uint32_t rank, uintptr_t key)
 {
-    *lock = (struct kernel_rwlock){
-        .metadata = {
-            .rank = KERNEL_RAW_RANK_OBJECT, .initialized = KERNEL_RAW_INITIALIZED,
-        },
-        .waiters = KERNEL_WAIT_QUEUE_STATIC_INITIALIZER,
-        .rank = rank,
-        .key = key,
-    };
+    *lock = (struct kernel_rwlock){0};
+    kernel_rwlock_init_zeroed(lock, rank, key);
 }
 
 static inline struct kernel_raw_lock *lock_metadata(struct kernel_rwlock *lock)

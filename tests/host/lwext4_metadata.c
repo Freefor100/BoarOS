@@ -115,15 +115,17 @@ static int dev_write(struct ext4_blockdev *b,const void *p,uint64_t n,uint32_t c
          * address against the completed record rather than a freeze layout. */
         uint32_t first;
         memcpy(&first, p, sizeof(first));
-        if (p == borrow_watch || (borrow_watch_escape && !first && c == 1 &&
-            !memcmp((const unsigned char *)p + 4, borrow_watch + 4, 508)))
+        if (p == borrow_watch || (borrow_watch_escape && !first && c == borrow_watch_size / 512 &&
+            !memcmp((const unsigned char *)p + 4, borrow_watch + 4, borrow_watch_size - 4)))
             borrow_watch_lba = n;
     }
     if (borrow_watch && n >= borrow_watch_lba && n < borrow_watch_lba + borrow_watch_size / 512) {
         unsigned offset = (unsigned)(n - borrow_watch_lba) * 512;
-        if (borrow_watch_escape && !offset) {
+        CHECK(!offset && c == borrow_watch_size / 512);
+        if (borrow_watch_escape) {
             uint32_t first; memcpy(&first, p, sizeof(first));
-            CHECK(!first && c == 1 && !memcmp((const unsigned char *)p + 4, borrow_watch + 4, 508));
+            CHECK(!first && p != borrow_watch &&
+                !memcmp((const unsigned char *)p + 4, borrow_watch + 4, borrow_watch_size - 4));
             CHECK(!memcmp(borrow_watch, "\xc0\x3b\x39\x98", 4));
         } else CHECK(p == borrow_watch + offset);
         borrow_watch_calls++;
@@ -214,7 +216,14 @@ static void group_pipeline(struct ext4_fs *fs, bool crash)
         return;
     }
     CHECK(disk.writes>=writes && disk.flushes>=flushes);
-    CHECK(ext4_journal_group_service("/",true)==EOK);
+    /* This fixture supplies a nonblocking wait callback and has no worker.
+     * A commit alone leaves the durable prefix pending for checkpoint. */
+    while (progress.checkpoint < progress.durable) {
+        uint64_t previous = progress.checkpoint;
+        CHECK(ext4_journal_group_checkpoint("/")==EOK);
+        CHECK(ext4_journal_group_progress("/", &progress)==EOK &&
+              progress.checkpoint > previous);
+    }
     CHECK(ext4_journal_group_drain("/")==EOK);
     CHECK(ext4_fclose(&f)==EOK);
     printf("group pipeline: age seals fill FIFO; commit and checkpoint independent\n");
@@ -473,7 +482,7 @@ static void group_log_payload(struct ext4_fs *fs)
         borrow_watch_lba = UINT64_MAX;
         borrow_watch_calls = 0; borrow_watch_escape = escaped;
         CHECK(jbd_journal_select(journal) && journal->committing == operation);
-        CHECK(jbd_journal_submit(journal) == EOK && borrow_watch_calls == (escaped ? 2U : 1U));
+        CHECK(jbd_journal_submit(journal) == EOK && borrow_watch_calls == 1);
         CHECK(borrow_watch_lba == journal->log_map[version->jbd_lba] * borrow_watch_size / 512);
         borrow_watch = NULL;
         CHECK(jbd_journal_retire(journal, EOK) == EOK);
@@ -2222,9 +2231,22 @@ static void group_space(struct ext4_fs *fs)
         CHECK(r==EOK && count==sizeof(bytes));}
     CHECK(ext4_file_sync_metadata(&fill)==EOK && fill.fsize>65536);
     CHECK(ext4_sb_get_free_blocks_cnt(&fs->sb)<32);
+    /* Uncached file data can be reused as soon as the freeing commit
+     * is durable. Hold its old cache incarnation to exercise quarantine
+     * through checkpoint, where the competing request must still wait. */
+    struct ext4_inode_ref ref;
+    ext4_fsblk_t last;
+    struct ext4_block old = EXT4_BLOCK_ZERO();
+    CHECK(!ext4_fs_get_inode_ref_read(fs,fill.inode,&ref));
+    CHECK(!ext4_fs_get_inode_dblk_idx(&ref,fill.fsize/sizeof(bytes)-1,&last,false) && last);
+    CHECK(!ext4_fs_put_inode_ref(&ref) && !ext4_block_get(fs->bdev,&old,last));
     write_interleave=space_during_checkpoint;
     CHECK(ext4_ftruncate(&fill,fill.fsize-65536, UINT32_MAX)==EOK);
+    /* Truncation can return before the checkpoint starts. Drive the
+     * checkpoint explicitly while the competing allocator is armed. */
+    CHECK(ext4_journal_group_drain("/")==EOK);
     CHECK(space_waited==1 && space_interleaved==1 && !write_interleave);
+    CHECK(!memcmp(old.data,bytes,sizeof(bytes)) && !ext4_block_set(fs->bdev,&old));
     CHECK(ext4_fpwrite(&space_other,0,bytes,sizeof(bytes),&count)==EOK && count==sizeof(bytes));
     CHECK(ext4_file_sync_metadata(&space_other)==EOK);
     CHECK(ext4_fclose(&fill)==EOK && ext4_fclose(&space_other)==EOK);

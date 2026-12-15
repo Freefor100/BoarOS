@@ -726,6 +726,44 @@ static void start_image(struct jbd_image *image)
     image->next = NULL;
 }
 
+void jbd_take_create_buffers(struct jbd_trans *trans, struct jbd_create_buffers *batch)
+{
+    struct jbd_journal *journal = trans->journal;
+    struct jbd_memory *memory = journal->memory;
+    batch->count = 0;
+    if (trans->create_buffers) __builtin_trap();
+    /* Each cached pair retains its own memory reference and byte charge.
+     * A miss never reserves quota for an edit that might not be needed. */
+    const size_t bytes = jbd_private_record_size(journal);
+    int index;
+    size_t charge = allocation_class(bytes, &index);
+    if (!charge || index < 0) return;
+    {
+        KERNEL_TASK_LOCK_SCOPE(guard, &memory->metadata);
+        if (memory->closing || memory->cache_disabled) return;
+        size_t taken = 0;
+        while (batch->count < sizeof(batch->records)/sizeof(batch->records[0]) &&
+               memory->image_cache && memory->allocation_cache[index]) {
+            void *control = memory->allocation_cache[index];
+            memory->allocation_cache[index] = *(void **)control;
+            memory->cached -= charge;
+            taken += charge;
+            struct jbd_buf *record = control;
+            record->after = take_image_locked(memory, &taken);
+            batch->records[batch->count++] = record;
+        }
+        account_change(memory, taken, true);
+    }
+    for (unsigned i=0; i<batch->count; i++) {
+        struct jbd_buf *record = batch->records[i];
+        struct jbd_image *image = record->after;
+        memset(record, 0, bytes);
+        start_image(image);
+        record->after = image;
+    }
+    if (batch->count) trans->create_buffers = batch;
+}
+
 struct jbd_image *jbd_image_alloc(struct jbd_journal *journal)
 {
     struct jbd_memory *memory=journal->memory;
