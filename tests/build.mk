@@ -284,17 +284,19 @@ $(BLOCK_TEST_KERNEL_RV): $(BLOCK_TEST_OBJECTS) arch/riscv/linker.ld
 	$(CC) $(LDFLAGS) -Wl,-Map,$(BUILD_DIR)/tests/kernel-block-rv.map \
 		-o $@ $(BLOCK_TEST_OBJECTS)
 
-$(VFS_TEST_KERNEL_RV): $(VFS_TEST_OBJECTS) arch/riscv/linker.ld
-	$(CC) $(LDFLAGS) -Wl,--wrap=ext4_orphan_free -Wl,--wrap=ext4_fclose -Wl,--wrap=kernel_heap_allocate \
-		-Wl,--wrap=ext4_journal_start -Wl,--wrap=ext4_user_calloc -Wl,--wrap=ext4_mode_set -Wl,--wrap=kernel_rwlock_write \
+$(VFS_TEST_KERNEL_RV): $(VFS_TEST_OBJECTS) arch/riscv/linker.ld tests/build.mk
+	$(CC) -Wl,--defsym=__boaros_test_link_physical=1 $(LDFLAGS) \
+		-Wl,--wrap=ext4_orphan_free -Wl,--wrap=ext4_fclose -Wl,--wrap=kernel_heap_allocate \
+		-Wl,--wrap=ext4_journal_start,--wrap=ext4_journal_start_clean \
+		-Wl,--wrap=ext4_user_calloc -Wl,--wrap=ext4_mode_set -Wl,--wrap=kernel_rwlock_write \
 		-Wl,-Map,$(BUILD_DIR)/tests/kernel-vfs-rv.map \
 		-o $@ $(VFS_TEST_OBJECTS)
 
 $(BUILD_DIR)/tests/riscv/vfs_main.o: CPPFLAGS += $(LWEXT4_CPPFLAGS)
 
 $(VFS_RECOVERY_TEST_KERNEL_RV): $(VFS_RECOVERY_TEST_OBJECTS) \
-		arch/riscv/linker.ld
-	$(CC) $(LDFLAGS) \
+		arch/riscv/linker.ld tests/build.mk
+	$(CC) -Wl,--defsym=__boaros_test_link_physical=1 $(LDFLAGS) \
 		-Wl,-Map,$(BUILD_DIR)/tests/kernel-vfs-recovery-rv.map \
 		-o $@ $(VFS_RECOVERY_TEST_OBJECTS)
 

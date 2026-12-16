@@ -433,38 +433,37 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[2], "sibling-private")) {
         sibling_private_orphans(fs, &journal);
     } else if (!strcmp(argv[2], "group-rollback")) {
-        ext4_file files[2];
-        struct ext4_inode_ref refs[2];
         uint32_t ids[2];
         const char *names[] = {"/a", "/b"};
         CHECK(jbd_journal_group_init(&journal, 4 * 1024 * 1024) == EOK);
+        /* Each transaction must stage and release its own inode references. */
         for (unsigned i = 0; i < 2; i++) {
-            CHECK(ext4_fopen(&files[i], names[i], "r+") == EOK);
-            CHECK(ext4_fs_get_inode_ref(fs, files[i].inode, &refs[i]) == EOK);
-            ids[i] = refs[i].index;
+            ext4_file file;
+            CHECK(ext4_fopen(&file, names[i], "r+") == EOK);
+            ids[i] = file.inode;
+            CHECK(ext4_fclose(&file) == EOK);
         }
         begin(fs, &journal);
-        CHECK(ext4_orphan_add(&refs[0]) == EOK);
-        CHECK(ext4_orphan_add(&refs[1]) == EOK);
+        CHECK(public_orphan_change(fs, ids[0], true) == EOK);
+        CHECK(public_orphan_change(fs, ids[1], true) == EOK);
         CHECK(accept(fs) == EOK);
         CHECK(ext4_orphan_validate(fs) == EOK);
         struct ext4_sblock before = fs->sb;
         begin(fs, &journal);
-        CHECK(ext4_orphan_remove(&refs[0]) == EOK);
-        CHECK(ext4_orphan_remove(&refs[1]) == EOK);
-        CHECK(ext4_orphan_add(&refs[0]) == EOK);
+        CHECK(public_orphan_change(fs, ids[0], false) == EOK);
+        CHECK(public_orphan_change(fs, ids[1], false) == EOK);
+        CHECK(public_orphan_change(fs, ids[0], true) == EOK);
         abort_transaction(fs, &before);
         check_membership(fs, ids, 2, ext4_get32(ext4_fs_super(fs), inodes_count));
         begin(fs, &journal);
-        CHECK(ext4_orphan_remove(&refs[0]) == EOK);
+        CHECK(public_orphan_change(fs, ids[0], false) == EOK);
         CHECK(accept(fs) == EOK);
         before = fs->sb;
         begin(fs, &journal);
-        CHECK(ext4_orphan_add(&refs[0]) == EOK);
+        CHECK(public_orphan_change(fs, ids[0], true) == EOK);
         abort_transaction(fs, &before);
         check_membership(fs, &ids[1], 1, ids[0]);
         CHECK(ext4_orphan_validate(fs) == EOK);
-        for (unsigned i = 0; i < 2; i++) CHECK(ext4_fs_put_inode_ref(&refs[i]) == EOK);
         CHECK(jbd_journal_freeze(&journal) == EOK);
         while (jbd_journal_select(&journal)) {
             int r = journal.committing ? jbd_journal_submit(&journal) : jbd_journal_checkpoint(&journal);

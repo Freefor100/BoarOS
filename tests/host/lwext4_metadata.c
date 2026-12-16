@@ -2773,12 +2773,16 @@ static void corrupt_stats(struct ext4_fs *fs,const char *kind)
         struct ext4_inode_ref ref;CHECK(ext4_fs_get_inode_ref(fs,ext4_get32(&fs->sb,journal_inode_number),&ref)==EOK);
         ref.inode->access_time^=1;CHECK(ext4_fs_put_inode_ref(&ref)==EOK);
     } else {
-        if(!strcmp(kind,"location"))CHECK(ext4_transaction_begin("/")==EOK);
-        struct ext4_block_group_ref ref;CHECK(ext4_fs_get_block_group_ref(fs,0,&ref)==EOK);
+        struct ext4_block_group_ref ref;
         if(!strcmp(kind,"location")) {
+            CHECK(ext4_transaction_begin("/")==EOK);
+            CHECK(ext4_fs_get_block_group_ref_write(fs,0,&ref)==EOK);
             ext4_bg_set_block_bitmap(ref.block_group,&fs->sb,ext4_sb_get_blocks_cnt(&fs->sb));
             ref.dirty=true;
-        } else ref.block_group->checksum^=1;
+        } else {
+            CHECK(ext4_fs_get_block_group_ref(fs,0,&ref)==EOK);
+            ref.block_group->checksum^=1;
+        }
         CHECK(ext4_fs_put_block_group_ref(&ref)==EOK);
         if(!strcmp(kind,"location")) {
             CHECK(ext4_transaction_end("/")==EOK);

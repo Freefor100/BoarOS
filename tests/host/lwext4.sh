@@ -68,7 +68,7 @@ for source in "$project_root"/third_party/lwext4/src/*.c; do
 	"$host_cc" -std=gnu11 -O2 -Wall -Wextra -Werror \
 		-Wno-unused-but-set-variable -Wno-stringop-truncation \
 		-DBOAROS_MAX_CPUS=2 -DCONFIG_USE_DEFAULT_CFG=1 \
-		-I"$project_root/third_party/lwext4/include" \
+		-I"$project_root/third_party/lwext4/include" -I"$project_root/tests/host/block_model" \
 		-idirafter "$project_root/include" \
 		-c "$source" -o "$object"
 	objects="$objects $object"
@@ -76,7 +76,7 @@ done
 
 "$host_cc" -std=gnu11 -O2 -Wall -Wextra -Werror \
 	-DBOAROS_MAX_CPUS=2 -DCONFIG_USE_DEFAULT_CFG=1 \
-	-I"$project_root/third_party/lwext4/include" \
+	-I"$project_root/third_party/lwext4/include" -I"$project_root/tests/host/block_model" \
 	-idirafter "$project_root/include" \
 	-c "$project_root/tests/host/lwext4_read.c" \
 	-o "$work_dir/objects/lwext4_read.o"
