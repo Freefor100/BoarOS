@@ -365,176 +365,72 @@ int ext4_fs_check_features(struct ext4_fs *fs, bool *read_only)
 	return EOK;
 }
 
-/**@brief Determine whether the block is inside the group.
- * @param baddr   block address
- * @param bgid    block group id
- * @return Error code
- */
-static bool ext4_block_in_group(struct ext4_sblock *s, ext4_fsblk_t baddr,
-			        uint32_t bgid)
+/* The end of both allocation bitmaps is a whole filesystem block.
+ * Set padding bits so the allocator cannot return them as free space. */
+static void ext4_fs_mark_bitmap_end(uint32_t start, uint32_t end, uint8_t *bitmap)
 {
-	uint32_t actual_bgid;
-	actual_bgid = ext4_balloc_get_bgid_of_block(s, baddr);
-	if (actual_bgid == bgid)
-		return true;
-	return false;
+	while (start < end && (start & 7)) {
+		ext4_bmap_bit_set(bitmap, start);
+		start++;
+	}
+	if (start < end)
+		memset(bitmap + (start >> 3), 0xff, (end - start) >> 3);
 }
 
-/**@brief   To avoid calling the atomic setbit hundreds or thousands of times, we only
- *          need to use it within a single byte (to ensure we get endianness right).
- *          We can use memset for the rest of the bitmap as there are no other users.
- */
-static void ext4_fs_mark_bitmap_end(int start_bit, int end_bit, void *bitmap)
+/* Mark only the intersection with this group. FLEX_BG may place the
+ * complete range, or part of the inode table, in another group. */
+static void ext4_fs_mark_metadata(uint8_t *bitmap, const struct ext4_bg_layout *layout,
+				  ext4_fsblk_t start, ext4_fsblk_t end)
 {
-	int i;
-
-	if (start_bit >= end_bit)
-		return;
-
-	for (i = start_bit; (unsigned)i < ((start_bit + 7) & ~7UL); i++)
-		ext4_bmap_bit_set(bitmap, i);
-
-	if (i < end_bit)
-		memset((char *)bitmap + (i >> 3), 0xff, (end_bit - i) >> 3);
+	if (start < layout->first)
+		start = layout->first;
+	if (end > layout->end)
+		end = layout->end;
+	for (; start < end; start++)
+		ext4_bmap_bit_set(bitmap, (uint32_t)(start - layout->first));
 }
 
-/**@brief Initialize block bitmap in block group.
- * @param bg_ref Reference to block group
- * @return Error code
- */
-static int ext4_fs_init_block_bitmap(struct ext4_block_group_ref *bg_ref)
+static int ext4_fs_init_block_bitmap(struct ext4_block_group_ref *ref,
+				     const struct ext4_bg_layout *layout)
 {
-	struct ext4_sblock *sb = &bg_ref->fs->sb;
-	struct ext4_bgroup *bg = bg_ref->block_group;
-	int rc;
-
-	uint32_t bit, bit_max;
-	uint32_t group_blocks;
-	uint16_t inode_size = ext4_get16(sb, inode_size);
+	struct ext4_sblock *sb = &ref->fs->sb;
 	uint32_t block_size = ext4_sb_get_block_size(sb);
-	uint32_t inodes_per_group = ext4_get32(sb, inodes_per_group);
-
-	ext4_fsblk_t i;
-	ext4_fsblk_t bmp_blk = ext4_bg_get_block_bitmap(bg, sb);
-	ext4_fsblk_t bmp_inode = ext4_bg_get_inode_bitmap(bg, sb);
-	ext4_fsblk_t inode_table = ext4_bg_get_inode_table_first_block(bg, sb);
-	ext4_fsblk_t first_bg = ext4_balloc_get_block_of_bgid(sb, bg_ref->index);
-
-	uint32_t dsc_per_block =  block_size / ext4_sb_get_desc_size(sb);
-
-	bool flex_bg = ext4_sb_feature_incom(sb, EXT4_FINCOM_FLEX_BG);
-	bool meta_bg = ext4_sb_feature_incom(sb, EXT4_FINCOM_META_BG);
-
-	uint32_t inode_table_bcnt = inodes_per_group * inode_size / block_size;
-
-	struct ext4_block block_bitmap;
-	rc = ext4_trans_block_get_noread(bg_ref->fs->bdev, &block_bitmap, bmp_blk);
+	struct ext4_block bitmap;
+	int rc = ext4_trans_block_get_noread(ref->fs->bdev, &bitmap, layout->block_bitmap);
 	if (rc != EOK)
 		return rc;
 
-	memset(block_bitmap.data, 0, block_size);
-	bit_max = ext4_sb_is_super_in_bg(sb, bg_ref->index);
-
-	uint32_t count = ext4_sb_first_meta_bg(sb) * dsc_per_block;
-	if (!meta_bg || bg_ref->index < count) {
-		if (bit_max) {
-			bit_max += ext4_bg_num_gdb(sb, bg_ref->index);
-			bit_max += ext4_get16(sb, s_reserved_gdt_blocks);
-		}
-	} else { /* For META_BG_BLOCK_GROUPS */
-		bit_max += ext4_bg_num_gdb(sb, bg_ref->index);
-	}
-	for (bit = 0; bit < bit_max; bit++)
-		ext4_bmap_bit_set(block_bitmap.data, bit);
-
-	if (bg_ref->index == ext4_block_group_cnt(sb) - 1) {
-		/*
-		 * Even though mke2fs always initialize first and last group
-		 * if some other tool enabled the EXT4_BG_BLOCK_UNINIT we need
-		 * to make sure we calculate the right free blocks
-		 */
-
-		group_blocks = (uint32_t)(ext4_sb_get_blocks_cnt(sb) -
-					  ext4_get32(sb, first_data_block) -
-					  ext4_get32(sb, blocks_per_group) *
-					  (ext4_block_group_cnt(sb) - 1));
-	} else {
-		group_blocks = ext4_get32(sb, blocks_per_group);
-	}
-
-	bool in_bg;
-	in_bg = ext4_block_in_group(sb, bmp_blk, bg_ref->index);
-	if (!flex_bg || in_bg)
-		ext4_bmap_bit_set(block_bitmap.data,
-				  (uint32_t)(bmp_blk - first_bg));
-
-	in_bg = ext4_block_in_group(sb, bmp_inode, bg_ref->index);
-	if (!flex_bg || in_bg)
-		ext4_bmap_bit_set(block_bitmap.data,
-				  (uint32_t)(bmp_inode - first_bg));
-
-        for (i = inode_table; i < inode_table + inode_table_bcnt; i++) {
-		in_bg = ext4_block_in_group(sb, i, bg_ref->index);
-		if (!flex_bg || in_bg)
-			ext4_bmap_bit_set(block_bitmap.data,
-					  (uint32_t)(i - first_bg));
-	}
-        /*
-         * Also if the number of blocks within the group is
-         * less than the blocksize * 8 ( which is the size
-         * of bitmap ), set rest of the block bitmap to 1
-         */
-        ext4_fs_mark_bitmap_end(group_blocks, block_size * 8, block_bitmap.data);
-	ext4_trans_set_block_dirty(block_bitmap.buf);
-
-	ext4_balloc_set_bitmap_csum(sb, bg_ref->block_group, block_bitmap.data);
-	bg_ref->dirty = true;
-
-	/* Save bitmap */
-	return ext4_block_set(bg_ref->fs->bdev, &block_bitmap);
+	memset(bitmap.data, 0, block_size);
+	ext4_fs_mark_metadata(bitmap.data, layout, layout->first,
+			      layout->first + layout->prefix_blocks);
+	ext4_fs_mark_metadata(bitmap.data, layout, layout->block_bitmap, layout->block_bitmap + 1);
+	ext4_fs_mark_metadata(bitmap.data, layout, layout->inode_bitmap, layout->inode_bitmap + 1);
+	ext4_fs_mark_metadata(bitmap.data, layout, layout->table, layout->table_end);
+	ext4_fs_mark_bitmap_end((uint32_t)(layout->end - layout->first), block_size * 8,
+				bitmap.data);
+	ext4_trans_set_block_dirty(bitmap.buf);
+	ext4_balloc_set_bitmap_csum(sb, ref->block_group, bitmap.data);
+	ref->dirty = true;
+	return ext4_block_set(ref->fs->bdev, &bitmap);
 }
 
-/**@brief Initialize i-node bitmap in block group.
- * @param bg_ref Reference to block group
- * @return Error code
- */
-static int ext4_fs_init_inode_bitmap(struct ext4_block_group_ref *bg_ref)
+static int ext4_fs_init_inode_bitmap(struct ext4_block_group_ref *ref,
+				     const struct ext4_bg_layout *layout)
 {
-	int rc;
-	struct ext4_sblock *sb = &bg_ref->fs->sb;
-	struct ext4_bgroup *bg = bg_ref->block_group;
-
-	/* Load bitmap */
-	ext4_fsblk_t bitmap_block_addr = ext4_bg_get_inode_bitmap(bg, sb);
-
-	struct ext4_block b;
-	rc = ext4_trans_block_get_noread(bg_ref->fs->bdev, &b, bitmap_block_addr);
+	struct ext4_sblock *sb = &ref->fs->sb;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint32_t inodes = ext4_get32(sb, inodes_per_group);
+	struct ext4_block bitmap;
+	int rc = ext4_trans_block_get_noread(ref->fs->bdev, &bitmap, layout->inode_bitmap);
 	if (rc != EOK)
 		return rc;
 
-	/* Initialize all bitmap bits to zero */
-	uint32_t block_size = ext4_sb_get_block_size(sb);
-	uint32_t inodes_per_group = ext4_get32(sb, inodes_per_group);
-
-	memset(b.data, 0, (inodes_per_group + 7) / 8);
-
-	uint32_t start_bit = inodes_per_group;
-	uint32_t end_bit = block_size * 8;
-
-	uint32_t i;
-	for (i = start_bit; i < ((start_bit + 7) & ~7UL); i++)
-		ext4_bmap_bit_set(b.data, i);
-
-	if (i < end_bit)
-		memset(b.data + (i >> 3), 0xff, (end_bit - i) >> 3);
-
-	ext4_trans_set_block_dirty(b.buf);
-
-	ext4_ialloc_set_bitmap_csum(sb, bg, b.data);
-	bg_ref->dirty = true;
-
-	/* Save bitmap */
-	return ext4_block_set(bg_ref->fs->bdev, &b);
+	memset(bitmap.data, 0, (inodes + 7) / 8);
+	ext4_fs_mark_bitmap_end(inodes, block_size * 8, bitmap.data);
+	ext4_trans_set_block_dirty(bitmap.buf);
+	ext4_ialloc_set_bitmap_csum(sb, ref->block_group, bitmap.data);
+	ref->dirty = true;
+	return ext4_block_set(ref->fs->bdev, &bitmap);
 }
 
 static ext4_fsblk_t ext4_fs_get_descriptor_block(struct ext4_sblock *s,
@@ -837,49 +733,29 @@ int ext4_fs_calculate_overhead(struct ext4_fs *fs, uint64_t *blocks)
 	uint64_t total = ext4_sb_get_blocks_cnt(sb);
 	uint32_t first = ext4_get32(sb, first_data_block);
 	uint32_t bsize = ext4_sb_get_block_size(sb);
-	uint32_t bpg = ext4_get32(sb, blocks_per_group);
 	uint32_t ipg = ext4_get32(sb, inodes_per_group);
 	uint32_t desc = ext4_sb_get_desc_size(sb);
-	uint32_t isize = ext4_get16(sb, inode_size);
-	if (total <= first || total > fs->bdev->part_size / bsize || bsize % desc ||
-	    ipg % (bsize / isize)) return EUCLEAN;
-	uint64_t groups = (total - first - 1) / bpg + 1;
-	if (groups > UINT32_MAX ||
-	    ext4_get32(sb, inodes_count) != groups * ipg) return EUCLEAN;
-	uint64_t itable = (uint64_t)ipg * isize / bsize;
+	if (total > fs->bdev->part_size / bsize) return EUCLEAN;
+	uint32_t groups = ext4_block_group_cnt(sb);
 	uint64_t overhead = first;
-	bool flex = ext4_sb_feature_incom(sb, EXT4_FINCOM_FLEX_BG);
 	for (uint32_t group = 0; group < groups; group++) {
-		uint64_t start = first + (uint64_t)group * bpg;
-		uint64_t end = total - start < bpg ? total : start + bpg;
 		uint64_t descriptor = ext4_fs_get_descriptor_block(sb, group, bsize / desc);
 		if (descriptor < first || descriptor >= total) return EUCLEAN;
 		struct ext4_block_group_ref ref;
 		int r = ext4_fs_get_block_group_ref(fs, group, &ref);
 		if (r != EOK) return r;
 		struct ext4_bgroup *bg = ref.block_group;
-		uint64_t bitmap = ext4_bg_get_block_bitmap(bg, sb);
-		uint64_t ibitmap = ext4_bg_get_inode_bitmap(bg, sb);
-		uint64_t table = ext4_bg_get_inode_table_first_block(bg, sb);
-		uint64_t low = flex ? first : start, high = flex ? total : end;
-		if (((ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM) ||
-		      ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_GDT_CSUM)) &&
-		     ext4_fs_bg_checksum(sb, group, bg) != to_le16(bg->checksum)) ||
-		    !bitmap || bitmap < low || bitmap >= high ||
-		    !ibitmap || ibitmap < low || ibitmap >= high ||
-		    !table || table < low || table >= high || itable > high - table ||
-		    bitmap == ibitmap || (bitmap >= table && bitmap - table < itable) ||
-		    (ibitmap >= table && ibitmap - table < itable) ||
-		    ext4_bg_get_free_blocks_count(bg, sb) > end - start ||
-		    ext4_bg_get_free_inodes_count(bg, sb) > ipg) r = EUCLEAN;
+		struct ext4_bg_layout layout;
+		r = ext4_bg_get_layout(sb, group, bg, &layout);
+		if (!r && (!ext4_fs_verify_bg_csum(sb, group, bg) ||
+			   ext4_bg_get_free_blocks_count(bg, sb) > layout.end - layout.first ||
+			   ext4_bg_get_free_inodes_count(bg, sb) > ipg))
+			r = EUCLEAN;
 		int release = ext4_fs_put_block_group_ref(&ref);
 		if (r != EOK) return r;
 		if (release != EOK) return release;
-		uint64_t super = ext4_sb_is_super_in_bg(sb, group);
-		uint64_t base = super + ext4_bg_num_gdb(sb, group) +
-		    (super ? ext4_get16(sb, s_reserved_gdt_blocks) : 0);
-		uint64_t count = base + itable + 2;
-		if (base > end - start || count > total - overhead) return EUCLEAN;
+		uint64_t count = layout.prefix_blocks + (layout.table_end - layout.table) + 2;
+		if (count > total - overhead) return EUCLEAN;
 		overhead += count;
 	}
 	if (ext4_sb_feature_com(sb, EXT4_FCOM_HAS_JOURNAL)) {
@@ -914,23 +790,29 @@ int ext4_fs_get_block_group_ref_alloc(struct ext4_fs *fs, uint32_t bgid,
 		return rc;
 	struct ext4_bgroup *bg = ref->block_group;
 
-	if (ext4_bg_has_flag(bg, EXT4_BLOCK_GROUP_BLOCK_UNINIT)) {
-		rc = ext4_fs_init_block_bitmap(ref);
-		if (rc != EOK) {
-			ext4_block_set(fs->bdev, &ref->block);
-			return rc;
-		}
+	bool init_blocks = ext4_bg_has_flag(bg, EXT4_BLOCK_GROUP_BLOCK_UNINIT);
+	bool init_inodes = inode_allocation && ext4_bg_has_flag(bg, EXT4_BLOCK_GROUP_INODE_UNINIT);
+	if (!init_blocks && !init_inodes)
+		return EOK;
+
+	/* Validate both destinations and the entire table before obtaining
+	 * a writable buffer or publishing either initialization flag. */
+	struct ext4_bg_layout layout;
+	rc = ext4_bg_get_layout(&fs->sb, bgid, bg, &layout);
+	if (rc != EOK)
+		goto fail;
+	if (init_blocks) {
+		rc = ext4_fs_init_block_bitmap(ref, &layout);
+		if (rc != EOK)
+			goto fail;
 		ext4_bg_clear_flag(bg, EXT4_BLOCK_GROUP_BLOCK_UNINIT);
 		ref->dirty = true;
 	}
 
-	if (inode_allocation && ext4_bg_has_flag(bg, EXT4_BLOCK_GROUP_INODE_UNINIT)) {
-		rc = ext4_fs_init_inode_bitmap(ref);
-		if (rc != EOK) {
-			ext4_block_set(ref->fs->bdev, &ref->block);
-			return rc;
-		}
-
+	if (init_inodes) {
+		rc = ext4_fs_init_inode_bitmap(ref, &layout);
+		if (rc != EOK)
+			goto fail;
 		ext4_bg_clear_flag(bg, EXT4_BLOCK_GROUP_INODE_UNINIT);
 
 		/* 新 inode 在发布位图和 itable_unused 的同一事务内逐个清零。
@@ -940,6 +822,9 @@ int ext4_fs_get_block_group_ref_alloc(struct ext4_fs *fs, uint32_t bgid,
 	}
 
 	return EOK;
+fail:
+	ext4_block_set(fs->bdev, &ref->block);
+	return rc;
 }
 
 int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)

@@ -46,6 +46,51 @@
 #include <ext4_debug.h>
 
 #include <ext4_block_group.h>
+#include <ext4_balloc.h>
+
+int ext4_bg_get_layout(struct ext4_sblock *sb, uint32_t group,
+		       struct ext4_bgroup *bg, struct ext4_bg_layout *layout)
+{
+	uint32_t size = ext4_sb_get_block_size(sb);
+	uint32_t bpg = ext4_get32(sb, blocks_per_group);
+	uint32_t ipg = ext4_get32(sb, inodes_per_group);
+	uint64_t total = ext4_sb_get_blocks_cnt(sb);
+	uint64_t first = ext4_balloc_get_block_of_bgid(sb, group);
+	if (first >= total || !bpg || bpg > size * 8 || ipg > size * 8)
+		return EUCLEAN;
+	uint64_t end = total - first < bpg ? total : first + bpg;
+
+	/* In meta groups, descriptor blocks can occur without a backup
+	 * superblock. Only the older layout has reserved growth blocks. */
+	bool super = ext4_sb_is_super_in_bg(sb, group);
+	uint64_t prefix = (uint64_t)super + ext4_bg_num_gdb(sb, group);
+	if (super && (!ext4_sb_feature_incom(sb, EXT4_FINCOM_META_BG) ||
+		      group / (size / ext4_sb_get_desc_size(sb)) < ext4_sb_first_meta_bg(sb)))
+		prefix += ext4_get16(sb, s_reserved_gdt_blocks);
+	if (prefix > end - first)
+		return EUCLEAN;
+
+	bool flex = ext4_sb_feature_incom(sb, EXT4_FINCOM_FLEX_BG);
+	uint64_t low = flex ? ext4_get32(sb, first_data_block) : first;
+	uint64_t high = flex ? total : end;
+	uint64_t bitmap = ext4_bg_get_block_bitmap(bg, sb);
+	uint64_t ibitmap = ext4_bg_get_inode_bitmap(bg, sb);
+	uint64_t table = ext4_bg_get_inode_table_first_block(bg, sb);
+	uint64_t blocks = (uint64_t)ipg * ext4_get16(sb, inode_size) / size;
+	if (!bitmap || bitmap < low || bitmap >= high ||
+	    !ibitmap || ibitmap < low || ibitmap >= high ||
+	    !table || table < low || table >= high || !blocks || blocks > high - table ||
+	    bitmap == ibitmap || (bitmap >= table && bitmap - table < blocks) ||
+	    (ibitmap >= table && ibitmap - table < blocks))
+		return EUCLEAN;
+
+	*layout = (struct ext4_bg_layout){
+		.first = first, .end = end, .prefix_blocks = (uint32_t)prefix,
+		.block_bitmap = bitmap, .inode_bitmap = ibitmap,
+		.table = table, .table_end = table + blocks,
+	};
+	return EOK;
+}
 
 /**@brief CRC-16 look up table*/
 static uint16_t const crc16_tab[256] = {

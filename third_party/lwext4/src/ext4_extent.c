@@ -751,7 +751,7 @@ static int ext4_ext_check(struct ext4_inode_ref *inode_ref,
 		error_msg = "invalid magic";
 		goto corrupted;
 	}
-	if (to_le16(eh->depth) != depth) {
+	if (to_le16(eh->depth) != depth || depth > EXT4_EXTENT_MAX_DEPTH) {
 		error_msg = "unexpected eh_depth";
 		goto corrupted;
 	}
@@ -765,7 +765,8 @@ static int ext4_ext_check(struct ext4_inode_ref *inode_ref,
 		error_msg = "eh_max exceeds block";
 		goto corrupted;
 	}
-	if (to_le16(eh->entries_count) > to_le16(eh->max_entries_count)) {
+	if (to_le16(eh->entries_count) > to_le16(eh->max_entries_count) ||
+	    (depth && !eh->entries_count)) {
 		error_msg = "invalid eh_entries";
 		goto corrupted;
 	}

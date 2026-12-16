@@ -1348,10 +1348,11 @@ static int ext4_mount_format(const char *dev_name, const char *mount_point,
 	}
 
 	bsize = ext4_sb_get_block_size(ext4_fs_super(&mp->fs));
-	ext4_block_set_lb_size(bd, bsize);
+	r = ext4_block_set_lb_size(bd, bsize);
 	bc = &mp->bc;
 
-	r = ext4_bcache_init_dynamic(bc, CONFIG_BLOCK_DEV_CACHE_SIZE, bsize);
+	if (r == EOK)
+		r = ext4_bcache_init_dynamic(bc, CONFIG_BLOCK_DEV_CACHE_SIZE, bsize);
 	if (r != EOK) {
 		ext4_block_fini(bd);
 		{ KERNEL_TASK_LOCK_SCOPE(index, &mount_index_lock); mp->reserved = false; }
