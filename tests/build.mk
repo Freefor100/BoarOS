@@ -771,6 +771,7 @@ test-riscv-timer-host:
 HOST_LWIP_PORT := build/host/lwip-port$(if $(LOOPBACK_TCP_MSS),-$(LOOPBACK_TCP_MSS))
 $(HOST_LWIP_PORT): tests/host/lwip_port_test.c tests/host/lwip_shared_payload.h tests/host/lwip_receive_policy.h \
 		tests/host/lwip_initial_namespace.h \
+		third_party/lwip/src/include/lwip/priv/tcp_priv.h \
 		net/lwip_port/include/lwipopts.h \
 		net/lwip_port/port.c $(filter third_party/lwip/%,$(LWIP_SOURCES))
 	@mkdir -p $(dir $@)

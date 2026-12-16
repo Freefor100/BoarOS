@@ -2352,7 +2352,9 @@ tcp_receive(struct tcp_input_state *rx, struct tcp_pcb *pcb)
         /* We get here if the incoming segment is out-of-sequence. */
 
 #if TCP_QUEUE_OOSEQ
-        /* We queue the segment on the ->ooseq queue. */
+        /* Bound every insertion before copying or merging any segment. */
+        tcp_trim_ooseq(&rx->inseg, pcb->rcv_nxt + pcb->rcv_wnd);
+        rx->tcplen = TCP_TCPLEN(&rx->inseg);
         if (pcb->ooseq == NULL) {
           pcb->ooseq = tcp_seg_copy(&rx->inseg);
 #if LWIP_TCP_SACK_OUT
@@ -2482,24 +2484,6 @@ tcp_receive(struct tcp_input_state *rx, struct tcp_pcb *pcb)
                     /* We need to trim the last segment. */
                     next->len = (u16_t)(rx->seqno - next->tcphdr->seqno);
                     pbuf_realloc(next->p, next->len);
-                  }
-                  /* check if the remote side overruns our receive window */
-                  if (TCP_SEQ_GT((u32_t)rx->tcplen + rx->seqno, pcb->rcv_nxt + (u32_t)pcb->rcv_wnd)) {
-                    LWIP_DEBUGF(TCP_INPUT_DEBUG,
-                                ("tcp_receive: other end overran receive window"
-                                 "seqno %"U32_F" len %"U16_F" right edge %"U32_F"\n",
-                                 rx->seqno, rx->tcplen, pcb->rcv_nxt + pcb->rcv_wnd));
-                    if (TCPH_FLAGS(next->next->tcphdr) & TCP_FIN) {
-                      /* Must remove the FIN from the header as we're trimming
-                       * that byte of sequence-space from the packet */
-                      TCPH_FLAGS_SET(next->next->tcphdr, TCPH_FLAGS(next->next->tcphdr) & ~TCP_FIN);
-                    }
-                    /* Adjust length of segment to fit in the window. */
-                    next->next->len = (u16_t)(pcb->rcv_nxt + pcb->rcv_wnd - rx->seqno);
-                    pbuf_realloc(next->next->p, next->next->len);
-                    rx->tcplen = TCP_TCPLEN(next->next);
-                    LWIP_ASSERT("tcp_receive: segment not trimmed correctly to rcv_wnd",
-                                (rx->seqno + rx->tcplen) == (pcb->rcv_nxt + pcb->rcv_wnd));
                   }
                 }
                 break;

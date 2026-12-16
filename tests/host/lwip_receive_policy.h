@@ -1,5 +1,33 @@
 #include <string.h>
 
+#if TCP_QUEUE_OOSEQ
+static void receive_window_edges(void)
+{
+    static const struct {
+        u32_t space;
+        u16_t payload;
+        unsigned fin;
+    } cases[] = {
+        { 7, 7, 0 }, { 16, 16, 0 }, { 17, 16, TCP_FIN },
+        { 65536, 16, TCP_FIN }
+    };
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(cases); ++i) {
+        struct tcp_hdr header = { .seqno = UINT32_MAX - 4 };
+        TCPH_FLAGS_SET(&header, TCP_ACK | TCP_FIN);
+        struct tcp_seg seg = { .tcphdr = &header, .len = 16 };
+        seg.p = pbuf_alloc(PBUF_RAW, 8, PBUF_RAM);
+        struct pbuf *tail = pbuf_alloc(PBUF_RAW, 8, PBUF_RAM);
+        assert(seg.p && tail);
+        pbuf_cat(seg.p, tail);
+        tcp_trim_ooseq(&seg, header.seqno + cases[i].space);
+        assert(seg.len == cases[i].payload && seg.p->tot_len == seg.len);
+        assert(TCPH_FLAGS(&header) == (TCP_ACK | cases[i].fin));
+        assert(TCP_TCPLEN(&seg) <= cases[i].space);
+        pbuf_free(seg.p);
+    }
+}
+#endif
+
 struct receive_policy_case {
     struct tcp_pcb *accepted;
     unsigned connected, refuse, received;
@@ -38,6 +66,9 @@ static void receive_policy_cases(void)
     const mem_size_t memory_before = STATS_GET(mem.used);
     const u16_t pcbs_before = lwip_stats.memp[MEMP_TCP_PCB]->used;
     const u16_t listeners_before = lwip_stats.memp[MEMP_TCP_PCB_LISTEN]->used;
+#if TCP_QUEUE_OOSEQ
+    receive_window_edges();
+#endif
     struct receive_policy_case test = {0};
     struct tcp_pcb *listener = tcp_new(), *sender = tcp_new();
     ip_addr_t address;

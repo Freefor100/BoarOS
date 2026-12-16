@@ -279,6 +279,24 @@ struct tcp_seg {
   struct tcp_hdr *tcphdr;  /* the TCP header */
 };
 
+#if TCP_QUEUE_OOSEQ
+/* The start is already in the receive window. Subtract in TCP sequence
+ * space, then narrow only if the remaining space is shorter than the data.
+ * FIN consumes a sequence number immediately after the payload. */
+static inline void
+tcp_trim_ooseq(struct tcp_seg *seg, u32_t right_edge)
+{
+  u32_t space = right_edge - seg->tcphdr->seqno;
+  if ((TCPH_FLAGS(seg->tcphdr) & TCP_FIN) && seg->len >= space) {
+    TCPH_FLAGS_SET(seg->tcphdr, TCPH_FLAGS(seg->tcphdr) & ~(unsigned int)TCP_FIN);
+  }
+  if (seg->len > space) {
+    seg->len = (u16_t)space;
+    pbuf_realloc(seg->p, seg->len);
+  }
+}
+#endif /* TCP_QUEUE_OOSEQ */
+
 #if BOAROS_LWIP_TCP_WRITEV
 static inline struct tcp_seg *
 boaros_lwip_pbuf_segment(struct pbuf *p)
