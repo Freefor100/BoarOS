@@ -13,6 +13,7 @@
 #include <kernel/tmpfs.h>
 #include <kernel/vfs.h>
 #include "../../fs/vfs_objects.h"
+#include "../../fs/vfs_internal.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -486,12 +487,23 @@ static uint64_t pressure_reclaimed;
 static int fail_journal_start_allocation;
 static int fail_journal_calloc;
 int __real_ext4_journal_start(const char *mount);
+int __real_ext4_journal_start_clean(const char *mount);
 void *__real_ext4_user_calloc(size_t count, size_t size);
-int __wrap_ext4_journal_start(const char *mount)
+static int start_with_allocation_fault(const char *mount, int (*start)(const char *))
 {
     fail_journal_calloc = fail_journal_start_allocation;
     fail_journal_start_allocation = 0;
-    return __real_ext4_journal_start(mount);
+    int result = start(mount);
+    fail_journal_calloc = 0;
+    return result;
+}
+int __wrap_ext4_journal_start(const char *mount)
+{
+    return start_with_allocation_fault(mount, __real_ext4_journal_start);
+}
+int __wrap_ext4_journal_start_clean(const char *mount)
+{
+    return start_with_allocation_fault(mount, __real_ext4_journal_start_clean);
 }
 void *__wrap_ext4_user_calloc(size_t count, size_t size)
 {
@@ -613,8 +625,11 @@ static void run_orphan_cleanup_regression(struct kernel_vfs_mount *mount,
                  KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED);
     }
 
-    if (kernel_vfs_create(mount, "/orphan-unopened", 0600U, &unopened) !=
-            0 ||
+    /* A small single extent can be freed inside unlink. Two disjoint
+     * extents require the separate orphan cleanup exercised below. */
+    if (kernel_vfs_create(mount, "/orphan-unopened", 0600U, &unopened) != 0 ||
+        kernel_vfs_fallocate(&unopened, 0, 0, BOAROS_PAGE_SIZE) ||
+        kernel_vfs_fallocate(&unopened, 0, 2 * BOAROS_PAGE_SIZE, BOAROS_PAGE_SIZE) ||
         kernel_vfs_close(&unopened) != 0) {
         fail_vfs(26U, 0, -1);
     }
@@ -823,8 +838,9 @@ static void run_rename_path_regression(struct kernel_vfs_mount *mount,
         fail_vfs(83U, 0, -1);
     if (kernel_vfs_rename_at(root, child, root, "/renamed", "cycle", 0) !=
             -KERNEL_EINVAL ||
+        /* RENAME_EXCHANGE requires both directory entries to exist. */
         kernel_vfs_rename_at(root, root, root, "/target", "/another", 2) !=
-            -KERNEL_ENOTSUP ||
+            -KERNEL_ENOENT ||
         kernel_vfs_rename_at(root, root, root, "/target", "/another", 8) !=
             -KERNEL_EINVAL ||
         kernel_vfs_unlink(mount, "/target") ||
@@ -889,6 +905,8 @@ static void run_path_cleanup_regression(struct kernel_vfs_mount *mount,
         kernel_vfs_path_root(mount, heap, &root) != 0 ||
         kernel_vfs_path_lookup(root, "path-cleanup", 12U, &child) != 0)
         fail_vfs(35U, 0, -1);
+    /* Drop the name cache's reference before injecting a last-close error. */
+    kernel_vfs_drop_caches(heap->page_allocator, 2U);
     fail_fclose_calls = 1U;
     if (kernel_vfs_path_release(&child) != 0 || child != 0 ||
         fail_fclose_calls != 0U || failed_fclose_calls != 1U ||
@@ -898,7 +916,10 @@ static void run_path_cleanup_regression(struct kernel_vfs_mount *mount,
         fail_vfs(38U, 0, -1);
     fail_fclose_calls = 1U;
     if (kernel_vfs_open(mount, "/path-merge-cleanup", &alias) != 0 ||
-        fail_fclose_calls != 1U || kernel_vfs_close(&file) != 0 ||
+        fail_fclose_calls != 1U)
+        fail_vfs(39U, 1, fail_fclose_calls);
+    kernel_vfs_drop_caches(heap->page_allocator, 2U);
+    if (fail_fclose_calls != 1U || kernel_vfs_close(&file) != 0 ||
         kernel_vfs_close(&alias) != 0 || fail_fclose_calls != 0U ||
         failed_fclose_calls != 2U)
         fail_vfs(39U, 0, -1);
@@ -1005,13 +1026,15 @@ static void run_mount_sync_regression(struct kernel_vfs_mount *mount,
 
 static void run_vfs_test(const void *dtb)
 {
-    struct dtb_boot_info info;
-    struct boot_memory_layout layout;
-    struct physical_page_allocator allocator;
-    struct kernel_heap heap;
-    struct kernel_page_cache page_cache = {0};
-    struct riscv_virtio_mmio_block device = {0};
-    struct kernel_vfs_mount mount = {0};
+    /* The fixture lives for the whole boot. Leave the boot stack for
+     * filesystem calls and nested writeback/reclaim. */
+    static struct dtb_boot_info info;
+    static struct boot_memory_layout layout;
+    static struct physical_page_allocator allocator;
+    static struct kernel_heap heap;
+    static struct kernel_page_cache page_cache;
+    static struct riscv_virtio_mmio_block device;
+    static struct kernel_vfs_mount mount;
 #ifndef VFS_EXPECT_RECOVERY
     static const char expected[] =
         "BoarOS root init payload for VFS and ELF";
@@ -1160,10 +1183,17 @@ static void run_vfs_test(const void *dtb)
         alias_page != first_page) {
         fail_vfs(15U, 0, result);
     }
-    if (kernel_page_cache_reclaim(&page_cache, 1U) != 0U ||
+    /* Reclaim also returns clean filesystem metadata. Check the pinned
+     * page's identity directly, then require eviction after both puts. */
+    (void)kernel_page_cache_reclaim(&page_cache, UINT64_MAX);
+    if (kernel_page_cache_lookup(&page_cache, &file, 0U, &cached_page, &valid_bytes) !=
+            KERNEL_PAGE_CACHE_STATUS_OK || cached_page != alias_page ||
+        physical_page_release(&allocator, cached_page) != PHYSICAL_PAGE_STATUS_OK ||
         physical_page_release(&allocator, alias_page) !=
             PHYSICAL_PAGE_STATUS_OK ||
-        kernel_page_cache_reclaim(&page_cache, 1U) != 1U) {
+        kernel_page_cache_reclaim(&page_cache, 1U) != 1U ||
+        kernel_page_cache_lookup(&page_cache, &alias, 0U, &cached_page, &valid_bytes) !=
+            KERNEL_PAGE_CACHE_STATUS_NOT_FOUND) {
         fail_vfs(16U, 1, 0);
     }
     result = kernel_vfs_open(&mount, "/large", &large);

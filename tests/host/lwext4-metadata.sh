@@ -16,9 +16,9 @@ ${HOST_CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Werror \
     -I"$root/third_party/lwext4/include" -idirafter "$root/include" \
     "$root"/third_party/lwext4/src/*.c "$root/tests/host/lwext4_metadata.c" \
     "$root/tests/host/block_fault.c" "$root/kernel/block.c" "$root/tests/host/block_runtime.c" "$root/kernel/raw_lock.c" "$root/tests/host/sync/notifications.c" -I"$root/tests/host/block_model" -pthread -o "$work/probe"
-if [ "${1:-all}" = bitmap ]; then
+if [ "${1:-all}" = all ] || [ "${1:-all}" = bitmap ]; then
     "$work/probe" bitmap
-    exit 0
+    if [ "${1:-all}" = bitmap ]; then exit 0; fi
 fi
 if [ "${1:-all}" = nojournal-direct ]; then
     for block in 1024 4096; do

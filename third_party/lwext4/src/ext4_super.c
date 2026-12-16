@@ -116,7 +116,7 @@ static bool ext4_sb_verify_csum(struct ext4_sblock *s)
 	if (!ext4_sb_feature_ro_com(s, EXT4_FRO_COM_METADATA_CSUM))
 		return true;
 
-	if (s->checksum_type != to_le32(EXT4_CHECKSUM_CRC32C))
+	if (s->checksum_type != EXT4_CHECKSUM_CRC32C)
 		return false;
 
 	return s->checksum == to_le32(ext4_sb_csum(s));
@@ -183,34 +183,35 @@ bool ext4_sb_check_geometry(struct ext4_sblock *s)
 	if (inode_size < 128 || inode_size > block_size ||
 	    (inode_size & (inode_size - 1)))
 		return false;
-	if (ext4_get32(s, blocks_per_group) > block_size * 8 ||
-	    ext4_get32(s, inodes_per_group) > block_size * 8)
+	uint32_t bpg = ext4_get32(s, blocks_per_group);
+	uint32_t ipg = ext4_get32(s, inodes_per_group);
+	if (!bpg || bpg > block_size * 8 || !ipg || ipg > block_size * 8 ||
+	    ipg % (block_size / inode_size))
 		return false;
-	if (ext4_get32(s, first_data_block) != (block_size == 1024 ? 1U : 0U))
+	if (!ext4_sb_feature_ro_com(s, EXT4_FRO_COM_BIGALLOC) &&
+	    ext4_get32(s, log_cluster_size) != ext4_get32(s, log_block_size))
 		return false;
-
-	if (ext4_get32(s, inodes_count) == 0)
+	uint32_t first = ext4_get32(s, first_data_block);
+	uint64_t total = ext4_sb_get_blocks_cnt(s);
+	if (first != (block_size == 1024 ? 1U : 0U) || first >= total)
 		return false;
-
-	if (ext4_sb_get_blocks_cnt(s) == 0)
-		return false;
-
-	if (ext4_get32(s, blocks_per_group) == 0)
-		return false;
-
-	if (ext4_get32(s, inodes_per_group) == 0)
-		return false;
-
-	if (ext4_get16(s, inode_size) < 128)
-		return false;
-
 	if (ext4_get32(s, first_inode) < 11)
 		return false;
 
-	if (ext4_sb_get_desc_size(s) < EXT4_MIN_BLOCK_GROUP_DESCRIPTOR_SIZE)
+	uint32_t desc = ext4_sb_get_desc_size(s);
+	if (desc > EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE || block_size % desc)
 		return false;
 
-	if (ext4_sb_get_desc_size(s) > EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+	/* Exclude the boot block before rounding up. Each group, including
+	 * a partial last group, contributes a complete inode table. */
+	uint64_t groups = (total - first - 1) / bpg + 1;
+	if (groups > UINT32_MAX || groups * ipg != ext4_get32(s, inodes_count))
+		return false;
+	if (ext4_get16(s, s_reserved_gdt_blocks) > block_size / 4)
+		return false;
+	uint32_t per_block = block_size / desc;
+	if (ext4_sb_feature_incom(s, EXT4_FINCOM_META_BG) &&
+	    ext4_sb_first_meta_bg(s) > (groups + per_block - 1) / per_block)
 		return false;
 
 	return true;

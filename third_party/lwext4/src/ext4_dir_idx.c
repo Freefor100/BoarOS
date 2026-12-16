@@ -328,8 +328,9 @@ static void ext4_dir_set_dx_csum(struct ext4_inode_ref *inode_ref,
 		struct ext4_dir_idx_tail *t;
 		limit = ext4_dir_dx_climit_get_limit(climit);
 		count = ext4_dir_dx_climit_get_count(climit);
-		if (coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
-		   (block_size - sizeof(struct ext4_dir_idx_tail))) {
+		if (!count || count > limit ||
+		    coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
+		    (block_size - sizeof(struct ext4_dir_idx_tail))) {
 			/* There is no space to hold the checksum */
 			return;
 		}

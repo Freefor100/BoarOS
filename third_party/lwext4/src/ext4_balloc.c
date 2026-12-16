@@ -79,12 +79,7 @@ uint32_t ext4_balloc_get_bgid_of_block(struct ext4_sblock *s,
 uint64_t ext4_balloc_get_block_of_bgid(struct ext4_sblock *s,
 				       uint32_t bgid)
 {
-	uint64_t baddr = 0;
-	if (ext4_get32(s, first_data_block))
-		baddr++;
-
-	baddr += bgid * ext4_get32(s, blocks_per_group);
-	return baddr;
+	return ext4_fs_first_bg_block_no(s, bgid);
 }
 
 #if CONFIG_META_CSUM_ENABLE

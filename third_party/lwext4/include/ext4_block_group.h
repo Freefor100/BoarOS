@@ -53,6 +53,18 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
+/* Physical block ranges are half-open. With FLEX_BG, a group's metadata
+ * may be stored outside the range covered by its own block bitmap. */
+struct ext4_bg_layout {
+	ext4_fsblk_t first, end;
+	ext4_fsblk_t block_bitmap, inode_bitmap, table, table_end;
+	uint32_t prefix_blocks;
+};
+
+/* Requires a superblock accepted by ext4_sb_check_geometry(). */
+int ext4_bg_get_layout(struct ext4_sblock *sb, uint32_t group,
+		       struct ext4_bgroup *bg, struct ext4_bg_layout *layout);
+
 /**@brief Get address of block with data block bitmap.
  * @param bg pointer to block group
  * @param s pointer to superblock

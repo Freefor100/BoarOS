@@ -2255,8 +2255,89 @@ static void group_space(struct ext4_fs *fs)
 static bool cost_clock(struct ext4_timestamp *now)
 { *now=(struct ext4_timestamp){2000000000,++cost_tick};return true; }
 static bool namespace_hold;
+/* Exercise the validators on local copies only, before any device access. */
+static void bitmap_layout_test(void)
+{
+    struct ext4_blockdev_iface iface = {.ph_bsize = 512};
+    struct ext4_blockdev dev = {.bdif = &iface, .part_size = 8192};
+    CHECK(ext4_block_set_lb_size(&dev, 1024) == EOK);
+    CHECK(ext4_block_set_lb_size(&dev, 0) == EINVAL);
+    CHECK(ext4_block_set_lb_size(&dev, 768) == EINVAL);
+    iface.ph_bsize = 0;
+    CHECK(ext4_block_set_lb_size(&dev, 1024) == EINVAL);
+    CHECK(dev.lg_bsize == 1024 && dev.lg_bcnt == 8);
+
+    struct ext4_sblock sb = {0};
+    ext4_set16(&sb, magic, EXT4_SUPERBLOCK_MAGIC);
+    ext4_set16(&sb, desc_size, 64);
+    ext4_set16(&sb, inode_size, 128);
+    ext4_set32(&sb, first_inode, 11);
+    ext4_set32(&sb, first_data_block, 1);
+    ext4_set32(&sb, blocks_per_group, 8192);
+    ext4_set32(&sb, inodes_per_group, 256);
+    ext4_set32(&sb, inodes_count, 512);
+    const uint64_t first = 1 + 8192, end = first + 128;
+    ext4_sb_set_blocks_cnt(&sb, end);
+    CHECK(ext4_sb_check_geometry(&sb));
+    struct ext4_sblock copy = sb;
+    ext4_set16(&copy, s_reserved_gdt_blocks, 256);
+    CHECK(ext4_sb_check_geometry(&copy));
+    ext4_set16(&copy, s_reserved_gdt_blocks, 257);
+    CHECK(!ext4_sb_check_geometry(&copy));
+    copy = sb;
+    ext4_set32(&copy, features_incompatible, EXT4_FINCOM_META_BG);
+    ext4_set32(&copy, first_meta_bg, 2);
+    CHECK(!ext4_sb_check_geometry(&copy));
+    copy = sb;
+    ext4_set32(&copy, inodes_per_group, 8193);
+    CHECK(!ext4_sb_check_geometry(&copy));
+    copy = sb;
+    ext4_set16(&copy, inode_size, 2048);
+    CHECK(!ext4_sb_check_geometry(&copy));
+
+    /* The final group's table may end exactly at the filesystem end. */
+    struct ext4_bgroup bg = {0};
+    struct ext4_bg_layout layout;
+    ext4_bg_set_block_bitmap(&bg, &sb, first + 2);
+    ext4_bg_set_inode_bitmap(&bg, &sb, first + 3);
+    ext4_bg_set_inode_table_first_block(&bg, &sb, end - 32);
+    CHECK(ext4_bg_get_layout(&sb, 1, &bg, &layout) == EOK);
+    CHECK(layout.first == first && layout.end == end && layout.table_end == end);
+    CHECK(layout.prefix_blocks == 2);
+    copy = sb;
+    ext4_set16(&copy, s_reserved_gdt_blocks, 128);
+    CHECK(ext4_bg_get_layout(&copy, 1, &bg, &layout) == EUCLEAN);
+    struct ext4_bgroup other = bg;
+    ext4_bg_set_inode_table_first_block(&other, &sb, end - 31);
+    CHECK(ext4_bg_get_layout(&sb, 1, &other, &layout) == EUCLEAN);
+    other = bg;
+    ext4_bg_set_inode_bitmap(&other, &sb, end);
+    CHECK(ext4_bg_get_layout(&sb, 1, &other, &layout) == EUCLEAN);
+    ext4_bg_set_block_bitmap(&bg, &sb, first - 1);
+    CHECK(ext4_bg_get_layout(&sb, 1, &bg, &layout) == EUCLEAN);
+    ext4_set32(&sb, features_incompatible, EXT4_FINCOM_FLEX_BG);
+    CHECK(ext4_bg_get_layout(&sb, 1, &bg, &layout) == EOK);
+    ext4_bg_set_block_bitmap(&bg, &sb, end);
+    CHECK(ext4_bg_get_layout(&sb, 1, &bg, &layout) == EUCLEAN);
+
+    /* Preserve high bits of group starts and of every metadata address. */
+    const uint32_t group = 1U << 19;
+    const uint64_t high = (UINT64_C(1) << 32) + 1;
+    ext4_set32(&sb, features_incompatible, EXT4_FINCOM_64BIT | EXT4_FINCOM_META_BG);
+    ext4_set32(&sb, inodes_count, (group + 1) * 256);
+    ext4_sb_set_blocks_cnt(&sb, high + 8192);
+    CHECK(ext4_sb_check_geometry(&sb));
+    ext4_bg_set_block_bitmap(&bg, &sb, high + 2);
+    ext4_bg_set_inode_bitmap(&bg, &sb, high + 3);
+    ext4_bg_set_inode_table_first_block(&bg, &sb, high + 4);
+    CHECK(ext4_bg_get_layout(&sb, group, &bg, &layout) == EOK);
+    CHECK(layout.first == high && layout.table_end == high + 36);
+    puts("PASS bitmap geometry, final group, flexible placement and device block sizes");
+}
+
 static void bitmap_test(void)
 {
+    bitmap_layout_test();
     _Alignas(uintptr_t) unsigned char storage[40];
     enum { map_size = 32 };
     for(unsigned offset=0;offset<sizeof(uintptr_t);offset++)
@@ -2773,12 +2854,16 @@ static void corrupt_stats(struct ext4_fs *fs,const char *kind)
         struct ext4_inode_ref ref;CHECK(ext4_fs_get_inode_ref(fs,ext4_get32(&fs->sb,journal_inode_number),&ref)==EOK);
         ref.inode->access_time^=1;CHECK(ext4_fs_put_inode_ref(&ref)==EOK);
     } else {
-        if(!strcmp(kind,"location"))CHECK(ext4_transaction_begin("/")==EOK);
-        struct ext4_block_group_ref ref;CHECK(ext4_fs_get_block_group_ref(fs,0,&ref)==EOK);
+        struct ext4_block_group_ref ref;
         if(!strcmp(kind,"location")) {
+            CHECK(ext4_transaction_begin("/")==EOK);
+            CHECK(ext4_fs_get_block_group_ref_write(fs,0,&ref)==EOK);
             ext4_bg_set_block_bitmap(ref.block_group,&fs->sb,ext4_sb_get_blocks_cnt(&fs->sb));
             ref.dirty=true;
-        } else ref.block_group->checksum^=1;
+        } else {
+            CHECK(ext4_fs_get_block_group_ref(fs,0,&ref)==EOK);
+            ref.block_group->checksum^=1;
+        }
         CHECK(ext4_fs_put_block_group_ref(&ref)==EOK);
         if(!strcmp(kind,"location")) {
             CHECK(ext4_transaction_end("/")==EOK);
