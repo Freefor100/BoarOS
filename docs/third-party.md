@@ -14,6 +14,17 @@ BoarOS 内核采用 GNU 通用公共许可证第 2 版（GNU General Public Lice
 | **ChaCha20 分组函数** | 在用户态生成随机数，分组运算期间密钥保存在寄存器中。 | [Linux 7.2](https://github.com/torvalds/linux/tree/v7.2/arch) · GPL-2.0 · [RISC-V](../arch/riscv/vdso_chacha.S)、[LoongArch](../arch/loongarch/vdso_chacha.S)、[AArch64](../arch/aarch64/vdso_chacha.S) |
 | **pahole 1.28 / elfutils 0.192** | 供宿主机离线构建 `pahole`，从三架构内核的 DWARF 调试信息生成 BPF 类型格式（BPF Type Format，BTF）。 | [dwarves](https://fedorapeople.org/~acme/dwarves/) · [elfutils](https://sourceware.org/elfutils/) · 许可见 `third_party/sources/` 原始归档 |
 
+### 内核所用的公开安全修复
+
+下表记录通用漏洞与披露（Common Vulnerabilities and Exposures，CVE）编号、补丁来源及 BoarOS 的检查范围。两个组件均保留本地改动，表中列出的是按功能移植或核对的修复。
+
+| 组件与编号 | 内核执行的检查 | 参考补丁 |
+| :--- | :--- | :--- |
+| lwIP · CVE-2026-147166 | 传输控制协议（Transmission Control Protocol，TCP）接收端在乱序报文段入队前，按接收窗口右边界裁剪数据，并确认连接结束标志占用的序号也在窗口内。 | [lwIP 3b94c1ab](https://github.com/lwip-tcpip/lwip/commit/3b94c1abb752ae416be47452b9c8c4a62a7eba22) |
+| lwext4 · CVE-2025-71474、CVE-2026-138369、CVE-2026-138370 | 挂载时检查块组描述符表和预留块的数量。首次分配时先核对位图、索引节点表和块组的实际范围，允许合法的跨组布局。 | [lwext4 b9c842f1](https://github.com/gkostka/lwext4/commit/b9c842f168e6044bd03fe34e1237eda33c299908) · [Aladdin R&D 2760ed20](https://github.com/Aladdin-R-D/lwext4/commit/2760ed20808fd63b0fde9150157531fe8190c0b7) |
+| lwext4 · CVE-2025-70100、CVE-2025-71473、CVE-2026-138371 | 设置逻辑块大小前核对物理扇区大小。挂载时检查索引节点大小、每组节点数和位图容量。 | [lwext4 b9c842f1](https://github.com/gkostka/lwext4/commit/b9c842f168e6044bd03fe34e1237eda33c299908) |
+| lwext4 · CVE-2025-70101、CVE-2026-138368 | 区段树查找前检查节点深度、容量和条目数。读取或写入目录索引校验和时，检查条目数与所在块的可用空间。 | [lwext4 4cd34857](https://github.com/gkostka/lwext4/commit/4cd3485702a0b174c5a308a793ae1b7b0b3fbf5b) · [Aladdin R&D 2760ed20](https://github.com/Aladdin-R-D/lwext4/commit/2760ed20808fd63b0fde9150157531fe8190c0b7) |
+
 ---
 
 ## 二、用户态程序、运行库与验证工具
