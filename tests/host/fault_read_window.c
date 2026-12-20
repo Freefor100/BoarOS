@@ -474,6 +474,34 @@ static unsigned char window_mm_read(struct kernel_mm *mm,uint64_t context,uint64
     assert(!kernel_copy_from_user(mm,&value,address,1,&copied) && copied==1);
     mm_test_bind(NULL);mm_test_context=0;return value;
 }
+static void window_mm_pressure(struct kernel_page_cache *cache, struct kernel_heap *heap,
+    struct physical_page_allocator *pages, struct kernel_open_file_description *file)
+{
+    const uint64_t base=0x400000, distance=3U<<20;
+    reset_window(cache,file);
+    capture_reads=0;
+    assert(!kernel_vfs_ftruncate(&file->file,distance+BOAROS_PAGE_SIZE));
+    struct window_mm view={0};
+    window_mm_create(&view,heap,pages);
+    window_map_shared(&view,file,base,distance+BOAROS_PAGE_SIZE);
+    assert(window_mm_read(&view.mm,view.context,base)==0x30);
+    uint64_t held[sizeof(pool)/BOAROS_PAGE_SIZE];
+    unsigned count=0;
+    while (physical_page_available(pages)>physical_page_total(pages)/16)
+        assert(!physical_page_allocate(pages,&held[count++]));
+    mm_test_bind(&view.mm);mm_test_context=view.context;
+    assert(!kernel_mm_resolve_user_fault(&view.mm,base+distance,KERNEL_MM_READ));
+    struct kernel_mm_mapping mapping;
+    assert(kernel_mm_lookup(&view.mm,base,&mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
+    while (count) assert(!physical_page_release(pages,held[--count]));
+    assert(window_mm_read(&view.mm,view.context,base+distance)==0);
+    assert(window_mm_read(&view.mm,view.context,base)==0x30);
+    window_mm_close(&view,pages);
+    assert(!kernel_vfs_ftruncate(&file->file,32*BOAROS_PAGE_SIZE));
+    demand_idle(cache,0);
+    capture_reads=1;
+    puts("PASS pressure releases old shared translations and refaults original bytes");
+}
 static void window_mm_faultaround(struct kernel_page_cache *cache,struct kernel_heap *heap,
     struct physical_page_allocator *pages,struct kernel_open_file_description *file)
 {
@@ -1148,6 +1176,7 @@ int main(int argc,char **argv)
     window_loading(&cache,file);
     window_neighbour_loading(&cache,file);
     window_stop(&cache,file);
+    window_mm_pressure(&cache,&heap,&pages,file);
     window_mm_faultaround(&cache,&heap,&pages,file);
     window_mm_ready_gate(&cache,&heap,&pages,file);
     window_mm_ready_batch(&cache,&heap,&pages,file);
