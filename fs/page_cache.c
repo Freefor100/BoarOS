@@ -4336,7 +4336,7 @@ static enum kernel_page_cache_status get_page(
     if (!physical_address || !valid_bytes) return KERNEL_PAGE_CACHE_STATUS_INVALID_ARGUMENT;
     struct kernel_page_cache_read_page page = {0};
     unsigned pages = read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND ?
-        KERNEL_PAGE_CACHE_STREAM_BASE_PAGES : 0;
+        KERNEL_PAGE_CACHE_STREAM_PAGES : 0;
     enum kernel_page_cache_status status = get_batch(cache,file,page_index,&page,1,no_reuse,read_window,true,pages);
     if (!status) {
         if (page.entry && physical_page_acquire(cache->allocator, page.physical_address)) __builtin_trap();
@@ -4627,7 +4627,7 @@ struct cache_read_batch_request {
     uint8_t context_back, context_count;
 #endif
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-    unsigned demand_pages;
+    unsigned demand_pages, demand_back;
 #endif
 };
 
@@ -5102,16 +5102,22 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
          * Random/no-reuse mappings have already disabled speculation. */
         if (limit && take_physical && request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND) {
             next = index_at_or_after(node, first);
-            if (next && next->page_index - first < request->demand_pages) {
-                /* The next indexed page bounds a real gap. Pass its exact
-                 * length so a short run can still use a contiguous read. */
-                request->demand_pages = (unsigned)(next->page_index - first);
-            } else {
+            if (!next || next->page_index != first) {
                 struct kernel_page_cache_entry *prev = next ?
                     RB_PREV(kernel_page_cache_tree, &node->cache_pages, next) :
                     RB_MAX(kernel_page_cache_tree, &node->cache_pages);
-                if (!prev || first - prev->page_index > request->demand_pages)
-                    request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
+                if ((next && next->page_index - first < request->demand_pages) ||
+                    (prev && first - prev->page_index <= request->demand_pages)) {
+                    /* A forward-only batch leaves short cold gaps behind
+                     * sparse faults. Include the missing prefix back to the
+                     * stream boundary, stopping at either indexed neighbour. */
+                    unsigned back = first & (KERNEL_PAGE_CACHE_STREAM_PAGES - 1U);
+                    if (prev && first - prev->page_index <= back)
+                        back = (unsigned)(first - prev->page_index - 1);
+                    request->demand_back = back;
+                    if (next && next->page_index - first + back < request->demand_pages)
+                        request->demand_pages = (unsigned)(next->page_index - first) + back;
+                } else request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
             }
         } else
 #endif
@@ -5275,7 +5281,7 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
                 pages = request->demand_pages;
                 if (pages > stream_limit) pages = stream_limit;
             }
-            unsigned loaded=readahead_stream_load(cache,&job,demand_first,pages,true);
+            unsigned loaded=readahead_stream_load(cache,&job,demand_first-request->demand_back,pages,true);
             if (job.memory_owner) kernel_cgroup_put(job.memory_owner);
             if (loaded) {
                 request->all_missing=false;
@@ -5283,6 +5289,16 @@ static void __attribute__((noinline)) prepare_read_batch(void *argument)
                  * completed range, not a fresh speculative window. */
                 if (demand_owner || initial_stream) maximum=0;
             }
+        }
+        /* A short workspace fallback must still contain the demand. Keep
+         * its neighbouring pages inside the previously identified gap. */
+        if (maximum && request->read_window==KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND &&
+            request->demand_back) {
+            unsigned back=request->demand_back;
+            if (back>=maximum) back=maximum-1;
+            window_first-=back;
+            unsigned length=request->demand_pages-request->demand_back+back;
+            if (maximum>length) maximum=length;
         }
         if (request->read_window==KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD) {
             maximum*=2U;
