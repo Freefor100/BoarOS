@@ -42,7 +42,7 @@ struct tmp_inode {
     uint32_t mode, links, handles, uid, gid;
     struct kernel_memory_object *memory;
     char *target;
-    uint8_t memfd, initial_seals, attributes;
+    uint8_t memfd, initial_seals, attributes, in_backing;
     struct kernel_vfs_timespec atime, mtime, ctime;
     struct tmp_xattr *xattrs, *capability, *access_acl, *default_acl;
     struct kernel_hugetlb_map *hugetlb;
@@ -136,11 +136,20 @@ static int regular_backing(struct tmp_mount *m, struct tmp_inode *i)
     return 0;
 }
 
-static void release_backing(struct tmp_mount *m, struct tmp_inode *i)
+static int allocate_inode(struct tmp_mount *m, uint32_t type, struct tmp_inode **out)
 {
-    if (!i->memory) dispose(m,i->target);
-    else kernel_memory_object_release(&i->memory);
-    if (i->hugetlb) kernel_hugetlb_map_release(&i->hugetlb);
+    if (type != KERNEL_VFS_S_IFREG || huge_mount(m))
+        return allocate(m,sizeof(**out),(void **)out);
+    struct kernel_memory_object *object = NULL;
+    struct kernel_heap *heap = m->instance.heap;
+    void *storage;
+    if (kernel_memory_object_create_with_storage(heap,heap->page_allocator,
+            &object,sizeof(**out),&storage)) return -KERNEL_ENOMEM;
+    kernel_memory_object_set_budget(object,&m->pages);
+    *out = storage;
+    (*out)->memory = object;
+    (*out)->in_backing = 1;
+    return 0;
 }
 static struct tmp_inode *inode(struct tmp_mount *m, uint64_t id)
 {
@@ -268,6 +277,18 @@ static int exec_metadata(struct kernel_vfs_node *n,struct kernel_vfs_exec_metada
     memcpy(out->filecap,a->bytes+a->name_size,a->value_size);
     out->filecap_size=a->value_size;out->filecap_present=1;return 0;
 }
+static void destroy_inode(struct tmp_mount *m, struct tmp_inode *i)
+{
+    /* A regular tmpfs inode occupies the tail of its memory object. A
+     * mapping may keep that allocation live after the last name and handle.
+     * A memfd instead embeds its inode in the VFS node. */
+    bool separate = !i->memfd && !i->in_backing;
+    while (i->xattrs) remove_attribute(m,i,i->xattrs);
+    if (i->hugetlb) kernel_hugetlb_map_release(&i->hugetlb);
+    if (i->memory) kernel_memory_object_release(&i->memory);
+    else dispose(m,i->target);
+    if (separate) dispose(m,i);
+}
 static void collect_inode(struct tmp_mount *m, struct tmp_inode *i)
 {
     if (i->links || i->handles) return;
@@ -278,9 +299,7 @@ static void collect_inode(struct tmp_mount *m, struct tmp_inode *i)
             RB_REMOVE(tmp_inode_tree, &m->inodes, i) != i) __builtin_trap();
         m->inode_count--;
     }
-    release_backing(m,i);
-    while (i->xattrs) remove_attribute(m,i,i->xattrs);
-    if (!i->memfd) dispose(m, i);
+    destroy_inode(m,i);
 }
 static int resolve(struct tmp_mount *m, const char *path, struct tmp_inode **out)
 {
@@ -343,15 +362,14 @@ static void remove_entry(struct tmp_mount *m, struct tmp_entry *e)
     parent->size -= TMPFS_DIRENT_SIZE;
     dispose(m, e);
 }
-static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *path, uint32_t mode,
+static int create_in_directory(struct tmp_mount *m, struct tmp_inode *parent, const char *path, uint32_t mode,
                         const char *target, struct tmp_entry **out,uint32_t umask,struct tmp_inode **unnamed)
 {
     if (m->instance.read_only) return -KERNEL_EROFS;
     if (m->inode_limit && m->inode_count >= m->inode_limit) return -KERNEL_ENOSPC;
-    struct tmp_inode *parent, *i = 0;
+    struct tmp_inode *i = 0;
     struct tmp_entry *e = 0;
     const char *name; size_t n;
-    parent = inode(m, parent_inode);
     if (!parent || !parent->links) return -KERNEL_ENOENT;
     if ((parent->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) return -KERNEL_ENOTDIR;
     name = path; n = name ? strlen(name) : 0;
@@ -361,10 +379,10 @@ static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *
         r = allocate_entry(m, parent, name, n, &e, &slot);
         if (r) return r;
     }
-    r = allocate(m, sizeof(*i), (void **)&i);
+    uint32_t type=mode & KERNEL_VFS_S_IFMT;
+    r = allocate_inode(m,type,&i);
     if (r) { dispose(m, e); return r; }
     kernel_vfs_creation_identity(parent->mode,parent->gid,&mode,&i->uid,&i->gid);
-    uint32_t type=mode & KERNEL_VFS_S_IFMT;
     struct tmp_xattr *def=parent->default_acl;
     if (type!=KERNEL_VFS_S_IFLNK && def) {
         const char *names[2]={KERNEL_ACL_ACCESS,KERNEL_ACL_DEFAULT};
@@ -389,7 +407,7 @@ static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *
     i->attributes=parent->attributes&KERNEL_VFS_INODE_NODUMP;
     i->mode = mode; i->parent = parent->number;
     if ((mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR) i->size = 2 * TMPFS_DIRENT_SIZE;
-    if (!r && type == KERNEL_VFS_S_IFREG) r=regular_backing(m,i);
+    if (!r && type == KERNEL_VFS_S_IFREG && huge_mount(m)) r=regular_backing(m,i);
     if (target && !r) {
         i->size = strlen(target);
         if (i->size + 1 > BOAROS_PAGE_SIZE) r = -KERNEL_ENAMETOOLONG;
@@ -418,9 +436,8 @@ static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *
         }
     }
     if (r || m->next_inode == UINT64_MAX) {
-        while (i->xattrs) remove_attribute(m,i,i->xattrs);
-        release_backing(m,i);
-        dispose(m, i); dispose(m, e);
+        destroy_inode(m,i);
+        dispose(m, e);
         return r ? r : -KERNEL_EOVERFLOW;
     }
     i->number = m->next_inode++;
@@ -437,6 +454,11 @@ static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *
     if (e) parent->mtime = parent->ctime = i->ctime;
     if (out) *out = e;
     return 0;
+}
+static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *path, uint32_t mode,
+                        const char *target, struct tmp_entry **out,uint32_t umask,struct tmp_inode **unnamed)
+{
+    return create_in_directory(m,inode(m,parent_inode),path,mode,target,out,umask,unnamed);
 }
 static int error(struct kernel_vfs_instance *instance) { (void)instance; return 0; }
 static int root(struct kernel_vfs_instance *instance, uint64_t *id, uint32_t *mode)
@@ -524,7 +546,7 @@ static int create(struct kernel_vfs_mount *mount, struct kernel_vfs_node *parent
     uint32_t type=mode & KERNEL_VFS_S_IFMT;
     if (!type) type=KERNEL_VFS_S_IFREG;
     if (type!=KERNEL_VFS_S_IFREG && type!=KERNEL_VFS_S_IFSOCK) return -KERNEL_ENOTSUP;
-    int r = create_child(m, parent->inode, path, type | (mode & 07777), 0, &e,umask,NULL);
+    int r = create_in_directory(m, ti(parent), path, type | (mode & 07777), 0, &e,umask,NULL);
     if (r) return r;
     struct tmp_inode *i = e->inode;
     r = open_known_inode(mount, m, i, file);
@@ -588,7 +610,7 @@ static int readlink(struct kernel_vfs_node *n, char *buffer, size_t size, size_t
     memcpy(buffer, i->target, *count); return 0;
 }
 static int empty(struct tmp_inode *i) { return RB_EMPTY(&i->names); }
-static void unlink_inode(struct tmp_mount *m, struct tmp_inode *i)
+static void unlink_inode(struct tmp_mount *m, struct tmp_inode *i, struct kernel_vfs_timespec when)
 {
     if (!i->links) __builtin_trap();
     if ((i->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR) i->links = 0;
@@ -599,13 +621,11 @@ static void unlink_inode(struct tmp_mount *m, struct tmp_inode *i)
         }
         i->links--;
     }
-    i->ctime = now();
+    i->ctime = when;
     if (!i->links) {
-        uintptr_t irq = arch_interrupt_save();
-        KERNEL_TASK_LOCK_SCOPE(vfs_state, &kernel_vfs_state_lock);
+        KERNEL_IRQ_LOCK_SCOPE(vfs_state, &kernel_vfs_state_lock);
         struct kernel_vfs_node *node = kernel_vfs_node_find(&m->instance, i->number);
         if (node) node->unlinked = 1;
-        arch_interrupt_restore(irq);
     }
     collect_inode(m, i);
 }
@@ -622,7 +642,9 @@ static int remove_path(struct kernel_vfs_mount *mount, uint64_t parent_inode, co
     if (directory != isdir) return directory ? -KERNEL_ENOTDIR : -KERNEL_EISDIR;
     if (isdir && !empty(i)) return -KERNEL_ENOTEMPTY;
     remove_entry(m, e); if (isdir) parent->links--;
-    parent->ctime = parent->mtime = now(); unlink_inode(m, i); return 0;
+    parent->ctime = parent->mtime = now();
+    unlink_inode(m, i, parent->ctime);
+    return 0;
 }
 static int unlink_file(struct kernel_vfs_mount *m, uint64_t parent_inode, const char *p) { return remove_path(m,parent_inode,p,0); }
 static int rmdir(struct kernel_vfs_mount *m, uint64_t parent_inode, const char *p) { return remove_path(m,parent_inode,p,1); }
@@ -715,22 +737,23 @@ static int rename_inode(struct kernel_vfs_instance *instance, uint64_t old_paren
     if (flags & KERNEL_VFS_LAYER_WHITEOUT) {
         /* Charge and initialize the marker before removing either name.
          * The old entry itself becomes the marker's link. */
-        r=create_child(m,old_parent,NULL,KERNEL_VFS_S_IFCHR,NULL,NULL,0,&marker);
+        r=create_in_directory(m,op,NULL,KERNEL_VFS_S_IFCHR,NULL,NULL,0,&marker);
         if (r) { dispose(m,replacement); return r; }
         marker->handles=0;
         marker->links=1;
     }
+    struct kernel_vfs_timespec when=now();
     if(dest) {
         struct tmp_inode *di=dest->inode;
         result->replaced_inode=di->number;
         result->replaced_last_link=dir || di->links==1;
-        remove_entry(m,dest); if(dir) np->links--; unlink_inode(m,di);
+        remove_entry(m,dest); if(dir) np->links--; unlink_inode(m,di,when);
     }
     if (marker) old->inode=marker;
     else remove_entry(m,old);
     publish_entry(replacement,i,NULL);
     if(dir && op!=np) { op->links--; np->links++; i->parent=new_parent; }
-    i->ctime=op->mtime=op->ctime=np->mtime=np->ctime=now(); result->changed=1;
+    i->ctime=op->mtime=op->ctime=np->mtime=np->ctime=when; result->changed=1;
     return 0;
 }
 static int get_flags(struct kernel_vfs_node *node,uint32_t *flags)
@@ -1009,25 +1032,31 @@ static int time_not_after(struct kernel_vfs_timespec a, struct kernel_vfs_timesp
 {
     return a.seconds < b.seconds || (a.seconds == b.seconds && a.nanoseconds <= b.nanoseconds);
 }
-static int access_time_needed(const struct tmp_inode *i, struct kernel_vfs_timespec t,unsigned policy)
+static int access_time_changed(const struct tmp_inode *i, unsigned policy)
 {
-    return (policy&VFS_ATIME_STRICT) || time_not_after(i->atime, i->mtime) || time_not_after(i->atime, i->ctime) ||
-        (t.seconds >= i->atime.seconds && (uint64_t)t.seconds - (uint64_t)i->atime.seconds >= 86400);
+    return (policy & VFS_ATIME_STRICT) || time_not_after(i->atime,i->mtime) ||
+        time_not_after(i->atime,i->ctime);
+}
+static int access_time_expired(const struct tmp_inode *i, struct kernel_vfs_timespec t)
+{
+    return t.seconds >= i->atime.seconds && (uint64_t)t.seconds - (uint64_t)i->atime.seconds >= 86400;
 }
 static void accessed(struct kernel_vfs_file *f)
 {
-    struct tmp_inode *i=ti(f->private_data); struct kernel_vfs_timespec t=now();
     struct kernel_vfs_node *n=f->private_data;
+    struct tmp_inode *i=ti(n);
+    /* If the file changed since the last access, only the timestamp after
+     * mount write admission matters. Otherwise check the daily refresh. */
     {
         KERNEL_RAW_SCOPE(metadata,&n->io_lock.metadata);
-        if (!access_time_needed(i,t,f->mount->atime_policy)) return;
+        if (!access_time_changed(i,f->mount->atime_policy) && !access_time_expired(i,now())) return;
     }
     KERNEL_LOCK_SCOPE(mutation);
     if (!f->write_lease) kernel_vfs_mutation_lock(f->mount,&mutation);
     if (!kernel_vfs_file_atime_enabled(f)) return;
-    t=now();
+    struct kernel_vfs_timespec t=now();
     KERNEL_RAW_SCOPE(metadata,&n->io_lock.metadata);
-    if (access_time_needed(i,t,f->mount->atime_policy)) i->atime=t;
+    if (access_time_changed(i,f->mount->atime_policy) || access_time_expired(i,t)) i->atime=t;
 }
 
 static int killpriv(struct kernel_vfs_node *n,uint32_t mode)

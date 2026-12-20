@@ -183,7 +183,15 @@ static void rollback_and_budgets(void)
     assert(!ops(m)->pread(node, 0, bytes, sizeof(bytes), &read) && read == sizeof(bytes));
     for (unsigned j = 0; j < sizeof(bytes); j++) assert(bytes[j] == 0x5a);
     assert(ops(m)->unmount(m) == -KERNEL_EBUSY);
+    struct kernel_memory_object *backing = node->memory;
+    assert(!kernel_memory_object_acquire(backing));
     close_file(&alias); assert(space(m).free_blocks == 0); close_file(&held);
+    /* The namespace can retire the inode before the last mapping goes away. */
+    assert(space(m).free_inodes == 2 && !space(m).free_blocks);
+    assert(!kernel_memory_object_find_page(backing,0,&address));
+    assert(*(unsigned char *)access_page(address) == 0x5a);
+    assert(!physical_page_release(&pages,address));
+    kernel_memory_object_release(&backing);
     assert(space(m).free_blocks == 1 && space(m).free_inodes == 2 && !pages.shared_anon_pages);
     char target[160]; memset(target, 'x', sizeof(target) - 1); target[sizeof(target) - 1] = 0;
     assert(!ops(m)->symlink(instance(m), 1, target, "long-link"));
@@ -191,6 +199,30 @@ static void rollback_and_budgets(void)
     absent(m, 1, "over-budget"); assert(space(m).free_inodes == 1);
     assert(!ops(m)->unmount(m) && !pages.shared_anon_pages);
     puts("PASS tmpfs create/link OOM rollback, hardlink quota, deleted open inode/page ownership and long symlink quota cleanup");
+}
+
+static void access_times(void)
+{
+    struct kernel_vfs_mount *m = NULL;
+    struct kernel_vfs_file file = {0};
+    assert(!kernel_tmpfs_create(&heap,0,"",&m));
+    regular(m,1,"access");
+    open_id(m,find(m,1,"access",NULL),&file);
+    struct tmp_inode *i = ti(file.private_data);
+    uint64_t start = clock_ns;
+    ops(m)->accessed(&file);
+    assert(clock_ns == start+1 && i->atime.nanoseconds == (int64_t)(clock_ns%1000000000));
+    ops(m)->accessed(&file);
+    assert(i->atime.nanoseconds == (int64_t)((start+1)%1000000000));
+    clock_ns += UINT64_C(86400)*1000000000;
+    ops(m)->accessed(&file);
+    assert(i->atime.seconds == (int64_t)(start/1000000000)+86400);
+    m->atime_policy = VFS_ATIME_STRICT;
+    ops(m)->accessed(&file);
+    assert(i->atime.nanoseconds == (int64_t)(clock_ns%1000000000));
+    close_file(&file);
+    assert(!ops(m)->unmount(m));
+    puts("PASS tmpfs access time after modification, daily refresh and strict updates");
 }
 
 static void cookie_exhaustion(void)
@@ -244,6 +276,7 @@ int main(void)
     assert(!physical_page_allocator_finalize(&pages) && !kernel_heap_init(&heap, &pages, page_address));
     uint64_t baseline = physical_page_available(&pages);
     mixed_directories(); colliding_names(); cookies_and_rename(); rollback_and_budgets(); cookie_exhaustion();punch_boundaries();
+    access_times();
     struct kernel_heap_statistics s; kernel_heap_get_statistics(&heap, &s);
     assert(!s.live_allocations && !s.current_pages && !pages.shared_anon_pages);
     assert(physical_page_available(&pages) == baseline && !physical_page_allocator_audit(&pages));

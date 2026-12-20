@@ -6021,6 +6021,18 @@ static void apply_truncated_size(struct kernel_vfs_node *node,
         kernel_page_cache_truncate(node->instance->page_cache, node, size);
 }
 
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+struct resident_write {
+    struct kernel_mm *mm;
+    uint64_t user;
+};
+static int copy_resident_write(void *context,void *target,uint64_t physical,size_t length)
+{
+    struct resident_write *span=context;
+    return memory_file_copy_ready(span->mm,span->user,target,physical,length,KERNEL_MM_READ);
+}
+#endif
+
 static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node *node,uint64_t offset,
     struct kernel_vfs_write_source *source,size_t size,size_t *written)
 {
@@ -6036,34 +6048,38 @@ static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node 
         if ((node->file_seals&KERNEL_SEAL_GROW) &&
             (offset>node->size || count>node->size-offset)) return -KERNEL_EPERM;
         uint64_t address,index=offset>>BOAROS_PAGE_SHIFT; int created;
-        enum kernel_memory_object_status status=kernel_memory_object_prepare_page(
-            node->memory,index,&address,&created);
+        enum kernel_memory_object_status status;
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+        struct resident_write span={.mm=source->mm};
+        if (span.mm && !source->direct &&
+            kernel_uaccess_iov_contiguous(&source->user,count,&span.user)==count) {
+            struct kernel_memory_page_write write={start,count,copy_resident_write,&span,0};
+            status=kernel_memory_object_prepare_write(node->memory,index,&address,&write);
+            if (!status && write.copied) {
+                kernel_vfs_write_source_advance(source,count);
+                COST_ADD(COPY_FROM_USER,count);
+                COST_IO_ADD(3,count);
+                offset+=count; *written+=count;
+                node->instance->ops->memory_written(node,offset);
+                continue;
+            }
+        } else
+#endif
+            status=kernel_memory_object_prepare_page(node->memory,index,&address,&created);
         if (status==KERNEL_MEMORY_OBJECT_NO_SPACE) return -KERNEL_ENOSPC;
         if (status==KERNEL_MEMORY_OBJECT_NO_MEMORY) return -KERNEL_ENOMEM;
         if (status) __builtin_trap();
         void *page;
         if (physical_page_map_owned(allocator,address,&page)) __builtin_trap();
         unsigned char *target=(unsigned char *)page+start;
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
-        uint64_t user=0;
-        if (source->mm && !source->direct &&
-            kernel_uaccess_iov_contiguous(&source->user,count,&user)==count &&
-            memory_file_copy_ready(source->mm,user,target,address,count,KERNEL_MM_READ)) {
-            kernel_vfs_write_source_advance(source,count);
-            COST_ADD(COPY_FROM_USER,count);
-            COST_IO_ADD(3,count);
-        } else
-#endif
-        {
-            kernel_lock_release(&io);
-            if (!kernel_vfs_write_source_prepare(source,count,&view)) {
-                kernel_memory_object_finish_page(node->memory,index,address,0);
-                return source->staging_error;
-            }
-            count=view.size;
-            kernel_vfs_node_lock(node,&io,1);
-            kernel_vfs_write_source_copy_view(source,target,&view);
+        kernel_lock_release(&io);
+        if (!kernel_vfs_write_source_prepare(source,count,&view)) {
+            kernel_memory_object_finish_page(node->memory,index,address,0);
+            return source->staging_error;
         }
+        count=view.size;
+        kernel_vfs_node_lock(node,&io,1);
+        kernel_vfs_write_source_copy_view(source,target,&view);
         node->instance->ops->memory_written(node,offset+count);
         kernel_lock_release(&io);
         kernel_vfs_write_source_finish(source,&view);

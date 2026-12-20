@@ -2,6 +2,7 @@
 #define BOAROS_USERLAND_TMPFS_H
 
 #include <sys/mount.h>
+#include <sys/stat.h>
 
 static int tmpfs_cross_page_copy(int fd)
 {
@@ -23,6 +24,20 @@ static int tmpfs_cross_page_copy(int fd)
     memset(span,0,11);
     if (read(fd,span,21)!=11 || lseek(fd,0,SEEK_CUR)!=22) return 25;
     for (unsigned i=0;i<11;i++) if (span[i]!=0x5a) return 26;
+    /* A failed first copy must release the new page. Extend the file after
+     * each partial write to expose both sides of the initialized interval. */
+    if (ftruncate(fd,0) || pwrite(fd,p+page,32,7)!=-1 || errno!=EFAULT) return 28;
+    struct stat st;
+    if (fstat(fd,&st) || st.st_size || st.st_blocks) return 29;
+    for (int fault=0;fault<=1;fault++) {
+        size_t n=fault ? 11U : 32U;
+        unsigned char *src=fault ? span : p;
+        memset(src,0x71,n);
+        if (ftruncate(fd,0) || pwrite(fd,src,32,7)!=(ssize_t)n ||
+            ftruncate(fd,page) || pread(fd,p,page,0)!=(ssize_t)page) return 30;
+        for (size_t i=0;i<page;i++)
+            if (p[i]!=(i>=7 && i<7+n ? 0x71 : 0)) return 31;
+    }
     if (munmap(p,2*page) || ftruncate(fd,0) || ftruncate(fd,8192)) return 27;
     return 0;
 }
