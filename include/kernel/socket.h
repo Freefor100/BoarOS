@@ -160,6 +160,9 @@ int kernel_socket_readable_bytes(struct kernel_socket *socket);
 int kernel_socket_tcp_receive_control(struct kernel_socket *, uint32_t flags);
 void kernel_socket_stream_begin(struct kernel_socket_write_request *request,
     struct kernel_open_file_description **pin_owner);
+int kernel_socket_stream_begin_reserve(struct kernel_socket_write_request *request,
+    struct kernel_open_file_description **pin_owner, struct kernel_socket *socket,
+    uint32_t size, uint32_t flags);
 int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
     uint32_t size, uint32_t flags);
 int kernel_socket_stream_commitv(struct kernel_socket_write_request *request,

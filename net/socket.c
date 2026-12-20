@@ -3810,17 +3810,22 @@ static err_t tcp_data_sent(void *context, struct tcp_pcb *pcb, u16_t length)
     uint32_t previous=tcp_admission_capacity_locked(socket);
     if (socket->tcp_send_stalled) tcp_tune_send(socket,pcb,length);
     tcp_publish_capacity_locked(socket);
-    if(tcp_admission_capacity_locked(socket)>previous) {
+    uint32_t available=tcp_admission_capacity_locked(socket);
+    if (available>previous) {
         COST_ADD(TCP_ACK_PUBLICATIONS, 1);
-        COST_ADD(TCP_ACK_PUBLISHED_BYTES, tcp_admission_capacity_locked(socket)-previous);
+        COST_ADD(TCP_ACK_PUBLISHED_BYTES, available-previous);
 #if BOAROS_COST_DIAGNOSTICS
         if (kernel_wait_queue_registrations(&socket->wait))
             COST_ADD(TCP_ACK_WAITER_PRESENT, 1);
 #endif
+        /* Stream writers can accept a prefix. Only restoration of the first
+         * usable byte makes a blocked writer or a poll observer runnable. */
+        if (!previous) {
 #if BOAROS_USER_SMP
-        if (!tcp_defer_input_wake(socket,KERNEL_POLLOUT | KERNEL_POLLWRNORM))
+            if (!tcp_defer_input_wake(socket,KERNEL_POLLOUT | KERNEL_POLLWRNORM))
 #endif
-            socket_state_notify_event(state.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+                socket_state_notify_event(state.owner,&socket->wait,KERNEL_POLLOUT | KERNEL_POLLWRNORM);
+        }
         socket_async(socket,KERNEL_ASYNC_POLL_OUT);
     }
     return ERR_OK;
@@ -7637,11 +7642,12 @@ void kernel_socket_stream_begin(struct kernel_socket_write_request *request,
     SOCKET_ENDPOINT(state,socket);
     socket_link_active_write(request);
 }
-int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
-    uint32_t size, uint32_t flags)
+static int stream_reserve(struct kernel_socket_write_request *request,
+    uint32_t size, uint32_t flags, int first)
 {
     unsigned schedule_output=0;
     KERNEL_IRQ_LOCK_SCOPE(irq,socket_endpoint_lock(request->socket));
+    if (first) socket_link_active_write(request);
     if (!request->pin || request->reserved) __builtin_trap();
     int error = tcp_write_state(request->socket, flags, !request->progressed, request->task);
     uint32_t available = error ? 0 : tcp_admission_capacity_locked(request->socket);
@@ -7689,6 +7695,22 @@ int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
     }
     return error ? error : (int)size;
 }
+int kernel_socket_stream_reserve(struct kernel_socket_write_request *request,
+    uint32_t size, uint32_t flags)
+{
+    return stream_reserve(request,size,flags,0);
+}
+
+int kernel_socket_stream_begin_reserve(struct kernel_socket_write_request *request,
+    struct kernel_open_file_description **pin_owner, struct kernel_socket *socket,
+    uint32_t size, uint32_t flags)
+{
+    /* Register before the first faultable user copy. Even a failed first
+     * reservation owns the pin until the common retry or finish path. */
+    socket_write_start(request,pin_owner,socket);
+    return stream_reserve(request,size,flags,1);
+}
+
 void kernel_socket_stream_cancel(struct kernel_socket_write_request *request)
 {
     if (!request->reserved) return;

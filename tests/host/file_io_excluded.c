@@ -37,6 +37,7 @@ EXCLUDED(kernel_socket_reserve_read)
 EXCLUDED(kernel_socket_send_timeout)
 #endif
 EXCLUDED(kernel_socket_stream_begin)
+EXCLUDED(kernel_socket_stream_begin_reserve)
 EXCLUDED(kernel_socket_stream_commit)
 #ifndef TCP_IO_CASES
 EXCLUDED(kernel_socket_stream_commitv)

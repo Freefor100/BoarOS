@@ -2845,7 +2845,7 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
     const struct kernel_uaccess_iovec *iov,size_t iov_count,uint64_t count,
     uint32_t flags,int64_t *linux_result)
 {
-    struct kernel_socket_write_request request={0};
+    struct kernel_socket_write_request request;
     struct kernel_task_io_buffer buffer={0};
     struct kernel_uaccess_iov_cursor cursor={iov,iov_count,0,0};
     enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
@@ -2867,7 +2867,6 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
         uint64_t now=kernel_time_monotonic_ns();
         target=UINT64_MAX-now<timeout?UINT64_MAX:now+timeout;
     }
-    kernel_socket_stream_begin(&request,&description);
     do {
         int compact=stage_short || staged>consumed ||
             tcp_fragmented_prefix(cursor,count-total,TCP_USER_PINS_MAX);
@@ -2876,7 +2875,9 @@ static __attribute__((noinline)) enum kernel_files_status tcp_write_request(
             size_t limit=compact?BOAROS_PAGE_SIZE:TCP_USER_TRANSFER_MAX;
             chunk=count-total<limit?(size_t)(count-total):limit;
         }
-        int result=kernel_socket_stream_reserve(&request,(uint32_t)chunk,flags);
+        int result=description ?
+            kernel_socket_stream_begin_reserve(&request,&description,socket,(uint32_t)chunk,flags) :
+            kernel_socket_stream_reserve(&request,(uint32_t)chunk,flags);
         if (result>=0) {
             if (!count) { *linux_result=0;break; }
             if (!result || (size_t)result>chunk) { status=KERNEL_FILES_STATUS_STATE;break; }
@@ -3560,13 +3561,17 @@ static enum kernel_files_status writev_request(
         account_write(files, *linux_result);
         return KERNEL_FILES_STATUS_OK;
     }
-    KERNEL_SERVICE_SCOPE_IF(service, kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_REGULAR && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_SOCKET && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_PIPE && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_EVENTFD && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_TIMERFD && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_SIGNALFD && kernel_open_file_kind(description) != KERNEL_OPEN_FILE_KIND_MQUEUE);
+    const enum kernel_open_file_kind kind = description->kind;
+    KERNEL_SERVICE_SCOPE_IF(service, kind != KERNEL_OPEN_FILE_KIND_REGULAR &&
+        kind != KERNEL_OPEN_FILE_KIND_SOCKET && kind != KERNEL_OPEN_FILE_KIND_PIPE &&
+        kind != KERNEL_OPEN_FILE_KIND_EVENTFD && kind != KERNEL_OPEN_FILE_KIND_TIMERFD &&
+        kind != KERNEL_OPEN_FILE_KIND_SIGNALFD && kind != KERNEL_OPEN_FILE_KIND_MQUEUE);
     if(description->kind==KERNEL_OPEN_FILE_KIND_MQUEUE){
         *linux_result=kernel_open_file_writable(description)?-KERNEL_EINVAL:-KERNEL_EBADF;
         account_write(files,*linux_result);
         return kernel_files_release_io(files,&description,KERNEL_FILES_STATUS_OK);
     }
-    if (kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_EPOLL ||
+    if (kind == KERNEL_OPEN_FILE_KIND_EPOLL ||
         description->kind==KERNEL_OPEN_FILE_KIND_PIDFD ||
         description->kind==KERNEL_OPEN_FILE_KIND_TIMERFD || description->kind==KERNEL_OPEN_FILE_KIND_SIGNALFD) {
         *linux_result = positioned && description->kind!=KERNEL_OPEN_FILE_KIND_PIDFD
@@ -3576,9 +3581,9 @@ static enum kernel_files_status writev_request(
                                       KERNEL_FILES_STATUS_OK);
     }
     if (positioned && ((description->device && !description->device->positioned) ||
-        (kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_EVENTFD || kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_TIMERFD || kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_SIGNALFD) ||
-        kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_PIPE ||
-        kernel_open_file_kind(description) == KERNEL_OPEN_FILE_KIND_SOCKET ||
+        (kind == KERNEL_OPEN_FILE_KIND_EVENTFD || kind == KERNEL_OPEN_FILE_KIND_TIMERFD || kind == KERNEL_OPEN_FILE_KIND_SIGNALFD) ||
+        kind == KERNEL_OPEN_FILE_KIND_PIPE ||
+        kind == KERNEL_OPEN_FILE_KIND_SOCKET ||
         (description->kind == KERNEL_OPEN_FILE_KIND_GENERATED &&
          kernel_vfs_file_control_prefix(&description->file) &&
          !(kernel_vfs_file_control_prefix(&description->file) & KERNEL_VFS_CONTROL_PREFIX_POSITIONED)))) {
@@ -3599,6 +3604,11 @@ static enum kernel_files_status writev_request(
     if (status) goto out;
     if (*linux_result) goto out;
     if (!snapshot.total) { *linux_result=0;goto out; }
+    if (kind==KERNEL_OPEN_FILE_KIND_SOCKET && !flags) {
+        status=write_socket_pinned(files,mm,description,description->socket,snapshot.view,
+            snapshot.count,snapshot.total,0,linux_result,NULL);
+        goto out;
+    }
     if (!positioned && (description->kind==KERNEL_OPEN_FILE_KIND_REGULAR ||
         description->kind==KERNEL_OPEN_FILE_KIND_GENERATED))
         kernel_mutex_lock(&description->offset_lock,&offset_guard);

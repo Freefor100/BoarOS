@@ -98,6 +98,10 @@ struct kernel_file_mapping_state {
     uint64_t epoch;
     uint32_t borrows;
     uint32_t backend_reads;
+#if BOAROS_MAX_CPUS > 1
+    /* First page plus one of the current mapped fill, under cache_index_lock. */
+    uint64_t mapped_fill;
+#endif
 };
 
 #define FILE_MAPPING_CLOSED (UINT64_C(1) << 63)
