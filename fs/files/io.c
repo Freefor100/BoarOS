@@ -3544,7 +3544,10 @@ static enum kernel_files_status writev_request(
     uint32_t flags,int64_t *linux_result)
 {
     KERNEL_LOCK_SCOPE(offset_guard);
-    struct kernel_uaccess_iov_snapshot snapshot = {0};
+    struct kernel_uaccess_iov_snapshot snapshot;
+    /* The importer sets count, view and total, and overwrites every used
+     * vector. Only the cleanup owner is read on a pre-import failure. */
+    snapshot.allocation = NULL;
     struct kernel_open_file_description *description = 0;
     enum kernel_files_status status = KERNEL_FILES_STATUS_OK;
 

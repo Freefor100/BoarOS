@@ -2544,6 +2544,24 @@ static void tcp_shard_local_send(void)
     CHECK(!server->receive_credit && server->tcp->rcv_wnd==window+2 &&
           !owner->ready.head && !server->read_request && pin==(void *)server);
     while (owner->count) tcp_lookup_test_drain(owner);
+    /* Nagle is disabled and the sender has room. Reading b restores
+     * receive credit without forcing an extra standalone ACK. The next
+     * segment must publish a cumulative ACK for both bytes. */
+    CHECK((server->tcp->flags & TF_ACK_DELAY) && client->tcp->unacked);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(write_buffer(client,"c",1,0)==1);
+    CHECK(!(server->tcp->flags & TF_ACK_DELAY) && !client->tcp->unacked &&
+          client->tcp->lastack==client->tcp->snd_nxt);
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_NODELAY,0));
+    CHECK(write_buffer(client,"d",1,0)==1);
+    char reply[2];
+    CHECK(kernel_socket_reserve_read(server,NULL,&read,&pin,2,0,NULL)==2);
+    kernel_socket_copy_read(&read,0,reply,2);
+    CHECK(!memcmp(reply,"cd",2) && kernel_socket_finish_read(&read,0)==2);
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    CHECK(!server->receive_credit && !owner->ready.head);
+    while (owner->count) tcp_lookup_test_drain(owner);
+    CHECK(!client->tcp->unacked && !(server->tcp->flags & TF_ACK_DELAY));
     owner->waiting=1;
     for (unsigned i=0;i<TCP_RX_INLINE_BUDGET+1;i++) {
         struct tcp_pcb *pcb=server->tcp;
