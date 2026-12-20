@@ -144,20 +144,58 @@ FAIL LTP CASE example : 0
 
 ### 1.5 lmbench 测量内容与采样设置
 
-初赛用 glibc 和 musl 两种 C 库各运行一组 lmbench，测量常见内核操作的延迟和数据传输速率。两组都排在 Linux 测试项目（Linux Test Project，LTP）之前，共用同一虚拟机的评测预算。下表按发布脚本顺序列出 24 条测量命令。每行以 `./lmbench_all` 加上表中的子命令和参数执行。`-P 1` 指定一个采样工作进程，管道和上下文切换等测项仍会创建完成操作所需的子进程。 [初赛启动脚本](../../tests/oscomp/init.sh) · [发布脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/lmbench/lmbench_testcode.sh)
+初赛分别运行 glibc 和 musl 版本的 lmbench。每组用 24 条命令测量单次操作的延迟、每秒创建或删除的文件数以及数据传输速率。两组都排在 LTP 之前，共用同一台虚拟机的评测时间。
+
+#### 为什么保留 `/var/tmp` 所在的 ext4 文件系统
+
+[初赛测试脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/lmbench/lmbench_testcode.sh)在前三项完成后执行 `./busybox mkdir -p /var/tmp`。这条命令创建目录，文件实际存在哪里取决于系统的挂载方式。BoarOS 将测试盘 `/dev/vda` 上启用日志的第四代扩展文件系统（Fourth Extended Filesystem，ext4）挂载为可写根文件系统。[初赛启动脚本](../../tests/oscomp/init.sh#L20-L24)为共享内存目录 `/dev/shm` 挂载了临时文件系统（Temporary File System，tmpfs），而 `/var/tmp` 沿用根文件系统。
+
+[文件系统层次结构标准（Filesystem Hierarchy Standard，FHS）3.0 第 5.15 节](https://specifications.freedesktop.org/fhs/latest/varTmp.html)规定，应用可以把重启后仍需使用的临时文件或目录放在 `/var/tmp`，系统启动时必须保留这些内容。管理员仍可按本机策略定期清理。若在这里单独挂载 [tmpfs](https://docs.kernel.org/filesystems/tmpfs.html)，卸载时其中的文件就会消失。标准规定了目录的用途，BoarOS 选择用测试盘上的 ext4 实现这一用途。
+
+**同一条命令，内核实际要完成哪些工作？** 下表按发布脚本中的编号对照。两种文件系统都要解析路径、检查权限、管理打开的文件和处理并发访问。差异主要来自文件内容的存放方式，以及操作返回之前需要完成的工作。tmpfs和ext4文件系统差异会影响测试表现以及分数。
+
+| 测项 | BoarOS 初赛使用的 ext4 | 若将同一目录挂载为 tmpfs |
+| --- | --- | --- |
+| 第 4～6 项，查询属性、打开与关闭 | 按路径访问时要找到磁盘文件对应的目录项和索引节点。缓存命中后可以直接使用内存中的信息。`fstat` 还可以复用已打开的文件。 | 目录项和文件属性由内存中的对象维护。按路径查找与按描述符查询的区别仍然存在。 |
+| 第 15 项，写入并同步 | 写入可以在数据进入页缓存后返回。同步时，内核要完成尚未结束的数据写回，等待相关元数据的日志事务提交，并在需要时刷新设备缓存。 | 内核分配内存页并写入数据。同步时没有需要提交给磁盘的文件数据和文件系统日志。 |
+| 第 18 项，创建与删除小文件 | 创建时更新目录和索引节点分配位图，非空文件还涉及数据空间预留。删除时要处理链接计数和空间回收，相关元数据更新可合并进同一日志事务。 | 内核在内存中建立或移除文件名与文件对象的关联。最后一个文件名被删除，且所有打开的文件和映射都已释放后，内核归还内存页。 |
+| 第 16、17、20～23 项，映射与读取 | 文件页若仍在页缓存中，读者可以直接使用。缺少文件内容时，内核还要查询磁盘块位置并读取数据。 | 文件内容由内存页提供。应用首次访问映射时，内核仍可能需要处理缺页并建立页表项。 |
+
+以第 18 项为例，我们保留了 `/var/tmp` 的磁盘存储，把优化重点放在 ext4 如何回收小文件上。应用调用 `unlink(name)` 删除最后一个文件名后，其他进程仍可通过已打开的文件描述符或已有的内存映射访问文件内容。内核必须等这些使用者释放引用后才能回收文件。
+
+如果删除时文件已无人使用，而且当前日志事务容得下回收所需的元数据，内核就可以[在删除目录项的同时回收索引节点](../modules/vfs-ext4.md#删除刚写入的小文件)，省去一次单独的回收事务。数据库清理临时文件时也能用到这项优化。
+
+#### 为什么写入带宽没有单独计分，而文件创建和删除有八个得分项？
+
+ [glibc 判分脚本](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_lmbench-glibc.py#L168-L273)和 [musl 判分脚本](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_lmbench-musl.py#L168-L273)先从内置的基线输出中提取计分项，再从客机输出中查找同名结果。两个版本各提取出 36 项。下面用基线里的两行说明这个过程。
+
+```text
+File /var/tmp/XXX write bandwidth:5617 KB/sec
+4k      18      13265    126595
+```
+
+**第 15 项 `lmdd` 的带宽包含同步耗时。** `of=/var/tmp/XXX` 指定输出文件，`move=1m` 指定总共写入 1 MiB。`fsync=1` 让程序在全部写完后调用一次 `fsync(out)`，其中 `out` 是输出文件描述符。程序[等同步返回后才停止计时](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lmdd.c#L648-L682)，再按 `print=3` 的要求以千字节每秒输出带宽。
+
+判分器按空白分列，要求单位前一列是数值。第一行的冒号和数字之间没有空格，解析器读到的是 `bandwidth:5617`，因此这一行没有进入该版本的计分项列表。`lmdd` 写出的文件仍供后面的映射和读取测项使用。
+
+**第 18 项 `lat_fs /var/tmp` 分开计算创建和删除速度。** 第二行的 `4k` 表示每个文件大小为 4 KiB，`18` 是创建测量的迭代次数。判分器取后两列，分别作为每秒创建 13,265 个文件和每秒删除 126,595 个文件的基准值。0、1、4、10 KiB 四种文件大小各有两个指标，共八项。
+
+[`lat_fs` 的创建和删除循环](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/lmbench_src/src/lat_fs.c#L227-L271)都没有逐文件调用 `fsync`。因此，文件系统可以在计时结束后继续写回数据。比较这八项得分时，需要同时看文件放在哪种文件系统上，以及计时结束时还有多少工作留给后台处理。
 
 #### 基础操作延迟
 
-脚本在前三项完成后创建 `/var/tmp`，再用 `touch /var/tmp/lmbench` 准备第 4 至 6 项使用的文件。
+以下各表按发布脚本顺序列出 24 条命令。每行以 `./lmbench_all` 加上表中的子命令和参数执行。`-P 1` 指定一个采样工作进程，管道和上下文切换等测项仍会创建完成操作所需的子进程。采样窗口和轮数见本节末尾。
+
+脚本用 `./busybox touch /var/tmp/lmbench` 准备第 4 至 6 项共用的文件。
 
 | 顺序 | 子命令及参数 | 执行内容与测量目的 |
 | ---: | --- | --- |
 | 1 | `lat_syscall -P 1 null` | 反复调用 `getppid()` 取得父进程的进程标识符，测一次简单系统调用的延迟。 |
 | 2 | `lat_syscall -P 1 read` | 每次从已打开的 `/dev/zero` 读取一个字节，测单字节设备读取的延迟。 |
 | 3 | `lat_syscall -P 1 write` | 每次向已打开的 `/dev/null` 写入一个字节，测单字节设备写入的延迟。 |
-| 4 | `lat_syscall -P 1 stat /var/tmp/lmbench` | 每次按路径调用 `stat()`，测路径查找和文件属性查询的合计延迟。 |
-| 5 | `lat_syscall -P 1 fstat /var/tmp/lmbench` | 先打开文件，再反复对同一文件描述符调用 `fstat()`，测按描述符查询属性的延迟。 |
-| 6 | `lat_syscall -P 1 open /var/tmp/lmbench` | 每次以只读方式打开文件，随后关闭描述符，测一次打开和关闭的合计延迟。 |
+| 4 | `lat_syscall -P 1 stat /var/tmp/lmbench` | 反复调用 `stat("/var/tmp/lmbench", &sbuf)`，每次从路径找到文件并把属性写入 `sbuf`。 |
+| 5 | `lat_syscall -P 1 fstat /var/tmp/lmbench` | 先打开同一个文件取得描述符 `fd`，计时期间反复调用 `fstat(fd, &sbuf)`，省去每次解析路径的工作。 |
+| 6 | `lat_syscall -P 1 open /var/tmp/lmbench` | 每轮用 `fd = open("/var/tmp/lmbench", O_RDONLY)` 只读打开文件，再调用 `close(fd)`。计时包含打开和关闭。 |
 | 7 | `lat_select -n 100 -P 1 file` | 用 `dup()` 得到指向同一临时文件的 100 个描述符，并放入待检查的写就绪集合。以零超时调用 `select()`，检查集合中编号小于 100 的描述符是否可写，测一次就绪检查的延迟。 |
 | 8 | `lat_sig -P 1 install` | 反复用 `sigaction()` 安装 `SIGUSR1` 的信号处理函数，测一次安装的延迟。 |
 | 9 | `lat_sig -P 1 catch` | 先测 `kill(pid, 0)`，其中 `pid` 是当前进程号，参数 0 表示只做目标和权限检查。再测 `kill(pid, SIGUSR1)`，由当前进程执行空的信号处理函数。按每次操作的耗时相减，估算信号交付与处理的额外延迟。 |
@@ -172,14 +210,14 @@ FAIL LTP CASE example : 0
 | 顺序 | 子命令及参数 | 执行内容与测量目的 |
 | ---: | --- | --- |
 | 15 | `lmdd label="File /var/tmp/XXX write bandwidth:" of=/var/tmp/XXX move=1m fsync=1 print=3` | 写入 1 MiB 到 `/var/tmp/XXX`，再调用一次 `fsync()`。统计包含同步的写入速率，以千字节每秒输出。同一文件供后续映射和读取测项使用。 |
-| 16 | `lat_pagefault -P 1 /var/tmp/XXX` | 按随机顺序访问映射中的各页，每次遍历后撤销并重新建立映射。扣除单独测得的重建映射开销，再按访问页数折算缺页处理延迟。 |
-| 17 | `lat_mmap -P 1 512k /var/tmp/XXX` | 反复建立 512 KiB 共享映射，写入映射开头的一小段，再撤销映射，测这一组操作的延迟。 |
+| 16 | `lat_pagefault -P 1 /var/tmp/XXX` | 先单独测撤销、重建只读共享映射及请求映射失效的耗时，再加上按随机顺序从每页读取一个字节的操作。两次耗时之差除以访问页数，得到每页首次访问的平均额外耗时。 |
+| 17 | `lat_mmap -P 1 512k /var/tmp/XXX` | 每轮建立 512 KiB 可读写共享映射，在偏移 0、16、32、48 KiB 处各写一个字节，再撤销映射。测量包含建立映射、首次写入和撤销映射的开销。 |
 
 #### 文件创建与删除
 
 | 顺序 | 子命令及参数 | 执行内容与测量目的 |
 | ---: | --- | --- |
-| 18 | `lat_fs /var/tmp` | 在 `/var/tmp` 分别测 0、1、4、10 KiB 文件。每种大小分开测创建和删除，共八场，输出每秒可完成的创建次数与删除次数。 |
+| 18 | `lat_fs /var/tmp` | 创建时，每轮调用 `fd = creat(name, 0666)`，非空文件再调用 `write(fd, buf, size)` 写入指定字节数，最后调用 `close(fd)`。删除测试先准备好文件，计时期间逐个调用 `unlink(name)` 移除文件名。 |
 
 #### 数据传输带宽
 
