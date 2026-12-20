@@ -1519,6 +1519,7 @@ void scheduler_arm_timer(uint64_t deadline)
     /* Keep an already-armed earlier hardware event while a task is running
      * instead of disarming and rearming the comparator across short waits.
      * Idle CPUs still disarm so they do not wake early. */
+    if (armed==deadline) return;
     if (armed && cpu->current != cpu->idle &&
         (!deadline || (int64_t)(deadline - armed) >= 0))
         return;
@@ -1667,6 +1668,17 @@ static __attribute__((noinline)) int try_pull_ordinary(struct kernel_cpu *cpu,
             } else node=kernel_sched_fair_pick_cpu(&source->runqueue,cpu->logical_id);
             if (node) {
                 next=node->owner;
+                /* A blocking thread can hand off directly to an untimed
+                 * peer in the same address space. Otherwise leave a sole
+                 * wakeup with its idle owner, already entering the scheduler.
+                 * New tasks and surplus work can still be pulled. */
+                bool handoff=blocked && !current->wait.deadline && !next->wait.deadline &&
+                    current->mm.record && current->mm.record==next->mm.record;
+                if (!handoff && source->current==source->idle && source->runqueue.count==1 &&
+                    kernel_wait_record_phase(&next->wait)==KERNEL_WAIT_NOTIFIED &&
+                    kernel_cpu_online(source) && !remote_rt_ready(source) &&
+                    local_queue_eligible(source,source->idle,0) &&
+                    scheduler_local_task(next,source) && !kernel_cgroup_cpu_active()) continue;
                 if (!scheduler_local_task(next,cpu) ||
                     (kernel_cgroup_cpu_active() && kernel_cgroup_cpu_throttled(next,kernel_time_raw_ns())))return -1;
             }
@@ -1779,7 +1791,7 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     uint64_t now=kernel_time_raw_ns(),refill=0;
     bool grouped=kernel_cgroup_cpu_active();
     int parked=blocked && current->state==KERNEL_THREAD_STATE_BLOCKED;
-    bool handing_off=parked && head && !grouped;
+    bool handing_off=parked && !grouped;
     struct kernel_task *normal=head?head->owner:0;
     if (!blocked && !rotate && !voluntary && !cpu->rotate_other && !grouped &&
         cpu->runqueue.count==1 && ready_wait_fair(normal) && ready_wait_fair(current) &&
@@ -1856,9 +1868,13 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
 int scheduler_select_queued_after_park_locked(struct kernel_cpu *cpu,
     struct kernel_task **selected,uint64_t *deadline)
 {
-    /* A nonempty local queue takes precedence over pulling ordinary work.
-     * Keep the existing eligibility checks, including migratable RT work. */
-    if (!cpu->runqueue.count) return 0;
+    /* Reuse the commit lock for an idle handoff as well. Only a peer
+     * with movable work needs the ordered pair of runqueue locks. */
+    if (!cpu->runqueue.count) {
+        for (struct kernel_cpu *other=__atomic_load_n(&scheduler.cpus,__ATOMIC_ACQUIRE);
+             other;other=other->scheduler_next)
+            if (other!=cpu && __atomic_load_n(&other->pullable_ready,__ATOMIC_RELAXED)) return 0;
+    }
     return select_local_locked(cpu,cpu->current,1,0,0,0,selected,deadline);
 }
 

@@ -292,7 +292,7 @@ static void socket_shard_loopback_case(void)
     assert(tcp_owner_take_input(owner,&queued,1) && queued.packet==&shard_loop_clone && queued.interface==&loop);
     shard_revoke_loop=1;
     assert(tcp_local_output(&tx,&packet,&loop,&tx.local_ip,&tx.remote_ip,&result) && result==ERR_RTE);
-    assert(!owner->output_reserved && shard_clone_freed==1 && !tcp_owner_take_input(owner,&queued,1));
+    assert(!owner->local_prefix && shard_clone_freed==1 && !tcp_owner_take_input(owner,&queued,1));
     shard_revoke_loop=0;
     fast_loopback_state|=LOOPBACK_AVAILABLE;
     shard_forbid_route=0;
@@ -303,7 +303,7 @@ static void socket_shard_loopback_case(void)
     assert(!tcp_routes[bucket] && !owner->input_buckets[bucket] && !tcp_owner_active[1]);
     fast_loopback=0;fast_loopback_state=0;shard_loop_source=0;
     kernel_socket_protocol_leave(&scope);
-    puts("PASS TCP paired loopback: independent ingress, reservation rollback after interface revoke, peer retirement");
+    puts("PASS TCP paired loopback: independent ingress, shared view released after interface revoke, peer retirement");
 }
 
 static int protocol_preempt,protocol_try_failure;
@@ -482,7 +482,7 @@ enum kernel_scheduler_status scheduler_switch_claimed(struct kernel_task *old,st
         assert(active==&cpus[1] && next==(queued_peer?&tasks[1]:active->idle) && old==local_park_token->task);
         assert(old->state==KERNEL_THREAD_STATE_BLOCKED && old->wait.on_cpu &&
             !old->ready_node.queued);
-        if (queued_peer) assert(local_park_run_locks==1);
+        assert(local_park_run_locks==1);
         local_park_switched++;
         if (local_park_case==3 || local_park_case==5 || queued_peer) {
             local_park_wake();
@@ -723,6 +723,12 @@ static void ordinary_local_park(void)
             if (local_park_case==6) tasks[0].signal_pending=UINT64_C(1)<<9;
             assert(scheduler_select_next_locked(active,active->idle,1)==&tasks[0]);
             kernel_wait_switch_finish_locked(&idles[1]);active->switch_previous=0;
+            /* Force the ordered pull path. The notification races the
+             * handoff between the local commit and the two-queue claim. */
+            if (local_park_case==2) {
+                setup_task(1,3,0);
+                assert_ready_owner(&tasks[1],&cpus[0]);
+            }
             if (local_park_case==7) setup_task(1,2,0);
         }
         struct kernel_wait_queue queue;
@@ -951,6 +957,45 @@ static void ordinary_wake_after_affinity_change(void)
 
 static void ordinary_pull(void)
 {
+    for (unsigned id=0;id<2;id++) {
+        reset_two_queues();active=&cpus[id];
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            setup_task(0,3,0);
+            kernel_wait_record_store(&tasks[0].wait,7,KERNEL_WAIT_NOTIFIED,KERNEL_WAIT_WOKEN);
+        }
+        active=&cpus[1-id];
+        struct kernel_task *next;
+        uint64_t deadline;
+        assert(scheduler_select_local(0,0,0,&next,&deadline) && !next);
+        assert_ready_owner(&tasks[0],&cpus[id]);
+        /* With a pinned peer joining the queue, the extra work can move. */
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            setup_task(1,1U<<id,0);
+        }
+        assert(scheduler_select_local(0,0,0,&next,&deadline) && next==&tasks[0]);
+        assert_ready_owner(&tasks[1],&cpus[id]);
+    }
+    for (unsigned timed=0;timed<3;timed++) {
+        reset_two_queues();active=&cpus[0];
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            setup_task(0,3,0);
+            tasks[0].wait.deadline=timed==1?42:0;
+            kernel_wait_record_store(&tasks[0].wait,8,KERNEL_WAIT_NOTIFIED,KERNEL_WAIT_WOKEN);
+        }
+        active=&cpus[1];
+        tasks[1]=(struct kernel_task){.accounted=1,.cpu_mask=2,.cpu=active,
+            .state=KERNEL_THREAD_STATE_BLOCKED,.wait.on_cpu=1,.wait.deadline=timed==2?42:0};
+        tasks[0].mm.record=tasks[1].mm.record=(void *)&tasks[1];
+        active->current=&tasks[1];idles[1].wait.on_cpu=0;
+        struct kernel_task *next;
+        uint64_t deadline;
+        assert(scheduler_select_local(1,0,0,&next,&deadline));
+        assert(next==(timed?active->idle:&tasks[0]));
+        if (timed) assert_ready_owner(&tasks[0],&cpus[0]);
+    }
     for (unsigned history=0;history<2;history++) {
         reset_two_queues();active=&cpus[0];
         { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
