@@ -355,10 +355,12 @@ static inline void notify_committed(const struct kernel_wait_token *token,
 {
     record->ready_flags |= ready_flags;
     kernel_wait_backend_notify(token->task,reason);
-    if (record->on_cpu) record->ready_pending=1;
-    else kernel_wait_backend_ready(token->task);
+    /* A ready task may run as soon as the destination run lock drops.
+     * Complete this generation before handing the task to another CPU. */
     COST_ADD(WAIT_NOTIFICATIONS,1);
     kernel_wait_record_transition(record,token->generation,KERNEL_WAIT_NOTIFIED,reason);
+    if (record->on_cpu) record->ready_pending=1;
+    else kernel_wait_backend_ready(token->task);
 }
 
 static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
@@ -579,6 +581,28 @@ enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_toke
     /* A successful park returns to this owner with a stable NOTIFIED result.
      * Finish under the same interrupt scope and keep the token until borrows drain. */
     if (!status) finish_owner(token,record);
+    return status;
+}
+enum kernel_scheduler_status kernel_wait_sleep_clock(uint64_t ns, uint64_t slack,
+    enum kernel_wait_wake_reason *reason,
+    enum kernel_time_status (*convert)(uint64_t, uint64_t *))
+{
+    KERNEL_IRQ_SCOPE(irq);
+    kernel_assert_can_block_local();
+    if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
+    struct kernel_wait_token token;
+    /* The task immediately commits the sleep. Publish the timed mode here,
+     * and convert nanoseconds only once under the clock-adjustment domain. */
+    enum kernel_scheduler_status status = prepare_owner(NULL,NULL,1,1,0,&token);
+    if (status) return status;
+    struct kernel_wait_record *record = kernel_wait_record_of(token.task);
+    if (slack > (uint64_t)INT64_MAX - ns) slack = (uint64_t)INT64_MAX - ns;
+    record->sleep_earliest_ns = slack ? ns : 0;
+    record->clock_deadline = ns + slack;
+    record->convert_deadline = convert;
+    status = park_owner(&token,record,reason);
+    record->sleep_earliest_ns = 0;
+    if (!status) finish_owner(&token,record);
     return status;
 }
 void kernel_wait_switch_finish_locked(struct kernel_task *task)

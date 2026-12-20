@@ -31,18 +31,24 @@ void futex_test_notifications_init(void);
 struct kernel_cpu *futex_test_notification_target(unsigned);
 static unsigned notification_probe, notification_sends, notification_seen;
 static unsigned private_pin_probe, private_pin_returns;
-long futex_test_send_ipi(uint64_t hart)
+long futex_test_send_ipi(uint64_t mask, uint64_t base)
 {
-    assert(notification_probe && hart > 0 && hart < 4);
+    assert(notification_probe && mask && !(base & 63U));
     struct kernel_cpu *cpu = kernel_cpu_current();
     for (struct kernel_lock_guard *guard = kernel_io_context_current()->locks;
          guard; guard = guard->previous)
         assert(guard->lock->rank != 26);
     assert(!cpu->raw_locks && !cpu->notification_batch && !sync_test_irq);
-    assert((__atomic_load_n(&futex_test_notification_target((unsigned)hart)->events,
-        __ATOMIC_ACQUIRE) & 3U) == 3U);
     notification_sends++;
-    notification_seen |= 1U << hart;
+    for (unsigned i = 1; i < 4; i++) {
+        struct kernel_cpu *target = futex_test_notification_target(i);
+        uint64_t slot = target->hardware_id - base;
+        if (slot >= 64 || !(mask & (UINT64_C(1) << slot))) continue;
+        assert((__atomic_load_n(&target->events,__ATOMIC_ACQUIRE) & 3U) == 3U);
+        notification_seen |= 1U << i;
+        mask &= ~(UINT64_C(1) << slot);
+    }
+    assert(!mask);
     return 0;
 }
 void __real_kernel_raw_lock_acquire(struct kernel_raw_lock *, struct kernel_raw_guard *);
@@ -281,6 +287,8 @@ static void notification_batch(void)
         sync_test_irq = enabled;
         kernel_mutex_lock(&first, &guards[0]); kernel_mutex_lock(&second, &guards[1]);
         struct kernel_cpu_notification_batch batch;
+        futex_test_notification_target(1)->hardware_id = 125;
+        futex_test_notification_target(2)->hardware_id = enabled ? 128 : 127;
         notification_probe = 1; notification_sends = notification_seen = 0;
         kernel_preempt_disable();
         unsigned previous_depth = cpu->preempt_depth;
@@ -300,7 +308,7 @@ static void notification_batch(void)
         kernel_lock_release(&guards[1]); kernel_lock_release(&guards[0]);
         assert(!notification_sends);
         kernel_cpu_notification_batch_end(&batch);
-        assert(notification_sends == 2 && notification_seen == 6 && !cpu->outbound &&
+        assert(notification_sends == 1 + enabled && notification_seen == 6 && !cpu->outbound &&
             !cpu->notification_batch && !batch.cpu && cpu->preempt_depth == previous_depth &&
             sync_test_irq == enabled);
         kernel_preempt_enable();

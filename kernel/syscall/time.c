@@ -329,18 +329,12 @@ static int alarm_permission(void)
         0 : -KERNEL_EPERM;
 }
 
-static enum kernel_scheduler_status sleep_clock(enum kernel_time_domain domain, uint64_t ns,
+static enum kernel_scheduler_status sleep_clock(enum kernel_time_domain domain, uint64_t ns, uint64_t slack,
                                                 enum kernel_wait_wake_reason *reason)
 {
-    struct kernel_wait_token token;
-    enum kernel_scheduler_status status;
-    if (domain == KERNEL_TIME_TAI)
-        status = kernel_wait_prepare_clock(0, ns, 1, &token, kernel_time_deadline_from_tai);
-    else if (domain == KERNEL_TIME_REALTIME)
-        status = kernel_wait_prepare_realtime(0, ns, 1, &token);
-    else status = kernel_wait_prepare_monotonic(0, ns, 1, &token);
-    if (status) return status;
-    return kernel_wait_park_and_finish(&token, reason);
+    return kernel_wait_sleep_clock(ns, slack, reason, domain == KERNEL_TIME_TAI ?
+        kernel_time_deadline_from_tai : domain == KERNEL_TIME_REALTIME ?
+        kernel_time_deadline_from_realtime : kernel_time_deadline_from_monotonic);
 }
 
 struct linux_tms {
@@ -427,14 +421,14 @@ static enum kernel_syscall_status syscall_cpu_sleep(struct kernel_task *caller,
 }
 
 static enum kernel_syscall_status syscall_wait_clock(struct kernel_task *caller,
-    int32_t clock, enum kernel_time_domain domain, int absolute, uint64_t deadline,
+    int32_t clock, enum kernel_time_domain domain, int absolute, uint64_t deadline, uint64_t now,
     uint64_t remaining_address,
     struct kernel_syscall_result *decoded)
 {
     enum kernel_wait_wake_reason reason;
-    uint64_t effective = kernel_clock_is_alarm(clock) ? deadline :
-        kernel_time_slack_deadline(domain, deadline, kernel_task_timerslack_get(caller));
-    if (sleep_clock(domain, effective, &reason) != KERNEL_SCHEDULER_STATUS_OK)
+    uint64_t slack = kernel_clock_is_alarm(clock) || deadline <= now ? 0 :
+        kernel_task_timerslack_get(caller);
+    if (sleep_clock(domain, deadline, slack, &reason) != KERNEL_SCHEDULER_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
@@ -495,13 +489,14 @@ enum kernel_syscall_status syscall_handle_restart_syscall(
         return status;
     }
     enum kernel_time_domain domain = kernel_time_timer_domain(clock_id, 1);
-    if (kernel_time_domain_now(domain) >= deadline) {
+    uint64_t now = kernel_time_domain_now(domain);
+    if (now >= deadline) {
         kernel_signal_clear_syscall_restart(caller);
         decoded->value = 0;
         return KERNEL_SYSCALL_STATUS_OK;
     }
     enum kernel_syscall_status status = syscall_wait_clock(
-        caller, clock_id, domain, 0, deadline, remaining_address, decoded);
+        caller, clock_id, domain, 0, deadline, now, remaining_address, decoded);
     if (status != KERNEL_SYSCALL_STATUS_OK || decoded->value != -KERNEL_ERESTARTSYS)
         kernel_signal_clear_syscall_restart(caller);
     return status;
@@ -599,12 +594,12 @@ enum kernel_syscall_status syscall_handle_sleep_for(
      * domain through timer arming and through a restart after a stop. */
     if (!absolute && clock_id == LINUX_CLOCK_REALTIME) clock_id = LINUX_CLOCK_MONOTONIC;
     enum kernel_time_domain domain = kernel_time_timer_domain(clock_id, 1);
+    uint64_t now = kernel_time_domain_now(domain);
     if (!absolute) {
-        uint64_t now = kernel_time_domain_now(domain);
         deadline = now >= (uint64_t)INT64_MAX || deadline > (uint64_t)INT64_MAX - now ?
             INT64_MAX : deadline + now;
     }
-    return syscall_wait_clock(caller, clock_id, domain, absolute, deadline, remaining_address, decoded);
+    return syscall_wait_clock(caller, clock_id, domain, absolute, deadline, now, remaining_address, decoded);
 }
 
 enum kernel_syscall_status syscall_handle_getrusage(struct kernel_task *caller,

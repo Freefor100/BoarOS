@@ -11,8 +11,8 @@ Path('build/host/futex/notifications.c').write_text('''#include <kernel/cpu.h>
 #include <stdlib.h>
 static struct kernel_cpu remote[4], *cpus[4];
 static unsigned cpu_count=4;
-extern long futex_test_send_ipi(uint64_t);
-static long sbi_send_ipi(uint64_t hart) { return futex_test_send_ipi(hart); }
+extern long futex_test_send_ipi(uint64_t,uint64_t);
+static long sbi_send_ipi(uint64_t mask,uint64_t base) { return futex_test_send_ipi(mask,base); }
 static void fail_hart(const char *stage,long error,uint64_t hart)
 { (void)stage;(void)error;(void)hart;abort(); }
 void futex_test_notifications_init(void)

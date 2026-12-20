@@ -399,7 +399,19 @@ void scheduler_expire_waiters(unsigned cpu, uint64_t now)
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
             for (unsigned n = 0; n < 16; n++) {
                 struct kernel_task *task = first_waiter(cpu);
-                if (!task || (int64_t)(now - task->wait.deadline) < 0) { done = 1; break; }
+                if (!task) { done = 1; break; }
+                /* At an existing timer interrupt also expire eligible sleeps
+                 * at the head. Compare in the original clock domain so clock
+                 * adjustments cannot move a wake before its requested time. */
+                if ((int64_t)(now - task->wait.deadline) < 0) {
+                    uint64_t unused;
+                    if (!task->wait.sleep_earliest_ns ||
+                        task->wait.convert_deadline(task->wait.sleep_earliest_ns, &unused)
+                            != KERNEL_TIME_STATUS_DEADLINE_PASSED) {
+                        done = 1;
+                        break;
+                    }
+                }
                 struct kernel_wait_token token = {task, kernel_wait_record_generation(&task->wait)};
                 COST_ADD(DEADLINE_VISITS, 1);
                 if (!kernel_wait_notify_locked(&token, KERNEL_WAIT_TIMEOUT)) __builtin_trap();
