@@ -402,18 +402,29 @@ static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
     kernel_wait_record_transition(record,token->generation,KERNEL_WAIT_NOTIFIED,reason);
     return 1;
 }
+#if BOAROS_USER_SMP
+static int notify_blocked_locked(const struct kernel_wait_token *token,uint32_t reason)
+{
+    struct kernel_raw_guard run __attribute__((cleanup(kernel_raw_scope_release)))={0};
+    int local=kernel_wait_backend_lock_local(token,&run,1);
+    if (local>=0) {
+        /* The run lock fixes the generation and blocked state just checked
+         * by the backend. The scheduler domain owns any deadline entry. */
+        if (local) notify_committed(token,kernel_wait_record_of(token->task),reason,0);
+        return local;
+    }
+    KERNEL_RUN_SET(runs);
+    return notify_locked(token,reason,1,0);
+}
+#endif
 int kernel_wait_notify_locked(const struct kernel_wait_token *token,uint32_t reason)
 {
 #if BOAROS_USER_SMP
-    /* The scheduler domain alone no longer excludes a local commit. */
     int notified=notify_locked(token,reason,0,0);
-    if (notified>=0) return notified;
-    struct kernel_raw_guard run __attribute__((cleanup(kernel_raw_scope_release)))={0};
-    int local=kernel_wait_backend_lock_local(token,&run,1);
-    if (local>=0) return local ? notify_locked(token,reason,1,0) : 0;
-    KERNEL_RUN_SET(runs);
-#endif
+    return notified>=0 ? notified : notify_blocked_locked(token,reason);
+#else
     return notify_locked(token,reason,1,0);
+#endif
 }
 static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
 {
@@ -445,7 +456,7 @@ static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
         if (!result) return 0;
     }
     kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
-    return kernel_wait_notify_locked(token,reason);
+    return notify_blocked_locked(token,reason);
 #endif
 #endif
 #if !BOAROS_USER_SMP

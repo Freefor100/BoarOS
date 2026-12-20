@@ -2322,9 +2322,12 @@ static void tcp_physical_submit_contract(void)
     header->ackno = lwip_htonl(pcb->snd_nxt);
     header->chksum = 0;
     header->chksum = ip_chksum_pseudo(ack,IP_PROTO_TCP,ack->tot_len,&pcb->remote_ip,&pcb->local_ip);
+    uint32_t writable=tcp_admission_capacity_locked(socket);
+    CHECK(writable>0);
     tcp_lookup_test_dispatch(ack,&network.interface,pcb);
     CHECK(!owner->count && pcb->boaros_segs_in == received + 1 && !pcb->unacked);
-    CHECK(notifications == 1 && kernel_wait_node_remove_sync(&observer) == KERNEL_SCHEDULER_STATUS_OK);
+    CHECK(tcp_admission_capacity_locked(socket)==writable+2);
+    CHECK(!notifications && kernel_wait_node_remove_sync(&observer) == KERNEL_SCHEDULER_STATUS_OK);
     CHECK(!read_notifications && kernel_wait_node_remove_sync(&reader) == KERNEL_SCHEDULER_STATUS_OK);
     owner->waiting = 1;
     ack = tcp_lookup_test_packet(pcb, &network.interface);
@@ -2396,6 +2399,10 @@ static void tcp_physical_submit_contract(void)
     char payload[TCP_MSS];
     unsigned mss = tcp_mss(pcb);
     CHECK(mss > 1 && mss <= sizeof(payload));
+    /* Exhaust the socket budget so the cumulative ACK below really does
+     * restore writability, unlike the two-byte credit return above. */
+    socket->tx_limit=2*mss+1;
+    { SOCKET_ENDPOINT(state,socket); tcp_publish_capacity_locked(socket); }
     memset(payload, 'c', sizeof(payload));
     kernel_socket_stream_begin(&request, &open);
     CHECK(kernel_socket_stream_reserve(&request, mss - 1, 0) == (int)mss - 1);
@@ -2416,6 +2423,7 @@ static void tcp_physical_submit_contract(void)
     CHECK(open == (void *)socket && parallel_dma_count == 3 && !pcb->unsent);
     CHECK(pbuf_get_at(parallel_dma[1], parallel_dma[1]->tot_len - 1) == 'c');
     CHECK(pbuf_get_at(parallel_dma[2], parallel_dma[2]->tot_len - 1) == 'e');
+    CHECK(!tcp_admission_capacity_locked(socket));
     kernel_socket_protocol_leave(&scope);
     parallel_tx_probe = dma_eligible = 0;
 
@@ -2504,13 +2512,18 @@ static void tcp_shard_local_send(void)
     kernel_socket_network_hooks(&model_work_queue,NULL,NULL,NULL);
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
-    CHECK(tcp_promote(server,&scope) && tcp_promote(client,&scope));
+    owner->waiting=1;
+    CHECK(tcp_promote(server,&scope) && !owner->waiting && owner->context.timer_armed);
+    owner->waiting=1;
+    CHECK(tcp_promote(client,&scope) && owner->waiting);
     kernel_socket_protocol_leave(&scope);
     CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_NODELAY,1));
 
     owner->waiting=1;
+    unsigned head=owner->head;
     CHECK(write_buffer(client,"a",1,0)==1);
     CHECK(server->rx_bytes==1 && !owner->count && owner->waiting);
+    CHECK(owner->head==head && !owner->local_prefix);
     CHECK(pbuf_get_at(server->packets_head->payload,0)=='a');
     CHECK(!owner->defer_local_wake && !owner->local_input_queued);
 

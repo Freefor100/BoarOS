@@ -781,9 +781,9 @@ struct socket_tcp_owner {
     struct pbuf *input_train[TCP_RX_BATCH];
     struct socket_tcp_input_wake *input_wake;
     unsigned index, head, count, depth, nic_blocked, timewait_count;
-    uint8_t timer_running, stopping, output_reserved, waiting;
-    /* The short-write caller owns both fields until it drains or notifies. */
-    uint8_t defer_local_wake, local_input_queued;
+    uint8_t timer_running, stopping, waiting;
+    /* While holding the protocol mutex, the sender can claim a FIFO prefix. */
+    uint8_t defer_local_wake, local_input_queued, local_prefix;
 };
 static struct socket_tcp_owner tcp_owners[BOAROS_MAX_CPUS-1];
 static unsigned tcp_owner_count;
@@ -2611,14 +2611,21 @@ static int tcp_queue_input_locked(struct socket_tcp_owner *owner,struct pbuf *p,
                                   struct kernel_wait_cursor *wake)
 {
     unsigned count=owner->count;
-    if (tcp_owner_stopping(owner) || count+owner->output_reserved>=TCP_RX_RING) return 0;
-    unsigned slot=(owner->head+count)%TCP_RX_RING;
-    owner->ring[slot]=(struct socket_tcp_input){.packet=p,.interface=input,.src=*src,.dst=*dst,
-                                               .route_bucket=bucket};
+    if (tcp_owner_stopping(owner) || count>=TCP_RX_RING) return 0;
+    /* Only the inline consumer may append to its own prefix. An older
+     * ring entry, or a full prefix, forces subsequent input into the ring. */
+    int direct=!wake && !count && owner->defer_local_wake && !owner->local_input_queued &&
+        owner->local_prefix<TCP_RX_INLINE_BUDGET;
+    struct socket_tcp_input *entry=direct?&owner->input_batch[owner->local_prefix]:
+        &owner->ring[(owner->head+count)%TCP_RX_RING];
+    *entry=(struct socket_tcp_input){.packet=p,.interface=input,.src=*src,.dst=*dst,
+                                     .route_bucket=bucket};
 #if BOAROS_COST_DIAGNOSTICS
-    owner->ring[slot].queued_ticks=kernel_cost_clock();
+    entry->queued_ticks=kernel_cost_clock();
     COST_ADD(TCP_INPUT_QUEUE_DEPTH,count+1);
 #endif
+    if (direct) { owner->local_prefix++; return 1; }
+    if (!wake && owner->defer_local_wake) owner->local_input_queued=1;
     __atomic_store_n(&owner->count,count+1,__ATOMIC_RELAXED);
     if (wake && !count && tcp_owner_take_waiting(owner))
         (void)kernel_wait_cursor_prepare(&owner->work,wake);
@@ -2745,7 +2752,7 @@ static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct soc
     if (tcp_owner_lock(&scope, owner, 1)) {
         {
             KERNEL_RAW_SCOPE(ingress, &owner->ingress);
-            ordered = !owner->count && !owner->output_reserved && !tcp_owner_stopping(owner);
+            ordered = !owner->count && !tcp_owner_stopping(owner);
         }
         if (ordered) {
             struct socket_tcp_input_wake pending;
@@ -2852,52 +2859,38 @@ static int tcp_local_output(const struct tcp_pcb *pcb,struct pbuf *p,struct neti
     const int transfer = p->boaros_loopback_transfer == BOAROS_LOOPBACK_SHARD_TRANSFER;
     struct kernel_wait_cursor wake={0};
     struct kernel_wait_cursor *notify=owner->defer_local_wake?NULL:&wake;
-    uint64_t state;
+    /* The protocol mutex keeps both peers stable during preparation.
+     * Only publication competes with other ingress producers. */
+    uint64_t state=__atomic_load_n(&fast_loopback_state,__ATOMIC_ACQUIRE);
+    if ((state&(LOOPBACK_AVAILABLE|LOOPBACK_LEGACY))!=LOOPBACK_AVAILABLE) return 0;
+    struct pbuf *input=p;
+    if (!transfer) {
+        u16_t header=TCPH_HDRLEN_BYTES(tcp);
+        if (header<TCP_HLEN || header>p->len) __builtin_trap();
+        input=pbuf_clone_shared(PBUF_RAW,p,header);
+        if (!input) { *result=ERR_MEM; return 1; }
+    }
+    int queued=0, error=ERR_OK;
     {
         KERNEL_RAW_SCOPE(ingress,&owner->ingress);
-        state=__atomic_load_n(&fast_loopback_state,__ATOMIC_ACQUIRE);
-        if ((state&(LOOPBACK_AVAILABLE|LOOPBACK_LEGACY))!=LOOPBACK_AVAILABLE ||
-            tcp_owner_stopping(owner) || network_is_stopping() ||
-            owner->count==TCP_RX_RING) return 0;
-        if (owner->output_reserved) __builtin_trap();
-        if (transfer) {
-            /* The shared owner keeps the receiver from freeing this control
-             * packet before the sender observes the ownership transfer. */
-            p->if_idx=netif_get_index(netif);
-            if (!tcp_queue_input_locked(owner,p,netif,src,dst,peer->boaros_route_bucket,notify))
-                __builtin_trap();
-            p->boaros_loopback_transfer=BOAROS_LOOPBACK_QUEUED;
-        } else owner->output_reserved=1;
-    }
-    if (transfer) {
-        if (!notify) owner->local_input_queued=1;
-        if (wake.queue) kernel_wait_cursor_wake(&wake,1);
-        *result=ERR_OK;
-        return 1;
-    }
-    /* The peer shares this owner, so newer legacy output cannot pass the
-     * reservation. RX has its own header and borrows only the TX payload. */
-    u16_t header=TCPH_HDRLEN_BYTES((const struct tcp_hdr *)p->payload);
-    if (header<TCP_HLEN || header>p->len) __builtin_trap();
-    struct pbuf *input=pbuf_clone_shared(PBUF_RAW,p,header);
-    err_t error=input?ERR_OK:ERR_MEM;
-    if (input) input->if_idx=netif_get_index(netif);
-    {
-        KERNEL_RAW_SCOPE(ingress,&owner->ingress);
-        if (!owner->output_reserved) __builtin_trap();
-        owner->output_reserved=0;
-        if (error==ERR_OK) {
-            uint64_t current=__atomic_load_n(&fast_loopback_state,__ATOMIC_ACQUIRE);
-            if (tcp_owner_stopping(owner) || network_is_stopping()) error=ERR_IF;
-            else if ((current&~UINT64_C(2))!=(state&~UINT64_C(2))) error=ERR_RTE;
-            else if (!tcp_queue_input_locked(owner,input,netif,src,dst,peer->boaros_route_bucket,notify)) __builtin_trap();
-            else input=0;
+        uint64_t current=__atomic_load_n(&fast_loopback_state,__ATOMIC_ACQUIRE);
+        if (tcp_owner_stopping(owner) || network_is_stopping()) error=ERR_IF;
+        else if ((current^state)&~(uint64_t)LOOPBACK_LEGACY) error=ERR_RTE;
+        else if (current==state &&
+                 tcp_queue_input_locked(owner,input,netif,src,dst,peer->boaros_route_bucket,notify)) {
+            input->if_idx=netif_get_index(netif);
+            if (transfer) p->boaros_loopback_transfer=BOAROS_LOOPBACK_QUEUED;
+            queued=1;
         }
     }
-    if (!error && !notify) owner->local_input_queued=1;
+    if (!queued) {
+        if (transfer) return 0;
+        pbuf_free(input);
+        if (error) { *result=error; return 1; }
+        return 0;
+    }
     if (wake.queue) kernel_wait_cursor_wake(&wake,1);
-    if (input) pbuf_free(input);
-    *result=error;
+    *result=ERR_OK;
     return 1;
 }
 
@@ -3059,6 +3052,9 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
     boaros_lwip_ip_unlock(&scope->ip_guard);
     struct kernel_lock_guard guard={0};
     kernel_mutex_lock(&owner->mutex,&guard);
+    /* A second connection shares the already armed periodic timer. A
+     * pending cork can introduce an earlier, connection-specific deadline. */
+    int rearm=!owner->context.timer_armed || pcb->boaros_cork_pending;
     int moved=boaros_lwip_tcp_context_move_active(&boaros_lwip_tcp_default_context,&owner->context,pcb);
     if (moved) {
         /* The receiver acquires the owner mutex before using this bucket.
@@ -3079,8 +3075,10 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
         if (queued) work_remove_locked(&ready_work,socket);
         __atomic_store_n(&socket->tcp_prepare_mss,boaros_lwip_tcp_detached_mss(pcb),__ATOMIC_RELAXED);
         __atomic_store_n(&socket->tcp_cpu,cpu,__ATOMIC_RELEASE);
-        if (queued) socket_schedule_locked(socket,0,state.owner);
-        else if (tcp_owner_take_waiting(owner)) socket_state_notify(state.owner,&owner->work);
+        if (queued && (pcb->unsent || (pcb->flags&TF_ACK_NOW))) socket->work_flags|=SOCKET_WORK_OUTPUT;
+        if (queued && (socket->work_flags || socket->writes_head))
+            socket_schedule_locked(socket,0,state.owner);
+        else if (rearm && tcp_owner_take_waiting(owner)) socket_state_notify(state.owner,&owner->work);
     }
     kernel_lock_release(&guard);
     boaros_lwip_ip_lock(&scope->ip_guard);
@@ -3652,10 +3650,14 @@ static u8_t raw_received(void *context,struct raw_pcb *pcb,struct pbuf *input,
 static err_t tcp_connected(void *context, struct tcp_pcb *pcb, err_t error)
 {
     struct kernel_socket *socket = context;
-    (void)pcb;
-    if (boaros_lwip_parallel_enabled())
-        socket_schedule(socket, SOCKET_WORK_OUTPUT | SOCKET_WORK_REAP |
-                        (error==ERR_OK?SOCKET_WORK_PROMOTE:0));
+    if (boaros_lwip_parallel_enabled()) {
+        /* tcp_input sends the final ACK after this callback. A new
+         * loopback connection has no retired receive data yet. */
+        unsigned work=error==ERR_OK ? SOCKET_WORK_PROMOTE : 0;
+        if (error!=ERR_OK || !pcb->boaros_loopback)
+            work|=SOCKET_WORK_OUTPUT | SOCKET_WORK_REAP;
+        socket_schedule(socket,work);
+    }
     SOCKET_ENDPOINT(irq,socket);
     socket->connecting = 0U;
     socket->connected = error == ERR_OK;
@@ -4309,7 +4311,7 @@ static __attribute__((noinline)) int try_retire_tcp_smp(struct kernel_socket *so
         if (inline_loop) owner->defer_local_wake = 1;
         retire_received(socket);
         if (inline_loop) {
-            if (owner->local_input_queued) tcp_drain_local_input(owner);
+            if (owner->local_prefix || owner->local_input_queued) tcp_drain_local_input(owner);
             owner->local_input_queued = 0;
             owner->defer_local_wake = 0;
         }
@@ -8596,7 +8598,7 @@ static int protocol_request(struct kernel_socket_write_request *request,enum soc
                 }
                 int result=execute_protocol_request(request);
                 if (inline_input) {
-                    if (owner->local_input_queued) tcp_drain_local_input(owner);
+                    if (owner->local_prefix || owner->local_input_queued) tcp_drain_local_input(owner);
                     owner->local_input_queued=0;
                     owner->defer_local_wake=0;
                     owner->input_wake=NULL;
@@ -10274,7 +10276,24 @@ static __attribute__((noinline)) void tcp_drain_local_input(struct socket_tcp_ow
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t owned=kernel_cost_clock();
 #endif
-    for (unsigned remaining=TCP_RX_INLINE_BUDGET; remaining;) {
+    /* Input may append a reply behind the current packet. Do not recycle
+     * the batch until every claimed entry has been processed or released. */
+    _Static_assert(TCP_RX_INLINE_BUDGET<=TCP_RX_BATCH,"local prefix fits input batch");
+    for (unsigned i=0;i<owner->local_prefix;i++) {
+        struct socket_tcp_input *input=&owner->input_batch[i];
+#if BOAROS_COST_DIAGNOSTICS
+        uint64_t now=kernel_cost_clock();
+        kernel_cost_tcp_input_dequeue(input->queued_ticks,now,now,now);
+#endif
+        if (tcp_owner_stopping(owner) || network_is_stopping()) pbuf_free(input->packet);
+        else tcp_owner_receive(owner,input);
+    }
+    unsigned remaining=TCP_RX_INLINE_BUDGET-owner->local_prefix;
+    owner->local_prefix=0;
+    if (!__atomic_load_n(&owner->count,__ATOMIC_RELAXED)) return;
+    /* Ring consumption reuses input_batch, so further replies use the ring. */
+    if (owner->defer_local_wake) owner->local_input_queued=1;
+    while (remaining) {
         if (tcp_owner_stopping(owner) || network_is_stopping()) break;
         unsigned limit=remaining<TCP_RX_BATCH?remaining:TCP_RX_BATCH;
         unsigned count=tcp_owner_receive_batch(owner,limit,0
