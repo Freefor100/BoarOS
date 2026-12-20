@@ -900,11 +900,11 @@ enum kernel_open_file_status kernel_open_file_create_at_storage(
     struct kernel_heap *heap, struct kernel_vfs_path *start,
     struct kernel_vfs_path *root, const char *path,
     const struct kernel_vfs_open_request *request,
-    struct kernel_open_file_description **storage,
+    struct kernel_open_file_storage *prealloc,
     struct kernel_open_file_description **owner, struct kernel_vfs_open_result *opened,
     int *linux_result)
 {
-    struct kernel_open_file_description *file = storage ? *storage : NULL;
+    struct kernel_open_file_description *file = prealloc ? prealloc->storage : NULL;
     bool borrowed_storage = file != NULL;
     if (!heap || !start || !root || !request || !owner || *owner || !linux_result)
         return KERNEL_OPEN_FILE_STATUS_INVALID_ARGUMENT;
@@ -922,7 +922,14 @@ enum kernel_open_file_status kernel_open_file_create_at_storage(
     file->file = (struct kernel_vfs_file){0};
     int result = path ? kernel_vfs_open_at(start,root,path,request,&file->file,opened) :
         kernel_vfs_open_resolved(start, &file->file, request);
-    if (!result) {
+    if (!result && borrowed_storage && prealloc->recycled &&
+        !(request->flags & KERNEL_VFS_OPEN_PATH_ONLY) &&
+        (file->file.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
+        !kernel_vfs_file_generated(&file->file)) {
+        /* The same clean storage as a cached lookup. Creation has already
+         * filled the VFS file; keep the idle offset lock and reset its state. */
+        kernel_open_file_init_cached(file,heap,KERNEL_OPEN_FILE_KIND_REGULAR,true);
+    } else if (!result) {
         /* The owner initializer sets heap and constructs the offset lock. */
         file->cleanup_next = NULL;
         const size_t tail = offsetof(struct kernel_open_file_description, offset);
@@ -933,7 +940,7 @@ enum kernel_open_file_status kernel_open_file_create_at_storage(
     if (result) {
         if (!borrowed_storage) kernel_heap_release(heap, file);
     } else {
-        if (borrowed_storage) *storage = NULL;
+        if (borrowed_storage) prealloc->storage = NULL;
         if (request->flags & KERNEL_VFS_OPEN_EXECUTABLE) notify_exec_open(file);
         *owner = file;
     }

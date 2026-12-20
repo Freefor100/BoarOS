@@ -489,6 +489,19 @@ enum kernel_memory_object_status kernel_memory_object_prepare_fault(
     struct kernel_memory_object *object, uint64_t index, uint64_t *address, int *created, int *pending)
 { return get_page(object, index, address, created, 1, pending); }
 
+int kernel_memory_object_try_read_locked(struct kernel_memory_object *object,
+    uint64_t index, struct kernel_lock_guard *guard, uint64_t *physical)
+{
+    if (!kernel_rwlock_try_read(&object->lock.lock,guard)) return 0;
+    struct kernel_memory_object_page *page=adopted_page(object,index);
+    if (!page) {
+        kernel_lock_release(guard);
+        return 0;
+    }
+    *physical=page->physical_address;
+    return 1;
+}
+
 unsigned kernel_memory_object_try_borrow_adopted(struct kernel_memory_object *object,
     uint64_t first, unsigned selected, unsigned demand, uint64_t *physical)
 {
