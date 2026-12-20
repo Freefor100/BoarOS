@@ -354,6 +354,26 @@ static void await_window_park(unsigned actor,unsigned before)
         sched_yield();
     }
 }
+static void window_mapped_gap(struct kernel_page_cache *cache,
+    struct kernel_open_file_description *file)
+{
+    if (BOAROS_PAGE_CACHE_READAHEAD_PAGES<4) return;
+    reset_window(cache,file);
+    struct kernel_open_file_page_preparation page={0};
+    for (unsigned i=3;i<=8;i+=5) {
+        assert(!kernel_open_file_prepare_mapping_page(file,i,KERNEL_PAGE_CACHE_FAULT_SINGLE,&page));
+        kernel_open_file_finish_mapping_page(file,&page,0);
+    }
+    assert(!kernel_open_file_prepare_mapping_page(file,6,KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND,&page));
+    assert(*(unsigned char *)access_page(page.address)==0x36);
+    kernel_open_file_finish_mapping_page(file,&page,0);
+    for (unsigned i=2;i<=9;i++)
+        assert(kernel_page_cache_resident(cache,&file->file,i)==(i>=3 && i<=8));
+    assert(source_pages[3]==1 && source_pages[8]==1);
+    demand_idle(cache,0);
+    puts("PASS mapped fault fills both sides of a cold gap and preserves its resident neighbours");
+}
+
 static void window_shared_preparation(struct kernel_page_cache *cache,
     struct kernel_open_file_description *file)
 {
@@ -977,7 +997,18 @@ static void window_mm_ready_truncate(struct kernel_page_cache *cache,struct kern
     assert(!pthread_join(reader,NULL) && fault.status==KERNEL_MM_STATUS_BUS_FAULT);
     struct kernel_mm_mapping mapping;
     assert(kernel_mm_lookup(&view.mm,base+p,&mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
-    assert(!physical_page_reference_count(pages,held,&refs) && refs==1);
+    /* A remote truncate retires the index entry synchronously. The
+     * cache worker on CPU0 can still own its final physical reference
+     * after both actors return. Keep the test reference until it drains. */
+    assert(!kernel_page_cache_resident(cache,&file->file,1));
+    struct timespec start,now;
+    assert(!clock_gettime(CLOCK_MONOTONIC,&start));
+    for (;;) {
+        assert(!physical_page_reference_count(pages,held,&refs));
+        if (refs==1) break;
+        assert(refs==2 && !clock_gettime(CLOCK_MONOTONIC,&now) && now.tv_sec-start.tv_sec<5);
+        sched_yield();
+    }
     assert(!physical_page_release(pages,held));
     window_mm_close(&view,pages);demand_idle(cache,0);
     puts("PASS truncate withdraws a READY candidate before publication and returns its physical owner");
@@ -1204,6 +1235,7 @@ int main(int argc,char **argv)
     window_errors(&cache,file);
     window_workspace_oom(&cache,file);
     window_policy(&cache,file);
+    window_mapped_gap(&cache,file);
     window_shared_preparation(&cache,file);
     window_loading(&cache,file);
     window_neighbour_loading(&cache,file);

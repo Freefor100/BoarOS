@@ -14,7 +14,7 @@ long sbi_set_timer(uint64_t absolute_time);
 long sbi_hart_start(uint64_t hart, uint64_t entry, uint64_t opaque);
 long sbi_hart_status(uint64_t hart);
 long sbi_hart_stop(void);
-long sbi_send_ipi(uint64_t hart);
+long sbi_send_ipi(uint64_t mask, uint64_t base);
 /* mask bit i names the real hart base+i; one call confirms every target. */
 long sbi_remote_sfence(uint64_t mask, uint64_t base, uint64_t address, uint64_t size);
 long sbi_remote_fence_i(uint64_t mask, uint64_t base);

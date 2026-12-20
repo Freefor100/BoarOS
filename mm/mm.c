@@ -127,10 +127,14 @@ struct mm_file_resident {
 struct mm_file_alias_resident {
     struct mm_file_resident base;
     struct kernel_mm_record *record;
-    struct mm_file_alias_resident *clone_source;
-    struct mm_file_alias_resident *cache_retry_next;
+    /* A private fork copy needs its parent only until alias publication.
+     * Afterwards the link belongs to the MM retry queue. A self link
+     * marks its tail, so NULL always means the alias is not queued. */
+    union {
+        struct mm_file_alias_resident *clone_source;
+        struct mm_file_alias_resident *cache_retry_next;
+    };
     struct kernel_page_cache_alias alias;
-    int cache_retry_registered;
 };
 
 static struct mm_file_alias_resident *file_alias_resident(struct mm_file_resident *page)
@@ -930,9 +934,9 @@ static void mm_gate_release(struct kernel_mm_record *record,struct kernel_lock_g
         struct mm_file_alias_resident *page=pending;
         {
             KERNEL_RAW_WRITE_SCOPE(metadata, &record->metadata);
-            pending=page->cache_retry_next; page->cache_retry_next=0;
-            if (!page->cache_retry_registered) __builtin_trap();
-            page->cache_retry_registered=0;
+            if (!page->cache_retry_next) __builtin_trap();
+            pending=page->cache_retry_next == page ? NULL : page->cache_retry_next;
+            page->cache_retry_next=NULL;
         }
         kernel_page_cache_retry_alias(&page->alias);
         kernel_page_cache_alias_put(&page->alias);
@@ -950,10 +954,10 @@ static void defer_cache_rearm(struct mm_file_alias_resident *page,uint64_t gener
         KERNEL_RAW_WRITE_SCOPE(metadata, &record->metadata);
         uint64_t expected = __atomic_load_n(&record->cache_gate_progress, __ATOMIC_RELAXED);
         if (record->stage==KERNEL_MM_RECORD_LIVE && kernel_page_cache_alias_active(&page->alias) &&
-            generation==(expected & ~MM_CACHE_RETRY_QUEUED) && !page->cache_retry_registered &&
+            generation==(expected & ~MM_CACHE_RETRY_QUEUED) && !page->cache_retry_next &&
             __atomic_compare_exchange_n(&record->cache_gate_progress, &expected,
                 expected | MM_CACHE_RETRY_QUEUED, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            page->cache_retry_registered=1; page->cache_retry_next=record->cache_retry_head;
+            page->cache_retry_next=record->cache_retry_head ? record->cache_retry_head : page;
             record->cache_retry_head=page; queued=1;
         }
     }
@@ -2176,7 +2180,9 @@ static enum kernel_mm_status mm_fork_impl(
              page != 0; page = page->next) {
             struct mm_file_alias_resident *shared = file_alias_resident(page);
             if (!shared) continue;
-            if (shared->clone_source && kernel_page_cache_alias_active(&shared->clone_source->alias)) {
+            struct mm_file_alias_resident *parent = shared->clone_source;
+            shared->cache_retry_next = NULL;
+            if (parent && kernel_page_cache_alias_active(&parent->alias)) {
                 /* 新别名不在已捕获的快照游标中，发布前必须保持只读。 */
                 {
                     struct kernel_vma vma;
@@ -2185,9 +2191,8 @@ static enum kernel_mm_status mm_fork_impl(
                             backend_permissions_from_mm(user_effective_permissions(vma.permissions) &
                                 ~KERNEL_MM_WRITE))) __builtin_trap();
                 }
-                kernel_page_cache_alias_clone(&shared->alias, &shared->clone_source->alias, shared);
+                kernel_page_cache_alias_clone(&shared->alias, &parent->alias, shared);
             }
-            shared->clone_source = 0;
         }
         destination_record->start_code = source_record->start_code;
         destination_record->end_code = source_record->end_code;
@@ -8410,6 +8415,19 @@ static uint64_t file_fault_window(const struct kernel_vma *vma, uint64_t address
 
 static int fault_range_claimed(struct kernel_mm_record *, uint64_t, uint64_t);
 
+/* Shared leaves start read-only. The MM writer and inode reader exclude
+ * write faults and revocation until all newly installed aliases are linked. */
+static inline void prepare_file_alias(struct kernel_page_cache_alias_binding *binding,
+    struct mm_file_resident *page)
+{
+    struct mm_file_alias_resident *owner = file_alias_resident(page);
+    owner->alias.owner = owner;
+    owner->alias.virtual_address = page->address;
+    owner->alias.rearm = rearm_shared_file_alias;
+    binding->alias = &owner->alias;
+    binding->physical_address = page->physical_address;
+}
+
 /* The fault owns the actual source and MM qualification. Borrow ready pages
  * once, prepare optional resident records outside metadata, then publish the
  * bounded same-leaf batch under one metadata protection. */
@@ -8536,6 +8554,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
                     page->physical_address = physical;
                     page->with_alias = shared;
                     publish_file_resident(record, page);
+                    prepare_file_alias(&aliases[index],page);
                 }
                 if (address < *begin) *begin = address;
                 if (address + BOAROS_PAGE_SIZE > end) end = address + BOAROS_PAGE_SIZE;
@@ -8556,34 +8575,19 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
     if (!shared && installed == ready) return end;
     unsigned demand_bit = demand && installed ?
         1U << ((demand->address - first) >> BOAROS_PAGE_SHIFT) : 0;
-    unsigned unused = 0, i = 0;
-    for (unsigned bits = ready | demand_bit, index = 0; bits; bits >>= 1, index++) {
-        if (!(bits & 1)) continue;
-        unsigned bit = 1U << index;
-        struct mm_file_resident *page;
-        if (bit == demand_bit) {
-            page = demand;
-            aliases[index].entry = NULL;
-        } else {
-            page = i < allocated ? residents[i] : NULL;
-            if (!(installed & bit)) {
-                refs[unused++] = refs[i++];
-                if (page) kernel_heap_release(record->vma_heap, page);
-                continue;
-            }
-            i++;
+    unsigned unused = 0;
+    if (installed != ready) {
+        unsigned i = 0;
+        for (unsigned bits = ready; bits; bits &= bits - 1, ++i) {
+            if ((bits & (0U-bits)) & installed) continue;
+            refs[unused++] = refs[i];
+            if (i < allocated) kernel_heap_release(record->vma_heap, residents[i]);
         }
-        if (shared) {
-            /* Shared leaves are initially read-only. The MM writer and
-             * inode reader exclude write faults and revocation until the
-             * cache knows about every newly published alias. */
-            struct mm_file_alias_resident *alias_owner = file_alias_resident(page);
-            alias_owner->alias.owner = alias_owner;
-            alias_owner->alias.virtual_address = page->address;
-            alias_owner->alias.rearm = rearm_shared_file_alias;
-            aliases[index].alias = &alias_owner->alias;
-            aliases[index].physical_address = page->physical_address;
-        }
+    }
+    if (demand_bit) {
+        unsigned slot = (demand->address - first) >> BOAROS_PAGE_SHIFT;
+        prepare_file_alias(&aliases[slot],demand);
+        aliases[slot].entry = NULL;
     }
     if (shared && installed)
         kernel_page_cache_alias_attach_window(cache,backing,
@@ -8650,22 +8654,27 @@ static __attribute__((noinline)) void reclaim_mapped_read_window(
 }
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_USER_SMP
-/* Only a shared mapping under its MM writer reaches this point. Once a
- * quarter of the current aligned window has been consumed, overlap the
- * next read with the rest of this window. An acknowledged prediction
- * covers subsequent faults until the reader leaves that window. */
+/* The MM writer serializes progress for this shared mapping. Queue the
+ * next window on a sequential hit. After one quarter, then half of the
+ * window, feed the next available workers. The third prediction requires
+ * a fourth CPU, leaving one execution context for the reader. */
 static void prefetch_mapped_read(struct kernel_mm_file_source *source,
     struct kernel_vfs_node *node, uint64_t offset, uint64_t covered, uint64_t remaining)
 {
     const uint64_t span = KERNEL_PAGE_CACHE_STREAM_PAGES * BOAROS_PAGE_SIZE;
     uint64_t delta = span - (offset & (span - 1));
-    if (remaining <= delta || delta >= span * 3 / 4 + covered) return;
+    if (remaining <= delta) return;
     uint64_t next = (offset + delta) >> BOAROS_PAGE_SHIFT;
-    if (source->ahead_end > next && source->ahead_end - next <= 2 * KERNEL_PAGE_CACHE_STREAM_PAGES) {
-        if (source->ahead_end - next != KERNEL_PAGE_CACHE_STREAM_PAGES ||
-            delta >= span / 4 + covered || remaining <= delta + span) return;
-        delta += span;
-        next += KERNEL_PAGE_CACHE_STREAM_PAGES;
+    uint64_t predicted = source->ahead_end - next;
+    if (predicted && predicted <= 3 * KERNEL_PAGE_CACHE_STREAM_PAGES) {
+        if (predicted == KERNEL_PAGE_CACHE_STREAM_PAGES) {
+            if (delta >= span * 3 / 4 + covered) return;
+        } else if (predicted == 2 * KERNEL_PAGE_CACHE_STREAM_PAGES) {
+            if (delta >= span / 2 + covered || kernel_cpu_get_boot_count() < 4) return;
+        } else return;
+        delta += predicted * BOAROS_PAGE_SIZE;
+        if (remaining <= delta) return;
+        next += predicted;
     }
     uint64_t pages = (remaining - delta) >> BOAROS_PAGE_SHIFT;
     if (pages > KERNEL_PAGE_CACHE_STREAM_PAGES) pages = KERNEL_PAGE_CACHE_STREAM_PAGES;
@@ -8744,9 +8753,13 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_USER_SMP
                         bool stream = sequential && shared && access == KERNEL_MM_READ;
 #endif
-                        enum { FILE_READY_WINDOWS = 4 };
-                        for (unsigned window = 1; sequential && window < FILE_READY_WINDOWS && end < vma->end &&
-                             end - first < FILE_READY_WINDOWS * KERNEL_PAGE_CACHE_READY_WINDOW * BOAROS_PAGE_SIZE; window++) {
+                        /* Shared windows also allocate and register an alias per
+                         * page. Limit the work on this fault to two batches of
+                         * physical references while prefetch runs ahead. */
+                        unsigned windows = shared && BOAROS_USER_SMP &&
+                            KERNEL_PAGE_CACHE_READY_WINDOW == PHYSICAL_PAGE_REFERENCE_BATCH_MAX ? 2 : 4;
+                        for (unsigned window = 1; sequential && window < windows && end < vma->end &&
+                             end - first < windows * KERNEL_PAGE_CACHE_READY_WINDOW * BOAROS_PAGE_SIZE; window++) {
                             uint64_t next_start = end;
                             uint32_t next_targets = 0;
                             sequential = 0;

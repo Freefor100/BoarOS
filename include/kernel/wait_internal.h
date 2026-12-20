@@ -6,6 +6,9 @@
 
 enum kernel_wait_phase { KERNEL_WAIT_FINISHED, KERNEL_WAIT_PREPARED,
     KERNEL_WAIT_COMMITTED, KERNEL_WAIT_NOTIFIED };
+enum kernel_scheduler_status kernel_wait_sleep_clock(uint64_t ns, uint64_t slack,
+    enum kernel_wait_wake_reason *reason,
+    enum kernel_time_status (*convert)(uint64_t, uint64_t *));
 enum kernel_scheduler_status kernel_wait_prepare_clock(struct kernel_wait_queue *,
     uint64_t, int, struct kernel_wait_token *,
     enum kernel_time_status (*convert)(uint64_t, uint64_t *));
@@ -22,6 +25,9 @@ struct kernel_wait_record {
     /* Preserve the original clock-domain timestamp through prepare/commit
      * and clock adjustments. Raw scheduler deadlines have no converter. */
     uint64_t clock_deadline;
+    /* Nonzero only for a sleep with a permitted wake interval. The
+     * deadline tree is ordered by the latest requested expiration. */
+    uint64_t sleep_earliest_ns;
     enum kernel_time_status (*convert_deadline)(uint64_t, uint64_t *);
     struct kernel_wait_node *nodes;
 #if BOAROS_MAX_CPUS == 1
@@ -34,7 +40,8 @@ struct kernel_wait_record {
 #else
     uint32_t on_cpu;
 #endif
-    uint32_t ready_pending, ready_flags, borrows;
+    uint16_t ready_pending, ready_flags;
+    uint32_t borrows;
 };
 static inline uint32_t kernel_wait_record_borrows(const struct kernel_wait_record *record)
 {

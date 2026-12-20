@@ -29,11 +29,9 @@ struct futex_handoff {
 } __attribute__((aligned(64)));
 static struct futex_handoff recent[BOAROS_MAX_CPUS];
 
-static void remember_remote_wake(const struct kernel_futex_key *key, struct kernel_task *peer)
+static void remember_remote_wake(const struct kernel_futex_key *key)
 {
     struct kernel_cpu *cpu = kernel_cpu_current();
-    if (key->kind != KERNEL_FUTEX_KEY_PRIVATE ||
-        __atomic_load_n(&peer->cpu, __ATOMIC_RELAXED) == cpu) return;
     recent[cpu->logical_id] = (struct futex_handoff){
         key->identity, key->offset, cpu->accounting_dispatch_ticks, kernel_time_raw_ns()
     };
@@ -401,6 +399,11 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                     *status = kernel_wait_prepare_node_locked(queue, &entry.node, 1, &request.token);
                     if (!*status && entry.priority) futex_order_entry_locked(queue, &entry);
                 }
+            } else {
+                /* The ordinary path needs the same bucket. Keep our place
+                 * while acquiring the grant, then drop raw protection before
+                 * taking the (lower ranked) address-space lock. */
+                kernel_mutex_lock_metadata(&bucket->operation, &guard, &meta);
             }
         }
         if (fast) {
@@ -436,7 +439,7 @@ slow_lock: ;
         struct futex_bucket *bucket = futex_slot_bucket(slot);
         for (;;) {
             int idle = private && futex_up_bucket_idle(slot);
-            if (!idle) kernel_mutex_lock(&bucket->operation, &guard);
+            if (!idle && !guard.lock) kernel_mutex_lock(&bucket->operation, &guard);
             if (!private) {
                 uint32_t *word = (uint32_t *)((unsigned char *)pin.page + (address & BOAROS_PAGE_MASK));
                 actual = __atomic_load_n(word, __ATOMIC_ACQUIRE);
@@ -554,6 +557,28 @@ static bool futex_detach_one(struct futex_bucket *bucket,struct kernel_wait_queu
 }
 #endif
 
+#if BOAROS_MAX_CPUS > 1
+static void wake_detached(const struct kernel_wait_token *token, const struct kernel_futex_key *key)
+{
+    /* Finish the borrow before sending the IPI. Otherwise a remote waiter
+     * can resume while its notifier is still running firmware. */
+    struct kernel_cpu_notification_batch batch;
+    kernel_cpu_notification_batch_begin(&batch);
+    if (kernel_wait_notify(token,KERNEL_WAIT_WOKEN)) __builtin_trap();
+#if BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+    int remote = key->kind == KERNEL_FUTEX_KEY_PRIVATE &&
+        __atomic_load_n(&token->task->cpu, __ATOMIC_RELAXED) != kernel_cpu_current();
+#else
+    (void)key;
+#endif
+    kernel_wait_task_unpin(token->task);
+    kernel_cpu_notification_batch_end(&batch);
+#if BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
+    if (remote) remember_remote_wake(key);
+#endif
+}
+#endif
+
 static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
     uint32_t operation, uint32_t count, uint32_t mask, enum kernel_scheduler_status *status)
 {
@@ -587,13 +612,7 @@ static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
                                                &token, &detached);
             }
             if (handled) {
-                if (detached > 0) {
-                    if (kernel_wait_notify(&token, KERNEL_WAIT_WOKEN)) __builtin_trap();
-#if BOAROS_USER_SMP && defined(KERNEL_MM_LOCAL_FUTEX_LOAD)
-                    remember_remote_wake(&key, token.task);
-#endif
-                    kernel_wait_task_unpin(token.task);
-                }
+                if (detached > 0) wake_detached(&token,&key);
                 futex_key_release(&key);
                 return detached;
             }
@@ -607,10 +626,7 @@ static int64_t futex_wake_word(struct kernel_task *task, uint64_t address,
             int detached;
             if (futex_detach_one(bucket,futex_slot_queue(slot),&key,mask,&token,&detached)) {
                 kernel_lock_release(&guard);
-                if (detached>0) {
-                    if (kernel_wait_notify(&token,KERNEL_WAIT_WOKEN)) __builtin_trap();
-                    kernel_wait_task_unpin(token.task);
-                }
+                if (detached > 0) wake_detached(&token,&key);
                 futex_key_release(&key);
                 return detached;
             }

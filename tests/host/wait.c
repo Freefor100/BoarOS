@@ -131,6 +131,17 @@ struct kernel_wait_record *kernel_wait_record_of(struct kernel_task *t) { return
 struct kernel_wait_node *kernel_wait_default_node(struct kernel_task *t) { return &t->node; }
 struct kernel_task *kernel_wait_current_task(void) { return selected_task ? selected_task : &task; }
 int kernel_wait_backend_initialized(void) { return 1; }
+static _Thread_local uint64_t sleep_hard, sleep_soft;
+static _Thread_local unsigned sleep_conversions;
+static _Thread_local enum kernel_wait_wake_reason sleep_result;
+static enum kernel_time_status sleep_convert(uint64_t ns, uint64_t *ticks)
+{
+    assert(ns == sleep_hard);
+    sleep_conversions++;
+    if (ns <= kernel_wait_backend_time()) return KERNEL_TIME_STATUS_DEADLINE_PASSED;
+    *ticks = ns;
+    return KERNEL_TIME_STATUS_OK;
+}
 int kernel_wait_backend_signal(struct kernel_task *t)
 {
     (void)t;
@@ -160,6 +171,18 @@ void kernel_wait_backend_ready(struct kernel_task *t)
 { assert(!t->ready_node.queued && !t->wait.on_cpu); kernel_sched_enqueue(&runnable, &t->ready_node, t, 0, 0); }
 enum kernel_scheduler_status kernel_wait_backend_switch(struct kernel_task *t)
 {
+    if (t->wait.convert_deadline == sleep_convert) {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        assert(t->blocked && t->wait.sleep_earliest_ns == sleep_soft);
+        assert(t->wait.deadline == sleep_hard && t->wait.deadline > kernel_wait_backend_time());
+        struct kernel_wait_token token = { t, kernel_wait_record_generation(&t->wait) };
+        kernel_wait_switch_finish_locked(t);
+        assert(kernel_wait_notify_locked(&token, sleep_result));
+        assert(t->ready_node.queued);
+        kernel_sched_dequeue(&runnable, &t->ready_node);
+        t->wait.on_cpu = 1;
+        return KERNEL_SCHEDULER_STATUS_OK;
+    }
     if (segment_parking) {
         { KERNEL_RAW_SCOPE(guard, &kernel_wait_domain); kernel_wait_switch_finish_locked(t); }
         barrier(&segment_committed);
@@ -1323,6 +1346,34 @@ static void stale_signal_while_domain_busy(void)
     assert(!pthread_barrier_destroy(&signal_generation_step));
     puts("wait: domain holder cannot revive its sampled signal token after owner finish and next prepare");
 }
+static void sleep_intervals(void)
+{
+    static const struct {
+        uint64_t requested, slack, soft, hard;
+        enum kernel_wait_wake_reason reason;
+    } cases[] = {
+        { 20, 50, 20, 70, KERNEL_WAIT_SIGNALLED },
+        { 1, 0, 0, 1, KERNEL_WAIT_TIMEOUT },
+        { 10, 0, 0, 10, KERNEL_WAIT_TIMEOUT },
+        { INT64_MAX - 1, 50, INT64_MAX - 1, INT64_MAX, KERNEL_WAIT_TIMEOUT },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        sleep_conversions = 0;
+        sleep_soft = cases[i].soft;
+        sleep_hard = cases[i].hard;
+        sleep_result = cases[i].reason;
+        unsigned before = task.completions;
+        enum kernel_wait_wake_reason reason;
+        assert(!kernel_wait_sleep_clock(cases[i].requested, cases[i].slack,
+                                        &reason, sleep_convert));
+        assert(reason == sleep_result && sleep_conversions == 1);
+        assert(task.completions == before + (sleep_hard > kernel_wait_backend_time()));
+        assert(kernel_wait_record_phase(&task.wait) == KERNEL_WAIT_FINISHED);
+        assert(!task.wait.sleep_earliest_ns && !task.wait.deadline && !task.wait.convert_deadline);
+    }
+    puts("wait: sleep converts the hard deadline once and clears slack after signal or timeout");
+}
+
 int main(void)
 {
     struct rlimit limit = {0}; assert(!setrlimit(RLIMIT_CORE, &limit));
@@ -1367,6 +1418,7 @@ int main(void)
     task_segments();
     notification_sequences();
     exclusive_notifications();
+    sleep_intervals();
     puts("wait: early wake, stale tokens, multi-queue, borrowed retired cursors and callback lifetime passed");
 }
 

@@ -166,19 +166,35 @@ void kernel_cpu_flush_notifications(void)
     if (source->raw_locks) __builtin_trap();
     unsigned mask = source->outbound;
     source->outbound = 0;
-    for (unsigned i = 0; i < cpu_count; i++) {
-        if (!(mask & (1U << i))) continue;
+    while (mask) {
+        /* SBI addresses hardware threads relative to a base. One firmware
+         * call covers all pending harts in this 64-ID window, even on
+         * machines where logical CPU numbers and hart IDs differ. */
+        unsigned first = kernel_cpu_first_in_mask(mask);
+        uint64_t hart = cpus[first]->hardware_id;
+        uint64_t base = hart & ~UINT64_C(63);
+        uint64_t targets = UINT64_C(1) << (hart - base);
+        mask &= ~(1U << first);
+        unsigned count = 1;
+        for (unsigned bits = mask; bits; bits &= bits - 1) {
+            unsigned i = kernel_cpu_first_in_mask(bits);
+            uint64_t id = cpus[i]->hardware_id;
+            if (id - base >= 64) continue;
+            targets |= UINT64_C(1) << (id - base);
+            mask &= ~(1U << i);
+            count++;
+        }
 #if BOAROS_COST_DIAGNOSTICS
         uint64_t started = kernel_cost_clock();
 #endif
-        long error = sbi_send_ipi(cpus[i]->hardware_id);
+        long error = sbi_send_ipi(targets, base);
 #if BOAROS_COST_DIAGNOSTICS
         uint64_t elapsed = kernel_cost_clock() - started;
         COST_ADD(SCHED_IPI_SENDS, 1);
         COST_ADD(SCHED_IPI_TICKS, elapsed);
 #endif
-        if (error) fail_hart("IPI", error, cpus[i]->hardware_id);
-        source->ipi_sent++;
+        if (error) fail_hart("IPI", error, hart);
+        source->ipi_sent += count;
     }
 }
 

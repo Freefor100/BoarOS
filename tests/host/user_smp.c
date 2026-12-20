@@ -448,13 +448,19 @@ enum kernel_scheduler_status scheduler_switch_current_away_locked(struct kernel_
     return scheduler_switch_current_away(task);
 }
 static uint32_t deadline_clock;
+static uint64_t sleep_now;
 uint32_t kernel_time_is_initialized(void) { return deadline_clock; }
 enum kernel_time_status kernel_time_deadline_from_raw(uint64_t ns,uint64_t *ticks)
 { assert(deadline_clock); *ticks=ns; return KERNEL_TIME_STATUS_OK; }
 uint64_t kernel_time_ticks_to_ns(uint64_t ticks) { return ticks; }
 uint64_t riscv_time_read(void) { return 1; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t ns,uint64_t *ticks)
-{ assert(deadline_clock); *ticks=ns; return KERNEL_TIME_STATUS_OK; }
+{
+    assert(deadline_clock);
+    if (sleep_now && ns<=sleep_now) return KERNEL_TIME_STATUS_DEADLINE_PASSED;
+    *ticks=ns;
+    return KERNEL_TIME_STATUS_OK;
+}
 enum kernel_time_status kernel_time_set_realtime(uint64_t ns)
 { assert(deadline_clock && ns==777); return KERNEL_TIME_STATUS_OK; }
 enum kernel_time_status kernel_time_deadline_from_realtime(uint64_t ns,uint64_t *ticks)
@@ -737,6 +743,38 @@ static void ordinary_local_park(void)
     puts("PASS local park: early notification, old stack, locked notifier, interruptible waits and one-lock local successor");
 }
 
+/* Exercise the real wake path. The old CPU is busy when the owner
+ * wakes. A pinned waiter must stay local even if a peer is idle. */
+static void ordinary_idle_wake(void)
+{
+    for (unsigned movable = 0; movable <= 1; movable++) {
+        reset_two_queues();
+        active = &cpus[0];
+        scheduler.initialized = KERNEL_SCHEDULER_INITIALIZED;
+        {
+            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+            setup_task(0, 1, 0);
+            assert(scheduler_select_next_locked(active, active->idle, 1) == &tasks[0]);
+            kernel_wait_switch_finish_locked(&idles[0]);
+            active->switch_previous = NULL;
+        }
+        struct kernel_task *waiter = &tasks[1];
+        *waiter = (struct kernel_task){.accounted=1, .cpu=active,
+            .state=KERNEL_THREAD_STATE_BLOCKED, .cpu_mask=movable ? 3 : 1};
+        waiter->arch.user_mode = 1;
+        assert(!kernel_sched_policy_set(&waiter->scheduling,KERNEL_SCHED_OTHER,0,0));
+        kernel_wait_record_store(&waiter->wait, 7, KERNEL_WAIT_COMMITTED, KERNEL_WAIT_WOKEN);
+        struct kernel_wait_token token = {waiter, 7};
+        assert(!kernel_wait_notify(&token, KERNEL_WAIT_WOKEN));
+        assert(kernel_wait_record_phase(&waiter->wait) == KERNEL_WAIT_NOTIFIED);
+        assert_ready_owner(waiter, &cpus[movable]);
+        assert(!kernel_wait_notify(&token, KERNEL_WAIT_SIGNALLED));
+        assert(kernel_wait_record_reason(&waiter->wait) == KERNEL_WAIT_WOKEN);
+        assert_ready_owner(waiter, &cpus[movable]);
+    }
+    puts("PASS busy wake source: single idle destination, affinity and duplicate notification");
+}
+
 static void ordinary_local_wake(void)
 {
     for (unsigned scenario=0;scenario<8;scenario++) {
@@ -752,6 +790,11 @@ static void ordinary_local_wake(void)
           kernel_wait_switch_finish_locked(&idles[1]);active->switch_previous=0; }
         assert(!kernel_wait_prepare(0,deadline,1,&token));
         if (local) tasks[0].wait.convert_deadline=kernel_time_deadline_from_monotonic;
+        if (scenario==5) {
+            deadline_clock=1;
+            tasks[0].wait.sleep_earliest_ns=deadline-50;
+            tasks[0].wait.clock_deadline=deadline;
+        }
         cpus[1].load_delta = 1;
         { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
           kernel_wait_record_transition(&tasks[0].wait,token.generation,KERNEL_WAIT_COMMITTED,KERNEL_WAIT_WOKEN);
@@ -763,7 +806,8 @@ static void ordinary_local_wake(void)
         if (local) {
             assert(scheduler.deadlines[1].first==deadline && !scheduler.deadlines[0].first);
             assert(!(cpus[0].events & RISCV_IPI_DEADLINE));
-            scheduler_expire_waiters(1,deadline-1);
+            if (scenario==5) sleep_now=deadline-51;
+            scheduler_expire_waiters(1,sleep_now ? sleep_now : deadline-1);
             assert(tasks[0].deadline_indexed==2);
         }
         active=&cpus[0];
@@ -773,7 +817,10 @@ static void ordinary_local_wake(void)
             timed ? KERNEL_WAIT_TIMEOUT : KERNEL_WAIT_WOKEN;
         if (local && reason == KERNEL_WAIT_TIMEOUT) {
             active=&cpus[1];
-            scheduler_expire_waiters(1, deadline);
+            if (scenario==5) sleep_now=deadline-50;
+            scheduler_expire_waiters(1, sleep_now ? sleep_now : deadline);
+            sleep_now=0;
+            deadline_clock=0;
         } else assert(!kernel_wait_notify(&token,reason));
         forbid_cpu0_run=0;
         assert(accounting_cpu1_locks == locks_before_wake + 1);
@@ -1480,6 +1527,7 @@ int main(int argc,char **argv)
     local_fifo_cases();
     ordinary_local_claim();
     ordinary_local_wake();
+    ordinary_idle_wake();
     posix_deadline_owner();
     remote_deadline_notification();
     monotonic_deadline_reindex();

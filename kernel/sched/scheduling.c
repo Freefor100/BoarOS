@@ -1576,9 +1576,31 @@ int scheduler_local_task(const struct kernel_task *task,const struct kernel_cpu 
 
 void scheduler_ready_local_locked(struct kernel_task *task,struct kernel_cpu *cpu)
 {
-    ready_enqueue_at_locked(task,task->wait.ready_flags,cpu);
-    /* 无绑定的任务优先复用上次执行核；该核忙时让尚未被唤醒的空闲核尝试偷取。 */
     unsigned mask=effective_cpu_mask(task);
+    /* If this is the only ready task on a busy CPU, an idle peer would
+     * otherwise have to take both queue locks to pull it back out. Acquire
+     * a second lock only in ascending order, then recheck the destination. */
+    if (cpu->current!=cpu->idle && !cpu->runqueue.count && task->arch.user_mode &&
+        !(task->wait.ready_flags & SCHED_READY_LOCAL) && !task->sched_deadline &&
+        (mask & (mask-1U)) && !kernel_cgroup_cpu_active() &&
+        kernel_cpu_current()->raw_locks->lock == kernel_run_lock(cpu)) {
+        for (struct kernel_cpu *other=__atomic_load_n(&scheduler.cpus,__ATOMIC_ACQUIRE);other;
+             other=other->scheduler_next) {
+            if (other->logical_id <= cpu->logical_id || !(mask & (1U << other->logical_id)) ||
+                !kernel_cpu_online(other) || __atomic_load_n(&other->current,__ATOMIC_ACQUIRE)!=other->idle ||
+                kernel_cpu_schedule_requested(other)) continue;
+            KERNEL_RAW_SCOPE(dest,kernel_run_lock(other));
+            if (other->current==other->idle && !other->runqueue.count &&
+                !other->user_reservations.rt_first && !other->remote_rt_ready &&
+                !other->runqueue.dl_throttled && kernel_cpu_online(other)) {
+                ready_enqueue_at_locked(task,task->wait.ready_flags,other);
+                return;
+            }
+            break;
+        }
+    }
+    ready_enqueue_at_locked(task,task->wait.ready_flags,cpu);
+    /* Unordered pairs and a lost race use the ordinary idle-pull path. */
     if ((cpu->current!=cpu->idle || cpu->runqueue.count>1) && (mask&(mask-1U))) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         for (struct kernel_cpu *other=__atomic_load_n(&scheduler.cpus,__ATOMIC_ACQUIRE);other;
@@ -1854,7 +1876,7 @@ int scheduler_select_local(int blocked,int rotate,int voluntary,struct kernel_ta
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         consumed=1;
     }
-    if (blocked || current->idle) {
+    if ((blocked || current->idle) && !__atomic_load_n(&cpu->runqueue.count,__ATOMIC_RELAXED)) {
         int pulled=try_pull_ordinary(cpu,current,blocked,selected,deadline);
         if (pulled) return pulled>0;
     }
