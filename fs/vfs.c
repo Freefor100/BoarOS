@@ -3953,6 +3953,101 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
     return fast_result;
 }
 
+struct cached_open_parent {
+    struct kernel_vfs_path *anchor;
+    struct kernel_vfs_dentry *directory;
+    size_t leaf;
+    uint32_t serial_seq, dir_seq;
+    bool parallel, checked;
+};
+
+/* VFS state protects the cached mount edge and all weak directory names.
+ * A read-only walk may check the last directory here. A name mutation
+ * checks it under the final directory guard together with the leaf lookup. */
+static inline __attribute__((always_inline)) bool cached_open_parent_locked(struct kernel_vfs_path *start,
+    const struct kernel_vfs_path *root, const struct kernel_credentials *cred,
+    const char *path, size_t length, size_t begin, size_t end, size_t cursor,
+    bool mutation, struct cached_open_parent *out)
+{
+    struct kernel_vfs_mount *mount;
+    struct kernel_vfs_instance *instance;
+    struct kernel_vfs_dentry *parent;
+    bool parallel, parent_checked = false;
+    uint32_t serial_seq, dir_seq = 0;
+    /* Continue across one cached mount edge while the topology is pinned.
+     * Validate the source namespace before switching to the mounted view. */
+    for (bool crossed = false; ; crossed = true) {
+        mount = start->file.mount;
+        instance = mount->private_data;
+        if (mount->paths_closing ||
+            instance->quiescing || !instance->ops->owns_dentry_names ||
+            !instance->ops->access_cached || instance->ops->permission ||
+            instance->ops->prepare_access ||
+            (kernel_vfs_namespace_requires_cpu0(mount) && kernel_cpu_logical_id()) ||
+            (instance->ops->error && instance->ops->error(instance)))
+            return false;
+
+        parallel = namespace_is_parallel(instance);
+        serial_seq = 0;
+        if (!parallel) {
+            serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
+            if (serial_seq & 1U) return false;
+        }
+
+        struct kernel_vfs_path *edge = NULL;
+        parent = walk_cached_directories_locked(
+            mount, instance, start->dentry, root->dentry, cred, parallel, false,
+            path, length, &begin, &end, &cursor, crossed ? NULL : &edge, NULL,
+            mutation ? NULL : &parent_checked, &dir_seq);
+        if (!edge) break;
+        if (!parallel && (vfs_seq_read_retry(&instance->namespace_seq,serial_seq) ||
+                          namespace_is_parallel(instance))) return false;
+        start = edge;
+        begin = cursor;
+        while (cursor < length && path[cursor] != '/') cursor++;
+        end = cursor;
+        while (cursor < length && path[cursor] == '/') cursor++;
+    }
+    if (!parent || end != length || end <= begin || end - begin > 255U) return false;
+    size_t leaf_len = end - begin;
+    if (path[begin] == '.' && (leaf_len == 1 || (leaf_len == 2 && path[begin + 1] == '.')))
+        return false;
+
+    *out=(struct cached_open_parent){start,parent,begin,serial_seq,dir_seq,parallel,parent_checked};
+    return true;
+}
+
+static struct kernel_vfs_path *cached_mutation_parent(struct vfs_path_walk *walk,
+    struct kernel_vfs_path *storage, struct kernel_vfs_path *start,
+    const char *path, size_t length, size_t *begin,
+    size_t end, size_t cursor)
+{
+    const struct kernel_credentials *cred=kernel_credentials_current();
+    KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+    struct cached_open_parent result;
+    if (!cached_open_parent_locked(start,walk->root,cred,path,length,*begin,end,cursor,true,&result))
+        return NULL;
+    struct kernel_vfs_mount *mount=result.anchor->file.mount;
+    struct kernel_vfs_instance *instance=mount->private_data;
+    if (!result.parallel && (vfs_seq_read_retry(&instance->namespace_seq,result.serial_seq) ||
+                             namespace_is_parallel(instance))) return NULL;
+    /* Pin the resolved parent before dropping state. A rename or unlink
+     * after this point follows the same rules as a component-by-component walk. */
+    struct kernel_vfs_path *parent=result.anchor;
+    if (parent->dentry==result.directory) {
+        if (kernel_vfs_path_acquire(parent)) return NULL;
+    } else {
+        walk->component=storage;
+        path_bind_component(walk,mount,result.directory);
+        parent=walk->component;
+        walk->component=NULL;
+    }
+    if (mount!=start->file.mount) clear_mount_expiry(start->file.mount);
+    clear_mount_expiry(mount);
+    *begin=result.leaf;
+    return parent;
+}
+
 int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
     const char *path, size_t length, unsigned access,
     struct kernel_vfs_file *file)
@@ -3973,49 +4068,16 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kerne
     if (!kernel_fs_context_borrow_locked(fs, &root, &cwd, NULL)) return 0;
     struct kernel_vfs_path *start = absolute ? root : directory ? directory : cwd;
     if (!start || !start->file.mount || !start->file.mount->private_data) return 0;
-    struct kernel_vfs_mount *mount;
-    struct kernel_vfs_instance *instance;
-    struct kernel_vfs_dentry *parent;
-    bool parallel, parent_checked;
-    uint32_t serial_seq, dir_seq = 0;
-    /* Continue across one cached mount edge while the topology is pinned.
-     * Validate the source namespace before switching to the mounted view. */
-    for (bool crossed = false; ; crossed = true) {
-        mount = start->file.mount;
-        instance = mount->private_data;
-        if (mount->paths_closing ||
-            instance->quiescing || !instance->ops->owns_dentry_names ||
-            !instance->ops->access_cached || instance->ops->permission ||
-            instance->ops->prepare_access ||
-            (kernel_vfs_namespace_requires_cpu0(mount) && kernel_cpu_logical_id()) ||
-            (instance->ops->error && instance->ops->error(instance)))
-            return 0;
-
-        parallel = namespace_is_parallel(instance);
-        serial_seq = 0;
-        if (!parallel) {
-            serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
-            if (serial_seq & 1U) return 0;
-        }
-
-        struct kernel_vfs_path *edge = NULL;
-        parent = walk_cached_directories_locked(
-            mount, instance, start->dentry, root->dentry, cred, parallel, false,
-            path, length, &begin, &end, &cursor, crossed ? NULL : &edge, NULL,
-            &parent_checked, &dir_seq);
-        if (!edge) break;
-        if (!parallel && vfs_seq_read_retry(&instance->namespace_seq,serial_seq)) return 0;
-        start = edge;
-        begin = cursor;
-        while (cursor < length && path[cursor] != '/') cursor++;
-        end = cursor;
-        while (cursor < length && path[cursor] == '/') cursor++;
-    }
-    if (!parent || end != length || end <= begin || end - begin > 255U) return 0;
-    size_t leaf_len = end - begin;
-    if (path[begin] == '.' && (leaf_len == 1 || (leaf_len == 2 && path[begin + 1] == '.')))
+    struct cached_open_parent result;
+    if (!cached_open_parent_locked(start,root,cred,path,length,begin,end,cursor,false,&result))
         return 0;
-
+    struct kernel_vfs_mount *mount=result.anchor->file.mount;
+    struct kernel_vfs_instance *instance=mount->private_data;
+    struct kernel_vfs_dentry *parent=result.directory;
+    bool parallel=result.parallel, parent_checked=result.checked;
+    uint32_t serial_seq=result.serial_seq, dir_seq=result.dir_seq;
+    begin=result.leaf;
+    size_t leaf_len=length-begin;
     if (!parent_checked &&
         !cached_directory_search(instance, parent, cred, parallel, &dir_seq))
         return 0;
@@ -4394,6 +4456,20 @@ static int resolve_object(struct kernel_vfs_path *start,
         walk->readlink_terminal = !suffix;
         while (cursor<length && pending[cursor] == '/') cursor++;
         trailing_only = cursor==length;
+        if (walk->create_parent && borrowed && pending==path && walk->cached_prefix &&
+            !trailing_only && length<=256U) {
+            struct kernel_vfs_path *parent=cached_mutation_parent(walk,walk->create_parent,
+                current,path,length,&begin,end,cursor);
+            if (parent) {
+                current=parent;
+                borrowed=false;
+                end=cursor=length;
+                component_length=end-begin;
+                suffix=0;
+                trailing_only=1;
+                walk->readlink_terminal=true;
+            }
+        }
         /* Parallel mounts verify directory search lock-free under VFS state.
          * Try the cached walk before acquiring the starting directory's rwlock. */
         if (borrowed && pending==path && walk->cached_prefix && !walk->readlink &&
@@ -4582,7 +4658,7 @@ static int resolve_object(struct kernel_vfs_path *start,
             memcpy(missing_name, pending + begin, component_length);
             missing_name[component_length] = '\0';
             if (borrowed && (result=kernel_vfs_path_acquire(current))) goto Finish;
-            if (walk->create_parent && current->transient && current->references==1 &&
+            if (walk->create_parent && current!=walk->create_parent && current->transient && current->references==1 &&
                 current!=walk->local_directory) {
                 /* The caller uses this parent until creation finishes. Move
                  * the walk's dentry and mount ownership to caller storage. */
@@ -7510,8 +7586,13 @@ static int path_is_mountpoint(const struct kernel_vfs_path *path)
     KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
     return path->dentry->mountpoints!=0;
 }
+struct unlink_lookup {
+    struct kernel_vfs_path storage;
+    size_t name_length;
+};
 static int rename_parent(struct kernel_vfs_path *, struct kernel_vfs_path *,
-    const char *, struct kernel_vfs_path **, char [256], int *, int *, struct vfs_path_walk *, bool);
+    const char *, struct kernel_vfs_path **, char [256], int *, int *,
+    struct vfs_path_walk *, struct unlink_lookup *);
 
 /* Parent and inode writers stabilize the name and its embedded open file.
  * The backend must still account for internal inode owners. */
@@ -7548,7 +7629,8 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     /* Only resolve the parent here. The final name remains protected by
      * the same namespace writer from lookup through removal. */
     walk.cached_prefix=true;
-    int result = rename_parent(start, root, input, &parent, name, &special, &trailing, &walk, true);
+    struct unlink_lookup lookup;
+    int result = rename_parent(start, root, input, &parent, name, &special, &trailing, &walk, &lookup);
     if (result) return result;
     if (special) {
         (void)kernel_vfs_path_release(&parent);
@@ -7563,7 +7645,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     /* Keep basename lookup and removal in one namespace operation; a racing
      * rename must not redirect unlink to the object's new name. */
     if (!directory) walk.component = &leaf;
-    result = path_lookup_locked_mode(parent, name, strlen(name), &path, 1, &walk, false, true, NULL);
+    result = path_lookup_locked_mode(parent, name, lookup.name_length, &path, 1, &walk, true, true, NULL);
     walk.component = NULL;
     if (result) goto Finish;
     if (directory && namespace_is_parallel(parent->file.mount->private_data) &&
@@ -7584,7 +7666,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
             result=namespace_nodes_lock(&directories,nodes,2);
             if (result) goto Finish;
             struct kernel_vfs_path *verified=NULL;
-            result=path_lookup_locked(parent,name,strlen(name),&verified);
+            result=path_lookup_locked(parent,name,lookup.name_length,&verified);
             if (result) goto Finish;
             if (verified==path) { (void)kernel_vfs_path_release(&verified);break; }
             namespace_guards_release(&directories);
@@ -7772,7 +7854,8 @@ int kernel_vfs_readlink(struct kernel_vfs_mount *mount, const char *path,
 static int rename_parent(struct kernel_vfs_path *start,
                           struct kernel_vfs_path *root, const char *input,
                           struct kernel_vfs_path **parent, char name[256],
-                          int *special, int *trailing, struct vfs_path_walk *walk, bool removing)
+                          int *special, int *trailing, struct vfs_path_walk *walk,
+                          struct unlink_lookup *removing)
 {
     if (!input[0]) return -KERNEL_ENOENT;
     size_t length = strlen(input), end = length, begin;
@@ -7782,6 +7865,7 @@ static int rename_parent(struct kernel_vfs_path *start,
     begin = end;
     while (begin && input[begin - 1U] != '/') begin--;
     if (end - begin > 255U) return -KERNEL_ENAMETOOLONG;
+    if (removing) removing->name_length=end-begin;
     memcpy(name, input + begin, end - begin);
     name[end - begin] = 0;
     *special = end==0 ? 3 : name[0]!='.' ? 0 :
@@ -7795,6 +7879,19 @@ static int rename_parent(struct kernel_vfs_path *start,
             if (result && kernel_vfs_path_release(parent)) __builtin_trap();
         }
         return result;
+    }
+    if (removing && root && !*special && !*trailing && length<=256U) {
+        size_t first=0;
+        while (first<begin && input[first]=='/') first++;
+        size_t last=first;
+        while (last<begin && input[last]!='/') last++;
+        size_t next=last;
+        while (next<begin && input[next]=='/') next++;
+        if (first<last) {
+            *parent=cached_mutation_parent(walk,&removing->storage,input[0]=='/' ? root : start,
+                input,length,&first,last,next);
+            if (*parent) return 0;
+        }
     }
     return resolve_object(start,root,input,begin,1,0,0,VFS_TRAILING_FOLLOW,parent,NULL,walk);
 }
@@ -7845,10 +7942,10 @@ static int vfs_rename_at(struct kernel_vfs_path *old_start,
         return -KERNEL_EINVAL;
     if (components) {
         result=rename_parent(old_start,root,old_input,&source_parent,components[0],
-            &old_special,&old_trailing,&walk,false);
+            &old_special,&old_trailing,&walk,NULL);
         if (result) goto Finish;
         result=rename_parent(new_start,root,new_input,&new_parent,components[1],
-            &new_special,&new_trailing,&walk,false);
+            &new_special,&new_trailing,&walk,NULL);
         if (result) goto Finish;
         old_component=components[0];
         missing=components[1];

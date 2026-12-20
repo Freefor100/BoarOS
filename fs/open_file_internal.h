@@ -132,12 +132,17 @@ enum kernel_open_file_status kernel_open_file_create_pipe(
 /* A cache hit supplies a fresh VFS file or a path-only reference. */
 void kernel_open_file_init_cached(struct kernel_open_file_description *file,
     struct kernel_heap *heap, enum kernel_open_file_kind kind, bool recycled);
-/* Like kernel_open_file_create_at, reusing *storage if non-NULL (consuming it on success). */
+/* The caller keeps unused storage on error. Only clean descriptions from
+ * the descriptor table have an initialized, idle offset lock. */
+struct kernel_open_file_storage {
+    struct kernel_open_file_description *storage;
+    bool recycled;
+};
 enum kernel_open_file_status kernel_open_file_create_at_storage(
     struct kernel_heap *heap, struct kernel_vfs_path *start,
     struct kernel_vfs_path *root, const char *path,
     const struct kernel_vfs_open_request *request,
-    struct kernel_open_file_description **storage,
+    struct kernel_open_file_storage *prealloc,
     struct kernel_open_file_description **owner, struct kernel_vfs_open_result *opened,
     int *linux_result);
 /* Release an open file description, optionally returning clean regular storage

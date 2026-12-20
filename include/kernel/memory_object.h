@@ -107,6 +107,11 @@ void kernel_memory_object_discard_new_page(
  * A successful lookup owns one page reference; a hole never allocates. */
 enum kernel_memory_object_status kernel_memory_object_find_page(
     struct kernel_memory_object *object, uint64_t page_index, uint64_t *physical_address);
+struct kernel_lock_guard;
+/* On a hit the caller holds the page index read lock through one nonfaulting
+ * copy. No page reference is transferred. On a miss the guard stays empty. */
+int kernel_memory_object_try_read_locked(struct kernel_memory_object *,
+    uint64_t index, struct kernel_lock_guard *, uint64_t *physical);
 /* Borrow already adopted backing without waiting or allocating. Selected
  * includes demand and fits one physical reference batch. Output references
  * are packed in bit order, and a nonempty result always includes demand. */

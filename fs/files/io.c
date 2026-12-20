@@ -384,13 +384,13 @@ static size_t memory_read_ready(struct kernel_mm *mm, struct kernel_vfs_node *no
     if (length>size-offset) length=size-offset;
     if (length>BOAROS_PAGE_SIZE-within) length=BOAROS_PAGE_SIZE-within;
     uint64_t physical;
-    if (!kernel_memory_object_try_borrow_adopted(object,offset>>BOAROS_PAGE_SHIFT,1,0,&physical))
+    KERNEL_LOCK_SCOPE(index);
+    if (!kernel_memory_object_try_read_locked(object,offset>>BOAROS_PAGE_SHIFT,&index,&physical))
         return 0;
     void *page;
     if (physical_page_map_owned(mm->allocator,physical,&page)) __builtin_trap();
     bool copied=memory_file_copy_ready(mm,user,(unsigned char *)page+within,
         physical,length,KERNEL_MM_WRITE);
-    if (physical_page_release(mm->allocator,physical)) __builtin_trap();
     return copied ? length : 0;
 }
 #endif
@@ -1232,19 +1232,25 @@ static bool read_cached_eof(struct kernel_open_file_description *file)
 {
     struct kernel_vfs_node *node=file->file.private_data;
     if (!node || __atomic_load_n(&file->offset,__ATOMIC_RELAXED)<kernel_vfs_node_size(node) ||
-        node->memory || node->hugetlb || node->instance->ops->data_file ||
-        !node->instance->page_cache || file->proc_page_stream) return false;
-    /* The offset owner and file length are stable until interrupts resume.
-     * Only an EOF that needs neither atime nor prediction work may stop here. */
-    KERNEL_IRQ_SCOPE(irq);
-    uint32_t flags=kernel_open_file_flags(file);
-    if ((flags&KERNEL_FILES_O_DIRECT) ||
-        (!(flags&KERNEL_FILES_O_NOATIME) && kernel_vfs_file_atime_enabled(&file->file)) ||
-        kernel_rwlock_busy_locked(&file->offset_lock.lock,1)) return false;
+        node->hugetlb || node->instance->ops->data_file || file->proc_page_stream ||
+        (!node->memory && !node->instance->page_cache)) return false;
+    uint32_t flags;
+    {
+        /* The offset and size must describe the same instant. EOF leaves
+         * the position unchanged, so no offset lock is needed afterwards. */
+        KERNEL_IRQ_SCOPE(irq);
+        flags=kernel_open_file_flags(file);
+        if ((flags&KERNEL_FILES_O_DIRECT) || kernel_rwlock_busy_locked(&file->offset_lock.lock,1) ||
+            file->offset<kernel_vfs_node_size(node)) return false;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-    if (file->read_sequential || file->readahead_cookie) return false;
+        if (file->read_sequential || file->readahead_cookie) return false;
 #endif
-    return file->offset>=kernel_vfs_node_size(node);
+        if (!node->memory)
+            return (flags&KERNEL_FILES_O_NOATIME) || !kernel_vfs_file_atime_enabled(&file->file);
+    }
+    /* The memory file may need write admission to update its access time. */
+    kernel_vfs_file_accessed(&file->file,flags);
+    return true;
 }
 #endif
 

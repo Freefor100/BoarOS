@@ -408,6 +408,12 @@ static void set_open_access(struct kernel_vfs_open_request *request, uint64_t fl
     if (flags & LINUX_O_PATH) request->flags |= KERNEL_VFS_OPEN_PATH_ONLY;
 }
 
+static void return_open_storage(struct kernel_files *files, struct kernel_open_file_storage *prealloc)
+{
+    if (prealloc->recycled) kernel_files_return_cached_description(files,prealloc->storage);
+    else kernel_heap_release(files->heap,prealloc->storage);
+}
+
 static enum kernel_files_status files_open(
     struct kernel_files *files,
     const struct kernel_fs_context *fs,
@@ -450,12 +456,7 @@ static enum kernel_files_status files_open(
         *linux_result = result;
         return KERNEL_FILES_STATUS_OK;
     }
-    struct preallocated_description {
-        struct kernel_files *files;
-        struct kernel_open_file_description *storage;
-        bool recycled;
-    };
-    struct preallocated_description prealloc = {.files = files};
+    struct kernel_open_file_storage prealloc = {0};
     size_t path_length = 0;
     bool path_copied = false;
 
@@ -526,9 +527,7 @@ static enum kernel_files_status files_open(
                         0, 0, NULL, linux_result);
                 }
                 if (fast < 0) {
-                    if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
-                    else kernel_heap_release(files->heap, prealloc.storage);
-                    prealloc.storage = NULL;
+                    return_open_storage(files,&prealloc);
                     KERNEL_FILES_NOTE(files, open_failures, 1);
                     *linux_result = fast;
                     return KERNEL_FILES_STATUS_OK;
@@ -540,10 +539,7 @@ static enum kernel_files_status files_open(
         uint32_t fd;
         files_status = kernel_files_find_free_fd(files, &fd, &result);
         if (files_status != KERNEL_FILES_STATUS_OK || result != 0) {
-            if (prealloc.storage) {
-                if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
-                else kernel_heap_release(files->heap, prealloc.storage);
-            }
+            if (prealloc.storage) return_open_storage(files,&prealloc);
             if (files_status != KERNEL_FILES_STATUS_OK) return files_status;
             KERNEL_FILES_NOTE(files, open_failures, 1);
             *linux_result = result;
@@ -584,10 +580,7 @@ static enum kernel_files_status files_open(
         if (!result && (resolve & KERNEL_VFS_RESOLVE_CACHED)) result=-KERNEL_EAGAIN;
     }
     if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK || result != 0) {
-        if (prealloc.storage) {
-            if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
-            else kernel_heap_release(files->heap, prealloc.storage);
-        }
+        if (prealloc.storage) return_open_storage(files,&prealloc);
         if (fs_status != KERNEL_FS_CONTEXT_STATUS_OK) {
             return KERNEL_FILES_STATUS_STATE;
         }
@@ -619,12 +612,8 @@ static enum kernel_files_status files_open(
         prealloc.recycled = prealloc.storage != NULL;
     }
     open_status=kernel_open_file_create_at_storage(files->heap,start,root,path,
-                        &request,&prealloc.storage,&description,&opened,&result);
-    if (prealloc.storage) {
-        if (prealloc.recycled) kernel_files_return_cached_description(files, prealloc.storage);
-        else kernel_heap_release(files->heap, prealloc.storage);
-        prealloc.storage = NULL;
-    }
+                        &request,&prealloc,&description,&opened,&result);
+    if (prealloc.storage) return_open_storage(files,&prealloc);
     pathless_link=opened.pathless_link;
     if (open_status==KERNEL_OPEN_FILE_STATUS_OK && result==-KERNEL_ENOENT && !resolve &&
         (request.flags & KERNEL_VFS_OPEN_FOLLOW) &&

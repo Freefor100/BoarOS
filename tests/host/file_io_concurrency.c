@@ -1942,7 +1942,23 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
     static const char nested[] = "/prefix-observation/sub/leaf";
     assert(!kernel_copy_to_user(&mm,0x100000,nested,sizeof(nested),&copied) && copied==sizeof(nested));
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,0,0,&result) && result==-KERNEL_ENOENT);
-    assert(!kernel_vfs_create(mount,nested,0600,&file) && !kernel_vfs_close(&file));
+    /* A cached prefix and a known miss still require a searchable ancestor
+     * and write permission on the final directory. The last recycled open
+     * above left its file position at seven. */
+    const unsigned create=O_WRONLY|O_CREAT|O_EXCL;
+    struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
+    const struct kernel_credentials *saved=kernel_credentials_override(&other);
+    assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result==-KERNEL_EACCES);
+    assert(kernel_credentials_override(saved)==&other);
+    assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result>=0);
+    int64_t created=result;
+    assert(!kernel_files_lseek(&local,created,0,SEEK_CUR,&result) && !result);
+    assert(!kernel_files_close(&local,created,&result) && !result);
+    assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result==-KERNEL_EEXIST);
+    saved=kernel_credentials_override(&other);
+    assert(kernel_vfs_unlink(mount,nested)==-KERNEL_EACCES);
+    assert(kernel_credentials_override(saved)==&other);
+    assert(kernel_vfs_unlink(mount,"/prefix-observation/sub/leaf/")==-KERNEL_ENOTDIR);
     /* Hold the only reusable path storage in an unrelated open. The
      * nested ext4 leaf still has a name entry, but needs a new path. */
     struct kernel_vfs_instance *instance=mount->private_data;

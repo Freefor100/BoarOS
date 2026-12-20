@@ -297,6 +297,12 @@ static void reservations(void)
     assert(!kernel_memory_object_prepare_page(objects[0],7,&page,&created)&&created);
     assert(allocations==calls);
     ((unsigned char *)access(page))[3]=0x59;
+    {
+        KERNEL_LOCK_SCOPE(read);
+        uint64_t physical;
+        assert(!kernel_memory_object_try_read_locked(objects[0],7,&read,&physical) && !read.lock);
+        assert(!kernel_memory_object_try_read_locked(objects[0],8,&read,&physical) && !read.lock);
+    }
     assert(!kernel_memory_object_preallocate(objects[0],0,40));
     /* Rejected mapping preparation cannot undo successful preallocation. */
     kernel_memory_object_finish_page(objects[0],7,page,0);
@@ -306,6 +312,14 @@ static void reservations(void)
     uint64_t before_allocations=allocations,before_pages=data_allocations;
     assert(!kernel_memory_object_preallocate(objects[0],0,40));
     assert(allocations==before_allocations&&data_allocations==before_pages);
+    {
+        KERNEL_LOCK_SCOPE(read);
+        uint64_t physical;
+        uint32_t refs;
+        assert(kernel_memory_object_try_read_locked(objects[0],7,&read,&physical) && read.lock);
+        assert(physical==page && ((unsigned char *)access(physical))[3]==0x59);
+        assert(!physical_page_reference_count(&pages,physical,&refs) && refs==1);
+    }
     kernel_memory_object_release(&objects[0]);assert(!pages.shared_anon_pages);
 }
 int main(void)
