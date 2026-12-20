@@ -750,6 +750,14 @@ static int epoll_setup_sigmask(
     return 0;
 }
 
+static void epoll_end_scan_locked(struct kernel_epoll *epoll)
+{
+    /* The pending suffix is already linked behind unvisited entries. */
+    epoll->pending_head = NULL;
+    epoll->scan_owner = NULL;
+    if (epoll->ready_head) epoll_notify(epoll);
+}
+
 static void epoll_scan_finish(struct kernel_epoll_wait_request *request)
 {
     struct kernel_epoll *epoll = request->epoll;
@@ -785,10 +793,7 @@ static void epoll_scan_finish(struct kernel_epoll_wait_request *request)
             }
             if (epoll_item_put_locked(item)) release = item;
         }
-        /* The pending suffix is already linked behind unvisited entries. */
-        epoll->pending_head = NULL;
-        epoll->scan_owner = 0;
-        if (epoll->ready_head) epoll_notify(epoll);
+        epoll_end_scan_locked(epoll);
     }
     epoll_state_release(&irq);
     if (release) kernel_heap_release(release->heap, release);
@@ -1024,7 +1029,15 @@ static int epoll_candidate_finish(struct kernel_epoll_wait_request *request,
             epoll_ready_add(epoll, item, true);
     }
     request->current = 0;
-    if (!request->observing) item->in_scan = 0;
+    if (!request->observing) {
+        item->in_scan = 0;
+        /* End the scan with the last commit. A subsequent notification
+         * belongs to the next scan even if releasing the target sleeps. */
+        if (!epoll->ready_head || epoll->ready_head == epoll->pending_head) {
+            request->scanning = 0;
+            epoll_end_scan_locked(epoll);
+        }
+    }
     int release = epoll_item_put_locked(item);
     epoll_state_release(&irq);
     if (release) kernel_heap_release(item->heap, item);
@@ -1145,6 +1158,7 @@ static int64_t epoll_deliver(struct kernel_epoll_wait_request *request,
         }
         /* 只有完整用户复制提交ET/ONESHOT；旧控制代次不能覆盖MOD。 */
         epoll_candidate_finish(request, &candidate, copied_event, 0);
+        if (!request->scanning) break;
     }
     epoll_scan_finish(request);
     return error ? error : (int64_t)(maximum - out.remaining);
@@ -1220,6 +1234,13 @@ static enum kernel_files_status epoll_pwait_deadline(
     }
     epoll = epoll_file->epoll;
 
+    /* The file pin keeps the instance live. A zero-timeout query has no
+     * waiter to publish and an empty list needs no abort registration. */
+    if (immediate && !__atomic_load_n(&epoll->ready_head, __ATOMIC_ACQUIRE)) {
+        *linux_result = 0;
+        if (kernel_open_file_release(&epoll_file) != KERNEL_OPEN_FILE_STATUS_OK) __builtin_trap();
+        goto finish;
+    }
     request = (struct kernel_epoll_wait_request){.task = task, .epoll = epoll, .file = epoll_file};
     if (kernel_task_epoll_register(task, &request, &request.previous) != KERNEL_TASK_STATUS_OK) __builtin_trap();
 
@@ -1248,8 +1269,8 @@ static enum kernel_files_status epoll_pwait_deadline(
                 kernel_wait_prepare(&epoll->wait_queue,0,1,&token);
             if (sched_status == KERNEL_SCHEDULER_STATUS_OK) {
                 uintptr_t interrupts=epoll_state_unlock_wait(&saved_intr);
-                sched_status = kernel_wait_park(&token, &wake_reason);
-                if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+                sched_status = kernel_wait_park_and_finish(&token, &wake_reason);
+                if (sched_status && kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
                 arch_interrupt_restore(interrupts);
             }
             epoll_state_release(&saved_intr);

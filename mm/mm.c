@@ -86,6 +86,7 @@ struct kernel_mm_file_source {
     _Atomic uint32_t operations;
     int draining;
     struct kernel_mm_file_source *fork_peer;
+    uint64_t reclaim_cursor;
 };
 
 struct mm_huge_map {
@@ -230,7 +231,7 @@ struct kernel_mm_record {
     size_t resident_count;
     unsigned resident_bucket_shift;
     unsigned alias_resident_count;
-    uint64_t private_read_window_end, private_read_window_generation;
+    uint64_t file_read_window_end, file_read_window_generation;
     struct kernel_mm_elf_source *elf_sources;
     struct kernel_open_file_description *executable_file;
     uint32_t future_lock_flags;
@@ -8491,10 +8492,10 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
             /* A second adjacent demand in the same VMA justifies extending
              * its window. Keep prediction and PTE publication in one scope. */
             *sequential = complete && address == first &&
-                record->private_read_window_end == address &&
-                record->private_read_window_generation == view->generation;
-            record->private_read_window_end = complete && limit < vma->end ? limit : 0;
-            record->private_read_window_generation = view->generation;
+                record->file_read_window_end == address &&
+                record->file_read_window_generation == view->generation;
+            record->file_read_window_end = complete && limit < vma->end ? limit : 0;
+            record->file_read_window_generation = view->generation;
         }
         if (complete && !shared) {
             *begin = first;
@@ -8575,6 +8576,56 @@ static int file_fault_read_window(const struct kernel_vma *vma, uint32_t access)
         KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
 }
 
+/* A long-lived shared mapping can hold every clean page by its alias alone.
+ * Under pressure walk an older part of this mapping, outside the current
+ * fault window. The MM writer stabilizes the VMA and all resident records.
+ * Keep the source borrowed across the switch to the cache lock. */
+static __attribute__((noinline)) void reclaim_mapped_read_window(
+    struct mm_operation *operation, const struct fault_vma *view, uint64_t address)
+{
+    struct kernel_mm_record *record = operation->record;
+    const struct kernel_vma *vma = &view->vma;
+    struct kernel_mm_file_source *source = vma->backing_owner;
+    struct physical_page_allocator *allocator = record->space.allocator;
+    const uint64_t window = KERNEL_PAGE_CACHE_STREAM_BASE_PAGES * BOAROS_PAGE_SIZE;
+    if (physical_page_available(allocator) > physical_page_total(allocator) / 25 +
+            2 * KERNEL_PAGE_CACHE_STREAM_BASE_PAGES ||
+        (vma->flags & (KERNEL_VMA_LOCK_MASK | KERNEL_VMA_USERFAULT_MISSING)) ||
+        (vma->permissions & (KERNEL_MM_WRITE | KERNEL_MM_EXECUTE)) ||
+        vma->end - vma->start <= 2 * window) return;
+    if (operation->shared) {
+        if (!kernel_rwlock_try_upgrade(&operation->guard)) return;
+        operation->shared = 0;
+    }
+    if (kernel_vma_set_generation(record->vmas) != view->generation) return;
+    uint64_t cursor = source->reclaim_cursor;
+    if (cursor < vma->start || cursor >= vma->end) cursor = vma->start;
+    uint64_t first, end;
+    {
+        KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
+        if (__atomic_load_n(&record->access_pins, __ATOMIC_RELAXED)) return;
+        if (arch_mmu_user_next_owned(&record->space, &cursor, vma->end, &first)) {
+            cursor = vma->start;
+            if (arch_mmu_user_next_owned(&record->space, &cursor, vma->end, &first)) return;
+        }
+        end = first + 4 * window;
+        if (end > vma->end) end = vma->end;
+        if (first <= address + window && end + window > address) {
+            source->reclaim_cursor = address + window;
+            return;
+        }
+    }
+    source->reclaim_cursor = end;
+    if (unmap_space_range_mode(record, first, end, 0)) return;
+    mm_operation_release(operation);
+    /* Only clean pages with no remaining mapping, reader or pin qualify.
+     * The file mapping survives and a later fault reloads its contents. */
+    uint64_t offset = vma->backing_offset + (first - vma->start);
+    kernel_page_cache_dontneed(kernel_open_file_page_cache(source->file),
+        kernel_open_file_node(source->file), offset >> BOAROS_PAGE_SHIFT,
+        (offset + (end - first) - 1) >> BOAROS_PAGE_SHIFT);
+}
+
 /* File-map preparation is independent of ELF/anonymous faults. Keep its
  * retirement and COW storage off the nested ELF-read stack. */
 static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct mm_operation *operation,
@@ -8611,6 +8662,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
     uint32_t targets = 0;
     int shared = vma->kind == KERNEL_VMA_KIND_FILE_SHARED;
     int disk = !kernel_open_file_memory_backed(file);
+    int read_window = file_fault_read_window(vma,access);
     int track_resident = shared || !disk;
     int continuous_cow = 0;
     int absent = 0;
@@ -8638,10 +8690,10 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
                     uint64_t first = address;
                     int sequential = 0;
                     uint64_t end = map_file_neighbours(operation,file,NULL,view,address,&first,
-                        &batch,&targets,NULL,1, shared ? NULL : &sequential);
+                        &batch,&targets,NULL,1, &sequential);
                     if (end) {
-                        enum { PRIVATE_READY_WINDOWS = 4 };
-                        for (unsigned window = 1; sequential && window < PRIVATE_READY_WINDOWS && end < vma->end; window++) {
+                        enum { FILE_READY_WINDOWS = 4 };
+                        for (unsigned window = 1; sequential && window < FILE_READY_WINDOWS && end < vma->end; window++) {
                             uint64_t next_start = end;
                             uint32_t next_targets = 0;
                             sequential = 0;
@@ -8672,6 +8724,13 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
         if (kernel_open_file_try_prepare_disk_mapping_page(file,offset >> BOAROS_PAGE_SHIFT,&source)) {
             replacement = source.address;
             if (shared || !operation->shared) mm_operation_release(operation);
+        } else if (!operation->populate && !operation->fault_pin) {
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+            if (read_window == KERNEL_PAGE_CACHE_FAULT_READ_AHEAD &&
+                vma->end - address >= KERNEL_PAGE_CACHE_STREAM_BASE_PAGES * BOAROS_PAGE_SIZE)
+                read_window = KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
+#endif
+            if (shared) reclaim_mapped_read_window(operation, view, address);
         }
         goto prepare_page;
     }
@@ -8795,7 +8854,7 @@ prepare_page:
         if (operation->guard.lock) mm_operation_release(operation);
         if (!cookie) {
             int error = kernel_open_file_prepare_mapping_page(file,offset >> BOAROS_PAGE_SHIFT,
-                file_fault_read_window(vma,access),&source);
+                read_window,&source);
             status = !error ? KERNEL_MM_STATUS_OK : error == -KERNEL_EBUSY ? KERNEL_MM_STATUS_CONFLICT :
                 error == -KERNEL_ENOMEM ? KERNEL_MM_STATUS_NO_MEMORY : KERNEL_MM_STATUS_BUS_FAULT;
             if (status == KERNEL_MM_STATUS_OK) {

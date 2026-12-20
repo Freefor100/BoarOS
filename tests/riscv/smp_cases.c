@@ -1103,7 +1103,7 @@ void riscv_smp_test_poll(void)
       for (struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next)
           require(!cpu->runqueue.count, "test-ready-owner-baseline");
       require(!scheduler.all_tasks && !scheduler.task_count &&
-              !scheduler.deadline_root && !scheduler.exited_head &&
+              !scheduler.deadlines[0].root && !scheduler.exited_head &&
               !scheduler.retired_pending && !scheduler.retired_tasks && !scheduler.controlled_owners &&
               !kernel_cpu_current()->switch_previous, "test-scheduler-owner-baseline"); }
     require(physical_page_available(allocator) == baseline, "test-page-baseline");

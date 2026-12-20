@@ -126,20 +126,29 @@ static struct kernel_task *deadline_remove_node(struct kernel_task *root,
     return deadline_balance(next);
 }
 
-/* Return whether CPU0 needs to reprogram its wait timer. */
-int deadline_index_insert(struct kernel_task *task)
+static struct kernel_task *first_waiter(unsigned cpu)
+{
+    struct kernel_task *task = scheduler.deadlines[cpu].root;
+    while (task && task->deadline_left) task = task->deadline_left;
+    return task;
+}
+
+/* The owner is fixed from insertion to removal, independent of which
+ * CPU wakes the task. Zero denotes no index, owner IDs are stored plus one. */
+static int insert_waiter(struct kernel_task *task, unsigned cpu)
 {
     if (task == 0 || task->wait.deadline == 0U ||
         task->deadline_indexed) __builtin_trap();
     task->deadline_left = 0;
     task->deadline_right = 0;
     task->deadline_height = 1;
-    task->deadline_indexed = 1U;
-    scheduler.deadline_root =
-        deadline_insert_node(scheduler.deadline_root, task);
+    task->deadline_indexed = cpu + 1U;
+    struct kernel_task **root = &scheduler.deadlines[cpu].root;
+    *root = deadline_insert_node(*root, task);
 #if BOAROS_USER_SMP
-    if (!scheduler.wait_deadline || task->wait.deadline<scheduler.wait_deadline) {
-        __atomic_store_n(&scheduler.wait_deadline,task->wait.deadline,__ATOMIC_RELEASE);
+    uint64_t *key = &scheduler.deadlines[cpu].first;
+    if (!*key || task->wait.deadline < *key) {
+        __atomic_store_n(key,task->wait.deadline,__ATOMIC_RELEASE);
         return 1;
     }
     return 0;
@@ -150,15 +159,22 @@ int deadline_index_insert(struct kernel_task *task)
 #endif
 }
 
+int deadline_index_insert(struct kernel_task *task)
+{
+    return insert_waiter(task,0);
+}
+
 void deadline_index_remove(struct kernel_task *task)
 {
     if (task == 0 || !task->deadline_indexed) return;
-    scheduler.deadline_root =
-        deadline_remove_node(scheduler.deadline_root, task);
+    unsigned cpu = task->deadline_indexed - 1U;
+    struct kernel_task **root = &scheduler.deadlines[cpu].root;
+    *root = deadline_remove_node(*root, task);
 #if BOAROS_USER_SMP
-    if (task->wait.deadline==scheduler.wait_deadline) {
-        struct kernel_task *first=deadline_index_first();
-        __atomic_store_n(&scheduler.wait_deadline,first?first->wait.deadline:0,__ATOMIC_RELEASE);
+    uint64_t *key = &scheduler.deadlines[cpu].first;
+    if (task->wait.deadline == *key) {
+        struct kernel_task *first = first_waiter(cpu);
+        __atomic_store_n(key,first ? first->wait.deadline : 0,__ATOMIC_RELEASE);
     }
 #endif
     task->deadline_left = 0;
@@ -169,9 +185,7 @@ void deadline_index_remove(struct kernel_task *task)
 
 struct kernel_task *deadline_index_first(void)
 {
-    struct kernel_task *task = scheduler.deadline_root;
-    while (task != 0 && task->deadline_left != 0) task = task->deadline_left;
-    return task;
+    return first_waiter(0);
 }
 
 /* STOPPED tasks are indexed until SIGCONT/SIGKILL moves them to READY. */
@@ -287,11 +301,18 @@ void kernel_wait_backend_commit(struct kernel_task *task, uint64_t deadline, int
 #endif
     if (task->wait.deadline != deadline || task->wait.interruptible != (uint32_t)interruptible) __builtin_trap();
     if (deadline) {
-        int advanced=deadline_index_insert(task);
+        unsigned cpu = 0;
+#if BOAROS_USER_SMP
+        /* The blocking switch programs this CPU's next event. Other clock
+         * domains share CPU0 with the wall-clock adjustment path. */
+        if (task->wait.convert_deadline == kernel_time_deadline_from_monotonic)
+            cpu = kernel_cpu_current()->logical_id;
+#endif
+        int advanced=insert_waiter(task,cpu);
 #if BOAROS_MAX_CPUS > 1
         /* An already-armed earlier deadline will process this waiter too.
          * Only the first insertion or a strictly earlier one needs an IPI. */
-        if (advanced && kernel_cpu_current()->logical_id)
+        if (advanced && !cpu && kernel_cpu_current()->logical_id)
             kernel_cpu_notify(arch_smp_cpu(0), ARCH_IPI_DEADLINE);
 #else
         (void)advanced;
@@ -370,18 +391,14 @@ void scheduler_wake_task(struct kernel_task *task, uint32_t reason)
     (void)kernel_wait_notify(&token, reason);
 }
 
-enum kernel_scheduler_status kernel_scheduler_expire_deadlines(uint64_t now)
+void scheduler_expire_waiters(unsigned cpu, uint64_t now)
 {
-    COST_SCOPE(cost_deadline, DEADLINE_TICKS);
-    COST_ADD(DEADLINE_PASSES, 1);
-    if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
-    if (arch_interrupt_is_enabled()) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     for (;;) {
         int done = 0;
         {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
             for (unsigned n = 0; n < 16; n++) {
-                struct kernel_task *task = deadline_index_first();
+                struct kernel_task *task = first_waiter(cpu);
                 if (!task || (int64_t)(now - task->wait.deadline) < 0) { done = 1; break; }
                 struct kernel_wait_token token = {task, kernel_wait_record_generation(&task->wait)};
                 COST_ADD(DEADLINE_VISITS, 1);
@@ -390,6 +407,15 @@ enum kernel_scheduler_status kernel_scheduler_expire_deadlines(uint64_t now)
         }
         if (done) break;
     }
+}
+
+enum kernel_scheduler_status kernel_scheduler_expire_deadlines(uint64_t now)
+{
+    COST_SCOPE(cost_deadline, DEADLINE_TICKS);
+    COST_ADD(DEADLINE_PASSES, 1);
+    if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
+    if (arch_interrupt_is_enabled()) return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    scheduler_expire_waiters(0,now);
     /* 协议和信号业务回调不能进入调度raw域。 */
     uint64_t event=kernel_timer_fd_deadline();
     if (event && (int64_t)(now-event)>=0) kernel_timer_fd_expire(now);
@@ -474,6 +500,8 @@ static void reindex_clock_waits_locked(
             task->wait.clock_deadline,&task->wait.deadline);
         if (status==KERNEL_TIME_STATUS_DEADLINE_PASSED) task->wait.deadline=arch_time_read()+1;
         else if (status!=KERNEL_TIME_STATUS_OK) __builtin_trap();
+        /* Clock changes rearm the shared timer; fold changed waits back
+         * into that index. A stale local timer will find no such waiter. */
         deadline_index_insert(task);
     }
 }

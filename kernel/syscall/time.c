@@ -512,7 +512,7 @@ enum kernel_syscall_status syscall_handle_restart_syscall(
  * point retains its absolute clock domain, the sleep blocks on the
  * timer deadline on the calling CPU, and a signal wake records an internal
  * restart until the common user-return path selects handler EINTR or
- * no-handler restart. Deadline publication notifies CPU0 to rearm its timer.
+ * no-handler restart. Monotonic waits can use the blocking CPU's timer.
  */
 enum kernel_syscall_status syscall_handle_sleep_for(
     struct kernel_task *caller,

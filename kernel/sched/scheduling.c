@@ -1402,20 +1402,20 @@ struct kernel_task *scheduler_select_next_locked(struct kernel_cpu *cpu,
     return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next,parked),parked));
 }
 
-/* CPU0 handles the global expiry queues even when it cannot switch tasks.
- * Secondary CPUs only need their own scheduling deadlines. A consumed
- * budget only needs the pending reschedule flag. */
+/* Every CPU folds its local waits into the scheduling deadline. CPU0
+ * additionally owns the wall timers and the shared timeout queue. */
 static uint64_t event_deadline_locked(struct kernel_cpu *cpu,uint64_t deadline)
 {
+#if BOAROS_USER_SMP
+    uint64_t first = __atomic_load_n(&scheduler.deadlines[cpu->logical_id].first,__ATOMIC_ACQUIRE);
+    if (first && (!deadline || first < deadline)) deadline = first;
+    if (cpu->logical_id) return deadline;
+#else
 #if BOAROS_MAX_CPUS > 1
     if (cpu->logical_id) return deadline;
 #else
     (void)cpu;
 #endif
-#if BOAROS_USER_SMP
-    uint64_t wait_deadline=__atomic_load_n(&scheduler.wait_deadline,__ATOMIC_ACQUIRE);
-    if (wait_deadline && (!deadline || wait_deadline < deadline)) deadline=wait_deadline;
-#else
     struct kernel_task *blocked = deadline_index_first();
     if (blocked != 0 && (!deadline || blocked->wait.deadline < deadline))
         deadline = blocked->wait.deadline;

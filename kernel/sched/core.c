@@ -1089,7 +1089,7 @@ enum kernel_scheduler_status kernel_scheduler_init(
     (void)kernel_cpu_consume_schedule(kernel_cpu_current());
     scheduler.exited_head = 0;
     scheduler.exited_tail = 0;
-    scheduler.deadline_root = 0;
+    memset(scheduler.deadlines, 0, sizeof(scheduler.deadlines));
     kernel_stack_slots_reset();
     scheduler.stopped_head = 0;
     scheduler.stopped_tail = 0;
@@ -1596,6 +1596,16 @@ enum kernel_scheduler_status kernel_scheduler_on_tick(uint64_t elapsed_ticks)
     if (scheduler_failure() != KERNEL_SCHEDULER_STATUS_OK) return scheduler_failure();
     enum kernel_scheduler_status status = check_running_on_cpu(kernel_cpu_current());
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
+#if BOAROS_USER_SMP
+    unsigned cpu = kernel_cpu_current()->logical_id;
+    if (cpu) {
+        uint64_t next = __atomic_load_n(&scheduler.deadlines[cpu].first,__ATOMIC_ACQUIRE);
+        if (next) {
+            uint64_t now = kernel_wait_backend_time();
+            if ((int64_t)(now-next) >= 0) scheduler_expire_waiters(cpu,now);
+        }
+    }
+#endif
     if (elapsed_ticks
 #if BOAROS_MAX_CPUS > 1
         && kernel_cpu_current()->logical_id == 0

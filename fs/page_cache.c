@@ -4335,7 +4335,9 @@ static enum kernel_page_cache_status get_page(
 {
     if (!physical_address || !valid_bytes) return KERNEL_PAGE_CACHE_STATUS_INVALID_ARGUMENT;
     struct kernel_page_cache_read_page page = {0};
-    enum kernel_page_cache_status status = get_batch(cache,file,page_index,&page,1,no_reuse,read_window,true,0);
+    unsigned pages = read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND ?
+        KERNEL_PAGE_CACHE_STREAM_BASE_PAGES : 0;
+    enum kernel_page_cache_status status = get_batch(cache,file,page_index,&page,1,no_reuse,read_window,true,pages);
     if (!status) {
         if (page.entry && physical_page_acquire(cache->allocator, page.physical_address)) __builtin_trap();
         *physical_address = page.physical_address;
@@ -5094,6 +5096,21 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
         size_t tail=(size_t)bytes&BOAROS_PAGE_MASK;
         if (available!=limit || !tail) tail=BOAROS_PAGE_SIZE;
         struct kernel_page_cache_entry *next=NULL;
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+        /* Enlarge a mapped read only after a nearby access. The same
+         * lower-bound lookup identifies both the demand and its neighbours.
+         * Random/no-reuse mappings have already disabled speculation. */
+        if (limit && take_physical && request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND) {
+            next = index_at_or_after(node, first);
+            if (!next || next->page_index - first >= request->demand_pages) {
+                struct kernel_page_cache_entry *prev = next ?
+                    RB_PREV(kernel_page_cache_tree, &node->cache_pages, next) :
+                    RB_MAX(kernel_page_cache_tree, &node->cache_pages);
+                if (!prev || first - prev->page_index > request->demand_pages)
+                    request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
+            }
+        } else
+#endif
         if (limit)
             next=request->count==1?index_find_scalar(node,first):index_at_or_after(node,first);
         for (;i<limit;i++) {

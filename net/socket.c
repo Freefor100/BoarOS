@@ -8523,8 +8523,12 @@ static int protocol_request(struct kernel_socket_write_request *request,enum soc
     unsigned cpu=tcp_socket_cpu(request->socket);
     if (cpu) {
         struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        /* A loopback sender has to wait for completion either way. Join the
+         * existing owner lock queue instead of parking on a second queue
+         * and making the worker acquire the same lock on the caller's behalf. */
+        int local_stream = operation==SOCKET_PROTOCOL_STREAM && request->socket->tcp_loopback;
         if ((operation==SOCKET_PROTOCOL_STREAM || kernel_cpu_current()->logical_id==cpu) &&
-            tcp_owner_lock(&protocol,owner,1)) {
+            tcp_owner_lock(&protocol,owner,!local_stream)) {
 #if BOAROS_COST_DIAGNOSTICS
             owner_locked = 1;
 #endif

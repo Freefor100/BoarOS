@@ -77,10 +77,14 @@ struct kernel_scheduler {
     struct kernel_rt_configuration rt_configuration;
     struct kernel_task *exited_head;
     struct kernel_task *exited_tail;
-    struct kernel_task *deadline_root;
+    /* The wait domain serializes all edits. Each CPU only samples its
+     * earliest key when programming the local timer. */
+    struct {
+        struct kernel_task *root;
 #if BOAROS_USER_SMP
-    uint64_t wait_deadline;
+        uint64_t first;
 #endif
+    } deadlines[BOAROS_MAX_CPUS];
     struct kernel_task *stopped_head;
     struct kernel_task *stopped_tail;
     struct kernel_task *init_task;
@@ -315,6 +319,7 @@ void ready_append(struct kernel_task *thread);
 int scheduler_forget_task_locked(struct kernel_task *, struct kernel_wait_cursor *);
 void scheduler_forget_task(struct kernel_task *thread);
 int deadline_index_insert(struct kernel_task *task);
+void scheduler_expire_waiters(unsigned cpu, uint64_t now);
 void deadline_index_remove(struct kernel_task *task);
 struct kernel_task *deadline_index_first(void);
 enum kernel_scheduler_status scheduler_switch_current_away(
