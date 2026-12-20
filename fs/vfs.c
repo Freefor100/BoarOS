@@ -933,13 +933,20 @@ static inline void serial_namespace_write_begin(struct kernel_vfs_instance *inst
         namespace_write_begin(guard, &instance->namespace_seq);
 }
 
+/* Device discovery can publish a whole set of names without walking paths. */
+void kernel_vfs_serial_writer_lock(struct kernel_vfs_mount *mount, struct kernel_vfs_namespace_guard *guard)
+{
+    kernel_vfs_namespace_lock(mount,guard);
+    serial_namespace_write_begin(mount->private_data,guard);
+}
+
 static void namespace_node_lock(struct kernel_vfs_node *node,
     struct kernel_vfs_namespace_guard *guard, int write)
 {
     struct kernel_vfs_instance *instance = node->instance;
     if (!namespace_is_parallel(instance)) {
-        kernel_vfs_namespace_lock(node->mount, guard);
-        if (write) serial_namespace_write_begin(instance, guard);
+        if (write) kernel_vfs_serial_writer_lock(node->mount,guard);
+        else kernel_vfs_namespace_lock(node->mount,guard);
         return;
     }
     if (kernel_lock_held(&node->namespace_lock, write)) return;
@@ -3036,13 +3043,6 @@ static struct kernel_vfs_dentry *path_balance(struct kernel_vfs_dentry *node)
     }
     return node;
 }
-static uint32_t dentry_name_hash(const char *name, size_t length)
-{
-    uint32_t hash = UINT32_C(2166136261);
-    for (size_t i = 0; i < length; i++)
-        hash = (hash ^ (uint8_t)name[i]) * UINT32_C(16777619);
-    return hash;
-}
 
 static int dentry_name_order(const struct kernel_vfs_dentry *left,
                              const struct kernel_vfs_dentry *right)
@@ -3173,13 +3173,13 @@ static struct kernel_vfs_dentry *find_child_name_hashed(struct kernel_vfs_dentry
 {
     struct kernel_vfs_dentry *path=parent->children;
     if (!path) {
-        if (hash_out) *hash_out=dentry_name_hash(name,length);
+        if (hash_out) *hash_out=vfs_name_hash(name,length);
         return NULL;
     }
     struct kernel_vfs_dentry *hint=__atomic_load_n(&parent->lookup_hint,__ATOMIC_RELAXED);
     if (hint && !strncmp(name,hint->name,length) && !hint->name[length])
         return hint;
-    uint32_t hash=dentry_name_hash(name,length);
+    uint32_t hash=vfs_name_hash(name,length);
     if (hash_out) *hash_out=hash;
     while (path) {
         int order;
@@ -3250,7 +3250,7 @@ static void index_path(struct kernel_vfs_instance *instance,struct kernel_vfs_de
 {
     struct kernel_vfs_dentry *parent=path->parent;
     if (parent) {
-        path->name_hash=dentry_name_hash(path->name,name_length);
+        path->name_hash=vfs_name_hash(path->name,name_length);
         KERNEL_TASK_LOCK_SCOPE(names,&parent->names_lock);
         parent->children=path_index_insert(parent->children,path);
         if (parent->names_published!=UINT32_MAX) parent->names_published++;
@@ -3538,17 +3538,20 @@ static inline bool cached_directory_search(struct kernel_vfs_instance *instance,
     return true;
 }
 
-/* The caller holds VFS state and has checked the parent's search permission.
- * Keep the mounted root directly. Stacked mounts use the full crossing loop. */
+/* The state lock pins an attached root for a cached open. A walker
+ * continuing outside this scope needs its own reference. */
 static struct kernel_vfs_path *cached_mount_edge_locked(struct kernel_vfs_mount *mount,
-    struct kernel_vfs_dentry *child)
+    struct kernel_vfs_dentry *child, bool retain)
 {
     struct kernel_vfs_path *edge=find_location(mount,child);
     struct kernel_vfs_mount *mounted=edge ? edge->mounted_here : NULL;
     struct kernel_vfs_path *root=mounted ? mounted->root_path : NULL;
     if (!root || root->mounted_here ||
-        ((struct kernel_vfs_instance *)mounted->private_data)->quiescing ||
-        kernel_vfs_path_acquire(root)) return NULL;
+        ((struct kernel_vfs_instance *)mounted->private_data)->quiescing) return NULL;
+    if (retain) {
+        if (kernel_vfs_path_acquire(root)) return NULL;
+    } else if (__atomic_load_n(&root->references,__ATOMIC_ACQUIRE) & VFS_PATH_CLOSING)
+        return NULL;
     return root;
 }
 
@@ -3652,12 +3655,13 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
         if (!child || (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR ||
             child==mount->root_dentry || child==root_dentry) break;
         if (child->mountpoint_seen) {
-            if (edge_out && mount_edge_out) {
-                struct kernel_vfs_path *mounted_root=cached_mount_edge_locked(mount,child);
+            if (edge_out) {
+                struct kernel_vfs_path *mounted_root=cached_mount_edge_locked(mount,child,
+                    mount_edge_out != NULL);
                 if (mounted_root) {
                     *end_io=end;
                     *cursor_io=cursor;
-                    *mount_edge_out=true;
+                    if (mount_edge_out) *mount_edge_out=true;
                     *edge_out=mounted_root;
                     return NULL;
                 }
@@ -3710,7 +3714,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
         return NULL;
     }
     if (!walk->final_write && (parallel || !walk->terminal) &&
-        end==length && end>begin && end-begin<=255U &&
+        cursor==length && end>begin && end-begin<=255U &&
         !(path[begin]=='.' && (end-begin==1 || (end-begin==2 && path[begin+1]=='.')))) {
         uint32_t dir_seq=0;
         if (cached_directory_search(instance,parent,cred,parallel,&dir_seq)) {
@@ -3730,7 +3734,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
             if (child && child->mountpoint_seen && !walk->resolve && !walk->stat &&
                 !walk->mkdir && !walk->create_parent && child!=mount->root_dentry &&
                 child!=walk->root->dentry && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR) {
-                *leaf=cached_mount_edge_locked(mount,child);
+                *leaf=cached_mount_edge_locked(mount,child,true);
                 if (*leaf) {
                     part->mount_edge=true;
                     part->end=end;
@@ -3738,7 +3742,7 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
                     return NULL;
                 }
             }
-            if (child && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
+            if (end==length && child && (child->file.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
                 child!=mount->root_dentry && child!=walk->root->dentry &&
                 !__atomic_load_n(&child->mountpoint_seen,__ATOMIC_ACQUIRE)) {
                 if (walk->terminal && !dentry_acquire(child)) {
@@ -3969,29 +3973,44 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kerne
     if (!kernel_fs_context_borrow_locked(fs, &root, &cwd, NULL)) return 0;
     struct kernel_vfs_path *start = absolute ? root : directory ? directory : cwd;
     if (!start || !start->file.mount || !start->file.mount->private_data) return 0;
-    struct kernel_vfs_mount *mount = start->file.mount;
-    struct kernel_vfs_instance *instance = mount->private_data;
-    if (mount->paths_closing ||
-        instance->quiescing || !instance->ops->owns_dentry_names ||
-        !instance->ops->access_cached || instance->ops->permission ||
-        instance->ops->prepare_access ||
-        kernel_vfs_namespace_requires_cpu0(mount) ||
-        (instance->ops->error && instance->ops->error(instance)))
-        return 0;
+    struct kernel_vfs_mount *mount;
+    struct kernel_vfs_instance *instance;
+    struct kernel_vfs_dentry *parent;
+    bool parallel, parent_checked;
+    uint32_t serial_seq, dir_seq = 0;
+    /* Continue across one cached mount edge while the topology is pinned.
+     * Validate the source namespace before switching to the mounted view. */
+    for (bool crossed = false; ; crossed = true) {
+        mount = start->file.mount;
+        instance = mount->private_data;
+        if (mount->paths_closing ||
+            instance->quiescing || !instance->ops->owns_dentry_names ||
+            !instance->ops->access_cached || instance->ops->permission ||
+            instance->ops->prepare_access ||
+            (kernel_vfs_namespace_requires_cpu0(mount) && kernel_cpu_logical_id()) ||
+            (instance->ops->error && instance->ops->error(instance)))
+            return 0;
 
-    bool parallel = namespace_is_parallel(instance);
-    uint32_t serial_seq = 0;
-    if (!parallel) {
-        serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
-        if (serial_seq & 1U) return 0;
+        parallel = namespace_is_parallel(instance);
+        serial_seq = 0;
+        if (!parallel) {
+            serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
+            if (serial_seq & 1U) return 0;
+        }
+
+        struct kernel_vfs_path *edge = NULL;
+        parent = walk_cached_directories_locked(
+            mount, instance, start->dentry, root->dentry, cred, parallel, false,
+            path, length, &begin, &end, &cursor, crossed ? NULL : &edge, NULL,
+            &parent_checked, &dir_seq);
+        if (!edge) break;
+        if (!parallel && vfs_seq_read_retry(&instance->namespace_seq,serial_seq)) return 0;
+        start = edge;
+        begin = cursor;
+        while (cursor < length && path[cursor] != '/') cursor++;
+        end = cursor;
+        while (cursor < length && path[cursor] == '/') cursor++;
     }
-
-    bool parent_checked = false;
-    uint32_t dir_seq = 0;
-    struct kernel_vfs_dentry *parent = walk_cached_directories_locked(
-        mount, instance, start->dentry, root->dentry, cred, parallel, false,
-        path, length, &begin, &end, &cursor, NULL, NULL,
-        &parent_checked, &dir_seq);
     if (!parent || end != length || end <= begin || end - begin > 255U) return 0;
     size_t leaf_len = end - begin;
     if (path[begin] == '.' && (leaf_len == 1 || (leaf_len == 2 && path[begin + 1] == '.')))
@@ -6022,16 +6041,29 @@ static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node 
         if (status==KERNEL_MEMORY_OBJECT_NO_SPACE) return -KERNEL_ENOSPC;
         if (status==KERNEL_MEMORY_OBJECT_NO_MEMORY) return -KERNEL_ENOMEM;
         if (status) __builtin_trap();
-        kernel_lock_release(&io);
-        if (!kernel_vfs_write_source_prepare(source,count,&view)) {
-            kernel_memory_object_finish_page(node->memory,index,address,0);
-            return source->staging_error;
-        }
-        count=view.size;
-        kernel_vfs_node_lock(node,&io,1);
         void *page;
         if (physical_page_map_owned(allocator,address,&page)) __builtin_trap();
-        kernel_vfs_write_source_copy_view(source,(unsigned char *)page+start,&view);
+        unsigned char *target=(unsigned char *)page+start;
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+        uint64_t user=0;
+        if (source->mm && !source->direct &&
+            kernel_uaccess_iov_contiguous(&source->user,count,&user)==count &&
+            memory_file_copy_ready(source->mm,user,target,address,count,KERNEL_MM_READ)) {
+            kernel_vfs_write_source_advance(source,count);
+            COST_ADD(COPY_FROM_USER,count);
+            COST_IO_ADD(3,count);
+        } else
+#endif
+        {
+            kernel_lock_release(&io);
+            if (!kernel_vfs_write_source_prepare(source,count,&view)) {
+                kernel_memory_object_finish_page(node->memory,index,address,0);
+                return source->staging_error;
+            }
+            count=view.size;
+            kernel_vfs_node_lock(node,&io,1);
+            kernel_vfs_write_source_copy_view(source,target,&view);
+        }
         node->instance->ops->memory_written(node,offset+count);
         kernel_lock_release(&io);
         kernel_vfs_write_source_finish(source,&view);
@@ -7497,6 +7529,9 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     while (*non_slash=='/') ++non_slash;
     if (non_slash!=input && !*non_slash)
         return directory ? -KERNEL_EBUSY : -KERNEL_EISDIR;
+    /* Only resolve the parent here. The final name remains protected by
+     * the same namespace writer from lookup through removal. */
+    walk.cached_prefix=true;
     int result = rename_parent(start, root, input, &parent, name, &special, &trailing, &walk, true);
     if (result) return result;
     if (special) {

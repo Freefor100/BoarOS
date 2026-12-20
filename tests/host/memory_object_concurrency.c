@@ -286,13 +286,16 @@ static void reservations(void)
 {
     assert(!kernel_memory_object_create(&heap,&pages,&objects[0]));
     uint64_t baseline=physical_page_available(&pages);
-    /* Forty staged pages succeed; the final single table allocation fails. */
-    fail_heap=41;
+    /* One inline and 39 allocated records are staged before table growth. */
+    fail_heap=40;
+    uint64_t before=data_allocations;
     assert(kernel_memory_object_preallocate(objects[0],0,40)==KERNEL_MEMORY_OBJECT_NO_MEMORY);
     assert(!kernel_memory_object_resident_pages(objects[0])&&!pages.shared_anon_pages);
-    assert(physical_page_available(&pages)==baseline);
+    assert(data_allocations-before==40 && physical_page_available(&pages)==baseline);
+    uint64_t calls=allocations;
     uint64_t page;int created;
     assert(!kernel_memory_object_prepare_page(objects[0],7,&page,&created)&&created);
+    assert(allocations==calls);
     ((unsigned char *)access(page))[3]=0x59;
     assert(!kernel_memory_object_preallocate(objects[0],0,40));
     /* Rejected mapping preparation cannot undo successful preallocation. */

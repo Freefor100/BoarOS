@@ -37,6 +37,7 @@ struct tmp_inode {
     RB_ENTRY(tmp_inode) index;
     struct tmp_name_tree names;
     struct tmp_cookie_tree cookies;
+    struct tmp_entry *last_cookie;
     uint64_t number, parent, size, rdev;
     uint32_t mode, links, handles, uid, gid;
     struct kernel_memory_object *memory;
@@ -51,7 +52,7 @@ struct tmp_entry {
     RB_ENTRY(tmp_entry) cookie_index;
     struct tmp_inode *inode, *parent;
     uint64_t cookie;
-    size_t name_length;
+    uint32_t name_length, name_hash;
     char name[];
 };
 RB_HEAD(tmp_inode_tree, tmp_inode);
@@ -59,19 +60,23 @@ struct tmp_mount {
     struct kernel_vfs_mount mount;
     struct kernel_vfs_instance instance;
     struct tmp_inode_tree inodes;
+    struct tmp_inode *last_inode;
     struct kernel_memory_budget pages;
     struct kernel_hugetlb_subpool *huge_subpool;
     uint64_t inode_limit, inode_count, next_inode, next_cookie;
 };
 static int inode_compare(const struct tmp_inode *a, const struct tmp_inode *b)
 { return (a->number > b->number) - (a->number < b->number); }
-static int name_compare(const char *a, size_t an, const char *b, size_t bn)
+/* Sort by the cached hash, then exact length and bytes. Enumeration has
+ * its own cookie order, so a common prefix costs one hash per lookup. */
+static int name_order(uint32_t hash, const char *name, size_t n, const struct tmp_entry *e)
 {
-    int order = memcmp(a, b, an < bn ? an : bn);
-    return order ? order : (an > bn) - (an < bn);
+    if (hash != e->name_hash) return hash < e->name_hash ? -1 : 1;
+    if (n != e->name_length) return n < e->name_length ? -1 : 1;
+    return memcmp(name, e->name, n);
 }
 static int entry_name_compare(const struct tmp_entry *a, const struct tmp_entry *b)
-{ return name_compare(a->name, a->name_length, b->name, b->name_length); }
+{ return name_order(a->name_hash, a->name, a->name_length, b); }
 static int cookie_compare(const struct tmp_entry *a, const struct tmp_entry *b)
 { return (a->cookie > b->cookie) - (a->cookie < b->cookie); }
 RB_GENERATE_INTERNAL(tmp_inode_tree, tmp_inode, index, inode_compare, static inline)
@@ -142,16 +147,25 @@ static struct tmp_inode *inode(struct tmp_mount *m, uint64_t id)
     struct tmp_inode key = {.number = id};
     return RB_FIND(tmp_inode_tree, &m->inodes, &key);
 }
-static struct tmp_entry *entry(struct tmp_inode *parent, const char *name, size_t n)
+struct tmp_name_slot {
+    struct tmp_entry *parent, **link;
+};
+static struct tmp_entry *find_entry(struct tmp_inode *parent, const char *name, size_t n,
+    uint32_t hash, struct tmp_name_slot *slot)
 {
-    struct tmp_entry *e = RB_ROOT(&parent->names);
-    while (e) {
-        int order = name_compare(name, n, e->name, e->name_length);
+    struct tmp_entry *prev = NULL, **link = &RB_ROOT(&parent->names);
+    while (*link) {
+        struct tmp_entry *e = *link;
+        int order = name_order(hash, name, n, e);
         if (!order) return e;
-        e = order < 0 ? RB_LEFT(e, name_index) : RB_RIGHT(e, name_index);
+        prev = e;
+        link = order < 0 ? &RB_LEFT(e, name_index) : &RB_RIGHT(e, name_index);
     }
-    return 0;
+    if (slot) *slot = (struct tmp_name_slot){prev, link};
+    return NULL;
 }
+static struct tmp_entry *entry(struct tmp_inode *parent, const char *name, size_t n)
+{ return find_entry(parent, name, n, vfs_name_hash(name, n), NULL); }
 static void remove_attribute(struct tmp_mount *m,struct tmp_inode *i,struct tmp_xattr *attr)
 {
     struct tmp_xattr **link=&i->xattrs;
@@ -229,6 +243,14 @@ static int xattr_inode(struct kernel_vfs_node *n,enum kernel_xattr_operation op,
     KERNEL_RAW_SCOPE(metadata,&n->io_lock.metadata);i->ctime=time;
     return 0;
 }
+static bool access_cached(struct kernel_vfs_node *n,const struct kernel_credentials *cred,unsigned access)
+{
+    /* A non-owner may match an ACL entry. Reading the variable-length ACL
+     * itself requires the normal inode guard, even on a cache hit. */
+    if (cred->fsuid != n->uid && (n->mode & 0070U)) return false;
+    return !kernel_vfs_dac_permission(n->mode,n->uid,n->gid,access,cred);
+}
+
 static int permission(struct kernel_vfs_node *n,const struct kernel_credentials *cred,unsigned access)
 {
     if (cred->fsuid==n->uid || !(n->mode & 0070U))
@@ -250,6 +272,8 @@ static void collect_inode(struct tmp_mount *m, struct tmp_inode *i)
 {
     if (i->links || i->handles) return;
     if (!i->memfd) {
+        if (m->last_inode == i)
+            m->last_inode = RB_PREV(tmp_inode_tree, &m->inodes, i);
         if (!m->inode_count || !RB_EMPTY(&i->names) || !RB_EMPTY(&i->cookies) ||
             RB_REMOVE(tmp_inode_tree, &m->inodes, i) != i) __builtin_trap();
         m->inode_count--;
@@ -276,27 +300,43 @@ static int resolve(struct tmp_mount *m, const char *path, struct tmp_inode **out
 }
 
 static int allocate_entry(struct tmp_mount *m, struct tmp_inode *parent,
-                          const char *name, size_t n, struct tmp_entry **out)
+                          const char *name, size_t n, struct tmp_entry **out, struct tmp_name_slot *slot)
 {
+    uint32_t hash = vfs_name_hash(name, n);
+    if (slot && find_entry(parent, name, n, hash, slot)) return -KERNEL_EEXIST;
     if (m->next_cookie == UINT64_MAX) return -KERNEL_EOVERFLOW;
     int r = allocate(m, sizeof(**out) + n + 1, (void **)out);
     if (r) return r;
     (*out)->parent = parent; (*out)->cookie = m->next_cookie++;
-    (*out)->name_length = n;
+    (*out)->name_length = n; (*out)->name_hash = hash;
     memcpy((*out)->name, name, n); return 0;
 }
-static void publish_entry(struct tmp_entry *e, struct tmp_inode *i)
+static void publish_entry(struct tmp_entry *e, struct tmp_inode *i, const struct tmp_name_slot *slot)
 {
     struct tmp_inode *parent = e->parent;
     if (parent->size > UINT64_MAX - TMPFS_DIRENT_SIZE) __builtin_trap();
     parent->size += TMPFS_DIRENT_SIZE;
     e->inode = i;
-    if (RB_INSERT(tmp_name_tree, &parent->names, e) ||
-        RB_INSERT(tmp_cookie_tree, &parent->cookies, e)) __builtin_trap();
+    /* Create and link retain the namespace writer from the duplicate check.
+     * Rename can remove a neighbour before publication and must search anew. */
+    if (slot) {
+        RB_SET(e, slot->parent, name_index);
+        *slot->link = e;
+        tmp_name_tree_RB_INSERT_COLOR(&parent->names, e);
+    } else if (RB_INSERT(tmp_name_tree, &parent->names, e)) __builtin_trap();
+    /* Cookies and inode numbers are monotonic. The rightmost node is the
+     * insertion parent even when earlier entries have been removed. */
+    RB_SET(e, parent->last_cookie, cookie_index);
+    if (parent->last_cookie) RB_RIGHT(parent->last_cookie, cookie_index) = e;
+    else RB_ROOT(&parent->cookies) = e;
+    parent->last_cookie = e;
+    tmp_cookie_tree_RB_INSERT_COLOR(&parent->cookies,e);
 }
 static void remove_entry(struct tmp_mount *m, struct tmp_entry *e)
 {
     struct tmp_inode *parent = e->parent;
+    if (parent->last_cookie == e)
+        parent->last_cookie = RB_PREV(tmp_cookie_tree, &parent->cookies, e);
     if (parent->size < 3 * TMPFS_DIRENT_SIZE ||
         RB_REMOVE(tmp_name_tree, &parent->names, e) != e ||
         RB_REMOVE(tmp_cookie_tree, &parent->cookies, e) != e) __builtin_trap();
@@ -316,9 +356,9 @@ static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *
     if ((parent->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) return -KERNEL_ENOTDIR;
     name = path; n = name ? strlen(name) : 0;
     int r = 0;
+    struct tmp_name_slot slot;
     if (name) {
-        if (entry(parent, name, n)) return -KERNEL_EEXIST;
-        r = allocate_entry(m, parent, name, n, &e);
+        r = allocate_entry(m, parent, name, n, &e, &slot);
         if (r) return r;
     }
     r = allocate(m, sizeof(*i), (void **)&i);
@@ -386,28 +426,36 @@ static int create_child(struct tmp_mount *m, uint64_t parent_inode, const char *
     i->number = m->next_inode++;
     i->links = unnamed ? 0 : (mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR ? 2 : 1;
     i->atime = i->mtime = i->ctime = now();
-    if (RB_INSERT(tmp_inode_tree, &m->inodes, i)) __builtin_trap();
+    RB_SET(i, m->last_inode, index);
+    RB_RIGHT(m->last_inode, index) = i;
+    m->last_inode = i;
+    tmp_inode_tree_RB_INSERT_COLOR(&m->inodes,i);
     m->inode_count++;
-    if (e) publish_entry(e, i);
+    if (e) publish_entry(e, i, &slot);
     if (unnamed) { i->handles=1; *unnamed=i; }
     if ((mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR) parent->links++;
-    if (e) parent->mtime = parent->ctime = now();
+    if (e) parent->mtime = parent->ctime = i->ctime;
     if (out) *out = e;
     return 0;
 }
 static int error(struct kernel_vfs_instance *instance) { (void)instance; return 0; }
 static int root(struct kernel_vfs_instance *instance, uint64_t *id, uint32_t *mode)
 { *id = 1; *mode = inode(tm(instance), 1)->mode; return 0; }
-static int lookup(struct kernel_vfs_instance *instance, uint64_t parent, const char *name,
-                   size_t n, uint64_t *id, uint32_t *mode)
+static int lookup_child(struct tmp_inode *p, const char *name, size_t n,
+                        uint64_t *id, uint32_t *mode)
 {
-    struct tmp_mount *m = tm(instance); struct tmp_inode *p = inode(m, parent);
     if (!p) return -KERNEL_ENOENT;
     if ((p->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) return -KERNEL_ENOTDIR;
     struct tmp_entry *e = entry(p, name, n);
     if (!e) return -KERNEL_ENOENT;
     *id = e->inode->number; if (mode) *mode = e->inode->mode; return 0;
 }
+static int lookup(struct kernel_vfs_instance *instance, uint64_t parent, const char *name,
+                   size_t n, uint64_t *id, uint32_t *mode)
+{ return lookup_child(inode(tm(instance),parent),name,n,id,mode); }
+static int lookup_node(struct kernel_vfs_node *parent, const char *name,
+                       size_t n, uint64_t *id, uint32_t *mode)
+{ return lookup_child(ti(parent),name,n,id,mode); }
 static void bind_inode(struct tmp_inode *i, struct kernel_vfs_node *n)
 {
     n->inode = i->number; n->mode = i->mode; n->uid=i->uid; n->gid=i->gid; n->size = i->size; n->max_size = INT64_MAX;
@@ -594,9 +642,9 @@ static int link_common(struct kernel_vfs_instance *instance, uint64_t source, ui
     bool charge_link=!temporary && !huge_mount(m);
     if (charge_link && m->inode_limit && m->inode_count >= m->inode_limit) return -KERNEL_ENOSPC;
     size_t n = strlen(name);
-    if (entry(p, name, n)) return -KERNEL_EEXIST;
-    struct tmp_entry *e = 0; int r = allocate_entry(m,p,name,n,&e); if(r) return r;
-    publish_entry(e,i); if (charge_link) m->inode_count++; i->links++; i->ctime = now(); p->ctime = p->mtime = now(); return 0;
+    struct tmp_name_slot slot;
+    struct tmp_entry *e = 0; int r = allocate_entry(m,p,name,n,&e,&slot); if(r) return r;
+    publish_entry(e,i,&slot); if (charge_link) m->inode_count++; i->links++; i->ctime = p->ctime = p->mtime = now(); return 0;
 }
 static int link_inode(struct kernel_vfs_instance *instance,uint64_t source,uint64_t parent,const char *name)
 { return link_common(instance,source,parent,name,0); }
@@ -661,7 +709,7 @@ static int rename_inode(struct kernel_vfs_instance *instance, uint64_t old_paren
     }
     struct tmp_entry *replacement = 0;
     /* 先预留新名字，之后的目录项与 link count 提交不再分配。 */
-    int r = allocate_entry(m,np,new_name,new_length,&replacement);
+    int r = allocate_entry(m,np,new_name,new_length,&replacement,NULL);
     if(r) return r;
     struct tmp_inode *marker=NULL;
     if (flags & KERNEL_VFS_LAYER_WHITEOUT) {
@@ -680,9 +728,9 @@ static int rename_inode(struct kernel_vfs_instance *instance, uint64_t old_paren
     }
     if (marker) old->inode=marker;
     else remove_entry(m,old);
-    publish_entry(replacement,i);
+    publish_entry(replacement,i,NULL);
     if(dir && op!=np) { op->links--; np->links++; i->parent=new_parent; }
-    i->ctime=now(); op->mtime=op->ctime=np->mtime=np->ctime=now(); result->changed=1;
+    i->ctime=op->mtime=op->ctime=np->mtime=np->ctime=now(); result->changed=1;
     return 0;
 }
 static int get_flags(struct kernel_vfs_node *node,uint32_t *flags)
@@ -1040,7 +1088,7 @@ static const struct kernel_vfs_backend tmp_ops = {
     .type="tmpfs",
     .owns_dentry_names=true, .exchange_support=KERNEL_VFS_EXCHANGE_NATIVE, .export=&tmp_export,
     .check_domain=kernel_tmpfs_check_domain,
-    .error=error, .root=root, .lookup=lookup, .open=open_inode, .close_node=close_node,
+    .error=error, .root=root, .lookup=lookup, .lookup_node=lookup_node, .open=open_inode, .close_node=close_node,
     .create=create, .tmpfile=tmpfile_inode, .link_tmpfile=link_tmpfile, .mkdir=mkdir, .symlink=symlink, .mknod=mknod_node, .readlink=readlink,
     .create_with_handle=create_with_handle,
     .unlink=unlink_file, .rmdir=rmdir, .release_unlinked=release_unlinked, .link=link_inode,
@@ -1050,7 +1098,7 @@ static const struct kernel_vfs_backend tmp_ops = {
     .get_flags=get_flags,.set_flags=set_flags,
     .accessed=accessed, .modified=modified, .killpriv=killpriv, .writeback_allowed=no_writeback,
     .flush=error, .unmount=unmount, .xattr=xattr_inode, .exec_metadata=exec_metadata,
-    .acl_permission=permission,
+    .acl_permission=permission, .access_cached=access_cached,
 };
 
 static int huge_check_domain(const struct kernel_vfs_node *node,const struct kernel_heap *heap,
@@ -1061,7 +1109,7 @@ static int huge_check_domain(const struct kernel_vfs_node *node,const struct ker
 }
 static const struct kernel_vfs_backend huge_ops = {
     .type="hugetlbfs", .owns_dentry_names=true, .check_domain=huge_check_domain,
-    .error=error, .root=root, .lookup=lookup, .open=open_inode, .close_node=close_node,
+    .error=error, .root=root, .lookup=lookup, .lookup_node=lookup_node, .open=open_inode, .close_node=close_node,
     .create=create, .tmpfile=tmpfile_inode, .link_tmpfile=link_tmpfile,
     .mkdir=mkdir, .symlink=symlink, .mknod=mknod_node, .readlink=readlink,
     .unlink=unlink_file, .rmdir=rmdir, .release_unlinked=release_unlinked, .link=link_inode,
@@ -1398,7 +1446,7 @@ static int ramfs_create(struct kernel_heap *heap,uint64_t flags,const char *opti
     i->size=2 * TMPFS_DIRENT_SIZE;
     i->atime=i->mtime=i->ctime=now();
     if (RB_INSERT(tmp_inode_tree, &m->inodes, i)) __builtin_trap();
-    m->inode_count=1; m->next_inode=2; m->next_cookie=2;
+    m->last_inode=i; m->inode_count=1; m->next_inode=2; m->next_cookie=2;
     m->instance.ops=huge?&huge_ops:&tmp_ops; m->instance.read_only=(flags & 1)!=0;
     m->instance.layer_whiteout=!huge;
     kernel_rwlock_init(&m->instance.reconfiguration, 19, (uintptr_t)&m->instance);
@@ -1482,7 +1530,7 @@ static int devtmpfs_block_nodes(struct kernel_block_device *const *devices,
     KERNEL_LOCK_SCOPE(mutation);
     kernel_vfs_mutation_lock(mount, &mutation);
     VFS_NAMESPACE_SCOPE(namespace);
-    kernel_vfs_namespace_lock(mount, &namespace);
+    kernel_vfs_serial_writer_lock(mount, &namespace);
     const struct kernel_credentials *previous = kernel_credentials_override(kernel_credentials_initial());
     int error = 0;
     if (create_nodes) error = devtmpfs_add_blocks(mount, devices, count, activate);
