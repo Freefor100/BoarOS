@@ -115,6 +115,8 @@
 #endif
 #define MEM_ALIGNMENT 8
 #define MEM_SIZE (256U * 1024U * BOAROS_LWIP_MEM_SCALE)
+/* One maximum IP packet plus room for pbuf headers and control traffic. */
+#define BOAROS_UDP_RX_RESERVE (68U * 1024U)
 #define MEM_LIBC_MALLOC 0
 #define MEMP_MEM_MALLOC 0
 #define MEMP_NUM_UDP_PCB 0

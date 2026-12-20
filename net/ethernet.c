@@ -274,7 +274,7 @@ static int udp_capacity_after(unsigned loaned, unsigned loans, unsigned pbufs)
     uint64_t owned = STATS_GET(mem.used) + ((uint64_t)loaned + loans) * 2048 +
         (uint64_t)used * PBUF_POOL_BUFSIZE;
     return used <= PBUF_POOL_SIZE - 16 &&
-        owned <= (uint64_t)MEM_SIZE + (uint64_t)VIRTIO_NET_LOAN_LIMIT * VIRTIO_NET_BUFFER_SIZE - (65536U + 4096U);
+        owned <= (uint64_t)MEM_SIZE + (uint64_t)VIRTIO_NET_LOAN_LIMIT * VIRTIO_NET_BUFFER_SIZE - BOAROS_UDP_RX_RESERVE;
 }
 static int udp_capacity(void *context)
 {
