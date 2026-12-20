@@ -87,6 +87,9 @@ struct kernel_mm_file_source {
     int draining;
     struct kernel_mm_file_source *fork_peer;
     uint64_t reclaim_cursor;
+#if BOAROS_USER_SMP && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    uint64_t ahead_end;
+#endif
 };
 
 struct mm_huge_map {
@@ -2606,6 +2609,15 @@ static uint32_t note_fault_change_locked(struct kernel_mm_record *record,
          * and fencing the local hart. */
         if (!instructions) return 0;
         mm_generation_advance(&record->instruction_generation);
+        return mm_sync_targets(record,0);
+    }
+#elif BOAROS_MAX_CPUS > 1
+    /* A new base-page translation can replace a cached invalid half-pair.
+     * Kernel-only borrowers never access user addresses. Their saved
+     * generation forces a local flush before rejoining the user address
+     * space. Replacements and instruction changes keep the full fence. */
+    if (!replacement && !instructions && !batch->count) {
+        mm_generation_advance(&record->tlb_generation);
         return mm_sync_targets(record,0);
     }
 #else
@@ -8412,13 +8424,25 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
     const struct kernel_vma *vma=&view->vma;
     uint64_t end=include_demand ? 0 : address+BOAROS_PAGE_SIZE;
     uint64_t limit, first=file_fault_window(vma,address,&limit);
-    unsigned window_pages = (limit - first) >> BOAROS_PAGE_SHIFT;
     int shared = vma->kind == KERNEL_VMA_KIND_FILE_SHARED;
+#if BOAROS_PAGE_SHIFT == 14
+    /* A reader entering the next complete window can acquire a full
+     * reference batch under the same inode and address-space writer.
+     * Do not cross a leaf table, the mapping boundary or a partial window. */
+    if (shared && sequential && address == first &&
+        record->file_read_window_end == first &&
+        record->file_read_window_generation == view->generation) {
+        uint64_t span = PHYSICAL_PAGE_REFERENCE_BATCH_MAX * BOAROS_PAGE_SIZE;
+        if (vma->end-first >= span && (first & (ARCH_MMU_HUGE_SIZE-1)) <= ARCH_MMU_HUGE_SIZE-span)
+            limit=first+span;
+    }
+#endif
+    unsigned window_pages = (limit - first) >> BOAROS_PAGE_SHIFT;
     if (limit-first==BOAROS_PAGE_SIZE) return end;
     unsigned demand_slot = (address - first) >> BOAROS_PAGE_SHIFT;
     unsigned required = include_demand ? 1U << demand_slot : 0;
     int revalidate = include_demand && operation->shared;
-    unsigned selected=0,slots=KERNEL_PAGE_CACHE_READY_WINDOW;
+    unsigned selected=0,slots=window_pages;
 #if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
     uint64_t *empty_slots = NULL;
 #endif
@@ -8438,8 +8462,8 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
         if (arch_mmu_user_empty_window(&record->space,first,window_pages,&selected)) return end;
     }
     if (!selected || (selected & required) != required) return end;
-    uint64_t refs[KERNEL_PAGE_CACHE_READY_WINDOW];
-    struct kernel_page_cache_alias_binding aliases[KERNEL_PAGE_CACHE_READY_WINDOW];
+    uint64_t refs[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+    struct kernel_page_cache_alias_binding aliases[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
     struct kernel_page_cache *cache = file ? kernel_open_file_page_cache(file) : NULL;
     const struct kernel_vfs_file *backing = file ? kernel_open_file_vfs_borrow(file) : NULL;
     uint64_t offset=vma->backing_offset+first-vma->start;
@@ -8447,10 +8471,9 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
         kernel_page_cache_acquire_ready(cache,backing,offset>>BOAROS_PAGE_SHIFT,
             selected,refs,slots,required,shared ? aliases : NULL);
     if (!ready) return end;
-    void *residents[KERNEL_PAGE_CACHE_READY_WINDOW];
+    void *residents[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
     unsigned allocated = 0;
     if (shared) {
-        memset(residents, 0, sizeof(residents));
         unsigned count = 0;
         for (unsigned bits = ready; bits; bits &= bits - 1) count++;
         allocated = kernel_heap_allocate_zeroed_batch_nosleep(record->vma_heap, count,
@@ -8504,7 +8527,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
             unsigned i = 0;
             for (unsigned bits = ready, index = 0; bits; bits >>= 1, index++) {
                 if (!(bits & 1)) continue;
-                struct mm_file_resident *page = shared ? residents[i] : NULL;
+                struct mm_file_resident *page = i < allocated ? residents[i] : NULL;
                 uint64_t physical = refs[i++];
                 if (!(installed & (1U << index))) continue;
                 uint64_t address = first + (uint64_t)index * BOAROS_PAGE_SIZE;
@@ -8542,7 +8565,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
             page = demand;
             aliases[index].entry = NULL;
         } else {
-            page = shared ? residents[i] : NULL;
+            page = i < allocated ? residents[i] : NULL;
             if (!(installed & bit)) {
                 refs[unused++] = refs[i++];
                 if (page) kernel_heap_release(record->vma_heap, page);
@@ -8626,6 +8649,32 @@ static __attribute__((noinline)) void reclaim_mapped_read_window(
         (offset + (end - first) - 1) >> BOAROS_PAGE_SHIFT);
 }
 
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_USER_SMP
+/* Only a shared mapping under its MM writer reaches this point. Once a
+ * quarter of the current aligned window has been consumed, overlap the
+ * next read with the rest of this window. An acknowledged prediction
+ * covers subsequent faults until the reader leaves that window. */
+static void prefetch_mapped_read(struct kernel_mm_file_source *source,
+    struct kernel_vfs_node *node, uint64_t offset, uint64_t covered, uint64_t remaining)
+{
+    const uint64_t span = KERNEL_PAGE_CACHE_STREAM_PAGES * BOAROS_PAGE_SIZE;
+    uint64_t delta = span - (offset & (span - 1));
+    if (remaining <= delta || delta >= span * 3 / 4 + covered) return;
+    uint64_t next = (offset + delta) >> BOAROS_PAGE_SHIFT;
+    if (source->ahead_end > next && source->ahead_end - next <= 2 * KERNEL_PAGE_CACHE_STREAM_PAGES) {
+        if (source->ahead_end - next != KERNEL_PAGE_CACHE_STREAM_PAGES ||
+            delta >= span / 4 + covered || remaining <= delta + span) return;
+        delta += span;
+        next += KERNEL_PAGE_CACHE_STREAM_PAGES;
+    }
+    uint64_t pages = (remaining - delta) >> BOAROS_PAGE_SHIFT;
+    if (pages > KERNEL_PAGE_CACHE_STREAM_PAGES) pages = KERNEL_PAGE_CACHE_STREAM_PAGES;
+    struct kernel_page_cache_prediction queued = kernel_page_cache_readahead(
+        kernel_open_file_page_cache(source->file), node, next, pages, 0, 0);
+    if (queued.end) source->ahead_end = queued.end;
+}
+#endif
+
 /* File-map preparation is independent of ELF/anonymous faults. Keep its
  * retirement and COW storage off the nested ELF-read stack. */
 static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct mm_operation *operation,
@@ -8692,8 +8741,12 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
                     uint64_t end = map_file_neighbours(operation,file,NULL,view,address,&first,
                         &batch,&targets,NULL,1, &sequential);
                     if (end) {
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_USER_SMP
+                        bool stream = sequential && shared && access == KERNEL_MM_READ;
+#endif
                         enum { FILE_READY_WINDOWS = 4 };
-                        for (unsigned window = 1; sequential && window < FILE_READY_WINDOWS && end < vma->end; window++) {
+                        for (unsigned window = 1; sequential && window < FILE_READY_WINDOWS && end < vma->end &&
+                             end - first < FILE_READY_WINDOWS * KERNEL_PAGE_CACHE_READY_WINDOW * BOAROS_PAGE_SIZE; window++) {
                             uint64_t next_start = end;
                             uint32_t next_targets = 0;
                             sequential = 0;
@@ -8705,6 +8758,10 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
                         }
                         finish_fault_change(record,&batch,targets,first,end-first,0,
                             (vma->permissions & KERNEL_MM_EXECUTE) != 0);
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && BOAROS_USER_SMP
+                        if (stream)
+                            prefetch_mapped_read(file_source, node, offset, end-address, vma->end-address);
+#endif
                         return KERNEL_MM_STATUS_OK;
                     }
                 }

@@ -4691,6 +4691,14 @@ static void tcp_readiness_direction(void)
     kernel_socket_protocol_leave(&scope);
     CHECK(reads==1 && writes==1);
 
+    /* An ACK can increase the byte budget without changing write readiness. */
+    kernel_socket_protocol_enter(&scope);
+    CHECK(server->tx_budget>1);
+    server->tx_budget--;
+    CHECK(tcp_data_sent(server,server->tcp,1)==ERR_OK);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(reads==1 && writes==1 && (kernel_socket_poll(server,NULL)&KERNEL_POLLOUT));
+
     kernel_socket_protocol_enter(&scope);
     struct pbuf *returned=pbuf_alloc(PBUF_RAW,64,PBUF_RAM);
     CHECK(returned);
@@ -4907,10 +4915,10 @@ static void tcp_quota_notifications(void)
     for(unsigned i=0;i<8;i++)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,1});
     struct kernel_open_file_description *a=(void *)client,*b=(void *)client;
     struct kernel_socket_write_request first={0},second={0};
-    kernel_socket_stream_begin(&first,&a);kernel_socket_stream_begin(&second,&b);
     uint32_t capacity;{SOCKET_ENDPOINT(state,client);capacity=tcp_admission_capacity_locked(client);}
-    CHECK(capacity && kernel_socket_stream_reserve(&first,capacity,0)==(int)capacity);
-    CHECK(kernel_socket_stream_reserve(&second,1,0)==-KERNEL_EAGAIN);
+    CHECK(capacity && kernel_socket_stream_begin_reserve(&first,&a,client,capacity,0)==(int)capacity);
+    CHECK(kernel_socket_stream_begin_reserve(&second,&b,client,1,0)==-KERNEL_EAGAIN);
+    CHECK(!a && !b && client->active_writes==&second && second.active_next==&first);
     /* All protocol capacity is still held by a caller, rather than by TCP.
      * A competing admission cannot make progress by running the worker. */
     CHECK(!work_pending_snapshot());
@@ -4932,7 +4940,7 @@ static void tcp_quota_notifications(void)
     CHECK(notifications==1 && !reads);
     notifications=0;
     kernel_socket_stream_finish(&first);kernel_socket_stream_finish(&second);
-    CHECK(!notifications);
+    CHECK(!notifications && a==(void *)client && b==(void *)client);
     kernel_socket_protocol_leave(&scope);
     CHECK(kernel_wait_node_remove_sync(&observer)==KERNEL_SCHEDULER_STATUS_OK &&
           kernel_wait_node_remove_sync(&reader)==KERNEL_SCHEDULER_STATUS_OK);

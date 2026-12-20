@@ -98,6 +98,9 @@ EXCLUDED(kernel_vfs_file_memory)
 EXCLUDED(kernel_page_cache_resident)
 EXCLUDED(kernel_page_cache_lookup)
 EXCLUDED(kernel_page_cache_dontneed)
+#if BOAROS_USER_SMP
+EXCLUDED(kernel_page_cache_readahead)
+#endif
 EXCLUDED(kernel_page_cache_lookup_ready)
 EXCLUDED(kernel_page_cache_acquire_ready)
 EXCLUDED(kernel_open_file_speculative_read_allowed)

@@ -73,6 +73,9 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
 }
 EXCLUDED(kernel_page_cache_truncate)
 EXCLUDED(kernel_page_cache_dontneed)
+#if BOAROS_USER_SMP
+EXCLUDED(kernel_page_cache_readahead)
+#endif
 EXCLUDED(kernel_page_cache_writeback_range_borrowing)
 EXCLUDED(kernel_page_cache_get)
 EXCLUDED(kernel_page_cache_get_for_fault)

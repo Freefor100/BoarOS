@@ -2805,11 +2805,11 @@ unsigned kernel_page_cache_acquire_ready(struct kernel_page_cache *cache,
     struct kernel_page_cache_alias_binding *bindings)
 {
     _Static_assert(KERNEL_PAGE_CACHE_READY_WINDOW <= PHYSICAL_PAGE_REFERENCE_BATCH_MAX &&
-        KERNEL_PAGE_CACHE_READY_WINDOW < 32, "bounded cache and physical reference batch");
+        PHYSICAL_PAGE_REFERENCE_BATCH_MAX < 32, "bounded cache and physical reference batch");
     if (!selected || !capacity) return 0;
     struct kernel_vfs_node *node = kernel_vfs_file_node(file);
     if (!cache_live(cache) || !node || !addresses ||
-        selected >> KERNEL_PAGE_CACHE_READY_WINDOW) __builtin_trap();
+        selected >> PHYSICAL_PAGE_REFERENCE_BATCH_MAX) __builtin_trap();
 #if BOAROS_LOCK_DEBUG
     if (bindings && !kernel_lock_held(&node->io_lock,0)) __builtin_trap();
 #endif
@@ -2828,7 +2828,7 @@ unsigned kernel_page_cache_acquire_ready(struct kernel_page_cache *cache,
     struct lru_read_run run={0};
 #endif
     struct kernel_page_cache_entry *entry = index_at_or_after(node, first);
-    while (entry && count < capacity && entry->page_index - first < KERNEL_PAGE_CACHE_READY_WINDOW) {
+    while (entry && count < capacity && entry->page_index - first < PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
         unsigned slot = entry->page_index - first;
         unsigned bit = 1U << slot;
         if (bit > selected || entry->page_index > last) break;
@@ -5102,7 +5102,11 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
          * Random/no-reuse mappings have already disabled speculation. */
         if (limit && take_physical && request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND) {
             next = index_at_or_after(node, first);
-            if (!next || next->page_index - first >= request->demand_pages) {
+            if (next && next->page_index - first < request->demand_pages) {
+                /* The next indexed page bounds a real gap. Pass its exact
+                 * length so a short run can still use a contiguous read. */
+                request->demand_pages = (unsigned)(next->page_index - first);
+            } else {
                 struct kernel_page_cache_entry *prev = next ?
                     RB_PREV(kernel_page_cache_tree, &node->cache_pages, next) :
                     RB_MAX(kernel_page_cache_tree, &node->cache_pages);
@@ -5451,6 +5455,36 @@ scalar:;
     if (lease) foreground_workspace_put(cache,lease);
 }
 
+#if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+/* The first miss precedes publication of the loading entries. Share that
+ * preparation only for readers of the same file range. A file reference
+ * pins the mapping state, even across truncation and failed allocation. */
+static struct kernel_file_mapping_state *claim_mapped_fill(
+    struct cache_read_batch_request *request)
+{
+    struct kernel_vfs_node *node=request->node;
+    struct kernel_file_mapping_state *state=__atomic_load_n(&node->mapping_state,__ATOMIC_ACQUIRE);
+    if (!state) return NULL;
+    struct kernel_wait_token token;
+    {
+        CACHE_INDEX_SCOPE(guard,node);
+        if (!state->mapped_fill) {
+            state->mapped_fill=request->first+1;
+            return state;
+        }
+        if (state->mapped_fill!=request->first+1) return NULL;
+        if (kernel_wait_prepare(&state->changed,0,0,&token)) return NULL;
+    }
+    enum kernel_wait_wake_reason reason;
+    if (kernel_wait_park_and_finish(&token,&reason)) __builtin_trap();
+    /* Recheck the demand under the normal index protocol. No speculative
+     * page, completion status or backing epoch is lent to another caller. */
+    request->all_missing=false;
+    request->read_window=KERNEL_PAGE_CACHE_FAULT_SINGLE;
+    return NULL;
+}
+#endif
+
 static enum kernel_page_cache_status get_batch(
     struct kernel_page_cache *cache, const struct kernel_vfs_file *file, uint64_t first,
     struct kernel_page_cache_read_page *pages, size_t count, int no_reuse,int read_window,bool take_physical,
@@ -5480,7 +5514,18 @@ static enum kernel_page_cache_status get_batch(
     if (!read_cached_batch(&request,take_physical))
         /* The fast scan only returns hits and a possible EOF suffix. */
         return pages[count-1].status;
+#if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    struct kernel_file_mapping_state *producer = take_physical && request.all_missing &&
+        request.read_window==KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND ?
+        claim_mapped_fill(&request) : NULL;
+#endif
     prepare_read_batch(&request);
+#if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
+    if (producer) {
+        { CACHE_INDEX_SCOPE(guard,node); producer->mapped_fill=0; }
+        if (kernel_wait_queue_registrations(&producer->changed)) cache_wake(&producer->changed);
+    }
+#endif
     request_return(cache->record);
     enum kernel_page_cache_status result = KERNEL_PAGE_CACHE_STATUS_OK;
     for (size_t i = 0; i < count; i++) if (pages[i].status) {

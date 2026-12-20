@@ -354,6 +354,37 @@ static void await_window_park(unsigned actor,unsigned before)
         sched_yield();
     }
 }
+static void window_shared_preparation(struct kernel_page_cache *cache,
+    struct kernel_open_file_description *file)
+{
+    if (BOAROS_PAGE_CACHE_READAHEAD_PAGES<2) return;
+    reset_window(cache,file);
+    assert(!kernel_file_mapping_prepare(kernel_open_file_node(file)));
+    struct kernel_open_file_page_preparation seed={0};
+    assert(!kernel_open_file_prepare_mapping_page(file,0,0,&seed));
+    kernel_open_file_finish_mapping_page(file,&seed,0);
+    window_allocate_entered=window_allocate_resume=0;
+    struct window_call first={.file=file,.index=1,.actor=1,
+        .window=KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND,.race=1};
+    struct window_call second=first;
+    second.actor=2;second.race=0;
+    pthread_t producer,reader;
+    assert(!pthread_create(&producer,NULL,window_reader,&first));
+    wait_progress(&window_allocate_entered,1);
+    unsigned parked=mm_test_parked(2);
+    assert(!pthread_create(&reader,NULL,window_reader,&second));
+    await_window_park(2,parked);
+    assert(!__atomic_load_n(&second.done,__ATOMIC_ACQUIRE) && source_reads==1);
+    __atomic_store_n(&window_allocate_resume,1,__ATOMIC_RELEASE);
+    assert(!pthread_join(producer,NULL) && !pthread_join(reader,NULL));
+    assert(!first.error && !second.error && first.prepared.address==second.prepared.address);
+    assert(source_pages[1]==1 && *(unsigned char *)access_page(second.prepared.address)==0x31);
+    kernel_open_file_finish_mapping_page(file,&first.prepared,0);
+    kernel_open_file_finish_mapping_page(file,&second.prepared,0);
+    demand_idle(cache,0);
+    puts("PASS concurrent mapped faults share preparation before publication and retain distinct references");
+}
+
 static void window_loading(struct kernel_page_cache *cache,struct kernel_open_file_description *file)
 {
     reset_window(cache,file);pause_read=1;
@@ -1173,6 +1204,7 @@ int main(int argc,char **argv)
     window_errors(&cache,file);
     window_workspace_oom(&cache,file);
     window_policy(&cache,file);
+    window_shared_preparation(&cache,file);
     window_loading(&cache,file);
     window_neighbour_loading(&cache,file);
     window_stop(&cache,file);
