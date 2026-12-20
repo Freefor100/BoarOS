@@ -274,8 +274,8 @@ enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *q,uin
 enum kernel_scheduler_status kernel_wait_prepare_monotonic(struct kernel_wait_queue *q,
     uint64_t target,int interruptible,struct kernel_wait_token *token)
 { return kernel_wait_prepare(q,target,interruptible,token); }
-enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *t,enum kernel_wait_wake_reason *r)
-{ (void)t;CHECK(!scopes[actor] && wait_live[actor] && !network_host_irq);parks++;*r=KERNEL_WAIT_TIMEOUT;return KERNEL_SCHEDULER_STATUS_OK; }
+enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_token *t,enum kernel_wait_wake_reason *r)
+{ CHECK(!scopes[actor] && wait_live[actor] && !network_host_irq);parks++;*r=KERNEL_WAIT_TIMEOUT;return kernel_wait_finish(t); }
 enum kernel_scheduler_status kernel_wait_finish(struct kernel_wait_token *t)
 { CHECK(wait_live[actor] && !network_host_irq);finishes++;wait_live[actor]=0;*t=(struct kernel_wait_token){0};return KERNEL_SCHEDULER_STATUS_OK; }
 struct kernel_task *kernel_task_current(void) { return host_task; }
@@ -841,12 +841,13 @@ static void scan_admission(void)
     struct linux_epoll_event event;
     unsigned before=epoll_state_acquires;
     CHECK(wait_events(&event,1)==1 && event.data==42);
-    /* Claim the candidate, publish delivery, then finish the scan. SMP
-     * validates the control generation after polling without taking the lock. */
-    CHECK(epoll_state_acquires==before+(BOAROS_MAX_CPUS>1?3U:4U));
+    /* The last commit also releases the scanner. SMP checks the control
+     * generation after polling without taking the lock. */
+    CHECK(epoll_state_acquires==before+(BOAROS_MAX_CPUS>1?2U:3U));
+    CHECK(!epfile.epoll->scan_owner && !epfile.epoll->pending_head);
     before=epoll_state_acquires;
     CHECK(wait_events(&event,1)==0);
-    CHECK(epoll_state_acquires==before+1);
+    CHECK(epoll_state_acquires==before);
     teardown();
 }
 

@@ -454,7 +454,9 @@ enum kernel_time_status kernel_time_deadline_from_raw(uint64_t ns,uint64_t *tick
 uint64_t kernel_time_ticks_to_ns(uint64_t ticks) { return ticks; }
 uint64_t riscv_time_read(void) { return 1; }
 enum kernel_time_status kernel_time_deadline_from_monotonic(uint64_t ns,uint64_t *ticks)
-{ (void)ns; (void)ticks; __builtin_trap(); }
+{ assert(deadline_clock); *ticks=ns; return KERNEL_TIME_STATUS_OK; }
+enum kernel_time_status kernel_time_set_realtime(uint64_t ns)
+{ assert(deadline_clock && ns==777); return KERNEL_TIME_STATUS_OK; }
 enum kernel_time_status kernel_time_deadline_from_realtime(uint64_t ns,uint64_t *ticks)
 { return kernel_time_deadline_from_monotonic(ns,ticks); }
 
@@ -737,8 +739,9 @@ static void ordinary_local_park(void)
 
 static void ordinary_local_wake(void)
 {
-    for (unsigned scenario=0;scenario<4;scenario++) {
-        unsigned timed=scenario/2, after=scenario%2;
+    for (unsigned scenario=0;scenario<8;scenario++) {
+        unsigned timed=scenario>=2, after=scenario%2;
+        int local = scenario>=4;
         uint64_t deadline=timed?1000:0;
         reset_two_queues();active=&cpus[1];
         scheduler.initialized=KERNEL_SCHEDULER_INITIALIZED;
@@ -748,6 +751,7 @@ static void ordinary_local_wake(void)
           assert(scheduler_select_next_locked(active,active->idle,1)==&tasks[0]);
           kernel_wait_switch_finish_locked(&idles[1]);active->switch_previous=0; }
         assert(!kernel_wait_prepare(0,deadline,1,&token));
+        if (local) tasks[0].wait.convert_deadline=kernel_time_deadline_from_monotonic;
         cpus[1].load_delta = 1;
         { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
           kernel_wait_record_transition(&tasks[0].wait,token.generation,KERNEL_WAIT_COMMITTED,KERNEL_WAIT_WOKEN);
@@ -756,16 +760,28 @@ static void ordinary_local_wake(void)
           assert(scheduler_select_next_locked(active,&tasks[0],1)==active->idle); }
         local_run_required=!timed;
         if (after) assert(scheduler_finish_local(active));
+        if (local) {
+            assert(scheduler.deadlines[1].first==deadline && !scheduler.deadlines[0].first);
+            assert(!(cpus[0].events & RISCV_IPI_DEADLINE));
+            scheduler_expire_waiters(1,deadline-1);
+            assert(tasks[0].deadline_indexed==2);
+        }
         active=&cpus[0];
         unsigned locks_before_wake = accounting_cpu1_locks;
         forbid_cpu0_run=1;
-        assert(!kernel_wait_notify(&token,timed?KERNEL_WAIT_TIMEOUT:KERNEL_WAIT_WOKEN));
+        unsigned reason = scenario>=6 ? KERNEL_WAIT_SIGNALLED :
+            timed ? KERNEL_WAIT_TIMEOUT : KERNEL_WAIT_WOKEN;
+        if (local && reason == KERNEL_WAIT_TIMEOUT) {
+            active=&cpus[1];
+            scheduler_expire_waiters(1, deadline);
+        } else assert(!kernel_wait_notify(&token,reason));
         forbid_cpu0_run=0;
         assert(accounting_cpu1_locks == locks_before_wake + 1);
         assert(!kernel_wait_notify(&token,KERNEL_WAIT_SIGNALLED));
-        assert(cpus[0].load_delta == 1 && !cpus[1].load_delta);
-        assert(kernel_wait_record_reason(&tasks[0].wait)==(timed?KERNEL_WAIT_TIMEOUT:KERNEL_WAIT_WOKEN));
-        assert(!tasks[0].deadline_indexed && !scheduler.deadline_root);
+        assert(active->load_delta == 1 && !cpus[1-active->logical_id].load_delta);
+        assert(!scheduler.deadlines[1].first && !scheduler.deadlines[1].root);
+        assert(kernel_wait_record_reason(&tasks[0].wait)==reason);
+        assert(!tasks[0].deadline_indexed && !scheduler.deadlines[0].root);
         active=&cpus[1];
         if (!after) {
             assert(tasks[0].wait.on_cpu && tasks[0].wait.ready_pending && !tasks[0].ready_node.queued);
@@ -817,11 +833,40 @@ static void remote_deadline_notification(void)
                    ((i==0 || i==3)?RISCV_IPI_DEADLINE:0));
             cpus[0].events=0;
         }
-        assert(scheduler.wait_deadline==100);
+        assert(scheduler.deadlines[0].first==100);
         for (unsigned i=0;i<4;i++) deadline_index_remove(&waiters[i]);
-        assert(!scheduler.wait_deadline && !scheduler.deadline_root);
+        assert(!scheduler.deadlines[0].first && !scheduler.deadlines[0].root);
     }
     puts("PASS remote timed waits notify CPU0 only when the first deadline advances");
+}
+
+static void monotonic_deadline_reindex(void)
+{
+    reset_two_queues();
+    active=&cpus[1];
+    deadline_clock=1;
+    struct kernel_task task={0};
+    task.wait.convert_deadline=kernel_time_deadline_from_monotonic;
+    task.wait.clock_deadline=task.wait.deadline=900;
+    scheduler.all_tasks=&task;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        kernel_wait_backend_commit(&task,900,0);
+    }
+    assert(scheduler_deadline_locked(active)==900 && !scheduler.deadlines[0].root);
+    active=&cpus[0];
+    assert(!kernel_scheduler_set_realtime(777));
+    assert(scheduler_deadline_locked(active)==900 && scheduler.deadlines[0].root==&task);
+    assert(!scheduler.deadlines[1].root && !scheduler.deadlines[1].first);
+    scheduler_expire_waiters(1,900);
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        assert(task.deadline_indexed==1 && task.wait.deadline==900);
+        deadline_index_remove(&task);
+        scheduler.all_tasks=NULL;
+    }
+    deadline_clock=0;
+    puts("PASS clock reindex transfers the local wait once and preserves its monotonic deadline");
 }
 
 static void ordinary_wake_after_affinity_change(void)
@@ -1437,6 +1482,7 @@ int main(int argc,char **argv)
     ordinary_local_wake();
     posix_deadline_owner();
     remote_deadline_notification();
+    monotonic_deadline_reindex();
     ordinary_wake_after_affinity_change();
     ordinary_pull();
     ordinary_pull_affinity();

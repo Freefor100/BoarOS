@@ -231,7 +231,7 @@ struct kernel_mm_record {
     size_t resident_count;
     unsigned resident_bucket_shift;
     unsigned alias_resident_count;
-    uint64_t private_read_window_end, private_read_window_generation;
+    uint64_t file_read_window_end, file_read_window_generation;
     struct kernel_mm_elf_source *elf_sources;
     struct kernel_open_file_description *executable_file;
     uint32_t future_lock_flags;
@@ -8492,10 +8492,10 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
             /* A second adjacent demand in the same VMA justifies extending
              * its window. Keep prediction and PTE publication in one scope. */
             *sequential = complete && address == first &&
-                record->private_read_window_end == address &&
-                record->private_read_window_generation == view->generation;
-            record->private_read_window_end = complete && limit < vma->end ? limit : 0;
-            record->private_read_window_generation = view->generation;
+                record->file_read_window_end == address &&
+                record->file_read_window_generation == view->generation;
+            record->file_read_window_end = complete && limit < vma->end ? limit : 0;
+            record->file_read_window_generation = view->generation;
         }
         if (complete && !shared) {
             *begin = first;
@@ -8662,6 +8662,7 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
     uint32_t targets = 0;
     int shared = vma->kind == KERNEL_VMA_KIND_FILE_SHARED;
     int disk = !kernel_open_file_memory_backed(file);
+    int read_window = file_fault_read_window(vma,access);
     int track_resident = shared || !disk;
     int continuous_cow = 0;
     int absent = 0;
@@ -8689,10 +8690,10 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
                     uint64_t first = address;
                     int sequential = 0;
                     uint64_t end = map_file_neighbours(operation,file,NULL,view,address,&first,
-                        &batch,&targets,NULL,1, shared ? NULL : &sequential);
+                        &batch,&targets,NULL,1, &sequential);
                     if (end) {
-                        enum { PRIVATE_READY_WINDOWS = 4 };
-                        for (unsigned window = 1; sequential && window < PRIVATE_READY_WINDOWS && end < vma->end; window++) {
+                        enum { FILE_READY_WINDOWS = 4 };
+                        for (unsigned window = 1; sequential && window < FILE_READY_WINDOWS && end < vma->end; window++) {
                             uint64_t next_start = end;
                             uint32_t next_targets = 0;
                             sequential = 0;
@@ -8723,8 +8724,13 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
         if (kernel_open_file_try_prepare_disk_mapping_page(file,offset >> BOAROS_PAGE_SHIFT,&source)) {
             replacement = source.address;
             if (shared || !operation->shared) mm_operation_release(operation);
-        } else if (shared && !operation->populate && !operation->fault_pin) {
-            reclaim_mapped_read_window(operation, view, address);
+        } else if (!operation->populate && !operation->fault_pin) {
+#if BOAROS_PAGE_CACHE_READAHEAD_PAGES
+            if (read_window == KERNEL_PAGE_CACHE_FAULT_READ_AHEAD &&
+                vma->end - address >= KERNEL_PAGE_CACHE_STREAM_BASE_PAGES * BOAROS_PAGE_SIZE)
+                read_window = KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
+#endif
+            if (shared) reclaim_mapped_read_window(operation, view, address);
         }
         goto prepare_page;
     }
@@ -8848,7 +8854,7 @@ prepare_page:
         if (operation->guard.lock) mm_operation_release(operation);
         if (!cookie) {
             int error = kernel_open_file_prepare_mapping_page(file,offset >> BOAROS_PAGE_SHIFT,
-                file_fault_read_window(vma,access),&source);
+                read_window,&source);
             status = !error ? KERNEL_MM_STATUS_OK : error == -KERNEL_EBUSY ? KERNEL_MM_STATUS_CONFLICT :
                 error == -KERNEL_ENOMEM ? KERNEL_MM_STATUS_NO_MEMORY : KERNEL_MM_STATUS_BUS_FAULT;
             if (status == KERNEL_MM_STATUS_OK) {

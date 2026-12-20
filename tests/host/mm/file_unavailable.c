@@ -72,6 +72,7 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
     mm_file_unavailable();
 }
 EXCLUDED(kernel_page_cache_truncate)
+EXCLUDED(kernel_page_cache_dontneed)
 EXCLUDED(kernel_page_cache_writeback_range_borrowing)
 EXCLUDED(kernel_page_cache_get)
 EXCLUDED(kernel_page_cache_get_for_fault)

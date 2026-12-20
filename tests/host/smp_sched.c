@@ -513,7 +513,7 @@ int main(int argc,char **argv)
           deadline_index_insert(&tasks[i]);
       }
       for (unsigned i = 0; i < 4; i++) deadline_index_remove(&tasks[i]);
-      assert(!scheduler.deadline_root); }
+      assert(!scheduler.deadlines[0].root); }
     /* 额外两个线程是发布/通知actor；执行资格仍只有两个注册CPU。 */
     scheduler = (struct kernel_scheduler){0};
     scheduler.rt_configuration.period_ns = 1000000000;
