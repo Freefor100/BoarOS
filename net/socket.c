@@ -3392,12 +3392,18 @@ void kernel_socket_packet_detach(struct netif *interface)
     }
 }
 
-static int udp_receive_capacity(void)
+enum udp_capacity { UDP_RX_FULL, UDP_RX_READY, UDP_RX_NEAR_LIMIT };
+
+static enum udp_capacity udp_receive_capacity(const struct pbuf *payload)
 {
-    /* The NIC callback includes protocol heap, pool buffers and RX loans.
-     * Without a NIC, reserve space in the protocol heap for control traffic. */
-    if (network_udp_capacity) return network_udp_capacity(network_context);
-    return STATS_GET(mem.used) <= MEM_SIZE - (65536U + 4096U);
+    /* A heap-backed datagram is already charged. Unused NIC receive slots
+     * cannot supply storage for the next allocation from the protocol heap. */
+    if (network_udp_capacity && !pbuf_match_allocsrc(payload,PBUF_RAM))
+        return network_udp_capacity(network_context) ? UDP_RX_READY : UDP_RX_FULL;
+    const uint32_t limit = MEM_SIZE - BOAROS_UDP_RX_RESERVE;
+    uint32_t used = STATS_GET(mem.used);
+    if (used > limit) return UDP_RX_FULL;
+    return limit - used < payload->tot_len ? UDP_RX_NEAR_LIMIT : UDP_RX_READY;
 }
 
 static struct socket_packet *udp_packet_allocate(struct kernel_socket *socket)
@@ -3471,7 +3477,8 @@ static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct
 {
     int headerless=headerless_destination!=NULL;
     uint32_t charge = payload->tot_len ? payload->tot_len : 1U;
-    if (udp_receive_capacity()) {
+    enum udp_capacity capacity = udp_receive_capacity(payload);
+    if (capacity != UDP_RX_FULL) {
         SOCKET_ENDPOINT(state,socket);
         if (headerless && socket->filter) return UDP_NEEDS_HEADERS;
         if (udp_receive_admit_locked(socket,charge,input)) {
@@ -3513,7 +3520,7 @@ static enum udp_delivery udp_queue_received(struct kernel_socket *socket, struct
                     charge >= high_water - socket->rx_bytes;
                 /* If the first handoff did not reach the reader, this
                  * datagram may be the last one of its size that fits. */
-                backlog |= left < charge;
+                backlog |= left < charge || capacity == UDP_RX_NEAR_LIMIT;
             }
             packet_publish_locked(socket,packet,charge);
             return backlog ? UDP_RECEIVER_BACKLOG : UDP_CONSUMED;
@@ -3569,7 +3576,7 @@ static int socket_udp_multicast_receive(struct udp_pcb *pcb,struct pbuf *p,struc
     if(kept<8)kept=8;
     if(kept>p->tot_len)kept=p->tot_len;
     uint32_t charge=kept>8?kept-8:1;
-    if (!udp_receive_capacity()) return 1;
+    if (udp_receive_capacity(p)==UDP_RX_FULL) return 1;
     struct socket_packet *packet = udp_packet_allocate(socket);
     if (!packet) return 1;
     pbuf_ref(p);
@@ -3617,7 +3624,7 @@ static u8_t raw_received(void *context,struct raw_pcb *pcb,struct pbuf *input,
       if(socket->destroying || socket->read_closed || charge>socket->rx_limit ||
          socket->rx_bytes>socket->rx_limit-charge)return 0; }
     if((network_udp_capacity && !network_udp_capacity(network_context)) ||
-       STATS_GET(mem.used)>MEM_SIZE-(65536U+4096U))return 0;
+       STATS_GET(mem.used)>MEM_SIZE-BOAROS_UDP_RX_RESERVE)return 0;
     struct socket_packet *packet=NULL;
     enum kernel_heap_status status=kernel_heap_allocate_zeroed(socket->heap,1,
         sizeof(*packet),(void **)&packet);
@@ -8265,7 +8272,7 @@ static int udp4_publish_loopback(struct kernel_socket_write_request *request,
     struct pbuf *payload = request->protocol_payload;
     if (!inline_data && (!payload || payload->next)) return DATAGRAM_REQUIRES_WORKER;
     uint32_t charge = request->payload_size ? (uint32_t)request->payload_size : 1U;
-    int has_capacity = inline_data || udp_receive_capacity();
+    int has_capacity = inline_data || udp_receive_capacity(payload)!=UDP_RX_FULL;
 
     struct socket_packet *prealloc = NULL;
     for (;;) {

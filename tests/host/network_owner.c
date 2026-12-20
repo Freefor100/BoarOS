@@ -1693,6 +1693,60 @@ static void udp_receive_queue(void)
     CHECK(!heap_live && !STATS_GET(mem.used));
 }
 
+static int udp_idle_nic(void *context)
+{
+    (void)context;
+    return 1;
+}
+
+static void udp_loopback_heap_pressure(void)
+{
+    /* Idle NIC slots cannot hold a loopback PBUF_RAM. Fill independent
+     * queues without running a reader, then make room on one of them. */
+    static const unsigned char body[16384]={0xac};
+    enum { receivers=8, rounds=9 };
+    struct kernel_socket *tx=NULL,*rx[receivers]={0};
+    struct kernel_socket_address addr[receivers];
+    struct kernel_wait_queue work;
+    kernel_wait_queue_init(&work);
+    kernel_socket_network_hooks(&work,udp_idle_nic,NULL,NULL);
+    uint32_t initial=STATS_GET(mem.used);
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&tx));
+    for (unsigned i=0;i<receivers;i++) {
+        addr[i]=(struct kernel_socket_address){.family=KERNEL_SOCKET_AF_INET,.bytes={127,0,0,1}};
+        CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_DGRAM,0,&rx[i]));
+        CHECK(!kernel_socket_bind(rx[i],&addr[i]) && !kernel_socket_getname(rx[i],&addr[i]));
+    }
+    struct kernel_open_file_description *pin=(void *)tx;
+    unsigned handoffs=0;
+    for (unsigned n=0;n<rounds;n++) for (unsigned i=0;i<receivers;i++) {
+        struct kernel_socket_write_request request={0};
+        CHECK(!kernel_socket_packet_prepare(&request,&pin,sizeof(body),0,&addr[i],1,NULL));
+        CHECK(kernel_socket_packet_write(&request,NULL,NULL,body,NULL,NULL)==sizeof(body));
+        if (request.progressed & SOCKET_WRITE_RECEIVER_BACKLOG) handoffs++;
+    }
+    /* No individual queue has reached its high-water mark. Only the last
+     * accepted packet should request a handoff; later drops must not spin. */
+    CHECK(handoffs==1 && STATS_GET(mem.used)<=MEM_SIZE-68U*1024U);
+    struct pbuf *largest=pbuf_alloc(PBUF_TRANSPORT,UDP_MAX_PAYLOAD,PBUF_RAM);
+    CHECK(largest && pbuf_free(largest)==1);
+    CHECK(rx[0]->rx_bytes && rx[0]->rx_bytes<rounds*sizeof(body));
+    uint32_t held=rx[0]->rx_bytes;
+    struct kernel_open_file_description *reader=(void *)rx[0];
+    struct kernel_socket_read_request read={0};
+    CHECK(kernel_socket_reserve_read(rx[0],NULL,&read,&reader,sizeof(body),0,NULL)==sizeof(body));
+    unsigned char first=0;
+    kernel_socket_copy_read(&read,0,&first,1);
+    CHECK(first==body[0] && kernel_socket_finish_read(&read,0)==sizeof(body));
+    CHECK(rx[0]->rx_bytes==held-sizeof(body));
+    CHECK(!kernel_socket_connect(tx,&addr[0],0));
+    CHECK(write_buffer(tx,body,sizeof(body),0)==sizeof(body) && rx[0]->rx_bytes==held);
+    for (unsigned i=0;i<receivers;i++) kernel_socket_destroy(rx[i]);
+    kernel_socket_destroy(tx);
+    kernel_socket_network_hooks(NULL,NULL,NULL,NULL);
+    CHECK(STATS_GET(mem.used)==initial && !heap_live);
+}
+
 static void udp_final_payload(void)
 {
     kernel_socket_network_initialize();
@@ -1714,6 +1768,7 @@ static void udp_final_payload(void)
     udp_bind_ownership();
     udp_receive_queue();
     udp_loopback_payload();
+    udp_loopback_heap_pressure();
     puts("PASS UDP final payload and bind: gather, fault rollback, dual-stack ports and IPv4/IPv6 loopback ownership");
 }
 
