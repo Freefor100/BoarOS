@@ -118,6 +118,14 @@ static inline void kernel_files_scope_release(struct kernel_raw_guard *guard)
 #define KERNEL_FILES_SCOPE(name, files) \
     KERNEL_RAW_SCOPE(name, &(files)->record->metadata_lock)
 #endif
+/* Slot operations never sleep or call a backend. On one CPU, mask local
+ * interrupts through the bitmap and slot transition. Shared tables and
+ * remote /proc lookups still observe a single publication. */
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+#define FILE_SLOT_SCOPE(name, files) KERNEL_IRQ_LOCK_SCOPE(name, &(files)->record->metadata_lock)
+#else
+#define FILE_SLOT_SCOPE KERNEL_FILES_SCOPE
+#endif
 extern unsigned kernel_files_collect_io_statistics;
 static inline bool kernel_files_io_statistics_enabled(void)
 {
@@ -176,6 +184,9 @@ int kernel_files_scan_select(struct kernel_files *,unsigned nfds,const uint64_t 
     uint64_t *out_read, uint64_t *out_write, bool immediate,
     struct kernel_open_file_description **small_snapshot);
 
+struct kernel_open_file_storage;
+enum kernel_files_status kernel_files_reserve_open(struct kernel_files *, uint32_t *,
+    int *, struct kernel_open_file_storage *);
 /* 成功find取得独占预留；调用者随后安装或取消，不能遗弃编号owner。 */
 enum kernel_files_status kernel_files_find_free_fd(
     struct kernel_files *files,

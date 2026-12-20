@@ -85,11 +85,24 @@ void la_trap_dispatch(struct arch_trap_frame *frame)
             return;
         }
 #endif
-        struct kernel_syscall_request request={.number=frame->regs[11],.user_sp=frame->regs[3],.instruction_pointer=frame->era+4,
-            .arguments={frame->regs[4],frame->regs[5],frame->regs[6],frame->regs[7],frame->regs[8],frame->regs[9]}};
+        struct kernel_syscall_request request;
         struct kernel_syscall_result result;
-        if (__builtin_expect(kernel_syscall_dispatch(caller,&request,&result)!=KERNEL_SYSCALL_STATUS_OK, 0))
-            la_virt_fatal("syscall dispatch");
+#if !BOAROS_COST_DIAGNOSTICS
+        if (kernel_syscall_can_direct_file(caller,tracer!=NULL,number)) {
+            const uint64_t *args=&frame->regs[4];
+            /* Scalar completion and restart use just the original number and arg0. */
+            request.number=number;
+            request.arguments[0]=args[0];
+            result.value=kernel_syscall_direct_file(caller,number,args);
+            result.action=KERNEL_SYSCALL_ACTION_RETURN;
+        } else
+#endif
+        {
+            request=(struct kernel_syscall_request){.number=frame->regs[11],.user_sp=frame->regs[3],.instruction_pointer=frame->era+4,
+                .arguments={frame->regs[4],frame->regs[5],frame->regs[6],frame->regs[7],frame->regs[8],frame->regs[9]}};
+            if (__builtin_expect(kernel_syscall_dispatch(caller,&request,&result)!=KERNEL_SYSCALL_STATUS_OK, 0))
+                la_virt_fatal("syscall dispatch");
+        }
         if (__builtin_expect((((result.action != KERNEL_SYSCALL_ACTION_RETURN) |
                                (result.value == -KERNEL_ERESTARTSYS)) == 0), 1)) {
             kernel_bpf_trace_exit(caller,(int32_t)request.number,result.value,request.arguments[0]);
