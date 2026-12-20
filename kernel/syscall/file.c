@@ -179,9 +179,9 @@ enum kernel_syscall_status syscall_handle_file_handle(struct kernel_task *caller
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-enum kernel_syscall_status syscall_handle_openat(
+static inline enum kernel_syscall_status openat_args(
     struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
+    const uint64_t args[4],
     struct kernel_syscall_result *decoded, int strict)
 {
     struct kernel_files *files;
@@ -199,15 +199,23 @@ enum kernel_syscall_status syscall_handle_openat(
     enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
     if (strict) {
         uint64_t how[3];
-        linux_result=syscall_copy_open_how(mm,request->arguments[2],request->arguments[3],how);
-        if (!linux_result) status=kernel_files_openat2(files,fs,mm,(int32_t)request->arguments[0],
-            request->arguments[1],how[0],how[1],how[2],&linux_result);
-    } else status=kernel_files_openat(files,fs,mm,(int32_t)request->arguments[0],
-        request->arguments[1],request->arguments[2],request->arguments[3],&linux_result);
+        linux_result=syscall_copy_open_how(mm,args[2],args[3],how);
+        if (!linux_result) status=kernel_files_openat2(files,fs,mm,(int32_t)args[0],
+            args[1],how[0],how[1],how[2],&linux_result);
+    } else status=kernel_files_openat(files,fs,mm,(int32_t)args[0],
+        args[1],args[2],args[3],&linux_result);
     if (status!=KERNEL_FILES_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value=linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
+}
+
+enum kernel_syscall_status syscall_handle_openat(
+    struct kernel_task *caller,
+    const struct kernel_syscall_request *request,
+    struct kernel_syscall_result *decoded, int strict)
+{
+    return openat_args(caller,request->arguments,decoded,strict);
 }
 
 enum kernel_syscall_status syscall_handle_mkdirat(
@@ -1358,9 +1366,9 @@ enum kernel_syscall_status syscall_handle_writev(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-enum kernel_syscall_status syscall_handle_close(
+static inline enum kernel_syscall_status close_fd_arg(
     struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
+    int64_t fd,
     struct kernel_syscall_result *decoded)
 {
     struct kernel_files *files;
@@ -1375,7 +1383,7 @@ enum kernel_syscall_status syscall_handle_close(
     }
     if (task_status != KERNEL_TASK_STATUS_OK ||
         kernel_files_close(files,
-                           (int64_t)request->arguments[0],
+                           fd,
                            &linux_result) != KERNEL_FILES_STATUS_OK) {
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     }
@@ -1383,6 +1391,30 @@ enum kernel_syscall_status syscall_handle_close(
     decoded->value = linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
 }
+
+enum kernel_syscall_status syscall_handle_close(
+    struct kernel_task *caller,
+    const struct kernel_syscall_request *request,
+    struct kernel_syscall_result *decoded)
+{
+    return close_fd_arg(caller,(int64_t)request->arguments[0],decoded);
+}
+
+#if (defined(__loongarch__) || defined(__riscv)) && !BOAROS_COST_DIAGNOSTICS
+int64_t kernel_syscall_direct_file(struct kernel_task *caller, uint64_t number, const uint64_t args[4])
+{
+    struct kernel_syscall_result result;
+    enum kernel_syscall_status status;
+    if (number==LINUX_SYSCALL_OPENAT)
+        status=openat_args(caller,args,&result,false);
+    else if (number==LINUX_SYSCALL_CLOSE)
+        status=close_fd_arg(caller,(int64_t)args[0],&result);
+    else
+        status=scalar_io(caller,args,&result,number==LINUX_SYSCALL_WRITE,false);
+    if (status) __builtin_trap();
+    return result.value;
+}
+#endif
 
 enum kernel_syscall_status syscall_handle_ppoll(
     struct kernel_task *caller,

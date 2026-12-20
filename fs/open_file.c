@@ -1450,10 +1450,9 @@ static int close_is_local(const struct kernel_open_file_description *file)
 static bool open_file_can_recycle(const struct kernel_open_file_description *file)
 {
     return (file->kind == KERNEL_OPEN_FILE_KIND_REGULAR || file->kind == KERNEL_OPEN_FILE_KIND_PATH) &&
-        file->vfs_closed == 1U &&
         !file->cleanup_next &&
         !file->device_opened && !file->device && !file->block && !file->block_window &&
-        !file->pipe && !file->epoll && !file->socket && !file->ep_items &&
+        !file->pipe && !file->epoll && !file->socket && !kernel_open_file_has_epoll_watches(file) &&
         !file->record_locks && !file->async_io && !file->generated_ready &&
         !file->generated_data && !file->proc_page_stream &&
         !file->ipc_proc_namespace && !file->cgroup_namespace &&
@@ -1471,9 +1470,11 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
     enum kernel_pipe_status pipe_status;
     KERNEL_SERVICE_SCOPE_IF(service, !local);
     if (!local) kernel_assert_service_context();
+    bool recycle=false;
     if (first) {
-        kernel_vfs_lease_release(&file->file);
-        kernel_open_file_async_close(file);
+        if (__atomic_load_n(&file->file.lease_owner,__ATOMIC_ACQUIRE))
+            kernel_vfs_lease_release(&file->file);
+        if (file->async_io) kernel_open_file_async_close(file);
         if (file->notify_opened)
             kernel_vfs_notify_close(&file->file,(__atomic_load_n(&file->open_flags,__ATOMIC_RELAXED)&3U) ?
                 VFS_NOTIFY_CLOSE_WRITE : VFS_NOTIFY_CLOSE_NOWRITE,&file->notify_backing);
@@ -1484,6 +1485,17 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
             kernel_page_cache_cancel_readahead(kernel_vfs_file_page_cache(&file->file),
                 file->readahead_cookie);
 #endif
+        /* At the last reference no new owner can attach resources. For a
+         * plain file the recycle check also proves that only the VFS handle
+         * and credentials remain. A failed close still retries as usual. */
+        if (recycled && !*recycled && file->kind==KERNEL_OPEN_FILE_KIND_REGULAR &&
+            !file->vfs_closed && open_file_can_recycle(file)) {
+            if (kernel_vfs_close(&file->file))
+                return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
+            file->vfs_closed=1;
+            recycle=true;
+            goto DropCredentials;
+        }
         release_record_locks(file);
         kernel_flock_release(&file->flock_owner);
         kernel_flock_destroy(&file->flock_identity);
@@ -1575,9 +1587,11 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
         kernel_heap_release(file->heap, file->proc_pagemap);
     }
     if (file->mapping_path && kernel_vfs_path_release(&file->mapping_path)) __builtin_trap();
+    recycle=recycled && !*recycled && file->vfs_closed && open_file_can_recycle(file);
+DropCredentials:
     kernel_credentials_put(file->credentials);
     file->credentials = NULL;
-    if (recycled && !*recycled && open_file_can_recycle(file))
+    if (recycle)
         *recycled = file;
     else
         kernel_heap_release(file->heap, file);

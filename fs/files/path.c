@@ -537,7 +537,8 @@ static enum kernel_files_status files_open(
             }
         }
         uint32_t fd;
-        files_status = kernel_files_find_free_fd(files, &fd, &result);
+        files_status = kernel_files_reserve_open(files, &fd, &result,
+            (flags & LINUX_O_CREAT) ? &prealloc : NULL);
         if (files_status != KERNEL_FILES_STATUS_OK || result != 0) {
             if (prealloc.storage) return_open_storage(files,&prealloc);
             if (files_status != KERNEL_FILES_STATUS_OK) return files_status;
@@ -552,6 +553,8 @@ static enum kernel_files_status files_open(
     }
     if (!path_copied) {
         enum kernel_task_status storage=kernel_task_io_buffer_acquire(&path_buffer,mm->allocator);
+        if (storage != KERNEL_TASK_STATUS_OK && prealloc.storage)
+            return_open_storage(files,&prealloc);
         if (storage == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
             KERNEL_FILES_NOTE(files, open_failures, 1);
             *linux_result = -KERNEL_ENOMEM;
@@ -607,7 +610,7 @@ static enum kernel_files_status files_open(
             request.flags &= ~KERNEL_VFS_OPEN_FOLLOW;
         }
     }
-    if (!prealloc.storage && (flags & LINUX_O_CREAT)) {
+    if (direct && (flags & LINUX_O_CREAT)) {
         prealloc.storage = kernel_files_take_cached_description(files);
         prealloc.recycled = prealloc.storage != NULL;
     }

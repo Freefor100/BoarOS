@@ -214,19 +214,32 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
         }
 dispatch_syscall: ;
 #endif
-        struct kernel_syscall_request request = {
-            .number = frame->a7,
-            .user_sp = frame->sp,
-            .instruction_pointer = frame->sepc + 4,
-            .arguments = {
-                frame->a0, frame->a1, frame->a2,
-                frame->a3, frame->a4, frame->a5,
-            },
-        };
+        struct kernel_syscall_request request;
         struct kernel_syscall_result result;
-        if (__builtin_expect(kernel_syscall_dispatch(caller, &request, &result) !=
-                             KERNEL_SYSCALL_STATUS_OK, 0)) {
-            riscv_trap_fatal(frame);
+#if !BOAROS_COST_DIAGNOSTICS
+        if (kernel_syscall_can_direct_file(caller,tracer!=NULL,number)) {
+            const uint64_t args[4]={frame->a0,frame->a1,frame->a2,frame->a3};
+            /* Scalar completion and restart use just the original number and arg0. */
+            request.number=number;
+            request.arguments[0]=args[0];
+            result.value=kernel_syscall_direct_file(caller,number,args);
+            result.action=KERNEL_SYSCALL_ACTION_RETURN;
+        } else
+#endif
+        {
+            request = (struct kernel_syscall_request){
+                .number = frame->a7,
+                .user_sp = frame->sp,
+                .instruction_pointer = frame->sepc + 4,
+                .arguments = {
+                    frame->a0, frame->a1, frame->a2,
+                    frame->a3, frame->a4, frame->a5,
+                },
+            };
+            if (__builtin_expect(kernel_syscall_dispatch(caller, &request, &result) !=
+                                 KERNEL_SYSCALL_STATUS_OK, 0)) {
+                riscv_trap_fatal(frame);
+            }
         }
         if (__builtin_expect((((result.action != KERNEL_SYSCALL_ACTION_RETURN) |
                                (result.value == -KERNEL_ERESTARTSYS) |

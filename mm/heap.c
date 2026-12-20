@@ -141,36 +141,27 @@ static void partial_remove(struct kernel_heap *heap,
     slab->previous = 0;
 }
 
-static unsigned char *slab_slot(struct kernel_slab *slab,
-                                uint32_t slot_index)
+static unsigned slab_capacity(unsigned index)
 {
-    return (unsigned char *)slab + slab->slot_offset +
-           class_size(slab->class_index) * slot_index;
+    const unsigned bytes=BOAROS_PAGE_SIZE-sizeof(struct kernel_slab);
+    if (index < KERNEL_HEAP_POWER_CLASSES)
+        return bytes >> (KERNEL_HEAP_MIN_CLASS_SHIFT+index);
+    return index==CLASS_768 ? bytes/class_size(CLASS_768) : bytes/class_size(CLASS_1792);
 }
+
+/* Free slots are heap-aligned. The link is private to the allocator
+ * and can be accessed as a native word regardless of the old payload. */
+typedef uint32_t slab_link __attribute__((__may_alias__));
+_Static_assert(KERNEL_HEAP_ALIGNMENT >= _Alignof(slab_link), "slab link alignment");
 
 static uint32_t slot_next(const unsigned char *slot)
 {
-    uint32_t result = 0U;
-    uint32_t index;
-
-    for (index = 0U; index < sizeof(result); index++) {
-        result |= (uint32_t)slot[index] <<
-                  (index * KERNEL_HEAP_BITS_PER_BYTE);
-    }
-    return result;
+    return *(const slab_link *)(const void *)slot;
 }
 
-static void slot_set_next(struct kernel_slab *slab,
-                          uint32_t slot_index,
-                          uint32_t next)
+static void slot_set_next(void *slot, uint32_t next)
 {
-    unsigned char *slot = slab_slot(slab, slot_index);
-    uint32_t index;
-
-    for (index = 0U; index < sizeof(next); index++) {
-        slot[index] = (unsigned char)(
-            next >> (index * KERNEL_HEAP_BITS_PER_BYTE));
-    }
+    *(slab_link *)slot = next;
 }
 
 static int bitmap_test(const struct kernel_slab *slab,
@@ -216,7 +207,7 @@ static enum kernel_heap_status slab_metadata_validate(const struct kernel_heap *
         slab->slot_count > KERNEL_SLAB_BITMAP_WORDS * 64U) {
         return KERNEL_HEAP_STATUS_INVALID;
     }
-    if (slab->slot_count != (BOAROS_PAGE_SIZE-sizeof(*slab))/class_size(slab->class_index) ||
+    if (slab->slot_count != slab_capacity(slab->class_index) ||
         slab->reserved != 0U || slab->free_count > slab->slot_count) {
         return KERNEL_HEAP_STATUS_STATE;
     }
@@ -290,6 +281,16 @@ static enum kernel_heap_status slab_metadata_validate(const struct kernel_heap *
     return KERNEL_HEAP_STATUS_OK;
 }
 
+/* Only growing the heap can enter the page reclaimer. Keep its I/O
+ * exclusion off the occupied-slab path and outside the heap lock. */
+static enum physical_page_status heap_pages(struct kernel_heap *heap,
+    uint32_t order, uint64_t *address, int nosleep)
+{
+    if (nosleep) return physical_page_allocate_order_nosleep(heap->page_allocator,order,address);
+    KERNEL_NO_RECLAIM_IO;
+    return physical_page_allocate_order(heap->page_allocator,order,address);
+}
+
 static enum kernel_heap_status slab_create(struct kernel_heap *heap,
                                            uint32_t class_index,
                                            struct kernel_slab **slab_out, int nosleep)
@@ -301,9 +302,7 @@ static enum kernel_heap_status slab_create(struct kernel_heap *heap,
     uint32_t index;
     enum physical_page_status page_status;
 
-    page_status = nosleep
-        ? physical_page_allocate_order_nosleep(heap->page_allocator,0U,&physical_address)
-        : physical_page_allocate_order(heap->page_allocator,0U,&physical_address);
+    page_status = heap_pages(heap,0U,&physical_address,nosleep);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         return page_status_to_heap(page_status);
     }
@@ -317,8 +316,7 @@ static enum kernel_heap_status slab_create(struct kernel_heap *heap,
     }
 
     slab = pointer;
-    slot_count = (uint32_t)((BOAROS_PAGE_SIZE - sizeof(*slab)) /
-                            class_size(class_index));
+    slot_count = slab_capacity(class_index);
     if (slot_count == 0U ||
         slot_count > KERNEL_SLAB_BITMAP_WORDS * 64U) {
         (void)physical_page_release_order(heap->page_allocator,
@@ -340,12 +338,11 @@ static enum kernel_heap_status slab_create(struct kernel_heap *heap,
     slab->free_count = (uint16_t)slot_count;
     slab->slot_offset = (uint16_t)sizeof(*slab);
     slab->reserved = 0U;
-    for (index = 0U; index < slot_count; index++) {
-        uint32_t next = index + 1U < slot_count ?
-                            index + 1U : KERNEL_SLAB_INDEX_NONE;
-
-        slot_set_next(slab, index, next);
-    }
+    const size_t stride=class_size(class_index);
+    unsigned char *slot=(unsigned char *)slab+sizeof(*slab);
+    for (index=1;index<slot_count;index++,slot+=stride)
+        slot_set_next(slot,index);
+    slot_set_next(slot,KERNEL_SLAB_INDEX_NONE);
     /* 私有页初始化不占用共享 slab 临界区。 */
     *slab_out = slab;
     return KERNEL_HEAP_STATUS_OK;
@@ -385,7 +382,13 @@ static enum kernel_heap_status allocate_small(struct kernel_heap *heap,
     struct kernel_slab *prepared = 0;
     enum kernel_heap_status status;
     {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+        /* The entry depth predates this guard. Reject a blocking allocator
+         * in an atomic context even when a free slot happens to exist. */
+        if (!nosleep && (guard.task.previous_depth || guard.task.cpu->raw_locks))
+            __builtin_trap();
+#endif
         heap->statistics.allocation_calls++;
         struct kernel_slab *slab = heap->partial_slabs[class_index];
         if (slab) return slab_allocate_slots(heap, slab, class_index, pointer, 1);
@@ -394,7 +397,7 @@ static enum kernel_heap_status allocate_small(struct kernel_heap *heap,
     status = slab_create(heap, class_index, &prepared,nosleep);
     if (status != KERNEL_HEAP_STATUS_OK) return status;
     {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
         partial_insert(heap, prepared);
         statistics_add_pages(heap, 0U);
         return slab_allocate_slots(heap, prepared, class_index, pointer, 1);
@@ -411,7 +414,7 @@ unsigned kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *heap,
     struct kernel_slab *prepared = NULL;
     while (allocated < count) {
         {
-            KERNEL_RAW_SCOPE(guard, &heap->lock);
+            KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
             if (prepared) {
                 partial_insert(heap, prepared);
                 statistics_add_pages(heap, 0U);
@@ -431,7 +434,7 @@ unsigned kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *heap,
         if (allocated == count) break;
         enum kernel_heap_status status = slab_create(heap, class_index, &prepared, 1);
         if (status == KERNEL_HEAP_STATUS_EMPTY) {
-            KERNEL_RAW_SCOPE(guard, &heap->lock);
+            KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
             heap->statistics.allocation_calls++;
             heap->statistics.allocation_failures++;
             COST_ADD(HEAP_FAILURES, 1);
@@ -481,9 +484,7 @@ static enum kernel_heap_status allocate_large(struct kernel_heap *heap,
     if (!allocation_order_for_size(size, &order)) {
         return KERNEL_HEAP_STATUS_OVERFLOW;
     }
-    page_status = nosleep
-        ? physical_page_allocate_order_nosleep(heap->page_allocator,order,&physical_address)
-        : physical_page_allocate_order(heap->page_allocator,order,&physical_address);
+    page_status = heap_pages(heap,order,&physical_address,nosleep);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
         return page_status_to_heap(page_status);
     }
@@ -496,7 +497,7 @@ static enum kernel_heap_status allocate_large(struct kernel_heap *heap,
     }
 
     {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
         statistics_add_pages(heap, order);
         heap->statistics.allocation_calls++;
         heap->statistics.live_allocations++;
@@ -536,19 +537,16 @@ enum kernel_heap_status kernel_heap_init(
     return KERNEL_HEAP_STATUS_OK;
 }
 
-static enum kernel_heap_status heap_allocate(
+static enum kernel_heap_status heap_allocate_valid(
     struct kernel_heap *heap, size_t size, void **pointer, int nosleep)
 {
     uint32_t class_index;
     void *result = 0;
     enum kernel_heap_status status;
 
-    if (!heap_initialized(heap) || pointer == 0) {
-        return KERNEL_HEAP_STATUS_INVALID;
-    }
     COST_ADD(HEAP_CALLS, 1); COST_ADD(HEAP_REQUESTED, size);
     if (size == 0U) {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
         heap->statistics.allocation_calls++;
         *pointer = 0;
         return KERNEL_HEAP_STATUS_OK;
@@ -562,7 +560,7 @@ static enum kernel_heap_status heap_allocate(
     }
     if (status != KERNEL_HEAP_STATUS_OK) {
         {
-            KERNEL_RAW_SCOPE(guard, &heap->lock);
+            KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
             if (!small) heap->statistics.allocation_calls++;
             heap->statistics.allocation_failures++;
         }
@@ -575,13 +573,27 @@ static enum kernel_heap_status heap_allocate(
     return KERNEL_HEAP_STATUS_OK;
 }
 
+static inline enum kernel_heap_status allocate_valid_sleepable(
+    struct kernel_heap *heap,size_t size,void **pointer)
+{
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    if (!size || size>BOAROS_PAGE_SIZE/2U) kernel_assert_can_block();
+#else
+    kernel_assert_can_block();
+#endif
+    return heap_allocate_valid(heap,size,pointer,0);
+}
+
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *heap,size_t size,void **pointer)
 {
-    kernel_assert_can_block();KERNEL_NO_RECLAIM_IO;
-    return heap_allocate(heap,size,pointer,0);
+    if (!heap_initialized(heap) || !pointer) return KERNEL_HEAP_STATUS_INVALID;
+    return allocate_valid_sleepable(heap,size,pointer);
 }
 enum kernel_heap_status kernel_heap_allocate_nosleep(struct kernel_heap *heap,size_t size,void **pointer)
-{ return heap_allocate(heap,size,pointer,1); }
+{
+    if (!heap_initialized(heap) || !pointer) return KERNEL_HEAP_STATUS_INVALID;
+    return heap_allocate_valid(heap,size,pointer,1);
+}
 
 static enum kernel_heap_status heap_allocate_zeroed(
     struct kernel_heap *heap, size_t count, size_t size, void **pointer, int nosleep)
@@ -594,14 +606,14 @@ static enum kernel_heap_status heap_allocate_zeroed(
         return KERNEL_HEAP_STATUS_INVALID;
     }
     if (size != 0U && count > SIZE_MAX / size) {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
         heap->statistics.allocation_calls++;
         heap->statistics.allocation_failures++;
         return KERNEL_HEAP_STATUS_OVERFLOW;
     }
     total = count * size;
-    status = nosleep ? kernel_heap_allocate_nosleep(heap,total,&result)
-                     : kernel_heap_allocate(heap,total,&result);
+    status = nosleep ? heap_allocate_valid(heap,total,&result,1)
+                     : allocate_valid_sleepable(heap,total,&result);
     if (status != KERNEL_HEAP_STATUS_OK) {
         return status;
     }
@@ -705,21 +717,23 @@ static enum kernel_heap_status allocation_information(
 }
 
 /* The heap guard owns the validated slab until its last slot is returned. */
-static int release_slab_slot(struct kernel_heap *heap, struct kernel_slab *slab, uint32_t slot)
+static int release_slab_slot(struct kernel_heap *heap, struct kernel_slab *slab,
+    uint32_t slot, void *payload)
 {
     int was_full = slab->free_count == 0U;
     if (slab->free_count >= slab->slot_count) __builtin_trap();
     bitmap_clear(slab, slot);
-    slot_set_next(slab, slot, slab->free_head);
-    slab->free_head = slot;
-    slab->free_count++;
     heap->statistics.live_allocations--;
-    if (was_full) partial_insert(heap, slab);
-    if (slab->free_count != slab->slot_count) return 0;
+    if (++slab->free_count != slab->slot_count) {
+        slot_set_next(payload, slab->free_head);
+        slab->free_head = slot;
+        if (was_full) partial_insert(heap, slab);
+        return 0;
+    }
     /* The empty count must agree with every slot before retiring the page. */
     for (unsigned word = 0; word < KERNEL_SLAB_BITMAP_WORDS; word++)
         if (slab->allocated[word]) __builtin_trap();
-    partial_remove(heap, slab);
+    if (!was_full) partial_remove(heap, slab);
     slab->magic = 0U;
     statistics_remove_pages(heap, 0U);
     return 1;
@@ -742,7 +756,7 @@ void kernel_heap_release(
     if (pointer == 0) {
         return;
     }
-    KERNEL_RAW_SCOPE(guard, &heap->lock);
+    KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
 
     if (heap->statistics.live_allocations == 0U) __builtin_trap();
     if (!((uintptr_t)pointer & BOAROS_PAGE_MASK)) {
@@ -765,7 +779,7 @@ void kernel_heap_release(
     if (status != KERNEL_HEAP_STATUS_OK) {
         __builtin_trap();
     }
-    if (release_slab_slot(heap, slab, slot_index))
+    if (release_slab_slot(heap, slab, slot_index, pointer))
         (void)physical_page_release_order(heap->page_allocator, physical_address, 0U);
 }
 
@@ -781,7 +795,7 @@ void kernel_heap_release_small_batch(struct kernel_heap *heap, void *const *poin
     uint64_t empty[16];
     unsigned retired = 0;
     {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
         if (heap->statistics.live_allocations < count) __builtin_trap();
         struct kernel_slab *slab = NULL;
         uint64_t physical_address = 0;
@@ -796,7 +810,7 @@ void kernel_heap_release_small_batch(struct kernel_heap *heap, void *const *poin
                 if (allocation_information(heap, pointers[i], &physical_address,
                     &order, &capacity, &slab, &slot, 1)) __builtin_trap();
             } else if (allocated_slot(slab, pointer, &slot)) __builtin_trap();
-            if (release_slab_slot(heap, slab, slot)) {
+            if (release_slab_slot(heap, slab, slot, pointers[i])) {
                 empty[retired++] = physical_address;
                 slab = NULL;
             }
@@ -837,7 +851,7 @@ enum kernel_heap_status kernel_heap_resize(
     }
 
     {
-        KERNEL_RAW_SCOPE(guard, &heap->lock);
+        KERNEL_IRQ_LOCK_SCOPE(guard, &heap->lock);
         status = allocation_information(heap,
                                         old_pointer,
                                         &physical_address,
@@ -886,7 +900,7 @@ void kernel_heap_get_statistics(
     if (!heap_initialized(heap) || statistics == 0) {
         return;
     }
-    KERNEL_RAW_SCOPE(guard, (struct kernel_raw_lock *)&heap->lock);
+    KERNEL_IRQ_LOCK_SCOPE(guard, (struct kernel_raw_lock *)&heap->lock);
 
     *statistics = heap->statistics;
 }

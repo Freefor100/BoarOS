@@ -10,6 +10,7 @@
 #include <kernel/fs_context.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
+#include <kernel/syscall_fast.h>
 #include <kernel/uaccess.h>
 #include "../../fs/files/private.h"
 #include "../../fs/open_file_internal.h"
@@ -323,6 +324,26 @@ static void *dup_group(void *p)
     mm_test_bind_files(0); mm_test_bind(0);
     return 0;
 }
+static int tracing;
+int kernel_bpf_trace_active(void) { return tracing; }
+
+static void scalar_file_entry(void)
+{
+    struct kernel_task task={0};
+    for (uint64_t n=0;n<512;n++) {
+        bool eligible=n==56 || n==57 || n==63 || n==64;
+        assert(kernel_syscall_can_direct_file(&task,false,n)==eligible);
+        assert(!kernel_syscall_can_direct_file(&task,true,n));
+        task.seccomp_mode=2;
+        assert(!kernel_syscall_can_direct_file(&task,false,n));
+        task.seccomp_mode=0;
+        tracing=1;
+        assert(!kernel_syscall_can_direct_file(&task,false,n));
+        tracing=0;
+    }
+    assert(!kernel_syscall_can_direct_file(&task,false,(UINT64_C(1)<<32)|56));
+}
+
 static void lowest_available_fd_case(struct kernel_heap *heap)
 {
     struct kernel_files table={0}, copy={0}, without_range={0}, shared={0};
@@ -554,6 +575,7 @@ int main(void)
         !kernel_heap_init(&heap, &pages, page_address));
     uint64_t baseline=physical_page_available(&pages);
     umask_case(&heap);
+    scalar_file_entry();
     lowest_available_fd_case(&heap);
     small_fork_case(&heap);
     directory_pin_handoff(&heap,0);

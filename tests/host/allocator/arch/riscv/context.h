@@ -5,9 +5,11 @@
 void *allocator_host_cpu_get(void);
 static inline void *arch_current_cpu_get(void) { return allocator_host_cpu_get(); }
 extern uintptr_t allocator_test_irq_enabled;
+extern unsigned allocator_test_irq_saves;
 static inline uintptr_t riscv_interrupt_save(void)
 {
     uintptr_t old = allocator_test_irq_enabled;
+    allocator_test_irq_saves++;
     allocator_test_irq_enabled = 0;
     return old;
 }

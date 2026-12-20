@@ -9,6 +9,7 @@
  * possible boundary, deliver one timer switch if IRQs permit it. The second
  * task runs a normal syscall (IRQs off), then returns to the interrupted task. */
 uintptr_t allocator_test_irq_enabled = 1;
+unsigned allocator_test_irq_saves;
 static unsigned armed, remaining, events, delivered, pending;
 static void (*other_task)(void);
 static struct physical_page_allocator allocator;
@@ -66,10 +67,14 @@ static void operation_count_case(void)
     setup();
     void *kept,*object,*large;
     assert(!kernel_heap_allocate(&heap,64,&kept));
-    heap_acquires=order_queries=0;count_operations=1;
+    heap_acquires=order_queries=allocator_test_irq_saves=0;count_operations=1;
     assert(!kernel_heap_allocate(&heap,64,&object));
     count_operations=0;
-    assert(heap_acquires==1 && "warm slab allocation must count and take a slot under one lock");
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    assert(allocator_test_irq_saves==1 && !heap_acquires);
+#else
+    assert(heap_acquires==1);
+#endif
     assert(!kernel_heap_allocate(&heap,3*BOAROS_PAGE_SIZE,&large));
     heap_acquires=order_queries=0;count_operations=1;
     kernel_heap_release(&heap,large);
@@ -79,14 +84,19 @@ static void operation_count_case(void)
     void *unchanged=(void *)(uintptr_t)1;
     assert(kernel_heap_resize(&other,object,128,&unchanged)==KERNEL_HEAP_STATUS_INVALID);
     assert(unchanged==(void *)(uintptr_t)1);
-    heap_acquires=order_queries=page_acquires=0;
+    heap_acquires=order_queries=page_acquires=allocator_test_irq_saves=0;
     count_operations=1;
     kernel_heap_release(&heap,object);
     count_operations=0;
-    printf("non-final slab release: heap protections=%u allocator protections=%u order queries=%u\n",
-           heap_acquires,page_acquires,order_queries);
+    printf("non-final slab release: IRQ saves=%u heap raw acquisitions=%u page acquisitions=%u order queries=%u\n",
+           allocator_test_irq_saves,heap_acquires,page_acquires,order_queries);
     fflush(stdout);
-    assert(heap_acquires==1 && !page_acquires && !order_queries);
+    assert(allocator_test_irq_saves==1 && !page_acquires && !order_queries);
+#if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
+    assert(!heap_acquires);
+#else
+    assert(heap_acquires==1);
+#endif
     kernel_heap_release(&heap,kept);
     struct kernel_heap_statistics stats;kernel_heap_get_statistics(&heap,&stats);
     assert(stats.allocation_calls==3 && !stats.allocation_failures);

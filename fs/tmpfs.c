@@ -1045,6 +1045,20 @@ static void accessed(struct kernel_vfs_file *f)
 {
     struct kernel_vfs_node *n=f->private_data;
     struct tmp_inode *i=ti(n);
+#if BOAROS_MAX_CPUS == 1
+    /* In a single nonblocking section, an idle remount writer cannot
+     * intervene between checking the mount policy and storing atime. */
+    {
+        KERNEL_IRQ_LOCK_SCOPE(metadata,&n->io_lock.metadata);
+        if (f->write_lease || !kernel_rwlock_busy_locked(&n->instance->reconfiguration,0)) {
+            if (!kernel_vfs_file_atime_enabled(f)) return;
+            struct kernel_vfs_timespec t=now();
+            if (access_time_changed(i,f->mount->atime_policy) || access_time_expired(i,t))
+                i->atime=t;
+            return;
+        }
+    }
+#endif
     /* If the file changed since the last access, only the timestamp after
      * mount write admission matters. Otherwise check the daily refresh. */
     {

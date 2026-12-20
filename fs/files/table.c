@@ -635,22 +635,39 @@ static enum kernel_files_status ensure_slot_capacity(
     if (bitmap) kernel_heap_release(files->heap, bitmap);
     return KERNEL_FILES_STATUS_OK;
 }
-/* 找到编号时取得预留owner，直到安装或取消，close/dup不能接管它。 */
-enum kernel_files_status kernel_files_find_free_fd(
-    struct kernel_files *files, uint32_t *fd, int *linux_result)
+/* Only detached, fully closed descriptions reach this list. Bound storage
+ * per table independently of the descriptor limit and machine page size. */
+enum { DESCRIPTION_CACHE_LIMIT = 8 };
+static struct kernel_open_file_description *pop_description(struct kernel_files_record *record)
 {
-    if (!kernel_files_is_live(files) || !fd || !linux_result)
-        return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    struct kernel_open_file_description *cached = record->cached_description;
+    if (cached) {
+        record->cached_description = cached->cleanup_next;
+        record->cached_count--;
+        cached->cleanup_next = NULL;
+    }
+    return cached;
+}
+
+/* 找到编号时取得预留owner，直到安装或取消，close/dup不能接管它。 */
+enum kernel_files_status kernel_files_reserve_open(
+    struct kernel_files *files, uint32_t *fd, int *linux_result,
+    struct kernel_open_file_storage *prealloc)
+{
     *linux_result=0;
     struct kernel_files_record *record=files->record;
     for (;;) {
         uint32_t needed;
         {
-            KERNEL_FILES_SCOPE(guard, files);
+            FILE_SLOT_SCOPE(guard, files);
             uint32_t index=record->next_fd;
             if (index < record->statistics.capacity && index < files->nofile_limit) {
                 record->slots[index].flags=KERNEL_FILES_FD_RESERVED;
                 occupy_fd_locked(record, index);
+                if (prealloc) {
+                    prealloc->storage=pop_description(record);
+                    prealloc->recycled=prealloc->storage!=NULL;
+                }
                 *fd=index;
                 return KERNEL_FILES_STATUS_OK;
             }
@@ -666,6 +683,14 @@ enum kernel_files_status kernel_files_find_free_fd(
             return status;
         }
     }
+}
+
+enum kernel_files_status kernel_files_find_free_fd(
+    struct kernel_files *files, uint32_t *fd, int *linux_result)
+{
+    if (!kernel_files_is_live(files) || !fd || !linux_result)
+        return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    return kernel_files_reserve_open(files,fd,linux_result,NULL);
 }
 
 static void publish_fd_locked(struct kernel_files_record *record,
@@ -718,7 +743,7 @@ void kernel_files_install_reserved(struct kernel_files_fd_reservation *reservati
     uint32_t flags, struct kernel_open_file_description **owner)
 {
     struct kernel_files *files=reservation->files;
-    KERNEL_FILES_SCOPE(guard, files);
+    FILE_SLOT_SCOPE(guard, files);
     struct kernel_files_record *record=files->record;
     struct kernel_file_slot *slot=&record->slots[reservation->fd];
     if ((slot->flags & ~KERNEL_FILES_FD_CLOEXEC)!=KERNEL_FILES_FD_RESERVED)
@@ -730,7 +755,7 @@ void kernel_files_install_reserved(struct kernel_files_fd_reservation *reservati
 static bool install_unreserved_next(struct kernel_files *files,
     uint32_t flags, struct kernel_open_file_description **owner, uint32_t *fd_out)
 {
-    KERNEL_FILES_SCOPE(guard, files);
+    FILE_SLOT_SCOPE(guard, files);
     struct kernel_files_record *record = files->record;
     uint32_t fd = record->next_fd;
     if (fd >= record->statistics.capacity || fd >= files->nofile_limit)
@@ -761,20 +786,6 @@ enum kernel_files_status kernel_files_install_ready(struct kernel_files *files,
     }
     *result = fd;
     return KERNEL_FILES_STATUS_OK;
-}
-
-/* Only detached, fully closed descriptions reach this list. Bound storage
- * per table independently of the descriptor limit and machine page size. */
-enum { DESCRIPTION_CACHE_LIMIT = 8 };
-static struct kernel_open_file_description *pop_description(struct kernel_files_record *record)
-{
-    struct kernel_open_file_description *cached = record->cached_description;
-    if (cached) {
-        record->cached_description = cached->cleanup_next;
-        record->cached_count--;
-        cached->cleanup_next = NULL;
-    }
-    return cached;
 }
 
 struct kernel_open_file_description *kernel_files_take_cached_description(struct kernel_files *files)
@@ -1657,7 +1668,7 @@ static enum kernel_files_status close_fd(
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     struct kernel_open_file_description *description;
     {
-        KERNEL_FILES_SCOPE(guard, files);
+        FILE_SLOT_SCOPE(guard, files);
         struct kernel_files_record *record = files->record;
         bool collecting = kernel_files_io_statistics_enabled();
         if (collecting) record->statistics.close_calls++;

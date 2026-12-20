@@ -1946,14 +1946,30 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
      * and write permission on the final directory. The last recycled open
      * above left its file position at seven. */
     const unsigned create=O_WRONLY|O_CREAT|O_EXCL;
+    struct kernel_open_file_description *cached=local.record->cached_description;
+    assert(cached && !local.record->next_fd);
+    /* A bad pathname fails after reservation and taking recycled storage. */
+    assert(!kernel_files_openat(&local,&directory,&mm,-100,0x300000,create,0600,&result) && result==-KERNEL_EFAULT);
+    assert(local.record->cached_description==cached && !local.record->next_fd);
+    uint32_t limit=local.nofile_limit;
+    local.nofile_limit=0;
+    assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result==-KERNEL_EMFILE);
+    assert(local.record->cached_description==cached && !local.record->next_fd);
+    local.nofile_limit=limit;
     struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
     const struct kernel_credentials *saved=kernel_credentials_override(&other);
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result==-KERNEL_EACCES);
     assert(kernel_credentials_override(saved)==&other);
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result>=0);
     int64_t created=result;
+    assert(!created && local.record->slots[created].description==cached);
     assert(!kernel_files_lseek(&local,created,0,SEEK_CUR,&result) && !result);
+    int64_t alias;
+    assert(!kernel_files_dup(&local,created,&alias) && alias==1);
     assert(!kernel_files_close(&local,created,&result) && !result);
+    assert(local.record->cached_description!=cached && local.record->slots[alias].description==cached);
+    assert(!kernel_files_close(&local,alias,&result) && !result);
+    assert(local.record->cached_description==cached);
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,create,0600,&result) && result==-KERNEL_EEXIST);
     saved=kernel_credentials_override(&other);
     assert(kernel_vfs_unlink(mount,nested)==-KERNEL_EACCES);
