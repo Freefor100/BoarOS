@@ -2,6 +2,7 @@
 #define BOAROS_KERNEL_MEMORY_OBJECT_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 struct kernel_heap;
 struct physical_page_allocator;
@@ -49,6 +50,11 @@ enum kernel_memory_object_status kernel_memory_object_check_budget_domain(
 enum kernel_memory_object_status kernel_memory_object_create(
     struct kernel_heap *heap, struct physical_page_allocator *allocator,
     struct kernel_memory_object **object);
+/* The zeroed private storage shares the lifetime of the backing object.
+ * Its owner must finish using it before dropping the last object reference. */
+enum kernel_memory_object_status kernel_memory_object_create_with_storage(
+    struct kernel_heap *, struct physical_page_allocator *, struct kernel_memory_object **,
+    size_t bytes, void **storage);
 enum kernel_memory_object_status kernel_memory_object_acquire(
     struct kernel_memory_object *object);
 void kernel_memory_object_release(struct kernel_memory_object **object);
@@ -64,6 +70,19 @@ enum kernel_memory_object_status kernel_memory_object_get_page(
  * Direct get/find consumers accept existing prepared content immediately. */
 enum kernel_memory_object_status kernel_memory_object_prepare_page(
     struct kernel_memory_object *, uint64_t index, uint64_t *address, int *created);
+/* copy runs under the page-index mutex. It must not block, fault or acquire
+ * an MM lock. Return nonzero after copying the full range, zero without
+ * touching the destination. On successful prepare_write, copied == 1 ends
+ * the operation. Otherwise address carries a normal prepare_page claim. */
+struct kernel_memory_page_write {
+    size_t offset, length;
+    int (*copy)(void *context, void *destination, uint64_t physical, size_t length);
+    void *context;
+    int copied;
+};
+enum kernel_memory_object_status kernel_memory_object_prepare_write(
+    struct kernel_memory_object *, uint64_t index, uint64_t *address,
+    struct kernel_memory_page_write *write);
 /* If pending is zero on success, the caller owns an ordinary reference and
  * needs no finish_page call even if PTE installation fails. */
 enum kernel_memory_object_status kernel_memory_object_prepare_fault(

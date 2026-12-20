@@ -127,12 +127,22 @@ enum kernel_memory_object_status kernel_memory_object_create(
     struct kernel_heap *heap, struct physical_page_allocator *allocator,
     struct kernel_memory_object **object)
 {
+    return kernel_memory_object_create_with_storage(heap,allocator,object,0,NULL);
+}
+
+enum kernel_memory_object_status kernel_memory_object_create_with_storage(
+    struct kernel_heap *heap, struct physical_page_allocator *allocator,
+    struct kernel_memory_object **object, size_t bytes, void **storage)
+{
     struct kernel_memory_object *result;
     enum kernel_heap_status status;
 
-    if (heap == 0 || allocator == 0 || object == 0 || *object != 0)
+    size_t offset = (sizeof(*result) + KERNEL_HEAP_ALIGNMENT - 1U) &
+                    ~(size_t)(KERNEL_HEAP_ALIGNMENT - 1U);
+    if (!heap || !allocator || !object || *object || (bytes && !storage) ||
+        bytes > SIZE_MAX - offset)
         return KERNEL_MEMORY_OBJECT_STATE;
-    status = kernel_heap_allocate_zeroed(heap, 1U, sizeof(*result),
+    status = kernel_heap_allocate_zeroed(heap, 1U, bytes ? offset + bytes : sizeof(*result),
                                          (void **)&result);
     if (status == KERNEL_HEAP_STATUS_EMPTY)
         return KERNEL_MEMORY_OBJECT_NO_MEMORY;
@@ -149,6 +159,7 @@ enum kernel_memory_object_status kernel_memory_object_create(
     result->bucket_count = SHARED_ANON_INITIAL_BUCKETS;
     result->mapping_size = UINT64_MAX;
     result->references = 1U;
+    if (bytes) *storage = (unsigned char *)result + offset;
     *object = result;
     return KERNEL_MEMORY_OBJECT_OK;
 }
@@ -221,10 +232,12 @@ void kernel_memory_object_release(struct kernel_memory_object **object)
 }
 
 /* The caller owns object->lock; the returned page has one backing reference
- * and a budget charge but is not yet visible in the page index. A get caller
- * also requests its returned pin before the cross-object budget admission. */
+ * and a budget charge but is not yet visible in the page index. A write
+ * completed under the mutex needs only the backing reference. A failed
+ * nonfaulting copy hands a zeroed, pinned page to the normal prepare path. */
 static enum kernel_memory_object_status allocate_backing(struct kernel_memory_object *object,
-    uint64_t page_index, int pin, struct kernel_memory_object_page **out)
+    uint64_t page_index, int pin, struct kernel_memory_object_page **out,
+    struct kernel_memory_page_write *write)
 {
     struct kernel_memory_object_page *page;
     enum kernel_heap_status heap_status;
@@ -258,11 +271,6 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
         release_page_record(object,page);
         return KERNEL_MEMORY_OBJECT_NO_MEMORY;
     }
-    if (physical_page_map_owned(object->allocator, page->physical_address,
-                                &bytes) != PHYSICAL_PAGE_STATUS_OK)
-        __builtin_trap();
-    arch_zero_owned_memory(bytes, BOAROS_PAGE_SIZE);
-    /* Charge only the actual zeroed backing, including private range staging. */
     if (object->budget && !charge(&object->budget->used, object->budget->limit)) {
         if (pin) physical_page_release(object->allocator,page->physical_address);
         physical_page_release(object->allocator, page->physical_address);
@@ -270,6 +278,21 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
         return KERNEL_MEMORY_OBJECT_NO_SPACE;
     }
     if (!charge(&object->allocator->shared_anon_pages, 0)) __builtin_trap();
+    if (physical_page_map_owned(object->allocator, page->physical_address,
+                                &bytes) != PHYSICAL_PAGE_STATUS_OK)
+        __builtin_trap();
+    if (write && write->copy(write->context, (unsigned char *)bytes + write->offset,
+                             page->physical_address, write->length)) {
+        /* The page is still private. Only the hole and the suffix need zeroing. */
+        size_t end = write->offset + write->length;
+        arch_zero_owned_memory(bytes, write->offset);
+        arch_zero_owned_memory((unsigned char *)bytes + end, BOAROS_PAGE_SIZE - end);
+        write->copied = 1;
+    } else {
+        arch_zero_owned_memory(bytes, BOAROS_PAGE_SIZE);
+        if (write && physical_page_acquire(object->allocator,page->physical_address))
+            __builtin_trap();
+    }
     page->index = page_index;
     *out=page;
     return KERNEL_MEMORY_OBJECT_OK;
@@ -292,13 +315,26 @@ static struct kernel_memory_object_page *adopted_page(struct kernel_memory_objec
 
 static enum kernel_memory_object_status get_page_locked(
     struct kernel_memory_object *object, uint64_t page_index,
-    uint64_t *physical_address, int *created, int preparing, int *pending)
+    uint64_t *physical_address, int *created, int preparing, int *pending,
+    struct kernel_memory_page_write *write)
 {
     struct kernel_memory_object_page *page;
     enum kernel_memory_object_status status;
     size_t bucket = bucket_for(page_index, object->bucket_count);
     for (page = object->buckets[bucket]; page != 0; page = page->next) {
         if (page->index != page_index) continue;
+        if (write) {
+            void *bytes;
+            if (physical_page_map_owned(object->allocator,page->physical_address,&bytes))
+                __builtin_trap();
+            if (write->copy(write->context, (unsigned char *)bytes + write->offset,
+                            page->physical_address, write->length)) {
+                page->publication = PAGE_ADOPTED;
+                page->preallocated = 0;
+                write->copied = 1;
+                return KERNEL_MEMORY_OBJECT_OK;
+            }
+        }
         if (physical_page_acquire(object->allocator,
                                   page->physical_address) !=
             PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
@@ -319,19 +355,22 @@ static enum kernel_memory_object_status get_page_locked(
         *created = 0;
         return KERNEL_MEMORY_OBJECT_OK;
     }
-    if (object->budget && object->budget->limit &&
-        __atomic_load_n(&object->budget->used,__ATOMIC_ACQUIRE)>=object->budget->limit)
-        return KERNEL_MEMORY_OBJECT_NO_SPACE;
     size_t pages=object->page_count;
     if (pages/2U>=object->bucket_count) {
+        if (object->budget && object->budget->limit &&
+            __atomic_load_n(&object->budget->used,__ATOMIC_ACQUIRE)>=object->budget->limit)
+            return KERNEL_MEMORY_OBJECT_NO_SPACE;
         status = grow_buckets(object,pages);
         if (status != KERNEL_MEMORY_OBJECT_OK) return status;
         bucket = bucket_for(page_index, object->bucket_count);
     }
-    status = allocate_backing(object,page_index,1,&page);
+    status = allocate_backing(object,page_index,!write,&page,write);
     if (status != KERNEL_MEMORY_OBJECT_OK) return status;
-    page->preparations = preparing != 0;
-    page->publication = preparing ? PAGE_PREPARING : PAGE_DIRECT;
+    if (write && write->copied) page->publication = PAGE_ADOPTED;
+    else {
+        page->preparations = preparing != 0;
+        page->publication = preparing ? PAGE_PREPARING : PAGE_DIRECT;
+    }
     page->next = object->buckets[bucket];
     object->buckets[bucket] = page;
     __atomic_store_n(&object->page_count,pages+1,__ATOMIC_RELEASE);
@@ -364,7 +403,22 @@ static enum kernel_memory_object_status get_page(struct kernel_memory_object *ob
 #endif
     if (!guard.lock) kernel_mutex_lock(&object->lock, &guard);
     if (pending) *pending = 1;
-    return get_page_locked(object,index,address,created,preparing,pending);
+    return get_page_locked(object,index,address,created,preparing,pending,NULL);
+}
+
+enum kernel_memory_object_status kernel_memory_object_prepare_write(
+    struct kernel_memory_object *object, uint64_t index, uint64_t *address,
+    struct kernel_memory_page_write *write)
+{
+    if (!object || !address || !write || !write->copy || !write->length ||
+        write->offset >= BOAROS_PAGE_SIZE || write->length > BOAROS_PAGE_SIZE - write->offset)
+        return KERNEL_MEMORY_OBJECT_STATE;
+    KERNEL_NO_RECLAIM_IO;
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_mutex_lock(&object->lock,&guard);
+    int created;
+    write->copied = 0;
+    return get_page_locked(object,index,address,&created,1,NULL,write);
 }
 
 /* Publish the range once, rather than get/pin/unpin and relock each page.
@@ -389,7 +443,7 @@ enum kernel_memory_object_status kernel_memory_object_preallocate(
         struct kernel_memory_object_page *page=object->buckets[bucket_for(index,object->bucket_count)];
         while (page && page->index!=index) page=page->next;
         if (page) { pending |= page->publication==PAGE_PREPARING || page->preallocated; continue; }
-        status=allocate_backing(object,index,0,&page);
+        status=allocate_backing(object,index,0,&page,NULL);
         if (status) break;
         page->next=staged;staged=page;added++;
     }
@@ -517,7 +571,7 @@ unsigned kernel_memory_object_prepare_page_run(struct kernel_memory_object *obje
     if (ready) physical_page_acquire_batch(object->allocator,physical,ready);
     for (;ready<count;ready++) {
         int created, needs_finish=1;
-        if (get_page_locked(object,first+ready,&physical[ready],&created,1,&needs_finish)) break;
+        if (get_page_locked(object,first+ready,&physical[ready],&created,1,&needs_finish,NULL)) break;
         if (needs_finish) *pending |= 1U<<ready;
     }
     return ready;
