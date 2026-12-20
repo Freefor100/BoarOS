@@ -15,6 +15,14 @@
 #define VFS_FILE_STATE_LIVE UINT32_C(0x5646494c)
 #define VFS_FILE_STATE_CLEANUP UINT32_C(0x5646434c)
 
+static inline uint32_t vfs_name_hash(const char *name, size_t length)
+{
+    uint32_t hash = UINT32_C(2166136261);
+    for (size_t i = 0; i < length; i++)
+        hash = (hash ^ (uint8_t)name[i]) * UINT32_C(16777619);
+    return hash;
+}
+
 struct kernel_vfs_notify_ops;
 struct kernel_fanotify_ops;
 struct kernel_vfs_export_ops {

@@ -4,12 +4,45 @@
 #include "uaccess_iov_internal.h"
 #include "../mm/uaccess_internal.h"
 #include <kernel/cost.h>
+#include <kernel/irq.h>
+#include <kernel/cpu.h>
 #include <kernel/page_cache.h>
 #include <kernel/task.h>
 #include <string.h>
 
 struct kernel_page_cache;
 struct kernel_vfs_file;
+
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+/* Resolve both user pages before changing either side. A failed probe
+ * leaves the complete span for the ordinary fault and pin path. The caller
+ * holds the inode lock and one file page throughout this bounded copy. */
+static inline bool memory_file_copy_ready(struct kernel_mm *mm, uint64_t user,
+    unsigned char *file, uint64_t physical, size_t length, unsigned access)
+{
+    if (kernel_user_range_check(user,length)) return false;
+    size_t first = BOAROS_PAGE_SIZE - (user & BOAROS_PAGE_MASK);
+    if (first > length) first = length;
+    void *a, *b = NULL;
+    kernel_preempt_disable();
+    {
+        KERNEL_IRQ_SCOPE(irq);
+        a = kernel_mm_ready_cache_address(mm,user,access,physical);
+        if (a && first < length)
+            b = kernel_mm_ready_cache_address(mm,user+first,access,physical);
+    }
+    bool ready = a && (first == length || b);
+    if (ready && access == KERNEL_MM_WRITE) {
+        memmove(a,file,first);
+        if (b) memmove(b,file+first,length-first);
+    } else if (ready) {
+        memmove(file,a,first);
+        if (b) memmove(file+first,b,length-first);
+    }
+    kernel_preempt_enable();
+    return ready;
+}
+#endif
 
 /* 两种实际写入来源共用最终页填入；data仅在当前片段pin存活时借用用户RAM。 */
 struct kernel_vfs_write_source {

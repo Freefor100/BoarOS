@@ -280,6 +280,7 @@ static inline void kernel_vfs_namespace_guard_release(struct kernel_vfs_namespac
     struct kernel_vfs_namespace_guard name __attribute__((cleanup(kernel_vfs_namespace_guard_release))) = {0}
 
 int kernel_vfs_node_try_read(struct kernel_vfs_node *node, struct kernel_lock_guard *guard);
+void kernel_vfs_serial_writer_lock(struct kernel_vfs_mount *, struct kernel_vfs_namespace_guard *);
 void kernel_vfs_namespace_lock(struct kernel_vfs_mount *mount, struct kernel_vfs_namespace_guard *guard);
 /* 调用者已取得write_operation，CPU0执行者只借用，不能排队后再等同一门闩。 */
 int kernel_vfs_ftruncate_borrowing(struct kernel_vfs_file *, uint64_t,

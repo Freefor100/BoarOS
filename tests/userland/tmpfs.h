@@ -3,6 +3,30 @@
 
 #include <sys/mount.h>
 
+static int tmpfs_cross_page_copy(int fd)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *p=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (p==MAP_FAILED) return 17;
+    unsigned char *span=p+page-11;
+    memset(span,0x5a,32);
+    if (pwrite(fd,span,32,0)!=32) return 18;
+    memset(span,0,32);
+    if (pread(fd,span,32,0)!=32) return 19;
+    for (unsigned i=0;i<32;i++) if (span[i]!=0x5a) return 20;
+    if (mprotect(p+page,page,PROT_NONE)) return 21;
+    memset(span,0xab,11);
+    if (write(fd,span,32)!=11 || lseek(fd,0,SEEK_CUR)!=11) return 22;
+    unsigned char check[32];
+    if (pread(fd,check,32,0)!=32) return 23;
+    for (unsigned i=0;i<32;i++) if (check[i]!=(i<11?0xab:0x5a)) return 24;
+    memset(span,0,11);
+    if (read(fd,span,21)!=11 || lseek(fd,0,SEEK_CUR)!=22) return 25;
+    for (unsigned i=0;i<11;i++) if (span[i]!=0x5a) return 26;
+    if (munmap(p,2*page) || ftruncate(fd,0) || ftruncate(fd,8192)) return 27;
+    return 0;
+}
+
 /* musl 1.2.5 shm_open maps names to /dev/shm and adds CLOEXEC/NOFOLLOW.
  * Pipes supply ordering; shared-file futex support is not a prerequisite. */
 static int check_tmpfs_shm(void)
@@ -20,6 +44,8 @@ static int check_tmpfs_shm(void)
     errno = 0;
     if (shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600) != -1 || errno != EEXIST)
         return 5;
+    int copied=tmpfs_cross_page_copy(fd);
+    if (copied) return copied;
     volatile unsigned char *shared = mmap(0, 8192, PROT_READ | PROT_WRITE,
                                           MAP_SHARED, fd, 0);
     if (shared == MAP_FAILED || shared[0] || shared[4096]) return 6;

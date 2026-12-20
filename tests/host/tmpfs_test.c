@@ -68,6 +68,32 @@ static void mixed_directories(void)
     puts("PASS tmpfs mixed directories: lookup, inode opens, cookie enumeration, sizes, links and teardown");
 }
 
+static void colliding_names(void)
+{
+    struct kernel_vfs_mount *m = NULL;
+    assert(!kernel_tmpfs_create(&heap, 0, NULL, &m));
+    const char *a = "jxhhllpukg", *b = "aalleiymut";
+    assert(vfs_name_hash(a, strlen(a)) == vfs_name_hash(b, strlen(b)));
+    regular(m, 1, a);
+    regular(m, 1, b);
+    uint64_t first = find(m, 1, a, NULL), second = find(m, 1, b, NULL);
+    assert(first != second);
+    assert(ops(m)->link(instance(m), first, 1, b) == -KERNEL_EEXIST);
+    assert(!ops(m)->unlink(m, 1, b));
+    absent(m, 1, b);
+    assert(!ops(m)->link(instance(m), first, 1, b));
+    assert(find(m, 1, b, NULL) == first);
+    struct kernel_vfs_file dir = {0};
+    open_id(m, 1, &dir);
+    uint64_t pos = 2;
+    expect_entry(&dir, &pos, a, first);
+    expect_entry(&dir, &pos, b, first);
+    expect_end(&dir, pos);
+    close_file(&dir);
+    assert(!ops(m)->unmount(m));
+    puts("PASS tmpfs colliding names: distinct entries, duplicate rejection and cookie order after relink");
+}
+
 static void cookies_and_rename(void)
 {
     struct kernel_vfs_mount *m = 0; assert(!kernel_tmpfs_create(&heap, 0, 0, &m));
@@ -217,7 +243,7 @@ int main(void)
     assert(!physical_page_allocator_bind_access(&pages, access_page));
     assert(!physical_page_allocator_finalize(&pages) && !kernel_heap_init(&heap, &pages, page_address));
     uint64_t baseline = physical_page_available(&pages);
-    mixed_directories(); cookies_and_rename(); rollback_and_budgets(); cookie_exhaustion();punch_boundaries();
+    mixed_directories(); colliding_names(); cookies_and_rename(); rollback_and_budgets(); cookie_exhaustion();punch_boundaries();
     struct kernel_heap_statistics s; kernel_heap_get_statistics(&heap, &s);
     assert(!s.live_allocations && !s.current_pages && !pages.shared_anon_pages);
     assert(physical_page_available(&pages) == baseline && !physical_page_allocator_audit(&pages));

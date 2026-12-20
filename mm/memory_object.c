@@ -12,7 +12,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SHARED_ANON_INITIAL_BUCKETS 8U
+/* Exchange four inline bucket pointers for the first page record. */
+#define SHARED_ANON_INITIAL_BUCKETS 4U
 
 enum page_publication { PAGE_DIRECT, PAGE_PREPARING, PAGE_ADOPTED };
 
@@ -43,6 +44,8 @@ struct kernel_memory_object {
     size_t page_count;
     uint64_t mapping_size;
     uint32_t references;
+    unsigned inline_used;
+    struct kernel_memory_object_page inline_page;
 };
 
 /* 只在实际后备页发布/撤销时收费；PTE及临时页引用不重复记账。 */
@@ -175,6 +178,17 @@ enum kernel_memory_object_status kernel_memory_object_acquire(
     }
 }
 
+/* The first record lives in the object's slab slot. A staged reservation
+ * also occupies that slot before it appears in page_count. */
+static void release_page_record(struct kernel_memory_object *object,
+                                struct kernel_memory_object_page *page)
+{
+    if (page == &object->inline_page)
+        object->inline_used = 0;
+    else
+        kernel_heap_release(object->heap, page);
+}
+
 void kernel_memory_object_release(struct kernel_memory_object **object)
 {
     struct kernel_memory_object *owner;
@@ -196,7 +210,7 @@ void kernel_memory_object_release(struct kernel_memory_object **object)
             if (physical_page_release(owner->allocator,
                                       page->physical_address) !=
                 PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
-            kernel_heap_release(owner->heap, page);
+            release_page_record(owner,page);
             unaccount_page(owner);
             page = next;
         }
@@ -218,16 +232,22 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
     void *bytes;
     if (object->budget && object->budget->limit && __atomic_load_n(&object->budget->used, __ATOMIC_ACQUIRE) >= object->budget->limit)
         return KERNEL_MEMORY_OBJECT_NO_SPACE;
-    heap_status = kernel_heap_allocate_zeroed(object->heap, 1U,
-                                               sizeof(*page), (void **)&page);
-    if (heap_status == KERNEL_HEAP_STATUS_EMPTY)
-        return KERNEL_MEMORY_OBJECT_NO_MEMORY;
-    if (heap_status != KERNEL_HEAP_STATUS_OK)
-        return KERNEL_MEMORY_OBJECT_STATE;
+    if (!object->inline_used) {
+        object->inline_used = 1;
+        page = &object->inline_page;
+        *page = (struct kernel_memory_object_page){0};
+    } else {
+        heap_status = kernel_heap_allocate_zeroed(object->heap, 1U,
+                                                   sizeof(*page), (void **)&page);
+        if (heap_status == KERNEL_HEAP_STATUS_EMPTY)
+            return KERNEL_MEMORY_OBJECT_NO_MEMORY;
+        if (heap_status != KERNEL_HEAP_STATUS_OK)
+            return KERNEL_MEMORY_OBJECT_STATE;
+    }
     page_status = pin ? physical_page_allocate_two_references(object->allocator,
         &page->physical_address) : physical_page_allocate(object->allocator,&page->physical_address);
     if (page_status != PHYSICAL_PAGE_STATUS_OK) {
-        kernel_heap_release(object->heap, page);
+        release_page_record(object,page);
         return page_status == PHYSICAL_PAGE_STATUS_EMPTY
                    ? KERNEL_MEMORY_OBJECT_NO_MEMORY
                    : KERNEL_MEMORY_OBJECT_STATE;
@@ -235,7 +255,7 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
     if (kernel_memory_charge_pages(object->allocator,&page->physical_address,1,0)) {
         if (pin) physical_page_release(object->allocator,page->physical_address);
         physical_page_release(object->allocator,page->physical_address);
-        kernel_heap_release(object->heap,page);
+        release_page_record(object,page);
         return KERNEL_MEMORY_OBJECT_NO_MEMORY;
     }
     if (physical_page_map_owned(object->allocator, page->physical_address,
@@ -246,7 +266,7 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
     if (object->budget && !charge(&object->budget->used, object->budget->limit)) {
         if (pin) physical_page_release(object->allocator,page->physical_address);
         physical_page_release(object->allocator, page->physical_address);
-        kernel_heap_release(object->heap, page);
+        release_page_record(object,page);
         return KERNEL_MEMORY_OBJECT_NO_SPACE;
     }
     if (!charge(&object->allocator->shared_anon_pages, 0)) __builtin_trap();
@@ -390,7 +410,7 @@ enum kernel_memory_object_status kernel_memory_object_preallocate(
         if (status) {
             unaccount_page(object);
             if (physical_page_release(object->allocator,page->physical_address)) __builtin_trap();
-            kernel_heap_release(object->heap,page);
+            release_page_record(object,page);
         } else {
             size_t bucket=bucket_for(page->index,object->bucket_count);
             page->publication=PAGE_DIRECT;
@@ -466,7 +486,7 @@ static void finish_page_locked(struct kernel_memory_object *object,
     unaccount_page(object);
     if (physical_page_release(object->allocator, address) != PHYSICAL_PAGE_STATUS_OK)
         __builtin_trap();
-    kernel_heap_release(object->heap, page);
+    release_page_record(object,page);
 }
 
 void kernel_memory_object_finish_page(struct kernel_memory_object *object,
@@ -551,7 +571,7 @@ void kernel_memory_object_discard_new_page(
     if (physical_page_release(object->allocator, physical_address) !=
             PHYSICAL_PAGE_STATUS_OK)
         __builtin_trap();
-    kernel_heap_release(object->heap, page);
+    release_page_record(object,page);
 }
 
 enum kernel_memory_object_status kernel_memory_object_find_page(
@@ -638,7 +658,7 @@ void kernel_memory_object_truncate(struct kernel_memory_object *object, uint64_t
                 __atomic_fetch_sub(&object->page_count, 1, __ATOMIC_RELEASE);
                 unaccount_page(object);
                 (void)physical_page_release(object->allocator, page->physical_address);
-                kernel_heap_release(object->heap, page);
+                release_page_record(object,page);
                 continue;
             }
             if (tail && page->index == last) {
@@ -675,7 +695,7 @@ void kernel_memory_object_punch(struct kernel_memory_object *object, uint64_t st
                 __atomic_fetch_sub(&object->page_count, 1, __ATOMIC_RELEASE);
                 unaccount_page(object);
                 if (physical_page_release(object->allocator, page->physical_address)) __builtin_trap();
-                kernel_heap_release(object->heap, page);
+                release_page_record(object,page);
                 continue;
             }
             void *bytes;

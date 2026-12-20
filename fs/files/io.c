@@ -372,6 +372,29 @@ static enum kernel_uaccess_status memory_read_secret(struct kernel_mm *mm,
  * remaining read failed. Publish its shared offset only on success or EOF. */
 enum read_position_mode { READ_POSITIONED, READ_ADVANCE, READ_COMMIT_ON_SUCCESS };
 
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+static size_t memory_read_ready(struct kernel_mm *mm, struct kernel_vfs_node *node,
+    struct kernel_memory_object *object, uint64_t offset, uint64_t user, size_t length)
+{
+    KERNEL_LOCK_SCOPE(source);
+    if (!kernel_vfs_node_try_read(node,&source)) return 0;
+    uint64_t size=kernel_vfs_node_size(node);
+    if (offset>=size) return 0;
+    size_t within=offset&BOAROS_PAGE_MASK;
+    if (length>size-offset) length=size-offset;
+    if (length>BOAROS_PAGE_SIZE-within) length=BOAROS_PAGE_SIZE-within;
+    uint64_t physical;
+    if (!kernel_memory_object_try_borrow_adopted(object,offset>>BOAROS_PAGE_SHIFT,1,0,&physical))
+        return 0;
+    void *page;
+    if (physical_page_map_owned(mm->allocator,physical,&page)) __builtin_trap();
+    bool copied=memory_file_copy_ready(mm,user,(unsigned char *)page+within,
+        physical,length,KERNEL_MM_WRITE);
+    if (physical_page_release(mm->allocator,physical)) __builtin_trap();
+    return copied ? length : 0;
+}
+#endif
+
 static enum kernel_files_status memory_read(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description,
@@ -384,9 +407,24 @@ static enum kernel_files_status memory_read(
     size_t page_size = huge ? ARCH_MMU_HUGE_SIZE : BOAROS_PAGE_SIZE;
     uint64_t total = 0;
     int error = 0;
-    if (offset >= kernel_vfs_node_size(node)) { *linux_result = 0; return KERNEL_FILES_STATUS_OK; }
     while (total < count) {
+        if (offset+total >= kernel_vfs_node_size(node)) break;
         uint64_t destination;
+#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+        if (object && !output.pin.registration) {
+            size_t span=kernel_uaccess_iov_contiguous(cursor,count-total,&destination);
+            if (!span) __builtin_trap();
+            size_t n=memory_read_ready(mm,node,object,offset+total,destination,span);
+            if (n) {
+                cursor->offset+=n;
+                total+=n;
+                if (advance==READ_ADVANCE && kernel_open_file_advance(description,n)) __builtin_trap();
+                COST_ADD(COPY_TO_USER,n);
+                KERNEL_FILES_NOTE(files,read_chunks,1);
+                continue;
+            }
+        }
+#endif
         size_t chunk=kernel_uaccess_iov_span(cursor,(size_t)(count-total),&destination);
         if (!chunk) __builtin_trap();
         uint64_t destination_page=destination & ~(uint64_t)BOAROS_PAGE_MASK;
