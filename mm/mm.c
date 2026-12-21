@@ -5009,21 +5009,27 @@ static int may_expand_current(const struct kernel_mm_record *record,
     return may_expand_memory(record, vma, growth, &limits);
 }
 
-/* MAP_FIXED按全部被覆盖字节抵扣扩张量，保留Linux的检查时点。 */
+/* MAP_FIXED offsets growth by all bytes covered by the old mappings.
+ * The caller excludes edits until commit. Remember whether the same range
+ * can retire any registered file, image or shared mapping owner. */
 static int may_map_memory(const struct kernel_mm_record *record,
-    uint64_t start, uint64_t end, uint32_t permissions, int shared, int replace, int grows_down)
+    uint64_t start, uint64_t end, uint32_t permissions, int shared, int replace,
+    int grows_down, bool *replaced_backing)
 {
     uint64_t covered = 0;
-    struct kernel_vma vma;
-    for (uint32_t i = 0; replace && i < kernel_vma_set_count(record->vmas); i++) {
-        if (kernel_vma_set_get_at(record->vmas, i, &vma)) __builtin_trap();
-        if (vma.end <= start) continue;
-        if (vma.start >= end) break;
-        uint64_t low = vma.start > start ? vma.start : start;
-        uint64_t high = vma.end < end ? vma.end : end;
-        covered += high - low;
+    bool backed = false;
+    if (replace) {
+        uint32_t count;
+        const struct kernel_vma *area = kernel_vma_set_suffix(record->vmas, start, &count);
+        for (uint32_t i = 0; i < count && area[i].start < end; i++) {
+            uint64_t low = area[i].start > start ? area[i].start : start;
+            uint64_t high = area[i].end < end ? area[i].end : end;
+            covered += high - low;
+            backed |= area[i].kind != KERNEL_VMA_KIND_ANONYMOUS;
+        }
     }
-    vma = (struct kernel_vma){.permissions = permissions,
+    if (replaced_backing) *replaced_backing = backed;
+    struct kernel_vma vma = {.permissions = permissions,
         .kind = shared ? KERNEL_VMA_KIND_ANON_SHARED : KERNEL_VMA_KIND_ANONYMOUS,
         .flags = grows_down ? KERNEL_VMA_GROWSDOWN : 0};
     return may_expand_current(record, &vma, end - start - covered);
@@ -5148,7 +5154,9 @@ static enum kernel_mm_status mm_mmap_anonymous_impl(
         }
     }
     end = start + aligned_length;
-    if (!may_map_memory(record, start, end, normalized, flags & KERNEL_MM_MAP_SHARED, flags & KERNEL_MM_MAP_FIXED, flags & KERNEL_MM_MAP_GROWSDOWN))
+    bool replaced_backing;
+    if (!may_map_memory(record, start, end, normalized, flags & KERNEL_MM_MAP_SHARED,
+                        flags & KERNEL_MM_MAP_FIXED, flags & KERNEL_MM_MAP_GROWSDOWN, &replaced_backing))
         return KERNEL_MM_STATUS_NO_MEMORY;
     status = admit_mapping_lock(record, start, end, flags);
     if (status) return status;
@@ -5235,9 +5243,11 @@ static enum kernel_mm_status mm_mmap_anonymous_impl(
         record->shared_anon = shared_entry;
         register_shared_anon(shared_entry,record);
     }
-    drain_shared_anon(record, 1);
-    (void)drain_file_sources(record, 1);
-    (void)drain_elf_sources(record, 1);
+    if (replaced_backing) {
+        drain_shared_anon(record, 1);
+        (void)drain_file_sources(record, 1);
+        (void)drain_elf_sources(record, 1);
+    }
     *address = start;
     return KERNEL_MM_STATUS_OK;
 
@@ -5476,7 +5486,7 @@ static enum kernel_mm_status commit_file_mapping(
     const int mte_file = 0;
 #endif
     if (!may_map_memory(record, plan.start, plan.end, plan.permissions,
-                        flags & KERNEL_MM_MAP_SHARED, flags & KERNEL_MM_MAP_FIXED, 0)) return KERNEL_MM_STATUS_NO_MEMORY;
+                        flags & KERNEL_MM_MAP_SHARED, flags & KERNEL_MM_MAP_FIXED, 0, NULL)) return KERNEL_MM_STATUS_NO_MEMORY;
     status = secret && !may_lock_memory(record, plan.end - plan.start) ?
         KERNEL_MM_STATUS_LOCK_LIMIT : admit_mapping_lock(record, plan.start, plan.end, flags);
     if (status) return status;
@@ -5777,7 +5787,7 @@ enum kernel_mm_status kernel_mm_shmat(
         }
     }
     end = start + aligned_length;
-    if (!may_map_memory(record, start, end, normalized, 1, flags & KERNEL_SHM_REMAP, 0)) return KERNEL_MM_STATUS_NO_MEMORY;
+    if (!may_map_memory(record, start, end, normalized, 1, flags & KERNEL_SHM_REMAP, 0, NULL)) return KERNEL_MM_STATUS_NO_MEMORY;
     status = admit_mapping_lock(record, start, end, (flags & KERNEL_SHM_REMAP) ? KERNEL_MM_MAP_FIXED : 0);
     if (status) return status;
     if (kernel_shm_attachment_create(segment, start, end, 0, &attachment) !=
@@ -6974,7 +6984,7 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
         if (!start) return KERNEL_MM_STATUS_NO_MEMORY;
     }
     uint64_t end=start+length;
-    if (!may_map_memory(record,start,end,normalized,shared,flags&KERNEL_MM_MAP_FIXED,0))
+    if (!may_map_memory(record,start,end,normalized,shared,flags&KERNEL_MM_MAP_FIXED,0, NULL))
         return KERNEL_MM_STATUS_NO_MEMORY;
     enum kernel_mm_status locked=admit_mapping_lock(record,start,end,flags);
     if (locked) return locked;
@@ -7457,7 +7467,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
     }
 
     uint64_t end = start + aligned_length;
-    if (!may_map_memory(record, start, end, normalized, 0, 0, flags & KERNEL_MM_MAP_GROWSDOWN)) {
+    if (!may_map_memory(record, start, end, normalized, 0, 0, flags & KERNEL_MM_MAP_GROWSDOWN, NULL)) {
         kernel_lock_release(&vma_guard);
         return KERNEL_MM_STATUS_NO_MEMORY;
     }
