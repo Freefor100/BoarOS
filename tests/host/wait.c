@@ -893,6 +893,16 @@ static unsigned event_calls[2];
 static uint64_t observed_event;
 static void event_callback(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
 { assert(reason==KERNEL_WAIT_WOKEN);observed_event=event;(*(unsigned *)node->context)++; }
+static void enroll_during_callback(struct kernel_wait_node *node, uint32_t reason, uint64_t event)
+{
+    struct kernel_task *next = register_during_wake;
+    assert(next && !selected_task && !cpu.raw_locks);
+    register_during_wake = NULL;
+    selected_task = next;
+    assert(!kernel_wait_prepare(measured_wake_queue,0,0,&late_wake_token));
+    selected_task = NULL;
+    event_callback(node, reason, event);
+}
 static void singleton_callback_wake(void)
 {
     struct kernel_wait_queue queue;
@@ -901,7 +911,7 @@ static void singleton_callback_wake(void)
     struct kernel_task late={0};
     unsigned called=0;
     kernel_wait_queue_init(&queue);
-    kernel_wait_node_init_callback(&node,event_callback,&called);
+    kernel_wait_node_init_callback(&node,enroll_during_callback,&called);
     kernel_wait_queue_add(&queue,&node);
     kernel_wait_record_init(&late.wait);
     late.wait.on_cpu=1;
@@ -912,14 +922,19 @@ static void singleton_callback_wake(void)
     wake_queue_acquisitions=0;
     register_during_wake=&late;
     kernel_wait_notification_wake(&notification);
-    /* Callback lookup, the later registration, and returning the cursor. */
-    assert(wake_queue_acquisitions==3);
+    /* The later registration and return of the borrowed cursor. */
+    assert(wake_queue_acquisitions==2);
     assert(called==1 && observed_event==1 && !queue.borrows && !node.references);
     assert(kernel_wait_record_phase(&late.wait)==KERNEL_WAIT_PREPARED);
     measured_wake_queue=0;
     selected_task=&late;
     assert(!kernel_wait_finish(&late_wake_token));
     selected_task=0;
+    /* A detached callback cannot observe a pending notification. */
+    assert(kernel_wait_notification_prepare(&queue,&notification,1));
+    kernel_wait_queue_remove(&node);
+    kernel_wait_notification_wake(&notification);
+    assert(called == 1 && !queue.borrows && !node.references);
     assert(!kernel_wait_node_remove_sync(&node));
     assert(!kernel_wait_queue_close(&queue) && !kernel_wait_queue_destroy(&queue));
 }
