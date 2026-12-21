@@ -186,6 +186,8 @@ static void tx_watchdog_complete(struct virtio_net_device *d, unsigned id)
 static void flush_tx(struct virtio_net_device *d)
 {
     if (d->failed || d->stopping || !d->configured) return;
+    if (__atomic_load_n(&d->poll_tail, __ATOMIC_RELAXED))
+        __atomic_store_n(&d->poll_tail, 0, __ATOMIC_RELAXED);
     if (d->tx_deferred_count) tx_fill_deferred(d);
     unsigned submitted = 0;
     uint64_t mask = tx_descriptor_mask(d);
@@ -733,15 +735,23 @@ static int tx_status(const struct virtio_net_device *d)
 static int tx_publish_due(unsigned pending, uint64_t available, int more)
 { return !more || pending >= TX_NOTIFY_BATCH || !available; }
 
+/* While the worker polls it flushes at each turn and again when rearming
+ * interrupts, under this same lock. Leave a short tail for that turn only
+ * behind an in-flight packet. A full batch or the last free slot still
+ * publishes immediately, and existing deferred senders keep priority. */
+static int tx_poll_batch(const struct virtio_net_device *d)
+{
+    return d->parallel_tx && d->polling && d->tx_posted && d->tx_available && !d->tx_deferred_count;
+}
+
 static int tx_slot(struct virtio_net_device *d, int *notify, int more, int copying)
 {
     int failed = d->failed;
     uint64_t slots = d->tx_available;
-    /* A copier that can reserve a private slot samples status when it
-     * returns to publish. Check here if we may flush deferred frames or
-     * report backpressure before the copier gets a slot. */
+    /* Copiers and tails delegated to the poller check status when they
+     * publish. Check here before a direct publication or capacity retry. */
     if (d->tx_deferred_count || !slots ||
-        (!copying && (!d->tx_count ||
+        (!copying && ((!d->tx_count && !tx_poll_batch(d)) ||
          tx_publish_due(d->tx_count + 1, slots & (slots - 1), more))))
         check_status(d);
     *notify = !failed && d->failed;
@@ -763,6 +773,8 @@ static int tx_slot(struct virtio_net_device *d, int *notify, int more, int copyi
 }
 static void tx_publish(struct virtio_net_device *d, unsigned b, uint32_t size, int more)
 {
+    if (!d->tx_count && d->parallel_tx)
+        __atomic_store_n(&d->poll_tail, tx_poll_batch(d), __ATOMIC_RELAXED);
     tx_queue_slot(d, b);
     d->statistics.tx_packets++; d->statistics.tx_bytes += size;
     /* Keep the first packets flowing in long batches and alongside senders
@@ -770,17 +782,12 @@ static void tx_publish(struct virtio_net_device *d, unsigned b, uint32_t size, i
     if (tx_publish_due(d->tx_count, d->tx_available, more)) flush_tx(d);
 }
 
-/* While the worker polls it flushes at each turn and again when rearming
- * interrupts, under this same lock. Leave a short tail for that turn only
- * behind an in-flight packet. A full batch or the last free slot still
- * publishes immediately, and existing deferred senders keep priority. */
-static int tx_poll_batch(const struct virtio_net_device *d)
-{
-    return d->parallel_tx && d->polling && d->tx_posted && d->tx_available && !d->tx_deferred_count;
-}
-
 void virtio_net_tx_flush(struct virtio_net_device *d)
 {
+    /* Every producer reserved its slots under state. A poll-owned tail
+     * is flushed by service before the worker can sleep. A new batch
+     * replaces this hint at its first admission under the same lock. */
+    if (__atomic_load_n(&d->poll_tail, __ATOMIC_RELAXED)) return;
     int failed;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);

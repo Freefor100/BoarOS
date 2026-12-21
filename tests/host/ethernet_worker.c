@@ -11,6 +11,8 @@ static unsigned expired, errors, worker_mode, service_calls, protocol_attempts, 
 static unsigned local_tx_attempts;
 static struct pbuf *completed_tx;
 static unsigned rx_refill;
+static struct kernel_cpu worker_cpu = {.initialized=KERNEL_CPU_INITIALIZED};
+void *allocator_host_cpu_get(void) { return &worker_cpu; }
 
 /* This fixture supplies a VirtIO device. Reaching an Intel device operation
  * means the worker selected the wrong driver. */
@@ -55,12 +57,24 @@ int virtio_net_service(struct virtio_net_device *d)
 {
     if (!worker_mode) { d->failed = 1; return -KERNEL_EIO; }
     if (++service_calls > 8) abort();
+    if (worker_mode==7) d->polling=0;
     d->link_up = 1;
     if (worker_mode == 2 && service_calls == 2) d->tx_done_count = 64;
     if (worker_mode == 4 && service_calls == 2) { held = 0; d->tx_capacity_generation += 64; }
     return 0;
 }
-int virtio_net_poll_service(struct virtio_net_device *d) { return virtio_net_service(d); }
+static unsigned batch_inputs;
+int virtio_net_poll_service(struct virtio_net_device *d)
+{
+    if (worker_mode!=7) return virtio_net_service(d);
+    if (++service_calls>NETWORK_POLL_TURNS+1) abort();
+    d->link_up=d->polling=1;
+    if (service_calls<=NETWORK_POLL_TURNS) {
+        batch_inputs=0;
+        d->ready_count=NETWORK_PARALLEL_POLL_MIN;
+    }
+    return 0;
+}
 static struct virtio_net_frame *rx_frames;
 unsigned virtio_net_receive_batch(struct virtio_net_device *d,
     struct virtio_net_frame *frames, unsigned capacity)
@@ -141,7 +155,16 @@ uint64_t kernel_socket_next_timer_deadline(void) { return 1200; }
 enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_queue *q,
     uint64_t deadline, int interruptible, enum kernel_wait_wake_reason *reason)
 { (void)q; (void)interruptible; (void)reason; blocked_deadline = deadline; longjmp(stopped, 1); }
-enum kernel_scheduler_status kernel_scheduler_yield_current(void) { if (++yields > 4) abort(); return KERNEL_SCHEDULER_STATUS_OK; }
+enum kernel_scheduler_status kernel_scheduler_yield_current(void)
+{
+    if (worker_mode==7) {
+        if (protocol_held || arch_interrupt_is_enabled()) abort();
+        if (service_calls!=(worker_cpu.need_resched ? 1 : NETWORK_POLL_TURNS)) abort();
+        worker_cpu.need_resched=0;
+    }
+    if (++yields > 4) abort();
+    return KERNEL_SCHEDULER_STATUS_OK;
+}
 
 /* RX boundary model: actual input decision, public pbuf refs and DMA loan API. */
 struct stats_ lwip_stats;
@@ -246,7 +269,6 @@ void virtio_net_release(struct virtio_net_device *d, unsigned b)
 { released++; if (lent[b]) { lent[b] = 0; d->loaned--; } }
 static err_t receive_input(struct pbuf *p, struct netif *n)
 { (void)n; received = p; return input_result; }
-static unsigned batch_inputs;
 static unsigned flush_at_input[4], queued_inputs;
 static err_t batch_input(struct pbuf *p, struct netif *n)
 {
@@ -330,6 +352,35 @@ static int parallel_receive_batch_contract(void)
     boaros_lwip_parallel = 0;
     puts("PASS parallel RX: short batches may run inline; sustained input leaves the ordered prefix to its owners");
     return 0;
+}
+
+static void busy_poll_contract(unsigned reschedule)
+{
+    static struct virtio_net_device d;
+    static struct kernel_network n;
+    unsigned char ack[64] = {[12]=8,[14]=0x45,[23]=6,[46]=0x50,[47]=0x10};
+    struct virtio_net_frame frames[NETWORK_PARALLEL_POLL_MIN];
+    for (unsigned i=0;i<NETWORK_PARALLEL_POLL_MIN;i++)
+        frames[i]=(struct virtio_net_frame){.data=ack,.size=sizeof(ack),.buffer=i};
+    d=(struct virtio_net_device){.frequency=100};
+    n.device=&d;
+    n.interface.input=batch_input;
+    rx_frames=frames;
+    worker_cpu.need_resched=reschedule;
+    boaros_lwip_parallel=1;
+    worker_mode=7;
+    service_calls=protocol_attempts=yields=0;
+    if (!setjmp(stopped)) { network_host_irq=RISCV_SSTATUS_SIE; worker(&n); }
+    if (d.polling || d.loaned || protocol_held || worker_cpu.need_resched ||
+        yields!=1 || protocol_attempts!=NETWORK_POLL_TURNS+1 ||
+        service_calls!=protocol_attempts+1) abort();
+    if (released!=NETWORK_PARALLEL_POLL_MIN*NETWORK_POLL_TURNS ||
+        outside_frames!=released) abort();
+    released=outside_frames=0;
+    rx_frames=NULL;
+    boaros_lwip_parallel=worker_mode=0;
+    network_host_irq=RISCV_SSTATUS_SIE;
+    puts("PASS busy RX: one service per turn, bounded yield, rearm before sleep");
 }
 
 static int receive_contract(void)
@@ -538,6 +589,8 @@ int main(void)
     if (outer_acquisitions != owned_services) abort();
     puts("PASS timer-only worker drains runnable software with one outer owner through wait registration");
     worker_mode = 0;
+    busy_poll_contract(0);
+    busy_poll_contract(1);
     wait_contract(); current_work_contract(); stop_contract();
     caller_tx_reclaims_completed_slot();
     return receive_contract() || receive_batch_contract() || parallel_receive_batch_contract();

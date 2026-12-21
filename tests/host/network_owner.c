@@ -527,8 +527,21 @@ void kernel_wait_queue_init(struct kernel_wait_queue *queue)
 { *queue = (struct kernel_wait_queue){.initialized = 1};kernel_raw_lock_init(&queue->lock,KERNEL_RAW_RANK_WAIT_QUEUE); }
 enum kernel_scheduler_status kernel_wait_queue_wake_all(struct kernel_wait_queue *queue)
 { CHECK(queue->initialized && !queue->head && !arch_interrupt_is_enabled()); return KERNEL_SCHEDULER_STATUS_OK; }
+#if BOAROS_USER_SMP
+static struct kernel_wait_queue *detached_wait;
+#endif
 enum kernel_scheduler_status kernel_wait_queue_close(struct kernel_wait_queue *q)
-{CHECK(q->initialized && !q->head && !q->registrations);q->closed=1;return KERNEL_SCHEDULER_STATUS_OK;}
+{
+    CHECK(q->initialized && !q->head && !q->registrations);
+#if BOAROS_USER_SMP
+    if (q==detached_wait) {
+        CHECK(!current_tcp_owner() && !kernel_cpu_current()->raw_locks);
+        detached_wait=NULL;
+    }
+#endif
+    q->closed=1;
+    return KERNEL_SCHEDULER_STATUS_OK;
+}
 enum kernel_scheduler_status kernel_wait_queue_destroy(struct kernel_wait_queue *q)
 {CHECK(q->closed && !q->head && !q->borrows);*q=(struct kernel_wait_queue){0};return KERNEL_SCHEDULER_STATUS_OK;}
 void kernel_wait_backend_quiesce(void)
@@ -2534,8 +2547,48 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *owner)
     tcp_owner_receive(owner,&input);
 }
 
-static void tcp_shard_wire(void)
+static void tcp_full_ingress(struct socket_tcp_owner *owner,struct netif *netif,
+                             const struct tcp_pcb *pcb,struct pbuf *wire)
 {
+    /* Occupy the ring with older, malformed headers. Processing them must
+     * free space without changing the half-open connection. */
+    for (unsigned i=0;i<TCP_RX_RING;i++) {
+        struct pbuf *p=pbuf_alloc(PBUF_RAW,TCP_HLEN,PBUF_RAM);
+        CHECK(p);
+        memset(p->payload,0,TCP_HLEN);
+        struct kernel_wait_cursor wake={0};
+        KERNEL_RAW_SCOPE(guard,&owner->ingress);
+        CHECK(tcp_queue_input_locked(owner,p,netif,&pcb->remote_ip,&pcb->local_ip,
+                                     pcb->boaros_route_bucket,&wake));
+        CHECK(!wake.queue);
+    }
+    struct pbuf *incoming[KERNEL_NETWORK_RECEIVE_BATCH];
+    for (unsigned i=0;i<KERNEL_NETWORK_RECEIVE_BATCH;i++) {
+        incoming[i]=pbuf_clone(PBUF_RAW,PBUF_RAM,wire);
+        CHECK(incoming[i]);
+        struct tcp_hdr *tcp=(void *)((unsigned char *)incoming[i]->payload+34);
+        tcp->seqno=lwip_htonl(i+1);
+    }
+    unsigned controls=acquired;
+    kernel_socket_tcp_input_batch(netif,incoming,KERNEL_NETWORK_RECEIVE_BATCH);
+    CHECK(controls==acquired && owner->count==TCP_RX_RING);
+    for (unsigned i=0;i<TCP_RX_RING;i++) {
+        struct socket_tcp_input packet;
+        CHECK(tcp_owner_take_input(owner,&packet,1)==1);
+        unsigned tail=TCP_RX_RING-KERNEL_NETWORK_RECEIVE_BATCH;
+        if (i>=tail) {
+            CHECK(!incoming[i-tail]);
+            const struct tcp_hdr *tcp=packet.packet->payload;
+            CHECK(packet.network_length==IP_HLEN && lwip_ntohl(tcp->seqno)==i-tail+1);
+        } else CHECK(!packet.network_length);
+        pbuf_free(packet.packet);
+    }
+    CHECK(!owner->count);
+}
+
+static void tcp_shard_wire(int hold_dma)
+{
+    if (!hold_dma) clock_ns=((uint64_t)UINT32_MAX-200)*1000000;
     kernel_socket_network_initialize();
     struct socket_tcp_owner *owner = tcp_lookup_test_start();
     struct virtio_net_device device = {.mac = {2, 0, 0, 0, 0, 2}};
@@ -2568,7 +2621,27 @@ static void tcp_shard_wire(void)
     CHECK(acquired==controls && tcp_socket_cpu(client)==owner->index && pcb->state==SYN_SENT);
     CHECK(pcb->local_port==49153 && pcb->boaros_counted_port==49153);
     CHECK(owner->context.active==pcb && parallel_dma_count==1);
-    kernel_socket_pbuf_free(parallel_dma[0]);
+    /* A slow tick immediately after the SYN must not shorten its deadline.
+     * Withhold the reply and the device completion independently. */
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    CHECK(pcb->rto*TCP_SLOW_INTERVAL==1000 && pcb->rttest);
+    if (!hold_dma) kernel_socket_pbuf_free(parallel_dma[0]);
+    tcp_slowtmr();
+    clock_ns+=500000000;
+    tcp_slowtmr();
+    CHECK(!pcb->nrtx && parallel_dma_count==1);
+    clock_ns+=500000000;
+    tcp_slowtmr();
+    if (hold_dma) {
+        CHECK(!pcb->nrtx && parallel_dma_count==1);
+        kernel_socket_pbuf_free(parallel_dma[0]);
+        clock_ns+=500000000;
+        tcp_slowtmr();
+    }
+    CHECK(pcb->nrtx==1 && parallel_dma_count==2 && !pcb->rttest);
+    CHECK(pcb->rto*TCP_SLOW_INTERVAL==LWIP_TCP_RTO_TIME);
+    kernel_socket_pbuf_free(parallel_dma[1]);
+    kernel_socket_protocol_leave(&scope);
     parallel_dma_count=parallel_tx_probe=dma_eligible=0;
     kernel_socket_destroy(other);
     other=NULL;
@@ -2616,8 +2689,12 @@ static void tcp_shard_wire(void)
         const struct tcp_hdr *tcp=packet[i].packet->payload;
         CHECK(lwip_ntohl(tcp->seqno)==i+1 && packet[i].network_length==IP_HLEN);
         pbuf_free(packet[i].packet);
-        pbuf_free(frames[2+i]);
     }
+    kernel_socket_protocol_leave(&scope);
+    if (hold_dma) tcp_full_ingress(owner,netif,pcb,frames[3]);
+    pbuf_free(frames[2]);
+    pbuf_free(frames[3]);
+    CHECK(tcp_owner_lock(&scope,owner,0));
     tcp_abandon(pcb,0);
     client->tcp=NULL;
     kernel_socket_protocol_leave(&scope);
@@ -2694,9 +2771,12 @@ static void tcp_shard_caller(void)
     CHECK(client->tcp->state==FIN_WAIT_2 && server->tcp->state==CLOSE_WAIT);
     kernel_socket_protocol_leave(&scope);
     controls=acquired;
+    detached_wait=&server->async_events;
     kernel_socket_destroy(server);
+    CHECK(!detached_wait);
+    detached_wait=&client->wait;
     kernel_socket_destroy(client);
-    CHECK(controls==acquired);
+    CHECK(!detached_wait && controls==acquired);
     CHECK(tcp_owner_lock(&scope,owner,0));
     while (owner->count) tcp_lookup_test_drain(owner);
     CHECK(!tcp_active_pcbs && tcp_tw_pcbs && tcp_tw_pcbs->state==TIME_WAIT);
@@ -8741,7 +8821,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-single-cpu-service")) tcp_single_cpu_service();
     else if (!strcmp(argv[1], "tcp-shard-receive-before-wait")) tcp_shard_receive_before_wait();
     else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
-    else if (!strcmp(argv[1], "tcp-shard-wire")) tcp_shard_wire();
+    else if (!strcmp(argv[1], "tcp-shard-wire")) tcp_shard_wire(1);
+    else if (!strcmp(argv[1], "tcp-syn-clock-wrap")) tcp_shard_wire(0);
     else if (!strcmp(argv[1], "tcp-shard-caller")) tcp_shard_caller();
     else if (!strcmp(argv[1], "tcp-timewait-order")) tcp_timewait_order();
     else if (!strcmp(argv[1], "tcp-timewait-reopen")) tcp_timewait_reopen();

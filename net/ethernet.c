@@ -23,7 +23,10 @@
 #include <string.h>
 #include "net_namespace_internal.h"
 
-enum { NETWORK_PARALLEL_POLL_MIN = 4 };
+enum {
+    NETWORK_PARALLEL_POLL_MIN = 4,
+    NETWORK_POLL_TURNS = VIRTIO_NET_RX_QUEUE_SIZE / KERNEL_NETWORK_RECEIVE_BATCH
+};
 
 struct network_rx {
     struct pbuf_custom custom;
@@ -606,7 +609,10 @@ static struct pbuf *frame_buffer(struct kernel_network *n,const struct virtio_ne
 {
     const unsigned char *data=frame->data;
     struct pbuf *p;
-    int lent = frame->lent ? 1 : !virtio_net_lend(n->device, frame->buffer);
+    /* The batch already took every available loan. Only retry when a
+     * consumer has since returned credit. The driver verifies the limit. */
+    int lent = frame->lent || (virtio_net_loan_count(n->device)<VIRTIO_NET_LOAN_LIMIT &&
+                               !virtio_net_lend(n->device,frame->buffer));
     int borrowed = !lent && budgeted && udp_frame_can_borrow(n, frame);
     if (lent || borrowed) {
         struct network_rx *rx = &n->rx[frame->buffer];
@@ -785,6 +791,7 @@ static void worker(void *context)
 {
     struct kernel_network *n = context;
     struct virtio_net_device *d = n->device;
+    unsigned turns = 0;
     while (!stopping(n)) {
         kernel_socket_rights_service();
         int failed = virtio_net_poll_service(d);
@@ -829,10 +836,22 @@ static void worker(void *context)
 #endif
         struct kernel_socket_service_result service = kernel_socket_service_owned(&scope,
             (struct kernel_socket_service_budget){16, 16, 1});
-        /* Sustained input keeps polling active for the next turn. A short
-         * turn re-arms interrupts and rechecks completions. */
-        int result = received >= (boaros_lwip_parallel_enabled() ? NETWORK_PARALLEL_POLL_MIN : 8U) ?
-            virtio_net_poll_service(d) : virtio_net_service(d);
+        /* A busy worker services both rings at the next turn's entry.
+         * Respect rescheduling requests at every boundary and yield after
+         * at most one ring's worth of full batches even without a request. */
+        if (boaros_lwip_parallel_enabled() && state.polling && !state.failed &&
+            received >= NETWORK_PARALLEL_POLL_MIN) {
+            kernel_socket_protocol_leave(&scope);
+            if (!n->stopping && (++turns >= NETWORK_POLL_TURNS ||
+                                kernel_cpu_schedule_requested(kernel_cpu_current()))) {
+                turns = 0;
+                if (kernel_scheduler_yield_current()) __builtin_trap();
+            }
+            arch_interrupt_restore(irq);
+            continue;
+        }
+        turns = 0;
+        int result = received >= 8U ? virtio_net_poll_service(d) : virtio_net_service(d);
         if (result) device_failed(n);
         /* Release completed payload references outside the protocol scope. */
         wait_progress(n, &scope, service, n->capacity_generation);
