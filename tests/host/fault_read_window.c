@@ -7,6 +7,7 @@
 #undef __wrap_kernel_heap_allocate_zeroed
 #undef __wrap_kernel_heap_allocate_zeroed_batch_nosleep
 #include <kernel/elf64_source.h>
+#include <kernel/task.h>
 
 static _Thread_local unsigned window_allocate_actor,window_allocate_count;
 static unsigned window_allocate_entered,window_allocate_resume;
@@ -1165,13 +1166,18 @@ static void window_elf(struct kernel_page_cache *cache,struct kernel_heap *heap,
     for (unsigned i=0;i<32;i++) {
         memset(bytes,0x40+i,sizeof(bytes));
         if (!i) {
-            memset(bytes,0,120);memcpy(bytes,"\177ELF\2\1\1",7);
+            memset(bytes,0,176);memcpy(bytes,"\177ELF\2\1\1",7);
             window_u16(bytes+16,KERNEL_ELF64_TYPE_EXECUTABLE);window_u16(bytes+18,KERNEL_ELF64_MACHINE_RISCV);
-            window_u32(bytes+20,1);window_u64(bytes+24,0x100078);window_u64(bytes+32,64);
-            window_u16(bytes+52,64);window_u16(bytes+54,56);window_u16(bytes+56,1);
+            window_u32(bytes+20,1);window_u64(bytes+24,0x1000b0);window_u64(bytes+32,64);
+            window_u16(bytes+52,64);window_u16(bytes+54,56);window_u16(bytes+56,2);
             window_u32(bytes+64,KERNEL_ELF64_PROGRAM_LOAD);window_u32(bytes+68,KERNEL_ELF64_FLAG_READ|KERNEL_ELF64_FLAG_EXECUTE);
             window_u64(bytes+80,0x100000);window_u64(bytes+96,32*BOAROS_PAGE_SIZE);
             window_u64(bytes+104,32*BOAROS_PAGE_SIZE);window_u64(bytes+112,BOAROS_PAGE_SIZE);
+            window_u32(bytes+120,KERNEL_ELF64_PROGRAM_LOAD);
+            window_u32(bytes+124,KERNEL_ELF64_FLAG_READ|KERNEL_ELF64_FLAG_WRITE);
+            window_u64(bytes+128,31*BOAROS_PAGE_SIZE);window_u64(bytes+136,0x200000);
+            window_u64(bytes+152,19);window_u64(bytes+160,9*BOAROS_PAGE_SIZE);
+            window_u64(bytes+168,BOAROS_PAGE_SIZE);
         }
         assert(!kernel_vfs_pwrite(&file->file,(uint64_t)i*BOAROS_PAGE_SIZE,bytes,sizeof(bytes),&written) && written==sizeof(bytes));
     }
@@ -1183,19 +1189,43 @@ static void window_elf(struct kernel_page_cache *cache,struct kernel_heap *heap,
     assert(run && run->kind==KERNEL_ELF64_SOURCE_RUN_FILE);
     struct window_mm view={0};window_mm_create(&view,heap,pages);
     assert(!kernel_mm_map_elf_source(&view.mm,source,0,0));
-    uint64_t start=run->start;assert(!kernel_elf64_source_release(&source));
+    uint64_t start=run->start;
     reset_window(cache,file);
     assert(!kernel_mm_madvise(&view.mm,start,32*BOAROS_PAGE_SIZE,KERNEL_MM_ADVICE_RANDOM));
     assert(window_mm_read(&view.mm,view.context,start+BOAROS_PAGE_SIZE)==0x41 && source_reads==1);
+    /* A cache hit next to the demand cannot supply the fault by itself. */
+    uint64_t refs[2];
+    assert(!kernel_elf64_source_acquire_ready(source,start,3,refs,2,1));
+    assert(kernel_elf64_source_acquire_ready(source,start,3,refs,2,2)==2 && source_reads==1);
+    physical_page_release_batch(pages,refs,1);
+    assert(!kernel_elf64_source_release(&source));
     assert(!kernel_mm_madvise(&view.mm,start,32*BOAROS_PAGE_SIZE,KERNEL_MM_ADVICE_NORMAL));
     reset_demand_source();
     unsigned expected=BOAROS_PAGE_CACHE_READAHEAD_PAGES;
     if (!expected) expected=1;
     if (expected>12) expected=12;
     assert(window_mm_read(&view.mm,view.context,start+20*BOAROS_PAGE_SIZE)==0x54 && source_reads==expected);
+    /* Adjacent writes in the zero-fill run must not replace the 19 file
+     * bytes in the preceding mixed page or cross a later protection split. */
+    const uint64_t data=0x200000,p=BOAROS_PAGE_SIZE;
+    assert(!kernel_mm_mprotect(&view.mm,data+5*p,p,KERNEL_MM_READ));
+    mm_test_bind(&view.mm);mm_test_context=view.context;
+    for (unsigned i=1;i<5;i++) {
+        struct kernel_mm_mapping mapping;
+        if (i==3)
+            assert(!kernel_mm_lookup(&view.mm,data+i*p,&mapping) && (mapping.permissions&KERNEL_MM_WRITE));
+        else
+            assert(!kernel_mm_resolve_owned_user_fault(&view.mm,kernel_task_current(),data+i*p,KERNEL_MM_WRITE));
+        unsigned char value=0xff;size_t copied;
+        assert(!kernel_copy_from_user(&view.mm,&value,data+i*p,1,&copied) && copied==1 && !value);
+    }
+    assert(kernel_mm_resolve_owned_user_fault(&view.mm,kernel_task_current(),data+5*p,KERNEL_MM_WRITE)==KERNEL_MM_STATUS_ACCESS);
+    assert(window_mm_read(&view.mm,view.context,data+18)==0x5f);
+    assert(window_mm_read(&view.mm,view.context,data+19)==0);
+    assert(window_mm_read(&view.mm,view.context,data+9*p-1)==0);
     window_mm_close(&view,pages);
     assert(!kernel_open_file_release(&file));demand_idle(cache,0);
-    puts("PASS ELF full FILE runs use the same fault window and per-VMA RANDOM policy; EOF bounds and executable source owners retained");
+    puts("PASS ELF demand, zero-fill batching, mixed file tail and protection boundary");
 }
 
 int main(int argc,char **argv)

@@ -3555,7 +3555,10 @@ static struct kernel_vfs_path *cached_mount_edge_locked(struct kernel_vfs_mount 
     return root;
 }
 
-/* Walk up to 4 cached directory levels under kernel_vfs_state_lock.
+/* Bound both the ancestor validation and the total walk under the state lock. */
+enum { CACHED_DIRECTORY_DEPTH = 8 };
+
+/* Walk cached directory levels under kernel_vfs_state_lock.
  * Returns the parent dentry for the final component, or NULL if a mount edge
  * was captured (in *edge_out) or no progress was made on a multi-level path.
  * When parent_checked_out is non-NULL and the prefix cache hits, also verifies
@@ -3574,6 +3577,8 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
     struct kernel_vfs_dentry *parent=start_dentry;
     if (cursor>=length) return parent;
     size_t first=begin;
+    unsigned count_dirs=0;
+    bool search_done=false;
     struct kernel_vfs_dentry *recent=recent_stat_prefix.directory;
     if (recent && recent_stat_prefix.anchor==parent && recent_stat_prefix.mount_id==mount->id &&
         recent_stat_prefix.length<length-begin &&
@@ -3581,11 +3586,11 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
         /* The name bindings and mountpoint_seen flags are protected by
          * kernel_vfs_state_lock. Batch all ancestor (and optionally leaf-parent)
          * directory seqlock checks into a single acquire-fence pair. */
-        struct kernel_vfs_node *nodes[5];
-        uint32_t seqs[5];
+        struct kernel_vfs_node *nodes[CACHED_DIRECTORY_DEPTH+1];
+        uint32_t seqs[CACHED_DIRECTORY_DEPTH+1];
         unsigned node_count = 0;
         struct kernel_vfs_dentry *child=recent;
-        while (child!=parent && node_count<4U) {
+        while (child!=parent && node_count<CACHED_DIRECTORY_DEPTH) {
             struct kernel_vfs_dentry *ancestor=child->parent;
             if (child==mount->root_dentry || child==root_dentry ||
                 child->mountpoint_seen) break;
@@ -3631,26 +3636,33 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
                 }
             }
             if (ok) {
-                if (check_leaf_parent) {
-                    *parent_checked_out = true;
-                    if (parent_seq_out && parallel) *parent_seq_out = seqs[node_count - 1U];
-                }
                 begin+=recent_stat_prefix.length;
                 cursor=begin;
                 while (cursor<length && path[cursor]!='/') cursor++;
                 end=cursor;
                 while (cursor<length && path[cursor]=='/') cursor++;
-                *begin_io=begin;*end_io=end;*cursor_io=cursor;
-                return recent;
+                if (cursor==length) {
+                    if (check_leaf_parent) {
+                        *parent_checked_out = true;
+                        if (parent_seq_out && parallel) *parent_seq_out = seqs[node_count - 1U];
+                    }
+                    *begin_io=begin;*end_io=end;*cursor_io=cursor;
+                    return recent;
+                }
+                /* A longer path can continue here. The cached permission
+                 * applies only to this directory, never to a descendant. */
+                parent=recent;
+                count_dirs=node_count-check_leaf_parent;
+                search_done=check_leaf_parent;
             }
         }
     }
-    unsigned count_dirs=0;
-    for (;count_dirs<4 && cursor<length;count_dirs++) {
+    for (;count_dirs<CACHED_DIRECTORY_DEPTH && cursor<length;count_dirs++) {
         size_t count=end-begin;
         if (count>255U || (path[begin]=='.' && (count==1 || (count==2 && path[begin+1]=='.'))) ||
             (parent->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR) break;
-        if (!cached_directory_search(instance,parent,cred,parallel,NULL)) break;
+        if (!search_done && !cached_directory_search(instance,parent,cred,parallel,NULL)) break;
+        search_done=false;
         struct kernel_vfs_dentry *child=find_child_name(parent,path+begin,count);
         if (!child || (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR ||
             child==mount->root_dentry || child==root_dentry) break;
@@ -4048,7 +4060,9 @@ static struct kernel_vfs_path *cached_mutation_parent(struct vfs_path_walk *walk
     return parent;
 }
 
-int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
+/* A readlink probe only asks whether a cached regular file or directory
+ * rules out a link. It has no file owner to install or release. */
+static int cached_open_or_readlink(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
     const char *path, size_t length, unsigned access,
     struct kernel_vfs_file *file)
 {
@@ -4113,6 +4127,12 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kerne
     if (!parallel && *(const volatile uint32_t *)&instance->namespace_seq != serial_seq)
         return 0;
 
+    if (!file) {
+        if (parallel ? vfs_seq_read_retry(&((struct kernel_vfs_node *)parent->file.private_data)->namespace_seq,dir_seq)
+                     : namespace_is_parallel(instance)) return 0;
+        clear_mount_expiry(mount);
+        return -KERNEL_EINVAL;
+    }
     if (access && (__atomic_load_n(&node->references, __ATOMIC_RELAXED) == UINT32_MAX ||
         __atomic_load_n(&node->open_files, __ATOMIC_RELAXED) == UINT32_MAX ||
         __atomic_load_n(&instance->external_files, __ATOMIC_RELAXED) == UINT32_MAX))
@@ -4150,6 +4170,14 @@ int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kerne
     clear_mount_expiry(mount);
     return 1;
 }
+
+int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
+    const char *path, size_t length, unsigned access, struct kernel_vfs_file *file)
+{ return cached_open_or_readlink(fs,directory,path,length,access,file); }
+
+int kernel_vfs_cached_readlink_error(const struct kernel_fs_context *fs,
+    const char *path, size_t length)
+{ return cached_open_or_readlink(fs,NULL,path,length,0,NULL); }
 
 static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_dentry *parent,
     const char *name,size_t name_length,struct kernel_vfs_path **owner,
@@ -4472,7 +4500,7 @@ static int resolve_object(struct kernel_vfs_path *start,
         }
         /* Parallel mounts verify directory search lock-free under VFS state.
          * Try the cached walk before acquiring the starting directory's rwlock. */
-        if (borrowed && pending==path && walk->cached_prefix && !walk->readlink &&
+        if (borrowed && pending==path && walk->cached_prefix &&
             !walk->final_write && !walk->mkdir && !walk->resolve &&
             namespace_is_parallel(current->file.mount->private_data) &&
             ((suffix && !trailing_only) || (!suffix && !walk->stat))) {

@@ -1423,6 +1423,8 @@ static void close_cpu0(void *argument)
 
 static int close_is_local(const struct kernel_open_file_description *file)
 {
+    /* An accept reservation has no protocol state until it takes the child. */
+    if (file->kind==KERNEL_OPEN_FILE_KIND_SOCKET && !file->socket) return 1;
     if (file->kind == KERNEL_OPEN_FILE_KIND_SECRETMEM) return !kernel_open_file_has_epoll_watches(file);
     if(file->mount_tree || file->ipc_proc_namespace || (file->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE &&
         kernel_namespace_file(file)->type!=KERNEL_NS_UTS))return 0;
@@ -1634,6 +1636,9 @@ enum kernel_open_file_status kernel_open_file_release_recycle(
                     struct kernel_io_context *io=kernel_io_context_current();
                     if (io->locks || io->user_pins || io->cache_writes || kernel_cpu_current()->raw_locks)
                         return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
+                    if (file->kind==KERNEL_OPEN_FILE_KIND_SOCKET && !file->async_io &&
+                        !kernel_open_file_has_epoll_watches(file) && kernel_socket_is_tcp(file->socket))
+                        local=1;
                 }
 #endif
             }

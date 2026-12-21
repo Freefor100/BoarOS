@@ -1848,6 +1848,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     assert(!instance->namespace_parallel);
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
     assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)==-KERNEL_ENOENT);
+    assert(kernel_vfs_cached_readlink_error(&fs,name,strlen(name))==-KERNEL_ENOENT);
     assert(kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file)==-KERNEL_ENOENT);
     /* Keep the version-zero miss through the last mutation before wrap. */
     assert(!instance->namespace_seq);
@@ -1879,6 +1880,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
     const struct kernel_credentials *saved=kernel_credentials_override(&other);
     assert(!kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL));
+    assert(!kernel_vfs_cached_readlink_error(&fs,name,strlen(name)));
     assert(!kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file));
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_EACCES);
     assert(kernel_credentials_override(saved)==&other);
@@ -1890,6 +1892,28 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     if(file.private_data) assert(!kernel_vfs_close(&file));
     assert(!kernel_vfs_stat_path(mount,name,1,&stat));
     assert(!kernel_vfs_unlink(mount,name) && !kernel_vfs_rmdir(mount,"/absent"));
+    const char *dirs[]={"/a","/a/b","/a/b/c","/a/b/c/d","/a/b/c/d/e","/a/b/c/d/e/f"};
+    for (unsigned i=0;i<6;i++) {
+        assert(!kernel_vfs_mkdir(mount,dirs[i],i==4?0700:0755));
+        struct kernel_vfs_path *dir=NULL;
+        assert(!kernel_vfs_path_resolve(root,root,dirs[i],1,&dir));
+        assert(!kernel_vfs_path_release(&dir));
+    }
+    /* A shorter cached prefix must not hide an unsearchable descendant. */
+    assert(kernel_vfs_cached_readlink_error(&fs,dirs[2],strlen(dirs[2]))==-KERNEL_EINVAL);
+    assert(kernel_vfs_cached_readlink_error(&fs,dirs[5],strlen(dirs[5]))==-KERNEL_EINVAL);
+    saved=kernel_credentials_override(&other);
+    assert(!kernel_vfs_cached_readlink_error(&fs,dirs[5],strlen(dirs[5])));
+    char buffer[16];size_t bytes;
+    assert(kernel_vfs_readlink_at(root,root,dirs[5],buffer,sizeof(buffer),&bytes)==-KERNEL_EACCES);
+    assert(kernel_credentials_override(saved)==&other);
+    assert(!kernel_vfs_rmdir(mount,dirs[5]));
+    assert(!kernel_vfs_symlink_at(root,root,"target",dirs[5]));
+    assert(!kernel_vfs_cached_readlink_error(&fs,dirs[5],strlen(dirs[5])));
+    assert(!kernel_vfs_readlink_at(root,root,dirs[5],buffer,sizeof(buffer),&bytes));
+    assert(bytes==6 && !memcmp(buffer,"target",bytes));
+    assert(!kernel_vfs_unlink(mount,dirs[5]));
+    for (unsigned i=5;i;i--) assert(!kernel_vfs_rmdir(mount,dirs[i-1]));
     assert(!kernel_vfs_path_release(&root) && !kernel_fs_context_release(&fs));
     puts("PASS serial and per-directory negative lookup, mode transition, permissions and rename");
 }

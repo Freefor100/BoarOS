@@ -938,6 +938,13 @@ enum kernel_files_status kernel_files_readlinkat(
             if (!result) lookup_start = start = path;
         }
     } else {
+        if (buffer[0]=='/' || dirfd==KERNEL_FS_AT_FDCWD) {
+            result=kernel_vfs_cached_readlink_error(fs,buffer,length);
+            if (result) {
+                *linux_result=result;
+                return KERNEL_FILES_STATUS_OK;
+            }
+        }
         fs_paths = kernel_fs_context_path_snapshot(fs, dirfd == KERNEL_FS_AT_FDCWD && buffer[0] != '/');
         result = kernel_files_borrow_lookup_start(files, &fs_paths, dirfd, buffer, &lookup_start, &start);
     }

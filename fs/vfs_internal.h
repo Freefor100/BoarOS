@@ -53,6 +53,9 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
 int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
     const char *path, size_t length, unsigned access,
     struct kernel_vfs_file *file);
+/* Absolute or cwd-relative paths. Zero leaves the full walk to the caller. */
+int kernel_vfs_cached_readlink_error(const struct kernel_fs_context *fs,
+    const char *path, size_t length);
 struct kernel_vfs_path;
 int kernel_vfs_path_filesystem_string(const struct kernel_vfs_path *,char *,size_t);
 /* Capture a mutable parent edge and its owner in the same state protection. */

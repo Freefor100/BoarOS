@@ -129,7 +129,6 @@ enum kernel_files_status kernel_files_socket_accept_owned(
     void *context,
     int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
     struct kernel_socket *accepted = 0;
     uint32_t fd;
     int find_result = 0;
@@ -162,8 +161,11 @@ enum kernel_files_status kernel_files_socket_accept_owned(
     }
     uint32_t wait_flags = (force_nonblock || (kernel_open_file_flags(listener) & LINUX_SOCK_NONBLOCK))
         ? KERNEL_SOCKET_MSG_DONTWAIT : 0;
+    /* A nonblocking probe can finish under the listener lock on this CPU.
+     * Preserve descriptor and allocation errors before the readiness test. */
+    KERNEL_SERVICE_SCOPE_IF(service, !wait_flags || !kernel_socket_is_tcp(socket));
     uint64_t target = 0;
-    uint64_t timeout = kernel_socket_receive_timeout(socket);
+    uint64_t timeout = wait_flags ? 0 : kernel_socket_receive_timeout(socket);
     if (timeout) {
         uint64_t now = kernel_time_monotonic_ns();
         target = UINT64_MAX - now < timeout ? UINT64_MAX : now + timeout;

@@ -2503,6 +2503,47 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *owner)
     tcp_owner_receive(owner,&input);
 }
 
+static void tcp_shard_caller(void)
+{
+    kernel_socket_network_initialize();
+    struct kernel_socket_address address={.family=KERNEL_SOCKET_AF_INET,.bytes={127,0,0,1}};
+    struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&listener));
+    CHECK(!kernel_socket_bind(listener,&address) && !kernel_socket_listen(listener,4));
+    CHECK(!kernel_socket_getname(listener,&address));
+    struct socket_tcp_owner *owner=tcp_lookup_test_start();
+    unsigned requests=model_service_requests;
+    kernel_cpu_current()->logical_id=1;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&client));
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_NODELAY,1));
+    CHECK(!kernel_socket_connect(client,&address,1));
+    CHECK(!kernel_socket_accept(listener,&server,NULL));
+    CHECK(tcp_socket_cpu(client)==1 && tcp_socket_cpu(server)==1);
+    CHECK(!kernel_socket_shutdown(client,1));
+    CHECK(!owner->ready.head);
+    CHECK(model_service_requests==requests);
+    CHECK(tcp_try_receive_prefix(owner) && server->peer_closed);
+    struct kernel_socket_protocol_scope scope;
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    while (owner->count) tcp_lookup_test_drain(owner);
+    CHECK(client->tcp->state==FIN_WAIT_2 && server->tcp->state==CLOSE_WAIT);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(client);
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    while (owner->count) tcp_lookup_test_drain(owner);
+    CHECK(!tcp_active_pcbs && tcp_tw_pcbs && tcp_tw_pcbs->state==TIME_WAIT);
+    for (unsigned i=0;i<=2U*TCP_MSL/TCP_SLOW_INTERVAL+1;i++) tcp_slowtmr();
+    CHECK(!tcp_tw_pcbs);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(model_service_requests==requests && !protocol_current_owner() && !current_tcp_owner());
+    kernel_cpu_current()->logical_id=0;
+    kernel_socket_destroy(listener);
+    CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
+    tcp_owner_count=0;
+    puts("PASS TCP control: create, connect, accept, half-close and release on a secondary CPU");
+}
+
 static void tcp_shard_local_send(void)
 {
     struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
@@ -8395,6 +8436,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-single-cpu-service")) tcp_single_cpu_service();
     else if (!strcmp(argv[1], "tcp-shard-receive-before-wait")) tcp_shard_receive_before_wait();
     else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
+    else if (!strcmp(argv[1], "tcp-shard-caller")) tcp_shard_caller();
     else if (!strcmp(argv[1], "tcp-owner-lookup")) tcp_owner_lookup();
     else if (!strcmp(argv[1], "tcp-owner-train")) tcp_receive_train_contract(1);
     else if (!strcmp(argv[1], "tcp-owner-placement")) tcp_owner_placement();
