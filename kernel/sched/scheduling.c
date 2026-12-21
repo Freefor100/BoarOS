@@ -535,6 +535,23 @@ int kernel_scheduler_user_service_active(void)
 }
 
 #if BOAROS_USER_SMP
+static void account_cpu(struct kernel_cpu *, uint64_t);
+
+/* A running fair task has no queue entry to move and no RT reservation.
+ * Account the old mode and change eligibility under the same owner lock. */
+static void current_service_locked(struct kernel_task *task, int service)
+{
+    if (task->scheduling.priority || task->sched_deadline) {
+        scheduler_account_runtime_locked();
+        scheduler_user_service_set_locked(task,service);
+        return;
+    }
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
+    account_cpu(cpu,kernel_time_raw_ns());
+    task->user_service=service;
+}
+
 static void enter_user_service(void)
 {
     kernel_assert_can_block();
@@ -561,9 +578,8 @@ static void enter_user_service(void)
 #endif
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        scheduler_account_runtime_locked();
         if (!task->cpu_mask) task->cpu_mask=online_user_mask_locked();
-        scheduler_user_service_set_locked(task, 1);
+        current_service_locked(task,1);
 #if BOAROS_COST_DIAGNOSTICS
         task->service_started_ticks=arch_time_read();
 #endif
@@ -602,18 +618,20 @@ void kernel_scheduler_leave_user_service(void)
     int handoff = 0;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        scheduler_account_runtime_locked();
+        current_service_locked(task,0);
 #if BOAROS_COST_DIAGNOSTICS
         finish_service_sample_locked(task);
 #endif
-        scheduler_user_service_set_locked(task, 0);
-        if (!cpu->preempt_depth && !is_rt(task) && !task->sched_deadline &&
+        /* Acquiring the scheduler domain itself disables preemption. */
+        if (!guard.previous_depth && !is_rt(task) && !task->sched_deadline &&
             __atomic_load_n(&cpu->runqueue.count, __ATOMIC_RELAXED)) {
             uint32_t mask = effective_cpu_mask(task) & ~1U;
             if (mask) {
                 for (struct kernel_cpu *other = scheduler.cpus; other; other = other->scheduler_next) {
                     if (other != cpu && (mask & (1U << other->logical_id)) &&
                         kernel_cpu_online(other) &&
+                        !__atomic_load_n(&other->runqueue.count, __ATOMIC_RELAXED) &&
+                        !kernel_cpu_schedule_requested(other) &&
                         __atomic_load_n(&other->current, __ATOMIC_ACQUIRE) == other->idle) {
                         handoff = 1;
                         break;
@@ -640,8 +658,7 @@ int kernel_service_scope_try_local(struct kernel_service_scope *scope)
     if (task && task->arch.user_mode && !task->user_service) {
         /* 核对CPU与发布资格之间不能抢占；这里只改调度资格，不等业务锁。 */
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        scheduler_account_runtime_locked();
-        scheduler_user_service_set_locked(task,1);
+        current_service_locked(task,1);
 #if BOAROS_COST_DIAGNOSTICS
         task->service_started_ticks=arch_time_read();
 #endif

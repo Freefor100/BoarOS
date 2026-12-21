@@ -78,7 +78,8 @@ int main(void)
     task.credentials=unpriv;
     assert(kernel_credentials_current()==unpriv && !kernel_credentials_capable(unpriv,KERNEL_CAP_SYS_RESOURCE));
     changed=(struct kernel_rlimit64){64,64};
-    assert(!change(&task,KERNEL_RLIMIT_NOFILE,&changed,&value) && value.current==1024 && value.maximum==1024);
+    assert(!change(&task,KERNEL_RLIMIT_NOFILE,&changed,&value) &&
+        value.current==KERNEL_RLIMIT_NOFILE_DEFAULT && value.maximum==KERNEL_RLIMIT_NOFILE_CAP);
     changed=(struct kernel_rlimit64){64,65};
     assert(change(&task,KERNEL_RLIMIT_NOFILE,&changed,0)==-KERNEL_EPERM);
     assert(!change(&task,KERNEL_RLIMIT_NOFILE,0,&value) && value.current==64 && value.maximum==64);
@@ -89,9 +90,9 @@ int main(void)
     const struct kernel_credentials *child_cred=child.credentials;child.credentials=root;
     task.credentials=root;kernel_credentials_put(unpriv);kernel_credentials_put(child_cred);
     assert(live==2 && kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_RESOURCE));
-    changed=(struct kernel_rlimit64){1024,1025};
+    changed=(struct kernel_rlimit64){KERNEL_RLIMIT_NOFILE_DEFAULT,KERNEL_RLIMIT_NOFILE_CAP+1};
     assert(change(&task,KERNEL_RLIMIT_NOFILE,&changed,0)==-KERNEL_EPERM);
-    changed=(struct kernel_rlimit64){1024,1024};
+    changed=(struct kernel_rlimit64){KERNEL_RLIMIT_NOFILE_DEFAULT,KERNEL_RLIMIT_NOFILE_CAP};
     assert(!change(&task,KERNEL_RLIMIT_NOFILE,&changed,0));
     fail=1;assert(!kernel_resource_limits_create(&heap,task.limits)&&live==2);fail=0;
     kernel_resource_limits_put(task.limits);assert(live==2);

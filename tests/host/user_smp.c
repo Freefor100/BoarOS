@@ -393,6 +393,7 @@ extern void scheduler_user_service_set_locked(struct kernel_task *, int);
 extern void scheduler_user_request_locked(struct kernel_task *);
 static int cancel_stop_on_handoff, local_rotation_active, local_run_required, forbid_cpu0_run;
 static _Thread_local unsigned accounting_cpu1_locks;
+static int return_to_peer;
 static const struct kernel_wait_token *local_park_token;
 static unsigned local_park_case, local_park_switched, local_park_run_locks;
 enum kernel_scheduler_status __real_kernel_scheduler_wake_signal(struct kernel_task *);
@@ -477,6 +478,19 @@ static int scheduler_finish_local(struct kernel_cpu *cpu)
 /* 唯一模拟的是机器换栈：生产select/finish决定owner及两侧资格。 */
 enum kernel_scheduler_status scheduler_switch_claimed(struct kernel_task *old,struct kernel_task *next)
 {
+    if (return_to_peer) {
+        assert(active==&cpus[0] && old==&tasks[0] && next==&tasks[1]);
+        assert(old->wait.on_cpu && !old->ready_node.queued);
+        assert(scheduler_finish_local(active));
+        active=&cpus[1];
+        assert(kernel_cpu_schedule_requested(active));
+        uint64_t deadline;
+        struct kernel_task *picked;
+        assert(scheduler_select_local(0,0,0,&picked,&deadline) && picked==old);
+        assert(scheduler_finish_local(active));
+        return_to_peer=0;
+        return KERNEL_SCHEDULER_STATUS_OK;
+    }
     if (local_park_token) {
         int queued_peer=local_park_case==7;
         assert(active==&cpus[1] && next==(queued_peer?&tasks[1]:active->idle) && old==local_park_token->task);
@@ -1503,6 +1517,38 @@ static void busy_rt_long_queue(void)
     puts("PASS busy RT pull: a long ineligible prefix preserves explicit head insertion and same-priority FIFO");
 }
 
+static void current_service_locks(void)
+{
+    reset_two_queues();
+    active=&cpus[0];
+    scheduler.initialized=KERNEL_SCHEDULER_INITIALIZED;
+    {
+        KERNEL_RAW_SCOPE(domain,&kernel_wait_domain);
+        setup_task(0,1,0);
+        tasks[0].arch.user_mode=1;
+        assert(scheduler_select_next_locked(active,active->idle,1)==&tasks[0]);
+        kernel_wait_switch_finish_locked(&idles[0]);
+        active->switch_previous=0;
+    }
+    unsigned before=accounting_cpu1_locks;
+    kernel_scheduler_enter_user_service();
+    assert(tasks[0].user_service && accounting_cpu1_locks==before);
+    kernel_scheduler_leave_user_service();
+    assert(!tasks[0].user_service && active->current==&tasks[0] && accounting_cpu1_locks==before);
+    puts("PASS local service entry and return leave unrelated runqueues unlocked");
+    tasks[0].cpu_mask=3;
+    kernel_scheduler_enter_user_service();
+    {
+        KERNEL_RAW_SCOPE(domain,&kernel_wait_domain);
+        setup_task(1,1,0);
+    }
+    kernel_cpu_consume_schedule(&cpus[1]);
+    return_to_peer=1;
+    kernel_scheduler_leave_user_service();
+    assert(!return_to_peer && active==&cpus[1] && cpus[0].current==&tasks[1]);
+    puts("PASS service return frees CPU0 for its pinned peer after old-stack handoff");
+}
+
 static void user_return_and_accounting(void)
 {
     reset_two_queues();
@@ -1567,6 +1613,7 @@ int main(int argc,char **argv)
     }
     if (argc==2) {kernel_wait_domain_init();ordinary_local_park();return 0;}
     assert(!controlled_smp_main(0,0));
+    current_service_locks();
     user_return_and_accounting();
     ordinary_local_park();
     local_fifo_cases();
