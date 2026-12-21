@@ -15,7 +15,7 @@ void mm_test_unavailable(void) { abort(); }
 void mm_test_fence(uint64_t v, int i) { (void)v; (void)i; }
 static inline void *access_page(uint64_t p) { return (void *)(uintptr_t)p; }
 static inline int page_address(const void *p, uint64_t *out) { *out = (uintptr_t)p; return 1; }
-uint64_t kernel_time_realtime_ns(void) { return ++clock_ns; }
+uint64_t kernel_time_realtime_ns(void) { return __atomic_add_fetch(&clock_ns,1,__ATOMIC_RELAXED); }
 
 enum kernel_heap_status __real_kernel_heap_allocate_zeroed(struct kernel_heap *, size_t, size_t, void **);
 enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *h,

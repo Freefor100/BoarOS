@@ -599,14 +599,15 @@ static void group_checkpoint_collapse(struct ext4_fs *fs, unsigned fault)
         CHECK(ext4_fs_get_inode_dblk_idx(&inode,i,&checkpoint_homes[i],false)==EOK && checkpoint_homes[i]);
     CHECK(ext4_fs_put_inode_ref(&inode)==EOK);
     struct jbd_journal *journal=fs->jbd_journal;
-    /* Three durable groups: old A/B, revoke A/B, then a new A incarnation
-     * and C. The selected prefix must write exactly new A and C. */
+    /* Three durable groups: old A/B/C, revoke A/B, then a new A incarnation
+     * and a replacement C without a revoke. Both the checkpoint and crash
+     * replay must retain the latest C while leaving B untouched. */
     for (unsigned group=0;group<3;group++) {
         struct jbd_trans *operation; CHECK(jbd_journal_new_trans(journal, &operation) == EOK); CHECK(operation);
         if (group==1) {
             CHECK(jbd_trans_revoke_block(operation,checkpoint_homes[0])==EOK);
             CHECK(jbd_trans_revoke_block(operation,checkpoint_homes[1])==EOK);
-        } else for (unsigned i=0;i<2;i++) {
+        } else for (unsigned i=0;i<(group==0?3U:2U);i++) {
             unsigned home=group==0?i:2*i;
             struct ext4_block block=EXT4_BLOCK_ZERO();
             CHECK(ext4_block_get(fs->bdev,&block,checkpoint_homes[home])==EOK);

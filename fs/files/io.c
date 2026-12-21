@@ -167,10 +167,12 @@ static inline enum kernel_files_status scalar_data_file(struct kernel_files *fil
         if (__builtin_expect(file != NULL, 1)) {
             /* Only the executing owner can mutate its sole table. CLONE_FILES
              * adds an owner and seccomp installs replacements in the target's
-             * own syscall before dispatch. A stateless device consumes the
-             * request inline and never takes ownership of this slot. */
+             * own syscall before dispatch. Counter and timer operations,
+             * like anonymous pipes, keep the slot through a blocking wait. */
             int can_borrow = task->arch.user_mode == 1U &&
                 ((file->kind == KERNEL_OPEN_FILE_KIND_PIPE && !file->file.private_data) ||
+                 file->kind == KERNEL_OPEN_FILE_KIND_EVENTFD ||
+                 file->kind == KERNEL_OPEN_FILE_KIND_TIMERFD ||
                  (file->kind == KERNEL_OPEN_FILE_KIND_REGULAR && !file->block && !file->device) ||
                  (file->device && file->device->stateless_io && file->kind != KERNEL_OPEN_FILE_KIND_PATH));
             if (can_borrow) {

@@ -803,6 +803,16 @@ static int cursor_wake_reason(struct kernel_wait_cursor *cursor,
         struct kernel_wait_node *node=cursor->node;
         kernel_wait_callback_fn callback=0;
         struct kernel_wait_token token={0};
+#if BOAROS_MAX_CPUS > 1
+        /* A cursor pins the callback and forbids re-registration until
+         * all borrows return. Detach publishes NULL. A mutable signal mask
+         * and task token still need a snapshot under the queue lock. */
+        if (node->callback && !node->task && !node->event_mask) {
+            if (__atomic_load_n(&node->queue, __ATOMIC_ACQUIRE) == cursor->queue &&
+                readiness_accepts(node, cursor->event))
+                callback = node->callback;
+        } else
+#endif
         {
             KERNEL_IRQ_LOCK_SCOPE(guard,&cursor->queue->lock);
             if (node->queue==cursor->queue && event_accepts(node,cursor->event,cursor->recipient)) {

@@ -103,6 +103,33 @@ struct revoke_entry {
 	RB_ENTRY(revoke_entry) revoke_node;
 };
 
+/* These are optional, bounded recovery workspaces. A collision only
+ * forfeits coalescing. Never use a partial key to skip a home write. */
+#define JBD_REPLAY_BITS 10U
+#define JBD_REPLAY_SLOTS (1U << JBD_REPLAY_BITS)
+#define JBD_REPLAY_BLOCKS 16U
+static unsigned jbd_home_slot(ext4_fsblk_t home)
+{
+	/* Block groups repeat the same low bits for bitmaps and inode tables. */
+	return (home * UINT64_C(11400714819323198485)) >> (64 - JBD_REPLAY_BITS);
+}
+
+struct replay_latest {
+	ext4_fsblk_t home;
+	uint32_t position;
+};
+
+struct replay_window {
+	ext4_fsblk_t first;
+	unsigned count;
+	struct {
+		ext4_fsblk_t home;
+		uint32_t checksum;
+		bool escape, superseded;
+	} tags[JBD_REPLAY_BLOCKS];
+	uint8_t bytes[];
+};
+
 /**@brief  Valid journal replay information.*/
 struct recover_info {
 	int error;
@@ -118,6 +145,8 @@ struct recover_info {
 	/**@brief  No of transactions went through.*/
 	uint32_t trans_cnt;
 	bool super_replayed;
+	struct replay_latest *latest;
+	struct replay_window *window;
 
 	/**@brief  RB-Tree storing revoke entries.*/
 	RB_HEAD(jbd_revoke, revoke_entry) revoke_root;
@@ -1074,16 +1103,17 @@ jbd_iterate_block_table(struct jbd_fs *jbd_fs,
 	return EUCLEAN; /* No complete LAST_TAG within the descriptor payload. */
 }
 
-static void jbd_display_block_tags(struct jbd_fs *jbd_fs,
-				   struct tag_info *tag_info __unused,
-				   void *arg)
+static void jbd_index_block_tag(struct jbd_fs *jbd_fs, struct tag_info *tag, void *context)
 {
-	uint32_t *iblock = arg;
-	ext4_dbg(DEBUG_JBD, "Block in block_tag: %" PRIu64 "\n", tag_info->block);
-	(*iblock)++;
-	wrap(&jbd_fs->sb, *iblock);
-	(void)jbd_fs;
-	return;
+	struct replay_arg *arg = context;
+	uint32_t *position = arg->this_block;
+	(*position)++;
+	wrap(&jbd_fs->sb, *position);
+	/* Only the second pass walks the exact committed prefix found by
+	 * SCAN. A later revoke covers every preceding version of this block. */
+	if (arg->info && arg->info->latest)
+		arg->info->latest[jbd_home_slot(tag->block)] =
+			(struct replay_latest){tag->block, *position};
 }
 
 static struct revoke_entry *
@@ -1096,58 +1126,38 @@ jbd_revoke_entry_lookup(struct recover_info *info, ext4_fsblk_t block)
 	return RB_FIND(jbd_revoke, &info->revoke_root, &tmp);
 }
 
-/**@brief  Replay a block in a transaction.
- * @param  jbd_fs jbd filesystem
- * @param  tag_info tag_info of the logged block.*/
-static void jbd_replay_block_tags(struct jbd_fs *jbd_fs,
-				  struct tag_info *tag_info, void *__arg)
+static int jbd_replay_image(struct jbd_fs *jbd_fs, struct replay_arg *arg,
+			    uint8_t *image, ext4_fsblk_t home, uint32_t expected,
+			    bool escape, bool superseded)
 {
-	struct replay_arg *arg = __arg;
-	struct recover_info *info = arg->info;
 	struct ext4_fs *fs = jbd_fs->inode_ref.fs;
-	struct ext4_block log = EXT4_BLOCK_ZERO();
-	int r;
-	(*arg->this_block)++;
-	wrap(&jbd_fs->sb, *arg->this_block);
-	if (info->error)
-		return;
-	struct revoke_entry *revoke = jbd_revoke_entry_lookup(info, tag_info->block);
-	if (revoke && trans_id_diff(arg->this_trans_id, revoke->trans_id) <= 0)
-		return;
-	r = jbd_block_get(jbd_fs, &log, *arg->this_block);
-	if (r != EOK) {
-		info->error = r;
-		return;
-	}
+	struct recover_info *info = arg->info;
 	if (jbd_has_csum(&jbd_fs->sb)) {
-		uint32_t csum = jbd_block_csum(jbd_fs, log.data, 0, arg->this_trans_id, false);
+		uint32_t csum = jbd_block_csum(jbd_fs, image, 0, arg->this_trans_id, false);
 		if (jbd_has_csum(&jbd_fs->sb) == 2)
 			csum = (uint16_t)csum;
-		if (csum != tag_info->checksum) {
-			jbd_block_set(jbd_fs, &log);
-			info->error = EIO;
-			return;
-		}
+		if (csum != expected) return EIO;
 	}
-	if (tag_info->is_escape)
-		((struct jbd_bhdr *)log.data)->magic = to_be32(JBD_MAGIC_NUMBER);
 	uint32_t block_size = jbd_get32(&jbd_fs->sb, blocksize);
-	bool is_super = tag_info->block == EXT4_SUPERBLOCK_OFFSET / block_size;
+	bool is_super = home == EXT4_SUPERBLOCK_OFFSET / block_size;
+	/* Validate even replaced images. Superblock versions also update
+	 * the in-memory geometry checks used by the remainder of replay. */
+	if (superseded && !is_super) return EOK;
+	if (escape)
+		((struct jbd_bhdr *)image)->magic = to_be32(JBD_MAGIC_NUMBER);
 	if (is_super) {
-		struct ext4_sblock *super = (void *)(log.data +
+		struct ext4_sblock *super = (void *)(image +
 			EXT4_SUPERBLOCK_OFFSET % block_size);
 		/* Never manufacture a good checksum for a corrupt logged image.
 		 * Bootstrap geometry and journal identity cannot change in replay. */
 		if (!ext4_sb_check(super) || ext4_sb_get_block_size(super) != block_size ||
 		    memcmp(super->uuid, fs->sb.uuid, UUID_SIZE)) {
-			jbd_block_set(jbd_fs, &log);
-			info->error = EUCLEAN;
-			return;
+			return EUCLEAN;
 		}
 	}
-	r = ext4_blocks_set_direct(fs->bdev, log.data, tag_info->block, 1);
+	int r = ext4_blocks_set_direct(fs->bdev, image, home, 1);
 	if (r == EOK && is_super) {
-		memcpy(&fs->sb, log.data + EXT4_SUPERBLOCK_OFFSET % block_size,
+		memcpy(&fs->sb, image + EXT4_SUPERBLOCK_OFFSET % block_size,
 		       EXT4_SUPERBLOCK_SIZE);
 		info->super_replayed = true;
 	}
@@ -1156,17 +1166,77 @@ static void jbd_replay_block_tags(struct jbd_fs *jbd_fs,
 		 * metadata can already be cached. Refresh those live buffers too. */
 		struct ext4_block cached = EXT4_BLOCK_ZERO();
 		struct ext4_buf *buf = ext4_bcache_find_get(fs->bdev->bc, &cached,
-							  tag_info->block, NULL);
+							  home, NULL);
 		if (buf) {
 			ext4_block_payload_write(cached.payload);
-			memcpy(buf->data, log.data, block_size);
+			memcpy(buf->data, image, block_size);
 			ext4_bcache_clear_dirty(buf);
 			ext4_bcache_set_flag(buf, BC_UPTODATE);
 			r = ext4_block_set(fs->bdev, &cached);
 		}
 	}
-	int release = jbd_block_set(jbd_fs, &log);
-	info->error = r != EOK ? r : release;
+	return r;
+}
+
+static int jbd_replay_run(struct jbd_fs *fs, struct replay_arg *arg)
+{
+	struct replay_window *w = arg->info->window;
+	if (!w || !w->count) return EOK;
+	unsigned size = jbd_get32(&fs->sb, blocksize);
+	int r = ext4_blocks_get_direct(fs->bdev, w->bytes, w->first, w->count);
+	for (unsigned i = 0; !r && i < w->count; ++i)
+		r = jbd_replay_image(fs, arg, w->bytes + i * size, w->tags[i].home,
+			w->tags[i].checksum, w->tags[i].escape, w->tags[i].superseded);
+	w->count = 0;
+	return r;
+}
+
+static void jbd_replay_block_tags(struct jbd_fs *fs, struct tag_info *tag, void *context)
+{
+	struct replay_arg *arg = context;
+	struct recover_info *info = arg->info;
+	(*arg->this_block)++;
+	wrap(&fs->sb, *arg->this_block);
+	if (info->error) return;
+	struct revoke_entry *revoke = jbd_revoke_entry_lookup(info, tag->block);
+	if (revoke && trans_id_diff(arg->this_trans_id, revoke->trans_id) <= 0)
+		return;
+
+	struct replay_latest *last = info->latest ?
+		&info->latest[jbd_home_slot(tag->block)] : NULL;
+	bool superseded = last && last->position && last->home == tag->block &&
+		last->position != *arg->this_block;
+	struct replay_window *w = info->window;
+	if (!w) {
+		struct ext4_block log = EXT4_BLOCK_ZERO();
+		info->error = jbd_block_get(fs, &log, *arg->this_block);
+		if (info->error) return;
+		int r = jbd_replay_image(fs, arg, log.data, tag->block, tag->checksum,
+			tag->is_escape, superseded);
+		int release = jbd_block_set(fs, &log);
+		info->error = r ? r : release;
+		return;
+	}
+
+	/* The journal inode can be fragmented. Map each tag and stop at
+	 * physical gaps, descriptor boundaries and the bounded workspace. */
+	ext4_fsblk_t block;
+	info->error = jbd_inode_bmap(fs, *arg->this_block, &block);
+	if (info->error) return;
+	if (!block || block >= fs->bdev->lg_bcnt) {
+		info->error = EUCLEAN;
+		return;
+	}
+	if (w->count && (w->count == JBD_REPLAY_BLOCKS || block != w->first + w->count)) {
+		info->error = jbd_replay_run(fs, arg);
+		if (info->error) return;
+	}
+	if (!w->count) w->first = block;
+	w->tags[w->count].home = tag->block;
+	w->tags[w->count].checksum = tag->checksum;
+	w->tags[w->count].escape = tag->is_escape;
+	w->tags[w->count].superseded = superseded;
+	w->count++;
 }
 
 /**@brief  Add block address to revoke tree, along with
@@ -1261,30 +1331,6 @@ static int jbd_build_revoke_tree(struct jbd_fs *jbd_fs,
 	return info->error;
 }
 
-static int jbd_debug_descriptor_block(struct jbd_fs *jbd_fs,
-				       struct jbd_bhdr *header,
-				       uint32_t *iblock)
-{
-	return jbd_iterate_block_table(jbd_fs,
-				header + 1,
-				jbd_get32(&jbd_fs->sb, blocksize) -
-					sizeof(struct jbd_bhdr),
-				jbd_display_block_tags,
-				iblock);
-}
-
-static int jbd_replay_descriptor_block(struct jbd_fs *jbd_fs,
-					struct jbd_bhdr *header,
-					struct replay_arg *arg)
-{
-	return jbd_iterate_block_table(jbd_fs,
-				header + 1,
-				jbd_get32(&jbd_fs->sb, blocksize) -
-					sizeof(struct jbd_bhdr),
-				jbd_replay_block_tags,
-				arg);
-}
-
 /**@brief  The core routine of journal replay.
  * @param  jbd_fs jbd filesystem
  * @param  info  journal replay info
@@ -1327,11 +1373,13 @@ static int jbd_iterate_log(struct jbd_fs *jbd_fs,
 				if (action != ACTION_SCAN) { r = EIO; break; }
 				suspect_metadata = true;
 			}
-			if (action == ACTION_RECOVER) {
-				struct replay_arg arg = { info, &position, id };
-				r = jbd_replay_descriptor_block(jbd_fs, header, &arg);
-			} else
-				r = jbd_debug_descriptor_block(jbd_fs, header, &position);
+			struct replay_arg arg = {action == ACTION_SCAN ? NULL : info, &position, id};
+			r = jbd_iterate_block_table(jbd_fs, header + 1,
+				jbd_get32(sb, blocksize) - sizeof(*header),
+				action == ACTION_RECOVER ? jbd_replay_block_tags : jbd_index_block_tag,
+				&arg);
+			if (action == ACTION_RECOVER && !r && !info->error)
+				r = jbd_replay_run(jbd_fs, &arg);
 			break;
 		case JBD_REVOKE_BLOCK:
 			/* Check lengths before accessing entries, including in SCAN. */
@@ -1425,10 +1473,21 @@ int jbd_recover(struct jbd_fs *jbd_fs)
 		return ENOTSUP;
 	RB_INIT(&info.revoke_root);
 	r = jbd_iterate_log(jbd_fs, &info, ACTION_SCAN);
-	if (r == EOK)
+	if (r == EOK) {
+		if (info.trans_cnt > 1)
+			info.latest = ext4_calloc(JBD_REPLAY_SLOTS, sizeof(*info.latest));
 		r = jbd_iterate_log(jbd_fs, &info, ACTION_REVOKE);
-	if (r == EOK)
+	}
+	if (r == EOK) {
+		unsigned size = jbd_get32(&jbd_fs->sb, blocksize);
+		if (info.trans_cnt && size <= 4096) {
+			info.window = ext4_malloc(sizeof(*info.window) + JBD_REPLAY_BLOCKS * size);
+			if (info.window) info.window->count = 0;
+		}
 		r = jbd_iterate_log(jbd_fs, &info, ACTION_RECOVER);
+	}
+	if (info.window) ext4_free(info.window);
+	if (info.latest) ext4_free(info.latest);
 	if (r == EOK && fs->super_replay_required && !info.super_replayed)
 		r = EUCLEAN;
 	/* Never discard recovery information before all home writes persist. */

@@ -1522,10 +1522,14 @@ static void current_service_locks(void)
     reset_two_queues();
     active=&cpus[0];
     scheduler.initialized=KERNEL_SCHEDULER_INITIALIZED;
+    unsigned before_enqueue=accounting_cpu1_locks;
     {
         KERNEL_RAW_SCOPE(domain,&kernel_wait_domain);
-        setup_task(0,1,0);
+        tasks[0]=(struct kernel_task){.accounted=1,.cpu_mask=1,.state=KERNEL_THREAD_STATE_READY};
         tasks[0].arch.user_mode=1;
+        assert(!kernel_sched_policy_set(&tasks[0].scheduling,KERNEL_SCHED_OTHER,0,0));
+        ready_enqueue_locked(&tasks[0],0);
+        assert(tasks[0].ready_cpu==active && accounting_cpu1_locks==before_enqueue);
         assert(scheduler_select_next_locked(active,active->idle,1)==&tasks[0]);
         kernel_wait_switch_finish_locked(&idles[0]);
         active->switch_previous=0;

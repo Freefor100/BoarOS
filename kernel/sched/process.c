@@ -3059,6 +3059,46 @@ static void process_begin_exit(struct kernel_task *current,
     KERNEL_RAW_SCOPE(files, &current->files_access);
 }
 
+static struct kernel_task *select_exit_successor(struct kernel_cpu *cpu,
+    struct kernel_task *current, uint64_t *deadline)
+{
+    KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+    struct kernel_task *cleanup = scheduler.cleanup_task;
+    int local_cleanup = cleanup && kernel_wait_queue_registrations(&scheduler.cleanup_queue);
+#if BOAROS_MAX_CPUS > 1
+    local_cleanup = local_cleanup && cleanup->cpu_mask == (1U << cpu->logical_id);
+#endif
+#if BOAROS_USER_SMP
+    /* The exit list belongs to the lifetime domain. A local ordinary
+     * successor needs only this CPU's runqueue. Publish the exit once,
+     * even if remote work requires a second selection under all locks. */
+    int published = 0;
+    if (cleanup && !local_cleanup && !current->sched_deadline && scheduler_local_task(current,cpu)) {
+        KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
+        scheduler_change_load_state(current, KERNEL_THREAD_STATE_EXITED);
+        exited_append_locked(current);
+        published = 1;
+        (void)kernel_cpu_consume_schedule(cpu);
+        struct kernel_task *local = NULL;
+        if (scheduler_select_queued_after_park_locked(cpu, &local, deadline)) return local;
+    }
+#endif
+    KERNEL_RUN_SET(runs);
+#if BOAROS_USER_SMP
+    if (!published)
+#endif
+    {
+        scheduler_change_load_state(current, KERNEL_THREAD_STATE_EXITED);
+        exited_append_locked(current);
+    }
+    scheduler_account_runtime_locked();
+    if (local_cleanup) wake_local_cleanup_locked();
+    (void)kernel_cpu_consume_schedule(cpu);
+    struct kernel_task *next = scheduler_select_next_locked(cpu, current, cleanup != NULL);
+    *deadline = scheduler_deadline_locked(cpu);
+    return next;
+}
+
 static void kernel_thread_finish(
     const struct kernel_thread_completion *completion)
 {
@@ -3130,25 +3170,8 @@ static void kernel_thread_finish(
     (void)cleanup_status;
     struct kernel_cpu *cpu = kernel_cpu_current();
     uint64_t next_deadline;
-    {
-        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        KERNEL_RUN_SET(runs);
-        scheduler_change_load_state(current, KERNEL_THREAD_STATE_EXITED);
-        exited_append_locked(current);
-        scheduler_account_runtime_locked();
-        struct kernel_task *cleanup = scheduler.cleanup_task;
-        if (cleanup && kernel_wait_queue_registrations(&scheduler.cleanup_queue)
-#if BOAROS_MAX_CPUS > 1
-            && cleanup->cpu_mask == (1U << cpu->logical_id)
-#endif
-        ) wake_local_cleanup_locked();
-        /* Include the local reaper in this decision. The exiting task's
-         * stack remains owned until switch_finish runs on the new stack. */
-        (void)kernel_cpu_consume_schedule(cpu);
-        next = scheduler_select_next_locked(cpu, current, scheduler.cleanup_task != 0);
-        if (!next) __builtin_trap();
-        next_deadline = scheduler_deadline_locked(cpu);
-    }
+    next = select_exit_successor(cpu, current, &next_deadline);
+    if (!next) __builtin_trap();
     if (last_mm_user && next->mm.state != KERNEL_MM_LIVE) {
         /* A kernel successor need not borrow the dying user root. The
          * reaper would switch away from it before releasing that root. */

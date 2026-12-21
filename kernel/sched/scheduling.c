@@ -1315,6 +1315,30 @@ static void ready_enqueue_at_locked(struct kernel_task *task, int flags
 }
 void ready_enqueue_locked(struct kernel_task *task,int flags)
 {
+#if BOAROS_USER_SMP
+    /* A new fair task has no source queue. A sole destination, or an
+     * eligible idle CPU with an empty queue, needs no global load scan.
+     * Unlocked current slots are hints only. Recheck under the target lock. */
+    if (!flags && !task->fair_queue && task->arch.user_mode && !task->user_service &&
+        !task->reservation_cpu && !task->sched_deadline && !task->scheduling.priority) {
+        unsigned mask=effective_cpu_mask(task);
+        int pinned=!(mask & (mask-1U));
+        struct kernel_cpu *target=NULL;
+        for (struct kernel_cpu *c=scheduler.cpus;c;c=c->scheduler_next) {
+            if (!(mask & (1U<<c->logical_id))) continue;
+            if (pinned) { target=c;break; }
+            if (__atomic_load_n(&c->current,__ATOMIC_ACQUIRE)==c->idle &&
+                (!target || placement_tie(task,c,target))) target=c;
+        }
+        if (target && !kernel_raw_lock_owned(kernel_run_lock(target))) {
+            KERNEL_RAW_SCOPE(run,kernel_run_lock(target));
+            if (pinned || (!ready_load(target) && !user_reserved_out_locked(target,task))) {
+                ready_enqueue_at_locked(task,flags,target);
+                return;
+            }
+        }
+    }
+#endif
     KERNEL_RUN_SET(runs);
     ready_enqueue_at_locked(task,flags
 #if BOAROS_MAX_CPUS > 1
