@@ -169,6 +169,23 @@ tcp_path4_current(const struct tcp_pcb *pcb)
          ip4_addr_eq(&path->destination, ip_2_ip4(&pcb->remote_ip));
 }
 
+#if BOAROS_USER_SMP && TCP_CALCULATE_EFF_SEND_MSS
+u16_t
+boaros_lwip_tcp_handshake_mss(struct tcp_pcb *pcb)
+{
+  /* A physical path is cached only when the destination has no MTU
+   * exception. Its snapshot already carries the interface MTU. */
+  if (!pcb->netif_idx && pcb->boaros_path4.mtu && tcp_path4_current(pcb)) {
+    u16_t mtu = pcb->boaros_path4.mtu;
+    u16_t limit = mtu > IP_HLEN + TCP_HLEN ? (u16_t)(mtu - IP_HLEN - TCP_HLEN) : 0;
+    return LWIP_MIN(pcb->mss, limit);
+  }
+  BOAROS_LWIP_IP_SCOPE(ip);
+  return tcp_eff_send_mss_netif(pcb->mss,
+      boaros_netns_ip_route(pcb->boaros_netns, &pcb->local_ip, &pcb->remote_ip), &pcb->remote_ip);
+}
+#endif
+
 static struct netif *
 tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
 {
@@ -195,6 +212,9 @@ tcp_output_route(struct tcp_pcb *pcb, int choose_source, u16_t *ipv4_mtu)
   if (!ip_get_option(pcb, SOF_DONTROUTE) && (
 #ifdef BOAROS_LWIP_TCP_CONTEXT
        pcb->boaros_owner ||
+#if BOAROS_USER_SMP
+       ((pcb->state == SYN_SENT || pcb->state == SYN_RCVD) && netif->boaros_link_submit) ||
+#endif
 #endif
        !boaros_lwip_parallel_enabled()) &&
       IP_IS_V4(&pcb->local_ip) && IP_IS_V4(&pcb->remote_ip)) {
@@ -2167,7 +2187,11 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
     pcb->rtime = 0;
   }
 
-  if (pcb->rttest == 0) {
+  if (TCPH_FLAGS(seg->tcphdr) & TCP_SYN) {
+    /* The slow timer can still be at tick zero, and a SYN may move
+     * between clock domains before its ACK arrives. */
+    pcb->rttest = pcb->nrtx ? 0 : sys_now() + 1U;
+  } else if (pcb->rttest == 0) {
     pcb->rttest = tcp_ticks;
     pcb->rtseq = lwip_ntohl(seg->tcphdr->seqno);
 
@@ -2241,7 +2265,7 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
   path_mtu = &pcb->boaros_pmtu;
 #endif
   const struct boaros_ipv4_path *path = &pcb->boaros_path4;
-  if (seg->len && path->interface == netif && path->generation && path->mtu &&
+  if (path->interface == netif && path->generation && path->mtu &&
       seg->p->tot_len <= path->mtu - IP_HLEN &&
       path->generation == boaros_lwip_ipv4_path_generation()) {
     /* The owner serializes the PCB and the descriptors retain the pbuf

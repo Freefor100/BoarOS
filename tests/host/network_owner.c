@@ -2245,6 +2245,17 @@ static void tcp_resolved_output_contract(int serial)
             }
             parallel_dma_count = 0;
         }
+        /* A FIN keeps a retransmission reference even when the device
+         * can submit it using the same route as the preceding data. */
+        struct tcp_pcb probe=*pcb;
+        probe.mss=UINT16_MAX;
+        unsigned before=model_ip_acquisitions;
+        CHECK(boaros_lwip_tcp_handshake_mss(&probe)==netif->mtu-IP_HLEN-TCP_HLEN);
+        CHECK(tcp_shutdown(pcb,0,1)==ERR_OK && parallel_dma_count==1 && pcb->unacked);
+        CHECK(before==model_ip_acquisitions && parallel_dma[0]->ref==2);
+        struct tcp_hdr fin;
+        CHECK(pbuf_copy_partial(parallel_dma[0],&fin,TCP_HLEN,SIZEOF_ETH_HDR+IP_HLEN)==TCP_HLEN);
+        CHECK((TCPH_FLAGS(&fin)&(TCP_FIN|TCP_ACK))==(TCP_FIN|TCP_ACK));
     }
     tcp_abandon(pcb, 0);
     socket->tcp = NULL;
@@ -2514,11 +2525,34 @@ static void tcp_shard_caller(void)
     struct socket_tcp_owner *owner=tcp_lookup_test_start();
     unsigned requests=model_service_requests;
     kernel_cpu_current()->logical_id=1;
+    unsigned controls=acquired;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&client));
     CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_NODELAY,1));
+    CHECK(controls==acquired && client->nodelay);
     CHECK(!kernel_socket_connect(client,&address,1));
+    CHECK(tcp_nagle_disabled(client->tcp));
+    /* Both handshake directions completed before the first slow tick. */
+    CHECK(client->tcp->rto==1000/TCP_SLOW_INTERVAL && !client->tcp->rttest);
+    CHECK(listener->pending_head->child->tcp->rto==client->tcp->rto);
+    struct tcp_pcb_listen *list=(struct tcp_pcb_listen *)listener->tcp;
+    CHECK(listener->pending_live==1 && list->accepts_pending==1 && !list->boaros_handed_off);
+    /* Stop between handoff and accept. The child has left the default
+     * protocol, but its backlog slot is still occupied. */
+    struct kernel_socket_protocol_scope handoff;
+    CHECK(tcp_control_local(&handoff,1));
+    CHECK(tcp_promote(listener->pending_head->child,&handoff));
+    kernel_socket_protocol_leave(&handoff);
+    CHECK(listener->pending_live==1 && !list->accepts_pending && list->boaros_handed_off==1);
+    controls=acquired;
     CHECK(!kernel_socket_accept(listener,&server,NULL));
-    CHECK(tcp_socket_cpu(client)==1 && tcp_socket_cpu(server)==1);
+    CHECK(!listener->pending_live && !list->accepts_pending && !list->boaros_handed_off);
+    CHECK(controls==acquired && tcp_socket_cpu(client)==1 && tcp_socket_cpu(server)==1);
+    CHECK(tcp_control_local(&handoff,1));
+    FOR_EACH_INET(item) {
+        if (item==server) CHECK(!inet_unregister(server,true));
+    }
+    kernel_socket_protocol_leave(&handoff);
+    CHECK(!inet_walkers);
     struct tcp_pcb probe={0};
     uint16_t port=client->tcp->local_port;
     CHECK(tcp_route_conflict(&probe,NULL,port,NULL,0));
@@ -2535,8 +2569,10 @@ static void tcp_shard_caller(void)
     while (owner->count) tcp_lookup_test_drain(owner);
     CHECK(client->tcp->state==FIN_WAIT_2 && server->tcp->state==CLOSE_WAIT);
     kernel_socket_protocol_leave(&scope);
+    controls=acquired;
     kernel_socket_destroy(server);
     kernel_socket_destroy(client);
+    CHECK(controls==acquired);
     CHECK(tcp_owner_lock(&scope,owner,0));
     while (owner->count) tcp_lookup_test_drain(owner);
     CHECK(!tcp_active_pcbs && tcp_tw_pcbs && tcp_tw_pcbs->state==TIME_WAIT);
@@ -2547,6 +2583,26 @@ static void tcp_shard_caller(void)
     kernel_socket_protocol_leave(&scope);
     CHECK(model_service_requests==requests && !protocol_current_owner() && !current_tcp_owner());
     kernel_cpu_current()->logical_id=0;
+
+    /* Reset a handed-off child before userspace can take its descriptor.
+     * Reaping the dead queue entry nests its shard in the listener scope. */
+    client=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&client));
+    CHECK(!kernel_socket_connect(client,&address,1));
+    kernel_socket_protocol_enter(&scope);
+    struct kernel_socket *child=listener->pending_head->child;
+    CHECK(tcp_promote(child,&scope) && list->boaros_handed_off==1);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    tcp_abandon(child->tcp,0);
+    CHECK(!listener->pending_live && !list->boaros_handed_off);
+    tcp_abandon(client->tcp,0);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_protocol_enter(&scope);
+    purge_dead_pending(listener);
+    CHECK(!listener->pending_head && !listener->pending_tail && scope.ip_guard.lock);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(client);
     kernel_socket_destroy(listener);
     CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
     tcp_owner_count=0;
@@ -2636,7 +2692,9 @@ static void tcp_timewait_order(void)
     CHECK(ctx->timewait_oldest==b && ctx->timewait==a);
     /* The oldest tuple can still be borrowed by the current input. */
     ctx->input=b;
-    CHECK(boaros_lwip_tcp_reclaim_timewait());
+    struct tcp_pcb *storage=boaros_lwip_tcp_take_timewait();
+    CHECK(storage==c && !storage->next && !storage->boaros_tw_newer);
+    memp_free(MEMP_TCP_PCB,storage);
     CHECK(a->next==b && b->boaros_tw_newer==a);
     ctx->input=NULL;
     for (unsigned i=0;i<2U*TCP_MSL/TCP_SLOW_INTERVAL;i++) tcp_slowtmr();
@@ -2934,6 +2992,24 @@ static void tcp_owner_placement(void)
         boaros_lwip_tcp_context_init(&owner->context);
     }
     tcp_owner_count=OWNERS;
+    /* One device completion can unblock orphaned FINs on every shard. */
+    struct kernel_wait_node nodes[OWNERS]={0};
+    unsigned wakes[OWNERS]={0};
+    for (unsigned cpu=1;cpu<=OWNERS;cpu++) {
+        struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        kernel_wait_node_init_callback(&nodes[cpu-1],tcp_inline_ack_ready,&wakes[cpu-1]);
+        kernel_wait_queue_add(&owner->work,&nodes[cpu-1]);
+        owner->waiting=1;
+        orphan_nic_wait|=1U<<cpu;
+    }
+    kernel_socket_network_capacity();
+    kernel_socket_network_capacity();
+    CHECK(orphan_nic_ready==orphan_nic_wait);
+    for (unsigned cpu=1;cpu<=OWNERS;cpu++) {
+        CHECK(wakes[cpu-1]==1 && !tcp_owner_at(cpu)->waiting);
+        CHECK(!kernel_wait_node_remove_sync(&nodes[cpu-1]));
+    }
+    orphan_nic_ready=orphan_nic_wait=0;
 
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
@@ -2952,7 +3028,8 @@ static void tcp_owner_placement(void)
         unsigned cpu=tcp_socket_cpu(client[i]);
         struct tcp_pcb reverse=*server[i]->tcp;
         reverse.boaros_loopback=0;
-        CHECK(tcp_pick_owner(&reverse,OWNERS,tcp_pcb_hash(&reverse))==cpu);
+        unsigned peers;
+        CHECK(tcp_pick_owner(&reverse,OWNERS,tcp_pcb_hash(&reverse),&peers)==cpu && !peers);
         CHECK(tcp_promote(server[i],&scope));
         CHECK(cpu && cpu==tcp_socket_cpu(server[i]) && !(used & (1U<<cpu)));
         used |= 1U<<cpu;
@@ -3902,7 +3979,8 @@ static void timewait_owner(unsigned mode)
         }
         CHECK(tcp_tw_pcbs == borrowed && !memp_malloc(MEMP_TCP_PCB));
         struct tcp_pcb *next = tcp_new();
-        CHECK(next && !tcp_tw_pcbs && MEMP_STATS_GET(used, MEMP_TCP_PCB) == limit);
+        CHECK(next==borrowed && next->state==CLOSED && !next->callback_arg);
+        CHECK(!tcp_tw_pcbs && MEMP_STATS_GET(used, MEMP_TCP_PCB) == limit);
         CHECK(!tcp_new() && tcp_active_pcbs == last_ack && last_ack->next == closing);
         CHECK(client->tcp == NULL && client->peer_closed && heap_live == owned_before);
         tcp_abandon(last_ack, 0);

@@ -342,7 +342,7 @@ boaros_lwip_tcp_context_move_active(struct boaros_lwip_tcp_context *from,
     struct boaros_lwip_tcp_context *to, struct tcp_pcb *pcb)
 {
   if (from == to || from->input || to->input ||
-      (pcb->state != ESTABLISHED && pcb->state != CLOSE_WAIT)) return 0;
+      (pcb->state != ESTABLISHED && pcb->state != CLOSE_WAIT && pcb->state != SYN_SENT)) return 0;
 #if TCP_LISTEN_BACKLOG
   if (pcb->flags & TF_BACKLOGPEND) return 0;
 #endif
@@ -367,7 +367,7 @@ boaros_lwip_tcp_context_move_active(struct boaros_lwip_tcp_context *from,
   pcb->boaros_last_recv += to->ticks - from->ticks;
   pcb->boaros_last_ack += to->ticks - from->ticks;
 #endif
-  if (pcb->rttest) {
+  if (pcb->rttest && pcb->state != SYN_SENT) {
     pcb->rttest += to->ticks - from->ticks;
     if (!pcb->rttest) pcb->rttest = 1;
   }
@@ -547,9 +547,10 @@ tcp_trim_receive_charge(struct tcp_pcb *pcb, u32_t keep)
 }
 #endif
 
-/** Free a tcp pcb */
-void
-tcp_free(struct tcp_pcb *pcb)
+/* Drop every reference belonging to the old connection before returning
+ * the storage to its pool or reusing the still-charged slot. */
+static void
+tcp_retire(struct tcp_pcb *pcb)
 {
   LWIP_ASSERT("tcp_free: LISTEN", pcb->state != LISTEN);
   LWIP_ASSERT("tcp_free: pending cork deadline", !pcb->boaros_cork_pending);
@@ -571,6 +572,12 @@ tcp_free(struct tcp_pcb *pcb)
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
   tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
 #endif
+}
+
+void
+tcp_free(struct tcp_pcb *pcb)
+{
+  tcp_retire(pcb);
   memp_free(MEMP_TCP_PCB, pcb);
 }
 
@@ -1316,6 +1323,9 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
 #endif /* LWIP_CALLBACK_API */
 #if TCP_LISTEN_BACKLOG
   lpcb->accepts_pending = 0;
+#if BOAROS_USER_SMP
+  lpcb->boaros_handed_off = 0;
+#endif
   tcp_backlog_set(lpcb, backlog);
 #endif /* TCP_LISTEN_BACKLOG */
   TCP_REG(&tcp_listen_pcbs.pcbs, (struct tcp_pcb *)lpcb);
@@ -2392,12 +2402,8 @@ tcp_kill_state(enum tcp_state state)
 
 #endif /* !BOAROS_LWIP_TCP_PCB_LIMIT */
 
-/**
- * Kills the oldest connection that is in TIME_WAIT state.
- * Called from tcp_alloc() if no more connections are available.
- */
-static int
-tcp_kill_timewait(void)
+static struct tcp_pcb *
+tcp_oldest_timewait(void)
 {
 #if defined(BOAROS_LWIP_TCP_CONTEXT) && defined(BOAROS_LWIP_TCP_PCB_LIMIT)
   struct tcp_pcb *inactive = boaros_lwip_tcp_context_current()->timewait_oldest;
@@ -2405,19 +2411,11 @@ tcp_kill_timewait(void)
     inactive = inactive->boaros_tw_newer;
   }
 #else
-  struct tcp_pcb *pcb, *inactive;
-  u32_t inactivity;
-
-  inactivity = 0;
-  inactive = NULL;
-  /* Go through the list of TIME_WAIT pcbs and get the oldest pcb. */
-  for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
+  struct tcp_pcb *inactive = NULL;
+  u32_t inactivity = 0;
+  for (struct tcp_pcb *pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
-    /* Only an orphaned tuple may donate a slot, and input can still hold
-     * a borrow on a PCB that has just entered TIME_WAIT. */
-    if (pcb == tcp_input_pcb || pcb->callback_arg || pcb->errf) {
-      continue;
-    }
+    if (pcb == tcp_input_pcb || pcb->callback_arg || pcb->errf) continue;
 #endif
     if ((u32_t)(tcp_ticks - pcb->tmr) >= inactivity) {
       inactivity = tcp_ticks - pcb->tmr;
@@ -2425,20 +2423,24 @@ tcp_kill_timewait(void)
     }
   }
 #endif
-  if (inactive != NULL) {
-    LWIP_DEBUGF(TCP_DEBUG, ("tcp_kill_timewait: killing oldest TIME-WAIT PCB %p (%"S32_F")\n",
-                            (void *)inactive, inactivity));
-    tcp_abort(inactive);
-    return 1;
-  }
-  return 0;
+  return inactive;
 }
 
-#if BOAROS_USER_SMP
-int
-boaros_lwip_tcp_reclaim_timewait(void)
+#ifdef BOAROS_LWIP_TCP_PCB_LIMIT
+/* Lending the retired storage directly keeps another shard from taking
+ * the just-freed slot between reclamation and SYN admission. */
+struct tcp_pcb *
+boaros_lwip_tcp_take_timewait(void)
 {
-  return tcp_kill_timewait();
+  struct tcp_pcb *inactive = tcp_oldest_timewait();
+  if (inactive) {
+#ifdef LWIP_HOOK_TCP_TIMEWAIT_FREE
+    LWIP_HOOK_TCP_TIMEWAIT_FREE(inactive);
+#endif
+    tcp_pcb_remove(&tcp_tw_pcbs, inactive);
+    tcp_retire(inactive);
+  }
+  return inactive;
 }
 #endif
 
@@ -2482,15 +2484,12 @@ tcp_alloc(u8_t prio)
 
   pcb = (struct tcp_pcb *)memp_malloc(MEMP_TCP_PCB);
 #ifdef BOAROS_LWIP_TCP_PCB_LIMIT
-  if (pcb == NULL && (tcp_kill_timewait()
+  if (pcb == NULL) {
+    pcb = boaros_lwip_tcp_take_timewait();
 #if BOAROS_USER_SMP
-      || boaros_lwip_tcp_reclaim_remote_timewait()
+    if (!pcb) pcb = boaros_lwip_tcp_take_remote_timewait();
 #endif
-      )) {
-    pcb = (struct tcp_pcb *)memp_malloc(MEMP_TCP_PCB);
-    if (pcb) {
-      MEMP_STATS_DEC(err, MEMP_TCP_PCB);
-    }
+    if (pcb) MEMP_STATS_DEC(err, MEMP_TCP_PCB);
   }
 #else
   if (pcb == NULL) {
@@ -2499,15 +2498,10 @@ tcp_alloc(u8_t prio)
 
     /* Try killing oldest connection in TIME-WAIT. */
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_alloc: killing off oldest TIME-WAIT connection\n"));
-    tcp_kill_timewait();
+    struct tcp_pcb *inactive = tcp_oldest_timewait();
+    if (inactive != NULL) tcp_abort(inactive);
     /* Try to allocate a tcp_pcb again. */
     pcb = (struct tcp_pcb *)memp_malloc(MEMP_TCP_PCB);
-#if BOAROS_USER_SMP
-    if (pcb == NULL && boaros_lwip_tcp_reclaim_remote_timewait()) {
-      MEMP_STATS_DEC(err, MEMP_TCP_PCB);
-      pcb = (struct tcp_pcb *)memp_malloc(MEMP_TCP_PCB);
-    }
-#endif
     if (pcb == NULL) {
       /* Try killing oldest connection in LAST-ACK (these wouldn't go to TIME-WAIT). */
       LWIP_DEBUGF(TCP_DEBUG, ("tcp_alloc: killing off oldest LAST-ACK connection\n"));
