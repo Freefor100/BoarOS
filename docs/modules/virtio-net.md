@@ -40,7 +40,9 @@ flowchart TD
     ZeroCopy["零拷贝借用（RX_LOAN）<br/>包装为 pbuf_custom 交协议栈<br/>末引用释放触发 rx_free() 归还槽位"]
     UdpBorrow{"本地未分片 IPv4 UDP<br/>且无原始套接字监听？"}
     LazyCopy["临时借用包装<br/>仅当套接字接纳时才拷贝至 PBUF_POOL"]
-    PoolCopy["拷贝至 PBUF_POOL<br/>立即归还 DMA 槽位"]
+    Pool{"固定报文池有空位？"}
+    PoolCopy["复制报文并立即归还网卡缓冲区"]
+    Burst{"符合条件的 TCP 帧<br/>成功借到临时存储？"}
 
     IRQ --> Batch --> Budget
     Budget -- "超出预算" --> Drop
@@ -48,10 +50,15 @@ flowchart TD
     Lend -- "是" --> ZeroCopy
     Lend -- "否（已达 128 上限）" --> UdpBorrow
     UdpBorrow -- "是" --> LazyCopy
-    UdpBorrow -- "否" --> PoolCopy
+    UdpBorrow -- "否" --> Pool
+    Pool -- "有" --> PoolCopy
+    Pool -- "无" --> Burst
+    Burst -- "是" --> PoolCopy
+    Burst -- "否" --> Drop
 ```
 
 - **接收缓冲区借用上限**。256 个接收缓冲区中最多同时借出 128 个。`rx_free()` 将缓冲区归还空闲队列。空闲队列原本为空且存在可补充的接收描述符时，归还动作唤醒工作线程。
+- **多条连接同时突发接收**。当多个对端同时发送大响应时，应用线程可能还来不及读取，网卡可借的缓冲区和固定报文池就都已用满。对于网络层首部直接指明传输控制协议（Transmission Control Protocol，TCP）、且长度不超过单个池缓冲区的帧，内核此时尝试从堆中申请一份临时存储。成功后复制报文，立即将网卡缓冲区归还驱动。只有最后一个引用释放时，才归还临时存储及其额度。全系统最多同时借用 2,048 份，按需分配。额度耗尽或分配失败时，驱动计入丢包并归还网卡缓冲区。
 - **UDP 接收预算**。网卡接收 IPv4 UDP 和可能携带 UDP 的 IPv6 帧时，内核合计协议堆、报文缓冲池（`PBUF_POOL`）和网卡借出缓冲区的占用。接纳一帧后，缓冲池须至少剩余 16 个槽，合计预算须至少剩余 68 KiB。回环数据报可以直接占用协议堆。此时套接字层单独检查堆内余量，防止空闲的网卡接收槽掩盖堆空间不足。
 - **本地 UDP 延迟拷贝**。接收缓冲区借满后，目的地址为本机、无分片且没有原始套接字观察者的 IPv4 UDP 帧，仍可用临时视图交给协议栈。目标套接字接纳报文时，`boaros_lwip_udp_copy_borrowed()` 只复制正文，1,472 字节可放入一个 `PBUF_POOL` 缓冲。入队所需的地址和控制消息元数据取自原始首部。
 

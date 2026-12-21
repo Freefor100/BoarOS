@@ -2519,6 +2519,13 @@ static void tcp_shard_caller(void)
     CHECK(!kernel_socket_connect(client,&address,1));
     CHECK(!kernel_socket_accept(listener,&server,NULL));
     CHECK(tcp_socket_cpu(client)==1 && tcp_socket_cpu(server)==1);
+    struct tcp_pcb probe={0};
+    uint16_t port=client->tcp->local_port;
+    CHECK(tcp_route_conflict(&probe,NULL,port,NULL,0));
+    CHECK(!tcp_route_conflict(&probe,NULL,(uint16_t)(port^TCP_PORT_BUCKETS),NULL,0));
+    probe.boaros_netns=client->tcp->boaros_netns+1;
+    CHECK(!tcp_route_conflict(&probe,NULL,port,NULL,0));
+    probe.boaros_netns=client->tcp->boaros_netns;
     CHECK(!kernel_socket_shutdown(client,1));
     CHECK(!owner->ready.head);
     CHECK(model_service_requests==requests);
@@ -2533,8 +2540,10 @@ static void tcp_shard_caller(void)
     CHECK(tcp_owner_lock(&scope,owner,0));
     while (owner->count) tcp_lookup_test_drain(owner);
     CHECK(!tcp_active_pcbs && tcp_tw_pcbs && tcp_tw_pcbs->state==TIME_WAIT);
+    CHECK(tcp_route_conflict(&probe,NULL,port,NULL,0));
     for (unsigned i=0;i<=2U*TCP_MSL/TCP_SLOW_INTERVAL+1;i++) tcp_slowtmr();
     CHECK(!tcp_tw_pcbs);
+    CHECK(!tcp_route_conflict(&probe,NULL,port,NULL,0));
     kernel_socket_protocol_leave(&scope);
     CHECK(model_service_requests==requests && !protocol_current_owner() && !current_tcp_owner());
     kernel_cpu_current()->logical_id=0;
@@ -2542,6 +2551,100 @@ static void tcp_shard_caller(void)
     CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
     tcp_owner_count=0;
     puts("PASS TCP control: create, connect, accept, half-close and release on a secondary CPU");
+}
+
+static void tcp_reconnect_syn(struct tcp_pcb *old, uint32_t seq, int corrupt)
+{
+    struct netif *loop=loopback_netif();
+    struct pbuf *p=tcp_lookup_test_packet(old,loop);
+    /* Inject a wire packet with checksum validation, even on the test
+     * loopback interface whose locally generated packets omit it. */
+    uint16_t checks=loop->chksum_flags;
+    loop->chksum_flags=NETIF_CHECKSUM_ENABLE_ALL;
+    struct tcp_hdr *h=p->payload;
+    TCPH_HDRLEN_FLAGS_SET(h,5,TCP_SYN);
+    h->seqno=lwip_htonl(seq);
+    h->ackno=h->chksum=0;
+    h->chksum=ip_chksum_pseudo(p,IP_PROTO_TCP,p->tot_len,&old->remote_ip,&old->local_ip);
+    if (corrupt) h->chksum^=1;
+    struct ip_globals saved=ip_data;
+    ip_data.current_ip4_header=(void *)((unsigned char *)p->payload-IP_HLEN);
+    ip_data.current_ip_header_tot_len=IP_HLEN;
+    ip_data.current_netif=ip_data.current_input_netif=loop;
+    ip_addr_copy(ip_data.current_iphdr_src,old->remote_ip);
+    ip_addr_copy(ip_data.current_iphdr_dest,old->local_ip);
+    tcp_input(p,loop);
+    loop->chksum_flags=checks;
+    ip_data=saved;
+}
+
+static void tcp_timewait_reopen(void)
+{
+    struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
+    connected_pair(&listener,&client,&server);
+    struct socket_tcp_owner *owner=tcp_lookup_test_start();
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    CHECK(tcp_promote(server,&scope));
+    tcp_abandon(client->tcp,0);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    struct tcp_pcb *old=server->tcp;
+    TCP_RMV_ACTIVE(old);
+    tcp_set_state(old,TIME_WAIT);
+    boaros_lwip_tcp_pcb_timewait(old);
+    boaros_lwip_tcp_timewait_register(old);
+    uint32_t edge=old->rcv_nxt,iss=old->snd_nxt+65537U;
+    kernel_socket_protocol_leave(&scope);
+
+    kernel_socket_protocol_enter(&scope);
+    tcp_reconnect_syn(old,edge+1,1);
+    CHECK(server->tcp==old && owner->context.timewait==old);
+    tcp_reconnect_syn(old,edge-1,0);
+    CHECK(server->tcp==old && owner->context.timewait==old);
+    tcp_reconnect_syn(old,edge+1,0);
+    CHECK(!server->tcp && !owner->context.timewait);
+    CHECK(tcp_active_pcbs && tcp_active_pcbs->state==SYN_RCVD &&
+          tcp_active_pcbs->rcv_nxt==edge+2 && tcp_active_pcbs->lastack==iss);
+    tcp_abandon(tcp_active_pcbs,0);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(client);
+    kernel_socket_destroy(listener);
+    (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,0});
+    CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
+    tcp_owner_count=0;
+    puts("PASS TCP reconnect: invalid and stale SYN retain TIME_WAIT, a newer SYN restarts the handshake");
+}
+
+static void tcp_timewait_order(void)
+{
+    kernel_socket_network_initialize();
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct boaros_lwip_tcp_context *ctx=boaros_lwip_tcp_context_current();
+    CHECK(!ctx->timewait && !ctx->timewait_oldest);
+    struct tcp_pcb *a=tcp_new(),*b=tcp_new(),*c=tcp_new();
+    CHECK(a && b && c);
+    tcp_set_state(a,TIME_WAIT); tcp_set_state(b,TIME_WAIT); tcp_set_state(c,TIME_WAIT);
+    boaros_lwip_tcp_timewait_register(a);
+    boaros_lwip_tcp_timewait_register(b);
+    boaros_lwip_tcp_timewait_register(c);
+    CHECK(ctx->timewait_oldest==a && ctx->timewait==c);
+    tcp_slowtmr();
+    boaros_lwip_tcp_timewait_restart(a);
+    CHECK(ctx->timewait_oldest==b && ctx->timewait==a);
+    /* The oldest tuple can still be borrowed by the current input. */
+    ctx->input=b;
+    CHECK(boaros_lwip_tcp_reclaim_timewait());
+    CHECK(a->next==b && b->boaros_tw_newer==a);
+    ctx->input=NULL;
+    for (unsigned i=0;i<2U*TCP_MSL/TCP_SLOW_INTERVAL;i++) tcp_slowtmr();
+    CHECK(ctx->timewait==a && ctx->timewait_oldest==a && !a->next);
+    tcp_slowtmr();
+    CHECK(!ctx->timewait && !ctx->timewait_oldest);
+    kernel_socket_protocol_leave(&scope);
+    puts("PASS TCP TIME_WAIT: FIN restarts expiry, pressure skips borrowed tuple, both ends retire");
 }
 
 static void tcp_shard_local_send(void)
@@ -2793,7 +2896,7 @@ static void tcp_owner_lookup(void)
     TCP_RMV_ACTIVE(retired);
     tcp_set_state(retired,TIME_WAIT);
     boaros_lwip_tcp_pcb_timewait(retired);
-    TCP_REG(&tcp_tw_pcbs,retired);
+    boaros_lwip_tcp_timewait_register(retired);
     drops=STATS_GET(tcp.drop);
     tcp_lookup_test_drain(owner);
     CHECK(STATS_GET(tcp.drop)==drops);
@@ -2865,7 +2968,7 @@ static void tcp_owner_placement(void)
         TCP_RMV_ACTIVE(pcb);
         tcp_set_state(pcb,TIME_WAIT);
         boaros_lwip_tcp_pcb_timewait(pcb);
-        TCP_REG(&tcp_tw_pcbs,pcb);
+        boaros_lwip_tcp_timewait_register(pcb);
     }
     kernel_socket_protocol_leave(&scope);
     kernel_socket_protocol_enter(&scope);
@@ -3831,7 +3934,7 @@ static void raw_owner_control(void)
     for (unsigned with_arg = 0; with_arg < 2; ++with_arg) {
         struct tcp_pcb *pcb = tcp_new(); CHECK(pcb);
         tcp_arg(pcb, with_arg ? &marker : NULL); tcp_err(pcb, raw_error);
-        pcb->state = TIME_WAIT; TCP_REG(&tcp_tw_pcbs, pcb);
+        pcb->state = TIME_WAIT; boaros_lwip_tcp_timewait_register(pcb);
         tcp_abort(pcb);
     }
     kernel_socket_protocol_leave(&irq);
@@ -8437,6 +8540,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-shard-receive-before-wait")) tcp_shard_receive_before_wait();
     else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
     else if (!strcmp(argv[1], "tcp-shard-caller")) tcp_shard_caller();
+    else if (!strcmp(argv[1], "tcp-timewait-order")) tcp_timewait_order();
+    else if (!strcmp(argv[1], "tcp-timewait-reopen")) tcp_timewait_reopen();
     else if (!strcmp(argv[1], "tcp-owner-lookup")) tcp_owner_lookup();
     else if (!strcmp(argv[1], "tcp-owner-train")) tcp_receive_train_contract(1);
     else if (!strcmp(argv[1], "tcp-owner-placement")) tcp_owner_placement();

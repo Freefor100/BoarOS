@@ -453,12 +453,14 @@ struct tcp_pcb {
   u8_t boaros_nic_retry;
   struct tcp_pcb *boaros_cork_prev, *boaros_cork_next;
 #ifdef BOAROS_LWIP_TCP_CONTEXT
+  struct tcp_pcb *boaros_tw_newer;
   struct tcp_pcb *boaros_route_next;
   struct tcp_pcb *boaros_loopback_peer;
   unsigned char boaros_owner;
 #if BOAROS_USER_SMP
   u8_t boaros_route_bucket;
   struct tcp_pcb *boaros_input_next;
+  struct tcp_pcb *boaros_port_next, **boaros_port_previous;
 #endif
 #endif
   struct boaros_ipv4_path boaros_path4;

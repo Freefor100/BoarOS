@@ -140,6 +140,18 @@ unsigned boaros_lwip_parallel;
 static struct stats_mem pool_stats;
 static struct pbuf *received;
 static unsigned released, copied, allocation_fail;
+static unsigned burst_oom, burst_allocations;
+void *boaros_lwip_object_allocate(size_t size)
+{
+    if (burst_oom) return NULL;
+    burst_allocations++;
+    return malloc(size);
+}
+void boaros_lwip_object_release(void *allocation)
+{
+    burst_allocations--;
+    free(allocation);
+}
 static unsigned abandon_calls, drain_calls;
 static unsigned char lent[VIRTIO_NET_RX_BUFFERS];
 static err_t input_result;
@@ -349,6 +361,27 @@ static int receive_contract(void)
     if (!pbuf_free(received) || released!=5 || owner.device->loaned!=VIRTIO_NET_LOAN_LIMIT) return 1;
     if (!pbuf_free(owned) || pool_stats.used!=PBUF_POOL_SIZE-17) return 1;
     pool_stats.used=0;
+    /* Both the device and normal copy pool are exhausted. The copied
+     * TCP payload must outlive the immediately reusable DMA buffer. */
+    bytes[23]=6;
+    allocation_fail=1;
+    input_frame_owned(&owner,&frame,0);
+    if (released!=6 || !burst_allocations || tcp_rx_burst_used!=1 ||
+        !received || received->payload==bytes || memcmp(received->payload,bytes,sizeof(bytes))) return 1;
+    pbuf_ref(received);
+    if (pbuf_free(received) || !burst_allocations || tcp_rx_burst_used!=1) return 1;
+    if (!pbuf_free(received) || burst_allocations || tcp_rx_burst_used) return 1;
+    unsigned drops=device.statistics.drops;
+    burst_oom=1;
+    input_frame_owned(&owner,&frame,0);
+    if (released!=7 || tcp_rx_burst_used || device.statistics.drops!=drops+1) return 1;
+    burst_oom=0;
+    tcp_rx_burst_used=TCP_RX_BURST_LIMIT;
+    input_frame_owned(&owner,&frame,0);
+    if (released!=8 || burst_allocations || tcp_rx_burst_used!=TCP_RX_BURST_LIMIT ||
+        device.statistics.drops!=drops+2) return 1;
+    tcp_rx_burst_used=0;
+    allocation_fail=0;
     kernel_socket_protocol_leave(&scope);
     printf("PASS same RX input: loan copies=0 fallback copies=%u; final reference, OOM, reserve and input error balanced\n", copied);
     return 0;
