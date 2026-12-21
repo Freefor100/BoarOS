@@ -169,8 +169,7 @@ struct kernel_task *kernel_task_current(void)
 }
 #endif
 #if BOAROS_USER_SMP && !defined(FILE_IO_CASES)
-/* 这个MM模型只提供匿名/文件访问；真正需要迁移到CPU0的SysV业务另测。
- * 未进入的范围没有归还动作，意外请求迁移则直接失败。 */
+/* An MM operation in this fixture must finish on the calling CPU. */
 void mm_test_unavailable(void);
 int kernel_scheduler_user_service_active(void)
 {

@@ -12,6 +12,7 @@ struct kernel_mqueue_tree;
 struct kernel_ipc_namespace {
     struct kernel_namespace base;
     struct kernel_raw_lock lock;
+    struct kernel_raw_lock shm_lock;
     struct kernel_sem_table *sem;
     struct kernel_msg_table *msg;
     struct kernel_shm_table *shm;
@@ -33,7 +34,7 @@ enum kernel_shm_limit {
 int kernel_ipc_shm_limits_open(struct kernel_namespace *, struct kernel_shm_limits **);
 void kernel_ipc_shm_limits_put(struct kernel_shm_limits *);
 int kernel_ipc_shm_limit_read(const struct kernel_shm_limits *, enum kernel_shm_limit, uint64_t *);
-/* Live namespace admission and writes run in the CPU0 service domain. */
+/* Admission rechecks the live limits when the segment is published. */
 int kernel_ipc_shm_limit_set(struct kernel_shm_limits *, enum kernel_shm_limit, uint64_t);
 uint64_t kernel_ipc_shm_limit(const struct kernel_ipc_namespace *, enum kernel_shm_limit);
 

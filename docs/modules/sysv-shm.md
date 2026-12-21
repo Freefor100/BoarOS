@@ -11,7 +11,7 @@
 | `include/kernel/ipc.h` | 共享内存、信号量与消息队列共用的 `struct kernel_ipc64_perm`（48 字节）、IPC 常量及通用访问权限判断 |
 | `include/kernel/shm.h` | Linux 原生 64 位布局（`kernel_shmid64_ds` 112 字节、`kernel_shminfo64` 72 字节、`kernel_shm_info` 48 字节）、限额宏与内核段/附加结构定义 |
 | `mm/shm.c` | 各 IPC 命名空间的共享段表、命名键值（`key`）与私有段（`IPC_PRIVATE`）分配、代次编码、延迟销毁（`IPC_RMID`）与 `nattch` 计数 |
-| `kernel/syscall/shm.c` | 系统调用入口包装与参数解码，在 CPU0 服务域内分派至 `kernel_shm_get/ctl/at/dt` |
+| `kernel/syscall/shm.c` | 解析参数，在发起系统调用的处理器上访问所属命名空间的共享段表 |
 | `mm/vma.c`、`mm/mm.c` | `KERNEL_VMA_KIND_SYSV_SHM` / `KERNEL_VMA_KIND_HUGETLB_SHARED` 虚拟内存区域（Virtual Memory Area，VMA）管理、按需缺页、不合并约束、`fork` 继承与撤销钩子 |
 
 ---
@@ -54,7 +54,7 @@ flowchart LR
 
 - **创建与按需查找（`shmget`）**：
   - `key == IPC_PRIVATE`（0）直接创建全新的私有段。命名段先按键查索引，命中时依次检查 `IPC_CREAT | IPC_EXCL` 冲突、请求大小是否超过原段，以及读写执行权限。`size == 0` 可查询已有段。
-  - 命名键值不存在且未指定 `IPC_CREAT` 时返回 `ENOENT`。新建段长度低于 1 字节或超过当前 `shmmax` 时返回 `EINVAL`，超过段数或基础页面总额时返回 `ENOSPC`。段表、分块和后备对象在关中断的发布区外准备。发布前重新检查键值与额度，失败时归还尚未发布的对象。
+  - 命名键值不存在且未指定 `IPC_CREAT` 时返回 `ENOENT`。新建段长度低于 1 字节或超过当前 `shmmax` 时返回 `EINVAL`，超过段数或基础页面总额时返回 `ENOSPC`。段表、分块和后备对象在取得共享段表锁之前准备。发布前重新检查键值与额度，失败时归还尚未发布的对象。
 - **延迟销毁语义（`shmctl(IPC_RMID)`）**：
   - 仅允许段所有者（`uid`）、创建者（`cuid`）或具备 `CAP_SYS_ADMIN` 能力的进程删除。
   - 若此时 `nattch == 0` 且 `attachments == 0`，内核立即释放后备物理页、归还锁页配额、段数和 `shmall` 额度并递增 `seq` 复位槽位。
@@ -103,7 +103,11 @@ flowchart LR
 
 ### 并发、锁外拷贝与边界契约
 
-- **段表快照与锁外用户拷贝**：查询类 `shmctl` 与 `/proc/sysvipc/shm` 在 CPU0 局部中断保护下抓取有界结构快照后即刻退出保护，随后再向用户空间拷贝；拷贝期间原段被删除不影响本次快照，短拷贝返回 `-EFAULT`。
+每个进程间通信命名空间用一把锁保护段表、键值索引、权限和附加计数。父进程调用 `fork()` 时，内核在复制映射的过程中为继承的共享段增加引用，省去了预先遍历整个父地址空间来决定是否迁移的步骤。
+
+例如，一个线程调用 `shmat(shmid, NULL, 0)` 请求读写映射，另一个线程同时调用 `shmctl(shmid, IPC_RMID, NULL)` 删除同一段。若前者先通过权限检查，内核先临时持有段槽，再释放段表锁、准备映射。删除操作可以立即撤下键值，槽位和后备页则由尚未完成的附加操作保护。映射建立后由虚拟内存区域继续持有引用。若映射失败且已无其他持有者，归还临时引用时会同时摘除已标记删除的段。后备页、身份引用和锁页额度在锁外归还。
+
+查询类 `shmctl` 与 `/proc/sysvipc/shm` 在段表锁内取得快照，释放锁后再向用户空间复制。复制期间原段被删除不会改变快照。复制不完整时，`shmctl` 返回 `-EFAULT`。
 - **任务归属与 `fork` 规则**：共享地址空间（多线程）在非最后引用退出时不改写 `lpid`；异步地址空间回收显式传递实际操作任务而非后台回收线程。`fork` 仅为继承的 VMA 增加引用（带 `MADV_DONTFORK` 的片段直接跳过且不对父页表施加写时复制），遇到内存不足时通过统一销毁钩子回滚。
 - **锁页账户归属**：`SHM_LOCK` 扣除锁定时调用者真实 UID 账户的锁页配额；后续 `IPC_SET` 修改段所有者或进程切换 UID 均不转移已接纳的额度，直至 `SHM_UNLOCK` 或段销毁时归还给原账户（详见 [虚拟内存管理](kernel-mm.md)）。
 - **System V 大页段的边界**。大页 `mremap`、`MADV_REMOVE`、可写 `hugetlb_shm_group` 系统控制参数和透明大页待补。System V 大页段和 [`hugetlbfs` 文件](hugepages.md) 共用架构的大页池，分别管理段和文件的生命周期。

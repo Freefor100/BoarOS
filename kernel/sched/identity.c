@@ -500,16 +500,15 @@ kernel_pid_t kernel_task_lock_owner_user_number(kernel_pid_t number)
     return kernel_pid_number_in(kernel_pid_find(&scheduler.identities, number), view);
 }
 
-void kernel_task_identity_replace_tgid(struct kernel_pid **owner,const struct kernel_task *task)
+struct kernel_pid *kernel_task_identity_exchange_tgid(struct kernel_pid **owner,const struct kernel_task *task)
 {
     struct kernel_pid *id=process_identity(task,KERNEL_PID_TGID);
     struct kernel_pid *old=*owner;
-    if(old==id)return;
-    {
+    if(old==id)return NULL;
+    if(id) {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        if(id)kernel_pid_get(id);
-        if(old)kernel_pid_put(old);
-        *owner=id;
+        kernel_pid_get(id);
     }
-    if(old)process_identity_collect();
+    *owner=id;
+    return old;
 }

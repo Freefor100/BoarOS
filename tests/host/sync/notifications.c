@@ -91,7 +91,9 @@ __attribute__((weak)) void exited_append_locked(struct kernel_task *task)
 
 /* Ordinary MM models have no PID role; reject accidental live identity use.
  * PID-aware fixtures link the production strong implementation instead. */
-__attribute__((weak)) void kernel_task_identity_replace_tgid(struct kernel_pid **owner,const struct kernel_task *task)
-{ assert(!*owner && (!task || !task->identities[KERNEL_PID_TGID].identity)); }
+__attribute__((weak)) struct kernel_pid *kernel_task_identity_exchange_tgid(struct kernel_pid **owner,const struct kernel_task *task)
+{ assert(!*owner && (!task || !task->identities[KERNEL_PID_TGID].identity)); return NULL; }
+__attribute__((weak)) void kernel_task_identity_put(struct kernel_pid *id)
+{ (void)id; abort(); }
 __attribute__((weak)) kernel_pid_t kernel_task_identity_user_number(const struct kernel_pid *id)
 { assert(!id);return 0; }

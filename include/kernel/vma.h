@@ -207,7 +207,6 @@ enum kernel_vma_status kernel_vma_set_lookup_recent(
 int kernel_vma_set_snapshot_recent_anonymous(const struct kernel_vma_set *, uint64_t address, uint32_t slot,
     struct kernel_vma *, uint64_t *generation);
 
-int kernel_vma_set_has_shm(const struct kernel_vma_set *, uint64_t start, uint64_t length);
 int kernel_vma_set_range_is_anonymous(const struct kernel_vma_set *, uint64_t start, uint64_t end);
 int kernel_vma_set_permission_addition(const struct kernel_vma_set *, uint64_t start,
     uint64_t end, uint32_t permissions, int *unchanged);

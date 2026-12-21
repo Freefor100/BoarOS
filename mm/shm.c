@@ -170,11 +170,10 @@ int kernel_shm_proc_next(struct kernel_namespace *ns,struct kernel_pid_registry 
                          struct kernel_shmid64_ds *row, uint64_t *rss)
 {
     struct kernel_ipc_namespace *ipc = kernel_ipc_namespace_state(ns);
-    uintptr_t irq = arch_interrupt_save();
+    KERNEL_RAW_SCOPE(guard, &ipc->shm_lock);
     const struct kernel_shm_table *table = __atomic_load_n(&ipc->shm, __ATOMIC_ACQUIRE);
     uint32_t slot = shm_next_slot(table, *cursor);
     if (slot == KERNEL_SHMMNI_MAX) {
-        arch_interrupt_restore(irq);
         return 0;
     }
     const struct kernel_shm_segment *seg = shm_slot(table, slot);
@@ -182,7 +181,6 @@ int kernel_shm_proc_next(struct kernel_namespace *ns,struct kernel_pid_registry 
     *id = seg->shmid;
     shm_descriptor(seg, row, view);
     *rss = shm_resident_pages(seg) * BOAROS_PAGE_SIZE;
-    arch_interrupt_restore(irq);
     return 1;
 }
 
@@ -201,43 +199,50 @@ static int64_t current_time_seconds(void)
     return (int64_t)(kernel_time_realtime_ns() / 1000000000ULL);
 }
 
-static void shm_unlock(struct kernel_shm_segment *seg)
+/* The table may reuse a slot as soon as the index lock is released. Transfer
+ * everything that can enter the heap, page allocator or PID collector first. */
+struct shm_retired {
+    struct kernel_uid_account *account;
+    uint64_t pages;
+    struct kernel_memory_object *memory;
+    struct kernel_hugetlb_map *hugetlb;
+    struct kernel_pid *cpid, *lpid;
+};
+
+static void shm_retire_unlock(struct kernel_shm_segment *seg, struct shm_retired *old)
 {
-    if(!seg->lock_account)return;
-    /* chown 和锁定者改 UID 都不转移已经接纳的额度。 */
-    struct kernel_uid_account *account=seg->lock_account;
-    seg->lock_account=0;
-    kernel_uid_account_shm_unlock(account,seg->aligned_size>>BOAROS_PAGE_SHIFT);
+    old->account = seg->lock_account;
+    old->pages = seg->aligned_size >> BOAROS_PAGE_SHIFT;
+    seg->lock_account = NULL;
 }
 
-static void kernel_shm_destroy_segment_locked(struct kernel_shm_segment *seg)
+static void shm_retire_segment(struct kernel_shm_segment *seg, struct shm_retired *old)
 {
-    if (!seg->active) {
-        return;
-    }
     seg->table->total_pages -= (seg->size + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT;
     shm_remove_key(seg);
     shm_slot_set_occupied(seg->table, (uint32_t)seg->shmid & SHM_SLOT_MASK, 0);
-    shm_unlock(seg);
-    if (seg->hugetlb) kernel_hugetlb_map_release(&seg->hugetlb);
-    if (seg->memory != 0) {
-        kernel_memory_object_release(&seg->memory);
-        seg->memory = 0;
-    }
-    seg->active = 0;
-    seg->marked_for_deletion = 0;
-    seg->key = KERNEL_IPC_PRIVATE;
-    seg->size = 0;
-    seg->aligned_size = 0;
-    seg->nattch = 0;
-    seg->attachments = 0;
-    kernel_task_identity_replace_tgid(&seg->cpid,NULL);
-    kernel_task_identity_replace_tgid(&seg->lpid,NULL);
-    seg->seq++;
-    if (seg->seq == 0U) {
-        seg->seq = 1U;
-    }
-    seg->shmid = -1;
+    shm_retire_unlock(seg, old);
+    old->memory = seg->memory;
+    old->hugetlb = seg->hugetlb;
+    old->cpid = seg->cpid;
+    old->lpid = seg->lpid;
+    uint16_t next = seg->seq + 1U;
+    *seg = (struct kernel_shm_segment){.seq = next ? next : 1U, .shmid = -1};
+}
+
+static void shm_dispose(struct shm_retired *old)
+{
+    if (old->account) kernel_uid_account_shm_unlock(old->account, old->pages);
+    if (old->memory) kernel_memory_object_release(&old->memory);
+    if (old->hugetlb) kernel_hugetlb_map_release(&old->hugetlb);
+    if (old->cpid) kernel_task_identity_put(old->cpid);
+    if (old->lpid) kernel_task_identity_put(old->lpid);
+}
+
+static void shm_put_attachment_locked(struct kernel_shm_segment *seg, struct shm_retired *old)
+{
+    if (!--seg->attachments && seg->marked_for_deletion)
+        shm_retire_segment(seg, old);
 }
 
 enum kernel_shm_status kernel_shm_init(
@@ -331,21 +336,18 @@ int kernel_shm_get(struct kernel_task *caller, int32_t key, uint64_t size,
     struct shm_creation creation __attribute__((cleanup(shm_creation_discard))) = {0};
 
     for (;;) {
-        uintptr_t irq = arch_interrupt_save();
+        KERNEL_RAW_SCOPE(guard, &ns->shm_lock);
         struct kernel_shm_table *table = ns->shm;
         struct kernel_shm_segment *seg = shm_find_key(table, key);
         if (seg) {
             int result = shm_find_existing(seg, size, shmflg, out_shmid);
-            arch_interrupt_restore(irq);
             return result;
         }
         if (key != KERNEL_IPC_PRIVATE && !(shmflg & KERNEL_IPC_CREAT)) {
-            arch_interrupt_restore(irq);
             return -KERNEL_ENOENT;
         }
         int result = shm_check_limits(ns, table, size, pages, shmflg);
         if (result) {
-            arch_interrupt_restore(irq);
             return result;
         }
         uint32_t slot = shm_free_slot(table);
@@ -355,7 +357,7 @@ int kernel_shm_get(struct kernel_task *caller, int32_t key, uint64_t size,
         if (need_table || need_chunk || (!creation.memory && !creation.hugetlb)) {
             /* Allocation may run reclaim. Treat the inspected slot and limits
              * as hints until the complete segment can be published. */
-            arch_interrupt_restore(irq);
+            kernel_raw_lock_release(&guard);
             if (need_table && kernel_heap_allocate_zeroed(shm_heap, 1,
                     sizeof(*creation.table), (void **)&creation.table)) return -KERNEL_ENOMEM;
             if (need_chunk && kernel_heap_allocate_zeroed(shm_heap, 1,
@@ -391,7 +393,7 @@ int kernel_shm_get(struct kernel_task *caller, int32_t key, uint64_t size,
         };
         creation.memory = NULL;
         creation.hugetlb = NULL;
-        kernel_task_identity_replace_tgid(&seg->cpid, caller ? caller : kernel_task_current());
+        (void)kernel_task_identity_exchange_tgid(&seg->cpid, caller ? caller : kernel_task_current());
         if (key != KERNEL_IPC_PRIVATE) {
             seg->key_index = (struct kernel_avl_node){.key = (uint32_t)key, .height = 1};
             table->keys = kernel_avl_insert_node(table->keys, &seg->key_index);
@@ -400,7 +402,6 @@ int kernel_shm_get(struct kernel_task *caller, int32_t key, uint64_t size,
         shm_slot_set_occupied(table, slot, 1);
         if (publish_table) __atomic_store_n(&ns->shm, table, __ATOMIC_RELEASE);
         *out_shmid = seg->shmid;
-        arch_interrupt_restore(irq);
         return 0;
     }
 }
@@ -415,17 +416,20 @@ int kernel_shm_at_mm(struct kernel_mm *mm, struct kernel_task *caller, int32_t s
         return -KERNEL_EINVAL;
     }
     struct kernel_ipc_namespace *ns = kernel_ipc_namespace_state(kernel_task_ipc_namespace());
-    uintptr_t irq = arch_interrupt_save();
-    struct kernel_shm_segment *seg = shm_slot(ns->shm, (uint32_t)shmid & SHM_SLOT_MASK);
-    if (!seg || !seg->active || seg->shmid != shmid) {
-        arch_interrupt_restore(irq);
-        return -KERNEL_EINVAL;
+    struct kernel_shm_segment *seg;
+    {
+        KERNEL_RAW_SCOPE(guard, &ns->shm_lock);
+        seg = shm_slot(ns->shm, (uint32_t)shmid & SHM_SLOT_MASK);
+        if (!seg || !seg->active || seg->shmid != shmid) return -KERNEL_EINVAL;
+        unsigned requested = (shmflg & KERNEL_SHM_RDONLY) ? 4U : 6U;
+        if (shmflg & KERNEL_SHM_EXEC) requested |= 1;
+        int permission = shm_permission(seg, requested);
+        if (permission) return permission;
+        /* Pin the slot while taking the MM operation lock. IPC_RMID can
+         * unlink its key immediately, even if the mapping later fails. */
+        if (seg->attachments == UINT32_MAX) return -KERNEL_ENOMEM;
+        seg->attachments++;
     }
-    /* Linux permits another shmat by ID while an RMID segment remains alive. */
-    unsigned requested=(shmflg&KERNEL_SHM_RDONLY)?4U:6U;
-    if(shmflg&KERNEL_SHM_EXEC)requested|=1;
-    int permission=shm_permission(seg,requested);
-    if(permission){arch_interrupt_restore(irq);return permission;}
     uint32_t permissions = KERNEL_MM_READ;
     if ((shmflg & KERNEL_SHM_RDONLY) == 0) {
         permissions |= KERNEL_MM_WRITE;
@@ -438,24 +442,19 @@ int kernel_shm_at_mm(struct kernel_mm *mm, struct kernel_task *caller, int32_t s
     enum kernel_mm_status status = kernel_mm_shmat(
         mm, seg, shmaddr, permissions, (uint32_t)shmflg, &attached_addr);
 
-    if (status != KERNEL_MM_STATUS_OK) {
-        arch_interrupt_restore(irq);
-        if (status == KERNEL_MM_STATUS_CONFLICT) {
-            return -KERNEL_EINVAL;
-        }
-        if (status == KERNEL_MM_STATUS_LOCK_LIMIT) return -KERNEL_EAGAIN;
-        if (status == KERNEL_MM_STATUS_LOCK_PERMISSION) return -KERNEL_EPERM;
-        if (status == KERNEL_MM_STATUS_NO_MEMORY) {
-            return -KERNEL_ENOMEM;
-        }
-        return -KERNEL_EINVAL;
+    struct shm_retired old = {0};
+    {
+        KERNEL_RAW_SCOPE(guard, &ns->shm_lock);
+        shm_put_attachment_locked(seg, &old);
     }
-
-    kernel_task_identity_replace_tgid(&seg->lpid,caller?caller:kernel_task_current());
-    seg->atime = current_time_seconds();
+    shm_dispose(&old);
+    if (status == KERNEL_MM_STATUS_LOCK_LIMIT) return -KERNEL_EAGAIN;
+    if (status == KERNEL_MM_STATUS_LOCK_PERMISSION) return -KERNEL_EPERM;
+    if (status == KERNEL_MM_STATUS_NO_MEMORY) return -KERNEL_ENOMEM;
+    if (status) return -KERNEL_EINVAL;
+    /* The published VMA already recorded its owner's identity and atime. */
+    (void)caller;
     *out_attached_addr = attached_addr;
-
-    arch_interrupt_restore(irq);
     return 0;
 }
 
@@ -508,17 +507,20 @@ enum kernel_shm_status kernel_shm_attachment_create(
     struct kernel_shm_attachment **owner)
 {
     struct kernel_shm_attachment *attachment = 0;
-    uintptr_t irq = arch_interrupt_save();
+    /* The caller holds either a temporary shmat pin or the source mapping. */
     if (!owner || *owner || !segment || !segment->active || (!segment->memory && !segment->hugetlb) ||
-        start >= end || segment->attachments == UINT32_MAX ||
-        (source && (source->segment != segment || !source->file_identity)) ||
-        (!source && !next_shm_file_identity)) __builtin_trap();
+        start >= end || (source && (source->segment != segment || !source->file_identity)))
+        __builtin_trap();
     enum kernel_heap_status status = kernel_heap_allocate_zeroed(
         segment->table->heap, 1, sizeof(*attachment), (void **)&attachment);
     if (status != KERNEL_HEAP_STATUS_OK) {
-        arch_interrupt_restore(irq);
         if (status != KERNEL_HEAP_STATUS_EMPTY) __builtin_trap();
         return KERNEL_SHM_STATUS_NO_MEMORY;
+    }
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_ipc_namespace_state(segment->namespace)->shm_lock);
+        if (segment->attachments == UINT32_MAX) __builtin_trap();
+        segment->attachments++;
     }
     if (segment->hugetlb) kernel_hugetlb_map_acquire(segment->hugetlb);
     if (segment->memory && kernel_memory_object_acquire(segment->memory) != KERNEL_MEMORY_OBJECT_OK)
@@ -526,73 +528,85 @@ enum kernel_shm_status kernel_shm_attachment_create(
     *attachment = (struct kernel_shm_attachment){
         .heap = segment->table->heap, .namespace=kernel_namespace_get(segment->namespace), .segment = segment, .memory = segment->memory, .hugetlb = segment->hugetlb,
         .start = start, .end = end, .shmid = segment->shmid, .references = 1,
-        .file_identity = source ? source->file_identity : next_shm_file_identity++,
+        .file_identity = source ? source->file_identity :
+            __atomic_fetch_add(&next_shm_file_identity, 1, __ATOMIC_RELAXED),
     };
-    /* 预备 owner 也保住槽身份，但不伪增用户可见 nattch。 */
-    segment->attachments++;
+    if (!attachment->file_identity) __builtin_trap();
     *owner = attachment;
-    arch_interrupt_restore(irq);
     return KERNEL_SHM_STATUS_OK;
+}
+
+static void attachment_get_locked(struct kernel_shm_attachment *attachment)
+{
+    attachment_valid(attachment);
+    if (attachment->references == UINT32_MAX) __builtin_trap();
+    attachment->references++;
 }
 
 void kernel_shm_attachment_acquire(struct kernel_shm_attachment *attachment)
 {
-    uintptr_t irq = arch_interrupt_save();
-    attachment_valid(attachment);
-    if (attachment->references == UINT32_MAX) __builtin_trap();
-    attachment->references++;
-    arch_interrupt_restore(irq);
+    KERNEL_RAW_SCOPE(guard, &kernel_ipc_namespace_state(attachment->namespace)->shm_lock);
+    attachment_get_locked(attachment);
+}
+
+void kernel_shm_attachment_open(struct kernel_shm_attachment *attachment)
+{
+    struct kernel_pid *old;
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_ipc_namespace_state(attachment->namespace)->shm_lock);
+        attachment_get_locked(attachment);
+        struct kernel_shm_segment *segment = attachment->segment;
+        if (segment->nattch == UINT64_MAX) __builtin_trap();
+        segment->nattch++;
+        segment->atime = current_time_seconds();
+        old = kernel_task_identity_exchange_tgid(&segment->lpid, kernel_task_current());
+    }
+    if (old) kernel_task_identity_put(old);
+}
+
+static void attachment_put(struct kernel_shm_attachment *attachment, int mapped,
+                           const struct kernel_task *task)
+{
+    struct kernel_namespace *ns = attachment->namespace;
+    struct shm_retired retired = {0};
+    struct kernel_pid *old = NULL;
+    int last;
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_ipc_namespace_state(ns)->shm_lock);
+        attachment_valid(attachment);
+        struct kernel_shm_segment *seg = attachment->segment;
+        if (mapped) {
+            if (!seg->nattch) __builtin_trap();
+            seg->nattch--;
+            seg->dtime = current_time_seconds();
+            old = kernel_task_identity_exchange_tgid(&seg->lpid, task);
+        }
+        last = !--attachment->references;
+        if (last) shm_put_attachment_locked(seg, &retired);
+    }
+    if (old) kernel_task_identity_put(old);
+    if (!last) return;
+    if (attachment->memory) kernel_memory_object_release(&attachment->memory);
+    if (attachment->hugetlb) kernel_hugetlb_map_release(&attachment->hugetlb);
+    kernel_heap_release(attachment->heap, attachment);
+    shm_dispose(&retired);
+    kernel_namespace_put(ns);
 }
 
 void kernel_shm_attachment_release(struct kernel_shm_attachment **owner)
 {
     if (!owner || !*owner) return;
-    uintptr_t irq = arch_interrupt_save();
     struct kernel_shm_attachment *attachment = *owner;
-    attachment_valid(attachment);
-    *owner = 0;
-    struct kernel_namespace *namespace=0;
-    if (--attachment->references == 0) {
-        namespace=attachment->namespace;
-        struct kernel_shm_segment *segment = attachment->segment;
-        if (attachment->memory) kernel_memory_object_release(&attachment->memory);
-        if (attachment->hugetlb) kernel_hugetlb_map_release(&attachment->hugetlb);
-        segment->attachments--;
-        kernel_heap_release(attachment->heap, attachment);
-        if (!segment->nattch && !segment->attachments && segment->marked_for_deletion)
-            kernel_shm_destroy_segment_locked(segment);
-    }
-    arch_interrupt_restore(irq);
-    if(namespace)kernel_namespace_put(namespace);
+    *owner = NULL;
+    attachment_put(attachment, 0, NULL);
 }
 
-void kernel_shm_attachment_open(struct kernel_shm_attachment *attachment)
-{
-    uintptr_t irq = arch_interrupt_save();
-    kernel_shm_attachment_acquire(attachment);
-    struct kernel_shm_segment *segment = attachment->segment;
-    if (segment->nattch == UINT64_MAX) __builtin_trap();
-    segment->nattch++;
-    segment->atime = current_time_seconds();
-    kernel_task_identity_replace_tgid(&segment->lpid,kernel_task_current());
-    arch_interrupt_restore(irq);
-}
-
-void kernel_shm_attachment_close_for_task(struct kernel_shm_attachment *attachment,const struct kernel_task *task)
-{
-    uintptr_t irq = arch_interrupt_save();
-    attachment_valid(attachment);
-    struct kernel_shm_segment *segment = attachment->segment;
-    if (!segment->nattch) __builtin_trap();
-    segment->nattch--;
-    segment->dtime = current_time_seconds();
-    kernel_task_identity_replace_tgid(&segment->lpid,task);
-    kernel_shm_attachment_release(&attachment);
-    arch_interrupt_restore(irq);
-}
+void kernel_shm_attachment_close_for_task(struct kernel_shm_attachment *attachment,
+                                         const struct kernel_task *task)
+{ attachment_put(attachment, 1, task); }
 
 void kernel_shm_attachment_close(struct kernel_shm_attachment *attachment)
-{ kernel_shm_attachment_close_for_task(attachment,kernel_task_current()); }
+{ attachment_put(attachment, 1, kernel_task_current()); }
 
 int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
                       uint64_t user_buf, int64_t *out_result)
@@ -615,7 +629,8 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
     }
 
     struct kernel_ipc_namespace *ns = kernel_ipc_namespace_state(kernel_task_ipc_namespace());
-    uintptr_t irq = arch_interrupt_save();
+    struct shm_retired old __attribute__((cleanup(shm_dispose))) = {0};
+    KERNEL_RAW_SCOPE(guard, &ns->shm_lock);
     const struct kernel_shm_table *table = ns->shm;
 
     if (pure_cmd == KERNEL_IPC_INFO || pure_cmd == KERNEL_SHM_INFO ||
@@ -651,18 +666,17 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
             uint32_t slot = (uint32_t)shmid & SHM_SLOT_MASK;
             struct kernel_shm_segment *seg = shm_slot(table, slot);
             if (!seg || !seg->active || (pure_cmd == KERNEL_IPC_STAT && seg->shmid != shmid)) {
-                arch_interrupt_restore(irq);
                 return -KERNEL_EINVAL;
             }
             if (pure_cmd != KERNEL_SHM_STAT_ANY) {
                 int permission = shm_permission(seg, 4);
-                if (permission) { arch_interrupt_restore(irq); return permission; }
+                if (permission) {  return permission; }
             }
             shm_descriptor(seg, &snapshot.descriptor,NULL);
             size = sizeof(snapshot.descriptor);
             if (pure_cmd != KERNEL_IPC_STAT) result = seg->shmid;
         }
-        arch_interrupt_restore(irq);
+        kernel_raw_lock_release(&guard);
 
         if (mm != 0) {
             size_t copied = 0;
@@ -678,7 +692,6 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
 
     struct kernel_shm_segment *seg = shm_slot(table, (uint32_t)shmid & SHM_SLOT_MASK);
     if (!seg || !seg->active || seg->shmid != shmid) {
-        arch_interrupt_restore(irq);
         return -KERNEL_EINVAL;
     }
 
@@ -689,62 +702,58 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
         /* Linux 在重复操作前仍检查 owner 和 LOCK 的零软限额。 */
         if(!kernel_credentials_capable(cred,KERNEL_CAP_IPC_LOCK) &&
             (cred->euid!=seg->uid && cred->euid!=seg->cuid)) {
-            arch_interrupt_restore(irq);return -KERNEL_EPERM;
+            return -KERNEL_EPERM;
         }
         if (pure_cmd == KERNEL_SHM_LOCK && !kernel_task_current_memlock_limit()) {
-            arch_interrupt_restore(irq);return -KERNEL_EPERM;
+            return -KERNEL_EPERM;
         }
         /* Huge pages cannot swap; Linux does not set SHM_LOCKED or charge UID. */
         if (seg->hugetlb) {
-            *out_result=0;arch_interrupt_restore(irq);return 0;
+            *out_result=0;return 0;
         }
         if(pure_cmd==KERNEL_SHM_LOCK) {
             uint64_t limit=kernel_task_current_memlock_limit();
-            if(!limit){arch_interrupt_restore(irq);return -KERNEL_EPERM;}
+            if(!limit){return -KERNEL_EPERM;}
             if(!seg->lock_account) {
                 int status=kernel_uid_account_shm_lock(cred->account,
                     seg->aligned_size>>BOAROS_PAGE_SHIFT,limit>>BOAROS_PAGE_SHIFT);
-                if(status){arch_interrupt_restore(irq);return status;}
+                if(status){return status;}
                 /* memory_object 已持有实际驻留页；LOCK 不触页，也不逐页加 pin。 */
                 seg->lock_account=cred->account;
             }
-        } else shm_unlock(seg);
+        } else shm_retire_unlock(seg, &old);
         *out_result=0;
-        arch_interrupt_restore(irq);return 0;
+        return 0;
     }
     case KERNEL_IPC_RMID: {
-        if(!shm_owner(seg)){arch_interrupt_restore(irq);return -KERNEL_EPERM;}
+        if(!shm_owner(seg)){return -KERNEL_EPERM;}
         if (seg->nattch == 0U && seg->attachments == 0U) {
-            kernel_shm_destroy_segment_locked(seg);
+            shm_retire_segment(seg, &old);
         } else {
             seg->marked_for_deletion = 1;
             shm_remove_key(seg);
             seg->ctime = current_time_seconds();
         }
         *out_result = 0;
-        arch_interrupt_restore(irq);
         return 0;
     }
     case KERNEL_IPC_SET: {
         if (seg->marked_for_deletion) {
-            arch_interrupt_restore(irq);
             return -KERNEL_EIDRM;
         }
         const struct kernel_shmid64_ds ds=replacement;
-        if(!shm_owner(seg)){arch_interrupt_restore(irq);return -KERNEL_EPERM;}
+        if(!shm_owner(seg)){return -KERNEL_EPERM;}
         if(ds.shm_perm.uid==UINT32_MAX || ds.shm_perm.gid==UINT32_MAX) {
-            arch_interrupt_restore(irq);return -KERNEL_EINVAL;
+            return -KERNEL_EINVAL;
         }
         seg->mode = (uint32_t)(ds.shm_perm.mode & 0777);
         seg->uid = ds.shm_perm.uid;
         seg->gid = ds.shm_perm.gid;
         seg->ctime = current_time_seconds();
         *out_result = 0;
-        arch_interrupt_restore(irq);
         return 0;
     }
     default:
-        arch_interrupt_restore(irq);
         return -KERNEL_EINVAL;
     }
 }
@@ -766,7 +775,9 @@ void kernel_shm_namespace_destroy(struct kernel_shm_table *table)
          slot = shm_next_slot(table, slot + 1U)) {
         struct kernel_shm_segment *seg = shm_slot(table, slot);
         if (seg->attachments || seg->nattch) __builtin_trap();
-        kernel_shm_destroy_segment_locked(seg);
+        struct shm_retired old = {0};
+        shm_retire_segment(seg, &old);
+        shm_dispose(&old);
     }
     for (uint32_t i = 0; i < SHM_CHUNKS; i++)
         if (table->chunks[i]) kernel_heap_release(table->heap, table->chunks[i]);

@@ -85,13 +85,17 @@ static void lifecycle(void)
 {
     struct kernel_credentials *a=user(1000,1001),*b=user(1000,1001),*other=user(1002,1003);
     assert(a->account==b->account);const struct kernel_credentials *old=kernel_credentials_override(a);
-    for(unsigned failure=1;failure<=2;failure++) {
+    /* Start without a table so each of table, chunk and backing can fail. */
+    assert(!kernel_ipc_namespace_create(&heap, &host_ipc_namespace));
+    for(unsigned failure=1;failure<=3;failure++) {
         struct kernel_heap_statistics before,after;kernel_heap_get_statistics(&heap,&before);
         int32_t rejected=-1;fail_allocation=failure;
         assert(kernel_shm_get(0,0,BOAROS_PAGE_SIZE,0600,&rejected)==-KERNEL_ENOMEM&&rejected==-1);
         assert(!fail_allocation&&!a->account->shm_locked_pages);
         kernel_heap_get_statistics(&heap,&after);assert(before.live_allocations==after.live_allocations);
     }
+    kernel_namespace_put(host_ipc_namespace);
+    host_ipc_namespace = NULL;
     memlock_limit=2*BOAROS_PAGE_SIZE;int id=segment(BOAROS_PAGE_SIZE+1),next=segment(BOAROS_PAGE_SIZE);
     struct kernel_heap_statistics before,after;kernel_heap_get_statistics(&heap,&before);
     assert(!ctl(id,KERNEL_SHM_LOCK,0)&&a->account->shm_locked_pages==2);check_locked(id,1);
@@ -208,16 +212,42 @@ static void queries(void)
 
 /* SHM storage is real; this boundary commits logical MM attachment owners. */
 static struct kernel_shm_attachment *mapped[4];
+static int remove_during_attach;
 enum kernel_mm_status kernel_mm_shmat(struct kernel_mm *mm,struct kernel_shm_segment *segment,
     uint64_t hint,uint32_t permissions,uint32_t flags,uint64_t *out)
 {
     (void)mm;(void)permissions;(void)flags;
+    if (remove_during_attach) {
+        assert(arch_interrupt_is_enabled());
+        int id = segment->shmid;
+        assert(!ctl(id, KERNEL_IPC_RMID, NULL));
+        struct kernel_shmid64_ds row;
+        assert(!ctl(id, KERNEL_IPC_STAT, &row) && !row.shm_nattch);
+        if (remove_during_attach < 0) return KERNEL_MM_STATUS_NO_MEMORY;
+    }
     unsigned slot=0;while(slot<4&&mapped[slot])slot++;assert(slot<4);
     uint64_t address=hint?hint:(slot+1)*BOAROS_PAGE_SIZE;
     assert(!kernel_shm_attachment_create(segment,address,address+segment->aligned_size,0,&mapped[slot]));
     kernel_shm_attachment_open(mapped[slot]);
     struct kernel_shm_attachment *prepared=mapped[slot];kernel_shm_attachment_release(&prepared);
     *out=address;return KERNEL_MM_STATUS_OK;
+}
+static void remove_in_flight(void)
+{
+    int id = segment(1);
+    uint64_t address = 0;
+    struct kernel_shmid64_ds row;
+    remove_during_attach = -1;
+    assert(kernel_shm_at_mm((struct kernel_mm *)1,NULL,id,0,0,&address) == -KERNEL_ENOMEM);
+    assert(!address && ctl(id, KERNEL_IPC_STAT, &row) == -KERNEL_EINVAL);
+    id = segment(1);
+    remove_during_attach = 1;
+    assert(!kernel_shm_at_mm((struct kernel_mm *)1,NULL,id,0,0,&address));
+    assert(!ctl(id, KERNEL_IPC_STAT, &row) && row.shm_nattch == 1);
+    kernel_shm_attachment_close(mapped[0]);
+    mapped[0] = NULL;
+    assert(ctl(id, KERNEL_IPC_STAT, &row) == -KERNEL_EINVAL);
+    remove_during_attach = 0;
 }
 static void namespace_lifetime(void)
 {
@@ -388,6 +418,7 @@ int main(void)
     pid_views();
     queries();
     lifecycle();
+    remove_in_flight();
     namespace_lifetime();
     configured_capacity();
     assert(!kernel_ipc_initial_shutdown());

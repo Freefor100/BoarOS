@@ -5689,7 +5689,6 @@ enum kernel_mm_status kernel_mm_shmat(
     uint32_t flags,
     uint64_t *out_address)
 {
-    KERNEL_SERVICE_SCOPE(service);
     KERNEL_NO_RECLAIM_IO;
     if (segment && segment->hugetlb) {
         uint32_t map_flags = 0;
@@ -5894,7 +5893,6 @@ enum kernel_mm_status kernel_mm_shmat(
 
 enum kernel_mm_status kernel_mm_shmdt(struct kernel_mm *mm, uint64_t address)
 {
-    KERNEL_SERVICE_SCOPE(service);
     KERNEL_NO_RECLAIM_IO;
     struct kernel_mm_record *record;
     if (mm == 0 || (address & BOAROS_PAGE_MASK) || address >= ARCH_MMU_USER_LIMIT)
@@ -6881,36 +6879,6 @@ enum kernel_mm_status kernel_mm_check_memory_limits(const struct kernel_mm *mm,
         KERNEL_MM_STATUS_OK : KERNEL_MM_STATUS_NO_MEMORY;
 }
 
-/* SysV附件的段目录仍由CPU0维护。两个实际编辑区间分别检查，避免把
- * mremap源尾和固定目标之间的无关附件也纳入执行位置判断。 */
-static enum kernel_mm_status mm_ranges_operation_begin(const struct kernel_mm *mm,
-    uint64_t address, uint64_t length, uint64_t second_address, uint64_t second_length,
-    struct mm_operation *operation, struct kernel_service_scope *service)
-{
-    for (;;) {
-        enum kernel_mm_status status = mm_operation_begin(mm, operation);
-        if (status) return status;
-#if BOAROS_USER_SMP
-        if (kernel_task_has_user_context(kernel_task_current()) &&
-            !kernel_scheduler_user_service_active() &&
-            (kernel_vma_set_has_shm(operation->record->vmas, address, length) ||
-             kernel_vma_set_has_shm(operation->record->vmas, second_address, second_length))) {
-            mm_operation_end(operation);
-            kernel_service_scope_begin(service);
-            continue;
-        }
-#else
-        (void)address; (void)length; (void)second_address; (void)second_length; (void)service;
-#endif
-        return KERNEL_MM_STATUS_OK;
-    }
-}
-#define MM_RANGE_OPERATION(mm_, address_, length_) \
-    KERNEL_SERVICE_SCOPE_IF(mm_service, 0); \
-    struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0}; \
-    enum kernel_mm_status op_status = mm_ranges_operation_begin((mm_), (address_), (length_), 0, 0, &operation, &mm_service); \
-    if (op_status != KERNEL_MM_STATUS_OK) return op_status
-
 static enum kernel_hugetlb_status revoke_huge_child(void *owner,
     struct kernel_hugetlb_map *map,uint64_t index,uint64_t physical)
 {
@@ -6967,7 +6935,7 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
     if (file_request && ((file_offset&mask) || length>INT64_MAX ||
         file_offset>(uint64_t)INT64_MAX-length))
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-    MM_RANGE_OPERATION(mm,hint,(flags&KERNEL_MM_MAP_FIXED)?length:0);
+    MM_OPERATION(mm);
     struct kernel_mm_record *record=operation.record;
     if (!record->vmas || !record->vma_heap) return KERNEL_MM_STATUS_STATE;
     uint64_t start=0;
@@ -7186,7 +7154,7 @@ enum kernel_mm_status kernel_mm_mmap_object_shared(struct kernel_mm *mm,
     if (!file || !address || !object || !object->acquire_page ||
         !(flags & KERNEL_MM_MAP_SHARED) || (!object->secret && (permissions & KERNEL_MM_EXECUTE)))
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
-    MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
+    MM_OPERATION(mm);
     struct mm_file_mapping_plan plan;
     enum kernel_mm_status status=prepare_file_mapping(mm,hint,length,offset,permissions,flags,&plan);
     if (status) return status;
@@ -7203,7 +7171,7 @@ enum kernel_mm_status kernel_mm_mmap_file_private(struct kernel_mm *mm,
         (kernel_open_file_mode(*file) & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG)
         return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     for (;;) {
-        MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
+        MM_OPERATION(mm);
         struct mm_file_mapping_plan plan;
         enum kernel_mm_status status=prepare_file_mapping(mm,hint,length,offset,permissions,flags,&plan);
         if (status != KERNEL_MM_STATUS_OK) return status;
@@ -7384,7 +7352,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
 {
     if (populated) *populated = 0;
 #if BOAROS_MAX_CPUS == 1
-    MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
+    MM_OPERATION(mm);
     enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
     uint32_t policy = mapping_lock_flags(operation.record, flags);
     if (!result && (flags & KERNEL_MM_MAP_DROPPABLE)) register_droppable(operation.record);
@@ -7420,7 +7388,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
     if (status != KERNEL_MM_STATUS_OK) return status;
 
     if (flags & KERNEL_MM_MAP_SHARED) {
-        MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
+        MM_OPERATION(mm);
         enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
         uint32_t policy = mapping_lock_flags(operation.record, flags);
         mm_operation_end(&operation);
@@ -7432,7 +7400,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous_population(struct kernel_mm *mm,
     if (flags & (KERNEL_MM_MAP_FIXED | KERNEL_MM_MAP_FIXED_NOREPLACE)) {
         /* Replacement changes a common address and accounting; preserve the
          * original edit until the PTEs and all backing owners are retired. */
-        MM_RANGE_OPERATION(mm, hint, (flags & KERNEL_MM_MAP_FIXED) ? length : 0);
+        MM_OPERATION(mm);
         enum kernel_mm_status result = mm_mmap_anonymous_impl(mm, hint, length, permissions, flags, address, NULL);
         uint32_t policy = mapping_lock_flags(operation.record, flags);
         if (!result && (flags & KERNEL_MM_MAP_DROPPABLE)) register_droppable(operation.record);
@@ -7532,7 +7500,7 @@ enum kernel_mm_status kernel_mm_mmap_anonymous(struct kernel_mm *mm,
 enum kernel_mm_status kernel_mm_munmap(struct kernel_mm *mm, uint64_t address, uint64_t length)
 {
 #if BOAROS_MAX_CPUS == 1
-    MM_RANGE_OPERATION(mm, address, length);
+    MM_OPERATION(mm);
     return mm_munmap_impl(mm, address, length);
 #else
     uint64_t aligned_length;
@@ -7562,7 +7530,7 @@ enum kernel_mm_status kernel_mm_munmap(struct kernel_mm *mm, uint64_t address, u
     }
     if (!pure_anon) {
         mm_operation_end(&operation);
-        MM_RANGE_OPERATION(mm, address, length);
+        MM_OPERATION(mm);
         return mm_munmap_impl(mm, address, length);
     }
 
@@ -7702,7 +7670,7 @@ enum kernel_mm_status kernel_mm_mprotect_personality(struct kernel_mm *mm,
         if (handled) return status;
     }
 #endif
-    MM_RANGE_OPERATION(mm, address, length);
+    MM_OPERATION(mm);
     close_pins(&operation, 0);
     if (!read_implies_exec || !(permissions & KERNEL_MM_READ) ||
         (permissions & KERNEL_MM_EXECUTE))
@@ -7760,9 +7728,7 @@ enum kernel_mm_status kernel_mm_fork_context(struct kernel_mm *destination,
 {
     if (!destination || !source || destination == source) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if (!empty_handle(destination) || source->state != KERNEL_MM_LIVE) return KERNEL_MM_STATUS_STATE;
-    /* SysV attachment open/close updates its CPU0-owned segment. Check under
-     * the parent MM gate and reacquire it after any service migration. */
-    MM_RANGE_OPERATION(source, 0, ARCH_MMU_USER_LIMIT);
+    MM_OPERATION(source);
     struct kernel_mm_record *record=operation.record;
     if (__atomic_load_n(&record->aio_destinations,__ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(&record->aio_fork_waiters,1,__ATOMIC_ACQ_REL);
@@ -7773,7 +7739,7 @@ enum kernel_mm_status kernel_mm_fork_context(struct kernel_mm *destination,
             if (KERNEL_WAIT_RECHECK(&record->pins_changed,0,0,&reason,
                     __atomic_load_n(&record->aio_destinations,__ATOMIC_ACQUIRE))) __builtin_trap();
         }
-        op_status=mm_ranges_operation_begin(source,0,ARCH_MMU_USER_LIMIT,0,0,&operation,&mm_service);
+        op_status=mm_operation_begin(source,&operation);
         __atomic_fetch_sub(&record->aio_fork_waiters,1,__ATOMIC_ACQ_REL);
         if (op_status) return op_status;
     }
@@ -8066,15 +8032,9 @@ int kernel_mm_mremap(struct kernel_mm *mm, uint64_t old_address,
             (old_address > UINT64_MAX - old_size || new_address < old_address + old_size))
             return -KERNEL_EINVAL;
     }
-    KERNEL_SERVICE_SCOPE_IF(service, 0);
     struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0};
-    uint64_t tail_length = new_size < old_size && old_address < ARCH_MMU_USER_LIMIT &&
-        old_size <= ARCH_MMU_USER_LIMIT - old_address ? old_size - new_size : 0;
     int preserve = !old_size || (flags & 4U);
-    enum kernel_mm_status status = mm_ranges_operation_begin(mm, new_address,
-        (flags & 2U) ? new_size : 0,
-        preserve ? old_address : tail_length ? old_address + new_size : 0,
-        preserve ? BOAROS_PAGE_SIZE : tail_length, &operation, &service);
+    enum kernel_mm_status status = mm_operation_begin(mm, &operation);
     if (status) return status == KERNEL_MM_STATUS_CONFLICT ? -KERNEL_EAGAIN : -KERNEL_ENOMEM;
     struct kernel_mm_record *record;
     if (mutable_vma_record(mm, &record)) return -KERNEL_ENOMEM;
@@ -8093,22 +8053,6 @@ int kernel_mm_mremap(struct kernel_mm *mm, uint64_t old_address,
             ((flags&2U) && (new_address>ARCH_MMU_USER_LIMIT-new_size ||
              (old_address<new_address+new_size && new_address<old_address+old_size))))
             return -KERNEL_EINVAL;
-#if BOAROS_USER_SMP
-        if (kernel_task_has_user_context(kernel_task_current()) &&
-            !kernel_scheduler_user_service_active() &&
-            (source.role==KERNEL_VMA_ROLE_SYSV_SHM ||
-             ((flags&2U) && kernel_vma_set_has_shm(record->vmas,new_address,new_size)) ||
-             kernel_vma_set_has_shm(record->vmas,old_address+new_size,old_size-new_size))) {
-            mm_operation_end(&operation);
-            kernel_service_scope_begin(&service);
-            if (mm_operation_begin(mm,&operation)) return -KERNEL_ENOMEM;
-            struct kernel_vma current;
-            if (kernel_vma_set_lookup(record->vmas,old_address,&current) ||
-                !huge_vma(&current) || current.backing!=source.backing)
-                return -KERNEL_EAGAIN;
-            source=current;
-        }
-#endif
         order=ARCH_MMU_HUGE_ORDER;
     }
     if (!old_size && source.kind != KERNEL_VMA_KIND_ANON_SHARED &&
