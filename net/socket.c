@@ -5420,6 +5420,7 @@ static __attribute__((noinline)) int unix_connect(struct kernel_socket *socket,c
 
 int kernel_socket_listen(struct kernel_socket *socket, int backlog)
 {
+    unsigned limit=(unsigned)backlog>4096U?4096U:(unsigned)backlog;
     if (socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK || socket->domain==KERNEL_SOCKET_DOMAIN_PACKET)
         return -KERNEL_EOPNOTSUPP;
     if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX) {
@@ -5428,7 +5429,6 @@ int kernel_socket_listen(struct kernel_socket *socket, int backlog)
         SOCKET_STATE(state);
         if(!socket_connection_oriented(socket))return -KERNEL_EOPNOTSUPP;
         if(!socket->unix_name || socket->connected)return -KERNEL_EINVAL;
-        unsigned limit=(unsigned)backlog>4096U?4096U:(unsigned)backlog;
         bool opened=!socket->listening || limit>socket->unix_backlog;
         socket->listening=1;socket->unix_backlog=limit;
         retired=socket->peercred;socket->peercred=cred;cred.pid=NULL;
@@ -5440,11 +5440,18 @@ int kernel_socket_listen(struct kernel_socket *socket, int backlog)
     struct tcp_pcb *replacement;
     if (!socket_connection_oriented(socket)) { kernel_socket_protocol_leave(&scope); return -KERNEL_EOPNOTSUPP; }
     if (socket->tcp == 0) { kernel_socket_protocol_leave(&scope); return -KERNEL_ENOTCONN; }
-    if (socket->listening) { kernel_socket_protocol_leave(&scope); return 0; }
+    if (socket->listening) {
+        /* Resizing affects future admissions. Existing children keep their credits. */
+        {
+            SOCKET_ENDPOINT(state,socket);
+            tcp_backlog_set(socket->tcp,limit);
+        }
+        kernel_socket_protocol_leave(&scope);
+        return 0;
+    }
     int conflict = port_conflict(socket, local_ip(socket), local_port(socket), 1);
     if (conflict != 0) { kernel_socket_protocol_leave(&scope); return conflict; }
-    replacement = tcp_listen_with_backlog_and_err(socket->tcp,
-        backlog < 1 ? 1U : backlog > 255 ? 255U : (u8_t)backlog, &error);
+    replacement = tcp_listen_with_backlog_and_err(socket->tcp,(u16_t)limit,&error);
     if (replacement != 0) {
         tcp_arg(replacement, socket);tcp_accept(replacement, socket_tcp_accepted);
         SOCKET_ENDPOINT(state,socket);socket->tcp=replacement;socket->listening=1;
