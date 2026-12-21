@@ -2620,7 +2620,7 @@ static int proc_process_snapshot(struct kernel_vfs_node *node,
             process.start_stack, 0U, 0U,
             process.signal_pending & UINT64_C(0x7fffffff), process.signal_blocked & UINT64_C(0x7fffffff),
             process.signal_ignored & UINT64_C(0x7fffffff), process.signal_caught & UINT64_C(0x7fffffff),
-            process.wait_channel_flag, 0U, 0U, 17U, 0U, process.rt_priority,
+            process.wait_channel_flag, 0U, 0U, 17U, process.processor, process.rt_priority,
             process.scheduling_policy,
         };
         for (size_t i = 0U; i < sizeof(fields) / sizeof(fields[0]); i++) {

@@ -95,6 +95,8 @@ flowchart LR
 
 ### 4.1 进程与线程的完整元数据视图
 
+要观察同一进程的编译线程分别在哪个核上执行，可以读取 `/proc/<pid>/task/<tid>/stat` 的第 39 个字段 `processor`。它记录目标线程最近一次获得执行权的逻辑核编号。线程睡眠期间保留上次的编号。读取 `/proc/<pid>/stat` 时，这个字段描述线程组组长。两次采样之间，线程可能迁往其他核又返回原核，统计每次迁移需要结合调度切换记录。
+
 - **`stat` 与 `status`**：进程与线程共用统一快照路径。`stat` 输出前 41 个标准字段（含 `utime`/`stime`/`cutime`/`cstime` 100 Hz 节拍计数、`minflt`/`majflt` 缺页计数、真实 `priority`/`rt_priority`/`policy`、主 ELF 代码段边界 `start_code`/`end_code` 与初始栈 `start_stack`、`tty_nr`/`tpgid` 及 `wchan`）；`status` 输出 `Name`、`State`、`Tgid`、`Pid`、`PPid`、`Threads`、`VmSize`、`VmRSS`、`VmSwap`（无 swap 恒为 0）、`SigQ`、五组 64 位信号掩码、四组 `Uid`/`Gid`、`Groups`、五组能力集与 `NoNewPrivs`。
 - **`maps` 内存映射表**：在地址空间门控（MM gate）内一次性捕获所有 VMA 元数据与后备 OFD 引用，随后在门控外渲染路径与文件标识；自动标注 `[heap]`、`[stack]`、`[vdso]` 与已删除文件的 `(deleted)` 后缀，换行转义为 `\012`。
 - **`io` 输入输出记账**：进程目录汇总整个线程组（含已退出成员与已回收子进程），线程目录仅报告单线程，涵盖 `rchar`、`wchar`、`syscr`、`syscw`、`read_bytes`、`write_bytes` 与截断撤脏记账 `cancelled_write_bytes`。
