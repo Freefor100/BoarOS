@@ -157,7 +157,8 @@ if args.msix:
     if args.arch == 'loongarch':
         expected[0x08, 0] = 0  # The VirtIO PCI root has its own vector.
     if not shared:
-        data_irqs = {(0x18, i): i - 1 for i in range(1, queues + 1)}
+        targets = min(4, args.cpus) if args.arch == 'loongarch' else args.cpus
+        data_irqs = {(0x18, i): (i - 1) % targets for i in range(1, queues + 1)}
         if not data_irqs.keys() & routes.keys():
             raise RuntimeError(f'no NVMe I/O message interrupts: {log}')
         if args.queue_test:
