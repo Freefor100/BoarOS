@@ -107,7 +107,8 @@ static err_t tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb);
 static void tcp_receive(struct tcp_input_state *rx, struct tcp_pcb *pcb);
 static void tcp_parseopt(struct tcp_input_state *rx, struct tcp_pcb *pcb);
 
-static void tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb);
+static void tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
+                 struct tcp_pcb *reopen, unsigned tw_owner);
 static void tcp_timewait_input(struct tcp_input_state *rx, struct tcp_pcb *pcb);
 
 static int tcp_input_delayed_close(struct tcp_input_state *rx, struct tcp_pcb *pcb);
@@ -371,6 +372,35 @@ tcp_input_listener(const struct tcp_input_state *rx)
   return pcb;
 }
 
+/* The old receive edge excludes delayed SYNs. Separate the new send
+ * sequence space by a full unscaled window, as in tcp_timewait_state_process. */
+static u32_t
+tcp_reopen_iss(struct tcp_pcb *pcb)
+{
+  u32_t iss = pcb->snd_nxt + 65535U + 2U;
+  tcp_abandon(pcb, 0);
+  return iss ? iss : 1U;
+}
+
+#if BOAROS_USER_SMP
+int
+boaros_lwip_tcp_timewait_syn(struct tcp_input_state *rx, int listening, u32_t *iss)
+{
+  for (struct tcp_pcb *pcb = tcp_tw_pcbs; pcb; pcb = pcb->next) {
+    if (!tcp_tuple_matches(pcb, rx, rx->tcphdr->src, rx->tcphdr->dest, netif_get_index(rx->inp)))
+      continue;
+    if (!listening || !TCP_SEQ_GT(rx->seqno, pcb->rcv_nxt)) {
+      tcp_timewait_input(rx, pcb);
+      return 0;
+    }
+    *iss = tcp_reopen_iss(pcb);
+    return 1;
+  }
+  /* The old entry expired between routing and taking the owner lock. */
+  return listening;
+}
+#endif
+
 /**
  * The initial input processing of TCP. It verifies the TCP header, demultiplexes
  * the segment between the PCBs and passes it on to tcp_process(), which implements
@@ -384,7 +414,7 @@ static void
 tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
     const ip_addr_t *src, const ip_addr_t *dst, struct tcp_pcb **owner_bucket,
     const void *network,u16_t network_length,const u32_t *ack_series,unsigned ack_count,
-    struct tcp_pcb *qualified, unsigned data_count, u32_t data_window_seq, u16_t data_mss)
+    struct tcp_pcb *qualified, unsigned data_count, u32_t data_window_seq, u16_t data_mss, unsigned tw_owner)
 {
   struct tcp_input_state scratch;
   struct tcp_input_state *rx = &scratch;
@@ -488,6 +518,8 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
   }
 
   if (pcb == NULL) {
+    struct tcp_pcb_listen *lpcb = NULL;
+    struct tcp_pcb *reopen = NULL;
     /* If it did not go to an active connection, we check the connections
        in the TIME-WAIT state. */
     for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
@@ -503,6 +535,13 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
           pcb->local_port == lwip_ntohs(rx->tcphdr->dest) &&
           ip_addr_eq(&pcb->remote_ip, rx->src) &&
           ip_addr_eq(&pcb->local_ip, rx->dst)) {
+        if (!owner_bucket &&
+            (TCPH_FLAGS(rx->tcphdr) & (TCP_SYN|TCP_ACK|TCP_RST|TCP_FIN)) == TCP_SYN &&
+            TCP_SEQ_GT(lwip_ntohl(rx->tcphdr->seqno), pcb->rcv_nxt) &&
+            (lpcb = tcp_input_listener(rx)) != NULL) {
+          reopen = pcb;
+          break;
+        }
         /* We don't really care enough to move this PCB to the front
            of the list since we are not very likely to receive that
            many segments for connections in TIME-WAIT. */
@@ -525,7 +564,16 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
      * can use the ordinary IP path; do not reset from the old owner. */
     if (owner_bucket) goto dropped;
 
-    struct tcp_pcb_listen *lpcb = tcp_input_listener(rx);
+    if (!lpcb) lpcb = tcp_input_listener(rx);
+#if BOAROS_USER_SMP
+    if (!lpcb && tw_owner) {
+      u32_t unused = 0;
+      if (tcp_prepare_input(rx,p,hdrlen_bytes))
+        (void)boaros_lwip_tcp_reopen(tw_owner,rx,0,&unused);
+      pbuf_free(p);
+      return;
+    }
+#endif
     if (lpcb != NULL) {
       LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for LISTENing connection.\n"));
       if (!boaros_lwip_tcp_ingress_filter((struct tcp_pcb *)lpcb,p,inp,IP_IS_V6(dst),network,network_length,hdrlen_bytes) ||
@@ -535,7 +583,7 @@ tcp_input_on(struct pbuf *p, struct netif *inp, struct netif *dest,
                                      rx->tcphdr_opt1len, rx->tcphdr_opt2, p) == ERR_OK)
 #endif
       {
-        tcp_listen_input(rx, lpcb);
+        tcp_listen_input(rx, lpcb, reopen, tw_owner);
       }
       pbuf_free(p);
       return;
@@ -840,7 +888,7 @@ tcp_receive_train(struct pbuf *const packets[], unsigned count,
     pbuf_cat(head,packets[i]);
   }
   if (push) TCPH_SET_FLAG(first,TCP_PSH);
-  tcp_input_on(head,inp,NULL,src,dst,owner_bucket,NULL,0,NULL,0,pcb,frames,data_window_seq,(u16_t)mss);
+  tcp_input_on(head,inp,NULL,src,dst,owner_bucket,NULL,0,NULL,0,pcb,frames,data_window_seq,(u16_t)mss, 0);
   return frames;
 #endif
 }
@@ -895,7 +943,7 @@ tcp_ack_train(struct pbuf *const packets[], unsigned count,
   /* Use the queue prefix already owned by this CPU. tcp_receive accounts
    * for each advancing ACK's congestion credit and releases buffers once. */
   for (unsigned i = 0; i + 1 < frames; i++) pbuf_free(packets[i]);
-  tcp_input_on(packets[frames - 1],inp,NULL,src,dst,owner_bucket,NULL,0,acks,frames,pcb,0,0,0);
+  tcp_input_on(packets[frames - 1],inp,NULL,src,dst,owner_bucket,NULL,0,acks,frames,pcb,0,0,0, 0);
   return frames;
 #endif
 }
@@ -947,7 +995,7 @@ tcp_serial_data_flush(void)
     } else {
       tcp_input_on(tcp_serial_data.packets[i],tcp_serial_data.inp,tcp_serial_data.dest,
           &tcp_serial_data.src,&tcp_serial_data.dst,NULL,tcp_serial_data.network[i],
-          IP_HLEN,NULL,0,NULL,0,0,0);
+          IP_HLEN,NULL,0,NULL,0,0,0, 0);
       i++;
     }
   }
@@ -981,7 +1029,7 @@ boaros_lwip_tcp_ack_batch_flush(void)
   tcp_serial_acks.count = 0;
   tcp_input_on(tcp_serial_acks.packet, tcp_serial_acks.inp, tcp_serial_acks.dest,
                &tcp_serial_acks.src, &tcp_serial_acks.dst, NULL, tcp_serial_acks.network,
-               IP_HLEN, tcp_serial_acks.acknowledgments, count, NULL, 0, 0, 0);
+               IP_HLEN, tcp_serial_acks.acknowledgments, count, NULL, 0, 0, 0, 0);
   tcp_serial_acks.active = active;
 }
 
@@ -1187,7 +1235,10 @@ tcp_input(struct pbuf *p, struct netif *inp)
 {
   const ip_addr_t *src = ip_current_src_addr(), *dst = ip_current_dest_addr();
 #ifdef BOAROS_LWIP_TCP_CONTEXT
-  if (boaros_lwip_parallel_enabled() && boaros_lwip_tcp_dispatch(p, inp, src, dst)) return;
+  int dispatch = boaros_lwip_parallel_enabled() ? boaros_lwip_tcp_dispatch(p, inp, src, dst) : 0;
+  if (dispatch > 0) return;
+#else
+  int dispatch = 0;
 #endif
   u16_t network_length = ip_current_header_tot_len();
   const unsigned char *network = (const unsigned char *)ip_next_header_ptr() - network_length;
@@ -1207,7 +1258,7 @@ tcp_input(struct pbuf *p, struct netif *inp)
     return;
   }
 #endif
-  tcp_input_on(p, inp, ip_current_netif(), src, dst, NULL, network, network_length, NULL, 0, NULL, 0, 0, 0);
+  tcp_input_on(p, inp, ip_current_netif(), src, dst, NULL, network, network_length, NULL, 0, NULL, 0, 0, 0, (unsigned)-dispatch);
 }
 
 #if BOAROS_USER_SMP
@@ -1216,7 +1267,7 @@ boaros_lwip_tcp_input_packet(struct pbuf *p, struct netif *inp,
     const ip_addr_t *src, const ip_addr_t *dst, const void *network, u16_t network_length,
     struct tcp_pcb **owner_bucket)
 {
-  tcp_input_on(p, inp, NULL, src, dst, owner_bucket, network, network_length, NULL, 0, NULL, 0, 0, 0);
+  tcp_input_on(p, inp, NULL, src, dst, owner_bucket, network, network_length, NULL, 0, NULL, 0, 0, 0, 0);
 }
 #endif
 
@@ -1255,7 +1306,8 @@ tcp_input_delayed_close(struct tcp_input_state *rx, struct tcp_pcb *pcb)
  * @param rx input segment and parsing state
  */
 static void
-tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
+tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
+                 struct tcp_pcb *reopen, unsigned tw_owner)
 {
   struct tcp_pcb *npcb;
   u32_t iss;
@@ -1284,6 +1336,14 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
       return;
     }
 #endif /* TCP_LISTEN_BACKLOG */
+    /* Checksums, header lengths, listener filtering and backlog admission
+     * must succeed before an old incarnation can surrender its tuple. */
+    u32_t reopen_iss = reopen ? tcp_reopen_iss(reopen) : 0;
+#if BOAROS_USER_SMP
+    if (tw_owner && !boaros_lwip_tcp_reopen(tw_owner, rx, 1, &reopen_iss)) return;
+#else
+    LWIP_UNUSED_ARG(tw_owner);
+#endif
     npcb = tcp_alloc(pcb->prio);
     /* If a new PCB could not be created (probably due to lack of memory),
        we don't do anything, but rely on the sender will retransmit the
@@ -1316,7 +1376,7 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb)
     npcb->boaros_segs_in = 1; /* SYN creating this passive endpoint */
 #endif
     npcb->rcv_ann_right_edge = npcb->rcv_nxt;
-    iss = tcp_next_iss(npcb);
+    iss = reopen_iss ? reopen_iss : tcp_next_iss(npcb);
     npcb->snd_wl2 = iss;
     npcb->snd_nxt = iss;
     npcb->lastack = iss;

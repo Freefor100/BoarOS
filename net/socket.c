@@ -2614,7 +2614,7 @@ static uint32_t tcp_pcb_hash(const struct tcp_pcb *pcb)
 
 static unsigned tcp_route(const ip_addr_t *src,uint16_t sport,const ip_addr_t *dst,
                           uint16_t dport,const struct netif *input,uint8_t *route_bucket,
-                          int *established)
+                          int *state)
 {
     unsigned bucket=tcp_flow_hash(src,sport,dst,dport)%TCP_ROUTE_BUCKETS;
     *route_bucket=(uint8_t)bucket;
@@ -2623,7 +2623,7 @@ static unsigned tcp_route(const ip_addr_t *src,uint16_t sport,const ip_addr_t *d
         if (p->local_port==dport && p->remote_port==sport &&
             ip_addr_cmp(&p->local_ip,dst) && ip_addr_cmp(&p->remote_ip,src) &&
             (p->netif_idx==NETIF_NO_INDEX || p->netif_idx==netif_get_index(input))) {
-            *established = tcp_get_state(p) == ESTABLISHED;
+            *state = tcp_get_state(p);
             return p->boaros_owner;
         }
     return 0;
@@ -2631,11 +2631,11 @@ static unsigned tcp_route(const ip_addr_t *src,uint16_t sport,const ip_addr_t *d
 
 static unsigned tcp_packet_cpu(struct pbuf *p,const struct netif *input,
                                const ip_addr_t *src,const ip_addr_t *dst,uint8_t *route_bucket,
-                               int *established)
+                               int *state)
 {
     if (p->len<TCP_HLEN) return 0;
     const struct tcp_hdr *hdr=p->payload;
-    return tcp_route(src,lwip_ntohs(hdr->src),dst,lwip_ntohs(hdr->dest),input,route_bucket,established);
+    return tcp_route(src,lwip_ntohs(hdr->src),dst,lwip_ntohs(hdr->dest),input,route_bucket,state);
 }
 
 static int tcp_queue_input_locked(struct socket_tcp_owner *owner,struct pbuf *p,struct netif *input,
@@ -2801,22 +2801,39 @@ static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct soc
     return ordered;
 }
 
+/* The default owner keeps the listener and input packet stable. Drop the IP
+ * lock before entering the shard, just as for connection promotion. Only
+ * the sequence number crosses back, never a pointer to a retired PCB. */
+static int tcp_reopen(unsigned cpu,struct tcp_input_state *rx,int listening,uint32_t *iss)
+{
+    struct kernel_lock_guard *ip=boaros_lwip_ip_drop_current();
+    if (!ip) return 0;
+    struct kernel_socket_protocol_scope scope;
+    (void)tcp_owner_lock(&scope,tcp_owner_at(cpu),0);
+    int open=boaros_lwip_tcp_timewait_syn(rx,listening,iss);
+    kernel_socket_protocol_leave(&scope);
+    boaros_lwip_ip_lock(ip);
+    return open;
+}
+
 static int tcp_dispatch(struct pbuf *p,struct netif *input,const ip_addr_t *src,const ip_addr_t *dst)
 {
     if (input->boaros_netns || kernel_veth_is_interface(input) ||
         !__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE)) return 0;
     uint8_t bucket;
-    int established;
-    unsigned cpu=tcp_packet_cpu(p,input,src,dst,&bucket,&established);
+    int state;
+    unsigned cpu=tcp_packet_cpu(p,input,src,dst,&bucket,&state);
     if (!cpu) return 0;
     const struct tcp_hdr *header = p->payload;
     unsigned flags=TCPH_FLAGS(header), head_bytes=TCPH_HDRLEN_BYTES(header);
+    if (state==TIME_WAIT && (flags & (TCP_SYN|TCP_ACK|TCP_RST|TCP_FIN))==TCP_SYN)
+        return -(int)cpu;
     int ack_only = flags == TCP_ACK && head_bytes == p->tot_len;
     struct socket_tcp_owner *owner=tcp_owner_at(cpu);
     /* Serve an isolated short exchange in one context. Backlogged input
      * stays on the owner so independent flows can be processed in parallel. */
     int shutdown_control=(flags==(TCP_ACK|TCP_FIN) || ack_only) && head_bytes==p->tot_len;
-    if ((established || shutdown_control) && p->tot_len <= TCP_HLEN + 256U + 40U && input->hwaddr_len &&
+    if ((state==ESTABLISHED || shutdown_control) && p->tot_len <= TCP_HLEN + 256U + 40U && input->hwaddr_len &&
         !(p->flags & PBUF_FLAG_BOAROS_RX_BACKLOG) &&
         __atomic_load_n(&owner->waiting, __ATOMIC_RELAXED)) {
         int short_data = (flags & ~TCP_PSH) == TCP_ACK && head_bytes >= TCP_HLEN &&
@@ -3167,8 +3184,8 @@ static void socket_tcp4_feedback(struct netif *input,const ip_addr_t *local,cons
 {
 #if BOAROS_USER_SMP
     uint8_t bucket;
-    int established;
-    unsigned cpu=tcp_route(remote,ports[1],local,ports[0],input,&bucket,&established);
+    int state;
+    unsigned cpu=tcp_route(remote,ports[1],local,ports[0],input,&bucket,&state);
     if (cpu) {
         struct socket_tcp_owner *owner=tcp_owner_at(cpu);
         struct kernel_lock_guard *ip=boaros_lwip_ip_drop_current();
@@ -9992,7 +10009,7 @@ void kernel_socket_network_initialize(void)
             .udp_multicast_receive=socket_udp_multicast_receive,.netif_removed=socket_netif_removed,
             .udp4_sent=socket_udp4_sent,.udp4_error_match=socket_udp4_error_match,.icmp4_error=socket_icmp4_error,
 #if BOAROS_USER_SMP
-            .tcp_context = tcp_context, .tcp_dispatch = tcp_dispatch,
+            .tcp_context = tcp_context, .tcp_dispatch = tcp_dispatch, .tcp_reopen = tcp_reopen,
             .pcb_forget = tcp_pcb_forget, .pcb_timewait = tcp_pcb_timewait,
             .reclaim_remote_timewait = tcp_reclaim_remote_timewait,
             .tcp_conflict = tcp_route_conflict,

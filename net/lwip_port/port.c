@@ -497,6 +497,8 @@ void boaros_lwip_tcp_timewait_free(struct tcp_pcb *pcb)
 { if (protocol_hooks.timewait_free) protocol_hooks.timewait_free(pcb); }
 struct boaros_lwip_tcp_context *boaros_lwip_tcp_context_lookup(void)
 { return protocol_hooks.tcp_context ? protocol_hooks.tcp_context() : 0; }
+int boaros_lwip_tcp_reopen(unsigned owner, struct tcp_input_state *rx, int listening, uint32_t *iss)
+{ return protocol_hooks.tcp_reopen(owner,rx,listening,iss); }
 int boaros_lwip_tcp_dispatch(struct pbuf *p, struct netif *inp, const struct ip_addr *src, const struct ip_addr *dst)
 { return protocol_hooks.tcp_dispatch ? protocol_hooks.tcp_dispatch(p,inp,src,dst) : 0; }
 int boaros_lwip_tcp_local_output(const struct tcp_pcb *pcb, struct pbuf *p, struct netif *netif,

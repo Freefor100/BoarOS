@@ -2553,6 +2553,70 @@ static void tcp_shard_caller(void)
     puts("PASS TCP control: create, connect, accept, half-close and release on a secondary CPU");
 }
 
+static void tcp_reconnect_syn(struct tcp_pcb *old, uint32_t seq, int corrupt)
+{
+    struct netif *loop=loopback_netif();
+    struct pbuf *p=tcp_lookup_test_packet(old,loop);
+    /* Inject a wire packet with checksum validation, even on the test
+     * loopback interface whose locally generated packets omit it. */
+    uint16_t checks=loop->chksum_flags;
+    loop->chksum_flags=NETIF_CHECKSUM_ENABLE_ALL;
+    struct tcp_hdr *h=p->payload;
+    TCPH_HDRLEN_FLAGS_SET(h,5,TCP_SYN);
+    h->seqno=lwip_htonl(seq);
+    h->ackno=h->chksum=0;
+    h->chksum=ip_chksum_pseudo(p,IP_PROTO_TCP,p->tot_len,&old->remote_ip,&old->local_ip);
+    if (corrupt) h->chksum^=1;
+    struct ip_globals saved=ip_data;
+    ip_data.current_ip4_header=(void *)((unsigned char *)p->payload-IP_HLEN);
+    ip_data.current_ip_header_tot_len=IP_HLEN;
+    ip_data.current_netif=ip_data.current_input_netif=loop;
+    ip_addr_copy(ip_data.current_iphdr_src,old->remote_ip);
+    ip_addr_copy(ip_data.current_iphdr_dest,old->local_ip);
+    tcp_input(p,loop);
+    loop->chksum_flags=checks;
+    ip_data=saved;
+}
+
+static void tcp_timewait_reopen(void)
+{
+    struct kernel_socket *listener=NULL,*client=NULL,*server=NULL;
+    connected_pair(&listener,&client,&server);
+    struct socket_tcp_owner *owner=tcp_lookup_test_start();
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    CHECK(tcp_promote(server,&scope));
+    tcp_abandon(client->tcp,0);
+    kernel_socket_protocol_leave(&scope);
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    struct tcp_pcb *old=server->tcp;
+    TCP_RMV_ACTIVE(old);
+    tcp_set_state(old,TIME_WAIT);
+    boaros_lwip_tcp_pcb_timewait(old);
+    boaros_lwip_tcp_timewait_register(old);
+    uint32_t edge=old->rcv_nxt,iss=old->snd_nxt+65537U;
+    kernel_socket_protocol_leave(&scope);
+
+    kernel_socket_protocol_enter(&scope);
+    tcp_reconnect_syn(old,edge+1,1);
+    CHECK(server->tcp==old && owner->context.timewait==old);
+    tcp_reconnect_syn(old,edge-1,0);
+    CHECK(server->tcp==old && owner->context.timewait==old);
+    tcp_reconnect_syn(old,edge+1,0);
+    CHECK(!server->tcp && !owner->context.timewait);
+    CHECK(tcp_active_pcbs && tcp_active_pcbs->state==SYN_RCVD &&
+          tcp_active_pcbs->rcv_nxt==edge+2 && tcp_active_pcbs->lastack==iss);
+    tcp_abandon(tcp_active_pcbs,0);
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(server);
+    kernel_socket_destroy(client);
+    kernel_socket_destroy(listener);
+    (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,0});
+    CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
+    tcp_owner_count=0;
+    puts("PASS TCP reconnect: invalid and stale SYN retain TIME_WAIT, a newer SYN restarts the handshake");
+}
+
 static void tcp_timewait_order(void)
 {
     kernel_socket_network_initialize();
@@ -8477,6 +8541,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
     else if (!strcmp(argv[1], "tcp-shard-caller")) tcp_shard_caller();
     else if (!strcmp(argv[1], "tcp-timewait-order")) tcp_timewait_order();
+    else if (!strcmp(argv[1], "tcp-timewait-reopen")) tcp_timewait_reopen();
     else if (!strcmp(argv[1], "tcp-owner-lookup")) tcp_owner_lookup();
     else if (!strcmp(argv[1], "tcp-owner-train")) tcp_receive_train_contract(1);
     else if (!strcmp(argv[1], "tcp-owner-placement")) tcp_owner_placement();
