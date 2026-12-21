@@ -919,16 +919,36 @@ static enum kernel_wait_wake_reason wait_for_progress(
     if (reason == KERNEL_WAIT_TIMEOUT && device_live(device)) collect_used_locked(device);
     return reason;
 }
-static void block_irq_queue(struct virtio_block_device *device, bool shared)
+/* The disk lock protects every last_used. Sample after interrupt acknowledgement
+ * so a completion beyond this snapshot has its own interrupt. Polling may drain
+ * any selected ring before we return to it, so only retain queue indices. */
+static unsigned completed_rings(struct virtio_block_device *disk)
+{
+    unsigned ready = 0;
+    for (unsigned i = 0; i < disk->queue_count; ++i) {
+        const struct virtio_split_queue *q = &block_queue(disk, i)->queue;
+        if (q->used->index != q->last_used) ready |= 1U << i;
+    }
+    return ready;
+}
+
+static unsigned block_irq_queue(struct virtio_block_device *device, bool shared)
 {
     struct block_irq_wakes wakes;
     wakes.count = 0;
+    unsigned remaining = 0;
     {
         KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
         if (!shared || !device->queue_index) device->statistics.interrupts++;
         uint32_t pending = shared && device->queue_index ? 0 : acknowledge_interrupt(device);
-        if (device_live(device))
-            harvest_used(device, pending, BOAROS_MAX_CPUS > 1 ? &wakes : NULL);
+        if (!device_live(device)) return 0;
+        if (shared && !device->queue_index && device->queue_count > 1) {
+            unsigned ready = completed_rings(device);
+            if (!ready) return 0;
+            device = block_queue(device, first_descriptor(ready));
+            remaining = ready & (ready - 1);
+        }
+        harvest_used(device, pending, BOAROS_MAX_CPUS > 1 ? &wakes : NULL);
     }
     /* Each detached notification owns only the original task and wait
      * generation. The request slot and its queue can now be reused. */
@@ -939,6 +959,7 @@ static void block_irq_queue(struct virtio_block_device *device, bool shared)
         kernel_cost_add_tag(wake->tag, COST_IO_COMPLETE_TO_READY, kernel_cost_clock() - wake->completed);
 #endif
     }
+    return remaining;
 }
 static void block_queue_irq(void *owner)
 {
@@ -948,8 +969,11 @@ static void block_queue_irq(void *owner)
 static void block_irq(void *owner)
 {
     struct virtio_block_device *disk = owner;
-    for (unsigned i = 0; i < disk->queue_count; ++i)
-        block_irq_queue(block_queue(disk, i), true);
+    unsigned remaining = block_irq_queue(disk, true);
+    while (remaining) {
+        block_irq_queue(block_queue(disk, first_descriptor(remaining)), true);
+        remaining &= remaining - 1;
+    }
 }
 
 int virtio_block_enable_irq(struct virtio_block_device *device, uint32_t source)

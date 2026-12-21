@@ -1969,9 +1969,77 @@ static void partition_sector_overlap(void)
     assert(!(dependencies[1] & pending) && (dependencies[2] & pending));
 }
 
+static struct virtio_used_ring shared_used[4];
+
+static uint32_t shared_ack(void *context)
+{
+    (void)context;
+    ack_calls++;
+    return 1;
+}
+
+/* Publish a third completion after the first queue snapshot. The next
+ * interrupt must find it even though the previous interrupt skipped it. */
+static void complete_late_ring(void)
+{
+    shared_used[2].index = 1;
+}
+
+static void shared_irq_case(void)
+{
+    static struct virtio_block_device devices[4];
+    static unsigned char storage[4][VIRTIO_REQUEST_HEADER_OFFSET+REQUEST_STRIDE]
+        __attribute__((aligned(64)));
+    struct virtio_block_device *disk = devices;
+    kernel_raw_lock_init(&disk->metadata,KERNEL_RAW_RANK_OBJECT);
+    disk->state=VIRTIO_BLOCK_STATE_LIVE;
+    disk->transport.ops.ack_interrupt=shared_ack;
+    disk->queue_count=4;
+    disk->extra_queues=&devices[1];
+    for (unsigned i=0; i<4; ++i) {
+        struct virtio_block_device *d=&devices[i];
+        if (i) d->disk=disk;
+        d->queue_index=i;
+        d->queue_memory=storage[i];
+        d->queue_size=d->queue.size=8;
+        d->queue.index_mask=7;
+        d->queue.used=&shared_used[i];
+        struct block_request *r=request_at(d,0);
+        r->completion=&r->done;
+        r->state=2;
+        r->wire.header.type=VIRTIO_BLOCK_REQUEST_OUT;
+        d->queue.inflight=1;
+        d->queue.claimed=1;
+        d->queue.owners[0].token=r;
+        d->queue.owners[0].mask=1;
+        d->queue.owners[0].max_length=1;
+        shared_used[i].ring[0].length=1;
+    }
+    unsigned acks=ack_calls, snapshots=completion_snapshots;
+    shared_used[1].index=shared_used[3].index=1;
+    after_snapshot=complete_late_ring;
+    block_irq(disk);
+    assert(ack_calls==acks+1 && completion_snapshots==snapshots+2);
+    assert(devices[0].queue.inflight && !devices[1].queue.inflight &&
+        devices[2].queue.inflight && !devices[3].queue.inflight);
+    block_irq(disk);
+    block_irq(disk);
+    assert(!devices[2].queue.inflight && completion_snapshots==snapshots+3);
+    shared_used[0].index=1;
+    block_irq(disk);
+    assert(ack_calls==acks+4 && completion_snapshots==snapshots+4);
+    for (unsigned i=0; i<4; ++i)
+        assert(request_at(&devices[i],0)->state==3 && !devices[i].queue.claimed);
+    puts("PASS shared IRQ: sparse, late, duplicate and last completions");
+}
+
 int main(int argc, char **argv)
 {
     partition_sector_overlap();
+    if (argc==1 || (argc==2 && !strcmp(argv[1],"shared-irq"))) {
+        shared_irq_case();
+        if (argc==2) return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"cross-cpu")) {
         cross_cpu_notification_case(1);cross_cpu_notification_case(2);return 0;
     }
