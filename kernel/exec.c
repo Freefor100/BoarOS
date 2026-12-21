@@ -158,8 +158,7 @@ static enum kernel_exec_status drain_attached_transaction(
     if (transaction->state == KERNEL_EXEC_TRANSACTION_PREPARED) {
         return KERNEL_EXEC_STATUS_STATE;
     }
-    /* A previous commit may still own a SysV mapping or a descriptor whose
-     * backend cleanup must be retried by the lifecycle executor. */
+    /* Retry backends that retained ownership after a previous commit. */
     KERNEL_SERVICE_SCOPE(service);
     status = kernel_exec_transaction_cleanup(transaction);
     if (status != KERNEL_EXEC_STATUS_OK) {

@@ -497,6 +497,9 @@ static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cp
     struct kernel_wait_cursor joined;
     struct kernel_ptrace_notice traced;
     int notify = 0,trace_notify=0;
+#if BOAROS_MAX_CPUS > 1
+    int remote_cleanup = 0;
+#endif
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         KERNEL_RUN_SET(runs);
@@ -505,12 +508,23 @@ static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cp
         scheduler_cpu_time_switch_finish(cpu);
         cpu->switch_previous = 0;
         kernel_wait_switch_finish_locked(previous);
+#if BOAROS_MAX_CPUS > 1
+        /* A remote reaper can run before the old CPU switches stacks.
+         * Notify only after on_cpu has cleared, under the same protection
+         * as the reaper's final readiness check. */
+        if (previous->state == KERNEL_THREAD_STATE_EXITED && scheduler.cleanup_task &&
+            scheduler.cleanup_task->cpu_mask != (1U << cpu->logical_id))
+            remote_cleanup = kernel_wait_queue_registrations(&scheduler.cleanup_queue) != 0;
+#endif
         trace_notify=kernel_ptrace_switch_finish_locked(previous,&traced);
         if (previous->state == KERNEL_THREAD_STATE_EXITED && previous->join)
             notify = kernel_wait_cursor_prepare(&previous->join->waiters, &joined);
     }
     if (notify) kernel_wait_cursor_wake(&joined, 1);
     if (trace_notify) kernel_ptrace_switch_notify(&traced);
+#if BOAROS_MAX_CPUS > 1
+    if (remote_cleanup) kernel_scheduler_notify_cleanup();
+#endif
 }
 
 void kernel_scheduler_switch_finish(void)

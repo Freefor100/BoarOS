@@ -1758,7 +1758,6 @@ enum kernel_files_status kernel_files_close_range(struct kernel_files *files,
 enum kernel_files_status kernel_files_close_on_exec(struct kernel_files *files)
 {
     if (!kernel_files_is_live(files)) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    kernel_assert_service_context();
     if (change_fd_range(files, 0, UINT32_MAX, FD_RANGE_CLOSE_ON_EXEC, kernel_task_current()))
         __builtin_trap();
     return kernel_files_drain_file_cleanup(files);
