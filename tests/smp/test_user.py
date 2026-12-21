@@ -24,6 +24,15 @@ class UserReport(unittest.TestCase):
         for hart in range(cpus):
             lines.append(f'BoarOS: USER SMP hart=0x{hart:x} traps=0x20 returns=0x20 local-irqs=0x2 syscalls=0x{15 if hart==0 else 7:x}')
         return '\n'.join(lines)
+    def test_explicit_poweroff_requires_completed_cases_and_released_owners(self):
+        lines=self.valid().splitlines()
+        text='\n'.join(line for line in lines if 'PID 1 exited' not in line)
+        text+='\nBoarOS: task stacks released=0x20 min-free=0x2100\n'
+        text+='BoarOS: root owners released; reboot action=poweroff command=\n'
+        runner.validate(text,2,True)
+        for marker in ('USER-SMP END','task stacks released','root owners released','poweroff'):
+            with self.subTest(marker=marker),self.assertRaises(RuntimeError):
+                runner.validate(text.replace(marker,'missing'),2,True)
     def test_exact_stream_and_real_harts(self):
         for cpus in range(1,9):self.assertEqual(len(runner.validate(self.valid(cpus),cpus,True)),len(runner.CASES)+2)
     def test_dynamic_profile_requires_the_dso_tls_observation(self):

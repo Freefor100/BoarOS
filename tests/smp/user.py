@@ -32,7 +32,7 @@ def results(text, cpus, dynamic=False, dynamic_case=DYNAMIC_CASE):
 
 def validate(text, cpus, boaros, dynamic=False):
     rows=results(text,cpus,dynamic)
-    validate_execution(text,cpus,boaros,require_parallel=True)
+    validate_execution(text,cpus,boaros,require_parallel=True,allow_poweroff=True)
     return rows
 
 def validate_execution(text,cpus,boaros,require_parallel=False,allow_poweroff=False):
@@ -145,7 +145,7 @@ def main():
                     if args.smoke:
                         marker=f'USER-SMP SMOKE cpus={cpus} PASS'
                         if text.replace('\r','').splitlines().count(marker)!=1:raise RuntimeError('incomplete per-CPU smoke')
-                        validate_execution(text,cpus,target=='boaros')
+                        validate_execution(text,cpus,target=='boaros',allow_poweroff=True)
                         rows=[marker]
                     elif expected is None:rows=validate(text,cpus,target=='boaros',dynamic=bool(args.loader))
                     else:
