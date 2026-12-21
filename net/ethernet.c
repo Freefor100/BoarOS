@@ -59,7 +59,10 @@ struct kernel_network {
     uint8_t stopping;
     struct netif interface;
     struct network_rx rx[VIRTIO_NET_RX_BUFFERS];
-    /* Callers hold the outer network protocol scope through delivery. */
+#if BOAROS_USER_SMP
+    unsigned receiving;
+    struct pbuf *wire[KERNEL_NETWORK_RECEIVE_BATCH];
+#endif
     struct virtio_net_frame receive_frames[KERNEL_NETWORK_RECEIVE_BATCH];
     struct kernel_heap *heap;
     uint64_t capacity_generation;
@@ -598,6 +601,36 @@ static unsigned igb_receive_inline(struct network_igb_area *area, unsigned budge
     return received;
 }
 
+static struct pbuf *frame_buffer(struct kernel_network *n,const struct virtio_net_frame *frame,
+                                 int budgeted,int backlogged)
+{
+    const unsigned char *data=frame->data;
+    struct pbuf *p;
+    int lent = frame->lent ? 1 : !virtio_net_lend(n->device, frame->buffer);
+    int borrowed = !lent && budgeted && udp_frame_can_borrow(n, frame);
+    if (lent || borrowed) {
+        struct network_rx *rx = &n->rx[frame->buffer];
+        rx->device = n->device; rx->buffer = frame->buffer; rx->custom.custom_free_function = rx_free;
+        p = pbuf_alloced_custom(PBUF_RAW, (u16_t)frame->size, PBUF_REF, &rx->custom,
+                               frame->data, (u16_t)frame->size);
+        if (!p) __builtin_trap();
+        p->boaros_udp_rx_borrowed=borrowed;
+    } else {
+        p = pbuf_alloc(PBUF_RAW, (u16_t)frame->size, PBUF_POOL);
+        if (!p) p=tcp_rx_burst_alloc(data,frame->size);
+        if (!p) return NULL;
+        if (pbuf_take(p, frame->data, frame->size) != ERR_OK) __builtin_trap();
+        n->device->statistics.copied_packets++; n->device->statistics.copied_bytes += frame->size;
+        virtio_net_release(n->device, frame->buffer);
+    }
+#if BOAROS_USER_SMP
+    if (backlogged) p->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
+#else
+    (void)backlogged;
+#endif
+    return p;
+}
+
 static void input_frame_owned(struct kernel_network *n, const struct virtio_net_frame *frame,
                               int backlogged)
 {
@@ -617,29 +650,8 @@ static void input_frame_owned(struct kernel_network *n, const struct virtio_net_
             (frame->size + PBUF_POOL_BUFSIZE - 1) / PBUF_POOL_BUFSIZE;
         if (!udp_capacity_after(loaned, loans, pool)) goto dropped;
     }
-    struct pbuf *p;
-    int lent = frame->lent ? 1 : !virtio_net_lend(n->device, frame->buffer);
-    int borrowed = !lent && budgeted && udp_frame_can_borrow(n, frame);
-    if (lent || borrowed) {
-        struct network_rx *rx = &n->rx[frame->buffer];
-        rx->device = n->device; rx->buffer = frame->buffer; rx->custom.custom_free_function = rx_free;
-        p = pbuf_alloced_custom(PBUF_RAW, (u16_t)frame->size, PBUF_REF, &rx->custom,
-                               frame->data, (u16_t)frame->size);
-        if (!p) __builtin_trap();
-        p->boaros_udp_rx_borrowed=borrowed;
-    } else {
-        p = pbuf_alloc(PBUF_RAW, (u16_t)frame->size, PBUF_POOL);
-        if (!p) p=tcp_rx_burst_alloc(data,frame->size);
-        if (!p) goto dropped;
-        if (pbuf_take(p, frame->data, frame->size) != ERR_OK) __builtin_trap();
-        n->device->statistics.copied_packets++; n->device->statistics.copied_bytes += frame->size;
-        virtio_net_release(n->device, frame->buffer);
-    }
-#if BOAROS_USER_SMP
-    if (backlogged) p->flags |= PBUF_FLAG_BOAROS_RX_BACKLOG;
-#else
-    (void)backlogged;
-#endif
+    struct pbuf *p=frame_buffer(n,frame,budgeted,backlogged);
+    if (!p) goto dropped;
     deliver_pbuf(&n->interface, p);
     return;
 dropped:
@@ -647,7 +659,7 @@ dropped:
     virtio_net_release(n->device, frame->buffer);
 }
 /* A caller with the network protocol scope may consume the receive FIFO. */
-static unsigned receive_inline(void *context)
+static unsigned receive_serialized(void *context)
 {
     struct kernel_network *n = context;
     if (n->igb) {
@@ -713,6 +725,49 @@ static unsigned receive_inline(void *context)
     return count;
 }
 
+static unsigned receive_inline(void *context)
+{
+#if BOAROS_USER_SMP
+    struct kernel_network *n=context;
+    if (n->device && boaros_lwip_parallel_enabled()) {
+        /* Inline assistance already holds the protocol mutex. Never wait for
+         * a receiver which may need that mutex to deliver a listener SYN. */
+        if (__atomic_exchange_n(&n->receiving,1,__ATOMIC_ACQUIRE)) return 0;
+        unsigned received=receive_serialized(n);
+        __atomic_store_n(&n->receiving,0,__ATOMIC_RELEASE);
+        return received;
+    }
+#endif
+    return receive_serialized(context);
+}
+
+#if BOAROS_USER_SMP
+/* Claim frames outside the default protocol mutex. Retain the receive
+ * token through fallback so another reader cannot overtake this batch. */
+static unsigned receive_parallel(struct kernel_network *n,unsigned *prefix)
+{
+    struct virtio_net_frame *frames=n->receive_frames;
+    unsigned count=virtio_net_receive_batch_lend(n->device,frames,KERNEL_NETWORK_RECEIVE_BATCH);
+    unsigned i=0;
+    for (;i<count;i++) {
+        const struct virtio_net_frame *f=&frames[i];
+        const unsigned char *data=f->data;
+        if (f->size<54 || f->size>PBUF_POOL_BUFSIZE || data[12]!=8 || data[13] ||
+            data[14]!=0x45 || data[23]!=6 || data[20]&0x3f || data[21] ||
+            memcmp(data,n->device->mac,6)) break;
+        kernel_socket_packet_ethernet(&n->interface,NULL,data,(uint16_t)f->size,0);
+        n->wire[i]=frame_buffer(n,f,0,count>=NETWORK_PARALLEL_POLL_MIN && f->more_ready);
+        if (!n->wire[i]) {
+            n->device->statistics.drops++;
+            virtio_net_release(n->device,f->buffer);
+        }
+    }
+    *prefix=i;
+    if (i) kernel_socket_tcp_input_batch(&n->interface,n->wire,i);
+    return count;
+}
+#endif
+
 static void device_failed(struct kernel_network *n)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq);
@@ -734,10 +789,16 @@ static void worker(void *context)
         kernel_socket_rights_service();
         int failed = virtio_net_poll_service(d);
         virtio_net_tx_release(d, kernel_socket_pbuf_free_batch, 0);
+        unsigned received = 0;
+#if BOAROS_USER_SMP
+        unsigned prefix=0;
+        int parallel=!failed && boaros_lwip_parallel_enabled() &&
+            !__atomic_exchange_n(&n->receiving,1,__ATOMIC_ACQUIRE);
+        if (parallel) received=receive_parallel(n,&prefix);
+#endif
         uintptr_t irq = arch_interrupt_save();
         struct kernel_socket_protocol_scope scope; kernel_socket_protocol_enter(&scope);
         struct virtio_net_progress state = virtio_net_get_progress(d);
-        unsigned received = 0;
         if (n->capacity_generation != state.tx_capacity_generation) {
             n->capacity_generation = state.tx_capacity_generation;
             kernel_socket_network_capacity();
@@ -746,8 +807,26 @@ static void worker(void *context)
             device_failed(n);
         } else {
             if (state.link_up) netif_set_link_up(&n->interface); else netif_set_link_down(&n->interface);
-            received = receive_inline(n);
+#if BOAROS_USER_SMP
+            if (!parallel)
+#endif
+                received = receive_inline(n);
         }
+#if BOAROS_USER_SMP
+        if (parallel) {
+            for (unsigned i=0;i<prefix;i++) {
+                if (!n->wire[i]) continue;
+                if (failed || state.failed) pbuf_free(n->wire[i]);
+                else deliver_pbuf(&n->interface,n->wire[i]);
+            }
+            for (unsigned i=prefix;i<received;i++) {
+                struct virtio_net_frame *frame=&n->receive_frames[i];
+                if (failed || state.failed) virtio_net_release(d,frame->buffer);
+                else input_frame_owned(n,frame,received>=NETWORK_PARALLEL_POLL_MIN && frame->more_ready);
+            }
+            __atomic_store_n(&n->receiving,0,__ATOMIC_RELEASE);
+        }
+#endif
         struct kernel_socket_service_result service = kernel_socket_service_owned(&scope,
             (struct kernel_socket_service_budget){16, 16, 1});
         /* Sustained input keeps polling active for the next turn. A short
@@ -872,6 +951,7 @@ static int network_start(struct kernel_network **owner, struct kernel_heap *heap
     boaros_lwip_object_bind_heap(heap);
     struct kernel_socket_protocol_scope saved; kernel_socket_protocol_enter(&saved);
     kernel_socket_network_initialize();
+    if (device) device->parallel_tx=boaros_lwip_parallel_enabled();
     if (device || igb) {
         ip4_addr_t address = {lwip_htonl(BOAROS_NET_IPV4)}, mask = {lwip_htonl(BOAROS_NET_NETMASK)}, gateway = {0};
         if (!netif_add(&n->interface, &address, &mask, &gateway, n, interface_init, ethernet_input)) {

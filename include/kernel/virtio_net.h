@@ -64,6 +64,7 @@ struct virtio_net_device {
     uint16_t rx_length[VIRTIO_NET_RX_BUFFERS];
     uint8_t rx_state[VIRTIO_NET_RX_BUFFERS], tx_state[VIRTIO_NET_BUFFERS];
     uint8_t mac[6], link_up, configured, irq_registered, stopping, failed, polling;
+    uint8_t parallel_tx;
     uint16_t loaned;
     /* The posted slot owns the payload until hardware completes it. A
      * retired payload reference can outlive that slot's descriptor storage. */
@@ -116,7 +117,8 @@ int virtio_net_send_copy(struct virtio_net_device *device, uint32_t size,
  * queue can hold the frame before it has a DMA slot. Needs indirect support. */
 int virtio_net_send_segments(struct virtio_net_device *device,
     const struct virtio_net_tx_segment *segments, unsigned count, void *owner, int more);
-/* Every accepted deferred send is covered by a flush at the end of its batch. */
+/* End a producer batch. While polling with outstanding sends, the worker
+ * can combine producer tails and publishes them before rearming interrupts. */
 void virtio_net_tx_flush(struct virtio_net_device *device);
 /* Detach a batch under the device lock, then pass the owner array to the
  * caller outside that lock. Abandon also detaches all accepted TX owners

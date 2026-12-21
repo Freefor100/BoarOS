@@ -1109,6 +1109,31 @@ static void test_batch_notify(unsigned version, unsigned tx_size)
     released_count = 0;
     assert(virtio_net_tx_release(&d, collect_owner, 0) == 2);
     assert(released_owner[0] == &owner[0] && released_owner[1] == &owner[1]);
+
+    /* A lone producer ends its own batches even while polling. */
+    assert(!virtio_net_poll_service(&d));
+    for (unsigned i=0;i<2;i++) assert(!virtio_net_send_segments(&d,&seg,1,&owner[i],0));
+    assert(!d.tx_count && queues[1].pending_count==2);
+    for (unsigned i=0;i<2;i++) complete(1,next_head(1),0,0);
+    assert(!virtio_net_service(&d));
+    released_count=0;
+    assert(virtio_net_tx_release(&d,collect_owner,0)==2);
+
+    /* Two producers end their batches independently. An active poller
+     * delivers the tail before sleeping even if no new packet arrives. */
+    d.parallel_tx=1;
+    assert(!virtio_net_poll_service(&d));
+    assert(!virtio_net_send_segments(&d,&seg,1,&owner[0],0));
+    assert(!virtio_net_send_segments(&d,&seg,1,&owner[1],0));
+    virtio_net_tx_flush(&d);
+    assert(d.tx_count==1 && queues[1].pending_count==1);
+    assert(!virtio_net_service(&d) && !d.polling);
+    assert(!d.tx_count && queues[1].pending_count==2);
+    for (unsigned i=0; i<2; i++) complete(1,next_head(1),0,0);
+    assert(!virtio_net_service(&d));
+    released_count=0;
+    assert(virtio_net_tx_release(&d,collect_owner,0)==2);
+    assert(released_owner[0]==&owner[0] && released_owner[1]==&owner[1]);
     model_extra_free(phys);
     for(unsigned i=0;i<64;i++) assert(virtio_net_send(&d,"x",1)==1);
     unsigned pending = VIRTIO_NET_BUFFERS - tx_size;

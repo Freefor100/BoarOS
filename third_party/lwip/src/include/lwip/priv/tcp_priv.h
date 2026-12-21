@@ -403,6 +403,8 @@ u32_t boaros_lwip_tcp_timers_delay(u32_t now);
 void boaros_lwip_tcp_timer_arm(struct boaros_lwip_tcp_context *ctx, u32_t now);
 struct tcp_pcb *boaros_lwip_tcp_take_timewait(void);
 #if BOAROS_USER_SMP
+void boaros_lwip_tcp_charge_port(struct tcp_pcb *pcb);
+err_t boaros_lwip_tcp_prepare_open(struct tcp_pcb *, const ip_addr_t *, u16_t, tcp_connected_fn);
 struct tcp_input_state;
 int boaros_lwip_tcp_timewait_syn(struct tcp_input_state *, int listening, u32_t *iss);
 /* The caller owns the input bucket and every PCB linked in it. */
