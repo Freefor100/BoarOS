@@ -818,7 +818,7 @@ static const struct kernel_elf64_source_run *find_run(
 }
 
 unsigned kernel_elf64_source_acquire_ready(struct kernel_elf64_source *source,
-    uint64_t first,unsigned selected,uint64_t *addresses,unsigned capacity)
+    uint64_t first,unsigned selected,uint64_t *addresses,unsigned capacity,unsigned required)
 {
     if (!source_valid(source) || !source->file || (first & BOAROS_PAGE_MASK) ||
         !kernel_open_file_speculative_read_allowed(source->file)) return 0;
@@ -827,11 +827,11 @@ unsigned kernel_elf64_source_acquire_ready(struct kernel_elf64_source *source,
     uint64_t offset=run->file_offset+first-run->start;
     if (offset<run->file_offset || (offset & BOAROS_PAGE_MASK)) return 0;
     uint64_t pages=(run->end-first)/BOAROS_PAGE_SIZE;
-    if (pages<KERNEL_PAGE_CACHE_READY_WINDOW) selected&=(1U<<pages)-1;
+    if (pages<PHYSICAL_PAGE_REFERENCE_BATCH_MAX) selected&=(1U<<pages)-1;
     struct kernel_page_cache *cache=kernel_open_file_page_cache(source->file);
     if (!cache) return 0;
     return kernel_page_cache_acquire_ready(cache,kernel_open_file_vfs_borrow(source->file),
-        offset>>BOAROS_PAGE_SHIFT,selected,addresses,capacity,0,NULL);
+        offset>>BOAROS_PAGE_SHIFT,selected,addresses,capacity,required,NULL);
 }
 
 enum kernel_elf64_source_status kernel_elf64_source_page(

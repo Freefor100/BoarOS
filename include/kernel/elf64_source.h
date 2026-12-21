@@ -101,10 +101,11 @@ enum kernel_elf64_source_status kernel_elf64_source_page(
     int *shared,int read_window);
 
 /* Borrow only READY full file pages in the same immutable source run.
- * Returned bits identify consecutive source pages; compact references belong
- * to the caller. No I/O, allocation, or composite/zero-page substitution. */
+ * The selected and required masks use the same first-relative page indices.
+ * If any required page is absent the caller receives no references. Otherwise
+ * the returned bits identify the references packed into addresses in order. */
 unsigned kernel_elf64_source_acquire_ready(struct kernel_elf64_source *,
-    uint64_t first,unsigned selected,uint64_t *addresses,unsigned capacity);
+    uint64_t first,unsigned selected,uint64_t *addresses,unsigned capacity,unsigned required);
 
 uint64_t kernel_elf64_source_file_size(
     const struct kernel_elf64_source *source);

@@ -8485,7 +8485,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
     struct kernel_page_cache *cache = file ? kernel_open_file_page_cache(file) : NULL;
     const struct kernel_vfs_file *backing = file ? kernel_open_file_vfs_borrow(file) : NULL;
     uint64_t offset=vma->backing_offset+first-vma->start;
-    unsigned ready=source ? kernel_elf64_source_acquire_ready(source,offset,selected,refs,slots) :
+    unsigned ready=source ? kernel_elf64_source_acquire_ready(source,offset,selected,refs,slots,required) :
         kernel_page_cache_acquire_ready(cache,backing,offset>>BOAROS_PAGE_SHIFT,
             selected,refs,slots,required,shared ? aliases : NULL);
     if (!ready) return end;
@@ -9184,6 +9184,11 @@ static __attribute__((noinline)) int memory_fault_view_changed(struct kernel_mm_
         latest.backing_owner != original->backing_owner;
 }
 
+static inline bool elf_zero_fill(const struct kernel_vma *vma)
+{
+    return vma->kind==KERNEL_VMA_KIND_ELF_PRIVATE && (vma->flags & KERNEL_VMA_ANON_SOURCE);
+}
+
 /* With a continuous MM read gate, VMA writers that can change this anonymous
  * address must hold a range claim. Nonfixed anonymous mmap only inserts into
  * holes and anonymous-history marking does not change the fault's access.
@@ -9191,7 +9196,7 @@ static __attribute__((noinline)) int memory_fault_view_changed(struct kernel_mm_
 static int anonymous_fault_view_current(struct kernel_mm_record *record,
     uint64_t first, uint64_t end, const struct fault_vma *view)
 {
-    return view->vma.kind == KERNEL_VMA_KIND_ANONYMOUS &&
+    return (view->vma.kind == KERNEL_VMA_KIND_ANONYMOUS || elf_zero_fill(&view->vma)) &&
         __atomic_load_n(&record->range_edit_generation, __ATOMIC_RELAXED) ==
             view->range_edit_generation &&
         !fault_range_claimed(record, first, end);
@@ -9366,6 +9371,11 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
 #endif
     int shared = vma->kind == KERNEL_VMA_KIND_ANON_SHARED || vma->kind == KERNEL_VMA_KIND_SYSV_SHM;
     int elf = vma->kind == KERNEL_VMA_KIND_ELF_PRIVATE;
+    /* The loader marks only complete zero-fill runs. Keep the ELF identity
+     * for edits and fork, but no file access or source borrow is needed to
+     * supply these pages. The mixed page at the end of file data still uses
+     * the loader's copy-and-zero recipe. */
+    bool anonymous = vma->kind==KERNEL_VMA_KIND_ANONYMOUS || elf_zero_fill(vma);
     if (!shared && !elf && vma->kind != KERNEL_VMA_KIND_ANONYMOUS) __builtin_trap();
     struct kernel_memory_object *object = shared ? vma->backing : 0;
     struct kernel_elf64_source *source = NULL;
@@ -9501,7 +9511,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
 #endif
             track_anonymous = (BOAROS_MAX_CPUS == 1 || operation->shared) &&
                 (access == KERNEL_MM_WRITE || zero_alias) && operation->fault_origin == KERNEL_USERFAULT_TRAP &&
-                vma->kind == KERNEL_VMA_KIND_ANONYMOUS && !operation->populate &&
+                anonymous && !operation->populate &&
                 !operation->fault_pin && !force &&
                 !(vma->permissions & KERNEL_MM_EXECUTE) &&
                 !(vma->flags & (KERNEL_VMA_RANDOM_READ | KERNEL_VMA_LOCK_MASK));
@@ -9520,7 +9530,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
         kernel_memory_object_release(&object);
         return KERNEL_MM_STATUS_CONFLICT;
     }
-    if (elf && !cookie) {
+    if (elf && !anonymous && !cookie) {
         source = vma->backing;
         source_owner = vma->backing_owner;
         if (!source_owner || __atomic_fetch_add(&source_owner->faults, 1, __ATOMIC_RELAXED) == UINT32_MAX) __builtin_trap();
@@ -9530,12 +9540,12 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
 #if BOAROS_MAX_CPUS > 1
     int keep_gate = operation->shared;
 #else
-    int keep_gate = vma->kind == KERNEL_VMA_KIND_ANONYMOUS && !force;
+    int keep_gate = anonymous && !force;
 #endif
-    if (!keep_gate || object || elf || current_pins(operation->mm))
+    if (!keep_gate || !anonymous || current_pins(operation->mm))
         mm_operation_release(operation);
     /* The publishing writer also drains retired ELF owners after the fault. */
-    if (elf) operation->shared = 0;
+    if (elf && !anonymous) operation->shared = 0;
     if (source) {
         enum kernel_elf64_source_status result = kernel_elf64_source_page(source, allocator,
             vma->backing_offset + address - vma->start, &replacement, &source_shared,
@@ -9656,8 +9666,7 @@ prepare_memory_tables:
             current_view = 1;
         }
 #else
-        if (operation->shared && continuous_gate &&
-            vma->kind == KERNEL_VMA_KIND_ANONYMOUS) {
+        if (operation->shared && continuous_gate && anonymous) {
             kernel_raw_rwlock_write_acquire(&record->metadata, &guard);
             current_view = anonymous_fault_view_current(record, address, address+1, view);
             if (!current_view) kernel_raw_lock_release(&guard);
@@ -10285,6 +10294,19 @@ static enum kernel_mm_status huge_fault(struct mm_operation *operation,uint64_t 
     return status;
 }
 
+/* The metadata guard protects the walk only. Publication rechecks the
+ * demand slot after acquiring the backing page references. */
+static inline bool fault_empty_slots(struct kernel_mm_record *record,uint64_t first,
+    unsigned slots,unsigned *selected)
+{
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
+    uint64_t *leaf;
+    return !riscv_sv39_user_empty_window_slot(&record->space,first,slots,selected,&leaf) && leaf;
+#else
+    return !arch_mmu_user_empty_window(&record->space,first,slots,selected);
+#endif
+}
+
 /* The continuous read gate keeps the source live. Its executable lease
  * excludes file writes and resize while cache references become PTE owners. */
 static __attribute__((noinline)) int try_elf_ready_fault(struct mm_operation *operation,
@@ -10297,22 +10319,25 @@ static __attribute__((noinline)) int try_elf_ready_fault(struct mm_operation *op
     if (!file || !kernel_open_file_vfs_borrow(file)->exec_lease) return 0;
 
     address &= ~BOAROS_PAGE_MASK;
-    uint64_t limit, first = file_fault_window(vma,address,&limit);
-    unsigned demand = 1U << ((address-first) >> BOAROS_PAGE_SHIFT);
-    unsigned selected, missing;
+    /* Batch executable pages already in memory up to the physical
+     * reference limit. Cache misses retain the normal disk read window. */
+    unsigned slots=(vma->permissions & KERNEL_MM_EXECUTE) ?
+        PHYSICAL_PAGE_REFERENCE_BATCH_MAX : KERNEL_PAGE_CACHE_READY_WINDOW;
+    uint64_t span=(uint64_t)slots<<BOAROS_PAGE_SHIFT;
+    uint64_t first=address & ~(span-1),limit=first+span;
+    if (first<vma->start) first=vma->start;
+    if (limit>vma->end) limit=vma->end;
+    unsigned demand=(address-first)>>BOAROS_PAGE_SHIFT;
+    unsigned selected;
     {
-        struct kernel_mm_leaf leaf;
         KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
-        if (arch_mmu_user_leaf_probe(&record->space,address,&leaf,&missing) !=
-                ARCH_MMU_STATUS_NOT_MAPPED || missing ||
-            arch_mmu_user_empty_window(&record->space,first,
-                (limit-first) >> BOAROS_PAGE_SHIFT,&selected) || !(selected & demand))
-            return 0;
+        if (!fault_empty_slots(record,first,(limit-first)>>BOAROS_PAGE_SHIFT,&selected) ||
+            !(selected & (1U<<demand))) return 0;
     }
 
-    uint64_t refs[KERNEL_PAGE_CACHE_READY_WINDOW];
+    uint64_t refs[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
     unsigned ready = kernel_elf64_source_acquire_ready(source,
-        vma->backing_offset + (first-vma->start),selected,refs,KERNEL_PAGE_CACHE_READY_WINDOW);
+        vma->backing_offset + (first-vma->start),selected,refs,slots,1U<<demand);
     if (!ready) return 0;
 
     unsigned installed = 0;
@@ -10320,14 +10345,14 @@ static __attribute__((noinline)) int try_elf_ready_fault(struct mm_operation *op
     int instructions = (vma->permissions & KERNEL_MM_EXECUTE) != 0;
     struct kernel_mm_retirement batch;
     batch.count = batch.nonleaf = batch.compound = 0;
-    if (ready & demand) {
+    {
         KERNEL_LOCK_SCOPE(vma_guard);
-        kernel_rwlock_read(&record->vma_lock,&vma_guard);
+        if (operation->shared) kernel_rwlock_read(&record->vma_lock,&vma_guard);
         KERNEL_RAW_WRITE_SCOPE(raw, &record->metadata);
         if (kernel_vma_set_generation(record->vmas) == view->generation &&
             !fault_range_claimed(record,first,limit)) {
-            installed = arch_mmu_user_map_owned_window(&record->space,first,ready,refs,
-                backend_permissions_from_mm(user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE),1);
+            installed = arch_mmu_user_map_required_window(&record->space,first,ready,refs,
+                backend_permissions_from_mm(user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE),KERNEL_MM_LEAF_COW,demand);
             if (installed) targets = note_fault_change_locked(record,&batch,0,instructions);
         }
     }
@@ -10340,9 +10365,9 @@ static __attribute__((noinline)) int try_elf_ready_fault(struct mm_operation *op
         physical_page_release_batch(record->space.allocator,refs,unused);
     }
     if (installed)
-        finish_fault_change(record,&batch,targets,installed == demand ? address : first,
-            installed == demand ? BOAROS_PAGE_SIZE : limit-first,0,instructions);
-    return !!(installed & demand);
+        finish_fault_change(record,&batch,targets,installed == (1U<<demand) ? address : first,
+            installed == (1U<<demand) ? BOAROS_PAGE_SIZE : limit-first,0,instructions);
+    return installed != 0;
 }
 
 static int thp_eligible(const struct kernel_vma *vma)
@@ -10476,17 +10501,7 @@ static __attribute__((noinline)) int try_shared_anonymous_read_fault(struct mm_o
     if (kernel_vma_set_generation(record->vmas) != view->generation) return 0;
     {
         KERNEL_RAW_READ_SCOPE(raw, &record->metadata);
-#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
-        uint64_t *leaf;
-        if (riscv_sv39_user_empty_window_slot(&record->space, first, slots, &selected, &leaf) || !leaf)
-            return 0;
-#else
-        struct kernel_mm_leaf leaf;
-        unsigned missing;
-        if (arch_mmu_user_leaf_probe(&record->space, address, &leaf, &missing) !=
-                ARCH_MMU_STATUS_NOT_MAPPED || missing ||
-            arch_mmu_user_empty_window(&record->space, first, slots, &selected)) return 0;
-#endif
+        if (!fault_empty_slots(record,first,slots,&selected)) return 0;
     }
     if (!(selected & (1U << demand))) return 0;
 
@@ -10551,7 +10566,8 @@ static enum kernel_mm_status dispatch_fault(struct mm_operation *operation, uint
     case KERNEL_VMA_KIND_FILE_PRIVATE:
         return mapped_file_fault(operation, address, access, view, force);
     case KERNEL_VMA_KIND_ELF_PRIVATE:
-        if (operation->shared && !force && !operation->populate && !operation->fault_pin &&
+        if (!(view->vma.flags & KERNEL_VMA_ANON_SOURCE) &&
+            !force && !operation->populate && !operation->fault_pin &&
             access != KERNEL_MM_WRITE && (user_effective_permissions(view->vma.permissions) & access) &&
             !(view->vma.flags & KERNEL_VMA_RANDOM_READ) && try_elf_ready_fault(operation,address,view))
             return KERNEL_MM_STATUS_OK;
