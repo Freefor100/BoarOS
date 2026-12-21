@@ -547,6 +547,33 @@ tcp_trim_receive_charge(struct tcp_pcb *pcb, u32_t keep)
 }
 #endif
 
+#if BOAROS_USER_SMP
+/* The IP guard serializes new bindings and the selection of an unbound
+ * source port. Retirement may run on any shard. Count each user, including
+ * a listener's children after the listener itself goes away. */
+static u32_t tcp_port_users[TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START + 1U];
+
+void
+boaros_lwip_tcp_charge_port(struct tcp_pcb *pcb)
+{
+  if (!pcb->boaros_netns && pcb->local_port >= TCP_LOCAL_PORT_RANGE_START &&
+      boaros_lwip_parallel_enabled()) {
+    pcb->boaros_counted_port = pcb->local_port;
+    __atomic_fetch_add(&tcp_port_users[pcb->local_port - TCP_LOCAL_PORT_RANGE_START], 1, __ATOMIC_RELAXED);
+  }
+}
+
+static void
+tcp_release_port(struct tcp_pcb *pcb)
+{
+  u16_t port = pcb->boaros_counted_port;
+  if (port) {
+    pcb->boaros_counted_port = 0;
+    __atomic_fetch_sub(&tcp_port_users[port - TCP_LOCAL_PORT_RANGE_START], 1, __ATOMIC_RELAXED);
+  }
+}
+#endif
+
 /* Drop every reference belonging to the old connection before returning
  * the storage to its pool or reusing the still-charged slot. */
 static void
@@ -569,6 +596,9 @@ tcp_retire(struct tcp_pcb *pcb)
 #ifdef BOAROS_LWIP_TCP_CONTEXT
   if (pcb->boaros_owner) boaros_lwip_tcp_pcb_forget(pcb);
 #endif
+#if BOAROS_USER_SMP
+  tcp_release_port(pcb);
+#endif
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
   tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
 #endif
@@ -588,6 +618,9 @@ tcp_free_listen(struct tcp_pcb *pcb)
   LWIP_ASSERT("tcp_free_listen: !LISTEN", pcb->state != LISTEN);
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
   tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
+#endif
+#if BOAROS_USER_SMP
+  tcp_release_port(pcb);
 #endif
   memp_free(MEMP_TCP_PCB_LISTEN, pcb);
 }
@@ -1134,6 +1167,9 @@ tcp_bind(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
     ip_addr_set(&pcb->local_ip, ipaddr);
   }
   pcb->local_port = port;
+#if BOAROS_USER_SMP
+  boaros_lwip_tcp_charge_port(pcb);
+#endif
   TCP_REG(&tcp_bound_pcbs, pcb);
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_bind: bind to port %"U16_F"\n", port));
   return ERR_OK;
@@ -1278,6 +1314,10 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   }
   lpcb->callback_arg = pcb->callback_arg;
   lpcb->local_port = pcb->local_port;
+#if BOAROS_USER_SMP
+  lpcb->boaros_counted_port = pcb->boaros_counted_port;
+  pcb->boaros_counted_port = 0;
+#endif
 #ifdef BOAROS_LWIP_LOOPBACK_MSS
   lpcb->boaros_rcv_limit = pcb->boaros_rcv_limit;
   lpcb->boaros_sndbuf_user = pcb->boaros_sndbuf_user;
@@ -1588,6 +1628,17 @@ tcp_new_port(const struct tcp_pcb *candidate)
   u16_t n = 0;
   struct tcp_pcb *pcb;
 
+#if BOAROS_USER_SMP
+  if (boaros_lwip_parallel_enabled() && !candidate->boaros_netns) {
+    u16_t *cursor = &boaros_lwip_tcp_default_context.local_port;
+    for (u32_t tries = 0; tries < LWIP_ARRAYSIZE(tcp_port_users); tries++) {
+      if ((*cursor)++ == TCP_LOCAL_PORT_RANGE_END) *cursor = TCP_LOCAL_PORT_RANGE_START;
+      if (!__atomic_load_n(&tcp_port_users[*cursor - TCP_LOCAL_PORT_RANGE_START], __ATOMIC_RELAXED))
+        return *cursor;
+    }
+    return 0;
+  }
+#endif
 again:
   /* The randomized initial port can equal the inclusive range endpoint. */
   if (tcp_port++ == TCP_LOCAL_PORT_RANGE_END) {
@@ -1615,38 +1666,11 @@ again:
   return tcp_port;
 }
 
-/**
- * @ingroup tcp_raw
- * Connects to another host. The function given as the "connected"
- * argument will be called when the connection has been established.
- *  Sets up the pcb to connect to the remote host and sends the
- * initial SYN segment which opens the connection.
- *
- * The tcp_connect() function returns immediately; it does not wait for
- * the connection to be properly setup. Instead, it will call the
- * function specified as the fourth argument (the "connected" argument)
- * when the connection is established. If the connection could not be
- * properly established, either because the other host refused the
- * connection or because the other host didn't answer, the "err"
- * callback function of this pcb (registered with tcp_err, see below)
- * will be called.
- *
- * The tcp_connect() function can return ERR_MEM if no memory is
- * available for enqueueing the SYN segment. If the SYN indeed was
- * enqueued successfully, the tcp_connect() function returns ERR_OK.
- *
- * @param pcb the tcp_pcb used to establish the connection
- * @param ipaddr the remote ip address to connect to
- * @param port the remote tcp port to connect to
- * @param connected callback function to call when connected (on error,
-                    the err callback will be called)
- * @return ERR_VAL if invalid arguments are given
- *         ERR_OK if connect request has been sent
- *         other err_t values if connect request couldn't be sent
- */
-err_t
-tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
-            tcp_connected_fn connected)
+/* Select the source, enqueue SYN and register the active PCB. A shard
+ * publishes its receive index before the first packet can reach the wire. */
+static err_t
+tcp_prepare_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
+                    tcp_connected_fn connected, int shard)
 {
   struct netif *netif = NULL;
   err_t ret;
@@ -1677,6 +1701,13 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
     /* Don't even try to send a SYN packet if we have no route since that will fail. */
     return ERR_RTE;
   }
+
+#if BOAROS_USER_SMP
+  if (shard && (!netif->boaros_link_submit || !IP_IS_V4(&remote_ip) ||
+      ip4_addr_eq(netif_ip4_addr(netif), ip_2_ip4(&remote_ip)))) return ERR_IF;
+#else
+  LWIP_UNUSED_ARG(shard);
+#endif
 
   /* check if local IP has been assigned to pcb, if not, get one */
   if (ip_addr_isany(local_ip)) {
@@ -1723,6 +1754,9 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
 #endif /* SO_REUSE */
   }
 
+  ip_addr_t original_local = pcb->local_ip;
+  ip_addr_t original_remote = pcb->remote_ip;
+  u16_t original_remote_port = pcb->remote_port;
   if (local_ip != &pcb->local_ip) {
     ip_addr_copy(pcb->local_ip, *local_ip);
   }
@@ -1765,11 +1799,70 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
     if (old_local_port != 0) {
       TCP_RMV(&tcp_bound_pcbs, pcb);
     }
+#if BOAROS_USER_SMP
+    if (!old_local_port) boaros_lwip_tcp_charge_port(pcb);
+#endif
     TCP_REG_ACTIVE(pcb);
     MIB2_STATS_INC(mib2.tcpactiveopens);
-
-    tcp_output(pcb);
+#if BOAROS_USER_SMP
+    if (shard && !ip_get_option(pcb, SOF_DONTROUTE))
+      boaros_ipv4_path_resolve(&pcb->boaros_path4, netif, ip_2_ip4(&pcb->local_ip),
+          ip_2_ip4(&pcb->remote_ip), pcb->netif_idx, pcb->boaros_ipv4_mtu_discover, IP_PROTO_TCP);
+#endif
+  } else {
+    /* No SYN or port reference was published. Keep an explicit bind. */
+    pcb->local_port = old_local_port;
+    pcb->local_ip = original_local;
+    pcb->remote_ip = original_remote;
+    pcb->remote_port = original_remote_port;
   }
+  return ret;
+}
+
+#if BOAROS_USER_SMP
+err_t
+boaros_lwip_tcp_prepare_open(struct tcp_pcb *pcb, const ip_addr_t *ipaddr,
+                             u16_t port, tcp_connected_fn connected)
+{
+  return tcp_prepare_connect(pcb, ipaddr, port, connected, 1);
+}
+#endif
+
+/**
+ * @ingroup tcp_raw
+ * Connects to another host. The function given as the "connected"
+ * argument will be called when the connection has been established.
+ *  Sets up the pcb to connect to the remote host and sends the
+ * initial SYN segment which opens the connection.
+ *
+ * The tcp_connect() function returns immediately; it does not wait for
+ * the connection to be properly setup. Instead, it will call the
+ * function specified as the fourth argument (the "connected" argument)
+ * when the connection is established. If the connection could not be
+ * properly established, either because the other host refused the
+ * connection or because the other host didn't answer, the "err"
+ * callback function of this pcb (registered with tcp_err, see below)
+ * will be called.
+ *
+ * The tcp_connect() function can return ERR_MEM if no memory is
+ * available for enqueueing the SYN segment. If the SYN indeed was
+ * enqueued successfully, the tcp_connect() function returns ERR_OK.
+ *
+ * @param pcb the tcp_pcb used to establish the connection
+ * @param ipaddr the remote ip address to connect to
+ * @param port the remote tcp port to connect to
+ * @param connected callback function to call when connected (on error,
+                    the err callback will be called)
+ * @return ERR_VAL if invalid arguments are given
+ *         ERR_OK if connect request has been sent
+ *         other err_t values if connect request couldn't be sent
+ */
+err_t
+tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
+            tcp_connected_fn connected)
+{
+  err_t ret = tcp_prepare_connect(pcb, ipaddr, port, connected, 0);
+  if (ret == ERR_OK) tcp_output(pcb);
   return ret;
 }
 

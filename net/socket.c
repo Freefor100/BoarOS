@@ -34,6 +34,7 @@
 #include <kernel/uaccess.h>
 
 #include "lwip/init.h"
+#include "lwip/inet_chksum.h"
 #include "boaros_lwip.h"
 #include "lwip/etharp.h"
 #include "lwip/snmp.h"
@@ -232,7 +233,7 @@ struct kernel_socket {
     uint32_t retired_info_ms;
     uint8_t nodelay, cork;
 #if BOAROS_USER_SMP
-    uint8_t tcp_unstarted;
+    uint8_t tcp_unstarted, pending_handoff;
 #endif
     uint8_t broadcast, ipv4_ttl, multicast_ttl, oobinline, dont_route;
     uint8_t ipv4_multicast_loop, ipv4_multicast_all, ipv4_control, ipv4_hdrincl, ipv4_mtu_discover;
@@ -501,6 +502,7 @@ static void udp_received(void *,struct udp_pcb *,struct pbuf *,const ip_addr_t *
 static int udp_receive_fits_locked(const struct kernel_socket *, uint32_t);
 static int udp_receive_admit_locked(struct kernel_socket *, uint32_t, const struct netif *);
 static void tcp_failed(void *,err_t);
+static void socket_tcp_output(struct tcp_pcb *pcb);
 static void socket_tcp_info_retire(struct tcp_pcb *);
 static err_t socket_tcp_accepted(void *,struct tcp_pcb *,err_t);
 
@@ -2791,22 +2793,22 @@ static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
     return count;
 }
 
-static void tcp_relieve_ingress(struct socket_tcp_owner *owner)
+/* A short reply can run here when the receiving CPU would otherwise wake
+ * an idle worker. Backlogged flows stay on their parallel receive queues. */
+static int tcp_inline_eligible(struct socket_tcp_owner *owner,const struct pbuf *p,
+                               int state,unsigned flags,unsigned head)
 {
-    if (current_tcp_owner()) return;
-    struct kernel_lock_guard *ip=boaros_lwip_ip_drop_current();
-    if (!ip) return;
-    /* Drain an existing FIFO prefix without waiting for the connection owner. */
-    (void)tcp_try_receive_prefix(owner);
-    boaros_lwip_ip_lock(ip);
+    if (p->tot_len>TCP_HLEN+256U+40U || (p->flags & PBUF_FLAG_BOAROS_RX_BACKLOG) ||
+        !__atomic_load_n(&owner->waiting,__ATOMIC_RELAXED)) return 0;
+    if (head==p->tot_len) return flags==TCP_ACK || flags==(TCP_ACK|TCP_FIN);
+    return state==ESTABLISHED && (flags&~TCP_PSH)==TCP_ACK && head>=TCP_HLEN &&
+           head<p->tot_len && p->tot_len-head<=256;
 }
 
 static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct socket_tcp_input *input)
 {
     /* An established flow can use its idle owner's qualification on the
      * receiving CPU. Do not wait for a busy owner from the shared IP path. */
-    struct kernel_lock_guard *ip = boaros_lwip_ip_drop_current();
-    if (!ip) return 0;
     struct kernel_socket_protocol_scope scope;
     struct socket_tcp_input_notifications wake;
     wake.count = 0;
@@ -2820,6 +2822,9 @@ static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct soc
             struct socket_tcp_input_wake pending;
             pending.count = 0;
             owner->input_wake = &pending;
+            const struct tcp_hdr *header=input->packet->payload;
+            if (TCPH_FLAGS(header)==TCP_ACK && TCPH_HDRLEN_BYTES(header)==input->packet->tot_len)
+                COST_ADD(TCP_INPUT_INLINE_ACK,1);
             tcp_owner_receive(owner, input);
             owner->input_wake = NULL;
             tcp_prepare_input_wake(&pending, &wake);
@@ -2827,8 +2832,133 @@ static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct soc
         kernel_socket_protocol_leave(&scope);
     }
     tcp_notify_input_waiters(&wake);
-    boaros_lwip_ip_lock(ip);
+    if (!ordered) COST_ADD(TCP_INPUT_INLINE_MISS,1);
     return ordered;
+}
+
+/* A bucket which already has a packet awaiting ordinary IP input cannot
+ * pass another packet in this batch. Other owners can proceed independently.
+ * The IP mutex guards interface configuration; no PCB escapes the index lock. */
+void kernel_socket_tcp_input_batch(struct netif *input,struct pbuf **frames,unsigned count)
+{
+    _Static_assert(KERNEL_NETWORK_RECEIVE_BATCH<=32 && TCP_ROUTE_BUCKETS<=64,
+                   "TCP dispatch links and order mask");
+    uint8_t first[BOAROS_MAX_CPUS]={0},last[BOAROS_MAX_CPUS];
+    uint8_t next[KERNEL_NETWORK_RECEIVE_BATCH],buckets[KERNEL_NETWORK_RECEIVE_BATCH];
+    uint64_t deferred=0;
+    uint32_t immediate=0;
+    ip_addr_t local;
+    unsigned index;
+    if (count>KERNEL_NETWORK_RECEIVE_BATCH ||
+        !__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE) || network_is_stopping()) return;
+    {
+        BOAROS_LWIP_IP_SCOPE(ip);
+        if (input->boaros_netns || !netif_is_up(input) || !netif_is_link_up(input) ||
+            !(input->flags&NETIF_FLAG_ETHARP) || !boaros_lwip_raw_input_idle() ||
+            ip4_addr_isany(netif_ip4_addr(input))) return;
+        ip_addr_copy_from_ip4(local,*netif_ip4_addr(input));
+        index=netif_get_index(input);
+        for (unsigned i=0;i<count;i++) {
+            struct pbuf *p=frames[i];
+            if (!p) continue;
+            const unsigned char *wire=p->payload;
+            const struct ip_hdr *hdr=(const void *)(wire+PACKET_ETH_HEADER);
+            const struct tcp_hdr *tcp=(const void *)(wire+PACKET_ETH_HEADER+IP_HLEN);
+            unsigned len=lwip_ntohs(IPH_LEN(hdr));
+            ip_addr_t src;
+            ip_addr_copy_from_ip4(src,hdr->src);
+            if (len<IP_HLEN+TCP_HLEN || len+PACKET_ETH_HEADER>p->len ||
+                hdr->dest.addr!=ip_2_ip4(&local)->addr || ip_addr_isbroadcast(&src,input) ||
+                ip_addr_ismulticast(&src)) break;
+#if CHECKSUM_CHECK_IP
+            IF__NETIF_CHECKSUM_ENABLED(input,NETIF_CHECKSUM_CHECK_IP) {
+                if (inet_chksum(hdr,IP_HLEN)) break;
+            }
+#endif
+            int state;
+            unsigned cpu=tcp_route(&src,lwip_ntohs(tcp->src),&local,lwip_ntohs(tcp->dest),
+                                   input,&buckets[i],&state);
+            uint64_t bit=UINT64_C(1)<<buckets[i];
+            if (!cpu || (deferred&bit) ||
+                (state==TIME_WAIT && (TCPH_FLAGS(tcp)&(TCP_SYN|TCP_ACK|TCP_RST|TCP_FIN))==TCP_SYN)) {
+                deferred |= bit;
+                continue;
+            }
+            if (first[cpu]) next[last[cpu]]=i+1;
+            else first[cpu]=i+1;
+            next[i]=0;last[cpu]=i;
+            p->if_idx=index;
+            pbuf_remove_header(p,PACKET_ETH_HEADER+IP_HLEN);
+            p->tot_len=p->len=(u16_t)(len-IP_HLEN);
+            if (first[cpu]==i+1) {
+                if (tcp_inline_eligible(tcp_owner_at(cpu),p,state,TCPH_FLAGS(tcp),TCPH_HDRLEN_BYTES(tcp)))
+                    immediate|=1U<<i;
+            }
+            IP_STATS_INC(ip.recv);
+            MIB2_STATS_INC(mib2.ipinreceives);
+            MIB2_STATS_INC(mib2.ipindelivers);
+        }
+    }
+    for (unsigned cpu=1;cpu<BOAROS_MAX_CPUS;cpu++) {
+        unsigned cursor=first[cpu];
+        if (!cursor) continue;
+        struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        unsigned head=cursor-1;
+        if ((immediate&(1U<<head)) && !next[head]) {
+            struct pbuf *p=frames[head];
+            const struct ip_hdr *hdr=(const void *)((const unsigned char *)p->payload-IP_HLEN);
+            struct socket_tcp_input packet={.packet=p,.interface=input,.dst=local,.network=hdr,
+                .route_bucket=buckets[head],.network_length=IP_HLEN};
+            ip_addr_copy_from_ip4(packet.src,hdr->src);
+            if (tcp_try_inline_input(owner,&packet)) {
+                frames[head]=NULL;
+                continue;
+            }
+        }
+        struct kernel_wait_cursor wake={0};
+        for (unsigned pass=0;pass<2 && cursor;pass++) {
+            if (pass) (void)tcp_try_receive_prefix(owner);
+            KERNEL_RAW_SCOPE(guard,&owner->ingress);
+            while (cursor) {
+                unsigned i=cursor-1;
+                struct pbuf *p=frames[i];
+                const struct ip_hdr *hdr=(const void *)((const unsigned char *)p->payload-IP_HLEN);
+                ip_addr_t src;
+                ip_addr_copy_from_ip4(src,hdr->src);
+                if (!tcp_queue_input_locked(owner,p,input,&src,&local,buckets[i],&wake)) break;
+                struct socket_tcp_input *entry=&owner->ring[(owner->head+owner->count-1)%TCP_RX_RING];
+                entry->network=hdr;
+                entry->network_length=IP_HLEN;
+#if BOAROS_COST_DIAGNOSTICS
+                const struct tcp_hdr *header=p->payload;
+                if (TCPH_FLAGS(header)==TCP_ACK && TCPH_HDRLEN_BYTES(header)==p->tot_len)
+                    COST_ADD(TCP_INPUT_ACK_ONLY,1);
+#endif
+                frames[i]=NULL;
+                cursor=next[i];
+                COST_ADD(TCP_INPUT_QUEUED,1);
+            }
+        }
+        if (wake.queue) {
+            COST_ADD(TCP_INPUT_WAKE,1);
+            kernel_wait_cursor_wake(&wake,1);
+        }
+        while (cursor) {
+            unsigned i=cursor-1;
+            pbuf_free(frames[i]);frames[i]=NULL;
+            cursor=next[i];
+        }
+    }
+}
+
+static void tcp_relieve_ingress(struct socket_tcp_owner *owner)
+{
+    if (current_tcp_owner()) return;
+    struct kernel_lock_guard *ip=boaros_lwip_ip_drop_current();
+    if (!ip) return;
+    /* Drain an existing FIFO prefix without waiting for the connection owner. */
+    (void)tcp_try_receive_prefix(owner);
+    boaros_lwip_ip_lock(ip);
 }
 
 /* The default owner keeps the listener and input packet stable. Drop the IP
@@ -2856,27 +2986,21 @@ static int tcp_dispatch(struct pbuf *p,struct netif *input,const ip_addr_t *src,
     if (!cpu) return 0;
     const struct tcp_hdr *header = p->payload;
     unsigned flags=TCPH_FLAGS(header), head_bytes=TCPH_HDRLEN_BYTES(header);
+#if BOAROS_COST_DIAGNOSTICS
+    int ack_only=flags==TCP_ACK && head_bytes==p->tot_len;
+#endif
     if (state==TIME_WAIT && (flags & (TCP_SYN|TCP_ACK|TCP_RST|TCP_FIN))==TCP_SYN)
         return -(int)cpu;
-    int ack_only = flags == TCP_ACK && head_bytes == p->tot_len;
     struct socket_tcp_owner *owner=tcp_owner_at(cpu);
-    /* Serve an isolated short exchange in one context. Backlogged input
-     * stays on the owner so independent flows can be processed in parallel. */
-    int shutdown_control=(flags==(TCP_ACK|TCP_FIN) || ack_only) && head_bytes==p->tot_len;
-    if ((state==ESTABLISHED || shutdown_control) && p->tot_len <= TCP_HLEN + 256U + 40U && input->hwaddr_len &&
-        !(p->flags & PBUF_FLAG_BOAROS_RX_BACKLOG) &&
-        __atomic_load_n(&owner->waiting, __ATOMIC_RELAXED)) {
-        int short_data = (flags & ~TCP_PSH) == TCP_ACK && head_bytes >= TCP_HLEN &&
-            p->tot_len > head_bytes && p->tot_len - head_bytes <= 256U;
-        if (shutdown_control || short_data) {
-            struct socket_tcp_input packet = {.packet=p, .interface=input, .src=*src, .dst=*dst,
-                .route_bucket=bucket, .network_length=ip_current_header_tot_len()};
-            packet.network = (const unsigned char *)ip_next_header_ptr() - packet.network_length;
-            if (tcp_try_inline_input(owner, &packet)) {
-                if (ack_only) COST_ADD(TCP_INPUT_INLINE_ACK, 1);
-                return 1;
-            }
-            COST_ADD(TCP_INPUT_INLINE_MISS, 1);
+    if (input->hwaddr_len && tcp_inline_eligible(owner,p,state,flags,head_bytes)) {
+        struct socket_tcp_input packet = {.packet=p, .interface=input, .src=*src, .dst=*dst,
+            .route_bucket=bucket, .network_length=ip_current_header_tot_len()};
+        packet.network = (const unsigned char *)ip_next_header_ptr() - packet.network_length;
+        struct kernel_lock_guard *ip=boaros_lwip_ip_drop_current();
+        if (ip) {
+            int handled=tcp_try_inline_input(owner,&packet);
+            boaros_lwip_ip_lock(ip);
+            if (handled) return 1;
         }
     }
     int queued;
@@ -3132,8 +3256,43 @@ static struct boaros_lwip_tcp_context *tcp_context(void)
     return owner?&owner->context:0;
 }
 
+static void tcp_publish_owner(struct kernel_socket *socket,struct socket_tcp_owner *owner,
+                              unsigned hash,int rearm)
+{
+    unsigned cpu=owner->index;
+    struct tcp_pcb *pcb=socket->tcp;
+    /* The receiver acquires the owner mutex before using this bucket.
+     * The queued packet carries its number, never a reference to a PCB. */
+    unsigned bucket=hash%TCP_ROUTE_BUCKETS;
+    pcb->boaros_route_bucket=(uint8_t)bucket;
+    pcb->boaros_input_next=owner->input_buckets[bucket];
+    owner->input_buckets[bucket]=pcb;
+    /* A published route never owns a pointer past tcp_free(). */
+    { KERNEL_RAW_SCOPE(route_guard,&tcp_route_lock);
+      pcb->boaros_owner=(uint8_t)cpu;
+      tcp_link_loopback_peer(pcb,bucket);
+      pcb->boaros_route_next=tcp_routes[bucket];
+      tcp_routes[bucket]=pcb;
+      struct tcp_pcb **head=&tcp_ports[pcb->local_port%TCP_PORT_BUCKETS];
+      pcb->boaros_port_previous=head;
+      pcb->boaros_port_next=*head;
+      if (*head) (*head)->boaros_port_previous=&pcb->boaros_port_next;
+      *head=pcb;
+      tcp_owner_active[cpu]++; }
+    SOCKET_STATE(state);
+    int queued=socket->work_links[ready_work.slot].queued;
+    if (queued) work_remove_locked(&ready_work,socket);
+    socket->work_flags &= ~SOCKET_WORK_PROMOTE;
+    __atomic_store_n(&socket->tcp_prepare_mss,boaros_lwip_tcp_detached_mss(pcb),__ATOMIC_RELAXED);
+    __atomic_store_n(&socket->tcp_cpu,cpu,__ATOMIC_RELEASE);
+    if (queued && (pcb->unsent || (pcb->flags&TF_ACK_NOW))) socket->work_flags|=SOCKET_WORK_OUTPUT;
+    if (queued && (socket->work_flags || socket->writes_head))
+        socket_schedule_locked(socket,0,state.owner);
+    else if (rearm && tcp_owner_take_waiting(owner)) socket_state_notify(state.owner,&owner->work);
+}
+
 /* Finish the current input/accept callback before changing ownership.
- * The default protocol mutex excludes ingress. Drop the IP guard before
+ * Unpublished flows still enter via the default owner. Drop the IP guard before
  * taking the destination shard mutex to preserve the lock order. */
 static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protocol_scope *scope)
 {
@@ -3179,34 +3338,7 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
         else tcp_backlog_delayed(pcb);
     }
     if (moved) {
-        /* The receiver acquires the owner mutex before using this bucket.
-         * The queued packet carries its number, never a reference to a PCB. */
-        unsigned bucket=hash%TCP_ROUTE_BUCKETS;
-        pcb->boaros_route_bucket=(uint8_t)bucket;
-        pcb->boaros_input_next=owner->input_buckets[bucket];
-        owner->input_buckets[bucket]=pcb;
-        /* A published route never owns a pointer past tcp_free(). */
-        { KERNEL_RAW_SCOPE(route_guard,&tcp_route_lock);
-          pcb->boaros_owner=(uint8_t)cpu;
-          tcp_link_loopback_peer(pcb,bucket);
-          pcb->boaros_route_next=tcp_routes[bucket];
-          tcp_routes[bucket]=pcb;
-          struct tcp_pcb **head=&tcp_ports[pcb->local_port%TCP_PORT_BUCKETS];
-          pcb->boaros_port_previous=head;
-          pcb->boaros_port_next=*head;
-          if (*head) (*head)->boaros_port_previous=&pcb->boaros_port_next;
-          *head=pcb;
-          tcp_owner_active[cpu]++; }
-        SOCKET_STATE(state);
-        int queued=socket->work_links[ready_work.slot].queued;
-        if (queued) work_remove_locked(&ready_work,socket);
-        socket->work_flags &= ~SOCKET_WORK_PROMOTE;
-        __atomic_store_n(&socket->tcp_prepare_mss,boaros_lwip_tcp_detached_mss(pcb),__ATOMIC_RELAXED);
-        __atomic_store_n(&socket->tcp_cpu,cpu,__ATOMIC_RELEASE);
-        if (queued && (pcb->unsent || (pcb->flags&TF_ACK_NOW))) socket->work_flags|=SOCKET_WORK_OUTPUT;
-        if (queued && (socket->work_flags || socket->writes_head))
-            socket_schedule_locked(socket,0,state.owner);
-        else if (rearm && tcp_owner_take_waiting(owner)) socket_state_notify(state.owner,&owner->work);
+        tcp_publish_owner(socket,owner,hash,rearm);
     }
     kernel_lock_release(&guard);
     if (!opening || !moved) boaros_lwip_ip_lock(&scope->ip_guard);
@@ -3965,13 +4097,18 @@ static err_t tcp_data_sent(void *context, struct tcp_pcb *pcb, u16_t length)
     return ERR_OK;
 }
 
-/* Called under both the child's protocol owner and the listener endpoint
- * lock. A reset and an accept can consume the FIFO credit only once. */
-static void tcp_pending_remove(struct kernel_socket *child)
+/* The listener endpoint lock protects both the FIFO and the transfer of
+ * its credit. After promotion only the listener pointer is shared with reset. */
+static void tcp_pending_remove(struct kernel_socket *child,struct kernel_socket *listener)
 {
-    struct kernel_socket *listener=child->listener;
-    if (!listener->pending_live) __builtin_trap();
-    listener->pending_live--;
+#if BOAROS_USER_SMP
+    if (child->pending_handoff) child->pending_handoff=0;
+    else
+#endif
+    {
+        if (!listener->pending_live) __builtin_trap();
+        listener->pending_live--;
+    }
     child->pending_ready=0;
 #if BOAROS_USER_SMP
     if (tcp_socket_cpu(child)) {
@@ -3988,11 +4125,19 @@ static void tcp_failed(void *context, err_t error)
       write_retry_disarm(socket);
       socket->receive_retry=0;
       work_remove_locked(&pool_wait,socket);work_remove_locked(&nic_wait,socket);work_remove_locked(&receive_wait,socket); }
-    if (socket->listener && socket->pending_ready) {
-        KERNEL_IRQ_LOCK_SCOPE(backlog,socket_endpoint_lock(socket->listener));
-        tcp_pending_remove(socket);
+    /* A reset that claims the child first leaves it in the FIFO until
+     * purged. Parent teardown must acquire this child's shard before free. */
+#if BOAROS_USER_SMP
+    struct kernel_socket *listener=__atomic_exchange_n(&socket->listener,NULL,__ATOMIC_ACQ_REL);
+#else
+    struct kernel_socket *listener=socket->listener;
+    socket->listener=NULL;
+#endif
+    if (listener) {
+        KERNEL_IRQ_LOCK_SCOPE(backlog,socket_endpoint_lock(listener));
+        tcp_pending_remove(socket,listener);
         kernel_irq_lock_release(&backlog);
-        socket_schedule(socket->listener,SOCKET_WORK_LISTENER);
+        socket_schedule(listener,SOCKET_WORK_LISTENER);
     }
     SOCKET_ENDPOINT(irq,socket);
     if (error == ERR_CLSD) {
@@ -4115,20 +4260,24 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
 #if BOAROS_USER_SMP
     bool promote=!child->tcp_loopback && !child->netns_tag &&
         __atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE) && boaros_lwip_parallel_enabled();
-    if (promote) socket_schedule(child,SOCKET_WORK_PROMOTE);
+    if (promote) {
+        child->pending_handoff=1;
+        socket_schedule(child,SOCKET_WORK_PROMOTE);
+    }
 #endif
     entry->child = child;
-    SOCKET_ENDPOINT(state,listener);listener->pending_live++;
+    SOCKET_ENDPOINT(state,listener);
     if (listener->pending_tail != 0) {
         listener->pending_tail->next = entry;
     } else {
         listener->pending_head = entry;
     }
     listener->pending_tail = entry;
-    socket_async(listener,KERNEL_ASYNC_POLL_IN);
 #if BOAROS_USER_SMP
     if (promote) return ERR_OK;
 #endif
+    listener->pending_live++;
+    socket_async(listener,KERNEL_ASYNC_POLL_IN);
     wake_socket(listener);
     return ERR_OK;
 }
@@ -4162,6 +4311,24 @@ static void unix_initialize(struct kernel_socket *socket,struct kernel_heap *hea
 }
 
 #if BOAROS_USER_SMP
+/* Independent unbound endpoints can use any owner. Prefer local storage
+ * and try each other owner once before joining the original wait queue. */
+static struct socket_tcp_owner *tcp_claim_unbound(struct kernel_socket_protocol_scope *scope,
+                                                  unsigned count)
+{
+    unsigned cpu=kernel_cpu_current()->logical_id;
+    unsigned start=cpu && cpu<=count?cpu:1;
+    cpu=start;
+    do {
+        struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        if (tcp_owner_lock(scope,owner,1)) return owner;
+        if (++cpu>count) cpu=1;
+    } while (cpu!=start);
+    struct socket_tcp_owner *owner=tcp_owner_at(start);
+    (void)tcp_owner_lock(scope,owner,0);
+    return owner;
+}
+
 /* An unbound PCB belongs to no lookup or timer list. A shard can allocate
  * it and, at the global quota, retire one of its own closed connections.
  * Bind, listen and the initial port selection still use the default clock. */
@@ -4170,9 +4337,7 @@ static struct tcp_pcb *tcp_new_on_shard(struct kernel_socket_protocol_scope *sco
     unsigned count=__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE);
     if (!count || !boaros_lwip_parallel_enabled() || caller_owns_protocol() ||
         !__atomic_load_n(&socket_initialized,__ATOMIC_ACQUIRE)) return NULL;
-    unsigned cpu=kernel_cpu_current()->logical_id;
-    struct socket_tcp_owner *owner=tcp_owner_at(cpu && cpu<=count ? cpu : 1);
-    (void)tcp_owner_lock(scope,owner,0);
+    struct socket_tcp_owner *owner=tcp_claim_unbound(scope,count);
     struct tcp_pcb *pcb=tcp_owner_stopping(owner) ? NULL : tcp_new_ip_type(type);
     if (!pcb) {
         kernel_socket_protocol_leave(scope);
@@ -4906,7 +5071,7 @@ void kernel_socket_destroy(struct kernel_socket *socket)
     }
     if (socket->listener && socket->pending_ready) {
         KERNEL_IRQ_LOCK_SCOPE(backlog,socket_endpoint_lock(socket->listener));
-        tcp_pending_remove(socket);
+        tcp_pending_remove(socket,socket->listener);
     }
     socket->listener = 0; socket->pending_ready = 0;
     { SOCKET_STATE(work);
@@ -5291,12 +5456,66 @@ int kernel_socket_listen(struct kernel_socket *socket, int backlog)
     return replacement != 0 ? 0 : lwip_error(error);
 }
 
+#if BOAROS_USER_SMP
+/* A private endpoint has no link on the default TCP lists. Bind, listen
+ * and other controls take the IP guard before inspecting it and recheck
+ * tcp_cpu. Hold the shard through publication and the first wire output. */
+static int tcp_open_on_shard(struct kernel_socket *socket,
+                             const struct kernel_socket_address *address)
+{
+    unsigned count=__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE);
+    if (!count || socket->netns_tag || socket->family!=KERNEL_SOCKET_AF_INET ||
+        address->family!=KERNEL_SOCKET_AF_INET || caller_owns_protocol()) return 0;
+    ip_addr_t remote;
+    int status=address_import(socket,address,&remote,SOCKET_ADDRESS_CONNECT);
+    if (status) return status;
+    if (ip4_addr_isloopback(ip_2_ip4(&remote))) return 0;
+    struct kernel_socket_protocol_scope shard;
+    struct socket_tcp_owner *owner=tcp_claim_unbound(&shard,count);
+    int result=0;
+    {
+        BOAROS_LWIP_IP_SCOPE(ip);
+        if (tcp_owner_stopping(owner) || network_is_stopping() || tcp_socket_cpu(socket) ||
+            !__atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED)) goto out;
+        struct tcp_pcb *pcb=socket->tcp;
+        if (!pcb || pcb->local_port || pcb->netif_idx || pcb->state!=CLOSED) goto out;
+        int rearm=!owner->context.timer_armed;
+        pcb->ttl=socket->ipv4_ttl;
+        err_t error=boaros_lwip_tcp_prepare_open(pcb,&remote,address->port,tcp_connected);
+        if (error!=ERR_OK) {
+            if (error!=ERR_IF) result=error==ERR_USE ? -KERNEL_EADDRNOTAVAIL : lwip_error(error);
+            goto out;
+        }
+        pcb->tmr=pcb->boaros_last_sent=pcb->boaros_last_recv=pcb->boaros_last_ack=owner->context.ticks;
+        pcb->last_timer=owner->context.timer_ctr;
+        {
+            SOCKET_ENDPOINT(state,socket);
+            __atomic_store_n(&socket->tcp_unstarted,0,__ATOMIC_RELAXED);
+            if (socket->nodelay) tcp_nagle_disable(pcb);
+            socket->connecting=1;
+        }
+        tcp_publish_owner(socket,owner,tcp_pcb_hash(pcb),rearm);
+    }
+    socket_tcp_output(socket->tcp);
+    result=-KERNEL_EINPROGRESS;
+out:
+    kernel_socket_protocol_leave(&shard);
+    return result;
+}
+#endif
+
 int kernel_socket_connect(struct kernel_socket *socket,
                           const struct kernel_socket_address *address, int nonblocking)
 {
     if (socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK || socket->domain==KERNEL_SOCKET_DOMAIN_PACKET)
         return -KERNEL_EOPNOTSUPP;
     if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX)return unix_connect(socket,address,nonblocking);
+#if BOAROS_USER_SMP
+    if (__atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED)) {
+        int status=tcp_open_on_shard(socket,address);
+        if (status) return status;
+    }
+#endif
     ip_addr_t remote;
     err_t error;
     struct kernel_socket_protocol_scope old_status;
@@ -5404,41 +5623,31 @@ int kernel_socket_connection_result(struct kernel_socket *socket)
 }
 
 #if BOAROS_USER_SMP
-/* Borrow only the owner number until the shard is locked. A competing
- * accept or a reset can remove the original child in the meantime. */
+/* Once the owner has published the child, accepting it no longer touches
+ * TCP state. Only an in-flight reset needs to finish under the shard lock. */
 static int tcp_accept_shard(struct kernel_socket *listener,struct kernel_socket **accepted)
 {
     for (;;) {
-        unsigned cpu;
-        {
-            SOCKET_ENDPOINT(state,listener);
-            if (network_is_stopping()) return -KERNEL_EIO;
-            if (!listener->listening) return -KERNEL_EINVAL;
-            struct socket_pending *head=listener->pending_head;
-            if (!head) return -KERNEL_EAGAIN;
-            if (!head->child->pending_ready) return 0;
-            cpu=tcp_socket_cpu(head->child);
+        SOCKET_ENDPOINT(state,listener);
+        if (network_is_stopping()) return -KERNEL_EIO;
+        if (!listener->listening) return -KERNEL_EINVAL;
+        struct socket_pending *entry=listener->pending_head;
+        if (!entry || entry->child->pending_handoff) return -KERNEL_EAGAIN;
+        struct kernel_socket *child=entry->child;
+        unsigned cpu=tcp_socket_cpu(child);
+        if (!cpu || !child->pending_ready) return 0;
+        if (!__atomic_exchange_n(&child->listener,NULL,__ATOMIC_ACQ_REL)) {
+            socket_state_release(&state);
+            struct kernel_socket_protocol_scope shard;
+            (void)tcp_owner_lock(&shard,tcp_owner_at(cpu),0);
+            kernel_socket_protocol_leave(&shard);
+            continue;
         }
-        if (!cpu) return 0;
-        struct kernel_socket_protocol_scope shard;
-        (void)tcp_owner_lock(&shard,tcp_owner_at(cpu),0);
-        struct socket_pending *entry;
-        {
-            SOCKET_ENDPOINT(state,listener);
-            entry=listener->pending_head;
-            if (!entry || !entry->child->pending_ready || tcp_socket_cpu(entry->child)!=cpu ||
-                network_is_stopping()) {
-                socket_state_release(&state);
-                kernel_socket_protocol_leave(&shard);
-                continue;
-            }
-            listener->pending_head=entry->next;
-            if (!listener->pending_head) listener->pending_tail=NULL;
-            tcp_pending_remove(entry->child);
-            entry->child->listener=NULL;
-        }
-        kernel_socket_protocol_leave(&shard);
-        *accepted=entry->child;
+        listener->pending_head=entry->next;
+        if (!listener->pending_head) listener->pending_tail=NULL;
+        tcp_pending_remove(child,listener);
+        socket_state_release(&state);
+        *accepted=child;
         kernel_heap_release(listener->heap,entry);
         return 0;
     }
@@ -5492,7 +5701,7 @@ retry:
             kernel_socket_protocol_leave(&old_status);return -KERNEL_EAGAIN;
         }
 #if BOAROS_USER_SMP
-        if (entry->child->pending_ready && tcp_socket_cpu(entry->child)) {
+        if (entry->child->pending_handoff || (entry->child->pending_ready && tcp_socket_cpu(entry->child))) {
             socket_state_release(&state);
             kernel_socket_protocol_leave(&old_status);
             goto retry;
@@ -5501,7 +5710,7 @@ retry:
         socket->pending_head=entry->next;
         if (!socket->pending_head) socket->pending_tail=NULL;
         if (entry->child->pending_ready) {
-            tcp_pending_remove(entry->child);
+            tcp_pending_remove(entry->child,socket);
             entry->child->listener=NULL;
             break;
         }
@@ -6619,7 +6828,6 @@ static void socket_write_end(struct kernel_socket_write_request *request)
     socket_state_release(&state);
     if(released)unix_storage_free(released);
 }
-static void socket_tcp_output(struct tcp_pcb *pcb);
 static void tcp_flush_output(struct kernel_socket *socket);
 
 #if BOAROS_USER_SMP
@@ -10427,7 +10635,14 @@ static unsigned service_ready_socket(unsigned budget,struct socket_work_queue *q
         int moved=tcp_promote(socket,scope);
         if (listener) {
             SOCKET_ENDPOINT(state,listener);
-            if (listener->pending_live) wake_socket(listener);
+            /* The default owner still protects disposal, and handoff keeps
+             * the FIFO head private until its final owner is known. */
+            if (socket->pending_handoff) {
+                socket->pending_handoff=0;
+                listener->pending_live++;
+                socket_async(listener,KERNEL_ASYNC_POLL_IN);
+                wake_socket(listener);
+            }
         }
         if (moved) return 1;
         kernel_irq_lock_acquire(&socket_state_lock,&irq);

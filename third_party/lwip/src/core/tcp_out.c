@@ -170,15 +170,20 @@ tcp_path4_current(const struct tcp_pcb *pcb)
 }
 
 #if BOAROS_USER_SMP && TCP_CALCULATE_EFF_SEND_MSS
+static u16_t
+tcp_path4_mss(u16_t mtu, u16_t limit)
+{
+  u16_t payload = mtu > IP_HLEN + TCP_HLEN ? (u16_t)(mtu - IP_HLEN - TCP_HLEN) : 0;
+  return LWIP_MIN(limit, payload);
+}
+
 u16_t
 boaros_lwip_tcp_handshake_mss(struct tcp_pcb *pcb)
 {
   /* A physical path is cached only when the destination has no MTU
    * exception. Its snapshot already carries the interface MTU. */
   if (!pcb->netif_idx && pcb->boaros_path4.mtu && tcp_path4_current(pcb)) {
-    u16_t mtu = pcb->boaros_path4.mtu;
-    u16_t limit = mtu > IP_HLEN + TCP_HLEN ? (u16_t)(mtu - IP_HLEN - TCP_HLEN) : 0;
-    return LWIP_MIN(pcb->mss, limit);
+    return tcp_path4_mss(pcb->boaros_path4.mtu, pcb->mss);
   }
   BOAROS_LWIP_IP_SCOPE(ip);
   return tcp_eff_send_mss_netif(pcb->mss,
@@ -2146,7 +2151,14 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
   if (seg->flags & TF_SEG_OPTS_MSS) {
     u16_t mss;
 #if TCP_CALCULATE_EFF_SEND_MSS
-    mss = tcp_eff_send_mss_netif(tcp_mss_limit(pcb), netif, &pcb->remote_ip);
+#if BOAROS_USER_SMP
+    if (pcb->boaros_path4.mtu && tcp_path4_current(pcb)) {
+      mss = tcp_path4_mss(pcb->boaros_path4.mtu, tcp_mss_limit(pcb));
+    } else
+#endif
+    {
+      mss = tcp_eff_send_mss_netif(tcp_mss_limit(pcb), netif, &pcb->remote_ip);
+    }
 #else /* TCP_CALCULATE_EFF_SEND_MSS */
     mss = tcp_mss_limit(pcb);
 #endif /* TCP_CALCULATE_EFF_SEND_MSS */

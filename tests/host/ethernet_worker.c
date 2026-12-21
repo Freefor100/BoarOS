@@ -76,7 +76,16 @@ unsigned virtio_net_receive_batch_lend(struct virtio_net_device *d,
     struct virtio_net_frame *frames, unsigned capacity)
 { return virtio_net_receive_batch(d, frames, capacity); }
 unsigned virtio_net_loan_count(const struct virtio_net_device *d) { return d->loaned; }
-static unsigned protocol_held, ack_batch_active, ack_begins, ack_flushes;
+static unsigned protocol_held, ack_batch_active, ack_begins, ack_flushes, outside_frames;
+void kernel_socket_tcp_input_batch(struct netif *n,struct pbuf **p,unsigned count)
+{
+    (void)n;
+    if (protocol_held) abort();
+    for (unsigned i=0;i<count;i++) {
+        if (!p[i]) abort();
+        outside_frames++;
+    }
+}
 void kernel_socket_stop_tcp_owners(void)
 { if (protocol_held || !arch_interrupt_is_enabled()) abort(); }
 void boaros_lwip_tcp_ack_batch_begin(void)
@@ -302,9 +311,23 @@ static int parallel_receive_batch_contract(void)
         if (receive_inline(&owner) != count || batch_inputs != count ||
             queued_inputs != (count == 4 ? 7U : 0) || device.loaned) return 1;
     }
+    /* A caller assisting under the protocol mutex cannot overtake the
+     * worker. The worker keeps the first non-TCP frame and its suffix. */
+    owner.receiving=1;
+    device.ready_count=4;
+    if (receive_inline(&owner) || device.ready_count!=4) return 1;
+    kernel_socket_protocol_leave(&scope);
+    ack[0]=0;
+    unsigned char udp[64] = {[12]=8,[14]=0x45,[23]=17};
+    frames[2].data=udp;
+    unsigned prefix=0;
+    if (receive_parallel(&owner,&prefix)!=4 || prefix!=2 || outside_frames!=2 ||
+        device.loaned!=2 || owner.receive_frames[2].data!=udp) return 1;
+    for (unsigned i=0;i<prefix;i++) pbuf_free(owner.wire[i]);
+    if (device.loaned) return 1;
+    owner.receiving=0;
     rx_frames = NULL;
     boaros_lwip_parallel = 0;
-    kernel_socket_protocol_leave(&scope);
     puts("PASS parallel RX: short batches may run inline; sustained input leaves the ordered prefix to its owners");
     return 0;
 }

@@ -770,6 +770,15 @@ static void tx_publish(struct virtio_net_device *d, unsigned b, uint32_t size, i
     if (tx_publish_due(d->tx_count, d->tx_available, more)) flush_tx(d);
 }
 
+/* While the worker polls it flushes at each turn and again when rearming
+ * interrupts, under this same lock. Leave a short tail for that turn only
+ * behind an in-flight packet. A full batch or the last free slot still
+ * publishes immediately, and existing deferred senders keep priority. */
+static int tx_poll_batch(const struct virtio_net_device *d)
+{
+    return d->parallel_tx && d->polling && d->tx_posted && d->tx_available && !d->tx_deferred_count;
+}
+
 void virtio_net_tx_flush(struct virtio_net_device *d)
 {
     int failed;
@@ -778,6 +787,7 @@ void virtio_net_tx_flush(struct virtio_net_device *d)
         if ((!d->tx_count && !(d->tx_deferred_count && d->tx_available)) ||
             d->tx_posted == tx_descriptor_mask(d) || d->failed ||
             d->stopping || !d->configured) return;
+        if (tx_poll_batch(d)) return;
         /* This batch can reach the device long after its slots were reserved. */
         check_status(d);
         failed = d->failed;
@@ -844,6 +854,7 @@ int virtio_net_send_segments(struct virtio_net_device *d,
     {
         KERNEL_IRQ_LOCK_SCOPE(guard, &d->state);
         if (!(d->feature_low & (1U << 28))) return -KERNEL_ENOTSUP;
+        if (tx_poll_batch(d)) more=1;
         slot = tx_slot(d, &notify, more, 0);
         if (slot >= 0) {
             unsigned b = (unsigned)slot;

@@ -6,7 +6,7 @@ struct kernel_network;
 struct kernel_igb_rx;
 struct netif;
 struct pbuf;
-/* One pass through the hardware receive queue under a protocol scope. */
+/* Maximum frames claimed from the device by a single receiver. */
 #define KERNEL_NETWORK_RECEIVE_BATCH 32U
 int kernel_network_send_frame(struct netif *, const void *, uint16_t size);
 int kernel_network_virtio_rx_owned(const struct pbuf *);

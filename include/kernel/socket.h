@@ -430,6 +430,9 @@ void kernel_socket_protocol_leave(struct kernel_socket_protocol_scope *scope);
 void kernel_socket_pbuf_free(struct pbuf *payload);
 void kernel_socket_pbuf_free_batch(void *const *payloads, unsigned count);
 #if BOAROS_USER_SMP
+/* One contiguous Ethernet frame per entry, fixed IPv4 header and a complete
+ * TCP base header. Transferred entries become NULL; retain others for IP input. */
+void kernel_socket_tcp_input_batch(struct netif *, struct pbuf **, unsigned);
 int kernel_socket_start_tcp_owners(void);
 void kernel_socket_stop_tcp_owners(void);
 #endif

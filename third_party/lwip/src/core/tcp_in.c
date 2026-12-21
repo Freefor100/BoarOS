@@ -1401,6 +1401,9 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
     npcb->boaros_reuseport_v6 = pcb->boaros_reuseport_v6;
     npcb->netif_idx = pcb->netif_idx;
     npcb->boaros_netns = pcb->boaros_netns;
+#if BOAROS_USER_SMP
+    boaros_lwip_tcp_charge_port(npcb);
+#endif
     npcb->boaros_ipv4_mtu_discover = pcb->boaros_ipv4_mtu_discover;
     /* Register the new PCB so that we can begin receiving segments
        for it. */

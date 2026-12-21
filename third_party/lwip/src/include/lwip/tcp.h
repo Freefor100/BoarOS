@@ -234,6 +234,11 @@ typedef u16_t tcpflags_t;
 /**
  * members common to struct tcp_pcb and struct tcp_listen_pcb
  */
+#if BOAROS_USER_SMP
+#define TCP_PORT_OWNER u16_t boaros_counted_port;
+#else
+#define TCP_PORT_OWNER
+#endif
 #define TCP_PCB_COMMON(type) \
   type *next; /* for the linked list */ \
   void *callback_arg; \
@@ -241,6 +246,7 @@ typedef u16_t tcpflags_t;
   enum tcp_state state; /* TCP state */ \
   u8_t prio; \
   TCP_PCB_RCV_POLICY \
+  TCP_PORT_OWNER \
   /* ports are in host byte order */ \
   u16_t local_port
 

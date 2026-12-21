@@ -2514,6 +2514,110 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *owner)
     tcp_owner_receive(owner,&input);
 }
 
+static void tcp_shard_wire(void)
+{
+    kernel_socket_network_initialize();
+    struct socket_tcp_owner *owner = tcp_lookup_test_start();
+    struct virtio_net_device device = {.mac = {2, 0, 0, 0, 0, 2}};
+    struct kernel_network network = {.device = &device};
+    struct netif *netif = &network.interface;
+    struct kernel_socket_protocol_scope scope;
+    ip4_addr_t local, mask, peer, gateway = {0};
+    IP4_ADDR(&local, 10, 77, 0, 2);
+    IP4_ADDR(&mask, 255, 255, 255, 0);
+    IP4_ADDR(&peer, 10, 77, 0, 1);
+    kernel_socket_protocol_enter(&scope);
+    CHECK(netif_add(netif, &local, &mask, &gateway, &network, interface_init, ip_input));
+    netif_set_up(netif);
+    netif_set_link_up(netif);
+    test_arp_reply(netif, &peer, 1);
+    kernel_socket_protocol_leave(&scope);
+    struct kernel_socket *client=NULL,*other=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&client));
+    struct kernel_socket_address addr={.family=KERNEL_SOCKET_AF_INET,.port=8080,.bytes={10,77,0,1}};
+    /* Port selection wraps at the inclusive upper bound and must skip
+     * a listener even when the call starts on a different owner. */
+    struct kernel_socket_address wildcard={.family=KERNEL_SOCKET_AF_INET,.port=49152};
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&other));
+    CHECK(!kernel_socket_bind(other,&wildcard) && !kernel_socket_listen(other,1));
+    boaros_lwip_tcp_default_context.local_port=UINT16_MAX;
+    parallel_tx_probe=dma_eligible=1;
+    unsigned controls=acquired;
+    CHECK(kernel_socket_connect(client,&addr,1)==-KERNEL_EINPROGRESS);
+    struct tcp_pcb *pcb=client->tcp;
+    CHECK(acquired==controls && tcp_socket_cpu(client)==owner->index && pcb->state==SYN_SENT);
+    CHECK(pcb->local_port==49153 && pcb->boaros_counted_port==49153);
+    CHECK(owner->context.active==pcb && parallel_dma_count==1);
+    kernel_socket_pbuf_free(parallel_dma[0]);
+    parallel_dma_count=parallel_tx_probe=dma_eligible=0;
+    kernel_socket_destroy(other);
+    other=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&other));
+    wildcard.port=pcb->local_port;
+    CHECK(kernel_socket_bind(other,&wildcard)==-KERNEL_EADDRINUSE);
+
+    /* The last frame must not pass the third frame awaiting IP input. */
+    struct pbuf *frames[4];
+    for (unsigned i=0;i<4;i++) {
+        struct pbuf *p=frames[i]=pbuf_alloc(PBUF_RAW,54,PBUF_RAM);
+        CHECK(p && p->len==54);
+        unsigned char *wire=p->payload;
+        memset(wire,0,54);
+        memcpy(wire,device.mac,6);
+        wire[12]=8;
+        struct ip_hdr *ip=(void *)(wire+14);
+        IPH_VHL_SET(ip,4,5);
+        IPH_LEN_SET(ip,lwip_htons(40));
+        IPH_PROTO_SET(ip,IP_PROTO_TCP);
+        ip->dest.addr=local.addr;
+        ip->src.addr=peer.addr;
+        IPH_CHKSUM_SET(ip,inet_chksum(ip,IP_HLEN));
+        struct tcp_hdr *tcp=(void *)(wire+34);
+        tcp->src=lwip_htons(pcb->remote_port);
+        tcp->dest=lwip_htons(pcb->local_port);
+        tcp->seqno=lwip_htonl(i+1);
+        TCPH_HDRLEN_FLAGS_SET(tcp,5,TCP_ACK);
+        if (i==2) wire[24]^=1;
+    }
+    struct kernel_wait_node observer={0};
+    unsigned wakes=0;
+    kernel_wait_node_init_callback(&observer,tcp_inline_ack_ready,&wakes);
+    kernel_wait_queue_add(&owner->work,&observer);
+    owner->waiting=1;
+    controls=acquired;
+    kernel_socket_tcp_input_batch(netif,frames,4);
+    CHECK(acquired==controls && !frames[0] && !frames[1] && frames[2] && frames[3]);
+    CHECK(wakes==1 && !owner->waiting && owner->count==2);
+    CHECK(!kernel_wait_node_remove_sync(&observer));
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    struct socket_tcp_input packet[2];
+    CHECK(tcp_owner_take_input(owner,packet,2)==2);
+    for (unsigned i=0;i<2;i++) {
+        const struct tcp_hdr *tcp=packet[i].packet->payload;
+        CHECK(lwip_ntohl(tcp->seqno)==i+1 && packet[i].network_length==IP_HLEN);
+        pbuf_free(packet[i].packet);
+        pbuf_free(frames[2+i]);
+    }
+    tcp_abandon(pcb,0);
+    client->tcp=NULL;
+    kernel_socket_protocol_leave(&scope);
+    kernel_socket_destroy(client);
+    boaros_lwip_tcp_default_context.local_port=UINT16_MAX;
+    wildcard.port=0;
+    CHECK(!kernel_socket_bind(other,&wildcard) && other->tcp->local_port==49152);
+    kernel_socket_destroy(other);
+    other=NULL;
+    boaros_lwip_tcp_default_context.local_port=49152;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&other));
+    CHECK(!kernel_socket_bind(other,&wildcard) && other->tcp->local_port==49153);
+    kernel_socket_destroy(other);
+    CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
+    tcp_owner_count=0;
+    netif_remove(netif);
+    CHECK(!heap_live && !owner->context.active);
+    puts("PASS TCP physical open reserves a port before SYN, dispatches a FIFO prefix and wakes once");
+}
+
 static void tcp_shard_caller(void)
 {
     kernel_socket_network_initialize();
@@ -8617,6 +8721,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-single-cpu-service")) tcp_single_cpu_service();
     else if (!strcmp(argv[1], "tcp-shard-receive-before-wait")) tcp_shard_receive_before_wait();
     else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
+    else if (!strcmp(argv[1], "tcp-shard-wire")) tcp_shard_wire();
     else if (!strcmp(argv[1], "tcp-shard-caller")) tcp_shard_caller();
     else if (!strcmp(argv[1], "tcp-timewait-order")) tcp_timewait_order();
     else if (!strcmp(argv[1], "tcp-timewait-reopen")) tcp_timewait_reopen();
