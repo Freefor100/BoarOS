@@ -2547,6 +2547,45 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *owner)
     tcp_owner_receive(owner,&input);
 }
 
+static void tcp_full_ingress(struct socket_tcp_owner *owner,struct netif *netif,
+                             const struct tcp_pcb *pcb,struct pbuf *wire)
+{
+    /* Occupy the ring with older, malformed headers. Processing them must
+     * free space without changing the half-open connection. */
+    for (unsigned i=0;i<TCP_RX_RING;i++) {
+        struct pbuf *p=pbuf_alloc(PBUF_RAW,TCP_HLEN,PBUF_RAM);
+        CHECK(p);
+        memset(p->payload,0,TCP_HLEN);
+        struct kernel_wait_cursor wake={0};
+        KERNEL_RAW_SCOPE(guard,&owner->ingress);
+        CHECK(tcp_queue_input_locked(owner,p,netif,&pcb->remote_ip,&pcb->local_ip,
+                                     pcb->boaros_route_bucket,&wake));
+        CHECK(!wake.queue);
+    }
+    struct pbuf *incoming[KERNEL_NETWORK_RECEIVE_BATCH];
+    for (unsigned i=0;i<KERNEL_NETWORK_RECEIVE_BATCH;i++) {
+        incoming[i]=pbuf_clone(PBUF_RAW,PBUF_RAM,wire);
+        CHECK(incoming[i]);
+        struct tcp_hdr *tcp=(void *)((unsigned char *)incoming[i]->payload+34);
+        tcp->seqno=lwip_htonl(i+1);
+    }
+    unsigned controls=acquired;
+    kernel_socket_tcp_input_batch(netif,incoming,KERNEL_NETWORK_RECEIVE_BATCH);
+    CHECK(controls==acquired && owner->count==TCP_RX_RING);
+    for (unsigned i=0;i<TCP_RX_RING;i++) {
+        struct socket_tcp_input packet;
+        CHECK(tcp_owner_take_input(owner,&packet,1)==1);
+        unsigned tail=TCP_RX_RING-KERNEL_NETWORK_RECEIVE_BATCH;
+        if (i>=tail) {
+            CHECK(!incoming[i-tail]);
+            const struct tcp_hdr *tcp=packet.packet->payload;
+            CHECK(packet.network_length==IP_HLEN && lwip_ntohl(tcp->seqno)==i-tail+1);
+        } else CHECK(!packet.network_length);
+        pbuf_free(packet.packet);
+    }
+    CHECK(!owner->count);
+}
+
 static void tcp_shard_wire(int hold_dma)
 {
     if (!hold_dma) clock_ns=((uint64_t)UINT32_MAX-200)*1000000;
@@ -2650,8 +2689,12 @@ static void tcp_shard_wire(int hold_dma)
         const struct tcp_hdr *tcp=packet[i].packet->payload;
         CHECK(lwip_ntohl(tcp->seqno)==i+1 && packet[i].network_length==IP_HLEN);
         pbuf_free(packet[i].packet);
-        pbuf_free(frames[2+i]);
     }
+    kernel_socket_protocol_leave(&scope);
+    if (hold_dma) tcp_full_ingress(owner,netif,pcb,frames[3]);
+    pbuf_free(frames[2]);
+    pbuf_free(frames[3]);
+    CHECK(tcp_owner_lock(&scope,owner,0));
     tcp_abandon(pcb,0);
     client->tcp=NULL;
     kernel_socket_protocol_leave(&scope);

@@ -2766,7 +2766,7 @@ static unsigned tcp_owner_receive_batch(struct socket_tcp_owner *owner,unsigned 
                                        );
 static void tcp_drain_local_input(struct socket_tcp_owner *owner);
 
-static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
+static unsigned tcp_receive_prefix(struct socket_tcp_owner *owner,int try_only)
 {
     struct kernel_socket_protocol_scope scope;
     struct socket_tcp_input_notifications wake;
@@ -2774,7 +2774,7 @@ static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t locking=kernel_cost_clock();
 #endif
-    if (!tcp_owner_lock(&scope,owner,1)) return 0;
+    if (!tcp_owner_lock(&scope,owner,try_only)) return 0;
     unsigned count=0;
     if (!tcp_owner_stopping(owner) && !network_is_stopping()) {
         struct socket_tcp_input_wake pending;
@@ -2792,6 +2792,9 @@ static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
     tcp_notify_input_waiters(&wake);
     return count;
 }
+
+static unsigned tcp_try_receive_prefix(struct socket_tcp_owner *owner)
+{ return tcp_receive_prefix(owner,1); }
 
 /* A short reply can run here when the receiving CPU would otherwise wake
  * an idle worker. Backlogged flows stay on their parallel receive queues. */
@@ -2834,6 +2837,39 @@ static int tcp_try_inline_input(struct socket_tcp_owner *owner, const struct soc
     tcp_notify_input_waiters(&wake);
     if (!ordered) COST_ADD(TCP_INPUT_INLINE_MISS,1);
     return ordered;
+}
+
+static unsigned tcp_enqueue_wire(struct socket_tcp_owner *owner,struct pbuf **frames,
+    struct netif *input,const ip_addr_t *local,const uint8_t *next,const uint8_t *buckets,
+    unsigned cursor)
+{
+    struct kernel_wait_cursor wake={0};
+    KERNEL_RAW_SCOPE(guard,&owner->ingress);
+    while (cursor) {
+        unsigned i=cursor-1;
+        struct pbuf *p=frames[i];
+        const struct ip_hdr *hdr=(const void *)((const unsigned char *)p->payload-IP_HLEN);
+        ip_addr_t src;
+        ip_addr_copy_from_ip4(src,hdr->src);
+        if (!tcp_queue_input_locked(owner,p,input,&src,local,buckets[i],&wake)) break;
+        struct socket_tcp_input *entry=&owner->ring[(owner->head+owner->count-1)%TCP_RX_RING];
+        entry->network=hdr;
+        entry->network_length=IP_HLEN;
+#if BOAROS_COST_DIAGNOSTICS
+        const struct tcp_hdr *header=p->payload;
+        if (TCPH_FLAGS(header)==TCP_ACK && TCPH_HDRLEN_BYTES(header)==p->tot_len)
+            COST_ADD(TCP_INPUT_ACK_ONLY,1);
+#endif
+        frames[i]=NULL;
+        cursor=next[i];
+        COST_ADD(TCP_INPUT_QUEUED,1);
+    }
+    kernel_raw_lock_release(&guard);
+    if (wake.queue) {
+        COST_ADD(TCP_INPUT_WAKE,1);
+        kernel_wait_cursor_wake(&wake,1);
+    }
+    return cursor;
 }
 
 /* A bucket which already has a packet awaiting ordinary IP input cannot
@@ -2899,6 +2935,10 @@ void kernel_socket_tcp_input_batch(struct netif *input,struct pbuf **frames,unsi
             MIB2_STATS_INC(mib2.ipindelivers);
         }
     }
+    /* First offer every shard its FIFO prefix. The device worker holds
+     * only the receive token here: other receivers try it but never wait.
+     * Do not delay unrelated shards behind the first full ring. */
+    unsigned full=0;
     for (unsigned cpu=1;cpu<BOAROS_MAX_CPUS;cpu++) {
         unsigned cursor=first[cpu];
         if (!cursor) continue;
@@ -2915,33 +2955,27 @@ void kernel_socket_tcp_input_batch(struct netif *input,struct pbuf **frames,unsi
                 continue;
             }
         }
-        struct kernel_wait_cursor wake={0};
-        for (unsigned pass=0;pass<2 && cursor;pass++) {
-            if (pass) (void)tcp_try_receive_prefix(owner);
-            KERNEL_RAW_SCOPE(guard,&owner->ingress);
-            while (cursor) {
-                unsigned i=cursor-1;
-                struct pbuf *p=frames[i];
-                const struct ip_hdr *hdr=(const void *)((const unsigned char *)p->payload-IP_HLEN);
-                ip_addr_t src;
-                ip_addr_copy_from_ip4(src,hdr->src);
-                if (!tcp_queue_input_locked(owner,p,input,&src,&local,buckets[i],&wake)) break;
-                struct socket_tcp_input *entry=&owner->ring[(owner->head+owner->count-1)%TCP_RX_RING];
-                entry->network=hdr;
-                entry->network_length=IP_HLEN;
-#if BOAROS_COST_DIAGNOSTICS
-                const struct tcp_hdr *header=p->payload;
-                if (TCPH_FLAGS(header)==TCP_ACK && TCPH_HDRLEN_BYTES(header)==p->tot_len)
-                    COST_ADD(TCP_INPUT_ACK_ONLY,1);
-#endif
-                frames[i]=NULL;
-                cursor=next[i];
-                COST_ADD(TCP_INPUT_QUEUED,1);
-            }
+        cursor=tcp_enqueue_wire(owner,frames,input,&local,next,buckets,cursor);
+        if (cursor) {
+            first[cpu]=cursor;
+            full|=1U<<cpu;
         }
-        if (wake.queue) {
-            COST_ADD(TCP_INPUT_WAKE,1);
-            kernel_wait_cursor_wake(&wake,1);
+    }
+    /* With no device, IP or protocol lock held we can join a busy shard.
+     * Recheck first: its worker may have made room in the meantime. */
+    /* A mixed ring yields at least the loopback prefix per full turn.
+     * Bound assistance even if another producer takes the slots first. */
+    const unsigned passes=(KERNEL_NETWORK_RECEIVE_BATCH+TCP_RX_LOOPBACK_BATCH-1)/TCP_RX_LOOPBACK_BATCH;
+    for (unsigned cpu=1;full;cpu++) {
+        if (!(full & (1U<<cpu))) continue;
+        full &= ~(1U<<cpu);
+        unsigned cursor=first[cpu];
+        struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        for (unsigned pass=0;cursor && pass<passes;pass++) {
+            if (network_is_stopping() || tcp_owner_stopping(owner)) break;
+            if (__atomic_load_n(&owner->count,__ATOMIC_RELAXED)>TCP_RX_RING-KERNEL_NETWORK_RECEIVE_BATCH)
+                (void)tcp_receive_prefix(owner,0);
+            cursor=tcp_enqueue_wire(owner,frames,input,&local,next,buckets,cursor);
         }
         while (cursor) {
             unsigned i=cursor-1;
