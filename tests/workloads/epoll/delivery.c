@@ -266,6 +266,35 @@ static void socket_event_interest(void)
     puts("EPOLL PASS socket interest");
 }
 
+/* Changing direction while the new condition is false must change which
+ * future transition can wake the waiter. Keep the same file throughout. */
+static void counter_change_direction(void)
+{
+    int ep = epoll_create1(0), fd = eventfd(0, EFD_NONBLOCK);
+    struct epoll_event ev = {.events=EPOLLOUT|EPOLLET, .data.u64=10}, out;
+    uint64_t value = UINT64_MAX - 1, got;
+    CHECK(ep >= 0 && fd >= 0);
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
+    CHECK(epoll_wait(ep,&out,1,0)==1 && out.events==EPOLLOUT);
+    ev.events=EPOLLIN|EPOLLET;
+    ev.data.u64=11;
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev));
+    CHECK(!epoll_wait(ep,&out,1,0));
+    CHECK(write(fd,&value,8)==8);
+    CHECK(epoll_wait(ep,&out,1,0)==1 && out.events==EPOLLIN && out.data.u64==11);
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL));
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
+    CHECK(epoll_wait(ep,&out,1,0)==1 && out.events==EPOLLIN);
+    ev.events=EPOLLOUT|EPOLLONESHOT;
+    ev.data.u64=12;
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev));
+    CHECK(!epoll_wait(ep,&out,1,0));
+    CHECK(read(fd,&got,8)==8 && got==value);
+    CHECK(epoll_wait(ep,&out,1,0)==1 && out.events==EPOLLOUT && out.data.u64==12);
+    CHECK(!epoll_wait(ep,&out,1,0));
+    CHECK(!close(fd) && !close(ep));
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -281,6 +310,7 @@ int main(void)
         delivery(modes[i], names[i], sizeof(struct epoll_event));
     }
     counter_rotation();
+    counter_change_direction();
     socket_event_interest();
     puts("EPOLL PASS delivery");
     return 0;

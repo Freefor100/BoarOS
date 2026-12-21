@@ -60,6 +60,14 @@ void kernel_files_pin_guard_release(struct kernel_files_pin_guard *g){g->descrip
 enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_description **o){kernel_event_fd_close(*o);kernel_credentials_put((*o)->credentials);kernel_heap_release((*o)->heap,*o);*o=0;return 0;}
 void kernel_wait_queue_init(struct kernel_wait_queue *q){memset(q,0,sizeof(*q));q->initialized=1;}
 int kernel_wait_cursor_prepare(struct kernel_wait_queue *q,struct kernel_wait_cursor *c){c->queue=q;__atomic_fetch_add(&q->borrows,1,__ATOMIC_RELAXED);return 1;}
+int kernel_wait_cursor_prepare_event(struct kernel_wait_queue *q,struct kernel_wait_cursor *cursor,
+                                     uint64_t event,struct kernel_task *recipient)
+{
+    assert(!recipient && (event & (KERNEL_POLLIN | KERNEL_POLLOUT)));
+    int prepared = kernel_wait_cursor_prepare(q,cursor);
+    cursor->event = event;
+    return prepared;
+}
 void kernel_wait_cursor_wake(struct kernel_wait_cursor *c,int all){assert(!kernel_cpu_current()->raw_locks&&all);if(c->queue==paused){barrier(&callback_enter);barrier(&callback_leave);}__atomic_fetch_sub(&c->queue->borrows,1,__ATOMIC_RELAXED);notifications++;}
 enum kernel_scheduler_status kernel_wait_queue_close(struct kernel_wait_queue *q){__atomic_store_n(&q->closed,1,__ATOMIC_RELEASE);return 0;}
 enum kernel_scheduler_status kernel_wait_queue_destroy(struct kernel_wait_queue *q){return __atomic_load_n(&q->borrows,__ATOMIC_ACQUIRE)?KERNEL_SCHEDULER_STATUS_BUSY:KERNEL_SCHEDULER_STATUS_OK;}
