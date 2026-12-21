@@ -1958,7 +1958,27 @@ static void tcp_nonblocking_connect(void)
     struct kernel_socket_address address = {.family = KERNEL_SOCKET_AF_INET, .bytes = {127, 0, 0, 1}};
     struct kernel_socket *listener = NULL, *client = NULL, *server = NULL;
     CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &listener));
-    CHECK(!kernel_socket_bind(listener, &address) && !kernel_socket_listen(listener, 4));
+    CHECK(!kernel_socket_bind(listener, &address) && !kernel_socket_listen(listener, 640));
+    struct tcp_pcb_listen *list=(struct tcp_pcb_listen *)listener->tcp;
+    CHECK(list->backlog==640);
+    struct kernel_socket_protocol_scope pending_scope;
+    kernel_socket_protocol_enter(&pending_scope);
+    struct tcp_pcb *waiting=calloc(256,sizeof(*waiting));
+    CHECK(waiting);
+    for (unsigned i=0;i<256;i++) {
+        waiting[i].listener=list;
+        tcp_backlog_delayed(&waiting[i]);
+    }
+    CHECK(list->accepts_pending==256);
+    kernel_socket_protocol_leave(&pending_scope);
+    CHECK(!kernel_socket_listen(listener,4));
+    CHECK(list->backlog==4 && list->accepts_pending==256);
+    kernel_socket_protocol_enter(&pending_scope);
+    for (unsigned i=0;i<256;i++) tcp_backlog_accepted(&waiting[i]);
+    kernel_socket_protocol_leave(&pending_scope);
+    free(waiting);
+    CHECK(!list->accepts_pending);
+    CHECK(!kernel_socket_listen(listener,8192) && list->backlog==4096);
     CHECK(!kernel_socket_getname(listener, &address));
 
     CHECK(!kernel_socket_create(&test_heap, KERNEL_SOCKET_AF_INET, SOCKET_STREAM, 0, &client));
