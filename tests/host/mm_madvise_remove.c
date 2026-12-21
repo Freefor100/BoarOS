@@ -25,11 +25,11 @@ void __wrap_kernel_memory_object_wait(struct kernel_memory_object *object)
     if (remove_self_pin_watch) __atomic_store_n(&remove_self_pin_waited,1,__ATOMIC_RELEASE);
     __real_kernel_memory_object_wait(object);
 }
-enum kernel_memory_object_status __real_kernel_memory_object_prepare_page(struct kernel_memory_object *,uint64_t,uint64_t *,int *);
-enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_page(struct kernel_memory_object *object,
-    uint64_t index,uint64_t *address,int *created)
+enum kernel_memory_object_status __real_kernel_memory_object_prepare_fault(struct kernel_memory_object *,uint64_t,uint64_t *,int *,int *);
+enum kernel_memory_object_status __wrap_kernel_memory_object_prepare_fault(struct kernel_memory_object *object,
+    uint64_t index,uint64_t *address,int *created,int *pending)
 {
-    enum kernel_memory_object_status status=__real_kernel_memory_object_prepare_page(object,index,address,created);
+    enum kernel_memory_object_status status=__real_kernel_memory_object_prepare_fault(object,index,address,created,pending);
     if (__atomic_exchange_n(&remove_pause_prepare,0,__ATOMIC_ACQ_REL)) {
         assert(!status);__atomic_store_n(&remove_prepared,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&remove_continue_prepare,__ATOMIC_ACQUIRE)) sched_yield();
@@ -274,10 +274,11 @@ static void remove_last_file(struct kernel_heap *heap,struct kernel_vfs_mount *m
     assert(!kernel_mm_mmap_anonymous(&mm,REMOVE_BASE,BOAROS_PAGE_SIZE,KERNEL_MM_READ|KERNEL_MM_WRITE,
         KERNEL_MM_MAP_FIXED_NOREPLACE,&address));remove_store(&mm,address,0x29);
     __atomic_store_n(&remove_continue_file,1,__ATOMIC_RELEASE);assert(!pthread_join(worker,0)&&!punch.result);
-    /* The production user-return path drains a CPU1 final-close owner on
-     * CPU0, after all MM and I/O qualifications have ended. */
+    /* Drain the mapping source and evict the independent cached name. */
     kernel_mm_drain_sources(&mm);
-    assert(!node->open_files&&remove_byte(&mm,address)==0x29);
+    kernel_vfs_drop_caches(node->instance->heap->page_allocator, 2U);
+    assert(!node->open_files);
+    assert(remove_byte(&mm,address)==0x29);
     assert(!kernel_open_file_create(heap,mount,"/remove-last",&file,&error)&&!error);
     unsigned char bytes[10];assert(!kernel_open_file_pread(file,0,bytes,sizeof(bytes),&done)&&done==sizeof(bytes));
     for (unsigned i=0;i<sizeof(bytes);i++) assert(!bytes[i]);

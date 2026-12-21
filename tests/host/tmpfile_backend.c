@@ -15,12 +15,17 @@ static void temporary_inodes(void)
     assert(ops(m)->tmpfile(m,1,KERNEL_VFS_S_IFREG|0600,&other,0)==-KERNEL_ENOSPC);
     assert(ops(m)->link(instance(m),n->inode,1,"ordinary")==-KERNEL_ENOENT);
     fail_allocation=1;
-    assert(ops(m)->link_tmpfile(instance(m),n->inode,1,"saved")==-KERNEL_ENOMEM);
+    assert(ops(m)->link_tmpfile(n,1,"saved")==-KERNEL_ENOMEM);
     fail_allocation=0;assert(!ops(m)->stat(&f,&st)&&!st.nlink);
-    assert(!ops(m)->link_tmpfile(instance(m),n->inode,1,"saved"));
+    assert(!ops(m)->link_tmpfile(n,1,"saved"));
     assert(!ops(m)->stat(&f,&st)&&st.nlink==1);
+    assert(inode(tm(instance(m)), n->inode) == ti(n));
     assert(find(m,1,"saved",0)==n->inode);
-    assert(!ops(m)->unlink(m,1,"saved"));close_file(&f);
+    assert(!ops(m)->unlink(m,1,"saved"));
+    assert(!inode(tm(instance(m)), n->inode));
+    assert(!ops(m)->stat(&f,&st) && !st.nlink);
+    assert(ops(m)->tmpfile(m,1,KERNEL_VFS_S_IFREG|0600,&other,0)==-KERNEL_ENOSPC);
+    close_file(&f);
     for (unsigned fail=1;fail<12;fail++) {
         fail_allocation=fail;
         int r=ops(m)->tmpfile(m,1,KERNEL_VFS_S_IFREG|0600,&f,0);
@@ -29,6 +34,17 @@ static void temporary_inodes(void)
         if (!r) close_file(&f);
         assert(tm(m->private_data)->inode_count==1);
     }
+    assert(!ops(m)->unmount(m));
+    m=NULL;
+    assert(!kernel_tmpfs_create(&heap,0,"nr_inodes=3",&m));
+    assert(!ops(m)->tmpfile(m,1,KERNEL_VFS_S_IFREG|0600,&f,0));
+    assert(!ops(m)->tmpfile(m,1,KERNEL_VFS_S_IFREG|0600,&other,0));
+    assert(!ops(m)->link_tmpfile(other.private_data,1,"second"));
+    assert(!ops(m)->link_tmpfile(f.private_data,1,"first"));
+    close_file(&f);
+    close_file(&other);
+    assert(!ops(m)->unlink(m,1,"first"));
+    assert(!ops(m)->unlink(m,1,"second"));
     assert(!ops(m)->unmount(m));
     puts("PASS tmpfile backend: zero links, no directory entry, mode/umask, quota, publication and allocation rollback");
 }

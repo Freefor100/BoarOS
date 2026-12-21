@@ -7789,7 +7789,7 @@ int kernel_vfs_link_at(struct kernel_vfs_path *source,
         if (node->unlinked && (!node->tmpfile_linkable || !instance->ops->link_tmpfile)) result=-KERNEL_ENOENT;
         else if (kernel_vfs_node_attributes(node)&KERNEL_VFS_INODE_PROTECTED) result=-KERNEL_EPERM;
         else {
-            result=node->unlinked ? instance->ops->link_tmpfile(instance,node->inode,
+            result=node->unlinked ? instance->ops->link_tmpfile(node,
                     kernel_vfs_path_inode(parent),name) :
                 instance->ops->link(instance,node->inode,kernel_vfs_path_inode(parent),name);
             if (!result) { node->unlinked=0; node->tmpfile_linkable=0; }

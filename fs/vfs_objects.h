@@ -417,7 +417,7 @@ struct kernel_vfs_backend {
         struct kernel_vfs_file *file, uint32_t umask);
     int (*tmpfile)(struct kernel_vfs_mount *, uint64_t parent_inode, uint32_t mode,
         struct kernel_vfs_file *, uint32_t umask);
-    int (*link_tmpfile)(struct kernel_vfs_instance *, uint64_t inode, uint64_t parent, const char *name);
+    int (*link_tmpfile)(struct kernel_vfs_node *, uint64_t parent, const char *name);
     /* The backend takes mutation qualification only when it publishes atime. */
     void (*accessed)(struct kernel_vfs_file *file);
     /* Also advertises cached NOWAIT reads and cache statistics for regular files. */

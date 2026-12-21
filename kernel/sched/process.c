@@ -411,10 +411,16 @@ void process_group_request_exit(struct kernel_task *task,
 }
 
 #if BOAROS_USER_SMP
-static void enter_exit_service(void)
+static void enter_exit_service(enum kernel_thread_exit_reason reason)
 {
     struct kernel_task *task = kernel_task_current();
     if (!kernel_task_has_user_context(task) || kernel_scheduler_user_service_active()) return;
+    /* An ordinary sole member publishes its own departure. The cleanup
+     * task still owns teardown and cannot claim a running stack. */
+    if (reason == KERNEL_THREAD_EXIT_SYSCALL && scheduler.cleanup_task &&
+        task->group_leader == task && !__atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&task->group_members, __ATOMIC_ACQUIRE) == 1)
+        return;
 #if defined(__riscv)
     /* The last user has no reason to leave a borrowed root behind on
      * migration. IRQs stay off until the service hart resumes the task. */
@@ -429,17 +435,6 @@ static void enter_exit_service(void)
 #endif
 }
 #endif
-
-void kernel_user_group_exit(enum kernel_thread_exit_reason reason,
-                            uint64_t status, uint64_t detail)
-{
-#if BOAROS_USER_SMP
-    enter_exit_service();
-#endif
-    if (reason == KERNEL_THREAD_EXIT_SYSCALL)
-        process_group_request_exit(kernel_cpu_current()->current, reason, status, detail);
-    kernel_user_thread_exit(reason, status, detail);
-}
 
 struct arch_fpu_state *arch_process_fpu_borrow_current(void)
 {
@@ -3134,8 +3129,6 @@ static void kernel_thread_finish(
     }
     (void)cleanup_status;
     struct kernel_cpu *cpu = kernel_cpu_current();
-    struct kernel_wait_cursor cleanup_cursor;
-    int notify_cleanup = 0;
     uint64_t next_deadline;
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
@@ -3144,14 +3137,11 @@ static void kernel_thread_finish(
         exited_append_locked(current);
         scheduler_account_runtime_locked();
         struct kernel_task *cleanup = scheduler.cleanup_task;
-        if (cleanup && kernel_wait_queue_registrations(&scheduler.cleanup_queue)) {
+        if (cleanup && kernel_wait_queue_registrations(&scheduler.cleanup_queue)
 #if BOAROS_MAX_CPUS > 1
-            if (cleanup->cpu_mask != (1U << cpu->logical_id))
-                notify_cleanup = kernel_wait_cursor_prepare(&scheduler.cleanup_queue, &cleanup_cursor);
-            else
+            && cleanup->cpu_mask == (1U << cpu->logical_id)
 #endif
-                wake_local_cleanup_locked();
-        }
+        ) wake_local_cleanup_locked();
         /* Include the local reaper in this decision. The exiting task's
          * stack remains owned until switch_finish runs on the new stack. */
         (void)kernel_cpu_consume_schedule(cpu);
@@ -3159,7 +3149,6 @@ static void kernel_thread_finish(
         if (!next) __builtin_trap();
         next_deadline = scheduler_deadline_locked(cpu);
     }
-    if (notify_cleanup) kernel_wait_cursor_wake(&cleanup_cursor, 1);
     if (last_mm_user && next->mm.state != KERNEL_MM_LIVE) {
         /* A kernel successor need not borrow the dying user root. The
          * reaper would switch away from it before releasing that root. */
@@ -3206,13 +3195,11 @@ void kernel_thread_exit(void)
     kernel_thread_finish(&completion);
 }
 
-void kernel_user_thread_exit(
-    enum kernel_thread_exit_reason reason,
-    uint64_t status,
-    uint64_t detail)
+static __attribute__((noreturn)) void finish_user_exit(
+    enum kernel_thread_exit_reason reason, uint64_t status, uint64_t detail, int group)
 {
 #if BOAROS_USER_SMP
-    enter_exit_service();
+    enter_exit_service(reason);
 #endif
     struct kernel_thread_completion completion = {
         .kind = KERNEL_THREAD_KIND_USER,
@@ -3247,10 +3234,16 @@ void kernel_user_thread_exit(
     }
     completion.tid = kernel_cpu_current()->current->tid;
     completion.tgid = kernel_cpu_current()->current->group_leader->tid;
-    if (reason != KERNEL_THREAD_EXIT_SYSCALL)
+    if (group || reason != KERNEL_THREAD_EXIT_SYSCALL)
         process_group_request_exit(kernel_cpu_current()->current, reason, status, detail);
     kernel_thread_finish(&completion);
 }
+
+void kernel_user_group_exit(enum kernel_thread_exit_reason reason, uint64_t status, uint64_t detail)
+{ finish_user_exit(reason, status, detail, 1); }
+
+void kernel_user_thread_exit(enum kernel_thread_exit_reason reason, uint64_t status, uint64_t detail)
+{ finish_user_exit(reason, status, detail, 0); }
 
 struct kernel_task *kernel_task_current(void)
 {

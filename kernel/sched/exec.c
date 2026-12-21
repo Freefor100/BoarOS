@@ -111,7 +111,13 @@ enum kernel_scheduler_status kernel_scheduler_exec_commit(void)
     }
 
 #if BOAROS_USER_SMP
-    if (!kernel_scheduler_user_service_active())
+    /* A private exec has neither sibling identity transfer nor a shared
+     * descriptor table to replace. Individual close callbacks select their
+     * own execution domain after the slots have been detached. */
+    if (!kernel_scheduler_user_service_active() &&
+        (thread != thread->group_leader ||
+         __atomic_load_n(&thread->group_members, __ATOMIC_ACQUIRE) != 1 ||
+         __atomic_load_n(&thread->ptrace, __ATOMIC_ACQUIRE)))
         kernel_scheduler_enter_user_service();
 #endif
     old_trace_tid = kernel_ptrace_exec_old_tid(thread);
@@ -128,6 +134,10 @@ enum kernel_scheduler_status kernel_scheduler_exec_commit(void)
     transaction->cleanup_task=thread;
     if (kernel_files_is_shared(&thread->files)) {
         /* A process outside this thread group may retain the old table. */
+#if BOAROS_USER_SMP
+        if (!kernel_scheduler_user_service_active())
+            kernel_scheduler_enter_user_service();
+#endif
         files_status=kernel_files_fork(&transaction->prepared_files,&thread->files);
         if (files_status != KERNEL_FILES_STATUS_OK)
             kernel_user_thread_exit(KERNEL_THREAD_EXIT_USER_FAULT,UINT64_C(0x45584543),files_status);

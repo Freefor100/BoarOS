@@ -302,20 +302,6 @@ uint64_t kernel_vma_set_locked_range(const struct kernel_vma_set *set, uint64_t 
     return bytes;
 }
 
-/* The caller holds the MM operation lock. Include the interval containing
- * start, then walk only the sorted entries overlapping the requested range. */
-int kernel_vma_set_has_shm(const struct kernel_vma_set *set,
-                           uint64_t start, uint64_t length)
-{
-    if (!set || !length || start >= ARCH_MMU_USER_LIMIT ||
-        length > ARCH_MMU_USER_LIMIT - start) return 0;
-    uint64_t end = start + length;
-    for (uint32_t index = first_overlap(set, start);
-         index < set->count && set->entries[index].start < end; index++)
-        if (kernel_vma_shm_attachment(&set->entries[index])) return 1;
-    return 0;
-}
-
 /* Holes carry no backing and do not require exclusive MM operation access. */
 int kernel_vma_set_range_is_anonymous(const struct kernel_vma_set *set,
                                       uint64_t start, uint64_t end)

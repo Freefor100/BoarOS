@@ -84,6 +84,7 @@ int kernel_ipc_namespace_boot(struct kernel_heap *heap)
 {
     if(!heap)return -KERNEL_EINVAL;
     if(initial.base.heap)return initial.base.heap==heap?0:-KERNEL_EINVAL;
+    kernel_raw_lock_init(&initial.shm_lock,KERNEL_RAW_RANK_SHM);
     kernel_raw_lock_init(&initial.lock,24);initial.base.heap=heap;return 0;
 }
 static void ipc_release_tables(struct kernel_ipc_namespace *ns)
@@ -125,5 +126,6 @@ int kernel_ipc_namespace_create(struct kernel_heap *heap,struct kernel_namespace
     enum kernel_heap_status s=kernel_heap_allocate_zeroed(heap,1,sizeof(*ns),(void **)&ns);
     if(s)return s==KERNEL_HEAP_STATUS_EMPTY?-KERNEL_ENOMEM:-KERNEL_EIO;
     kernel_namespace_init(&ns->base,KERNEL_NS_IPC,heap,ipc_destroy);
+    kernel_raw_lock_init(&ns->shm_lock,KERNEL_RAW_RANK_SHM);
     kernel_raw_lock_init(&ns->lock,24);*owner=&ns->base;return 0;
 }

@@ -175,6 +175,7 @@ void riscv_context_switch(struct riscv_switch_context *previous,
 static void setup(int policy, int priority, int next_priority)
 {
     now = 1;
+    timer_request = 0;
     scheduler = (struct kernel_scheduler){.initialized = KERNEL_SCHEDULER_INITIALIZED};
     running = (struct kernel_task){0};
     peer = (struct kernel_task){0};
@@ -580,7 +581,14 @@ int main(int argc,char **argv)
       ready_remove_locked(&peer);peer.wait.deadline=73;deadline_index_insert(&peer); }
     scheduler_rearm_timer();assert(timer_request==73);
     { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);deadline_index_remove(&peer);peer.wait.deadline=0; }
-    scheduler_rearm_timer();assert(!timer_request);
+    /* The timer seam above returns NOT_STARTED. Model a programmed timer
+     * here: a running task keeps the earlier interrupt, idle disarms it. */
+    cpu.timer_deadline=73;
+    scheduler_rearm_timer();assert(timer_request==73);
+    cpu.current=cpu.idle;
+    scheduler_arm_timer(0);assert(!timer_request);
+    cpu.current=&running;
+    cpu.timer_deadline=0;
 #if BOAROS_LOCK_DEBUG
     /* Reject a candidate that would otherwise preempt: neither deferred nor
      * ordinary validation failure may consume an existing request or owner. */
