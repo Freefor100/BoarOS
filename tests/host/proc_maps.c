@@ -311,7 +311,8 @@ int main(void)
     assert(strstr(text,"Pid:\t-1\nNSpid:\t-1\n"));kernel_heap_release(&heap,text);
     allocation_fail=1;text=0;assert(proc_fdinfo_snapshot(&node,&heap,&text,&length)==-KERNEL_ENOMEM);
     assert(!text && !allocations);
-    struct kernel_vfs_instance proc_instance={.ops=&proc_backend};
+    proc.backend.root=proc_root;
+    struct kernel_vfs_instance proc_instance={.ops=&proc.backend};
     struct kernel_vfs_mount proc_mount={.private_data=&proc_instance};
     struct kernel_vfs_node pid_node={.inode=proc_pid_inode(42,17,PROC_PID_DIR_KIND),.backend_data=&retained_pid};
     struct kernel_vfs_file pid_directory={.mount=&proc_mount,.private_data=&pid_node};

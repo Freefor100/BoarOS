@@ -140,7 +140,7 @@ struct kernel_vfs_node {
     uint8_t tmpfile_linkable; /* Only a never-published, non-exclusive tmpfile may gain its first name. */
     uint8_t retired;
     uint32_t cache_shadow_count; /* Protected by the page-cache metadata lock. */
-    uint8_t generated_control, control_write_prefix;
+    uint8_t generated_control, control_write_prefix, caller_snapshot;
 #if BOAROS_COST_DIAGNOSTICS
     uint8_t generated_diagnostic;
 #endif

@@ -21,6 +21,7 @@ struct ns16550_port {
     struct kernel_tty_rx rx[RX_SIZE];
     unsigned char console[CONSOLE_SIZE];
     uint32_t rx_read, rx_write, console_read, console_write;
+    uint32_t kicks;
     uint64_t frequency;
     uint8_t ier, input_enabled, registered, stopping, tx_active, turn;
     uint8_t published, setup_rollback;
@@ -114,6 +115,9 @@ static int drained(void *owner)
 static void kick(void *owner)
 {
     struct ns16550_port *p = owner;
+#if BOAROS_USER_SMP
+    __atomic_fetch_add(&p->kicks, 1, __ATOMIC_RELEASE);
+#endif
     uintptr_t irq = arch_interrupt_save(); wake(p); arch_interrupt_restore(irq);
 }
 /* Linux asm-generic baud编码；输入/输出数字由TTY core解码。 */
@@ -225,6 +229,7 @@ static void worker(void *owner)
         arch_interrupt_restore(irq);
         if (received) kernel_tty_receive(p->tty, batch, received);
         irq = arch_interrupt_save();
+        const uint32_t kicks = __atomic_load_n(&p->kicks, __ATOMIC_ACQUIRE);
         size_t written;
         /* 每轮最多256字节；轮换首个来源避免kernel/user持续输出互相饥饿。 */
         if (p->turn++ & 1) {
@@ -253,8 +258,12 @@ static void worker(void *owner)
         set_ier(p, (p->ier & ~2U) | (pending && !ready ? 2 : 0));
         uint64_t deadline = (p->tx_active || p->stopping) ? arch_time_read() + ((uint64_t)p->frequency+99)/100 : 0;
         enum kernel_wait_wake_reason reason;
+        /* A remote writer can publish even while our IRQs are masked. */
         if (KERNEL_WAIT_RECHECK(&p->work, deadline, 0, &reason,
-                (p->rx_read == p->rx_write && !((p->console_read != p->console_write || kernel_tty_output_pending(p->tty)) && (UART_READ(p, 5) & 32) && written))) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+                (p->rx_read == p->rx_write &&
+                 __atomic_load_n(&p->kicks, __ATOMIC_ACQUIRE) == kicks &&
+                 !((p->console_read != p->console_write || kernel_tty_output_pending(p->tty)) &&
+                   (UART_READ(p, 5) & 32) && written))) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
         arch_interrupt_restore(irq);
     }
 }

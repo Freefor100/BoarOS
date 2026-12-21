@@ -335,7 +335,9 @@ CACHE_INDEX_METHODS(cache_dirty, kernel_page_cache_dirty_tree, dirty_link)
 #define CACHE_INDEX_SCOPE(name,node) ((void)(node))
 #endif
 
-static struct kernel_page_cache_entry *index_at_or_after(struct kernel_vfs_node *node,uint64_t index)
+/* On a miss the last turns in the tree identify both neighbours. */
+static inline struct kernel_page_cache_entry *index_lower_bound(struct kernel_vfs_node *node,
+    uint64_t index, struct kernel_page_cache_entry **previous)
 {
     struct kernel_page_cache_entry *entry=RB_ROOT(&node->cache_pages), *next=NULL;
     while (entry) {
@@ -344,9 +346,17 @@ static struct kernel_page_cache_entry *index_at_or_after(struct kernel_vfs_node 
         if (entry->page_index>index) {
             next=entry;
             entry=RB_LEFT(entry,page_link);
-        } else entry=RB_RIGHT(entry,page_link);
+        } else {
+            if (previous) *previous=entry;
+            entry=RB_RIGHT(entry,page_link);
+        }
     }
     return next;
+}
+
+static struct kernel_page_cache_entry *index_at_or_after(struct kernel_vfs_node *node,uint64_t index)
+{
+    return index_lower_bound(node,index,NULL);
 }
 static __attribute__((noinline)) struct kernel_page_cache_entry *index_find(
     const struct kernel_vfs_node *node, uint64_t index)
@@ -4339,7 +4349,8 @@ static enum kernel_page_cache_status get_page(
         KERNEL_PAGE_CACHE_STREAM_PAGES : 0;
 #if BOAROS_PAGE_CACHE_WIDE_READ
     if (read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD ||
-        read_window == KERNEL_PAGE_CACHE_FAULT_READ_AHEAD)
+        read_window == KERNEL_PAGE_CACHE_FAULT_READ_AHEAD ||
+        (BOAROS_USER_SMP && pages))
         pages = KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES;
 #endif
     enum kernel_page_cache_status status = get_batch(cache,file,page_index,&page,1,no_reuse,read_window,true,pages);
@@ -4637,37 +4648,31 @@ struct cache_read_batch_request {
 };
 
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES && (BOAROS_USER_SMP || BOAROS_PAGE_SHIFT == 12)
-/* Coalesce the missing run near ready pages, stopping at resident or
- * in-flight entries. On 4 KiB systems, one ready page permits up to three
- * optional pages. Broader residency permits a run within the 64 KiB group. */
-static void read_context_window(struct cache_read_batch_request *request)
+/* Never speculate past either a resident page or an in-flight fill. A
+ * second nearby hit justifies widening the gap on a 4 KiB base page. */
+static void read_context_window(struct cache_read_batch_request *request,
+    struct kernel_page_cache_entry *prev, struct kernel_page_cache_entry *next)
 {
-    enum {
-        context_pages = BOAROS_PAGE_SHIFT == 12 ? 16 : 8,
-        resident_threshold = BOAROS_PAGE_SHIFT == 12 ? 1 : 3,
-        initial_pages = 4,
-    };
-    struct kernel_vfs_node *node=request->node;
+    const unsigned span = 65536U / BOAROS_PAGE_SIZE;
     uint64_t index=request->first;
-    uint64_t first=index & ~(uint64_t)(context_pages-1), last=first+context_pages;
-    uint64_t start=first,end=last;
-    unsigned resident=0;
-    for (struct kernel_page_cache_entry *entry=index_at_or_after(node,first);
-         entry && entry->page_index<last;
-         entry=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry)) {
-        if (read_entry_ready(entry)) resident++;
-        if (entry->page_index < index) start=entry->page_index+1;
-        else if (entry->page_index < end) end=entry->page_index;
+    uint64_t start=index & ~(uint64_t)(span-1U), end=start+span;
+    unsigned adjacent=0;
+    if (prev && prev->page_index>=start) {
+        start=prev->page_index+1;
+        adjacent+=read_entry_ready(prev);
     }
-    if (resident>=resident_threshold && end>index) {
-        if (resident==1 && end-start>initial_pages) {
-            uint64_t aligned=index & ~(uint64_t)(initial_pages-1);
-            if (start<aligned) start=aligned;
-            if (end>start+initial_pages) end=start+initial_pages;
-        }
-        request->context_back=index-start;
-        request->context_count=end-start;
+    if (next && next->page_index<end) {
+        end=next->page_index;
+        adjacent+=read_entry_ready(next);
     }
+    if (!adjacent) return;
+    if (adjacent==1 && end-start>4) {
+        uint64_t group=index & ~UINT64_C(3);
+        if (start<group) start=group;
+        if (end>group+4) end=group+4;
+    }
+    request->context_back=index-start;
+    request->context_count=end-start;
 }
 #endif
 
@@ -5110,11 +5115,9 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
             size >= (uint64_t)KERNEL_PAGE_CACHE_STREAM_BASE_PAGES * BOAROS_PAGE_SIZE && node->detached_read;
         if (limit && take_physical && (mapped ||
             request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND)) {
-            next = index_at_or_after(node, first);
+            struct kernel_page_cache_entry *prev = NULL;
+            next = index_lower_bound(node,first,&prev);
             if (!next || next->page_index != first) {
-                struct kernel_page_cache_entry *prev = next ?
-                    RB_PREV(kernel_page_cache_tree, &node->cache_pages, next) :
-                    RB_MAX(kernel_page_cache_tree, &node->cache_pages);
                 if ((next && next->page_index - first < request->demand_pages) ||
                     (prev && first - prev->page_index <= request->demand_pages)) {
                     request->read_window = KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
@@ -5129,7 +5132,16 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
                         request->demand_pages = (unsigned)(next->page_index - first) + back;
                 } else if (!mapped) request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
             }
-        } else
+        }
+#if BOAROS_USER_SMP || BOAROS_PAGE_SHIFT == 12
+        else if (limit && request->read_window==KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD) {
+            struct kernel_page_cache_entry *prev = NULL;
+            next = index_lower_bound(node,first,&prev);
+            if (!next || next->page_index != first)
+                read_context_window(request,prev,next);
+        }
+#endif
+        else
 #endif
         if (limit)
             next=request->count==1?index_find_scalar(node,first):index_at_or_after(node,first);
@@ -5158,11 +5170,6 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
 #if BOAROS_MAX_CPUS > 1 && BOAROS_PAGE_CACHE_READAHEAD_PAGES
                     if (request->read_window)
                         request->empty_index=RB_EMPTY(&node->cache_pages);
-#endif
-#if BOAROS_PAGE_CACHE_READAHEAD_PAGES && (BOAROS_USER_SMP || BOAROS_PAGE_SHIFT == 12)
-                    if (request->read_window==KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD &&
-                        !RB_EMPTY(&node->cache_pages))
-                        read_context_window(request);
 #endif
                 }
                 pending=1;

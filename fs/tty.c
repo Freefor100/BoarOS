@@ -8,6 +8,8 @@
 #include <kernel/errno.h>
 #include <kernel/heap.h>
 #include <kernel/scheduler.h>
+#include <kernel/raw_lock.h>
+#include <kernel/irq.h>
 #include <kernel/signal.h>
 #include <kernel/task.h>
 #include <kernel/time.h>
@@ -69,6 +71,9 @@
 
 struct kernel_tty {
     struct kernel_heap *heap;
+#if BOAROS_USER_SMP
+    struct kernel_raw_lock output_lock;
+#endif
     struct kernel_tty_transport transport;
     void *transport_owner;
     struct kernel_tty_termios settings;
@@ -106,6 +111,15 @@ struct kernel_tty_request {
 };
 _Static_assert(sizeof(struct kernel_tty_request) <= 160, "TTY request stack budget");
 static struct kernel_tty *serial_tty;
+/* Only serial output has producers outside the service CPU. PTY transports
+ * can call back into the peer and retain their existing serialization. */
+#if BOAROS_USER_SMP
+#define OUTPUT_SCOPE(tty) \
+    struct kernel_raw_guard output __attribute__((cleanup(kernel_raw_scope_release))) = {0}; \
+    if ((tty) && (tty) == serial_tty) kernel_raw_lock_acquire(&(tty)->output_lock, &output)
+#else
+#define OUTPUT_SCOPE(tty) ((void)0)
+#endif
 static struct kernel_char_device devices[3];
 static int device_read(void *, struct kernel_task *, uint32_t, void *, size_t, size_t *);
 static int device_write(void *, struct kernel_task *, uint32_t, const void *, size_t,
@@ -248,8 +262,11 @@ static void flush_input(struct kernel_tty *tty)
 static void flush_output(struct kernel_tty *tty)
 {
     packet_event(tty, 2);
-    tty->tx_head = tty->tx_tail = tty->echo_head = tty->echo_tail = tty->order_head =
-        tty->order_tail = 0;
+    {
+        OUTPUT_SCOPE(tty);
+        tty->tx_head = tty->tx_tail = tty->echo_head = tty->echo_tail = 0;
+        tty->order_head = tty->order_tail = 0;
+    }
     changed(tty);
 }
 static void finish_mode(struct kernel_tty_request *request)
@@ -258,12 +275,12 @@ static void finish_mode(struct kernel_tty_request *request)
     if (request->mode) {
         if (tty->mode_owner != request)
             __builtin_trap();
-        tty->mode_owner = 0;
         request->mode = 0;
         if (tty->deferred_flush) {
             tty->deferred_flush = 0; flush_input(tty); flush_output(tty);
             tty->transport.kick(tty->transport_owner);
         }
+        { OUTPUT_SCOPE(tty); tty->mode_owner = 0; }
         changed(tty);
     }
 }
@@ -280,8 +297,13 @@ static void finish_request(struct kernel_tty_request *request)
         changed(tty);
     }
     if (request->writing) {
-        if (tty->writer != request) __builtin_trap();
-        tty->writer = 0; request->writing = 0; changed(tty);
+        {
+            OUTPUT_SCOPE(tty);
+            if (tty->writer != request) __builtin_trap();
+            tty->writer = 0;
+            request->writing = 0;
+        }
+        changed(tty);
     }
     if (request->write_scratch) {
         kernel_heap_release(request->instance->heap, request->write_scratch);
@@ -322,7 +344,13 @@ void kernel_tty_abort_request(struct kernel_tty_request *request)
             __builtin_trap();
     }
 }
-static int wait_event(struct kernel_tty_request *request, uint32_t flags, int may_timeout)
+static int writer_busy(struct kernel_tty *tty)
+{
+    OUTPUT_SCOPE(tty);
+    return tty->writer != NULL;
+}
+static int wait_event_checked(struct kernel_tty_request *request, uint32_t flags, int may_timeout,
+                              int waiting_writer)
 {
     struct kernel_tty *tty = request->instance->tty;
     if (hungup(request->instance))
@@ -343,7 +371,7 @@ static int wait_event(struct kernel_tty_request *request, uint32_t flags, int ma
     }
     enum kernel_wait_wake_reason reason;
     if (KERNEL_WAIT_RECHECK(&tty->events, deadline, 1, &reason,
-                (1)) !=
+                (!waiting_writer || writer_busy(tty))) !=
         KERNEL_SCHEDULER_STATUS_OK)
         return -KERNEL_EIO;
     if (reason == KERNEL_WAIT_SIGNALLED) {
@@ -352,6 +380,10 @@ static int wait_event(struct kernel_tty_request *request, uint32_t flags, int ma
     if (reason == KERNEL_WAIT_TIMEOUT)
         return 1;
     return 0;
+}
+static int wait_event(struct kernel_tty_request *r, uint32_t flags, int may_timeout)
+{
+    return wait_event_checked(r, flags, may_timeout, 0);
 }
 static void begin_request(struct kernel_tty_request *r, struct tty_instance *instance,
                           struct kernel_task *caller)
@@ -369,7 +401,9 @@ static int lock_mode(struct kernel_tty_request *r, uint32_t flags)
         if (error)
             return error;
     }
-    r->instance->tty->mode_owner = r;
+    struct kernel_tty *tty = r->instance->tty;
+    OUTPUT_SCOPE(tty);
+    tty->mode_owner = r;
     r->mode = 1;
     return 0;
 }
@@ -452,8 +486,10 @@ static size_t render(struct kernel_tty *tty, unsigned char c, unsigned char outp
     *column = col;
     return n;
 }
-static void echo_bytes(struct kernel_tty *tty, const unsigned char *bytes, size_t count)
+static unsigned echo_bytes(struct kernel_tty *tty, const unsigned char *bytes, size_t count)
 {
+    OUTPUT_SCOPE(tty);
+    unsigned before = tty->column;
     unsigned char op[32];
     size_t size = 0;
     uint32_t col = tty->column;
@@ -461,26 +497,25 @@ static void echo_bytes(struct kernel_tty *tty, const unsigned char *bytes, size_
         unsigned char out[8];
         size_t n = render(tty, bytes[j], out, &col);
         if (size + n > sizeof(op))
-            return;
+            return 0;
         memcpy(op + size, out, n);
         size += n;
     }
     if (queue_output(tty, op, size, 1))
         tty->column = col;
+    return tty->column >= before ? tty->column - before : 0;
 }
 static unsigned echo_character(struct kernel_tty *tty, unsigned char c)
 {
     unsigned char op[2];
     size_t n = 1;
-    unsigned before = tty->column;
     op[0] = c;
     if (c != '\t' && (c < 32 || c == 127) && (tty->settings.lflag & ECHOCTL)) {
         op[0] = '^';
         op[1] = c == 127 ? '?' : c + 64;
         n = 2;
     }
-    echo_bytes(tty, op, n);
-    return tty->column >= before ? tty->column - before : 0;
+    return echo_bytes(tty, op, n);
 }
 static void erase_one(struct kernel_tty *tty, int literal)
 {
@@ -753,6 +788,39 @@ void kernel_tty_receive(struct kernel_tty *tty, const struct kernel_tty_rx *inpu
 { (void)receive_input(tty, input, count, 0); }
 size_t kernel_tty_receive_nonblocking(struct kernel_tty *tty, const struct kernel_tty_rx *input, size_t count)
 { return receive_input(tty, input, count, 1); }
+static size_t transmit_next(struct kernel_tty *tty, int *became_writable)
+{
+    OUTPUT_SCOPE(tty);
+    int was_writable = writable(tty);
+    unsigned char c;
+    int priority = tty->xchar_valid;
+    if (priority)
+        c = tty->xchar;
+    else {
+        if ((!tty->shutdown && (tty->stopped || tty->flow_stopped)) ||
+            tty->order_head == tty->order_tail) {
+            return 0;
+        }
+        c = tty->order[tty->order_tail & (ORDER - 1)] ? tty->echo[tty->echo_tail & MASK]
+                                                      : tty->tx[tty->tx_tail & MASK];
+    }
+    /* Transport accepts only hardware credit, never busy-waits or sleeps. */
+    size_t sent = tty->transport.transmit(tty->transport_owner, &c, 1);
+    if (sent > 1)
+        __builtin_trap();
+    if (sent) {
+        if (priority)
+            tty->xchar_valid = 0;
+        else {
+            if (tty->order[tty->order_tail++ & (ORDER - 1)])
+                tty->echo_tail++;
+            else
+                tty->tx_tail++;
+        }
+        *became_writable = !was_writable && writable(tty);
+    }
+    return sent;
+}
 size_t kernel_tty_service_output(struct kernel_tty *tty, size_t budget)
 {
     size_t total = 0;
@@ -761,35 +829,11 @@ size_t kernel_tty_service_output(struct kernel_tty *tty, size_t budget)
     while (total < budget) {
         uintptr_t irq = arch_interrupt_save();
         struct kernel_wait_cursor async = {0};
-        int was_writable = writable(tty);
-        unsigned char c;
-        int priority = tty->xchar_valid;
-        if (priority)
-            c = tty->xchar;
-        else {
-            if ((!tty->shutdown && (tty->stopped || tty->flow_stopped)) ||
-                tty->order_head == tty->order_tail) {
-                arch_interrupt_restore(irq);
-                break;
-            }
-            c = tty->order[tty->order_tail & (ORDER - 1)] ? tty->echo[tty->echo_tail & MASK]
-                                                          : tty->tx[tty->tx_tail & MASK];
-        }
-        /* Transport accepts only hardware credit, never busy-waits or sleeps. */
-        size_t sent = tty->transport.transmit(tty->transport_owner, &c, 1);
-        if (sent > 1)
-            __builtin_trap();
+        int became_writable = 0;
+        size_t sent = transmit_next(tty, &became_writable);
         if (sent) {
-            if (priority)
-                tty->xchar_valid = 0;
-            else {
-                if (tty->order[tty->order_tail++ & (ORDER - 1)])
-                    tty->echo_tail++;
-                else
-                    tty->tx_tail++;
-            }
             changed(tty);
-            if (!was_writable && writable(tty))
+            if (became_writable)
                 (void)kernel_wait_cursor_prepare_event(&tty->async_events, &async, KERNEL_ASYNC_POLL_OUT, 0);
             total++;
         }
@@ -802,10 +846,9 @@ size_t kernel_tty_service_output(struct kernel_tty *tty, size_t budget)
 }
 int kernel_tty_output_pending(struct kernel_tty *tty)
 {
-    uintptr_t irq = arch_interrupt_save();
-    int result = tty && (tty->xchar_valid || tty->order_head != tty->order_tail);
-    arch_interrupt_restore(irq);
-    return result;
+    KERNEL_IRQ_SCOPE(irq);
+    OUTPUT_SCOPE(tty);
+    return tty && (tty->xchar_valid || tty->order_head != tty->order_tail);
 }
 void kernel_tty_transport_ready(struct kernel_tty *tty)
 {
@@ -833,7 +876,7 @@ void kernel_tty_disassociate(struct kernel_tty *tty, int on_exit)
     kernel_tty_get(tty);
     struct kernel_wait_cursor async = {0};
     if (on_exit) {
-        tty->generation++;
+        { OUTPUT_SCOPE(tty); tty->generation++; }
         (void)kernel_wait_cursor_prepare_event(&tty->async_events, &async, KERNEL_ASYNC_INVALIDATE, 0);
         flush_input(tty);
         kernel_task_tty_signal_session(tty, tty->session);
@@ -867,7 +910,7 @@ int kernel_tty_vhangup(struct kernel_task *caller)
         kernel_tty_get(tty);
         session = tty->session;
         if (session) kernel_task_identity_retain(session);
-        tty->generation++;
+        { OUTPUT_SCOPE(tty); tty->generation++; }
         (void)kernel_wait_cursor_prepare_event(&tty->async_events, &async, KERNEL_ASYNC_INVALIDATE, 0);
         flush_input(tty);
         flush_output(tty);
@@ -899,7 +942,7 @@ void kernel_tty_shutdown(struct kernel_tty *tty)
     kernel_tty_disassociate(tty, 1);
     uintptr_t irq = arch_interrupt_save();
     struct kernel_wait_cursor async = {0};
-    tty->shutdown = 1;
+    { OUTPUT_SCOPE(tty); tty->shutdown = 1; }
     (void)kernel_wait_cursor_prepare_event(&tty->async_events, &async, KERNEL_ASYNC_INVALIDATE, 0);
     tty->stopped = tty->flow_stopped = 0;
     changed(tty);
@@ -1017,6 +1060,9 @@ int kernel_tty_create(struct kernel_heap *heap, const struct kernel_tty_transpor
     if (status != KERNEL_HEAP_STATUS_OK)
         return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     tty->heap = heap;
+#if BOAROS_USER_SMP
+    kernel_raw_lock_init(&tty->output_lock, KERNEL_RAW_RANK_OBJECT);
+#endif
     tty->transport = *transport;
     tty->transport_owner = owner;
     tty->rdev = 0x440;
@@ -1071,6 +1117,7 @@ void kernel_tty_publish_serial(struct kernel_tty *tty)
                                                          : j == 1 ? 0x501
                                                                   : 0x500,
                                                  .kind = KERNEL_OPEN_FILE_KIND_CONSOLE,
+                                                 .caller_termios = j < 2,
                                                  .open = j == 0   ? open_serial
                                                          : j == 1 ? open_console
                                                                   : open_current,
@@ -1324,12 +1371,18 @@ static int device_read(void *opaque, struct kernel_task *caller, uint32_t flags,
 static int lock_writer(struct kernel_tty_request *r, uint32_t flags)
 {
     struct kernel_tty *tty = r->instance->tty;
-    while (tty->writer && tty->writer != r) {
-        int error = wait_event(r, flags, 0);
+    for (;;) {
+        {
+            OUTPUT_SCOPE(tty);
+            if (!tty->writer || tty->writer == r) {
+                tty->writer = r;
+                r->writing = 1;
+                return 0;
+            }
+        }
+        int error = wait_event_checked(r, flags, 0, 1);
         if (error) return error;
     }
-    tty->writer = r; r->writing = 1;
-    return 0;
 }
 static int write_bytes(struct kernel_tty_request *r, uint32_t flags,
                        const unsigned char *input, size_t size, size_t *written)
@@ -1380,14 +1433,51 @@ static int device_write(void *opaque, struct kernel_task *caller, uint32_t flags
     finish_request(&r);
     return error;
 }
+#if BOAROS_USER_SMP
+static int try_serial_writer(struct kernel_tty_request *r)
+{
+    struct kernel_tty *tty = r->instance->tty;
+    if (tty != serial_tty || tty->transport.peer_state) return 0;
+    OUTPUT_SCOPE(tty);
+    if (tty->writer || tty->mode_owner || hungup(r->instance) ||
+        (!r->instance->console && (tty->settings.lflag & TOSTOP))) return 0;
+    tty->writer = r;
+    r->writing = r->write_qualified = 1;
+    return 1;
+}
+
+/* Keep the writer across user faults, but bound the time the consumer and
+ * termios updates can be excluded. On backpressure the original service
+ * path resumes at the first unconsumed input byte. */
+static size_t enqueue_serial(struct kernel_tty_request *r, const unsigned char *input, size_t size)
+{
+    struct kernel_tty *tty = r->instance->tty;
+    size_t done = 0;
+    while (done < size && !kernel_signal_has_pending(r->caller)) {
+        size_t last = size - done > 64 ? done + 64 : size;
+        OUTPUT_SCOPE(tty);
+        if (tty->mode_owner || hungup(r->instance)) break;
+        while (done < last) {
+            uint32_t column = tty->column;
+            unsigned char out[8];
+            size_t n = render(tty, input[done], out, &column);
+            if (!queue_output(tty, out, n, 0)) break;
+            tty->column = column;
+            done++;
+        }
+        if (done != last) break;
+    }
+    if (done) tty->transport.kick(tty->transport_owner);
+    return done;
+}
+#endif
 static enum kernel_files_status
 device_writev(void *opaque, struct kernel_task *caller, struct kernel_files *files,
               struct kernel_open_file_description **owner, void **vectors,
               struct kernel_mm *mm, const struct kernel_uaccess_iovec *iov, size_t iov_count,
               uint64_t count, uint32_t flags, int64_t *result)
 {
-    /* Scalar writes can call this device operation without a service scope. */
-    KERNEL_SERVICE_SCOPE(service);
+    KERNEL_SERVICE_SCOPE_IF(service, 0);
     struct kernel_tty_request r;
     begin_request(&r, opaque, caller);
     handoff(&r, files, owner, vectors);
@@ -1396,13 +1486,20 @@ device_writev(void *opaque, struct kernel_task *caller, struct kernel_files *fil
     int error = 0;
     enum kernel_files_status status = KERNEL_FILES_STATUS_OK;
     size_t staging = count < 2048U ? (size_t)count : 2048U;
-    uintptr_t irq = arch_interrupt_save();
-    error = hungup(r.instance)                           ? -KERNEL_EIO
-            : (r.instance->tty->settings.lflag & TOSTOP) ? job_control(r.instance, caller, 22, 1)
-                                                         : 0;
-    r.write_qualified = 1;
-    if (!error && count) error = lock_writer(&r, flags);
-    arch_interrupt_restore(irq);
+#if BOAROS_USER_SMP
+    int local = count && try_serial_writer(&r);
+    if (!local)
+#endif
+    {
+        kernel_service_scope_begin(&service);
+        uintptr_t irq = arch_interrupt_save();
+        error = hungup(r.instance)                           ? -KERNEL_EIO
+                : (r.instance->tty->settings.lflag & TOSTOP) ? job_control(r.instance, caller, 22, 1)
+                                                             : 0;
+        r.write_qualified = 1;
+        if (!error && count) error = lock_writer(&r, flags);
+        arch_interrupt_restore(irq);
+    }
     if (!error && count) {
         enum kernel_heap_status allocated = kernel_heap_allocate(r.instance->heap, staging, (void **)&r.write_scratch);
         if (allocated != KERNEL_HEAP_STATUS_OK) error = allocated == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
@@ -1422,7 +1519,19 @@ device_writev(void *opaque, struct kernel_task *caller, struct kernel_files *fil
             break;
         }
         size_t written = 0;
-        error = write_bytes(&r, flags, r.write_scratch, n, &written);
+#if BOAROS_USER_SMP
+        if (local) {
+            size_t accepted = enqueue_serial(&r, r.write_scratch, n);
+            total += accepted;
+            if (accepted == n) continue;
+            local = 0;
+            kernel_service_scope_begin(&service);
+            written = accepted;
+        }
+#endif
+        const unsigned char *input = r.write_scratch + written;
+        n -= written;
+        error = write_bytes(&r, flags, input, n, &written);
         total += written;
         if (error || written < n) break;
     }
@@ -1458,6 +1567,7 @@ static uint32_t device_poll(void *opaque, uint32_t flags, uint32_t requested,
         }
         if (peer_state(tty) != KERNEL_TTY_PEER_LIVE) result |= KERNEL_POLLHUP;
         if (tty->packet && tty->packet_status) result |= KERNEL_POLLPRI | KERNEL_POLLIN | KERNEL_POLLRDNORM;
+        OUTPUT_SCOPE(tty);
         if (writable(tty))
             result |= KERNEL_POLLOUT | KERNEL_POLLWRNORM;
     }
@@ -1498,7 +1608,8 @@ static int device_ioctl(void *opaque, struct kernel_task *caller, struct kernel_
 {
     struct tty_instance *i = opaque;
     /* The original OFD must remain hung up even when mode ioctls target its peer. */
-    if (hungup(i))
+    int serial_query = i->tty == serial_tty && (command == 0x5401 || command == 0x802c542a);
+    if (!serial_query && hungup(i))
         return command == 0x5410 ? -KERNEL_ENOTTY : -KERNEL_EIO;
     struct kernel_tty *tty = i->tty;
     struct kernel_tty *control = tty->master && tty->transport.peer ? tty->transport.peer(tty->transport_owner) : tty;
@@ -1513,7 +1624,7 @@ static int device_ioctl(void *opaque, struct kernel_task *caller, struct kernel_
     begin_request(&r, i, caller);
     handoff(&r, files, owner, 0);
     int error = 0;
-    if (hungup(i)) {
+    if (!serial_query && hungup(i)) {
         finish_request(&r);
         return command == 0x5410 ? -KERNEL_ENOTTY : -KERNEL_EIO;
     }
@@ -1521,9 +1632,15 @@ static int device_ioctl(void *opaque, struct kernel_task *caller, struct kernel_
     case 0x5401: /* TCGETS保持36字节，不能按libc结构长度复制。 */
     case 0x802c542a: {
         struct kernel_tty_termios2 settings;
-        uintptr_t irq = arch_interrupt_save();
-        settings = (struct kernel_tty_termios2){tty->settings, tty->ispeed, tty->ospeed};
-        arch_interrupt_restore(irq);
+        {
+            KERNEL_IRQ_SCOPE(irq);
+            OUTPUT_SCOPE(tty);
+            if (hungup(i)) {
+                error = -KERNEL_EIO;
+                break;
+            }
+            settings = (struct kernel_tty_termios2){tty->settings, tty->ispeed, tty->ospeed};
+        }
         error = copy_ioctl(mm, argument, &settings, extended ? sizeof(settings) : sizeof(settings.basic), 1);
         break;
     }
@@ -1573,8 +1690,12 @@ static int device_ioctl(void *opaque, struct kernel_task *caller, struct kernel_
             int new_stop = (settings.iflag & IXON) && settings.cc[VSTOP] == 19 && settings.cc[VSTART] == 17;
             if (old_stop != new_stop) packet_event(tty, new_stop ? 32 : 16);
             if ((tty->settings.lflag | settings.lflag) & EXTPROC) packet_event(tty, 64);
-            tty->settings = settings;
-            tty->ispeed = modern.ispeed; tty->ospeed = modern.ospeed;
+            {
+                OUTPUT_SCOPE(tty);
+                tty->settings = settings;
+                tty->ispeed = modern.ispeed;
+                tty->ospeed = modern.ospeed;
+            }
             if (!(settings.iflag & IXON))
                 start_output(tty);
             if (command == 0x5404 || command == 0x402c542d)
@@ -1747,9 +1868,10 @@ static int device_ioctl(void *opaque, struct kernel_task *caller, struct kernel_
     case 0x5424: {
         int32_t value = 0;
         uintptr_t irq = arch_interrupt_save();
-        if (command == 0x5411)
+        if (command == 0x5411) {
+            OUTPUT_SCOPE(tty);
             value = (int32_t)(tty->order_head - tty->order_tail + tty->xchar_valid);
-        else if (command == 0x541b) {
+        } else if (command == 0x541b) {
             uint64_t end = canonical_mode(tty) ? tty->canonical_head : tty->head;
             for (uint64_t p = tty->tail; p < end; p++)
                 if (!canonical_mode(tty) || tty->flags[p & MASK] != 2)

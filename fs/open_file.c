@@ -1433,10 +1433,16 @@ static int close_is_local(const struct kernel_open_file_description *file)
     if(file->kind==KERNEL_OPEN_FILE_KIND_INOTIFY || file->kind==KERNEL_OPEN_FILE_KIND_BPF)return !kernel_open_file_has_epoll_watches(file);
     if (file->vfs_closed) return 1;
     const struct kernel_vfs_node *node = file->file.private_data;
+    if (file->kind == KERNEL_OPEN_FILE_KIND_GENERATED && file->file.mount && !file->device &&
+        !kernel_vfs_namespace_requires_cpu0(file->file.mount) &&
+        !file->proc_page_stream && !file->cgroup_namespace && !file->proc_shm_limits &&
+        !file->proc_user_map && !file->async_io && !file->record_locks &&
+        !kernel_open_file_has_epoll_watches(file)) return 1;
     if (file->file.mount && (!kernel_vfs_namespace_requires_cpu0(file->file.mount) ||
         (node && node->memfd)) &&
-        (file->kind==KERNEL_OPEN_FILE_KIND_REGULAR || file->kind==KERNEL_OPEN_FILE_KIND_DIRECTORY ||
-         file->kind==KERNEL_OPEN_FILE_KIND_PATH) && !file->device_opened &&
+        (((file->kind==KERNEL_OPEN_FILE_KIND_REGULAR || file->kind==KERNEL_OPEN_FILE_KIND_DIRECTORY ||
+           file->kind==KERNEL_OPEN_FILE_KIND_PATH) && !file->device_opened) ||
+         (file->device && file->device->stateless_io && !file->device->release)) &&
         !kernel_open_file_has_epoll_watches(file) &&
         !file->record_locks && !file->generated_ready) return 1;
     /* 无观察者的匿名端点由最后OFD owner就地结束，通知和等待借用

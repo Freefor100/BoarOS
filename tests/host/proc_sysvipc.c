@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+struct kernel_net_namespace *kernel_netns_current(void) { abort(); }
+struct kernel_net_namespace *kernel_netns_initial(void) { abort(); }
+unsigned kernel_netns_interface_find_key(const char *name, size_t length)
+{ (void)name; (void)length; abort(); }
+unsigned kernel_netns_interface_next_key(unsigned key, char name[16])
+{ (void)key; (void)name; abort(); }
+
 static struct kernel_heap heap;
 static struct kernel_namespace ipc_namespace={.type=KERNEL_NS_IPC};
 static unsigned allocations, fail_at, allocation_calls, rows = 1;
@@ -83,16 +90,18 @@ int kernel_vfs_publish_node(struct kernel_vfs_mount *mount,struct kernel_vfs_nod
     assert(!creating && node->uid==1000 && node->gid==1000);
     *file=(struct kernel_vfs_file){.mount=mount,.private_data=node,.mode=node->mode};return 0;
 }
+static struct procfs_mount proc;
+static struct kernel_vfs_instance instance={.heap=&heap, .backend_data=&proc};
+static struct kernel_vfs_mount proc_mount={.private_data=&instance};
 static void namespace_directories(void)
 {
-    const char *const names[]={"mnt","uts","ipc","pid","pid_for_children","net"};
+    const char *const names[]={"mnt","uts","ipc","pid","pid_for_children","net","user","cgroup"};
     const uint32_t types[]={KERNEL_NS_MNT,KERNEL_NS_UTS,KERNEL_NS_IPC,KERNEL_NS_PID,
-        KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN,KERNEL_NS_NET};
-    struct kernel_vfs_instance instance={.heap=&heap};
+        KERNEL_NS_PID|KERNEL_PROC_PID_FOR_CHILDREN,KERNEL_NS_NET,KERNEL_NS_USER,KERNEL_NS_CGROUP};
     struct kernel_vfs_mount mount={.private_data=&instance};
     for(unsigned thread=0;thread<2;thread++) {
         kernel_pid_t pid=thread?43:42;uint64_t identity=thread?8:7;
-        struct kernel_vfs_node directory={.inode=thread ?
+        struct kernel_vfs_node directory={.instance=&instance,.inode=thread ?
             proc_thread_resource_inode(pid,identity,PROC_PID_NS_DIR_KIND,0) :
             proc_pid_inode(pid,identity,PROC_PID_NS_DIR_KIND)};
         struct kernel_vfs_file file={.private_data=&directory};
@@ -100,7 +109,7 @@ static void namespace_directories(void)
             uint64_t inode,next,looked;uint8_t type;char name[24];uint32_t mode;
             assert(proc_dir_entry(&file,i+2,&next,&inode,&type,name,sizeof(name))==1);
             assert(type==10 && next==i+3 && !strcmp(name,names[i]));
-            assert(!proc_lookup(0,directory.inode,name,strlen(name),&looked,&mode) && looked==inode);
+            assert(!proc_lookup(&instance,directory.inode,name,strlen(name),&looked,&mode) && looked==inode);
             assert(proc_namespace_type(proc_inode_kind(inode))==types[i]);
             assert(proc_inode_is_thread(inode)==(int)thread && proc_inode_identity(inode)==identity);
             assert(mode==(KERNEL_VFS_S_IFLNK|0777U));
@@ -113,7 +122,7 @@ static void namespace_directories(void)
             assert(!opened.private_data && !allocations);
         }
         uint64_t next,inode;uint8_t type;char name[24];
-        assert(!proc_dir_entry(&file,8,&next,&inode,&type,name,sizeof(name)));
+        assert(!proc_dir_entry(&file,2+sizeof(names)/sizeof(names[0]),&next,&inode,&type,name,sizeof(name)));
     }
 }
 int kernel_proc_view_lookup(struct kernel_pid_registry *view, kernel_pid_t number,
@@ -128,28 +137,32 @@ int main(void)
 {
     namespace_directories();
     uint64_t inode; uint32_t mode;
-    assert(!proc_lookup(0, PROC_ROOT_INODE, "sysvipc", 7, &inode, &mode));
+    assert(!proc_lookup(&instance, PROC_ROOT_INODE, "sysvipc", 7, &inode, &mode));
     assert(mode == (KERNEL_VFS_S_IFDIR | 0555));
-    struct kernel_vfs_node directory = {.inode = inode};
-    struct kernel_vfs_file file = {.private_data = &directory};
+    struct kernel_vfs_node directory = {.instance=&instance, .inode = inode};
+    struct kernel_vfs_file file = {.mount=&proc_mount, .private_data = &directory};
     uint64_t position = 0, next_position; uint8_t type; char name[24];
     const char *const entries[] = {".", "..", "shm", "sem", "msg"};
     for (unsigned i = 0; i < 5; i++) {
         assert(proc_dir_entry(&file, position, &next_position, &inode, &type, name, sizeof(name)) == 1);
         assert(next_position == position + 1 && !strcmp(name, entries[i]) && type == (i < 2 ? 4 : 8));
         if (i >= 2) {
-            uint64_t target; assert(!proc_lookup(0, PROC_SYSVIPC_INODE, name, 3, &target, &mode));
+            uint64_t target; assert(!proc_lookup(&instance, PROC_SYSVIPC_INODE, name, 3, &target, &mode));
             assert(target == inode && mode == (KERNEL_VFS_S_IFREG | 0444));
         }
         position = next_position;
     }
     assert(!proc_dir_entry(&file, position, &next_position, &inode, &type, name, sizeof(name)));
     directory.inode = PROC_ROOT_INODE;
-    assert(proc_dir_entry(&file, 8, &next_position, &inode, &type, name, sizeof(name)) == 1);
+    position=2;
+    do {
+        assert(proc_dir_entry(&file, position, &next_position, &inode, &type, name, sizeof(name)) == 1);
+        position=next_position;
+    } while (strcmp(name,"sysvipc"));
     assert(!strcmp(name, "sysvipc") && inode == PROC_SYSVIPC_INODE && type == 4);
     assert(proc_dir_entry(&file, next_position, &next_position, &inode, &type, name, sizeof(name)) == 1);
     assert(!strcmp(name, "net") && inode == PROC_NET_INODE && type == 4);
-    assert(!proc_lookup(0, PROC_NET_INODE, "route", 5, &inode, &mode));
+    assert(!proc_lookup(&instance, PROC_NET_INODE, "route", 5, &inode, &mode));
     assert(inode == PROC_NET_ROUTE_INODE && mode == (KERNEL_VFS_S_IFREG | 0444));
     const uint64_t inodes[] = {PROC_SYSVIPC_SHM_INODE, PROC_SYSVIPC_SEM_INODE, PROC_SYSVIPC_MSG_INODE};
     for (unsigned i = 0; i < 3; i++) {
