@@ -1408,8 +1408,8 @@ static enum kernel_syscall_status socket_control_or_send_owned(
     int force_nonblock, int64_t *output)
 {
     int op = (int)request->number;
-    int local = (unsigned)op - 204U <= 5U;
-    KERNEL_SERVICE_SCOPE_IF(service, force_nonblock && !local);
+    int local = (unsigned)op - 204U <= 6U || (op==203 && kernel_socket_is_tcp(socket));
+    KERNEL_SERVICE_SCOPE_IF(service, !local && (force_nonblock || op==203));
     struct kernel_socket_address address;
     union linux_sockaddr_storage snapshot = {0};
     struct kernel_socket_address peer_address
@@ -1547,8 +1547,7 @@ enum kernel_syscall_status syscall_handle_socket_operation(
     struct kernel_syscall_result *decoded)
 {
     int op = (int)request->number;
-    int local = op == 201 || (unsigned)op - 204U <= 5U;
-    KERNEL_SERVICE_SCOPE_IF(service, !local);
+    /* Pin first so a TCP operation can select its actual protocol owner. */
     struct kernel_files *files;
     struct kernel_open_file_description *file = NULL;
     struct kernel_mm *mm;
