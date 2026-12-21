@@ -61,6 +61,7 @@ struct kernel_proc_process_snapshot {
     int32_t scheduling_priority, scheduling_nice;
     uint32_t rt_priority;
     uint32_t scheduling_policy;
+    uint32_t processor;
     char state;
     char comm[16];
     const struct kernel_credentials *credentials; /* snapshot caller releases */

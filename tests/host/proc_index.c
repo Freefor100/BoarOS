@@ -716,8 +716,12 @@ static void namespace_views_case(void)
     assert(snap.namespace_ids[0][KERNEL_PID_PGID]==1 && !snap.namespace_ids[1][KERNEL_PID_PGID]);
     kernel_credentials_put(snap.credentials);
     assert(kernel_proc_snapshot_in(b,nested.tid,process_identity_generation(&nested),0,&snap)==-KERNEL_ENOENT);
+    /* A /proc reader can run on a different CPU from the observed thread. */
+    cpus[1].logical_id=1;
+    worker.cpu=&cpus[1];
     snapshot_group_change=&worker;
     assert(!kernel_proc_snapshot_in(a,worker.tid,process_identity(&worker,KERNEL_PID_TID)->generation,1,&snap));
+    assert(snap.processor==1);
     assert(worker.group_leader==&worker && snap.pid==3 && snap.tgid==1 &&
         snap.namespace_ids[0][KERNEL_PID_TGID]==1 && !inner.storage_borrows && !worker.storage_borrows);
     kernel_credentials_put(snap.credentials);
