@@ -10,7 +10,7 @@ for shift in ${TMPFILE_HOST_SHIFTS:-12 14}; do
         -Itests/host/mm -Itests/host/sync -idirafter include \
         tests/host/tmpfile_backend.c tests/host/mm/context.c kernel/cpu.c kernel/raw_lock.c kernel/credentials.c kernel/posix_acl.c fs/vfs.c \
         tests/host/sync/notifications.c kernel/sched/sync.c kernel/sched/park.c \
-        kernel/physical_page.c mm/heap.c mm/memory_object.c \
+        kernel/physical_page.c mm/heap.c mm/memory_object.c mm/hugetlb.c \
         -Wl,--gc-sections,--wrap=kernel_heap_allocate_zeroed,--wrap=kernel_vfs_node_find,--wrap=kernel_vfs_node_lock,--wrap=kernel_vfs_publish_node,--wrap=kernel_vfs_nodes_idle \
         ${TMPFILE_HOST_FLAGS:-} -o "$build_dir/tmpfile-$shift"
     timeout 30s "$build_dir/tmpfile-$shift"

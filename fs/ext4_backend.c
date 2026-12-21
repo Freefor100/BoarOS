@@ -4708,9 +4708,10 @@ static int ext4_backend_link(struct kernel_vfs_instance *instance,
     return lwext4_error(ext4_metadata_execute(mount,apply_namespace_link,&request));
 }
 
-static int ext4_backend_link_tmpfile(struct kernel_vfs_instance *instance,
-    uint64_t source, uint64_t parent, const char *name)
+static int ext4_backend_link_tmpfile(struct kernel_vfs_node *node, uint64_t parent, const char *name)
 {
+    struct kernel_vfs_instance *instance = node->instance;
+    uint64_t source = node->inode;
     if (source > UINT32_MAX || parent > UINT32_MAX) return -KERNEL_EINVAL;
     const char *mount=lwext4_instance(instance)->mount_point;
     struct namespace_link request={mount,name,source,parent,true};
