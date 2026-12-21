@@ -47,41 +47,49 @@ static __attribute__((noinline)) void enqueue_waiter(struct kernel_rwlock *lock,
 #if BOAROS_MAX_CPUS > 1
 static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock_waiter *waiter)
 {
-    /* Short queues can justify polling while a writer runs on another CPU.
-     * Use the online CPU count to bound how many waiters spin, then park
-     * when the budget expires. */
+    /* Count only the prefix that could run alongside the writer. Each
+     * waiter polls its own grant, in the same order as sleeping waiters. */
     unsigned depth = 0;
     if (lock->pending_head != waiter) {
-        if (!waiter->write) return 0;
         for (const struct kernel_lock_waiter *w = lock->pending_head; w && w != waiter; w = w->next)
-            if (++depth >= 4U) return 0;
+            if (++depth + 2U > BOAROS_MAX_CPUS) return 0;
     }
+#if BOAROS_USER_SMP
+    /* CPU records are published once and never unlinked. Object metadata
+     * pins the writer until release. Never follow a foreign task pointer
+     * merely because it appeared in a remote CPU's current slot. */
+    struct kernel_cpu *first=__atomic_load_n(&scheduler.cpus,__ATOMIC_ACQUIRE);
+#else
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    struct kernel_cpu *first=scheduler.cpus;
+#endif
     unsigned online=0;
     unsigned local=kernel_cpu_current()->logical_id;
     int running_writer=0;
-    for(struct kernel_cpu *cpu=scheduler.cpus;cpu;cpu=cpu->scheduler_next) {
+    for(struct kernel_cpu *cpu=first;cpu;cpu=cpu->scheduler_next) {
         if(!kernel_cpu_online(cpu))continue;
         online++;
         struct kernel_task *task=__atomic_load_n(&cpu->current,__ATOMIC_ACQUIRE);
-        if(lock->writer && cpu->logical_id!=local &&
-           task && task->state==KERNEL_THREAD_STATE_RUNNING && task->wait.on_cpu &&
-           &task->io_context==lock->writer)running_writer=1;
+        if (lock->writer && cpu->logical_id!=local && task &&
+            (uintptr_t)task+__builtin_offsetof(struct kernel_task,io_context)==(uintptr_t)lock->writer &&
+            __atomic_load_n(&task->state,__ATOMIC_RELAXED)==KERNEL_THREAD_STATE_RUNNING &&
+            __atomic_load_n(&task->wait.on_cpu,__ATOMIC_RELAXED)) running_writer=1;
+        if (running_writer && depth+2U<=online) return UINT64_C(1000000);
     }
     /* CPU current can name the next stack before its switch. This snapshot
      * only selects a bounded wait, never grants ownership or pins that task. */
     if (online < 2U || depth + 2U > online) return 0;
-    if (running_writer) return UINT64_C(1000000);
     /* This writer already owns the FIFO grant, and an idle remote CPU can
      * run it next. Let the queued writers keep polling through the handoff. */
     const struct kernel_task *woken = lock->woken_writer;
-    if (woken && woken->state == KERNEL_THREAD_STATE_READY && !woken->wait.on_cpu) {
+    if (woken && __atomic_load_n(&woken->state,__ATOMIC_RELAXED)==KERNEL_THREAD_STATE_READY &&
+        !__atomic_load_n(&woken->wait.on_cpu,__ATOMIC_RELAXED)) {
         const struct kernel_cpu *target = __atomic_load_n(&woken->ready_cpu,__ATOMIC_ACQUIRE);
         if (target && target->logical_id != local && kernel_cpu_online(target) &&
             __atomic_load_n(&target->current,__ATOMIC_ACQUIRE) == target->idle)
             return UINT64_C(1000000);
     }
-    return depth ? 0 : UINT64_C(50000);
+    return (depth && !lock->readers) ? 0 : UINT64_C(50000);
 }
 #endif
 /* The FIFO entry lives on this stack. Return with the object lock held. */

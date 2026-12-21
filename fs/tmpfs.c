@@ -61,6 +61,7 @@ struct tmp_mount {
     struct kernel_vfs_instance instance;
     struct tmp_inode_tree inodes;
     struct tmp_inode *last_inode;
+    struct kernel_raw_lock index_lock;
     struct kernel_memory_budget pages;
     struct kernel_hugetlb_subpool *huge_subpool;
     uint64_t inode_limit, inode_count, next_inode, next_cookie;
@@ -153,6 +154,9 @@ static int allocate_inode(struct tmp_mount *m, uint32_t type, struct tmp_inode *
 }
 static struct tmp_inode *inode(struct tmp_mount *m, uint64_t id)
 {
+    /* The caller keeps the name, inode or topology stable. Other directories
+     * may still rotate the mount's inode tree underneath a lookup. */
+    KERNEL_TASK_LOCK_SCOPE(index, &m->index_lock);
     struct tmp_inode key = {.number = id};
     return RB_FIND(tmp_inode_tree, &m->inodes, &key);
 }
@@ -303,6 +307,27 @@ static inline void return_inode_charge(struct tmp_mount *m)
     if (!__atomic_fetch_sub(&m->inode_count, 1, __ATOMIC_RELAXED)) __builtin_trap();
 }
 
+static int charge_inode(struct tmp_mount *m)
+{
+    uint64_t used=__atomic_load_n(&m->inode_count, __ATOMIC_RELAXED);
+    do {
+        if (used == UINT64_MAX || (m->inode_limit && used >= m->inode_limit))
+            return -KERNEL_ENOSPC;
+    } while (!__atomic_compare_exchange_n(&m->inode_count,&used,used+1,1,
+                                          __ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    return 0;
+}
+
+static int next_number(uint64_t *counter, uint64_t *number)
+{
+    uint64_t n=__atomic_load_n(counter,__ATOMIC_RELAXED);
+    do {
+        if (n==UINT64_MAX) return -KERNEL_EOVERFLOW;
+    } while (!__atomic_compare_exchange_n(counter,&n,n+1,1,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    *number=n;
+    return 0;
+}
+
 static void inode_put(struct tmp_mount *m, struct tmp_inode *i)
 {
     uint32_t before = __atomic_fetch_sub(&i->references, 1, __ATOMIC_ACQ_REL);
@@ -316,6 +341,7 @@ static void inode_put(struct tmp_mount *m, struct tmp_inode *i)
  * linked after newer names, so only the monotonic case can append directly. */
 static void index_inode(struct tmp_mount *m, struct tmp_inode *i)
 {
+    KERNEL_TASK_LOCK_SCOPE(index, &m->index_lock);
     if (i->number > m->last_inode->number) {
         RB_SET(i, m->last_inode, index);
         RB_RIGHT(m->last_inode, index) = i;
@@ -326,10 +352,13 @@ static void index_inode(struct tmp_mount *m, struct tmp_inode *i)
 
 static void unindex_inode(struct tmp_mount *m, struct tmp_inode *i)
 {
-    if (m->last_inode == i)
-        m->last_inode = RB_PREV(tmp_inode_tree, &m->inodes, i);
-    if (!RB_EMPTY(&i->names) || !RB_EMPTY(&i->cookies) ||
-        RB_REMOVE(tmp_inode_tree, &m->inodes, i) != i) __builtin_trap();
+    {
+        KERNEL_TASK_LOCK_SCOPE(index, &m->index_lock);
+        if (m->last_inode == i)
+            m->last_inode = RB_PREV(tmp_inode_tree, &m->inodes, i);
+        if (!RB_EMPTY(&i->names) || !RB_EMPTY(&i->cookies) ||
+            RB_REMOVE(tmp_inode_tree, &m->inodes, i) != i) __builtin_trap();
+    }
     inode_put(m, i);
 }
 static int resolve(struct tmp_mount *m, const char *path, struct tmp_inode **out)
@@ -354,10 +383,11 @@ static int allocate_entry(struct tmp_mount *m, struct tmp_inode *parent,
 {
     uint32_t hash = vfs_name_hash(name, n);
     if (slot && find_entry(parent, name, n, hash, slot)) return -KERNEL_EEXIST;
-    if (m->next_cookie == UINT64_MAX) return -KERNEL_EOVERFLOW;
+    uint64_t cookie;
+    if (next_number(&m->next_cookie,&cookie)) return -KERNEL_EOVERFLOW;
     int r = allocate(m, sizeof(**out) + n + 1, (void **)out);
     if (r) return r;
-    (*out)->parent = parent; (*out)->cookie = m->next_cookie++;
+    (*out)->parent = parent; (*out)->cookie = cookie;
     (*out)->name_length = n; (*out)->name_hash = hash;
     memcpy((*out)->name, name, n); return 0;
 }
@@ -466,16 +496,16 @@ static int create_in_directory(struct tmp_mount *m, struct tmp_inode *parent, co
             }
         }
     }
-    if (r || m->next_inode == UINT64_MAX) {
+    if (!r) r=next_number(&m->next_inode,&i->number);
+    if (!r) r=charge_inode(m);
+    if (r) {
         destroy_inode(m,i);
         dispose(m, e);
-        return r ? r : -KERNEL_EOVERFLOW;
+        return r;
     }
-    i->number = m->next_inode++;
     i->links = unnamed ? 0 : (mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR ? 2 : 1;
     i->atime = i->mtime = i->ctime = now();
     i->references = 1;
-    __atomic_fetch_add(&m->inode_count, 1, __ATOMIC_RELAXED);
     if (unnamed) *unnamed = i;
     else {
         index_inode(m, i);
@@ -700,7 +730,7 @@ static int link_common(struct kernel_vfs_instance *instance, struct tmp_inode *i
         inode_get(i);
         index_inode(m, i);
     }
-    if (charge_link) __atomic_fetch_add(&m->inode_count, 1, __ATOMIC_RELAXED);
+    if (charge_link && (r=charge_inode(m))) { dispose(m,e); return r; }
     publish_entry(e,i,&slot);
     i->links++;
     i->ctime = p->ctime = p->mtime = now();
@@ -1214,6 +1244,7 @@ static int memfd_mount_prepare(struct tmp_mount *m, struct kernel_heap *heap,
             instance->backend_data=m;
             instance->ops=ops;
             m->next_inode=2;
+            kernel_raw_lock_init(&m->index_lock,KERNEL_RAW_RANK_OBJECT);
             kernel_rwlock_init(&instance->reconfiguration,19,(uintptr_t)instance);
             kernel_mutex_init(&instance->namespace_lock,20,(uintptr_t)instance);
             kernel_raw_lock_init(&instance->error_lock,KERNEL_RAW_RANK_OBJECT);
@@ -1246,15 +1277,8 @@ int kernel_tmpfs_memfd(struct kernel_heap *heap,const char *name,uint32_t flags,
     result=allocate(m,sizeof(*storage),(void **)&storage);
     if (result) return result;
     struct tmp_inode *i=&storage->inode;
-    uint64_t number=__atomic_load_n(&m->next_inode,__ATOMIC_RELAXED);
-    do {
-        if (number==UINT64_MAX) {
-            dispose(m,storage);
-            return -KERNEL_EOVERFLOW;
-        }
-    } while (!__atomic_compare_exchange_n(&m->next_inode,&number,number+1,1,
-                                           __ATOMIC_RELAXED,__ATOMIC_RELAXED));
-    i->number=number;
+    result=next_number(&m->next_inode,&i->number);
+    if (result) { dispose(m,storage); return result; }
     result=regular_backing(m,i);
     if (result) {
         dispose(m,storage);
@@ -1530,6 +1554,7 @@ static int ramfs_create(struct kernel_heap *heap,uint64_t flags,const char *opti
     m->last_inode=i; m->inode_count=1; m->next_inode=2; m->next_cookie=2;
     m->instance.ops=huge?&huge_ops:&tmp_ops; m->instance.read_only=(flags & 1)!=0;
     m->instance.layer_whiteout=!huge;
+    kernel_raw_lock_init(&m->index_lock, KERNEL_RAW_RANK_OBJECT);
     kernel_rwlock_init(&m->instance.reconfiguration, 19, (uintptr_t)&m->instance);
     kernel_mutex_init(&m->instance.namespace_lock,20,(uintptr_t)&m->instance);
     kernel_raw_lock_init(&m->instance.error_lock, KERNEL_RAW_RANK_OBJECT);
@@ -1538,7 +1563,13 @@ static int ramfs_create(struct kernel_heap *heap,uint64_t flags,const char *opti
     *owner=&m->mount; return 0;
 }
 int kernel_tmpfs_create(struct kernel_heap *heap,uint64_t flags,const char *options,struct kernel_vfs_mount **owner)
-{ return ramfs_create(heap,flags,options,owner,false); }
+{
+    int r=ramfs_create(heap,flags,options,owner,false);
+#if BOAROS_MAX_CPUS > 1
+    if (!r) ((struct kernel_vfs_instance *)(*owner)->private_data)->namespace_parallel=1;
+#endif
+    return r;
+}
 
 int kernel_hugetlbfs_create(struct kernel_heap *heap,uint64_t flags,const char *options,struct kernel_vfs_mount **owner)
 { return ramfs_create(heap,flags,options,owner,true); }
@@ -1656,7 +1687,8 @@ static int devtmpfs_initialize(struct kernel_heap *heap)
         {"rtc0", 0xa87, 0600}, {"loop-control", 0xaed, 0600},
     };
     struct kernel_vfs_mount *mount = NULL;
-    int error = kernel_tmpfs_create(heap, 0, "mode=0755", &mount);
+    /* Device discovery publishes several names under the mount writer. */
+    int error = ramfs_create(heap, 0, "mode=0755", &mount, false);
     if (error) return error;
     error = kernel_vfs_detach_created_mount(mount, heap, 0, &devtmpfs_root);
     if (error) {

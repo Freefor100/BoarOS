@@ -502,8 +502,16 @@ static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cp
 #endif
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        KERNEL_RUN_SET(runs);
         struct kernel_task *previous = cpu->switch_previous;
+#if BOAROS_USER_SMP
+        struct kernel_run_set runs __attribute__((cleanup(kernel_run_set_release)))={0};
+        struct kernel_raw_guard local __attribute__((cleanup(kernel_raw_scope_release)))={0};
+        /* A finished task cannot be placed on another runqueue. Keep the
+         * lifetime lock through on_cpu publication and the reaper test. */
+        if (previous->state==KERNEL_THREAD_STATE_EXITED && !previous->wait.ready_pending)
+            kernel_raw_lock_acquire(kernel_run_lock(cpu),&local);
+        else kernel_run_set_acquire(&runs);
+#endif
         if (previous == cpu->current || !cpu->current->wait.on_cpu) __builtin_trap();
         scheduler_cpu_time_switch_finish(cpu);
         cpu->switch_previous = 0;
@@ -532,7 +540,7 @@ void kernel_scheduler_switch_finish(void)
     struct kernel_cpu *cpu = kernel_cpu_current();
     if (!cpu->switch_previous) return;
 #if BOAROS_USER_SMP
-    {
+    if (__atomic_load_n(&cpu->switch_previous->state,__ATOMIC_RELAXED)!=KERNEL_THREAD_STATE_EXITED) {
         KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
         if (scheduler_finish_local_locked(cpu)) return;
     }

@@ -1,5 +1,52 @@
 #include "../../fs/tmpfs.c"
 #include "pseudo_fs_fixture.h"
+#include <pthread.h>
+
+/* Each actor owns its own directory. The mount has one remaining inode. */
+static struct kernel_vfs_mount *shared_mount;
+static pthread_barrier_t quota_gate;
+static uint64_t directory_id[2];
+static int created[2];
+
+static void *compete_for_inode(void *arg)
+{
+    unsigned id=(uintptr_t)arg;
+    mm_test_attach(id+1);
+    struct kernel_vfs_mount *m=shared_mount;
+    for (unsigned pass=0;pass<64;pass++) {
+        pthread_barrier_wait(&quota_gate);
+        int result=ops(m)->mkdir(m,directory_id[id],"child",0700,0);
+        assert(!result || result==-KERNEL_ENOSPC);
+        created[id]=!result;
+        pthread_barrier_wait(&quota_gate);
+        assert(created[0]+created[1]==1);
+        if (!result) {
+            assert(find(m,directory_id[id],"child",NULL));
+            assert(!ops(m)->rmdir(m,directory_id[id],"child"));
+        }
+    }
+    return NULL;
+}
+
+static void concurrent_quota(void)
+{
+    assert(!kernel_tmpfs_create(&heap,0,"nr_inodes=4",&shared_mount));
+    struct kernel_vfs_mount *m=shared_mount;
+    assert(instance(m)->namespace_parallel);
+    assert(!pthread_barrier_init(&quota_gate,NULL,2));
+    pthread_t actors[2];
+    for (unsigned i=0;i<2;i++) {
+        const char *name=i?"right":"left";
+        assert(!ops(m)->mkdir(m,1,name,0700,0));
+        directory_id[i]=find(m,1,name,NULL);
+    }
+    for (unsigned i=0;i<2;i++)
+        assert(!pthread_create(&actors[i],NULL,compete_for_inode,(void *)(uintptr_t)i));
+    for (unsigned i=0;i<2;i++) assert(!pthread_join(actors[i],NULL));
+    assert(!pthread_barrier_destroy(&quota_gate));
+    assert(space(m).free_inodes==1 && !ops(m)->unmount(m));
+    puts("PASS independent tmpfs directories share one final inode credit");
+}
 
 static void mixed_directories(void)
 {
@@ -277,6 +324,7 @@ int main(void)
     uint64_t baseline = physical_page_available(&pages);
     mixed_directories(); colliding_names(); cookies_and_rename(); rollback_and_budgets(); cookie_exhaustion();punch_boundaries();
     access_times();
+    concurrent_quota();
     struct kernel_heap_statistics s; kernel_heap_get_statistics(&heap, &s);
     assert(!s.live_allocations && !s.current_pages && !pages.shared_anon_pages);
     assert(physical_page_available(&pages) == baseline && !physical_page_allocator_audit(&pages));
