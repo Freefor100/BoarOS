@@ -299,6 +299,13 @@ Out:
     return KERNEL_FILES_STATUS_OK;
 }
 
+static inline bool caller_snapshot(const struct kernel_open_file_description *file)
+{
+    if (file->kind != KERNEL_OPEN_FILE_KIND_GENERATED) return false;
+    const struct kernel_vfs_node *node = kernel_vfs_file_node(&file->file);
+    return node && node->caller_snapshot;
+}
+
 static enum kernel_files_status generated_read(
     struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description,
@@ -806,8 +813,10 @@ static enum kernel_files_status disk_read(
             kernel_open_file_read_forward_window(description,position);
 #endif
 #if BOAROS_USER_SMP || BOAROS_PAGE_SHIFT == 12
-        if (count==1 && !advance && !narrow_window && !forward_ahead && !initial &&
-            remaining>=BOAROS_PAGE_SIZE/4U && backing==&description->file && !no_reuse &&
+        if (count==1 && !narrow_window && !forward_ahead && !initial &&
+            ((!advance && remaining>=BOAROS_PAGE_SIZE/4U) ||
+             (BOAROS_USER_SMP && position && end>=KERNEL_PAGE_CACHE_STREAM_BASE_PAGES*BOAROS_PAGE_SIZE)) &&
+            backing==&description->file && !no_reuse &&
             kernel_open_file_speculative_read_allowed(description))
             narrow_window=KERNEL_PAGE_CACHE_READ_CONTEXT_AHEAD;
 #endif
@@ -1561,7 +1570,7 @@ static enum kernel_files_status read_pinned(
         else KERNEL_FILES_NOTE(files,bytes_read,(uint64_t)*linux_result);
         return KERNEL_FILES_STATUS_OK;
     }
-    KERNEL_SERVICE_SCOPE_IF(service, !description->proc_page_stream &&
+    KERNEL_SERVICE_SCOPE_IF(service, !description->proc_page_stream && !caller_snapshot(description) &&
         !(description->device && description->device->stateless_io) && kind != KERNEL_OPEN_FILE_KIND_INOTIFY &&
         kind != KERNEL_OPEN_FILE_KIND_REGULAR);
     uint64_t total = 0U;
@@ -2007,6 +2016,7 @@ static enum kernel_files_status readv_request(
     }
     enum kernel_open_file_kind kind=kernel_open_file_kind(description);
     KERNEL_SERVICE_SCOPE_IF(service, !(description->device && description->device->stateless_io) &&
+        !caller_snapshot(description) &&
         kind!=KERNEL_OPEN_FILE_KIND_INOTIFY && kind!=KERNEL_OPEN_FILE_KIND_REGULAR &&
         kind!=KERNEL_OPEN_FILE_KIND_SOCKET && kind!=KERNEL_OPEN_FILE_KIND_PIPE &&
         kind!=KERNEL_OPEN_FILE_KIND_EVENTFD && kind!=KERNEL_OPEN_FILE_KIND_TIMERFD &&
@@ -2217,7 +2227,7 @@ static enum kernel_files_status pread_iov_pinned(
         }
         return status;
     }
-    KERNEL_SERVICE_SCOPE_IF(service, !description->proc_page_stream &&
+    KERNEL_SERVICE_SCOPE_IF(service, !description->proc_page_stream && !caller_snapshot(description) &&
         !(description->device && description->device->stateless_io) && kind != KERNEL_OPEN_FILE_KIND_REGULAR &&
         kind != KERNEL_OPEN_FILE_KIND_SOCKET && kind != KERNEL_OPEN_FILE_KIND_PIPE &&
         kind != KERNEL_OPEN_FILE_KIND_EVENTFD && kind != KERNEL_OPEN_FILE_KIND_TIMERFD &&
@@ -3568,6 +3578,8 @@ static enum kernel_files_status writev_request(
     }
     const enum kernel_open_file_kind kind = description->kind;
     KERNEL_SERVICE_SCOPE_IF(service, kind != KERNEL_OPEN_FILE_KIND_REGULAR &&
+        !(description->device && (description->device->stateless_io ||
+          (!positioned && kind == KERNEL_OPEN_FILE_KIND_CONSOLE && description->device->writev))) &&
         kind != KERNEL_OPEN_FILE_KIND_SOCKET && kind != KERNEL_OPEN_FILE_KIND_PIPE &&
         kind != KERNEL_OPEN_FILE_KIND_EVENTFD && kind != KERNEL_OPEN_FILE_KIND_TIMERFD &&
         kind != KERNEL_OPEN_FILE_KIND_SIGNALFD && kind != KERNEL_OPEN_FILE_KIND_MQUEUE);

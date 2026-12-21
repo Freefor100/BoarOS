@@ -315,6 +315,7 @@ static const struct proc_root_entry {
 struct procfs_mount {
     struct kernel_vfs_mount mount;
     struct kernel_vfs_instance instance;
+    struct kernel_vfs_backend backend;
     struct kernel_heap *heap;
     uint64_t flags, policy;
     struct kernel_pid_registry *pid_view;
@@ -1218,6 +1219,15 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
 #endif
     node->inode = inode;
     node->mode = mode;
+    /* These snapshots use task, mount or accounting references for their
+     * entire capture. Device diagnostics keep their own service context. */
+    uint8_t kind = proc_inode_kind(inode);
+    node->caller_snapshot = inode == PROC_FILESYSTEMS_INODE || inode == PROC_VERSION_INODE ||
+        inode == PROC_UPTIME_INODE || inode == PROC_CPUINFO_INODE || inode == PROC_STAT_INODE ||
+        inode == PROC_DISKSTATS_INODE || kind == PROC_PID_STAT_KIND || kind == PROC_PID_STATUS_KIND ||
+        kind == PROC_TID_STAT_KIND || kind == PROC_TID_STATUS_KIND ||
+        kind == PROC_PID_MOUNTS_KIND || kind == PROC_PID_MOUNTINFO_KIND ||
+        kind == PROC_PID_COMM_KIND || kind == PROC_TID_COMM_KIND || kind == PROC_PID_IO_KIND;
     if(inode>=(UINT64_C(1)<<30U)) {
         int error=kernel_proc_inode_owner(proc_inode_pid(inode),proc_inode_identity(inode),
             proc_inode_is_thread(inode),mode,&node->uid,&node->gid);
@@ -3607,13 +3617,11 @@ static int proc_unmount(struct kernel_vfs_mount *mount)
     return 0;
 }
 
-static struct kernel_vfs_backend proc_backend;
-
-static void initialize_backend(void)
+static void initialize_backend(volatile struct kernel_vfs_backend *ops)
 {
     /* Early VFS module tests execute at physical addresses before Sv39. */
-    volatile struct kernel_vfs_backend *ops = &proc_backend;
     ops->type="proc";
+    ops->namespace_execution = KERNEL_VFS_EXECUTION_CALLER;
     ops->error = proc_error;
     ops->root = proc_root;
     ops->lookup = proc_lookup;
@@ -3652,8 +3660,8 @@ int kernel_procfs_create_in(struct kernel_heap *heap, uint64_t flags,
     proc->policy = policy;
     if (view) { kernel_proc_view_retain(view); proc->pid_view = view; }
     else proc->pid_view = kernel_proc_view_acquire();
-    initialize_backend();
-    proc->instance.ops = &proc_backend;
+    initialize_backend(&proc->backend);
+    proc->instance.ops = &proc->backend;
     proc->instance.heap = heap;
     proc->instance.backend_data = proc;
     proc->instance.read_only = (flags & 1U) != 0U;
@@ -3676,9 +3684,8 @@ int kernel_procfs_create(struct kernel_heap *heap, uint64_t flags,
 
 int kernel_procfs_is_mount(const struct kernel_vfs_mount *mount)
 {
-    return mount && mount->private_data &&
-           ((struct kernel_vfs_instance *)mount->private_data)->ops ==
-               &proc_backend;
+    const struct kernel_vfs_instance *instance = mount ? mount->private_data : NULL;
+    return instance && instance->ops && instance->ops->root == proc_root;
 }
 
 int kernel_procfs_ipc_file(const struct kernel_vfs_file *file)

@@ -102,7 +102,8 @@ enum kernel_files_status kernel_files_ioctl(
      * Dispatch the unsupported request locally after validating the fd. */
     KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !readable &&
         description->kind!=KERNEL_OPEN_FILE_KIND_SECCOMP &&
-        (description->block || (description->device && description->device->ioctl) ||
+        (description->block || (description->device && description->device->ioctl &&
+         !(description->device->caller_termios && (command==0x5401 || command==0x802c542a))) ||
          description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE || ((command>>8)&0xffU)==0xb7U ||
          description->kind==KERNEL_OPEN_FILE_KIND_SOCKET ||
          command==UINT32_C(0x80086601) || command==UINT32_C(0x40086602)));

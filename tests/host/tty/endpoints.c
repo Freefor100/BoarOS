@@ -2,6 +2,73 @@
 #include "core.c"
 #undef main
 #include "../../../fs/uaccess_iov_internal.h"
+#include <kernel/raw_lock.h>
+
+static unsigned services, held, compete;
+void kernel_raw_lock_init(struct kernel_raw_lock *lock, uint32_t rank)
+{ *lock = (struct kernel_raw_lock){.rank = rank, .initialized = KERNEL_RAW_INITIALIZED}; }
+void kernel_raw_lock_acquire(struct kernel_raw_lock *lock, struct kernel_raw_guard *guard)
+{
+    assert(lock->initialized && !lock->word && !held);
+    guard->lock = lock;
+    lock->word = held = 1;
+}
+void kernel_raw_lock_release(struct kernel_raw_guard *guard)
+{
+    assert(guard->lock && guard->lock->word && held);
+    guard->lock->word = held = 0;
+    guard->lock = NULL;
+}
+void kernel_service_scope_begin(struct kernel_service_scope *scope)
+{ assert(!held); scope->entered = 1; services++; }
+void kernel_service_scope_end(struct kernel_service_scope *scope)
+{ assert(!held); scope->entered = 0; }
+
+static int64_t send_text(struct kernel_task *writer, const char *s, size_t len)
+{
+    struct kernel_uaccess_iovec v = {(uintptr_t)s, len};
+    int64_t result;
+    assert(!device->writev(instance, writer, NULL, NULL, NULL, NULL, &v, 1,
+                            len, KERNEL_FILES_O_NONBLOCK, &result));
+    return result;
+}
+
+static void compete_on_kick(void *unused)
+{
+    (void)unused;
+    assert(!held);
+    if (compete) {
+        compete = 0;
+        assert(send_text(&other, "Y", 1) == -KERNEL_EAGAIN);
+    }
+}
+
+static void serial_writers(void)
+{
+    struct kernel_tty_transport serial = transport;
+    serial.kick = compete_on_kick;
+    assert(!kernel_tty_create(&heap, &serial, NULL, &tty));
+    kernel_tty_publish_serial(tty);
+    device = kernel_tty_device_lookup(0x440);
+    assert(device->caller_termios && !device->open(&heap, &task, 0400, NULL, &instance));
+    services = pending = output_size = 0;
+    credit = sizeof(output);
+    char bytes[4094];
+    memset(bytes, 'x', sizeof(bytes));
+    assert(send_text(&task, bytes, sizeof(bytes)) == sizeof(bytes) && !services);
+    /* Two slots remain. Accept A, then retry the entire CR/LF pair after drain. */
+    compete = 1;
+    assert(send_text(&task, "A\nB", 3) == 1 && !compete && services == 2);
+    assert(kernel_tty_service_output(tty, 4096) == 4095);
+    assert(send_text(&other, "\nB", 2) == 2 && services == 2);
+    assert(kernel_tty_service_output(tty, 4) == 3);
+    assert(!memcmp(output, bytes, sizeof(bytes)) && !memcmp(output + sizeof(bytes), "A\r\nB", 4));
+    kernel_tty_shutdown(tty);
+    assert(send_text(&task, "X", 1) == -KERNEL_EIO);
+    device->release(instance);
+    instance = NULL;
+    assert(!kernel_tty_destroy(&tty) && !held && !live);
+}
 
 static int external_refs;
 static void refs(void *owner, int delta) { (void)owner; external_refs += delta; }
@@ -135,6 +202,7 @@ int main(void)
     serial_contract_main();
     hangup_contract();
     master_hungup_ioctl();
+    serial_writers();
     struct kernel_tty_transport transport = {.transmit = transmit, .drained = drained,
         .configure = configure, .kick = kick, .external_ref = refs};
     assert(!kernel_tty_create(&heap, &transport, 0, &tty));

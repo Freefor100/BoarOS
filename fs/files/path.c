@@ -266,7 +266,8 @@ static enum kernel_files_status finish_open(struct kernel_files *files,
         return KERNEL_FILES_STATUS_OK;
     }
     if (kernel_vfs_namespace_requires_cpu0(description->file.mount) ||
-        (!(flags & LINUX_O_PATH) && object_type != KERNEL_VFS_S_IFREG && object_type != KERNEL_VFS_S_IFDIR))
+        (!(flags & LINUX_O_PATH) && object_type != KERNEL_VFS_S_IFREG &&
+         object_type != KERNEL_VFS_S_IFDIR && object_type != KERNEL_VFS_S_IFCHR))
         kernel_service_scope_begin(&service);
     if (flags & LINUX_O_PATH) goto Finish_open;
     if (special_link) {
@@ -331,6 +332,11 @@ static enum kernel_files_status finish_open(struct kernel_files *files,
         int stat_result = kernel_vfs_fstat(&description->file, &stat);
 
         if (stat_result == 0) {
+            /* The memory devices have immutable operations and no open owner.
+             * Enter service before resolving dynamic device registrations. */
+            if (stat.rdev != MEMORY_DEV_NULL && stat.rdev != MEMORY_DEV_ZERO &&
+                stat.rdev != MEMORY_DEV_FULL)
+                kernel_service_scope_begin(&service);
             description->device = kernel_char_device_lookup(stat.rdev);
             if (!description->device) stat_result = -KERNEL_ENXIO;
             else {

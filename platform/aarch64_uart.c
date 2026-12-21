@@ -80,7 +80,7 @@ static void wake(void *owner)
 {
     struct aarch64_uart_port *port = owner;
     uintptr_t irq = arch_interrupt_save();
-    port->generation++;
+    __atomic_fetch_add(&port->generation, 1, __ATOMIC_RELEASE);
     if (kernel_wait_queue_wake_all(&port->work)) __builtin_trap();
     arch_interrupt_restore(irq);
 }
@@ -177,7 +177,7 @@ static void serial_worker(void *owner)
         unsigned count = 0;
         uintptr_t irq = arch_interrupt_save();
         /* A kick during TTY service must still be visible before we sleep. */
-        const uint32_t generation = port->generation;
+        const uint32_t generation = __atomic_load_n(&port->generation, __ATOMIC_ACQUIRE);
         while (!port->stop_deadline && count < 32 && port->read != port->write)
             batch[count++] = port->input[port->read++ % UART_INPUT_SIZE];
         arch_interrupt_restore(irq);
@@ -196,14 +196,16 @@ static void serial_worker(void *owner)
             return;
         }
         uart[UART_INTERRUPT_MASK / 4] = input_mask(port) | (pending && tx_full ? UART_TX_IRQ : 0);
-        if (port->generation != generation || (!port->stop_deadline && port->read != port->write) ||
+        if (__atomic_load_n(&port->generation, __ATOMIC_ACQUIRE) != generation ||
+            (!port->stop_deadline && port->read != port->write) ||
             (pending && !tx_full && written)) {
             if (kernel_scheduler_yield_current()) __builtin_trap();
         } else {
             uint64_t deadline = (port->transmitting || port->stop_deadline) ?
                 arch_time_read() + port->frequency / 100 : 0;
             enum kernel_wait_wake_reason reason;
-            if (KERNEL_WAIT_RECHECK(&port->work, deadline, 0, &reason, 1)) __builtin_trap();
+            if (KERNEL_WAIT_RECHECK(&port->work, deadline, 0, &reason,
+                    __atomic_load_n(&port->generation, __ATOMIC_ACQUIRE) == generation)) __builtin_trap();
         }
         arch_interrupt_restore(irq);
     }

@@ -8347,10 +8347,34 @@ out:
     return status;
 }
 
+static uint32_t note_file_install_locked(struct kernel_mm_record *record,
+    const struct kernel_mm_retirement *batch, const struct kernel_vma *vma)
+{
+    int executable = (vma->permissions & KERNEL_MM_EXECUTE) != 0;
+#if defined(BOAROS_ARCH_LOONGARCH) && BOAROS_MAX_CPUS > 1
+    /* Only fill empty base-page slots. A remote invalid half-pair faults
+     * again and invalidates locally after observing the present PTE. The
+     * coherent I/D caches need a local IBAR, not a remote data writeback.
+     * Replacements and permission changes still invalidate every holder. */
+    if (vma->kind == KERNEL_VMA_KIND_FILE_PRIVATE && !batch->count) {
+        mm_generation_advance(&record->tlb_generation);
+        if (executable) mm_generation_advance(&record->instruction_generation);
+        return 0;
+    }
+#endif
+    return note_fault_change_locked(record, batch, 0, executable);
+}
+
 static uint64_t file_fault_window(const struct kernel_vma *vma, uint64_t address,
     uint64_t *end)
 {
-    const uint64_t span = KERNEL_PAGE_CACHE_READY_WINDOW * BOAROS_PAGE_SIZE;
+    uint64_t span = KERNEL_PAGE_CACHE_READY_WINDOW * BOAROS_PAGE_SIZE;
+#if defined(BOAROS_ARCH_LOONGARCH) && BOAROS_USER_SMP
+    /* The reference vector holds sixteen base pages. Private text needs
+     * no reverse mappings and shares one leaf table across this span. */
+    if (vma->kind == KERNEL_VMA_KIND_FILE_PRIVATE && (vma->permissions & KERNEL_MM_EXECUTE))
+        span = PHYSICAL_PAGE_REFERENCE_BATCH_MAX * BOAROS_PAGE_SIZE;
+#endif
     uint64_t first = address & ~(span - 1);
     uint64_t limit = first + span;
     *end = limit < vma->end ? limit : vma->end;
@@ -8505,8 +8529,7 @@ static __attribute__((noinline)) uint64_t map_file_neighbours(
             }
         }
         if (installed && targets)
-            *targets = note_fault_change_locked(record,batch,0,
-                (vma->permissions & KERNEL_MM_EXECUTE) != 0);
+            *targets = note_file_install_locked(record,batch,vma);
     }
     kernel_lock_scope_release(&vmas);
     if (operation->population_next == address+BOAROS_PAGE_SIZE && installed) {
@@ -8990,7 +9013,8 @@ prepare_file_tables:
                     published = page;
                 }
                 if (!defer_sync)
-                    targets=note_fault_change_locked(record,&batch,cookie!=0,instructions);
+                    targets=cookie ? note_fault_change_locked(record,&batch,1,instructions) :
+                        note_file_install_locked(record,&batch,vma);
             }
         }
         if (backend == ARCH_MMU_STATUS_NEED_TABLES) {
@@ -9010,7 +9034,7 @@ prepare_file_tables:
                 &batch,defer_sync ? &targets : NULL, shared && disk ? published : NULL,0,NULL);
         if (defer_sync && end - begin == BOAROS_PAGE_SIZE) {
             KERNEL_RAW_WRITE_SCOPE(raw,&record->metadata);
-            targets=note_fault_change_locked(record,&batch,0,instructions);
+            targets=note_file_install_locked(record,&batch,vma);
         }
         if (cookie) {
             /* The old PTE and the copy borrow hold two references to the

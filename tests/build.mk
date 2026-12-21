@@ -1810,7 +1810,7 @@ test-tty-host:
 	@mkdir -p build/host/tty
 	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -DBOAROS_PAGE_SHIFT=12 -Itests/host/random -idirafter include -fsanitize=address,undefined tests/host/tty/core.c fs/tty.c -o build/host/tty/core
 	build/host/tty/core
-	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -DBOAROS_PAGE_SHIFT=12 -Itests/host/random -idirafter include -fsanitize=address,undefined tests/host/tty/endpoints.c fs/tty.c -o build/host/tty/endpoints
+	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -DBOAROS_PAGE_SHIFT=12 -DBOAROS_MAX_CPUS=8 -DBOAROS_USER_SMP=1 -Itests/host/random -idirafter include -fsanitize=address,undefined tests/host/tty/endpoints.c fs/tty.c -o build/host/tty/endpoints
 	build/host/tty/endpoints
 	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -DBOAROS_PAGE_SHIFT=12 -Itests/host/random -idirafter include -fsanitize=address,undefined tests/host/tty/flags.c fs/tty.c -o build/host/tty/flags
 	build/host/tty/flags
