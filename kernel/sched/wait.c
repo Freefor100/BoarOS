@@ -273,7 +273,10 @@ int kernel_wait_backend_park_local(const struct kernel_wait_token *token,
             !scheduler_local_task(task,cpu) ||
             __atomic_load_n(&task->default_wait_node.queue,__ATOMIC_ACQUIRE)==&task->vfork_done_queue)
             return 0;
-        if (!task->wait.on_cpu || task->wait.ready_pending || task->wait.deadline) __builtin_trap();
+        if (!task->wait.on_cpu || task->wait.ready_pending) __builtin_trap();
+        if (task->wait.deadline && (task->wait.convert_deadline ||
+            task->wait.interruptible!=KERNEL_WAIT_BLOCK_IO ||
+            (int64_t)(kernel_wait_backend_time()-task->wait.deadline)>=0)) return 0;
         /* A remote signal takes this queue after publishing pending state.
          * It either precedes this sample or sees the committed wait. Resolve
          * a positive sample in the signal domain, which owns group state. */
@@ -282,6 +285,7 @@ int kernel_wait_backend_park_local(const struct kernel_wait_token *token,
             *status=KERNEL_SCHEDULER_STATUS_OK;
             return 1;
         }
+        if (task->wait.deadline) insert_waiter(task,io_deadline_index(cpu->logical_id));
         publish_blocked(task);
         claimed=scheduler_select_queued_after_park_locked(cpu,&next,&deadline);
     }
@@ -352,11 +356,20 @@ void kernel_wait_backend_ready(struct kernel_task *task)
     ready_enqueue_locked(task, task->wait.ready_flags);
 }
 #if BOAROS_USER_SMP
-int kernel_wait_backend_lock_local(const struct kernel_wait_token *token,struct kernel_raw_guard *run,int domain)
+int kernel_wait_backend_lock_local(const struct kernel_wait_token *token,struct kernel_raw_guard *run,int domain,
+    struct kernel_raw_guard *waker)
 {
     struct kernel_task *task=token->task;
     struct kernel_cpu *cpu=__atomic_load_n(&task->cpu,__ATOMIC_ACQUIRE);
     if (!cpu) return -1;
+    /* A queue vector can be routed to a different CPU. Lock the idle
+     * completion CPU first only when the pair is in ascending order. */
+    if (waker) {
+        struct kernel_cpu *here=kernel_cpu_current();
+        if (here->logical_id && here->logical_id<cpu->logical_id && !here->raw_locks &&
+            here->current==here->idle && !kernel_cpu_schedule_requested(here))
+            kernel_raw_lock_acquire(kernel_run_lock(here),waker);
+    }
     struct kernel_raw_lock *lock=kernel_run_lock(cpu);
     if (!domain || !kernel_raw_lock_owned(lock)) kernel_raw_lock_acquire(lock,run);
     /* 改归属后不能用原核的队列锁保护；慢路径重查代次和实际资格。 */
@@ -366,7 +379,8 @@ int kernel_wait_backend_lock_local(const struct kernel_wait_token *token,struct 
         unsigned phase=(unsigned)(state&3U);
         if (kernel_wait_state_generation(state)!=token->generation || phase==KERNEL_WAIT_FINISHED || phase==KERNEL_WAIT_NOTIFIED) result=0;
         else if (phase==KERNEL_WAIT_COMMITTED && task->state==KERNEL_THREAD_STATE_BLOCKED &&
-            (domain || !task->wait.deadline) && scheduler_local_task(task,cpu)) return 1;
+            (domain || !task->wait.deadline || task->deadline_indexed==io_deadline_index(cpu->logical_id)+1U) &&
+            scheduler_local_task(task,cpu)) return 1;
     }
     if (run->lock) kernel_raw_lock_release(run);
     return result;
@@ -391,8 +405,33 @@ void scheduler_wake_task(struct kernel_task *task, uint32_t reason)
     (void)kernel_wait_notify(&token, reason);
 }
 
+#if BOAROS_USER_SMP
+void scheduler_expire_io_waiters(struct kernel_cpu *cpu, uint64_t now)
+{
+    unsigned index=io_deadline_index(cpu->logical_id);
+    for (;;) {
+        struct kernel_wait_token token;
+        {
+            KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
+            struct kernel_task *task=first_waiter(index);
+            if (!task || (int64_t)(now-task->wait.deadline)<0) return;
+            /* A concurrent completion can resume the owner immediately.
+             * Keep the original generation across the notification, which
+             * may also need a different queue after an affinity change. */
+            kernel_wait_task_pin(task);
+            token=(struct kernel_wait_token){task,kernel_wait_record_generation(&task->wait)};
+        }
+        if (kernel_wait_notify(&token,KERNEL_WAIT_TIMEOUT)) __builtin_trap();
+        kernel_wait_task_unpin(token.task);
+    }
+}
+#endif
+
 void scheduler_expire_waiters(unsigned cpu, uint64_t now)
 {
+#if BOAROS_USER_SMP
+    if (!__atomic_load_n(&scheduler.deadlines[cpu].first,__ATOMIC_ACQUIRE)) return;
+#endif
     for (;;) {
         int done = 0;
         {
@@ -504,6 +543,7 @@ void kernel_thread_interrupt_joinable_wait(struct kernel_thread_join *join)
 static void reindex_clock_waits_locked(
     enum kernel_time_status (*only)(uint64_t, uint64_t *))
 {
+    KERNEL_RUN_SET(runs);
     for (struct kernel_task *task=scheduler.all_tasks;task;task=task->all_next) {
         if (!task->deadline_indexed || !task->wait.convert_deadline ||
             (only && task->wait.convert_deadline != only)) continue;

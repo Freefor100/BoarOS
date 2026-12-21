@@ -192,6 +192,10 @@ struct kernel_task {
     struct kernel_task *deadline_right;
     int8_t deadline_height;
     uint8_t deadline_indexed;
+#if BOAROS_USER_SMP
+    /* Last execution CPU before a temporary service migration. */
+    uint8_t service_origin;
+#endif
     struct kernel_syscall_restart_state syscall_restart;
     struct kernel_socket_read_request *socket_read_request;
     struct kernel_socket_write_request *socket_write_request;

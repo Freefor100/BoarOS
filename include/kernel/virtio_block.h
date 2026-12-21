@@ -101,8 +101,10 @@ struct virtio_block_device {
     uint64_t single_read_epoch;
     uint32_t single_read_ranks;
     struct virtio_block_statistics statistics;
-    /* Queue zero owns the block device, transport, and disk-wide lock.
-     * Additional queues borrow that owner and keep separate rings and pools. */
+    /* Queue zero orders write admission and flushes. With dedicated
+     * interrupt vectors each ring owns its slots, completions and readers. */
+    bool separate_rings;
+    uint32_t resetting;
     struct virtio_block_device *disk, *extra_queues;
     uint64_t extra_queue_pages;
     uint16_t queue_index, queue_count;

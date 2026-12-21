@@ -406,10 +406,10 @@ static int notify_locked(const struct kernel_wait_token *token,uint32_t reason,
 static int notify_blocked_locked(const struct kernel_wait_token *token,uint32_t reason)
 {
     struct kernel_raw_guard run __attribute__((cleanup(kernel_raw_scope_release)))={0};
-    int local=kernel_wait_backend_lock_local(token,&run,1);
+    int local=kernel_wait_backend_lock_local(token,&run,1,NULL);
     if (local>=0) {
-        /* The run lock fixes the generation and blocked state just checked
-         * by the backend. The scheduler domain owns any deadline entry. */
+        /* The run lock fixes the generation, blocked state and local I/O
+         * deadline. Clock-converted waits also hold the wait domain here. */
         if (local) notify_committed(token,kernel_wait_record_of(token->task),reason,0);
         return local;
     }
@@ -444,17 +444,19 @@ static int notify_token(const struct kernel_wait_token *token,uint32_t reason)
             (state&3U)==KERNEL_WAIT_NOTIFIED) return 0;
     }
 #if BOAROS_USER_SMP
-    struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
-    /* Only the shared deadline owner can remove a timed wait. */
-    if ((state&3U)==KERNEL_WAIT_COMMITTED && !(state&KERNEL_WAIT_STATE_TIMED)) {
-        int result=kernel_wait_backend_lock_local(token,&guard,0);
+    int device=((state>>4)&3U)==KERNEL_WAIT_BLOCK_IO;
+    if ((state&3U)==KERNEL_WAIT_COMMITTED && (!(state&KERNEL_WAIT_STATE_TIMED) || device)) {
+        struct kernel_raw_guard waker __attribute__((cleanup(kernel_raw_scope_release)))={0};
+        struct kernel_raw_guard run __attribute__((cleanup(kernel_raw_scope_release)))={0};
+        int result=kernel_wait_backend_lock_local(token,&run,0,
+            device && reason==KERNEL_WAIT_WOKEN ? &waker : NULL);
         if (result>0) {
-            /* The owner lock also fixes the verified wait generation. */
             notify_committed(token,record,reason,0);
             return 1;
         }
         if (!result) return 0;
     }
+    struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
     kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
     return notify_blocked_locked(token,reason);
 #endif
@@ -485,7 +487,8 @@ static enum kernel_scheduler_status park_owner(const struct kernel_wait_token *t
 #endif
 #if BOAROS_USER_SMP
     if (kernel_wait_state_generation(state_fast)==token->generation && (state_fast&3U)==KERNEL_WAIT_PREPARED &&
-        !(state_fast&KERNEL_WAIT_STATE_TIMED) &&
+        (!(state_fast&KERNEL_WAIT_STATE_TIMED) ||
+            (record->interruptible==KERNEL_WAIT_BLOCK_IO && !record->convert_deadline)) &&
         kernel_wait_backend_park_local(token,&status)) goto resumed;
 #endif
     {

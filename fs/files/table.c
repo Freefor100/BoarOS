@@ -98,8 +98,14 @@ enum kernel_files_status kernel_files_ioctl(
          description->kind == KERNEL_OPEN_FILE_KIND_PIPE ||
          (description->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
           !description->device && !description->block));
+    /* A terminal query on a pipe or regular file has no device callback.
+     * Dispatch the unsupported request locally after validating the fd. */
     KERNEL_SERVICE_SCOPE_IF(service, command != KERNEL_FILES_FIONBIO && !readable &&
-        description->kind!=KERNEL_OPEN_FILE_KIND_SECCOMP);
+        description->kind!=KERNEL_OPEN_FILE_KIND_SECCOMP &&
+        (description->block || (description->device && description->device->ioctl) ||
+         description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE || ((command>>8)&0xffU)==0xb7U ||
+         description->kind==KERNEL_OPEN_FILE_KIND_SOCKET ||
+         command==UINT32_C(0x80086601) || command==UINT32_C(0x40086602)));
     if (command == KERNEL_FILES_FIONBIO) {
         int32_t on=0;size_t copied=0;
         if (kernel_copy_from_user(mm,&on,argument,sizeof(on),&copied) || copied!=sizeof(on))

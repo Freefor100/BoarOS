@@ -549,6 +549,7 @@ static void current_service_locked(struct kernel_task *task, int service)
     struct kernel_cpu *cpu=kernel_cpu_current();
     KERNEL_RAW_SCOPE(run,kernel_run_lock(cpu));
     account_cpu(cpu,kernel_time_raw_ns());
+    if (service && cpu->logical_id) task->service_origin=cpu->logical_id;
     task->user_service=service;
 }
 
@@ -1395,6 +1396,9 @@ static struct kernel_task *claim_next_locked(struct kernel_cpu *cpu,
     if (!next || next->wait.on_cpu || (next->idle && next->cpu != cpu)) __builtin_trap();
     if (!next->idle) {
         ready_remove_owned(next);
+#if BOAROS_USER_SMP
+        if (cpu->logical_id) next->service_origin=0;
+#endif
         fair_place(next,cpu);
         if(kernel_cgroup_cpu_active())kernel_cgroup_cpu_pick(next,kernel_cgroup_cpu_number(cpu));
         next->scheduling.fair_slice_used=0;
@@ -1450,6 +1454,8 @@ static uint64_t event_deadline_locked(struct kernel_cpu *cpu,uint64_t deadline)
 #if BOAROS_USER_SMP
     uint64_t first = __atomic_load_n(&scheduler.deadlines[cpu->logical_id].first,__ATOMIC_ACQUIRE);
     if (first && (!deadline || first < deadline)) deadline = first;
+    uint64_t io = scheduler.deadlines[io_deadline_index(cpu->logical_id)].first;
+    if (io && (!deadline || io < deadline)) deadline = io;
     if (cpu->logical_id) return deadline;
 #else
 #if BOAROS_MAX_CPUS > 1
@@ -1619,16 +1625,35 @@ int scheduler_local_task(const struct kernel_task *task,const struct kernel_cpu 
 void scheduler_ready_local_locked(struct kernel_task *task,struct kernel_cpu *cpu)
 {
     unsigned mask=effective_cpu_mask(task);
+    /* Consume an I/O completion on the interrupt CPU if it was idle
+     * and both queues are already protected. Keep service CPU0 free. */
+    if (task->wait.interruptible==KERNEL_WAIT_BLOCK_IO && task->arch.user_mode &&
+        !task->sched_deadline && !kernel_cgroup_cpu_active()) {
+        struct kernel_cpu *here=kernel_cpu_current();
+        if (here->logical_id && here->logical_id<cpu->logical_id &&
+            (mask&(1U<<here->logical_id)) && kernel_raw_lock_owned(kernel_run_lock(here)) &&
+            here->current==here->idle && !here->runqueue.count &&
+            !here->user_reservations.rt_first && !here->remote_rt_ready &&
+            !here->runqueue.dl_throttled && kernel_cpu_online(here)) {
+            ready_enqueue_at_locked(task,task->wait.ready_flags,here);
+            return;
+        }
+    }
+    /* A service transition can leave a formerly remote task on CPU0.
+     * Reuse its next real wake instead of forcing a switch at return. */
+    unsigned home = !cpu->logical_id ? task->service_origin : 0;
+    if (home && !(mask & (1U << home))) home=0;
     /* If this is the only ready task on a busy CPU, an idle peer would
      * otherwise have to take both queue locks to pull it back out. Acquire
      * a second lock only in ascending order, then recheck the destination. */
-    if (cpu->current!=cpu->idle && !cpu->runqueue.count && task->arch.user_mode &&
+    if ((cpu->current!=cpu->idle || home) && !cpu->runqueue.count && task->arch.user_mode &&
         !(task->wait.ready_flags & SCHED_READY_LOCAL) && !task->sched_deadline &&
         (mask & (mask-1U)) && !kernel_cgroup_cpu_active() &&
         kernel_cpu_current()->raw_locks->lock == kernel_run_lock(cpu)) {
         for (struct kernel_cpu *other=__atomic_load_n(&scheduler.cpus,__ATOMIC_ACQUIRE);other;
              other=other->scheduler_next) {
-            if (other->logical_id <= cpu->logical_id || !(mask & (1U << other->logical_id)) ||
+            if ((home && cpu->current==cpu->idle && other->logical_id!=home) ||
+                other->logical_id <= cpu->logical_id || !(mask & (1U << other->logical_id)) ||
                 !kernel_cpu_online(other) || __atomic_load_n(&other->current,__ATOMIC_ACQUIRE)!=other->idle ||
                 kernel_cpu_schedule_requested(other)) continue;
             KERNEL_RAW_SCOPE(dest,kernel_run_lock(other));

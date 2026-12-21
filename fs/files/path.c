@@ -1024,8 +1024,10 @@ static int stat_description(
     if (__builtin_expect(description->kind == KERNEL_OPEN_FILE_KIND_REGULAR ||
                          description->kind == KERNEL_OPEN_FILE_KIND_DIRECTORY, 1))
         return kernel_vfs_fstat(&description->file, stat);
+    /* The pinned description owns immutable pseudo-file identity. Pipes
+     * snapshot their mutable attributes under their own metadata lock. */
     KERNEL_SERVICE_SCOPE_IF(service,kernel_vfs_namespace_requires_cpu0(description->file.mount) ||
-        (!description->file.mount && kernel_open_file_kind(description)!=KERNEL_OPEN_FILE_KIND_PATH));
+        description->kind==KERNEL_OPEN_FILE_KIND_MQUEUE);
 
     int result = kernel_open_file_pseudo_stat(description, stat);
     if (result == -KERNEL_ENOTSUP)
