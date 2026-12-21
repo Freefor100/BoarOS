@@ -95,6 +95,23 @@ static void epoll_publish_ready_locked(struct kernel_epoll_item *item)
     epoll_notify(epoll);
 }
 
+/* A watch can change direction while a callback still borrows its node.
+ * Use the common poll queue throughout. Serialize the mask and initial
+ * count snapshot with changes to the counter, then publish after unlock. */
+static void epoll_counter_interest(struct kernel_epoll_item *item, int add)
+{
+    struct kernel_event_fd *event = (struct kernel_event_fd *)item->target_file;
+    uint32_t mask = item->events | KERNEL_POLLERR | KERNEL_POLLHUP;
+    uint32_t ready;
+    {
+        KERNEL_RAW_SCOPE(counter, &event->lock);
+        __atomic_store_n(&item->wait_node.readiness_mask, mask, __ATOMIC_RELEASE);
+        if (add) kernel_wait_queue_add(&event->waiters, &item->wait_node);
+        ready = counter_ready(event->count);
+    }
+    if (mask & ready) epoll_publish_ready_locked(item);
+}
+
 static int epoll_stream_snapshot(struct kernel_open_file_description *file,
     uint32_t interest, uint32_t *ready)
 {
@@ -121,9 +138,10 @@ static void kernel_epoll_wait_callback(struct kernel_wait_node *node, uint32_t r
         kernel_wait_queue_remove(node);
         return;
     }
-    /* A socket event may have passed the queue filter before EPOLL_CTL_MOD
+    /* An event may have passed the queue filter before EPOLL_CTL_MOD
      * replaced its interest. Recheck under the same lock as the modification. */
-    if (event && item->target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET &&
+    if (event && (item->target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET ||
+                  item->target_file->kind == KERNEL_OPEN_FILE_KIND_EVENTFD) &&
         !(event & (item->events | KERNEL_POLLERR | KERNEL_POLLHUP))) return;
     epoll_publish_ready_locked(item);
     epoll_state_release(&irq);
@@ -143,7 +161,8 @@ static unsigned epoll_exclusive_wake(struct kernel_wait_node *node, uint64_t eve
     /* An unkeyed wake can cover different conditions on one wait queue.
      * Never let an output-only subscription suppress an input waiter. */
     unsigned group = 1U << interest;
-    if (event && item->target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+    if (event && (item->target_file->kind == KERNEL_OPEN_FILE_KIND_SOCKET ||
+                  item->target_file->kind == KERNEL_OPEN_FILE_KIND_EVENTFD)) {
         unsigned direction = event & EPOLL_DIRECTIONS;
         if (!(event & (interest | KERNEL_POLLERR | KERNEL_POLLHUP))) return 0;
         /* Like Linux, a single keyed direction can consume its own wake.
@@ -615,6 +634,11 @@ enum kernel_files_status kernel_files_epoll_ctl(
         item->target_next = target_file->ep_items;
         if (item->target_next) item->target_next->target_prev = item;
         __atomic_store_n(&target_file->ep_items, item, __ATOMIC_RELEASE);
+        if (target_file->kind == KERNEL_OPEN_FILE_KIND_EVENTFD) {
+            epoll_counter_interest(item, 1);
+            *linux_result = 0;
+            break;
+        }
         /* The pinned socket owns a fixed wait queue. Subscribe before the
          * first readiness query instead of polling to discover the source. */
         if (socket_target) {
@@ -680,6 +704,11 @@ enum kernel_files_status kernel_files_epoll_ctl(
 #else
         uint64_t control = ++item->control_generation;
 #endif
+        if (target_file->kind == KERNEL_OPEN_FILE_KIND_EVENTFD) {
+            epoll_counter_interest(item, 0);
+            *linux_result = 0;
+            break;
+        }
         if (epoll_stream_snapshot(target_file, events, &current_revents)) {
             if (current_revents) epoll_publish_ready_locked(item);
             *linux_result = 0;

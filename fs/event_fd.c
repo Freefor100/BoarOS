@@ -210,7 +210,9 @@ static int allocate_event(struct kernel_files *files,size_t size,uint32_t kind,u
     event->file.credentials=kernel_credentials_get(kernel_credentials_current());
     event->file.open_flags=2U|(flags&EVENT_NONBLOCK);
     kernel_mutex_init(&event->file.offset_lock,10,(uintptr_t)event);
-    kernel_raw_lock_init(&event->lock,KERNEL_RAW_RANK_OBJECT);kernel_wait_queue_init(&event->waiters);
+    /* epoll installs a counter watch under its object lock. */
+    kernel_raw_lock_init(&event->lock, KERNEL_RAW_RANK_OBJECT + 1U);
+    kernel_wait_queue_init(&event->waiters);
     if (kind==KERNEL_OPEN_FILE_KIND_EVENTFD) {
         struct kernel_counter_fd *counter=(void *)event;
         kernel_wait_queue_init(&counter->readers);kernel_wait_queue_init(&counter->writers);
@@ -261,7 +263,8 @@ void kernel_event_fd_signal(struct kernel_open_file_description *file)
         KERNEL_RAW_SCOPE(guard,&event->lock);
         if (event->count!=UINT64_MAX)
             __atomic_store_n(&event->count,event->count+1,__ATOMIC_RELEASE);
-        wake_poll=kernel_wait_cursor_prepare(&event->waiters,&poll);
+        wake_poll=kernel_wait_cursor_prepare_event(&event->waiters,&poll,
+            KERNEL_POLLIN | (event->count == UINT64_MAX ? KERNEL_POLLERR : 0U), NULL);
         wake_readers=kernel_wait_cursor_prepare(&counter->readers,&readers);
     }
     if (wake_poll) kernel_wait_cursor_wake(&poll,1);
@@ -317,7 +320,8 @@ static int event_transfer(struct kernel_event_fd *event,uint64_t *value,int writ
                 }
                 if (!is_timer(event)) {
                     struct kernel_counter_fd *counter=(void *)event;
-                    notify=kernel_wait_cursor_prepare(&event->waiters,&cursor);
+                    notify=kernel_wait_cursor_prepare_event(&event->waiters,&cursor,
+                        writing ? KERNEL_POLLIN : KERNEL_POLLOUT, NULL);
                     notify_directed=kernel_wait_cursor_prepare(writing?&counter->readers:&counter->writers,&directed);
                 }
             }
