@@ -1136,19 +1136,6 @@ static unsigned orphan_nic_context(void)
     return 0;
 }
 
-static void orphan_nic_notify_locked(struct socket_state_guard *state, unsigned mask)
-{
-    if (mask & 1U) socket_work_ready_locked(state);
-#if BOAROS_USER_SMP
-    for (unsigned cpu=1; mask>>cpu; cpu++) {
-        if (!(mask & (1U<<cpu))) continue;
-        struct socket_tcp_owner *owner = tcp_owner_at(cpu);
-        if (!tcp_owner_stopping(owner) && tcp_owner_take_waiting(owner))
-            socket_state_notify(state,&owner->work);
-    }
-#endif
-}
-
 static void orphan_nic_register_locked(struct socket_state_guard *state,
     struct tcp_pcb *pcb, uint64_t generation)
 {
@@ -1158,7 +1145,15 @@ static void orphan_nic_register_locked(struct socket_state_guard *state,
     orphan_nic_wait |= mask;
     if (generation != nic_generation) {
         orphan_nic_ready |= mask;
-        orphan_nic_notify_locked(state,mask);
+#if BOAROS_USER_SMP
+        struct socket_tcp_owner *owner=current_tcp_owner();
+        if (owner) {
+            if (!tcp_owner_stopping(owner) && tcp_owner_take_waiting(owner))
+                socket_state_notify(state,&owner->work);
+            return;
+        }
+#endif
+        socket_work_ready_locked(state);
     }
 }
 
@@ -10116,12 +10111,35 @@ void kernel_socket_network_hooks(struct kernel_wait_queue *work_queue,
         kernel_wait_backend_quiesce();
     }
 }
+#if BOAROS_USER_SMP
+/* A NIC completion can release retries for every shard. Keep the fanout
+ * local to this path instead of growing the two-endpoint socket guard. */
+static __attribute__((noinline)) void orphan_nic_wake_shards(
+    struct socket_state_guard *state,unsigned mask)
+{
+    struct kernel_wait_notification wake[BOAROS_MAX_CPUS-1];
+    unsigned count=0;
+    for (unsigned cpu=1;mask>>cpu;cpu++) {
+        if (!(mask & (1U<<cpu))) continue;
+        struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        if (!tcp_owner_stopping(owner) && tcp_owner_take_waiting(owner) &&
+            kernel_wait_notification_prepare(&owner->work,&wake[count],0)) count++;
+    }
+    uintptr_t irq=socket_state_unlock_wait(state);
+    for (unsigned i=0;i<count;i++) kernel_wait_notification_wake(&wake[i]);
+    arch_interrupt_restore(irq);
+}
+#endif
+
 void kernel_socket_network_capacity(void)
 {
     SOCKET_STATE(state);
     __atomic_store_n(&nic_generation,nic_generation+1,__ATOMIC_RELAXED);
     orphan_nic_ready |= orphan_nic_wait;
-    orphan_nic_notify_locked(state.owner,orphan_nic_ready | (nic_wait.head != NULL));
+    if ((orphan_nic_ready & 1U) || nic_wait.head) socket_work_ready_locked(state.owner);
+#if BOAROS_USER_SMP
+    if (orphan_nic_ready & ~1U) orphan_nic_wake_shards(&state,orphan_nic_ready);
+#endif
 }
 void kernel_socket_network_blocked(void)
 {

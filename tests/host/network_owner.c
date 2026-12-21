@@ -2934,6 +2934,24 @@ static void tcp_owner_placement(void)
         boaros_lwip_tcp_context_init(&owner->context);
     }
     tcp_owner_count=OWNERS;
+    /* One device completion can unblock orphaned FINs on every shard. */
+    struct kernel_wait_node nodes[OWNERS]={0};
+    unsigned wakes[OWNERS]={0};
+    for (unsigned cpu=1;cpu<=OWNERS;cpu++) {
+        struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+        kernel_wait_node_init_callback(&nodes[cpu-1],tcp_inline_ack_ready,&wakes[cpu-1]);
+        kernel_wait_queue_add(&owner->work,&nodes[cpu-1]);
+        owner->waiting=1;
+        orphan_nic_wait|=1U<<cpu;
+    }
+    kernel_socket_network_capacity();
+    kernel_socket_network_capacity();
+    CHECK(orphan_nic_ready==orphan_nic_wait);
+    for (unsigned cpu=1;cpu<=OWNERS;cpu++) {
+        CHECK(wakes[cpu-1]==1 && !tcp_owner_at(cpu)->waiting);
+        CHECK(!kernel_wait_node_remove_sync(&nodes[cpu-1]));
+    }
+    orphan_nic_ready=orphan_nic_wait=0;
 
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
