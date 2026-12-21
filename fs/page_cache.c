@@ -4337,6 +4337,10 @@ static enum kernel_page_cache_status get_page(
     struct kernel_page_cache_read_page page = {0};
     unsigned pages = read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND ?
         KERNEL_PAGE_CACHE_STREAM_PAGES : 0;
+#if BOAROS_PAGE_CACHE_WIDE_READ
+    if (read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD)
+        pages = KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES;
+#endif
     enum kernel_page_cache_status status = get_batch(cache,file,page_index,&page,1,no_reuse,read_window,true,pages);
     if (!status) {
         if (page.entry && physical_page_acquire(cache->allocator, page.physical_address)) __builtin_trap();
@@ -5097,10 +5101,13 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
         if (available!=limit || !tail) tail=BOAROS_PAGE_SIZE;
         struct kernel_page_cache_entry *next=NULL;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
-        /* Enlarge a mapped read only after a nearby access. The same
-         * lower-bound lookup identifies both the demand and its neighbours.
-         * Random/no-reuse mappings have already disabled speculation. */
-        if (limit && take_physical && request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND) {
+        /* Keep an isolated instruction fault narrow. The same lower-bound
+         * lookup identifies a nearby cached range for text and data, so
+         * the loader can fetch a contiguous gap without rereading either end. */
+        bool executable = request->read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD && request->demand_pages &&
+            size >= (uint64_t)KERNEL_PAGE_CACHE_STREAM_PAGES * BOAROS_PAGE_SIZE && node->detached_read;
+        if (limit && take_physical && (executable ||
+            request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND)) {
             next = index_at_or_after(node, first);
             if (!next || next->page_index != first) {
                 struct kernel_page_cache_entry *prev = next ?
@@ -5108,16 +5115,17 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
                     RB_MAX(kernel_page_cache_tree, &node->cache_pages);
                 if ((next && next->page_index - first < request->demand_pages) ||
                     (prev && first - prev->page_index <= request->demand_pages)) {
+                    request->read_window = KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND;
                     /* A forward-only batch leaves short cold gaps behind
                      * sparse faults. Include the missing prefix back to the
                      * stream boundary, stopping at either indexed neighbour. */
-                    unsigned back = first & (KERNEL_PAGE_CACHE_STREAM_PAGES - 1U);
+                    unsigned back = first & (request->demand_pages - 1U);
                     if (prev && first - prev->page_index <= back)
                         back = (unsigned)(first - prev->page_index - 1);
                     request->demand_back = back;
                     if (next && next->page_index - first + back < request->demand_pages)
                         request->demand_pages = (unsigned)(next->page_index - first) + back;
-                } else request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
+                } else if (!executable) request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
             }
         } else
 #endif

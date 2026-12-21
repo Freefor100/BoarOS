@@ -219,9 +219,9 @@ static int journal_publish_locked(struct lwext4_mount_adapter *adapter)
     int error = prior ? prior : mount_error(adapter);
     if (journal_progress_current(adapter, journal, error)) return 0;
 
-    /* The first commit starts the age timer. While it is armed, a new
-     * commit only needs the checkpoint worker if a batch is ready now.
-     * Evaluate journal pressure before taking the waiter lock. */
+    /* An already durable group needs no separate timer. Checkpoint the
+     * prefix when its owner requests space, reaches the retention budget
+     * or drains the mount. Evaluate pressure before taking the waiter lock. */
     bool ready = __atomic_load_n(&adapter->published_durable, __ATOMIC_RELAXED) !=
         journal->durable_sequence && jbd_journal_checkpoint_ready(journal);
     int wake_commit = 0, wake_checkpoint = 0, complete;
@@ -238,7 +238,7 @@ static int journal_publish_locked(struct lwext4_mount_adapter *adapter)
         __atomic_store_n(&adapter->published_ordered_release, journal->ordered_release_sequence, __ATOMIC_RELAXED);
         __atomic_store_n(&adapter->published_error, error, __ATOMIC_RELAXED);
         complete = committed || failed;
-        if (failed || (committed && (!adapter->checkpoint_armed || ready))) {
+        if (failed || (committed && ready)) {
             wake_checkpoint = !adapter->checkpoint_requested;
             adapter->checkpoint_requested = 1;
         }
@@ -308,7 +308,6 @@ static void journal_idle(struct lwext4_mount_adapter *adapter, int checkpoint, u
             !(checkpoint ? adapter->checkpoint_requested : adapter->journal_requested);
         if (needed && kernel_wait_prepare(checkpoint ? &adapter->checkpoint_work :
             &adapter->journal_work, deadline, 0, &token)) __builtin_trap();
-        if (checkpoint) adapter->checkpoint_armed = needed && deadline;
     }
     if (needed) {
         enum kernel_wait_wake_reason reason;
@@ -1718,15 +1717,12 @@ static void journal_checkpoint_worker(void *context)
 {
     struct lwext4_mount_adapter *adapter = context;
     if(!journal_await_start(adapter,1))return;
-    const uint64_t window_ns = 100000000;
-    uint64_t pending_deadline = 0;
     kernel_io_context_current()->background_reclaim = 1;
     for (;;) {
         int stopping;
         {
             KERNEL_TASK_LOCK_SCOPE(guard, &adapter->journal_control);
             adapter->checkpoint_requested = 0;
-            adapter->checkpoint_armed = false;
             stopping = adapter->journal_stopping;
         }
         if (stopping) break;
@@ -1739,31 +1735,12 @@ static void journal_checkpoint_worker(void *context)
         }
         struct ext4_journal_progress progress;
         if (ext4_journal_group_progress(adapter->mount_point, &progress) != EOK) __builtin_trap();
-        if (!progress.checkpoint_pending) pending_deadline = 0;
-        else if (!pending_deadline) pending_deadline = kernel_time_monotonic_ns() + window_ns;
-        int result = progress.error;
-        int deferred = 0;
-        if (!result && (progress.checkpoint_ready || (pending_deadline &&
-            kernel_time_monotonic_ns() >= pending_deadline))) {
-            uint64_t previous = progress.checkpoint;
-            result = ext4_journal_group_checkpoint_background(adapter->mount_point);
-            if (ext4_journal_group_progress(adapter->mount_point, &progress) != EOK) __builtin_trap();
-            if (result == EAGAIN && !progress.error) { result = EOK; deferred = 1; }
-            if (!progress.checkpoint_pending) pending_deadline = 0;
-            /* Transactions committed during home I/O belong to the next
-             * batch. The retired prefix no longer owns their age deadline. */
-            else if (progress.checkpoint != previous)
-                pending_deadline = kernel_time_monotonic_ns() + window_ns;
+        if (!progress.error && progress.checkpoint_ready) {
+            int result = ext4_journal_group_checkpoint_background(adapter->mount_point);
+            if (!result) continue;
         }
-        if (!result && progress.checkpoint_ready) continue;
-        uint64_t deadline = 0;
-        /* Keep the current batch's age across wakeups. A deferred pass waits for real progress;
-         * do not keep waking on the already expired checkpoint deadline. */
-        if (!result && pending_deadline && !deferred &&
-            kernel_time_deadline_from_monotonic(pending_deadline, &deadline) == KERNEL_TIME_STATUS_DEADLINE_PASSED)
-            continue;
         kernel_lock_release(&service);
-        journal_idle(adapter, 1, deadline);
+        journal_idle(adapter, 1, 0);
     }
     kernel_io_context_current()->background_reclaim = 0;
 }
@@ -4611,7 +4588,7 @@ static void ext4_backend_sync_drain(struct kernel_vfs_instance *instance, bool e
     struct jbd_journal *journal=adapter->device.fs->jbd_journal;
     if (journal && journal->grouped) {
         if (entering) journal->sync_drains++;
-        else if (!--journal->sync_drains) resume=true;
+        else if (!--journal->sync_drains) resume=jbd_journal_checkpoint_ready(journal);
     }
     boaros_lwext4_state_unlock(&adapter->backend_lock);
     if (resume) journal_request_flags(adapter,EXT4_JOURNAL_WORK_CHECKPOINT);
