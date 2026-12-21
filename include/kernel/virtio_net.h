@@ -64,7 +64,7 @@ struct virtio_net_device {
     uint16_t rx_length[VIRTIO_NET_RX_BUFFERS];
     uint8_t rx_state[VIRTIO_NET_RX_BUFFERS], tx_state[VIRTIO_NET_BUFFERS];
     uint8_t mac[6], link_up, configured, irq_registered, stopping, failed, polling;
-    uint8_t parallel_tx;
+    uint8_t parallel_tx, poll_tail;
     uint16_t loaned;
     /* The posted slot owns the payload until hardware completes it. A
      * retired payload reference can outlive that slot's descriptor storage. */

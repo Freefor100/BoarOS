@@ -797,6 +797,34 @@ static void test_device_needs_reset_flush(void)
     puts("PASS: VirtIO-net v2 reset ahead of a deferred flush leaves descriptors unpublished");
 }
 
+static void test_poll_tail_reset(void)
+{
+    struct virtio_net_device d;
+    start(2,&d);
+    d.parallel_tx=1;
+    uint64_t phys;
+    *(unsigned char *)model_extra_memory(&phys)='x';
+    struct virtio_net_tx_segment segment={phys,1};
+    unsigned owners[2];
+    assert(!virtio_net_poll_service(&d));
+    assert(!virtio_net_send_segments(&d,&segment,1,&owners[0],0));
+    unsigned reads=status_reads;
+    assert(!virtio_net_send_segments(&d,&segment,1,&owners[1],0));
+    virtio_net_tx_flush(&d);
+    assert(status_reads==reads && d.tx_count==1 && available_index(1)==1);
+    regs[MMIO_STATUS/4]|=STATUS_DEVICE_NEEDS_RESET;
+    assert(virtio_net_service(&d)==-KERNEL_EIO);
+    assert(d.failed && available_index(1)==1 && d.tx_count==1);
+    assert(!virtio_net_tx_release(&d,collect_owner,0));
+    assert(!virtio_net_quiesce(&d));
+    released_count=0;
+    assert(virtio_net_tx_release(&d,collect_owner,1)==2);
+    assert(released_owner[0]==&owners[0] && released_owner[1]==&owners[1]);
+    model_extra_free(phys);
+    stop(&d);
+    puts("PASS: polling tail stays unpublished on device reset, both owners return after quiescence");
+}
+
 static void test_device_needs_reset_batch_publish(void)
 {
     struct riscv_virtio_mmio_net d;
@@ -1155,9 +1183,8 @@ static void test_receive_batch(unsigned version)
 {
     struct riscv_virtio_mmio_net d;
     start(version, &d);
-    /* Three passes cross the ready FIFO's wrap point. The device may finish
-     * several packets without an interrupt while the driver owns polling. */
-    for (unsigned pass = 0; pass < 3; pass++) {
+    /* Cross both FIFO wrap points with alternating individual and batch loans. */
+    for (unsigned pass = 0; pass < VIRTIO_NET_RX_BUFFERS/24+2; pass++) {
         assert(!virtio_net_poll_service(&d));
         for (unsigned i = 0; i < 24; i++) {
             unsigned char value = (unsigned char)(pass * 24 + i);
@@ -1166,12 +1193,20 @@ static void test_receive_batch(unsigned version)
         }
         for (unsigned i = 0; i < 24; i += 7) {
             struct virtio_net_frame frames[7];
-            unsigned count = virtio_net_receive_batch(&d, frames, 7);
+            unsigned count = pass%2 ? virtio_net_receive_batch_lend(&d,frames,7) :
+                                      virtio_net_receive_batch(&d,frames,7);
             assert(count == (24 - i < 7 ? 24 - i : 7));
+            assert(virtio_net_loan_count(&d)==(pass%2 ? count : 0));
             for (unsigned j = 0; j < count; j++) {
                 assert(frames[j].size == 1 &&
-                       *(unsigned char *)frames[j].data == pass * 24 + i + j);
+                       *(unsigned char *)frames[j].data == (unsigned char)(pass*24+i+j));
                 assert(frames[j].more_ready == (i + j + 1 < 24));
+                assert(frames[j].lent==pass%2);
+                if (frames[j].lent) {
+                    assert(virtio_net_release_quiet(&d,frames[j].buffer));
+                    assert(virtio_net_loan_count(&d)==count-j-1);
+                    continue;
+                }
                 /* Reset, lend and release see each batch item as its own
                  * CPU lease until the corresponding ownership transfer. */
                 assert(!virtio_net_lend(&d, frames[j].buffer));
@@ -1363,5 +1398,6 @@ int main(void)
     errors += test_device_needs_reset_loan();
     test_device_needs_reset_flush();
     test_device_needs_reset_batch_publish();
+    test_poll_tail_reset();
     return errors ? 1 : 0;
 }

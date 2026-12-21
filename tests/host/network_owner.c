@@ -527,8 +527,21 @@ void kernel_wait_queue_init(struct kernel_wait_queue *queue)
 { *queue = (struct kernel_wait_queue){.initialized = 1};kernel_raw_lock_init(&queue->lock,KERNEL_RAW_RANK_WAIT_QUEUE); }
 enum kernel_scheduler_status kernel_wait_queue_wake_all(struct kernel_wait_queue *queue)
 { CHECK(queue->initialized && !queue->head && !arch_interrupt_is_enabled()); return KERNEL_SCHEDULER_STATUS_OK; }
+#if BOAROS_USER_SMP
+static struct kernel_wait_queue *detached_wait;
+#endif
 enum kernel_scheduler_status kernel_wait_queue_close(struct kernel_wait_queue *q)
-{CHECK(q->initialized && !q->head && !q->registrations);q->closed=1;return KERNEL_SCHEDULER_STATUS_OK;}
+{
+    CHECK(q->initialized && !q->head && !q->registrations);
+#if BOAROS_USER_SMP
+    if (q==detached_wait) {
+        CHECK(!current_tcp_owner() && !kernel_cpu_current()->raw_locks);
+        detached_wait=NULL;
+    }
+#endif
+    q->closed=1;
+    return KERNEL_SCHEDULER_STATUS_OK;
+}
 enum kernel_scheduler_status kernel_wait_queue_destroy(struct kernel_wait_queue *q)
 {CHECK(q->closed && !q->head && !q->borrows);*q=(struct kernel_wait_queue){0};return KERNEL_SCHEDULER_STATUS_OK;}
 void kernel_wait_backend_quiesce(void)
@@ -2694,9 +2707,12 @@ static void tcp_shard_caller(void)
     CHECK(client->tcp->state==FIN_WAIT_2 && server->tcp->state==CLOSE_WAIT);
     kernel_socket_protocol_leave(&scope);
     controls=acquired;
+    detached_wait=&server->async_events;
     kernel_socket_destroy(server);
+    CHECK(!detached_wait);
+    detached_wait=&client->wait;
     kernel_socket_destroy(client);
-    CHECK(controls==acquired);
+    CHECK(!detached_wait && controls==acquired);
     CHECK(tcp_owner_lock(&scope,owner,0));
     while (owner->count) tcp_lookup_test_drain(owner);
     CHECK(!tcp_active_pcbs && tcp_tw_pcbs && tcp_tw_pcbs->state==TIME_WAIT);
