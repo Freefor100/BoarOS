@@ -4338,7 +4338,8 @@ static enum kernel_page_cache_status get_page(
     unsigned pages = read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND ?
         KERNEL_PAGE_CACHE_STREAM_PAGES : 0;
 #if BOAROS_PAGE_CACHE_WIDE_READ
-    if (read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD)
+    if (read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD ||
+        read_window == KERNEL_PAGE_CACHE_FAULT_READ_AHEAD)
         pages = KERNEL_PAGE_CACHE_WIDE_STREAM_PAGES;
 #endif
     enum kernel_page_cache_status status = get_batch(cache,file,page_index,&page,1,no_reuse,read_window,true,pages);
@@ -5104,9 +5105,10 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
         /* Keep an isolated instruction fault narrow. The same lower-bound
          * lookup identifies a nearby cached range for text and data, so
          * the loader can fetch a contiguous gap without rereading either end. */
-        bool executable = request->read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD && request->demand_pages &&
-            size >= (uint64_t)KERNEL_PAGE_CACHE_STREAM_PAGES * BOAROS_PAGE_SIZE && node->detached_read;
-        if (limit && take_physical && (executable ||
+        bool mapped = (request->read_window == KERNEL_PAGE_CACHE_FAULT_EXEC_AHEAD ||
+            request->read_window == KERNEL_PAGE_CACHE_FAULT_READ_AHEAD) && request->demand_pages &&
+            size >= (uint64_t)KERNEL_PAGE_CACHE_STREAM_BASE_PAGES * BOAROS_PAGE_SIZE && node->detached_read;
+        if (limit && take_physical && (mapped ||
             request->read_window == KERNEL_PAGE_CACHE_READ_POSITIONED_DEMAND)) {
             next = index_at_or_after(node, first);
             if (!next || next->page_index != first) {
@@ -5125,7 +5127,7 @@ static int read_cached_batch(struct cache_read_batch_request *request, bool take
                     request->demand_back = back;
                     if (next && next->page_index - first + back < request->demand_pages)
                         request->demand_pages = (unsigned)(next->page_index - first) + back;
-                } else if (!executable) request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
+                } else if (!mapped) request->read_window = KERNEL_PAGE_CACHE_FAULT_READ_AHEAD;
             }
         } else
 #endif

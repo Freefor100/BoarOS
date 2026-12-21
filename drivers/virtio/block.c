@@ -237,8 +237,48 @@ static struct virtio_transport *block_transport(struct virtio_block_device *queu
 
 static struct kernel_raw_lock *block_metadata(struct virtio_block_device *queue)
 {
-    return &block_disk(queue)->metadata;
+    return queue->separate_rings ? &queue->metadata : &block_disk(queue)->metadata;
 }
+
+/* Only exceptional device-wide operations nest ring locks. Queue zero
+ * comes first, followed by the contiguous extra queues in address order. */
+#if BOAROS_MAX_CPUS > 1
+struct other_rings {
+    unsigned count;
+    struct kernel_raw_guard guards[VIRTIO_BLOCK_MAX_QUEUES - 1];
+};
+static void unlock_other_rings(struct other_rings *set)
+{
+    while (set->count) kernel_raw_lock_release(&set->guards[--set->count]);
+}
+static void lock_other_rings(struct virtio_block_device *disk,struct other_rings *set)
+{
+    if (disk->separate_rings)
+        for (unsigned i=1; i<disk->queue_count; i++)
+            kernel_raw_lock_acquire(&block_queue(disk,i)->metadata,&set->guards[set->count++]);
+}
+#define LOCK_OTHER_RINGS(disk) \
+    struct other_rings others __attribute__((cleanup(unlock_other_rings)))={0}; \
+    lock_other_rings((disk),&others)
+
+static void block_lock(struct virtio_block_device *queue,kernel_irq_lock_guard *guard)
+{
+    for (;;) {
+        kernel_irq_lock_acquire(block_metadata(queue),guard);
+        if (!queue->separate_rings ||
+            !__atomic_load_n(&block_disk(queue)->resetting,__ATOMIC_ACQUIRE)) return;
+        kernel_irq_lock_release(guard);
+        while (__atomic_load_n(&block_disk(queue)->resetting,__ATOMIC_ACQUIRE)) {}
+    }
+}
+#define BLOCK_SCOPE(name,queue) \
+    struct kernel_raw_guard name __attribute__((cleanup(kernel_raw_scope_release)))={0}; \
+    block_lock((queue),&name)
+#else
+#define LOCK_OTHER_RINGS(disk) ((void)0)
+#define block_lock(queue,guard) kernel_irq_lock_acquire(block_metadata(queue),guard)
+#define BLOCK_SCOPE(name,queue) KERNEL_IRQ_LOCK_SCOPE(name,block_metadata(queue))
+#endif
 
 static int device_live(const struct virtio_block_device *device)
 {
@@ -642,7 +682,7 @@ static void fail_queue(struct virtio_block_device *device, enum kernel_block_sta
     if (device->single_read_first) fail_single_reads(device);
 }
 
-static void fail_device(struct virtio_block_device *device, enum kernel_block_status result)
+static void fail_device_locked(struct virtio_block_device *device, enum kernel_block_status result)
 {
     struct virtio_block_device *disk = block_disk(device);
     __atomic_store_n(&disk->state,VIRTIO_BLOCK_STATE_FAILED,__ATOMIC_RELAXED);
@@ -662,6 +702,35 @@ static void fail_device(struct virtio_block_device *device, enum kernel_block_st
         fail_queue(block_queue(disk, i), result);
     wake(&disk->admission);
     wake(&disk->idle);
+}
+
+static __attribute__((noinline)) void fail_device(struct virtio_block_device *device,
+                                                 enum kernel_block_status result)
+{
+#if BOAROS_MAX_CPUS > 1
+    if (device->separate_rings) {
+        struct virtio_block_device *disk=block_disk(device);
+        struct kernel_raw_guard *local=kernel_cpu_current()->raw_locks;
+        if (!local || local->lock!=block_metadata(device)) __builtin_trap();
+        /* Never try to take queue zero from a failing secondary ring.
+         * Close the gate before dropping this ring. Other faulting owners
+         * also drop theirs, so only the first reset can retire DMA. */
+        uintptr_t saved=local->interrupts;
+        local->interrupts=arch_interrupt_save();
+        __atomic_store_n(&disk->resetting,1U,__ATOMIC_RELEASE);
+        kernel_raw_lock_release(local);
+        {
+            KERNEL_RAW_SCOPE(control,&disk->metadata);
+            LOCK_OTHER_RINGS(disk);
+            if (device_live(disk)) fail_device_locked(device,result);
+            __atomic_store_n(&disk->resetting,0U,__ATOMIC_RELEASE);
+        }
+        block_lock(device,local);
+        local->interrupts=saved;
+        return;
+    }
+#endif
+    fail_device_locked(device,result);
 }
 
 static void queue_fault_scalar(const char *name, uint64_t value)
@@ -698,7 +767,7 @@ static void diagnose_queue_fault(struct virtio_block_device *device,
     queue_fault_scalar(" avail=", available->index);
     queue_fault_scalar(" observed_count=", observed_count);
     queue_fault_scalar(" inflight=", device->queue.inflight);
-    queue_fault_scalar(" active=", block_disk(device)->active);
+    queue_fault_scalar(" active=", __atomic_load_n(&block_disk(device)->active,__ATOMIC_RELAXED));
     queue_fault_scalar(" reserved=", reserved);
     queue_fault_scalar(" published=", published);
     queue_fault_scalar(" complete=", complete);
@@ -901,7 +970,7 @@ static enum kernel_wait_wake_reason wait_for_progress(
         if (kernel_wait_park(&token, &reason) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     }
     if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
-    kernel_irq_lock_acquire(block_metadata(device),guard);
+    block_lock(device,guard);
     /* A legacy capacity waiter can relinquish the reserved floor just by
      * unbinding its registration, without returning a slot or descriptor. */
     if (device->single_read_first &&
@@ -938,7 +1007,7 @@ static unsigned block_irq_queue(struct virtio_block_device *device, bool shared)
     wakes.count = 0;
     unsigned remaining = 0;
     {
-        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+        BLOCK_SCOPE(guard,device);
         if (!shared || !device->queue_index) device->statistics.interrupts++;
         uint32_t pending = shared && device->queue_index ? 0 : acknowledge_interrupt(device);
         if (!device_live(device)) return 0;
@@ -991,7 +1060,13 @@ int virtio_block_enable_irq(struct virtio_block_device *device, uint32_t source)
                                                    block_queue_irq, owners, device->queue_count);
     }
     if (!routed && !transport->ops.register_irq(transport->context, source, block_irq, device)) return 0;
-    for (unsigned i = 0; i < device->queue_count; ++i) block_queue(device, i)->irq_source = source;
+    for (unsigned i = 0; i < device->queue_count; ++i) {
+        struct virtio_block_device *queue=block_queue(device,i);
+        queue->irq_source=source;
+#if BOAROS_MAX_CPUS > 1
+        queue->separate_rings=routed;
+#endif
+    }
     return 1;
 }
 enum block_call { BLOCK_CALL_READ, BLOCK_CALL_FLUSH, BLOCK_CALL_WRITE };
@@ -999,6 +1074,9 @@ enum block_barrier { BLOCK_BARRIER_PREPARING = 1, BLOCK_BARRIER_SUBMITTED };
 
 static int admission_available(const struct virtio_block_device *device, enum block_call call)
 {
+    /* A secondary ring has its own slots. Its reads can never keep
+     * queue zero from publishing the disk flush. */
+    if (call==BLOCK_CALL_READ && device->disk && device->separate_rings) return 1;
     if (device->disk) device = device->disk;
     /* A read has no effect on the durable write prefix. It can retain its
      * request while the flush acquires its own slot and descriptors. */
@@ -1006,11 +1084,16 @@ static int admission_available(const struct virtio_block_device *device, enum bl
     return !device->barrier_waiters && (!device->barrier ||
         (call == BLOCK_CALL_READ && device->barrier == BLOCK_BARRIER_SUBMITTED));
 }
+static inline struct virtio_block_device *admission_owner(struct virtio_block_device *queue,
+    enum block_call call)
+{
+    return call==BLOCK_CALL_READ && queue->separate_rings ? queue : block_disk(queue);
+}
 static void start_call_locked(struct virtio_block_device *device, enum block_call call)
 {
-    device = block_disk(device);
+    device = admission_owner(device,call);
     if (device->active == UINT32_MAX) __builtin_trap();
-    device->active++;
+    __atomic_store_n(&device->active,device->active+1,__ATOMIC_RELAXED);
     if (call == BLOCK_CALL_WRITE) device->active_writers++;
 }
 static void check_io_context(const struct virtio_block_device *device)
@@ -1019,10 +1102,10 @@ static void check_io_context(const struct virtio_block_device *device)
 }
 static int begin_call(struct virtio_block_device *device, enum block_call call)
 {
-    device = block_disk(device);
+    device = admission_owner(device,call);
     int barrier = call == BLOCK_CALL_FLUSH;
     check_io_context(device);
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    BLOCK_SCOPE(guard,device);
     if (barrier) device->barrier_waiters++;
     for (;;) {
         if (!device_live(device)) break;
@@ -1039,10 +1122,10 @@ static int begin_call(struct virtio_block_device *device, enum block_call call)
 }
 static void end_call_locked(struct virtio_block_device *device, enum block_call call)
 {
-    device = block_disk(device);
+    device = admission_owner(device,call);
     int barrier = call == BLOCK_CALL_FLUSH;
     if (!device->active || (barrier && !device->barrier)) __builtin_trap();
-    device->active--;
+    __atomic_store_n(&device->active,device->active-1,__ATOMIC_RELAXED);
     if (call == BLOCK_CALL_WRITE) {
         if (!device->active_writers) __builtin_trap();
         device->active_writers--;
@@ -1054,7 +1137,8 @@ static void end_call_locked(struct virtio_block_device *device, enum block_call 
 }
 static void end_call(struct virtio_block_device *device, enum block_call call)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    device = admission_owner(device,call);
+    BLOCK_SCOPE(guard,device);
     end_call_locked(device, call);
 }
 static unsigned batch_descriptor_minimum(const struct virtio_block_device *device,
@@ -1096,7 +1180,7 @@ static struct block_request *try_reserve_request(struct virtio_block_device *dev
 static struct block_request *reserve_request_prio(struct virtio_block_device *device,
                                                   enum kernel_block_priority prio)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    BLOCK_SCOPE(guard,device);
     struct block_request *r = 0;
     while (device_live(device) && !(r = try_reserve_request(device, prio))) {
         if (!device->irq_source) __builtin_trap();
@@ -1113,7 +1197,8 @@ static struct block_request *reserve_request(struct virtio_block_device *device)
 }
 static void release_request_owner(struct virtio_block_device *device, struct block_request *r)
 {
-    if (r->state != 1 || r->owner != kernel_io_context_current() || !block_disk(device)->active)
+    if (r->state != 1 || r->owner != kernel_io_context_current() || (!device->active &&
+        !__atomic_load_n(&block_disk(device)->active,__ATOMIC_RELAXED)))
         __builtin_trap();
 #if BOAROS_LOCK_DEBUG
     {
@@ -1140,7 +1225,7 @@ static void release_request_locked(struct virtio_block_device *device, struct bl
 }
 static void release_request(struct virtio_block_device *device, struct block_request *r)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    BLOCK_SCOPE(guard,device);
     release_request_locked(device, r);
 }
 
@@ -1441,7 +1526,7 @@ static enum kernel_block_status wait_request_locked(struct virtio_block_device *
 static enum kernel_block_status wait_request(struct virtio_block_device *device,
     struct block_request *r)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    BLOCK_SCOPE(guard,device);
     return wait_request_locked(device, r, &guard);
 }
 static enum kernel_block_status submit_request(struct virtio_block_device *device,
@@ -1451,7 +1536,7 @@ static enum kernel_block_status submit_request(struct virtio_block_device *devic
     COST_SCOPE(device_cost, OPERATION_TICKS);
     enum kernel_block_status result;
     {
-        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+        BLOCK_SCOPE(guard,device);
         while ((result = publish_request_locked(device, r, type, sector,
                 data_address, data_length, bounce)) == KERNEL_BLOCK_STATUS_NOT_SUBMITTED) {
             if (device->irq_source) wait_for_progress(device, &device->descriptors, 0,NULL,0,NULL,NULL,&guard);
@@ -1906,7 +1991,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
     enum kernel_block_status result = KERNEL_BLOCK_STATUS_OK;
     uint32_t completed_reads = 0;
     for (;;) {
-        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+        BLOCK_SCOPE(guard,device);
         if (owner != kernel_io_context_current()) __builtin_trap();
         if (device_live(device)) collect_used_locked(device);
         unsigned released = 0;
@@ -1936,7 +2021,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                             wire_request(device, r)->bounce + member->offset % VIRTIO_BLOCK_SECTOR_SIZE;
                         kernel_irq_lock_release(&guard);
                         bytes_copy(member->buffer, data, member->copied);
-                        kernel_irq_lock_acquire(block_metadata(device),&guard);
+                        block_lock(device,&guard);
                     }
                     member->offset += member->copied; member->buffer += member->copied;
                     member->remaining -= member->copied;
@@ -1986,7 +2071,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 batch_ready_insert(parts, &ready_head, i);
                 ready_mask |= UINT32_C(1) << i;
             }
-            kernel_irq_lock_acquire(block_metadata(device),&guard);
+            block_lock(device,&guard);
             if (!device_live(device)) result = KERNEL_BLOCK_STATUS_IO;
         }
         unsigned published = 0;
@@ -2027,7 +2112,7 @@ static enum kernel_block_status transfer_batch_parts(struct virtio_block_device 
                 kernel_irq_lock_release(&guard);
                 bytes_copy(buffer, part->buffer, staging);
                 part->copied = staging;
-                kernel_irq_lock_acquire(block_metadata(device), &guard);
+                block_lock(device,&guard);
                 if (!device_live(device)) {
                     result = KERNEL_BLOCK_STATUS_IO;
                     break;
@@ -2257,7 +2342,7 @@ static enum kernel_block_status transfer_phase_indirect(struct virtio_block_devi
     unsigned owned = 0;
     enum kernel_block_status result = KERNEL_BLOCK_STATUS_OK;
     {
-        KERNEL_IRQ_LOCK_SCOPE(guard, block_metadata(device));
+        BLOCK_SCOPE(guard,device);
         for (;;) {
             if (device_live(device)) collect_used_locked(device);
             uint64_t deadline = 0;
@@ -2297,7 +2382,7 @@ static enum kernel_block_status transfer_phase_indirect(struct virtio_block_devi
                     prepared->completion = &workspace->done;
                     kernel_irq_lock_release(&guard);
                     write = prepare_phase_write(device, prepared, &source);
-                    kernel_irq_lock_acquire(block_metadata(device), &guard);
+                    block_lock(device,&guard);
                     built = 1;
                     if (!write.descriptors) {
                         release_request_owner(device, prepared);
@@ -2338,7 +2423,7 @@ static enum kernel_block_status transfer_batch(struct virtio_block_device *devic
     const struct block_read_completion *completion, int unordered,
     enum kernel_block_priority priority)
 {
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    BLOCK_SCOPE(guard,device);
     unsigned slots=batch_slot_count(device);
     unsigned slot=slots;
     while (device_live(device)) {
@@ -2362,7 +2447,7 @@ static enum kernel_block_status transfer_batch(struct virtio_block_device *devic
         transfer_phase_indirect(device, workspace, next, next_context, cursor, unordered) :
         transfer_batch_parts(device, base_bytes, writes, reads, count, workspace, next, next_context, cursor, completion, priority);
     /* 全部本次 DMA 完成或 reset 确认后，才归还槽位供另一调用使用。 */
-    kernel_irq_lock_acquire(block_metadata(device),&guard);
+    block_lock(device,&guard);
     if (!(device->batch_claimed & (1U << slot))) __builtin_trap();
     device->batch_claimed &= ~(1U << slot);
     WORKSPACE_CHANGE(device);
@@ -2500,7 +2585,7 @@ static enum kernel_block_status wait_single_read(struct virtio_block_device *dev
     /* Admission pins the disk until the stack waiter and any DMA owner
      * have both been retired. An admitted reader does not extend a flush. */
     COST_SCOPE(device_cost, OPERATION_TICKS);
-    KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+    BLOCK_SCOPE(guard,device);
     struct virtio_single_read waiter;
     enqueue_single_read(device,&waiter,kernel_io_context_current()->block_read_ioprio);
     struct block_request *request=NULL;
@@ -2524,7 +2609,7 @@ static enum kernel_block_status read_direct_segments(struct virtio_block_device 
     bool order = false;
     check_io_context(device);
     {
-        KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+        BLOCK_SCOPE(guard,device);
         /* The admission, slot and descriptors can be claimed together.
          * Waiting for the device drops metadata protection before parking. */
         uint16_t indices[VIRTIO_BLOCK_INLINE_READ_SPANS+2];
@@ -2746,6 +2831,7 @@ static enum virtio_block_status initialize_queues(struct virtio_block_device *di
     for (unsigned i = 0; i < disk->queue_count; ++i) {
         struct virtio_block_device *queue = block_queue(disk, i);
         if (i) {
+            kernel_raw_lock_init(&queue->metadata, KERNEL_RAW_RANK_OBJECT + 1);
             queue->disk = disk;
             queue->queue_index = i;
             queue->page_allocator = disk->page_allocator;
@@ -2894,10 +2980,12 @@ enum virtio_block_status virtio_block_destroy(
         KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
         if (device->state != VIRTIO_BLOCK_STATE_LIVE && device->state != VIRTIO_BLOCK_STATE_FAILED)
             return VIRTIO_BLOCK_DRIVER_STATUS_STATE;
-        if (device->active) return VIRTIO_BLOCK_DRIVER_STATUS_STATE;
+        LOCK_OTHER_RINGS(device);
+        if (__atomic_load_n(&device->resetting,__ATOMIC_ACQUIRE))
+            return VIRTIO_BLOCK_DRIVER_STATUS_STATE;
         for (unsigned index = 0; index < device->queue_count; ++index) {
             struct virtio_block_device *queue = block_queue(device, index);
-            if (queue->single_read_first || queue->batch_claimed ||
+            if (queue->active || queue->single_read_first || queue->batch_claimed ||
                 queue->free_slots != (1U << slot_count(queue)) - 1)
                 return VIRTIO_BLOCK_DRIVER_STATUS_STATE;
             struct kernel_wait_queue *queues[] = {&device->admission, &device->idle,
@@ -2935,6 +3023,7 @@ enum virtio_block_status virtio_block_destroy(
     kernel_console_putc('\n');
     {
         KERNEL_IRQ_LOCK_SCOPE(guard,block_metadata(device));
+        LOCK_OTHER_RINGS(device);
         device_reset(device);
     }
     if (device->irq_source) { device->transport.ops.unregister_irq(device->transport.context,device->irq_source,device); device->irq_source = 0; }
@@ -2986,6 +3075,7 @@ void virtio_block_get_statistics(
         state != VIRTIO_BLOCK_STATE_DESTROYED) return;
 
     KERNEL_IRQ_LOCK_SCOPE(guard,&((struct virtio_block_device *)device)->metadata);
+    LOCK_OTHER_RINGS((struct virtio_block_device *)device);
     *statistics = device->statistics;
     merge_queue_statistics(device, statistics);
 #if BOAROS_COST_DIAGNOSTICS

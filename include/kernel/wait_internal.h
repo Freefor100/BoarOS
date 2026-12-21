@@ -159,8 +159,10 @@ int kernel_wait_notify_locked(const struct kernel_wait_token *, uint32_t);
 #if BOAROS_USER_SMP
 void kernel_wait_interrupt_locked(struct kernel_task *);
 /* 1: target queue protected, 0: obsolete, -1: common placement needed.
- * Only a caller with the wait domain may retire a deadline from the index. */
-int kernel_wait_backend_lock_local(const struct kernel_wait_token *,struct kernel_raw_guard *,int domain);
+ * For device completions the optional guard pins a lower-numbered idle
+ * waker before the source. Fixed I/O deadlines belong to the source. */
+int kernel_wait_backend_lock_local(const struct kernel_wait_token *,struct kernel_raw_guard *,int domain,
+    struct kernel_raw_guard *waker);
 #endif
 void kernel_wait_node_add_locked(struct kernel_wait_queue *, struct kernel_wait_node *);
 void kernel_wait_node_remove_locked(struct kernel_wait_node *);

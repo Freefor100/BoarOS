@@ -1620,6 +1620,11 @@ enum kernel_scheduler_status kernel_scheduler_on_tick(uint64_t elapsed_ticks)
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
 #if BOAROS_USER_SMP
     unsigned cpu = kernel_cpu_current()->logical_id;
+    uint64_t io=__atomic_load_n(&scheduler.deadlines[io_deadline_index(cpu)].first,__ATOMIC_ACQUIRE);
+    if (io) {
+        uint64_t now=kernel_wait_backend_time();
+        if ((int64_t)(now-io)>=0) scheduler_expire_io_waiters(kernel_cpu_current(),now);
+    }
     if (cpu) {
         uint64_t next = __atomic_load_n(&scheduler.deadlines[cpu].first,__ATOMIC_ACQUIRE);
         if (next) {

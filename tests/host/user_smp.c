@@ -498,6 +498,16 @@ enum kernel_scheduler_status scheduler_switch_claimed(struct kernel_task *old,st
             !old->ready_node.queued);
         assert(local_park_run_locks==1);
         local_park_switched++;
+        if (local_park_case>=8) {
+            unsigned bank=io_deadline_index(1);
+            assert(scheduler.deadlines[bank].first==1000 && !scheduler.deadlines[0].first);
+            scheduler_expire_io_waiters(active,999);
+            assert(old->state==KERNEL_THREAD_STATE_BLOCKED);
+            if (local_park_case==8) local_park_wake();
+            else scheduler_expire_io_waiters(active,1000);
+            assert(!old->deadline_indexed && !scheduler.deadlines[bank].first &&
+                !scheduler.deadlines[bank].root && old->wait.ready_pending);
+        }
         if (local_park_case==3 || local_park_case==5 || queued_peer) {
             local_park_wake();
             assert(old->wait.ready_pending && !old->ready_node.queued);
@@ -727,7 +737,7 @@ static void ordinary_local_claim(void)
 
 static void ordinary_local_park(void)
 {
-    for (local_park_case=1;local_park_case<=7;local_park_case++) {
+    for (local_park_case=1;local_park_case<=9;local_park_case++) {
         reset_two_queues();active=&cpus[1];
         scheduler.initialized=KERNEL_SCHEDULER_INITIALIZED;
         {
@@ -749,12 +759,14 @@ static void ordinary_local_park(void)
         struct kernel_wait_token token;
         enum kernel_wait_wake_reason reason;
         kernel_wait_queue_init(&queue);
-        assert(!kernel_wait_prepare(&queue,0,local_park_case>=5,&token));
+        int io=local_park_case>=8;
+        assert(!kernel_wait_prepare(&queue,io?1000:0,io?KERNEL_WAIT_BLOCK_IO:local_park_case>=5,&token));
         local_park_switched=local_park_run_locks=0;local_park_token=&token;
         assert(!kernel_wait_park(&token,&reason));
         local_park_token=NULL;
-        assert(local_park_switched==(local_park_case==7 || (local_park_case>=3 && local_park_case<=5)));
-        assert(reason==((local_park_case==5 || local_park_case==6)?KERNEL_WAIT_SIGNALLED:KERNEL_WAIT_WOKEN) && active->current==&tasks[0] &&
+        assert(local_park_switched==(local_park_case>=7 || (local_park_case>=3 && local_park_case<=5)));
+        assert(reason==(local_park_case==9 ? KERNEL_WAIT_TIMEOUT :
+            (local_park_case==5 || local_park_case==6)?KERNEL_WAIT_SIGNALLED:KERNEL_WAIT_WOKEN) && active->current==&tasks[0] &&
             tasks[0].state==KERNEL_THREAD_STATE_RUNNING && tasks[0].wait.on_cpu);
         assert(!tasks[0].wait.ready_pending && !tasks[0].ready_node.queued && !active->switch_previous);
         assert(!kernel_wait_finish(&token));
@@ -767,11 +779,12 @@ static void ordinary_local_park(void)
  * wakes. A pinned waiter must stay local even if a peer is idle. */
 static void ordinary_idle_wake(void)
 {
-    for (unsigned movable = 0; movable <= 1; movable++) {
+    for (unsigned scenario = 0; scenario < 4; scenario++) {
+        unsigned movable = scenario & 1U;
         reset_two_queues();
         active = &cpus[0];
         scheduler.initialized = KERNEL_SCHEDULER_INITIALIZED;
-        {
+        if (scenario < 2) {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
             setup_task(0, 1, 0);
             assert(scheduler_select_next_locked(active, active->idle, 1) == &tasks[0]);
@@ -782,6 +795,9 @@ static void ordinary_idle_wake(void)
         *waiter = (struct kernel_task){.accounted=1, .cpu=active,
             .state=KERNEL_THREAD_STATE_BLOCKED, .cpu_mask=movable ? 3 : 1};
         waiter->arch.user_mode = 1;
+        /* After a temporary service visit, use the idle origin even
+         * when CPU0 is idle too, unless affinity has since narrowed. */
+        waiter->service_origin = scenario >= 2 ? 1 : 0;
         assert(!kernel_sched_policy_set(&waiter->scheduling,KERNEL_SCHED_OTHER,0,0));
         kernel_wait_record_store(&waiter->wait, 7, KERNEL_WAIT_COMMITTED, KERNEL_WAIT_WOKEN);
         struct kernel_wait_token token = {waiter, 7};
@@ -794,6 +810,38 @@ static void ordinary_idle_wake(void)
     }
     puts("PASS busy wake source: single idle destination, affinity and duplicate notification");
 }
+
+#if BOAROS_MAX_CPUS >= 4
+static void interrupt_cpu_handoff(void)
+{
+    for (unsigned i=0;i<3;i++) {
+        reset_two_queues();
+        active=&cpus[2];
+        kernel_cpu_initialize(active,55,0);
+        active->logical_id=2;
+        active->state=KERNEL_CPU_ONLINE;
+        idles[2]=(struct kernel_task){.state=KERNEL_THREAD_STATE_IDLE,.wait.on_cpu=1};
+        active->current=&idles[2];
+        scheduler_cpu_initialize(active,&idles[2],1);
+        struct kernel_task *reader=&tasks[0];
+        *reader=(struct kernel_task){.accounted=1,.cpu=active,.cpu_mask=i==1?4:6,
+            .state=KERNEL_THREAD_STATE_BLOCKED};
+        reader->arch.user_mode=1;
+        reader->wait.interruptible=i==2?0:KERNEL_WAIT_BLOCK_IO;
+        assert(!kernel_sched_policy_set(&reader->scheduling,KERNEL_SCHED_OTHER,0,0));
+        kernel_wait_record_store(&reader->wait,11,KERNEL_WAIT_COMMITTED,KERNEL_WAIT_WOKEN);
+        struct kernel_wait_token token={reader,11};
+        active=&cpus[1];
+        local_run_required=1;
+        assert(!kernel_wait_notify(&token,KERNEL_WAIT_WOKEN));
+        assert_ready_owner(reader,&cpus[i==0?1:2]);
+        assert(!kernel_wait_notify(&token,KERNEL_WAIT_TIMEOUT));
+        assert(kernel_wait_record_reason(&reader->wait)==KERNEL_WAIT_WOKEN);
+        local_run_required=0;
+    }
+    puts("PASS idle interrupt CPU takes movable I/O waiters only");
+}
+#endif
 
 static void ordinary_local_wake(void)
 {
@@ -1604,6 +1652,7 @@ int main(int argc,char **argv)
 #if BOAROS_MAX_CPUS >= 4
         busy_rt_concurrent_claim();
         busy_rt_new_predecessor();
+        interrupt_cpu_handoff();
 #endif
         return 0;
     }

@@ -2033,11 +2033,79 @@ static void shared_irq_case(void)
     puts("PASS shared IRQ: sparse, late, duplicate and last completions");
 }
 
+static void independent_ring_case(void)
+{
+    struct physical_page_allocator allocator={0};
+    struct virtio_block_device disk={0}, other={0};
+    static unsigned char storage[VIRTIO_REQUEST_HEADER_OFFSET+REQUEST_STRIDE]
+        __attribute__((aligned(64)));
+    struct virtio_available_ring avail={0};
+    struct virtio_used_ring used={0};
+    memset(registers,0,sizeof(registers));
+    registers[0]=0x74726976; registers[1]=2; registers[2]=2;
+    registers[0x10/4]=1; registers[0x34/4]=32; registers[0x100/4]=16;
+    assert(initialize_model(&disk,registers,sizeof(registers),&allocator,dma_address,1000)
+        ==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK);
+    disk.extra_queues=&other;
+    disk.queue_count=2;
+    disk.separate_rings=other.separate_rings=true;
+    other.disk=&disk;
+    other.queue_index=1;
+    other.transport_version=2;
+    other.queue_memory=storage;
+    other.queue.size=other.queue_size=4;
+    other.queue.available=&avail;
+    other.queue.used=&used;
+    other.free_slots=1;
+    kernel_wait_queue_init(&request_at(&other,0)->done);
+    kernel_raw_lock_init(&other.metadata,KERNEL_RAW_RANK_OBJECT+1);
+    assert(block_metadata(&disk)!=block_metadata(&other));
+    assert(begin_call(&other,BLOCK_CALL_WRITE));
+    assert(disk.active_writers==1 && !admission_available(&disk,BLOCK_CALL_FLUSH));
+    end_call(&other,BLOCK_CALL_WRITE);
+    assert(admission_available(&disk,BLOCK_CALL_FLUSH));
+    assert(begin_call(&other,BLOCK_CALL_READ));
+    assert(!disk.active && other.active==1);
+    assert(virtio_block_destroy(&disk)==VIRTIO_BLOCK_DRIVER_STATUS_STATE);
+    assert(begin_call(&disk,BLOCK_CALL_READ));
+    struct block_request *a,*b;
+    {
+        BLOCK_SCOPE(primary,&disk);
+        a=try_reserve_request(&disk,KERNEL_BLOCK_PRIO_HIGH);
+        BLOCK_SCOPE(secondary,&other);
+        b=try_reserve_request(&other,KERNEL_BLOCK_PRIO_HIGH);
+        assert(a && b);
+        a->state=b->state=2;
+        disk.queue.inflight=other.queue.inflight=1;
+    }
+    {
+        BLOCK_SCOPE(secondary,&other);
+        fail_device(&other,KERNEL_BLOCK_STATUS_IO);
+        assert(kernel_raw_lock_owned(&other.metadata) && !kernel_raw_lock_owned(&disk.metadata));
+        assert(!disk.resetting && !device_live(&disk) && !registers[0x70/4]);
+        assert(!disk.queue.inflight && !other.queue.inflight);
+        assert(a->state==3 && b->state==3);
+        assert(finish_request(&other,b)==KERNEL_BLOCK_STATUS_IO);
+        release_request_locked(&other,b);
+        end_call_locked(&other,BLOCK_CALL_READ);
+    }
+    assert(wait_request(&disk,a)==KERNEL_BLOCK_STATUS_IO);
+    release_request(&disk,a);
+    end_call(&disk,BLOCK_CALL_READ);
+    assert(!disk.active && !other.active);
+    disk.extra_queues=NULL;
+    disk.queue_count=1;
+    disk.separate_rings=false;
+    assert(destroy_model(&disk)==RISCV_VIRTIO_MMIO_BLOCK_STATUS_OK && allocations==releases);
+    puts("PASS independent rings: read admission, write barrier, busy destroy and secondary reset");
+}
+
 int main(int argc, char **argv)
 {
     partition_sector_overlap();
     if (argc==1 || (argc==2 && !strcmp(argv[1],"shared-irq"))) {
         shared_irq_case();
+        independent_ring_case();
         if (argc==2) return 0;
     }
     if (argc==2 && !strcmp(argv[1],"cross-cpu")) {

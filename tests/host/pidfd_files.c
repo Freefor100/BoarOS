@@ -453,7 +453,7 @@ enum kernel_time_status kernel_time_deadline_from_realtime(uint64_t ns,uint64_t 
 
 void process_pid_reaper_disable_locked(struct kernel_task *task)
 { assert(!process_pid_active(task)->parent); }
-int kernel_wait_backend_lock_local(const struct kernel_wait_token *token,struct kernel_raw_guard *guard,int domain)
-{(void)token;(void)guard;(void)domain;__builtin_trap();}
+int kernel_wait_backend_lock_local(const struct kernel_wait_token *token,struct kernel_raw_guard *guard,int domain,struct kernel_raw_guard *waker)
+{(void)token;(void)guard;(void)domain;(void)waker;__builtin_trap();}
 void kernel_run_set_acquire(struct kernel_run_set *set){(void)set;__builtin_trap();}
 void kernel_run_set_release(struct kernel_run_set *set){(void)set;__builtin_trap();}
