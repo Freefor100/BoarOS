@@ -80,6 +80,36 @@ static void rx_free(struct pbuf *p)
     struct network_rx *r = (void *)p;
     virtio_net_release(r->device, r->buffer);
 }
+
+/* A burst across many receive windows can exhaust both the DMA loans and
+ * the shared pbuf pool before readers run. Bound temporary TCP storage
+ * independently of the UDP budget. Only the overflow path touches this count. */
+enum { TCP_RX_BURST_LIMIT = 2048 };
+static unsigned tcp_rx_burst_used;
+static void tcp_rx_burst_free(struct pbuf *p)
+{
+    boaros_lwip_object_release(p);
+    __atomic_sub_fetch(&tcp_rx_burst_used,1,__ATOMIC_RELAXED);
+}
+static struct pbuf *tcp_rx_burst_alloc(const unsigned char *data, unsigned length)
+{
+    if (length>PBUF_POOL_BUFSIZE ||
+        !((length>=54 && data[12]==8 && data[13]==0 && data[23]==6) ||
+          (length>=74 && data[12]==0x86 && data[13]==0xdd && data[20]==6)))
+        return NULL;
+    unsigned used=__atomic_load_n(&tcp_rx_burst_used,__ATOMIC_RELAXED);
+    do {
+        if (used>=TCP_RX_BURST_LIMIT) return NULL;
+    } while (!__atomic_compare_exchange_n(&tcp_rx_burst_used,&used,used+1,1,
+        __ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    struct pbuf_custom *buffer=boaros_lwip_object_allocate(sizeof(*buffer)+length);
+    if (!buffer) {
+        __atomic_sub_fetch(&tcp_rx_burst_used,1,__ATOMIC_RELAXED);
+        return NULL;
+    }
+    buffer->custom_free_function=tcp_rx_burst_free;
+    return pbuf_alloced_custom(PBUF_RAW,length,PBUF_REF,buffer,buffer+1,length);
+}
 int kernel_network_virtio_rx_owned(const struct pbuf *p)
 {
     /* This final reference releases only the driver's RX buffer. Neither
@@ -599,6 +629,7 @@ static void input_frame_owned(struct kernel_network *n, const struct virtio_net_
         p->boaros_udp_rx_borrowed=borrowed;
     } else {
         p = pbuf_alloc(PBUF_RAW, (u16_t)frame->size, PBUF_POOL);
+        if (!p) p=tcp_rx_burst_alloc(data,frame->size);
         if (!p) goto dropped;
         if (pbuf_take(p, frame->data, frame->size) != ERR_OK) __builtin_trap();
         n->device->statistics.copied_packets++; n->device->statistics.copied_bytes += frame->size;

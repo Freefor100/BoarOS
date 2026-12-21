@@ -1636,8 +1636,10 @@ enum kernel_open_file_status kernel_open_file_release_recycle(
                     struct kernel_io_context *io=kernel_io_context_current();
                     if (io->locks || io->user_pins || io->cache_writes || kernel_cpu_current()->raw_locks)
                         return KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED;
+                    /* Last close unlinks epoll watches under the epoll guard
+                     * and drains borrowed callbacks before releasing TCP. */
                     if (file->kind==KERNEL_OPEN_FILE_KIND_SOCKET && !file->async_io &&
-                        !kernel_open_file_has_epoll_watches(file) && kernel_socket_is_tcp(file->socket))
+                        kernel_socket_is_tcp(file->socket))
                         local=1;
                 }
 #endif

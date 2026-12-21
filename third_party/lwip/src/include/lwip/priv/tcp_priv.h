@@ -367,7 +367,7 @@ struct boaros_lwip_cork_queue {
 #ifdef BOAROS_LWIP_TCP_CONTEXT
 struct boaros_lwip_tcp_context {
   union tcp_listen_pcbs_t listening;
-  struct tcp_pcb *bound, *active, *timewait, *input;
+  struct tcp_pcb *bound, *active, *timewait, *timewait_oldest, *input;
   struct boaros_lwip_cork_queue corks;
   struct tcp_pcb **lists[NUM_TCP_PCB_LISTS];
   u32_t ticks, timer_deadline, initial_sequence, ooseq_seen;
@@ -391,6 +391,8 @@ boaros_lwip_tcp_context_current(void)
   }
   return &boaros_lwip_tcp_default_context;
 }
+void boaros_lwip_tcp_timewait_register(struct tcp_pcb *pcb);
+void boaros_lwip_tcp_timewait_restart(struct tcp_pcb *pcb);
 void boaros_lwip_tcp_context_init(struct boaros_lwip_tcp_context *ctx);
 /* Call after input completes and after accept has returned backlog credit.
  * The caller owns both contexts and publishes the new tuple owner. */

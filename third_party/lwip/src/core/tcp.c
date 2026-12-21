@@ -260,6 +260,40 @@ tcp_cork_remove(struct boaros_lwip_cork_queue *queue, struct tcp_pcb *pcb)
 }
 
 #ifdef BOAROS_LWIP_TCP_CONTEXT
+/* Keep the normal newest-first demultiplexing order. Each context's
+ * timer and pressure paths can walk from the other end, oldest first.
+ * All mutations run under that context's TCP ownership. */
+static void
+tcp_timewait_unlink(struct boaros_lwip_tcp_context *ctx, struct tcp_pcb *pcb)
+{
+  struct tcp_pcb *newer = pcb->boaros_tw_newer;
+  if (newer) newer->next = pcb->next;
+  else ctx->timewait = pcb->next;
+  if (pcb->next) pcb->next->boaros_tw_newer = newer;
+  else ctx->timewait_oldest = newer;
+  pcb->next = pcb->boaros_tw_newer = NULL;
+}
+
+void
+boaros_lwip_tcp_timewait_register(struct tcp_pcb *pcb)
+{
+  struct boaros_lwip_tcp_context *ctx = boaros_lwip_tcp_context_current();
+  pcb->tmr = ctx->ticks;
+  pcb->boaros_tw_newer = NULL;
+  if (ctx->timewait) ctx->timewait->boaros_tw_newer = pcb;
+  else ctx->timewait_oldest = pcb;
+  TCP_REG(&ctx->timewait, pcb);
+}
+
+void
+boaros_lwip_tcp_timewait_restart(struct tcp_pcb *pcb)
+{
+  struct boaros_lwip_tcp_context *ctx = boaros_lwip_tcp_context_current();
+  if (pcb->tmr == ctx->ticks) return;
+  tcp_timewait_unlink(ctx, pcb);
+  boaros_lwip_tcp_timewait_register(pcb);
+}
+
 void
 boaros_lwip_tcp_context_init(struct boaros_lwip_tcp_context *ctx)
 {
@@ -1989,6 +2023,18 @@ tcp_slowtmr_start:
   }
 
 
+#ifdef BOAROS_LWIP_TCP_CONTEXT
+  struct boaros_lwip_tcp_context *ctx = boaros_lwip_tcp_context_current();
+  while ((pcb = ctx->timewait_oldest) != NULL &&
+         (u32_t)(ctx->ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
+    tcp_pcb_purge(pcb);
+    tcp_timewait_unlink(ctx, pcb);
+#ifdef LWIP_HOOK_TCP_TIMEWAIT_FREE
+    LWIP_HOOK_TCP_TIMEWAIT_FREE(pcb);
+#endif
+    tcp_free(pcb);
+  }
+#else
   /* Steps through all of the TIME-WAIT PCBs. */
   prev = NULL;
   pcb = tcp_tw_pcbs;
@@ -2025,6 +2071,7 @@ tcp_slowtmr_start:
       pcb = pcb->next;
     }
   }
+#endif
 }
 
 /**
@@ -2352,6 +2399,12 @@ tcp_kill_state(enum tcp_state state)
 static int
 tcp_kill_timewait(void)
 {
+#if defined(BOAROS_LWIP_TCP_CONTEXT) && defined(BOAROS_LWIP_TCP_PCB_LIMIT)
+  struct tcp_pcb *inactive = boaros_lwip_tcp_context_current()->timewait_oldest;
+  while (inactive && (inactive == tcp_input_pcb || inactive->callback_arg || inactive->errf)) {
+    inactive = inactive->boaros_tw_newer;
+  }
+#else
   struct tcp_pcb *pcb, *inactive;
   u32_t inactivity;
 
@@ -2371,6 +2424,7 @@ tcp_kill_timewait(void)
       inactive = pcb;
     }
   }
+#endif
   if (inactive != NULL) {
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_kill_timewait: killing oldest TIME-WAIT PCB %p (%"S32_F")\n",
                             (void *)inactive, inactivity));
@@ -2820,7 +2874,14 @@ tcp_pcb_remove(struct tcp_pcb **pcblist, struct tcp_pcb *pcb)
 #endif
   if (pcblist == &tcp_active_pcbs)
     TCP_INPUT_CACHE_INVALIDATE(tcp_serial_input_cache, pcb);
-  TCP_RMV(pcblist, pcb);
+#ifdef BOAROS_LWIP_TCP_CONTEXT
+  if (pcb->state == TIME_WAIT) {
+    tcp_timewait_unlink(boaros_lwip_tcp_context_current(), pcb);
+  } else
+#endif
+  {
+    TCP_RMV(pcblist, pcb);
+  }
 
   tcp_pcb_purge(pcb);
 

@@ -683,6 +683,13 @@ static void inet_register(struct kernel_socket *socket)
     if (inet_sockets) inet_sockets->inet_previous=&socket->inet_next;
     inet_sockets=socket;
 }
+static void inet_unregister(struct kernel_socket *socket)
+{
+    if (!socket->inet_previous || *socket->inet_previous!=socket) __builtin_trap();
+    *socket->inet_previous=socket->inet_next;
+    if (socket->inet_next) socket->inet_next->inet_previous=socket->inet_previous;
+    socket->inet_next=NULL;socket->inet_previous=NULL;
+}
 static uint8_t socket_initialized;
 static uint8_t socket_timer_running;
 static uint8_t socket_device_failed;
@@ -793,6 +800,10 @@ static struct netif *fast_loopback;
 enum { LOOPBACK_AVAILABLE=1, LOOPBACK_LEGACY=2, LOOPBACK_GENERATION=4 };
 static uint64_t fast_loopback_state;
 static struct tcp_pcb *tcp_routes[TCP_ROUTE_BUCKETS];
+/* The four-tuple hash cannot answer an ephemeral-port probe. Index the same
+ * owners by local port through TIME_WAIT, until the route is retired. */
+#define TCP_PORT_BUCKETS 512U
+static struct tcp_pcb *tcp_ports[TCP_PORT_BUCKETS];
 static unsigned tcp_owner_active[BOAROS_MAX_CPUS];
 static struct kernel_raw_lock tcp_route_lock = {
     .rank=KERNEL_RAW_RANK_OBJECT, .initialized=KERNEL_RAW_INITIALIZED
@@ -2937,6 +2948,11 @@ static void tcp_pcb_forget(struct tcp_pcb *pcb)
     }
     *link=pcb->boaros_route_next;
     pcb->boaros_route_next=0;
+    *pcb->boaros_port_previous=pcb->boaros_port_next;
+    if (pcb->boaros_port_next)
+        pcb->boaros_port_next->boaros_port_previous=pcb->boaros_port_previous;
+    pcb->boaros_port_previous=NULL;
+    pcb->boaros_port_next=NULL;
     if (tcp_get_state(pcb) == TIME_WAIT)
         __atomic_sub_fetch(&owner->timewait_count, 1, __ATOMIC_RELAXED);
     else tcp_owner_active[pcb->boaros_owner]--;
@@ -2965,17 +2981,26 @@ static int tcp_reclaim_remote_timewait(void)
     if (!count || current_tcp_owner() || protocol_current_owner() != kernel_io_context_current())
         return 0;
     int reclaimed = 0;
+    unsigned busy = 0;
     struct kernel_lock_guard *ip = NULL;
-    for (unsigned cpu = 1; cpu <= count && !reclaimed; ++cpu) {
-        struct socket_tcp_owner *owner = tcp_owner_at(cpu);
-        if (!__atomic_load_n(&owner->timewait_count, __ATOMIC_RELAXED)) continue;
-        /* The default TCP mutex still owns the listener and the input packet.
-         * Drop IP before acquiring a shard, in the same order as promotion. */
-        if (!ip && !(ip = boaros_lwip_ip_drop_current())) return 0;
-        struct kernel_socket_protocol_scope scope;
-        if (!tcp_owner_lock(&scope, owner, 1)) continue;
-        if (!tcp_owner_stopping(owner)) reclaimed = boaros_lwip_tcp_reclaim_timewait();
-        kernel_socket_protocol_leave(&scope);
+    /* Prefer an available shard. If all eligible ones are busy, wait in
+     * promotion lock order before refusing a new SYN. The default mutex
+     * keeps the listener and the incoming packet live while IP is dropped. */
+    for (unsigned pass=0; pass<2 && !reclaimed; pass++) {
+        if (pass && !busy) break;
+        for (unsigned cpu=1; cpu<=count && !reclaimed; cpu++) {
+            if (pass && !(busy & (1U<<cpu))) continue;
+            struct socket_tcp_owner *owner=tcp_owner_at(cpu);
+            if (!__atomic_load_n(&owner->timewait_count,__ATOMIC_RELAXED)) continue;
+            if (!ip && !(ip=boaros_lwip_ip_drop_current())) return 0;
+            struct kernel_socket_protocol_scope scope;
+            if (!tcp_owner_lock(&scope,owner,!pass)) {
+                busy |= 1U<<cpu;
+                continue;
+            }
+            if (!tcp_owner_stopping(owner)) reclaimed=boaros_lwip_tcp_reclaim_timewait();
+            kernel_socket_protocol_leave(&scope);
+        }
     }
     if (ip) boaros_lwip_ip_lock(ip);
     return reclaimed;
@@ -3028,23 +3053,23 @@ static int tcp_route_conflict(const struct tcp_pcb *pcb,const ip_addr_t *local,
                              uint16_t port,const ip_addr_t *remote,uint16_t remote_port)
 {
     if (!__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE)) return 0;
+    unsigned bucket=remote ? tcp_flow_hash(local,port,remote,remote_port)%TCP_ROUTE_BUCKETS :
+        port%TCP_PORT_BUCKETS;
     KERNEL_RAW_SCOPE(guard,&tcp_route_lock);
-    unsigned first=remote?tcp_flow_hash(local,port,remote,remote_port)%TCP_ROUTE_BUCKETS:0;
-    unsigned end=remote?first+1:TCP_ROUTE_BUCKETS;
-    for (unsigned i=first;i<end;i++)
-        for (const struct tcp_pcb *p=tcp_routes[i];p;p=p->boaros_route_next) {
-            if (p==pcb || p->boaros_netns!=pcb->boaros_netns || p->local_port!=port ||
-                (pcb->netif_idx && p->netif_idx && pcb->netif_idx!=p->netif_idx)) continue;
-            if (!local) return 1;
-            if (remote) {
-                if (p->remote_port==remote_port && ip_addr_cmp(&p->local_ip,local) &&
-                    ip_addr_cmp(&p->remote_ip,remote)) return 1;
-            } else if (address_overlap(local,&p->local_ip) &&
-                       !(ip_get_option(pcb,SOF_REUSEADDR) &&
-                         (ip_get_option(p,SOF_REUSEADDR) || tcp_get_state(p)==TIME_WAIT)) &&
-                       !boaros_reuseport_tcp_bind((const struct ip_pcb *)pcb,
-                           (const struct ip_pcb *)p, tcp_get_state(p)==TIME_WAIT)) return 1;
-        }
+    for (const struct tcp_pcb *p=remote ? tcp_routes[bucket] : tcp_ports[bucket];
+         p; p=remote ? p->boaros_route_next : p->boaros_port_next) {
+        if (p==pcb || p->boaros_netns!=pcb->boaros_netns || p->local_port!=port ||
+            (pcb->netif_idx && p->netif_idx && pcb->netif_idx!=p->netif_idx)) continue;
+        if (!local) return 1;
+        if (remote) {
+            if (p->remote_port==remote_port && ip_addr_cmp(&p->local_ip,local) &&
+                ip_addr_cmp(&p->remote_ip,remote)) return 1;
+        } else if (address_overlap(local,&p->local_ip) &&
+                   !(ip_get_option(pcb,SOF_REUSEADDR) &&
+                     (ip_get_option(p,SOF_REUSEADDR) || tcp_get_state(p)==TIME_WAIT)) &&
+                   !boaros_reuseport_tcp_bind((const struct ip_pcb *)pcb,
+                       (const struct ip_pcb *)p, tcp_get_state(p)==TIME_WAIT)) return 1;
+    }
     return 0;
 }
 
@@ -3091,6 +3116,11 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
           tcp_link_loopback_peer(pcb,bucket);
           pcb->boaros_route_next=tcp_routes[bucket];
           tcp_routes[bucket]=pcb;
+          struct tcp_pcb **head=&tcp_ports[pcb->local_port%TCP_PORT_BUCKETS];
+          pcb->boaros_port_previous=head;
+          pcb->boaros_port_next=*head;
+          if (*head) (*head)->boaros_port_previous=&pcb->boaros_port_next;
+          *head=pcb;
           tcp_owner_active[cpu]++; }
         SOCKET_STATE(state);
         int queued=socket->work_links[ready_work.slot].queued;
@@ -4700,10 +4730,20 @@ void kernel_socket_destroy(struct kernel_socket *socket)
     if (socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK || socket->domain==KERNEL_SOCKET_DOMAIN_PACKET) {
         record_endpoint_destroy(socket);return;
     }
+    bool detached=false;
 #if BOAROS_USER_SMP
     struct kernel_socket_protocol_scope remote;
     unsigned cpu=tcp_socket_cpu(socket);
     if (cpu && tcp_control_local(&old_status,0)) {
+        /* After promotion only the registry needs the default mutex. The
+         * closing file still owns the socket; the shard keeps the tuple
+         * published through FIN and TIME_WAIT. Never wait for that shard
+         * with unrelated connects and accepts blocked on the registry. */
+        if (!socket->ipv4_members && !socket->ipv6_members) {
+            inet_unregister(socket);
+            detached=true;
+            kernel_socket_protocol_leave(&old_status);
+        }
         (void)tcp_owner_lock(&remote,tcp_owner_at(cpu),0);
     } else {
         kernel_socket_protocol_enter(&old_status);
@@ -4744,10 +4784,7 @@ void kernel_socket_destroy(struct kernel_socket *socket)
     }
     socket_ipv6_members_release(socket);
     retire_received(socket);
-    if (!socket->inet_previous || *socket->inet_previous!=socket) __builtin_trap();
-    *socket->inet_previous=socket->inet_next;
-    if (socket->inet_next) socket->inet_next->inet_previous=socket->inet_previous;
-    socket->inet_next=NULL;socket->inet_previous=NULL;
+    if (!detached) inet_unregister(socket);
     while (socket->packets_head != 0) {
         struct socket_packet *packet = socket->packets_head;
         socket->packets_head = packet->next;
@@ -4810,7 +4847,7 @@ void kernel_socket_destroy(struct kernel_socket *socket)
 #if BOAROS_USER_SMP
     if (cpu) kernel_socket_protocol_leave(&remote);
 #endif
-    kernel_socket_protocol_leave(&old_status);
+    if (!detached) kernel_socket_protocol_leave(&old_status);
     socket_storage_free(socket);
     receive_capacity();
 }

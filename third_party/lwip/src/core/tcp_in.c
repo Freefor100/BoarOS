@@ -1410,7 +1410,11 @@ tcp_timewait_input(struct tcp_input_state *rx, struct tcp_pcb *pcb)
   } else if (rx->flags & TCP_FIN) {
     /* - eighth, check the FIN bit: Remain in the TIME-WAIT state.
          Restart the 2 MSL time-wait timeout.*/
+#ifdef BOAROS_LWIP_TCP_CONTEXT
+    boaros_lwip_tcp_timewait_restart(pcb);
+#else
     pcb->tmr = tcp_ticks;
+#endif
   }
 
   if ((rx->tcplen > 0)) {
@@ -1431,7 +1435,11 @@ tcp_enter_timewait(struct tcp_pcb *pcb)
 #if BOAROS_USER_SMP
   boaros_lwip_tcp_pcb_timewait(pcb);
 #endif
+#ifdef BOAROS_LWIP_TCP_CONTEXT
+  boaros_lwip_tcp_timewait_register(pcb);
+#else
   TCP_REG(&tcp_tw_pcbs, pcb);
+#endif
 }
 
 /**
