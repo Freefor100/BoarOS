@@ -69,8 +69,11 @@ static unsigned limit_calls;
 int kernel_task_prlimit(struct kernel_task *target,uint32_t resource,
     const struct kernel_rlimit64 *replacement,struct kernel_rlimit64 *before,int can_raise)
 {
-    (void)replacement;(void)can_raise;assert(resource==7);
-    limit_calls++;*before=(struct kernel_rlimit64){target->tid,target->tid};return 0;
+    (void)can_raise;assert(resource==7);
+    limit_calls++;
+    if(before)*before=(struct kernel_rlimit64){target->tid,target->tid};
+    else assert(replacement && replacement->current==8 && replacement->maximum==16);
+    return 0;
 }
 
 static long call(unsigned nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e)
@@ -142,6 +145,9 @@ static void limit_view(void)
     /* new-limit copy precedes PID lookup; old-limit copy follows the change. */
     assert(call(261,10,7,UINTPTR_MAX,0,0)==-KERNEL_EFAULT && limit_calls==2);
     assert(call(261,1,7,0,UINTPTR_MAX,0)==-KERNEL_EFAULT && limit_calls==3);
+    struct kernel_rlimit64 change={8,16};
+    assert(!call(261,1,7,(uintptr_t)&change,0,0) && limit_calls==4);
+    assert(call(261,1,7,(uintptr_t)&change,UINTPTR_MAX,0)==-KERNEL_EFAULT && limit_calls==5);
     assert(!tasks[0].storage_borrows && !tasks[1].storage_borrows);
     nested_view=0;
 }

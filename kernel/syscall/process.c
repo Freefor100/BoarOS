@@ -186,8 +186,10 @@ static enum kernel_syscall_status resource_limit_change(
     const struct kernel_rlimit64 *replacement, struct kernel_rlimit64 *before,
     int64_t *result)
 {
+    /* The task domain serializes the update. CPU-limit changes notify the
+     * timer owner after releasing it, including updates from other CPUs. */
     *result = kernel_task_prlimit(target, resource, replacement, before,
-        kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_SYS_RESOURCE));
+        replacement && kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_SYS_RESOURCE));
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
@@ -217,7 +219,6 @@ enum kernel_syscall_status syscall_handle_legacy_rlimit(
     struct kernel_rlimit64 before, replacement;
     uint32_t resource = (uint32_t)request->arguments[0];
     int setting = request->number == 164U;
-    KERNEL_SERVICE_SCOPE_IF(service, setting);
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
@@ -227,7 +228,7 @@ enum kernel_syscall_status syscall_handle_legacy_rlimit(
         if (status || decoded->value) return status;
     }
     status = resource_limit_change(caller, resource, setting ? &replacement : NULL,
-                                    &before, &decoded->value);
+                                    setting ? NULL : &before, &decoded->value);
     if (status || decoded->value || setting) return status;
     return resource_limit_copy(mm, request->arguments[1], &before, 1, &decoded->value);
 }
@@ -245,7 +246,6 @@ enum kernel_syscall_status syscall_handle_prlimit64(
     uint32_t resource = (uint32_t)request->arguments[1];
     uint64_t new_address = request->arguments[2];
     uint64_t old_address = request->arguments[3];
-    KERNEL_SERVICE_SCOPE_IF(service, new_address != 0);
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
@@ -264,7 +264,7 @@ enum kernel_syscall_status syscall_handle_prlimit64(
         return KERNEL_SYSCALL_STATUS_OK;
     }
     enum kernel_syscall_status limit_status = resource_limit_change(target, resource,
-        new_address ? &replacement : NULL, &before, &decoded->value);
+        new_address ? &replacement : NULL, old_address ? &before : NULL, &decoded->value);
     if (limit_status || decoded->value) return limit_status;
     if (old_address != 0U)
         return resource_limit_copy(mm, old_address, &before, 1, &decoded->value);
