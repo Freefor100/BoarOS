@@ -92,8 +92,11 @@ static uint32_t map_msi(void *context, uint16_t bdf, unsigned event, int target,
     void (*handler)(void *), void *owner, uint64_t *address, uint32_t *data)
 {
     (void)context;
-    unsigned cpu = target == PCI_MSIX_CPU_AUTO ? 0 : (unsigned)target;
-    if (!initialized || cpu >= kernel_cpu_get_boot_count() || cpu >= MSI_TARGETS) return 0;
+    unsigned requested = target == PCI_MSIX_CPU_AUTO ? 0 : (unsigned)target;
+    if (!initialized || requested >= kernel_cpu_get_boot_count()) return 0;
+    /* The low nibble selects a core in the current EXTIOI mode. Keep a
+     * separate vector per queue even when several vectors share a core. */
+    unsigned cpu = requested % MSI_TARGETS;
 #if BOAROS_MAX_CPUS > 1
     struct kernel_cpu *receiver = la_smp_cpu(cpu);
     if (!receiver) return 0;

@@ -1084,7 +1084,7 @@ test-offline-project-tmpfs-riscv: $(OFFLINE_PROJECT_RV) $(KERNEL_RV) prepare-off
 
 NVME_QUEUE_FLAGS := -static -O2 -Wall -Wextra -Werror -DBOAR_NVME_URING_TEST=1 -DBOAR_NVME_QUEUE_TEST=1
 NVME_RV_BUILD := build/riscv-user-smp4
-NVME_LA_BUILD := build/loongarch-smp4
+NVME_LA_BUILD := build/loongarch-smp8
 NVME_RV_USER_CC ?= riscv64-linux-gnu-gcc
 
 $(NVME_RV_BUILD)/nvme-queue-probe: tests/userland/nvme.c tests/build.mk
@@ -1106,13 +1106,15 @@ test-nvme-msix-riscv: $(NVME_RV_BUILD)/nvme-queue-probe
 	    --cpus 4 --msix --multi-queue --queue-test --uring --program $<
 
 test-nvme-msix-loongarch: $(NVME_LA_BUILD)/nvme-queue-probe
-	$(MAKE) LA_SMP=1 LA_SMP_CPUS=4 LA_BUILD=$(NVME_LA_BUILD) kernel-la
+	$(MAKE) LA_SMP=1 LA_SMP_CPUS=8 LA_BUILD=$(NVME_LA_BUILD) kernel-la
 	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
 	    --cpus 2 --msix --multi-queue --queue-test --uring --program $<
 	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
 	    --cpus 4 --msix --queue-test --uring --program $<
 	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
 	    --cpus 4 --msix --multi-queue --queue-test --uring --program $<
+	python3 -B tests/userland/nvme.py --arch loongarch --qemu "$(QEMU_LOONGARCH64)" --kernel $(NVME_LA_BUILD)/kernel-la \
+	    --cpus 8 --msix --multi-queue --queue-test --uring --program $<
 
 .PHONY: test-uart-host
 test-uart-host:
