@@ -896,6 +896,27 @@ int main(void)
     CHECK(!kernel_mm_mprotect(&mm,BASE,P,RW));
     CHECK(limit_reads==reads_before+1);
     assert(!kernel_mm_munmap(&mm,BASE,P));
+    /* Both ends fall inside existing areas. Only the single hole grows AS. */
+    {
+        struct kernel_vma kept;
+        struct kernel_mm_mapping original, after;
+        CHECK(!map(BASE,3*P,KERNEL_MM_READ,0));
+        CHECK(!map(BASE+4*P,2*P,0,0));
+        CHECK(!kernel_mm_resolve_user_fault(&mm,BASE+P,KERNEL_MM_READ));
+        CHECK(!kernel_mm_lookup(&mm,BASE+P,&original));
+        limits.address_space=5*P;
+        CHECK(map(BASE+P,4*P,RW,0)==KERNEL_MM_STATUS_NO_MEMORY);
+        CHECK(!kernel_mm_lookup(&mm,BASE+P,&after) && after.physical_address==original.physical_address);
+        CHECK(kernel_mm_vma_lookup(&mm,BASE+3*P,&kept)==KERNEL_MM_STATUS_NOT_MAPPED);
+        limits.address_space=6*P;
+        CHECK(!map(BASE+P,4*P,RW,0));
+        CHECK(kernel_mm_lookup(&mm,BASE+P,&after)==KERNEL_MM_STATUS_NOT_MAPPED);
+        CHECK(!kernel_mm_vma_lookup(&mm,BASE,&kept) && kept.permissions==KERNEL_MM_READ);
+        CHECK(!kernel_mm_vma_lookup(&mm,BASE+3*P,&kept) && kept.permissions==RW);
+        CHECK(!kernel_mm_vma_lookup(&mm,BASE+5*P,&kept) && !kept.permissions);
+        CHECK(!kernel_mm_munmap(&mm,BASE,6*P));
+        limits.address_space=UINT64_MAX;
+    }
     assert(!map(BASE,P,KERNEL_MM_READ,KERNEL_MM_MAP_SHARED));
     reads_before=limit_reads;
     CHECK(!kernel_mm_mprotect(&mm,BASE,P,RW));
