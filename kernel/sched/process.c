@@ -613,6 +613,11 @@ enum kernel_scheduler_status process_group_exec_current(void)
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         rejected = leader->group_exiting || leader->group_execing || task->terminate_requested;
+        /* The sole live member has no peer to terminate or identity to adopt. */
+        if (!rejected && task == leader && leader->group_members == 1) {
+            task->exit_signal = 17U;
+            return KERNEL_SCHEDULER_STATUS_OK;
+        }
         if (!rejected) leader->group_execing = 1;
     }
     if (rejected) kernel_user_thread_exit(KERNEL_THREAD_EXIT_SYSCALL, 0, 0);
@@ -1176,9 +1181,6 @@ enum kernel_scheduler_status arch_process_clone_current(
         if (error) return finish_clone_failure(child,error,linux_result,KERNEL_SCHEDULER_STATUS_OK);
     }
 
-    /* Controlling TTY inheritance shares the lifecycle executor with setsid
-     * and hangup. Thread stack setup has its own short protection. */
-    KERNEL_SERVICE_SCOPE_IF(service, !thread_clone || vfork);
     status = map_task_stack(child);
     if (status != KERNEL_SCHEDULER_STATUS_OK)
         return finish_clone_failure(child, -KERNEL_ENOMEM, linux_result,
@@ -1215,8 +1217,14 @@ enum kernel_scheduler_status arch_process_clone_current(
 
     if (!(flags & LINUX_CLONE_VM)) child->rseq = parent->rseq;
     if (flags & LINUX_CLONE_CHILD_SETTID) child->set_tid_address = child_tid;
-    if (!thread_clone && kernel_task_controlling_tty(parent) &&
-        kernel_task_tty_set(child, kernel_task_controlling_tty(parent))) __builtin_trap();
+    /* A missing terminal completes the inheritance snapshot. Otherwise take
+     * the reference on the session owner, after any intervening hangup. */
+    int inherit_tty = !thread_clone && kernel_task_controlling_tty(parent);
+    KERNEL_SERVICE_SCOPE_IF(service, inherit_tty);
+    if (inherit_tty) {
+        struct kernel_tty *tty = kernel_task_controlling_tty(parent);
+        if (tty && kernel_task_tty_set(child, tty)) __builtin_trap();
+    }
     kernel_mm_add_user(&child->mm);
 #if BOAROS_COST_DIAGNOSTICS
     kernel_cost_inherit(&child->cost, &parent->cost);
@@ -1820,7 +1828,7 @@ static int finish_traced_wait(struct kernel_task *parent,struct kernel_task *chi
 enum kernel_scheduler_status kernel_scheduler_wait4_current(int64_t pid,
     uint64_t status_address, uint32_t options, uint64_t rusage_address, int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    KERNEL_SERVICE_SCOPE_IF(service, 0);
     if (scheduler.initialized != KERNEL_SCHEDULER_INITIALIZED) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
     if (!linux_result || arch_interrupt_is_enabled()) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
     if (options & ~LINUX_WAIT4_SUPPORTED_OPTIONS) { *linux_result = -KERNEL_EINVAL; return KERNEL_SCHEDULER_STATUS_OK; }
@@ -1839,6 +1847,9 @@ enum kernel_scheduler_status kernel_scheduler_wait4_current(int64_t pid,
         options | LINUX_WEXITED | UINT32_C(0x10000000), &child, &event, linux_result);
     claim = child;
     if (status != KERNEL_SCHEDULER_STATUS_OK || !child) return status;
+    /* A wait claim and storage reference protect ordinary reports. A traced
+     * exit can still publish a second report to the real parent. */
+    if (event==TRACE_WAIT_FINAL || event==TRACE_WAIT_STOP) kernel_service_scope_begin(&service);
     if (event==TRACE_WAIT_FINAL && finish_traced_wait(parent,child)) event=1;
     if (event == 1) return reap_waited_child(parent, &claim, status_address, rusage_address, linux_result);
     uint32_t reported;
@@ -1860,7 +1871,7 @@ enum kernel_scheduler_status kernel_scheduler_waitid_current(int32_t which,
     int64_t upid, uint64_t infop_address, uint32_t options,
     uint64_t rusage_address, int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    KERNEL_SERVICE_SCOPE_IF(service, 0);
     if (scheduler.initialized != KERNEL_SCHEDULER_INITIALIZED) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
     if (!linux_result || arch_interrupt_is_enabled()) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
     struct kernel_task *parent = kernel_cpu_current()->current;
@@ -1910,6 +1921,7 @@ enum kernel_scheduler_status kernel_scheduler_waitid_current(int32_t which,
     struct kernel_task_usage usage = {0};
     struct kernel_linux_rusage rusage;
     if (child) {
+        if (event==TRACE_WAIT_FINAL || event==TRACE_WAIT_STOP) kernel_service_scope_begin(&service);
         if (event == 1) {
             if (rusage_address || !(options & LINUX_WNOWAIT))
                 scheduler_group_usage_snapshot(child, 1, &usage);
