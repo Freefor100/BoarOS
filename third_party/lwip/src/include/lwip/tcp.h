@@ -260,6 +260,10 @@ struct tcp_pcb_listen {
 #if TCP_LISTEN_BACKLOG
   u8_t backlog;
   u8_t accepts_pending;
+#if BOAROS_USER_SMP
+  /* Established children handed off to other TCP contexts, still in accept FIFO. */
+  u32_t boaros_handed_off;
+#endif
 #endif /* TCP_LISTEN_BACKLOG */
 };
 
@@ -343,7 +347,7 @@ struct tcp_pcb {
   u16_t mss;   /* maximum segment size */
 
   /* RTT (round trip time) estimation variables */
-  u32_t rttest; /* RTT estimate in 500ms ticks */
+  u32_t rttest; /* SYN: sys_now()+1 across owners; data: slow timer ticks. */
   u32_t rtseq;  /* sequence number being timed */
   s16_t sa, sv; /* @see "Congestion Avoidance and Control" by Van Jacobson and Karels */
 

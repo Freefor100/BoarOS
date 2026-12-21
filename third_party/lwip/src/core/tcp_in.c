@@ -53,6 +53,7 @@
 #include "lwip/memp.h"
 #include "lwip/inet_chksum.h"
 #include "lwip/stats.h"
+#include "lwip/sys.h"
 #include "lwip/ip6.h"
 #include "lwip/ip6_addr.h"
 #if LWIP_ND6_TCP_REACHABILITY_HINTS
@@ -1331,7 +1332,11 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
   } else if (rx->flags & TCP_SYN) {
     LWIP_DEBUGF(TCP_DEBUG, ("TCP connection request %"U16_F" -> %"U16_F".\n", rx->tcphdr->src, rx->tcphdr->dest));
 #if TCP_LISTEN_BACKLOG
-    if (pcb->accepts_pending >= pcb->backlog) {
+    u32_t pending = pcb->accepts_pending;
+#if BOAROS_USER_SMP
+    pending += __atomic_load_n(&pcb->boaros_handed_off, __ATOMIC_RELAXED);
+#endif
+    if (pending >= pcb->backlog) {
       LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: listen backlog exceeded for port %"U16_F"\n", rx->tcphdr->dest));
       return;
     }
@@ -1502,6 +1507,23 @@ tcp_enter_timewait(struct tcp_pcb *pcb)
 #endif
 }
 
+/* Seed SRTT and four times the deviation from the first unambiguous
+ * handshake sample. The initial three-second timeout is still used when
+ * a retransmission makes the ACK ambiguous. */
+static void
+tcp_handshake_rtt(struct tcp_pcb *pcb)
+{
+  u32_t start = pcb->rttest;
+  pcb->rttest = 0;
+  if (!start || pcb->nrtx) return;
+  u32_t ms = sys_now() - (start - 1U);
+  if (ms > 4095U * TCP_SLOW_INTERVAL) return;
+  pcb->sa = (s16_t)((ms * 8U + TCP_SLOW_INTERVAL / 2U) / TCP_SLOW_INTERVAL);
+  u32_t deviation = (ms * 2U + TCP_SLOW_INTERVAL - 1U) / TCP_SLOW_INTERVAL;
+  pcb->sv = (s16_t)LWIP_MAX(deviation, 1000U / TCP_SLOW_INTERVAL);
+  pcb->rto = (s16_t)((pcb->sa >> 3) + pcb->sv);
+}
+
 /**
  * Implements the TCP state machine. Called by tcp_input. In some
  * states tcp_receive() is called to receive data. The tcp_seg
@@ -1588,6 +1610,7 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
       /* received SYN ACK with expected sequence number? */
       if ((rx->flags & TCP_ACK) && (rx->flags & TCP_SYN)
           && (rx->ackno == pcb->lastack + 1)) {
+        tcp_handshake_rtt(pcb);
         pcb->rcv_nxt = rx->seqno + 1;
         pcb->rcv_ann_right_edge = pcb->rcv_nxt;
         pcb->lastack = rx->ackno;
@@ -1603,8 +1626,12 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
         tcp_set_state(pcb, ESTABLISHED);
 
 #if TCP_CALCULATE_EFF_SEND_MSS
+#if BOAROS_USER_SMP
+        pcb->mss = boaros_lwip_tcp_handshake_mss(pcb);
+#else
         pcb->mss = tcp_eff_send_mss_netif(pcb->mss,
             boaros_netns_ip_route(pcb->boaros_netns, &pcb->local_ip, &pcb->remote_ip), &pcb->remote_ip);
+#endif
 #endif /* TCP_CALCULATE_EFF_SEND_MSS */
 
         pcb->cwnd = LWIP_TCP_CALC_INITIAL_CWND(pcb->mss);
@@ -1668,6 +1695,7 @@ tcp_process(struct tcp_input_state *rx, struct tcp_pcb *pcb)
       } else if (rx->flags & TCP_ACK) {
         /* expected ACK number? */
         if (TCP_SEQ_BETWEEN(rx->ackno, pcb->lastack + 1, pcb->snd_nxt)) {
+          tcp_handshake_rtt(pcb);
           tcp_set_state(pcb, ESTABLISHED);
           LWIP_DEBUGF(TCP_DEBUG, ("TCP connection established %"U16_F" -> %"U16_F".\n", rx->inseg.tcphdr->src, rx->inseg.tcphdr->dest));
 #if LWIP_CALLBACK_API || TCP_LISTEN_BACKLOG

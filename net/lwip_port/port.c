@@ -511,9 +511,9 @@ void boaros_lwip_tcp_pcb_forget(struct tcp_pcb *pcb)
 { if(protocol_hooks.pcb_forget)protocol_hooks.pcb_forget(pcb); }
 void boaros_lwip_tcp_pcb_timewait(struct tcp_pcb *pcb)
 { if(protocol_hooks.pcb_timewait)protocol_hooks.pcb_timewait(pcb); }
-int boaros_lwip_tcp_reclaim_remote_timewait(void)
+struct tcp_pcb *boaros_lwip_tcp_take_remote_timewait(void)
 {
-    return protocol_hooks.reclaim_remote_timewait && protocol_hooks.reclaim_remote_timewait();
+    return protocol_hooks.take_remote_timewait ? protocol_hooks.take_remote_timewait() : NULL;
 }
 int boaros_lwip_tcp_conflict(const struct tcp_pcb *pcb, const struct ip_addr *local, uint16_t local_port,
     const struct ip_addr *remote, uint16_t remote_port)
