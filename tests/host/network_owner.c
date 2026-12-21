@@ -2547,8 +2547,9 @@ static void tcp_lookup_test_drain(struct socket_tcp_owner *owner)
     tcp_owner_receive(owner,&input);
 }
 
-static void tcp_shard_wire(void)
+static void tcp_shard_wire(int hold_dma)
 {
+    if (!hold_dma) clock_ns=((uint64_t)UINT32_MAX-200)*1000000;
     kernel_socket_network_initialize();
     struct socket_tcp_owner *owner = tcp_lookup_test_start();
     struct virtio_net_device device = {.mac = {2, 0, 0, 0, 0, 2}};
@@ -2581,7 +2582,27 @@ static void tcp_shard_wire(void)
     CHECK(acquired==controls && tcp_socket_cpu(client)==owner->index && pcb->state==SYN_SENT);
     CHECK(pcb->local_port==49153 && pcb->boaros_counted_port==49153);
     CHECK(owner->context.active==pcb && parallel_dma_count==1);
-    kernel_socket_pbuf_free(parallel_dma[0]);
+    /* A slow tick immediately after the SYN must not shorten its deadline.
+     * Withhold the reply and the device completion independently. */
+    CHECK(tcp_owner_lock(&scope,owner,0));
+    CHECK(pcb->rto*TCP_SLOW_INTERVAL==1000 && pcb->rttest);
+    if (!hold_dma) kernel_socket_pbuf_free(parallel_dma[0]);
+    tcp_slowtmr();
+    clock_ns+=500000000;
+    tcp_slowtmr();
+    CHECK(!pcb->nrtx && parallel_dma_count==1);
+    clock_ns+=500000000;
+    tcp_slowtmr();
+    if (hold_dma) {
+        CHECK(!pcb->nrtx && parallel_dma_count==1);
+        kernel_socket_pbuf_free(parallel_dma[0]);
+        clock_ns+=500000000;
+        tcp_slowtmr();
+    }
+    CHECK(pcb->nrtx==1 && parallel_dma_count==2 && !pcb->rttest);
+    CHECK(pcb->rto*TCP_SLOW_INTERVAL==LWIP_TCP_RTO_TIME);
+    kernel_socket_pbuf_free(parallel_dma[1]);
+    kernel_socket_protocol_leave(&scope);
     parallel_dma_count=parallel_tx_probe=dma_eligible=0;
     kernel_socket_destroy(other);
     other=NULL;
@@ -8757,7 +8778,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "tcp-single-cpu-service")) tcp_single_cpu_service();
     else if (!strcmp(argv[1], "tcp-shard-receive-before-wait")) tcp_shard_receive_before_wait();
     else if (!strcmp(argv[1], "tcp-shard-local-send")) tcp_shard_local_send();
-    else if (!strcmp(argv[1], "tcp-shard-wire")) tcp_shard_wire();
+    else if (!strcmp(argv[1], "tcp-shard-wire")) tcp_shard_wire(1);
+    else if (!strcmp(argv[1], "tcp-syn-clock-wrap")) tcp_shard_wire(0);
     else if (!strcmp(argv[1], "tcp-shard-caller")) tcp_shard_caller();
     else if (!strcmp(argv[1], "tcp-timewait-order")) tcp_timewait_order();
     else if (!strcmp(argv[1], "tcp-timewait-reopen")) tcp_timewait_reopen();

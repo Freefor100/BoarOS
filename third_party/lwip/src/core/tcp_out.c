@@ -2203,6 +2203,12 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
     /* The slow timer can still be at tick zero, and a SYN may move
      * between clock domains before its ACK arrives. */
     pcb->rttest = pcb->nrtx ? 0 : sys_now() + 1U;
+    if (pcb->state == SYN_SENT) {
+      /* RFC 6298 section 2.1: use one second for the first active open.
+       * A repeated SYN no longer has an unambiguous timing sample. */
+      pcb->rto = pcb->rttest ? (1000U + TCP_SLOW_INTERVAL - 1U) / TCP_SLOW_INTERVAL :
+                               LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL;
+    }
   } else if (pcb->rttest == 0) {
     pcb->rttest = tcp_ticks;
     pcb->rtseq = lwip_ntohl(seg->tcphdr->seqno);

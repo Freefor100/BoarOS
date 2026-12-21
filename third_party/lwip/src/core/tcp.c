@@ -1957,7 +1957,11 @@ tcp_slowtmr_start:
           ++pcb->rtime;
         }
 
-        if (pcb->rtime >= pcb->rto) {
+        /* Slow ticks belong to the shard. A SYN sent just before its next
+         * tick must still receive the full initial interval. */
+        if (pcb->rtime >= pcb->rto &&
+            (pcb->state != SYN_SENT || !pcb->rttest ||
+             sys_now() - (pcb->rttest - 1U) >= (u32_t)pcb->rto * TCP_SLOW_INTERVAL)) {
           /* Time for a retransmission. */
           LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_slowtmr: rtime %"S16_F
                                       " pcb->rto %"S16_F"\n",

@@ -1518,7 +1518,10 @@ tcp_handshake_rtt(struct tcp_pcb *pcb)
 {
   u32_t start = pcb->rttest;
   pcb->rttest = 0;
-  if (!start || pcb->nrtx) return;
+  if (!start || pcb->nrtx) {
+    pcb->rto = LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL;
+    return;
+  }
   u32_t ms = sys_now() - (start - 1U);
   if (ms > 4095U * TCP_SLOW_INTERVAL) return;
   pcb->sa = (s16_t)((ms * 8U + TCP_SLOW_INTERVAL / 2U) / TCP_SLOW_INTERVAL);
