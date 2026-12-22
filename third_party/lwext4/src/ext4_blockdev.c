@@ -454,6 +454,17 @@ static __attribute__((noinline)) int block_load_read_ahead(struct ext4_blockdev 
 
 #define INODE_READ_AHEAD_MAX 16U
 #define INODE_READ_AHEAD_BYTES (64U * 1024U)
+/* A tree walk alternates between inode tables, often skipping records in
+ * each. Keep a hint per small region. Collisions discard history only:
+ * block_load_inode_run still stops at the actual table and cache boundaries. */
+#define INODE_READ_REGION (2U * INODE_READ_AHEAD_MAX)
+static inline uint64_t *inode_read_hint(struct ext4_blockdev *bdev, uint64_t lba)
+{
+    uint64_t region = lba / INODE_READ_REGION;
+    unsigned slots = sizeof(bdev->inode_read_next) / sizeof(bdev->inode_read_next[0]);
+    return &bdev->inode_read_next[(region ^ (region >> 6)) % slots];
+}
+
 static __attribute__((noinline)) int block_load_inode_run(struct ext4_blockdev *bdev,
     struct ext4_block *demand, unsigned remaining, unsigned *loaded)
 {
@@ -491,18 +502,29 @@ Retry:;
     if (r) return r;
     if (private) return EOK;
     if (read==EXT4_BCACHE_READ_LOAD) {
-        uint64_t *next = access == EXT4_BLOCK_WRITE ? &bdev->inode_alloc_next : &bdev->inode_read_next;
         bool track=inode_table && bdev->bdif->bread_batch &&
             (access == EXT4_BLOCK_WRITE || !bdev->fs || !ext4_current_operation(bdev->fs));
         unsigned loaded=1;
-        if (read_count>1 && track &&
-            __atomic_load_n(next,__ATOMIC_RELAXED)==lba)
+        bool ahead=false;
+        if (read_count>1 && track) {
+            if (access == EXT4_BLOCK_WRITE)
+                ahead=__atomic_load_n(&bdev->inode_alloc_next,__ATOMIC_RELAXED)==lba;
+            else {
+                uint64_t next=__atomic_load_n(inode_read_hint(bdev,lba),__ATOMIC_RELAXED);
+                ahead=next && next / INODE_READ_REGION == lba / INODE_READ_REGION;
+            }
+        }
+        if (ahead)
             r=block_load_inode_run(bdev,b,read_count,&loaded);
         else if (read_count>1 && !inode_table)
             r=block_load_read_ahead(bdev,b,read_count,NULL);
         else
             r=ext4_blocks_get_direct(bdev,b->data,lba,1);
-        if (track) __atomic_store_n(next,r ? 0 : lba+loaded,__ATOMIC_RELAXED);
+        if (track) {
+            uint64_t *next=access == EXT4_BLOCK_WRITE ? &bdev->inode_alloc_next :
+                inode_read_hint(bdev,r ? lba : lba+loaded);
+            __atomic_store_n(next,r ? 0 : lba+loaded,__ATOMIC_RELAXED);
+        }
         ext4_block_loaded(bdev,b->buf,r);
     } else if (read==EXT4_BCACHE_READ_WAIT) r=ext4_block_wait_loaded(bdev,b);
     if (r) {

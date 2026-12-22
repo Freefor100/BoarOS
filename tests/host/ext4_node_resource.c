@@ -5,46 +5,39 @@
 #include <ext4_fs.h>
 #include <ext4_journal.h>
 #include <stdlib.h>
-static _Thread_local void *last_zeroed;
-static _Thread_local size_t last_zeroed_size;
-struct inode_allocation { uint32_t inode;void *owner; };
-static struct inode_allocation inode_allocations[128];
-static unsigned inode_allocation_count,qualified;
+static unsigned qualified;
+static struct kernel_rwlock *first_qualification;
 static uint32_t checked_inode;
 static void *watched_owner;
 static unsigned watched_frees;
-enum kernel_heap_status __real_kernel_heap_allocate_zeroed(struct kernel_heap *,size_t,size_t,void **);
-enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *heap,size_t count,size_t bytes,void **owner)
-{
-    enum kernel_heap_status result=__real_kernel_heap_allocate_zeroed(heap,count,bytes,owner);
-    if(!result) {last_zeroed=*owner;last_zeroed_size=count*bytes;} return result;
-}
-void __real_kernel_rwlock_init(struct kernel_rwlock *,uint32_t,uintptr_t);
-void __wrap_kernel_rwlock_init(struct kernel_rwlock *mutex,uint32_t rank,uintptr_t key)
-{
-    if(rank==31 && key<=UINT32_MAX) {
-        assert((uintptr_t)mutex>=(uintptr_t)last_zeroed && (uintptr_t)mutex-(uintptr_t)last_zeroed<last_zeroed_size);
-        assert(inode_allocation_count<128);
-        inode_allocations[inode_allocation_count++]=(struct inode_allocation){key,last_zeroed};
-    }
-    __real_kernel_rwlock_init(mutex,rank,key);
-}
 void __real_kernel_heap_release(struct kernel_heap *,void *);
 void __wrap_kernel_heap_release(struct kernel_heap *heap,void *owner)
-{ if(owner==watched_owner) {watched_frees++;watched_owner=NULL;} __real_kernel_heap_release(heap,owner); }
+{ if(owner && owner==watched_owner) {watched_frees++;watched_owner=NULL;} __real_kernel_heap_release(heap,owner); }
+static void check_inode_writer(void)
+{
+    struct kernel_lock_guard *g=kernel_io_context_current()->locks;
+    while(g && (g->lock->rank!=31 || g->lock->key!=checked_inode))g=g->previous;
+    assert(g && g->write && g->owner==kernel_io_context_current());
+    if (!qualified) first_qualification=g->lock;
+    assert(g->lock==first_qualification);
+    qualified++;
+}
+/* An in-place journal edit finalizes its private record in ext4.c.
+ * The full block path submits a dirty range from ext4_trans.c. */
+void __real_ext4_fs_set_inode_checksum(struct ext4_inode_ref *);
+void __wrap_ext4_fs_set_inode_checksum(struct ext4_inode_ref *ref)
+{
+    if (checked_inode && ref->index==checked_inode) check_inode_writer();
+    __real_ext4_fs_set_inode_checksum(ref);
+}
 int __real_jbd_trans_set_block_dirty_range(struct jbd_trans *,struct ext4_block *,uint32_t,uint32_t);
 int __wrap_jbd_trans_set_block_dirty_range(struct jbd_trans *trans,struct ext4_block *block,uint32_t offset,uint32_t length)
 {
     int result=__real_jbd_trans_set_block_dirty_range(trans,block,offset,length);
-    if(!result && checked_inode && length==ext4_get16(&trans->operation.fs->sb,inode_size)) {
-        struct kernel_lock_guard *g=kernel_io_context_current()->locks;
-        while(g && (g->lock->rank!=31 || g->lock->key!=checked_inode))g=g->previous;
-        assert(g && g->write && g->owner==kernel_io_context_current());qualified++;
-    }
+    if(!result && checked_inode && length==ext4_get16(&trans->operation.fs->sb,inode_size))
+        check_inode_writer();
     return result;
 }
-static unsigned allocations_for(uint32_t inode)
-{ unsigned count=0;for(unsigned i=0;i<inode_allocation_count;i++)if(inode_allocations[i].inode==inode)count++;return count; }
 static int fail_bind;
 static unsigned replay_create,replayed,binds;
 static struct boaros_lwext4_resource **last_bound_slot;
@@ -99,43 +92,68 @@ int main(int argc,char **argv)
     assert(!kernel_vfs_path_root(&mount,&heap,&root));
     printf("root inode alive before parallel: shared resource retained=%u\n",adapter->backend_lock.resources.rbh_root!=NULL);
     if(read_only || !adapter->device.fs->jbd_journal) {
-        unsigned before=inode_allocation_count;struct kernel_vfs_stat stat;
+        unsigned before=binds;struct kernel_vfs_stat stat;
         for(unsigned i=0;i<8;i++)assert(!kernel_vfs_stat_at(root,root,"/",1,&stat));
-        assert(!((struct lwext4_node *)root->file.private_data)->inode_resource && inode_allocation_count==before && !adapter->backend_lock.resources.rbh_root);
-        printf("PASS read-only/nojournal root and eight stats: inode resource allocations=%u\n",before);
+        assert(!((struct lwext4_node *)root->file.private_data)->inode_resource && binds==before && !adapter->backend_lock.resources.rbh_root);
+        printf("PASS read-only/nojournal root and eight stats: inode resource bindings=%u\n",before);
         goto Cleanup;
     }
     assert(!!((struct lwext4_node *)root->file.private_data)->inode_resource==(mm_test_boot_cpus>1));
     assert(!kernel_vfs_start_journal_worker(&mount));
     assert(!!adapter->backend_lock.parallel==(mm_test_boot_cpus>1) &&
            !!adapter->instance.namespace_parallel==(mm_test_boot_cpus>1));
+    {
+        const char target[]="long/symbolic/link/with/contents/that/do/not/fit/inside/the/inode/itself";
+        struct kernel_vfs_path *old=NULL;
+        char text[sizeof(target)];
+        size_t n;
+        assert(!kernel_vfs_symlink_at(root,root,target,"held-link"));
+        assert(!kernel_vfs_path_lookup(root,"held-link",9,&old));
+        assert(!kernel_vfs_path_readlink(old,text,4,&n) && n==4 && !memcmp(text,target,n));
+        struct lwext4_node *link=old->file.private_data;
+        assert(!link->external_link);
+        assert(!kernel_vfs_path_readlink(old,text,sizeof(text),&n) && n==sizeof(target)-1 &&
+               !memcmp(text,target,n) && link->external_link);
+        assert(!kernel_vfs_unlink_at(root,root,"held-link",0));
+        assert(!kernel_vfs_symlink_at(root,root,"new","held-link"));
+        assert(!kernel_vfs_readlink_at(root,root,"held-link",text,sizeof(text),&n) &&
+               n==3 && !memcmp(text,"new",3));
+        assert(!kernel_vfs_path_readlink(old,text,12,&n) && n==12 && !memcmp(text,target,n));
+        assert(!kernel_vfs_path_release(&old));
+        assert(!kernel_vfs_unlink_at(root,root,"held-link",0));
+    }
     if(mm_test_boot_cpus==1) {
         struct kernel_vfs_file serial={0};struct kernel_vfs_stat stat;
         assert(!kernel_vfs_create_at(root,root,"serial-owner",0600,&serial,0));
         for(unsigned i=0;i<8;i++)assert(!kernel_vfs_file_set_mode(&serial,0600|(i&1?040:020)) &&
                                      !kernel_vfs_fstat(&serial,&stat));
-        assert(!kernel_vfs_close(&serial) && !inode_allocation_count && !qualified);
+        assert(!kernel_vfs_close(&serial) && !binds && !qualified);
         puts("PASS actual one-CPU journal workers retain serial namespace/backend with zero resource owners");
         goto Cleanup;
     }
     struct kernel_vfs_file file={0};assert(!kernel_vfs_create_at(root,root,"node-owner",0600,&file,0));
-    checked_inode=kernel_vfs_file_inode(&file);unsigned before=allocations_for(checked_inode);
-    for(unsigned i=0;i<inode_allocation_count;i++)if(inode_allocations[i].inode==checked_inode)watched_owner=inode_allocations[i].owner;
-    printf("created inode=%u resource object allocations=%u owner=%p\n",checked_inode,before,watched_owner);
-    assert(before>=1 && watched_owner);watched_frees=0;
-    for(unsigned i=0;i<8;i++)assert(!kernel_vfs_file_set_mode(&file,0600|(i&1?040:020)));
-    unsigned after=allocations_for(checked_inode);
-    printf("actual repeated inode transactions: initial allocations=%u after eight=%u qualified=%u frees while open=%u\n",before,after,qualified,watched_frees);
-    assert(qualified==8 && after==before && !watched_frees);
+    checked_inode=kernel_vfs_file_inode(&file);
+    /* Observe the live binding and transaction lock directly. Lock
+     * initialization can be inlined into the resource constructor. */
+    struct lwext4_node *live=file.private_data;
+    watched_owner=live->inode_resource;
+    assert(watched_owner);
+    unsigned before=binds;
+    for(unsigned i=0;i<8;i++) {
+        assert(!kernel_vfs_file_set_mode(&file,0600|(i&1?040:020)));
+        assert(live->inode_resource==watched_owner && !watched_frees);
+    }
+    assert(qualified==8 && binds==before);
+    puts("PASS eight inode transactions used the same live inode and write lock");
     checked_inode=0;
-    struct kernel_vfs_stat stat;unsigned read_before=inode_allocation_count;
+    struct kernel_vfs_stat stat;unsigned read_before=binds;
     for(unsigned i=0;i<8;i++) {
         struct kernel_vfs_file reader={0};const struct kernel_vfs_open_request request={.flags=KERNEL_VFS_OPEN_FOLLOW};
         assert(!kernel_vfs_open_at(root,root,"node-owner",&request,&reader,NULL));
         assert(!kernel_vfs_stat_at(root,root,"node-owner",1,&stat) && !kernel_vfs_close(&reader));
     }
-    assert(inode_allocation_count==read_before);
-    puts("PASS eight read-only consumers on a live identity allocate no extra inode resource");
+    assert(binds==read_before);
+    puts("PASS eight read-only consumers on a live identity reuse the existing inode binding");
     struct kernel_vfs_file candidate={0};
     assert(!adapter->instance.ops->open(&mount,NULL,kernel_vfs_file_inode(&file),file.mode,&candidate));
     assert(candidate.private_data==file.private_data && !kernel_vfs_close(&candidate));
@@ -189,6 +207,7 @@ Cleanup:
            !kernel_vfs_mount_detach(&hot,NULL) && !kernel_vfs_unmount(&hot));
     printf("PASS later attached mount: actual boot CPUs=%u parallel=%u\n",mm_test_boot_cpus,hot_parallel);
     assert(!kernel_vfs_path_release(&covered) && !kernel_vfs_unmount(parent));
+    if(qualified) assert(watched_frees==1 && !watched_owner);
     assert(!kernel_page_cache_destroy(&cache) && !kernel_block_unregister(&disk));
     puts("PASS attached root close fault/retry, prepare_detach/detach/unmount returns inode owner");
     assert(physical_page_available(&pages)==available && physical_page_available(&backend_pages)==backend_available);

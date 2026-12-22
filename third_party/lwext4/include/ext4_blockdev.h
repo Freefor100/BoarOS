@@ -163,7 +163,8 @@ struct ext4_blockdev {
 
 	/**@brief   Block count: logical*/
 	uint64_t lg_bcnt;
-	uint64_t inode_read_next; /* Next cold block following an inode table read run. */
+	/* Independent locality hints for interleaved inode table reads. */
+	uint64_t inode_read_next[32];
 	uint64_t inode_alloc_next; /* Next cold block following an inode allocation run. */
 
 	/**@brief   Cache write back mode reference counter*/
