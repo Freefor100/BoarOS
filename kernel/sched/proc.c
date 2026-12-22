@@ -449,9 +449,13 @@ static int proc_task_snapshot(struct kernel_task *task, uint64_t identity,
     threads = leader->group_members;
     if (!task->proc_exiting && task->mm.state == KERNEL_MM_LIVE &&
         kernel_mm_acquire(&mm, &task->mm)) return -KERNEL_EIO;
+    unsigned processor = 0;
+#if BOAROS_MAX_CPUS > 1
     /* A ready thread may still be stolen. Report its last executing CPU,
      * which the destination publishes when it claims the thread. */
     const struct kernel_cpu *last_cpu = __atomic_load_n(&task->cpu, __ATOMIC_ACQUIRE);
+    if (last_cpu) processor = last_cpu->logical_id;
+#endif
     *result = (struct kernel_proc_process_snapshot){
         .credentials=kernel_credentials_get(kernel_credentials_task_locked(task)),
         .pid = kernel_pid_number_in(process_identity(task, KERNEL_PID_TID), view),
@@ -487,7 +491,7 @@ static int proc_task_snapshot(struct kernel_task *task, uint64_t identity,
         .scheduling_nice=task->scheduling.nice,
         .rt_priority = scheduler_base_priority(task),
         .scheduling_policy = (uint32_t)task->scheduling.policy,
-        .processor = last_cpu ? last_cpu->logical_id : 0,
+        .processor = processor,
     };
     result->namespace_count = tid_id->registry->depth - view->depth + 1U;
     struct kernel_pid_registry *space = tid_id->registry;
