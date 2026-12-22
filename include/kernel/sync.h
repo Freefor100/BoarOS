@@ -23,6 +23,9 @@ struct boaros_lwext4_resource;
  * 等待不可中断；没有timed/interruptible rwlock。初始化/移动仅允许未发布实例。 */
 struct kernel_rwlock {
     struct kernel_raw_lock metadata;
+#if BOAROS_MAX_CPUS > 1
+    bool short_reads; /* Readers normally finish without sleeping. */
+#endif
     struct kernel_wait_queue waiters;
     struct kernel_io_context *handoff_owner;
     struct kernel_lock_waiter *pending_head, *pending_tail;

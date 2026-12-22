@@ -92,6 +92,9 @@ static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock
             __atomic_load_n(&target->current,__ATOMIC_ACQUIRE) == target->idle)
             return UINT64_C(1000000);
     }
+    /* A short reader has no writer identity to poll. Allow the same
+     * bounded FIFO handoff while the readers finish their snapshots. */
+    if (lock->readers && lock->short_reads) return UINT64_C(1000000);
     return (depth && !lock->readers) ? 0 : UINT64_C(50000);
 }
 #endif

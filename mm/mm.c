@@ -445,6 +445,11 @@ static void mm_operation_locks_init(struct kernel_mm_record *record)
 {
     kernel_rwlock_init(&record->operations, 25, (uintptr_t)record);
     kernel_rwlock_init(&record->vma_lock, 31, (uintptr_t)record);
+#if BOAROS_MAX_CPUS > 1
+    /* VMA readers snapshot the descriptor. Allocation and backing I/O
+     * happen after dropping the reader, before publication revalidates it. */
+    record->vma_lock.short_reads = true;
+#endif
 #if MM_FAULT_REUSE_GATE_METADATA
     record->vma_lock.shared_metadata = &record->operations.metadata;
 #endif
@@ -7548,26 +7553,30 @@ enum kernel_mm_status kernel_mm_munmap(struct kernel_mm *mm, uint64_t address, u
     status = mm_operation_begin(mm, &operation);
     if (status != KERNEL_MM_STATUS_OK) return status;
 
-    int pure_anon;
-    {
-        struct kernel_lock_guard vma_guard = {0};
-        kernel_rwlock_read(&record->vma_lock, &vma_guard);
-        pure_anon = (!record->thp_active || !((address|end)&(ARCH_MMU_HUGE_SIZE-1))) &&
-            kernel_vma_set_range_is_anonymous(record->vmas,address,end);
+    /* Inspect the range and edit the VMA under one write grant. A
+     * conflicting range owner may need that grant before it can finish. */
+    struct kernel_lock_guard vma_guard = {0};
+    kernel_rwlock_write(&record->vma_lock, &vma_guard);
+    if ((record->thp_active && ((address | end) & (ARCH_MMU_HUGE_SIZE - 1))) ||
+        !kernel_vma_set_range_is_anonymous(record->vmas, address, end)) {
         kernel_lock_release(&vma_guard);
-    }
-    if (!pure_anon) {
         mm_operation_end(&operation);
         MM_OPERATION(mm);
         return mm_munmap_impl(mm, address, length);
     }
 
-    status = mm_operation_claim_range(&operation, address, end);
-    if (status != KERNEL_MM_STATUS_OK) return status;
+    if (mm_range_claim_try_acquire(record, &operation.claim, address, end)) {
+        operation.range_claimed = 1;
+    } else {
+        /* The shared MM gate excludes replacement by a file or huge map.
+         * Recompute the edit after waiting for earlier anonymous edits. */
+        kernel_lock_release(&vma_guard);
+        status = mm_operation_claim_range(&operation, address, end);
+        if (status != KERNEL_MM_STATUS_OK) return status;
+        kernel_rwlock_write(&record->vma_lock, &vma_guard);
+    }
 
     struct kernel_vma_edit edit;
-    struct kernel_lock_guard vma_guard = {0};
-    kernel_rwlock_write(&record->vma_lock, &vma_guard);
     enum kernel_vma_status vma_status = kernel_vma_set_prepare_replace(
         record->vmas, address, end, 0, &edit);
     if (vma_status == KERNEL_VMA_STATUS_OK) {
@@ -7644,18 +7653,16 @@ static enum kernel_mm_status mprotect_anonymous(struct kernel_mm *mm,uint64_t ad
     if (record->thp_active && ((address|end)&(ARCH_MMU_HUGE_SIZE-1))) return KERNEL_MM_STATUS_OK;
     int unchanged;
     KERNEL_LOCK_SCOPE(vma);
-    kernel_rwlock_read(&record->vma_lock,&vma);
+    kernel_rwlock_write(&record->vma_lock,&vma);
     bool revoke;
     if (!can_protect_anonymous(record,address,end,permissions,&unchanged,&revoke))
         return KERNEL_MM_STATUS_OK;
     if (unchanged) { *handled=1;return KERNEL_MM_STATUS_OK; }
 
-    if (kernel_rwlock_try_upgrade(&vma) &&
-        mm_range_claim_try_acquire(record,&operation.claim,address,end)) {
+    if (mm_range_claim_try_acquire(record,&operation.claim,address,end)) {
         operation.range_claimed=1;
     } else {
-        /* Dropping VMA before a range wait lets the existing claimant finish.
-         * A queued writer keeps its place when the read guard cannot upgrade. */
+        /* A conflicting editor may need this guard before it can finish. */
         uint64_t generation=kernel_vma_set_generation(record->vmas);
         kernel_lock_release(&vma);
         status=mm_operation_claim_range(&operation,address,end);

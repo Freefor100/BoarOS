@@ -397,7 +397,7 @@ static void queued_spin_fifo(void)
     scheduler.cpus=NULL;spin_mode=0;
 }
 enum spin_owner_case { SPIN_REMOTE_RUNNING,SPIN_REMOTE_BLOCKED,SPIN_SAME_CPU,
-    SPIN_NOT_HEAD,SPIN_READERS,SPIN_REMOTE_READY,SPIN_REMOTE_GRANT };
+    SPIN_NOT_HEAD,SPIN_READERS,SPIN_SHORT_READERS,SPIN_REMOTE_READY,SPIN_REMOTE_GRANT };
 static void *spin_budget_waiter(void *unused)
 {
     (void)unused;initialize(1);cpu.logical_id=1;host_current.dispatch=&ready;spin_clock_reads=0;
@@ -413,7 +413,8 @@ static void queued_spin_owner_case(enum spin_owner_case kind,unsigned expire,uin
 {
     struct kernel_lock_guard owner={0};pthread_t thread,prior;
     kernel_rwlock_init(&lock,10,1);
-    if(kind==SPIN_READERS)kernel_rwlock_read(&lock,&owner);
+    lock.short_reads=kind==SPIN_SHORT_READERS;
+    if(kind==SPIN_READERS || kind==SPIN_SHORT_READERS)kernel_rwlock_read(&lock,&owner);
     else kernel_rwlock_write(&lock,&owner);
     memset(spin_cpus,0,sizeof(spin_cpus));spin_cpus[0].state=spin_cpus[1].state=KERNEL_CPU_ONLINE;
     spin_cpus[1].logical_id=1;spin_cpus[0].scheduler_next=&spin_cpus[1];publish_task(&spin_cpus[0],&current);
@@ -429,7 +430,8 @@ static void queued_spin_owner_case(enum spin_owner_case kind,unsigned expire,uin
         publish_task(&spin_cpus[0],spin_cpus[0].idle);
     }
     scheduler.cpus=spin_cpus;spin_mode=expire?5:4;spin_irq=irq;
-    spin_long_expected=(kind==SPIN_REMOTE_RUNNING || kind==SPIN_REMOTE_GRANT) && !expire;
+    spin_long_expected=(kind==SPIN_REMOTE_RUNNING || kind==SPIN_REMOTE_GRANT ||
+                        kind==SPIN_SHORT_READERS) && !expire;
     spin_clock_entered=spin_clock_resume=spin_long_seen=spin_clock_finish=0;
     for(unsigned i=0;i<2;i++)entered[i]=leave[i]=parked[i]=granted[i]=0;
     if(kind==SPIN_NOT_HEAD) {
@@ -519,6 +521,7 @@ int main(void)
         for(unsigned kind=SPIN_REMOTE_RUNNING;kind<=SPIN_REMOTE_GRANT;kind++)
             queued_spin_owner_case(kind,0,irq);
         queued_spin_owner_case(SPIN_REMOTE_RUNNING,1,irq);
+        queued_spin_owner_case(SPIN_SHORT_READERS,1,irq);
     }
     puts("sleep lock: running writers and granted writers ready on idle remote CPUs allow bounded polling; busy targets and oversubscribed queues park");
     puts("sleep lock: queued grant avoids park/MM switch; 50us expiry and real single-CPU inventory retain sleeping path; IRQ, final notifier borrow and owners preserved");
