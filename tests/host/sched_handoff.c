@@ -324,6 +324,60 @@ static void fair_handoff_case(int hinted, int nice, int policy,
     }
 }
 
+/* A completed read may retire ahead of an equal-weight competitor only
+ * while the ordinary queue still has time left to wait. */
+static void read_turn_case(int nice, int aged, int offer)
+{
+    setup(KERNEL_SCHED_OTHER, 0, 0);
+    kernel_sched_dequeue(&scheduler.runqueue, &peer.ready_node);
+    running.arch.user_mode = peer.arch.user_mode = 1;
+    static struct kernel_task other;
+    other = (struct kernel_task){.accounted=1, .arch.user_mode=1,
+        .state=KERNEL_THREAD_STATE_READY, .fair_queue=&scheduler.runqueue};
+    other.ready_node.fair.key = KERNEL_SCHED_WAKE_NS;
+    ready_append(&other);
+    if (aged) {
+        now += KERNEL_SCHED_FAIR_NS;
+        running.usage.user_ns = KERNEL_SCHED_FAIR_NS;
+    }
+    peer.fair_queue = &scheduler.runqueue;
+    peer.accounted = 1;
+    peer.scheduling.nice = nice;
+    peer.ready_node.fair.key = 2*KERNEL_SCHED_WAKE_NS;
+    peer.wait.ready_flags = SCHED_READY_READ;
+    ready_append(&peer);
+    assert(cpu.ready_reads == 1);
+    if (offer) kernel_cpu_offer_read_turn();
+    assert(!scheduler_reschedule(0, 0, 0));
+    if (aged) assert(selected == &other);
+    else if (nice || !offer) assert(!switches);
+    else assert(selected == &peer);
+    assert(scheduler.runqueue.serving_read == (selected == &peer));
+    if (selected != &peer) {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        ready_remove_locked(&peer);
+    }
+    assert(!cpu.ready_reads && !(peer.wait.ready_flags & SCHED_READY_READ));
+}
+
+static void read_service_case(int another_read, uint32_t slice, uint64_t expected)
+{
+    setup(KERNEL_SCHED_OTHER, 0, 0);
+    kernel_sched_dequeue(&scheduler.runqueue, &peer.ready_node);
+    running.arch.user_mode = peer.arch.user_mode = 1;
+    running.scheduling.fair_slice_ns = slice;
+    scheduler.runqueue.serving_read = 1;
+    peer.accounted = 1;
+    if (another_read) peer.wait.ready_flags = SCHED_READY_READ;
+    ready_append(&peer);
+    assert(!scheduler_reschedule(0,0,0) && !switches);
+    assert(timer_request == now + expected);
+    now += expected;
+    running.usage.user_ns = expected;
+    assert(!scheduler_reschedule(0,0,0) && selected == &peer);
+    assert(!cpu.ready_reads && scheduler.runqueue.serving_read == (unsigned)another_read);
+}
+
 static void fair_sleep_credit_case(uint64_t credit)
 {
     setup(KERNEL_SCHED_OTHER, 0, 0);
@@ -494,6 +548,13 @@ int main(int argc,char **argv)
     ready_wait_case(0,KERNEL_SCHED_OTHER,9,0);
     ready_wait_case(5,KERNEL_SCHED_OTHER,0,0);
     ready_wait_case(0,KERNEL_SCHED_BATCH,0,0);
+    read_turn_case(0,0,0);
+    read_turn_case(0,0,1);
+    read_turn_case(5,0,1);
+    read_turn_case(0,1,1);
+    read_service_case(0,0,4*KERNEL_SCHED_WAKE_NS);
+    read_service_case(1,0,2*KERNEL_SCHED_WAKE_NS);
+    read_service_case(0,KERNEL_SCHED_FAIR_MIN_NS,KERNEL_SCHED_FAIR_MIN_NS);
     puts("ready wait: short same-nice queues preempt earlier; crowded queues and BATCH keep ordinary timeslices");
     fair_peer_wake_case(0,0,0,0);
     fair_peer_wake_case(0,0,100000,0);

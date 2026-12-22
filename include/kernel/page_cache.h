@@ -245,7 +245,15 @@ size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backi
 #endif
 /* Limit the time spent copying under the inode index lock. A partial
  * native copy leaves the faultable tail and offset ownership to the caller. */
+#if BOAROS_MAX_CPUS == 1 && defined(__riscv) && !BOAROS_COST_DIAGNOSTICS
+/* A short record plus its header may straddle three cache pages. */
+#define KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES (2U * BOAROS_PAGE_SIZE)
+#elif BOAROS_MAX_CPUS == 1
+#define KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES 4096U
+#else
 #define KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES (64U * 1024U)
+#endif
+#define KERNEL_PAGE_CACHE_SHORT_WRITE (BOAROS_PAGE_SIZE == 4096U ? 4096U : 1024U)
 size_t kernel_page_cache_try_read_worker(const struct kernel_vfs_file *,
     uint64_t position, struct kernel_mm *, uint64_t address, size_t length);
 size_t kernel_page_cache_try_read_user(const struct kernel_vfs_file *backing,

@@ -6477,6 +6477,7 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
         size == 4096U && !(offset & (4096U - 1U));
     if (source->mm && source->user.count == 1 && !source->user.index && !source->direct &&
         offset == node->size && (block_append ||
+            (BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_SIZE == 4096U && size <= BOAROS_PAGE_SIZE) ||
             ((size <= 1024U || size == BOAROS_PAGE_SIZE) && !(offset & BOAROS_PAGE_MASK))) &&
         !node->memory && backend->reserve_write &&
         backend->file_operation_execution == KERNEL_VFS_EXECUTION_CALLER) {

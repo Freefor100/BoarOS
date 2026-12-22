@@ -2318,7 +2318,7 @@ enum kernel_files_status kernel_files_pread(
     }
 #if BOAROS_MAX_CPUS == 1 || ARCH_UACCESS_NATIVE || defined(__loongarch__)
     if (__builtin_expect(count > (BOAROS_MAX_CPUS == 1 ? 512U : 0U) &&
-            count <= (BOAROS_MAX_CPUS > 1 ? SCALAR_CACHED_READ_MAX : 4096U) && offset >= 0 &&
+            count <= (BOAROS_MAX_CPUS > 1 ? SCALAR_CACHED_READ_MAX : KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES) && offset >= 0 &&
             description->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             !description->block && !description->device, 1)) {
         uint32_t open_flags = __atomic_load_n(&description->open_flags, __ATOMIC_RELAXED);
@@ -3277,7 +3277,7 @@ enum kernel_files_status kernel_files_write(
         return scalar_data_done(files, &description, status, borrowed);
     }
 #if BOAROS_MAX_CPUS == 1
-    uint64_t fast_skip = (uint64_t)(count - 1U >= 1024U &&
+    uint64_t fast_skip = (uint64_t)(count - 1U >= KERNEL_PAGE_CACHE_SHORT_WRITE &&
                                   !(BOAROS_PAGE_SIZE > 4096U && count == 4096U)) |
                          (uint64_t)(description->kind != KERNEL_OPEN_FILE_KIND_REGULAR) |
                          (uint64_t)(description->block != NULL) |

@@ -176,16 +176,37 @@ static int ready_wait_fair(const struct kernel_task *task)
 static uint32_t fair_run_minimum(const struct kernel_sched_policy *policy)
 {
     uint32_t slice=kernel_sched_fair_slice(policy);
-    return slice<KERNEL_SCHED_WAKE_NS?slice:KERNEL_SCHED_WAKE_NS;
+    uint32_t minimum=KERNEL_SCHED_WAKE_NS;
+#if BOAROS_MAX_CPUS == 1
+    /* Let a completion owner retire the request and use the returned
+     * pages. Allow a second interval only without a competing completion.
+     * The configured slice and voluntary blocking still end the turn. */
+    if (scheduler.runqueue.serving_read) {
+        unsigned slot=policy->nice-KERNEL_SCHED_NICE_MIN;
+        minimum=scheduler.runqueue.ready_read_first[slot] ? READY_WAIT_NS : 2*READY_WAIT_NS;
+    }
+#endif
+    return slice<minimum?slice:minimum;
 }
 
-/* Each nice bucket is a FIFO in actual runqueue insertion order.
- * The same runqueue lock protects it and the virtual-runtime tree. */
+static int read_completion(const struct kernel_task *task)
+{
+    return BOAROS_MAX_CPUS == 1 && (task->wait.ready_flags & SCHED_READY_READ) && task->arch.user_mode;
+}
+
+/* A task belongs to one FIFO. Both heads and the virtual-runtime tree
+ * share the runqueue lock; selecting a completion never scans the queue. */
 static void ready_wait_append(struct kernel_sched_runqueue *queue,struct kernel_task *task)
 {
     if (!ready_wait_fair(task)) return;
     int nice=task->scheduling.nice;
     struct kernel_task **first=&queue->ready_wait_first[nice-KERNEL_SCHED_NICE_MIN];
+#if BOAROS_MAX_CPUS == 1
+    if (read_completion(task)) {
+        first=&queue->ready_read_first[nice-KERNEL_SCHED_NICE_MIN];
+        kernel_cpu_current()->ready_reads++;
+    }
+#endif
     struct kernel_task *head=*first;
     struct kernel_task *tail=head?head->ready_wait_previous:task;
     task->ready_wait_nice=nice;
@@ -202,6 +223,12 @@ static void ready_wait_remove(struct kernel_sched_runqueue *queue,struct kernel_
     struct kernel_task *next=task->ready_wait_next;
     if (!next) return;
     struct kernel_task **first=&queue->ready_wait_first[task->ready_wait_nice-KERNEL_SCHED_NICE_MIN];
+#if BOAROS_MAX_CPUS == 1
+    if (read_completion(task)) {
+        first=&queue->ready_read_first[task->ready_wait_nice-KERNEL_SCHED_NICE_MIN];
+        kernel_cpu_current()->ready_reads--;
+    }
+#endif
     if (*first==task) *first=next==task?0:next;
     task->ready_wait_previous->ready_wait_next=next;
     next->ready_wait_previous=task->ready_wait_previous;
@@ -213,8 +240,17 @@ static void ready_wait_remove(struct kernel_sched_runqueue *queue,struct kernel_
 #endif
 }
 
+static int ready_wait_pending(struct kernel_sched_runqueue *queue, int nice)
+{
+    unsigned slot = nice - KERNEL_SCHED_NICE_MIN;
+#if BOAROS_MAX_CPUS == 1
+    if (queue->ready_read_first[slot]) return 1;
+#endif
+    return queue->ready_wait_first[slot] != NULL;
+}
+
 static struct kernel_task *ready_wait_head(struct kernel_cpu *cpu,const struct kernel_task *normal,
-    int parked)
+    int parked, int offer)
 {
     if (!normal || normal->scheduling.priority || normal->scheduling.policy==KERNEL_SCHED_IDLE)
         return 0;
@@ -227,7 +263,26 @@ static struct kernel_task *ready_wait_head(struct kernel_cpu *cpu,const struct k
     struct kernel_sched_runqueue *queue=cpu_queue(cpu);
     int short_queue=ready_wait_short_queue(queue);
     if (!short_queue && (!parked || !ready_wait_fair(normal))) return 0;
-    struct kernel_task *oldest=queue->ready_wait_first[normal->scheduling.nice-KERNEL_SCHED_NICE_MIN];
+    unsigned slot=normal->scheduling.nice-KERNEL_SCHED_NICE_MIN;
+    struct kernel_task *oldest=queue->ready_wait_first[slot];
+#if BOAROS_MAX_CPUS == 1
+    if (cpu->ready_reads) {
+        struct kernel_task *read=queue->ready_read_first[slot];
+        if (read) {
+            uint64_t now=cpu->rt_bandwidth.last_account_ns;
+            /* In ordinary decisions merge the two FIFO heads by age.
+             * A voluntary block can favour a completion until a peer is
+             * due. A writer offers its own turn, bounded by a full slice. */
+            if (!oldest || read->ready_wait_deadline<oldest->ready_wait_deadline ||
+                (short_queue && ready_wait_fair(normal) &&
+                 ((parked && now<oldest->ready_wait_deadline) ||
+                  (offer && now<oldest->ready_wait_deadline+KERNEL_SCHED_FAIR_NS-READY_WAIT_NS))))
+                oldest=read;
+        }
+    }
+#else
+    (void)offer;
+#endif
     if (!short_queue && oldest) {
         /* A blocking task is already yielding the CPU. Let a same-weight
          * peer that waited a full slice bypass recurring short sleepers. */
@@ -253,11 +308,11 @@ static uint64_t ready_wait_delay(struct kernel_cpu *cpu,const struct kernel_task
     return delay;
 }
 
-static int ready_wait_preempts(struct kernel_cpu *cpu,const struct kernel_task *oldest)
+static int ready_wait_preempts(struct kernel_cpu *cpu,const struct kernel_task *oldest,int offer)
 {
     return oldest && ready_wait_fair(cpu->current) &&
         cpu->current->scheduling.nice==oldest->scheduling.nice &&
-        !ready_wait_delay(cpu,oldest);
+        ((offer && read_completion(oldest)) || !ready_wait_delay(cpu,oldest));
 }
 
 static struct kernel_task *ready_wait_pick(struct kernel_cpu *cpu,struct kernel_task *normal,
@@ -266,6 +321,7 @@ static struct kernel_task *ready_wait_pick(struct kernel_cpu *cpu,struct kernel_
     if (!oldest || oldest==normal) return normal;
     uint64_t now=cpu->rt_bandwidth.last_account_ns;
     if (oldest->ready_wait_deadline<=now) return oldest;
+    if (read_completion(oldest) && ready_wait_fair(normal)) return oldest;
     /* A park is already handing execution away. Break a near tie by ready
      * order once the older peer has waited at least that service difference. */
     if (parked && ready_wait_fair(normal)) {
@@ -1161,7 +1217,7 @@ void ready_remove_locked(struct kernel_task *task)
 #else
     ready_wait_remove(&scheduler.runqueue,task);
     dequeue_task(&scheduler.runqueue,&task->ready_node);
-    task->wait.ready_flags &= ~SCHED_READY_HANDOFF;
+    task->wait.ready_flags &= ~(SCHED_READY_HANDOFF | SCHED_READY_READ);
 #endif
 }
 #if BOAROS_USER_SMP
@@ -1394,6 +1450,9 @@ static struct kernel_task *claim_next_locked(struct kernel_cpu *cpu,
     }
 #endif
     if (!next || next->wait.on_cpu || (next->idle && next->cpu != cpu)) __builtin_trap();
+#if BOAROS_MAX_CPUS == 1
+    scheduler.runqueue.serving_read = read_completion(next) && ready_wait_fair(next);
+#endif
     if (!next->idle) {
         ready_remove_owned(next);
 #if BOAROS_USER_SMP
@@ -1444,7 +1503,7 @@ struct kernel_task *scheduler_select_next_locked(struct kernel_cpu *cpu,
 #endif
     struct kernel_task *next=ready_allowed?ready_best_locked():0;
     int parked=previous->state==KERNEL_THREAD_STATE_BLOCKED;
-    return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next,parked),parked));
+    return claim_next_locked(cpu,previous,ready_wait_pick(cpu,next,ready_wait_head(cpu,next,parked,0),parked));
 }
 
 /* Every CPU folds its local waits into the scheduling deadline. CPU0
@@ -1503,9 +1562,9 @@ static uint64_t scheduler_deadline_with_wait_locked(struct kernel_cpu *cpu,uint6
         if (waiting==READY_WAIT_DELAY_UNKNOWN) {
             waiting=0;
             if (ready_wait_short_queue(cpu_queue(cpu)) && ready_wait_fair(cpu->current) &&
-                cpu_queue(cpu)->ready_wait_first[cpu->current->scheduling.nice-KERNEL_SCHED_NICE_MIN]) {
+                ready_wait_pending(cpu_queue(cpu),cpu->current->scheduling.nice)) {
                 struct kernel_sched_node *first=kernel_sched_pick(cpu_queue(cpu),0);
-                struct kernel_task *oldest=ready_wait_head(cpu,first?first->owner:0,0);
+                struct kernel_task *oldest=ready_wait_head(cpu,first?first->owner:0,0,0);
                 if (oldest && oldest->scheduling.nice==cpu->current->scheduling.nice) {
                     waiting=ready_wait_delay(cpu,oldest);
                     if (!waiting) waiting=1;
@@ -1884,7 +1943,7 @@ static int select_local_locked(struct kernel_cpu *cpu,struct kernel_task *curren
     }
     normal=head?head->owner:0;
     struct kernel_task *oldest=handing_off && cpu->runqueue.count==1 ? NULL :
-        ready_wait_head(cpu,normal,parked);
+        ready_wait_head(cpu,normal,parked,0);
     struct kernel_task *next=ready_wait_pick(cpu,normal,oldest,parked);
     if (blocked) {
         /* 唤醒在选择后继前到达时，当前栈仍归自己，无需切走再取回。 */
@@ -2023,7 +2082,7 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
         enum kernel_scheduler_status status = validate_queues_locked();
         if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
     }
-    (void)kernel_cpu_consume_schedule(cpu);
+    unsigned request=kernel_cpu_consume_schedule(cpu);
     cpu->timer_rearm_ns = 0;
     rotate_other |= cpu->rotate_other;
     cpu->rotate_other = 0;
@@ -2051,8 +2110,9 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
     }
 #endif
     struct kernel_task *next = ready_best_locked();
-    struct kernel_task *oldest=ready_wait_head(cpu,next,0);
-    int higher = next && (ready_wait_preempts(cpu,oldest) || current == cpu->idle ||
+    int offer=BOAROS_MAX_CPUS==1 && (request & KERNEL_CPU_RESCHED_READ) && current->arch.user_mode;
+    struct kernel_task *oldest=ready_wait_head(cpu,next,0,offer);
+    int higher = next && (ready_wait_preempts(cpu,oldest,offer) || current == cpu->idle ||
                          next->scheduling.priority > current->scheduling.priority ||
                          fair_preempts(next,current,cpu_queue(cpu)));
     if(next && next->sched_deadline && current->sched_deadline)
