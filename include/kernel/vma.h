@@ -35,11 +35,13 @@ void kernel_vma_set_clear_locks(struct kernel_vma_set *);
 #define KERNEL_VMA_MTE_FILE 32768U /* File backing allows a Normal-Tagged mapping. */
 #define KERNEL_VMA_DROPPABLE 65536U
 #define KERNEL_VMA_ALL_FLAGS 131071U
-/* The VMA writer is held. Revalidate the fault snapshot and mark private backing. */
 /* Caller excludes edits and serializes concurrent history marks. This changes
  * fork provenance only and leaves the mapping generation unchanged. */
-int kernel_vma_set_mark_anonymous(struct kernel_vma_set *, uint64_t address,
-    uint64_t generation, struct kernel_vma *snapshot);
+int kernel_vma_set_mark_anonymous_at(struct kernel_vma_set *, uint64_t address,
+    uint64_t generation, struct kernel_vma *snapshot, uint32_t hint);
+static inline int kernel_vma_set_mark_anonymous(struct kernel_vma_set *set, uint64_t address,
+    uint64_t generation, struct kernel_vma *snapshot)
+{ return kernel_vma_set_mark_anonymous_at(set, address, generation, snapshot, UINT32_MAX); }
 uint64_t kernel_vma_set_data_bytes(const struct kernel_vma_set *set);
 int kernel_vma_is_data(const struct kernel_vma *vma);
 
@@ -202,9 +204,6 @@ enum kernel_vma_status kernel_vma_set_lookup(
 /* Caller holds the mapping-set protection and provides a per-space index. */
 enum kernel_vma_status kernel_vma_set_lookup_recent(
     const struct kernel_vma_set *, uint64_t address, uint32_t *slot,
-    struct kernel_vma *, uint64_t *generation);
-/* The caller stabilizes the array. Examine only the cached anonymous slot. */
-int kernel_vma_set_snapshot_recent_anonymous(const struct kernel_vma_set *, uint64_t address, uint32_t slot,
     struct kernel_vma *, uint64_t *generation);
 
 int kernel_vma_set_range_is_anonymous(const struct kernel_vma_set *, uint64_t start, uint64_t end);

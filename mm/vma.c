@@ -1434,18 +1434,6 @@ static inline int recent_contains(const struct kernel_vma_set *set, uint64_t add
         address < set->entries[index].end;
 }
 
-int kernel_vma_set_snapshot_recent_anonymous(const struct kernel_vma_set *set, uint64_t address,
-    uint32_t slot, struct kernel_vma *vma, uint64_t *generation)
-{
-    if (!recent_contains(set, address, slot)) return 0;
-    const struct kernel_vma *entry = &set->entries[slot];
-    uint32_t flags = vma_flags(entry);
-    if (entry->kind != KERNEL_VMA_KIND_ANONYMOUS || !(flags & KERNEL_VMA_ANON_HISTORY)) return 0;
-    snapshot_vma_with_flags(entry, vma, flags);
-    *generation = set->generation;
-    return 1;
-}
-
 enum kernel_vma_status kernel_vma_set_lookup_recent(
     const struct kernel_vma_set *set, uint64_t address, uint32_t *slot,
     struct kernel_vma *vma, uint64_t *generation)
@@ -1465,10 +1453,10 @@ enum kernel_vma_status kernel_vma_set_lookup_recent(
     return KERNEL_VMA_STATUS_OK;
 }
 
-int kernel_vma_set_mark_anonymous(struct kernel_vma_set *set, uint64_t address,
-    uint64_t generation, struct kernel_vma *snapshot)
+int kernel_vma_set_mark_anonymous_at(struct kernel_vma_set *set, uint64_t address,
+    uint64_t generation, struct kernel_vma *snapshot, uint32_t hint)
 {
-    uint32_t index=lower_bound(set,address+1);
+    uint32_t index=recent_contains(set,address,hint) ? hint+1 : lower_bound(set,address+1);
     if (!index || address>=set->entries[index-1].end) {
         if (generation==set->generation) __builtin_trap();
         return 0;
