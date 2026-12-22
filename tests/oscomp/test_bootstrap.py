@@ -89,6 +89,18 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('ln -s /boaros-tools/ld-musl-riscv64.so.1 /lib/ld-musl-riscv64.so.1', script)
         self.assertIn('ln -s /musl/lib/libc.so /lib/ld-musl-riscv64-sf.so.1', script)
 
+    def test_ltp_scopes_internal_timeout_to_test_group(self):
+        for arch, machine in [('riscv', 243), ('loongarch', 258)]:
+            result, target = self.generate(arch, machine)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(target.read_text())
+            script = config['argv'][3]
+            start = script.index('if [ "$group" = ltp ]; then')
+            end = script.index('sh /tmp/boaros-ltp-hook.sh', start)
+            self.assertIn('export LTP_TIMEOUT_MUL=3\n', script[start:end])
+            self.assertNotIn('LTP_TIMEOUT_MUL=3', config['envp'])
+            self.assertIn('BOAROS_LTP_CASE_TIMEOUT=300', config['envp'])
+
     def test_wrong_architecture_helper_is_rejected_before_output(self):
         result, target = self.generate('loongarch', 243)
         self.assertNotEqual(result.returncode, 0)
