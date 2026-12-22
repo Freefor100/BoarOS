@@ -324,7 +324,7 @@ ip4_route(const ip4_addr_t *dest)
     /* is the netif up, does it have a link and a valid address? */
     if (netif_is_up(netif) && netif_is_link_up(netif) && !ip4_addr_isany_val(*netif_ip4_addr(netif))) {
       /* network mask matches? */
-      if (ip4_addr_net_eq(dest, netif_ip4_addr(netif), netif_ip4_netmask(netif))) {
+      if (ip4_addr_net_eq(dest, netif_ip4_addr(netif), netif_ip4_netmask(netif)) || boaros_ip4_subnet(netif,dest->addr)) {
         /* return netif on which to forward IP packet */
         return netif;
       }
@@ -569,7 +569,7 @@ ip4_input_accept(struct netif *netif)
   /* interface is up and configured? */
   if ((netif_is_up(netif)) && (!ip4_addr_isany_val(*netif_ip4_addr(netif)))) {
     /* unicast to this interface address? */
-    if (ip4_addr_eq(ip4_current_dest_addr(), netif_ip4_addr(netif)) ||
+    if (boaros_ip4_owns(netif,ip4_current_dest_addr()->addr) ||
 #if BOAROS_LWIP_LINUX_LOOPBACK
         /* Linux routes the complete 127/8 range locally, including aliases
          * and subnet broadcasts on lo, which has no Ethernet broadcast flag. */
@@ -1154,7 +1154,7 @@ ip4_output_if_opt(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
   const ip4_addr_t *src_used = src;
   if (dest != LWIP_IP_HDRINCL) {
     if (ip4_addr_isany(src)) {
-      src_used = netif_ip4_addr(netif);
+      src_used = ip_2_ip4(boaros_ip4_source(netif,dest->addr));
     }
   }
 
@@ -1318,7 +1318,7 @@ ip4_output_if_src_internal(struct pbuf *p, const ip4_addr_t *src, const ip4_addr
   ip4_debug_print(p);
 
 #if ENABLE_LOOPBACK
-  if (ip4_addr_eq(dest, netif_ip4_addr(netif))
+  if (boaros_ip4_owns(netif,dest->addr)
 #if !LWIP_HAVE_LOOPIF
       || ip4_addr_isloopback(dest)
 #elif LWIP_MULTICAST_TX_OPTIONS

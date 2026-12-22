@@ -54,13 +54,27 @@ sequenceDiagram
 | 请求类型 | 支持模式与地址族 | 导出的真实内核状态 |
 | :--- | :--- | :--- |
 | **`RTM_GETLINK`（18）** | 全量 Dump；按接口索引 `ifi_index` 或名称 `IFLA_IFNAME` 点查询<br/>接受 `AF_UNSPEC`、`AF_INET`、`AF_INET6`、`AF_PACKET` | 接口名、接口索引、硬件类型（回环 `772` / 以太网 `1`）、MAC 地址、广播地址、MTU（回环逻辑 `65536`）、标志（`UP`/`RUNNING`/`LOWER_UP`）、运行状态（`operstate`）；内核无流量整形队列（qdisc），通过 Netlink 和设备查询 `ioctl(fd, SIOCGIFTXQLEN, &ifr)` 报告发送队列长度为零，队列类型为 `noqueue`，不伪造统计计数 |
-| **`RTM_GETADDR`（22）** | 仅全量 Dump（非 Dump 返回 `NLMSG_ERROR(-EOPNOTSUPP)`）<br/>接受 `AF_UNSPEC`、`AF_INET`、`AF_INET6` | **IPv4**：单接口地址、掩码前缀长度、接口标签与非回环广播地址<br/>**IPv6**：最多 5 槽（槽 0 为回环/链路本地地址，槽 1~4 为 2 个静态与 2 个无状态自动配置 SLAAC 地址），导出真实前缀、标志（`tentative`/`dadfailed`/`deprecated`；动态地址不标 `PERMANENT`）及 `IFA_CACHEINFO`（首选/有效寿命与创建/更新时间戳） |
+| **`RTM_GETADDR`（22）** | 仅全量 Dump（非 Dump 返回 `NLMSG_ERROR(-EOPNOTSUPP)`）<br/>接受 `AF_UNSPEC`、`AF_INET`、`AF_INET6` | **IPv4**：每个接口的主地址和附加地址、掩码前缀长度、接口标签与非回环广播地址<br/>**IPv6**：最多 5 槽（槽 0 为回环/链路本地地址，槽 1~4 为 2 个静态与 2 个无状态自动配置 SLAAC 地址），导出真实前缀、标志（`tentative`/`dadfailed`/`deprecated`；动态地址不标 `PERMANENT`）及 `IFA_CACHEINFO`（首选/有效寿命与创建/更新时间戳） |
 | **`RTM_GETROUTE`（26）** | 全量 Dump（`UNSPEC`/`INET`/`INET6`）+ **IPv4 点查询（`ip route get`）** | **IPv4**：直连子网、本机地址、默认网关和主表中的显式路由<br/>**IPv6**：链路本地与静态地址、直连前缀、默认网关，以及从路由通告学到的前缀和默认路由器 |
-| **`RTM_NEWLINK`、`RTM_DELLINK`、`RTM_SETLINK`** | 创建和删除 veth，配置接口属性 | 从任一端删除时同时删除配对接口。接口两端可以放在不同命名空间，目标通过进程标识或命名空间文件描述符指定 |
-| **`RTM_NEWADDR`、`RTM_DELADDR`** | IPv4 接口地址 | 设置或删除接口的主 IPv4 地址及子网前缀 |
+| **`RTM_NEWLINK`、`RTM_DELLINK`、`RTM_SETLINK`** | 创建和删除 veth 及其 macvlan 子接口，配置接口属性 | 从任一端删除时同时删除配对接口。接口两端可以放在不同命名空间，目标通过进程标识或命名空间文件描述符指定 |
+| **`RTM_NEWADDR`、`RTM_DELADDR`** | IPv4 接口地址 | 添加、替换或删除 IPv4 地址，维护每个地址的子网前缀、作用域与广播地址 |
 | **`RTM_NEWROUTE`、`RTM_DELROUTE`** | IPv4 主表中的单路径路由 | 配置目的前缀、出接口或下一跳及路由度量。每个网络命名空间内置 16 条显式路由的位置，加入第 17 条时扩展到 128 条。删除最后一条时归还扩展表 |
 
 > 仅自动配置（A-only）而未标记在链（On-link）的 IPv6 SLAAC 地址只导出 `local /128` 路由，不虚构直连 `/64` 路由；处于试探态（`tentative`）或地址冲突（`dadfailed`）的 IPv6 地址不生成可用路由。
+
+### 同一接口上的多个 IPv4 地址
+
+例如，接口 `veth0` 已有 `10.0.0.2/24`。执行 `ip addr add 10.23.1.2/24 dev veth0` 后，这两个地址都能接收报文，应用也能用 `bind()` 选择其中一个本地地址。发送到 `10.23.1.1` 时，若应用没有指定源地址，内核按目的地址所属的直连子网选择 `10.23.1.2`。地址解析协议（Address Resolution Protocol，ARP）应答中的发送方地址取自对端查询的本地地址。
+
+第一条地址直接保存在接口中。首次追加时才分配地址表，初始容量为 4 项，按需倍增。一个网络命名空间最多容纳 128 个附加地址。单播地址和广播地址各有散列索引，路由选择在缓存未命中时比较前缀长度。地址或路由变更后，后续发送会重新选路。同一子网的后续地址标为次地址，删除该子网主地址时一并移除。其他子网仍可使用。当前接口标签沿用接口名。
+
+`ioctl(fd, SIOCGIFCONF, &ifc)` 逐地址返回记录，而接口统计仍按设备计数。`ioctl(fd, SIOCGIFBRDADDR, &ifr)` 读取主地址的广播地址。设置时，调用者将接口名写入 `ifr.ifr_name`，将地址族和广播地址写入 `ifr.ifr_broadaddr`，再调用 `ioctl(fd, SIOCSIFBRDADDR, &ifr)`。写入要求网络管理权限 `CAP_NET_ADMIN`。
+
+### 通过虚拟以太网切换出口
+
+`ip link add mv0 link veth0 type macvlan mode bridge` 在已有的虚拟以太网接口上创建一个具有独立链路层地址的子接口。内核根据目的链路层地址把单播帧分给相应接口，广播帧和组播帧则需要为各接收者保留独立的报文缓冲区。桥接模式允许同一父接口下的桥接子接口相互直送。省略模式时采用虚拟以太网端口聚合器（Virtual Ethernet Port Aggregator，VEPA）模式，由下层链路转发。当前仅支持在同一网络命名空间的 veth 上创建这两种子接口。删除父接口时一并清理子接口及其接收队列。
+
+一个较大的 IPv4 数据报可能分成多帧。连续发送时，网络线程来不及处理对端队列，队列可能先于内存耗尽。发送路径在协议输出返回后检查对端积压，达到 32 帧时协助处理最多 32 帧。处理沿用虚拟网卡原有的接收、分片重组与套接字投递路径。这样可以在下一次发送前归还队列位置，也避免在分片发送过程中递归进入协议栈。
 
 ### IPv4 路由点查询（`ip route get`）规则
 

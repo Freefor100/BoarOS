@@ -307,7 +307,7 @@ extern struct ip_globals ip_data;
  */
 #define ip_netif_get_local_ip(netif, dest) (IP_IS_V6(dest) ? \
         ip6_netif_get_local_ip(netif, ip_2_ip6(dest)) : \
-        ip4_netif_get_local_ip(netif))
+        boaros_ip4_source((netif),ip_2_ip4(dest)->addr))
 #define ip_debug_print(is_ipv6, p) ((is_ipv6) ? ip6_debug_print(p) : ip4_debug_print(p))
 
 err_t ip_input(struct pbuf *p, struct netif *inp);
@@ -327,7 +327,7 @@ err_t ip_input(struct pbuf *p, struct netif *inp);
 #define ip_route(src, dest) \
         ip4_route_src(src, dest)
 #define ip_netif_get_local_ip(netif, dest) \
-        ip4_netif_get_local_ip(netif)
+        boaros_ip4_source((netif),ip_2_ip4(dest)->addr)
 #define ip_debug_print(is_ipv6, p) ip4_debug_print(p)
 
 #define ip_input ip4_input

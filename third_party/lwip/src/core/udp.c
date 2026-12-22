@@ -248,7 +248,7 @@ udp_input_local_destination(struct netif *inp, int ipv6)
     return 1;
   }
 #endif
-  return ip4_addr_eq(netif_ip4_addr(inp), ip4_current_dest_addr());
+  return boaros_ip4_owns(inp,ip4_current_dest_addr()->addr);
 #else
   return 0;
 #endif /* LWIP_IPV4 */
@@ -817,11 +817,11 @@ udp_sendto_if_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *dst_i
         ip4_addr_ismulticast(ip_2_ip4(&pcb->local_ip))) {
       /* if the local_ip is any or multicast
        * use the outgoing network interface IP address as source address */
-      src_ip = netif_ip_addr4(netif);
+      src_ip = boaros_ip4_source(netif,ip_2_ip4(dst_ip)->addr);
     } else {
       /* check if UDP PCB local IP address is correct
        * this could be an old address if netif->ip_addr has changed */
-      if (!ip4_addr_eq(ip_2_ip4(&(pcb->local_ip)), netif_ip4_addr(netif))) {
+      if (!boaros_ip4_owns(netif,ip_2_ip4(&pcb->local_ip)->addr)) {
         /* local_ip doesn't match, drop the packet */
         return ERR_RTE;
       }

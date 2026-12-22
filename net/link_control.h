@@ -10,7 +10,7 @@ struct kernel_heap;
 /* Name selects an existing link when index is zero. new_name applies at
  * creation and on rename, including after a namespace move. */
 struct kernel_link_update {
-    uint32_t index, requested_index, mtu, flags, change;
+    uint32_t index, requested_index, mtu, flags, change, lower_index, macvlan_mode;
     char name[16], new_name[16];
     uint8_t mac[6];
     bool has_mac;
@@ -30,8 +30,10 @@ struct kernel_ipv4_route_update {
     uint8_t prefix, scope, protocol;
 };
 
+#define KERNEL_IPV4_ALIAS_MAX 128U
 #define KERNEL_IPV4_ROUTE_MAX 128U
 
+int kernel_macvlan_create(struct kernel_net_namespace *, const struct kernel_link_update *);
 int kernel_veth_create(struct kernel_net_namespace *,
     const struct kernel_link_update *local, const struct kernel_link_update *peer);
 int kernel_net_link_change(struct kernel_net_namespace *, const struct kernel_link_update *);
